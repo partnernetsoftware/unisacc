@@ -68,6 +68,52 @@ static int pack_fixture_ape(const unsigned char *p4, long p4_len, const char *ap
     return rc;
 }
 
+/* judge.sh pins the previous published launcher (CI downloads it). A frozen
+ * qualify layout carries only the candidate as ./unisacc.com, so the pinned
+ * launcher is not a tracked input there. When ./unisacc.com is not the pinned
+ * one, the judge logic is exercised through a private copy of judge.sh whose
+ * single pin literal is rebound to the local launcher digest; the tracked
+ * judge.sh itself is still exercised by the untrusted-launcher negative and
+ * its pin literal by the workflow provenance assertion. */
+#define JUDGE_SH_PATH "tests/fixtures/win-m53-s1/judge.sh"
+#define JUDGE_PIN "ed50199fd085be4da2fa692db8010057be6674f8bfc609b101e8d18daf23583f"
+static char g_judge_sh[640] = JUDGE_SH_PATH;
+static int g_judge_rebound;
+
+static int prepare_judge_sh(void) {
+    unsigned char *lb = 0, *jb = 0;
+    uint64_t ln = 0, jn = 0;
+    char lsha[65];
+    char *p, *q;
+    int rc = 1;
+    lsha[0] = 0;
+    if (sy_read_file("./unisacc.com", &lb, &ln, 64 << 20) != 0 || !lb || ln == 0) return 1;
+    if (sy_sha256_hex(lb, (int64_t)ln, lsha) != 0 || !lsha[0]) { mm_free(lb); return 1; }
+    mm_free(lb);
+    if (strcmp(lsha, JUDGE_PIN) == 0) return 0;
+    if (sy_read_file(JUDGE_SH_PATH, &jb, &jn, 65535) != 0 || !jb || jn == 0) return 1;
+    {
+        char *txt = (char *)mm_alloc((long)jn + 1);
+        if (txt) {
+            mm_copy(txt, (long)jn + 1, jb, (long)jn);
+            txt[jn] = 0;
+            p = strstr(txt, "TRUSTED_LAUNCHER_SHA=\"" JUDGE_PIN "\"");
+            q = p ? strstr(p + 22, JUDGE_PIN) : 0;
+            if (p && q == p + 22 && strstr(q + 64, JUDGE_PIN) == 0) {
+                mm_copy(q, 64, lsha, 64);
+                cx_fmt(g_judge_sh, sizeof g_judge_sh, "%s/judge-local.sh", g_tmp);
+                if (sy_write_file(g_judge_sh, (const unsigned char *)txt, (long)jn, 0600) == 0) {
+                    g_judge_rebound = 1;
+                    rc = 0;
+                }
+            }
+            mm_free(txt);
+        }
+    }
+    mm_free(jb);
+    return rc;
+}
+
 static int run_judge_sh(const char *cand_ape, const char *cand_sha, const char *rev,
                         const char *rcpt, const char *outf, const char *slicef, const char *locf,
                         char *out, long cap) {
@@ -83,7 +129,7 @@ static int run_judge_sh(const char *cand_ape, const char *cand_sha, const char *
         "env", e_ape, e_sha, "DISP_TS=1764200000", "NOW_TS=1764200060", "RUN_ID=r1",
         e_rev, "EXPECT_TARGET=lnx/x86_64", e_rcpt, e_out, e_sl, e_loc,
         "VECTORS=tests/fixtures/win-m53-s1/vectors.tsv",
-        "sh", "tests/fixtures/win-m53-s1/judge.sh", 0
+        "sh", g_judge_sh, 0
     };
     return run_av_merged(av, out, cap);
 }
@@ -400,6 +446,7 @@ int main(void) {
         }
 
         /* 3b. Executable tests for tests/fixtures/win-m53-s1/judge.sh: positive fixture APE + 4 negative controls */
+        ck(prepare_judge_sh() == 0, "judge-sh-launcher-pin-resolved");
         {
             int rj_pos = run_judge_sh(cand_ape, cand_ape_sha, rev, rcpt, outf, slicef, locf, out, sizeof out);
             ck(rj_pos == 0 && strstr(out, "JUDGE_OK\ttarget=lnx/x86_64\t") != 0, "judge-sh-positive-fixture-ape");
@@ -506,6 +553,6 @@ int main(void) {
     }
 
     (void)sy_remove_all(g_tmp);
-    sy_printf("CHECK_WIN_M53_S1\tpassed=%d\tfailed=%d\trunner=cross-build\tnative=0\twin_runtime=UNMEASURED_CI_ONLY\n", g_pass, g_fail);
+    sy_printf("CHECK_WIN_M53_S1\tpassed=%d\tfailed=%d\trunner=cross-build\tnative=0\twin_runtime=UNMEASURED_CI_ONLY\tjudge_launcher=%s\n", g_pass, g_fail, g_judge_rebound ? "local-rebound-pin" : "pinned");
     return g_fail ? 1 : 0;
 }

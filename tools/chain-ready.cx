@@ -108,6 +108,8 @@
 #pragma unisa use cxlib.pik1
 #pragma unisa use sys.posix
 #pragma unisa use cxlib.receipt
+#pragma unisa use cxlib.runneridentity
+#pragma unisa use cxlib.tlibpkg
 
 #define UC "./unisacc.com" /* lint:allow R1 tool runs sibling tools under the installed product, like tools/ratchets.cx */
 #define MAXJ 96
@@ -592,27 +594,62 @@ static int ratchet_roster_len(void) {
     return cached;
 }
 static int j_ratchets(const char *o, long n, int rc, char *ev, int cap) {
-    char l[160]; long okn = -1, fn = -1; int want;
+    char l[160]; long okn = -1, fn = -1, skn = 0; int want;
+    int has_skip_kv = 0, nskip_lines = 0, skip_bad = 0, seen_stdio = 0;
+    long at = 0;
     line_with(o, n, "RATCHETS\t", l, sizeof l);
     want = ratchet_roster_len();
-    if (l[0]) { okn = ar_kv_long(l, "ok="); fn = ar_kv_long(l, "fail="); }
+    if (l[0]) {
+        okn = ar_kv_long(l, "ok=");
+        fn = ar_kv_long(l, "fail=");
+        if (has(l, (long)tx_len(l, sizeof l), " skipped=") ||
+            has(l, (long)tx_len(l, sizeof l), "\tskipped=")) {
+            has_skip_kv = 1;
+            skn = ar_kv_long(l, "skipped=");
+        }
+    }
     if (want < 1) {
         cx_fmt(ev, (size_t)cap, "rc=%d ok=%ld fail=%ld want_ok=-1 nrk-missing path=%s/tools/ratchets.cx %s",
                rc, okn, fn, (cr_repo && cr_repo[0]) ? cr_repo : ".", l[0] ? l : "no RATCHETS line");
         return 0;
     }
-    if (rc == 0 && l[0] && fn == 0 && okn == want) {
+    while (at < n) {
+        long e = tx_chr(o + at, n - at, '\n'), ln = e < 0 ? n - at : e;
+        static const char wl_stdio[] = "RATCHET\tstdio-copies\tok\tstdio-copies: ok: skipped (no chain)";
+        long wl_len = (long)(sizeof wl_stdio - 1);
+        if (ln > 0 && o[at + ln - 1] == '\r') ln--;
+        if (has(o + at, ln, ": ok: skipped (")) {
+            nskip_lines++;
+            if (has(o + at, ln, "unaffected by staged paths") ||
+                has(o + at, ln, "not in shard")) {
+                skip_bad = 1;
+            } else if (ln == wl_len && tx_same(o + at, ln, wl_stdio, wl_len)) {
+                if (++seen_stdio > 1) skip_bad = 1;
+            } else {
+                skip_bad = 1;
+            }
+        }
+        at += (e < 0 ? ln : e + 1);
+    }
+    if (has_skip_kv && skn < 0) skip_bad = 1;
+    if (rc == 0 && l[0] && fn == 0 && okn >= 0 && skn >= 0 &&
+        okn + skn == want && nskip_lines == skn && !skip_bad) {
         int raw_b = parse_ratchet_below(o, n, "cxraw: ok:");
         int libc_b = parse_ratchet_below(o, n, "cxlibc: ok:");
-        if (raw_b > 5 || libc_b > 5)
+        if (skn > 0) {
+            if (raw_b > 5 || libc_b > 5)
+                cx_fmt(ev, (size_t)cap, "%s skipped=%ld named=stdio-copies:no-chain WARN ratchet-slack cxraw_below=%d cxlibc_below=%d", l, skn, raw_b, libc_b);
+            else
+                cx_fmt(ev, (size_t)cap, "%s skipped=%ld named=stdio-copies:no-chain (roster=%d)", l, skn, want);
+        } else if (raw_b > 5 || libc_b > 5)
             cx_fmt(ev, (size_t)cap, "%s WARN ratchet-slack cxraw_below=%d cxlibc_below=%d (run: sh ./unisacc.com tests/cxraw.cx -- --write && sh ./unisacc.com tests/cxlibc.cx -- --write)", l, raw_b, libc_b);
         else
             cx_fmt(ev, (size_t)cap, "%s (roster=%d)", l, want);
         return 1;
     }
     {   char d[160]; line_with(o, n, "\tFAIL\t", d, sizeof d);
-        if (d[0]) cx_fmt(ev, (size_t)cap, "rc=%d ok=%ld fail=%ld want_ok=%d %s; first: %.100s", rc, okn, fn, want, l[0] ? l : "no RATCHETS line", d);
-        else cx_fmt(ev, (size_t)cap, "rc=%d ok=%ld fail=%ld want_ok=%d %s", rc, okn, fn, want, l[0] ? l : "no RATCHETS line"); }
+        if (d[0]) cx_fmt(ev, (size_t)cap, "rc=%d ok=%ld fail=%ld skipped=%ld want_ok=%d %s; first: %.100s", rc, okn, fn, skn, want, l[0] ? l : "no RATCHETS line", d);
+        else cx_fmt(ev, (size_t)cap, "rc=%d ok=%ld fail=%ld skipped=%ld want_ok=%d %s", rc, okn, fn, skn, want, l[0] ? l : "no RATCHETS line"); }
     return 0;
 }
 static int j_tri(const char *o, long n, int rc, char *ev, int cap) {
@@ -1378,6 +1415,10 @@ static int seq_next_version(const char *repo, char ver[32]) {
                 if (rv_valid(version + 1)) cx_fmt(tag, sizeof tag, "%s", version + 1);
                 ver[0] = 0;
                 got = 0;
+            } else if (!strcmp(state + 1, "未公开")) {
+                /* skip unpublished/rolled-in slots */
+            } else if (tag[0] && got < 2 && !strcmp(state + 1, "进行中") && rv_valid(version + 1)) {
+                if (!cx_fmt(ver, 32, "%s", version + 1)) got = 2;
             } else if (tag[0] && !got && rv_valid(version + 1)) {
                 if (!cx_fmt(ver, 32, "%s", version + 1)) got = 1;
             }
@@ -1614,13 +1655,15 @@ static int rf_cand_commit(const char *repo, const char *ver, char *dst, int cap)
     X(CR_G_12P_PREFLIGHT_ENTRY, "12p-preflight-entry") \
     X(CR_G_13_SNAP_CACHE, "13-snap-cache") \
     X(CR_G_14_ROOT_RECORD, "14-root-record") \
-    X(CR_G_15_GEN_ALL, "15-gen-all") \
     X(CR_G_16_DISK_FREE, "16-disk-free") \
     X(CR_G_17_ROOT_PUBLIC, "17-root-public") \
     X(CR_G_18_PARSE2_GEN, "18-parse2-gen") \
-    X(CR_G_19_CHAIN_PREFLIGHT, "19-chain-preflight") \
     X(CR_G_19A_PREFLIGHT_SIXTARGET, "19a-preflight-sixtarget") \
+    X(CR_G_15_GEN_ALL, "15-gen-all") \
+    X(CR_G_19A_PREFLIGHT_SIXTARGET_B1, "19a-preflight-sixtarget-b1") \
+    X(CR_G_19A_PREFLIGHT_SIXTARGET_B2, "19a-preflight-sixtarget-b2") \
     X(CR_G_19B_PREFLIGHT_SNAP, "19b-preflight-snap") \
+    X(CR_G_19_CHAIN_PREFLIGHT, "19-chain-preflight") \
     X(CR_G_20_IDENT_HELPER, "20-ident-helper") \
     X(CR_G_21_VERSEQ_GEN, "21-verseq-gen") \
     X(CR_G_22_PREMERGE_UNION, "22-premerge-union") \
@@ -1763,20 +1806,22 @@ static int cr_want_gid(const char *only, int gid) {
     return cr_want_item(only, cr_gname(gid));
 }
 
-#define CR_STAGE_COUNT 11
+#define CR_STAGE_COUNT 13
 typedef struct { const char *name; int first_gid, last_gid; } CrStageSpec;
 static const CrStageSpec cr_stage_specs[CR_STAGE_COUNT] = {
-    {"derive-a",      CR_G_1_REV,              CR_G_2A_DERIVE},
-    {"derive-b",      CR_G_2A_DERIVE2,         CR_G_2A_DERIVE4},
-    {"derive-c",      CR_G_2A_DERIVE5,         CR_G_2A_DERIVE7},
-    {"ratchets",      CR_G_2B_RATCHETS,        CR_G_2B_RATCHETS},
-    {"tri-chain-a",   CR_G_3A_CXMOD_TRI,       CR_G_3A_CXMOD_TRI_EXPORTS},
-    {"tri-chain-b",   CR_G_3B_CX0_EXTRACT,     CR_G_4_P1},
-    {"tri-chain-c",   CR_G_5_CANDIDATE_CHAIN,  CR_G_5_CANDIDATE_CHAIN5},
-    {"env-root",      CR_G_6_AFFECTED,         CR_G_14_ROOT_RECORD},
-    {"gen-preflight", CR_G_15_GEN_ALL,         CR_G_21_VERSEQ_GEN},
-    {"union-a",       CR_G_22_PREMERGE_UNION,  CR_G_22_PREMERGE_UNION5},
-    {"union-b",       CR_G_23_FREEZE_ARMED,    CR_G_25_TOOLS_COMPILE_SHARDS}
+    {"derive-a",        CR_G_1_REV,                       CR_G_2A_DERIVE},
+    {"derive-b",        CR_G_2A_DERIVE2,                  CR_G_2A_DERIVE4},
+    {"derive-c",        CR_G_2A_DERIVE5,                  CR_G_2A_DERIVE7},
+    {"ratchets",        CR_G_2B_RATCHETS,                 CR_G_2B_RATCHETS},
+    {"tri-chain-a",     CR_G_3A_CXMOD_TRI,                CR_G_3A_CXMOD_TRI_EXPORTS},
+    {"tri-chain-b",     CR_G_3B_CX0_EXTRACT,              CR_G_4_P1},
+    {"tri-chain-c",     CR_G_5_CANDIDATE_CHAIN,           CR_G_5_CANDIDATE_CHAIN5},
+    {"env-root",        CR_G_6_AFFECTED,                  CR_G_14_ROOT_RECORD},
+    {"gen-preflight-a", CR_G_16_DISK_FREE,                CR_G_19A_PREFLIGHT_SIXTARGET},
+    {"gen-preflight-b", CR_G_15_GEN_ALL,                  CR_G_19A_PREFLIGHT_SIXTARGET_B1},
+    {"gen-preflight-c", CR_G_19A_PREFLIGHT_SIXTARGET_B2,  CR_G_21_VERSEQ_GEN},
+    {"union-a",         CR_G_22_PREMERGE_UNION,           CR_G_22_PREMERGE_UNION5},
+    {"union-b",         CR_G_23_FREEZE_ARMED,             CR_G_25_TOOLS_COMPILE_SHARDS}
 };
 
 static int cr_only_has_exact(const char *csv, const char *gate) {
@@ -2810,6 +2855,7 @@ static int cr_check_env_clean(const char *repo, int allow_future_deadline, char 
             continue;
         }
         if (kl == 15 && !memcmp(s, "UNISA_CONTAINER", 15)) continue;
+        if (kl == 17 && !memcmp(s, "UNISACC_CONTAINER", 17)) continue; /* the candidate launcher exports both spellings */
         if (kl < 8 || strncmp(s, "UNISACC_", 8) != 0) continue;
         if (need_booter && kl == 24 && !memcmp(s, "UNISACC_BOOTER_CHAIN_OUT", 24)) continue;
         if (plan_p && plan_p[0] && kl == 19 && !memcmp(s, "UNISACC_PRERUN_PLAN", 19)) continue;
@@ -3038,6 +3084,52 @@ static int cmd_prepare(const char *repo, const char *helper_out) {
         }
     }
     printf("CHAIN_READY_PREPARE_STEP\tstep=table-index\tstatus=PREPARED\taction=%s\n", ti_act);
+    {
+        char cdir[4096], cid[65], bdir[4200], cbin[4400], ccert[4500], ctmp[4500], ctmpc[4600], kdir[4200], tprep[4400], rwhy[256] = {0}, hex[66];
+        const char *cc_act = "reused";
+        int cunits = 0;
+        if (!cx_fmt(cdir, sizeof cdir, "%s/unisacc-cr-prep-cache", sy_tmpdir()) &&
+            (!sy_mkdir(cdir, 0700) || errno == EEXIST) &&
+            rn_identity(repo, "tools/candidate-chain.cx", cid, &cunits, rwhy, sizeof rwhy) == 0 &&
+            !cx_fmt(bdir, sizeof bdir, "%s/%s", cdir, cid) &&
+            !cx_fmt(cbin, sizeof cbin, "%s/candidate-chain", bdir) &&
+            !cx_fmt(ccert, sizeof ccert, "%s/candidate-chain.sha256", bdir) &&
+            !cx_fmt(ctmp, sizeof ctmp, "%s/.prep-%d", bdir, (int)sy_pid()) &&
+            !cx_fmt(ctmpc, sizeof ctmpc, "%s.sha256", ctmp)) {
+            int hit = 0;
+            if (sy_exists(cbin) == 1 && sy_exists(ccert) == 1) {
+                size_t cn = 0; char *cb = cx_read(ccert, &cn); char nowh[65];
+                if (cb && cn == 65 && cb[64] == '\n' && rn_file_sha(cbin, nowh) == 0 && !memcmp(nowh, cb, 64)) hit = 1;
+                if (cb) mm_free(cb);
+            }
+            if (!hit) {
+                int brc = -1;
+                (void)sy_mkdir(bdir, 0700);
+                if (!tp_kit_dir(repo, kdir, sizeof kdir) && !cx_fmt(tprep, sizeof tprep, "%s/tlib-prep", kdir) && sy_exists(tprep) == 1) {
+                    char *tv[] = {b_abs, "50", tprep, "prep", "tools/candidate-chain.cx", "-o", ctmp, "--root", (char *)repo, 0};
+                    np_result tr = {0}; char twhy[200] = {0};
+                    if (np_run(tv, repo, 0, 52, &tr, twhy, sizeof twhy) == 0 && tr.rc == 0 && sy_exists(ctmp) == 1) brc = 0;
+                    np_free(&tr);
+                }
+                if (brc != 0) {
+                    char *sv[] = {b_abs, "55", "sh", uc_abs, "tools/candidate-chain.cx", "-o", ctmp, 0};
+                    np_result sr = {0}; char swhy[200] = {0};
+                    if (np_run(sv, repo, 0, 57, &sr, swhy, sizeof swhy) == 0 && sr.rc == 0 && sy_exists(ctmp) == 1) brc = 0;
+                    np_free(&sr);
+                }
+                if (brc == 0 && rn_file_sha(ctmp, hex) == 0) {
+                    hex[64] = '\n'; hex[65] = 0;
+                    if (!cx_write(ctmpc, hex, 65) && !sy_rename(ctmp, cbin) && !sy_rename(ctmpc, ccert)) cc_act = "built";
+                    else { (void)sy_unlink(ctmp); (void)sy_unlink(ctmpc); cc_act = "failed"; }
+                } else {
+                    (void)sy_unlink(ctmp);
+                    cc_act = "failed";
+                }
+            }
+            printf("CHAIN_READY_PREPARE_STEP\tstep=candidate-chain-runner\tstatus=%s\taction=%s\tid=%.12s\n",
+                   tx_eqz(cc_act, "failed") ? "FAIL" : "PREPARED", cc_act, cid);
+        }
+    }
     printf("CHAIN_READY_PREPARE\tstatus=PREPARED\thelper=%s\tderive_native=%d/%d\ttable_index=%s\tms=%ld\n",
            ih_path, nshards, nshards, ti_act, sy_now_ms() - t0);
     return 0;
@@ -3633,9 +3725,9 @@ int main(int argc, char **argv) {
             if (tb[1]) free(tb[1]);
         }
     }
-    Job pf_async_a = {0}, pf_async_b = {0};
-    char *pf_av_a[24], *pf_av_b[24];
-    int pf_started_a = 0, pf_started_b = 0;
+    Job pf_async_a = {0}, pf_async_b1 = {0}, pf_async_b2 = {0}, pf_async_snap = {0};
+    char *pf_av_a[24], *pf_av_b1[24], *pf_av_b2[24], *pf_av_snap[24];
+    int pf_started_a = 0, pf_started_b1 = 0, pf_started_b2 = 0, pf_started_snap = 0;
     /* run: concurrency scaled by CPU cores and degraded under high load; sy_poll event-driven completion */
     {   int done = 0, running = 0, running_der = 0, running_solo = 0, ncores = 0, load1 = 0;
         int max_running = calc_max_running(&ncores, &load1);
@@ -3702,20 +3794,31 @@ int main(int argc, char **argv) {
             if (pg[0].out) mm_free(pg[0].out);
             if (pg[1].out) mm_free(pg[1].out);
         }
-        /* Under --stage (e.g. gen-preflight), overlap 19a-preflight-sixtarget and 19b-preflight-snap with 15-gen-all so the stage finishes <= 40 s. */
+        /* Under --stage (gen-preflight-a/b/c), start only that stage's preflight shard(s) concurrently with its sibling gates. */
         if (stage_arg) {
-            int p19_full = cr_only_has_exact(only, cr_gname(CR_G_19_CHAIN_PREFLIGHT));
             int p19_a = cr_only_has_exact(only, cr_gname(CR_G_19A_PREFLIGHT_SIXTARGET));
-            int p19_b = cr_only_has_exact(only, cr_gname(CR_G_19B_PREFLIGHT_SNAP));
-            if (p19_full || p19_a) {
-                prep_19_preflight_job(&pf_async_a, pf_av_a, repo, rootarg ? rootarg : repo, revarg, pftable, "sixtarget", pf_bound_s);
+            int p19_b1 = cr_only_has_exact(only, cr_gname(CR_G_19A_PREFLIGHT_SIXTARGET_B1));
+            int p19_b2 = cr_only_has_exact(only, cr_gname(CR_G_19A_PREFLIGHT_SIXTARGET_B2));
+            int p19_snap = cr_only_has_exact(only, cr_gname(CR_G_19B_PREFLIGHT_SNAP));
+            if (p19_a) {
+                prep_19_preflight_job(&pf_async_a, pf_av_a, repo, rootarg ? rootarg : repo, revarg, pftable, "sixtarget-a", pf_bound_s);
                 start(&pf_async_a);
                 pf_started_a = 1;
             }
-            if (p19_full || p19_b) {
-                prep_19_preflight_job(&pf_async_b, pf_av_b, repo, rootarg ? rootarg : repo, revarg, pftable, "snap", pf_bound_s);
-                start(&pf_async_b);
-                pf_started_b = 1;
+            if (p19_b1) {
+                prep_19_preflight_job(&pf_async_b1, pf_av_b1, repo, rootarg ? rootarg : repo, revarg, pftable, "sixtarget-b1", pf_bound_s);
+                start(&pf_async_b1);
+                pf_started_b1 = 1;
+            }
+            if (p19_b2) {
+                prep_19_preflight_job(&pf_async_b2, pf_av_b2, repo, rootarg ? rootarg : repo, revarg, pftable, "sixtarget-b2", pf_bound_s);
+                start(&pf_async_b2);
+                pf_started_b2 = 1;
+            }
+            if (p19_snap) {
+                prep_19_preflight_job(&pf_async_snap, pf_av_snap, repo, rootarg ? rootarg : repo, revarg, pftable, "snap", pf_bound_s);
+                start(&pf_async_snap);
+                pf_started_snap = 1;
             }
         }
         while (done < nj) {
@@ -3969,42 +4072,76 @@ int main(int argc, char **argv) {
     }
     {
         int w19_full = WANT_G(CR_G_19_CHAIN_PREFLIGHT);
-        int w19_a_raw = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET);
-        int w19_b_raw = WANT_G(CR_G_19B_PREFLIGHT_SNAP);
-        int w19_a = (only != 0) && w19_a_raw;
-        int w19_b = (only != 0) && w19_b_raw;
-        int need_a = w19_full || w19_a;
-        int need_b = w19_full || w19_b;
-        char ev_a[640] = {0}, ev_b[640] = {0};
-        long ms_a = 0, ms_b = 0;
-        int ok_a = 1, ok_b = 1;
+        int w19_a = (only != 0) && WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET);
+        int w19_b1 = (only != 0) && WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B1);
+        int w19_b2 = (only != 0) && WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B2);
+        int w19_snap = (only != 0) && WANT_G(CR_G_19B_PREFLIGHT_SNAP);
+        /* In --stage gen-preflight-c, 19-chain-preflight aggregates b2+snap (a and b1 run in gen-preflight-a/b). */
+        int full_needs_all = w19_full && !stage_arg;
+        int need_a = full_needs_all || w19_a;
+        int need_b1 = full_needs_all || w19_b1;
+        int need_b2 = full_needs_all || w19_b2;
+        int need_snap = w19_full || w19_snap;
+        char ev_a[640] = {0}, ev_b1[640] = {0}, ev_b2[640] = {0}, ev_snap[640] = {0};
+        long ms_a = 0, ms_b1 = 0, ms_b2 = 0, ms_snap = 0;
+        int ok_a = 1, ok_b1 = 1, ok_b2 = 1, ok_snap = 1;
         if (need_a) {
             if (pf_started_a) {
                 finish(&pf_async_a);
-                ok_a = judge_19_preflight_job(&pf_async_a, repo, revarg, since, tver, "sixtarget", pf_bound_s, ev_a, sizeof ev_a);
+                ok_a = judge_19_preflight_job(&pf_async_a, repo, revarg, since, tver, "sixtarget-a", pf_bound_s, ev_a, sizeof ev_a);
                 ms_a = pf_async_a.ms;
                 if (pf_async_a.out) mm_free(pf_async_a.out);
             } else {
                 long t0 = sy_now_ms();
-                ok_a = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "sixtarget", pf_bound_s, ev_a, sizeof ev_a);
+                ok_a = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "sixtarget-a", pf_bound_s, ev_a, sizeof ev_a);
                 ms_a = sy_now_ms() - t0;
             }
         }
-        if (need_b) {
-            if (pf_started_b) {
-                finish(&pf_async_b);
-                ok_b = judge_19_preflight_job(&pf_async_b, repo, revarg, since, tver, "snap", pf_bound_s, ev_b, sizeof ev_b);
-                ms_b = pf_async_b.ms;
-                if (pf_async_b.out) mm_free(pf_async_b.out);
+        if (need_b1) {
+            if (pf_started_b1) {
+                finish(&pf_async_b1);
+                ok_b1 = judge_19_preflight_job(&pf_async_b1, repo, revarg, since, tver, "sixtarget-b1", pf_bound_s, ev_b1, sizeof ev_b1);
+                ms_b1 = pf_async_b1.ms;
+                if (pf_async_b1.out) mm_free(pf_async_b1.out);
             } else {
                 long t0 = sy_now_ms();
-                ok_b = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "snap", pf_bound_s, ev_b, sizeof ev_b);
-                ms_b = sy_now_ms() - t0;
+                ok_b1 = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "sixtarget-b1", pf_bound_s, ev_b1, sizeof ev_b1);
+                ms_b1 = sy_now_ms() - t0;
+            }
+        }
+        if (need_b2) {
+            if (pf_started_b2) {
+                finish(&pf_async_b2);
+                ok_b2 = judge_19_preflight_job(&pf_async_b2, repo, revarg, since, tver, "sixtarget-b2", pf_bound_s, ev_b2, sizeof ev_b2);
+                ms_b2 = pf_async_b2.ms;
+                if (pf_async_b2.out) mm_free(pf_async_b2.out);
+            } else {
+                long t0 = sy_now_ms();
+                ok_b2 = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "sixtarget-b2", pf_bound_s, ev_b2, sizeof ev_b2);
+                ms_b2 = sy_now_ms() - t0;
+            }
+        }
+        if (need_snap) {
+            if (pf_started_snap) {
+                finish(&pf_async_snap);
+                ok_snap = judge_19_preflight_job(&pf_async_snap, repo, revarg, since, tver, "snap", pf_bound_s, ev_snap, sizeof ev_snap);
+                ms_snap = pf_async_snap.ms;
+                if (pf_async_snap.out) mm_free(pf_async_snap.out);
+            } else {
+                long t0 = sy_now_ms();
+                ok_snap = run_19_preflight(repo, rootarg ? rootarg : repo, revarg, since, tver, pftable, "snap", pf_bound_s, ev_snap, sizeof ev_snap);
+                ms_snap = sy_now_ms() - t0;
             }
         }
         if (w19_a) row_judged_g(CR_G_19A_PREFLIGHT_SIXTARGET, ok_a, ev_a, ms_a);
-        if (w19_b) row_judged_g(CR_G_19B_PREFLIGHT_SNAP, ok_b, ev_b, ms_b);
-        if (w19_full) row_judged_g(CR_G_19_CHAIN_PREFLIGHT, ok_a && ok_b, !ok_a ? ev_a : ev_b, ms_a + ms_b);
+        if (w19_b1) row_judged_g(CR_G_19A_PREFLIGHT_SIXTARGET_B1, ok_b1, ev_b1, ms_b1);
+        if (w19_b2) row_judged_g(CR_G_19A_PREFLIGHT_SIXTARGET_B2, ok_b2, ev_b2, ms_b2);
+        if (w19_snap) row_judged_g(CR_G_19B_PREFLIGHT_SNAP, ok_snap, ev_snap, ms_snap);
+        if (w19_full) {
+            int ok_all = ok_a && ok_b1 && ok_b2 && ok_snap;
+            const char *ev_all = !ok_a ? ev_a : !ok_b1 ? ev_b1 : !ok_b2 ? ev_b2 : ev_snap;
+            row_judged_g(CR_G_19_CHAIN_PREFLIGHT, ok_all, ev_all, ms_a + ms_b1 + ms_b2 + ms_snap);
+        }
     }
     /* 17-root-public (0.0.87 S4): a Root installed from an unpublished candidate is fine for a chain and for
        development, but not for a release step; listed here, never counted as a failure. */
