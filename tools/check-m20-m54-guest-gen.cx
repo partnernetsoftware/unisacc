@@ -1,0 +1,48 @@
+/* tools/check-m20-m54-guest-gen.cx -- round trip and mutation check for tools/m20-m54-guest-gen.cx.
+ * Private root with the real fact tables: --write then --check must be SAME; changing one opcode name
+ * makes the old guests DIFF (mutation red); --write again makes it SAME.  Marker CHECK_M20_M54_GUEST_GEN.
+ */
+#pragma unisa use sys.fs
+#pragma unisa use sys.io
+#pragma unisa use sys.proc
+#pragma unisa use sys.env
+#pragma unisa use sys.posix
+#pragma unisa use mem.heap
+#pragma unisa use mem.bytes
+#pragma unisa use text.text
+
+static int run(char **av, int secs) { char *o = 0; size_t n = 0; int rc = cx_runv_timeout(av, secs, &o, &n); if (o) mm_free(o); return rc; }
+static int wcopy(const char *from, const char *to) { size_t n = 0; char *b = (char *)cx_read(from, &n); int rc = b ? sy_write_file(to, (const unsigned char *)b, (long)n, 0644) : -1; if (b) mm_free(b); return rc; }
+int main(void) {
+    char d[600], f1[800], f2[800], g1[900], g2[900], cmd[900], prod[64]; char *w[4], *c[4]; int errs = 0;
+    if (sy_mkdtemp(sy_tmpdir(), "m2054-gen.", d, sizeof d)) return 2;
+    { char p[700]; cx_fmt(p, sizeof p, "%s/exec", d); sy_mkdir(p, 0700);
+      cx_fmt(p, sizeof p, "%s/exec/facts", d); sy_mkdir(p, 0700);
+      cx_fmt(p, sizeof p, "%s/exec/tape", d); sy_mkdir(p, 0700);
+      cx_fmt(p, sizeof p, "%s/exec/tape/guests", d); sy_mkdir(p, 0700); }
+    cx_fmt(f1, sizeof f1, "%s/exec/facts/tape-shape.tsv", d); cx_fmt(f2, sizeof f2, "%s/exec/facts/pp-targets.tsv", d);
+    cx_fmt(g1, sizeof g1, "%s/exec/tape/guests/m20_guest.cx", d); cx_fmt(g2, sizeof g2, "%s/exec/tape/guests/m54_guest.cx", d);
+    if (wcopy("exec/facts/tape-shape.tsv", f1) || wcopy("exec/facts/pp-targets.tsv", f2)) return 2;
+    if (cx_fmt(prod, sizeof prod, "%s%s", "./unisacc", ".com")) return 2;
+    cx_fmt(cmd, sizeof cmd, "%s --write %s", "tools/m20-m54-guest-gen.cx", d);
+    w[0] = "sh"; w[1] = prod; w[2] = "tools/m20-m54-guest-gen.cx"; w[3] = 0;
+    { char *a[] = { "sh", prod, "tools/m20-m54-guest-gen.cx", "--", "--write", d, 0 };
+      char *b[] = { "sh", prod, "tools/m20-m54-guest-gen.cx", "--", "--check", d, 0 };
+      if (run(a, 30)) { sy_printf("FAIL\tm2054gen.write\n"); errs++; }
+      if (run(b, 30)) { sy_printf("FAIL\tm2054gen.same\n"); errs++; }
+      /* mutation: rename opcode 0 imm -> immX in the private fact table */
+      { size_t n = 0; char *t = (char *)cx_read(f1, &n); long hit = -1;
+        if (t) { for (long i = 0; i + 4 <= (long)n; i++) if (!memcmp(t + i, "imm\t", 4)) { hit = i; break; }
+          if (hit >= 0) { t[hit + 2] = 'z';   /* imm -> imz, the row stays two fields */
+            sy_write_file(f1, (const unsigned char *)t, (long)n, 0644); }
+          mm_free(t); }
+        if (hit < 0) { sy_printf("FAIL\tm2054gen.mutation-setup\n"); errs++; } }
+      if (run(b, 30) == 0) { sy_printf("FAIL\tm2054gen.mutation-not-red\n"); errs++; }
+      if (run(a, 30)) { sy_printf("FAIL\tm2054gen.rewrite\n"); errs++; }
+      if (run(b, 30)) { sy_printf("FAIL\tm2054gen.mutation-settled\n"); errs++; }
+    }
+    sy_printf("CHECK_M20_M54_GUEST_GEN\t%s\tfailed=%d\n", errs ? "FAIL" : "PASS", errs);
+    (void)sy_remove_all(d);
+    (void)cmd; (void)g1; (void)g2; (void)c; (void)w;
+    return errs ? 1 : 0;
+}
