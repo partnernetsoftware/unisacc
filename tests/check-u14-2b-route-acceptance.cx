@@ -1,0 +1,144 @@
+/* Native route gold and acceptance evidence for nonoverlapping ROUTEABI. */
+#pragma unisa use driver.route
+#pragma unisa use mem.bytes
+#pragma unisa use sys.io
+#pragma unisa use text.text
+#pragma unisa use text.fmt
+#pragma unisa use cxlib.procrun
+
+static int passed, failed;
+
+static void ck(int ok, const char *name) {
+    if (ok) passed++; else failed++;
+    sy_printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
+}
+
+static void objects(void) {
+    int mode = 11, need = 22, obj = 33, assembly = 44;
+    char why[192];
+    int rc = cxt_object(2, -7, 0, 0, "lnx/arm64", 0, 0, &mode, &need, &obj, &assembly, why, sizeof why);
+    ck(rc == 0 && mode == 5 && need == 1 && obj == 1 && assembly == 0 && why[0] == 0, "object-linux-default-name");
+
+    mode = 11; need = 22; obj = 33; assembly = 44;
+    rc = cxt_object(2, 1, 1, 0, "win/arm64", "x.s", 0, &mode, &need, &obj, &assembly, why, sizeof why);
+    ck(rc == 4 && mode == 11 && need == 22 && obj == 33 && assembly == 44 &&
+       tx_eqz(why, "unisacc: error: assembly text (-S -b ... -o FILE.s) is written for Linux targets in this version (Mach-O and COFF text: 0.0.19); the target was win/arm64\n"),
+       "object-foreign-asm-wins");
+
+    rc = cxt_object(2, 0, 0, 1, "lnx/arm64", "", 0, &mode, &need, &obj, &assembly, why, sizeof why);
+    ck(rc == 1 && mode == 11 && need == 22 && obj == 33 && assembly == 44 &&
+       tx_eqz(why, "-funit needs -c -b os/arch (a unit object)"), "object-funit-refusal");
+
+    rc = cxt_object(2, 1, 1, 0, "win/arm64", "x.s", 0, 0, &need, &obj, &assembly, why, 5);
+    ck(rc == 5 && need == 22 && obj == 33 && assembly == 44 && tx_eqz(why, "bad "), "object-null-output-precedence");
+
+    rc = cxt_object(2, 0, -1, 0, "lnx/x86_64", "x.s", 0, &mode, &need, &obj, &assembly, why, sizeof why);
+    ck(rc == 0 && mode == 5 && need == 0 && obj == 1 && assembly == 1 && !why[0], "object-linux-assembly");
+    rc = cxt_object(2, 0, -1, 0, "lnx/x86_64", "x.S", 0, &mode, &need, &obj, &assembly, why, sizeof why);
+    ck(rc == 0 && mode == 2 && need == 0 && obj == 0 && assembly == 0 && !why[0], "object-uppercase-extension-unchanged");
+}
+
+static void decisions(void) {
+    CxtIn in = {0};
+    const char *target = "sentinel";
+    int mode = 11, run = 22, clear = 33;
+    CxtOut out = {&target, &mode, &run, &clear};
+    char why[192];
+    in.native = "lnx/arm64";
+    in.nsources = 1;
+    in.runit = -1;
+    in.exec_restart = 1;
+    int rc = cxt_decide(&in, &out, why, sizeof why);
+    ck(rc == 0 && target == in.native && mode == 0 && run == 0 && clear == 1 && !why[0],
+       "decide-restart-clears-deps");
+
+    in.deponly = 1;
+    rc = cxt_decide(&in, &out, why, sizeof why);
+    ck(rc == 0 && target == in.native && mode == 0 && run == 0 && clear == 0 && !why[0],
+       "decide-restart-deponly");
+
+    target = "sentinel"; mode = 11; run = 22; clear = 33;
+    in.linking = 1; in.linked_target = "win/arm64"; in.target = "osx/arm64"; in.nsources = 2;
+    rc = cxt_decide(&in, &out, why, sizeof why);
+    ck(rc == 4 && tx_eqz(target, "sentinel") && mode == 11 && run == 22 && clear == 33 &&
+       tx_eqz(why, "unisacc: error: these objects were compiled for another target; running needs this machine's: win/arm64\n"),
+       "decide-wrong-linked-run-wins");
+
+    in.linking = 0; in.runit = 0; in.emitbin = 1; in.mode = 5;
+    rc = cxt_decide(&in, &out, why, sizeof why);
+    ck(rc == 1 && tx_eqz(target, "sentinel") && mode == 11 && run == 22 && clear == 33 &&
+       tx_eqz(why, "--tapebin needs -S or -c"), "decide-emitbin-refusal");
+
+    in.native = 0;
+    rc = cxt_decide(&in, &out, why, sizeof why);
+    ck(rc == 5 && tx_eqz(target, "sentinel") && mode == 11 && run == 22 && clear == 33 && tx_eqz(why, "bad argument"),
+       "decide-null-native-precedence");
+}
+
+static void text_rejects(void) {
+    unsigned char window[64], before[64];
+    char why[64];
+    for (int i = 0; i < 64; i++) window[i] = before[i] = (unsigned char)(0x51+i);
+    int rc = cxt_text(0, 5, 1, 0, 0, (char *)window, sizeof window, why, sizeof why);
+    ck(rc == 5 && mm_same(window, before, sizeof window) && tx_eqz(why, "bad argument"),
+       "text-null-keeps-route-window");
+    rc = cxt_text("lnx/x86_64", 5, 1, 0, 0, (char *)window, 1, why, sizeof why);
+    ck(rc == 1 && mm_same(window, before, sizeof window) && tx_eqz(why, "target name too long"),
+       "text-short-cap-keeps-route-window");
+    rc = cxt_text("lnx/x86_64", 5, -1, 0, 0, (char *)window, sizeof window, why, sizeof why);
+    ck(rc == 5 && mm_same(window, before, sizeof window) && tx_eqz(why, "bad argument"),
+       "text-negative-count-keeps-route-window");
+}
+
+static int has_line(pr_result *r, const char *expect) {
+    int seen = 0;
+    long n = tx_len(expect, 256);
+    if (!r->out) return 0;
+    for (long at = 0; at < (long)r->outn;) {
+        long end = at;
+        while (end < (long)r->outn && r->out[end] != '\n') end++;
+        if (tx_same(r->out + at, end - at, expect, n)) seen++;
+        at = end + 1;
+    }
+    return seen == 1;
+}
+
+static void guest_cases(void) {
+    const char *cases[] = {
+        "object-linux-default-name", "object-foreign-asm-wins", "object-funit-refusal",
+        "object-null-output-precedence", "object-linux-assembly", "object-uppercase-extension-unchanged", "decide-restart-clears-deps",
+        "decide-restart-deponly", "decide-wrong-linked-run-wins", "decide-emitbin-refusal",
+        "decide-null-native-precedence", "text-null-keeps-route-window", "text-short-cap-keeps-route-window",
+        "text-negative-count-keeps-route-window", "layout-distinct-spans", "layout-short-request",
+        "layout-nul-at-end"
+    };
+    const char *mutated[] = {"object-foreign-asm-wins", "decide-wrong-linked-run-wins",
+                             "text-null-keeps-route-window", "layout-distinct-spans"};
+    char *av[] = {"sh", "./unisacc.com", "tools/check-route-modelnumber-s2.cx", "--", "--acceptance", "route-object-decide", 0}; /* lint:allow R1-product runs route gate */
+    pr_result result;
+    char row[256], label[128];
+    int rc = pr_run("u14-route-guest", av, 0, 0, 42, &result);
+    ck(rc == 0 && result.rc == 0, "guest-runner");
+    for (int i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
+        if (cx_fmt(row, sizeof row, "ROUTE_PASS\tfixture=%s\texecutors=portable,asm\toracle=native", cases[i])) { failed++; continue; }
+        if (cx_fmt(label, sizeof label, "guest-%s", cases[i])) { failed++; continue; }
+        ck(has_line(&result, row), label);
+    }
+    for (int i = 0; i < (int)(sizeof mutated / sizeof mutated[0]); i++) {
+        if (cx_fmt(row, sizeof row, "ROUTE_MUTATION_RED\tfixture=%s", mutated[i])) { failed++; continue; }
+        if (cx_fmt(label, sizeof label, "mutation-%s", mutated[i])) { failed++; continue; }
+        ck(has_line(&result, row), label);
+    }
+    if (result.err && result.errn) sy_eprintf("%.*s", (int)result.errn, result.err);
+    pr_free(&result);
+}
+
+int main(int argc, char **argv) {
+    if (argc > 2 || (argc == 2 && !tx_eqz(argv[1], "--native"))) return 2;
+    objects();
+    decisions();
+    text_rejects();
+    if (argc == 1) guest_cases();
+    sy_printf("CHECK_U14_2B_ROUTE passed=%d failed=%d\n", passed, failed);
+    return failed ? 1 : 0;
+}
