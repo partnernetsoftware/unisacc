@@ -25,6 +25,7 @@
 #pragma unisa use text.text
 #pragma unisa use text.fmt
 #pragma unisa use mem.heap
+#pragma unisa use mem.bytes
 #pragma unisa use cxlib.genkit
 
 #define TU_MAX 32
@@ -296,8 +297,58 @@ static void build(void) {
     add("}\n");
 }
 
+static int sync_chain_facts(void) {
+    size_t n = 0;
+    char *b = cx_read(g_chain, &n);
+    static char nb[65536];
+    long nl = 0, at = 0;
+    int t, u;
+    if (!b || n == 0) { if (b) mm_free(b); return -1; }
+    while (at < (long)n) {
+        long e = at;
+        while (e < (long)n && b[e] != '\n') e++;
+        long ln = e - at;
+        int skip = ((ln >= 12 && df_same(b + at, "root_target\t", 12)) ||
+                    (ln >= 10 && df_same(b + at, "tape_unit\t", 10)));
+        if (!skip) {
+            if (nl + ln + 1 >= (long)sizeof nb) { mm_free(b); return -1; }
+            if (ln > 0) mm_copy(nb + nl, sizeof nb - (size_t)nl, b + at, (size_t)ln);
+            nl += ln;
+            nb[nl++] = '\n';
+        }
+        at = e + 1;
+    }
+    mm_free(b);
+    for (t = 0; t < 6; t++) {
+        for (u = 0; u < g_nunits; u++) {
+            if (tx_eqz(g_units[u].c[9 + t], "S3")) {
+                char row[320];
+                if (cx_fmt(row, sizeof row, "root_target\t%s:%s\t%s\n", g_triples[t], g_units[u].c[1], g_units[u].c[2])) return -1;
+                long rl = tx_len(row, sizeof row);
+                if (nl + rl >= (long)sizeof nb) return -1;
+                mm_copy(nb + nl, sizeof nb - (size_t)nl, row, (size_t)rl);
+                nl += rl;
+            }
+        }
+    }
+    for (t = 0; t < 6; t++) {
+        for (u = 0; u < g_nunits; u++) {
+            if (tx_eqz(g_units[u].c[9 + t], "S3")) {
+                char row[320];
+                if (cx_fmt(row, sizeof row, "tape_unit\t%s:%s\t%s\n", g_triples[t], g_units[u].c[1], g_units[u].c[0])) return -1;
+                long rl = tx_len(row, sizeof row);
+                if (nl + rl >= (long)sizeof nb) return -1;
+                mm_copy(nb + nl, sizeof nb - (size_t)nl, row, (size_t)rl);
+                nl += rl;
+            }
+        }
+    }
+    nb[nl] = 0;
+    return sy_write_file(g_chain, nb, (size_t)nl, 0644);
+}
+
 int main(int argc, char **argv) {
-    int i, write = 0, check = 0, emit_chain = 0;
+    int i, write = 0, check = 0, emit_chain = 0, sync_chain = 0;
     cx_fmt(g_facts, sizeof g_facts, "%s", "exec/facts/tape-units.tsv");
     cx_fmt(g_sel, sizeof g_sel, "%s", "exec/facts/executor-selection.tsv");
     cx_fmt(g_chain, sizeof g_chain, "%s", "build/chain-facts.tsv");
@@ -306,15 +357,21 @@ int main(int argc, char **argv) {
         if (tx_eqz(argv[i], "--write")) write = 1;
         else if (tx_eqz(argv[i], "--check")) check = 1;
         else if (tx_eqz(argv[i], "--emit-chain-rows")) emit_chain = 1;
+        else if (tx_eqz(argv[i], "--sync-chain-facts")) sync_chain = 1;
         else if (tx_eqz(argv[i], "--facts") && i + 1 < argc) cx_fmt(g_facts, sizeof g_facts, "%s", argv[++i]);
         else if (tx_eqz(argv[i], "--sel") && i + 1 < argc) cx_fmt(g_sel, sizeof g_sel, "%s", argv[++i]);
         else if (tx_eqz(argv[i], "--chain-facts") && i + 1 < argc) cx_fmt(g_chain, sizeof g_chain, "%s", argv[++i]);
         else if (tx_eqz(argv[i], "--out") && i + 1 < argc) cx_fmt(g_out, sizeof g_out, "%s", argv[++i]);
-        else die("usage: --write|--check|--emit-chain-rows [--facts FILE] [--sel FILE] [--chain-facts FILE] [--out FILE]");
+        else die("usage: --write|--check|--emit-chain-rows|--sync-chain-facts [--facts FILE] [--sel FILE] [--chain-facts FILE] [--out FILE]");
     }
-    if (write + check + emit_chain != 1) die("usage: --write|--check|--emit-chain-rows");
+    if (write + check + emit_chain + sync_chain != 1) die("usage: --write|--check|--emit-chain-rows|--sync-chain-facts");
     if (load_sel()) die("executor-selection facts unreadable or malformed");
     if (load_units()) die("tape-units facts unreadable, malformed, duplicate, bad number, missing source, or bad stage");
+    if (sync_chain) {
+        if (sync_chain_facts()) die("sync build/chain-facts.tsv failed");
+        sy_printf("TAPE_UNITS\tSYNC_CHAIN\tfile=%s\tunits=%d\n", g_chain, g_nunits);
+        return 0;
+    }
     if (emit_chain) {
         int t, u;
         for (t = 0; t < 6; t++) {
