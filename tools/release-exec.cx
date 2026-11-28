@@ -1484,6 +1484,60 @@ static void check_decision_current(const char *dpath, const char *ver) {
     free(s);
     if (!ok) refuse("DECISION", "decision.txt does not reference candidate version");
 }
+/* The original Y1 changes ci_run_id. An accidental retry that only
+ * appended INDEX entries doesn't change this history lookup. */
+static int recover_y1(const char *subject) {
+    static const char *paths[] = {"release/candidate.tsv", "release/evidence.tsv", "release/decision.txt", 0};
+    char info[400], spec[160], committed[64], current[64];
+    char *last[] = {"git", "log", "-1", "--format=%H%x09%s", "HEAD", "--", "release/candidate.tsv", 0};
+    char *blob[] = {"git", "rev-parse", "--verify", spec, 0};
+    char *work[] = {"git", "hash-object", "--no-filters", "--", 0, 0};
+    if (run(last, 15, info, sizeof info)) refuse("Y1_PUSHED", "cannot inspect candidate history");
+    if (!info[0]) return 0;
+    char *tab = strchr(info, '\t');
+    if (!tab || tab - info != 40) refuse("Y1_PUSHED", "malformed candidate history");
+    *tab = 0;
+    if (!tx_eqz(tab + 1, subject)) return 0;
+    if (!is_hex(info, 40) || !x_candidate_ok(info)) refuse("Y1_PUSHED", "Y1 history does not select this candidate");
+    {
+        char shown[16384], id[32];
+        char *read[] = {"git", "show", spec, 0};
+        if (cx_fmt(spec, sizeof spec, "%s:%s", info, paths[0]) ||
+            run(read, 15, shown, sizeof shown)) refuse("Y1_PUSHED", "cannot read Y1 candidate");
+        const char *row = strchr(shown, '\n');
+        if (!row || !tab_field(row + 1, tlen(row + 1), 6, id, sizeof id))
+            refuse("Y1_PUSHED", "Y1 candidate missing ci_run_id");
+        if (!tx_eqz(id, runid)) return 0; /* a genuine redispatch needs a new Y1 */
+    }
+    for (int i = 0; paths[i]; i++) {
+        work[4] = (char *)paths[i];
+        if (cx_fmt(spec, sizeof spec, "%s:%s", info, paths[i]) ||
+            run(blob, 15, committed, sizeof committed) || !is_hex(committed, 40) ||
+            run(work, 15, current, sizeof current) || !tx_eqz(committed, current))
+            refuse("Y1_PUSHED", "landed Y1 bytes differ from checkout; restore the Y1 candidate, evidence and decision");
+    }
+    if (!pushed(info)) {
+        if (cur_step < from_step) refuse("Y1_PUSHED", "Y1 is local; resume from step 4 to push it");
+        char *push[] = {"sh", checkout_product, "tools/devsvc.cx", "--", "git", "push", info, 0};
+        (void)act(push, 55, 0, 0);
+        gate_main(); /* the remote may have advanced before the caller timed out */
+    }
+    if (!pushed(info)) refuse("Y1_PUSHED", "Y1 landed locally but has not reached origin/main");
+    if (cx_fmt(y1sha, sizeof y1sha, "%s", info)) die("Y1 SHA");
+    say("RECOVER", "Y1 already committed and pushed", y1sha);
+    return 1;
+}
+
+static void record_y1(void) {
+    char he[65], hd[65], rec[140];
+    sha_file("release/evidence.tsv", he);
+    sha_file("release/decision.txt", hd);
+    if (!he[0] || !hd[0] || cx_fmt(rec, sizeof rec, "%s:%s", he, hd))
+        refuse("Y1_PUSHED", "cannot hash Y1 evidence.tsv or decision.txt");
+    index_row("Y1-frozen", "-", rec, "sha256 of release/evidence.tsv:release/decision.txt at Y1; frozen until Y2");
+    index_row("Y1", "-", y1sha, "candidate ci_run_id, evidence, decision, notes, rollback");
+}
+
 static void step_y1(void) {
     char notes[200], msg[200], dp[4500], evpath[4500];
     cx_fmt(evpath, sizeof evpath, "release/evidence.tsv");
@@ -1496,6 +1550,7 @@ static void step_y1(void) {
     cx_fmt(msg, sizeof msg, "v%s Y1", cand.version);
     gate_main();
     if (index_ref("exec-4-Y1", "commit-Y1", y1sha, sizeof y1sha)) { show(dv, "DONE"); show(v, "DONE"); say("SKIP", "Y1 already recorded", y1sha); }
+    else if (!dry && recover_y1(msg)) record_y1();
     else if (cur_step < from_step) refuse("RESUME", "no Y1 recorded for a verify-only step");
     else {
         if (!tx_eqz(cand.ci_run_id, runid)) { if (dry) sy_printf("EDIT\t%d\tDRY\trelease/candidate.tsv ci_run_id=%s\n", cur_step, runid); else set_ci_run_id(); }
@@ -1505,15 +1560,16 @@ static void step_y1(void) {
         show(dv, "LOCAL");
         if (run_to(dv, 55, dp)) refuse("DECISION", "release-decide failed");
         check_decision_current(dp, cand.version);
-        if (act(v, 55, 0, 0)) refuse("Y1_PUSHED", "devsvc git commit Y1 failed");
+        int rc = act(v, 55, 0, 0);
         if (dry) { gate_deferred("Y1_PUSHED", "Y1 not created in --dry"); return; }
-        { char *g[] = {"git", "log", "-1", "--format=%H", "--", "release/candidate.tsv", 0}; if (run(g, 10, y1sha, sizeof y1sha)) refuse("Y1_PUSHED", "Y1 commit lookup"); }
-        index_row("Y1", "-", y1sha, "candidate ci_run_id, evidence, decision, notes, rollback");
-        { char he[65], hd[65], rec[140];
-          sha_file("release/evidence.tsv", he); sha_file("release/decision.txt", hd);
-          if (!he[0] || !hd[0]) refuse("Y1_PUSHED", "cannot hash Y1 evidence.tsv or decision.txt");
-          cx_fmt(rec, sizeof rec, "%s:%s", he, hd);
-          index_row("Y1-frozen", "-", rec, "sha256 of release/evidence.tsv:release/decision.txt at Y1; frozen until Y2"); }
+        if (rc) {
+            gate_main();
+            if (!recover_y1(msg)) refuse("Y1_PUSHED", "devsvc git commit Y1 failed; no matching commit found in history");
+        } else {
+            char *g[] = {"git", "log", "-1", "--format=%H", "--", "release/candidate.tsv", 0};
+            if (run(g, 10, y1sha, sizeof y1sha) || !pushed(y1sha)) refuse("Y1_PUSHED", "Y1 commit not found on origin/main");
+        }
+        record_y1();
     }
     if (!pushed(y1sha)) refuse("Y1_PUSHED", "Y1 is not an ancestor of origin/main");
     gate_pass("Y1_PUSHED", y1sha);

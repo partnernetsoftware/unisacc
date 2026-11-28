@@ -252,6 +252,15 @@ static int fake_unisacc(int argc, char **argv) {
                 sy_stat_t st;if(!sy_lstat(argv[i],&st) && st.kind=='d')return 2;
             }
             sy_printf("Y1_FIXTURE_REGULAR_FILES\n");
+            cx_fmt(q,sizeof q,"%s/y1-lost-after-push",fdir);
+            if (sy_exists(q)==1) {
+                char *add[]={"git","add","--","release/candidate.tsv","release/evidence.tsv","release/decision.txt",0};
+                char *commit[]={"git","-c","user.name=fixture","-c","user.email=f@localhost","-c","commit.gpgsign=false","commit","-qm",argv[mi+1],0};
+                char *push[]={"git","push","-q","origin","HEAD:main",0};
+                if(sh(add,".",0,0)||sh(commit,".",0,0)||sh(push,".",0,0))return 1;
+                if(put(fdir,"y1-pushed-without-reply","1"))return 1;
+                return 124;
+            }
         }
         sy_printf("OK\tfake devsvc\n"); return 0;
     }
@@ -408,6 +417,8 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     put(td, "state", "none"); put(td, "calls.log", "");
     cx_fmt(p, sizeof p, "%s/corrupt-download", td); rmrf(p);
     cx_fmt(p, sizeof p, "%s/readback-fail", td); rmrf(p);
+    cx_fmt(p, sizeof p, "%s/y1-lost-after-push", td); rmrf(p);
+    cx_fmt(p, sizeof p, "%s/y1-pushed-without-reply", td); rmrf(p);
     cx_fmt(p, sizeof p, "%s/fakecache", td); rmrf(p); { char *v[] = {"mkdir", "-p", p, 0}; sh(v, "/", 0, 0); }
     cx_fmt(p, sizeof p, "%s/advance-at-ci", td); rmrf(p);
     cx_fmt(p, sizeof p, "%s/advance-at-readback", td); rmrf(p);
@@ -857,11 +868,13 @@ static void part_b(void) {
        git("add","release/candidate.tsv",0,0,0,0,0) || git("commit","-qm","prior slot",0,0,0,0) ||
        git("push","origin","main",0,0,0,0) || git("rev-parse","HEAD",0,0,0,e1_head,sizeof e1_head) ||
        tlen(e1_head)!=40)die("changed X fixture");
+    if (git("update-ref","refs/tags/v0.0.99",e1_head,0,0,0,0)) die("overlapping version tag fixture");
     { char *oid = strstr(current, fx_head); if (!oid) die("E1 commit slot"); memcpy(oid, e1_head, 40); }
     if(put(fx,"release/candidate.tsv",current))die("changed X fixture");
     set_fx_chain_rev(e1_head);
     free(current);
     put(td,"readback-timeout-once","1");
+    put(td,"y1-lost-after-push","1");
     {char d[4500];cx_fmt(d,sizeof d,"%s/release/evidence/0.0.99/nested",fx);sy_mkdir(d,0700);}
     rc = rx(0, 0, 0, 0); c = calls();
     ck(git("ls-remote","--exit-code","--heads","origin","refs/heads/v0.0.99",0,0)==0,"E1.release-branch-created");
@@ -869,6 +882,13 @@ static void part_b(void) {
     cx_fmt(p,sizeof p,"%s/fresh-output-verified",td);
     ck(rc==0 && sy_exists(p)==1,"E1.retry-uses-new-output-keeps-first");
     ck(rc == 0 && has(out, "RELEASE_EXEC\tRESULT\tEXECUTED"), "E1.execute-ok");
+    cx_fmt(p,sizeof p,"%s/y1-pushed-without-reply",td);
+    const char *recovered_y1 = "RECOVER\t4\tY1 already committed and pushed\t";
+    ck(rc == 0 && sy_exists(p)==1 && has(out, recovered_y1), "E1.lost-Y1-reply-recovers-from-history");
+    if (!has(out,recovered_y1)) {
+        const char *y1=strstr(out,"STEP\t4\tY1");
+        if (y1) sy_printf("  Y1 trace: %.2000s\n",y1);
+    }
     if (rc) sy_printf("  rc=%d tail: %.600s\n", rc, out + (tlen(out) > 600 ? tlen(out) - 600 : 0));
     ck(c && ordered(c, seq, 12), "E1.external-order");
     ck(c && !has(c, "gh -R example/fixture release delete") && !has(c, "gh -R example/fixture release edit v0.0.99 --draft=true"), "E1.no-delete-no-rollback");
