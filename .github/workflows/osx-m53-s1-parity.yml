@@ -7,7 +7,7 @@ on:
         required: true
         type: string
       candidate_url:
-        description: HTTPS download URL of the v0.1.9 private-chain unisacc.com candidate APE
+        description: Same-repository release asset API URL of the candidate APE
         required: true
         type: string
       candidate_sha256:
@@ -15,13 +15,69 @@ on:
         required: true
         type: string
       candidate_receipt_url:
-        description: HTTPS URL of the trusted chain candidate receipt (PROMOTE_CHECK / candidate.tsv with rev and ape_sha)
+        description: Same-repository release asset API URL of the formal v3 chain receipt
         required: true
+        type: string
+      candidate_receipt_sha256:
+        description: Expected 64-hex lowercase SHA256 of the trusted chain receipt
+        required: false
         type: string
 permissions:
   contents: read
 jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    # Draft release assets require write access. This job only fetches and hashes.
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch and pin same-repository draft release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CANDIDATE_URL: ${{ inputs.candidate_url }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_RECEIPT_URL: ${{ inputs.candidate_receipt_url }}
+          CANDIDATE_RECEIPT_SHA256: ${{ inputs.candidate_receipt_sha256 }}
+        run: |
+          set -eu
+          mkdir -p osx-m53-input
+          printf '%s' "$CANDIDATE_SHA256" | grep -Eq '^[0-9a-f]{64}$'
+          if [ -n "$CANDIDATE_RECEIPT_SHA256" ]; then
+            printf '%s' "$CANDIDATE_RECEIPT_SHA256" | grep -Eq '^[0-9a-f]{64}$'
+          fi
+
+          REPO_ESC="$(printf '%s' "$REPO" | sed 's/[.[\*^$+?(){}|\\]/\\&/g')"
+          API_RE="^https://api\\.github\\.com/repos/${REPO_ESC}/releases/assets/[0-9]+$"
+          download_repo_asset() {
+            url="$1"
+            out_file="$2"
+            want_sha="$3"
+            if ! printf '%s' "$url" | grep -Eq "$API_RE"; then
+              echo "REFUSE untrusted URL outside repo release assets" >&2
+              return 1
+            fi
+            aid="${url##*/}"
+            api_dig="$(gh api "repos/${REPO}/releases/assets/${aid}" --jq '.digest')"
+            printf '%s' "$api_dig" | grep -Eq '^sha256:[0-9a-f]{64}$'
+            if [ -n "$want_sha" ]; then
+              test "$api_dig" = "sha256:${want_sha}"
+            fi
+            gh api -H "Accept: application/octet-stream" "repos/${REPO}/releases/assets/${aid}" > "$out_file"
+            got_dl="$(sha256sum "$out_file" | awk '{print $1}')"
+            test "sha256:${got_dl}" = "$api_dig"
+          }
+
+          download_repo_asset "$CANDIDATE_RECEIPT_URL" osx-m53-input/candidate-chain.rcpt "$CANDIDATE_RECEIPT_SHA256"
+          download_repo_asset "$CANDIDATE_URL" osx-m53-input/candidate-unisacc.com "$CANDIDATE_SHA256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: osx-m53-input-${{ github.run_id }}
+          path: osx-m53-input/
+          if-no-files-found: error
   parity:
+    needs: fetch
     strategy:
       fail-fast: false
       matrix:
@@ -36,25 +92,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_commit }}
-      - name: Verify HEAD commit, trusted chain candidate receipt, and download + hash private-chain candidate APE
+      - uses: actions/download-artifact@v4
+        with:
+          name: osx-m53-input-${{ github.run_id }}
+          path: osx-m53-input
+      - name: Verify HEAD commit, trusted chain candidate receipt, and hash private-chain candidate APE
         env:
           SOURCE_COMMIT: ${{ inputs.source_commit }}
-          CANDIDATE_URL: ${{ inputs.candidate_url }}
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
-          CANDIDATE_RECEIPT_URL: ${{ inputs.candidate_receipt_url }}
+          CANDIDATE_RECEIPT_SHA256: ${{ inputs.candidate_receipt_sha256 }}
         run: |
           set -eu
           mkdir -p osx-m53-s1-evidence
           printf '%s' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
           printf '%s' "$CANDIDATE_SHA256" | grep -Eq '^[0-9a-f]{64}$'
-          printf '%s' "$CANDIDATE_URL" | grep -Eq '^https://'
-          printf '%s' "$CANDIDATE_RECEIPT_URL" | grep -Eq '^https://'
           HEAD_SHA="$(git rev-parse HEAD)"
           test "$HEAD_SHA" = "$SOURCE_COMMIT"
-          curl -fsSL -o osx-m53-s1-evidence/candidate-chain.rcpt -- "$CANDIDATE_RECEIPT_URL"
-          grep -Eq "(^|[[:space:]])rev[=[:space:]]+${SOURCE_COMMIT}([[:space:]]|$)" osx-m53-s1-evidence/candidate-chain.rcpt
-          grep -Eq "(^|[[:space:]])ape_sha[=[:space:]]+${CANDIDATE_SHA256}([[:space:]]|$)" osx-m53-s1-evidence/candidate-chain.rcpt
-          curl -fsSL -o ./candidate-unisacc.com -- "$CANDIDATE_URL"
+          if [ -n "$CANDIDATE_RECEIPT_SHA256" ]; then
+            GOT_RECEIPT_SHA="$(shasum -a 256 osx-m53-input/candidate-chain.rcpt | awk '{print $1}')"
+            test "$GOT_RECEIPT_SHA" = "$CANDIDATE_RECEIPT_SHA256"
+          fi
+          cp osx-m53-input/candidate-chain.rcpt osx-m53-s1-evidence/candidate-chain.rcpt
+          awk -F '\t' -v rev="$SOURCE_COMMIT" -v sha="$CANDIDATE_SHA256" '
+            $1 == "version"       { versions++; if (NF != 2 || $2 != "3") bad = 1 }
+            $1 == "rev"           { revs++; if (NF != 2 || $2 != rev) bad = 1 }
+            $1 == "candidate_sha" { shas++; if (NF != 2 || $2 != sha) bad = 1 }
+            END { exit(bad || versions != 1 || revs != 1 || shas != 1) }
+          ' osx-m53-s1-evidence/candidate-chain.rcpt
+          mv osx-m53-input/candidate-unisacc.com ./candidate-unisacc.com
           chmod +x ./candidate-unisacc.com
           GOT_SHA="$(shasum -a 256 ./candidate-unisacc.com | awk '{print $1}')"
           test "$GOT_SHA" = "$CANDIDATE_SHA256"
