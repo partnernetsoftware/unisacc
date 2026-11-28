@@ -48,26 +48,7 @@
 
 ## 5. 时限与耗时
 
-0.0.48 实测：
-
-| 项 | 实测 | 上限 |
-|---|---|---|
-| Linux whole-o | 36–41 s | 60 s |
-| Win whole-o | 70–83 s | 120 s（`/usr/bin/timeout --signal=KILL 120`；`tools/bound` 只接受 1..60） |
-| Mac A+B | 97–100 s（A 51–57 s） | 贴 60 s 线 |
-| 候选构造总计 | 约 2 小时 | 0.0.49 目标压缩 |
-
-0.0.49 实测（`build/phase-times.tsv`，提交 `022caf53b1`；120 秒例外已撤销，单子进程 ≤60s、分相子相 ≤45s）：
-
-| 项 | 实测 | 出处 |
-|---|---|---|
-| 131 作业波 | 276.89 s | 022caf53b1 |
-| 42 网全键验证 | 7.18 s | 022caf53b1 |
-| Linux gen1 whole-o | lnx/x86_64 61.338 s（内 slice 45.408 s）、lnx/arm64 61.079 s | phase-times 第 51、53 行 |
-| Mac/Win 分相 | Mac Intel B 相构造 43.138 s（贴 45 s）；Win 三相（如 g3 win/x86_64 front2 6.510 s） | 发布说明「已知限制」；phase-times 第 147 行 |
-| S9 提交档 | 255.13 s + 61.94 s（两 step），聚合 31.01 s | 022caf53b1 |
-| 两代不动点并行端到端 | UNMEASURED | phase-times 第 11、12 行 |
-| 冻结 -> 公开 | 十余小时（计算之和约 31 分钟） | 发布说明；计划 §0 |
+通用时限和具名例外以 `AGENTS.md` 的测试与性能规则为准。阶段耗时和超限整改见 `build/phase-times.tsv`。旧版本的实测与当时适用的时限见[历史记录](archive/prd-records-2026-11-28.md)。
 
 ## 5b. 沿用的流程条目(2026-11-22 自 plans/v0.0.83、v0.0.84、v0.0.85、v0.0.86、v0.0.87、v0.0.88 摘出;原文逐字,前三份计划已归档到 archive/plans-pre086/,后三份已归档到 archive/plans-pre090/)
 

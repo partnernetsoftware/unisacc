@@ -50,7 +50,9 @@ cx 架构是 unisacc 成功的核心理念之一(其余如 nn 以网换逻辑、
 
 ## 直接使用自身体系
 
-- 默认直接运行 `sh ./unisacc.com FILE.cx -- ARGS`；默认即-run。不要习惯性先编译落盘再运行。
+- 已安装 `cx` 时直接用 `cx FILE.cx -- ARGS`，也用它调用 devsvc。需要指定共享检出的启动器或复现指定候选时，用对应的 `sh PATH/unisacc.com FILE.cx -- ARGS`。
+
+- 未安装 `cx` 时运行 `sh ./unisacc.com FILE.cx -- ARGS`；两种入口默认即 -run。不要习惯性先编译落盘再运行。
 - 新`.cx`不手写`#include`；使用已实现的`#pragma unisa module/use`模块接口和隐式运行库。C基础实现和归档源码不因此改写。
 - 日常编辑、调度、构造和校验用`.cx`；不新增Python算法或shell算法。兼容shell仅作薄入口，遗留Python依赖必须明确记录。
 - **分析脚本也用 `.cx`，不论入库与否**（项目所有者 2026-11-08）：一次性分析、子代理取证脚本同样写 `.cx`，目的是暴露 `cx/`、`ext/`、`unisa/`（库包仓）缺哪些库包。写 `.cx` 时遇到缺的能力（TSV/文本扫描/调用图/哈希等），在 `build/pkg-gaps.tsv` 记一行（need、临时做法、建议归属 cx/ext/unisa），不退回 Python。

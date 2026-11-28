@@ -366,13 +366,6 @@ R75/R78/R69/R69.6/R79/R81 等仍跟踪项已归档全文于 archive/prd_mempalac
 - 若 0.1.0 起链后失败:保留链目录与 exit.tsv 原行,按 R37 记失败节点,不改写 0.1.0 的 strict 表。
 - 本决定块回滚:删本条并恢复 108/109/125 原版本序;已公开的 107 证据不动。
 
-## 账本:0.0.107 起链(2026-11-25)
-
-- 链起 02:49:02 +0800(epoch 1795546142):REV=28b6a518fe9fac6b117f31adeb25e1c8ab51701f(车树 F,v0.0.107 已推 origin);guard=1984485 pid=1984486 pgid=1984486;deadline_s=5400 hard_s=6000;输出 ~/.cache/unisacc/chains/bg-b1/28b6a518fe9fac6b117f31adeb25e1c8ab51701f。
-- 冻结:main 上 0.0.107-FREEZE 提交 6e4f8d9a9c(base=1fa88fbf46,deadline 07:30);车树 F 重写冻结行续期到 08:00(门 23 要求最后编号提交 e2f0539e2a 为冻结文件提交祖先)。
-- 起链前红两处:门 20(导出已核 identity helper,sha 00aa0909a219)与门 23(上条);首次 bg-candidate start 被外层 58 秒限在严格 preflight 阶段中断(链未起),重起放后台限 300 秒;chain-ready 全量第二轮 READY yes failed=none。
-- 首窗预期 rc=124 各一次,按 S1 在 2 分钟内续跑;第 30 分钟完成窗数小于 110 改保守档。
-
 ## 决定:0.0.xx 系列停工,旧分支改名素材(2026-11-25 13:16,cc 执行)
 - 0.0.xx 版本系列已停,不再接受提交;旧未合并分支 v0.0.102、103、104、108、123、125 已改名为 src/v0.0.NN(哈希不变),只作重放素材来源;新开发只在 v0.1.x 工作树(.claude/worktrees/v0.1.N,分支 v0.1.N)。0.0.108 的 9 个提交由 0.1.1 重放(见 plans/v0.1.1 与 research/agyneon/v011-impl-prep.md);0.0.109 前端 B2 补丁对应 0.1.2,0.0.125 对应 0.1.3,0.0.126 对应 0.1.4。分支去向与状态台账见 research/ccogweco/branch-ledger.md。回滚:git branch -m src/v0.0.NN v0.0.NN。
 
@@ -382,13 +375,6 @@ R75/R78/R69/R69.6/R79/R81 等仍跟踪项已归档全文于 archive/prd_mempalac
 - 决定(依据 fable 两页 v01x-flow-proposal.md 与 v011-v012-task-tree.md):(1)0.1.1 之前先开预备窗口 P0(目标 150 分钟,只落 main,出口=以 0.1.1 版号离线彩排全绿);(2)四趟产品车不合并:0.1.1 诊断定位(收窄 c15/c16/c17/-o 警告加 diag-contract 基线下调,目标 130 分钟)、0.1.2 前端 B2(120 分钟线起)、0.1.3 进程生命周期、0.1.4 转发桩容量;(3)入车条件=P0 出口彩排全绿;(4)硬停手线:同车第 2 次产品红、尾段(预跑止到 X)超 20 分钟;120/130 分钟为目标线,超线记未达标并复盘,不单独停车;(5)车前 60 分钟门工具路径零变化(静默窗);(6)人工补救计数:0.1.0=5,0.1.1 目标不超 1,0.1.2 目标 0。
 - 依据与证据:0.1.0 起车缺陷(worktree 与 release-exec 不认三段版本、version-seq 读回按行序、batch-domains 被 precommit 跳过 query-only、cxtrunc 与头模式误登记)、预跑三次人工补救与四次工具红停(W0000 冷首窗、keep-going 漏传、W0212 env-semantics 到期日、W0217 xunit-fnptr 版本行硬编码,W0088/W0111 夹具缺 version-seq)见 research/agyneon/v010-car-structural-lessons.md、research/agy-h/chain-to-public-010.tsv、research/ccogweco/prd-decision-block-fable-flow.md。
 - 回滚:P0 失败则按旧流程发 0.1.1 并复盘;本决定块可由下一次决定块取代。
-
-## 账本:0.1.0 起链(2026-11-25)
-
-- 链起 08:59:43 +0800(epoch 1795568383):REV=a11d28fc0a61939ee71345d732a7dcf205b261f1(车树 F,v0.1.0 零改动封板车,SOURCES_SID=37ff46cd02171c8ad2d3ba04dd084c296f5290a992077f8935e8b853e67d3238);guard=570322 pid=570323 pgid=570323;deadline_s=9000 hard_s=9600;输出 ~/.cache/unisacc/chains/bg-b1/a11d28fc0a61939ee71345d732a7dcf205b261f1。
-- 冻结与前置:main 上 0.1.0-FREEZE 提交 c26d9f47e8(base=eb57262f30,deadline 12:00 epoch 1795579200),车树 F=a11d28fc0a;ompgpt 三项封板硬断言(SOURCES_SID、CLOSURE、FREEZE_METADATA added=1 deleted=0)全 PASS;env -i 下 chain-ready --version 0.1.0 全 23 门 PASS(READY yes failed=none 133666)。
-- 链止 09:26:30 +0800(epoch 1795569990,耗时 26.8m = 1607s):EXIT rc=0 why=exited;APE=b7cae17b1ae557a4907247e3168db56925504819f98d15f1b75a2da2de8fa97f(8991230 B,unisacc 0.1.0);fixedpoint 四同 objects=same(102) kernels=same(2) slices=same(6) product=same package=c4120564b66c2dbc540644c98fce10ee0665cc996197de5b4c72aebdb15f8a24,六目标 g2/g3 6/6 SAME(FIXEDPOINT_EVIDENCE PASS compare_attempt=245)。
-- 预跑起 09:29:39 +0800(epoch 1795570179,旧 pid=817099 因 W0000=module-units-limits 冷 kit/材料连续两次 58041ms rc=124 于 09:32:30 PRERUN_STOP 退出);按 cc 放行将 W0000 改为 module-units-forward(module-units-limits 移入 W0244 normal 窗)并在同 frozen-root 与同布局 tree-6cve4rtr 手动预热 PASS(elapsed_ms=25332)后,于 09:37:31 +0800(epoch 1795570651,pid=872413)以 --resume 重起,W0000..W0021 全 PASS(rc=0);W0022(precommit-list-cap,设计性贴限批)两次 58037/58034ms rc=124 因未传 --keep-going 于 09:47:30 PRERUN_STOP,按 cc 放行保留原 443B strict-W0022.tsv、在 load1=1.43 同布局外层 timeout 75s 单跑产出 strict-W9922-precommit-list-cap.tsv(UNKNOWN ms=55587 transport=-1 assertions=UNMEASURED)与 done.W0022(fail-kept=1)后,于 09:52:02 +0800(epoch 1795571522,pid=964623)带 --keep-going --resume 从 W0023 续跑至 W0212;W0212(env-semantics)因 tests/env-semantics.tsv:22-29 八行 expires=0.0.110 被 0.1.0 版号跨过红停,写 done.W0212(fail-kept=1)于 10:44:04(epoch 1795574644,pid=1303501)从 W0213 续跑至 W0217;W0217(xunit-fnptr)因 tools/check-xunit-fnptr.cx:97 硬编码 tx_find("unisacc 0.0.",12) 红停(rc=2),经 cc 裁定写 done.W0217(fail-kept=1,保留 strict-W0217.tsv 原件)并并入四文件路径 B-t 补丁后,于 10:47:13 +0800(epoch 1795574833,pid=1335474)从 W0218 续跑余 27 窗并于 10:57:40 达 245/245 DONE(PRERUN_RUN status=DONE ran=27 skipped=218);S2 补跑 tsv-lint-root:旧件 strict-W9923-tsv-lint-root.tsv(UNKNOWN ms=55557 load1=1.68,因外层 75s 超时截断于次轮重试无 SUMMARY 行,误清后从 cat 日志还原 restored-from-report,sha256=58683c81163a8a7c18eddb314b23f34b7b8cf67e533adc05e87b6a5811c4e1ab)由同布局热态单跑 strict-W9923b-tsv-lint-root.tsv(PASS ms=11733 load1=1.83 assertions=2,sha256=d99db704c32f0dca8b5f2bf6c78763cc06f47a622b9885f58f4aae407467b0a9)折叠为 SUPERSEDED;输出 ~/.cache/unisacc/prerun/v0.1.0-a11d28fc0a。
 
 # v0.1.3 记忆宫殿留痕终稿(已公开;未入仓)
 

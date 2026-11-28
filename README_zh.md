@@ -16,6 +16,8 @@ section correspondence (id -> English heading -> Chinese heading):
 
 C99 编译器,六个目标 {Linux, macOS, Windows} x {x86-64, arm64}:自己的编码器直接写出 ELF、Mach-O(ad-hoc 签名)、PE,能自举,整个产品是一个文件 `unisacc.com`。默认产品是模型驱动的:事实表 -> 生成器 -> 通用 VM 上执行的转移/动作程序,不是训练所得。当前版本、资格与已知缺口不在本页,见下表的 prd 系列文档与发布页。
 
+我们认为，许多现有的 C99 和 POSIX 软件可以借鉴 Rust 的设计理念，无需迁移到 Rust。我们用神经网络（NN）实现编译器逻辑，同时留在 C99 和 POSIX 生态中。cx 借鉴 Rust 的模块化和内存安全设计，明确模块边界、所有权和生命周期，并在运行时检查句柄和访问边界。
+
 <a id="builtin"></a>
 ## 内置能力
 

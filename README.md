@@ -16,6 +16,8 @@ section correspondence (id -> English heading -> Chinese heading):
 
 A C99 compiler for six targets, {Linux, macOS, Windows} x {x86-64, arm64}: its own encoder writes ELF, Mach-O (ad-hoc signed) and PE directly, it is self-hosting, and the whole product is a single file, `unisacc.com`. The default product is model-driven: fact tables -> generators -> transition/action programs executed on a generic VM; nothing is trained. The current version, its qualification status and known gaps are not on this page; see the prd documents in the table below and the releases page.
 
+We believe many existing C99 and POSIX projects can benefit from Rust's design ideas without migrating to Rust. We use neural networks (NNs) to implement compiler logic while keeping the project in the C99 and POSIX ecosystem. In cx, we learn from Rust's approach to modularity and memory safety. We make module boundaries, ownership and lifetimes explicit, and use runtime checks for handles and bounds.
+
 <a id="builtin"></a>
 ## Built-in capabilities
 
