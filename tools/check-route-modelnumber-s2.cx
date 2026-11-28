@@ -26,8 +26,8 @@
 static char g_tmp[512], g_so[600]; static char *g_sl; static long g_sln; static long g_dlen, g_inoff;
 static void *g_asm_run, *g_asm_bind, *g_asm_disp;
 static int g_fail;
-static long slen(const char *s) { long n = 0; while (s && s[n]) n++; return n; }
-static unsigned long long rd(const unsigned char *p) { unsigned long long v = 0; for (int i = 7; i >= 0; i--) v = (v << 8) | p[i]; return v; }
+static long rmn_value_length(const char *s) { long n = 0; while (s && s[n]) n++; return n; }
+static unsigned long long rmn_read_u64(const unsigned char *p) { unsigned long long v = 0; for (int i = 7; i >= 0; i--) v = (v << 8) | p[i]; return v; }
 static int has_bytes(const unsigned char *b, long n, const char *lit, long ln) {
     for (long i = 0; i + ln <= n; i++) if (!memcmp(b + i, lit, (size_t)ln)) return 1;
     return 0;
@@ -44,7 +44,7 @@ static int bss_equal(const unsigned char *a, const unsigned char *b, long dlen, 
     }
     return 1;
 }
-static int build_slice(const char *guest, const char *tag, const char *abi) {
+static int rmn_build_slice(const char *guest, const char *tag, const char *abi) {
     char asm_p[700], sl_out[700], prod[64]; char *a1[9], *a2[8];
     if (cx_fmt(prod, sizeof prod, "%s%s", "./unisacc", ".com")) return -1;
     if (cx_fmt(asm_p, sizeof asm_p, "%s/%s.s", g_tmp, tag) || cx_fmt(sl_out, sizeof sl_out, "%s/%s.tapeslice", g_tmp, tag)) return -1;
@@ -55,9 +55,9 @@ static int build_slice(const char *guest, const char *tag, const char *abi) {
     { size_t n = 0; char *b = cx_read(sl_out, &n); if (!b || n < 216) { if (b) mm_free(b); return -1; }
       if (!has_bytes((const unsigned char *)b, (long)n, abi, (long)strlen(abi))) { mm_free(b); return -1; }
       g_sl = b; g_sln = (long)n;
-      g_dlen = (long)rd((unsigned char *)b + 64 + 24 + 12);
-      { long boff = (long)rd((unsigned char *)b + 64 + 48 + 4);
-        g_inoff = (long)(((unsigned long long)g_dlen + 7ULL) & ~7ULL) + (long)rd((unsigned char *)b + boff); }
+      g_dlen = (long)rmn_read_u64((unsigned char *)b + 64 + 24 + 12);
+      { long boff = (long)rmn_read_u64((unsigned char *)b + 64 + 48 + 4);
+        g_inoff = (long)(((unsigned long long)g_dlen + 7ULL) & ~7ULL) + (long)rmn_read_u64((unsigned char *)b + boff); }
       return 0; }
 }
 static int setup_asm(void) {
@@ -77,14 +77,14 @@ static long call_asm(const unsigned long long *args) { unsigned long a0 = (unsig
 /* one executor run over REQ (header + payload); returns the guest return value, fills RES and the arena. */
 static int run_one(int asm_mode, const unsigned char *req, long reqn, unsigned long long res[5], unsigned char **mem_out, long *lim_out) {
     unsigned char *slice = (unsigned char *)g_sl;
-    unsigned long long doff = rd(slice + 64 + 24 + 4), dlen = rd(slice + 64 + 24 + 12);
-    unsigned long long boff = rd(slice + 64 + 48 + 4), bsz = rd(slice + boff);
+    unsigned long long doff = rmn_read_u64(slice + 64 + 24 + 4), dlen = rmn_read_u64(slice + 64 + 24 + 12);
+    unsigned long long boff = rmn_read_u64(slice + 64 + 48 + 4), bsz = rmn_read_u64(slice + boff);
     unsigned long long daln = (dlen + 7ULL) & ~7ULL, inoff = daln + bsz, argat, argoff, lim, ibcap, args[12], *ga, *blk;
     unsigned char *mem, *ibm; long rc; int i;
     /* 64 KiB between the input window and the argument block: the executor's guest stack grows down from there */
     argat = (inoff + (unsigned long long)reqn + 65536ULL + 7ULL) & ~7ULL; argoff = argat + 64ULL; lim = argoff + 65536ULL;
     if (lim > 0x4000000ULL) return -2;
-    ibcap = (rd(slice + 76) >> 3) + 1ULL;
+    ibcap = (rmn_read_u64(slice + 76) >> 3) + 1ULL;
     mem = (unsigned char *)mm_alloc((long)lim); ibm = (unsigned char *)mm_alloc((long)ibcap);
     if (!mem || !ibm) return -2;
     mm_fill(mem, (long)lim, 0, (long)lim); mm_fill(ibm, (long)ibcap, 0, (long)ibcap);
@@ -184,7 +184,7 @@ static int build_mutant(const char *from, const char *to, const char *tag, const
       mm_free(p); }
     free(b);
     (void)av;
-    return build_slice(dst, tag, abi);
+    return rmn_build_slice(dst, tag, abi);
 }
 /* ---------------- route (cxt_text slice) ---------------- */
 static long mkroute(unsigned char *b, long cap, int has, int mode, int ns, int warn, int level, int rcap,
@@ -255,7 +255,7 @@ int main(int argc, char **argv) {
     for (i = 1; i < argc; i++) if (!strcmp(argv[i], "--acceptance") && i + 1 < argc) unit = argv[++i];
     if (setup_asm()) { sy_eprintf("REFUSE build tapemode\n"); (void)sy_remove_all(g_tmp); return 2; }
     if (!strcmp(unit, "modelnumber")) {
-        if (build_slice("exec/tape/guests/modelnumber_guest.cx", "mn", "MNUMABI1")) { sy_eprintf("REFUSE build modelnumber\n"); (void)sy_remove_all(g_tmp); return 2; }
+        if (rmn_build_slice("exec/tape/guests/modelnumber_guest.cx", "mn", "MNUMABI1")) { sy_eprintf("REFUSE build modelnumber\n"); (void)sy_remove_all(g_tmp); return 2; }
         int ok = 1;
         { unsigned char p[2] = {0x01, 0}; long long c, k, v; native_value(4, 1, p, 1, 0, 777, &c, &k, &v);
           ok &= fixture("modelnumber", "zigzag-minus-one", 4, 1, 1, 0, 777, p, 1, c, k, v, 1); }
@@ -295,7 +295,7 @@ int main(int argc, char **argv) {
             if (rcp == rca && (cp != 8 || up != 2 || vp != 777)) sy_printf("I4_MUTATION_RED\tunit=modelnumber\tmutant=null-as-empty\tfixture=true-null-length-4\n");
             else { g_fail++; sy_printf("FAIL\troute-modelnumber-s2\tmutant=null-as-empty\tfixture=true-null-length-4\n"); }
             if (mp) mm_free(mp); if (ma) mm_free(ma); mm_free(req);
-            build_slice("exec/tape/guests/modelnumber_guest.cx", "mn", "MNUMABI1");   /* restore the slice */
+            rmn_build_slice("exec/tape/guests/modelnumber_guest.cx", "mn", "MNUMABI1");   /* restore the slice */
         } else { g_fail++; sy_printf("FAIL\troute-modelnumber-s2\tmutant=null-as-empty\tbuild\n"); }
         if (build_mutant("if (plen < 0 || plen > MN_ZCAP) return 127;", "if (plen < 0 || plen > MN_ZCAP + 1) return 127;", "mnzcap", "MNUMABI1") == 0) {
             unsigned char *p = (unsigned char *)mm_alloc(4097); unsigned char *req = (unsigned char *)mm_alloc(64 + 4097 + 8);
@@ -325,7 +325,7 @@ int main(int argc, char **argv) {
             if (rcp == rca && (long long)rp[1] != 127) sy_printf("I4_MUTATION_RED\tunit=modelnumber\tmutant=short-block\tshort-block-plen\n");
             else { g_fail++; sy_printf("FAIL\troute-modelnumber-s2\t%s\n", "mut-short-block"); }
             if (mp) mm_free(mp); if (ma) mm_free(ma); mm_free(req);
-            build_slice("exec/tape/guests/modelnumber_guest.cx", "mn", "MNUMABI1");
+            rmn_build_slice("exec/tape/guests/modelnumber_guest.cx", "mn", "MNUMABI1");
         } else { g_fail++; sy_printf("FAIL\troute-modelnumber-s2\t%s\n", "build-short-block"); }
         if (build_mutant("(plen >= 1 && payload) ? mn_hex(payload[0]) : -1", "(plen >= 1) ? mn_hex(payload[0]) : -1", "mnhexnull", "MNUMABI1") == 0) {
             unsigned char *req = (unsigned char *)mm_alloc(80), *mp = 0, *ma = 0; unsigned long long rp[5], ra[5]; long lim = 0; long rn;
@@ -334,14 +334,14 @@ int main(int argc, char **argv) {
             if (rcp == rca && ((long long)rp[1] != -1 || rp[0] != 0)) sy_printf("I4_MUTATION_RED\tunit=modelnumber\tmutant=hex-null-input\thex-null-input\n");
             else { g_fail++; sy_printf("FAIL\troute-modelnumber-s2\t%s\n", "mut-hex-null"); }
             if (mp) mm_free(mp); if (ma) mm_free(ma); mm_free(req);
-            build_slice("exec/tape/guests/modelnumber_guest.cx", "mn", "MNUMABI1");
+            rmn_build_slice("exec/tape/guests/modelnumber_guest.cx", "mn", "MNUMABI1");
         } else { g_fail++; sy_printf("FAIL\troute-modelnumber-s2\t%s\n", "build-hex-null"); }
         sy_printf("ROUTE_MODELNUMBER_S2\tunit=modelnumber\tfailed=%d\n", g_fail);
         (void)sy_remove_all(g_tmp);
         return g_fail ? 1 : 0;
     }
     if (!strcmp(unit, "route")) {
-        if (build_slice("exec/tape/guests/route_guest.cx", "rt", "ROUTEA2B1")) { sy_eprintf("REFUSE build route\n"); (void)sy_remove_all(g_tmp); return 2; }
+        if (rmn_build_slice("exec/tape/guests/route_guest.cx", "rt", "ROUTEA2B1")) { sy_eprintf("REFUSE build route\n"); (void)sy_remove_all(g_tmp); return 2; }
         { const char *t = "lnx/x86_64"; rt_fixture("warn-multi-object-negative-opt", (const unsigned char *)t, 10, 1, 5, 2, 1, -2, 64, 1, 0, 32); }
         { rt_fixture("true-null-length-4", 0, 4, 0, 5, 1, 0, 0, 64, 1, 5, 0);
           sy_printf("I4_GOLD\tunit=route\tfixture=true-null-length-4\tnative_rc=5\n"); }
@@ -371,7 +371,7 @@ int main(int argc, char **argv) {
             if (rcp == rca && (long long)rp[1] != 5) sy_printf("I4_MUTATION_RED\tunit=route\tmutant=null-as-empty\tfixture=true-null-length-4\n");
             else { g_fail++; sy_printf("FAIL\troute-modelnumber-s2\tunit=route\tmutant=null-as-empty\trc=%d/%d\tguest=%llu/%llu\tstatus=%llu/%llu\n", rcp, rca, rp[1], ra[1], rp[0], ra[0]); }
             if (mp) mm_free(mp); if (ma) mm_free(ma); mm_free(req);
-            build_slice("exec/tape/guests/route_guest.cx", "rt", "ROUTEA2B1");
+            rmn_build_slice("exec/tape/guests/route_guest.cx", "rt", "ROUTEA2B1");
         } else { g_fail++; sy_printf("FAIL\troute-modelnumber-s2\tunit=route\tmutant=null-as-empty\tbuild\n"); }
         if (build_mutant("if (tlen < 0 || tlen >= TEXT_ZCAP) return 127;", "if (tlen < 0 || tlen >= TEXT_ZCAP + 1) return 127;", "rtzcap", "ROUTEA2B1") == 0) {
             unsigned char *p = (unsigned char *)mm_alloc(64), *req = (unsigned char *)mm_alloc(640);
