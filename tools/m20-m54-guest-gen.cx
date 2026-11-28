@@ -1,0 +1,143 @@
+/* tools/m20-m54-guest-gen.cx -- generate the pure m20/m54 tape guests from the facts.
+ * m20: exec/facts/tape-shape.tsv (72 opcode names and shapes, comma-less) -> names/shapes arrays.
+ * m54: exec/facts/pp-targets.tsv (os/arch cells in file order) -> cells array.
+ * Usage: sh ./unisacc.com tools/m20-m54-guest-gen.cx -- --write|--check [ROOT]
+ */
+#pragma unisa use sys.fs
+#pragma unisa use sys.io
+#pragma unisa use mem.bytes
+#pragma unisa use mem.heap
+#pragma unisa use text.text
+
+static int eq(const char *a, long n, const char *b) { long i = 0; while (i < n && b[i]) { if (a[i] != b[i]) return 0; i++; } return i == n && b[i] == 0; }
+static char *slurp(const char *p, size_t *n) { return (char *)cx_read(p, n); }
+
+int main(int argc, char **argv) {
+    const char *root = ".", *mode = 0; int i;
+    for (i = 1; i < argc; i++) { if (eq(argv[i], (long)strlen(argv[i]), "--write") || eq(argv[i], (long)strlen(argv[i]), "--check")) mode = argv[i]; else root = argv[i]; }
+    if (!mode) { sy_eprintf("usage: --write|--check [ROOT]\n"); return 2; }
+    { size_t tn = 0, pn = 0; char p[1200], op[1200]; char *tb, *pb;
+      long at, nn = 0, cn = 0; char names[72][24], shapes[72][8], cells[6][16];
+      if (cx_fmt(p, sizeof p, "%s/exec/facts/tape-shape.tsv", root)) return 2;
+      tb = slurp(p, &tn); if (!tb) { sy_eprintf("read failed: %s\n", p); return 2; }
+      for (at = 0; at < (long)tn; ) {
+          long e = at; while (e < (long)tn && tb[e] != '\n') e++;
+          if (e > at && tb[at] != '#') {
+              long fo = 0, fl = 0, so = 0, sl = 0;
+              if (!tx_field(tb + at, e - at, '\t', 0, &fo, &fl) && fl > 0 && fl < 24 &&
+                  !tx_field(tb + at, e - at, '\t', 1, &so, &sl) && sl >= 0 && nn < 72) {
+                  long k = 0; mm_copy(names[nn], sizeof names[nn], tb + at + fo, (size_t)fl); names[nn][fl] = 0;
+                  for (long j = 0; j < sl && k < 7; j++) if (tb[at + so + j] != ',') shapes[nn][k++] = tb[at + so + j];
+                  shapes[nn][k] = 0; nn++;
+              }
+          }
+          at = e + 1;
+      }
+      mm_free(tb);
+      if (nn != 72) { sy_eprintf("tape-shape.tsv: %ld opcodes, expected 72\n", nn); return 2; }
+      if (cx_fmt(p, sizeof p, "%s/exec/facts/pp-targets.tsv", root)) return 2;
+      pb = slurp(p, &pn); if (!pb) { sy_eprintf("read failed: %s\n", p); return 2; }
+      for (at = 0; at < (long)pn; ) {
+          long e = at; while (e < (long)pn && pb[e] != '\n') e++;
+          if (e > at && pb[at] != '#') {
+              long o0 = 0, l0 = 0, o1 = 0, l1 = 0;
+              if (!tx_field(pb + at, e - at, '\t', 0, &o0, &l0) && l0 > 0 &&
+                  !tx_field(pb + at, e - at, '\t', 1, &o1, &l1) && l1 > 0 && cn < 6) {
+                  long k = 0;
+                  for (long j = 0; j < l0 && k < 15; j++) cells[cn][k++] = pb[at + o0 + j];
+                  cells[cn][k++] = '/';
+                  for (long j = 0; j < l1 && k < 15; j++) cells[cn][k++] = pb[at + o1 + j];
+                  cells[cn][k] = 0; cn++;
+              }
+          }
+          at = e + 1;
+      }
+      mm_free(pb);
+      if (cn != 6) { sy_eprintf("pp-targets.tsv: %ld cells, expected 6\n", cn); return 2; }
+      { static char out[65536]; long on = 0; int bad = 0;
+        const char *m20_head =
+"/* Pure zero-syscall tape guest for m20.o (compiler.tapeshape).\n"
+" * Zero unisa-use imports. ABI tag in DATA: \"M20ABI1\".  Request block [ptr,len]:\n"
+" * 0 op (1)  4 idx (i32)  8 has_input (0 -> real NULL input)  12 declared_len (u32)\n"
+" * 32 out_name_len  36 out_shape_len  128.. name  384.. shape\n"
+" * Guest wire cap: declared_len <= 256, else 127 with no output. */\n"
+"#define M20_WIRE 256\n";
+        const char *m20_tail =
+"int main(int argc, char **argv) {\n"
+"    const char *abi = \"M20ABI1\";\n"
+"    const unsigned long long *ba; unsigned char *d; long len; int op, idx, has; unsigned dl;\n"
+"    if (abi[0] != 'M' || argc < 2) return 127;\n"
+"    ba = (const unsigned long long *)argv[1]; d = (unsigned char *)ba[0]; len = (long)ba[1];\n"
+"    if (!d || len < 64) return 127;\n"
+"    op = d[0]; idx = (int)(unsigned)d[4] | ((int)(unsigned)d[5] << 8) | ((int)(unsigned)d[6] << 16) | ((int)(unsigned)d[7] << 24);\n"
+"    has = d[8]; dl = (unsigned)d[12] | ((unsigned)d[13] << 8) | ((unsigned)d[14] << 16) | ((unsigned)d[15] << 24);\n"
+"    if (op != 1) return 126;\n"
+"    if (dl > M20_WIRE) return 127;                 /* guest wire cap before any lookup */\n"
+"    if (!has) return 1;                            /* real NULL input: refused, no output */\n"
+"    if (idx < 0 || idx >= 72) return 1;            /* opcode-72-refused / opcode-negative */\n"
+"    { const char *nm = m20_names[idx]; const char *sh = m20_shapes[idx]; long k = 0;\n"
+"      while (nm[k]) { d[128 + k] = (unsigned char)nm[k]; k++; } d[128 + k] = 0;\n"
+"      { long n2 = k; k = 0; while (sh[k]) { d[384 + k] = (unsigned char)sh[k]; k++; } d[384 + k] = 0;\n"
+"        d[32] = (unsigned char)n2; d[33] = (unsigned char)(n2 >> 8); d[34] = 0; d[35] = 0;\n"
+"        d[36] = (unsigned char)k; d[37] = (unsigned char)(k >> 8); d[38] = 0; d[39] = 0; }\n"
+"      return 0; }\n"
+"}\n";
+        const char *m54_head =
+"/* Pure zero-syscall tape guest for m54.o (compiler.cellname).\n"
+" * Zero unisa-use imports. ABI tag in DATA: \"M54ABI1\".  Request block [ptr,len]:\n"
+" * 0 op (1)  4 idx (i32)  8 has_out (0 -> NULL out pointer)  12 declared_len (u32)\n"
+" * 32 out_len  128.. cell bytes\n"
+" * Guest wire cap: declared_len <= 256, else 127 with no output. */\n"
+"#define M54_WIRE 256\n";
+        const char *m54_tail =
+"int main(int argc, char **argv) {\n"
+"    const char *abi = \"M54ABI1\";\n"
+"    const unsigned long long *ba; unsigned char *d; long len; int op, idx, has; unsigned dl;\n"
+"    if (abi[0] != 'M' || argc < 2) return 127;\n"
+"    ba = (const unsigned long long *)argv[1]; d = (unsigned char *)ba[0]; len = (long)ba[1];\n"
+"    if (!d || len < 64) return 127;\n"
+"    op = d[0]; idx = (int)(unsigned)d[4] | ((int)(unsigned)d[5] << 8) | ((int)(unsigned)d[6] << 16) | ((int)(unsigned)d[7] << 24);\n"
+"    has = d[8]; dl = (unsigned)d[12] | ((unsigned)d[13] << 8) | ((unsigned)d[14] << 16);\n"
+"    if (op != 1) return 126;\n"
+"    if (dl > M54_WIRE) return 127;\n"
+"    if (!has) return 4;                            /* NULL out pointer */\n"
+"    if (idx < 0 || idx >= 6) return 2;             /* out cell untouched */\n"
+"    { const char *c = m54_cells[idx]; long k = 0;\n"
+"      while (c[k]) { d[128 + k] = (unsigned char)c[k]; k++; } d[128 + k] = 0;\n"
+"      d[32] = (unsigned char)k; d[33] = (unsigned char)(k >> 8); d[34] = 0; d[35] = 0;\n"
+"      return 0; }\n"
+"}\n";
+        int k;
+#define APP(s) do { const char *q = (s); while (*q) out[on++] = *q++; } while (0)
+        APP(m20_head);
+        APP("static const char *m20_names[72] = {");
+        for (k = 0; k < 72; k++) { if (k) APP(", "); APP("\""); APP(names[k]); APP("\""); }
+        APP("};\nstatic const char *m20_shapes[72] = {");
+        for (k = 0; k < 72; k++) { if (k) APP(", "); APP("\""); APP(shapes[k]); APP("\""); }
+        APP("};\n");
+        APP(m20_tail);
+        { long cut = on;
+          const char *head2 = m54_head;
+          APP(head2);
+          APP("static const char *m54_cells[6] = {");
+          for (k = 0; k < 6; k++) { if (k) APP(", "); APP("\""); APP(cells[k]); APP("\""); }
+          APP("};\n");
+          APP(m54_tail);
+          if (cx_fmt(op, sizeof op, "%s/exec/tape/guests/m54_guest.cx", root)) return 2;
+          if (cx_fmt(p, sizeof p, "%s/exec/tape/guests/m20_guest.cx", root)) return 2;
+          if (mode[2] == 'w') {
+              if (sy_write_file(p, (const unsigned char *)out, cut, 0644) || sy_write_file(op, (const unsigned char *)out + cut, on - cut, 0644)) { sy_eprintf("write failed\n"); return 2; }
+              sy_printf("M20_M54_GUEST_GEN\tWROTE\topcodes=%ld\tcells=%ld\n", nn, cn);
+              return 0;
+          }
+          { size_t a = 0, b = 0; char *fa = (char *)cx_read(p, &a), *fb = (char *)cx_read(op, &b);
+            int same = 0;
+            if (fa && a == (size_t)cut) { same = 1; for (long j = 0; j < cut; j++) if (fa[j] != out[j]) { same = 0; break; } } else same = 0;
+            if (fb && b == (size_t)(on - cut)) { for (long j = 0; j < (long)(on - cut); j++) if (fb[j] != out[cut + j]) { same = 0; break; } } else same = 0;
+            if (fa) mm_free(fa); if (fb) mm_free(fb);
+            sy_printf("M20_M54_GUEST_GEN\t%s\n", same ? "SAME" : "DIFF");
+            return same ? 0 : 1; }
+        }
+      }
+    }
+}

@@ -1,0 +1,227 @@
+/* tools/check-m20-m54-s2.cx -- U15-1 S2 gate for m20 (tapeshape) and m54 (cellname) guests.
+ * Builds exec/tape/guests/{m20,m54}_guest.cx, tapemode.so, and for each fixture runs portable, asm
+ * and the native compiler.tapeshape / compiler.cellname functions on the same request block:
+ * return, status, steps, DATA, input window, output bytes and the BSS window (ABI host words masked).
+ * Named mutants: upper-bound-plus-one, skip-bss, null-as-empty, wire-cap-plus-one.
+ * Usage: sh ./unisacc.com tools/check-m20-m54-s2.cx -- --acceptance m20|m54
+ */
+#pragma unisa use sys.env
+#pragma unisa use sys.fs
+#pragma unisa use sys.io
+#pragma unisa use sys.posix
+#pragma unisa use sys.proc
+#pragma unisa use sys.ffi
+#pragma unisa use text.text
+#pragma unisa use mem.bytes
+#pragma unisa use mem.heap
+#pragma unisa use runtime.tape_exec
+#pragma unisa use compiler.tapeshape
+#pragma unisa use compiler.cellname
+#pragma unisa use cxlib.genkit
+
+static char g_tmp[512], g_so[600]; static char *g_sl; static long g_sln, g_dlen, g_inoff;
+static void *g_run, *g_bind, *g_disp; static int g_fail;
+static long slen(const char *s) { long n = 0; while (s && s[n]) n++; return n; }
+static unsigned long long rd(const unsigned char *p) { unsigned long long v = 0; for (int i = 7; i >= 0; i--) v = (v << 8) | p[i]; return v; }
+static int has_bytes(const unsigned char *b, long n, const char *lit, long ln) { for (long i = 0; i + ln <= n; i++) if (!memcmp(b + i, lit, (size_t)ln)) return 1; return 0; }
+static void ckfail(const char *what) { g_fail++; sy_printf("FAIL\tm20-m54-s2\t%s\n", what); }
+static int run_tool(char **av, int secs) { char *o = 0; size_t n = 0; int rc = cx_runv_timeout(av, secs, &o, &n); if (rc && o && n) sy_eprintf("%.*s\n", (int)(n > 1500 ? 1500 : n), o); if (o) mm_free(o); return rc; }
+static int bss_equal(const unsigned char *a, const unsigned char *b, long dlen, long inoff) {
+    for (long z = dlen; z < inoff; z++) {
+        /* ABI host-pointer slots: two near u64 words, one mid u64 word, and the prelude's variable-length
+           environment pointer table at the far end (its length follows the run environment, not the guest). */
+        if ((z - dlen >= 2 && z - dlen < 18) || (z - dlen >= 65954 && z - dlen < 65962) ||
+            (z - dlen >= 98730)) continue;
+        if (a[z] != b[z]) return 0;
+    }
+    return 1;
+}
+static int build_slice(const char *guest, const char *tag, const char *abi) {
+    char asm_p[700], sl_out[700], prod[64]; char *a1[9], *a2[8];
+    if (cx_fmt(prod, sizeof prod, "%s%s", "./unisacc", ".com")) return -1;
+    if (cx_fmt(asm_p, sizeof asm_p, "%s/%s.s", g_tmp, tag) || cx_fmt(sl_out, sizeof sl_out, "%s/%s.tapeslice", g_tmp, tag)) return -1;
+    a1[0] = "sh"; a1[1] = prod; a1[2] = "-O2"; a1[3] = "-S"; a1[4] = (char *)guest; a1[5] = "-o"; a1[6] = asm_p; a1[7] = 0;
+    if (run_tool(a1, 40)) return -1;
+    a2[0] = "sh"; a2[1] = prod; a2[2] = "tools/tapepack.cx"; a2[3] = "--"; a2[4] = asm_p; a2[5] = "-o"; a2[6] = sl_out; a2[7] = 0;
+    if (run_tool(a2, 40)) return -1;
+    { size_t n = 0; char *b = cx_read(sl_out, &n); if (!b || n < 216) { if (b) mm_free(b); return -1; }
+      if (!has_bytes((const unsigned char *)b, (long)n, abi, (long)strlen(abi))) { mm_free(b); return -1; }
+      g_sl = b; g_sln = (long)n;
+      g_dlen = (long)rd((unsigned char *)b + 64 + 24 + 12);
+      { long boff = (long)rd((unsigned char *)b + 64 + 48 + 4);
+        g_inoff = (long)(((unsigned long long)g_dlen + 7ULL) & ~7ULL) + (long)rd((unsigned char *)b + boff); }
+      return 0; }
+}
+static int setup_asm(void) {
+    char *av[9];
+    if (cx_fmt(g_tmp, sizeof g_tmp, "%s/unisacc-m2054-s2-%d", sy_tmpdir() ? sy_tmpdir() : "/tmp", sy_pid()) || sy_mkdir(g_tmp, 0700)) return -1;
+    if (cx_fmt(g_so, sizeof g_so, "%s/tapemode.so", g_tmp)) return -1;
+    av[0] = "cc"; av[1] = "-shared"; av[2] = "-fPIC"; av[3] = "-O2"; av[4] = "-o"; av[5] = g_so;
+    av[6] = "tools/tape/asm/tape_x86_64.S"; av[7] = "tools/tape/asm/hoststub_lnx_x86_64.S"; av[8] = 0;
+    if (run_tool(av, 30)) return -1;
+    { void *h = sy_ffi_dlopen(g_so, sy_ffi_now_global()); if (!h) return -1;
+      g_run = sy_ffi_dlsym(h, "tape_run_x86_64"); g_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind"); g_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+      return g_run && g_bind && g_disp ? 0 : -1; }
+}
+static void bind_mem(unsigned char *mem, unsigned long long lim) { unsigned long a0 = (unsigned long)mem, a1 = (unsigned long)lim; int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG}; void *v[2] = {&a0, &a1}; (void)sy_ffi_call(g_bind, SY_FFI_VOID, k, v, 2, 2, 0); }
+static long call_asm(const unsigned long long *args) { unsigned long a0 = (unsigned long)args; int k[1] = {SY_FFI_ULONG}; void *v[1] = {&a0}; long r = -999; if (sy_ffi_call(g_run, SY_FFI_LONG, k, v, 1, 1, &r)) return -999; return r; }
+static int run_one(int asm_mode, const unsigned char *req, long reqn, unsigned long long res[5], unsigned char **mem_out) {
+    unsigned char *slice = (unsigned char *)g_sl;
+    unsigned long long doff = rd(slice + 64 + 24 + 4), dlen = rd(slice + 64 + 24 + 12);
+    unsigned long long boff = rd(slice + 64 + 48 + 4), bsz = rd(slice + boff);
+    unsigned long long daln = (dlen + 7ULL) & ~7ULL, inoff = daln + bsz, argat, argoff, lim, ibcap, args[12], *ga, *blk;
+    unsigned char *mem, *ibm; long rc; int i;
+    argat = (inoff + (unsigned long long)reqn + 65536ULL + 7ULL) & ~7ULL; argoff = argat + 64ULL; lim = argoff + 65536ULL;
+    if (lim > 0x4000000ULL) return -2;
+    ibcap = (rd(slice + 76) >> 3) + 1ULL;
+    mem = (unsigned char *)mm_alloc((long)lim); ibm = (unsigned char *)mm_alloc((long)ibcap);
+    if (!mem || !ibm) return -2;
+    mm_fill(mem, (long)lim, 0, (long)lim); mm_fill(ibm, (long)ibcap, 0, (long)ibcap);
+    mm_copy(mem, (long)lim, slice + doff, (long)dlen);
+    if (req && reqn > 0) mm_copy(mem + inoff, (long)(lim - inoff), req, reqn);
+    ga = (unsigned long long *)(mem + argat); blk = (unsigned long long *)(mem + argoff);
+    blk[0] = (unsigned long long)(mem + inoff); blk[1] = (unsigned long long)reqn; blk[2] = 0;
+    ga[0] = (unsigned long long)(mem + argoff + 16ULL); ga[1] = (unsigned long long)blk; ga[2] = 0; ga[3] = 0;
+    for (i = 0; i < 12; i++) args[i] = 0;
+    for (i = 0; i < 5; i++) res[i] = ~0ULL;
+    args[0] = 4ULL; args[1] = (unsigned long long)slice; args[2] = lim; args[3] = 2000000ULL;
+    args[4] = 2ULL; args[5] = (unsigned long long)ga; args[6] = (unsigned long long)res;
+    args[7] = (unsigned long long)g_sln; args[8] = asm_mode ? (unsigned long long)g_disp : 0ULL;
+    args[9] = (unsigned long long)mem; args[10] = (unsigned long long)ibm; args[11] = ibcap;
+    if (asm_mode) { bind_mem(mem, lim); rc = call_asm(args); } else rc = (long)tape_run_cx(args);
+    mm_free(ibm); *mem_out = mem; return (int)rc;
+}
+static long mkq(unsigned char *b, long cap, int idx, int has, unsigned decl, const char *sentinel) {
+    if (cap < 512) return -1;
+    mm_fill(b, (long)cap, 0, (long)cap);
+    b[0] = 1; b[1] = 0; b[2] = 0; b[3] = 0;
+    b[4] = (unsigned char)idx; b[5] = (unsigned char)(idx >> 8); b[6] = (unsigned char)(idx >> 16); b[7] = (unsigned char)(idx >> 24);
+    b[8] = (unsigned char)has; b[9] = 0; b[10] = 0; b[11] = 0;
+    b[12] = (unsigned char)decl; b[13] = (unsigned char)(decl >> 8); b[14] = (unsigned char)(decl >> 16); b[15] = (unsigned char)(decl >> 24);
+    if (sentinel) { long k = 0; while (sentinel[k] && 128 + k < cap) { b[128 + k] = (unsigned char)sentinel[k]; k++; } b[32] = (unsigned char)k; b[33] = 0; b[34] = 0; b[35] = 0; }
+    return 512;
+}
+/* one fixture; want_a / want_b are the native output strings when rc==0 (otherwise 0) */
+static int fixture(const char *unit, const char *name, int idx, int has, unsigned decl, const char *want_a, const char *want_b,
+                   int exp_rc, int native_ref, int sentinel, const char *sentinel_s) {
+    unsigned char *req = (unsigned char *)mm_alloc(512), *mp = 0, *ma = 0; unsigned long long rp[5], ra[5]; int rcp, rca, ok = 1;
+    long rn;
+    const char *np = 0, *sp = 0;
+    if (!req) return 0;
+    rn = mkq(req, 512, idx, has, decl, sentinel ? sentinel_s : 0);
+    if (rn < 0) { mm_free(req); return 0; }
+    rcp = run_one(0, req, rn, rp, &mp); rca = run_one(1, req, rn, ra, &ma);
+    if (rp[0] != 0 || ra[0] != 0) ok = 0;
+    if (rp[1] != (unsigned long long)exp_rc || ra[1] != (unsigned long long)exp_rc) ok = 0;
+    if (rcp != exp_rc || rca != exp_rc) ok = 0;
+    if (rp[1] != ra[1] || rp[2] != ra[2]) ok = 0;
+    if (!mp || !ma || !bss_equal(mp, ma, g_dlen, g_inoff) || !mm_same(mp, ma, g_dlen) || !mm_same(mp + g_inoff, ma + g_inoff, rn)) ok = 0;
+    /* native third arm */
+    if (!strcmp(unit, "m20")) {
+        np = tape_shape_name(idx); sp = tape_shape(idx);
+        if (exp_rc == 0 && (!np || !sp)) ok = 0;
+        if (native_ref && exp_rc != 0 && (np != 0 || sp != 0)) ok = 0;
+        if (exp_rc == 0 && want_a && np && strcmp(np, want_a)) ok = 0;
+        if (exp_rc == 0 && want_b && sp && strcmp(sp, want_b)) ok = 0;
+    } else {
+        np = 0; { int r = cel_at(idx, &np); if (exp_rc == 0 && r != 0) ok = 0; if (native_ref && exp_rc == 2 && r != 2) ok = 0; }
+    }
+    if (ok && mp && ma) {
+        unsigned char *op = mp + g_inoff, *oa = ma + g_inoff;
+        long ln = (long)((unsigned)op[32] | ((unsigned)op[33] << 8));
+        long la = (long)((unsigned)oa[32] | ((unsigned)oa[33] << 8));
+        if (ln != la) ok = 0;
+        if (exp_rc == 0 && want_a) {
+            long wl = slen(want_a);
+            if (ln != wl || memcmp(op + 128, want_a, (size_t)wl)) ok = 0;
+            if (!strcmp(unit, "m20") && want_b) {
+                long l2 = (long)((unsigned)op[36] | ((unsigned)op[37] << 8));
+                if (l2 != slen(want_b) || memcmp(op + 384, want_b, (size_t)slen(want_b))) ok = 0;
+            }
+        } else if (exp_rc == 2 && sentinel) {
+            if (memcmp(op + 128, sentinel_s, (size_t)slen(sentinel_s))) ok = 0;
+        }
+    }
+    if (ok) sy_printf("I4_PASS\tunit=%s\tfixture=%s\texecutors=portable,asm\toracle=native\tbss=equal\n", unit, name);
+    else { ckfail(name); sy_printf("FAIL\tm20-m54-s2\tdetail\tunit=%s\tfixture=%s\texp=%d\trc=%d/%d\tstatus=%llu/%llu\tsteps=%llu/%llu\tbss=%d\tdata=%d\tin=%d\tout_len=%u/%u\n", unit, name, exp_rc, rcp, rca, rp[0], ra[0], rp[2], ra[2],
+                  (mp && ma) ? bss_equal(mp, ma, g_dlen, g_inoff) : -1, (mp && ma) ? mm_same(mp, ma, g_dlen) : -1,
+                  (mp && ma) ? mm_same(mp + g_inoff, ma + g_inoff, rn) : -1,
+                  mp ? (unsigned)mp[g_inoff + 32] : 0u, ma ? (unsigned)ma[g_inoff + 32] : 0u);
+        if (mp && ma && !bss_equal(mp, ma, g_dlen, g_inoff)) { int sh = 0; for (long z = g_dlen; z < g_inoff && sh < 40; z++) if (mp[z] != ma[z]) { sy_printf("INFO\tbssdiff\tfixture=%s\toff=%ld\n", name, z - g_dlen); sh++; } } }
+    if (mp) mm_free(mp); if (ma) mm_free(ma); mm_free(req);
+    return ok;
+}
+static int build_mutant(const char *from, const char *to, const char *tag, const char *abi, const char *srcpath) {
+    unsigned char *b = 0; int64_t n = 0; char src[1200], dst[1200];
+    if (cx_fmt(src, sizeof src, "%s", srcpath) || cx_fmt(dst, sizeof dst, "%s/%s.cx", g_tmp, tag)) return -1;
+    if (sy_read_file(src, &b, &n, 1L << 20) || !b) return -1;
+    { char *t = (char *)b; long hit = -1, fl = (long)strlen(from), tl = (long)strlen(to);
+      for (long i = 0; i + fl <= (long)n; i++) if (!memcmp(t + i, from, (size_t)fl)) { hit = i; break; }
+      if (hit < 0) { free(b); return -1; }
+      { char *p = (char *)mm_alloc(n - fl + tl + 1); if (!p) { free(b); return -1; }
+        mm_copy(p, hit, t, hit); mm_copy(p + hit, tl, to, tl); mm_copy(p + hit + tl, n - hit - fl, t + hit + fl, n - hit - fl);
+        if (sy_write_file(dst, (const unsigned char *)p, n - fl + tl, 0644)) { mm_free(p); free(b); return -1; }
+        mm_free(p); } }
+    free(b);
+    return build_slice(dst, tag, abi);
+}
+static void run_simple(const char *unit, const char *tag, int idx, int has, unsigned decl, long long exp_bad, const char *mutant, const char *fixname) {
+    unsigned char *req = (unsigned char *)mm_alloc(512), *mp = 0, *ma = 0; unsigned long long rp[5], ra[5]; int rcp, rca; long rn;
+    (void)tag;
+    rn = mkq(req, 512, idx, has, decl, 0);
+    rcp = run_one(0, req, rn, rp, &mp); rca = run_one(1, req, rn, ra, &ma);
+    if (rcp == rca && (long long)rp[1] != exp_bad) sy_printf("I4_MUTATION_RED\tunit=%s\tmutant=%s\tfixture=%s\n", unit, mutant, fixname);
+    else ckfail(mutant);
+    if (mp) mm_free(mp); if (ma) mm_free(ma); mm_free(req);
+}
+int main(int argc, char **argv) {
+    const char *unit = "m20"; int i;
+    for (i = 1; i < argc; i++) if (!strcmp(argv[i], "--acceptance") && i + 1 < argc) unit = argv[++i];
+    if (setup_asm()) { sy_eprintf("REFUSE tapemode\n"); return 2; }
+    if (!strcmp(unit, "m20")) {
+        const char *g = "exec/tape/guests/m20_guest.cx";
+        if (build_slice(g, "m20", "M20ABI1")) { sy_eprintf("REFUSE m20 guest\n"); return 2; }
+        fixture("m20", "opcode-0-imm-ri", 0, 1, 4, "imm", "ri", 0, 1, 0, 0);
+        fixture("m20", "opcode-71-fsqrt32-rr", 71, 1, 4, "fsqrt32", "rr", 0, 1, 0, 0);
+        fixture("m20", "opcode-72-refused", 72, 1, 4, 0, 0, 1, 1, 0, 0);
+        fixture("m20", "opcode-negative", -1, 1, 4, 0, 0, 1, 1, 0, 0);
+        fixture("m20", "true-null-length-4", 0, 0, 4, 0, 0, 1, 0, 0, 0);
+        fixture("m20", "wire-length-plus-one", 0, 1, 257, 0, 0, 127, 0, 0, 0);
+        /* skip-bss */
+        { unsigned char *req = (unsigned char *)mm_alloc(512), *mp = 0, *ma = 0; unsigned long long rp[5], ra[5];
+          long rn = mkq(req, 512, 0, 1, 4, 0); int rcp = run_one(0, req, rn, rp, &mp), rca = run_one(1, req, rn, ra, &ma);
+          if (rcp == 0 && rca == 0 && mp && ma && bss_equal(mp, ma, g_dlen, g_inoff)) {
+              long z = g_dlen; while ((z - g_dlen >= 2 && z - g_dlen < 18) || (z - g_dlen >= 65954 && z - g_dlen < 65962)) z++;
+              if (z < g_inoff) { mp[z] ^= 0xff; if (!bss_equal(mp, ma, g_dlen, g_inoff)) sy_printf("I4_MUTATION_RED\tunit=m20\tmutant=skip-bss\tfixture=bss-byte-flip\n"); else ckfail("skip-bss"); } }
+          if (mp) mm_free(mp); if (ma) mm_free(ma); mm_free(req); }
+        if (!build_mutant("if (idx < 0 || idx >= 72) return 1;", "if (idx < 0) return 1;", "m20oob", "M20ABI1", g)) run_simple("m20", "m20oob", 72, 1, 4, 1, "upper-bound-plus-one", "opcode-72-refused"); else ckfail("build-upper");
+        build_slice(g, "m20", "M20ABI1");
+        if (!build_mutant("if (!has) return 1;", "has = has + 0;", "m20null", "M20ABI1", g)) run_simple("m20", "m20null", 0, 0, 4, 1, "null-as-empty", "true-null-length-4"); else ckfail("build-null");
+        build_slice(g, "m20", "M20ABI1");
+        if (!build_mutant("if (dl > M20_WIRE) return 127;", "if (dl > M20_WIRE + 1) return 127;", "m20wire", "M20ABI1", g)) run_simple("m20", "m20wire", 0, 1, 257, 127, "wire-cap-plus-one", "wire-length-plus-one"); else ckfail("build-wire");
+        sy_printf("M20_M54_S2\tunit=m20\tfailed=%d\n", g_fail);
+    } else if (!strcmp(unit, "m54")) {
+        const char *g = "exec/tape/guests/m54_guest.cx";
+        if (build_slice(g, "m54", "M54ABI1")) { sy_eprintf("REFUSE m54 guest\n"); return 2; }
+        fixture("m54", "cell-0-linux-x64", 0, 1, 4, "lnx/x86_64", 0, 0, 1, 0, 0);
+        fixture("m54", "cell-5-win-arm64", 5, 1, 4, "win/arm64", 0, 0, 1, 0, 0);
+        fixture("m54", "cell-6-output-unchanged", 6, 1, 4, 0, 0, 2, 1, 1, "sentinel");
+        fixture("m54", "cell-null-output-rc4", 0, 0, 4, 0, 0, 4, 0, 0, 0);
+        fixture("m54", "true-null-length-4", 0, 0, 4, 0, 0, 4, 0, 0, 0);
+        fixture("m54", "wire-length-plus-one", 0, 1, 257, 0, 0, 127, 0, 0, 0);
+        { unsigned char *req = (unsigned char *)mm_alloc(512), *mp = 0, *ma = 0; unsigned long long rp[5], ra[5];
+          long rn = mkq(req, 512, 0, 1, 4, 0); int rcp = run_one(0, req, rn, rp, &mp), rca = run_one(1, req, rn, ra, &ma);
+          if (rcp == 0 && rca == 0 && mp && ma && bss_equal(mp, ma, g_dlen, g_inoff)) {
+              long z = g_dlen; while ((z - g_dlen >= 2 && z - g_dlen < 18) || (z - g_dlen >= 65954 && z - g_dlen < 65962)) z++;
+              if (z < g_inoff) { mp[z] ^= 0xff; if (!bss_equal(mp, ma, g_dlen, g_inoff)) sy_printf("I4_MUTATION_RED\tunit=m54\tmutant=skip-bss\tfixture=bss-byte-flip\n"); else ckfail("skip-bss"); } }
+          if (mp) mm_free(mp); if (ma) mm_free(ma); mm_free(req); }
+        if (!build_mutant("if (idx < 0 || idx >= 6) return 2;", "if (idx < 0) return 2;", "m54oob", "M54ABI1", g)) run_simple("m54", "m54oob", 6, 1, 4, 2, "upper-bound-plus-one", "cell-6-output-unchanged"); else ckfail("build-upper");
+        build_slice(g, "m54", "M54ABI1");
+        if (!build_mutant("if (!has) return 4;", "has = has + 0;", "m54null", "M54ABI1", g)) run_simple("m54", "m54null", 0, 0, 4, 4, "null-as-empty", "true-null-length-4"); else ckfail("build-null");
+        build_slice(g, "m54", "M54ABI1");
+        if (!build_mutant("if (dl > M54_WIRE) return 127;", "if (dl > M54_WIRE + 1) return 127;", "m54wire", "M54ABI1", g)) run_simple("m54", "m54wire", 0, 1, 257, 127, "wire-cap-plus-one", "wire-length-plus-one"); else ckfail("build-wire");
+        sy_printf("M20_M54_S2\tunit=m54\tfailed=%d\n", g_fail);
+    } else { sy_eprintf("unknown unit\n"); return 2; }
+    (void)sy_remove_all(g_tmp);
+    return g_fail ? 1 : 0;
+}
