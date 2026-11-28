@@ -181,4 +181,11 @@ v0.1.10 任务树(冻结 rev 7d0dd7da4,整链 501/501、负例 19/0、osx/lnx-ar
 (1)(2) 先做;(3) 起跑后 (4)(5) 的材料并行准备;cc 与 cdx 各自一件,cdx 一次只审一件。
 
 公开后:已落库工具单元(refs/archive/ 下)逐个合进 main,每合一个重算派生表、跑棘轮与受影响批,cdx 复核;再叠产品单元。
+## 2026-11-28 21:30 迭代模式改为侦察收齐(所有者提问,fable 设计)
+
+- U-scout-1(devsvc 迭代,main,窗口 cdx-devsvc,以 DEVSVC_OWNER=cc 在共享检出提交,提交说明以 "U-scout-1 (cdx-devsvc):" 开头):(1) prerun-drive run --scout 加 run 读 expected-fail.tsv;(2) tools/prerun-reds.cx 红账本与根因聚类;(3) rebase-rev 读真实目录并支持 --execute(改动与 SOURCES_SID、链工具哈希零交集才放行)。验收用 v0.1.10 真实预跑目录离线完成:预期失败不少于 1,容器环境变量簇不少于 4 个成员,近限类不少于 2,聚类不超过 8,rebase-rev --plan 复用加重跑等于 666。
+- 防呆:同一失败连续两次不改即停手,不原目录重跑第三次(2026-11-28 W0254 三连违规)。
+- 红灯统一先暖态 -j 1 单跑再定性(近限类 packing-authority-chain、chain-tool-identity、entry-build-root-dedup、chain-ready-launch-b/c)。
+- v0.1.14/v0.1.15 重新落地来源:U14-2 来自 1b0c7e0a5,U15-1 来自 5c8a945d0(从 v0.1.11 移出,见 K4 提交 19f6d04e5)。
+
 
