@@ -1,0 +1,99 @@
+/* Pure zero-syscall tape guest for route.o (cx/driver/route.cx) -- cxt_text slice.
+ * Zero unisa-use imports. ABI tag in DATA: "ROUTEABI1".
+ * Request block at argv[1]: [ptr, length]; data block (LE):
+ *   0 op (1 = cxt_text)   1 has_target (0 -> real NULL target)
+ *   4 mode (i32)   8 nsources (i32)   12 warnings (i32)   16 level (i32)   20 routecap (i32)
+ *   24 target_len (u32)   28.. target bytes
+ *   32 out_code   36 out_why_len   40 out_route_len
+ *   64..127 why bytes   128.. route bytes
+ * The guest writes out_* only on success/refusal it defines; failure leaves route/why untouched,
+ * matching the native caller contract for null/routecap rejects.  Target bytes are bounded by
+ * ROUTE_ZCAP (guest wrapper bound); the native functions have no such bound. */
+#define ROUTE_ZCAP 64
+static long rg_len(const char *s) { long n = 0; while (s && s[n]) n++; return n; }
+static int rg_on(int v) { return v != 0; }
+static int rg_sum(long a, long b, long *out) {
+    unsigned long long s; unsigned long long lim;
+    if (a < 0 || b < 0) return 0;
+    lim = 1; lim = lim << (sizeof(long) * 8 - 1);
+    s = (unsigned long long)a + (unsigned long long)b;
+    if (s >= lim) return 0;
+    *out = (long)s; return 1;
+}
+static long rg_ilen(int v) {
+    unsigned int u; long n = 1;
+    if (v < 0) u = (unsigned int)(-(v + 1)) + 1u; else u = (unsigned int)v;
+    while (u > 9u) { u = u / 10u; n = n + 1; }
+    if (v < 0) n = n + 1;
+    return n;
+}
+static void rg_app(char *dst, long *at, const char *s) { long i = 0; while (s[i]) { dst[*at] = s[i]; *at = *at + 1; i++; } }
+static void rg_app_i(char *dst, long *at, int v) {
+    char dig[16]; unsigned int u; int n = 0;
+    if (v < 0) u = (unsigned int)(-(v + 1)) + 1u; else u = (unsigned int)v;
+    do { dig[n] = (char)(48 + (int)(u % 10u)); n++; u = u / 10u; } while (u);
+    if (v < 0) { dst[*at] = '-'; *at = *at + 1; }
+    while (n > 0) { n--; dst[*at] = dig[n]; *at = *at + 1; }
+}
+static const char *rg_kind(int mode) { if (mode == 5) return "object"; if (mode == 3) return "run"; if (mode == 2) return "tape"; return "image"; }
+static int rg_route_len(const char *tgt, int mode, int nsources, int warn, int level, long *out) {
+    long n, d;
+    if (mode == 4) { *out = 6; return 1; }
+    n = rg_len(tgt);
+    if (mode == 1) return rg_sum(n, 3, out);
+    if (!rg_sum(n, 1, &n)) return 0;
+    if (warn && !rg_sum(n, 5, &n)) return 0;
+    if (nsources > 1 && !rg_sum(n, 6, &n)) return 0;
+    d = rg_len(rg_kind(mode));
+    if (!rg_sum(n, d, &n)) return 0;
+    if (!rg_sum(n, 2, &n)) return 0;
+    d = rg_ilen(level);
+    return rg_sum(n, d, out);
+}
+static void rg_route_write(char *dst, const char *tgt, int mode, int nsources, int warn, int level) {
+    long at = 0;
+    if (mode == 4) { rg_app(dst, &at, "tokens"); dst[at] = 0; return; }
+    rg_app(dst, &at, tgt);
+    if (mode == 1) { rg_app(dst, &at, "/pp"); dst[at] = 0; return; }
+    rg_app(dst, &at, "/");
+    if (warn) rg_app(dst, &at, "warn/");
+    if (nsources > 1) rg_app(dst, &at, "multi/");
+    rg_app(dst, &at, rg_kind(mode));
+    rg_app(dst, &at, "/O");
+    rg_app_i(dst, &at, level);
+    dst[at] = 0;
+}
+static unsigned rg_rd32(const unsigned char *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24); }
+static void rg_wr32(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
+int main(int argc, char **argv) {
+    const char *abi = "ROUTEABI1";
+    const unsigned long long *ba; unsigned char *d; long len, tlen; int has, mode, nsources, warnings, level, routecap, rc;
+    char *target, *route, *why;
+    if (abi[0] != 'R' || argc < 2) return 127;
+    ba = (const unsigned long long *)argv[1]; d = (unsigned char *)ba[0]; len = (long)ba[1];
+    if (!d || len < 128) return 127;
+    if (d[0] != 1) return 126;
+    has = d[1]; mode = (int)rg_rd32(d + 4); nsources = (int)rg_rd32(d + 8);
+    warnings = (int)rg_rd32(d + 12); level = (int)rg_rd32(d + 16); routecap = (int)rg_rd32(d + 20);
+    tlen = (long)rg_rd32(d + 24);
+    if (tlen < 0 || tlen >= ROUTE_ZCAP) return 127;     /* guest wrapper bound; native has none */
+    if (28 + tlen > len) return 127;
+    target = has ? (char *)(d + 28) : 0;
+    if (target && d[28 + tlen]) return 127;             /* the caller must pass a NUL-terminated span */
+    if (routecap <= 0 || 128 + routecap > len) return 127;   /* route buffer must fit the block */
+    route = (char *)(d + 128); why = (char *)(d + 64);
+    rc = 5;
+    { long rlen = 0; int warn;
+      if (!target) { long at = 0; const char *m = "bad argument"; route[0] = 0;
+          while (m[at]) { why[at] = m[at]; at++; } why[at] = 0;
+          rg_wr32(d + 32, 5); rg_wr32(d + 36, (unsigned)at); rg_wr32(d + 40, 0); return 5; }
+      warn = rg_on(warnings) && mode != 1 && mode != 4;
+      if (!rg_route_len(target, mode, nsources, warn, level, &rlen) || rlen >= routecap) {
+          long at = 0; const char *m = "target name too long"; route[0] = 0;
+          while (m[at]) { why[at] = m[at]; at++; } why[at] = 0;
+          rg_wr32(d + 32, 1); rg_wr32(d + 36, (unsigned)at); rg_wr32(d + 40, 0); return 1;
+      }
+      rg_route_write(route, target, mode, nsources, warn, level);
+      why[0] = 0; rg_wr32(d + 32, 0); rg_wr32(d + 36, 0); rg_wr32(d + 40, (unsigned)rg_len(route));
+      return 0; }
+}
