@@ -1,4 +1,8 @@
-/* tools/check-v0111-exit.cx -- v0.1.11 exit criterion gate (static-duplicate class: SHA-256 + cx_read/cx_write heap/FILE*).
+/* tools/check-v0111-exit.cx -- v0.1.11 six-slice exit gate.
+ *
+ *   sh ./unisacc.com tools/check-v0111-exit.cx
+ * Checks the two release fact tables in the current checkout.
+ * The explicit ELF arguments retain the historical static-duplicate checks.
  *
  * Usage:
  *   sh ./unisacc.com tools/check-v0111-exit.cx -- --self-test [--run-id ID --out PATH]
@@ -14,6 +18,7 @@
 #pragma unisa use sys.io
 #pragma unisa use sys.sha
 #pragma unisa use mem.bytes
+#pragma unisa use text.text
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -62,7 +67,146 @@ static int census_nm_dir(const char *obj_dir, const char *pat, int (*allow_fn)(c
     return bad;
 }
 
+static const char *const gate_units[] = {"m53", "m25", "driveargs", "bind", "path", "driveutil"};
+static const char *const gate_targets[] = {
+    "lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"
+};
+static const char *const gate_headers[] = {
+    "unit\troot_key\tm1_source\tguest_source\tabi_tag\tguest_sym\tmax_ret\tbudget\trefuse_tag\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64",
+    "target\texecutor\ttape_dir\tmanifest_key\ttapemode_key\tslice_prefix\thoststub_bind_sym\thoststub_sym\trun_sym\tabi_tag\tstatus"
+};
+
+static int gate_fields(const char *line, long n, int expected) {
+    int fields = 1;
+    for (long i = 0; i < n; i++) {
+        if (line[i] == '\t') {
+            if (!i || line[i - 1] == '\t' || i + 1 == n) return 0;
+            fields++;
+        }
+    }
+    return fields == expected;
+}
+
+static int gate_value(const char *line, long n, int col, const char *value) {
+    long off, len;
+    return !tx_field(line, n, '\t', col, &off, &len) &&
+        tx_same(line + off, len, value, tx_len(value, 256));
+}
+
+static int gate_refuse(int report, const char *table, const char *reason, int row) {
+    if (report) sy_printf("FAIL\t%s\t%s\tline=%d\n", table, reason, row);
+    return 1;
+}
+
+static int gate_table(const char *data, long size, int executor, int report) {
+    const char *table = executor ? "executor-selection" : "tape-units";
+    const char *const *keys = executor ? gate_targets : gate_units;
+    int row = 0, header = 0, seen = 0, cells = 0, failed = 0;
+    for (long at = 0; at < size;) {
+        long n = tx_chr(data + at, size - at, '\n');
+        if (n < 0) n = size - at;
+        const char *line = data + at;
+        at += n + 1;
+        row++;
+        if (n && line[n - 1] == '\r') n--;
+        if (!n || line[0] == '#') continue;
+        if (!header) {
+            if (!tx_same(line, n, gate_headers[executor], tx_len(gate_headers[executor], 256)))
+                return gate_refuse(report, table, "bad-header", row);
+            header = 1;
+            continue;
+        }
+        if (!gate_fields(line, n, executor ? 11 : 15))
+            return gate_refuse(report, table, "bad-row", row);
+        int key = 0;
+        while (key < 6 && !gate_value(line, n, 0, keys[key])) key++;
+        if (key == 6 || (seen & (1 << key)))
+            return gate_refuse(report, table, "unknown-or-duplicate-row", row);
+        seen |= 1 << key;
+        if (executor) {
+            if (!gate_value(line, n, 10, "PREPARED")) {
+                if (report)
+                    sy_printf("FAIL\texecutor-selection\t%s\ttarget=%s\n",
+                              gate_value(line, n, 10, "UNMEASURED") ? "UNMEASURED" : "invalid-status", keys[key]);
+                failed++;
+            }
+        } else {
+            for (int target = 0; target < 6; target++) {
+                const char *want = target < 2 ? "S3" : "S2";
+                if (gate_value(line, n, 9 + target, want)) cells++;
+                else {
+                    if (report)
+                        sy_printf("FAIL\ttape-units\twrong-slice\tunit=%s\ttarget=%s\texpected=%s\n",
+                                  keys[key], gate_targets[target], want);
+                    failed++;
+                }
+            }
+        }
+    }
+    if (!header || seen != 63) return failed + gate_refuse(report, table, "missing-rows", row);
+    if (report && !failed && !executor) sy_printf("PASS\ttape-units\tunits=6\ttargets=6\tcells=%d\n", cells);
+    if (report && !failed && executor) sy_printf("PASS\texecutor-selection\ttargets=6\n");
+    return failed;
+}
+
+static int gate_file(const char *path, int executor) {
+    unsigned char *data = 0;
+    int64_t size = 0;
+    if (sy_read_file(path, &data, &size, 1 << 20) || !data)
+        return gate_refuse(1, path, "unreadable", 0);
+    int failed = gate_table((const char *)data, size, executor, 1);
+    free(data);
+    return failed;
+}
+
+static void gate_self_test(void) {
+    char tape[2048], executors[2048];
+    long tn = tx_len(gate_headers[0], 256), en = tx_len(gate_headers[1], 256);
+    long tape_header = tn;
+    if (cx_fmt(tape, sizeof tape, "%s\n", gate_headers[0]) ||
+        cx_fmt(executors, sizeof executors, "%s\n", gate_headers[1])) {
+        ck(0, "six-slice-fixtures-built");
+        return;
+    }
+    tn++;
+    en++;
+    long first_cell = 0, first_status = 0;
+    for (int i = 0; i < 6; i++) {
+        long start = tn;
+        if (cx_fmt(tape + tn, sizeof tape - tn, "%s\tk\ta\tb\tc\td\t1\t2\te\tS3\tS3\tS2\tS2\tS2\tS2\n", gate_units[i]) ||
+            cx_fmt(executors + en, sizeof executors - en, "%s\te\ta\tb\tc\td\te\tf\tg\th\t%s\n",
+                   gate_targets[i], i == 5 ? "UNMEASURED" : "PREPARED")) {
+            ck(0, "six-slice-fixtures-built");
+            return;
+        }
+        tn += tx_len(tape + tn, sizeof tape - tn);
+        en += tx_len(executors + en, sizeof executors - en);
+        if (!i) first_cell = start + tx_find(tape + start, tn - start, "S3", 2) + 1;
+        if (i == 5) first_status = en - 11;
+    }
+    ck(gate_table(tape, tn, 0, 0) == 0, "six-slice-valid-matrix");
+    char saved = tape[first_cell];
+    tape[first_cell] = '1';
+    ck(gate_table(tape, tn, 0, 0) == 1, "six-slice-S1-cell-refused");
+    tape[first_cell] = saved;
+    long cut = tn - 1;
+    while (cut > tape_header && tape[cut - 1] != '\n') cut--;
+    ck(gate_table(tape, cut, 0, 0) == 1, "six-slice-deleted-row-refused");
+    ck(gate_table(executors, en, 1, 0) == 1, "six-slice-UNMEASURED-refused");
+    if (cx_fmt(executors + first_status, sizeof executors - first_status, "PREPARED\n")) {
+        ck(0, "six-slice-prepared-executors");
+        return;
+    }
+    ck(gate_table(executors, first_status + 9, 1, 0) == 0, "six-slice-prepared-executors");
+}
+
 int main(int argc, char **argv) {
+    if (argc == 1) {
+        int failed = gate_file("exec/facts/tape-units.tsv", 0);
+        failed += gate_file("exec/facts/executor-selection.tsv", 1);
+        sy_printf("CHECK_V0111_EXIT\tfailed=%d\n", failed);
+        return failed != 0;
+    }
     const char *base_elf = 0, *cand_elf = 0, *obj_dir = 0, *range = 0;
     const char *opt_run_id = 0, *opt_out = 0;
     int self_test = 0;
@@ -85,6 +229,7 @@ int main(int argc, char **argv) {
     }
 
     if (self_test) {
+        gate_self_test();
         ck(g1_pt_load_ok(200000L, 140000L) == 1 && g1_pt_load_ok(200000L, 140001L) == 0, "G1-pt-load-60kb-floor");
         ck(is_sha_host("m14.o") == 1 && is_sha_host("drive.o") == 0, "G2-sha256-allowlist");
         ck(is_heap_fs_host("m2.o") == 1 && is_heap_fs_host("m13.o") == 1 && is_heap_fs_host("stages.o") == 0, "G3-heap-fs-allowlist");
