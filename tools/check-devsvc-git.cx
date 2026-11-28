@@ -109,6 +109,54 @@ static int dv(const char *a1, const char *a2, const char *a3, const char *a4, co
 }
 static int sh(const char *cmd, const char *cwd) { char *v[] = {"sh", "-c", (char *)cmd, 0}; return run(v, cwd, 0); }
 static int wfile(const char *rel, const char *txt) { char p[400]; F(p, sizeof p, "%s/%s", fx, rel); return ovf || sy_write_atomic(p, (char *)txt, strlen(txt), 0644); }
+static int fixture_worker_launcher(void) {
+    char product[1300], launch[400];
+    if (cx_fmt(product, sizeof product, "%s/unisacc.com", root) ||
+        cx_fmt(launch, sizeof launch, "%s/unisacc.com", fx) ||
+        setenv("DVGIT_REAL_PRODUCT", product, 1) || sy_unlink(launch)) return -1;
+    return wfile("unisacc.com",
+        "#!/bin/sh\n"
+        "if [ \"${2:-}\" = -- ]; then\n"
+        "  case \"${1:-}\" in\n"
+        "    tools/commit-own.cx) shift 2; exec ./.git/dvgit-commit-worker \"$@\" ;;\n"
+        "    tools/push-replay.cx) if [ -x ./.git/dvgit-push-worker ]; then shift 2; exec ./.git/dvgit-push-worker \"$@\"; fi ;;\n"
+        "  esac\n"
+        "fi\n"
+        "exec sh \"$DVGIT_REAL_PRODUCT\" \"$@\"\n") || sy_chmod(launch, 0755);
+}
+static int copy_prepared_worker(const char *source, const char *leaf) {
+    char canonical[4096], target[400];
+    return source[0] != '/' || sy_realpath(source, canonical, sizeof canonical) < 0 ||
+           sy_is_reg(canonical) != 1 || cx_fmt(target, sizeof target, "%s/.git/%s", fx, leaf) ||
+           sy_copy(canonical, target, 0700);
+}
+static int write_landing_fixture(const char *path, const char *job, const char *sha,
+                                 const char *before, const char *base) {
+    char row[1024];
+    if (cx_fmt(row, sizeof row, "job\t%s\nwork\t%s\nref\tmain\nsha\t%s\nref_before\t%s\nbase\t%s\n",
+               job, fx, sha, before, base)) return -1;
+    return sy_write_atomic(path, row, strlen(row), 0644);
+}
+/* Re-seal a deliberately wrong row without changing the job's starting tip.
+ * This isolates the independent Git parent check from the digest check. */
+static int replace_landing_digest(const char *meta, const char *row) {
+    unsigned char *m = 0, *r = 0;
+    int64_t mn = 0, rn = 0;
+    char key[65]; int rc = -1;
+    if (!sy_read_file(meta, &m, &mn, 4096) && m &&
+        !sy_read_file(row, &r, &rn, 2048) && r && !sy_sha256_hex(r, rn, key)) {
+        char *line = strstr((const char *)m, "\nlanded_digest\t");
+        if (line) {
+            line += strlen("\nlanded_digest\t");
+            if (m + mn - (unsigned char *)line == 65 && line[64] == '\n') {
+                memcpy(line, key, 64);
+                rc = sy_write_atomic(meta, (const char *)m, mn, 0644);
+            }
+        }
+    }
+    free(m); free(r);
+    return rc;
+}
 static void cleanup(void) {
     char c[700]; F(c, sizeof c, "rm -rf %s %s %s", fx, bare, pin); if (!ovf) (void)sh(c, 0);
     if (inst[0]) { F(c, sizeof c, "rm -rf %s", inst); if (!ovf) (void)sh(c, 0); }
@@ -160,7 +208,7 @@ static int run_flow_shards(const char *sel, long t0) {
     ensure_dvgit_exe(rdir);
     for (i = 0; sel[i] && nshards < 15; i++) {
         char g = sel[i];
-        if (g == 'a') { shards[nshards++] = "a1"; shards[nshards++] = "a2"; shards[nshards++] = "a3"; shards[nshards++] = "a4"; shards[nshards++] = "a5"; }
+        if (g == 'a') { shards[nshards++] = "a1"; shards[nshards++] = "a2"; shards[nshards++] = "a3"; shards[nshards++] = "a4"; shards[nshards++] = "t8"; shards[nshards++] = "a5"; }
         else if (g == 'b') shards[nshards++] = "b";
         else if (g == 'c') shards[nshards++] = "c";
         else if (g == 'd') shards[nshards++] = "d";
@@ -238,7 +286,7 @@ int main(int argc, char **argv) {
     }
     const char *sel = "abcdef";
     int single_a1 = 0, single_a2 = 0, single_a3 = 0, single_a4 = 0, single_a5 = 0, single_t5 = 0, single_f1 = 0, single_f2 = 0, single_c1 = 0, single_c2 = 0;
-    int single_c1a = 0, single_c1b = 0;
+    int single_c1a = 0, single_c1b = 0, single_t8 = 0;
     if (argc >= 3 && !strcmp(argv[1], "--cases")) {
         if (!strcmp(argv[2], "all")) sel = "abcdef";
         else if (!strcmp(argv[2], "a1")) { sel = "a"; single_a1 = 1; }
@@ -247,6 +295,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[2], "a4")) { sel = "a"; single_a4 = 1; }
         else if (!strcmp(argv[2], "a5")) { sel = "a"; single_a5 = 1; }
         else if (!strcmp(argv[2], "t5")) { sel = "a"; single_t5 = 1; }
+        else if (!strcmp(argv[2], "t8")) { sel = "a"; single_t8 = 1; }
         else if (!strcmp(argv[2], "c1")) { sel = "c"; single_c1 = 1; }
         else if (!strcmp(argv[2], "c1a")) { sel = "c"; single_c1 = single_c1a = 1; }
         else if (!strcmp(argv[2], "c1b")) { sel = "c"; single_c1 = single_c1b = 1; }
@@ -255,14 +304,23 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[2], "f2")) { sel = "f"; single_f2 = 1; }
         else sel = argv[2];
     }
-    else if (argc > 1) { fprintf(stderr, "usage: check-devsvc-git.cx [--cases a|a1|a2|a3|a4|a5|t5|b|c|c1|c1a|c1b|c2|d|e|f|f1|f2|ab|all]\n"); return 2; }
+    else if (argc > 1) { fprintf(stderr, "usage: check-devsvc-git.cx [--cases a|a1|a2|a3|a4|a5|t5|t8|b|c|c1|c1a|c1b|c2|d|e|f|f1|f2|ab|all]\n"); return 2; }
     {   const char *p;
-        if (!sel[0]) { fprintf(stderr, "usage: check-devsvc-git.cx [--cases a|a1|a2|a3|a4|a5|t5|b|c|c1|c1a|c1b|c2|d|e|f|f1|f2|ab|all]\n"); return 2; }
+        if (!sel[0]) { fprintf(stderr, "usage: check-devsvc-git.cx [--cases a|a1|a2|a3|a4|a5|t5|t8|b|c|c1|c1a|c1b|c2|d|e|f|f1|f2|ab|all]\n"); return 2; }
         for (p = sel; *p; p++)
-            if (*p < 'a' || *p > 'f') { fprintf(stderr, "usage: check-devsvc-git.cx [--cases a|a1|a2|a3|a4|a5|t5|b|c|c1|c1a|c1b|c2|d|e|f|f1|f2|ab|all]\n"); return 2; }
+            if (*p < 'a' || *p > 'f') { fprintf(stderr, "usage: check-devsvc-git.cx [--cases a|a1|a2|a3|a4|a5|t5|t8|b|c|c1|c1a|c1b|c2|d|e|f|f1|f2|ab|all]\n"); return 2; }
     }
     A = strchr(sel, 'a') != 0; B = strchr(sel, 'b') != 0; C = strchr(sel, 'c') != 0;
-    int any_a = single_a1 || single_a2 || single_a3 || single_a4 || single_a5 || single_t5;
+    if (argc > 3) {
+        char material[4096];
+        if (!single_t8 || (argc != 4 && argc != 6) || argv[3][0] != '/' ||
+            sy_realpath(argv[3], material, sizeof material) < 0 || sy_is_reg(material) != 1 ||
+            setenv("DVGIT_EXE", material, 1)) {
+            fprintf(stderr, "check-devsvc-git: REFUSE invalid commit-local core material\n");
+            return 2;
+        }
+    }
+    int any_a = single_a1 || single_a2 || single_a3 || single_a4 || single_a5 || single_t5 || single_t8;
     int A1 = single_a1 || (!any_a && A);
     int A2 = single_a2 || (!any_a && A);
     int A3 = single_a3 || (!any_a && A);
@@ -285,7 +343,7 @@ int main(int argc, char **argv) {
     if (strlen(sel) > 1 || (!any_a && !strcmp(sel, "a")) || (!single_f1 && !single_f2 && !strcmp(sel, "f"))) return run_flow_shards(sel, t0);
     ensure_dvgit_exe(0);
     {   /* 夹具路径按仓根哈希与组固定(不含 pid)并持 .lock 文件锁防并发互删,且共享真仓 $HOME 固定版本缓存目录 */
-        unsigned long long hh = 1469598103934665603ULL; long q; const char *tag = single_a1 ? "a1" : single_a2 ? "a2" : single_a3 ? "a3" : single_a4 ? "a4" : single_a5 ? "a5" : single_t5 ? "t5" : single_c1a ? "c1a" : single_c1b ? "c1b" : single_c1 ? "c1" : single_c2 ? "c2" : single_f2 ? "f2" : A && B ? "ab" : A ? "a" : B ? "b" : C ? "c" : D ? "d" : E ? "e" : "f"; char c0[700], lkp[200], gdir[1100], gh[65]; const char *home = getenv("HOME"); int lfd, li;
+        unsigned long long hh = 1469598103934665603ULL; long q; const char *tag = single_a1 ? "a1" : single_a2 ? "a2" : single_a3 ? "a3" : single_a4 ? "a4" : single_a5 ? "a5" : single_t5 ? "t5" : single_t8 ? "t8" : single_c1a ? "c1a" : single_c1b ? "c1b" : single_c1 ? "c1" : single_c2 ? "c2" : single_f2 ? "f2" : A && B ? "ab" : A ? "a" : B ? "b" : C ? "c" : D ? "d" : E ? "e" : "f"; char c0[700], lkp[200], gdir[1100], gh[65]; const char *home = getenv("HOME"); int lfd, li;
         for (q = 0; root[q]; q++) { hh ^= (unsigned char)root[q]; hh *= 1099511628211ULL; }
         F(fx, sizeof fx, "%s/dvgit-%08llx-%s", "/tmp", hh & 0xffffffffULL, tag); F(bare, sizeof bare, "%s-bare", fx);
         F(pin, sizeof pin, "%s-pin", fx);
@@ -349,10 +407,8 @@ int main(int argc, char **argv) {
     if (single_c1a) {
         /* Build the real worker in the fixture. The receipt checks still go through the
            real devsvc job and commit path; only the worker's launch format changes. */
-        char product[1300], launch[400], advisory[400];
+        char advisory[400];
         char *worker[] = {"sh", "./unisacc.com", "-O0", "tools/commit-own.cx", "-o", ".git/dvgit-commit-worker", 0};
-        F(product, sizeof product, "%s/unisacc.com", root);
-        F(launch, sizeof launch, "%s/unisacc.com", fx);
         F(advisory, sizeof advisory, "%s/tools/on-change.cx", fx);
         /* That read-only advisory has its own checks and is outside the receipt contract. */
         int no_advisory = !ovf && sy_unlink(advisory) == 0;
@@ -360,11 +416,7 @@ int main(int argc, char **argv) {
         int prepared_rc = run(worker, fx, 0);
         printf("PREPARED\tdevsvc-git-receipt-worker\trc=%d\tms=%ld\tno-test-result\n",
                prepared_rc, sy_now_ms() - prepared_at);
-        if (prepared_rc || !no_advisory || ovf || setenv("DVGIT_REAL_PRODUCT", product, 1) || sy_unlink(launch) ||
-            wfile("unisacc.com",
-                "#!/bin/sh\n"
-                "if [ \"${1:-}\" = tools/commit-own.cx ] && [ \"${2:-}\" = -- ]; then shift 2; exec ./.git/dvgit-commit-worker \"$@\"; fi\n"
-                "exec sh \"$DVGIT_REAL_PRODUCT\" \"$@\"\n") || sy_chmod(launch, 0755)) {
+        if (prepared_rc || !no_advisory || fixture_worker_launcher()) {
             puts("FAIL\tdevsvc-git.receipt-product-wrapper");
             cleanup();
             return 1;
@@ -439,10 +491,41 @@ int main(int argc, char **argv) {
             ck(0, "push-replay-different-published-sha-status-agrees");
         }
     }
+    }
+    if (single_t8) {
+    /* The derivation advisory has its own fixture. Do not cold-build it in
+       the receipt case, which exercises the real commit and push. */
+    char advisory[400];
+    if (cx_fmt(advisory, sizeof advisory, "%s/tools/on-change.cx", fx) || sy_unlink(advisory)) {
+        puts("FAIL\tdevsvc-git.commit-local-fixture-advisory");
+        cleanup();
+        return 1;
+    }
+    if (argc == 6 && (copy_prepared_worker(argv[4], "dvgit-commit-worker") ||
+                      copy_prepared_worker(argv[5], "dvgit-push-worker") ||
+                      fixture_worker_launcher())) {
+        puts("FAIL\tdevsvc-git.commit-local-fixture-worker");
+        cleanup();
+        return 1;
+    }
     /* (t8) 本地提交成功但 --push 失败: 作业 rc!=0, 前台与 --status 均报告 COMMIT_RESULT COMMITTED sha=... */
-    {   char gid[48] = "", psha[64] = ""; const char *gp, *sp;
+    {   char gid[48] = "", psha[64] = "", before[64] = "", older[64] = ""; const char *gp, *sp;
         ck(wfile("dvg-t3.txt", "t3\n") == 0, "push-fail-fixture");
-        ck(sh("git remote set-url origin /tmp/dvgit-no-such-remote", fx) == 0, "push-fail-break-origin");
+        {
+            char hook[400], script[1024];
+            if (sh("git rev-parse HEAD", fx) || sscanf(out, "%40s", before) != 1 ||
+                sh("git rev-parse HEAD^1", fx) || sscanf(out, "%40s", older) != 1) {
+                cleanup(); return 2;
+            }
+            /* One commit job in t8. The real Git pre-push hook copies the
+             * existing early receipt while Git is waiting, then denies push. */
+            int ready = !cx_fmt(hook, sizeof hook, "%s/.git/hooks/pre-push", fx) &&
+                        !cx_fmt(script, sizeof script, "#!/bin/sh\n"
+                              "cp '%s'/jobs/*/commit-landed.tsv '%s/.git/receipt-during-push'\n"
+                              "exit 1\n", inst, fx) &&
+                        !wfile(".git/hooks/pre-push", script) && !sy_chmod(hook, 0700);
+            ck(ready, "push-fail-break-origin");
+        }
         rc = dv("git", "commit", "-m", "PF", "--whole", "dvg-t3.txt", "--push", 0);
         gp = strstr(out, "JOB\t");
         sp = strstr(out, "COMMIT_RESULT\tCOMMITTED\tsha=");
@@ -453,6 +536,60 @@ int main(int argc, char **argv) {
             rc = dv("git", "commit", "--status", gid, 0, 0, 0, 0);
             ck(rc == 0 && last_line_starts("COMMIT_RESULT\tCOMMITTED\tsha=") && has(psha) && has("\tref=main\t"),
                "push-fail-status-agrees-committed");
+            char rd[400], fin[400], landed[400], saved_rc[420], saved_fin[420], saved_landed[420];
+            int paths = !cx_fmt(rd,sizeof rd,"%s/jobs/%s/rc",inst,gid) &&
+                        !cx_fmt(fin,sizeof fin,"%s/jobs/%s/commit-receipt.tsv",inst,gid) &&
+                        !cx_fmt(landed,sizeof landed,"%s/jobs/%s/commit-landed.tsv",inst,gid) &&
+                        !cx_fmt(saved_rc,sizeof saved_rc,"%s.copy",rd) &&
+                        !cx_fmt(saved_fin,sizeof saved_fin,"%s.copy",fin) &&
+                        !cx_fmt(saved_landed,sizeof saved_landed,"%s.copy",landed);
+            int parked_fin = paths && !sy_rename(fin,saved_fin);
+            if (parked_fin) {
+                char proof[400], meta[400], meta_save[420], raw[420];
+                int names = !cx_fmt(proof, sizeof proof, "%s/.git/receipt-during-push", fx) &&
+                            !cx_fmt(meta, sizeof meta, "%s/jobs/%s/meta", inst, gid) &&
+                            !cx_fmt(meta_save, sizeof meta_save, "%s.copy", meta) &&
+                            !cx_fmt(raw, sizeof raw, "%s.original", landed);
+                unsigned char *bytes = 0; int64_t count = 0;
+                int observed = names && !sy_read_file(proof, &bytes, &count, 2048) &&
+                               bytes && strstr((const char *)bytes, psha);
+                ck(observed, "local-receipt-exists-during-real-push");
+                free(bytes);
+                rc = dv("git", "commit", "--status", gid, 0, 0, 0, 0);
+                ck(rc == 0 && has("\tdone\t") && last_line_starts("COMMIT_RESULT\tCOMMITTED_LOCAL\tsha=") &&
+                   has(psha), "done-job-missing-terminal-keeps-local-result");
+                int saved = names && !sy_copy(landed, raw, 0600) && !sy_copy(meta, meta_save, 0600);
+                if (saved) {
+                    int forged = !write_landing_fixture(landed, gid, before, older, older) &&
+                                 !replace_landing_digest(meta, landed);
+                    rc = dv("git", "commit", "--status", gid, 0, 0, 0, 0);
+                    ck(forged && rc == 0 && last_line_starts("COMMIT_RESULT\tNOT_COMMITTED\t") &&
+                       !has_40hex(out), "older-commit-with-real-parent-refused");
+                    int wrong = !sy_copy(meta_save, meta, 0600) &&
+                                !write_landing_fixture(landed, gid, psha, older, before);
+                    rc = dv("git", "commit", "--status", gid, 0, 0, 0, 0);
+                    ck(wrong && rc == 0 && last_line_starts("COMMIT_RESULT\tNOT_COMMITTED\t") &&
+                       !has_40hex(out), "unsealed-ref-before-edit-refused");
+                    if (sy_copy(raw, landed, 0600)) { cleanup(); return 2; }
+                } else {
+                    ck(0, "older-commit-with-real-parent-refused");
+                    ck(0, "unsealed-ref-before-edit-refused");
+                }
+            }
+            int parked_rc = parked_fin && !sy_rename(rd,saved_rc);
+            ck(parked_rc, "local-receipt-missing-final-state-fixture");
+            if (parked_rc) {
+                rc = dv("git","commit","--status",gid,0,0,0,0);
+                ck(rc==0 && last_line_starts("COMMIT_RESULT\tCOMMITTED_LOCAL\tsha=") && has(psha) &&
+                   has("\tpush=unverified"), "lost-job-keeps-verified-local-result");
+                int parked_landed = !sy_rename(landed,saved_landed);
+                rc = dv("git","commit","--status",gid,0,0,0,0);
+                ck(parked_landed && rc==0 && last_line_starts("COMMIT_RESULT\tNOT_COMMITTED\t") &&
+                   !has_40hex(out), "lost-job-raw-log-alone-does-not-claim-commit");
+                if (parked_landed) ck(!sy_rename(saved_landed,landed), "local-receipt-restored");
+            }
+            if (parked_fin) ck(!sy_rename(saved_fin,fin), "final-receipt-restored");
+            if (parked_rc) ck(!sy_rename(saved_rc,rd), "job-rc-restored");
         } else {
             ck(0, "push-fail-status-agrees-committed");
         }

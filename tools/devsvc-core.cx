@@ -3578,16 +3578,18 @@ static int freeze_check(const char *root, const char *owner, char *holder, size_
     }
     return 0;
 }
+/* The configured integrator may carry the freeze holder's declared identity
+ * without changing the window that the shared-checkout guard sees. */
+static int freeze_check_integrator(const char *root, const char *owner, char *holder, size_t cap) {
+    if (!freeze_check(root, owner, holder, cap)) return 0;
+    const char *integrator = getenv("UNISACC_INTEGRATOR");
+    if (!integrator || !integrator[0]) return 1;
+    return freeze_check(root, integrator, holder, cap);
+}
 static int freeze_refuse_if_held(const char *root, int argc, char **argv) {
     char ow[64], fh[64];
     const char *who = resolve_owner(argc, argv, ow, sizeof ow) ? ow : auto_owner();
-    if (freeze_check(root, who, fh, sizeof fh)) {
-        /* The freeze row names a window that may have retired. The same declared integrator identity that
-         * tools/prepush.cx and tools/commit-own.cx already accept (UNISACC_INTEGRATOR equal to the holder) also
-         * satisfies this lock, so the integrator can run under DEVSVC_OWNER=cc (shared-checkout write guard) and
-         * still pass the freeze lock. Not authentication; a cooperating-window accident guard like the others. */
-        const char *integ = getenv("UNISACC_INTEGRATOR");
-        if (integ && integ[0] && !freeze_check(root, integ, fh, sizeof fh)) return 0;
+    if (freeze_check_integrator(root, who, fh, sizeof fh)) {
         if (!strcmp(fh, "freeze-svc-unreachable"))
             fprintf(stderr, "LOCK_HELD freeze owner=%s reason=autostart-failed recover=\"sh ./unisacc.com tools/devsvc.cx -- start\"\n", fh);
         else
@@ -5072,11 +5074,54 @@ static int meta_cmd_is_git_commit(const char *meta) {
 }
 typedef struct {
     int committed;
+    int local_only;
     int verdict_rc;
     char sha[64], ref[200], reason[32];
     int tip_contains;
 } CommitVerdict;
 static int job_read(const char *jd, const char *name, char *out, long cap);
+/* The job records the ref tip before forking. Close over the independently
+ * verified landing before pushing, then write its receipt. A crash prior to
+ * both writes leaves no fallback claim and leaves the terminal contract intact. */
+static int commit_landed_write(const char *sha, const char *base) {
+    char path[PW + 32], row[PW + 480], meta[4096], key[65], start[64];
+    if (job_read(bg_job_dir, "meta", meta, sizeof meta)) return -1;
+    size_t n = strlen(meta);
+    kv_read_buf(meta, n, "ref_start", start, sizeof start);
+    if (!git_full_oid(start) || !mg_anc(cv_work, start, cv_ref_before) ||
+        !commit_parent_ok(cv_work, sha, start, base)) return -1;
+    if (cx_fmt(row, sizeof row, "job\t%s\nwork\t%s\nref\t%s\nsha\t%s\nref_before\t%s\nbase\t%s\n",
+               bg_job_id, cv_work, cv_ref, sha, cv_ref_before, base[0] ? base : "-")) return -1;
+    if (sy_sha256_hex(row, strlen(row), key) ||
+        cx_fmt(meta + n, sizeof meta - n, "landed_base\t%s\nlanded_digest\t%s\n", base[0] ? base : "-", key) ||
+        cx_fmt(path, sizeof path, "%s/meta", bg_job_dir) ||
+        sy_write_atomic(path, meta, strlen(meta), 0644) ||
+        cx_fmt(path, sizeof path, "%s/commit-landed.tsv", bg_job_dir)) return -1;
+    return sy_write_atomic(path, row, strlen(row), 0644);
+}
+
+static void commit_landed_read(const char *jd, const char *id, const char *meta, CommitVerdict *v) {
+    char row[PW + 480], work[PW], ref[200], sha[64], start[64], parent[64], job[64], match[PW], key[65], digest[65], path[PW + 32];
+    if (cx_fmt(path, sizeof path, "%s/commit-landed.tsv", jd) || sy_is_reg(path) != 1 ||
+        job_read(jd, "commit-landed.tsv", row, sizeof row)) return;
+    long n = strlen(row), mn = strlen(meta);
+    kv_read_buf(meta,mn,"landed_digest",digest,sizeof digest);
+    if (sy_sha256_hex(row,n,key) || strcmp(key,digest)) return;
+    kv_read_buf(row,n,"job",job,sizeof job);
+    kv_read_buf(row,n,"work",work,sizeof work);
+    kv_read_buf(row,n,"ref",ref,sizeof ref);
+    kv_read_buf(row,n,"sha",sha,sizeof sha);
+    kv_read_buf(meta,mn,"ref_start",start,sizeof start);
+    kv_read_buf(meta,mn,"landed_base",parent,sizeof parent);
+    kv_read_buf(meta,mn,"work",match,sizeof match);
+    if (strcmp(job,id) || !work[0] || strcmp(work,match)) return;
+    kv_read_buf(meta,mn,"ref",match,sizeof match);
+    if (!ref[0] || strcmp(ref,match) || !git_full_oid(sha) || !git_cat_commit(work,sha) ||
+        !commit_parent_ok(work,sha,start,parent) || !commit_tip_contains(work,ref,sha)) return;
+    (void)cx_fmt(v->sha,sizeof v->sha,"%s",sha);
+    (void)cx_fmt(v->ref,sizeof v->ref,"%s",ref);
+    v->local_only = 1;
+}
 static void commit_verdict_from_job(const char *root, const char *jd, const char *id, CommitVerdict *v) {
     char p[PW + 32], rstate[32], rrc[32], rcrc[32], rsha[64], rloc[64], rpub[64], rwork[PW], rref[200], rbef[64], raft[64], rbase[64], rwhy[32], rjob[64], rt[64], meta[4096], mwork[PW], mref[200];
     unsigned char *rbuf = 0; int64_t rlen = 0;
@@ -5676,8 +5721,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
     if (freeze_hit) {
         char fh[64];
         const char *who = has_ci_own ? ci_own : auto_owner();
-        const char *integ = getenv("UNISACC_INTEGRATOR");   /* same declared-integrator pass as freeze_refuse_if_held */
-        if (freeze_check(froot, who, fh, sizeof fh) && !(integ && integ[0] && !freeze_check(froot, integ, fh, sizeof fh))) {
+        if (freeze_check_integrator(froot, who, fh, sizeof fh)) {
             fprintf(stderr, "LOCK_HELD freeze owner=%s\n", fh);
             printf("GIT_COMMIT\trc=1\treason=lock-held\tlock=freeze\towner=%s\n", fh);
             return 1;
@@ -5767,7 +5811,14 @@ static int cmd_git(const char *root, int argc, char **argv) {
         long push_start=sy_now_ms();int pushing=commit_stage_ok && push;
         if (pushing) {
             char *commits[]={owned};
-            if(!owned[0]){fprintf(stderr,"GIT_PUSH_REFUSE\treason=missing-commit-receipt\n");rc=1;}
+            if(in_bg && commit_landed_write(owned,landed_base)) {
+                fprintf(stderr,"GIT_PUSH_REFUSE\treason=local-commit-receipt-write\n");
+                rc=1;
+            }
+            else if (freeze_refuse_if_held(cwd ? cwd : root,argc,argv)) {
+                printf("GIT_PUSH_REFUSE\treason=lock-held\tlock=freeze\n");
+                rc=1;
+            }
             else {
                 push_attempted = 1;
                 rc=git_push_owned(root,cwd,1,commits,1);
@@ -5948,18 +5999,25 @@ static int bg_launch(const char *root, const char *cmd, int oargc, char **oargv,
     {   char m[PW * 2 + 640];
         if (j.commit) {
             const char *cw = opt(n, nv, "--cwd", 0);
-            char wbuf[PW], rbuf[PW], mref[200]; const char *mw = root;
+            char wbuf[PW], rbuf[PW], mref[200], spec[240], start[64] = ""; const char *mw = root;
             if (cw && cw[0]) {
                 if (cw[0] == '/') (void)cx_fmt(wbuf, sizeof wbuf, "%s", cw);
                 else (void)cx_fmt(wbuf, sizeof wbuf, "%s/%s", root, cw);
                 if (realpath(wbuf, rbuf)) mw = rbuf; else mw = wbuf;
             }
             if (git_branch_name(mw, mref, sizeof mref) != 0) (void)cx_fmt(mref, sizeof mref, "-");
-            F(m, sizeof m, "cmd\t%s\nowner\t%s\nstart\t%ld\nwork\t%s\nref\t%s\n", t, j.owner, sy_now_ms(), mw, mref);
+            else if (!cx_fmt(spec, sizeof spec, "refs/heads/%s", mref)) (void)mg_rev(mw, spec, start, sizeof start);
+            F(m, sizeof m, "cmd\t%s\nowner\t%s\nstart\t%ld\nwork\t%s\nref\t%s\nref_start\t%s\n",
+              t, j.owner, sy_now_ms(), mw, mref, git_full_oid(start) ? start : "-");
         } else {
             F(m, sizeof m, "cmd\t%s\nowner\t%s\nstart\t%ld\n", t, j.owner, sy_now_ms());
         }
-        F(p, sizeof p, "%s/meta", j.jd); sy_write_atomic(p, m, strlen(m), 0644); }
+        F(p, sizeof p, "%s/meta", j.jd);
+        if (ovf || sy_write_atomic(p, m, strlen(m), 0644)) {
+            fprintf(stderr, "devsvc: cannot persist background job metadata\n");
+            return 3;
+        }
+    }
     fflush(stdout); fflush(stderr);
     pid = sy_fork_session(bg_child, &j, fds);
     if (pid < 0) { fprintf(stderr, "devsvc: cannot start background job (%d)\n", pid); return 3; }
@@ -6131,7 +6189,12 @@ static int commit_follow(const char *root, const char *id) {
 }
 /* git commit --status [JOB]:列最近至多 5 个 commit 作业(或指定 JOB)的回执:
    COMMIT_RECEIPT<TAB>JOB<TAB>done|running|lost<TAB>rc=N 后接作业输出里的 GIT_COMMIT 行(rc、commit 号、路径在其中与 meta cmd),
-   并统一用结构化作业收据 + 现场 ref 检查给出 COMMIT_RESULT;未提交时不回放任何 40 位 sha */
+   并统一用结构化作业收据 + 现场 ref 检查给出 COMMIT_RESULT;未提交时不回放任何 40 位 sha。
+   无终态回执时仅为后台执行的 --push 作业验证前置落库回执。CAS 与该回执写入之间、以及未走该路径的作业，
+   均无法仅靠状态输出证明落库，仍报告 NOT_COMMITTED。
+   COMMITTED_LOCAL 表示该提交曾落库且仍在目标分支祖先链上。后续 revert 不移除提交，
+   因此仍显示 COMMITTED_LOCAL push=unverified。meta 和回执共享作业目录的信任边界，
+   能写入两者的一方能伪造两份记录。 */
 static int commit_status(const char *root, const char *want) {
     char jd[PW], lst[1 << 15], *s, *e, t[64], m[4096]; int n = 0;
     char *v[] = {"ls", "-1t", jd, 0};
@@ -6153,10 +6216,15 @@ static int commit_status(const char *root, const char *want) {
         F(d, sizeof d, "%s/%s", jd, s);
         if (job_read(d, "meta", m, sizeof m) || !meta_cmd_is_git_commit(m)) continue;
         c = strstr(m, "cmd\t"); if (!c) continue;
-        c += 4; ce = strchr(c, '\n'); if (ce) *ce = 0;
+        c += 4; ce = strchr(c, '\n');
         if (!job_read(d, "rc", t, sizeof t) && strict_parse_int(t, &rc) == 0) { st = "done"; } else { rc = -1; st = job_alive(d) ? "running" : "lost"; }
         memset(&jcv, 0, sizeof jcv);
-        if (!strcmp(st, "done")) commit_verdict_from_job(root, d, s, &jcv);
+        if (!strcmp(st, "done")) {
+            commit_verdict_from_job(root, d, s, &jcv);
+            if (!jcv.committed && !cx_fmt(p, sizeof p, "%s/commit-receipt.tsv", d) && sy_exists(p) == 0)
+                commit_landed_read(d, s, m, &jcv);
+        } else commit_landed_read(d, s, m, &jcv);
+        if (ce) *ce = 0;
         printf("COMMIT_RECEIPT\t%s\t%s\trc=%d\tcmd=%.300s\n", s, st, rc, c);
         if (n == 0) {
             (void)cx_fmt(f_id, sizeof f_id, "%s", s);
@@ -6180,6 +6248,9 @@ static int commit_status(const char *root, const char *want) {
     printf("COMMIT_RECEIPTS\tn=%d\n", n);
     if (n == 0) {
         printf("COMMIT_RESULT\tNOT_COMMITTED\treason=refused\tjob=%s\n", (want && want[0]) ? want : "-");
+    } else if (f_cv.local_only) {
+        printf("COMMIT_RESULT\tCOMMITTED_LOCAL\tsha=%s\tref=%s\tjob=%s\tpush=unverified\n",
+               f_cv.sha, f_cv.ref, f_id);
     } else if (!strcmp(f_st, "running")) {
         printf("COMMIT_RESULT\tNOT_COMMITTED\treason=running\tjob=%s\n", f_id);
     } else if (!strcmp(f_st, "lost")) {
