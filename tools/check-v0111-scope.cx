@@ -1,0 +1,137 @@
+/* check-v0111-scope -- check that the four deferred guests have no v0.1.11
+ * registration or source reference in the driver, src or chain facts.
+ * Usage: sh ./unisacc.com tools/check-v0111-scope.cx -- [--tape-units FILE]
+ */
+#pragma unisa use sys.fs
+#pragma unisa use sys.posix
+#pragma unisa use sys.io
+#pragma unisa use text.text
+
+static const char *const guest_units[] = {"route", "modelnumber", "m20", "m54"};
+static const char *const guest_stems[] = {"route_guest", "modelnumber_guest", "m20_guest", "m54_guest"};
+static char visited_dirs[128][4096];
+static int visited_count, files, failures;
+
+static int scope_word_char(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static void scope_fail_at(const char *path, int line, const char *unit, const char *reason) {
+    sy_printf("FAIL\t%s:%d\t%s\t%s\n", path, line, unit, reason);
+    failures++;
+}
+
+static int scope_guest_ref(const char *text, long n, const char *stem) {
+    long len = tx_len(stem, 64);
+    for (long i = 0; i < n;) {
+        if (!scope_word_char(text[i])) { i++; continue; }
+        long start = i++;
+        while (i < n && scope_word_char(text[i])) i++;
+        long width = i - start;
+        if (width >= len && tx_same(text + start, len, stem, len) &&
+            (width == len || text[start + len] == '_')) return 1;
+    }
+    return 0;
+}
+
+static int scope_field_is(const char *text, long n, int col, const char *value) {
+    long off, len;
+    return !tx_field(text, n, '\t', col, &off, &len) &&
+           tx_same(text + off, len, value, tx_len(value, 64));
+}
+
+static void scope_inspect(const char *path, int facts_kind) {
+    unsigned char *bytes = 0;
+    int64_t size = 0;
+    if (sy_read_file(path, &bytes, &size, 8 << 20) || !bytes) {
+        scope_fail_at(path, 0, "-", "unreadable");
+        return;
+    }
+    files++;
+    int row = 0, has_fact_rows = 0;
+    for (long at = 0; at < size;) {
+        const char *line = (const char *)bytes + at;
+        long n = tx_chr(line, size - at, '\n');
+        if (n < 0) n = size - at;
+        at += n + 1;
+        row++;
+        if (n && line[n - 1] == '\r') n--;
+        if ((facts_kind == 1 && scope_field_is(line, n, 0, "unit")) ||
+            (facts_kind == 2 && scope_field_is(line, n, 0, "tape_unit"))) has_fact_rows = 1;
+        for (int i = 0; i < 4; i++) {
+            if ((facts_kind == 1 && scope_field_is(line, n, 0, guest_units[i])) ||
+                (facts_kind == 2 && scope_field_is(line, n, 0, "tape_unit") &&
+                 scope_field_is(line, n, 2, guest_units[i])))
+                scope_fail_at(path, row, guest_units[i], "deferred-tape-unit");
+            else if (scope_guest_ref(line, n, guest_stems[i]))
+                scope_fail_at(path, row, guest_units[i], "deferred-guest-reference");
+        }
+    }
+    if (facts_kind && !has_fact_rows) scope_fail_at(path, 0, "-", "missing-fact-rows");
+    free(bytes);
+}
+
+static void scope_visit(const char *path) {
+    sy_stat_t st;
+    if (sy_stat(path, &st)) {
+        scope_fail_at(path, 0, "-", "stat-failed");
+        return;
+    }
+    char real[4096];
+    if (sy_realpath(path, real, sizeof real) < 0) {
+        scope_fail_at(path, 0, "-", "realpath-failed");
+        return;
+    }
+    if (st.kind == 'f') {
+        for (int i = 0; i < 4; i++)
+            if (scope_guest_ref(path, tx_len(path, 4096), guest_stems[i]) ||
+                scope_guest_ref(real, tx_len(real, sizeof real), guest_stems[i]))
+                scope_fail_at(path, 0, guest_units[i], "deferred-guest-source");
+        scope_inspect(path, 0);
+        return;
+    }
+    if (st.kind != 'd') {
+        scope_fail_at(path, 0, "-", "unsupported-file-kind");
+        return;
+    }
+    for (int i = 0; i < visited_count; i++)
+        if (tx_eqz(real, visited_dirs[i])) return;
+    if (visited_count >= 128 || cx_fmt(visited_dirs[visited_count], sizeof real, "%s", real)) {
+        scope_fail_at(path, 0, "-", "directory-limit");
+        return;
+    }
+    visited_count++;
+    sy_dir_t dir;
+    if (sy_dir_open(&dir, path)) {
+        scope_fail_at(path, 0, "-", "directory-open-failed");
+        return;
+    }
+    int next;
+    while ((next = sy_dir_next(&dir)) == 1) {
+        if (tx_eqz(dir.name, ".") || tx_eqz(dir.name, "..")) continue;
+        char child[4096];
+        if (cx_fmt(child, sizeof child, "%s/%s", path, dir.name))
+            scope_fail_at(path, 0, "-", "path-bound");
+        else scope_visit(child);
+    }
+    sy_dir_close(&dir);
+    if (next < 0) scope_fail_at(path, 0, "-", "directory-read-failed");
+}
+
+int main(int argc, char **argv) {
+    const char *tape = "exec/facts/tape-units.tsv";
+    if (argc == 3 && tx_eqz(argv[1], "--tape-units")) tape = argv[2];
+    else if (argc != 1) {
+        sy_eprintf("usage: check-v0111-scope [--tape-units FILE]\n");
+        return 2;
+    }
+    scope_inspect(tape, 1);
+    scope_inspect("build/chain-facts.tsv", 2);
+    scope_inspect("tools/cxlib/chainfacts.cx", 0);
+    scope_inspect("build/core-closure.tsv", 0);
+    scope_visit("cx/driver");
+    scope_visit("src");
+    sy_printf("CHECK_V0111_SCOPE\tdeferred=4\tfiles=%d\tfailed=%d\n", files, failures);
+    return failures != 0;
+}

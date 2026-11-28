@@ -1,0 +1,597 @@
+/* tools/check-tape-units-gen.cx -- adversarial check for exec/facts/tape-units.tsv -> cx/driver/tape_unit_table.cx,
+ * build/chain-facts.tsv S3 wiring (lnx/x86_64 + lnx/arm64), UTAPEBIN HOST-op-free proof,
+ * and native portable runtime verification (zero qemu dependency; native arm64 runs in lnx-arm64-native CI).
+ *
+ *   sh ./unisacc.com tools/check-tape-units-gen.cx --
+ */
+#pragma unisa use sys.fs
+#pragma unisa use sys.posix
+#pragma unisa use sys.env
+#pragma unisa use sys.io
+#pragma unisa use sys.sha
+#pragma unisa use mem.heap
+#pragma unisa use mem.bytes
+#pragma unisa use text.text
+#pragma unisa use text.fmt
+#pragma unisa use cxlib.procrun
+#pragma unisa use driver.tape_unit_table
+
+static int g_pass;
+static int g_fail;
+
+static void ctug_ok(int cond, const char *name) {
+    if (cond) { g_pass++; sy_printf("PASS\t%s\n", name); }
+    else { g_fail++; sy_printf("FAIL\t%s\n", name); sy_eprintf("check-tape-units-gen: fail %s\n", name); }
+}
+
+static unsigned int ctug_u32(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+static unsigned int ctug_crc32(const unsigned char *p, long n) {
+    unsigned int c = 0xffffffffU;
+    long i;
+    int b;
+    for (i = 0; i < n; i++) {
+        c ^= (unsigned int)p[i];
+        for (b = 0; b < 8; b++) c = (c & 1U) ? ((c >> 1) ^ 0xedb88320U) : (c >> 1);
+    }
+    return c ^ 0xffffffffU;
+}
+
+/* Verify UTAPEBIN v1.3 HOST section declares only CRT slot 0 (exit) / slot 2 (write) -- zero
+ * read/filesystem/mmap/dl/proc host ops -- so portable execution with args[8]==0 is sound. */
+static int slice_host_slots_only_crt(const unsigned char *b, long len) {
+    unsigned long long hoff, hlen, hcnt, hp = 0ULL, r;
+    if (!b || len < 208L) return 0;
+    if (b[184] != 'H' || b[185] != 'O' || b[186] != 'S' || b[187] != 'T') return 0;
+    hoff = (unsigned long long)ctug_u32(b + 184 + 4) | ((unsigned long long)ctug_u32(b + 184 + 8) << 32);
+    hlen = (unsigned long long)ctug_u32(b + 184 + 12) | ((unsigned long long)ctug_u32(b + 184 + 16) << 32);
+    hcnt = (unsigned long long)ctug_u32(b + 184 + 20);
+    if (hoff > (unsigned long long)len || hlen > (unsigned long long)len - hoff) return 0;
+    for (r = 0ULL; r < hcnt; r++) {
+        unsigned int slot, nlen;
+        if (hlen - hp < 4ULL) return 0;
+        slot = (unsigned int)b[hoff + hp] | ((unsigned int)b[hoff + hp + 1] << 8);
+        nlen = (unsigned int)b[hoff + hp + 2] | ((unsigned int)b[hoff + hp + 3] << 8);
+        hp += 4ULL;
+        if ((slot != 0U && slot != 2U) || (unsigned long long)nlen > hlen - hp) return 0;
+        hp += (unsigned long long)nlen;
+    }
+    return hp == hlen ? 1 : 0;
+}
+
+static int write_p4_pkg_n(const char *path, int nrec,
+                          const char **keys, const unsigned char **vals, const long *lens) {
+    char pre[64];
+    char hdr[8][256];
+    long hlen[8], plen, pkglen = 0, total, at = 0;
+    unsigned char foot[16];
+    unsigned char *buf;
+    int i;
+    if (nrec <= 0 || nrec > 8) return -1;
+    if (cx_fmt(pre, sizeof pre, "P 4 1 1 %d\nD r s in out 0\nM 1 1 1 0\nA", nrec) != 0) return -1;
+    plen = tx_len(pre, (long)sizeof pre);
+    pkglen = plen;
+    for (i = 0; i < nrec; i++) {
+        unsigned int crc = ctug_crc32(vals[i], lens[i]);
+        if (cx_fmt(hdr[i], sizeof hdr[i], "F %ld %ld %ld 0 %u\n%s",
+                   (long)tx_len(keys[i], 128), lens[i], lens[i], crc, keys[i]) != 0) return -1;
+        hlen[i] = tx_len(hdr[i], (long)sizeof hdr[i]);
+        pkglen += hlen[i] + lens[i];
+    }
+    total = pkglen + 16L;
+    buf = (unsigned char *)mm_alloc((size_t)total);
+    if (!buf) return -1;
+    mm_copy(buf + at, total - at, pre, plen); at += plen;
+    for (i = 0; i < nrec; i++) {
+        mm_copy(buf + at, total - at, hdr[i], hlen[i]); at += hlen[i];
+        mm_copy(buf + at, total - at, vals[i], lens[i]); at += lens[i];
+    }
+    foot[0] = 'U'; foot[1] = 'N'; foot[2] = 'I'; foot[3] = 'P';
+    foot[4] = 'K'; foot[5] = 'G'; foot[6] = '1'; foot[7] = '\n';
+    {
+        unsigned long long pl = (unsigned long long)pkglen;
+        for (i = 0; i < 8; i++) foot[8 + i] = (unsigned char)((pl >> (i * 8)) & 0xffULL);
+    }
+    mm_copy(buf + at, 16L, foot, 16L);
+    {
+        int wrc = sy_write_file(path, buf, total, 0644);
+        mm_free(buf);
+        return wrc;
+    }
+}
+
+static int build_tapeslice(const char *tmp, const char *name, const char *guest_cx,
+                           unsigned char **out_buf, long *out_len) {
+    char sp[4400], slp[4400];
+    pr_result rs, rp;
+    int rcs, rcp;
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (cx_fmt(sp, sizeof sp, "%s/%s.s", tmp, name) != 0 ||
+        cx_fmt(slp, sizeof slp, "%s/%s.tapeslice", tmp, name) != 0) return -1;
+    {
+        char *av_s[] = {"sh", "./unisacc.com", "-S", (char *)guest_cx, "-o", sp, 0}; /* lint:allow R1-product compiles guest to tape asm */
+        rcs = pr_run("tug-guest-s", av_s, 0, 0, 30, &rs);
+        pr_free(&rs);
+        if (rcs != 0 || rs.rc != 0) { sy_unlink(sp); return -1; }
+    }
+    {
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--", sp, "-o", slp, 0}; /* lint:allow R1-product packs tapeslice */
+        rcp = pr_run("tug-guest-pack", av_p, 0, 0, 30, &rp);
+        pr_free(&rp);
+        sy_unlink(sp);
+        if (rcp != 0 || rp.rc != 0) { sy_unlink(slp); return -1; }
+    }
+    if (sy_read_file(slp, &b, &n, 1 << 20) != 0 || !b || n < 64) {
+        if (b) mm_free(b);
+        sy_unlink(slp);
+        return -1;
+    }
+    sy_unlink(slp);
+    *out_buf = b;
+    *out_len = (long)n;
+    return 0;
+}
+
+static int run_gen_check_expect_rc2(const char *tmp, const char *tag, const char *body) {
+    char fp[4400];
+    pr_result r;
+    int rc, ok = 0;
+    if (cx_fmt(fp, sizeof fp, "%s/%s.tsv", tmp, tag) != 0) return 0;
+    if (sy_write_file(fp, (const unsigned char *)body, tx_len(body, 8192), 0644) != 0) return 0;
+    {
+        char *av[] = {"sh", "./unisacc.com", "tools/tape-units-gen.cx", "--", "--check", "--facts", fp, 0}; /* lint:allow R1-product negative generator check */
+        rc = pr_run("tug-neg", av, 0, 0, 20, &r);
+        ok = (rc == 0 && r.rc == 2);
+        pr_free(&r);
+    }
+    sy_unlink(fp);
+    return ok;
+}
+
+/* The native probe lives in the private temp dir (nothing is written into the tree), so module
+ * resolution needs a package root there: absolute symlinks to the repo trees plus a cxroot.tsv copy
+ * with one extra whole-name row for src/driveargs. Links are removed (unlink only, never recursive)
+ * right after the compile. */
+static const char *const tug_roots[4] = {"cx", "ext", "tools", "src"};
+
+static int tug_roots_make(const char *tmp) {
+    char cwd[4096], lt[4400], la[4400], rp[4400];
+    unsigned char *rt = 0, *nb;
+    int64_t rn = 0;
+    int i;
+    const char *extra = "R\tdriveargs\tsrc/driveargs\n";
+    if (sy_cwd(cwd, (int)sizeof cwd) < 0) return -1;
+    for (i = 0; i < 4; i++) {
+        if (cx_fmt(lt, sizeof lt, "%s/%s", cwd, tug_roots[i]) != 0 ||
+            cx_fmt(la, sizeof la, "%s/%s", tmp, tug_roots[i]) != 0 ||
+            sy_symlink(lt, la) != 0) return -1;
+    }
+    if (sy_read_file("cxroot.tsv", &rt, &rn, 1 << 20) != 0 || !rt || rn <= 0) return -1;
+    nb = (unsigned char *)mm_alloc((size_t)rn + 64U);
+    if (!nb) { mm_free(rt); return -1; }
+    mm_copy(nb, rn + 64, rt, rn);
+    mm_copy(nb + rn, 64, extra, tx_len(extra, 64));
+    mm_free(rt);
+    i = (cx_fmt(rp, sizeof rp, "%s/cxroot.tsv", tmp) == 0 &&
+         sy_write_file(rp, nb, rn + tx_len(extra, 64), 0644) == 0) ? 0 : -1;
+    mm_free(nb);
+    return i;
+}
+
+static void tug_roots_drop(const char *tmp) {
+    char la[4400];
+    int i;
+    for (i = 0; i < 4; i++) {
+        if (cx_fmt(la, sizeof la, "%s/%s", tmp, tug_roots[i]) == 0) sy_unlink(la);
+    }
+    if (cx_fmt(la, sizeof la, "%s/cxroot.tsv", tmp) == 0) sy_unlink(la);
+}
+
+int main(void) {
+    static char tmp[4096];
+
+    /* 1. Generator --check (zero drift + build/chain-facts.tsv S3 sync) and --emit-chain-rows */
+    {
+        char *av1[] = {"sh", "./unisacc.com", "tools/tape-units-gen.cx", "--", "--check", 0}; /* lint:allow R1-product runs tape-units-gen --check */
+        char *av2[] = {"sh", "./unisacc.com", "tools/tape-units-gen.cx", "--", "--emit-chain-rows", 0}; /* lint:allow R1-product runs tape-units-gen --emit-chain-rows */
+        pr_result r1, r2;
+        int rc1 = pr_run("tug-check", av1, 0, 0, 25, &r1);
+        int rc2 = pr_run("tug-emit", av2, 0, 0, 25, &r2);
+        int ok1 = (rc1 == 0 && r1.rc == 0 && r1.out && tx_find(r1.out, (long)r1.outn, "TAPE_UNITS\tPASS\tunits=6\troutes=36", 33) >= 0);
+        int ok2 = (rc2 == 0 && r2.rc == 0 && r2.out &&
+                   tx_find(r2.out, (long)r2.outn, "root_target\tlnx/x86_64:bind.o\tsrc/bind_m1.cx", 44) >= 0 &&
+                   tx_find(r2.out, (long)r2.outn, "tape_unit\tlnx/x86_64:bind.o\tbind", 32) >= 0 &&
+                   /* path and driveutil are S2 on lnx (native m1_source, no product caller): no chain rows */
+                   tx_find(r2.out, (long)r2.outn, "root_target\tlnx/arm64:path.o", 28) < 0 &&
+                   tx_find(r2.out, (long)r2.outn, "tape_unit\tlnx/arm64:path.o", 26) < 0 &&
+                   tx_find(r2.out, (long)r2.outn, "root_target\tlnx/arm64:driveutil.o", 33) < 0 &&
+                   tx_find(r2.out, (long)r2.outn, "tape_unit\tlnx/arm64:driveutil.o", 31) < 0 &&
+                   tx_find(r2.out, (long)r2.outn, "root_target\tlnx/x86_64:path.o", 29) < 0 &&
+                   tx_find(r2.out, (long)r2.outn, "tape_unit\tlnx/x86_64:driveutil.o", 33) < 0);
+        pr_free(&r1);
+        pr_free(&r2);
+        ctug_ok(ok1 && ok2, "check-tape-units-gen.generator-check-and-chain-rows-pass");
+    }
+
+    /* 2. Generated table assertions: 36 routes, lnx/x86_64 S3 asm, lnx/arm64 S3 portable, osx/win S2 portable */
+    {
+        static const char *units[6] = {"m53", "m25", "driveargs", "bind", "path", "driveutil"};
+        static const char *s2_tgts[4] = {"osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"};
+        /* per-unit stage table: m53 m25 driveargs bind are S3 on the two lnx targets; path and driveutil
+         * stay S2 (native m1_source, no product caller). osx/win are S2 for every unit. */
+        static const char *lnx_stage[6] = {"S3", "S3", "S3", "S3", "S2", "S2"};
+        static const char *guest_pin[6] = {
+            "exec/tape/guests/m53_guest.cx", "exec/tape/guests/m25_guest.cx", "exec/tape/guests/driveargs_guest.cx",
+            "exec/tape/guests/bind_guest.cx", "exec/tape/guests/path_guest.cx", "exec/tape/guests/driveutil_guest.cx"
+        };
+        static const unsigned long long max_ret_dom[6] = {1ULL, 255ULL, 20ULL, 1ULL, 6ULL, 1ULL};
+        int x64_ok = 1, a64_ok = 1, s2_ok = 1, u, t;
+        ctug_ok(tape_unit_route_count() == 36 && tape_unit_route("nosuch", "bind") == 0,
+                "check-tape-units-gen.route-count-and-unknown-refuse");
+        for (u = 0; u < 6; u++) {
+            const TapeUnitRoute *ra = tape_unit_route("lnx-arm64", units[u]);
+            const TapeUnitRoute *rx = tape_unit_route("lnx-x86_64", units[u]);
+            if (!ra || !tx_eqz(ra->stage, lnx_stage[u]) || !tx_eqz(ra->executor, "portable") ||
+                !tx_eqz(ra->guest_source, guest_pin[u]) ||
+                !tx_eqz(ra->mf_key, "tape/lnx-arm64/manifest.tsv") ||
+                !ra->root_key || !ra->m1_source || !ra->guest_source) a64_ok = 0;
+            if (!rx || !tx_eqz(rx->stage, lnx_stage[u]) || !tx_eqz(rx->executor, "asm") ||
+                !tx_eqz(rx->guest_source, guest_pin[u]) ||
+                !tx_eqz(rx->mf_key, "tape/lnx-x86_64/manifest.tsv")) x64_ok = 0;
+            for (t = 0; t < 4; t++) {
+                const TapeUnitRoute *rs = tape_unit_route(s2_tgts[t], units[u]);
+                if (!rs || !tx_eqz(rs->stage, "S2") || !tx_eqz(rs->executor, "portable")) s2_ok = 0;
+            }
+        }
+        ctug_ok(a64_ok, "check-tape-units-gen.lnx-arm64-per-unit-stage-table-portable-guest-pinned");
+        ctug_ok(x64_ok, "check-tape-units-gen.lnx-x86_64-per-unit-stage-table-asm-guest-pinned");
+        ctug_ok(s2_ok, "check-tape-units-gen.osx-win-all-six-units-s2-portable");
+        {
+            static const char *all_tgts[6] = {"lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"};
+            int dom_ok = 1;
+            for (u = 0; u < 6; u++) {
+                for (t = 0; t < 6; t++) {
+                    const TapeUnitRoute *rm = tape_unit_route(all_tgts[t], units[u]);
+                    if (!rm || rm->max_ret != max_ret_dom[u]) dom_ok = 0;
+                }
+            }
+            ctug_ok(dom_ok, "check-tape-units-gen.max-ret-equals-guest-return-domain-all-six-units");
+        }
+    }
+
+    if (sy_mkdtemp(sy_tmpdir(), "unisacc-tug-", tmp, sizeof tmp) != 0) {
+        sy_eprintf("check-tape-units-gen: mkdtemp failed\n");
+        return 2;
+    }
+
+    /* 3. Generator negative mutations: bad stage, dup, leading zero, out-of-range, unwired S3, missing source */
+    {
+        const char *hdr = "unit\troot_key\tm1_source\tguest_source\tabi_tag\tguest_sym\tmax_ret\tbudget\trefuse_tag\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\n";
+        char b[2048];
+        int ok_all = 1;
+        cx_fmt(b, sizeof b, "%sbind\tbind.o\tsrc/bind_m1.cx\texec/tape/guests/bind_guest.cx\tBINDM1BIN1\tmain\t1\t2000000\tBIND_M1_REFUSE\tS3\tS9\tS2\tS2\tS2\tS2\n", hdr);
+        if (!run_gen_check_expect_rc2(tmp, "bad-stage", b)) ok_all = 0;
+        cx_fmt(b, sizeof b, "%sbind\tbind.o\tsrc/bind_m1.cx\texec/tape/guests/bind_guest.cx\tBINDM1BIN1\tmain\t1\t2000000\tBIND_M1_REFUSE\tS3\tS3\tS2\tS2\tS2\tS2\nbind\tbind.o\tsrc/bind_m1.cx\texec/tape/guests/bind_guest.cx\tBINDM1BIN1\tmain\t1\t2000000\tBIND_M1_REFUSE\tS3\tS3\tS2\tS2\tS2\tS2\n", hdr);
+        if (!run_gen_check_expect_rc2(tmp, "dup-unit", b)) ok_all = 0;
+        cx_fmt(b, sizeof b, "%sbind\tbind.o\tsrc/bind_m1.cx\texec/tape/guests/bind_guest.cx\tBINDM1BIN1\tmain\t01\t2000000\tBIND_M1_REFUSE\tS3\tS3\tS2\tS2\tS2\tS2\n", hdr);
+        if (!run_gen_check_expect_rc2(tmp, "lead-zero", b)) ok_all = 0;
+        cx_fmt(b, sizeof b, "%sbind\tbind.o\tsrc/bind_m1.cx\texec/tape/guests/bind_guest.cx\tBINDM1BIN1\tmain\t70000\t2000000\tBIND_M1_REFUSE\tS3\tS3\tS2\tS2\tS2\tS2\n", hdr);
+        if (!run_gen_check_expect_rc2(tmp, "maxret-oob", b)) ok_all = 0;
+        cx_fmt(b, sizeof b, "%sbind\tbind.o\tsrc/bind_m1.cx\texec/tape/guests/bind_guest.cx\tBINDM1BIN1\tmain\t1\t999999999999999999999\tBIND_M1_REFUSE\tS3\tS3\tS2\tS2\tS2\tS2\n", hdr);
+        if (!run_gen_check_expect_rc2(tmp, "budget-oob", b)) ok_all = 0;
+        cx_fmt(b, sizeof b, "%sbind\tbind.o\tsrc/bind_m1.cx\texec/tape/guests/bind_guest.cx\tBINDM1BIN1\tmain\t1\t2000000\tBIND_M1_REFUSE\tS3\tS3\tS3\tS2\tS2\tS2\n", hdr);
+        if (!run_gen_check_expect_rc2(tmp, "unwired-s3", b)) ok_all = 0;
+        cx_fmt(b, sizeof b, "%sbind\tbind.o\tsrc/bind_m1.cx\texec/tape/guests/no_such_guest.cx\tBINDM1BIN1\tmain\t1\t2000000\tBIND_M1_REFUSE\tS3\tS3\tS2\tS2\tS2\tS2\n", hdr);
+        if (!run_gen_check_expect_rc2(tmp, "missing-guest", b)) ok_all = 0;
+        cx_fmt(b, sizeof b, "%spath\tpath.o\tsrc/driver/path.cx\texec/tape/guests/path_guest.cx\tPATHABI1\tmain\t6\t2000000\tPATH_M1_REFUSE\tS3\tS2\tS2\tS2\tS2\tS2\n", hdr);
+        if (!run_gen_check_expect_rc2(tmp, "unwired-s3-path", b)) ok_all = 0;
+        ctug_ok(ok_all, "check-tape-units-gen.refuses-bad-stage-dup-leadzero-oob-unwireds3-missingsrc");
+    }
+
+    /* 4. Real build-chain sync: verify build/chain-facts.tsv carries all 8 S3 root_target + tape_unit rows
+     *    (lnx/x86_64 + lnx/arm64 x 4 units). */
+    {
+        unsigned char *cf = 0;
+        int64_t cfn = 0;
+        int cf_ok = 0;
+        if (sy_read_file("build/chain-facts.tsv", &cf, &cfn, 1 << 20) == 0 && cf && cfn > 0) {
+            const char *s = (const char *)cf;
+            cf_ok = (tx_find(s, (long)cfn, "root_target\tlnx/x86_64:drivestream.o\tsrc/drivestream_m1.cx", 58) >= 0 &&
+                     tx_find(s, (long)cfn, "root_target\tlnx/x86_64:rtsharedname.o\tsrc/rtsharedname_m1.cx", 60) >= 0 &&
+                     tx_find(s, (long)cfn, "root_target\tlnx/x86_64:driveargs.o\tsrc/driveargs_m1.cx", 54) >= 0 &&
+                     tx_find(s, (long)cfn, "root_target\tlnx/x86_64:bind.o\tsrc/bind_m1.cx", 44) >= 0 &&
+                     tx_find(s, (long)cfn, "root_target\tlnx/arm64:drivestream.o\tsrc/drivestream_m1.cx", 57) >= 0 &&
+                     tx_find(s, (long)cfn, "root_target\tlnx/arm64:rtsharedname.o\tsrc/rtsharedname_m1.cx", 59) >= 0 &&
+                     tx_find(s, (long)cfn, "root_target\tlnx/arm64:driveargs.o\tsrc/driveargs_m1.cx", 53) >= 0 &&
+                     tx_find(s, (long)cfn, "root_target\tlnx/arm64:bind.o\tsrc/bind_m1.cx", 43) >= 0 &&
+                     tx_find(s, (long)cfn, "tape_unit\tlnx/x86_64:drivestream.o\tm53", 38) >= 0 &&
+                     tx_find(s, (long)cfn, "tape_unit\tlnx/x86_64:rtsharedname.o\tm25", 39) >= 0 &&
+                     tx_find(s, (long)cfn, "tape_unit\tlnx/x86_64:driveargs.o\tdriveargs", 42) >= 0 &&
+                     tx_find(s, (long)cfn, "tape_unit\tlnx/x86_64:bind.o\tbind", 32) >= 0 &&
+                     tx_find(s, (long)cfn, "tape_unit\tlnx/arm64:drivestream.o\tm53", 37) >= 0 &&
+                     tx_find(s, (long)cfn, "tape_unit\tlnx/arm64:rtsharedname.o\tm25", 38) >= 0 &&
+                     tx_find(s, (long)cfn, "tape_unit\tlnx/arm64:driveargs.o\tdriveargs", 41) >= 0 &&
+                     tx_find(s, (long)cfn, "tape_unit\tlnx/arm64:bind.o\tbind", 31) >= 0 &&
+                     tx_find(s, (long)cfn, ":path.o", 7) < 0 &&
+                     tx_find(s, (long)cfn, ":driveutil.o", 12) < 0);
+            mm_free(cf);
+        }
+        ctug_ok(cf_ok, "check-tape-units-gen.chain-facts-s3-routes-sync");
+    }
+
+    /* 5. Build all 6 real slices, prove CRT-only HOST slots (0=exit, 2=write), and run native
+     *    portable execution + tamper refusal (no qemu; native arm64 runs in lnx-arm64-native CI). */
+    {
+        char pkg_ok[4400], pkg_bad[4400], probe_bin[4400];
+        unsigned char *sl_b = 0, *sl_d = 0, *sl_m25 = 0, *sl_m53 = 0, *sl_pa = 0, *sl_du = 0;
+        long ln_b = 0, ln_d = 0, ln_m25 = 0, ln_m53 = 0, ln_pa = 0, ln_du = 0;
+        int built_all = 0;
+        if (cx_fmt(pkg_ok, sizeof pkg_ok, "%s/portable-s3-ok.pkg", tmp) == 0 &&
+            cx_fmt(pkg_bad, sizeof pkg_bad, "%s/portable-s3-bad.pkg", tmp) == 0 &&
+            cx_fmt(probe_bin, sizeof probe_bin, "%s/probe_s3_all6_native", tmp) == 0) {
+            const TapeUnitRoute *r53_r = tape_unit_route("lnx-arm64", "m53");
+            const TapeUnitRoute *rb_r = tape_unit_route("lnx-arm64", "bind");
+            const TapeUnitRoute *rd_r = tape_unit_route("lnx-arm64", "driveargs");
+            const TapeUnitRoute *r25_r = tape_unit_route("lnx-arm64", "m25");
+            const TapeUnitRoute *rpa_r = tape_unit_route("lnx-arm64", "path");
+            const TapeUnitRoute *rdu_r = tape_unit_route("lnx-arm64", "driveutil");
+            if (rb_r && rd_r && r25_r && r53_r && rpa_r && rdu_r &&
+                build_tapeslice(tmp, "bind", rb_r->guest_source, &sl_b, &ln_b) == 0 &&
+                build_tapeslice(tmp, "driveargs", rd_r->guest_source, &sl_d, &ln_d) == 0 &&
+                build_tapeslice(tmp, "m25", r25_r->guest_source, &sl_m25, &ln_m25) == 0 &&
+                build_tapeslice(tmp, "m53", r53_r->guest_source, &sl_m53, &ln_m53) == 0 &&
+                build_tapeslice(tmp, "path", rpa_r->guest_source, &sl_pa, &ln_pa) == 0 &&
+                build_tapeslice(tmp, "driveutil", rdu_r->guest_source, &sl_du, &ln_du) == 0) {
+                built_all = 1;
+            }
+        }
+        ctug_ok(built_all == 1, "check-tape-units-gen.build-all-six-tapeslices");
+
+        if (built_all) {
+            /* Prove changing guest_source changes the compiled slice SHA-256 digest */
+            {
+                unsigned char *sl_alt = 0;
+                long ln_alt = 0;
+                char sha_orig[65], sha_alt[65];
+                int gs_diff_ok = 0;
+                const char *alt_src = "int main(void) { const char *abi = \"BINDM1BIN1\"; return abi[0] == 'B' ? 1 : 0; }\n";
+                char alt_p[4400];
+                if (cx_fmt(alt_p, sizeof alt_p, "%s/tug_alt_guest.cx", tmp) == 0 &&
+                    sy_sha256_hex(sl_b, (int64_t)ln_b, sha_orig) == 0 &&
+                    sy_write_file(alt_p, (const unsigned char *)alt_src, tx_len(alt_src, 512), 0644) == 0) {
+                    if (build_tapeslice(tmp, "bind-alt", alt_p, &sl_alt, &ln_alt) == 0 &&
+                        sy_sha256_hex(sl_alt, (int64_t)ln_alt, sha_alt) == 0 &&
+                        !tx_eqz(sha_orig, sha_alt)) {
+                        gs_diff_ok = 1;
+                    }
+                    sy_unlink(alt_p);
+                    if (sl_alt) mm_free(sl_alt);
+                }
+                ctug_ok(gs_diff_ok, "check-tape-units-gen.guest-source-change-changes-slice-digest");
+            }
+            {
+                /* the m53 slice is built from the routed guest_source: it must differ from the bind slice
+                 * (a routed guest_source pointing at bind_guest.cx would make them equal) */
+                char sha_x53[65], sha_xb[65];
+                ctug_ok(sy_sha256_hex(sl_m53, (int64_t)ln_m53, sha_x53) == 0 &&
+                        sy_sha256_hex(sl_b, (int64_t)ln_b, sha_xb) == 0 && !tx_eqz(sha_x53, sha_xb),
+                        "check-tape-units-gen.m53-slice-built-from-routed-guest-source-distinct-from-bind");
+            }
+            int only_crt = slice_host_slots_only_crt(sl_b, ln_b) &&
+                           slice_host_slots_only_crt(sl_d, ln_d) &&
+                           slice_host_slots_only_crt(sl_m25, ln_m25) &&
+                           slice_host_slots_only_crt(sl_m53, ln_m53) &&
+                           slice_host_slots_only_crt(sl_pa, ln_pa) &&
+                           slice_host_slots_only_crt(sl_du, ln_du);
+            ctug_ok(only_crt, "check-tape-units-gen.all-six-slices-crt-only-host-slots");
+
+            char sha_b[65], sha_d[65], sha_25[65], sha_53[65], sha_pa[65], sha_du[65], mf[1536];
+            int pkg_ready = 0;
+            if (sy_sha256_hex(sl_b, (int64_t)ln_b, sha_b) == 0 &&
+                sy_sha256_hex(sl_d, (int64_t)ln_d, sha_d) == 0 &&
+                sy_sha256_hex(sl_m25, (int64_t)ln_m25, sha_25) == 0 &&
+                sy_sha256_hex(sl_m53, (int64_t)ln_m53, sha_53) == 0 &&
+                sy_sha256_hex(sl_pa, (int64_t)ln_pa, sha_pa) == 0 &&
+                sy_sha256_hex(sl_du, (int64_t)ln_du, sha_du) == 0 &&
+                cx_fmt(mf, sizeof mf,
+                       "bind.tapeslice\t%s\t%ld\n"
+                       "driveargs.tapeslice\t%s\t%ld\n"
+                       "m25.tapeslice\t%s\t%ld\n"
+                       "m53.tapeslice\t%s\t%ld\n"
+                       "path.tapeslice\t%s\t%ld\n"
+                       "driveutil.tapeslice\t%s\t%ld\n",
+                       sha_b, ln_b, sha_d, ln_d, sha_25, ln_m25, sha_53, ln_m53, sha_pa, ln_pa, sha_du, ln_du) == 0) {
+                const char *keys[7] = {
+                    "tape/lnx-arm64/manifest.tsv",
+                    "tape/lnx-arm64/bind.tapeslice",
+                    "tape/lnx-arm64/driveargs.tapeslice",
+                    "tape/lnx-arm64/m25.tapeslice",
+                    "tape/lnx-arm64/m53.tapeslice",
+                    "tape/lnx-arm64/path.tapeslice",
+                    "tape/lnx-arm64/driveutil.tapeslice"
+                };
+                const unsigned char *vals[7] = {
+                    (const unsigned char *)mf, sl_b, sl_d, sl_m25, sl_m53, sl_pa, sl_du
+                };
+                long lens[7] = {
+                    tx_len(mf, (long)sizeof mf), ln_b, ln_d, ln_m25, ln_m53, ln_pa, ln_du
+                };
+                if (write_p4_pkg_n(pkg_ok, 7, keys, vals, lens) == 0) {
+                    sl_b[ln_b - 1] ^= 0x5aU;
+                    if (write_p4_pkg_n(pkg_bad, 7, keys, vals, lens) == 0) pkg_ready = 1;
+                }
+            }
+
+            /* Native probe compiles for the host arch (lnx/x86_64 locally, lnx/arm64 on arm64 CI)
+             * and exercises the portable TapeRuntime on all 6 slices with zero tapemode.so. */
+            char local_probe[4400];
+            const char *psrc =
+                "#pragma unisa use driver.stream_s1_m1\n"
+                "#pragma unisa use driveargs\n"
+                "#pragma unisa use compiler.rtsharedname\n"
+                "#pragma unisa use driver.tape_unit_table\n"
+                "#pragma unisa use sys.io\n"
+                "static void fill_sp(const TapeUnitRoute *r, TapeUnitSpec *sp) {\n"
+                "    sp->mf_key = r->mf_key; sp->so_key = r->so_key; sp->sl_key = r->sl_key;\n"
+                "    sp->so_leaf = (r->executor && r->executor[0] == 'p') ? \"-\" : r->so_leaf;\n"
+                "    sp->sl_leaf = r->sl_leaf;\n"
+                "    sp->abi_tag = r->abi_tag; sp->abi_tag_len = r->abi_tag_len;\n"
+                "    sp->guest_sym = r->guest_sym; sp->max_ret = r->max_ret;\n"
+                "    sp->budget = r->budget; sp->refuse_tag = r->refuse_tag;\n"
+                "}\n"
+                "int main(void) {\n"
+                "    static TapeUnitState ub, ud, u25, u53, upa, udu;\n"
+                "    TapeUnitSpec sb, sd, s25, s53, spa, sdu;\n"
+                "    static const unsigned char rq_b[4] = {'B','D','T',0};\n"
+                "    static const unsigned char rq_d[9] = {1,0,0,'f','o','o','.','c','x'};\n"
+                "    static const unsigned char rq_25[3] = {0,0,0};\n"
+                "    static const unsigned char rq_53_1[4] = {0,0,0,0};\n"
+                "    static const unsigned char rq_53_0[1] = {1};\n"
+                "    static const unsigned char rq_pa[11] = {5,'l','n','x','/','a','r','m','6','4',0};\n"
+                "    static const unsigned char rq_du[8] = {0,'f','o','o','.','c','x',0};\n"
+                "    long rb, rd, r25, r53_1, r53_0, rpa, rdu, nd, n25;\n"
+                "    fill_sp(tape_unit_route(\"lnx-arm64\", \"bind\"), &sb);\n"
+                "    fill_sp(tape_unit_route(\"lnx-arm64\", \"driveargs\"), &sd);\n"
+                "    fill_sp(tape_unit_route(\"lnx-arm64\", \"m25\"), &s25);\n"
+                "    fill_sp(tape_unit_route(\"lnx-arm64\", \"m53\"), &s53);\n"
+                "    fill_sp(tape_unit_route(\"lnx-arm64\", \"path\"), &spa);\n"
+                "    fill_sp(tape_unit_route(\"lnx-arm64\", \"driveutil\"), &sdu);\n"
+                "    rb = tape_unit_call_bytes(&ub, &sb, rq_b, 4L);\n"
+                "    rd = tape_unit_call_bytes(&ud, &sd, rq_d, 9L);\n"
+                "    r25 = tape_unit_call_bytes(&u25, &s25, rq_25, 3L);\n"
+                "    r53_1 = tape_unit_call_bytes(&u53, &s53, rq_53_1, 4L);\n"
+                "    r53_0 = tape_unit_call_bytes(&u53, &s53, rq_53_0, 1L);\n"
+                "    rpa = tape_unit_call_bytes(&upa, &spa, rq_pa, 11L);\n"
+                "    rdu = tape_unit_call_bytes(&udu, &sdu, rq_du, 8L);\n"
+                "    nd = (long)dv_word(\"foo.cx\", 0);\n"
+                "    n25 = (long)rts_count();\n"
+                "    sy_printf(\"PORTABLE_ALL6\\tport=%ld,%ld,%ld,%ld,%ld,%ld,%ld\\tnat=%ld,%ld\\toracle=%s\\n\",\n"
+                "              rb, rd, r25, r53_1, r53_0, rpa, rdu, nd, n25, (rd == nd && r25 == n25) ? \"match\" : \"MISMATCH\");\n"
+                "    return (rb == 0L && rd == nd && r25 == n25 && r53_1 == 1L && r53_0 == 0L && rpa == 2L && rdu == 1L) ? 0 : 1;\n"
+                "}\n";
+            int bin_ok = 0;
+            if (pkg_ready && cx_fmt(local_probe, sizeof local_probe, "%s/tug_probe_s3_all6.cx", tmp) == 0 &&
+                sy_write_file(local_probe, (const unsigned char *)psrc, tx_len(psrc, 4096), 0644) == 0) {
+                char *av_c[] = {"sh", "./unisacc.com", local_probe, "-o", probe_bin, 0}; /* lint:allow R1-product compiles native portable probe */
+                pr_result rc_c;
+                int mkr = tug_roots_make(tmp);
+                int rcc = mkr == 0 ? pr_run("tug-compile-native", av_c, 0, 0, 45, &rc_c) : -1;
+                tug_roots_drop(tmp);
+                if (mkr != 0) { rc_c.out = 0; rc_c.err = 0; rc_c.outn = 0; rc_c.errn = 0; rc_c.rc = -1; }
+                bin_ok = (rcc == 0 && rc_c.rc == 0);
+                if (!bin_ok && rc_c.err && rc_c.errn) sy_eprintf("%.*s\n", (int)rc_c.errn, rc_c.err);
+                pr_free(&rc_c);
+                sy_unlink(local_probe);
+            }
+            ctug_ok(bin_ok == 1, "check-tape-units-gen.compile-native-portable-all6-probe");
+
+            if (bin_ok) {
+                char env_ok[4600], env_bad[4600];
+                if (cx_fmt(env_ok, sizeof env_ok, "UNISACC_CONTAINER=%s", pkg_ok) == 0 &&
+                    cx_fmt(env_bad, sizeof env_bad, "UNISACC_CONTAINER=%s", pkg_bad) == 0) {
+                    char *av_ok[] = {"env", env_ok, "UNISA_EXECUTOR=portable", probe_bin, 0};
+                    char *av_bad[] = {"env", env_bad, "UNISA_EXECUTOR=portable", probe_bin, 0};
+                    pr_result ro, rb;
+                    int rco = pr_run("tug-run-native-ok", av_ok, 0, 0, 20, &ro);
+                    int rcb = pr_run("tug-run-native-bad", av_bad, 0, 0, 20, &rb);
+                    int ok_pos = (rco == 0 && ro.rc == 0 && ro.out &&
+                                  tx_find(ro.out, (long)ro.outn, "PORTABLE_ALL6\tport=0,", 21) >= 0 &&
+                                  tx_find(ro.out, (long)ro.outn, "\toracle=match\n", 14) >= 0);
+                    int ok_tamper = (rcb == 0 && rb.rc == 1 && rb.out &&
+                                     tx_find(rb.out, (long)rb.outn, "PORTABLE_ALL6\tport=-2,", 22) >= 0 &&
+                                     rb.err && tx_find(rb.err, (long)rb.errn, "BIND_M1_REFUSE\treason=embed-manifest-mismatch", 45) >= 0);
+                    if (ro.out && ro.outn) sy_printf("%.*s", (int)ro.outn, ro.out);
+                    if (!ok_pos && ro.err && ro.errn) sy_eprintf("POS_ERR: %.*s\n", (int)ro.errn, ro.err);
+                    if (!ok_tamper) {
+                        if (rb.out && rb.outn) sy_eprintf("BAD_OUT: %.*s\n", (int)rb.outn, rb.out);
+                        if (rb.err && rb.errn) sy_eprintf("BAD_ERR: %.*s\n", (int)rb.errn, rb.err);
+                    }
+                    pr_free(&ro);
+                    pr_free(&rb);
+                    ctug_ok(ok_pos, "check-tape-units-gen.native-portable-all6-pass");
+                    ctug_ok(ok_tamper, "check-tape-units-gen.native-portable-tamper-refuses");
+
+                    /* Negative (cdx2 #3): valid SHA-256 + valid CRC32 + valid ABI tag, but illegal HOST slot (open=5) -> refused */
+                    {
+                        char pkg_bh[4400], env_bh[4600];
+                        unsigned char *sl_bh = 0;
+                        long ln_bh = 0;
+                        int ok_bh = 0;
+                        const char *bh_src =
+                            "#pragma unisa use sys.fs\n"
+                            "int main(void) { const char *abi = \"BINDM1BIN1\"; return abi[0] == 'B' ? sy_open_read(\"/dev/null\") : 0; }\n";
+                        char bh_p[4400];
+                        if (cx_fmt(pkg_bh, sizeof pkg_bh, "%s/portable-s3-badhost.pkg", tmp) == 0 &&
+                            cx_fmt(bh_p, sizeof bh_p, "%s/tug_badhost_guest.cx", tmp) == 0 &&
+                            sy_write_file(bh_p, (const unsigned char *)bh_src, tx_len(bh_src, 1024), 0644) == 0) {
+                            int bh_mk = tug_roots_make(tmp);
+                            int bh_bt = bh_mk == 0 ? build_tapeslice(tmp, "badhost", bh_p, &sl_bh, &ln_bh) : -1;
+                            tug_roots_drop(tmp);
+                            if (bh_bt == 0 &&
+                                !slice_host_slots_only_crt(sl_bh, ln_bh)) {
+                                char sha_bh[65], mf_bh[1536];
+                                if (sy_sha256_hex(sl_bh, (int64_t)ln_bh, sha_bh) == 0 &&
+                                    cx_fmt(mf_bh, sizeof mf_bh,
+                                           "bind.tapeslice\t%s\t%ld\n"
+                                           "driveargs.tapeslice\t%s\t%ld\n"
+                                           "m25.tapeslice\t%s\t%ld\n"
+                                           "m53.tapeslice\t%s\t%ld\n"
+                                           "path.tapeslice\t%s\t%ld\n"
+                                           "driveutil.tapeslice\t%s\t%ld\n",
+                                           sha_bh, ln_bh, sha_d, ln_d, sha_25, ln_m25, sha_53, ln_m53, sha_pa, ln_pa, sha_du, ln_du) == 0) {
+                                    const char *bh_keys[7] = {
+                                        "tape/lnx-arm64/manifest.tsv",
+                                        "tape/lnx-arm64/bind.tapeslice",
+                                        "tape/lnx-arm64/driveargs.tapeslice",
+                                        "tape/lnx-arm64/m25.tapeslice",
+                                        "tape/lnx-arm64/m53.tapeslice",
+                                        "tape/lnx-arm64/path.tapeslice",
+                                        "tape/lnx-arm64/driveutil.tapeslice"
+                                    };
+                                    const unsigned char *bh_vals[7] = {
+                                        (const unsigned char *)mf_bh, sl_bh, sl_d, sl_m25, sl_m53, sl_pa, sl_du
+                                    };
+                                    long bh_lens[7] = {
+                                        tx_len(mf_bh, (long)sizeof mf_bh), ln_bh, ln_d, ln_m25, ln_m53, ln_pa, ln_du
+                                    };
+                                    if (write_p4_pkg_n(pkg_bh, 7, bh_keys, bh_vals, bh_lens) == 0 &&
+                                        cx_fmt(env_bh, sizeof env_bh, "UNISACC_CONTAINER=%s", pkg_bh) == 0) {
+                                        char *av_bh[] = {"env", env_bh, "UNISA_EXECUTOR=portable", probe_bin, 0};
+                                        pr_result rbh;
+                                        int rcbh = pr_run("tug-run-badhost", av_bh, 0, 0, 20, &rbh);
+                                        ok_bh = (rcbh == 0 && rbh.rc == 1 && rbh.out &&
+                                                 tx_find(rbh.out, (long)rbh.outn, "PORTABLE_ALL6\tport=-2,", 22) >= 0 &&
+                                                 rbh.err && tx_find(rbh.err, (long)rbh.errn, "BIND_M1_REFUSE\treason=embed-portable-host-op-disallowed", 55) >= 0);
+                                        if (!ok_bh && rbh.err && rbh.errn) sy_eprintf("BH_ERR: %.*s\n", (int)rbh.errn, rbh.err);
+                                        pr_free(&rbh);
+                                    }
+                                    sy_unlink(pkg_bh);
+                                }
+                            }
+                            sy_unlink(bh_p);
+                            if (sl_bh) mm_free(sl_bh);
+                        }
+                        ctug_ok(ok_bh, "check-tape-units-gen.valid-digest-illegal-host-slot-refuses");
+                    }
+                }
+            }
+            sy_unlink(pkg_ok);
+            sy_unlink(pkg_bad);
+            sy_unlink(probe_bin);
+        }
+        if (sl_b) mm_free(sl_b);
+        if (sl_d) mm_free(sl_d);
+        if (sl_m25) mm_free(sl_m25);
+        if (sl_m53) mm_free(sl_m53);
+        if (sl_pa) mm_free(sl_pa);
+        if (sl_du) mm_free(sl_du);
+    }
+
+    sy_remove_all(tmp);
+    sy_printf("CHECK_TAPE_UNITS_GEN\tpassed=%d\tfailed=%d\tunits=6\troutes=36\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

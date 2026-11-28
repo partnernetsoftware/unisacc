@@ -1,0 +1,356 @@
+/* tools/check-driveutil-s2.cx -- driveutil.o S2 gate: portable tape executor vs asm executor vs native dv_cx.
+ * Builds exec/tape/guests/driveutil_guest.cx into driveutil.tapeslice, builds tapemode.so,
+ * compares native dv_cx, portable tape_run_cx and asm tape_run_x86_64 result/rc/steps,
+ * DATA+input arena window, ABI edges, and a semantic mutation (.cx return 1 -> 2).
+ * Marker: CHECK_DRIVEUTIL_S2. */
+#pragma unisa use sys.env
+#pragma unisa use sys.fs
+#pragma unisa use sys.io
+#pragma unisa use sys.posix
+#pragma unisa use sys.proc
+#pragma unisa use sys.ffi
+#pragma unisa use text.text
+#pragma unisa use mem.bytes
+#pragma unisa use mem.heap
+#pragma unisa use runtime.tape_exec
+#pragma unisa use cxlib.genkit
+
+/* Oracle copied verbatim from src/driveutil.cx (product modules are not importable from tools/). */
+static int native_sb(const char *b, long k) {
+    long i = (k >= 3 && (b[0] & 255) == 239 && (b[1] & 255) == 187 && (b[2] & 255) == 191) ? 3 : 0;
+    if (i + 5 >= k || b[i] != '#' || b[i + 1] != '!') return 0;
+    for (i += 2; i + 3 < k && b[i] != '\n'; i++)
+        if (b[i] == '-' && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'n') return 1;
+    return 0;
+}
+static int native_cx(const char *s) {
+    char b[512]; int n = 0, fd; long k;
+    while (s && s[n]) n++;
+    if (n >= 3 && s[n - 3] == '.' && s[n - 2] == 'c' && s[n - 1] == 'x') return 1;
+    if (!s || (n >= 2 && s[n - 2] == '.' && (s[n - 1] == 'c' || s[n - 1] == 'h' || s[n - 1] == 's' || s[n - 1] == 'S' || s[n - 1] == 'o' || s[n - 1] == 'a'))) return 0;
+    fd = sy_open_read(s); k = fd < 0 ? 0 : sy_read_once(fd, b, 512);
+    return (fd >= 0 ? (sy_close(fd), 0) : 0) + native_sb(b, k);
+}
+
+static int g_pass, g_fail;
+static void *g_asm_run, *g_asm_bind, *g_asm_disp;
+static char g_tmp[512], g_so[600];
+static const char *g_guest = "exec/tape/guests/driveutil_guest.cx";
+static unsigned long long g_budget = 2000000ULL;
+static char g_files[8][700];
+
+static void ck(int ok, const char *name) {
+    if (ok) { g_pass++; sy_printf("PASS\tdriveutil-s2.%s\n", name); }
+    else { g_fail++; sy_eprintf("FAIL\tdriveutil-s2.%s\n", name); }
+}
+#define slen gk_strlen
+#define rd gk_rd_le
+#define has_bytes gk_has_bytes
+/* BSS [dlen,inoff), excluding runtime host-pointer words at 128, 136, 66080. */
+static int bss_equal(const unsigned char *a, const unsigned char *b, unsigned long long dlen, unsigned long long inoff) {
+    for (unsigned long long z = dlen; z < inoff; z++) {
+        if ((z >= 32ULL && z < 48ULL) || (z >= 65984ULL && z < 65992ULL)) continue;
+        if (a[z] != b[z]) return 0;
+    }
+    return 1;
+}
+static int run_tool(char **av, int secs) {
+    char *o = 0; size_t on = 0; int rc = cx_runv_timeout(av, secs, &o, &on);
+    if (rc != 0 && o && on) sy_eprintf("%.*s\n", (int)(on > 4000 ? 4000 : on), o);
+    if (o) mm_free(o);
+    return rc;
+}
+static int build_slice(const char *guest, const char *tag, char *sl_out, long cap, long *len_out) {
+    char asm_p[700]; char *a1[8], *a2[8];
+    if (cx_fmt(asm_p, sizeof asm_p, "%s/%s.s", g_tmp, tag) || cx_fmt(sl_out, cap, "%s/%s.tapeslice", g_tmp, tag)) return -1;
+    a1[0]="sh"; a1[1]="./unisacc.com"; a1[2]="-O2"; a1[3]="-S"; a1[4]=(char *)guest; a1[5]="-o"; a1[6]=asm_p; a1[7]=0; /* lint:allow R1-product compiles the guest to tape asm */
+    if (run_tool(a1, 40) != 0) { sy_eprintf("driveutil-s2: guest compile failed\n"); return -1; }
+    a2[0]="sh"; a2[1]="./unisacc.com"; a2[2]="tools/tapepack.cx"; a2[3]="--"; a2[4]=asm_p; a2[5]="-o"; a2[6]=sl_out; a2[7]=0; /* lint:allow R1-product packs the tapeslice */
+    if (run_tool(a2, 40) != 0 || sy_exists(sl_out) != 1) return -1;
+    { size_t n = 0; char *b = cx_read(sl_out, &n);
+      if (!b || n < 216 || !has_bytes((const unsigned char *)b, (long)n, "DRIVEUTILABI1", 12)) { if (b) mm_free(b); return -1; }
+      *len_out = (long)n; mm_free(b); }
+    return 0;
+}
+static int setup_asm(void) {
+    char *a[9];
+    if (cx_fmt(g_tmp, sizeof g_tmp, "%s/unisacc-driveutil-s2-%d", sy_tmpdir() ? sy_tmpdir() : "/tmp", sy_pid()) || sy_mkdir(g_tmp, 0700) != 0) return -1;
+    if (cx_fmt(g_so, sizeof g_so, "%s/tapemode.so", g_tmp)) return -1;
+    a[0]="cc"; a[1]="-shared"; a[2]="-fPIC"; a[3]="-O2"; a[4]="-o"; a[5]=g_so; a[6]="tools/tape/asm/tape_x86_64.S"; a[7]="tools/tape/asm/hoststub_lnx_x86_64.S"; a[8]=0;
+    if (run_tool(a, 30) != 0) return -1;
+    {
+        void *h = sy_ffi_dlopen(g_so, sy_ffi_now_global());
+        if (!h) return -1;
+        g_asm_run = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_asm_run || !g_asm_bind || !g_asm_disp) return -1;
+    }
+    return 0;
+}
+static void call_asm_bind(unsigned char *mem, unsigned long long lim) {
+    unsigned long a0=(unsigned long)mem, a1=(unsigned long)lim; int k[2]={SY_FFI_ULONG,SY_FFI_ULONG}; void *v[2]={&a0,&a1};
+    (void)sy_ffi_call(g_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+static long call_asm_run(const unsigned long long *args) {
+    unsigned long a0=(unsigned long)args; int k[1]={SY_FFI_ULONG}; void *v[1]={&a0}; long ret=-999;
+    if (sy_ffi_call(g_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999;
+    return ret;
+}
+static int run_one(int asm_mode, const unsigned char *slice, long sl, const unsigned char *in, long inn,
+                   unsigned long long result[5], unsigned char **mem_out, unsigned long long *lim_out) {
+    unsigned long long doff=rd(slice+64+24+4,8), dlen=rd(slice+64+24+12,8), boff=rd(slice+64+48+4,8), bsz=rd(slice+boff,8);
+    unsigned long long daln=(dlen+7ULL)&~7ULL, inoff=daln+bsz, inend, argat, argoff, lim, ibcap;
+    unsigned long long args[12]; unsigned char *mem, *ibm; unsigned long long *ga, *blk; long rc; int i;
+    if (bsz > 0x1000000ULL - daln - 131072ULL) return -1;
+    inend=(inoff+(unsigned long long)inn+7ULL)&~7ULL; argat=inend+65536ULL; argoff=argat+64ULL; lim=argoff+128ULL;
+    if (lim > 0x4000000ULL) return -1;
+    ibcap=(rd(slice+76,8)>>3)+1ULL;
+    mem=(unsigned char *)mm_alloc((long)lim); ibm=(unsigned char *)mm_alloc((long)ibcap);
+    if (!mem || !ibm) { if (mem) mm_free(mem); if (ibm) mm_free(ibm); return -1; }
+    mm_fill(mem,(long)lim,0,(long)lim); mm_fill(ibm,(long)ibcap,0,(long)ibcap);
+    if (dlen && mm_copy(mem,(long)lim,slice+doff,(long)dlen)) { mm_free(mem); mm_free(ibm); return -1; }
+    if (in && inn > 0 && mm_copy(mem+inoff,(long)(lim-inoff),in,inn)) { mm_free(mem); mm_free(ibm); return -1; }
+    ga=(unsigned long long *)(mem+argat); blk=(unsigned long long *)(mem+argoff);
+    blk[0]=in?(unsigned long long)(mem+inoff):0ULL; blk[1]=(unsigned long long)inn; blk[2]=0;
+    ga[0]=(unsigned long long)(mem+argoff+16ULL); ga[1]=(unsigned long long)blk; ga[2]=0; ga[3]=0;
+    for (i=0;i<12;i++) args[i]=0;
+    for (i=0;i<5;i++) result[i]=~0ULL;
+    args[0]=4; args[1]=(unsigned long long)slice; args[2]=lim; args[3]=g_budget;
+    args[4]=2; args[5]=(unsigned long long)ga; args[6]=(unsigned long long)result; args[7]=(unsigned long long)sl;
+    args[8]=asm_mode?(unsigned long long)g_asm_disp:0; args[9]=(unsigned long long)mem;
+    args[10]=(unsigned long long)ibm; args[11]=ibcap;
+    if (asm_mode) { call_asm_bind(mem,lim); rc=call_asm_run(args); } else rc=(long)tape_run_cx(args);
+    mm_free(ibm); *mem_out=mem; *lim_out=lim; return (int)rc;
+}
+static int file_hint(const char *path) {
+    size_t n = 0; char *b = cx_read(path, &n); long i, st = 0; int rc = 0;
+    if (!b || n <= 0) { if (b) mm_free(b); return 0; }
+    if (n > 512) n = 512; /* the host reads only the first 512 bytes (native dv_cx: sy_read_once(fd, b, 512)) */
+    if (n >= 3 && (b[0] & 255) == 239 && (b[1] & 255) == 187 && (b[2] & 255) == 191) st = 3;
+    if (st + 5 < (long)n && b[st] == '#' && b[st+1] == '!') {
+        for (i = st + 2; i + 3 < (long)n && b[i] != '\n'; i++)
+            if (b[i] == '-' && b[i+1] == 'r' && b[i+2] == 'u' && b[i+3] == 'n') { rc = 1; break; }
+    }
+    mm_free(b);
+    return rc;
+}
+static int prepare_files(void) {
+    const char *names[4] = {"plain","shebang","bom","norun"};
+    const char *bodies[4] = {"x\n", "#!/usr/bin/env unisacc -run\n", "\xef\xbb\xbf#!/bin/sh -run\n", "#!/bin/sh\n"};
+    for (int i = 0; i < 4; i++) {
+        if (cx_fmt(g_files[i], sizeof g_files[i], "%s/%s", g_tmp, names[i])) return -1;
+        if (sy_write_file(g_files[i], (const unsigned char *)bodies[i], (long)slen(bodies[i]), 0600) != 0) return -1;
+    }
+    /* files longer than 512 bytes: '-run' fully inside the first 512 bytes ('-' at 508, native 1),
+     * '-run' crossing the 512 boundary ('-' at 510, native sees "-r" only: 0), and '-run' early in a 900-byte file */
+    {
+        static const char *lnames[3] = {"long_edge508", "long_cross510", "long_early"};
+        static const int dash[3] = {508, 510, 20};
+        static const int total[3] = {700, 700, 900};
+        static unsigned char lb[1024];
+        for (int j = 0; j < 3; j++) {
+            for (int k = 0; k < total[j]; k++) lb[k] = (unsigned char)'z';
+            lb[0] = '#'; lb[1] = '!';
+            for (int k = 2; k < dash[j]; k++) lb[k] = (unsigned char)'a';
+            lb[dash[j]] = '-'; lb[dash[j] + 1] = 'r'; lb[dash[j] + 2] = 'u'; lb[dash[j] + 3] = 'n';
+            lb[dash[j] + 4] = '\n';
+            if (cx_fmt(g_files[4 + j], sizeof g_files[4 + j], "%s/%s", g_tmp, lnames[j])) return -1;
+            if (sy_write_file(g_files[4 + j], lb, (long)total[j], 0600) != 0) return -1;
+        }
+    }
+    return 0;
+}
+/* kind 0: literal path and hint; kind 1..7: file under g_tmp, hint derived like the host (first 512 bytes),
+ * or forced to a non-0/1 byte value when force != 0 (the guest contract is hint != 0 -> 1). */
+typedef struct { int kind; const char *path; int hint; int force; } Fix;
+static Fix fixes[] = {
+    {0,"a.cx",0},{0,"a.CX",0},{0,"a.c",1},{0,"a.h",1},{0,"a.s",1},{0,"a.S",1},{0,"a.o",1},{0,"a.a",1},{0,"a.obj",0},
+    {1,"",0},{2,"",0},{3,"",0},{4,"",0},{0,"",0},{0,"dir/x.cx",0},{0,"/usr/lib/a.cx",0},
+    {5,"",0},{6,"",0},{7,"",0},{2,"",0,2},{2,"",0,255},{5,"",0,7}
+};
+#define fixture_count() ((int)(sizeof fixes / sizeof fixes[0]))
+static int run_fixtures(const unsigned char *slice, long sl, const char *label) {
+    int i, ok = 1, n = fixture_count();
+    for (i = 0; i < n; i++) {
+        unsigned char req[2048]; long rn; int nat, hint = 0, bad = 0;
+        unsigned long long rp[5], ra[5]; unsigned char *mp=0, *ma=0; unsigned long long lp=0, la=0;
+        unsigned long long doff=rd(slice+64+24+4,8), dlen=rd(slice+64+24+12,8), boff=rd(slice+64+48+4,8), bsz=rd(slice+boff,8);
+        unsigned long long inoff=((dlen+7ULL)&~7ULL)+bsz;
+        const char *path = fixes[i].path;
+        int rcp, rca;
+        hint = fixes[i].hint;
+        if (fixes[i].kind >= 1) { path = g_files[fixes[i].kind - 1]; hint = file_hint(path); if (fixes[i].force && hint) hint = fixes[i].force; }
+        rn = slen(path);
+        req[0] = (unsigned char)hint;
+        for (long k = 0; k < rn; k++) req[1+k] = (unsigned char)path[k];
+        req[1+rn] = 0;
+        nat = native_cx(path);
+        rcp = run_one(0, slice, sl, req, rn + 2, rp, &mp, &lp);
+        rca = run_one(1, slice, sl, req, rn + 2, ra, &ma, &la);
+        if (rp[0] != 0 || ra[0] != 0) bad = 1;
+        if (rcp != nat || rca != nat || rcp != (int)rp[1] || rca != (int)ra[1]) bad = 1;
+        if (rp[1] != ra[1] || rp[2] != ra[2] || rp[2] == 0) bad = 1;
+        if (!mp || !ma || lp != la || inoff + (unsigned long long)rn + 2ULL > lp ||
+            !mm_same(mp, ma, (long)dlen) || !bss_equal(mp, ma, dlen, inoff) ||
+            !mm_same(mp+inoff, ma+inoff, rn+2)) bad = 1;
+        if (bad) {
+            ok = 0;
+            sy_printf("FAIL\t%s\tfixture=%d\ts=%s\tnative=%d\tportable=%d\tasm=%d\trc=%d/%d\tsteps=%llu/%llu\n",
+                      label, i, path, nat, (int)rp[1], (int)ra[1], rcp, rca, rp[2], ra[2]);
+        }
+        if (mp) mm_free(mp); if (ma) mm_free(ma);
+    }
+    return ok ? n : -1;
+}
+static int bss_sensitivity(const unsigned char *slice, long sl) {
+    unsigned long long dlen=rd(slice+64+24+12,8), boff=rd(slice+64+48+4,8), bsz=rd(slice+boff,8);
+    unsigned long long inoff=((dlen+7ULL)&~7ULL)+bsz;
+    unsigned char *a=(unsigned char *)mm_alloc((long)inoff), *b=(unsigned char *)mm_alloc((long)inoff);
+    int ok;
+    if (!a || !b) { if (a) mm_free(a); if (b) mm_free(b); return 0; }
+    mm_fill(a,(long)inoff,0x5a,(long)inoff); mm_fill(b,(long)inoff,0x5a,(long)inoff);
+    ok=bss_equal(a,b,dlen,inoff);
+    if (ok) { b[dlen+32]^=0xffU; ok=!bss_equal(a,b,dlen,inoff); }
+    if (!ok) sy_printf("FAIL\tdriveutil-s2.bss-sensitivity\tflip-offset=%llu\n",dlen+32);
+    mm_free(a); mm_free(b);
+    return ok;
+}
+static int cap_probe(const unsigned char *slice, long sl) {
+    unsigned char *d=(unsigned char *)mm_alloc(1048578);
+    unsigned long long rp[5],ra[5]; unsigned char *mp=0,*ma=0; unsigned long long lp=0,la=0;
+    unsigned long long saved=g_budget; int rcp,rca,ok;
+    if (!d) return 0;
+    for (long i=0;i<1048577;i++) d[i]=(unsigned char)'a';
+    d[0]=1; d[1048577]=0;
+    g_budget=200000000ULL;
+    rcp=run_one(0,slice,sl,d,1048578,rp,&mp,&lp); rca=run_one(1,slice,sl,d,1048578,ra,&ma,&la);
+    g_budget=saved;
+    ok=(rp[0]==0 && ra[0]==0 && rcp==1 && rca==1 && rp[1]==1 && ra[1]==1 && rp[2]==ra[2] && rp[2]>0);
+    if (!ok) sy_printf("FAIL\tdriveutil-s2.mutation-cap\texpected=1\tportable=%d\tasm=%d\n",(int)rp[1],(int)ra[1]);
+    if (mp) mm_free(mp); if (ma) mm_free(ma);
+    mm_free(d);
+    return ok;
+}
+static int mutate_cap_source(char *out,long cap) {
+    size_t n=0; char *b=cx_read(g_guest,&n); long i; int hit=0;
+    if (!b || (long)n>=cap) { if (b) mm_free(b); return -1; }
+    for (i=0;i+20<(long)n;i++) if (mm_same(b+i,"DU_ZCAP = 1048576",17)) { b[i+16]='7'; hit=1; break; }
+    if (!hit || sy_write_file(out,(const unsigned char *)b,(long)n,0600)!=0) { mm_free(b); return -1; }
+    mm_free(b); return 0;
+}
+static int mutation_probe(const unsigned char *slice, long sl) {
+    unsigned char req[8]; unsigned long long rp[5], ra[5]; unsigned char *mp=0,*ma=0; unsigned long long lp=0,la=0;
+    int rcp, rca, ok;
+    req[0]=0; req[1]='a'; req[2]='.'; req[3]='c'; req[4]='x'; req[5]=0;
+    rcp=run_one(0,slice,sl,req,6,rp,&mp,&lp); rca=run_one(1,slice,sl,req,6,ra,&ma,&la);
+    ok=(rp[0]==0 && ra[0]==0 && rcp==2 && rca==2 && rp[1]==2 && ra[1]==2 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma);
+    if (!ok) sy_printf("FAIL\tdriveutil-s2.mutation\tfixture=0\texpected-field=cx-return-2\tportable=%d\tasm=%d\trc=%d/%d\n",
+                       (int)rp[1],(int)ra[1],rcp,rca);
+    if (mp) mm_free(mp); if (ma) mm_free(ma);
+    return ok;
+}
+static int mutate_source(char *out, long cap) {
+    size_t n=0; char *b=cx_read(g_guest,&n); long i,q=-1; int hit=0;
+    if (!b || (long)n >= cap) { if (b) mm_free(b); return -1; }
+    for (i=0;i+25<(long)n;i++) if (mm_same(b+i,"if (du_suffix(s, n, \".cx\"",25)) { hit=1; q=i+25; break; }
+    if (!hit) { mm_free(b); return -1; }
+    for (i=q;i+10<(long)n;i++) if (mm_same(b+i,"return 1;",9)) { b[i+7]='2'; break; }
+    if (i+10 >= (long)n) { mm_free(b); return -1; }
+    if (sy_write_file(out,(const unsigned char *)b,(long)n,0600)!=0) { mm_free(b); return -1; }
+    mm_free(b); return 0;
+}
+static int abi_edges(const unsigned char *slice, long sl) {
+    unsigned long long rp[5],ra[5]; unsigned char *mp=0,*ma=0; unsigned long long lp=0,la=0; int rcp,rca,ok;
+    unsigned long long saved = g_budget;
+    unsigned long long dlen=rd(slice+64+24+12,8), boff=rd(slice+64+48+4,8), bsz=rd(slice+boff,8);
+    unsigned long long inoff=((dlen+7ULL)&~7ULL)+bsz;
+    unsigned char *b=(unsigned char *)mm_alloc(1048578);
+    if (!b) return 0;
+    g_budget = 200000000ULL;
+    rcp=run_one(0,slice,sl,0,0,rp,&mp,&lp); rca=run_one(1,slice,sl,0,0,ra,&ma,&la);
+    ok=(rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff));
+    if (mp) mm_free(mp); if (ma) mm_free(ma);
+    rcp=run_one(0,slice,sl,0,4,rp,&mp,&lp); rca=run_one(1,slice,sl,0,4,ra,&ma,&la);
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff));
+    if (mp) mm_free(mp); if (ma) mm_free(ma);
+    for (long i=0;i<1048577;i++) b[i]=(unsigned char)'a';
+    b[0]=1; b[1048577]=0;
+    rcp=run_one(0,slice,sl,b,1048578,rp,&mp,&lp); rca=run_one(1,slice,sl,b,1048578,ra,&ma,&la);
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff));
+    if (mp) mm_free(mp); if (ma) mm_free(ma);
+    /* data non-empty (non-null pointer into the arena) with length 0: guest returns 0 like the native empty path */
+    rcp=run_one(0,slice,sl,b,0,rp,&mp,&lp); rca=run_one(1,slice,sl,b,0,ra,&ma,&la);
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff) && native_cx("")==0);
+    if (mp) mm_free(mp); if (ma) mm_free(ma);
+    mm_free(b);
+    g_budget = saved;
+    return ok;
+}
+static int oracle_matches(void) {
+    static const char sb[] =
+        "    long i = (k >= 3 && (b[0] & 255) == 239 && (b[1] & 255) == 187 && (b[2] & 255) == 191) ? 3 : 0;\n"
+        "    if (i + 5 >= k || b[i] != '#' || b[i + 1] != '!') return 0;\n"
+        "    for (i += 2; i + 3 < k && b[i] != '\\n'; i++)\n"
+        "        if (b[i] == '-' && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'n') return 1;\n"
+        "    return 0;\n";
+    static const char cx[] =
+        "    char b[512]; int n = 0, fd; long k;\n"
+        "    while (s && s[n]) n++;\n"
+        "    if (n >= 3 && s[n - 3] == '.' && s[n - 2] == 'c' && s[n - 1] == 'x') return 1;\n"
+        "    if (!s || (n >= 2 && s[n - 2] == '.' && (s[n - 1] == 'c' || s[n - 1] == 'h' || s[n - 1] == 's' || s[n - 1] == 'S' || s[n - 1] == 'o' || s[n - 1] == 'a'))) return 0;\n"
+        "    fd = sy_open_read(s); k = fd < 0 ? 0 : sy_read_once(fd, b, 512);\n"
+        "    return (fd >= 0 ? (sy_close(fd), 0) : 0) + dv_sb(b, k);\n";
+    static const char cx_local[] =
+        "    char b[512]; int n = 0, fd; long k;\n"
+        "    while (s && s[n]) n++;\n"
+        "    if (n >= 3 && s[n - 3] == '.' && s[n - 2] == 'c' && s[n - 1] == 'x') return 1;\n"
+        "    if (!s || (n >= 2 && s[n - 2] == '.' && (s[n - 1] == 'c' || s[n - 1] == 'h' || s[n - 1] == 's' || s[n - 1] == 'S' || s[n - 1] == 'o' || s[n - 1] == 'a'))) return 0;\n"
+        "    fd = sy_open_read(s); k = fd < 0 ? 0 : sy_read_once(fd, b, 512);\n"
+        "    return (fd >= 0 ? (sy_close(fd), 0) : 0) + native_sb(b, k);\n";
+    size_t n = 0, on = 0; char *b = cx_read("src/driveutil.cx", &n), *o = cx_read("tools/check-driveutil-s2.cx", &on); int ok;
+    if (!b || !o) { if (b) mm_free(b); if (o) mm_free(o); return 0; }
+    ok = has_bytes((const unsigned char *)b, (long)n, "static int dv_sb(", 16) &&
+         has_bytes((const unsigned char *)b, (long)n, "int dv_cx(", 10) &&
+         has_bytes((const unsigned char *)b, (long)n, sb, (long)slen(sb)) &&
+         has_bytes((const unsigned char *)b, (long)n, cx, (long)slen(cx)) &&
+         has_bytes((const unsigned char *)o, (long)on, "static int native_sb(", 21) &&
+         has_bytes((const unsigned char *)o, (long)on, "static int native_cx(", 21) &&
+         has_bytes((const unsigned char *)o, (long)on, sb, (long)slen(sb)) &&
+         has_bytes((const unsigned char *)o, (long)on, cx_local, (long)slen(cx_local));
+    mm_free(b); mm_free(o);
+    return ok;
+}
+int main(void) {
+    unsigned char *slice=0,*mslice=0; long sl=0,msl=0; char slp[700],mslp[700],mut[8192],mutsl[700],mutcap[8192],mutcapsl[700]; int n;
+    int abik=0,bssok=0,orok=0,mok=0,capok=0;
+    if (setup_asm()!=0 || prepare_files()!=0) { sy_eprintf("CHECK_DRIVEUTIL_S2\tFAIL\tsetup\n"); return 1; }
+    if (build_slice(g_guest,"driveutil",slp,sizeof slp,&sl)!=0) { sy_eprintf("CHECK_DRIVEUTIL_S2\tFAIL\tslice-build\n"); return 1; }
+    { size_t zn=0; slice=(unsigned char *)cx_read(slp,&zn); if (!slice) return 1; sl=(long)zn; }
+    n=run_fixtures(slice,sl,"portable-vs-asm-vs-native");
+    ck(n>0,"fixtures-portable-asm-native-bytes-rc-steps");
+    abik=abi_edges(slice,sl); ck(abik,"abi-null-empty-and-1mib-boundary");
+    bssok=bss_sensitivity(slice,sl); ck(bssok,"bss-window-mutation-red");
+    orok=oracle_matches(); ck(orok,"oracle-source-drift");
+    if (cx_fmt(mut,sizeof mut,"%s/driveutil_guest_mut.cx",g_tmp)==0 && mutate_source(mut,sizeof mut)==0 &&
+        build_slice(mut,"driveutil_mut",mutsl,sizeof mutsl,&msl)==0) {
+        size_t zn=0; mslice=(unsigned char *)cx_read(mutsl,&zn);
+        if (mslice) { msl=(long)zn; mok=mutation_probe(mslice,msl); ck(mok,"mutation-semantic-one-byte-red");
+            if (mok) sy_printf("MUTATION_RED\tdriveutil-s2\tfixture=0\tguest=cx-return-1-to-2\n"); mm_free(mslice); }
+        else ck(0,"mutation-build");
+    } else ck(0,"mutation-build");
+    if (cx_fmt(mutcap,sizeof mutcap,"%s/driveutil_guest_capmut.cx",g_tmp)==0 &&
+        mutate_cap_source(mutcap,sizeof mutcap)==0 &&
+        build_slice(mutcap,"driveutil_capmut",mutcapsl,sizeof mutcapsl,&msl)==0) {
+        size_t zn=0; mslice=(unsigned char *)cx_read(mutcapsl,&zn);
+        if (mslice) { msl=(long)zn; capok=cap_probe(mslice,msl); ck(capok,"mutation-driveutil-zcap-plus1-red");
+            if (capok) sy_printf("MUTATION_RED\tdriveutil-s2\tfixture=zcap-boundary\tguest=DU_ZCAP+1\n"); mm_free(mslice); }
+        else ck(0,"mutation-cap-build");
+    } else ck(0,"mutation-cap-build");
+    mm_free(slice);
+    if (n>0 && abik && bssok && orok && mok && capok) sy_printf("CHECK_DRIVEUTIL_S2\tPASS\tfixtures=%d\n",n);
+    else sy_printf("CHECK_DRIVEUTIL_S2\tFAIL\tfixtures=%d\tabi=%d\tbss=%d\toracle=%d\tmut=%d\tcap=%d\n",n,abik,bssok,orok,mok,capok);
+    sy_printf("DRIVEUTIL_S2_SUMMARY\tpassed=%d\tfailed=%d\n",g_pass,g_fail);
+    (void)sy_remove_all(g_tmp);
+    return g_fail?1:0;
+}

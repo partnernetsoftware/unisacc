@@ -1179,12 +1179,15 @@ static int cc_p3_tape_expected_receipt(const char *root, const char *snap, const
     tu_extra[0] = 0;
     for (int ti = 0; mf_ok && ti < cf_tu_count(); ti++) {
         const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
-        if (!tgt || !u || strcmp(tgt, "lnx/x86_64") != 0) { mf_ok = 0; break; }
+        if (!tgt || !u) { mf_ok = 0; break; }
+        if (strcmp(tgt, "lnx/x86_64") != 0) continue;
         if (strcmp(u, "m53") == 0) continue;
         if (nexp >= 16) { mf_ok = 0; break; }
         char gp[4400], sp[4400], gsha[65], ssha[65], erow[256];
+        const char *gs = cf_tu_guest(ti);
         long slen = 0;
-        if (cx_fmt(gp, sizeof gp, "%s/exec/tape/guests/%s_guest.cx", snap, u) ||
+        if (!gs || !gs[0] ||
+            cx_fmt(gp, sizeof gp, "%s/%s", snap, gs) ||
             cx_fmt(sp, sizeof sp, "%s/%s.tapeslice", tdir, u) ||
             cc_file_sha_len(gp, gsha, 0) ||
             cc_file_sha_len(sp, ssha, &slen) ||
@@ -1361,7 +1364,9 @@ static void cc_ensure_p3_tape(const char *root, const char *snap, const char *ru
         const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
         if (!tgt || !u || strcmp(tgt, "lnx/x86_64") != 0 || strcmp(u, "m53") == 0) continue;
         char ug_cx[4400], ug_s[4400], ug_sl[4400], ug_sha[65], ug_row[256];
-        if (cx_fmt(ug_cx, sizeof ug_cx, "%s/exec/tape/guests/%s_guest.cx", snap, u) ||
+        const char *gs = cf_tu_guest(ti);
+        if (!gs || !gs[0] ||
+            cx_fmt(ug_cx, sizeof ug_cx, "%s/%s", snap, gs) ||
             cx_fmt(ug_s, sizeof ug_s, "%s/.%s_guest.s", tdir, u) ||
             cx_fmt(ug_sl, sizeof ug_sl, "%s/%s.tapeslice", tdir, u)) die("path", "p3-tape-unit");
         if (fsize(ug_cx) <= 0) die("REFUSE routed guest missing", ug_cx);
@@ -1471,9 +1476,9 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         }
         pos += (long)mn_bytes;
     }
-    char keys[16][128], want_sha[16][65];
-    long want_len[16];
-    int hits[16];
+    char keys[32][128], want_sha[32][65];
+    long want_len[32];
+    int hits[32];
     int nkeys = 3;
     cx_fmt(keys[0], sizeof keys[0], "tape/lnx-x86_64/manifest.tsv");
     cx_fmt(keys[1], sizeof keys[1], "tape/lnx-x86_64/tapemode.so");
@@ -1484,7 +1489,7 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
     for (int ti = 0; ti < cf_tu_count(); ti++) {
         const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
         if (!tgt || !u || strcmp(tgt, "lnx/x86_64") != 0 || strcmp(u, "m53") == 0) continue;
-        if (nkeys >= 16) { free(b); die("REFUSE too many cf_tu tape units", u); }
+        if (nkeys >= 32) { free(b); die("REFUSE too many cf_tu tape units", u); }
         char up[4400];
         if (cx_fmt(keys[nkeys], sizeof keys[nkeys], "tape/lnx-x86_64/%s.tapeslice", u) ||
             cx_fmt(up, sizeof up, "%s/%s.tapeslice", tdir, u) ||
@@ -1494,7 +1499,36 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         }
         nkeys++;
     }
-    for (int k = 0; k < 16; k++) hits[k] = 0;
+    if (cf_tu_count_for("lnx/arm64") > 0) {
+        char a64_mf[8192];
+        size_t a64_pos = 0;
+        int mf_slot = nkeys;
+        if (nkeys >= 32) { free(b); die("REFUSE too many cf_tu tape units", "lnx-arm64"); }
+        cx_fmt(keys[mf_slot], sizeof keys[mf_slot], "tape/lnx-arm64/manifest.tsv");
+        nkeys++;
+        for (int ti = 0; ti < cf_tu_count(); ti++) {
+            const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
+            if (!tgt || !u || strcmp(tgt, "lnx/arm64") != 0) continue;
+            if (nkeys >= 32) { free(b); die("REFUSE too many cf_tu tape units", u); }
+            char up[4400], row[256];
+            if (cx_fmt(keys[nkeys], sizeof keys[nkeys], "tape/lnx-arm64/%s.tapeslice", u) ||
+                cx_fmt(up, sizeof up, "%s/%s.tapeslice", tdir, u) ||
+                cc_file_sha_len(up, want_sha[nkeys], &want_len[nkeys]) ||
+                cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%ld\n", u, want_sha[nkeys], want_len[nkeys])) {
+                free(b);
+                die("REFUSE routed arm64 guest missing", u);
+            }
+            size_t rl = strlen(row);
+            if (a64_pos + rl >= sizeof a64_mf) { free(b); die("REFUSE arm64 manifest overflow", u); }
+            mm_copy(a64_mf + a64_pos, (long)(sizeof a64_mf - a64_pos), row, (long)rl);
+            a64_pos += rl;
+            nkeys++;
+        }
+        a64_mf[a64_pos] = 0;
+        if (sy_sha256_hex(a64_mf, (long)a64_pos, want_sha[mf_slot])) { free(b); die("REFUSE arm64 manifest hash", pkg_path); }
+        want_len[mf_slot] = (long)a64_pos;
+    }
+    for (int k = 0; k < 32; k++) hits[k] = 0;
     for (unsigned long ri = 0; ri < nr; ri++) {
         unsigned long klen = 0, rawlen = 0, dlen = 0, codec = 0, crc_u = 0;
         if (pos + 2 > plen || pslice[pos] != 'F' || pslice[pos + 1] != ' ') {
@@ -1517,7 +1551,8 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         const unsigned char *kptr = pslice + pos;
         const unsigned char *dptr = pslice + pos + (long)klen;
         pos += (long)klen + (long)dlen;
-        if (klen > 16 && !memcmp(kptr, "tape/lnx-x86_64/", 16)) {
+        if ((klen > 16 && !memcmp(kptr, "tape/lnx-x86_64/", 16)) ||
+            (klen > 15 && !memcmp(kptr, "tape/lnx-arm64/", 15))) {
             int matched = -1;
             for (int k = 0; k < nkeys; k++) {
                 long kl = (long)strlen(keys[k]);
@@ -1609,7 +1644,10 @@ static void cc_verify_final_pack(const char *root, const char *snap, const char 
     (void)sy_unlink(e2_out);
     (void)sy_unlink(e1_out);
     if (bad) die_rc(bad_rc, "REFUSE final APE stream e3 post-pack check failed", final_ape);
-    sy_printf("POST_PACK_TAPE_VERIFY\tape=%s\tp4_records=%d\tstream_e3=OK\n", final_ape, 2 + cf_tu_count());
+    {
+        int nx = cf_tu_count_for("lnx/x86_64"), na = cf_tu_count_for("lnx/arm64");
+        sy_printf("POST_PACK_TAPE_VERIFY\tape=%s\tp4_records=%d\tstream_e3=OK\n", final_ape, (2 + nx) + (na > 0 ? 1 + na : 0));
+    }
 }
 /* P2: g2/g3 的 Mac/Win 分相。构造器与对象目录取 fixedpoint/g<N>/lnx-x86_64(candidate 与 .o,
    与 chain-step 对 i>=2 的构造器选择一致);prepare 目录按代各建(wf-prep-g<N>、wf-span-prep-g<N>),不复用 gen1。 */

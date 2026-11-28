@@ -81,8 +81,38 @@ static int make_sandbox(const char *repo, const char *sb, const char *facts_body
         link_entry(repo, sb, "cxroot.tsv") ||
         link_entry(repo, sb, "cx") ||
         link_entry(repo, sb, "ext") ||
-        link_entry(repo, sb, "src") ||
-        link_entry(repo, sb, "exec")) return -1;
+        link_entry(repo, sb, "src")) return -1;
+    if (cx_fmt(d, sizeof d, "%s/exec/facts", sb) || sy_mkdir_all(d, 0755)) return -1;
+    {
+        char exec_d[700];
+        if (cx_fmt(exec_d, sizeof exec_d, "%s/exec", sb) ||
+            cx_fmt(s, sizeof s, "%s/exec", repo) ||
+            link_dir_except(s, exec_d, "facts")) return -1;
+    }
+    if (cx_fmt(s, sizeof s, "%s/exec/facts", repo) ||
+        link_dir_except(s, d, "tape-units.tsv")) return -1;
+    {
+        char tu_src[700], tu_dst[700];
+        size_t tun = 0; char *tub = 0;
+        const char *eb_row = "entrybind\tentrybind.o\tsrc/entrybind_m1.cx\texec/tape/guests/entrybind_guest.cx\tEBINDBIN1\tmain\t1\t2000000\tENTRYBIND_M1_REFUSE\tS3\tnot-wired\tS2\tS2\tS2\tS2\n";
+        if (cx_fmt(tu_src, sizeof tu_src, "%s/exec/facts/tape-units.tsv", repo) ||
+            cx_fmt(tu_dst, sizeof tu_dst, "%s/exec/facts/tape-units.tsv", sb)) return -1;
+        tub = cx_read(tu_src, &tun);
+        if (tub && tun > 0) {
+            long ebl = tx_len(eb_row, 256);
+            size_t t2n = tun + (size_t)ebl;
+            char *t2 = (char *)mm_alloc((long)(t2n + 1));
+            int wrc = -1;
+            if (t2) {
+                if (mm_copy(t2, (long)(t2n + 1), tub, (long)tun) == 0 &&
+                    mm_copy(t2 + tun, (long)(ebl + 1), eb_row, (long)(ebl + 1)) == 0 &&
+                    cx_write(tu_dst, t2, t2n) == 0) wrc = 0;
+                mm_free(t2);
+            }
+            mm_free(tub);
+            if (wrc != 0) return -1;
+        }
+    }
     static const char *tfiles[4] = { "chain-facts-gen.cx", "candidate-chain.cx", "release-build.cx", "ape-pack.cx" };
     for (int i = 0; i < 4; i++) {
         if (cx_fmt(src, sizeof src, "%s/tools/%s", repo, tfiles[i]) ||
@@ -137,7 +167,7 @@ static int write_models_p4(const char *path) {
     }
     return cx_write(path, buf, (size_t)pos);
 }
-/* Decode P4 file (with footer) and verify exact count of tape/lnx-x86_64/* F records with codec=0, rawlen==len, CRC32. */
+/* Decode P4 file (with footer) and verify exact count of tape/lnx-x86_64/* + tape/lnx-arm64/* F records with codec=0, rawlen==len, CRC32. */
 static int verify_p4_tape_count(const char *path, int want_count, const char *must_have_key) {
     size_t zn = 0; char *blob = cx_read(path, &zn);
     PackageFooter pf; CxPackageDecode dec; int ok = 0;
@@ -151,7 +181,8 @@ static int verify_p4_tape_count(const char *path, int want_count, const char *mu
             long ml = must_have_key ? tx_len(must_have_key, 128) : 0;
             for (int i = 0; i < dec.package.nr; i++) {
                 const CxPackageResource *r = &dec.package.res[i];
-                if (r->n > 16 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-x86_64/", 16)) {
+                if ((r->n > 16 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-x86_64/", 16)) ||
+                    (r->n > 15 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-arm64/", 15))) {
                     tape_ns++;
                     unsigned want = (unsigned)dz_crc32(0, pb + r->data, r->len);
                     if (r->codec == 0 && r->rawlen == r->len && r->len > 0 && r->crc == want) {
@@ -378,7 +409,7 @@ int main(int argc, char **argv) {
             (void)sy_sha256_hex(sl_b, tx_len(sl_b, 128), sl_sha);
             (void)sy_sha256_hex(rg_b, tx_len(rg_b, 128), rg_sha);
 
-            /* 2a: Exact set positive (2 + cf_tu_count() records) */
+            /* 2a: Exact set positive ((2 + x64) + (a64 ? 1 + a64 : 0) records) */
             {
                 long mp = 0; char row[256];
                 if (cx_fmt(row, sizeof row, "tapemode.so\t%s\t%ld\n", so_sha, tx_len(so_b, 128))) return 2;
@@ -386,8 +417,9 @@ int main(int argc, char **argv) {
                 if (mm_copy(mf + mp, (long)sizeof mf - mp, row, rl)) return 2;
                 mp += rl;
                 for (int ti = 0; ti < cf_tu_count(); ti++) {
-                    const char *u = cf_tu_unit(ti);
-                    if (!u || cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%ld\n", u, sl_sha, tx_len(sl_b, 128))) return 2;
+                    const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
+                    if (!tgt || !u || !tx_eqz(tgt, "lnx/x86_64")) continue;
+                    if (cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%ld\n", u, sl_sha, tx_len(sl_b, 128))) return 2;
                     rl = tx_len(row, sizeof row);
                     if (mm_copy(mf + mp, (long)sizeof mf - mp, row, rl)) return 2;
                     mp += rl;
@@ -401,9 +433,13 @@ int main(int argc, char **argv) {
             if (cx_fmt(p, sizeof p, "%s/manifest.tsv", t_ok) || cx_write(p, mf, (size_t)tx_len(mf, sizeof mf)) ||
                 cx_fmt(p, sizeof p, "%s/tapemode.so", t_ok) || cx_write(p, so_b, (size_t)tx_len(so_b, 128))) return 2;
             {
+                int nx = cf_tu_count_for("lnx/x86_64"), na = cf_tu_count_for("lnx/arm64");
+                int want_exact = (2 + nx) + (na > 0 ? 1 + na : 0);
                 char *v[] = {rb_bin, "p3", fxroot, src_p3, out_ok, "--embed-tape", t_ok, 0};
                 int rc = run_in(repo, v, out, sizeof out, 25);
-                ck(rc == 0 && verify_p4_tape_count(out_ok, 2 + cf_tu_count(), "tape/lnx-x86_64/m53.tapeslice"), "release-build-exact-set-positive");
+                ck(rc == 0 && verify_p4_tape_count(out_ok, want_exact, "tape/lnx-x86_64/m53.tapeslice") &&
+                   (na == 0 || verify_p4_tape_count(out_ok, want_exact, "tape/lnx-arm64/m53.tapeslice")),
+                   "release-build-exact-set-positive");
             }
 
             /* 2b: Mutation extra slice -> RED */
@@ -503,7 +539,8 @@ int main(int argc, char **argv) {
             const char *add =
                 "root_target\tlnx/x86_64:entrybind.o\tsrc/entrybind_m1.cx\n"
                 "tape_unit\tlnx/x86_64:entrybind.o\tentrybind\n";
-            int want_n = cf_tu_count() + 3;
+            int nx = cf_tu_count_for("lnx/x86_64"), na = cf_tu_count_for("lnx/arm64");
+            int want_n = (2 + nx + 1) + (na > 0 ? 1 + na : 0);
             int ok = 0;
             if (!cx_fmt(sb, sizeof sb, "%s/sb-routed4", tmp) &&
                 !cx_fmt(fx2, sizeof fx2, "%s/fx2", tmp) &&
@@ -527,8 +564,9 @@ int main(int argc, char **argv) {
                                !mm_copy(mf + mp4_pos, (long)sizeof mf - mp4_pos, r4_row, tx_len(r4_row, sizeof r4_row)));
                 if (r4_prep) mp4_pos += tx_len(r4_row, sizeof r4_row);
                 for (int ti = 0; r4_prep && ti < cf_tu_count(); ti++) {
-                    const char *u = cf_tu_unit(ti);
-                    if (!u || cx_fmt(r4_row, sizeof r4_row, "%s.tapeslice\t%s\t%ld\n", u, sl_sha, tx_len(sl_b, 128)) ||
+                    const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
+                    if (!tgt || !u || !tx_eqz(tgt, "lnx/x86_64")) continue;
+                    if (cx_fmt(r4_row, sizeof r4_row, "%s.tapeslice\t%s\t%ld\n", u, sl_sha, tx_len(sl_b, 128)) ||
                         mm_copy(mf + mp4_pos, (long)sizeof mf - mp4_pos, r4_row, tx_len(r4_row, sizeof r4_row)) ||
                         cx_fmt(p, sizeof p, "%s/%s.tapeslice", t4, u) || cx_write(p, sl_b, (size_t)tx_len(sl_b, 128))) r4_prep = 0;
                     else mp4_pos += tx_len(r4_row, sizeof r4_row);

@@ -119,6 +119,9 @@ LOCAL 原型证据(均不支持“按大小迁移”):
 
 ## 追加裁定(2026-11-28:v0.1.10 起重排、v0.1 终点、agy-cage 复盘跟进)
 
+- v0.1.14：从提交 `1b0c7e0a5` 及其 U14-2 后续修正重新合入 route 和 modelnumber guest。
+- v0.1.15：从提交 `5c8a945d0` 及其 U15-1 后续修正重新合入 m20 和 m54 guest。
+
 - 重排(fable 2026-11-28 09:50,cc 采纳):v0.1.10 = Windows codegen 栈探测(SizeOfStackCommit 回 0x1000)随车 8 个 UNISA_* 改名;v0.1.11 = 六切片推进一阶(osx/win S2,lnx/arm64 S3,driveutil/path S2),不加新单元,任一片红不冻结;v0.1.12 = 去静态 libc 副本 19 单元(原 v0.1.9 判据);砍 B 档降级线、对调条件、modelnumber 批量入口。本节之前各行的 v0.1.11 及以后版本号整体顺延两位。
 - v0.1 终点:以 `check-v01x-exit` 全绿为完成,不以版本号;按顺延估计在 v0.1.18 前后(v0.1.13 静态重复合并、v0.1.14 薄宿主表加批 A、v0.1.15 批 B 加拆分 2、v0.1.16 冷 VM 加剩余拆分、v0.1.17 有状态 guest、v0.1.18 六目标收口加出口门);v0.1.14 重新基线时复核。之后 v0.2.x 按本文件 48-57 行循环(asm 打磨切片、nn 结构与权重)。
 - agy-cage 复盘(moltbaby docs/cx-migration-retro-20261127.md)跟进,归属与状态:
