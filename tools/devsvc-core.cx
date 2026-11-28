@@ -1582,6 +1582,67 @@ static int request(const char *root, const char *line, int autostart) {
     return request_until(root, line, autostart, 0);
 }
 static int say(int rc) { if (rn) fputs(resp, stdout); else if (rc == 3) fprintf(stderr, "devsvc: no instance at %s\n", sockp); return rc; }
+
+/* A running instance can predate lock-status. Only the exact unsupported
+ * reply permits a read-only fallback, using the same worktree key. */
+static int lock_status_request(const char *root, const char *name, const char *req) {
+    static const char unsupported[] = "ERR\tunknown-verb\tlock-status\n";
+    long deadline = sy_now_ms() + 58000;
+    int rc = request_until(root, req, 0, deadline);
+    char key[64], holder[64] = {0};
+    char *p, *end;
+    long count, i, left = 0;
+    if (rc != 1 || rn != sizeof unsupported - 1 || strcmp(resp, unsupported)) return rc;
+    if (cx_fmt(key, sizeof key, "%s%s", strcmp(name, "freeze") ? lkpfx : "", name)) {
+        rn = snprintf(resp, sizeof resp, "ERR\tusage\tlock-status NAME\n");
+        return 1;
+    }
+    rc = request_until(root, "lock-list", 0, deadline);
+    if (rc != 0) return rc;
+    if (strncmp(resp, "OK\tlocks\tn=", 11)) goto malformed;
+    p = resp + 11;
+    if (*p < '0' || *p > '9') goto malformed;
+    count = strtol(p, &end, 10);
+    if (*end != '\n' || count < 0 || count > MAXLOCK) goto malformed;
+    p = end + 1;
+    for (i = 0; i < count; i++) {
+        char *row_key, *row_holder, *ttl;
+        long expires;
+        char *nl = strchr(p, '\n');
+        if (!nl || strncmp(p, "LOCK\t", 5)) goto malformed;
+        *nl = 0;
+        row_key = p + 5;
+        row_holder = strchr(row_key, '\t');
+        if (!row_holder || strncmp(row_holder, "\towner=", 7)) goto malformed;
+        *row_holder = 0;
+        row_holder += 7;
+        ttl = strchr(row_holder, '\t');
+        if (!ttl || strncmp(ttl, "\texpires_in_s=", 14)) goto malformed;
+        *ttl = 0;
+        ttl += 14;
+        if (!okname(row_key) || !okname(row_holder) || strpbrk(row_key, "\r") ||
+            strpbrk(row_holder, "\r") || *ttl < '0' || *ttl > '9') goto malformed;
+        errno = 0;
+        expires = strtol(ttl, &end, 10);
+        if (errno || (*end && *end != '\t')) goto malformed;
+        if (!strcmp(row_key, key)) {
+            if (holder[0]) goto malformed;
+            mm_copy(holder, sizeof holder, row_holder, strlen(row_holder) + 1);
+            left = expires;
+        }
+        p = nl + 1;
+    }
+    if (p != resp + rn) goto malformed;
+    if (holder[0])
+        rn = snprintf(resp, sizeof resp, "OK\tlock-status\t%s\tstate=held\towner=%s\texpires_in_s=%ld\n", key, holder, left);
+    else
+        rn = snprintf(resp, sizeof resp, "OK\tlock-status\t%s\tstate=free\n", key);
+    return 0;
+malformed:
+    rn = snprintf(resp, sizeof resp, "ERR\tmalformed-lock-list\tlock-status\n");
+    return 1;
+}
+
 static const char *opt(int argc, char **argv, const char *name, const char *def) {
     int i; for (i = 0; i + 1 < argc; i++) if (!strcmp(argv[i], name)) return argv[i + 1]; return def;
 }
@@ -4958,6 +5019,15 @@ static int commit_receipt_write(const char *jd, const char *job_id, int rc) {
                cv_base[0] ? cv_base : "-", why, jid)) return -1;
     return sy_write_atomic(p, buf, strlen(buf), 0644) == 0 ? 0 : -1;
 }
+/* Persist the verified local result before an external push can outlive
+ * the caller. A separate file leaves the terminal receipt contract intact. */
+static int commit_landed_write(const char *sha, const char *base) {
+    char path[PW + 32], row[PW + 480];
+    if (cx_fmt(path, sizeof path, "%s/commit-landed.tsv", bg_job_dir) ||
+        cx_fmt(row, sizeof row, "job\t%s\nwork\t%s\nref\t%s\nsha\t%s\nref_before\t%s\nbase\t%s\n",
+               bg_job_id, cv_work, cv_ref, sha, cv_ref_before, base[0] ? base : "-")) return -1;
+    return sy_write_atomic(path, row, strlen(row), 0644);
+}
 static void kv_read_buf(const char *buf, long n, const char *key, char *dst, size_t cap) {
     long klen = (long)strlen(key), a, z;
     if (!dst || cap < 1) return;
@@ -5011,11 +5081,31 @@ static int meta_cmd_is_git_commit(const char *meta) {
 }
 typedef struct {
     int committed;
+    int local_only;
     int verdict_rc;
     char sha[64], ref[200], reason[32];
     int tip_contains;
 } CommitVerdict;
 static int job_read(const char *jd, const char *name, char *out, long cap);
+static void commit_landed_read(const char *jd, const char *id, const char *meta, CommitVerdict *v) {
+    char row[PW + 480], work[PW], ref[200], sha[64], before[64], parent[64], job[64], match[PW];
+    if (job_read(jd, "commit-landed.tsv", row, sizeof row)) return;
+    long n = strlen(row), mn = strlen(meta);
+    kv_read_buf(row,n,"job",job,sizeof job);
+    kv_read_buf(row,n,"work",work,sizeof work);
+    kv_read_buf(row,n,"ref",ref,sizeof ref);
+    kv_read_buf(row,n,"sha",sha,sizeof sha);
+    kv_read_buf(row,n,"ref_before",before,sizeof before);
+    kv_read_buf(row,n,"base",parent,sizeof parent);
+    kv_read_buf(meta,mn,"work",match,sizeof match);
+    if (strcmp(job,id) || !work[0] || strcmp(work,match)) return;
+    kv_read_buf(meta,mn,"ref",match,sizeof match);
+    if (!ref[0] || strcmp(ref,match) || !git_full_oid(sha) || !git_cat_commit(work,sha) ||
+        !commit_parent_ok(work,sha,before,parent) || !commit_tip_contains(work,ref,sha)) return;
+    (void)cx_fmt(v->sha,sizeof v->sha,"%s",sha);
+    (void)cx_fmt(v->ref,sizeof v->ref,"%s",ref);
+    v->local_only = 1;
+}
 static void commit_verdict_from_job(const char *root, const char *jd, const char *id, CommitVerdict *v) {
     char p[PW + 32], rstate[32], rrc[32], rcrc[32], rsha[64], rloc[64], rpub[64], rwork[PW], rref[200], rbef[64], raft[64], rbase[64], rwhy[32], rjob[64], rt[64], meta[4096], mwork[PW], mref[200];
     unsigned char *rbuf = 0; int64_t rlen = 0;
@@ -5706,7 +5796,10 @@ static int cmd_git(const char *root, int argc, char **argv) {
         long push_start=sy_now_ms();int pushing=commit_stage_ok && push;
         if (pushing) {
             char *commits[]={owned};
-            if(!owned[0]){fprintf(stderr,"GIT_PUSH_REFUSE\treason=missing-commit-receipt\n");rc=1;}
+            if(in_bg && commit_landed_write(owned,landed_base)) {
+                fprintf(stderr,"GIT_PUSH_REFUSE\treason=local-commit-receipt-write\n");
+                rc=1;
+            }
             else {
                 push_attempted = 1;
                 rc=git_push_owned(root,cwd,1,commits,1);
@@ -6092,10 +6185,12 @@ static int commit_status(const char *root, const char *want) {
         F(d, sizeof d, "%s/%s", jd, s);
         if (job_read(d, "meta", m, sizeof m) || !meta_cmd_is_git_commit(m)) continue;
         c = strstr(m, "cmd\t"); if (!c) continue;
-        c += 4; ce = strchr(c, '\n'); if (ce) *ce = 0;
+        c += 4; ce = strchr(c, '\n');
         if (!job_read(d, "rc", t, sizeof t) && strict_parse_int(t, &rc) == 0) { st = "done"; } else { rc = -1; st = job_alive(d) ? "running" : "lost"; }
         memset(&jcv, 0, sizeof jcv);
         if (!strcmp(st, "done")) commit_verdict_from_job(root, d, s, &jcv);
+        else commit_landed_read(d, s, m, &jcv);
+        if (ce) *ce = 0;
         printf("COMMIT_RECEIPT\t%s\t%s\trc=%d\tcmd=%.300s\n", s, st, rc, c);
         if (n == 0) {
             (void)cx_fmt(f_id, sizeof f_id, "%s", s);
@@ -6119,6 +6214,9 @@ static int commit_status(const char *root, const char *want) {
     printf("COMMIT_RECEIPTS\tn=%d\n", n);
     if (n == 0) {
         printf("COMMIT_RESULT\tNOT_COMMITTED\treason=refused\tjob=%s\n", (want && want[0]) ? want : "-");
+    } else if (f_cv.local_only) {
+        printf("COMMIT_RESULT\tCOMMITTED_LOCAL\tsha=%s\tref=%s\tjob=%s\tpush=unverified\n",
+               f_cv.sha, f_cv.ref, f_id);
     } else if (!strcmp(f_st, "running")) {
         printf("COMMIT_RESULT\tNOT_COMMITTED\treason=running\tjob=%s\n", f_id);
     } else if (!strcmp(f_st, "lost")) {
@@ -6474,7 +6572,7 @@ static int main2(int argc, char **argv) {
                 fprintf(stderr, "devsvc: REFUSE lock-args: use lock status NAME\n");
                 return 2;
             }
-            return say(request(root, req, 0));
+            return say(lock_status_request(root, argv[1], req));
         }
         int is_freeze = argc >= 2 && !strcmp(argv[1], "freeze");
         if (argc < 2 || !okname(argv[1]) || !resolve_owner_raw(argc, argv, ow, sizeof ow, is_freeze)) {
