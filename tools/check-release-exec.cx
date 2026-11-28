@@ -239,6 +239,19 @@ static int fake_unisacc(int argc, char **argv) {
             sy_printf("OK\temitted\tseq=1\n");
             return 0;
         }
+        int gi = argi(argc, argv, "git");
+        if (gi > 0 && gi + 1 < argc && tx_eqz(argv[gi+1], "push")) {
+            if (gi + 3 != argc || tlen(argv[gi+2]) != 40) {
+                if (put(fdir, "bare-push-seen", "1")) return 2;
+                return 9;
+            }
+            if (cx_fmt(q, sizeof q, "%s/push-real", fdir)) return 2;
+            if (sy_exists(q) != 1) return 0;
+            char spec[80];
+            if (cx_fmt(spec, sizeof spec, "%s:refs/heads/main", argv[gi+2])) return 2;
+            char *push[] = {"git", "push", "-q", "origin", spec, 0};
+            return sh(push, ".", 0, 0);
+        }
         int mi=argi(argc,argv,"-m");
         if(mi>0 && mi+1<argc && has(argv[mi+1]," X: candidate table")){
             char *add[]={"git","add","--","release/candidate.tsv",0};
@@ -252,6 +265,18 @@ static int fake_unisacc(int argc, char **argv) {
                 sy_stat_t st;if(!sy_lstat(argv[i],&st) && st.kind=='d')return 2;
             }
             sy_printf("Y1_FIXTURE_REGULAR_FILES\n");
+            if (cx_fmt(q, sizeof q, "%s/y1-fail-before-commit", fdir)) return 2;
+            if (sy_exists(q) == 1) return 1;
+            if (cx_fmt(q,sizeof q,"%s/y1-lost-after-push",fdir)) return 2;
+            if (sy_exists(q)==1) {
+                char *add[]={"git","add","--","release/candidate.tsv","release/evidence.tsv","release/decision.txt",
+                             "release/notes-0.0.99.md","release/rollback.txt",0};
+                char *commit[]={"git","-c","commit.gpgsign=false","commit","-qm",argv[mi+1],0};
+                char *push[]={"git","push","-q","origin","HEAD:main",0};
+                if(sh(add,".",0,0)||sh(commit,".",0,0)||sh(push,".",0,0))return 1;
+                if(put(fdir,"y1-pushed-without-reply","1"))return 1;
+                return 124;
+            }
         }
         sy_printf("OK\tfake devsvc\n"); return 0;
     }
@@ -344,7 +369,9 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     rmrf(fx); rmrf(lay);
     cx_fmt(p, sizeof p, "%s/xout", td); rmrf(p);
     { char *v[] = {"mkdir", "-p", fx, lay, binp, 0}; if (sh(v, "/", 0, 0)) die("mkdir"); }
-    if (git("init", "-q", 0, 0, 0, 0, 0)) die("git init");
+    if (git("init", "-q", 0, 0, 0, 0, 0) ||
+        git("config", "user.name", "fixture", 0, 0, 0, 0) ||
+        git("config", "user.email", "fixture@example.invalid", 0, 0, 0, 0)) die("git init");
     { char ix[4500]; cx_fmt(ix, sizeof ix, "GIT_INDEX_FILE=%s/fx.index", td);
       char *e[] = {ix, 0}; np_result r = {0}; char why[200];
       char *v2[] = {"git", "write-tree", 0};
@@ -402,12 +429,18 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     put(fx, "release/decision.txt", "RELEASE_DECIDE\t0.0.99\nSTEP\t1\tfreeze-sid\tPASS\trelease/evidence/0.0.99/ratchets.txt\n");
     put(td, "decision.txt", "RELEASE_DECIDE\t0.0.99\nSTEP\t1\tfreeze-sid\tPASS\trelease/evidence/0.0.99/ratchets.txt\n");
     put(fx, "release/rollback.txt", "# 0.0.99 rollback fixture\n");
+    put(fx, "release/notes-0.0.99.md", "# 0.0.99 notes fixture\n");
     /* CI evidence answered by the fake gh */
     ci_json(0);
     put(td, "ci.log", "report\tx\t2026Z lnx=/ho" "me/runner/work osx=/Us" "ers/runner/work CANDIDATE_QUALIFY\tverdict=QUALIFIED\tpass=42\tfail=0\tnot_run=0\tinvalid=0\n");
     put(td, "state", "none"); put(td, "calls.log", "");
     cx_fmt(p, sizeof p, "%s/corrupt-download", td); rmrf(p);
     cx_fmt(p, sizeof p, "%s/readback-fail", td); rmrf(p);
+    cx_fmt(p, sizeof p, "%s/y1-lost-after-push", td); rmrf(p);
+    cx_fmt(p, sizeof p, "%s/y1-pushed-without-reply", td); rmrf(p);
+    cx_fmt(p, sizeof p, "%s/y1-fail-before-commit", td); rmrf(p);
+    cx_fmt(p, sizeof p, "%s/push-real", td); rmrf(p);
+    cx_fmt(p, sizeof p, "%s/bare-push-seen", td); rmrf(p);
     cx_fmt(p, sizeof p, "%s/fakecache", td); rmrf(p); { char *v[] = {"mkdir", "-p", p, 0}; sh(v, "/", 0, 0); }
     cx_fmt(p, sizeof p, "%s/advance-at-ci", td); rmrf(p);
     cx_fmt(p, sizeof p, "%s/advance-at-readback", td); rmrf(p);
@@ -821,8 +854,9 @@ static void part_b(void) {
        git("update-ref","refs/heads/main",later,origin_x,0,0,0) ||
        git("push","origin","main",0,0,0,0))die("phase A history");
     rc=rx(0,0,0,0);c=calls();
-    cx_fmt(p,sizeof p,"%s/release/evidence/0.0.99/INDEX.tsv",fx);
-    char *record=catf(p);cx_fmt(expected,sizeof expected,"\t-\t%s\trelease/candidate.tsv",origin_x);
+    if (cx_fmt(p,sizeof p,"%s/release/evidence/0.0.99/INDEX.tsv",fx) ||
+        cx_fmt(expected,sizeof expected,"\t-\t%s\trelease/candidate.tsv",origin_x)) die("phase A receipt");
+    char *record=catf(p);
     ck(rc==0 && c && !has(c,"unisacc tools/devsvc -- git commit -m v0.0.99 X:") && has(record,expected),"X.phase-A-pushed-last-touch-reused");
     free(record);free(c);
     fixture(99,0,0,1);
@@ -857,11 +891,13 @@ static void part_b(void) {
        git("add","release/candidate.tsv",0,0,0,0,0) || git("commit","-qm","prior slot",0,0,0,0) ||
        git("push","origin","main",0,0,0,0) || git("rev-parse","HEAD",0,0,0,e1_head,sizeof e1_head) ||
        tlen(e1_head)!=40)die("changed X fixture");
+    if (git("update-ref","refs/tags/v0.0.99",e1_head,0,0,0,0)) die("overlapping version tag fixture");
     { char *oid = strstr(current, fx_head); if (!oid) die("E1 commit slot"); memcpy(oid, e1_head, 40); }
     if(put(fx,"release/candidate.tsv",current))die("changed X fixture");
     set_fx_chain_rev(e1_head);
     free(current);
     put(td,"readback-timeout-once","1");
+    put(td,"y1-lost-after-push","1");
     {char d[4500];cx_fmt(d,sizeof d,"%s/release/evidence/0.0.99/nested",fx);sy_mkdir(d,0700);}
     rc = rx(0, 0, 0, 0); c = calls();
     ck(git("ls-remote","--exit-code","--heads","origin","refs/heads/v0.0.99",0,0)==0,"E1.release-branch-created");
@@ -869,6 +905,13 @@ static void part_b(void) {
     cx_fmt(p,sizeof p,"%s/fresh-output-verified",td);
     ck(rc==0 && sy_exists(p)==1,"E1.retry-uses-new-output-keeps-first");
     ck(rc == 0 && has(out, "RELEASE_EXEC\tRESULT\tEXECUTED"), "E1.execute-ok");
+    cx_fmt(p,sizeof p,"%s/y1-pushed-without-reply",td);
+    const char *recovered_y1 = "RECOVER\t4\tY1 already committed and pushed\t";
+    ck(rc == 0 && sy_exists(p)==1 && has(out, recovered_y1), "E1.lost-Y1-reply-recovers-from-history");
+    if (!has(out,recovered_y1)) {
+        const char *y1=strstr(out,"STEP\t4\tY1");
+        if (y1) sy_printf("  Y1 trace: %.2000s\n",y1);
+    }
     if (rc) sy_printf("  rc=%d tail: %.600s\n", rc, out + (tlen(out) > 600 ? tlen(out) - 600 : 0));
     ck(c && ordered(c, seq, 12), "E1.external-order");
     ck(c && !has(c, "gh -R example/fixture release delete") && !has(c, "gh -R example/fixture release edit v0.0.99 --draft=true"), "E1.no-delete-no-rollback");
@@ -1665,6 +1708,206 @@ static void part_r(void){
     put(dest,"metadata.stdout","corrupt");ck(oracle(args,0)!=0,"readback.damaged-receipt");
     free(whole.p);free(parts.p);free(replay.p);
 }
+static const char *y1_index = "release/evidence/0.0.99/INDEX.tsv";
+static const char *y1_no_match = "devsvc git commit Y1 failed; no matching commit found in history";
+
+static char *fixture_read(const char *name) {
+    char p[4500];
+    if (cx_fmt(p, sizeof p, "%s/%s", fx, name)) die("Y1 fixture path");
+    return catf(p);
+}
+
+static int has_y1_receipt(void) {
+    char *rows = fixture_read(y1_index);
+    int ok = rows && has(rows, "exec-4-Y1\t");
+    free(rows);
+    return ok;
+}
+
+static void y1_prepare(void) {
+    fixture(99, 0, 0, 1);
+    if (git("push", "-q", "origin", "HEAD:refs/heads/main", 0, 0, 0) ||
+        put(td, "y1-fail-before-commit", "1") ||
+        rx(0, 0, 0, 0) != 2 || !has(out, y1_no_match) ||
+        has_y1_receipt() || put(td, "calls.log", "")) die("Y1 pre-commit fixture");
+}
+
+static void y1_commit(const char *subject, int other_author) {
+    char *a[] = {"git", "add", "--", "release/candidate.tsv", "release/evidence.tsv",
+                 "release/decision.txt", "release/notes-0.0.99.md", "release/rollback.txt", 0};
+    char *v[] = {"git", "-c", "user.name=other", "-c", "user.email=other@example.invalid",
+                 "commit", "-qm", (char *)subject, 0};
+    if (sh(a, fx, 0, 0) ||
+        (other_author ? sh(v, fx, 0, 0) : git("commit", "-qm", subject, 0, 0, 0, 0))) die("Y1 fixture commit");
+}
+
+static void y1_push(void) {
+    if (git("push", "-q", "origin", "HEAD:refs/heads/main", 0, 0, 0)) die("Y1 fixture push");
+}
+
+static void y1_remote(char sha_out[64]) {
+    char line[128];
+    if (git("ls-remote", "origin", "refs/heads/main", 0, 0, line, sizeof line) ||
+        tlen(line) < 41 || line[40] != '\t') die("Y1 remote fixture");
+    memcpy(sha_out, line, 40);
+    sha_out[40] = 0;
+}
+
+static void y1_refuses(const char *reason, const char *label) {
+    int rc = rx("--from-step", "4", 0, 0);
+    if (rc != 2 || !has(out, reason)) sy_eprintf("%s\n", out);
+    ck(rc == 2 && has(out, reason) && !has_y1_receipt(), label);
+}
+
+static void part_y1(const char *only) {
+    const char *subject = "v0.0.99 Y1";
+    const char *candidate = "release/candidate.tsv", *evidence = "release/evidence.tsv";
+    if (!only || strchr(only, 'B')) {
+        y1_prepare();
+        char *saved = fixture_read(candidate), *alt = fixture_read(candidate);
+        char *field = alt ? strstr(alt, "candidate-native.yml\tv0.0.99") : 0;
+        if (!saved || !field) die("Y1 other candidate fixture");
+        *field = 'X';
+        if (put(fx, candidate, alt)) die("Y1 other candidate write");
+        y1_commit(subject, 0);
+        y1_push();
+        if (put(fx, candidate, saved)) die("Y1 candidate restore");
+        free(saved); free(alt);
+        y1_refuses("Y1 history does not select this candidate", "Y1.other-candidate-refused");
+    }
+    if (!only || strchr(only, 'C')) {
+        y1_prepare();
+        y1_commit("v0.0.98 Y1", 0);
+        y1_push();
+        y1_refuses(y1_no_match, "Y1.other-version-subject-refused");
+    }
+    const char *paths[] = {evidence, "release/decision.txt", "release/notes-0.0.99.md", "release/rollback.txt"};
+    const char *labels[] = {"Y1.changed-evidence-refused", "Y1.changed-decision-refused",
+                            "Y1.changed-notes-refused", "Y1.changed-rollback-refused"};
+    const char *ids = "DEPQ";
+    for (int i = 0; i < 4; i++) {
+        if (only && !strchr(only, ids[i])) continue;
+        y1_prepare();
+        y1_commit(subject, 0);
+        y1_push();
+        if (put(fx, paths[i], "modified fixture bytes\n")) die("Y1 changed worktree fixture");
+        y1_refuses("landed Y1 bytes differ from checkout", labels[i]);
+    }
+    if (!only || strpbrk(only, "GIJ")) {
+        for (const char *id = "GIJ"; *id; id++) {
+            if (only && !strchr(only, *id)) continue;
+            y1_prepare();
+            char landed[64], remote_before[64], remote_after[64], cmd[128], marker[4500];
+            y1_remote(remote_before);
+            y1_commit(subject, 0);
+            if (git("rev-parse", "HEAD", 0, 0, 0, landed, sizeof landed) ||
+                cx_fmt(cmd, sizeof cmd, "unisacc tools/devsvc -- git push %s", landed) ||
+                cx_fmt(marker, sizeof marker, "%s/bare-push-seen", td) ||
+                (*id != 'G' && put(td, "push-real", "1"))) die("Y1 local recovery fixture");
+            int rc = rx("--from-step", *id == 'J' ? "5" : "4", 0, 0);
+            char *log = calls();
+            y1_remote(remote_after);
+            int exact = log && count_lines(log, cmd) == 1 && sy_exists(marker) == 0;
+            if (*id == 'G') {
+                ck(rc == 2 && has(out, "Y1 landed locally but has not reached origin/main") &&
+                   !has_y1_receipt() && tx_eqz(remote_before, remote_after), "Y1.local-only-is-not-pushed");
+                ck(exact, "Y1.recovery-push-names-exact-sha");
+            } else if (*id == 'I') {
+                ck(rc == 0 && exact && tx_eqz(remote_after, landed) && has_y1_receipt(),
+                   "Y1.local-commit-pushed-then-recovered");
+            } else {
+                ck(rc == 2 && has(out, "Y1 is local; resume from step 4 to push it") &&
+                   !has_y1_receipt() && log && !has(log, "unisacc tools/devsvc -- git push") &&
+                   tx_eqz(remote_before, remote_after), "Y1.verify-only-never-pushes");
+            }
+            free(log);
+        }
+    }
+    if (!only || strchr(only, 'H')) {
+        y1_prepare();
+        char base[64], bt[64], a[64], at[64], q[64], merge[64], remote[64], spec[128];
+        if (git("rev-parse", "HEAD", 0, 0, 0, base, sizeof base) ||
+            git("rev-parse", "HEAD^{tree}", 0, 0, 0, bt, sizeof bt)) die("Y1 divergence base");
+        y1_commit(subject, 0);
+        if (git("rev-parse", "HEAD", 0, 0, 0, a, sizeof a) ||
+            git("rev-parse", "HEAD^{tree}", 0, 0, 0, at, sizeof at) ||
+            git("commit-tree", bt, "-p", base, "-mother-window", q, sizeof q) ||
+            cx_fmt(spec, sizeof spec, "%s:refs/heads/main", q) ||
+            git("push", "-q", "origin", spec, 0, 0, 0)) die("Y1 divergence remote");
+        char *v[] = {"git", "commit-tree", at, "-p", a, "-p", q, "-m", "merge origin", 0};
+        if (sh(v, fx, merge, sizeof merge) || git("update-ref", "refs/heads/main", merge, a, 0, 0, 0) ||
+            put(td, "push-real", "1")) die("Y1 diverged merge");
+        int rc = rx("--from-step", "4", 0, 0);
+        y1_remote(remote);
+        ck(rc == 2 && has(out, "Y1 landed locally but has not reached origin/main") &&
+           !has_y1_receipt() && tx_eqz(remote, q), "Y1.diverged-remote-unchanged");
+    }
+    if (!only || strchr(only, 'K')) {
+        y1_prepare();
+        y1_commit(subject, 1);
+        y1_push();
+        y1_refuses("landed Y1 author differs from the current Git author", "Y1.other-author-refused");
+    }
+    if (!only || strchr(only, 'L')) {
+        y1_prepare();
+        y1_commit(subject, 0);
+        y1_push();
+        int rc = rx("--from-step", "5", 0, 0);
+        char *log = calls(), *rows = fixture_read(y1_index);
+        ck(rc == 0 && has_y1_receipt() && rows && has(rows, "exec-4-Y1-frozen\t") &&
+           log && !has(log, "unisacc tools/devsvc -- git push") &&
+           !has(log, "unisacc tools/devsvc -- git commit -m v0.0.99 Y1"),
+           "Y1.verify-only-rebuilds-pushed-receipts");
+        free(log); free(rows);
+    }
+    if (!only || strchr(only, 'M')) {
+        y1_prepare();
+        char *saved = fixture_read(evidence);
+        y1_commit(subject, 0);
+        y1_push();
+        if (!saved || put(fx, evidence, "later evidence rewrite\n") ||
+            git("add", evidence, 0, 0, 0, 0, 0) ||
+            git("commit", "-qm", "later evidence rewrite", 0, 0, 0, 0)) die("Y1 later evidence");
+        y1_push();
+        if (put(fx, evidence, saved)) die("Y1 evidence restore");
+        free(saved);
+        y1_refuses("landed Y1 bytes differ from HEAD", "Y1.later-committed-rewrite-refused");
+    }
+    if (!only || strchr(only, 'N')) {
+        fixture(99, 0, 0, 1);
+        char subj[400], *saved = fixture_read(candidate);
+        memset(subj, 'x', 390); subj[390] = 0;
+        if (!saved || put(fx, candidate, "prior slot\n") ||
+            git("add", candidate, 0, 0, 0, 0, 0) || git("commit", "-qm", "prior", 0, 0, 0, 0) ||
+            put(fx, candidate, saved) || git("add", candidate, 0, 0, 0, 0, 0) ||
+            git("commit", "-qm", subj, 0, 0, 0, 0)) die("Y1 long subject fixture");
+        free(saved);
+        y1_push();
+        int rc = rx(0, 0, 0, 0);
+        ck(rc == 0 && has(out, "RELEASE_EXEC\tRESULT\tEXECUTED"), "Y1.long-prior-subject-normal-path");
+    }
+    if (!only || strchr(only, 'O')) {
+        y1_prepare();
+        char *prior = fixture_read(candidate);
+        char *id = prior ? strstr(prior, "\t777001\t") : 0;
+        if (!id) die("Y1 fixture CI run slot");
+        id[6] = '2';
+        if (put(fx, candidate, prior)) die("Y1 fixture other run");
+        free(prior);
+        y1_commit(subject, 0);
+        y1_push();
+        char *rows = fixture_read(y1_index);
+        if (!rows) die("Y1 fixture prior index");
+        np_buf next = {0};
+        np_puts(&next, rows);
+        np_puts(&next, "exec-3b-ci-dispatch-2\tfixture\t-\t777001\tsupersedes=777002\n");
+        np_put(&next, "", 1);
+        if (put(fx, y1_index, next.p)) die("Y1 fixture selected CI run");
+        free(rows); free(next.p);
+        y1_refuses(y1_no_match, "Y1.other-ci-run-refused");
+    }
+}
+
 int main(int argc, char **argv) {
     const char *part = "nabcrfg", *path;
     if(argc==2 && tx_eqz(argv[1],"--fixture-image")){sy_printf("RELEASE_FIXTURE_IMAGE\n");return 0;}
@@ -1708,7 +1951,8 @@ int main(int argc, char **argv) {
     if(preparing){sy_exit_t st;int rc=sy_proc_wait(&prep,&st);sy_proc_close(&prep);if(rc || sy_exit_code(&st))die("release executable");}
     if(preparing_hook){sy_exit_t st;int rc=sy_proc_wait(&hook,&st);sy_proc_close(&hook);if(rc || sy_exit_code(&st))die("release-run executable");}
     if (strchr(part, 'a')) part_a();
-    if (strchr(part, 'b')) part_b();
+    if (part[0] == 'z') part_y1(part[1] ? part + 1 : 0);
+    else if (strchr(part, 'b')) { part_b(); part_y1(0); }
     if (strchr(part, 'c')) part_c();
     if (strchr(part, 'r')) part_r();
     if (strchr(part, 'f')) part_f();
