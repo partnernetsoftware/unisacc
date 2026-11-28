@@ -7,6 +7,7 @@
  *   cx tools/devsvc.cx -- lock acquire NAME --owner O [--ttl S]   (默认 600 s,freeze 锁默认 7200 s,上限 7200 s;同属主再拿即续期;freeze 为全仓共享防误操作写窗口锁,不防恶意冒充,冻结强拦截以 precommit build/freeze.tsv 为准)
  *   cx tools/devsvc.cx -- lock release NAME --owner O
  *   cx tools/devsvc.cx -- lock list
+ *   cx tools/devsvc.cx -- lock status NAME   (read-only snapshot of one named lease)
  *   cx tools/devsvc.cx -- run [--local] TOOL.cx [ARGS...]   用缓存的原生执行体跑已有工具;stdout/rc 即工具自己的
  *   cx tools/devsvc.cx -- events [--since N]             事件环(容量 256);N 为上次见到的 seq
  *   cx tools/devsvc.cx -- events emit KIND TEXT
@@ -1148,6 +1149,14 @@ static int handle(char *line) {   /* 返回 1 表示收到 stop */
         }
         return 0;
     }
+    if (!strcmp(f[0], "lock-status")) {
+        if (!okname(f[1]) || f[2][0]) { radd("ERR\tusage\tlock-status NAME\n"); return 0; }
+        i = lock_find(f[1]);
+        if (i < 0) radd("OK\tlock-status\t%s\tstate=free\n", f[1]);
+        else radd("OK\tlock-status\t%s\tstate=held\towner=%s\texpires_in_s=%ld\n",
+                  f[1], locks[i].owner, locks[i].exp - now);
+        return 0;
+    }
     if (!strcmp(f[0], "native")) {
         char bin[PW]; const char *c; long ms; int r = native_get(f[1], f[2], bin, sizeof bin, &c, &ms);
         if (r) { char tl[3600]; build_tail(tl, sizeof tl); radd("ERR\tnative\t%s\trc=%d\tms=%ld\tlog=%s\n%s", f[2], r, ms, nlog[0] ? nlog : "-", tl); }
@@ -1543,9 +1552,11 @@ static int request_until(const char *root, const char *line, int autostart, long
         if (deadline_ms > 0 && sy_now_ms() >= deadline_ms) { rn = snprintf(resp, sizeof resp, "ERR\tdeadline-exceeded\towner=deadline\n"); return 1; }
         return 3;
     }
-    if (lkpfx[0] && (!strncmp(line, "lock-acquire\t", 13) || !strncmp(line, "lock-release\t", 13))) {   /* 非主工作树:普通锁加工作树前缀,freeze 为全仓共享锁不加前缀 */
-        if (strncmp(line + 13, "freeze\t", 7)) {
-            static char pl[1024]; F(pl, sizeof pl, "%.13s%s%s", line, lkpfx, line + 13); line = pl;
+    if (lkpfx[0]) {   /* 非主工作树:普通锁加工作树前缀,freeze 为全仓共享锁不加前缀 */
+        int verb_n = !strncmp(line, "lock-acquire\t", 13) || !strncmp(line, "lock-release\t", 13) ? 13
+                   : !strncmp(line, "lock-status\t", 12) ? 12 : 0;
+        if (verb_n && strncmp(line + verb_n, "freeze\t", 7) && strcmp(line + verb_n, "freeze")) {
+            static char pl[1024]; F(pl, sizeof pl, "%.*s%s%s", verb_n, line, lkpfx, line + verb_n); line = pl;
         }
     }
     if (deadline_ms > 0) {
@@ -5782,7 +5793,7 @@ static int usage(void) {
                     "       devsvc f read PATH [OFF LIM] | f write PATH --from SRC [--expect-sha X] [--mkdir]\n"
                     "       devsvc f edit PATH --old-file A --new-file B [--expect-sha X] [--all] [--chomp] | x [--timeout-ms N] [--cwd D] -- ARGV...\n");
     fprintf(stderr, "usage: devsvc start|serve [--ttl S] [--idle S] | ping | stop | status [--paths] | config\n"
-                    "       devsvc lock acquire NAME --owner O [--ttl S] | lock release NAME --owner O | lock list\n"
+                    "       devsvc lock acquire NAME --owner O [--ttl S] | lock release NAME --owner O | lock list | lock status NAME\n"
                     "       devsvc run [--local] TOOL.cx [ARGS...] | events [--since N] | events emit KIND TEXT | events on-change PATH...\n"
                     "       devsvc git commit -m MSG (--whole PATH... | --keyed PATH KEYS | --registered ID...) [--push] [--bg] [--cwd WORKTREE]: strict args, unknown option or --help -> rc 2, no commit;\n"
                     "         last line: COMMIT_RESULT<TAB>COMMITTED<TAB>sha=<40><TAB>ref=<branch><TAB>job=<id><TAB>tip_contains=<yes|no> | NOT_COMMITTED<TAB>reason=<timeout|refused|blocked|ref-mismatch|unbound|running><TAB>job=<id>\n"
@@ -5794,6 +5805,7 @@ static int usage(void) {
                     "       devsvc git merge BRANCH [-m MSG] [--cwd WORKTREE]: private-index merge, others staged/dirty kept; conflicts -> MERGE_CONFLICT lines, rc 1 | git pull [--cwd WORKTREE]: fetch + fast-forward only | git add PATH...: sync index (out/, .., absolute, ignored refused) | git unstage PATH... [--owner O]: restore index entry to HEAD, worktree bytes unchanged\n"
                     "         MSG: attribution lines (Co-Authored-By:, Signed-off-by:, Generated with [Claude Code]) are dropped before commit; the first line left must be body text\n"
                     "       devsvc task open|amend|status|done|list ...  -> tools/devtask.cx task ...; devsvc task SUB --help gives the full syntax; devsvc f --help\n"
+                    "       devsvc win set|beat|status|lost ...: window state, task, blocker and heartbeat; devsvc win --help gives the full syntax\n"
                     "       devsvc task open: --cwd absolute or repo-relative (under .claude/worktrees/ or a --write-ext dir); --write repo-relative prefixes or absolute under the repo root\n"
                     "       devsvc branch create --owner O --unit U [--base REF]: server-verified branch+worktree from plans/v01x-units.tsv (DEVSVC_OWNER is self-reported cooperation guard, not a security boundary; missing/invalid owner refused)\n"
                     "       devsvc accept-tree [create] --commit REV --owner R [--ttl S] | list | remove ID: dac-guarded (0444/0555 + entry refusal, same-UID can undo) expiry review worktree; expired trees also cleaned on service start\n");
@@ -6377,10 +6389,13 @@ static int main2(int argc, char **argv) {
         if (r == 2 && !ovf) fprintf(stderr, "devsvc: bad doc arguments: doc get|set|append|remove|list|mermaid|repair FILE SECTION [k=v|k@=PATH ...] [--from F] [--body] [--expect-sha X]  (a '/' inside a title is written %%2F, '%%' as %%25)\n");
         return r;
     }
-    if (!strcmp(cmd, "task")) {   /* 工单转 tools/devtask.cx task ...;参数、具名拒绝与各子命令 --help 由 devtask 给出 */
+    if (!strcmp(cmd, "task") || !strcmp(cmd, "win")) {
+        int window = !strcmp(cmd, "win");
         char *v[64]; int n = 0, i;
-        if (argc > 58) { fprintf(stderr, "devsvc: task: too many arguments (%d, max 58)\n", argc); return 2; }
-        v[n++] = "--quiet"; v[n++] = "tools/devtask.cx"; v[n++] = "task";
+        if (argc > 58) { fprintf(stderr, "devsvc: %s: too many arguments (%d, max 58)\n", cmd, argc); return 2; }
+        v[n++] = "--quiet";
+        v[n++] = window ? "tools/winstate.cx" : "tools/devtask.cx";
+        v[n++] = (char *)cmd;
         for (i = 0; i < argc; i++) v[n++] = argv[i];
         v[n] = 0;
         return cmd_run(root, n, v);
@@ -6446,6 +6461,14 @@ static int main2(int argc, char **argv) {
     if (!strcmp(cmd, "lock") && argc >= 1) {
         char ow[64];
         if (!strcmp(argv[0], "list")) return say(request(root, "lock-list", 1));
+        if (!strcmp(argv[0], "status")) {
+            if (argc != 2 || !okname(argv[1]) || strpbrk(argv[1], "\t\r\n") ||
+                cx_fmt(req, sizeof req, "lock-status\t%s", argv[1])) {
+                fprintf(stderr, "devsvc: REFUSE lock-args: use lock status NAME\n");
+                return 2;
+            }
+            return say(request(root, req, 0));
+        }
         int is_freeze = argc >= 2 && !strcmp(argv[1], "freeze");
         if (argc < 2 || !okname(argv[1]) || !resolve_owner_raw(argc, argv, ow, sizeof ow, is_freeze)) {
             fprintf(stderr, "devsvc: REFUSE lock-args: need lock acquire|release NAME [--owner O] (NAME and O/DEVSVC_OWNER non-empty, under 64 bytes, no spaces)\n");
