@@ -20,6 +20,7 @@
  *       outside the write domain; all pass -> devsvc event task.done, task-events.tsv row, DONE line, rc 0; otherwise
  *       TASK_NOT_DONE with the failing output tails, rc 1, and the order stays open (done may be retried any time)
  *   task list        every work order with state open|overdue|done
+ *   task list --active  unfinished orders with owner, root and both write domains
  *   task amend ID --write P,P... [--write-ext ABSDIR]...   append write entries or external directories to an open order (add only, same
  *       validation as open; new paths snapshotted at their current content; event task.amend with owner and added items; done order: rc 2;
  *       adding what is already there is a no-op, rc 0, no event)
@@ -123,7 +124,21 @@ static int accept_run(const DwTask *t, int k, int direct) {
     np_free(&r); return ok;
 }
 /* escape for a flow node value: everything but [A-Za-z0-9_./-] as %XX */
-static void esc(sb *o, const char *s) { for (; *s; s++) { unsigned char c = (unsigned char)*s; char h[8]; if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '/' || c == '-') { h[0] = (char)c; h[1] = 0; } else (void)cx_fmt(h, sizeof h, "%%%02X", c); (void)sb_puts(o, h); } }
+static int esc(sb *o, const char *s) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        char encoded[4] = {(char)c, 0, 0, 0};
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+              (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || c == '/' || c == '-')) {
+            encoded[0] = '%';
+            encoded[1] = hex[c >> 4];
+            encoded[2] = hex[c & 15];
+        }
+        if (sb_puts(o, encoded)) return 1;
+    }
+    return 0;
+}
 /* NODE line of flow output for id: state text and ms; returns 1 when found */
 static int node_of(const char *out, long n, const char *id, char *st, int sc, long *rc, long *ms) {
     char key[40]; (void)cx_fmt(key, sizeof key, "NODE\t%s\t", id);
@@ -152,10 +167,16 @@ static int accept_flow(const char *dir, const DwTask *t, const int *todo, int *p
     (void)direct;
     if (!o || snprintf(fp, sizeof fp, "%s/work/%s.nodes.tsv", dir, t->id) >= (int)sizeof fp) { sb_free(o); return -1; }
     for (int k = 0; k < t->nacc; k++) {
-        char id[16], cmd[1200];
+        char id[16];
         if (!todo[k]) continue;
-        (void)cx_fmt(id, sizeof id, "a%d", k + 1); (void)cx_fmt(cmd, sizeof cmd, "cd '%s' && { %s\n}", t->cwd[0] ? t->cwd : t->root, t->acc[k]);
-        (void)sb_puts(o, id); (void)sb_puts(o, "\texec\t-\ta0=sh;a1=-c;a2="); esc(o, cmd); (void)sb_puts(o, ";timeout_ms=55000\n"); nrun++;
+        if (cx_fmt(id, sizeof id, "a%d", k + 1) || sb_puts(o, id) ||
+            sb_puts(o, "\texec\t-\ta0=sh;a1=-c;a2=") || esc(o, t->acc[k]) ||
+            sb_puts(o, ";cwd=") || esc(o, t->cwd[0] ? t->cwd : t->root) ||
+            sb_puts(o, ";timeout_ms=55000\n")) {
+            sb_free(o);
+            return -1;
+        }
+        nrun++;
     }
     if (!nrun) { sb_free(o); return 0; }
     if (sy_write_atomic(fp, sb_cstr(o), sb_len(o), 0600)) { sb_free(o); return -1; }
@@ -207,11 +228,14 @@ static int task_help(const char *sub, int rc) {   /* full per-subcommand syntax;
         "  required: ID (first, positional; not --id). runs every acceptance command; all pass and no outside change -> DONE rc 0, else TASK_NOT_DONE rc 1\n"
         "  optional: --bg (run acceptance in background), --wait ID (wait for a --bg run)\n"
         "  example: devtask task done fix1\n");
-    else if (!strcmp(sub, "list")) fprintf(o, "usage: devtask task list [--dir D]\n  every work order with state open|overdue|done\n");
+    else if (!strcmp(sub, "list")) fprintf(o,
+        "usage: devtask task list [--active] [--dir D]\n"
+        "  every work order with state open|overdue|done\n"
+        "  --active: unfinished orders with owner, root, write and write_ext\n");
     else fprintf(o,
         "usage: devtask task open|amend|status|done|list ...   (devtask task SUB --help: full syntax of SUB)\n"
         "  task open --id ID --title T --accept CMD... --deadline-min N (--write P... | --write-ext ABSDIR...) [--root R] [--cwd DIR]\n"
-        "  task amend ID --write P,P... [--write-ext ABSDIR]... | task status ID | task done ID [--bg] | task list   (all: [--dir D])\n"
+        "  task amend ID --write P,P... [--write-ext ABSDIR]... | task status ID | task done ID [--bg] | task list [--active]   (all: [--dir D])\n"
         "  " ACC_RULE);
     return rc;
 }
@@ -225,7 +249,7 @@ static int task_main(int argc, char **argv, long now) {
         else fprintf(stderr, "devtask: task needs a subcommand: open|amend|status|done|list\n");
         return task_help("", 2);
     }
-    int bg = 0, wmode = !strcmp(sub, "done") && argc > 4 && !strcmp(argv[3], "--wait");
+    int active = 0, bg = 0, wmode = !strcmp(sub, "done") && argc > 4 && !strcmp(argv[3], "--wait");
     if (wmode) { id = argv[4]; i = 5; }
     else if (!isopen && !islist) {
         if (argc < 4 || !strncmp(argv[3], "--", 2)) {
@@ -237,6 +261,11 @@ static int task_main(int argc, char **argv, long now) {
     for (; i < argc; i++) {
         const char *a = argv[i], **dst = 0;
         if (!strcmp(a, "--dir")) dst = &ov[O_DIR];
+        else if (islist && !strcmp(a, "--active")) {
+            if (active) return bad("repeated option", a);
+            active = 1;
+            continue;
+        }
         else if (!strcmp(sub, "done") && !strcmp(a, "--bg")) { bg = 1; continue; }
         else if (isopen && !strcmp(a, "--id")) dst = &id;
         else if (isopen && !strcmp(a, "--title")) dst = &title;
@@ -303,7 +332,9 @@ static int task_main(int argc, char **argv, long now) {
         if (snprintf(p, sizeof p, "%s/work/index.tsv", dir) >= (int)sizeof p) return bad("--dir too long", 0);
         rc = sy_read_file(p, &b, &n, 1L << 22);
         if (rc && rc != -ENOENT) { fprintf(stderr, "devtask: read work index rc=%d\n", rc); return 2; }
-        printf("id\tstate\tused_s\tleft_s\twrite\ttitle\n");
+        printf("id\tstate\tused_s\tleft_s\twrite\ttitle");
+        if (active) printf("\towner\troot\twrite_ext");
+        printf("\n");
         for (long s = 0, e; !rc && s < n; s = e + 1) {
             int dup = 0;
             for (e = s; e < n && b[e] != '\n'; e++) {}
@@ -312,7 +343,10 @@ static int task_main(int argc, char **argv, long now) {
             for (long q = e + 1, qe; q < n && !dup; q = qe + 1) { for (qe = q; qe < n && b[qe] != '\n'; qe++) {} dup = qe - q == e - s && !memcmp(b + q, b + s, e - s); }
             if (dup) continue;   /* a reopened id is listed once, at its last row */
             if (dw_load(dir, (char *)b + s, &t, why, sizeof why)) { free(b); fprintf(stderr, "devtask: %s\n", why); return 2; }
-            printf("%s\t%s\t%ld\t%ld\t%s\t%s\n", t.id, t.done ? "done" : now > t.deadline ? "overdue" : "open", (t.done ? t.done : now) - t.opened, t.done ? 0 : t.deadline - now, t.write, t.title);
+            if (active && t.done) { dw_free(&t); continue; }
+            printf("%s\t%s\t%ld\t%ld\t%s\t%s", t.id, t.done ? "done" : now > t.deadline ? "overdue" : "open", (t.done ? t.done : now) - t.opened, t.done ? 0 : t.deadline - now, t.write, t.title);
+            if (active) printf("\t%s\t%s\t%s", t.owner[0] ? t.owner : "-", t.root, t.ext[0] ? t.ext : "-");
+            printf("\n");
             count++; dw_free(&t);
         }
         free(b); printf("DEVTASK_WORK\tcount=%d\n", count);
