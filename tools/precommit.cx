@@ -2512,7 +2512,42 @@ static int dg_owner_is_integrator(const char *s, long l) {
 
 /* Anchor derive ownership policy strictly to merge-base(HEAD, origin/main) -> merge-base(HEAD, main).
  * NEVER falls back to HEAD: if neither trusted anchor is reachable, window commits fail closed. */
+/* A merge of main into a window or merge branch: MERGE_HEAD is main's own tip, so its derive.tsv is the authoritative
+ * anchor (merge-base(HEAD, main) is the old fork point and can predate the ownership policy). Forgery guard: MERGE_HEAD
+ * must be reachable from main or origin/main, and the table must carry the integrator owner like any other anchor. */
+static char *dg_read_merge_head_anchor(long *out_n) {
+    char *rv[] = {"git", "rev-parse", "-q", "--verify", "MERGE_HEAD", 0};
+    long rn = 0;
+    char *rh = slurp_run(rv, &rn);
+    if (!rh || rn < 40) { if (rh) mm_free(rh); return 0; }
+    rh[40] = 0;   /* rev-parse prints the hash plus a newline: git rejects the newline as part of the object name (rc 128) */
+    static const char *const refs[] = {"main", "origin/main", 0};
+    int reachable = 0;
+    for (int i = 0; refs[i] && !reachable; i++) {
+        char *av[] = {"git", "merge-base", "--is-ancestor", rh, (char *)refs[i], 0};
+        long an = 0;
+        char *ab = slurp_run(av, &an);
+        reachable = (slurp_last_rc == 0);
+        if (ab) mm_free(ab);
+    }
+    char *res = 0;
+    if (reachable) {
+        char spec[128];
+        if (!cx_fmt(spec, sizeof spec, "%.40s:exec/facts/derive.tsv", rh)) {
+            char *sv[] = {"git", "show", spec, 0};
+            long sn = 0;
+            char *sb = slurp_run(sv, &sn);
+            if (sb && sn > 0 && tx_find(sb, sn, "\tintegrator\n", 12) >= 0) { *out_n = sn; res = sb; }
+            else if (sb) mm_free(sb);
+        }
+    }
+    mm_free(rh);
+    return res;
+}
+
 static char *dg_read_anchor_derive(long *out_n) {
+    char *mh = dg_read_merge_head_anchor(out_n);
+    if (mh) return mh;
     static const char *const bases[] = {"origin/main", "main", 0};
     for (int i = 0; bases[i]; i++) {
         char *mbv[] = {"git", "merge-base", "HEAD", (char *)bases[i], 0};
