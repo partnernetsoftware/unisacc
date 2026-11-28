@@ -1,6 +1,7 @@
 /* tools/freeze-cut.cx -- transactional numbering & freeze cut (C0a numbering + C0b isolated freeze commit).
  * Implements skills/unisacc-orch-release-train (2) pre-chain checklist:
  *   cx tools/freeze-cut.cx -- --check --version V [--repo DIR] [--owner NAME] [--no-derive] [--skip-root-check]
+ *   cx tools/freeze-cut.cx -- --tail-check --base SHA --head SHA|HEAD [--repo DIR]
  *   cx tools/freeze-cut.cx -- --cut --version V --topic TEXT [--a-class TEXT]
  *       [--planned-units N] [--a-files-cap N] [--repo DIR] [--owner NAME]
  *       [--deadline-s SECS | --deadline-epoch EPOCH] [--paths STR]
@@ -157,6 +158,69 @@ static int fc_commit_touches_pik1(const char *repo, const char *commit, char *fi
     int rc = pik1_commit_touches(repo, commit, first_path, cap, pwhy, sizeof pwhy);
     if (rc < 0 && !first_path[0]) cx_fmt(first_path, cap, "%s", pwhy);
     return rc;
+}
+
+static int fc_tail_check(int argc, char **argv) {
+    const char *base = 0, *head_ref = 0, *repo = 0;
+    for (int i = 2; i + 1 < argc; i += 2) {
+        if (tx_eqz(argv[i], "--base") && !base) base = argv[i+1];
+        else if (tx_eqz(argv[i], "--head") && !head_ref) head_ref = argv[i+1];
+        else if (tx_eqz(argv[i], "--repo") && !repo) repo = argv[i+1];
+        else return refuse("tail-args", argv[i]);
+    }
+    if (argc % 2 || !fc_is_hex40(base) ||
+        (!fc_is_hex40(head_ref) && (!head_ref || !tx_eqz(head_ref, "HEAD"))))
+        return refuse("tail-args", "--tail-check --base SHA --head SHA|HEAD [--repo DIR]");
+    if (!repo) repo = ".";
+    if (sy_setenv("GIT_NO_REPLACE_OBJECTS", "1", 1)) return refuse("tail-git-env", repo);
+    char base_spec[64], head_spec[64], head[64], checked_base[64], range[96];
+    if (cx_fmt(base_spec, sizeof base_spec, "%s^{commit}", base) ||
+        cx_fmt(head_spec, sizeof head_spec, "%s^{commit}", head_ref))
+        return refuse("tail-args", "commit");
+    char *bv[] = {"git", "rev-parse", "--verify", base_spec, 0};
+    char *hv[] = {"git", "rev-parse", "--verify", head_spec, 0};
+    if (fc_git(repo, bv, checked_base, sizeof checked_base) || !tx_eqz(checked_base, base) ||
+        fc_git(repo, hv, head, sizeof head) || !fc_is_hex40(head) ||
+        (fc_is_hex40(head_ref) && !tx_eqz(head, head_ref)))
+        return refuse("tail-unresolved", repo);
+    if (cx_fmt(range, sizeof range, "%s..%s", base, head)) return refuse("tail-args", "range");
+    char *av[] = {"git", "rev-list", "--parents", range, 0};
+    np_result rows = {0};
+    char why[256], expected[41];
+    char hit[1024];
+    if (np_run(av, repo, 0, 10, &rows, why, sizeof why) || rows.rc ||
+        (rows.outn && (!rows.out || memchr(rows.out, 0, rows.outn))) ||
+        tx_copy(expected, sizeof expected, head, 40)) {
+        np_free(&rows);
+        return refuse("tail-history-unreadable", range);
+    }
+    int count = 0;
+    for (long at = 0; at < (long)rows.outn;) {
+        long span = tx_chr(rows.out + at, (long)rows.outn - at, '\n');
+        char current[41], parent[41];
+        if (span != 81 || rows.out[at + 40] != ' ' ||
+            tx_copy(current, sizeof current, rows.out + at, 40) ||
+            tx_copy(parent, sizeof parent, rows.out + at + 41, 40) ||
+            !tx_eqz(current, expected) || !fc_is_hex40(parent)) {
+            np_free(&rows);
+            return refuse("tail-not-linear", range);
+        }
+        int touched = fc_commit_touches_pik1(repo, current, hit, sizeof hit);
+        if (touched != 0) {
+            np_free(&rows);
+            return refuse(touched > 0 ? "tail-pik1-touched" : "tail-pik1-unreadable", hit);
+        }
+        if (tx_copy(expected, sizeof expected, parent, 40)) {
+            np_free(&rows);
+            return refuse("tail-history-unreadable", range);
+        }
+        count++;
+        at += span + 1;
+    }
+    np_free(&rows);
+    if (!tx_eqz(expected, base)) return refuse("tail-not-linear", range);
+    printf("FREEZE_TAIL\tPASS\tbase=%s\thead=%s\tcommits=%d\n", base, head, count);
+    return 0;
 }
 
 typedef struct {
@@ -1683,6 +1747,7 @@ static int fc_do_cut(const char *repo, const char *ver, const char *topic, const
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && tx_eqz(argv[1], "--tail-check")) return fc_tail_check(argc, argv);
     const char *repo = ".", *ver = 0, *topic = 0, *a_class = 0, *owner = getenv("DEVSVC_OWNER");
     const char *paths = "src cx ext exec include seed kernel tests release";
     long planned_units = 8, a_files_cap = 24, deadline_s = 86400, deadline_epoch = 0;

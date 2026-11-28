@@ -19,6 +19,10 @@
 
 ## 2. 草稿 release 必备资产
 
+macOS 对拍、Windows 对拍和 Linux arm64 原生测量的 `candidate_url` 与 `candidate_receipt_url` 只接受同仓的 `https://api.github.com/repos/OWNER/REPO/releases/assets/ID`，其中 ID 为数字。旧的 `releases/download` 和 `raw.githubusercontent.com` 地址已停用。候选源码提交和工作流提交须分别固定，正式 v3 收据须绑定候选源码和 APE 摘要。
+
+v0.1.11 发布说明须记录 `win tape-units S2 not executed natively on Windows`。两格 Windows 原生 m53 对拍和收据验证照常执行，六单元 36 路由的 S2 表检查留在 macOS 和 Linux arm64 的 POSIX 环境。
+
 - APE `unisacc.com`、`SHA256SUMS`、记录/构造 zip；
 - **`slice-win-arm64`**（win/arm64 切片作为独立资产）；
 - **`pkg.bin` 必须是带 16 字节尾的 `compiler.p4.pkg`**（`UNIPKG1\n` + LE64 尾），不能是裸 `p3-package.body`。

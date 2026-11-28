@@ -53,7 +53,417 @@ static int check_macho_cputype(const char *path, unsigned want_cpu) {
     return cpu == want_cpu;
 }
 
-int main(void) {
+enum { WF_TOP, WF_DRAFT, WF_READ };
+typedef struct {
+    const char *name;
+    int section;
+    const char *line;
+    const char *mutation;
+} WorkflowRule;
+
+static const WorkflowRule workflow_rules[] = {
+    {"no-unauthenticated-curl", WF_DRAFT, "          set -euo pipefail\n", "          set -euo pipefail\n          curl -fsSL -o ./candidate-unisacc.com -- \"$CANDIDATE_URL\"\n"},
+    {"same-repo-api-regex", WF_DRAFT, "          API_RE=\"^https://api\\\\.github\\\\.com/repos/${REPO_ESC}/releases/assets/[0-9]+$\"\n", "          API_RE=\"^https://.*\"\n"},
+    {"write-permission-scoped", WF_TOP, "permissions:\n  contents: read\njobs:\n", "permissions:\n  contents: write\njobs:\n"},
+    {"asset-digest-enforced", WF_DRAFT, "            test \"sha256:${got_dl}\" = \"$api_dig\"\n", "            test \"sha256:${got_dl}\" = \"$api_dig\" || true\n"},
+    {"ape-sha-before-exec", WF_READ, "", ""},
+    {"url-refusal", WF_DRAFT, "            if ! printf '%s' \"$url\" | grep -Eq \"$API_RE\"; then\n              echo \"REFUSE untrusted URL outside repo release assets\" >&2\n              return 1\n            fi\n", ""},
+    {"v3-candidate-sha-value", WF_DRAFT, "            $1 == \"candidate_sha\" { shas++; if ((\"x\" $2) != (\"x\" sha)) bad = 1 }\n", "            $1 == \"candidate_sha\" { shas++ }\n"},
+    {"v3-candidate-sha-count", WF_DRAFT, "            END { exit(bad || NR != 14 || shas != 1) }\n", "            END { exit(bad || NR != 14) }\n"},
+    {"receipt-digest-before-use", WF_READ, "            test \"$GOT_RECEIPT_SHA\" = \"$CANDIDATE_RECEIPT_SHA256\"\n", "            :\n"},
+    {"multiline-input-refused", WF_DRAFT, "              *$'\\n'*|*$'\\r'*) echo \"REFUSE multiline dispatch input\" >&2; exit 1 ;;\n", ""},
+    {"numeric-asset-id", WF_DRAFT, "            printf '%s' \"$aid\" | grep -Eq '^[0-9]+$'\n", ""},
+    {"input-digest-enforced", WF_DRAFT, "              test \"$api_dig\" = \"sha256:${want_sha}\"\n", ""},
+    {"v3-binding-enforced", WF_DRAFT, "          test \"$GOT_CBIND\" = \"$EXP_CBIND\"\n", ""},
+    {"v3-pass-verdict", WF_DRAFT, "              expect[\"verdict\"] = \"PASS\"\n", ""},
+    {"nonpersistent-checkout", WF_READ, "          persist-credentials: false\n", ""}
+};
+
+static const char *wf_match(const char *first, const char *last, const char *text, int at_line) {
+    long n = strlen(text);
+    for (const char *p = first; last - p >= n; p++) {
+        if (at_line && p != first && p[-1] != '\n') continue;
+        if (tx_same(p, n, text, n)) return p;
+    }
+    return 0;
+}
+
+static const char *wf_rule_site(const char *s, const char *end, int platform, int rule_id) {
+    static const char *const matrix[] = {"  parity:\n", "  produce:\n", "  produce:\n"};
+    static const char *const ape_sha[] = {
+        "          test \"$GOT_SHA\" = \"$CANDIDATE_SHA256\"\n",
+        "          test \"$GOT_SHA\" = \"$CANDIDATE_SHA256\"\n",
+        "          test \"$(sha256sum ./candidate-unisacc.com | awk '{print $1}')\" = \"$CANDIDATE_SHA256\"\n"
+    };
+    const char *draft = wf_match(s, end, "  fetch-draft:\n", 1);
+    const char *reader = wf_match(s, end, matrix[platform], 1);
+    const char *handoff = platform ? wf_match(s, end, "  fetch:\n", 1) : reader;
+    const char *judge = platform ? wf_match(s, end, "  judge:\n", 1) : end;
+    if (!draft || !handoff || !reader || !judge || draft >= handoff ||
+        handoff > reader || reader >= judge) return 0;
+    const char *starts[] = {s, draft, reader};
+    const char *ends[] = {draft, handoff, judge};
+    const WorkflowRule *rule = &workflow_rules[rule_id];
+    const char *needle = *rule->line ? rule->line : ape_sha[platform];
+    return wf_match(starts[rule->section], ends[rule->section], needle, 1);
+}
+
+static int wf_assertion(const char *s, const char *end, int platform, int rule_id) {
+    static const char *const execute[] = {
+        "      - name: Run both arms",
+        "          if [ \"$EXPECT_TARGET\" = \"win/arm64\" ]; then",
+        "            sh ./candidate-unisacc.com "
+    };
+    const char *site = wf_rule_site(s, end, platform, rule_id);
+    if (!site) return 0;
+    if (rule_id == 0) return !wf_match(s, end, "curl ", 0);
+    if (rule_id == 2) {
+        const char *job = wf_match(s, end, "  fetch-draft:\n", 1);
+        const char *steps = wf_match(job, end, "    steps:\n", 1);
+        const char *write = steps ? wf_match(job, steps, "      contents: write\n", 1) : 0;
+        return write && !wf_match(s, write, "contents: write", 0) &&
+               !wf_match(write + strlen("      contents: write\n"), end, "contents: write", 0);
+    }
+    if (rule_id == 4 || rule_id == 8)
+        return wf_match(site, end, execute[platform], 1) != 0;
+    return 1;
+}
+
+
+enum { WF_APE_REFS, WF_PERMISSIONS, WF_RUN_INPUTS, WF_PARITY_PASS, WF_CHECKOUTS };
+
+static const char *wf_line_end(const char *p, const char *end) {
+    while (p < end && *p != '\n') p++;
+    return p;
+}
+
+static int wf_indent(const char *p, const char *end) {
+    int n = 0;
+    while (p + n < end && p[n] == ' ') n++;
+    return n;
+}
+
+/* Match the YAML key, rather than strings found in a block's scalar value. */
+static const char *wf_yaml_value(const char *line, const char *end, const char *key) {
+    const char *p = line + wf_indent(line, end);
+    if (end - p >= 2 && p[0] == '-' && p[1] == ' ') p += 2;
+    char quote = 0;
+    if (p < end && (*p == '\'' || *p == '"')) quote = *p++;
+    long n = strlen(key);
+    if (end - p < n || !tx_same(p, n, key, n)) return 0;
+    p += n;
+    if (quote) {
+        if (p == end || *p != quote) return 0;
+        p++;
+    }
+    p += wf_indent(p, end);
+    return p < end && *p == ':' ? p + 1 : 0;
+}
+
+static const char *wf_block_end(const char *p, const char *end, int parent_indent) {
+    for (; p < end;) {
+        const char *line_end = wf_line_end(p, end);
+        int indent = wf_indent(p, line_end);
+        if (p + indent != line_end && indent <= parent_indent) return p;
+        p = line_end + (line_end < end);
+    }
+    return end;
+}
+
+static int wf_run_inputs(const char *s, const char *end) {
+    for (const char *p = s; p < end;) {
+        const char *line_end = wf_line_end(p, end);
+        const char *value = wf_yaml_value(p, line_end, "run");
+        const char *next = line_end + (line_end < end);
+        if (value) {
+            int indent = wf_indent(p, line_end);
+            if (p + indent < line_end && p[indent] == '-') indent += 2;
+            next = wf_block_end(next, end, indent);
+            const char *expr = value;
+            while ((expr = wf_match(expr, next, "$" "{{", 0))) {
+                const char *close = wf_match(expr + 3, next, "}}", 0);
+                if (!close || wf_match(expr + 3, close, "inputs", 0)) return 0;
+                expr = close + 2;
+            }
+        }
+        p = next;
+    }
+    return 1;
+}
+
+static int wf_checkout_count(const char *s, const char *end) {
+    int count = 0;
+    for (const char *p = s; p < end;) {
+        const char *line_end = wf_line_end(p, end);
+        const char *value = wf_yaml_value(p, line_end, "uses");
+        const char *next = line_end + (line_end < end);
+        if (value && wf_match(value, line_end, "actions/checkout@", 0)) {
+            const int step_indent = wf_indent(p, line_end);
+            const char *step_end = wf_block_end(next, end, step_indent);
+            const char *with = wf_match(next, step_end, "        with:\n", 1);
+            if (!with) return -1;
+            const char *with_end = wf_block_end(with + strlen("        with:\n"), step_end, step_indent + 2);
+            int pins = 0;
+            for (const char *q = next; q < step_end;) {
+                const char *e = wf_line_end(q, step_end);
+                if (wf_yaml_value(q, e, "persist-credentials")) {
+                    const char pin[] = "          persist-credentials: false";
+                    if (q <= with || q >= with_end ||
+                        !tx_same(q, e - q, pin, sizeof pin - 1)) return -1;
+                    pins++;
+                }
+                q = e + (e < step_end);
+            }
+            if (pins != 1) return -1;
+            count++;
+        }
+        p = next;
+    }
+    return count;
+}
+
+static int wf_extra_assertion(const char *s, const char *end, int platform, int rule) {
+    const char *draft = wf_match(s, end, "  fetch-draft:\n", 1);
+    const char *handoff = wf_match(s, end, platform ? "  fetch:\n" : "  parity:\n", 1);
+    if (!draft || !handoff || draft >= handoff) return 0;
+    if (rule == WF_APE_REFS) {
+        const char allowed[] = "          download_repo_asset \"$CANDIDATE_URL\" candidate-draft-input/candidate-unisacc.com \"$CANDIDATE_SHA256\"\n";
+        const char *first = wf_match(draft, handoff, allowed, 1);
+        /* The common downloader hashes its checked output path via $out_file. */
+        return first && !wf_match(draft, first, "candidate-unisacc.com", 0) &&
+               !wf_match(first + sizeof allowed - 1, handoff, "candidate-unisacc.com", 0);
+    }
+    if (rule == WF_PERMISSIONS) {
+        const char *root = wf_match(s, draft, "permissions:\n  contents: read\njobs:\n", 1);
+        const char *job = wf_match(draft, handoff, "    permissions:\n      contents: write\n    steps:\n", 1);
+        if (!root || !job) return 0;
+        for (const char *p = s; p < end;) {
+            const char *e = wf_line_end(p, end);
+            if (wf_yaml_value(p, e, "permissions") && p != root && p != job) return 0;
+            p = e + (e < end);
+        }
+        return 1;
+    }
+    if (rule == WF_RUN_INPUTS) return wf_run_inputs(s, end);
+    if (rule == WF_PARITY_PASS)
+        return wf_match(handoff, end, "              expect[\"verdict\"] = \"PASS\"\n", 1) != 0;
+    int count = wf_checkout_count(s, end);
+    if (count != (platform ? 3 : 1)) return 0;
+    /* Also refuse an occurrence that was not parsed as a checkout step. */
+    const char *p = s;
+    while ((p = wf_match(p, end, "actions/checkout@", 0))) {
+        p += strlen("actions/checkout@");
+        if (--count < 0) return 0;
+    }
+    return count == 0;
+}
+
+static void wf_extra_case(const char *s, const char *end, int platform, const char *id,
+                          int rule, const char *name, const char *site,
+                          const char *original, const char *replacement) {
+    char result[128];
+    cx_fmt(result, sizeof result, "%s.workflow-%s", id, name);
+    ck(wf_extra_assertion(s, end, platform, rule), result);
+    size_t n = strlen(original), m = strlen(replacement);
+    size_t cap = end - s + m + 1;
+    char *mutant = mm_alloc(cap);
+    size_t prefix = site ? site - s : 0;
+    size_t suffix = site ? end - site - n : 0;
+    int wrote = site && mutant && !mm_copy(mutant, cap, s, prefix) &&
+                !mm_copy(mutant + prefix, cap - prefix, replacement, m) &&
+                !mm_copy(mutant + prefix + m, cap - prefix - m, site + n, suffix);
+    cx_fmt(result, sizeof result, "%s.workflow-mutant-%s", id, name);
+    ck(wrote && !wf_extra_assertion(mutant, mutant + prefix + m + suffix, platform, rule), result);
+    mm_free(mutant);
+}
+
+static void wf_extra_checks(const char *s, const char *end, const char *draft,
+                            const char *reader, const char *handoff, int platform, const char *id) {
+    const char *download = "          download_repo_asset \"$CANDIDATE_URL\" candidate-draft-input/candidate-unisacc.com \"$CANDIDATE_SHA256\"\n";
+    const char *privilege = "    permissions:\n      contents: write\n    steps:\n";
+    const char *run = "        run: |\n";
+    const char *candidate = wf_match(draft, handoff, download, 1);
+    const char *job_perm = wf_match(draft, handoff, privilege, 1);
+    const char *script = wf_match(reader, end, run, 1);
+    const char *step = wf_match(reader, end, "    steps:\n", 1);
+    wf_extra_case(s,end,platform,id,WF_APE_REFS,"fetch-candidate-reference-allowlist",
+                  candidate, download,
+                  "          download_repo_asset \"$CANDIDATE_URL\" candidate-draft-input/candidate-unisacc.com \"$CANDIDATE_SHA256\"\n"
+                  "          cat candidate-draft-input/candidate-unisacc.com\n");
+    wf_extra_case(s,end,platform,id,WF_PERMISSIONS,"permissions-outside-fetch",
+                  step, "    steps:\n", "    permissions:\n      contents: read\n    steps:\n");
+    wf_extra_case(s,end,platform,id,WF_PERMISSIONS,"fetch-refuses-write-all",
+                  job_perm, privilege, "    permissions: write-all\n    steps:\n");
+    wf_extra_case(s,end,platform,id,WF_PERMISSIONS,"fetch-refuses-extra-write-scope",
+                  job_perm, privilege, "    permissions:\n      contents: write\n      actions: write\n    steps:\n");
+    wf_extra_case(s,end,platform,id,WF_RUN_INPUTS,"run-refuses-input-expression",
+                  script, run, "        run: |\n          echo \"$" "{{ inputs.source_commit }}\"\n");
+    if (!platform) {
+        const char *pass = "              expect[\"verdict\"] = \"PASS\"\n";
+        wf_extra_case(s,end,platform,id,WF_PARITY_PASS,"parity-pass-verdict",
+                      wf_match(handoff,end,pass,1), pass, "");
+    }
+    const char *pin = "          persist-credentials: false\n";
+    const char *p = s;
+    for (int i = 0; i < (platform ? 3 : 1); i++) {
+        p = wf_match(p,end,pin,1);
+        char name[64];
+        cx_fmt(name,sizeof name,"checkout-%d-refuses-persistent-credentials",i+1);
+        wf_extra_case(s,end,platform,id,WF_CHECKOUTS,name,p,pin,"          persist-credentials: true\n");
+        if (!p) break;
+        p += strlen(pin);
+    }
+}
+
+static void osx_workflow_checks(void) {
+    static const char *const files[] = {
+        ".github/workflows/osx-m53-s1-parity.yml",
+        ".github/workflows/win-m53-s1-parity.yml",
+        ".github/workflows/lnx-arm64-native.yml"
+    };
+    static const char *const ids[] = {"osx", "win", "lnx-arm64"};
+    static const char *const matrix[] = {"  parity:\n", "  produce:\n", "  produce:\n"};
+    static const char *const ape_sha[] = {
+        "          test \"$GOT_SHA\" = \"$CANDIDATE_SHA256\"\n",
+        "          test \"$GOT_SHA\" = \"$CANDIDATE_SHA256\"\n",
+        "          test \"$(sha256sum ./candidate-unisacc.com | awk '{print $1}')\" = \"$CANDIDATE_SHA256\"\n"
+    };
+    unsigned char *reference = 0;
+    long reference_size = 0;
+    for (int platform = 0; platform < 3; platform++) {
+        unsigned char *wb = 0;
+        int64_t wn = 0;
+        int readable = !sy_read_file(files[platform], &wb, &wn, 65536) && wb;
+        char result[128];
+        cx_fmt(result, sizeof result, "%s.workflow-readable", ids[platform]);
+        ck(readable, result);
+        if (!readable) continue;
+        const char *s = (const char *)wb, *end = s + wn;
+        const char *draft = wf_match(s, end, "  fetch-draft:\n", 1);
+        const char *reader = wf_match(s, end, matrix[platform], 1);
+        const char *handoff = platform ? wf_match(s, end, "  fetch:\n", 1) : reader;
+        const char *judge = platform ? wf_match(s, end, "  judge:\n", 1) : end;
+        int jobs = draft && handoff && reader && judge &&
+                   draft < handoff && handoff <= reader && reader < judge;
+        cx_fmt(result, sizeof result, "%s.workflow-job-structure", ids[platform]);
+        ck(jobs, result);
+        if (!jobs) { mm_free(wb); continue; }
+        wf_extra_checks(s, end, draft, reader, handoff, platform, ids[platform]);
+        if (!platform) {
+            reference_size = handoff - draft;
+            reference = mm_alloc(reference_size);
+            if (reference && mm_copy(reference, reference_size, draft, reference_size)) {
+                mm_free(reference);
+                reference = 0;
+            }
+        }
+        cx_fmt(result, sizeof result, "%s.workflow-fetch-pattern-identical", ids[platform]);
+        ck(reference && tx_same(draft, handoff - draft, (const char *)reference, reference_size), result);
+        const char *top_trigger = wf_match(s, draft, "on:\n  workflow_dispatch:\n    inputs:\n", 1);
+        const char *trigger_end = wf_match(s, draft, "permissions:\n", 1);
+        int dispatch_only = top_trigger && trigger_end && top_trigger < trigger_end;
+        if (dispatch_only) {
+            const char *p = top_trigger + strlen("on:\n  workflow_dispatch:\n    inputs:\n");
+            for (; p < trigger_end; p++) {
+                if (p[-1] == '\n' && *p != '\n' &&
+                    (trigger_end - p < 6 || !tx_same(p, 6, "      ", 6))) dispatch_only = 0;
+            }
+        }
+        cx_fmt(result, sizeof result, "%s.workflow-authenticated-fetch-only", ids[platform]);
+        ck(dispatch_only &&
+           wf_match(draft, handoff, "          GH_TOKEN: ${{ github.token }}\n", 1) &&
+           wf_match(draft, handoff, "            gh api -H \"Accept: application/octet-stream\" \"repos/${REPO}/releases/assets/${aid}\" > \"$out_file\"\n", 1) &&
+           !wf_match(draft, handoff, "actions/checkout@", 0) &&
+           !wf_match(draft, handoff, "./candidate-unisacc.com", 0), result);
+        for (int i = 0; i < (int)(sizeof workflow_rules / sizeof workflow_rules[0]); i++) {
+            const WorkflowRule *rule = &workflow_rules[i];
+            const char *needle = *rule->line ? rule->line : ape_sha[platform];
+            const char *spot = wf_rule_site(s, end, platform, i);
+            cx_fmt(result, sizeof result, "%s.workflow-%s", ids[platform], rule->name);
+            ck(wf_assertion(s, end, platform, i), result);
+            /* Replace the pinned source span in memory, then test this assertion again. */
+            const char *replacement = rule->mutation;
+            size_t old_size = strlen(needle), new_size = strlen(replacement);
+            size_t cap = (size_t)wn + new_size + 1;
+            char *mutant = mm_alloc(cap);
+            size_t prefix = spot ? spot - s : 0;
+            size_t suffix = spot ? end - spot - old_size : 0;
+            int wrote = spot && mutant && !mm_copy(mutant, cap, s, prefix) &&
+                        !mm_copy(mutant + prefix, cap - prefix, replacement, new_size) &&
+                        !mm_copy(mutant + prefix + new_size, cap - prefix - new_size, spot + old_size, suffix);
+            const char *mutant_end = wrote ? mutant + prefix + new_size + suffix : 0;
+            if (wrote && i == 2) {
+                char *write = (char *)wf_match(mutant + prefix + new_size, mutant_end,
+                                               "      contents: write\n", 1);
+                wrote = write && !mm_copy(write, mutant_end - write, "      contents: read \n", 22);
+            }
+            int rejected = wrote && !wf_assertion(mutant, mutant_end, platform, i);
+            cx_fmt(result, sizeof result, "%s.workflow-mutant-%s", ids[platform], rule->name);
+            ck(rejected, result);
+            mm_free(mutant);
+        }
+        mm_free(wb);
+    }
+    mm_free(reference);
+}
+
+static int osx_workflow_contract(int inject_old_fetch) {
+    unsigned char *wb = 0;
+    int64_t wn = 0;
+    const char old_fetch[] = "curl -fsSL -o ./candidate-unisacc.com -- \"$CANDIDATE_URL\"";
+    if (sy_read_file(".github/workflows/osx-m53-s1-parity.yml", &wb, &wn, 65536) || !wb)
+        return -1;
+    char *mutated = 0;
+    const char *s = (const char *)wb;
+    if (inject_old_fetch) {
+        size_t cap = (size_t)wn + sizeof old_fetch + 1;
+        mutated = mm_alloc(cap);
+        if (!mutated || cx_fmt(mutated, cap, "%s\n%s", s, old_fetch)) {
+            mm_free(mutated);
+            mm_free(wb);
+            return -1;
+        }
+        s = mutated;
+    }
+    int ok = !strstr(s, "bootstrap-unisacc") &&
+           strstr(s, "candidate_url:") &&
+           strstr(s, "candidate_sha256:") &&
+           strstr(s, "candidate_receipt_url:") &&
+           strstr(s, "candidate_receipt_sha256:") &&
+           strstr(s, "GH_TOKEN: ${{ github.token }}") &&
+           strstr(s, "gh api -H \"Accept: application/octet-stream\"") &&
+           strstr(s, "repos/${REPO}/releases/assets/${aid}") &&
+           strstr(s, "sha256:${got_dl}") &&
+           strstr(s, "test \"$GOT_RECEIPT_SHA\" = \"$CANDIDATE_RECEIPT_SHA256\"") &&
+           strstr(s, "$1 == \"candidate_sha\"") &&
+           !strstr(s, "ape_sha[") &&
+           strstr(s, "needs: fetch") &&
+           !strstr(s, "curl ") &&
+           strstr(s, "git rev-parse HEAD") &&
+           strstr(s, "printf 'target\\t%s'") &&
+           strstr(s, "locators.tsv") &&
+           strstr(s, "m53_bin2.tapeslice") &&
+           strstr(s, "candidate-chain.rcpt");
+    mm_free(mutated);
+    mm_free(wb);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && tx_eqz(argv[1], "--workflow-tail-only")) {
+        char *av[] = {"sh", "./unisacc.com", "tools/check-freeze-cut.cx", "--", "--tail-fixture", "osx", 0}; /* lint:allow R1-product runs the shared read-only tail fixture */
+        pr_result r;
+        int rc = pr_run("workflow-tail-fixture", av, 0, 0, 50, &r);
+        pr_echo(&r);
+        int ok = rc == 0 && r.rc == 0;
+        pr_free(&r);
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && tx_eqz(argv[1], "--workflow-only")) {
+        osx_workflow_checks();
+        sy_printf("CHECK_OSX_WORKFLOW\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+        return g_fail != 0;
+    }
     char tmp[512], bin[600], osx_x64[600], osx_a64[600];
     char rcpt[600], outf[600], slicef[600], locf[600], bad_rcpt[600], bad_out[600], bad_slice[600];
     char out[16384];
@@ -189,27 +599,10 @@ int main(void) {
         }
     }
 
-    /* 4. Workflow contract check */
-    {
-        unsigned char *wb = 0; int64_t wn = 0;
-        int wok = 0;
-        if (sy_read_file(".github/workflows/osx-m53-s1-parity.yml", &wb, &wn, 65536) == 0 && wb) {
-            const char *s = (const char *)wb;
-            wok = (strstr(s, "bootstrap-unisacc") == 0 &&
-                   strstr(s, "candidate_url:") != 0 &&
-                   strstr(s, "candidate_sha256:") != 0 &&
-                   strstr(s, "candidate_receipt_url:") != 0 &&
-                   strstr(s, "^https://") != 0 &&
-                   strstr(s, "curl -fsSL -o ./candidate-unisacc.com -- ") != 0 &&
-                   strstr(s, "git rev-parse HEAD") != 0 &&
-                   strstr(s, "printf 'target\\t%s'") != 0 &&
-                   strstr(s, "locators.tsv") != 0 &&
-                   strstr(s, "m53_bin2.tapeslice") != 0 &&
-                   strstr(s, "candidate-chain.rcpt") != 0);
-            mm_free(wb);
-        }
-        ck(wok, "workflow-private-candidate-and-tab-contract");
-    }
+    int workflow_ok = osx_workflow_contract(0) == 1;
+    ck(workflow_ok, "workflow-private-candidate-and-tab-contract");
+    ck(workflow_ok && osx_workflow_contract(1) == 0, "workflow-rejects-unauthenticated-curl");
+    osx_workflow_checks();
 
     (void)sy_remove_all(tmp);
     sy_printf("CHECK_OSX_M53_S1\tpassed=%d\tfailed=%d\trunner=cross-build\tnative=0\tosx_runtime=UNMEASURED_CI_ONLY\n", g_pass, g_fail);

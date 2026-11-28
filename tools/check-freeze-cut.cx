@@ -205,8 +205,80 @@ static int check_staged_roster_coverage(const char *root, const char *drop_gate)
     return missing;
 }
 
+
+static int fc_tail_fixture(const char *kind) {
+    const char *workflow = 0;
+    if (tx_eqz(kind, "osx")) workflow = ".github/workflows/osx-m53-s1-parity.yml";
+    if (tx_eqz(kind, "win")) workflow = ".github/workflows/win-m53-s1-parity.yml";
+    if (tx_eqz(kind, "lnx")) workflow = ".github/workflows/lnx-arm64-native.yml";
+    if (!workflow) return 2;
+    int sc = 0;
+    if (fsx_scratch(&sc, "check-tools-tail-") != 0) return 2;
+    const char *dir = fsx_scratch_dir(sc);
+    char repo[4400], gate[4400], shcmd[8192], args[8192];
+    char base[41], good[41], bad[41];
+    pr_result r = {0};
+    unsigned char *yaml = 0;
+    int64_t n = 0;
+    int ready = !cx_fmt(repo, sizeof repo, "%s/repo", dir) &&
+                !cx_fmt(gate, sizeof gate, "%s/path-gate.sh", dir) &&
+                !sy_read_file(workflow, &yaml, &n, 65536) && yaml;
+    if (ready) {
+        const char begin[] = "# BEGIN_TOOLS_TAIL_PATHS\n", end[] = "# END_TOOLS_TAIL_PATHS\n";
+        const char *text = (const char *)yaml;
+        long first = fc_span_find(text, n, begin, sizeof begin - 1);
+        long last = fc_span_find(text, n, end, sizeof end - 1);
+        ready = first >= 0 && last > (first += sizeof begin - 1) &&
+                !fc_write_file(gate, text + first, (size_t)(last - first));
+    }
+    mm_free(yaml);
+    if (ready) {
+        ready = !cx_fmt(shcmd, sizeof shcmd,
+            "set -eu; base=$(git rev-parse HEAD); "
+            "store=$(git rev-parse --path-format=absolute --git-common-dir); "
+            "git init -q '%s'; cd '%s'; printf '%%s/objects\\n' \"$store\" > .git/objects/info/alternates; "
+            "git config user.name tail-fixture; git config user.email tail@example.invalid; "
+            "git read-tree \"$base\"; "
+            "goodblob=$(printf 'tail proof fixture\\n' | git hash-object -w --stdin); "
+            "git update-index --add --cacheinfo \"100644,$goodblob,plans/tail-proof-fixture.md\"; "
+            "good=$(git write-tree | { read -r t; git commit-tree \"$t\" -p \"$base\" -m allowed; }); "
+            "badblob=$({ git show \"$base:cx/core/alu.cx\"; printf '\\n/* tail proof mutant */\\n'; } | git hash-object -w --stdin); "
+            "git update-index --cacheinfo \"100644,$badblob,cx/core/alu.cx\"; "
+            "bad=$(git write-tree | { read -r t; git commit-tree \"$t\" -p \"$good\" -m forbidden; }); "
+            "printf '%%s\\n' \"$base\" \"$good\" \"$bad\"",
+            repo, repo) &&
+            fc_sh(g_root, shcmd, 10, &r) == 0 && r.out &&
+            sscanf(r.out, "%40[0-9a-f] %40[0-9a-f] %40[0-9a-f]", base, good, bad) == 3;
+        pr_free(&r);
+    }
+    ck(ready, "tools-tail-fixture-prepared", 0);
+    if (ready) {
+        const char *heads[] = {good, bad};
+        for (int i = 0; i < 2; i++) {
+            int found = !cx_fmt(shcmd, sizeof shcmd,
+                "set -eu; git update-ref HEAD '%s'; SOURCE_COMMIT='%s' CHECKOUT_COMMIT='%s' bash '%s'",
+                heads[i], base, heads[i], gate);
+            int rc = found ? fc_sh(repo, shcmd, 10, &r) : -1;
+            ck(i ? rc == 1 && fc_has(&r, "REFUSE tools-tail-path cx/core/alu.cx") : rc == 0,
+               i ? "tools-tail-layer1-rejects-product-mutant" : "tools-tail-layer1-allows-plans", &r);
+            pr_free(&r);
+            found = !cx_fmt(args, sizeof args, "--tail-check --base %s --head %s --repo '%s'",
+                            base, heads[i], repo);
+            rc = found ? run_fc(0, args, &r) : -1;
+            ck(i ? rc == 2 && fc_has(&r, "tail-pik1-touched\t") && fc_has(&r, "path=cx/core/alu.cx") :
+                   rc == 0 && fc_has(&r, "FREEZE_TAIL\tPASS"),
+               i ? "tools-tail-layer2-rejects-product-mutant" : "tools-tail-layer2-allows-plans", &r);
+            pr_free(&r);
+        }
+    }
+    fsx_scratch_drop(sc);
+    printf("CHECK_TOOLS_TAIL\tworkflow=%s\tpassed=%d\tfailed=%d\n", kind, g_pass, g_fail);
+    return g_fail != 0;
+}
+
 int main(int argc, char **argv) {
     if (sy_realpath(".", g_root, sizeof g_root) < 0) return 2;
+    if (argc == 3 && tx_eqz(argv[1], "--tail-fixture")) return fc_tail_fixture(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "--produce") == 0) {
         const char *run_id = argv[2];
         const char *ev_path = argv[3];

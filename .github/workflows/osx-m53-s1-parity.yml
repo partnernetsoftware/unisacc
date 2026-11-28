@@ -6,8 +6,12 @@ on:
         description: 40-hex v0.1.9 source commit
         required: true
         type: string
+      tools_commit:
+        description: Optional 40-hex tools-only descendant of source_commit, checked out after both tail gates pass
+        required: false
+        type: string
       candidate_url:
-        description: HTTPS download URL of the v0.1.9 private-chain unisacc.com candidate APE
+        description: Same-repository release asset API URL of the candidate APE
         required: true
         type: string
       candidate_sha256:
@@ -15,13 +19,108 @@ on:
         required: true
         type: string
       candidate_receipt_url:
-        description: HTTPS URL of the trusted chain candidate receipt (PROMOTE_CHECK / candidate.tsv with rev and ape_sha)
+        description: Same-repository release asset API URL of the formal v3 chain receipt
         required: true
+        type: string
+      candidate_receipt_sha256:
+        description: Expected 64-hex lowercase SHA256 of the trusted chain receipt
+        required: false
         type: string
 permissions:
   contents: read
 jobs:
+  fetch-draft:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    # Read tokens got HTTP 403 on draft assets (runs 46189731438, 46189744331).
+    # Only the fetch job passed in run 46189757692. The overall run failed.
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch and pin same-repository draft release assets
+        shell: bash
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CANDIDATE_URL: ${{ inputs.candidate_url }}
+          CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
+          CANDIDATE_RECEIPT_URL: ${{ inputs.candidate_receipt_url }}
+          CANDIDATE_RECEIPT_SHA256: ${{ inputs.candidate_receipt_sha256 }}
+        run: |
+          set -euo pipefail
+          for input in "$SOURCE_COMMIT" "$CANDIDATE_URL" "$CANDIDATE_SHA256" "$CANDIDATE_RECEIPT_URL" "$CANDIDATE_RECEIPT_SHA256"; do
+            case "$input" in
+              *$'\n'*|*$'\r'*) echo "REFUSE multiline dispatch input" >&2; exit 1 ;;
+            esac
+          done
+          printf '%s' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]+$'
+          test "${#SOURCE_COMMIT}" -eq 40
+          mkdir -p candidate-draft-input
+          printf '%s' "$CANDIDATE_SHA256" | grep -Eq '^[0-9a-f]+$'
+          test "${#CANDIDATE_SHA256}" -eq 64
+          if [ -n "$CANDIDATE_RECEIPT_SHA256" ]; then
+            printf '%s' "$CANDIDATE_RECEIPT_SHA256" | grep -Eq '^[0-9a-f]+$'
+            test "${#CANDIDATE_RECEIPT_SHA256}" -eq 64
+          fi
+
+          REPO_ESC="$(printf '%s' "$REPO" | sed 's/[.[\*^$+?(){}|\\]/\\&/g')"
+          API_RE="^https://api\\.github\\.com/repos/${REPO_ESC}/releases/assets/[0-9]+$"
+          download_repo_asset() {
+            url="$1"
+            out_file="$2"
+            want_sha="$3"
+            if ! printf '%s' "$url" | grep -Eq "$API_RE"; then
+              echo "REFUSE untrusted URL outside repo release assets" >&2
+              return 1
+            fi
+            aid="${url##*/}"
+            printf '%s' "$aid" | grep -Eq '^[0-9]+$'
+            api_dig="$(gh api "repos/${REPO}/releases/assets/${aid}" --jq '.digest')"
+            printf '%s' "$api_dig" | grep -Eq '^sha256:[0-9a-f]+$'
+            test "${#api_dig}" -eq 71
+            if [ -n "$want_sha" ]; then
+              test "$api_dig" = "sha256:${want_sha}"
+            fi
+            gh api -H "Accept: application/octet-stream" "repos/${REPO}/releases/assets/${aid}" > "$out_file"
+            got_dl="$(sha256sum "$out_file" | awk '{print $1}')"
+            test "sha256:${got_dl}" = "$api_dig"
+          }
+
+          download_repo_asset "$CANDIDATE_RECEIPT_URL" candidate-draft-input/candidate-chain.rcpt "$CANDIDATE_RECEIPT_SHA256"
+          download_repo_asset "$CANDIDATE_URL" candidate-draft-input/candidate-unisacc.com "$CANDIDATE_SHA256"
+          CHAIN_FILE=candidate-draft-input/candidate-chain.rcpt
+          awk -F '\t' -v rev="$SOURCE_COMMIT" -v sha="$CANDIDATE_SHA256" '
+            BEGIN {
+              split("version run_id rev unit target producer purpose candidate_sha inputs_sha output_sha rc verdict ts binding_sha", keys, " ")
+              expect["version"] = "3"
+              expect["run_id"] = "chain-" rev
+              expect["rev"] = rev
+              expect["unit"] = "candidate-ape"
+              expect["target"] = "lnx/x86_64"
+              expect["producer"] = "candidate-chain"
+              expect["purpose"] = "chain-ape"
+              expect["rc"] = "0"
+              expect["verdict"] = "PASS"
+            }
+            NF != 2 || $1 != keys[NR] || $2 == "" || /\r/ { bad = 1 }
+            $1 in expect && ("x" $2) != ("x" expect[$1]) { bad = 1 }
+            $1 == "candidate_sha" { shas++; if (("x" $2) != ("x" sha)) bad = 1 }
+            $1 ~ /^(inputs_sha|output_sha|binding_sha)$/ && (length($2) != 64 || $2 !~ /^[0-9a-f]+$/) { bad = 1 }
+            $1 == "ts" && ($2 !~ /^[0-9]+$/ || $2 + 0 <= 0 || $2 + 0 > 4102444800) { bad = 1 }
+            END { exit(bad || NR != 14 || shas != 1) }
+          ' "$CHAIN_FILE"
+          GOT_CBIND="$(awk -F '\t' '$1 == "binding_sha" {print $2}' "$CHAIN_FILE")"
+          EXP_CBIND="$(head -n 13 "$CHAIN_FILE" | sha256sum | cut -d ' ' -f 1)"
+          test "$GOT_CBIND" = "$EXP_CBIND"
+          sha256sum "$CHAIN_FILE" | cut -d ' ' -f 1 > candidate-draft-input/candidate-chain.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-draft-input-${{ github.run_id }}
+          path: candidate-draft-input/
+          if-no-files-found: error
   parity:
+    needs: fetch-draft
     strategy:
       fail-fast: false
       matrix:
@@ -35,29 +134,92 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_commit }}
-      - name: Verify HEAD commit, trusted chain candidate receipt, and download + hash private-chain candidate APE
+          ref: ${{ inputs.tools_commit || inputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tools checkout ancestry and path allowlist
+        shell: bash
         env:
           SOURCE_COMMIT: ${{ inputs.source_commit }}
-          CANDIDATE_URL: ${{ inputs.candidate_url }}
+          CHECKOUT_COMMIT: ${{ inputs.tools_commit || inputs.source_commit }}
+        run: |
+          # BEGIN_TOOLS_TAIL_PATHS
+          set -euo pipefail
+          for rev in "$SOURCE_COMMIT" "$CHECKOUT_COMMIT"; do
+            case "$rev" in
+              ''|*[!0-9a-f]*) echo "REFUSE tools-tail-bad-sha" >&2; exit 1 ;;
+            esac
+            test "${#rev}" -eq 40
+          done
+          test "$(git rev-parse HEAD)" = "$CHECKOUT_COMMIT"
+          if [ "$CHECKOUT_COMMIT" != "$SOURCE_COMMIT" ]; then
+            git merge-base --is-ancestor "$SOURCE_COMMIT" HEAD
+            git diff --name-only --no-renames -z "$SOURCE_COMMIT" HEAD -- |
+              while IFS= read -r -d '' path; do
+                case "$path" in
+                  tools/*|.github/*|plans/*|build/*) ;;
+                  */*) printf 'REFUSE tools-tail-path %q\n' "$path" >&2; exit 1 ;;
+                  *.md) ;;
+                  *) printf 'REFUSE tools-tail-path %q\n' "$path" >&2; exit 1 ;;
+                esac
+              done
+          fi
+          # END_TOOLS_TAIL_PATHS
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-draft-input-${{ github.run_id }}
+          path: candidate-draft-input
+      - name: Verify HEAD commit, trusted chain candidate receipt, and hash private-chain candidate APE
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          CHECKOUT_COMMIT: ${{ inputs.tools_commit || inputs.source_commit }}
           CANDIDATE_SHA256: ${{ inputs.candidate_sha256 }}
-          CANDIDATE_RECEIPT_URL: ${{ inputs.candidate_receipt_url }}
+          CANDIDATE_RECEIPT_SHA256: ${{ inputs.candidate_receipt_sha256 }}
         run: |
           set -eu
           mkdir -p osx-m53-s1-evidence
           printf '%s' "$SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'
           printf '%s' "$CANDIDATE_SHA256" | grep -Eq '^[0-9a-f]{64}$'
-          printf '%s' "$CANDIDATE_URL" | grep -Eq '^https://'
-          printf '%s' "$CANDIDATE_RECEIPT_URL" | grep -Eq '^https://'
           HEAD_SHA="$(git rev-parse HEAD)"
-          test "$HEAD_SHA" = "$SOURCE_COMMIT"
-          curl -fsSL -o osx-m53-s1-evidence/candidate-chain.rcpt -- "$CANDIDATE_RECEIPT_URL"
-          grep -Eq "(^|[[:space:]])rev[=[:space:]]+${SOURCE_COMMIT}([[:space:]]|$)" osx-m53-s1-evidence/candidate-chain.rcpt
-          grep -Eq "(^|[[:space:]])ape_sha[=[:space:]]+${CANDIDATE_SHA256}([[:space:]]|$)" osx-m53-s1-evidence/candidate-chain.rcpt
-          curl -fsSL -o ./candidate-unisacc.com -- "$CANDIDATE_URL"
+          test "$HEAD_SHA" = "$CHECKOUT_COMMIT"
+          GOT_RECEIPT_SHA="$(shasum -a 256 candidate-draft-input/candidate-chain.rcpt | awk '{print $1}')"
+          test "$GOT_RECEIPT_SHA" = "$(cat candidate-draft-input/candidate-chain.sha256)"
+          if [ -n "$CANDIDATE_RECEIPT_SHA256" ]; then
+            test "$GOT_RECEIPT_SHA" = "$CANDIDATE_RECEIPT_SHA256"
+          fi
+          cp candidate-draft-input/candidate-chain.rcpt osx-m53-s1-evidence/candidate-chain.rcpt
+          CHAIN_FILE=osx-m53-s1-evidence/candidate-chain.rcpt
+          awk -F '\t' -v rev="$SOURCE_COMMIT" -v sha="$CANDIDATE_SHA256" '
+            BEGIN {
+              split("version run_id rev unit target producer purpose candidate_sha inputs_sha output_sha rc verdict ts binding_sha", keys, " ")
+              expect["version"] = "3"
+              expect["run_id"] = "chain-" rev
+              expect["rev"] = rev
+              expect["unit"] = "candidate-ape"
+              expect["target"] = "lnx/x86_64"
+              expect["producer"] = "candidate-chain"
+              expect["purpose"] = "chain-ape"
+              expect["rc"] = "0"
+              expect["verdict"] = "PASS"
+            }
+            NF != 2 || $1 != keys[NR] || $2 == "" || /\r/ { bad = 1 }
+            $1 in expect && ("x" $2) != ("x" expect[$1]) { bad = 1 }
+            $1 == "candidate_sha" { shas++; if (("x" $2) != ("x" sha)) bad = 1 }
+            $1 ~ /^(inputs_sha|output_sha|binding_sha)$/ && (length($2) != 64 || $2 !~ /^[0-9a-f]+$/) { bad = 1 }
+            $1 == "ts" && ($2 !~ /^[0-9]+$/ || $2 + 0 <= 0 || $2 + 0 > 4102444800) { bad = 1 }
+            END { exit(bad || NR != 14 || shas != 1) }
+          ' "$CHAIN_FILE"
+          GOT_CBIND="$(awk -F '\t' '$1 == "binding_sha" {print $2}' "$CHAIN_FILE")"
+          EXP_CBIND="$(head -n 13 "$CHAIN_FILE" | shasum -a 256 | cut -d ' ' -f 1)"
+          test "$GOT_CBIND" = "$EXP_CBIND"
+          mv candidate-draft-input/candidate-unisacc.com ./candidate-unisacc.com
           chmod +x ./candidate-unisacc.com
           GOT_SHA="$(shasum -a 256 ./candidate-unisacc.com | awk '{print $1}')"
           test "$GOT_SHA" = "$CANDIDATE_SHA256"
+          if [ "$CHECKOUT_COMMIT" != "$SOURCE_COMMIT" ]; then
+            sh ./candidate-unisacc.com tools/freeze-cut.cx -- --tail-check --base "$SOURCE_COMMIT" --head "$CHECKOUT_COMMIT"
+          fi
+          printf '%s\n' "$CHECKOUT_COMMIT" > osx-m53-s1-evidence/tools-commit
       - name: Run both arms (portable tape_run_cx + native cxsa_valid), write v3 receipt + output + slice + locators, and judge via rc_verify
         env:
           SOURCE_COMMIT: ${{ inputs.source_commit }}
@@ -105,5 +267,6 @@ jobs:
             osx-m53-s1-evidence/m53_bin2.tapeslice
             osx-m53-s1-evidence/locators.tsv
             osx-m53-s1-evidence/candidate-chain.rcpt
+            osx-m53-s1-evidence/tools-commit
             osx-m53-s1-evidence/tape-units-s2.out
           if-no-files-found: error

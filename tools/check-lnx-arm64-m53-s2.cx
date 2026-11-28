@@ -19,11 +19,13 @@
 #pragma unisa use sys.io
 #pragma unisa use sys.posix
 #pragma unisa use sys.proc
+#pragma unisa use sys.sha
 #pragma unisa use sysx.run
 #pragma unisa use cxlib.procrun
 #pragma unisa use cxlib.hostcheck
 #pragma unisa use driver.stream_s1_m1
 #pragma unisa use text.text
+#pragma unisa use textx.deflate
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
 
@@ -209,7 +211,165 @@ static int build_slice_from_src(const char *tag, const char *src, char *out_slic
     return 0;
 }
 
+
+#define M53_ATTR_PROBE \
+    "static int e2_attributes(void) {\n" \
+    "    unsigned char good[4] = {0,0,0,0}, bad[4] = {1,0,0,0};\n" \
+    "    int pos = cxsa_valid_s1(good, 4), neg = cxsa_valid_s1(bad, 4);\n" \
+    "    sy_printf(\"M53_E2_ATTRIBUTES\\tpos=%d\\tneg=%d\\n\", pos, neg);\n" \
+    "    return 0;\n" \
+    "}\n"
+
+static int m53_write_inverted_container(const char *path, const char *slice) {
+    const char *keys[] = {"tape/lnx-arm64/manifest.tsv", "tape/lnx-arm64/m53.tapeslice"};
+    char manifest[128], digest[65], headers[2][128];
+    const char pre[] = "P 4 1 1 2\nD r s in out 0\nM 1 1 1 0\nA";
+    unsigned char *sl = 0;
+    int64_t n = 0;
+    int ok = !sy_read_file(slice, &sl, &n, 4 << 20) && sl && n > 0 &&
+             !sy_sha256_hex(sl, n, digest) &&
+             !cx_fmt(manifest, sizeof manifest, "m53.tapeslice\t%s\t%ld\n", digest, (long)n);
+    const unsigned char *data[] = {(const unsigned char *)manifest, sl};
+    long lens[] = {ok ? strlen(manifest) : 0, (long)n}, lengths[2];
+    long body = sizeof pre - 1;
+    for (int i = 0; ok && i < 2; i++) {
+        ok = !cx_fmt(headers[i], sizeof headers[i], "F %ld %ld %ld 0 %lu\n%s",
+                     (long)strlen(keys[i]), lens[i], lens[i], dz_crc32(0, data[i], lens[i]), keys[i]);
+        if (ok) { lengths[i] = strlen(headers[i]); body += lengths[i] + lens[i]; }
+    }
+    long cap = body + 16, at = sizeof pre - 1;
+    unsigned char *pkg = ok ? mm_alloc(cap) : 0;
+    ok = pkg && !mm_copy(pkg, cap, pre, at);
+    for (int i = 0; ok && i < 2; i++) {
+        ok = !mm_copy(pkg + at, cap - at, headers[i], lengths[i]);
+        at += lengths[i];
+        if (ok) ok = !mm_copy(pkg + at, cap - at, data[i], lens[i]);
+        at += lens[i];
+    }
+    if (ok) {
+        unsigned char footer[16] = {'U','N','I','P','K','G','1','\n'};
+        unsigned long long size = (unsigned long long)body;
+        for (int i = 0; i < 8; i++) footer[8+i] = (unsigned char)(size >> (8*i));
+        ok = at == body && !mm_copy(pkg + at, cap - at, footer, 16) &&
+             !sy_write_file(path, pkg, cap, 0600);
+    }
+    mm_free(pkg);
+    mm_free(sl);
+    return ok;
+}
+
+enum { M53_REFUSES, M53_SEALED_INVERTED, M53_CLEAN, M53_SHADOW_INVERTED };
+
+static int m53_e2_observation(const pr_result *r, int mode) {
+    static const char *const want[] = {
+        "M53_E2_ATTRIBUTES\tpos=-2\tneg=-2\n", "M53_E2_ATTRIBUTES\tpos=0\tneg=1\n",
+        "M53_E2_ATTRIBUTES\tpos=1\tneg=0\n", "M53_E2_ATTRIBUTES\tpos=1\tneg=0\n"
+    };
+    if (r->rc || !r->out || !tx_eqz(r->out, want[mode])) return 0;
+    const char *err = r->err ? r->err : "";
+    const char refusal[] = "M53_M1_REFUSE\treason=embed-env-override-forbidden";
+    const char positive[] = "M53_S1_FALLBACK\treason=mismatch\tnative=1\ttape=0";
+    const char negative[] = "M53_S1_FALLBACK\treason=mismatch\tnative=0\ttape=1";
+    long n = strlen(err);
+    if (mode == M53_REFUSES) return tx_find(err, n, refusal, sizeof refusal - 1) >= 0;
+    if (mode == M53_SHADOW_INVERTED)
+        return tx_find(err, n, positive, sizeof positive - 1) >= 0 &&
+               tx_find(err, n, negative, sizeof negative - 1) >= 0;
+    return tx_find(err, n, "M53_M1_REFUSE", 13) < 0 &&
+           tx_find(err, n, "M53_S1_FALLBACK", 15) < 0;
+}
+
+static int m53_run_e2_probe(const char *bin, const char *container, const char *s1,
+                            const char *so, int mode) {
+    char c[4800], old_c[4800], a[650], b[650];
+    if (cx_fmt(c, sizeof c, "UNISACC_CONTAINER=%s", container) ||
+        cx_fmt(old_c, sizeof old_c, "UNISA_CONTAINER=%s", container) ||
+        cx_fmt(a, sizeof a, "UNISACC_M53_S1=%s", s1) ||
+        cx_fmt(b, sizeof b, "UNISACC_M53_S1_SO=%s", so)) return 0;
+    char *env[] = {c, old_c, a, b, 0};
+    char *argv[] = {(char *)bin, "e2-probe", 0};
+    pr_result r;
+    int rc = pr_run("m53-e2-probe", argv, 0, env, 10, &r);
+    int ok = rc == 0 && m53_e2_observation(&r, mode);
+    if (!ok) sy_eprintf("M53_E2_PROBE mode=%d transport=%d rc=%d out=%s err=%s why=%s\n",
+                        mode, rc, r.rc, r.out ? r.out : "", r.err ? r.err : "", r.why);
+    pr_free(&r);
+    return ok;
+}
+
+static int m53_compile_sealed_probe(char **av, const char *bin) {
+    char *out = 0;
+    size_t n = 0;
+    int compiled = !run_cmd(av, 30, &out, &n) && sy_is_reg(bin) == 1;
+    if (!compiled && out) sy_eprintf("%s", out);
+    mm_free(out);
+    return compiled;
+}
+
+static void m53_sealed_split_evidence(const char *drv, const char *real, const char *mut, int base_ok) {
+    const char probe[] =
+        "#pragma unisa use driver.stream_s1_m1\n"
+        "#pragma unisa use sys.io\n"
+        M53_ATTR_PROBE
+        "int main(void) { return e2_attributes(); }\n";
+    char src[600], bin[600], formal[4096], inverted[600];
+    int ready = !cx_fmt(src, sizeof src, "%s/sealed_e2.cx", g_tmp) &&
+                !cx_fmt(bin, sizeof bin, "%s/sealed_e2", g_tmp) &&
+                !cx_fmt(inverted, sizeof inverted, "%s/inverted-e2.pkg", g_tmp) &&
+                sy_realpath(g_unisacc, formal, sizeof formal) >= 0;
+    int sealed = ready && !sy_write_file(src, probe, sizeof probe - 1, 0600);
+    if (sealed) {
+        char *av[] = {"sh",(char *)g_unisacc,"--target=lnx/arm64",src,"-o",bin,0}; /* lint:allow R1-product candidate builds the sealed e2 observation probe */
+        sealed = m53_compile_sealed_probe(av, bin);
+    }
+    ck(sealed && m53_run_e2_probe(bin, formal, "1", "", M53_REFUSES) &&
+                 m53_run_e2_probe(bin, formal, "", "portable", M53_REFUSES),
+       "sealed-e2-refuses-both-env-overrides");
+    ck(base_ok && sealed && m53_write_inverted_container(inverted, mut) &&
+       m53_run_e2_probe(bin, formal, "", "", M53_CLEAN) &&
+       m53_run_e2_probe(bin, inverted, "", "", M53_SEALED_INVERTED),
+       "sealed-e2-adopts-tape-value-without-overrides");
+    ck(ready && m53_run_e2_probe(drv, formal, real, "portable", M53_CLEAN),
+       "s2-e2-probe-portable-clean");
+    ck(ready && m53_run_e2_probe(drv, formal, mut, "portable", M53_SHADOW_INVERTED),
+       "s2-e2-probe-mutant-vm-pos-neg-parity");
+}
+
+static int m53_split_self_test(void) {
+    pr_result r = {0};
+    r.out = "M53_E2_ATTRIBUTES\tpos=-2\tneg=-2\n";
+    r.err = "M53_M1_REFUSE\treason=embed-env-override-forbidden\n";
+    ck(m53_e2_observation(&r, M53_REFUSES), "split-refuse-positive");
+    r.err = "";
+    ck(!m53_e2_observation(&r, M53_REFUSES), "split-mutant-loses-sealed-refusal");
+    r.out = "M53_E2_ATTRIBUTES\tpos=0\tneg=1\n";
+    ck(m53_e2_observation(&r, M53_SEALED_INVERTED), "split-adopts-positive");
+    r.out = "M53_E2_ATTRIBUTES\tpos=1\tneg=0\n";
+    ck(!m53_e2_observation(&r, M53_SEALED_INVERTED), "split-mutant-replaces-tape-with-native");
+    ck(m53_e2_observation(&r, M53_CLEAN), "split-clean-positive");
+    r.out = "M53_E2_ATTRIBUTES\tpos=0\tneg=0\n";
+    ck(!m53_e2_observation(&r, M53_CLEAN), "split-mutant-clean-loses-positive");
+    r.out = "M53_E2_ATTRIBUTES\tpos=1\tneg=0\n";
+    r.err = "M53_M1_REFUSE\treason=embed-env-override-forbidden\n";
+    ck(!m53_e2_observation(&r, M53_CLEAN), "split-clean-rejects-sealed-refusal");
+    r.err = "M53_S1_FALLBACK\treason=bootstrap-not-ready\n";
+    ck(!m53_e2_observation(&r, M53_CLEAN), "split-clean-rejects-fallback");
+    r.err = "M53_S1_FALLBACK\treason=mismatch\tnative=1\ttape=0\nM53_S1_FALLBACK\treason=mismatch\tnative=0\ttape=1\n";
+    ck(m53_e2_observation(&r, M53_SHADOW_INVERTED), "split-shadow-positive");
+    r.err = "M53_S1_FALLBACK\treason=mismatch\tnative=1\ttape=0\n";
+    ck(!m53_e2_observation(&r, M53_SHADOW_INVERTED), "split-mutant-shadow-loses-negative-disagreement");
+    r.err = "M53_S1_FALLBACK\treason=vm-fail\tnative=1\ttape=0\nM53_S1_FALLBACK\treason=mismatch\tnative=0\ttape=1\n";
+    ck(!m53_e2_observation(&r, M53_SHADOW_INVERTED), "split-shadow-rejects-wrong-positive-reason");
+    r.err = "M53_S1_FALLBACK\treason=mismatch\tnative=0\ttape=1\n";
+    ck(!m53_e2_observation(&r, M53_SHADOW_INVERTED), "split-shadow-rejects-negative-only");
+    char *av[] = {"false", 0};
+    ck(!m53_compile_sealed_probe(av, "tools/check-lnx-arm64-m53-s2.cx"),
+       "split-rejects-compile-skipped-with-existing-file");
+    return g_fail != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && tx_eqz(argv[1], "--split-evidence-self-test")) return m53_split_self_test();
     const char *td = sy_tmpdir();
     char sl_real[600], sl_abi1[600], sl_corrupt[600], sl_swap[600], sl_mut[600], so_x86[600];
     char drv_cx[600], drv_arm64[600], drv_x86[600], host[64];
@@ -384,7 +544,9 @@ int main(int argc, char **argv) {
             "    (void)tape_run_cx(args);\n"
             "    return res[0] == 0ULL ? (int)res[1] : -9;\n"
             "}\n"
+            M53_ATTR_PROBE
             "int main(int argc, char **argv) {\n"
+            "    if (argc == 2 && argv[1][0] == 'e') return e2_attributes();\n"
             "    int nvec = (argc > 1 && argv[1][0] == '1') ? 4 : NV;\n"
             "    const char *sl_path = (argc > 2 && argv[2][0] && argv[2][0] != '-') ? argv[2] : 0;\n"
             "    unsigned char *vb = (unsigned char *)mm_alloc(CAP);\n"
@@ -598,6 +760,7 @@ int main(int argc, char **argv) {
                 ck(wr_ok && run_delivered_ape_stream_e2(usl_good, 1, sl_corrupt, "portable",
                                                         env_refuse, 1, 0, 0, 0, 0),
                    "delivered-ape-stream-e2-corrupt-fallback");
+                if (g_native) m53_sealed_split_evidence(drv_arm64, sl_real, sl_mut, base_ok);
 
                 /* (b) Non-packed dev/source-probe path honoring the shadow-fallback contracts */
                 if (!g_native && sy_exists(drv_x86) == 1 && sy_exists(so_x86) == 1) {
