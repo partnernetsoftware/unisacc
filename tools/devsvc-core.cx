@@ -1582,6 +1582,67 @@ static int request(const char *root, const char *line, int autostart) {
     return request_until(root, line, autostart, 0);
 }
 static int say(int rc) { if (rn) fputs(resp, stdout); else if (rc == 3) fprintf(stderr, "devsvc: no instance at %s\n", sockp); return rc; }
+
+/* A running instance can predate lock-status. Only the exact unsupported
+ * reply permits a read-only fallback, using the same worktree key. */
+static int lock_status_request(const char *root, const char *name, const char *req) {
+    static const char unsupported[] = "ERR\tunknown-verb\tlock-status\n";
+    long deadline = sy_now_ms() + 58000;
+    int rc = request_until(root, req, 0, deadline);
+    char key[64], holder[64] = {0};
+    char *p, *end;
+    long count, i, left = 0;
+    if (rc != 1 || rn != sizeof unsupported - 1 || strcmp(resp, unsupported)) return rc;
+    if (cx_fmt(key, sizeof key, "%s%s", strcmp(name, "freeze") ? lkpfx : "", name)) {
+        rn = snprintf(resp, sizeof resp, "ERR\tusage\tlock-status NAME\n");
+        return 1;
+    }
+    rc = request_until(root, "lock-list", 0, deadline);
+    if (rc != 0) return rc;
+    if (strncmp(resp, "OK\tlocks\tn=", 11)) goto malformed;
+    p = resp + 11;
+    if (*p < '0' || *p > '9') goto malformed;
+    count = strtol(p, &end, 10);
+    if (*end != '\n' || count < 0 || count > MAXLOCK) goto malformed;
+    p = end + 1;
+    for (i = 0; i < count; i++) {
+        char *row_key, *row_holder, *ttl;
+        long expires;
+        char *nl = strchr(p, '\n');
+        if (!nl || strncmp(p, "LOCK\t", 5)) goto malformed;
+        *nl = 0;
+        row_key = p + 5;
+        row_holder = strchr(row_key, '\t');
+        if (!row_holder || strncmp(row_holder, "\towner=", 7)) goto malformed;
+        *row_holder = 0;
+        row_holder += 7;
+        ttl = strchr(row_holder, '\t');
+        if (!ttl || strncmp(ttl, "\texpires_in_s=", 14)) goto malformed;
+        *ttl = 0;
+        ttl += 14;
+        if (!okname(row_key) || !okname(row_holder) || strpbrk(row_key, "\r") ||
+            strpbrk(row_holder, "\r") || *ttl < '0' || *ttl > '9') goto malformed;
+        errno = 0;
+        expires = strtol(ttl, &end, 10);
+        if (errno || (*end && *end != '\t')) goto malformed;
+        if (!strcmp(row_key, key)) {
+            if (holder[0]) goto malformed;
+            mm_copy(holder, sizeof holder, row_holder, strlen(row_holder) + 1);
+            left = expires;
+        }
+        p = nl + 1;
+    }
+    if (p != resp + rn) goto malformed;
+    if (holder[0])
+        rn = snprintf(resp, sizeof resp, "OK\tlock-status\t%s\tstate=held\towner=%s\texpires_in_s=%ld\n", key, holder, left);
+    else
+        rn = snprintf(resp, sizeof resp, "OK\tlock-status\t%s\tstate=free\n", key);
+    return 0;
+malformed:
+    rn = snprintf(resp, sizeof resp, "ERR\tmalformed-lock-list\tlock-status\n");
+    return 1;
+}
+
 static const char *opt(int argc, char **argv, const char *name, const char *def) {
     int i; for (i = 0; i + 1 < argc; i++) if (!strcmp(argv[i], name)) return argv[i + 1]; return def;
 }
@@ -6474,7 +6535,7 @@ static int main2(int argc, char **argv) {
                 fprintf(stderr, "devsvc: REFUSE lock-args: use lock status NAME\n");
                 return 2;
             }
-            return say(request(root, req, 0));
+            return say(lock_status_request(root, argv[1], req));
         }
         int is_freeze = argc >= 2 && !strcmp(argv[1], "freeze");
         if (argc < 2 || !okname(argv[1]) || !resolve_owner_raw(argc, argv, ow, sizeof ow, is_freeze)) {
