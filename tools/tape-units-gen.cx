@@ -1,0 +1,356 @@
+/* tools/tape-units-gen.cx -- unit-table generator for tape-routed slices across all 6 targets.
+ *
+ *   sh ./unisacc.com tools/tape-units-gen.cx -- --write [--facts FILE] [--sel FILE] [--chain-facts FILE] [--out FILE]
+ *   sh ./unisacc.com tools/tape-units-gen.cx -- --check [--facts FILE] [--sel FILE] [--chain-facts FILE] [--out FILE]
+ *   sh ./unisacc.com tools/tape-units-gen.cx -- --emit-chain-rows [--facts FILE] [--sel FILE]
+ *
+ * Facts:
+ *   exec/facts/tape-units.tsv (15 TAB columns):
+ *     unit root_key m1_source guest_source abi_tag guest_sym max_ret budget refuse_tag
+ *     lnx_x86_64 lnx_arm64 osx_x86_64 osx_arm64 win_x86_64 win_arm64
+ *   exec/facts/executor-selection.tsv (11 TAB columns):
+ *     provides target -> (executor, tape_dir, manifest_key, tapemode_key)
+ *   build/chain-facts.tsv:
+ *     verified to contain matching root_target + tape_unit rows for every S3 (target, unit) entry;
+ *     targets whose APE packing is not yet wired in build/chain-facts.tsv MUST be marked 'not-wired'.
+ *
+ * Generated:
+ *   cx/driver/tape_unit_table.cx (#pragma unisa module tape_unit_table)
+ *   Emits TapeUnitRoute table (6 targets x N units) + tape_unit_route / tape_unit_route_triple.
+ */
+#pragma unisa use sys.fs
+#pragma unisa use sys.io
+#pragma unisa use sys.proc
+#pragma unisa use sys.sig
+#pragma unisa use text.text
+#pragma unisa use text.fmt
+#pragma unisa use mem.heap
+#pragma unisa use cxlib.genkit
+
+#define TU_MAX 32
+#define TU_COLS 15
+#define ES_COLS 11
+#define TU_CAP (1 << 18)
+
+typedef struct { char c[TU_COLS][128]; } TuRow;
+typedef struct { char c[ES_COLS][128]; } EsRow;
+
+static TuRow g_units[TU_MAX];
+static int g_nunits;
+static EsRow g_sels[6];
+static int g_nsels;
+static char g_facts[4400], g_sel[4400], g_chain[4400], g_out[4400];
+static char g_buf[TU_CAP];
+static long g_bn;
+
+static const char *const g_targets[6] = {
+    "lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"
+};
+static const char *const g_triples[6] = {
+    "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+};
+
+static void die(const char *s) { sy_eprintf("tape-units-gen: %s\n", s); sy_exit(2); }
+
+static void add(const char *s) {
+    while (s && *s && g_bn < TU_CAP - 1) g_buf[g_bn++] = *s++;
+    g_buf[g_bn] = 0;
+}
+
+static void add_q(const char *s) { add("\""); add(s); add("\", "); }
+
+static int safe_tok(const char *s, int slash) {
+    const unsigned char *p = (const unsigned char *)s;
+    int len = 0;
+    if (!s || !*s) return 0;
+    for (; *p; p++, len++) {
+        if (len >= 120) return 0;
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9')) continue;
+        if (*p == '.' || *p == '_' || *p == '-' || (slash && *p == '/')) continue;
+        return 0;
+    }
+    return 1;
+}
+
+/* Strict unsigned decimal parser: rejects empty, non-digits, leading zeros (except "0"), and out-of-range. */
+static int valid_uint_range(const char *s, unsigned long long lo, unsigned long long hi) {
+    const unsigned char *p = (const unsigned char *)s;
+    unsigned long long v = 0ULL;
+    if (!s || !*s) return 0;
+    if (p[0] == '0' && p[1] != 0) return 0;
+    for (; *p; p++) {
+        unsigned long long d;
+        if (*p < '0' || *p > '9') return 0;
+        d = (unsigned long long)(*p - '0');
+        if (v > (hi - d) / 10ULL) return 0;
+        v = v * 10ULL + d;
+    }
+    return (v >= lo && v <= hi) ? 1 : 0;
+}
+
+static int valid_stage(const char *s) {
+    return tx_eqz(s, "S0") || tx_eqz(s, "S1") || tx_eqz(s, "S2") ||
+           tx_eqz(s, "S3") || tx_eqz(s, "not-wired");
+}
+
+static int load_sel(void) {
+    size_t n = 0;
+    char *b = cx_read(g_sel, &n);
+    long at = 0;
+    int seen = 0;
+    const char *head = "target\texecutor\ttape_dir\tmanifest_key\ttapemode_key\tslice_prefix\thoststub_bind_sym\thoststub_sym\trun_sym\tabi_tag\tstatus\n";
+    if (!b) return -1;
+    g_nsels = 0;
+    while (at < (long)n) {
+        long e = at;
+        while (e < (long)n && b[e] != '\n') e++;
+        b[e] = 0;
+        if (e > at && b[at] != '#') {
+            const char *f[ES_COLS];
+            int fl[ES_COLS];
+            int i, t;
+            if (!seen) {
+                if ((e - at) != (long)tx_len(head, 4096) - 1 || !df_same(b + at, head, (size_t)(e - at))) { mm_free(b); return -1; }
+                seen = 1;
+            } else {
+                if (g_nsels >= 6 || df_split(b + at, e - at, f, fl, ES_COLS)) { mm_free(b); return -1; }
+                for (i = 0; i < ES_COLS; i++) {
+                    if (df_cpy(g_sels[g_nsels].c[i], 128, f[i], fl[i])) { mm_free(b); return -1; }
+                }
+                for (t = 0; t < 6; t++) if (tx_eqz(g_sels[g_nsels].c[0], g_targets[t])) break;
+                if (t == 6) { mm_free(b); return -1; }
+                g_nsels++;
+            }
+        }
+        at = e + 1;
+    }
+    mm_free(b);
+    return g_nsels == 6 ? 0 : -1;
+}
+
+static const EsRow *find_sel(const char *target) {
+    int i;
+    for (i = 0; i < g_nsels; i++) if (tx_eqz(g_sels[i].c[0], target)) return &g_sels[i];
+    return 0;
+}
+
+static int file_is_regular(const char *p) {
+    sy_stat_t st;
+    if (!p || !*p || tx_find(p, tx_len(p, 256), "..", 2) >= 0) return 0;
+    return (sy_lstat(p, &st) == 0 && st.kind == 'f' && st.size > 0) ? 1 : 0;
+}
+
+static int load_units(void) {
+    size_t n = 0;
+    char *b = cx_read(g_facts, &n);
+    long at = 0;
+    int seen = 0;
+    const char *head = "unit\troot_key\tm1_source\tguest_source\tabi_tag\tguest_sym\tmax_ret\tbudget\trefuse_tag\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\n";
+    if (!b) return -1;
+    g_nunits = 0;
+    while (at < (long)n) {
+        long e = at;
+        while (e < (long)n && b[e] != '\n') e++;
+        b[e] = 0;
+        if (e > at && b[at] != '#') {
+            const char *f[TU_COLS];
+            int fl[TU_COLS];
+            int i, j;
+            if (!seen) {
+                if ((e - at) != (long)tx_len(head, 4096) - 1 || !df_same(b + at, head, (size_t)(e - at))) { mm_free(b); return -1; }
+                seen = 1;
+            } else {
+                if (g_nunits >= TU_MAX || df_split(b + at, e - at, f, fl, TU_COLS)) { mm_free(b); return -1; }
+                for (i = 0; i < TU_COLS; i++) {
+                    if (df_cpy(g_units[g_nunits].c[i], 128, f[i], fl[i])) { mm_free(b); return -1; }
+                }
+                if (!safe_tok(g_units[g_nunits].c[0], 0) || !safe_tok(g_units[g_nunits].c[1], 0) ||
+                    !safe_tok(g_units[g_nunits].c[2], 1) || !safe_tok(g_units[g_nunits].c[3], 1) ||
+                    !safe_tok(g_units[g_nunits].c[4], 0) || !safe_tok(g_units[g_nunits].c[5], 0) ||
+                    !valid_uint_range(g_units[g_nunits].c[6], 0ULL, 65535ULL) ||
+                    !valid_uint_range(g_units[g_nunits].c[7], 1000ULL, 100000000ULL) ||
+                    !safe_tok(g_units[g_nunits].c[8], 0)) { mm_free(b); return -1; }
+                if (!file_is_regular(g_units[g_nunits].c[2]) || !file_is_regular(g_units[g_nunits].c[3])) {
+                    mm_free(b); return -1;
+                }
+                for (i = 9; i < 15; i++) if (!valid_stage(g_units[g_nunits].c[i])) { mm_free(b); return -1; }
+                for (j = 0; j < g_nunits; j++) {
+                    if (tx_eqz(g_units[j].c[0], g_units[g_nunits].c[0]) ||
+                        tx_eqz(g_units[j].c[1], g_units[g_nunits].c[1])) { mm_free(b); return -1; }
+                }
+                g_nunits++;
+            }
+        }
+        at = e + 1;
+    }
+    mm_free(b);
+    return g_nunits > 0 ? 0 : -1;
+}
+
+static int text_has_line(const char *buf, size_t n, const char *line) {
+    long ll = tx_len(line, 512);
+    size_t at = 0;
+    while (at < n) {
+        size_t e = at;
+        while (e < n && buf[e] != '\n') e++;
+        if ((long)(e - at) == ll && df_same(buf + at, line, (size_t)ll)) return 1;
+        at = e + 1;
+    }
+    return 0;
+}
+
+/* Enforce that every S3 (target, unit) entry is wired in build/chain-facts.tsv with both
+ * root_target and tape_unit rows (prevents claiming S3 before APE build routing is wired). */
+static int verify_chain_facts_sync(void) {
+    size_t n = 0;
+    char *b = cx_read(g_chain, &n);
+    int t, u;
+    if (!b || n == 0) { if (b) mm_free(b); return -1; }
+    for (t = 0; t < 6; t++) {
+        for (u = 0; u < g_nunits; u++) {
+            if (!tx_eqz(g_units[u].c[9 + t], "S3")) continue;
+            char want_rt[320], want_tu[320];
+            if (cx_fmt(want_rt, sizeof want_rt, "root_target\t%s:%s\t%s",
+                       g_triples[t], g_units[u].c[1], g_units[u].c[2]) != 0 ||
+                cx_fmt(want_tu, sizeof want_tu, "tape_unit\t%s:%s\t%s",
+                       g_triples[t], g_units[u].c[1], g_units[u].c[0]) != 0 ||
+                !text_has_line(b, n, want_rt) || !text_has_line(b, n, want_tu)) {
+                mm_free(b);
+                return -1;
+            }
+        }
+    }
+    mm_free(b);
+    return 0;
+}
+
+static void build(void) {
+    int t, u;
+    g_bn = 0;
+    g_buf[0] = 0;
+    add("/* generated by tools/tape-units-gen.cx; do not edit. */\n");
+    add("#pragma unisa module tape_unit_table\n");
+    add("#pragma unisa use text.text\n");
+    add("typedef struct {\n");
+    add("    const char *target, *unit, *stage, *executor;\n");
+    add("    const char *root_key, *m1_source, *guest_source;\n");
+    add("    const char *mf_key, *so_key, *sl_key, *so_leaf, *sl_leaf;\n");
+    add("    const char *abi_tag;\n");
+    add("    long abi_tag_len;\n");
+    add("    const char *guest_sym;\n");
+    add("    unsigned long long max_ret, budget;\n");
+    add("    const char *refuse_tag;\n");
+    add("} TapeUnitRoute;\n");
+    add("static const TapeUnitRoute g_tape_unit_routes[] = {\n");
+    for (t = 0; t < 6; t++) {
+        const EsRow *es = find_sel(g_targets[t]);
+        if (!es) die("missing target in executor-selection");
+        for (u = 0; u < g_nunits; u++) {
+            char mf[256], so[256], sl[256], sl_leaf[160], num[64];
+            long alen = tx_len(g_units[u].c[4], 128);
+            if (cx_fmt(mf, sizeof mf, "%s/%s", es->c[2], es->c[3]) ||
+                cx_fmt(so, sizeof so, "%s/%s", es->c[2], es->c[4]) ||
+                cx_fmt(sl, sizeof sl, "%s/%s.tapeslice", es->c[2], g_units[u].c[0]) ||
+                cx_fmt(sl_leaf, sizeof sl_leaf, "%s.tapeslice", g_units[u].c[0])) die("path bound");
+            add("    {");
+            add_q(g_targets[t]);
+            add_q(g_units[u].c[0]);
+            add_q(g_units[u].c[9 + t]);
+            add_q(es->c[1]);
+            add_q(g_units[u].c[1]);
+            add_q(g_units[u].c[2]);
+            add_q(g_units[u].c[3]);
+            add_q(mf);
+            add_q(so);
+            add_q(sl);
+            add_q(es->c[4]);
+            add_q(sl_leaf);
+            add_q(g_units[u].c[4]);
+            if (cx_fmt(num, sizeof num, "%ldL, ", alen)) die("num bound");
+            add(num);
+            add_q(g_units[u].c[5]);
+            if (cx_fmt(num, sizeof num, "%sULL, %sULL, \"", g_units[u].c[6], g_units[u].c[7])) die("num bound");
+            add(num);
+            add(g_units[u].c[8]);
+            add("\"},\n");
+        }
+    }
+    add("};\n");
+    add("int tape_unit_route_count(void) {\n");
+    add("    return (int)(sizeof g_tape_unit_routes / sizeof g_tape_unit_routes[0]);\n");
+    add("}\n");
+    add("const TapeUnitRoute *tape_unit_route(const char *target, const char *unit) {\n");
+    add("    int i;\n");
+    add("    if (!target || !unit) return 0;\n");
+    add("    for (i = 0; i < tape_unit_route_count(); i++) {\n");
+    add("        if (tx_eqz(target, g_tape_unit_routes[i].target) && tx_eqz(unit, g_tape_unit_routes[i].unit)) return &g_tape_unit_routes[i];\n");
+    add("    }\n");
+    add("    return 0;\n");
+    add("}\n");
+    add("const TapeUnitRoute *tape_unit_route_triple(const char *triple, const char *unit) {\n");
+    add("    char slug[32]; int i = 0;\n");
+    add("    if (!triple || !unit) return 0;\n");
+    add("    while (i < 31 && triple[i]) { slug[i] = triple[i] == '/' ? '-' : triple[i]; i++; }\n");
+    add("    slug[i] = 0;\n");
+    add("    return tape_unit_route(slug, unit);\n");
+    add("}\n");
+}
+
+int main(int argc, char **argv) {
+    int i, write = 0, check = 0, emit_chain = 0;
+    cx_fmt(g_facts, sizeof g_facts, "%s", "exec/facts/tape-units.tsv");
+    cx_fmt(g_sel, sizeof g_sel, "%s", "exec/facts/executor-selection.tsv");
+    cx_fmt(g_chain, sizeof g_chain, "%s", "build/chain-facts.tsv");
+    cx_fmt(g_out, sizeof g_out, "%s", "cx/driver/tape_unit_table.cx");
+    for (i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--write")) write = 1;
+        else if (tx_eqz(argv[i], "--check")) check = 1;
+        else if (tx_eqz(argv[i], "--emit-chain-rows")) emit_chain = 1;
+        else if (tx_eqz(argv[i], "--facts") && i + 1 < argc) cx_fmt(g_facts, sizeof g_facts, "%s", argv[++i]);
+        else if (tx_eqz(argv[i], "--sel") && i + 1 < argc) cx_fmt(g_sel, sizeof g_sel, "%s", argv[++i]);
+        else if (tx_eqz(argv[i], "--chain-facts") && i + 1 < argc) cx_fmt(g_chain, sizeof g_chain, "%s", argv[++i]);
+        else if (tx_eqz(argv[i], "--out") && i + 1 < argc) cx_fmt(g_out, sizeof g_out, "%s", argv[++i]);
+        else die("usage: --write|--check|--emit-chain-rows [--facts FILE] [--sel FILE] [--chain-facts FILE] [--out FILE]");
+    }
+    if (write + check + emit_chain != 1) die("usage: --write|--check|--emit-chain-rows");
+    if (load_sel()) die("executor-selection facts unreadable or malformed");
+    if (load_units()) die("tape-units facts unreadable, malformed, duplicate, bad number, missing source, or bad stage");
+    if (emit_chain) {
+        int t, u;
+        for (t = 0; t < 6; t++) {
+            for (u = 0; u < g_nunits; u++) {
+                if (tx_eqz(g_units[u].c[9 + t], "S3")) {
+                    sy_printf("root_target\t%s:%s\t%s\n", g_triples[t], g_units[u].c[1], g_units[u].c[2]);
+                }
+            }
+        }
+        for (t = 0; t < 6; t++) {
+            for (u = 0; u < g_nunits; u++) {
+                if (tx_eqz(g_units[u].c[9 + t], "S3")) {
+                    sy_printf("tape_unit\t%s:%s\t%s\n", g_triples[t], g_units[u].c[1], g_units[u].c[0]);
+                }
+            }
+        }
+        return 0;
+    }
+    if (verify_chain_facts_sync()) die("S3 unit row missing from build/chain-facts.tsv (wire chain-facts or mark not-wired)");
+    build();
+    if (write) {
+        if (sy_write_file(g_out, g_buf, (size_t)g_bn, 0644)) die("write");
+        sy_printf("TAPE_UNITS\tWROTE\tunits=%d\troutes=%d\n", g_nunits, g_nunits * 6);
+        return 0;
+    }
+    {
+        size_t n = 0;
+        char *b = cx_read(g_out, &n);
+        if (!b) { sy_printf("TAPE_UNITS\tFAIL\tmissing\t%s\n", g_out); return 1; }
+        if ((long)n != g_bn || !df_same(b, g_buf, (size_t)g_bn)) {
+            mm_free(b);
+            sy_printf("TAPE_UNITS\tFAIL\tdrift\t%s\n", g_out);
+            return 1;
+        }
+        mm_free(b);
+    }
+    sy_printf("TAPE_UNITS\tPASS\tunits=%d\troutes=%d\n", g_nunits, g_nunits * 6);
+    return 0;
+}
