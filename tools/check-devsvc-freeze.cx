@@ -19,6 +19,7 @@
 static char root[4096], tmp[4096], prod[4200], src_core[4200], bin[4200], repo[4200], wt[4200], inst[4200];
 static char out[65536];
 static int passed, failed, g_no_autostart, g_use_self_bin;
+static const char *g_integrator = "";
 
 static void ck(const char *label, int ok) {
     if (ok) passed++; else failed++;
@@ -99,7 +100,7 @@ static int runv(char **v, const char *cwd, char **env, int secs, int *rc) {
 static int run_dv_ex(const char *cwd, const char *owner, const char *job_id, char **args, int *rc) {
     char *v[32]; int n = 0;
     char e_inst[4300], e_tab[4300], e_own[128], e_job[128], e_tmp[4300], e_pin[4300], e_home[4300], e_path[4300], e_self[4300];
-    char *env[14]; int ne = 0;
+    char e_integ[128], *env[15]; int ne = 0;
     const char *hv = sy_env("HOME"), *pv = sy_env("PATH");
     v[n++] = bin;
     for (int i = 0; args[i] && n < 30; i++) v[n++] = args[i];
@@ -107,11 +108,13 @@ static int run_dv_ex(const char *cwd, const char *owner, const char *job_id, cha
     if (cx_fmt(e_inst, sizeof e_inst, "UNISACC_DEVSVC_DIR=%s", inst) ||
         cx_fmt(e_tab, sizeof e_tab, "DEVSVC_REPO_TABLE=%s/tools/devsvc-repo.tsv", repo) ||
         cx_fmt(e_tmp, sizeof e_tmp, "TMPDIR=%s", tmp) ||
-        cx_fmt(e_pin, sizeof e_pin, "DV_PIN_DIR=%s/pin", tmp)) return 0;
+        cx_fmt(e_pin, sizeof e_pin, "DV_PIN_DIR=%s/pin", tmp) ||
+        cx_fmt(e_integ, sizeof e_integ, "UNISACC_INTEGRATOR=%s", g_integrator)) return 0;
     env[ne++] = e_inst;
     env[ne++] = e_tab;
     env[ne++] = e_tmp;
     env[ne++] = e_pin;
+    env[ne++] = e_integ;
     if (hv && *hv && !cx_fmt(e_home, sizeof e_home, "HOME=%s", hv)) env[ne++] = e_home;
     if (pv && *pv && !cx_fmt(e_path, sizeof e_path, "PATH=%s", pv)) env[ne++] = e_path;
     if (g_use_self_bin && !cx_fmt(e_self, sizeof e_self, "DEVSVC_SELF_BIN=%s", bin)) env[ne++] = e_self;
@@ -157,13 +160,47 @@ static int sh_in(const char *cwd, const char *cmd) {
     return runv(v, cwd, 0, 40, &rc) && rc == 0;
 }
 
+/* Check the normal CLI paths with a real service and a commit hook that
+ * acquires the freeze after the initial check, just before the local CAS. */
+static void check_git_entries(void) {
+    int rc;
+    char hook[4500], action[4550];
+    char *push[] = {"git","push","--range","no-such-ref..HEAD",0};
+    char *merge[] = {"git","merge","side-br","-m","integrator merge",0};
+    char *commit[] = {"git","commit","-m","integrator commit","--whole","src/a.txt",0};
+    char *inline_push[] = {"git","commit","-m","local while freeze changes","--whole","docs/note.txt","--push",0};
+    char *release[] = {"lock","release","freeze","--owner","integ",0};
+    g_integrator = "different-holder";
+    ck("push-wrong-integrator-refused", run_dv(repo,"worker1",push,&rc) && rc==1 && has(out,"GIT_PUSH_REFUSE\treason=lock-held"));
+    ck("merge-wrong-integrator-refused", run_dv(repo,"worker1",merge,&rc) && rc==1 && has(out,"GIT_MERGE\trc=1\treason=lock-held"));
+    ck("commit-wrong-integrator-refused", run_dv(repo,"worker1",commit,&rc) && rc==1 && has(out,"GIT_COMMIT\trc=1\treason=lock-held"));
+    ck("inline-push-wrong-integrator-refused", run_dv(repo,"worker1",inline_push,&rc) && rc==1 && has(out,"GIT_COMMIT\trc=1\treason=lock-held"));
+    g_integrator = "integ";
+    ck("push-integrator-reaches-ref-validation", run_dv(repo,"worker1",push,&rc) && rc==2 && has(out,"GIT_PUSH_REFUSE\treason=invalid-range"));
+    int git_ready = sh_in(repo, "git config user.name fx && git config user.email fx@localhost && git config commit.gpgsign false");
+    ck("merge-integrator-succeeds", git_ready && run_dv(repo,"worker1",merge,&rc) && rc==0 && has(out,"GIT_MERGE\trc=0"));
+    ck("commit-integrator-succeeds", git_ready && !wr(repo,"src/a.txt","integrator edit\n") &&
+       run_dv(repo,"worker1",commit,&rc) && rc==0 && has(out,"COMMIT_RESULT\tCOMMITTED\t"));
+    g_integrator = "";
+    int ready = run_dv(repo,"integ",release,&rc) && rc==0 &&
+        !cx_fmt(hook,sizeof hook,"%s/.git/hooks/pre-commit",repo) &&
+        !cx_fmt(action,sizeof action,"#!/bin/sh\nexec '%s' lock acquire freeze --owner integ --ttl 60\n",bin) &&
+        !sy_write_file(hook,action,strlen(action),0755) && !wr(repo,"docs/note.txt","freeze during commit\n");
+    ck("inline-push-new-freeze-preserves-local-commit", ready &&
+       run_dv(repo,"worker1",inline_push,&rc) && rc!=0 &&
+       has(out,"GIT_PUSH_REFUSE\treason=lock-held\tlock=freeze") &&
+       has(out,"COMMIT_RESULT\tCOMMITTED\t"));
+    if (ready) (void)sy_unlink(hook);
+}
+
 int main(int argc, char **argv) {
     char f_new[4400], f_old[4400], f_rep[4400], cmd[4800], gitp[4200];
     int rc = -1;
     int scope_only = argc == 3 && !strcmp(argv[2], "--scope-only");
     int owner_only = argc == 3 && !strcmp(argv[2], "--owner-only");
     int lifecycle_only = argc == 3 && !strcmp(argv[2], "--lifecycle-only");
-    int split = scope_only || owner_only || lifecycle_only;
+    int entry_only = argc == 3 && !strcmp(argv[2], "--entry-only");
+    int split = scope_only || owner_only || lifecycle_only || entry_only;
     /* Keep real commits and merges. Registered slices skip the optional
        commit-own pending-derived hint and post-merge launcher rebuild. */
     const char *archive_paths = split
@@ -263,6 +300,10 @@ int main(int argc, char **argv) {
     { char *a[] = {"lock", "acquire", "freeze", "--ttl", "7200", 0};
       ck("acquire-via-env-ttl-7200", run_dv(repo, "Integ", a, &rc) && rc == 0 && has(out, "OK\tacquired\tfreeze\towner=integ")); }
 
+    if (entry_only) {
+        check_git_entries();
+        goto done;
+    }
     if (scope_only) goto scope;
     if (owner_only) goto owner;
     /* (3) non-owner f write in freeze domain refused */
