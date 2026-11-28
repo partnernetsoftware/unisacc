@@ -359,25 +359,38 @@ static int mt_waiver_find(const char *wb, long wn, const char *path, char *reaso
 
 /* The trap files are the `always` rows of the merge table (tests/merge-rules.tsv, or --rules FILE): path = field 3, the version line the row belongs to =
  * field 2 (cxlib.mergebranch: ">=v0.0.96" is that line and newer). tools/merge-version.cx forces the same paths to the branch side; one table says both.
- * A trap whose line starts after the branch is not applicable: an older branch has the older content on purpose and the base side's newer one is right.
+ * Exact branches and optional inclusive upper version bounds use the same policy as the preview.
  *   sh ./unisacc.com tools/premerge-union.cx -- --shard merge-traps --branch REF [--rules FILE] [--tree DIR] [--waiver FILE] */
 #define MAXTRAP 64
-static char tr_path[MAXTRAP][320], tr_pat[MAXTRAP][64];
+static char tr_path[MAXTRAP][320];
+static int tr_active[MAXTRAP];
 static int tr_n;
-static int load_traps(const char *file) {
+static int load_traps(const char *file, const char *branch) {
     size_t n = 0;
     char *b = (char *)cx_read(file, &n);
     if (!b) return -1;
+    tr_n = 0;
     for (size_t i = 0; i < n; ) {
         size_t e = i;
         while (e < n && b[e] != '\n') e++;
-        char *f[6];
+        char *f[8];
         int k = 0;
-        char row[1100];
-        if (b[i] != '#' && e - i > 0 && e - i < sizeof row && !cx_fmt(row, sizeof row, "%.*s", (int)(e - i), b + i)) {
-            f[k++] = row;
-            for (char *p = row; *p && k < 6; p++) if (*p == '\t') { *p = 0; f[k++] = p + 1; }
-            if (k >= 5 && !strcmp(f[3], "always") && tr_n < MAXTRAP && !cx_fmt(tr_path[tr_n], sizeof tr_path[0], "%s", f[2]) && !cx_fmt(tr_pat[tr_n], sizeof tr_pat[0], "%s", f[1])) tr_n++;
+        if (b[i] != '#' && e > i) {
+            b[e] = 0;
+            f[k++] = b + i;
+            for (char *p = b + i; *p && k < 8; p++) if (*p == '\t') { *p = 0; f[k++] = p + 1; }
+            if (k >= 4 && !strcmp(f[3], "always")) {
+                int scope = k < 6 || k > 7 ? -2 : mbr_trap_scope(f[1], k == 7 ? f[6] : 0, branch);
+                if (scope < 0 || tr_n == MAXTRAP ||
+                    cx_fmt(tr_path[tr_n], sizeof tr_path[0], "%s", f[2])) {
+                    sy_eprintf("REFUSE\t%s\trule=%s\tbranch=%s\tlifetime=%s\n",
+                               scope == -1 ? "merge-rule-expired" : "merge-rule-lifetime-invalid",
+                               f[0], branch, k == 7 ? f[6] : "-");
+                    mm_free(b);
+                    return -2;
+                }
+                tr_active[tr_n++] = scope;
+            }
         }
         i = e + 1;
     }
@@ -386,8 +399,11 @@ static int load_traps(const char *file) {
 }
 
 static int run_merge_traps(const char *repo_arg, const char *tree_arg, const char *br_ref, const char *base_ref, const char *waiver_path, const char *rules_path) {
-    if (load_traps(rules_path && rules_path[0] ? rules_path : "tests/merge-rules.tsv") < 0) { sy_eprintf("premerge-union: unreadable trap table %s\n", rules_path && rules_path[0] ? rules_path : "tests/merge-rules.tsv"); return 2; }
     if (!br_ref || !br_ref[0]) { sy_eprintf("premerge-union: --shard merge-traps requires --branch REF\n"); return 2; }
+    const char *rules_file = rules_path && rules_path[0] ? rules_path : "tests/merge-rules.tsv";
+    int loaded = load_traps(rules_file, br_ref);
+    if (loaded == -1) sy_eprintf("premerge-union: unreadable trap table %s\n", rules_file);
+    if (loaded < 0) return 2;
     const char *branch = br_ref;
     const char *tree = (tree_arg && tree_arg[0]) ? tree_arg : ".";
     char *wb = 0; size_t wn = 0;
@@ -401,7 +417,7 @@ static int run_merge_traps(const char *repo_arg, const char *tree_arg, const cha
     for (int i = 0; i < tr_n; i++) {
         const char *rel = tr_path[i];
         char reason[256];
-        if (!mbr_match(tr_pat[i], branch)) {
+        if (!tr_active[i]) {
             sy_printf("MERGE_TRAP\tNA\t%s\treason=branch-older-than-the-trap-line\n", rel);
             na++;
             continue;

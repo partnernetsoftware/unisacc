@@ -25,7 +25,9 @@
  * result is staged into WORK/idx and tree_after_derive is printed), `gate derive-check`, `gate ratchets` (tools/ratchets.cx, fail=0), `gate tests` (tests/run.cx
  * --list, metadata_valid=1).  A gate prints MERGE_GATE TAB name TAB OK|FAIL|UNMEASURED TAB detail.
  * RULES (default tests/merge-rules.tsv), TAB separated, '#' lines ignored:
- *   id  branch-glob  path-pattern  when  action  evidence
+ *   id  branch-glob  path-pattern  when  action  evidence  [until=vA.B.C]
+ *   Always rules use an exact branch name or an inclusive upper version bound.
+ *   A matching always rule past its bound refuses before constructing the private index.
  *   branch-glob and path-pattern: exact, `*` alone, `PREFIX*` or `*SUFFIX`.  Evidence names the page that justifies the
  *   rule (archive/research-2026-11-25/2026-11-23/v096-merge-preview-2026-11-23.md for the first set).
  * Nothing is pushed and no branch moves: resolving into a real branch is a separate, ordered step.
@@ -98,10 +100,17 @@ static void load_rules(const char *file, const char *branch) {
             int k = 0;
             f[k++] = q;
             for (char *p = q; *p && k < 8; p++) if (*p == '\t') { *p = 0; f[k++] = p + 1; }
-            mv_need(k >= 6 && nrules < MAXRULE, "a rules row needs 6 TAB fields: id branch path when action evidence");
+            mv_need(k >= 6 && k <= 7 && nrules < MAXRULE, "a rules row needs 6 TAB fields and optional until=vA.B.C");
             mv_need(!strcmp(f[3], "conflict") || !strcmp(f[3], "always"), "rule when must be conflict or always");
             mv_need(!strcmp(f[4], "take-ours") || !strcmp(f[4], "take-theirs") || !strcmp(f[4], "union") || !strcmp(f[4], "regen") || !strcmp(f[4], "human"), "unknown rule action");
-            if (mbr_match(f[1], branch)) {
+            int scope = !strcmp(f[3], "always") ? mbr_trap_scope(f[1], k == 7 ? f[6] : 0, branch) : mbr_match(f[1], branch);
+            if (scope < 0) {
+                fprintf(stderr, "REFUSE\t%s\trule=%s\tbranch=%s\tlifetime=%s\n",
+                        scope == -1 ? "merge-rule-expired" : "merge-rule-lifetime-invalid",
+                        f[0], branch, k == 7 ? f[6] : "-");
+                exit(2);
+            }
+            if (scope) {
                 Rule *r = &rules[nrules++];
                 mv_need(!cx_fmt(r->id, sizeof r->id, "%s", f[0]) && !cx_fmt(r->branch, sizeof r->branch, "%s", f[1]) && !cx_fmt(r->pat, sizeof r->pat, "%s", f[2]) &&
                      !cx_fmt(r->when, sizeof r->when, "%s", f[3]) && !cx_fmt(r->action, sizeof r->action, "%s", f[4]) && !cx_fmt(r->evidence, sizeof r->evidence, "%s", f[5]), "rule field too long");
@@ -193,8 +202,8 @@ static int cmd_preview(int argc, char **argv) {
     const char *branch = opt(argc, argv, "--branch", 0), *base = opt(argc, argv, "--base", "main");
     const char *rfile = opt(argc, argv, "--rules", "tests/merge-rules.tsv");
     mv_need(branch != 0 && g_work != 0, "preview needs --branch REF and --work DIR (a private directory)");
-    mv_need(sy_mkdir_all(g_work, 0700) == 0, "cannot create --work");
     load_rules(rfile, branch);
+    mv_need(sy_mkdir_all(g_work, 0700) == 0, "cannot create --work");
     char idx[1100], wb[1100], wo[1100], wt[1100], wm[1100];
     mv_need(!cx_fmt(idx, sizeof idx, "%s/idx", g_work) && !cx_fmt(wb, sizeof wb, "%s/f.base", g_work) && !cx_fmt(wo, sizeof wo, "%s/f.ours", g_work) &&
          !cx_fmt(wt, sizeof wt, "%s/f.theirs", g_work) && !cx_fmt(wm, sizeof wm, "%s/f.merged", g_work), "work path too long");
