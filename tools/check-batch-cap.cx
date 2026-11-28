@@ -114,6 +114,11 @@ static int has_use_testplan(cap_tokens view) {
            cap_token_find(view, 0, n, local, 5) >= 0;
 }
 
+/* The 15 fields include max_procs. Match the batch-field allocation itself. */
+static const char *const batch_field_alloc[] = {
+    "bf", "=", "calloc", "(", "(", "size_t", ")", "TP_BATCH_CAP", "*", "15", ",", "sizeof", "*", "bf", ")", ";"
+};
+
 /* Verify consumer idx binds to TP_BATCH_CAP / TP_TOOL_SRC_CAP without 2048/4096 regressions. */
 static int check_consumer(int idx, cap_tokens c) {
     if (!c.tokens) return 0;
@@ -122,7 +127,8 @@ static int check_consumer(int idx, cap_tokens c) {
     case 0: /* tools/cxlib/testplan.cx */
         ok = has_token_seq(c, "TP_BATCH_CAP", "=", "4096") &&
              has_token_seq(c, "TP_TOOL_SRC_CAP", "=", "4096") &&
-             has_token_seq(c, "TP_BATCH_CAP", "*", "14") &&
+             cap_token_find(c, 0, ca_token_count(c.tokens), batch_field_alloc,
+                            sizeof batch_field_alloc / sizeof batch_field_alloc[0]) >= 0 &&
              has_token_seq(c, "bf", ",", "TP_BATCH_CAP") &&
              !has_token_seq(c, "bf", ",", "2048");
         break;
@@ -441,24 +447,32 @@ static void count_prepare_meta(const char *id, long idn, int planned, int foreig
     prepare_meta_seen++;
 }
 
+static int prepare_meta_wired(cap_tokens view, int *call_site) {
+    const char *propagate[] = {"if","(","pd_load_repo_batch_meta","(","root",",","chain_rev",")",")","return","2",";"};
+    const char *load[] = {"int","rc","=","tp_visit_prepare_meta","(","(","const","char","*",")","b",",","n",",","pd_add_batch_meta",")",";"};
+    const char *refuse[] = {"if","(","rc",")","return","pd_refuse","(","@prepare-batch-meta-limit",")",";"};
+    int start, end, meta_start, meta_end;
+    *call_site = ca_function(view.tokens, "pd_cmd_prepare", &start, &end)
+        ? cap_token_find(view, start, end, propagate, sizeof propagate / sizeof propagate[0]) : -1;
+    return *call_site >= 0 &&
+           ca_function(view.tokens, "pd_load_repo_batch_meta", &meta_start, &meta_end) &&
+           cap_token_find(view, meta_start, meta_end, load, 17) >= 0 &&
+           cap_token_find(view, meta_start, meta_end, refuse, 10) >= 0;
+}
+
 static void check_prepare_guard(void) {
     size_t n = 0, sn = 0;
     char *src = cx_read("tools/prerun-drive.cx", &sn);
     cap_tokens view = {ca_tokens(src), 0, 0, -1};
     char *batches = synth_batches(tp_batch_cap() + 1, &n);
-    const char *propagate[] = {"if","(","pd_load_repo_batch_meta","(","root",")",")","return","2",";"};
-    const char *load[] = {"int","rc","=","tp_visit_prepare_meta","(","(","const","char","*",")","b",",","n",",","pd_add_batch_meta",")",";"};
-    const char *refuse[] = {"if","(","rc",")","return","pd_refuse","(","@prepare-batch-meta-limit",")",";"};
-    int start, end, meta_start, meta_end;
-    int wired = ca_function(view.tokens, "pd_cmd_prepare", &start, &end) &&
-                cap_token_find(view, start, end, propagate, 10) >= 0 &&
-                ca_function(view.tokens, "pd_load_repo_batch_meta", &meta_start, &meta_end) &&
-                cap_token_find(view, meta_start, meta_end, load, 17) >= 0 &&
-                cap_token_find(view, meta_start, meta_end, refuse, 10) >= 0;
+    int call_site, mutant_site;
+    int wired = prepare_meta_wired(view, &call_site);
     prepare_meta_seen = 0;
     int rc = batches ? tp_visit_prepare_meta(batches, n, count_prepare_meta) : 0;
     bck(wired && batches && rc == -1 && prepare_meta_seen == tp_batch_cap(),
         "prerun-prepare-refuses-4097");
+    cap_tokens wrong_rev = {view.tokens, "chain_rev", "root", call_site + 6};
+    bck(wired && !prepare_meta_wired(wrong_rev, &mutant_site), "mutant-prerun-prepare-wrong-revision-killed");
     if (batches) mm_free(batches);
     ca_tokens_free(view.tokens);
     if (src) free(src);
@@ -599,6 +613,12 @@ int main(int argc, char **argv) {
         if (mok) mut_killed++;
         cx_fmt(tag, sizeof tag, "mutant-2048-killed.%s", cnames[i]);
         bck(mok, tag);
+        if (i == 0) {
+            int alloc = cap_token_find(original, 0, ca_token_count(original.tokens), batch_field_alloc,
+                                       sizeof batch_field_alloc / sizeof batch_field_alloc[0]);
+            cap_tokens too_narrow = {original.tokens, "15", "14", alloc + 9};
+            bck(alloc >= 0 && !check_consumer(i, too_narrow), "mutant-testplan-14-fields-killed");
+        }
         if (i == 7) {
             const char *pq[] = {"pd_pq_ids", "[", "TP_BATCH_CAP"};
             const char *bm[] = {"pd_bmeta", "[", "TP_BATCH_CAP"};

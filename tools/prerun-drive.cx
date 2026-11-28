@@ -15,6 +15,7 @@
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
 #pragma unisa use sys.proc
+#pragma unisa use sys.sig
 #pragma unisa use sys.env
 #pragma unisa use sys.time
 #pragma unisa use sys.sha
@@ -1615,7 +1616,7 @@ typedef struct {
     PdWindow window;
     const char *root, *cand, *mock;
     char env[PD_PW + 8];
-    int pid, fds[2], rc, attempt;
+    int pid, fds[2], rc, attempt, slot;
     long wall_ms;
 } PdLane;
 
@@ -1635,6 +1636,8 @@ static int pd_lane_child(void *opaque) {
 static volatile sig_atomic_t pd_lane_interrupted;
 
 static void pd_lane_interrupt(int signal_number) { pd_lane_interrupted = signal_number; }
+static char pd_lane_root[PD_PW];
+static int pd_lane_handlers;
 
 /* A test may use git discovery or a Unix socket relative to TMPDIR. Keep its
  * private working path short and independent of both the caller and --out. */
@@ -1652,6 +1655,47 @@ static int pd_lane_temp_root(char *out, size_t cap) {
     char prefix[24];
     if (cx_fmt(prefix, sizeof prefix, "p%08x-", (unsigned)sy_pid())) return -1;
     return sy_mkdtemp("/tmp", prefix, out, cap);
+}
+
+static int pd_lane_remove(const char *path) {
+    np_result cr = {0};
+    char why[128], *cv[] = {"chmod", "-R", "u+rwX", (char *)path, 0};
+    (void)np_run(cv, 0, 0, 30, &cr, why, sizeof why);
+    np_free(&cr);
+    int rc = sy_remove_all(path);
+    if (rc) fprintf(stderr, "PRERUN_LANE_CLEANUP\tpath=%s\tstatus=FAILED\trc=%d\n", path, rc);
+    return rc;
+}
+
+static int pd_lane_finish(void) {
+    if (!pd_lane_root[0]) return 0;
+    int rc = pd_lane_remove(pd_lane_root);
+    pd_lane_root[0] = 0;
+    return rc;
+}
+
+/* Keep qualify layouts and compiler cache headers. Archive job logs before
+ * removing the per-window runner directories, even for an unsuccessful wave. */
+static int pd_lane_remove_jobs(const char *tmp) {
+    sy_dir_t d;
+    int rc = sy_dir_open(&d, tmp);
+    if (rc) {
+        fprintf(stderr, "PRERUN_LANE_CLEANUP\tpath=%s\tstatus=FAILED\trc=%d\n", tmp, rc);
+        return rc;
+    }
+    int next;
+    while ((next = sy_dir_next(&d)) == 1) {
+        if (strncmp(d.name, "unisacc-affected-", 17)) continue;
+        char path[PD_PW];
+        if (cx_fmt(path, sizeof path, "%s/%s", tmp, d.name)) { rc = -ENAMETOOLONG; break; }
+        rc = sy_remove_all(path);
+        if (rc && rc != -ENOENT && (rc = pd_lane_remove(path))) break;
+        rc = 0;
+    }
+    sy_dir_close(&d);
+    if (!rc && next < 0) rc = next;
+    if (rc) fprintf(stderr, "PRERUN_LANE_CLEANUP\tpath=%s\tstatus=FAILED\trc=%d\n", tmp, rc);
+    return rc;
 }
 
 /* prerun-reds looks up the batch's original log and binds its RAW receipt.
@@ -1694,12 +1738,16 @@ static int pd_lane_diagnostics(const PdLane *lane, const char *out_dir) {
 
 static int pd_lane_attempts(PdLane *group, int count, const char *dir,
                             const char *root, const char *cand, const char *mock, int attempt) {
-    char temp_root[PD_PW] = {0};
-    pd_lane_interrupted = 0;
-    void (*term)(int) = signal(SIGTERM, pd_lane_interrupt);
-    void (*intr)(int) = signal(SIGINT, pd_lane_interrupt);
-    void (*hup)(int) = signal(SIGHUP, pd_lane_interrupt);
-    int active = 0, bad = pd_lane_temp_root(temp_root, sizeof temp_root) != 0;
+    if (!pd_lane_handlers) {
+        pd_lane_handlers = 1;
+        if (sy_sig_handle(SIGTERM, pd_lane_interrupt) || sy_sig_handle(SIGINT, pd_lane_interrupt) ||
+            sy_sig_handle(SIGHUP, pd_lane_interrupt)) return -1;
+    }
+    int active = 0, bad = 0;
+    if (!pd_lane_root[0]) {
+        bad = pd_lane_temp_root(pd_lane_root, sizeof pd_lane_root);
+        if (!bad) printf("PRERUN_LANE_TMP\tpid=%d\troot=%s\n", sy_pid(), pd_lane_root);
+    }
     for (int i = 0; i < count; i++) {
         PdLane *lane = &group[i];
         lane->pid = 0;
@@ -1707,7 +1755,8 @@ static int pd_lane_attempts(PdLane *group, int count, const char *dir,
         lane->env[0] = 0;
         if (bad || pd_lane_interrupted) continue;
         char tmp[PD_PW];
-        if (cx_fmt(tmp, sizeof tmp, "%s/%d", temp_root, i + 1) || sy_mkdir(tmp, 0700) ||
+        if (attempt == 1 || !lane->slot) lane->slot = i + 1;
+        if (cx_fmt(tmp, sizeof tmp, "%s/%d", pd_lane_root, lane->slot) || sy_mkdir_all(tmp, 0700) ||
             cx_fmt(lane->env, sizeof lane->env, "TMPDIR=%s", tmp)) { bad = 1; continue; }
         lane->root = root;
         lane->cand = cand;
@@ -1756,23 +1805,13 @@ static int pd_lane_attempts(PdLane *group, int count, const char *dir,
         sy_close(lane->fds[1]);
     }
     for (int i = 0; i < count; i++) {
-        if (group[i].env[0] && pd_lane_diagnostics(&group[i], dir)) {
+        if (!group[i].env[0]) continue;
+        if (pd_lane_diagnostics(&group[i], dir)) {
             fprintf(stderr, "PRERUN_LANE_DIAGNOSTICS\twindow=%s\tstatus=FAILED\n", group[i].window.wid);
             bad = 1;
         }
+        if (pd_lane_remove_jobs(group[i].env + strlen("TMPDIR="))) bad = 1;
     }
-    if (temp_root[0]) {   /* the lane layouts keep read-only directories and files: make them removable first */
-        np_result cr = {0}; char cwhy[128]; char *cv[] = {"chmod", "-R", "u+rwX", temp_root, 0};
-        (void)np_run(cv, 0, 0, 30, &cr, cwhy, sizeof cwhy); np_free(&cr);
-    }
-    int cleanup_rc = temp_root[0] ? sy_remove_all(temp_root) : 0;
-    if (cleanup_rc) {
-        fprintf(stderr, "PRERUN_LANE_CLEANUP\tpath=%s\tstatus=FAILED\trc=%d\n", temp_root, cleanup_rc);
-        bad = 1;
-    }
-    signal(SIGHUP, hup);
-    signal(SIGTERM, term);
-    signal(SIGINT, intr);
     return bad || pd_lane_interrupted ? -1 : 0;
 }
 
@@ -2203,7 +2242,7 @@ static void pd_track_repeat_rc2(int win_rc, const char *outp, const char *wid,
 }
 
 
-static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
+static int pd_run_windows(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
     char wpath[PD_PW], real_root[PD_PW];
     unsigned char *wb = 0; int64_t wn = 0;
     pd_run_wall_ms = 0;
@@ -2321,6 +2360,7 @@ static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, i
     static PdLane group[PD_MAX_LANES];
     int queued = 0, next = 0;
     while (pos < wn || next < queued) {
+        if (pd_lane_interrupted) { mm_free(wb); return pd_refuse("window-lane-interrupted"); }
         PdWindow current;
         PdLane *prefetched = 0;
         if (next < queued) {
@@ -2468,6 +2508,7 @@ static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, i
         int attempt = 0;
         int win_final_rc = -1;
         for (;;) {
+            if (pd_lane_interrupted) { mm_free(wb); return pd_refuse("window-lane-interrupted"); }
             if (serial) {
                 int result = pd_recover_serial(eff_root, cand, out_dir, mock_runner, wid,
                                                win_ids, passed_flags, nwin, max_retries, resume);
@@ -2680,6 +2721,9 @@ static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, i
                ran, skipped, incomplete, out_dir);
         return 1;
     }
+    if (pd_lane_interrupted) return pd_refuse("window-lane-interrupted");
+    if (pd_lane_finish()) return pd_refuse("window-lane-cleanup");
+    if (pd_lane_interrupted) return pd_refuse("window-lane-interrupted");
     {
         char rdp[PD_PW], rdb[384];
         if (!cx_fmt(rdp, sizeof rdp, "%s/%s", out_dir, pd_rebase_run ? "run.rebase-pending" : "run.done")) {
@@ -2698,6 +2742,19 @@ static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, i
     else
         printf("PRERUN_RUN\tstatus=DONE\tran=%d\tskipped=%d\tout=%s\touter_overhead=UNMEASURED\n", ran, skipped, out_dir);
     return 0;
+}
+
+static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
+    pd_lane_interrupted = 0;
+    int rc = pd_run_windows(root, cand, out_dir, resume, max_jobs, load_cap, max_retries, lanes, mock_runner, min_free_bytes);
+    if (pd_lane_finish() && !rc) rc = 2;
+    if (pd_lane_handlers) {
+        (void)sy_sig_default(SIGHUP);
+        (void)sy_sig_default(SIGTERM);
+        (void)sy_sig_default(SIGINT);
+        pd_lane_handlers = 0;
+    }
+    return rc;
 }
 
 static int pd_cmp_str(const char *a, const char *b) {

@@ -154,15 +154,16 @@ static int cpd_rebase(const char *work, const char *cwd) {
 int main(int argc, char **argv) {
     long t0 = sy_now_ms();
     char cwd[CPD_PW], base_td[CPD_PW], work[CPD_PW], cmd[8192], out[CPD_OUT];
-    int infra_only = 0, main_only = 0, rebase_only = 0;
+    int infra_only = 0, main_only = 0, rebase_only = 0, lane_only = 0;
     const char *tool_arg = 0;
     for (int ai = 1; ai < argc; ai++) {
         if (!strcmp(argv[ai], "--infra")) infra_only = 1;
         else if (!strcmp(argv[ai], "--main")) main_only = 1;
         else if (!strcmp(argv[ai], "--rebase")) rebase_only = 1;
+        else if (!strcmp(argv[ai], "--lane-only")) lane_only = 1;
         else if (!strcmp(argv[ai], "--tool") && ai + 1 < argc) tool_arg = argv[++ai];
         else if (!strcmp(argv[ai], "--")) continue;
-        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase] [--tool BIN]\n"); return 2; }
+        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only] [--tool BIN]\n"); return 2; }
     }
     if (infra_only && main_only) { fprintf(stderr, "check-prerun-drive: --infra and --main are mutually exclusive\n"); return 2; }
     if (!getcwd(cwd, sizeof cwd)) return 2;
@@ -192,7 +193,7 @@ int main(int argc, char **argv) {
         }
         if (cx_fmt(cpd_pd_pat, sizeof cpd_pd_pat, "sh '%s/unisacc.com' '%s' --", cwd, pd_src)) return 2;
     }
-    if (!infra_only) {
+    if (!infra_only && !lane_only) {
         if (cpd_rebase(work,cwd)) return 2;
         if (rebase_only) {
             char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv, out, sizeof out);
@@ -203,18 +204,27 @@ int main(int argc, char **argv) {
     {
         char repo[CPD_PW], plan[CPD_PW], windows[CPD_PW], inherited[CPD_PW], runner[CPD_PW];
         const char *table = "# prerun-drive windows\n# window-lanes=2\nwindow\tjobs\tphase\tcount\tids\n"
-            "W0000\t1\tlong\t1\talpha\nW0001\t1\tlong\t1\tbeta\n";
+            "W0000\t1\tlong\t1\talpha\nW0001\t1\tlong\t1\tbeta\n"
+            "W0002\t1\tlong\t1\tgamma\nW0003\t1\tlong\t1\tdelta\n";
         const char *script =
             "dir=${5%/*}; witness=\"$dir/started.W0001\"\n"
             "[ -n \"$TMPDIR\" ] && cd \"$TMPDIR\" || exit 2\n"
             "pwd -P > \"$dir/tmp.$2.$6\" && : > \"probe.$2\" || exit 2\n"
+            "if [ -f \"$dir/interrupt\" ]; then : > \"$dir/ready.$2\"; exec sleep 20; fi\n"
+            "if [ -d unisacc-qualify-fixture ]; then material=reused; else\n"
+            "  mkdir unisacc-qualify-fixture && : > ua-cxif-fixture.h || exit 2; material=prepared\n"
+            "fi\n"
+            "if [ \"$material\" = reused ]; then [ -f ua-cxif-fixture.h ] || exit 2; fi\n"
+            "printf 'QUALIFY_LAYOUT_MATERIAL\\t%s\\n' \"$material\" > \"$dir/material.$2.$6\"\n"
+            "test ! -e unisacc-affected-fixture && mkdir unisacc-affected-fixture || exit 2\n"
+            "printf '%s/%s\\n' \"$2\" \"$6\" > \"unisacc-affected-fixture/$4.log\"\n"
             "git rev-parse --git-dir >/dev/null 2>&1; git_rc=$?\n"
             "printf '%s\\n' \"$git_rc\" > \"$dir/git.$2.$6\" || exit 2\n"
             "if [ \"$2\" = W0001 ]; then : > \"$witness\"; else\n"
             "  for i in 1 2 3 4 5 6 7 8 9 10; do [ -f \"$witness\" ] && break; sleep 0.1; done\n"
             "  [ -f \"$witness\" ] || exit 2\n"
             "fi\n"
-            "if [ \"$2/$6\" = W0001/1 ]; then\n"
+            "if [ \"$2/$6\" = W0001/1 ] || [ \"$2/$6\" = W0003/1 ]; then\n"
             "  printf '%s\\ttool-selfcheck\\tFAIL\\t1\\taaa\\t50\\t1.0\\t0\\t-\\n' \"$4\" > \"$5\"; exit 1\n"
             "fi\n"
             "printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' > \"$5\"\n"
@@ -239,7 +249,7 @@ int main(int argc, char **argv) {
                        inherited, cpd_pd_bin, repo, plan, runner)) return 2;
             int rc = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
             ck(rc == 0 && ckk_has(out, CPD_OUT, "PRERUN_LANES\tfirst=W0000\twindows=2") &&
-               ckk_has(out, CPD_OUT, "PRERUN_RUN\tstatus=DONE\tran=2\t"),
+               ckk_has(out, CPD_OUT, "PRERUN_RUN\tstatus=DONE\tran=4\t"),
                "singleton-window-lanes-start-before-the-first-receipt");
             const char *attempts[]={"W0000.1","W0001.1","W0001.2"};
             char *paths[3]={0}; int outside=1, removed=1;
@@ -268,7 +278,34 @@ int main(int argc, char **argv) {
                    "lengthening the output directory keeps both lane TMPDIR lengths constant");
             }
             free(paths[0]); free(paths[1]); free(paths[2]);
+            if (cx_fmt(cmd, sizeof cmd,
+                       "cat '%s'/material.W0002.1 '%s'/material.W0003.1 '%s'/.lane-tmp-diagnostics/unisacc-affected-*/beta.log "
+                       "'%s'/.lane-tmp-diagnostics/unisacc-affected-*/delta.log", plan, plan, plan, plan)) return 2;
+            rc = ckk_sh("lane-reuse-logs", cmd, out, sizeof out);
+            ck(rc == 0 && !strcmp(out, "QUALIFY_LAYOUT_MATERIAL\treused\nQUALIFY_LAYOUT_MATERIAL\treused\nW0001/1\nW0003/1\n"),
+               "second wave reuses both layouts and preserves both diagnostic archives");
         }
+        if (cx_fmt(plan,sizeof plan,"%s/interrupt-plan",repo) || sy_mkdir(plan,0700) || sr_pin_no_purge(plan) ||
+            cx_fmt(windows,sizeof windows,"%s/windows.tsv",plan) || cx_write(windows,table,strlen(table)) ||
+            cx_fmt(cmd,sizeof cmd,
+                "P='%s'; : > \"$P/interrupt\"; TMPDIR='%s' '%s' run --root '%s' --out \"$P\" --mock-runner '%s' > \"$P/output\" 2>&1 & p=$!; "
+                "i=0; until [ -f \"$P/ready.W0000\" ] && [ -f \"$P/ready.W0001\" ]; do "
+                "i=$((i+1)); if [ \"$i\" -ge 40 ]; then kill -TERM \"$p\" 2>/dev/null; wait \"$p\"; exit 3; fi; sleep 0.05; done; "
+                "owner=$(grep '^PRERUN_LANE_TMP' \"$P/output\" | cut -f2); owner=${owner#pid=}; "
+                "case \"$owner\" in ''|*[!0-9]*) exit 4;; esac; "
+                "kill -TERM \"$owner\" && { wait \"$p\"; status=$?; }; "
+                "test \"$status\" = 2 && test ! -e \"$P/run.done\" && "
+                "d=$(cat \"$P/tmp.W0000.1\") && test ! -e \"${d%%/*}\" && echo CLEAN || "
+                "{ printf 'status=%%s lane=%%s\\n' \"$status\" \"$d\"; cat \"$P/output\"; exit 1; }", plan, inherited, cpd_pd_bin, repo, runner)) return 2;
+        int rc = ckk_sh("lane-interrupt", cmd, out, sizeof out);
+        ck(rc == 0 && ckk_has(out, CPD_OUT, "CLEAN\n"), "SIGTERM during a wave removes its layout root");
+        if (rc) fprintf(stderr, "lane interrupt fixture: rc=%d\n%.2200s", rc, out);
+    }
+    if (lane_only) {
+        char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv, out, sizeof out);
+        printf("CHECK_PRERUN_DRIVE\tok=%d\tfailed=%d\tms=%ld\n",
+               ck_assertions()-ck_failures(), ck_failures(), sy_now_ms()-t0);
+        return ck_failures() ? 1 : 0;
     }
     if (!main_only) {
         char ids[CPD_PW], pdir[CPD_PW], mock[CPD_PW], pd_path[CPD_PW], heavy[CPD_PW];
