@@ -1274,6 +1274,32 @@ static int parse2_commit(const char *repo, const char *ref, char sha[41]) {
     return ok;
 }
 
+/* A fresh start has no plan or receipts yet. Once evidence exists, both
+   directories must survive a purge for that evidence to remain usable. */
+static int fa_is_hex40(const char *s, long n);
+static const char *candidate_pin_error(const char *repo, const char *base, const char *rev) {
+    char sha[41], dir[4400], path[4500];
+    const char *files[] = {"plan.tsv", "owner.tsv", "chain-run.identity", 0};
+    if (!base || !rev || !*rev) return 0;
+    if (!fa_is_hex40(rev, (long)strlen(rev))) {
+        if (!parse2_commit(repo, rev, sha)) return "candidate-revision-unresolved";
+        rev = sha;
+    }
+    if (base[0] != '/' || cx_fmt(dir, sizeof dir, "%s/%s", base, rev))
+        return "candidate-evidence-path-invalid";
+    for (int i = 0; files[i]; i++) {
+        if (cx_fmt(path, sizeof path, "%s/%s", dir, files[i])) return "candidate-evidence-path-invalid";
+        int ex = sy_exists(path);
+        if (ex < 0) return "candidate-evidence-unreadable";
+        if (ex == 1) {
+            if (!sr_no_purge_pinned(base)) return "evidence-not-pinned scope=base";
+            if (!sr_no_purge_pinned(dir)) return "evidence-not-pinned scope=revision";
+            break;
+        }
+    }
+    return 0;
+}
+
 /* The last published slot in the tracked ledger names the comparison tag.
  * If a subsequent unpublished slot already has a git tag, refuse with version-seq-tag-drift. */
 static int parse2_release_tag(const char *repo, char tag[64]) {
@@ -4051,6 +4077,7 @@ int main(int argc, char **argv) {
            FAIL rather than row_judged's UNMEASURED: row() counts FAIL and SKIPPED but not UNMEASURED, and
            making it count would change every item's verdict -- that is the 6-affected item (S1 2026-11-24),
            not this one.  An unreadable disk must still leave READY=no. */
+        const char *pin_error = avail_gb >= 8 ? candidate_pin_error(repo, chain_base_arg, revarg) : 0;
         if (avail_gb < 0 && !located) {
             row_g(CR_G_16_DISK_FREE, "FAIL", "DISK_UNMEASURED the chain base could not be resolved (UNISACC_CHAIN_BASE is relative, or HOME is unusable): no disk of the right name could be measured, and measuring the checkout would answer about the wrong one; pass an absolute chain base or --disk-free-gb N", sy_now_ms() - t0);
         } else if (avail_gb < 0) {
@@ -4058,6 +4085,8 @@ int main(int argc, char **argv) {
         } else if (avail_gb < 8) {
             cx_fmt(ev, sizeof ev, "DISK_BLOCKED avail_gb=%ld (<8G); free disk space before starting chain; disk=%s", avail_gb, dpath);
             row_judged_g(CR_G_16_DISK_FREE, 0, ev, sy_now_ms() - t0);
+        } else if (pin_error) {
+            row_g(CR_G_16_DISK_FREE, "FAIL", pin_error, sy_now_ms() - t0);
         } else if (avail_gb < 20) {
             cx_fmt(ev, sizeof ev, "DISK_LOW avail_gb=%ld (<20G warning, >=8G allowed); disk=%s", avail_gb, dpath);
             row_judged_g(CR_G_16_DISK_FREE, 1, ev, sy_now_ms() - t0);

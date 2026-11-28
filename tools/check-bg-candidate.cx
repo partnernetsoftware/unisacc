@@ -176,7 +176,8 @@ static int candidate(const char *b, const char *name, const char *owner_rev, con
                      int phases, int blocker, const char *chain) {
     char dir[P], t[1024];
     if (join(dir, b, name) || (sy_mkdir(b, 0755) && sy_exists(b) != 1) || sy_mkdir(dir, 0755)) return -1;
-    if (put(dir, "plan.tsv", PLAN) || chain_files(dir, ident_rev, phases, blocker)) return -1;
+    if (put(b, ".no-purge", "fixture\n") || put(dir, ".no-purge", "fixture\n") ||
+        put(dir, "plan.tsv", PLAN) || chain_files(dir, ident_rev, phases, blocker)) return -1;
     if (owner_rev) {
         if (cx_fmt(t, sizeof t, "OWNER\t%ld\t%s\tguard=%d\tpid=%d\tpgid=%d\tdeadline_s=9000\tchain=%s\n", epoch, owner_rev, DEAD - 1, pid, pid, chain) ||
             put(dir, "owner.tsv", t)) return -1;
@@ -375,7 +376,9 @@ int main(int argc, char **argv) {
         join(bh, work, "bh") || join(b2, work, "b2") || join(b3, work, "b3") || join(b4, work, "b4") || join(trash, work, "trash") ||
         join(none, work, "no-such-trash") || join(bd, work, "bd") || join(bd2, work, "bd2") || join(bd3, work, "bd3") ||
         join(bd4, work, "bd4")) return 2;
-    if (join(src, root, "tools/bg-candidate.cx") || tq_native(root, src, bin, why, sizeof why)) {
+    const char *test_src = sy_env("CHECK_BG_CANDIDATE_SRC");
+    if ((test_src && test_src[0] ? cx_fmt(src, sizeof src, "%s", test_src) :
+         join(src, root, "tools/bg-candidate.cx")) || tq_native(root, src, bin, why, sizeof why)) {
         sy_printf("FAIL\tbgc.build-native\t%s\n", why);
         return 1;
     }
@@ -445,6 +448,11 @@ int main(int argc, char **argv) {
     ck(rc == 0 && lines("BG_CANDIDATE\tSTARTED", "rev=" REV_A, 0, 0) == 1, "start-accepted-when-disk-preflight-passes");
     if (join(dir, bd, REV_A)) return 2;
     ck(await(dir, "exit.tsv", 100) && rows(dir, "exit.tsv", "EXIT\t", 0, 0) == 1, "disk-preflight-chain-finishes");
+    if (join(t, dir, ".no-purge") || sy_unlink(t)) return 2;
+    rc = start_disk(bd, REV_A, "40");
+    ck(rc == 1 && lines("BG_CANDIDATE\tREFUSE-ITEM\t16-disk-free", "FAIL", "evidence-not-pinned scope=revision", 0) == 1 &&
+       !present(dir, ".no-purge"), "start-preflight-refuses-unpinned-existing-evidence");
+    if (put(dir, ".no-purge", "fixture\n")) return 2;
     /* End-to-end from bg-candidate's own --base: no injected figure, so the only thing that can refuse is
        chain-ready measuring the small disk this start names.  Deleting the `--chain-base` pass-through makes
        chain-ready measure cr_base() (the home disk) and this starts instead of refusing. */
@@ -485,6 +493,7 @@ int main(int argc, char **argv) {
     if (last) { (void)value(last, (long)lastn, "pid=", s_pid, sizeof s_pid); (void)value(last, (long)lastn, "pgid=", s_pgid, sizeof s_pgid); }
     pid = number(s_pid);
     if (join(dir, b1, REV_A)) return 2;
+    ck(sr_no_purge_pinned(b1) && sr_no_purge_pinned(dir), "start-pins-base-and-revision");
     ck(pid > 1 && rows(dir, "owner.tsv", "OWNER\t", REV_A "\t", "chain=override") == 1 && !cx_fmt(t, sizeof t, "pid=%s\tpgid=%s\t", s_pid, s_pgid) &&
        rows(dir, "owner.tsv", t, 0, 0) == 1, "start-owner-row-recorded");
     ck(await(dir, "fake.tsv", 50) && !cx_fmt(t, sizeof t, "pid=%s\tpgid=%s", s_pid, s_pgid) && rows(dir, "fake.tsv", "FAKE\t", t, 0) == 1 &&
@@ -638,6 +647,13 @@ int main(int argc, char **argv) {
        lines("NEED\tinput\tp3\t", "bytes=3", 0, 0) == 1 && lines("NEED\tinput\tlnx/x86_64\t", "bytes=5", 0, 0) == 1, "promote-check-accepts-and-prints-needs");
     for (i = 0, rc = 0; leaves[i]; i++) rc |= sha_file(dir, leaves[i], after) || !tx_eqz(after, before[i]);
     ck(!rc && !present(dir, "promoted") && rows(dir, "owner.tsv", "OWNER\t", 0, 0) == 1 && rows(dir, "exit.tsv", "EXIT\t", 0, 0) == 1, "promote-check-writes-nothing");
+    if (join(t, b2, ".no-purge") || sy_unlink(t)) return 2;
+    ck(refused(b2, REV_A, "evidence-not-pinned") && !present(b2, ".no-purge"),
+       "promote-refuses-missing-base-pin-without-repair");
+    if (put(b2, ".no-purge", "fixture\n") || join(t, dir, ".no-purge") || sy_unlink(t)) return 2;
+    ck(refused(b2, REV_A, "evidence-not-pinned") && !present(dir, ".no-purge"),
+       "promote-refuses-missing-revision-pin-without-repair");
+    if (put(dir, ".no-purge", "fixture\n")) return 2;
     rc = put(fxroot, "build/chain-phase-fallthrough.tsv", "# fixture fallthrough\nphase\tpassed\ncompare\tctx\npack\tsnap\n");
     ck(!rc && refused(b2, REV_A, "plan-mismatch"), "promote-refuses-changed-fallthrough");
     rc = put(fxroot, "build/chain-phase-fallthrough.tsv", FALLTHROUGH);
