@@ -1,0 +1,171 @@
+/* Pure zero-syscall tape guest for route.o (cx/driver/route.cx): cxt_text, cxt_object, cxt_decide.
+ * Zero unisa-use imports. ABI tag in DATA: "ROUTEA2B1".
+ * Request block [ptr,len], len >= 512, LE:
+ *   0 op (1 text, 2 object, 3 decide)   1 has_target   2 has_out   3 has_native
+ *   4 mode   8 a (text nsources / object sawc / decide exec_restart)
+ *   12 b (text warnings / object sawS / decide deponly)
+ *   16 c (text level / object funit / decide linking)   20 d (text routecap / object src_object / decide nsources)
+ *   24 tlen   28 olen   32..47 out0..out3   48 flags (decide: bit0 runit,1 emitbin,2 src_tape,
+ *   3 src_tapebin,4 single,5 linked present,6 only present,7 out-name present for object)
+ *   52 out_why_len   56 out_route_len   60 out_src
+ *   64..127 why   128..191 target   192..255 out name / native   256..319 linked   320..383 only
+ *   384..639 route window (text; routecap <= 256)
+ * Refusals leave the caller's result fields and route window untouched, replacing only why.
+ * Target/name pointers: has_* 0 means the real NULL pointer; 1 with length 0 means an empty string.
+ * Text target is bounded by TEXT_ZCAP bytes (NUL included); the native functions have no such bound. */
+#define TEXT_ZCAP 48
+static long rg_len(const char *s) { long n = 0; while (s && s[n]) n++; return n; }
+static int rg_on(int v) { return v != 0; }
+static int rg_sum(long a, long b, long *out) {
+    unsigned long long s, lim;
+    if (a < 0 || b < 0) return 0;
+    lim = 1; lim = lim << (sizeof(long) * 8 - 1);
+    s = (unsigned long long)a + (unsigned long long)b;
+    if (s >= lim) return 0;
+    *out = (long)s; return 1;
+}
+static long rg_ilen(int v) {
+    unsigned int u; long n = 1;
+    if (v < 0) u = (unsigned int)(-(v + 1)) + 1u; else u = (unsigned int)v;
+    while (u > 9u) { u = u / 10u; n = n + 1; }
+    if (v < 0) n = n + 1;
+    return n;
+}
+static void rg_app(char *dst, long *at, const char *s) { long i = 0; while (s[i]) { dst[*at] = s[i]; *at = *at + 1; i++; } }
+static void rg_app_i(char *dst, long *at, int v) {
+    char dig[16]; unsigned int u; int n = 0;
+    if (v < 0) u = (unsigned int)(-(v + 1)) + 1u; else u = (unsigned int)v;
+    do { dig[n] = (char)(48 + (int)(u % 10u)); n++; u = u / 10u; } while (u);
+    if (v < 0) { dst[*at] = '-'; *at = *at + 1; }
+    while (n > 0) { n--; dst[*at] = dig[n]; *at = *at + 1; }
+}
+static const char *rg_kind(int mode) { if (mode == 5) return "object"; if (mode == 3) return "run"; if (mode == 2) return "tape"; return "image"; }
+static int rg_route_len(const char *tgt, int mode, int nsources, int warn, int level, long *out) {
+    long n, d;
+    if (mode == 4) { *out = 6; return 1; }
+    n = rg_len(tgt);
+    if (mode == 1) return rg_sum(n, 3, out);
+    if (!rg_sum(n, 1, &n)) return 0;
+    if (warn && !rg_sum(n, 5, &n)) return 0;
+    if (nsources > 1 && !rg_sum(n, 6, &n)) return 0;
+    d = rg_len(rg_kind(mode));
+    if (!rg_sum(n, d, &n)) return 0;
+    if (!rg_sum(n, 2, &n)) return 0;
+    d = rg_ilen(level);
+    return rg_sum(n, d, out);
+}
+static void rg_route_write(char *dst, const char *tgt, int mode, int nsources, int warn, int level) {
+    long at = 0;
+    if (mode == 4) { rg_app(dst, &at, "tokens"); dst[at] = 0; return; }
+    rg_app(dst, &at, tgt);
+    if (mode == 1) { rg_app(dst, &at, "/pp"); dst[at] = 0; return; }
+    rg_app(dst, &at, "/");
+    if (warn) rg_app(dst, &at, "warn/");
+    if (nsources > 1) rg_app(dst, &at, "multi/");
+    rg_app(dst, &at, rg_kind(mode));
+    rg_app(dst, &at, "/O");
+    rg_app_i(dst, &at, level);
+    dst[at] = 0;
+}
+static int rg_linux(const char *s) { if (!s || !s[0] || !s[1] || !s[2] || !s[3]) return 0; return s[0] == 'l' && s[1] == 'n' && s[2] == 'x' && s[3] == '/'; }
+static int rg_asmout(const char *s) { long n; if (!s) return 0; n = rg_len(s); if (n <= 2) return 0; return s[n - 2] == '.' && s[n - 1] == 's'; }
+static int rg_eq(const char *a, const char *b) { long i = 0; while (a[i] && a[i] == b[i]) i++; return a[i] == b[i]; }
+static void rg_why(char *why, const char *m) { long i = 0; if (m) while (m[i]) { why[i] = m[i]; i++; } why[i] = 0; }
+static void rg_why_pre(char *why, const char *pre, const char *mid, const char *suf) {
+    long at = 0;
+    rg_app(why, &at, pre); rg_app(why, &at, mid); rg_app(why, &at, suf); why[at] = 0;
+}
+static unsigned rg_rd32(const unsigned char *p) { return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24); }
+static void rg_wr32(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
+static void rg_wr_str(unsigned char *d, long off, const char *s, long *len) { long k = 0; while (s && s[k]) { d[off + k] = (unsigned char)s[k]; k++; } d[off + k] = 0; *len = k; }
+int main(int argc, char **argv) {
+    const char *abi = "ROUTEA2B1";
+    const unsigned long long *ba; unsigned char *d; long len, tlen, olen; int op, has_target, has_out, has_native;
+    int mode, a, b, c, e; unsigned flags = 0;
+    if (abi[0] != 'R' || argc < 2) return 127;
+    ba = (const unsigned long long *)argv[1]; d = (unsigned char *)ba[0]; len = (long)ba[1];
+    if (!d || len < 640) return 127;
+    op = d[0]; has_target = d[1]; has_out = d[2]; has_native = d[3];
+    mode = (int)rg_rd32(d + 4); a = (int)rg_rd32(d + 8); b = (int)rg_rd32(d + 12);
+    c = (int)rg_rd32(d + 16); e = (int)rg_rd32(d + 20);
+    tlen = (long)rg_rd32(d + 24); olen = (long)rg_rd32(d + 28); flags = rg_rd32(d + 48);
+    if (op == 1) {
+        char *target, *why = (char *)(d + 64), *route = (char *)(d + 384);
+        long rlen = 0; int warn, routecap = e;
+        if (tlen < 0 || tlen >= TEXT_ZCAP) return 127;
+        if (128 + tlen >= 192) return 127;
+        target = has_target ? (char *)(d + 128) : 0;
+        if (target && d[128 + tlen]) return 127;
+        if (routecap <= 0 || routecap > 256) return 127;
+        if (!target || a < 0) { rg_why(why, "bad argument"); rg_wr32(d + 48, 5); rg_wr32(d + 52, (unsigned)rg_len(why)); rg_wr32(d + 56, 0); return 5; }
+        warn = rg_on(b) && mode != 1 && mode != 4;
+        if (!rg_route_len(target, mode, a, warn, c, &rlen) || rlen >= routecap) {
+            rg_why(why, "target name too long"); rg_wr32(d + 48, 1); rg_wr32(d + 52, (unsigned)rg_len(why)); rg_wr32(d + 56, 0); return 1;
+        }
+        rg_route_write(route, target, mode, a, warn, c);
+        why[0] = 0; rg_wr32(d + 48, 0); rg_wr32(d + 52, 0); rg_wr32(d + 56, (unsigned)rg_len(route));
+        return 0;
+    }
+    if (op == 2) {
+        char *target = has_target ? (char *)(d + 128) : 0;
+        char *out = (flags & 128u) ? (has_out ? (char *)(d + 192) : 0) : 0;   /* bit7: out name present */
+        char *why = (char *)(d + 64); int asmf, obj;
+        if (target && d[128 + tlen]) return 127;   /* caller must pass a NUL-terminated span */
+        asmf = rg_on(b) && target && !rg_on(e) && rg_asmout(out);   /* e = src_object */
+        if (asmf && !rg_linux(target)) {
+            rg_why_pre(why, "unisacc: error: assembly text (-S -b ... -o FILE.s) is written for Linux targets in this version (Mach-O and COFF text: 0.0.19); the target was ", target, "\n");
+            return 4;
+        }
+        obj = (rg_on(a) && target && !rg_on(e)) || asmf;
+        if (obj && !rg_linux(target) && !rg_on(c)) {
+            rg_why(why, "object output (-c -b) for this target is not on the product route yet (Linux targets are); the reference compiler writes Mach-O and COFF objects");
+            return 1;
+        }
+        if (rg_on(c) && !obj) { rg_why(why, "-funit needs -c -b os/arch (a unit object)"); return 1; }
+        rg_wr32(d + 32, (unsigned)(obj ? 5 : mode));
+        rg_wr32(d + 36, (unsigned)(obj && !out));
+        rg_wr32(d + 40, (unsigned)(obj ? 1 : 0));
+        rg_wr32(d + 44, (unsigned)(asmf ? 1 : 0));
+        why[0] = 0; rg_wr32(d + 52, 0);
+        return 0;
+    }
+    if (op == 3) {
+        char *tgt = (flags & 128u) ? (char *)(d + 128) : 0;         /* bit7 target present */
+        char *native = has_native ? (char *)(d + 192) : 0;
+        char *linked = (flags & 32u) ? (char *)(d + 256) : 0;       /* bit5 */
+        char *only = (flags & 64u) ? (char *)(d + 320) : 0;         /* bit6 */
+        char *why = (char *)(d + 64); int mode2, runit2, clear2, src = 0, chosen_len = 0;
+        if (tgt && d[128 + tlen]) return 127;
+        if (!native || e < 0) { rg_why(why, "bad argument"); return 5; }
+        if ((flags & 16u) && !linked) { rg_why(why, "bad argument"); return 5; }
+        if ((flags & 64u) && !only) { rg_why(why, "bad argument"); return 5; }
+        if (rg_on(c) && rg_on(flags & 1u) && !rg_eq(linked, native)) {
+            rg_why_pre(why, "unisacc: error: these objects were compiled for another target; running needs this machine's: ", linked, "\n");
+            return 4;
+        }
+        if (rg_on(c) && tgt && !rg_eq(tgt, linked)) {
+            rg_why_pre(why, "unisacc: error: -b differs from the target these objects were compiled for: ", linked, "\n");
+            return 4;
+        }
+        if (rg_on(c) && !tgt && !rg_on(flags & 1u)) { tgt = linked; src = 4; }
+        if (rg_on(flags & 2u) && (e != 1 || mode == 1 || mode == 4)) { rg_why(why, "tape needs one source and a tape/image/run output"); return 1; }
+        if (rg_on(flags & 4u) && (mode != 2 || rg_on(flags & 1u))) { rg_why(why, "--tapebin needs -S or -c"); return 1; }
+        if (e > 1 && (mode == 1 || mode == 4)) { rg_why(why, "multiple preprocessing outputs not migrated"); return 1; }
+        mode2 = mode; runit2 = rg_on(flags & 1u);
+        if (rg_on(flags & 16u)) {
+            if (tgt && !rg_eq(tgt, only)) { rg_why(why, "target is outside this single-target compiler"); return 1; }
+            tgt = only; if (runit2) mode2 = 3;
+        } else {
+            if (!tgt) { tgt = mode2 ? "lnx/x86_64" : native; }
+            if (runit2) { tgt = native; mode2 = 3; }
+        }
+        clear2 = 0;
+        if (a && runit2) { runit2 = 0; mode2 = 0; if (!rg_on(b)) clear2 = 1; }
+        rg_wr32(d + 32, (unsigned)src); rg_wr32(d + 36, (unsigned)mode2);
+        rg_wr32(d + 40, (unsigned)runit2); rg_wr32(d + 44, (unsigned)clear2);
+        { long cl = 0; while (tgt[cl]) { d[384 + cl] = (unsigned char)tgt[cl]; cl++; } d[384 + cl] = 0; rg_wr32(d + 56, (unsigned)cl); }
+        why[0] = 0; rg_wr32(d + 52, 0);
+        return 0;
+    }
+    return 126;
+}
