@@ -37,7 +37,7 @@ static void *g_asm_run, *g_asm_bind, *g_asm_disp;
 static char g_tmp[512], g_so[600];
 static const char *g_guest = "exec/tape/guests/driveutil_guest.cx";
 static unsigned long long g_budget = 2000000ULL;
-static char g_files[4][700];
+static char g_files[8][700];
 
 static void ck(int ok, const char *name) {
     if (ok) { g_pass++; sy_printf("PASS\tdriveutil-s2.%s\n", name); }
@@ -63,9 +63,9 @@ static int run_tool(char **av, int secs) {
 static int build_slice(const char *guest, const char *tag, char *sl_out, long cap, long *len_out) {
     char asm_p[700]; char *a1[8], *a2[8];
     if (cx_fmt(asm_p, sizeof asm_p, "%s/%s.s", g_tmp, tag) || cx_fmt(sl_out, cap, "%s/%s.tapeslice", g_tmp, tag)) return -1;
-    a1[0]="sh"; a1[1]="./unisacc.com"; a1[2]="-O2"; a1[3]="-S"; a1[4]=(char *)guest; a1[5]="-o"; a1[6]=asm_p; a1[7]=0;
+    a1[0]="sh"; a1[1]="./unisacc.com"; a1[2]="-O2"; a1[3]="-S"; a1[4]=(char *)guest; a1[5]="-o"; a1[6]=asm_p; a1[7]=0; /* lint:allow R1-product compiles the guest to tape asm */
     if (run_tool(a1, 40) != 0) { sy_eprintf("driveutil-s2: guest compile failed\n"); return -1; }
-    a2[0]="sh"; a2[1]="./unisacc.com"; a2[2]="tools/tapepack.cx"; a2[3]="--"; a2[4]=asm_p; a2[5]="-o"; a2[6]=sl_out; a2[7]=0;
+    a2[0]="sh"; a2[1]="./unisacc.com"; a2[2]="tools/tapepack.cx"; a2[3]="--"; a2[4]=asm_p; a2[5]="-o"; a2[6]=sl_out; a2[7]=0; /* lint:allow R1-product packs the tapeslice */
     if (run_tool(a2, 40) != 0 || sy_exists(sl_out) != 1) return -1;
     { size_t n = 0; char *b = cx_read(sl_out, &n);
       if (!b || n < 216 || !has_bytes((const unsigned char *)b, (long)n, "DRIVEUTILABI1", 12)) { if (b) mm_free(b); return -1; }
@@ -126,6 +126,7 @@ static int run_one(int asm_mode, const unsigned char *slice, long sl, const unsi
 static int file_hint(const char *path) {
     size_t n = 0; char *b = cx_read(path, &n); long i, st = 0; int rc = 0;
     if (!b || n <= 0) { if (b) mm_free(b); return 0; }
+    if (n > 512) n = 512; /* the host reads only the first 512 bytes (native dv_cx: sy_read_once(fd, b, 512)) */
     if (n >= 3 && (b[0] & 255) == 239 && (b[1] & 255) == 187 && (b[2] & 255) == 191) st = 3;
     if (st + 5 < (long)n && b[st] == '#' && b[st+1] == '!') {
         for (i = st + 2; i + 3 < (long)n && b[i] != '\n'; i++)
@@ -141,12 +142,32 @@ static int prepare_files(void) {
         if (cx_fmt(g_files[i], sizeof g_files[i], "%s/%s", g_tmp, names[i])) return -1;
         if (sy_write_file(g_files[i], (const unsigned char *)bodies[i], (long)slen(bodies[i]), 0600) != 0) return -1;
     }
+    /* files longer than 512 bytes: '-run' fully inside the first 512 bytes ('-' at 508, native 1),
+     * '-run' crossing the 512 boundary ('-' at 510, native sees "-r" only: 0), and '-run' early in a 900-byte file */
+    {
+        static const char *lnames[3] = {"long_edge508", "long_cross510", "long_early"};
+        static const int dash[3] = {508, 510, 20};
+        static const int total[3] = {700, 700, 900};
+        static unsigned char lb[1024];
+        for (int j = 0; j < 3; j++) {
+            for (int k = 0; k < total[j]; k++) lb[k] = (unsigned char)'z';
+            lb[0] = '#'; lb[1] = '!';
+            for (int k = 2; k < dash[j]; k++) lb[k] = (unsigned char)'a';
+            lb[dash[j]] = '-'; lb[dash[j] + 1] = 'r'; lb[dash[j] + 2] = 'u'; lb[dash[j] + 3] = 'n';
+            lb[dash[j] + 4] = '\n';
+            if (cx_fmt(g_files[4 + j], sizeof g_files[4 + j], "%s/%s", g_tmp, lnames[j])) return -1;
+            if (sy_write_file(g_files[4 + j], lb, (long)total[j], 0600) != 0) return -1;
+        }
+    }
     return 0;
 }
-typedef struct { int kind; const char *path; int hint; } Fix;
+/* kind 0: literal path and hint; kind 1..7: file under g_tmp, hint derived like the host (first 512 bytes),
+ * or forced to a non-0/1 byte value when force != 0 (the guest contract is hint != 0 -> 1). */
+typedef struct { int kind; const char *path; int hint; int force; } Fix;
 static Fix fixes[] = {
     {0,"a.cx",0},{0,"a.CX",0},{0,"a.c",1},{0,"a.h",1},{0,"a.s",1},{0,"a.S",1},{0,"a.o",1},{0,"a.a",1},{0,"a.obj",0},
-    {1,"",0},{2,"",0},{3,"",0},{4,"",0},{0,"",0},{0,"dir/x.cx",0},{0,"/usr/lib/a.cx",0}
+    {1,"",0},{2,"",0},{3,"",0},{4,"",0},{0,"",0},{0,"dir/x.cx",0},{0,"/usr/lib/a.cx",0},
+    {5,"",0},{6,"",0},{7,"",0},{2,"",0,2},{2,"",0,255},{5,"",0,7}
 };
 #define fixture_count() ((int)(sizeof fixes / sizeof fixes[0]))
 static int run_fixtures(const unsigned char *slice, long sl, const char *label) {
@@ -159,7 +180,7 @@ static int run_fixtures(const unsigned char *slice, long sl, const char *label) 
         const char *path = fixes[i].path;
         int rcp, rca;
         hint = fixes[i].hint;
-        if (fixes[i].kind >= 1) { path = g_files[fixes[i].kind - 1]; hint = file_hint(path); }
+        if (fixes[i].kind >= 1) { path = g_files[fixes[i].kind - 1]; hint = file_hint(path); if (fixes[i].force && hint) hint = fixes[i].force; }
         rn = slen(path);
         req[0] = (unsigned char)hint;
         for (long k = 0; k < rn; k++) req[1+k] = (unsigned char)path[k];
@@ -257,6 +278,10 @@ static int abi_edges(const unsigned char *slice, long sl) {
     b[0]=1; b[1048577]=0;
     rcp=run_one(0,slice,sl,b,1048578,rp,&mp,&lp); rca=run_one(1,slice,sl,b,1048578,ra,&ma,&la);
     ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff));
+    if (mp) mm_free(mp); if (ma) mm_free(ma);
+    /* data non-empty (non-null pointer into the arena) with length 0: guest returns 0 like the native empty path */
+    rcp=run_one(0,slice,sl,b,0,rp,&mp,&lp); rca=run_one(1,slice,sl,b,0,ra,&ma,&la);
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff) && native_cx("")==0);
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     mm_free(b);
     g_budget = saved;
