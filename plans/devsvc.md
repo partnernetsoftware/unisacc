@@ -1,11 +1,19 @@
-# devsvc:仓开发服务(智能体伴侣)设计稿
+# devsvc 设计稿（agents 开发伴侣）
 
 状态:基础版已入库,在 main 上开发(`tools/devsvc.cx`、`tools/check-devsvc.cx`、配置表 `tools/devsvc-repo.tsv`),批次 `devsvc`。
 
+## 当前迭代
+
+- 已交付 PIN-1、预跑侦察与重放、短 TMPDIR、工单验收目录检查、活跃工单及窗口和资源锁查询。
+- MR-1 为五条历史合并规则限定生效版本。预演和预合并检查共用期限判定，已验证过期拒绝、保留主分支改动及移除期限检查时的失败。
+- 下一项优先验证两阶段批次。今晚重复冷编译和近 55 秒超时直接拖长预跑，先测独立准备能否产出可复用材料，再决定登记方式和身份键。
+- 接着修补最可能误报成功的命令构造点。命令格式化审查已列出前 20 处，逐项通过失败夹具控制写域。
+- 后续改进预跑失败原行与资源查询。先补首条真实失败的证据来源，再验证新客户端读旧实例时的锁查询回退，以及 SQLite 冲突视图的实际接手耗时。
+
 ## 1 定位
 
-- 一个仓一个实例的开发辅助服务。各 agent 经同一个 CLI 与套接字 API 互动,把分散的工具聚合到服务里,并提供事件。
-- 长期目标(项目所有者 2026-11-15):成熟后成为独立产品,角色是"智能体伴侣",服务任意代码仓的多个智能体。因此从基础版起分两层。
+- devsvc 是 agents 开发伴侣。一个 agent 接手仓库任务时，可以用它查清现状和影响面，选择下一步，执行改动并验证结果。多个 agent 协作时，共享同一份仓库事实，据此拆分任务、识别等待条件和交接产物。
+- 一个仓一个实例，各 agent 通过 CLI 与套接字 API 使用仓内工具、查询状态和订阅事件。长期目标是成为可服务任意代码仓 agents 的独立产品，因此核心机制与仓库专有配置分层。
 
 ## 2 分层
 
@@ -576,6 +584,34 @@ derive.cx -- --touched FILE [--plan]:按合并读集(derive.tsv inputs_glob + de
 (7) 未做:全部实现与实测;compacting 状态由宿主是否暴露压缩信号决定,未核。
 (8) 与 task.ack 的关系(2026-11-20,见"(C)(7) 编排者对接"):task.ack 是派工送达事件,由窗口 task pull 拉到合同时发出,只证明合同送达与摘要一致;window.state 是窗口状态心跳,证明窗口活着及在做什么。两者互补不替代:ack 之后窗口应上报 working 且 task 填该任务键;超过 ack 时限未拉取发 task.unacked,心跳超时发 heartbeat-lost,两类事件分别计送达率与心跳丢失率。
 
+## 开工前分割预演
+
+开始写代码前先列两种切法。对每种切法逐单元写出目标、读写域、必须等到的输入、可并行准备的材料、验收命令和汇合条件。优先把只读准备、产品改动和最终验证拆开，逐项找出阻断下游的依赖。写域要包括共同生成物和登记表，即使两张工单改的是不同源码。
+
+下面的只读流以 flow 引擎和 devsvc 入口为例，从同一工作树并行取提交基准、引擎消费者和组合改动的受影响批次。替换路径后可用于其它任务。对每个候选组单独选批时，复制批次节点、替换节点名和文件参数，保留组合节点用于核对汇合处的覆盖。
+
+```sh
+cx tools/devsvc.cx -- flow - --par 4 --deadline-ms 50000 --summary <<'EOF'
+base	exec	-	a0=git;a1=rev-parse;a2=HEAD
+consumers	exec	-	a0=cx;a1=tools/devsvc.cx;a2=--;a3=rel;a4=who-uses;a5=tools/cxlib/flowexec.cx
+batches	exec	-	a0=cx;a1=tools/affected.cx;a2=--;a3=--files;a4=tools/cxlib/flowexec.cx;a5=tools/devsvc-core.cx;a6=--list-only
+EOF
+```
+
+查阅结果目录中的 `out/base.out`、`out/consumers.out` 和 `out/batches.out`。基准行只记录 HEAD，关系与选批读取当前工作树。涉及派工时应在只读验收树上用同样口径重算，或另行记录工作树输入身份。选批给出需要执行的验收范围。消费者重合提示核对合同，两个工单写同一产物时应拆生成责任或安排具名汇合节点。
+
+以该例比较按接口分割与按工作流分割。若保留节点表语法和事件合同，可以单独验证引擎，并行准备 CLI 集成用例，汇合后在同一构造物上验收。若改变节点表或事件合同，先确定兼容规则和样例，两个工作项据此展开，汇合时逐个核对消费者。下一步把切法、输入身份和解除等待的条件表达成机器可读草案，再接工单与事件。对照人工切分时记录漏报的写冲突、消费者、关键路径和人工交接次数。
+
+### 从分割预演到可交接的工单（提案）
+
+第一步交付只读的 `devsvc plan check FILE.tsv`。编排者提出切法，每行声明工单、读域、写域、所需产物、产出和验收入口。服务归一化路径并结合已有关系、派生表生产者和批次映射核对。输出可同时开始的工作、必须串行的原因、尚缺的输入以及每项判断的来源。工作树有未提交输入时记录相关内容身份。无法解析的读集列为未知，交给编排者补充。预演不领取工单。
+
+首批夹具用四种情形验收。(1) 两单只读同一输入、写域独立，可并行。(2) 文件名不同但共同重写同一派生表，指出该表并指定唯一写入者。(3) 消费者必须等生产者交出指定产物，另一个独立的 oracle 可以先开工。(4) 两单互等，报告成环的边。用已有 flow 引擎校验显式拓扑，用 rel 查询依赖证据。消费同一模块本身不足以断定写冲突。
+
+第二步补齐交接合同。现有 task done 可按输入身份跳过已通过项，且先广播完成事件再持久化工单。接自动放行前先使完成回执可查询，绑定工单、验收输入、产物摘要与真实执行记录。无法核清验收读集时重跑。持久化完成记录后通知下游，订阅者重读记录、按身份去重。验收覆盖环境或候选改变、通知丢失、重复通知及落盘失败。
+
+第三步才把计划交给 task 和 flow。下游按所需产物身份拉取，查询能回答当前可领的工作、阻塞原因及解除条件。先在一个含生成器、派生表和独立 oracle 的改动上与人工编排对拍，比较漏掉的冲突、真实关键路径和人工转述次数。第一步可以独立交付，第二步与第一步的实现可并行，第三步依赖前两步。
+
 ## 分布式演进(2026-11-20)
 
 (A) 项目所有者 2026-11-20 方向(原话):"你可能误会了,并发只是结果,不是原因,不能以为只靠并发就能解决,关键应该是分而治之,就是如何更好的分割,这分割不只是模块,还有开发工作流中的每一个环节和泳道,所有的等待都应该合理的处理";"devsvc 也要再进化,要更好地支援我们这个分布式的设计理念(并发只是好的分布式设计顺便带来的必然效果)"。
@@ -843,3 +879,11 @@ U0 本节(先行)。U1 工单字段与状态机;U2 租约 pull、ack、done、ha
 2. **简报 B(`devsvc` 链外部 `rm`/`mkdir` 改 `sy_*`)**:
    - 目标:将 `devsvc` 关联工具(`tools/devsvc.cx`、`tools/cxlib/dv*.cx`、`tools/cxlib/flow*.cx`)中经子进程调用外部 `rm -rf`/`mkdir -p` 处统一替换为 `cx/sys` 的 `sy_mkdir_all`/递归删除帮手,实跑对应 `check-*` 与 `affected --run` 全绿,降低普查基线计数。
    - 前置:`agy-flow` 提交工具组落库并自检绿,写域与 `agy-flow` 错开。
+
+## 分支创建与只读验收树(`devsvc branch create` / `devsvc accept-tree`)
+
+- 身份边界:`DEVSVC_OWNER` 与 `--owner` 为调用方自报的协作防误操作标识(cooperation guard, not a security boundary);缺失或非法 owner 一律具名拒绝(`branch-missing-owner`/`branch-bad-owner`/`accept-missing-owner`/`accept-bad-owner`),绝不静默跳过检查或回退缺省属主。
+- `devsvc branch create --owner O --unit U [--base REF]`:服务端只读权威主仓 `plans/v01x-units.tsv` 校验单元存在且属主匹配,在 `.claude/worktrees/` 下创建工作树并建立产品符号链接。
+- `devsvc accept-tree [create] --commit REV --owner R [--ttl S] | list | remove ID [--owner R]`:在 `.claude/worktrees/accept-*` 创建绑定到确定 40 位 commit 的分离工作树,写入 `.devsvc-accept-tree.marker`,并对目录内非软链文件/目录递归 `chmod` 去写位(逐次检查 `chmod` 返回值);`remove` 校验调用方 owner(仅属主或 `cc` 可移除)。
+- 只读语义(`readonly=dac-guarded`):`devsvc` 写入口与 `guard-hook` 拒绝写入,且文件/目录设为 `0444`/`0555`;同 UID 进程可在宿主侧撤销权限位。
+- 过期与清理:过期树在后台 `serve` 循环巡检与**服务启动加载 `accept-trees.tsv` 时**均会自动清理。清理前强制校验四项条件:(1)路径位于 `<main_root>/.claude/worktrees/accept-*` 单层目录;(2)存在普通文件 `.devsvc-accept-tree.marker` 且 `id`/`commit` 匹配;(3)`git worktree list --porcelain` 中该路径对应相同 `HEAD` commit;(4)仅执行 `git worktree remove --force`(不在删除前预先删 marker 或符号链接)。任一校验失败或 `git worktree remove` 失败时立即停止、保留目录与 marker、重新恢复只读权限并检查 `chmod` 结果,记录 `accept-tree.cleanup-refused` 事件,绝不执行 `rm -r`,绝不执行全局 `git worktree prune`。

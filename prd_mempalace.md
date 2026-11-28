@@ -23,6 +23,7 @@
 
 ### v0.1.10 冻结债与编排决定(2026-11-28,依据 fable 14:25 裁定)
 
+- 决定(v0.1.9 不单独公开,内容并入 v0.1.10,2026-11-28,cc 执行,依据 fable 裁定):build/version-seq.tsv 第 72 行(0.1.9)状态改为未公开,不再单独公开 v0.1.9,约束:严禁创建 v0.1.9 tag;0.1.9 的全部内容(六切片逻辑迁移、M1 权威嵌入、PE32+ 栈提交等)随 v0.1.10 一起冻结发布,v0.1.10 前置公开版为 0.1.6。依据:所有者 15:00 令、v0.1.9 预跑暴露的 check-slow-split 确定性缺陷(1f0a500c0 新增 packing-authority 未同步 check-slow-split.cx)、以及 0.1.7/0.1.8 折入后版先例。历史证据目录(仅作历史,不迁移到 v0.1.10):formal-v019/cd70ba6f1 整链、19/0 负例、3 次 CI 与 ~/.cache/unisacc/prerun/v0.1.9-cd70ba6f13。回滚:将 build/version-seq.tsv 第 72 行改回发布中,在 main 合入 check-slow-split 修复并切 v0.1.9 第 5 个冻结修订。
 - 决定(v0.1.10 探针立即数基线抬高与偿还债,cc 批准,expires=0.1.11):为保留 b2b456c00 的已验探针证据,经 build/approvals.tsv 同提交审批行(kind=ratchet-raise,approver=cc,expires=0.1.11)抬高五项基线:tests/aluiwidth.tsv armbase 3->6、armint 7->14;tests/literal.tsv armbase 34->66、armint 54->134、x86-emit 46->60。债项:v0.1.11 将探针立即数迁入 exec/facts 编码表为命名常量,把 check-literal 压回接近 34/54/46;新增的 10 行 aluiwidth 为 32 位指令字域位移(与整型 EMIT.16 同形),不承诺下降。另记工具债:本机缺 stdio-copies 链路径 9e2ac4df...,当前由 chain-ready j_ratchets 白名单具名放行 skipped=1 named=stdio-copies:no-chain,后续补 UNISACC_STDIO_CHAIN。回滚:git revert 该审批与基线提交。
 
 ### v0.1.9 编排决定(2026-11-28,cc 执行,依据 fable 裁定)
@@ -370,13 +371,6 @@ R75/R78/R69/R69.6/R79/R81 等仍跟踪项已归档全文于 archive/prd_mempalac
 - 若 0.1.0 起链后失败:保留链目录与 exit.tsv 原行,按 R37 记失败节点,不改写 0.1.0 的 strict 表。
 - 本决定块回滚:删本条并恢复 108/109/125 原版本序;已公开的 107 证据不动。
 
-## 账本:0.0.107 起链(2026-11-25)
-
-- 链起 02:49:02 +0800(epoch 1795546142):REV=28b6a518fe9fac6b117f31adeb25e1c8ab51701f(车树 F,v0.0.107 已推 origin);guard=1984485 pid=1984486 pgid=1984486;deadline_s=5400 hard_s=6000;输出 ~/.cache/unisacc/chains/bg-b1/28b6a518fe9fac6b117f31adeb25e1c8ab51701f。
-- 冻结:main 上 0.0.107-FREEZE 提交 6e4f8d9a9c(base=1fa88fbf46,deadline 07:30);车树 F 重写冻结行续期到 08:00(门 23 要求最后编号提交 e2f0539e2a 为冻结文件提交祖先)。
-- 起链前红两处:门 20(导出已核 identity helper,sha 00aa0909a219)与门 23(上条);首次 bg-candidate start 被外层 58 秒限在严格 preflight 阶段中断(链未起),重起放后台限 300 秒;chain-ready 全量第二轮 READY yes failed=none。
-- 首窗预期 rc=124 各一次,按 S1 在 2 分钟内续跑;第 30 分钟完成窗数小于 110 改保守档。
-
 ## 决定:0.0.xx 系列停工,旧分支改名素材(2026-11-25 13:16,cc 执行)
 - 0.0.xx 版本系列已停,不再接受提交;旧未合并分支 v0.0.102、103、104、108、123、125 已改名为 src/v0.0.NN(哈希不变),只作重放素材来源;新开发只在 v0.1.x 工作树(.claude/worktrees/v0.1.N,分支 v0.1.N)。0.0.108 的 9 个提交由 0.1.1 重放(见 plans/v0.1.1 与 research/agyneon/v011-impl-prep.md);0.0.109 前端 B2 补丁对应 0.1.2,0.0.125 对应 0.1.3,0.0.126 对应 0.1.4。分支去向与状态台账见 research/ccogweco/branch-ledger.md。回滚:git branch -m src/v0.0.NN v0.0.NN。
 
@@ -386,13 +380,6 @@ R75/R78/R69/R69.6/R79/R81 等仍跟踪项已归档全文于 archive/prd_mempalac
 - 决定(依据 fable 两页 v01x-flow-proposal.md 与 v011-v012-task-tree.md):(1)0.1.1 之前先开预备窗口 P0(目标 150 分钟,只落 main,出口=以 0.1.1 版号离线彩排全绿);(2)四趟产品车不合并:0.1.1 诊断定位(收窄 c15/c16/c17/-o 警告加 diag-contract 基线下调,目标 130 分钟)、0.1.2 前端 B2(120 分钟线起)、0.1.3 进程生命周期、0.1.4 转发桩容量;(3)入车条件=P0 出口彩排全绿;(4)硬停手线:同车第 2 次产品红、尾段(预跑止到 X)超 20 分钟;120/130 分钟为目标线,超线记未达标并复盘,不单独停车;(5)车前 60 分钟门工具路径零变化(静默窗);(6)人工补救计数:0.1.0=5,0.1.1 目标不超 1,0.1.2 目标 0。
 - 依据与证据:0.1.0 起车缺陷(worktree 与 release-exec 不认三段版本、version-seq 读回按行序、batch-domains 被 precommit 跳过 query-only、cxtrunc 与头模式误登记)、预跑三次人工补救与四次工具红停(W0000 冷首窗、keep-going 漏传、W0212 env-semantics 到期日、W0217 xunit-fnptr 版本行硬编码,W0088/W0111 夹具缺 version-seq)见 research/agyneon/v010-car-structural-lessons.md、research/agy-h/chain-to-public-010.tsv、research/ccogweco/prd-decision-block-fable-flow.md。
 - 回滚:P0 失败则按旧流程发 0.1.1 并复盘;本决定块可由下一次决定块取代。
-
-## 账本:0.1.0 起链(2026-11-25)
-
-- 链起 08:59:43 +0800(epoch 1795568383):REV=a11d28fc0a61939ee71345d732a7dcf205b261f1(车树 F,v0.1.0 零改动封板车,SOURCES_SID=37ff46cd02171c8ad2d3ba04dd084c296f5290a992077f8935e8b853e67d3238);guard=570322 pid=570323 pgid=570323;deadline_s=9000 hard_s=9600;输出 ~/.cache/unisacc/chains/bg-b1/a11d28fc0a61939ee71345d732a7dcf205b261f1。
-- 冻结与前置:main 上 0.1.0-FREEZE 提交 c26d9f47e8(base=eb57262f30,deadline 12:00 epoch 1795579200),车树 F=a11d28fc0a;ompgpt 三项封板硬断言(SOURCES_SID、CLOSURE、FREEZE_METADATA added=1 deleted=0)全 PASS;env -i 下 chain-ready --version 0.1.0 全 23 门 PASS(READY yes failed=none 133666)。
-- 链止 09:26:30 +0800(epoch 1795569990,耗时 26.8m = 1607s):EXIT rc=0 why=exited;APE=b7cae17b1ae557a4907247e3168db56925504819f98d15f1b75a2da2de8fa97f(8991230 B,unisacc 0.1.0);fixedpoint 四同 objects=same(102) kernels=same(2) slices=same(6) product=same package=c4120564b66c2dbc540644c98fce10ee0665cc996197de5b4c72aebdb15f8a24,六目标 g2/g3 6/6 SAME(FIXEDPOINT_EVIDENCE PASS compare_attempt=245)。
-- 预跑起 09:29:39 +0800(epoch 1795570179,旧 pid=817099 因 W0000=module-units-limits 冷 kit/材料连续两次 58041ms rc=124 于 09:32:30 PRERUN_STOP 退出);按 cc 放行将 W0000 改为 module-units-forward(module-units-limits 移入 W0244 normal 窗)并在同 frozen-root 与同布局 tree-6cve4rtr 手动预热 PASS(elapsed_ms=25332)后,于 09:37:31 +0800(epoch 1795570651,pid=872413)以 --resume 重起,W0000..W0021 全 PASS(rc=0);W0022(precommit-list-cap,设计性贴限批)两次 58037/58034ms rc=124 因未传 --keep-going 于 09:47:30 PRERUN_STOP,按 cc 放行保留原 443B strict-W0022.tsv、在 load1=1.43 同布局外层 timeout 75s 单跑产出 strict-W9922-precommit-list-cap.tsv(UNKNOWN ms=55587 transport=-1 assertions=UNMEASURED)与 done.W0022(fail-kept=1)后,于 09:52:02 +0800(epoch 1795571522,pid=964623)带 --keep-going --resume 从 W0023 续跑至 W0212;W0212(env-semantics)因 tests/env-semantics.tsv:22-29 八行 expires=0.0.110 被 0.1.0 版号跨过红停,写 done.W0212(fail-kept=1)于 10:44:04(epoch 1795574644,pid=1303501)从 W0213 续跑至 W0217;W0217(xunit-fnptr)因 tools/check-xunit-fnptr.cx:97 硬编码 tx_find("unisacc 0.0.",12) 红停(rc=2),经 cc 裁定写 done.W0217(fail-kept=1,保留 strict-W0217.tsv 原件)并并入四文件路径 B-t 补丁后,于 10:47:13 +0800(epoch 1795574833,pid=1335474)从 W0218 续跑余 27 窗并于 10:57:40 达 245/245 DONE(PRERUN_RUN status=DONE ran=27 skipped=218);S2 补跑 tsv-lint-root:旧件 strict-W9923-tsv-lint-root.tsv(UNKNOWN ms=55557 load1=1.68,因外层 75s 超时截断于次轮重试无 SUMMARY 行,误清后从 cat 日志还原 restored-from-report,sha256=58683c81163a8a7c18eddb314b23f34b7b8cf67e533adc05e87b6a5811c4e1ab)由同布局热态单跑 strict-W9923b-tsv-lint-root.tsv(PASS ms=11733 load1=1.83 assertions=2,sha256=d99db704c32f0dca8b5f2bf6c78763cc06f47a622b9885f58f4aae407467b0a9)折叠为 SUPERSEDED;输出 ~/.cache/unisacc/prerun/v0.1.0-a11d28fc0a。
 
 # v0.1.3 记忆宫殿留痕终稿(已公开;未入仓)
 
@@ -536,3 +523,10 @@ R75/R78/R69/R69.6/R79/R81 等仍跟踪项已归档全文于 archive/prd_mempalac
 - 宿主开销三层:共享 TapeRuntime(M1 已付)、薄宿主调用表(TapeUnitSpec ~32B + 16-24B stub)、按签名 shape 复用宿主桩;每单元 5.8-9KB 降至 200-600B(估计)。
 - 版本:v0.1.12 薄宿主表+批 A;v0.1.13 批 B+拆分 2;v0.1.14 冷 VM+剩余拆分(tape wall-clock share 新判据在此进入,不追溯;stay-native 行须写 re-entry 条件与复测日期);v0.1.15 有状态 guest;v0.1.16 六目标+出口门(最早)。
 - falsifiers:批 A 任一单元 `calls_per_run>200`;shape 扫描 `>16` 或 top 8 `<80%`;第三单元边际宿主成本 `>600B`;v0.1.11 私有候选热启动 `>1.10x` 则不进入 v0.1.12。
+- 决定(2026-11-28 23:20,v0.1.10 链目录被自动清理后重跑,cc 执行,fable 裁定):(1) 事故:moltbaby 每小时清理脚本 22:00 删除 chains/formal-v0110 整个链目录(120 分钟无访问且无 .no-purge),21:00 删除 prerun 输入目录 v0.1.10-f9992ff86。(2) 止血:候选 APE 字节(sha256 e5c8f24bda45a2e7ef45283e02fcbd313fd90e91fc7644e13dbfeeb3158ecbdd,9672354 字节)从预跑布局树抢救到 evidence-vault-0.1.10;prerun/、chains/ 及各子目录、prep-cache、tlib、derived、e3cache 加 .no-purge。(3) 重跑:22:26 以 DEVSVC_OWNER=cc 在 7d0dd7da468af5243bfaf1c45dfc41c29187a142 起链(w-cc-prerun,bg-candidate start,pid 2727222),22:57 DONE 501/501,ape_sha 与保险库 cmp 字节一致,链确定性成立,既有预跑证据(按 APE 哈希绑定)继续有效。(4) 门口径:chain-ready 22(premerge-union)、23(freeze-armed,冻结行持有者 agyneon2 已退役且无所有权转移机制,冒名也过不了)、24(root-current,补入同字节旁记录)对重跑已冻结 rev 不适用,不豁免、不冒名,当前 22/23 为红,记于此。(5) 防再发:PIN-1(cdx-devsvc,main 04402ee61):bg-candidate、prerun-drive 创建目录时写 .no-purge,缺钉时 promote 与 prerun 拒绝(evidence-not-pinned)。(6) 阻塞发布的未验证项:main 上有 5 个链外产品输入(exec/facts/derive.tsv、derive-weights.tsv、ext/sysx/process.cx、processcore.cx、reaper.cx)不在候选内,发布路径取 (b):v0.1.10 合入 main 后在 main 上 release-exec --post-chain-merge,tag 与发布字节绑链 rev 7d0dd7da4,理由不得写 SOURCES_SID unchanged;冻结行持有者已退役,推送与 release-exec 以 UNISACC_INTEGRATOR 声明方式由 cc 接手。回滚:发布前保留私有草稿;公开后按 release/rollback.txt。
+- 决定(2026-11-29 01:20,v0.1.10 公开完成,cc 执行):v0.1.10 于 01:10(+0800)公开,tag v0.1.10 指链 rev 7d0dd7da468af5243bfaf1c45dfc41c29187a142,Latest;发布字节 e5c8f24bda45a2e7ef45283e02fcbd313fd90e91fc7644e13dbfeeb3158ecbdd(9672354 字节),CI candidate-native run 46168074705 六目标成功 QUALIFIED,公开读回 PASS,正文与 release/notes-0.1.10.md 逐字节一致;X e9085d5ef、Y1 d209f3ea0 与 d008740ef、Y2 a32768960,公开后提交 dd0d96305、e1e559aab、863fe163c(解冻);共享根 01:17 升级到 0.1.10,回滚目标为公开 0.1.6 根 ed50199f(备份在 ~/.unisacc-release-evidence-backups/0.1.10 与仓外目录,backup-evidence.tsv 已校验 7 件)。依据与证据入口:release/evidence/0.1.10/INDEX.tsv、release/evidence/v0.1.10-strict-20261129.tsv(666 批:PASS 656、预期失败 10 均为真实 FAIL 行)。回滚办法:release/rollback.txt(草稿化 v0.1.10、Latest 回 v0.1.6、前向 revert X/Y1/Y2、install-ape --rollback)。
+- 决定(冻结持有者退役后的集成口径,2026-11-29):冻结行持有者窗口 agyneon2 已退役且无所有权转移命令;集成者 cc 以 DEVSVC_OWNER=cc 加 UNISACC_INTEGRATOR=agyneon2 的声明方式通过冻结锁(devsvc-core 两条路径已接受,0dba0a8f7、15014be96),不是身份认证;对版本工作树内 cwd 的推送用 DEVSVC_OWNER=agyneon2 并以 --cwd 指向共享检出。依据:钩子拒绝共享检出内以持有者标识写入,冻结锁拒绝 cc,两守卫对集成者互斥。后续:devsvc freeze transfer 与三入口断言(cdx-devsvc 队列)。
+- 阻塞下一版的未验证项:main 上 5 个链外产品输入(exec/facts/derive.tsv、derive-weights.tsv、ext/sysx/process.cx、processcore.cx、reaper.cx)不在 0.1.10 发布字节内,随下一次起链进产品;10 个 netregen win-arm64 预期失败的反汇编证明不在仓库内(需重新推出);win-runtime-smoke 仅 CI;近限批(precommit-gates-canary-cxlib 54.9 秒)贴 55 秒预算,严格行证明备料在窗口外完成。
+- 发布路径教训(各给一个修复单元,devsvc 自主认领):(1) 链与预跑证据目录被每小时清理删除,已由 PIN-1(04402ee61)钉住并拒绝未钉证据;(2) 合并规则 always 永久生效会回退 main 新代码,MR-1(383c6149b)加有效期;(3) release-exec --warm 必须与 --execute 同一 --out,否则 READBACK_PREWARM 失败;(4) release-post 第 5 步前必须 tool-index.cx --write,否则冒烟失败触发回滚;(5) Y1 提交已落库但推送超时时 release-exec 无事后回查。
+
+

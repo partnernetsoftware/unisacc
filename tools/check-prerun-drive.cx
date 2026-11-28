@@ -18,6 +18,7 @@
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
 #pragma unisa use text.text
+#pragma unisa use sys.sha
 
 #define CPD_PW 4400
 #define CPD_OUT 32768
@@ -71,17 +72,97 @@ static int rows_have(const char *rows, long n, const char *want) {
     return rows && tx_find(rows, n, want, strlen(want)) >= 0;
 }
 
+static int cpd_rebase(const char *work, const char *cwd) {
+    char path[CPD_PW], cmd[8192], out[CPD_OUT], rev[41], sha[65], buf[8192];
+    const char *identity = "extern int puts(const char *); extern int strcmp(const char *,const char *);\n"
+        "int main(int n,char **v){if(n==3&&!strcmp(v[2],\"list-current\"))puts(\"src/input.cx\\t"
+        "0000000000000000000000000000000000000000000000000000000000000000\");return 0;}\n";
+    const char *runner =
+        "int main(int n,char **v){char rev[48],h[72];if(n<8||strcmp(v[5],\"redo\"))return 2;"
+        "FILE *f=fopen(\".git/HEAD\",\"r\");if(!f||!fgets(rev,sizeof rev,f))return 2;fclose(f);"
+        "f=fopen(\"expected.sha\",\"r\");if(!f||!fgets(h,sizeof h,f))return 2;fclose(f);"
+        "f=fopen(v[7],\"w\");if(!f)return 2;"
+        "FILE *red=fopen(\"red-trigger\",\"r\");int fail=red!=0;if(red)fclose(red);"
+        "fprintf(f,\"# source=%.40s ape_sha256=%.64s\\nredo\\ttest\\t%s\\t%d\\t%.64s\\t1\\t0\\t0\\t-\\n\","
+        "rev,h,fail?\"FAIL\":\"PASS\",fail,h);"
+        "return fclose(f)!=0;}\n";
+    const char *affected = "int main(void){puts(\"AFFECTED_SUMMARY\\tchanged=1\\tbatches=0\\tscanned=2\");return 0;}\n";
+    if (cx_fmt(cmd,sizeof cmd,"mkdir -p '%s/r/seed' '%s/r/tools' '%s/r/src' '%s/old' '%s/chain/ape-final'",work,work,work,work,work) ||
+        ckk_sh("rebase-setup",cmd,out,sizeof out)) return 2;
+    const char *names[] = {"r/seed/ident.c","r/tools/dvqualify.cx","r/tools/affected.cx","r/src/input.cx","r/tools/chain-helper","chain/ape-final/unisacc-next.com","old/windows.tsv",0};
+    const char *contents[] = {identity, runner, affected, "input\n", "helper\n", "candidate\n",
+        "window\tjobs\tphase\tcount\tids\nW0000\t1\tnormal\t2\tkept,redo\n"};
+    for (int i=0;names[i];i++) {
+        if (cx_fmt(path,sizeof path,"%s/%s",work,names[i]) || cx_write(path,contents[i],strlen(contents[i]))) return 2;
+    }
+    if (sy_sha256_hex("candidate\n",10,sha) || cx_fmt(path,sizeof path,"%s/r/expected.sha",work) || cx_write(path,sha,64)) return 2;
+    if (cx_fmt(cmd,sizeof cmd,"cd '%s/r' && ln -s '%s/unisacc.com' unisacc.com && git init -q && git config user.name fixture && git config user.email fixture@example.invalid && git add . && git commit -qm base && git rev-parse HEAD",work,cwd) ||
+        ckk_sh("rebase-repo",cmd,out,sizeof out) || strlen(out)<40) return 2;
+    memcpy(rev,out,40); rev[40]=0;
+    cx_fmt(buf,sizeof buf,"rev\t%s\nids_count\t2\nape_sha256\t%s\nchain_dir\t%s/chain\ncandidate\t%s/chain/ape-final/unisacc-next.com\n",rev,sha,work,work);
+    cx_fmt(path,sizeof path,"%s/old/prerun-env.tsv",work); if(cx_write(path,buf,strlen(buf))) return 2;
+    cx_fmt(buf,sizeof buf,"rev=%s\ntool_blob=tools/chain-helper:%s\n",rev,sha);
+    cx_fmt(path,sizeof path,"%s/chain/chain-run.identity",work); if(cx_write(path,buf,strlen(buf))) return 2;
+    cx_fmt(buf,sizeof buf,"# source=%s ape_sha256=%s\nkept\ttest\tPASS\t0\t%s\t1\t0\t0\t-\nredo\ttest\tPASS\t0\twrong\t1\t0\t0\t-\n",rev,sha,sha);
+    cx_fmt(path,sizeof path,"%s/old/strict-W0000.tsv",work); if(cx_write(path,buf,strlen(buf))) return 2;
+    if (cx_fmt(cmd,sizeof cmd,"cd '%s/r' && touch doc && git add doc && git commit -qm fix && git rev-parse HEAD",work) ||
+        ckk_sh("rebase-fix",cmd,out,sizeof out)) return 2;
+    char fix[41]; memcpy(fix,out,40); fix[40]=0;
+    if (cx_fmt(cmd,sizeof cmd,"'%s' rebase-rev --execute --root '%s/r' --from-dir '%s/old' --to-rev %s --out '%s/new'",cpd_pd_bin,work,work,fix,work)) return 2;
+    int rc = ckk_sh("rebase-execute",cmd,out,sizeof out);
+    if(rc) {
+        size_t length=0;
+        cx_fmt(path,sizeof path,"%s/new/strict-W0000.tsv.stderr",work);
+        char *diag=cx_read(path,&length);
+        fprintf(stderr,"rebase fixture rc=%d output=%.1500s stderr=%.500s\n",rc,out,diag?diag:"-");
+        free(diag);
+    }
+    cx_fmt(path,sizeof path,"%s/new/strict-W0000.tsv",work);
+    size_t rows_n=0; char *rows=cx_read(path,&rows_n);
+    cx_fmt(buf,sizeof buf,"# source=%s base=%s ape_sha256=%s\nredo\ttest\tPASS\t0\t%s\t1\t0\t0\t-\n",fix,rev,sha,sha);
+    ck(!rc && strstr(out,"reuse=1\trerun=1") && rows && !strcmp(rows,buf),"rebase-execute-only-unverified-id-source-base");
+    free(rows);
+    if (cx_fmt(cmd,sizeof cmd,"ln -s '%s/old' '%s/alias' && '%s' rebase-rev --execute --root '%s/r' --from-dir '%s/old' --to-rev %s --out '%s/alias/nested'",work,work,cpd_pd_bin,work,work,fix,work)) return 2;
+    rc = ckk_sh("rebase-alias",cmd,out,sizeof out);
+    cx_fmt(path,sizeof path,"%s/old/nested",work);
+    ck(rc==2 && strstr(out,"out-dir-inside-from-dir") && sy_exists(path)==0,"rebase-original-directory-read-only");
+    if (cx_fmt(cmd,sizeof cmd,"cd '%s/r' && touch red-trigger && git add red-trigger && git commit -qm red && git rev-parse HEAD",work) ||
+        ckk_sh("rebase-red-target",cmd,out,sizeof out)) return 2;
+    char red[41]; memcpy(red,out,40); red[40]=0;
+    if(cx_fmt(cmd,sizeof cmd,"'%s' rebase-rev --execute --root '%s/r' --from-dir '%s/old' --to-rev %s --out '%s/red'",cpd_pd_bin,work,work,red,work)) return 2;
+    rc=ckk_sh("rebase-red",cmd,out,sizeof out);
+    cx_fmt(path,sizeof path,"%s/red/strict-W0000.tsv",work);
+    rows=cx_read(path,&rows_n);
+    cx_fmt(buf,sizeof buf,"# source=%s base=%s ape_sha256=%s\nredo\ttest\tFAIL\t1\t%s\t1\t0\t0\t-\n",red,rev,sha,sha);
+    cx_fmt(path,sizeof path,"%s/red/run.done",work);
+    ck(rc!=0 && rows && !strcmp(rows,buf) && sy_exists(path)==0,"rebase-red-keeps-provenance-without-done");
+    free(rows);
+    const char *changes[]={"tools/chain-helper","src/input.cx"};
+    const char *refusals[]={"reason=chain-tool-changed","reason=sources-sid-changed"};
+    for(int i=0;i<2;i++){
+        if(cx_fmt(cmd,sizeof cmd,"cd '%s/r' && git switch -q --detach %s && printf x >> '%s' && git add '%s' && git commit -qm change && git rev-parse HEAD",work,fix,changes[i],changes[i]) ||
+           ckk_sh("rebase-change",cmd,out,sizeof out)) return 2;
+        char to[41]; memcpy(to,out,40); to[40]=0;
+        if(cx_fmt(cmd,sizeof cmd,"'%s' rebase-rev --execute --root '%s/r' --from-dir '%s/old' --to-rev %s --out '%s/refused'",cpd_pd_bin,work,work,to,work)) return 2;
+        rc=ckk_sh("rebase-refuse",cmd,out,sizeof out);
+        cx_fmt(path,sizeof path,"%s/refused",work);
+        ck(rc==2 && strstr(out,refusals[i]) && sy_exists(path)==0,refusals[i]);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     long t0 = sy_now_ms();
     char cwd[CPD_PW], base_td[CPD_PW], work[CPD_PW], cmd[8192], out[CPD_OUT];
-    int infra_only = 0, main_only = 0;
+    int infra_only = 0, main_only = 0, rebase_only = 0;
     const char *tool_arg = 0;
     for (int ai = 1; ai < argc; ai++) {
         if (!strcmp(argv[ai], "--infra")) infra_only = 1;
         else if (!strcmp(argv[ai], "--main")) main_only = 1;
+        else if (!strcmp(argv[ai], "--rebase")) rebase_only = 1;
         else if (!strcmp(argv[ai], "--tool") && ai + 1 < argc) tool_arg = argv[++ai];
         else if (!strcmp(argv[ai], "--")) continue;
-        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main] [--tool BIN]\n"); return 2; }
+        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase] [--tool BIN]\n"); return 2; }
     }
     if (infra_only && main_only) { fprintf(stderr, "check-prerun-drive: --infra and --main are mutually exclusive\n"); return 2; }
     if (!getcwd(cwd, sizeof cwd)) return 2;
@@ -110,6 +191,84 @@ int main(int argc, char **argv) {
             printf("PREPARED\tprerun-drive-native\tno-test-result\t(compiled once to private binary under work/)\n");
         }
         if (cx_fmt(cpd_pd_pat, sizeof cpd_pd_pat, "sh '%s/unisacc.com' '%s' --", cwd, pd_src)) return 2;
+    }
+    if (!infra_only) {
+        if (cpd_rebase(work,cwd)) return 2;
+        if (rebase_only) {
+            char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv, out, sizeof out);
+            printf("CHECK_PRERUN_REBASE_EXECUTE\tpassed=%d\tfailed=%d\n",ck_assertions()-ck_failures(),ck_failures());
+            return ck_failures() ? 1 : 0;
+        }
+    }
+    {
+        char repo[CPD_PW], plan[CPD_PW], windows[CPD_PW], inherited[CPD_PW], runner[CPD_PW];
+        const char *table = "# prerun-drive windows\n# window-lanes=2\nwindow\tjobs\tphase\tcount\tids\n"
+            "W0000\t1\tlong\t1\talpha\nW0001\t1\tlong\t1\tbeta\n";
+        const char *script =
+            "dir=${5%/*}; witness=\"$dir/started.W0001\"\n"
+            "[ -n \"$TMPDIR\" ] && cd \"$TMPDIR\" || exit 2\n"
+            "pwd -P > \"$dir/tmp.$2.$6\" && : > \"probe.$2\" || exit 2\n"
+            "git rev-parse --git-dir >/dev/null 2>&1; git_rc=$?\n"
+            "printf '%s\\n' \"$git_rc\" > \"$dir/git.$2.$6\" || exit 2\n"
+            "if [ \"$2\" = W0001 ]; then : > \"$witness\"; else\n"
+            "  for i in 1 2 3 4 5 6 7 8 9 10; do [ -f \"$witness\" ] && break; sleep 0.1; done\n"
+            "  [ -f \"$witness\" ] || exit 2\n"
+            "fi\n"
+            "if [ \"$2/$6\" = W0001/1 ]; then\n"
+            "  printf '%s\\ttool-selfcheck\\tFAIL\\t1\\taaa\\t50\\t1.0\\t0\\t-\\n' \"$4\" > \"$5\"; exit 1\n"
+            "fi\n"
+            "printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' > \"$5\"\n"
+            "printf '%s\\tproduct-qualification\\tPASS\\t0\\taaa\\t50\\t1.0\\t0\\t-\\n' \"$4\" >> \"$5\"\n";
+        if (cx_fmt(repo, sizeof repo, "%s/lane-repo", work) ||
+            cx_fmt(inherited, sizeof inherited, "%s/inherited-tmp", repo) ||
+            cx_fmt(runner, sizeof runner, "%s/lane-runner.sh", work) ||
+            sy_mkdir(repo, 0700) || sy_mkdir(inherited, 0700) ||
+            cx_fmt(cmd, sizeof cmd, "git init -q '%s' && git -C '%s' rev-parse --is-inside-work-tree", repo, inherited) ||
+            ckk_sh("lane-repo", cmd, out, sizeof out) || strcmp(out,"true\n") ||
+            cx_write(runner, script, strlen(script))) return 2;
+        /* Exceed a Unix socket path budget in the output path alone. Only the
+           output name changes between runs; compare physical child paths. */
+        char long_leaf[181]; size_t short_len[2]={0};
+        memset(long_leaf,'L',sizeof long_leaf-1);
+        long_leaf[sizeof long_leaf-1]=0;
+        for (int variant=0;variant<2;variant++) {
+            if (cx_fmt(plan,sizeof plan,"%s/%s",repo,variant ? long_leaf : "plan") ||
+                cx_fmt(windows,sizeof windows,"%s/windows.tsv",plan) ||
+                sy_mkdir(plan,0700) || sr_pin_no_purge(plan) || cx_write(windows,table,strlen(table)) ||
+                cx_fmt(cmd, sizeof cmd, "TMPDIR='%s' '%s' run --root '%s' --out '%s' --mock-runner '%s' --max-retries 2 --no-keep-going",
+                       inherited, cpd_pd_bin, repo, plan, runner)) return 2;
+            int rc = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
+            ck(rc == 0 && ckk_has(out, CPD_OUT, "PRERUN_LANES\tfirst=W0000\twindows=2") &&
+               ckk_has(out, CPD_OUT, "PRERUN_RUN\tstatus=DONE\tran=2\t"),
+               "singleton-window-lanes-start-before-the-first-receipt");
+            const char *attempts[]={"W0000.1","W0001.1","W0001.2"};
+            char *paths[3]={0}; int outside=1, removed=1;
+            for (int i=0;i<3;i++) {
+                char p[CPD_PW]; size_t n=0;
+                if (cx_fmt(p,sizeof p,"%s/git.%s",plan,attempts[i])) return 2;
+                char *status=cx_read(p,&n);
+                if (!status || strcmp(status,"128\n")) outside=0;
+                free(status);
+                if (cx_fmt(p,sizeof p,"%s/tmp.%s",plan,attempts[i])) return 2;
+                paths[i]=cx_read(p,&n);
+                if (!paths[i] || n<2 || paths[i][0]!='/' || paths[i][n-1]!='\n') { removed=0; continue; }
+                paths[i][n-1]=0;
+                if (sy_exists(paths[i])!=0) removed=0;
+            }
+            ck(rc==0 && paths[2] && ckk_has(out,CPD_OUT,"phase=long\tattempt=2\tjobs=1\trc=0"),
+               "a prefetched window retry can enter its temporary directory and write its probe");
+            ck(rc==0 && outside,"both lane children ran outside Git with inherited TMPDIR inside the repository");
+            ck(rc==0 && paths[0] && paths[1] && strcmp(paths[0],paths[1]),"lane children received distinct physical directories");
+            ck(rc==0 && removed && sy_exists(inherited)==1,"driver removed both used lane directories and preserved inherited TMPDIR");
+            if (!variant) {
+                for (int i=0;i<2;i++) if (paths[i]) short_len[i]=strlen(paths[i]);
+            } else {
+                ck(rc==0 && short_len[0] && short_len[1] && paths[0] && paths[1] &&
+                   short_len[0]==strlen(paths[0]) && short_len[1]==strlen(paths[1]),
+                   "lengthening the output directory keeps both lane TMPDIR lengths constant");
+            }
+            free(paths[0]); free(paths[1]); free(paths[2]);
+        }
     }
     if (!main_only) {
         char ids[CPD_PW], pdir[CPD_PW], mock[CPD_PW], pd_path[CPD_PW], heavy[CPD_PW];
@@ -155,6 +314,38 @@ int main(int argc, char **argv) {
         if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0 --heavy-file '%s'",
             cwd, pd_path, ids, pdir, heavy)) return 2;
         if (ckk_sh("check-prerun-drive", cmd, out, sizeof out) != 0) return 2;
+        {
+            char pin[CPD_PW], strict[CPD_PW];
+            ck(sr_no_purge_pinned(pdir), "plan-pins-evidence-directory");
+            if (cx_fmt(pin, sizeof pin, "%s/.no-purge", pdir) ||
+                cx_fmt(strict, sizeof strict, "%s/strict-W0000.tsv", pdir) ||
+                sy_unlink(pin) ||
+                cx_fmt(cmd, sizeof cmd, "'%s' run --root '%s' --out '%s' --mock-runner '%s'",
+                       cpd_pd_bin, work, pdir, mock)) return 2;
+            ck(ckk_sh("unpinned-run", cmd, out, sizeof out) == 2 &&
+               ckk_has(out, CPD_OUT, "reason=evidence-not-pinned") && sy_exists(strict) == 0,
+               "run-refuses-unpinned-plan-before-first-window");
+            if (sr_pin_no_purge(pdir)) return 2;
+        }
+        {
+            char scout[CPD_PW], last[CPD_PW], final[CPD_PW];
+            const char *red = "#!/bin/sh\nprintf '%s\\tproduct-qualification\\tFAIL\\t1\\taaa\\t1\\t0\\t0\\tfixture\\n' \"$4\" > \"$5\"\nexit 1\n";
+            if (cx_fmt(scout, sizeof scout, "%s/scout", work) ||
+                cx_fmt(last, sizeof last, "%s/done.W0003", scout) ||
+                cx_fmt(final, sizeof final, "%s/strict-final.tsv", scout) ||
+                cx_write(mock, red, strlen(red))) return 2;
+            if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0 --heavy-file '%s'",
+                       cwd, pd_path, ids, scout, heavy) || ckk_sh("scout-plan", cmd, out, sizeof out)) return 2;
+            if (cx_fmt(cmd, sizeof cmd, "chmod +x '%s' && sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1 --scout",
+                       mock, cwd, pd_path, work, scout, mock)) return 2;
+            ck(ckk_sh("scout-run", cmd, out, sizeof out) == 1 &&
+               ckk_has(out, CPD_OUT, "PRERUN_SCOUT_RED") && ckk_has(out, CPD_OUT, "status=SCOUT_ONLY") &&
+               sy_exists(last) == 1, "scout-continues-to-last-window");
+            if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- merge --in-dir '%s' --out '%s'",
+                       cwd, pd_path, scout, scout)) return 2;
+            ck(ckk_sh("scout-merge", cmd, out, sizeof out) == 2 &&
+               ckk_has(out, CPD_OUT, "scout-only-not-evidence") && sy_exists(final) == 0, "scout-merge-refused");
+        }
         if (cx_write(mock, ms_space, strlen(ms_space))) return 2;
         if (cx_fmt(cmd, sizeof cmd, "chmod +x '%s'; sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1 --no-keep-going",
             mock, cwd, pd_path, work, pdir, mock)) return 2;
@@ -289,7 +480,7 @@ int main(int argc, char **argv) {
             if (cx_fmt(um_dir, sizeof um_dir, "%s/unmeasured-disk", work) ||
                 cx_fmt(um_win, sizeof um_win, "%s/windows.tsv", um_dir) ||
                 cx_fmt(um_mock, sizeof um_mock, "%s/um-mock.sh", work) ||
-                sy_mkdir(um_dir, 0700) ||
+                sy_mkdir(um_dir, 0700) || sr_pin_no_purge(um_dir) ||
                 cx_write(um_win, um_tbl, strlen(um_tbl)) ||
                 cx_write(um_mock, um_ms, strlen(um_ms))) return 2;
             if (cx_fmt(cmd, sizeof cmd, "chmod +x '%s'; sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --min-free 109 --max-retries 1",
@@ -645,30 +836,7 @@ int main(int argc, char **argv) {
         free(wb);
     }
 
-    {
-        char plan[CPD_PW], windows[CPD_PW], runner[CPD_PW];
-        const char *table = "# prerun-drive windows\n# window-lanes=2\nwindow\tjobs\tphase\tcount\tids\n"
-            "W0000\t1\tlong\t1\talpha\nW0001\t1\tlong\t1\tbeta\n";
-        const char *script =
-            "dir=${5%/*}; witness=\"$dir/started.W0001\"\n"
-            "if [ \"$2\" = W0001 ]; then : > \"$witness\"; else\n"
-            "  for i in 1 2 3 4 5 6 7 8 9 10; do [ -f \"$witness\" ] && break; sleep 0.1; done\n"
-            "  [ -f \"$witness\" ] || exit 2\n"
-            "fi\n"
-            "printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' > \"$5\"\n"
-            "printf '%s\\tproduct-qualification\\tPASS\\t0\\taaa\\t50\\t1.0\\t0\\t-\\n' \"$4\" >> \"$5\"\n";
-        if (cx_fmt(plan, sizeof plan, "%s/lane-plan", work) ||
-            cx_fmt(windows, sizeof windows, "%s/windows.tsv", plan) ||
-            cx_fmt(runner, sizeof runner, "%s/lane-runner.sh", work) ||
-            sy_mkdir(plan, 0700) || cx_write(windows, table, strlen(table)) ||
-            cx_write(runner, script, strlen(script)) ||
-            cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
-                   cwd, cwd, work, plan, runner)) return 2;
-        int rc = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
-        ck(rc == 0 && ckk_has(out, CPD_OUT, "PRERUN_LANES\tfirst=W0000\twindows=2") &&
-           ckk_has(out, CPD_OUT, "PRERUN_RUN\tstatus=DONE\tran=2\t"),
-           "singleton-window-lanes-start-before-the-first-receipt");
-    }
+
 
     /* (2) run with mock runner: prebuild-self + --resume + stop after 2 retries with raw line */
     char rdir[CPD_PW], mock[CPD_PW], sids[CPD_PW];
@@ -1261,6 +1429,7 @@ int main(int argc, char **argv) {
             /* Also verify run refuses a pre-existing windows.tsv with >= 1024 batches before starting W0000 */
             char r1024[CPD_PW], rw1024[CPD_PW], rs0[CPD_PW];
             if (cx_fmt(r1024, sizeof r1024, "%s/s3-run1024", work) || sy_mkdir_all(r1024, 0700) ||
+                sr_pin_no_purge(r1024) ||
                 cx_fmt(rw1024, sizeof rw1024, "%s/windows.tsv", r1024) ||
                 cx_fmt(rs0, sizeof rs0, "%s/strict-W0000.tsv", r1024)) return 2;
             bp2 = 0;
@@ -1532,7 +1701,7 @@ int main(int argc, char **argv) {
             "if [ \"$4\" = p3 ] && [ ! -f allow-serial ]; then exit 124; fi\n"
             "if [ \"$4\" = p4 ]; then printf 'p4\\tdom\\tFAIL\\t1\\taaa\\t7\\n' > \"$5\"; exit 1; fi\n"
             "printf '%s\\tdom\\tPASS\\t0\\taaa\\t6\\n' \"$4\" > \"$5\"\n";
-        if(cx_fmt(plan,sizeof plan,"%s/recovery",work)||sy_mkdir_all(plan,0700)||
+        if(cx_fmt(plan,sizeof plan,"%s/recovery",work)||sy_mkdir_all(plan,0700)||sr_pin_no_purge(plan)||
            cx_fmt(windows,sizeof windows,"%s/windows.tsv",plan)||cx_write(windows,layout,strlen(layout))||
            cx_fmt(mock,sizeof mock,"%s/recover.sh",work)||cx_write(mock,script,strlen(script))||
            cx_fmt(allow,sizeof allow,"%s/allow-serial",work)||
@@ -2071,7 +2240,7 @@ int main(int argc, char **argv) {
             "    exit 0\n"
             "  fi\n"
             "  mkdir -p '%s'\n"
-            "  printf 'entry-link-v1\\n' > '%s/materials.tsv'\n"
+            "  printf 'entry-link-v1\\n' > '%s/material.tsv'\n"
             "  printf 'MATERIAL\\tpiece-d-driveargs-link\\tentry-link\\t%s\\n'\n"
             "  exit 0\n"
             "fi\n"
@@ -2116,7 +2285,7 @@ int main(int argc, char **argv) {
             "grep -q '^ENTRY_LINK_MATERIAL\tREADY\tid=.*\tpath=%s$' '%s/done.prepare-entry-link' && "
             "sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --resume --max-retries 1 && "
             "[ \"$(wc -l < '%s')\" -eq 3 ] && "
-            "printf 'entry-link-damaged\\n' > '%s/materials.tsv' && "
+            "printf 'entry-link-damaged\\n' > '%s/material.tsv' && "
             "sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --resume --max-retries 1 && "
             "[ \"$(wc -l < '%s')\" -eq 4 ] && echo ENTRY_LINK_ID_RESUME_OK",
             cwd, pd_path, ids18, tf18, o18a,

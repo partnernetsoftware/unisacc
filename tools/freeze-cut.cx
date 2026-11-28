@@ -90,9 +90,11 @@ static int fc_check_env(char *why, size_t cap) {
     static const char *ok[] = {
         "UNISACC_IDENT_HELPER", "UNISACC_PREP_CACHE", "UNISACC_DEVSVC_DIR", "UNISACC_TMPDIR",
         "UNISACC_BATCH_TIMES", "UNISACC_COMMIT_OWN_RUN", "UNISACC_BOUND_DEADLINE_MONO",
-        "UNISACC_INTEGRATOR", "UNISACC_APE_SELF", "UNISACC_BOOTER_CHAIN_OUT", 0
+        "UNISACC_INTEGRATOR", "UNISACC_APE_SELF", "UNISACC_BOOTER_CHAIN_OUT", "UNISACC_CONTAINER",
+        "UNISACC_FREEZE_CUT_BUDGET_MS" /* shrink-only knob (<=180000, read by fc_check_budget_ms); lets the check shorten the staged-gate timeout case */, 0
     };
-    const char *cval = getenv("UNISA_CONTAINER"), *sval = getenv("UNISACC_APE_SELF");
+    const char *cval = getenv("UNISACC_CONTAINER"), *sval = getenv("UNISACC_APE_SELF");
+    if (!cval || !cval[0]) cval = getenv("UNISA_CONTAINER");   /* the candidate launcher exports both spellings; the new one wins */
     why[0] = 0;
     if (cval && cval[0]) {
         if (sval && sval[0]) {
@@ -558,32 +560,91 @@ static int fc_check_gen_all(const char *repo, long t0_ms, long budget_ms, char *
     int diff0 = (r.out && r.outn > 0 && tx_find(r.out, (long)r.outn, "\tdiff=0\t", 8) >= 0);
     int err0 = (r.out && r.outn > 0 && tx_find(r.out, (long)r.outn, "\terror=0\t", 9) >= 0);
     int need_tot = (sy_exists(cgacp) == 1);
-    int want_tot = 47;
+    int want_tot = 0;
     if (need_tot) {
-        size_t cn = 0; char *cb = cx_read(cgacp, &cn);
-        if (cb) {
-            long pos = tx_find(cb, (long)cn, "#define CGAC_GENERATORS ", 24);
-            if (pos >= 0) {
-                int v = 0; const char *p = cb + pos + 24;
-                while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
-                if (v > 0) want_tot = v;
+        /* Independent generator discovery: scan <abs_repo>/tools/ + exec/facts/derive.tsv directly
+         * instead of trusting gen-all-check --list's own internal counter. */
+        char dp[512], tdir[512], p[512];
+        char der_tools[64][128];
+        int nder = 0;
+        if (!cx_fmt(dp, sizeof dp, "%s/exec/facts/derive.tsv", abs_repo)) {
+            size_t dn = 0;
+            char *db = (char *)cx_read(dp, &dn);
+            if (db) {
+                long at = 0;
+                while (at < (long)dn && nder < 64) {
+                    long e = tx_chr(db + at, (long)dn - at, '\n');
+                    long l = (e < 0) ? ((long)dn - at) : e;
+                    long o1, l1;
+                    if (l > 0 && db[at] != '#' && !tx_field(db + at, l, '\t', 1, &o1, &l1) && l1 > 0 && l1 < 128) {
+                        mm_copy(der_tools[nder], 128, db + at + o1, (size_t)l1);
+                        der_tools[nder][l1] = 0;
+                        nder++;
+                    }
+                    at += l + 1;
+                }
+                free(db);
             }
-            free(cb);
+        }
+        static const char *core_tl[] = {
+            "tools/facts-gen.cx", "tools/win-argv-gen.cx", "tools/cx-flatten.cx",
+            "tools/arity-gen.cx", "tools/libc-decl-scan.cx", 0
+        };
+        static const char *skip_fn[] = {
+            "chain-facts-gen.cx", "chain-phase-need-gen.cx", "decide-gen.cx", "exitclass-gen.cx",
+            "flow-gen.cx", "g2-budget-gen.cx", "limits-gen.cx", "manifest-gen.cx", "matrix-flip-gen.cx",
+            "opt-corpus-gen.cx", "reg-gen.cx", "registry-gen.cx", "slice-migration-gen.cx",
+            "state-gen.cx", "surface-doc-gen.cx", "units-gen.cx", "verseq-gen.cx",
+            "ucn-pp-gen.cx", "rt-shared-gen.cx", 0
+        };
+        for (int i = 0; core_tl[i]; i++) {
+            if (!cx_fmt(p, sizeof p, "%s/%s", abs_repo, core_tl[i]) && sy_exists(p) == 1) want_tot++;
+        }
+        if (!cx_fmt(tdir, sizeof tdir, "%s/tools", abs_repo)) {
+            sy_dir_t d;
+            if (sy_dir_open(&d, tdir) == 0) {
+                while (sy_dir_next(&d) == 1) {
+                    long nl = (long)tx_len(d.name, 128);
+                    if (nl <= 7 || !tx_same(d.name + nl - 7, 7, "-gen.cx", 7)) continue;
+                    if (tx_prefix(d.name, nl, "check-", 6) || tx_prefix(d.name, nl, "stream-e3-", 10)) continue;
+                    if (nl > 13 && tx_same(d.name + nl - 13, 13, "-cases-gen.cx", 13)) continue;
+                    int skip = 0;
+                    for (int i = 0; skip_fn[i]; i++) if (tx_eqz(d.name, skip_fn[i])) { skip = 1; break; }
+                    if (skip) continue;
+                    char tl[160];
+                    if (cx_fmt(tl, sizeof tl, "tools/%s", d.name)) continue;
+                    for (int i = 0; core_tl[i]; i++) if (tx_eqz(tl, core_tl[i])) { skip = 1; break; }
+                    for (int i = 0; !skip && i < nder; i++) if (tx_eqz(tl, der_tools[i])) { skip = 1; break; }
+                    if (skip) continue;
+                    if (cx_fmt(p, sizeof p, "%s/%s", abs_repo, tl)) continue;
+                    size_t sn = 0;
+                    char *sb = (char *)cx_read(p, &sn);
+                    if (sb) {
+                        if (tx_find(sb, (long)sn, "--check", 7) >= 0) want_tot++;
+                        free(sb);
+                    }
+                }
+                sy_dir_close(&d);
+            }
         }
     }
     int tot_ok = 1;
-    if (need_tot && r.out && r.outn > 0) {
-        char tot_pat[32];
-        cx_fmt(tot_pat, sizeof tot_pat, "\ttotal=%d\t", want_tot);
-        tot_ok = (tx_find(r.out, (long)r.outn, tot_pat, (long)strlen(tot_pat)) >= 0);
+    if (need_tot) {
+        if (want_tot <= 0 || !r.out || r.outn == 0) {
+            tot_ok = 0;
+        } else {
+            char tot_pat[32];
+            cx_fmt(tot_pat, sizeof tot_pat, "\ttotal=%d\t", want_tot);
+            tot_ok = (tx_find(r.out, (long)r.outn, tot_pat, (long)strlen(tot_pat)) >= 0);
+        }
     }
     if (r.rc != 0 || !has_sum || !diff0 || !err0 || !tot_ok) {
         char mline[256];
         fc_first_match_line(r.out, r.outn, "\tDIFF\t", "\tERROR\t", mline, sizeof mline);
         if (!mline[0] && r.err && r.errn > 0) fc_first_match_line(r.err, r.errn, "REFUSE", "ERROR", mline, sizeof mline);
         cx_fmt(why_tag, 64, "gen-all-check-failed");
-        cx_fmt(detail, cap, "rc=%d sum=%d diff0=%d err0=%d tot46=%d detail=%s",
-               r.rc, has_sum, diff0, err0, tot_ok, mline[0] ? mline : "-");
+        cx_fmt(detail, cap, "rc=%d sum=%d diff0=%d err0=%d tot_ok=%d want=%d detail=%s",
+               r.rc, has_sum, diff0, err0, tot_ok, want_tot, mline[0] ? mline : "-");
         np_free(&r);
         return -1;
     }
@@ -679,10 +740,11 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
     if (d_owner && d_owner[0]) cx_fmt(env_owner, sizeof env_owner, "DEVSVC_OWNER=%s", d_owner);
     else env_owner[0] = 0;
 
-    const char *stage_names[11] = {
-        "derive-a", "derive-b", "derive-c", "ratchets", "tri-chain-a", "tri-chain-b", "tri-chain-c", "env-root", "gen-preflight", "union-a", "union-b"
+    const char *stage_names[13] = {
+        "derive-a", "derive-b", "derive-c", "ratchets", "tri-chain-a", "tri-chain-b", "tri-chain-c", "env-root",
+        "gen-preflight-a", "gen-preflight-b", "gen-preflight-c", "union-a", "union-b"
     };
-    const char *stage_gates[11] = {
+    const char *stage_gates[13] = {
         "1-rev,1-branch,2a-derive",
         "2a-derive2,2a-derive3,2a-derive4",
         "2a-derive5,2a-derive6,2a-derive7",
@@ -691,7 +753,9 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
         "3b-cx0-extract,4-p1",
         "5-candidate-chain,5-candidate-chain2,5-candidate-chain3,5-candidate-chain4,5-candidate-chain5",
         "6-affected,7-recipe,8-inflight,9-ledger,10-envhygiene,11-version-slot,12-root-files,12p-preflight-entry,13-snap-cache,14-root-record",
-        "15-gen-all,16-disk-free,17-root-public,18-parse2-gen,19-chain-preflight,19a-preflight-sixtarget,19b-preflight-snap,20-ident-helper,21-verseq-gen",
+        "16-disk-free,17-root-public,18-parse2-gen,19a-preflight-sixtarget",
+        "15-gen-all,19a-preflight-sixtarget-b1",
+        "19a-preflight-sixtarget-b2,19b-preflight-snap,19-chain-preflight,20-ident-helper,21-verseq-gen",
         "22-premerge-union,22-premerge-union2,22-premerge-union3,22-premerge-union4,22-premerge-union5",
         "23-freeze-armed,24-root-current,25-tools-compile-shards"
     };
@@ -716,7 +780,7 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
         char roster_buf[4096], expected_roster_sha[65];
         size_t rpos = 0;
         int si;
-        for (si = 0; si < 11; si++) {
+        for (si = 0; si < 13; si++) {
             size_t sn = strlen(stage_names[si]), gn = strlen(stage_gates[si]);
             if (rpos + sn + gn + 2 >= sizeof roster_buf) return -1;
             mm_copy(roster_buf + rpos, sizeof roster_buf - rpos, stage_names[si], sn); rpos += sn;
@@ -730,7 +794,7 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
         size_t mlen = 0;
         missing_list[0] = 0;
         int missing_n = 0;
-        for (si = 0; si < 11; si++) {
+        for (si = 0; si < 13; si++) {
             char rp[4400];
             if (cx_fmt(rp, sizeof rp, "%s/%s.rcpt", g_stage_receipts_dir, stage_names[si])) return -1;
             if (sy_exists(rp) != 1) {
@@ -753,7 +817,7 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
         long now_s = sy_wall_s();
         char cohort_run_id[160];
         cohort_run_id[0] = 0;
-        for (si = 0; si < 11; si++) {
+        for (si = 0; si < 13; si++) {
             char rp[4400], r_run_id[160], r_rev[160], r_stage[160], r_verdict[160], r_roster[160], r_ts[160], r_rc[64], r_out_sha[128], r_in_sha[128];
             char exp_out_str[320], exp_out_sha[65];
             if (cx_fmt(rp, sizeof rp, "%s/%s.rcpt", g_stage_receipts_dir, stage_names[si])) return -1;
@@ -812,13 +876,13 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
                 return -1;
             }
         }
-        printf("RECEIPTS_ADVISORY\tverdict=READY\tstages=11/11\trev=%s\troster_sha=%s\tnote=advisory-only-until-rc-verify\n", head_rev, expected_roster_sha);
+        printf("RECEIPTS_ADVISORY\tverdict=READY\tstages=13/13\trev=%s\troster_sha=%s\tnote=advisory-only-until-rc-verify\n", head_rev, expected_roster_sha);
         cx_fmt(why_tag, 64, "chain-ready-receipts-advisory-only");
-        cx_fmt(detail, cap, "dir=%s rev=%s stages=11/11 requires-live-stages-or-rc-verify", g_stage_receipts_dir, head_rev);
+        cx_fmt(detail, cap, "dir=%s rev=%s stages=13/13 requires-live-stages-or-rc-verify", g_stage_receipts_dir, head_rev);
         return -1;
     }
 
-    const char *stage_expect_row[11] = {
+    const char *stage_expect_row[13] = {
         "2a-derive\tPASS\t",
         "2a-derive\tPASS\t",
         "2a-derive\tPASS\t",
@@ -827,55 +891,167 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
         "3b-cx0-extract\tPASS\t",
         "5-candidate-chain\tPASS\t",
         "10-envhygiene\tPASS\t",
+        "16-disk-free\tPASS\t",
         "15-gen-all\tPASS\t",
+        "20-ident-helper\tPASS\t",
         "22-premerge-union\tPASS\t",
         "25-tools-compile-shards\tPASS\t"
     };
+    /* Schedule all 13 read-only stages 3-wide (each <=35s, total ~95s < 180s). */
+    static const int sched_order[13] = { 0, 11, 8, 9, 10, 6, 3, 7, 1, 2, 4, 5, 12 };
+    const int max_par = 3;
+    pid_t wpids[13];
+    char wres[13][512];
+    int wdone[13];
+    long welapsed[13];
+    int next_k = 0, active = 0, completed = 0, failed_si = -1;
+    char fail_tag[64] = {0}, fail_det[1024] = {0};
     int si;
-    for (si = 0; si < 11; si++) {
-        int bound_s = fc_budget_remaining_s(t0_ms, budget_ms, 55, detail, cap);
-        if (bound_s < 0) { cx_fmt(why_tag, 64, "check-budget-exceeded"); return -1; }
-        long st0 = sy_now_ms();
-        char *av[16];
-        int ac = 0;
-        av[ac++] = "env"; av[ac++] = "-i";
-        av[ac++] = env_path; av[ac++] = env_home; av[ac++] = env_tmp; av[ac++] = env_ih;
-        if (env_owner[0]) av[ac++] = env_owner;
-        av[ac++] = "sh"; av[ac++] = uc; av[ac++] = "tools/chain-ready.cx"; av[ac++] = "--";
-        av[ac++] = "--repo"; av[ac++] = abs_repo; av[ac++] = "--stage"; av[ac++] = (char *)stage_names[si];
-        av[ac] = 0; /* lint:allow R1-product runs target repo chain-ready under clean env -i */
-        np_result r = {0}; char why[200];
-        if (np_run(av, abs_repo, 0, bound_s, &r, why, sizeof why)) {
-            if (strstr(why, "TimeoutExpired") != 0)
-                cx_fmt(why_tag, 64, "chain-ready-stage-timeout:%s", stage_names[si]);
-            else
-                cx_fmt(why_tag, 64, "chain-ready-failed");
-            cx_fmt(detail, cap, "stage=%s transport=%s", stage_names[si], why);
-            np_free(&r);
-            return -1;
+    for (si = 0; si < 13; si++) { wpids[si] = 0; wres[si][0] = 0; wdone[si] = 0; welapsed[si] = 0; }
+    while (completed < 13 && failed_si < 0) {
+        while (active < max_par && next_k < 13) {
+            int idx = sched_order[next_k++];
+            int bound_s = fc_budget_remaining_s(t0_ms, budget_ms, 55, detail, cap);
+            if (bound_s < 0) {
+                cx_fmt(fail_tag, sizeof fail_tag, "check-budget-exceeded");
+                cx_fmt(fail_det, sizeof fail_det, "%s", detail);
+                failed_si = idx;
+                break;
+            }
+            if (cx_fmt(wres[idx], sizeof wres[idx], "%s/fc-st-%d-%d.res", use_tmp, (int)getpid(), idx)) {
+                cx_fmt(fail_tag, sizeof fail_tag, "chain-ready-failed");
+                cx_fmt(fail_det, sizeof fail_det, "stage=%s path-bound", stage_names[idx]);
+                failed_si = idx;
+                break;
+            }
+            pid_t cp = fork();
+            if (cp < 0) {
+                cx_fmt(fail_tag, sizeof fail_tag, "chain-ready-failed");
+                cx_fmt(fail_det, sizeof fail_det, "stage=%s fork-failed", stage_names[idx]);
+                failed_si = idx;
+                break;
+            }
+            if (cp == 0) {
+                sy_setpgid(0, 0);
+                long st0 = sy_now_ms();
+                char *av[16];
+                int ac = 0;
+                av[ac++] = "env"; av[ac++] = "-i";
+                av[ac++] = env_path; av[ac++] = env_home; av[ac++] = env_tmp; av[ac++] = env_ih;
+                if (env_owner[0]) av[ac++] = env_owner;
+                av[ac++] = "sh"; av[ac++] = uc; av[ac++] = "tools/chain-ready.cx"; av[ac++] = "--";
+                av[ac++] = "--repo"; av[ac++] = abs_repo; av[ac++] = "--stage"; av[ac++] = (char *)stage_names[idx];
+                av[ac] = 0; /* lint:allow R1-product runs target repo chain-ready under clean env -i */
+                np_result r = {0}; char why[200];
+                char out_buf[1400];
+                if (np_run(av, abs_repo, 0, bound_s, &r, why, sizeof why)) {
+                    char wt[64];
+                    if (strstr(why, "TimeoutExpired") != 0) cx_fmt(wt, sizeof wt, "chain-ready-stage-timeout:%s", stage_names[idx]);
+                    else cx_fmt(wt, sizeof wt, "chain-ready-failed");
+                    cx_fmt(out_buf, sizeof out_buf, "FAIL\t%ld\t%s\tstage=%s transport=%s\n",
+                           sy_now_ms() - st0, wt, stage_names[idx], why);
+                    (void)cx_write(wres[idx], out_buf, strlen(out_buf));
+                    np_free(&r);
+                    _exit(1);
+                }
+                int ready_yes = (r.out && r.outn > 0 &&
+                                 (tx_find(r.out, (long)r.outn, "READY=yes", 9) >= 0 ||
+                                  tx_find(r.out, (long)r.outn, "READY\tyes", 9) >= 0));
+                int has_fail = (r.out && r.outn > 0 &&
+                                (tx_find(r.out, (long)r.outn, "\tFAIL\t", 6) >= 0 ||
+                                 tx_find(r.out, (long)r.outn, "READY=no", 8) >= 0 ||
+                                 tx_find(r.out, (long)r.outn, "READY\tno", 8) >= 0));
+                int has_exp_row = (r.out && r.outn > 0 &&
+                                   tx_find(r.out, (long)r.outn, stage_expect_row[idx], (long)strlen(stage_expect_row[idx])) >= 0);
+                if (r.rc != 0 || !ready_yes || has_fail || !has_exp_row) {
+                    char mline[256];
+                    fc_first_match_line(r.out, r.outn, "\tFAIL\t", "REFUSE", mline, sizeof mline);
+                    if (!mline[0] && r.err && r.errn > 0) fc_first_match_line(r.err, r.errn, "REFUSE", "FAIL", mline, sizeof mline);
+                    cx_fmt(out_buf, sizeof out_buf, "FAIL\t%ld\tchain-ready-failed\tstage=%s rc=%d ready=%d exp_row=%d detail=%s\n",
+                           sy_now_ms() - st0, stage_names[idx], r.rc, ready_yes, has_exp_row, mline[0] ? mline : "-");
+                    (void)cx_write(wres[idx], out_buf, strlen(out_buf));
+                    np_free(&r);
+                    _exit(1);
+                }
+                cx_fmt(out_buf, sizeof out_buf, "OK\t%ld\n", sy_now_ms() - st0);
+                (void)cx_write(wres[idx], out_buf, strlen(out_buf));
+                np_free(&r);
+                _exit(0);
+            }
+            sy_setpgid(cp, cp);
+            wpids[idx] = cp;
+            active++;
         }
-        int ready_yes = (r.out && r.outn > 0 &&
-                         (tx_find(r.out, (long)r.outn, "READY=yes", 9) >= 0 ||
-                          tx_find(r.out, (long)r.outn, "READY\tyes", 9) >= 0));
-        int has_fail = (r.out && r.outn > 0 &&
-                        (tx_find(r.out, (long)r.outn, "\tFAIL\t", 6) >= 0 ||
-                         tx_find(r.out, (long)r.outn, "READY=no", 8) >= 0 ||
-                         tx_find(r.out, (long)r.outn, "READY\tno", 8) >= 0));
-        int has_exp_row = (r.out && r.outn > 0 &&
-                           tx_find(r.out, (long)r.outn, stage_expect_row[si], (long)strlen(stage_expect_row[si])) >= 0);
-        if (r.rc != 0 || !ready_yes || has_fail || !has_exp_row) {
-            char mline[256];
-            fc_first_match_line(r.out, r.outn, "\tFAIL\t", "REFUSE", mline, sizeof mline);
-            if (!mline[0] && r.err && r.errn > 0) fc_first_match_line(r.err, r.errn, "REFUSE", "FAIL", mline, sizeof mline);
-            cx_fmt(why_tag, 64, "chain-ready-failed");
-            cx_fmt(detail, cap, "stage=%s rc=%d ready=%d exp_row=%d detail=%s",
-                   stage_names[si], r.rc, ready_yes, has_exp_row, mline[0] ? mline : "-");
-            np_free(&r);
-            return -1;
+        if (failed_si >= 0) break;
+        int wst = 0;
+        pid_t got = waitpid(-1, &wst, 0);
+        if (got <= 0) {
+            if (errno == EINTR) continue;
+            cx_fmt(fail_tag, sizeof fail_tag, "chain-ready-failed");
+            cx_fmt(fail_det, sizeof fail_det, "waitpid-failed errno=%d", errno);
+            failed_si = 0;
+            break;
         }
-        np_free(&r);
-        printf("CHAIN_READY_STAGE\tstage=%s\tverdict=READY\telapsed_ms=%ld\n",
-               stage_names[si], sy_now_ms() - st0);
+        int hit = -1;
+        for (si = 0; si < 13; si++) if (wpids[si] == got) { hit = si; break; }
+        if (hit < 0) continue;
+        wpids[hit] = 0;
+        active--;
+        completed++;
+        wdone[hit] = 1;
+        size_t rn = 0;
+        char *rb = cx_read(wres[hit], &rn);
+        (void)sy_unlink(wres[hit]);
+        wres[hit][0] = 0;
+        if (WIFEXITED(wst) && WEXITSTATUS(wst) == 0 && rb && rn >= 3 && !memcmp(rb, "OK\t", 3)) {
+            int64_t ems = 0;
+            long ln = (long)rn;
+            while (ln > 0 && (rb[ln - 1] == '\n' || rb[ln - 1] == '\r')) ln--;
+            (void)tx_to_i64(rb + 3, ln - 3, 10, &ems);
+            welapsed[hit] = (long)ems;
+            printf("CHAIN_READY_STAGE\tstage=%s\tverdict=READY\trc=0\telapsed_ms=%ld\n",
+                   stage_names[hit], welapsed[hit]);
+            fflush(stdout);
+        } else {
+            failed_si = hit;
+            if (rb && rn > 5 && !memcmp(rb, "FAIL\t", 5)) {
+                long ln = (long)rn;
+                while (ln > 0 && (rb[ln - 1] == '\n' || rb[ln - 1] == '\r')) ln--;
+                long o1 = 0, l1 = 0, o2 = 0, l2 = 0, o3 = 0, l3 = 0;
+                int64_t ems = 0;
+                if (!tx_field(rb, ln, '\t', 1, &o1, &l1) && l1 > 0) (void)tx_to_i64(rb + o1, l1, 10, &ems);
+                if (!tx_field(rb, ln, '\t', 2, &o2, &l2) && l2 > 0) {
+                    if (l2 >= (long)sizeof fail_tag) l2 = (long)sizeof fail_tag - 1;
+                    mm_copy(fail_tag, sizeof fail_tag, rb + o2, (size_t)l2); fail_tag[l2] = 0;
+                } else cx_fmt(fail_tag, sizeof fail_tag, "chain-ready-failed");
+                if (!tx_field(rb, ln, '\t', 3, &o3, &l3) && l3 > 0) {
+                    long rem = ln - o3;
+                    if (rem >= (long)sizeof fail_det) rem = (long)sizeof fail_det - 1;
+                    mm_copy(fail_det, sizeof fail_det, rb + o3, (size_t)rem); fail_det[rem] = 0;
+                } else cx_fmt(fail_det, sizeof fail_det, "stage=%s failed", stage_names[hit]);
+                printf("CHAIN_READY_STAGE\tstage=%s\tverdict=FAIL\trc=1\telapsed_ms=%ld\n",
+                       stage_names[hit], (long)ems);
+                fflush(stdout);
+            } else {
+                cx_fmt(fail_tag, sizeof fail_tag, "chain-ready-failed");
+                cx_fmt(fail_det, sizeof fail_det, "stage=%s worker-exit=%d", stage_names[hit], wst);
+            }
+        }
+        if (rb) free(rb);
+    }
+    if (failed_si >= 0) {
+        for (si = 0; si < 13; si++) {
+            if (wpids[si] > 0) {
+                (void)kill(-wpids[si], SIGKILL);
+                (void)kill(wpids[si], SIGKILL);
+                (void)waitpid(wpids[si], 0, 0);
+                wpids[si] = 0;
+            }
+            if (wres[si][0]) { (void)sy_unlink(wres[si]); wres[si][0] = 0; }
+        }
+        cx_fmt(why_tag, 64, "%s", fail_tag[0] ? fail_tag : "chain-ready-failed");
+        cx_fmt(detail, cap, "%s", fail_det[0] ? fail_det : "-");
+        return -1;
     }
     char rev[128];
     cx_fmt(rev, sizeof rev, "unknown");
@@ -1431,11 +1607,12 @@ static int fc_do_cut(const char *repo, const char *ver, const char *topic, const
             "a_files_cap=%ld\n"
             "freeze_at=TBD\n\n"
             "## \xe7\x9b\xae\xe6\xa0\x87\xe4\xb8\x8e\xe8\x8c\x83\xe5\x9b\xb4\n\n"
-            "- \xe5\x89\x8d\xe7\xbd\xae\xe7\x89\x88\xe6\x9c\xac %s \xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80, \xe5\x9c\xa8\xe7\x8b\xac\xe7\xab\x8b\xe7\x89\x88\xe6\x9c\xac\xe5\xb7\xa5\xe4\xbd\x9c\xe6\xa0\x91\xe5\xbc\x80\xe5\xb1\x95 %s\xe3\x80\x82\n\n"
+            "- \xe5\x89\x8d\xe7\xbd\xae\xe7\x89\x88\xe6\x9c\xac %s %s, \xe5\x9c\xa8\xe7\x8b\xac\xe7\xab\x8b\xe7\x89\x88\xe6\x9c\xac\xe5\xb7\xa5\xe4\xbd\x9c\xe6\xa0\x91\xe5\xbc\x80\xe5\xb1\x95 %s\xe3\x80\x82\n\n"
             "## \xe9\xaa\x8c\xe6\x94\xb6\xe4\xb8\x8e\xe5\x9b\x9e\xe6\xbb\x9a\n\n"
             "- \xe9\x97\xa8\xe7\xa6\x81: verseq-gen.cx -- --check, chain-ready.cx \xe5\x85\xa8\xe9\x87\x8f\xe9\x80\x9a\xe8\xbf\x87\xe3\x80\x82\n"
             "- \xe5\x9b\x9e\xe6\xbb\x9a (`plans/v%s.md`): \xe8\x8b\xa5\xe9\xaa\x8c\xe6\x94\xb6\xe6\x9c\xaa\xe8\xbf\x87, \xe6\x8c\x89 C0b -> C0a \xe9\x80\x86\xe5\xba\x8f\xe5\x9b\x9e\xe9\x80\x80\xe5\xb9\xb6\xe9\x87\x8d\xe8\xb7\x91 verseq-gen.cx -- --check\xe3\x80\x82\n",
-            ver, topic, planned_units, eff_ac, a_files_cap, prev_show, ver, ver);
+            ver, topic, planned_units, eff_ac, a_files_cap,
+            prev_show, seq.pending_ver[0] ? "\xe5\x8f\x91\xe5\xb8\x83\xe4\xb8\xad" : "\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80", ver, ver);
         if (sy_write_atomic(txn.plan_p, plan_buf, strlen(plan_buf), 0644)) return fc_fail_rb(&txn, no_commit, "write-plan-failed", txn.plan_p);
     }
 

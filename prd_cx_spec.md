@@ -421,10 +421,4 @@ int main(int argc, char **argv) {
 - `lnx/osx/win` 列:`impl` 已实现;`refuse:原因` 调用返回该错误,不模拟;`unverified` 未实测。跨目标前先看这三列。
 - 改面流程:加或改 `build/std-surface.tsv` 的行 -> `tools/layer-api.cx --bump` 判类升版 -> `tools/surface-doc-gen.cx` 重生 `docs/cx/api`;检查 `tools/check-std-surface.cx`(本文未跑这三条,UNVERIFIED)。
 - 设计依据与参照调研:[docs/cx/design-core.md](docs/cx/design-core.md)、`docs/cx/ref-rust.md`、`ref-node.md`、`ref-quickjs.md`、`ref-cpython.md`;模块与层的展开讨论:[plans/cx-modules.md](plans/cx-modules.md)、[plans/cx-layers.md](plans/cx-layers.md)。
-
-## 9 核对记录
-
-- 速查函数名共 119 个,逐个执行 `cat build/layer-api/*.tsv | grep -c "^NAME<TAB>"`:ok=119、bad=0。
-- 同一批名字在 `build/std-surface.tsv` 第 2 列精确匹配:117 个有行;`sy_sock_poll` 无行(已在 4.8 注明);`tx_fmt` 无行,故未列入速查。
-- 「页」列用 `grep -l "^| NAME |" docs/cx/api/*.md` 抽查 17 个名字,归属与表一致;`sy_sock_poll` 无页。
-- UNVERIFIED 汇总:osx/win 行为;`dock` 带参数写法;`check-cx-layers` 当前结果;`affected --run`;网络收发与 accept 超时;改面三条命令;gcc_cx、clang_cx 宿主。
+- 速查表的早期人工核对与当时未验证项见[历史记录](archive/prd-records-2026-11-28.md)。

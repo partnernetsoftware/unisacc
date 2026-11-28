@@ -36,7 +36,9 @@ static void put(const char *rel, const char *body) {
 }
 static int run_mv(const char *branch, const char *rules, const char *work) {
     char cmd[3000];
-    cx_fmt(cmd, sizeof cmd, "cd %s && sh ./unisacc.com tools/merge-version.cx -- preview --repo %s/repo --base main --branch %s --rules %s/%s --work %s/%s 2>&1", root, T, branch, T, rules, T, work);
+    const char *tool = sy_env_or("CHECK_MERGE_VERSION_SRC", "tools/merge-version.cx");
+    if (cx_fmt(cmd, sizeof cmd, "cd %s && sh ./unisacc.com '%s' -- preview --repo %s/repo --base main --branch %s --rules %s/%s --work %s/%s 2>&1",
+               root, tool, T, branch, T, rules, T, work)) return 2;
     return sh(cmd);
 }
 static int git_show(const char *tree, const char *path) {
@@ -70,7 +72,9 @@ int main(void) {
     CK(rc == 0 && tk_has(out, "REPO_OK"), "synthetic-repo-built");
     const char *rules_head = "# id\tbranch\tpath\twhen\taction\tevidence\n";
     char rules[2000];
-    cx_fmt(rules, sizeof rules, "%sr-derive\tfeat*\tderive.cx\tconflict\ttake-ours\tfixture\nr-table\t*\ttable.tsv\tconflict\tunion\tfixture\nr-trap\tfeat*\ttrap.cx\talways\ttake-theirs\tfixture\nr-del\tfeat*\tdel.cx\talways\ttake-theirs\tfixture\n", rules_head);
+    cx_fmt(rules, sizeof rules, "%sr-derive\tfeat*\tderive.cx\tconflict\ttake-ours\tfixture\nr-table\t*\ttable.tsv\tconflict\tunion\tfixture\n"
+        "r-trap\tfeat\ttrap.cx\talways\ttake-theirs\tfixture\nr-del\tfeat\tdel.cx\talways\ttake-theirs\tfixture\n"
+        "r-trap-2\tfeat2\ttrap.cx\talways\ttake-theirs\tfixture\nr-del-2\tfeat2\tdel.cx\talways\ttake-theirs\tfixture\n", rules_head);
     put("rules.tsv", rules);
     char before[200];
     sh("true");
@@ -131,13 +135,13 @@ int main(void) {
     CK(tk_has(out, "0\n") && !tk_has(out, "worktrees"), "removing-the-work-dir-leaves-the-shared-repo-clean");
 
     /* mutations */
-    cx_fmt(rules, sizeof rules, "%sr-derive\tfeat*\tderive.cx\tconflict\ttake-ours\tfixture\nr-table\t*\ttable.tsv\tconflict\tunion\tfixture\nr-del\tfeat*\tdel.cx\talways\ttake-theirs\tfixture\n", rules_head);
+    cx_fmt(rules, sizeof rules, "%sr-derive\tfeat*\tderive.cx\tconflict\ttake-ours\tfixture\nr-table\t*\ttable.tsv\tconflict\tunion\tfixture\nr-del\tfeat2\tdel.cx\talways\ttake-theirs\tfixture\n", rules_head);
     put("rules-no-trap.tsv", rules);
     rc = run_mv("feat2", "rules-no-trap.tsv", "w3");
     tree_of(tree);
     git_show(tree, "trap.cx");
     CK(tk_has(out, "MAIN-T2"), "mutation-no-trap-row-silently-keeps-the-other-side");
-    cx_fmt(rules, sizeof rules, "%sr-table\t*\ttable.tsv\tconflict\tunion\tfixture\nr-trap\tfeat*\ttrap.cx\talways\ttake-theirs\tfixture\nr-del\tfeat*\tdel.cx\talways\ttake-theirs\tfixture\n", rules_head);
+    cx_fmt(rules, sizeof rules, "%sr-table\t*\ttable.tsv\tconflict\tunion\tfixture\nr-trap\tfeat2\ttrap.cx\talways\ttake-theirs\tfixture\nr-del\tfeat2\tdel.cx\talways\ttake-theirs\tfixture\n", rules_head);
     put("rules-no-derive.tsv", rules);
     rc = run_mv("feat2", "rules-no-derive.tsv", "w4");
     CK(rc == 1 && tk_has(out, "MERGE_PATH\tderive.cx\tneeds-human") && tk_has(out, "verdict=NEEDS_HUMAN"), "mutation-no-derive-row-needs-human");
@@ -147,6 +151,28 @@ int main(void) {
     put("rules-bad.tsv", rules);
     rc = run_mv("feat2", "rules-bad.tsv", "w6");
     CK(rc == 2 && tk_has(out, "unknown rule action"), "unknown-rule-action-refused-rc2");
+
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s/repo' branch v0.1.10 feat2", T) || sh(cmd)) return 2;
+    const char *base_rules =
+        "base\t*\tderive.cx\tconflict\ttake-ours\tfixture\n"
+        "table\t*\ttable.tsv\tconflict\tunion\tfixture\n"
+        "del\tv0.1.10\tdel.cx\talways\ttake-theirs\tfixture\n";
+    if (cx_fmt(rules, sizeof rules, "%strap\t>=v0.0.96\ttrap.cx\talways\ttake-theirs\tfixture\tuntil=v0.0.96\n", base_rules)) return 2;
+    put("rules-expired.tsv", rules);
+    rc = run_mv("v0.1.10", "rules-expired.tsv", "expired");
+    char expired_idx[700];
+    if (cx_fmt(expired_idx, sizeof expired_idx, "%s/expired/idx", T)) return 2;
+    CK(rc == 2 && tk_has(out, "REFUSE\tmerge-rule-expired\trule=trap\tbranch=v0.1.10") &&
+       !tk_has(out, "force-branch") && sy_exists(expired_idx) == 0, "expired-trap-refuses-before-forcing-branch");
+    if (cx_fmt(rules, sizeof rules, "%strap\tv0.0.96\ttrap.cx\talways\ttake-theirs\tfixture\tuntil=v0.0.96\n", base_rules)) return 2;
+    put("rules-retired.tsv", rules);
+    rc = run_mv("v0.1.10", "rules-retired.tsv", "retired");
+    tree_of(tree);
+    CK(rc == 0 && strlen(tree) == 40 && !tk_has(out, "MERGE_PATH\ttrap.cx\t") &&
+       !git_show(tree, "trap.cx") && tk_has(out, "MAIN-T2"), "retired-trap-preserves-change-on-main");
+    put("rules-unbounded.tsv", "trap\t*\ttrap.cx\talways\ttake-theirs\tfixture\n");
+    rc = run_mv("v0.1.10", "rules-unbounded.tsv", "unbounded");
+    CK(rc == 2 && tk_has(out, "REFUSE\tmerge-rule-lifetime-invalid\trule=trap"), "unbounded-trap-refused");
 
     /* derive gates on a repository with a fake derive.cx and ref-job-paths.cx that log their calls into the checkout: order of warm-up and full check,
      * a failed warm-up not deciding the verdict, a drift not retried, the baseline step only after a good derive-write, the load precheck */
@@ -214,7 +240,7 @@ int main(void) {
         CK(strstr(out, "No such file") != 0, "refused-gate-ran-nothing");
     }
     /* branch patterns: ">=vA.B.C" is a version line and newer (numeric: v0.0.100 is newer than v0.0.96), an odd branch name is matched so a trap cannot be switched off by it */
-    put("rules-since.tsv", "# id\tbranch\tpath\twhen\taction\tevidence\ns1\t>=v0.0.96\tsince.cx\talways\ttake-theirs\tfixture\ns2\tfeat*\tfeatonly.cx\tconflict\ttake-ours\tfixture\ns3\t>=v0.0\tbad.cx\tconflict\ttake-ours\tfixture\n");
+    put("rules-since.tsv", "# id\tbranch\tpath\twhen\taction\tevidence\ns1\t>=v0.0.96\tsince.cx\tconflict\ttake-theirs\tfixture\ns2\tfeat*\tfeatonly.cx\tconflict\ttake-ours\tfixture\ns3\t>=v0.0\tbad.cx\tconflict\ttake-ours\tfixture\n");
     {
         static const char *br[5] = {"v0.0.100", "v0.0.95", "v0.0.96", "feat2", "v0.0.96.1"};
         static const char *want[5] = {"MERGE_RULES\tbranch=v0.0.100\trows=1", "MERGE_RULES\tbranch=v0.0.95\trows=0", "MERGE_RULES\tbranch=v0.0.96\trows=1", "MERGE_RULES\tbranch=feat2\trows=2", "MERGE_RULES\tbranch=v0.0.96.1\trows=1"};
