@@ -10,10 +10,35 @@ static int phase_at(const char *name){for(int i=0;i<cf_p3_count();i++)if(!strcmp
 static void path(char p[4400],const char *a,const char *b){if(cx_fmt(p,4400,"%s/%s",a,b))die("path bound");}
 static int run(const char *bin,const char *cwd,const char *mode,const char *marker){char *v[]={(char *)bin,(char *)mode,0};pr_result r;int e=pr_run("chain facts generator",v,cwd,0,10,&r);int rc=e||r.residue?-1:r.rc;if(marker&&(!r.out||!strstr(r.out,marker))&&(!r.err||!strstr(r.err,marker)))rc=-1;pr_free(&r);return rc;}
 static int same(const char *p,const char *s,size_t n){size_t z;char *b=cx_read(p,&z);int ok=b&&n==z&&!memcmp(b,s,n);free(b);return ok;}
+static const char *function_line(const char *text, const char *name) {
+    size_t name_n = strlen(name);
+    for (const char *line = text; *line;) {
+        const char *end = strchr(line, '\n');
+        if (!end) return 0;
+        size_t n = end - line;
+        const char *start = 0;
+        if (n >= 4 && !memcmp(line, "int ", 4)) start = line + 4;
+        if (n >= 12 && !memcmp(line, "const char *", 12)) start = line + 12;
+        if (start && end - start > name_n && start[name_n] == '(' &&
+            !memcmp(start, name, name_n)) return line;
+        line = end + 1;
+    }
+    return 0;
+}
 int main(int argc,char **argv){
  if(argc!=4||argv[1][0]!='/'||argv[2][0]!='/'||argv[3][0]!='/')die("usage ROOT ABS_NEW_OUT ABS_GENERATOR_BIN");
  char facts[4400],lib[4400],p[4400];size_t fn,ln;path(p,argv[1],"build/chain-facts.tsv");char *f=cx_read(p,&fn);path(p,argv[1],"tools/cxlib/chainfacts.cx");char *l=cx_read(p,&ln);if(!f||!l)die("source facts");
  if(sy_mkdir(argv[2],0700))die("exclusive output");path(p,argv[2],"build");if(sy_mkdir(p,0700))die("build directory");path(p,argv[2],"tools");if(sy_mkdir(p,0700))die("tools directory");path(p,argv[2],"tools/cxlib");if(sy_mkdir(p,0700))die("library directory");path(facts,argv[2],"build/chain-facts.tsv");path(lib,argv[2],"tools/cxlib/chainfacts.cx");if(cx_write(facts,f,fn)||cx_write(lib,l,ln))die("fixture copy");
+ /* The generator resolves guest_source from the authoritative tape table. */
+ path(p, argv[1], "exec/facts/tape-units.tsv");
+ size_t tape_n;
+ char *tape = cx_read(p, &tape_n);
+ if (!tape) die("source tape units");
+ path(p, argv[2], "exec/facts");
+ if (sy_mkdir_all(p, 0700)) die("exec facts directory");
+ path(p, argv[2], "exec/facts/tape-units.tsv");
+ if (cx_write(p, tape, tape_n)) die("fixture tape units");
+ free(tape);
  ck(run(argv[3],argv[1],"--check","CHAIN_FACTS\tstatus=CHECK")==0,"check-tree");
  ck(run(argv[3],argv[2],"--check","CHAIN_FACTS\tstatus=CHECK")==0,"check-copy");
  ck(run(argv[3],argv[2],"--write","CHAIN_FACTS\tstatus=WRITE")==0&&same(lib,l,ln),"write-deterministic");
@@ -25,6 +50,25 @@ int main(int argc,char **argv){
  ck(run(argv[3],argv[2],"--check","chain-facts-gen: DIFF")==1&&same(lib,mutated,ln),"output-drift-refused-no-write");
  ck(run(argv[3],argv[2],"--write","CHAIN_FACTS\tstatus=WRITE")==0&&same(lib,l,ln),"write-repairs-derived-library");
  ck(run(argv[3],argv[2],"--check","CHAIN_FACTS\tstatus=CHECK")==0,"check-repaired");
+ {
+     const char *definition = function_line(l, "cf_tu_target");
+     const char *caller = function_line(l, "cf_tu_count_for");
+     if (!definition || !caller) die("find definition-order fixture lines");
+     const char *definition_end = strchr(definition, '\n');
+     const char *caller_end = strchr(caller, '\n');
+     if (!definition_end || !caller_end || definition_end + 1 != caller)
+         die("expected adjacent target definition and caller");
+     long caller_n = caller_end + 1 - caller;
+     long definition_n = caller - definition;
+     long start = definition - l;
+     if (mm_copy(mutated, ln, l, ln) ||
+         mm_copy(mutated + start, ln - start, caller, caller_n) ||
+         mm_copy(mutated + start + caller_n, ln - start - caller_n, definition, definition_n) ||
+         cx_write(lib, mutated, ln)) die("swap target definition and caller");
+     ck(run(argv[3], argv[2], "--check", "REFUSE cf-definition-order name=cf_tu_target") == 1 &&
+        same(lib, mutated, ln), "target-definition-after-call-refused");
+     if (cx_write(lib, l, ln)) die("restore definition order");
+ }
  ck(cf_root_count()==45&&cf_p3_count()==47&&cf_net_count()==42&&cf_tool_count()==5,"baseline-counts");
  {int last_guard=-1,first_op=cf_p3_count(),last_op=-1,ops=0,models=phase_at("models");
   for(int i=0;i<cf_p3_count();i++){const char *q=cf_p3_phase(i);if(!strncmp(q,"guard-",6))last_guard=i;if(!strncmp(q,"opguard-",8)){ops++;if(i<first_op)first_op=i;last_op=i;}}
