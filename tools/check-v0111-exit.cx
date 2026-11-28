@@ -76,8 +76,10 @@ static const char *const gate_targets[] = {
 };
 static const char *const gate_headers[] = {
     "unit\troot_key\tm1_source\tguest_source\tabi_tag\tguest_sym\tmax_ret\tbudget\trefuse_tag\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64",
-    "target\texecutor\ttape_dir\tmanifest_key\ttapemode_key\tslice_prefix\thoststub_bind_sym\thoststub_sym\trun_sym\tabi_tag\tstatus"
+    "target\texecutor\ttape_dir\tmanifest_key\ttapemode_key\tslice_prefix\thoststub_bind_sym\thoststub_sym\trun_sym\tabi_tag"
 };
+static const char *const gate_measure_header =
+    "target\tape_sha256\tci_run_id\tworkflow\tverdict\tmeasured_at";
 
 static int gate_fields(const char *line, long n, int expected) {
     int fields = 1;
@@ -119,21 +121,14 @@ static int gate_table(const char *data, long size, int executor, int report) {
             header = 1;
             continue;
         }
-        if (!gate_fields(line, n, executor ? 11 : 15))
+        if (!gate_fields(line, n, executor ? 10 : 15))
             return gate_refuse(report, table, "bad-row", row);
         int key = 0;
         while (key < 6 && !gate_value(line, n, 0, keys[key])) key++;
         if (key == 6 || (seen & (1 << key)))
             return gate_refuse(report, table, "unknown-or-duplicate-row", row);
         seen |= 1 << key;
-        if (executor) {
-            if (!gate_value(line, n, 10, "PREPARED")) {
-                if (report)
-                    sy_printf("FAIL\texecutor-selection\t%s\ttarget=%s\n",
-                              gate_value(line, n, 10, "UNMEASURED") ? "UNMEASURED" : "invalid-status", keys[key]);
-                failed++;
-            }
-        } else {
+        if (!executor) {
             for (int target = 0; target < 6; target++) {
                 const char *want = target < 2 ? gate_lnx_stage[key] : "S2";
                 if (gate_value(line, n, 9 + target, want)) cells++;
@@ -152,6 +147,65 @@ static int gate_table(const char *data, long size, int executor, int report) {
     return failed;
 }
 
+/* Six targets each need a row bound to the candidate ape sha with verdict PASS and a ci_run_id.
+ * Returns the number of targets without such a row (0 = green). */
+static int gate_measure(const char *data, long size, const char *sha, int report) {
+    int ok = 0, header = 0, failed = 0;
+    for (long at = 0; at < size;) {
+        long n = tx_chr(data + at, size - at, '\n');
+        if (n < 0) n = size - at;
+        const char *line = data + at;
+        at += n + 1;
+        if (n && line[n - 1] == '\r') n--;
+        if (!n || line[0] == '#') continue;
+        if (!header) {
+            if (!tx_same(line, n, gate_measure_header, tx_len(gate_measure_header, 256))) return 6;
+            header = 1;
+            continue;
+        }
+        long off, len;
+        int key = 0;
+        while (key < 6 && !gate_value(line, n, 0, gate_targets[key])) key++;
+        if (key == 6) continue;
+        if (tx_field(line, n, '\t', 1, &off, &len) || len != 64 || !tx_same(line + off, len, sha, tx_len(sha, 128))) continue;
+        if (tx_field(line, n, '\t', 2, &off, &len) || len <= 0) continue;
+        if (!gate_value(line, n, 4, "PASS")) continue;
+        ok |= 1 << key;
+    }
+    for (int key = 0; key < 6; key++)
+        if (!(ok & (1 << key))) {
+            if (report) sy_printf("FAIL\texecutor-measure\tmissing-or-mismatched\ttarget=%s\n", gate_targets[key]);
+            failed++;
+        }
+    return failed;
+}
+
+static int gate_candidate_sha(char *out, int cap) {
+    unsigned char *data = 0; int64_t size = 0; int rc = 1;
+    if (sy_read_file("release/candidate.tsv", &data, &size, 1 << 20) || !data) return 1;
+    long n1 = tx_chr((const char *)data, size, '\n');
+    if (n1 >= 0 && n1 + 1 < size) {
+        const char *l = (const char *)data + n1 + 1; long ln = size - n1 - 1, off, len;
+        long e = tx_chr(l, ln, '\n'); if (e >= 0) ln = e;
+        if (!tx_field(l, ln, '\t', 8, &off, &len) && len > 0 && len < cap) {
+            for (long i = 0; i < len; i++) out[i] = l[off + i];
+            out[len] = 0; rc = 0;
+        }
+    }
+    free(data);
+    return rc;
+}
+
+static int gate_measure_file(const char *sha) {
+    unsigned char *data = 0; int64_t size = 0;
+    if (sy_read_file("build/executor-measure.tsv", &data, &size, 1 << 20) || !data)
+        return gate_refuse(1, "executor-measure", "unreadable", 0);
+    int failed = gate_measure((const char *)data, size, sha, 1);
+    free(data);
+    if (!failed) sy_printf("PASS\texecutor-measure\ttargets=6\n");
+    return failed;
+}
+
 static int gate_file(const char *path, int executor) {
     unsigned char *data = 0;
     int64_t size = 0;
@@ -162,7 +216,63 @@ static int gate_file(const char *path, int executor) {
     return failed;
 }
 
+static void gate_measure_self_test(void) {
+    char t[4096], sha[65], bad[65];
+    mm_fill(sha, 65, 'a', 64); sha[64] = 0;
+    mm_fill(bad, 65, 'a', 64); bad[64] = 0; bad[10] = 'b';
+    for (int mut = 0; mut < 6; mut++) {
+        long n = 0;
+        if (cx_fmt(t, sizeof t, "%s\n", gate_measure_header)) { ck(0, "measure-fixture"); return; }
+        n = tx_len(t, sizeof t);
+        for (int i = 0; i < 6; i++) {
+            if (mut == 2 && i == 5) continue;
+            if (cx_fmt(t + n, sizeof t - n, "%s\t%s\t%s\twf\t%s\t2026-11-29\n", gate_targets[i],
+                       (mut == 1 && i == 3) ? bad : sha, (mut == 3 && i == 2) ? "" : "99",
+                       (mut == 4 && i == 1) ? "FAIL" : "PASS")) { ck(0, "measure-fixture"); return; }
+            n += tx_len(t + n, sizeof t - n);
+        }
+        if (mut == 5) n = tx_len(gate_measure_header, 256) + 1;
+        int r = gate_measure(t, n, sha, 0);
+        static const char *const nm[] = {"measure-six-pass-valid", "measure-wrong-sha-refused", "measure-missing-target-refused",
+            "measure-empty-ci-run-id-refused", "measure-verdict-not-pass-refused", "measure-no-rows-six-red"};
+        ck(mut == 0 ? r == 0 : mut == 5 ? r == 6 : r == 1, nm[mut]);
+    }
+}
+
+/* A measurement row must not change the generated product table. */
+static void gate_product_identity_test(void) {
+    unsigned char *orig = 0, *a = 0, *b = 0; int64_t on = 0, an = 0, bn = 0; char *o = 0; size_t q = 0; char tmp[4096], pa[4200], pb[4200];
+    if (sr_scratch("check-v0111-exit-gen", tmp, (int)sizeof tmp) != 0) { ck(0, "measure-row-keeps-product-table-bytes"); return; }
+    cx_fmt(pa, sizeof pa, "%s/a.cx", tmp); cx_fmt(pb, sizeof pb, "%s/b.cx", tmp);
+    char c1[600], c2[600];
+    cx_fmt(c1, sizeof c1, "sh ./unisacc.com tools/executor-selection-gen.cx -- --write --out '%s'", pa);
+    cx_fmt(c2, sizeof c2, "sh ./unisacc.com tools/executor-selection-gen.cx -- --write --out '%s'", pb);
+    int ok = !sy_read_file("build/executor-measure.tsv", &orig, &on, 1 << 20) && orig;
+    ok = ok && cx_run_timeout(c1, 30, &o, &q) == 0;
+    free(o); o = 0;
+    if (ok) {
+        char *ext = (char *)malloc((size_t)on + 256);
+        if (!ext) ok = 0;
+        else {
+            for (int64_t i = 0; i < on; i++) ext[i] = (char)orig[i];
+            cx_fmt(ext + on, 256, "lnx-x86_64\t%s\t7\twf\tPASS\t2026-11-29\n", "0123456789012345678901234567890123456789012345678901234567890123");
+            ok = !sy_write_file("build/executor-measure.tsv", ext, (size_t)(on + tx_len(ext + on, 256)), 0644);
+            free(ext);
+            ok = ok && cx_run_timeout(c2, 30, &o, &q) == 0;
+            free(o);
+            (void)sy_write_file("build/executor-measure.tsv", orig, (size_t)on, 0644);
+        }
+    }
+    ok = ok && !sy_read_file(pa, &a, &an, 1 << 20) && !sy_read_file(pb, &b, &bn, 1 << 20) && an == bn && a && b && an > 0;
+    for (int64_t i = 0; ok && i < an; i++) if (a[i] != b[i]) ok = 0;
+    free(orig); free(a); free(b);
+    (void)sy_unlink(pa); (void)sy_unlink(pb);
+    ck(ok, "measure-row-keeps-product-table-bytes");
+}
+
 static void gate_self_test(void) {
+    gate_measure_self_test();
+    gate_product_identity_test();
     char tape[2048], executors[2048];
     long tn = tx_len(gate_headers[0], 256), en = tx_len(gate_headers[1], 256);
     long tape_header = tn;
@@ -178,8 +288,8 @@ static void gate_self_test(void) {
         long start = tn;
         if (cx_fmt(tape + tn, sizeof tape - tn, "%s\tk\ta\tb\tc\td\t1\t2\te\t%s\t%s\tS2\tS2\tS2\tS2\n",
                    gate_units[i], gate_lnx_stage[i], gate_lnx_stage[i]) ||
-            cx_fmt(executors + en, sizeof executors - en, "%s\te\ta\tb\tc\td\te\tf\tg\th\t%s\n",
-                   gate_targets[i], i == 5 ? "UNMEASURED" : "PREPARED")) {
+            cx_fmt(executors + en, sizeof executors - en, "%s\te\ta\tb\tc\td\te\tf\tg\th\n",
+                   gate_targets[i])) {
             ck(0, "six-slice-fixtures-built");
             return;
         }
@@ -187,7 +297,7 @@ static void gate_self_test(void) {
         en += tx_len(executors + en, sizeof executors - en);
         if (!i) first_cell = start + tx_find(tape + start, tn - start, "S3", 2) + 1;
         if (i == 4) path_cell = start + tx_find(tape + start, tn - start, "S2", 2) + 1;
-        if (i == 5) first_status = en - 11;
+
     }
     ck(gate_table(tape, tn, 0, 0) == 0, "six-slice-valid-matrix");
     char saved = tape[first_cell];
@@ -201,18 +311,22 @@ static void gate_self_test(void) {
     long cut = tn - 1;
     while (cut > tape_header && tape[cut - 1] != '\n') cut--;
     ck(gate_table(tape, cut, 0, 0) == 1, "six-slice-deleted-row-refused");
-    ck(gate_table(executors, en, 1, 0) == 1, "six-slice-UNMEASURED-refused");
-    if (cx_fmt(executors + first_status, sizeof executors - first_status, "PREPARED\n")) {
-        ck(0, "six-slice-prepared-executors");
-        return;
+    ck(gate_table(executors, en, 1, 0) == 0, "six-slice-executor-facts-valid");
+    {
+        long ecut = en - 1;
+        while (ecut > 0 && executors[ecut - 1] != '\n') ecut--;
+        ck(gate_table(executors, ecut, 1, 0) == 1, "six-slice-executor-deleted-row-refused");
     }
-    ck(gate_table(executors, first_status + 9, 1, 0) == 0, "six-slice-prepared-executors");
 }
 
 int main(int argc, char **argv) {
-    if (argc == 1) {
+    if (argc == 1 || (argc == 3 && !strcmp(argv[1], "--candidate-sha"))) {
+        char sha[128];
+        if (argc == 3) { if (tx_len(argv[2], 128) >= 128) return 2; cx_fmt(sha, sizeof sha, "%s", argv[2]); }
+        else if (gate_candidate_sha(sha, sizeof sha)) { sy_printf("FAIL\texecutor-measure\tno-candidate-sha\n"); return 1; }
         int failed = gate_file("exec/facts/tape-units.tsv", 0);
         failed += gate_file("exec/facts/executor-selection.tsv", 1);
+        failed += gate_measure_file(sha);
         sy_printf("CHECK_V0111_EXIT\tfailed=%d\n", failed);
         return failed != 0;
     }
