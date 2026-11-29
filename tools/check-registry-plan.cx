@@ -1,0 +1,106 @@
+#pragma unisa use cxlib.netpack
+#pragma unisa use sys.env
+#pragma unisa use sys.fs
+#pragma unisa use sys.io
+#pragma unisa use sys.posix
+#pragma unisa use text.text
+
+static const char *const batch_table =
+    "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+    "a\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttests/a.cx\t-\tinterfaces.registry-plan-a\trc0:CHECK_A\tproduct\tcommit\n"
+    "b\tIMPLEMENTED\tinterfaces\ttests/b.cx\tSOURCE\tlnx/x86_64\t55\t-\ttests/b.cx\t-\tinterfaces.registry-plan-b\trc0:CHECK_B\tproduct\tcommit\n";
+static const char *const coverage_table =
+    "id\tlayer\timplementation\texpected_or_gap\tsource\n"
+    "interfaces.registry-plan-a\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tplan fixture a\ttests/a.cx\n"
+    "interfaces.registry-plan-b\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tplan fixture b\ttests/b.cx\n";
+static const char *const driver_source = "#!/bin/sh\nprintf '0\\t%s\\n' \"$2\"\n";
+static const char *const changed_driver = "#!/bin/sh\nprintf '0\\t%s\\n' \"$2\"\n# changed bytes\n";
+static const char *const empty_driver = "#!/bin/sh\nexit 0\n";
+static const char *const source = "int main(void) { return 0; }\n";
+static const char *const changed_source = "int main(void) { return 1; }\n";
+
+static int store(const char *path, const char *bytes) {
+    return sy_write_atomic(path, bytes, (long)strlen(bytes), 0600);
+}
+
+static int invoke(char *const av[], const char *root, int rc, const char *required,
+                  const char *capture) {
+    np_result result = {0};
+    char why[160] = "";
+    int ok = !np_run(av, root, 0, 5, &result, why, sizeof why) &&
+        result.rc == rc && !result.residue && result.out && strstr(result.out, required);
+    if (result.out) fputs(result.out, stdout);
+    if (result.err) fputs(result.err, stderr);
+    if (ok && capture) {
+        const char *row = strstr(result.out, "REGISTRY_PLAN_RECEIPT\tv2\t");
+        const char *end = row ? strchr(row, '\n') : 0;
+        ok = end && !sy_write_atomic(capture, row, (long)(end - row + 1), 0600);
+    }
+    np_free(&result);
+    return ok;
+}
+
+static int mark(const char *name, int passed) {
+    printf("%s\t%s\n", passed ? "PASS" : "FAIL", name);
+    return !passed;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2 || argv[1][0] != '/') return 2;
+    char tmp[4096], root[4200], receipts[4200], driver[4200], path[4300];
+    char first[4300], second[4300], file[4300], plan[4300];
+    if (sy_mkdtemp(sy_tmpdir(), "check-registry-plan-", tmp, sizeof tmp)) return 2;
+    int failed = 1;
+    if (cx_fmt(root, sizeof root, "%s/root", tmp) || cx_fmt(receipts, sizeof receipts, "%s/receipts", tmp) ||
+        cx_fmt(driver, sizeof driver, "%s/driver.sh", tmp) || sy_mkdir(root, 0700) ||
+        sy_mkdir(receipts, 0700) || store(driver, driver_source)) goto done;
+    const char *dirs[] = {"cx", "ext", "src", "tools", "tests", "include"};
+    for (int i = 0; i < 6; i++)
+        if (cx_fmt(path, sizeof path, "%s/%s", root, dirs[i]) || sy_mkdir(path, 0700)) goto done;
+    const char *names[] = {"cxroot.tsv", "tests/batches.tsv", "tests/coverage.tsv", "tests/a.cx", "tests/b.cx", "tests/run-batch.cx"};
+    const char *contents[] = {"CXROOT1\n", batch_table, coverage_table, source, source, source};
+    for (int i = 0; i < 6; i++)
+        if (cx_fmt(path, sizeof path, "%s/%s", root, names[i]) || store(path, contents[i])) goto done;
+    if (cx_fmt(first, sizeof first, "%s/0.tsv", receipts) ||
+        cx_fmt(second, sizeof second, "%s/1.tsv", receipts) ||
+        cx_fmt(file, sizeof file, "%s/tests/a.cx", root) ||
+        cx_fmt(plan, sizeof plan, "%s/1.plan", receipts)) goto done;
+    char *a[] = {argv[1], "--registry-plan", "0", "2", driver, receipts, 0};
+    char *b[] = {argv[1], "--registry-plan", "1", "2", driver, receipts, 0};
+    char *merge[] = {argv[1], "--registry-plan-merge", "2", driver, receipts, 0};
+    const char *pass = "REGISTRY_PLAN_MERGE\tPASS\t";
+    const char *bad_receipt = "reason=missing-or-mismatched-shard\tshard=1/2";
+    if (!invoke(a, root, 0, "failed=0", first) || !invoke(b, root, 0, "failed=0", second) ||
+        !invoke(merge, root, 0, pass, 0)) goto done;
+    failed = 0;
+    size_t n0, n1, np;
+    char *row0 = cx_read(first, &n0);
+    char *row1 = cx_read(second, &n1);
+    char *raw = cx_read(plan, &np);
+    if (!row0 || !row1 || !raw || !np) { failed++; goto done; }
+    failed += mark("missing-shard", !sy_unlink(second) && invoke(merge, root, 1, bad_receipt, 0) &&
+                   !sy_write_atomic(second, row1, (long)n1, 0600) && invoke(merge, root, 0, pass, 0));
+    failed += mark("duplicate-shard", !sy_write_atomic(second, row0, (long)n0, 0600) &&
+                   invoke(merge, root, 1, bad_receipt, 0) &&
+                   !sy_write_atomic(second, row1, (long)n1, 0600) && invoke(merge, root, 0, pass, 0));
+    failed += mark("changed-driver", !store(driver, changed_driver) &&
+                   invoke(merge, root, 1, "missing-or-mismatched-shard", 0) &&
+                   !store(driver, driver_source) && invoke(merge, root, 0, pass, 0));
+    failed += mark("changed-tree", !store(file, changed_source) &&
+                   invoke(merge, root, 1, "missing-or-mismatched-shard", 0) &&
+                   !store(file, source) && invoke(merge, root, 0, pass, 0));
+    char last = raw[np - 1];
+    raw[np - 1] = last == 'x' ? 'y' : 'x';
+    int tampered = !sy_write_atomic(plan, raw, (long)np, 0600) && invoke(merge, root, 1, bad_receipt, 0);
+    raw[np - 1] = last;
+    failed += mark("changed-plan-output", tampered && !sy_write_atomic(plan, raw, (long)np, 0600) &&
+                   invoke(merge, root, 0, pass, 0));
+    failed += mark("empty-plan", !store(driver, empty_driver) && invoke(a, root, 1, "plan-empty", 0) &&
+                   !store(driver, driver_source) && invoke(a, root, 0, "failed=0", first) &&
+                   invoke(merge, root, 0, pass, 0));
+    free(row0); free(row1); free(raw);
+done:
+    if (sy_remove_all(tmp)) failed++;
+    printf("CHECK_REGISTRY_PLAN\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
