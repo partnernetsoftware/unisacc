@@ -1,0 +1,108 @@
+/* Exercise the production and cx0 frontends through their plan and interface entries. */
+#pragma cx use compiler.cxmod
+#pragma cx use cx0.plan
+#pragma cx use mem.bytes
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use text.fmt
+
+static char diagnostic[4096];
+static size_t diagnostic_n;
+
+static int read_source(char *path, char *buffer, int cap) {
+    FILE *file = fopen(path, "rb");
+    if (!file) return errno == ENOENT ? -1 : -3;
+    size_t n = fread(buffer, 1, (size_t)cap, file);
+    int failed = ferror(file);
+    if (fclose(file) || failed) return -3;
+    return n >= (size_t)cap ? -2 : (int)n;
+}
+
+static int write_source(char *path, char *buffer, int n) {
+    return sy_write_file(path, buffer, n, 0600);
+}
+
+static int capture(int fd, char *bytes, int n) {
+    if (fd != 2) return 0;
+    if (n < 0 || (size_t)n >= sizeof diagnostic - diagnostic_n ||
+        mm_copy(diagnostic + diagnostic_n, sizeof diagnostic - diagnostic_n, bytes, n)) return 1;
+    diagnostic_n += (size_t)n;
+    return 0;
+}
+
+static void digest(char *bytes, int n, char *hex) {
+    cx_sha256_hex(bytes, (size_t)n, hex);
+}
+
+static const char *warning = "warning: #pragma unisa is deprecated. Use #pragma cx instead.";
+
+static int assertion(const char *frontend, const char *name, int rc,
+                     const char *actual, size_t n, const char *want) {
+    size_t expected = strlen(want);
+    int ok = !rc && n == expected && (!n || (actual && !memcmp(actual, want, n)));
+    printf("%s\t%s-%s\n", ok ? "PASS" : "FAIL", frontend, name);
+    if (!ok) {
+        fprintf(stderr, "pragma warning: %s-%s rc=%d expected=%zu observed=%zu\n",
+                frontend, name, rc, expected, n);
+        if (actual && n) fwrite(actual, 1, n, stderr);
+    }
+    return !ok;
+}
+
+static int one(char *root, const char *name, const char *file, const char *source,
+               int interface_only, int warn) {
+    char path[512], expected[640] = "";
+    if (cx_fmt(path, sizeof path, "%s/%s", root, file) ||
+        sy_write_file(path, source, (long)strlen(source), 0600) ||
+        (warn && cx_fmt(expected, sizeof expected, "cx: %s:1: %s\n", path, warning))) return -1;
+    char *files[] = {path};
+    cx0_result result = cx0_plan(interface_only, files, 1, 0, 0, root);
+    int failed = assertion("cx0", name, result.status, result.diagnostic,
+                           result.diagnostic_bytes, expected);
+    cx0_release(&result);
+    diagnostic_n = 0;
+    int rc = interface_only ? cxm_interface(path) : cxm_plan(files, 1);
+    return failed + assertion("product", name, rc, diagnostic, diagnostic_n, expected);
+}
+
+int main(void) {
+    char root[400], dependency[512];
+    if (sy_mkdtemp(sy_tmpdir(), "pragma-warning-", root, sizeof root)) return 2;
+    int failed = 0;
+    int setup = cx_fmt(dependency, sizeof dependency, "%s/warn_dep.cx", root);
+    const char *dep = "#pragma cx module warn_dep\nint warn_value(void){return 7;}\n";
+    if (setup || sy_write_file(dependency, dep, (long)strlen(dep), 0600) ||
+        cxm_bind(read_source, write_source, capture, digest, root)) {
+        sy_remove_all(root);
+        return 2;
+    }
+    static const struct {
+        const char *name, *file, *source;
+        int interface_only, warns;
+    } cases[] = {
+        {"legacy-plan-once", "old.cx",
+         "#pragma unisa use warn_dep\nint main(void){return warn_value();}\n", 0, 1},
+        {"modern-plan-silent", "modern.cx",
+         "#pragma cx use warn_dep\nint main(void){return warn_value();}\n", 0, 0},
+        {"legacy-interface-once", "old_iface.cx",
+         "#pragma unisa module old_iface\nint exported(void){return 0;}\n", 1, 1},
+        {"modern-interface-silent", "new_iface.cx",
+         "#pragma cx module new_iface\nint exported(void){return 0;}\n", 1, 0},
+        {"near-word-silent", "near.cx",
+         "#pragma unisax use missing\nint main(void){return 0;}\n", 0, 0},
+        {"comments-and-strings-silent", "quoted.cx",
+         "/*\n#pragma unisa use missing\n*/\n"
+         "const char *quoted = \"#pragma unisa use missing\";\n"
+         "int main(void){return quoted[0]==0;}\n", 0, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int rc = one(root, cases[i].name, cases[i].file, cases[i].source,
+                     cases[i].interface_only, cases[i].warns);
+        if (rc < 0) { sy_remove_all(root); return 2; }
+        failed += rc;
+    }
+    if (sy_remove_all(root)) return 2;
+    printf("CHECK_PRAGMA_WARNING\tpassed=%d\tfailed=%d\n", 12 - failed, failed);
+    return failed ? 1 : 0;
+}
