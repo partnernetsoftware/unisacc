@@ -6,6 +6,7 @@
  * fx-fail prints `FAIL fx-fail assertion-7` and exits 1, fx-slow sleeps 30 s against a 2.5 s node bound.
  * Prints PASS|FAIL<TAB>name per assertion and CHECK_DCHECK<TAB>checks=N<TAB>failed=N; rc 0 only when none failed. */
 #pragma unisa use cxlib.netpack
+#pragma unisa use cxlib.outfmt
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
 #pragma unisa use sys.time
@@ -17,7 +18,8 @@
 static int checks, failed;
 static char **prepared;
 static char fx[2048], instance[2048], out[1 << 16];
-static void ck(int ok, const char *name) { checks++; if (!ok) failed++; printf("%s\t%s\n", ok ? "PASS" : "FAIL", name); if (!ok) printf("--- output ---\n%s\n", out); }
+static char err[4096];
+static void ck(int ok, const char *name) { checks++; if (!ok) failed++; printf("%s\t%s\n", ok ? "PASS" : "FAIL", name); if (!ok) printf("--- output ---\n%s\n%s\n", out, err); }
 static int has(const char *s) { return strstr(out, s) != 0; }
 static long num(const char *key) { const char *q = strstr(out, key); return q ? atol(q + strlen(key)) : -1; }
 static int put(const char *rel, const char *text) {
@@ -31,6 +33,10 @@ static int runv(char **v, const char *cwd) {
     if (n > (long)sizeof out - 1) n = (long)sizeof out - 1;
     if (r.out && n > 0 && mm_copy(out, sizeof out, r.out, n)) n = 0;
     out[n < 0 ? 0 : n] = 0;
+    n = (long)r.errn;
+    if (n > (long)sizeof err - 1) n = (long)sizeof err - 1;
+    if (r.err && n > 0 && mm_copy(err, sizeof err, r.err, n)) n = 0;
+    err[n < 0 ? 0 : n] = 0;
     if (rc) { np_free(&r); return -1; }
     rc = r.rc; np_free(&r); return rc;
 }
@@ -42,7 +48,7 @@ static int dcheck(const char *ms, char **args) {
         for (int i = 0; i < 3; i++) v[n++] = prepared[i];
     } else { v[n++] = "sh"; v[n++] = "./unisacc.com"; v[n++] = "tools/dcheck.cx"; v[n++] = "--"; }
     v[n++] = "--root"; v[n++] = fx; v[n++] = "--home"; v[n++] = ".";
-    v[n++] = "--runner"; v[n++] = "sh tools/run-{id}.sh"; v[n++] = "--node-timeout-ms"; v[n++] = (char *)ms;
+    if (ms) { v[n++] = "--runner"; v[n++] = "sh tools/run-{id}.sh"; v[n++] = "--node-timeout-ms"; v[n++] = (char *)ms; }
     for (int k = 0; args[k] && n < 31; k++) v[n++] = args[k];
     v[n] = 0;
     return runv(v, 0);
@@ -52,6 +58,79 @@ static int wait_job(char **argv, const char *id) {
     if (!prepared) return runv(argv, 0);
     char *native[] = {prepared[2], "wait", (char *)id, "--timeout-ms", "30000", 0};
     return runv(native, 0);
+}
+
+static int material_output(int expected, int *host, int *product, int *missing) {
+    int count = 0;
+    *host = *product = *missing = 0;
+    for (const char *p = out; *p;) {
+        const char *end = strchr(p, '\n');
+        long n = end ? end - p : (long)strlen(p);
+        OfMaterial material;
+        OfBatchRun run;
+        char why[64];
+        int parsed = of_parse_material(p, n, &material, why, sizeof why);
+        if (parsed < 0 || of_parse_batch_run(p, n, &run, why, sizeof why) != 0) return 0;
+        if (parsed == 1) {
+            if (material.kind != OF_MAT_BIND || strcmp(material.batch, "fx-material")) return 0;
+            count++;
+            if (!strcmp(material.name, "hosttcc")) {
+                *host += !material.refused;
+                *missing += material.refused && strstr(material.reason, "HOST_TOOL_MISSING:hosttcc:") != 0;
+            }
+            if (!strcmp(material.name, "unitcache-product")) *product += !material.refused;
+        }
+        p += n + (end != 0);
+    }
+    return count == expected;
+}
+
+static void material_cases(const char *without_materials) {
+    static const char batch[] =
+        "fx-material\tIMPLEMENTED\tcontract\ttools/check-fxpass.cx\tSOURCE\tlnx/x86_64\t55\t"
+        "hosttcc:path,unitcache-product:path\ttools/check-fxpass.cx\t{hosttcc};{unitcache-product}\t"
+        "fx.material\trc0:FX\tproduct\tdaily\n";
+    static const char cov[] =
+        "fx.material\tcontract\tIMPLEMENTED_SEPARATE_BATCH\tmaterial fixture\ttools/check-fxpass.cx\n";
+    char *bound[] = {"tools/bound", "--helper", 0};
+    char target[2400], path[2400], manifest[2400], cache[2400], missing[2400];
+    int rc = runv(bound, 0);
+    char *nl = strchr(out, '\n');
+    if (rc || !nl || nl[1] || out[0] != '/') { ck(0, "material-fixture-bound-helper"); return; }
+    *nl = 0;
+    if (cx_fmt(path, sizeof path, "%s/tools/bound", fx) || sy_symlink(out, path) ||
+        sy_realpath("./unisacc.com", target, sizeof target) < 0 ||
+        cx_fmt(path, sizeof path, "%s/unisacc.com", fx) || sy_symlink(target, path) ||
+        cx_fmt(path, sizeof path, "%s/tests/batches.tsv", fx) ||
+        sy_append_file(path, batch, sizeof batch - 1, 0644) ||
+        cx_fmt(path, sizeof path, "%s/tests/coverage.tsv", fx) ||
+        sy_append_file(path, cov, sizeof cov - 1, 0644) ||
+        cx_fmt(manifest, sizeof manifest, "%s/materials.tsv", fx) ||
+        cx_fmt(cache, sizeof cache, "%s/prep-cache", fx) ||
+        cx_fmt(missing, sizeof missing, "%s/tcc-absent", fx) ||
+        setenv("UNISACC_PREP_CACHE", cache, 1) || setenv("TCC", "/bin/true", 1) ||
+        put("materials.tsv", "DCHECK_MANIFEST\t1\nTIER\tdaily\nCHANGED\t0\nBATCH\tfx-material\t55\t1\nEND\tbatches=1\textra=0\n"))
+        rc = 1;
+    if (rc) { ck(0, "material-fixture-setup"); return; }
+
+    int host, product, absent;
+    char *list[] = {"--from", manifest, "--materials", 0};
+    rc = dcheck(0, list);
+    ck(rc == 0 && material_output(2, &host, &product, &absent) &&
+       host == 1 && product == 1 && has("state=LISTED\trows=2"), "manifest-lists-materials-without-running");
+    char *prep[] = {"--from", manifest, "--prepare-family", "hosttcc", 0};
+    rc = dcheck(0, prep);
+    ck(rc == 0 && material_output(1, &host, &product, &absent) &&
+       host == 1 && has("state=PREPARED\trows=1\tfamily=hosttcc"), "manifest-prepares-one-family-without-running");
+    prep[1] = (char *)without_materials;
+    rc = dcheck(0, prep);
+    ck(rc == 2 && material_output(0, &host, &product, &absent) &&
+       !has("state=PREPARED") && strstr(err, "family not in selected batches") != 0, "empty-material-reply-not-ready");
+    prep[1] = manifest;
+    if (setenv("TCC", missing, 1)) { ck(0, "material-fixture-missing-host"); return; }
+    rc = dcheck(0, prep);
+    ck(rc == 3 && material_output(1, &host, &product, &absent) &&
+       absent == 1 && !has("state=PREPARED"), "refused-material-not-ready");
 }
 
 int main(int argc, char **argv) {
@@ -239,6 +318,7 @@ int main(int argc, char **argv) {
             rc = dcheck("4000", a2);
             ck(rc == 0 && has("DCHECK_SELECT\t") && has("CHECK\tfx-pass\tPASS\t") && has("\nDCHECK\ttotal=1\tpass=1\t") && !has("DCHECK_MANIFEST"), "default-still-selects-and-runs-in-one-command");
         }
+        material_cases(m1);
     }
     {   char *rm[] = {"rm", "-rf", fx, 0}; (void)runv(rm, 0); }
     if (prepared) {
