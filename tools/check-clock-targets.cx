@@ -5,7 +5,7 @@
 #pragma unisa use sys.sig
 #pragma unisa use text.text
 /* Product compile assertions, never host-compiler simulation.
- * sh ./unisacc.com tools/check-clock-targets.cx -- [ROOT]
+ * sh ./unisacc.com tools/check-clock-targets.cx -- [ROOT] [--part a|b|witness]
  * Refresh carried headers through the existing generators before running. */
 static void die(const char *s) { sy_eprintf("clock-targets: %s\n", s); sy_exit(2); }
 static int wr(const char *path, const char *s) {
@@ -23,35 +23,88 @@ static int ck(int ok, const char *name) {
     sy_printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
     return ok ? 0 : 1;
 }
+typedef struct { const char *name, *target; int shard; } ClockCase;
+static const ClockCase clock_cases[] = {
+    {"generated-header-current", 0, 1}, {"generator-rejects-drift", 0, 1},
+    {"clock-values-lnx-x86_64", "lnx/x86_64", 1},
+    {"clock-values-lnx-arm64", "lnx/arm64", 1},
+    {"clock-values-osx-x86_64", "osx/x86_64", 2},
+    {"clock-values-osx-arm64", "osx/arm64", 2},
+    {"clock-values-win-x86_64", "win/x86_64", 2},
+    {"clock-values-win-arm64", "win/arm64", 2}
+};
+static int clock_selected(int part, int index) {
+    return !part || clock_cases[index].shard == part;
+}
+static int clock_witness(void) {
+    const char *expected[] = {
+        "generated-header-current", "generator-rejects-drift",
+        "clock-values-lnx-x86_64", "clock-values-lnx-arm64",
+        "clock-values-osx-x86_64", "clock-values-osx-arm64",
+        "clock-values-win-x86_64", "clock-values-win-arm64"
+    };
+    int counts[8] = {0}, sizes[3] = {0};
+    int cases = sizeof clock_cases / sizeof clock_cases[0];
+    int ok = 1;
+    for (int part = 1; part <= 2; part++) {
+        for (int i = 0; i < cases; i++) {
+            if (!clock_selected(part, i)) continue;
+            sizes[part]++;
+            int found = 0;
+            for (int j = 0; j < 8; j++) {
+                if (tx_eqz(clock_cases[i].name, expected[j])) { counts[j]++; found = 1; }
+            }
+            if (!found) ok = 0;
+        }
+    }
+    for (int i = 0; i < 8; i++) if (counts[i] != 1) ok = 0;
+    int failed = ck(ok && sizes[1] == 4 && sizes[2] == 4, "clock-shards-exact-assertion-multiset");
+    sy_printf("CHECK_CLOCK_TARGETS_SPLIT\tshard_a=%d\tshard_b=%d\tfailed=%d\n", sizes[1], sizes[2], failed);
+    return failed;
+}
 int main(int argc, char **argv) {
     char root[4096], com[4400], gen[4400], src[512], obj[512], drift[512], text[8192];
     char tmp[] = "/tmp/cx-clock-targets-XXXXXX";
-    const char *os[6] = {"lnx","lnx","osx","osx","win","win"};
-    const char *arch[6] = {"x86_64","arm64","x86_64","arm64","x86_64","arm64"};
-    int failed = 0;
-    if (argc > 2 || !realpath(argc == 2 ? argv[1] : ".", root) || !mkdtemp(tmp)) die("usage: [ROOT]");
+    int failed = 0, part = 0;
+    const char *root_arg = ".";
+    int arg = 1;
+    if (arg < argc && !tx_eqz(argv[arg], "--part")) root_arg = argv[arg++];
+    if (arg < argc) {
+        if (arg + 2 != argc || !tx_eqz(argv[arg], "--part")) die("usage: [ROOT] [--part a|b|witness]");
+        const char *name = argv[arg + 1];
+        if (tx_eqz(name, "witness")) return clock_witness();
+        if (tx_eqz(name, "a")) part = 1;
+        else if (tx_eqz(name, "b")) part = 2;
+        else die("unknown part");
+    }
+    if (!realpath(root_arg, root) || !mkdtemp(tmp)) die("prepare root");
     if (cx_fmt(com,sizeof com,"%s/unisacc.com",root) || cx_fmt(gen,sizeof gen,"%s/tools/clock-targets-gen.cx",root) || cx_fmt(src,sizeof src,"%s/probe.c",tmp) || cx_fmt(obj,sizeof obj,"%s/probe.o",tmp) || cx_fmt(drift,sizeof drift,"%s/drift.h",tmp)) die("paths");
-    { char *v[] = {"sh",com,gen,"--","--check",0};
-      np_result r = run(v,root); failed += ck(r.rc == 0,"generated-header-current"); np_free(&r); }
-    if (wr(drift,"/* BEGIN generated clock targets */\n#define CLOCK_REALTIME 1\n/* END generated clock targets */\n")) die("drift-write");
-    { char *v[] = {"sh",com,gen,"--","--check",drift,0};
-      np_result r = run(v,root); failed += ck(r.rc != 0,"generator-rejects-drift"); np_free(&r); }
-    for (int i = 0; i < 6; i++) {
-        int apple = i == 2 || i == 3;
-        const char *guard = apple ? "#ifndef __APPLE__\n#error expected_apple\n#endif\n" : i >= 4 ? "#ifndef _WIN32\n#error expected_windows\n#endif\n" : "#if defined(__APPLE__) || defined(_WIN32)\n#error expected_linux\n#endif\n";
+    for (int i = 0; i < (int)(sizeof clock_cases / sizeof clock_cases[0]); i++) {
+        if (!clock_selected(part, i)) continue;
+        const ClockCase *item = &clock_cases[i];
+        if (!item->target) {
+            int reject = tx_eqz(item->name, "generator-rejects-drift");
+            if (reject && wr(drift,"/* BEGIN generated clock targets */\n#define CLOCK_REALTIME 1\n/* END generated clock targets */\n")) die("drift-write");
+            char *v[] = {"sh",com,gen,"--","--check",reject ? drift : 0,0};
+            np_result r = run(v,root);
+            failed += ck((r.rc != 0) == reject,item->name);
+            np_free(&r);
+            continue;
+        }
+        int apple = !strncmp(item->target,"osx/",4);
+        int win = !strncmp(item->target,"win/",4);
+        const char *guard = apple ? "#ifndef __APPLE__\n#error expected_apple\n#endif\n" : win ? "#ifndef _WIN32\n#error expected_windows\n#endif\n" : "#if defined(__APPLE__) || defined(_WIN32)\n#error expected_linux\n#endif\n";
         if (cx_fmt(text,sizeof text,
             "#include <time.h>\n%s"
             "#if CLOCK_REALTIME != 0 || CLOCK_MONOTONIC != %d\n#error clock_target_values\n#endif\n"
             "int main(void) { struct timespec t; return clock_gettime(CLOCK_MONOTONIC, &t); }\n",guard,apple ? 6 : 1)) die("source-capacity");
         if (wr(src,text)) die("source-write");
-        char target[64];
-        if (cx_fmt(target,sizeof target,"%s/%s",os[i],arch[i]) || cx_fmt(obj,sizeof obj,"%s/probe-%d.o",tmp,i)) die("target-path");
+        if (cx_fmt(obj,sizeof obj,"%s/probe-%d.o",tmp,i)) die("target-path");
         char inc[4400]; if (cx_fmt(inc,sizeof inc,"%s/include",root)) die("include-path");
-        char *v[] = {"sh",com,"-b",target,"-I",inc,"-c","-funit",src,"-o",obj,0};
+        char *v[] = {"sh",com,"-b",(char *)item->target,"-I",inc,"-c","-funit",src,"-o",obj,0};
         np_result r = run(v,root);
-        char label[128]; if (cx_fmt(label,sizeof label,"clock-values-%s-%s",os[i],arch[i])) die("label");
         struct stat st;
-        failed += ck(r.rc == 0 && sy_stat(obj,&st) == 0,label);
+        failed += ck(r.rc == 0 && sy_stat(obj,&st) == 0,item->name);
         if (r.rc) sy_eprintf("%.*s\n%.*s\n",(int)(r.outn > 1000 ? 1000 : r.outn),r.out ? r.out : "",(int)(r.errn > 1000 ? 1000 : r.errn),r.err ? r.err : "");
         np_free(&r);
     }
