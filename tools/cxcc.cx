@@ -22,6 +22,9 @@
    and not the product headers. Set CX_ROOT when the repository
    is not found from the driver path or the working directory. */
 enum { CXCC_ARGS = 96, CXCC_SRCS = 32, CXCC_PATH = 4096, CXCC_BYTES = 4194304 };
+#ifndef CXCC_MUT
+#define CXCC_MUT 0
+#endif
 
 static int ends_with(const char *s, const char *suf) {
     size_t n, m;
@@ -39,6 +42,7 @@ static int copy_str(char *dst, size_t cap, const char *src) {
 
 static void cxcc_too_many(const char *cmd);
 static int cxcc_samez(const char *a, const char *b);
+static int cxcc_startz(const char *a, const char *p);
 static int is_repo(const char *dir) {
     char p[CXCC_PATH];
     int n = snprintf(p, sizeof p, "%s/include/cx.h", dir);
@@ -853,19 +857,44 @@ static int cxcc_expand(int argc, char **argv, const char *compiler, const char *
     char *plan = 0;
     char *out_path = 0;
     size_t plan_n = 0;
-    int nc = 0, nl = 0, want_c = 0, nunit = 0, i, rc, kn;
+    int nc = 0, nl = 0, want_c = 0, no_pch = 0, nunit = 0, i, rc, kn;
     for (i = 1; i < argc; i++) {
         int is_src = 0, si, need = 0;
         for (si = 0; si < nsrc; si++) if (src_at[si] == i) is_src = 1;
         if (is_src) continue;
         if (!strcmp(argv[i], "-c")) { want_c = 1; continue; }
-        if (!strcmp(argv[i], "-pthread") || !strcmp(argv[i], "-fopenmp")) {
+        /* --cx-safe: one preset for warnings plus address and undefined sanitizers. Compile and
+           link both get -fsanitize; the trimmed prelude PCH is skipped because it was built
+           without instrumentation (clang refuses the AST, gcc 11 crashes in the ubsan pass).
+           CXCC_MUT selects one mutant for tools/check-cxcc.cx: 1 no link forwarding,
+           2 keep the PCH under sanitizers, 3 ignore --cx-safe. */
+        if (cxcc_samez(argv[i], "--cx-safe")) {
+            if (CXCC_MUT == 3) continue;
+            if (nc + 6 >= CXCC_PLANARGS || nl + 1 >= CXCC_PLANARGS) {
+                cxcc_too_many(cmd);
+                return 2;
+            }
+            cflags[nc++] = "-Wall";
+            cflags[nc++] = "-Wextra";
+            cflags[nc++] = "-Wno-unknown-pragmas";
+            cflags[nc++] = "-Wno-unused-function";
+            cflags[nc++] = "-fsanitize=address,undefined";
+            cflags[nc++] = "-fno-omit-frame-pointer";
+            if (CXCC_MUT != 1) lflags[nl++] = "-fsanitize=address,undefined";
+            if (CXCC_MUT != 2) no_pch = 1;
+            continue;
+        }
+        /* Instrumentation flags reach the compile and the link step. */
+        if (!strcmp(argv[i], "-pthread") || !strcmp(argv[i], "-fopenmp") ||
+            cxcc_startz(argv[i], "-fsanitize=") || cxcc_startz(argv[i], "-fno-sanitize=") ||
+            cxcc_samez(argv[i], "-coverage") || cxcc_startz(argv[i], "-flto")) {
             if (nc + 1 >= CXCC_PLANARGS || nl + 1 >= CXCC_PLANARGS) {
                 cxcc_too_many(cmd);
                 return 2;
             }
+            if (CXCC_MUT != 2 && (cxcc_startz(argv[i], "-fsanitize=") || cxcc_startz(argv[i], "-fno-sanitize="))) no_pch = 1;
             cflags[nc++] = argv[i];
-            lflags[nl++] = argv[i];
+            if (CXCC_MUT != 1 || !strcmp(argv[i], "-pthread") || !strcmp(argv[i], "-fopenmp")) lflags[nl++] = argv[i];
             continue;
         }
         if (cxcc_linkish(argv[i], &need) || argv[i][0] != '-') {
@@ -1011,7 +1040,7 @@ static int cxcc_expand(int argc, char **argv, const char *compiler, const char *
                     av[n++] = (char *)compiler;
                     av[n++] = "-std=c99";
                     av[n++] = "-Werror=implicit-function-declaration";
-                    n = cxcc_push_prelude(av, n, CXCC_PLANARGS, hostinc, sizeof hostinc, root, cxh, trim, compiler);
+                    n = cxcc_push_prelude(av, n, CXCC_PLANARGS, hostinc, sizeof hostinc, root, cxh, trim && !no_pch, compiler);
                     if (n < 0) {
                         fprintf(stderr, "%s: prelude path too long\n", cmd);
                         cxcc_unlink_paths(srcs, nunit + 1);
