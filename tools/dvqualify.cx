@@ -48,6 +48,7 @@
 #pragma unisa use cxlib.loadavg
 #pragma unisa use cxlib.toolprep
 #pragma unisa use cxlib.tlibpkg
+#pragma unisa use cxlib.outfmt
 
 #define MAXB 1024
 #define WINDOW_S 60
@@ -60,6 +61,7 @@ static Batch bs[MAXB];
 static int nb;
 static int resumed[MAXB];
 static char root[4096], lay[4096], ape[4096], sha[65], version[256], head[64], outlog[4200];
+static char red_archive[4096];
 static const char *sockp, *job_id;
 static char jobbuf[64];
 static int shadow_on;
@@ -282,6 +284,23 @@ static void emit(const char *phase, long ms, int rc, const char *ld) {
     sy_send(fd, msg, n); char r[64]; sy_recv(fd, r, sizeof r); sy_close(fd);
 }
 
+/* Persist only the diagnostic and its exact batch receipt. Separate attempt
+ * directories let the ledger detect conflicting diagnoses for identical receipts. */
+static void keep_red(const Batch *b, const char *first) {
+    char bucket[4096], dest[4200], snippet[4800];
+    sy_stat_t st;
+    if (!red_archive[0] || !first || strlen(first) > 4096 ||
+        strspn(b->id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != strlen(b->id)) return;
+    int rc = sy_mkdir(red_archive, 0700);
+    if ((rc && (rc != -EEXIST || sy_lstat(red_archive, &st) || st.kind != 'd' ||
+                st.mode != 0700 || st.uid != sy_uid())) ||
+        sy_mkdtemp(red_archive, "unisacc-affected-", bucket, sizeof bucket) ||
+        cx_fmt(dest, sizeof dest, "%s/%s.log", bucket, b->id) ||
+        cx_fmt(snippet, sizeof snippet, "%s\n%s\n", first, b->raw) ||
+        sy_write_atomic(dest, snippet, strlen(snippet), 0600))
+        fprintf(stderr, "QUALIFY_RED_ARCHIVE_WARN\tbatch=%s\n", b->id);
+}
+
 /* Classify one finished attempt from its captured output. */
 static void classify(Batch *b, const char *path, int timed_out, int code) {
     unsigned char *buf = 0; int64_t n = 0; char want[120], rundir[1024] = "";
@@ -315,12 +334,24 @@ static void classify(Batch *b, const char *path, int timed_out, int code) {
         char lp[1200]; unsigned char *lb = 0; int64_t ln = 0;
         if (!cx_fmt(lp, sizeof lp, "%s/%s.log", rundir, b->id) && !sy_read_file(lp, &lb, &ln, 16L << 20) && lb) {
             char *s = (char *)lb, *end = s + ln, pass[16] = "", fail[16] = "", nold[72] = "", nnew[72] = "";
+            const char *first = 0;
+            int bound = 0, other = 0;
             while (s < end) { char *e = memchr(s, '\n', end - s); if (!e) e = end; *e = 0;
+                if (!first && (!strncmp(s, "FAIL\t", 5) || !strncmp(s, "FAIL ", 5) ||
+                               !strncmp(s, "REFUSE\t", 7) || !strncmp(s, "REFUSE ", 7))) first = s;
+                if (red_archive[0] && !strcmp(b->status, "FAIL")) {
+                    OfBatchRun receipt;
+                    char why[80];
+                    int hit = of_parse_batch_run(s, e - s, &receipt, why, sizeof why);
+                    if (hit == 1 && !strcmp(s, b->raw)) bound = 1;
+                    else if (hit != 0) other = 1;
+                }
                 char *t = strstr(s, "\tpass="); if (t && strstr(t, "\tfail=")) { field(t, "pass", pass, sizeof pass); field(t, "fail", fail, sizeof fail); }
                 if (!strncmp(s, "NETREGEN_DIFF\t", 14)) { field(s, "old", nold, sizeof nold); field(s, "new", nnew, sizeof nnew); }
                 s = e + 1; }
             if (pass[0]) cx_fmt(b->note, sizeof b->note, "count=%s/%s", pass, fail);
             else if (strlen(nold) == 64 && strlen(nnew) == 64) cx_fmt(b->note, sizeof b->note, "image=%s->%s", nold, nnew);
+            if (bound && !other && !strcmp(b->status, "FAIL")) keep_red(b, first);
         }
         free(lb);
     }
@@ -656,6 +687,17 @@ int main(int argc, char **argv) {
         else return die("unknown argument ", argv[i]);
     }
     if (strcmp(set, "sample") && strcmp(set, "product-qualification")) return die("--set must be sample or product-qualification: ", set);
+    if (!list && (outp || resume) && !strcmp(sy_env_or("UNISACC_QUALIFY_KEEP_RED", ""), "1")) {
+        char output[4096], parent[4096];
+        if (!cx_fmt(output, sizeof output, "%s", resume ? resume : outp)) {
+            char *slash = strrchr(output, '/');
+            if (slash) *slash = 0;
+            if (sy_realpath(slash ? (*output ? output : "/") : ".", parent, sizeof parent) < 0 ||
+                cx_fmt(red_archive, sizeof red_archive, "%s/.lane-tmp-diagnostics", parent))
+                red_archive[0] = 0;
+        }
+        if (!red_archive[0]) fprintf(stderr, "QUALIFY_RED_ARCHIVE_WARN\tarchive-path\n");
+    }
     if (seed < 0) seed = sy_wall_s() % 1000000;
     if (!ids && !include_split_parents) { if (load_split_parents()) return 2; }
     /* (3) batch set */

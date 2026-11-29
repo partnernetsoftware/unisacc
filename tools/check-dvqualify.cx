@@ -60,7 +60,14 @@ static const char *ape_text =
     "git rev-parse --verify HEAD >/dev/null 2>&1 || { echo 'no git inventory'; exit 3; }\n"
     "[ -L ./unisacc.com ] && { echo 'unisacc.com is a link'; exit 4; }\n"
     "s=$(sha256sum ./unisacc.com | cut -c1-64)\n"
-    "if [ \"$4\" = reject ]; then printf 'BATCH_RUN\\tid=reject\\tstatus=FAIL\\trc=1\\tcandidate=%s\\n' \"$s\"; exit 1; fi\n"
+    "case \"$4\" in reject|reject-unbound)\n"
+    "  d=$(mktemp -d \"$TMPDIR/unisacc-affected-XXXXXX\") || exit 2\n"
+    "  printf 'FAIL fixture-first\\nFAIL fixture-later\\n' > \"$d/$4.log\"\n"
+    "  witness=$s; [ \"$4\" = reject ] || witness=wrong\n"
+    "  fmt='BATCH_RUN\\tid=%s\\tstatus=FAIL\\trc=1\\ttransport=0\\tmarker=FIXTURE\\tcandidate=%s\\theaders=product\\tscope=actual-one-batch-no-cached-result\\tassertions=1\\n'\n"
+    "  printf \"$fmt\" \"$4\" \"$witness\" >> \"$d/$4.log\"\n"
+    "  printf \"$fmt\" \"$4\" \"$s\"; printf 'RUN_DIR\\t%s\\n' \"$d\"; exit 1;;\n"
+    "esac\n"
     "[ \"$4\" = bad ] && s=0000000000000000000000000000000000000000000000000000000000000000\n"
     "if [ \"$4\" = lost ]; then printf 'BATCH_RUN\\tid=lost\\tstatus=UNKNOWN\\trc=0\\ttransport=-1\\tcandidate=%s\\n' \"$s\"; exit 0; fi\n"
     "printf 'BATCH_RUN\\tid=%s\\tstatus=PASS\\trc=0\\ttransport=0\\tmarker=FIXTURE\\tcandidate=%s\\theaders=product\\tscope=actual-one-batch-no-cached-result\\tassertions=2\\n' \"$4\" \"$s\"\n";
@@ -566,9 +573,32 @@ int main(int argc, char **argv) {
       check("different-candidate-builds-new-layout",has(out,"QUALIFY_LAYOUT_MATERIAL\tprepared\t")); }
     {
       sy_unlink(ev);
-      char *first[] = {bin, repo, "--candidate", apep, "--ids", "reject,bad", "--out", ev, 0};
+      char *first[] = {"env", "UNISACC_QUALIFY_KEEP_RED=1", bin, repo, "--candidate", apep,
+                       "--ids", "reject,reject-unbound,bad", "--out", ev, 0};
       char *again[] = {bin, repo, "--candidate", apep, "--ids", "reject,bad", "--resume", ev, 0};
       int ok = runv(first, 0, 40, &rc) && rc == 1 && has(out, "QUALIFY_BATCH\treject\tFAIL");
+      char archive[4300], logpath[4400], expected[380], digest[65];
+      sy_dir_t archived;
+      int count = 0, exact = 0;
+      size_t size = 0;
+      char *image = cx_read(apep, &size);
+      if (!image) return 2;
+      int hash_rc = sy_sha256_hex(image, size, digest);
+      free(image);
+      if (hash_rc || cx_fmt(archive, sizeof archive, "%s/.lane-tmp-diagnostics", tmp) ||
+          cx_fmt(expected, sizeof expected, "FAIL fixture-first\nBATCH_RUN\tid=reject\tstatus=FAIL\trc=1\ttransport=0\tmarker=FIXTURE\tcandidate=%s\theaders=product\tscope=actual-one-batch-no-cached-result\tassertions=1\n", digest)) return 2;
+      if (!sy_dir_open(&archived, archive)) {
+          while (sy_dir_next(&archived) == 1) {
+              if (strncmp(archived.name, "unisacc-affected-", 17)) continue;
+              count++;
+              if (cx_fmt(logpath, sizeof logpath, "%s/%s/reject.log", archive, archived.name)) return 2;
+              char *body = cx_read(logpath, 0);
+              if (body && !strcmp(body, expected)) exact++;
+              free(body);
+          }
+          sy_dir_close(&archived);
+      }
+      check("red-log-archives-first-line-only-with-matching-raw", count == 1 && exact == 1);
       check("resume-keeps-real-fail-retries-invalid", ok && runv(again, 0, 40, &rc) && rc == 1 &&
             !has(out, "QUALIFY_BATCH\treject\t") && has(out, "QUALIFY_BATCH\tbad\tINVALID"));
     }
