@@ -165,15 +165,21 @@ static int writer_pid(const char *path) {
     return pid;
 }
 
-static void request_descendant_case(const char *name, const char *mode, int expected, char *worker) {
-    char pidfile[300], lockfile[300];
+static void request_descendant_case(const char *name, const char *mode, int expected, char *worker, int flow) {
+    char pidfile[300], lockfile[300], spec[300], row[1600];
     F(pidfile, sizeof pidfile, "%s/%s.pid", w, name);
     F(lockfile, sizeof lockfile, "%s/%s.lock", w, name);
     char *cmd[16];
     int n = devsvc_argv(cmd);
     char *args[] = {"x", "--par", "1", "--timeout-ms", expected == 124 ? "1500" : "8000",
         "--", worker, pidfile, lockfile, (char *)mode, 0};
-    for (int i = 0; args[i]; i++) cmd[n++] = args[i];
+    char *flow_args[] = {"flow", "run", spec, "--par", "1", 0};
+    if (flow && (cx_fmt(spec, sizeof spec, "%s/%s.flow.tsv", w, name) ||
+        cx_fmt(row, sizeof row, "probe\texec\t-\ta0=%s;a1=%s;a2=%s;a3=%s;timeout_ms=%d;lock=registry\n",
+               worker, pidfile, lockfile, mode, expected == 124 ? 1500 : 8000) ||
+        sy_write_atomic(spec, row, strlen(row), 0600))) { ck(0, name); return; }
+    char **selected = flow ? flow_args : args;
+    for (int i = 0; selected[i]; i++) cmd[n++] = selected[i];
     cmd[n] = 0;
     int rc = -1, sent = expected != 130;
     if (sent) rc = cap2(cmd, out, sizeof out);
@@ -200,7 +206,8 @@ static void request_descendant_case(const char *name, const char *mode, int expe
     if (fd >= 0) sy_close(fd);
     printf("REQUEST_DESCENDANTS\tcase=%s\trc=%d\tpid=%d\tpgid=%ld\tlock_released=%d\n",
            name, rc, pid, pgid, unlocked);
-    ck(sent && rc == expected && pid > 1 && pgid == -ESRCH && unlocked, name);
+    int status = flow && expected != 0 && expected != 130 ? 1 : expected;
+    ck(sent && rc == status && pid > 1 && pgid == -ESRCH && unlocked, name);
     /* An unfixed or mutated request must not leave the fixture's writer behind. */
     if (!unlocked && pgid == pid && pid > 1) (void)sy_killpg(pid, SIGKILL);
 }
@@ -263,13 +270,25 @@ static void request_descendants(void) {
     int started = dv1("start", "--ttl", "120", "--idle", "100", 0) == 0;
     long server = dv1("ping", 0, 0, 0, 0, 0) == 0 ? field("pid=") : -1;
     ck(started && server > 1, "request-descendant-private-server");
-    request_descendant_case("normal-success-reaps-detached", "ok", 0, worker);
-    request_descendant_case("normal-failure-reaps-detached", "fail", 7, worker);
-    request_descendant_case("node-timeout-reaps-detached", "wait", 124, worker);
-    request_descendant_case("cancel-reaps-detached", "wait", 130, worker);
-    request_descendant_case("stale-start-ticks-are-not-resident", "stale-ticks", 0, worker);
+    request_descendant_case("normal-success-reaps-detached", "ok", 0, worker, 0);
+    request_descendant_case("normal-failure-reaps-detached", "fail", 7, worker, 0);
+    request_descendant_case("node-timeout-reaps-detached", "wait", 124, worker, 0);
+    request_descendant_case("cancel-reaps-detached", "wait", 130, worker, 0);
+    request_descendant_case("stale-start-ticks-are-not-resident", "stale-ticks", 0, worker, 0);
     int alive = dv1("ping", 0, 0, 0, 0, 0) == 0 && field("pid=") == server;
     ck(alive && dv1("x", "--", "true", 0, 0, 0) == 0, "request-descendant-server-and-next-request");
+    (void)dv1("stop", 0, 0, 0, 0, 0);
+    char instance[300];
+    F(instance, sizeof instance, "%s/flow-residents", w);
+    if (setenv(c_env, instance, 1)) { ck(0, "flow-instance-isolation"); return; }
+    ck(dv1("ping", 0, 0, 0, 0, 0) != 0, "flow-starts-without-server");
+    request_descendant_case("flow-success-reaps-detached", "ok", 0, worker, 1);
+    server = dv1("ping", 0, 0, 0, 0, 0) == 0 ? field("pid=") : -1;
+    request_descendant_case("flow-failure-reaps-detached", "fail", 7, worker, 1);
+    request_descendant_case("flow-timeout-reaps-detached", "wait", 124, worker, 1);
+    request_descendant_case("flow-cancel-reaps-detached", "wait", 130, worker, 1);
+    ck(server > 1 && dv1("ping", 0, 0, 0, 0, 0) == 0 && field("pid=") == server,
+       "flow-autostarted-server-survives");
     (void)dv1("stop", 0, 0, 0, 0, 0);
 }
 

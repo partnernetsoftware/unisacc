@@ -20,8 +20,8 @@
     - dcheck 按选批清单列出材料，按材料名独立准备，保留后续跑批入口。
     - 工单属主与写守卫对齐。服务和工具钩子用工单的完整分支名与 Git 的实际工作树记录核对目标目录。V12-A6 用登记属主 cdx-devsvc 提交 13178533a。工具钩子对直接运行的 devsvc 写命令也做同样的预检查。
     - 修复嵌套命令的自动写根。进入另一 Git 工作树时舍弃旧作业自动继承的写根，显式跨树相对写入仍然拒绝。
+    - 单节点 `flow` 清扫未登记的后代。持锁节点自动启动的服务仍存活，超时和取消后脱离进程释放资源。
   - 下一轮按实际节省的工作排序。
-    - 补齐生命周期边界。验证单节点 flow 的归属与清扫边界。
     - 继续释放迭代时间。补预跑失败原行和重放合同，按风险处理未检查的命令格式化，再测 SQLite 冲突视图是否缩短接手时间。
 
 ### Mermaid 流程图记忆宫殿
@@ -567,7 +567,7 @@ derive.cx -- --touched FILE [--plan]:按合并读集(derive.tsv inputs_glob + de
 ## devsvc 作业结束时的耗时回报
 
 提交、qualify 和经 devsvc x 运行的 candidate-chain、release-run 在原回执之后输出 REPORT。dvreport 按本次 job 读取 timing 使用的两代事件文件。share_pct 的分母是该作业的 total,window_pct 的分母是运行窗口,最长相占窗口超过 60% 时提示 split-phase。qualify 的单批窗口为 60 秒,分段窗口为 300 秒。refused_pct 按本次请求计算,成功为 0,明确被提交门拒绝为 100;超时、缺少本次事件、缺少分母时相应字段为 UNMEASURED。直接经 devsvc run 执行且没有分相事件的工具也输出 UNMEASURED。报告只读,原命令的输出与退出码保留。复验入口为 tools/check-dvreport.cx,样本为 tests/cases/dvreport-timing.tsv。
-单节点 `x` 请求清扫(U12-C28,v0.1.12):正常返回、超时、取消三条路径都在请求作用域内清扫未声明的后代进程;只有两类驻留豁免,按登记而不按进程名:devsvc 实例(serve/start)和经 `x --bg` 提交的后台作业,登记是请求目录下空文件 `request-residents/<pid>-<内核启动 ticks>`,经环境变量 `DEVSVC_REQUEST_RESIDENTS` 下传;任何后代都能读到该变量,所以豁免是合同,不是安全边界。硬规则:`x` 内不得启动未登记的脱离进程(自行 setsid/nohup 的守护),长作业只走 `x --bg`;`bg-candidate`、`candidate-chain`、`on-change`、`dev-product` 的 setsid 脱离点都由它们自己的入口直调,不在 `x` 内。覆盖范围只含单节点 `x`,flow 单节点不在内。启动时刻由真实子进程夹具覆盖，固定时刻的变异会留下持锁进程并失败。继承的登记目录消失时按无作用域处理，外层 x 建立新的登记目录，其他写入错误按原有路径报错。
+单节点 `x` 和仅有一个 `exec` 节点的 `flow` 在正常返回、超时和取消时清扫未登记的后代。服务实例和后台作业按 PID 与内核启动时刻登记，经 `DEVSVC_REQUEST_RESIDENTS` 传递登记目录。单节点 `flow` 在申请锁前创建登记范围，保留本次启动的服务实例。登记是进程生命周期约定。继承的登记目录消失时重新创建。需要继续运行的作业使用后台入口，`bg-candidate`、`candidate-chain`、`on-change`、`dev-product` 按各自入口启动。当前覆盖到单个执行节点，多节点流程的后代归属仍待验证。
 
 ## 整链提速(2026-11-18)
 

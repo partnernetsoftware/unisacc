@@ -1715,7 +1715,7 @@ static int reap_request(const char *scope) {
     }
     return -1;
 }
-static int request_launcher, request_x;
+static int request_launcher;
 static int own_request(void) {
     int proc=sy_exists("/proc/thread-self/children");
     if (proc==0) return 0;
@@ -2380,6 +2380,25 @@ static int flow_go(const char *root, const char *file, const char *text, const c
             }
         }
     }
+    /* Register intentional residents before a write-lock probe can start
+     * the service. A single exec owns the descendants of its request. */
+    int owned = f.count == 1 && !strcmp(f.n[0].op, "exec") ? own_request() : 0;
+    if (owned < 0) { fl_free(&f); return 125; }
+    char own_scope[PW];
+    const char *scope = owned ? sy_env(REQUEST_RESIDENTS) : 0;
+    sy_stat_t resident_dir;
+    if (scope && *scope && sy_stat(scope, &resident_dir) == -ENOENT) scope = 0;
+    int made_scope = owned && (!scope || !*scope);
+    if (made_scope) {
+        char real_run[PW];
+        if (sy_realpath(rdir, real_run, sizeof real_run) < 0 ||
+            sy_mkdtemp(real_run, "request-residents-", own_scope, sizeof own_scope) ||
+            sy_setenv(REQUEST_RESIDENTS, own_scope, 1)) {
+            fprintf(stderr, "devsvc: cannot initialize request resident scope\n");
+            fl_free(&f); return 125;
+        }
+        scope = own_scope;
+    }
     long lock_begin=sy_now_ms();
     {   /* 写节点(file.write/edit、doc 写、stdout_to、lock 键、事务)必须持锁:无实例先拉起,拉不起具名拒绝,不静默转本地无锁写 */
         int needw = f.txn; char tb[8];
@@ -2417,26 +2436,6 @@ static int flow_go(const char *root, const char *file, const char *text, const c
     sy_sig_watch(SIGINT); sy_sig_watch(SIGTERM); sy_sig_watch(SIGHUP);
     fl_set_cancel(cancel_hit);
     { long t0c = sy_now_ms();
-      /* The single x node has no write lock or transaction: wr_svc probes
-       * without starting serve. A server started by timing_finish is created
-       * only after cleanup. Never sweep a client that already owns serve:
-       * spawn_server_polls leaves it a direct child. Qualify isolates its
-       * execution worker for precisely this reason. */
-      int owned=request_x && xmode ? own_request() : 0;
-      if(owned<0){lk_drop(root);fl_free(&f);return 125;}
-      char own_scope[PW];
-      const char *scope = sy_env(REQUEST_RESIDENTS);
-      sy_stat_t resident_dir;
-      if (owned && scope && *scope && sy_stat(scope, &resident_dir) == -ENOENT) scope = 0;
-      int made_scope = owned && (!scope || !*scope);
-      if (made_scope) {
-          if (cx_fmt(own_scope, sizeof own_scope, "%s/request-residents", rdir) ||
-              sy_mkdir(own_scope, 0700) || sy_setenv(REQUEST_RESIDENTS, own_scope, 1)) {
-              fprintf(stderr, "devsvc: cannot initialize request resident scope\n");
-              lk_drop(root); fl_free(&f); return 125;
-          }
-          scope = own_scope;
-      }
       r = fl_run(&f, rdir, jobs, dl, 0, &s);
       if (made_scope) unsetenv(REQUEST_RESIDENTS);
       if(s.timeout>0)timing_timed_out=1;
@@ -6654,7 +6653,6 @@ static int main2(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(cmd, "flow") || !strcmp(cmd, "x") || !strcmp(cmd, "f")) {
-        request_x=!strcmp(cmd,"x");
         int r = cmd[0] == 'x' ? cmd_x(root, argc, argv) : cmd[1] ? cmd_flow(root, argc, argv) : cmd_f(root, argc, argv);
         if (r == 2 && !ovf && !x_ran) fprintf(stderr, "devsvc: bad %s arguments (see usage in the file header)\n", cmd);
         return r;
