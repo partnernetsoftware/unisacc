@@ -259,3 +259,38 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 
 
 
+## v0.1.13 现状与 v0.1.14 类别裁定(2026-11-29 21:35,依据 cc 决定,agy-cage 起草)
+
+### v0.1.13 已落 main
+
+| 单元 | 提交 |
+| --- | --- |
+| U12-P3 第 1 部分(tools/pragma-respell.cx) | c11cc91ba |
+| U12-P3 第 2 部分切片 1a、1b、2a、2b、4(生成器源一次过置换) | d3041487e、a433d4f9e、9a54a9279、b417a7aa0、83116edb4 |
+| U12-P3 第 3、4 部分(第三个生成器切片与再生) | a478e7f23 |
+| U13-N2(parse 词表 68 -> 69) | da6f32d44 |
+| U13 评审集 1 安全子集(chain-ready-freeze-m3 拆两片等) | 2b322e005 |
+| state-gen(emit_versions 按表定长,70 行实表) | 376c5a517 |
+| U13-H1(cx --help 由单一选项表生成,双向检查) | e750df92b |
+| nn 工具侧预备(tools/nn-oracle.cx,40 个 routespan 键,两项负控) | fe8b21749 |
+| U13-G26 第 2 轮 A 与 B(注册表编译计划预查) | b3a670855 |
+
+### v0.1.13 进行中
+
+- P3 第 3 部分的旧拼写告警(cdx-b);之后才是 unisacc 全树置换,cx-pkgs 与 moltbaby 按各自窗口执行。
+- G26 的 C 与 D 部分(cdx)。
+- M1 记忆宫殿交换补丁 v2(守门人第 2 轮审查中;含 state-gen 的 Mermaid 模式)。
+- U13-R1 旁路车道(不进候选键)。
+
+### v0.1.14 只带一类:nn 切片迁移第一期
+
+- 类别裁定(cc):v0.1.14 = nn 切片迁移第一期 = routespan + cxmn_tag(仅三态分类判定核)。证明工具为已落的 tools/nn-oracle.cx,按 abi 分派表扩展(routespan、modelnumber 两行)。
+- 单元估算(agy-cage,plans 之外的 .work 文档为依据):routespan 1.5 单元(含 m26.o 成为 chain root 与 stages.cx 四处调用点替换),cxmn_tag 1 单元(guest 加宿主包装,调用点 package_decode.cx:18),合计 2.5 单元。
+- 与规则核对:一个候选只含一类大改。2.5 单元全部属同一类(nn 切片迁移,同一生成链与同一证明工具),低于 0.1.0 边界决定里的拆分阈值 6 单元;不并入其他 A 类改动。
+- 前置:m26.o 与 modelnumber.o 的准入行仍为 UNMEASURED,S2 切换前必须各测一轮;cxmn_hex 当前源树内无调用方,不迁(迁了无收益);cxmn_budget 与 cxmn_number 留原生。
+- 不进 v0.1.14:memlayout(估 2 单元,需先把判定核从算术拆出,改 layer-api 与 iface-hash),待第一期证据后作为同类第二期。
+
+### v0.1.15 候选类:静态重复合并(U13-1/2)
+
+- 首项为 SHA-256 四份副本合并(保留 cx/sys/sha.cx 的 sy_sha256_bytes;C 头副本属 C 基础实现不动)。自成一类产品输入变更,不与 nn 切片迁移同候选(cc 决定,2026-11-29)。
+- 证据与补丁草稿:agy-cage 的 u14-sha256-merge-plan.md 与 u14-sha256-merge.patch(只覆盖两份低风险副本,未应用)。

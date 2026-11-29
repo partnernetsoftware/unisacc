@@ -43,7 +43,7 @@ cx 架构是 unisacc 成功的核心理念之一(其余如 nn 以网换逻辑、
 ## 当前目标与上下文
 
 - 完成0.0.43；按项目所有者2026-10-25的新裁定重建测试和自身迭代体系，不等待0.0.44。
-- 每轮先读 `prd_mempalace.md`（当前版本、阻塞、下一动作、记忆宫殿索引）和 `prd.md` 的能力速查。事实、阻塞和下一动作原位更新，旧进度不能继续冒充当前状态。
+- 每轮先读 `prd_mempalace.md`（当前版本、阻塞、下一动作、记忆宫殿索引）和 `prd.md` 的能力速查。事实、阻塞和下一动作原位更新，旧进度不能继续冒充当前状态。 `prd_mempalace.md` 已精简为 Mermaid 地图，历史全文归档于 `archive/mempalace-flow-2026-11.md`。
 - 旧测试及工作规则在 `archive/testing-c43-legacy/`；旧1333项队列已停调度，不再作为主入口或完成率。原始失败和未知状态保留。
 - 新测试入口：`sh ./unisacc.com tests/run.cx -- --smoke|--all|--list`。smoke是局部验证；`--all`在覆盖不完整时必须非零。
 - 工作流与管道见 `archive/agentwork-retire-2026-11/WORKFLOW.md`(已退役,仅作历史;事实由命令产生、判断由模型产生;gate 是可执行命令;只有一个集成者写 main)。当前任务与进度只看 `prd_mempalace.md`（`archive/agentwork-retire-2026-11/` 的表与账本退役，已整体归档,仅作显式历史审计,不参与当前协同）。**不再为交接单写带日期的 plans/*.md。**
