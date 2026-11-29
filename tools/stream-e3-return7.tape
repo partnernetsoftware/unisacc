@@ -28,9 +28,9 @@ main:
   .st [r7+0], r0, 4
   .ld r0, [r7+0], 4
   .frame -8
-  jump __unisacc_R1
+  jump __unisacc_Rmain.1
   imm r0, 0
-__unisacc_R1:
+__unisacc_Rmain.1:
   mov r7, r6
   load64 r6, [r7+0]
   .frame -8

@@ -79,7 +79,7 @@ static const char *const gate_headers[] = {
     "target\texecutor\ttape_dir\tmanifest_key\ttapemode_key\tslice_prefix\thoststub_bind_sym\thoststub_sym\trun_sym\tabi_tag"
 };
 static const char *const gate_measure_header =
-    "target\tape_sha256\tci_run_id\tworkflow\tverdict\tmeasured_at";
+    "target\ttape_sha256\tci_run_id\tworkflow\tverdict\tmeasured_at\tworkflow_head_sha\tsource_commit\tfreeze_base\ttools_commit\tnote";
 
 static int gate_fields(const char *line, long n, int expected) {
     int fields = 1;
@@ -149,6 +149,15 @@ static int gate_table(const char *data, long size, int executor, int report) {
 
 /* Six targets each need a row bound to the candidate ape sha with verdict PASS and a ci_run_id.
  * Returns the number of targets without such a row (0 = green). */
+static int gate_measure_sha40(const char *line, long n, int col) {
+    long off, len;
+    if (tx_field(line, n, '\t', col, &off, &len) || len != 40) return 0;
+    for (long i = 0; i < len; i++) {
+        char c = line[off + i];
+        if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return 0;
+    }
+    return 1;
+}
 static int gate_measure(const char *data, long size, const char *sha, int report) {
     int ok = 0, header = 0, failed = 0;
     for (long at = 0; at < size;) {
@@ -169,7 +178,9 @@ static int gate_measure(const char *data, long size, const char *sha, int report
         if (key == 6) continue;
         if (tx_field(line, n, '\t', 1, &off, &len) || len != 64 || !tx_same(line + off, len, sha, tx_len(sha, 128))) continue;
         if (tx_field(line, n, '\t', 2, &off, &len) || len <= 0) continue;
-        if (!gate_value(line, n, 4, "PASS")) continue;
+        if (!gate_value(line, n, 4, "PASS") || !gate_fields(line, n, 11)) continue;
+        if (!gate_measure_sha40(line, n, 6) || !gate_measure_sha40(line, n, 7) ||
+            !gate_measure_sha40(line, n, 8) || !gate_measure_sha40(line, n, 9)) continue;
         ok |= 1 << key;
     }
     for (int key = 0; key < 6; key++)
@@ -216,6 +227,11 @@ static int gate_file(const char *path, int executor) {
     return failed;
 }
 
+static const char gate_measure_fixture_identity[] =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tcccccccccccccccccccccccccccccccccccccccc\t"
+    "dddddddddddddddddddddddddddddddddddddddd\t"
+    "collector_blob=dddddddddddddddddddddddddddddddddddddddd collector_commit=uncommitted";
+
 static void gate_measure_self_test(void) {
     char t[4096], sha[65], bad[65];
     mm_fill(sha, 65, 'a', 64); sha[64] = 0;
@@ -226,9 +242,10 @@ static void gate_measure_self_test(void) {
         n = tx_len(t, sizeof t);
         for (int i = 0; i < 6; i++) {
             if (mut == 2 && i == 5) continue;
-            if (cx_fmt(t + n, sizeof t - n, "%s\t%s\t%s\twf\t%s\t2026-11-29\n", gate_targets[i],
+            if (cx_fmt(t + n, sizeof t - n, "%s\t%s\t%s\twf\t%s\t2026-11-29\t%s\n", gate_targets[i],
                        (mut == 1 && i == 3) ? bad : sha, (mut == 3 && i == 2) ? "" : "99",
-                       (mut == 4 && i == 1) ? "FAIL" : "PASS")) { ck(0, "measure-fixture"); return; }
+                       (mut == 4 && i == 1) ? "FAIL" : "PASS",
+                       gate_measure_fixture_identity)) { ck(0, "measure-fixture"); return; }
             n += tx_len(t + n, sizeof t - n);
         }
         if (mut == 5) n = tx_len(gate_measure_header, 256) + 1;
@@ -239,40 +256,69 @@ static void gate_measure_self_test(void) {
     }
 }
 
-/* A measurement row must not change the generated product table. */
-static void gate_product_identity_test(void) {
-    unsigned char *orig = 0, *a = 0, *b = 0; int64_t on = 0, an = 0, bn = 0; char *o = 0; size_t q = 0; char tmp[4096], pa[4200], pb[4200];
-    if (sr_scratch("check-v0111-exit-gen", tmp, (int)sizeof tmp) != 0) { ck(0, "measure-row-keeps-product-table-bytes"); return; }
-    cx_fmt(pa, sizeof pa, "%s/a.cx", tmp); cx_fmt(pb, sizeof pb, "%s/b.cx", tmp);
-    char c1[600], c2[600];
-    cx_fmt(c1, sizeof c1, "sh ./unisacc.com tools/executor-selection-gen.cx -- --write --out '%s'", pa);
-    cx_fmt(c2, sizeof c2, "sh ./unisacc.com tools/executor-selection-gen.cx -- --write --out '%s'", pb);
-    int ok = !sy_read_file("build/executor-measure.tsv", &orig, &on, 1 << 20) && orig;
-    ok = ok && cx_run_timeout(c1, 30, &o, &q) == 0;
-    free(o); o = 0;
-    if (ok) {
-        char *ext = (char *)malloc((size_t)on + 256);
-        if (!ext) ok = 0;
-        else {
-            for (int64_t i = 0; i < on; i++) ext[i] = (char)orig[i];
-            cx_fmt(ext + on, 256, "lnx-x86_64\t%s\t7\twf\tPASS\t2026-11-29\n", "0123456789012345678901234567890123456789012345678901234567890123");
-            ok = !sy_write_file("build/executor-measure.tsv", ext, (size_t)(on + tx_len(ext + on, 256)), 0644);
-            free(ext);
-            ok = ok && cx_run_timeout(c2, 30, &o, &q) == 0;
-            free(o);
-            (void)sy_write_file("build/executor-measure.tsv", orig, (size_t)on, 0644);
-        }
+static const char gate_measure_path[] = "build/executor-measure.tsv";
+
+static int gate_run(char **args, const char *cwd, int seconds) {
+    np_result result = {0};
+    char why[256];
+    int ok = !np_run(args, cwd, 0, seconds, &result, why, sizeof why) &&
+             !result.rc && !result.residue;
+    if (!ok && result.out) sy_eprintf("%s", result.out);
+    np_free(&result);
+    return ok;
+}
+
+static int gate_measure_unchanged(const char *before) {
+    char after[65];
+    int64_t size;
+    return !rc_regular_sha256_size(gate_measure_path, after, &size, 1 << 20) &&
+           tx_eqz(before, after);
+}
+
+/* Both runs see the normal relative measurement path in a private cwd. */
+static void gate_product_identity_test(const char *before) {
+    unsigned char *orig = 0, *facts = 0, *a = 0, *b = 0;
+    int64_t on = 0, fn = 0, an = 0, bn = 0;
+    char tmp[4096], gen[4200], build[4200], measure[4200], factcopy[4200], pa[4200], pb[4200];
+    if (sr_scratch("check-v0111-exit-gen", tmp, sizeof tmp)) {
+        ck(0, "measure-row-keeps-product-table-bytes");
+        return;
     }
-    ok = ok && !sy_read_file(pa, &a, &an, 1 << 20) && !sy_read_file(pb, &b, &bn, 1 << 20) && an == bn && a && b && an > 0;
-    for (int64_t i = 0; ok && i < an; i++) if (a[i] != b[i]) ok = 0;
-    free(orig); free(a); free(b);
-    (void)sy_unlink(pa); (void)sy_unlink(pb);
+    char *compile[] = {"sh", "./unisacc.com", "tools/executor-selection-gen.cx", "-o", gen, 0}; /* lint:allow R1-product compile the generator for the private fixture */
+    char *first[] = {gen, "--write", "--facts", "facts.tsv", "--out", "a.cx", 0};
+    char *second[] = {gen, "--write", "--facts", "facts.tsv", "--out", "b.cx", 0};
+    int ok = !cx_fmt(gen, sizeof gen, "%s/gen", tmp) &&
+             !cx_fmt(build, sizeof build, "%s/build", tmp) &&
+             !cx_fmt(measure, sizeof measure, "%s/%s", tmp, gate_measure_path) &&
+             !cx_fmt(factcopy, sizeof factcopy, "%s/facts.tsv", tmp) &&
+             !cx_fmt(pa, sizeof pa, "%s/a.cx", tmp) &&
+             !cx_fmt(pb, sizeof pb, "%s/b.cx", tmp) &&
+             !sy_mkdir(build, 0700) &&
+             !sy_read_file(gate_measure_path, &orig, &on, 1 << 20) && orig &&
+             !sy_read_file("exec/facts/executor-selection.tsv", &facts, &fn, 1 << 20) && facts &&
+             !sy_write_file(factcopy, facts, fn, 0600) &&
+             !sy_write_file(measure, orig, on, 0600) &&
+             gate_run(compile, 0, 30) && gate_run(first, tmp, 5);
+    if (ok) {
+        char row[384];
+        ok = !cx_fmt(row, sizeof row, "lnx-x86_64\t%s\t7\twf\tPASS\t2026-11-29\t%s\n",
+                     "0123456789012345678901234567890123456789012345678901234567890123",
+                     gate_measure_fixture_identity) &&
+             !sy_append_file(measure, row, tx_len(row, sizeof row), 0600);
+    }
+    /* Keep the checkpoint before the second run and any mutant restore. */
+    ck(gate_measure_unchanged(before), "repo-measure-table-sha-during-self-test");
+    ok = ok && gate_run(second, tmp, 5) &&
+         !sy_read_file(pa, &a, &an, 1 << 20) && !sy_read_file(pb, &b, &bn, 1 << 20) &&
+         an == bn && a && b && an > 0 && mm_same(a, b, an);
+    free(orig); free(facts); free(a); free(b);
+    (void)sy_remove_all(tmp);
     ck(ok, "measure-row-keeps-product-table-bytes");
 }
 
-static void gate_self_test(void) {
+static void gate_self_test(const char *measure_before) {
     gate_measure_self_test();
-    gate_product_identity_test();
+    gate_product_identity_test(measure_before);
     char tape[2048], executors[2048];
     long tn = tx_len(gate_headers[0], 256), en = tx_len(gate_headers[1], 256);
     long tape_header = tn;
@@ -352,7 +398,19 @@ int main(int argc, char **argv) {
     }
 
     if (self_test) {
-        gate_self_test();
+        /* Same directory lock as measure-collect apply. Hold a shared snapshot
+           across the self-test; the normal exit check reads the table once. */
+        int lock = sy_open_dir_nofollow("build");
+        char measure_before[65];
+        int64_t measure_size;
+        if (lock < 0 || sy_flock(lock, 1 | 4) ||
+            rc_regular_sha256_size(gate_measure_path, measure_before, &measure_size, 1 << 20)) {
+            if (lock >= 0) sy_close(lock);
+            return gate_refuse(2, "executor-measure", "self-test-snapshot-unavailable", 0);
+        }
+        gate_self_test(measure_before);
+        ck(gate_measure_unchanged(measure_before), "repo-measure-table-sha-before-after-self-test");
+        sy_close(lock);
         ck(g1_pt_load_ok(200000L, 140000L) == 1 && g1_pt_load_ok(200000L, 140001L) == 0, "G1-pt-load-60kb-floor");
         ck(is_sha_host("m14.o") == 1 && is_sha_host("drive.o") == 0, "G2-sha256-allowlist");
         ck(is_heap_fs_host("m2.o") == 1 && is_heap_fs_host("m13.o") == 1 && is_heap_fs_host("stages.o") == 0, "G3-heap-fs-allowlist");
