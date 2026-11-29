@@ -1386,72 +1386,99 @@ static int pd_recover_serial(const char *root, const char *cand, const char *out
     return incomplete != 0;
 }
 
-static int pd_prebuild_layout(const char *root, const char *cand, char *lay_out, size_t cap) {
-    if (!cand || !cand[0] || tx_eqz(cand, "-")) return -1;
+static int pd_layout_sha(const char *image, char sha[65]) {
     unsigned char *cb = 0; int64_t cn = 0;
-    char sha[65], head[64], why[256];
-    if (sy_read_file(cand, &cb, &cn, 256L << 20) || !cb || sy_sha256_hex(cb, cn, sha)) {
-        if (cb) mm_free(cb);
-        return -1;
-    }
+    int ok = !sy_read_file(image, &cb, &cn, 256L << 20) && cb && !sy_sha256_hex(cb, cn, sha);
     mm_free(cb);
+    return ok ? 0 : -1;
+}
+
+static int pd_layout_git_id(const char *cwd, char *ref, char id[41]) {
+    char why[256];
     np_result gr = {0};
-    char *gv[] = {"git", "-C", (char *)root, "rev-parse", "HEAD", 0};
-    if (np_run(gv, 0, 0, 10, &gr, why, sizeof why) || gr.rc || gr.outn < 40) {
-        np_free(&gr);
-        return -1;
-    }
-    for (int i = 0; i < 40; i++) {
-        char c = gr.out[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { np_free(&gr); return -1; }
-        head[i] = c;
-    }
-    head[40] = 0;
+    char *gv[] = {"git", "rev-parse", ref, 0};
+    int ok = !np_run(gv, cwd, 0, 10, &gr, why, sizeof why) && !gr.rc &&
+             gr.outn == 41 && gr.out[40] == '\n' && strspn(gr.out, "0123456789abcdef") == 40;
+    if (ok) { mm_copy(id, 41, gr.out, 40); id[40] = 0; }
     np_free(&gr);
+    return ok ? 0 : -1;
+}
+
+static int pd_layout_ready(const char *cache, const char *receipt, const char *sha, char *layout, size_t cap) {
+    unsigned char *record = 0; int64_t n = 0;
+    char *tab = 0;
+    char image[PD_PW], git[PD_PW], actual[65], tree[41], why[256];
+    sy_stat_t st;
+    if (!sy_read_file(receipt, &record, &n, 256) && record && n > 46)
+        tab = (char *)memchr(record, '\t', (size_t)n);
+    if (tab) *tab = 0;
+    int reused = tab && tab - (char *)record > 5 &&
+        !strncmp((char *)record, "tree-", 5) && !strchr((char *)record, '/') &&
+        !cx_fmt(layout, cap, "%s/%s", cache, record) &&
+        !sy_lstat(layout, &st) && st.kind == 'd' &&
+        !cx_fmt(git, sizeof git, "%s/.git", layout) && !sy_lstat(git, &st) && st.kind == 'd' &&
+        !cx_fmt(image, sizeof image, "%s/unisacc.com", layout) && !sy_lstat(image, &st) && st.kind == 'f' &&
+        !pd_layout_git_id(layout, "HEAD^{tree}", tree) &&
+        (n - (tab - (char *)record) == 41 || (n - (tab - (char *)record) == 42 && tab[41] == '\n')) &&
+        !memcmp(tree, tab + 1, 40) && !pd_layout_sha(image, actual) && tx_eqz(actual, sha);
+    mm_free(record);
+    if (!reused) return 0;
+    char *clean[] = {"git", "diff", "--quiet", "HEAD", "--", 0};
+    char *others[] = {"git", "ls-files", "--others", "--", ":(exclude)unisacc.com", 0};
+    np_result r = {0};
+    reused = !np_run(clean, layout, 0, 10, &r, why, sizeof why) && !r.rc;
+    np_free(&r);
+    if (!reused) return 0;
+    np_result extra = {0};
+    reused = !np_run(others, layout, 0, 10, &extra, why, sizeof why) && !extra.rc && !extra.outn;
+    np_free(&extra);
+    return reused;
+}
+
+static int pd_prebuild_layout(const char *root, const char *cand, char *lay_out, size_t cap) {
+    char ape[PD_PW], sha[65], head[41], why[256];
+    if (!cand || !cand[0] || tx_eqz(cand, "-") ||
+        sy_realpath(cand, ape, sizeof ape) <= 0 || pd_layout_sha(ape, sha) ||
+        pd_layout_git_id(root, "HEAD", head)) return -1;
     const char *td = sy_env("TMPDIR");
     if (!td || !*td) td = "/tmp";
-    char cache[PD_PW], receipt[PD_PW], gitp[PD_PW], comp[PD_PW];
-    if (cx_fmt(cache, sizeof cache, "%s/unisacc-qualify-%s-%s", td, sha, head) ||
+    char tmp[PD_PW], cache[PD_PW], receipt[PD_PW], lock[PD_PW];
+    sy_stat_t st;
+    if (sy_realpath(td, tmp, sizeof tmp) <= 0 ||
+        cx_fmt(cache, sizeof cache, "%s/unisacc-qualify-%s-%s", tmp, sha, head) ||
+        (sy_mkdir(cache, 0700) && (sy_lstat(cache, &st) || st.kind != 'd' || st.mode != 0700 || st.uid != sy_uid())) ||
+        cx_fmt(lock, sizeof lock, "%s/prepare.lock", cache) ||
         cx_fmt(receipt, sizeof receipt, "%s/ready", cache)) return -1;
-    unsigned char *rb = 0; int64_t rn = 0;
-    if (sy_read_file(receipt, &rb, &rn, 256) == 0 && rb && rn > 41) {
-        char *tab = (char *)memchr(rb, '\t', (size_t)rn);
-        if (tab && (tab - (char *)rb) > 5 && memcmp(rb, "tree-", 5) == 0) {
-            char rec[64];
-            size_t rl = (size_t)(tab - (char *)rb);
-            if (rl < sizeof rec && !mm_copy(rec, sizeof rec, rb, rl)) {
-                rec[rl] = 0;
-                sy_stat_t st1, st2;
-                if (!cx_fmt(lay_out, cap, "%s/%s", cache, rec) &&
-                    !cx_fmt(gitp, sizeof gitp, "%s/.git", lay_out) &&
-                    !cx_fmt(comp, sizeof comp, "%s/unisacc.com", lay_out) &&
-                    sy_lstat(gitp, &st1) == 0 && sy_lstat(comp, &st2) == 0 && st2.kind == 'f') {
-                    mm_free(rb);
-                    return 0;
-                }
-            }
-        }
+    /* Share dvqualify's publication lock and receipt format. A live producer retains the generation. */
+    int fd = sy_open(lock, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (sy_flock(fd, 6)) { sy_close(fd); return -1; }
+    if (pd_layout_ready(cache, receipt, sha, lay_out, cap)) { sy_close(fd); return 0; }
+    char scratch[PD_PW], tar[PD_PW], image[PD_PW], tree[41], actual[65], row[180];
+    if (sy_mkdtemp(cache, ".prebuild-", scratch, sizeof scratch)) { sy_close(fd); return -1; }
+    if (cx_fmt(tar, sizeof tar, "%s/source.tar", scratch) || sy_mkdtemp(cache, "tree-", lay_out, cap)) {
+        sy_remove_all(scratch); sy_close(fd); return -1;
     }
-    if (rb) mm_free(rb);
-    pd_mkdirs(cache);
-    if (sy_mkdtemp(cache, "tree-", lay_out, cap)) return -1;
-    const char *base_name = strrchr(lay_out, '/');
-    base_name = base_name ? base_name + 1 : lay_out;
-    char scmd[8192];
-    if (cx_fmt(scmd, sizeof scmd,
-        "git -C '%s' archive --format=tar HEAD | tar -x -C '%s' && "
-        "cp '%s' '%s/unisacc.com' && chmod 0755 '%s/unisacc.com' && "
-        "git -C '%s' init -q && "
-        "git -C '%s' add -Af -- . ':(exclude)unisacc.com' && "
-        "git -C '%s' -c user.name=devsvc-qualify -c user.email=qualify@localhost -c commit.gpgsign=false commit -q -m 'devsvc qualify layout' && "
-        "printf '%%s\\t%%s\\n' '%s' \"$(git -C '%s' rev-parse 'HEAD^{tree}')\" > '%s'",
-        root, lay_out, cand, lay_out, lay_out, lay_out, lay_out, lay_out,
-        base_name, lay_out, receipt)) return -1;
-    char *sv[] = {"sh", "-c", scmd, 0};
+    char script[] =
+        "git -C \"$1\" archive --format=tar -o \"$2\" \"$3\" -- . ':(exclude,glob)**/release/evidence/**/*-deferred.tsv' && "
+        "tar -xf \"$2\" && [ ! -e unisacc.com ] && [ ! -L unisacc.com ] && "
+        "cp \"$4\" unisacc.com && chmod 0755 unisacc.com && git init -q && "
+        "git add -Af -- . ':(exclude)unisacc.com' && "
+        "git -c user.name=devsvc-qualify -c user.email=qualify@localhost -c commit.gpgsign=false commit -q -m 'devsvc qualify layout'";
+    char *sv[] = {"sh", "-c", script, "prerun-prebuild-layout", (char *)root, tar, head, ape, 0};
     np_result sr = {0};
-    int tr = np_run(sv, root, 0, 50, &sr, why, sizeof why);
-    int ok = (!tr && sr.rc == 0);
+    int ok = !np_run(sv, lay_out, 0, 45, &sr, why, sizeof why) && !sr.rc;
+    if (!ok)
+        fprintf(stderr, "PRERUN_PREBUILD_LAYOUT\tstate=populate-failed\trc=%d\tpath=%s\n", sr.rc, lay_out);
     np_free(&sr);
+    const char *base = strrchr(lay_out, '/');
+    ok = ok && base && !cx_fmt(image, sizeof image, "%s/unisacc.com", lay_out) &&
+         !pd_layout_sha(image, actual) && tx_eqz(actual, sha) && !pd_layout_git_id(lay_out, "HEAD^{tree}", tree) &&
+         !cx_fmt(row, sizeof row, "%s\t%s", base + 1, tree) &&
+         !sy_write_atomic(receipt, row, strlen(row), 0600);
+    sy_remove_all(scratch);
+    if (!ok) sy_remove_all(lay_out);
+    sy_close(fd);
     return ok ? 0 : -1;
 }
 
@@ -2477,7 +2504,10 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             long started = sy_now_ms();
             if (!mock_runner) {
                 if (pd_prebuild_layout(eff_root, cand, lay_dir, sizeof lay_dir) == 0) run_cwd = lay_dir;
-                else if (cand && cand[0] && !tx_eqz(cand, "-")) product = cand;
+                else if (cand && cand[0] && !tx_eqz(cand, "-")) {
+                    mm_free(wb);
+                    return pd_refuse("candidate-prebuild-layout-unavailable");
+                }
             }
             char *real[] = {"sh", (char *)product, "tools/devsvc.cx", "--", "prebuild-self", 0};
             char *mock[] = {"sh", (char *)mock_runner, "prebuild-self", wid, outp, 0};
