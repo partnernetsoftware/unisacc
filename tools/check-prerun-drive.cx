@@ -212,9 +212,14 @@ static int cpd_rebase(const char *work, const char *cwd) {
         "FILE *f=fopen(\".git/HEAD\",\"r\");if(!f||!fgets(rev,sizeof rev,f))return 2;fclose(f);"
         "f=fopen(\"expected.sha\",\"r\");if(!f||!fgets(h,sizeof h,f))return 2;fclose(f);"
         "f=fopen(v[7],\"w\");if(!f)return 2;"
-        "FILE *red=fopen(\"red-trigger\",\"r\");int fail=red!=0;if(red)fclose(red);"
-        "fprintf(f,\"# source=%.40s ape_sha256=%.64s\\nredo\\ttest\\t%s\\t%d\\t%.64s\\t1\\t0\\t0\\t-\\n\","
-        "rev,h,fail?\"FAIL\":\"PASS\",fail,h);"
+        "FILE *red=fopen(\"red-trigger\",\"r\");int fail=red!=0;int kind=red?fgetc(red):0;if(red)fclose(red);"
+        "int note=kind=='e'||kind=='b';"
+        "fprintf(f,\"# source=%.40s ape_sha256=%.64s\\nredo\\t%s\\t%s\\t%d\\t%.64s\\t1\\t0\\t0\\t\","
+        "rev,h,note?\"product-qualification\":\"test\",fail?\"FAIL\":\"PASS\",fail,h);"
+        "if(note){fprintf(f,\"image=%.64s->%064d\\n\",h,1);"
+        "fprintf(f,\"RAW\\tBATCH_RUN\\tid=redo\\tstatus=FAIL\\trc=1\\ttransport=%d\\tmarker=FIXTURE\\tcandidate=%.64s"
+        "\\theaders=product\\tscope=actual-one-batch-no-cached-result\\tassertions=1\\n\",kind=='b',h);}"
+        "else fputs(\"-\\n\",f);"
         "return fclose(f)!=0;}\n";
     const char *affected = "int main(void){puts(\"AFFECTED_SUMMARY\\tchanged=1\\tbatches=0\\tscanned=2\");return 0;}\n";
     if (cx_fmt(cmd,sizeof cmd,"mkdir -p '%s/r/seed' '%s/r/tools' '%s/r/src' '%s/old' '%s/chain/ape-final'",work,work,work,work,work) ||
@@ -267,6 +272,33 @@ static int cpd_rebase(const char *work, const char *cwd) {
     cx_fmt(path,sizeof path,"%s/red/run.done",work);
     ck(rc!=0 && rows && !strcmp(rows,buf) && sy_exists(path)==0,"rebase-red-keeps-provenance-without-done");
     free(rows);
+    char policy[380];
+    if (cx_fmt(policy,sizeof policy,"batch\texpected\treason\nredo\timage=%s->%064d\tfixture expires=1.0.1\n",sha,1) ||
+        cx_fmt(path,sizeof path,"%s/old/expected-fail.tsv",work) || cx_write(path,policy,strlen(policy))) return 2;
+    const char *variants[] = {"expected","bad-raw"};
+    for (int i=0;i<2;i++) {
+        if (cx_fmt(cmd,sizeof cmd,"cd '%s/r' && printf '%s' > red-trigger && git add red-trigger && git commit -qm %s && git rev-parse HEAD",
+                   work,variants[i],variants[i]) || ckk_sh("rebase-policy-target",cmd,out,sizeof out) || strlen(out)<40) return 2;
+        char target[41]; memcpy(target,out,40); target[40]=0;
+        if (cx_fmt(cmd,sizeof cmd,"'%s' rebase-rev --execute --root '%s/r' --from-dir '%s/old' --to-rev %s --out '%s/%s'",
+                   cpd_pd_bin,work,work,target,work,variants[i])) return 2;
+        rc=ckk_sh("rebase-policy",cmd,out,sizeof out);
+        if (cx_fmt(path,sizeof path,"%s/%s/run.done",work,variants[i])) return 2;
+        int done=sy_exists(path);
+        if (cx_fmt(path,sizeof path,"%s/%s/expected-fail.tsv",work,variants[i])) return 2;
+        char *copied=cx_read(path,0);
+        if (cx_fmt(path,sizeof path,"%s/%s/strict-W0000.tsv",work,variants[i]) ||
+            cx_fmt(buf,sizeof buf,"# source=%s base=%s ape_sha256=%s\nredo\tproduct-qualification\tFAIL\t1\t%s\t1\t0\t0\timage=%s->%064d\n"
+                   "RAW\tBATCH_RUN\tid=redo\tstatus=FAIL\trc=1\ttransport=%d\tmarker=FIXTURE\tcandidate=%s"
+                   "\theaders=product\tscope=actual-one-batch-no-cached-result\tassertions=1\n",
+                   target,rev,sha,sha,sha,1,i,sha)) return 2;
+        rows=cx_read(path,0);
+        ck(copied && !strcmp(policy,copied) && rows && !strcmp(buf,rows) &&
+           (i==0 ? rc==0 && done==1 : rc==2 && done==0 && strstr(out,"rebase-rerun-not-pass")),
+           i==0 ? "rebase-expected-image-with-raw-is-terminal" : "rebase-matching-image-with-foreign-transport-is-not-terminal");
+        free(copied);
+        free(rows);
+    }
     const char *changes[]={"tools/chain-helper","src/input.cx"};
     const char *refusals[]={"reason=chain-tool-changed","reason=sources-sid-changed"};
     for(int i=0;i<2;i++){

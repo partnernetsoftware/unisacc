@@ -27,6 +27,7 @@
 #pragma unisa use cxlib.testplan
 #pragma unisa use cxlib.pik1
 #pragma unisa use cxlib.sessionroot
+#pragma unisa use cxlib.outfmt
 
 #define PD_PW 4400
 #define PD_MAX_IDS TP_BATCH_CAP
@@ -1275,21 +1276,14 @@ static int pd_window_attempt(const char *root, const char *cand, const char *moc
 
 /* Expected failures retain their raw FAIL row. Match the candidate column and
  * the complete old->new image fingerprint, never just the batch name. */
-static int pd_expected_red(const PdState *s) {
-    if (!pd_expected_rows || !pd_candidate_sha[0] || strlen(s->note) != 136 ||
-        strncmp(s->note, "image=", 6) || strncmp(s->note + 70, "->", 2)) return 0;
+static int pd_expected_image(const char *id, const char *note) {
+    if (!pd_expected_rows || strlen(note) != 136 ||
+        strncmp(note, "image=", 6) || strncmp(note + 70, "->", 2)) return 0;
     for (int i = 6; i < 136; i++) {
-        if (i != 70 && i != 71 && !strchr("0123456789abcdef", s->note[i])) return 0;
+        if (i != 70 && i != 71 && !strchr("0123456789abcdef", note[i])) return 0;
     }
-    const char *candidate = s->raw_line;
-    for (int i = 0; i < 4; i++) {
-        candidate = strchr(candidate, '\t');
-        if (!candidate) return 0;
-        candidate++;
-    }
-    if (strncmp(candidate, pd_candidate_sha, 64) || candidate[64] != '\t') return 0;
     char key[400];
-    if (cx_fmt(key, sizeof key, "%s\t%s\t", s->id, s->note)) return 0;
+    if (cx_fmt(key, sizeof key, "%s\t%s\t", id, note)) return 0;
     const char *row = pd_expected_rows;
     while (*row) {
         if (!strncmp(row, key, strlen(key))) return 1;
@@ -1298,6 +1292,18 @@ static int pd_expected_red(const PdState *s) {
         row++;
     }
     return 0;
+}
+
+static int pd_expected_red(const PdState *s) {
+    if (!pd_candidate_sha[0]) return 0;
+    const char *candidate = s->raw_line;
+    for (int i = 0; i < 4; i++) {
+        candidate = strchr(candidate, '\t');
+        if (!candidate) return 0;
+        candidate++;
+    }
+    if (strncmp(candidate, pd_candidate_sha, 64) || candidate[64] != '\t') return 0;
+    return pd_expected_image(s->id, s->note);
 }
 
 static int pd_scout_state(const char *dir) {
@@ -3688,6 +3694,32 @@ static int pd_git_is_commit(const char *repo, const char *rev) {
 
 static int pd_rebase_cmp(const void *a, const void *b) { return strcmp((const char *)a, (const char *)b); }
 
+static int pd_rebase_expected(const char *line, const char *next, const char *sha) {
+    OfStrictRow row;
+    OfBatchRun receipt;
+    char why[128];
+    if (!pd_expected_rows || !next || strncmp(next, "RAW\t", 4) ||
+        of_parse_strict_row(line, strlen(line), &row, why, sizeof why) != 1 ||
+        strcmp(row.domain, "product-qualification") || strcmp(row.status, "FAIL") ||
+        strcmp(row.candidate, sha) || !pd_expected_image(row.batch, row.note)) return 0;
+    next += 4;
+    const char *end = strchr(next, '\n');
+    return of_parse_batch_run(next, end ? end - next : (long)strlen(next), &receipt, why, sizeof why) == 1 &&
+        receipt.transport == 0 && receipt.rc == row.rc && !strcmp(receipt.status, row.status) &&
+        !strcmp(receipt.id, row.batch) && !strcmp(receipt.candidate, sha);
+}
+
+static int pd_rebase_copy_policy(const char *from, const char *out) {
+    char source[PD_PW], dest[PD_PW];
+    sy_stat_t stat;
+    if (cx_fmt(source, sizeof source, "%s/expected-fail.tsv", from) ||
+        cx_fmt(dest, sizeof dest, "%s/expected-fail.tsv", out)) return -1;
+    int rc = sy_lstat(source, &stat);
+    if (rc == -ENOENT) return 0;
+    if (rc || stat.kind != 'f') return -1;
+    return sy_copy(source, dest, 0644);
+}
+
 /* A window can finish only part of its plan. Bind each completed row to the
  * segment's source and the candidate bytes before using it for a rebase. */
 static int pd_rebase_evidence(const char *dir, const char *rev, const char *sha, const char *stamp_base) {
@@ -3735,8 +3767,10 @@ static int pd_rebase_evidence(const char *dir, const char *rev, const char *sha,
                     *tab = '\t';
                     if (idx < 0) { free(bytes); return pd_refuse("rebase-evidence-limit"); }
                     pd_states[idx].seen = 1;
-                    cx_fmt(pd_states[idx].status, sizeof pd_states[idx].status, "%s",
-                           bound && status && !strncmp(status, row_identity, strlen(row_identity)) ? "PASS" : "RERUN");
+                    const char *state = "RERUN";
+                    if (bound && status && !strncmp(status, row_identity, strlen(row_identity))) state = "PASS";
+                    else if (bound && stamp_base && pd_rebase_expected(p, end ? end + 1 : 0, sha)) state = "EXPECTED_FAIL";
+                    cx_fmt(pd_states[idx].status, sizeof pd_states[idx].status, "%s", state);
                 }
             }
             if (!end) break;
@@ -3946,6 +3980,7 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
         char p[PD_PW], line[64], expected[64];
         if (!out_dir || sy_mkdir(out_dir, 0700)) { free(dout); return pd_refuse("execute-requires-new-output"); }
         if (sr_pin_no_purge(out_dir)) { free(dout); return pd_refuse("evidence-not-pinned"); }
+        if (pd_rebase_copy_policy(from_dir, out_dir)) { free(dout); return pd_refuse("rebase-expected-policy"); }
         if (cx_fmt(p, sizeof p, "%s/frozen-source.rev", out_dir) || cx_fmt(line, sizeof line, "%s\n", to_rev) ||
             sy_write_file(p, line, strlen(line), 0644) ||
             pd_freeze_source_root(repo, out_dir, frozen, sizeof frozen, expected, sizeof expected) || strcmp(expected, to_rev)) {
@@ -4042,7 +4077,8 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
             if (rc) return rc;
             for (int i = 0; i < pd_nids; i++) {
                 int idx = pd_state_find(pd_ids[i].id);
-                if (idx < 0 || !pd_states[idx].seen || strcmp(pd_states[idx].status, "PASS"))
+                if (idx < 0 || !pd_states[idx].seen ||
+                    (strcmp(pd_states[idx].status, "PASS") && strcmp(pd_states[idx].status, "EXPECTED_FAIL")))
                     return pd_refuse("rebase-rerun-not-pass");
             }
             char pending[PD_PW], done[PD_PW];
