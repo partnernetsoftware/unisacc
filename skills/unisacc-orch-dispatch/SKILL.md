@@ -98,6 +98,10 @@ devsvc 与 commit-own 单次最多 64 条路径。超过时先提交工具、检
 
 登记批次时 `run-batch` 读的是已跟踪树快照,基线与夹具类新文件必须与登记同一次提交入库,否则门在快照里看不到文件而红。
 
+### (5f) 交付前自检清单(2026-11-29,v0.1.11 到 v0.1.12 整合期 209 个提交作业的失败数据)
+
+窗口交付补丁或车道提交前,必须在自己的树里对交付路径跑提交门的只读预演,并把结果行贴进交付信封:`cx tools/precommit.cx -- --precheck PATH...`(私有索引,总时限 55 秒,至多 57 条路径,devsvc 入口 `precheck --files`)或 `cx tools/precommit-preview.cx -- --files PATH...`(内部上限较长,须拆路径分次跑)。窗口可修的阻塞类:`outfmt-prefix`、`tools-compile registry`(用 `register.cx` 产生登记行)、`R4-source-anchor`(不允许 `lint:allow`,用行为入口或测试入口)、`dup-census`(不用符号链接复制同一文件)、`whole-ambiguous`。集成者侧的类(`derive` 漂移、`lane-inputs-gen`、`tables-gen` 生成表、manifest 归属、`derived-owner-refused`)窗口看不到,交付信封须写明"需要集成者执行"的清单。改已有批次的覆盖文案时,同改 `tests/manifests/<批次>.tsv`,不手改覆盖表。交付件必须写明基线提交;集成者收件时先核基线是否等于当前 origin/main,不等则要求窗口先合并再交。后续工具 `tools/deliver-check.cx`(单元 U12-D2)会把这些步骤做成分阶段的 `DELIVER_OK` 与集成者 `APPLY` 清单,落地前以本节为准。
+
 ## (6) 常见拦截与处置
 
 | 拦截 | 处置 |
