@@ -1,16 +1,15 @@
-/* GENERATED -- do not edit.  `python3 -m unisa emit-kernel` writes this
- * file; tests/kernel.sh fails when it differs from a fresh run.
+/* GENERATED -- do not edit.  `tools/kernel-emit.cx --write` writes this
+ * file; `tools/kernel-emit.cx --check` fails when it differs from a fresh run.
  * The model: every stage's constructed weights, their dimensions, and the
  * vocabularies both sides key by.  Nothing here is typed by hand: the weights
  * are weights/built.json, which `unisa build-weights` CONSTRUCTS from the
  * gold tables in unisa/gold.py (no training); the vocabularies are the
  * tuples named at each string.  The kernel that reads this is unisa_core.c.
  * Inputs (sha256, first 12 hex digits):
- *   unisa/gold.py                25721a152d0d
- *   unisa/catalog.py             b3ff45a5f1fd
- *   unisa/front/lex.py           67f2248c3a8a
- *   weights/built.json           9de2f97372ad
- *   unisa/ckernel.py             d3400bfb0d8d */
+ *   exec/facts/kernel-emit.tsv   5b0a97554cae
+ *   exec/facts/enc-literals.tsv  7229a27eef99
+ *   weights/built.json           919c1e9124f5
+ *   tools/kernel-emit.cx         393da03764fc */
 
 #ifndef UNISA_MODEL_INC
 #define UNISA_MODEL_INC
@@ -92,28 +91,28 @@ char *DENSE =
 #include "dense.abi.inc"
 #include "dense.combo.inc"
 ;
-#define DENSE_LEN 22694
+#define DENSE_LEN 22699
 int STAGE_DOFF[18]; int STAGE_NH[18];
 
 int model_dims(void) {
   STAGE_DOFF[0] = 0; STAGE_NH[0] = 1;
   STAGE_DOFF[1] = 18; STAGE_NH[1] = 1;
   STAGE_DOFF[2] = 162; STAGE_NH[2] = 1;
-  STAGE_DOFF[3] = 502; STAGE_NH[3] = 1;
-  STAGE_DOFF[4] = 4777; STAGE_NH[4] = 1;
-  STAGE_DOFF[5] = 4807; STAGE_NH[5] = 1;
-  STAGE_DOFF[6] = 5227; STAGE_NH[6] = 1;
-  STAGE_DOFF[7] = 5749; STAGE_NH[7] = 1;
-  STAGE_DOFF[8] = 5755; STAGE_NH[8] = 1;
-  STAGE_DOFF[9] = 5771; STAGE_NH[9] = 3;
-  STAGE_DOFF[10] = 5819; STAGE_NH[10] = 1;
-  STAGE_DOFF[11] = 5828; STAGE_NH[11] = 1;
-  STAGE_DOFF[12] = 7460; STAGE_NH[12] = 3;
-  STAGE_DOFF[13] = 7679; STAGE_NH[13] = 1;
-  STAGE_DOFF[14] = 7698; STAGE_NH[14] = 1;
-  STAGE_DOFF[15] = 7730; STAGE_NH[15] = 2;
-  STAGE_DOFF[16] = 8078; STAGE_NH[16] = 13;
-  STAGE_DOFF[17] = 14864; STAGE_NH[17] = 15;
+  STAGE_DOFF[3] = 507; STAGE_NH[3] = 1;
+  STAGE_DOFF[4] = 4782; STAGE_NH[4] = 1;
+  STAGE_DOFF[5] = 4812; STAGE_NH[5] = 1;
+  STAGE_DOFF[6] = 5232; STAGE_NH[6] = 1;
+  STAGE_DOFF[7] = 5754; STAGE_NH[7] = 1;
+  STAGE_DOFF[8] = 5760; STAGE_NH[8] = 1;
+  STAGE_DOFF[9] = 5776; STAGE_NH[9] = 3;
+  STAGE_DOFF[10] = 5824; STAGE_NH[10] = 1;
+  STAGE_DOFF[11] = 5833; STAGE_NH[11] = 1;
+  STAGE_DOFF[12] = 7465; STAGE_NH[12] = 3;
+  STAGE_DOFF[13] = 7684; STAGE_NH[13] = 1;
+  STAGE_DOFF[14] = 7703; STAGE_NH[14] = 1;
+  STAGE_DOFF[15] = 7735; STAGE_NH[15] = 2;
+  STAGE_DOFF[16] = 8083; STAGE_NH[16] = 13;
+  STAGE_DOFF[17] = 14869; STAGE_NH[17] = 15;
   STAGE_M[0] = 2; STAGE_H[0] = 6; STAGE_OFF[0] = 0;  STAGE_MW[0] = 1;
   STAGE_NCLS[0] = 4;
   STAGE_VN[0] = 9;
@@ -125,7 +124,7 @@ int model_dims(void) {
   STAGE_M[2] = 2; STAGE_H[2] = 35; STAGE_OFF[2] = 445;  STAGE_MW[2] = 2;
   STAGE_NCLS[32] = 36;
   STAGE_VN[8] = 5;
-  STAGE_VN[9] = 68;
+  STAGE_VN[9] = 69;
   STAGE_M[3] = 3; STAGE_H[3] = 72; STAGE_OFF[3] = 1814;  STAGE_MW[3] = 1;
   STAGE_NCLS[48] = 16;
   STAGE_VN[12] = 15;
@@ -222,8 +221,8 @@ int model_dims(void) {
 }
 
 /* TOKV: unisa/gold.py TOKS */
-char *TOKV = "eof\0type\0id\0num\0str\0if\0else\0while\0for\0do\0switch\0case\0default\0return\0break\0continue\0sizeof\0struct\0typedef\0enum\0{\0}\0(\0)\0[\0]\0;\0,\0=\0+=\0-=\0*=\0/=\0?\0:\0+\0-\0*\0/\0%\0==\0!=\0<\0>\0<=\0>=\0&&\0||\0!\0&\0++\0--\0.\0->\0goto\0|\0^\0<<\0>>\0union\0~\0%=\0&=\0|=\0^=\0<<=\0>>=\0...\0";
-#define NTOKV 68
+char *TOKV = "eof\0type\0id\0num\0str\0if\0else\0while\0for\0do\0switch\0case\0default\0return\0break\0continue\0sizeof\0struct\0typedef\0enum\0{\0}\0(\0)\0[\0]\0;\0,\0=\0+=\0-=\0*=\0/=\0?\0:\0+\0-\0*\0/\0%\0==\0!=\0<\0>\0<=\0>=\0&&\0||\0!\0&\0++\0--\0.\0->\0goto\0|\0^\0<<\0>>\0union\0~\0%=\0&=\0|=\0^=\0<<=\0>>=\0...\0__asm__\0";
+#define NTOKV 69
 
 /* PRODV: unisa/gold.py PRODS */
 char *PRODV = "end\0fn\0global\0typedef\0struct\0enum\0decl\0if\0while\0for\0do\0switch\0case\0default\0return\0break\0continue\0block\0expr\0neg\0not\0deref\0addr\0sizeof\0prim\0index\0call\0inc\0field\0done\0fn_sig\0var_def\0goto\0bnot\0preinc\0uplus\0";

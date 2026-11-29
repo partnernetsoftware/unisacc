@@ -1,6 +1,6 @@
 /* seed/gold_parse_label.c -- the parse net's labels in rule form, C99.
  *
- *   gold-parse-label table        "NT<TAB>TOK<TAB>LABEL" for every NT x TOK key of the parse net (5 x 68 = 340
+ *   gold-parse-label table        "NT<TAB>TOK<TAB>LABEL" for every NT x TOK key of the parse net (5 x 69 = 345
  *                                 rows; the net's domain, in key order)
  *   gold-parse-label call NT TOK  one line "LABEL" for that key (NT outside the five is refused: rc 1)
  *
@@ -17,7 +17,7 @@
 
 static const char *NT[] = {"top", "stmt", "unary", "postfix", "after_name"};
 #define NNT ((int)(sizeof NT / sizeof NT[0]))
-static const char *TOKS[] = {"eof", "type", "id", "num", "str", "if", "else", "while", "for", "do", "switch", "case", "default", "return", "break", "continue", "sizeof", "struct", "typedef", "enum", "{", "}", "(", ")", "[", "]", ";", ",", "=", "+=", "-=", "*=", "/=", "?", ":", "+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "!", "&", "++", "--", ".", "->", "goto", "|", "^", "<<", ">>", "union", "~", "%=", "&=", "|=", "^=", "<<=", ">>=", "..."};
+static const char *TOKS[] = {"eof", "type", "id", "num", "str", "if", "else", "while", "for", "do", "switch", "case", "default", "return", "break", "continue", "sizeof", "struct", "typedef", "enum", "{", "}", "(", ")", "[", "]", ";", ",", "=", "+=", "-=", "*=", "/=", "?", ":", "+", "-", "*", "/", "%", "==", "!=", "<", ">", "<=", ">=", "&&", "||", "!", "&", "++", "--", ".", "->", "goto", "|", "^", "<<", ">>", "union", "~", "%=", "&=", "|=", "^=", "<<=", ">>=", "...", "__asm__"};
 #define NTOK ((int)(sizeof TOKS / sizeof TOKS[0]))
 static const char *SAME_NAME[] = {"if", "while", "for", "do", "switch", "case", "default", "return", "break", "continue", "goto"};
 #define NSAME ((int)(sizeof SAME_NAME / sizeof SAME_NAME[0]))
