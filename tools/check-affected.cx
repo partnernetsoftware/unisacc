@@ -377,6 +377,50 @@ static int has_deferred_row(const char *out, const char *id, const char *reason)
     return of_fmt_deferred(row, sizeof row, &fields, 0, 0) > 0 && has(out, row);
 }
 
+static void check_source_bom_producer(char *out) {
+    char *ids = "source-bom-a,source-bom-b,split-source-bom";
+    char *resolve[] = {"--materials-dump", "--ids", ids, 0};
+    int rc = tool(resolve, out, OUTCAP);
+    ck(rc == 0 && has_material_row(out, "source-bom-a", "source-bom-tool", "tests/check-source-bom.cx") &&
+       has_material_row(out, "source-bom-b", "source-bom-tool", "tests/check-source-bom.cx") &&
+       has_material_row(out, "split-source-bom", "source-bom-tool", "tests/check-source-bom.cx"),
+       "source-bom-tool-resolves");
+
+    static const char registry[] =
+        "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+        "source-bom-a\tIMPLEMENTED\tinterfaces\ttests/release-prep-runner.cx\tSOURCE\tlnx/x86_64\t55\tsource-bom-tool:path\ttests/release-prep-runner.cx\t{source-bom-tool};--part;a;{source-bom-tool}\tinterfaces.source-bom-a\trc0:SOURCE_BOM\tproduct\tdaily\n";
+    static const char coverage[] =
+        "id\tlayer\timplementation\texpected_or_gap\tsource\n"
+        "interfaces.source-bom-a\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tsource BOM\ttests/release-prep-runner.cx\n";
+    char dir[4400], to[4500];
+    int setup = !sy_mkdtemp(sy_tmpdir(), "affected-source-bom-", dir, sizeof dir);
+    ck(setup, "source-bom-tool-fixture-created");
+    if (!setup) return;
+    const char *dirs[] = {"tests", "exec", "exec/pipeline"};
+    for (int i = 0; setup && i < 3; i++) {
+        setup = !cx_fmt(to, sizeof to, "%s/%s", dir, dirs[i]) && !sy_mkdir(to, 0700);
+    }
+    const char *paths[] = {"tests/batches.tsv", "tests/coverage.tsv", "tests/run-batch.cx",
+                           "tests/release-prep-runner.cx", "exec/pipeline/table-deps.tsv"};
+    const char *contents[] = {registry, coverage, "", "", ""};
+    for (int i = 0; setup && i < 5; i++) {
+        setup = !cx_fmt(to, sizeof to, "%s/%s", dir, paths[i]) &&
+                !sy_write_atomic(to, contents[i], strlen(contents[i]), 0600);
+    }
+    char *missing[] = {"--root", dir, "--materials-dump", "--ids", "source-bom-a", 0};
+    OfMaterial fields = {0};
+    fields.refused = 1;
+    char row[512];
+    ck(setup && !cx_fmt(fields.batch, sizeof fields.batch, "source-bom-a") &&
+       !cx_fmt(fields.name, sizeof fields.name, "source-bom-tool") &&
+       !cx_fmt(fields.source, sizeof fields.source, "-") &&
+       !cx_fmt(fields.reason, sizeof fields.reason, "source-absent=tests/check-source-bom.cx") &&
+       of_fmt_material(row, sizeof row, &fields, 0, 0) > 0 &&
+       tool(missing, out, OUTCAP) == 0 && has(out, row),
+       "source-bom-tool-missing-source-refused");
+    ck(!sy_remove_all(dir), "source-bom-tool-fixture-cleanup");
+}
+
 static void check_prepared_admission(char *out) {
     check_admission_consumers();
     char *nets[] = {"--materials-dump", "--ids", "nets", 0};
@@ -529,6 +573,11 @@ int main(int argc, char **argv) {
     if (consumer_tools && !tx_eqz(part_wanted,"prepared-consumers")) return 2;
     if (sy_realpath(".", root_abs, sizeof root_abs) < 0) { printf("FAIL\taffected.root\nCHECK_AFFECTED\tfailed=1\n"); return 2; }
     if (cx_fmt(prod_abs, sizeof prod_abs, "%s/unisacc.com", root_abs) || cx_fmt(tool_abs, sizeof tool_abs, "%s/tools/affected.cx", root_abs)) return 2;
+    if (tx_eqz(part_wanted, "source-bom-producer")) {
+        check_source_bom_producer(o);
+        printf("CHECK_AFFECTED\tfailed=%d\n", failed);
+        return failed ? 1 : 0;
+    }
     if (tx_eqz(part_wanted,"prepared-admission")) {
         check_prepared_admission(o);
         printf("CHECK_AFFECTED\tfailed=%d\n",failed);
@@ -739,6 +788,7 @@ int main(int argc, char **argv) {
         }
     }
     if (want("materials")) {
+    check_source_bom_producer(o);
     {   /* A material named `<x>-tool` whose source is not tools/<x>.cx must resolve to tests/cases/<x>.cx:
            release-exec's fake-gh / fake-s9 fixtures live there, and before that fallback existed the batch
            was DEFERRED with prepare-failed=source-absent=tools/fake-gh.cx.  --materials-dump answers exactly
