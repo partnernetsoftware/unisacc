@@ -92,6 +92,7 @@
 #pragma unisa use cxlib.flowadmit
 #pragma unisa use cxlib.batchdomain
 #pragma unisa use cxlib.releaseversion
+#pragma unisa use runtime.modelcache
 
 #define CAP (1L << 24)
 #define MAXNODE 16384
@@ -1510,17 +1511,19 @@ static int prep_cache_dir(char *out, int cap) {
     if (e && e[0] == '/') return cx_fmt(out, cap, "%s", e);
     return cx_fmt(out, cap, "%s/.cache/unisacc/prep-cache", sy_env_or("HOME", "."));
 }
-/* Compile prewarm of tests/run-batch.cx.  The product's run cache is keyed by product + source content, so the
-   prewarm only fills that compile cache: run-batch is started with no arguments, which stops at its usage line
-   (rc 2) before any batch is selected, so no test is executed and no result is kept.  The receipt records the
-   identity (run-batch sha, product sha, compile-cache dir) that was warmed; --run recomputes it and reports
-   compile_use=prewarmed only on an exact match, else cold.  The receipt never skips work: the batch always runs. */
+/* Warm the same absolute runner and argument boundary used by --run, using
+ * the compiler's store-only mode. The receipt records a matching preparation,
+ * not a later cache hit or a batch verdict. */
 static int prewarm_identity(char *line, int cap) {
-    char rb[4400], rs[65], ps[65];
-    const char *cd = sy_env("UNISACC_CACHE_DIR");
-    if (cx_fmt(rb, sizeof rb, "%s/tests/run-batch.cx", root) || file_sha(rb, rs)) return -1;
-    if (cx_fmt(rb, sizeof rb, "%s/unisacc.com", root) || file_sha(rb, ps)) return -1;
-    return cx_fmt(line, cap, "run-batch=%s\tproduct=%s\tcompile_cache=%s\n", rs, ps, cd && cd[0] ? cd : "default");
+    char runner[4400], product[4400], source[65], closure[65], image[65], cache[400];
+    const char *enabled = sy_env("UNISACC_RUN_CACHE");
+    const char *legacy = sy_env("UNISACC_RUN_CACHE_KEY_OLD");
+    if ((enabled && tx_eqz(enabled, "0")) || mc_cache_dir(cache, sizeof cache) ||
+        cx_fmt(runner, sizeof runner, "%s/tests/run-batch.cx", root) || file_sha(runner, source) ||
+        closure_sha("tests/run-batch.cx", closure) ||
+        root_candidate(product, sizeof product) || file_sha(product, image)) return -1;
+    return cx_fmt(line, cap, "run-batch=%s\tproduct=%s\tcompile_cache=%s\tclosure=%s\trunner=%s\tkey_legacy=%d\n",
+                  source, image, cache, closure, runner, legacy && legacy[0] && legacy[0] != '0');
 }
 static int prewarm_receipt(char *path, int cap) {
     char d[4400];
@@ -1528,7 +1531,7 @@ static int prewarm_receipt(char *path, int cap) {
     return cx_fmt(path, cap, "%s/run-batch-prewarm.tsv", d);
 }
 static const char *compile_use(void) {
-    char want[512], path[4400], *have; size_t n; int same;
+    char want[5400], path[4400], *have; size_t n; int same;
     if (prewarm_identity(want, sizeof want) || prewarm_receipt(path, sizeof path)) return "unknown";
     have = cx_read(path, &n);
     if (!have) return "cold";
@@ -1537,15 +1540,22 @@ static const char *compile_use(void) {
     return same ? "prewarmed" : "cold";
 }
 static int prewarm_compile(long *ms) {
-    char bound[4400], product[4400], lim[8] = "40", line[512], path[4400]; Buf out = {0, 0, 0}; char *av[8]; int rc; long t0 = sy_now_ms();
+    char bound[4400], product[4400], runner[4400], line[5400], after[5400], path[4400];
+    Buf out = {0, 0, 0};
+    long t0 = sy_now_ms();
     *ms = 0;
-    if (cx_fmt(bound, sizeof bound, "%s/tools/bound", root) || root_candidate(product, sizeof product)) return 0;
-    av[0] = bound; av[1] = lim; av[2] = "sh"; av[3] = product; av[4] = "tests/run-batch.cx"; av[5] = 0;
-    rc = read_all(av, &out);
+    if (cx_fmt(bound, sizeof bound, "%s/tools/bound", root) || root_candidate(product, sizeof product) ||
+        cx_fmt(runner, sizeof runner, "%s/tests/run-batch.cx", root) ||
+        prewarm_identity(line, sizeof line) || prewarm_receipt(path, sizeof path)) {
+        printf("PREWARM_FAILED\trun-batch\tidentity\n");
+        return 0;
+    }
+    char *av[] = {bound, "40", "sh", product, "--warm", runner, "--", 0};
+    int rc = read_all(av, &out);
     *ms = sy_now_ms() - t0;
-    if (rc != 2 || out.n != 0) { printf("PREWARM_FAILED\trun-batch\trc=%d\tstdout=%ld\n", rc, out.n); return 0; }   /* usage goes to stderr with rc 2; any stdout means it did more than stop */
-    if (prewarm_identity(line, sizeof line) || prewarm_receipt(path, sizeof path)
-        || cx_write(path, line, (size_t)tx_len(line, sizeof line))) { printf("PREWARM_FAILED\trun-batch\treceipt\n"); return 0; }
+    if (rc || out.n != 0) { printf("PREWARM_FAILED\trun-batch\trc=%d\tstdout=%ld\n", rc, out.n); return 0; }
+    if (prewarm_identity(after, sizeof after) || !tx_eqz(line, after) ||
+        sy_write_atomic(path, line, strlen(line), 0644)) { printf("PREWARM_FAILED\trun-batch\treceipt\n"); return 0; }
     printf("PREWARMED\trun-batch\t%.*s", (int)tx_len(line, sizeof line), line);
     return 1;
 }
@@ -1720,7 +1730,7 @@ static int run(const int *sel, int nsel, int jobs) {
                    kit_state, pb_materials, pb_built, pb_hits, pb_failed, kit_ms, prep_ms, pw, pw_ms);
             return pb_failed || !pw ? 1 : 0; }
     }
-    cu = compile_use();   /* 只是标记:批次照常全跑,编译缓存由产品按内容身份自核 */
+    cu = native_ready ? "native" : compile_use();   /* 批次照常全跑,编译缓存由产品按内容身份自核 */
     t_main = sy_now_ms();   /* 预建结束才起算:prep 已经计入 prep_ms,不再占批次的启动/硬杀窗口 */
     while (next < nsel || nrun) {
         sy_pollfd_t fds[2 * MAXJOBS]; int who[2 * MAXJOBS], isout[2 * MAXJOBS], nf = 0;

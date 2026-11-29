@@ -3,6 +3,7 @@
 /* Checks tools/affected.cx domain selection with independent fixture contracts.
  * Cases query/refusal/run keep each invocation within the unchanged batch window. */
 #pragma unisa use cxlib.netpack
+#pragma unisa use cxlib.outfmt
 #pragma unisa use sys.fs
 #pragma unisa use sys.proc
 #pragma unisa use sys.posix
@@ -52,12 +53,42 @@ static int native_race(char **args){
  ck(!wait && !sy_exit_code(&status) && tx_find(capture,size,"runner=native",13)>=0,"concurrent-first-builder-finishes");
  return 0;
 }
+static int runner_prewarm_cases(const char *binary, const char *runner) {
+ char first_cache[6200], other_cache[6200];
+ const char *fixture =
+    "int main(int argc,char **argv){if(argc<4)return 2;"
+    "printf(\"BATCH_RUN\\tid=%s\\tstatus=PASS\\trc=0\\ttransport=0\\tmarker=A_OK\\tcandidate=fixture"
+    "\\theaders=product\\tscope=actual-one-batch-no-cached-result\\tassertions=1\\n\",argv[argc-1]);return 0;}\n";
+ if(cx_fmt(first_cache,sizeof first_cache,"UNISACC_E3CACHE=%s/prewarm-first",root) ||
+    cx_fmt(other_cache,sizeof other_cache,"UNISACC_E3CACHE=%s/prewarm-other",root) ||
+    put("tests/fixturedep.cx","#pragma unisa module fixturedep\nint fixture_value(void){return 1;}\n","","","") ||
+    put("tests/run-batch.cx","#pragma unisa use fixturedep\n",fixture,"",""))return 2;
+ char *prep[]={"env","-u","UNISACC_CACHE_DIR",first_cache,(char *)binary,"--prep-only","--ids","a",0};
+ char *run[]={"env","-u","UNISACC_CACHE_DIR",first_cache,(char *)binary,"--run","--ids","a",0};
+ int rc=command(prep);
+ ck(!rc && strstr(result.out,"PREWARMED\trun-batch\t") && !of_find_batch_run(result.out,result.outn,"a","PASS"),
+    "runner-prewarm-stores-without-test");
+ rc=command(run);
+ ck(!rc && strstr(result.out,"compile_use=prewarmed") && of_find_batch_run(result.out,result.outn,"a","PASS"),
+    "runner-prewarm-matching-receipt-and-actual-run");
+ run[3]=other_cache;
+ rc=command(run);
+ ck(!rc && strstr(result.out,"compile_use=cold") && of_find_batch_run(result.out,result.outn,"a","PASS"),
+    "runner-prewarm-compat-cache-change-invalidates");
+ run[3]=first_cache;
+ if(put("tests/fixturedep.cx","#pragma unisa module fixturedep\nint fixture_value(void){return 2;}\n","","",""))return 2;
+ rc=command(run);
+ ck(!rc && strstr(result.out,"compile_use=cold") && of_find_batch_run(result.out,result.outn,"a","PASS"),
+    "runner-prewarm-dependency-change-invalidates");
+ return put("tests/run-batch.cx",runner,"","","");
+}
 static int native_cases(const char *binary){
  char dir[6000],image[6200],previous[6200];
  const char *src="int main(int argc,char **argv){if(argc<4)return 2;printf(\"BATCH_RUN\\tid=%s\\tstatus=PASS\\trc=0\\tcandidate=fixture\\n\",argv[argc-1]);return 0;}\n";
  char *native[]={(char*)binary,"--ids","a","--run","--native-run-batch",0};
  char *plain[]={(char*)binary,"--ids","a","--run",0};
  if(cx_fmt(dir,sizeof dir,"%s/.git",root)||sy_mkdir(dir,0700)||put("tests/run-batch.cx",src,"","",""))return 2;
+ if(runner_prewarm_cases(binary,src))return 2;
  int rc=command(plain);
  ck(!rc&&strstr(result.out,"candidate=fixture\n")&&!strstr(result.out,"runner="),"default-original-row");
  rc=command(native);
