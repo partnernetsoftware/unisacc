@@ -24,9 +24,11 @@
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
 #pragma unisa use text.text
+#pragma cx use text.conv
 #pragma unisa use cxlib.testplan
 #pragma unisa use cxlib.pik1
 #pragma unisa use cxlib.sessionroot
+#pragma cx use cxlib.prerunresume
 
 #define PD_PW 4400
 #define PD_MAX_IDS TP_BATCH_CAP
@@ -2271,7 +2273,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         mm_free(wb);
         return pd_refuse("timed-plan-exceeds-max-jobs");
     }
-    char frozen_root[PD_PW], frozen_rev[64], canonical_dir[PD_PW];
+    char frozen_root[PD_PW], frozen_rev[64], canonical_dir[PD_PW], resume_sha[65] = "";
     if (sy_realpath(out_dir, canonical_dir, sizeof canonical_dir) <= 0) {
         mm_free(wb); return pd_refuse("run-output-directory");
     }
@@ -2379,9 +2381,21 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         if (!timed && tx_eqz(phase, "normal") && jobs > 1) jobs = max_jobs;
         else if (jobs > max_jobs) jobs = max_jobs;
         sy_stat_t st;
-        if (resume && sy_lstat(donep, &st) == 0) {
-            skipped++;
-            continue;
+        if (resume) {
+            int done_stat = sy_lstat(donep, &st);
+            if (!done_stat) {
+                if (!mock_runner && !resume_sha[0] && pd_file_sha256_hex(cand, resume_sha)) {
+                    mm_free(wb); return pd_refuse("done-marker-candidate-unreadable");
+                }
+                const char *why = pm_verify_marker(donep, outp, wid, frozen_rev, resume_sha);
+                if (why) {
+                    printf("PRERUN_MARKER_REFUSE\twindow=%s\treason=%s\n", wid, why);
+                    mm_free(wb); return 2;
+                }
+                skipped++;
+                continue;
+            }
+            if (done_stat != -ENOENT) { mm_free(wb); return pd_refuse("done-marker-stat"); }
         }
         if (pd_check_min_free(out_dir, wid, min_free_bytes)) {
             mm_free(wb);
@@ -2745,6 +2759,17 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
 }
 
 static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
+    int inherited = -1;
+    const char *lock_arg = getenv("UNISACC_PRERUN_LOCK_FD");
+    if (lock_arg && lock_arg[0]) {
+        int64_t fd;
+        if (tx_to_i64(lock_arg, strlen(lock_arg), 10, &fd) || fd < 3 || fd > 1048576)
+            return pd_refuse("prerun-run-lock-descriptor");
+        inherited = (int)fd;
+        unsetenv("UNISACC_PRERUN_LOCK_FD");
+    }
+    int lock = pm_lock(out_dir, inherited, 0);
+    if (lock < 0) return pd_refuse("prerun-run-lock-held");
     pd_lane_interrupted = 0;
     int rc = pd_run_windows(root, cand, out_dir, resume, max_jobs, load_cap, max_retries, lanes, mock_runner, min_free_bytes);
     if (pd_lane_finish() && !rc) rc = 2;
@@ -2754,6 +2779,7 @@ static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, i
         (void)sy_sig_default(SIGINT);
         pd_lane_handlers = 0;
     }
+    sy_close(lock);
     return rc;
 }
 

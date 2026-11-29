@@ -1,0 +1,121 @@
+#pragma cx module prerunresume
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.io
+#pragma cx use sys.sha
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+
+int pm_hex(const char *s, size_t n) {
+    if (strlen(s) != n) return 0;
+    for (; *s; s++) if (!((*s >= 'a' && *s <= 'f') || (*s >= '0' && *s <= '9'))) return 0;
+    return 1;
+}
+int pm_class(const char *s) {
+    return !strcmp(s, "expected-fail") || !strcmp(s, "prior") || !strcmp(s, "no-producer") ||
+           !strcmp(s, "window-timeout") || !strcmp(s, "count-class");
+}
+int pm_sha(const char *path, long cap, char hex[65]) {
+    unsigned char *text = 0;
+    int64_t n = 0;
+    int rc = sy_is_reg(path) != 1 || sy_read_file(path, &text, &n, cap) ||
+             sy_sha256_hex(text, n, hex);
+    free(text);
+    return rc ? -1 : 0;
+}
+int pm_lock(const char *out, int inherited, int pass_to_child) {
+    char path[4400];
+    if (cx_fmt(path, sizeof path, "%s/.prerun-run.lock", out)) return -1;
+    int owned = inherited < 0;
+    int fd = owned ? sy_open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600) : inherited;
+    if (fd < 3) { if (owned && fd >= 0) sy_close(fd); return -1; }
+    sy_stat_t opened, named;
+    if (sy_fstat(fd, &opened) || sy_lstat(path, &named) || named.kind != 'f' ||
+        opened.ino != named.ino || opened.dev != named.dev || sy_flock(fd, 6) ||
+        sy_fd_cloexec(fd, !pass_to_child)) {
+        if (owned) sy_close(fd);
+        return -1;
+    }
+    return fd;
+}
+static int pm_native(const char *text, const char *window) {
+    char prefix[128];
+    if (!cx_fmt(prefix, sizeof prefix, "QUALIFY_DONE\twindow=%s\tjobs=", window) &&
+        !strncmp(text, prefix, strlen(prefix))) {
+        const char *jobs = text + strlen(prefix);
+        const char *end = jobs + strspn(jobs, "0123456789");
+        if (end == jobs || strncmp(end, "\tattempts=", 10)) return 0;
+        const char *attempt = end + 10;
+        end = attempt + strspn(attempt, "0123456789");
+        if (end == attempt) return 0;
+        if (!strcmp(end, "\n")) return 1;
+        const char *kept = "\tfail-kept=1\tbatch=";
+        if (strncmp(end, kept, strlen(kept))) return 0;
+        const char *batch = end + strlen(kept);
+        return *batch && *batch != '\n' && !strpbrk(batch, "\t\r") &&
+               strchr(batch, '\n') == batch + strlen(batch) - 1;
+    }
+    return !strcmp(text, "EXPECTED_FAIL\n") || !strcmp(text, "SERIAL_DONE\n") ||
+           !strcmp(text, "SCOUT_ONLY\n") || !strcmp(text, "PREBUILD_SELF\tOK\n") ||
+           (!strncmp(text, "PREBUILD_SELF\tKEEP_GOING\trc=", 27) &&
+            strchr(text, '\n') == text + strlen(text) - 1);
+}
+const char *pm_verify_marker(const char *marker, const char *strict, const char *window,
+                             const char *revision, const char *candidate) {
+    size_t n;
+    sy_stat_t st;
+    if (sy_lstat(marker, &st) || st.kind != 'f' || st.size <= 0 || st.size > 4096)
+        return "done-marker-unreadable";
+    char *text = cx_read(marker, &n);
+    if (!text || n > 4096 || memchr(text, 0, n)) { free(text); return "done-marker-unreadable"; }
+    if (pm_native(text, window)) { free(text); return 0; }
+    const char *keys[] = {"window", "class", "batch", "rev", "candidate_sha256", "strict_sha256",
+                         "expires_ts", "authorizer", "reason"};
+    char *values[9] = {0};
+    const char *why = "done-marker-format";
+    const char *header = "MANUAL_RESUME\t1\n";
+    if (strncmp(text, header, strlen(header))) goto finish;
+    for (char *p = text + strlen(header); *p; ) {
+        char *end = strchr(p, '\n');
+        if (!end) goto finish;
+        *end = 0;
+        char *tab = strchr(p, '\t');
+        if (!tab || !tab[1] || strpbrk(tab + 1, "\t\r")) goto finish;
+        *tab++ = 0;
+        int i = 0;
+        while (i < 9 && strcmp(keys[i], p)) i++;
+        if (i == 9 || values[i]) goto finish;
+        values[i] = tab;
+        p = end + 1;
+    }
+    for (int i = 0; i < 9; i++) if (!values[i]) goto finish;
+    if (strcmp(values[0], window) || !pm_class(values[1]) ||
+        !pm_hex(values[3], 40) || !pm_hex(values[4], 64) || !pm_hex(values[5], 64))
+        goto finish;
+    for (const char *p = values[6]; *p; p++) if (*p < '0' || *p > '9') goto finish;
+    errno = 0;
+    long expires = strtol(values[6], 0, 10);
+    if (errno || expires <= 0) goto finish;
+    if (strcmp(revision, values[3]) || strcmp(candidate, values[4])) {
+        why = "done-marker-identity"; goto finish;
+    }
+    if (sy_wall_s() >= expires) { why = "done-marker-expired"; goto finish; }
+    char actual[65];
+    if (pm_sha(strict, 4L << 20, actual) || strcmp(actual, values[5])) {
+        why = "done-marker-strict-changed"; goto finish;
+    }
+    why = 0;
+finish:
+    free(text);
+    return why;
+}
+int pm_publish_marker(const char *out, const char *target, const char *marker) {
+    char dir[4400], tmp[4500];
+    if (sy_mkdtemp(out, ".manual-resume-", dir, sizeof dir)) return -1;
+    int rc = -1;
+    if (!cx_fmt(tmp, sizeof tmp, "%s/marker", dir) &&
+        !sy_write_atomic(tmp, marker, strlen(marker), 0600))
+        rc = sy_link(tmp, target);
+    if (sy_remove_all(dir) && !rc) return -1;
+    return rc;
+}

@@ -19,6 +19,9 @@ description: 推进一个版本从排槽到公开与解冻的发布列车时调�
 - 版本车在飞期间共享主干不再前进(含纯文档提交,它会让"落后于远端"类门变红);文档留工作区,公开后统一提交。
 - 编号提交一次做全:版本序号、候选表的版本列、冻结行(base 为最后一个编号提交,单独最后一笔)、版本计划文档;编号集合以仓内登记表为准(查 chain-ready 的编号门),后置的测试登记不触发"编号晚于冻结"。
 - 派生物同步做完(见 (7)),再跑 `chain-ready` 全门,不是只跑几门。
+- 从冻结源根跑纯物料闭合 `sh ./unisacc.com tools/affected.cx -- --registry-closure`，要求退出 0 且拒绝数为 0。F1 的四个派生检查在 `derive-c` 的 `2a-derive8`。
+- 候选构造后单独执行 G26 编译计划收据门。将同一冻结 REV 展开为只读源归档，在可信 Git 检出运行 `git ls-tree -r -z --name-only "$REV" -- cxroot.tsv cx ext src tools tests include > "$TRACKED"`。TRACKED、RECEIPTS、APE、AFFECTED 均为绝对路径，收据目录须新建。在同源根用可信已装产品执行 `timeout -k 2 55 sh ./unisacc.com -o "$AFFECTED" tools/affected.cx`，只构造一次，运行 `sha256sum "$AFFECTED"` 记录摘要。
+- 在归档根设置 `export UNISACC_REGISTRY_PLAN_TRACKED="$TRACKED"`。依次运行 `timeout -k 2 55 "$AFFECTED" --registry-plan-wave FIRST END 32 "$APE" "$RECEIPTS"`，FIRST/END 取 0/4、4/8、8/12、12/16、16/20、20/24、24/28、28/32，逐波核对 PASS。随后运行 `sh ./unisacc.com tools/chain-ready.cx -- --registry-plan-evidence 32 "$APE" "$RECEIPTS" --root "$ROOT" --affected "$AFFECTED" "$AFFECTED_SHA"`，要求 `REGISTRY_PLAN_MERGE PASS`、`READY yes` 和退出 0。该收据门在默认 13 阶段外显式调用。
 - 环境口径固定且最小:`env -i` 加 HOME、PATH、TMPDIR、DEVSVC_OWNER 和显式的身份帮手路径;不继承任何其它 `UNISACC_*` 变量(缓存目录、免拉取开关等会污染多个门)。`bg-candidate` 启动整链必须在干净环境内显式携带 `UNISACC_IDENT_HELPER`, 而 `prerun` (`prerun-drive`) 严禁携带 `UNISACC_IDENT_HELPER`, 但必须携带 `UNISACC_BOOTER_CHAIN_OUT`。
 - 并发敏感的门(如 core 编译类)在负载下会超时,必须静默单跑取证,不凭一次红判定。
 - 起链与预跑期间全体零重编译、负载低于阈值;同输入无在途链(`pgrep` 真实 PID)。
@@ -48,7 +51,8 @@ description: 推进一个版本从排槽到公开与解冻的发布列车时调�
 
 ## (5) 预跑
 
-- 起跑形态固定:外层 `timeout` 带 `-k`,总时限留足,`--resume --keep-going`,并发窗数与每窗作业数按本机核数取;无外层 timeout 的预跑立即终止重起。工具打印的推荐命令与本规程冲突时以规程为准并记缺口。
+- 已准备预跑计划后，从协调器源根运行 `timeout -k 5 10830 sh ./unisacc.com tools/prerun-run.cx -- --root "$ACCEPT_ROOT" --candidate "$APE" --out "$RUN_DIR" --version "$VER"`。子驱动内部使用 `--resume --no-keep-going`，实时输出原日志。接收树必须覆盖剩余截止时间。显式授权修复悬空启动器时才在同一命令追加 `--repair-launcher`，核对 `PRERUN_LAUNCHER_REPAIR` 和产品摘要。
+- 查看最终状态用 `sh ./unisacc.com tools/prerun-run.cx -- --status --out "$RUN_DIR" --version "$VER"`。输入策略为 `release/prerun-allowlist-$VER.tsv`，含批次、类别、源提交、到期秒、授权人、证据文件及摘要、原因。仅符合策略的红停由工具原子写入 `done.Wnnnn` 的 `MANUAL_RESUME` 标记。续跑校验 REV、候选摘要、窗口 strict 摘要及有效期。fold 只读取 strict 证据，保留其中的 FAIL/UNKNOWN。
 - 参数以各子命令的真实参数表为准;串成多步时任一步被拒即停,不得在被拒后派生 wrapper 绕过。
 - 预跑目录绑定冻结 REV:红停后的修补提交即使源码身份不变,也不能原位续跑消费;旧目录整体 `mv` 备份(不删),新目录重跑;人工调度标记续跑只在所有者或编排者明确授权时,写明授权人、时刻、原因、原证据摘要,账本同记,不冒充工具产物。
 - 暖机窗首试超时是预期(冷工具链加冷材料),重试转通过;半成品材料目录(有目录无清单)必须 `mv` 备份后重备。

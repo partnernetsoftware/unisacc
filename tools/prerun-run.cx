@@ -1,0 +1,782 @@
+/* Run and resume the prerun under a single output-directory lock.
+   Stream driver progress while retaining only a bounded stop record. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sha
+#pragma cx use sys.time
+#pragma cx use sysx.poll
+#pragma cx use sysx.reaper
+#pragma cx use mem.bytes
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.outfmt
+#pragma cx use cxlib.prerunresume
+
+#define PR_MAX 4096
+typedef struct {
+    char id[96], state[16], kind[32], reason[256], candidate[65];
+    char source[41], evidence[128], evidence_sha[65], authorizer[64], strict_file[128];
+    long rc, ms, expires;
+    int raw, timeout, deferred;
+} Row;
+static Row policy[PR_MAX], latest[PR_MAX], current[PR_MAX], history[PR_MAX];
+static int policies, nlatest, ncurrent;
+static char root[4096], out[4096], revision[41], digest[65], stop_id[96], version[32], policy_dir[4400];
+static char launcher_sha[65];
+static char files[PR_MAX][128];
+
+static int refuse(const char *detail) {
+    fprintf(stderr, "PRERUN_RUN_REFUSE\t%s\n", detail);
+    return 2;
+}
+static int safe(const char *s) {
+    if (!*s) return 0;
+    for (; *s; s++) {
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+              (*s >= '0' && *s <= '9') || *s == '-' || *s == '_' || *s == '.')) return 0;
+    }
+    return 1;
+}
+static int hex(const char *s, int n) {
+    if (strlen(s) != (size_t)n) return 0;
+    for (; *s; s++) if (!((*s >= 'a' && *s <= 'f') || (*s >= '0' && *s <= '9'))) return 0;
+    return 1;
+}
+static int split(char *line, char **fields, int cap) {
+    int n = 0;
+    for (char *p = line; ; ) {
+        if (n == cap) return -1;
+        fields[n++] = p;
+        char *tab = strchr(p, '\t');
+        if (!tab) return n;
+        *tab = 0;
+        p = tab + 1;
+    }
+}
+static int next(FILE *f, char *line, int cap) {
+    if (!fgets(line, cap, f)) return ferror(f) ? -1 : 0;
+    char *nl = strchr(line, '\n');
+    if (!nl || strchr(line, '\r')) return -1;
+    *nl = 0;
+    return 1;
+}
+static Row *row_find(Row *rows, int n, const char *id) {
+    for (int i = 0; i < n; i++) if (!strcmp(rows[i].id, id)) return &rows[i];
+    return 0;
+}
+static int number(const char *s, long *out_num);
+static int load_policy(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[1024], *v[8]; int n;
+    if (next(f, line, sizeof line) != 1 ||
+        strcmp(line, "batch\tclass\tsource\texpires_ts\tauthorizer\tevidence\tevidence_sha256\treason")) {
+        fclose(f); return 0;
+    }
+    while ((n = next(f, line, sizeof line)) == 1) {
+        if (!line[0] || line[0] == '#') continue;
+        if (split(line, v, 8) != 8 || !safe(v[0]) || !pm_class(v[1]) || !pm_hex(v[2], 40) ||
+            !safe(v[4]) || !safe(v[5]) || v[5][0] == '.' || !pm_hex(v[6], 64) || !v[7][0] ||
+            row_find(policy, policies, v[0]) || policies == PR_MAX) { n = -1; break; }
+        Row *p = &policy[policies];
+        if (cx_fmt(p->id, sizeof p->id, "%s", v[0]) || cx_fmt(p->kind, sizeof p->kind, "%s", v[1]) ||
+            cx_fmt(p->source, sizeof p->source, "%s", v[2]) || !number(v[3], &p->expires) ||
+            cx_fmt(p->authorizer, sizeof p->authorizer, "%s", v[4]) ||
+            cx_fmt(p->evidence, sizeof p->evidence, "%s", v[5]) ||
+            cx_fmt(p->evidence_sha, sizeof p->evidence_sha, "%s", v[6]) ||
+            cx_fmt(p->reason, sizeof p->reason, "%s", v[7])) { n = -1; break; }
+        policies++;
+    }
+    fclose(f);
+    return n == 0;
+}
+static const char *value(char **v, int n, const char *key) {
+    size_t len = strlen(key);
+    const char *found = "";
+    for (int i = 0; i < n; i++) {
+        if (strncmp(v[i], key, len) || v[i][len] != '=') continue;
+        if (*found || !v[i][len + 1]) return "";
+        found = v[i] + len + 1;
+    }
+    return found;
+}
+static int number(const char *s, long *out_num) {
+    char *end;
+    errno = 0;
+    *out_num = strtol(s, &end, 10);
+    return !errno && *s && !*end;
+}
+static int load_strict(const char *path, int bound) {
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[8192], *v[24], source[41]; int n, have_source = 0;
+    ncurrent = 0;
+    while ((n = next(f, line, sizeof line)) == 1) {
+        if (!strncmp(line, "# source=", 9)) {
+            char *end = strpbrk(line + 9, " \t");
+            if (end) *end = 0;
+            have_source = hex(line + 9, 40) && (!bound || !strcmp(line + 9, revision));
+            if (!have_source || cx_fmt(source, sizeof source, "%s", line + 9)) { n = -1; break; }
+            continue;
+        }
+        if (!line[0] || line[0] == '#') continue;
+        int nf = split(line, v, 24);
+        if (nf < 2) { n = -1; break; }
+        if (!strcmp(v[0], "SUMMARY") || !strcmp(v[0], "CHECKPOINT") ||
+            !strcmp(v[0], "batch") || !strcmp(v[0], "NETREGEN_DIFF")) continue;
+        if (!have_source) { n = -1; break; }
+        if (!strcmp(v[0], "RAW")) {
+            if (strcmp(v[1], "BATCH_RUN")) { n = -1; break; }
+            Row *r = row_find(current, ncurrent, value(v + 2, nf - 2, "id"));
+            long rc;
+            const char *cand = value(v + 2, nf - 2, "candidate");
+            if (!r || r->raw || !number(value(v + 2, nf - 2, "rc"), &rc) || r->rc != rc ||
+                strcmp(r->state, value(v + 2, nf - 2, "status")) ||
+                strcmp(r->candidate, cand) || (bound && strcmp(cand, digest))) { n = -1; break; }
+            r->raw = 1;
+            r->timeout = r->timeout && !strcmp(value(v + 2, nf - 2, "transport"), "-1") &&
+                         !strcmp(value(v + 2, nf - 2, "assertions"), "UNMEASURED");
+            if ((!strcmp(r->state, "FAIL") || !strcmp(r->state, "PASS")) &&
+                strcmp(value(v + 2, nf - 2, "transport"), "0"))
+                r->raw = 0;
+            continue;
+        }
+        if (nf != 9 || !safe(v[0])) { n = -1; break; }
+        Row *r = row_find(current, ncurrent, v[0]);
+        if (!r) {
+            if (ncurrent == PR_MAX) { n = -1; break; }
+            r = &current[ncurrent++];
+        }
+        memset(r, 0, sizeof *r);
+        if (cx_fmt(r->id, sizeof r->id, "%s", v[0]) ||
+            cx_fmt(r->state, sizeof r->state, "%s", v[2]) ||
+            cx_fmt(r->source, sizeof r->source, "%s", source) ||
+            cx_fmt(r->candidate, sizeof r->candidate, "%s", v[4]) ||
+            !number(v[3], &r->rc) || !number(v[5], &r->ms)) { n = -1; break; }
+        r->timeout = !strcmp(v[8], "transport-failed-raw-neg1") && r->rc == 0 && r->ms >= 53000;
+        r->deferred = r->rc == 3 && !strcmp(v[8], "no-BATCH_RUN rc=3");
+        if (bound && strcmp(r->candidate, digest) &&
+            (strcmp(r->state, "UNKNOWN") || strcmp(r->candidate, "-"))) { n = -1; break; }
+    }
+    fclose(f);
+    return n == 0 && (have_source || (!bound && !ncurrent));
+}
+static Row *classify(const Row *r) {
+    Row *p = row_find(policy, policies, r->id);
+    if (!p || strcmp(p->source, r->source) || p->expires <= sy_wall_s()) return 0;
+    char path[4400], actual[65];
+    if (cx_fmt(path, sizeof path, "%s/%s", policy_dir, p->evidence) ||
+        pm_sha(path, 256L << 10, actual) || strcmp(actual, p->evidence_sha)) return 0;
+    if (!strcmp(r->state, "FAIL") && r->raw &&
+        (!strcmp(p->kind, "expected-fail") || !strcmp(p->kind, "prior") || !strcmp(p->kind, "count-class"))) return p;
+    if (!strcmp(r->state, "UNKNOWN")) {
+        if (!strcmp(p->kind, "window-timeout") && r->raw && r->timeout) return p;
+        if (!strcmp(p->kind, "no-producer") && r->deferred && !r->raw) return p;
+    }
+    return 0;
+}
+static int window_name(const char *s) {
+    if (strlen(s) != 5 || s[0] != 'W') return 0;
+    for (int i = 1; i < 5; i++) if (s[i] < '0' || s[i] > '9') return 0;
+    return 1;
+}
+static int progress(const char *wanted) {
+    char path[4400], line[16384], mark[4400], *v[5];
+    if (cx_fmt(path, sizeof path, "%s/windows.tsv", out)) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    long now = sy_wall_s();
+    int result = 0, total = 0, done = 0, recent = 0, n;
+    while ((n = next(f, line, sizeof line)) == 1) {
+        if (line[0] != 'W') continue;
+        if (split(line, v, 5) != 5 || !window_name(v[0])) { n = -1; break; }
+        total++;
+        if (wanted && !strcmp(v[0], wanted)) {
+            int accounted = 0, red = 0;
+            long expected;
+            for (char *id = v[4]; id; ) {
+                char *comma = strchr(id, ',');
+                if (comma) *comma++ = 0;
+                Row *r = row_find(current, ncurrent, id);
+                if (!r || (!strcmp(r->state, "PASS") ? (!r->raw || r->rc) : !classify(r))) break;
+                if (strcmp(r->state, "PASS")) red++;
+                accounted++;
+                id = comma;
+                if (!id && red && number(v[3], &expected) && accounted == expected && accounted == ncurrent)
+                    result = 1;
+            }
+        }
+        if (cx_fmt(mark, sizeof mark, "%s/done.%s", out, v[0])) { n = -1; break; }
+        sy_stat_t st;
+        if (!sy_lstat(mark, &st) && st.kind == 'f') {
+            done++;
+            if (st.mtime >= now - 300 && st.mtime <= now) recent++;
+        }
+    }
+    fclose(f);
+    if (!wanted && n == 0) {
+        printf("PRERUN_PROGRESS\tdone=%d/%d\trate_5m=%d/5min\teta_s=", done, total, recent);
+        if (done == total) puts("0");
+        else if (recent) printf("%ld\n", (300L * (total - done) + recent - 1) / recent);
+        else puts("UNMEASURED");
+        return 1;
+    }
+    return n == 0 && result;
+}
+static int file_cmp(const void *a, const void *b) { return strcmp(a, b); }
+static int strict_pass(const Row *r) {
+    return r && !strcmp(r->state, "PASS") && r->rc == 0 && r->raw;
+}
+static int fold_strict(const char *dir_path, Row *rows, int *count, int old) {
+    sy_dir_t dir; int n = 0, rr;
+    *count = 0;
+    if (sy_dir_open(&dir, dir_path)) return refuse("status-directory");
+    while ((rr = sy_dir_next(&dir)) == 1) {
+        long len = dir.name_n;
+        if (len < 16 || strncmp(dir.name, "strict-", 7) ||
+            (dir.name[7] != 'W' && (old || dir.name[7] != 'Z')) ||
+            strcmp(dir.name + len - 4, ".tsv")) continue;
+        if (dir.kind != 'f' || n == PR_MAX || cx_fmt(files[n++], sizeof files[0], "%s", dir.name)) {
+            sy_dir_close(&dir); return refuse("status-evidence-entry");
+        }
+    }
+    sy_dir_close(&dir);
+    if (rr < 0) return refuse("status-directory-read");
+    qsort(files, n, sizeof files[0], file_cmp);
+    for (int i = 0; i < n; i++) {
+        char path[4400];
+        if (cx_fmt(path, sizeof path, "%s/%s", dir_path, files[i]) || !load_strict(path, 0))
+            return refuse(files[i]);
+        for (int j = 0; j < ncurrent; j++) {
+            Row *item = &current[j];
+            if (old && (!strict_pass(item) || strcmp(item->candidate, digest))) continue;
+            Row *r = row_find(rows, *count, item->id);
+            if (!r) {
+                if (*count == PR_MAX) return refuse("status-batch-cap");
+                r = &rows[(*count)++];
+            }
+            *r = *item;
+            if (cx_fmt(r->strict_file, sizeof r->strict_file, "%s", files[i]))
+                return refuse("status-file-bound");
+        }
+    }
+    return 0;
+}
+static int status(void) {
+    if (fold_strict(out, latest, &nlatest, 0)) return 2;
+    puts("batch\tstatus\tclass\treason");
+    for (int i = 0; i < nlatest; i++) {
+        Row *r = &latest[i], *p = classify(r);
+        if (strcmp(r->state, "PASS"))
+            printf("%s\t%s\t%s\t%s\n", r->id, r->state, p ? p->kind : "real-red", p ? p->reason : "-");
+    }
+    return progress(0) ? 0 : refuse("status-window-plan");
+}
+static int shell_path(const char *s) {
+    return s && s[0] == '/' &&
+        strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-") == strlen(s);
+}
+static int quiet_incidents(unsigned char events[10000]) {
+    char path[4400], line[16384], *v[32];
+    if (cx_fmt(path, sizeof path, "%s/run.out", out)) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int rr;
+    while ((rr = next(f, line, sizeof line)) == 1) {
+        int timed = !strncmp(line, "PRERUN_WINDOW\t", 14);
+        int incomplete = !strncmp(line, "PRERUN_INCOMPLETE\t", 18) &&
+                         strstr(line, " rc=124") != 0;
+        if (!timed && !incomplete) continue;
+        int n = split(line, v, 32);
+        if (n < 0) { rr = -1; break; }
+        const char *wid = value(v + 1, n - 1, "window");
+        if (!window_name(wid)) { rr = -1; break; }
+        int slot = atoi(wid + 1);
+        if (incomplete) events[slot] = 2;
+        else events[slot] = !strcmp(value(v + 1, n - 1, "rc"), "124");
+    }
+    fclose(f);
+    return rr == 0;
+}
+static int quiet_list(FILE *output, const char *old, const char *ape, const char *tmp) {
+    int nhistory = 0;
+    unsigned char events[10000] = {0};
+    if (!shell_path(out) || !shell_path(root) || !shell_path(ape) || !shell_path(tmp) ||
+        !pm_hex(revision, 40) || !pm_hex(digest, 64)) return refuse("quiet-list-arguments");
+    if (!quiet_incidents(events)) return refuse("quiet-list-run-log");
+    if (fold_strict(out, latest, &nlatest, 0) || (old && fold_strict(old, history, &nhistory, 1))) return 2;
+    char path[4400], line[16384], *v[5];
+    if (cx_fmt(path, sizeof path, "%s/windows.tsv", out)) return refuse("quiet-list-plan-path");
+    FILE *f = fopen(path, "r");
+    if (!f) return refuse("quiet-list-plan");
+    int seq = 93, rr;
+    fputs("batch\twindow\treason\tcommand\told_pass_ms\told_evidence\tleaf_if_timeout\n", output);
+    while ((rr = next(f, line, sizeof line)) == 1) {
+        if (line[0] != 'W') continue;
+        if (split(line, v, 5) != 5 || !window_name(v[0])) { rr = -1; break; }
+        int event = events[atoi(v[0] + 1)];
+        if (!event) continue;
+        for (char *id = v[4]; id; ) {
+            char *comma = strchr(id, ',');
+            if (comma) *comma++ = 0;
+            const char *batch = id;
+            id = comma;
+            if (!safe(batch) || batch[0] == '-') { rr = -1; break; }
+            Row *last = row_find(latest, nlatest, batch);
+            if (strict_pass(last) && !strcmp(last->source, revision) &&
+                !strcmp(last->candidate, digest)) continue;
+            for (;;) {
+                sy_stat_t st;
+                int stat_rc;
+                if (cx_fmt(path, sizeof path, "%s/strict-Z%02d-quiet-%s.tsv", out, seq++, batch)) {
+                    rr = -1; break;
+                }
+                stat_rc = sy_lstat(path, &st);
+                if (stat_rc == -ENOENT) break;
+                if (stat_rc || seq >= 10000) { rr = -1; break; }
+            }
+            if (rr < 0) break;
+            fprintf(output, "%s\t%s\t%s\t", batch, v[0],
+                    event == 2 ? "INCOMPLETE rc=124" : "latest observed rc=124; recheck after prerun");
+            fprintf(output, "TMPDIR=\"$(mktemp -d '%s/quiet-%s.XXXXXX')\" sh ./unisacc.com tools/dvqualify.cx -- '%s' --candidate '%s' --ids '%s' --jobs 1 --segment-batches 1 --out '%s'\t",
+                    tmp, batch, root, ape, batch, path);
+            Row *prior = row_find(history, nhistory, batch);
+            if (prior) fprintf(output, "%ld\t%s\t", prior->ms, prior->strict_file);
+            else fputs("UNMEASURED\t-\t", output);
+            fputs("window-timeout only for UNKNOWN rc=0 >=53000ms with matching RAW transport=-1 assertions=UNMEASURED\n", output);
+        }
+        if (rr < 0) break;
+    }
+    fclose(f);
+    return rr < 0 || ferror(output) ? refuse("quiet-list-output") : 0;
+}
+
+static int accept_lease(const char *text, long deadline) {
+    char *copy = strdup(text);
+    if (!copy) return 0;
+    int matches = 0, good = 0;
+    for (char *l = copy; l && *l; ) {
+        char *end = strchr(l, '\n');
+        if (end) *end++ = 0;
+        char *v[14]; int n = split(l, v, 14);
+        if (n > 1 && !strcmp(v[0], "ACCEPT_TREE") && !strcmp(value(v + 1, n - 1, "worktree"), root)) {
+            long expiry;
+            const char *commit = value(v + 1, n - 1, "commit");
+            matches++;
+            if (!strcmp(value(v + 1, n - 1, "state"), "active") &&
+                number(value(v + 1, n - 1, "expires_ts"), &expiry) &&
+                expiry >= deadline && hex(commit, 40) &&
+                (!revision[0] || !strcmp(revision, commit)) &&
+                !cx_fmt(revision, sizeof revision, "%s", commit)) good++;
+        }
+        l = end;
+    }
+    free(copy);
+    return matches == 1 && good == 1;
+}
+static int launcher_digest(const char *path, char sha[65]) {
+    char resolved[4096];
+    return sy_realpath(path, resolved, sizeof resolved) < 0 ||
+        pm_sha(resolved, 256L << 20, sha);
+}
+
+static int launcher(int repair) {
+    char trusted[4400], frozen[4400], link[4400], real[4096], tmp[4400], actual[65];
+    sy_stat_t st;
+    if (cx_fmt(trusted, sizeof trusted, "%s/unisacc.com", root) ||
+        sy_realpath(trusted, real, sizeof real) < 0 || sy_is_reg(real) != 1 ||
+        pm_sha(real, 256L << 20, actual) || strcmp(actual, launcher_sha) ||
+        cx_fmt(frozen, sizeof frozen, "%s/frozen-root", out)) return 0;
+    int sr = sy_lstat(frozen, &st);
+    if (sr == -ENOENT) return 1;
+    if (sr || st.kind != 'd' || cx_fmt(link, sizeof link, "%s/unisacc.com", frozen)) return 0;
+    sr = sy_lstat(link, &st);
+    if (!sr && !sy_stat(link, &st) && st.kind == 'f')
+        return !launcher_digest(link, actual) && !strcmp(actual, launcher_sha);
+    sr = sy_lstat(link, &st);
+    if (!repair || sr || st.kind != 'l' || sy_stat(link, &st) != -ENOENT ||
+        cx_fmt(tmp, sizeof tmp, "%s/.launcher-repair-%d", frozen, sy_pid()) || sy_symlink(real, tmp)) return 0;
+    if (sy_rename(tmp, link)) { sy_unlink(tmp); return 0; }
+    if (launcher_digest(link, actual) || strcmp(actual, launcher_sha)) return 0;
+    printf("PRERUN_LAUNCHER_REPAIR\tpath=%s\tsha256=%s\n", link, actual);
+    return !fflush(stdout);
+}
+static int producer_evidence(const char *window, const Row *p) {
+    char path[4400], line[8192], wanted[400], prefix_line[150], log_path[4400] = "";
+    OfDeferred deferred = {0};
+    const char *prefix = "no-producer=";
+    if (strncmp(p->reason, prefix, strlen(prefix)) || !safe(p->reason + strlen(prefix)) ||
+        cx_fmt(path, sizeof path, "%s/strict-%s.tsv.stderr", out, window) ||
+        cx_fmt(deferred.id, sizeof deferred.id, "%s", p->id) ||
+        cx_fmt(deferred.reason, sizeof deferred.reason, "prepare-failed=%s", p->reason) ||
+        cx_fmt(prefix_line, sizeof prefix_line, "QUALIFY_BATCH_LOG\t%s\tattempt=", p->id) ||
+        sy_is_reg(path) != 1) return 0;
+    int wanted_len = of_fmt_deferred(wanted, sizeof wanted, &deferred, 0, 0);
+    if (wanted_len <= 0) return 0;
+    wanted[wanted_len - 1] = 0; /* next() removes the line terminator. */
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    int rr;
+    while ((rr = next(f, line, sizeof line)) == 1) {
+        if (strncmp(line, prefix_line, strlen(prefix_line))) continue;
+        const char *ref = strstr(line, "\tpath=");
+        if (!ref || ref[6] != '/' || cx_fmt(log_path, sizeof log_path, "%s", ref + 6)) { rr = -1; break; }
+    }
+    fclose(f);
+    if (rr || !log_path[0] || !strstr(log_path, "/qualify-log-") || sy_is_reg(log_path) != 1) return 0;
+    const char *leaf = strrchr(log_path, '/') + 1;
+    size_t id_len = strlen(p->id);
+    if (strncmp(leaf, p->id, id_len) || leaf[id_len] != '.' || !strstr(leaf + id_len, ".out")) return 0;
+    f = fopen(log_path, "r");
+    if (!f) return 0;
+    int match = 0;
+    while (next(f, line, sizeof line) == 1) if (!strcmp(line, wanted)) match = 1;
+    fclose(f);
+    return match;
+}
+static int mark_window(const char *window) {
+    char path[4400], marker[4096], name[4400], strict_sha[65];
+    if (!window_name(window) || cx_fmt(path, sizeof path, "%s/strict-%s.tsv", out, window) || sy_is_reg(path) != 1 ||
+        !load_strict(path, 1) || !progress(window) ||
+        !row_find(current, ncurrent, stop_id) ||
+        !classify(row_find(current, ncurrent, stop_id)) ||
+        cx_fmt(name, sizeof name, "%s/done.%s", out, window) ||
+        pm_sha(path, 4L << 20, strict_sha))
+        return 0;
+    Row *approved = 0;
+    for (int i = 0; i < ncurrent; i++) {
+        Row *p = classify(&current[i]);
+        if (!p || !strcmp(current[i].state, "PASS")) continue;
+        if (!strcmp(p->kind, "no-producer") && !producer_evidence(window, p)) return 0;
+        if (approved) return 0; /* Contract v1 names exactly one authorized red. */
+        approved = p;
+    }
+    if (!approved || cx_fmt(marker, sizeof marker,
+        "MANUAL_RESUME\t1\nwindow\t%s\nclass\t%s\nbatch\t%s\nrev\t%s\ncandidate_sha256\t%s\n"
+        "strict_sha256\t%s\nexpires_ts\t%ld\nauthorizer\t%s\nreason\t%s\n",
+        window, approved->kind, approved->id, revision, digest, strict_sha, approved->expires,
+        approved->authorizer, approved->reason)) return 0;
+    int rc = pm_publish_marker(out, name, marker);
+    if (rc == -EEXIST) refuse("done-marker-exists");
+    if (rc) return 0;
+    fputs(marker, stdout);
+    return 1;
+}
+static int read_stop(char *text, char *window, int cap) {
+    int found = 0;
+    for (char *l = text; l && *l; ) {
+        char *e = strchr(l, '\n');
+        if (e) *e++ = 0;
+        if (!strncmp(l, "PRERUN_STOP\t", 12)) {
+            char *raw = strstr(l, "\traw=");
+            if (!raw) return 0;
+            *raw = 0;
+            char *v[6]; int n = split(l, v, 6);
+            if (n < 4) return 0;
+            const char *w = value(v + 1, n - 1, "window"), *id = value(v + 1, n - 1, "batch");
+            if (found++ || !window_name(w) || !safe(id) ||
+                cx_fmt(window, cap, "%s", w) || cx_fmt(stop_id, sizeof stop_id, "%s", id)) return 0;
+        }
+        l = e;
+    }
+    return found == 1;
+}
+static int child(char **argv, char **env, int seconds, np_result *result) {
+    char why[256] = {0};
+    int rc = np_run(argv, ".", env, seconds, result, why, sizeof why);
+    if (rc) fprintf(stderr, "PRERUN_CHILD\t%s\n", why);
+    return rc;
+}
+
+static int stream_driver(char **argv, int lock, long seconds, char window[16]) {
+    char fd[24];
+    const char *key = "UNISACC_PRERUN_LOCK_FD";
+    if (sy_env(key) || cx_fmt(fd, sizeof fd, "%d", lock) || sy_setenv(key, fd, 1)) return 2;
+    sy_spawn_t opts;
+    sy_child_t job;
+    sy_spawn_init(&opts);
+    opts.argv = argv;
+    opts.in_fd = SY_STDIO_NULL;
+    opts.out_fd = SY_STDIO_PIPE;
+    opts.pgroup = -1;
+    opts.deadline_ms = seconds * 1000;
+    int spawned = sy_proc_spawn(&opts, &job);
+    int env_rc = sy_unsetenv(key);
+    if (spawned < 0) return 2;
+    sy_exit_t status;
+    int running = 1, eof = 0, stop = 0, overflow = 0;
+    int failed = env_rc || sy_fd_nonblock(job.out_fd, 1);
+    long deadline = sy_now_ms() + seconds * 1000;
+    char line[16384];
+    size_t used = 0;
+    while (!failed && (!eof || running) && sy_now_ms() < deadline) {
+        if (running) {
+            int waited = sy_proc_try_wait(&job, &status);
+            if (waited < 0) { failed = 1; break; }
+            if (waited > 0) running = 0;
+        }
+        if (eof) { if (running) sy_sleep_ms(20); continue; }
+        sy_pollfd_t watch = {job.out_fd, 1, 0};
+        int polled = sy_poll(&watch, 1, 100);
+        if (polled < 0 && polled != -EINTR) { failed = 1; break; }
+        if (polled <= 0) continue;
+        char chunk[4096];
+        long n = sy_read(job.out_fd, chunk, sizeof chunk);
+        if (n == -EAGAIN || n == -EINTR) continue;
+        if (n < 0) { failed = 1; break; }
+        if (!n) { eof = 1; continue; }
+        if (fwrite(chunk, 1, (size_t)n, stdout) != (size_t)n || fflush(stdout)) {
+            failed = 1; break;
+        }
+        for (long i = 0; i < n; i++) {
+            if (chunk[i] != '\n') {
+                if (used + 1 < sizeof line) line[used++] = chunk[i];
+                else overflow = 1;
+                continue;
+            }
+            line[used] = 0;
+            if (!strncmp(line, "PRERUN_STOP\t", 12))
+                stop = !stop && !overflow && read_stop(line, window, 16) ? 1 : -1;
+            used = 0;
+            overflow = 0;
+        }
+    }
+    if (running) {
+        char residue[160];
+        (void)rp_kill_tree(job.pid, 2000, 0, 0, residue, sizeof residue);
+        (void)sy_proc_kill(&job, 9);
+        (void)sy_proc_wait(&job, &status);
+    }
+    sy_proc_close(&job);
+    if (failed || !eof || running || stop < 0) return 2;
+    if (!stop) window[0] = 0;
+    return sy_exit_code(&status);
+}
+static int fixture_put(const char *leaf, const char *text) {
+    char path[4400];
+    return !cx_fmt(path, sizeof path, "%s/%s", out, leaf) &&
+           !sy_write_atomic(path, text, strlen(text), 0600);
+}
+static void fixture_result(const char *name, int ok, int *failed) {
+    printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) (*failed)++;
+}
+static int quiet_fixture(void) {
+    char strict[1024], path[4400];
+    if (cx_fmt(path, sizeof path, "%s/quiet.tsv", out) ||
+        cx_fmt(strict, sizeof strict,
+               "# source=%s\npassed-later\tproduct-qualification\tPASS\t0\t%s\t33\t1\t0\t-\n"
+               "RAW\tBATCH_RUN\tid=passed-later\tstatus=PASS\trc=0\ttransport=0\tcandidate=%s\tassertions=1\n",
+               revision, digest, digest) ||
+        !fixture_put("windows.tsv", "window\tjobs\tphase\tcount\tids\n"
+                     "W0000\t1\tlong\t1\tpassed-later\nW0001\t1\tlong\t1\tstill-incomplete\n") ||
+        !fixture_put("run.out", "PRERUN_WINDOW\twindow=W0000\tattempt=2\trc=124\n"
+                     "PRERUN_INCOMPLETE\tbatch=passed-later\twindow=W0000\traw=timed-window-missing-evidence rc=124\n"
+                     "PRERUN_WINDOW\twindow=W0001\tattempt=2\trc=124\n"
+                     "PRERUN_INCOMPLETE\tbatch=still-incomplete\twindow=W0001\traw=timed-window-missing-evidence rc=124\n") ||
+        !fixture_put("strict-Z92-pass.tsv", strict)) return 0;
+    FILE *fp = fopen(path, "w");
+    if (!fp) return 0;
+    int rc = quiet_list(fp, 0, "/fixture/ape", "/fixture/tmp");
+    if (fclose(fp) || rc) return 0;
+    fp = fopen(path, "r");
+    if (!fp) return 0;
+    char line[8192], expected[8192], *v[7];
+    int ok = !cx_fmt(expected, sizeof expected,
+        "TMPDIR=\"$(mktemp -d '/fixture/tmp/quiet-still-incomplete.XXXXXX')\" sh ./unisacc.com tools/dvqualify.cx -- '%s' --candidate '/fixture/ape' --ids 'still-incomplete' --jobs 1 --segment-batches 1 --out '%s/strict-Z93-quiet-still-incomplete.tsv'",
+        root, out) &&
+        next(fp, line, sizeof line) == 1 && next(fp, line, sizeof line) == 1 &&
+        split(line, v, 7) == 7 && !strcmp(v[0], "still-incomplete") &&
+        !strcmp(v[1], "W0001") && !strcmp(v[2], "INCOMPLETE rc=124") &&
+        !strcmp(v[3], expected) && next(fp, line, sizeof line) == 0;
+    fclose(fp);
+    return ok;
+}
+static int self_test(void) {
+    static const char rev[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    char sha[65] = {0};
+    memset(sha, 'b', sizeof sha - 1);
+    char strict[4096], lease[8192], mark[4400], frozen[4400], link[4400], evidence[4400], receipt[4400];
+    int failed = 0;
+    if (sy_mkdtemp(sy_tmpdir(), "check-prerun-run-", out, sizeof out)) return 2;
+    if (cx_fmt(root, sizeof root, "%s", out) ||
+        cx_fmt(revision, sizeof revision, "%s", rev) || cx_fmt(digest, sizeof digest, "%s", sha) ||
+        cx_fmt(policy_dir, sizeof policy_dir, "%s", out) ||
+        cx_fmt(evidence, sizeof evidence, "%s/review.tsv", out) ||
+        cx_fmt(receipt, sizeof receipt, "%s/strict-W0000.tsv", out) ||
+        cx_fmt(mark, sizeof mark, "%s/done.W0000", out) ||
+        cx_fmt(frozen, sizeof frozen, "%s/frozen-root", out) ||
+        cx_fmt(link, sizeof link, "%s/unisacc.com", frozen) ||
+        cx_fmt(strict, sizeof strict,
+               "# source=%s\ndemo\tproduct-qualification\tFAIL\t1\t%s\t10\t1.0\t0\t-\n"
+               "RAW\tBATCH_RUN\tid=demo\tstatus=FAIL\trc=1\ttransport=0\tcandidate=%s\tassertions=1\n",
+               rev, sha, sha) ||
+        !fixture_put("windows.tsv", "window\tjobs\tphase\tcount\tids\nW0000\t1\tnormal\t1\tdemo\n") ||
+        !fixture_put("strict-W0000.tsv", strict) || !fixture_put("review.tsv", "fixture-review\n") ||
+        !fixture_put("unisacc.com", "fixture\n") ||
+        sy_mkdir(frozen, 0700) || sy_symlink("/nonexistent/prerun-launcher", link)) {
+        sy_remove_all(out);
+        return 2;
+    }
+    char stop[] = "PRERUN_STOP\tbatch=demo\tretries=2\twindow=W0000\traw=demo\tproduct-qualification\tFAIL\t1\t-\t10\t1\t0\t-\n";
+    char window[16];
+    fixture_result("real-stop-raw-tabs-parsed", read_stop(stop, window, sizeof window) &&
+                   !strcmp(window, "W0000") && !strcmp(stop_id, "demo"), &failed);
+    int lock = pm_lock(out, -1, 1);
+    char *progress_child[] = {"sh", "-c",
+        "test -e /proc/self/fd/\"$UNISACC_PRERUN_LOCK_FD\" || exit 2; "
+        "printf 'PRERUN_PROGRESS\\twindows=1\\n'; "
+        "printf 'PRERUN_STOP\\tbatch=demo\\tretries=2\\twindow=W0000\\traw=demo\\tFAIL\\n'; exit 1", 0};
+    window[0] = 0;
+    fixture_result("stream-keeps-stop-and-inherits-lock", lock >= 0 &&
+        stream_driver(progress_child, lock, 5, window) == 1 &&
+        !strcmp(window, "W0000") && !strcmp(stop_id, "demo"), &failed);
+    if (lock >= 0) sy_close(lock);
+    fixture_result("unlisted-red-stops", !mark_window("W0000") && sy_exists(mark) == 0, &failed);
+    if (cx_fmt(policy[0].id, sizeof policy[0].id, "demo") ||
+        cx_fmt(policy[0].kind, sizeof policy[0].kind, "expected-fail") ||
+        cx_fmt(policy[0].source, sizeof policy[0].source, "%s", rev) ||
+        cx_fmt(policy[0].evidence, sizeof policy[0].evidence, "review.tsv") ||
+        cx_fmt(policy[0].authorizer, sizeof policy[0].authorizer, "fixture-cc") ||
+        pm_sha(evidence, 256L << 10, policy[0].evidence_sha) ||
+        cx_fmt(policy[0].reason, sizeof policy[0].reason, "fixture-reviewed")) {
+        sy_remove_all(out);
+        return 2;
+    }
+    policy[0].expires = sy_wall_s() + 600;
+    policies = 1;
+    fixture_result("allowlisted-red-continues", mark_window("W0000") && sy_is_reg(mark) == 1, &failed);
+    fixture_result("resume-binds-marker", !pm_verify_marker(mark, receipt, "W0000", rev, sha), &failed);
+    fixture_result("wrong-candidate-marker-refused", pm_verify_marker(mark, receipt, "W0000", rev, rev) != 0, &failed);
+    fixture_result("marker-never-replaced", !mark_window("W0000") &&
+                   !pm_verify_marker(mark, receipt, "W0000", rev, sha), &failed);
+    fixture_result("changed-strict-marker-refused", fixture_put("strict-W0000.tsv", "# changed\n") &&
+                   pm_verify_marker(mark, receipt, "W0000", rev, sha) != 0, &failed);
+    if (!fixture_put("strict-W0000.tsv", strict)) { sy_remove_all(out); return 2; }
+    const char *bad_marker = "QUALIFY_DONE\twindow=W0000\tjobs=invalid\n";
+    char invalid[4400];
+    if (cx_fmt(invalid, sizeof invalid, "%s/done-invalid", out)) { sy_remove_all(out); return 2; }
+    fixture_result("malformed-native-marker-refused", fixture_put("done-invalid", bad_marker) &&
+                   pm_verify_marker(invalid, receipt, "W0000", rev, sha) != 0, &failed);
+    char expired_text[1024], evidence_sha[65];
+    if (pm_sha(receipt, 4L << 20, evidence_sha) ||
+        cx_fmt(expired_text, sizeof expired_text,
+               "MANUAL_RESUME\t1\nwindow\tW0000\nclass\texpected-fail\nbatch\tdemo\nrev\t%s\n"
+               "candidate_sha256\t%s\nstrict_sha256\t%s\nexpires_ts\t1\nauthorizer\tfixture-cc\nreason\tfixture\n",
+               rev, sha, evidence_sha) || !fixture_put("done-invalid", expired_text)) {
+        sy_remove_all(out);
+        return 2;
+    }
+    const char *expired_why = pm_verify_marker(invalid, receipt, "W0000", rev, sha);
+    fixture_result("expired-manual-marker-refused", expired_why &&
+                   !strcmp(expired_why, "done-marker-expired"), &failed);
+    char fold[4400], final[4500], actual_sha[65], original_sha[65];
+    int folded = !cx_fmt(fold, sizeof fold, "%s/fold", out) &&
+        !cx_fmt(final, sizeof final, "%s/strict-final.tsv", fold) &&
+        !pm_sha(receipt, 4L << 20, original_sha);
+    if (folded) {
+        char *merge[] = {"sh", "./unisacc.com", "tools/prerun-drive.cx", "--", "merge",
+                         "--in-dir", out, "--out", fold, "--version", "0.1.12", 0};
+        np_result result = {0};
+        folded = !child(merge, 0, 45, &result) && !result.rc;
+        if (!folded && result.err) fputs(result.err, stderr);
+        np_free(&result);
+        folded = folded && load_strict(final, 1);
+        Row *row = folded ? row_find(current, ncurrent, "demo") : 0;
+        folded = row && row->raw && row->rc == 1 && !strcmp(row->state, "FAIL") &&
+            !pm_sha(receipt, 4L << 20, actual_sha) && !strcmp(original_sha, actual_sha);
+    }
+    fixture_result("stop-marker-resume-fold-keeps-fail", folded, &failed);
+    if (cx_fmt(lease, sizeof lease, "ACCEPT_TREE\tstate=active\tworktree=%s\tcommit=%s\texpires_ts=%ld\n",
+               root, rev, sy_wall_s() - 1)) { sy_remove_all(out); return 2; }
+    fixture_result("expired-tree-refused", !accept_lease(lease, sy_wall_s() + 60), &failed);
+    long need = sy_wall_s() + 60;
+    int lease_ok = !cx_fmt(lease, sizeof lease, "ACCEPT_TREE\tstate=active\tworktree=%s\tcommit=%s\texpires_ts=%ld\n",
+                root, rev, need + 1) && accept_lease(lease, need) && !accept_lease(lease, need + 2);
+    fixture_result("lease-compares-remaining-deadline", lease_ok, &failed);
+    char trusted[4400];
+    if (cx_fmt(trusted, sizeof trusted, "%s/unisacc.com", root) ||
+        pm_sha(trusted, 256L << 20, launcher_sha)) { sy_remove_all(out); return 2; }
+    fixture_result("dangling-launcher-refused", !launcher(0), &failed);
+    fixture_result("authorized-launcher-repair-restores-link", launcher(1) && launcher(0), &failed);
+    fixture_result("launcher-changed-bytes-refused", fixture_put("unisacc.com", "different fixture\n") &&
+        !launcher(1) && fixture_put("unisacc.com", "fixture\n") && launcher(0), &failed);
+    fixture_result("quiet-list-omits-superseded-incomplete", quiet_fixture(), &failed);
+    fixture_result("fixture-cleanup", !sy_remove_all(out), &failed);
+    printf("PRERUN_RUN_SELFTEST\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
+    const char *root_arg = 0, *out_arg = 0, *candidate = 0, *ver = 0;
+    const char *old = 0, *tmp = 0, *rev = 0;
+    int show = 0, repair = 0, quiet = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--root") && i + 1 < argc) root_arg = argv[++i];
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_arg = argv[++i];
+        else if (!strcmp(argv[i], "--candidate") && i + 1 < argc) candidate = argv[++i];
+        else if (!strcmp(argv[i], "--version") && i + 1 < argc) ver = argv[++i];
+        else if (!strcmp(argv[i], "--status")) show = 1;
+        else if (!strcmp(argv[i], "--quiet-list")) quiet = 1;
+        else if (!strcmp(argv[i], "--old-dir") && i + 1 < argc) old = argv[++i];
+        else if (!strcmp(argv[i], "--tmp-base") && i + 1 < argc) tmp = argv[++i];
+        else if (!strcmp(argv[i], "--rev") && i + 1 < argc) rev = argv[++i];
+        else if (!strcmp(argv[i], "--repair-launcher")) repair = 1;
+        else return refuse("arguments");
+    }
+    char path[4400];
+    if (quiet) {
+        char ape[4400];
+        if (show || repair || !out_arg || !root_arg || !candidate || !old || !tmp || !rev ||
+            !pm_hex(rev, 40) || sy_realpath(out_arg, out, sizeof out) < 0 ||
+            sy_realpath(root_arg, root, sizeof root) < 0 ||
+            sy_realpath(candidate, ape, sizeof ape) < 0 ||
+            cx_fmt(revision, sizeof revision, "%s", rev) || pm_sha(ape, 256L << 20, digest))
+            return refuse("quiet-list-arguments");
+        return quiet_list(stdout, old, ape, tmp);
+    }
+    if (old || tmp || rev) return refuse("quiet-list-options-without-mode");
+    if (!out_arg || sy_realpath(out_arg, out, sizeof out) < 0 || !ver || !safe(ver) || ver[0] == '.' ||
+        cx_fmt(version, sizeof version, "%s", ver) ||
+        cx_fmt(policy_dir, sizeof policy_dir, "release/evidence/%s", version) ||
+        cx_fmt(path, sizeof path, "release/prerun-allowlist-%s.tsv", version) || !load_policy(path))
+        return refuse("invalid-run-directory-or-policy");
+    if (show) return status();
+    if (!root_arg || sy_realpath(root_arg, root, sizeof root) < 0 || !candidate ||
+        launcher_digest("./unisacc.com", launcher_sha))
+        return refuse("missing-root-or-candidate");
+    unsigned char *image = 0;
+    int64_t bytes = 0;
+    if (sy_read_file(candidate, &image, &bytes, 256L << 20) ||
+        sy_sha256_hex(image, bytes, digest)) { free(image); return refuse("candidate-sha"); }
+    free(image);
+    int lock = pm_lock(out, -1, 0);
+    if (lock < 0) return refuse("run-lock-held");
+    long deadline = sy_wall_s() + 10800;
+    int rc = 2;
+    for (int i = 0; i <= policies; i++) {
+        char *accept[] = {"sh", "./unisacc.com", "tools/devsvc.cx", "--", "accept-tree", "list", 0};
+        np_result a = {0};
+        int ok = !child(accept, 0, 15, &a) && !a.rc && a.out && accept_lease(a.out, deadline);
+        np_free(&a);
+        if (!ok) { rc = refuse("accept-tree-lease-shorter-than-remaining-run-or-unverified"); break; }
+        if (!launcher(repair)) { rc = refuse("dangling-launcher"); break; }
+        char *run[] = {"sh", "./unisacc.com", "tools/prerun-drive.cx", "--", "run", "--root", root,
+                       "--candidate", (char *)candidate, "--out", out, "--resume", "--no-keep-going", 0};
+        long left = deadline - sy_wall_s();
+        if (left < 1) { rc = refuse("prerun-deadline"); break; }
+        if (pm_lock(out, lock, 1) < 0) { rc = refuse("run-lock-transfer"); break; }
+        char window[16] = "";
+        rc = stream_driver(run, lock, left, window);
+        if (pm_lock(out, lock, 0) < 0) {
+            rc = refuse("run-lock-transfer-return"); break;
+        }
+        int resume = rc == 1 && window[0] && mark_window(window);
+        if (!resume) break;
+        if (!progress(0)) { rc = refuse("progress"); break; }
+    }
+    sy_close(lock);
+    return rc;
+}

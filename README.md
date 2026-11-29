@@ -21,22 +21,22 @@ We believe many existing C99 and POSIX projects can benefit from Rust's design i
 <a id="builtin"></a>
 ## Built-in capabilities
 
-Measured on the 0.0.90 public build (`unisacc 0.0.90`, APE 8991222 bytes, Linux x86-64 host; the POSIX and asm figures are 0.0.82 measurements not re-measured on 0.0.83 through 0.0.90, for the 0.0.83 fixes see [release/notes-0.0.83.md](release/notes-0.0.83.md), for 0.0.90 see [release/notes-0.0.90.md](release/notes-0.0.90.md)). Details: [prd.md (section 1)](prd.md), [docs/readme-detail.md (section 2)](docs/readme-detail.md).
+Measured on 2026-11-29 with the installed `unisacc 0.1.12` (the public v0.1.12 build, APE 9719592 bytes, sha256 recorded in `release/evidence/0.1.12/`; Linux x86-64 host). Items marked UNMEASURED were not re-run on 0.1.12. v0.1.13 is in progress and is not described on this page. For the 0.0.83 fixes see [release/notes-0.0.83.md](release/notes-0.0.83.md). Details: [prd.md (section 1)](prd.md), [docs/readme-detail.md (section 2)](docs/readme-detail.md).
 
 | Capability | What it is | Measured state and limits |
 |---|---|---|
-| (1) Built-in libc | The C99 headers and library bodies travel inside `unisacc.com`; no host libc headers are needed. `-ftrim-libc` (default) keeps only the bodies a program reaches. | Missing: `regex.h`, `strings.h`. On Linux the library calls the kernel directly. |
-| (2) Built-in POSIX subset | On Linux and macOS: `unistd.h`, `sys/stat.h`, `fcntl.h`, `poll.h`, `termios.h`, `dirent.h`, processes and `sys/wait.h`, IPv4 sockets, `netdb.h` without DNS, time functions. Windows refuses these headers by name. | POSIX survey (46 probes byte-compared with gcc): 17/29 fully pass, 2 behavior defects (`sigprocmask(SIG_BLOCK)` does not block; `extern char **environ` is NULL), 10 refused or missing. Threads, sync, atomics and TLS are not implemented. Inline asm: 4/17. These are 0.0.82 measurements; 0.0.83 fixed sigprocmask masking, environ and the wchar_t guard, and basic `__asm__` plus non-whitelisted attributes are now named refusals (previously silently ignored); the POSIX and asm surfaces were not fully re-measured after the fixes. |
+| (1) Built-in libc | The C99 headers and library bodies travel inside `unisacc.com`; no host libc headers are needed. `-ftrim-libc` (default) keeps only the bodies a program reaches. | Missing: `strings.h` (refused with `no such file for #include`). `regex.h` is present: an include plus one `regcomp` call work on 0.1.12 (spot probe, not a regex survey). On Linux the library calls the kernel directly. |
+| (2) Built-in POSIX subset | On Linux and macOS: `unistd.h`, `sys/stat.h`, `fcntl.h`, `poll.h`, `termios.h`, `dirent.h`, processes and `sys/wait.h`, IPv4 sockets, `netdb.h` without DNS, time functions. Windows refuses these headers by name. | POSIX survey (46 probes byte-compared with gcc): 17/29 fully pass, 2 behavior defects (`sigprocmask(SIG_BLOCK)` did not block; `extern char **environ` is NULL), 10 refused or missing. Threads, sync, atomics and TLS are not implemented. Inline asm: 4/17. UNMEASURED on 0.1.12: these figures (including the two defect names) are 0.0.82 measurements and no survey harness is in the tree yet. Spot probes on 2026-11-29 (0.1.12): `sigprocmask(SIG_BLOCK)` now blocks (same result as gcc). `extern char **environ` is still NULL when a program declares it itself, includes neither `<stdlib.h>` nor `<unistd.h>` and calls no environment function (open defect; it is non-NULL with either header or any `getenv` call, and always non-NULL under gcc). Basic `__asm__` and non-whitelisted attributes are named refusals since 0.0.83. |
 | (3) cx | A C extension: `#pragma cx module NAME` and `#pragma cx use MOD[::sym [as alias]]` instead of `#include`; layered library `sy_*`, `mm_*`, `tx_*`; runtime (not compile-time) ownership and bounds checks. | Spec: [prd_cx_spec.md](prd_cx_spec.md), [prd_cx.md](prd_cx.md). The module name must equal the file stem. |
 | (4) Script mode | `-run` is the default: a `.c` or `.cx` file is compiled in memory and run, nothing is written to disk. Arguments for the program go after `--`. | `-o` writes a file only when asked. |
 
 Also: one APE file runs on Linux and macOS (x86-64, arm64); it writes ELF, Mach-O and PE for six targets; `-c` and `-S` give objects and assembly.
 
-Real runs (0.0.90):
+Real runs (0.1.12, 2026-11-29; the cx example needs a `cxroot.tsv` in an ancestor directory of the file, for example the unisacc checkout root):
 
 ```text
 $ sh ./unisacc.com --version
-unisacc 0.0.90
+unisacc 0.1.12
 $ sh ./unisacc.com h.c a b          # h.c prints argc
 hello c argc=3
 $ sh ./unisacc.com hello.cx -- a b  # #pragma cx use text.text::tx_len

@@ -1,0 +1,49 @@
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+#pragma cx use cxlib.prerunresume
+
+static int check_resume(const char *dir) {
+    char strict[4400], marker[4400], body[1024], sha[65];
+    char rev[41] = {0}, candidate[65] = {0};
+    memset(rev, 'a', sizeof rev - 1);
+    memset(candidate, 'b', sizeof candidate - 1);
+    const char *original = "demo\tFAIL\t1\n";
+    if (cx_fmt(strict, sizeof strict, "%s/strict-W0001.tsv", dir) ||
+        cx_fmt(marker, sizeof marker, "%s/done.W0001", dir) ||
+        sy_write_atomic(strict, original, strlen(original), 0600) ||
+        pm_sha(strict, 4096, sha) ||
+        cx_fmt(body, sizeof body,
+               "MANUAL_RESUME\t1\nwindow\tW0001\nclass\texpected-fail\nbatch\tdemo\n"
+               "rev\t%s\ncandidate_sha256\t%s\nstrict_sha256\t%s\nexpires_ts\t%ld\n"
+               "authorizer\tfixture\nreason\tpreserve-failure\n",
+               rev, candidate, sha, sy_wall_s() + 600) ||
+        pm_publish_marker(dir, marker, body)) return 2;
+    const char *why = pm_verify_marker(marker, strict, "W0001", rev, candidate);
+    if (why) {
+        printf("FAIL\tresume-original-strict-accepted\t%s\n", why);
+        return 1;
+    }
+    puts("PASS\tresume-original-strict-accepted");
+    if (!pm_publish_marker(dir, marker, "EXPECTED_FAIL\n")) return 2;
+    const char *changed = "demo\tPASS\t0\n";
+    if (sy_write_atomic(strict, changed, strlen(changed), 0600)) return 2;
+    why = pm_verify_marker(marker, strict, "W0001", rev, candidate);
+    if (!why || strcmp(why, "done-marker-strict-changed")) {
+        printf("FAIL\tresume-fold-input-drift-refused\t%s\n", why ? why : "accepted");
+        return 1;
+    }
+    puts("PASS\tresume-fold-input-drift-refused");
+    return 0;
+}
+
+int main(void) {
+    char dir[4096];
+    if (sy_mkdtemp(sy_tmpdir(), "check-prerunresume-", dir, sizeof dir)) return 2;
+    int rc = check_resume(dir);
+    if (sy_remove_all(dir) && !rc) rc = 2;
+    if (!rc) puts("CHECK_PRERUNRESUME");
+    return rc;
+}
