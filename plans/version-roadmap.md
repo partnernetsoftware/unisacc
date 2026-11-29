@@ -246,5 +246,16 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 
 证据入口为 `plans/v0.1.11-notes-known-issues.md`、正式预跑 `ledger.tsv`、`/tmp/devsvc-plan-refusal-JroPRE/prior-*.tsv` 和 `/tmp/unisacc-nets-admit.9xaKgU/final/`。缺少可归属原始对照的细项保持 UNMEASURED。
 
+### v0.1.12 进展记录(cc,2026-11-29 12:20)
+
+| 状态 | 单元 |
+| --- | --- |
+| 已在 main | A1(预跑池闭合拆分组)、A3(clock-targets 拆片)、A4(source-bom 拆片)、A5(prepared-admission 与 prepared-consumers 批)、C07(release-exec-p)、C14、C15、C16(stream-e1-lex 两批真 PASS)、C18(examples-smoke 预言)、C19(lower-fnreuse)、C20(unitobj)、C21(cx-deflate)、C25(注释)、C26(model-lifetime 两批)、C28 含后续(请求作用域后代清扫与驻留豁免)、H1(cxcc 工具) |
+| 守门人通过,在版本分支待落(产品输入) | P2(前端双认,b0602b0b4 与 3353d55d8)、H2(bn.cx:199 未定义移位)、H2b(x25519.cx:33 负数左移,补丁待出) |
+| 返工或进行中 | P1(工具双认:lint R4 源码锚返工,改行为入口)、C12、C13(proc 与回环检查)、C17(stream-e1-lex-refusals 收口)、P3(tools/pragma-respell.cx 与三仓私有预演) |
+| 候选池 | 产品输入半边的宿主兼容补丁(fs.cx、cx-nested.h、cx-flat.h;六目标字节中性已实测 20 行 SAME)、U12-H3 宿主编译缺口 |
+
+置换顺序不变:P1 加 P2 加 P3 就绪后,v0.1.12 公开并装根为入口,装根后首个 main 提交一次置换。教训入账:窗口交补丁前必须在私有 git 副本跑提交门的 lint 阶段(P1 被 R4 源码锚拦下一次);已有 manifest 的批次改覆盖文字要改 manifest 再 tables-gen,不手改覆盖表。
+
 
 
