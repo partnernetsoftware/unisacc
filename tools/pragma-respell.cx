@@ -1,0 +1,620 @@
+/* Plan or apply the pragma spelling migration over a tracked tree.
+ * Dry-run and check only read their input tree. Write first proves that the
+ * supplied compiler resolves a real import using the new spelling. */
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.posix
+#pragma unisa use sys.sha
+#pragma unisa use sysx.run
+#pragma unisa use mem.heap
+#pragma unisa use mem.bytes
+
+#define PR_PATH 8192
+#define PR_LIMIT (64L << 20)
+
+enum { PR_DIRECTIVE, PR_LITERAL, PR_DOC, PR_KINDS };
+enum { PR_CODE, PR_LINE_COMMENT, PR_BLOCK_COMMENT, PR_QUOTED };
+enum { PR_DRY_RUN, PR_CHECK, PR_WRITE };
+
+typedef struct {
+    long count[PR_KINDS];
+    long files, editions;
+} PrCounts;
+
+typedef struct {
+    long start, end, preserved_gap;
+    int edition;
+} PrMatch;
+
+typedef struct {
+    unsigned char *out;
+    long kept, written;
+    unsigned mask;
+    PrCounts *counts;
+} PrRewrite;
+
+typedef struct {
+    char *name;
+    PrCounts counts;
+} PrDir;
+
+typedef struct {
+    const char *rel;
+    unsigned char *before, *after;
+    long before_len, after_len;
+    unsigned mode;
+} PrEdit;
+
+typedef struct {
+    const char *include[64], *exclude[64];
+    int includes, excludes;
+} PrScope;
+
+static int pr_error(const char *reason, const char *path) {
+    fprintf(stderr, "PRAGMA_RESPELL_REFUSE\t%s\t%s\n", reason, path);
+    return 2;
+}
+
+static int pr_word_char(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int pr_horizontal(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
+}
+
+/* Skip spaces, same-line block comments, and actual or string-encoded splices. */
+static long pr_gap(const unsigned char *s, long at, long n, int literal) {
+    while (at < n) {
+        if (pr_horizontal(s[at])) {
+            at++;
+        } else if (n - at >= 2 && s[at] == '\\' && s[at + 1] == '\n') {
+            at += 2;
+        } else if (n - at >= 3 && !memcmp(s + at, "\\\r\n", 3)) {
+            at += 3;
+        } else if (literal && n - at >= 2 && s[at] == '\\' &&
+                   (s[at + 1] == 't' || s[at + 1] == 'f' || s[at + 1] == 'v')) {
+            at += 2;
+        } else if (literal && n - at >= 4 && !memcmp(s + at, "\\\\\\n", 4)) {
+            at += 4;
+        } else if (literal && s[at] == '"') {
+            long next = at + 1;
+            while (next < n && (pr_horizontal(s[next]) || s[next] == '\n')) next++;
+            if (next == n || s[next] != '"') break;
+            at = next + 1;
+        } else if (n - at >= 2 && s[at] == '/' && s[at + 1] == '*') {
+            long end = at + 2;
+            while (n - end >= 2 && s[end] != '\n' &&
+                   (s[end] != '*' || s[end + 1] != '/')) end++;
+            if (n - end < 2 || s[end] == '\n') break;
+            at = end + 2;
+        } else {
+            break;
+        }
+    }
+    return at;
+}
+
+static int pr_known_kind(const unsigned char *s, long n) {
+    const char *kinds[] = {"use", "module", "export", "dock", "owns", "safe", "unsafe"};
+    for (int i = 0; i < 7; i++) {
+        long length = (long)strlen(kinds[i]);
+        if (n >= length && !memcmp(s, kinds[i], (size_t)length) &&
+            (n == length || pr_horizontal(s[length]) || s[length] == '\n' ||
+             s[length] == '"' || s[length] == '\\' ||
+             (n > length + 1 && s[length] == '/' &&
+              (s[length + 1] == '/' || s[length + 1] == '*')))) return 1;
+    }
+    return 0;
+}
+
+static int pr_match(const unsigned char *s, long hash, long n, int literal, PrMatch *m) {
+    long pragma = pr_gap(s, hash + 1, n, literal);
+    if (n - pragma < 6 || memcmp(s + pragma, "pragma", 6)) return 0;
+    long vendor = pr_gap(s, pragma + 6, n, literal);
+    if (vendor == pragma + 6 || n - vendor < 5 || memcmp(s + vendor, "unisa", 5) ||
+        (n - vendor > 5 && pr_word_char(s[vendor + 5]))) return 0;
+    m->start = vendor;
+    m->end = vendor + 5;
+    m->preserved_gap = 0;
+    m->edition = 0;
+    long kind = pr_gap(s, m->end, n, literal);
+    if (kind == m->end || kind == n) return 0;
+    if (n - kind >= 2 && !memcmp(s + kind, "cx", 2)) {
+        long number = pr_gap(s, kind + 2, n, literal);
+        if (number > kind + 2 && number < n && s[number] == '1' &&
+            (number + 1 == n || (!pr_word_char(s[number + 1]) && s[number + 1] != '.'))) {
+            for (long i = m->end; i < kind; i++) {
+                if (!pr_horizontal(s[i])) {
+                    m->preserved_gap = kind - m->end;
+                    break;
+                }
+            }
+            m->end = kind + 2;
+            m->edition = 1;
+            return 1;
+        }
+    }
+    return pr_known_kind(s + kind, n - kind);
+}
+
+static int pr_suffix(const char *path, const char *suffix) {
+    long n = (long)strlen(path), sn = (long)strlen(suffix);
+    return n >= sn && !memcmp(path + n - sn, suffix, sn);
+}
+
+static void pr_take(PrRewrite *r, const unsigned char *s, const PrMatch *m, int kind) {
+    r->counts->count[kind]++;
+    r->counts->editions += m->edition;
+    if (!(r->mask & (1U << kind))) return;
+    long prefix = m->start - r->kept;
+    if (r->out) {
+        memmove(r->out + r->written, s + r->kept, (size_t)prefix);
+        r->out[r->written + prefix] = 'c';
+        r->out[r->written + prefix + 1] = 'x';
+        if (m->preserved_gap)
+            memmove(r->out + r->written + prefix + 2, s + m->start + 5, (size_t)m->preserved_gap);
+    }
+    r->written += prefix + 2 + m->preserved_gap;
+    r->kept = m->end;
+}
+
+static void pr_scan_source(const unsigned char *s, long n, PrRewrite *r) {
+    long at = 0;
+    int state = PR_CODE, bol = 1, quoted_bol = 0, adjacent_quote = 0;
+    unsigned char quote = 0;
+    while (at < n) {
+        unsigned char c = s[at];
+        if (c == '#') {
+            int directive = state == PR_CODE && bol;
+            int literal = state == PR_QUOTED && quote == '"' && quoted_bol;
+            int comment = state == PR_LINE_COMMENT || state == PR_BLOCK_COMMENT;
+            PrMatch match;
+            if ((directive || literal || comment) && pr_match(s, at, n, literal, &match) &&
+                (!comment || match.edition)) {
+                pr_take(r, s, &match, directive ? PR_DIRECTIVE : literal ? PR_LITERAL : PR_DOC);
+                at = match.end;
+                bol = quoted_bol = 0;
+                continue;
+            }
+        }
+        if (c == '\\' && at + 1 < n && s[at + 1] == '\n') {
+            at += 2;
+            continue;
+        }
+        if (c == '\\' && n - at >= 3 && s[at + 1] == '\r' && s[at + 2] == '\n') {
+            at += 3;
+            continue;
+        }
+        if (c == '\n') {
+            bol = 1;
+            if (state == PR_LINE_COMMENT || state == PR_QUOTED) state = PR_CODE;
+        } else if (state == PR_BLOCK_COMMENT) {
+            if (c == '*' && at + 1 < n && s[at + 1] == '/') {
+                state = PR_CODE;
+                at++;
+            }
+        } else if (state == PR_QUOTED) {
+            if (c == '\\' && at + 1 < n) {
+                unsigned char escaped = s[++at];
+                if (escaped == 'n') quoted_bol = 1;
+                else if (escaped != 't' && escaped != 'v' && escaped != 'f' && escaped != 'r') quoted_bol = 0;
+            }
+            else if (c == quote) {
+                state = PR_CODE;
+                adjacent_quote = quote == '"';
+            }
+            else if (!pr_horizontal(c)) quoted_bol = 0;
+        } else if (state == PR_CODE) {
+            if (c == '/' && at + 1 < n && (s[at + 1] == '/' || s[at + 1] == '*')) {
+                state = s[at + 1] == '/' ? PR_LINE_COMMENT : PR_BLOCK_COMMENT;
+                at++;
+            } else if (!pr_horizontal(c)) {
+                bol = 0;
+                if (c == '\'' || c == '"') {
+                    if (c != '"' || !adjacent_quote) quoted_bol = 1;
+                    quote = c;
+                    state = PR_QUOTED;
+                }
+                adjacent_quote = 0;
+            }
+        }
+        at++;
+    }
+}
+
+/* Markdown code spans use an equal-length pair of backtick runs. Their
+ * contents and fenced lines are examined only at the start of the code. */
+static long pr_run_end(const unsigned char *s, long at, long end) {
+    unsigned char ch = s[at++];
+    while (at < end && s[at] == ch) at++;
+    return at;
+}
+
+static void pr_inline_code(const unsigned char *s, long start, long end, PrRewrite *r) {
+    for (long i = start; i < end;) {
+        if (s[i] == '\\' && i + 1 < end) { i += 2; continue; }
+        if (s[i] != '`') { i++; continue; }
+        long code = pr_run_end(s, i, end), ticks = code - i, close = code;
+        while (close < end) {
+            if (s[close] != '`') { close++; continue; }
+            long next = pr_run_end(s, close, end);
+            if (next - close == ticks) break;
+            close = next;
+        }
+        if (close == end) { i = code; continue; }
+        long first = code;
+        while (first < close && pr_horizontal(s[first])) first++;
+        PrMatch match;
+        if (first < close && s[first] == '#' && pr_match(s, first, close, 0, &match))
+            pr_take(r, s, &match, PR_DOC);
+        i = close + ticks;
+    }
+}
+
+static void pr_scan_markdown(const unsigned char *s, long n, PrRewrite *r) {
+    unsigned char fence = 0;
+    long fence_len = 0;
+    for (long line = 0; line < n;) {
+        long end = line;
+        while (end < n && s[end] != '\n') end++;
+        long first = line;
+        while (first < end && (pr_horizontal(s[first]) || s[first] == '>')) first++;
+        long run = first;
+        if (first < end && (s[first] == '`' || s[first] == '~')) run = pr_run_end(s, first, end);
+        int marker = run - first >= 3;
+        long rest = run;
+        while (rest < end && pr_horizontal(s[rest])) rest++;
+        if (marker && !fence) {
+            fence = s[first];
+            fence_len = run - first;
+        } else if (marker && s[first] == fence && run - first >= fence_len && rest == end) {
+            fence = 0;
+        } else if (fence) {
+            PrMatch match;
+            if (first < end && s[first] == '#' && pr_match(s, first, end, 0, &match))
+                pr_take(r, s, &match, PR_DOC);
+        } else {
+            pr_inline_code(s, line, end, r);
+        }
+        line = end + 1;
+    }
+}
+
+static long pr_edit_bytes(const unsigned char *s, long n, unsigned char *out,
+                          int markdown, unsigned mask, PrCounts *counts) {
+    PrRewrite r = {out, 0, 0, mask, counts};
+    if (markdown) pr_scan_markdown(s, n, &r);
+    else pr_scan_source(s, n, &r);
+    if (out) memmove(out + r.written, s + r.kept, (size_t)(n - r.kept));
+    return r.written + n - r.kept;
+}
+
+static long pr_selected(const PrCounts *counts, unsigned mask) {
+    long n = 0;
+    for (int k = 0; k < PR_KINDS; k++) if (mask & (1U << k)) n += counts->count[k];
+    return n;
+}
+
+static void pr_accumulate(PrCounts *to, const PrCounts *from) {
+    to->files += from->files;
+    to->editions += from->editions;
+    for (int k = 0; k < PR_KINDS; k++) to->count[k] += from->count[k];
+}
+
+static int pr_path(const char *s) {
+    if (!*s || *s == '/') return 0;
+    while (*s) {
+        const char *end = s;
+        while (*end && *end != '/') {
+            if (*end == '\r' || *end == '\n' || *end == '\t' || *end == '\\') return 0;
+            end++;
+        }
+        long n = end - s;
+        if (!n || (n == 1 && s[0] == '.') || (n == 2 && !memcmp(s, "..", 2))) return 0;
+        if (!*end) return 1;
+        s = end + 1;
+    }
+    return 0;
+}
+
+static int pr_archive(const char *path) {
+    for (const char *p = path; p;) {
+        if (!strncmp(p, "archive/", 8)) return 1;
+        p = strchr(p, '/');
+        if (p) p++;
+    }
+    return 0;
+}
+
+static int pr_in_directory(const char *path, const char *dir) {
+    long n = (long)strlen(dir);
+    return !strncmp(path, dir, (size_t)n) && path[n] == '/';
+}
+
+static int pr_in_scope(const char *path, const PrScope *scope) {
+    for (int i = 0; i < scope->excludes; i++)
+        if (pr_in_directory(path, scope->exclude[i])) return 0;
+    if (!scope->includes) return 1;
+    for (int i = 0; i < scope->includes; i++)
+        if (pr_in_directory(path, scope->include[i])) return 1;
+    return 0;
+}
+
+static int pr_dir_add(PrDir *dirs, long *used, const char *rel, PrCounts *counts) {
+    const char *slash = strrchr(rel, '/');
+    const char *name = slash ? rel : ".";
+    long n = slash ? slash - rel : 1;
+    for (long i = 0; i < *used; i++) {
+        if ((long)strlen(dirs[i].name) == n && !memcmp(dirs[i].name, name, (size_t)n)) {
+            pr_accumulate(&dirs[i].counts, counts);
+            return 0;
+        }
+    }
+    char *copy = mm_alloc(n + 1);
+    if (!copy) return 1;
+    memmove(copy, name, (size_t)n);
+    copy[n] = 0;
+    dirs[*used].name = copy;
+    dirs[*used].counts = *counts;
+    (*used)++;
+    return 0;
+}
+
+static int pr_dir_order(const void *a, const void *b) {
+    return strcmp(((const PrDir *)a)->name, ((const PrDir *)b)->name);
+}
+
+static void pr_report_dirs(PrDir *dirs, long n) {
+    qsort(dirs, (size_t)n, sizeof *dirs, pr_dir_order);
+    for (long i = 0; i < n; i++) {
+        PrDir *d = &dirs[i];
+        if (d->counts.files)
+            printf("PRAGMA_RESPELL_DIR\t%s\tdirectives=%ld\tliterals=%ld\tdocs=%ld\tfiles=%ld\teditions=%ld\n",
+                   d->name, d->counts.count[0], d->counts.count[1], d->counts.count[2],
+                   d->counts.files, d->counts.editions);
+    }
+    for (long i = 0; i < n;) {
+        PrCounts scope = {0};
+        const char *name = dirs[i].name;
+        long len = (long)strcspn(name, "/");
+        do {
+            pr_accumulate(&scope, &dirs[i].counts);
+            i++;
+        } while (i < n && !strncmp(dirs[i].name, name, (size_t)len) &&
+                 (!dirs[i].name[len] || dirs[i].name[len] == '/'));
+        printf("PRAGMA_RESPELL_SCOPE\t%.*s\tdirectives=%ld\tliterals=%ld\tdocs=%ld\tfiles=%ld\teditions=%ld\n",
+               (int)len, name, scope.count[0], scope.count[1], scope.count[2], scope.files, scope.editions);
+    }
+}
+
+static int pr_action_run(char **argv, const char *dir, int want, const char *reason) {
+    px_opts opts;
+    px_result result = {0};
+    px_opts_init(&opts);
+    opts.argv = argv;
+    opts.cwd = dir;
+    opts.deadline_ms = 20000;
+    opts.kill_tree = 1;
+    int rc = px_run(&opts, &result);
+    int failed = rc || result.code != want || result.timed_out || result.truncated;
+    if (failed) {
+        fprintf(stderr, "PRAGMA_RESPELL_REFUSE\t%s\trc=%d\t%.500s\n",
+                reason, result.code, result.err ? result.err : "");
+    }
+    px_result_free(&result);
+    return failed;
+}
+
+static int pr_prove_compiler(const char *compiler) {
+    char dir[4096], consumer[PR_PATH], module[PR_PATH], entry[PR_PATH];
+    if (sy_realpath(compiler, entry, sizeof entry) < 0)
+        return pr_error("compiler-path", compiler);
+    if (sy_mkdtemp(sy_tmpdir(), "pragma-respell-compiler-", dir, sizeof dir))
+        return pr_error("compiler-fixture", compiler);
+    char *argv[] = {"sh", entry, consumer, "--", 0}; /* lint:allow R1-product explicitly verifies importer before rewriting sources */
+    const char body[] = "#pragma " "cx use leaf\nint main(void) { return proof_leaf(); }\n";
+    const char leaf[] = "#pragma " "cx module leaf\nint proof_leaf(void) { return 73; }\n";
+    int rc = cx_fmt(consumer, sizeof consumer, "%s/consumer.cx", dir) ||
+             cx_fmt(module, sizeof module, "%s/leaf.cx", dir) ||
+             sy_write_file(consumer, body, sizeof body - 1, 0600) ||
+             sy_write_file(module, leaf, sizeof leaf - 1, 0600) ||
+             pr_action_run(argv, dir, 73, "compiler-does-not-import-cx");
+    if (sy_remove_all(dir)) return pr_error("compiler-fixture-cleanup", dir);
+    return rc ? 2 : 0;
+}
+
+static int pr_load_file(const char *path, const sy_stat_t *st, unsigned char **bytes, int64_t *n) {
+    if (st->size > PR_LIMIT) {
+        unsigned char probe[4096];
+        int fd = sy_open_read(path);
+        if (fd < 0) return -1;
+        long got = sy_read(fd, probe, sizeof probe);
+        sy_close(fd);
+        return got > 0 && memchr(probe, 0, (size_t)got) ? 1 : -1;
+    }
+    if (sy_read_file(path, bytes, n, PR_LIMIT) || !*bytes) return -1;
+    return memchr(*bytes, 0, (size_t)*n) ? 1 : 0;
+}
+
+static int pr_write_one(const char *root, const PrEdit *edit, int reverse) {
+    char path[PR_PATH], canonical[PR_PATH];
+    sy_stat_t st;
+    unsigned char *now = 0;
+    int64_t n = 0;
+    const unsigned char *want = reverse ? edit->after : edit->before;
+    const unsigned char *next = reverse ? edit->before : edit->after;
+    long wanted = reverse ? edit->after_len : edit->before_len;
+    long length = reverse ? edit->before_len : edit->after_len;
+    if (cx_fmt(path, sizeof path, "%s/%s", root, edit->rel) ||
+        sy_lstat(path, &st) || st.kind != 'f' || (st.mode & 0777) != edit->mode ||
+        sy_realpath(path, canonical, sizeof canonical) < 0 || strcmp(path, canonical))
+        return pr_error("write-target-changed", edit->rel);
+    int bad = sy_read_file(path, &now, &n, PR_LIMIT) || !now ||
+              n != wanted || memcmp(now, want, (size_t)wanted);
+    mm_free(now);
+    if (bad) return pr_error("write-input-changed", edit->rel);
+    if (sy_write_atomic(path, next, length, edit->mode)) return pr_error("write-failed", edit->rel);
+    return 0;
+}
+
+static int pr_publish(const char *root, const PrEdit *edits, long n) {
+    long at = 0;
+    while (at < n && !pr_write_one(root, &edits[at], 0)) at++;
+    if (at == n) return 0;
+    while (at > 0) {
+        at--;
+        if (pr_write_one(root, &edits[at], 1)) pr_error("rollback-residue", edits[at].rel);
+    }
+    return 2;
+}
+
+static int pr_walk(const char *root, char *inventory, long len, unsigned mask, int action, int details,
+                   const PrScope *scope) {
+    long paths = 0;
+    for (long i = 0; i < len; i++) if (!inventory[i]) paths++;
+    if ((len && inventory[len - 1]) || paths > 65000)
+        return pr_error("inventory-framing", root);
+    PrDir *dirs = mm_zalloc((paths + 1) * sizeof *dirs);
+    PrEdit *edits = mm_zalloc((paths + 1) * sizeof *edits);
+    PrCounts total = {0};
+    long dir_count = 0, edit_count = 0, skipped_archive = 0, skipped_binary = 0, skipped_scope = 0, skipped_history = 0, scanned = 0;
+    int rc = (!dirs || !edits) ? pr_error("allocation", root) : 0;
+    for (long i = 0; !rc && i < len;) {
+        char *rel = inventory + i, path[PR_PATH], real[PR_PATH];
+        i += (long)strlen(rel) + 1;
+        if (!pr_path(rel)) { rc = pr_error("inventory-path", rel); break; }
+        if (pr_archive(rel)) { skipped_archive++; continue; }
+        if (!pr_in_scope(rel, scope)) { skipped_scope++; continue; }
+        if (pr_suffix(rel, ".patch") || pr_suffix(rel, ".diff")) { skipped_history++; continue; }
+        sy_stat_t st;
+        if (cx_fmt(path, sizeof path, "%s/%s", root, rel) || sy_lstat(path, &st)) {
+            rc = pr_error("inventory-stat", rel);
+            break;
+        }
+        if (st.kind != 'f') continue;
+        if (sy_realpath(path, real, sizeof real) < 0 || strcmp(path, real)) {
+            rc = pr_error("inventory-noncanonical-target", rel);
+            break;
+        }
+        unsigned char *bytes = 0;
+        int64_t n = 0;
+        int load = pr_load_file(path, &st, &bytes, &n);
+        if (load) {
+            mm_free(bytes);
+            if (load < 0) rc = pr_error("input-read", rel);
+            else skipped_binary++;
+            continue;
+        }
+        scanned++;
+        PrCounts counts = {0}, residual = {0};
+        int markdown = pr_suffix(rel, ".md");
+        long outn = pr_edit_bytes(bytes, n, 0, markdown, mask, &counts);
+        int edited = outn != n;
+        counts.files = pr_selected(&counts, (1U << PR_KINDS) - 1) > 0;
+        if (pr_dir_add(dirs, &dir_count, rel, &counts))
+            rc = pr_error("directory-count", rel);
+        pr_accumulate(&total, &counts);
+        if (details && counts.editions)
+            printf("PRAGMA_RESPELL_EDITION\t%s\tforms=%ld\n", rel, counts.editions);
+        if (!rc && edited && action != PR_CHECK) {
+            unsigned char *after = mm_alloc(outn + 1);
+            if (!after) rc = pr_error("rewrite-allocation", rel);
+            else {
+                PrCounts rewrites = {0};
+                long wrote = pr_edit_bytes(bytes, n, after, markdown, mask, &rewrites);
+                long repeated = pr_edit_bytes(after, wrote, 0, markdown, mask, &residual);
+                if (wrote != outn || repeated != wrote)
+                    rc = pr_error("rewrite-is-not-idempotent", rel);
+                if (!rc && details) {
+                    char before_sha[65], after_sha[65];
+                    if (sy_sha256_hex(bytes, n, before_sha) || sy_sha256_hex(after, wrote, after_sha))
+                        rc = pr_error("rewrite-digest", rel);
+                    else
+                        printf("PRAGMA_RESPELL_FILE\t%s\tbefore_sha=%s\tafter_sha=%s\n", rel, before_sha, after_sha);
+                }
+                if (!rc && action == PR_WRITE) {
+                    PrEdit edit = {rel, bytes, after, n, wrote, st.mode & 0777};
+                    edits[edit_count++] = edit;
+                    continue;
+                }
+                mm_free(after);
+            }
+        }
+        mm_free(bytes);
+    }
+    if (!rc && action == PR_WRITE) rc = pr_publish(root, edits, edit_count);
+    if (!rc) {
+        pr_report_dirs(dirs, dir_count);
+        long selected = pr_selected(&total, mask);
+        printf("PRAGMA_RESPELL\taction=%s\tdirectives=%ld\tliterals=%ld\tdocs=%ld\tselected=%ld\tfiles=%ld\tscanned=%ld\tarchive=%ld\tbinary=%ld\texcluded=%ld\teditions=%ld\thistorical=%ld\n",
+               action == PR_WRITE ? "write" : action == PR_CHECK ? "check" : "dry-run",
+               total.count[0], total.count[1], total.count[2], selected, total.files,
+               scanned, skipped_archive, skipped_binary, skipped_scope, total.editions, skipped_history);
+        if (action == PR_CHECK && selected) rc = 1;
+    }
+    for (long i = 0; i < dir_count; i++) mm_free(dirs[i].name);
+    for (long i = 0; i < edit_count; i++) {
+        mm_free(edits[i].before);
+        mm_free(edits[i].after);
+    }
+    mm_free(edits);
+    mm_free(dirs);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    const char *root_arg = ".", *list = 0, *compiler = "./unisacc.com";
+    unsigned mask = 1U << PR_DIRECTIVE;
+    PrScope scope = {0};
+    int action = PR_DRY_RUN, action_set = 0, details = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "--root") && i + 1 < argc) root_arg = argv[++i];
+        else if (!strcmp(arg, "--inventory") && i + 1 < argc) list = argv[++i];
+        else if (!strcmp(arg, "--compiler") && i + 1 < argc) compiler = argv[++i];
+        else if (!strcmp(arg, "--include") && i + 1 < argc && scope.includes < 64 && pr_path(argv[i + 1]))
+            scope.include[scope.includes++] = argv[++i];
+        else if (!strcmp(arg, "--exclude") && i + 1 < argc && scope.excludes < 64 && pr_path(argv[i + 1]))
+            scope.exclude[scope.excludes++] = argv[++i];
+        else if (!strcmp(arg, "--details")) details = 1;
+        else if (!strcmp(arg, "--mode") && i + 1 < argc) {
+            const char *mode = argv[++i];
+            if (!strcmp(mode, "directives")) mask = 1U << PR_DIRECTIVE;
+            else if (!strcmp(mode, "literals")) mask = 1U << PR_LITERAL;
+            else if (!strcmp(mode, "docs")) mask = 1U << PR_DOC;
+            else if (!strcmp(mode, "all")) mask = (1U << PR_KINDS) - 1;
+            else return pr_error("mode", mode);
+        } else if (!action_set && (!strcmp(arg, "--check") || !strcmp(arg, "--dry-run") || !strcmp(arg, "--write"))) {
+            action_set = 1;
+            if (!strcmp(arg, "--check")) action = PR_CHECK;
+            if (!strcmp(arg, "--write")) action = PR_WRITE;
+        } else {
+            return pr_error("usage: --dry-run|--check|--write [--mode directives|literals|docs|all] [--include DIR] [--exclude DIR] [--root DIR] [--inventory NUL_PATHS] [--compiler APE] [--details]", arg);
+        }
+    }
+    char root[PR_PATH];
+    if (sy_realpath(root_arg, root, sizeof root) < 0) return pr_error("root", root_arg);
+    if (action == PR_WRITE && pr_prove_compiler(compiler)) return 2;
+    if (list) {
+        unsigned char *data = 0;
+        int64_t n = 0;
+        if (sy_read_file(list, &data, &n, PR_LIMIT) || !data) return pr_error("inventory-read", list);
+        int rc = pr_walk(root, (char *)data, n, mask, action, details, &scope);
+        mm_free(data);
+        return rc;
+    }
+    char *git[] = {"git", "ls-files", "-z", "--cached", "--", 0};
+    px_opts opts;
+    px_result result = {0};
+    px_opts_init(&opts);
+    opts.argv = git;
+    opts.cwd = root;
+    opts.deadline_ms = 15000;
+    opts.kill_tree = 1;
+    int failed = px_run(&opts, &result) || result.code || result.truncated;
+    int rc = failed ? pr_error("git-inventory", root) : pr_walk(root, result.out, result.outn, mask, action, details, &scope);
+    px_result_free(&result);
+    return rc;
+}

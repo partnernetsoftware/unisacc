@@ -1,0 +1,248 @@
+/* Exercise each migration mode, verify planned bytes, and check the compiler guard. */
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.posix
+#pragma unisa use sys.sha
+#pragma unisa use sysx.run
+#pragma unisa use mem.heap
+
+static const char old_word[] = "unisa";
+static const char new_word[] = "cx";
+static const char sample_path[] = "tools/sample.cx";
+static const char doc_path[] = "docs/readme.md";
+static const char header_path[] = "include/cx-flat.h";
+static const char bytes_path[] = "include/bytes.cx";
+static const char history_path[] = "docs/old.patch";
+static const char old_bytes[] = "#pragma unisa use leaf\r\n#pragma cx use other\r\n/* \xff */\r\n";
+static const char new_bytes[] = "#pragma cx use leaf\r\n#pragma cx use other\r\n/* \xff */\r\n";
+static const char inventory_bytes[] =
+    "apps/csih/sample.cx\0archive/old.cx\0bin.dat\0data.tsv\0"
+    "docs/old.patch\0docs/readme.md\0include/bytes.cx\0include/cx-flat.h\0"
+    "tools/link.cx\0tools/sample.cx\0ujs/sample.cx\0";
+
+static int pr_test_put(const char *root, const char *name, const char *bytes, long n) {
+    char path[8192];
+    return cx_fmt(path, sizeof path, "%s/%s", root, name) ||
+           sy_write_file(path, bytes, n, 0600);
+}
+
+static int pr_test_sample(char *out, long cap, int directive, int literal) {
+    return cx_fmt(out, cap,
+                  " # pragma\t%s module demo\n"
+                  "const char *s = \"#pragma %s use leaf\\n\";\n"
+                  "const char *t = \"#pragma \\\\\\n  %s use second\";\n"
+                  "const char *u = \"#pragma \" \"%s use third\";\n"
+                  "const char *v = \"preamble\\n\\t#pragma %s safe\";\n"
+                  "const char *adjacent = \"preamble \" \"#pragma unisa use ignored\";\n"
+                  "const char *msg = \"unisacc UNISACC_CACHE UNISA_CACHE unisa has #pragma unisa use as prose\";\n"
+                  "/* #pragma unisa dock as prose */\n"
+                  " #pragma unisa_extra use ignored\n"
+                  " #pragma unisa use.other\n",
+                  directive ? new_word : old_word, literal ? new_word : old_word,
+                  literal ? new_word : old_word, literal ? new_word : old_word,
+                  literal ? new_word : old_word);
+}
+
+static int pr_test_doc(char *out, long cap, int changed) {
+    const char *word = changed ? new_word : old_word;
+    return cx_fmt(out, cap,
+                  "Prose: #pragma unisa use leaf.\n"
+                  "Example: `#pragma %s use leaf`. Keep `text #pragma unisa use example`.\n"
+                  "~~~cx\n #pragma %s dock\n~~~\n"
+                  "Edition: `#pragma %s 1`.\n"
+                  "Keep `#pragma unisa` and `#pragma unisa cx 1.2`.\n",
+                  word, word, changed ? "cx" : "unisa cx");
+}
+
+static int pr_test_header(char *out, long cap, int changed) {
+    return cx_fmt(out, cap, "/* Edition 1: `#pragma %s 1` is implied. */\n",
+                  changed ? "cx" : "unisa cx");
+}
+
+static int pr_test_sources(const char *root, char sample[512], int changed) {
+    char directive[96], doc[256], data[128], header[128];
+    const char *word = changed ? new_word : old_word;
+    if (pr_test_sample(sample, 512, changed, changed) ||
+        pr_test_doc(doc, sizeof doc, changed) ||
+        pr_test_header(header, sizeof header, changed) ||
+        cx_fmt(directive, sizeof directive, "#pragma %s module demo\n", word) ||
+        cx_fmt(data, sizeof data, "code\t\"#pragma %s use leaf\"\n", word)) return 1;
+    return pr_test_put(root, sample_path, sample, (long)strlen(sample)) ||
+           pr_test_put(root, "apps/csih/sample.cx", directive, (long)strlen(directive)) ||
+           pr_test_put(root, "ujs/sample.cx", directive, (long)strlen(directive)) ||
+           pr_test_put(root, "data.tsv", data, (long)strlen(data)) ||
+           pr_test_put(root, bytes_path, changed ? new_bytes : old_bytes,
+                       (long)(changed ? sizeof new_bytes : sizeof old_bytes) - 1) ||
+           pr_test_put(root, doc_path, doc, (long)strlen(doc)) ||
+           pr_test_put(root, header_path, header, (long)strlen(header));
+}
+
+static int pr_test_fixture(const char *root, char sample[512], char inventory[8192]) {
+    const char *dirs[] = {"archive", "apps/csih", "docs", "include", "tools", "ujs"};
+    char dir[8192], excluded[128], link[8192];
+    const char binary[] = "\0#pragma " "unisa use untouched\n";
+    const char historical[] = " #pragma unisa use historical\n";
+    for (int i = 0; i < 6; i++) {
+        if (cx_fmt(dir, sizeof dir, "%s/%s", root, dirs[i]) || sy_mkdir_all(dir, 0700)) return 1;
+    }
+    if (cx_fmt(inventory, 8192, "%s/inventory.z", root) ||
+        cx_fmt(excluded, sizeof excluded, "#pragma %s use historical\n", old_word) ||
+        cx_fmt(link, sizeof link, "%s/tools/link.cx", root)) return 1;
+    return pr_test_sources(root, sample, 0) ||
+           sy_symlink("sample.cx", link) ||
+           pr_test_put(root, history_path, historical, sizeof historical - 1) ||
+           pr_test_put(root, "bin.dat", binary, sizeof binary - 1) ||
+           pr_test_put(root, "archive/old.cx", excluded, (long)strlen(excluded)) ||
+           sy_write_file(inventory, inventory_bytes, sizeof inventory_bytes - 1, 0600);
+}
+
+static int pr_test_run(char *tool, char *root, char *inventory, const char *action,
+                       const char *mode, int scope, px_result *result) {
+    char *argv[24];
+    int i = 0;
+    if (!tool) {
+        argv[i++] = "sh";
+        argv[i++] = "./unisacc.com"; /* lint:allow R1-product standalone invocation uses the installed compiler */
+        argv[i++] = "tools/pragma-respell.cx";
+        argv[i++] = "--";
+    } else {
+        argv[i++] = tool;
+    }
+    argv[i++] = (char *)action;
+    argv[i++] = "--root"; argv[i++] = root;
+    argv[i++] = "--inventory"; argv[i++] = inventory;
+    if (mode) { argv[i++] = "--mode"; argv[i++] = (char *)mode; }
+    argv[i++] = "--details";
+    argv[i++] = "--compiler"; argv[i++] = "/dev/null";
+    if (scope) {
+        argv[i++] = "--include"; argv[i++] = "tools";
+        argv[i++] = "--include"; argv[i++] = "apps/csih";
+        argv[i++] = "--exclude"; argv[i++] = "apps/csih";
+    }
+    argv[i] = 0;
+    px_opts opts;
+    px_opts_init(&opts);
+    opts.argv = argv;
+    opts.deadline_ms = 25000;
+    opts.kill_tree = 1;
+    if (px_run(&opts, result) || result->truncated || result->timed_out) return -1;
+    return result->code;
+}
+
+static int pr_test_digest(const char *out, const char *name, const char *old, const char *next) {
+    char a[65], b[65], line[512];
+    if (!out || sy_sha256_hex((const unsigned char *)old, (long)strlen(old), a) ||
+        sy_sha256_hex((const unsigned char *)next, (long)strlen(next), b) ||
+        cx_fmt(line, sizeof line, "PRAGMA_RESPELL_FILE\t%s\tbefore_sha=%s\tafter_sha=%s", name, a, b)) return 0;
+    size_t expected = strlen(line);
+    int matching = 0;
+    for (const char *row = out, *end; (end = strchr(row, '\n')); row = end + 1) {
+        if ((size_t)(end - row) == expected && !memcmp(row, line, expected)) matching++;
+    }
+    return matching == 1;
+}
+
+static int pr_test_unchanged(const char *root, const char *original) {
+    char path[8192];
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/%s", root, sample_path) ||
+        sy_read_file(path, &bytes, &n, 4096) || !bytes) return 0;
+    int match = n == (long)strlen(original) && !memcmp(bytes, original, (size_t)n);
+    mm_free(bytes);
+    return match;
+}
+
+static int pr_test_assert(int ok, const char *name) {
+    printf("%s\tpragma-respell.%s\n", ok ? "PASS" : "FAIL", name);
+    return !ok;
+}
+
+int main(int argc, char **argv) {
+    char *tool = 0;
+    if (argc == 3 && !strcmp(argv[1], "--tool") && argv[2][0] == '/') tool = argv[2];
+    else if (argc != 1) return 2;
+    char root[4096], inventory[8192], original[512], next[512];
+    char old_doc[256], new_doc[256], old_header[128], new_header[128];
+    if (pr_test_doc(old_doc, sizeof old_doc, 0) || pr_test_doc(new_doc, sizeof new_doc, 1) ||
+        pr_test_header(old_header, sizeof old_header, 0) || pr_test_header(new_header, sizeof new_header, 1))
+        return 2;
+    if (sy_mkdtemp(sy_tmpdir(), "check-pragma-respell-", root, sizeof root)) return 2;
+    if (pr_test_fixture(root, original, inventory)) {
+        sy_remove_all(root);
+        return 2;
+    }
+    px_result result = {0};
+    int failed = 0;
+    int rc = pr_test_run(tool, root, inventory, "--dry-run", "all", 0, &result);
+    if (pr_test_sample(next, sizeof next, 1, 1)) rc = -1;
+    failed += pr_test_assert(!rc && pr_test_digest(result.out, sample_path, original, next) &&
+                             pr_test_digest(result.out, doc_path, old_doc, new_doc) &&
+                             strstr(result.out, "\tdirectives=4\tliterals=5\tdocs=4\tselected=13\t") &&
+                             strstr(result.out, "PRAGMA_RESPELL_DIR\tapps/csih\t") &&
+                             strstr(result.out, "PRAGMA_RESPELL_DIR\tujs\t") &&
+                             strstr(result.out, "\tarchive=1\tbinary=1\texcluded=0\t") &&
+                             !strstr(result.out, "archive/old.cx\t") && pr_test_unchanged(root, original),
+                             "all-plan-byte-exact-and-read-only");
+    failed += pr_test_assert(!rc && result.out && strstr(result.out, "\thistorical=1\n") &&
+                             !strstr(result.out, "PRAGMA_RESPELL_FILE\tdocs/old.patch\t") &&
+                             !strstr(result.out, "PRAGMA_RESPELL_FILE\ttools/link.cx\t"),
+                             "historical-patches-and-symlinks-are-skipped");
+    failed += pr_test_assert(!rc && pr_test_digest(result.out, bytes_path, old_bytes, new_bytes),
+                             "crlf-and-non-utf8-are-preserved");
+    failed += pr_test_assert(!rc && pr_test_digest(result.out, header_path, old_header, new_header) &&
+                             pr_test_digest(result.out, doc_path, old_doc, new_doc) &&
+                             strstr(result.out, "PRAGMA_RESPELL_EDITION\tinclude/cx-flat.h\tforms=1\n") &&
+                             strstr(result.out, "PRAGMA_RESPELL_EDITION\tdocs/readme.md\tforms=1\n"),
+                             "edition-spelling-collapses-duplicate-word");
+    px_result_free(&result);
+    const char *modes[] = {"directives", "literals", "docs"};
+    const char *labels[] = {"directives-keep-spaces-and-skip-other-modes",
+                            "literals-rewrite-only-pragma-line-content",
+                            "markdown-rewrites-only-code-spans-and-fences"};
+    for (int i = 0; i < 3; i++) {
+        rc = pr_test_run(tool, root, inventory, "--dry-run", modes[i], 0, &result);
+        int exact = i == 2 ? pr_test_digest(result.out, doc_path, old_doc, new_doc) &&
+                             pr_test_digest(result.out, header_path, old_header, new_header) &&
+                             !strstr(result.out, "PRAGMA_RESPELL_FILE\ttools/sample.cx\t") :
+                             !pr_test_sample(next, sizeof next, i == 0, i == 1) &&
+                             pr_test_digest(result.out, sample_path, original, next) &&
+                             !strstr(result.out, "PRAGMA_RESPELL_FILE\tdocs/readme.md\t");
+        failed += pr_test_assert(!rc && exact, labels[i]);
+        px_result_free(&result);
+    }
+    rc = pr_test_run(tool, root, inventory, "--dry-run", 0, 0, &result);
+    failed += pr_test_assert(!rc && result.out && strstr(result.out, "\tselected=4\t") &&
+                             !pr_test_sample(next, sizeof next, 1, 0) &&
+                             pr_test_digest(result.out, sample_path, original, next),
+                             "default-dry-run-skips-comments-and-strings");
+    px_result_free(&result);
+    rc = pr_test_run(tool, root, inventory, "--dry-run", "all", 1, &result);
+    failed += pr_test_assert(!rc && result.out && strstr(result.out, "\tselected=5\t") &&
+                             strstr(result.out, "PRAGMA_RESPELL_DIR\ttools\t") &&
+                             !strstr(result.out, "PRAGMA_RESPELL_DIR\tapps/csih\t") &&
+                             !strstr(result.out, "PRAGMA_RESPELL_DIR\tujs\t"), "directory-include-and-exclude");
+    px_result_free(&result);
+    rc = pr_test_run(tool, root, inventory, "--write", "all", 0, &result);
+    failed += pr_test_assert(rc == 2 && result.err &&
+                             strstr(result.err, "compiler-does-not-import-cx") &&
+                             pr_test_unchanged(root, original), "unqualified-compiler-refused-before-write");
+    px_result_free(&result);
+    rc = pr_test_run(tool, root, inventory, "--check", "all", 0, &result);
+    int check_ok = rc == 1 && result.out && strstr(result.out, "\tselected=13\t");
+    px_result_free(&result);
+    if (pr_test_sources(root, next, 1)) check_ok = 0;
+    rc = pr_test_run(tool, root, inventory, "--check", "all", 0, &result);
+    failed += pr_test_assert(check_ok && !rc && result.out &&
+                             strstr(result.out, "\tselected=0\t") && pr_test_unchanged(root, next),
+                             "check-exits-red-before-and-green-after");
+    px_result_free(&result);
+    rc = pr_test_run(tool, root, inventory, "--dry-run", "all", 0, &result);
+    failed += pr_test_assert(!rc && result.out && strstr(result.out, "\tselected=0\t") &&
+                             !strstr(result.out, "PRAGMA_RESPELL_FILE\t") && pr_test_unchanged(root, next),
+                             "second-dry-run-has-no-edits");
+    px_result_free(&result);
+    if (sy_remove_all(root)) return 2;
+    printf("CHECK_PRAGMA_RESPELL\tpassed=%d\tfailed=%d\n", 12 - failed, failed);
+    return failed ? 1 : 0;
+}
