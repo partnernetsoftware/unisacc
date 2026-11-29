@@ -1,12 +1,9 @@
 #pragma unisa module stages
-#pragma unisa use runtime.routespan
+#pragma cx use routespan_m1
 #pragma unisa use compiler.rtsharedname
 #pragma unisa use runtime.unitcache
-/* One package route, in package order. rs_reset/rs_take/rs_ok select
-   the span, rt_open and sh_apply load each stage, core_run executes it,
-   and rt_swap hands the bytes to the next stage. Resources go out only
-   through core_host_fetch. Stop names are what the driver still lacks
-   after the span: tape bytes, an image, or the memory enter. */
+/* The cursor selects a span in package order. Each stage loads, runs and
+   passes its bytes to the next. Only core_host_fetch exposes resources. */
 static void st_put(char *out, int cap, const char *s) {
     int i;
     if (!out || cap <= 0) return;
@@ -17,15 +14,15 @@ static void st_put(char *out, int cap, const char *s) {
 static void st_nop(void *p) { (void)p; }
 
 int st_touch(void) {
-    RsCursor cur;
+    RoutespanCursor cur;
     long long steps;
     char why[8];
     int rt_strip(int);
     int sh_apply(int, int, int, int, const char *, void *, unsigned char *, int, unsigned char *, void (*)(const char *), void (*)(void *), void (*)(void), void (*)(int), void (*)(unsigned char *, int), void (*)(void *), void (*)(void), void (*)(void *), void (*)(void *));
     int ex_budget(int, const char *, long long, int (*)(const char *, long long *), long long *, char *, long);
-    rs_reset(&cur, 0, 0);
-    if (rs_take(&cur, "pp", "e2", "pp", "e2", "e2") != 1) return 1;
-    if (!rs_ok(&cur)) return 1;
+    routespan_reset(&cur, 0, 0);
+    if (routespan_take(&cur, "pp", "e2", "pp", "e2", "e2") != 1) return 1;
+    if (!routespan_ok(&cur)) return 1;
     if (rt_strip(0) != 1) return 1;
     if (sh_apply(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, st_nop, 0, 0, 0, 0, 0, 0, 0)) return 1;
     if (ex_budget(1, 0, 1, 0, &steps, why, 8)) return 1;
@@ -248,11 +245,19 @@ static void st_stamp(const char *stage, int rc, long long a, long long b) {
     else fprintf(stderr, "RR_TIME\tinference\tstage=%s\trc=%d\tns=%lld\tsteps=%lld\n", stage, rc, b - a, ex_steps_last());
 }
 
+static int st_abort(unsigned char *buffer, char *why, int cap, const char *message, int rc) {
+    void ex_unload(void);
+    free(buffer);
+    ex_unload();
+    st_put(why, cap, message);
+    return rc;
+}
+
 int st_span(const char *route, const char *tgt, const char *src, int cx, unsigned unit,
             const char *first, const char *last,
             unsigned char *in, long inn, unsigned char **out, long *outn,
             char *why, int cap) {
-    RsCursor cur;
+    RoutespanCursor cur;
     unsigned char *curb;
     int curn;
     int index;
@@ -280,7 +285,7 @@ int st_span(const char *route, const char *tgt, const char *src, int cx, unsigne
     curb = in;
     curn = (int)inn;
     ex_unload();
-    rs_reset(&cur, first ? 0 : 1, last ? 0 : 1);
+    routespan_reset(&cur, first ? 0 : 1, last ? 0 : 1);
     index = 0;
     while (1) {
         const char *stage;
@@ -305,23 +310,12 @@ int st_span(const char *route, const char *tgt, const char *src, int cx, unsigne
         char openwhy[80];
         unsigned char *rel;
         int cn;
-        int nn;
         pr = pm_along(route, index, &stage);
         if (pr == 2) break;
-        if (pr) {
-            free(curb);
-            ex_unload();
-            st_put(why, cap, "model");
-            return 1;
-        }
+        if (pr) return st_abort(curb, why, cap, "model", 1);
         index = index + 1;
-        if (!rs_take(&cur, route, stage, route, first, last)) continue;
-        if (st_pub(tgt, src, cx, unit)) {
-            free(curb);
-            ex_unload();
-            st_put(why, cap, "cli");
-            return 1;
-        }
+        if (!routespan_take(&cur, route, stage, route, first, last)) continue;
+        if (st_pub(tgt, src, cx, unit)) return st_abort(curb, why, cap, "cli", 1);
         mb = 0;
         mn = 0;
         raw = 0;
@@ -384,7 +378,6 @@ int st_span(const char *route, const char *tgt, const char *src, int cx, unsigne
         st_stamp(stage, erc, t1, t2);
         if (erc) {
             free(curb);
-            if (erc == 4) return 4;
             return erc;
         }
         if (rt_strip(0)) {
@@ -404,19 +397,13 @@ int st_span(const char *route, const char *tgt, const char *src, int cx, unsigne
         }
         rel = 0;
         cn = curn;
-        nn = (int)on;
-        rt_swap(&curb, &cn, ob, nn, &rel);
+        rt_swap(&curb, &cn, ob, (int)on, &rel);
         free(rel);
         curn = cn;
-        next = rt_after(0, cur.stop);
+        next = rt_after(0, routespan_stopped(&cur));
         if (next == 2) break;
     }
-    if (!rs_ok(&cur)) {
-        free(curb);
-        ex_unload();
-        st_put(why, cap, "unknown package route or stage boundary");
-        return 3;
-    }
+    if (!routespan_ok(&cur)) return st_abort(curb, why, cap, "unknown package route or stage boundary", 3);
     *out = curb;
     *outn = curn;
     return 0;

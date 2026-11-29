@@ -1,0 +1,219 @@
+/* Linux x86_64 S2 proof. An optional guest path lets the same assertions
+ * check an independently built semantic mutant. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use sys.sha
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use runtime.routespan
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+enum { RESET, OK, TAKE, BAD_REQUEST = 16 };
+typedef struct {
+    const unsigned char *image;
+    long size;
+    unsigned long long data_at, data_len, input_at, bitmap_cap;
+    void *run, *bind, *dispatch;
+} Slice;
+
+static int child(char **argv, int seconds) {
+    char *out = 0;
+    size_t length = 0;
+    int rc = cx_runv_timeout(argv, seconds, &out, &length);
+    if (rc && out) sy_eprintf("%.*s\n", (int)(length > 4000 ? 4000 : length), out);
+    mm_free(out);
+    return rc;
+}
+
+static int prepare(Slice *s, const char *guest, const char *tmp) {
+    char source[1024], image[1024], lib[1024], why[160];
+    if (cx_fmt(source, sizeof source, "%s/guest.s", tmp) ||
+        cx_fmt(image, sizeof image, "%s/guest.tapeslice", tmp) ||
+        cx_fmt(lib, sizeof lib, "%s/engine.so", tmp)) return 1;
+    char *compile[] = {"sh", "./unisacc.com", "-O2", "-S", (char *)guest, "-o", source, 0}; /* lint:allow R1-product compile guest to tape assembly */
+    char *pack[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--", source, "-o", image, 0}; /* lint:allow R1-product pack guest assembly */
+    char *engine[] = {"cc", "-shared", "-fPIC", "-O2", "-o", lib,
+                      "tools/tape/asm/tape_x86_64.S", "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+    if (child(compile, 15) || child(pack, 15) || child(engine, 8)) return 1;
+    void *dl = sy_ffi_dlopen(lib, sy_ffi_now_global());
+    if (!dl) return 1;
+    s->run = sy_ffi_dlsym(dl, "tape_run_x86_64");
+    s->bind = sy_ffi_dlsym(dl, "hoststub_lnx_x86_64_bind");
+    s->dispatch = sy_ffi_dlsym(dl, "hoststub_lnx_x86_64");
+    if (!s->run || !s->bind || !s->dispatch) return 1;
+    size_t n = 0;
+    s->image = (unsigned char *)cx_read(image, &n);
+    s->size = (long)n;
+    if (ts_validate_container(s->image, s->size, why, sizeof why) ||
+        ts_validate_m1_host_support(s->image, s->size, why, sizeof why)) {
+        sy_eprintf("routespan-s2: slice %s\n", why);
+        return 1;
+    }
+    s->data_at = ts_rd_u(s->image + 92, 8);
+    s->data_len = ts_rd_u(s->image + 100, 8);
+    unsigned long long bss_at = ts_rd_u(s->image + 116, 8);
+    unsigned long long bss = ts_rd_u(s->image + bss_at, 8);
+    unsigned long long aligned = 0;
+    if (ts_check_linear_bounds(s->data_len, bss, 1ULL << 24, &aligned, why, sizeof why)) return 1;
+    s->input_at = aligned + bss;
+    s->bitmap_cap = (ts_rd_u(s->image + 76, 8) >> 3) + 1;
+    for (unsigned long long i = 0; i + 9 <= s->data_len; i++)
+        if (mm_same(s->image + s->data_at + i, "RSPANM1B1", 9)) return 0;
+    sy_eprintf("routespan-s2: missing ABI tag in DATA\n");
+    return 1;
+}
+
+static long execute(const Slice *s, int asm_mode, const unsigned char *req, int n,
+                    unsigned long long result[5]) {
+    unsigned long long argv_at = ((s->input_at + (unsigned long long)n + 7ULL) & ~7ULL) + 65536ULL;
+    unsigned long long block_at = argv_at + 64ULL, limit = block_at + 128ULL;
+    unsigned char *arena = mm_alloc((long)limit), *bitmap = mm_alloc((long)s->bitmap_cap);
+    long rc = -1;
+    if (arena && bitmap) {
+        mm_fill(arena, (long)limit, 0, (long)limit);
+        mm_fill(bitmap, (long)s->bitmap_cap, 0, (long)s->bitmap_cap);
+        if (mm_copy(arena, (long)limit, s->image + s->data_at, (long)s->data_len) ||
+            mm_copy(arena + s->input_at, (long)(limit - s->input_at), req, n)) goto done;
+        unsigned long long *block = (unsigned long long *)(arena + block_at);
+        unsigned long long *argv = (unsigned long long *)(arena + argv_at);
+        block[0] = (unsigned long long)(arena + s->input_at);
+        block[1] = (unsigned long long)n;
+        argv[0] = (unsigned long long)(block + 2);
+        argv[1] = (unsigned long long)block;
+        unsigned long long args[12] = {4, (unsigned long long)s->image, limit, 2000000, 2,
+            (unsigned long long)argv, (unsigned long long)result, (unsigned long long)s->size,
+            asm_mode ? (unsigned long long)s->dispatch : 0, (unsigned long long)arena,
+            (unsigned long long)bitmap, s->bitmap_cap};
+        if (!asm_mode) rc = (long)tape_run_cx(args);
+        else {
+            unsigned long a = (unsigned long)arena, b = (unsigned long)limit, v = (unsigned long)args;
+            int kinds[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+            void *bind[2] = {&a, &b}, *run[1] = {&v};
+            if (sy_ffi_call(s->bind, SY_FFI_VOID, kinds, bind, 2, 2, 0) ||
+                sy_ffi_call(s->run, SY_FFI_LONG, kinds, run, 1, 1, &rc)) rc = -1;
+        }
+        if (!mm_same(arena + s->input_at, req, n)) rc = -1;
+    }
+done:
+    mm_free(bitmap);
+    mm_free(arena);
+    return rc;
+}
+
+static int compare(const Slice *s, const unsigned char *req, int n, int expected,
+                   const char *assertion, int key) {
+    unsigned long long portable[5] = {~0ULL, ~0ULL}, assembly[5] = {~0ULL, ~0ULL};
+    long pr = execute(s, 0, req, n, portable), ar = execute(s, 1, req, n, assembly);
+    if (pr == expected && ar == expected && portable[0] == 0 && assembly[0] == 0 &&
+        portable[1] == (unsigned long long)expected && assembly[1] == portable[1] &&
+        portable[2] > 0 && portable[2] == assembly[2]) return 0;
+    sy_eprintf("FAIL\troutespan-s2.%s\tkey=%d\texpected=%d\tportable=%ld\tasm=%ld\tstatus=%llu/%llu\tsteps=%llu/%llu\n",
+               assertion, key, expected, pr, ar, portable[0], assembly[0], portable[2], assembly[2]);
+    return 1;
+}
+
+static int bits(int ret, const RsCursor *c) {
+    return ret | (c->ready << 1) | (c->ended << 2) | (c->stop << 3);
+}
+
+static int state_request(unsigned char *req, int op, const RsCursor *c) {
+    req[0] = (unsigned char)op;
+    req[1] = (unsigned char)c->ready;
+    req[2] = (unsigned char)c->ended;
+    req[3] = (unsigned char)c->stop;
+    req[4] = (unsigned char)(c->count > 0);
+    return 5;
+}
+
+static int take(const Slice *s, RsCursor *c, const char *names[5], int key, int expected) {
+    unsigned char req[128];
+    int n = state_request(req, TAKE, c), before = c->count;
+    for (int i = 0; i < 5; i++) {
+        req[n++] = (unsigned char)(names[i] != 0);
+        if (names[i]) {
+            long len = tx_len(names[i], (long)sizeof req - n);
+            if (len < 0 || mm_copy(req + n, (long)sizeof req - n, names[i], len + 1)) return 1;
+            n += (int)len + 1;
+        }
+    }
+    int ret = rs_take(c, names[0], names[1], names[2], names[3], names[4]);
+    if (c->count != before + ret || bits(ret, c) != expected) {
+        sy_eprintf("FAIL\troutespan-s2.native-take-fact\tkey=%d\n", key);
+        return 1;
+    }
+    return compare(s, req, n, expected, "take-parity", key);
+}
+
+static int domain(const Slice *s) {
+    int failures = 0;
+    for (int key = 0; key < 4; key++) {
+        RsCursor c = {key >> 1, key & 1, 3, 1};
+        unsigned char req[5];
+        int n = state_request(req, RESET, &c);
+        rs_reset(&c, key >> 1, key & 1);
+        int expected = ((key >> 1) << 1) | ((key & 1) << 2);
+        if (c.count || bits(0, &c) != expected) {
+            sy_eprintf("FAIL\troutespan-s2.native-reset-fact\tkey=%d\n", key);
+            failures++;
+        }
+        failures += compare(s, req, n, expected, "reset-parity", key);
+    }
+    for (int k = 0; k < 4; k++) {
+        RsCursor c = {1, k & 1, k >> 1, 0};
+        unsigned char req[5];
+        int n = state_request(req, OK, &c), expected = (k == 3) | 2 | ((k & 1) << 2);
+        if (bits(rs_ok(&c), &c) != expected) {
+            sy_eprintf("FAIL\troutespan-s2.native-ok-fact\tkey=%d\n", k + 4);
+            failures++;
+        }
+        failures += compare(s, req, n, expected, "ok-parity", k + 4);
+    }
+    for (int k = 0; k < 32; k++) {
+        int stop = (k >> 4) & 1, route = (k >> 3) & 1, ready = (k >> 2) & 1;
+        int first = (k >> 1) & 1, last = k & 1;
+        RsCursor c = {ready, 0, 0, stop};
+        const char *names[5] = {route ? "r" : "x", first ? "f" : (last ? "l" : "m"),
+                               "r", "f", last ? (first ? "f" : "l") : "z"};
+        int selected = !stop && route && (ready || first), ended = selected && last;
+        int expected = selected | ((ready || selected) << 1) | (ended << 2) | ((stop || ended) << 3);
+        failures += take(s, &c, names, k + 8, expected);
+    }
+    return failures;
+}
+
+static int edges(const Slice *s) {
+    RsCursor c = {0, 0, 3, 0};
+    const char *absent[5] = {"r", "", "r", 0, ""};
+    const char *empty[5] = {"r", "", "r", "", ""};
+    unsigned char short_req[9] = {TAKE, 0, 0, 0, 0, 0, 0, 0, 0};
+    int bad = take(s, &c, absent, 40, 0);
+    bad += take(s, &c, empty, 41, 15);
+    bad += take(s, &c, empty, 42, 14);
+    bad += compare(s, short_req, sizeof short_req, BAD_REQUEST, "truncated-request", 43);
+    return bad;
+}
+
+int main(int argc, char **argv) {
+    const char *guest = argc == 2 ? argv[1] : "exec/tape/guests/routespan_guest.cx";
+    const char *tmpdir = sy_tmpdir();
+    char tmp[800], digest[65];
+    Slice s = {0};
+    if (argc > 2 || cx_fmt(tmp, sizeof tmp, "%s/routespan-s2-%d", tmpdir ? tmpdir : "/tmp", sy_pid()) ||
+        sy_mkdir(tmp, 0700)) return 2;
+    int bad = prepare(&s, guest, tmp);
+    if (!bad) {
+        bad = domain(&s) + edges(&s);
+        if (sy_sha256_hex(s.image, (size_t)s.size, digest)) bad++;
+    }
+    mm_free((void *)s.image);
+    if (sy_remove_all(tmp)) bad++;
+    if (bad) sy_eprintf("CHECK_ROUTESPAN_S2\tFAIL\tassertions=%d\n", bad);
+    else sy_printf("CHECK_ROUTESPAN_S2\tPASS\tkeys=40\tedges=4\tengines=2\tabi=RSPANM1B1\tslice_sha256=%s\n", digest);
+    return bad ? 1 : 0;
+}
