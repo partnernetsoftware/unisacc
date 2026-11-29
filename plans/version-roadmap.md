@@ -196,5 +196,53 @@ v0.1.10 任务树(冻结 rev 7d0dd7da4,整链 501/501、负例 19/0、osx/lnx-ar
 - 待做(devsvc 自主,按节省小时排序):(1) 冻结锁/共享检出写保护/钩子三个守卫对集成者的一致性:三个入口的断言加变异,freeze transfer 命令(改持有者必须留原因与豁免);(2) 近限批的窗口外备料阶段,材料身份去掉绝对路径,表驱动的两阶段批运行器,不改批次行(冻结期 tests/ 不可改);(3) 139 处未检查 cx_fmt 返回值邻接执行器,前 20 项先做;(4) 发布命令序列固化为一个工具(pack、折叠、warm、干跑、实跑),不再靠人拼命令;(5) 合并后派生闸门(product-map 重生成、棘轮)进 merge-version gate。
 - v0.1.14/v0.1.15 重新落地来源与 U-scout-1 后续另见前文。
 
+## v0.1.11 交付与 v0.1.12 接续
+
+v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不增加产品单元。候选源为 `6ce2e3a52`，APE 为 `c1b21ca6`。交付状态依据单元表、派工记录、冻结树和 `build/executor-measure.tsv`。
+
+| 单元 | 状态 | 交付或剩余验收 |
+| --- | --- | --- |
+| U11-1 | 已交付 | 六单元表管线及目标分级，登记提交 `4bd5d2ccc`。冻结事实见 `exec/facts/tape-units.tsv`。 |
+| U11-2 | 已交付 | Linux arm64 S3 接线 `b0dcda7ea`；资格入口偏差见 `prd_mempalace.md:27`，原生证据为运行 `46195094480`。 |
+| U11-3 | 已交付 | path S2，登记提交 `bf2e6ae1e`。 |
+| U11-4 | 已交付 | driveutil S2，登记提交 `0eccafe14`。 |
+| U11-5 | 已交付 | cdx。Q1 出口门改判六切片，`c2f6e01c9`；测量状态由 A2 `16bf4b561` 移出产品字节，R4a `119baaa30` 补齐证据读取。 |
+| U11-6 | 已交付 | cdx。Q2 证明越界 guest 的产品输入闭包，检查 `5041ff7d8` 查出范围污染，K4 `19f6d04e5` 移出相关栈。 |
+| U11-7 | 已交付 | 派工 cdx，cc 执行首次合入和冻结。合入 v0.1.10 终态和 devsvc 守卫 `c552086a7`，补合 main `5d43b0afe`，集成到 main `cc047af60`，C0a/C0b 为 `4bcfe8236`、`6ce2e3a52`。冻结后重算产品图 `0f10dbb5f`。 |
+| U11-8 | 部分交付 | 同一候选已记录 macOS 两项、Windows 两项和 Linux arm64 一项 PASS。Linux x86_64 等待打包候选的 candidate-native 收据，当前为 UNMEASURED。采集器工程化在解冻后落地。 |
+
+编号依据为会话 `b167683f-627c-48e0-bdb8-462c1a92092c.jsonl:31740` 的派工表。三个分支的单元表均省略 U11-5 至 U11-7。osx/win S2 归 U11-1，Linux arm64 S3 接线归 U11-2，path 和 driveutil 分归 U11-3、U11-4。执行器选择表属 U11-5 的门输入，测量归 U11-8，证据分离另记 A2。devsvc 发布路径守卫随 U11-7 集成，冻结锁四入口见 `318b8c303`。
+
+### v0.1.12 接续
+
+- Linux arm64 资格入口迁回 `tests/lnx-arm64-native-ci.cx`，删除临时 tools 专用入口。保留当前密封路由和独立 S2 源探针的资格覆盖。交接依据见 `prd_mempalace.md:27`。
+- 分别拆分 `clock-targets` 和 `source-bom`。用同候选的常规 55 秒资格窗验证新分片。窗口外的 67.820 秒、66.266 秒只作为拆分依据。
+- 解冻后登记 `prepared-admission`，复用预编译 affected 材料；核对并补登仍未登记的 devsvc 批次。main 的 `devsvc-git-commit-local` 和 `devsvc-freeze-entries` 已由 `ecae87037` 登记，核对目标树继承状态后补缺。其余待登 ID 为 UNMEASURED。
+- 落地 `measure-collect` 与其检查、相关 genall 批次和编译清单，按登记入口重跑，同步候选源提交、workflow head 和 tools_commit 的严格绑定证据。
+- 五条 ratchet-raise 审批均到 `expires=0.1.12`。对照 `build/approvals.tsv:2` 至第 6 行逐项偿还，复核 `tests/aluiwidth.tsv` 的 armbase、armint 与 `tests/literal.tsv` 的 armbase、armint、x86-emit；未偿余额按审批门具名处置。
+- 十条 `netregen-*-win-arm64` 预期失败均续到 `expires=0.1.12`。逐条复核原镜像指纹并重建缺失的反汇编证据，验证后再决定是否移除声明。证据入口为 `prd_mempalace.md:28` 与 v0.1.10 的 `release/evidence/0.1.10/expected-fail.tsv`。
+
+### 既有红灯整改，每批独立成单元
+
+下表为本次发布说明跟踪的 13 个批次。先定位并修复各批的实际合同，再复测并撤销已偿还的 prior 声明。旧断言、诊断或宿主环境差异分别取证。
+
+| 批次 | 整改范围 |
+| --- | --- |
+| `unit-boundary` | 复核 255 和 256 单元帧的构建边界及拒绝。 |
+| `bad-package` | 复核 footer 和 kernel 变异的具名拒绝。 |
+| `cx-l0-sys-spawn` | 复核第二次 wait 的 errno 合同。 |
+| `cx-l0-sys-net` | 复核 localhost 解析先决条件与宿主证据。 |
+| `cx-model-lifetime` | 独立推导空槽数量并复核保留合同。 |
+| `stream-e1-lex-tokens` | 复核 token 层的 ntokdom 基线。 |
+| `stream-e1-lex-bytes` | 复核字节层的 ntokdom 基线。 |
+| `stream-e1-lex-refusals` | 复核拒绝探针的 ntokdom 基线。 |
+| `examples-smoke` | 用示例表达式推导 stdout 预期。 |
+| `lower-fnreuse` | 复核差异分段计数预言。 |
+| `unitobj` | 定位探针签名冲突和用例计数。 |
+| `cx-deflate` | 更新陈旧源路径的独立检查。 |
+| `nets` | 复核 net.parse 第 5 行的字段域大小。 |
+
+证据入口为 `plans/v0.1.11-notes-known-issues.md`、正式预跑 `ledger.tsv`、`/tmp/devsvc-plan-refusal-JroPRE/prior-*.tsv` 和 `/tmp/unisacc-nets-admit.9xaKgU/final/`。缺少可归属原始对照的细项保持 UNMEASURED。
+
 
 

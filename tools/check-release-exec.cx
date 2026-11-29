@@ -1,6 +1,6 @@
 /* tools/check-release-exec.cx -- contract check of tools/release-exec.cx (release-run --execute).
  *
- *   sh ./unisacc.com tools/check-release-exec.cx [-- --part a|b|c|r|f]   (from the repo root)
+ *   sh ./unisacc.com tools/check-release-exec.cx [-- --part a|b|c|r|f|p]   (from the repo root)
  * part f (F_CHAIN_REV, R27 S2): HEAD != chain rev refused before X; --post-chain-merge REASON passes and writes
  *   INDEX exec-1-post-chain-merge once; HEAD == chain rev passes without that row; --dry reports DEFERRED.
  *   Regular execute fixtures run with no waiver (chain_waive = 0, candidate commit == fixture HEAD).
@@ -38,6 +38,7 @@
 #pragma unisa use text.text
 #pragma unisa use text.fmt
 #pragma unisa use cxlib.netpack
+#pragma unisa use cxlib.outfmt
 #pragma unisa use cxlib.releasecandidate
 
 static int failed;
@@ -721,6 +722,122 @@ static void version_shape_cases(void) {
         ck(ok,labels[i]);
     }
 }
+static void prior_strict_row(np_buf *bytes,const char *id,const char *row_sha,const char *raw_sha,
+                             const char *status,int rc,const char *assertions,const char *count,
+                             const char *diagnostic) {
+    char line[1200];
+    if(cx_fmt(line,sizeof line,"%s\tproduct-qualification\t%s\t%d\t%s\t1\t0.1\t0\tcount=%s\n",
+              id,status,rc,row_sha,count))die("prior row");
+    np_puts(bytes,line);
+    if(!raw_sha)return;
+    if(cx_fmt(line,sizeof line,"RAW\tBATCH_RUN\tid=%s\tstatus=%s\trc=%d\ttransport=0\tmarker=TEST_PRIOR\tcandidate=%s\t"
+              "headers=product\tscope=actual-one-batch-no-cached-result\tassertions=%s\n",
+              id,status,rc,raw_sha,assertions))die("prior raw receipt");
+    np_puts(bytes,line);
+    if(!diagnostic)return;
+    if(cx_fmt(line,sizeof line,"# first-diagnostic\t%s\t%s\n",id,diagnostic))die("prior diagnostic");
+    np_puts(bytes,line);
+}
+static void prior_strict(const char *path,const char *id,const char *header_sha,const char *row_sha,
+                         const char *status,int rc,const char *assertions,const char *count,int variant) {
+    char line[600],full[4500];
+    np_buf bytes={0};
+    const char *source=variant==19?"1234567890123456789012345678901234567890":fx_head;
+    if(cx_fmt(line,sizeof line,"%s\n# source=%s ape_sha256=%s\n",of_strict_header(),source,header_sha))die("prior header");
+    np_puts(&bytes,line);
+    if(variant==18 || variant==24){
+        prior_strict_row(&bytes,id,row_sha,row_sha,"FAIL",rc,variant==24?"9":assertions,count,0);
+        if(variant==18)prior_strict_row(&bytes,id,row_sha,row_sha,"PASS",0,assertions,count,0);
+    }
+    const char *raw_sha=variant==17?0:variant==13?"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd":row_sha;
+    const char *diagnostic=variant==22?"observed-other":variant==23?"observed-first":0;
+    prior_strict_row(&bytes,id,row_sha,raw_sha,status,rc,assertions,count,diagnostic);
+    if(cx_fmt(line,sizeof line,"SUMMARY\tUNKNOWN=0\tINVALID=0\tape_sha256=%s\tversion=unisacc 0.0.99\n",row_sha)||
+       cx_fmt(full,sizeof full,"%s/%s",fx,path))die("prior strict fixture");
+    np_puts(&bytes,line);
+    if(cx_write(full,bytes.p,bytes.n))die("prior strict write");
+    free(bytes.p);
+}
+
+static void part_prior(void) {
+    const char *old="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *other="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const char *cand_rel="release/candidate.tsv";
+    const char *old_rel="release/evidence/0.0.99/prior.tsv";
+    const char *cur_rel="release/evidence/v0.0.99-strict-2026-01-01.tsv";
+    const char *policy_rel="release/evidence/0.0.99/expected-fail.tsv";
+    const char *id="prior-case";
+    char path[4500],previous[1024],policy[1024],digest[65],line[480];
+    fixture(99,0,0,0);
+    if(cx_fmt(path,sizeof path,"%s/%s",fx,cand_rel))die("prior fixture path");
+    char *current=slurp(path);
+    if(!current||
+       cx_fmt(previous,sizeof previous,
+              "repo\ttag\tcommit\tversion\tworkflow\tworkflow_ref\tci_run_id\tape\tape_sha256\n"
+              "example/fixture\tv0.0.98\t%s\t0.0.98\tcandidate-native.yml\tv0.0.98\t1234\tunisacc.com\t%s\n",
+              fx_head,old)||
+       put(fx,cand_rel,previous)||git("add",cand_rel,0,0,0,0,0)||
+       git("commit","-qm","published previous fixture",0,0,0,0)||
+       put(fx,cand_rel,current)||git("add",cand_rel,0,0,0,0,0)||
+       git("commit","-qm","new release numbering slot",0,0,0,0))die("prior fixture history");
+    free(current);
+    if(cx_fmt(path,sizeof path,"%s/release/evidence/0.0.99/prior-link.tsv",fx)||
+       symlink("prior.tsv",path))die("prior symlink fixture");
+    const char *names[]={"G1.prior-matches","G1.prior-sha-mismatch","G1.prior-row-missing",
+                         "G1.prior-status-differs","G1.prior-rc-differs","G1.prior-count-differs",
+                         "G1.candidate-row-not-fail","G1.prior-header-sha-mismatch","G1.prior-note-count-differs",
+                         "G1.prior-expired","G1.prior-traversal-refused","G1.prior-unmeasured-matches",
+                         "G1.prior-zero-rc-failure-matches","G1.prior-raw-sha-mismatch",
+                         "G1.prior-expiry-required","G1.prior-duplicate-policy","G1.prior-symlink-refused",
+                         "G1.prior-raw-witness-required","G1.prior-flapping-refused","G1.prior-source-differs",
+                         "G1.prior-expiry-cap","G1.prior-tamper-refused","G1.prior-diagnostic-differs",
+                         "G1.prior-diagnostic-matches","G1.prior-early-failure-compared","G1.prior-digest-required"};
+    const char *reasons[]={0,"prior-sha-mismatch","prior-row-missing","prior-status-differs",
+                           "prior-rc-differs","prior-count-differs","candidate-row-not-fail",
+                           "prior-sha-mismatch","prior-count-differs","prior-expired","prior-row-missing",0,0,
+                           "prior-sha-mismatch","prior-expiry-invalid","prior-policy-duplicate","prior-row-missing",
+                           "prior-row-missing","prior-flapping","prior-source-differs","prior-expiry-invalid",
+                           "prior-evidence-digest","prior-diagnostic-differs",0,"prior-count-differs","prior-evidence-digest"};
+    for(int i=0;i<(int)(sizeof names/sizeof names[0]);i++){
+        const char *assertions=i==11?"UNMEASURED":(i==22||i==23)?"0":"7";
+        int candidate_variant=i==18||i==22||i==23||i==24?i:0;
+        int old_variant=i==13||i==17||i==19?i:(i==22||i==23)?23:0;
+        prior_strict(cur_rel,id,sha[0],sha[0],i==6?"PASS":"FAIL",(i==6||i==12)?0:1,assertions,"7/2",candidate_variant);
+        prior_strict(old_rel,i==2?"different-case":id,(i==1||i==7)?other:old,i==1?other:old,
+                     i==3?"PASS":"FAIL",i==4?2:(i==12?0:1),i==5?"8":assertions,i==8?"7/3":"7/2",old_variant);
+        if(cx_fmt(path,sizeof path,"%s/%s",fx,old_rel))die("prior fixture digest path");
+        sha_of(path,digest);
+        if(i==21)digest[0]=digest[0]=='a'?'b':'a';
+        const char *leaf=i==10?"../prior.tsv":i==16?"prior-link.tsv":"prior.tsv";
+        const char *expires=i==9?"expires=0.0.98":i==20?"expires=0.0.101":i==14?"":"expires=0.0.100";
+        if(cx_fmt(line,sizeof line,"%s\tprior=%s\t%s evidence=%s %s%s\n",
+                  id,i==1?other:old,expires,leaf,i==25?"":"evidence-sha256=",i==25?"":digest)||
+           cx_fmt(policy,sizeof policy,"batch\texpected\treason\n%s%s",line,i==15?line:"")||
+           put(fx,policy_rel,policy))die("prior policy fixture");
+        int rc=rx("--dry",0,0,0),ok;
+        if(reasons[i]){
+            char expected[240];
+            if(cx_fmt(expected,sizeof expected,"GATE\t1\tEXPECTED_FAIL\tFAIL\t%s%s",reasons[i],i==15?"":" batch=prior-case"))die("prior fixture expected");
+            ok=rc==2&&has(out,expected);
+        }else {
+            ok=rc==0&&has(out,"GATE\t1\tSTRICT\tPASS")&&has(out,"expected_fail=1")&&
+               has(out,"GATE\t1\tEXPECTED_FAIL\tPRIOR\tid=prior-case")&&has(out,i==11||i==23?"weak=yes":"weak=no");
+            if(cx_fmt(path,sizeof path,"%s/xout/prior-expected-fail.tsv",td))die("prior fixture receipt path");
+            char *receipt=slurp(path);
+            ok=ok&&receipt&&has(receipt,"prior-case\t");
+            free(receipt);
+            if(i==11||i==23){
+                if(cx_fmt(path,sizeof path,"%s/xout/publish-notes.md",td))die("prior fixture notes path");
+                char *notes=slurp(path);
+                ok=ok&&notes&&has(notes,"## 证据较弱的历史失败")&&has(notes,"- `prior-case`");
+                free(notes);
+            }
+        }
+        ck(ok,names[i]);
+        if(!ok)sy_printf("  prior rc=%d tail: %.1200s\n",rc,out+(tlen(out)>1200?tlen(out)-1200:0));
+    }
+}
+
 static void part_a(void) {
     unknown_cases();
     version_shape_cases();
@@ -1951,7 +2068,10 @@ int main(int argc, char **argv) {
             char *v[]={"sh",leafs[0],"tools/check-release-exec.cx","-o",selfbin,0};if(sh(v,root,0,0))die("prepare fixture executable");
         }
         char *v[]={"sh",leafs[0],"tools/release-exec.cx","-o",execbin,0};
+        /* These fixture executions check the gate contract and need no optimizer. */
+        char *prior_build[]={"sh",leafs[0],"-O0","tools/release-exec.cx","-o",execbin,0};
         sy_spawn_t o;sy_spawn_init(&o);o.argv=v;o.cwd=root;o.pgroup=-1;o.deadline_ms=30000;
+        if(tx_eqz(part,"p"))o.argv=prior_build;
         if(argc>=4){if(sy_copy(argv[3],execbin,0700))die("release-exec material");}
         else{if(sy_proc_spawn(&o,&prep))die("prepare release executable");preparing=1;}
         if(strchr(part,'b')){
@@ -1968,6 +2088,7 @@ int main(int argc, char **argv) {
     if(preparing){sy_exit_t st;int rc=sy_proc_wait(&prep,&st);sy_proc_close(&prep);if(rc || sy_exit_code(&st))die("release executable");}
     if(preparing_hook){sy_exit_t st;int rc=sy_proc_wait(&hook,&st);sy_proc_close(&hook);if(rc || sy_exit_code(&st))die("release-run executable");}
     if (strchr(part, 'a')) part_a();
+    if (tx_eqz(part,"p")) part_prior();
     if (part[0] == 'z') part_y1(part[1] ? part + 1 : 0);
     else if (strchr(part, 'b')) { part_b(); part_y1(0); }
     if (strchr(part, 'c')) part_c();
