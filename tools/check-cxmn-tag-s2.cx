@@ -1,0 +1,165 @@
+/* Compare the finite text-tag classifier through both real S2 engines.
+ * A guest path argument permits independent semantic negative controls. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use sys.sha
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use runtime.model_number
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+typedef struct {
+    unsigned char *image;
+    long size;
+    unsigned long long data_at, data_len, input_at, bitmap_cap;
+    void *run, *bind, *dispatch;
+} Guest;
+
+static int tool(char **argv, int seconds) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(argv, seconds, &out, &n);
+    if (rc && out) sy_eprintf("%.*s\n", (int)(n > 4000 ? 4000 : n), out);
+    mm_free(out);
+    return rc;
+}
+
+static int build(Guest *g, const char *src, const char *tmp) {
+    char as[4600], tape[4600], so[4600], why[160];
+    if (cx_fmt(as, sizeof as, "%s/guest.s", tmp) ||
+        cx_fmt(tape, sizeof tape, "%s/guest.tapeslice", tmp) ||
+        cx_fmt(so, sizeof so, "%s/tape.so", tmp)) return 1;
+    char *compile[] = {"sh", "./unisacc.com", "-O2", "-S", (char *)src, "-o", as, 0}; /* lint:allow R1-product compile the actual guest */
+    char *pack[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--", as, "-o", tape, 0}; /* lint:allow R1-product pack actual guest */
+    char *engine[] = {"cc", "-shared", "-fPIC", "-O2", "-o", so,
+                      "tools/tape/asm/tape_x86_64.S", "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+    if (tool(compile, 15) || tool(pack, 15) || tool(engine, 8)) return 1;
+    void *dl = sy_ffi_dlopen(so, sy_ffi_now_global());
+    if (!dl) return 1;
+    g->run = sy_ffi_dlsym(dl, "tape_run_x86_64");
+    g->bind = sy_ffi_dlsym(dl, "hoststub_lnx_x86_64_bind");
+    g->dispatch = sy_ffi_dlsym(dl, "hoststub_lnx_x86_64");
+    if (!g->run || !g->bind || !g->dispatch) return 1;
+    size_t n = 0;
+    g->image = (unsigned char *)cx_read(tape, &n);
+    g->size = (long)n;
+    if (ts_validate_container(g->image, g->size, why, sizeof why) ||
+        ts_validate_m1_host_support(g->image, g->size, why, sizeof why)) {
+        sy_eprintf("cxmn-tag-s2: slice %s\n", why);
+        return 1;
+    }
+    g->data_at = ts_rd_u(g->image + 92, 8);
+    g->data_len = ts_rd_u(g->image + 100, 8);
+    unsigned long long bss = ts_rd_u(g->image + ts_rd_u(g->image + 116, 8), 8), aligned = 0;
+    if (ts_check_linear_bounds(g->data_len, bss, 1ULL << 24, &aligned, why, sizeof why)) return 1;
+    g->input_at = aligned + bss;
+    g->bitmap_cap = (ts_rd_u(g->image + 76, 8) >> 3) + 1;
+    for (unsigned long long k = 0; k + 8 <= g->data_len; k++)
+        if (mm_same(g->image + g->data_at + k, "CXMNTAG1", 8)) return 0;
+    return 1;
+}
+
+static long vm(const Guest *g, const unsigned char req[2], int n, int asm_mode,
+               unsigned long long result[5]) {
+    unsigned long long argv_at = ((g->input_at + 9ULL) & ~7ULL) + 65536ULL;
+    unsigned long long block_at = argv_at + 64ULL, limit = block_at + 128ULL;
+    unsigned char *mem = mm_zalloc((long)limit), *bitmap = mm_zalloc((long)g->bitmap_cap);
+    long rc = -1;
+    if (!mem || !bitmap ||
+        mm_copy(mem, (long)limit, g->image + g->data_at, (long)g->data_len) ||
+        mm_copy(mem + g->input_at, (long)(limit - g->input_at), req, n)) goto done;
+    unsigned long long *argv = (unsigned long long *)(mem + argv_at);
+    unsigned long long *block = (unsigned long long *)(mem + block_at);
+    block[0] = (unsigned long long)(mem + g->input_at);
+    block[1] = (unsigned long long)n;
+    argv[0] = (unsigned long long)(block + 2);
+    argv[1] = (unsigned long long)block;
+    unsigned long long args[12] = {4, (unsigned long long)g->image, limit, 2000000, 2,
+        (unsigned long long)argv, (unsigned long long)result, (unsigned long long)g->size,
+        asm_mode ? (unsigned long long)g->dispatch : 0, (unsigned long long)mem,
+        (unsigned long long)bitmap, g->bitmap_cap};
+    if (!asm_mode) rc = (long)tape_run_cx(args);
+    else {
+        unsigned long a = (unsigned long)mem, b = (unsigned long)limit, v = (unsigned long)args;
+        int kinds[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+        void *bind[2] = {&a, &b}, *run[1] = {&v};
+        if (sy_ffi_call(g->bind, SY_FFI_VOID, kinds, bind, 2, 2, 0) ||
+            sy_ffi_call(g->run, SY_FFI_LONG, kinds, run, 1, 1, &rc)) rc = -1;
+    }
+    if (!mm_same(mem + g->input_at, req, n)) rc = -1;
+done:
+    mm_free(bitmap);
+    mm_free(mem);
+    return rc;
+}
+
+static int compare(Guest *g, int state, int next, int n, int expected, const char *name) {
+    unsigned char req[2] = {(unsigned char)state, (unsigned char)next};
+    unsigned long long p[5] = {~0ULL, ~0ULL}, a[5] = {~0ULL, ~0ULL};
+    long rp = vm(g, req, n, 0, p), ra = vm(g, req, n, 1, a);
+    if (rp == expected && ra == expected && p[0] == 0 && a[0] == 0 &&
+        p[1] == (unsigned long long)expected && a[1] == p[1] && p[2] && p[2] == a[2]) return 0;
+    sy_eprintf("FAIL\tcxmn-tag-s2.%s\tstate=%d\tnext=%d\texpected=%d\tportable=%ld\tasm=%ld\tstatus=%llu/%llu\n",
+               name, state, next, expected, rp, ra, p[0], a[0]);
+    return 1;
+}
+
+static int domain(Guest *g) {
+    int bad = 0;
+    for (int state = 0; state < 3; state++) {
+        for (int next = 0; next < 256; next++) {
+            unsigned char model[4] = {' ', '\t', 'X', (unsigned char)next};
+            long at = 1;
+            int val = -1;
+            /* Expected outputs are independent of the guest and the native implementation. */
+            int expected = state == 0 ? 2 : (state == 2 && next >= 33 ? 3 : 0);
+            int rc = cxmn_tag(model, 2 + state, &at, 0, &val);
+            if (rc != expected || at != (state == 0 ? 2 : 3) || val != (expected == 0 ? 'X' : -1)) {
+                sy_eprintf("FAIL\tcxmn-tag-s2.native-cursor-and-value\tstate=%d\tnext=%d\n", state, next);
+                return 1;
+            }
+            const char *name = state == 0 ? "eof-parity" : "delimiter-parity";
+            bad += compare(g, state, next, 2, expected, name);
+        }
+    }
+    if (!bad) sy_printf("PASS\tcxmn-tag-s2.exhaustive-state-byte-domain\tkeys=768\n");
+    return bad;
+}
+
+static int native_edges(void) {
+    unsigned char model[2] = {255, 0};
+    long at = 0;
+    int val = -1;
+    if (cxmn_tag(model, 2, &at, 1, &val) || at != 1 || val != 255) return 1;
+    if (cxmn_tag(model, 2, &at, 1, &val) || at != 2 || val != 0) return 1;
+    if (cxmn_tag(model, 2, &at, 1, &val) != 1 || at != 2 || val != 0) return 1;
+    at = -1;
+    return cxmn_tag(model, 2, &at, 0, &val) != 4 || at != -1 || val != 0;
+}
+
+int main(int argc, char **argv) {
+    const char *src = argc == 2 ? argv[1] : "exec/tape/guests/cxmn_tag_guest.cx";
+    char tmp[4096], digest[65];
+    Guest g = {0};
+    if (argc > 2 || sy_mkdtemp(sy_tmpdir(), "cxmn-tag-s2-", tmp, sizeof tmp)) return 2;
+    int bad = build(&g, src, tmp);
+    if (!bad) {
+        bad = domain(&g);
+        bad += compare(&g, 3, 0, 2, 4, "unknown-state-refused");
+        bad += compare(&g, 2, 0, 1, 4, "short-request-refused");
+        int native_bad = native_edges();
+        sy_printf("%s\tcxmn-tag-s2.native-binary-and-invalid-input\n", native_bad ? "FAIL" : "PASS");
+        bad += native_bad;
+        if (sy_sha256_hex(g.image, (size_t)g.size, digest)) bad++;
+    }
+    mm_free(g.image);
+    if (sy_remove_all(tmp)) bad++;
+    if (bad) sy_eprintf("CHECK_CXMN_TAG_S2\tFAIL\tassertions=%d\n", bad);
+    else sy_printf("CHECK_CXMN_TAG_S2\tPASS\tkeys=768\tengines=2\tabi=CXMNTAG1\tslice_sha256=%s\n", digest);
+    return bad ? 1 : 0;
+}
