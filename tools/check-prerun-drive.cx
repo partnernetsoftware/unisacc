@@ -72,6 +72,54 @@ static int rows_have(const char *rows, long n, const char *want) {
     return rows && tx_find(rows, n, want, strlen(want)) >= 0;
 }
 
+static int cpd_split_prepare(const char *work) {
+    char cmd[8192], out[CPD_OUT], path[CPD_PW], rev[41], identity[48];
+    const char *files[] = {"r/tests/batches.tsv", "r/tests/batch-domain-index.tsv", "chain/ape-final/unisacc-next.com"};
+    const char *texts[] = {
+        "whole\tIMPLEMENTED\t-\t-\t-\tlnx/x86_64\n"
+        "shard-a\tIMPLEMENTED\t-\t-\t-\tlnx/x86_64\n"
+        "shard-b\tIMPLEMENTED\t-\t-\t-\tlnx/x86_64\n"
+        "witness\tIMPLEMENTED\t-\t-\t-\tlnx/x86_64\n",
+        "whole\tproduct-qualification\n", "candidate\n"
+    };
+    const char *tables[] = {
+        "whole\tshard-a,shard-b\twitness\t0.1.11\tfixture\n",
+        "whole\tshard-a,shard-b\twitness\t0.1.13\tfixture\n",
+        "whole\tshard-a,shard-b\tunknown\t0.1.11\tfixture\n",
+        "whole\tshard-a,\twitness\t0.1.11\tfixture\n"
+    };
+    if (cx_fmt(cmd,sizeof cmd,"mkdir -p '%s/r/tests' '%s/chain/ape-final' && git -C '%s/r' init -q",work,work,work) ||
+        ckk_sh("split-setup",cmd,out,sizeof out)) return 2;
+    for (int i=0;i<3;i++) {
+        if (cx_fmt(path,sizeof path,"%s/%s",work,files[i]) || cx_write(path,texts[i],strlen(texts[i]))) return 2;
+    }
+    for (int i=0;i<4;i++) {
+        if (cx_fmt(path,sizeof path,"%s/r/tests/split-parents.tsv",work) || cx_write(path,tables[i],strlen(tables[i])) ||
+            cx_fmt(cmd,sizeof cmd,"cd '%s/r' && git add tests && git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm split && git rev-parse HEAD",work) ||
+            ckk_sh("split-rev",cmd,out,sizeof out) || strlen(out)<40) return 2;
+        memcpy(rev,out,40); rev[40]=0;
+        if (cx_fmt(path,sizeof path,"%s/chain/chain-run.identity",work) ||
+            cx_fmt(identity,sizeof identity,"rev=%s\n",rev) || cx_write(path,identity,strlen(identity)) ||
+            cx_fmt(cmd,sizeof cmd,"'%s' prepare --root '%s/r' --from-chain-dir '%s/chain' --version 0.1.12 --out '%s/out-%d' --warmup 0",
+                   cpd_pd_bin,work,work,work,i)) return 2;
+        int rc=ckk_sh("split-prepare",cmd,out,sizeof out);
+        if (i>=2) {
+            ck(rc==2 && ckk_has(out,CPD_OUT,"prepare-invalid-split-parents"),
+               i==2?"split-pool-unregistered-witness-refused":"split-pool-empty-shard-refused");
+            continue;
+        }
+        unsigned char *ids=0;
+        int64_t size=0;
+        if (cx_fmt(path,sizeof path,"%s/out-%d/ids.txt",work,i)) return 2;
+        int read_ok=!sy_read_file(path,&ids,&size,1024);
+        const char *expected=i==0?"witness\nshard-a\nshard-b\n":"whole\n";
+        ck(!rc && read_ok && size==strlen(expected) && !memcmp(ids,expected,(size_t)size),
+           i==0?"split-pool-includes-all-shards-and-witness":"split-pool-future-since-retains-parent");
+        if (ids) free(ids);
+    }
+    return 0;
+}
+
 static int cpd_rebase(const char *work, const char *cwd) {
     char path[CPD_PW], cmd[8192], out[CPD_OUT], rev[41], sha[65], buf[8192];
     const char *identity = "extern int puts(const char *); extern int strcmp(const char *,const char *);\n"
@@ -154,16 +202,17 @@ static int cpd_rebase(const char *work, const char *cwd) {
 int main(int argc, char **argv) {
     long t0 = sy_now_ms();
     char cwd[CPD_PW], base_td[CPD_PW], work[CPD_PW], cmd[8192], out[CPD_OUT];
-    int infra_only = 0, main_only = 0, rebase_only = 0, lane_only = 0;
+    int infra_only = 0, main_only = 0, rebase_only = 0, lane_only = 0, split_only = 0;
     const char *tool_arg = 0;
     for (int ai = 1; ai < argc; ai++) {
         if (!strcmp(argv[ai], "--infra")) infra_only = 1;
         else if (!strcmp(argv[ai], "--main")) main_only = 1;
         else if (!strcmp(argv[ai], "--rebase")) rebase_only = 1;
         else if (!strcmp(argv[ai], "--lane-only")) lane_only = 1;
+        else if (!strcmp(argv[ai], "--split-only")) split_only = 1;
         else if (!strcmp(argv[ai], "--tool") && ai + 1 < argc) tool_arg = argv[++ai];
         else if (!strcmp(argv[ai], "--")) continue;
-        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only] [--tool BIN]\n"); return 2; }
+        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only|--split-only] [--tool BIN]\n"); return 2; }
     }
     if (infra_only && main_only) { fprintf(stderr, "check-prerun-drive: --infra and --main are mutually exclusive\n"); return 2; }
     if (!getcwd(cwd, sizeof cwd)) return 2;
@@ -192,6 +241,15 @@ int main(int argc, char **argv) {
             printf("PREPARED\tprerun-drive-native\tno-test-result\t(compiled once to private binary under work/)\n");
         }
         if (cx_fmt(cpd_pd_pat, sizeof cpd_pd_pat, "sh '%s/unisacc.com' '%s' --", cwd, pd_src)) return 2;
+    }
+    if (split_only || (!infra_only && !lane_only && !rebase_only)) {
+        char split_work[CPD_PW];
+        if (cx_fmt(split_work,sizeof split_work,"%s/split",work) || cpd_split_prepare(split_work)) return 2;
+        if (split_only) {
+            char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv,out,sizeof out);
+            printf("CHECK_PRERUN_SPLIT\tpassed=%d\tfailed=%d\n",ck_assertions()-ck_failures(),ck_failures());
+            return ck_failures() ? 1 : 0;
+        }
     }
     if (!infra_only && !lane_only) {
         if (cpd_rebase(work,cwd)) return 2;
