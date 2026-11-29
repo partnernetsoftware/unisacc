@@ -3214,25 +3214,6 @@ static int pd_load_repo_batch_meta(const char *root, const char *rev) {
     char p[PD_PW];
     unsigned char *b = 0; int64_t n = 0;
     pd_nbmeta = 0; pd_npq = 0; pd_nsplit_p = 0;
-    if (!pd_git_show_rev(root, rev, "tests/split-parents.tsv", &b, &n)) {
-        int64_t pos = 0;
-        while (pos < n && pd_nsplit_p < 64) {
-            int64_t ls = pos;
-            while (pos < n && b[pos] != '\n') pos++;
-            int64_t le = pos;
-            if (pos < n) pos++;
-            if (le <= ls || b[ls] == '#') continue;
-            int64_t te = ls;
-            while (te < le && b[te] != '\t') te++;
-            size_t l = (size_t)(te - ls);
-            if (l > 0 && l < 95 && !(l == 6 && !memcmp(b + ls, "parent", 6))) {
-                mm_copy(pd_split_p[pd_nsplit_p], 96, (const char *)b + ls, l);
-                pd_split_p[pd_nsplit_p][l] = 0;
-                pd_nsplit_p++;
-            }
-        }
-        mm_free(b); b = 0; n = 0;
-    }
     if (pd_git_show_rev(root, rev, "tests/batches.tsv", &b, &n)) {
         return pd_refuse("read-freeze-rev-batches");
     }
@@ -3290,8 +3271,7 @@ static int pd_load_repo_batch_meta(const char *root, const char *rev) {
             }
             if (nc >= 2 && cl[0] > 0 && cl[0] < 95 &&
                 !(cl[0] == 2 && !memcmp(c[0], "id", 2)) &&
-                cl[1] == 21 && !memcmp(c[1], "product-qualification", 21) &&
-                !pd_is_split_p(c[0], (size_t)cl[0])) {
+                cl[1] == 21 && !memcmp(c[1], "product-qualification", 21)) {
                 char id[96];
                 mm_copy(id, 96, c[0], (size_t)cl[0]);
                 id[cl[0]] = 0;
@@ -3302,6 +3282,83 @@ static int pd_load_repo_batch_meta(const char *root, const char *rev) {
             }
         }
         mm_free(b);
+    }
+    return 0;
+}
+
+static int pd_split_version(const char *version, int *parts) {
+    for (int i = 0; i < 3; i++) {
+        int n = 0, digits = 0;
+        while (*version >= '0' && *version <= '9') {
+            if (++digits > 6) return 1;
+            n = n * 10 + *version++ - '0';
+        }
+        if (!digits || *version != (i < 2 ? '.' : 0)) return 1;
+        parts[i] = n;
+        if (*version) version++;
+    }
+    return 0;
+}
+
+static int pd_split_add(const char *id) {
+    size_t len = strlen(id);
+    PdBMeta *meta = pd_find_bmeta(id, len);
+    if (!meta || meta->planned || meta->foreign || pd_is_split_p(id, len)) return 1;
+    if (pd_in_pq(id)) return 0;
+    if (pd_npq == TP_BATCH_CAP) return 1;
+    return cx_fmt(pd_pq_ids[pd_npq++], 96, "%s", id);
+}
+
+static int pd_close_split_pool(char *table, const char *ver) {
+    int current[3];
+    if (pd_split_version(ver, current)) return 1;
+    /* Collect all excluded parents first so no required shard can itself be excluded. */
+    for (int pass = 0; pass < 2; pass++) {
+        for (char *line = table; *line;) {
+            char row[1024], *fields[5];
+            const char *end = line;
+            while (*end && *end != '\n') end++;
+            size_t len = (size_t)(end - line);
+            const char *start = line;
+            line += len + (*end == '\n');
+            if (!len || *start == '#') continue;
+            if (len >= sizeof row || memchr(start, '\r', len)) return 1;
+            mm_copy(row, sizeof row, start, len);
+            row[len] = 0;
+            char *p = row;
+            for (int col = 0; col < 5; col++) {
+                fields[col] = p;
+                while (*p && *p != '\t') p++;
+                if (p == fields[col] || ((*p == '\t') != (col < 4))) return 1;
+                if (*p) *p++ = 0;
+            }
+            if (!strcmp(fields[0], "parent")) continue;
+            int since[3];
+            if (pd_split_version(fields[3], since) || strlen(fields[0]) >= 95) return 1;
+            int cmp = current[0] - since[0];
+            if (!cmp) cmp = current[1] - since[1];
+            if (!cmp) cmp = current[2] - since[2];
+            if (cmp < 0) continue;
+            if (pass == 0) {
+                if (pd_is_split_p(fields[0], strlen(fields[0])) || pd_nsplit_p == 64 ||
+                    cx_fmt(pd_split_p[pd_nsplit_p++], 96, "%s", fields[0])) return 1;
+                continue;
+            }
+            if (!pd_find_bmeta(fields[0], strlen(fields[0])) || pd_split_add(fields[2])) return 1;
+            char *shard = fields[1], *children[64];
+            int count = 0;
+            for (;;) {
+                char *comma = strchr(shard, ',');
+                if (comma) *comma = 0;
+                if (!*shard || count == 64 || !strcmp(shard, fields[2])) return 1;
+                for (int i = 0; i < count; i++) if (!strcmp(shard, children[i])) return 1;
+                children[count++] = shard;
+                if (pd_split_add(shard)) return 1;
+                if (!comma) break;
+                shard = comma + 1;
+            }
+            if (count < 2) return 1;
+        }
     }
     return 0;
 }
@@ -3419,6 +3476,18 @@ static int pd_cmd_prepare(const char *from_chain_dir, const char *root_arg, cons
         np_free(&vr);
     }
     if (!pd_archive_version(ver)) return pd_refuse("prepare-invalid-version");
+    if (!pd_npq) return pd_refuse("empty-expected-runnable");
+    {
+        unsigned char *split = 0;
+        int64_t split_len = 0;
+        if (pd_git_show_rev(root, chain_rev, "tests/split-parents.tsv", &split, &split_len))
+            return pd_refuse("read-freeze-rev-split-parents");
+        /* Prepare needs an explicit registry and refuses empty CSV entries. G1
+         * also reads historical evidence, including runs without a split table. */
+        int invalid = memchr(split, 0, (size_t)split_len) || pd_close_split_pool((char *)split, ver);
+        mm_free(split);
+        if (invalid) return pd_refuse("prepare-invalid-split-parents");
+    }
     if (out_arg && out_arg[0]) {
         cx_fmt(out_dir, sizeof out_dir, "%s", out_arg);
     } else {
@@ -3471,7 +3540,11 @@ static int pd_cmd_prepare(const char *from_chain_dir, const char *root_arg, cons
         if (pd_load_ids(ids_path)) return pd_refuse("read-ids-file");
         if (pd_nids != expected_runnable) return pd_refuse("explicit-ids-mismatch-freeze-rev");
         for (int i = 0; i < pd_nids; i++) {
-            if (!pd_in_pq(pd_ids[i].id)) return pd_refuse("explicit-ids-mismatch-freeze-rev");
+            const char *id = pd_ids[i].id;
+            size_t len = strlen(id);
+            PdBMeta *meta = pd_find_bmeta(id, len);
+            if (!pd_in_pq(id) || !meta || meta->planned || meta->foreign || pd_is_split_p(id, len))
+                return pd_refuse("explicit-ids-mismatch-freeze-rev");
         }
     } else {
         if (cx_fmt(ids_path, sizeof ids_path, "%s/ids.txt", out_dir)) return pd_refuse("ids-path-bound");
@@ -3515,6 +3588,7 @@ static int pd_cmd_prepare(const char *from_chain_dir, const char *root_arg, cons
     for (int i = 0; i < pd_npq; i++) {
         const char *id = pd_pq_ids[i];
         size_t l = strlen(id);
+        if (pd_is_split_p(id, l)) continue;
         if (pd_find_id(id, l) < 0) {
             excl_total++;
             PdBMeta *m = pd_find_bmeta(id, l);

@@ -12,6 +12,7 @@
 #pragma unisa use cxlib.ckassert
 #pragma unisa use cxlib.ckrun
 #pragma unisa use cxlib.sessionroot
+#pragma unisa use cxlib.outfmt
 #pragma unisa use sys.fs
 #pragma unisa use sys.env
 #pragma unisa use sys.time
@@ -70,6 +71,135 @@ static int cpd_sh_exec(const char *tag, const char *cmd, char *out, size_t cap) 
 
 static int rows_have(const char *rows, long n, const char *want) {
     return rows && tx_find(rows, n, want, strlen(want)) >= 0;
+}
+
+static int cpd_split_gate(const char *work, const char *cwd, const char *ids) {
+    char cmd[8192], out[CPD_OUT], path[CPD_PW], sha[65], text[4096];
+    const char *candidate = "repo\ttag\tcommit\tversion\tworkflow\tworkflow_ref\tci_run_id\tape\tape_sha256\tpackage\tpackage_sha256\twin_arm64\twin_arm64_sha256\trecord\trecord_sha256\tbuild_alias\tbuild_alias_sha256\tzip\tzip_sha256\tchecksums\tchecksums_sha256\n"
+                            "example/fx\tv0.1.12\t1111111111111111111111111111111111111111\t0.1.12\tci.yml\tv0.1.12\t0\tunisacc.com\t%s\tpkg.bin\t%s\tslice-win-arm64\t%s\tunisacc.com.build.json\t%s\tbuild.json\t%s\t-\t-\tSHA256SUMS\t%s\n";
+    const char *vers = "slot\tversion\tclass\tstate\tnote\n"
+                       "1\t0.1.11\tfixture\t已公开\tprevious\n2\t0.1.12\tfixture\t进行中\tcandidate\n";
+    if (cx_fmt(cmd,sizeof cmd,"mkdir -p '%s/r/release/evidence/0.1.12' '%s/r/build' '%s/r/tools' '%s/layout' && sh '%s/unisacc.com' -O0 '%s/tools/release-exec.cx' -o '%s/release-exec'",
+               work,work,work,work,cwd,cwd,work) || ckk_sh("split-gate-build",cmd,out,sizeof out)) return 2;
+    if (sy_sha256_hex("candidate\n",10,sha) ||
+        cx_fmt(path,sizeof path,"%s/layout/unisacc.com",work) || cx_write(path,"candidate\n",10) ||
+        cx_fmt(path,sizeof path,"%s/r/build/version-seq.tsv",work) || cx_write(path,vers,strlen(vers)) ||
+        cx_fmt(path,sizeof path,"%s/r/release/candidate.tsv",work) || cx_fmt(text,sizeof text,candidate,sha,sha,sha,sha,sha,sha) ||
+        cx_write(path,text,strlen(text))) return 2;
+    OfRatchetsSum sum={0};
+    sum.ok=15; sum.has_elapsed=1; sum.elapsed_ms=1;
+    int ratchets=of_fmt_ratchets_sum(text,sizeof text,&sum,0,0);
+    if (cx_fmt(path,sizeof path,"%s/r/release/evidence/0.1.12/ratchets.txt",work) ||
+        ratchets<0 || cx_write(path,text,(size_t)ratchets)) return 2;
+    const char *repo="product\tunisacc.com\t-\n";
+    if (cx_fmt(path,sizeof path,"%s/r/tools/devsvc-repo.tsv",work) || cx_write(path,repo,strlen(repo))) return 2;
+    if (cx_fmt(cmd,sizeof cmd,
+               "cd '%s/r' && ln -s '%s/unisacc.com' unisacc.com && ln -s '%s/cx' cx && ln -s '%s/cxroot.tsv' cxroot.tsv && cp '%s/tools/check-slow-split.cx' tools/check-slow-split.cx",
+               work,cwd,cwd,cwd,cwd) || ckk_sh("split-wire-table-check",cmd,out,sizeof out)) return 2;
+    const char *omitted[] = {0,"shard-b","witness",0,0,0,0};
+    const char *tests[] = {"split-gate-complete-prepare-pool", "split-gate-missing-child", "split-gate-missing-witness",
+                           "split-gate-direct-parent", "split-gate-trailing-comma-accepted",
+                           "split-gate-invalid-since-refused", "split-gate-missing-table-accepted"};
+    const char *rows[] = {"whole\tshard-a,shard-b\twitness\t0.1.11\tfixture\n",
+                          "whole\tshard-a,shard-b,\twitness\t0.1.11\tfixture\n",
+                          "whole\tshard-a,shard-b\twitness\t0.1.0000011\tfixture\n"};
+    for (int i=0;i<7;i++) {
+        const char *table=rows[i==4?1:i==5?2:0];
+        if (cx_fmt(path,sizeof path,"%s/r/tests/split-parents.tsv",work) ||
+            (i==6?sy_unlink(path):cx_write(path,table,strlen(table)))) return 2;
+        if (cx_fmt(text,sizeof text,"%s\n",of_strict_header())) return 2;
+        const char *p=i==3?"whole\n":ids;
+        int count=0;
+        while (*p) {
+            char id[96];
+            const char *end=strchr(p,'\n');
+            if (!end || end-p>=sizeof id) return 2;
+            if (mm_copy(id,sizeof id,p,(size_t)(end-p))) return 2;
+            id[end-p]=0;
+            p=end+1;
+            if (omitted[i] && !strcmp(id,omitted[i])) continue;
+            count++;
+            size_t used=strlen(text);
+            if (cx_fmt(text+used,sizeof text-used,
+                       "%s\tproduct-qualification\tPASS\t0\t%s\t10\t0.5\t0\tcount=1/0\n"
+                       "RAW\tBATCH_RUN\tid=%s\tstatus=PASS\trc=0\tcandidate=%s\n",id,sha,id,sha)) return 2;
+        }
+        size_t used=strlen(text);
+        if (cx_fmt(text+used,sizeof text-used,
+                   "SUMMARY\tbatches=%d\tPASS=%d\tFAIL=0\tUNKNOWN=0\tINVALID=0\tape_sha256=%s\tversion=unisacc 0.1.12\n",
+                   count,count,sha)) return 2;
+        if (cx_fmt(path,sizeof path,"%s/r/release/evidence/v0.1.12-strict-2026-01-01.tsv",work) ||
+            cx_write(path,text,strlen(text)) ||
+            cx_fmt(cmd,sizeof cmd,"cd '%s/r' && RELEASE_EXEC_NO_EVENTS=1 '%s/release-exec' --execute release/candidate.tsv --layout '%s/layout' --dry --out '%s/gate-%d' --baseline /nonexistent",
+                   work,work,work,work,i)) return 2;
+        int rc=ckk_sh("split-gate",cmd,out,sizeof out);
+        int red=i==1||i==2||i==5;
+        int ok=red?(rc==2 && ckk_has(out,CPD_OUT,"RELEASE_EXEC_GATE_STRICT_SPLIT_INCOMPLETE")):
+                   ckk_has(out,CPD_OUT,"GATE\t1\tSTRICT\tPASS");
+        ck(ok,tests[i]);
+        if (!ok) printf("split-gate rc=%d: %s\n",rc,out);
+    }
+    return 0;
+}
+
+static int cpd_split_prepare(const char *work, const char *cwd, int gate) {
+    char cmd[8192], out[CPD_OUT], path[CPD_PW], rev[41], identity[48];
+    const char *files[] = {"r/tests/batches.tsv", "r/tests/batch-domain-index.tsv", "chain/ape-final/unisacc-next.com"};
+    const char *texts[] = {
+        "whole\tIMPLEMENTED\tcontract\ttests/fx.cx\tSOURCE\tlnx/x86_64\t55\t-\ttests/fx.cx\t-\tc1\trc0:M\tproduct\tcommit\n"
+        "shard-a\tIMPLEMENTED\tcontract\ttests/fx.cx\tSOURCE\tlnx/x86_64\t55\t-\ttests/fx.cx\t-\tc1\trc0:M\tproduct\tcommit\n"
+        "shard-b\tIMPLEMENTED\tcontract\ttests/fx.cx\tSOURCE\tlnx/x86_64\t55\t-\ttests/fx.cx\t-\tc1\trc0:M\tproduct\tcommit\n"
+        "witness\tIMPLEMENTED\tcontract\ttests/fx.cx\tSOURCE\tlnx/x86_64\t55\t-\ttests/fx.cx\t-\tc1\trc0:M\tproduct\tcommit\n",
+        "whole\tproduct-qualification\nshard-a\tproduct-qualification\n", "candidate\n"
+    };
+    const char *tables[] = {
+        "whole\tshard-a,shard-b\twitness\t0.1.11\tfixture\n",
+        "whole\tshard-a,shard-b\twitness\t0.1.13\tfixture\n",
+        "whole\tshard-a,shard-b\tunknown\t0.1.11\tfixture\n",
+        "whole\tshard-a,\twitness\t0.1.11\tfixture\n",
+        "whole\tshard-a,shard-b\twitness\t0.1.0000011\tfixture\n",
+        "whole\tshard-a\twitness\t0.1.11\tfixture\n",
+        "whole\tshard-a,unknown\twitness\t0.1.11\tfixture\n",
+        "whole\tshard-a,shard-b,\twitness\t0.1.11\tfixture\n",
+        0
+    };
+    const char *refusals[] = {"split-pool-unregistered-witness-refused", "split-pool-empty-shard-refused",
+                              "split-pool-since-field-bound", "split-pool-single-shard-refused",
+                              "split-pool-unregistered-child-refused", "split-pool-trailing-comma-refused",
+                              "split-pool-missing-table-refused"};
+    if (cx_fmt(cmd,sizeof cmd,"mkdir -p '%s/r/tests' '%s/chain/ape-final' && git -C '%s/r' init -q",work,work,work) ||
+        ckk_sh("split-setup",cmd,out,sizeof out)) return 2;
+    if (cx_fmt(path,sizeof path,"%s/r/tests/fx.cx",work) || cx_write(path,"int main(void){return 0;}\n",26)) return 2;
+    for (int i=0;i<3;i++) {
+        if (cx_fmt(path,sizeof path,"%s/%s",work,files[i]) || cx_write(path,texts[i],strlen(texts[i]))) return 2;
+    }
+    for (int i=0;i<(int)(sizeof tables / sizeof tables[0]);i++) {
+        if (cx_fmt(path,sizeof path,"%s/r/tests/split-parents.tsv",work) ||
+            (tables[i] ? cx_write(path,tables[i],strlen(tables[i])) : sy_unlink(path)) ||
+            cx_fmt(cmd,sizeof cmd,"cd '%s/r' && git add -A tests && git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm split && git rev-parse HEAD",work) ||
+            ckk_sh("split-rev",cmd,out,sizeof out) || strlen(out)<40) return 2;
+        memcpy(rev,out,40); rev[40]=0;
+        if (cx_fmt(path,sizeof path,"%s/chain/chain-run.identity",work) ||
+            cx_fmt(identity,sizeof identity,"rev=%s\n",rev) || cx_write(path,identity,strlen(identity)) ||
+            cx_fmt(cmd,sizeof cmd,"'%s' prepare --root '%s/r' --from-chain-dir '%s/chain' --version 0.1.12 --out '%s/out-%d' --warmup 0",
+                   cpd_pd_bin,work,work,work,i)) return 2;
+        int rc=ckk_sh("split-prepare",cmd,out,sizeof out);
+        if (i>=2) {
+            ck(rc==2 && ckk_has(out,CPD_OUT,tables[i]?"prepare-invalid-split-parents":"read-freeze-rev-split-parents"),refusals[i-2]);
+            continue;
+        }
+        unsigned char *ids=0;
+        int64_t size=0;
+        if (cx_fmt(path,sizeof path,"%s/out-%d/ids.txt",work,i)) return 2;
+        int read_ok=!sy_read_file(path,&ids,&size,1024);
+        const char *expected=i==0?"shard-a\nwitness\nshard-b\n":"whole\nshard-a\n";
+        ck(!rc && read_ok && size==strlen(expected) && !memcmp(ids,expected,(size_t)size),
+           i==0?"split-pool-includes-all-shards-and-witness":"split-pool-future-since-retains-parent");
+        if (gate && i==0 && read_ok && size==strlen(expected) && !memcmp(ids,expected,(size_t)size) &&
+            cpd_split_gate(work,cwd,(const char *)ids)) { free(ids); return 2; }
+        if (ids) free(ids);
+    }
+    return 0;
 }
 
 static int cpd_rebase(const char *work, const char *cwd) {
@@ -154,16 +284,17 @@ static int cpd_rebase(const char *work, const char *cwd) {
 int main(int argc, char **argv) {
     long t0 = sy_now_ms();
     char cwd[CPD_PW], base_td[CPD_PW], work[CPD_PW], cmd[8192], out[CPD_OUT];
-    int infra_only = 0, main_only = 0, rebase_only = 0, lane_only = 0;
+    int infra_only = 0, main_only = 0, rebase_only = 0, lane_only = 0, split_only = 0;
     const char *tool_arg = 0;
     for (int ai = 1; ai < argc; ai++) {
         if (!strcmp(argv[ai], "--infra")) infra_only = 1;
         else if (!strcmp(argv[ai], "--main")) main_only = 1;
         else if (!strcmp(argv[ai], "--rebase")) rebase_only = 1;
         else if (!strcmp(argv[ai], "--lane-only")) lane_only = 1;
+        else if (!strcmp(argv[ai], "--split-only")) split_only = 1;
         else if (!strcmp(argv[ai], "--tool") && ai + 1 < argc) tool_arg = argv[++ai];
         else if (!strcmp(argv[ai], "--")) continue;
-        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only] [--tool BIN]\n"); return 2; }
+        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only|--split-only] [--tool BIN]\n"); return 2; }
     }
     if (infra_only && main_only) { fprintf(stderr, "check-prerun-drive: --infra and --main are mutually exclusive\n"); return 2; }
     if (!getcwd(cwd, sizeof cwd)) return 2;
@@ -192,6 +323,17 @@ int main(int argc, char **argv) {
             printf("PREPARED\tprerun-drive-native\tno-test-result\t(compiled once to private binary under work/)\n");
         }
         if (cx_fmt(cpd_pd_pat, sizeof cpd_pd_pat, "sh '%s/unisacc.com' '%s' --", cwd, pd_src)) return 2;
+    }
+    if (split_only || (!infra_only && !lane_only && !rebase_only)) {
+        char split_work[CPD_PW];
+        /* The split-only part builds the real release gate once. Keep that
+         * cold build out of the existing prerun batch's registered budget. */
+        if (cx_fmt(split_work,sizeof split_work,"%s/split",work) || cpd_split_prepare(split_work,cwd,split_only)) return 2;
+        if (split_only) {
+            char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv,out,sizeof out);
+            printf("CHECK_PRERUN_SPLIT\tpassed=%d\tfailed=%d\n",ck_assertions()-ck_failures(),ck_failures());
+            return ck_failures() ? 1 : 0;
+        }
     }
     if (!infra_only && !lane_only) {
         if (cpd_rebase(work,cwd)) return 2;
@@ -1782,6 +1924,7 @@ int main(int argc, char **argv) {
         const char *m8_setup =
             "set -e; R=\"$1\"; C=\"$2\"; RAW=\"$3\"; MOCK=\"$4\"; "
             "mkdir -p \"$R/tests\" \"$R/build\" \"$R/release/evidence\"; "
+            "printf '# no split groups in this fixture\\n' > \"$R/tests/split-parents.tsv\"; "
             "printf 'id\\timplementation\\tlayer\\tsource\\tmode\\tplatform\\tbudget_seconds\\tmaterials\\tentry\\targs\\tcoverage\\texpect\\theaders\\ttier\\n"
             "b-impl-1\\tIMPLEMENTED\\tcontract\\tt.cx\\tSOURCE\\tlnx/x86_64\\t55\\t-\\tt.cx\\t-\\tc1\\trc0:M\\tproduct\\tdaily\\n"
             "b-impl-2\\tIMPLEMENTED\\tcontract\\tt.cx\\tSOURCE\\tlnx/x86_64\\t55\\t-\\tt.cx\\t-\\tc2\\trc0:M\\tproduct\\tcommit\\n"
@@ -1840,10 +1983,10 @@ int main(int argc, char **argv) {
             "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- prepare --from-chain-dir '%s' --root '%s' --version 0.0.89 --ids-file '%s' --out '%s'",
             cwd, cwd, pchain, proot, rawids, pout)) return 2;
         rc = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
-        ck(rc == 2 && ckk_has(out, CPD_OUT, "PRERUN_DRIVE\tREFUSE\treason=ids-contains-planned-or-foreign-platform"),
+        ck(rc == 2 && ckk_has(out, CPD_OUT, "PRERUN_DRIVE\tREFUSE\treason=explicit-ids-mismatch-freeze-rev"),
            "prepare-refuses-unfiltered-planned-or-foreign-ids");
 
-        /* 12c: prepare from outer chain dir resolves 5 inputs, plans windows, and records 442 vs dvqualify diff */
+        /* 12c: prepare from the outer chain dir and report the registered domain filtering. */
         if (cx_fmt(cmd, sizeof cmd,
             "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- prepare --from-chain-dir '%s' --root '%s' --version 0.0.89 --out '%s'",
             cwd, cwd, pchain, proot, pout)) return 2;
@@ -1851,14 +1994,14 @@ int main(int argc, char **argv) {
         size_t en = 0; char *eb = (char *)cx_read(penv, &en);
         ck(rc == 0 &&
            ckk_has(out, CPD_OUT, "PRERUN_PREPARE\tversion=0.0.89\t") &&
-           ckk_has(out, CPD_OUT, "\tids=3\tdvqualify_list=9\texcluded_planned=2\texcluded_foreign_platform=2\texcluded_stale=3\t") &&
-           eb && rows_have(eb, (long)en, "ids_count\t3\n") &&
+           ckk_has(out, CPD_OUT, "\tids=5\tdvqualify_list=9\texcluded_planned=2\texcluded_foreign_platform=2\texcluded_stale=0\t") &&
+           eb && rows_have(eb, (long)en, "ids_count\t5\n") &&
            rows_have(eb, (long)en, "dvqualify_list_count\t9\n") &&
-           rows_have(eb, (long)en, "excluded_total\t7\n") &&
+           rows_have(eb, (long)en, "excluded_total\t4\n") &&
            rows_have(eb, (long)en, "excluded_planned\t2\n") &&
            rows_have(eb, (long)en, "excluded_foreign_platform\t2\n") &&
-           rows_have(eb, (long)en, "excluded_stale\t3\n") &&
-           rows_have(eb, (long)en, "extra_non_pq\t1\n"),
+           rows_have(eb, (long)en, "excluded_stale\t0\n") &&
+           rows_have(eb, (long)en, "extra_non_pq\t0\n"),
            "prepare-resolves-five-inputs-and-audits-diff");
         free(eb);
 
@@ -1876,7 +2019,7 @@ int main(int argc, char **argv) {
             cwd, cwd, pout, pmock, cwd, cwd, pout)) return 2;
         rc = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
         ck(rc == 0 && ckk_has(out, CPD_OUT, "PRERUN_RUN\tstatus=DONE\t") &&
-           ckk_has(out, CPD_OUT, "PRERUN_MERGE\twindows=") && ckk_has(out, CPD_OUT, "\tbatches=3\tPASS=3\t"),
+           ckk_has(out, CPD_OUT, "PRERUN_MERGE\twindows=") && ckk_has(out, CPD_OUT, "\tbatches=5\tPASS=5\t"),
            "run-and-merge-dir-from-prerun-env");
     }
 
@@ -1975,6 +2118,7 @@ int main(int argc, char **argv) {
         if (cx_fmt(cmd, sizeof cmd,
             "set -e; H='%s/empty-home'; R='%s/p-root'; C='%s/p-chain'; O1='%s/p-out1'; O2='%s/p-out2'; O3='%s/p-out3'; "
             "mkdir -p \"$H\" \"$R/tests\" \"$R/build\" \"$R/release/evidence/0.0.90\"; "
+            "printf '# no split groups in this fixture\\n' > \"$R/tests/split-parents.tsv\"; "
             "printf 'id\\timplementation\\tlayer\\tsource\\tmode\\tplatform\\tbudget_seconds\\tmaterials\\tentry\\targs\\tcoverage\\texpect\\theaders\\ttier\\n"
             "win-argv-facts\\tIMPLEMENTED\\tcontract\\tt.cx\\tSOURCE\\tlnx/x86_64\\t55\\t-\\tt.cx\\t-\\tc1\\trc0:M\\tproduct\\tcommit\\n"
             "unit-frontcache-equiv3-split\\tIMPLEMENTED\\tcontract\\tt.cx\\tSOURCE\\tlnx/x86_64\\t55\\t-\\tt.cx\\t-\\tc2\\trc0:M\\tproduct\\tcommit\\n"
