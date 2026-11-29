@@ -491,14 +491,14 @@ static int child(char **argv, char **env, int seconds, np_result *result) {
 }
 
 static int stream_driver(char **argv, int lock, long seconds, char window[16]) {
-    char fd[24];
-    const char *key = "UNISACC_PRERUN_LOCK_FD";
-    if (sy_env(key) || cx_fmt(fd, sizeof fd, "%d", lock) || sy_setenv(key, fd, 1)) return 2;
+    const char *key = "UNISACC_PRERUN_LOCK_STDIN";
+    if (sy_env(key) || sy_setenv(key, "1", 1)) return 2;
     sy_spawn_t opts;
     sy_child_t job;
     sy_spawn_init(&opts);
     opts.argv = argv;
-    opts.in_fd = SY_STDIO_NULL;
+    /* The native runner closes nonstandard descriptors before tool entry. */
+    opts.in_fd = lock;
     opts.out_fd = SY_STDIO_PIPE;
     opts.pgroup = -1;
     opts.deadline_ms = seconds * 1000;
@@ -594,6 +594,39 @@ static int quiet_fixture(void) {
     fclose(fp);
     return ok;
 }
+static int launcher_resume_fixture(void) {
+    char candidate[4400], review[4400], mock[4400], marker[4400], strict[4400];
+    char seed[1024], pin[64], before[65], after[65], window[16] = "";
+    if (sy_realpath("./unisacc.com", candidate, sizeof candidate) < 0 ||
+        pm_sha(candidate, 256L << 20, digest) ||
+        cx_fmt(review, sizeof review, "%s/review.tsv", out) || pm_sha(review, 4096, policy[0].evidence_sha) ||
+        cx_fmt(mock, sizeof mock, "%s/mock.sh", out) ||
+        cx_fmt(marker, sizeof marker, "%s/done.W0000", out) ||
+        cx_fmt(strict, sizeof strict, "%s/strict-W0000.tsv", out) ||
+        cx_fmt(pin, sizeof pin, "%s\n", revision) ||
+        cx_fmt(seed, sizeof seed,
+               "# source=%s\ndemo\tproduct-qualification\tFAIL\t1\t%s\t10\t1.0\t0\t-\n"
+               "RAW\tBATCH_RUN\tid=demo\tstatus=FAIL\trc=1\ttransport=0\tcandidate=%s\tassertions=1\n",
+               revision, digest, digest) ||
+        sy_unlink(marker) || sy_unlink(strict) ||
+        !fixture_put(".no-purge", "fixture\n") || !fixture_put("frozen-source.rev", pin) ||
+        !fixture_put("strict-fixture.tsv", seed) ||
+        !fixture_put("mock.sh", "#!/bin/sh\ncp strict-fixture.tsv \"$5\" || exit 2\nexit 1\n"))
+        return 0;
+    char *run[] = {"sh", "./unisacc.com", "tools/prerun-drive.cx", "--", "run",
+                   "--root", out, "--candidate", candidate, "--out", out,
+                   "--resume", "--no-keep-going", "--mock-runner", mock, 0};
+    int lock = pm_lock(out, -1, 0);
+    if (lock < 0) return 0;
+    int ok = stream_driver(run, lock, 40, window) == 1 && !strcmp(window, "W0000") &&
+             !pm_sha(strict, 4L << 20, before) && mark_window(window) &&
+             stream_driver(run, lock, 15, window) == 0 && !window[0] &&
+             !pm_verify_marker(marker, strict, "W0000", revision, digest) &&
+             !pm_sha(strict, 4L << 20, after) && !strcmp(before, after);
+    sy_close(lock);
+    return ok;
+}
+
 static int self_test(void) {
     static const char rev[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     char sha[65] = {0};
@@ -624,9 +657,9 @@ static int self_test(void) {
     char window[16];
     fixture_result("real-stop-raw-tabs-parsed", read_stop(stop, window, sizeof window) &&
                    !strcmp(window, "W0000") && !strcmp(stop_id, "demo"), &failed);
-    int lock = pm_lock(out, -1, 1);
+    int lock = pm_lock(out, -1, 0);
     char *progress_child[] = {"sh", "-c",
-        "test -e /proc/self/fd/\"$UNISACC_PRERUN_LOCK_FD\" || exit 2; "
+        "test \"$UNISACC_PRERUN_LOCK_STDIN\" = 1 && test -f /proc/self/fd/0 || exit 2; "
         "printf 'PRERUN_PROGRESS\\twindows=1\\n'; "
         "printf 'PRERUN_STOP\\tbatch=demo\\tretries=2\\twindow=W0000\\traw=demo\\tFAIL\\n'; exit 1", 0};
     window[0] = 0;
@@ -703,6 +736,7 @@ static int self_test(void) {
     fixture_result("authorized-launcher-repair-restores-link", launcher(1) && launcher(0), &failed);
     fixture_result("launcher-changed-bytes-refused", fixture_put("unisacc.com", "different fixture\n") &&
         !launcher(1) && fixture_put("unisacc.com", "fixture\n") && launcher(0), &failed);
+    fixture_result("ape-launcher-stop-mark-resume", launcher_resume_fixture(), &failed);
     fixture_result("quiet-list-omits-superseded-incomplete", quiet_fixture(), &failed);
     fixture_result("fixture-cleanup", !sy_remove_all(out), &failed);
     printf("PRERUN_RUN_SELFTEST\tfailed=%d\n", failed);
@@ -767,12 +801,8 @@ int main(int argc, char **argv) {
                        "--candidate", (char *)candidate, "--out", out, "--resume", "--no-keep-going", 0};
         long left = deadline - sy_wall_s();
         if (left < 1) { rc = refuse("prerun-deadline"); break; }
-        if (pm_lock(out, lock, 1) < 0) { rc = refuse("run-lock-transfer"); break; }
         char window[16] = "";
         rc = stream_driver(run, lock, left, window);
-        if (pm_lock(out, lock, 0) < 0) {
-            rc = refuse("run-lock-transfer-return"); break;
-        }
         int resume = rc == 1 && window[0] && mark_window(window);
         if (!resume) break;
         if (!progress(0)) { rc = refuse("progress"); break; }

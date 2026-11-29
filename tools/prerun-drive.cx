@@ -17,6 +17,7 @@
 #pragma unisa use sys.proc
 #pragma unisa use sys.sig
 #pragma unisa use sys.env
+#pragma cx use sys.fd
 #pragma unisa use sys.time
 #pragma unisa use sys.sha
 #pragma unisa use sysx.process
@@ -2308,7 +2309,20 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
     const char *eff_root = root;
     frozen_root[0] = 0;
     frozen_rev[0] = 0;
-    if (pd_freeze_source_root(root, out_dir, frozen_root, sizeof frozen_root, frozen_rev, sizeof frozen_rev) == 0 &&
+    char mock_rev[PD_PW];
+    unsigned char *mock_bytes = 0;
+    int64_t mock_len = 0;
+    if (mock_runner && !tx_eqz(cand, "-") &&
+        !cx_fmt(mock_rev, sizeof mock_rev, "%s/frozen-source.rev", out_dir) &&
+        !sy_read_file(mock_rev, &mock_bytes, &mock_len, 64) &&
+        mock_len == 41 && mock_bytes[40] == '\n') {
+        mock_bytes[40] = 0;
+        if (pm_hex((char *)mock_bytes, 40))
+            cx_fmt(frozen_rev, sizeof frozen_rev, "%s", mock_bytes);
+    }
+    mm_free(mock_bytes);
+    if (!frozen_rev[0] &&
+        pd_freeze_source_root(root, out_dir, frozen_root, sizeof frozen_root, frozen_rev, sizeof frozen_rev) == 0 &&
         frozen_root[0] && frozen_rev[0]) {
         eff_root = frozen_root;
         printf("PRERUN_FROZEN_SOURCE\trev=%s\troot=%s\n", frozen_rev, eff_root);
@@ -2384,7 +2398,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         if (resume) {
             int done_stat = sy_lstat(donep, &st);
             if (!done_stat) {
-                if (!mock_runner && !resume_sha[0] && pd_file_sha256_hex(cand, resume_sha)) {
+                if (!tx_eqz(cand, "-") && !resume_sha[0] && pd_file_sha256_hex(cand, resume_sha)) {
                     mm_free(wb); return pd_refuse("done-marker-candidate-unreadable");
                 }
                 const char *why = pm_verify_marker(donep, outp, wid, frozen_rev, resume_sha);
@@ -2760,16 +2774,24 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
 
 static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
     int inherited = -1;
-    const char *lock_arg = getenv("UNISACC_PRERUN_LOCK_FD");
-    if (lock_arg && lock_arg[0]) {
-        int64_t fd;
-        if (tx_to_i64(lock_arg, strlen(lock_arg), 10, &fd) || fd < 3 || fd > 1048576)
+    const char *lock_arg = getenv("UNISACC_PRERUN_LOCK_STDIN");
+    if (lock_arg) {
+        if (strcmp(lock_arg, "1") || unsetenv("UNISACC_PRERUN_LOCK_STDIN"))
             return pd_refuse("prerun-run-lock-descriptor");
-        inherited = (int)fd;
-        unsetenv("UNISACC_PRERUN_LOCK_FD");
+        inherited = sy_dup(0);
+        int idle = sy_open("/dev/null", O_RDONLY | O_CLOEXEC, 0);
+        int ok = inherited >= 3 && idle >= 3 && sy_dup2(idle, 0) == 0;
+        if (idle >= 0) sy_close(idle);
+        if (!ok) {
+            if (inherited >= 0) sy_close(inherited);
+            return pd_refuse("prerun-run-lock-descriptor");
+        }
     }
     int lock = pm_lock(out_dir, inherited, 0);
-    if (lock < 0) return pd_refuse("prerun-run-lock-held");
+    if (lock < 0) {
+        if (inherited >= 0) sy_close(inherited);
+        return pd_refuse("prerun-run-lock-held");
+    }
     pd_lane_interrupted = 0;
     int rc = pd_run_windows(root, cand, out_dir, resume, max_jobs, load_cap, max_retries, lanes, mock_runner, min_free_bytes);
     if (pd_lane_finish() && !rc) rc = 2;
