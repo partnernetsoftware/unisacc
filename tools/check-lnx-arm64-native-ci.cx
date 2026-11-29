@@ -24,6 +24,56 @@ static void chk_lnxci_ck(int cond, const char *name) {
     else { g_fail++; sy_printf("FAIL\tcheck-lnx-arm64-native-ci.%s\n", name); }
 }
 
+static void chk_lnxci_security(const char *yaml) {
+    const char *api = "API_RE=\"^https://api\\\\.github\\\\.com/repos/${REPO_ESC}/releases/assets/[0-9]+$\"";
+    const char *repo = "REPO: ${{ github.repository }}";
+    const char *escape = "REPO_ESC=\"$(printf '%s' \"$REPO\" | sed ";
+    const char *guard = "if ! printf '%s' \"$url\" | grep -Eq \"$API_RE\"; then";
+    int in_jobs=0, fetch=0, writes=0, fetch_writes=0;
+    int checkout=0, checkouts=0, pinned=0, asset_state=0, asset_bad=0;
+    long size = (long)strlen(yaml);
+    for (long at=0; at<size;) {
+        const char *line = yaml+at;
+        long n = tx_chr(line,size-at,'\n'), indent=0;
+        if (n<0) n=size-at;
+        at+=n+1;
+        while (indent<n && line[indent]==' ') indent++;
+        if (indent==n || line[indent]=='#') continue;
+        const char *token=line+indent;
+        long len=n-indent;
+        if (!indent) {
+            in_jobs=tx_same(token,len,"jobs:",5);
+            fetch=0;
+        } else if (in_jobs && indent==2) {
+            fetch=tx_same(token,len,"fetch-draft:",12);
+            checkout=0;
+        }
+        if (tx_same(token,len,"contents: write",15)) {
+            writes++;
+            if (fetch && indent==6) fetch_writes++;
+        }
+        if (indent==6 && tx_prefix(token,len,"- ",2)) {
+            checkout=tx_prefix(token,len,"- uses: actions/checkout@",25);
+            if (checkout) checkouts++;
+        }
+        if (checkout && indent==10 && tx_same(token,len,"persist-credentials: false",26)) {
+            pinned++;
+            checkout=0;
+        }
+        if (!fetch) continue;
+        if (tx_same(token,len,repo,strlen(repo)) && asset_state==0) asset_state=1;
+        if (tx_prefix(token,len,escape,strlen(escape)) && asset_state==1) asset_state=2;
+        if (tx_prefix(token,len,"API_RE=",7)) {
+            if (asset_state==2 && tx_same(token,len,api,strlen(api))) asset_state=3;
+            else asset_bad=1;
+        }
+        if (tx_same(token,len,guard,strlen(guard)) && asset_state==3) asset_state=4;
+    }
+    chk_lnxci_ck(writes==1 && fetch_writes==1, "workflow-write-only-in-fetch-draft");
+    chk_lnxci_ck(checkouts>0 && checkouts==pinned, "workflow-all-checkouts-drop-credentials");
+    chk_lnxci_ck(asset_state==4 && !asset_bad, "workflow-asset-url-same-repository");
+}
+
 static int chk_lnxci_run(char **av, int timeout_s, char *out, long cap) {
     int cut = 0;
     int rc = pr_run_merged(av, timeout_s, out, (int)cap, &cut);
@@ -42,6 +92,27 @@ static int chk_lnxci_elf64_machine(const char *path, unsigned want_machine) {
     if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F' || hdr[4] != 2 || hdr[5] != 1) return 0;
     machine = (unsigned)hdr[18] | ((unsigned)hdr[19] << 8);
     return machine == want_machine;
+}
+
+static int chk_lnxci_sha(const char *path, char sha[65]) {
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    if (sy_read_file(path,&bytes,&n,128 << 20) || !bytes) return 0;
+    int ok = !sy_sha256_hex(bytes,n,sha);
+    mm_free(bytes);
+    return ok;
+}
+
+static int chk_lnxci_image(const char *path, const char *target, const char *source, const char *driver) {
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    char expected[160];
+    if (cx_fmt(expected,sizeof expected,"lnxci-v1:%s:%s:%s\n",source,driver,target) ||
+        sy_read_file(path,&bytes,&n,128 << 20) || !bytes) return 0;
+    long size = (long)strlen(expected);
+    int ok = n >= size && !memcmp(bytes+n-size,expected,size);
+    mm_free(bytes);
+    return ok;
 }
 
 /* Write `[b, e)` span (or inner `'...'` single-quoted body when `unquote=1`) to `dst_path`. */
@@ -80,6 +151,35 @@ static int chk_lnxci_run_sh_env(const char *sh_path, const char *rev, const char
 
 
 int main(int argc, char **argv) {
+    if (argc == 3 && tx_eqz(argv[1], "--workflow-security")) {
+        unsigned char *yaml = 0;
+        int64_t bytes = 0;
+        if (sy_read_file(argv[2], &yaml, &bytes, 65536) || !yaml) return 2;
+        chk_lnxci_security((const char *)yaml);
+        mm_free(yaml);
+        return g_fail != 0;
+    }
+    int prepared = argc==4 && tx_eqz(argv[1],"--prepared") && argv[2][0]=='/' && argv[3][0]=='/';
+    if (argc!=1 && !prepared) return 2;
+    if (prepared) {
+        char source[65],driver[65];
+        int ok = chk_lnxci_sha("tests/lnx-arm64-native-ci.cx",source) &&
+                 chk_lnxci_sha("./unisacc.com",driver) &&
+                 chk_lnxci_image(argv[2],"host",source,driver) &&
+                 chk_lnxci_image(argv[3],"arm64",source,driver);
+        chk_lnxci_ck(ok,"prepared-images-bind-source-and-driver");
+        if (!ok) return 1;
+        char first = source[0];
+        source[0] = first == '0' ? '1' : '0';
+        chk_lnxci_ck(!chk_lnxci_image(argv[2],"host",source,driver) &&
+                     !chk_lnxci_image(argv[3],"arm64",source,driver),
+                     "prepared-stale-source-image-refused");
+        source[0] = first;
+        driver[0] = driver[0] == '0' ? '1' : '0';
+        chk_lnxci_ck(!chk_lnxci_image(argv[2],"host",source,driver) &&
+                     !chk_lnxci_image(argv[3],"arm64",source,driver),
+                     "prepared-stale-driver-image-refused");
+    }
     if (argc == 2 && tx_eqz(argv[1], "--workflow-tail-only")) {
         char *av[] = {"sh", "./unisacc.com", "tools/check-freeze-cut.cx", "--", "--tail-fixture", "lnx", 0}; /* lint:allow R1-product runs the shared read-only tail fixture */
         pr_result r;
@@ -112,8 +212,6 @@ int main(int argc, char **argv) {
     cx_fmt(awk_out, sizeof awk_out, "%s/wf_out.awk", tmp);
     cx_fmt(awk_rcpt, sizeof awk_rcpt, "%s/wf_rcpt.awk", tmp);
 
-    int prepared = argc==4 && tx_eqz(argv[1],"--prepared") && argv[2][0]=='/' && argv[3][0]=='/';
-    if (argc!=1 && !prepared) return 2;
     /* Local verification can supply the same two images compiled serially. */
     {
         char *av_h[] = {"sh", "./unisacc.com", "-O0", "tests/lnx-arm64-native-ci.cx", "-o", bin, 0}; /* lint:allow R1-product compiles host arm64-ci evidence binary */
@@ -377,6 +475,7 @@ int main(int argc, char **argv) {
         int wf_static = 0, wf_chain_awk = 0, wf_out_awk = 0, wf_rcpt_awk = 0;
         if (sy_read_file(".github/workflows/lnx-arm64-native.yml", &wb, &wn, 65536) == 0 && wb) {
             const char *s = (const char *)wb;
+            chk_lnxci_security(s);
             const char *p_fetch = strstr(s, "\n  fetch:\n");
             const char *p_prod = strstr(s, "\n  produce:\n");
             const char *p_judge = strstr(s, "\n  judge:\n");

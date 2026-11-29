@@ -222,7 +222,8 @@ static const char *const m53_nat_p[21] = {
         "compile-lnx-x86_64-stream-s1", "build-x86_64-tapemode-so",
         "x86_64-abi1-so-regression-clean", "x86_64-portable-switch-refused"
     };
-static int lnxci_verify_unit_output(const char *unit, const char *mode, const char *buf, long len) {
+static int lnxci_verify_unit_output(const char *unit, const char *mode, const char *buf, long len,
+                                    unsigned *missing) {
     static const char *const m53_qem_p[21] = {
         "qemu-aarch64-static-present", "build-real-m53-bin2-slice", "build-real-m53-abi1-slice",
         "build-corrupt-slice", "build-swap-slice", "build-mutant-slice",
@@ -260,6 +261,7 @@ static int lnxci_verify_unit_output(const char *unit, const char *mode, const ch
     unsigned int pmask = 0U, smask = 0U, need_pmask = 0U, need_smask = 0U;
     int pass_cnt = 0, skip_cnt = 0, sum_hits = 0;
 
+    if (missing) *missing = 0;
     if (!marker || !pass_pfx || !skip_pfx || !want_sum || !buf || len <= 0) return 1;
     if (buf[len - 1] != '\n') return 1;
     if (strcmp(unit, "m53-s2") == 0) {
@@ -283,8 +285,8 @@ static int lnxci_verify_unit_output(const char *unit, const char *mode, const ch
         if (ll > 0 && buf[i + (long)ll - 1] == '\r') return 1;
         if (ll >= 5 && memcmp(buf + i, "FAIL\t", 5) == 0) return 1;
         if (ll >= pl && memcmp(buf + i, pass_pfx, pl) == 0) {
-            if (lnxci_mark_unique(buf + i + (long)pl, ll - pl, exp_p, want_pass, &pmask) != 0) return 1;
-            pass_cnt++;
+            if (lnxci_mark_unique(buf + i + (long)pl, ll - pl, exp_p, want_pass, &pmask) != 0) pass_cnt = -1;
+            else if (pass_cnt >= 0) pass_cnt++;
         } else if (ll >= sl && memcmp(buf + i, skip_pfx, sl) == 0) {
             const char *nm = buf + i + (long)sl;
             size_t nlen = ll - sl, k = 0;
@@ -294,12 +296,13 @@ static int lnxci_verify_unit_output(const char *unit, const char *mode, const ch
             if (!exp_s || lnxci_mark_unique(nm, k, exp_s, want_skip, &smask) != 0) return 1;
             skip_cnt++;
         } else if (ll >= ml && memcmp(buf + i, marker, ml) == 0) {
-            if (ll != wl || memcmp(buf + i, want_sum, wl) != 0) return 1;
-            sum_hits++;
+            if (ll != wl || memcmp(buf + i, want_sum, wl) != 0) sum_hits = -1;
+            else if (sum_hits >= 0) sum_hits++;
         }
         i = e + 1;
     }
 
+    if (missing && is_nat && exp_p == m53_nat_p) *missing = need_pmask & ~pmask;
     if (sum_hits != 1 || pass_cnt != want_pass || skip_cnt != want_skip) return 1;
     if (pmask != need_pmask || smask != need_smask) return 1;
     return 0;
@@ -331,7 +334,10 @@ static int lnxci_test_native_output(void) {
         if (missing>=0 && missing<21) {
             if (cx_fmt(label,sizeof label,"missing-%s",m53_nat_p[missing])) return 2;
         } else if (cx_fmt(label,sizeof label,"%s",missing<0?"complete-21":missing==21?"old-19":"incomplete-17")) return 2;
-        int ok=lnxci_verify_unit_output("m53-s2","native",out,strlen(out))==(missing>=0);
+        unsigned actual = 0;
+        unsigned expected = missing < 0 ? 0 : missing < 21 ? 1U << missing : 15U << 17;
+        int ok=lnxci_verify_unit_output("m53-s2","native",out,strlen(out),&actual)==(missing>=0) &&
+               actual==expected;
         sy_printf("%s\t%s\n",ok?"PASS":"FAIL",label);
         if (ok) pass++; else fail++;
     }
@@ -619,9 +625,14 @@ static int lnxci_do_judge(const char *rcpt_p, const char *out_p, const char *uni
         sy_eprintf("FAIL\tjudge-read-output\n");
         return 1;
     }
-    if (lnxci_verify_unit_output(unit, mode, (const char *)ob, (long)on) != 0) {
+    unsigned missing = 0;
+    if (lnxci_verify_unit_output(unit, mode, (const char *)ob, (long)on, &missing) != 0) {
         mm_free(ob);
-        sy_eprintf("FAIL\toutput-contract-mismatch\n");
+        if (missing) {
+            for (int k = 0; k < 21; k++)
+                if (missing & (1U << k)) sy_eprintf("FAIL\tsealed-m53-output\t%s\n", m53_nat_p[k]);
+        }
+        else sy_eprintf("FAIL\toutput-contract-mismatch\n");
         return 1;
     }
     mm_free(ob);
@@ -699,14 +710,14 @@ int main(int argc, char **argv) {
 
         if (strcmp(mode, "native") == 0) {
             char *av[] = {"sh", (char *)cand_file, (char *)check_tool, "--", "--native", "--unisacc", (char *)cand_file, 0};
-            run_rc = pr_run_merged(av, 58, out_buf, 65536, &cut);
+            run_rc = pr_run_merged(av, strcmp(unit, "batch-a-s1") == 0 ? 90 : 58, out_buf, 65536, &cut);
         } else {
             char *av[] = {"sh", (char *)cand_file, (char *)check_tool, "--", "--unisacc", (char *)cand_file, 0};
-            run_rc = pr_run_merged(av, 58, out_buf, 65536, &cut);
+            run_rc = pr_run_merged(av, strcmp(unit, "batch-a-s1") == 0 ? 90 : 58, out_buf, 65536, &cut);
         }
 
         out_len = tx_len(out_buf, 65536);
-        all_ok = (!cut && run_rc == 0 && lnxci_verify_unit_output(unit, mode, out_buf, out_len) == 0);
+        all_ok = (!cut && run_rc == 0 && lnxci_verify_unit_output(unit, mode, out_buf, out_len, 0) == 0);
 
         if (sy_write_file(out_p, (const unsigned char *)out_buf, out_len, 0644) != 0) {
             mm_free(out_buf);

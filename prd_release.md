@@ -2,6 +2,8 @@
 
 本文件是 [prd.md](prd.md) 的子文档：只写**怎么发布、CI 怎么跑、踩过什么坑**。当前版本状态见 prd.md §9.1；单次任务进度看会话日志,共享决定与阻塞只写 `prd_mempalace.md`。
 
+冻结后，原生资格工作流的 `tools_commit` 路径门只允许 `tools/`、`.github/`、`plans/`、`build/` 和根目录 Markdown 文件。修改 `tests/lnx-arm64-native-ci.cx` 需要纳入新的冻结源，工作流会拒绝把这类变更作为 `tools_commit` 尾部提交使用。
+
 ## 1. 发布链（顺序即依赖）
 
 | 步 | 动作 | 工具/命令 | 通过判据 |
