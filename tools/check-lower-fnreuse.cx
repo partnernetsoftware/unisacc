@@ -24,7 +24,8 @@
  *         (x86: E8 rel32, E9 rel32); every function between _start and main in tape order is the
  *         library. So: lib_lo = end of that jmp, lib_hi = call target = file offset of main.
  *   (2) a vs b: norm=399, only main differs after address normalisation
- *   (3) b vs c: common - norm = 9 differing segments, listed as DIFF lines
+ *   (3) b vs c: local labels after 131b17e92 confine differences to main and
+ *       __init (the extra string). The v0.1.10 and v0.1.11 RENUM traces agree.
  *   (4) a vs p/a: raw tapes differ only in ".unit " lines (nou of the whole file is identical)
  * Last line: LOWER_FNREUSE<TAB>pairs=3<TAB>failed=N (TAB-separated: run-batch's rc0 marker rule) */
 #pragma unisa use sys.fs
@@ -38,7 +39,10 @@ typedef struct { const char *name; int nlen; const char *p; long n; } Seg;
 static char U[4096], D[4096];
 static int failed = 0;
 
-static void fail(const char *what) { printf("FAIL\t%s\n", what); failed++; }
+static void check(int ok, const char *what) {
+    printf("%s\t%s\n", ok ? "PASS" : "FAIL", what);
+    if (!ok) failed++;
+}
 
 static int sh(const char *cmd) {
     char *argv[4]; sy_spawn_t o; sy_exit_t st;
@@ -187,39 +191,49 @@ int main(void) {
     stage("a"); stage("b"); stage("c"); stage("a2"); stage("p/a");
 
     /* staged path equals the one-shot -o product */
-    { char c[8400]; cx_fmt(c, sizeof c, "sh '%s' b.cx -o b.o", U); if (sh(c)) fail("b.cx -o b.o"); }
+    { char c[8400]; int formatted = cx_fmt(c, sizeof c, "sh '%s' b.cx -o b.o", U) == 0;
+      check(formatted && sh(c) == 0, "b.cx -o b.o"); }
     e1 = slurp("b.elf", &n1); e2 = slurp("b.o", &n2);
     sy_sha256_hex(e1, n1, h1); sy_sha256_hex(e2, n2, h2);
     printf("SHA\tstaged=%.16s oneshot=%.16s\n", h1, h2);
-    if (strcmp(h1, h2)) fail("staged -S|lower|elf sha != -o sha");
+    check(!strcmp(h1, h2), "staged -S|lower|elf sha equals -o sha");
     free(e1); free(e2);
 
     /* (1) a2 vs b */
     lowcmp("a2.low", "b.low", 1, &r);
-    if (r.common != 400) fail("a2/b common != 400");
-    if (r.nou != 399) fail("a2/b nou != 399");
-    if (r.ndiff != 1 || strcmp(r.diff, "main: ")) fail("a2/b differing segments != {main}");
+    check(r.common == 400, "a2/b common segments");
+    check(r.nou == 399, "a2/b equal without .unit");
+    check(r.ndiff == 1 && !strcmp(r.diff, "main: "), "a2/b main-only difference");
     e1 = slurp("a2.elf", &n1); e2 = slurp("b.elf", &n2); nd = 0;
     {
         long lo1 = 0, hi1 = 0, lo2 = 0, hi2 = 0;
         int s1 = libspan(e1, n1, &lo1, &hi1), s2 = libspan(e2, n2, &lo2, &hi2);
-        if (s1 || s2) fail("a2/b elf layout: no text LOAD / _start call main + jmp found");
-        else if (lo1 != lo2 || hi1 != hi2) fail("a2/b elf library region offsets differ");
-        else for (i = lo1; i < hi1; i++) nd += e1[i] != e2[i];
+        check(!s1 && !s2, "a2/b ELF text LOAD and _start sequence");
+        if (!s1 && !s2) {
+            check(lo1 == lo2 && hi1 == hi2, "a2/b ELF library offsets");
+            if (lo1 == lo2 && hi1 == hi2)
+                for (i = lo1; i < hi1; i++) nd += e1[i] != e2[i];
+        }
         printf("ELF\ta2.elf|b.elf\tlibregion=[0x%lx,0x%lx)/[0x%lx,0x%lx) diffbytes=%ld sizes=%ld/%ld\n", lo1, hi1, lo2, hi2, nd, n1, n2);
-        if (nd != 0 || hi1 - lo1 < 0x400) fail("a2/b elf library region differs");
+        check(!s1 && !s2 && lo1 == lo2 && hi1 == hi2 &&
+              nd == 0 && hi1 - lo1 >= 0x400, "a2/b ELF library bytes");
     }
     free(e1); free(e2);
 
     /* (2) a vs b */
     lowcmp("a.low", "b.low", 2, &r);
-    if (r.norm != 399) fail("a/b norm != 399");
-    if (r.ndiff != 1 || strcmp(r.diff, "main: ")) fail("a/b differing segments after normalisation != {main}");
+    check(r.norm == 399, "a/b equal after normalisation");
+    check(r.ndiff == 1 && !strcmp(r.diff, "main: "), "a/b main-only normalised difference");
 
     /* (3) b vs c */
     lowcmp("b.low", "c.low", 2, &r);
     printf("RENUM\tb.low|c.low\tlabelsB=%d labelsC=%d common=%d differing=%d\n", r.ka, r.kb, r.common, r.common - r.norm);
-    if (r.common - r.norm != 9 || r.ndiff != 9) fail("b/c differing segments != 9");
+    const char *expected = "main: __init: ";
+    int expected_count = 0;
+    for (const char *p = expected; *p; p++) expected_count += *p == ' ';
+    check(r.common - r.norm == expected_count && r.ndiff == expected_count,
+          "b/c-renumbered-segment-count");
+    check(!strcmp(r.diff, expected), "b/c-renumbered-segment-list");
 
     /* (4) path copy: only .unit lines differ */
     {
@@ -228,8 +242,8 @@ int main(void) {
         o1 = malloc(n1 + 16); o2 = malloc(n2 + 16);
         w1 = norm((char *)e1, n1, o1, 1); w2 = norm((char *)e2, n2, o2, 1);
         printf("PATH\ta.low|p/a.low\traw_equal=%d nounit_equal=%d\n", n1 == n2 && !memcmp(e1, e2, n1), w1 == w2 && !memcmp(o1, o2, w1));
-        if (n1 == n2 && !memcmp(e1, e2, n1)) fail("path copy: raw tapes identical (no .unit difference observed)");
-        if (!(w1 == w2 && !memcmp(o1, o2, w1))) fail("path copy differs beyond .unit lines");
+        check(n1 != n2 || memcmp(e1, e2, n1), "path copy raw tapes differ");
+        check(w1 == w2 && !memcmp(o1, o2, w1), "path copy equal without .unit");
         free(o1); free(o2); free(e1); free(e2);
     }
 
