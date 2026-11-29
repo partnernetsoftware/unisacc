@@ -6,6 +6,47 @@
 static int freed, nulls, failed;
 static void release(void *p) { if(p) { freed++; mm_free(p); } else nulls++; }
 static void ck(int ok,const char *name) { sy_printf("%s\t%s\n",ok?"PASS":"FAIL",name); if(!ok) failed++; }
+static int owned_field_count(const CxModel *model) {
+    return ((const char *)(model + 1) - (const char *)&model->str) / sizeof model->str;
+}
+
+#define SLOT_CAP 64
+static void *observed_slots[SLOT_CAP];
+static int observed_count;
+
+static void observe_slot(void *pointer) {
+    if (observed_count < SLOT_CAP) observed_slots[observed_count] = pointer;
+    observed_count++;
+}
+
+/* Seed the ABI's pointer suffix independently of cxml_release. The current
+   decoder owns packed storage in addition to its tables. All nested counts
+   stay zero here, so only slot identity and order are observed. */
+static int owned_slot_identities(void) {
+    CxModel model = {0};
+    unsigned long token[SLOT_CAP];
+    void *expected[SLOT_CAP] = {0};
+    char *base = (char *)&model;
+    long start = (char *)&model.str - base;
+    int fields = owned_field_count(&model), next = 1;
+    if (fields < 1 || fields > SLOT_CAP) return 0;
+    for (int i = 0; i < fields; i++) {
+        long offset = start + i * sizeof(void *);
+        char *slot = base + offset;
+        void *value = &token[i];
+        if (mm_copy(slot, sizeof model - offset, &value, sizeof value)) return 0;
+        if (slot == (char *)&model.packed) expected[0] = value;
+        else {
+            if (next >= fields) return 0;
+            expected[next++] = value;
+        }
+    }
+    if (!expected[0] || next != fields) return 0;
+    observed_count = 0;
+    cxml_release(&model, observe_slot);
+    return observed_count == fields && !memcmp(observed_slots, expected, fields * sizeof expected[0]);
+}
+
 int main(void) {
     CxModel m={0}, zero={0};
     m.ns=2; m.nstr=2; m.loaded=1;
@@ -13,7 +54,7 @@ int main(void) {
     m.rowk=mm_zalloc(2*sizeof *m.rowk); m.rowk[1]=mm_alloc(sizeof(int));
     /* Model's owned pointer suffix begins at str. The two allocated vectors
        contribute one callback for each slot, including null entries. */
-    int fields = ((char *)(&m + 1) - (char *)&m.str) / sizeof m.str;
+    int fields = owned_field_count(&m);
     int expected_freed = (m.str != 0) + (m.str[0] != 0) + (m.rowk != 0) + (m.rowk[1] != 0);
     int expected_nulls = fields + m.nstr + m.ns - expected_freed;
     cxml_release(&m,release);
@@ -27,5 +68,6 @@ int main(void) {
     ck(freed==2 && !memcmp(&m,&zero,sizeof m),"flat-arrays");
     m.ns=7; cxml_release(&m,0); ck(m.ns==7,"null-release-no-change");
     cxml_release(0,release); ck(freed==2,"null-model");
+    ck(owned_slot_identities(),"owned-slot-identities");
     sy_printf("CXMODEL_LIFETIME\tfailed=%d\n",failed); return failed?1:0;
 }
