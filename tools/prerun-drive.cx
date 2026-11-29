@@ -1458,29 +1458,28 @@ static int pd_prebuild_layout(const char *root, const char *cand, char *lay_out,
 static int pd_freeze_source_root(const char *root, const char *out_dir,
                                  char *frozen_root, size_t rcap, char *frozen_rev, size_t vcap) {
     char rroot[PD_PW], rout[PD_PW], revf[PD_PW], froot[PD_PW], ghead[PD_PW], why[256];
+    if (vcap < 41) return -1;
     frozen_root[0] = 0;
     frozen_rev[0] = 0;
     pd_mkdirs(out_dir);
-    if (!root || !root[0] || sy_realpath(root, rroot, sizeof rroot) < 0)
-        cx_fmt(rroot, sizeof rroot, "%s", (root && root[0]) ? root : ".");
-    if (!out_dir || !out_dir[0] || sy_realpath(out_dir, rout, sizeof rout) < 0)
-        cx_fmt(rout, sizeof rout, "%s", (out_dir && out_dir[0]) ? out_dir : ".");
+    if (sy_realpath(root && root[0] ? root : ".", rroot, sizeof rroot) < 0 ||
+        sy_realpath(out_dir && out_dir[0] ? out_dir : ".", rout, sizeof rout) < 0) return -1;
     if (cx_fmt(revf, sizeof revf, "%s/frozen-source.rev", rout) ||
         cx_fmt(froot, sizeof froot, "%s/frozen-root", rout) ||
         cx_fmt(ghead, sizeof ghead, "%s/.git/HEAD", froot)) return -1;
     unsigned char *rb = 0; int64_t rn = 0;
-    if (sy_read_file(revf, &rb, &rn, 128) == 0 && rb && rn >= 40) {
-        int valid = 1;
+    int pin_rc = sy_read_file(revf, &rb, &rn, 128);
+    if (pin_rc != -ENOENT) {
+        int valid = !pin_rc && rb && rn == 41 && rb[40] == '\n';
         for (int i = 0; i < 40; i++) {
+            if (!valid) break;
             char c = (char)rb[i];
             if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { valid = 0; break; }
-            if (i + 1 < (int)vcap) frozen_rev[i] = c;
+            frozen_rev[i] = c;
         }
         mm_free(rb);
-        if (valid) frozen_rev[40] = 0;
-        else frozen_rev[0] = 0;
-    } else if (rb) {
-        mm_free(rb);
+        if (!valid) return -1;
+        frozen_rev[40] = 0;
     }
     if (!frozen_rev[0]) {
         np_result gr = {0};
@@ -1497,12 +1496,14 @@ static int pd_freeze_source_root(const char *root, const char *out_dir,
         frozen_rev[40] = 0;
         np_free(&gr);
         char rline[64];
-        cx_fmt(rline, sizeof rline, "%s\n", frozen_rev);
-        sy_write_file(revf, rline, (int64_t)strlen(rline), 0644);
+        if (cx_fmt(rline, sizeof rline, "%s\n", frozen_rev) ||
+            sy_write_atomic(revf, rline, (int64_t)strlen(rline), 0644)) return -1;
     }
     sy_stat_t st;
-    if (sy_lstat(ghead, &st) != 0) {
-        char scmd[8192];
+    int directory = sy_lstat(froot, &st);
+    if (directory != -ENOENT && (directory || st.kind != 'd')) return -1;
+    int state = sy_lstat(ghead, &st);
+    if (state == -ENOENT) {
         /* release/evidence/*-deferred.tsv is historical failure evidence (67 tracked files, 139 DEFERRED rows).
          * A frozen-root is built once per prerun dir and then cloned by every fixture that copies a work dir,
          * so carrying it multiplies history into every count of "deferred now" (measured: 2919 of 2923
@@ -1510,25 +1511,39 @@ static int pd_freeze_source_root(const char *root, const char *out_dir,
          * decisions that read these proofs read REPO/release/evidence/..., not the frozen root, and
          * prerun-inputs already names a missing one as unreadable-in-PV, so pruning them here removes the
          * multiplication without hiding anything.  Counting rule: tools/deferred-census.cx. */
-        if (cx_fmt(scmd, sizeof scmd,
-            "g=$(git -C '%s' rev-parse --path-format=absolute --git-common-dir) && "
-            "rm -rf '%s' && mkdir -p '%s/.git/refs/heads' '%s/.git/refs/tags' && "
-            "git -C '%s' archive --format=tar '%s' -- . ':(exclude,glob)**/release/evidence/**/*-deferred.tsv' | tar -x -C '%s' && "
-            "ln -s \"$g/objects\" '%s/.git/objects' && "
-            "printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n' > '%s/.git/config' && "
-            "printf '%%s\\n' '%s' > '%s/.git/HEAD' && "
-            "{ [ ! -e '%s/unisacc.com' ] || { [ -e '%s/unisacc.com' ] && [ ! -L '%s/unisacc.com' ]; } || ln -sfn '%s/unisacc.com' '%s/unisacc.com'; }",
-            rroot, froot, froot, froot, rroot, frozen_rev, froot, froot, froot, frozen_rev, froot,
-            rroot, froot, froot, rroot, froot)) return -1;
-        char *sv[] = {"sh", "-c", scmd, 0};
+        char stage[PD_PW], tree[PD_PW];
+        if (sy_mkdtemp(rout, ".frozen-source-", stage, sizeof stage)) return -1;
+        if (cx_fmt(tree, sizeof tree, "%s/tree", stage)) { sy_remove_all(stage); return -1; }
+        char script[] =
+            "g=$(git -C \"$1\" rev-parse --path-format=absolute --git-common-dir) && "
+            "mkdir -p \"$3/.git/refs/heads\" \"$3/.git/refs/tags\" && "
+            "git -C \"$1\" archive --format=tar -o \"$4/source.tar\" \"$2\" -- . ':(exclude,glob)**/release/evidence/**/*-deferred.tsv' && "
+            "tar -xf \"$4/source.tar\" -C \"$3\" && ln -s \"$g/objects\" \"$3/.git/objects\" && "
+            "printf '[core]\\n\\trepositoryformatversion = 0\\n\\tfilemode = true\\n\\tbare = false\\n' > \"$3/.git/config\" && "
+            "printf '%s\\n' \"$2\" > \"$3/.git/HEAD\" && "
+            "{ [ ! -L \"$3/unisacc.com\" ] || ln -sfn \"$1/unisacc.com\" \"$3/unisacc.com\"; }";
+        char *sv[] = {"sh", "-c", script, "prerun-freeze", rroot, frozen_rev, tree, stage, 0};
         np_result sr = {0};
         int tr = np_run(sv, 0, 0, 45, &sr, why, sizeof why);
         int ok = (!tr && sr.rc == 0);
         np_free(&sr);
-        if (!ok) return -1;
+        if (ok && sy_lstat(ghead, &st) == -ENOENT) {
+            int target = sy_lstat(froot, &st);
+            ok = (target == -ENOENT || (target == 0 && st.kind == 'd' && !sy_remove_all(froot))) &&
+                 !sy_rename(tree, froot);
+        }
+        int cleaned = sy_remove_all(stage);
+        if (!ok || cleaned) return -1;
+    } else if (state || st.kind != 'f') return -1;
+    unsigned char *head = 0;
+    int64_t n = 0;
+    if (sy_read_file(ghead, &head, &n, 64) || !head || n != 41 ||
+        memcmp(head, frozen_rev, 40) || head[40] != '\n') {
+        free(head);
+        return -1;
     }
-    cx_fmt(frozen_root, rcap, "%s", froot);
-    return 0;
+    free(head);
+    return cx_fmt(frozen_root, rcap, "%s", froot) ? -1 : 0;
 }
 
 /* Verify or stamp `# source=<rev>` in OUTP against FROZEN_REV ( rooted at EFF_ROOT ).
@@ -2324,9 +2339,25 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
     frozen_rev[0] = 0;
     if (pd_freeze_source_root(root, out_dir, frozen_root, sizeof frozen_root, frozen_rev, sizeof frozen_rev) == 0 &&
         frozen_root[0] && frozen_rev[0]) {
+        if (!mock_runner) {
+            char launcher[PD_PW], installed[PD_PW];
+            if (cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", frozen_root) ||
+                cx_fmt(installed, sizeof installed, "%s/unisacc.com", root)) {
+                mm_free(wb); return pd_refuse("frozen-launcher-path");
+            }
+            int present = sy_exists(launcher);
+            if (present < 0 || (!present && (sy_exists(installed) != 1 || sy_symlink(installed, launcher)))) {
+                mm_free(wb); return pd_refuse("frozen-launcher-unavailable");
+            }
+        }
         eff_root = frozen_root;
         printf("PRERUN_FROZEN_SOURCE\trev=%s\troot=%s\n", frozen_rev, eff_root);
         fflush(stdout);
+    } else {
+        char pin[PD_PW];
+        if (!mock_runner || cx_fmt(pin, sizeof pin, "%s/frozen-source.rev", out_dir) || sy_exists(pin) != 0) {
+            mm_free(wb); return pd_refuse("frozen-source-unavailable");
+        }
     }
     {
         int64_t cpos = 0;
