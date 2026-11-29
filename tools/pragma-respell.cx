@@ -1,6 +1,7 @@
 /* Plan or apply the pragma spelling migration over a tracked tree.
  * Dry-run and check only read their input tree. Write first proves that the
- * supplied compiler resolves a real import using the new spelling. */
+ * supplied compiler resolves a real import using the new spelling.
+ * Dry-run and write print advisory hazards from the original bytes. */
 #pragma unisa use sys.fs
 #pragma unisa use sys.env
 #pragma unisa use sys.posix
@@ -27,10 +28,16 @@ typedef struct {
 } PrMatch;
 
 typedef struct {
+    const char *path;
+    long at, line, hits;
+} PrAudit;
+
+typedef struct {
     unsigned char *out;
     long kept, written;
     unsigned mask;
     PrCounts *counts;
+    PrAudit *audit;
 } PrRewrite;
 
 typedef struct {
@@ -144,6 +151,236 @@ static int pr_suffix(const char *path, const char *suffix) {
     return n >= sn && !memcmp(path + n - sn, suffix, sn);
 }
 
+static int pr_digit(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static long pr_quote_end(const unsigned char *s, long at, long n, unsigned char quote) {
+    while (at < n && s[at] != quote && s[at] != '\n') {
+        if (s[at] == '\\' && at + 1 < n) {
+            at++;
+            if (s[at] == '\r' && at + 1 < n && s[at + 1] == '\n') at++;
+        }
+        at++;
+    }
+    return at;
+}
+
+static long pr_literal_length(const unsigned char *s, long at, long end) {
+    long length = 0;
+    while (at < end) {
+        if (s[at++] == '\\' && at < end) {
+            unsigned char esc = s[at++];
+            if (esc == '\n') continue;
+            if (esc == '\r' && at < end && s[at] == '\n') { at++; continue; }
+            if (esc == 'x') {
+                while (at < end && pr_digit(s[at]) >= 0) at++;
+            } else if (esc >= '0' && esc <= '7') {
+                for (int i = 0; i < 2 && at < end && s[at] >= '0' && s[at] <= '7'; i++) at++;
+            }
+        }
+        length++;
+    }
+    return length;
+}
+
+static long pr_audit_line(PrAudit *audit, const unsigned char *s, long at) {
+    while (audit->at < at) if (s[audit->at++] == '\n') audit->line++;
+    return audit->line;
+}
+
+static int pr_has_length(const unsigned char *s, long start, long end, long length, int source) {
+    for (long at = start; at < end;) {
+        if (source && (s[at] == '"' || s[at] == '\'')) {
+            at = pr_quote_end(s, at + 1, end, s[at]);
+            if (at < end) at++;
+            continue;
+        }
+        if (s[at] < '0' || s[at] > '9' || (at > start && (pr_word_char(s[at - 1]) || s[at - 1] == '.'))) {
+            at++;
+            continue;
+        }
+        int base = 10;
+        if (s[at] == '0' && end - at > 1) {
+            unsigned char prefix = s[at + 1];
+            if (prefix == 'x' || prefix == 'X') { base = 16; at += 2; }
+            else if (prefix == 'b' || prefix == 'B') { base = 2; at += 2; }
+            else base = 8;
+        }
+        long value = 0, first = at;
+        int digit;
+        while (at < end && (digit = pr_digit(s[at])) >= 0 && digit < base) {
+            if (value <= length) value = value * base + digit;
+            at++;
+        }
+        if (at == first) continue;
+        while (at < end && (s[at] == 'u' || s[at] == 'U' || s[at] == 'l' || s[at] == 'L')) at++;
+        if (at < end && s[at] == '.' &&
+            (source || (at + 1 < end && s[at + 1] >= '0' && s[at + 1] <= '9'))) continue;
+        if (value == length && (at == end || !pr_word_char(s[at]))) return 1;
+    }
+    return 0;
+}
+
+static void pr_length_hazards(PrAudit *audit, const unsigned char *s, long n,
+                              long match, long length, int source) {
+    long line = pr_audit_line(audit, s, match), start = match;
+    while (start && s[start - 1] != '\n') start--;
+    long nearby = line;
+    for (int i = 0; i < 3 && start; i++) {
+        start--;
+        while (start && s[start - 1] != '\n') start--;
+        nearby--;
+    }
+    for (; start < n && nearby <= line + 3; nearby++) {
+        long end = start;
+        while (end < n && s[end] != '\n') end++;
+        if (pr_has_length(s, start, end, length, source)) {
+            printf("PRAGMA_RESPELL_HAZARD\t%s:%ld\tstale-length\tmatch_line=%ld\told_bytes=%ld\n",
+                   audit->path, nearby, line, length);
+            audit->hits++;
+        }
+        start = end + 1;
+    }
+}
+
+static void pr_audit_span(PrRewrite *r, const unsigned char *s, long n,
+                          const PrMatch *m, int kind, long start, long end) {
+    if (!r->audit || !(r->mask & (1U << kind))) return;
+    while (start < end && pr_horizontal(s[start])) start++;
+    while (end > start && pr_horizontal(s[end - 1])) end--;
+    pr_length_hazards(r->audit, s, n, m->start, end - start, 0);
+}
+
+static void pr_audit_literal(PrRewrite *r, const unsigned char *s, long n,
+                             const PrMatch *m, long start) {
+    if (!r->audit) return;
+    long length = 0, end;
+    int emitted_line = 0;
+    /* Adjacent literals form one byte string, including a split pragma. */
+    do {
+        end = pr_quote_end(s, start, n, '"');
+        length += pr_literal_length(s, start, end);
+        for (long i = start; i + 1 < end; i++) {
+            if (s[i] == '\\') {
+                if (s[i + 1] == 'n') emitted_line = 1;
+                i++;
+            }
+        }
+        if (end == n || s[end] != '"') break;
+        start = end + 1;
+        while (start < n && (pr_horizontal(s[start]) || s[start] == '\n')) start++;
+        if (start == n || s[start] != '"') break;
+        start++;
+    } while (start < n);
+    if (emitted_line) {
+        printf("PRAGMA_RESPELL_HAZARD\t%s:%ld\told-generator-line\n",
+               r->audit->path, pr_audit_line(r->audit, s, m->start));
+        r->audit->hits++;
+    }
+    if (r->mask & (1U << PR_LITERAL)) pr_length_hazards(r->audit, s, n, m->start, length, 1);
+}
+
+static int pr_scanner_name(const unsigned char *s, long n) {
+    const char *formats[] = {"snprintf", "sprintf", "cx_fmt"};
+    const char *names[] = {"strstr", "strcmp", "strncmp", "strcasestr", "strcasecmp",
+                           "memcmp", "memmem", "search", "tx_find", "tx_contains", "tx_same",
+                           "tx_eq", "tx_eqz", "tx_prefix", "file_has", "file_ends_with",
+                           "gk_has_bytes", "find_bytes", "has_bytes"};
+    for (int i = 0; i < (int)(sizeof formats / sizeof formats[0]); i++)
+        if ((long)strlen(formats[i]) == n && !memcmp(s, formats[i], (size_t)n)) return 2;
+    for (int i = 0; i < (int)(sizeof names / sizeof names[0]); i++)
+        if ((long)strlen(names[i]) == n && !memcmp(s, names[i], (size_t)n)) return 1;
+    return n > 7 && !memcmp(s + n - 7, "_search", 7);
+}
+
+static int pr_old_needle(const unsigned char *s, long start, long end) {
+    if (end - start == 5 && !memcmp(s + start, "unisa", 5)) return 1;
+    for (long i = start; i + 5 < end; i++) {
+        if (s[i] != 'u' || (i > start && pr_word_char(s[i - 1])) || memcmp(s + i, "unisa", 5)) continue;
+        long kind = pr_gap(s, i + 5, end, 1);
+        if (kind > i + 5 && (pr_known_kind(s + kind, end - kind) ||
+            (end - kind >= 2 && !memcmp(s + kind, "cx", 2) &&
+             (end == kind + 2 || pr_horizontal(s[kind + 2]))))) return 1;
+    }
+    return 0;
+}
+
+/* Lex call context across lines. Format calls are candidates too: a
+ * formatted needle may only reach the comparison through a variable. */
+static long pr_scan_hazards(const unsigned char *s, long n, const char *path) {
+    PrAudit audit = {path, 0, 1, 0};
+    long depth = 0, scope = 0;
+    int pending = 0, active = 0, negated = 0;
+    for (long at = 0; at < n;) {
+        unsigned char c = s[at++];
+        if (c == '/' && at < n && s[at] == '/') {
+            while (at < n && s[at] != '\n') at++;
+            continue;
+        }
+        if (c == '/' && at < n && s[at] == '*') {
+            at++;
+            while (at + 1 < n && (s[at] != '*' || s[at + 1] != '/')) at++;
+            at = at + 1 < n ? at + 2 : n;
+            continue;
+        }
+        if (c == '\n' || pr_horizontal(c)) continue;
+        if (pr_word_char(c)) {
+            long start = at - 1;
+            while (at < n && pr_word_char(s[at])) at++;
+            pending = pr_scanner_name(s + start, at - start);
+            if (!pending) negated = 0;
+            continue;
+        }
+        if (c == '(') {
+            depth++;
+            if (!scope && pending) { scope = depth; active = negated && pending == 1 ? 3 : pending; }
+        } else if (c == ')') {
+            if (scope == depth) { scope = 0; active = 0; }
+            if (depth) depth--;
+        } else if (c == '"' || c == '\'') {
+            long end = pr_quote_end(s, at, n, c);
+            if (c == '"' && active && pr_old_needle(s, at, end)) {
+                printf("PRAGMA_RESPELL_HAZARD\t%s:%ld\t%s\n", path, pr_audit_line(&audit, s, at - 1),
+                       active == 3 ? "old-absence-needle" :
+                       active == 2 ? "old-scanner-format" : "old-scanner-needle");
+                audit.hits++;
+            }
+            at = end < n ? end + 1 : n;
+        }
+        negated = c == '!' && (at == n || s[at] != '=');
+        pending = 0;
+    }
+    return audit.hits;
+}
+
+static long pr_non_source_hazards(const unsigned char *s, long n, const char *path) {
+    if (!pr_suffix(path, ".tsv") && !pr_suffix(path, ".txt") && !pr_suffix(path, ".golden") &&
+        !pr_suffix(path, ".json") && !pr_suffix(path, ".md")) return 0;
+    PrAudit audit = {path, 0, 1, 0};
+    for (long i = 0; i < n;) {
+        long end = i;
+        while (end < n && s[end] != '\n') end++;
+        for (long at = i; at < end; at++) {
+            PrMatch match;
+            if (s[at] != '#') continue;
+            long bound = at + 1;
+            while (bound < end && s[bound] != '\x60') bound++;
+            if (pr_match(s, at, bound, 0, &match)) {
+                printf("PRAGMA_RESPELL_HAZARD\t%s:%ld\tnon-source-old-spelling\n",
+                       path, pr_audit_line(&audit, s, at));
+                audit.hits++;
+                break;
+            }
+        }
+        i = end + 1;
+    }
+    return audit.hits;
+}
+
 static void pr_take(PrRewrite *r, const unsigned char *s, const PrMatch *m, int kind) {
     r->counts->count[kind]++;
     r->counts->editions += m->edition;
@@ -162,6 +399,7 @@ static void pr_take(PrRewrite *r, const unsigned char *s, const PrMatch *m, int 
 
 static void pr_scan_source(const unsigned char *s, long n, PrRewrite *r) {
     long at = 0;
+    long quoted_start = 0;
     int state = PR_CODE, bol = 1, quoted_bol = 0, adjacent_quote = 0;
     unsigned char quote = 0;
     while (at < n) {
@@ -173,6 +411,13 @@ static void pr_scan_source(const unsigned char *s, long n, PrRewrite *r) {
             PrMatch match;
             if ((directive || literal || comment) && pr_match(s, at, n, literal, &match) &&
                 (!comment || match.edition)) {
+                if (literal) pr_audit_literal(r, s, n, &match, quoted_start);
+                if (comment && r->audit) {
+                    long end = match.end;
+                    while (end < n && s[end] != '\n' && s[end] != '`' &&
+                           (s[end] != '*' || end + 1 == n || s[end + 1] != '/')) end++;
+                    pr_audit_span(r, s, n, &match, PR_DOC, at, end);
+                }
                 pr_take(r, s, &match, directive ? PR_DIRECTIVE : literal ? PR_LITERAL : PR_DOC);
                 at = match.end;
                 bol = quoted_bol = 0;
@@ -214,6 +459,7 @@ static void pr_scan_source(const unsigned char *s, long n, PrRewrite *r) {
                 bol = 0;
                 if (c == '\'' || c == '"') {
                     if (c != '"' || !adjacent_quote) quoted_bol = 1;
+                    if (c == '"' && !adjacent_quote) quoted_start = at + 1;
                     quote = c;
                     state = PR_QUOTED;
                 }
@@ -232,7 +478,7 @@ static long pr_run_end(const unsigned char *s, long at, long end) {
     return at;
 }
 
-static void pr_inline_code(const unsigned char *s, long start, long end, PrRewrite *r) {
+static void pr_inline_code(const unsigned char *s, long n, long start, long end, PrRewrite *r) {
     for (long i = start; i < end;) {
         if (s[i] == '\\' && i + 1 < end) { i += 2; continue; }
         if (s[i] != '`') { i++; continue; }
@@ -247,8 +493,10 @@ static void pr_inline_code(const unsigned char *s, long start, long end, PrRewri
         long first = code;
         while (first < close && pr_horizontal(s[first])) first++;
         PrMatch match;
-        if (first < close && s[first] == '#' && pr_match(s, first, close, 0, &match))
+        if (first < close && s[first] == '#' && pr_match(s, first, close, 0, &match)) {
+            pr_audit_span(r, s, n, &match, PR_DOC, first, close);
             pr_take(r, s, &match, PR_DOC);
+        }
         i = close + ticks;
     }
 }
@@ -273,18 +521,20 @@ static void pr_scan_markdown(const unsigned char *s, long n, PrRewrite *r) {
             fence = 0;
         } else if (fence) {
             PrMatch match;
-            if (first < end && s[first] == '#' && pr_match(s, first, end, 0, &match))
+            if (first < end && s[first] == '#' && pr_match(s, first, end, 0, &match)) {
+                pr_audit_span(r, s, n, &match, PR_DOC, first, end);
                 pr_take(r, s, &match, PR_DOC);
+            }
         } else {
-            pr_inline_code(s, line, end, r);
+            pr_inline_code(s, n, line, end, r);
         }
         line = end + 1;
     }
 }
 
 static long pr_edit_bytes(const unsigned char *s, long n, unsigned char *out,
-                          int markdown, unsigned mask, PrCounts *counts) {
-    PrRewrite r = {out, 0, 0, mask, counts};
+                          int markdown, unsigned mask, PrCounts *counts, PrAudit *audit) {
+    PrRewrite r = {out, 0, 0, mask, counts, audit};
     if (markdown) pr_scan_markdown(s, n, &r);
     else pr_scan_source(s, n, &r);
     if (out) memmove(out + r.written, s + r.kept, (size_t)(n - r.kept));
@@ -479,7 +729,7 @@ static int pr_walk(const char *root, char *inventory, long len, unsigned mask, i
     PrDir *dirs = mm_zalloc((paths + 1) * sizeof *dirs);
     PrEdit *edits = mm_zalloc((paths + 1) * sizeof *edits);
     PrCounts total = {0};
-    long dir_count = 0, edit_count = 0, skipped_archive = 0, skipped_binary = 0, skipped_scope = 0, skipped_history = 0, scanned = 0;
+    long dir_count = 0, edit_count = 0, skipped_archive = 0, skipped_binary = 0, skipped_scope = 0, skipped_history = 0, scanned = 0, hazards = 0;
     int rc = (!dirs || !edits) ? pr_error("allocation", root) : 0;
     for (long i = 0; !rc && i < len;) {
         char *rel = inventory + i, path[PR_PATH], real[PR_PATH];
@@ -510,7 +760,10 @@ static int pr_walk(const char *root, char *inventory, long len, unsigned mask, i
         scanned++;
         PrCounts counts = {0}, residual = {0};
         int markdown = pr_suffix(rel, ".md");
-        long outn = pr_edit_bytes(bytes, n, 0, markdown, mask, &counts);
+        PrAudit audit = {rel, 0, 1, 0};
+        long outn = pr_edit_bytes(bytes, n, 0, markdown, mask, &counts, action == PR_CHECK ? 0 : &audit);
+        if (action != PR_CHECK)
+            hazards += audit.hits + pr_scan_hazards(bytes, n, rel) + pr_non_source_hazards(bytes, n, rel);
         int edited = outn != n;
         counts.files = pr_selected(&counts, (1U << PR_KINDS) - 1) > 0;
         if (pr_dir_add(dirs, &dir_count, rel, &counts))
@@ -523,8 +776,8 @@ static int pr_walk(const char *root, char *inventory, long len, unsigned mask, i
             if (!after) rc = pr_error("rewrite-allocation", rel);
             else {
                 PrCounts rewrites = {0};
-                long wrote = pr_edit_bytes(bytes, n, after, markdown, mask, &rewrites);
-                long repeated = pr_edit_bytes(after, wrote, 0, markdown, mask, &residual);
+                long wrote = pr_edit_bytes(bytes, n, after, markdown, mask, &rewrites, 0);
+                long repeated = pr_edit_bytes(after, wrote, 0, markdown, mask, &residual, 0);
                 if (wrote != outn || repeated != wrote)
                     rc = pr_error("rewrite-is-not-idempotent", rel);
                 if (!rc && details) {
@@ -544,6 +797,7 @@ static int pr_walk(const char *root, char *inventory, long len, unsigned mask, i
         }
         mm_free(bytes);
     }
+    if (action != PR_CHECK) printf("PRAGMA_RESPELL_HAZARDS\tcount=%ld\n", hazards);
     if (!rc && action == PR_WRITE) rc = pr_publish(root, edits, edit_count);
     if (!rc) {
         pr_report_dirs(dirs, dir_count);

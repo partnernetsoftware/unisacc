@@ -294,3 +294,8 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 
 - 首项为 SHA-256 四份副本合并(保留 cx/sys/sha.cx 的 sy_sha256_bytes;C 头副本属 C 基础实现不动)。自成一类产品输入变更,不与 nn 切片迁移同候选(cc 决定,2026-11-29)。
 - 证据与补丁草稿:agy-cage 的 u14-sha256-merge-plan.md 与 u14-sha256-merge.patch(只覆盖两份低风险副本,未应用)。
+
+### v0.1.14 工具侧待办(不占产品单元,不进候选键;cc 2026-11-29 决定,agy-cage 记)
+
+- tools/posix-survey.cx 与 tools/asm-survey.cx:README 中 POSIX 调查(46 个探针、17/29)与内联 asm(4/17)的数字在树内没有可运行的测试工具,只有文字数字;两个工具(共享探针运行器,每探针用 gcc 与 unisacc 各编一次并逐字节比较 stdout 与返回码,带 check 与负控,55 秒分片)。估 2 单元(工具侧)。计划:.work/readme-remeasure-plan.md(agy-cage 工作文档)。
+- nn-oracle 按 abi 分派表扩展(routespan、modelnumber 两行)也属工具侧,与产品单元分开记。
