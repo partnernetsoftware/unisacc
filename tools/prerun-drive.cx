@@ -8,7 +8,8 @@
  *   merge  --in-dir DIR --out DIR [--version VER] [--skip-name FILE]
  *   archive --in-dir RUN_DIR --repo DIR --version V  (after the supervisor closes its log)
  *   g1-dry --root DIR --strict FILE --expected-fail FILE --expected-unmeasured FILE --out DIR [--version VER]
- *   rebase-rev --plan|--execute --from-dir DIR --to-rev COMMIT [--root REPO] [--out NEW_DIR]
+ *   rebase-rev --plan|--execute --from-dir DIR --to-rev COMMIT [--root REPO] [--out DIR]
+ *          (execute: [--resume] [--window-lanes 1..8])
  *   replay --ids-file FILE --evidence-dir DIR --out DIR [--expected-strict FILE] [--expected-g1dry FILE]
  * Batch result lines are kept verbatim. Timed windows can recover missing
  * evidence in single-batch runs, each with its own deadline. */
@@ -1097,7 +1098,9 @@ static void pd_harvest_passed(const char *outp, const char *full_ids,
                 while (p < llen && line[p] != '\t') p++;
                 cols[nc] = line + cs; clens[nc] = p - cs; nc++; p++;
             }
-            if (nc >= 3 && clens[2] == 4 && memcmp(cols[2], "PASS", 4) == 0) {
+            if (nc >= 3 && clens[2] == 4 && memcmp(cols[2], "PASS", 4) == 0 &&
+                (!pd_rebase_run || (nc >= 5 && clens[3] == 1 && cols[3][0] == '0' &&
+                 clens[4] == 64 && !memcmp(cols[4], pd_candidate_sha, 64)))) {
                 for (int wi = 0; wi < nwin; wi++) {
                     if (!passed_flags[wi] && strlen(win_ids[wi]) == (size_t)clens[0] &&
                         memcmp(win_ids[wi], cols[0], (size_t)clens[0]) == 0) {
@@ -1336,7 +1339,11 @@ static int pd_recover_serial(const char *root, const char *cand, const char *out
         if (cx_fmt(part, sizeof part, "%s.z%02d", wid, i + 1) ||
             cx_fmt(outp, sizeof outp, "%s/strict-%s.tsv", out_dir, part) ||
             cx_fmt(done, sizeof done, "%s/done.%s", out_dir, part)) return -1;
-        if (resume && sy_exists(done) == 1 && pd_batch_receipt(outp, ids[i], 0)) continue;
+        if (resume && sy_exists(done) == 1) {
+            int prior = pd_batch_receipt(outp, ids[i], 0);
+            if (prior == 1 || (prior == 2 && (!pd_rebase_run ||
+                (tx_eqz(pd_states[0].status, "FAIL") && pd_expected_red(&pd_states[0]))))) continue;
+        }
         int matched = 0, tries = 0;
         for (int attempt = 1; attempt <= max_retries; attempt++) {
             tries = attempt;
@@ -1361,7 +1368,8 @@ static int pd_recover_serial(const char *root, const char *cand, const char *out
                    ids[i], tries, part, pd_states[0].raw_line);
             return 2;
         }
-        int allow_keep = (pd_keep_going == 2) || (pd_keep_going >= 1 && matched == 2 && tx_eqz(pd_states[0].status, "UNKNOWN"));
+        int allow_keep = !pd_rebase_run && ((pd_keep_going == 2) ||
+            (pd_keep_going >= 1 && matched == 2 && tx_eqz(pd_states[0].status, "UNKNOWN")));
         if (matched && (matched == 1 || allow_keep)) {
             if (sy_write_atomic(done, "SERIAL_DONE\n", 12, 0644)) return -1;
             if (matched == 2) {
@@ -2255,6 +2263,8 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
     pd_run_batch_ms = 0;
     pd_run_measured_wins = 0;
     if (!sr_no_purge_pinned(out_dir)) return pd_refuse("evidence-not-pinned");
+    if (!pd_rebase_run && (cx_fmt(wpath, sizeof wpath, "%s/rebase.lock", out_dir) ||
+        sy_exists(wpath) != 0)) return pd_refuse("prerun-use-rebase-resume");
     if (!root || !root[0]) root = ".";
     if (sy_realpath(root, real_root, sizeof real_root) > 0 && real_root[0]) root = real_root;
     if (cx_fmt(wpath, sizeof wpath, "%s/windows.tsv", out_dir) || sy_read_file(wpath, &wb, &wn, 4 << 20))
@@ -2679,6 +2689,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
                 }
                 if (pd_keep_going == 2 || (pd_keep_going >= 1 && only_unknown)) {
                     win_final_rc = rc;
+                    if (pd_rebase_run) { incomplete++; break; }
                     if (timed) {
                         int missing = 0;
                         for (int i = 0; i < nwin; i++) {
@@ -3769,7 +3780,7 @@ static int pd_rebase_evidence(const char *dir, const char *rev, const char *sha,
                     pd_states[idx].seen = 1;
                     const char *state = "RERUN";
                     if (bound && status && !strncmp(status, row_identity, strlen(row_identity))) state = "PASS";
-                    else if (bound && stamp_base && pd_rebase_expected(p, end ? end + 1 : 0, sha)) state = "EXPECTED_FAIL";
+                    else if (bound && pd_rebase_expected(p, end ? end + 1 : 0, sha)) state = "EXPECTED_FAIL";
                     cx_fmt(pd_states[idx].status, sizeof pd_states[idx].status, "%s", state);
                 }
             }
@@ -3781,6 +3792,12 @@ static int pd_rebase_evidence(const char *dir, const char *rev, const char *sha,
             size_t k = header ? (size_t)(header - bytes) + strlen(source) : 0;
             char base[64]; cx_fmt(base, sizeof base, " base=%s", stamp_base);
             size_t extra = strlen(base);
+            if (header && !strncmp(bytes + k, " base=", 6)) {
+                int same = !strncmp(bytes+k, base, extra) && (bytes[k+extra]==' ' || bytes[k+extra]=='\n');
+                free(bytes);
+                if (!same || !had_bound) return pd_refuse("rebase-stamp-provenance");
+                continue;
+            }
             char *stamped = malloc(n + extra + 1);
             if (!had_bound || !k || !stamped) { free(bytes); free(stamped); return pd_refuse("rebase-stamp-provenance"); }
             if (mm_copy(stamped, n+extra+1, bytes, k) ||
@@ -3865,12 +3882,105 @@ static int pd_rebase_guard(const char *repo, const char *from, const char *to, c
     return 0;
 }
 
+static int pd_rebase_digest(const char *dir, const char *name, int optional, char digest[65]) {
+    char path[PD_PW];
+    sy_stat_t st;
+    if (cx_fmt(path, sizeof path, "%s/%s", dir, name)) return -1;
+    int rc = sy_lstat(path, &st);
+    if (rc == -ENOENT && optional) { cx_fmt(digest, 65, "-"); return 0; }
+    if (rc || st.kind != 'f') return -1;
+    return pd_file_sha256_hex(path, digest);
+}
+
+static int pd_rebase_identity(const char *from, const char *out, const char *base,
+                              const char *target, const char *sha, int lanes, int resume) {
+    char path[PD_PW], original[PD_PW], data[PD_PW+512];
+    char plan[65], windows[65], policy[65], original_policy[65];
+    if (sy_realpath(from, original, sizeof original) < 0 || strpbrk(original, "\t\r\n") ||
+        cx_fmt(path, sizeof path, "%s/rebase.identity", out) ||
+        pd_rebase_digest(out, "rebase-plan.tsv", 0, plan) ||
+        pd_rebase_digest(out, "windows.tsv", 1, windows) ||
+        pd_rebase_digest(from, "expected-fail.tsv", 1, original_policy) ||
+        pd_rebase_digest(out, "expected-fail.tsv", 1, policy) || strcmp(policy, original_policy) ||
+        cx_fmt(data, sizeof data, "rebase-v1\nfrom\t%s\nbase\t%s\ntarget\t%s\nape_sha256\t%s\nlanes\t%d\nplan\t%s\nwindows\t%s\npolicy\t%s\n",
+               original, base, target, sha, lanes, plan, windows, policy)) return -1;
+    if (!resume) return sy_write_atomic(path, data, strlen(data), 0600);
+    unsigned char *prior = 0;
+    int64_t size = 0;
+    int rc = sy_read_file(path, &prior, &size, sizeof data);
+    int same = !rc && prior && size == strlen(data) && !memcmp(prior, data, size);
+    free(prior);
+    return same ? 0 : -1;
+}
+
+static int pd_rebase_same_plan(FILE *planned, const char *dir) {
+    char path[PD_PW];
+    if (cx_fmt(path, sizeof path, "%s/rebase-plan.tsv", dir)) return 0;
+    FILE *saved = fopen(path, "r");
+    int same = 0;
+    if (saved) {
+        char a[2048], b[2048];
+        rewind(planned);
+        size_t n;
+        do {
+            n = fread(a, 1, sizeof a, planned);
+            size_t m = fread(b, 1, sizeof b, saved);
+            same = n == m && !memcmp(a, b, n) && !ferror(planned) && !ferror(saved);
+        } while (same && n == sizeof a);
+        fclose(saved);
+    }
+    return same;
+}
+
+/* A done marker from an interrupted process is only a hint. Validate the
+ * completed evidence before letting the normal resume path skip a window. */
+static int pd_rebase_resume_windows(const char *dir, const char *target, const char *sha) {
+    char path[PD_PW];
+    unsigned char *windows = 0;
+    int64_t n = 0, pos = 0;
+    if (cx_fmt(path, sizeof path, "%s/expected-fail.tsv", dir)) return -1;
+    int exists = sy_exists(path);
+    if (exists < 0 || (exists && !(pd_expected_rows = cx_read(path, 0)))) return -1;
+    int rc = pd_rebase_evidence(dir, target, sha, 0);
+    free(pd_expected_rows);
+    pd_expected_rows = 0;
+    if (rc || cx_fmt(path, sizeof path, "%s/windows.tsv", dir) ||
+        sy_read_file(path, &windows, &n, 4 << 20)) return -1;
+    PdWindow w;
+    while ((rc = pd_next_window(windows, n, &pos, dir, &w)) == 1) {
+        if (!strcmp(w.phase, "prebuild-self")) continue;
+        exists = sy_exists(w.done);
+        if (!exists) continue;
+        if (exists < 0) { rc = -1; break; }
+        int terminal = 1;
+        for (char *id = w.ids; id && *id;) {
+            char *next = strchr(id, ',');
+            if (next) *next++ = 0;
+            int idx = pd_state_find(id);
+            if (idx < 0 || !pd_states[idx].seen ||
+                (strcmp(pd_states[idx].status, "PASS") && strcmp(pd_states[idx].status, "EXPECTED_FAIL"))) {
+                terminal = 0; break;
+            }
+            id = next;
+        }
+        if (!terminal) {
+            /* Existing final evidence must never be silently reopened. */
+            if (cx_fmt(path, sizeof path, "%s/run.done", dir) || sy_exists(path) != 0 ||
+                sy_unlink(w.done)) { rc = -1; break; }
+        }
+    }
+    free(windows);
+    return rc;
+}
+
 static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg, const char *to_rev,
-                                  const char *root_arg, const char *out_dir, int plan_mode) {
+                                  const char *root_arg, const char *out_dir, int plan_mode, int resume, int lanes) {
     char from_rev[64] = {0}, repo[PD_PW] = {0};
     const int execute = plan_mode == 2;
     char sha[65] = {0}, candidate[PD_PW], chain[PD_PW], count[32], frozen[PD_PW] = {0};
     if (!plan_mode) return pd_refuse("rebase-rev-requires-plan-or-execute");
+    if (!execute && (resume || lanes)) return pd_refuse("rebase-execution-options-require-execute");
+    if (!lanes) lanes = 1;
     if (!from_dir || !from_dir[0] || !to_rev || !to_rev[0]) return pd_refuse("rebase-rev-requires-from-dir-and-to-rev");
     { sy_stat_t st; if (sy_stat(from_dir, &st) || st.kind != 'd') return pd_refuse("missing-from-dir"); }
     if (!root_arg || !root_arg[0]) root_arg = ".";
@@ -3978,11 +4088,34 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
         }
         if (pd_rebase_guard(repo, from_rev, to_rev, chain, cfiles, ncf)) { free(dout); return 2; }
         char p[PD_PW], line[64], expected[64];
-        if (!out_dir || sy_mkdir(out_dir, 0700)) { free(dout); return pd_refuse("execute-requires-new-output"); }
-        if (sr_pin_no_purge(out_dir)) { free(dout); return pd_refuse("evidence-not-pinned"); }
-        if (pd_rebase_copy_policy(from_dir, out_dir)) { free(dout); return pd_refuse("rebase-expected-policy"); }
+        if (!out_dir || (!resume && sy_mkdir(out_dir, 0700))) { free(dout); return pd_refuse("execute-requires-new-output"); }
+        if (resume && pd_rebase_identity(from_dir, out_dir, from_rev, to_rev, sha, lanes, 1)) {
+            free(dout); return pd_refuse("rebase-resume-identity");
+        }
+        if (cx_fmt(p, sizeof p, "%s/rebase.lock", out_dir)) { free(dout); return pd_refuse("rebase-lock"); }
+        /* Keep the lock until this one-command process exits. Workers must not inherit it. */
+        int lockfd = sy_open(p, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (lockfd < 0 || sy_flock(lockfd, 6)) { free(dout); return pd_refuse("rebase-lock"); }
+        if (resume && pd_rebase_identity(from_dir, out_dir, from_rev, to_rev, sha, lanes, 1)) {
+            free(dout); return pd_refuse("rebase-resume-identity");
+        }
+        if ((!resume && sr_pin_no_purge(out_dir)) || !sr_no_purge_pinned(out_dir)) {
+            free(dout); return pd_refuse("evidence-not-pinned");
+        }
+        if (!resume && pd_rebase_copy_policy(from_dir, out_dir)) { free(dout); return pd_refuse("rebase-expected-policy"); }
+        if (resume) {
+            const char *names[] = {"frozen-source.rev", "frozen-root/.git/HEAD"};
+            for (int i = 0; i < 2; i++) {
+                if (cx_fmt(p, sizeof p, "%s/%s", out_dir, names[i])) { free(dout); return pd_refuse("rebase-target-freeze"); }
+                size_t n = 0;
+                char *rev = cx_read(p, &n);
+                int same = rev && n == 41 && !memcmp(rev, to_rev, 40) && rev[40]=='\n';
+                free(rev);
+                if (!same) { free(dout); return pd_refuse("rebase-target-freeze"); }
+            }
+        }
         if (cx_fmt(p, sizeof p, "%s/frozen-source.rev", out_dir) || cx_fmt(line, sizeof line, "%s\n", to_rev) ||
-            sy_write_file(p, line, strlen(line), 0644) ||
+            (!resume && sy_write_file(p, line, strlen(line), 0644)) ||
             pd_freeze_source_root(repo, out_dir, frozen, sizeof frozen, expected, sizeof expected) || strcmp(expected, to_rev)) {
             free(dout); return pd_refuse("rebase-target-freeze");
         }
@@ -4035,8 +4168,8 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
             return pd_refuse("out-dir-equals-from-dir");
         }
         if (!strcmp(from_dir, out_dir)) return pd_refuse("out-dir-equals-from-dir");
-        sy_mkdir_all(out_dir, 0755);
-        if (cx_fmt(op, sizeof op, "%s/rebase-plan.tsv", out_dir) || !(pf = fopen(op, "w"))) {
+        if (!resume) sy_mkdir_all(out_dir, 0755);
+        if (cx_fmt(op, sizeof op, "%s/rebase-plan.tsv", out_dir) || !(pf = resume ? tmpfile() : fopen(op, "w"))) {
             return pd_refuse("cannot-write-rebase-plan");
         }
         fprintf(pf, "batch\taction\n");
@@ -4058,7 +4191,11 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
             n_rerun++;
         }
     }
-    if (pf && (ferror(pf) || fclose(pf))) return pd_refuse("write-rebase-plan");
+    if (pf) {
+        int bad = ferror(pf) || fflush(pf);
+        if (!bad && resume && !pd_rebase_same_plan(pf, out_dir)) bad = 1;
+        if (fclose(pf) || bad) return pd_refuse(resume ? "rebase-resume-plan" : "write-rebase-plan");
+    }
     printf("PRERUN_REBASE_PLAN_UNCOVERED\titems=over-256-files-conservative-rerun,unregistered-batch\n");
     printf("PRERUN_REBASE_PLAN\tfrom_rev=%s\tto_rev=%s\tchanged_files=%d\treuse=%d\trerun=%d\tmode=%s\n",
            from_rev, to_rev, total_cf, n_reuse, n_rerun, execute ? "execute" : "plan");
@@ -4068,12 +4205,32 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
         int present = sy_exists(launcher);
         if (present < 0 || (!present && sy_symlink(candidate, launcher))) return pd_refuse("frozen-launcher-unavailable");
         pd_nids = n_rerun;
+        pd_plan_lanes = lanes;
+        if (lanes > 1) { pd_has_times = 1; pd_normal_jobs = 1; }
+        if (!resume && n_rerun && pd_build_plan(8, lanes > 1 ? 0 : 1, out_dir))
+            return pd_refuse("rebase-build-windows");
+        if (!resume && pd_rebase_identity(from_dir, out_dir, from_rev, to_rev, sha, lanes, 0))
+            return pd_refuse("rebase-write-identity");
         if (n_rerun) {
-            if (pd_build_plan(8, 1, out_dir)) return pd_refuse("rebase-build-windows");
             pd_keep_going = 2;
             pd_rebase_run = 1;
-            int rc = pd_cmd_run(repo, candidate, out_dir, 0, 8, 0, 2, 1, 0, 0);
-            if (pd_rebase_evidence(out_dir, to_rev, sha, from_rev)) return 2;
+            if (cx_fmt(pd_candidate_sha, sizeof pd_candidate_sha, "%s", sha)) return pd_refuse("rebase-candidate-mismatch");
+            if (resume && pd_rebase_resume_windows(out_dir, to_rev, sha))
+                return pd_refuse("rebase-resume-evidence");
+            char pending[PD_PW], done[PD_PW];
+            if (cx_fmt(pending, sizeof pending, "%s/run.rebase-pending", out_dir) ||
+                cx_fmt(done, sizeof done, "%s/run.done", out_dir)) return pd_refuse("rebase-completion-receipt");
+            int complete = sy_exists(done);
+            if (complete < 0) return pd_refuse("rebase-completion-receipt");
+            int rc = complete ? 0 : pd_cmd_run(repo, candidate, out_dir, resume, 8, 0, 2, lanes, 0, 0);
+            if (complete) {
+                char policy[PD_PW];
+                if (cx_fmt(policy, sizeof policy, "%s/expected-fail.tsv", out_dir)) return pd_refuse("rebase-expected-policy");
+                int present = sy_exists(policy);
+                if (present < 0 || (present && !(pd_expected_rows = cx_read(policy, 0))))
+                    return pd_refuse("rebase-expected-policy");
+            }
+            if (pd_rebase_evidence(out_dir, to_rev, sha, complete ? 0 : from_rev)) return 2;
             if (rc) return rc;
             for (int i = 0; i < pd_nids; i++) {
                 int idx = pd_state_find(pd_ids[i].id);
@@ -4081,9 +4238,7 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
                     (strcmp(pd_states[idx].status, "PASS") && strcmp(pd_states[idx].status, "EXPECTED_FAIL")))
                     return pd_refuse("rebase-rerun-not-pass");
             }
-            char pending[PD_PW], done[PD_PW];
-            if (cx_fmt(pending, sizeof pending, "%s/run.rebase-pending", out_dir) ||
-                cx_fmt(done, sizeof done, "%s/run.done", out_dir) || sy_rename(pending, done)) return pd_refuse("rebase-completion-receipt");
+            if (!complete && sy_rename(pending, done)) return pd_refuse("rebase-completion-receipt");
         }
         printf("PRERUN_REBASE_EXECUTE\tsource=%s\tbase=%s\treuse=%d\trerun=%d\n", to_rev, from_rev, n_reuse, n_rerun);
     }
@@ -4095,7 +4250,7 @@ int main(int argc, char **argv) {
     const char *sub = argv[1];
     if (tx_eqz(sub, "rebase-rev") || tx_eqz(sub, "--rebase-rev")) {
         const char *from_d = 0, *from_r = 0, *to_r = 0, *root_d = 0, *out_d = 0;
-        int plan_mode = 0;
+        int plan_mode = 0, resume = 0, lanes = 0;
         for (int i = 2; i < argc; i++) {
             if (tx_eqz(argv[i], "--from-dir") && i + 1 < argc) from_d = argv[++i];
             else if (tx_eqz(argv[i], "--from-rev") && i + 1 < argc) from_r = argv[++i];
@@ -4104,9 +4259,14 @@ int main(int argc, char **argv) {
             else if ((tx_eqz(argv[i], "--out") || tx_eqz(argv[i], "--dir")) && i + 1 < argc) out_d = argv[++i];
             else if (tx_eqz(argv[i], "--plan") && !plan_mode) plan_mode = 1;
             else if (tx_eqz(argv[i], "--execute") && !plan_mode) plan_mode = 2;
+            else if (tx_eqz(argv[i], "--resume") && !resume) resume = 1;
+            else if (tx_eqz(argv[i], "--window-lanes") && !lanes && i + 1 < argc) {
+                lanes = pd_width(argv[++i], PD_MAX_LANES);
+                if (!lanes) return pd_refuse("invalid-window-lanes");
+            }
             else return pd_refuse("unknown-rebase-rev-arg");
         }
-        return pd_cmd_rebase_rev_plan(from_d, from_r, to_r, root_d, out_d, plan_mode);
+        return pd_cmd_rebase_rev_plan(from_d, from_r, to_r, root_d, out_d, plan_mode, resume, lanes);
     }
     if (tx_eqz(sub, "prepare")) {
         const char *chain_d = 0, *root_d = 0, *ver = 0, *out_d = 0, *ids_f = 0, *times_f = 0, *prio_f = 0, *heavy_f = 0;
