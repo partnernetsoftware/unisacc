@@ -31,6 +31,7 @@
 #pragma unisa use cxlib.toolprep
 #pragma unisa use cxlib.testplan
 #pragma unisa use cxlib.outfmt
+#pragma unisa use cxlib.netpack
 
 #define OUTCAP (1L << 20)
 static int failed;
@@ -394,24 +395,147 @@ static void check_prepared_admission(char *out) {
        "retain-source-and-named-no-producer");
 }
 
+static int prepared_consumer_run(char *const argv[], char *const env[], np_result *r, long deadline) {
+    char why[256] = {0};
+    long seconds = (deadline - sy_now_ms()) / 1000;
+    if (seconds <= 0) return 0;
+    int rc = np_run(argv, root_abs, env, (int)seconds, r, why, sizeof why);
+    if (rc || r->rc || r->timed_out || r->residue || !r->out) {
+        fprintf(stderr, "prepared-consumers: %s transport=%d rc=%d %.500s\n", argv[0], rc, r->rc,
+                   r->err && *r->err ? r->err : why);
+        return 0;
+    }
+    return 1;
+}
+
+/* The inserted branch preserves the exact shared-predicate line. The test
+   distinguishes the mutant by the missing nets result, never by source shape. */
+static int prepared_consumer_mutant(const char *path) {
+    static const char original[] = "        if (!tp_affected_batch(f[1], f[4], f[0], f[7])) continue;\n";
+    static const char skip[] = "        if (!strcmp(f[0],\"nets\")) continue;\n";
+    unsigned char *source = 0;
+    int64_t n = 0;
+    if (sy_read_file("tools/batch-packages-gen.cx", &source, &n, OUTCAP) || !source) return 0;
+    long at = tx_find((char *)source, n, original, sizeof original - 1);
+    np_buf mutant = {0};
+    int ok = 0;
+    if (at >= 0) {
+        at += sizeof original - 1;
+        if (tx_find((char *)source + at, n - at, original, sizeof original - 1) < 0) {
+            np_put(&mutant, (char *)source, at);
+            np_puts(&mutant, skip);
+            np_put(&mutant, (char *)source + at, n - at);
+            ok = !sy_write_atomic(path, mutant.p, mutant.n, 0600);
+        }
+    }
+    free(mutant.p);
+    free(source);
+    return ok;
+}
+
+static int prepared_consumer_roots(const char *dir) {
+    const char *entries[] = {"cxroot.tsv", "cx", "ext", "tools"};
+    for (int i = 0; i < 4; i++) {
+        char target[4400], link[4400];
+        if (cx_fmt(target, sizeof target, "%s/%s", root_abs, entries[i]) ||
+            cx_fmt(link, sizeof link, "%s/%s", dir, entries[i]) ||
+            sy_symlink(target, link)) return 0;
+    }
+    return 1;
+}
+
+static void check_prepared_consumers(char **native) {
+    static const char registry[] =
+        "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+        "nets\tIMPLEMENTED\tinterfaces\ttests/case.cx\tPREPARED\tlnx/x86_64\t55\tnets\t{nets}/case.cx\t-\tmap.fixture\trc0:MAP_FIXTURE\tproduct\tdaily\n"
+        "source-control\tIMPLEMENTED\tinterfaces\ttests/case.cx\tSOURCE\tlnx/x86_64\t55\t-\ttests/case.cx\t-\tmap.fixture\trc0:MAP_FIXTURE\tproduct\tdaily\n";
+    static const char coverage[] =
+        "id\tlayer\timplementation\texpected_or_gap\tsource\n"
+        "map.fixture\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tmap control\ttests/case.cx\n";
+    static const char test_source[] = "int main(void){return 0;}\n";
+    char dir[4096], tests[4400], rows[4400], cov[4400], source[4400], dump[4400], mutant[4400], env_dump[4500];
+    char dump_row[1024];
+    OfMaterial material = {.batch = "nets", .name = "nets", .source = "tools/net-material.cx"};
+    int dump_n = of_fmt_material(dump_row, sizeof dump_row, &material, 0, 0);
+    if (sy_mkdtemp("/tmp", "prepared-consumers-", dir, sizeof dir)) { ck(0, "prepared-consumers-fixture"); return; }
+    int setup = dump_n > 0 &&
+        !cx_fmt(tests,sizeof tests,"%s/tests",dir) && !mkdir(tests,0700) &&
+        !cx_fmt(rows,sizeof rows,"%s/batches.tsv",tests) &&
+        !cx_fmt(cov,sizeof cov,"%s/coverage.tsv",tests) &&
+        !cx_fmt(source,sizeof source,"%s/case.cx",tests) &&
+        !cx_fmt(dump,sizeof dump,"%s/material.dump",dir) &&
+        !cx_fmt(mutant,sizeof mutant,"%s/batch-packages-mutant.cx",dir) &&
+        !cx_fmt(env_dump,sizeof env_dump,"UNISACC_DAILY_READY_DUMP_SEAM=%s",dump) &&
+        !sy_write_atomic(rows,registry,sizeof registry-1,0600) &&
+        !sy_write_atomic(cov,coverage,sizeof coverage-1,0600) &&
+        !sy_write_atomic(source,test_source,sizeof test_source-1,0600) &&
+        !sy_write_atomic(dump,dump_row,dump_n,0600);
+    ck(setup, "prepared-consumers-fixture");
+    if (setup) {
+        long deadline = sy_now_ms() + 53000;
+        np_result result = {0};
+        char *batch[] = {"sh",prod_abs,"tools/batch-packages-gen.cx","--","--query","--registry",rows,0};
+        char *daily[] = {"sh",prod_abs,"tools/daily-ready.cx","--","--item","families","--root",dir,0};
+        char *daily_env[] = {env_dump,0};
+        char *s9[] = {"sh",prod_abs,"tools/s9-nightly.cx","--","--map-controls",dir,0};
+        char *batch_native[] = {native ? native[0] : 0,"--query","--registry",rows,0};
+        char *daily_native[] = {native ? native[1] : 0,"--item","families","--root",dir,0};
+        char *s9_native[] = {native ? native[2] : 0,"--map-controls",dir,0};
+        const char *nets = "\nbatch\tnets\t";
+        const char *control = "\nbatch\tsource-control\t";
+        int projected = prepared_consumer_run(native ? batch_native : batch,0,&result,deadline) &&
+                        has(result.out,nets) && has(result.out,control);
+        ck(projected, "prepared-consumers-batch-packages-nets");
+        np_free(&result);
+        ck(prepared_consumer_run(native ? daily_native : daily,daily_env,&result,deadline) &&
+           has(result.out,"READY_ITEM\tfamilies\tok\timplemented=1 refused-dump=0 deferred=0\n"),
+           "prepared-consumers-daily-ready-nets");
+        np_free(&result);
+        ck(prepared_consumer_run(native ? s9_native : s9,0,&result,deadline) &&
+           has(result.out,"S9_MAP_FAMILY\tname=nets\timplementation=IMPLEMENTED\n"),
+           "prepared-consumers-s9-nightly-nets");
+        np_free(&result);
+        batch[2] = mutant;
+        ck(projected && prepared_consumer_roots(dir) && prepared_consumer_mutant(mutant) &&
+           prepared_consumer_run(batch,0,&result,deadline) &&
+           !has(result.out,nets) && has(result.out,control),
+           "prepared-consumers-keep-call-skip-nets-mutant-red");
+        np_free(&result);
+    }
+    ck(!sy_remove_all(dir), "prepared-consumers-cleanup");
+}
+
 int main(int argc, char **argv) {
     static char o[OUTCAP], p[OUTCAP], q[OUTCAP], q2[OUTCAP];
+    char **consumer_tools = 0;
     int rc, rc2;
     {   int k;
         for (k = 1; k < argc; k++) {
             if (tx_eqz(argv[k], "--part") && k + 1 < argc) { part_wanted = argv[++k]; continue; }
+            if (tx_eqz(argv[k], "--consumer-tools") && k + 3 < argc && !consumer_tools) {
+                consumer_tools = &argv[k+1];
+                for (int j = 0; j < 3; j++) if (consumer_tools[j][0] != '/') return 2;
+                k += 3; continue;
+            }
             if(tx_eqz(argv[k],"--native")&&k+1<argc){if(argv[k+1][0]!='/'||setenv("AFFECTED_NATIVE",argv[++k],1))return 2;continue;}
             /* a batch row passes its args as space-free tokens, so a bare part name is the same request */
             if (tx_eqz(argv[k], "all") || tx_eqz(argv[k], "tiers") || tx_eqz(argv[k], "list") || tx_eqz(argv[k], "list2") || tx_eqz(argv[k], "run") || tx_eqz(argv[k], "depth") || tx_eqz(argv[k], "iface") || tx_eqz(argv[k], "iface2") || tx_eqz(argv[k], "sym") || tx_eqz(argv[k], "materials") || tx_eqz(argv[k], "hosttcc") || tx_eqz(argv[k], "assembler") || tx_eqz(argv[k], "roots")) { part_wanted = argv[k]; continue; }
+            if (tx_eqz(argv[k], "prepared-consumers")) { part_wanted = argv[k]; continue; }
             if (tx_eqz(argv[k], "--")) continue;
-            printf("usage: check-affected.cx [--part all|tiers|list|list2|run|materials|hosttcc|depth]\n");
+            printf("usage: check-affected.cx [--part all|tiers|list|list2|run|materials|hosttcc|depth|prepared-admission|prepared-consumers]\n");
             return 2;
         }
     }
+    if (consumer_tools && !tx_eqz(part_wanted,"prepared-consumers")) return 2;
     if (sy_realpath(".", root_abs, sizeof root_abs) < 0) { printf("FAIL\taffected.root\nCHECK_AFFECTED\tfailed=1\n"); return 2; }
     if (cx_fmt(prod_abs, sizeof prod_abs, "%s/unisacc.com", root_abs) || cx_fmt(tool_abs, sizeof tool_abs, "%s/tools/affected.cx", root_abs)) return 2;
     if (tx_eqz(part_wanted,"prepared-admission")) {
         check_prepared_admission(o);
+        printf("CHECK_AFFECTED\tfailed=%d\n",failed);
+        return failed ? 1 : 0;
+    }
+    if (tx_eqz(part_wanted,"prepared-consumers")) {
+        check_prepared_consumers(consumer_tools);
         printf("CHECK_AFFECTED\tfailed=%d\n",failed);
         return failed ? 1 : 0;
     }
