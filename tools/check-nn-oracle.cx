@@ -1,0 +1,120 @@
+/* tools/check-nn-oracle.cx -- check for tools/nn-oracle.cx (routespan 40-key exhaustive oracle + 2 negative controls).
+ *
+ *   sh ./unisacc.com tools/check-nn-oracle.cx -- [ROOT TMPDIR]
+ */
+#pragma unisa use runtime.routespan
+#pragma unisa use sys.fs
+#pragma unisa use sys.proc
+#pragma unisa use text.text
+#pragma unisa use text.fmt
+#pragma unisa use mem.heap
+
+static int failed, assertions;
+
+static void ck(int ok, const char *name) {
+    assertions++;
+    if (!ok) failed++;
+    printf("%s\tcheck-nn-oracle.%s\n", ok ? "PASS" : "FAIL", name);
+}
+
+static void build_routespan_table(char *buf, long cap, int skip_idx, int flip_idx) {
+    long pos = 0;
+    const char *hdr =
+        "#field\tkey\t0\t1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t11\t12\t13\t14\t15\t16\t17\t18\t19\t20\t21\t22\t23\t24\t25\t26\t27\t28\t29\t30\t31\n";
+    (void)hdr;
+    /* 2 fields: grp (0..4) x sub (0..7) = 40 keys (0..39) */
+    const char *h1 = "#field\tgrp\t0\t1\t2\t3\t4\n#field\tsub\t0\t1\t2\t3\t4\t5\t6\t7\n";
+    const char *h2 = "#head\ty\t0,0,0,0\t0,1,0,0\t1,0,0,0\t1,1,0,0\t0\t1\t0,0,0,0,1\t0,1,0,0,1\t0,0,0,0,0\t0,1,0,0,0\t1,1,1,0,0\t1,1,1,1,1\n";
+    long n1 = tx_len(h1, 256), n2 = tx_len(h2, 256);
+    for (long i = 0; i < n1 && pos < cap - 1; i++) buf[pos++] = h1[i];
+    for (long i = 0; i < n2 && pos < cap - 1; i++) buf[pos++] = h2[i];
+    for (int idx = 0; idx < 40; idx++) {
+        char val[64], row[128];
+        if (idx == skip_idx) continue;
+        if (idx < 4) {
+            RsCursor c;
+            rs_reset(&c, (idx >> 1) & 1, idx & 1);
+            if (cx_fmt(val, sizeof val, "%d,%d,%d,%d", c.ready, c.ended, c.count, c.stop)) exit(2);
+        } else if (idx < 8) {
+            RsCursor c; int k = idx - 4;
+            c.ready = 1; c.stop = 0; c.count = (k >> 1) & 1; c.ended = k & 1;
+            if (cx_fmt(val, sizeof val, "%d", rs_ok(&c))) exit(2);
+        } else {
+            RsCursor c; int k = idx - 8;
+            int stop = (k >> 4) & 1, req = (k >> 3) & 1, rdy = (k >> 2) & 1, feq = (k >> 1) & 1, leq = k & 1;
+            c.ready = rdy; c.ended = 0; c.count = 0; c.stop = stop;
+            int ret = rs_take(&c, req ? "r" : "x", feq ? "f" : (leq ? "l" : "m"), "r", "f", leq ? (feq ? "f" : "l") : "z");
+            if (cx_fmt(val, sizeof val, "%d,%d,%d,%d,%d", ret, c.ready, c.count, c.ended, c.stop)) exit(2);
+        }
+        if (idx == flip_idx && cx_fmt(val, sizeof val, "%s", tx_eqz(val, "0") ? "1" : "0")) exit(2);
+        if (cx_fmt(row, sizeof row, "%d\t%d\t%s\n", idx / 8, idx % 8, val)) exit(2);
+        long rl = tx_len(row, 128);
+        for (long i = 0; i < rl && pos < cap - 1; i++) buf[pos++] = row[i];
+    }
+    buf[pos] = 0;
+}
+
+static int run_oracle(const char *root, const char *facts, const char *guest, const char *outd, const char *shard, char *out, int ocap) {
+    char cmd[8192], bnd[4400];
+    char *av[8];
+    int cut = 0;
+    if (cx_fmt(bnd, sizeof bnd, "%s/tools/bound", root)) return 2;
+    if (shard) {
+        if (cx_fmt(cmd, sizeof cmd, "cd %s && sh ./unisacc.com tools/nn-oracle.cx -- --facts %s --guest %s --native cx/runtime/routespan.cx:routespan --abi routespan --out %s --shard %s",
+               root, facts, guest, outd, shard)) return 2;
+    } else {
+        if (cx_fmt(cmd, sizeof cmd, "cd %s && sh ./unisacc.com tools/nn-oracle.cx -- --facts %s --guest %s --native cx/runtime/routespan.cx:routespan --abi routespan --out %s",
+               root, facts, guest, outd)) return 2;
+    }
+    av[0] = bnd; av[1] = "45"; av[2] = "sh"; av[3] = "-c"; av[4] = cmd; av[5] = 0;
+    out[0] = 0;
+    return sy_run(av, out, ocap, &cut);
+}
+
+int main(int argc, char **argv) {
+    const char *root = argc >= 2 ? argv[1] : ".";
+    char tmp[4400], f_ok[4400], g_ok[4400], f_miss[4400], g_flip[4400], o1[4400], o2[4400], o3[4400], o4[4400], o5[4400];
+    char *buf = (char *)mm_alloc(16384), *out = (char *)mm_alloc(8192);
+    if (!buf || !out) return 2;
+    if (argc >= 3) { if (cx_fmt(tmp, sizeof tmp, "%s", argv[2])) return 2; }
+    else { if (cx_fmt(tmp, sizeof tmp, "/tmp/nn-oracle-ck-%d", sy_pid())) return 2; }
+    sy_mkdir_all(tmp, 0700);
+    if (cx_fmt(f_ok, sizeof f_ok, "%s/facts.tsv", tmp) ||
+        cx_fmt(g_ok, sizeof g_ok, "%s/guest.tsv", tmp) ||
+        cx_fmt(f_miss, sizeof f_miss, "%s/facts-miss.tsv", tmp) ||
+        cx_fmt(g_flip, sizeof g_flip, "%s/guest-flip.tsv", tmp) ||
+        cx_fmt(o1, sizeof o1, "%s/out-full", tmp) ||
+        cx_fmt(o2, sizeof o2, "%s/out-s0", tmp) ||
+        cx_fmt(o3, sizeof o3, "%s/out-s1", tmp) ||
+        cx_fmt(o4, sizeof o4, "%s/out-miss", tmp) ||
+        cx_fmt(o5, sizeof o5, "%s/out-flip", tmp)) return 2;
+
+    build_routespan_table(buf, 16384, -1, -1);
+    sy_write_file(f_ok, buf, (int64_t)tx_len(buf, 16384), 0600);
+    sy_write_file(g_ok, buf, (int64_t)tx_len(buf, 16384), 0600);
+
+    build_routespan_table(buf, 16384, 7, -1);
+    sy_write_file(f_miss, buf, (int64_t)tx_len(buf, 16384), 0600);
+
+    build_routespan_table(buf, 16384, -1, 15);
+    sy_write_file(g_flip, buf, (int64_t)tx_len(buf, 16384), 0600);
+
+    int rc = run_oracle(root, f_ok, g_ok, o1, 0, out, 8192);
+    ck(rc == 0 && tx_find(out, tx_len(out, 8192), "equal=40\tdiff=0", 15) >= 0, "full-40-equal");
+
+    rc = run_oracle(root, f_ok, g_ok, o2, "0:20", out, 8192);
+    ck(rc == 0 && tx_find(out, tx_len(out, 8192), "equal=20\tdiff=0", 15) >= 0, "shard-0-20");
+
+    rc = run_oracle(root, f_ok, g_ok, o3, "20:40", out, 8192);
+    ck(rc == 0 && tx_find(out, tx_len(out, 8192), "equal=20\tdiff=0", 15) >= 0, "shard-20-40");
+
+    rc = run_oracle(root, f_miss, g_ok, o4, 0, out, 8192);
+    ck(rc == 2 && tx_find(out, tx_len(out, 8192), "missing-key", 11) >= 0, "neg-missing-key");
+
+    rc = run_oracle(root, f_ok, g_flip, o5, 0, out, 8192);
+    ck(rc == 1 && tx_find(out, tx_len(out, 8192), "diff=1\tfirst_diff=15", 20) >= 0, "neg-changed-guest-ret");
+
+    mm_free(buf); mm_free(out);
+    printf("NN_ORACLE_CHECK\tassertions=%d\tfailed=%d\n", assertions, failed);
+    return failed ? 1 : 0;
+}

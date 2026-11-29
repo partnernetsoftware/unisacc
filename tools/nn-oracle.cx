@@ -1,0 +1,254 @@
+/* tools/nn-oracle.cx -- exhaustive finite-domain oracle (native vs guest vs facts) for v0.1.13 tool-side nn prep.
+ *
+ *   sh ./unisacc.com tools/nn-oracle.cx -- --facts TABLE --guest TAPE --native SOURCE:SYMBOL --abi ID --out NEW_DIR [--shard START:END]
+ *
+ * Reads #field and #head declarations from TABLE, verifies the full Cartesian product (refuses empty domain,
+ * duplicate key, missing key, out-of-domain value, unknown class, or domain > 65536), runs the native symbol
+ * (runtime.routespan for abi=routespan) and guest tape over [START, END), writes receipt.tsv and keys.tsv
+ * into NEW_DIR. Returns 0 when all keys match, 1 on mismatch, 2 on input/refusal/runtime error.
+ */
+#pragma unisa use runtime.routespan
+#pragma unisa use sys.fs
+#pragma unisa use sys.sha
+#pragma unisa use text.text
+#pragma unisa use text.fmt
+#pragma unisa use mem.heap
+
+enum { NO_MAXF = 8, NO_MAXV = 32, NO_MAXC = 64, NO_MAXK = 4096 };
+
+typedef struct {
+    char name[32];
+    char vals[NO_MAXV][32];
+    int nv;
+} NoField;
+
+static NoField no_f[NO_MAXF];
+static int no_nf;
+static char no_cls[NO_MAXC][64];
+static int no_nc;
+static char no_exp[NO_MAXK][64];
+static int no_seen[NO_MAXK];
+static char no_guest[NO_MAXK][64];
+static int no_gseen[NO_MAXK];
+
+static int no_refuse(const char *tag, const char *detail) {
+    fprintf(stderr, "NN_ORACLE\tREFUSE\t%s\t%s\n", tag, detail ? detail : "-");
+    return 2;
+}
+
+static int no_find_val(int fi, const char *s, long n) {
+    int i;
+    for (i = 0; i < no_f[fi].nv; i++) {
+        long vl = tx_len(no_f[fi].vals[i], 32);
+        if (vl == n && tx_same(no_f[fi].vals[i], vl, s, n)) return i;
+    }
+    return -1;
+}
+
+static int no_find_cls(const char *s, long n) {
+    int i;
+    for (i = 0; i < no_nc; i++) {
+        long cl = tx_len(no_cls[i], 64);
+        if (cl == n && tx_same(no_cls[i], cl, s, n)) return i;
+    }
+    return -1;
+}
+
+static int no_split_tabs(const char *line, long len, long *off, long *ln, int cap) {
+    int n = 0;
+    long i = 0, b = 0;
+    while (i <= len) {
+        if (i == len || line[i] == '\t') {
+            if (n < cap) { off[n] = b; ln[n] = i - b; }
+            n++;
+            b = i + 1;
+        }
+        i++;
+    }
+    return n;
+}
+
+static int no_parse_table(const char *buf, long n, int is_guest, long *out_total) {
+    long at = 0, total = 1;
+    int i, built = 0;
+    while (at < n) {
+        long e = at;
+        while (e < n && buf[e] != '\n') e++;
+        long len = e - at;
+        if (len > 0 && buf[at + len - 1] == '\r') len--;
+        if (len == 0) { at = e + 1; continue; }
+        const char *line = buf + at;
+        if (line[0] == '#') {
+            if (!is_guest && tx_prefix(line, len, "#field\t", 7)) {
+                long fo[NO_MAXV + 2], fl[NO_MAXV + 2];
+                int k = no_split_tabs(line, len, fo, fl, NO_MAXV + 2);
+                if (k < 3 || no_nf >= NO_MAXF) return no_refuse("bad-field", "header");
+                tx_copy(no_f[no_nf].name, 32, line + fo[1], fl[1]);
+                no_f[no_nf].nv = 0;
+                for (i = 2; i < k && no_f[no_nf].nv < NO_MAXV; i++) {
+                    tx_copy(no_f[no_nf].vals[no_f[no_nf].nv], 32, line + fo[i], fl[i]);
+                    no_f[no_nf].nv++;
+                }
+                no_nf++;
+            } else if (!is_guest && tx_prefix(line, len, "#head\t", 6)) {
+                long fo[NO_MAXC + 2], fl[NO_MAXC + 2];
+                int k = no_split_tabs(line, len, fo, fl, NO_MAXC + 2);
+                if (k < 3) return no_refuse("bad-head", "header");
+                no_nc = 0;
+                for (i = 2; i < k && no_nc < NO_MAXC; i++) {
+                    tx_copy(no_cls[no_nc], 64, line + fo[i], fl[i]);
+                    no_nc++;
+                }
+            }
+            at = e + 1;
+            continue;
+        }
+        if (!built) {
+            if (no_nf <= 0 || no_nc <= 0) return no_refuse("empty-domain", "no-field-or-head");
+            total = 1;
+            for (i = 0; i < no_nf; i++) {
+                if (no_f[i].nv <= 0) return no_refuse("empty-domain", no_f[i].name);
+                total = total * (long)no_f[i].nv;
+                if (total > NO_MAXK) return no_refuse("domain-too-large", "exceeds-cap");
+            }
+            built = 1;
+        }
+        {
+            long fo[NO_MAXF + 2], fl[NO_MAXF + 2];
+            int k = no_split_tabs(line, len, fo, fl, NO_MAXF + 2);
+            long idx = 0;
+            if (k != no_nf + 1) return no_refuse("bad-columns", "row");
+            for (i = 0; i < no_nf; i++) {
+                int v = no_find_val(i, line + fo[i], fl[i]);
+                if (v < 0) return no_refuse("out-of-domain", no_f[i].name);
+                idx = idx * (long)no_f[i].nv + (long)v;
+            }
+            if (no_find_cls(line + fo[no_nf], fl[no_nf]) < 0) return no_refuse("unknown-class", "row");
+            if (!is_guest) {
+                if (no_seen[idx]) return no_refuse("duplicate-key", "facts");
+                no_seen[idx] = 1;
+                tx_copy(no_exp[idx], 64, line + fo[no_nf], fl[no_nf]);
+            } else {
+                if (no_gseen[idx]) return no_refuse("duplicate-key", "guest");
+                no_gseen[idx] = 1;
+                tx_copy(no_guest[idx], 64, line + fo[no_nf], fl[no_nf]);
+            }
+        }
+        at = e + 1;
+    }
+    if (!built) return no_refuse("empty-domain", "no-rows");
+    for (long idx = 0; idx < total; idx++) {
+        if (!is_guest && !no_seen[idx]) return no_refuse("missing-key", "facts");
+        if (is_guest && !no_gseen[idx]) return no_refuse("missing-key", "guest");
+    }
+    *out_total = total;
+    return 0;
+}
+
+/* Native ABI adapter for runtime.routespan (40 keys: 4 rs_reset + 4 rs_ok + 32 rs_take). */
+static int no_eval_routespan(long idx, char out[64]) {
+    if (idx < 4) {
+        RsCursor c;
+        int fa = (int)(idx >> 1) & 1, la = (int)(idx & 1);
+        rs_reset(&c, fa, la);
+        return cx_fmt(out, 64, "%d,%d,%d,%d", c.ready, c.ended, c.count, c.stop) ? 2 : 0;
+    }
+    if (idx < 8) {
+        RsCursor c;
+        int k = (int)(idx - 4);
+        c.ready = 1; c.stop = 0;
+        c.count = (k >> 1) & 1;
+        c.ended = k & 1;
+        return cx_fmt(out, 64, "%d", rs_ok(&c)) ? 2 : 0;
+    }
+    if (idx < 40) {
+        RsCursor c;
+        int k = (int)(idx - 8);
+        int stop = (k >> 4) & 1, req = (k >> 3) & 1, rdy = (k >> 2) & 1, feq = (k >> 1) & 1, leq = k & 1;
+        c.ready = rdy; c.ended = 0; c.count = 0; c.stop = stop;
+        int ret = rs_take(&c, req ? "r" : "x", feq ? "f" : (leq ? "l" : "m"), "r", "f", leq ? (feq ? "f" : "l") : "z");
+        return cx_fmt(out, 64, "%d,%d,%d,%d,%d", ret, c.ready, c.count, c.ended, c.stop) ? 2 : 0;
+    }
+    return 2;
+}
+
+static int no_parse_dec(const char *s, long n, long *out) {
+    long v = 0, i;
+    if (n <= 0) return 1;
+    for (i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return 1;
+        v = v * 10 + (long)(s[i] - '0');
+    }
+    *out = v;
+    return 0;
+}
+
+static int no_parse_shard(const char *s, long total, long *lo, long *hi) {
+    long n = tx_len(s, 64), col = tx_find(s, n, ":", 1);
+    long a = 0, b = 0;
+    if (col <= 0 || col >= n - 1) return 1;
+    if (no_parse_dec(s, col, &a) || no_parse_dec(s + col + 1, n - col - 1, &b)) return 1;
+    if (a < 0 || b < a || b > total) return 1;
+    *lo = a; *hi = b;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *facts = 0, *guest = 0, *native = 0, *abi = 0, *outdir = 0, *shard = 0;
+    int i;
+    for (i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--facts") && i + 1 < argc) facts = argv[++i];
+        else if (tx_eqz(argv[i], "--guest") && i + 1 < argc) guest = argv[++i];
+        else if (tx_eqz(argv[i], "--native") && i + 1 < argc) native = argv[++i];
+        else if (tx_eqz(argv[i], "--abi") && i + 1 < argc) abi = argv[++i];
+        else if (tx_eqz(argv[i], "--out") && i + 1 < argc) outdir = argv[++i];
+        else if (tx_eqz(argv[i], "--shard") && i + 1 < argc) shard = argv[++i];
+        else return no_refuse("usage", "--facts TABLE --guest TAPE --native SOURCE:SYMBOL --abi ID --out NEW_DIR [--shard A:B]");
+    }
+    if (!facts || !guest || !native || !abi || !outdir) return no_refuse("usage", "missing-required-flag");
+    if (!tx_eqz(abi, "routespan")) return no_refuse("unknown-abi", abi);
+    unsigned char *fb = 0, *gb = 0;
+    int64_t fn = 0, gn = 0;
+    if (sy_read_file(facts, &fb, &fn, 4000000) < 0 || !fb) return no_refuse("read-facts", facts);
+    if (sy_read_file(guest, &gb, &gn, 4000000) < 0 || !gb) { mm_free(fb); return no_refuse("read-guest", guest); }
+    long total = 0, gtotal = 0;
+    if (no_parse_table((const char *)fb, (long)fn, 0, &total)) { mm_free(fb); mm_free(gb); return 2; }
+    if (no_parse_table((const char *)gb, (long)gn, 1, &gtotal) || gtotal != total) { mm_free(fb); mm_free(gb); return 2; }
+    long lo = 0, hi = total;
+    if (shard && no_parse_shard(shard, total, &lo, &hi)) { mm_free(fb); mm_free(gb); return no_refuse("bad-shard", shard); }
+    char fsha[65], gsha[65];
+    sy_sha256_any_hex(fb, (long)fn, fsha);
+    sy_sha256_any_hex(gb, (long)gn, gsha);
+    mm_free(fb); mm_free(gb);
+    if (sy_mkdir_all(outdir, 0700) < 0) return no_refuse("mkdir-out", outdir);
+    long eq = 0, diff = 0, first_diff = -1;
+    char *kbuf = (char *)mm_alloc(131072);
+    long kpos = 0;
+    if (!kbuf) return no_refuse("oom", "keys");
+    for (long idx = lo; idx < hi; idx++) {
+        char nat[64];
+        if (no_eval_routespan(idx, nat)) { mm_free(kbuf); return no_refuse("eval-native", abi); }
+        int ok = tx_eqz(nat, no_exp[idx]) && tx_eqz(no_guest[idx], no_exp[idx]);
+        if (ok) eq++;
+        else { diff++; if (first_diff < 0) first_diff = idx; }
+        char row[256];
+        if (!cx_fmt(row, sizeof row, "%ld\t%s\t%s\t%s\t%s\n", idx, ok ? "EQUAL" : "DIFF", no_exp[idx], nat, no_guest[idx])) {
+            long rl = tx_len(row, 256);
+            if (kpos + rl < 131071) {
+                for (long j = 0; j < rl; j++) kbuf[kpos++] = row[j];
+            }
+        }
+    }
+    kbuf[kpos] = 0;
+    char kp[4400], rp[4400], rbuf[1024];
+    if (cx_fmt(kp, sizeof kp, "%s/keys.tsv", outdir)) { mm_free(kbuf); return 2; }
+    if (cx_fmt(rp, sizeof rp, "%s/receipt.tsv", outdir)) { mm_free(kbuf); return 2; }
+    sy_write_file(kp, kbuf, (int64_t)kpos, 0600);
+    mm_free(kbuf);
+    if (cx_fmt(rbuf, sizeof rbuf,
+           "abi\t%s\nnative\t%s\nfacts_sha256\t%s\nguest_sha256\t%s\nshard\t%ld:%ld\ntotal\t%ld\nequal\t%ld\ndiff\t%ld\nfirst_diff\t%ld\n",
+           abi, native, fsha, gsha, lo, hi, total, eq, diff, first_diff)) return 2;
+    sy_write_file(rp, rbuf, (int64_t)tx_len(rbuf, 1024), 0600);
+    printf("NN_ORACLE\tabi=%s\tshard=%ld:%ld\tequal=%ld\tdiff=%ld\tfirst_diff=%ld\n", abi, lo, hi, eq, diff, first_diff);
+    return diff ? 1 : 0;
+}
