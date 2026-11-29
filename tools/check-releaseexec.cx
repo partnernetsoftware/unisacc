@@ -141,10 +141,21 @@ static void scenario(const char *name,const char *marker,int deadline,int mode) 
      for(int k=0;k<13;k++){if(cx_fmt(row,sizeof row,"%s\tRUNNING\t0\t0\t-\n%s\tDONE\t0\t1\t-\n",ph[k],ph[k]))die("seed row");np_puts(&seed,row);}
      path(p,state,"commit-x.txt");char *cx=get(p);ck(cx&&strlen(cx)>=40,"y-seed-has-recorded-X");free(cx);
      path(p,state,"ci-run-id.txt");char *rid=get(p);ck(rid&&rid[0]>='0'&&rid[0]<='9',"y-seed-has-CI-run-id");free(rid);
-     path(p,state,"exec.tsv");put(p,seed.p);free(seed.p);
+     path(p,state,"exec.tsv");put(p,seed.p);
      path(p,state,"evidence.tsv");put(p,"fixture evidence\n");path(p,state,"decide.out");put(p,"fixture decide\n");
      const char *hand=mode==14?"# 1.2.3 private draft withdrawal\ngh hand written line\n":"# 1.2.2 private draft withdrawal\nnot this version\n";
      path(p,repo,"release/rollback.txt");put(p,hand);
+     if(mode==14){
+         path(p,repo,"notes.txt");put(p,"Release notes.\nDetails: \xe9.\n");
+         int bad=execute(state,cfg);
+         path(q,state,"exec.tsv");char *trace=get(q);
+         ck(bad==1&&trace&&find_sub(trace,"commit-y\tFAILED")&&
+            find_sub(trace,"release body contains non-ASCII bytes")&&!find_sub(trace,"publish\tRUNNING"),
+            "y-step-refuses-non-ascii-notes-before-commit");
+         free(trace);
+         put(p,"Fixture only; not a real release.\n");put(q,seed.p);
+     }
+     free(seed.p);
      (void)execute(state,cfg);path(p,state,"exec.tsv");char *after=get(p);
      ck(after&&find_sub(after,"commit-y\tDONE")!=0,mode==14?"y-step-keep-commit-y-done":"y-step-replace-commit-y-done");free(after);
      path(p,repo,"release/rollback.txt");char *got=get(p);path(q,state,"rollback.txt");char *saved=get(q);
@@ -164,6 +175,47 @@ static void s9_resume(void) {
  path(p,run,"session.tsv");char *before=get(p);char *resume[]={"env",env,(char*)s9,(char*)root,"--resume",run,"--tier","commit",0};ck(call(resume,root)==0,"s9-resumes-same-session");char *after=get(p);ck(before&&after&&!strcmp(before,after),"s9-session-identity-preserved");free(before);free(after);
  char *wrong[]={"env",env,(char*)s9,(char*)root,"--resume",run,"--tier","daily",0};ck(call(wrong,root)==2,"s9-wrong-tier-identity-refused");
 }
+static int notes_command(const char *tag,char **argv,const char *cwd,char **out,size_t *outn){
+    np_result r={0};char why[320]={0};
+    if(strcmp(tag,"publish-committed-notes")&&strcmp(tag,"publish-notes"))return 9;
+    if(np_run(argv,cwd,0,10,&r,why,sizeof why)){np_free(&r);return 9;}
+    int rc=r.rc;
+    if(!rc&&out){*out=r.out;r.out=0;}
+    if(!rc&&outn)*outn=r.outn;
+    np_free(&r);
+    return rc;
+}
+static void notes_upload_fixtures(void){
+    char repo[4400],leaf[4400],snapshot[4400],received[4400],fake_env[4600],rev[41];
+    path(repo,out,"notes-upload-repo");path(leaf,repo,"notes.md");
+    path(snapshot,repo,"publish-notes.md");path(received,repo,"uploaded-notes.md");
+    if(cx_fmt(fake_env,sizeof fake_env,"FAKE_GH_DIR=%s",repo))die("notes fixture env");
+    char *init[]={"git","init","-q",repo,0};must(init);
+    char *add[]={"git","-C",repo,"add","--","notes.md",0};
+    char *commit[]={"git","-C",repo,"-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
+                    "commit","-qm","Y notes fixture",0};
+    char *head[]={"git","-C",repo,"rev-parse","HEAD",0};
+    const char *docs[]={"# Notes with no appendix",
+        "# Notes with weak prior\n\n## Previous failures with limited evidence\n\n- `fixture` (exit code 1, assertions 0).\n"};
+    const char *labels[]={"oneshot-upload-exact-base-bytes","oneshot-upload-exact-weak-appendix-bytes"};
+    RcCandidate cand={0};
+    if(cx_fmt(cand.repo,sizeof cand.repo,"fixture/repo")||cx_fmt(cand.tag,sizeof cand.tag,"v1.2.3"))die("notes fixture candidate");
+    for(int i=0;i<2;i++){
+        put(leaf,docs[i]);must(add);must(commit);
+        char *saved=0;size_t n=0;
+        if(notes_command("publish-committed-notes",head,repo,&saved,&n)||n!=41)die("notes fixture Y");
+        memcpy(rev,saved,40);rev[40]=0;free(saved);
+        if(cx_fmt(cand.commit,sizeof cand.commit,"%s",rev))die("notes fixture target");
+        put(leaf,"Uncommitted working tree bytes.\n");
+        if(i&&sy_unlink(received))die("remove prior capture");
+        char *argv[40]={"env",fake_env,(char *)gh};
+        int rc=rex_upload_committed_notes(repo,rev,"notes.md",snapshot,&cand,argv,3,40,notes_command);
+        char *body=cx_read(received,&n);
+        int ok=!rc&&body&&n==strlen(docs[i])&&!memcmp(body,docs[i],n);
+        if(ok)for(size_t j=0;j<n;j++)if((unsigned char)body[j]>127)ok=0;
+        ck(ok,labels[i]);free(body);
+    }
+}
 int main(int argc,char **argv) {
  int assetmode=argc>=9&&!strcmp(argv[8],"--assetguard");
  if(assetmode&&argc==10){
@@ -181,6 +233,7 @@ int main(int argc,char **argv) {
  for(int i=1;i<8;i++)if(argv[i][0]!='/')die("absolute paths required");root=argv[1];out=argv[2];one=argv[3];gh=argv[4];s9=argv[5];decide=argv[6];layout=argv[7];if(sy_mkdir(out,0700))die("NEW_OUT must not exist");
  path(table,out,"candidate.tsv");
  if(ystep){
+ notes_upload_fixtures();
  scenario("y-step-keep-handwritten",0,20,14);scenario("y-step-replace-stale",0,20,15);
  {char d[200],e[600];const char *bl="date\tcandidate\ttool\tmetric\treps\tmin\tmedian\tunit\tnote\n2026-11-14\tE3 227e63f5998e\ttools/run-startup-bench.cx\tstartup_first\t5\t654\t664\tms\tx\n";
   ck(!rex_y2_lines("2026-11-14T12:00:00Z",bl,"227e63f5998e",d,sizeof d,e,sizeof e)&&!strcmp(d,"PUBLIC_TIME\t2026-11-14T12:00:00Z\n")&&!strncmp(e,"speed_baseline\tstartup_first 664 ms",35),"y2-lines-public-time-and-speed-baseline");
@@ -205,7 +258,7 @@ int main(int argc,char **argv) {
   path(p,out,"success-v0.0.62/fake/log");t=get(p);path(q,out,"success-v0.0.63/fake/log");char *u=get(q);
   ck(t&&u&&count_sub(t,"release upload")==7&&count_sub(u,"release upload")==6,"v0062-seven-v0063-six-upload-commands");free(t);free(u);}
  ver="1.2.3";
- if(!noystep){scenario("y-step-keep-handwritten",0,20,14);scenario("y-step-replace-stale",0,20,15);}
+ if(!noystep){notes_upload_fixtures();scenario("y-step-keep-handwritten",0,20,14);scenario("y-step-replace-stale",0,20,15);}
  s9_resume();
  }else{
    /* Four halves, each owning scenes of one kind, so every batch fits a 25 s budget while their union is

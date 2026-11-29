@@ -1,6 +1,6 @@
 /* tools/check-release-exec.cx -- contract check of tools/release-exec.cx (release-run --execute).
  *
- *   sh ./unisacc.com tools/check-release-exec.cx [-- --part a|b|c|r|f|p]   (from the repo root)
+ *   sh ./unisacc.com tools/check-release-exec.cx [-- --part a|b|c|r|f|p|q|pq]   (from the repo root)
  * part f (F_CHAIN_REV, R27 S2): HEAD != chain rev refused before X; --post-chain-merge REASON passes and writes
  *   INDEX exec-1-post-chain-merge once; HEAD == chain rev passes without that row; --dry reports DEFERRED.
  *   Regular execute fixtures run with no waiver (chain_waive = 0, candidate commit == fixture HEAD).
@@ -58,6 +58,11 @@ static int has(const char *b, const char *s) {
 static void ck(int ok, const char *n) { sy_printf("%s\tcheck-release-exec.%s\n", ok ? "PASS" : "FAIL", n); if (!ok) failed++; }
 static void die(const char *s) { sy_eprintf("check-release-exec: %s\n", s); sy_exit(2); }
 static char *slurp(const char *p) { size_t n = 0; return cx_read(p, &n); }
+static int ascii_text(const char *p) {
+    if(!p)return 0;
+    for(;*p;p++)if((unsigned char)*p>127)return 0;
+    return 1;
+}
 static int put(const char *dir, const char *leaf, const char *text) {
     char p[4800]; return cx_fmt(p, sizeof p, "%s/%s", dir, leaf) || cx_write(p, text, tlen(text));
 }
@@ -161,6 +166,12 @@ static int fake_gh(int argc, char **argv) {
         return 0;
     }
     if (argi(argc, argv, "edit") > 0) {
+        int notes=argi(argc,argv,"--notes-file");
+        if(notes>0){
+            if(notes+1>=argc||cx_fmt(q,sizeof q,"%s/uploaded-notes.md",fdir))return 2;
+            copy_file(argv[notes+1],q,0);
+            if(sy_exists(q)!=1)return 2;
+        }
         if (argi(argc, argv, "--draft=false") > 0) cx_write(p, "false", 5);
         if (argi(argc, argv, "--draft=true") > 0) cx_write(p, "true", 4);
         return 0;
@@ -369,6 +380,7 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     char apever[32];cx_fmt(apever,sizeof apever,"0.0.%d",fixture_patch);
     rmrf(fx); rmrf(lay);
     cx_fmt(p, sizeof p, "%s/xout", td); rmrf(p);
+    cx_fmt(p, sizeof p, "%s/uploaded-notes.md", td); (void)sy_unlink(p);
     { char *v[] = {"mkdir", "-p", fx, lay, binp, 0}; if (sh(v, "/", 0, 0)) die("mkdir"); }
     if (git("init", "-q", 0, 0, 0, 0, 0) ||
         git("config", "user.name", "fixture", 0, 0, 0, 0) ||
@@ -431,6 +443,9 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     put(td, "decision.txt", "RELEASE_DECIDE\t0.0.99\nSTEP\t1\tfreeze-sid\tPASS\trelease/evidence/0.0.99/ratchets.txt\n");
     put(fx, "release/rollback.txt", "# 0.0.99 rollback fixture\n");
     put(fx, "release/notes-0.0.99.md", "# 0.0.99 notes fixture\n");
+    put(fx, "release/notes-0.0.85.md", "# 0.0.85 notes fixture\n");
+    put(fx, "release/notes-0.0.86.md", "# 0.0.86 notes fixture\n");
+    put(fx, "release/notes-0.0.76.md", "# 0.0.76 notes fixture\n");
     /* CI evidence answered by the fake gh */
     ci_json(0);
     put(td, "ci.log", "report\tx\t2026Z lnx=/ho" "me/runner/work osx=/Us" "ers/runner/work CANDIDATE_QUALIFY\tverdict=QUALIFIED\tpass=42\tfail=0\tnot_run=0\tinvalid=0\n");
@@ -456,14 +471,18 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     { char ix[4500], ci[600]; cx_fmt(ix, sizeof ix, "GIT_INDEX_FILE=%s/fx.index", td); cx_fmt(ci, sizeof ci, "100644,%s,release/candidate.tsv", blob);
       char *e[] = {ix, 0}; np_result r = {0}; char why[200];
       char *v1[] = {"git", "update-index", "--add", "--cacheinfo", ci, 0};
+      char *notes[] = {"git","add","--","release/notes-0.0.76.md","release/notes-0.0.85.md",
+                       "release/notes-0.0.86.md","release/notes-0.0.99.md",0};
       char *v2[] = {"git", "write-tree", 0};
       if (np_run(v1, fx, e, 20, &r, why, sizeof why) || r.rc) die("update-index"); np_free(&r);
+      if (np_run(notes,fx,e,20,&r,why,sizeof why)||r.rc)die("fixture notes index");np_free(&r);
       if (np_run(v2, fx, e, 20, &r, why, sizeof why) || r.rc || r.outn < 40) die("write-tree");
       for (int i = 0; i < 40; i++) tree[i] = r.out[i]; tree[40] = 0; np_free(&r);
       cx_fmt(p, sizeof p, "%s/fx.index", td); rmrf(p); }
     if (git("commit-tree", tree, "-p", base_commit, "-mfixture X", commit, sizeof commit)) die("commit-tree");
     if (git("update-ref", "refs/heads/main", commit, 0, 0, 0, 0) || git("update-ref", "refs/remotes/origin/main", commit, 0, 0, 0, 0) ||
         git("symbolic-ref", "HEAD", "refs/heads/main", 0, 0, 0, 0)) die("update-ref");
+    if (git("read-tree", commit, 0, 0, 0, 0, 0)) die("fixture index");
     { char bare[4400];cx_fmt(bare,sizeof bare,"%s/bare.git",td);rmrf(bare);
       if(git("init","--bare","-q",bare,0,0,0) || git("remote","add","origin",bare,0,0,0) ||
          git("update-ref","refs/heads/v0.0.99",commit,0,0,0,0))die("private remote"); }
@@ -829,13 +848,36 @@ static void part_prior(void) {
             if(i==11||i==23){
                 if(cx_fmt(path,sizeof path,"%s/xout/publish-notes.md",td))die("prior fixture notes path");
                 char *notes=slurp(path);
-                ok=ok&&notes&&has(notes,"## 证据较弱的历史失败")&&has(notes,"- `prior-case`");
+                const char *expected=i==11?
+                    "# 0.0.99 notes fixture\n\n\n## Previous failures with limited evidence\n\nThese batches failed on both the previous release and the current candidate. Assertion evidence is limited.\n\n- `prior-case` (exit code 1, assertions UNMEASURED).\n":
+                    "# 0.0.99 notes fixture\n\n\n## Previous failures with limited evidence\n\nThese batches failed on both the previous release and the current candidate. Assertion evidence is limited.\n\n- `prior-case` (exit code 1, assertions 0).\n";
+                ok=ok&&ascii_text(notes)&&tx_eqz(notes,expected);
                 free(notes);
             }
         }
         ck(ok,names[i]);
         if(!ok)sy_printf("  prior rc=%d tail: %.1200s\n",rc,out+(tlen(out)>1200?tlen(out)-1200:0));
     }
+    const char *non_ascii_id="prior-\xc3\xa9";
+    prior_strict(cur_rel,non_ascii_id,sha[0],sha[0],"FAIL",1,"0","7/2",0);
+    prior_strict(old_rel,non_ascii_id,old,old,"FAIL",1,"0","7/2",0);
+    if(cx_fmt(path,sizeof path,"%s/%s",fx,old_rel))die("non-ASCII fixture digest path");
+    sha_of(path,digest);
+    if(cx_fmt(policy,sizeof policy,"batch\texpected\treason\n%s\tprior=%s\texpires=0.0.100 evidence=prior.tsv evidence-sha256=%s\n",
+              non_ascii_id,old,digest)||put(fx,policy_rel,policy))die("non-ASCII prior fixture");
+    int rc=rx("--dry",0,0,0);
+    const char *ascii_refusal="GATE\t1\tPUBLIC_NOTES\tFAIL\trelease body contains non-ASCII bytes";
+    ck(rc==2&&has(out,ascii_refusal)&&!has(out,"STEP\t2\t"),"G1.prior-appendix-refuses-non-ascii");
+    if(put(fx,policy_rel,"batch\texpected\treason\n"))die("clear prior policies");
+    prior_strict(cur_rel,id,sha[0],sha[0],"PASS",0,"7","7/0",0);
+    rc=rx("--dry",0,0,0);
+    if(cx_fmt(path,sizeof path,"%s/xout/publish-notes.md",td))die("base-only fixture path");
+    char *body=slurp(path);
+    ck(rc==0&&body&&tx_eqz(body,"# 0.0.99 notes fixture\n")&&strstr(out,"--notes-file"),"G5.base-notes-upload-without-prior");
+    free(body);
+    if(put(fx,"release/notes-0.0.99.md","# 0.0.99 notes fixture\n\nDetails: \xe9.\n"))die("non-ASCII base fixture");
+    rc=rx("--dry",0,0,0);
+    ck(rc==2&&has(out,ascii_refusal)&&!has(out,"STEP\t2\t"),"G1.base-notes-refuse-non-ascii");
 }
 
 static void part_a(void) {
@@ -846,6 +888,14 @@ static void part_a(void) {
     fixture(99, 0, 0, 1);
     rc = rx("--dry", 0, 0, 0); c = calls();
     ck(rc == 0 && has(out, "RELEASE_EXEC\tRESULT\tDRY_GATES_OK"), "D1.dry-ok");
+    {
+        char path[4500];
+        if(cx_fmt(path,sizeof path,"%s/xout/publish-notes.md",td))die("dry publish notes path");
+        char *notes=slurp(path);
+        ck(notes&&!strcmp(notes,"# 0.0.99 notes fixture\n")&&strstr(out,"--notes-file"),
+           "D1.publishes-base-notes-without-prior");
+        free(notes);
+    }
     {
         static const char header[] = "item\ttime\tverdict\tpath_or_ref\tnote\n";
         char index[4400]; size_t n = 0;
@@ -958,6 +1008,45 @@ static void part_f(void) {
     ck(rc == 0 && strstr(out, "GATE\t1\tF_CHAIN_REV\tDEFERRED\tHEAD=") != 0 && !strstr(out, "GATE\t1\tF_CHAIN_REV\tPASS"), "F4.dry-mismatch-deferred");
     chain_waive = 0;
 }
+static void changed_y1_notes(void) {
+    if(put(td,"state","true")||put(td,"calls.log","")||
+       put(fx,"release/notes-0.0.99.md","# 0.0.99 changed after Y1\n"))die("changed Y1 notes fixture");
+    int rc=rx("--from-step","5",0,0);
+    char *c=calls();
+    ck(rc==2&&has(out,"GATE\t5\tPUBLIC_NOTES\tFAIL\trelease notes differ from the committed Y1 bytes")&&
+       c&&!has(c,"gh -R example/fixture release edit v0.0.99 --draft=false"),"E1.changed-notes-refused-before-upload");
+    ck(has(out,"NEXT\t5\trestore the exact notes from Y1")&&has(out,"--from-step 5 --dry"),
+       "E1.changed-notes-prints-publish-plan");
+    free(c);
+}
+
+static void pending_y1_notes(void) {
+    const char *pending_notes="# 0.0.99 notes fixture\n\nPending result: TBD.\n";
+    fixture(99,0,0,1);
+    if(put(fx,"release/notes-0.0.99.md",pending_notes))die("pending notes fixture");
+    int rc=rx("--dry",0,0,0);
+    ck(rc==0&&has(out,"RELEASE_EXEC\tRESULT\tDRY_GATES_OK"),"Y1.dry-allows-tbd-in-notes");
+    fixture(99,0,0,1);
+    if(put(fx,"release/notes-0.0.99.md",pending_notes))die("pending notes fixture");
+    rc=rx(0,0,0,0);
+    char *c=calls();
+    ck(rc==2&&has(out,"GATE\t4\tPUBLIC_NOTES\tFAIL\trelease notes contain an unresolved TBD placeholder")&&
+       c&&!has(c,"unisacc tools/devsvc -- git commit -m v0.0.99 Y1"),"Y1.real-refuses-tbd-before-commit");
+    free(c);
+}
+
+static void part_public_notes(void) {
+    fixture(99,0,0,1);
+    if(put(fx,"release/notes-0.0.99.md","# 0.0.99 notes fixture\n\nABTBD TBD_SUFFIX TBD2\n")||
+       put(td,"y1-lost-after-push","1"))die("notes word boundary fixture");
+    int rc=rx(0,0,0,0);
+    if(rc)sy_printf("  notes boundary rc=%d tail: %.1600s\n",rc,out+(tlen(out)>1600?tlen(out)-1600:0));
+    ck(rc==0&&has(out,"RELEASE_EXEC\tRESULT\tEXECUTED"),"Y1.real-allows-tbd-in-identifiers");
+    ck(rc==0&&has(out,"NEXT\tcx tools/release-post.cx -- run --version 0.0.99 --execute"),"Y2.english-next-step");
+    changed_y1_notes();
+    pending_y1_notes();
+}
+
 static void part_b(void) {
     int rc; char *c, p[4500];
     /* Phase A already pushed X. An unrelated later HEAD must not become X. */
@@ -974,6 +1063,12 @@ static void part_b(void) {
     char *record=catf(p);
     ck(rc==0 && c && !has(c,"unisacc tools/devsvc -- git commit -m v0.0.99 X:") && has(record,expected),"X.phase-A-pushed-last-touch-reused");
     free(record);free(c);
+    if(cx_fmt(p,sizeof p,"%s/uploaded-notes.md",td))die("uploaded notes fixture");
+    char *body=slurp(p);
+    ck(rc==0&&body&&tx_eqz(body,"# 0.0.99 notes fixture\n")&&
+       has(out,"GATE\t5\tPUBLIC_NOTES\tPASS\trelease notes match the committed Y1 bytes"),
+       "E1.uploaded-notes-match-committed-Y1");
+    free(body);
     fixture(99,0,0,1);
     const char *conflict="exec-1-X-commit\tfixture\t-\t0000000000000000000000000000000000000001\trelease/candidate.tsv\n";
     if(put(fx,"release/evidence/0.0.99/INDEX.tsv",conflict))die("conflicting X fixture");
@@ -998,11 +1093,16 @@ static void part_b(void) {
         "gh -R example/fixture release edit v0.0.99 --draft=false --latest", "gh -R example/fixture release download v0.0.99 -D ",
         "unisacc release/tools/c47-1-readback", "unisacc tools/devsvc -- git commit -m v0.0.99 Y2: public readback"};
     /* E1 full execute */
-    char e1_head[64];
+    char e1_head[64],previous[1024],prior_policy[1024],prior_digest[65];
+    const char *old="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *prior_leaf="release/evidence/0.0.99/prior-publish.tsv";
     fixture(99, 0, 0, 1);
     cx_fmt(p,sizeof p,"%s/release/candidate.tsv",fx);
     char *current=slurp(p);
-    if(!current || put(fx,"release/candidate.tsv","prior candidate slot\n") ||
+    if(!current || cx_fmt(previous,sizeof previous,
+       "repo\ttag\tcommit\tversion\tworkflow\tworkflow_ref\tci_run_id\tape\tape_sha256\n"
+       "example/fixture\tv0.0.98\t%s\t0.0.98\tcandidate-native.yml\tv0.0.98\t1234\tunisacc.com\t%s\n",fx_head,old) ||
+       put(fx,"release/candidate.tsv",previous) ||
        git("add","release/candidate.tsv",0,0,0,0,0) || git("commit","-qm","prior slot",0,0,0,0) ||
        git("push","origin","main",0,0,0,0) || git("rev-parse","HEAD",0,0,0,e1_head,sizeof e1_head) ||
        tlen(e1_head)!=40)die("changed X fixture");
@@ -1011,6 +1111,13 @@ static void part_b(void) {
     if(put(fx,"release/candidate.tsv",current))die("changed X fixture");
     set_fx_chain_rev(e1_head);
     free(current);
+    prior_strict("release/evidence/v0.0.99-strict-2026-01-01.tsv","publish-weak",sha[0],sha[0],"FAIL",1,"0","7/2",23);
+    prior_strict(prior_leaf,"publish-weak",old,old,"FAIL",1,"0","7/2",23);
+    if(cx_fmt(p,sizeof p,"%s/%s",fx,prior_leaf))die("prior publish fixture path");
+    sha_of(p,prior_digest);
+    if(cx_fmt(prior_policy,sizeof prior_policy,
+              "batch\texpected\treason\npublish-weak\tprior=%s\texpires=0.0.100 evidence=prior-publish.tsv evidence-sha256=%s\n",
+              old,prior_digest)||put(fx,"release/evidence/0.0.99/expected-fail.tsv",prior_policy))die("prior publish policy");
     put(td,"readback-timeout-once","1");
     put(td,"y1-lost-after-push","1");
     { char d[4500]; if (cx_fmt(d, sizeof d, "%s/release/evidence/0.0.99/nested", fx) || sy_mkdir(d, 0700))
@@ -1021,6 +1128,21 @@ static void part_b(void) {
     if (cx_fmt(p, sizeof p, "%s/fresh-output-verified", td)) die("Y1 retry marker path");
     ck(rc==0 && sy_exists(p)==1,"E1.retry-uses-new-output-keeps-first");
     ck(rc == 0 && has(out, "RELEASE_EXEC\tRESULT\tEXECUTED"), "E1.execute-ok");
+    if(cx_fmt(p,sizeof p,"%s/uploaded-notes.md",td))die("uploaded notes fixture");
+    body=slurp(p);
+    char y1[64],spec[180],why[200]={0};
+    char *show[]={"git","show",spec,0};
+    np_result committed={0};
+    int read_y1=!git("log","-1","--format=%H","--","release/candidate.tsv",y1,sizeof y1)&&
+        !cx_fmt(spec,sizeof spec,"%s:release/notes-0.0.99.md",y1)&&
+        !np_run(show,fx,0,10,&committed,why,sizeof why)&&!committed.rc&&committed.outn>0;
+    const char *appendix="\n\n## Previous failures with limited evidence\n\nThese batches failed on both the previous release and the current candidate. Assertion evidence is limited.\n\n- `publish-weak` (exit code 1, assertions 0).\n";
+    ck(rc==0&&read_y1&&ascii_text(body)&&strlen(body)==committed.outn+strlen(appendix)&&
+       !memcmp(body,committed.out,committed.outn)&&tx_eqz(body+committed.outn,appendix)&&
+       has(out,"GATE\t5\tPUBLIC_NOTES\tPASS\trelease notes match the committed Y1 bytes"),
+       "E1.uploaded-Y1-prefix-and-weak-appendix");
+    np_free(&committed);
+    free(body);
     if (cx_fmt(p, sizeof p, "%s/y1-pushed-without-reply", td)) die("Y1 lost reply marker path");
     const char *recovered_y1 = "RECOVER\t4\tY1 already committed and pushed\t";
     ck(rc == 0 && sy_exists(p)==1 && has(out, recovered_y1), "E1.lost-Y1-reply-recovers-from-history");
@@ -1051,7 +1173,7 @@ static void part_b(void) {
     /* R1 resume from step 7: verify-only for 1..6 */
     put(td, "calls.log", "");
     rc = rx("--from-step", "7", 0, 0); c = calls();
-    ck(rc == 0 && has(out, "STEP\t1\tX-commit\tVERIFY") && has(out, "SKIP\t7\tY2 already recorded") && has(out, "下一步:cx tools/release-post.cx -- run --version 0.0.99 --execute"), "R1.resume-ok");
+    ck(rc == 0 && has(out, "STEP\t1\tX-commit\tVERIFY") && has(out, "SKIP\t7\tY2 already recorded") && has(out, "NEXT\tcx tools/release-post.cx -- run --version 0.0.99 --execute"), "R1.resume-ok");
     ck(c && !has(c, "gh -R example/fixture release create") && !has(c, "gh -R example/fixture release upload") && !has(c, "gh -R example/fixture workflow run") &&
        !has(c, "gh -R example/fixture release edit") && !has(c, "unisacc tools/devsvc -- git commit"), "R1.no-repeated-external-action");
     free(c);
@@ -1084,6 +1206,8 @@ static void part_b(void) {
        has(out, "TIMING\t1\tEVENT_NOT_RECORDED\tWARN_RELEASE_EXEC_EVENT_FAILED") &&
        has(out, "(rc=1 step=X-commit)"),
        "EV3.events-fail-named-warning");
+    changed_y1_notes();
+    pending_y1_notes();
 }
 /* lines of t equal to s */
 static int count_lines(const char *t, const char *s) {
@@ -2000,7 +2124,9 @@ static void part_y1(const char *only) {
         free(saved);
         y1_push();
         int rc = rx(0, 0, 0, 0);
-        ck(rc == 0 && has(out, "RELEASE_EXEC\tRESULT\tEXECUTED"), "Y1.long-prior-subject-normal-path");
+        int ok = rc == 0 && has(out, "RELEASE_EXEC\tRESULT\tEXECUTED");
+        ck(ok, "Y1.long-prior-subject-normal-path");
+        if (!ok) sy_printf("  long prior subject rc=%d tail: %.1600s\n", rc, out + (tlen(out) > 1600 ? tlen(out) - 1600 : 0));
     }
     if (!only || strchr(only, 'O')) {
         y1_prepare();
@@ -2071,7 +2197,7 @@ int main(int argc, char **argv) {
         /* These fixture executions check the gate contract and need no optimizer. */
         char *prior_build[]={"sh",leafs[0],"-O0","tools/release-exec.cx","-o",execbin,0};
         sy_spawn_t o;sy_spawn_init(&o);o.argv=v;o.cwd=root;o.pgroup=-1;o.deadline_ms=30000;
-        if(tx_eqz(part,"p"))o.argv=prior_build;
+        if(strchr(part,'p')||strchr(part,'q'))o.argv=prior_build;
         if(argc>=4){if(sy_copy(argv[3],execbin,0700))die("release-exec material");}
         else{if(sy_proc_spawn(&o,&prep))die("prepare release executable");preparing=1;}
         if(strchr(part,'b')){
@@ -2088,7 +2214,8 @@ int main(int argc, char **argv) {
     if(preparing){sy_exit_t st;int rc=sy_proc_wait(&prep,&st);sy_proc_close(&prep);if(rc || sy_exit_code(&st))die("release executable");}
     if(preparing_hook){sy_exit_t st;int rc=sy_proc_wait(&hook,&st);sy_proc_close(&hook);if(rc || sy_exit_code(&st))die("release-run executable");}
     if (strchr(part, 'a')) part_a();
-    if (tx_eqz(part,"p")) part_prior();
+    if (strchr(part,'p')) part_prior();
+    if (strchr(part,'q')) part_public_notes();
     if (part[0] == 'z') part_y1(part[1] ? part + 1 : 0);
     else if (strchr(part, 'b')) { part_b(); part_y1(0); }
     if (strchr(part, 'c')) part_c();

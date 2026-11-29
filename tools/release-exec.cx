@@ -81,7 +81,9 @@ static void rollback(void);
 static void emit_phase(int rc);
 static int is_digits(const char *s);
 static int index_has_key(const char *key);
-static np_buf prior_receipt, prior_weak_notes;
+static np_buf prior_receipt, prior_weak_notes, public_body;
+static size_t public_notes_n;
+static char public_notes_source[160];
 
 static void say(const char *tag, const char *a, const char *b) {
     sy_printf("%s\t%d\t%s\t%s\n", tag, cur_step, a, b ? b : "-");
@@ -917,9 +919,23 @@ static void prior_record(const char *id,const char *sha,const prior_result *resu
               id,sha,result->rc,result->assertions,result->expires,result->leaf,weak);
     if(!result->weak)return;
     if(!prior_weak_notes.n)
-        np_puts(&prior_weak_notes,"\n\n## 证据较弱的历史失败\n\n以下批次在已发布版和当前候选均复现失败，断言证据有限。\n\n");
-    if(cx_fmt(line,sizeof line,"- `%s`，退出码 %d，断言数 %s。\n",id,result->rc,result->assertions))die("prior notes row");
+        np_puts(&prior_weak_notes,"\n\n## Previous failures with limited evidence\n\nThese batches failed on both the previous release and the current candidate. Assertion evidence is limited.\n\n");
+    if(cx_fmt(line,sizeof line,"- `%s` (exit code %d, assertions %s).\n",id,result->rc,result->assertions))die("prior notes row");
     np_puts(&prior_weak_notes,line);
+}
+
+static void prepare_public_notes(void) {
+    long n=0;
+    if(cx_fmt(public_notes_source,sizeof public_notes_source,"release/notes-%s.md",cand.version))die("release notes path");
+    char *notes=slurp(public_notes_source,&n);
+    if(!notes||n==0)refuse("PUBLIC_NOTES","release notes missing or empty");
+    public_notes_n=(size_t)n;
+    np_put(&public_body,notes,public_notes_n);
+    free(notes);
+    if(prior_weak_notes.n)np_put(&public_body,prior_weak_notes.p,prior_weak_notes.n);
+    for(size_t i=0;i<public_body.n;i++)
+        if((unsigned char)public_body.p[i]>127)refuse("PUBLIC_NOTES","release body contains non-ASCII bytes");
+    gate_pass("PUBLIC_NOTES","release body is ASCII");
 }
 
 static void prior_save(void) {
@@ -1138,10 +1154,11 @@ static void gate_strict(void) {
         if (ll > 8 && !memcmp(ls, "unisacc ", 8) && (long)tlen(cand.version) == ll - 8 && !memcmp(ls + 8, cand.version, (size_t)(ll - 8))) ver = 1;
     }
     strict_terminals(t,n);
-    prior_save();
     free(t);
     if (!rows) refuse("STRICT", "no BATCH_RUN rows");
     if (!ver) refuse("APE_VERSION", "strict file lacks a --version line equal to the candidate version");
+    prepare_public_notes();
+    prior_save();
     cx_fmt(d, sizeof d, "%s rows=%d expected_fail=%d", strictp, rows, xf);
     if(superseded)cx_fmt(d,sizeof d,"%s rows=%d expected_fail=%d superseded=%d",strictp,rows,xf,superseded);
     gate_pass("STRICT", d);
@@ -1842,6 +1859,18 @@ static void record_y1(void) {
     index_row("Y1", "-", y1sha, "candidate ci_run_id, evidence, decision, notes, rollback");
 }
 
+static int notes_word_byte(unsigned char c) {
+    return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_';
+}
+
+static int notes_have_placeholder(const char *bytes,size_t length) {
+    for(size_t i=0;i+3<=length;i++) {
+        if((i==0||!notes_word_byte(bytes[i-1]))&&!memcmp(bytes+i,"TBD",3)&&
+           (i+3==length||!notes_word_byte(bytes[i+3])))return 1;
+    }
+    return 0;
+}
+
 static void step_y1(void) {
     char notes[200], msg[200], dp[4500], evpath[4500];
     cx_fmt(evpath, sizeof evpath, "release/evidence.tsv");
@@ -1852,6 +1881,8 @@ static void step_y1(void) {
     v[k++] = notes; v[k++] = "release/evidence.tsv"; v[k++] = "release/decision.txt"; v[k++] = "release/rollback.txt"; v[k++] = "--push"; v[k] = 0;
     if (cx_fmt(notes, sizeof notes, "release/notes-%s.md", cand.version) ||
         cx_fmt(msg, sizeof msg, "v%s Y1", cand.version)) die("Y1 notes path or subject");
+    if(!dry&&notes_have_placeholder(public_body.p,public_notes_n))
+        refuse("PUBLIC_NOTES","release notes contain an unresolved TBD placeholder");
     gate_main();
     if (index_ref("exec-4-Y1", "commit-Y1", y1sha, sizeof y1sha)) { show(dv, "DONE"); show(v, "DONE"); say("SKIP", "Y1 already recorded", y1sha); }
     else if (!dry && recover_y1(msg, notes)) record_y1();
@@ -1927,6 +1958,26 @@ static void readback_prewarm(void) {
     readback_prewarmed = 1;
 }
 
+static void publish_notes(char path[4500]) {
+    if(cx_fmt(path,4500,"%s/publish-notes.md",outdir))die("release notes path");
+    if(!dry){
+        char spec[240],why[512]={0};
+        np_result committed={0};
+        char *v[]={"git","show",spec,0};
+        if(!is_hex(y1sha,40)||cx_fmt(spec,sizeof spec,"%s:%s",y1sha,public_notes_source)||
+           np_run(v,here,0,15,&committed,why,sizeof why)||committed.rc||
+           committed.outn!=public_notes_n||memcmp(committed.out,public_body.p,public_notes_n)) {
+            sy_printf("NEXT\t%d\trestore the exact notes from Y1, then inspect the publish plan: release-exec --execute %s --layout %s --out %s --from-step 5 --dry\n",
+                      cur_step,table,layout,outdir);
+            np_free(&committed);
+            refuse("PUBLIC_NOTES","release notes differ from the committed Y1 bytes");
+        }
+        np_free(&committed);
+        gate_pass("PUBLIC_NOTES","release notes match the committed Y1 bytes");
+    }
+    if(sy_write_atomic(path,public_body.p,public_body.n,0644))die("write release notes");
+}
+
 static void step_publish(void) {
     char json[4500], log[4500], ref[600]; int st;
     char notes_path[4500];
@@ -1942,19 +1993,8 @@ static void step_publish(void) {
     else if (cur_step < from_step && !dry) refuse("RESUME", "release not public for a verify-only step");
     else {
         if (!dry) readback_prewarm();
-        if(prior_weak_notes.n){
-            char published_notes[160];long n=0;
-            if(cx_fmt(published_notes,sizeof published_notes,"release/notes-%s.md",cand.version)||
-               cx_fmt(notes_path,sizeof notes_path,"%s/publish-notes.md",outdir))die("prior release notes path");
-            char *notes=slurp(published_notes,&n);
-            if(!notes)refuse("PUBLIC_SHA","release notes missing for weak prior evidence");
-            np_buf combined={0};
-            np_put(&combined,notes,n);free(notes);
-            np_put(&combined,prior_weak_notes.p,prior_weak_notes.n);
-            if(sy_write_atomic(notes_path,combined.p,combined.n,0644))die("write prior release notes");
-            free(combined.p);
-            v[8]="--notes-file";v[9]=notes_path;
-        }
+        publish_notes(notes_path);
+        v[8]="--notes-file";v[9]=notes_path;
         if (act(v, 30, 0, 0)) refuse("PUBLIC_SHA", "gh release edit --draft=false failed");
         if (!dry) { published = 1; if (release_state() != 2) refuse("PUBLIC_SHA", "release still draft after edit"); index_row("publish", "-", cand.tag, "isDraft=false, Latest"); }
     }
@@ -2125,7 +2165,7 @@ static void post_root_backup_gate(void) {
 }
 static void hint_release_post(void) {
     /* S10 orchestrator: print only; never run release-post from execute. */
-    sy_printf("下一步:cx tools/release-post.cx -- run --version %s --execute\n", cand.version);
+    sy_printf("NEXT\tcx tools/release-post.cx -- run --version %s --execute\n", cand.version);
 }
 static void step_y2(void) {
     char dp[4500], evpath[4500], refdp[4500], msg[200], ref[200]; long a, b; char *ta, *tb; int same;

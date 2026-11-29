@@ -230,15 +230,44 @@ static int rx_capture(char *const argv[], const char *cwd, char *const envadd[],
     res->out = o.p; res->outn = o.n; res->err = e.p; res->errn = e.n;
     return 0;
 }
-static int rx_cmd(const char *tag,char **v,const char *cwd,char **out) {
+static int rx_cmd_bytes(const char *tag,char **v,const char *cwd,char **out,size_t *outn) {
     long left=rx_deadline-sy_now_ms();np_result r={0};np_buf b={0};char why[600]={0},name[200],p[4400],tmpenv[4400];int rc;
-    if(out)*out=0;if(left<3000)return -3;int secs=(int)((left-2000)/1000);if(secs>53)secs=53;
+    if(out)*out=0;if(outn)*outn=0;if(left<3000)return -3;int secs=(int)((left-2000)/1000);if(secs>53)secs=53;
     if(cx_fmt(tmpenv,sizeof tmpenv,"TMPDIR=%s",rx_state))return 125;char *env[]={tmpenv,0};
     if(rx_capture(v,cwd,env,secs,&r,why,sizeof why))rc=r.timed_out?142:127;else rc=r.rc<0?128-r.rc:r.rc;
     if(r.residue)rc=125;
     for(int i=0;v[i];i++){np_puts(&b,i?"\t":"ARGV\t");np_puts(&b,v[i]);}np_puts(&b,"\nRC\t");np_putll(&b,rc);np_puts(&b,"\nRESIDUE\t");np_putll(&b,r.residue);np_puts(&b,"\nRUNNER\t");np_puts(&b,why);np_puts(&b,"\nSTDOUT\n");if(r.outn)np_put(&b,r.out,r.outn);np_puts(&b,"\nSTDERR\n");if(r.errn)np_put(&b,r.err,r.errn);
     if(cx_fmt(name,sizeof name,"cmd-%s-%ld-%d-%d.txt",tag,sy_now_ms(),sy_pid(),rx_seq++)||rx_path(p,rx_state,name)||rx_write(p,b.p,b.n,O_EXCL))rx_io_stop();free(b.p);
-    if(out&&!rc){*out=r.out;r.out=0;}np_free(&r);return sy_now_ms()+2000>=rx_deadline?-3:rc;
+    if(out&&!rc){*out=r.out;r.out=0;}if(outn&&!rc)*outn=r.outn;np_free(&r);return sy_now_ms()+2000>=rx_deadline?-3:rc;
+}
+static int rx_cmd(const char *tag,char **v,const char *cwd,char **out) {
+    return rx_cmd_bytes(tag,v,cwd,out,0);
+}
+static int rx_check_notes(const char *body,size_t n) {
+    if(!body||!n)return rx_fail("release notes missing or empty",0);
+    for(size_t i=0;i<n;i++){
+        if((unsigned char)body[i]>127)return rx_fail("release body contains non-ASCII bytes",0);
+    }
+    return 0;
+}
+/* Transfer the exact Y blob through the caller's already authorized transport. */
+int rex_upload_committed_notes(const char *repo,const char *rev,const char *notes,const char *snapshot,
+                               RcCandidate *candidate,char **argv,int prefix,int cap,
+                               int (*command)(const char *,char **,const char *,char **,size_t *)) {
+    char spec[4400],*body=0;size_t n=0;
+    if(prefix<1||cap-prefix<11||strlen(rev)!=40||!rcand_hex(rev,40)||
+       cx_fmt(spec,sizeof spec,"%s:%s",rev,notes))return rx_fail("publish notes path",0);
+    char *show[]={"git","show",spec,0};
+    int rc=command("publish-committed-notes",show,repo,&body,&n);
+    if(rc){free(body);return rc<0?rc:rx_fail("release notes missing or empty",0);}
+    rc=rx_check_notes(body,n);
+    if(!rc&&sy_write_atomic(snapshot,body,n,0644))rc=rx_fail("write publish notes",0);
+    free(body);
+    if(rc)return rc;
+    int i=prefix;
+    argv[i++]="release";argv[i++]="edit";argv[i++]=candidate->tag;argv[i++]="-R";argv[i++]=candidate->repo;
+    argv[i++]="--notes-file";argv[i++]=(char *)snapshot;argv[i++]="--target";argv[i++]=candidate->commit;argv[i]=0;
+    return command("publish-notes",argv,0,0,0);
 }
 static int rx_hasline(const char *s, const char *w) {
     size_t n = strlen(w);
@@ -584,6 +613,8 @@ static int rx_do(int i) {
     if (i == 13) {
         const char *notes = rx_one("notes"); char text[1200], subject[300], y[64], pick[16384]; char *old = 0; size_t oldn = 0;
         if (rx_path(p, rx_repo, notes) || sy_exists(p) != 1) return rx_fail("release notes missing", notes);
+        size_t notes_n=0;char *notes_bytes=cx_read(p,&notes_n);
+        rc=rx_check_notes(notes_bytes,notes_n);free(notes_bytes);if(rc)return rc;
         if (cx_fmt(text, sizeof text, "gh -R %s release edit %s --draft=true\ngh -R %s release edit %s --latest\n# no tag is deleted\n", rx_c.repo, rx_c.tag, rx_c.repo, rx_one("prev_tag")))
             return rx_fail("rollback declaration", 0);
         if (!rx_path(q, rx_repo, "release/rollback.txt") && sy_exists(q) == 1) old = cx_read(q, &oldn);
@@ -611,12 +642,11 @@ static int rx_do(int i) {
          cx_fmt(ref,sizeof ref,"refs/heads/%s",rx_c.workflow_ref);char *r[]={"git","-C",(char *)rx_repo,"ls-remote","origin",ref,0};rc=rx_cmd("publish-remote-Y",r,rx_repo,&head);good=!rc&&head&&!strncmp(head,y,40)&&head[40]=='\t';free(head);if(!good)return rc<0?rc:rx_fail("publish Y is not remote head",0);
          rx_path(p,rx_repo,"release/candidate.tsv");if(rcand_load(p,&actual,why,sizeof why)||strcmp(actual.commit,rx_c.commit)||strcmp(actual.ci_run_id,rx_run)||strcmp(actual.tag,rx_c.tag))return rx_fail("publish candidate identity",0);
          for(k=0;k<7;k++)if(strcmp(actual.name[k],rx_c.name[k])||strcmp(actual.sha[k],rx_c.sha[k]))return rx_fail("publish candidate pins",0);
+         if(rx_path(q,rx_state,"publish-notes.md"))return rx_fail("publish notes path",0);
+         n=rx_pre(v,"gh");
+         rc=rex_upload_committed_notes(rx_repo,y,rx_one("notes"),q,&rx_c,v,n,40,rx_cmd_bytes);
+         if(rc)return rc<0||rx_why[0]?rc:rx_fail("gh release edit notes",0);
         }
-        if (rx_path(q, rx_repo, rx_one("notes"))) return rx_fail("path", 0);
-        n = rx_pre(v, "gh");
-        v[n++] = "release"; v[n++] = "edit"; v[n++] = rx_c.tag; v[n++] = "-R"; v[n++] = rx_c.repo; v[n++] = "--notes-file"; v[n++] = q; v[n++] = "--target"; v[n++] = (char *)rx_one("build_rev"); v[n] = 0;
-        rc = rx_cmd("publish-notes", v, 0, 0);
-        if (rc) return rc < 0 ? rc : rx_fail("gh release edit notes", 0);
         n = rx_pre(v, "gh");
         v[n++] = "release"; v[n++] = "edit"; v[n++] = rx_c.tag; v[n++] = "-R"; v[n++] = rx_c.repo; v[n++] = "--draft=false"; v[n++] = "--latest"; v[n] = 0;
         rc = rx_cmd("publish", v, 0, 0);
