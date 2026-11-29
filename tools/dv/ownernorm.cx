@@ -1,4 +1,7 @@
 #pragma unisa module ownernorm
+#pragma unisa use sysx.process
+#pragma unisa use sys.fs
+#pragma unisa use mem.heap
 
 /* Shared freeze-owner identity: trim ASCII blanks and lowercase printable bytes. */
 int norm_owner(const char *raw, char *out, size_t cap) {
@@ -17,4 +20,100 @@ int norm_owner(const char *raw, char *out, size_t cap) {
     }
     out[n] = 0;
     return n > 0;
+}
+
+/* Match a complete branch token. A unit can list more than one branch. */
+static int owner_branch_list(const char *list, const char *end, const char *branch) {
+    size_t n = strlen(branch);
+    while (list < end) {
+        const char *comma = memchr(list, ',', end - list);
+        const char *stop = comma ? comma : end;
+        if ((size_t)(stop - list) == n && !memcmp(list, branch, n)) return 1;
+        if (!comma) break;
+        list = comma + 1;
+    }
+    return 0;
+}
+
+static int owner_unit_assignment(const char *root, const char *branch, const char *owner) {
+    char path[4096];
+    unsigned char *data = 0;
+    int64_t n = 0;
+    int found = 0;
+    size_t owner_len = strlen(owner);
+    if (cx_fmt(path, sizeof path, "%s/plans/v01x-units.tsv", root) ||
+        sy_read_file(path, &data, &n, 1 << 20) || !data) return 0;
+    const char *limit = (const char *)data + n;
+    for (const char *row = (const char *)data; row < limit;) {
+        const char *eol = memchr(row, '\n', limit - row);
+        if (!eol) break;
+        if (*row != '#') {
+            const char *field = row;
+            for (int i = 0; i < 3 && field; i++) {
+                const char *tab = memchr(field, '\t', eol - field);
+                field = tab ? tab + 1 : 0;
+            }
+            if (field) {
+                const char *tab = memchr(field, '\t', eol - field);
+                const char *end = tab ? memchr(tab + 1, '\t', eol - (tab + 1)) : 0;
+                if (end && owner_branch_list(tab + 1, end, branch)) {
+                    if ((size_t)(tab - field) != owner_len || memcmp(field, owner, owner_len)) {
+                        found = 0;
+                        break;
+                    }
+                    found = 1;
+                }
+            }
+        }
+        row = eol + 1;
+    }
+    free(data);
+    return found;
+}
+
+/* Only Git's record for the exact checkout can bind the assignment to a path. */
+static int owner_worktree_ref(const char *root, const char *tree, const char *branch) {
+    char entry[4096], ref[200], why[128];
+    if (cx_fmt(entry, sizeof entry, "worktree %s", tree) ||
+        cx_fmt(ref, sizeof ref, "branch refs/heads/%s", branch)) return 0;
+    char *args[] = {"git", "-C", (char *)root, "-c", "core.quotePath=false",
+                    "worktree", "list", "--porcelain", 0};
+    np_result r = {0};
+    int matched = 0;
+    if (np_run(args, root, 0, 2, &r, why, sizeof why) == 0 && r.rc == 0 && r.out && r.outn > 0) {
+        int in_tree = 0, same_ref = 0, prunable = 0;
+        const char *end = r.out + r.outn;
+        for (const char *p = r.out; p < end;) {
+            const char *next = memchr(p, '\n', end - p);
+            if (!next) break;
+            size_t len = next - p;
+            if (!len) {
+                if (in_tree) { matched = same_ref && !prunable; break; }
+            } else if (len >= 9 && !memcmp(p, "worktree ", 9)) {
+                in_tree = len == strlen(entry) && !memcmp(entry, p, len);
+                same_ref = prunable = 0;
+            } else if (in_tree) {
+                if (len == strlen(ref) && !memcmp(ref, p, len)) same_ref = 1;
+                if (len >= 9 && !memcmp(p, "prunable ", 9)) prunable = 1;
+            }
+            p = next + 1;
+        }
+    }
+    np_free(&r);
+    return matched;
+}
+
+/* The caller supplies a canonical target. The worktree leaf is used to
+ * find a candidate assignment and must independently agree with Git. */
+int owner_registered_target(const char *root, const char *target, const char *owner) {
+    char stem[4096], tree[4096], branch[128];
+    if (!root || !*root || !target || !owner || !*owner ||
+        cx_fmt(stem, sizeof stem, "%s/.claude/worktrees/w-", root)) return 0;
+    size_t base = strlen(stem);
+    if (strncmp(target, stem, base)) return 0;
+    const char *leaf = target + base, *slash = strchr(leaf, '/');
+    if (!slash || slash == leaf || !slash[1] ||
+        cx_fmt(branch, sizeof branch, "w/%.*s", (int)(slash - leaf), leaf) ||
+        cx_fmt(tree, sizeof tree, "%.*s", (int)(slash - target), target)) return 0;
+    return owner_unit_assignment(root, branch, owner) && owner_worktree_ref(root, tree, branch);
 }

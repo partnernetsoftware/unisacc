@@ -1,6 +1,55 @@
 /* Checks the owner normalization shared by the freeze gate and devsvc. */
 #pragma unisa use dv.ownernorm
 #pragma unisa use cxlib.ckassert
+#pragma unisa use sysx.process
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+
+static int run(const char *cwd, char **argv) {
+    np_result result = {0};
+    char why[128];
+    int ok = np_run(argv, cwd, 0, 8, &result, why, sizeof why) == 0 && result.rc == 0;
+    if (!ok && result.err) fprintf(stderr, "%s\n", result.err);
+    np_free(&result);
+    return ok;
+}
+
+static void assignment_cases(void) {
+    char root[4096], tree[4096], target[4096], plans[4096], table[4096];
+    const char rows[] =
+        "# unit\tversion\twork\towner\tbranch\tstate\n"
+        "U1\t12\tfixture\tworker\tw/worker-other,w/worker-unit\tREADY\n"
+        "U2\t12\tfixture\tworker\tw/worker-wrong\tREADY\n";
+    if (sy_mkdtemp(sy_tmpdir(), "check-ownernorm-", root, sizeof root)) {
+        ck(0, "assignment-mkdtemp"); return;
+    }
+    char *init[] = {"git", "init", "-q", "-b", "main", 0};
+    char *commit[] = {"git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+                      "commit", "-qm", "fixture", "--allow-empty", 0};
+    char *add[] = {"git", "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "-b", "w/worker-unit", tree, 0};
+    char *wrong[] = {"git", "-c", "core.hooksPath=/dev/null", "worktree", "add", "-q", "--detach", tree, 0};
+    char *rm[] = {"rm", "-rf", root, 0};
+    int setup = !cx_fmt(plans, sizeof plans, "%s/plans", root) &&
+        !cx_fmt(table, sizeof table, "%s/v01x-units.tsv", plans) &&
+        !cx_fmt(tree, sizeof tree, "%s/.claude/worktrees/w-worker-unit", root) &&
+        !cx_fmt(target, sizeof target, "%s/new.txt", tree) &&
+        sy_mkdir_all(plans, 0755) == 0 && sy_write_atomic(table, rows, sizeof rows - 1, 0644) == 0 &&
+        run(root, init) && run(root, commit) && run(root, add);
+    if (!setup) {
+        ck(0, "assignment-fixture");
+    } else {
+        ck(owner_registered_target(root, target, "worker"), "assignment-exact-owner");
+        ck(!owner_registered_target(root, target, "work"), "assignment-owner-prefix-refused");
+        ck(!owner_registered_target(root, target, "other"), "assignment-foreign-owner-refused");
+        ck(!owner_registered_target(root, tree, "worker"), "assignment-worktree-root-refused");
+        ck(!owner_registered_target(root, table, "worker"), "assignment-shared-root-refused");
+        char *remove[] = {"git", "worktree", "remove", tree, 0};
+        ck(run(root, remove) && run(root, wrong) && !owner_registered_target(root, target, "worker"),
+           "assignment-detached-worktree-refused");
+    }
+    ck(run(0, rm), "assignment-fixture-cleanup");
+}
 
 int main(void) {
     char out[64], limit[65];
@@ -16,6 +65,7 @@ int main(void) {
     limit[63] = 'A';
     limit[64] = 0;
     ck(!norm_owner(limit, out, sizeof out) && !norm_owner("cc", out, 2), "owner-length-refused");
+    assignment_cases();
     printf("CHECK_OWNERNORM\tpassed=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
     return ck_failures() != 0;
 }
