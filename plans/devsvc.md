@@ -1,14 +1,52 @@
 # devsvc 设计稿（agents 开发伴侣）
 
-状态:基础版已入库,在 main 上开发(`tools/devsvc.cx`、`tools/check-devsvc.cx`、配置表 `tools/devsvc-repo.tsv`),批次 `devsvc`。
+基础版已入库。agents 在获授权的工单工作树用 devsvc 运行、验证和提交，集成者在 main 合入。入口为 `tools/devsvc.cx`，主检查为 `tools/check-devsvc.cx`，仓配置在 `tools/devsvc-repo.tsv`。
 
-## 当前迭代
+## 动态工作台
 
-- 已交付 PIN-1、预跑侦察与重放、短 TMPDIR、工单验收目录检查、活跃工单及窗口和资源锁查询。
-- MR-1 为五条历史合并规则限定生效版本。预演和预合并检查共用期限判定，已验证过期拒绝、保留主分支改动及移除期限检查时的失败。
-- 下一项优先验证两阶段批次。今晚重复冷编译和近 55 秒超时直接拖长预跑，先测独立准备能否产出可复用材料，再决定登记方式和身份键。
-- 接着修补最可能误报成功的命令构造点。命令格式化审查已列出前 20 处，逐项通过失败夹具控制写域。
-- 后续改进预跑失败原行与资源查询。先补首条真实失败的证据来源，再验证新客户端读旧实例时的锁查询回退，以及 SQLite 冲突视图的实际接手耗时。
+每轮开工先读这里。用真实命令的结果移动任务状态，及时删除被新事实替代的排期。单位登记表提供分支和负责人，提交、严格 TSV 与原始回执提供证据。本文保存从证据得出的工作顺序和可复用经验。
+
+### Markdown 工作树
+
+- 目标。让 agents 能并行探索、按冲突域拆分、独立验证，并用可交接的证据收敛。
+  - 已进入主线。
+    - 协同。工单、窗口、命名锁、只读验收树、按显式路径使用私有索引提交。
+    - 发布诊断。PIN-1、预跑侦察和短 lane TMPDIR。重放已有计划和执行入口，EXPECTED_FAIL、并行和续跑的执行合同仍有缺口。
+    - 两阶段验证。先准备带身份的材料，再实际执行断言。A5 统一三个 PREPARED 消费者，C07 的发布检查分片登记后保留 33 秒批内预算。
+    - 判定边界。MR-1 给五条历史合并规则设置期限。C25 校准证据覆盖注释，C18 修正 fib 预言，C21 和 C26 补了 deflate 和模型生命周期的可计数断言。
+    - 进程生命周期。C28 单节点 x 清扫未登记的后代，保留已登记的实例和后台作业。已用真实持锁子进程验证过期 PID 标记，继承登记目录消失时重建作用域。后续变更已进入主线 adda19e88。
+  - 已验证、待集成。
+    - C19 校验 lowering 差异段 main 与 __init，14 条通过。C14 新增释放槽位身份检查，7 条通过。
+  - 下一轮按实际节省的工作排序。
+    - 按材料键拆冷准备。A6 四项合跑触及 57 秒，单独准备最慢的原生材料为 41.634 秒。复用 affected 的 `--materials-dump --family NAME --prepare-materials`，让 dcheck 能从选批清单按材料键独立准备。
+    - 对齐工单和写守卫。已登记工作树归属与写守卫拼出的目录不一致，曾迫使同一 agent 换属主才能提交。按登记分支校验确切工作树和目标路径。
+    - 补齐生命周期边界。C28 已验证过期的 PID 启动时刻无法豁免，并在继承目录不存在时重新建立请求作用域。下一项验证单节点 flow 的归属与清扫边界。
+    - 继续释放迭代时间。补预跑失败原行和重放合同，按风险处理未检查的命令格式化，再测 SQLite 冲突视图是否缩短接手时间。
+
+### Mermaid 流程图记忆宫殿
+
+```mermaid
+flowchart TD
+    A["入口。读取现状、工作树、冻结和在途进程"] --> B["分工。按写域、候选材料和共享状态定并行组"]
+    B --> C["验证。分开备料、执行断言和写回执"]
+    C --> D{"现象落在哪个证据点"}
+    D -->|冷备料超时| E["材料室。核身份与完整回执，拆准备节点"]
+    D -->|两个候选同红| F["证据室。同版本检查输入，两产品对拍，恢复旧值变异"]
+    D -->|写保护拒绝| G["协同室。核工单属主、确切分支和规范化目标"]
+    D -->|进程泄漏或跑丢| H["生命周期室。检查该死和必须存活的进程"]
+    E --> I["复验。原时限内重跑，记录冷暖和批内外耗时"]
+    F --> I
+    G --> I
+    H --> I
+    I --> J["交接。显式路径提交、验收证据、待集成登记"]
+    J --> K["回写。移动状态，只留下会改变下一步决策的经验"]
+    K --> A
+```
+
+- 材料室。C21 这类短批次也可能等整套准备。保留原时限，先看当前相位和完成的材料，再决定恢复哪个节点。PREPARED 只表示材料就绪。实跑按 family 为四材料批单独准备 commit-own-tool，冷建 12.729 秒，再次调用校验命中，材料身份和路径相同。传入全局存在但本批未声明的 family 可返回 rc=0 且没有材料行。接入 dcheck 时以选中批次的有效材料行判定准备完成，并保留实际跑批作为独立验收。
+- 证据室。原 RAW 行决定哪些批次确实执行。C18 恢复旧预言后，只有原 stdout 断言变红。C21 恢复旧路径后，只有源码检查变红。比较参考实现与当前实现时，先按各自 ABI 构造夹具，再从实际所有权槽位导出计数。断言计数以可解析的 PASS 行为准。
+- 协同室。用提交回执和 ref 核对是否真的提交，避免把客户端等待结束当作落库。共享表由集成者按键合入。
+- 生命周期室。C28 第一轮证明泄漏能杀掉，同时误杀了必须存活的实例和后台作业。涉及进程收尾时，两类断言应在同一夹具中验证，PID 应绑定启动时刻。
 
 ## 1 定位
 
@@ -136,7 +174,7 @@ sh ./unisacc.com tools/iface-hash.cx -- --write
 - 工单时钟(S3 第一步,2026-11-15,批次 devsvc-remain):开工 `export DEVSVC_OWNER=名字` 并 `task open` 之后,每条 `devsvc flow|f|x|doc|git` 命令结束都会在 stderr 末尾带 `TASK_LEFT id=ID left_s=N used_s=M`(过期为 `TASK_OVERDUE id=ID over_s=N used_s=M`),`task done` 通过后不再出现。代理按这行判断剩余时间,不按工具调用次数估;left_s 还大而验收未过时继续做,不以"到截止"收工。
 - 速记(2026-11-15):不必手拼节点表。`sh ./unisacc.com tools/flowsh.cx -- sh 'CMD1' 'CMD2' | sh ./unisacc.com tools/devsvc.cx -- flow - --cat` 每个参数一个并发 exec 节点;`read PATH:A-B ...` 每个参数一个 file.read 节点;`map V1 V2 -- ARGV 含 {}` 按值展开;`--chain` 串行、`--after ID` 接到已有表、`--timeout-ms N`。值由工具转义。失败或超时的 exec 节点,NODE 行末尾自带 `first=`(stderr 首个非空行),先看它再决定要不要 --cat。
 - 事务化 flow(S1,2026-11-15):一次改动跨多个文件(库加调用方、batches.tsv 加 coverage.tsv)时写进一个 flow,加 `--txn` 或节点表里一行 `txn 1`:`devsvc flow - --txn`。全部 file.write、file.edit、doc.* 节点先暂存不落盘(同 flow 后续节点读到暂存内容,exec 节点仍读磁盘),锁按名排序一次取齐(含写路径所属共享表锁),然后整组校验:被写 .cx 加直接消费者试编(use 边,缺省至多 8 个,`txn_consumers N` 行或 $UNISACC_TXN_CONSUMERS 可调;写前就编不过的消费者记 prebroken 不拦)、tests/batches.tsv 与 tests/coverage.tsv 被写时在暂存视图上跑 tests/run.cx -- --list 须 metadata_valid=1、被写文件磁盘内容未被他人改动;全过才逐文件原子落盘,任一不过整组不落盘,落盘中途失败回滚已写文件。结果看 `NODE TXN` 行:`FLOW_TXN committed paths=N` 或 `TXN_ABORT reason=ECOMPILE|ECONSUMER|EREGISTRY|ESHA|ENODE|EPUBLISH node=ID path=P`,明细(TXN_CHECK 行与编译输出)在 RUN/out/TXN.out;被拒时各写节点补一行 fail rc=125。不加 txn 时行为不变。检查 tools/check-flow-txn.cx(批次 flow-txn)。
-- 改完就验 dcheck(P4,2026-11-15,批次 dcheck):改完文件不再各自直跑 `sh ./unisacc.com tools/check-*.cx`,统一跑 `sh ./unisacc.com tools/dcheck.cx -- [路径...]`。不给路径取 git 工作区改动(暂存、未暂存、未跟踪),`--owner O` 改取该 owner 经 devsvc 写事件 path= 记录的路径;用 tools/affected.cx 按 `--tier`(缺省 commit)选批,`--only ID,ID` 取交集(未被选中的 ID 标 NOT_RUN,不盲跑);生成一张节点表经一次 devsvc flow 并行跑:kit 准备节点在前,每批一个 exec 节点(`affected --ids ID --run -j 1`,声明材料的批加 `--prepare-materials`,各 55 s 上限),`--par N` 缺省取批次数与 32 的较小值。输出每批一行 `CHECK id PASS|FAIL|DEFERRED|NOT_RUN ms first=首条失败行`,再 `DCHECK_FLOW peak= par= select_ms= run=`,末行 `DCHECK total= pass= fail= deferred= not_run= wall_ms= serial_ms=`;PASS 须节点 rc 0 且有该批自己的 BATCH_RUN status=PASS 行,超时与延后标 DEFERRED,被跳过或无结果标 NOT_RUN;rc 0 全过或无批可跑,1 有 FAIL,3 无 FAIL 但有 DEFERRED 或 NOT_RUN,2 用法或运行器错。`--bg` 立即返回 JOB(接 `devsvc wait JOB`),`--plan` 只打印选批与节点表。不缓存任何结论;非夹具运行结束发一条 `dcheck.done` 事件。整条命令窗口 53 s:选批冷启动实测 15 s、热 1.2 至 2.1 s,窗口剩余给 flow,排不上的批如实 NOT_RUN,用 `--only` 分次补跑。已知缺口:affected 没有独立的材料准备入口,材料准备仍在各批节点内完成,只有 kit 是前置节点;批数超过窗口时要分次。
+- 改完就验 dcheck(P4,2026-11-15,批次 dcheck):改完文件不再各自直跑 `sh ./unisacc.com tools/check-*.cx`,统一跑 `sh ./unisacc.com tools/dcheck.cx -- [路径...]`。不给路径取 git 工作区改动(暂存、未暂存、未跟踪),`--owner O` 改取该 owner 经 devsvc 写事件 path= 记录的路径;用 tools/affected.cx 按 `--tier`(缺省 commit)选批,`--only ID,ID` 取交集(未被选中的 ID 标 NOT_RUN,不盲跑);生成一张节点表经一次 devsvc flow 并行跑:kit 准备节点在前,每批一个 exec 节点(`affected --ids ID --run -j 1`,声明材料的批加 `--prepare-materials`,各 55 s 上限),`--par N` 缺省取批次数与 32 的较小值。输出每批一行 `CHECK id PASS|FAIL|DEFERRED|NOT_RUN ms first=首条失败行`,再 `DCHECK_FLOW peak= par= select_ms= run=`,末行 `DCHECK total= pass= fail= deferred= not_run= wall_ms= serial_ms=`;PASS 须节点 rc 0 且有该批自己的 BATCH_RUN status=PASS 行,超时与延后标 DEFERRED,被跳过或无结果标 NOT_RUN;rc 0 全过或无批可跑,1 有 FAIL,3 无 FAIL 但有 DEFERRED 或 NOT_RUN,2 用法或运行器错。`--bg` 立即返回 JOB(接 `devsvc wait JOB`),`--plan` 只打印选批与节点表。不缓存任何结论;非夹具运行结束发一条 `dcheck.done` 事件。整条命令窗口 53 s:选批冷启动实测 15 s、热 1.2 至 2.1 s,窗口剩余给 flow,排不上的批如实 NOT_RUN,用 `--only` 分次补跑。现有 affected 提供按材料名的独立入口 `--materials-dump --family NAME --prepare-materials`。dcheck 仍将准备放在各批节点内，只有 kit 是前置节点;批数超过窗口时要分次。
 - 简报模板加一行:`检查:改完跑 sh ./unisacc.com tools/dcheck.cx -- 改动路径(或 --owner 自己),按 CHECK 行处理 FAIL 与 DEFERRED,不直跑 check-*.cx。`
 - 外部根与工作树:`task open` 可加 `--write-ext ABSDIR`(可多次;须已存在的绝对目录,拒绝 / 与 HOME 本身及上两级;目录内文件按内容 sha 做快照,done 时比对,此时 `--write` 可省)和 `--cwd DIR`(验收命令在该目录执行;须在仓内 `.claude/worktrees/` 下或某个 `--write-ext` 目录下,缺省仍是主检出根)。
 - `--write` 里的前缀写成 `.claude/worktrees/v0.0.NN` 时,status 与 done 会另对该工作树做 `git -C` 脏文件快照,路径以 `.claude/worktrees/v0.0.NN/` 开头;验收放在工作树里的检查用 `--cwd 该工作树绝对路径`。检查 `tools/check-devtask.cx` 的 ext-、worktree-、cwd- 开头用例。
@@ -527,6 +565,7 @@ derive.cx -- --touched FILE [--plan]:按合并读集(derive.tsv inputs_glob + de
 ## devsvc 作业结束时的耗时回报
 
 提交、qualify 和经 devsvc x 运行的 candidate-chain、release-run 在原回执之后输出 REPORT。dvreport 按本次 job 读取 timing 使用的两代事件文件。share_pct 的分母是该作业的 total,window_pct 的分母是运行窗口,最长相占窗口超过 60% 时提示 split-phase。qualify 的单批窗口为 60 秒,分段窗口为 300 秒。refused_pct 按本次请求计算,成功为 0,明确被提交门拒绝为 100;超时、缺少本次事件、缺少分母时相应字段为 UNMEASURED。直接经 devsvc run 执行且没有分相事件的工具也输出 UNMEASURED。报告只读,原命令的输出与退出码保留。复验入口为 tools/check-dvreport.cx,样本为 tests/cases/dvreport-timing.tsv。
+单节点 `x` 请求清扫(U12-C28,v0.1.12):正常返回、超时、取消三条路径都在请求作用域内清扫未声明的后代进程;只有两类驻留豁免,按登记而不按进程名:devsvc 实例(serve/start)和经 `x --bg` 提交的后台作业,登记是请求目录下空文件 `request-residents/<pid>-<内核启动 ticks>`,经环境变量 `DEVSVC_REQUEST_RESIDENTS` 下传;任何后代都能读到该变量,所以豁免是合同,不是安全边界。硬规则:`x` 内不得启动未登记的脱离进程(自行 setsid/nohup 的守护),长作业只走 `x --bg`;`bg-candidate`、`candidate-chain`、`on-change`、`dev-product` 的 setsid 脱离点都由它们自己的入口直调,不在 `x` 内。覆盖范围只含单节点 `x`,flow 单节点不在内。启动时刻由真实子进程夹具覆盖，固定时刻的变异会留下持锁进程并失败。继承的登记目录消失时按无作用域处理，外层 x 建立新的登记目录，其他写入错误按原有路径报错。
 
 ## 整链提速(2026-11-18)
 

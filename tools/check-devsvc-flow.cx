@@ -12,6 +12,7 @@
 #pragma unisa use sys.time
 #pragma unisa use sys.fs
 #pragma unisa use sys.proc
+#pragma unisa use sys.posix
 #pragma unisa use sys.env
 #pragma unisa use sysx.process
 #pragma unisa use mem.bytes
@@ -20,7 +21,16 @@
 static int nok, nfail, ovf;
 #define F(dst, cap, ...) do { int f_ = snprintf(dst, cap, __VA_ARGS__); if (f_ < 0 || f_ >= (int)(cap)) ovf++; } while (0)
 static char root[1024], table[1100], prod[1200], self[1200], inst[128], w[128], out[1 << 16], out2[1 << 16];
-static char c_product[128], c_self[128], c_env[64];
+static char c_product[128], c_self[128], c_env[64], request_core[4096];
+
+static int devsvc_argv(char **v) {
+    if (request_core[0]) {
+        v[0] = request_core;
+        return 1;
+    }
+    v[0] = "sh"; v[1] = prod; v[2] = self; v[3] = "--";
+    return 4;
+}
 static void ck(int c, const char *name) {
     printf("%s\tdevsvc-flow.%s\n", c ? "PASS" : "FAIL", name);
     if (!c) printf("NOTE\tlast-output\t%.400s\n", out);
@@ -50,8 +60,7 @@ static int cap2(char **v, char *buf, int cap) {
 }
 /* x 与 flow 必须显式 --par:用例未给 --par/--jobs 时,x 在子命令后、flow 在末尾补 --par 8;dvraw 原样 */
 static int dvraw(char **args) {
-    char *v[28]; int n = 0, i;
-    v[n++] = "sh"; v[n++] = prod; v[n++] = self; v[n++] = "--";
+    char *v[28]; int n = devsvc_argv(v), i;
     for (i = 0; args[i] && n < 27; i++) v[n++] = args[i];
     v[n] = 0;
     return cap2(v, out, sizeof out);
@@ -145,6 +154,125 @@ static void ownership_cases(void) {
     (void)dv1("stop",0,0,0,0,0);
     if(setenv(c_env,inst,1))ck(0,"restore-instance");
 }
+static int writer_pid(const char *path) {
+    unsigned char *bytes = 0;
+    int64_t len = 0;
+    int pid = 0;
+    if (!sy_read_file(path, &bytes, &len, 32) && bytes) {
+        if (sscanf((char *)bytes, "%d", &pid) != 1 || pid <= 1) pid = 0;
+        free(bytes);
+    }
+    return pid;
+}
+
+static void request_descendant_case(const char *name, const char *mode, int expected, char *worker) {
+    char pidfile[300], lockfile[300];
+    F(pidfile, sizeof pidfile, "%s/%s.pid", w, name);
+    F(lockfile, sizeof lockfile, "%s/%s.lock", w, name);
+    char *cmd[16];
+    int n = devsvc_argv(cmd);
+    char *args[] = {"x", "--par", "1", "--timeout-ms", expected == 124 ? "1500" : "8000",
+        "--", worker, pidfile, lockfile, (char *)mode, 0};
+    for (int i = 0; args[i]; i++) cmd[n++] = args[i];
+    cmd[n] = 0;
+    int rc = -1, sent = expected != 130;
+    if (sent) rc = cap2(cmd, out, sizeof out);
+    else {
+        sy_spawn_t opts;
+        sy_child_t child;
+        sy_exit_t result;
+        sy_spawn_init(&opts);
+        opts.argv = cmd;
+        opts.pgroup = -1;
+        opts.deadline_ms = 10000;
+        opts.in_fd = opts.out_fd = opts.err_fd = SY_STDIO_NULL;
+        if (!sy_proc_spawn(&opts, &child)) {
+            long deadline = sy_now_ms() + 5000;
+            while (sy_exists(pidfile) == 0 && sy_now_ms() < deadline) sy_sleep_ms(5);
+            if (writer_pid(pidfile) > 1) sent = sy_proc_kill(&child, SIGTERM) == 0;
+            if (!sy_proc_wait(&child, &result) && !result.timed_out) rc = sy_exit_code(&result);
+        }
+    }
+    int pid = writer_pid(pidfile);
+    long pgid = pid > 1 ? sy_getpgid(pid) : 0;
+    int fd = sy_open(lockfile, O_RDWR, 0);
+    int unlocked = fd >= 0 && !sy_flock(fd, 2 | 4);
+    if (fd >= 0) sy_close(fd);
+    printf("REQUEST_DESCENDANTS\tcase=%s\trc=%d\tpid=%d\tpgid=%ld\tlock_released=%d\n",
+           name, rc, pid, pgid, unlocked);
+    ck(sent && rc == expected && pid > 1 && pgid == -ESRCH && unlocked, name);
+    /* An unfixed or mutated request must not leave the fixture's writer behind. */
+    if (!unlocked && pgid == pid && pid > 1) (void)sy_killpg(pid, SIGKILL);
+}
+
+static int start_in_request(void) {
+    char *nested[20] = {"x", "--par", "1", "--"};
+    int n = 4 + devsvc_argv(nested + 4);
+    nested[n] = "start"; nested[n + 1] = "--ttl"; nested[n + 2] = "40";
+    nested[n + 3] = "--idle"; nested[n + 4] = "30"; nested[n + 5] = 0;
+    return dvraw(nested) == 0 && has("OK\tstarted\t") &&
+           dv1("ping", 0, 0, 0, 0, 0) == 0 && field("pid=") > 1;
+}
+
+static void request_residents(void) {
+    char instance[300];
+    F(instance, sizeof instance, "%s/residents", w);
+    int isolated = setenv(c_env, instance, 1) == 0 && dv1("ping", 0, 0, 0, 0, 0) != 0;
+    ck(isolated && start_in_request(), "nested-start-instance-survives");
+
+    char *nested[20] = {"x", "--par", "1", "--"};
+    int n = 4 + devsvc_argv(nested + 4);
+    nested[n] = "x"; nested[n + 1] = "--par"; nested[n + 2] = "1";
+    nested[n + 3] = "--bg"; nested[n + 4] = "--"; nested[n + 5] = "sleep";
+    nested[n + 6] = "2"; nested[n + 7] = 0;
+    char job[48] = "", dir[300] = "", pidfile[340];
+    int submitted = isolated && dvraw(nested) == 0 &&
+        sscanf(out, "JOB\t%47s\trun=%299s", job, dir) == 2;
+    F(pidfile, sizeof pidfile, "%s/pid", dir);
+    int pid = submitted ? writer_pid(pidfile) : 0;
+    int live = pid > 1 && sy_getpgid(pid) == pid;
+    char *await[] = {"wait", job, "--timeout-ms", "5000", 0};
+    int done = submitted && dvraw(await) == 0 && has("JOB_DONE\t");
+    ck(live && done, "nested-background-job-survives");
+    (void)dv1("stop", 0, 0, 0, 0, 0);
+}
+
+static void request_missing_scope(void) {
+    char instance[300], missing[300], job[48] = "";
+    F(instance, sizeof instance, "%s/stale-scope-instance", w);
+    F(missing, sizeof missing, "%s/absent-resident-directory", w);
+    int isolated = sy_exists(missing) == 0 && setenv(c_env, instance, 1) == 0 &&
+        dv1("ping", 0, 0, 0, 0, 0) != 0 && setenv("DEVSVC_REQUEST_RESIDENTS", missing, 1) == 0;
+    char *bg[] = {"x", "--par", "1", "--bg", "--", "true", 0};
+    int submitted = isolated && dvraw(bg) == 0 && sscanf(out, "JOB\t%47s", job) == 1;
+    char *await[] = {"wait", job, "--timeout-ms", "5000", 0};
+    int ended = submitted && dvraw(await) == 0 && has("JOB_DONE\t");
+    int launch = ended && start_in_request();
+    ck(launch && sy_exists(missing) == 0, "missing-scope-keeps-job-and-instance");
+    (void)unsetenv("DEVSVC_REQUEST_RESIDENTS");
+    (void)dv1("stop", 0, 0, 0, 0, 0);
+}
+
+static void request_descendants(void) {
+    char worker[300];
+    F(worker, sizeof worker, "%s/detached-writer", w);
+    char *build[] = {"sh", prod, "tests/cases/devsvc-request-descendants.cx", "-o", worker, 0};
+    int built = cap2(build, out, sizeof out) == 0;
+    ck(built, "request-descendant-fixture-build");
+    if (!built) return;
+    int started = dv1("start", "--ttl", "120", "--idle", "100", 0) == 0;
+    long server = dv1("ping", 0, 0, 0, 0, 0) == 0 ? field("pid=") : -1;
+    ck(started && server > 1, "request-descendant-private-server");
+    request_descendant_case("normal-success-reaps-detached", "ok", 0, worker);
+    request_descendant_case("normal-failure-reaps-detached", "fail", 7, worker);
+    request_descendant_case("node-timeout-reaps-detached", "wait", 124, worker);
+    request_descendant_case("cancel-reaps-detached", "wait", 130, worker);
+    request_descendant_case("stale-start-ticks-are-not-resident", "stale-ticks", 0, worker);
+    int alive = dv1("ping", 0, 0, 0, 0, 0) == 0 && field("pid=") == server;
+    ck(alive && dv1("x", "--", "true", 0, 0, 0) == 0, "request-descendant-server-and-next-request");
+    (void)dv1("stop", 0, 0, 0, 0, 0);
+}
+
 static void sha_of(char *dst) { const char *q = strstr(out, "sha="); dst[0] = 0; if (q && strlen(q + 4) >= 64) { memcpy(dst, q + 4, 64); dst[64] = 0; } }
 
 int main(int argc, char **argv) {
@@ -164,6 +292,16 @@ int main(int argc, char **argv) {
     F(prod, sizeof prod, "%s/%s", root, c_product); F(self, sizeof self, "%s/%s", root, c_self);
     F(inst, sizeof inst, "/tmp/devsvc-flowck-%d", sy_pid()); F(w, sizeof w, "/tmp/devsvc-flowck-%d-w", sy_pid());
     if (setenv(c_env, inst, 1) || setenv("UNISACC_FLOW_ROOT", w, 1) || sy_mkdir_all(w, 0755)) return 2;
+    if ((argc == 3 || argc == 4) && !strcmp(argv[2], "request-descendants")) {
+        if (argc == 4) {
+            if (sy_realpath(argv[3], request_core, sizeof request_core) < 0 ||
+                setenv("DEVSVC_SELF_BIN", request_core, 1)) return 2;
+        } else if (unsetenv("DEVSVC_SELF_BIN")) return 2;
+        request_descendants();
+        request_residents();
+        request_missing_scope();
+        goto fin;
+    }
     if (argc == 3 && !strcmp(argv[2],"orphan")) {
         ownership_cases(); orphan_case(1); background_writer();
         (void)dv1("stop",0,0,0,0,0);

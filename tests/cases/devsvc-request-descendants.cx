@@ -1,0 +1,48 @@
+/* Detached writer with a short independent lifetime, even if the request leaks it. */
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.posix
+#pragma unisa use sys.proc
+#pragma unisa use sys.time
+#pragma unisa use text.text
+
+typedef struct {
+    const char *pidfile;
+    const char *lockfile;
+    int stale_ticks;
+} Writer;
+
+static int write_under_lock(void *arg) {
+    Writer *writer = (Writer *)arg;
+    int fd = sy_open(writer->lockfile, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) return 2;
+    char pid[32];
+    int rc = sy_flock(fd, 2 | 4) || cx_fmt(pid, sizeof pid, "%d\n", sy_pid());
+    if (!rc && writer->stale_ticks) {
+        const char *scope = sy_env("DEVSVC_REQUEST_RESIDENTS");
+        char stale[1200];
+        rc = !scope || !*scope || cx_fmt(stale, sizeof stale, "%s/%d-7", scope, sy_pid()) ||
+            sy_write_atomic(stale, "", 0, 0600);
+    }
+    if (!rc) rc = sy_write_atomic(writer->pidfile, pid, strlen(pid), 0600);
+    if (!rc) sy_sleep_ms(10000);
+    sy_close(fd);
+    return rc ? 2 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 4) return 2;
+    Writer writer = {argv[1], argv[2], tx_eqz(argv[3], "stale-ticks")};
+    int pipes[2];
+    if (sy_fork_session(write_under_lock, &writer, pipes) < 0) return 2;
+    sy_close(pipes[0]);
+    sy_close(pipes[1]);
+    long deadline = sy_now_ms() + 2000;
+    while (sy_exists(writer.pidfile) == 0 && sy_now_ms() < deadline) sy_sleep_ms(5);
+    if (sy_exists(writer.pidfile) != 1) return 2;
+    if (tx_eqz(argv[3], "ok") || writer.stale_ticks) return 0;
+    if (tx_eqz(argv[3], "fail")) return 7;
+    if (!tx_eqz(argv[3], "wait")) return 2;
+    sy_sleep_ms(10000);
+    return 2;
+}
