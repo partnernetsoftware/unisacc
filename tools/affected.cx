@@ -532,11 +532,16 @@ static void on_batch(const tp_batch_view *v, void *ctx) {
     nbatch++;
 }
 static void on_cov(const tp_coverage_view *v, void *ctx) { (void)v; (void)ctx; }
-static void load_registry(void) {
-    size_t rn, cn; char why[1200]; tp_summary sum; tp_observer ob = {on_batch, on_cov, 0};
+static void visit_registry(const tp_observer *ob) {
+    size_t rn, cn; char why[1200]; tp_summary sum;
     char *r = cx_read("tests/batches.tsv", &rn), *c = cx_read("tests/coverage.tsv", &cn);
     if (!r || !c) die("cannot read tests/batches.tsv or tests/coverage.tsv");
-    if (tp_visit(root, r, rn, c, cn, &ob, &sum, why, sizeof why)) { fprintf(stderr, "affected: REFUSE metadata %s\n", why); exit(2); }
+    if (tp_visit(root, r, rn, c, cn, ob, &sum, why, sizeof why)) { fprintf(stderr, "affected: REFUSE metadata %s\n", why); exit(2); }
+    free(r); free(c);
+}
+static void load_registry(void) {
+    tp_observer ob = {on_batch, on_cov, 0};
+    visit_registry(&ob);
     if(domain_on)domain_load();
 }
 /* These are additional compiler inputs, not files read by the finished probe. */
@@ -983,6 +988,42 @@ static int prep_source(const char *name, int kind, char *src, long cap, char *wh
     else { cx_fmt(why, whycap, "no-producer=%s", name); return -1; }
     if (cx_fmt(cand, sizeof cand, "%s/%s", root, src) || sy_exists(cand) != 1) { cx_fmt(why, whycap, "source-absent=%s", src); return -1; }
     return 0;
+}
+typedef struct { int rows, producers, refused; } RegistryClosure;
+static void registry_closure_batch(const tp_batch_view *v, void *context) {
+    RegistryClosure *summary = context;
+    const char *cursor = v->materials;
+    tp_material_decl decl;
+    int next;
+    summary->rows++;
+    while ((next = tp_material_next(&cursor, &decl)) > 0) {
+        long n = tx_len(decl.name, sizeof decl.name);
+        if (decl.kind != 1 || n < 6 || !tx_eqz(decl.name + n - 5, "-tool")) continue;
+        char source[600], path[4600], why[200] = "";
+        summary->producers++;
+        int rc = prep_source(decl.name, decl.kind, source, sizeof source, why, sizeof why);
+        if (!rc && (cx_fmt(path, sizeof path, "%s/%s", root, source) || sy_is_reg(path) != 1)) {
+            cx_fmt(why, sizeof why, "source-absent=%s", source);
+            rc = -1;
+        }
+        if (rc) {
+            printf("REGISTRY_CLOSURE_REFUSE\tbatch=%s\tmaterial=%s\treason=%s\n",
+                   v->id, decl.name, why[0] ? why : "producer-resolution-failed");
+            summary->refused++;
+        }
+    }
+    if (next < 0) {
+        printf("REGISTRY_CLOSURE_REFUSE\tbatch=%s\treason=invalid-material-declaration\n", v->id);
+        summary->refused++;
+    }
+}
+static int registry_closure(void) {
+    RegistryClosure summary = {0};
+    tp_observer ob = {registry_closure_batch, on_cov, &summary};
+    visit_registry(&ob);
+    printf("REGISTRY_CLOSURE\trows=%d\tproducers=%d\trefused=%d\n",
+           summary.rows, summary.producers, summary.refused);
+    return summary.refused ? 1 : 0;
 }
 /* PK_OLDP: the netregen A/B lane.  tools/old-product-material.cx prepare (old = the newest registered release
    below the candidate's --version, fetched once into CACHE/old-product-cache; UNISACC_OLD_PRODUCT_VERSION and
@@ -2138,6 +2179,7 @@ int main(int argc, char **argv) {
     if (sy_is_reg("tests/batches.tsv") != 1 || sy_is_reg("tests/run-batch.cx") != 1) die("run from the repo root (tests/batches.tsv not found)");
     if (sy_realpath(".", root, sizeof root) < 0) die("cannot resolve the root");
     root_n = tx_len(root, sizeof root);
+    if (a + 1 == argc && tx_eqz(argv[a], "--registry-closure")) return registry_closure();
     if (argc == 3 && tx_eqz(argv[1], "--users")) return users(argv[2]);
     if (argc == 3 && tx_eqz(argv[1], "--closure-sha")) {   /* the source-closure digest prep identity uses; rc 2 when a closure node cannot be read */
         char h[65];
