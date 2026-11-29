@@ -1,0 +1,262 @@
+/* Compare production dependency consumers over identical inputs with either pragma spelling. */
+#pragma unisa use cxlib.pik1
+#pragma unisa use cxlib.relscan
+#pragma unisa use cxlib.flowfile
+#pragma unisa use cxlib.pragmaword
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.posix
+#pragma unisa use sysx.run
+#pragma unisa use mem.heap
+#pragma unisa use text.build
+
+static const char source_path[] = "tools/candidate-chain.cx";
+static const char leaf_path[] = "tools/p1_leaf.cx";
+
+static int write_fixture(const char *root, const char *rel, const char *body) {
+    char path[8192];
+    return cx_fmt(path, sizeof path, "%s/%s", root, rel) ||
+           sy_write_file(path, body, (long)strlen(body), 0600);
+}
+
+static int prepare_fixture(const char *root, const char *repo) {
+    char path[8192], target[8192];
+    const char *dirs[] = {"tests", "tools"};
+    for (int i = 0; i < 2; i++) {
+        if (cx_fmt(path, sizeof path, "%s/%s", root, dirs[i]) || sy_mkdir(path, 0700)) return 1;
+    }
+    if (cx_fmt(path, sizeof path, "%s/exec", root) ||
+        cx_fmt(target, sizeof target, "%s/exec", repo) || sy_symlink(target, path)) return 1;
+    return write_fixture(root, "cxroot.tsv", "CXROOT1\nR\tlib\ttools\nR\tsys\tsys\nR\tmem\tmem\nR\ttext\ttext\nR\tos\tos\n") ||
+           write_fixture(root, leaf_path, "int p1_leaf(void) { return 1; }\n") ||
+           write_fixture(root, "tests/run-batch.cx", "int main(void) { return 2; }\n") ||
+           write_fixture(root, "tests/batches.tsv",
+                         "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+                         "p1-fixture\tIMPLEMENTED\tinterfaces\ttools/candidate-chain.cx\tSOURCE\tlnx/x86_64\t10\t-\ttools/candidate-chain.cx\t-\tfixture.p1\trc0:P1\tproduct\tdaily\n") ||
+           write_fixture(root, "tests/coverage.tsv",
+                         "id\tlayer\timplementation\texpected_or_gap\tsource\n"
+                         "fixture.p1\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tP1\ttools/candidate-chain.cx\n");
+}
+
+static int run_affected(const char *root, char *affected, px_result *result) {
+    char *args[] = {affected, "--root", (char *)root,
+                    "--files", (char *)leaf_path, "--list-only", 0};
+    px_opts opts;
+    px_opts_init(&opts);
+    opts.argv = args;
+    opts.deadline_ms = 25000;
+    opts.kill_tree = 1;
+    if (px_run(&opts, result) || result->code || result->truncated || !result->out) {
+        fprintf(stderr, "PRAGMA_FIXTURE_AFFECTED\trc=%d\tstderr=%s\n",
+                result->code, result->err ? result->err : "");
+        return 1;
+    }
+    return 0;
+}
+
+static int check_spelling_result(int ok, const char *label) {
+    printf("%s\tpragma-spelling.%s\n", ok ? "PASS" : "FAIL", label);
+    return !ok;
+}
+
+enum { CHECK_AFFECTED, CHECK_CANDIDATE, CHECK_DEVSVC, CHECK_REL, CHECK_SYMINDEX,
+       CHECK_DOCK, CHECK_LAYERS, CHECK_LANE, CHECK_TOOL_COUNT };
+
+static int spelling_child(char **argv, const char *cwd, px_result *result) {
+    px_opts opts;
+    px_opts_init(&opts);
+    opts.argv = argv;
+    opts.cwd = cwd;
+    opts.deadline_ms = 10000;
+    opts.kill_tree = 1;
+    int transport = px_run(&opts, result);
+    if (transport || result->timed_out || result->truncated || !result->out) {
+        fprintf(stderr, "SPELLING_BEHAVIOR_REFUSE\t%s\trc=%d\tstderr=%s\n",
+                argv[0], result->code, result->err ? result->err : "");
+        return 0;
+    }
+    return result->code == 0;
+}
+
+static int spelling_helper(void) {
+    const char *modern = "#pragma " "cx use leaf\n";
+    const char *spaced = "\t#\tpragma \tcx\tuse leaf";
+    long n = (long)strlen(modern);
+    return check_spelling_result(!strcmp(pw_emit_word(), "unisa") &&
+          pw_is_vendor("unisa", 5) && pw_is_vendor("cx", 2) && !pw_is_vendor("unisax", 6) &&
+          pw_vendor_end("cx use", 0, 6) == 2 && pw_kind_offset(modern, n) == 11 &&
+          pw_spaced_kind_offset(spaced, (long)strlen(spaced)) == 14 &&
+          pw_kind_end(modern, n, "use") == 14 && pw_arg_offset(modern, n, "use") == 15 &&
+          pw_find_kind(modern, n, "use") == 0, "helper-generation-and-token-boundary");
+}
+
+static int spelling_prepare_families(const char *fixture) {
+    const char *dirs[] = {"tools/cxlib", "build", "pin", "svc", 0};
+    char path[8192];
+    for (int i = 0; dirs[i]; i++)
+        if (cx_fmt(path, sizeof path, "%s/%s", fixture, dirs[i]) || sy_mkdir(path, 0700)) return 2;
+    return write_fixture(fixture, "leaf-user.cx", "#pragma " "cx module demo\n#pragma " "cx use leaf\n") ||
+           write_fixture(fixture, "leaf.cx", "#pragma unisa module leaf\nint fixture_leaf(void) { return 1; }\n") ||
+           write_fixture(fixture, "layer-fixture.cx", "#pragma " "cx use leaf\n") ||
+           write_fixture(fixture, "dock-fixture.cx", "#pragma " "cx module dock_fixture\n#pragma " "cx dock libc\n") ||
+           write_fixture(fixture, "tools/kernel-route.cx", "#pragma unisa use pin_old\n#pragma " "cx use pin_new\n") ||
+           write_fixture(fixture, "tools/pin_old.cx", "int pin_old(void) { return 1; }\n") ||
+           write_fixture(fixture, "tools/pin_new.cx", "int pin_new(void) { return 1; }\n") ||
+           write_fixture(fixture, "tools/candidate-chain.cx", "#pragma " "cx use cxlib.leaf\n") ||
+           write_fixture(fixture, "tools/cxlib/leaf.cx", "int fixture_lane_leaf(void) { return 1; }\n") ||
+           write_fixture(fixture, "build/lane-inputs.tsv", "tools/candidate-chain.cx\tA\tfixture\n") ||
+           write_fixture(fixture, "tracked.txt",
+                         "100644 0000000000000000000000000000000000000000 0\tleaf.cx\n"
+                         "100644 0000000000000000000000000000000000000000 0\tleaf-user.cx\n") ||
+           write_fixture(fixture, "symfiles.txt", "leaf.cx\nleaf-user.cx\n");
+}
+
+static int spelling_file_exists(const char *root, const char *rel) {
+    char path[8192];
+    return !cx_fmt(path, sizeof path, "%s/%s", root, rel) && sy_is_reg(path) == 1;
+}
+
+static int spelling_run_families(char *fixture, char **tools, int *failed) {
+    char pin[8192], track[8192], index[8192], layer[8192], svc[8192];
+    if (spelling_prepare_families(fixture) ||
+        cx_fmt(pin, sizeof pin, "%s/pin", fixture) ||
+        cx_fmt(track, sizeof track, "%s/tracked.txt", fixture) ||
+        cx_fmt(index, sizeof index, "%s/symindex", fixture) ||
+        cx_fmt(layer, sizeof layer, "%s/layer-fixture.cx", fixture) ||
+        cx_fmt(svc, sizeof svc, "%s/svc", fixture)) return 2;
+
+    px_result out = {0};
+    char *candidate[] = {tools[CHECK_CANDIDATE], "--src-pin-fixture", fixture, pin, "kernel-route", 0};
+    *failed += check_spelling_result(spelling_child(candidate, fixture, &out) &&
+                spelling_file_exists(pin, "kernel-route.pin.d/tools/pin_old.cx") &&
+                spelling_file_exists(pin, "kernel-route.pin.d/tools/pin_new.cx"), "candidate-chain-source-pin");
+    px_result_free(&out);
+    char *devsvc[] = {tools[CHECK_DEVSVC], "--pragma-closure-fixture", fixture, "leaf-user.cx", 0};
+    *failed += check_spelling_result(spelling_child(devsvc, fixture, &out) &&
+                !strcmp(out.out, "PRAGMA_CLOSURE\tunits=2\n"), "devsvc-use-closure");
+    px_result_free(&out);
+
+    const char *legacy = "#pragma unisa use leaf\n", *modern = "#pragma " "cx use leaf\n";
+    *failed += check_spelling_result(ff_uses(legacy, (long)strlen(legacy), "lib.leaf") &&
+                ff_uses(modern, (long)strlen(modern), "lib.leaf") &&
+                !ff_uses(modern, (long)strlen(modern), "lib.notleaf"), "flowfile-consumer-discovery");
+    char *rel[] = {tools[CHECK_REL], "who-uses", "leaf.cx", "--root", fixture, "--tracked", track, 0};
+    *failed += check_spelling_result(spelling_child(rel, fixture, &out) &&
+                strstr(out.out, "USES\tleaf-user.cx\n"), "rel-source-reverse-edge");
+    px_result_free(&out);
+
+    char *relmem[] = {tools[CHECK_REL], "--resident-who-uses-fixture", "leaf.cx", "--root", fixture,
+                      "--tracked", track, "--cache", svc, 0};
+    *failed += check_spelling_result(spelling_child(relmem, fixture, &out) &&
+                strstr(out.out, "USES\tleaf-user.cx\n"), "relmem-source-reverse-edge");
+    px_result_free(&out);
+
+    char *symbols[] = {tools[CHECK_SYMINDEX], "--index", index, "--in", "symfiles.txt", "dump", "leaf-user.cx", 0};
+    *failed += check_spelling_result(spelling_child(symbols, fixture, &out) &&
+                strstr(out.out, "M\tdemo\n") && strstr(out.out, "U\tleaf\n"), "symindex-module-and-use");
+    px_result_free(&out);
+
+    char *dock[] = {tools[CHECK_DOCK], "leaf-user.cx", "leaf.cx", "dock-fixture.cx", 0};
+    int dock_ok = spelling_child(dock, fixture, &out);
+    *failed += check_spelling_result(dock_ok && strstr(out.out, "DOCKMAP\tleaf-user.cx\tmodule=1\t"),
+                "dock-map-module");
+    *failed += check_spelling_result(dock_ok && strstr(out.out, "\tdock=1\tbound="), "dock-map-dock");
+    *failed += check_spelling_result(dock_ok && strstr(out.out, "DOCKMAP\tleaf.cx\tmodule=1\tused=1\t"),
+                "dock-map-use");
+    px_result_free(&out);
+
+    char *layers[] = {tools[CHECK_LAYERS], "--pragma-use-fixture", layer, 0};
+    *failed += check_spelling_result(spelling_child(layers, fixture, &out) &&
+                !strcmp(out.out, "PRAGMA_USE\tleaf\t1\t0\n"), "cx-layers-lexical-use");
+    px_result_free(&out);
+
+    char *lane[] = {tools[CHECK_LANE], "--report", "--root", fixture, 0};
+    *failed += check_spelling_result(spelling_child(lane, fixture, &out) &&
+                strstr(out.out, "LANE_GAP\ttools/cxlib/leaf.cx\tcxlib-use\n"), "lane-coverage-cxlib-closure");
+    px_result_free(&out);
+    *failed += spelling_helper();
+    return 0;
+}
+
+static int pik1_count(const char *repo, const char *rev) {
+    char why[512];
+    long rows[3];
+    if (pik1_count_closure_rows(repo, rev, rows, why, sizeof why)) {
+        fprintf(stderr, "PIK1_COUNT_REFUSE\t%s\n", why);
+        return 2;
+    }
+    printf("PIK1_COUNT\tinput=%s\tcurrent=%ld\taliases=%ld\textra=%ld\n",
+           rev ? rev : "worktree", rows[0], rows[1], rows[2]);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    char repo[4096], fixture[4096];
+    if (sy_realpath(".", repo, sizeof repo) < 0) return 2;
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "--pik1-count"))
+        return pik1_count(repo, argc == 3 ? argv[2] : 0);
+    if (argc == 2 && !strcmp(argv[1], "--helper-only")) {
+        int failed = spelling_helper();
+        printf("CHECK_PRAGMA_SPELLING\tpassed=%d\tfailed=%d\n", 1 - failed, failed);
+        return failed ? 1 : 0;
+    }
+    int family_only = argc > 1 && !strcmp(argv[1], "--family-only");
+    int first = 1 + family_only;
+    if (argc != first + 1 + CHECK_TOOL_COUNT || strcmp(argv[first], "--tools")) {
+        fprintf(stderr, "usage: [--family-only] --tools AFFECTED CANDIDATE DEVSVC REL SYMINDEX DOCK LAYERS LANE\n");
+        return 2;
+    }
+    char **tools = argv + first + 1;
+    for (int i = 0; i < CHECK_TOOL_COUNT; i++) if (tools[i][0] != '/') return 2;
+    if (sy_mkdtemp(sy_tmpdir(), "check-pragma-spelling-", fixture, sizeof fixture)) return 2;
+
+    char *pik[2] = {0};
+    long pik_len[2] = {0};
+    sb *edges[2] = {0};
+    px_result selected[2] = {0};
+    int setup_fail = prepare_fixture(fixture, repo);
+    const char *spelling[] = {"unisa", "cx"};
+    for (int i = 0; !family_only && !setup_fail && i < 2; i++) {
+        char src[256], why[512];
+        RlsStats stats = {0};
+        edges[i] = sb_new();
+        if (!edges[i] ||
+            cx_fmt(src, sizeof src, "#pragma %s module demo\n # pragma %s use p1_leaf\n",
+                   spelling[i], spelling[i]) ||
+            write_fixture(fixture, source_path, src)) {
+            setup_fail = 1;
+        } else if (pik1_list_extra_paths(fixture, &pik[i], &pik_len[i], why, sizeof why) ||
+                   rls_extract(fixture, source_path, src, (long)strlen(src), edges[i], &stats, why, sizeof why)) {
+            fprintf(stderr, "PRAGMA_FIXTURE_SCAN\t%s\n", why);
+            setup_fail = 1;
+        } else {
+            setup_fail = run_affected(fixture, tools[CHECK_AFFECTED], &selected[i]);
+        }
+    }
+    int failed = 0;
+    if (!family_only && !setup_fail) {
+        failed += check_spelling_result(pik[0] && pik[1] && strstr(pik[0], "tools/p1_leaf.cx\n") &&
+                        pik_len[0] == pik_len[1] && !memcmp(pik[0], pik[1], pik_len[0]),
+                        "pik1-closure-byte-equal");
+        failed += check_spelling_result(strstr(selected[0].out, "AFFECTED\tp1-fixture\twhy=tools/p1_leaf.cx\tvia=use\n") &&
+                        selected[0].outn == selected[1].outn &&
+                        !memcmp(selected[0].out, selected[1].out, selected[0].outn),
+                        "affected-selection-byte-equal");
+        const char *old_edges = sb_cstr(edges[0]), *new_edges = sb_cstr(edges[1]);
+        failed += check_spelling_result(old_edges && new_edges &&
+                        strstr(old_edges, "module\ttools/candidate-chain.cx\tdemo\t") &&
+                        strstr(old_edges, "\ttools/p1_leaf.cx\t") &&
+                        sb_len(edges[0]) == sb_len(edges[1]) &&
+                        !memcmp(old_edges, new_edges, sb_len(edges[0])),
+                        "relscan-edges-byte-equal");
+    }
+    for (int i = 0; i < 2; i++) {
+        mm_free(pik[i]);
+        sb_free(edges[i]);
+        px_result_free(&selected[i]);
+    }
+    if (!setup_fail) setup_fail = spelling_run_families(fixture, tools, &failed);
+    if (sy_remove_all(fixture) || setup_fail) return 2;
+    printf("CHECK_PRAGMA_SPELLING\tpassed=%d\tfailed=%d\n", (family_only ? 12 : 15) - failed, failed);
+    return failed ? 1 : 0;
+}
