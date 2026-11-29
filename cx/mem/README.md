@@ -1,7 +1,7 @@
 # cx/mem — 内存库（L0/L1，Rust 所有权/借用体系）
 
 一组带长度/容量/所有权合同的字节与分配模块，是「向 Rust 学习内存安全」的库层。
-上层通过 `#pragma unisa use mem.NAME` 消费，不直接 malloc/memcpy。
+上层通过 `#pragma cx use mem.NAME` 消费，不直接 malloc/memcpy。
 
 ## 模块与用途
 

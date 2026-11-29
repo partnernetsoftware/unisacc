@@ -1,7 +1,7 @@
 # Managed byte memory
 
 `memory.cx` owns byte buffers behind value handles. Import it through the normal
-CX module mechanism, for example `#pragma unisa use core.memory` from `cx/`.
+CX module mechanism, for example `#pragma cx use core.memory` from `cx/`.
 The implementation uses the existing implicit `calloc`, `free` and `memmove`
 runtime APIs and contains no source include. All storage, accounting, tokens
 and access helpers are module private. Public results and handles contain no

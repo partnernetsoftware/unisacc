@@ -4,7 +4,7 @@
 
 本文件是 [prd.md](prd.md) 的子文档，是 **cx 侧结构点的唯一权威定义**：CX0 流、cx 侧网模块、`cx/compiler` 结构、cx 包层、语言与所有权现状。产品整体结构（五层、六片、七流、金表网、构造链、测试）在 prd.md §3，这里不重复。条款在 [cx/spec.md](cx/spec.md)，pragma 扩展与目录约定在 [cx/prd.md](cx/prd.md)，本文只写结构、规模、现状与路线。
 
-**定位**：cx 是**编译器无关的语言 / 模块层**（模块化 `#pragma unisa module / use`、派生接口、运行期所有权与带界接口），不是 unisacc.com 专有。现有三个宿主：
+**定位**：cx 是**编译器无关的语言 / 模块层**（模块化 `#pragma cx module / use`、派生接口、运行期所有权与带界接口），不是 unisacc.com 专有。现有三个宿主：
 
 | 宿主 | 入口 | 怎么处理 `.cx` | 测试入口 | 现状 |
 |---|---|---|---|---|
@@ -473,7 +473,7 @@ S4(`tx_snprintf`)对 csih 零破坏的过渡,未实施:
 
 ## 4. 语言与运行期所有权：现状与未声称的性质
 
-- cx 是参照 Rust 设计的模块化 C 方言：`#pragma unisa module / use`，新 `.cx` 不手写 `#include`，上层只用 cx-L0 的 `sy_*`、`mm_*`、`tx_*`。
+- cx 是参照 Rust 设计的模块化 C 方言：`#pragma cx module / use`，新 `.cx` 不手写 `#include`，上层只用 cx-L0 的 `sy_*`、`mm_*`、`tx_*`。
 - 所有权与边界检查是**运行期**的（句柄、容量、`mm_copy` 类带界接口）。**没有**编译期借用检查，不声称 Rust 式静态内存安全。
 - 源码级所有权扫描 `tools/cx-own.cx` 只看函数内局部 owner（DOUBLE-FREE / USE-AFTER-FREE / LEAK，保守）；产品的所有权多在结构体字段与包装分配器里，文本分析覆盖不到。
 - 规划期所有权检查已在产品里(0.0.77、0.0.78 起):`#pragma unisa safe` 单元内拒绝释放后使用(E2)、重复释放(E2b)、公开函数转出未声明(E1,配 `#pragma unisa owns`),`#pragma unisa unsafe NAME` 为逃生口;三源规划器同实现。2026-11-21 已装 0.0.87 实测:`check-own-flow-product` 75/75(known_limit=10),`check-own-escape --product` 6/7 加 pending 1。**仓内采用为零**:src、cx、ext、tools 没有任何单元写 `safe`,没有任何 `owns` 声明,所以这项能力目前不约束任何产品源;E3(返回前未释放)与 `moves` 未实现。上一条"文本分析覆盖不到"仍成立。
@@ -890,9 +890,9 @@ R2 结果(2026-11-14,表中 R2 即任务称的"R1";已装 0.0.62,`strace -f -ttt
 
 ### A0 定位:cx 是编译器无关的语言/模块层,unisacc.com 只是宿主之一
 
-cx = C99 受检查子集 + `#pragma unisa` 配置(`cx/spec.md` CX-L、CX-G)。它由四件与具体编译器无关的东西组成:
+cx = C99 受检查子集 + `#pragma cx` 配置(`cx/spec.md` CX-L、CX-G)。它由四件与具体编译器无关的东西组成:
 
-- (1) 模块文法与规划:`#pragma unisa module/use`、包根 `cxroot.tsv`(CX-U-7)、闭包/环/冲突拒绝。产物是逐单元计划(`-cx-plan` 的 TSV)。
+- (1) 模块文法与规划:`#pragma cx module/use`、包根 `cxroot.tsv`(CX-U-7)、闭包/环/冲突拒绝。产物是逐单元计划(`-cx-plan` 的 TSV)。
 - (2) 接口投影:CXIF v0 文本(类型加原型),公开集由 `cxpack.tsv` 收窄(CX-I、CX-P)。
 - (3) 前导与库:`include/cx.h` 前导(`cx_*`),L0 库 `cx/sys`、`cx/mem`、`cx/text`,包层 `ext/*`。
 - (4) 运行期所有权合同:`mg_*`/`ms_*`(CX-O-1 至 5)、`cm_*` 句柄(CX-O-6)、冻结原型 `cx/owned.cx`(CX-O-7)。
@@ -909,7 +909,7 @@ cx = C99 受检查子集 + `#pragma unisa` 配置(`cx/spec.md` CX-L、CX-G)。�
 
 ### A1 模块体系
 
-- 文法:`#pragma unisa module NAME`、`use NAME`、`use NAME::sym [as alias]`、`dock`;只在文件作用域、首个声明之前、条件之外;未知词具名拒绝。三宿主实测同拒:`out/cxarch/bad.cx` 三入口均输出 `cx: out/cxarch/bad.cx:1: unknown unisa pragma nonsense`,rc=1。
+- 文法:`#pragma cx module NAME`、`use NAME`、`use NAME::sym [as alias]`、`dock`;只在文件作用域、首个声明之前、条件之外;未知词具名拒绝。三宿主实测同拒:`out/cxarch/bad.cx` 三入口均输出 `cx: out/cxarch/bad.cx:1: unknown unisa pragma nonsense`,rc=1。
 - 解析:先找使用方同目录,再按最近的 `cxroot.tsv` 前缀映射(根表 13 行前缀:sys mem text core runtime driver compiler workspace cx0 sysx crypto cxlib tsvx)。
 - 闭包:命令行源在前,广度优先追加模块,同 realpath 且依赖一致则合并,不一致具名拒绝;环、被 use 模块定义 main、公开名冲突均在编译前拒绝。
 - 接口:CXIF v0 是文本,写到 `$TMPDIR/ua-cxif-<sha16>.h`,作为强制包含追加到使用方单元(实测 `-cx-plan out/cxarch/h5.cx`:根单元带 5 个 `/tmp/ua-cxif-*.h`,5 个模块单元各只带 `cx.h`)。直接 use 给完整接口,传递 use 只给类型部分。
@@ -1111,21 +1111,21 @@ cx = C99 受检查子集 + `#pragma unisa` 配置(`cx/spec.md` CX-L、CX-G)。�
 
 ### 9.2 模块与 use 语法
 来源 plans/cx-modules.md 前部(需求、产品面、阶段 CX0..CX4、红线)。已核对:cx/compiler/cxmod.cx(cxm_directive 解析 module/use/dock)、cx/spec.md(CX-G-1、CX-W-3)。
-- `.cx` 逐步改造为无 `#include` 的模块,API 由 unisacc 提供;`#pragma unisa module NAME`、`#pragma unisa use a.b`(NAME 是模块路径 seg(.seg)*,seg=[a-z_][a-z0-9_]*,不是符号名)。pragma 之外不新增 C 关键字,宿主 gcc/clang 忽略整行(gcc_cx/clang_cx 的前提)。
+- `.cx` 逐步改造为无 `#include` 的模块,API 由 unisacc 提供;`#pragma cx module NAME`、`#pragma cx use a.b`(NAME 是模块路径 seg(.seg)*,seg=[a-z_][a-z0-9_]*,不是符号名)。pragma 之外不新增 C 关键字,宿主 gcc/clang 忽略整行(gcc_cx/clang_cx 的前提)。
 - 命名空间:两个被 use 的模块导出同名符号 -> 拒绝(tests/cx-namespace.cx 锁定);模块循环拒绝。
 - 不并入:原文第 133..164 节为 2026-10-30 入口候选的逐日构造记录(历史,见归档);阶段表以本文件第 8 节为准。
 
 ### 9.3 dock pragma
 来源 plans/cx-dock-pragma.md。已核对:cx/compiler/cxmod.cx 第 535 行识别 `dock`;cx/sys/sig.cx 头部有 `#pragma unisa dock`;tests/cxraw.cx、cxlibc.cx、cxplatform.cx、cxinclude.cx 读 dock;tools/dock-map.cx 引用判据。
-- 语法 `#pragma unisa dock [libc|include]`:裸 dock 允许 `#include` 与裸 libc/POSIX;`dock include` 只允许 include;`dock libc` 只允许裸调。
+- 语法 `#pragma cx dock [libc|include]`:裸 dock 允许 `#include` 与裸 libc/POSIX;`dock include` 只允许 include;`dock libc` 只允许裸调。
 - 规则:无 dock 的单元出现 `#include` 或裸 libc 符号 -> 拒绝(`dock required for ...`)。上层模块可 use dock 模块。产品路径里出现 dock 须人工审。
-- 判据(2026-11-04 已定):只有声明了 `#pragma unisa module`、或被他单元 `use` 的单元才是"模块",才受 dock 约束;tools/tests 里既非模块也未被 use 的纯脚本不受约束,printf 自由。tools/cxlib/*、tools/cxcc.cx、tools/cxproc.cx 等被 use 的仍按模块处理。
+- 判据(2026-11-04 已定):只有声明了 `#pragma cx module`、或被他单元 `use` 的单元才是"模块",才受 dock 约束;tools/tests 里既非模块也未被 use 的纯脚本不受约束,printf 自由。tools/cxlib/*、tools/cxcc.cx、tools/cxproc.cx 等被 use 的仍按模块处理。
 - 三源一致:cx/cx0/plan.cx(权威)、src/cxmod.c(投影)、cx/compiler/cxmod.cx;改一处须 cx0-extract --check 报 EXACT。
 - 未并入:原文"落点/迁移"计划表(已执行或已演变),待办中的"白名单 TSV 废弃"未核到完成,仍视为未完成项。
 
 ### 9.4 use 别名、符号级导入与再导出
 来源 archive/plans/cx-use-alias-reexport.md。已核对:cx/compiler/cxmod.cx 第 523 行解析 `as`、第 862 行输出 `sym as alias`;cx/spec.md 第 252 行 CX-W-3。
-- 已落地:`#pragma unisa use NAME::sym [as alias]`(符号级导入与别名),`::` 只在 pragma 行内;同名函数经别名或符号级导入消解冲突;三源(plan.cx、src/cxmod.c、cxmod.cx)一致。
+- 已落地:`#pragma cx use NAME::sym [as alias]`(符号级导入与别名),`::` 只在 pragma 行内;同名函数经别名或符号级导入消解冲突;三源(plan.cx、src/cxmod.c、cxmod.cx)一致。
 - 未落地:`export`(重导出,CX-W-3)。cxmod.cx 无 `"export"` 识别,与 spec 一致。
 - 已知边界:多单元用不同别名 use 同一模块时只存一份改名源码(单版本假设);未导入函数体仍被编译,仅改成唯一名避免链接冲突;传递 use 的符号级过滤不追踪。
 - 未核:原文"产品 unisacc.com 尚未重编因而两个用例 FAIL"是 2026-10-31 状态,已过时,未并入。
@@ -1180,7 +1180,7 @@ cx = C99 受检查子集 + `#pragma unisa` 配置(`cx/spec.md` CX-L、CX-G)。�
 
 **P1 export 重导出(cxmod 三源;0.0.65)**
 
-- 语法:`#pragma unisa export NAME` 与 `#pragma unisa export NAME::sym`。只许出现在带 `module` 行的单元里;位置规则与 use 相同(首声明前、条件外)。
+- 语法:`#pragma cx export NAME` 与 `#pragma cx export NAME::sym`。只许出现在带 `module` 行的单元里;位置规则与 use 相同(首声明前、条件外)。
 - 语义:(1) 对本模块等于 `use NAME`;(2) 直接 use 本模块的单元,视同也直接 use 了 NAME(给完整接口,而不是传递 use 的类型部分);(3) 符号身份仍属 NAME,函数体只有一份,不复制、不改名;(4) 链式重导出只沿显式 export 行传递,普通 use 仍不传递(CX-U-5 不变)。
 - 冲突:使用方同时直接 use NAME 与经门面得到 NAME,是同一模块,按规范路径合并,不算冲突;两个不同模块导出同名仍报 `exported by both`(CX-N-1 不放宽)。
 - 首版明确拒绝:`export NAME::sym as alias`(文案 `export alias unsupported`);非模块单元写 export(`export outside module`);export 自己(`module M exports itself`);export 形成环(沿用 `module cycle`)。
@@ -1189,8 +1189,8 @@ cx = C99 受检查子集 + `#pragma unisa` 配置(`cx/spec.md` CX-L、CX-G)。�
 
 **P2 通配 use 的窄语义(cxmod 三源;0.0.65,排在 P1 之后)**
 
-- 语法:只有 `#pragma unisa use PFX.*` 一种;`*` 只能是最后一段且独占一段。`PFX.*::sym`、`PFX.*.x`、`*`、`use NAME::*` 一律具名拒绝。
-- 语义:纯展开。把 PFX 解析成目录(旁边优先,其次包根),取该目录下直接子文件 `<seg>.cx` 中带 `#pragma unisa module <seg>` 的那些,按字节序展开成逐个 `use PFX.<seg>`;不递归子目录。展开后与手写完全等价:冲突仍拒、上限仍按 `CXM_MAXUSE` 计、空展开拒绝(`wildcard PFX.* matches no module`)。
+- 语法:只有 `#pragma cx use PFX.*` 一种;`*` 只能是最后一段且独占一段。`PFX.*::sym`、`PFX.*.x`、`*`、`use NAME::*` 一律具名拒绝。
+- 语义:纯展开。把 PFX 解析成目录(旁边优先,其次包根),取该目录下直接子文件 `<seg>.cx` 中带 `#pragma cx module <seg>` 的那些,按字节序展开成逐个 `use PFX.<seg>`;不递归子目录。展开后与手写完全等价:冲突仍拒、上限仍按 `CXM_MAXUSE` 计、空展开拒绝(`wildcard PFX.* matches no module`)。
 - 限制:只许 L3(tools、tests、apps)使用;产品层(`src/`、`cx/`、`ext/`)出现即棘轮拒绝。理由:通配让闭包依赖目录列表,新增一个文件就改变所有通配使用方的编译输入,与「下游只依赖用到的面」相反。
 - 代价如实:规划器要新增列目录回调(类比 `cxm_bind_real`),CX0BND1 束要记录目录列表身份;计划字节须把展开结果逐条写出,保证三宿主同字节。推荐做法仍是 P1 的显式门面,通配只是脚本便利。
 - 验收实验:同上批次,正例 1 条(展开数与目录实数相等)、拒绝 5 条。

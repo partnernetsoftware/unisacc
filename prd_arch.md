@@ -97,7 +97,7 @@ Windows Authenticode 单列验收。Mach-O ad-hoc 签名仅满足运行格式要
 
 ## 2　编译器入口：`src/unisacc.cx`，六层
 
-[`src/unisacc.cx`](src/unisacc.cx) 只有 `main`，经 `#pragma unisa use drive` 交给 `dv_main`。六层同在 `src/`，每层是一个 `#pragma unisa module`：
+[`src/unisacc.cx`](src/unisacc.cx) 只有 `main`，经 `#pragma cx use drive` 交给 `dv_main`。六层同在 `src/`，每层是一个 `#pragma cx module`：
 
 | 层 | 文件 | 作用（据各文件开头注释） |
 |---|---|---|
@@ -129,7 +129,7 @@ Windows Authenticode 单列验收。Mach-O ad-hoc 签名仅满足运行格式要
 
 **分层**：现行模块层（`cx-L0..cx-L3` 与 `EXT`）定义与层向规则以 [prd_cx.md](prd_cx.md) §3、[prd_cx_spec.md](prd_cx_spec.md) 3.4 节及 [plans/cx-layers.md](plans/cx-layers.md) 为准（自动检查：`tools/check-cx-layers.cx`；本处旧 L0-L3 简表已停维护，不再重复列举）。
 
-使用方经 `#pragma unisa use text.text`、`mem.arena`、`sys.fs` 等引用 L0 包；`include/cx-nested.h` 里的 `cx_*` 帮手（`cx_read`、`cx_write`、`cx_run*`、`cx_fmt` 等）原地算 L0 接口。L0 各包的检查是 `tools/check-cx-text.cx`、`tools/check-cx-arena.cx`、`tools/check-cx-sys.cx`。
+使用方经 `#pragma cx use text.text`、`mem.arena`、`sys.fs` 等引用 L0 包；`include/cx-nested.h` 里的 `cx_*` 帮手（`cx_read`、`cx_write`、`cx_run*`、`cx_fmt` 等）原地算 L0 接口。L0 各包的检查是 `tools/check-cx-text.cx`、`tools/check-cx-arena.cx`、`tools/check-cx-sys.cx`。
 
 **`#include` 边界**：新 `.cx` 不手写 `#include`。只有 `include/`、`tools/cxcc-hostinc/` 与 `cx/sys/` 可以用，白名单是 [`tests/cxinclude-boundary.tsv`](tests/cxinclude-boundary.tsv)；白名单外的旧债记在 `tests/cxinclude.tsv`，只降不升。`src/host.cx` 的 3 个 `#include` 怎么处置尚未定，见 [python-residue](archive/plans/2026-10-30/python-residue-2026-10-30.md) 的“只有底层能 include”一节。
 

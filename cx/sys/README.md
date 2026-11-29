@@ -1,7 +1,7 @@
 # cx/sys — 系统对接库（L0，libc/POSIX 边界）
 
 一组带显式错误码（-errno）的系统原语，是「底层 libc/POSIX 对接」的边界层。
-上层通过 `#pragma unisa use sys.NAME` 消费，不直接 open/read/fork/getenv。
+上层通过 `#pragma cx use sys.NAME` 消费，不直接 open/read/fork/getenv。
 
 ## 模块与用途
 

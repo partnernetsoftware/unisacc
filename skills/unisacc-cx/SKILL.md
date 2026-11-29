@@ -22,7 +22,7 @@ description: 写脚本、自动化、批处理、文本与文件处理、TSV 表
 ## 1. 三分钟上手
 
 - 运行：`sh ./unisacc.com FILE.cx -- ARGS`。默认就是 `-run`，在内存里编译并运行，不落 `a.out`，不要先编译再运行。`--` 之后的词全部给程序；源文件之后 `--` 之前的 `-o/-b` 仍是编译器选项。
-- 从仓库根运行。`#pragma unisa use NAME` 先在源文件旁边找 `NAME.cx`，找不到按最近祖先的 `cxroot.tsv` 映射（`sys`→`cx/sys` 等 12 条前缀）。仓外的 `/tmp/x.cx` 没有 `cxroot.tsv`，`use sys.io` 报 `module sys.io: no file /tmp/sys/io.cx`（实跑）。
+- 从仓库根运行。`#pragma cx use NAME` 先在源文件旁边找 `NAME.cx`，找不到按最近祖先的 `cxroot.tsv` 映射（`sys`→`cx/sys` 等 12 条前缀）。仓外的 `/tmp/x.cx` 没有 `cxroot.tsv`，`use sys.io` 报 `module sys.io: no file /tmp/sys/io.cx`（实跑）。
 - 不手写 `#include`。前导 `cx.h` 隐式带 libc 子集与 `cx_read/cx_write/cx_runv_timeout/cx_walk/cx_path_join/cx_rmtree`（CX-A-4 认定为 L0）。其余经 `use`。
 - 耗时（本机实跑，`date +%s%N` 计）：热运行 hello.cx 21–22 ms；改一行后第一次运行 1847 ms（重编该单元并缓存）；带纯 cx sha256 的 hash.cx 热运行 35 ms；对照 `python3 -c 'print(1)'` 18 ms。
 - 看模块依赖计划：`sh ./unisacc.com -cx-plan FILE.cx`（每行：序号、文件、前导、CXIF 临时头）。
@@ -57,7 +57,7 @@ sh ./unisacc.com -cx-plan skills/unisacc-cx/examples/use_kv.cx | cut -f1,2
 
 ## 2. 迁移对照表（python / node → cx）
 
-模块名写在 `#pragma unisa use` 后；函数在 `cx/sys/README.md`、`cx/mem/README.md`、`cx/text/README.md` 逐个列出。返回约定：L0 返回 0 或 `-errno`，不靠全局 errno。
+模块名写在 `#pragma cx use` 后；函数在 `cx/sys/README.md`、`cx/mem/README.md`、`cx/text/README.md` 逐个列出。返回约定：L0 返回 0 或 `-errno`，不靠全局 errno。
 
 | # | python / node 惯用法 | cx 模块 → API | 示例 |
 |---|---|---|---|
@@ -180,7 +180,7 @@ cleaned dir=0
 
 **已有（运行期，可实跑）**
 
-- 模块：`#pragma unisa module NAME` 声明；未 `static` 的函数即公开，`static` 的名字与数据不进 CXIF（CX-M-4）。消费者 `#pragma unisa use NAME`、`use NAME::sym [as alias]`；**间接可见不给原型**（CX-U-5）：用到哪个模块就直接 `use` 它。模块循环硬拒绝。
+- 模块：`#pragma cx module NAME` 声明；未 `static` 的函数即公开，`static` 的名字与数据不进 CXIF（CX-M-4）。消费者 `#pragma cx use NAME`、`use NAME::sym [as alias]`；**间接可见不给原型**（CX-U-5）：用到哪个模块就直接 `use` 它。模块循环硬拒绝。
 - 所有权与借用（运行期合同 CX-O-1…O-7）：`mg_buf` 调用方拥有、`mg_move` 是 Rust 赋值（先释放 dst、src 清零）、`mg_take` 交出、`mg_free` 后再 free 是空操作；`ms_slice` 借用不拥有、子切片越界拒绝；`cx/core/memory.cx` 的 `cm_*` 句柄带世代、共享/独占借用、越界拒绝。
 - 源码所有权检查：`sh ./unisacc.com tools/cx-own.cx -- FILE...`（函数内局部 owner 的 DOUBLE-FREE / USE-AFTER-FREE / LEAK，保守）。
 - 层向检查：`tools/check-cx-layers.cx`（L0–L3 向上越层即红）；core 导出面棘轮 `tests/coreapi.cx`。

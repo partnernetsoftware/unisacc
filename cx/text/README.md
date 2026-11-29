@@ -1,7 +1,7 @@
 # cx/text — 文本库（L0/L1，Rust str / Node Buffer 体系）
 
 一组带长度的字节串与字符串构造模块，是「向 Rust 学习」的文本层。
-上层通过 `#pragma unisa use text.NAME` 消费，不直接 strlen/strcmp/strcat。
+上层通过 `#pragma cx use text.NAME` 消费，不直接 strlen/strcmp/strcat。
 
 ## 模块与用途
 

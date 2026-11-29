@@ -18,7 +18,7 @@
 
 cx 架构是 unisacc 成功的核心理念之一(其余如 nn 以网换逻辑、事实表 -> 生成器 -> 表)。凡是需要写脚本、做分析、批量改文件、起子进程、算摘要、处理 TSV/文本、拼装报告的场景,**只用 unisacc + cx**,不用 python、bun、nodejs、perl、awk/sed 脚本或写在 shell 里的算法。
 
-- 怎么写与怎么跑:规范在 [prd_cx_spec.md](prd_cx_spec.md)(语法要点、`#pragma unisa module/use`、标准库速查、替代 python/bun/node 对照表、实跑过的小例子)。直接 `sh ./unisacc.com FILE.cx -- ARGS`,默认即 -run,不先编译落盘。务必保留 `--`:`run-cache` 键在 `--` 处截断(`cx/runtime/rcident.cx:187-191`),带 `--` 热启动约 7 ms,不带 `--` 每个新参数都会触发重编译约 4.5 秒。
+- 怎么写与怎么跑:规范在 [prd_cx_spec.md](prd_cx_spec.md)(语法要点、`#pragma cx module/use`、标准库速查、替代 python/bun/node 对照表、实跑过的小例子)。直接 `sh ./unisacc.com FILE.cx -- ARGS`,默认即 -run,不先编译落盘。务必保留 `--`:`run-cache` 键在 `--` 处截断(`cx/runtime/rcident.cx:187-191`),带 `--` 热启动约 7 ms,不带 `--` 每个新参数都会触发重编译约 4.5 秒。
 - 先查现成:完整工具索引用 `sh ./unisacc.com tools/devsvc.cx -- tool-index` 按当前源树内容身份现查,表索引见 `build/table-index.tsv`(生成物,`sh ./unisacc.com tools/tool-index.cx -- --write` 重算);`prd.md` 能力速查和 `tools/` 里已有的 `.cx` 工具(`refactor.cx`、`edit-span.cx`、`affected.cx` 等)是最好的样例;同类事第二遍就造小工具,带 `check-*.cx` 检查并登记批次。
 - 起链前置与状态:`tools/chain-ready.cx`(九条前置,末行 READY=yes/no)、`tools/status.cx`(状态摘要)、`tools/derive.cx`(派生物总闸 `--check`/`--write`);用法见各文件头注释。
 - 缺能力就暴露缺口:写 `.cx` 时遇到缺的库能力(文本扫描、TSV、哈希、进程超时、套接字),把缺口写进 `prd_mempalace.md` 的阻塞与未验证,临时做法用 `.cx` 自己补,不退回 python/bun/node。
@@ -53,7 +53,7 @@ cx 架构是 unisacc 成功的核心理念之一(其余如 nn 以网换逻辑、
 - 已安装 `cx` 时直接用 `cx FILE.cx -- ARGS`，也用它调用 devsvc。需要指定共享检出的启动器或复现指定候选时，用对应的 `sh PATH/unisacc.com FILE.cx -- ARGS`。
 
 - 未安装 `cx` 时运行 `sh ./unisacc.com FILE.cx -- ARGS`；两种入口默认即 -run。不要习惯性先编译落盘再运行。
-- 新`.cx`不手写`#include`；使用已实现的`#pragma unisa module/use`模块接口和隐式运行库。C基础实现和归档源码不因此改写。
+- 新`.cx`不手写`#include`；使用已实现的`#pragma cx module/use`模块接口和隐式运行库。C基础实现和归档源码不因此改写。
 - 日常编辑、调度、构造和校验用`.cx`；不新增Python算法或shell算法。兼容shell仅作薄入口，遗留Python依赖必须明确记录。
 - **分析脚本也用 `.cx`，不论入库与否**（项目所有者 2026-11-08）：一次性分析、子代理取证脚本同样写 `.cx`，目的是暴露 `cx/`、`ext/`、`unisa/`（库包仓）缺哪些库包。写 `.cx` 时遇到缺的能力（TSV/文本扫描/调用图/哈希等），在 `build/pkg-gaps.tsv` 记一行（need、临时做法、建议归属 cx/ext/unisa），不退回 Python。
 - 模块私有状态、所有权、生命周期和边界检查是本版设计要求。运行期句柄检查不等于Rust编译期所有权；尚未实现的安全性质必须明确。
@@ -67,7 +67,7 @@ cx 架构是 unisacc 成功的核心理念之一(其余如 nn 以网换逻辑、
   - 改动影响了哪些测试批次、并行重跑它们：`tools/affected.cx`。
   - 十三个现行棘轮一次跑完：`tools/ratchets.cx`（cxraw、cxinclude、cxapis、cxtrunc、cxlibc、cxplatform、srcshape、coreapi、verwriter、aluiwidth、outdep、check-literal、net-deps）。net-deps沿计划称第14号门（pp/lower/generator/facts波及面），toolsloc已退役，故实际13项；工具不设任何行数上限。
 - **cx 架构方向（项目所有者定）**：不许写回传统 C 结构。
-  - 上层不写 `#include`：用 `#pragma unisa use`。
+  - 上层不写 `#include`：用 `#pragma cx use`。
   - 上层不直接调 libc/POSIX：printf、malloc、strcmp、open 等改用 L0 的 `sy_*`、`mm_*`、`tx_*`。**产品代码**（`src/`、`cx/core`、`cx/runtime`、`cx/compiler`、`cx/driver`）严格按这条走，为的是跨六目标；**工具/测试脚本**（`tools/`、`tests/`）允许 printf/fprintf 输出给人看，本机跑、不跨目标，不被这条卡住加功能。
   - 上层不写平台 `#if`（`__linux__`、`_WIN32`、`__APPLE__`、`__x86_64__` 等），也不写 `__syscallN`：平台差异只放在 L0 的 `_os` 静态帮手或表里。
   - 编译行为的差异写成模型步（事实表 -> 生成器 -> 网），不在 drive.cx、host.cx 这类代码里写特判。

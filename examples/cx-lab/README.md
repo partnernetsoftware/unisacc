@@ -5,7 +5,7 @@
 
 | 文件 | 作用 | 预期输出 | 写出位置 |
 |---|---|---|---|
-| cxlab.cx | 共享模块(`#pragma unisa use cxlab`):TSV 加载、命令中位耗时、`cxlab_outdir` | 不单独运行 | 无 |
+| cxlab.cx | 共享模块(`#pragma cx use cxlab`):TSV 加载、命令中位耗时、`cxlab_outdir` | 不单独运行 | 无 |
 | lex_table.cx | 用 charclass.tsv 与 transition.tsv 两张表驱动一个通用引擎,对 sample.c 做词法切分 | `lex_table: ok tokens=88 classes=9 rules=29`,rc 0 | `tokens.tsv` |
 | time_run.cx | 对若干 `unisacc.com` 调用计 3 次中位耗时 | 逐行 `名称 rc=N 秒数`,末行 `time_run: wrote <目录>/times.tsv`,rc 0(其中 run sample 的 rc=2 是 sample.c 自身退出码,历史如此) | `times.tsv`、`sample.o` |
 | runtimeiocheck.cx | 原 runtimeiocheck.py 的移植:二进制 IO 字节保持检查 | 当前为具名拒绝(rc 2):依赖的归档 C 源码无法再用 plain cc 链接;不是 PASS 也不是 FAIL | `bytes.bin`、`runtimeio.tsv` |

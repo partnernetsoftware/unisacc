@@ -6,7 +6,7 @@
 
 ## 1 定位
 
-- cx 是 C99 加模块指令的方言:源文件后缀 `.cx`,函数体就是 C99,多出的只有 `#pragma unisa module / use / dock` 三种指令行(cx/spec.md CX-G-1;未知指令被拒绝,实测 `unknown unisa pragma frob`,rc=1)。
+- cx 是 C99 加模块指令的方言:源文件后缀 `.cx`,函数体就是 C99,多出的只有 `#pragma cx module / use / dock` 三种指令行(cx/spec.md CX-G-1;未知指令被拒绝,实测 `unknown unisa pragma frob`,rc=1)。
 - 不需要构建系统:`unisacc.com` 读 `.cx`,沿 `use` 找到所有模块,编译并直接运行。写法像脚本,产物是原生代码。
 - 所有权与边界目前是运行期检查(句柄、带界接口),不是编译期借用检查,不得宣称内存安全(prd_cx.md 0.1 非目标)。
 - 什么时候用 cx:仓内一切工具、检查、一次性分析脚本、子代理取证脚本、构造与调度逻辑。入库与否都用 cx。
@@ -41,11 +41,11 @@
 ### 3.2 module / use / dock
 
 ```
-#pragma unisa module NAME            库模块声明;NAME 必须等于文件 stem(CX-M-1);库模块不得定义 main
-#pragma unisa use NAME               导入 NAME 的全部公开符号(CX-U-1)
-#pragma unisa use NAME::sym          只导入 sym(CX-U-2)
-#pragma unisa use NAME::sym as alias 导入并改名(CX-U-3)
-#pragma unisa dock                   本模块对接宿主,允许 #include 与裸 libc;只给核心库包的对接单元(cx-L0)用,见 3.4 与 3.4b
+#pragma cx module NAME            库模块声明;NAME 必须等于文件 stem(CX-M-1);库模块不得定义 main
+#pragma cx use NAME               导入 NAME 的全部公开符号(CX-U-1)
+#pragma cx use NAME::sym          只导入 sym(CX-U-2)
+#pragma cx use NAME::sym as alias 导入并改名(CX-U-3)
+#pragma cx dock                   本模块对接宿主,允许 #include 与裸 libc;只给核心库包的对接单元(cx-L0)用,见 3.4 与 3.4b
 ```
 
 - 使用方单元(带 `main` 的脚本)可以没有 `module` 行。
@@ -53,7 +53,7 @@
 - `net` 不在仓根 `cxroot.tsv` 里:`tools/` 下靠旁边的目录链接 `tools/net -> ../ext/net` 解析;别处使用要在自己的包根加一行(见 3.3)。
 - 不传递:A `use` mid、mid `use` text.fmt,A 不能直接调 `tx_snprintf`;用到哪个模块就直接 `use` 它(CX-U-5)。
 - 模块图必须无环,否则拒绝 `module cycle`(CX-M-3)。
-- 符号级导入实测可用:`#pragma unisa use text.text::tx_len` 后调用 `tx_len("hello", 64)`,输出 `len=5`。
+- 符号级导入实测可用:`#pragma cx use text.text::tx_len` 后调用 `tx_len("hello", 64)`,输出 `len=5`。
 - 别名可用(实测 2026-11-20,已装产品 0.0.85):`use text.text::tx_len as slen` 默认运行输出 len=5,rc=0;只测了 lnx 默认运行。旧文"调用时报 no host function slen(rc=127),别名不可用"已过时。证据 [plans/reviews/2026-11-20-core-ext-matrix.md](plans/reviews/2026-11-20-core-ext-matrix.md) 1.3 节。
 - 裸名 export 被接受(实测 2026-11-20,已装产品 0.0.85):模块里写 `#pragma unisa export pm_f`,被 use 后 rc=0;名单语义是否真被强制、与 `cxpack.tsv` 是否互校未核(只测了接受)。旧文"实测被拒 unknown unisa pragma export"已过时。门面重导出(`export use`,D1b,见 [archive/plans/cx-use-alias-reexport.md](archive/plans/cx-use-alias-reexport.md) 第 3 部分)未实测,被多处需要的底层模块仍由各使用方自己 `use`。下文 3.5 节表中"当前行为"列的 export 拒绝写法同样待按本条复核。
 - `dock` 的完整设计见 [plans/cx-dock-pragma.md](plans/cx-dock-pragma.md);带参数写法 `dock libc|include` 本文未实测(UNVERIFIED)。
@@ -118,14 +118,14 @@ cx 按「编不编进 unisacc.com」分两层:核心库包编进去,只承担 cx
 
 | 你在写什么 | 能否 dock(`#include` 与裸 libc) | 可以 use 谁 | 不得 |
 |---|---|---|---|
-| 核心库包的对接单元(`cx/sys`、`cx/mem`、`cx/text` 下的实体文件) | 能,模块头写 `#pragma unisa dock`;平台差异只放这里的 `_os` 静态帮手或表 | 同层与更低处 | use 扩展应用库包;为产品自身不用的便利功能加文件(那属于扩展应用库包) |
+| 核心库包的对接单元(`cx/sys`、`cx/mem`、`cx/text` 下的实体文件) | 能,模块头写 `#pragma cx dock`;平台差异只放这里的 `_os` 静态帮手或表 | 同层与更低处 | use 扩展应用库包;为产品自身不用的便利功能加文件(那属于扩展应用库包) |
 | 产品本体(`src/`、`cx/core`、`cx/runtime`、`cx/compiler`、`cx/driver`) | 不能(登记在 `tests/cxraw-layers.tsv` 的例外路径除外,如 `src/host.cx`、`src/hostnative.cx`);只用 `sy_*`、`mm_*`、`tx_*` | 核心库包与同层、下层 | use `ext/` 与 `tools/cxlib`(`tools/check-cx-layers.cx` 第 4 条断言,即红) |
 | 扩展应用库包(`ext/<包>/`,以及定案归此的 `cx/path`、`cx/os`、`cx/stream` 的 `rw`、`cx/workspace`) | 不能(2026-11-21 定案):不得 dock 宿主,须建在核心的 `sy_*`、`mm_*`、`tx_*` 上;缺的系统能力提给核心库包加。现存持 dock 的 ext 文件是过渡例外(20 个,到期 0.0.90,清单在 [prd_cx.md](prd_cx.md)「两层.5a」),新文件不得加入 | 核心库包的公开面、其它扩展应用库包(不得成环) | 被产品本体 use;use 产品内部环(`core.*`、`runtime.*`、`compiler.*`、`driver.*`、`cx0.*`;规划期拒绝未实现,先自觉遵守) |
 | 工具、测试、应用(`tools`、`tests`、`apps`) | 不写 dock;允许 printf/fprintf 给人看 | 核心库包、扩展应用库包、`cxlib.*`(应用不要 use `cxlib` 与产品内部环) | 无 |
 
 扩展应用库包怎么写、怎么被 use:
 
-- 位置与模块名:文件放 `ext/<包>/NAME.cx`,首行 `#pragma unisa module NAME`(NAME 等于文件 stem);不手写 `#include`。
+- 位置与模块名:文件放 `ext/<包>/NAME.cx`,首行 `#pragma cx module NAME`(NAME 等于文件 stem);不手写 `#include`。
 - 登记:在 `build/tlib-packages.tsv` 加包行(版本、roots、deps),接口清单由 `tools/layer-api.cx -- --write` 生成;带 `check-*.cx` 并登记批次。现状 `argx`、`fsx`、`testx` 尚无包行(2026-11-21 读表)。
 - 被 use 的写法:仓根 `cxroot.tsv` 有前缀的包直接按前缀写,如 `use sysx.poll`、`use crypto.sha256`、`use tsvx.read`;`net` 靠 `tools/net` 目录链接或自己包根加一行(3.2);`ext.memx`、`ext.textx` 目前经 `cx/` 下别名写成 `mem.arena`、`text.json` 等,`use` 名保持不变;仓外脚本见 3.3。2026-11-21 定案(均未实施,实施前写法照旧,实施后写法也不变):arena 实体挪进 `cx/mem`、ext.memx 退役;`cx/sys` 下 fd、poll、tty、net、process、guard 的实体挪进 `cx/sys`;`cx/text` 下 json、build、deflate、num 四条别名删除,改由 `cxroot.tsv` 包根映射保持 `text.json` 等名字;`cx/path`、`cx/os`、`cx/stream` 的 `rw`、`cx/workspace` 迁往 `ext/` 后仍写 `path.path`、`os.utc`、`stream.rw`。
 - 改动成本:经别名进源身份的 20 个文件(`ext/sysx` 15、`ext/memx` 1、`ext/textx` 4)现在改一行仍按产品输入(输入类 A)对待,只能随版本分支;其余 ext 文件是输入类 B。身份收窄(0.0.90,规划,未实现)之后才都不再触发整链,详见 [prd_cx.md](prd_cx.md)「两层.5」「两层.6」。
@@ -322,10 +322,10 @@ cx.stream 句柄与所有权合同(事实来源 `prd_cx.md` 10.6、`tools/check-
 ### 6.1 统计 TSV 列
 
 ```c
-#pragma unisa use sys.fs
-#pragma unisa use text.iter
-#pragma unisa use text.conv
-#pragma unisa use tsvx.read
+#pragma cx use sys.fs
+#pragma cx use text.iter
+#pragma cx use text.conv
+#pragma cx use tsvx.read
 int main(int argc, char **argv) {
     unsigned char *b = 0; int64_t n = 0, v, sum = 0; tx_iter_t it; int cols, cn, rows = 0; long o, l;
     if (argc != 3) { fprintf(stderr, "usage: ex1 FILE COLNAME\n"); return 2; }
@@ -349,10 +349,10 @@ int main(int argc, char **argv) {
 ### 6.2 批量替换断言文本
 
 ```c
-#pragma unisa use sys.fs
-#pragma unisa use text.text
-#pragma unisa use text.edit
-#pragma unisa use mem.heap
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use text.edit
+#pragma cx use mem.heap
 int main(int argc, char **argv) {
     int i, changed = 0; long fn, tn;
     if (argc < 4) { fprintf(stderr, "usage: ex2 FROM TO FILE...\n"); return 2; }
@@ -380,9 +380,9 @@ int main(int argc, char **argv) {
 ### 6.3 带超时的子进程与 sha256
 
 ```c
-#pragma unisa use sys.proc
-#pragma unisa use sys.time
-#pragma unisa use sys.sha
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sha
 int main(int argc, char **argv) {
     sy_spawn_t o; sy_exit_t st; char hex[65]; long t0, ms; int r;
     if (argc < 3) { fprintf(stderr, "usage: ex3 MS CMD [ARG...]\n"); return 2; }

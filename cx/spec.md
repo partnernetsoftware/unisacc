@@ -30,7 +30,7 @@ RFC 2119：本文「必须 / 不得 / 应当 / 可以」= MUST / MUST NOT / SHOU
 
 | 词 | 定义 |
 |---|---|
-| 模块 | 一个 `.cx` 文件，经 `#pragma unisa module` 声明，或作为使用方单元 |
+| 模块 | 一个 `.cx` 文件，经 `#pragma cx module` 声明，或作为使用方单元 |
 | 公开符号 | 该文件非 `static` 的函数与类型名；`cxpack.tsv` 匹配行可再裁成子集 |
 | L0 | 目录 `cx/sys/`、`cx/mem/`、`cx/text/`，唯一可对接 libc/POSIX |
 | 上层 | `cx/` 其余目录及默认的 `src/`、`tools/`、`tests/`、`apps/` |
@@ -43,7 +43,7 @@ RFC 2119：本文「必须 / 不得 / 应当 / 可以」= MUST / MUST NOT / SHOU
 | ID | 条款 |
 |---|---|
 | **CX-L-1** | `.cx` 是 POSIX C99 的受检查子集与模块配置，不是新语言。不得增加关键字、运算符、声明符或表达式语法。 |
-| **CX-L-2** | 模块、导入、公开集必须用 `#pragma unisa`、旁置清单或编译配置表达。宿主 gcc/clang 忽略未知 pragma；展开发生在驱动内，不得依赖宿主认识 `unisa`。 |
+| **CX-L-2** | 模块、导入、公开集必须用 `#pragma cx`、旁置清单或编译配置表达。宿主 gcc/clang 忽略未知 pragma；展开发生在驱动内，不得依赖宿主认识 `unisa`。 |
 | **CX-L-3** | 普通 `.c` 的 C99 语义与六目标字节不得因 `.cx` 模块配置而改变。 |
 | **CX-L-4** | 通过模块检查不等于内存安全资格。未证明部分必须降为运行期检查或拒绝，不得发「已证明」收据。 |
 
@@ -55,10 +55,10 @@ RFC 2119：本文「必须 / 不得 / 应当 / 可以」= MUST / MUST NOT / SHOU
 
 ### 2.1 扩展说明（导航，不是新条款）
 
-`.cx` 不新增 C 关键字。模块声明与导入都压在一行 `#pragma unisa` 里。宿主 gcc/clang 忽略未知 pragma；展开在驱动内完成（**CX-L-1** **CX-L-2**）。
+`.cx` 不新增 C 关键字。模块声明与导入都压在一行 `#pragma cx` 里。宿主 gcc/clang 忽略未知 pragma；展开在驱动内完成（**CX-L-1** **CX-L-2**）。
 
 ```text
-#pragma unisa
+#pragma cx
 ├─ module NAME                         库模块；NAME = 文件 stem          CX-M-1 CX-M-2
 └─ use NAME[::sym [as alias]]          导入；NAME = seg(.seg)*           CX-U-1…CX-U-4、CX-U-7
    ├─ use text.text                    整模块：当前公开集
@@ -86,8 +86,8 @@ RFC 2119：本文「必须 / 不得 / 应当 / 可以」= MUST / MUST NOT / SHOU
 | ID | 条款 |
 |---|---|
 | **CX-G-1** | 合法指令目前只有 `module` 与 `use`。未知指令必须拒绝，诊断含 `unknown unisa pragma`。 |
-| **CX-G-2** | `#pragma unisa` 必须出现在该翻译单元任何声明之前，否则拒绝 `unisa pragma after first declaration`。 |
-| **CX-G-3** | `#pragma unisa` 不得写在 `#if` 条件为真的分支内，否则拒绝 `unisa pragma inside conditional`。 |
+| **CX-G-2** | `#pragma cx` 必须出现在该翻译单元任何声明之前，否则拒绝 `unisa pragma after first declaration`。 |
+| **CX-G-3** | `#pragma cx` 不得写在 `#if` 条件为真的分支内，否则拒绝 `unisa pragma inside conditional`。 |
 | **CX-G-4** | 解析权威源是 `cx/cx0/plan.cx`（`CX0_COMPAT_BODY` 区）。投影 `src/cxmod.c` 必须与该区逐字一致；产品模块 `cx/compiler/cxmod.cx` 必须实现同一文法。改文法先改 `plan.cx`。 |
 
 ---
@@ -95,7 +95,7 @@ RFC 2119：本文「必须 / 不得 / 应当 / 可以」= MUST / MUST NOT / SHOU
 ## 3. 模块 [CX-M]
 
 ```
-#pragma unisa module NAME
+#pragma cx module NAME
 ```
 
 | ID | 条款 |
@@ -110,9 +110,9 @@ RFC 2119：本文「必须 / 不得 / 应当 / 可以」= MUST / MUST NOT / SHOU
 ## 4. 导入 [CX-U]
 
 ```
-#pragma unisa use NAME
-#pragma unisa use NAME::sym
-#pragma unisa use NAME::sym as alias
+#pragma cx use NAME
+#pragma cx use NAME::sym
+#pragma cx use NAME::sym as alias
 ```
 
 | ID | 条款 |
@@ -179,7 +179,7 @@ RFC 2119：本文「必须 / 不得 / 应当 / 可以」= MUST / MUST NOT / SHOU
 
 | ID | 条款 |
 |---|---|
-| **CX-Y-1** | 只有 L0 与白名单精确例外可以 `#include` 对接 libc/POSIX。白名单：`tests/cxinclude-boundary.tsv`。上层必须用隐式前导 + `#pragma unisa use`。 |
+| **CX-Y-1** | 只有 L0 与白名单精确例外可以 `#include` 对接 libc/POSIX。白名单：`tests/cxinclude-boundary.tsv`。上层必须用隐式前导 + `#pragma cx use`。 |
 | **CX-Y-2** | 上层不得直接调用 libc/POSIX（`printf`、`malloc`、`strcmp`、`open` 等）。必须走 L0 的 `sy_*`、`mm_*`、`tx_*`。谁可裸调：`tests/cxraw-layers.tsv`。 |
 | **CX-Y-3** | 上层不得写平台 `#if`（`__linux__`、`_WIN32`、`__APPLE__`、`__x86_64__` 等），也不得写 `__syscallN`。平台差异只放 L0 的 `_os` 静态帮手或表。导出函数不得包在平台 `#if` 里。 |
 | **CX-Y-4** | 跨模块错误码只走返回值。不得依赖全局 `errno` 在模块之间传递。L0 失败必须返回 `-errno`（或已文档化的负码）；空指针／空路径／负长度应当 `-EINVAL`；失败不得留下半开 fd。 |
