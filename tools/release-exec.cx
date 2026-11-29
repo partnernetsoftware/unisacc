@@ -31,8 +31,10 @@
  * release back to draft, Latest back to the previous tag; tags/releases are never deleted.
  * Before publish nothing public exists; rollback is "keep the draft private" (printed).
  *
- * Expected failures: release/evidence/V/expected-fail.tsv rows "batch<TAB>pass/fail<TAB>reason";
- * a strict FAIL row passes G1 only when listed and its COUNT equals the listed pair.
+ * Expected failures: release/evidence/V/expected-fail.tsv rows contain batch, expectation and reason.
+ * A count expectation compares pass/fail, and an image expectation compares fingerprints.
+ * prior=<previous published APE sha256> requires expires=X.Y.Z, evidence=LEAF and evidence-sha256=HEX.
+ * LEAF is a dvqualify strict TSV in release/evidence/V with a matching final FAIL receipt.
  * Idempotent: each step first detects its done-state (INDEX rows, candidate ci_run_id,
  * gh release view) and does not repeat an external action already done; the command is
  * still printed with label DONE.
@@ -58,6 +60,7 @@
 #pragma unisa use cxlib.netpack
 #pragma unisa use cxlib.releasecandidate
 #pragma unisa use cxlib.releaseseq
+#pragma unisa use cxlib.outfmt
 #pragma unisa use sys.posix
 #pragma unisa use sys.sig
 #pragma unisa use mem.bytes
@@ -77,6 +80,8 @@ static int has(const char *b, long n, const char *s) { return tx_find(b, n, s, t
 static void rollback(void);
 static void emit_phase(int rc);
 static int is_digits(const char *s);
+static int index_has_key(const char *key);
+static np_buf prior_receipt, prior_weak_notes;
 
 static void say(const char *tag, const char *a, const char *b) {
     sy_printf("%s\t%d\t%s\t%s\n", tag, cur_step, a, b ? b : "-");
@@ -374,11 +379,16 @@ static void find_strict(void) {
 }
 /* Fold qualify's append-only evidence in its recorded order, like --resume.
    RAW identifies the execution associated with the latest structured row. */
-typedef struct { char id[128], status[8], rc[16], window_leaf[240]; int reason, allowed, witnessed, segment, unresolved_raw_unknown, window_raw; } strict_batch;
+typedef struct { char id[128], status[8], rc[16], window_leaf[240]; int reason, allowed, witnessed, segment, unresolved_raw_unknown, window_raw, prior_verified; } strict_batch;
 static strict_batch strict_batches[1024];
 static int strict_count;
-static strict_batch *strict_slot(const char *id) {
+static strict_batch *strict_find(const char *id) {
     for(int i=0;i<strict_count;i++) if(tx_eqz(strict_batches[i].id,id))return &strict_batches[i];
+    return 0;
+}
+static strict_batch *strict_slot(const char *id) {
+    strict_batch *existing=strict_find(id);
+    if(existing)return existing;
     if(!*id || strict_count>=1024 || cx_fmt(strict_batches[strict_count].id,128,"%s",id))refuse("STRICT_UNKNOWN","invalid batch identifier or too many batches");
     return &strict_batches[strict_count++];
 }
@@ -698,11 +708,266 @@ static long later_pass(const char *t,long n,long at,long row,const char *id) {
     }
     return pass;
 }
+/* Match whole tokens in reason text, strict notes and qualification headers. */
+static int prior_separator(char c) {
+    return c==' ' || c=='\t' || c=='\r' || c==';' || c==',' || c=='(' || c==')';
+}
+static int prior_token(const char *s,long n,const char *key,char *value,long cap) {
+    long k=tlen(key),i=0;int found=0;
+    value[0]=0;
+    while(i<n){
+        while(i<n && prior_separator(s[i]))i++;
+        long start=i;
+        while(i<n && !prior_separator(s[i]))i++;
+        long size=i-start;
+        if(size<k || memcmp(s+start,key,k))continue;
+        if(found || size==k || size-k>=cap)return -1;
+        if(mm_copy(value,cap,s+start+k,size-k))return -1;
+        value[size-k]=0;
+        found=1;
+    }
+    return found;
+}
+
+/* The numbering slot replaces the candidate table before G1. Walk the
+   first-parent history back across the change that removed the previous row. */
+static int prior_published_sha(char *sha) {
+    char pattern[192],version[64],commit[64],ref[160],bytes[8192],field[128];
+    const char *digits=prevtag+1;
+    int a,b,c;
+    if(!rx_ver3(digits,&a,&b,&c) ||
+       cx_fmt(pattern,sizeof pattern,"\tv%d[.]%d[.]%d\t",a,b,c))return 0;
+    char *log[]={"git","log","--first-parent","--no-ext-diff","-1","--format=%H","-G",pattern,"HEAD","--","release/candidate.tsv",0};
+    if(run(log,3,commit,sizeof commit)||!is_hex(commit,40))return 0;
+    char *revs[]={"HEAD:release/candidate.tsv",ref};
+    if(cx_fmt(ref,sizeof ref,"%s^1:release/candidate.tsv",commit))return 0;
+    for(int i=0;i<2;i++){
+        char *show[]={"git","show",revs[i],0};
+        if(run(show,3,bytes,sizeof bytes))continue;
+        long at=0,n=tlen(bytes),len;const char *line;
+        while(line_next(bytes,n,&at,&line,&len)){
+            if(!tab_field(line,len,1,field,sizeof field)||!tx_eqz(field,prevtag))continue;
+            return tab_field(line,len,0,field,sizeof field)&&tx_eqz(field,REPO)&&
+                   tab_field(line,len,3,version,sizeof version)&&tx_eqz(version,digits)&&
+                   tab_field(line,len,8,sha,80)&&is_hex(sha,64);
+        }
+    }
+    return 0;
+}
+
+typedef struct {
+    OfStrictRow row;
+    OfBatchRun raw;
+    char source[80], diagnostic[512];
+    int found, witness, bound;
+} prior_attempt;
+
+typedef struct {
+    const char *bytes;
+    long n, at;
+    int header, bound;
+    char source[80];
+} prior_reader;
+
+static int prior_next(prior_reader *r,const char *id,const char *sha,prior_attempt *attempt) {
+    long len;const char *line;
+    while(line_next(r->bytes,r->n,&r->at,&line,&len)){
+        if(len>=9 && !memcmp(line,"# source=",9)){
+            char digest[80];
+            r->bound=prior_token(line,len,"ape_sha256=",digest,sizeof digest)==1 && tx_eqz(digest,sha);
+            if(prior_token(line,len,"source=",r->source,sizeof r->source)!=1)r->source[0]=0;
+            continue;
+        }
+        if(len==tlen(of_strict_header()) && !memcmp(line,of_strict_header(),len)){
+            r->header=1;r->bound=0;r->source[0]=0;continue;
+        }
+        char field[128];
+        if(!tab_field(line,len,0,field,sizeof field)||!tx_eqz(field,id))continue;
+        prior_attempt current={0};
+        current.found=of_parse_strict_row(line,len,&current.row,0,0)==1;
+        current.bound=r->header && r->bound;
+        if(cx_fmt(current.source,sizeof current.source,"%s",r->source))die("prior source");
+        long peek=r->at;
+        if(line_next(r->bytes,r->n,&peek,&line,&len)&&len>14&&!memcmp(line,"RAW\tBATCH_RUN\t",14)){
+            current.witness=of_parse_batch_run(line+4,len-4,&current.raw,0,0)==1 && tx_eqz(current.raw.id,id);
+            if(current.witness){
+                r->at=peek;
+                /* Optional first check-output diagnostic, attached to this RAW record. */
+                if(line_next(r->bytes,r->n,&peek,&line,&len)&&len>19&&!memcmp(line,"# first-diagnostic\t",19)){
+                    char owner[128];
+                    if(!tab_field(line,len,1,owner,sizeof owner)||!tx_eqz(owner,id))current.witness=0;
+                    else {
+                        long start=20+tlen(owner),size=len-start;
+                        if(size<=0||size>=(long)sizeof current.diagnostic ||
+                           mm_copy(current.diagnostic,sizeof current.diagnostic,line+start,size))current.witness=0;
+                        else current.diagnostic[size]=0;
+                    }
+                    r->at=peek;
+                }
+            }
+        }
+        *attempt=current;
+        return 1;
+    }
+    return 0;
+}
+
+static long prior_read(const char *leaf,char *bytes,long cap) {
+    char path[4500];long used=0;sy_stat_t st;
+    if(!leaf[0]||leaf[0]=='.'||strchr(leaf,'/')||
+       cx_fmt(path,sizeof path,"%s/%s",evdir,leaf))return -1;
+    int fd=sy_open(path,O_RDONLY|O_NONBLOCK|O_NOFOLLOW,0);
+    if(fd<0)return -1;
+    int ok=!sy_fstat(fd,&st)&&st.kind=='f';
+    while(ok && used<cap){
+        long n=sy_read(fd,bytes+used,cap-used);
+        if(n<0){ok=0;break;}
+        if(!n)break;
+        used+=n;
+    }
+    sy_close(fd);
+    return ok && used<cap ? used : -1;
+}
+
+static int prior_assertions(const char *value) {
+    if(tx_eqz(value,"UNMEASURED"))return 1;
+    if(!*value)return 0;
+    for(;*value;value++)if(*value<'0'||*value>'9')return 0;
+    return 1;
+}
+
+typedef struct {
+    char expires[32], leaf[256], sha[80], assertions[32];
+    int rc, weak;
+} prior_result;
+
+static int prior_weak(const OfBatchRun *raw) {
+    /* STREAM_E1_LEX can stop after its single setup assertion. */
+    return tx_eqz(raw->assertions,"0") || tx_eqz(raw->assertions,"UNMEASURED") ||
+           (tx_eqz(raw->assertions,"1") && tx_eqz(raw->marker,"STREAM_E1_LEX"));
+}
+
+static const char *prior_compare(const prior_attempt *old,const prior_attempt *cur,int weak) {
+    char old_count[64],new_count[64];
+    if(!cur->found||!cur->witness||!tx_eqz(cur->row.status,"FAIL")||!tx_eqz(cur->raw.status,"FAIL")||
+       !tx_eqz(cur->row.candidate,cand.sha[0])||!tx_eqz(cur->raw.candidate,cand.sha[0]))return "candidate-row-not-fail";
+    if(!cur->bound||!is_hex(old->source,40)||!tx_eqz(old->source,cur->source))return "prior-source-differs";
+    if(old->row.rc!=old->raw.rc||cur->row.rc!=cur->raw.rc||old->row.rc!=cur->row.rc)return "prior-rc-differs";
+    if(old->raw.transport||cur->raw.transport||!tx_eqz(old->raw.marker,cur->raw.marker)||
+       !tx_eqz(old->raw.headers,cur->raw.headers)||!tx_eqz(old->raw.scope,cur->raw.scope)||
+       !tx_eqz(old->raw.scope,"actual-one-batch-no-cached-result"))return "prior-row-missing";
+    int oc=prior_token(old->row.note,tlen(old->row.note),"count=",old_count,sizeof old_count);
+    int nc=prior_token(cur->row.note,tlen(cur->row.note),"count=",new_count,sizeof new_count);
+    if(!prior_assertions(old->raw.assertions)||!tx_eqz(old->raw.assertions,cur->raw.assertions)||
+       oc<0||nc<0||(oc&&nc&&!tx_eqz(old_count,new_count)))return "prior-count-differs";
+    if(weak&&!tx_eqz(old->diagnostic,cur->diagnostic))return "prior-diagnostic-differs";
+    return 0;
+}
+
+static const char *prior_match(const char *id,const char *sha,const char *published,
+                               const char *reason,const char *strict,long strict_n,prior_result *result) {
+    int ea,eb,ec,ca,cb,cc;
+    if(!is_hex(sha,64)||!tx_eqz(sha,published)||tx_eqz(sha,cand.sha[0]))return "prior-sha-mismatch";
+    if(prior_token(reason,tlen(reason),"expires=",result->expires,sizeof result->expires)!=1 ||
+       !rx_ver3(result->expires,&ea,&eb,&ec)||!rx_ver3(cand.version,&ca,&cb,&cc))return "prior-expiry-invalid";
+    if(ca>ea||(ca==ea&&(cb>eb||(cb==eb&&cc>ec))))return "prior-expired";
+    if(ea!=ca||eb!=cb||ec>cc+1)return "prior-expiry-invalid";
+    if(prior_token(reason,tlen(reason),"evidence=",result->leaf,sizeof result->leaf)!=1)return "prior-row-missing";
+    if(prior_token(reason,tlen(reason),"evidence-sha256=",result->sha,sizeof result->sha)!=1 ||
+       !is_hex(result->sha,64))return "prior-evidence-digest";
+    static char bytes[262144];
+    long n=prior_read(result->leaf,bytes,sizeof bytes);
+    if(n<0)return "prior-row-missing";
+    char digest[65];
+    cx_sha256_hex(bytes,n,digest);
+    if(!tx_eqz(digest,result->sha))return "prior-evidence-digest";
+    prior_reader reference={bytes,n,0,0,0,{0}};
+    prior_attempt old={0},cur={0};
+    while(prior_next(&reference,id,sha,&old)){}
+    if(!old.found||!old.witness)return "prior-row-missing";
+    if(!old.bound||!tx_eqz(old.row.candidate,sha)||!tx_eqz(old.raw.candidate,sha))return "prior-sha-mismatch";
+    if(!tx_eqz(old.row.status,"FAIL")||!tx_eqz(old.raw.status,"FAIL"))return "prior-status-differs";
+    result->weak=prior_weak(&old.raw);
+    prior_reader candidate={strict,strict_n,0,0,0,{0}};
+    const char *difference=0;
+    int failures=0,passed_again=0;
+    while(prior_next(&candidate,id,cand.sha[0],&cur)){
+        if(cur.found&&tx_eqz(cur.row.status,"PASS")&&failures)passed_again=1;
+        if(!cur.found||!tx_eqz(cur.row.status,"FAIL"))continue;
+        if(passed_again)return "prior-flapping";
+        failures++;
+        const char *why=prior_compare(&old,&cur,result->weak);
+        if(!difference)difference=why;
+    }
+    if(!cur.found||!tx_eqz(cur.row.status,"FAIL"))return "candidate-row-not-fail";
+    if(difference)return difference;
+    result->rc=old.row.rc;
+    if(cx_fmt(result->assertions,sizeof result->assertions,"%s",old.raw.assertions))die("prior assertion count");
+    return 0;
+}
+
+static void prior_record(const char *id,const char *sha,const prior_result *result) {
+    char line[600];
+    if(!prior_receipt.n)np_puts(&prior_receipt,"batch\tprior\trc\tassertions\texpires\tevidence\tevidence_sha256\tweak\n");
+    const char *weak=result->weak?"yes":"no";
+    if(cx_fmt(line,sizeof line,"%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
+              id,sha,result->rc,result->assertions,result->expires,result->leaf,result->sha,weak))die("prior receipt row");
+    np_puts(&prior_receipt,line);
+    sy_printf("GATE\t1\tEXPECTED_FAIL\tPRIOR\tid=%s\tprior=%s\trc=%d\tassertions=%s\texpires=%s\tevidence=%s\tweak=%s\n",
+              id,sha,result->rc,result->assertions,result->expires,result->leaf,weak);
+    if(!result->weak)return;
+    if(!prior_weak_notes.n)
+        np_puts(&prior_weak_notes,"\n\n## 证据较弱的历史失败\n\n以下批次在已发布版和当前候选均复现失败，断言证据有限。\n\n");
+    if(cx_fmt(line,sizeof line,"- `%s`，退出码 %d，断言数 %s。\n",id,result->rc,result->assertions))die("prior notes row");
+    np_puts(&prior_weak_notes,line);
+}
+
+static void prior_save(void) {
+    if(!prior_receipt.n)return;
+    char path[4500];
+    if(cx_fmt(path,sizeof path,"%s/prior-expected-fail.tsv",dry?outdir:evdir)||
+       sy_write_atomic(path,prior_receipt.p,prior_receipt.n,0644))die("write prior evidence receipt");
+    if(!index_has_key("exec-1-prior-expected-fail"))
+        index_named("exec-1-prior-expected-fail","PASS","prior-expected-fail.tsv","previous product failure receipts");
+}
+
+static int prior_policies(const char *strict,long strict_n) {
+    char path[4500],published[80]={0};long n,at=0,len;const char *line;
+    if(cx_fmt(path,sizeof path,"%s/expected-fail.tsv",evdir))die("expected-fail path");
+    char *policies=slurp(path,&n);
+    if(!policies)return 0;
+    int count=0;
+    while(line_next(policies,n,&at,&line,&len)){
+        if(!len||line[0]=='#')continue;
+        char id[128],want[192],reason[256],detail[300];
+        char duplicate[128];long pos=0,size;const char *other;
+        if(!tab_field(line,len,1,want,sizeof want)||strncmp(want,"prior=",6))continue;
+        if(!tab_field(line,len,0,id,sizeof id)||!id[0])refuse("EXPECTED_FAIL","prior-row-missing");
+        while(line_next(policies,n,&pos,&other,&size))
+            if(other!=line&&tab_field(other,size,0,duplicate,sizeof duplicate)&&tx_eqz(duplicate,id))
+                refuse("EXPECTED_FAIL","prior-policy-duplicate");
+        tab_field(line,len,2,reason,sizeof reason);
+        if(!count&&!prior_published_sha(published))refuse("EXPECTED_FAIL","prior-sha-mismatch: previous published row unavailable");
+        prior_result result={0};
+        const char *why=prior_match(id,want+6,published,reason,strict,strict_n,&result);
+        if(why){
+            if(cx_fmt(detail,sizeof detail,"%s batch=%s",why,id))die("prior failure detail");
+            refuse("EXPECTED_FAIL",detail);
+        }
+        strict_slot(id)->prior_verified=1;
+        prior_record(id,want+6,&result);
+        count++;
+    }
+    free(policies);
+    return count;
+}
+
 static void gate_strict(void) {
     long n, at = 0, ll; const char *ls; char *t, id[128], st[32], c[80], d[512], want[192], got[192], reason[256];
     int rows = 0, xf = 0, ver = 0;
     find_strict();
     if (!(t = slurp(strictp, &n))) refuse("STRICT", strictp);
+    xf = prior_policies(t,n);
     long row=0;int superseded=0;
     while (line_next(t, n, &at, &ls, &ll)) {
         row++;
@@ -723,9 +988,12 @@ static void gate_strict(void) {
             kv(ls, ll, "id=", id, sizeof id); kv(ls, ll, "status=", st, sizeof st); kv(ls, ll, "candidate=", c, sizeof c);
             if (!tx_eqz(c, cand.sha[0])) { cx_fmt(d, sizeof d, "batch %s candidate=%s != ape_sha256 %s", id, c, cand.sha[0]); free(t); refuse("CANDIDATE_SHA", d); }
             if (tx_eqz(st, "PASS")) continue;
+            strict_batch *checked=strict_find(id);
+            if (tx_eqz(st,"FAIL") && checked && checked->prior_verified) continue;
             int raw_unknown=raw && tx_eqz(st,"UNKNOWN");
             long replacement=raw && (tx_eqz(st,"FAIL") || raw_unknown) ? later_pass(t,n,at,row,id) : 0;
             if (tx_eqz(st, "FAIL") && expected_fail(id, want, sizeof want, reason, sizeof reason)) {
+                if (!strncmp(want,"prior=",6)) { free(t); refuse("EXPECTED_FAIL","prior-policy-changed-during-gate"); }
                 int match = 0;
                 got[0] = 0;
                 if (!strncmp(want, "image=", 6)) {
@@ -870,6 +1138,7 @@ static void gate_strict(void) {
         if (ll > 8 && !memcmp(ls, "unisacc ", 8) && (long)tlen(cand.version) == ll - 8 && !memcmp(ls + 8, cand.version, (size_t)(ll - 8))) ver = 1;
     }
     strict_terminals(t,n);
+    prior_save();
     free(t);
     if (!rows) refuse("STRICT", "no BATCH_RUN rows");
     if (!ver) refuse("APE_VERSION", "strict file lacks a --version line equal to the candidate version");
@@ -1660,7 +1929,8 @@ static void readback_prewarm(void) {
 
 static void step_publish(void) {
     char json[4500], log[4500], ref[600]; int st;
-    char *v[] = {"gh", "-R", REPO, "release", "edit", cand.tag, "--draft=false", "--latest", 0};
+    char notes_path[4500];
+    char *v[] = {"gh", "-R", REPO, "release", "edit", cand.tag, "--draft=false", "--latest", 0, 0, 0};
     /* G4 re-proven from the CI evidence files right before the public action */
     ci_paths(json, log);
     if (sy_exists(json) == 1 && sy_exists(log) == 1) ci_verify_files(json, log);
@@ -1672,6 +1942,19 @@ static void step_publish(void) {
     else if (cur_step < from_step && !dry) refuse("RESUME", "release not public for a verify-only step");
     else {
         if (!dry) readback_prewarm();
+        if(prior_weak_notes.n){
+            char published_notes[160];long n=0;
+            if(cx_fmt(published_notes,sizeof published_notes,"release/notes-%s.md",cand.version)||
+               cx_fmt(notes_path,sizeof notes_path,"%s/publish-notes.md",outdir))die("prior release notes path");
+            char *notes=slurp(published_notes,&n);
+            if(!notes)refuse("PUBLIC_SHA","release notes missing for weak prior evidence");
+            np_buf combined={0};
+            np_put(&combined,notes,n);free(notes);
+            np_put(&combined,prior_weak_notes.p,prior_weak_notes.n);
+            if(sy_write_atomic(notes_path,combined.p,combined.n,0644))die("write prior release notes");
+            free(combined.p);
+            v[8]="--notes-file";v[9]=notes_path;
+        }
         if (act(v, 30, 0, 0)) refuse("PUBLIC_SHA", "gh release edit --draft=false failed");
         if (!dry) { published = 1; if (release_state() != 2) refuse("PUBLIC_SHA", "release still draft after edit"); index_row("publish", "-", cand.tag, "isDraft=false, Latest"); }
     }
