@@ -205,18 +205,23 @@ static void request_descendant_case(const char *name, const char *mode, int expe
     if (!unlocked && pgid == pid && pid > 1) (void)sy_killpg(pid, SIGKILL);
 }
 
-static void request_residents(void) {
-    char instance[300];
-    F(instance, sizeof instance, "%s/residents", w);
-    int isolated = setenv(c_env, instance, 1) == 0 && dv1("ping", 0, 0, 0, 0, 0) != 0;
+static int start_in_request(void) {
     char *nested[20] = {"x", "--par", "1", "--"};
     int n = 4 + devsvc_argv(nested + 4);
     nested[n] = "start"; nested[n + 1] = "--ttl"; nested[n + 2] = "40";
     nested[n + 3] = "--idle"; nested[n + 4] = "30"; nested[n + 5] = 0;
-    int launched = isolated && dvraw(nested) == 0 && has("OK\tstarted\t");
-    int ping = dv1("ping", 0, 0, 0, 0, 0);
-    ck(launched && ping == 0 && field("pid=") > 1, "nested-start-instance-survives");
+    return dvraw(nested) == 0 && has("OK\tstarted\t") &&
+           dv1("ping", 0, 0, 0, 0, 0) == 0 && field("pid=") > 1;
+}
 
+static void request_residents(void) {
+    char instance[300];
+    F(instance, sizeof instance, "%s/residents", w);
+    int isolated = setenv(c_env, instance, 1) == 0 && dv1("ping", 0, 0, 0, 0, 0) != 0;
+    ck(isolated && start_in_request(), "nested-start-instance-survives");
+
+    char *nested[20] = {"x", "--par", "1", "--"};
+    int n = 4 + devsvc_argv(nested + 4);
     nested[n] = "x"; nested[n + 1] = "--par"; nested[n + 2] = "1";
     nested[n + 3] = "--bg"; nested[n + 4] = "--"; nested[n + 5] = "sleep";
     nested[n + 6] = "2"; nested[n + 7] = 0;
@@ -229,6 +234,22 @@ static void request_residents(void) {
     char *await[] = {"wait", job, "--timeout-ms", "5000", 0};
     int done = submitted && dvraw(await) == 0 && has("JOB_DONE\t");
     ck(live && done, "nested-background-job-survives");
+    (void)dv1("stop", 0, 0, 0, 0, 0);
+}
+
+static void request_missing_scope(void) {
+    char instance[300], missing[300], job[48] = "";
+    F(instance, sizeof instance, "%s/stale-scope-instance", w);
+    F(missing, sizeof missing, "%s/absent-resident-directory", w);
+    int isolated = sy_exists(missing) == 0 && setenv(c_env, instance, 1) == 0 &&
+        dv1("ping", 0, 0, 0, 0, 0) != 0 && setenv("DEVSVC_REQUEST_RESIDENTS", missing, 1) == 0;
+    char *bg[] = {"x", "--par", "1", "--bg", "--", "true", 0};
+    int submitted = isolated && dvraw(bg) == 0 && sscanf(out, "JOB\t%47s", job) == 1;
+    char *await[] = {"wait", job, "--timeout-ms", "5000", 0};
+    int ended = submitted && dvraw(await) == 0 && has("JOB_DONE\t");
+    int launch = ended && start_in_request();
+    ck(launch && sy_exists(missing) == 0, "missing-scope-keeps-job-and-instance");
+    (void)unsetenv("DEVSVC_REQUEST_RESIDENTS");
     (void)dv1("stop", 0, 0, 0, 0, 0);
 }
 
@@ -246,6 +267,7 @@ static void request_descendants(void) {
     request_descendant_case("normal-failure-reaps-detached", "fail", 7, worker);
     request_descendant_case("node-timeout-reaps-detached", "wait", 124, worker);
     request_descendant_case("cancel-reaps-detached", "wait", 130, worker);
+    request_descendant_case("stale-start-ticks-are-not-resident", "stale-ticks", 0, worker);
     int alive = dv1("ping", 0, 0, 0, 0, 0) == 0 && field("pid=") == server;
     ck(alive && dv1("x", "--", "true", 0, 0, 0) == 0, "request-descendant-server-and-next-request");
     (void)dv1("stop", 0, 0, 0, 0, 0);
@@ -277,6 +299,7 @@ int main(int argc, char **argv) {
         } else if (unsetenv("DEVSVC_SELF_BIN")) return 2;
         request_descendants();
         request_residents();
+        request_missing_scope();
         goto fin;
     }
     if (argc == 3 && !strcmp(argv[2],"orphan")) {
