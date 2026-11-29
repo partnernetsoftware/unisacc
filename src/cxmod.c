@@ -1237,7 +1237,7 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
     }
     if (cxm_eqn(s + a, b - a, "pragma")) {
         we = cxm_id(s, b, e, &wb);
-        if (cxm_eqn(s + wb, we - wb, "unisa") && (we >= e || (s[we] & 255) <= 32) && mode != 0) {
+        if ((cxm_eqn(s + wb, we - wb, "unisa") || cxm_eqn(s + wb, we - wb, "cx")) && (we >= e || (s[we] & 255) <= 32) && mode != 0) {
             b = cxm_word(s, we, e, &a);
             if (cxm_eqn(s + a, b - a, "module")) cxm_modseen = 1;
             if (cxm_eqn(s + a, b - a, "export")) {
@@ -1246,7 +1246,7 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
                 if (cxm_exportline(u, line, b, e)) return 1;
             }
         }
-        if (cxm_eqn(s + wb, we - wb, "unisa") && (we >= e || (s[we] & 255) <= 32) && mode == 0) {
+        if ((cxm_eqn(s + wb, we - wb, "unisa") || cxm_eqn(s + wb, we - wb, "cx")) && (we >= e || (s[we] & 255) <= 32) && mode == 0) {
             if (seen) { cxm_start(u, line); cxm_m("unisa pragma after first declaration"); return cxm_fail(); }
             if (*cond > 0) { cxm_start(u, line); cxm_m("unisa pragma inside conditional"); return cxm_fail(); }
             b = cxm_word(s, we, e, &a);
