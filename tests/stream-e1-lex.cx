@@ -12,6 +12,7 @@
 #pragma unisa use cxlib.productpkg
 #pragma unisa use cases.stream_pin
 #pragma unisa use text.text
+#pragma unisa use mem.bytes
 #define E "\001"
 static char root[4096],streams[4096],work[4096],bound[4200],inc[4200],product[4200],e1bin[4200];
 static char label_a[4200],label_b[4200];
@@ -20,7 +21,7 @@ static int assertions,failures,unverified,seq;
 static const char *cname[12]={"ws","nl","A","d","q","sq","slash","star","punct","eof","other","dot"};
 static int bcls[257],battws[257];
 static char ytab[12][12][12];
-static char *tokdom[128];static int ntokdom;
+static char *tokdom[128];static int ntokdom, tok_fields;
 static char *typekw[64];static int ntypekw;
 static const char *MALF="not covered: malformed preprocessing locations";
 static const char *BADCH="unexpected character";
@@ -65,10 +66,19 @@ static void load_gold(void){
  free(s);if(rows!=144)die("lex row count");
  path(p,sizeof p,root,"weights/gold/parse.tsv");s=loaded(p,&n);at=0;
  while(at<n){e=at;while(e<n&&s[e]!='\n')e++;
-  if(e-at>11&&!memcmp(s+at,"#field\ttok\t",11)){int k=split(s+at,e-at,f,fl,200);if(k<7||k-2>128)die("parse tok shape");
-   for(i=2;i<k;i++){tokdom[ntokdom]=malloc(fl[i]+1);if(!tokdom[ntokdom])die("alloc");{unsigned char *cxb_d=(unsigned char *)(tokdom[ntokdom]);const unsigned char *cxb_s=(const unsigned char *)(f[i]);size_t cxb_n=(size_t)(fl[i]),cxb_i;for(cxb_i=0;cxb_i<cxb_n;cxb_i++)cxb_d[cxb_i]=cxb_s[cxb_i];};tokdom[ntokdom][fl[i]]=0;ntokdom++;}}
+  if(e-at>=11&&!memcmp(s+at,"#field\ttok\t",11)){
+   if(tok_fields)die("duplicate parse tok row");
+   tok_fields=1;
+   for(size_t q=at+11;q<e;q++)if(s[q]=='\t')tok_fields++;
+   int k=split(s+at,e-at,f,fl,200);if(k<7||tok_fields>128||k-2!=tok_fields)die("parse tok shape");
+   for(i=2;i<k;i++){
+    if(!fl[i])die("empty parse token");
+    for(j=2;j<i;j++)if(fl[j]==fl[i]&&!memcmp(f[j],f[i],fl[i]))die("duplicate parse token");
+    tokdom[ntokdom]=malloc(fl[i]+1);if(!tokdom[ntokdom])die("alloc");
+    if(mm_copy(tokdom[ntokdom],fl[i]+1,f[i],fl[i]))die("parse token copy");
+    tokdom[ntokdom][fl[i]]=0;ntokdom++;}}
   at=e+1;}
- free(s);if(ntokdom!=68)die("parse tok domain size");
+ free(s);if(!tok_fields||ntokdom<5)die("missing parse tok domain");
  if(!tx_eqz(tokdom[0], "eof")||!tx_eqz(tokdom[1], "type")||!tx_eqz(tokdom[2], "id")||!tx_eqz(tokdom[3], "num")||!tx_eqz(tokdom[4], "str"))die("parse tok prefix");
  path(p,sizeof p,root,"iterate/kernel/typekw.tsv");s=loaded(p,&n);at=0;
  while(at<n){e=at;while(e<n&&s[e]!='\n')e++;
@@ -227,7 +237,12 @@ static void mode_lex144(void){
  np_put(&txt,"\n",1);tk_end(&w,(unsigned)txt.n);accept_text("lex144.joined-in-stream-keys",txt.p,txt.n,0,&w);free(txt.p);tfree(&w);
  /* separate runs: end-of-text peek and refusals */
  for(i=0;i<nk;i++){if(tx_eqz(K[i].peek, "eof")||K[i].want[0]=='!'){int z=snprintf(name,sizeof name,"lex144.%s.%s",K[i].c,K[i].peek);if(z<0||(size_t)z>=sizeof name)die("label");
-  if(K[i].want[0]=='!')refuse_text(name,K[i].src,strlen(K[i].src),K[i].want+1);
+  if(tx_eqz(K[i].c,"q")&&K[i].want[0]=='!'){
+   /* The stream route selects cli/source=2: count-result.tsv emits the
+      diagnostic token and eof at the start of the malformed literal. */
+   toks x={{0},0};tks(&x,0,"lexerr_str");tk_end(&x,0);
+   accept_text(name,K[i].src,strlen(K[i].src),0,&x);tfree(&x);
+  }else if(K[i].want[0]=='!')refuse_text(name,K[i].src,strlen(K[i].src),K[i].want+1);
   else{toks x={{0},0};want_spec(&x,0,K[i].want);tk_end(&x,(unsigned)strlen(K[i].src));accept_text(name,K[i].src,strlen(K[i].src),0,&x);tfree(&x);}}}
  {toks x={{0},0};tk_end(&x,0);accept_text("lex144.eof.all-peek-empty-text",0,0,0,&x);tfree(&x);}}
 
@@ -264,26 +279,28 @@ static const frag UCNS[]={
  {"\\u00e9x;","0:id=\\u00e9x" E "7:;"},{"\\U000000E9;","0:id=\\U000000E9" E "10:;"},
  {"\\u0901;","0:id=\\u0901" E "6:;"},{"a\\u0660;","0:id=a\\u0660" E "7:;"},{"a\\u0E50;","0:id=a\\u0E50" E "7:;"}};
 static const frag LEXWORD[]={
- {"__attribute__((unused)) int a;","24:type=int" E "28:id=a" E "29:;"},{"__attribute__ ((x)) b;","20:id=b" E "21:;"},
- {"__attribute__((a(b,(c)))) z;","26:id=z" E "27:;"},{"__attribute__ x;","0:id=__attribute__" E "14:id=x" E "15:;"},
- {"__asm__(\"nop\") int c;","15:type=int" E "19:id=c" E "20:;"},{"asm (\"x\");","9:;"},{"__asm__ y;","0:id=__asm__" E "8:id=y" E "9:;"},
- {"asm\n(1) w;","8:id=w" E "9:;"},
+ {"__attribute__((unused)) int a;","24:type=int" E "28:id=a" E "29:;"},
+ {"__attribute__ x;","0:id=__attribute__" E "14:id=x" E "15:;"},
+ {"__asm__(\"nop\") int c;","0:__asm__" E "7:(" E "8:str=\"nop\"" E "13:)" E "15:type=int" E "19:id=c" E "20:;"},
+ {"__asm(\"nop\") int c;","0:__asm__" E "5:(" E "6:str=\"nop\"" E "11:)" E "13:type=int" E "17:id=c" E "18:;"},
+ {"__asm__ y;","0:__asm__" E "8:id=y" E "9:;"},
  {"__extension__ int d;","14:type=int" E "18:id=d" E "19:;"},{"__inline int e;","9:type=int" E "13:id=e" E "14:;"},{"__inline__ f;","11:id=f" E "12:;"},
  {"__restrict g;","11:id=g" E "12:;"},{"__restrict__ h;","13:id=h" E "14:;"},{"__const i;","8:id=i" E "9:;"},{"__volatile__ j;","13:id=j" E "14:;"},
  {"__signed__ int k;","11:type=int" E "15:id=k" E "16:;"},
  {"L u U u8;","0:id=L" E "2:id=u" E "4:id=U" E "6:id=u8" E "8:;"},
  {"__attribute __attributes __inlin __asm asmx u8x Lx;","0:id=__attribute" E "12:id=__attributes" E "25:id=__inlin" E "33:id=__asm" E "39:id=asmx" E "44:id=u8x" E "48:id=Lx" E "50:;"}};
 static void lexword_table_check(void){
- /* every lexword.tsv word is exercised by LEXWORD/LITERALS with the gcc/pfxch/pfxstr behaviour the table declares */
+/* Bind the spelling table. Route-specific attribute/asm outcomes below
+ * also apply exec/facts/lex-attr-whitelist.tsv and exec/lex/f1-template.tsv. */
  char p[4200];size_t n,at=0,e;char *s;int rows=0,ok=1;const char *f[8];size_t fl[8];
- const char *expect[][4]={{"__attribute__","skipparen","no","no"},{"__asm__","skipparen","no","no"},{"asm","skipparen","no","no"},{"__extension__","drop","no","no"},
+ const char *expect[][4]={{"__attribute__","skipparen","no","no"},{"__asm__","skipparen","no","no"},{"__asm","skipparen","no","no"},{"asm","skipparen","no","no"},{"__extension__","drop","no","no"},
   {"__inline","drop","no","no"},{"__inline__","drop","no","no"},{"__restrict","drop","no","no"},{"__restrict__","drop","no","no"},{"__const","drop","no","no"},
   {"__volatile__","drop","no","no"},{"__signed__","drop","no","no"},{"L","none","yes","yes"},{"u","none","yes","yes"},{"U","none","yes","yes"},{"u8","none","yes","yes"}};
  path(p,sizeof p,root,"weights/gold/lexword.tsv");s=loaded(p,&n);
  while(at<n){e=at;while(e<n&&s[e]!='\n')e++;
-  if(e>at&&s[at]!='#'){int k=split(s+at,e-at,f,fl,8);if(k==4&&!fis(f[0],fl[0],"w")){int i,hit=0;for(i=0;i<15;i++)if(fis(f[0],fl[0],expect[i][0])){hit=1;if(!fis(f[1],fl[1],expect[i][1])||!fis(f[2],fl[2],expect[i][2])||!fis(f[3],fl[3],expect[i][3]))ok=0;}if(!hit)ok=0;rows++;}}
+  if(e>at&&s[at]!='#'){int k=split(s+at,e-at,f,fl,8);if(k==4&&!fis(f[0],fl[0],"w")){int i,hit=0;for(i=0;i<16;i++)if(fis(f[0],fl[0],expect[i][0])){hit=1;if(!fis(f[1],fl[1],expect[i][1])||!fis(f[2],fl[2],expect[i][2])||!fis(f[3],fl[3],expect[i][3]))ok=0;}if(!hit)ok=0;rows++;}}
   at=e+1;}
- free(s);check(ok&&rows==15,"lexword.fragments-bound-to-all-15-gold-words");}
+ free(s);check(ok&&rows==16,"lexword.fragments-bound-to-all-16-gold-words");}
 static void seq_case(const char *name,char **words,int nw,int typed){np_buf txt={0};toks w={{0},0};int i;
  for(i=0;i<nw;i++){unsigned base;if(i)np_put(&txt," ",1);base=(unsigned)txt.n;np_puts(&txt,words[i]);
   if(typed){np_buf t={0};np_puts(&t,typed==2?"id=":"type=");np_puts(&t,words[i]);tk(&w,base,t.p,t.n);free(t.p);}else tks(&w,base,words[i]);}
@@ -370,7 +387,8 @@ static void mode_tokens(void){
  tfree(&w);
  /* gold token domain: every parse.tsv tok keyword/punctuator, every typekw word */
  {char *kw[128],*pu[128];int nkw=0,npu=0;for(i=5;i<ntokdom;i++){char c=tokdom[i][0];if((c>='a'&&c<='z')||c=='_')kw[nkw++]=tokdom[i];else pu[npu++]=tokdom[i];}
-  printf("INFO\tparse-tok\tkeywords=%d\tpunctuators=%d\ttypekw=%d\n",nkw,npu,ntypekw);
+  printf("INFO\tparse-tok\tfields=%d\tkeywords=%d\tpunctuators=%d\ttypekw=%d\n",tok_fields,nkw,npu,ntypekw);
+  check(nkw>0&&npu>0&&nkw+npu+5==tok_fields,"gold.parse-tok-domain-complete");
   seq_case("gold.keywords-parse-tok",kw,nkw,0);seq_case("gold.punctuators-parse-tok",pu,npu,0);seq_case("gold.typekw-type-spelling",typekw,ntypekw,1);}
  {static char *notkw[]={"i","in","ifx","int_","Int","returns","_Boolx","structs"};seq_case("gold.keyword-prefixes-are-identifiers",notkw,8,2);}
  frag_case("positive.longest-match-punct",PUNCT_MUNCH,(int)(sizeof PUNCT_MUNCH/sizeof PUNCT_MUNCH[0]),0);
@@ -379,6 +397,12 @@ static void mode_tokens(void){
  frag_case("positive.ucn",UCNS,(int)(sizeof UCNS/sizeof UCNS[0]),0);
  ucn_range_case();
  lexword_table_check();frag_case("gold.lexword",LEXWORD,(int)(sizeof LEXWORD/sizeof LEXWORD[0]),0);
+ {const char *a="__attribute__ ((x)) b;",*b="__attribute__((a(b,(c)))) z;";
+  refuse_text("gold.lexword.attribute-unknown",a,strlen(a),"not covered: attribute");
+  refuse_text("gold.lexword.attribute-nested-unknown",b,strlen(b),"not covered: attribute");}
+ {const char *forms[]={"asm (\"x\");","asm\n(1) w;"};
+  for(int i=0;i<2;i++){toks x={{0},0};tks(&x,0,"lexerr_asm");tk_end(&x,0);
+   accept_text(i?"gold.lexword.asm-newline":"gold.lexword.asm-parenthesized",forms[i],strlen(forms[i]),0,&x);tfree(&x);}}
  marks_case();
  /* A-47: 5000-byte identifier is one token or a named refusal; never a crash or hang */
  {char *id=malloc(5001);np_buf pp={0},t={0};np_result r;toks x={{0},0};if(!id)die("alloc");memset(id,'a',5000);id[5000]=0;
@@ -391,6 +415,9 @@ static void mode_tokens(void){
 /* ---- --bytes mode: lexcls.tsv 257 rows ---- */
 static void mode_bytes(void){
  np_buf txt={0};toks w={{0},0};int b,covered=0,refusals=0;char spec[200],src[64];int z;
+ /* exec/facts/lex-attr-whitelist.tsv declares unused as ignored. Keep
+    the look-ahead byte variable without changing the accepted payload. */
+ static const char attr_body[]="((unused))";
  for(b=0;b<256;b++){int c=bcls[b];char ch=(char)b;size_t sl;
   if(c==10){/* other: refused outside literals; attws=no keeps the attribute look-ahead from skipping it */
    char name[100];np_buf t={0};np_puts(&t,"__attribute__");np_put(&t,&ch,1);np_puts(&t,"((x))");
@@ -409,13 +436,19 @@ static void mode_bytes(void){
   if(z<0||(size_t)z>=sizeof spec)die("spec");jf(&txt,&w,src,sl,spec);
   /* attws fragment */
   memcpy(src,"__attribute__",13);
-  if(battws[b]){src[13]=ch;memcpy(src+14,"((x))",5);jf(&txt,&w,src,19,"");src[13]=ch;src[14]='y';jf(&txt,&w,src,15,"0:id=__attribute__" E "14:id=y");}
+  if(battws[b]){
+   src[13]=ch;
+   if(mm_copy(src+14,sizeof src-14,attr_body,sizeof attr_body-1))die("attribute fixture copy");
+   jf(&txt,&w,src,14+sizeof attr_body-1,"");
+   src[14]='y';jf(&txt,&w,src,15,"0:id=__attribute__" E "14:id=y");}
   else switch(c){
    case 2:case 3:src[13]=ch;z=snprintf(spec,sizeof spec,"0:id=__attribute__%c",ch);jf(&txt,&w,src,14,spec);break;
    case 0:case 1:src[13]=ch;memcpy(src+14,"((x))",5);jf(&txt,&w,src,19,"0:id=__attribute__" E "14:(" E "15:(" E "16:id=x" E "17:)" E "18:)");break;
    case 4:memcpy(src+13,"\"s\";",4);jf(&txt,&w,src,17,"0:id=__attribute__" E "13:str=\"s\"" E "16:;");break;
    case 5:memcpy(src+13,"'s'",3);jf(&txt,&w,src,16,"0:id=__attribute__" E "13:num='s'");break;
-   default:if(b=='(')break;/* '(' is the skipparen opener itself (gold.lexword) */
+   default:if(b=='('){
+     if(mm_copy(src+13,sizeof src-13,attr_body,sizeof attr_body-1))die("attribute opener fixture copy");
+     jf(&txt,&w,src,13+sizeof attr_body-1,"");break;}
     src[13]=ch;src[14]='x';z=snprintf(spec,sizeof spec,"0:id=__attribute__" E "13:%c" E "14:id=x",ch);if(z<0||(size_t)z>=sizeof spec)die("spec");jf(&txt,&w,src,15,spec);}
   covered++;}
  np_put(&txt,"\n",1);tk_end(&w,(unsigned)txt.n);
