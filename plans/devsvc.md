@@ -527,6 +527,7 @@ derive.cx -- --touched FILE [--plan]:按合并读集(derive.tsv inputs_glob + de
 ## devsvc 作业结束时的耗时回报
 
 提交、qualify 和经 devsvc x 运行的 candidate-chain、release-run 在原回执之后输出 REPORT。dvreport 按本次 job 读取 timing 使用的两代事件文件。share_pct 的分母是该作业的 total,window_pct 的分母是运行窗口,最长相占窗口超过 60% 时提示 split-phase。qualify 的单批窗口为 60 秒,分段窗口为 300 秒。refused_pct 按本次请求计算,成功为 0,明确被提交门拒绝为 100;超时、缺少本次事件、缺少分母时相应字段为 UNMEASURED。直接经 devsvc run 执行且没有分相事件的工具也输出 UNMEASURED。报告只读,原命令的输出与退出码保留。复验入口为 tools/check-dvreport.cx,样本为 tests/cases/dvreport-timing.tsv。
+单节点 `x` 请求清扫(U12-C28,v0.1.12):正常返回、超时、取消三条路径都在请求作用域内清扫未声明的后代进程;只有两类驻留豁免,按登记而不按进程名:devsvc 实例(serve/start)和经 `x --bg` 提交的后台作业,登记是请求目录下空文件 `request-residents/<pid>-<内核启动 ticks>`,经环境变量 `DEVSVC_REQUEST_RESIDENTS` 下传;任何后代都能读到该变量,所以豁免是合同,不是安全边界。硬规则:`x` 内不得启动未登记的脱离进程(自行 setsid/nohup 的守护),长作业只走 `x --bg`;`bg-candidate`、`candidate-chain`、`on-change`、`dev-product` 的 setsid 脱离点都由它们自己的入口直调,不在 `x` 内。覆盖范围只含单节点 `x`,flow 单节点不在内。已知缺口:启动时刻校验目前没有夹具区分(审查者变异存活),陈旧 scope 目录 ENOENT 时请求会按 125 或 rc=3 失败而不是降级,均列入后续单元。
 
 ## 整链提速(2026-11-18)
 

@@ -1364,9 +1364,32 @@ static int s2_accept(int listener) {
     if(!(ready[0].revents&1))return -ETIMEDOUT;
     return sy_sock_accept(listener,0,0);
 }
+#define REQUEST_RESIDENTS "DEVSVC_REQUEST_RESIDENTS"
+
+static int resident_identity(const char *scope, int pid, char *identity, size_t cap) {
+    unsigned long long ticks = 0;
+    if (pi_read_ticks(pid, &ticks, 0) || !ticks) return -1;
+    return cx_fmt(identity, cap, "%s/%d-%llu", scope, pid, ticks);
+}
+
+/* Intentional residents declare their PID and kernel start time to the
+ * enclosing x request. A resident starts a separate lifetime for its own work. */
+static int resident_declare(int pid) {
+    const char *scope = sy_env(REQUEST_RESIDENTS);
+    if (!scope || !*scope) return 0;
+    char identity[PW];
+    if (resident_identity(scope, pid, identity, sizeof identity) ||
+        sy_write_atomic(identity, "", 0, 0600)) {
+        fprintf(stderr, "devsvc: cannot persist request resident identity pid=%d\n", pid);
+        return -1;
+    }
+    return 0;
+}
+
 static int serve(long ttl, long idle) {
     int ls, c, stop = 0; long t0 = sy_now_ms(), last = t0, gc_at = 0; char p[PW], info[PW + 96]; static char line[8192];
     if (ttl <= 0 || ttl > TTL_MAX || idle <= 0) { fprintf(stderr, "devsvc: ttl 1..%d, idle >= 1\n", TTL_MAX); return 2; }
+    if (resident_declare(sy_pid()) || unsetenv(REQUEST_RESIDENTS)) return 3;
     ls = sy_unix_listen(sockp, 16);
     if (ls == -EADDRINUSE) {
         c = try_connect(1000);
@@ -1647,33 +1670,47 @@ static const char *opt(int argc, char **argv, const char *name, const char *def)
     int i; for (i = 0; i + 1 < argc; i++) if (!strcmp(argv[i], name)) return argv[i + 1]; return def;
 }
 
-/* A private, single-request Linux subreaper. A killed child cannot recycle its
- * PID before this process waits for it. Killing direct children brings the next
- * generation here even when it created its own sessions. Never scan peer jobs. */
-static int reap_request(void) {
+/* Do not reap during a scan: a direct child cannot have its PID recycled
+ * until it is waited on. A full list is required even if its prefix
+ * contains only intentional residents. */
+static int request_sweep(const char *scope, const char *children) {
+    int have_residents = 0, signalled = 0;
+    const char *p = children;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        char *next;
+        long pid = strtol(p, &next, 10);
+        if (next == p || pid <= 1 || (*next && *next != ' ')) return -1;
+        p = next;
+        if (scope) {
+            char identity[PW];
+            if (resident_identity(scope, (int)pid, identity, sizeof identity)) return -1;
+            int registered = sy_exists(identity);
+            if (registered < 0) return -1;
+            if (registered) { have_residents = 1; continue; }
+        }
+        if (kill(pid, SIGKILL) && errno != ESRCH) return -1;
+        signalled = 1;
+    }
+    return have_residents && !signalled;
+}
+
+/* Killing direct children brings the next generation here, even from a
+ * different session. The scope contains only declarations from this request
+ * tree. No peer jobs or descendants of live residents are scanned. */
+static int reap_request(const char *scope) {
     long end = sy_now_ms() + 2000;
     while (sy_now_ms() < end) {
         int status, got = waitpid(-1, &status, WNOHANG);
         if (got > 0 || (got < 0 && errno == EINTR)) continue;
         if (got < 0) return errno == ECHILD ? 0 : -1;
-        int fd = sy_open("/proc/thread-self/children", O_RDONLY, 0);
-        if (fd < 0) return -1;
-        char buf[4096];
-        int n = read(fd, buf, sizeof buf - 1);
-        sy_close(fd);
-        if (n < 0) return -1;
-        buf[n] = 0;
-        char *p = buf;
-        while (*p) {
-            while (*p == ' ') p++;
-            if (!*p) break;
-            char *next;
-            long pid = strtol(p, &next, 10);
-            if (next == p || pid <= 1) return -1;
-            if (!*next && n == sizeof buf - 1) break; /* partial last PID */
-            if (kill(pid, SIGKILL) && errno != ESRCH) return -1;
-            p = next;
-        }
+        unsigned char *children = 0;
+        int64_t size = 0;
+        if (sy_read_file("/proc/thread-self/children", &children, &size, 1 << 20)) return -1;
+        int state = request_sweep(scope, (char *)children);
+        free(children);
+        if (state != 0) return state < 0 ? -1 : 0;
         sy_sleep_ms(5);
     }
     return -1;
@@ -1712,7 +1749,7 @@ static int qualify_worker(sy_spawn_t *opts,int client,int receipt) {
         sy_sleep_ms(10);
     }
     sy_proc_kill(&child,SIGKILL);
-    if(owned && reap_request())return 125;
+    if(owned && reap_request(0))return 125;
     if(!owned)sy_proc_wait(&child,&st);
     return reported?124:125;
 }
@@ -2383,9 +2420,23 @@ static int flow_go(const char *root, const char *file, const char *text, const c
        * execution worker for precisely this reason. */
       int owned=request_x && xmode ? own_request() : 0;
       if(owned<0){lk_drop(root);fl_free(&f);return 125;}
+      char own_scope[PW];
+      const char *scope = sy_env(REQUEST_RESIDENTS);
+      int made_scope = owned && (!scope || !*scope);
+      if (made_scope) {
+          if (cx_fmt(own_scope, sizeof own_scope, "%s/request-residents", rdir) ||
+              sy_mkdir(own_scope, 0700) || sy_setenv(REQUEST_RESIDENTS, own_scope, 1)) {
+              fprintf(stderr, "devsvc: cannot initialize request resident scope\n");
+              lk_drop(root); fl_free(&f); return 125;
+          }
+          scope = own_scope;
+      }
       r = fl_run(&f, rdir, jobs, dl, 0, &s);
+      if (made_scope) unsetenv(REQUEST_RESIDENTS);
       if(s.timeout>0)timing_timed_out=1;
-      if(owned && f.n[0].state==FL_TIMEOUT && reap_request()){
+      /* The node can exit normally while a detached descendant still owns
+       * request resources. Cancelled nodes may also finish before the sweep. */
+      if(owned && reap_request(scope)){
           fprintf(stderr,"devsvc: request descendant cleanup unconfirmed\n");lk_drop(root);fl_free(&f);return 125;
       }
       dt_flow(lock_begin,t0c,r<0?r:(xmode?f.n[0].rc:(s.fail||s.timeout?1:0)));
@@ -5948,6 +5999,7 @@ static int bg_child(void *ud) {
     F(bg_job_dir, sizeof bg_job_dir, "%s", j->jd);
     F(bg_job_id, sizeof bg_job_id, "%s", j->id);
     request_launcher = 0;  /* detached explicitly; the job owns its deadline */
+    if (unsetenv(REQUEST_RESIDENTS)) return 126;
     dt_job(j->id);
     if (j->commit && j->id[0]) F(commit_req, sizeof commit_req, "%s", j->id);
     r = main2(j->argc, j->argv);
@@ -6022,7 +6074,12 @@ static int bg_launch(const char *root, const char *cmd, int oargc, char **oargv,
     pid = sy_fork_session(bg_child, &j, fds);
     if (pid < 0) { fprintf(stderr, "devsvc: cannot start background job (%d)\n", pid); return 3; }
     sy_close(fds[0]); sy_close(fds[1]);
-    F(t, sizeof t, "%d\n", pid); F(p, sizeof p, "%s/pid", j.jd); sy_write_atomic(p, t, strlen(t), 0644);
+    F(t, sizeof t, "%d\n", pid); F(p, sizeof p, "%s/pid", j.jd);
+    if (ovf || sy_write_atomic(p, t, strlen(t), 0644) || resident_declare(pid)) {
+        (void)kill(pid, SIGKILL);
+        fprintf(stderr, "devsvc: cannot persist background job identity\n");
+        return 3;
+    }
     if (!bg_defer_job_line) printf("JOB\t%s\trun=%s\n", j.id, j.jd);
     F(last_job, sizeof last_job, "%s", j.id);
     return 0;
