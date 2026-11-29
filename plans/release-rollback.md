@@ -1,6 +1,6 @@
 # 0.1.12 发布与撤回
 
-下列为执行前草案。集成者 cc 使用 `R=partnernetsoftware/unisacc`、`TAG=v0.1.12`、`PREV=v0.1.11`，提交号和 CI 运行号取本版 INDEX 实录。
+下列为执行前核对表。集成者 cc 使用 `R=partnernetsoftware/unisacc`、`TAG=v0.1.12`、`PREV=v0.1.11`，提交号和 CI 运行号取本版 INDEX 实录。
 
 | 动作 | 执行人 | 执行前检查 | 撤回命令或限制 |
 | --- | --- | --- | --- |
@@ -14,6 +14,6 @@
 | Y2 推送公开读回证据 | cc | 公开读回成功，裁决重算通过，确认 Y2 绑定同候选 | 历史保留。需撤回时先执行 `git revert --no-edit "$Y2"`，核路径后按新提交 SHA 推送，原始读回证据保留 |
 | release-post 安装仓根产品 | cc | 公开读回和 Y2 完成，已备份旧仓根并核 SHA，工具索引已更新 | `sh ./unisacc.com tools/install-ape.cx -- "$REPO" --rollback --write`。核恢复版本、APE SHA 与 `ROOT_CURRENT` |
 
-谱系检查记录应包含 C0b `d82a76d55`、实际快进 tip、远端旧 SHA、本地 CAS 前后 SHA 和保留引用。草案尚未复核迁移执行结果。
+谱系迁移结果:C0b `d82a76d55`;本地 main 由 `0af001155` 经 update-ref 比较并交换退回远端旧 SHA `eca626eb3`,随后移到尾部尖端 `128f61e87`(与 v0.1.12 同尖,线性尾 4 个提交通过 FREEZE_TAIL);保留引用 `refs/keep/u12-l1-main-0af` 指向 `0af001155`,公开后删除;`origin/main` 与 `origin/v0.1.12` 均快进到 `128f61e87`。devsvc git merge 在索引与 HEAD 不一致时会造出合并提交,本次发生一次(`a54d3a268`),已用同一方式的第二次比较并交换替换,二者树相同。回滚:`git update-ref refs/heads/main 0af001155 128f61e87`(仅限未推送阶段;已推送后只能后续提交修正)。
 八条 prior 失败策略绑定已发布 0.1.11 的 APE SHA、同批证据叶 SHA 和到期版本 0.1.13。发布前核最终正文中的弱证据附录，列明弱行仍不能排除候选回归；prior 仍是失败。
 依据为发布手册 v2 第 (8) 节、v0.1.11 发布前账本提交 `2ac40636f`、本版暂存的 `rollback.draft.txt` 和 `EV/expected-fail.tsv`。
