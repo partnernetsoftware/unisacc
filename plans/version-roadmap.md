@@ -13,7 +13,7 @@
 | v0.1.10 | tape 运行时范围 + 速度门(收窄) | tape 运行时(bridge、call_out、touched-span clear、guest-slim、A2、pack;w/agyneon3 13 提交加 self-audit 修复)与全部 102 单元在 tape 下运行 | 102 档 cmp EQUAL;16 档 `<=15x` 按身份指定单一 fixture;判据运行 GREEN LOCAL:`w/agyneon3-v0110-main c6890eb23`,tier 16 `14.113x`(FixA),c2/c3 `106/106`,身份元组(已装 0.1.6 根、FixA、harness `307a43835`);64/102 档 VM 单元按预设 fallback 判 stay-native(`14.58%<25%`);原生基线按候选身份冻结 | 迁移任何新单元;64/102 档 15x | 7-10 天,最不确定 |
 | v0.1.11 | 下一静态重复类 | 把重复静态实现收成一份: SHA-256 收为单个 L0 副本(`sy_sha256_bytes`,约 `55KB`),`cx_read`/`cx_write` 的 heap 与 `FILE*`(约 `45KB`),deps/driveplan,heap 批;RT_EXTERN 函数共享作为判后 side item(活代码仅 `63.7KB`) | 进入时按边界规则写判据并登记红检查;只可收紧;不承接 64/102 档 15x | 无独立类时不成版 | 未估计 |
 | v0.1.12 | 薄宿主调用表 + 表批 A(lnx/x86_64,默认路径) | TapeUnitSpec 行(~32B)+16-24B stub + 按签名 shape 复用宿主桩,把每单元宿主开销从 5.8-9KB 压到 200-600B;批 A m53(已完成)、driveargs、modelnumber、m25 | 批 A 每单元 calls_per_run `<=200`;shape 扫描 `<=16` 且 top 8 覆盖 `>=80%`;第三单元边际宿主成本 `<=600B`;golden 全枚举/字节对拍;启动预算 `<=2,000us`(含 0.91ms boot),热单元各 `<=1%` fixture 墙钟、合计 `<=10%`;尺寸只记录 | 批 B;六目标 | 未估计 |
-| v0.1.13 | 批 B + 先拆后迁批 2 | 批 B route、m20、m54(route 若按 token 则先做批入口);批 2 的 16 单元进入迁移 | 进入时按 v0.1.12 测量重设;同一 admission 三元组;尺寸只记录 | 批 3、批 4 | 未估计 |
+| v0.1.13 | pragma 改写第二期 + 发布链加固(批 B 与拆分 2 顺延,见文末版本槽) | 全仓 use/module 指令一遍改写工具与 54+ 个生成器、编译器旧拼写警告、--help 由单表生成并双向检查、G26 编译计划预检(分片)、冻结门 F1 四项派生检查、prerun-run、N2 解析词汇 69 | 进入时按 v0.1.12 测量重设;同一 admission 三元组;尺寸只记录 | 批 3、批 4 | 未估计 |
 | v0.1.14 | 冷 VM 单元 + 剩余拆分 | 冷 VM 与剩余先拆后迁 | **新判据**(不追溯):tape wall-clock share 取代 tier 64/102 15x;stay-native 行必须有 re-entry 条件与复测日期,不得永久留 native | 有状态 guest | 未估计 |
 | v0.1.15 | 有状态 guest | tapelink 两回调原型、m16、m9、cxmod | 进入时写判据;admission 三元组不变 | 六目标 | 未估计 |
 | v0.1.16 | 六目标 + 出口门 | 全部默认路径迁移完成(最早) | 每目标 `cxsa_valid` 0、移出字节相等、fork 根回 1;`check-v01x-exit` 全绿 | v0.2.x | 7-14 天 |
@@ -299,3 +299,9 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 
 - tools/posix-survey.cx 与 tools/asm-survey.cx:README 中 POSIX 调查(46 个探针、17/29)与内联 asm(4/17)的数字在树内没有可运行的测试工具,只有文字数字;两个工具(共享探针运行器,每探针用 gcc 与 unisacc 各编一次并逐字节比较 stdout 与返回码,带 check 与负控,55 秒分片)。估 2 单元(工具侧)。计划:.work/readme-remeasure-plan.md(agy-cage 工作文档)。
 - nn-oracle 按 abi 分派表扩展(routespan、modelnumber 两行)也属工具侧,与产品单元分开记。
+
+### v0.1.14 到 v0.1.16 版本槽(cc 决定 2026-11-29,agy-cage 记)
+
+- v0.1.14 = nn 切片迁移第一期(routespan + cxmn_tag),不变。
+- v0.1.15 = 一类:运行库链接与头文件缺陷。含 environ 守卫修复(只含 stdio.h 的程序读 extern char **environ 为 NULL;补丁与证据见 .work/u15-environ-guard.md)和未定义 extern 数据符号读 0 且无链接错误(UNDEF-LINK-RC0 只覆盖函数;设计见同文档)。
+- v0.1.16 = 静态重复合并(U13-1/2),首项 SHA-256 四份副本合并。
