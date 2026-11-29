@@ -1,4 +1,5 @@
 #pragma unisa use sysx.process
+#pragma cx use sys.env
 #pragma unisa use sys.io
 #pragma unisa use sys.fs
 #pragma unisa use sys.proc
@@ -86,27 +87,45 @@ static int clock_witness_files(const char *a, const char *b) {
     mm_free(left); mm_free(right);
     return rc;
 }
-static int clock_witness_run(const char *root_arg) {
-    char root[4096], com[4400], source[4400];
+static int clock_witness_run(const char *root_arg, char *native) {
+    char root[4096], com[4400], source[4400], dir[4096], paths[2][4400];
     if (!realpath(root_arg,root) || cx_fmt(com,sizeof com,"%s/unisacc.com",root) ||
-        cx_fmt(source,sizeof source,"%s/tools/check-clock-targets.cx",root)) die("witness paths");
-    char *av[] = {"sh",com,source,"--","--part","a",0};
-    np_result a=run(av,root);
-    av[5]="b";
-    np_result b=run(av,root);
-    if (a.rc || b.rc) {
-        sy_eprintf("clock-targets: shard exits a=%d b=%d\n",a.rc,b.rc);
-        np_free(&a); np_free(&b);
-        return 1;
+        cx_fmt(source,sizeof source,"%s/tools/check-clock-targets.cx",root) ||
+        sy_mkdtemp(sy_tmpdir(),"clock-witness-",dir,sizeof dir)) die("witness paths");
+    sy_child_t children[2];
+    int started = 0, rc = 1;
+    char *parts[] = {"a","b"};
+    for (int i = 0; i < 2; i++) {
+        if (cx_fmt(paths[i],sizeof paths[i],"%s/%s.out",dir,parts[i])) break;
+        int fd = sy_open(paths[i],O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+        if (fd < 0) break;
+        char *source_argv[] = {"sh",com,source,"--",root,"--part",parts[i],0};
+        char *native_argv[] = {native,root,"--part",parts[i],0};
+        sy_spawn_t spawn;
+        sy_spawn_init(&spawn);
+        spawn.argv = native ? native_argv : source_argv;
+        spawn.cwd = root;
+        spawn.out_fd = fd;
+        spawn.deadline_ms = 48000;
+        int start = sy_proc_spawn(&spawn,&children[i]);
+        sy_close(fd);
+        if (start) break;
+        started++;
     }
-    int rc=clock_witness(a.out,a.outn,b.out,b.outn);
-    np_free(&a); np_free(&b);
+    int ok = started == 2;
+    for (int i = 0; i < started; i++) {
+        sy_exit_t status;
+        if (sy_proc_wait(&children[i],&status) || sy_exit_code(&status)) ok = 0;
+    }
+    if (ok) rc = clock_witness_files(paths[0],paths[1]);
+    else sy_eprintf("clock-targets: witness-shard-execution-failed\n");
+    if (cx_rmtree(dir)) die("witness cleanup");
     return rc;
 }
 int main(int argc, char **argv) {
     char root[4096], com[4400], gen[4400], src[512], obj[512], drift[512], text[8192];
     char tmp[] = "/tmp/cx-clock-targets-XXXXXX";
-    int failed = 0, part = 0;
+    int failed = 0, part = 0, checked = 0;
     const char *root_arg = ".";
     int arg = 1;
     if (arg < argc && !tx_eqz(argv[arg], "--part")) root_arg = argv[arg++];
@@ -114,8 +133,11 @@ int main(int argc, char **argv) {
         if (arg + 2 > argc || !tx_eqz(argv[arg], "--part")) die("usage: [ROOT] [--part a|b|witness A_STDOUT B_STDOUT]");
         const char *name = argv[arg + 1];
         if (tx_eqz(name, "witness") && arg + 4 == argc) return clock_witness_files(argv[arg+2],argv[arg+3]);
-        if (tx_eqz(name, "witness") && arg + 2 == argc) return clock_witness_run(root_arg);
-        if (arg + 2 != argc) die("wrong part arguments");
+        if (tx_eqz(name, "witness") && arg + 3 == argc && argv[arg+2][0] == '/')
+            return clock_witness_run(root_arg,argv[arg+2]);
+        if (tx_eqz(name, "witness") && arg + 2 == argc) return clock_witness_run(root_arg,0);
+        if (arg + 3 == argc && argv[arg+2][0] == '/') root_arg = argv[arg+2];
+        else if (arg + 2 != argc) die("wrong part arguments");
         if (tx_eqz(name, "a")) part = 1;
         else if (tx_eqz(name, "b")) part = 2;
         else die("unknown part");
@@ -124,6 +146,7 @@ int main(int argc, char **argv) {
     if (cx_fmt(com,sizeof com,"%s/unisacc.com",root) || cx_fmt(gen,sizeof gen,"%s/tools/clock-targets-gen.cx",root) || cx_fmt(src,sizeof src,"%s/probe.c",tmp) || cx_fmt(obj,sizeof obj,"%s/probe.o",tmp) || cx_fmt(drift,sizeof drift,"%s/drift.h",tmp)) die("paths");
     for (int i = 0; i < (int)(sizeof clock_cases / sizeof clock_cases[0]); i++) {
         if (!clock_selected(part, i)) continue;
+        checked++;
         const ClockCase *item = &clock_cases[i];
         if (!item->target) {
             int reject = tx_eqz(item->name, "generator-rejects-drift");
@@ -151,6 +174,8 @@ int main(int argc, char **argv) {
         if (r.rc) sy_eprintf("%.*s\n%.*s\n",(int)(r.outn > 1000 ? 1000 : r.outn),r.out ? r.out : "",(int)(r.errn > 1000 ? 1000 : r.errn),r.err ? r.err : "");
         np_free(&r);
     }
+    if (checked != (part ? 4 : 8))
+        failed += ck(0, part == 1 ? "clock-shard-a-count" : part == 2 ? "clock-shard-b-count" : "clock-parent-count");
     if (cx_rmtree(tmp)) die("cleanup");
     sy_printf("CHECK_CLOCK_TARGETS\tfailed=%d\n",failed);
     return failed ? 1 : 0;
