@@ -4,9 +4,43 @@
 #pragma unisa use text.text
 static char root[4096],product[4096],bound[4400],out[4096];
 static int failures,unverified,checks;
+static int graph_legacy_warning(const char *line, size_t n) {
+    const char prefix[] = "cx: warning: ";
+    const char summary[] = " more old-spelling pragmas. Use #pragma cx instead.";
+    const char warning[] = ": warning: #pragma unisa is deprecated. Use #pragma cx instead.";
+    if (n > sizeof prefix + sizeof summary - 2 && !memcmp(line, prefix, sizeof prefix - 1)) {
+        size_t at = sizeof prefix - 1;
+        if (line[at] < '1' || line[at] > '9') return 0;
+        while (at < n && line[at] >= '0' && line[at] <= '9') at++;
+        return n - at == sizeof summary - 1 && !memcmp(line + at, summary, sizeof summary - 1);
+    }
+    if (n <= sizeof warning + 5 || memcmp(line, "cx: ", 4)) return 0;
+    size_t at = n - (sizeof warning - 1);
+    if (memcmp(line + at, warning, sizeof warning - 1)) return 0;
+    size_t digits = at;
+    while (digits > 4 && line[digits - 1] >= '0' && line[digits - 1] <= '9') digits--;
+    return digits < at && digits > 5 && line[digits - 1] == ':';
+}
+static int graph_stderr_matches(const char *s, size_t n, const char *want) {
+    if (n && !s) return 0;
+    while (n) {
+        const char *end = memchr(s, '\n', n);
+        size_t bytes = end ? (size_t)(end - s) : n;
+        if (!end || !graph_legacy_warning(s, bytes)) {
+            if (!want) return 0;
+            size_t width = strlen(want);
+            for (size_t i = 0; i + width <= bytes; i++)
+                if (!memcmp(s + i, want, width)) return 1;
+        }
+        if (!end) break;
+        s = end + 1;
+        n -= bytes + 1;
+    }
+    return !want;
+}
 static int run(char **v,int expected,const char *label,const char *errtext){
     np_result r={0};char why[512];int tr=np_run(v,root,0,50,&r,why,sizeof why);
-    int unknown=tr||r.rc<0||r.rc>=128;int ok=!unknown&&r.rc==expected&&(errtext?(r.err&&strstr(r.err,errtext)):!r.errn);
+    int unknown=tr||r.rc<0||r.rc>=128;int ok=!unknown&&r.rc==expected&&graph_stderr_matches(r.err,r.errn,errtext);
     checks++;if(unknown)unverified++;else if(!ok)failures++;
     printf("%s\t%s\n",unknown?"UNVERIFIED":ok?"PASS":"FAIL",label);
     if(!ok){if(tr)fprintf(stderr,"%s: %s\n",label,why);else if(r.errn)fwrite(r.err,1,r.errn,stderr);}
@@ -18,6 +52,16 @@ int main(int argc,char **argv){
     if(argc!=4||!realpath(argv[1],root)||!realpath(argv[2],product)||argv[3][0]!='/'||strlen(argv[3])>=sizeof out){fputs("usage: ROOT PRODUCT NEW_OUTDIR\n",stderr);return 2;}
     {if(cx_fmt(out,sizeof out,"%s",argv[3])){fputs("usage: ROOT PRODUCT NEW_OUTDIR\n",stderr);return 2;};}if(mkdir(out,0700)){perror("output directory");return 2;}
     if(cx_path_join(bound,sizeof bound,root,"tools/bound"))return 2;
+    const char diagnostics[] =
+        "cx: top.cx:1: warning: #pragma unisa is deprecated. Use #pragma cx instead.\n"
+        "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead.\n"
+        "link: objects each carry a private stdio table\n";
+    int filter_ok = graph_stderr_matches(diagnostics, sizeof diagnostics - sizeof "link: objects each carry a private stdio table\n", 0) &&
+                    !graph_stderr_matches(diagnostics, sizeof diagnostics - 1, 0) &&
+                    graph_stderr_matches(diagnostics, sizeof diagnostics - 1, "objects each carry a private stdio table");
+    checks++;
+    if (!filter_ok) failures++;
+    printf("%s\tlegacy-warning-filter-preserves-link-diagnostic\n", filter_ok ? "PASS" : "FAIL");
     char before[65],after[65],obj[3][4400],image[4400],multi[4400],mi[4400],missing[4400];digest(before);
     const char *names[]={"top","mid","leaf"};for(int i=0;i<3;i++)if(snprintf(obj[i],sizeof obj[i],"%s/%s.o",out,names[i])>=(int)sizeof obj[i])return 2;
     if(snprintf(image,sizeof image,"%s/linked.elf",out)>=(int)sizeof image||snprintf(multi,sizeof multi,"%s/multi.o",out)>=(int)sizeof multi||snprintf(mi,sizeof mi,"%s/multi.elf",out)>=(int)sizeof mi||snprintf(missing,sizeof missing,"%s/missing.elf",out)>=(int)sizeof missing)return 2;

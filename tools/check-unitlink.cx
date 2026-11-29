@@ -4,6 +4,8 @@
  * .cx scripts per-unit (-c -b lnx/x86_64 -funit -DRT_EXTERN), links them with the W2 runtime
  * closure via cx/driver/objlink.cx (no objcopy), and asserts byte-for-byte equal stdout,
  * stderr, and rc against whole-program -run.
+ * The fixture marks entry to main so only the compiler's pragma deprecations
+ * can be removed before comparing stderr.
  * Also asserts negative controls: duplicate strong environ (rc=4) and undefined symbol (rc=5).
  * Usage: sh ./unisacc.com tools/check-unitlink.cx
  * Product under test: $UNISACC_COM, default ./unisacc.com.
@@ -21,6 +23,7 @@
 
 static char root[4096], work[4096], clo_path[4400], prod[4200], pkg_path[4200], cache_env[4400];
 static int npass, nfail;
+#define UNITLINK_STDERR_START "check-unitlink: entered fixture main"
 
 static void check(int ok, const char *name, const char *detail) {
     printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail ? detail : "");
@@ -106,6 +109,74 @@ static int link_objs(int n, const char **objs, const char *exe, int *out_rc, cha
     return 0;
 }
 
+static int pragma_warning(const char *s, size_t n) {
+    static const char deprecation[] = ": warning: #pragma unisa is deprecated. Use #pragma cx instead.\n";
+    static const char summary[] = " more old-spelling pragmas. Use #pragma cx instead.\n";
+    static const char summary_prefix[] = "cx: warning: ";
+    if (n > sizeof summary_prefix - 1 && !memcmp(s, summary_prefix, sizeof summary_prefix - 1)) {
+        size_t at = sizeof summary_prefix - 1, first = at;
+        while (at < n && s[at] >= '0' && s[at] <= '9') at++;
+        return at > first && n - at == sizeof summary - 1 && !memcmp(s + at, summary, n - at);
+    }
+    if (n <= 4 + sizeof deprecation - 1 || memcmp(s, "cx: ", 4)) return 0;
+    size_t at = n - (sizeof deprecation - 1), end = at;
+    if (memcmp(s + at, deprecation, sizeof deprecation - 1)) return 0;
+    while (at > 4 && s[at - 1] >= '0' && s[at - 1] <= '9') at--;
+    return at < end && at > 5 && s[at - 1] == ':';
+}
+
+/* Leave all program stderr and any other compiler bytes in the comparison. */
+static size_t filter_compile_stderr(char *s, size_t n) {
+    static const char boundary[] = UNITLINK_STDERR_START "\n";
+    size_t begin = 0;
+    if (!s) return n;
+    while (begin < n) {
+        const char *nl = memchr(s + begin, '\n', n - begin);
+        if (!nl) return n;
+        size_t end = (size_t)(nl - s) + 1;
+        if (end - begin == sizeof boundary - 1 && !memcmp(s + begin, boundary, sizeof boundary - 1))
+            break;
+        begin = end;
+    }
+    if (begin == n) return n;
+    size_t out = 0;
+    for (size_t at = 0; at < begin;) {
+        const char *nl = memchr(s + at, '\n', begin - at);
+        size_t end = (size_t)(nl - s) + 1;
+        if (!pragma_warning(s + at, end - at)) {
+            memmove(s + out, s + at, end - at);
+            out += end - at;
+        }
+        at = end;
+    }
+    memmove(s + out, s + begin, n - begin);
+    return out + n - begin;
+}
+
+static void check_warning_boundary(void) {
+    static const char kept[] =
+        "cx: a.cx:x: warning: #pragma unisa is deprecated. Use #pragma cx instead.\n"
+        "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead. extra\n"
+        "cx: a.cx:8: error: keep compiler diagnostics\n"
+        UNITLINK_STDERR_START "\n"
+        "cx: a.cx:7: warning: #pragma unisa is deprecated. Use #pragma cx instead.\n"
+        "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead.\n";
+    char actual[] =
+        "cx: a.cx:7: warning: #pragma unisa is deprecated. Use #pragma cx instead.\n"
+        "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead.\n"
+        "cx: a.cx:x: warning: #pragma unisa is deprecated. Use #pragma cx instead.\n"
+        "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead. extra\n"
+        "cx: a.cx:8: error: keep compiler diagnostics\n"
+        UNITLINK_STDERR_START "\n"
+        "cx: a.cx:7: warning: #pragma unisa is deprecated. Use #pragma cx instead.\n"
+        "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead.\n";
+    char unmarked[] = "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead.\n";
+    size_t n = filter_compile_stderr(actual, sizeof actual - 1);
+    check(n == sizeof kept - 1 && !memcmp(actual, kept, n) &&
+          filter_compile_stderr(unmarked, sizeof unmarked - 1) == sizeof unmarked - 1,
+          "compile-pragma-filter-preserves-other-stderr", "");
+}
+
 static int compare_run(const char *tag, const char *src, const char *exe, const char *extra_env, const char *arg1) {
     char *wv[12]; int wk = 0;
     wv[wk++] = "sh"; wv[wk++] = prod; wv[wk++] = "--models"; wv[wk++] = pkg_path; wv[wk++] = (char *)src;
@@ -118,6 +189,7 @@ static int compare_run(const char *tag, const char *src, const char *exe, const 
     np_result rw = {0}, rl = {0};
     int tw = run_cmd(wv, work, extra_env, 0, &rw);
     int tl = run_cmd(lv, work, extra_env, 0, &rl);
+    rw.errn = filter_compile_stderr(rw.err, rw.errn);
     int ok = !tw && !tl && rw.rc == rl.rc &&
              rw.outn == rl.outn && (!rw.outn || !memcmp(rw.out, rl.out, rw.outn)) &&
              rw.errn == rl.errn && (!rw.errn || !memcmp(rw.err, rl.err, rw.errn));
@@ -174,6 +246,7 @@ int main(int argc, char **argv) {
 
     prepare_hdr_pkg();
     build_closure();
+    check_warning_boundary();
 
     char ebuf[256];
     if (part == 0 || part == 1) {
@@ -215,6 +288,7 @@ int main(int argc, char **argv) {
         "#pragma unisa use sys.fs\n"
         "#pragma unisa use mem.heap\n"
         "int main(int argc, char **argv) {\n"
+        "    fprintf(stderr, \"" UNITLINK_STDERR_START "\\n\");\n"
         "    const char *v = sy_env_or(\"UNITLINK_ENV\", \"none\");\n"
         "    char *buf = (char *)mm_alloc(32);\n"
         "    if (!buf) return 9;\n"
@@ -250,6 +324,7 @@ int main(int argc, char **argv) {
         "#pragma unisa use text.text\n"
         "#pragma unisa use sys.sha\n"
         "int main(void) {\n"
+        "    fprintf(stderr, \"" UNITLINK_STDERR_START "\\n\");\n"
         "    char hex[65];\n"
         "    const char *msg = \"unitlink-sha-check\";\n"
         "    long pos = tx_find(msg, tx_len(msg, 64), \"sha\", 3);\n"
@@ -285,6 +360,7 @@ int main(int argc, char **argv) {
         "#pragma unisa use sys.sig\n"
         "#pragma unisa use umod\n"
         "int main(void) {\n"
+        "    fprintf(stderr, \"" UNITLINK_STDERR_START "\\n\");\n"
         "    umod_arm();\n"
         "    int e = errno;\n"
         "    raise(10);\n"

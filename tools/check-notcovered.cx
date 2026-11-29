@@ -6,9 +6,9 @@
  * (tests/notcovered-cases/NAME.cx) is compiled and run once with the installed product, all repros in one
  * devsvc flow (default --par 8, each node under the flow's own 60 s bound).  A repro agrees with
  *   REJECT  when the run exits nonzero (not 124/125: a timeout or a refused node is not a rejection) and the
- *           first stderr line the flow reports (NODE ... first=TEXT) names an error ("error" or "reject");
- *   ACCEPT  when the run exits 0 and wrote nothing to stderr (NODE ... err=0).
- * Only the NODE lines are read; the flow's run directory is reported, not opened.
+ *           first remaining nonblank stderr line names an error ("error" or "reject");
+ *   ACCEPT  when the run exits 0 with empty remaining stderr.
+ * Read the flow's per-node stderr and exclude only compiler legacy-pragma warnings.
  * A row passes when all its repros agree.  UNMEASURED rows are counted, never run and never PASS.
  * Prints PASS|FAIL notcovered.ROW-MESSAGE lines and ends with
  *   CHECK_NOTCOVERED<TAB>passed=P<TAB>failed=F<TAB>unmeasured=U<TAB>repros=R<TAB>run=DIR<TAB>elapsed_ms=T
@@ -46,6 +46,66 @@ static int has(const char *h, long hn, const char *s) {
     for (i = 0; i + sn <= hn; i++) if (mm_same(h + i, s, sn)) return 1;
     return 0;
 }
+static int old_pragma_warning(const char *line, long n) {
+    static const char short_prefix[] = "cx: warning: ";
+    static const char summary[] = " more old-spelling pragmas. Use #pragma cx instead.";
+    static const char warning[] = ": warning: #pragma unisa is deprecated. Use #pragma cx instead.";
+    long tail = n - (sizeof summary - 1);
+    if (tail > (long)sizeof short_prefix - 1 &&
+        !memcmp(line, short_prefix, sizeof short_prefix - 1) &&
+        !memcmp(line + tail, summary, sizeof summary - 1)) {
+        long i = sizeof short_prefix - 1;
+        if (line[i] < '1' || line[i] > '9') return 0;
+        while (i < tail && line[i] >= '0' && line[i] <= '9') i++;
+        return i == tail;
+    }
+    tail = n - (sizeof warning - 1);
+    if (tail <= 5 || memcmp(line, "cx: ", 4) ||
+        memcmp(line + tail, warning, sizeof warning - 1)) return 0;
+    long i = tail;
+    while (i > 4 && line[i - 1] >= '0' && line[i - 1] <= '9') i--;
+    return i < tail && i > 5 && line[i - 1] == ':';
+}
+static void stderr_contract(const char *s, long n, int *empty, int *first_error) {
+    int first = 1;
+    *empty = 1;
+    *first_error = 0;
+    for (long at = 0; at < n;) {
+        long end = at;
+        while (end < n && s[end] != '\n' && s[end] != '\r') end++;
+        if (!old_pragma_warning(s + at, end - at)) {
+            *empty = 0;
+            long a = at;
+            while (a < end && (s[a] == ' ' || s[a] == '\t')) a++;
+            if (first && a < end) {
+                *first_error = has(s + a, end - a, "error") || has(s + a, end - a, "reject");
+                first = 0;
+            }
+        }
+        at = end + 1;
+        if (end < n && s[end] == '\r' && at < n && s[at] == '\n') at++;
+    }
+}
+static int stderr_fixture(void) {
+    const char legacy[] =
+        "cx: case.cx:1: warning: #pragma unisa is deprecated. Use #pragma cx instead.\n"
+        "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead.\n";
+    const char refused[] =
+        "cx: case.cx:1: warning: #pragma unisa is deprecated. Use #pragma cx instead.\n"
+        "case.cx:3:1: error: malformed unit frame\n";
+    const char unrelated[] =
+        "cx: warning: 43 more old-spelling pragmas. Use #pragma cx instead. EXTRA\n"
+        "case.cx:3:1: error: malformed unit frame\n";
+    int empty, first_error;
+    stderr_contract(legacy, sizeof legacy - 1, &empty, &first_error);
+    int ok = empty && !first_error;
+    stderr_contract(refused, sizeof refused - 1, &empty, &first_error);
+    ok = ok && !empty && first_error;
+    stderr_contract(unrelated, sizeof unrelated - 1, &empty, &first_error);
+    ok = ok && !empty && !first_error;
+    printf("%s\tnotcovered.legacy-warning-filter-keeps-diagnostic-contract\n", ok ? "PASS" : "FAIL");
+    return !ok;
+}
 /* does repro i agree with want (1 REJECT, 0 ACCEPT)? */
 static int agrees(int i, int want) {
     if (!pdone[i] || prc[i] < 0) return 0;
@@ -56,6 +116,7 @@ int main(int argc, char **argv) {
     size_t m = 0; char *t, *flow, *out; long tn, at, fn_ = 0, fcap = 1 << 16, on = 0, ocap = 1 << 16;
     const char *par = "8"; long t0 = sy_now_ms(); int pass = 0, fail = 0, unm = 0, i, fd, pid, ex = 0, code = 0, sig = 0;
     char fpath[600];
+    if (argc == 2 && tx_eqz(argv[1], "--self-test")) return stderr_fixture();
     for (i = 1; i < argc; i++) { if (tx_eqz(argv[i], "--par") && i + 1 < argc) par = argv[++i]; else { fprintf(stderr, "usage: tools/check-notcovered.cx [--par N]\n"); return 2; } }
     t = cx_read("tests/notcovered.tsv", &m);
     if (!t) { fprintf(stderr, "check-notcovered: cannot read tests/notcovered.tsv\n"); return 2; }
@@ -94,10 +155,7 @@ int main(int argc, char **argv) {
         if (e - at > 5 && mm_same(out + at, "NODE\t", 5) && field(out + at, e - at, 1, &f, &fl)) {
             int ix = repro_ix(f, fl, 0); const char *r; long rl;
             if (ix >= 0 && field(out + at, e - at, 3, &r, &rl) && rl > 3 && mm_same(r, "rc=", 3)) {
-                long fi = tx_find(out + at, e - at, " first=", 7);
                 pdone[ix] = 1; prc[ix] = (int)tx_atol(r + 3);
-                perr0[ix] = tx_find(out + at, e - at, " err=0", 6) >= 0 || tx_find(out + at, e - at, "\terr=0", 6) >= 0;
-                pfirst_err[ix] = fi >= 0 && (has(out + at + fi, e - at - fi, "error") || has(out + at + fi, e - at - fi, "reject"));
             }
         } else if (e - at > 12 && mm_same(out + at, "DEVSVC_FLOW\t", 12)) {
             long k = tx_find(out + at, e - at, "run=", 4);
@@ -106,6 +164,17 @@ int main(int argc, char **argv) {
         at = e + 1;
     }
     if (!rundir[0]) { fwrite(out, 1, (size_t)on, stderr); fprintf(stderr, "check-notcovered: no DEVSVC_FLOW run= line (flow rc=%d)\n", code); return 2; }
+    for (i = 0; i < np; i++) {
+        char path[1500]; unsigned char *diagnostic = 0; int64_t bytes = 0;
+        if (!pdone[i]) continue;
+        if (cx_fmt(path, sizeof path, "%s/%s/%s.err", rundir, "out", pn[i]) ||
+            sy_read_file(path, &diagnostic, &bytes, 16L << 20)) {
+            fprintf(stderr, "check-notcovered: cannot read stderr for %s\n", pn[i]);
+            return 2;
+        }
+        stderr_contract((const char *)diagnostic, bytes, &perr0[i], &pfirst_err[i]);
+        mm_free(diagnostic);
+    }
     for (at = 0; at < tn;) {   /* pass 2: judge each row */
         long e = at; const char *ms, *rp, *mg; long msn, rpn, mgn;
         while (e < tn && t[e] != '\n') e++;

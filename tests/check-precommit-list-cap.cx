@@ -70,6 +70,15 @@ static int stage_file(const char *tmp, const char *rel, char *out, long cap) {
     return run_cmd(ga, 0, out, cap);
 }
 
+static int write_registry(const char *path, int budget) {
+    char table[512];
+    if (cx_fmt(table, sizeof table,
+               "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+               "probe\tIMPLEMENTED\tinterfaces\ttests/run.cx\tSOURCE\tlnx/x86_64\t%d\t-\ttests/run.cx\t-\tprobe\trc0:PLAN\tproduct\tdaily\n",
+               budget)) return -1;
+    return cx_write(path, table, tx_len(table, sizeof table));
+}
+
 int main(int argc, char **argv) {
     char root[4096], tmp[4400], p_prod[4400], p_pc[4400], p[4400], q[4400];
     const char *precommit_bin = 0;
@@ -107,19 +116,23 @@ int main(int argc, char **argv) {
         }
         if (cx_fmt(p, sizeof p, "%s/tools", tmp) || sy_mkdir(p, 0755)) prep_ok = 0;
         {
-            const char *tlinks[] = {"precommit.cx", "cxlib", "cx-lint.cx", 0};
+            const char *tlinks[] = {"precommit.cx", "cxlib", "cx-lint.cx", "affected.cx", 0};
             for (int i = 0; tlinks[i]; i++) {
                 if (cx_fmt(p, sizeof p, "%s/tools/%s", root, tlinks[i]) || cx_fmt(q, sizeof q, "%s/tools/%s", tmp, tlinks[i]) || sy_symlink(p, q)) prep_ok = 0;
             }
         }
         if (cx_fmt(p, sizeof p, "%s/tests", tmp) || sy_mkdir(p, 0755)) prep_ok = 0;
+        if (cx_fmt(p, sizeof p, "%s/tests/run-batch.cx", root) ||
+            cx_fmt(q, sizeof q, "%s/tests/run-batch.cx", tmp) || sy_symlink(p, q)) prep_ok = 0;
         if (want_large) {
             if (write_large_run_cx(tmp) != 0) prep_ok = 0;
         } else {
             if (write_small_run_cx(tmp, (mask & PART_PLAN_PASS) != 0) != 0) prep_ok = 0;
         }
-        if (cx_fmt(p, sizeof p, "%s/tests/batches.tsv", tmp) || cx_write(p, "id\n", 3)) prep_ok = 0;
-        if (cx_fmt(p, sizeof p, "%s/tests/coverage.tsv", tmp) || cx_write(p, "id\n", 3)) prep_ok = 0;
+        const char coverage[] = "id\tlayer\timplementation\texpected_or_gap\tsource\n"
+                                "probe\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttests/run.cx\n";
+        if (cx_fmt(p, sizeof p, "%s/tests/batches.tsv", tmp) || write_registry(p, 10)) prep_ok = 0;
+        if (cx_fmt(p, sizeof p, "%s/tests/coverage.tsv", tmp) || cx_write(p, coverage, sizeof coverage - 1)) prep_ok = 0;
         ck(prep_ok, "fixture-setup");
         if (prep_ok) {
             char *gi[] = {"git", "init", "-q", tmp, 0};
@@ -137,7 +150,7 @@ int main(int argc, char **argv) {
                          run_cmd(gc2, 0, out, sizeof out) == 0 && run_cmd(ga0, 0, out, sizeof out) == 0 &&
                          run_cmd(gcm, 0, out, sizeof out) == 0;
             if (git_ok && (cx_fmt(p, sizeof p, "%s/tests/batches.tsv", tmp) ||
-                           cx_write(p, "id\n# probe\n", 11) ||
+                           write_registry(p, 11) ||
                            stage_file(tmp, "tests/batches.tsv", out, sizeof out) != 0)) {
                 git_ok = 0;
             }
@@ -162,8 +175,10 @@ int main(int argc, char **argv) {
                         ck(0, "normal-plan-metadata-valid-passes");
                     } else {
                         rc = run_cmd(pc, tmp, out, sizeof out);
-                        ck(rc == 0 && has(out, tx_len(out, sizeof out), "PRECOMMIT\t") &&
-                           has(out, tx_len(out, sizeof out), "blocked=0"), "normal-plan-metadata-valid-passes");
+                        long n = tx_len(out, sizeof out);
+                        int ok = rc == 0 && has(out, n, "PRECOMMIT\t") && has(out, n, "blocked=0");
+                        ck(ok, "normal-plan-metadata-valid-passes");
+                        if (!ok) sy_eprintf("precommit positive fixture rc=%d\n%s", rc, out);
                     }
                 }
                 if (mask & PART_PLAN_DENY) {
