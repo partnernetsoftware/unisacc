@@ -21,6 +21,7 @@
  *       TASK_NOT_DONE with the failing output tails, rc 1, and the order stays open (done may be retried any time)
  *   task list        every work order with state open|overdue|done
  *   task list --active  unfinished orders with owner, root and both write domains
+ *   task conflicts      overlapping declared scopes of unfinished orders, advisory only
  *   task amend ID --write P,P... [--write-ext ABSDIR]...   append write entries or external directories to an open order (add only, same
  *       validation as open; new paths snapshotted at their current content; event task.amend with owner and added items; done order: rc 2;
  *       adding what is already there is a no-op, rc 0, no event)
@@ -206,6 +207,57 @@ static void paths(const char *tag, sb *b) {
     for (const char *p = s; p && *p;) { const char *e = strchr(p, '\n'); if (!e) break; printf("%s\t%.*s\n", tag, (int)(e - p), p); p = e + 1; }
 }
 #define ACC_RULE "--accept CMD must be an executable shell command (run as sh -c CMD in --cwd or the repo root, 55 s; rc 0 = pass), not a prose description\n"
+#define CONFLICT_SCOPES 4096
+#define CONFLICT_ROWS 512
+typedef struct {
+    char id[64], owner[64], path[2048];
+    int directory, overdue;
+} ConflictScope;
+
+static int conflict_add(ConflictScope *scopes, int *count, const DwTask *task,
+                        const char *paths, int external, long now) {
+    if (!paths[0] || !strcmp(paths, "-")) return 0;
+    while (*paths) {
+        const char *end = strchr(paths, ',');
+        long length = end ? end - paths : (long)strlen(paths);
+        if (length <= 0 || *count == CONFLICT_SCOPES) return -1;
+        ConflictScope *s = scopes + (*count)++;
+        const char *separator = external || !strcmp(task->root, "/") ? "" : "/";
+        if (cx_fmt(s->path, sizeof s->path, "%s%s%.*s", external ? "" : task->root, separator, (int)length, paths) ||
+            cx_fmt(s->id, sizeof s->id, "%s", task->id) ||
+            cx_fmt(s->owner, sizeof s->owner, "%s", task->owner[0] ? task->owner : "-")) return -1;
+        s->directory = external;
+        s->overdue = now > task->deadline;
+        if (!end) break;
+        paths = end + 1;
+    }
+    return 0;
+}
+
+static int conflict_prefix(const ConflictScope *a, const ConflictScope *b) {
+    size_t n = strlen(a->path);
+    return !strncmp(a->path, b->path, n) &&
+        (!a->directory || !b->path[n] || b->path[n] == '/');
+}
+
+static int conflict_print(const ConflictScope *scopes, int count, int tasks, const char *id) {
+    long overlaps = 0;
+    printf("task\towner\tstate\tpath\tpeer_task\tpeer_owner\tpeer_state\tpeer_path\n");
+    for (int i = 0; i < count; i++) for (int j = i + 1; j < count; j++) {
+        const ConflictScope *a = scopes + i, *b = scopes + j;
+        if (!strcmp(a->id, b->id) || (id && strcmp(id, a->id) && strcmp(id, b->id)) ||
+            (!conflict_prefix(a, b) && !conflict_prefix(b, a))) continue;
+        if (overlaps < CONFLICT_ROWS)
+            printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+                a->id, a->owner, a->overdue ? "overdue" : "open", a->path,
+                b->id, b->owner, b->overdue ? "overdue" : "open", b->path);
+        overlaps++;
+    }
+    printf("DEVTASK_CONFLICTS\ttasks=%d\tscopes=%d\toverlaps=%ld\tadvisory=1\tshown=%ld\n",
+           tasks, count, overlaps, overlaps < CONFLICT_ROWS ? overlaps : (long)CONFLICT_ROWS);
+    return ferror(stdout) ? 2 : 0;
+}
+
 static int task_help(const char *sub, int rc) {   /* full per-subcommand syntax; rc 0 when asked by --help, rc 2 when shown for bad input */
     FILE *o = rc ? stderr : stdout;
     if (!strcmp(sub, "open")) fprintf(o,
@@ -232,8 +284,12 @@ static int task_help(const char *sub, int rc) {   /* full per-subcommand syntax;
         "usage: devtask task list [--active] [--dir D]\n"
         "  every work order with state open|overdue|done\n"
         "  --active: unfinished orders with owner, root, write and write_ext\n");
+    else if (!strcmp(sub, "conflicts")) fprintf(o,
+        "usage: devtask task conflicts [--id ID] [--dir D]\n"
+        "  read-only overlaps of declared write scopes for unfinished orders, including overdue orders\n"
+        "  --id limits matches to an unfinished order; shows up to 512 rows and reports the total\n");
     else fprintf(o,
-        "usage: devtask task open|amend|status|done|list ...   (devtask task SUB --help: full syntax of SUB)\n"
+        "usage: devtask task open|amend|status|done|list|conflicts ...   (devtask task SUB --help: full syntax of SUB)\n"
         "  task open --id ID --title T --accept CMD... --deadline-min N (--write P... | --write-ext ABSDIR...) [--root R] [--cwd DIR]\n"
         "  task amend ID --write P,P... [--write-ext ABSDIR]... | task status ID | task done ID [--bg] | task list [--active]   (all: [--dir D])\n"
         "  " ACC_RULE);
@@ -241,15 +297,16 @@ static int task_help(const char *sub, int rc) {   /* full per-subcommand syntax;
 }
 static int task_main(int argc, char **argv, long now) {
     const char *sub = argc > 2 ? argv[2] : "", *id = 0, *title = 0, *dmin = 0, *rootopt = 0, *cwdopt = 0, *acc[DW_ACC + 1]; char extraw[1024] = "", dir[1024], root[1024], why[2048] = ""; int nacc = 0, rc, i = 3;
-    int isamend = !strcmp(sub, "amend"), isopen = !strcmp(sub, "open"), islist = !strcmp(sub, "list"), direct = getenv("DEVTASK_ACCEPT_DIRECT") && *getenv("DEVTASK_ACCEPT_DIRECT");
+    int conflicts = !strcmp(sub, "conflicts");
+    int isamend = !strcmp(sub, "amend"), isopen = !strcmp(sub, "open"), islist = conflicts || !strcmp(sub, "list"), direct = getenv("DEVTASK_ACCEPT_DIRECT") && *getenv("DEVTASK_ACCEPT_DIRECT");
     DwTask t; sb *in, *out, *fo = 0; int nin = 0, nout = 0, nfo = 0;
     for (int h = 2; h < argc; h++) if (!strcmp(argv[h], "--help") || !strcmp(argv[h], "-h")) return task_help(h > 2 ? sub : "", 0);
     if (!isopen && !islist && !isamend && strcmp(sub, "status") && strcmp(sub, "done")) {
-        if (sub[0]) fprintf(stderr, "devtask: unknown task subcommand '%s' (expected open|amend|status|done|list)\n", sub);
-        else fprintf(stderr, "devtask: task needs a subcommand: open|amend|status|done|list\n");
+        if (sub[0]) fprintf(stderr, "devtask: unknown task subcommand '%s' (expected open|amend|status|done|list|conflicts)\n", sub);
+        else fprintf(stderr, "devtask: task needs a subcommand: open|amend|status|done|list|conflicts\n");
         return task_help("", 2);
     }
-    int active = 0, bg = 0, wmode = !strcmp(sub, "done") && argc > 4 && !strcmp(argv[3], "--wait");
+    int active = conflicts, bg = 0, wmode = !strcmp(sub, "done") && argc > 4 && !strcmp(argv[3], "--wait");
     if (wmode) { id = argv[4]; i = 5; }
     else if (!isopen && !islist) {
         if (argc < 4 || !strncmp(argv[3], "--", 2)) {
@@ -267,7 +324,7 @@ static int task_main(int argc, char **argv, long now) {
             continue;
         }
         else if (!strcmp(sub, "done") && !strcmp(a, "--bg")) { bg = 1; continue; }
-        else if (isopen && !strcmp(a, "--id")) dst = &id;
+        else if ((isopen || conflicts) && !strcmp(a, "--id")) dst = &id;
         else if (isopen && !strcmp(a, "--title")) dst = &title;
         else if (isopen && !strcmp(a, "--deadline-min")) dst = &dmin;
         else if (isopen && !strcmp(a, "--root")) dst = &rootopt;
@@ -332,9 +389,10 @@ static int task_main(int argc, char **argv, long now) {
         if (snprintf(p, sizeof p, "%s/work/index.tsv", dir) >= (int)sizeof p) return bad("--dir too long", 0);
         rc = sy_read_file(p, &b, &n, 1L << 22);
         if (rc && rc != -ENOENT) { fprintf(stderr, "devtask: read work index rc=%d\n", rc); return 2; }
-        printf("id\tstate\tused_s\tleft_s\twrite\ttitle");
-        if (active) printf("\towner\troot\twrite_ext");
-        printf("\n");
+        ConflictScope *scopes = conflicts ? mm_alloc(sizeof *scopes * CONFLICT_SCOPES) : 0;
+        if (conflicts && !scopes) { free(b); return bad("conflict view allocation failed", 0); }
+        int scope_count = 0, found = !id;
+        if (!conflicts) printf("id\tstate\tused_s\tleft_s\twrite\ttitle%s\n", active ? "\towner\troot\twrite_ext" : "");
         for (long s = 0, e; !rc && s < n; s = e + 1) {
             int dup = 0;
             for (e = s; e < n && b[e] != '\n'; e++) {}
@@ -342,14 +400,29 @@ static int task_main(int argc, char **argv, long now) {
             b[e] = 0;
             for (long q = e + 1, qe; q < n && !dup; q = qe + 1) { for (qe = q; qe < n && b[qe] != '\n'; qe++) {} dup = qe - q == e - s && !memcmp(b + q, b + s, e - s); }
             if (dup) continue;   /* a reopened id is listed once, at its last row */
-            if (dw_load(dir, (char *)b + s, &t, why, sizeof why)) { free(b); fprintf(stderr, "devtask: %s\n", why); return 2; }
+            if (dw_load(dir, (char *)b + s, &t, why, sizeof why)) { free(scopes); free(b); fprintf(stderr, "devtask: %s\n", why); return 2; }
             if (active && t.done) { dw_free(&t); continue; }
+            if (conflicts) {
+                if (id && !strcmp(id, t.id)) found = 1;
+                int err = conflict_add(scopes, &scope_count, &t, t.write, 0, now) ||
+                    conflict_add(scopes, &scope_count, &t, t.ext, 1, now);
+                dw_free(&t);
+                if (err) { free(scopes); free(b); return bad("conflict view scope limit", 0); }
+                count++;
+                continue;
+            }
             printf("%s\t%s\t%ld\t%ld\t%s\t%s", t.id, t.done ? "done" : now > t.deadline ? "overdue" : "open", (t.done ? t.done : now) - t.opened, t.done ? 0 : t.deadline - now, t.write, t.title);
             if (active) printf("\t%s\t%s\t%s", t.owner[0] ? t.owner : "-", t.root, t.ext[0] ? t.ext : "-");
             printf("\n");
             count++; dw_free(&t);
         }
-        free(b); printf("DEVTASK_WORK\tcount=%d\n", count);
+        free(b);
+        if (conflicts) {
+            int result = found ? conflict_print(scopes, scope_count, count, id) : bad("unfinished work order not found", id);
+            free(scopes);
+            return result;
+        }
+        printf("DEVTASK_WORK\tcount=%d\n", count);
         return 0;
     }
     if (wmode || bg) {   /* --wait: devsvc wait on the recorded JOB; --bg: rerun this done under devsvc x --bg and record its JOB */
