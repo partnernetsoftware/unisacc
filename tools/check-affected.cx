@@ -29,6 +29,8 @@
 #pragma unisa use sys.env
 #pragma unisa use mem.bytes
 #pragma unisa use cxlib.toolprep
+#pragma unisa use cxlib.testplan
+#pragma unisa use cxlib.outfmt
 
 #define OUTCAP (1L << 20)
 static int failed;
@@ -325,6 +327,73 @@ static long material_projection(int family, const char *full, char *out, long ca
     out[n] = 0; return n;
 }
 
+static void check_prepared_predicate(void) {
+    ck(!tp_affected_batch("IMPLEMENTED","PREPARED","unreviewed","unreviewed") &&
+       !tp_affected_batch("IMPLEMENTED","PREPARED","nets","source-origin") &&
+       !tp_affected_batch("PLANNED","PREPARED","nets","nets"),"refuse-unreviewed-prepared-entry");
+    ck(tp_affected_batch("IMPLEMENTED","PREPARED","assembler","assembler:path") &&
+       tp_affected_batch("IMPLEMENTED","PREPARED","nets","nets:path") &&
+       !tp_affected_batch("IMPLEMENTED","PREPARED","nets","nets:sha256") &&
+       !tp_affected_batch("IMPLEMENTED","PREPARED","nets","nets,other"),"prepared-single-path-material");
+}
+
+/* These gates must delegate to the same registry-row predicate.  This check also
+   covers an inline copy that happens to accept today's registry rows. */
+static void check_admission_consumers(void) {
+    const char *calls[][3] = {
+        {"tools/affected.cx", "    if (!tp_affected_batch(v->implementation,v->mode,v->id,v->materials)) return;\n",
+         "admission-consumer-affected"},
+        {"tools/batch-packages-gen.cx", "        if (!tp_affected_batch(f[1], f[4], f[0], f[7])) continue;\n",
+         "admission-consumer-batch-packages"},
+        {"tools/daily-ready.cx", "    return tp_affected_batch(r->f[1], r->f[4], r->f[0], r->f[7]);\n",
+         "admission-consumer-daily-ready"},
+        {"tools/s9-nightly.cx", "    return tp_affected_batch(b->impl, b->mode, b->id, b->materials);\n",
+         "admission-consumer-s9-nightly"}
+    };
+    for (int i = 0; i < 4; i++) {
+        unsigned char *src = 0;
+        int64_t n = 0;
+        int rc = sy_read_file(calls[i][0], &src, &n, OUTCAP);
+        ck(!rc && src && has((char *)src, calls[i][1]), calls[i][2]);
+        free(src);
+    }
+}
+
+static int has_material_row(const char *out, const char *id, const char *name, const char *source) {
+    OfMaterial fields = {0};
+    char row[1024];
+    if (cx_fmt(fields.batch, sizeof fields.batch, "%s", id) ||
+        cx_fmt(fields.name, sizeof fields.name, "%s", name) ||
+        cx_fmt(fields.source, sizeof fields.source, "%s", source)) return 0;
+    return of_fmt_material(row, sizeof row, &fields, 0, 0) > 0 && has(out, row);
+}
+
+static int has_deferred_row(const char *out, const char *id, const char *reason) {
+    OfDeferred fields = {0};
+    char row[512];
+    if (cx_fmt(fields.id, sizeof fields.id, "%s", id) ||
+        cx_fmt(fields.reason, sizeof fields.reason, "%s", reason)) return 0;
+    return of_fmt_deferred(row, sizeof row, &fields, 0, 0) > 0 && has(out, row);
+}
+
+static void check_prepared_admission(char *out) {
+    check_admission_consumers();
+    char *nets[] = {"--materials-dump", "--ids", "nets", 0};
+    int rc = tool(nets, out, OUTCAP);
+    ck(tp_affected_batch("IMPLEMENTED","PREPARED","nets","nets") && rc == 0 &&
+       has_material_row(out,"nets","nets","tools/net-material.cx"),"admit-prepared-nets-with-producer");
+    check_prepared_predicate();
+    char *assembler[] = {"--materials-dump", "--ids", "assembler", 0};
+    rc=tool(assembler,out,OUTCAP);
+    ck(tp_affected_batch("IMPLEMENTED","PREPARED","assembler","assembler") && rc == 0 &&
+       has_material_row(out,"assembler","assembler","tools/asm-material.cx"),"retain-prepared-assembler");
+    char *source[] = {"--ids", "origin-package", "--prepare-materials", "--run", "-j", "1", 0};
+    rc=tool(source,out,OUTCAP);
+    ck(tp_affected_batch("IMPLEMENTED","SOURCE","origin-package","source-origin") && rc==3 &&
+       has_deferred_row(out,"origin-package","prepare-failed=no-producer=source-origin"),
+       "retain-source-and-named-no-producer");
+}
+
 int main(int argc, char **argv) {
     static char o[OUTCAP], p[OUTCAP], q[OUTCAP], q2[OUTCAP];
     int rc, rc2;
@@ -341,8 +410,14 @@ int main(int argc, char **argv) {
     }
     if (sy_realpath(".", root_abs, sizeof root_abs) < 0) { printf("FAIL\taffected.root\nCHECK_AFFECTED\tfailed=1\n"); return 2; }
     if (cx_fmt(prod_abs, sizeof prod_abs, "%s/unisacc.com", root_abs) || cx_fmt(tool_abs, sizeof tool_abs, "%s/tools/affected.cx", root_abs)) return 2;
+    if (tx_eqz(part_wanted,"prepared-admission")) {
+        check_prepared_admission(o);
+        printf("CHECK_AFFECTED\tfailed=%d\n",failed);
+        return failed ? 1 : 0;
+    }
     if (!want("tiers") && !want("list") && !want("list2") && !want("run") && !want("iface") && !want("iface2") && !want("sym") && !want("materials") && !want("hosttcc") && !want("assembler") && !want("roots")) { printf("FAIL\taffected.part-name\nCHECK_AFFECTED\tfailed=1\n"); return 2; }
     if(want("assembler")) {
+        check_admission_consumers();
         char native_dir[]="/tmp/check-assembler-native-XXXXXX",native[4500],reason[512];
         if(!getenv("AFFECTED_NATIVE")){
             if(!mkdtemp(native_dir)||cx_fmt(native,sizeof native,"%s/affected",native_dir)||tq_native(root_abs,tool_abs,native,reason,sizeof reason)||setenv("AFFECTED_NATIVE",native,1))return 2;
@@ -547,6 +622,9 @@ int main(int argc, char **argv) {
            registry read instead of five cold compiles. */
         char *a[] = {"--materials-dump", 0};
         rc = tool(a, o, OUTCAP);
+        check_prepared_predicate();
+        ck(rc == 0 && has_material_row(o,"nets","nets","tools/net-material.cx") &&
+           has_material_row(o,"assembler","assembler","tools/asm-material.cx"),"prepared-materials-retain-concrete-producers");
         ck(rc == 0 && has(o, "MATERIAL\trelease-exec\tfake-gh-tool\ttests/cases/fake-gh.cx\n")
            && has(o, "MATERIAL\trelease-exec\tfake-s9-tool\ttests/cases/fake-s9.cx\n")
            && has(o, "MATERIAL\trelease-exec\trelease-oneshot-tool\ttools/release-oneshot.cx\n"), "material-falls-back-to-tests-cases");
