@@ -138,6 +138,47 @@ int cxm_start(int u, int line) {         /* "cx: PATH:LINE: " (no location when 
     return 0;
 }
 int cxm_fail(void) { cxm_m("\n"); cxm_say(2, cxm_msg, cxm_nmsg); return 1; }
+/* Bound warning bytes as well as lines so a later error fits in a 4 KiB receipt. */
+#define CXM_WARN_MAX 4
+#define CXM_WARN_PATH 384
+static int cxm_warn_last[CXM_MAXU];
+static int cxm_warn_shown, cxm_warn_hidden;
+
+static void cxm_warn_reset(void) {
+    for (int u = 0; u < CXM_MAXU; u++) cxm_warn_last[u] = 0;
+    cxm_warn_shown = 0;
+    cxm_warn_hidden = 0;
+}
+
+static void cxm_warn_old(int u, int line) {
+    /* Explicit inputs can name the same normalized file more than once. */
+    for (int v = 0; v < u; v++) {
+        if (cxm_eq(cxm_path[v], cxm_path[u])) { u = v; break; }
+    }
+    int last = cxm_warn_last[u];
+    if (line <= last) return; /* Later scans revisit the same file from line 1. */
+    cxm_warn_last[u] = line;
+    if (last || cxm_warn_shown >= CXM_WARN_MAX) {
+        cxm_warn_hidden++;
+        return;
+    }
+    cxm_warn_shown++;
+    int length = cxm_len(cxm_arg[u]);
+    cxm_start(-1, 0);
+    cxm_mn(cxm_arg[u], length > CXM_WARN_PATH ? CXM_WARN_PATH : length);
+    if (length > CXM_WARN_PATH) cxm_m("...");
+    cxm_m(":"); cxm_md(line); cxm_m(": ");
+    cxm_m("warning: #pragma unisa is deprecated. Use #pragma cx instead.\n");
+    cxm_say(2, cxm_msg, cxm_nmsg);
+}
+
+static void cxm_warn_summary(void) {
+    if (!cxm_warn_hidden) return;
+    cxm_start(-1, 0);
+    cxm_m("warning: "); cxm_md(cxm_warn_hidden);
+    cxm_m(" more old-spelling pragmas. Use #pragma cx instead.\n");
+    cxm_say(2, cxm_msg, cxm_nmsg);
+}
 /* the out buffer: generated text */
 int cxm_o(char *s) { while (*s && cxm_nout < CXM_IFMAX) { cxm_out[cxm_nout] = *s; cxm_nout = cxm_nout + 1; s = s + 1; } return 0; }
 int cxm_on2(char *s, int n) { int k; k = 0; while (k < n && cxm_nout < CXM_IFMAX) { cxm_out[cxm_nout] = s[k]; cxm_nout = cxm_nout + 1; k = k + 1; } return 0; }
@@ -1265,9 +1306,7 @@ int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *en
         int vendor = (legacy || cxm_eqn(s + wb, we - wb, "cx")) && (we >= e || (s[we] & 255) <= 32);
         /* Plan mode scans each unit before its export pass. Interface mode only scans exports. */
         if (legacy && vendor && (mode == 0 || !cxm_on)) {
-            cxm_start(u, line);
-            cxm_m("warning: #pragma unisa is deprecated. Use #pragma cx instead.\n");
-            cxm_say(2, cxm_msg, cxm_nmsg);
+            cxm_warn_old(u, line);
         }
         if (vendor && mode != 0) {
             b = cxm_word(s, we, e, &a);
@@ -2138,7 +2177,7 @@ int cxm_checkcalls(void) {
 }
 /* the program's units: paths[0..n) as given (the command line), then every module their `use` closure reaches.
    0 with cxm_n units (cxm_arg[u] is the path to compile, the given string for a command-line unit), 1 refused. */
-int cxm_plan(char **paths, int n) {
+static int cxm_plan_inner(char **paths, int n) {
     int u; int k; int t; int v; int r; int direct;
     cxm_n = 0; cxm_on = 1; cxm_nsym = 0; cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0;
     cxm_rootn = n;
@@ -2245,6 +2284,12 @@ int cxm_plan(char **paths, int n) {
     }
     return 0;
 }
+int cxm_plan(char **paths, int n) {
+    cxm_warn_reset();
+    int rc = cxm_plan_inner(paths, n);
+    cxm_warn_summary();
+    return rc;
+}
 /* the k-th interface file unit u is compiled with (after cx.h and the -include list) */
 char *cxm_incpath(int u, int k) { int x; x = cxm_inc[u][k]; if (x < 0) return cxm_renpool[0 - x - 1]; return (x & 1) ? cxm_full[x / 2] : cxm_typ[x / 2]; }
 int cxm_nincof(char *path) { int u; u = cxm_find(path); return u >= 0 ? cxm_ninc[u] : 0; }
@@ -2266,7 +2311,7 @@ int cxm_planprint(char **opt, int nopt) {
     return 0;
 }
 /* -cx-interface M.cx: the CXIF of one module, printed */
-int cxm_interface(char *path) {
+static int cxm_interface_inner(char *path) {
     int r;
     cxm_on = 0; cxm_n = 1; cxm_nsym = 0; cxm_nift = 0;
     cxm_arg[0] = path;
@@ -2279,6 +2324,12 @@ int cxm_interface(char *path) {
     if (cxm_scan(0, 1) || cxm_project(0, 1) || cxm_text(0, 1, 0, 0)) return 1;
     cxm_say(1, cxm_out, cxm_nout);
     return 0;
+}
+int cxm_interface(char *path) {
+    cxm_warn_reset();
+    int rc = cxm_interface_inner(path);
+    cxm_warn_summary();
+    return rc;
 }
 int cxm_count(void) { return cxm_funit ? cxm_rootn : cxm_n; }
 void cxm_set_funit(int v) { cxm_funit = v ? 1 : 0; }

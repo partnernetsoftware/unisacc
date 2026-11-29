@@ -50,20 +50,76 @@ static int assertion(const char *frontend, const char *name, int rc,
     return !ok;
 }
 
+static int both(char *root, char **files, int count, const char *name, int interface_only,
+                const char *expected) {
+    cx0_result result = cx0_plan(interface_only, files, count, 0, 0, root);
+    int failed = assertion("cx0", name, result.status, result.diagnostic,
+                           result.diagnostic_bytes, expected);
+    cx0_release(&result);
+    diagnostic_n = 0;
+    int rc = interface_only ? cxm_interface(files[0]) : cxm_plan(files, count);
+    return failed + assertion("product", name, rc, diagnostic, diagnostic_n, expected);
+}
+
 static int one(char *root, const char *name, const char *file, const char *source,
                int interface_only, int warn) {
     char path[512], expected[640] = "";
     if (cx_fmt(path, sizeof path, "%s/%s", root, file) ||
         sy_write_file(path, source, (long)strlen(source), 0600) ||
         (warn && cx_fmt(expected, sizeof expected, "cx: %s:1: %s\n", path, warning))) return -1;
+    if (warn > 1) {
+        size_t n = strlen(expected);
+        if (cx_fmt(expected + n, sizeof expected - n,
+                   "cx: warning: %d more old-spelling pragmas. Use #pragma cx instead.\n", warn - 1))
+            return -1;
+    }
     char *files[] = {path};
-    cx0_result result = cx0_plan(interface_only, files, 1, 0, 0, root);
-    int failed = assertion("cx0", name, result.status, result.diagnostic,
-                           result.diagnostic_bytes, expected);
-    cx0_release(&result);
-    diagnostic_n = 0;
-    int rc = interface_only ? cxm_interface(path) : cxm_plan(files, 1);
-    return failed + assertion("product", name, rc, diagnostic, diagnostic_n, expected);
+    return both(root, files, 1, name, interface_only, expected);
+}
+
+static int many(char *root) {
+    char source[256], path[512], entry[512], expected[2600];
+    const char *main_source =
+        "#pragma unisa use w1\n"
+        "#pragma unisa use w2\n"
+        "#pragma unisa use w3\n"
+        "#pragma unisa use w4\n"
+        "#pragma unisa use w5\n"
+        "int main(void){return fw1();}\n";
+    if (cx_fmt(entry, sizeof entry, "%s/capped.cx", root) ||
+        sy_write_file(entry, main_source, (long)strlen(main_source), 0600) ||
+        cx_fmt(expected, sizeof expected, "cx: %s:1: %s\n", entry, warning))
+        return -1;
+    for (int i = 1; i <= 5; i++) {
+        if (cx_fmt(path, sizeof path, "%s/w%d.cx", root, i) ||
+            cx_fmt(source, sizeof source, "#pragma unisa module w%d\n"
+                   "#pragma unisa use warn_dep\nint fw%d(void){return warn_value();}\n", i, i) ||
+            sy_write_file(path, source, (long)strlen(source), 0600))
+            return -1;
+        if (i <= 3) {
+            size_t n = strlen(expected);
+            if (cx_fmt(expected + n, sizeof expected - n, "cx: %s:1: %s\n", path, warning))
+                return -1;
+        }
+    }
+    size_t n = strlen(expected);
+    if (cx_fmt(expected + n, sizeof expected - n,
+               "cx: warning: 11 more old-spelling pragmas. Use #pragma cx instead.\n"))
+        return -1;
+    char *files[] = {entry};
+    return both(root, files, 1, "four-files-and-exact-suppression-summary", 0, expected);
+}
+
+static int repeated_input(char *root) {
+    char path[512], alias[512], expected[640];
+    const char body[] = "#pragma unisa dock\n";
+    if (cx_fmt(path, sizeof path, "%s/repeat.cx", root) ||
+        cx_fmt(alias, sizeof alias, "%s/./repeat.cx", root) ||
+        sy_write_file(path, body, sizeof body - 1, 0600) ||
+        cx_fmt(expected, sizeof expected, "cx: %s:1: %s\n", path, warning))
+        return -1;
+    char *files[] = {path, alias};
+    return both(root, files, 2, "normalized-input-warned-once", 0, expected);
 }
 
 int main(void) {
@@ -89,6 +145,9 @@ int main(void) {
          "#pragma unisa module old_iface\nint exported(void){return 0;}\n", 1, 1},
         {"modern-interface-silent", "new_iface.cx",
          "#pragma cx module new_iface\nint exported(void){return 0;}\n", 1, 0},
+        {"legacy-interface-deduplicates-one-file", "dup_iface.cx",
+         "#pragma unisa module dup_iface\n#pragma unisa export exported\n"
+         "int exported(void){return 0;}\n", 1, 2},
         {"near-word-silent", "near.cx",
          "#pragma unisax use missing\nint main(void){return 0;}\n", 0, 0},
         {"comments-and-strings-silent", "quoted.cx",
@@ -96,6 +155,12 @@ int main(void) {
          "const char *quoted = \"#pragma unisa use missing\";\n"
          "int main(void){return quoted[0]==0;}\n", 0, 0},
     };
+    int cap = many(root);
+    if (cap < 0) { sy_remove_all(root); return 2; }
+    failed += cap;
+    int repeated = repeated_input(root);
+    if (repeated < 0) { sy_remove_all(root); return 2; }
+    failed += repeated;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         int rc = one(root, cases[i].name, cases[i].file, cases[i].source,
                      cases[i].interface_only, cases[i].warns);
@@ -103,6 +168,6 @@ int main(void) {
         failed += rc;
     }
     if (sy_remove_all(root)) return 2;
-    printf("CHECK_PRAGMA_WARNING\tpassed=%d\tfailed=%d\n", 12 - failed, failed);
+    printf("CHECK_PRAGMA_WARNING\tpassed=%d\tfailed=%d\n", 2 * (2 + (int)(sizeof cases / sizeof cases[0])) - failed, failed);
     return failed ? 1 : 0;
 }
