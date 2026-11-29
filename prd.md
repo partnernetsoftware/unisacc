@@ -738,6 +738,8 @@ sh ./unisacc.com tests/run.cx -- --smoke | --all | --list
 - 状态事实表化(prd_cx.md 第 12 节;工具与表)。
 - 目标可外部扩展与交叉编译结构调查;外置加载器与按目标独立可执行;N0 APE 头压缩(省约 36%,单独立版);新目标 lnx-x86-32 先于 lnx-arm-32;链接单元 CX-W-1;yb-all。
 - 0.1.x:Clang/GCC/TinyCC 接入 `.cx`(共用前端加后端插件)。
+- cx 扩展包市场与门面候选(候选池,不占当前版本序):扩展应用库包(L1/L2)独立建仓 `partnernetsoftware/cx-pkgs`(事实表 `index.tsv` 加源码与 `check-*.cx`,经 `cxroot.tsv` 对接,与 `unisacc` 发版节奏解耦);`partnernetsoftware/cx`(面向外部用户的门面、语言规范与发行总入口)留作候选池项,待 `unisacc` 成熟后再排入序。
+- `#pragma unisa` 至 `#pragma cx` 拼写分阶段置换(固定顺序):`v0.1.12` 落三单元(`U12-P1` 工具解析双认、`U12-P2` 前端双认、`U12-P3` `tools/pragma-respell.cx` 与三仓私有副本 dry-run);`v0.1.12` 公开并安装后在 `main` 首提交执行全量置换,随后各仓维护者依次置换 `cx-pkgs`(重算 `index.tsv` sha256 并升 `min_core` 至 `0.1.12`)与 `moltbaby`;`v0.1.13` 对旧拼写告警,`v0.1.14` 拒收(前提为全部仓库剩余数为 0,否则顺延一版)。
 
 
 ## 10. 子文档与归档索引（树）
