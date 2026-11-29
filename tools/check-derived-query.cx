@@ -6,6 +6,7 @@
 #pragma unisa use sys.env
 #pragma unisa use sys.fs
 #pragma unisa use sys.proc
+#pragma unisa use sys.posix
 #pragma unisa use text.text
 #pragma unisa use mem.bytes
 
@@ -15,6 +16,48 @@ static void ck(int ok, const char *name) {
     else { failed++; sy_printf("FAIL\tcheck-derived-query.%s\n", name); }
 }
 static int has(const char *h, const char *lit) { return h && strstr(h, lit) != 0; }
+
+static int check_concurrent_cache(const char *dir) {
+    char fixture[400], launcher[450], cmd[5400];
+    const char *mock =
+        "#!/bin/sh\n"
+        "case \"$4\" in held|*/held)\n"
+        "  printf B >> starts\n"
+        "  turns=0\n"
+        "  while [ ! -f release ] && [ \"$turns\" -lt 200 ]; do sleep .02; turns=$((turns+1)); done\n"
+        "  [ -f release ] || exit 8 ;;\n"
+        "esac\n"
+        "printf 'derived fixture\\n' > \"$6\"\n";
+    if (cx_fmt(fixture, sizeof fixture, "%s/concurrent", dir) || sy_mkdir(fixture, 0700) ||
+        cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", fixture) ||
+        sy_write_file(launcher, mock, strlen(mock), 0700) ||
+        cx_fmt(cmd, sizeof cmd,
+            "set -eu; cd '%s'; B='%s/dq.bin'; "
+            "mkdir -p tools held/exec/facts held/tests other/exec/facts other/tests; "
+            "printf 'generator\\n' > tools/links-gen.cx; "
+            "printf 'held facts\\n' > held/exec/facts/derive.tsv; printf 'held batches\\n' > held/tests/batches.tsv; "
+            "printf 'other facts\\n' > other/exec/facts/derive.tsv; printf 'other batches\\n' > other/tests/batches.tsv; "
+            "\"$B\" links --root held --cache cache --timeout-ms 6000 > first.out 2> first.err & owner=$!; "
+            "i=0; while [ ! -s starts ] && [ \"$i\" -lt 150 ]; do sleep .02; i=$((i+1)); done; "
+            "[ -s starts ] || { cat first.err; exit 8; }; "
+            "rc=0; \"$B\" links --root held --cache cache --timeout-ms 150 > short.out 2> short.err || rc=$?; "
+            "if [ \"$rc\" = 124 ] && [ ! -s short.out ] && grep -q 'why=cache-lock-timeout' short.err; then echo WAITER_TIMED_OUT; fi; "
+            "if \"$B\" links --root other --cache cache --timeout-ms 1200 > other.out 2> other.err && [ -s other.out ]; then echo OTHER_KEY_RAN; fi; "
+            "\"$B\" links --root held --cache cache --timeout-ms 6000 > peer.out 2> peer.err & peer=$!; "
+            "touch release; wait \"$owner\"; wait \"$peer\"; "
+            "if [ \"$(cat starts)\" = B ] && cmp -s first.out peer.out && grep -q 'miss' first.err && grep -q 'hit' peer.err; then echo SAME_KEY_ONCE; fi",
+            fixture, dir)) return 2;
+    char *argv[] = {"sh", "-c", cmd, 0};
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(argv, 10, &out, &n);
+    if (out) sy_printf("%s", out);
+    ck(!rc && has(out, "SAME_KEY_ONCE"), "concurrent-same-key-one-producer");
+    ck(has(out, "WAITER_TIMED_OUT"), "concurrent-waiter-honors-deadline");
+    ck(has(out, "OTHER_KEY_RAN"), "concurrent-independent-key-runs");
+    free(out);
+    return 0;
+}
 
 int main(void) {
     char dir[320], cmd[6000]; char *o = 0; size_t n = 0; int rc;
@@ -95,9 +138,8 @@ int main(void) {
         "$DQ doc-links --root $G --cache $C >/dev/null 2>&1; echo D_BROKEN_RC=$?; "
         /* 3. batch-domains live check + cache hit */
         "$DQ batch-domains --root . --cache $C --check > $D/bc1 2> $D/be1; echo B1RC=$?; grep '^DQ_CHECK' $D/bc1; "
-        "$DQ batch-domains --root . --cache $C > /dev/null 2> $D/be2; echo BS2=$(cut -f3 $D/be2 | tail -n 1); "
-        "rm -rf %s",
-        dir, dir, dir, dir, dir, dir);
+        "$DQ batch-domains --root . --cache $C > /dev/null 2> $D/be2; echo BS2=$(cut -f3 $D/be2 | tail -n 1); ",
+        dir, dir, dir, dir, dir);
     {
         char *v[] = {"sh", "-c", cmd, 0};
         rc = cx_runv_timeout(v, 58, &o, &n);
@@ -110,6 +152,10 @@ int main(void) {
     ck(has(o, "D1RC=0") && has(o, "D_SAME_AS_GEN") && has(o, "DCRC=0") && has(o, "DQ_CHECK\tdoc-links\tOK"), "doc-links-r1-byte-identical-and-check");
     ck(has(o, "D_ADD_INVALIDATES") && has(o, "D_DEL_REVERTS") && has(o, "D_BROKEN_RC=4"), "doc-links-add-del-and-broken-refused");
     ck(has(o, "B1RC=0") && has(o, "DQ_CHECK\tbatch-domains\tOK") && has(o, "BS2=hit\n"), "batch-domains-check-and-hit");
+    free(o);
+
+    int concurrent_rc = check_concurrent_cache(dir);
+    if (sy_remove_all(dir) || concurrent_rc) ck(0, "concurrent-fixture-setup-or-cleanup");
 
     sy_printf("CHECK_DERIVED_QUERY\t%s\tfailed=%d\n", failed ? "FAIL" : "PASS", failed);
     return failed ? 1 : 0;

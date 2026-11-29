@@ -6,6 +6,8 @@
  *
  * 缓存:DIR(缺省 $HOME/.cache/unisacc/derived)/<NAME>/<key>.tsv 与 <key>.sha(正文 sha256)。命中时重算正文 sha 与 .sha 比对,
  *   不符即判损坏:删掉两个文件、记 recovered 后现算,不把损坏内容交给读者。
+ * 同一身份的缓存读取、修复和写入共用文件锁。等待锁与首次生成共用 --timeout-ms，
+ * 不同身份互不阻塞。独立 --check 仍实际运行生成器。
  * 现算后重算 key,与现算前不同(源树在途被改)则不入缓存,照常输出并在结果行记 unstable=1,rc 3(读者应重查)。
  * --check: 独立再跑一次生成器并与缓存/首次产出逐字节对拍(确定性校验),一致打 DQ_CHECK<TAB><NAME><TAB>OK, 不一致打 MISMATCH rc 1。
  * 输出:正文到 stdout(--sha 只打正文 sha256,--key 只打 key);结果行到 stderr:
@@ -190,10 +192,26 @@ static int run_producer(const char *what, const char *root, const char *out_path
     return (r || st.timed_out || sy_exit_code(&st) != 0) ? -1 : 0;
 }
 
+static int lock_cache(const char *path, long deadline) {
+    int fd = sy_open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return fd;
+    for (;;) {
+        int rc = sy_flock(fd, 6);
+        if (!rc) return fd;
+        long remaining = deadline - sy_now_ms();
+        if (rc != -EWOULDBLOCK || remaining <= 0) {
+            sy_close(fd);
+            return rc == -EWOULDBLOCK ? -ETIMEDOUT : rc;
+        }
+        sy_sleep_ms(remaining < 25 ? remaining : 25);
+        if (sy_now_ms() >= deadline) { sy_close(fd); return -ETIMEDOUT; }
+    }
+}
+
 int main(int argc, char **argv) {
     if(sy_realpath("unisacc.com",query_product,sizeof query_product)<0)return 4;
     const char *root = ".", *cache = 0, *what = 0; long tmo = 55000, t0 = sy_now_ms(); int a, only_sha = 0, only_key = 0, only_path = 0, check = 0;
-    char key[65], key2[65], dir[1024], tsv[1100], shf[1100], tmp[1100], hex[65], want[80];
+    char key[65], key2[65], dir[1024], tsv[1100], shf[1100], lock[1100], tmp[1100], hex[65], want[80];
     char *b = 0; long n = 0; const char *state = "miss"; int unstable = 0;
     for (a = 1; a < argc; a++) {
         if (seq(argv[a], "--root") && a + 1 < argc) root = argv[++a];
@@ -214,7 +232,17 @@ int main(int argc, char **argv) {
     else { const char *h = sy_env("HOME"); if (!h || cx_fmt(dir, sizeof dir, "%s/.cache/unisacc/derived/%s", h, what)) return 2; }
     if (make_key(what, root, key)) { fprintf(stderr, "DQ\t%s\tfail\twhy=key (cannot read inputs under %s)\n", what, root); return 4; }
     if (only_key) { printf("%s\n", key); return 0; }
-    if (cx_fmt(tsv, sizeof tsv, "%s/%s.tsv", dir, key) || cx_fmt(shf, sizeof shf, "%s/%s.sha", dir, key)) return 2;
+    if (cx_fmt(tsv, sizeof tsv, "%s/%s.tsv", dir, key) ||
+        cx_fmt(shf, sizeof shf, "%s/%s.sha", dir, key) ||
+        cx_fmt(lock, sizeof lock, "%s/%s.lock", dir, key)) return 2;
+    if (sy_mkdir_all(dir, 0755) < 0) { fprintf(stderr, "DQ\t%s\tfail\twhy=mkdir %s\n", what, dir); return 4; }
+    long deadline = sy_now_ms() + tmo;
+    int lockfd = lock_cache(lock, deadline);
+    if (lockfd < 0) {
+        fprintf(stderr, "DQ\t%s\tfail\twhy=%s\n", what,
+                lockfd == -ETIMEDOUT ? "cache-lock-timeout" : "cache-lock");
+        return lockfd == -ETIMEDOUT ? 124 : 4;
+    }
     if (sy_read_file(tsv, &b, &n, FILEMAX) == 0) {
         char *s = 0; long sn = 0; int good = 0;
         if (sy_read_file(shf, &s, &sn, 200) == 0) {
@@ -226,9 +254,10 @@ int main(int argc, char **argv) {
     }
     if (!b) {
         int to = 0, grc = 0;
-        if (sy_mkdir_all(dir, 0755) < 0) { fprintf(stderr, "DQ\t%s\tfail\twhy=mkdir %s\n", what, dir); return 4; }
         if (cx_fmt(tmp, sizeof tmp, "%s/.tmp-%ld-%ld", dir, (long)getpid(), sy_now_ms())) return 2;
-        if (run_producer(what, root, tmp, tmo, &to, &grc) != 0) {
+        long remaining = deadline - sy_now_ms();
+        if (remaining <= 0) { fprintf(stderr, "DQ\t%s\tfail\twhy=timeout\n", what); return 124; }
+        if (run_producer(what, root, tmp, remaining, &to, &grc) != 0) {
             sy_unlink(tmp);
             fprintf(stderr, "DQ\t%s\tfail\twhy=%s\trc=%d\n", what, to ? "timeout" : "generator", grc);
             return to ? 124 : 4;
@@ -241,7 +270,8 @@ int main(int argc, char **argv) {
                 sy_unlink(tmp); sy_unlink(shf); sy_unlink(tsv);   /* 不留半套缓存 */
             }
         }
-    } else if (sy_sha256_hex(b, n, hex)) return 4;
+    }
+    sy_close(lockfd);
     /* A check always invokes the producer independently, including cache hits. */
     if (check) {
         char fresh[1100]; char *actual = 0; long an = 0; int to = 0, grc = 0;
