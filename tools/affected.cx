@@ -11,6 +11,10 @@
      cx tools/affected.cx -- --registry-plan SHARD COUNT ABS_APE ABS_RECEIPTS
      cx tools/affected.cx -- --registry-plan-merge COUNT ABS_APE ABS_RECEIPTS
      cx tools/affected.cx -- --registry-plan-list
+     AFFECTED --registry-plan-wave FIRST END COUNT ABS_APE ABS_RECEIPTS
+   Plan commands read UNISACC_REGISTRY_PLAN_TRACKED, a NUL-delimited git
+   ls-tree path list for the frozen source archive. Wave uses a prepared
+   native AFFECTED image, writes matching .plan and .tsv files, and is bounded.
 
    Material dump filters: --ids accepts batch IDs (including comma lists). --family NAME selects an exact,
    complete material name: one material is one family, not a hyphen prefix. Repeat --family to select a
@@ -1074,23 +1078,43 @@ static int registry_plan_number(const char *value) {
     return atoi(value);
 }
 
-/* A receipt is tied to the physical plan inputs, rather than to the availability
-   of Git refs in an archive. The pack lives outside the observed source paths. */
+/* The launcher supplies a tracked list from the trusted frozen revision.
+   Check its actual bytes in the archive without inheriting local Git state. */
 static int registry_plan_tree(char digest[65]) {
-    char dir[4400], path[4500], why[160] = "";
-    if (sy_mkdtemp(sy_tmpdir(), "registry-plan-", dir, sizeof dir)) return -1;
+    const char *manifest = sy_env("UNISACC_REGISTRY_PLAN_TRACKED");
+    size_t n = 0;
+    char *paths = manifest && manifest[0] == '/' ? cx_read(manifest, &n) : 0;
+    Buf hashes = {0};
+    int root_seen = 0;
     int rc = -1;
-    if (!cx_fmt(path, sizeof path, "%s/tree.tar", dir)) {
-        char *av[] = {"tar", "--format=gnu", "--sort=name", "--mtime=@0", "--owner=0",
-                      "--group=0", "--numeric-owner", "-cf", path, "cxroot.tsv",
-                      "cx", "ext", "src", "tools", "tests", "include", 0};
-        np_result result = {0};
-        if (!np_run(av, root, 0, 8, &result, why, sizeof why) &&
-            !result.rc && !result.residue && !result.errn)
-            rc = file_sha(path, digest);
-        np_free(&result);
+    long deadline = sy_now_ms() + 8000;
+    if (!paths || !n || n > CAP || paths[n - 1]) goto done;
+    for (size_t at = 0; at < n;) {
+        const char *path = paths + at;
+        size_t len = strlen(path);
+        at += len + 1;
+        char sha[65], row[4500];
+        sy_stat_t st;
+        if (!len || len > 4095 || strchr(path, '\t') || strchr(path, '\n') ||
+            strstr(path, "/../") || strstr(path, "/./") || strstr(path, "//") ||
+            sy_now_ms() >= deadline) goto done;
+        if (tx_eqz(path, "cxroot.tsv")) root_seen = 1;
+        else if (strncmp(path, "cx/", 3) && strncmp(path, "ext/", 4) &&
+                 strncmp(path, "src/", 4) && strncmp(path, "tools/", 6) &&
+                 strncmp(path, "tests/", 6) && strncmp(path, "include/", 8)) goto done;
+        if (sy_lstat(path, &st)) goto done;
+        if (st.kind == 'l') {
+            char target[4096];
+            long size = sy_readlink(path, target, sizeof target);
+            if (size <= 0 || size >= (long)sizeof target) goto done;
+            tp_sha(target, (size_t)size, sha);
+        } else if (st.kind != 'f' || file_sha(path, sha)) goto done;
+        if (cx_fmt(row, sizeof row, "%s\t%c\t%s\n", path, st.kind, sha)) goto done;
+        puts_(&hashes, row);
     }
-    if (sy_remove_all(dir)) return -1;
+    if (root_seen) { tp_sha(hashes.p, (size_t)hashes.n, digest); rc = 0; }
+done:
+    free(paths);
     return rc;
 }
 
@@ -1231,6 +1255,39 @@ static int registry_plan(const char *shard_arg, const char *count_arg, const cha
         return 1;
     }
     fputs(receipt, stdout);
+    return 0;
+}
+
+static int registry_plan_wave(const char *binary, char **args) {
+    int first = registry_plan_number(args[0]), end = registry_plan_number(args[1]);
+    int count = registry_plan_number(args[2]);
+    if (binary[0] != '/' || first < 0 || end <= first || end > count ||
+        count > MAXBATCH || args[3][0] != '/' || args[4][0] != '/') return 2;
+    long deadline = sy_now_ms() + 53000L;
+    for (int i = first; i < end; i++) {
+        long left = (deadline - sy_now_ms()) / 1000;
+        char id[12], receipt[4500], why[160] = "";
+        if (left < 1 || cx_fmt(id, sizeof id, "%d", i) ||
+            cx_fmt(receipt, sizeof receipt, "%s/%d.tsv", args[4], i)) {
+            printf("REGISTRY_PLAN_REFUSE\treason=wave-budget\tnext=%d\n", i);
+            return 1;
+        }
+        char *av[] = {(char *)binary, "--registry-plan", id, args[2], args[3], args[4], 0};
+        np_result r = {0};
+        int rc = np_run(av, root, 0, (int)left, &r, why, sizeof why);
+        const char *row = r.out ? strstr(r.out, "REGISTRY_PLAN_RECEIPT\tv2\t") : 0;
+        const char *end_row = row ? strchr(row, '\n') : 0;
+        int ok = !rc && !r.rc && !r.residue && end_row && !end_row[1] &&
+            !sy_write_atomic(receipt, row, (long)(end_row - row + 1), 0600);
+        if (r.out) fputs(r.out, stdout);
+        if (r.err) fputs(r.err, stderr);
+        np_free(&r);
+        if (!ok) {
+            printf("REGISTRY_PLAN_REFUSE\treason=wave-shard-failed\tshard=%d\t%s\n", i, why);
+            return 1;
+        }
+    }
+    printf("REGISTRY_PLAN_WAVE\tPASS\tfirst=%d\tend=%d\n", first, end);
     return 0;
 }
 /* PK_OLDP: the netregen A/B lane.  tools/old-product-material.cx prepare (old = the newest registered release
@@ -2389,6 +2446,8 @@ int main(int argc, char **argv) {
     root_n = tx_len(root, sizeof root);
     if (a + 1 == argc && tx_eqz(argv[a], "--registry-closure")) return registry_closure();
     if (a + 1 == argc && tx_eqz(argv[a], "--registry-plan-list")) return registry_plan_list();
+    if (a + 6 == argc && tx_eqz(argv[a], "--registry-plan-wave"))
+        return registry_plan_wave(argv[0], argv + a + 1);
     if (a + 5 == argc && tx_eqz(argv[a], "--registry-plan"))
         return registry_plan(argv[a + 1], argv[a + 2], argv[a + 3], argv[a + 4]);
     if (a + 4 == argc && tx_eqz(argv[a], "--registry-plan-merge"))
