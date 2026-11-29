@@ -19,8 +19,8 @@
   - 待集成。
     - dcheck 按选批清单列出材料，按材料名独立准备，保留后续跑批入口。
     - 工单属主与写守卫对齐。服务和工具钩子用工单的完整分支名与 Git 的实际工作树记录核对目标目录。V12-A6 用登记属主 cdx-devsvc 提交 13178533a。工具钩子对直接运行的 devsvc 写命令也做同样的预检查。
+    - 修复嵌套命令的自动写根。进入另一 Git 工作树时舍弃旧作业自动继承的写根，显式跨树相对写入仍然拒绝。
   - 下一轮按实际节省的工作排序。
-    - 核对嵌套命令的写根。实际 `devsvc x --cwd TREE` 的子命令带着共享根，工作树内的相对写入拒绝。把 Git 工作树边界纳入继承判断，并验证显式指定其他写根时仍然拒绝。
     - 补齐生命周期边界。验证单节点 flow 的归属与清扫边界。
     - 继续释放迭代时间。补预跑失败原行和重放合同，按风险处理未检查的命令格式化，再测 SQLite 冲突视图是否缩短接手时间。
 
@@ -66,7 +66,7 @@ flowchart TD
 - 实例目录:`$UNISACC_DEVSVC_DIR`,否则 `$HOME/.cache/unisacc/devsvc/<sha256(git 公共目录绝对路径)前 16 位>/`。所有版本工作目录共用一个实例。
 - 目录内:`sock`(unix 域套接字)、`pid`、`locks.tsv`(锁落盘)、`native/<键>/<工具名>`(原生执行体)。
 - 有界常驻:ttl 默认 1800 s、硬上限 7200 s;连续 idle(默认 300 s)无请求即自退并删 sock。没有无界常驻。
-- 嵌套继承规则(2026-11-17):devsvc 给子进程导出 `UNISACC_FLOW_ROOT` 时同时导出标记 `UNISACC_FLOW_ROOT_JOB=<该根>`;嵌套的 devsvc 若本次根(入口取 git 顶层,核心取 cwd)等于标记根或在其下,即同仓嵌套,继承照旧;不在其下(临时根、夹具根)就丢弃继承的 `DEVSVC_REPO_TABLE`、`DEVSVC_REPO_TABLE_PIN`、`DEVSVC_SELF_BIN` 与等于标记的 `UNISACC_FLOW_ROOT`,按本根重新解析;未带标记的 `UNISACC_FLOW_ROOT` 视为调用者显式给的,始终保留。实现:tools/devsvc.cx 入口与 tools/devsvc-core.cx 的 flow_root_env;断言:批次 devsvc-compile-context(nested-* 与 unmarked-explicit-root-kept)。调用者不必再自己 `env -u`。
+- 嵌套命令。devsvc 自动设置 `UNISACC_FLOW_ROOT` 时才加 `UNISACC_FLOW_ROOT_JOB` 标记。进入另一个 Git 工作树时，入口舍弃前一作业的配置钉与执行体，核心舍弃与标记相等的自动写根。工作树物理路径在共享树内时也按独立工作树处理。未标记的显式写根继续传给子命令，`f write` 遇到显式跨树的相对写入仍具名拒绝。
 - 单实例:listen 遇 EADDRINUSE 先试连,连得上即拒绝再起,连不上视为陈旧 sock 清掉重听。
 - 无实例时:lock、run、events 自动拉起(等待上限 40 s);status、ping、stop 不拉起;run 可 `--local` 或在拉起失败时本地执行。
 
