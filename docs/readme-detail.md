@@ -1,14 +1,16 @@
-# README 详述(自 README.md 迁出,逐字保留)
+English | [Chinese](readme-detail_zh.md)
 
-本文件是 README 精简时迁出的、prd 系列文档与 docs/ 中查无对应文字的内容,正文逐字保留,不再更新。其中版本号、CI 编号、字节数、测试通过数均是写入当时的事实,不代表当前候选;当前状态以 prd.md 与 prd_release.md 为准。ARCHITECTURE.md、docs/toolchain.md 等处写的"见 README 限制表""见 README"即指本文件的对应小节。
+# README Details (migrated from README.md, preserved verbatim)
 
-## 一、旧首页简介(已冻结)
+This file preserves text migrated out of README.md during its slimming that has no counterpart in the prd documents or docs/. The body is preserved verbatim and is no longer updated. Version numbers, CI run IDs, byte sizes, and pass counts reflect facts at the time of writing and do not represent the current candidate; see prd.md and prd_release.md for current status. References in ARCHITECTURE.md, docs/toolchain.md, etc. to "see README limitations table" or "see README" refer to the matching sections below.
 
-macOS：镜像声明最低版本13.0；本次在26.5.1实测，13.0本身未实测。发布镜像仅有ad-hoc签名，Gatekeeper评估未认可；上面的命令行运行成功不代表Gatekeeper信任通过。Safari直连GitHub曾返回504；同SHA官方资产经本机HTTP转存后由Safari下载，天然quarantine标记前后保留，私有缓存下版本及hello运行成功。该测试没有删除隔离标记或关闭系统保护，也不等于Safari直连公开资产成功。
+## Section 1: Former Front-Page Overview (frozen)
+
+macOS: the image declares a minimum OS version of 13.0; this run was tested on 26.5.1, and 13.0 itself was not tested. Release images carry only an ad-hoc signature and are not approved by Gatekeeper; the CLI runs above do not imply Gatekeeper trust. Direct Safari downloads from GitHub returned 504; the same-SHA official asset was mirrored over local HTTP and downloaded in Safari with the natural quarantine attribute preserved, and version and hello runs succeeded under a private cache. This test did not strip quarantine or disable system protections, and does not prove direct Safari download of public assets.
 
 ## What is not claimed
 
-- Windows原生自举尚未声明；本机macOS arm64已实测固定包、44根编译器裸片gen2==gen3（见 [prd.md](../prd.md)）。这不是重建NN、宿主工具或完整六片APE的自举证明。
+- Native Windows self-hosting is not claimed; native macOS arm64 has been measured on a fixed package with 44-root compiler bare-slice gen2==gen3 (see [prd.md](../prd.md)). This is not a bootstrap proof for rebuilding NNs, host tools, or the full six-slice APE.
 - Windows stdio-crossunit and stream-pipe cover portable subsets; POSIX
   sub-checks were not run and are not counted as passed.
 - Full-batch qualification is separate from native CI; see
@@ -33,12 +35,12 @@ Relocatable objects are Linux only. `-c -b lnx/x86_64|lnx/arm64 -o FILE.o` write
 `ET_REL` object; GNU `ld` links that whole-program object into a runnable static
 program on its own, and `cc` cannot (`_start` collides with the crt, and the
 calling convention is not SysV or AAPCS64).
-当前 main 的开发修复支持 `--target T` / `--target=T`，只选目标，不覆盖 `-E/-S/-c` 模式；
-裸 `-c` 默认宿主目标并写 `.o`，可用 `-o` 指定路径。非 Linux 的 `-c` 使用已有 unit 合同：
-Mach-O/COFF 容器只携带 unit tape，供 unisacc 自己链接，不是系统链接器对象。
-`-c --tapebin` 与 `-S` 保留显式 tape 输出。当前 main 的裸 `-S` 在两种 macOS slice 上按本片平台预定义 C 宏；其余宿主保留 lnx/x86_64 默认。显式目标、已有 tape/tapebin 的来源路由及裸 `-S -o bare.s` 的 tape 输出合同保留。公开 0.0.47 原资产未含此开发修复，身份见
-[本地记录](../plans/root-identity.md)与[发布记录](https://github.com/partnernetsoftware/unisacc/releases)。
-`-c -b T -funit` 显式选择 unit 对象；`unisacc a.o
+Development fixes on main support `--target T` / `--target=T`, selecting the target only without overriding `-E/-S/-c` modes;
+bare `-c` defaults to the host target and writes `.o`, with `-o` setting the output path. Non-Linux `-c` uses the existing unit contract:
+Mach-O/COFF containers carry only unit tape for unisacc's own linker, not system-linker objects.
+`-c --tapebin` and `-S` keep explicit tape output. Bare `-S` on main predefines C macros for the slice's own platform on both macOS slices; other hosts keep the lnx/x86_64 default. Explicit targets, existing tape/tapebin source routing, and the bare `-S -o bare.s` tape output contract are preserved. The public 0.0.47 asset did not include this development fix; see identities in
+[local record](../plans/root-identity.md) and [releases](https://github.com/partnernetsoftware/unisacc/releases).
+`-c -b T -funit` explicitly selects a unit object; `unisacc a.o
 b.a [-o prog]` links unit objects and archives, and `unisacc ar rcs|t|x` writes
 them (measured: two unit objects plus an archive, linked and run). The product
 writes no assembly text: `-S -b lnx/ARCH -o FILE.s` stops with
@@ -51,30 +53,32 @@ for Mach-O and COFF, Intel syntax and inline `asm` are not scheduled (moved to
 the 0.1.x appendix). The design and the back-end facts behind it are in
 [docs/toolchain.md](toolchain.md) and [prd.md](../prd.md). "C99" is ISO/IEC 9899:1999 as amended by TC1-TC3 (the text is WG14
 N1256), and how much of it is covered is a number from a clause-by-clause
-ledger, not a claim -- see [C99 coverage](#六c99-覆盖). The front end takes
+ledger, not a claim -- see [C99 coverage](#section-6-c99-coverage). The front end takes
 C99 as written in real projects: jsmn, cJSON, miniz, stb, tinyexpr and the
 c-testsuite corpus compile and run (`realprog`, `tools`, `corpus` gates), and
 since 0.0.18 so does the kilo editor; processes (`fork`, `execvp`, `waitpid`, `pipe`, `dup2`, `getcwd`, `sys/wait.h`) arrived in 0.0.19 on Linux and macOS. Lua is in the `realprog` passing baseline; SQLite still needs `pwd.h` (`sh ./unisacc.com tests/run.cx -- --smoke|--all`). The language-side gaps are complex
 types and trigraphs, and the bundled C library is a documented subset;
-all are itemised in [the limitations table](#七已知限制) below. unisacc is a
-**model-driven compiler (fact tables → generators → VM programs)**。默认产品在通用
-VM 上执行生成的转移/动作程序；默认阶段包另含 42 张构造阈值网，经典参考则有下文
-所列的 18 张构造事实网，并查询由这些事实网穷举得到的 DENSE 答案表。两者都由
-事实与有限决策表确定性构造，不是训练所得，不声称学习或泛化。**NN** 须按上下文
-区分这两类构造网，不能作为整个编译器或七流流水线的同义词，也不能把默认产品
-笼统描述为学习所得的神经网络推理。
+all are itemised in [the limitations table](#section-7-known-limitations) below. unisacc is a
+**model-driven compiler (fact tables -> generators -> VM programs)**. The default product runs
+generated transition/action programs on a generic VM; the default stage package also carries
+42 constructed threshold nets, while the classic reference has the 18 constructed fact nets
+listed below and queries DENSE answer tables enumerated from them. Both are deterministically
+constructed from facts and finite decision tables, not trained, and claim no learning or
+generalization. **NN** must be distinguished by context between these two constructed-net
+classes, must not be used as a synonym for the whole compiler or seven-stream pipeline, and
+must not be described as learned neural-network inference.
 The user supplies C99 and receives ELF, Mach-O or PE output; finite-domain
 exactness of the model data is not a claim of complete C99 coverage.
 
-## 二、使用手册(命令、选项、头文件、限制)
+## Section 2: Usage Manual (commands, options, headers, limits)
 
-**当前口径(0.0.82 实测,覆盖下方冻结文字中的旧数字)**:四项内置能力为内置 libc、内置 POSIX 子集(17/29 完全通过,2 项行为缺陷,10 项拒绝或缺失;线程与原子、TLS 未实现)、cx(`#pragma unisa module/use`)、默认 `-run` 脚本式运行;一览表与实跑输出见 [README.md](../README.md#builtin)、[prd.md 1](../prd.md#1-unisacccom-是什么)。下方 Windows 切片"尚不工作"一句为旧文,资格以发布说明为准;实测 `-b win/x86_64 -o` 写出 PE32+。基本 `__asm__` 目前静默忽略,0.0.83 改具名拒绝。
+**Current baseline (0.0.82 measurements, superseding older figures in the frozen text below)**: the four built-in capabilities are built-in libc, built-in POSIX subset (17/29 fully pass, 2 behavior defects, 10 refused or missing; threads, atomics, and TLS not implemented), cx (`#pragma unisa module/use`), and default `-run` script execution; see summary table and measured output in [README.md](../README.md#builtin) and [prd.md (section 1)](../prd.md). The note below saying the Windows slice "does not yet work" is historical text; qualification follows the release notes; `-b win/x86_64 -o` has been measured writing PE32+. Basic `__asm__` was silently ignored here and changed to a named refusal in 0.0.83.
 
 `unisacc.com` is a single file; a Unix shell runs it as a script that picks the
 slice for the machine (Linux and macOS, x86-64 and arm64). Windows reads it as a
 PE, but that slice does not work yet (see the status above). The C headers it
 needs travel inside it.
-0.0.47 开发版中，完成缓存条目的默认字节上限为 `1073741824`（1GiB），可通过 `UNISACC_E3CACHE_MAX_BYTES` 设置字节上限；达到上限按 mtime 淘汰，缓存异常不影响程序运行。
+In 0.0.47 development builds, the default byte limit for completed cache entries is `1073741824` (1 GiB), configurable via `UNISACC_E3CACHE_MAX_BYTES`; entries are evicted by mtime at the limit, and cache errors do not affect program execution.
 
 ```bash
 ./unisacc.com hello.c [args]                # compile and RUN in memory (the default; not cc's a.out)
@@ -117,16 +121,16 @@ needs travel inside it.
   of a program in one invocation. Each unit is preprocessed on its own, and a
   later unit's file-scope `static` names are renamed, so two units may each
   keep their own `helper`.
-- **尚非 `cc` 替代品：** 当前开发修复的裸 `-c` 写宿主对象；裸 `-S`、`-S -b T`
-  （无 `.s` 输出）与 `-c --tapebin` 保留中间 tape。`-S -b lnx/ARCH -o FILE.s`
+- **Not yet a drop-in `cc` replacement:** bare `-c` in current development fixes writes a host object; bare `-S`, `-S -b T`
+  (without `.s` output), and `-c --tapebin` keep intermediate tape. `-S -b lnx/ARCH -o FILE.s`
   asks for GNU assembly, which the model product does not write yet (`NOT_IMPLEMENTED
   object`, exit 2). `unisacc as` takes the subset its own back end defines (plus
   `.text`, `.data`, `.bss`, `.globl`, `.byte/.ascii/.zero`); other instructions, Intel
   syntax, inline `asm` and the tape text are refused by name. `-c -b lnx/ARCH` writes
   an ELF object: a whole-program object links with GNU `ld` on its own, while `cc`
   cannot link it (`_start` collides with the crt and the calling convention is not
-  SysV or AAPCS64); 产品的 Mach-O/COFF 对象仅为携带 tape 的 unit 容器，
-  原归档参考的机器码对象合同不能迁移到产品。Unit
+  SysV or AAPCS64); product Mach-O/COFF objects are only unit containers carrying tape,
+  and the archived reference's machine-code object contract does not carry over to the product. Unit
   objects (`-funit`) are linked by `unisacc` itself, not by the system linker,
   because only unisacc chains every unit's initialisers. `-l`/`-L` are still
   accepted and ignored; pass archives by path. C11 features and GCC extensions (statement
@@ -138,7 +142,7 @@ needs travel inside it.
   container; the same file can be read by `-run` or `-b <target>`.
 
 
-## 三、决策网与七流(经典参考实例,已冻结)
+## Section 3: Decision Nets and Seven Streams (classic-reference instance, frozen)
 
 ## How the decisions are made
 
@@ -156,23 +160,23 @@ integers only).
 The default model product runs compilation as **seven stream-stages**.
 Each stream-stage runs a generated transition/action program on the generic
 VM executor. Stream-stage boundaries are the I/O contract below (aligned with Paper A
-§4.2 in [research/unisacc-paper.en.md](../research/unisacc-paper.en.md)). Tests
+Section 4.2 in [research/unisacc-paper.en.md](../research/unisacc-paper.en.md)). Tests
 and model keys should stop at these edges; this is not the same table as the
 eighteen classic decision nets later in this section.
 
-| stream | input → output | role |
+| stream | input -> output | role |
 |---|---|---|
-| preprocess | source bytes → preprocessed text | line continuation, comments, directives, macros, conditionals, includes |
-| lex | preprocessed text → typed token stream | keywords, identifiers, operators, literals, longest match |
-| parse | token stream → tape | declarations, scopes, types, precedence, statements, init, calls |
-| opt | tape → tape | peephole / stack-to-reg style rewrites on tape |
-| prune | tape → tape | drop unreachable whole functions on image/run routes (public tape out skips prune) |
-| lowering | tape → target ops + data | ABI, regmap, syscalls, layout, reloc |
-| encode + image | target ops → ELF / Mach-O / PE (or in-memory image) | encoding, branches, reloc, headers, Mach-O ad-hoc signature |
+| preprocess | source bytes -> preprocessed text | line continuation, comments, directives, macros, conditionals, includes |
+| lex | preprocessed text -> typed token stream | keywords, identifiers, operators, literals, longest match |
+| parse | token stream -> tape | declarations, scopes, types, precedence, statements, init, calls |
+| opt | tape -> tape | peephole / stack-to-reg style rewrites on tape |
+| prune | tape -> tape | drop unreachable whole functions on image/run routes (public tape out skips prune) |
+| lowering | tape -> target ops + data | ABI, regmap, syscalls, layout, reloc |
+| encode + image | target ops -> ELF / Mach-O / PE (or in-memory image) | encoding, branches, reloc, headers, Mach-O ad-hoc signature |
 
 `tape` is the target-independent IR (fixed register set + op vocabulary). The
 eighteen-net table below is the **decision-network / classic-reference**
-instance (finite key → class at ask points). It does **not** replace the
+instance (finite key -> class at ask points). It does **not** replace the
 seven-stream byte-pipeline contract above.
 
 Each stage can be run on its own with `unisacc stream STAGE [--route R] [--source LABEL] [--raw] < in > out`
@@ -226,9 +230,9 @@ is always 0 or 1; evaluating that integer network requires no multiply or float.
 function on a finite domain, so "the net equals the table" is decided by
 enumerating every key (the total is in the table above). That proves the net
 equals the *table*; whether the table is right about C is checked separately,
-against the system compiler（`difftest` 为经典参考对照术语，不是当前产品开关；现行测试入口为 `sh ./unisacc.com tests/run.cx -- --smoke|--all`）。
+against the system compiler (`difftest` is a classic-reference comparison term, not a current product flag; the current test entry is `sh ./unisacc.com tests/run.cx -- --smoke|--all`).
 
-## 四、旧测试套件表(0.0.43 前,已退役)
+## Section 4: Legacy Test Suites (pre-0.0.43, retired)
 
 The current entry is `sh ./unisacc.com tests/run.cx -- --smoke|--all|--list`
 (registry `tests/batches.tsv`, coverage list `tests/coverage.tsv`); `--smoke`
@@ -247,33 +251,33 @@ in a twentieth of a second.
 | suite | what it checks |
 |---|---|
 | `vm` | the tape interpreter, on hand-written fixtures |
-| `difftest` | unisa vs the system compiler — the only instrument that can see a defect in the reference tables |
+| `difftest` | unisa vs the system compiler -- the only instrument that can see a defect in the reference tables |
 | `native` | emitted images actually executed on this host |
-| `crossnative` | the *other* targets executed on real machines — local Linux VMs and the Windows 11 machine in UTM; the blind spot where three codegen bugs lived |
+| `crossnative` | the *other* targets executed on real machines -- local Linux VMs and the Windows 11 machine in UTM; the blind spot where three codegen bugs lived |
 | `linux` | the whole suite again, inside the local Lima VM, because glibc and BSD libc disagree about things C only calls unspecified |
 | `fat` | one file, both macOS architectures, both slices actually executed |
 | `ccrun` | `unisacc` compiles C and the reference VM runs it |
-| `stages` | every decision net the Python front end asks, the C front end asks too — the only suite that can see a hand-written rule that happens to agree with the table |
-| `selfgap` | how much C `unisacc`'s own front end still refuses that the Python one accepts — a ratchet, because that gap was growing unmeasured |
+| `stages` | every decision net the Python front end asks, the C front end asks too -- the only suite that can see a hand-written rule that happens to agree with the table |
+| `selfgap` | how much C `unisacc`'s own front end still refuses that the Python one accepts -- a ratchet, because that gap was growing unmeasured |
 | `multi` | two translation units compiled into one program, against `cc a.c b.c`.  Both ORDERS are run (`m1 m2` and `m2 m1`), because a file-scope `static` used to be registered when its definition was reached, so a header whose first function calls one defined below it spelled the call without its unit suffix and only the order that reached the definition first worked (`fwd1.c`/`fwd2.c`, and `static1.c`/`static2.c` with same-named statics that must NOT merge) |
 | `bootstrap` | `B = C = U`, the self-hosting fixed point |
 | `fb12-multi` | the multi-unit fixture directory suite, one case per real-world defect (23 miniz round trip, 27 signature pool, 28 multi-unit static declarator, 30 label naming, 34 arm64 fallback, 35/36 `__has_feature`, 22 multiple `-I`, 24 nested quoted include).  It runs in the gate's `--com` block only: each fixture needs an executable compiler, and the fixtures' expected values come from the host `cc` |
 | `closure` | the image `unisacc -b` writes is byte-identical to the Python back end's, for every probe on all six targets (this is a check of the C back end against the seed, not a proof of C semantics) |
-| `nativeboot` | `unisacc` builds itself and the result rebuilds itself to the same bytes — no Python anywhere |
-| `ablate` | each net's answer is rotated to a wrong one: an image must change, or the compile must be refused — asking a net is not the same as obeying it |
+| `nativeboot` | `unisacc` builds itself and the result rebuilds itself to the same bytes -- no Python anywhere |
+| `ablate` | each net's answer is rotated to a wrong one: an image must change, or the compile must be refused -- asking a net is not the same as obeying it |
 | `run` | `unisacc -run` compiles a file and runs it in memory, against the system `cc` |
 | `cli` | the compiler as a tool, from a scratch directory: built-in headers, `-I`, `-D`, shebang, exit status |
 | `ccparity` | unisacc next to `cc -std=c99` as a user sees it: a.out, `-o`, exit status, stderr, files left after a failed compile, `-E`/`-D`/`-U`/`-I`, `-Werror`, and the documented `-c` difference |
-| `layout` | the data layout **enumerated**, not sampled: every tape of up to three data definitions, each also with one symbol defined twice — 762 tapes, 4,572 image comparisons across all six targets, in twelve seconds |
+| `layout` | the data layout **enumerated**, not sampled: every tape of up to three data definitions, each also with one symbol defined twice -- 762 tapes, 4,572 image comparisons across all six targets, in twelve seconds |
 | `datashape` | generated programs whose globals are declared in one order and allocated in another; the suite asserts the shape is present before it asserts the bytes match |
-| `bigclosure` | the closure on the compiler itself — the largest input there is, and the only one ever big enough to break the back end while every probe stayed green |
-| `corpus` | [c-testsuite](https://github.com/c-testsuite/c-testsuite) — 220 programs written by other people, for other compilers |
+| `bigclosure` | the closure on the compiler itself -- the largest input there is, and the only one ever big enough to break the back end while every probe stayed green |
+| `corpus` | [c-testsuite](https://github.com/c-testsuite/c-testsuite) -- 220 programs written by other people, for other compilers |
 | `realprog` | real PROGRAMS by other people, pinned (kilo, jsmn, cJSON, Lua 5.4.7, SQLite 3.49.1), built by unisacc and by `cc` from the same sources and run the same way; bytes and exit status must agree (2 of 6 passed in 0.0.16, 3 of 6 in 0.0.17 with `unistd.h`, and the baseline names five: kilo, jsmn-simple, jsmn-dump, cjson and lua; SQLite still needs `pwd.h`) |
 | `elfobj` | `-c -b lnx/ARCH` writes a relocatable ELF: sections, allowed relocation types, `.text`/`.data` equal to the image outside relocated fields, ld.lld links both architectures, GNU ld links and the arm64 programs run in the Lima VM and print what the image prints |
 | `subtract-safety` | nothing in the live tree imports a module or names a path whose only copy is archived (`tools/check-archive-refs.cx`); `AGENTS.md`/`CLAUDE.md` resolve to a non-empty file without a link cycle |
-| `tools` | real library code by other people — [crypto-algorithms](https://github.com/B-Con/crypto-algorithms), [tiny-AES-c](https://github.com/kokke/tiny-AES-c), [tiny-regex-c](https://github.com/kokke/tiny-regex-c); eleven entries, several files each, with their own known-answer tests |
+| `tools` | real library code by other people -- [crypto-algorithms](https://github.com/B-Con/crypto-algorithms), [tiny-AES-c](https://github.com/kokke/tiny-AES-c), [tiny-regex-c](https://github.com/kokke/tiny-regex-c); eleven entries, several files each, with their own known-answer tests |
 
-## 五、历史语料与库观测
+## Section 5: Historical Corpus and Library Observations
 
 ## Historical corpus and library observations
 
@@ -291,15 +295,15 @@ corpus 220   pass 214   wrong 0   unsupported 0   knownfail 6   slow 0
 The programs are compiled to a real image for this host and **executed**, not
 interpreted: the reference VM is a Python loop, and an eight-queens search a
 real CPU finishes instantly takes a quarter of an hour there. `wrong` is the
-only failure — a program that compiled and then disagreed.
-`unsupported` is the honest coverage gap — the front end refuses the
-program — and was **zero** in this snapshot, so the next one to appear was an alarm
+only failure -- a program that compiled and then disagreed.
+`unsupported` is the honest coverage gap -- the front end refuses the
+program -- and was **zero** in this snapshot, so the next one to appear was an alarm
 rather than another entry in an old backlog. `knownfail` is the list we are
 deliberately not chasing: floating point, GCC extensions, `_Generic`, and one
 place where this subset evaluates `int` arithmetic at 64 bits on purpose.
 
 But a corpus of single files written *for compilers* is not the same as
-library code written *to be used*. The historical `tools` suite ran the other kind —
+library code written *to be used*. The historical `tools` suite ran the other kind --
 crypto-algorithms, tiny-AES-c and tiny-regex-c: eleven entries, every one of
 them several files, with their own known-answer tests, none of it floating
 point:
@@ -309,14 +313,14 @@ tools 11   pass 11   wrong 0   unsupported 0   skip 0
 ```
 
 It read `pass 2` the first time. The ten defects behind that are the most
-useful thing this project has measured in a while — **seven of them produced a
+useful thing this project has measured in a while -- **seven of them produced a
 wrong answer rather than a crash**, and two were invisible to all six `--fold`
 targets because the interpreter does not model addressing modes:
 
 - comments were being removed by the *lexer*, not before the directives, so
   `#define N 32  // note` commented out the rest of every line that used N;
 - macro parameters were substituted one at a time instead of simultaneously,
-  so MD5's `FF(d,a,b,c,…)` rounds wrote the wrong variable;
+  so MD5's `FF(d,a,b,c,...)` rounds wrote the wrong variable;
 - arm64's `[fp, #-off]` immediate is a *signed* 9-bit field and we were masking
   it, so every function with more than 256 bytes of frame read the wrong local;
 - `uint8_t` was a typedef for signed `char`, so AES printed a screenful of `f`s;
@@ -324,12 +328,12 @@ targets because the interpreter does not model addressing modes:
 - and a struct passed by value was copied through the registers the *later*
   arguments were still sitting in.
 
-`prd.md` §6 E-45 and E-46 retain the full list. The lesson is not that real code
-is harder — it is that real code leans on the type system, the ABI, the
+`prd.md` Section 6 E-45 and E-46 retain the full list. The lesson is not that real code
+is harder -- it is that real code leans on the type system, the ABI, the
 encoder and the library *at the same time*, and a probe we write ourselves
 leans on one of them at a time.
 
-## 六、C99 覆盖
+## Section 6: C99 Coverage
 
 <!-- c99-ledger:begin -->
 Clause coverage (historical c99 clause ledger, one row per normative subclause of
@@ -346,7 +350,7 @@ ISO/IEC 9899:1999 + TC1-TC3, WG14 N1256; headings and informative clauses are ex
 This table is frozen historical text from the pre-0.0.43 clause ledger.
 The current active coverage list is [tests/coverage.tsv](../tests/coverage.tsv).
 
-## 七、已知限制
+## Section 7: Known Limitations
 
 What this compiler does not do, so a reader does not have to find out by
 experiment.  Every line was measured against the shipped `unisacc.com`, and the
@@ -363,7 +367,7 @@ of 0.0.12 reported time lost on exactly these, documented nowhere.
 | `long double` is `double` | `sizeof(long double) == 8`; no extended precision | `printf("%d", (int)sizeof(long double))` |
 | Private calling convention between generated code | Not SysV / AAPCS64: arguments are pushed on the tape stack left to right, `r9` is the frame pointer, the result is in `rax`, the caller pops.  **Unstable** -- it follows the regmap and abi tables and external code must not rely on it.  Interop with outside code goes through libunisacc's carriers, not through this convention.  [prd W-16](../prd.md) | `examples/apps/xgui.c` writes a raw syscall stub by hand and must save `r9`, `rcx` and `r11`, because `r9` doubles as syscall argument 6 and `syscall` clobbers `rcx`/`r11` |
 | Windows product host calls remain a named boundary | `include/unisacc_ffi.h` has macOS, Linux and Windows loader branches. The reference Windows back end has conditional imports, but the current product route rejects `.hostaddr`/`.hostcall` by name until its Win64 bridge matches the reference; it must not emit a wrong image | a Windows program using `__hostcall` |
-| Missing C library surface | No `regex.h` or `strings.h`; `setjmp.h` is present with compiler intrinsics for `setjmp`/`longjmp`. In 0.0.20 (development): `struct timespec`, `clock_gettime`, `nanosleep`, `sleep`, `usleep`, `execl`/`execlp`/`execle`. 当前候选源码将 macOS `clock_gettime` 绑定至 libSystem，提供真正的 `CLOCK_MONOTONIC`，常量由 `exec/facts/clock-targets.tsv` 生成；两种 Mac 架构的原生收据齐备前不宣称资格通过。Linux 保持系统调用路径，Windows 保持 ABI 适配 shim。 Since 0.0.19 on Linux and macOS: sockets (`sys/socket.h`, `netinet/in.h`, `arpa/inet.h` IPv4, `netdb.h` without DNS, `sys/select.h`), processes, `sys/wait.h`, the full errno set and the time functions. Since 0.0.18 `sys/stat.h`, `fcntl.h`, `poll.h`, `termios.h`, `sys/ioctl.h`, `isatty` and `dirent.h` on macOS exist on Linux and macOS (kernel calls, no host libc); Windows refuses them by name. A minimal `unistd.h` (fd calls) arrived in 0.0.17; `locale.h` and `sys/types.h` in 0.0.13. | `#include <regex.h>` |
+| Missing C library surface | No `regex.h` or `strings.h`; `setjmp.h` is present with compiler intrinsics for `setjmp`/`longjmp`. In 0.0.20 (development): `struct timespec`, `clock_gettime`, `nanosleep`, `sleep`, `usleep`, `execl`/`execlp`/`execle`. Current candidate sources bind macOS `clock_gettime` to libSystem, providing real `CLOCK_MONOTONIC` with constants generated from `exec/facts/clock-targets.tsv`; qualification is not claimed until native receipts exist for both macOS architectures. Linux keeps the syscall path, and Windows keeps the ABI adapter shim. Since 0.0.19 on Linux and macOS: sockets (`sys/socket.h`, `netinet/in.h`, `arpa/inet.h` IPv4, `netdb.h` without DNS, `sys/select.h`), processes, `sys/wait.h`, the full errno set and the time functions. Since 0.0.18 `sys/stat.h`, `fcntl.h`, `poll.h`, `termios.h`, `sys/ioctl.h`, `isatty` and `dirent.h` on macOS exist on Linux and macOS (kernel calls, no host libc); Windows refuses them by name. A minimal `unistd.h` (fd calls) arrived in 0.0.17; `locale.h` and `sys/types.h` in 0.0.13. | `#include <regex.h>` |
 | Identifiers: 63 significant characters | C99 6.4.2.1 requires that many, and both front ends keep them.  **The C reference refuses a 64-character name** with `error: identifier too long (max 63 characters)` at its position, rather than truncating it -- truncation merged two distinct names that shared a prefix, and miniz's `tinfl_`/`tdefl_` families are exactly that shape.  The **product accepts arbitrary lengths** (E3 interns names by source position), so a program the reference rejects still compiles on the product; the asymmetry is deliberate, not a bug in either | a 64-character identifier: the reference exits 1 with that message at the name, the product compiles it |
 | Struct member count: 256 per struct | A limit separate from the table capacities below: one struct may hold at most 256 members.  Both front ends refuse a 257th, worded differently -- the reference prints `too many members` with no position, the product prints `error: not covered: structure member capacity` at the member | a struct with 257 members, then `s.m0 = 1` |
 | Shared table capacities are not deduplicated | The typedef, struct-tag and member tables are shared across translation units and **not deduplicated**: every unit re-registers the headers it includes, so N units of the same headers consume N times the entries.  Counted rather than guessed -- one unit of the miniz headers contributes ~91 typedefs, and three units crossed the old limit of 256.  The limits are now typedefs 1024, struct tags 512, members 4096 | compile the same header from three translation units and watch the typedef count climb |

@@ -1,14 +1,14 @@
-English | [中文](README_zh.md)
+English | [Chinese](README_zh.md)
 
 <!--
 maintenance: keep README.md and README_zh.md in lockstep: same section ids in the same order, same link targets, same table rows; edit both in the same commit.
 section correspondence (id -> English heading -> Chinese heading):
   what     -> unisacc            -> unisacc
-  builtin  -> Built-in capabilities -> 内置能力
-  download -> Download and verify -> 下载与校验
-  commands -> Common commands    -> 常用命令
-  index    -> Index              -> 索引
-  targets  -> Targets            -> 目标
+  builtin  -> Built-in capabilities
+  download -> Download and verify
+  commands -> Common commands
+  index    -> Index
+  targets  -> Targets
 -->
 
 <a id="what"></a>
@@ -21,7 +21,7 @@ We believe many existing C99 and POSIX projects can benefit from Rust's design i
 <a id="builtin"></a>
 ## Built-in capabilities
 
-Measured on the 0.0.90 public build (`unisacc 0.0.90`, APE 8991222 bytes, Linux x86-64 host; the POSIX and asm figures are 0.0.82 measurements not re-measured on 0.0.83 through 0.0.90, for the 0.0.83 fixes see [release/notes-0.0.83.md](release/notes-0.0.83.md), for 0.0.90 see [release/notes-0.0.90.md](release/notes-0.0.90.md)). Details: [prd.md 1](prd.md#1-unisacccom-是什么), [docs/readme-detail.md 二](docs/readme-detail.md#二使用手册命令选项头文件限制).
+Measured on the 0.0.90 public build (`unisacc 0.0.90`, APE 8991222 bytes, Linux x86-64 host; the POSIX and asm figures are 0.0.82 measurements not re-measured on 0.0.83 through 0.0.90, for the 0.0.83 fixes see [release/notes-0.0.83.md](release/notes-0.0.83.md), for 0.0.90 see [release/notes-0.0.90.md](release/notes-0.0.90.md)). Details: [prd.md (section 1)](prd.md), [docs/readme-detail.md (section 2)](docs/readme-detail.md).
 
 | Capability | What it is | Measured state and limits |
 |---|---|---|
@@ -75,7 +75,7 @@ sh ./unisacc.com tests/run.cx -- --smoke      # test entry; also --all, --list
 Reading order for newcomers (by role; every other file is on demand, not a front page):
 
 - Users: this page -> clauses and limits in [prd_spec.md](prd_spec.md), [prd_release.md](prd_release.md).
-- Contributors: this page -> [prd_arch.md](prd_arch.md) -> [prd.md 2 capability quick reference](prd.md#2-有什么功能已实现能力速查) -> for `.cx` read [prd_cx_spec.md](prd_cx_spec.md), structure questions in [prd_cx.md](prd_cx.md) -> terms in [docs/glossary.md](docs/glossary.md) -> current version in [plans/INDEX.md](plans/INDEX.md).
+- Contributors: this page -> [prd_arch.md](prd_arch.md) -> [prd.md (section 2, capability quick reference)](prd.md) -> for `.cx` read [prd_cx_spec.md](prd_cx_spec.md), structure questions in [prd_cx.md](prd_cx.md) -> terms in [docs/glossary.md](docs/glossary.md) -> current version in [plans/INDEX.md](plans/INDEX.md).
 - Agents: [AGENTS.md](AGENTS.md) -> [prd_mempalace.md](prd_mempalace.md) -> [prd_cx_spec.md](prd_cx_spec.md) -> [plans/devsvc.md](plans/devsvc.md); numbers in [prd_hist.md](prd_hist.md) and [docs/readme-detail.md](docs/readme-detail.md) are frozen, not current status.
 - Releasers: [prd_mempalace.md](prd_mempalace.md) -> [prd_release.md](prd_release.md) -> release tool rows in prd.md 2 -> current version plan in [plans/INDEX.md](plans/INDEX.md).
 
@@ -85,23 +85,23 @@ One hop to each destination. Link targets are Chinese documents; the anchors are
 |---|---|
 | Current status, thinking tree (read first every round) | [prd_mempalace.md](prd_mempalace.md) (formerly prd.md 9.1) |
 | Memory palace (the single index of all entry points) | [prd.md 9.2 entry index](prd.md) |
-| Build and chain tools, capability quick reference | [prd.md 2 capability quick reference](prd.md#2-有什么功能已实现能力速查) |
-| Tests, ratchets (13), batches | [prd.md 2.2 tests](prd.md#22-测试棘轮门禁批次)、[prd.md 7 test suite design](prd.md#7-测试套件设计)、[tests/README.md](tests/README.md) |
-| Structure: five layers, six slices, seven streams, eighteen nets, executor | [prd.md 3 structure](prd.md#3-结构组成unisacccom-的内部) |
+| Build and chain tools, capability quick reference | [prd.md (section 2, capability quick reference)](prd.md) |
+| Tests, ratchets (13), batches | [prd.md (section 2.2, tests)](prd.md), [prd.md (section 7, test suite design)](prd.md), [tests/README.md](tests/README.md) |
+| Structure: five layers, six slices, seven streams, eighteen nets, executor | [prd.md (section 3, structure)](prd.md) |
 | Architecture and how files relate | [prd_arch.md](prd_arch.md) |
-| Repository layout and "I want to do X, where do I go" | [prd.md §8.1](prd.md#repo-map) |
-| The cx language and cx-side structure | [prd_cx.md 0 cx core PRD](prd_cx.md#0-cx-核心-prd定稿-2026-11-12)、[cx/spec.md](cx/spec.md)、[docs/cx/prd.md](docs/cx/prd.md) |
-| cx design documents | [design-core](docs/cx/design-core.md)、[stability](docs/cx/stability.md)、[ref-cpython](docs/cx/ref-cpython.md)、[ref-node](docs/cx/ref-node.md)、[ref-quickjs](docs/cx/ref-quickjs.md)、[ref-rust](docs/cx/ref-rust.md) |
-| Release process and CI handbook | [prd_release.md 1 release chain](prd_release.md#1-发布链顺序即依赖)、[release/README.md](release/README.md) |
-| Past releases and history | [prd.md 9.2 entry index](prd.md)、[prd_hist.md](prd_hist.md) |
-| Toolchain internals (object files, assembler, linker) | [docs/toolchain.md](docs/toolchain.md)、[tools/kernels.md](tools/kernels.md)、[tools/packages.md](tools/packages.md) |
-| Formats and interoperability | [docs/tapebin-v1.md](docs/tapebin-v1.md)、[docs/host-interop.md](docs/host-interop.md)、[docs/glossary.md](docs/glossary.md) |
+| Repository layout and "I want to do X, where do I go" | [prd.md section 8.1](prd.md#repo-map) |
+| The cx language and cx-side structure | [prd_cx.md (section 0, cx core PRD)](prd_cx.md), [cx/spec.md](cx/spec.md), [docs/cx/prd.md](docs/cx/prd.md) |
+| cx design documents | [design-core](docs/cx/design-core.md), [stability](docs/cx/stability.md), [ref-cpython](docs/cx/ref-cpython.md), [ref-node](docs/cx/ref-node.md), [ref-quickjs](docs/cx/ref-quickjs.md), [ref-rust](docs/cx/ref-rust.md) |
+| Release process and CI handbook | [prd_release.md (section 1, release chain)](prd_release.md), [release/README.md](release/README.md) |
+| Past releases and history | [prd.md 9.2 entry index](prd.md), [prd_hist.md](prd_hist.md) |
+| Toolchain internals (object files, assembler, linker) | [docs/toolchain.md](docs/toolchain.md), [tools/kernels.md](tools/kernels.md), [tools/packages.md](tools/packages.md) |
+| Formats and interoperability | [docs/tapebin-v1.md](docs/tapebin-v1.md), [docs/host-interop.md](docs/host-interop.md), [docs/glossary.md](docs/glossary.md) |
 | Task board, ledger, workflow | [prd_mempalace.md](prd_mempalace.md) (the only coordination entry; `archive/agentwork-retire-2026-11/` is retired, history only) |
-| Agent working rules | [AGENTS.md](AGENTS.md#unisacc-工作规则) (`CLAUDE.md` is a symlink to it) |
-| Current version plan and release notes | [plans/INDEX.md](plans/INDEX.md) (current version plan row)、[release/README.md](release/README.md) |
+| Agent working rules | [AGENTS.md](AGENTS.md) (`CLAUDE.md` is a symlink to it) |
+| Current version plan and release notes | [plans/INDEX.md](plans/INDEX.md) (current version plan row), [release/README.md](release/README.md) |
 | Prior-work survey | [research/prior-art.md](research/prior-art.md) |
-| Detailed usage manual (Chinese) and known-limits reference: all options, headers, `-c`/`-S`/objects and archives | [docs/readme-detail.md 二](docs/readme-detail.md#二使用手册命令选项头文件限制)、[七](docs/readme-detail.md#七已知限制) |
-| Frozen historical notes (Chinese): decision-net tables, old test-suite table, corpus observations, C99 coverage table | [docs/readme-detail.md](docs/readme-detail.md) |
+| Detailed usage manual and known-limits reference: all options, headers, `-c`/`-S`/objects and archives | [docs/readme-detail.md (section 2, usage manual)](docs/readme-detail.md), [docs/readme-detail.md (section 7, known limits)](docs/readme-detail.md), Chinese original [docs/readme-detail_zh.md](docs/readme-detail_zh.md) |
+| Frozen historical notes: decision-net tables, old test-suite table, corpus observations, C99 coverage table | [docs/readme-detail.md](docs/readme-detail.md), Chinese original [docs/readme-detail_zh.md](docs/readme-detail_zh.md) |
 
 <a id="targets"></a>
 ## Targets

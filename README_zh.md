@@ -21,7 +21,7 @@ C99 编译器,六个目标 {Linux, macOS, Windows} x {x86-64, arm64}:自己的�
 <a id="builtin"></a>
 ## 内置能力
 
-以 0.0.90 公开件实测(`unisacc 0.0.90`,APE 8991222 字节,Linux x86-64 宿主;POSIX 与 asm 面数字为 0.0.82 实测,0.0.83 到 0.0.90 未重测,0.0.83 修复项见 [release/notes-0.0.83.md](release/notes-0.0.83.md),0.0.90 见 [release/notes-0.0.90.md](release/notes-0.0.90.md))。详见 [prd.md 1](prd.md#1-unisacccom-是什么)、[docs/readme-detail.md 二](docs/readme-detail.md#二使用手册命令选项头文件限制)。
+以 0.0.90 公开件实测(`unisacc 0.0.90`,APE 8991222 字节,Linux x86-64 宿主;POSIX 与 asm 面数字为 0.0.82 实测,0.0.83 到 0.0.90 未重测,0.0.83 修复项见 [release/notes-0.0.83.md](release/notes-0.0.83.md),0.0.90 见 [release/notes-0.0.90.md](release/notes-0.0.90.md))。详见 [prd.md 1](prd.md)、[docs/readme-detail.md 二](docs/readme-detail.md#二使用手册命令选项头文件限制)。
 
 | 能力 | 是什么 | 实测现状与限制 |
 |---|---|---|
@@ -75,7 +75,7 @@ sh ./unisacc.com tests/run.cx -- --smoke      # 测试入口;另有 --all、--li
 新来者阅读顺序(按角色;其余文件按需查,不是首页):
 
 - 使用者:本页 -> 条款与限制查 [prd_spec.md](prd_spec.md)、[prd_release.md](prd_release.md)。
-- 贡献者:本页 -> [prd_arch.md](prd_arch.md) -> [prd.md 2 能力速查](prd.md#2-有什么功能已实现能力速查) -> 写 `.cx` 读 [prd_cx_spec.md](prd_cx_spec.md),结构疑难查 [prd_cx.md](prd_cx.md) -> 术语查 [docs/glossary.md](docs/glossary.md) -> 当前版本查 [plans/INDEX.md](plans/INDEX.md)。
+- 贡献者:本页 -> [prd_arch.md](prd_arch.md) -> [prd.md 2 能力速查](prd.md) -> 写 `.cx` 读 [prd_cx_spec.md](prd_cx_spec.md),结构疑难查 [prd_cx.md](prd_cx.md) -> 术语查 [docs/glossary.md](docs/glossary.md) -> 当前版本查 [plans/INDEX.md](plans/INDEX.md)。
 - 协作 agent:[AGENTS.md](AGENTS.md) -> [prd_mempalace.md](prd_mempalace.md) -> [prd_cx_spec.md](prd_cx_spec.md) -> [plans/devsvc.md](plans/devsvc.md);[prd_hist.md](prd_hist.md) 与 [docs/readme-detail.md](docs/readme-detail.md) 的数字已冻结,不当现行状态。
 - 发布者:[prd_mempalace.md](prd_mempalace.md) -> [prd_release.md](prd_release.md) -> prd.md 2 发布工具行 -> [plans/INDEX.md](plans/INDEX.md) 现行版本计划。
 
@@ -85,23 +85,23 @@ sh ./unisacc.com tests/run.cx -- --smoke      # 测试入口;另有 --all、--li
 |---|---|
 | 当前状态、思维树(每轮先读) | [prd_mempalace.md](prd_mempalace.md)(原 prd.md 9.1) |
 | 记忆宫殿(全部入口的唯一索引) | [prd.md 9.2 入口索引](prd.md) |
-| 构造与链工具、能力速查 | [prd.md 2 能力速查](prd.md#2-有什么功能已实现能力速查) |
-| 测试、棘轮(13 项)、批次 | [prd.md 2.2 测试](prd.md#22-测试棘轮门禁批次)、[prd.md 7 测试套件设计](prd.md#7-测试套件设计)、[tests/README.md](tests/README.md) |
-| 结构五层、六片、七流、十八网、执行器 | [prd.md 3 结构组成](prd.md#3-结构组成unisacccom-的内部) |
+| 构造与链工具、能力速查 | [prd.md 2 能力速查](prd.md) |
+| 测试、棘轮(13 项)、批次 | [prd.md 2.2 测试](prd.md)、[prd.md 7 测试套件设计](prd.md)、[tests/README.md](tests/README.md) |
+| 结构五层、六片、七流、十八网、执行器 | [prd.md 3 结构组成](prd.md) |
 | 架构与文件关系 | [prd_arch.md](prd_arch.md) |
-| 仓库目录与"我想做 X 去哪里" | [prd.md §8.1](prd.md#repo-map) |
-| cx 语言与 cx 侧结构 | [prd_cx.md 0 cx 核心 PRD](prd_cx.md#0-cx-核心-prd定稿-2026-11-12)、[cx/spec.md](cx/spec.md)、[docs/cx/prd.md](docs/cx/prd.md) |
+| 仓库目录与"我想做 X 去哪里" | [prd.md 8.1 节](prd.md#repo-map) |
+| cx 语言与 cx 侧结构 | [prd_cx.md 0 cx 核心 PRD](prd_cx.md)、[cx/spec.md](cx/spec.md)、[docs/cx/prd.md](docs/cx/prd.md) |
 | cx 设计文档 | [design-core](docs/cx/design-core.md)、[stability](docs/cx/stability.md)、[ref-cpython](docs/cx/ref-cpython.md)、[ref-node](docs/cx/ref-node.md)、[ref-quickjs](docs/cx/ref-quickjs.md)、[ref-rust](docs/cx/ref-rust.md) |
-| 发布流程与 CI 手册 | [prd_release.md 1 发布链](prd_release.md#1-发布链顺序即依赖)、[release/README.md](release/README.md) |
+| 发布流程与 CI 手册 | [prd_release.md 1 发布链](prd_release.md)、[release/README.md](release/README.md) |
 | 往期发布与历史记录 | [prd.md 9.2 入口索引](prd.md)、[prd_hist.md](prd_hist.md) |
 | 工具链内部(目标文件、汇编、链接) | [docs/toolchain.md](docs/toolchain.md)、[tools/kernels.md](tools/kernels.md)、[tools/packages.md](tools/packages.md) |
 | 格式与互操作 | [docs/tapebin-v1.md](docs/tapebin-v1.md)、[docs/host-interop.md](docs/host-interop.md)、[docs/glossary.md](docs/glossary.md) |
 | 任务看板、账本、工作流 | [prd_mempalace.md](prd_mempalace.md)(唯一协同入口;`archive/agentwork-retire-2026-11/` 已退役,仅作历史) |
-| agent 工作规则 | [AGENTS.md](AGENTS.md#unisacc-工作规则)(`CLAUDE.md` 是其软链) |
+| agent 工作规则 | [AGENTS.md](AGENTS.md)(`CLAUDE.md` 是其软链) |
 | 当前版本计划与发布说明 | [plans/INDEX.md](plans/INDEX.md)(现行版本计划行)、[release/README.md](release/README.md) |
 | 先验工作综述 | [research/prior-art.md](research/prior-art.md) |
-| 详细使用手册(中文)与已知限制:全部选项、头文件、`-c`/`-S`/对象与归档 | [docs/readme-detail.md 二](docs/readme-detail.md#二使用手册命令选项头文件限制)、[七](docs/readme-detail.md#七已知限制) |
-| 冻结的历史说明(中文):决策网表、旧测试套件表、语料观测、C99 覆盖表 | [docs/readme-detail.md](docs/readme-detail.md) |
+| 详细使用手册与已知限制:全部选项、头文件、`-c`/`-S`/对象与归档 | [docs/readme-detail.md 二](docs/readme-detail.md)、[docs/readme-detail.md 七](docs/readme-detail.md),中文原文 [docs/readme-detail_zh.md](docs/readme-detail_zh.md) |
+| 冻结的历史说明:决策网表、旧测试套件表、语料观测、C99 覆盖表 | [docs/readme-detail.md](docs/readme-detail.md),中文原文 [docs/readme-detail_zh.md](docs/readme-detail_zh.md) |
 
 <a id="targets"></a>
 ## 目标
