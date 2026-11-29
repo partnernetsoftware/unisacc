@@ -1,4 +1,4 @@
-/* check-cx-deflate.cx -- checks cx/text/deflate.cx: cx tools/check-cx-deflate.cx
+/* check-cx-deflate.cx -- checks text.deflate: cx tools/check-cx-deflate.cx
    Each case compresses with dz_gzip, has the system's gzip -dc decompress the member,
    and compares the bytes (the oracle is outside this tree). Also: the bound refusal,
    the stored fallback on incompressible bytes, a ratio floor on source text, and the
@@ -20,31 +20,41 @@ static unsigned char gzb[BIG];
 static int bad, okn;
 
 static void ok(int c, const char *name, const char *note) {
-    printf("  %s  %s%s%s\n", c ? "ok  " : "FAIL", name, note && note[0] ? ": " : "", note ? note : "");
+    printf("%s\t%s%s%s\n", c ? "PASS" : "FAIL", name, note && note[0] ? ": " : "", note ? note : "");
     if (c) okn++; else bad++;
 }
 
 /* compress IN[0..n), decompress with gzip -dc, compare; the member size into *gn */
-static int round_trip(const char *name, const unsigned char *in, long n, long *gn) {
-    char path[256], note[160];
+static int gzip_matches(const char *name, const unsigned char *in, long n, long *gn,
+                        char *note, size_t cap) {
+    char path[256];
     char *av[] = { "gzip", "-dc", path, 0 };
     char *back = 0;
     size_t bn = 0;
     long k = dz_gzip(in, n, gzb, (long)sizeof gzb);
     int rc;
     *gn = k;
-    if (k < 0 || k > dz_gzip_bound(n)) { ok(0, name, "dz_gzip refused or overran its bound"); return 0; }
-    if (cx_fmt(path, sizeof path, "%s/%s.gz", DIR, name)) { ok(0, name, "path too long"); return 0; }
-    if (cx_write(path, (const char *)gzb, (size_t)k) != 0) { ok(0, name, "cannot write the member"); return 0; }
-    rc = cx_runv_timeout(av, 20, &back, &bn);
-    if (rc != 0 || (long)bn != n || (n && !tx_same((const char *)in, n, back, (long)bn))) {
-        if (cx_fmt(note, sizeof note, "gzip -dc rc=%d, %ld bytes back of %ld", rc, (long)bn, n)) note[0] = 0;
-        ok(0, name, note);
+    const char *reason = 0;
+    if (k < 0 || k > dz_gzip_bound(n)) reason = "dz_gzip refused or overran its bound";
+    else if (cx_fmt(path, sizeof path, "%s/%s.gz", DIR, name)) reason = "path too long";
+    else if (cx_write(path, (const char *)gzb, (size_t)k) != 0) reason = "cannot write the member";
+    if (reason) {
+        if (cx_fmt(note, cap, "%s", reason)) note[0] = 0;
         return 0;
     }
-    if (cx_fmt(note, sizeof note, "%ld -> %ld bytes", n, k)) note[0] = 0;
-    ok(1, name, note);
-    return 1;
+    rc = cx_runv_timeout(av, 20, &back, &bn);
+    int same = rc == 0 && (long)bn == n && (!n || (back && tx_same((const char *)in, n, back, (long)bn)));
+    free(back);
+    if (!same) {
+        if (cx_fmt(note, cap, "gzip -dc rc=%d, %ld bytes back of %ld", rc, (long)bn, n)) note[0] = 0;
+    } else if (cx_fmt(note, cap, "%ld -> %ld bytes", n, k)) note[0] = 0;
+    return same;
+}
+
+static void round_trip(const char *name, const unsigned char *in, long n, long *gn) {
+    char note[160];
+    int same = gzip_matches(name, in, n, gn, note, sizeof note);
+    ok(same, name, note);
 }
 
 int main(void) {
@@ -72,10 +82,15 @@ int main(void) {
 
     {
         size_t n = 0;
-        char *src = cx_read("cx/text/deflate.cx", &n);
-        if (!src) ok(0, "source-text", "cannot read cx/text/deflate.cx");
-        else if (round_trip("source-text", (const unsigned char *)src, (long)n, &gn))
-            ok(gn * 100 < (long)n * 40, "source-text ratio under 40%", "");
+        /* cxroot.tsv maps text.deflate to this implementation. */
+        const char *source = "ext/textx/deflate.cx";
+        char *src = cx_read(source, &n);
+        char note[160];
+        int matches = src && n && gzip_matches("source-text", (const unsigned char *)src, (long)n, &gn, note, sizeof note);
+        if (!src || !n) ok(0, "source-text", source);
+        else if (!matches) ok(0, "source-text", note);
+        else ok(gn * 100 < (long)n * 40, "source-text", "round trip and ratio under 40%");
+        free(src);
     }
     {
         /* the largest input: unisacc.com, present in every checkout (no hidden dependency on a
