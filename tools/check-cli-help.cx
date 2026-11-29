@@ -1,0 +1,192 @@
+/* Run against a candidate built from the same driver sources: PRODUCT ROOT.
+   --local exercises the formatter and real cxc_step for bounded point mutants. */
+#pragma unisa use driver.cli
+#pragma unisa use cxlib.netpack
+#pragma unisa use cxlib.ckassert
+#pragma unisa use text.text
+#pragma unisa use sys.io
+
+enum { HELP_ROWS = 128, HELP_CAP = 8192 };
+static int failures;
+static const char *product;
+
+static void expect(int ok, const char *name) {
+    ck(ok, name);
+    if (!ok) failures++;
+}
+
+static int ascii(const char *bytes, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = bytes[i];
+        if (c != '\t' && c != '\n' && (c < 32 || c > 126)) return 0;
+    }
+    return 1;
+}
+
+static int help_row_form(const char *name, int form, const char *tail, const char *end) {
+    if (form == CXC_NONE) return tail == end;
+    if (form == CXC_INLINE) return tail < end && !memchr(tail, ' ', end - tail);
+    if (tail == end || *tail != ' ') return 0;
+    const char *value = tail + 1;
+    const char *comma = memchr(value, ',', end - value);
+    const char *value_end = comma ? comma : end;
+    long value_n = value_end - value;
+    if (!value_n || memchr(value, ' ', value_n)) return 0;
+    if (form == CXC_NEXT) return !comma;
+    if (!comma || comma + 2 >= end || comma[1] != ' ') return 0;
+    const char *joined = comma + 2;
+    long name_n = strlen(name);
+    if (end - joined != name_n + value_n + (form == CXC_EQUALS) ||
+        memcmp(joined, name, name_n)) return 0;
+    joined += name_n;
+    if (form == CXC_EQUALS && *joined++ != '=') return 0;
+    return !memcmp(joined, value, value_n);
+}
+
+static int help_row_option(const char *line, const char *end, int *row) {
+    for (int i = 0; cxc_option_name(i); i++) {
+        const char *name = cxc_option_name(i);
+        size_t n = strlen(name);
+        if ((size_t)(end - line) >= n && !memcmp(line, name, n) &&
+            help_row_form(name, cxc_option_form(i), line + n, end)) {
+            *row = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void verify_rows(const char *help) {
+    int hits[HELP_ROWS] = {0}, all_listed = 1, all_known = 1, unique = 1;
+    for (const char *p = help; *p; ) {
+        const char *end = strchr(p, '\n');
+        if (!end) { all_known = 0; break; }
+        if (end - p > 3 && p[0] == ' ' && p[1] == ' ' && p[2] == '-') {
+            const char *tab = memchr(p, '\t', end - p);
+            int row = -1;
+            if (!tab || tab + 1 == end || !help_row_option(p + 2, tab, &row) || row >= HELP_ROWS) {
+                all_known = 0;
+            } else {
+                hits[row]++;
+            }
+        }
+        p = end + 1;
+    }
+    for (int i = 0; cxc_option_name(i); i++) {
+        if (i >= HELP_ROWS || !hits[i]) {
+            sy_printf("CLI_HELP_MISSING\t%s\n", cxc_option_name(i));
+            all_listed = 0;
+        } else if (hits[i] != 1) unique = 0;
+    }
+    expect(all_listed, "parser-options-listed");
+    expect(all_known, "documented-options-known");
+    expect(unique, "one-line-per-option");
+}
+
+static int invoke(char **argv, np_result *out) {
+    char why[256]={0};
+    if (np_run(argv, 0, 0, 3, out, why, sizeof why) || out->residue) {
+        sy_eprintf("check-cli-help: %s\n", why);
+        return 0;
+    }
+    return 1;
+}
+
+static int accepts(const char *option, const char *operand) {
+    char *argv[] = {"sh", (char *)product, (char *)option, (char *)operand, "--help", 0};
+    if (!operand) { argv[3] = argv[4]; argv[4] = 0; }
+    int rc = 0;
+    const char *out = "Usage: unisacc ";
+    const char *err = 0;
+    if (tx_eqz(option, "--version") || tx_eqz(option, "-version")) out = "unisacc ";
+    if (tx_eqz(option, "--")) { rc = 1; out = 0; err = "expected a C source file"; }
+    if (tx_eqz(option, "--strict-resource-flow")) {
+        rc = 2; out = 0; err = "--strict-resource-flow needs --resource-ledger DIR";
+    }
+    if (tx_eqz(option, "--resource-ledger")) {
+        argv[3] = 0;
+        rc = 2; out = 0; err = "--resource-ledger needs DIR";
+    }
+    np_result result={0};
+    int ok = invoke(argv, &result) && result.rc == rc &&
+             (out ? result.out && !strncmp(result.out, out, strlen(out)) && !result.errn :
+                    !result.outn && result.err && strstr(result.err, err));
+    np_free(&result);
+    if (!ok) sy_printf("CLI_HELP_REJECTED\t%s\n", option);
+    return ok;
+}
+
+static void verify_live_parser(void) {
+    int accepted = 1;
+    for (int i = 0; cxc_option_name(i); i++) {
+        const char *name = cxc_option_name(i);
+        int form = cxc_option_form(i);
+        if (form != CXC_INLINE && !accepts(name, form == CXC_NONE ? 0 : "probe")) accepted = 0;
+        if (form == CXC_JOIN || form == CXC_EQUALS || form == CXC_INLINE) {
+            char spelling[128];
+            if (cx_fmt(spelling, sizeof spelling, "%s%sprobe", name, form == CXC_EQUALS ? "=" : "") ||
+                !accepts(spelling, 0)) accepted = 0;
+        }
+    }
+    expect(accepted, "documented-options-accepted");
+    char *bad[] = {"sh", (char *)product, "-h", "--help", 0};
+    np_result r={0};
+    expect(invoke(bad, &r) && r.rc == 1 && !r.outn && r.err && strstr(r.err, "option not migrated"),
+           "short-h-remains-unknown");
+    np_free(&r);
+}
+
+static void verify_local_parser(void) {
+    CxcState opts={0};
+    char why[96], *argv[]={"unisacc","-Werror",0};
+    int index=1;
+    expect(cxc_step(&opts, argv, 2, &index, why, sizeof why)==0 && index==2 && opts.werror,
+           "documented-options-accepted");
+}
+
+static void outside_scope(const char *root) {
+    char *scan[]={"git","grep","--no-index","-l","-i","-e","usage:","--","tools/*.cx",0};
+    np_result r={0}; char why[256]={0};
+    sy_printf("UNMEASURED\tcx wrapper\nUNMEASURED\tstandalone unisacc.com wrapper dispatch\n");
+    int ok=!np_run(scan,root,0,5,&r,why,sizeof why) && (r.rc==0||r.rc==1) && !r.residue;
+    if (ok && r.out) {
+        for (char *p=r.out; *p;) {
+            char *end=strchr(p,'\n');
+            if (!end) { ok=0; break; }
+            *end=0;
+            if (!strncmp(p,"tools/",6) && !strchr(p+6,'/')) sy_printf("UNMEASURED\t%s\n",p);
+            p=end+1;
+        }
+    }
+    expect(ok,"outside-scope-usage-inventory");
+    np_free(&r);
+}
+
+int main(int argc, char **argv) {
+    int local=argc==2 && tx_eqz(argv[1],"--local");
+    if (!local && (argc!=3 || argv[1][0]!='/' || argv[2][0]!='/')) return 2;
+    char generated[HELP_CAP];
+    if (cxc_help_text(generated,sizeof generated)) return 2;
+    expect(ascii(generated,strlen(generated)), "ascii-english-help");
+    expect(strstr(generated,"ISO C99 with TC1-TC3") &&
+           strstr(generated,"\nDiagnostic, non-stable:\n") &&
+           strstr(generated,"-std=DIALECT\tAccepted and ignored.") &&
+           strstr(generated,"-libneed\tLegacy alias of -ftrim-libc.") &&
+           strstr(generated,"\n  --emit-host-symbols FILE\t"), "contract-text");
+    if (local) {
+        verify_rows(generated);
+        verify_local_parser();
+    } else {
+        product=argv[1];
+        char *help[]={"sh",(char *)product,"--help",0};
+        np_result r={0};
+        if (!invoke(help,&r) || r.rc || !r.out || r.errn) { np_free(&r); return 2; }
+        expect(r.outn==strlen(generated) && !memcmp(r.out,generated,r.outn),"driver-prints-generated-help");
+        verify_rows(r.out);
+        verify_live_parser();
+        outside_scope(argv[2]);
+        np_free(&r);
+    }
+    sy_printf("CHECK_CLI_HELP\tfailed=%d\n",failures);
+    return failures?1:0;
+}

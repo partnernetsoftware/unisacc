@@ -83,13 +83,11 @@
    main's argv under the host warning set. Borrowing is the contract,
    not a const qualifier.
 
-   cxc_default_run scans argv[1..argc). A "--" ends the scan. A single
-   letter o, b, t, S, c, E, or M is a mode flag, as are the exact words
-   -run, -dump-tokens, --tapebin, --version, and -version. The exact
-   words --models, -I, -iquote, -D, -U, -include, -MF, -MT, -MQ,
-   --emit-host-symbols skip the following slot
-   without reading it, so that slot cannot itself count as a mode flag.
-   -DFOO, -Ifoo, and -iquotepath do not skip. With no mode flag, runit
+   cxc_default_run scans argv[1..argc). A "--" ends the scan. The option
+   table marks mode flags and the options whose separate operand is
+   skipped without reading it. Joined operands do not skip a slot.
+   An unrecognized word beginning with -o, -b, -t, -S, -c, -E or -M
+   retains the historical non-run diagnostic route. With no mode flag, runit
    and defrun become 1. A mode flag leaves runit and defrun unchanged,
    so an explicit -run does not set defrun. --force-origin, -funit,
    --help, and -Werror are not mode flags. Every successful call also
@@ -145,22 +143,7 @@
    Success clears why when the buffer is usable. Return 1 does not. */
 #pragma unisa module cli
 
-/* Bounded z-string comparison, replacing the unbounded strcmp/strncmp.  A z-string
-   is read at most CXC_ZCAP bytes; a missing terminator compares unequal.  The
-   ceiling is the argument-length bound check-driver-cli already uses for tx_eq,
-   so a command-line token longer than it never matches a built-in option. */
-enum { CXC_ZCAP = 1 << 20 };
-
-static int cxc_eqz(const char *a, const char *b) {
-    long i;
-    if (!a || !b) return a == b;
-    for (i = 0; i < CXC_ZCAP; i++) {
-        if (a[i] != b[i]) return 0;
-        if (!a[i]) return 1;
-    }
-    return 0;
-}
-
+/* Read at most the option's prefix length from the borrowed argument. */
 static int cxc_prefixz(const char *a, const char *lit, int n) {
     long i;
     if (!a || !lit || n < 0) return 0;
@@ -246,11 +229,203 @@ static int cxc_ok(char *why, long whycap) {
     return 0;
 }
 
-static int cxc_skips(const char *a) {
-    return cxc_eqz(a, "--models") || cxc_eqz(a, "--nn-dir") || cxc_eqz(a, "-I") || cxc_eqz(a, "-iquote")
-        || cxc_eqz(a, "-D") || cxc_eqz(a, "-U") || cxc_eqz(a, "-include")
-        || cxc_eqz(a, "-MF") || cxc_eqz(a, "-MT") || cxc_eqz(a, "-MQ")
-        || cxc_eqz(a, "--emit-host-symbols");
+enum {
+    CXC_HELP, CXC_VERSION, CXC_STOP, CXC_RUN, CXC_WARM, CXC_OUT, CXC_OBJECT,
+    CXC_ASM, CXC_PP, CXC_TOKENS, CXC_TARGET, CXC_BUILD, CXC_TAPE,
+    CXC_OPT0, CXC_OPT1, CXC_OPT2, CXC_INCLUDE_DIR, CXC_QUOTE_DIR, CXC_INCLUDE,
+    CXC_NOSTD, CXC_DEFINE, CXC_UNDEF, CXC_WARN, CXC_WERROR, CXC_ERROR_LIMIT,
+    CXC_DEPONLY, CXC_DEPS, CXC_DEPFILE, CXC_DEPTARGET, CXC_DEPQUOTE, CXC_PHONY,
+    CXC_FUNIT, CXC_TAPEBIN, CXC_TRIM, CXC_KEEP_LIBC, CXC_MODELS,
+    CXC_NN_DIR, CXC_NO_NN, CXC_ORIGIN, CXC_SYMBOLS, CXC_IGNORE,
+    CXC_LIB, CXC_LIB_DIR, CXC_LANG, CXC_PLAN, CXC_INTERFACE, CXC_FLOW, CXC_LEDGER
+};
+enum { CXC_NONE, CXC_NEXT, CXC_JOIN, CXC_EQUALS, CXC_INLINE };
+enum { CXC_MODE = 1, CXC_SKIP = 2, CXC_DIAG = 4 };
+
+typedef struct {
+    const char *name;
+    const char *value;
+    const char *help;
+    int action;
+    int form;
+    int flags;
+} CxcOption;
+
+static const CxcOption cxc_options[] = {
+    {"--help", 0, "Print this help and exit.", CXC_HELP, CXC_NONE, 0},
+    {"--version", 0, "Print the compiler version and exit.", CXC_VERSION, CXC_NONE, CXC_MODE},
+    {"-version", 0, "Legacy alias of --version.", CXC_VERSION, CXC_NONE, CXC_MODE},
+    {"-run", 0, "Compile in memory and run. This is the default without a mode option.", CXC_RUN, CXC_NONE, CXC_MODE},
+    {"--warm", 0, "Populate the run cache without executing the program.", CXC_WARM, CXC_NONE, CXC_MODE},
+    {"-o", "FILE", "Write output to FILE.", CXC_OUT, CXC_JOIN, CXC_MODE},
+    {"-c", 0, "Compile to a unit object file for the selected target.", CXC_OBJECT, CXC_NONE, CXC_MODE},
+    {"-S", 0, "Emit assembly or tape for the selected target.", CXC_ASM, CXC_NONE, CXC_MODE},
+    {"-E", 0, "Preprocess only.", CXC_PP, CXC_NONE, CXC_MODE},
+    {"-dump-tokens", 0, "Lex the input and print typed tokens.", CXC_TOKENS, CXC_NONE, CXC_MODE},
+    {"--target", "TARGET", "Select a target without overriding -E, -S or -c.", CXC_TARGET, CXC_EQUALS, CXC_MODE|CXC_SKIP},
+    {"-b", "TARGET", "Build a native executable, or select the target after -c or -S.", CXC_BUILD, CXC_NEXT, CXC_MODE},
+    {"-t", "TARGET", "Select tape or assembly output for TARGET.", CXC_TAPE, CXC_NEXT, CXC_MODE},
+    {"-O", 0, "Select optimization level 1.", CXC_OPT1, CXC_NONE, 0},
+    {"-O0", 0, "Select optimization level 0.", CXC_OPT0, CXC_NONE, 0},
+    {"-O1", 0, "Select optimization level 1 (the default).", CXC_OPT1, CXC_NONE, 0},
+    {"-O2", 0, "Select optimization level 2.", CXC_OPT2, CXC_NONE, 0},
+    {"-O3", 0, "Alias of -O2.", CXC_OPT2, CXC_NONE, 0},
+    {"-Os", 0, "Alias of -O1.", CXC_OPT1, CXC_NONE, 0},
+    {"-I", "DIR", "Add DIR to the header search path.", CXC_INCLUDE_DIR, CXC_JOIN, CXC_SKIP},
+    {"-iquote", "DIR", "Add DIR to the quoted-include search path.", CXC_QUOTE_DIR, CXC_JOIN, CXC_SKIP},
+    {"-include", "FILE", "Read FILE before the source.", CXC_INCLUDE, CXC_NEXT, CXC_SKIP},
+    {"-nostdinc", 0, "Disable the built-in standard header search path.", CXC_NOSTD, CXC_NONE, 0},
+    {"-D", "NAME[=VALUE]", "Define a preprocessor macro.", CXC_DEFINE, CXC_JOIN, CXC_SKIP},
+    {"-U", "NAME", "Undefine a preprocessor macro.", CXC_UNDEF, CXC_JOIN, CXC_SKIP},
+    {"-Wall", 0, "Enable compiler warnings.", CXC_WARN, CXC_NONE, 0},
+    {"-Wextra", 0, "Alias of -Wall.", CXC_WARN, CXC_NONE, 0},
+    {"-Werror", 0, "Enable compiler warnings and treat them as errors.", CXC_WERROR, CXC_NONE, 0},
+    {"-ferror-limit=", "N", "Limit the number of reported errors.", CXC_ERROR_LIMIT, CXC_INLINE, 0},
+    {"-M", 0, "Print Make dependency rules without compiling.", CXC_DEPONLY, CXC_NONE, CXC_MODE},
+    {"-MM", 0, "Alias of -M.", CXC_DEPONLY, CXC_NONE, CXC_MODE},
+    {"-MD", 0, "Write Make dependency rules while compiling.", CXC_DEPS, CXC_NONE, CXC_MODE},
+    {"-MMD", 0, "Alias of -MD.", CXC_DEPS, CXC_NONE, CXC_MODE},
+    {"-MF", "FILE", "Write dependency rules to FILE.", CXC_DEPFILE, CXC_NEXT, CXC_MODE|CXC_SKIP},
+    {"-MT", "TARGET", "Set the Make dependency rule target.", CXC_DEPTARGET, CXC_NEXT, CXC_MODE|CXC_SKIP},
+    {"-MQ", "TARGET", "Like -MT, with Make special characters quoted.", CXC_DEPQUOTE, CXC_NEXT, CXC_MODE|CXC_SKIP},
+    {"-MP", 0, "Print phony dependency targets for included headers.", CXC_PHONY, CXC_NONE, CXC_MODE},
+    {"-funit", 0, "Use unit object output.", CXC_FUNIT, CXC_NONE, 0},
+    {"--tapebin", 0, "Emit binary tape.", CXC_TAPEBIN, CXC_NONE, CXC_MODE},
+    {"-ftrim-libc", 0, "Trim unused built-in libc functions (the default).", CXC_TRIM, CXC_NONE, 0},
+    {"-libneed", 0, "Legacy alias of -ftrim-libc.", CXC_TRIM, CXC_NONE, 0},
+    {"-fno-trim-libc", 0, "Keep all built-in libc functions.", CXC_KEEP_LIBC, CXC_NONE, 0},
+    {"--models", "PKG", "Load compiler models from PKG.", CXC_MODELS, CXC_NEXT, CXC_SKIP},
+    {"-g", 0, "Accepted and ignored. Debug information is not emitted.", CXC_IGNORE, CXC_NONE, 0},
+    {"-std=", "DIALECT", "Accepted and ignored. The language mode is fixed.", CXC_IGNORE, CXC_INLINE, 0},
+    {"-l", "LIB", "Request LIB for forwarded linking. Built-in libraries may be filtered.", CXC_LIB, CXC_JOIN, 0},
+    {"-L", "DIR", "Accepted and ignored. Does not add a linker search path.", CXC_LIB_DIR, CXC_JOIN, 0},
+    {"-x", "LANG", "Accepted and ignored. The input kind comes from the file.", CXC_LANG, CXC_JOIN, 0},
+    {"--", 0, "End compiler options and pass remaining arguments to the run program.", CXC_STOP, CXC_NONE, 0},
+    {"--nn-dir", "DIR", "Load external decision nets from DIR.", CXC_NN_DIR, CXC_EQUALS, CXC_DIAG|CXC_SKIP},
+    {"--no-external-nn", 0, "Disable external decision nets.", CXC_NO_NN, CXC_NONE, CXC_DIAG},
+    {"--force-origin", 0, "Accepted and ignored by the current driver.", CXC_ORIGIN, CXC_NONE, CXC_DIAG},
+    {"--emit-host-symbols", "FILE", "Emit host symbols with -S. Ignored with -c or -o.", CXC_SYMBOLS, CXC_NEXT, CXC_DIAG|CXC_SKIP},
+    {"-cx-plan", 0, "Print the CX unit plan.", CXC_PLAN, CXC_NONE, CXC_DIAG|CXC_MODE},
+    {"-cx-interface", 0, "Print the interface of one CX module.", CXC_INTERFACE, CXC_NONE, CXC_DIAG|CXC_MODE},
+    {"--strict-resource-flow", 0, "Enforce resource-flow contracts using a resource ledger.", CXC_FLOW, CXC_NONE, CXC_DIAG},
+    {"--resource-ledger", "DIR", "Load the resource ledger from DIR.", CXC_LEDGER, CXC_NEXT, CXC_DIAG}
+};
+
+static const CxcOption *cxc_option_at(int i) {
+    if (i < 0 || i >= (int)(sizeof cxc_options / sizeof cxc_options[0])) return 0;
+    return &cxc_options[i];
+}
+
+static int cxc_name_len(const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static const CxcOption *cxc_lookup(const char *word) {
+    const CxcOption *opt, *joined = 0;
+    if (!word || word[0] != '-') return 0;
+    for (int i = 0; (opt = cxc_option_at(i)); i++) {
+        if (word[1] != opt->name[1]) continue;
+        int n = cxc_name_len(opt->name);
+        if (!cxc_prefixz(word, opt->name, n)) continue;
+        if (!word[n]) return opt;
+        if (opt->form == CXC_JOIN || opt->form == CXC_INLINE ||
+            (opt->form == CXC_EQUALS && word[n] == '=')) joined = opt;
+    }
+    return joined;
+}
+
+/* Enumerate the spellings and operand forms for the driver contract check. */
+const char *cxc_option_name(int i) {
+    const CxcOption *opt = cxc_option_at(i);
+    return opt ? opt->name : 0;
+}
+
+int cxc_option_form(int i) {
+    const CxcOption *opt = cxc_option_at(i);
+    return opt ? opt->form : -1;
+}
+
+static int cxc_append(char **out, long *room, const char *s) {
+    while (*s) {
+        if (*room <= 1) return 1;
+        **out = *s++;
+        *out = *out + 1;
+        *room = *room - 1;
+    }
+    **out = 0;
+    return 0;
+}
+
+int cxc_help_text(char *out, long cap) {
+    const CxcOption *opt;
+    if (!out || cap < 1) return 1;
+    if (cxc_append(&out, &cap, "Usage: unisacc [OPTION]... FILE [-- ARG]...\n"
+           "Language: ISO C99 with TC1-TC3, plus the supported CX extensions.\n\nOptions:\n")) return 1;
+    for (int diagnostic = 0; diagnostic < 2; diagnostic++) {
+        if (diagnostic && cxc_append(&out, &cap, "\nDiagnostic, non-stable:\n")) return 1;
+        for (int i = 0; (opt = cxc_option_at(i)); i++) {
+            if (((opt->flags & CXC_DIAG) != 0) != diagnostic || !opt->help || !opt->help[0]) continue;
+            if (cxc_append(&out, &cap, "  ") || cxc_append(&out, &cap, opt->name)) return 1;
+            if (opt->value) {
+                if ((opt->form != CXC_INLINE && cxc_append(&out, &cap, " ")) ||
+                    cxc_append(&out, &cap, opt->value)) return 1;
+                if (opt->form == CXC_JOIN || opt->form == CXC_EQUALS) {
+                    if (cxc_append(&out, &cap, ", ") || cxc_append(&out, &cap, opt->name) ||
+                        (opt->form == CXC_EQUALS && cxc_append(&out, &cap, "=")) ||
+                        cxc_append(&out, &cap, opt->value)) return 1;
+                }
+            }
+            if (cxc_append(&out, &cap, "\t") || cxc_append(&out, &cap, opt->help) ||
+                cxc_append(&out, &cap, "\n")) return 1;
+        }
+    }
+    return 0;
+}
+
+int cxc_print_early(int kind, const char *version, int (*say)(const char *, const char *),
+                    int (*fail)(const char *)) {
+    if (kind == 11) return say("unisacc %s\n", version);
+    char help[8192];
+    if (cxc_help_text(help, sizeof help)) return fail("help text exceeds its buffer");
+    return say("%s", help);
+}
+
+int cxc_entry_word(const char *a) {
+    const CxcOption *opt = cxc_lookup(a);
+    if (!a) return 4;
+    if (!opt) return 0;
+    if (opt->action == CXC_VERSION) return 1;
+    if (opt->action == CXC_HELP) return 2;
+    if (opt->action == CXC_STOP) return 3;
+    return 0;
+}
+
+int cxc_entry_matches(const char *word, int kind) {
+    int entry = cxc_entry_word(word);
+    return (!(entry || (kind >= 11 && kind <= 13))) || kind == entry + 10;
+}
+
+int cxc_compat_word(const char *a) {
+    const CxcOption *opt = cxc_lookup(a);
+    if (opt && (opt->action == CXC_LIB || opt->action == CXC_LIB_DIR || opt->action == CXC_LANG))
+        return a[1];
+    return 0;
+}
+
+int cxc_inspect_word(const char *a) {
+    const CxcOption *opt = cxc_lookup(a);
+    if (opt && opt->action == CXC_PLAN) return 1;
+    if (opt && opt->action == CXC_INTERFACE) return 2;
+    return 0;
+}
+
+int cxc_resource_word(const char *a) {
+    const CxcOption *opt = cxc_lookup(a);
+    if (opt && opt->action == CXC_FLOW) return 1;
+    if (opt && opt->action == CXC_LEDGER) return 2;
+    return 0;
 }
 
 static int cxc_warm;
@@ -270,8 +445,9 @@ int cxc_warm_strip(int argc, char **argv) {
     if (!cxc_warm) return argc;
     wi = 1; wj = 1; ws = 0;
     while (wi < argc) {
-        if (argv[wi] && !ws && cxc_eqz(argv[wi], "--")) ws = 1;
-        if (!ws && argv[wi] && cxc_eqz(argv[wi], "--warm")) { wi = wi + 1; continue; }
+        const CxcOption *opt = ws ? 0 : cxc_lookup(argv[wi]);
+        if (opt && opt->action == CXC_STOP) ws = 1;
+        if (opt && opt->action == CXC_WARM) { wi = wi + 1; continue; }
         argv[wj] = argv[wi]; wj = wj + 1; wi = wi + 1;
     }
     if (wj < argc) argv[wj] = 0;
@@ -284,12 +460,6 @@ int cxc_warm_done(int stored_rc) {
     if (!stored_rc) return 0;
     sy_eprintf("unisacc: warm: run cache store failed\n");
     return 1;
-}
-
-static int cxc_mode_word(const char *a) {
-    return cxc_eqz(a, "--target") || cxc_prefixz(a, "--target=", 9)
-        || cxc_eqz(a, "-run") || cxc_eqz(a, "--warm") || cxc_eqz(a, "-dump-tokens") || cxc_eqz(a, "--tapebin")
-        || cxc_eqz(a, "--version") || cxc_eqz(a, "-version");
 }
 
 static int cxc_need(char **argv, int argc, int index, char **out) {
@@ -429,12 +599,16 @@ int cxc_default_run(CxcState *st, char **argv, int argc, char *why, long whycap)
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!a) return cxc_fail(5, "bad argument", why, whycap);
-        if (cxc_eqz(a, "--")) break;
-        if (a[0] != '-') continue;
-        if (a[1] == 'o' || a[1] == 'b' || a[1] == 't' || a[1] == 'S' || a[1] == 'c'
-            || a[1] == 'E' || a[1] == 'M') modeflag = 1;
-        if (cxc_mode_word(a)) modeflag = 1;
-        if (cxc_skips(a) || cxc_eqz(a, "--target")) i++;
+        const CxcOption *opt = cxc_lookup(a);
+        if (opt) {
+            if (opt->action == CXC_STOP) break;
+            if (opt->flags & CXC_MODE) modeflag = 1;
+            if ((opt->flags & CXC_SKIP) && !a[cxc_name_len(opt->name)]) i++;
+        } else if (a[0] == '-' && (a[1] == 'o' || a[1] == 'b' || a[1] == 't' ||
+                   a[1] == 'S' || a[1] == 'c' || a[1] == 'E' || a[1] == 'M')) {
+            /* Preserve the historical diagnostic route for malformed mode words. */
+            modeflag = 1;
+        }
     }
     if (!modeflag) {
         st->runit = 1;
@@ -452,61 +626,64 @@ int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long wh
         return cxc_fail(5, "bad argument", why, whycap);
     a = argv[*index];
     if (!a) return cxc_fail(5, "bad argument", why, whycap);
-    if (cxc_eqz(a, "-Wall") || cxc_eqz(a, "-Wextra")) {
+    const CxcOption *opt = cxc_lookup(a);
+    if (!opt) return 1;
+    int action = opt->action;
+    if (action == CXC_WARN) {
         st->warnings = 1;
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-Werror")) {
+    if (action == CXC_WERROR) {
         st->warnings = 1;
         st->werror = 1;
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-nostdinc")) {
+    if (action == CXC_NOSTD) {
         st->nostd = 1;
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-ftrim-libc") || cxc_eqz(a, "-libneed")) {
+    if (action == CXC_TRIM) {
         st->notrim = 0;
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-fno-trim-libc")) {
+    if (action == CXC_KEEP_LIBC) {
         st->notrim = 1;
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-run")) { st->runit = 1; *index = *index + 1; return cxc_ok(why, whycap); }
+    if (action == CXC_RUN) { st->runit = 1; *index = *index + 1; return cxc_ok(why, whycap); }
     /* --warm: -run that stores the image in the run cache and does not execute it. */
-    if (cxc_eqz(a, "--warm")) { st->runit = 1; cxc_warm = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "--force-origin")) { st->force_origin = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "--tapebin")) { st->emitbin = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-funit")) { st->funit = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-dump-tokens")) { st->mode = 4; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-E")) { st->mode = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-S") || cxc_eqz(a, "-c")) {
+    if (action == CXC_WARM) { st->runit = 1; cxc_warm = 1; *index = *index + 1; return cxc_ok(why, whycap); }
+    if (action == CXC_ORIGIN) { st->force_origin = 1; *index = *index + 1; return cxc_ok(why, whycap); }
+    if (action == CXC_TAPEBIN) { st->emitbin = 1; *index = *index + 1; return cxc_ok(why, whycap); }
+    if (action == CXC_FUNIT) { st->funit = 1; *index = *index + 1; return cxc_ok(why, whycap); }
+    if (action == CXC_TOKENS) { st->mode = 4; *index = *index + 1; return cxc_ok(why, whycap); }
+    if (action == CXC_PP) { st->mode = 1; *index = *index + 1; return cxc_ok(why, whycap); }
+    if (action == CXC_ASM || action == CXC_OBJECT) {
         st->mode = 2;
-        if (a[1] == 'c') st->sawc = 1;
+        if (action == CXC_OBJECT) st->sawc = 1;
         else st->sawS = 1;
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-MP")) { st->depphony = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-MD") || cxc_eqz(a, "-MMD")) {
+    if (action == CXC_PHONY) { st->depphony = 1; *index = *index + 1; return cxc_ok(why, whycap); }
+    if (action == CXC_DEPS) {
         if (!st->deps) st->deps = "";
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-M") || cxc_eqz(a, "-MM")) {
+    if (action == CXC_DEPONLY) {
         st->deponly = 1;
         st->mode = 1;
         if (!st->deps) st->deps = "";
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-MT") || cxc_eqz(a, "-MQ")) {
+    if (action == CXC_DEPTARGET || action == CXC_DEPQUOTE) {
         got = cxc_need(argv, argc, *index, &arg);
         if (got == 0) return cxc_fail(5, "missing dependency target", why, whycap);
         if (got < 0) return cxc_fail(5, "bad argument", why, whycap);
@@ -514,12 +691,12 @@ int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long wh
             || !st->deptargets || !st->depquoted)
             return cxc_fail(5, "dependency target capacity", why, whycap);
         st->deptargets[st->ndeptargets] = arg;
-        st->depquoted[st->ndeptargets] = a[2] == 'Q';
+        st->depquoted[st->ndeptargets] = action == CXC_DEPQUOTE;
         st->ndeptargets = st->ndeptargets + 1;
         *index = *index + 2;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "--emit-host-symbols")) {
+    if (action == CXC_SYMBOLS) {
         if (st->host_symbols_path) return cxc_fail(5, "invalid --emit-host-symbols argument", why, whycap);
         got = cxc_need(argv, argc, *index, &arg);
         if (got == 0) return cxc_fail(5, "invalid --emit-host-symbols argument", why, whycap);
@@ -528,7 +705,7 @@ int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long wh
         *index = *index + 2;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-MF")) {
+    if (action == CXC_DEPFILE) {
         got = cxc_need(argv, argc, *index, &arg);
         if (got == 0) return cxc_fail(5, "missing dependency output", why, whycap);
         if (got < 0) return cxc_fail(5, "bad argument", why, whycap);
@@ -536,7 +713,7 @@ int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long wh
         *index = *index + 2;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "--models")) {
+    if (action == CXC_MODELS) {
         got = cxc_need(argv, argc, *index, &arg);
         if (got == 0) return cxc_fail(5, "missing package", why, whycap);
         if (got < 0) return cxc_fail(5, "bad argument", why, whycap);
@@ -544,12 +721,12 @@ int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long wh
         *index = *index + 2;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "--no-external-nn")) {
+    if (action == CXC_NO_NN) {
         cxc_no_ext_nn = 1;
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "--nn-dir") || cxc_prefixz(a, "--nn-dir=", 9)) {
+    if (action == CXC_NN_DIR) {
         if (a[8] == '=') {
             arg = (char *)(a + 9);
             if (!arg[0]) return cxc_fail(5, "missing nn dir", why, whycap);
@@ -564,7 +741,7 @@ int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long wh
     }
     /* The long spelling selects a target without changing an explicit
        preprocessing, tape or object mode, regardless of option order. */
-    if (cxc_eqz(a, "--target") || cxc_prefixz(a, "--target=", 9)) {
+    if (action == CXC_TARGET) {
         if (a[8] == '=') {
             arg = (char *)(a + 9);
             if (!arg[0]) return cxc_fail(5, "missing target", why, whycap);
@@ -577,19 +754,19 @@ int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long wh
         *index = *index + (a[8] == '=' ? 1 : 2);
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-b") || cxc_eqz(a, "-t")) {
+    if (action == CXC_BUILD || action == CXC_TAPE) {
         int mode, image;
         got = cxc_need(argv, argc, *index, &arg);
         if (got == 0) return cxc_fail(5, "missing target", why, whycap);
         if (got < 0) return cxc_fail(5, "bad argument", why, whycap);
         /* -c/-S already chose compile or asm text. A later -b only names
            the target and must not turn that back into an image. */
-        if (a[1] == 'b' && (st->sawc || st->sawS)) {
+        if (action == CXC_BUILD && (st->sawc || st->sawS)) {
             st->target = arg;
             *index = *index + 2;
             return cxc_ok(why, whycap);
         }
-        mode = a[1] == 'b' ? 0 : 2;
+        mode = action == CXC_BUILD ? 0 : 2;
         image = mode == 0;
         st->mode = mode;
         st->explicit_image = image;
@@ -597,35 +774,26 @@ int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long wh
         *index = *index + 2;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-o")) {
-        got = cxc_need(argv, argc, *index, &arg);
-        if (got == 0) return cxc_fail(5, "missing output path", why, whycap);
-        if (got < 0) return cxc_fail(5, "bad argument", why, whycap);
+    if (action == CXC_OUT) {
+        got = cxc_arg(argv, argc, *index, a, 2, &arg, "missing output path", why, whycap);
+        if (got) return got;
         st->out = arg;
-        *index = *index + 2;
-        return cxc_ok(why, whycap);
+        return cxc_advance(index, a, 2, why, whycap);
     }
-    if (a[0] == '-' && a[1] == 'o' && a[2]) {
-        st->out = a + 2;
+    if (action == CXC_IGNORE) {
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-g") || cxc_prefixz(a, "-std=", 5)) {
+    if (action == CXC_OPT0 || action == CXC_OPT1 || action == CXC_OPT2) {
+        st->level = action - CXC_OPT0;
         *index = *index + 1;
         return cxc_ok(why, whycap);
     }
-    if (cxc_eqz(a, "-O")) { st->level = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-O0")) { st->level = 0; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-O1")) { st->level = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-O2") || cxc_eqz(a, "-O3")) { st->level = 2; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_eqz(a, "-Os")) { st->level = 1; *index = *index + 1; return cxc_ok(why, whycap); }
-    if (cxc_prefixz(a, "-ferror-limit=", 14)) return cxc_limit(st, index, a, why, whycap);
-    if (cxc_eqz(a, "-include")) return cxc_include(st, argv, argc, index, why, whycap);
-    if (cxc_prefixz(a, "-iquote", 7)) return cxc_quote(st, argv, argc, index, a, why, whycap);
-    if (cxc_eqz(a, "-I") || (a[0] == '-' && a[1] == 'I' && a[2]))
-        return cxc_incdir(st, argv, argc, index, a, why, whycap);
-    if (a[0] == '-' && (a[1] == 'D' || a[1] == 'U'))
-        return cxc_macro(st, argv, argc, index, a, why, whycap);
+    if (action == CXC_ERROR_LIMIT) return cxc_limit(st, index, a, why, whycap);
+    if (action == CXC_INCLUDE) return cxc_include(st, argv, argc, index, why, whycap);
+    if (action == CXC_QUOTE_DIR) return cxc_quote(st, argv, argc, index, a, why, whycap);
+    if (action == CXC_INCLUDE_DIR) return cxc_incdir(st, argv, argc, index, a, why, whycap);
+    if (action == CXC_DEFINE || action == CXC_UNDEF) return cxc_macro(st, argv, argc, index, a, why, whycap);
     return 1;
 }
 
