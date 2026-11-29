@@ -13,6 +13,7 @@
  * Drafts without decisions list pending judgments in human-review.tsv. The returned statuses
  * are 0 ready or phase complete, 1 human review, 2 invalid input, coverage gap or gate refusal.
  * check --coverage alone uses 1 to report gaps. replay-machine only checks archived machine columns.
+ * check --notes-format CANDIDATE.tsv SID STRICT.tsv NOTES.md checks notes only and never publishes.
  * --against replays the recorded freeze and compares to the stage commit, excluding later INDEX rows.
  * Stage publication uses a fresh destination. Check reads that destination without editing it. */
 #pragma unisa use cxlib.releasecandidate
@@ -267,7 +268,18 @@ static const char *tail_value(char *text,const char *prefix){
     return last;
 }
 static const char *sid,*warmname;
-static char stats[96];
+typedef struct {
+    const char *title,*identity,*freeze,*ape,*sid,*strict,*changes,*gaps,*summary;
+} NotesWords;
+static const NotesWords notes_words[]={
+    {"release notes","Release identity","Freeze commit","Candidate APE SHA256 (unisacc.com)",
+     "Source snapshot SID","Strict evidence","Product changes","Known gaps and unmeasured results",
+     "%d batches: PASS %d, FAIL %d, UNKNOWN %d, INVALID 0"},
+    {"发布说明","真实身份","冻结提交","发布 APE SHA256(unisacc.com)",
+     "源快照 SID","严格证据","产品改动","已知缺口",
+     "%d 批:PASS %d、FAIL %d、UNKNOWN %d、INVALID 0"}
+};
+static char stats[2][96];
 static void packed(const char *pack,const char *log){
     char *table=relative(pack,"candidate.tsv"),why[512];
     if(rcand_load(table,&cand,why,sizeof why)||strcmp(cand.ci_run_id,"0")||strcmp(cand.version,arg("version"))||strcmp(cand.commit,arg("freeze")))fail("PACK_CANDIDATE",table);
@@ -300,48 +312,172 @@ static void index_rows(void){
     if(k!=5)fail("MISSING_MILESTONE",arg("milestones"));
     evidence("INDEX.tsv",ix.p);
 }
+static const char *notes_line(const char *p,const char *prefix){
+    size_t n=strlen(prefix);
+    while(p&&*p){
+        if(!strncmp(p,prefix,n))return p+n;
+        p=strchr(p,'\n');if(p)p++;
+    }
+    return 0;
+}
+static const char *notes_heading(const char *text,const char *title){
+    char line[192];if(cx_fmt(line,sizeof line,"## %s\n",title))fail("HEADING",title);
+    return notes_line(text,line);
+}
+static int notes_text_has(const char *p,const char *phrase){
+    size_t n=strlen(phrase);
+    for(;*p;p++)if(*p==*phrase&&!strncmp(p,phrase,n))return 1;
+    return 0;
+}
 static void section(const char *text,const char *title){
-    char line[192];if(cx_fmt(line,sizeof line,"\n## %s\n",title))fail("HEADING",title);
-    const char *p=strstr(text,line);
+    const char *p=notes_heading(text,title);
     if(!p)fail("HUMAN_REQUIRED",title);
-    p+=strlen(line);while(*p==' '||*p=='\n'||*p=='\t')p++;
-    if(!*p||!strncmp(p,"## ",3)||!strncmp(p,"<待",4))fail("HUMAN_REQUIRED",title);
+    while(*p==' '||*p=='\n'||*p=='\t')p++;
+    if(!*p||!strncmp(p,"## ",3)||!strncmp(p,"<待",4)||!strncmp(p,"<TBD>",5)||
+       (!strncmp(p,"TBD",3)&&(p[3]=='\n'||p[3]=='\r'||!p[3])))fail("HUMAN_REQUIRED",title);
 }
 static const char *machine(const char *line,const char *label){
     char prefix[128];if(cx_fmt(prefix,sizeof prefix,"| %s | ",label))fail("NOTES_LABEL",label);
-    const char *p=strstr(line,prefix);
-    if(!p || (p!=line && p[-1]!='\n'))fail("NOTES_IDENTITY",label);
-    return p+strlen(prefix);
+    const char *p=notes_line(line,prefix);
+    if(!p)fail("NOTES_IDENTITY",label);
+    return p;
+}
+static int notes_style(const char *doc,const char *version,const char *name){
+    char title[128];
+    for(int i=0;i<2;i++){
+        if(cx_fmt(title,sizeof title,"# unisacc %s %s\n",version,notes_words[i].title))fail("NOTES_VERSION",name);
+        if(!strncmp(doc,title,strlen(title)))return i;
+    }
+    fail("NOTES_VERSION",name);
+    return 0;
+}
+static void notes_ascii(const char *doc,const char *name){
+    for(;*doc;doc++)if((unsigned char)*doc>127)fail("NOTES_ASCII",name);
+}
+static int history_notes_style(const char *doc){
+    if(!notes_heading(doc,"真实身份"))return 0;
+    if(!strcmp(cand.version,"0.1.10")&&notes_line(doc,"| 链提交 | "))return 10;
+    if(!strcmp(cand.version,"0.1.11")&&notes_line(doc,"| 正式链提交 C0b | "))return 11;
+    return 0;
+}
+static int note_code_value(const char *value,const char *expected,size_t n){
+    return value&&*value=='`'&&!strncmp(value+1,expected,n)&&value[n+1]=='`';
+}
+static int history_count(const char *word){
+    size_t n=strlen(word);
+    if(!n||n>4||strspn(word,"0123456789")!=n)fail("NOTES_COUNTS","historical SUMMARY count");
+    return atoi(word);
+}
+static void validate_history_notes(const char *doc,const char *strict,int era){
+    const char *freeze=notes_line(doc,era==10?"| 链提交 | ":"| 正式链提交 C0b | ");
+    const char *source=notes_line(strict,"# source=");
+    char rev[41]={0};
+    if(!source||strlen(source)<41||source[40]!=' '||!rcand_hex(source,40))fail("NOTES_FREEZE","historical source");
+    if(tx_copy(rev,sizeof rev,source,40))fail("NOTES_FREEZE","historical source");
+    if(!note_code_value(freeze,rev,40))fail("NOTES_FREEZE","historical chain commit");
+    const char *sid_value=notes_line(doc,era==10?"| `SOURCES_SID` | ":"| SOURCES_SID | ");
+    if(!note_code_value(sid_value,sid,64))fail("NOTES_IDENTITY","SOURCES_SID");
+    const char *ape=notes_line(doc,era==10?"| 候选 APE | `unisacc-next.com`,sha256 ":"| 候选 APE SHA-256 | ");
+    if(!note_code_value(ape,cand.sha[0],64))fail("NOTES_IDENTITY","historical APE SHA256");
+
+    /* Find the last SUMMARY in the archived fold and verify its identity and counters. */
+    const char *row=0,*next_row=strict;
+    while((next_row=notes_line(next_row,"SUMMARY\t"))){
+        row=next_row;
+        const char *end=strchr(next_row,'\n');
+        next_row=end?end+1:next_row+strlen(next_row);
+    }
+    char summary_line[2048],version[80],want[160],*columns[48];
+    if(!row||cx_fmt(version,sizeof version,"unisacc %s",cand.version))fail("NOTES_COUNTS","historical SUMMARY missing");
+    const char *end=strchr(row,'\n');
+    size_t length=end?(size_t)(end-row):strlen(row);
+    if(tx_copy(summary_line,sizeof summary_line,row,length))fail("NOTES_COUNTS","historical SUMMARY length");
+    int n=fields(summary_line,columns,48);
+    if(n<5||strcmp(item(columns,n,"ape_sha256="),cand.sha[0])||strcmp(item(columns,n,"version="),version))
+        fail("NOTES_COUNTS","historical SUMMARY candidate");
+    int total=history_count(item(columns,n,"batches=")),pass=history_count(item(columns,n,"PASS="));
+    int failed=history_count(item(columns,n,"FAIL=")),unknown=history_count(item(columns,n,"UNKNOWN="));
+    int invalid=history_count(item(columns,n,"INVALID="));
+    if(total!=pass+failed+unknown||invalid||(era==10&&unknown))fail("NOTES_COUNTS","historical totals");
+    const char *count=notes_line(doc,era==10?"最终严格证据由 ":"最终严格折叠共有 ");
+    if(era==10){
+        if(cx_fmt(want,sizeof want,"%d 批,PASS=%d,FAIL=%d,",total,pass,failed))fail("NOTES_COUNTS","historical format");
+        const char *end_of_line=count?strchr(count,'\n'):0;
+        while(count&&end_of_line&&count<end_of_line&&strncmp(count,want,strlen(want)))count++;
+        if(!count||!end_of_line||count+strlen(want)>end_of_line)fail("NOTES_COUNTS",want);
+    }else{
+        if(cx_fmt(want,sizeof want,"%d 批，%d 批 PASS、%d 批 FAIL、%d 批 UNKNOWN。",total,pass,failed,unknown)||
+           !count||strncmp(count,want,strlen(want)))fail("NOTES_COUNTS","historical 0.1.11 totals");
+    }
+    section(doc,era==10?"产品改动":"产品与发布工具改动");
+    section(doc,era==10?"已知缺口":"已知问题与未测范围");
+}
+static void validate_notes(const char *doc,const char *name,const char *strict){
+    int style=notes_style(doc,cand.version,name);
+    const NotesWords *w=&notes_words[style];
+    int historical=style?history_notes_style(doc):0;
+    if(historical){validate_history_notes(doc,strict,historical);return;}
+    if(!style)notes_ascii(doc,name);
+    if(!notes_text_has(doc,"NOT_QUALIFIED"))fail("NOTES_VERSION",name);
+    const char *labels[]={w->ape,w->sid,"pkg.bin","slice-win-arm64","SHA256SUMS"};
+    const char *hashes[]={cand.sha[0],sid,cand.sha[1],cand.sha[2],cand.sha[6]};
+    for(int j=0;j<5;j++){const char *v=machine(doc,labels[j]);if(strncmp(v,hashes[j],64)||rcand_hex(v+64,1))fail("NOTES_IDENTITY",labels[j]);}
+    char freeze[100];
+    if(cx_fmt(freeze,sizeof freeze,"| %s",w->freeze))fail("NOTES_LABEL",name);
+    const char *fp=notes_line(doc,freeze),*bar=fp?strchr(fp,'|'):0,*line_end=fp?strchr(fp,'\n'):0;
+    if(!bar||(line_end&&bar>line_end)||bar[1]!=' '||strncmp(bar+2,cand.commit,40))fail("NOTES_FREEZE",name);
+    const char *st=notes_heading(doc,w->strict);
+    int matched=0;
+    while(st&&*st&&strncmp(st,"## ",3)){
+        const char *end=strchr(st,'\n');
+        size_t n=end?(size_t)(end-st):strlen(st),length=strlen(stats[style]);
+        for(size_t i=0;i+length<=n;i++)if(!strncmp(st+i,stats[style],length))matched=1;
+        if(matched||!end)break;
+        st=end+1;
+    }
+    if(!matched)fail("NOTES_COUNTS",stats[style]);
+    section(doc,w->changes);section(doc,w->gaps);
+}
+static np_buf render_notes(const char *text,const char **values){
+    const char *tags[]={"version","freeze","ape","sid","pkg","win","sums","summary"};
+    int seen[8]={0};
+    np_buf rendered={0};
+    while(*text){
+        const char *start=strchr(text,'{');
+        if(!start){np_puts(&rendered,text);break;}
+        np_put(&rendered,text,(size_t)(start-text));
+        const char *end=strchr(start,'}');
+        int k=0;
+        if(end){
+            size_t n=(size_t)(end-start-1);
+            while(k<8&&(strlen(tags[k])!=n||strncmp(start+1,tags[k],n)))k++;
+        }else k=8;
+        if(k==8){np_put(&rendered,start,1);text=start+1;continue;}
+        np_puts(&rendered,values[k]);seen[k]=1;text=end+1;
+    }
+    for(int i=0;i<8;i++)if(!seen[i])fail("NOTES_MISSING_TOKEN",tags[i]);
+    return rendered;
 }
 static void notes(void){
-    const char *tags[]={"version","freeze","ape","sid","pkg","win","sums","summary"};
-    const char *vals[]={cand.version,cand.commit,cand.sha[0],sid,cand.sha[1],cand.sha[2],cand.sha[6],stats};
     const char *form=opt("notes-form");
-    const char *builtin="# unisacc {version} 发布说明\n\n整体裁决 NOT_QUALIFIED\n\n## 真实身份\n\n| 对象 | 身份 |\n|---|---|\n| 冻结提交 | {freeze} |\n| 发布 APE SHA256(unisacc.com) | {ape} |\n| 源快照 SID | {sid} |\n| pkg.bin | {pkg} |\n| slice-win-arm64 | {win} |\n| SHA256SUMS | {sums} |\n\n## 严格证据\n\n{summary}\n\n## 产品改动\n\n<待填写>\n\n## 已知缺口\n\n<待填写>\n";
+    char builtin[900];const NotesWords *w=&notes_words[0];
+    if(cx_fmt(builtin,sizeof builtin,
+       "# unisacc {version} %s\n\nOverall verdict: NOT_QUALIFIED\n\n## %s\n\n| Item | Identity |\n|---|---|\n| %s | {freeze} |\n| %s | {ape} |\n| %s | {sid} |\n| pkg.bin | {pkg} |\n| slice-win-arm64 | {win} |\n| SHA256SUMS | {sums} |\n\n## %s\n\n{summary}\n\n## %s\n\n<TBD>\n\n## %s\n\n<TBD>\n",
+       w->title,w->identity,w->freeze,w->ape,w->sid,w->strict,w->changes,w->gaps))fail("NOTES_TEMPLATE","overflow");
     const char *text=form?readtext(form):builtin;
-    for(int i=0;i<8;i++){
-        char token[40];if(cx_fmt(token,sizeof token,"{%s}",tags[i]))fail("TOKEN",tags[i]);
-        np_buf rendered={0};if(!strstr(text,token))fail("NOTES_MISSING_TOKEN",tags[i]);
-        np_replace(text,strlen(text),token,strlen(token),vals[i],strlen(vals[i]),-1,&rendered);text=rendered.p;
-    }
+    int style=notes_style(text,"{version}",form?form:"built-in notes");
+    const char *vals[]={cand.version,cand.commit,cand.sha[0],sid,cand.sha[1],cand.sha[2],cand.sha[6],stats[style]};
+    np_buf rendered=render_notes(text,vals);
     char name[96];if(cx_fmt(name,sizeof name,"release/notes-%s.md",cand.version))fail("NOTES_PATH",cand.version);
+    if(!style)notes_ascii(rendered.p,name);
     char *p=relative(outdir,name);
-    if(!checking && cx_write(p,text,strlen(text)))fail("WRITE",name);
+    if(!checking && cx_write(p,rendered.p,rendered.n))fail("WRITE",name);
+    free(rendered.p);
+    if(form)free((char *)text);
     if(!form && !checking){pending++;return;}
     gate_input(name);
     const char *docs[]={readtext(p),baseline?historical(name):0};
-    for(int i=0;i<2&&docs[i];i++){
-        const char *doc=docs[i];char title[128];
-        if(cx_fmt(title,sizeof title,"# unisacc %s 发布说明\n",cand.version)||strncmp(doc,title,strlen(title))||!strstr(doc,"NOT_QUALIFIED"))fail("NOTES_VERSION",name);
-        const char *labels[]={"发布 APE SHA256(unisacc.com)","源快照 SID","pkg.bin","slice-win-arm64","SHA256SUMS"};
-        const char *hashes[]={cand.sha[0],sid,cand.sha[1],cand.sha[2],cand.sha[6]};
-        for(int j=0;j<5;j++){const char *v=machine(doc,labels[j]);if(strncmp(v,hashes[j],64)||rcand_hex(v+64,1))fail("NOTES_IDENTITY",labels[j]);}
-        const char *fp=strstr(doc,"| 冻结提交");const char *bar=fp?strchr(fp+1,'|'):0;
-        if(!bar||bar[1]!=' '||strncmp(bar+2,cand.commit,40))fail("NOTES_FREEZE",name);
-        const char *st=strstr(doc,"\n## 严格证据\n"),*match=st?strstr(st,stats):0,*end=st?strstr(st+1,"\n## "):0;
-        if(!match||(end&&match>end))fail("NOTES_COUNTS",stats);
-        section(doc,"产品改动");section(doc,"已知缺口");
-    }
+    for(int i=0;i<2&&docs[i];i++)validate_notes(docs[i],name,strict_bytes.p);
     if(baseline)historical_files++;
 }
 static void historical_inventory(void){
@@ -462,7 +598,8 @@ static char *private_gate(const char *strictfile){
 static void summary(void){
     int pass=0,failures=0,unknown=0;
     for(int i=0;i<nb;i++){if(!strcmp(batches[i].state,"PASS"))pass++;else if(!strcmp(batches[i].state,"FAIL"))failures++;else unknown++;}
-    if(cx_fmt(stats,sizeof stats,"%d 批:PASS %d、FAIL %d、UNKNOWN %d、INVALID 0",nb,pass,failures,unknown))fail("COUNTS","overflow");
+    for(int i=0;i<2;i++)
+        if(cx_fmt(stats[i],sizeof stats[i],notes_words[i].summary,nb,pass,failures,unknown))fail("COUNTS","overflow");
     sy_printf("STRICT_TOTAL\tbatches=%d\tPASS=%d\tFAIL=%d\tUNKNOWN=%d\n",nb,pass,failures,unknown);
 }
 static int flow(int argc,char **argv){
@@ -547,6 +684,16 @@ int main(int argc,char **argv){
     if(argc==5&&!strcmp(argv[1],"check")&&!strcmp(argv[2],"--coverage")){
         parse_strict(readtext(argv[4]),0);int gaps=audit_split(argv[3],0);
         sy_printf("COVERAGE\tgaps=%d\n",gaps);return gaps?1:0;
+    }
+    if(argc==7&&!strcmp(argv[1],"check")&&!strcmp(argv[2],"--notes-format")){
+        char why[512];
+        if(rcand_load(argv[3],&cand,why,sizeof why))fail("PACK_CANDIDATE",why);
+        sid=argv[4];
+        if(!hexid(sid,64))fail("NOTES_IDENTITY","SID");
+        char *strict=readtext(argv[5]),*doc=readtext(argv[6]);
+        if(!history_notes_style(doc)){parse_strict(strdup(strict),0);summary();}
+        validate_notes(doc,argv[6],strict);
+        return 0;
     }
     if(argc<2||(strcmp(argv[1],"check")&&strcmp(argv[1],"stage-a")&&strcmp(argv[1],"prep")&&strcmp(argv[1],"replay-machine")))fail("USAGE","prep|stage-a|check|replay-machine");
     archive_check=!strcmp(argv[1],"replay-machine");

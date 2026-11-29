@@ -1,13 +1,10 @@
-/* tools/notes-fill.cx -- fill the "待填" placeholders of a release-notes file from release records.
+/* tools/notes-fill.cx -- fill TBD or legacy placeholders in release notes from release records.
  *
  *   cx tools/notes-fill.cx -- --notes N.md --candidate candidate.tsv --decision decision.txt
  *        [--evidence evidence.tsv] [--out PATH] [--check]
  *
- * Per notes line holding "待填" (lines quoting the word as 标"待填" are explanations and skipped) the known labels
- * on that line are collected: 冻结提交 (candidate commit), 候选 APE sha256 (ape_sha256), CI run (ci_run_id),
- * 公开时间 (decision.txt line PUBLIC_TIME<TAB>v), 裁决 (decision.txt line QUALIFIED<TAB>verdict ..., rest of line),
- * s9 判定 (decision.txt STEP 4 s9 status), 候选速度基线 (evidence.tsv row speed_baseline<TAB>v).
- * If every label on the line has a value, the first 待填 becomes "label=value;label=value".  A line with a missing
+ * For each line with a pending marker, collect the known labels in that language. Quoted examples are skipped.
+ * If every label on the line has a value, the first marker becomes "label=value;label=value". A line with a missing
  * value or no known label stays as is and prints UNFILLED line=N missing=...|none.  Last line:
  * NOTES_FILL filled=X unfilled=Y.  --check writes nothing; otherwise --out is required.  rc 0 ok, 2 usage/read error. */
 #pragma unisa use sys.fs
@@ -53,7 +50,32 @@ static int line_with(const char *t, const char *pre, char *out, int cap) {
     return 0;
 }
 
-static const char *LAB[] = { "冻结提交", "候选 APE sha256", "CI run", "公开时间", "裁决", "s9 判定", "候选速度基线", 0 };
+static const struct {
+    const char *marker,*quote_prefix,*labels[7];
+} words[] = {
+    {"TBD","",{"Freeze commit","Candidate APE SHA256","CI run","Publication time","Verdict","s9 verdict","Candidate speed baseline"}},
+    {"待填","标",{"冻结提交","候选 APE sha256",0,"公开时间","裁决","s9 判定","候选速度基线"}},
+};
+
+static int ascii_word(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static const char *pending_word(const char *line, int *language) {
+    for(int i=0;i<2;i++) {
+        const char *word=words[i].marker;
+        size_t len=strlen(word);
+        char quoted[48];
+        if(cx_fmt(quoted,sizeof quoted,"%s\"%s\"",words[i].quote_prefix,word)||strstr(line,quoted))continue;
+        for(const char *at=line;(at=strstr(at,word));at+=len) {
+            if(!i&&((at>line&&ascii_word(at[-1]))||ascii_word(at[len])))continue;
+            *language=i;
+            return at;
+        }
+    }
+    return 0;
+}
 
 static int value(int li, const char *cand, const char *dec, const char *evd, char *out, int cap) {
     out[0] = 0;
@@ -70,6 +92,13 @@ static int value(int li, const char *cand, const char *dec, const char *evd, cha
 }
 
 static char ob[1 << 21];
+static int english_title(const char *text) {
+    const char *suffix=" release notes";
+    const char *end=strchr(text,'\n');
+    if(!end)end=text+strlen(text);
+    size_t n=strlen(suffix);
+    return end-text>=(long)(10+n)&&!strncmp(text,"# unisacc ",10)&&!memcmp(end-n,suffix,n);
+}
 
 int main(int argc, char **argv) {
     const char *notes = 0, *candp = 0, *decp = 0, *evp = 0, *outp = 0; int check = 0, i;
@@ -95,21 +124,24 @@ int main(int argc, char **argv) {
         if (!e) e = p + strlen(p);
         L = (size_t)(e - p); ln++;
         if (L < sizeof line) {
-            const char *w; { size_t q; for (q = 0; q < L; q++) line[q] = p[q]; } line[L] = 0;
-            w = strstr(line, "待填");
-            if (w && !strstr(line, "标\"待填\"")) {
+            int language=0;
+            { size_t q; for (q = 0; q < L; q++) line[q] = p[q]; } line[L] = 0;
+            const char *w = pending_word(line,&language);
+            if (w) {
                 int li, have = 0, miss = 0, rl = 0, ml = 0; char mlist[512]; mlist[0] = 0; rep[0] = 0;
-                for (li = 0; LAB[li]; li++) {
-                    if (!strstr(line, LAB[li])) continue;
+                for (li = 0; li < 7; li++) {
+                    const char *label=words[language].labels[li];
+                    if(!label)label=words[0].labels[li];
+                    if (!strstr(line, label)) continue;
                     have++;
-                    if (value(li, cand, dec, evd, val, sizeof val)) rl += snprintf(rep + rl, sizeof rep - rl, "%s%s=%s", rl ? ";" : "", LAB[li], val);
+                    if (value(li, cand, dec, evd, val, sizeof val)) rl += snprintf(rep + rl, sizeof rep - rl, "%s%s=%s", rl ? ";" : "", label, val);
                     else {
                         miss++;
-                        ml += snprintf(mlist + ml, sizeof mlist - ml, "%s%s", ml ? "," : "", LAB[li]);
+                        ml += snprintf(mlist + ml, sizeof mlist - ml, "%s%s", ml ? "," : "", label);
                     }
                 }
                 if (have && !miss) {
-                    ol += snprintf(ob + ol, sizeof ob - ol, "%.*s%s%s\n", (int)(w - line), line, rep, w + strlen("待填"));
+                    ol += snprintf(ob + ol, sizeof ob - ol, "%.*s%s%s\n", (int)(w - line), line, rep, w + strlen(words[language].marker));
                     filled++;
                     printf("FILL line=%d labels=%d\n", ln, have);
                     p = *e ? e + 1 : e; continue;
@@ -120,6 +152,12 @@ int main(int argc, char **argv) {
         }
         ol += snprintf(ob + ol, sizeof ob - ol, "%.*s%s", (int)L, p, *e ? "\n" : "");
         p = *e ? e + 1 : e;
+    }
+    if(english_title(nt)){
+        for(long k=0;k<ol;k++)if((unsigned char)ob[k]>127){
+            fprintf(stderr,"notes-fill: REFUSE NOTES_ASCII English notes contain a non-ASCII byte\n");
+            return 2;
+        }
     }
     printf("NOTES_FILL filled=%d unfilled=%d\n", filled, unfilled);
     if (!check && sy_write_atomic(outp, ob, ol, 0644)) { fprintf(stderr, "notes-fill: cannot write %s\n", outp); return 2; }

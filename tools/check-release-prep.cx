@@ -102,6 +102,17 @@ static int only_not_qualified(const char *t) {
     }
     return 1;
 }
+static int notes_has_gaps(const char *p) {
+    static const char *headings[]={"## Known gaps","## 已知缺口","## 已知问题与未测范围"};
+    while(p&&*p){
+        for(int i=0;i<3;i++){
+            size_t n=strlen(headings[i]);
+            if(!strncmp(p,headings[i],n)&&(i||p[n]=='\n'||p[n]==' '||!p[n]))return 1;
+        }
+        p=strchr(p,'\n');if(p)p++;
+    }
+    return 0;
+}
 /* copy of the real strict evidence with one replacement */
 static int variant(const char *name, const char *from, const char *to, char *path, long cap) {
     char *s = rd(root, T_STRICT), *at; np_buf b = {0}; int bad;
@@ -194,7 +205,7 @@ static int rb_audit(const char *ver, const char *prev, const char *candp, const 
         int ok8 = allow_pass || (!has(dc, "\tPASS\t") && !has(dc, "| PASS |"));
         int ok9 = !cx_fmt(g, sizeof g, "# unisacc %s ", ver) && has(nt, g);
         int ok10 = only_not_qualified(nt);
-        int ok11 = has(nt, "## \xe5\xb7\xb2\xe7\x9f\xa5\xe7\xbc\xba\xe5\x8f\xa3");
+        int ok11 = notes_has_gaps(nt);
         int ok12 = has(nt, "release/rollback.txt");
         if (emit) {
             check("rb-header-ver", ok1); check("rb-draft-ver", ok2); check("rb-latest-prev", ok3); check("rb-install-prev", ok4);
@@ -219,7 +230,10 @@ static const char *find_sub(const char *hay, size_t hn, const char *s) {
     return 0;
 }
 
-static int claim_is_negated(const char *line, size_t len, size_t pos, size_t clen) {
+static int notes_word(char c) {
+    return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_';
+}
+static int claim_is_negated(const char *line, size_t len, size_t pos, size_t clen,int english) {
     static const char *neg_pre[] = {
         "\xe6\x9c\xaa",                 /* wei (not yet) */
         "\xe4\xb8\x8d\xe5\xbe\x97",     /* bu-de (must not) */
@@ -232,6 +246,14 @@ static int claim_is_negated(const char *line, size_t len, size_t pos, size_t cle
     };
     size_t win_start = pos > 24 ? pos - 24 : 0;
     size_t win_len = pos - win_start;
+    if(english){
+        static const char *neg[]={"not ","never ","cannot ","no "};
+        for(int i=0;i<4;i++){
+            const char *m=find_sub(line+win_start,win_len,neg[i]);
+            if(m&&(m==line||!notes_word(m[-1])))return 1;
+        }
+        return 0;
+    }
     for (int i = 0; neg_pre[i]; i++) {
         if (find_sub(line + win_start, win_len, neg_pre[i])) return 1;
     }
@@ -243,7 +265,7 @@ static int claim_is_negated(const char *line, size_t len, size_t pos, size_t cle
     return 0;
 }
 
-static int line_has_evidence(const char *line, size_t len) {
+static int line_has_evidence(const char *line, size_t len, int english) {
     static const char *ev[] = {
         "release/evidence/", "~/.cache/", "build/", "tools/", "tests/", "plans/",
         "run_id=", "sha256=", "PRERUN_MERGE", "SUMMARY", "RATCHETS",
@@ -254,6 +276,13 @@ static int line_has_evidence(const char *line, size_t len) {
     if (find_sub(line, len, "TBD") || find_sub(line, len, "<CI_RUN_ID>")) return 0;
     for (int i = 0; ev[i]; i++) {
         if (find_sub(line, len, ev[i])) return 1;
+    }
+    if(!english)return 0;
+    for(size_t i=0;i<len;i++){
+        if(line[i]!='`')continue;
+        size_t end=i+1;
+        while(end<len&&((line[end]>='a'&&line[end]<='f')||(line[end]>='0'&&line[end]<='9')))end++;
+        if(end<len&&line[end]=='`'&&end-i>=8&&end-i<=41)return 1;
     }
     return 0;
 }
@@ -278,7 +307,7 @@ static int notes_audit(const char *notesp, int emit) {
     if (!nt || nn == 0) { loc_fail++; goto out; }
     {
         int ok1 = only_not_qualified(nt);
-        int ok2 = has(nt, "## \xe5\xb7\xb2\xe7\x9f\xa5\xe7\xbc\xba\xe5\x8f\xa3");
+        int ok2 = notes_has_gaps(nt);
         int ok3 = has(nt, "release/rollback.txt");
         if (emit) {
             check("notes-only-not-qualified", ok1);
@@ -288,7 +317,7 @@ static int notes_audit(const char *notesp, int emit) {
         if (!(ok1 && ok2 && ok3)) loc_fail++;
     }
     {
-        static const char *claims[] = {
+        static const char *legacy[] = {
             "\xe5\xb7\xb2\xe9\xaa\x8c\xe8\xaf\x81",                         /* yi-yan-zheng */
             "\xe5\xae\x9e\xe6\xb5\x8b\xe9\x80\x9a\xe8\xbf\x87",             /* shi-ce-tong-guo */
             "\xe7\xbb\x8f\xe5\xae\x9e\xe6\x9c\xba\xe8\xbf\x90\xe8\xa1\x8c\xe9\xaa\x8c\xe8\xaf\x81", /* jing-shi-ji-yun-xing-yan-zheng */
@@ -297,27 +326,32 @@ static int notes_audit(const char *notesp, int emit) {
             "\xe5\xb7\xb2\xe9\x80\x9a\xe8\xbf\x87",                         /* yi-tong-guo */
             0
         };
-        static const char *tags[] = {
-            "verified", "tested-pass", "host-run-verified", "host-verified", "ran", "passed"
-        };
+        static const char *english[]={"verified","tested and passed","verified on native hardware","host-verified","ran successfully","passed"};
+        static const char *tags[]={"verified","tested-pass","host-run-verified","host-verified","ran","passed"};
         const char *p = nt;
+        const char *title_end=strchr(nt,'\n'),*title_suffix=" release notes";
+        size_t suffix_len=strlen(title_suffix);
+        int english_notes=title_end&&title_end-nt>=(long)(10+suffix_len)&&
+            !strncmp(nt,"# unisacc ",10)&&!memcmp(title_end-suffix_len,title_suffix,suffix_len);
         int lineno = 1;
         while (*p) {
             const char *e = strchr(p, '\n');
             size_t ll = e ? (size_t)(e - p) : strlen(p);
             int line_bad = 0;
             const char *bad_tag = 0;
-            for (int c = 0; claims[c] && !line_bad; c++) {
-                size_t clen = strlen(claims[c]);
+            for (int c = 0; c<12 && !line_bad; c++) {
+                const char *claim=c<6?legacy[c]:english[c-6];
+                size_t clen = strlen(claim);
                 size_t off = 0;
                 while (off + clen <= ll) {
-                    const char *m = find_sub(p + off, ll - off, claims[c]);
+                    const char *m = find_sub(p + off, ll - off, claim);
                     if (!m) break;
                     size_t pos = (size_t)(m - p);
-                    if (!claim_is_negated(p, ll, pos, clen)) {
-                        if (!line_has_evidence(p, ll)) {
+                    if ((c<6||((!pos||!notes_word(p[pos-1]))&&(pos+clen==ll||!notes_word(p[pos+clen]))))&&
+                        !claim_is_negated(p, ll, pos, clen,c>=6)) {
+                        if (!line_has_evidence(p, ll, english_notes&&c>=6)) {
                             line_bad = 1;
-                            bad_tag = tags[c];
+                            bad_tag = tags[c%6];
                             break;
                         }
                     }
@@ -428,6 +462,28 @@ int main(int argc, char **argv) {
         char *unstage[]={"git","-C",work,"rm","--cached","--","release/evidence/v0.0.74-strict-local.tsv",0};
         if(!runv(unstage,10,&rc)||rc||sy_write_file(strict,valid,strlen(valid),0644))return 2;
         check("untracked-strict-produces-verified-drafts",runv(discover,10,&rc)&&rc==0&&has(out,"batches=1\tpass=1\tfail=0\tuncovered=0"));
+        const char *previous[]={"0.1.10","0.1.11"};
+        const char *digests[]={"e5c8f24bda45a2e7ef45283e02fcbd313fd90e91fc7644e13dbfeeb3158ecbdd",
+                               "c1b21ca699df3817edfdadd44dfe4dd20ebdbaaafe25b409d8c5248b8fcccb1b"};
+        const char *labels[]={"rollback-reads-published-0110-ape","rollback-reads-published-0111-ape"};
+        char oldleaf[80],non_ascii[4600];
+        char *en[]={"env","-C",work,bin,"0.1.12","--prev",0,"--layout",lay,"--commit",oid,
+                    "--out",result,"--ratchets",rats,"--strict",strict,0};
+        for(int z=0;z<2;z++){
+            if(cx_fmt(oldleaf,sizeof oldleaf,"release/notes-%s.md",previous[z]))return 2;
+            char *old=rd(root,oldleaf);
+            if(!old||wr(work,oldleaf,old))return 2;
+            free(old);
+            en[6]=(char *)previous[z];
+            int ok=runv(en,10,&rc)&&rc==0;
+            char *rollback=rd(result,"rollback.txt");
+            check(labels[z],ok&&has(rollback,digests[z])&&!has(rollback,"<PREV_APE_SHA256>"));
+            free(rollback);
+        }
+        if(cx_fmt(non_ascii,sizeof non_ascii,"%s/strict-\xc3\xa9.tsv",evidence)||
+           sy_write_file(non_ascii,valid,strlen(valid),0644))return 2;
+        en[16]=non_ascii;
+        check("english-notes-refuse-non-ascii-evidence-path",runv(en,10,&rc)&&rc==2&&has(out,"REFUSE PREP_NOTES_ASCII"));
         /* Only draft structure is observed in this invocation. Supply the fixture
            input separately; the ratchets batch verifies the real frozen-tree run. */
         char supplied[4500];
@@ -454,12 +510,16 @@ int main(int argc, char **argv) {
       check("rollback-identity", has(g, "# 0.0.74 回滚方案") && has(g, fft) && has(g, "SHA256=" T_APE) && has(g, "82d0926e9bed988091dac4ed43e07ab3c199652b0dc470e1cb5e445564e3f3a3") && has(g, "--version=unisacc 0.0.73"));
       free(g); free(w); }
     { char *g = rd(d1, "notes-0.0.74.md"), *w = rd(root, "release/notes-0.0.74.md");
-      const char *hd[] = {"# unisacc 0.0.74 发布说明\n", "\n## 真实身份\n", "\n## 产品改动\n", "\n## 严格证据\n", "\n## 已知缺口与未验证范围\n", "\n## 证据入口\n", 0}; int ok = g && w, i;
-      for (i = 0; hd[i]; i++) ok = ok && has(g, hd[i]) && has(w, hd[i]);
+      const char *hd[][2] = {{"# unisacc 0.0.74 发布说明\n","# unisacc 0.0.74 release notes\n"},
+          {"\n## 真实身份\n","\n## Release identity\n"},{"\n## 产品改动\n","\n## Product changes\n"},
+          {"\n## 严格证据\n","\n## Strict evidence\n"},{"\n## 已知缺口与未验证范围\n","\n## Known gaps and unmeasured results\n"},
+          {"\n## 证据入口\n","\n## Evidence and rollback\n"}};
+      int ok=g&&w;
+      for(int i=0;i<6;i++)ok=ok&&has(w,hd[i][0])&&has(g,hd[i][1]);
       check("notes-headings-match-committed", ok);
       check("notes-identity", has(g, fc) && has(g, T_APE) && has(w, T_APE) && has(g, T_STRICT) && has(g, "<CI_RUN_ID>"));
-      check("notes-not-qualified-fixed", has(g, "整体裁决 NOT_QUALIFIED") && has(w, "整体裁决 NOT_QUALIFIED") && only_not_qualified(g));
-      check("notes-gaps-listed", has(g, "s9 全套本版未跑") && has(g, "(build/pkg-gaps.tsv,OPEN") && has(g, "30 批,PASS 29,FAIL 1,未覆盖 0"));
+      check("notes-not-qualified-fixed", has(g, "Overall verdict is NOT_QUALIFIED") && has(w, "整体裁决 NOT_QUALIFIED") && only_not_qualified(g));
+      check("notes-gaps-listed", has(g, "The full s9 suite is unmeasured") && has(g, "Open package gap") && has(g, "See build/pkg-gaps.tsv") && has(g, "30 batches, PASS 29, FAIL 1, uncovered 0"));
       free(g); free(w); }
 ratchets:
     if (part != 3) { char *g = rd(d1, "ratchets.txt"), *w = rd(root, "release/evidence/0.0.74/ratchets.txt");
@@ -481,7 +541,7 @@ negatives:
     /* (2) negative: UNKNOWN batch never becomes PASS, it is listed uncovered */
     if (variant("strict-unknown.tsv", "pp-negative\tproduct-qualification\tPASS", "pp-negative\tproduct-qualification\tUNKNOWN", s_unk, sizeof s_unk)) return 2;
     { char *g; check("unknown-batch-rc1-uncovered", prep(d2, s_unk, rat1, lay, &rc) && rc == 1 && has(out, "PREP\tUNCOVERED\tpp-negative\tUNKNOWN") && has(out, "pass=28\tfail=1\tuncovered=1"));
-      g = rd(d2, "notes-0.0.74.md"); check("unknown-batch-in-gaps-not-pass", has(g, "严格证据批次 pp-negative 状态 UNKNOWN") && has(g, "30 批,PASS 28,FAIL 1,未覆盖 1") && only_not_qualified(g)); free(g); }
+      g = rd(d2, "notes-0.0.74.md"); check("unknown-batch-in-gaps-not-pass", has(g, "Batch pp-negative is UNKNOWN") && has(g, "30 batches, PASS 28, FAIL 1, uncovered 1") && only_not_qualified(g)); free(g); }
     /* (3) negative: ratchets not from the frozen commit */
     { char p[4500]; cx_fmt(p, sizeof p, "%s/rat-head.txt", tmp);
       { if (sy_write_file(p, rathead, strlen(rathead), 0644)) return 2; }
@@ -535,6 +595,8 @@ negatives:
       check("rollback-audit-neg-pre-pass", rb_audit("0.0.99", "0.0.98", fcand, frb, fbad, fnt, 0, 0) > 0);
       if (wr(rdir, "bad.txt", nt_qual)) return 2;
       check("rollback-audit-neg-bare-qualified", rb_audit("0.0.99", "0.0.98", fcand, frb, fdec, fbad, 0, 0) > 0);
+      if(wr(rdir,"notes.md","# unisacc 0.0.99 release notes\nNOT_QUALIFIED\n## Known gaps and unmeasured results\nrelease/rollback.txt\n"))return 2;
+      check("rollback-audit-english-notes",rb_audit("0.0.99","0.0.98",fcand,frb,fdec,fnt,0,0)==0);
     }
     /* (8) notes honesty audit self-test: evidenced claim passes, bare/TBD verified claims fail, negated wording passes */
     { char ndir[4400], f1[4500], f2[4500], f3[4500], f4[4500];
@@ -550,6 +612,16 @@ negatives:
       check("notes-audit-neg-bare-verified", notes_audit(f2, 0) > 0);
       check("notes-audit-neg-tbd-verified", notes_audit(f3, 0) > 0);
       check("notes-audit-pos-negated-wording", notes_audit(f4, 0) == 0);
+      const char *english[]={"Probe verified in `abc1234`.","Probe passed.","Probe verified in release/evidence/ci-TBD.log.","Probe was not verified."};
+      const char *labels[]={"notes-audit-english-commit-citation","notes-audit-english-bare-passed","notes-audit-english-tbd","notes-audit-english-negated"};
+      for(int i=0;i<4;i++){
+          char note[800];
+          if(cx_fmt(note,sizeof note,"# unisacc 0.0.99 release notes\nNOT_QUALIFIED\n%s\n## Known gaps\nrelease/rollback.txt\n",english[i])||wr(ndir,"ok.md",note))return 2;
+          check(labels[i],(notes_audit(f1,0)==0)==(i==0||i==3));
+      }
+      if(wr(ndir,"ok.md","# unisacc 0.0.99 发布说明\nNOT_QUALIFIED\n- 探针已验证 `abc1234`\n"
+         "## 已知缺口\nrelease/rollback.txt\n"))return 2;
+      check("notes-audit-legacy-commit-citation-not-enough",notes_audit(f1,0)>0);
     }
 done:
     { char *v[] = {"rm", "-rf", tmp, 0}; runv(v, 30, &rc); }

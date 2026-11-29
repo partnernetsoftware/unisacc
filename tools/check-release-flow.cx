@@ -39,6 +39,88 @@ static void fixtures(void){
 static char *path(const char *a,const char *b){
     size_t cap=strlen(a)+strlen(b)+2;char *p=malloc(cap);if(!p||cx_fmt(p,cap,"%s/%s",a,b))exit(2);return p;
 }
+static void notes_candidate(const char *table,const char *ver,const char *rev,const char *sha){
+    char row[1900];
+    if(cx_fmt(row,sizeof row,
+       "repo\ttag\tcommit\tversion\tworkflow\tworkflow_ref\tci_run_id\tape\tape_sha256\tpackage\tpackage_sha256\twin_arm64\twin_arm64_sha256\trecord\trecord_sha256\tbuild_alias\tbuild_alias_sha256\tzip\tzip_sha256\tchecksums\tchecksums_sha256\n"
+       "r/u\tv%s\t%s\t%s\tcandidate-native.yml\tv%s\t0\tunisacc.com\t%s\tpkg.bin\t%s\tslice-win-arm64\t%s\tunisacc.com.build.json\t%s\tbuild.json\t%s\t-\t-\tSHA256SUMS\t%s\n",
+       ver,rev,ver,ver,sha,sha,sha,sha,sha,sha)||cx_write(table,row,strlen(row)))exit(2);
+}
+static void notes_refuses(char **cmd,const char *reason,const char *name){
+    np_result r=actual(cmd);
+    int ok=r.rc==2&&r.err&&strstr(r.err,reason);
+    ck(ok,name);
+    if(!ok)fprintf(stderr,"expected %s, got rc=%d %s\n",reason,r.rc,r.err?r.err:"");
+    np_free(&r);
+}
+static void notes_fixtures(void){
+    char *table=path(tmp,"notes-candidate.tsv"),*strict=path(tmp,"notes-strict.tsv"),*notes=path(tmp,"notes.md");
+    const char *sha="1111111111111111111111111111111111111111111111111111111111111111";
+    const char *wrong_sha="2222222222222222222222222222222222222222222222222222222222222222";
+    const char *rev="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *strict_bytes="notes-case\td\tPASS\t0\tx\t1\t0\t0\t-\nRAW\tBATCH_RUN\tid=notes-case\tstatus=PASS\trc=0\tcandidate=x\ttransport=0\n";
+    char row[1900];
+    notes_candidate(table,"0.0.99",rev,sha);
+    if(cx_write(strict,strict_bytes,strlen(strict_bytes)))exit(2);
+    char *cmd[]={bin,"check","--notes-format",table,(char *)sha,strict,notes,0};
+    const char *english="# unisacc 0.0.99 release notes\nNOT_QUALIFIED\n\n| Freeze commit | %s |\n| Candidate APE SHA256 (unisacc.com) | %s |\n| Source snapshot SID | %s |\n| pkg.bin | %s |\n| slice-win-arm64 | %s |\n| SHA256SUMS | %s |\n\n## Strict evidence\n\n1 batches: PASS 1, FAIL 0, UNKNOWN 0, INVALID 0\n\n## Product changes\n\n%s\n\n## Known gaps and unmeasured results\n\nNative timing remains unmeasured.\n";
+    const char *legacy="# unisacc 0.0.99 发布说明\nNOT_QUALIFIED\n\n| 冻结提交(发布标签目标) | %s |\n| 发布 APE SHA256(unisacc.com) | %s |\n| 源快照 SID | %s |\n| pkg.bin | %s |\n| slice-win-arm64 | %s |\n| SHA256SUMS | %s |\n\n## 严格证据\n\n1 批:PASS 1、FAIL 0、UNKNOWN 0、INVALID 0\n\n## 产品改动\n\n%s\n\n## 已知缺口\n\n未跑原生计时。\n";
+    const char *labels[]={"english-notes-accepted","legacy-notes-accepted","english-pending-notes-refused","english-non-ascii-notes-refused"};
+    for(int i=0;i<4;i++){
+        const char *change=i==2?"<TBD>":i==3?"Fixture change: \xc3\xa9.":"Fixture change.";
+        if(cx_fmt(row,sizeof row,i==1?legacy:english,rev,sha,sha,sha,sha,sha,change)||
+           cx_write(notes,row,strlen(row)))exit(2);
+        np_result r=actual(cmd);
+        const char *refusal=i==2?"HUMAN_REQUIRED Product changes":i==3?"NOTES_ASCII":0;
+        ck(refusal?(r.rc==2&&r.err&&strstr(r.err,refusal)):r.rc==0,labels[i]);
+        if(r.rc&&!refusal&&r.err)fprintf(stderr,"%s",r.err);
+        np_free(&r);
+    }
+    if(cx_fmt(row,sizeof row,english,rev,sha,sha,sha,sha,sha,"Fixture change.")||
+       cx_write(notes,row,strlen(row)))exit(2);
+    notes_candidate(table,"0.0.99","bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",sha);
+    notes_refuses(cmd,"NOTES_FREEZE","english-notes-reject-wrong-freeze");
+    notes_candidate(table,"0.0.99",rev,wrong_sha);
+    notes_refuses(cmd,"NOTES_IDENTITY Candidate APE SHA256","english-notes-reject-wrong-ape");
+    notes_candidate(table,"0.0.99",rev,sha);
+    if(cx_fmt(row,sizeof row,"%snotes-extra\td\tPASS\t0\tx\t1\t0\t0\t-\n"
+        "RAW\tBATCH_RUN\tid=notes-extra\tstatus=PASS\trc=0\tcandidate=x\ttransport=0\n",strict_bytes)||
+       cx_write(strict,row,strlen(row)))exit(2);
+    notes_refuses(cmd,"NOTES_COUNTS","english-notes-reject-wrong-counts");
+
+    const char *versions[]={"0.1.10","0.1.11"};
+    const char *commits[]={"7d0dd7da468af5243bfaf1c45dfc41c29187a142","2ac40636f3e22c8471ce996d6112638969d6785a"};
+    const char *freezes[]={commits[0],"6ce2e3a525735366a902c20c67adbb871bbaa24c"};
+    const char *apes[]={"e5c8f24bda45a2e7ef45283e02fcbd313fd90e91fc7644e13dbfeeb3158ecbdd",
+                        "c1b21ca699df3817edfdadd44dfe4dd20ebdbaaafe25b409d8c5248b8fcccb1b"};
+    const char *sids[]={"3a9a1f12297e98ba9aed596c100f79f2dfa7fbbfba4e2a35716b5b5eb4733499",
+                        "e293de5023ddcb9b791c4e0abab319eaf6dc3f2967784745262d18e33b340cee"};
+    char real_notes[128],real_strict[128];
+    for(int i=0;i<2;i++){
+        if(cx_fmt(real_notes,sizeof real_notes,"release/notes-%s.md",versions[i])||
+           cx_fmt(real_strict,sizeof real_strict,"release/evidence/v%s-strict-20261129.tsv",versions[i]))exit(2);
+        notes_candidate(table,versions[i],commits[i],apes[i]);
+        cmd[4]=(char *)sids[i];cmd[5]=real_strict;cmd[6]=real_notes;
+        np_result r=actual(cmd);
+        ck(!r.rc,i?"published-0111-machine-notes":"published-0110-machine-notes");
+        if(r.rc&&r.err)fprintf(stderr,"%s",r.err);
+        np_free(&r);
+        notes_candidate(table,versions[i],commits[i],wrong_sha);
+        notes_refuses(cmd,"NOTES_IDENTITY historical APE SHA256",
+                      i?"published-0111-reject-wrong-ape":"published-0110-reject-wrong-ape");
+        notes_candidate(table,versions[i],commits[i],apes[i]);
+        if(cx_fmt(row,sizeof row,"# source=%s fixture\nSUMMARY\tbatches=1\tPASS=1\tFAIL=0\tUNKNOWN=0\tINVALID=0\tape_sha256=%s\tversion=unisacc %s\n",
+                  freezes[i],apes[i],versions[i])||cx_write(strict,row,strlen(row)))exit(2);
+        cmd[5]=strict;
+        notes_refuses(cmd,"NOTES_COUNTS",i?"published-0111-reject-wrong-counts":"published-0110-reject-wrong-counts");
+    }
+    cmd[5]=real_strict;
+    cmd[4]=(char *)sha;
+    np_result r=actual(cmd);
+    ck(r.rc==2&&r.err&&strstr(r.err,"NOTES_IDENTITY SOURCES_SID"),"historical-notes-reject-wrong-sid");
+    np_free(&r);
+    free(table);free(strict);free(notes);
+}
 static void expand(const char *from,const char *to,const char *dir){
     size_t n=0;char *s=cx_read(from,&n);np_buf b={0};
     if(!s)exit(2);np_replace(s,n,"@DIR@",5,dir,strlen(dir),-1,&b);if(cx_write(to,b.p,b.n))exit(2);
@@ -73,14 +155,7 @@ static void historical_case(int newer){
     count[1]=count[1]=='9'?'8':'9';if(cx_write(failtable,rows,n))exit(2);
     r=actual(cmd);ck(r.rc==2&&r.err&&strstr(r.err,"REFUSE DRIFT release/evidence/"),newer?"machine-drift-082":"machine-drift-081");np_free(&r);
 }
-int main(int argc,char **argv){
-    char base[4096];sy_stat_t st;
-    if(sr_default("release-flow",base,sizeof base)||(sy_mkdir(base,0700)&&(sy_lstat(base,&st)||st.kind!='d'||st.uid!=sy_uid()||st.mode!=0700))||
-       sy_mkdtemp(base,"check",tmp,sizeof tmp)||cx_fmt(bin,sizeof bin,"%s/tool",tmp))return 2;
-    char driver[4096];if(sy_realpath("./unisacc.com",driver,sizeof driver)<0||cx_fmt(driver_path,sizeof driver_path,"%s",driver))return 2;
-    char *build[]={"sh",driver,"tools/release-flow.cx","-o",bin,0};
-    if(argc==2){if(sy_realpath(argv[1],bin,sizeof bin)<0)return 2;}
-    else{np_result b=actual(build);if(b.rc){fprintf(stderr,"%s",b.err?b.err:"");return 2;}np_free(&b);}
+static int core_fixtures(void){
     size_t spn=0;char *sp=cx_read("tests/split-parents.tsv",&spn);
     int nrows=0;if(!sp)return 2;
     for(char *p=sp;*p;){
@@ -98,6 +173,26 @@ int main(int argc,char **argv){
     np_free(&r);
     fixtures();
     historical_case(0);historical_case(1);
+    return 0;
+}
+int main(int argc,char **argv){
+    int run_core=1,run_notes=1;
+    if(argc>=3&&!strcmp(argv[1],"--part")){
+        if(!strcmp(argv[2],"core"))run_notes=0;
+        else if(!strcmp(argv[2],"notes"))run_core=0;
+        else return 2;
+        argv+=2;argc-=2;
+    }
+    if(argc>2)return 2;
+    char base[4096];sy_stat_t st;
+    if(sr_default("release-flow",base,sizeof base)||(sy_mkdir(base,0700)&&(sy_lstat(base,&st)||st.kind!='d'||st.uid!=sy_uid()||st.mode!=0700))||
+       sy_mkdtemp(base,"check",tmp,sizeof tmp)||cx_fmt(bin,sizeof bin,"%s/tool",tmp))return 2;
+    char driver[4096];if(sy_realpath("./unisacc.com",driver,sizeof driver)<0||cx_fmt(driver_path,sizeof driver_path,"%s",driver))return 2;
+    char *build[]={"sh",driver,"tools/release-flow.cx","-o",bin,0};
+    if(argc==2){if(sy_realpath(argv[1],bin,sizeof bin)<0)return 2;}
+    else{np_result b=actual(build);if(b.rc){fprintf(stderr,"%s",b.err?b.err:"");return 2;}np_free(&b);}
+    if(run_core&&core_fixtures())return 2;
+    if(run_notes)notes_fixtures();
     if(cx_rmtree(tmp))return 2;
     printf("CHECK_RELEASE_FLOW\tpass=%d\tfail=%d\n",passed,failed);return failed!=0;
 }
