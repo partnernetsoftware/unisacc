@@ -412,6 +412,7 @@ T1合同登记（登记不等于通过）：`generator-location`批次自建真�
 | 未初始化局部扫描 | `sh ./unisacc.com tools/uninit-scan.cx [-- FILE...]`；校验 `tools/check-uninit-scan.cx` | 流敏感 UNINIT/SUSPECT；正例 `int n=0, owner;`（e91eb31bcf^ kernel.cx）；第一版清单不进棘轮 |
 | 改表验证闭环（A12） | `sh ./unisacc.com tools/a12-cycle.cx -- [--dry-run] [--only STEP] [--build B] [--flags F] [--src C [--reject]] [--neg43 EXE]` | gen -> tbl -> net -> UNINETB1(bin) -> e2/e1/sim 探针 -> decide CTX/RTC -> check-decide -> ratchets -> 冻结43例；G=B/tools 由 main 构造，缺则具名 MISSING；每步 `STEP name rc s receipt`，首败即停；UNISACC_WAVE_REUSE=1 仅子进程；检查 tools/check-a12-cycle.cx（批次 a12-cycle） |
 | 0.0.55 新工具:链相位表生成 | `sh ./unisacc.com tools/chain-phases-gen.cx -- --check\|--write`；校验 `tools/check-chain-phases-gen.cx` | 由事实生成 build/ 链相位元数据(编排相位不进模型事实),`--check` 比规范字节 |
+| tape 宿主调用签名扫描 | `sh ./unisacc.com tools/tape-host-shapes.cx -- --check\|--write` | 从冻结的 hoststub 槽生成寄存器签名表，拒绝第 17 种签名，通过 `tape-host-shapes` 批次校验 |
 | 0.0.55 新工具:R2 无界调用改有界 | `sh ./unisacc.com tools/r2-bound.cx -- FILE LINE [LINE...]`；校验 `tools/check-r2-bound.cx` | 把指定行无界 sy_run/cx_run/sy_spawn_pipe 改写为 50s 有界并按需补帮手;R2 全仓清理用 |
 | 0.0.55 新工具:相位测量 | `sh ./unisacc.com tools/cx-phase.cx -- OUTDIR [--case u1\|u2\|u6\|u12] [--parse FILE]`；校验 `tools/check-cx-phase.cx` | 跑 1/2/6/12 单元用例,读 UNISACC_RR_TIME,按 stage 汇总冷/半冷/热 |
 | 0.0.55 新工具:pins 锚迁移 | `sh ./unisacc.com tools/pins-reanchor.cx [--root DIR] [--apply]`；校验 `tools/check-pins-reanchor.cx` | 把 tools/pins.tsv 的 FILE:LINE 迁为 FILE#内容锚,默认只报告 |
