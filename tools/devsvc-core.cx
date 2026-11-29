@@ -81,6 +81,7 @@
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
 #pragma unisa use cxlib.flowexec
+#pragma unisa use cxlib.commitpaths
 #pragma unisa use cxlib.sessionroot
 #pragma unisa use cxlib.devsearch
 #pragma unisa use dv.timing
@@ -3728,7 +3729,7 @@ static int git_ci_prefix(const char *s, const char *pre) {
 }
 static int git_strip_n;   /* attribution lines dropped from the last -m (DEVSVC_GIT_PARSE_ONLY reports it) */
 static int git_commit_check(int argc, char **argv) {
-    int i, has_m = 0, has_src = 0; const char *msg = 0;
+    int i, has_m = 0, has_src = 0, has_whole_from = 0; const char *msg = 0;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-m")) { if (i + 1 >= argc) { fprintf(stderr, "devsvc: git commit: -m needs a message\n"); return 2; } msg = argv[++i]; has_m = 1;
@@ -3737,6 +3738,15 @@ static int git_commit_check(int argc, char **argv) {
         if (!strcmp(a, "--push") || !strcmp(a, "--dry-run") || !strcmp(a, "--bg") || !strcmp(a, "--derive") || !strcmp(a, "--derive-selected")) continue;   /* --derive/--derive-selected: commit-own recomputes the derived tables the commit feeds */
         if (!strcmp(a, "--cwd")) { if (i + 1 >= argc || !argv[i + 1][0]) { fprintf(stderr, "devsvc: git commit: --cwd needs a work tree directory\n"); return 2; } i++; continue; }
         if (!strcmp(a, "--owner")) { if (i + 1 >= argc || !okname(argv[i + 1])) { fprintf(stderr, "devsvc: git commit: --owner needs a valid owner name\n"); return 2; } i++; continue; }
+        if (!strcmp(a, "--whole-from")) {
+            if (has_whole_from || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
+                fprintf(stderr, "devsvc: git commit: --whole-from needs one manifest file (nothing committed)\n");
+                return 2;
+            }
+            has_src = has_whole_from = 1;
+            i++;
+            continue;
+        }
         if (!strcmp(a, "--keyed") && i+3 < argc && argv[i+1][0]!='-' && argv[i+2][0]!='-' && argv[i+3][0]!='-') {
             fprintf(stderr,"devsvc: REFUSE keys-need-comma-separated: use --keyed TABLE KEY1,KEY2\n");
             return 2;
@@ -3747,9 +3757,58 @@ static int git_commit_check(int argc, char **argv) {
         if (!has_src) { fprintf(stderr, "devsvc: git commit: argument %s before any --whole/--keyed/--registered (nothing committed)\n", a); return 2; }
     }
     if (!has_m) { fprintf(stderr, "devsvc: git commit: -m MSG is required (nothing committed)\n"); return 2; }
-    if (!has_src) { fprintf(stderr, "devsvc: git commit: need a path source: --whole PATH... | --staged PATH... | --keyed PATH KEYS | --registered ID... (nothing committed)\n"); return 2; }
+    if (!has_src) { fprintf(stderr, "devsvc: git commit: need a path source: --whole PATH... | --whole-from FILE | --staged PATH... | --keyed PATH KEYS | --registered ID... (nothing committed)\n"); return 2; }
     {   const char *s = msg; while (*s == ' ' || *s == '\t' || *s == '\r') s++;
         if (!*s || *s == '\n') { fprintf(stderr, "devsvc: git commit: empty message (nothing committed)\n"); return 2; } }
+    return 0;
+}
+/* Read once in the submitting process. The job forks with the same bytes;
+ * scope checks and the worker never reopen the caller's manifest. */
+static char ci_whole_list[CP_MAX_BYTES + 2], ci_whole_text[CP_MAX_BYTES + 1];
+static char *ci_whole_paths[CP_MAX_PATHS];
+static int ci_whole_count;
+
+static int ci_whole_snapshot(int argc, char **argv) {
+    if (ci_whole_count) return 0;
+    for (int i = 1; i < argc; i++) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-m") || !strcmp(arg, "--cwd") || !strcmp(arg, "--owner")) { i++; continue; }
+        if (!strcmp(arg, "--keyed")) { i += 2; continue; }
+        if (strcmp(arg, "--whole-from")) continue;
+        const char *file = argv[++i]; /* git_commit_check has already checked the option */
+        sy_stat_t st;
+        int fd = sy_openat_read_nofollow(sy_at_fdcwd(), file);
+        long size = 0;
+        if (fd < 0 || sy_fstat(fd, &st) || st.kind != 'f') {
+            if (fd >= 0) sy_close(fd);
+            fprintf(stderr, "GIT_COMMIT_REFUSE\treason=whole-from-not-regular\n");
+            return 2;
+        }
+        while (size <= CP_MAX_BYTES) {
+            long n = sy_read(fd, ci_whole_list + size, CP_MAX_BYTES + 1 - size);
+            if (n == -EINTR) continue;
+            if (n < 0) { size = -1; break; }
+            if (!n) break;
+            size += n;
+        }
+        sy_close(fd);
+        if (size <= 0 || size > CP_MAX_BYTES) {
+            fprintf(stderr, "GIT_COMMIT_REFUSE\treason=whole-from-size-or-read\n");
+            return 2;
+        }
+        ci_whole_list[size] = 0;
+        if (mm_copy(ci_whole_text, sizeof ci_whole_text, ci_whole_list, (size_t)size + 1)) {
+            fprintf(stderr, "GIT_COMMIT_REFUSE\treason=whole-from-size-or-read\n");
+            return 2;
+        }
+        ci_whole_count = cp_parse(ci_whole_text, size, ci_whole_paths, CP_MAX_PATHS);
+        if (ci_whole_count <= 0) {
+            ci_whole_count = 0;
+            fprintf(stderr, "GIT_COMMIT_REFUSE\treason=whole-from-invalid-path-list\n");
+            return 2;
+        }
+        return 0;
+    }
     return 0;
 }
 static const char *devsvc_owner_env(void) {
@@ -5473,12 +5532,15 @@ static int shared_checkout_git_commit_gate(const char *root, int argc, char **ar
         }
     }
     if (shared_checkout_write_gate(froot, 0, "GIT", "commit", ".git-commit-target", argc, argv)) return 1;
+    for (i = 0; i < ci_whole_count; i++)
+        if (shared_checkout_write_gate(froot, 0, "GIT", "commit", ci_whole_paths[i], argc, argv)) return 1;
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--cwd") || !strcmp(a, "--owner") || !strcmp(a, "-m")) { i++; continue; }
         if (!strcmp(a, "--registered") || !strcmp(a, "--new-tool") || !strcmp(a, "--batch") || !strcmp(a, "--merge-continue")) {
             pmode = 0; continue;
         }
+        if (!strcmp(a, "--whole-from")) { i++; pmode = 0; continue; }
         if (!strcmp(a, "--whole") || !strcmp(a, "--staged")) { pmode = 1; continue; }
         if (!strcmp(a, "--keyed")) { pmode = 2; continue; }
         if (a[0] == '-') continue;
@@ -5746,6 +5808,19 @@ static int cmd_git(const char *root, int argc, char **argv) {
             v[n++] = msg_with_window_trailer(argv[i], has_ci_own ? ci_own : 0, msg_tr, sizeof msg_tr);
             continue;
         }
+        if (!strcmp(argv[i], "--whole-from")) {
+            if (!ci_whole_count || n + 1 >= FL_MAX_ARGV - 8) return 2;
+            for (int j = 0; j < ci_whole_count; j++) {
+                const char *path = ci_whole_paths[j];
+                if ((lf = lock_for(path))) need = lf;
+                if (freeze_in_domain(froot, path)) freeze_hit = 1;
+            }
+            v[n++] = "--whole-list";
+            v[n++] = ci_whole_list;
+            i++;
+            pmode = 0;
+            continue;
+        }
         if (!strcmp(argv[i], "--registered") || !strcmp(argv[i], "--new-tool") || !strcmp(argv[i], "--batch") || !strcmp(argv[i], "--merge-continue")) {
             if (!strcmp(argv[i], "--registered")) need = "registry";
             freeze_hit = 1; pmode = 0;
@@ -5967,7 +6042,8 @@ static int usage(void) {
     fprintf(stderr, "usage: devsvc start|serve [--ttl S] [--idle S] | ping | stop | status [--paths] | config\n"
                     "       devsvc lock acquire NAME --owner O [--ttl S] | lock release NAME --owner O | lock list | lock status NAME\n"
                     "       devsvc run [--local] TOOL.cx [ARGS...] | events [--since N] | events emit KIND TEXT | events on-change PATH...\n"
-                    "       devsvc git commit -m MSG (--whole PATH... | --keyed PATH KEYS | --registered ID...) [--push] [--bg] [--cwd WORKTREE]: strict args, unknown option or --help -> rc 2, no commit;\n"
+                    "       devsvc git commit -m MSG (--whole PATH... | --whole-from FILE | --keyed PATH KEYS | --registered ID...) [--push] [--bg] [--cwd WORKTREE]: strict args, unknown option or --help -> rc 2, no commit;\n"
+                    "         --whole-from FILE snapshots one repo-relative path per line before launch; paths are relative to the target worktree.\n"
                     "         last line: COMMIT_RESULT<TAB>COMMITTED<TAB>sha=<40><TAB>ref=<branch><TAB>job=<id><TAB>tip_contains=<yes|no> | NOT_COMMITTED<TAB>reason=<timeout|refused|blocked|ref-mismatch|unbound|running><TAB>job=<id>\n"
                     "       devsvc git push FULL_SHA... [--cwd WORKTREE]: publish only the listed commits to the current branch on origin\n"
                     "       devsvc git verify SHA [--cwd WORKTREE]: prints VERIFIED<TAB>sha=..<TAB>ref=.. (rc 0) or NOT_FOUND (rc 1)\n"
@@ -6545,6 +6621,8 @@ static int main2(int argc, char **argv) {
         v[n] = 0; return cmd_run(root, n, v);
     }
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && git_commit_check(argc, argv)) { git_argerr = 1; return usage(); }   /* git_argerr:完成事件记 class=args */
+    if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
+        ci_whole_snapshot(argc, argv)) { git_argerr = 1; return 2; }
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
         shared_checkout_git_commit_gate(root, argc, argv)) return 1;
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !in_bg && !flag(argc, argv, "--bg") && !getenv("DEVSVC_GIT_PARSE_ONLY")) {
