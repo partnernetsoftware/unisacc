@@ -240,6 +240,90 @@ static int run_cr_in(const char *tdir, const char *subcmd, char *out, int ocap) 
     return run(av, out, ocap);
 }
 
+/* The fixture replaces only the bound command payload, not the gate's spawn,
+ * stdout segmentation, stderr capture, or row reporting. */
+static void check_p1_live(void) {
+    const char *bound_script =
+        "#!/bin/sh\n"
+        "if [ \"$1\" = child ]; then\n"
+        "  shift\n"
+        "  [ \"$#\" -eq 2 ] && [ \"$1\" = p1-a.cx ] && [ \"$2\" = tests/cxclash/main.cx ] || exit 97\n"
+        "  printf '@@FILE\\t%s\\nRC=0\\n' \"$1\"\n"
+        "  printf '@@FILE\\t%s\\nRC=1\\ncx: %s:1: m does not export f\\n@@END\\t2\\n' \"$2\" \"$2\"\n"
+        "  case \"$P1_CASE\" in\n"
+        "    timeout) printf 'timeout\\n\\t%0291dP1_STDERR_TAIL\\n' 0 >&2; exit 124;;\n"
+        "    signal) printf 'p1 signal\\n' >&2; kill -TERM \"$$\"; exit 97;;\n"
+        "    pass) printf 'p1 advisory only\\n' >&2; exit 0;;\n"
+        "    *) exit 97;;\n"
+        "  esac\n"
+        "fi\n"
+        "case \"$2\" in\n"
+        "  git)\n"
+        "    [ \"$5\" = ls-files ] || exit 97\n"
+        "    if [ \"$P1_CASE\" = scratch ]; then\n"
+        "      seconds=$1; shift\n"
+        "      exec \"$P1_BOUND\" \"$seconds\" sh -c 'mv \"$TMPDIR\" \"$TMPDIR.saved\" && : > \"$TMPDIR\" && exec \"$@\"' p1-list \"$@\"\n"
+        "    fi\n"
+        "    exec \"$P1_BOUND\" \"$@\";;\n"
+        "  sh)\n"
+        "    [ \"$4\" = tools/check-cxmod-tri.cx ] && [ \"$6\" = --cx0-batch ] || exit 97\n"
+        "    seconds=$1; shift 6\n"
+        "    exec \"$P1_BOUND\" \"$seconds\" sh ./tools/bound child \"$@\";;\n"
+        "  *) exit 97;;\n"
+        "esac\n";
+    const char *setup =
+        "set -eu; cd \"$1\"; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR; "
+        "mkdir -p tests/cxclash scratch; printf '#pragma cx use m\\n' > p1-a.cx; "
+        "cp p1-a.cx tests/cxclash/main.cx; git init -q; git add -f -- p1-a.cx tests/cxclash/main.cx";
+    const char *launch =
+        "set -eu; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR; "
+        "P1_BOUND=$2/tools/bound; P1_CASE=$3; "
+        "export BOUND_CACHE=\"${BOUND_CACHE:-${TMPDIR:-/tmp}/unisacc-bound-$(id -u)}\"; "
+        "cd \"$1\"; TMPDIR=$PWD/scratch; export P1_BOUND P1_CASE TMPDIR; "
+        "exec sh \"$2/unisacc.com\" \"$2/tools/chain-ready.cx\" -- --only 4-p1";
+    char cwd[1400], dir[400], tools[420], path[440], out[8192];
+    if (sy_cwd(cwd, sizeof cwd) || cx_fmt(dir, sizeof dir, "%s/p1-live", tmpd) ||
+        cx_fmt(tools, sizeof tools, "%s/tools", dir) || cx_fmt(path, sizeof path, "%s/bound", tools) ||
+        sy_mkdir(dir, 0700)) {
+        ck(0, "p1-live-setup");
+        return;
+    }
+    char *sv[] = {"./tools/bound", "10", "sh", "-c", (char *)setup, "p1-setup", dir, 0};
+    if (sy_mkdir(tools, 0700) || cx_write(path, bound_script, tx_len(bound_script, 4096)) ||
+        sy_chmod(path, 0700) || run(sv, out, sizeof out)) {
+        ck(0, "p1-live-setup");
+        cx_rmtree(dir);
+        return;
+    }
+    char *v[] = {"./tools/bound", "40", "sh", "-c", (char *)launch, "p1-gate", dir, cwd, "timeout", 0};
+    char preview[301], expected[700];
+    mm_fill(preview, sizeof preview, '0', 300);
+    mm_copy(preview, sizeof preview, "timeout  ", 9);
+    preview[300] = 0;
+    int fmt = cx_fmt(expected, sizeof expected,
+        "4-p1\tFAIL\t2 files planned by cx0_plan, rejected(any text)=0, new-text rejections=0, negative fixtures still refused=0 first=child-failed p1-a.cx, child failures=2 first_failed_batch=p1-a.cx batch_rc=124 stderr=%s [truncated]\t",
+        preview);
+    int rc = run(v, out, sizeof out);
+    ck(!fmt && rc == 1 && has(out, expected) && has(out, "READY\tno\tfailed=4-p1\t") &&
+       !has(out, "@@FILE") && !has(out, "P1_STDERR_TAIL"), "p1-live-timeout-stderr-only-capped");
+    v[8] = "signal";
+    rc = run(v, out, sizeof out);
+    ck(rc == 1 && has(out, "4-p1\tFAIL\t2 files planned by cx0_plan, rejected(any text)=0, new-text rejections=0, negative fixtures still refused=0 first=child-failed p1-a.cx, child failures=2 first_failed_batch=p1-a.cx batch_rc=143 stderr=p1 signal \t") &&
+       has(out, "READY\tno\tfailed=4-p1\t") && !has(out, "@@FILE"), "p1-live-signal-keeps-child-rc");
+    v[8] = "pass";
+    rc = run(v, out, sizeof out);
+    ck(rc == 0 && has(out, "4-p1\tPASS\t2 files planned by cx0_plan, rejected(any text)=1, new-text rejections=0, negative fixtures still refused=1, child failures=0\t") &&
+       has(out, "READY\tyes\tfailed=none\t") && !has(out, "p1 advisory only"), "p1-live-pass-keeps-segment-judgments");
+    /* Last: its ls-files payload turns the scratch directory into a regular file.
+     * That triggers ENOTDIR even when the test is run as root. */
+    v[8] = "scratch";
+    rc = run(v, out, sizeof out);
+    ck(rc == 1 && has(out, "4-p1\tFAIL\t2 files planned by cx0_plan, rejected(any text)=0, new-text rejections=0, negative fixtures still refused=0, child failures=2 capture_setup_batch=p1-a.cx capture_setup=mkstemp\t") &&
+       !has(out, "batch_rc=") &&
+       has(out, "READY\tno\tfailed=4-p1\t"), "p1-live-scratch-names-operation-and-batch");
+    cx_rmtree(dir);
+}
+
 int main(int argc, char **argv) {
     int run_core = 1, run_launch = 1, run_ident = 1, run_stage = 1, run_stage_cases = 1, run_stage_mut1 = 1, run_stage_mut2 = 1;
     const char *part_name = "all";
@@ -400,6 +484,19 @@ int main(int argc, char **argv) {
     jt("p1-new-text-fail", "p1file", "RC=1\ncx: a.cx:3: m does not export f\n", "0", "FAIL", 0);
     jt("p1-old-text-pass", "p1file", "RC=1\ncx: a.cx:1: module x: no file x.cx\n", "0", "PASS", 0);
     jt("p1-ok-pass", "p1file", "RC=0\n\n", "0", "PASS", 0);
+    {
+        char err[330], out[2048];
+        mm_fill(err, sizeof err, 'x', 300);
+        mm_copy(err, sizeof err, "timeout\n\t", 9);
+        mm_copy(err + 300, sizeof err - 300, "must-not-appear", 16);
+        int rc = judge("p1-batch", err, "124", out, sizeof out);
+        ck(rc == 0 && has(out, "FAIL\tbatch_rc=124 stderr=timeout  x") &&
+           has(out, "[truncated]") && !has(out, "must-not-appear"), "p1-batch-fail-keeps-rc-and-stderr-preview");
+    }
+    check_p1_live();
+    jt("p1-mixed-lane-keeps-child-rc-after-setup-failure", "p1-mixed-lane",
+       "p1 mixed child", "143", "FAIL",
+       "first_failed_batch=p1-b.cx batch_rc=143 stderr=p1 mixed child capture_setup_batch=p1-a.cx capture_setup=mkstemp");
     jt("affected-rc3-deferred-unmeasured", "affected", "DEFERRED\tb1\tstart-deadline\nAFFECTED_RUN\tpass=2\tfail=0\tdeferred=1\n", "3", "UNME", "deferred=1");
     jt("affected-rc3-with-fail-stays-fail", "affected", "FAIL\tb2\nAFFECTED_RUN\tpass=2\tfail=1\tdeferred=1\n", "3", "FAIL", "FAIL");
     jt("affected-rc1-fail", "affected", "FAIL\tb2\nAFFECTED_RUN\tpass=2\tfail=1\tdeferred=0\n", "1", "FAIL", "rc=1");

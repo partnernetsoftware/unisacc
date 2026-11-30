@@ -1,0 +1,197 @@
+/* Stage and verify evidence bytes, then publish bare names without replacement.
+ *   cx tools/evidence-archive.cx -- VERSION PLAN.tsv [--root REPO]
+ * The plan contains archive_name, source_path, sha256, scrub_home (yes/no).
+ * Relative sources are read from the caller's working directory. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use cxlib.homepaths
+
+#define EA_MAX 256
+#define EA_PATH 4400
+#define EA_FILE_CAP (64L << 20)
+#define EA_HEADER "archive_name\tsource_path\tsha256\tscrub_home"
+typedef struct {
+    const char *name, *source, *sha;
+    int scrub;
+    long count;
+    char output_sha[65];
+} EaRow;
+static EaRow rows[EA_MAX];
+static int count;
+
+static int refuse(const char *reason, int row, int published) {
+    fprintf(stderr, "EVIDENCE_ARCHIVE\tREFUSE\treason=%s\trow=%d\tpublished=%d\n", reason, row, published);
+    return 1;
+}
+static int leaf(const char *name) {
+    size_t n = strlen(name);
+    return n && n <= 127 && name[0] != '.' &&
+           strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == n;
+}
+static int version(const char *v) {
+    for (int i = 0; i < 3; i++) {
+        size_t n = strspn(v, "0123456789");
+        if (!n || n > 8 || (n > 1 && v[0] == '0') || v[n] != (i == 2 ? 0 : '.')) return 0;
+        if (i < 2) v += n + 1;
+    }
+    return 1;
+}
+/* A single bounded descriptor read. The digest and archived bytes come from
+ * one buffer, with no second read of the source after approval. */
+static char *read_regular(const char *path, long cap, long *n) {
+    int fd = sy_open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    long size = sy_reg_size(fd);
+    char *buf = 0;
+    if (size < 0 || size > cap || !(buf = malloc((size_t)size + 1))) goto bad;
+    for (long done = 0; done < size; ) {
+        long got = sy_read(fd, buf + done, size - done);
+        if (got <= 0) goto bad;
+        done += got;
+    }
+    char extra;
+    if (sy_read(fd, &extra, 1) != 0) goto bad;
+    sy_close(fd);
+    buf[size] = 0;
+    *n = size;
+    return buf;
+bad:
+    sy_close(fd);
+    free(buf);
+    return 0;
+}
+static const char *parse(char *plan, long n) {
+    if (!n || plan[n - 1] != '\n' || memchr(plan, 0, n) || memchr(plan, '\r', n)) return "plan-format";
+    char *line = strchr(plan, '\n');
+    *line++ = 0;
+    if (strcmp(plan, EA_HEADER)) return "plan-header";
+    while (*line) {
+        if (count == EA_MAX) return "too-many-rows";
+        char *end = strchr(line, '\n');
+        *end = 0;
+        char *v[4] = {line};
+        for (int i = 1; i < 4; i++) {
+            char *tab = strchr(v[i - 1], '\t');
+            if (!tab) return "plan-row-format";
+            *tab = 0;
+            v[i] = tab + 1;
+        }
+        if (!leaf(v[0])) return "invalid-archive-name";
+        if (!v[1][0] || strlen(v[2]) != 64 || strspn(v[2], "0123456789abcdef") != 64 ||
+            (strcmp(v[3], "yes") && strcmp(v[3], "no"))) return "plan-row-format";
+        for (int i = 0; i < count; i++) if (!strcmp(rows[i].name, v[0])) return "duplicate-archive-name";
+        EaRow *row = &rows[count++];
+        row->name = v[0]; row->source = v[1]; row->sha = v[2]; row->scrub = !strcmp(v[3], "yes");
+        line = end + 1;
+    }
+    return count ? 0 : "plan-empty";
+}
+static long scrub_home(char *data, long n, long *count_hits) {
+    /* Replacements are shorter than the matched prefix. */
+    long out = 0;
+    for (long i = 0; i < n; ) {
+        int win;
+        long hit = hp_at(data, n, i, &win);
+        if (hit) {
+            data[out++] = '~'; data[out++] = '/';
+            i += hit;
+            (*count_hits)++;
+        } else {
+            data[out++] = data[i++];
+        }
+    }
+    return out;
+}
+static int directory(const char *path) {
+    sy_stat_t st;
+    return !sy_lstat(path, &st) && st.kind == 'd';
+}
+static const char *stage(EaRow *row, const char *dest) {
+    long n;
+    char actual[65];
+    char *bytes = read_regular(row->source, EA_FILE_CAP, &n);
+    if (!bytes) return "source-unreadable";
+    const char *why = 0;
+    if (sy_sha256_hex(bytes, n, actual) || strcmp(actual, row->sha)) why = "source-sha-mismatch";
+    else if (row->scrub && memchr(bytes, 0, n)) why = "scrub-requires-text";
+    if (!why && row->scrub) n = scrub_home(bytes, n, &row->count);
+    if (!why && (sy_sha256_hex(bytes, n, row->output_sha) || sy_write_atomic(dest, bytes, n, 0644)))
+        why = "stage-write";
+    free(bytes);
+    return why;
+}
+static int digest_matches(const char *path, const char *expected) {
+    long n;
+    char actual[65];
+    char *bytes = read_regular(path, EA_FILE_CAP, &n);
+    int ok = bytes && !sy_sha256_hex(bytes, n, actual) && !strcmp(actual, expected);
+    free(bytes);
+    return ok;
+}
+static const char *publish(const char *tmp, const char *dest, const EaRow *row, int *published) {
+    int rc = sy_link(tmp, dest);
+    if (rc) return rc == -EEXIST ? "overwrite-refused" : "publish-failed";
+    (*published)++;
+    return digest_matches(dest, row->output_sha) ? 0 : "output-sha-mismatch";
+}
+int main(int argc, char **argv) {
+    if ((argc != 3 && argc != 5) || !version(argv[1]) ||
+        (argc == 5 && (strcmp(argv[3], "--root") || !argv[4][0]))) return 2;
+    long n;
+    char *plan = read_regular(argv[2], 1L << 20, &n);
+    if (!plan) return refuse("plan-unreadable", 0, 0);
+    const char *why = parse(plan, n);
+    char dir[EA_PATH], evidence[EA_PATH], stage_dir[EA_PATH] = "", src[EA_PATH], dest[EA_PATH];
+    int row = count + 2, published = 0, absent = 0;
+    if (!why) {
+        const char *root = argc == 5 ? argv[4] : ".";
+        sy_stat_t st;
+        if (cx_fmt(dir, sizeof dir, "%s/release", root) || !directory(dir) ||
+            cx_fmt(evidence, sizeof evidence, "%s/release/evidence", root) || !directory(evidence) ||
+            cx_fmt(dir, sizeof dir, "%s/%s", evidence, argv[1]))
+            why = "archive-directory-not-real";
+        else {
+            int rc = sy_lstat(dir, &st);
+            absent = rc == -ENOENT;
+            if (!absent && (rc || st.kind != 'd')) why = "archive-directory-not-real";
+        }
+    }
+    for (int i = 0; !why && i < count; i++) {
+        sy_stat_t st;
+        row = i + 2;
+        if (cx_fmt(dest, sizeof dest, "%s/%s", dir, rows[i].name)) why = "archive-path-bound";
+        else {
+            int rc = sy_lstat(dest, &st);
+            if (!rc) why = "overwrite-refused";
+            else if (rc != -ENOENT) why = "archive-path-unreadable";
+        }
+    }
+    if (!why && sy_mkdtemp(evidence, ".archive-stage-", stage_dir, sizeof stage_dir)) why = "stage-directory";
+    for (int i = 0; !why && i < count; i++) {
+        row = i + 2;
+        if (cx_fmt(src, sizeof src, "%s/%s", stage_dir, rows[i].name)) why = "stage-path-bound";
+        else why = stage(&rows[i], src);
+    }
+    for (int i = 0; !why && i < count; i++) {
+        row = i + 2;
+        if (cx_fmt(src, sizeof src, "%s/%s", stage_dir, rows[i].name)) why = "stage-path-bound";
+        else if (!digest_matches(src, rows[i].output_sha)) why = "stage-sha-mismatch";
+    }
+    if (!why && absent) {
+        int rc = sy_mkdir(dir, 0755);
+        if (rc && (rc != -EEXIST || !directory(dir))) why = "archive-directory-create";
+    }
+    for (int i = 0; !why && i < count; i++) {
+        const EaRow *r = &rows[i];
+        row = i + 2;
+        if (cx_fmt(src, sizeof src, "%s/%s", stage_dir, r->name) ||
+            cx_fmt(dest, sizeof dest, "%s/%s", dir, r->name)) { why = "archive-path-bound"; break; }
+        why = publish(src, dest, r, &published);
+        if (!why) printf("EVIDENCE_ARCHIVE\tOK\tarchive=%s\tsource_sha256=%s\toutput_sha256=%s\tscrub_count=%ld\n",
+                         r->name, r->sha, r->output_sha, r->count);
+    }
+    if (stage_dir[0] && sy_remove_all(stage_dir) && !why) why = "stage-cleanup";
+    free(plan);
+    return why ? refuse(why, row, published) : 0;
+}

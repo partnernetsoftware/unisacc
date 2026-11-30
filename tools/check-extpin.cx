@@ -1,0 +1,121 @@
+/* tools/check-extpin-wrapper.cx -- unit check for tools/cxlib/extpin.cx (runs post-prerun).
+ *
+ *   cx tools/check-extpin-wrapper.cx --
+ *
+ * Verifies:
+ *   - bare "cx", empty launcher, and short set_cap are refused with rc=2;
+ *   - real execution via absolute stub launchers (valid 2-row + 24-char scope, rows==NULL count,
+ *     row overflow refused, missing/bad-hex/trailing-garbage/duplicate EXT_PIN_SET refused,
+ *     malformed EXT_PIN OK row refused, rc=1 passthrough). */
+#pragma cx use cxlib.extpin
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static int write_stub(const char *dir, const char *name, const char *body, char *path, long cap) {
+    if (cx_fmt(path, cap, "%s/%s", dir, name)) return -1;
+    return sy_write_file(path, body, tx_len(body, 4096), 0755);
+}
+
+int main(void) {
+    char tmp[512], p_ok[600], p_noset[600], p_badhex[600], p_trail[600], p_dupset[600], p_badrow[600], p_refuse[600];
+    char sha[65], err[512];
+    extpin_row_t rows[2];
+    int n = 0, failed = 0, total = 0, rc;
+    const char *rev = "0000000000000000000000000000000000000000";
+    const char *h64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    rc = extpin_verify("cx", ".", rev, ".", 0, 0, 0, &n, sha, sizeof sha, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\tbare-cx-launcher-refused\trc=%d\n", rc); } else printf("PASS\tbare-cx-launcher-refused\n");
+
+    rc = extpin_verify("", ".", rev, ".", 0, 0, 0, &n, sha, sizeof sha, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\tempty-launcher-refused\trc=%d\n", rc); } else printf("PASS\tempty-launcher-refused\n");
+
+    rc = extpin_verify("/bin/true", ".", rev, ".", 0, 0, 0, &n, sha, 64, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\tshort-set-cap-refused\trc=%d\n", rc); } else printf("PASS\tshort-set-cap-refused\n");
+
+    if (sy_mkdtemp(sy_tmpdir(), "extpin-wrap-", tmp, sizeof tmp) != 0) {
+        printf("FAIL\tmkdtemp\n");
+        return 1;
+    }
+
+    if (write_stub(tmp, "ok.sh",
+            "#!/bin/sh\n"
+            "printf 'EXT_PIN\\tOK\\tpackage=argx\\tcommit=1111111111111111111111111111111111111111\\tmanifest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\tscope=tools-only\\n'\n"
+            "printf 'EXT_PIN\\tOK\\tpackage=sqlite\\tcommit=2222222222222222222222222222222222222222\\tmanifest=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\tscope=tools-long-scope-name-01\\n'\n"
+            "printf 'EXT_PIN_SET\\tsha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n",
+            p_ok, sizeof p_ok) != 0 ||
+        write_stub(tmp, "noset.sh",
+            "#!/bin/sh\n"
+            "printf 'EXT_PIN\\tOK\\tpackage=argx\\tcommit=1111111111111111111111111111111111111111\\tmanifest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\tscope=tools-only\\n'\n",
+            p_noset, sizeof p_noset) != 0 ||
+        write_stub(tmp, "badhex.sh",
+            "#!/bin/sh\n"
+            "printf 'EXT_PIN\\tOK\\tpackage=argx\\tcommit=1111111111111111111111111111111111111111\\tmanifest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\tscope=tools-only\\n'\n"
+            "printf 'EXT_PIN_SET\\tsha256=0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n",
+            p_badhex, sizeof p_badhex) != 0 ||
+        write_stub(tmp, "trail.sh",
+            "#!/bin/sh\n"
+            "printf 'EXT_PIN\\tOK\\tpackage=argx\\tcommit=1111111111111111111111111111111111111111\\tmanifest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\tscope=tools-only\\n'\n"
+            "printf 'EXT_PIN_SET\\tsha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\textra\\n'\n",
+            p_trail, sizeof p_trail) != 0 ||
+        write_stub(tmp, "dupset.sh",
+            "#!/bin/sh\n"
+            "printf 'EXT_PIN\\tOK\\tpackage=argx\\tcommit=1111111111111111111111111111111111111111\\tmanifest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\tscope=tools-only\\n'\n"
+            "printf 'EXT_PIN_SET\\tsha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n"
+            "printf 'EXT_PIN_SET\\tsha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n",
+            p_dupset, sizeof p_dupset) != 0 ||
+        write_stub(tmp, "badrow.sh",
+            "#!/bin/sh\n"
+            "printf 'EXT_PIN\\tOK\\tpackage=argx\\n'\n"
+            "printf 'EXT_PIN_SET\\tsha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n",
+            p_badrow, sizeof p_badrow) != 0 ||
+        write_stub(tmp, "refuse.sh",
+            "#!/bin/sh\n"
+            "printf 'EXT_PIN\\tREFUSE\\treason=mismatch\\n'\n"
+            "exit 1\n",
+            p_refuse, sizeof p_refuse) != 0) {
+        printf("FAIL\twrite-stubs\n");
+        return 1;
+    }
+
+    rc = extpin_verify(p_ok, ".", rev, ".", 0, rows, 2, &n, sha, sizeof sha, err, sizeof err);
+    total++;
+    if (rc != 0 || n != 2 || !tx_same(rows[0].pkg, tx_len(rows[0].pkg, 64), "argx", 4) ||
+        !tx_same(rows[1].scope, tx_len(rows[1].scope, 32), "tools-long-scope-name-01", 24) ||
+        !tx_same(sha, tx_len(sha, 65), h64, 64)) {
+        failed++; printf("FAIL\tok-2rows-long-scope\trc=%d\tn=%d\n", rc, n);
+    } else printf("PASS\tok-2rows-long-scope\n");
+
+    n = 0;
+    rc = extpin_verify(p_ok, ".", rev, ".", 0, 0, 0, &n, 0, 0, err, sizeof err);
+    total++; if (rc != 0 || n != 2) { failed++; printf("FAIL\tok-null-rows-count\trc=%d\tn=%d\n", rc, n); } else printf("PASS\tok-null-rows-count\n");
+
+    rc = extpin_verify(p_ok, ".", rev, ".", 0, rows, 1, &n, sha, sizeof sha, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\trow-overflow-refused\trc=%d\n", rc); } else printf("PASS\trow-overflow-refused\n");
+
+    rc = extpin_verify(p_noset, ".", rev, ".", 0, 0, 0, &n, 0, 0, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\tmissing-set-null-out-refused\trc=%d\n", rc); } else printf("PASS\tmissing-set-null-out-refused\n");
+
+    rc = extpin_verify(p_badhex, ".", rev, ".", 0, rows, 2, &n, sha, sizeof sha, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\tuppercase-hex-set-refused\trc=%d\n", rc); } else printf("PASS\tuppercase-hex-set-refused\n");
+
+    rc = extpin_verify(p_trail, ".", rev, ".", 0, rows, 2, &n, sha, sizeof sha, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\ttrailing-garbage-set-refused\trc=%d\n", rc); } else printf("PASS\ttrailing-garbage-set-refused\n");
+
+    rc = extpin_verify(p_dupset, ".", rev, ".", 0, rows, 2, &n, sha, sizeof sha, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\tduplicate-set-refused\trc=%d\n", rc); } else printf("PASS\tduplicate-set-refused\n");
+
+    rc = extpin_verify(p_badrow, ".", rev, ".", 0, rows, 2, &n, sha, sizeof sha, err, sizeof err);
+    total++; if (rc != 2) { failed++; printf("FAIL\tmalformed-row-refused\trc=%d\n", rc); } else printf("PASS\tmalformed-row-refused\n");
+
+    rc = extpin_verify(p_refuse, ".", rev, ".", 0, rows, 2, &n, sha, sizeof sha, err, sizeof err);
+    total++; if (rc != 1) { failed++; printf("FAIL\trefuse-rc1-passthrough\trc=%d\n", rc); } else printf("PASS\trefuse-rc1-passthrough\n");
+
+    sy_unlink(p_ok); sy_unlink(p_noset); sy_unlink(p_badhex); sy_unlink(p_trail);
+    sy_unlink(p_dupset); sy_unlink(p_badrow); sy_unlink(p_refuse); sy_rmdir(tmp);
+
+    printf("EXTPIN_WRAPPER_CHECK\tassertions=%d\tfailed=%d\n", total, failed);
+    return failed ? 1 : 0;
+}

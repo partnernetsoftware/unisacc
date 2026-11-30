@@ -153,7 +153,10 @@ static int pr_test_unchanged(const char *root, const char *original) {
     return match;
 }
 
+static int pr_test_total;
+
 static int pr_test_assert(int ok, const char *name) {
+    pr_test_total++;
     printf("%s\tpragma-respell.%s\n", ok ? "PASS" : "FAIL", name);
     return !ok;
 }
@@ -193,7 +196,8 @@ static int pr_test_hazards(char *tool, char *root, char *inventory) {
     if (sy_realpath("./unisacc.com", compiler, sizeof compiler) < 0 || /* lint:allow R1-product this fixture proves actual write and import */
         pr_test_put(root, sample_path, before, sizeof before - 1) ||
         pr_test_put(root, doc_path, doc, sizeof doc - 1) ||
-        sy_write_file(inventory, hazard_inventory, sizeof hazard_inventory - 1, 0600)) return 3;
+        sy_write_file(inventory, hazard_inventory, sizeof hazard_inventory - 1, 0600))
+        return pr_test_assert(0, "setup-hazards-fixture");
     px_result dry = {0}, write = {0}, directives = {0};
     int rd = pr_test_run(tool, root, inventory, "--dry-run", "all", 0, 0, &dry);
     int ro = pr_test_run(tool, root, inventory, "--dry-run", "directives", 0, 0, &directives);
@@ -225,6 +229,192 @@ static int pr_test_hazards(char *tool, char *root, char *inventory) {
     px_result_free(&dry);
     px_result_free(&write);
     px_result_free(&directives);
+    return failed;
+}
+
+static int pr_test_negative_run(char *tool, char *root, char *inventory, char *list,
+                                px_result *result) {
+    char *argv[16];
+    int n = 0;
+    if (tool) argv[n++] = tool;
+    else {
+        argv[n++] = "sh";
+        argv[n++] = "./unisacc.com";
+        argv[n++] = "tools/pragma-respell.cx";
+        argv[n++] = "--";
+    }
+    argv[n++] = "--check"; argv[n++] = "--root"; argv[n++] = root;
+    argv[n++] = "--inventory"; argv[n++] = inventory;
+    argv[n++] = "--legacy-negatives"; argv[n++] = list; argv[n] = 0;
+    px_opts opts;
+    px_opts_init(&opts);
+    opts.argv = argv;
+    opts.deadline_ms = 25000;
+    opts.kill_tree = 1;
+    if (px_run(&opts, result) || result->truncated || result->timed_out) return -1;
+    return result->code;
+}
+
+static int pr_test_negatives(char *tool, char *root) {
+    char list[8192], inventory[8192], contents[700], sha[65];
+    const char *old = "# pragma /* gap */ unisa dock\n";
+    const char *new_source = "#pragma cx dock\n";
+    const char *fixture = "tools/reject.cx";
+    const char *live = "release/ci/gate.cx";
+    const char files[] = "tools/reject.cx\0release/ci/gate.cx\0";
+    char dir[8192];
+    if (cx_fmt(dir, sizeof dir, "%s/release/ci", root) || sy_mkdir_all(dir, 0700) ||
+        cx_fmt(list, sizeof list, "%s/activation.tsv", root) ||
+        cx_fmt(inventory, sizeof inventory, "%s/activation-paths", root) ||
+        sy_write_file(inventory, files, sizeof files - 1, 0600) ||
+        pr_test_put(root, fixture, old, strlen(old)) ||
+        pr_test_put(root, live, old, strlen(old)) ||
+        sy_sha256_hex((const unsigned char *)old, strlen(old), sha) ||
+        cx_fmt(contents, sizeof contents, "path\tsha256\treason\n%s\t%s\tassert legacy rejection\n", fixture, sha) ||
+        sy_write_file(list, contents, strlen(contents), 0600))
+        return pr_test_assert(0, "setup-negatives-fixture");
+    px_result r = {0};
+    int rc = pr_test_negative_run(tool, root, inventory, list, &r);
+    int failed = pr_test_assert(rc == 1 && r.out && strstr(r.out, "\tselected=1\t") &&
+                                strstr(r.out, "PRAGMA_RESPELL_NEGATIVE\tpath=tools/reject.cx") &&
+                                strstr(r.out, "PRAGMA_RESPELL_DIR\trelease/ci\t"),
+                                "activation-counts-live-release-entry-once");
+    px_result_free(&r);
+    if (pr_test_put(root, live, new_source, strlen(new_source)))
+        return failed + pr_test_assert(0, "setup-negatives-update-live");
+    rc = pr_test_negative_run(tool, root, inventory, list, &r);
+    failed += pr_test_assert(!rc && r.out && strstr(r.out, "\tselected=0\t") &&
+                             strstr(r.out, "PRAGMA_RESPELL_NEGATIVE\tpath=tools/reject.cx"),
+                             "activation-consumes-exact-negative");
+    px_result_free(&r);
+    if (pr_test_put(root, fixture, new_source, strlen(new_source)))
+        return failed + pr_test_assert(0, "setup-negatives-stale-fixture");
+    rc = pr_test_negative_run(tool, root, inventory, list, &r);
+    failed += pr_test_assert(rc == 2 && r.err && strstr(r.err, "negative-witness"),
+                             "activation-refuses-stale-negative");
+    px_result_free(&r);
+    if (sy_write_file(inventory, live, strlen(live) + 1, 0600))
+        return failed + pr_test_assert(0, "setup-negatives-outside-inventory");
+    rc = pr_test_negative_run(tool, root, inventory, list, &r);
+    failed += pr_test_assert(rc == 2 && r.err && strstr(r.err, "negative-unconsumed"),
+                             "activation-refuses-negative-outside-inventory");
+    px_result_free(&r);
+    return failed;
+}
+
+static int pr_test_process(char **argv, const char *cwd, px_result *result) {
+    px_opts opts;
+    px_opts_init(&opts);
+    opts.argv = argv;
+    opts.cwd = cwd;
+    opts.deadline_ms = 12000;
+    opts.kill_tree = 1;
+    if (px_run(&opts, result) || result->truncated || result->timed_out) return -1;
+    return result->code;
+}
+
+static int pr_test_git_activation(char *tool, char *root) {
+    char repo[8192], release[8192], src[8192], tools[8192], list[8192], candidate[8192];
+    char scanner[8192], ape[8192], sha[65];
+    const char *files[] = {"release/ci/apecore.cx", "release/ci/capsulezip.cx", "release/ci/json.cx",
+                           "release/ci/seal-bind.cx", "release/ci/validate-manifest.cx", "src/drive.cx"};
+    const char *modern = "#pragma cx dock\nint main(void){return 0;}\n";
+    if (cx_fmt(repo, sizeof repo, "%s/activation-tree", root) ||
+        cx_fmt(release, sizeof release, "%s/release/ci", repo) || sy_mkdir_all(release, 0700) ||
+        cx_fmt(src, sizeof src, "%s/src", repo) || sy_mkdir_all(src, 0700) ||
+        cx_fmt(tools, sizeof tools, "%s/tools", repo) || sy_mkdir_all(tools, 0700) ||
+        cx_fmt(list, sizeof list, "%s/empty.tsv", root) ||
+        cx_fmt(candidate, sizeof candidate, "%s/quiet-candidate", root) ||
+        sy_write_file(list, "path\tsha256\treason\n", sizeof "path\tsha256\treason\n" - 1, 0600) ||
+        sy_write_file(candidate, "#!/bin/sh\nexit 0\n", sizeof "#!/bin/sh\nexit 0\n" - 1, 0755) ||
+        sy_realpath("tools/pragma-respell.cx", scanner, sizeof scanner) < 0 ||
+        (!tool && sy_realpath("./unisacc.com", ape, sizeof ape) < 0))
+        return pr_test_assert(0, "setup-activation-dirs-and-launcher"); /* lint:allow R1-product installed fixture launcher */
+    unsigned char *source = 0;
+    int64_t n = 0;
+    int bad = sy_read_file(scanner, &source, &n, 1L << 20) || !source ||
+              sy_sha256_hex(source, n, sha) || pr_test_put(repo, "tools/pragma-respell.cx", (const char *)source, n);
+    mm_free(source);
+    if (bad) return pr_test_assert(0, "setup-activation-scanner-copy");
+    for (int i = 0; i < 6; i++)
+        if (pr_test_put(repo, files[i], modern, strlen(modern)))
+            return pr_test_assert(0, "setup-activation-release-files");
+    const char *old = "#pragma unisa nonsense\n#pragma unisa\n"
+                      "#pragma /* comment */ unisa dock\n#pragma \\\n unisa use missing\n"
+                      "/*\n#pragma unisa dock\n*/\n#pragma unisax dock\nint main(void){return 0;}\n";
+    if (pr_test_put(repo, "src/drive.cx", old, strlen(old)))
+        return pr_test_assert(0, "setup-activation-old-drive");
+    px_result result = {0};
+    char *init[] = {"git", "init", "-q", "-b", "main", 0};
+    char *add[] = {"git", "add", "--", "release", "src", "tools", 0};
+    int rc = pr_test_process(init, repo, &result);
+    px_result_free(&result);
+    if (rc) return pr_test_assert(0, "setup-activation-git-init");
+    rc = pr_test_process(add, repo, &result);
+    px_result_free(&result);
+    if (rc) return pr_test_assert(0, "setup-activation-git-add");
+    char *argv[20];
+    int ai = 0;
+    if (tool) argv[ai++] = tool;
+    else {
+        argv[ai++] = "sh"; argv[ai++] = ape; argv[ai++] = scanner; argv[ai++] = "--";
+    }
+    argv[ai++] = "--check"; argv[ai++] = "--root"; argv[ai++] = repo;
+    argv[ai++] = "--legacy-negatives"; argv[ai++] = list;
+    argv[ai++] = "--activation"; argv[ai++] = sha; argv[ai++] = candidate;
+    argv[ai] = 0;
+    rc = pr_test_process(argv, repo, &result);
+    int failed = pr_test_assert(rc == 1 && result.out &&
+        strstr(result.out, "PRAGMA_ACTIVE_OLD_VENDOR\tpath=src/drive.cx\tcount=4\n") &&
+        strstr(result.out, "\tactive_old=4\tnegatives=0\trejected=0\n"), "activation-real-git-all-old-vendor-boundaries");
+    px_result_free(&result);
+    if (pr_test_put(repo, "src/drive.cx", modern, strlen(modern)))
+        return failed + pr_test_assert(0, "setup-activation-modern-drive");
+    rc = pr_test_process(argv, repo, &result);
+    failed += pr_test_assert(!rc && result.out && strstr(result.out, "\trelease_ci=5/5\t") &&
+        strstr(result.out, "\tactive_old=0\tnegatives=0\trejected=0\n"), "activation-real-git-zero-with-release-closure");
+    px_result_free(&result);
+    const char *negative = "tests/cases/pragma-by-name-legacy-test.cx";
+    const char *bare = "#pragma unisa\n";
+    char policy[1024], neg_sha[65];
+    if (cx_fmt(src, sizeof src, "%s/tests/cases", repo) || sy_mkdir_all(src, 0700) ||
+        pr_test_put(repo, negative, bare, strlen(bare)) ||
+        sy_sha256_hex((const unsigned char *)bare, strlen(bare), neg_sha) ||
+        cx_fmt(policy, sizeof policy, "path\tsha256\treason\n%s\t%s\tfixture\n", negative, neg_sha) ||
+        sy_write_file(list, policy, strlen(policy), 0600))
+        return failed + pr_test_assert(0, "setup-activation-negative-policy");
+    char *add_negative[] = {"git", "add", "--", (char *)negative, 0};
+    rc = pr_test_process(add_negative, repo, &result);
+    px_result_free(&result);
+    if (rc) return failed + pr_test_assert(0, "setup-activation-git-add-negative");
+    if (cx_fmt(policy, sizeof policy, "path\tsha256\treason\n%s\tg%s\tfixture\n", negative, neg_sha + 1) ||
+        sy_write_file(list, policy, strlen(policy), 0600))
+        return failed + pr_test_assert(0, "setup-activation-nonhex-policy");
+    rc = pr_test_process(argv, repo, &result);
+    failed += pr_test_assert(rc == 2 && result.err && strstr(result.err, "\tnegative-digest\t"),
+                             "activation-refuses-nonhex-negative-digest");
+    px_result_free(&result);
+    if (cx_fmt(policy, sizeof policy, "path\tsha256\treason\n%s\t%s\tfixture\n", negative, neg_sha) ||
+        sy_write_file(list, policy, strlen(policy), 0600))
+        return failed + pr_test_assert(0, "setup-activation-restore-negative-policy");
+    rc = pr_test_process(argv, repo, &result);
+    if (rc != 2 || !result.err || !strstr(result.err, "negative-rejection-receipt"))
+        fprintf(stderr, "activation quiet candidate rc=%d out=%.800s err=%.800s\n",
+                   rc, result.out ? result.out : "", result.err ? result.err : "");
+    failed += pr_test_assert(rc == 2 && result.err && strstr(result.err, "negative-rejection-receipt"),
+                             "activation-requires-candidate-rejection-for-consumed-negative");
+    px_result_free(&result);
+    static const char reject_script[] =
+        "#!/bin/sh\nprintf 'error: #pragma unisa is no longer supported. Use #pragma cx instead.\\n' >&2\nexit 1\n";
+    if (sy_write_file(candidate, reject_script, sizeof reject_script - 1, 0755))
+        return failed + pr_test_assert(0, "setup-activation-reject-stub");
+    rc = pr_test_process(argv, repo, &result);
+    if (rc) fprintf(stderr, "activation rejecting candidate rc=%d out=%.800s err=%.800s\n",
+                       rc, result.out ? result.out : "", result.err ? result.err : "");
+    failed += pr_test_assert(!rc && result.out && strstr(result.out, "\trelease_ci=5/5\t") &&
+                             strstr(result.out, "\tactive_old=0\tnegatives=1\trejected=1\n"),
+                             "activation-green-with-rejected-consumed-negative");
+    px_result_free(&result);
     return failed;
 }
 
@@ -303,6 +493,14 @@ int main(int argc, char **argv) {
     px_result_free(&result);
     if (pr_test_sources(root, next, 1)) check_ok = 0;
     rc = pr_test_run(tool, root, inventory, "--check", "all", 0, 0, &result);
+    failed += pr_test_assert(rc == 1 && result.out && strstr(result.out, "\tselected=0\t") &&
+                             strstr(result.out, "PRAGMA_ACTIVE_OLD_VENDOR\tpath=tools/sample.cx\tcount=1\n") &&
+                             pr_test_unchanged(root, next), "check-refuses-unrewritable-old-vendor");
+    px_result_free(&result);
+    char *remaining = strstr(next, " #pragma unisa use.other\n");
+    if (!remaining || pr_test_put(root, sample_path, next, remaining - next)) check_ok = 0;
+    else *remaining = 0;
+    rc = pr_test_run(tool, root, inventory, "--check", "all", 0, 0, &result);
     failed += pr_test_assert(check_ok && !rc && result.out &&
                              strstr(result.out, "\tselected=0\t") && pr_test_unchanged(root, next),
                              "check-exits-red-before-and-green-after");
@@ -313,7 +511,9 @@ int main(int argc, char **argv) {
                              "second-dry-run-has-no-edits");
     px_result_free(&result);
     failed += pr_test_hazards(tool, root, inventory);
+    failed += pr_test_negatives(tool, root);
+    failed += pr_test_git_activation(tool, root);
     if (sy_remove_all(root)) return 2;
-    printf("CHECK_PRAGMA_RESPELL\tpassed=%d\tfailed=%d\n", 15 - failed, failed);
+    printf("CHECK_PRAGMA_RESPELL\tpassed=%d\tfailed=%d\n", pr_test_total - failed, failed);
     return failed ? 1 : 0;
 }

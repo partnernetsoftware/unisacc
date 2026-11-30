@@ -2,17 +2,18 @@
  * gate: three materials present -> READY; missing old -> UNKNOWN no-producer rc 3; no receipt -> rc 3;
  * old copy of the candidate -> REFUSE; --candidate other bytes -> REFUSE candidate-mismatch;
  * changed material -> REFUSE. prepare: old version equal to the candidate version and models outside
- * the candidate directory are refused before any download. Ends CHECK_OLD_PRODUCT_MATERIAL. */
-#pragma unisa use sys.fs
-#pragma unisa use sys.sig
-#pragma unisa use fsx.fs
-#pragma unisa use sys.posix
-#pragma unisa use sys.env
-#pragma unisa use sys.time
-#pragma unisa use sys.sha
-#pragma unisa use sysx.process
-#pragma unisa use text.text
-#pragma unisa use mem.heap
+ * the candidate directory are refused before any download. Includes offline publication selection.
+ * Ends CHECK_OLD_PRODUCT_MATERIAL. */
+#pragma cx use sys.fs
+#pragma cx use sys.sig
+#pragma cx use fsx.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use sys.sha
+#pragma cx use sysx.process
+#pragma cx use text.text
+#pragma cx use mem.heap
 
 static int pass,fail;
 static char root[4096];
@@ -47,6 +48,49 @@ static int run(char **args,np_result *r){
 }
 static int has(np_result *r,const char *s){long n=tx_len(s,256);return (r->out&&tx_find(r->out,(long)r->outn,s,n)>=0)||(r->err&&tx_find(r->err,(long)r->errn,s,n)>=0);}
 static void receipt(const char *sub,const char *body){char d[4096],p[4096];if(cx_path_join(d,sizeof d,dir,sub))die("path");sy_mkdir(d,0700);if(cx_path_join(p,sizeof p,d,"materials.tsv"))die("path");sy_unlink(p);if(sy_write_file(p,body,tx_len(body,1<<16),0600))die("receipt write");}
+
+static void observe_affected(char *command,np_result *result){
+    char *args[]={"sh","-c",command,0},why[256];
+    memset(result,0,sizeof *result);
+    if(np_run(args,root,0,40,result,why,sizeof why)||result->residue)die("layout affected transport");
+}
+
+#define SELECT_SHA "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define ASSET_HEADER "version\trepo\ttag\tasset\tbytes\tsha256\n"
+#define ASSET_ROW(v) v "\tpartnernetsoftware/unisacc\tv" v "\tunisacc.com\t32\t" SELECT_SHA "\n"
+static void selector_contract(void){
+    char fixture[4096],sub[4096],path[4096];
+    if(cx_path_join(fixture,sizeof fixture,dir,"selector")||
+       cx_path_join(sub,sizeof sub,fixture,"build")||sy_mkdir_all(sub,0700)||
+       cx_path_join(sub,sizeof sub,fixture,"tools")||sy_mkdir(sub,0700))die("selector dirs");
+    put("selector/build/version-seq.tsv",
+        "slot\tversion\tclass\tstate\tnote\n"
+        "1\t0.1.13\tfixture\t已公开\tprevious\n"
+        "2\t0.1.14\tfixture\t未公开\tdraft\n"
+        "3\t0.1.15\tfixture\t已公开\tcandidate\n"
+        "4\t0.1.9\tfixture\t已公开\tolder\n",path);
+    char *select[]={"select",fixture,"0.1.15",0};
+    np_result result;
+    put("selector/tools/old-product-assets.tsv",ASSET_HEADER ASSET_ROW("0.1.9") ASSET_ROW("0.1.13")
+        ASSET_ROW("0.1.14") ASSET_ROW("0.1.15"),path);
+    int rc=run(select,&result);
+    ck(rc==0&&has(&result,"SELECTED\tversion=0.1.13\tsha256=" SELECT_SHA "\n"),
+       "numeric-previous-public-excludes-draft-and-candidate");
+    np_free(&result);
+    put("selector/tools/old-product-assets.tsv",ASSET_HEADER ASSET_ROW("0.1.9") ASSET_ROW("0.1.14"),path);
+    rc=run(select,&result);
+    ck(rc==3&&has(&result,"UNKNOWN\tno-producer=old-product\treason=previous-public-not-registered\tversion=0.1.13")&&
+       !has(&result,"SELECTED\t"),"unregistered-public-version-never-falls-back");
+    np_free(&result);
+    put("selector/tools/old-product-assets.tsv",ASSET_HEADER ASSET_ROW("0.1.13") ASSET_ROW("0.1.13"),path);
+    rc=run(select,&result);
+    ck(rc==2&&has(&result,"reason=duplicate-version")&&!has(&result,"SELECTED\t"),"duplicate-predecessor-asset-refused");
+    np_free(&result);
+    select[2]="0.1.9";
+    rc=run(select,&result);
+    ck(rc==3&&has(&result,"reason=no-previous-public-version")&&!has(&result,"SELECTED\t"),"no-earlier-public-release-unknown");
+    np_free(&result);
+}
 int main(void){
     char a[4096],b[4096],c[4096],ha[65],hb[65],hc[65],body[30000],sub[4096];np_result r;
     if(sy_realpath(".",root,sizeof root)<0)die("root");
@@ -94,10 +138,12 @@ int main(void){
     /* (9) prepare: models outside the candidate directory */
     char *p2[]={"prepare",root,cand,cache,out,"--models",a,0};rc=run(p2,&r);
     ck(rc==2&&has(&r,"reason=models-not-bound-to-candidate")&&sy_exists(out)!=1,"foreign-models-refused");np_free(&r);
+    selector_contract();
     /* (10) layout switch with same candidate bytes & shared prep-cache must not fail material-absent */
     {
         char mir[4096],fake_old[4096],fsha[65],prep[4096],la[4096],lb[4096],assets[512],shcmd[8192];
         const char *old_script="#!/bin/sh\necho \"unisacc 0.0.1\"\n";
+        const char *publication="slot\tversion\tclass\tstate\tnote\n1\t0.0.1\tfixture\t已公开\tprevious\n";
         long old_len=tx_len(old_script,256);
         if(cx_path_join(mir,sizeof mir,dir,"mirror")||cx_path_join(fake_old,sizeof fake_old,mir,"unisacc.com")||
            cx_path_join(prep,sizeof prep,dir,"shared-prep")||cx_path_join(la,sizeof la,dir,"layout-a")||
@@ -108,8 +154,9 @@ int main(void){
         if(cx_fmt(assets,sizeof assets,"version\trepo\ttag\tasset\tbytes\tsha256\n0.0.1\tpartnernetsoftware/unisacc\tv0.0.1\tunisacc.com\t%ld\t%s\n",old_len,fsha))die("assets fmt");
         for(int k=0;k<2;k++){
             const char *ld=k==0?la:lb;
-            char td[4096],ap[4096],up[4096];
-            if(cx_path_join(td,sizeof td,ld,"tools")||cx_path_join(ap,sizeof ap,td,"old-product-assets.tsv")||cx_path_join(up,sizeof up,ld,"unisacc.com"))die("ld path");
+            char td[4096],ap[4096],up[4096],seq[4096];
+            if(cx_path_join(td,sizeof td,ld,"tools")||cx_path_join(ap,sizeof ap,td,"old-product-assets.tsv")||
+               cx_path_join(up,sizeof up,ld,"unisacc.com")||cx_path_join(seq,sizeof seq,ld,"build/version-seq.tsv"))die("ld path");
             sy_mkdir(ld,0700);
             if(cx_fmt(shcmd,sizeof shcmd,
                 "for d in cx cxroot.tsv ext include tests exec build src apps seed weights iterate tools; do "
@@ -119,6 +166,7 @@ int main(void){
             { char *sv[]={"sh","-c",shcmd,0}; char why[256]; np_result sr={0};
               if(np_run(sv,root,0,15,&sr,why,sizeof why)||sr.rc||sr.residue)die("mk layout"); np_free(&sr); }
             if(sy_write_file(ap,assets,tx_len(assets,sizeof assets),0600))die("assets write");
+            if(k==0&&sy_write_file(seq,publication,strlen(publication),0600))die("publication write");
             if(sy_copy(cand,up,0755))die("cand copy");
             {
                 char ocx[4096],ccx[4096];
@@ -127,15 +175,38 @@ int main(void){
             }
         }
         if(cx_fmt(shcmd,sizeof shcmd,
-            "UNISACC_PREP_CACHE='%s' UNISACC_OLD_PRODUCT_MIRROR='%s' UNISACC_OLD_PRODUCT_VERSION=0.0.1 "
+            "UNISACC_PREP_CACHE='%s' UNISACC_OLD_PRODUCT_MIRROR='%s' UNISACC_OLD_PRODUCT_VERSION= "
             "sh '%s' tools/affected.cx -- --root '%s' --materials-dump --ids netregen-small-lnx-x86_64 --prepare-materials",
             prep,mir,cand,la))die("la cmd");
-        { char *sv[]={"sh","-c",shcmd,0}; char why[256]; np_result sr={0};
-          if(np_run(sv,root,0,40,&sr,why,sizeof why)||sr.residue)die("la run");
+        { np_result sr;
+          observe_affected(shcmd,&sr);
           int ok_a=(sr.rc==0&&has(&sr,"layout-a/unisacc.com")&&!has(&sr,"material-absent"));
           if(!ok_a)fprintf(stderr,"la rc=%d out=%.*s err=%.*s\n",sr.rc,(int)(sr.outn<300?sr.outn:300),sr.out?sr.out:"",(int)(sr.errn<300?sr.errn:300),sr.err?sr.err:"");
           ck(ok_a,"layout-a-prepared");
+          ck(ok_a&&has(&sr,"old-product-cache")&&has(&sr,fsha),"layout-a-default-material-public-asset");
           np_free(&sr); }
+        /* Reuse the exact same affected argv, root, candidate, and warm cache.
+         * Touch only one fact table on each run; restore the registry before the ledger case. */
+        {
+            char registry[4096],seq[4096];
+            if(cx_path_join(registry,sizeof registry,la,"tools/old-product-assets.tsv")||
+               cx_path_join(seq,sizeof seq,la,"build/version-seq.tsv"))die("selector cache paths");
+            np_result sr;
+            if(sy_write_file(registry,ASSET_HEADER,sizeof ASSET_HEADER-1,0600))die("remove previous registration");
+            observe_affected(shcmd,&sr);
+            ck(has(&sr,"REFUSED=no-producer=old-product:reason=previous-public-not-registered:version=0.0.1"),
+               "same-layout-registry-change-rejects-cached-material");
+            np_free(&sr);
+            if(sy_write_file(registry,assets,strlen(assets),0600))die("restore previous registration");
+            const char newer[]="slot\tversion\tclass\tstate\tnote\n"
+                               "1\t0.0.1\tfixture\t已公开\tprevious\n"
+                               "2\t0.0.2\tfixture\t已公开\tnewer\n";
+            if(sy_write_file(seq,newer,sizeof newer-1,0600))die("advance publication");
+            observe_affected(shcmd,&sr);
+            ck(has(&sr,"REFUSED=no-producer=old-product:reason=previous-public-not-registered:version=0.0.2"),
+               "same-layout-publication-change-rejects-cached-material");
+            np_free(&sr);
+        }
         /* Remove layout A so stale receipt pointing to layout-a/unisacc.com would fail material-absent */
         { char *rmv[]={"rm","-rf",la,0}; char why[256]; np_result sr={0};
           if(np_run(rmv,root,0,15,&sr,why,sizeof why)||sr.rc)die("rm layout-a"); np_free(&sr); }
@@ -143,11 +214,12 @@ int main(void){
             "UNISACC_PREP_CACHE='%s' UNISACC_OLD_PRODUCT_MIRROR='%s' UNISACC_OLD_PRODUCT_VERSION=0.0.1 "
             "sh '%s' tools/affected.cx -- --root '%s' --materials-dump --ids netregen-small-lnx-x86_64 --prepare-materials",
             prep,mir,cand,lb))die("lb cmd");
-        { char *sv[]={"sh","-c",shcmd,0}; char why[256]; np_result sr={0};
-          if(np_run(sv,root,0,40,&sr,why,sizeof why)||sr.residue)die("lb run");
+        { np_result sr;
+          observe_affected(shcmd,&sr);
           int ok_b=(sr.rc==0&&has(&sr,"layout-b/unisacc.com")&&!has(&sr,"material-absent"));
           if(!ok_b)fprintf(stderr,"lb rc=%d out=%.*s err=%.*s\n",sr.rc,(int)(sr.outn<300?sr.outn:300),sr.out?sr.out:"",(int)(sr.errn<300?sr.errn:300),sr.err?sr.err:"");
           ck(ok_b,"layout-b-switch-no-material-absent");
+          ck(ok_b&&has(&sr,"old-product-cache")&&has(&sr,fsha),"layout-b-explicit-material-older-registration");
           np_free(&sr); }
         { char *rmv[]={"rm","-rf",lb,0}; char why[256]; np_result sr={0};
           if(np_run(rmv,root,0,15,&sr,why,sizeof why)||sr.rc)die("rm layout-b"); np_free(&sr); }
