@@ -3967,7 +3967,12 @@ static void mg_derive_refusals(const char *rows, long size) {
         long end = tx_chr(rows + at, size - at, '\n');
         if (end < 0) break;
         const char *line = rows + at;
-        if (tx_prefix(line, end, "REFUSE\t", 7)) {
+        long state, width;
+        int failed = tx_prefix(line, end, "DERIVE\t", 7) &&
+                     !tx_field(line, end, '\t', 2, &state, &width) &&
+                     (tx_same(line + state, width, "REFUSED", 7) || tx_same(line + state, width, "TIMEOUT", 7) ||
+                      tx_same(line + state, width, "NEEDS_BUMP", 10) || tx_same(line + state, width, "DRIFT", 5));
+        if (failed || tx_prefix(line, end, "REFUSE\t", 7) || tx_prefix(line, end, "DERIVE_REFUSE_DETAIL\t", 21)) {
             fputs("MERGE_HINT\tderive-refusal\t", stdout);
             fwrite(line, 1, (size_t)end, stdout);
             fputc('\n', stdout);
@@ -3978,7 +3983,7 @@ static void mg_derive_refusals(const char *rows, long size) {
 /* 在 rd 里跑 derive,保留末尾摘要和完整拒绝行 */
 static int mg_derive_at(const char *root, const char *rd, const char *mode, const char *names,
                         const char *git_dir, const char *index_file, char *tail, int tcap) {
-    char com[PW + 16]; np_result r; char why[200]; int rc; long n, off;
+    char com[PW + 16]; np_result r = {0}; char why[200]; int rc; long n, off;
     F(com, sizeof com, "%s/%s", root, cfg.product);
     char gd[PW + 32], ix[PW + 32], wt[PW + 32];
     char *v[] = {"env", gd, ix, wt, "sh", com, "tools/derive.cx", "--", (char *)mode, "--only", (char *)names, 0};
@@ -3987,7 +3992,10 @@ static int mg_derive_at(const char *root, const char *rd, const char *mode, cons
                     cx_fmt(wt, sizeof wt, "GIT_WORK_TREE=%s", rd))) return -1;
     tail[0] = 0;
     if (ovf || np_run(v + (git_dir ? 0 : 4), rd, 0, 55, &r, why, sizeof why)) {
-        if (!ovf) F(tail, tcap, "start failed: %s", why);
+        if (!ovf) {
+            if (r.timed_out) F(tail, tcap, "derive deadline expired bound_s=55 residue=%d", r.residue);
+            else F(tail, tcap, "derive transport failed: %s", why);
+        }
         return -1;
     }
     rc = r.timed_out ? 124 : (r.residue && !r.rc) ? 125 : r.rc;
@@ -4400,6 +4408,178 @@ static int mg_lane_precommit(const char *root, const char *wt, const char *gd) {
     return 0;
 }
 
+static int mg_lane_qualify(const char *root, const char *wt, const char *gd, const char *tree) {
+    char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
+    if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
+        cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
+        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx))
+        return mg_lane_step_failed("qualify-paths", -1);
+    char *query[] = {"env", genv, wenv, ienv, "sh", prod, "tools/precommit.cx", "--", "--new-tool-batches", 0};
+    np_result r = {0};
+    char why[160], ids[64][128], summary[160];
+    int nr = 0, good = 0;
+    int launch = np_run(query, wt, 0, 55, &r, why, sizeof why);
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    if (!launch && !r.rc && !r.timed_out && !r.residue) {
+        for (long at = 0; at < (long)r.outn;) {
+            const char *row = r.out + at;
+            long n = tx_chr(row, (long)r.outn - at, '\n');
+            if (n < 0) break;
+            at += n + 1;
+            if (tx_prefix(row, n, "NEW_TOOL_BATCH\t", 15) && nr < 64 &&
+                n > 15 && !tx_copy(ids[nr], sizeof ids[nr], row + 15, n - 15) && okname(ids[nr])) {
+                int duplicate = 0;
+                for (int i = 0; i < nr; i++) if (tx_eqz(ids[i], ids[nr])) duplicate = 1;
+                if (duplicate) break;
+                nr++;
+            } else {
+                good = at == (long)r.outn && !cx_fmt(summary, sizeof summary, "NEW_TOOL_BATCHES\tcount=%d", nr) &&
+                       tx_same(row, n, summary, strlen(summary));
+                break;
+            }
+        }
+    }
+    np_free(&r);
+    if (!good) return mg_lane_step_failed("qualify-batch-query", 2);
+    for (int i = 0; i < nr; i++) {
+        char *v[] = {"env", genv, wenv, ienv, "sh", prod, "tools/register.cx", "--", "--qualify-tree",
+                     (char *)tree, ids[i], 0};
+        char pass[240];
+        if (cx_fmt(pass, sizeof pass, "REGISTER_LAYOUT_SELFTEST\tid=%s\tstatus=PASS\t", ids[i]) ||
+            cx_fmt(summary, sizeof summary, "REGISTER_QUALIFY_TREE\ttree=%s\tids=1\tbad=0\n", tree))
+            return mg_lane_step_failed("qualify-verdict", 2);
+        launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+        int rc = launch || r.timed_out || r.residue ? 2 : r.rc;
+        good = !rc && r.out && tx_find(r.out, (long)r.outn, pass, strlen(pass)) >= 0 &&
+               tx_suffix(r.out, (long)r.outn, summary, strlen(summary));
+        if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+        if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+        np_free(&r);
+        if (!good) {
+            printf("MERGE_HINT\tlane-batch-qualification-failed\tid=%s\trc=%d\n", ids[i], rc);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mg_lane_name_selected(const char *names, const char *name, long width) {
+    for (const char *p = names; *p;) {
+        const char *comma = strchr(p, ',');
+        long len = comma ? comma - p : (long)strlen(p);
+        if (tx_same(p, len, name, width)) return 1;
+        if (!comma) break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
+static int mg_lane_stage_outputs(const char *rd, const char *wt, MGLaneRow *rows, int count, const char *names) {
+    char workopt[PW + 32], buf[1 << 13];
+    if (cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt)) return mg_lane_step_failed("output-worktree-path", -1);
+    for (int i = 0; i < count; i++) {
+        if (!mg_lane_name_selected(names, rows[i].name, strlen(rows[i].name))) continue;
+        for (char *p = rows[i].outputs; *p;) {
+            char *end = strchr(p, ' ');
+            if (end) *end = 0;
+            char *ignored[] = {workopt, "check-ignore", "-q", "--", p, 0};
+            char *add[] = {workopt, "add", "-A", "--", p, 0};
+            int rc = mg_git(rd, ignored, buf, sizeof buf);
+            if (!rc) printf("MERGE_DERIVED_LOCAL\ttable=%s\tpath=%s\n", rows[i].name, p);
+            else if (rc != 1) {
+                printf("MERGE_HINT\tlane-derive-ignore-check-failed\ttable=%s\tpath=%s\trc=%d\n", rows[i].name, p, rc);
+                return 1;
+            } else if ((rc = mg_git(rd, add, buf, sizeof buf)) != 0) {
+                printf("MERGE_HINT\tlane-derive-output-failed\ttable=%s\tpath=%s\trc=%d\n", rows[i].name, p, rc);
+                return 1;
+            }
+            if (!end) break;
+            *end = ' ';
+            p = end + 1;
+        }
+    }
+    return 0;
+}
+
+/* Keep the merged snapshot private across bounded write groups. The same
+ * derive plan supplies the order that a single --write would have used. */
+static int mg_lane_write(const char *root, const char *rd, const char *wt, const char *gd,
+                         const char *names, MGLaneRow *rows, int nrows) {
+    enum { GROUP_ROWS = 3, EXCLUSIVE_BOUND_S = 40 };
+    int count = 1;
+    for (const char *p = names; *p; p++) if (*p == ',') count++;
+    char picked[MG_MAX][64], tail[700];
+    int nr = 0, caps[MG_MAX];
+    if (count > 1) {
+        char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
+        if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
+            cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) ||
+            cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
+            cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx))
+            return mg_lane_step_failed("derive-plan-paths", 2);
+        char *v[] = {"env", genv, wenv, ienv, "sh", prod, "tools/derive.cx", "--", "--write",
+                     "--only", (char *)names, "--plan", 0};
+        np_result r = {0};
+        char why[160];
+        int launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+        int rc = launch || r.residue ? 2 : r.rc;
+        if (r.timed_out) rc = 124;
+        for (long at = 0; !rc && at < (long)r.outn;) {
+            const char *row = r.out + at;
+            long n = tx_chr(row, (long)r.outn - at, '\n'), off, width, cmd, cn;
+            if (n < 0 || !tx_prefix(row, n, "PLAN\t", 5) ||
+                tx_field(row, n, '\t', 1, &off, &width) || nr >= MG_MAX || width <= 0 ||
+                tx_copy(picked[nr], sizeof picked[nr], row + off, width) ||
+                tx_field(row, n, '\t', 3, &cmd, &cn) || !tx_prefix(row + cmd, cn, "./tools/bound ", 14)) {
+                rc = 2; break;
+            }
+            char *end = 0;
+            long cap = strtol(row + cmd + 14, &end, 10);
+            if (cap <= 0 || cap > 60 || end >= row + cmd + cn || *end != ' ') {
+                rc = 2; break;
+            }
+            caps[nr] = (int)cap;
+            if (!mg_lane_name_selected(names, picked[nr], width)) rc = 2;
+            for (int j = 0; j < nr; j++) if (tx_eqz(picked[j], picked[nr])) rc = 2;
+            nr++;
+            at += n + 1;
+        }
+        if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+        np_free(&r);
+        if (rc || nr != count) {
+            printf("MERGE_HINT\tlane-derive-write-failed\tphase=plan\tbound_s=55\trows=%d\trc=%d\n", nr, rc ? rc : 2);
+            return 1;
+        }
+    }
+    for (int next = 0, part = 1; next < count; part++) {
+        char group[1024] = "";
+        if (nr == 0) {
+            if (tx_copy(group, sizeof group, names, strlen(names))) return 1;
+            next = count;
+        } else {
+            size_t used = 0;
+            int limit = caps[next] >= EXCLUSIVE_BOUND_S ? 1 : GROUP_ROWS;
+            for (int j = 0; j < limit && next < nr; j++, next++) {
+                if (j && caps[next] >= EXCLUSIVE_BOUND_S) break;
+                if (cx_fmt(group + used, sizeof group - used, "%s%s", used ? "," : "", picked[next])) return 1;
+                used += strlen(group + used);
+            }
+        }
+        long start = sy_now_ms();
+        printf("MERGE_DERIVE_BEGIN\tphase=write\tpart=%d\tbound_s=55\tonly=%s\n", part, group);
+        fflush(stdout);
+        if (mg_derive_at(root, wt, "--write", group, gd, mg_idx, tail, sizeof tail)) {
+            printf("MERGE_HINT\tlane-derive-write-failed\tphase=write\tpart=%d\tbound_s=55\tonly=%s\t%s\n",
+                   part, group, tail);
+            return 1;
+        }
+        if (mg_lane_stage_outputs(rd, wt, rows, nrows, group)) return 1;
+        printf("MERGE_DERIVE_STAGE\tphase=write\tpart=%d\tbound_s=55\tms=%ld\tonly=%s\n",
+               part, sy_now_ms() - start, group);
+    }
+    return 0;
+}
+
 static int mg_lane_verify(const char *root, const char *wt, const char *gd, const char *lane,
                           const char *old, const char *theirs, const char *gate) {
     char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
@@ -4459,45 +4639,17 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     step_rc = sy_symlink(product_path, product_link);
     if (step_rc) return mg_lane_step_failed("link-product", step_rc);
     chomp(gd);
-    if (names[0] && mg_derive_at(root, wt, "--write", names, gd, mg_idx, tail, sizeof tail)) {
-        printf("MERGE_HINT\tlane-derive-write-failed\tonly=%s\t%s\n", names, tail); return 1;
-    }
-    char workopt[PW + 32];
-    if (cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt))
-        return mg_lane_step_failed("output-worktree-path", -1);
-    for (int i = 0; i < nr; i++) if (rows[i].selected) {
-        char *p = rows[i].outputs;
-        while (*p) {
-            char *end = strchr(p, ' ');
-            if (end) *end = 0;
-            char *ignored[] = {workopt, "check-ignore", "-q", "--", p, 0};
-            char *add[] = {workopt, "add", "-A", "--", p, 0};
-            step_rc = mg_git(rd, ignored, buf, sizeof buf);
-            if (step_rc == 0) {
-                printf("MERGE_DERIVED_LOCAL\ttable=%s\tpath=%s\n", rows[i].name, p);
-            } else if (step_rc != 1) {
-                printf("MERGE_HINT\tlane-derive-ignore-check-failed\ttable=%s\tpath=%s\trc=%d\n", rows[i].name, p, step_rc);
-                return 1;
-            } else {
-                step_rc = mg_git(rd, add, buf, sizeof buf);
-                if (step_rc) {
-                    printf("MERGE_HINT\tlane-derive-output-failed\ttable=%s\tpath=%s\trc=%d\n", rows[i].name, p, step_rc);
-                    return 1;
-                }
-            }
-            if (!end) break;
-            p = end + 1;
-        }
-    }
+    if (names[0] && mg_lane_write(root, rd, wt, gd, names, rows, nr)) return 1;
     char *write[] = {"write-tree", 0};
     step_rc = mg_git(rd, write, tree, tcap);
     if (step_rc) return mg_lane_step_failed("write-checked-tree", step_rc);
     chomp(tree);
     if (names[0] && mg_derive_at(root, wt, "--check", names, gd, mg_idx, tail, sizeof tail)) {
-        printf("MERGE_HINT\tlane-derive-check-failed\tonly=%s\t%s\n", names, tail); return 1;
+        printf("MERGE_HINT\tlane-derive-check-failed\tphase=check\tbound_s=55\tonly=%s\t%s\n", names, tail); return 1;
     }
     if (new_tool) {
         if (mg_lane_precommit(root, wt, gd)) return 1;
+        if (mg_lane_qualify(root, wt, gd, tree)) return 1;
         char checked[64];
         step_rc = mg_git(rd, write, checked, sizeof checked);
         chomp(checked);
