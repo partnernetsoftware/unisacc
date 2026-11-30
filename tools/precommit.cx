@@ -4173,7 +4173,16 @@ static int pc_populate_isolated_tree(const char *iso) {
     return 0;
 }
 
+static int pc_snap_active = 0;
+static char pc_snap_root[4096];
+
 static int pc_capture_work_top(void) {
+    if (pc_snap_active) {
+        (void)tx_copy(pc_orig_cwd, sizeof pc_orig_cwd, pc_snap_root, tx_len(pc_snap_root, sizeof pc_snap_root));
+        (void)tx_copy(pc_work_top, sizeof pc_work_top, pc_snap_root, tx_len(pc_snap_root, sizeof pc_snap_root));
+        (void)tx_copy(pc_local_top, sizeof pc_local_top, pc_snap_root, tx_len(pc_snap_root, sizeof pc_snap_root));
+        return 0;
+    }
     const char *env_top = sy_env("UNISACC_PRECOMMIT_WORK_TOP");
     if (sy_cwd(pc_orig_cwd, (int)sizeof pc_orig_cwd) < 0) {
         sy_eprintf("precommit: getcwd failed\n");
@@ -4302,9 +4311,126 @@ static int isolate_staged_tree(void) {
     return 0;
 }
 
+/* U1e v2: explicit snapshot binding + stale-txn refusal (runs BEFORE any side effect in main()).
+ * Precondition: supervisor pre-verifies private GD/IDX and frozen OLD/TREE; hook verifies GD/IDX/DIR/SD
+ * exist, are absolute and bindable, and realpath(SD) is strictly outside realpath(DIR). Never falls back
+ * to upward repo discovery or live worktree. Explicit behaviour change: any listed stale UNISACC_TXN* /
+ * UNISACC_GATE_TXN* env var (even empty) now refuses rc=2 before side effects. */
+static int pc_u1e_has_stale_txn_env(int snap_mode) {
+    static const char *stale[] = {
+        "UNISACC_TXN_ID", "UNISACC_TXN_FILE", "UNISACC_TXN_DIR",
+        "UNISACC_TXN_FAIL_AT", "UNISACC_TXN_CONSUMERS",
+        "UNISACC_GATE_TXN_ID", "UNISACC_GATE_TXN_FILE", "UNISACC_GATE_TXN_DIR",
+        "UNISACC_GATE_RESUME_DIR", 0
+    };
+    for (int i = 0; stale[i]; i++) {
+        if (sy_env(stale[i]) != 0) return 1;
+    }
+    if (snap_mode && (sy_env("UNISACC_FLOW_FROM_PRECOMMIT") != 0 || sy_env("UNISACC_GATE_REUSE") != 0)) return 1;
+    return 0;
+}
+
+static int pc_u1e_bind_snapshot(int argc, char **argv, int *snap_active_out, int *snap_cli_out) {
+    const char *sroot = 0, *gdir = 0, *gidx = 0, *gwt = 0, *td = 0;
+    int snap_mode = 0; /* 0=off, 1=CLI --snapshot-root, 2=env UNISACC_SNAPSHOT_ROOT */
+    if (snap_active_out) *snap_active_out = 0;
+    if (snap_cli_out) *snap_cli_out = 0;
+    if (argc >= 2 && tx_eqz(argv[1], "--snapshot-root")) {
+        if (argc != 9 || !tx_eqz(argv[3], "--git-dir") || !tx_eqz(argv[5], "--index") || !tx_eqz(argv[7], "--scratch-dir")) {
+            sy_eprintf("precommit: usage: precommit.cx -- --snapshot-root DIR --git-dir GD --index IDX --scratch-dir SD\n");
+            return -1;
+        }
+        if (sy_env("UNISACC_SNAPSHOT_ROOT") != 0) {
+            sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-cli-env-conflict\n");
+            return -1;
+        }
+        sroot = argv[2]; gwt = argv[2]; gdir = argv[4]; gidx = argv[6]; td = argv[8];
+        snap_mode = 1;
+    } else if (sy_env("UNISACC_SNAPSHOT_ROOT") != 0) {
+        if (argc != 1) {
+            sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-env-forbids-flags\n");
+            return -1;
+        }
+        sroot = sy_env("UNISACC_SNAPSHOT_ROOT"); gdir = sy_env("GIT_DIR");
+        gidx = sy_env("GIT_INDEX_FILE"); gwt = sy_env("GIT_WORK_TREE"); td = sy_env("TMPDIR");
+        snap_mode = 2;
+    }
+    if (pc_u1e_has_stale_txn_env(snap_mode != 0)) {
+        sy_eprintf("PRECOMMIT_REFUSE\tstale-txn\n");
+        return -1;
+    }
+    if (snap_mode == 0) return 0;
+    char rroot[4096], rwt[4096], rtd[4096], rgdir[4096], ridx[4096];
+    sy_stat_t st_r, st_g, st_i, st_t;
+    long rlen, tlen;
+    if (!sroot || sroot[0] != '/' || !gdir || gdir[0] != '/' || !gidx || gidx[0] != '/' ||
+        !gwt || gwt[0] != '/' || !td || td[0] != '/') {
+        sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-path-non-absolute\n");
+        return -1;
+    }
+    if (sy_realpath(sroot, rroot, sizeof rroot) < 0 || sy_realpath(gwt, rwt, sizeof rwt) < 0 ||
+        sy_realpath(td, rtd, sizeof rtd) < 0 || sy_realpath(gdir, rgdir, sizeof rgdir) < 0 ||
+        sy_realpath(gidx, ridx, sizeof ridx) < 0) {
+        sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-realpath-failed\n");
+        return -1;
+    }
+    if (sy_lstat(rroot, &st_r) != 0 || st_r.kind != 'd' ||
+        sy_lstat(rgdir, &st_g) != 0 || st_g.kind != 'd' ||
+        sy_lstat(ridx, &st_i) != 0 || st_i.kind != 'f' ||
+        sy_lstat(rtd, &st_t) != 0 || st_t.kind != 'd') {
+        sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-path-type-invalid\n");
+        return -1;
+    }
+    if (!tx_eqz(rroot, rwt)) {
+        sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-worktree-mismatch\n");
+        return -1;
+    }
+    rlen = tx_len(rroot, sizeof rroot); tlen = tx_len(rtd, sizeof rtd);
+    if (rlen <= 0 || tlen <= 0 || (rlen == 1 && rroot[0] == '/') || tx_eqz(rtd, rroot) ||
+        (tlen > rlen && tx_same(rtd, rlen, rroot, rlen) && rtd[rlen] == '/')) {
+        sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-scratch-inside-tree\n");
+        return -1;
+    }
+    /* Clear explicit override list + disable timing sink in snapshot mode. */
+    sy_unsetenv("GIT_COMMON_DIR"); sy_unsetenv("GIT_OBJECT_DIRECTORY"); sy_unsetenv("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+    sy_unsetenv("GIT_CONFIG_COUNT"); sy_unsetenv("GIT_CONFIG_PARAMETERS"); sy_unsetenv("GIT_CONFIG_GLOBAL"); sy_unsetenv("GIT_CONFIG_SYSTEM");
+    sy_unsetenv("UNISACC_RATCHETS_PATHS"); sy_unsetenv("UNISACC_RATCHETS_PRECOMMIT");
+    sy_unsetenv("UNISACC_LAYER_API_PATHS"); sy_unsetenv("UNISACC_LAYER_API_PRECOMMIT");
+    sy_unsetenv("UNISACC_PRECOMMIT_WORK_TOP"); sy_unsetenv("UNISACC_PRECOMMIT_LOCAL_TOP");
+    sy_unsetenv("UNISACC_PRECOMMIT_TEMP_IDX"); sy_unsetenv("UNISACC_PRECOMMIT_OUTER_IDX");
+    if (sy_setenv("GIT_DIR", rgdir, 1) != 0 || sy_setenv("GIT_INDEX_FILE", ridx, 1) != 0 ||
+        sy_setenv("GIT_WORK_TREE", rroot, 1) != 0 || sy_setenv("TMPDIR", rtd, 1) != 0 ||
+        sy_setenv("UNISACC_PRECOMMIT_IN_TREE", "1", 1) != 0 || sy_setenv("UNISACC_PRECOMMIT_SERIAL", "1", 1) != 0 ||
+        sy_setenv("UNISACC_PRECOMMIT_TIMES", "off", 1) != 0) {
+        sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-setenv-failed\n");
+        return -1;
+    }
+    if (sy_chdir(rroot) != 0) { sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-chdir-failed\n"); return -1; }
+    /* Prove real git context matches bound GD and DIR via rev-parse readback. */
+    {
+        char *gv[] = {"git", "rev-parse", "--git-dir", 0}, *tv[] = {"git", "rev-parse", "--show-toplevel", 0};
+        char *go = 0, *to = 0, g_real[4096], t_real[4096]; long gn = 0, tn = 0;
+        go = slurp_run(gv, &gn); to = slurp_run(tv, &tn);
+        while (go && gn > 0 && (go[gn - 1] == '\n' || go[gn - 1] == '\r')) go[--gn] = 0;
+        while (to && tn > 0 && (to[tn - 1] == '\n' || to[tn - 1] == '\r')) to[--tn] = 0;
+        int ok = (go && to && gn > 0 && tn > 0 &&
+                  sy_realpath(go, g_real, sizeof g_real) >= 0 && sy_realpath(to, t_real, sizeof t_real) >= 0 &&
+                  tx_eqz(g_real, rgdir) && tx_eqz(t_real, rroot));
+        if (go) mm_free(go);
+        if (to) mm_free(to);
+        if (!ok) { sy_eprintf("PRECOMMIT_REFUSE\tsnapshot-git-readback-mismatch\n"); return -1; }
+    }
+    pc_snap_active = 1;
+    (void)tx_copy(pc_snap_root, sizeof pc_snap_root, rroot, tx_len(rroot, sizeof rroot));
+    if (snap_active_out) *snap_active_out = 1;
+    if (snap_cli_out) *snap_cli_out = (snap_mode == 1);
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    long sn, rn, at; int staged = 0, blocked = 0, lint_absent = 0;
+    long sn, rn, at; int staged = 0, blocked = 0, lint_absent = 0, snap_active = 0, snap_cli = 0;
     char identity_root[4096];
+    if (pc_u1e_bind_snapshot(argc, argv, &snap_active, &snap_cli) != 0) return 2;
     if (sy_realpath(".", identity_root, sizeof identity_root) >= 0)
         dw_identity_emit("precommit", identity_root, 1);
     pc_times_t0 = sy_now_ms();
@@ -4336,10 +4462,11 @@ int main(int argc, char **argv) {
         if (pc_capture_work_top() != 0) return 1;
         return pc_verify_deferred(argc, argv);
     }
-    if (argc == 3 && tx_eqz(argv[1], "--plan")) plan_dir = argv[2];
+    if (snap_active) { /* explicit snapshot binding already verified; enter unchanged hook body */ }
+    else if (argc == 3 && tx_eqz(argv[1], "--plan")) plan_dir = argv[2];
     else if (argc == 3 && tx_eqz(argv[1], "--from-run")) from_run = argv[2];
     else if (argc == 2 && tx_eqz(argv[1], "--gates")) return gt_print();
-    else if (argc != 1) { sy_eprintf("precommit: usage: precommit.cx [-- --plan DIR | --from-run DIR | --gates | --verify-deferred [--gate G]]\n"); return 2; }
+    else if (argc != 1) { sy_eprintf("precommit: usage: precommit.cx [-- --snapshot-root DIR --git-dir GD --index IDX --scratch-dir SD | --plan DIR | --from-run DIR | --gates | --verify-deferred [--gate G]] (or UNISACC_SNAPSHOT_ROOT+GIT_DIR+GIT_INDEX_FILE+GIT_WORK_TREE+TMPDIR)\n"); return 2; }
     if (argc == 1) {
         const char *it = sy_env("UNISACC_PRECOMMIT_IN_TREE");
         if (!it || it[0] != '1') {
@@ -4576,8 +4703,8 @@ int main(int argc, char **argv) {
                         " exec sh ./unisacc.com tools/affected.cx -- --registry-check 2>&1", (char *)wtop, 0};
           char *iv[] = {"sh", "-c", "exec sh ./unisacc.com tools/affected.cx -- --registry-check 2>&1", 0};
           long an, cn2, prewarm_ms = 0; char *ao = 0, *co; int b0_ac = blocked, arc = 0, ato = 0, hot; long t_ac = sy_now_ms();
-          co = (plan_dir || !wtop[0]) ? 0 : slurp(cv, &cn2);
-          hot = co && tx_find(co, cn2, "SAME", 4) >= 0; mm_free(co);
+          co = (pc_snap_active || plan_dir || !wtop[0]) ? 0 : slurp(cv, &cn2);
+          hot = !pc_snap_active && co && tx_find(co, cn2, "SAME", 4) >= 0; mm_free(co);
           if (!plan_dir && !from_run && hot) {
               long pwn = 0, t_pw = sy_now_ms(); char *pwo; int pw_to;
               slurp_okrc = 255; slurp_bound_ms = SLURP_DEADLINE_MS;
