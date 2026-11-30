@@ -906,12 +906,87 @@ static void empty_replay(const char *svc) {
            "identical-replay-does-not-create-empty-commit");
     np_free(&r);
 }
+static int exact_worker(char *old, char *next, np_result *result) {
+    char deadline[32];
+    int64_t now = sy_mono_ns();
+    if (now < 0 || cx_fmt(deadline, sizeof deadline, "%lld", (long long)(now + 10000000000LL)))
+        setup_error("exact deadline");
+    char *args[] = {push_image, repo, repo, repo, deadline, "--exact-parent",
+                    "refs/heads/main", old, "--push-owner", "outsider", next, 0};
+    return run(repo, args, result);
+}
+
+static void exact_parent(void) {
+    char old[41], next[41], remote[41], hook[4400], gate[4400], installed[4400];
+    char instance[4400], locks[4500], audit[4400], private_home[4400];
+    char first[4400], second[4400], first_key[4450], second_key[4450];
+    char *init[] = {"git", "push", "-q", "origin", "HEAD:main", 0};
+    check_setup(repo, init);
+    git_oid(repo, "HEAD", old);
+    file("exact-owned.txt", "next\n", 0644);
+    commit("exact parent");
+    git_oid(repo, "HEAD", next);
+    if (cx_fmt(hook, sizeof hook, "%s/tools/hooks/pre-push", source) ||
+        cx_fmt(gate, sizeof gate, "%s/tools/prepush.cx", source) ||
+        cx_fmt(installed, sizeof installed, "%s/.git/hooks/pre-push", repo) ||
+        cx_fmt(instance, sizeof instance, "%s/isolated", parent) ||
+        cx_fmt(locks, sizeof locks, "%s/locks.tsv", instance) ||
+        cx_fmt(audit, sizeof audit, "%s/push-audit.log", parent) ||
+        cx_fmt(private_home, sizeof private_home, "%s/home", parent) ||
+        cx_fmt(push_image, sizeof push_image, "%s/push", parent))
+        setup_error("exact fixture paths");
+    char *copy_hook[] = {"cp", "--", hook, installed, 0};
+    char *copy_gate[] = {"cp", "--", gate, "tools/prepush.cx", 0};
+    char *build[] = {"sh", product, "-o", push_image, "tools/push-replay.cx", 0};
+    check_setup(repo, copy_hook);
+    check_setup(repo, copy_gate);
+    check_setup(repo, build);
+    static const char lock[] = "freeze\tholder\t200\n";
+    if (sy_chmod(installed, 0700) || sy_mkdir_all(instance, 0700) ||
+        sy_mkdir_all(private_home, 0700) || sy_write_atomic(locks, lock, sizeof lock - 1, 0600) ||
+        sy_setenv("HOME", private_home, 1) || sy_setenv("UNISACC_DEVSVC_DIR", instance, 1) ||
+        sy_setenv("PUSH_AUDIT_LOG", audit, 1) || sy_setenv("PREPUSH_NOW", "100", 1) ||
+        sy_unsetenv("UNISACC_INTEGRATOR") || sy_unsetenv("DEVSVC_HOME") || sy_unsetenv("DV_PIN_DIR"))
+        setup_error("exact isolated freeze");
+    np_result r = {0};
+    int rc = exact_worker(old, next, &r);
+    git_oid(origin, "refs/heads/main", remote);
+    expect(rc == 1 && tx_eqz(remote, old) && has(&r, "reason=exact-pre-push-hook") &&
+           has(&r, "PREPUSH_REFUSE\tref=refs/heads/main\treason=frozen\tsources=devsvc freeze lock owner=holder exp=200") &&
+           sy_exists(audit) == 1, "exact-isolated-freeze-hook-refused");
+    np_free(&r);
+    if (sy_unlink(locks) ||
+        cx_fmt(first, sizeof first, "%s/rewrite-A", parent) ||
+        cx_fmt(second, sizeof second, "%s/rewrite-C", parent) ||
+        cx_fmt(first_key, sizeof first_key, "url.%s.pushInsteadOf", origin) ||
+        cx_fmt(second_key, sizeof second_key, "url.%s.pushInsteadOf", second))
+        setup_error("exact rewrite paths");
+    char *set_url[] = {"git", "remote", "set-url", "origin", first, 0};
+    char *rule1[] = {"git", "config", first_key, first, 0};
+    char *rule2[] = {"git", "config", second_key, origin, 0};
+    char *unrule2[] = {"git", "config", "--unset", second_key, 0};
+    check_setup(repo, set_url);
+    check_setup(repo, rule1);
+    check_setup(repo, rule2);
+    rc = exact_worker(old, next, &r);
+    git_oid(origin, "refs/heads/main", remote);
+    expect(rc == 1 && tx_eqz(remote, old) && has(&r, "reason=exact-second-url-rewrite"),
+           "exact-second-push-instead-of-refused");
+    np_free(&r);
+    check_setup(repo, unrule2);
+    rc = exact_worker(old, next, &r);
+    git_oid(origin, "refs/heads/main", remote);
+    expect(!rc && tx_eqz(remote, next) && has(&r, "\tmode=exact-parent"), "exact-single-push-rewrite-published");
+    np_free(&r);
+}
+
 int main(int argc,char **argv) {
     const char *svc=0,*which=0,*root=".";
     if(argc==2)which=argv[1];
     else if(argc>=3&&argc<=4&&argv[2][0]=='/'){root=argv[1];svc=argv[2];if(argc==4)which=argv[3];}
     else if(argc!=1)return 2;
     int cas=which&&tx_eqz(which,"--cas");
+    int exact=which&&tx_eqz(which,"--exact-parent");
     int same=which&&tx_eqz(which,"--same-path");
     int concurrent=which&&tx_eqz(which,"--fleet");
     int conflict=which&&tx_eqz(which,"--conflict");
@@ -929,11 +1004,12 @@ int main(int argc,char **argv) {
     int interrupted=which&&tx_eqz(which,"--recover-published");
     int empty=which&&tx_eqz(which,"--empty");
     int gc=which&&tx_eqz(which,"--gc");
-    if((which&&!cas&&!same&&!concurrent&&!conflict&&!paired&&!merged&&!merge_receipt&&!legacy_receipt&&!ff_range&&!tail&&!races&&!orphan&&!deadline_case&&!interrupted&&!empty&&!gc&&!output_guard)||
-       ((orphan||deadline_case||interrupted)&&svc)||
+    if((which&&!exact&&!cas&&!same&&!concurrent&&!conflict&&!paired&&!merged&&!merge_receipt&&!legacy_receipt&&!ff_range&&!tail&&!races&&!orphan&&!deadline_case&&!interrupted&&!empty&&!gc&&!output_guard)||
+       ((exact||orphan||deadline_case||interrupted)&&svc)||
        sy_realpath(root,source,sizeof source)<0)return 2;
     if(cx_fmt(product,sizeof product,"%s/unisacc.com",source))return 2;
     prepare();
+    if(exact){exact_parent();return finish();}
     if(paired||concurrent||merge_receipt||legacy_receipt||ff_range) {
         isolate_cli();
         if(!svc)svc=native_cli();

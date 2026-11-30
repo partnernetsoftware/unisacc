@@ -5485,7 +5485,7 @@ static void recover_landed_index(const char *wd, const char *base, const char *l
 }
 static int git_push_owned_ex(const char *root, const char *cwd, int count, char **commits,
                              int nranges, char ranges[][84], int from_receipt, int carry_merge,
-                             const char *owner) {
+                             const char *owner, char *exact_ref, char *exact_old) {
     const char *work=cwd?cwd:root,*cache;
     char worker[PW],sync[PW],prod[PW],timeout[20],stop[32],scope[65],*args[FL_MAX_ARGV];
     long ms;
@@ -5493,7 +5493,7 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     int64_t start=sy_mono_ns();
     int scoped = carry_merge && merge_owner_key(scope);
     if (count < 1 || start < 0) return 2;
-    int max_commits = FL_MAX_ARGV - 19 - 2 * nranges - from_receipt - 2 * scoped;
+    int max_commits = FL_MAX_ARGV - 19 - 2 * nranges - from_receipt - 2 * scoped - (exact_ref ? 3 : 0);
     if (count > max_commits) {
         fprintf(stderr, "GIT_PUSH_REFUSE\treason=too-many-commits\tcount=%d\tmax=%d\tnext=devsvc git push --range A..B\n",
                 count, max_commits);
@@ -5502,8 +5502,13 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     for(int i=0;i<count;i++)if(!git_full_oid(commits[i]))return 2;
     int64_t deadline=start+55000000000LL;
     push_prep_deadline=deadline;
-    int error=native_get(work,"tools/commit-own.cx",worker,sizeof worker,&cache,&ms);
-    if(!error)error=native_get(work,"tools/gitsync-run.cx",sync,sizeof sync,&cache,&ms);
+    int error=0;
+    if (exact_ref) {
+        if (cx_fmt(worker, sizeof worker, "%s", work) || cx_fmt(sync, sizeof sync, "%s", work)) error=1;
+    } else {
+        error=native_get(work,"tools/commit-own.cx",worker,sizeof worker,&cache,&ms);
+        if(!error)error=native_get(work,"tools/gitsync-run.cx",sync,sizeof sync,&cache,&ms);
+    }
     push_prep_deadline=0;
     if(error) {
         fprintf(stderr,"GIT_PUSH_REFUSE\treason=%s\tlog=%s\n",
@@ -5525,6 +5530,11 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     args[n++]="--";args[n++]="sh";args[n++]=prod;args[n++]="tools/push-replay.cx";args[n++]="--";
     args[n++]=(char *)work;args[n++]=worker;args[n++]=sync;args[n++]=stop;
     args[n++]="--push-owner";args[n++]=(char *)owner;
+    if (exact_ref) {
+        args[n++] = "--exact-parent";
+        args[n++] = exact_ref;
+        args[n++] = exact_old;
+    }
     if (scoped) { args[n++] = "--merge-owner"; args[n++] = scope; }
     if (from_receipt) args[n++] = "--from-receipt";
     for(int i=0;i<nranges;i++){args[n++]="--range";args[n++]=ranges[i];}
@@ -5623,10 +5633,22 @@ static int cmd_git(const char *root, int argc, char **argv) {
         static char commit_bufs[FL_MAX_ARGV][64], ranges[8][84];
         char *commits[FL_MAX_ARGV], cwd_buf[PW], tmp_cwd[PW], cur[200], bfull[240];
         const char *cwd = 0, *work;
+        char **exact_args = 0;
         char owner[64], holder[64];
-        int explicit_owner = 0;
+        int explicit_owner = 0, replay_args = 0;
         int count = 0, overflow = 0, nranges = 0, max_c = FL_MAX_ARGV - 22;
         for (int j = 1; j < argc; j++) {
+            if (!strcmp(argv[j], "--exact-parent")) {
+                if (exact_args || argc - j < 4 || strncmp(argv[j + 1], "refs/heads/", 11) ||
+                    !git_full_oid(argv[j + 2]) || !git_full_oid(argv[j + 3]) ||
+                    !strcmp(argv[j + 2], argv[j + 3])) {
+                    fprintf(stderr, "GIT_PUSH_REFUSE\treason=exact-parent-arguments\n");
+                    return 2;
+                }
+                exact_args = argv + j + 1;
+                j += 3;
+                continue;
+            }
             if (!strcmp(argv[j], "--owner")) {
                 if (explicit_owner || j + 1 >= argc || argv[j + 1][0] == '-' ||
                     !norm_owner(argv[++j], owner, sizeof owner)) {
@@ -5642,7 +5664,14 @@ static int cmd_git(const char *root, int argc, char **argv) {
                 if (d[0] == '/') F(tmp_cwd, sizeof tmp_cwd, "%s", d); else F(tmp_cwd, sizeof tmp_cwd, "%s/%s", root, d);
                 if (!realpath(tmp_cwd, cwd_buf)) { fprintf(stderr, "GIT_PUSH_REFUSE\treason=bad-cwd\tcwd=%s\n", d); return 2; }
                 cwd = cwd_buf;
+                continue;
             }
+            replay_args = 1;
+            if (!strcmp(argv[j], "--range") && j + 1 < argc) j++;
+        }
+        if (exact_args && replay_args) {
+            fprintf(stderr, "GIT_PUSH_REFUSE\treason=exact-parent-arguments\n");
+            return 2;
         }
         work = cwd ? cwd : root;
         if (!explicit_owner && !resolve_owner(0, 0, owner, sizeof owner) &&
@@ -5656,6 +5685,13 @@ static int cmd_git(const char *root, int argc, char **argv) {
             if (runcap(bv, cur, sizeof cur) != 0) { fprintf(stderr, "GIT_PUSH_REFUSE\treason=detached-head\tcwd=%s\n", work); return 2; }
             chomp(cur);
             F(bfull, sizeof bfull, "refs/heads/%s", cur); }
+        if (exact_args) {
+            if (ovf || strcmp(bfull, exact_args[0])) {
+                fprintf(stderr, "GIT_PUSH_REFUSE\treason=exact-parent-arguments\n");
+                return 2;
+            }
+            return git_push_owned_ex(root, cwd, 1, exact_args + 2, 0, 0, 0, 0, owner, exact_args[0], exact_args[1]);
+        }
         for (int j = 1; j < argc; j++) {
             const char *a = argv[j];
             if (!strcmp(a, "--cwd") || !strcmp(a, "--owner")) { j++; continue; }
@@ -5738,9 +5774,9 @@ static int cmd_git(const char *root, int argc, char **argv) {
                 fprintf(stderr, "GIT_PUSH_REFUSE\treason=no-head\tcwd=%s\n", work); return 2;
             }
             commits[0] = commit_bufs[0];
-            return git_push_owned_ex(root, cwd, 1, commits, 0, 0, 1, 1, owner);
+            return git_push_owned_ex(root, cwd, 1, commits, 0, 0, 1, 1, owner, 0, 0);
         }
-        return git_push_owned_ex(root, cwd, count, commits, nranges, ranges, 0, 1, owner);
+        return git_push_owned_ex(root, cwd, count, commits, nranges, ranges, 0, 1, owner, 0, 0);
     }
     if (!strcmp(argv[0], "verify")) {
         const char *sha_arg = 0, *cwd = 0, *work;
@@ -5985,7 +6021,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
             }
             else {
                 push_attempted = 1;
-                rc=git_push_owned_ex(root,cwd,1,commits,0,0,0,1,push_owner);
+                rc=git_push_owned_ex(root,cwd,1,commits,0,0,0,1,push_owner,0,0);
                 pushed=git_landed_receipt(x_last_out,1,published);
                 if(!pushed&&rc)pushed=git_landed_receipt(x_last_out,2,published);
                 if(!pushed&&!rc)rc=1;
@@ -6082,6 +6118,7 @@ static int usage(void) {
                     "         --whole-from FILE snapshots one repo-relative path per line before launch; paths are relative to the target worktree.\n"
                     "         last line: COMMIT_RESULT<TAB>COMMITTED<TAB>sha=<40><TAB>ref=<branch><TAB>job=<id><TAB>tip_contains=<yes|no> | NOT_COMMITTED<TAB>reason=<timeout|refused|blocked|ref-mismatch|unbound|running><TAB>job=<id>\n"
                     "       devsvc git push FULL_SHA... [--cwd WORKTREE]: publish only the listed commits to the current branch on origin\n"
+                    "       devsvc git push --exact-parent REF OLD NEW [--cwd WORKTREE] [--owner OWNER]: publish one exact-parent commit to a local bare endpoint\n"
                     "       devsvc git verify SHA [--cwd WORKTREE]: prints VERIFIED<TAB>sha=..<TAB>ref=.. (rc 0) or NOT_FOUND (rc 1)\n"
                     "       long commands (over 55 s): devsvc x --bg --par 1 [--timeout-ms N] -- ARGV... -> JOB<TAB>id (returns at once; job runs in its own session, deadline kills its process group);\n"
                     "         devsvc wait JOB [--timeout-ms N<=55000] [--tail N|--grep S|--summary] -> JOB_DONE id rc=N (rc is the job's) or WAIT_TIMEOUT rc 124 (job keeps running; wait again); devsvc jobs lists\n"
