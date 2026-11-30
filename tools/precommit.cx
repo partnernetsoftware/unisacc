@@ -4467,6 +4467,128 @@ static int pc_u1e_bind_snapshot(int argc, char **argv, int *snap_active_out, int
     return 0;
 }
 
+/* U5 staged-tree ext-pin gate v4 (stacks on U1 v6.3 verifier):
+ * - Skipped under flow_route (plan_dir != 0) to avoid duplicate execution.
+ * - Uses git diff --cached --name-only --no-renames -z (NUL-separated, no quoting bypass).
+ * - Fail-closed on git diff --cached or git cat-file timeout/error (only clean not-found passes).
+ * - Refuses deletion of build/ext-package-pins.tsv when present in HEAD.
+ * - Runs trusted worktree ./tools/ext-package-pin.cx (fixed path -> warm run-cache) against
+ *   STAGED blobs materialized via git write-tree + commit-tree + archive + tar -xf.
+ * - Per-step child bounds sum to 45 s (<= 50 s budget; cleanup uses in-process sy_remove_all/sy_unlink). */
+static int ext_pin_cat_present(const char *spec, int *present_out) {
+    char *av[] = { "./tools/bound", "3", "git", "cat-file", "-e", (char *)spec, 0 };
+    char ckout[256];
+    int ccut = 0, rc;
+    ckout[0] = 0;
+    *present_out = 0;
+    rc = sy_run(av, ckout, sizeof ckout, &ccut);
+    if (rc == 0 && !ccut) { *present_out = 1; return 0; }
+    if (!ccut && (rc == 1 || (rc == 128 &&
+        (tx_contains(ckout, tx_len(ckout, sizeof ckout), "Not a valid object name", 23) ||
+         tx_contains(ckout, tx_len(ckout, sizeof ckout), "does not exist", 14))))) {
+        return 0;
+    }
+    sy_eprintf("precommit: BLOCKED ext-pin git cat-file %s failed (rc=%d cut=%d)\n", spec, rc, ccut);
+    return 1;
+}
+
+static int ext_pin_staged_gate(const char *plan_dir) {
+    char *av_ls[] = { "git", "diff", "--cached", "--name-only", "--no-renames", "-z", 0 };
+    char *ls = 0;
+    size_t lsn = 0;
+    int cut = 0, hit = 0, pin_in_index = 0, pin_in_head = 0;
+    if (plan_dir) return 0;
+    if (cx_runv_timeout(av_ls, 3, &ls, &lsn) != 0 || (!ls && lsn > 0)) {
+        if (ls) mm_free(ls);
+        sy_eprintf("precommit: BLOCKED ext-pin git diff --cached -z failed\n");
+        return 1;
+    }
+    if (ls) {
+        size_t pos = 0;
+        while (pos < lsn) {
+            size_t end = pos;
+            while (end < lsn && ls[end] != 0) end++;
+            long l = (long)(end - pos);
+            if ((l == 26 && tx_same(ls + pos, 26, "build/ext-package-pins.tsv", 26)) ||
+                (l > 24 && tx_same(ls + pos, 24, "build/ext-package-files/", 24)) ||
+                (l > 4 && tx_same(ls + pos, 4, "ext/", 4))) {
+                hit = 1; break;
+            }
+            pos = end + 1;
+        }
+        mm_free(ls);
+    }
+    if (!hit) return 0;
+
+    if (ext_pin_cat_present(":build/ext-package-pins.tsv", &pin_in_index) != 0 ||
+        ext_pin_cat_present("HEAD:build/ext-package-pins.tsv", &pin_in_head) != 0) return 1;
+    if (pin_in_head && !pin_in_index) {
+        sy_eprintf("precommit: BLOCKED ext-pin build/ext-package-pins.tsv deleted in staged index\n");
+        return 1;
+    }
+    if (!pin_in_index) return 0;
+
+    {
+        char snap[4400], tarf[4400], tree[64], srev[64], out[8192];
+        char *av_wt[] = { "./tools/bound", "3", "git", "write-tree", 0 };
+        int vrc = 1, vcut = 0;
+        if (cx_fmt(snap, sizeof snap, "%s/pc-extpin-%d", sy_tmpdir(), sy_pid()) ||
+            cx_fmt(tarf, sizeof tarf, "%s/pc-extpin-%d.tar", sy_tmpdir(), sy_pid())) return 1;
+        tree[0] = 0;
+        if (sy_run(av_wt, tree, sizeof tree, &cut) != 0 || cut) {
+            sy_eprintf("precommit: BLOCKED ext-pin git write-tree failed\n");
+            return 1;
+        }
+        {
+            long tl = tx_len(tree, sizeof tree);
+            while (tl > 0 && (tree[tl - 1] == '\n' || tree[tl - 1] == '\r')) tl--;
+            tree[tl] = 0;
+            if (tl != 40) { sy_eprintf("precommit: BLOCKED ext-pin bad staged tree OID\n"); return 1; }
+        }
+        {
+            char *av_ct[] = { "./tools/bound", "3", "git", "-c", "user.name=precommit", "-c", "user.email=precommit@example.com",
+                              "commit-tree", tree, "-m", "precommit-staged-extpin", 0 };
+            srev[0] = 0;
+            if (sy_run(av_ct, srev, sizeof srev, &cut) != 0 || cut) {
+                sy_eprintf("precommit: BLOCKED ext-pin git commit-tree failed\n");
+                return 1;
+            }
+            long rl = tx_len(srev, sizeof srev);
+            while (rl > 0 && (srev[rl - 1] == '\n' || srev[rl - 1] == '\r')) rl--;
+            srev[rl] = 0;
+            if (rl != 40) { sy_eprintf("precommit: BLOCKED ext-pin bad staged commit OID\n"); return 1; }
+        }
+        if (sy_mkdir_all(snap, 0700)) {
+            sy_eprintf("precommit: BLOCKED ext-pin cannot create staged snapshot directory\n");
+            return 1;
+        }
+        {
+            char *av_ar[] = { "./tools/bound", "4", "git", "archive", "--format=tar", "--output", tarf,
+                              srev, "--", "build/ext-package-pins.tsv", "build/ext-package-files", "ext", 0 };
+            char *av_tx[] = { "./tools/bound", "4", "tar", "-xf", tarf, "-C", snap, 0 };
+            char *av_vf[] = { "./tools/bound", "22", "sh", "./unisacc.com", "./tools/ext-package-pin.cx", "--",
+                              "verify", "--repo", ".", "--rev", srev, "--root", snap, 0 };
+            char aout[256];
+            int acut = 0;
+            out[0] = 0;
+            if (sy_run(av_ar, aout, sizeof aout, &acut) == 0 && !acut &&
+                sy_run(av_tx, aout, sizeof aout, &acut) == 0 && !acut) {
+                vrc = sy_run(av_vf, out, sizeof out, &vcut);
+            } else {
+                (void)cx_fmt(out, sizeof out, "archive-or-extract-failed");
+            }
+        }
+        (void)sy_remove_all(snap);
+        (void)sy_unlink(tarf);
+        if (vrc != 0 || vcut || incomplete(out, strlen(out), "EXT_PIN_SET\tsha256=", "ext-package-pin")) {
+            sy_eprintf("precommit: BLOCKED ext-pin staged verification failed (rc=%d cut=%d): %s\n", vrc, vcut, out);
+            return 1;
+        }
+        sy_printf("EXT_PIN_STAGED\tstatus=PASS\ttree=%s\n", tree);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     long sn, rn, at; int staged = 0, blocked = 0, lint_absent = 0, snap_active = 0, snap_cli = 0;
     char identity_root[4096];
@@ -4852,6 +4974,7 @@ int main(int argc, char **argv) {
     { int b0 = blocked; blocked += freeze_gate(); if (blocked > b0) pc_mark_block("freeze", "freeze-window"); }
     { int b0 = blocked; blocked += ledger_gate(); if (blocked > b0) pc_mark_block("ledger", "ledger-format"); }
     { int b0 = blocked; blocked += derive_gate(lane_manifest); if (blocked > b0) pc_mark_block("derive", "derived-table-drift"); }
+    { int b0 = blocked; blocked += ext_pin_staged_gate(plan_dir); if (blocked > b0) pc_mark_block("ext-pin", "ext-pin-refused"); }
     if (!plan_dir) gt_line();
     if (!staged) { pt_total(pc_times_t0, "precommit", blocked); sy_printf("PRECOMMIT\tstaged_cx=0\tblocked=%d\n", blocked); if (blocked) pc_emit_gate_fail(); return blocked ? 1 : 0; }
     { int b0 = blocked; blocked += new_tools(lane_inventory > 0); if (blocked > b0) pc_mark_block("new-tools", "missing-check"); }
