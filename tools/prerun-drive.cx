@@ -2850,6 +2850,26 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
     return 0;
 }
 
+/* A red stop must be reported loudly by the tool: stdout line, stderr banner and STOP.alert in the run dir.
+ * Records the load average (running/total tasks) and nproc at stop so contention causes can be answered afterwards. */
+static void pd_stop_alert(const char *out_dir, int rc) {
+    unsigned char *b = 0; int64_t n = 0;
+    char la[160] = "UNMEASURED", line[640], path[PD_PW];
+    if (!sy_read_file("/proc/loadavg", &b, &n, 4096) && b) {
+        int64_t m = n;
+        while (m > 0 && b[m - 1] == '\n') m--;
+        if (m > 150) m = 150;
+        mm_copy(la, sizeof la, b, (size_t)m);
+        la[m] = 0;
+        mm_free(b);
+    }
+    if (cx_fmt(line, sizeof line, "PRERUN_STOP_ALERT\trc=%d\tnproc=%ld\tloadavg_running_total=%s\tout=%s\n", rc, pd_nproc(), la, out_dir)) return;
+    fputs(line, stdout);
+    fputs("!!! ", stderr);
+    fputs(line, stderr);
+    if (!cx_fmt(path, sizeof path, "%s/STOP.alert", out_dir)) sy_write_file(path, line, (int64_t)strlen(line), 0644);
+}
+
 static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
     int inherited = -1;
     const char *lock_arg = getenv("UNISACC_PRERUN_LOCK_STDIN");
@@ -2878,6 +2898,7 @@ static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, i
         fflush(stdout);
         pd_run_started = 0;
     }
+    if (rc) pd_stop_alert(out_dir, rc);
     if (pd_lane_handlers) {
         (void)sy_sig_default(SIGHUP);
         (void)sy_sig_default(SIGTERM);

@@ -43,7 +43,7 @@ static char *cpp_plan(const char *cwd, const char *work, const char *tag, const 
 
 int main(int argc, char **argv) {
     char cwd[CPP_PW], base[CPP_PW], work[CPP_PW], out[CPP_OUT], p[CPP_PW];
-    int mut_nopolicy = 0, mut_lowpct = 0, mut_nocap = 0;
+    int mut_nopolicy = 0, mut_lowpct = 0, mut_nocap = 0, mut_noalert = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--")) continue;
         if (!strcmp(argv[i], "--mutate") && i + 1 < argc) {
@@ -51,6 +51,7 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "nopolicy")) mut_nopolicy = 1;
             else if (!strcmp(argv[i], "lowpct")) mut_lowpct = 1;
             else if (!strcmp(argv[i], "nocap")) mut_nocap = 1;
+            else if (!strcmp(argv[i], "noalert")) mut_noalert = 1;
             else return 2;
         } else return 2;
     }
@@ -92,6 +93,28 @@ int main(int argc, char **argv) {
     cx_fmt(pextra2, sizeof pextra2, "--pack-policy %s/badpol", work);
     char *bw = cpp_plan(cwd, work, "bad", pextra2, &bn, out);
     ck(!bw && ckk_has(out, CPP_OUT, "read-pack-policy"), "policy-without-key-refused: pack policy lacking near_bound_pct is refused");
+    /* STOP alert: a failing window must produce PRERUN_STOP_ALERT on stdout and STOP.alert with load and nproc. */
+    {
+        char sdir[CPP_PW], sids[CPP_PW], smock[CPP_PW], cmd[8192], ap[CPP_PW];
+        cx_fmt(sdir, sizeof sdir, "%s/stop", work);
+        cx_fmt(sids, sizeof sids, "%s/sids", work);
+        cx_fmt(smock, sizeof smock, "%s/smock.sh", work);
+        cx_write(sids, "s1\n", 3);
+        const char *ms = "#!/bin/sh\nout=$5\nprintf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' > \"$out\"\n"
+                         "printf 's1\\tproduct-qualification\\tFAIL\\t1\\taaa\\t10\\t1.0\\t0\\tx\\n' >> \"$out\"\nexit 1\n";
+        cx_write(smock, ms, strlen(ms));
+        cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0", cwd, cwd, sids, sdir);
+        ckk_sh("check-prerun-pack", cmd, out, CPP_OUT);
+        cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
+               cwd, cwd, work, sdir, smock);
+        int src = ckk_sh("check-prerun-pack", cmd, out, CPP_OUT);
+        cx_fmt(ap, sizeof ap, "%s/STOP.alert", sdir);
+        size_t an = 0;
+        char *ab = mut_noalert ? 0 : (char *)cx_read(ap, &an);
+        ck(src != 0 && ckk_has(out, CPP_OUT, "PRERUN_STOP_ALERT\trc=") && ab && cpp_has(ab, an, "\tnproc=") && cpp_has(ab, an, "\tloadavg_running_total="),
+           "stop-alert-loud: a red stop prints PRERUN_STOP_ALERT and writes STOP.alert with nproc and loadavg running/total");
+        free(ab);
+    }
     free(ow); free(nw); free(cw); free(bw);
     printf("CHECK_PRERUN_PACK\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
     return ck_failures() ? 1 : 0;
