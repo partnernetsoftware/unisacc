@@ -3977,8 +3977,13 @@ static int mg_derive_at(const char *root, const char *rd, const char *mode, cons
         if (!ovf) F(tail, tcap, "start failed: %s", why);
         return -1;
     }
-    rc = r.rc; n = (long)r.outn; off = n > tcap - 1 ? n - (tcap - 1) : 0;
-    if (n - off > 0) { mm_copy(tail, (size_t)tcap, r.out + off, n - off); tail[n - off] = 0; }
+    rc = r.timed_out ? 124 : (r.residue && !r.rc) ? 125 : r.rc;
+    const char *detail = r.out;
+    n = (long)r.outn;
+    if (!n && rc) { detail = r.err; n = (long)r.errn; }
+    off = n > tcap - 1 ? n - (tcap - 1) : 0;
+    if (n - off > 0) { mm_copy(tail, (size_t)tcap, detail + off, n - off); tail[n - off] = 0; }
+    if (rc && !tail[0] && cx_fmt(tail, (size_t)tcap, "derive process rc=%d", rc)) tail[0] = 0;
     np_free(&r); clean(tail);
     return rc;
 }
@@ -4320,19 +4325,27 @@ static int mg_lane_plan(const char *rd, const char *old, const char *tree, MGLan
     return nr;
 }
 
+static int mg_lane_step_failed(const char *step, int rc) {
+    printf("MERGE_HINT\tlane-derive-step-failed\tstep=%s\trc=%d\n", step, rc);
+    return 1;
+}
+
 static int mg_lane_verify(const char *root, const char *wt, const char *gd, const char *lane,
                           const char *old, const char *theirs, const char *gate) {
     char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
     if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
         cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
-        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx)) return 1;
+        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx))
+        return mg_lane_step_failed("verify-paths", -1);
     char *v[] = {"env", genv, wenv, ienv, "sh", prod, "tools/precommit.cx", "--", "--verify-deferred", "--gate",
                  (char *)gate, "--merge-lane", (char *)lane, (char *)old, (char *)theirs, 0};
     np_result r = {0}; char why[160];
-    int bad = np_run(v, wt, 0, 55, &r, why, sizeof why) || r.rc || r.residue;
+    int launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+    int bad = launch || r.rc || r.timed_out || r.residue;
     if (r.outn) fwrite(r.out, 1, r.outn, stdout);
     if (r.errn) fwrite(r.err, 1, r.errn, stderr);
-    if (bad) printf("MERGE_HINT\tlane-deferred-check-failed\tgate=%s\n", gate);
+    if (bad) printf("MERGE_HINT\tlane-deferred-check-failed\tgate=%s\tlaunch=%d\trc=%d\ttimeout=%d\tresidue=%d\n",
+                    gate, launch, r.rc, r.timed_out, r.residue);
     np_free(&r);
     return bad;
 }
@@ -4358,39 +4371,65 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     }
     if (cx_fmt(wt, sizeof wt, "%s/derived", mg_tmp) || cx_fmt(prefix, sizeof prefix, "--prefix=%s/", wt) ||
         cx_fmt(product_link, sizeof product_link, "%s/%s", wt, cfg.product) ||
-        cx_fmt(product_path, sizeof product_path, "%s/%s", root, cfg.product) || sy_mkdir_all(wt, 0700)) return 1;
+        cx_fmt(product_path, sizeof product_path, "%s/%s", root, cfg.product))
+        return mg_lane_step_failed("snapshot-paths", -1);
+    int step_rc = sy_mkdir_all(wt, 0700);
+    if (step_rc) return mg_lane_step_failed("snapshot-mkdir", step_rc);
     char *g[] = {"git", "-C", (char *)rd, "rev-parse", "--absolute-git-dir", 0};
     char *read[] = {"read-tree", tree, 0};
     char *extract[] = {"checkout-index", "--force", "--all", prefix, 0};
-    if (runcap(g, gd, sizeof gd) || mg_git(rd, read, buf, sizeof buf) || mg_git(rd, extract, buf, sizeof buf) ||
-        sy_symlink(product_path, product_link)) return 1;
+    step_rc = runcap(g, gd, sizeof gd);
+    if (step_rc) return mg_lane_step_failed("resolve-git-dir", step_rc);
+    step_rc = mg_git(rd, read, buf, sizeof buf);
+    if (step_rc) return mg_lane_step_failed("read-merged-tree", step_rc);
+    step_rc = mg_git(rd, extract, buf, sizeof buf);
+    if (step_rc) return mg_lane_step_failed("checkout-merged-tree", step_rc);
+    step_rc = sy_symlink(product_path, product_link);
+    if (step_rc) return mg_lane_step_failed("link-product", step_rc);
     chomp(gd);
     if (names[0] && mg_derive_at(root, wt, "--write", names, gd, mg_idx, tail, sizeof tail)) {
         printf("MERGE_HINT\tlane-derive-write-failed\tonly=%s\t%s\n", names, tail); return 1;
     }
     char workopt[PW + 32];
-    if (cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt)) return 1;
+    if (cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt))
+        return mg_lane_step_failed("output-worktree-path", -1);
     for (int i = 0; i < nr; i++) if (rows[i].selected) {
         char *p = rows[i].outputs;
         while (*p) {
             char *end = strchr(p, ' ');
             if (end) *end = 0;
+            char *ignored[] = {workopt, "check-ignore", "-q", "--", p, 0};
             char *add[] = {workopt, "add", "-A", "--", p, 0};
-            if (mg_git(rd, add, buf, sizeof buf)) return 1;
+            step_rc = mg_git(rd, ignored, buf, sizeof buf);
+            if (step_rc == 0) {
+                printf("MERGE_DERIVED_LOCAL\ttable=%s\tpath=%s\n", rows[i].name, p);
+            } else if (step_rc != 1) {
+                printf("MERGE_HINT\tlane-derive-ignore-check-failed\ttable=%s\tpath=%s\trc=%d\n", rows[i].name, p, step_rc);
+                return 1;
+            } else {
+                step_rc = mg_git(rd, add, buf, sizeof buf);
+                if (step_rc) {
+                    printf("MERGE_HINT\tlane-derive-output-failed\ttable=%s\tpath=%s\trc=%d\n", rows[i].name, p, step_rc);
+                    return 1;
+                }
+            }
             if (!end) break;
             p = end + 1;
         }
     }
     char *write[] = {"write-tree", 0};
-    if (mg_git(rd, write, tree, tcap)) return 1;
+    step_rc = mg_git(rd, write, tree, tcap);
+    if (step_rc) return mg_lane_step_failed("write-checked-tree", step_rc);
     chomp(tree);
     if (names[0] && mg_derive_at(root, wt, "--check", names, gd, mg_idx, tail, sizeof tail)) {
         printf("MERGE_HINT\tlane-derive-check-failed\tonly=%s\t%s\n", names, tail); return 1;
     }
     if (mg_lane_verify(root, wt, gd, lane, old, theirs, "genall") ||
         mg_lane_verify(root, wt, gd, lane, old, theirs, "derive")) return 1;
+    step_rc = sy_remove_all(wt);
+    if (step_rc) return mg_lane_step_failed("snapshot-cleanup", step_rc);
     printf("MERGE_DERIVED\tonly=%s\tstatus=checked\ttree=%s\n", names, tree);
-    return sy_remove_all(wt) != 0;
+    return 0;
 }
 /* 落地窗口锁 git-land:只覆盖 update-ref 加 gs_sync,合并计算不持锁。租期 60 秒,等待至多 MG_LOCK_WAIT_MS(3 秒),
    他人持有则按名拒绝(MERGE_LOCK_HELD 行加重试提示),rc 1;无实例时照跑不取锁(同 f/x/flow)。 */
