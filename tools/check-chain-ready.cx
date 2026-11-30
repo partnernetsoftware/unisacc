@@ -5,6 +5,7 @@
 #pragma unisa use sys.proc
 #pragma unisa use sys.fs
 #pragma unisa use sys.time
+#pragma unisa use sys.poll
 #pragma unisa use text.text
 #pragma unisa use text.conv
 #pragma unisa use mem.heap
@@ -13,6 +14,7 @@
 #pragma unisa use sys.sha
 #pragma unisa use cxlib.receipt
 #pragma unisa use cxlib.outfmt
+#pragma cx use cxlib.netpack
 
 #define UC "./unisacc.com" /* lint:allow R1 fixtures run tools/chain-ready.cx under the installed product */
 static int passed, failed;
@@ -324,20 +326,365 @@ static void check_p1_live(void) {
     cx_rmtree(dir);
 }
 
+/* Live rejection controls for strict 4-p1 enumeration within one supervised 45 s hard deadline
+ * (strictly bounded under the 55 s chain-ready-p1-enum batch budget even on a cold tree)
+ * covering setup, all subprocess calls (6 marker cases, spawn-fail, 3 live 4-p1 entry fault
+ * controls for partial-read/grow/0ms-list-grow, and 3 direct helper --judge checks), and checked
+ * cleanup: every failure mode must emit a named 4-p1 FAIL + READY=no and never touch the
+ * child-batch dispatch marker; a complete NUL-terminated list touches the marker and PASSes. */
+static long p1_enum_rem_floor_s(long deadline_ms) {
+    long now = sy_now_ms();
+    if (deadline_ms <= 0 || now < 0 || now >= deadline_ms) return 0;
+    return (deadline_ms - now) / 1000;
+}
+/* Single pre-dispatch deadline gate for every subprocess in check_p1_enum_strict_worker:
+ * samples remaining whole seconds immediately before dispatch and refuses without spawning when < 1 s. */
+static int p1_enum_dispatch_bounded(long deadline_ms, char **argv, char *out, size_t cap, int *rc_out) {
+    char bsec[16];
+    long rem = p1_enum_rem_floor_s(deadline_ms);
+    if (rem < 1 || cx_fmt(bsec, sizeof bsec, "%ld", rem)) return -1;
+    argv[1] = bsec;
+    *rc_out = run(argv, out, cap);
+    return 0;
+}
+static int check_p1_enum_strict_worker(const char *dir, const char *dir_nobound, long deadline_ms) {
+    passed = 0; failed = 0;
+    const char *bound_script =
+        "#!/bin/sh\n"
+        "if [ \"$1\" = child ]; then\n"
+        "  shift\n"
+        "  printf '@@FILE\\t%s\\nRC=0\\n' \"$1\"\n"
+        "  if [ \"$#\" -ge 2 ]; then\n"
+        "    printf '@@FILE\\t%s\\nRC=1\\ncx: %s:1: m does not export f\\n' \"$2\" \"$2\"\n"
+        "  fi\n"
+        "  printf '@@END\\t%d\\n' \"$#\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "case \"$2\" in\n"
+        "  git)\n"
+        "    [ \"$5\" = ls-files ] || exit 97\n"
+        "    case \"$P1_ENUM_CASE\" in\n"
+        "      rc128) printf 'p1-a.cx\\000'; exit 128;;\n"
+        "      sigterm) printf 'p1-a.cx\\000'; kill -TERM \"$$\"; exit 97;;\n"
+        "      unterm) printf 'p1-a.cx\\000tests/cxclash/main.cx'; exit 0;;\n"
+        "      emptyrec) printf 'p1-a.cx\\000\\000'; exit 0;;\n"
+        "      unreadable) printf 'p1-a.cx\\000missing-enum.cx\\000'; exit 0;;\n"
+        "      clean) printf 'p1-a.cx\\000tests/cxclash/main.cx\\000'; exit 0;;\n"
+        "      *) exit 97;;\n"
+        "    esac;;\n"
+        "  sh)\n"
+        "    if [ -n \"${P1_DISPATCH_MARK:-}\" ]; then : > \"$P1_DISPATCH_MARK\"; fi\n"
+        "    [ \"$4\" = tools/check-cxmod-tri.cx ] && [ \"$6\" = --cx0-batch ] || exit 97\n"
+        "    seconds=$1; shift 6\n"
+        "    exec \"$P1_BOUND\" \"$seconds\" sh ./tools/bound child \"$@\";;\n"
+        "  *) exit 97;;\n"
+        "esac\n";
+    const char *launch =
+        "set -eu; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR; "
+        "P1_BOUND=$2/tools/bound; P1_ENUM_CASE=$3; P1_DISPATCH_MARK=$5; "
+        "export BOUND_CACHE=\"${BOUND_CACHE:-$4/unisacc-bound-$(id -u)}\"; "
+        "cd \"$1\"; TMPDIR=$PWD/scratch; export P1_BOUND P1_ENUM_CASE P1_DISPATCH_MARK TMPDIR; "
+        "exec sh \"$2/unisacc.com\" \"$2/tools/chain-ready.cx\" -- --only 4-p1";
+    const char *tbase = sy_tmpdir();
+    const char *src_use = "#pragma cx use m\n";
+    char cwd[1400], tools[440], path[460], mark[460], mark_nb[460];
+    char clash_dir[460], scratch_dir[460], f_a[460], f_clash[480];
+    char grow_in[460], j_in[460], j_grow[460], out[8192];
+    /* Pure directory fixture (no .git repo root: fake ./tools/bound handles git ls-files, so cx_rmtree cleans cleanly). */
+    if (deadline_ms <= 0 || !tbase || !tbase[0] || sy_cwd(cwd, sizeof cwd) ||
+        cx_fmt(tools, sizeof tools, "%s/tools", dir) ||
+        cx_fmt(path, sizeof path, "%s/bound", tools) ||
+        cx_fmt(clash_dir, sizeof clash_dir, "%s/tests/cxclash", dir) ||
+        cx_fmt(scratch_dir, sizeof scratch_dir, "%s/scratch", dir) ||
+        cx_fmt(f_a, sizeof f_a, "%s/p1-a.cx", dir) ||
+        cx_fmt(f_clash, sizeof f_clash, "%s/main.cx", clash_dir) ||
+        cx_fmt(mark, sizeof mark, "%s/dispatch.mark", dir) ||
+        cx_fmt(mark_nb, sizeof mark_nb, "%s/dispatch.mark", dir_nobound) ||
+        cx_fmt(grow_in, sizeof grow_in, "%s/grow.in", dir) ||
+        cx_fmt(j_in, sizeof j_in, "%s/judge.in", dir) ||
+        cx_fmt(j_grow, sizeof j_grow, "%s/judge-grow.in", dir) ||
+        sy_mkdir(dir, 0700) || sy_mkdir(dir_nobound, 0700) ||
+        sy_mkdir(tools, 0700) || sy_mkdir_all(clash_dir, 0700) || sy_mkdir(scratch_dir, 0700) ||
+        cx_write(path, bound_script, tx_len(bound_script, 4096)) || sy_chmod(path, 0700) ||
+        cx_write(f_a, src_use, tx_len(src_use, 64)) || cx_write(f_clash, src_use, tx_len(src_use, 64)) ||
+        cx_write(grow_in, "0123456789", 10) ||
+        cx_write(j_in, "x", 1) || cx_write(j_grow, grow_in, tx_len(grow_in, sizeof grow_in))) {
+        ck(0, "p1-enum-setup");
+        (void)cx_rmtree(dir);
+        (void)cx_rmtree(dir_nobound);
+        fflush(stdout);
+        return 1;
+    }
+    /* M3 kill: expired deadline (< 1 s remaining) must refuse before spawning subprocess and leave marker untouched. */
+    {
+        char mark_exp[460];
+        int exp_rc = -99, disp_ret = 0;
+        if (!cx_fmt(mark_exp, sizeof mark_exp, "%s/expired.mark", dir)) {
+            (void)sy_unlink(mark_exp);
+            char *ev_exp[] = {"./tools/bound", "1", "sh", "-c", ": > \"$1\"", "p1-exp", mark_exp, 0};
+            long exp_dl = sy_now_ms();
+            disp_ret = p1_enum_dispatch_bounded(exp_dl >= 0 ? exp_dl : 1, ev_exp, out, sizeof out, &exp_rc);
+        }
+        ck(disp_ret == -1 && exp_rc == -99 && sy_exists(mark_exp) == 0, "p1-enum-expired-budget-refuses-dispatch");
+    }
+    const char *cases[6] = {"rc128", "sigterm", "unterm", "emptyrec", "unreadable", "clean"};
+    const char *names[6] = {
+        "p1-enum-nonzero-rc-rejected",
+        "p1-enum-signal-rejected",
+        "p1-enum-unterminated-tail-rejected",
+        "p1-enum-empty-record-rejected",
+        "p1-enum-unreadable-file-rejected",
+        "p1-enum-clean-nul-passes"
+    };
+    const char *expects[6] = {
+        "4-p1\tFAIL\tgit ls-files failed rc=128\t",
+        "4-p1\tFAIL\tgit ls-files killed by signal 15\t",
+        "4-p1\tFAIL\tgit ls-files truncated record (unterminated tail at byte 8/29)\t",
+        "4-p1\tFAIL\tgit ls-files malformed empty record at byte 8/9\t",
+        "4-p1\tFAIL\tcannot read enumerated file missing-enum.cx\t",
+        "4-p1\tPASS\t2 files planned by cx0_plan, rejected(any text)=1, new-text rejections=0, negative fixtures still refused=1, child failures=0\t"
+    };
+    for (int ci = 0; ci < 6; ci++) {
+        (void)sy_unlink(mark);
+        int rc = -1;
+        char *v[] = {"./tools/bound", "1", "sh", "-c", (char *)launch, "p1-enum", (char *)dir, cwd, (char *)cases[ci], (char *)tbase, mark, 0};
+        if (p1_enum_dispatch_bounded(deadline_ms, v, out, sizeof out, &rc) != 0) { ck(0, names[ci]); continue; }
+        if (ci < 5) {
+            ck(rc == 1 && has(out, expects[ci]) && has(out, "READY\tno\tfailed=4-p1\t") &&
+               !has(out, "files planned") && sy_exists(mark) == 0, names[ci]);
+        } else {
+            ck(rc == 0 && has(out, expects[ci]) && has(out, "READY\tyes\tfailed=none\t") &&
+               sy_exists(mark) == 1, names[ci]);
+        }
+    }
+    {
+        (void)sy_unlink(mark_nb);
+        char scratch_nb[460];
+        int mk_ok = !cx_fmt(scratch_nb, sizeof scratch_nb, "%s/scratch", dir_nobound) && !sy_mkdir(scratch_nb, 0700);
+        int rc = -1;
+        char *v[] = {"./tools/bound", "1", "sh", "-c", (char *)launch, "p1-enum", (char *)dir_nobound, cwd, "clean", (char *)tbase, mark_nb, 0};
+        if (!mk_ok || p1_enum_dispatch_bounded(deadline_ms, v, out, sizeof out, &rc) != 0) {
+            ck(0, "p1-enum-spawn-fail-rejected");
+        } else {
+            ck(rc == 1 && has(out, "4-p1\tFAIL\tcannot start git ls-files\t") &&
+               has(out, "READY\tno\tfailed=4-p1\t") && sy_exists(mark_nb) == 0,
+               "p1-enum-spawn-fail-rejected");
+        }
+    }
+    {
+        /* Live 4-p1 entry controls: read-after-partial-data (SLURP_READ), real grow refusal
+         * (SLURP_GROW), and same-millisecond list-grow failure (0 ms -> -1 -> printed 1 ms),
+         * each through tools/chain-ready.cx -- --only 4-p1 with dispatch marker asserted absent. */
+        const char *l_env1[3] = {
+            "UNISACC_P1_TEST_SLURP_READ_AFTER=8",
+            "UNISACC_P1_TEST_SLURP_MAX_CAP=8",
+            "UNISACC_P1_TEST_LIST_MAX_CAP=1"
+        };
+        const char *l_env2[3] = {
+            "UNISACC_P1_TEST_ZERO_MS=0",
+            "UNISACC_P1_TEST_ZERO_MS=0",
+            "UNISACC_P1_TEST_ZERO_MS=1"
+        };
+        const char *l_names[3] = {
+            "p1-enum-live-slurp-read-after-data-rejected",
+            "p1-enum-live-slurp-grow-rejected",
+            "p1-enum-live-fail-ms-zero-and-list-grow-rejected"
+        };
+        const char *l_wants[3] = {
+            "4-p1\tFAIL\tgit ls-files slurp failed (read)\t",
+            "4-p1\tFAIL\tgit ls-files slurp failed (grow)\t",
+            "4-p1\tFAIL\tcannot grow file list\t1\n"
+        };
+        for (int li = 0; li < 3; li++) {
+            (void)sy_unlink(mark);
+            int rc = -1;
+            char *lv[] = {
+                "./tools/bound", "1", "env",
+                "-u", "UNISACC_P1_TEST_SLURP_READ_AFTER",
+                "-u", "UNISACC_P1_TEST_SLURP_MAX_CAP",
+                "-u", "UNISACC_P1_TEST_LIST_MAX_CAP",
+                "-u", "UNISACC_P1_TEST_ZERO_MS",
+                (char *)l_env1[li], (char *)l_env2[li],
+                "sh", "-c", (char *)launch, "p1-enum", (char *)dir, cwd, "clean", (char *)tbase, mark, 0
+            };
+            if (p1_enum_dispatch_bounded(deadline_ms, lv, out, sizeof out, &rc) != 0) { ck(0, l_names[li]); continue; }
+            ck(rc == 1 && has(out, l_wants[li]) && has(out, "READY\tno\tfailed=4-p1\t") &&
+               !has(out, "files planned") && sy_exists(mark) == 0, l_names[li]);
+        }
+    }
+    {
+        /* Direct unit checks on slurp/slurp_bounded/p1_fail_ms_from/p1_list_push helpers,
+         * invoked via the same cd "$dir" + "$cwd/tools/chain-ready.cx" key as launch so cold runs compile once. */
+        const char *jlaunch = "set -eu; cd \"$1\"; exec sh \"$2/unisacc.com\" \"$2/tools/chain-ready.cx\" -- --judge \"$3\" \"$4\" 0";
+        const char *jkinds[3] = {"p1-slurp-read", "p1-slurp-grow", "p1-fail-ms-zero"};
+        const char *jfiles[3] = {j_in, j_grow, j_in};
+        const char *jnames[3] = {"p1-enum-helper-slurp-read", "p1-enum-helper-slurp-grow", "p1-enum-helper-fail-ms-zero"};
+        const char *jwants[3] = {
+            "FAIL\tgit ls-files slurp failed (read)\n",
+            "FAIL\tgit ls-files slurp failed (grow)\n",
+            "FAIL\tcannot grow file list ms0=-1 msneg=-1 mspos=-7\n"
+        };
+        for (int ji = 0; ji < 3; ji++) {
+            int rc = -1;
+            char *jv[] = {"./tools/bound", "1", "sh", "-c", (char *)jlaunch, "p1-judge", (char *)dir, cwd, (char *)jkinds[ji], (char *)jfiles[ji], 0};
+            if (p1_enum_dispatch_bounded(deadline_ms, jv, out, sizeof out, &rc) != 0) { ck(0, jnames[ji]); continue; }
+            ck(rc == 0 && has(out, jwants[ji]), jnames[ji]);
+        }
+    }
+    int rm1 = cx_rmtree(dir);
+    int rm2 = cx_rmtree(dir_nobound);
+    ck(rm1 == 0 && rm2 == 0 && sy_exists(dir) == 0 && sy_exists(dir_nobound) == 0, "p1-enum-cleanup-rc-and-removed");
+    fflush(stdout);
+    return failed ? 1 : 0;
+}
+static void check_p1_enum_strict(void) {
+    long t0 = sy_now_ms();
+    long deadline_ms = t0 >= 0 ? t0 + 45000 : -1;
+    char dir[400], dir_nobound[420];
+    if (deadline_ms <= 0 || cx_fmt(dir, sizeof dir, "%s/p1-enum", tmpd) ||
+        cx_fmt(dir_nobound, sizeof dir_nobound, "%s/p1-enum-nobound", tmpd)) {
+        ck(0, "p1-enum-strict-within-45s");
+        return;
+    }
+    int pfd[2];
+    if (pipe(pfd) != 0) { ck(0, "p1-enum-strict-within-45s"); return; }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); ck(0, "p1-enum-strict-within-45s"); return; }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        close(pfd[0]);
+        if (dup2(pfd[1], 1) < 0) _exit(2);
+        close(pfd[1]);
+        _exit(check_p1_enum_strict_worker(dir, dir_nobound, deadline_ms));
+    }
+    (void)setpgid(pid, pid);
+    close(pfd[1]);
+    int timed_out = 0, w_passed = 0, w_failed = 0, line_pos = 0;
+    char rbuf[4096], lbuf[512];
+    for (;;) {
+        long now = sy_now_ms();
+        long left = (now < 0) ? 0 : (deadline_ms - now);
+        if (left <= 0) { timed_out = 1; break; }
+        sy_pollfd_t pf; pf.fd = pfd[0]; pf.events = SY_POLLIN; pf.revents = 0;
+        int pr = sy_poll(&pf, 1, left);
+        if (pr <= 0) { timed_out = 1; break; }
+        long k = sy_read(pfd[0], rbuf, sizeof rbuf);
+        if (k <= 0) break;
+        fwrite(rbuf, 1, (size_t)k, stdout);
+        for (long i = 0; i < k; i++) {
+            if (rbuf[i] == '\n') {
+                lbuf[line_pos] = 0;
+                if (!strncmp(lbuf, "PASS\t", 5)) { w_passed++; passed++; }
+                else if (!strncmp(lbuf, "FAIL\t", 5)) { w_failed++; failed++; }
+                line_pos = 0;
+            } else if (line_pos + 1 < (int)sizeof lbuf) {
+                lbuf[line_pos++] = rbuf[i];
+            }
+        }
+    }
+    close(pfd[0]);
+    int st = 0, reaped = 0;
+    if (!timed_out) {
+        for (;;) {
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid) { reaped = 1; break; }
+            if (w < 0) break;
+            long now = sy_now_ms();
+            if (now < 0 || now >= deadline_ms) { timed_out = 1; break; }
+            sy_poll(0, 0, 10);
+        }
+    }
+    if (timed_out || !reaped) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        if (waitpid(pid, &st, 0) == pid) reaped = 1;
+    }
+    int leftover = (sy_exists(dir) != 0 || sy_exists(dir_nobound) != 0);
+    if (leftover) {
+        pid_t cpid = fork();
+        if (cpid == 0) {
+            (void)setpgid(0, 0);
+            (void)cx_rmtree(dir);
+            (void)cx_rmtree(dir_nobound);
+            _exit(0);
+        }
+        if (cpid > 0) {
+            (void)setpgid(cpid, cpid);
+            long cdl = sy_now_ms() + 2000;
+            int cst = 0, creaped = 0;
+            for (;;) {
+                pid_t cw = waitpid(cpid, &cst, WNOHANG);
+                if (cw == cpid) { creaped = 1; break; }
+                if (cw < 0) break;
+                long cnow = sy_now_ms();
+                if (cnow < 0 || cnow >= cdl) break;
+                sy_poll(0, 0, 10);
+            }
+            if (!creaped) { kill(-cpid, SIGKILL); kill(cpid, SIGKILL); (void)waitpid(cpid, &cst, 0); }
+        }
+    }
+    long tend = sy_now_ms();
+    ck(!timed_out && reaped && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+       !leftover && sy_exists(dir) == 0 && sy_exists(dir_nobound) == 0 &&
+       w_passed >= 15 && w_failed == 0 && tend >= 0 && tend <= deadline_ms,
+       "p1-enum-strict-within-45s");
+}
+
+static void check_previous_public_registration(void) {
+    char repo[600], dir[700], path[800], out[4096], cmd[1600];
+    const char seq[] = "slot\tversion\tclass\tstate\tnote\n1\t0.1.15\told\t已公开\t-\n";
+    const char header[] = "version\trepo\ttag\tasset\tbytes\tsha256\n";
+    const char registered[] = "version\trepo\ttag\tasset\tbytes\tsha256\n"
+        "0.1.15\tpartnernetsoftware/unisacc\tv0.1.15\tunisacc.com\t1\t"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    if (cx_fmt(repo, sizeof repo, "%s/previous-public", tmpd) ||
+        cx_fmt(dir, sizeof dir, "%s/build", repo) || sy_mkdir_all(dir, 0700) ||
+        cx_fmt(path, sizeof path, "%s/version-seq.tsv", dir) || cx_write(path, seq, sizeof seq - 1) ||
+        cx_fmt(dir, sizeof dir, "%s/tools", repo) || sy_mkdir_all(dir, 0700) ||
+        cx_fmt(path, sizeof path, "%s/old-product-assets.tsv", dir) || cx_write(path, header, sizeof header - 1) ||
+        cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/chain-ready.cx -- --only 17-root-public --version 0.1.16 --repo '%s'", repo)) {
+        ck(0, "previous-public-fixture-setup");
+        return;
+    }
+    char *run[] = {"sh", "-c", cmd, 0};
+    np_result result = {0};
+    int transport = np_run(run, 0, 0, 45, &result, out, sizeof out);
+    int rc = transport || result.residue ? -1 : result.rc;
+    ck(rc == 1 && result.out && strstr(result.out, "17-root-public\tFAIL") && strstr(result.out, "previous-public-not-registered"),
+       "previous-public-unregistered-refuses");
+    np_free(&result);
+    if (cx_write(path, registered, sizeof registered - 1)) {
+        ck(0, "previous-public-fixture-register");
+        return;
+    }
+    transport = np_run(run, 0, 0, 45, &result, out, sizeof out);
+    ck(!transport && !result.residue && result.rc == 0 && result.out && strstr(result.out, "17-root-public\tPASS"),
+       "previous-public-registered-passes");
+    np_free(&result);
+}
+
 int main(int argc, char **argv) {
-    int run_core = 1, run_launch = 1, run_ident = 1, run_stage = 1, run_stage_cases = 1, run_stage_mut1 = 1, run_stage_mut2 = 1;
+    if (argc == 2 && tx_eqz(argv[1], "--previous-public-only")) {
+        if (sy_mkdtemp(sy_tmpdir(), "chain-ready-check-", tmpd, sizeof tmpd) != 0) return 2;
+        check_previous_public_registration();
+        (void)cx_rmtree(tmpd);
+        return failed ? 1 : 0;
+    }
+    int run_core = 1, run_p1_enum = 1, run_launch = 1, run_ident = 1, run_stage = 1, run_stage_cases = 1, run_stage_mut1 = 1, run_stage_mut2 = 1;
     const char *part_name = "all";
     for (int a = 1; a < argc; a++) {
         if (tx_eqz(argv[a], "--part") && a + 1 < argc) {
             part_name = argv[++a];
-            if (tx_eqz(part_name, "core")) { run_core = 1; run_launch = 0; run_ident = 0; run_stage = 0; }
-            else if (tx_eqz(part_name, "launch")) { run_core = 0; run_launch = 1; run_ident = 0; run_stage = 0; }
-            else if (tx_eqz(part_name, "ident")) { run_core = 0; run_launch = 0; run_ident = 1; run_stage = 0; }
-            else if (tx_eqz(part_name, "stage")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 1; run_stage_mut1 = 1; run_stage_mut2 = 1; }
-            else if (tx_eqz(part_name, "stage-cases")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 1; run_stage_mut1 = 0; run_stage_mut2 = 0; }
-            else if (tx_eqz(part_name, "stage-mut1")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 1; run_stage_mut2 = 0; }
-            else if (tx_eqz(part_name, "stage-mut2")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 0; run_stage_mut2 = 1; }
-            else if (tx_eqz(part_name, "stage-mut")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 1; run_stage_mut2 = 1; }
+            if (tx_eqz(part_name, "core")) { run_core = 1; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "p1-enum")) { run_core = 0; run_p1_enum = 1; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "launch")) { run_core = 0; run_p1_enum = 0; run_launch = 1; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "ident")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 1; run_stage = 0; }
+            else if (tx_eqz(part_name, "stage")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 1; run_stage_mut1 = 1; run_stage_mut2 = 1; }
+            else if (tx_eqz(part_name, "stage-cases")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 1; run_stage_mut1 = 0; run_stage_mut2 = 0; }
+            else if (tx_eqz(part_name, "stage-mut1")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 1; run_stage_mut2 = 0; }
+            else if (tx_eqz(part_name, "stage-mut2")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 0; run_stage_mut2 = 1; }
+            else if (tx_eqz(part_name, "stage-mut")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 1; run_stage_mut2 = 1; }
             else { printf("FAIL\tbad-part\t%s\n", part_name); return 2; }
         } else if (tx_eqz(argv[a], "--merge-shards") && a + 1 < argc) {
             return merge_cr_shards(argc - (a + 1), argv + a + 1);
@@ -355,6 +702,14 @@ int main(int argc, char **argv) {
     }
     char repo[400], out[8192]; int rc;
     if (sy_mkdtemp(sy_tmpdir(), "chain-ready-check-", tmpd, sizeof tmpd) != 0) { puts("FAIL\ttmpdir"); return 1; }
+    if (run_core) check_previous_public_registration();
+    if (run_p1_enum) check_p1_enum_strict();
+    if (tx_eqz(part_name, "p1-enum")) {
+        (void)cx_rmtree(tmpd);
+        printf("SHARD_RESULT\tpart=%s\tpassed=%d\tfailed=%d\trc=%d\n", part_name, passed, failed, failed ? 1 : 0);
+        printf("CHAIN_READY_CHECK\tpassed=%d\tfailed=%d\n", passed, failed);
+        return failed ? 1 : 0;
+    }
     if (run_core) {
     /* judges */
     jt("rev-clean-pass", "rev", "", "0", "PASS", "no uncommitted");

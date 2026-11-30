@@ -212,12 +212,16 @@ static int co_has_field(const char *b, long n, const char *key, long kn) {
     }
     return 0;
 }
-/* a --keyed KEY that no line of PATH (work tree or HEAD) carries as a whole field: named, nothing committed */
+static int co_emit_tree_mode = 0;
+static char co_emit_old_ref[44];
+static const char *co_base_ref(void) { return (co_emit_tree_mode && co_emit_old_ref[0]) ? co_emit_old_ref : "HEAD"; }
+
+/* a --keyed KEY that no line of PATH (work tree or base) carries as a whole field: named, nothing committed */
 static void co_ukey_check(const char *path, const char *keys) {
     char spec[400], *h = 0, *w = 0; size_t hn = 0, wn = 0; char *hv[] = {"git", "show", spec, 0}; const char *p = keys; int miss = 0;
     sy_stat_t st;
     if ((sy_lstat(path, &st) == 0 && st.kind == 'l') || sy_exists(path) != 1) return;
-    if (cx_fmt(spec, sizeof spec, "HEAD:%s", path)) co_die("path", path);
+    if (cx_fmt(spec, sizeof spec, "%s:%s", co_base_ref(), path)) co_die("path", path);
     if (cx_runv_timeout(hv, 30, &h, &hn) != 0) { if (h) mm_free(h); h = 0; hn = 0; }
     w = (char *)cx_read(path, &wn);
     while (*p) {
@@ -258,7 +262,9 @@ static void co_owndiff(const char **path, const char **keys, int np) {
     }
     if (!nb) return;
     if (tx_snprintf(lpath, sizeof lpath, "%s/commit-own-%d.batch", co_tmpdir(), sy_pid()) >= (int)sizeof lpath || cx_write(lpath, lst, (size_t)ln)) co_die("cannot write the own-diff batch list", 0);
-    n = co_tool(ov, 0, "tools/own-diff.cx"); ov[n++] = "--field"; ov[n++] = "--batch"; ov[n++] = lpath; ov[n] = 0;
+    n = co_tool(ov, 0, "tools/own-diff.cx"); ov[n++] = "--field";
+    if (co_emit_tree_mode && co_emit_old_ref[0]) { ov[n++] = "--base-rev"; ov[n++] = co_emit_old_ref; }
+    ov[n++] = "--batch"; ov[n++] = lpath; ov[n] = 0;
     rc = cx_runv_timeout(ov, 30, &o, &on);   /* 30 s for the whole batch (it was 30 s per table) */
     sy_unlink(lpath);
     if (rc != 0 && rc != 1) { if (o) mm_free(o); co_die("own-diff failed", "tools/own-diff.cx --batch"); }
@@ -725,24 +731,48 @@ static int co_entry_same(const char *before, const char *after, const char *path
     return run(v, out, sizeof out) == 0;
 }
 
+static int co_is_hex40(const char *s) {
+    if (!s || tx_len(s, 42) != 40) return 0;
+    for (int i = 0; i < 40; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
+    }
+    return 1;
+}
+
 static int co_build_idx(const char *idx, const char *basec, const char **path, int np, const char *link, const char *del, char blob[][64], char *out, long ocap, const char **err_why, const char **err_path) {
     int k;
-    sy_setenv("GIT_INDEX_FILE", idx, 1);
-    {   char *v[] = {"git", "read-tree", (char *)basec, 0};
-        if (run(v, out, ocap) != 0) { *err_why = "git read-tree failed"; *err_path = 0; return -1; } }
+    if (sy_setenv("GIT_INDEX_FILE", idx, 1) != 0) { *err_why = "cannot bind private index"; *err_path = idx; return -1; }
+    if (co_emit_tree_mode) {
+        char *v[] = {"git", "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "read-tree", (char *)basec, 0};
+        if (run(v, out, ocap) != 0) { *err_why = "git read-tree failed"; *err_path = 0; return -1; }
+    } else {
+        char *v[] = {"git", "read-tree", (char *)basec, 0};
+        if (run(v, out, ocap) != 0) { *err_why = "git read-tree failed"; *err_path = 0; return -1; }
+    }
     for (k = 0; k < np; k++) {
         char info[4400], hb[48], hm[8];
         entry(basec, path[k], hb, hm);
         if (del[k]) {
-            char *v[] = {"git", "update-index", "--force-remove", "--", (char *)path[k], 0};
-            if (run(v, out, ocap) != 0) { *err_why = "git update-index --force-remove failed"; *err_path = path[k]; return -1; }
+            if (co_emit_tree_mode) {
+                char *v[] = {"git", "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "update-index", "--force-remove", "--", (char *)path[k], 0};
+                if (run(v, out, ocap) != 0) { *err_why = "git update-index --force-remove failed"; *err_path = path[k]; return -1; }
+            } else {
+                char *v[] = {"git", "update-index", "--force-remove", "--", (char *)path[k], 0};
+                if (run(v, out, ocap) != 0) { *err_why = "git update-index --force-remove failed"; *err_path = path[k]; return -1; }
+            }
             continue;
         }
         if (tx_snprintf(info, sizeof info, "%s,%s,%s", link[k] ? "120000" : (hm[0] ? hm : "100644"), blob[k], path[k]) >= (int)sizeof info) {
             *err_why = "path too long"; *err_path = path[k]; return -1;
         }
-        {   char *v[] = {"git", "update-index", "--add", "--cacheinfo", info, 0};
-            if (run(v, out, ocap) != 0) { *err_why = "git update-index failed"; *err_path = path[k]; return -1; } }
+        if (co_emit_tree_mode) {
+            char *v[] = {"git", "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "update-index", "--add", "--cacheinfo", info, 0};
+            if (run(v, out, ocap) != 0) { *err_why = "git update-index failed"; *err_path = path[k]; return -1; }
+        } else {
+            char *v[] = {"git", "update-index", "--add", "--cacheinfo", info, 0};
+            if (run(v, out, ocap) != 0) { *err_why = "git update-index failed"; *err_path = path[k]; return -1; }
+        }
     }
     return 0;
 }
@@ -1140,7 +1170,7 @@ static int co_select(const char *path, const char *src, int t, int *changed) {
     char spec[400], *h = 0; size_t hn = 0, wn = 0; char *w; char *hv[] = {"git", "show", spec, 0};
     long at, nh = 0, i, from = 0; long *hs, *hl; char *used; int bad = 0;
     *changed = 0;
-    if (cx_fmt(spec, sizeof spec, "HEAD:%s", path)) co_die("path", path);
+    if (cx_fmt(spec, sizeof spec, "%s:%s", co_base_ref(), path)) co_die("path", path);
     if (cx_runv_timeout(hv, 30, &h, &hn) != 0) { if (h) mm_free(h); h = 0; hn = 0; }
     w = (char *)cx_read(src, &wn);
     if (!w) co_die("cannot read the selection", src);
@@ -1157,12 +1187,17 @@ static int co_select(const char *path, const char *src, int t, int *changed) {
         if (hit >= 0) { used[hit] = 1; from = hit + 1 < nh ? hit + 1 : 0; }
         else {
             int ok = t >= 2 || co_isrow(t, w + at, ln);
-            sy_printf("SELECT\t%s\t+%.*s%s\n", path, (int)ln, w + at, ok ? "" : "\t<- not a manifest row");
+            if (co_emit_tree_mode) fprintf(stderr, "SELECT\t%s\t+%.*s%s\n", path, (int)ln, w + at, ok ? "" : "\t<- not a manifest row");
+            else sy_printf("SELECT\t%s\t+%.*s%s\n", path, (int)ln, w + at, ok ? "" : "\t<- not a manifest row");
             (*changed)++; if (!ok) bad++;
         }
         if (e < 0) break; at += e + 1;
     }
-    for (i = 0; i < nh; i++) if (!used[i]) { sy_printf("SELECT\t%s\t-%.*s\n", path, (int)hl[i], h + hs[i]); (*changed)++; }
+    for (i = 0; i < nh; i++) if (!used[i]) {
+        if (co_emit_tree_mode) fprintf(stderr, "SELECT\t%s\t-%.*s\n", path, (int)hl[i], h + hs[i]);
+        else sy_printf("SELECT\t%s\t-%.*s\n", path, (int)hl[i], h + hs[i]);
+        (*changed)++;
+    }
     mm_free(hs); mm_free(hl); mm_free(used); mm_free(w); if (h) mm_free(h);
     return bad;
 }
@@ -1372,7 +1407,7 @@ static int co_replay_index(int argc, char **argv) {
    have to exist (register --no-run writes them and validates the registry), the check really runs, and it runs on
    the bytes of the commit instead of HEAD plus a work-tree overlay. */
 #define CO_NEWT 16
-static const char *co_newtool[CO_NEWT]; static int co_nnew;
+static const char *co_newtool[CO_NEWT]; static int co_nnew, co_nt_lane;
 static int co_nt_field_is(const char *l, long ln, int f, const char *v) {
     long o, n, vl = tx_len(v, 4096);
     return !tx_field(l, ln, '\t', f, &o, &n) && n == vl && tx_same(l + o, n, v, vl);
@@ -1410,6 +1445,21 @@ static int co_nt_id_seen(char ids[][200], int nid, const char *s, long n) {
     }
     return 0;
 }
+static int co_newtool_lane_gate(void) {
+    char *v[CO_NEWT + 10], out[8192];
+    int n = co_tool(v, 0, "tools/precommit.cx");
+    v[n++] = "--new-tool-batches";
+    for (int i = 0; i < co_nnew; i++) v[n++] = (char *)co_newtool[i];
+    v[n] = 0;
+    int rc = run(v, out, sizeof out);
+    if (rc || !strstr(out, "NEW_TOOL_BATCHES\tcount=")) {
+        fprintf(stderr, "COMMIT_OWN_FAIL\tclass=new-tool\ncommit-own: REFUSE staged lane new-tool facts (rc %d)\n%s\n", rc, out);
+        return 1;
+    }
+    sy_printf("NEW_TOOL\ttools=%d\tgate=integration-pending\n%s\n", co_nnew, out);
+    return 0;
+}
+
 static int co_newtool_gate(void) {
     static char bt[1 << 21], st[1 << 18], ro[16384], ids[64][200]; char tree[64];
     char *bv[] = {"git", "show", ":tests/batches.tsv", 0};
@@ -1471,16 +1521,26 @@ static int co_operation_active(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && tx_eqz(argv[1], "--replay-index")) return co_replay_index(argc, argv);
-    {   /* --new-tool PATH: rewritten to --whole PATH --keyed tests/tools-compile-sources.tsv PATH (see co_newtool_gate) */
+    if (argc > 1 && tx_eqz(argv[1], "--replay-index")) {
+        for (int ri = 2; ri < argc; ri++) {
+            if (tx_eqz(argv[ri], "--emit-tree")) co_die("usage", "--emit-tree cannot be combined with --replay-index");
+        }
+        return co_replay_index(argc, argv);
+    }
+    {   /* Version lanes carry manifest facts; only integration branches select registry rows. */
         char **xv = (char **)mm_alloc(sizeof(char *) * (size_t)(argc * 5 + 8)); int xn = 0, i;
         if (!xv) co_die("allocation", 0);
         for (i = 0; i < argc; i++) {
             if (i && tx_eqz(argv[i], "--new-tool")) {
                 if (i + 1 >= argc || argv[i + 1][0] == '-') co_die("usage", "--new-tool requires tools/NAME.cx");
                 if (co_nnew == CO_NEWT) co_die("too many --new-tool", 0);
+                if (!co_nnew) {
+                    char br[160], *bv[] = {"git", "symbolic-ref", "--quiet", "--short", "HEAD", 0};
+                    co_nt_lane = !run(bv, br, sizeof br) && tx_prefix(br, strlen(br), "w/", 2);
+                }
                 co_newtool[co_nnew++] = argv[++i];
-                xv[xn++] = "--whole"; xv[xn++] = argv[i]; xv[xn++] = "--keyed"; xv[xn++] = "tests/tools-compile-sources.tsv"; xv[xn++] = argv[i];
+                xv[xn++] = "--whole"; xv[xn++] = argv[i];
+                if (!co_nt_lane) { xv[xn++] = "--keyed"; xv[xn++] = "tests/tools-compile-sources.tsv"; xv[xn++] = argv[i]; }
             } else xv[xn++] = argv[i];
         }
         xv[xn] = 0; argv = xv; argc = xn;
@@ -1488,8 +1548,8 @@ int main(int argc, char **argv) {
     int64_t replay_deadline = sy_mono_ns();
     if (replay_deadline >= 0) replay_deadline += 55000000000LL;
     const char *msg = 0, *path[CO_MAX], *keys[CO_MAX]; int np = 0, k, a = 1, kept = 0, lost = 0, nreg = 0, refused = 0, mcont = 0;
-    int dry = 0, att = 0, derive = 0, derive_sel = 0, np0 = 0, nder = 0; long t_der = 0;
-    const char *prepare = 0, *receipt = 0, *receipt_id = 0;
+    int dry = 0, emit_tree = 0, att = 0, derive = 0, derive_sel = 0, np0 = 0, nder = 0; long t_der = 0;
+    const char *prepare = 0, *receipt = 0, *receipt_id = 0, *expect_old = 0;
     static char dpath[CO_MAX][400];   /* --derive: the derived files appended after the commit's own paths */ long t0 = sy_now_ms(), t_sel = 0, t_pend = 0, t_regm = 0, t_commit = 0, tc0; const char *fcls = "git-or-hook";
     char gatef[400] = "", idx[400], blob[CO_MAX][64], out[8192], root[4096];
     char link[CO_MAX];   /* 1 when --whole PATH is a symlink: commit 120000, blob = the target string */
@@ -1507,6 +1567,9 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[a], "--derive-id") && a + 1 < argc) { receipt_id = argv[a + 1]; a += 2; }
         else if (tx_eqz(argv[a], "--merge-continue")) { mcont = 1; a++; }   /* see co_mergecont */
         else if (tx_eqz(argv[a], "--dry-run")) { dry = 1; a++; }   /* everything up to and including the pre-commit hook, on the private index; no commit */
+        else if (tx_eqz(argv[a], "--emit-tree")) { if (emit_tree) co_die("usage", "duplicate --emit-tree"); emit_tree = 1; a++; }   /* build private index from --expect-old OLD, print COMMIT_OWN_TREE<TAB>TREE<TAB>OLD */
+        else if (tx_eqz(argv[a], "--expect-old") && a + 1 < argc) { if (expect_old) co_die("usage", "duplicate --expect-old"); expect_old = argv[a + 1]; a += 2; }
+        else if (tx_eqz(argv[a], "--expect-old")) co_die("usage", "--expect-old requires a 40-hex commit OID");
         else if (tx_eqz(argv[a], "-m") && a + 1 < argc) {   /* attribution lines are dropped (tools/cxlib/trailer.cx, owner 2026-11-20) */
             const char *s; msg = argv[a + 1];
             if (tr_strip(argv[a + 1])) { for (s = msg; *s == ' ' || *s == '\t' || *s == '\r' || *s == '\n'; s++) ; if (!*s) co_die("usage", "empty message after dropping attribution lines"); }
@@ -1558,6 +1621,22 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[a], "-m")) co_die("usage", "-m requires a commit message");
         else co_die("usage", CO_USAGE);
     }
+    if (emit_tree) {
+        if (mcont || dry || derive || derive_sel || prepare || receipt || receipt_id || co_nnew > 0)
+            co_die("usage", "--emit-tree cannot be combined with --staged, --new-tool, --merge-continue, --dry-run, or --derive*");
+        for (int ek = 0; ek < np; ek++) {
+            if (staged[ek])
+                co_die("usage", "--emit-tree cannot be combined with --staged");
+        }
+        if (!expect_old || !co_is_hex40(expect_old))
+            co_die("usage", "--emit-tree requires --expect-old <40-hex-OID>");
+        if (!msg) msg = "emit-tree";
+        co_emit_tree_mode = 1;
+        mm_copy(co_emit_old_ref, sizeof co_emit_old_ref, expect_old, 40);
+        co_emit_old_ref[40] = 0;
+    } else if (expect_old) {
+        co_die("usage", "--expect-old requires --emit-tree");
+    }
     int co_w_branch = 1; /* fail closed: only exact main or vX.Y.Z is an integrator branch */
     {
         char br[160];
@@ -1582,7 +1661,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "commit-own: REFUSE --derive on window branch (derived tables have owner=integrator; run local read-only: sh ./unisacc.com tools/derive.cx -- --check)\n");
         return 1;
     }
-    if (nreg) {
+    if (nreg && !co_nt_lane) {
         int t;
         for (k = 0; k < np; k++) {
             int is_regt = 0; long pl = tx_len(path[k], 4096), b = pl;
@@ -1602,7 +1681,7 @@ int main(int argc, char **argv) {
                     size_t wn = 0, hn = 0; char *wb = 0, *hb = 0, spec[4400];
                     if (pl <= 9 || !tx_prefix(path[k], pl, "tools/", 6) || !tx_suffix(path[k], pl, ".cx", 3)) continue;
                     wb = (char *)cx_read(path[k], &wn);
-                    if (!cx_fmt(spec, sizeof spec, "HEAD:%s", path[k])) {
+                    if (!cx_fmt(spec, sizeof spec, "%s:%s", co_base_ref(), path[k])) {
                         char *hv[] = {"git", "show", spec, 0};
                         if (cx_runv_timeout(hv, 15, &hb, &hn) != 0 && hb) { mm_free(hb); hb = 0; hn = 0; }
                     }
@@ -1647,7 +1726,8 @@ int main(int argc, char **argv) {
                         kp = *ke ? ke + 1 : ke;
                     }
                 }
-                sy_printf("NOTE\t%s\t--registered owns this table; its --keyed/--whole is dropped (only the registered set's rows are taken)\n", path[k]);
+                if (emit_tree) fprintf(stderr, "NOTE\t%s\t--registered owns this table; its --keyed/--whole is dropped (only the registered set's rows are taken)\n", path[k]);
+                else sy_printf("NOTE\t%s\t--registered owns this table; its --keyed/--whole is dropped (only the registered set's rows are taken)\n", path[k]);
                 for (j = k; j + 1 < np; j++) { path[j] = path[j + 1]; keys[j] = keys[j + 1]; co_reg_of[j] = co_reg_of[j + 1]; }
                 np--; co_reg_of[np] = -1; k--;
             }
@@ -1656,7 +1736,7 @@ int main(int argc, char **argv) {
         }
     }
     if (mcont && !msg) co_die("usage", "--merge-continue needs -m MSG");
-    if (msg) { int mr = co_mergecont(mcont, msg, np, path, dry); if (mr >= 0) return mr; }
+    if (!emit_tree && msg) { int mr = co_mergecont(mcont, msg, np, path, dry); if (mr >= 0) return mr; }
     if (!msg || !np) co_die("usage", "-m MSG and at least one path");
     if (sy_realpath(".", root, sizeof root) < 0) co_die("cannot resolve the root", 0);
     for (k = 0; k < np; k++) if (keys[k] && co_reg_of[k] < 0) co_ukey_check(path[k], keys[k]);
@@ -1665,7 +1745,7 @@ int main(int argc, char **argv) {
     for (k = 0; k < np; k++) {
         char hb[48], ib[48], wb[48];
         if (keys[k] || co_reg_of[k] >= 0 || staged[k]) continue;
-        entry("HEAD", path[k], hb, 0);
+        entry(emit_tree ? expect_old : "HEAD", path[k], hb, 0);
         entry(0, path[k], ib, 0);
         if (!hb[0] || !ib[0] || tx_eqz(hb, ib)) continue;            /* 索引与 HEAD 同:没有别人的暂存段 */
         if (sy_exists(path[k]) != 1) continue;                        /* 工作区无文件:走删除路径 */
@@ -1710,12 +1790,13 @@ int main(int argc, char **argv) {
         link[k] = 0;
         if (sy_lstat(path[k], &st) == 0 && st.kind == 'l') link[k] = 1;
         int ex = sy_exists(path[k]); if (ex < 0) co_die("cannot stat (not ENOENT)", path[k]);
-        if (ex == 0 && !link[k]) {   /* HEAD has it, the work tree does not: a deletion (whole only) */
+        if (ex == 0 && !link[k]) {   /* base has it, the work tree does not: a deletion (whole only) */
             char hb[48], hm[8];
-            entry("HEAD", path[k], hb, hm);
+            entry(emit_tree ? expect_old : "HEAD", path[k], hb, hm);
             if (!hb[0] || keys[k]) co_die("no such file", path[k]);
             del[k] = 1; blob[k][0] = 0;
-            sy_printf("DELETE\t%s\n", path[k]);
+            if (emit_tree) fprintf(stderr, "DELETE\t%s\n", path[k]);
+            else sy_printf("DELETE\t%s\n", path[k]);
             continue;
         }
         if (keys[k] && co_part[k][0]) {   /* own-diff --batch (co_owndiff) wrote the base with only the KEYed changes */
@@ -1743,7 +1824,7 @@ int main(int argc, char **argv) {
         if (keys[k] || link[k]) sy_unlink(src);
     }
     t_sel = sy_now_ms() - t0;
-    sy_printf("COMMIT_PHASE\tname=select\tstate=end\tms=%ld\n", t_sel); fflush(stdout);
+    if (!emit_tree) { sy_printf("COMMIT_PHASE\tname=select\tstate=end\tms=%ld\n", t_sel); fflush(stdout); }
     if (refused) fprintf(stderr, "COMMIT_OWN_FAIL\tclass=registered-foreign-row\n");
     if (refused) { fprintf(stderr, "commit-own: REFUSE --registered: %d selected line(s) are not manifest rows (a whole-field key matched someone else's row); nothing committed\n", refused); return 1; }
     if (nreg) {   /* drop the tables with nothing of this set */
@@ -1754,7 +1835,7 @@ int main(int argc, char **argv) {
         }
         np = w;
     }
-    {   /* 提示:on-change --dry-run 的 pending= 项(只读,不写、不阻断、不改 rc);失败或超时静默跳过 */
+    if (!emit_tree) {   /* 提示:on-change --dry-run 的 pending= 项(只读,不写、不阻断、不改 rc);失败或超时静默跳过 */
         char *ov[CO_MAX + 8]; int n = 0;
         /* --derive-only: the hint reads pending= alone, so the per-path affected, git grep and domain children stay
            unrun (41 s for four paths in a fresh clone, where this commit then waited out its 30 s collect bound) */
@@ -1766,7 +1847,7 @@ int main(int argc, char **argv) {
         if (sy_exists("tools/on-change.cx") == 1) { co_pend_pid = sy_spawn_pipe(ov, 0, 0, &co_pend_fd, 0); if (co_pend_pid < 0) co_pend_pid = -1; }
     }
     t_pend = sy_now_ms() - t0 - t_sel;
-    co_reclaim_stale_locks(co_slotdir());
+    if (!emit_tree) co_reclaim_stale_locks(co_slotdir());
     if (tx_snprintf(idx, sizeof idx, "%s/commit-own-%d.idx", co_tmpdir(), sy_pid()) >= (int)sizeof idx) co_die("path", 0);
     {   char old[CO_MAX][48], newc[64], basec[64], orig_basec[64], newfull[64] = "", groot[420]; int rc, cas_skipped = 0;
         char retry_base[64] = "";
@@ -1775,7 +1856,10 @@ int main(int argc, char **argv) {
         np0 = np;
 again:  /* Retry against the same HEAD whose paths were compared. */
         np = np0; nder = 0; dout[0] = 0; cas_skipped = 0;
-        if (retry_base[0]) {
+        if (emit_tree) {
+            mm_copy(basec, sizeof basec, expect_old, 40);
+            basec[40] = 0;
+        } else if (retry_base[0]) {
             mm_copy(basec, sizeof basec, retry_base, 41);
             retry_base[0] = 0;
         } else {
@@ -1786,7 +1870,22 @@ again:  /* Retry against the same HEAD whose paths were compared. */
         for (k = 0; k < np; k++) { char m[8]; entry(basec, path[k], old[k], m); }
         {   const char *ew = 0, *ep = 0;
             if (co_build_idx(idx, basec, path, np, link, del, blob, out, sizeof out, &ew, &ep) != 0) {
-                sy_unsetenv("GIT_INDEX_FILE"); co_die(ew, ep);
+                (void)sy_unsetenv("GIT_INDEX_FILE"); (void)sy_unlink(idx); co_die(ew, ep);
+            }
+            if (emit_tree) {
+                char tr[64], hnow[64], line[160];
+                char *wv[] = {"git", "-c", "core.hooksPath=/dev/null", "-c", "core.splitIndex=false", "write-tree", 0};
+                char *hv[] = {"git", "rev-parse", "HEAD", 0};
+                int wrc = run(wv, tr, sizeof tr);
+                int urc = sy_unsetenv("GIT_INDEX_FILE");
+                int lrc = sy_unlink(idx);
+                if (wrc != 0 || tx_len(tr, 64) != 40) co_die("git write-tree failed", 0);
+                if (urc != 0 || lrc != 0 || sy_exists(idx) != 0) co_die("emit-tree private index cleanup failed", idx);
+                if (run(hv, hnow, sizeof hnow) != 0 || tx_len(hnow, 64) != 40 || !tx_eqz(hnow, basec))
+                    co_die("emit-tree HEAD moved from --expect-old", basec);
+                if (cx_fmt(line, sizeof line, "COMMIT_OWN_TREE\t%s\t%s\n", tr, basec) || sy_write_all(1, line, tx_len(line, sizeof line)) != 0)
+                    co_die("emit-tree stdout write failed", 0);
+                return 0;
             }
         }
         char inputtree[64] = "", runtime_id[65] = "";
@@ -1918,7 +2017,9 @@ again:  /* Retry against the same HEAD whose paths were compared. */
             fprintf(stderr, "COMMIT_OWN_FAIL\tclass=freeze-tlib\ncommit-own: REFUSE %s\n", out);
             return 2;
         }
-        if (co_nnew && co_newtool_gate()) { sy_unsetenv("GIT_INDEX_FILE"); sy_unlink(idx); co_pending_collect(); return 1; }
+        if (co_nnew && (co_nt_lane ? co_newtool_lane_gate() : co_newtool_gate())) {
+            sy_unsetenv("GIT_INDEX_FILE"); sy_unlink(idx); co_pending_collect(); return 1;
+        }
         if (nreg) co_phase("regm", 1);
         if (nreg) {   /* the precommit registration-manifest gate's own verdict, on the private index */
             char *rv[12], ro[16384]; int n = 0, bad = 0, rrc, std = 0; long at = 0, rn;
@@ -1930,15 +2031,15 @@ again:  /* Retry against the same HEAD whose paths were compared. */
             else { n = co_tool(rv, n, rtool); std = 1; }
             rv[n++] = "--check"; rv[n++] = "--index"; rv[n] = 0;
             g_bound_s = 60; tc0 = sy_now_ms();
-            rrc = run(rv, ro, sizeof ro); if (rrc < 0) bad = -1;
+            rrc = run(rv, ro, sizeof ro); if (rrc < 0 || (co_nt_lane && rrc > 1)) bad = -1;
             g_bound_s = 30; t_regm += sy_now_ms() - tc0;
             rn = tx_len(ro, sizeof ro);
             while (bad >= 0 && at < rn) { long e = tx_chr(ro + at, rn - at, '\n'), l = e < 0 ? rn - at : e;
-                if (tx_prefix(ro + at, l, "MISSING\t", 8) || tx_prefix(ro + at, l, "MISMATCH\t", 9)) { sy_printf("GATE\t%.*s\n", (int)l, ro + at); bad++; }
+                if (!co_nt_lane && (tx_prefix(ro + at, l, "MISSING\t", 8) || tx_prefix(ro + at, l, "MISMATCH\t", 9))) { sy_printf("GATE\t%.*s\n", (int)l, ro + at); bad++; }
                 at += l + 1; }
             /* through devsvc run an exit 1 is also "the tool did not build"; reg-manifest's own exit 1 always names a
                MISSING or MISMATCH line, so an exit 1 without one did not run */
-            if (!bad && std && co_via_devsvc && rrc != 0 && tx_find(ro, rn, "REG_MANIFEST\t", 13) < 0) bad = -1;
+            if (!bad && (co_nt_lane || (std && co_via_devsvc && rrc != 0)) && tx_find(ro, rn, "REG_MANIFEST\t", 13) < 0) bad = -1;
             if (bad) {
                 sy_unsetenv("GIT_INDEX_FILE"); sy_unlink(idx);
                 co_pending_collect();

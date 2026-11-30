@@ -639,10 +639,16 @@ static int pr_fingerprint(const char *path, char sha[65]) {
 }
 
 static int pr_reject_negative(const unsigned char *bytes, int64_t n) {
-    char tmp[PR_PATH], sample[PR_PATH];
+    /* The dedicated bare-vendor fixture starts on physical line one. */
+    const char *first_line = "#pragma unisa\n";
+    if (n < (int64_t)strlen(first_line) || memcmp(bytes, first_line, strlen(first_line))) return 1;
+    char tmp[PR_PATH], canonical[PR_PATH], sample[PR_PATH], stderr_want[PR_PATH + 128];
     if (sy_mkdtemp(sy_tmpdir(), "pragma-activation-", tmp, sizeof tmp)) return 1;
-    int bad = cx_fmt(sample, sizeof sample, "%s/negative.cx", tmp) ||
-              sy_write_file(sample, bytes, n, 0600);
+    int bad = sy_realpath(tmp, canonical, sizeof canonical) < 0 ||
+              cx_fmt(sample, sizeof sample, "%s/negative.cx", canonical) ||
+              sy_write_file(sample, bytes, n, 0600) ||
+              cx_fmt(stderr_want, sizeof stderr_want,
+                     "cx: %s:1: error: #pragma unisa is no longer supported. Use #pragma cx instead.\n", sample);
     if (!bad) {
         char *argv[6];
         int k = 0;
@@ -655,11 +661,13 @@ static int pr_reject_negative(const unsigned char *bytes, int64_t n) {
         px_result result = {0};
         px_opts_init(&opts);
         opts.argv = argv;
+        opts.cwd = canonical;
         opts.deadline_ms = 20000;
         opts.kill_tree = 1;
         bad = px_run(&opts, &result) || result.timed_out || result.truncated ||
               result.code != 1 || result.outn || !result.err ||
-              !strstr(result.err, "error: #pragma unisa is no longer supported. Use #pragma cx instead.\n");
+              result.errn != (long)strlen(stderr_want) ||
+              memcmp(result.err, stderr_want, strlen(stderr_want));
         px_result_free(&result);
     }
     return sy_remove_all(tmp) || bad;

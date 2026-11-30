@@ -1,5 +1,5 @@
 /* Read-only preflight before release-exec step 4.
- * Usage: cx tools/release-notes-preflight.cx -- --version VER [--root DIR]
+ * Usage: cx tools/release-notes-preflight.cx -- --version VER [--root DIR] [--pre-freeze]
  * Exit 0 when all rules pass, 1 on refusal, 2 for invalid invocation. */
 #pragma cx use sys.env
 #pragma cx use sys.fs
@@ -188,20 +188,84 @@ static int scan_evidence(const char *path) {
     return clean && next == 0 && !close_rc;
 }
 
+static int check_prefreeze(const char *path) {
+    unsigned char *input = 0;
+    int64_t size = 0;
+    sy_stat_t st;
+    int readable = !sy_lstat(path, &st) && st.kind == 'f' &&
+        !sy_read_file(path, &input, &size, 1 << 20) && size > 0 && !memchr(input, 0, size);
+    int has_title = 0, ci_rows = 0, ci_nonempty = 0;
+    int cand_rows = 0, cand_nonempty = 0, paths = 0;
+    const char *home = sy_env("HOME");
+    const char *bytes = (const char *)input;
+    if (readable) {
+        long line = 1, start = 0;
+        for (long at = 0; at <= size; at++) {
+            if (at < size && bytes[at] != '\n') continue;
+            long length = at - start;
+            const char *value, *end;
+            if (length >= 2 && bytes[start] == '#' && bytes[start + 1] == ' ') {
+                const char *ts = bytes + start + 2, *te = bytes + start + length;
+                trim(&ts, &te);
+                if (ts < te) has_title = 1;
+            }
+            int row = markdown_value(bytes + start, length, "CI run ID and checkout", &value, &end);
+            if (row) {
+                ci_rows++;
+                ci_nonempty += row > 0 && value < end;
+            }
+            row = markdown_value(bytes + start, length, "Candidate APE SHA256 (unisacc.com)", &value, &end);
+            if (row) {
+                cand_rows++;
+                cand_nonempty += row > 0 && value < end;
+            }
+            if (local_path(bytes + start, length, home)) {
+                printf("HIT\tnotes-paths\tline=%ld\n", line);
+                paths++;
+            }
+            start = at + 1;
+            line++;
+        }
+    }
+    mm_free(input);
+    printf("STAGE\tpre-freeze-structural\n");
+    const char *missing = "notes-missing-empty-or-unreadable";
+    int ok_ci = ci_rows == 1 && ci_nonempty == 1;
+    int ok_cand = cand_rows == 1 && cand_nonempty == 1;
+    int refused = report(readable && has_title && ok_ci && ok_cand, "prefreeze-structure",
+                         !readable ? missing :
+                         !has_title ? "missing-title-heading" :
+                         !ok_ci ? "expected-one-nonempty-ci-row" :
+                         "expected-one-nonempty-candidate-sha-row");
+    refused += report(readable && !paths, "notes-paths", readable ? "local-path-in-notes" : missing);
+    return refused;
+}
+
 int main(int argc, char **argv) {
+    static const char usage[] = "usage: release-notes-preflight --version VER [--root DIR] [--pre-freeze]\n";
     const char *version = 0, *root = ".";
-    if (argc == 3 && !strcmp(argv[1], "--version")) version = argv[2];
-    if (argc == 5 && !strcmp(argv[1], "--version") && !strcmp(argv[3], "--root")) {
-        version = argv[2];
-        root = argv[4];
+    int pre_freeze = 0, has_root = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--version") && i + 1 < argc && !version) {
+            version = argv[++i];
+        } else if (!strcmp(argv[i], "--root") && i + 1 < argc && !has_root) {
+            root = argv[++i];
+            has_root = 1;
+        } else if (!strcmp(argv[i], "--pre-freeze") && !pre_freeze) {
+            pre_freeze = 1;
+        } else {
+            fprintf(stderr, "%s", usage);
+            return 2;
+        }
     }
     char notes[4400], evidence[4400];
     if (!root[0] || !release_version(version) ||
         cx_fmt(notes, sizeof notes, "%s/release/notes-%s.md", root, version) ||
         cx_fmt(evidence, sizeof evidence, "%s/release/evidence/%s", root, version)) {
-        fprintf(stderr, "usage: release-notes-preflight --version VER [--root DIR]\n");
+        fprintf(stderr, "%s", usage);
         return 2;
     }
+    if (pre_freeze) return check_prefreeze(notes) ? 1 : 0;
     int refused = check_notes(notes);
     refused += report(scan_evidence(evidence), "evidence-filenames", "unsafe-name-or-unreadable-directory");
     return refused ? 1 : 0;

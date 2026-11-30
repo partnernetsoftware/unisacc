@@ -1,5 +1,8 @@
 /* Run and resume the prerun under a single output-directory lock.
-   Stream driver progress while retaining only a bounded stop record. */
+   Stream driver progress while retaining only a bounded stop record.
+   --stamp-policy-row FREEZE_DEADLINE_EPOCH ROW emits a new TSV policy row.
+   Supply the eight policy columns with an empty fourth field and append the
+   emitted row to the policy file before starting the supervisor. */
 #pragma cx use sys.env
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -107,6 +110,26 @@ static int number(const char *s, long *out_num) {
     errno = 0;
     *out_num = strtol(s, &end, 10);
     return !errno && *s && !*end;
+}
+static long policy_expiry(long freeze_deadline, long now) {
+    if (freeze_deadline <= 0 || now <= 0 || now > LONG_MAX - 10800) return 0;
+    long floor = now + 10800;
+    return freeze_deadline > floor ? freeze_deadline : floor;
+}
+
+/* Emit one new policy row. The caller supplies an empty expires_ts field. */
+static int stamp_policy_row(const char *deadline, char *row) {
+    char *v[8]; long freeze;
+    if (!number(deadline, &freeze) || strlen(row) >= 1000 || strchr(row, '\n') ||
+        strchr(row, '\r') || split(row, v, 8) != 8 || !safe(v[0]) ||
+        !pm_class(v[1]) || !pm_hex(v[2], 40) || v[3][0] || !safe(v[4]) ||
+        !safe(v[5]) || v[5][0] == '.' || !pm_hex(v[6], 64) || !v[7][0])
+        return refuse("stamp-policy-row");
+    long expires = policy_expiry(freeze, sy_wall_s());
+    if (!expires) return refuse("stamp-policy-expiry");
+    printf("%s\t%s\t%s\t%ld\t%s\t%s\t%s\t%s\n",
+           v[0], v[1], v[2], expires, v[4], v[5], v[6], v[7]);
+    return 0;
 }
 static int load_strict(const char *path, int bound) {
     FILE *f = fopen(path, "r");
@@ -738,11 +761,14 @@ static int self_test(void) {
         !launcher(1) && fixture_put("unisacc.com", "fixture\n") && launcher(0), &failed);
     fixture_result("ape-launcher-stop-mark-resume", launcher_resume_fixture(), &failed);
     fixture_result("quiet-list-omits-superseded-incomplete", quiet_fixture(), &failed);
+    fixture_result("policy-expiry-three-hour-floor", policy_expiry(10001, 10000) == 20800, &failed);
+    fixture_result("policy-expiry-later-freeze-deadline", policy_expiry(25000, 10000) == 25000, &failed);
     fixture_result("fixture-cleanup", !sy_remove_all(out), &failed);
     printf("PRERUN_RUN_SELFTEST\tfailed=%d\n", failed);
     return failed ? 1 : 0;
 }
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--stamp-policy-row")) return stamp_policy_row(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     const char *root_arg = 0, *out_arg = 0, *candidate = 0, *ver = 0;
     const char *old = 0, *tmp = 0, *rev = 0;

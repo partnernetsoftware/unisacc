@@ -313,7 +313,35 @@ static int pr_test_process(char **argv, const char *cwd, px_result *result) {
     return result->code;
 }
 
-static int pr_test_git_activation(char *tool, char *root) {
+static int pr_test_suffix(const char *s, const char *end) {
+    size_t sn = strlen(s), en = strlen(end);
+    return sn >= en && !strcmp(s + sn - en, end);
+}
+
+static int pr_test_bom_product(char *candidate, const char *repo, int old) {
+    if (!candidate) return 1; /* Registered scanner check runs on the dual-accept release. */
+    char path[8192], sample[8192], expected[8320];
+    if (cx_fmt(path, sizeof path, "%s/src/drive.cx", repo) ||
+        sy_realpath(path, sample, sizeof sample) < 0 ||
+        cx_fmt(expected, sizeof expected,
+               "cx: %s:1: error: #pragma unisa is no longer supported. Use #pragma cx instead.\n", sample)) return 0;
+    char *argv[6];
+    int k = 0;
+    if (pr_test_suffix(candidate, ".com")) argv[k++] = "sh";
+    argv[k++] = candidate;
+    argv[k++] = "-cx-plan";
+    argv[k++] = sample;
+    argv[k] = 0;
+    px_result r = {0};
+    int rc = pr_test_process(argv, repo, &r);
+    int ok = old ? rc == 1 && !r.outn && r.err && r.errn == (long)strlen(expected) &&
+                            !memcmp(r.err, expected, strlen(expected))
+                 : rc == 0 && !r.errn;
+    px_result_free(&r);
+    return ok;
+}
+
+static int pr_test_git_activation(char *tool, char *root, char *reviewed_ape) {
     char repo[8192], release[8192], src[8192], tools[8192], list[8192], candidate[8192];
     char scanner[8192], ape[8192], sha[65];
     const char *files[] = {"release/ci/apecore.cx", "release/ci/capsulezip.cx", "release/ci/json.cx",
@@ -368,6 +396,34 @@ static int pr_test_git_activation(char *tool, char *root) {
         strstr(result.out, "PRAGMA_ACTIVE_OLD_VENDOR\tpath=src/drive.cx\tcount=4\n") &&
         strstr(result.out, "\tactive_old=4\tnegatives=0\trejected=0\n"), "activation-real-git-all-old-vendor-boundaries");
     px_result_free(&result);
+    const char *ci = "release/ci/validate-manifest.cx";
+    const char *ci_legacy = "#pragma unisa dock\nint main(void){return 0;}\n";
+    if (pr_test_put(repo, "src/drive.cx", modern, strlen(modern)) ||
+        pr_test_put(repo, ci, ci_legacy, strlen(ci_legacy)))
+        return failed + pr_test_assert(0, "setup-activation-live-ci");
+    rc = pr_test_process(argv, repo, &result);
+    failed += pr_test_assert(rc == 1 && result.out &&
+        strstr(result.out, "PRAGMA_ACTIVE_OLD_VENDOR\tpath=release/ci/validate-manifest.cx\tcount=1\n") &&
+        strstr(result.out, "\tactive_old=1\tnegatives=0\trejected=0\n"), "activation-real-git-refuses-live-ci-entry");
+    px_result_free(&result);
+    if (pr_test_put(repo, ci, modern, strlen(modern)))
+        return failed + pr_test_assert(0, "setup-activation-restore-ci");
+    const char *bom_old = "\xef\xbb\xbf#pragma unisa\nint main(void){return 0;}\n";
+    const char *bom_clean = "\xef\xbb\xbf/* #pragma unisa */\n#pragma cx dock\nint main(void){return 0;}\n";
+    if (pr_test_put(repo, "src/drive.cx", bom_old, strlen(bom_old)))
+        return failed + pr_test_assert(0, "setup-activation-bom-old");
+    rc = pr_test_process(argv, repo, &result);
+    failed += pr_test_assert(rc == 1 && result.out &&
+        strstr(result.out, "PRAGMA_ACTIVE_OLD_VENDOR\tpath=src/drive.cx\tcount=1\n") &&
+        strstr(result.out, "\tactive_old=1\tnegatives=0\trejected=0\n") &&
+        pr_test_bom_product(reviewed_ape, repo, 1), "activation-bom-bare-vendor-refused");
+    px_result_free(&result);
+    if (pr_test_put(repo, "src/drive.cx", bom_clean, strlen(bom_clean)))
+        return failed + pr_test_assert(0, "setup-activation-bom-clean");
+    rc = pr_test_process(argv, repo, &result);
+    failed += pr_test_assert(!rc && result.out && strstr(result.out, "\tactive_old=0\tnegatives=0\trejected=0\n") &&
+        pr_test_bom_product(reviewed_ape, repo, 0), "activation-bom-comment-and-modern-vendor-accepted");
+    px_result_free(&result);
     if (pr_test_put(repo, "src/drive.cx", modern, strlen(modern)))
         return failed + pr_test_assert(0, "setup-activation-modern-drive");
     rc = pr_test_process(argv, repo, &result);
@@ -402,26 +458,49 @@ static int pr_test_git_activation(char *tool, char *root) {
         fprintf(stderr, "activation quiet candidate rc=%d out=%.800s err=%.800s\n",
                    rc, result.out ? result.out : "", result.err ? result.err : "");
     failed += pr_test_assert(rc == 2 && result.err && strstr(result.err, "negative-rejection-receipt"),
-                             "activation-requires-candidate-rejection-for-consumed-negative");
+                             "activation-refuses-silent-success-for-dedicated-negative");
     px_result_free(&result);
-    static const char reject_script[] =
-        "#!/bin/sh\nprintf 'error: #pragma unisa is no longer supported. Use #pragma cx instead.\\n' >&2\nexit 1\n";
-    if (sy_write_file(candidate, reject_script, sizeof reject_script - 1, 0755))
+    const char *wrong_stderr =
+        "#!/bin/sh\nprintf '%s\\n' 'cx: unrelated.cx:1: error: #pragma unisa is no longer supported. Use #pragma cx instead.' >&2\nexit 1\n";
+    if (sy_write_file(candidate, wrong_stderr, strlen(wrong_stderr), 0755))
+        return failed + pr_test_assert(0, "setup-activation-wrong-stub");
+    rc = pr_test_process(argv, repo, &result);
+    failed += pr_test_assert(rc == 2 && result.err && strstr(result.err, "negative-rejection-receipt"),
+                             "activation-refuses-rejection-for-wrong-negative-location");
+    px_result_free(&result);
+    const char *exact_stderr =
+        "#!/bin/sh\nprintf 'cx: %s:1: error: #pragma unisa is no longer supported. Use #pragma cx instead.\\n' \"$2\" >&2\nexit 1\n";
+    if (sy_write_file(candidate, exact_stderr, strlen(exact_stderr), 0755))
         return failed + pr_test_assert(0, "setup-activation-reject-stub");
     rc = pr_test_process(argv, repo, &result);
     if (rc) fprintf(stderr, "activation rejecting candidate rc=%d out=%.800s err=%.800s\n",
                        rc, result.out ? result.out : "", result.err ? result.err : "");
     failed += pr_test_assert(!rc && result.out && strstr(result.out, "\trelease_ci=5/5\t") &&
-                             strstr(result.out, "\tactive_old=0\tnegatives=1\trejected=1\n"),
-                             "activation-green-with-rejected-consumed-negative");
+        strstr(result.out, "\treceipt=named-rejection\n") &&
+        strstr(result.out, "\tactive_old=0\tnegatives=1\trejected=1\n"),
+        "activation-accepts-exact-dedicated-negative-rejection");
+    px_result_free(&result);
+    const char *late_vendor = "\n#pragma unisa\n";
+    if (pr_test_put(repo, negative, late_vendor, strlen(late_vendor)) ||
+        sy_sha256_hex((const unsigned char *)late_vendor, strlen(late_vendor), neg_sha) ||
+        cx_fmt(policy, sizeof policy, "path\tsha256\treason\n%s\t%s\tfixture\n", negative, neg_sha) ||
+        sy_write_file(list, policy, strlen(policy), 0600))
+        return failed + pr_test_assert(0, "setup-activation-late-vendor");
+    rc = pr_test_process(argv, repo, &result);
+    failed += pr_test_assert(rc == 2 && result.err && strstr(result.err, "negative-rejection-receipt"),
+                             "activation-requires-bare-vendor-on-first-physical-line");
     px_result_free(&result);
     return failed;
 }
 
 int main(int argc, char **argv) {
-    char *tool = 0;
-    if (argc == 3 && !strcmp(argv[1], "--tool") && argv[2][0] == '/') tool = argv[2];
-    else if (argc != 1) return 2;
+    char *tool = 0, *reviewed_ape = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!tool && !strcmp(argv[i], "--tool") && i + 1 < argc && argv[i + 1][0] == '/') tool = argv[++i];
+        else if (!reviewed_ape && !strcmp(argv[i], "--reviewed-ape") &&
+                 i + 1 < argc && argv[i + 1][0] == '/') reviewed_ape = argv[++i];
+        else return 2;
+    }
     char root[4096], inventory[8192], original[512], next[512];
     char old_doc[256], new_doc[256], old_header[128], new_header[128];
     if (pr_test_doc(old_doc, sizeof old_doc, 0) || pr_test_doc(new_doc, sizeof new_doc, 1) ||
@@ -512,8 +591,9 @@ int main(int argc, char **argv) {
     px_result_free(&result);
     failed += pr_test_hazards(tool, root, inventory);
     failed += pr_test_negatives(tool, root);
-    failed += pr_test_git_activation(tool, root);
+    failed += pr_test_git_activation(tool, root, reviewed_ape);
     if (sy_remove_all(root)) return 2;
-    printf("CHECK_PRAGMA_RESPELL\tpassed=%d\tfailed=%d\n", pr_test_total - failed, failed);
+    printf("CHECK_PRAGMA_RESPELL\tpassed=%d\tfailed=%d\tbom_product=%s\n",
+           pr_test_total - failed, failed, reviewed_ape ? (failed ? "unqualified" : "measured") : "unmeasured");
     return failed ? 1 : 0;
 }

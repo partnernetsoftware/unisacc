@@ -91,6 +91,10 @@ static int cpd_split_gate(const char *work, const char *cwd, const char *ids) {
     int ratchets=of_fmt_ratchets_sum(text,sizeof text,&sum,0,0);
     if (cx_fmt(path,sizeof path,"%s/r/release/evidence/0.1.12/ratchets.txt",work) ||
         ratchets<0 || cx_write(path,text,(size_t)ratchets)) return 2;
+    const char *notes="# unisacc 0.1.12 fixture release notes\n\nMinimal pure-ASCII notes for split-gate fixture.\n";
+    char notes_path[CPD_PW];
+    if (cx_fmt(notes_path,sizeof notes_path,"%s/r/release/notes-0.1.12.md",work) ||
+        cx_write(notes_path,notes,strlen(notes))) return 2;
     const char *repo="product\tunisacc.com\t-\n";
     if (cx_fmt(path,sizeof path,"%s/r/tools/devsvc-repo.tsv",work) || cx_write(path,repo,strlen(repo))) return 2;
     if (cx_fmt(cmd,sizeof cmd,
@@ -138,6 +142,15 @@ static int cpd_split_gate(const char *work, const char *cwd, const char *ids) {
                    ckk_has(out,CPD_OUT,"GATE\t1\tSTRICT\tPASS");
         ck(ok,tests[i]);
         if (!ok) printf("split-gate rc=%d: %s\n",rc,out);
+    }
+    if (sy_unlink(notes_path) ||
+        cx_fmt(cmd,sizeof cmd,"cd '%s/r' && RELEASE_EXEC_NO_EVENTS=1 '%s/release-exec' --execute release/candidate.tsv --layout '%s/layout' --dry --out '%s/gate-no-notes' --baseline /nonexistent",
+               work,work,work,work)) return 2;
+    {
+        int rc=ckk_sh("split-gate-no-notes",cmd,out,sizeof out);
+        int ok=rc==2 && ckk_has(out,CPD_OUT,"RELEASE_EXEC_GATE_PUBLIC_NOTES");
+        ck(ok,"split-gate-missing-notes-refused");
+        if (!ok) printf("split-gate-no-notes rc=%d: %s\n",rc,out);
     }
     return 0;
 }
@@ -2379,9 +2392,64 @@ int main(int argc, char **argv) {
         int rc17 = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
         ck(rc17 == 0 &&
            ckk_has(out, CPD_OUT, "PRERUN_PLAN\ttotal=12\twindows=9\twarmup=1\theavy=1\tnormal=1\t") &&
-           ckk_has(out, CPD_OUT, "PRERUN_LANES\tfirst=W0002\twindows=4") &&
+           ckk_has(out, CPD_OUT, "PRERUN_RUN_START\tplan_lanes=4\n") &&
+           ckk_has(out, CPD_OUT, "PRERUN_LANES\tfirst=W0002\twindows=4\tplan_lanes=4\tmembers=W0002,W0003,W0004,W0005\n") &&
+           ckk_has(out, CPD_OUT, "PRERUN_RUN_END\trc=0\tplan_lanes=4\n") &&
            ckk_has(out, CPD_OUT, "ISOLATED_LONG_LANES_OK"),
            "slow-split-and-unit-frontcache-equiv-isolated-parallel-lanes: isolates slow-split and unit-frontcache-equiv0..4 into 1-batch long windows running on 4 parallel window lanes");
+
+        /* Members-evidence v3:
+         * (a) non-consecutive W0010,W0025 with explicit plan_lanes=3 != queued=2 (pinned via sr_pin_no_purge);
+         *     asserts PRERUN_RUN_START, PRERUN_LANES, PRERUN_LANE_WALL, and paired PRERUN_RUN_END.
+         * (b) comma in wid (W00,1) under pinned dir refuses with reason=invalid-window-row and paired END rc=2.
+         * (c) pre-run refusal (# window-lanes=9) under pinned dir refuses with reason=invalid-window-lanes
+         *     and emits neither PRERUN_RUN_START nor PRERUN_RUN_END. */
+        {
+            char mv_dir[CPD_PW], mv_w[CPD_PW], mv_bad[CPD_PW], mv_bw[CPD_PW], mv_pre[CPD_PW], mv_pw[CPD_PW];
+            const char *s_mv =
+                "# prerun-drive windows\n# window-lanes=3\nwindow\tjobs\tphase\tcount\tids\n"
+                "W0010\t1\tlong\t1\tmv_a\n"
+                "W0025\t1\tlong\t1\tmv_b\n";
+            const char *s_bad =
+                "# prerun-drive windows\n# window-lanes=3\nwindow\tjobs\tphase\tcount\tids\n"
+                "W00,1\t1\tlong\t1\tmv_a\n";
+            const char *s_pre =
+                "# prerun-drive windows\n# window-lanes=9\nwindow\tjobs\tphase\tcount\tids\n"
+                "W0010\t1\tlong\t1\tmv_a\n";
+            if (cx_fmt(mv_dir, sizeof mv_dir, "%s/mv3", work) || sy_mkdir(mv_dir, 0700) || sr_pin_no_purge(mv_dir) ||
+                cx_fmt(mv_w, sizeof mv_w, "%s/windows.tsv", mv_dir) || cx_write(mv_w, s_mv, strlen(s_mv)) ||
+                cx_fmt(mv_bad, sizeof mv_bad, "%s/mv3-bad", work) || sy_mkdir(mv_bad, 0700) || sr_pin_no_purge(mv_bad) ||
+                cx_fmt(mv_bw, sizeof mv_bw, "%s/windows.tsv", mv_bad) || cx_write(mv_bw, s_bad, strlen(s_bad)) ||
+                cx_fmt(mv_pre, sizeof mv_pre, "%s/mv3-pre", work) || sy_mkdir(mv_pre, 0700) || sr_pin_no_purge(mv_pre) ||
+                cx_fmt(mv_pw, sizeof mv_pw, "%s/windows.tsv", mv_pre) || cx_write(mv_pw, s_pre, strlen(s_pre))) return 2;
+            if (cx_fmt(cmd, sizeof cmd,
+                       "sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1 > '%s/mv.out' && "
+                       "grep -q '^PRERUN_RUN_START\tplan_lanes=3$' '%s/mv.out' && "
+                       "grep -q '^PRERUN_LANES\tfirst=W0010\twindows=2\tplan_lanes=3\tmembers=W0010,W0025$' '%s/mv.out' && "
+                       "grep -Eq '^PRERUN_LANE_WALL\tfirst=W0010\twindows=2\tplan_lanes=3\twall_ms=[0-9]+\tmembers=W0010,W0025$' '%s/mv.out' && "
+                       "grep -q '^PRERUN_RUN_END\trc=0\tplan_lanes=3$' '%s/mv.out' && "
+                       "echo MEMBERS_V3_OK",
+                       cwd, pd_path, work, mv_dir, m17, mv_dir, mv_dir, mv_dir, mv_dir, mv_dir)) return 2;
+            int rcm = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
+            ck(rcm == 0 && ckk_has(out, CPD_OUT, "MEMBERS_V3_OK"),
+               "members-evidence-nonconsec-width-diff: PRERUN_RUN_START, PRERUN_LANES, PRERUN_LANE_WALL, and paired PRERUN_RUN_END match plan_lanes=3 and W0010,W0025");
+            if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
+                       cwd, pd_path, work, mv_bad, m17)) return 2;
+            int rcb = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
+            ck(rcb == 2 &&
+               ckk_has(out, CPD_OUT, "PRERUN_RUN_START\tplan_lanes=3\n") &&
+               ckk_has(out, CPD_OUT, "PRERUN_DRIVE\tREFUSE\treason=invalid-window-row") &&
+               ckk_has(out, CPD_OUT, "PRERUN_RUN_END\trc=2\tplan_lanes=3\n"),
+               "members-evidence-comma-wid-refused: pinned dir rejects comma in wid with reason=invalid-window-row and paired END rc=2");
+            if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
+                       cwd, pd_path, work, mv_pre, m17)) return 2;
+            int rcp = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
+            ck(rcp == 2 &&
+               ckk_has(out, CPD_OUT, "PRERUN_DRIVE\tREFUSE\treason=invalid-window-lanes") &&
+               !ckk_has(out, CPD_OUT, "PRERUN_RUN_START\t") &&
+               !ckk_has(out, CPD_OUT, "PRERUN_RUN_END\t"),
+               "members-evidence-prerun-refusal-no-start-end: pre-run refusal emits neither PRERUN_RUN_START nor PRERUN_RUN_END");
+        }
     }
 
     /* (18) pd_prepare_entry_link: parse exact MATERIAL row, retry only named deadline-deferral,
