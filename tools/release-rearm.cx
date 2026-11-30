@@ -1,0 +1,303 @@
+/* Owner RE-ARM. Usage:
+ * release-rearm RE-ARM ROOT OUT VERSION freeze|allowlist KEY SOURCE OLD_SHA DEADLINE REASON
+ *   [RUN_DIR WINDOW CANDIDATE_SHA]
+ * The optional arguments identify a consumed MANUAL_RESUME authorization
+ * from a same-revision prior run. Use the new policy for a fresh run directory.
+ * Do not edit or remove the original done marker.
+ * KEY is VERSION-FREEZE for a freeze or the batch ID for an allowlist.
+ * SOURCE is the unchanged freeze base or the unchanged allowlist source commit.
+ * DEVSVC_OWNER must match the version's freeze owner. DEADLINE is Unix time in seconds.
+ * The owner reviews the replacement table in fresh OUT and submits it through
+ * the normal integration gate. Apply only against OLD_SHA and commit the
+ * embedded audit line with the change. Published versions cannot be re-armed.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use sys.time
+#pragma cx use sys.posix
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.prerunresume
+
+#define TABLE_CAP (64 << 10)
+#define FREEZE_HEADER "# candidate_sid\tbase_commit\towner\tdeadline_epoch_s\tpaths"
+#define POLICY_HEADER "batch\tclass\tsource\texpires_ts\tauthorizer\tevidence\tevidence_sha256\treason"
+
+typedef struct { const char *s; long n; } Field;
+
+static int fail(const char *why) {
+    printf("RE-ARM\tREFUSE\t%s\n", why);
+    return 1;
+}
+
+static int lower_hex(const char *s, int n) {
+    return strlen(s) == (size_t)n && strspn(s, "0123456789abcdef") == (size_t)n;
+}
+
+static int token(const char *s) {
+    return s && *s && s[0] != '.' && strlen(s) <= 100 &&
+        strlen(s) == strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.");
+}
+
+static int version_id(const char *s) {
+    for (int part = 0; part < 3; part++) {
+        long n = strspn(s, "0123456789");
+        if (n <= 0 || n > 8) return 0;
+        s += n;
+        if (part == 2) return !*s;
+        if (*s++ != '.') return 0;
+    }
+    return 0;
+}
+
+static int equal(Field f, const char *s) {
+    return f.n == (long)strlen(s) && !memcmp(f.s, s, f.n);
+}
+
+static int decimal(Field f, long *n) {
+    *n = 0;
+    if (f.n <= 0 || f.n > 18) return 0;
+    for (long i = 0; i < f.n; i++) {
+        unsigned char c = f.s[i];
+        if (c < '0' || c > '9') return 0;
+        *n = *n * 10 + c - '0';
+    }
+    return *n > 0;
+}
+
+static int fields(const char *line, const char *end, Field *f, int count) {
+    for (int i = 0; i < count; i++) {
+        const char *tab = memchr(line, '\t', end - line);
+        if (!!tab != (i + 1 < count)) return 0;
+        f[i].s = line;
+        f[i].n = (tab ? tab : end) - line;
+        if (!f[i].n) return 0;
+        line = tab ? tab + 1 : end;
+    }
+    return 1;
+}
+
+static char *read_table(const char *path, int64_t *size) {
+    sy_stat_t st;
+    unsigned char *data = 0;
+    if (sy_lstat(path, &st) || st.kind != 'f' ||
+        sy_read_file(path, &data, size, TABLE_CAP) || !data ||
+        !*size || data[*size - 1] != '\n' || memchr(data, 0, *size)) {
+        mm_free(data);
+        return 0;
+    }
+    return (char *)data;
+}
+
+static int version_open(const char *root, const char *version) {
+    char path[4400];
+    int64_t size = 0;
+    if (cx_fmt(path, sizeof path, "%s/build/version-seq.tsv", root)) return 0;
+    char *data = read_table(path, &size);
+    if (!data) return 0;
+    const char *line = data, *end = data + size;
+    int matches = 0, allowed = 0;
+    while (line < end) {
+        const char *nl = memchr(line, '\n', end - line);
+        Field f[5];
+        if (fields(line, nl, f, 5) && equal(f[1], version)) {
+            matches++;
+            allowed = equal(f[3], "\xe8\xbf\x9b\xe8\xa1\x8c\xe4\xb8\xad") ||
+                equal(f[3], "\xe5\x8f\x91\xe5\xb8\x83\xe4\xb8\xad");
+        }
+        line = nl + 1;
+    }
+    mm_free(data);
+    return matches == 1 && allowed;
+}
+
+static int field_token(Field field, char *out, long cap) {
+    if (field.n <= 0 || mm_copy(out, cap - 1, field.s, field.n)) return 0;
+    out[field.n] = 0;
+    return token(out);
+}
+
+static int owns_freeze(const char *root, const char *version, const char *owner, long now) {
+    char path[4400], sid[48];
+    int64_t size = 0;
+    if (cx_fmt(path, sizeof path, "%s/build/freeze.tsv", root) ||
+        cx_fmt(sid, sizeof sid, "%s-FREEZE", version)) return 0;
+    char *data = read_table(path, &size);
+    if (!data) return 0;
+    int rows = 0, allowed = 0;
+    for (const char *line = data, *end = data + size; line < end;) {
+        const char *nl = memchr(line, '\n', end - line);
+        if (nl != line && *line != '#') {
+            Field row[5];
+            long expiry;
+            rows++;
+            allowed = fields(line, nl, row, 5) && equal(row[0], sid) &&
+                equal(row[2], owner) && decimal(row[3], &expiry) && expiry > now;
+        }
+        line = nl + 1;
+    }
+    mm_free(data);
+    return rows == 1 && allowed;
+}
+
+static int policy_evidence(const char *root, const char *version, Field *row) {
+    char name[128], path[4400], digest[65];
+    sy_stat_t st;
+    return field_token(row[5], name, sizeof name) &&
+        !cx_fmt(path, sizeof path, "%s/release/evidence/%s/%s", root, version, name) &&
+        !sy_lstat(path, &st) && st.kind == 'f' &&
+        !pm_sha(path, 16384, digest) && equal(row[6], digest);
+}
+
+static int marker_field(const char *text, const char *key, Field match) {
+    int count = 0;
+    for (const char *line = text; *line;) {
+        const char *nl = strchr(line, '\n');
+        Field pair[2];
+        if (fields(line, nl, pair, 2) && equal(pair[0], key)) {
+            if (pair[1].n != match.n || memcmp(pair[1].s, match.s, match.n)) return 0;
+            count++;
+        }
+        line = nl + 1;
+    }
+    return count == 1;
+}
+
+/* The shared validator proves the marker's revision, candidate, window,
+ * strict digest and expiry. Bind its originally approved row as well. */
+static int consumed(char **proof, const char *source, Field *row, char digest[65]) {
+    const char *run = proof[0], *window = proof[1], *candidate = proof[2];
+    char marker[4400], strict[4400], reread[65];
+    if (strlen(window) != 5 || *window != 'W' ||
+        strspn(window + 1, "0123456789") != 4 || !pm_hex(candidate, 64) ||
+        cx_fmt(marker, sizeof marker, "%s/done.%s", run, window) ||
+        cx_fmt(strict, sizeof strict, "%s/strict-%s.tsv", run, window)) return 0;
+    int64_t n = 0;
+    char *receipt = read_table(marker, &n);
+    if (!receipt) return 0;
+    int ok = n <= 4096 && !strncmp(receipt, "MANUAL_RESUME\t1\n", 16) &&
+        marker_field(receipt, "batch", row[0]) && marker_field(receipt, "class", row[1]) &&
+        marker_field(receipt, "expires_ts", row[3]) && marker_field(receipt, "authorizer", row[4]) &&
+        marker_field(receipt, "reason", row[7]) && !sy_sha256_hex(receipt, n, digest) &&
+        !pm_verify_marker(marker, strict, window, source, candidate) &&
+        !pm_sha(marker, 4096, reread) && !strcmp(digest, reread);
+    mm_free(receipt);
+    return ok;
+}
+
+static int write_review(const char *out, const char *data, const char *head,
+                        const char *tail, const char *end, const char *replacement,
+                        const char *audit, int append) {
+    int fd = sy_open_new(out, 0600);
+    if (fd < 0) return 1;
+    int bad = sy_write_all(fd, data, (append ? end : head) - data) ||
+        sy_write_all(fd, audit, strlen(audit)) ||
+        sy_write_all(fd, replacement, strlen(replacement)) ||
+        (!append && sy_write_all(fd, tail, end - tail));
+    if (sy_close(fd)) bad = 1;
+    if (bad) unlink(out);
+    return bad;
+}
+
+static int rearm(const char *out, const char *version, int freeze, const char *key,
+                 const char *source, const char *sha, long now, long deadline,
+                 const char *owner, const char *reason, const char *data, long size,
+                 const char *root, char **proof) {
+    const char *end = data + size, *line = data, *head = 0, *tail = 0;
+    const char *header = freeze ? FREEZE_HEADER : POLICY_HEADER;
+    const char *nl = memchr(line, '\n', end - line);
+    if (!equal((Field){line, nl - line}, header)) return fail("ledger-header");
+    line = nl + 1;
+    Field saved[8];
+    int retired = 0, competing = 0;
+    long was = 0;
+    char marker_digest[65] = "-";
+    while (line < end) {
+        nl = memchr(line, '\n', end - line);
+        if (nl == line || (*line == '#' && (!freeze || strncmp(line, "# ", 2)))) {
+            line = nl + 1;
+            continue;
+        }
+        int historical = (*line == '#');
+        const char *from = line + (historical ? 2 : 0);
+        Field row[8];
+        long expiry;
+        if (!fields(from, nl, row, freeze ? 5 : 8) || !decimal(row[3], &expiry)) {
+            if (!historical) return fail("ledger-row");
+            line = nl + 1;
+            continue;
+        }
+        int same = equal(row[0], key);
+        if (freeze && !historical && !same) competing++;
+        if (same && (!historical || equal(row[1], source))) {
+            if (head) return fail("ambiguous-authorization");
+            if (!equal(row[freeze ? 1 : 2], source)) return fail("source-mismatch");
+            if (freeze && !equal(row[2], owner)) return fail("owner-mismatch");
+            if (historical) {
+                const char *tag = strstr(row[4].s, " (withdrawn ");
+                if (!tag || tag >= nl || nl[-1] != ')') return fail("authorization-not-withdrawn");
+                row[4].n = tag - row[4].s;
+            } else if (proof ? !consumed(proof, source, row, marker_digest) : expiry > now) {
+                return fail(proof ? "consumed-marker-invalid" : "authorization-still-active");
+            }
+            if (deadline <= expiry) return fail("deadline-does-not-extend");
+            if (!freeze && !policy_evidence(root, version, row))
+                return fail("allowlist-evidence-digest-mismatch");
+            for (int i = 0; i < (freeze ? 5 : 8); i++) saved[i] = row[i];
+            was = expiry;
+            retired = historical;
+            head = line;
+            tail = nl + 1;
+        }
+        line = nl + 1;
+    }
+    if (!head) return fail("authorization-missing");
+    if (competing) return fail("competing-freeze");
+    char audit[800], replacement[1024];
+    if (cx_fmt(audit, sizeof audit,
+               "# RE-ARM\tversion=%s\tkey=%s\towner=%s\tsource=%s\told_sha256=%s\tat=%ld\told_expiry=%ld\tnew_expiry=%ld\tconsumed_marker=%s\tmarker_sha256=%s\treason=%s\n",
+               version, key, owner, source, sha, now, was, deadline, proof ? proof[1] : "-", marker_digest, reason)) return fail("audit-capacity");
+    int rc;
+    if (freeze) {
+        rc = cx_fmt(replacement, sizeof replacement, "%s\t%s\t%s\t%ld\t%.*s\n",
+                    key, source, owner, deadline, (int)saved[4].n, saved[4].s);
+    } else {
+        rc = cx_fmt(replacement, sizeof replacement, "%s\t%.*s\t%s\t%ld\t%s\t%.*s\t%.*s\t%.*s\n",
+                    key, (int)saved[1].n, saved[1].s, source, deadline, owner,
+                    (int)saved[5].n, saved[5].s, (int)saved[6].n, saved[6].s, (int)saved[7].n, saved[7].s);
+    }
+    if (rc || write_review(out, data, head, tail, end, replacement, audit, retired))
+        return fail("output-unavailable");
+    printf("RE-ARM\tPROPOSED\tversion=%s\tkey=%s\towner=%s\told_sha256=%s\n", version, key, owner, sha);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *owner = sy_env("DEVSVC_OWNER");
+    long now = sy_wall_s(), deadline;
+    int freeze = argc >= 11 && !strcmp(argv[5], "freeze");
+    if ((argc != 11 && (argc != 14 || freeze)) || strcmp(argv[1], "RE-ARM") || !version_id(argv[4]) ||
+        (!freeze && strcmp(argv[5], "allowlist")) || !token(argv[6]) || !token(owner) ||
+        !lower_hex(argv[7], 40) || !lower_hex(argv[8], 64) ||
+        !decimal((Field){argv[9], (long)strlen(argv[9])}, &deadline) || now <= 0 || deadline <= now ||
+        !argv[10][0] || strlen(argv[10]) > 180) return fail("arguments");
+    for (const char *p = argv[10]; *p; p++) {
+        if (*p < ' ' || (unsigned char)*p > 126) return fail("reason-not-printable");
+    }
+    char path[4400], key[48], digest[65];
+    if (freeze && (cx_fmt(key, sizeof key, "%s-FREEZE", argv[4]) || strcmp(key, argv[6])))
+        return fail("freeze-version-mismatch");
+    if (!version_open(argv[2], argv[4])) return fail("version-not-open");
+    if (!freeze && !owns_freeze(argv[2], argv[4], owner, now)) return fail("owner-mismatch");
+    int bad_path = freeze ? cx_fmt(path, sizeof path, "%s/build/freeze.tsv", argv[2]) :
+        cx_fmt(path, sizeof path, "%s/release/prerun-allowlist-%s.tsv", argv[2], argv[4]);
+    if (bad_path) return fail("ledger-path");
+    int64_t size = 0;
+    char *data = read_table(path, &size);
+    if (!data) return fail("ledger-unreadable");
+    int rc = sy_sha256_hex(data, size, digest) || strcmp(digest, argv[8]) ? fail("ledger-digest-mismatch") :
+        rearm(argv[3], argv[4], freeze, argv[6], argv[7], digest, now, deadline, owner, argv[10], data, size, argv[2], argc == 14 ? argv + 11 : 0);
+    mm_free(data);
+    return rc;
+}
