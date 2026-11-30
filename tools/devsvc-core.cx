@@ -3640,14 +3640,17 @@ static int freeze_check_integrator(const char *root, const char *owner, char *ho
     if (!integrator || !integrator[0]) return 1;
     return freeze_check(root, integrator, holder, cap);
 }
+static void freeze_report_holder(const char *holder) {
+    if (!strcmp(holder, "freeze-svc-unreachable"))
+        fprintf(stderr, "LOCK_HELD freeze owner=%s reason=autostart-failed recover=\"sh ./unisacc.com tools/devsvc.cx -- start\"\n", holder);
+    else
+        fprintf(stderr, "LOCK_HELD freeze owner=%s\n", holder);
+}
 static int freeze_refuse_if_held(const char *root, int argc, char **argv) {
     char ow[64], fh[64];
     const char *who = resolve_owner(argc, argv, ow, sizeof ow) ? ow : auto_owner();
     if (freeze_check_integrator(root, who, fh, sizeof fh)) {
-        if (!strcmp(fh, "freeze-svc-unreachable"))
-            fprintf(stderr, "LOCK_HELD freeze owner=%s reason=autostart-failed recover=\"sh ./unisacc.com tools/devsvc.cx -- start\"\n", fh);
-        else
-            fprintf(stderr, "LOCK_HELD freeze owner=%s\n", fh);
+        freeze_report_holder(fh);
         return 1;
     }
     return 0;
@@ -3728,8 +3731,9 @@ static int git_ci_prefix(const char *s, const char *pre) {
     return 1;
 }
 static int git_strip_n;   /* attribution lines dropped from the last -m (DEVSVC_GIT_PARSE_ONLY reports it) */
-static int git_commit_check(int argc, char **argv) {
+static int git_commit_check(int argc, char **argv, char *owner) {
     int i, has_m = 0, has_src = 0, has_whole_from = 0; const char *msg = 0;
+    char given_owner[64] = "";
     for (i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "-m")) { if (i + 1 >= argc) { fprintf(stderr, "devsvc: git commit: -m needs a message\n"); return 2; } msg = argv[++i]; has_m = 1;
@@ -3737,7 +3741,14 @@ static int git_commit_check(int argc, char **argv) {
             continue; }
         if (!strcmp(a, "--push") || !strcmp(a, "--dry-run") || !strcmp(a, "--bg") || !strcmp(a, "--derive") || !strcmp(a, "--derive-selected")) continue;   /* --derive/--derive-selected: commit-own recomputes the derived tables the commit feeds */
         if (!strcmp(a, "--cwd")) { if (i + 1 >= argc || !argv[i + 1][0]) { fprintf(stderr, "devsvc: git commit: --cwd needs a work tree directory\n"); return 2; } i++; continue; }
-        if (!strcmp(a, "--owner")) { if (i + 1 >= argc || !okname(argv[i + 1])) { fprintf(stderr, "devsvc: git commit: --owner needs a valid owner name\n"); return 2; } i++; continue; }
+        if (!strcmp(a, "--owner")) {
+            if (given_owner[0] || i + 1 >= argc || argv[i + 1][0] == '-' ||
+                !norm_owner(argv[++i], given_owner, sizeof given_owner)) {
+                fprintf(stderr, "GIT_COMMIT_REFUSE\treason=invalid-owner\n");
+                return 2;
+            }
+            continue;
+        }
         if (!strcmp(a, "--whole-from")) {
             if (has_whole_from || i + 1 >= argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
                 fprintf(stderr, "devsvc: git commit: --whole-from needs one manifest file (nothing committed)\n");
@@ -3760,6 +3771,7 @@ static int git_commit_check(int argc, char **argv) {
     if (!has_src) { fprintf(stderr, "devsvc: git commit: need a path source: --whole PATH... | --whole-from FILE | --staged PATH... | --keyed PATH KEYS | --registered ID... (nothing committed)\n"); return 2; }
     {   const char *s = msg; while (*s == ' ' || *s == '\t' || *s == '\r') s++;
         if (!*s || *s == '\n') { fprintf(stderr, "devsvc: git commit: empty message (nothing committed)\n"); return 2; } }
+    if (owner) mm_copy(owner, 64, given_owner, strlen(given_owner) + 1);
     return 0;
 }
 /* Read once in the submitting process. The job forks with the same bytes;
@@ -5472,14 +5484,21 @@ static void recover_landed_index(const char *wd, const char *base, const char *l
     }
 }
 static int git_push_owned_ex(const char *root, const char *cwd, int count, char **commits,
-                             int nranges, char ranges[][84], int from_receipt, int carry_merge) {
+                             int nranges, char ranges[][84], int from_receipt, int carry_merge,
+                             const char *owner) {
     const char *work=cwd?cwd:root,*cache;
     char worker[PW],sync[PW],prod[PW],timeout[20],stop[32],scope[65],*args[FL_MAX_ARGV];
     long ms;
     int n=0;
     int64_t start=sy_mono_ns();
     int scoped = carry_merge && merge_owner_key(scope);
-    if(count<1||count+2*nranges+from_receipt+16+2*scoped>=FL_MAX_ARGV||start<0)return 2;
+    if (count < 1 || start < 0) return 2;
+    int max_commits = FL_MAX_ARGV - 19 - 2 * nranges - from_receipt - 2 * scoped;
+    if (count > max_commits) {
+        fprintf(stderr, "GIT_PUSH_REFUSE\treason=too-many-commits\tcount=%d\tmax=%d\tnext=devsvc git push --range A..B\n",
+                count, max_commits);
+        return 2;
+    }
     for(int i=0;i<count;i++)if(!git_full_oid(commits[i]))return 2;
     int64_t deadline=start+55000000000LL;
     push_prep_deadline=deadline;
@@ -5505,6 +5524,7 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     if(cwd){args[n++]="--cwd";args[n++]=(char *)cwd;}
     args[n++]="--";args[n++]="sh";args[n++]=prod;args[n++]="tools/push-replay.cx";args[n++]="--";
     args[n++]=(char *)work;args[n++]=worker;args[n++]=sync;args[n++]=stop;
+    args[n++]="--push-owner";args[n++]=(char *)owner;
     if (scoped) { args[n++] = "--merge-owner"; args[n++] = scope; }
     if (from_receipt) args[n++] = "--from-receipt";
     for(int i=0;i<nranges;i++){args[n++]="--range";args[n++]=ranges[i];}
@@ -5512,9 +5532,6 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     args[n]=0;
     x_last_out[0]=0;
     return cmd_x(root,n,args);
-}
-static int git_push_owned(const char *root, const char *cwd, int count, char **commits, int carry_merge) {
-    return git_push_owned_ex(root, cwd, count, commits, 0, 0, 0, carry_merge);
 }
 static int shared_checkout_git_commit_gate(const char *root, int argc, char **argv) {
     char wcwd[PW];
@@ -5606,9 +5623,19 @@ static int cmd_git(const char *root, int argc, char **argv) {
         static char commit_bufs[FL_MAX_ARGV][64], ranges[8][84];
         char *commits[FL_MAX_ARGV], cwd_buf[PW], tmp_cwd[PW], cur[200], bfull[240];
         const char *cwd = 0, *work;
-        int count = 0, overflow = 0, nranges = 0, max_c = FL_MAX_ARGV - 20;
+        char owner[64], holder[64];
+        int explicit_owner = 0;
+        int count = 0, overflow = 0, nranges = 0, max_c = FL_MAX_ARGV - 22;
         for (int j = 1; j < argc; j++) {
-            if (!strcmp(argv[j], "--owner") && j + 1 < argc) { j++; continue; }
+            if (!strcmp(argv[j], "--owner")) {
+                if (explicit_owner || j + 1 >= argc || argv[j + 1][0] == '-' ||
+                    !norm_owner(argv[++j], owner, sizeof owner)) {
+                    fprintf(stderr, "GIT_PUSH_REFUSE\treason=invalid-owner\n");
+                    return 2;
+                }
+                explicit_owner = 1;
+                continue;
+            }
             if (!strcmp(argv[j], "--cwd")) {
                 if (cwd || j + 1 >= argc || !argv[j + 1][0]) { git_argerr = 1; return 2; }
                 const char *d = argv[++j];
@@ -5618,7 +5645,13 @@ static int cmd_git(const char *root, int argc, char **argv) {
             }
         }
         work = cwd ? cwd : root;
-        if (freeze_refuse_if_held(work, argc, argv)) { printf("GIT_PUSH_REFUSE\treason=lock-held\tlock=freeze\n"); return 1; }
+        if (!explicit_owner && !resolve_owner(0, 0, owner, sizeof owner) &&
+            !norm_owner(auto_owner(), owner, sizeof owner)) return 2;
+        if (freeze_check_integrator(work, owner, holder, sizeof holder)) {
+            freeze_report_holder(holder);
+            printf("GIT_PUSH_REFUSE\treason=lock-held\tlock=freeze\n");
+            return 1;
+        }
         {   char *bv[] = {"git", "-C", (char *)work, "symbolic-ref", "--short", "-q", "HEAD", 0};
             if (runcap(bv, cur, sizeof cur) != 0) { fprintf(stderr, "GIT_PUSH_REFUSE\treason=detached-head\tcwd=%s\n", work); return 2; }
             chomp(cur);
@@ -5705,9 +5738,9 @@ static int cmd_git(const char *root, int argc, char **argv) {
                 fprintf(stderr, "GIT_PUSH_REFUSE\treason=no-head\tcwd=%s\n", work); return 2;
             }
             commits[0] = commit_bufs[0];
-            return git_push_owned_ex(root, cwd, 1, commits, 0, 0, 1, 1);
+            return git_push_owned_ex(root, cwd, 1, commits, 0, 0, 1, 1, owner);
         }
-        return git_push_owned_ex(root, cwd, count, commits, nranges, ranges, 0, 1);
+        return git_push_owned_ex(root, cwd, count, commits, nranges, ranges, 0, 1, owner);
     }
     if (!strcmp(argv[0], "verify")) {
         const char *sha_arg = 0, *cwd = 0, *work;
@@ -5771,7 +5804,8 @@ static int cmd_git(const char *root, int argc, char **argv) {
         printf("NOT_FOUND\n");
         return 1;
     }
-    if (!strcmp(argv[0], "commit")) { int cr = git_commit_check(argc, argv); if (cr) { git_argerr = 1; return cr; } if (getenv("DEVSVC_GIT_PARSE_ONLY")) { cv_ready = 1; cv_committed = 0; F(cv_reason, sizeof cv_reason, "refused"); printf("GIT_ARGS_OK\tstripped=%d\n", git_strip_n); return 0; } }
+    char ci_own[64] = "";
+    if (!strcmp(argv[0], "commit")) { int cr = git_commit_check(argc, argv, ci_own); if (cr) { git_argerr = 1; return cr; } if (getenv("DEVSVC_GIT_PARSE_ONLY")) { cv_ready = 1; cv_committed = 0; F(cv_reason, sizeof cv_reason, "refused"); printf("GIT_ARGS_OK\tstripped=%d\n", git_strip_n); return 0; } }
     if (strcmp(argv[0], "commit")) { fprintf(stderr, "devsvc: REFUSE git %s: only commit and read-only log|diff|show|status|blame|ls-files are provided (stash, reset, clean, checkout, restore are not offered; use git unstage PATH to unstage)\n", argv[0]); return 125; }
     /* --cwd D:在版本工作树 D(.claude/worktrees/v0.0.NN 等)里提交。commit-own 以 D 为 cwd 跑:基线是 D 的 HEAD、
      * 私有索引从 D 的 HEAD 建、同步 D 自己的索引,门在 D 的树上求值(读 D 的 tests/precommit-gates.tsv),
@@ -5795,8 +5829,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
     }
     int freeze_hit = 0, pmode = 0;
     static char msg_tr[16384];
-    char ci_own[64];
-    int has_ci_own = resolve_owner(argc, argv, ci_own, sizeof ci_own);
+    int has_ci_own = ci_own[0] || resolve_owner(0, 0, ci_own, sizeof ci_own);
     const char *froot = cwd ? cwd : root;
     if (shared_checkout_git_commit_gate(root, argc, argv)) return 1;
     for (i = 1; i < argc; i++) {
@@ -5850,7 +5883,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
         char fh[64];
         const char *who = has_ci_own ? ci_own : auto_owner();
         if (freeze_check_integrator(froot, who, fh, sizeof fh)) {
-            fprintf(stderr, "LOCK_HELD freeze owner=%s\n", fh);
+            freeze_report_holder(fh);
             printf("GIT_COMMIT\trc=1\treason=lock-held\tlock=freeze\towner=%s\n", fh);
             return 1;
         }
@@ -5939,17 +5972,20 @@ static int cmd_git(const char *root, int argc, char **argv) {
         long push_start=sy_now_ms();int pushing=commit_stage_ok && push;
         if (pushing) {
             char *commits[]={owned};
+            const char *push_owner = has_ci_own ? ci_own : auto_owner();
+            char holder[64];
             if(in_bg && commit_landed_write(owned,landed_base)) {
                 fprintf(stderr,"GIT_PUSH_REFUSE\treason=local-commit-receipt-write\n");
                 rc=1;
             }
-            else if (freeze_refuse_if_held(cwd ? cwd : root,argc,argv)) {
+            else if (freeze_check_integrator(cwd ? cwd : root, push_owner, holder, sizeof holder)) {
+                freeze_report_holder(holder);
                 printf("GIT_PUSH_REFUSE\treason=lock-held\tlock=freeze\n");
                 rc=1;
             }
             else {
                 push_attempted = 1;
-                rc=git_push_owned(root,cwd,1,commits,1);
+                rc=git_push_owned_ex(root,cwd,1,commits,0,0,0,1,push_owner);
                 pushed=git_landed_receipt(x_last_out,1,published);
                 if(!pushed&&rc)pushed=git_landed_receipt(x_last_out,2,published);
                 if(!pushed&&!rc)rc=1;
@@ -6620,7 +6656,7 @@ static int main2(int argc, char **argv) {
         for (int i = 0; i < argc; i++) v[n++] = argv[i];
         v[n] = 0; return cmd_run(root, n, v);
     }
-    if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && git_commit_check(argc, argv)) { git_argerr = 1; return usage(); }   /* git_argerr:完成事件记 class=args */
+    if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && git_commit_check(argc, argv, 0)) { git_argerr = 1; return usage(); }   /* git_argerr:完成事件记 class=args */
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
         ci_whole_snapshot(argc, argv)) { git_argerr = 1; return 2; }
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
