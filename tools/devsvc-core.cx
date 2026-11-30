@@ -854,7 +854,19 @@ static int unit_lists_branch(const char *list, const char *branch) {
     }
     return 0;
 }
-static int units_find_row(const char *mroot, const char *unit_id, const char *branch, char want_owner[64], char want_branch[128]) {
+static int version_branch(const char *name) {
+    if (name[0] != 'v') return 0;
+    const char *p = name + 1;
+    for (int i = 0; i < 3; i++) {
+        if (*p < '0' || *p > '9') return 0;
+        do p++; while (*p >= '0' && *p <= '9');
+        if (i == 2) return *p == 0;
+        if (*p != '.') return 0;
+        p++;
+    }
+    return 0;
+}
+static int units_find_row(const char *mroot, const char *unit_id, const char *branch, char want_owner[64], char want_branch[128], char version[48]) {
     char upath[PW];
     unsigned char *ub = 0; int64_t un = 0;
     want_owner[0] = 0; want_branch[0] = 0;
@@ -873,6 +885,7 @@ static int units_find_row(const char *mroot, const char *unit_id, const char *br
                 char *c[8]; int nc = 0; char *q = line;
                 while (nc < 8) { c[nc++] = q; char *tb = strchr(q, '\t'); if (!tb) break; if (nc < 8) *tb++ = 0; q = tb; }
                 if (nc >= 8 && (unit_id ? !strcmp(c[0], unit_id) : unit_lists_branch(c[4], branch))) {
+                    if (version && cx_fmt(version, 48, "%s", c[1])) break;
                     (void)cx_fmt(want_owner, 64, "%s", c[3]);
                     (void)cx_fmt(want_branch, 128, "%s", c[4]);
                     rc = 0;
@@ -941,14 +954,21 @@ static void srv_branch_create(const char *req_ow_raw, const char *unit_id, const
             return;
         }
     }
-    int urc = units_find_row(mroot, unit_id, 0, want_ow, want_br);
+    char version[48], version_ref[64];
+    int urc = units_find_row(mroot, unit_id, 0, want_ow, want_br, version);
     if (urc == -2) { radd("ERR\tbranch-missing-units-table\t%s/plans/v01x-units.tsv\n", mroot); return; }
     if (urc != 0) { radd("ERR\tbranch-unknown-unit\tunit=%s\trequested_owner=%s\n", unit_id, req_ow); return; }
     if (strcmp(want_ow, req_ow) != 0) {
         radd("ERR\tbranch-owner-mismatch\tunit=%s\trequested_owner=%s\texpected_owner=%s\n", unit_id, req_ow, want_ow[0] ? want_ow : "-");
         return;
     }
-    const char *base = (base_ref && base_ref[0]) ? base_ref : "HEAD";
+    const char *base = (base_ref && base_ref[0] && strcmp(base_ref, "-")) ? base_ref : "HEAD";
+    if ((!base_ref || !base_ref[0] || !strcmp(base_ref, "-")) && version_branch(version)) {
+        if (cx_fmt(version_ref, sizeof version_ref, "refs/heads/%s", version)) {
+            radd("ERR\tbranch-bad-base\tbase=%s\n", version); return;
+        }
+        base = version_ref;
+    }
     if (!safe_id_str(base, 64) && strcmp(base, "HEAD") != 0) {
         for (const char *q = base; *q; q++) {
             char c = *q;
@@ -2810,7 +2830,7 @@ static int registered_window_leaf(const char *root, const char *leaf, const char
         runcap(args, ref, sizeof ref) != 0) return 0;
     chomp(ref);
     return !strcmp(ref, expected) &&
-           units_find_row(main_root, 0, ref + 11, want_owner, registered) == 0 &&
+           units_find_row(main_root, 0, ref + 11, want_owner, registered, 0) == 0 &&
            !strcmp(owner, want_owner);
 }
 static int shared_checkout_write_gate(const char *root, int use_flow_root, const char *tag, const char *op, const char *path, int argc, char **argv) {
@@ -3957,8 +3977,13 @@ static int mg_derive_at(const char *root, const char *rd, const char *mode, cons
         if (!ovf) F(tail, tcap, "start failed: %s", why);
         return -1;
     }
-    rc = r.rc; n = (long)r.outn; off = n > tcap - 1 ? n - (tcap - 1) : 0;
-    if (n - off > 0) { mm_copy(tail, (size_t)tcap, r.out + off, n - off); tail[n - off] = 0; }
+    rc = r.timed_out ? 124 : (r.residue && !r.rc) ? 125 : r.rc;
+    const char *detail = r.out;
+    n = (long)r.outn;
+    if (!n && rc) { detail = r.err; n = (long)r.errn; }
+    off = n > tcap - 1 ? n - (tcap - 1) : 0;
+    if (n - off > 0) { mm_copy(tail, (size_t)tcap, detail + off, n - off); tail[n - off] = 0; }
+    if (rc && !tail[0] && cx_fmt(tail, (size_t)tcap, "derive process rc=%d", rc)) tail[0] = 0;
     np_free(&r); clean(tail);
     return rc;
 }
@@ -4300,19 +4325,27 @@ static int mg_lane_plan(const char *rd, const char *old, const char *tree, MGLan
     return nr;
 }
 
+static int mg_lane_step_failed(const char *step, int rc) {
+    printf("MERGE_HINT\tlane-derive-step-failed\tstep=%s\trc=%d\n", step, rc);
+    return 1;
+}
+
 static int mg_lane_verify(const char *root, const char *wt, const char *gd, const char *lane,
                           const char *old, const char *theirs, const char *gate) {
     char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
     if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
         cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
-        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx)) return 1;
+        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx))
+        return mg_lane_step_failed("verify-paths", -1);
     char *v[] = {"env", genv, wenv, ienv, "sh", prod, "tools/precommit.cx", "--", "--verify-deferred", "--gate",
                  (char *)gate, "--merge-lane", (char *)lane, (char *)old, (char *)theirs, 0};
     np_result r = {0}; char why[160];
-    int bad = np_run(v, wt, 0, 55, &r, why, sizeof why) || r.rc || r.residue;
+    int launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+    int bad = launch || r.rc || r.timed_out || r.residue;
     if (r.outn) fwrite(r.out, 1, r.outn, stdout);
     if (r.errn) fwrite(r.err, 1, r.errn, stderr);
-    if (bad) printf("MERGE_HINT\tlane-deferred-check-failed\tgate=%s\n", gate);
+    if (bad) printf("MERGE_HINT\tlane-deferred-check-failed\tgate=%s\tlaunch=%d\trc=%d\ttimeout=%d\tresidue=%d\n",
+                    gate, launch, r.rc, r.timed_out, r.residue);
     np_free(&r);
     return bad;
 }
@@ -4338,39 +4371,65 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     }
     if (cx_fmt(wt, sizeof wt, "%s/derived", mg_tmp) || cx_fmt(prefix, sizeof prefix, "--prefix=%s/", wt) ||
         cx_fmt(product_link, sizeof product_link, "%s/%s", wt, cfg.product) ||
-        cx_fmt(product_path, sizeof product_path, "%s/%s", root, cfg.product) || sy_mkdir_all(wt, 0700)) return 1;
+        cx_fmt(product_path, sizeof product_path, "%s/%s", root, cfg.product))
+        return mg_lane_step_failed("snapshot-paths", -1);
+    int step_rc = sy_mkdir_all(wt, 0700);
+    if (step_rc) return mg_lane_step_failed("snapshot-mkdir", step_rc);
     char *g[] = {"git", "-C", (char *)rd, "rev-parse", "--absolute-git-dir", 0};
     char *read[] = {"read-tree", tree, 0};
     char *extract[] = {"checkout-index", "--force", "--all", prefix, 0};
-    if (runcap(g, gd, sizeof gd) || mg_git(rd, read, buf, sizeof buf) || mg_git(rd, extract, buf, sizeof buf) ||
-        sy_symlink(product_path, product_link)) return 1;
+    step_rc = runcap(g, gd, sizeof gd);
+    if (step_rc) return mg_lane_step_failed("resolve-git-dir", step_rc);
+    step_rc = mg_git(rd, read, buf, sizeof buf);
+    if (step_rc) return mg_lane_step_failed("read-merged-tree", step_rc);
+    step_rc = mg_git(rd, extract, buf, sizeof buf);
+    if (step_rc) return mg_lane_step_failed("checkout-merged-tree", step_rc);
+    step_rc = sy_symlink(product_path, product_link);
+    if (step_rc) return mg_lane_step_failed("link-product", step_rc);
     chomp(gd);
     if (names[0] && mg_derive_at(root, wt, "--write", names, gd, mg_idx, tail, sizeof tail)) {
         printf("MERGE_HINT\tlane-derive-write-failed\tonly=%s\t%s\n", names, tail); return 1;
     }
     char workopt[PW + 32];
-    if (cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt)) return 1;
+    if (cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt))
+        return mg_lane_step_failed("output-worktree-path", -1);
     for (int i = 0; i < nr; i++) if (rows[i].selected) {
         char *p = rows[i].outputs;
         while (*p) {
             char *end = strchr(p, ' ');
             if (end) *end = 0;
+            char *ignored[] = {workopt, "check-ignore", "-q", "--", p, 0};
             char *add[] = {workopt, "add", "-A", "--", p, 0};
-            if (mg_git(rd, add, buf, sizeof buf)) return 1;
+            step_rc = mg_git(rd, ignored, buf, sizeof buf);
+            if (step_rc == 0) {
+                printf("MERGE_DERIVED_LOCAL\ttable=%s\tpath=%s\n", rows[i].name, p);
+            } else if (step_rc != 1) {
+                printf("MERGE_HINT\tlane-derive-ignore-check-failed\ttable=%s\tpath=%s\trc=%d\n", rows[i].name, p, step_rc);
+                return 1;
+            } else {
+                step_rc = mg_git(rd, add, buf, sizeof buf);
+                if (step_rc) {
+                    printf("MERGE_HINT\tlane-derive-output-failed\ttable=%s\tpath=%s\trc=%d\n", rows[i].name, p, step_rc);
+                    return 1;
+                }
+            }
             if (!end) break;
             p = end + 1;
         }
     }
     char *write[] = {"write-tree", 0};
-    if (mg_git(rd, write, tree, tcap)) return 1;
+    step_rc = mg_git(rd, write, tree, tcap);
+    if (step_rc) return mg_lane_step_failed("write-checked-tree", step_rc);
     chomp(tree);
     if (names[0] && mg_derive_at(root, wt, "--check", names, gd, mg_idx, tail, sizeof tail)) {
         printf("MERGE_HINT\tlane-derive-check-failed\tonly=%s\t%s\n", names, tail); return 1;
     }
     if (mg_lane_verify(root, wt, gd, lane, old, theirs, "genall") ||
         mg_lane_verify(root, wt, gd, lane, old, theirs, "derive")) return 1;
+    step_rc = sy_remove_all(wt);
+    if (step_rc) return mg_lane_step_failed("snapshot-cleanup", step_rc);
     printf("MERGE_DERIVED\tonly=%s\tstatus=checked\ttree=%s\n", names, tree);
-    return sy_remove_all(wt) != 0;
+    return 0;
 }
 /* 落地窗口锁 git-land:只覆盖 update-ref 加 gs_sync,合并计算不持锁。租期 60 秒,等待至多 MG_LOCK_WAIT_MS(3 秒),
    他人持有则按名拒绝(MERGE_LOCK_HELD 行加重试提示),rc 1;无实例时照跑不取锁(同 f/x/flow)。 */
@@ -5246,6 +5305,23 @@ static int git_branch_name(const char *work, char *br, size_t cap) {
     chomp(br);
     return br[0] ? 0 : -1;
 }
+static int version_write_refused(const char *ref, const char *owner, const char *verb) {
+    if (strncmp(ref, "refs/heads/", 11) || !version_branch(ref + 11)) return 0;
+    char caller[64] = "", effective[64];
+    strip_pane_owner(getenv("DEVSVC_OWNER"), caller, sizeof caller);
+    strip_pane_owner(owner, effective, sizeof effective);
+    if (!strcmp(caller, "cc") && (!owner[0] || !strcmp(effective, "cc"))) return 0;
+    fprintf(stderr, "GIT_%s_REFUSE\treason=version-integrator-only\tbranch=%s\towner=%s\tnext=devsvc-branch-create-w/\n",
+            verb, ref + 11, caller[0] ? caller : "-");
+    return 1;
+}
+static int version_commit_refused(const char *work, const char *owner) {
+    char ref[240];
+    char *args[] = {"git", "-C", (char *)work, "symbolic-ref", "-q", "HEAD", 0};
+    if (runcap(args, ref, sizeof ref) != 0) return 0;
+    chomp(ref);
+    return version_write_refused(ref, owner, "COMMIT");
+}
 static int git_cat_commit(const char *work, const char *sha) {
     char tp[32];
     if (!git_full_oid(sha)) return 0;
@@ -5741,11 +5817,12 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     x_last_out[0]=0;
     return cmd_x(root,n,args);
 }
-static int shared_checkout_git_commit_gate(const char *root, int argc, char **argv) {
+static int shared_checkout_git_commit_gate(const char *root, int argc, char **argv, const char *owner) {
     char wcwd[PW];
     const char *froot = root;
     int i, pmode = 0;
     for (i = 1; i < argc; i++) {
+        if ((!strcmp(argv[i], "-m") || !strcmp(argv[i], "--owner")) && i + 1 < argc) { i++; continue; }
         if (!strcmp(argv[i], "--cwd") && i + 1 < argc) {
             const char *d = argv[++i];
             if (d[0] == '/') {
@@ -5756,6 +5833,7 @@ static int shared_checkout_git_commit_gate(const char *root, int argc, char **ar
             froot = wcwd;
         }
     }
+    if (version_commit_refused(froot, owner)) return 1;
     if (shared_checkout_write_gate(froot, 0, "GIT", "commit", ".git-commit-target", argc, argv)) return 1;
     for (i = 0; i < ci_whole_count; i++)
         if (shared_checkout_write_gate(froot, 0, "GIT", "commit", ci_whole_paths[i], argc, argv)) return 1;
@@ -5874,15 +5952,16 @@ static int cmd_git(const char *root, int argc, char **argv) {
         work = cwd ? cwd : root;
         if (!explicit_owner && !resolve_owner(0, 0, owner, sizeof owner) &&
             !norm_owner(auto_owner(), owner, sizeof owner)) return 2;
+        {   char *bv[] = {"git", "-C", (char *)work, "symbolic-ref", "-q", "HEAD", 0};
+            if (runcap(bv, bfull, sizeof bfull) != 0 || strncmp(bfull, "refs/heads/", 11)) { fprintf(stderr, "GIT_PUSH_REFUSE\treason=detached-head\tcwd=%s\n", work); return 2; }
+            chomp(bfull);
+            if (version_write_refused(bfull, owner, "PUSH")) return 1;
+            if (cx_fmt(cur, sizeof cur, "%s", bfull + 11)) return 2; }
         if (freeze_check_integrator(work, owner, holder, sizeof holder)) {
             freeze_report_holder(holder);
             printf("GIT_PUSH_REFUSE\treason=lock-held\tlock=freeze\n");
             return 1;
         }
-        {   char *bv[] = {"git", "-C", (char *)work, "symbolic-ref", "--short", "-q", "HEAD", 0};
-            if (runcap(bv, cur, sizeof cur) != 0) { fprintf(stderr, "GIT_PUSH_REFUSE\treason=detached-head\tcwd=%s\n", work); return 2; }
-            chomp(cur);
-            F(bfull, sizeof bfull, "refs/heads/%s", cur); }
         if (exact_args) {
             if (ovf || strcmp(bfull, exact_args[0])) {
                 fprintf(stderr, "GIT_PUSH_REFUSE\treason=exact-parent-arguments\n");
@@ -6065,7 +6144,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
     static char msg_tr[16384];
     int has_ci_own = ci_own[0] || resolve_owner(0, 0, ci_own, sizeof ci_own);
     const char *froot = cwd ? cwd : root;
-    if (shared_checkout_git_commit_gate(root, argc, argv)) return 1;
+    if (shared_checkout_git_commit_gate(root, argc, argv, ci_own)) return 1;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--push")) { push = 1; freeze_hit = 1; continue; }
         if (!strcmp(argv[i], "--cwd") || !strcmp(argv[i], "--owner")) { i++; continue; }
@@ -6865,6 +6944,9 @@ static int main2(int argc, char **argv) {
     if(!strcmp(cmd,"flow") || !strcmp(cmd,"x") || (!strcmp(cmd,"git") && argc && !strcmp(argv[0],"commit")))
         dt_command(!strcmp(cmd,"git")?"git.commit":cmd,root,argc,argv);
     if (!strcmp(cmd, "git") && argc >= 2 && argc <= 56 && !strcmp(argv[0], "commit") && flag(argc, argv, "--untrack")) {   /* commit --untrack PATH:tools/dvgitx.cx 私有索引停跟踪,工作副本不动 */
+        char owner[64] = "";
+        resolve_owner(argc, argv, owner, sizeof owner);
+        if (version_commit_refused(root, owner)) return 1;
         char *v[64]; int n = 0; v[n++] = "--quiet"; v[n++] = "tools/dvgitx.cx"; v[n++] = (char *)root; v[n++] = "untrack";
         for (int i = 1; i < argc; i++) v[n++] = argv[i];
         v[n] = 0; return cmd_run(root, n, v);
@@ -6891,11 +6973,12 @@ static int main2(int argc, char **argv) {
         for (int i = 0; i < argc; i++) v[n++] = argv[i];
         v[n] = 0; return cmd_run(root, n, v);
     }
-    if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && git_commit_check(argc, argv, 0)) { git_argerr = 1; return usage(); }   /* git_argerr:完成事件记 class=args */
+    char commit_owner[64] = "";
+    if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && git_commit_check(argc, argv, commit_owner)) { git_argerr = 1; return usage(); }   /* git_argerr:完成事件记 class=args */
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
         ci_whole_snapshot(argc, argv)) { git_argerr = 1; return 2; }
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
-        shared_checkout_git_commit_gate(root, argc, argv)) return 1;
+        shared_checkout_git_commit_gate(root, argc, argv, commit_owner)) return 1;
     if (!strcmp(cmd, "git") && argc >= 1 && !strcmp(argv[0], "commit") && !in_bg && !flag(argc, argv, "--bg") && !getenv("DEVSVC_GIT_PARSE_ONLY")) {
         bg_defer_job_line = 1;
         int r = bg_launch(root, cmd, argc + a + 1, argv - (a + 1), 0);
@@ -7036,6 +7119,7 @@ static int main2(int argc, char **argv) {
     if (!strcmp(cmd, "branch")) {
         if (argc >= 1 && (!strcmp(argv[0], "--help") || !strcmp(argv[0], "-h"))) {
             printf("usage: devsvc branch create --owner OWNER --unit UNIT_ID [--base REF]\n"
+                   "  default base: refs/heads/<unit ver> for a versioned unit; HEAD otherwise.\n"
                    "  note: DEVSVC_OWNER is caller-reported (cooperation guard, not a security boundary); missing or invalid owner is refused.\n");
             return 0;
         }
@@ -7043,7 +7127,7 @@ static int main2(int argc, char **argv) {
             fprintf(stderr, "devsvc: REFUSE branch-args: use devsvc branch create --owner OWNER --unit UNIT_ID [--base REF]\n");
             return 2;
         }
-        const char *req_ow = 0, *unit_id = 0, *base_ref = "HEAD";
+        const char *req_ow = 0, *unit_id = 0, *base_ref = "-";
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--owner") && i + 1 < argc) req_ow = argv[++i];
             else if (!strcmp(argv[i], "--unit") && i + 1 < argc) unit_id = argv[++i];

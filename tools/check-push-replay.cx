@@ -578,6 +578,101 @@ static void registered_lane(const char *svc) {
     np_free(&r);
     check_setup(repo, stop);
 }
+static void version_lanes(const char *svc) {
+    const char *version = "v0.1.16", *ref = "refs/heads/v0.1.16";
+    char version_dir[4400], version_ape[4500], plans[4400];
+    char old[41], main[41], observed[41], remote[41], first[41], tip[41];
+    if (cx_fmt(version_dir, sizeof version_dir, "%s/.claude/worktrees/%s", repo, version) ||
+        cx_fmt(version_ape, sizeof version_ape, "%s/unisacc.com", version_dir) ||
+        cx_fmt(plans, sizeof plans, "%s/plans", repo) || sy_mkdir_all(plans, 0755)) setup_error("version layout");
+    file("plans/v01x-units.tsv", "id\tver\tgoal\towner\tbranch\tstate\twaits_on\tlast_sha\n"
+         "A\tv0.1.16\tfixture A\talice\tw/alice-lanes\tDOING\t-\t-\n"
+         "B\tv0.1.16\tfixture B\tbob\tw/bob-lanes\tDOING\t-\t-\n", 0644);
+    file(".gitignore", "unisacc.com\n.claude/worktrees/\n", 0644);
+    file(".git/hooks/pre-commit", "#!/bin/sh\n./tools/generate --check\n", 0700);
+    commit("fixture unit roster");
+    char *add[] = {"git", "worktree", "add", "-qb", (char *)version, version_dir, 0};
+    check_setup(repo, add);
+    if (sy_symlink(product, version_ape)) setup_error("version product");
+    char *seed[] = {"git", "push", "-q", "origin", (char *)ref, 0};
+    check_setup(repo, seed);
+    git_oid(version_dir, "HEAD", old);
+    file("main-only", "main advanced\n", 0644);
+    commit("main advances beyond the version base");
+    git_oid(repo, "HEAD", main);
+    char *tag[] = {"git", "tag", (char *)version, main, 0};
+    char *untag[] = {"git", "tag", "-d", (char *)version, 0};
+    check_setup(repo, tag);
+    char *owners[] = {"alice", "bob"}, *ids[] = {"A", "B"};
+    char *branches[] = {"w/alice-lanes", "w/bob-lanes"};
+    char *paths[] = {"alice.txt", "bob.txt"};
+    char lanes[2][4400];
+    char *start[] = {(char *)svc, "start", "--ttl", "60", "--idle", "60", 0};
+    char *stop[] = {(char *)svc, "stop", 0};
+    check_setup(repo, start);
+    for (int i = 0; i < 2; i++) {
+        if (sy_setenv("DEVSVC_OWNER", owners[i], 1) ||
+            cx_fmt(lanes[i], sizeof lanes[i], "%s/.claude/worktrees/w-%s-lanes", repo, owners[i])) setup_error("lane identity");
+        char *create[] = {(char *)svc, "branch", "create", "--unit", ids[i], i ? "--base" : 0, "HEAD", 0};
+        check_setup(repo, create);
+        git_oid(lanes[i], "HEAD", observed);
+        expect(tx_eqz(observed, i ? main : old), i ? "explicit-base-overrides-version" : "branch-default-is-version-ref");
+        /* Continue the integration scenario even if the base assertion failed. */
+        if (!tx_eqz(observed, old)) {
+            char *back[] = {"git", "reset", "--hard", old, 0};
+            check_setup(lanes[i], back);
+        }
+    }
+    check_setup(repo, untag);
+    char probe[4500];
+    if (cx_fmt(probe, sizeof probe, "%s/direct.txt", version_dir) || sy_write_atomic(probe, "direct\n", 7, 0644) ||
+        sy_setenv("DEVSVC_OWNER", "alice", 1)) setup_error("direct write fixture");
+    np_result r = {0};
+    char *direct[] = {(char *)svc, "git", "commit", "--cwd", version_dir, "--owner", "cc", "-m", "direct", "--whole", "direct.txt", 0};
+    int rc = lane_call(lanes[0], direct, &r);
+    git_oid(version_dir, "HEAD", observed);
+    expect(rc == 1 && tx_eqz(observed, old) && has(&r, "GIT_COMMIT_REFUSE\treason=version-integrator-only") &&
+           has(&r, "next=devsvc-branch-create-w/"), "non-integrator-version-commit-refused");
+    np_free(&r);
+    if (!tx_eqz(observed, old)) {
+        char *back[] = {"git", "reset", "--hard", old, 0};
+        check_setup(version_dir, back);
+    } else if (sy_unlink(probe)) setup_error("direct probe cleanup");
+    char *foreign[] = {(char *)svc, "git", "commit", "--cwd", lanes[1], "-m", "foreign", "--whole", "left.txt", 0};
+    rc = lane_call(lanes[0], foreign, &r);
+    expect(rc == 1 && has(&r, "REFUSE shared-checkout"), "foreign-registered-lane-refused");
+    np_free(&r);
+    for (int i = 0; i < 2; i++) {
+        if (cx_fmt(probe, sizeof probe, "%s/%s", lanes[i], paths[i]) ||
+            sy_write_atomic(probe, "lane\n", 5, 0644) || sy_setenv("DEVSVC_OWNER", owners[i], 1)) setup_error("lane write");
+        char *make[] = {(char *)svc, "git", "commit", "-m", "lane change", "--whole", paths[i], 0};
+        if (lane_call(lanes[i], make, &r) != 0 || !has(&r, "GIT_COMMIT\trc=0")) setup_error("owner lane commit");
+        np_free(&r);
+    }
+    if (sy_setenv("DEVSVC_OWNER", "cc", 1)) setup_error("integrator actor");
+    for (int i = 0; i < 2; i++) {
+        char *merge[] = {(char *)svc, "git", "merge", branches[i], 0};
+        if (lane_call(version_dir, merge, &r) != 0) setup_error("integrator merge");
+        np_free(&r);
+        git_oid(version_dir, "HEAD", i ? tip : first);
+    }
+    char *publish[] = {(char *)svc, "git", "push", "--cwd", version_dir, "--owner", "cc", 0};
+    if (sy_setenv("DEVSVC_OWNER", "alice", 1)) setup_error("non-integrator actor");
+    rc = lane_call(lanes[0], publish, &r);
+    git_oid(origin, ref, remote);
+    expect(rc == 1 && tx_eqz(remote, old) && has(&r, "GIT_PUSH_REFUSE\treason=version-integrator-only") &&
+           has(&r, "next=devsvc-branch-create-w/"), "non-integrator-version-push-refused");
+    np_free(&r);
+    if (sy_setenv("DEVSVC_OWNER", "cc", 1)) setup_error("integrator actor");
+    rc = lane_call(version_dir, publish, &r);
+    git_oid(origin, ref, remote);
+    git_oid(version_dir, "HEAD^1", observed);
+    expect(rc == 0 && has(&r, "GIT_PUSH\trc=0") && !has(&r, "reason=unowned-pending") &&
+           tx_eqz(remote, tip) && tx_eqz(observed, first) && tree_has(origin, remote, paths[0]) &&
+           tree_has(origin, remote, paths[1]) && !tree_has(origin, remote, "main-only"), "two-lane-merges-one-integrator-push");
+    np_free(&r);
+    check_setup(repo, stop);
+}
 static void ff_range_push(const char *svc) {
     char base[41], tip176[41], received[41], fi_path[4400], range_arg[120];
     static char fi_buf[180 * 240], shas[176][41];
@@ -1023,7 +1118,7 @@ static void exact_parent(void) {
 int main(int argc,char **argv) {
     const char *svc=0,*which=0,*root=".";
     if(argc==2)which=argv[1];
-    else if(argc==3&&argv[2][0]=='/'&&tx_eqz(argv[1],"--registered-lane")){which=argv[1];svc=argv[2];}
+    else if(argc==3&&argv[2][0]=='/'&&(tx_eqz(argv[1],"--registered-lane")||tx_eqz(argv[1],"--version-lanes"))){which=argv[1];svc=argv[2];}
     else if(argc>=3&&argc<=4&&argv[2][0]=='/'){root=argv[1];svc=argv[2];if(argc==4)which=argv[3];}
     else if(argc!=1)return 2;
     int cas=which&&tx_eqz(which,"--cas");
@@ -1035,6 +1130,7 @@ int main(int argc,char **argv) {
     int paired=receipt_only||(which&&tx_eqz(which,"--commit-push"));
     int merge_receipt=which&&tx_eqz(which,"--merge-receipt");
     int registered=which&&tx_eqz(which,"--registered-lane");
+    int lanes=which&&tx_eqz(which,"--version-lanes");
     int legacy_receipt=which&&tx_eqz(which,"--legacy-merge-receipt");
     int ff_range=which&&tx_eqz(which,"--ff-range");
     int output_guard=which&&tx_eqz(which,"--output-guard");
@@ -1046,13 +1142,13 @@ int main(int argc,char **argv) {
     int interrupted=which&&tx_eqz(which,"--recover-published");
     int empty=which&&tx_eqz(which,"--empty");
     int gc=which&&tx_eqz(which,"--gc");
-    if((which&&!exact&&!cas&&!same&&!concurrent&&!conflict&&!paired&&!merged&&!merge_receipt&&!registered&&!legacy_receipt&&!ff_range&&!tail&&!races&&!orphan&&!deadline_case&&!interrupted&&!empty&&!gc&&!output_guard)||
+    if((which&&!exact&&!cas&&!same&&!concurrent&&!conflict&&!paired&&!merged&&!merge_receipt&&!registered&&!lanes&&!legacy_receipt&&!ff_range&&!tail&&!races&&!orphan&&!deadline_case&&!interrupted&&!empty&&!gc&&!output_guard)||
        ((exact||orphan||deadline_case||interrupted)&&svc)||
        sy_realpath(root,source,sizeof source)<0)return 2;
     if(cx_fmt(product,sizeof product,"%s/unisacc.com",source))return 2;
     prepare();
     if(exact){exact_parent();return finish();}
-    if(paired||concurrent||merge_receipt||registered||legacy_receipt||ff_range) {
+    if(paired||concurrent||merge_receipt||registered||lanes||legacy_receipt||ff_range) {
         isolate_cli();
         if(!svc)svc=native_cli();
         /* Background commit jobs must restart the same executable under test. */
@@ -1061,6 +1157,7 @@ int main(int argc,char **argv) {
     if(paired){commit_and_push(svc,receipt_only);return finish();}
     if(merge_receipt){merge_receipts(svc);return finish();}
     if(registered){registered_lane(svc);return finish();}
+    if(lanes){version_lanes(svc);return finish();}
     if(legacy_receipt){legacy_merge_hint(svc);return finish();}
     if(ff_range){ff_range_push(svc);return finish();}
     if(!svc)native_images(cas||same||output_guard);
