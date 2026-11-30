@@ -336,3 +336,15 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 | 已过复核待落(v0.1.15 冻结后依序):U16-environ、切片 A v2、切片 B v2、Landlock v2、safe-v4、U5a v4、P2b-a1 v2 | v0.1.16 | 落地顺序见 v016-landing-order |
 | 修改中:R1 v4、B1 与 B2 合并栈、P2b-a2、U5b 重叠、A v3、R2、R3 | v0.1.16 | 两轮封顶后按安全子集拆分交付 |
 | U6(net.httpd 迁移,仅 httpd,四个传输叶与 chunked 由绑定的只读 r 提供)、U8(textx 映射切换) | v0.1.16 | 计划 v3 范围;U6 改 cxroot.tsv 必须重算基础 SID,原生内核上下文预期不漂移 |
+
+### 2026-12-01 v0.1.15 公开后新增 v0.1.16 交付物(cc 裁定)
+
+| 交付物 | 归属 | 状态与依赖 |
+|---|---|---|
+| devsvc push-owner-v2(42be692d)与 exact-parent-v3(df888af3)加夹具预算一行(74f44ced) | v0.1.16 | 两轮静态 PASS;落库前须真实编译、夹具运行与变异;按 V16-queue-index.md(a28a7a45)顺序与波次 |
+| 端点固定与续期设计 v2(3bfc4711) | v0.1.16 | 设计已评审并修订;依赖 rearm-consume 通道与 freeze 表和锁 TTL 对齐的实现 |
+| 门卫波次 W1 到 W5 手册(V16-gatekeeper-waves-runbook)与依赖图(5063b36a) | v0.1.16 | W5 等已发布 U6 OID 与可达 U8 textx 输入 |
+| release-post 第 3 步前置备份清单写入模式 | v0.1.16 | 本版因缺清单在第 3 步被拒;须把 backup-evidence 写入模式列为 release-post 前置或在 execute 第 3 步创建 |
+| 预跑 parallel-8 外层 58 秒窗口装箱、runnerprep 上限、预跑 STOP 告警 | v0.1.16 | W0160/W0162/W0169/W0219/W0227 超时 rc=124,根因未定位 |
+| allowlist 到期取 max(冻结截止, 现在加 3 小时);chain-ready 的上一公开版登记检查;冻结感知 preflight;所有者 RE-ARM 动词;退役三条 win-arm64 allowlist 行;hosttcc 退役 W3a | v0.1.16 | 见 v0.1.15 账本 |
+| PRODUCT_MAP_QUERY independent-bytes-mismatch(根换 0.1.15 后 derive 唯一拒绝) | v0.1.16 优先 1 | cdx 隔离诊断中,会卡下一版 chain-ready |
