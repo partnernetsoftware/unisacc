@@ -185,6 +185,15 @@ static const char gt_builtin[] =
     "affected-canary\tACMRD\ttests/batches.tsv tests/batch-product-inputs.tsv tests/coverage.tsv cxroot.tsv tools/affected.cx tools/cxlib ext cx\n"
     "cx\tACMR\t*.cx\n";
 static const char *gt_tab = 0; static long gt_n = 0; static int gt_src = 0, gt_na = 0; static char gt_nal[160];
+static char pc_lane_sync_oid[41];
+
+static void pc_diff_path(char **args, int n, const char *path) {
+    if (pc_lane_sync_oid[0]) args[n++] = pc_lane_sync_oid;
+    args[n++] = "--";
+    args[n++] = (char *)path;
+    args[n] = 0;
+}
+
 static int gt_load(void) {
     char p[1200]; const char *wt = sy_env("GIT_WORK_TREE"); int ex; size_t n = 0;
     if (gt_tab) return 0;
@@ -213,7 +222,9 @@ static char *gate_diff(const char *gate, long *n) {
             !tx_field(gt_tab + at, l, '\t', 2, &so, &sl) && sl > 0 && sl < (long)sizeof specs) {
             if (cx_fmt(filt, sizeof filt, "--diff-filter=%.*s", (int)fl, gt_tab + at + o)) return 0;
             mm_copy(specs, sizeof specs, gt_tab + at + so, (size_t)sl); specs[sl] = 0;
-            av[k++] = "git"; av[k++] = "diff"; av[k++] = "--cached"; av[k++] = "--name-only"; av[k++] = filt; av[k++] = "-z"; av[k++] = "--";
+            av[k++] = "git"; av[k++] = "diff"; av[k++] = "--cached"; av[k++] = "--name-only"; av[k++] = filt; av[k++] = "-z";
+            if (pc_lane_sync_oid[0]) av[k++] = pc_lane_sync_oid;
+            av[k++] = "--";
             for (i = 0; i < sl && k < 46; ) {
                 while (i < sl && specs[i] == ' ') specs[i++] = 0;
                 if (i < sl) { av[k++] = specs + i; while (i < sl && specs[i] != ' ') i++; }
@@ -386,7 +397,8 @@ static int manifest_check_for_tool(const char *data, long size, const char *path
 }
 
 static int staged_manifest_registration(const char *p, const char *compile_kind, int match_coverage) {
-    char *mv[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z", "--", "tests/manifests", 0};
+    char *mv[10] = {"git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z"};
+    pc_diff_path(mv, 6, "tests/manifests");
     long mn = 0, at = 0, pl = tx_len(p, 4600);
     char *mnames = slurp(mv, &mn);
     if (!mnames) return 0;
@@ -440,7 +452,8 @@ static int registered_in_staged_manifests(const char *p, const char *compile_kin
 
 /* Only additions with matching staged source kinds can defer inventory checks. */
 static int lane_tool_facts(void) {
-    char *v[] = {"git", "diff", "--cached", "--no-renames", "--name-status", "--diff-filter=ADT", "-z", "--", "tools", 0};
+    char *v[11] = {"git", "diff", "--cached", "--no-renames", "--name-status", "--diff-filter=ADT", "-z"};
+    pc_diff_path(v, 7, "tools");
     long n = 0;
     char *rows = slurp_run(v, &n);
     if (!rows || (n && rows[n - 1])) { mm_free(rows); return -1; }
@@ -544,7 +557,8 @@ done:
 /* Gate actual support for newly indexed tools. A manifest can bind several
  * tools to one implemented check by naming exact coverage paths. */
 static int new_tools(int defer_compile) {
-    char *av[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=A", "-z", "--", "tools", 0};
+    char *av[10] = {"git", "diff", "--cached", "--name-only", "--diff-filter=A", "-z"};
+    pc_diff_path(av, 6, "tools");
     char *bv[] = {"git", "show", ":tests/batches.tsv", 0};
     long n, bn, at = 0; int blocked = 0;
     char *names = slurp(av, &n), *batches = slurp(bv, &bn);
@@ -2966,7 +2980,43 @@ static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) 
     return found;
 }
 
+static void pc_detect_lane_sync(void) {
+    char lane[160], ref[96];
+    if (!pc_is_merge_commit_in_progress() || !dg_is_window_branch(lane, sizeof lane) ||
+        !dg_lane_owns_check(lane) || dg_registered_version_ref(lane, ref, sizeof ref) != 1) return;
+    char *pathv[] = {"git", "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD", 0};
+    long pn = 0;
+    char *path = slurp_run(pathv, &pn);
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    if (path && !slurp_last_rc && pn > 1 && path[pn - 1] == '\n') {
+        path[pn - 1] = 0;
+        if (!sy_read_file(path, &bytes, &n, 42) && n == 41 && bytes[40] == '\n') {
+            bytes[40] = 0;
+            if (strspn((char *)bytes, "0123456789abcdef") == 40) {
+                char *v[] = {"git", "merge-base", "--is-ancestor", (char *)bytes, ref, 0};
+                long an = 0;
+                char *out = slurp_run(v, &an);
+                if (!slurp_last_rc && !tx_copy(pc_lane_sync_oid, sizeof pc_lane_sync_oid, (char *)bytes, 40))
+                    sy_eprintf("PRECOMMIT_SYNC_PARENT\tbranch=%s\tref=%s\tincoming=%s\n", lane, ref, pc_lane_sync_oid);
+                if (out) mm_free(out);
+            }
+        }
+    }
+    if (bytes) mm_free(bytes);
+    if (path) mm_free(path);
+}
+
 static char *dg_read_anchor_derive(const char *branch, long *out_n) {
+    if (pc_lane_sync_oid[0]) {
+        char spec[128];
+        if (cx_fmt(spec, sizeof spec, "%s:exec/facts/derive.tsv", pc_lane_sync_oid)) return 0;
+        char *v[] = {"git", "show", spec, 0};
+        char *data = slurp_run(v, out_n);
+        if (data && *out_n > 0 && tx_find(data, *out_n, "\tintegrator\n", 12) >= 0) return data;
+        if (data) mm_free(data);
+        return 0;
+    }
     char version_ref[96];
     int registered = dg_registered_version_ref(branch, version_ref, sizeof version_ref);
     if (registered < 0) { *out_n = 0; return 0; }
@@ -3077,15 +3127,16 @@ static int derive_gate(int lane_manifest) {
     if (cx_fmt(dp, sizeof dp, "%s%sexec/facts/derive.tsv", wt ? wt : "", wt ? "/" : "") ||
         cx_fmt(tp, sizeof tp, "%s%stools/derive.cx", wt ? wt : "", wt ? "/" : "")) return 1;
     {
-        char *av1[] = {"git", "diff", "--cached", "--name-only", "-z", 0};
-        char *av2[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=AD", "-z", 0};
+        char *base = pc_lane_sync_oid[0] ? pc_lane_sync_oid : 0;
+        char *av1[] = {"git", "diff", "--cached", "--name-only", "-z", base, 0};
+        char *av2[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=AD", "-z", base, 0};
         allz = slurp(av1, &alln);
         if (!allz) {
             sy_eprintf("precommit: BLOCKED git diff --cached (derive) failed\n");
             return 1;
         }
         adz = slurp(av2, &adn);
-        if (pc_is_merge_commit_in_progress()) {
+        if (!base && pc_is_merge_commit_in_progress()) {
             char *mv1[] = {"git", "diff", "--cached", "--name-only", "-z", "MERGE_HEAD", 0};
             char *mv2[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=AD", "-z", "MERGE_HEAD", 0};
             char *mv3[] = {"git", "diff", "--name-only", "-z", "HEAD", "MERGE_HEAD", 0};
@@ -4881,9 +4932,10 @@ int main(int argc, char **argv) {
     if (pc_capture_work_top() != 0) { pc_mark_block("isolate", "getcwd-failed"); pc_emit_gate_fail(); return 1; }
     pc_freeze_scope();
     if (argc == 1 && isolate_staged_tree() != 0) { pc_mark_block("isolate", "staged-tree-setup"); pc_emit_gate_fail(); return 1; }
+    pc_detect_lane_sync();
     {
         long csn = 0, ca = 0;
-        char *av_all[] = {"git", "diff", "--cached", "--no-renames", "--name-only", "-z", 0};
+        char *av_all[] = {"git", "diff", "--cached", "--no-renames", "--name-only", "-z", pc_lane_sync_oid[0] ? pc_lane_sync_oid : 0, 0};
         char *cnames = slurp_run(av_all, &csn);
         if (cnames && csn > 0) {
             char *rpaths = mm_alloc((size_t)csn + 2);
