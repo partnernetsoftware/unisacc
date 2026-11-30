@@ -10,6 +10,12 @@
  * The owner reviews the replacement table in fresh OUT and submits it through
  * the normal integration gate. Apply only against OLD_SHA and commit the
  * embedded audit line with the change. Published versions cannot be re-armed.
+ *
+ * Before prerun, validate the selected policy using the full frozen revision:
+ *   release-rearm --check-policy VERSION FROZEN_REV POLICY [MIN_EPOCH]
+ * Use a fresh version-specific policy; MIN_EPOCH can only tighten expiry.
+ * The historical win-arm64 fingerprint exceptions remain published evidence.
+ * Making those ten cases pass requires a separate win-arm64 image fix.
  */
 #pragma cx use sys.env
 #pragma cx use sys.fs
@@ -273,7 +279,61 @@ static int rearm(const char *out, const char *version, int freeze, const char *k
     return 0;
 }
 
+/* A supplied policy is scoped by its versioned basename and every row's
+ * frozen source revision. An optional wall-clock floor can only tighten expiry. */
+static int check_policy(const char *version, const char *source, const char *path,
+                        long now) {
+    char expected[80];
+    if (!version_id(version) || !lower_hex(source, 40) ||
+        cx_fmt(expected, sizeof expected, "prerun-allowlist-%s.tsv", version))
+        return fail("policy-arguments");
+    const char *basename = strrchr(path, '/');
+    int right_version = !strcmp(basename ? basename + 1 : path, expected);
+    int64_t size = 0;
+    char *input = read_table(path, &size);
+    if (!input) return fail("policy-unreadable");
+    const char *end = input + size;
+    const char *nl = memchr(input, '\n', size);
+    if (!equal((Field){input, nl - input}, POLICY_HEADER)) {
+        mm_free(input);
+        return fail("policy-header");
+    }
+    int failures = 0, rows = 0, line_no = 1;
+    for (const char *line = nl + 1; line < end; line = nl + 1) {
+        nl = memchr(line, '\n', end - line);
+        line_no++;
+        if (line == nl || *line == '#') continue;
+        Field row[8];
+        char batch[101], kind[64];
+        long expiry;
+        if (!fields(line, nl, row, 8) || !field_token(row[0], batch, sizeof batch) ||
+            !field_token(row[1], kind, sizeof kind) || !pm_class(kind) || !decimal(row[3], &expiry)) {
+            printf("PRERUN_POLICY\tREFUSE\tline=%d\treason=malformed-row\n", line_no);
+            failures++;
+            continue;
+        }
+        rows++;
+        int right_source = equal(row[2], source);
+        int unexpired = expiry > now;
+        if (right_version && right_source && unexpired) continue;
+        printf("PRERUN_POLICY\tREFUSE\tbatch=%s\tversion=%s\tsource=%s\texpiry=%s\n", batch,
+               right_version ? "match" : "mismatch", right_source ? "match" : "mismatch",
+               unexpired ? "current" : "expired");
+        failures++;
+    }
+    mm_free(input);
+    if (!right_version && !rows && !failures) return fail("policy-version-mismatch");
+    printf("PRERUN_POLICY\t%s\trows=%d\tfailed=%d\n", failures ? "REFUSE" : "PASS", rows, failures);
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    if ((argc == 5 || argc == 6) && !strcmp(argv[1], "--check-policy")) {
+        long now = sy_wall_s(), floor = 0;
+        if (now <= 0 || (argc == 6 && !decimal((Field){argv[5], (long)strlen(argv[5])}, &floor)))
+            return fail("policy-clock");
+        return check_policy(argv[2], argv[3], argv[4], floor > now ? floor : now);
+    }
     const char *owner = sy_env("DEVSVC_OWNER");
     long now = sy_wall_s(), deadline;
     int freeze = argc >= 11 && !strcmp(argv[5], "freeze");
