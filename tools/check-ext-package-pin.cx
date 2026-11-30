@@ -1,0 +1,450 @@
+/* tools/check-ext-package-pin.cx -- red-first tests for tools/ext-package-pin.cx.
+ *
+ *   sh ./unisacc.com tools/check-ext-package-pin.cx -- [ROOT]
+ *
+ * Exercises:
+ *   (1)  ext-pin-clean: offline snapshot verified against committed REV;
+ *   (2)  ext-pin-coherent-snap-tamper-under-old-rev: all 3 files modified coherently in SNAP under old REV -> refused;
+ *   (3)  ext-pin-changed-vendored-byte-refused: 1-byte tamper in ext/sqlite/db.cx -> mirror-digest-mismatch;
+ *   (4)  ext-pin-missing-file-refused: missing ext/sqlite/db.cx -> mirror-file-missing;
+ *   (5)  ext-pin-extra-mirror-file-refused: unlisted file in ext/sqlite/ -> unexpected-mirror-file;
+ *   (6)  ext-pin-exec-mode-refused: chmod 0755 ext/sqlite/db.cx in SNAP -> invalid-mirror-mode;
+ *   (7)  ext-pin-spaces-in-root-path: snapshot directory containing spaces passes;
+ *   (8)  ext-pin-committed-100755-mirror-refused: committed 100755 mirror in REV with 0644 SNAP -> invalid-mirror-mode;
+ *   (9)  ext-pin-manifest-mode-100755-refused: manifest declares 100755 -> invalid-mirror-mode;
+ *   (10) ext-pin-long-scope-refused: scope > 32 bytes -> invalid-pin-row;
+ *   (11) ext-pin-nested-manifest-row-refused: nested sub/db.cx in manifest -> invalid-pin-row;
+ *   (12) ext-pin-missing-git-object-refused: REV missing build/ext-package-pins.tsv -> git-object-missing;
+ *   (13) ext-pin-committed-blob-mismatch-refused: REV has 100644 mirror with wrong bytes, SNAP has right bytes -> mirror-digest-mismatch;
+ *   (14) ext-pin-root-parent-symlink-refused: symlink ancestor in SNAP root path -> invalid-mirror-mode;
+ *   (15) ext-pin-unreadable-mirror-refused: injected EACCES at mirror read boundary -> mirror-unreadable;
+ *   (16) ext-pin-committed-nul-suffix-refused: committed blob has unchanged prefix + NUL + extra bytes -> mirror-digest-mismatch;
+ *   (17) ext-pin-argx-drift-under-same-rev (when argx pin present): two-pin clean + 1-byte argx drift -> mirror-digest-mismatch. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.sha
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static int run_tool(const char *tool, const char *repo, const char *rev, const char *snap, char *out, int ocap) {
+    char *av[13];
+    int cut = 0;
+    av[0] = "timeout"; av[1] = "30"; av[2] = "cx"; av[3] = (char *)tool; av[4] = "--";
+    av[5] = "verify"; av[6] = "--repo"; av[7] = (char *)repo; av[8] = "--rev"; av[9] = (char *)rev;
+    av[10] = "--root"; av[11] = (char *)snap; av[12] = 0;
+    out[0] = 0;
+    return sy_run(av, out, ocap, &cut);
+}
+
+static int run_git(const char *repo, const char *a1, const char *a2, const char *a3, char *out, int ocap) {
+    char *av[10];
+    int k = 0, cut = 0;
+    av[k++] = "timeout"; av[k++] = "20"; av[k++] = "git"; av[k++] = "-C"; av[k++] = (char *)repo;
+    av[k++] = (char *)a1;
+    if (a2) av[k++] = (char *)a2;
+    if (a3) av[k++] = (char *)a3;
+    av[k] = 0;
+    out[0] = 0;
+    return sy_run(av, out, ocap, &cut);
+}
+
+static int copy_file(const char *src, const char *dst, int mode) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(src, &b, &n, 4194304) < 0 || !b) { if (b) mm_free(b); return -1; }
+    int rc = sy_write_file(dst, b, n, mode);
+    mm_free(b);
+    return rc;
+}
+
+static int commit_repo(const char *repo, char *rev_out, int rcap) {
+    char out[1024];
+    char *cv[13];
+    int cut = 0;
+    if (run_git(repo, "add", "-A", 0, out, sizeof out) != 0) return -1;
+    cv[0] = "timeout"; cv[1] = "20"; cv[2] = "git"; cv[3] = "-C"; cv[4] = (char *)repo;
+    cv[5] = "-c"; cv[6] = "user.name=test"; cv[7] = "-c"; cv[8] = "user.email=test@example.com";
+    cv[9] = "commit"; cv[10] = "-qm"; cv[11] = "snap"; cv[12] = 0;
+    if (sy_run(cv, out, sizeof out, &cut) != 0) return -1;
+    if (run_git(repo, "rev-parse", "HEAD", 0, out, sizeof out) != 0) return -1;
+    long n = tx_len(out, sizeof out);
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) n--;
+    if (n != 40 || n >= rcap) return -1;
+    for (long i = 0; i < 40; i++) rev_out[i] = out[i];
+    rev_out[40] = 0;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *root = (argc >= 2 && argv[1][0]) ? argv[1] : ".";
+    char tool[4400], base[4400], repo[4400], snap[4400], snap_sp[4400], rev[64], rev_empty[64], out[4096];
+    char d1[4400], d2[4400], sp[4400], sm[4400], sd[4400], dp[4400], dm[4400], dd[4400];
+    char rp[4400], rm[4400], rd[4400];
+    char sam[4400], sas[4400], ram[4400], ras[4400], dam[4400], das[4400], da[4400];
+    int assertions = 0, failed = 0, rc, has_argx = 0;
+
+    if (cx_fmt(tool, sizeof tool, "%s/tools/ext-package-pin.cx", root) ||
+        cx_fmt(base, sizeof base, "%s/ext-pin-v61-%d", sy_tmpdir(), sy_pid()) ||
+        cx_fmt(repo, sizeof repo, "%s/repo", base) ||
+        cx_fmt(snap, sizeof snap, "%s/snap", base) ||
+        cx_fmt(snap_sp, sizeof snap_sp, "%s/snap with spaces", base) ||
+        cx_fmt(sp, sizeof sp, "%s/build/ext-package-pins.tsv", root) ||
+        cx_fmt(sm, sizeof sm, "%s/build/ext-package-files/sqlite.tsv", root) ||
+        cx_fmt(sd, sizeof sd, "%s/ext/sqlite/db.cx", root) ||
+        cx_fmt(sam, sizeof sam, "%s/build/ext-package-files/argx.tsv", root) ||
+        cx_fmt(sas, sizeof sas, "%s/ext/argx/args.cx", root)) return 2;
+
+    {
+        unsigned char *pin_b = 0;
+        int64_t pin_n = 0;
+        if (sy_read_file(sp, &pin_b, &pin_n, 1048576) < 0 || !pin_b || pin_n <= 0) {
+            if (pin_b) mm_free(pin_b);
+            return 2;
+        }
+        if (tx_contains((const char *)pin_b, (long)pin_n, "\nargx\t", 6)) has_argx = 1;
+        mm_free(pin_b);
+    }
+
+    if (cx_fmt(d1, sizeof d1, "%s/build/ext-package-files", repo) ||
+        cx_fmt(d2, sizeof d2, "%s/ext/sqlite", repo) ||
+        cx_fmt(rp, sizeof rp, "%s/build/ext-package-pins.tsv", repo) ||
+        cx_fmt(rm, sizeof rm, "%s/build/ext-package-files/sqlite.tsv", repo) ||
+        cx_fmt(rd, sizeof rd, "%s/ext/sqlite/db.cx", repo) ||
+        cx_fmt(da, sizeof da, "%s/ext/argx", repo) ||
+        cx_fmt(ram, sizeof ram, "%s/build/ext-package-files/argx.tsv", repo) ||
+        cx_fmt(ras, sizeof ras, "%s/ext/argx/args.cx", repo)) return 2;
+    sy_mkdir_all(d1, 0700); sy_mkdir_all(d2, 0700);
+    if (has_argx) sy_mkdir_all(da, 0700);
+    if (run_git(repo, "init", "-q", 0, out, sizeof out) != 0) return 2;
+
+    /* Initial commit without pin table (for missing-git-object test) */
+    {
+        char readme[4400];
+        if (cx_fmt(readme, sizeof readme, "%s/README", repo)) return 2;
+        sy_write_file(readme, "empty\n", 6, 0644);
+        if (commit_repo(repo, rev_empty, sizeof rev_empty) != 0) return 2;
+    }
+
+    if (copy_file(sp, rp, 0644) < 0 || copy_file(sm, rm, 0644) < 0 || copy_file(sd, rd, 0644) < 0) return 2;
+    if (has_argx && (copy_file(sam, ram, 0644) < 0 || copy_file(sas, ras, 0644) < 0)) return 2;
+    if (commit_repo(repo, rev, sizeof rev) != 0) return 2;
+
+    /* Prepare clean snapshot */
+    if (cx_fmt(d1, sizeof d1, "%s/build/ext-package-files", snap) ||
+        cx_fmt(d2, sizeof d2, "%s/ext/sqlite", snap) ||
+        cx_fmt(dp, sizeof dp, "%s/build/ext-package-pins.tsv", snap) ||
+        cx_fmt(dm, sizeof dm, "%s/build/ext-package-files/sqlite.tsv", snap) ||
+        cx_fmt(dd, sizeof dd, "%s/ext/sqlite/db.cx", snap) ||
+        cx_fmt(da, sizeof da, "%s/ext/argx", snap) ||
+        cx_fmt(dam, sizeof dam, "%s/build/ext-package-files/argx.tsv", snap) ||
+        cx_fmt(das, sizeof das, "%s/ext/argx/args.cx", snap)) return 2;
+    sy_mkdir_all(d1, 0700); sy_mkdir_all(d2, 0700);
+    if (has_argx) sy_mkdir_all(da, 0700);
+    if (copy_file(sp, dp, 0644) < 0 || copy_file(sm, dm, 0644) < 0 || copy_file(sd, dd, 0644) < 0) return 2;
+    if (has_argx && (copy_file(sam, dam, 0644) < 0 || copy_file(sas, das, 0644) < 0)) return 2;
+
+    /* 1. Positive control (single-pin sqlite or two-pin argx+sqlite) */
+    rc = run_tool(tool, repo, rev, snap, out, sizeof out);
+    assertions++;
+    if (rc != 0 || !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=sqlite", 25) ||
+        (has_argx && !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=argx", 23))) {
+        failed++; printf("FAIL\text-pin-clean\trc=%d\n", rc);
+    } else printf("PASS\text-pin-clean\n");
+
+    /* 2. Coherent tamper of all 3 snapshot files under unchanged REV -> refused */
+    {
+        char fsha[65], msha[65], mbuf[512], pbuf[512];
+        const char *fake = "/* tampered */\n";
+        sy_write_file(dd, fake, 15, 0644);
+        sy_sha256_hex((const unsigned char *)fake, 15, fsha);
+        if (cx_fmt(mbuf, sizeof mbuf, "upstream_relative\tmirror_relative\tmode\tsha256\ndb.cx\tdb.cx\t100644\t%s\n", fsha)) return 2;
+        sy_write_file(dm, mbuf, tx_len(mbuf, sizeof mbuf), 0644);
+        sy_sha256_hex((const unsigned char *)mbuf, tx_len(mbuf, sizeof mbuf), msha);
+        if (cx_fmt(pbuf, sizeof pbuf, "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\nsqlite\tcx-pkgs\t%s\tpkgs/sqlite\text/sqlite\t%s\tchain\n", rev, msha)) return 2;
+        sy_write_file(dp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        rc = run_tool(tool, repo, rev, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=manifest-digest-mismatch", 31)) {
+            failed++; printf("FAIL\text-pin-coherent-snap-tamper-under-old-rev\trc=%d\n", rc);
+        } else printf("PASS\text-pin-coherent-snap-tamper-under-old-rev\n");
+    }
+
+    /* Restore clean snapshot */
+    copy_file(sp, dp, 0644); copy_file(sm, dm, 0644); copy_file(sd, dd, 0644);
+
+    /* 3. 1-byte tamper -> mirror-digest-mismatch */
+    {
+        unsigned char *b = 0; int64_t n = 0;
+        if (sy_read_file(dd, &b, &n, 4194304) == 0 && b && n > 0) {
+            b[0] = (unsigned char)(b[0] ^ 1);
+            sy_write_file(dd, b, n, 0644);
+            mm_free(b);
+        }
+        rc = run_tool(tool, repo, rev, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=mirror-digest-mismatch", 29)) {
+            failed++; printf("FAIL\text-pin-changed-vendored-byte-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-changed-vendored-byte-refused\n");
+    }
+
+    /* 4. Missing file -> mirror-file-missing */
+    (void)sy_unlink(dd);
+    rc = run_tool(tool, repo, rev, snap, out, sizeof out);
+    assertions++;
+    if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=mirror-file-missing", 26)) {
+        failed++; printf("FAIL\text-pin-missing-file-refused\trc=%d\n", rc);
+    } else printf("PASS\text-pin-missing-file-refused\n");
+
+    /* 5. Extra unlisted file in mirror dir -> unexpected-mirror-file */
+    copy_file(sd, dd, 0644);
+    {
+        char extra[4400];
+        if (cx_fmt(extra, sizeof extra, "%s/ext/sqlite/extra.cx", snap)) return 2;
+        sy_write_file(extra, "/* extra */\n", 12, 0644);
+        rc = run_tool(tool, repo, rev, snap, out, sizeof out);
+        (void)sy_unlink(extra);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=unexpected-mirror-file", 29)) {
+            failed++; printf("FAIL\text-pin-extra-mirror-file-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-extra-mirror-file-refused\n");
+    }
+
+    /* 6. Executable mode 0755 on mirror file in SNAP -> invalid-mirror-mode */
+    (void)sy_unlink(dd);
+    copy_file(sd, dd, 0755);
+    rc = run_tool(tool, repo, rev, snap, out, sizeof out);
+    assertions++;
+    if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-mirror-mode", 26)) {
+        failed++; printf("FAIL\text-pin-exec-mode-refused\trc=%d\n", rc);
+    } else printf("PASS\text-pin-exec-mode-refused\n");
+    (void)sy_unlink(dd);
+    copy_file(sd, dd, 0644);
+
+    /* 7. Spaces in snapshot path -> PASS */
+    if (cx_fmt(d1, sizeof d1, "%s/build/ext-package-files", snap_sp) ||
+        cx_fmt(d2, sizeof d2, "%s/ext/sqlite", snap_sp) ||
+        cx_fmt(dp, sizeof dp, "%s/build/ext-package-pins.tsv", snap_sp) ||
+        cx_fmt(dm, sizeof dm, "%s/build/ext-package-files/sqlite.tsv", snap_sp) ||
+        cx_fmt(dd, sizeof dd, "%s/ext/sqlite/db.cx", snap_sp)) return 2;
+    sy_mkdir_all(d1, 0700); sy_mkdir_all(d2, 0700);
+    copy_file(sp, dp, 0644); copy_file(sm, dm, 0644); copy_file(sd, dd, 0644);
+    if (has_argx) {
+        char sp_da[4400], sp_am[4400], sp_as[4400];
+        if (cx_fmt(sp_da, sizeof sp_da, "%s/ext/argx", snap_sp) ||
+            cx_fmt(sp_am, sizeof sp_am, "%s/build/ext-package-files/argx.tsv", snap_sp) ||
+            cx_fmt(sp_as, sizeof sp_as, "%s/ext/argx/args.cx", snap_sp)) return 2;
+        sy_mkdir_all(sp_da, 0700);
+        copy_file(sam, sp_am, 0644); copy_file(sas, sp_as, 0644);
+    }
+    rc = run_tool(tool, repo, rev, snap_sp, out, sizeof out);
+    assertions++;
+    if (rc != 0 || !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=sqlite", 25)) {
+        failed++; printf("FAIL\text-pin-spaces-in-root-path\trc=%d\n", rc);
+    } else printf("PASS\text-pin-spaces-in-root-path\n");
+
+    /* Rebind dp/dm/dd to snap */
+    if (cx_fmt(dp, sizeof dp, "%s/build/ext-package-pins.tsv", snap) ||
+        cx_fmt(dm, sizeof dm, "%s/build/ext-package-files/sqlite.tsv", snap) ||
+        cx_fmt(dd, sizeof dd, "%s/ext/sqlite/db.cx", snap)) return 2;
+
+    /* 8. Committed 100755 mirror in REV with 0644 SNAP -> invalid-mirror-mode */
+    {
+        char rev_exec[64];
+        (void)sy_unlink(rd);
+        copy_file(sd, rd, 0755);
+        if (commit_repo(repo, rev_exec, sizeof rev_exec) != 0) return 2;
+        rc = run_tool(tool, repo, rev_exec, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-mirror-mode", 26)) {
+            failed++; printf("FAIL\text-pin-committed-100755-mirror-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-committed-100755-mirror-refused\n");
+        (void)sy_unlink(rd);
+        copy_file(sd, rd, 0644);
+    }
+
+    /* 9. Manifest declares mode 100755 -> invalid-mirror-mode */
+    {
+        char rev_m755[64], mbuf[512], pbuf[512], msha[65], fsha[65];
+        unsigned char *fb = 0; int64_t fn = 0;
+        if (sy_read_file(sd, &fb, &fn, 4194304) < 0 || !fb) return 2;
+        sy_sha256_hex(fb, fn, fsha); mm_free(fb);
+        if (cx_fmt(mbuf, sizeof mbuf, "upstream_relative\tmirror_relative\tmode\tsha256\ndb.cx\tdb.cx\t100755\t%s\n", fsha)) return 2;
+        sy_sha256_hex((const unsigned char *)mbuf, tx_len(mbuf, sizeof mbuf), msha);
+        if (cx_fmt(pbuf, sizeof pbuf, "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\nsqlite\tcx-pkgs\t%s\tpkgs/sqlite\text/sqlite\t%s\tchain\n", rev, msha)) return 2;
+        sy_write_file(rm, mbuf, tx_len(mbuf, sizeof mbuf), 0644);
+        sy_write_file(rp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        sy_write_file(dm, mbuf, tx_len(mbuf, sizeof mbuf), 0644);
+        sy_write_file(dp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        if (commit_repo(repo, rev_m755, sizeof rev_m755) != 0) return 2;
+        rc = run_tool(tool, repo, rev_m755, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-mirror-mode", 26)) {
+            failed++; printf("FAIL\text-pin-manifest-mode-100755-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-manifest-mode-100755-refused\n");
+    }
+
+    /* 10. Long scope (>32 bytes) -> invalid-pin-row */
+    {
+        char rev_ls[64], pbuf[512];
+        if (cx_fmt(pbuf, sizeof pbuf, "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\nsqlite\tcx-pkgs\t%s\tpkgs/sqlite\text/sqlite\t4d200845e6337c3a6ff5f99f36de6b22df2225a5e9018d09b27ce9af71007156\tchain_scope_exceeding_thirty_two_bytes\n", rev)) return 2;
+        copy_file(sm, rm, 0644); copy_file(sm, dm, 0644);
+        sy_write_file(rp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        sy_write_file(dp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        if (commit_repo(repo, rev_ls, sizeof rev_ls) != 0) return 2;
+        rc = run_tool(tool, repo, rev_ls, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-pin-row", 22)) {
+            failed++; printf("FAIL\text-pin-long-scope-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-long-scope-refused\n");
+    }
+
+    /* 11. Nested mirror_relative row -> invalid-pin-row */
+    {
+        char rev_nest[64], mbuf[512], pbuf[512], msha[65], fsha[65];
+        unsigned char *fb = 0; int64_t fn = 0;
+        if (sy_read_file(sd, &fb, &fn, 4194304) < 0 || !fb) return 2;
+        sy_sha256_hex(fb, fn, fsha); mm_free(fb);
+        if (cx_fmt(mbuf, sizeof mbuf, "upstream_relative\tmirror_relative\tmode\tsha256\ndb.cx\tsub/db.cx\t100644\t%s\n", fsha)) return 2;
+        sy_sha256_hex((const unsigned char *)mbuf, tx_len(mbuf, sizeof mbuf), msha);
+        if (cx_fmt(pbuf, sizeof pbuf, "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\nsqlite\tcx-pkgs\t%s\tpkgs/sqlite\text/sqlite\t%s\tchain\n", rev, msha)) return 2;
+        sy_write_file(rm, mbuf, tx_len(mbuf, sizeof mbuf), 0644);
+        sy_write_file(rp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        sy_write_file(dm, mbuf, tx_len(mbuf, sizeof mbuf), 0644);
+        sy_write_file(dp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        if (commit_repo(repo, rev_nest, sizeof rev_nest) != 0) return 2;
+        rc = run_tool(tool, repo, rev_nest, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-pin-row", 22)) {
+            failed++; printf("FAIL\text-pin-nested-manifest-row-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-nested-manifest-row-refused\n");
+    }
+
+    /* 12. Missing git object in REV -> git-object-missing */
+    copy_file(sp, dp, 0644); copy_file(sm, dm, 0644); copy_file(sd, dd, 0644);
+    rc = run_tool(tool, repo, rev_empty, snap, out, sizeof out);
+    assertions++;
+    if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=git-object-missing", 25)) {
+        failed++; printf("FAIL\text-pin-missing-git-object-refused\trc=%d\n", rc);
+    } else printf("PASS\text-pin-missing-git-object-refused\n");
+
+    /* 13. Committed 100644 mirror with wrong bytes in REV while SNAP has expected bytes -> mirror-digest-mismatch */
+    {
+        char rev_badblob[64];
+        copy_file(sp, rp, 0644); copy_file(sm, rm, 0644);
+        sy_write_file(rd, "/* different committed blob */\n", 31, 0644);
+        if (commit_repo(repo, rev_badblob, sizeof rev_badblob) != 0) return 2;
+        rc = run_tool(tool, repo, rev_badblob, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=mirror-digest-mismatch", 29)) {
+            failed++; printf("FAIL\text-pin-committed-blob-mismatch-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-committed-blob-mismatch-refused\n");
+        copy_file(sd, rd, 0644);
+    }
+
+    /* 14. Symlink ancestor in SNAP root path -> invalid-mirror-mode */
+    {
+        char slink[4400], slink_snap[4400];
+        char *lv[7];
+        int cut = 0;
+        if (cx_fmt(slink, sizeof slink, "%s/sym-parent", base) ||
+            cx_fmt(slink_snap, sizeof slink_snap, "%s/snap", slink)) return 2;
+        lv[0] = "timeout"; lv[1] = "10"; lv[2] = "ln"; lv[3] = "-sfn"; lv[4] = base; lv[5] = slink; lv[6] = 0;
+        (void)sy_run(lv, out, sizeof out, &cut);
+        rc = run_tool(tool, repo, rev, slink_snap, out, sizeof out);
+        (void)sy_unlink(slink);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-mirror-mode", 26)) {
+            failed++; printf("FAIL\text-pin-root-parent-symlink-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-root-parent-symlink-refused\n");
+    }
+
+    /* 15. Deterministic injected EACCES at mirror read boundary -> mirror-unreadable (root-safe) */
+    {
+        char *av[15];
+        int cut = 0;
+        av[0] = "timeout"; av[1] = "30"; av[2] = "cx"; av[3] = tool; av[4] = "--";
+        av[5] = "verify"; av[6] = "--repo"; av[7] = repo; av[8] = "--rev"; av[9] = rev;
+        av[10] = "--root"; av[11] = snap; av[12] = "--inject-eacces"; av[13] = "ext/sqlite/db.cx"; av[14] = 0;
+        out[0] = 0;
+        rc = sy_run(av, out, sizeof out, &cut);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=mirror-unreadable", 24)) {
+            failed++; printf("FAIL\text-pin-unreadable-mirror-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-unreadable-mirror-refused\n");
+    }
+
+    /* 16. Committed blob with unchanged prefix + NUL + extra bytes -> mirror-digest-mismatch */
+    {
+        char rev_nul[64];
+        unsigned char *fb = 0, *nb = 0;
+        int64_t fn = 0;
+        if (sy_read_file(sd, &fb, &fn, 4194304) < 0 || !fb) return 2;
+        nb = (unsigned char *)mm_alloc((long)(fn + 7));
+        if (!nb) { mm_free(fb); return 2; }
+        for (int64_t k = 0; k < fn; k++) nb[k] = fb[k];
+        nb[fn] = 0; nb[fn + 1] = 'e'; nb[fn + 2] = 'x'; nb[fn + 3] = 't'; nb[fn + 4] = 'r'; nb[fn + 5] = 'a'; nb[fn + 6] = '\n';
+        mm_free(fb);
+        copy_file(sp, rp, 0644); copy_file(sm, rm, 0644);
+        sy_write_file(rd, nb, fn + 7, 0644);
+        mm_free(nb);
+        if (commit_repo(repo, rev_nul, sizeof rev_nul) != 0) return 2;
+        rc = run_tool(tool, repo, rev_nul, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=mirror-digest-mismatch", 29)) {
+            failed++; printf("FAIL\text-pin-committed-nul-suffix-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-committed-nul-suffix-refused\n");
+        copy_file(sd, rd, 0644);
+    }
+
+    /* 17. Two-pin argx-only drift under same REV -> mirror-digest-mismatch on package=argx, then restored-green replay */
+    if (has_argx) {
+        unsigned char *ab = 0; int64_t an = 0;
+        int io_ok = 1, rc2 = -1;
+        if (copy_file(sp, dp, 0644) < 0 || copy_file(sm, dm, 0644) < 0 || copy_file(sd, dd, 0644) < 0 ||
+            copy_file(sam, dam, 0644) < 0 || copy_file(sas, das, 0644) < 0) io_ok = 0;
+        if (io_ok) {
+            if (sy_read_file(das, &ab, &an, 4194304) < 0 || !ab || an <= 0) {
+                if (ab) mm_free(ab);
+                io_ok = 0;
+            } else {
+                ab[0] = (unsigned char)(ab[0] ^ 1);
+                if (sy_write_file(das, ab, an, 0644) < 0) io_ok = 0;
+                mm_free(ab);
+            }
+        }
+        rc = io_ok ? run_tool(tool, repo, rev, snap, out, sizeof out) : -1;
+        {
+            int drift_ok = (rc == 1 &&
+                tx_contains(out, tx_len(out, sizeof out), "reason=mirror-digest-mismatch", 29) &&
+                tx_contains(out, tx_len(out, sizeof out), "package=argx", 12));
+            if (copy_file(sas, das, 0644) < 0) io_ok = 0;
+            rc2 = io_ok ? run_tool(tool, repo, rev, snap, out, sizeof out) : -1;
+            assertions++;
+            if (!io_ok || !drift_ok || rc2 != 0 ||
+                !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=argx", 23) ||
+                !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=sqlite", 25)) {
+                failed++; printf("FAIL\text-pin-argx-drift-under-same-rev\tio=%d\trc=%d\trc2=%d\n", io_ok, rc, rc2);
+            } else printf("PASS\text-pin-argx-drift-under-same-rev\n");
+        }
+    }
+
+    /* 18. All-zero placeholder OID -> invalid-pin-row (fail closed) */
+    {
+        char rev_z[64], pbuf[512];
+        if (cx_fmt(pbuf, sizeof pbuf, "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\nsqlite\tcx-pkgs\t0000000000000000000000000000000000000000\tpkgs/sqlite\text/sqlite\t4d200845e6337c3a6ff5f99f36de6b22df2225a5e9018d09b27ce9af71007156\tchain\n")) return 2;
+        copy_file(sm, rm, 0644); copy_file(sm, dm, 0644);
+        sy_write_file(rp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        sy_write_file(dp, pbuf, tx_len(pbuf, sizeof pbuf), 0644);
+        if (commit_repo(repo, rev_z, sizeof rev_z) != 0) return 2;
+        rc = run_tool(tool, repo, rev_z, snap, out, sizeof out);
+        assertions++;
+        if (rc != 1 || !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-pin-row", 22)) {
+            failed++; printf("FAIL\text-pin-zero-oid-refused\trc=%d\n", rc);
+        } else printf("PASS\text-pin-zero-oid-refused\n");
+    }
+
+    printf("EXT_PIN_CHECK\tassertions=%d\tfailed=%d\n", assertions, failed);
+    return failed ? 1 : 0;
+}
