@@ -335,7 +335,57 @@ static int new_tool_compile_ok(const char *p) {
     return 1;
 }
 
-static int registered_in_staged_manifests(const char *p, const char *compile_kind) {
+static int indexed_check(const char *p, long n) {
+    if (n <= 15 || !tx_prefix(p, n, "tools/check-", 12) || !tx_suffix(p, n, ".cx", 3) ||
+        tx_chr(p + 12, n - 12, '/') >= 0) return 0;
+    char path[4600];
+    if (tx_copy(path, sizeof path, p, n)) return 0;
+    char *v[] = {"git", "--literal-pathspecs", "ls-files", "-s", "--", path, 0};
+    long size = 0;
+    char *row = slurp(v, &size);
+    long tab = row ? tx_chr(row, size, '\t') : -1;
+    int valid = tab == 49 && row[48] == '0' &&
+                (tx_prefix(row, size, "100644 ", 7) || tx_prefix(row, size, "100755 ", 7)) &&
+                size == tab + n + 2 && row[size - 1] == '\n' && tx_same(row + tab + 1, n, p, n);
+    if (row) mm_free(row);
+    return valid;
+}
+
+static int manifest_check_for_tool(const char *data, long size, const char *path, long width) {
+    for (long at = 0; at < size;) {
+        const char *cov = data + at;
+        long end = tx_chr(cov, size - at, '\n'), n = end < 0 ? size - at : end;
+        long id, idn, state, sn, sources, sources_n;
+        at += n + 1;
+        if (!tx_prefix(cov, n, "coverage\t", 9) ||
+            tx_field(cov, n, '\t', 1, &id, &idn) ||
+            tx_field(cov, n, '\t', 3, &state, &sn) ||
+            tx_field(cov, n, '\t', 5, &sources, &sources_n) ||
+            (!tx_same(cov + state, sn, "IMPLEMENTED", 11) &&
+             !tx_same(cov + state, sn, "IMPLEMENTED_SEPARATE_BATCH", 26))) continue;
+        int covered = 0;
+        for (long p = 0; p < sources_n;) {
+            long sep = tx_chr(cov + sources + p, sources_n - p, ' ');
+            long len = sep < 0 ? sources_n - p : sep;
+            if (tx_same(cov + sources + p, len, path, width)) { covered = 1; break; }
+            p += len + 1;
+        }
+        if (!covered) continue;
+        for (long a = 0; a < size;) {
+            const char *row = data + a;
+            long e = tx_chr(row, size - a, '\n'), len = e < 0 ? size - a : e;
+            long status, stn, runner, rn, linked, ln;
+            a += len + 1;
+            if (tx_prefix(row, len, "batch\t", 6) &&
+                !tx_field(row, len, '\t', 2, &status, &stn) && tx_same(row + status, stn, "IMPLEMENTED", 11) &&
+                !tx_field(row, len, '\t', 11, &linked, &ln) && tx_same(row + linked, ln, cov + id, idn) &&
+                !tx_field(row, len, '\t', 9, &runner, &rn) && indexed_check(row + runner, rn)) return 1;
+        }
+    }
+    return 0;
+}
+
+static int staged_manifest_registration(const char *p, const char *compile_kind, int match_coverage) {
     char *mv[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z", "--", "tests/manifests", 0};
     long mn = 0, at = 0, pl = tx_len(p, 4600);
     char *mnames = slurp(mv, &mn);
@@ -351,7 +401,9 @@ static int registered_in_staged_manifests(const char *p, const char *compile_kin
         char *sv[] = {"git", "show", spec, 0};
         long sn = 0;
         char *sb = slurp(sv, &sn);
-        if (sb && sn > 0) {
+        if (sb && sn > 0 && match_coverage) {
+            found = manifest_check_for_tool(sb, sn, p, pl);
+        } else if (sb && sn > 0) {
             long la = 0;
             while (la < sn && !found) {
                 long e = tx_chr(sb + la, sn - la, '\n');
@@ -380,6 +432,10 @@ static int registered_in_staged_manifests(const char *p, const char *compile_kin
     }
     mm_free(mnames);
     return found;
+}
+
+static int registered_in_staged_manifests(const char *p, const char *compile_kind) {
+    return staged_manifest_registration(p, compile_kind, 0);
 }
 
 /* Only additions with matching staged source kinds can defer inventory checks. */
@@ -414,8 +470,8 @@ static int lane_tool_facts(void) {
     return count;
 }
 
-/* Gate actual support for newly indexed tools. Check tools are leaves;
- * modules can use a root tools/check-NAME.cx or adjacent check. */
+/* Gate actual support for newly indexed tools. A manifest can bind several
+ * tools to one implemented check by naming exact coverage paths. */
 static int new_tools(int defer_compile) {
     char *av[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=A", "-z", "--", "tools", 0};
     char *bv[] = {"git", "show", ":tests/batches.tsv", 0};
@@ -446,7 +502,14 @@ static int new_tools(int defer_compile) {
             if (cx_fmt(check, sizeof check, "%.*scheck-%s", (int)slash, p, p + slash) || cx_fmt(spec, sizeof spec, ":%s", check)) return 1;
             blob = slurp(v, &cn);
         }
-        if (!blob || cn == 0) { sy_eprintf("precommit: new tool %s missing check-*.cx\n", p); blocked++; }
+        if (!blob || cn == 0) {
+            if (!staged_manifest_registration(p, 0, 1)) {
+                sy_eprintf("precommit: new tool %s missing check-*.cx or staged manifest coverage binding\n", p);
+                blocked++;
+            } else if (!defer_compile && !new_tool_compile_ok(p)) {
+                blocked++;
+            }
+        }
         else if (!registered(batches, bn, check) && !registered_in_staged_manifests(check, 0)) {
             sy_eprintf("precommit: new tool %s check missing batch registration: %s (use: sh ./unisacc.com tools/devsvc.cx -- git commit -m MSG --new-tool %s --batch ID --whole %s)\n", p, check, check, p); blocked++;
         } else if (!defer_compile && !new_tool_compile_ok(p)) {
@@ -2754,8 +2817,9 @@ static int dg_lane_has_name(const char *list, const char *name) {
     return 0;
 }
 
-/* Anchor derive ownership policy strictly to merge-base(HEAD, origin/main) -> merge-base(HEAD, main).
- * NEVER falls back to HEAD: if neither trusted anchor is reachable, window commits fail closed. */
+/* A registered version lane reads the policy from its common ancestor with the
+ * published version. Other lanes use origin/main and then main. HEAD alone is
+ * never an authority for derived output ownership. */
 /* A merge of main into a window or merge branch: MERGE_HEAD is main's own tip, so its derive.tsv is the authoritative
  * anchor (merge-base(HEAD, main) is the old fork point and can predate the ownership policy). Forgery guard: MERGE_HEAD
  * must be reachable from main or origin/main, and the table must carry the integrator owner like any other anchor. */
@@ -2789,15 +2853,63 @@ static char *dg_read_merge_head_anchor(long *out_n) {
     return res;
 }
 
-static char *dg_read_anchor_derive(long *out_n) {
-    char *mh = dg_read_merge_head_anchor(out_n);
-    if (mh) return mh;
-    static const char *const bases[] = {"origin/main", "main", 0};
+static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) {
+    char *probe[] = {"git", "rev-parse", "--verify", "-q", "refs/remotes/origin/main:plans/v01x-units.tsv", 0};
+    long probe_n = 0;
+    char *oid = slurp_run(probe, &probe_n);
+    ref[0] = 0;
+    if (!oid || probe_n != 41 || oid[40] != '\n') { mm_free(oid); return 0; }
+    oid[40] = 0;
+    char *v[] = {"git", "cat-file", "blob", oid, 0};
+    long size = 0, branch_len = (long)strlen(branch);
+    char *rows = slurp_run(v, &size);
+    int found = 0;
+    mm_free(oid);
+    if (!rows) return 0;
+    for (long at = 0; at < size;) {
+        long end = tx_chr(rows + at, size - at, '\n');
+        long n = end < 0 ? size - at : end;
+        const char *row = rows + at;
+        long vo, vl, bo, bl;
+        at += n + 1;
+        if (n == 0 || row[0] == '#' || tx_field(row, n, '\t', 1, &vo, &vl) ||
+            tx_field(row, n, '\t', 4, &bo, &bl)) continue;
+        for (long p = 0; p < bl;) {
+            long comma = tx_chr(row + bo + p, bl - p, ',');
+            long length = comma < 0 ? bl - p : comma;
+            if (length == branch_len && tx_same(row + bo + p, length, branch, branch_len)) {
+                char version[48], candidate[96];
+                if (tx_copy(version, sizeof version, row + vo, vl) || !dg_is_version_branch(version)) break;
+                if (cx_fmt(candidate, sizeof candidate, "refs/remotes/origin/%s", version) ||
+                    (found && strcmp(candidate, ref)) || tx_copy(ref, cap, candidate, strlen(candidate))) {
+                    mm_free(rows);
+                    return -1;
+                }
+                found = 1;
+                break;
+            }
+            p += length + 1;
+        }
+    }
+    mm_free(rows);
+    return found;
+}
+
+static char *dg_read_anchor_derive(const char *branch, long *out_n) {
+    char version_ref[96];
+    int registered = dg_registered_version_ref(branch, version_ref, sizeof version_ref);
+    if (registered < 0) { *out_n = 0; return 0; }
+    if (!registered) {
+        char *mh = dg_read_merge_head_anchor(out_n);
+        if (mh) return mh;
+    }
+    const char *bases[] = {registered ? version_ref : "refs/remotes/origin/main",
+                           registered ? 0 : "refs/heads/main", 0};
     for (int i = 0; bases[i]; i++) {
         char *mbv[] = {"git", "merge-base", "HEAD", (char *)bases[i], 0};
         long mn = 0;
         char *mb = slurp_run(mbv, &mn);
-        if (mb && mn >= 40) {
+        if (mb && !slurp_last_rc && mn == 41 && mb[40] == '\n') {
             char spec[128];
             if (!cx_fmt(spec, sizeof spec, "%.40s:exec/facts/derive.tsv", mb)) {
                 char *sv[] = {"git", "show", spec, 0};
@@ -2809,6 +2921,8 @@ static char *dg_read_anchor_derive(long *out_n) {
                 if (sb && sn > 0 && tx_find(sb, sn, "\tintegrator\n", 12) >= 0) {
                     mm_free(mb);
                     *out_n = sn;
+                    if (registered)
+                        sy_eprintf("PRECOMMIT_DERIVE_ANCHOR\tbranch=%s\tref=%s\n", branch, bases[i]);
                     return sb;
                 }
                 if (sb) mm_free(sb);
@@ -2972,7 +3086,7 @@ static int derive_gate(int lane_manifest) {
     lane = is_w_branch && dg_lane_owns_check(cur_branch);
     if (is_w_branch) {
         long ancn = 0;
-        char *anc = dg_read_anchor_derive(&ancn);
+        char *anc = dg_read_anchor_derive(cur_branch, &ancn);
         if (!anc || ancn <= 0) {
             sy_eprintf("precommit: BLOCKED derive-policy-unreadable branch=%s (cannot read anchor exec/facts/derive.tsv)\n", cur_branch);
             if (anc) mm_free(anc);
