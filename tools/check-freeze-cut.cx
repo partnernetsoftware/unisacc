@@ -717,12 +717,12 @@ int main(int argc, char **argv) {
      *   (b) chain-ready preconditions under clean env -i (missing UNISACC_IDENT_HELPER, TMPDIR inside repo, or READY=no refused),
      *   (c) shard registry check (tools/check-shard-registry.cx + two-way tools/*.cx vs tools-compile-NNN reconcile),
      *   (d) no DEFERRED escape for genall in build/deferred-gates.tsv (even if paired with VERIFIED). */
-    {   char repo_g4[1024], ih_bin[1024], ext_tmp[1024], env_g4[2048];
+    {   char repo_g4[1024], ih_bin[1024], ext_tmp[1024], env_g4[2048], setup_cmd[8192];
         cx_fmt(repo_g4, sizeof repo_g4, "%s/repo_gates4", dir);
         cx_fmt(ih_bin, sizeof ih_bin, "%s/ident-helper-stub", dir);
         cx_fmt(ext_tmp, sizeof ext_tmp, "%s/ext_tmp", dir);
         init_repo(repo_g4, "\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80"); /* 已公开 */
-        cx_fmt(shcmd, sizeof shcmd,
+        int setup_fmt = cx_fmt(setup_cmd, sizeof setup_cmd,
             "mkdir -p '%s' && printf '#!/bin/sh\\nexit 0\\n' > '%s' && chmod +x '%s' && "
             "cd '%s' && mkdir -p tests && printf 'research/*\\n!research/r.md\\n' >> .git/info/exclude && "
             ": > tools/derive.cx && : > tools/verseq-gen.cx && : > tools/gen-all-check.cx && "
@@ -763,6 +763,17 @@ int main(int argc, char **argv) {
             "    done\n"
             "    if [ -z \"$st_arg\" ]; then\n"
             "      printf '0-stage-entry\\tFAIL\\tmissing-stage-arg\\nREADY=no\\n'; exit 1\n"
+            "    fi\n"
+            "    if [ -f .git/env-order-fixture ]; then\n"
+            "      if [ \"$st_arg\" = env-root ]; then\n"
+            "        if [ -f .git/foreign-chain.pid ] && kill -0 \"$(cat .git/foreign-chain.pid)\" 2>/dev/null; then\n"
+            "          printf '8-inflight\\tFAIL\\tforeign-chain-alive\\nREADY=no\\n'; exit 1\n"
+            "        fi\n"
+            "        sleep 1\n"
+            "        printf 'ready\\n' > .git/env-root-finished\n"
+            "      elif [ ! -f .git/env-root-finished ]; then\n"
+            "        printf '8-inflight\\tFAIL\\tsibling-entered-before-env-root-finished\\nREADY=no\\n'; exit 1\n"
+            "      fi\n"
             "    fi\n"
             "    printf '%%s\\n' \"$st_arg\" >> .git/stages_ran.log\n"
             "    for v in $(env | cut -d= -f1); do\n"
@@ -808,7 +819,13 @@ int main(int argc, char **argv) {
             "i=0; while [ $i -lt $WANT_SH ]; do printf 'tools-compile-00%%d\\ttool-selfcheck\\ttrue\\n' $i >> tests/batches.tsv; i=$((i+1)); done && "
             "git add tests/batches.tsv && git commit -qm g4-init",
             ext_tmp, ih_bin, ih_bin, repo_g4);
-        fc_sh(g_root, shcmd, 15, &r); pr_free(&r);
+        if (setup_fmt || fc_sh(g_root, setup_cmd, 15, &r)) {
+            ck(0, "g4-fixture-setup", setup_fmt ? 0 : &r);
+            if (!setup_fmt) pr_free(&r);
+            (void)sy_remove_all(dir);
+            return 1;
+        }
+        pr_free(&r);
 
         cx_fmt(env_g4, sizeof env_g4, "TMPDIR='%s' UNISACC_IDENT_HELPER='%s'", ext_tmp, ih_bin);
         cx_fmt(args, sizeof args,
@@ -817,6 +834,32 @@ int main(int argc, char **argv) {
         run_fc(env_g4, args, &r);
         ck(r.rc == 0 && fc_has(&r, "FREEZE_CUT\tPASS\tversion=0.1.3"), "g4-all-four-gates-green-cut-pass", &r);
         pr_free(&r);
+        {
+            char fixture[1200], finished[1200], foreign_file[1200], verify_args[2048], pid_text[32];
+            int setup = !cx_fmt(fixture, sizeof fixture, "%s/.git/env-order-fixture", repo_g4) &&
+                !cx_fmt(finished, sizeof finished, "%s/.git/env-root-finished", repo_g4) &&
+                !cx_fmt(foreign_file, sizeof foreign_file, "%s/.git/foreign-chain.pid", repo_g4) &&
+                !cx_fmt(verify_args, sizeof verify_args, "--check --repo '%s' --version 0.1.3 --owner cc", repo_g4) &&
+                !fc_write_file(fixture, "on\n", 3);
+            if (setup) run_fc(env_g4, verify_args, &r);
+            ck(setup && r.rc == 0 && fc_has(&r, "FREEZE_CUT\tCHECK_PASS"),
+               "env-root-finishes-before-sibling-construction", setup ? &r : 0);
+            if (setup) pr_free(&r);
+            char *foreign[] = {"/bin/sh", "-c", "exec sleep 10", "candidate-chain.cx", 0};
+            int pid = setup ? sy_spawn_inherit(foreign, -1) : -1;
+            int armed = pid > 0 && !cx_fmt(pid_text, sizeof pid_text, "%d\n", pid) &&
+                !fc_write_file(foreign_file, pid_text, strlen(pid_text));
+            if (armed) run_fc(env_g4, verify_args, &r);
+            ck(armed && r.rc == 2 && fc_has(&r, "stage=env-root") && fc_has(&r, "foreign-chain-alive"),
+               "env-root-still-refuses-foreign-chain", armed ? &r : 0);
+            if (armed) pr_free(&r);
+            if (pid > 0) {
+                int ex = 0, code = 0, sig = 0;
+                (void)sy_signal(pid, 15);
+                (void)sy_wait_status(pid, 0, &ex, &code, &sig);
+            }
+            if (setup) { (void)sy_unlink(fixture); (void)sy_unlink(finished); (void)sy_unlink(foreign_file); }
+        }
 
         /* 14b2: Gate (b) staged timeout gives named refusal chain-ready-stage-timeout:<stage>; the stage cap is the production 55 s, so it runs against a private fixture copy in the background from here and is collected before 14c. */
         /* 14b2 launch */
