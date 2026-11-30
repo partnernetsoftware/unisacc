@@ -16,6 +16,7 @@
 #pragma unisa use cxlib.ckassert
 #pragma unisa use cxlib.ckrun
 #pragma unisa use sys.fs
+#pragma unisa use sys.posix
 #pragma unisa use sys.time
 #pragma unisa use sys.env
 #pragma unisa use sys.sha
@@ -145,12 +146,12 @@ static int cpd_run_r1b(void) {
         ck(ok, "r1b.output-matching-inputs-glob-still-refused");
     }
 
-    /* (4) Window branch never skips generator drift check */
+    /* (4) A legacy window branch outside w/ still checks generator drift. */
     {
         int ok = 0;
         if (cpd_r1b_prep(cwd, r4, out) &&
             !cx_fmt(cmd, sizeof cmd,
-                "cd '%s' && git checkout -qb w/alice-drift && "
+                "cd '%s' && git checkout -qb feature/alice-drift && "
                 "printf '#pragma unisa use sys.io\\nint main(void){sy_printf(\"DERIVE\\\\tsignal-targets\\\\tDRIFT\\\\t5\\\\nDERIVE_SUMMARY\\\\tok=0\\\\tdrift=1\\\\trefused=0\\\\tskipped=0\\\\telapsed_ms=5\\\\n\");return 1;}\\n' > tools/derive.cx && "
                 "printf 'sig1\\n' >> exec/facts/signal-targets.tsv && git add exec/facts/signal-targets.tsv && "
                 "unset UNISA_CONTAINER UNISACC_CONTAINER && UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com '%s/tools/precommit.cx'", r4, cwd)) {
@@ -255,8 +256,75 @@ static int cpd_run_r1b(void) {
     return ck_failures() ? 1 : 0;
 }
 
+static int cpd_lane_deferral(const char *entry) {
+    long t0 = sy_now_ms();
+    char tmp[512], cwd[CPD_PW], out[CPD_OUT], cmd[8192], hook[CPD_PW];
+    const char *policy = "lane-map\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/lane-map.tsv\ttests/manifests/*\t1\t20\tintegrator\n"
+                         "tables-gen\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/batches.tsv tests/coverage.tsv\ttests/manifests/*\t1\t20\tintegrator\n";
+    const char *driver = "int main(void){printf(\"DERIVE\\tlane-map\\tDRIFT\\t1\\nDERIVE_SUMMARY\\tok=0\\tdrift=1\\trefused=0\\tskipped=0\\telapsed_ms=1\\n\");return 1;}\n";
+    const char *registry = "int main(void){printf(\"MISSING\\ttests/batches.tsv\\tlane-batch\\n\");return 1;}\n";
+    const char *genall = "int main(void){printf(\"GEN_CHECK\\tfixture\\tDIFF\\t1\\nGEN_ALL_SUMMARY\\ttotal=1\\tpass=0\\tdiff=1\\terror=0\\tuncovered=0\\tms=1\\n\");return 1;}\n";
+    const char *manifest = "batch\tlane-batch\tIMPLEMENTED\ttools\ttools/check-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-a.cx\t-\ttools.lane-batch\trc0:CHECK_A\tproduct\tdaily\n"
+                           "coverage\ttools.lane-batch\ttools\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/check-a.cx\n"
+                           "packages\tbatch\tlane-batch\tall\t-\t-\t-\t-\t-\t-\n";
+    if (!getcwd(cwd, sizeof cwd) || sy_mkdtemp(sy_tmpdir(), "cpd-lane-", tmp, sizeof tmp)) cpd_abort("lane-root");
+    if (cx_fmt(cmd, sizeof cmd,
+               "cd '%s' && git init -qb main && git config user.name fixture && git config user.email fixture@example.invalid && "
+               "mkdir -p tools build exec/facts tests/manifests && ln -s '%s/unisacc.com' unisacc.com && ln -s '%s/cx' cx && "
+               "ln -s '%s/tools/cxlib' tools/cxlib && cp '%s/cxroot.tsv' cxroot.tsv && "
+               "mkdir -p hook-tree/build && ln -s ../tools ../exec ../tests ../cx ../cxroot.tsv ../unisacc.com hook-tree/",
+               tmp, cwd, cwd, cwd, cwd)) cpd_abort("lane-setup");
+    cpd_sh(cmd, out);
+    char file[CPD_PW];
+    if (cx_fmt(file, sizeof file, "%s/exec/facts/derive.tsv", tmp) || cx_write(file, policy, strlen(policy)) ||
+        cx_fmt(file, sizeof file, "%s/tools/derive.cx", tmp) || cx_write(file, driver, strlen(driver)) ||
+        cx_fmt(file, sizeof file, "%s/tools/reg-manifest.cx", tmp) || cx_write(file, registry, strlen(registry)) ||
+        cx_fmt(file, sizeof file, "%s/tools/tables-gen.cx", tmp) || cx_write(file, registry, strlen(registry)) ||
+        cx_fmt(file, sizeof file, "%s/tools/gen-all-check.cx", tmp) || cx_write(file, genall, strlen(genall))) cpd_abort("lane-inputs");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add exec/facts tools/derive.cx tools/reg-manifest.cx tools/tables-gen.cx tools/gen-all-check.cx && git commit -qm base && git switch -qc w/alice-manifest", tmp)) cpd_abort("lane-branch");
+    cpd_sh(cmd, out);
+    char invocation[CPD_PW];
+    if (cx_fmt(hook, sizeof hook, "%s/.git/hooks/pre-commit", tmp) ||
+        (entry ? cx_fmt(invocation, sizeof invocation, "exec '%s'", entry) :
+                 cx_fmt(invocation, sizeof invocation, "exec sh ./unisacc.com '%s/tools/precommit.cx'", cwd)) ||
+        cx_fmt(cmd, sizeof cmd,
+               "#!/bin/sh\nexport UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 UNISACC_PRECOMMIT_IN_TREE=1\n"
+               "export GIT_DIR='%s/.git' GIT_INDEX_FILE='%s/.git/index' GIT_WORK_TREE='%s/hook-tree'\ncd \"$GIT_WORK_TREE\" || exit 2\n%s\n",
+               tmp, tmp, tmp, invocation) ||
+        sy_write_atomic(hook, cmd, strlen(cmd), 0700) ||
+        cx_fmt(file, sizeof file, "%s/tests/manifests/lane-batch.tsv", tmp) || cx_write(file, manifest, strlen(manifest))) cpd_abort("lane-manifest");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add tests/manifests/lane-batch.tsv && git commit -m manifest 2>&1", tmp)) cpd_abort("lane-commit");
+    int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    ck(rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED\tgate=derive\treason=integrator-derived\tonly=lane-map") &&
+       !ckk_has(out, CPD_OUT, "BLOCKED derived-table-drift"), "lane-source-manifest-commit-deferred");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git show HEAD:tests/manifests/lane-batch.tsv >/dev/null && cmp build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && test ! -e hook-tree/build/deferred-gates.tsv", tmp)) cpd_abort("lane-ledger");
+    ck(ckk_sh("check-precommit-derive", cmd, out, sizeof out) == 0, "lane-commit-recorded-in-both-anchors");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git switch -qf main && git reset -q && sh ./unisacc.com '%s/tools/precommit.cx' -- --verify-deferred --gate derive", tmp, cwd)) cpd_abort("lane-verify");
+    /* The fixture's single worktree keeps the same two ledger paths on both branches. */
+    ck(ckk_sh("check-precommit-derive", cmd, out, sizeof out) == 1 &&
+       ckk_has(out, CPD_OUT, "integrator merge required"), "lane-debt-cannot-be-cleared-on-local-tree");
+    char manifests[CPD_PW];
+    if (cx_fmt(manifests, sizeof manifests, "%s/tests/manifests", tmp) || sy_mkdir_all(manifests, 0700) ||
+        cx_write(file, manifest, strlen(manifest)) ||
+        cx_fmt(cmd, sizeof cmd, "cd '%s' && git add tests/manifests/lane-batch.tsv && git commit -m manifest 2>&1", tmp)) cpd_abort("integrator-commit");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    ck(rc != 0 && ckk_has(out, CPD_OUT, "BLOCKED derived-table-drift name=lane-map") &&
+       !ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED"), "integrator-manifest-still-refuses-drift");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git reset -q && git switch -qc w/alice-genall && printf 'fixture\\n' > exec/facts/lane-genall.tsv && git add exec/facts/lane-genall.tsv && git commit -m genall 2>&1", tmp)) cpd_abort("lane-genall");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    ck(rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED\tgate=genall\treason=integrator-derived") &&
+       !ckk_has(out, CPD_OUT, "GEN_CHECK\tfixture"), "lane-genall-dispatched-at-integration");
+    if (sy_remove_all(tmp)) cpd_abort("lane-cleanup");
+    printf("CHECK_PRECOMMIT_DERIVE\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+    return ck_failures() ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && tx_eqz(argv[1], "--r1b")) return cpd_run_r1b();
+    if (argc > 1 && tx_eqz(argv[1], "--lane-deferral")) return cpd_lane_deferral(argc == 3 && argv[2][0] == '/' ? argv[2] : 0);
     long t0 = sy_now_ms();
     char out[CPD_OUT], cwd[CPD_PW], work[CPD_PW], repo[CPD_PW], repo2[CPD_PW], cmd[8192], p[CPD_PW];
     const char *td = sy_tmpdir();
