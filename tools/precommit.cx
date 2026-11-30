@@ -2754,8 +2754,9 @@ static int dg_lane_has_name(const char *list, const char *name) {
     return 0;
 }
 
-/* Anchor derive ownership policy strictly to merge-base(HEAD, origin/main) -> merge-base(HEAD, main).
- * NEVER falls back to HEAD: if neither trusted anchor is reachable, window commits fail closed. */
+/* A registered version lane reads the policy from its common ancestor with the
+ * published version. Other lanes use origin/main and then main. HEAD alone is
+ * never an authority for derived output ownership. */
 /* A merge of main into a window or merge branch: MERGE_HEAD is main's own tip, so its derive.tsv is the authoritative
  * anchor (merge-base(HEAD, main) is the old fork point and can predate the ownership policy). Forgery guard: MERGE_HEAD
  * must be reachable from main or origin/main, and the table must carry the integrator owner like any other anchor. */
@@ -2789,15 +2790,63 @@ static char *dg_read_merge_head_anchor(long *out_n) {
     return res;
 }
 
-static char *dg_read_anchor_derive(long *out_n) {
-    char *mh = dg_read_merge_head_anchor(out_n);
-    if (mh) return mh;
-    static const char *const bases[] = {"origin/main", "main", 0};
+static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) {
+    char *probe[] = {"git", "rev-parse", "--verify", "-q", "refs/remotes/origin/main:plans/v01x-units.tsv", 0};
+    long probe_n = 0;
+    char *oid = slurp_run(probe, &probe_n);
+    ref[0] = 0;
+    if (!oid || probe_n != 41 || oid[40] != '\n') { mm_free(oid); return 0; }
+    oid[40] = 0;
+    char *v[] = {"git", "cat-file", "blob", oid, 0};
+    long size = 0, branch_len = (long)strlen(branch);
+    char *rows = slurp_run(v, &size);
+    int found = 0;
+    mm_free(oid);
+    if (!rows) return 0;
+    for (long at = 0; at < size;) {
+        long end = tx_chr(rows + at, size - at, '\n');
+        long n = end < 0 ? size - at : end;
+        const char *row = rows + at;
+        long vo, vl, bo, bl;
+        at += n + 1;
+        if (n == 0 || row[0] == '#' || tx_field(row, n, '\t', 1, &vo, &vl) ||
+            tx_field(row, n, '\t', 4, &bo, &bl)) continue;
+        for (long p = 0; p < bl;) {
+            long comma = tx_chr(row + bo + p, bl - p, ',');
+            long length = comma < 0 ? bl - p : comma;
+            if (length == branch_len && tx_same(row + bo + p, length, branch, branch_len)) {
+                char version[48], candidate[96];
+                if (tx_copy(version, sizeof version, row + vo, vl) || !dg_is_version_branch(version)) break;
+                if (cx_fmt(candidate, sizeof candidate, "refs/remotes/origin/%s", version) ||
+                    (found && strcmp(candidate, ref)) || tx_copy(ref, cap, candidate, strlen(candidate))) {
+                    mm_free(rows);
+                    return -1;
+                }
+                found = 1;
+                break;
+            }
+            p += length + 1;
+        }
+    }
+    mm_free(rows);
+    return found;
+}
+
+static char *dg_read_anchor_derive(const char *branch, long *out_n) {
+    char version_ref[96];
+    int registered = dg_registered_version_ref(branch, version_ref, sizeof version_ref);
+    if (registered < 0) { *out_n = 0; return 0; }
+    if (!registered) {
+        char *mh = dg_read_merge_head_anchor(out_n);
+        if (mh) return mh;
+    }
+    const char *bases[] = {registered ? version_ref : "refs/remotes/origin/main",
+                           registered ? 0 : "refs/heads/main", 0};
     for (int i = 0; bases[i]; i++) {
         char *mbv[] = {"git", "merge-base", "HEAD", (char *)bases[i], 0};
         long mn = 0;
         char *mb = slurp_run(mbv, &mn);
-        if (mb && mn >= 40) {
+        if (mb && !slurp_last_rc && mn == 41 && mb[40] == '\n') {
             char spec[128];
             if (!cx_fmt(spec, sizeof spec, "%.40s:exec/facts/derive.tsv", mb)) {
                 char *sv[] = {"git", "show", spec, 0};
@@ -2809,6 +2858,8 @@ static char *dg_read_anchor_derive(long *out_n) {
                 if (sb && sn > 0 && tx_find(sb, sn, "\tintegrator\n", 12) >= 0) {
                     mm_free(mb);
                     *out_n = sn;
+                    if (registered)
+                        sy_eprintf("PRECOMMIT_DERIVE_ANCHOR\tbranch=%s\tref=%s\n", branch, bases[i]);
                     return sb;
                 }
                 if (sb) mm_free(sb);
@@ -2972,7 +3023,7 @@ static int derive_gate(int lane_manifest) {
     lane = is_w_branch && dg_lane_owns_check(cur_branch);
     if (is_w_branch) {
         long ancn = 0;
-        char *anc = dg_read_anchor_derive(&ancn);
+        char *anc = dg_read_anchor_derive(cur_branch, &ancn);
         if (!anc || ancn <= 0) {
             sy_eprintf("precommit: BLOCKED derive-policy-unreadable branch=%s (cannot read anchor exec/facts/derive.tsv)\n", cur_branch);
             if (anc) mm_free(anc);
