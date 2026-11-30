@@ -470,6 +470,77 @@ static int lane_tool_facts(void) {
     return count;
 }
 
+/* Both callers read the same staged fact blobs. An explicit --new-tool
+ * must name an addition with a compile fact and a directly registered batch. */
+static int pc_new_tool_batches(int argc, char **argv) {
+    char *tv[] = {"git", "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=A", "-z", "--", "tools", 0};
+    char *mv[] = {"git", "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ACMT", "-z", "--", "tests/manifests", 0};
+    long tn = 0, mn = 0;
+    char *tools = slurp_run(tv, &tn), *manifests = slurp_run(mv, &mn);
+    int rc = 2, count = 0;
+    if (!tools || !manifests || (tn && tools[tn - 1]) || (mn && manifests[mn - 1])) goto done;
+    if (argc > 2) {
+        if (lane_tool_facts() <= 0) goto done;
+        for (int i = 2; i < argc; i++) {
+            int added = 0;
+            for (long p = 0; p < tn; p += strlen(tools + p) + 1)
+                if (tx_eqz(tools + p, argv[i])) added = 1;
+            if (!added || !tx_suffix(argv[i], strlen(argv[i]), ".cx", 3) || !registered_in_staged_manifests(argv[i], 0)) {
+                sy_eprintf("precommit: BLOCKED lane-new-tool-missing-facts path=%s\n", argv[i]);
+                goto done;
+            }
+        }
+    }
+    for (long p = 0; p < mn; p += strlen(manifests + p) + 1) {
+        const char *path = manifests + p;
+        long plen = strlen(path);
+        if (!tx_suffix(path, plen, ".tsv", 4)) continue;
+        char spec[4600];
+        if (cx_fmt(spec, sizeof spec, ":%s", path)) goto done;
+        char *sv[] = {"git", "show", spec, 0};
+        long size = 0;
+        char *blob = slurp_run(sv, &size);
+        if (!blob || slurp_last_rc) { mm_free(blob); goto done; }
+        for (long at = 0; at < size;) {
+            const char *row = blob + at;
+            long end = tx_chr(row, size - at, '\n'), n = end < 0 ? size - at : end;
+            long id, in, a, an, b, bn, state, sn;
+            at += n + 1;
+            if (!tx_prefix(row, n, "batch\t", 6) || tx_fields(row, n, '\t') != 15 ||
+                tx_field(row, n, '\t', 2, &state, &sn) || !tx_same(row + state, sn, "IMPLEMENTED", 11) ||
+                tx_field(row, n, '\t', 1, &id, &in) || tx_field(row, n, '\t', 4, &a, &an) ||
+                tx_field(row, n, '\t', 9, &b, &bn)) continue;
+            int bound = 0;
+            for (long t = 0; t < tn; t += strlen(tools + t) + 1) {
+                long width = strlen(tools + t);
+                if (tx_suffix(tools + t, width, ".cx", 3) &&
+                    (tx_same(tools + t, width, row + a, an) || tx_same(tools + t, width, row + b, bn))) bound = 1;
+            }
+            if (!bound) continue;
+            if (in <= 0 || in >= 128) { mm_free(blob); goto done; }
+            for (long j = 0; j < in; j++) {
+                char c = row[id + j];
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+                    mm_free(blob);
+                    goto done;
+                }
+            }
+            sy_printf("NEW_TOOL_BATCH\t%.*s\n", (int)in, row + id);
+            count++;
+        }
+        mm_free(blob);
+    }
+    if (argc <= 2 || count) {
+        sy_printf("NEW_TOOL_BATCHES\tcount=%d\n", count);
+        rc = 0;
+    }
+done:
+    mm_free(tools);
+    mm_free(manifests);
+    return rc;
+}
+
 /* Gate actual support for newly indexed tools. A manifest can bind several
  * tools to one implemented check by naming exact coverage paths. */
 static int new_tools(int defer_compile) {
@@ -4748,6 +4819,7 @@ int main(int argc, char **argv) {
     long sn, rn, at; int staged = 0, blocked = 0, lint_absent = 0, snap_active = 0, snap_cli = 0;
     char identity_root[4096];
     if (pc_u1e_bind_snapshot(argc, argv, &snap_active, &snap_cli) != 0) return 2;
+    if (argc >= 2 && tx_eqz(argv[1], "--new-tool-batches")) return pc_new_tool_batches(argc, argv);
     if (sy_realpath(".", identity_root, sizeof identity_root) >= 0)
         dw_identity_emit("precommit", identity_root, 1);
     pc_times_t0 = sy_now_ms();
