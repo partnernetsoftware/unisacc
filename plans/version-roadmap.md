@@ -285,7 +285,7 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 ### v0.1.14 只带一类:nn 切片迁移第一期
 
 - 类别裁定(cc):v0.1.14 = nn 切片迁移第一期 = routespan + cxmn_tag(仅三态分类判定核)。证明工具为已落的 tools/nn-oracle.cx,按 abi 分派表扩展(routespan、modelnumber 两行)。
-- 单元估算(agy-cage,plans 之外的 .work 文档为依据):routespan 1.5 单元(含 m26.o 成为 chain root 与 stages.cx 四处调用点替换),cxmn_tag 1 单元(guest 加宿主包装,调用点 package_decode.cx:18),合计 2.5 单元。
+- 单元估算(agy-cage,plans 之外的 .work 文档为依据):routespan 1.5 单元(含 routespan.o 成为 chain root 与 stages.cx 四处调用点替换),cxmn_tag 1 单元(guest 加宿主包装,调用点 package_decode.cx:18),合计 2.5 单元。
 - 与规则核对:一个候选只含一类大改。2.5 单元全部属同一类(nn 切片迁移,同一生成链与同一证明工具),低于 0.1.0 边界决定里的拆分阈值 6 单元;不并入其他 A 类改动。
 - 前置:m26.o 与 modelnumber.o 的准入行仍为 UNMEASURED,S2 切换前必须各测一轮;cxmn_hex 当前源树内无调用方,不迁(迁了无收益);cxmn_budget 与 cxmn_number 留原生。
 - 不进 v0.1.14:memlayout(估 2 单元,需先把判定核从算术拆出,改 layer-api 与 iface-hash),待第一期证据后作为同类第二期。
