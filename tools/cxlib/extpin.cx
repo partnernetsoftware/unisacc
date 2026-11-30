@@ -1,0 +1,138 @@
+/* tools/cxlib/extpin.cx -- unwired shared verifier wrapper around tools/ext-package-pin.cx.
+ *
+ * NOTE: This unit provides only the unwired verifier wrapper (extpin_verify). Caller wiring
+ * (chain-run.cx, chain-step.cx, candidate-chain.cx, devsvc.cx), ext_pin_set identity/resume
+ * hooks, and archive-receipt mode are a separate later unit.
+ * Landing note: adding extpin_verify to tools.cxlib requires `derive --write --only layer-api`.
+ *
+ * Contract:
+ *   - Caller MUST pass an explicit absolute LAUNCHER path (must start with '/') (e.g. pinned
+ *     unisacc.com or cx binary); never invokes ambient PATH "cx" or PATH "timeout".
+ *   - Uses runtime cx_runv_timeout (30s, process-group kill); ".com" launchers run via /bin/sh.
+ *   - Requires >=1 valid EXT_PIN OK row and exactly 1 valid EXT_PIN_SET sha256=<64-lower-hex> line.
+ *   - Refuses silent row truncation (rows != 0 && count > max_rows -> rc=2) and malformed rows.
+ *   - Never caches PASS. */
+#pragma cx module extpin
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+typedef struct {
+    char pkg[64];
+    char commit[41];
+    char manifest_sha[65];
+    char scope[32];
+} extpin_row_t;
+
+static int ep_is_hex64(const char *s, long n) {
+    if (n != 64) return 0;
+    for (long i = 0; i < 64; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int ep_ends_com(const char *s) {
+    long n = tx_len(s, 4096);
+    return n >= 4 && tx_same(s + n - 4, 4, ".com", 4);
+}
+
+static int ep_copy_kv(const char *line, long ln, const char *key, char *dst, long dcap) {
+    long kl = tx_len(key, 64), pos = 0;
+    while (pos + kl < ln) {
+        if ((pos == 0 || line[pos - 1] == '\t') && tx_same(line + pos, kl, key, kl)) {
+            long s = pos + kl, e = s;
+            while (e < ln && line[e] != '\t' && line[e] != '\n') e++;
+            if (e - s <= 0 || e - s >= dcap) return -1;
+            for (long i = 0; i < e - s; i++) dst[i] = line[s + i];
+            dst[e - s] = 0;
+            return 0;
+        }
+        pos++;
+    }
+    return -1;
+}
+
+int extpin_verify(const char *launcher, const char *repo, const char *rev, const char *snap,
+                  const char *only_pkg,
+                  extpin_row_t *rows, int max_rows, int *nrows_out,
+                  char *set_sha_out, long set_cap,
+                  char *err_out, long err_cap) {
+    char tool[4400];
+    char got_set[65];
+    char *av[16];
+    int k = 0, rc, nr = 0, total_ok = 0, seen_set = 0;
+    char *out = 0;
+    size_t outn = 0;
+    long len, pos = 0;
+    if (nrows_out) *nrows_out = 0;
+    if (set_sha_out && set_cap > 0) set_sha_out[0] = 0;
+    if (err_out && err_cap > 0) err_out[0] = 0;
+    if (!launcher || launcher[0] != '/' || !repo || !repo[0] || !rev || !rev[0] || !snap || !snap[0]) return 2;
+    if (set_sha_out && set_cap < 65) return 2;
+    if (cx_fmt(tool, sizeof tool, "%s/tools/ext-package-pin.cx", snap)) return 2;
+
+    if (ep_ends_com(launcher)) av[k++] = "/bin/sh";
+    av[k++] = (char *)launcher; av[k++] = tool; av[k++] = "--";
+    av[k++] = "verify"; av[k++] = "--repo"; av[k++] = (char *)repo;
+    av[k++] = "--rev"; av[k++] = (char *)rev; av[k++] = "--root"; av[k++] = (char *)snap;
+    if (only_pkg && only_pkg[0]) { av[k++] = "--package"; av[k++] = (char *)only_pkg; }
+    av[k] = 0;
+
+    rc = cx_runv_timeout(av, 30, &out, &outn);
+    len = out ? (long)outn : 0;
+    if (rc != 0 || !out) {
+        if (err_out && err_cap > 1 && out) {
+            long n = len < err_cap - 1 ? len : err_cap - 1;
+            for (long i = 0; i < n; i++) err_out[i] = out[i];
+            err_out[n] = 0;
+        }
+        if (out) mm_free(out);
+        return (rc == 1) ? 1 : 2;
+    }
+
+    got_set[0] = 0;
+    while (pos < len) {
+        long end = pos;
+        while (end < len && out[end] != '\n') end++;
+        long ln = end - pos;
+        if (ln > 0) {
+            if (ln >= 11 && tx_same(out + pos, 11, "EXT_PIN\tOK\t", 11)) {
+                extpin_row_t tmp;
+                if (ep_copy_kv(out + pos, ln, "package=", tmp.pkg, sizeof tmp.pkg) != 0 ||
+                    ep_copy_kv(out + pos, ln, "commit=", tmp.commit, sizeof tmp.commit) != 0 ||
+                    ep_copy_kv(out + pos, ln, "manifest=", tmp.manifest_sha, sizeof tmp.manifest_sha) != 0 ||
+                    ep_copy_kv(out + pos, ln, "scope=", tmp.scope, sizeof tmp.scope) != 0) {
+                    mm_free(out);
+                    return 2;
+                }
+                total_ok++;
+                if (rows) {
+                    if (nr >= max_rows) {
+                        mm_free(out);
+                        return 2;
+                    }
+                    rows[nr++] = tmp;
+                }
+            } else if (ln >= 19 && tx_same(out + pos, 19, "EXT_PIN_SET\tsha256=", 19)) {
+                seen_set++;
+                if (seen_set > 1 || ln != 83 || !ep_is_hex64(out + pos + 19, 64)) {
+                    mm_free(out);
+                    return 2;
+                }
+                for (long i = 0; i < 64; i++) got_set[i] = out[pos + 19 + i];
+                got_set[64] = 0;
+            }
+        }
+        pos = end + 1;
+    }
+    mm_free(out);
+    if (seen_set != 1 || total_ok < 1) return 2;
+    if (nrows_out) *nrows_out = total_ok;
+    if (set_sha_out) {
+        for (long i = 0; i < 65; i++) set_sha_out[i] = got_set[i];
+    }
+    return 0;
+}
