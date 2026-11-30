@@ -841,7 +841,18 @@ static void accept_trees_load(void) {
     free(b);
     accept_trees_gc();
 }
-static int units_find_row(const char *mroot, const char *unit_id, char want_owner[64], char want_branch[128]) {
+static int unit_lists_branch(const char *list, const char *branch) {
+    size_t len = strlen(branch);
+    for (const char *p = list; *p;) {
+        const char *end = strchr(p, ',');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n == len && !strncmp(p, branch, n)) return 1;
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+static int units_find_row(const char *mroot, const char *unit_id, const char *branch, char want_owner[64], char want_branch[128]) {
     char upath[PW];
     unsigned char *ub = 0; int64_t un = 0;
     want_owner[0] = 0; want_branch[0] = 0;
@@ -859,7 +870,7 @@ static int units_find_row(const char *mroot, const char *unit_id, char want_owne
                 line[ll] = 0;
                 char *c[8]; int nc = 0; char *q = line;
                 while (nc < 8) { c[nc++] = q; char *tb = strchr(q, '\t'); if (!tb) break; if (nc < 8) *tb++ = 0; q = tb; }
-                if (nc >= 8 && !strcmp(c[0], unit_id)) {
+                if (nc >= 8 && (unit_id ? !strcmp(c[0], unit_id) : unit_lists_branch(c[4], branch))) {
                     (void)cx_fmt(want_owner, 64, "%s", c[3]);
                     (void)cx_fmt(want_branch, 128, "%s", c[4]);
                     rc = 0;
@@ -928,7 +939,7 @@ static void srv_branch_create(const char *req_ow_raw, const char *unit_id, const
             return;
         }
     }
-    int urc = units_find_row(mroot, unit_id, want_ow, want_br);
+    int urc = units_find_row(mroot, unit_id, 0, want_ow, want_br);
     if (urc == -2) { radd("ERR\tbranch-missing-units-table\t%s/plans/v01x-units.tsv\n", mroot); return; }
     if (urc != 0) { radd("ERR\tbranch-unknown-unit\tunit=%s\trequested_owner=%s\n", unit_id, req_ow); return; }
     if (strcmp(want_ow, req_ow) != 0) {
@@ -2789,6 +2800,17 @@ static int has_window_worktrees(const char *wt_base) {
     sy_dir_close(&d);
     return 0;
 }
+static int registered_window_leaf(const char *root, const char *leaf, const char *owner) {
+    char prefix[80], ref[128], expected[128], registered[128], want_owner[64];
+    if (cx_fmt(prefix, sizeof prefix, "w-%s-", owner) || strncmp(leaf, prefix, strlen(prefix))) return 0;
+    char *args[] = {"git", "-C", (char *)root, "symbolic-ref", "-q", "HEAD", 0};
+    if (cx_fmt(expected, sizeof expected, "refs/heads/w/%s", leaf + 2) ||
+        runcap(args, ref, sizeof ref) != 0) return 0;
+    chomp(ref);
+    return !strcmp(ref, expected) &&
+           units_find_row(main_root, 0, ref + 11, want_owner, registered) == 0 &&
+           !strcmp(owner, want_owner);
+}
 static int shared_checkout_write_gate(const char *root, int use_flow_root, const char *tag, const char *op, const char *path, int argc, char **argv) {
     char wt_base[PW + 64], norm_t[PW * 2], rreal[PW], env_ow[64], arg_ow[64], own_wt[PW + 128], hint_wt[PW + 128], cwd_vwt[PW + 128];
     const char *fr = use_flow_root ? getenv("UNISACC_FLOW_ROOT") : 0, *raw_env = getenv("DEVSVC_OWNER"), *raw_arg = 0;
@@ -2854,6 +2876,10 @@ static int shared_checkout_write_gate(const char *root, int use_flow_root, const
                 if (shared_wleaf_ok(leaf) && own_wt[0]) {
                     /* the caller runs inside a version-branch worktree: that tree is a work area for every owner, besides its own w-<owner> */
                     if (leaf[0] == 'v' && cx_fmt(cwd_vwt, sizeof cwd_vwt, "%s/%s", wt_base, leaf)) cwd_vwt[0] = 0;
+                    if (registered_window_leaf(rreal, leaf, es[0] ? es : as)) {
+                        if (cx_fmt(own_wt, sizeof own_wt, "%s/%s", wt_base, leaf)) own_wt[0] = 0;
+                        if (own_wt[0] && cx_fmt(hint_wt, sizeof hint_wt, "%s", own_wt)) hint_wt[0] = 0;
+                    }
                 } else if (shared_wleaf_ok(leaf)) {
                     if (cx_fmt(own_wt, sizeof own_wt, "%s/%s", wt_base, leaf)) own_wt[0] = 0;
                     if (own_wt[0] && cx_fmt(hint_wt, sizeof hint_wt, "%s", own_wt)) hint_wt[0] = 0;
