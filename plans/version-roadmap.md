@@ -305,3 +305,46 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 - v0.1.14 = nn 切片迁移第一期(routespan + cxmn_tag),不变。
 - v0.1.15 = 一类:运行库链接与头文件缺陷。含 environ 守卫修复(只含 stdio.h 的程序读 extern char **environ 为 NULL;补丁与证据见 .work/u15-environ-guard.md)和未定义 extern 数据符号读 0 且无链接错误(UNDEF-LINK-RC0 只覆盖函数;设计见同文档)。
 - v0.1.16 = 静态重复合并(U13-1/2),首项 SHA-256 四份副本合并。
+
+## v0.1.14 Publication and v0.1.15/v0.1.16 Version Attribution (2026-11-30)
+
+### v0.1.14 Publication Record
+
+| Version | Status | APE | Strict Summary (total/PASS/XFAIL/UNKNOWN/FAIL) |
+| --- | --- | --- | --- |
+| v0.1.14 | published (Latest) | `6929841e` | `913/873/19/21/0` |
+
+### Version Attribution Rows
+
+| Item | Target Version | Notes |
+| --- | --- | --- |
+| Order 13 tier docs (`docs/cx/ext-package-tiers.md`, `docs/cx/ext-package-consumer-guide.md`) | v0.1.15 | Doc-only unit queued after U1-U4 |
+| tcc/cosmo purge slices A and B | v0.1.16 | Deferred from v0.1.15 |
+| random-expr `gcc_cx`/`clang_cx` switch | v0.1.16 | Full cx-oracle switch deferred from v0.1.15 |
+
+### 2026-11-30 v0.1.15 冻结范围与 v0.1.16 推迟项(cc 裁定)
+
+依据:分段提交门栈经多轮复核仍有开口项,其 devsvc 负责窗口中途失去上下文,无法在 v0.1.15 冻结前落地;新批次提交受 60 秒限制,Order 10 提交 1 到 3 依赖该门。
+
+| 项 | 版本 | 说明 |
+| --- | --- | --- |
+| v0.1.15 携带:SQLite/argx/wrapper/tsvx 离线钉住、扩展包分层文档、上一公开版 netregen、证据归档与 homepaths、发布说明预检、Order 10 仅选择器、pragma 迁移对账与 setup 计数、Order 5 子进程 rc 与 stderr | v0.1.15 | 已落库,tip `17784cde5`;M01-M37 钉在该提交重算,排除 13 个待定的 Order 10 路径 |
+| Order 10 提交 1 到 3(release-post-b、release-exec-q、默认组切换与精简) | v0.1.16 | 等分段提交门栈;13 个路径停放在私有引用 refs/work/v0.1.15-order10-parked |
+| Order 6 prerun 冲突域规划器 | v0.1.16 | 新增检查、模块与生成器须新登记;按小批次提交,在分段提交门之后 |
+| 分段提交门栈(gaterec 模块、消费端、单元 3 与 4、清扫器、检查) | v0.1.16 | devsvc 工作归 cdx-devsvc;cdx 只做 unisacc.com 产品线 |
+| 混合车道夹具、by-name 拒绝激活、根安装加固 | v0.1.16 | 自 v0.1.15 推迟 |
+| 已过复核待落(v0.1.15 冻结后依序):U16-environ、切片 A v2、切片 B v2、Landlock v2、safe-v4、U5a v4、P2b-a1 v2 | v0.1.16 | 落地顺序见 v016-landing-order |
+| 修改中:R1 v4、B1 与 B2 合并栈、P2b-a2、U5b 重叠、A v3、R2、R3 | v0.1.16 | 两轮封顶后按安全子集拆分交付 |
+| U6(net.httpd 迁移,仅 httpd,四个传输叶与 chunked 由绑定的只读 r 提供)、U8(textx 映射切换) | v0.1.16 | 计划 v3 范围;U6 改 cxroot.tsv 必须重算基础 SID,原生内核上下文预期不漂移 |
+
+### 2026-12-01 v0.1.15 公开后新增 v0.1.16 交付物(cc 裁定)
+
+| 交付物 | 归属 | 状态与依赖 |
+|---|---|---|
+| devsvc push-owner-v2(42be692d)与 exact-parent-v3(df888af3)加夹具预算一行(74f44ced) | v0.1.16 | 两轮静态 PASS;落库前须真实编译、夹具运行与变异;按 V16-queue-index.md(a28a7a45)顺序与波次 |
+| 端点固定与续期设计 v2(3bfc4711) | v0.1.16 | 设计已评审并修订;依赖 rearm-consume 通道与 freeze 表和锁 TTL 对齐的实现 |
+| 门卫波次 W1 到 W5 手册(V16-gatekeeper-waves-runbook)与依赖图(5063b36a) | v0.1.16 | W5 等已发布 U6 OID 与可达 U8 textx 输入 |
+| release-post 第 3 步前置备份清单写入模式 | v0.1.16 | 本版因缺清单在第 3 步被拒;须把 backup-evidence 写入模式列为 release-post 前置或在 execute 第 3 步创建 |
+| 预跑 parallel-8 外层 58 秒窗口装箱、runnerprep 上限、预跑 STOP 告警 | v0.1.16 | W0160/W0162/W0169/W0219/W0227 超时 rc=124,根因未定位 |
+| allowlist 到期取 max(冻结截止, 现在加 3 小时);chain-ready 的上一公开版登记检查;冻结感知 preflight;所有者 RE-ARM 动词;退役三条 win-arm64 allowlist 行;hosttcc 退役 W3a | v0.1.16 | 见 v0.1.15 账本 |
+| PRODUCT_MAP_QUERY independent-bytes-mismatch(根换 0.1.15 后 derive 唯一拒绝) | v0.1.16 优先 1 | cdx 隔离诊断中,会卡下一版 chain-ready |

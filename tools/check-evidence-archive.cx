@@ -1,0 +1,85 @@
+/* Exercise plan validation, byte digests and no-replacement publication. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use sysx.processcore
+#pragma cx use cxlib.ckassert
+
+static char work[4096], plan[4400], source[4400];
+static char *tool;
+static int failed;
+static const char *scrubbed = "a ~/one ~/two and ~/three\n";
+static const char *header = "archive_name\tsource_path\tsha256\tscrub_home\n";
+static int invoke(const char *want, const char *output) {
+    char *argv[10];
+    int n = 0;
+    if (tool) argv[n++] = tool;
+    else {
+        argv[n++] = "sh"; argv[n++] = "./unisacc.com";
+        argv[n++] = "tools/evidence-archive.cx"; argv[n++] = "--";
+    }
+    argv[n++] = "0.1.14"; argv[n++] = plan; argv[n++] = "--root"; argv[n++] = work; argv[n] = 0;
+    np_result r = {0};
+    char why[256];
+    int ok = !pc_run(argv, ".", 0, 25, &r, why, sizeof why, 1) &&
+        (want ? r.rc == 1 && r.err && strstr(r.err, want) : r.rc == 0 && r.out && strstr(r.out, output));
+    if (!ok && r.err) fputs(r.err, stderr);
+    pc_free(&r);
+    return ok;
+}
+static int write_plan(const char *name, const char *sha, const char *scrub) {
+    char content[6000];
+    return !cx_fmt(content, sizeof content, "%s%s\t%s\t%s\t%s\n", header, name, source, sha, scrub) &&
+           !sy_write_atomic(plan, content, strlen(content), 0600);
+}
+static int bytes_are(const char *path, const char *want) {
+    unsigned char *bytes = 0; int64_t n;
+    int ok = !sy_read_file(path, &bytes, &n, 4096) &&
+        n == (int64_t)strlen(want) && !memcmp(want, bytes, n);
+    free(bytes);
+    return ok;
+}
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--all") && !strcmp(argv[2], "--tool") && argv[3][0] == '/') tool = argv[3];
+    else if (argc != 1) return 2;
+    if (sy_mkdtemp(sy_tmpdir(), "check-evidence-archive-", work, sizeof work)) return 2;
+    char parent[4400], target[4400], escaped[4400], first[4400], missing[4400];
+    char sha[65], clean_sha[65], record[480], original[256];
+    const char *home = "home", *users = "Users";
+    int ready = !cx_fmt(plan, sizeof plan, "%s/plan.tsv", work) &&
+        !cx_fmt(source, sizeof source, "%s/source.log", work) &&
+        !cx_fmt(parent, sizeof parent, "%s/release/evidence", work) &&
+        !cx_fmt(target, sizeof target, "%s/0.1.14/kept.log", parent) &&
+        !cx_fmt(first, sizeof first, "%s/0.1.14/first.log", parent) &&
+        !cx_fmt(missing, sizeof missing, "%s/0.1.14/missing.log", parent) &&
+        !cx_fmt(escaped, sizeof escaped, "%s/escape.log", parent) &&
+        !cx_fmt(original, sizeof original, "a /%s/example/one /%s/sample/two and C:\\%s\\test\\three\n",
+                home, users, users) &&
+        !sy_mkdir_all(parent, 0700) && !sy_write_atomic(source, original, strlen(original), 0600) &&
+        !sy_sha256_hex(original, strlen(original), sha) &&
+        !sy_sha256_hex(scrubbed, strlen(scrubbed), clean_sha) &&
+        !cx_fmt(record, sizeof record,
+                "archive=kept.log\tsource_sha256=%s\toutput_sha256=%s\tscrub_count=3\n", sha, clean_sha);
+    if (ready) {
+        ck_record(&failed, write_plan("../escape.log", sha, "no") && invoke("reason=invalid-archive-name\t", 0) &&
+              sy_exists(escaped) == 0, "archive-traversal-name-refused");
+        ck_record(&failed, write_plan("kept.log", sha, "yes") && invoke(0, record) &&
+              bytes_are(target, scrubbed) && bytes_are(source, original), "archive-scrub-occurrences-and-digests");
+        ck_record(&failed, write_plan("kept.log", sha, "no") && invoke("reason=overwrite-refused\t", 0) &&
+              bytes_are(target, scrubbed), "archive-overwrite-refused");
+        ck_record(&failed, write_plan("missing.log", clean_sha, "no") && invoke("reason=source-sha-mismatch\t", 0) &&
+              sy_exists(missing) == 0, "archive-source-sha-mismatch-refused");
+        char multiple[11000];
+        ck_record(&failed, !cx_fmt(multiple, sizeof multiple, "%sfirst.log\t%s\t%s\tno\nmissing.log\t%s\t%s\tno\n",
+                      header, source, sha, source, clean_sha) &&
+              !sy_write_atomic(plan, multiple, strlen(multiple), 0600) &&
+              invoke("reason=source-sha-mismatch\trow=3\tpublished=0", 0) &&
+              sy_exists(first) == 0 && sy_exists(missing) == 0 &&
+              bytes_are(target, scrubbed) && bytes_are(source, original),
+              "archive-validates-all-sources-before-publication");
+    }
+    if (sy_remove_all(work) || !ready) return 2;
+    printf("CHECK_EVIDENCE_ARCHIVE\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}

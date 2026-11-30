@@ -2,13 +2,13 @@
  * Dry-run and check only read their input tree. Write first proves that the
  * supplied compiler resolves a real import using the new spelling.
  * Dry-run and write print advisory hazards from the original bytes. */
-#pragma unisa use sys.fs
-#pragma unisa use sys.env
-#pragma unisa use sys.posix
-#pragma unisa use sys.sha
-#pragma unisa use sysx.run
-#pragma unisa use mem.heap
-#pragma unisa use mem.bytes
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use sysx.run
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
 
 #define PR_PATH 8192
 #define PR_LIMIT (64L << 20)
@@ -19,7 +19,7 @@ enum { PR_DRY_RUN, PR_CHECK, PR_WRITE };
 
 typedef struct {
     long count[PR_KINDS];
-    long files, editions;
+    long files, editions, active_vendor;
 } PrCounts;
 
 typedef struct {
@@ -56,6 +56,12 @@ typedef struct {
     const char *include[64], *exclude[64];
     int includes, excludes;
 } PrScope;
+
+typedef struct { const char *path, *sha, *reason; int consumed; } PrNegative;
+static PrNegative negatives[256];
+static int nnegatives;
+static const char *activation_tool, *activation_candidate;
+static char activation_candidate_sha[65];
 
 static int pr_error(const char *reason, const char *path) {
     fprintf(stderr, "PRAGMA_RESPELL_REFUSE\t%s\t%s\n", reason, path);
@@ -116,12 +122,18 @@ static int pr_known_kind(const unsigned char *s, long n) {
     return 0;
 }
 
-static int pr_match(const unsigned char *s, long hash, long n, int literal, PrMatch *m) {
+static long pr_old_vendor(const unsigned char *s, long hash, long n, int literal) {
     long pragma = pr_gap(s, hash + 1, n, literal);
-    if (n - pragma < 6 || memcmp(s + pragma, "pragma", 6)) return 0;
+    if (n - pragma < 6 || memcmp(s + pragma, "pragma", 6)) return -1;
     long vendor = pr_gap(s, pragma + 6, n, literal);
     if (vendor == pragma + 6 || n - vendor < 5 || memcmp(s + vendor, "unisa", 5) ||
-        (n - vendor > 5 && pr_word_char(s[vendor + 5]))) return 0;
+        (n - vendor > 5 && pr_word_char(s[vendor + 5]))) return -1;
+    return vendor;
+}
+
+static int pr_match(const unsigned char *s, long hash, long n, int literal, PrMatch *m) {
+    long vendor = pr_old_vendor(s, hash, n, literal);
+    if (vendor < 0) return 0;
     m->start = vendor;
     m->end = vendor + 5;
     m->preserved_gap = 0;
@@ -398,7 +410,7 @@ static void pr_take(PrRewrite *r, const unsigned char *s, const PrMatch *m, int 
 }
 
 static void pr_scan_source(const unsigned char *s, long n, PrRewrite *r) {
-    long at = 0;
+    long at = (n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF) ? 3 : 0;
     long quoted_start = 0;
     int state = PR_CODE, bol = 1, quoted_bol = 0, adjacent_quote = 0;
     unsigned char quote = 0;
@@ -409,6 +421,7 @@ static void pr_scan_source(const unsigned char *s, long n, PrRewrite *r) {
             int literal = state == PR_QUOTED && quote == '"' && quoted_bol;
             int comment = state == PR_LINE_COMMENT || state == PR_BLOCK_COMMENT;
             PrMatch match;
+            if (directive && pr_old_vendor(s, at, n, 0) >= 0) r->counts->active_vendor++;
             if ((directive || literal || comment) && pr_match(s, at, n, literal, &match) &&
                 (!comment || match.edition)) {
                 if (literal) pr_audit_literal(r, s, n, &match, quoted_start);
@@ -548,6 +561,7 @@ static long pr_selected(const PrCounts *counts, unsigned mask) {
 }
 
 static void pr_accumulate(PrCounts *to, const PrCounts *from) {
+    to->active_vendor += from->active_vendor;
     to->files += from->files;
     to->editions += from->editions;
     for (int k = 0; k < PR_KINDS; k++) to->count[k] += from->count[k];
@@ -574,6 +588,101 @@ static int pr_archive(const char *path) {
         if (!strncmp(p, "archive/", 8)) return 1;
         p = strchr(p, '/');
         if (p) p++;
+    }
+    return 0;
+}
+
+/* Each entry names a dedicated negative source file, with exact bytes and rationale. */
+static int pr_read_negatives(const char *path, unsigned char **data) {
+    const char *header = "path\tsha256\treason\n";
+    int64_t size = 0;
+    if (sy_read_file(path, data, &size, 1L << 20) || !*data || (size_t)size < strlen(header) ||
+        memchr(*data, 0, (size_t)size) || memcmp(*data, header, strlen(header)))
+        return pr_error("negative-list", path);
+    char *at = (char *)*data + strlen(header), *end = (char *)*data + size;
+    while (at < end) {
+        char *nl = memchr(at, '\n', (size_t)(end - at));
+        if (!nl || nnegatives == 256) return pr_error("negative-row", path);
+        *nl = 0;
+        char *sha = strchr(at, '\t');
+        if (!sha) return pr_error("negative-row", path);
+        *sha++ = 0;
+        char *reason = strchr(sha, '\t');
+        if (!reason) return pr_error("negative-row", path);
+        *reason++ = 0;
+        if (!pr_path(at) || pr_archive(at) || (!pr_suffix(at, ".cx") && !pr_suffix(at, ".c")) ||
+            strlen(sha) != 64 || !reason[0] || strchr(reason, '\t') || strchr(reason, '\r'))
+            return pr_error("negative-row", path);
+        const char *negative_prefix = "tests/cases/pragma-by-name-legacy-";
+        if (activation_tool && (strncmp(at, negative_prefix, strlen(negative_prefix)) ||
+            strchr(at + strlen(negative_prefix), '/')))
+            return pr_error("activation-negative-not-dedicated", at);
+        for (int i = 0; i < 64; i++)
+            if (!(sha[i] >= '0' && sha[i] <= '9') && !(sha[i] >= 'a' && sha[i] <= 'f'))
+                return pr_error("negative-digest", at);
+        for (int i = 0; i < nnegatives; i++)
+            if (!strcmp(negatives[i].path, at)) return pr_error("negative-duplicate", at);
+        PrNegative row = {at, sha, reason, 0};
+        negatives[nnegatives++] = row;
+        at = nl + 1;
+    }
+    return 0;
+}
+
+static int pr_fingerprint(const char *path, char sha[65]) {
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    int bad = sy_read_file(path, &bytes, &n, PR_LIMIT) || !bytes ||
+              sy_sha256_hex(bytes, n, sha);
+    mm_free(bytes);
+    return bad;
+}
+
+static int pr_reject_negative(const unsigned char *bytes, int64_t n) {
+    char tmp[PR_PATH], sample[PR_PATH];
+    if (sy_mkdtemp(sy_tmpdir(), "pragma-activation-", tmp, sizeof tmp)) return 1;
+    int bad = cx_fmt(sample, sizeof sample, "%s/negative.cx", tmp) ||
+              sy_write_file(sample, bytes, n, 0600);
+    if (!bad) {
+        char *argv[6];
+        int k = 0;
+        if (pr_suffix(activation_candidate, ".com")) argv[k++] = "sh";
+        argv[k++] = (char *)activation_candidate;
+        argv[k++] = "-cx-plan";
+        argv[k++] = sample;
+        argv[k] = 0;
+        px_opts opts;
+        px_result result = {0};
+        px_opts_init(&opts);
+        opts.argv = argv;
+        opts.deadline_ms = 20000;
+        opts.kill_tree = 1;
+        bad = px_run(&opts, &result) || result.timed_out || result.truncated ||
+              result.code != 1 || result.outn || !result.err ||
+              !strstr(result.err, "error: #pragma unisa is no longer supported. Use #pragma cx instead.\n");
+        px_result_free(&result);
+    }
+    return sy_remove_all(tmp) || bad;
+}
+
+/* Return 1 for a consumed intentional negative, 0 for an ordinary file. */
+static int pr_consume_negative(const char *rel, const unsigned char *bytes, int64_t n, long directives) {
+    for (int i = 0; i < nnegatives; i++) {
+        PrNegative *row = &negatives[i];
+        if (strcmp(row->path, rel)) continue;
+        char sha[65];
+        if (row->consumed || !directives || sy_sha256_hex(bytes, n, sha) || strcmp(sha, row->sha)) {
+            pr_error("negative-witness", rel);
+            return -1;
+        }
+        if (activation_candidate && pr_reject_negative(bytes, n)) {
+            pr_error("negative-rejection-receipt", rel);
+            return -1;
+        }
+        row->consumed = 1;
+        printf("PRAGMA_RESPELL_NEGATIVE\tpath=%s\tdirectives=%ld\tsha256=%s\treason=%s\treceipt=%s\n",
+               rel, directives, sha, row->reason, activation_candidate ? "named-rejection" : "scan-only");
+        return 1;
     }
     return 0;
 }
@@ -722,6 +831,9 @@ static int pr_publish(const char *root, const PrEdit *edits, long n) {
 
 static int pr_walk(const char *root, char *inventory, long len, unsigned mask, int action, int details,
                    const PrScope *scope) {
+    const char *release_ci[] = {"release/ci/apecore.cx", "release/ci/capsulezip.cx", "release/ci/json.cx",
+                                "release/ci/seal-bind.cx", "release/ci/validate-manifest.cx"};
+    int release_seen[5] = {0};
     long paths = 0;
     for (long i = 0; i < len; i++) if (!inventory[i]) paths++;
     if ((len && inventory[len - 1]) || paths > 65000)
@@ -758,10 +870,22 @@ static int pr_walk(const char *root, char *inventory, long len, unsigned mask, i
             continue;
         }
         scanned++;
+        if (activation_tool) {
+            for (int k = 0; k < 5; k++)
+                if (!strcmp(rel, release_ci[k])) release_seen[k] = 1;
+        }
         PrCounts counts = {0}, residual = {0};
         int markdown = pr_suffix(rel, ".md");
         PrAudit audit = {rel, 0, 1, 0};
         long outn = pr_edit_bytes(bytes, n, 0, markdown, mask, &counts, action == PR_CHECK ? 0 : &audit);
+        int negative = pr_consume_negative(rel, bytes, n, counts.active_vendor);
+        if (negative) {
+            mm_free(bytes);
+            if (negative < 0) rc = 2;
+            continue;
+        }
+        if ((activation_tool || (action == PR_CHECK && (mask & (1U << PR_DIRECTIVE)))) && counts.active_vendor)
+            printf("PRAGMA_ACTIVE_OLD_VENDOR\tpath=%s\tcount=%ld\n", rel, counts.active_vendor);
         if (action != PR_CHECK)
             hazards += audit.hits + pr_scan_hazards(bytes, n, rel) + pr_non_source_hazards(bytes, n, rel);
         int edited = outn != n;
@@ -797,6 +921,10 @@ static int pr_walk(const char *root, char *inventory, long len, unsigned mask, i
         }
         mm_free(bytes);
     }
+    for (int i = 0; !rc && i < nnegatives; i++)
+        if (!negatives[i].consumed) rc = pr_error("negative-unconsumed", negatives[i].path);
+    for (int k = 0; activation_tool && !rc && k < 5; k++)
+        if (!release_seen[k]) rc = pr_error("activation-release-closure-missing", release_ci[k]);
     if (action != PR_CHECK) printf("PRAGMA_RESPELL_HAZARDS\tcount=%ld\n", hazards);
     if (!rc && action == PR_WRITE) rc = pr_publish(root, edits, edit_count);
     if (!rc) {
@@ -806,7 +934,17 @@ static int pr_walk(const char *root, char *inventory, long len, unsigned mask, i
                action == PR_WRITE ? "write" : action == PR_CHECK ? "check" : "dry-run",
                total.count[0], total.count[1], total.count[2], selected, total.files,
                scanned, skipped_archive, skipped_binary, skipped_scope, total.editions, skipped_history);
-        if (action == PR_CHECK && selected) rc = 1;
+        if (activation_tool) {
+            char tool_sha[65], candidate_sha[65];
+            if (pr_fingerprint("tools/pragma-respell.cx", tool_sha) || strcmp(tool_sha, activation_tool) ||
+                pr_fingerprint(activation_candidate, candidate_sha) || strcmp(candidate_sha, activation_candidate_sha))
+                rc = pr_error("activation-identity-changed", root);
+            else {
+                printf("PRAGMA_ACTIVATION\tscope=git-tracked\trelease_ci=5/5\tscanner_sha=%s\tcandidate_sha=%s\tactive_old=%ld\tnegatives=%d\trejected=%d\n",
+                       tool_sha, candidate_sha, total.active_vendor, nnegatives, nnegatives);
+                if (total.active_vendor) rc = 1;
+            }
+        } else if (action == PR_CHECK && (selected || ((mask & (1U << PR_DIRECTIVE)) && total.active_vendor))) rc = 1;
     }
     for (long i = 0; i < dir_count; i++) mm_free(dirs[i].name);
     for (long i = 0; i < edit_count; i++) {
@@ -819,7 +957,7 @@ static int pr_walk(const char *root, char *inventory, long len, unsigned mask, i
 }
 
 int main(int argc, char **argv) {
-    const char *root_arg = ".", *list = 0, *compiler = "./unisacc.com";
+    const char *root_arg = ".", *list = 0, *compiler = "./unisacc.com", *negative_list = 0;
     unsigned mask = 1U << PR_DIRECTIVE;
     PrScope scope = {0};
     int action = PR_DRY_RUN, action_set = 0, details = 0;
@@ -827,6 +965,11 @@ int main(int argc, char **argv) {
         const char *arg = argv[i];
         if (!strcmp(arg, "--root") && i + 1 < argc) root_arg = argv[++i];
         else if (!strcmp(arg, "--inventory") && i + 1 < argc) list = argv[++i];
+        else if (!strcmp(arg, "--legacy-negatives") && !negative_list && i + 1 < argc) negative_list = argv[++i];
+        else if (!strcmp(arg, "--activation") && !activation_tool && i + 2 < argc) {
+            activation_tool = argv[++i];
+            activation_candidate = argv[++i];
+        }
         else if (!strcmp(arg, "--compiler") && i + 1 < argc) compiler = argv[++i];
         else if (!strcmp(arg, "--include") && i + 1 < argc && scope.includes < 64 && pr_path(argv[i + 1]))
             scope.include[scope.includes++] = argv[++i];
@@ -845,18 +988,33 @@ int main(int argc, char **argv) {
             if (!strcmp(arg, "--check")) action = PR_CHECK;
             if (!strcmp(arg, "--write")) action = PR_WRITE;
         } else {
-            return pr_error("usage: --dry-run|--check|--write [--mode directives|literals|docs|all] [--include DIR] [--exclude DIR] [--root DIR] [--inventory NUL_PATHS] [--compiler APE] [--details]", arg);
+            return pr_error("usage: --dry-run|--check|--write [--mode directives|literals|docs|all] [--include DIR] [--exclude DIR] [--root DIR] [--inventory NUL_PATHS] [--legacy-negatives TSV] [--activation SCANNER_SHA REJECTION_APE] [--compiler APE] [--details]", arg);
         }
     }
     char root[PR_PATH];
     if (sy_realpath(root_arg, root, sizeof root) < 0) return pr_error("root", root_arg);
+    if (activation_tool) {
+        char cwd[PR_PATH], sha[65];
+        if (action != PR_CHECK || list || scope.includes || scope.excludes ||
+            mask != (1U << PR_DIRECTIVE) || !negative_list || activation_candidate[0] != '/' ||
+            sy_realpath(".", cwd, sizeof cwd) < 0 || strcmp(cwd, root) ||
+            pr_fingerprint("tools/pragma-respell.cx", sha) || strcmp(sha, activation_tool) ||
+            pr_fingerprint(activation_candidate, activation_candidate_sha))
+            return pr_error("activation-inputs", root);
+    }
     if (action == PR_WRITE && pr_prove_compiler(compiler)) return 2;
+    unsigned char *negative_bytes = 0;
+    if (negative_list && pr_read_negatives(negative_list, &negative_bytes)) {
+        mm_free(negative_bytes);
+        return 2;
+    }
     if (list) {
         unsigned char *data = 0;
         int64_t n = 0;
-        if (sy_read_file(list, &data, &n, PR_LIMIT) || !data) return pr_error("inventory-read", list);
-        int rc = pr_walk(root, (char *)data, n, mask, action, details, &scope);
+        int rc = sy_read_file(list, &data, &n, PR_LIMIT) || !data ? pr_error("inventory-read", list) :
+                 pr_walk(root, (char *)data, n, mask, action, details, &scope);
         mm_free(data);
+        mm_free(negative_bytes);
         return rc;
     }
     char *git[] = {"git", "ls-files", "-z", "--cached", "--", 0};
@@ -870,5 +1028,6 @@ int main(int argc, char **argv) {
     int failed = px_run(&opts, &result) || result.code || result.truncated;
     int rc = failed ? pr_error("git-inventory", root) : pr_walk(root, result.out, result.outn, mask, action, details, &scope);
     px_result_free(&result);
+    mm_free(negative_bytes);
     return rc;
 }

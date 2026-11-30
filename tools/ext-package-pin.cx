@@ -1,0 +1,638 @@
+/* tools/ext-package-pin.cx -- offline verifier for build/ext-package-pins.tsv and tracked mirror files.
+ *
+ *   cx tools/ext-package-pin.cx -- verify --repo REPO --rev REV --root SNAP [--package PKG]
+ *
+ * Enforces:
+ *   (1) full 40-hex REV in REPO (with --no-replace-objects): reads build/ext-package-pins.tsv,
+ *       build/ext-package-files/<pkg>.tsv, and every committed mirror blob from git show REV:<path>;
+ *       verifies exact byte length via git cat-file -s and enforces a NUL-free source contract on
+ *       both committed blobs and SNAP files; checks git ls-tree -r REV on mirror_path for exact
+ *       path set and Git mode 100644;
+ *   (2) strict schema (ASCII + trailing LF, exact headers, exact column count, valid repo, lowercase hex,
+ *       sorted unique keys, bounds-checked scope, git mode 100644);
+ *   (3) snapshot mode policy (intended contract): committed mirror files MUST have Git mode 100644;
+ *       snapshot files in SNAP MUST be regular files with (mode & 0111) == 0 (non-executable; e.g. 0644
+ *       or 0444 read-only snapshots are accepted);
+ *   (4) strict path containment & single-open reads: checks every ancestor of SNAP root and every
+ *       relative hop for symlinks, opens each verified file once with O_RDONLY|O_NOFOLLOW, verifies
+ *       fstat(fd) kind/mode, and hashes bytes read from that same fd (no path reopen race); flat
+ *       mirror inventory with clean EOF and no extra files in mirror_dir. Keeping SNAP immutable
+ *       between verification and consumption (no concurrent parent replacement) is the caller's
+ *       responsibility (chain-run / chain-step / candidate-chain immutable snapshot contract).
+ * Output:
+ *   EXT_PIN<TAB>OK<TAB>package=<P><TAB>commit=<OID><TAB>manifest=<SHA><TAB>scope=<S>
+ *   EXT_PIN_SET<TAB>sha256=<SHA>
+ * Refusals exit 1 with:
+ *   EXT_PIN<TAB>REFUSE<TAB>reason=<R><TAB>package=<P><TAB>path=<PATH><TAB>expected=<E><TAB>actual=<A>
+ * Usage errors exit 2. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sha
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static int refuse(const char *reason, const char *pkg, const char *path, const char *exp, const char *act) {
+    printf("EXT_PIN\tREFUSE\treason=%s\tpackage=%s\tpath=%s\texpected=%s\tactual=%s\n",
+           reason, pkg ? pkg : "-", path ? path : "-", exp ? exp : "-", act ? act : "-");
+    return 1;
+}
+
+static int is_lower_hex(const char *s, long n) {
+    for (long i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return n > 0;
+}
+
+static int is_all_zero_hex(const char *s, long n) {
+    for (long i = 0; i < n; i++) if (s[i] != '0') return 0;
+    return n > 0;
+}
+
+static int is_ascii_lf(const unsigned char *b, int64_t n) {
+    if (n <= 0 || b[n - 1] != '\n') return 0;
+    for (int64_t i = 0; i < n; i++) {
+        unsigned char c = b[i];
+        if (c == '\t' || c == '\n') continue;
+        if (c < 0x20 || c > 0x7e) return 0;
+    }
+    return 1;
+}
+
+static int valid_pkg_name(const char *s, long n) {
+    if (n <= 0 || n >= 64) return 0;
+    for (long i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return 0;
+    }
+    return 1;
+}
+
+static int valid_repo_name(const char *s, long n) {
+    if (n <= 0 || n >= 128 || s[0] == '/' || s[n - 1] == '/') return 0;
+    for (long i = 0; i < n; i++) {
+        char c = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/')) return 0;
+        if (c == '.' && i + 1 < n && s[i + 1] == '.') return 0;
+    }
+    return 1;
+}
+
+static int valid_rel_path(const char *s, long n) {
+    long i = 0, seg = 0;
+    if (n <= 0 || n >= 256 || s[0] == '/' || s[n - 1] == '/') return 0;
+    while (i <= n) {
+        if (i == n || s[i] == '/') {
+            long sl = i - seg;
+            if (sl <= 0) return 0;
+            if (sl == 1 && s[seg] == '.') return 0;
+            if (sl == 2 && s[seg] == '.' && s[seg + 1] == '.') return 0;
+            seg = i + 1;
+        } else {
+            unsigned char c = (unsigned char)s[i];
+            if (c < 0x20 || c == 0x7f || c == '\\') return 0;
+        }
+        i++;
+    }
+    return 1;
+}
+
+static int valid_flat_name(const char *s, long n) {
+    if (!valid_rel_path(s, n)) return 0;
+    for (long i = 0; i < n; i++) if (s[i] == '/') return 0;
+    return 1;
+}
+
+static int split_exact_tabs(const char *line, long ln, long *cs, long *cl, int want) {
+    int nc = 0;
+    long k = 0, st = 0;
+    while (k <= ln) {
+        if (k == ln || line[k] == '\t') {
+            if (nc >= want) return -1;
+            cs[nc] = st;
+            cl[nc] = k - st;
+            nc++;
+            st = k + 1;
+        }
+        k++;
+    }
+    return nc == want ? 0 : -1;
+}
+
+static int check_root_ancestors(const char *root) {
+    char cur[4400];
+    long rlen = tx_len(root, 4096), i = 0;
+    if (rlen <= 0 || rlen >= 4096) return -3;
+    while (i <= rlen) {
+        if (i > 0 && (i == rlen || root[i] == '/')) {
+            sy_stat_t st;
+            if (cx_fmt(cur, sizeof cur, "%.*s", (int)i, root)) return -3;
+            int rc = sy_lstat(cur, &st);
+            if (rc < 0) return rc;
+            if (st.kind != 'd') return -99;
+        }
+        i++;
+    }
+    return 0;
+}
+
+static int check_dir_hops(const char *root, const char *rel, int include_leaf) {
+    char cur[4400];
+    long rlen = tx_len(rel, 512), i = 0;
+    int rrc = check_root_ancestors(root);
+    if (rrc < 0) return rrc;
+    while (i <= rlen) {
+        if (i == rlen || rel[i] == '/') {
+            if (i < rlen || include_leaf) {
+                sy_stat_t st;
+                if (cx_fmt(cur, sizeof cur, "%s/%.*s", root, (int)i, rel)) return -3;
+                int rc = sy_lstat(cur, &st);
+                if (rc < 0) return rc;
+                if (st.kind != 'd') return -99;
+            }
+        }
+        i++;
+    }
+    return 0;
+}
+
+/* Open regular non-executable file once with O_NOFOLLOW, fstat(fd), read all bytes from fd.
+ * Returns 0 on success, -2 on ENOENT, -99 on symlink/non-regular, -98 on executable mode, <0 on other I/O error. */
+static int read_regular_file_once(const char *path, unsigned char **out, int64_t *n, int64_t max) {
+    sy_stat_t st;
+    int fd;
+    int64_t cap = 4096, got = 0;
+    unsigned char *buf = 0;
+    *out = 0; *n = 0;
+    fd = sy_open(path, O_RDONLY | O_NOFOLLOW, 0);
+    if (fd < 0) {
+        if (fd == -40) return -99; /* ELOOP: leaf is symlink */
+        return fd;
+    }
+    if (sy_fstat(fd, &st) != 0) { sy_close(fd); return -5; }
+    if (st.kind != 'f') { sy_close(fd); return -99; }
+    if ((st.mode & 0111) != 0) { sy_close(fd); return -98; }
+    if (st.size > max) { sy_close(fd); return -27; }
+    if (st.size > 0) cap = (int64_t)st.size + 1;
+    buf = (unsigned char *)mm_alloc((long)cap);
+    if (!buf) { sy_close(fd); return -12; }
+    for (;;) {
+        if (got >= cap) {
+            int64_t nc = cap * 2;
+            if (nc > max + 1) nc = max + 1;
+            if (nc <= cap) { mm_free(buf); sy_close(fd); return -27; }
+            unsigned char *nb = (unsigned char *)mm_alloc((long)nc);
+            if (!nb) { mm_free(buf); sy_close(fd); return -12; }
+            for (int64_t k = 0; k < got; k++) nb[k] = buf[k];
+            mm_free(buf); buf = nb; cap = nc;
+        }
+        long r = sy_read(fd, buf + got, (long)(cap - got));
+        if (r < 0) { mm_free(buf); sy_close(fd); return (int)r; }
+        if (r == 0) break;
+        got += r;
+        if (got > max) { mm_free(buf); sy_close(fd); return -27; }
+    }
+    sy_close(fd);
+    *out = buf; *n = got;
+    return 0;
+}
+
+static const char *g_inject_eacces = 0;
+
+static int git_show_file(const char *repo, const char *rev, const char *rel, char *out, int ocap) {
+    char spec[512];
+    char *av[9];
+    int cut = 0;
+    if (cx_fmt(spec, sizeof spec, "%s:%s", rev, rel)) return -1;
+    av[0] = "timeout"; av[1] = "20"; av[2] = "git"; av[3] = "--no-replace-objects";
+    av[4] = "-C"; av[5] = (char *)repo; av[6] = "show"; av[7] = spec; av[8] = 0;
+    out[0] = 0;
+    int rc = sy_run(av, out, ocap, &cut);
+    return (rc == 0 && !cut) ? 0 : -1;
+}
+
+static int git_blob_size(const char *repo, const char *rev, const char *rel, int64_t *sz_out) {
+    char spec[512], out[64];
+    char *av[10];
+    int cut = 0;
+    int64_t val = 0;
+    long len, i = 0;
+    if (cx_fmt(spec, sizeof spec, "%s:%s", rev, rel)) return -1;
+    av[0] = "timeout"; av[1] = "20"; av[2] = "git"; av[3] = "--no-replace-objects";
+    av[4] = "-C"; av[5] = (char *)repo; av[6] = "cat-file"; av[7] = "-s"; av[8] = spec; av[9] = 0;
+    out[0] = 0;
+    if (sy_run(av, out, sizeof out, &cut) != 0 || cut) return -1;
+    len = tx_len(out, sizeof out);
+    while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r')) len--;
+    if (len <= 0) return -1;
+    for (i = 0; i < len; i++) {
+        if (out[i] < '0' || out[i] > '9') return -1;
+        val = val * 10 + (out[i] - '0');
+    }
+    *sz_out = val;
+    return 0;
+}
+
+static int git_ls_tree_mirror(const char *repo, const char *rev, const char *mirror_dir, char *out, int ocap) {
+    char *av[12];
+    int cut = 0;
+    av[0] = "timeout"; av[1] = "20"; av[2] = "git"; av[3] = "--no-replace-objects";
+    av[4] = "-C"; av[5] = (char *)repo; av[6] = "ls-tree"; av[7] = "-r";
+    av[8] = (char *)rev; av[9] = "--"; av[10] = (char *)mirror_dir; av[11] = 0;
+    out[0] = 0;
+    int rc = sy_run(av, out, ocap, &cut);
+    return (rc == 0 && !cut) ? 0 : -1;
+}
+
+static int verify_committed_mirror_tree(const char *repo, const char *rev, const char *pkg,
+                                        const char *mirror_dir, char listed[64][260], int nfiles) {
+    char *ls = (char *)mm_alloc(65536);
+    long pos = 0, len;
+    int found[64], total = 0;
+    if (!ls) return 2;
+    for (int i = 0; i < nfiles; i++) found[i] = 0;
+    if (git_ls_tree_mirror(repo, rev, mirror_dir, ls, 65536) != 0) {
+        mm_free(ls);
+        return refuse("git-object-missing", pkg, mirror_dir, rev, "ls-tree-failed");
+    }
+    len = tx_len(ls, 65536);
+    while (pos < len) {
+        long end = pos;
+        while (end < len && ls[end] != '\n') end++;
+        if (end > pos) {
+            long tab = pos;
+            while (tab < end && ls[tab] != '\t') tab++;
+            if (tab >= end || tab - pos < 12) {
+                mm_free(ls);
+                return refuse("invalid-mirror-mode", pkg, mirror_dir, "100644-blob", "malformed-ls-tree");
+            }
+            if (!tx_same(ls + pos, 11, "100644 blob", 11)) {
+                char badmode[16];
+                long ml = (tab - pos < 15) ? (tab - pos) : 15;
+                for (long j = 0; j < ml; j++) badmode[j] = ls[pos + j];
+                badmode[ml] = 0;
+                mm_free(ls);
+                return refuse("invalid-mirror-mode", pkg, mirror_dir, "100644 blob", badmode);
+            }
+            {
+                const char *ep = ls + tab + 1;
+                long el = end - (tab + 1);
+                int matched = 0;
+                for (int i = 0; i < nfiles; i++) {
+                    char wantp[512];
+                    if (cx_fmt(wantp, sizeof wantp, "%s/%s", mirror_dir, listed[i])) { mm_free(ls); return 2; }
+                    if (tx_same(ep, el, wantp, tx_len(wantp, sizeof wantp))) {
+                        found[i] = 1; matched = 1; break;
+                    }
+                }
+                if (!matched) {
+                    mm_free(ls);
+                    return refuse("unexpected-mirror-file", pkg, mirror_dir, "listed-in-manifest", "unlisted-in-rev");
+                }
+                total++;
+            }
+        }
+        pos = end + 1;
+    }
+    mm_free(ls);
+    for (int i = 0; i < nfiles; i++) {
+        if (!found[i]) {
+            char miss[512];
+            (void)cx_fmt(miss, sizeof miss, "%s/%s", mirror_dir, listed[i]);
+            return refuse("mirror-file-missing", pkg, miss, "committed-100644", "missing-in-rev");
+        }
+    }
+    if (total != nfiles) return refuse("unexpected-mirror-file", pkg, mirror_dir, "exact-count", "count-mismatch");
+    return 0;
+}
+
+static int verify_manifest(const char *repo, const char *rev, const char *root,
+                           const char *pkg, const char *mirror_dir, const char *want_mf_sha) {
+    char mf_rel[256], mf_path[4400], got_mf_sha[65], rev_mf_sha[65];
+    unsigned char *mb = 0;
+    int64_t mn = 0;
+    char *git_mf = 0;
+    long pos = 0;
+    int line_no = 0, nfiles = 0, hrc, rrc;
+    char listed[64][260];
+    char prev_rel[260];
+    prev_rel[0] = 0;
+    got_mf_sha[0] = 0;
+    rev_mf_sha[0] = 0;
+
+    if (cx_fmt(mf_rel, sizeof mf_rel, "build/ext-package-files/%s.tsv", pkg) ||
+        cx_fmt(mf_path, sizeof mf_path, "%s/%s", root, mf_rel)) return 2;
+
+    hrc = check_dir_hops(root, mf_rel, 0);
+    if (hrc == -2) return refuse("manifest-missing", pkg, mf_rel, want_mf_sha, "missing-dir");
+    if (hrc == -99) return refuse("invalid-mirror-mode", pkg, mf_rel, "dir-no-symlink", "symlink-parent");
+    if (hrc < 0) return refuse("manifest-unreadable", pkg, mf_rel, want_mf_sha, "lstat-error");
+
+    rrc = read_regular_file_once(mf_path, &mb, &mn, 1048576);
+    if (rrc == -2) return refuse("manifest-missing", pkg, mf_rel, want_mf_sha, "missing");
+    if (rrc == -99 || rrc == -98) return refuse("invalid-mirror-mode", pkg, mf_rel, "regular-no-symlink", "symlink-or-bad-mode");
+    if (rrc < 0 || !mb || mn <= 0) { if (mb) mm_free(mb); return refuse("manifest-unreadable", pkg, mf_rel, want_mf_sha, "read-error"); }
+
+    if (!is_ascii_lf(mb, mn)) {
+        mm_free(mb);
+        return refuse("invalid-pin-row", pkg, mf_rel, "ascii-trailing-lf", "bad-encoding-or-lf");
+    }
+    if (sy_sha256_hex(mb, mn, got_mf_sha) != 0 || !tx_eqz(want_mf_sha, got_mf_sha)) {
+        mm_free(mb);
+        return refuse("manifest-digest-mismatch", pkg, mf_rel, want_mf_sha, got_mf_sha);
+    }
+
+    git_mf = (char *)mm_alloc(131072);
+    if (!git_mf) { mm_free(mb); return 2; }
+    if (git_show_file(repo, rev, mf_rel, git_mf, 131072) != 0) {
+        mm_free(git_mf); mm_free(mb);
+        return refuse("git-object-missing", pkg, mf_rel, rev, "git-show-failed");
+    }
+    if (sy_sha256_hex((const unsigned char *)git_mf, (int64_t)tx_len(git_mf, 131072), rev_mf_sha) != 0 ||
+        !tx_eqz(rev_mf_sha, got_mf_sha)) {
+        mm_free(git_mf); mm_free(mb);
+        return refuse("manifest-digest-mismatch", pkg, mf_rel, rev_mf_sha, got_mf_sha);
+    }
+    mm_free(git_mf);
+
+    hrc = check_dir_hops(root, mirror_dir, 1);
+    if (hrc == -2) { mm_free(mb); return refuse("mirror-file-missing", pkg, mirror_dir, "dir", "missing"); }
+    if (hrc == -99) { mm_free(mb); return refuse("invalid-mirror-mode", pkg, mirror_dir, "dir-no-symlink", "symlink-or-bad-mode"); }
+    if (hrc < 0) { mm_free(mb); return refuse("mirror-unreadable", pkg, mirror_dir, "dir", "lstat-error"); }
+
+    while (pos < (long)mn) {
+        long end = pos;
+        while (end < (long)mn && mb[end] != '\n') end++;
+        if (line_no == 0) {
+            if (!tx_same((const char *)mb + pos, end - pos, "upstream_relative\tmirror_relative\tmode\tsha256", 45)) {
+                mm_free(mb);
+                return refuse("invalid-pin-row", pkg, mf_rel, "manifest-header", "bad-header");
+            }
+            line_no++; pos = end + 1; continue;
+        }
+        if (end > pos) {
+            long cs[4], cl[4];
+            if (split_exact_tabs((const char *)mb + pos, end - pos, cs, cl, 4) != 0) {
+                mm_free(mb);
+                return refuse("invalid-pin-row", pkg, mf_rel, "4-cols", "bad-col-count");
+            }
+            {
+                const char *l = (const char *)mb + pos;
+                char mrel[260], mode[16], want_sha[65], rel_disp[512], full[4400], got_sha[65], rev_blob_sha[65];
+                unsigned char *fb = 0;
+                char *git_blob = 0;
+                int64_t fn = 0;
+                rev_blob_sha[0] = 0;
+                if (!valid_rel_path(l + cs[0], cl[0]) || !valid_flat_name(l + cs[1], cl[1]) ||
+                    cl[2] != 6 || cl[3] != 64 || !is_lower_hex(l + cs[3], 64)) {
+                    mm_free(mb);
+                    return refuse("invalid-pin-row", pkg, mf_rel, "valid-flat-fields", "bad-field");
+                }
+                for (long j = 0; j < cl[1]; j++) mrel[j] = l[cs[1] + j]; mrel[cl[1]] = 0;
+                for (long j = 0; j < 6; j++) mode[j] = l[cs[2] + j]; mode[6] = 0;
+                for (long j = 0; j < 64; j++) want_sha[j] = l[cs[3] + j]; want_sha[64] = 0;
+                if (!tx_eqz(mode, "100644")) {
+                    mm_free(mb);
+                    return refuse("invalid-mirror-mode", pkg, mrel, "100644", mode);
+                }
+                if (prev_rel[0] && strcmp(prev_rel, mrel) >= 0) {
+                    mm_free(mb);
+                    return refuse("invalid-pin-row", pkg, mrel, "sorted-unique", "unsorted-or-dup");
+                }
+                (void)cx_fmt(prev_rel, sizeof prev_rel, "%s", mrel);
+                if (nfiles >= 64) { mm_free(mb); return 2; }
+                (void)cx_fmt(listed[nfiles], sizeof listed[nfiles], "%s", mrel);
+                nfiles++;
+
+                if (cx_fmt(rel_disp, sizeof rel_disp, "%s/%s", mirror_dir, mrel) ||
+                    cx_fmt(full, sizeof full, "%s/%s", root, rel_disp)) {
+                    mm_free(mb); return 2;
+                }
+                /* Single open + fstat + read from fd (no path reopen race) */
+                if (g_inject_eacces && tx_eqz(g_inject_eacces, rel_disp)) {
+                    mm_free(mb);
+                    return refuse("mirror-unreadable", pkg, rel_disp, want_sha, "injected-eacces");
+                }
+                rrc = read_regular_file_once(full, &fb, &fn, 4194304);
+                if (rrc == -2) { mm_free(mb); return refuse("mirror-file-missing", pkg, rel_disp, want_sha, "missing"); }
+                if (rrc == -99 || rrc == -98) { mm_free(mb); return refuse("invalid-mirror-mode", pkg, rel_disp, "regular-non-exec", "bad-mode-or-symlink"); }
+                if (rrc < 0 || !fb) { if (fb) mm_free(fb); mm_free(mb); return refuse("mirror-unreadable", pkg, rel_disp, want_sha, "read-error"); }
+
+                /* Enforce NUL-free source contract on SNAP bytes */
+                for (int64_t k = 0; k < fn; k++) {
+                    if (fb[k] == 0) {
+                        mm_free(fb); mm_free(mb);
+                        return refuse("mirror-digest-mismatch", pkg, rel_disp, "nul-free-source", "embedded-nul-in-snap");
+                    }
+                }
+                if (sy_sha256_hex(fb, fn, got_sha) != 0) {
+                    mm_free(fb); mm_free(mb);
+                    return refuse("mirror-unreadable", pkg, rel_disp, want_sha, "sha-error");
+                }
+                mm_free(fb);
+                if (!tx_eqz(want_sha, got_sha)) {
+                    mm_free(mb);
+                    return refuse("mirror-digest-mismatch", pkg, rel_disp, want_sha, got_sha);
+                }
+
+                /* Verify committed blob exact byte length (cat-file -s) + NUL-free + digest in REV */
+                {
+                    int64_t rev_sz = -1;
+                    long shown_len = 0;
+                    if (git_blob_size(repo, rev, rel_disp, &rev_sz) != 0) {
+                        mm_free(mb);
+                        return refuse("git-object-missing", pkg, rel_disp, rev, "cat-file-failed");
+                    }
+                    if (rev_sz != fn) {
+                        mm_free(mb);
+                        return refuse("mirror-digest-mismatch", pkg, rel_disp, want_sha, "committed-size-mismatch");
+                    }
+                    git_blob = (char *)mm_alloc(1048576);
+                    if (!git_blob) { mm_free(mb); return 2; }
+                    if (git_show_file(repo, rev, rel_disp, git_blob, 1048576) != 0) {
+                        mm_free(git_blob); mm_free(mb);
+                        return refuse("git-object-missing", pkg, rel_disp, rev, "git-show-failed");
+                    }
+                    shown_len = tx_len(git_blob, 1048576);
+                    if ((int64_t)shown_len != rev_sz) {
+                        mm_free(git_blob); mm_free(mb);
+                        return refuse("mirror-digest-mismatch", pkg, rel_disp, "nul-free-source", "embedded-nul-in-rev");
+                    }
+                    if (sy_sha256_hex((const unsigned char *)git_blob, rev_sz, rev_blob_sha) != 0 ||
+                        !tx_eqz(want_sha, rev_blob_sha)) {
+                        mm_free(git_blob); mm_free(mb);
+                        return refuse("mirror-digest-mismatch", pkg, rel_disp, want_sha, rev_blob_sha);
+                    }
+                    mm_free(git_blob);
+                }
+            }
+        }
+        line_no++;
+        pos = end + 1;
+    }
+    mm_free(mb);
+    if (nfiles == 0) return refuse("invalid-pin-row", pkg, mf_rel, "non-empty", "0-files");
+
+    /* Verify committed mirror tree in REV (mode 100644 + exact path set) */
+    {
+        int trc = verify_committed_mirror_tree(repo, rev, pkg, mirror_dir, listed, nfiles);
+        if (trc != 0) return trc;
+    }
+
+    /* Exact flat inventory check in SNAP: refuse any unlisted file and require clean EOF */
+    {
+        char mdir_full[4400];
+        sy_dir_t d;
+        int drc;
+        if (cx_fmt(mdir_full, sizeof mdir_full, "%s/%s", root, mirror_dir)) return 2;
+        if (sy_dir_open(&d, mdir_full) != 0) return refuse("mirror-unreadable", pkg, mirror_dir, "readable-dir", "opendir-failed");
+        while ((drc = sy_dir_next(&d)) == 1) {
+            if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
+            int found = 0;
+            for (int k = 0; k < nfiles; k++) if (tx_eqz(listed[k], d.name)) { found = 1; break; }
+            if (!found) {
+                char extra[512];
+                (void)cx_fmt(extra, sizeof extra, "%s/%s", mirror_dir, d.name);
+                sy_dir_close(&d);
+                return refuse("unexpected-mirror-file", pkg, extra, "listed-in-manifest", "unlisted");
+            }
+        }
+        sy_dir_close(&d);
+        if (drc < 0) return refuse("mirror-unreadable", pkg, mirror_dir, "clean-eof", "readdir-error");
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *repo = 0, *rev = 0, *root = 0, *only_pkg = 0;
+    int i, hrc, rrc;
+    char pin_path[4400], snap_pin_sha[65], rev_pin_sha[65], set_sha[65];
+    unsigned char *pb = 0;
+    int64_t pn = 0;
+    char *git_pin = 0;
+    long pos = 0;
+    int line_no = 0, rows = 0;
+    char *canon = 0;
+    long cpos = 0, ccap = 65536;
+    char prev_pkg[64];
+    prev_pkg[0] = 0;
+    snap_pin_sha[0] = 0;
+    rev_pin_sha[0] = 0;
+
+    if (argc < 2 || !tx_eqz(argv[1], "verify")) {
+        fprintf(stderr, "usage: ext-package-pin.cx -- verify --repo R --rev OID --root SNAP [--package P]\n");
+        return 2;
+    }
+    for (i = 2; i < argc; i++) {
+        if (tx_eqz(argv[i], "--repo") && i + 1 < argc) repo = argv[++i];
+        else if (tx_eqz(argv[i], "--rev") && i + 1 < argc) rev = argv[++i];
+        else if (tx_eqz(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (tx_eqz(argv[i], "--package") && i + 1 < argc) only_pkg = argv[++i];
+        else if (tx_eqz(argv[i], "--inject-eacces") && i + 1 < argc) g_inject_eacces = argv[++i];
+        else return 2;
+    }
+    if (!repo || !repo[0] || !rev || tx_len(rev, 64) != 40 || !is_lower_hex(rev, 40) || !root || !root[0]) return 2;
+    if (cx_fmt(pin_path, sizeof pin_path, "%s/build/ext-package-pins.tsv", root)) return 2;
+
+    hrc = check_dir_hops(root, "build/ext-package-pins.tsv", 0);
+    if (hrc == -2) return refuse("pin-table-missing", "-", "build/ext-package-pins.tsv", "present", "missing-dir");
+    if (hrc == -99) return refuse("invalid-mirror-mode", "-", "build/ext-package-pins.tsv", "dir-no-symlink", "symlink-parent");
+    if (hrc < 0) return refuse("pin-table-unreadable", "-", "build/ext-package-pins.tsv", "readable", "lstat-error");
+
+    rrc = read_regular_file_once(pin_path, &pb, &pn, 1048576);
+    if (rrc == -2) return refuse("pin-table-missing", "-", "build/ext-package-pins.tsv", "present", "missing");
+    if (rrc == -99 || rrc == -98) return refuse("invalid-mirror-mode", "-", "build/ext-package-pins.tsv", "regular-no-symlink", "symlink-or-bad-mode");
+    if (rrc < 0 || !pb || pn <= 0) { if (pb) mm_free(pb); return refuse("pin-table-unreadable", "-", "build/ext-package-pins.tsv", "readable", "read-error"); }
+
+    if (!is_ascii_lf(pb, pn)) {
+        mm_free(pb);
+        return refuse("invalid-pin-row", "-", "build/ext-package-pins.tsv", "ascii-trailing-lf", "bad-encoding-or-lf");
+    }
+    if (sy_sha256_hex(pb, pn, snap_pin_sha) != 0) { mm_free(pb); return 2; }
+
+    git_pin = (char *)mm_alloc(131072);
+    if (!git_pin) { mm_free(pb); return 2; }
+    if (git_show_file(repo, rev, "build/ext-package-pins.tsv", git_pin, 131072) != 0) {
+        mm_free(git_pin); mm_free(pb);
+        return refuse("git-object-missing", "-", "build/ext-package-pins.tsv", rev, "git-show-failed");
+    }
+    if (sy_sha256_hex((const unsigned char *)git_pin, (int64_t)tx_len(git_pin, 131072), rev_pin_sha) != 0 ||
+        !tx_eqz(rev_pin_sha, snap_pin_sha)) {
+        mm_free(git_pin); mm_free(pb);
+        return refuse("manifest-digest-mismatch", "-", "build/ext-package-pins.tsv", rev_pin_sha, snap_pin_sha);
+    }
+    mm_free(git_pin);
+
+    canon = (char *)mm_alloc(ccap);
+    if (!canon) { mm_free(pb); return 2; }
+    {
+        const char *hdr = "unisacc-ext-pins-v1\n";
+        long hl = tx_len(hdr, 64);
+        for (long j = 0; j < hl; j++) canon[cpos++] = hdr[j];
+    }
+
+    while (pos < (long)pn) {
+        long end = pos;
+        while (end < (long)pn && pb[end] != '\n') end++;
+        if (line_no == 0) {
+            if (!tx_same((const char *)pb + pos, end - pos, "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope", 67)) {
+                mm_free(canon); mm_free(pb);
+                return refuse("invalid-pin-row", "-", "build/ext-package-pins.tsv", "pin-header", "bad-header");
+            }
+            line_no++; pos = end + 1; continue;
+        }
+        if (end > pos) {
+            long cs[7], cl[7];
+            const char *l = (const char *)pb + pos;
+            if (split_exact_tabs(l, end - pos, cs, cl, 7) != 0 ||
+                !valid_pkg_name(l + cs[0], cl[0]) || !valid_repo_name(l + cs[1], cl[1]) ||
+                cl[2] != 40 || !is_lower_hex(l + cs[2], 40) || is_all_zero_hex(l + cs[2], 40) ||
+                !valid_rel_path(l + cs[3], cl[3]) || !valid_rel_path(l + cs[4], cl[4]) ||
+                cl[5] != 64 || !is_lower_hex(l + cs[5], 64) ||
+                cl[6] <= 0 || cl[6] >= 32) {
+                mm_free(canon); mm_free(pb);
+                return refuse("invalid-pin-row", "-", "build/ext-package-pins.tsv", "valid-7-cols", "bad-row");
+            }
+            {
+                char pkg[64], oid[41], mdir[260], mf_sha[65], scope[32];
+                for (long j = 0; j < cl[0]; j++) pkg[j] = l[cs[0] + j]; pkg[cl[0]] = 0;
+                for (long j = 0; j < 40; j++) oid[j] = l[cs[2] + j]; oid[40] = 0;
+                for (long j = 0; j < cl[4]; j++) mdir[j] = l[cs[4] + j]; mdir[cl[4]] = 0;
+                for (long j = 0; j < 64; j++) mf_sha[j] = l[cs[5] + j]; mf_sha[64] = 0;
+                for (long j = 0; j < cl[6]; j++) scope[j] = l[cs[6] + j]; scope[cl[6]] = 0;
+                if (!tx_eqz(scope, "chain") && !tx_eqz(scope, "product") && !tx_eqz(scope, "kernel")) {
+                    mm_free(canon); mm_free(pb);
+                    return refuse("invalid-pin-row", pkg, "build/ext-package-pins.tsv", "chain|product|kernel", scope);
+                }
+                if (prev_pkg[0] && strcmp(prev_pkg, pkg) >= 0) {
+                    mm_free(canon); mm_free(pb);
+                    return refuse("invalid-pin-row", pkg, "build/ext-package-pins.tsv", "sorted-unique", "unsorted-or-dup");
+                }
+                (void)cx_fmt(prev_pkg, sizeof prev_pkg, "%s", pkg);
+
+                if (cpos + (end - pos) + 2 >= ccap) { mm_free(canon); mm_free(pb); return 2; }
+                for (long j = 0; j < end - pos; j++) canon[cpos++] = l[j];
+                canon[cpos++] = '\n';
+
+                int rc = verify_manifest(repo, rev, root, pkg, mdir, mf_sha);
+                if (rc != 0) { mm_free(canon); mm_free(pb); return rc; }
+                if (!only_pkg || tx_eqz(only_pkg, pkg)) {
+                    printf("EXT_PIN\tOK\tpackage=%s\tcommit=%s\tmanifest=%s\tscope=%s\n", pkg, oid, mf_sha, scope);
+                }
+                rows++;
+            }
+        }
+        line_no++;
+        pos = end + 1;
+    }
+    mm_free(pb);
+    if (rows == 0) { mm_free(canon); return refuse("invalid-pin-row", "-", "build/ext-package-pins.tsv", "non-empty", "0-rows"); }
+    if (sy_sha256_hex((const unsigned char *)canon, (int64_t)cpos, set_sha) != 0) { mm_free(canon); return 2; }
+    mm_free(canon);
+    printf("EXT_PIN_SET\tsha256=%s\n", set_sha);
+    return 0;
+}

@@ -1,0 +1,118 @@
+/* Offline preflight CLI fixtures. An optional --tool PATH supplies a prebuilt checker. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.netpack
+
+static char root[4096], notes[4400], evidence[4400], unsafe[4700], binary[4400];
+#define CI "| CI run ID and checkout | 46321295611 (candidate-native.yml) |\n"
+#define READBACK "| Public asset readback | Recorded after publication in the evidence commit Y2. |\n"
+#define DECISION "| Final release decision (Y2) | Recorded after publication in the evidence commit Y2. |\n"
+#define PASS_TBD "PASS\tnotes-tbd\tok\n"
+#define PASS_CI "PASS\tnotes-ci\tok\n"
+#define PASS_POST "PASS\tnotes-post-publication\tok\n"
+#define PASS_PATHS "PASS\tnotes-paths\tok\nPASS\tevidence-filenames\tok\n"
+#define REFUSE_CI "REFUSE\tnotes-ci\texpected-one-ci-run-id-row\n"
+#define REFUSE_POST "REFUSE\tnotes-post-publication\texpected-y2-sentence-in-both-rows\n"
+static const char clean[] =
+    "# unisacc 0.1.15 release notes\n" CI READBACK DECISION "ABTBD TBD_SUFFIX TBD2\n";
+
+static int put(const char *path, const char *bytes) {
+    return sy_write_file(path, bytes, strlen(bytes), 0600);
+}
+
+static int run(const char *tool, char *version, int want, const char *first, const char *second) {
+    char *args[] = {(char *)tool, "--version", version, "--root", root, 0};
+    char why[256];
+    np_result result = {0};
+    int ok = !np_run(args, ".", 0, 8, &result, why, sizeof why) && result.rc == want &&
+        (!first || (result.out && strstr(result.out, first))) &&
+        (!second || (result.out && strstr(result.out, second)));
+    if (!ok && result.out) fputs(result.out, stderr);
+    np_free(&result);
+    return ok;
+}
+
+static int invalid_version(const char *tool) {
+    char *args[] = {(char *)tool, "--version", "../0.1.15", "--root", root, 0};
+    char why[256];
+    np_result result = {0};
+    int ok = !np_run(args, ".", 0, 8, &result, why, sizeof why) && result.rc == 2 &&
+        !result.outn && result.err &&
+        !strcmp(result.err, "usage: release-notes-preflight --version VER [--root DIR]\n");
+    np_free(&result);
+    return ok;
+}
+
+static int cases(const char *tool) {
+    char text[4096];
+    static const char pass[] = PASS_TBD PASS_CI PASS_POST PASS_PATHS;
+    if (put(notes, clean)) return 2;
+    ck(run(tool, "0.1.15", 0, pass, 0), "clean-notes-and-word-boundaries");
+
+    if (cx_fmt(text, sizeof text, "%s[build logs](https://example.invalid/tmp-builds)\n", clean) ||
+        put(notes, text)) return 2;
+    ck(run(tool, "0.1.15", 0, pass, 0), "public-url-tmp-component-allowed");
+
+    if (cx_fmt(text, sizeof text, "%s(TBD) and TBD.\nTBD", clean) || put(notes, text)) return 2;
+    ck(run(tool, "0.1.15", 1, "HIT\tnotes-tbd\tline=6\tcolumn=2\n"
+                              "HIT\tnotes-tbd\tline=6\tcolumn=11\n"
+                              "HIT\tnotes-tbd\tline=7\tcolumn=1\n",
+                              "REFUSE\tnotes-tbd\tunresolved-placeholder\n"), "standalone-tbd-locations");
+
+    if (cx_fmt(text, sizeof text, "%sSee /home/%s/receipt.\n", clean, "fixture-user") || put(notes, text)) return 2;
+    ck(run(tool, "0.1.15", 1, "HIT\tnotes-paths\tline=6\n",
+                              "REFUSE\tnotes-paths\tlocal-path-in-notes\n"), "home-path-refused");
+    if (cx_fmt(text, sizeof text, "%sSee /tmp/receipt.\n", clean) || put(notes, text)) return 2;
+    ck(run(tool, "0.1.15", 1, "HIT\tnotes-paths\tline=6\n",
+                              "REFUSE\tnotes-paths\tlocal-path-in-notes\n"), "tmp-path-refused");
+    if (cx_fmt(text, sizeof text, "%sSee ~/.cache/receipt.\n", clean) || put(notes, text)) return 2;
+    ck(run(tool, "0.1.15", 1, "HIT\tnotes-paths\tline=6\n",
+                              "REFUSE\tnotes-paths\tlocal-path-in-notes\n"), "cache-path-refused");
+
+    if (put(notes, "| CI run ID and checkout | Reserved at Y1. |\n" READBACK DECISION)) return 2;
+    ck(run(tool, "0.1.15", 1, PASS_TBD REFUSE_CI PASS_POST PASS_PATHS, 0), "missing-ci-id-only-refused");
+    if (put(notes, CI "| Public asset readback | See release record. |\n" DECISION)) return 2;
+    ck(run(tool, "0.1.15", 1, PASS_TBD PASS_CI REFUSE_POST PASS_PATHS, 0), "missing-readback-sentence-only-refused");
+    if (put(notes, CI READBACK "| Final release decision (Y2) | See release record. |\n")) return 2;
+    ck(run(tool, "0.1.15", 1, PASS_TBD PASS_CI REFUSE_POST PASS_PATHS, 0), "missing-decision-sentence-only-refused");
+    if (put(notes, CI READBACK DECISION "| CI run ID and checkout | Reserved at Y1.\n")) return 2;
+    ck(run(tool, "0.1.15", 1, PASS_TBD REFUSE_CI PASS_POST PASS_PATHS, 0), "malformed-duplicate-ci-row-refused");
+
+    if (put(notes, clean) || put(unsafe, "fixture\n")) return 2;
+    ck(run(tool, "0.1.15", 1, "HIT\tevidence-filenames\tname=tmp?2Freceipt.tsv\n",
+                              "REFUSE\tevidence-filenames\tunsafe-name-or-unreadable-directory\n"),
+                              "evidence-pathlike-basename-refused");
+    ck(invalid_version(tool), "invalid-version-refused-before-scan");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (ck_receipt_begin(&argc, argv) < 0) return 2;
+    const char *tool = 0;
+    if (argc == 3 && !strcmp(argv[1], "--tool") && argv[2][0] == '/') tool = argv[2];
+    else if (argc != 1) return 2;
+    if (sy_mkdtemp(sy_tmpdir(), "check-notes-preflight-", root, sizeof root)) return 2;
+    char safe[4700];
+    int error = cx_fmt(notes, sizeof notes, "%s/release/notes-0.1.15.md", root) ||
+        cx_fmt(evidence, sizeof evidence, "%s/release/evidence/0.1.15", root) ||
+        cx_fmt(unsafe, sizeof unsafe, "%s/tmp%%2Freceipt.tsv", evidence) ||
+        cx_fmt(safe, sizeof safe, "%s/receipt.tsv", evidence) ||
+        sy_mkdir_all(evidence, 0700) || put(safe, "fixture\n");
+    if (!error && !tool) {
+        char out[8192];
+        char *build[] = {"sh", "./unisacc.com", "tools/release-notes-preflight.cx", "-o", binary, 0};
+        error = cx_fmt(binary, sizeof binary, "%s/notes-preflight", root);
+        if (!error && ck_run(build, out, sizeof out)) {
+            fprintf(stderr, "%s", out);
+            error = 1;
+        }
+        tool = binary;
+    }
+    if (!error) error = cases(tool);
+    if (sy_remove_all(root) || error) return 2;
+    ck_receipt_finish();
+    printf("CHECK_RELEASE_NOTES_PREFLIGHT\tassertions=%d\tfailed=%d\n", ck_assertions(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

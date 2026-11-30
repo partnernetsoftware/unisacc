@@ -1,0 +1,208 @@
+/* Read-only preflight before release-exec step 4.
+ * Usage: cx tools/release-notes-preflight.cx -- --version VER [--root DIR]
+ * Exit 0 when all rules pass, 1 on refusal, 2 for invalid invocation. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use mem.heap
+
+static int digit(unsigned char c) { return c >= '0' && c <= '9'; }
+
+/* Keep the ASCII word boundary in sync with release-exec.cx step_y1. */
+static int word_byte(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || digit(c) || c == '_';
+}
+
+static int release_version(const char *version) {
+    if (!version) return 0;
+    for (int part = 0; part < 3; part++) {
+        if (!digit(*version)) return 0;
+        while (digit(*version)) version++;
+        if (part == 2) return *version == 0;
+        if (*version++ != '.') return 0;
+    }
+    return 0;
+}
+
+static int report(int pass, const char *rule, const char *reason) {
+    printf("%s\t%s\t%s\n", pass ? "PASS" : "REFUSE", rule, pass ? "ok" : reason);
+    return !pass;
+}
+
+static int horizontal(unsigned char c) { return c == ' ' || c == '\t'; }
+
+static void trim(const char **begin, const char **end) {
+    while (*begin < *end && horizontal(**begin)) (*begin)++;
+    while (*begin < *end && horizontal((*end)[-1])) (*end)--;
+}
+
+static int equal(const char *begin, const char *end, const char *expected) {
+    size_t length = strlen(expected);
+    return (size_t)(end - begin) == length && !memcmp(begin, expected, length);
+}
+
+static int markdown_value(const char *line, long length, const char *label,
+                          const char **value, const char **value_end) {
+    const char *end = line + length;
+    while (line < end && horizontal(*line)) line++;
+    if (line == end || *line != '|') return 0;
+    const char *label_start = line + 1;
+    const char *split = memchr(label_start, '|', end - label_start);
+    const char *label_end = split ? split : end;
+    trim(&label_start, &label_end);
+    if (!equal(label_start, label_end, label)) return 0;
+    if (!split) return -1;
+    *value = split + 1;
+    *value_end = memchr(*value, '|', end - *value);
+    if (!*value_end) return -1;
+    trim(value, value_end);
+    return 1;
+}
+
+static int ci_id(const char *value, const char *end) {
+    const char *start = value;
+    int nonzero = 0;
+    while (value < end && digit(*value)) {
+        if (*value != '0') nonzero = 1;
+        value++;
+    }
+    return nonzero && value > start && (value == end || horizontal(*value) || *value == '(');
+}
+
+static int path_boundary(unsigned char c) {
+    return c <= ' ' || strchr("`'\"[]()<>{},:;=|", c) != 0;
+}
+
+static int path_at(const char *bytes, long length, const char *path, int whole_component) {
+    long n = strlen(path);
+    return n <= length && !memcmp(bytes, path, n) &&
+        (!whole_component || n == length || bytes[n] == '/' || path_boundary(bytes[n]));
+}
+
+static int local_path(const char *bytes, long length, const char *home) {
+    for (long i = 0; i < length; i++) {
+        if (i && !path_boundary(bytes[i - 1])) continue;
+        const char *path = bytes + i;
+        long remaining = length - i;
+        if (remaining >= 7 && !memcmp(path, "file://", 7)) {
+            path += 7;
+            remaining -= 7;
+        }
+        if (path_at(path, remaining, "/tmp", 1) || path_at(path, remaining, "/var/tmp", 1) ||
+            path_at(path, remaining, "~/.cache", 1) || path_at(path, remaining, "/home/", 0) ||
+            path_at(path, remaining, "/Users/", 0) ||
+            (home && home[0] == '/' && home[1] && path_at(path, remaining, home, 1))) return 1;
+        if (remaining > 1 && ((*path >= 'A' && *path <= 'Z') || (*path >= 'a' && *path <= 'z')) &&
+            path_at(path + 1, remaining - 1, ":\\Users\\", 0)) return 1;
+    }
+    return 0;
+}
+
+static int check_notes(const char *path) {
+    unsigned char *input = 0;
+    int64_t size = 0;
+    sy_stat_t st;
+    int readable = !sy_lstat(path, &st) && st.kind == 'f' &&
+        !sy_read_file(path, &input, &size, 1 << 20) && size > 0 && !memchr(input, 0, size);
+    int tbd = 0, paths = 0, ci_rows = 0, ci_valid = 0;
+    int readback_rows = 0, readback_valid = 0, decision_rows = 0, decision_valid = 0;
+    static const char recorded[] = "Recorded after publication in the evidence commit Y2.";
+    const char *home = sy_env("HOME");
+    const char *bytes = (const char *)input;
+    if (readable) {
+        long line = 1, start = 0;
+        for (long at = 0; at <= size; at++) {
+            if (at + 3 <= size && (at == 0 || !word_byte(bytes[at - 1])) &&
+                !memcmp(bytes + at, "TBD", 3) && (at + 3 == size || !word_byte(bytes[at + 3]))) {
+                printf("HIT\tnotes-tbd\tline=%ld\tcolumn=%ld\n", line, at - start + 1);
+                tbd++;
+            }
+            if (at < size && bytes[at] != '\n') continue;
+            long length = at - start;
+            const char *value, *end;
+            if (local_path(bytes + start, length, home)) {
+                printf("HIT\tnotes-paths\tline=%ld\n", line);
+                paths++;
+            }
+            int row = markdown_value(bytes + start, length, "CI run ID and checkout", &value, &end);
+            if (row) {
+                ci_rows++;
+                ci_valid += row > 0 && ci_id(value, end);
+            }
+            row = markdown_value(bytes + start, length, "Public asset readback", &value, &end);
+            if (row) {
+                readback_rows++;
+                readback_valid += row > 0 && equal(value, end, recorded);
+            }
+            row = markdown_value(bytes + start, length, "Final release decision (Y2)", &value, &end);
+            if (row) {
+                decision_rows++;
+                decision_valid += row > 0 && equal(value, end, recorded);
+            }
+            start = at + 1;
+            line++;
+        }
+    }
+    mm_free(input);
+    const char *missing = "notes-missing-empty-or-unreadable";
+    int refused = report(readable && !tbd, "notes-tbd", readable ? "unresolved-placeholder" : missing);
+    refused += report(readable && ci_rows == 1 && ci_valid == 1, "notes-ci",
+                      readable ? "expected-one-ci-run-id-row" : missing);
+    refused += report(readable && readback_rows == 1 && readback_valid == 1 &&
+                      decision_rows == 1 && decision_valid == 1, "notes-post-publication",
+                      readable ? "expected-y2-sentence-in-both-rows" : missing);
+    refused += report(readable && !paths, "notes-paths", readable ? "local-path-in-notes" : missing);
+    return refused;
+}
+
+static int safe_leaf(const char *name) {
+    if (!name[0] || name[0] == '.') return 0;
+    for (const char *p = name; *p; p++) {
+        if (!word_byte(*p) && *p != '-' && *p != '.') return 0;
+    }
+    return 1;
+}
+
+/* Check each basename, also in historical evidence subdirectories.
+ * Inspect symlink names but do not enumerate their targets. */
+static int scan_evidence(const char *path) {
+    sy_dir_t dir;
+    sy_stat_t st;
+    if (sy_lstat(path, &st) || st.kind != 'd' || sy_dir_open(&dir, path)) return 0;
+    int next, clean = 1;
+    while ((next = sy_dir_next(&dir)) == 1) {
+        if (!safe_leaf(dir.name)) {
+            for (char *p = dir.name; *p; p++) {
+                if (!word_byte(*p) && *p != '-' && *p != '.') *p = '?';
+            }
+            printf("HIT\tevidence-filenames\tname=%s\n", dir.name);
+            clean = 0;
+        } else if (dir.kind == 'd') {
+            char child[4400];
+            if (cx_fmt(child, sizeof child, "%s/%s", path, dir.name) || !scan_evidence(child)) clean = 0;
+        } else if (dir.kind == '?') {
+            clean = 0;
+        }
+    }
+    int close_rc = sy_dir_close(&dir);
+    return clean && next == 0 && !close_rc;
+}
+
+int main(int argc, char **argv) {
+    const char *version = 0, *root = ".";
+    if (argc == 3 && !strcmp(argv[1], "--version")) version = argv[2];
+    if (argc == 5 && !strcmp(argv[1], "--version") && !strcmp(argv[3], "--root")) {
+        version = argv[2];
+        root = argv[4];
+    }
+    char notes[4400], evidence[4400];
+    if (!root[0] || !release_version(version) ||
+        cx_fmt(notes, sizeof notes, "%s/release/notes-%s.md", root, version) ||
+        cx_fmt(evidence, sizeof evidence, "%s/release/evidence/%s", root, version)) {
+        fprintf(stderr, "usage: release-notes-preflight --version VER [--root DIR]\n");
+        return 2;
+    }
+    int refused = check_notes(notes);
+    refused += report(scan_evidence(evidence), "evidence-filenames", "unsafe-name-or-unreadable-directory");
+    return refused ? 1 : 0;
+}
