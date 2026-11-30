@@ -2581,7 +2581,7 @@ static int mkstemp(char *__u_t) {
    (Apple F_GETPATH; Linux readlink of /proc/self/fd/N), so symlinks, "." and ".." are the
    kernel's answer, not a lexical guess.  The path must exist, as POSIX requires; a file
    the caller cannot open fails with the open's errno.  NULL resolved: malloc(PATH_MAX).
-   Windows (2026-10-26, after Cosmopolitan): open the path and ask GetFinalPathNameByHandleA
+   Windows (2026-10-26): open the path and ask GetFinalPathNameByHandleA
    (VOLUME_NAME_DOS), then drop a leading \\?\ or turn \\?\UNC\ into \\. The __open gate
    cannot pass FILE_FLAG_BACKUP_SEMANTICS, so a directory does not open; that case, and any
    final-name failure, falls back to GetFileAttributesA plus GetFullPathNameA. The fallback
@@ -2665,7 +2665,7 @@ static char *realpath(const char *__u_p, char *__u_out) {
 #endif
 #endif
 /* mkdtemp (POSIX, 0.0.35 M1): mkstemp's names, but a directory, mode 0700.
-   Windows (2026-10-26, after Cosmopolitan): CreateDirectoryA, mode ignored.
+   Windows (2026-10-26): CreateDirectoryA, mode ignored.
    The template must end in XXXXXX. EEXIST retries. Any other error, and a
    retry limit, put XXXXXX back and return NULL. __mkdir stays on the Unix
    branch: it has no Windows import, and the Python front end folds one tape. */
@@ -4239,7 +4239,7 @@ static int mkstemp(char *__u_t) {
    (Apple F_GETPATH; Linux readlink of /proc/self/fd/N), so symlinks, "." and ".." are the
    kernel's answer, not a lexical guess.  The path must exist, as POSIX requires; a file
    the caller cannot open fails with the open's errno.  NULL resolved: malloc(PATH_MAX).
-   Windows (2026-10-26, after Cosmopolitan): open the path and ask GetFinalPathNameByHandleA
+   Windows (2026-10-26): open the path and ask GetFinalPathNameByHandleA
    (VOLUME_NAME_DOS), then drop a leading \\?\ or turn \\?\UNC\ into \\. The __open gate
    cannot pass FILE_FLAG_BACKUP_SEMANTICS, so a directory does not open; that case, and any
    final-name failure, falls back to GetFileAttributesA plus GetFullPathNameA. The fallback
@@ -4323,7 +4323,7 @@ static char *realpath(const char *__u_p, char *__u_out) {
 #endif
 #endif
 /* mkdtemp (POSIX, 0.0.35 M1): mkstemp's names, but a directory, mode 0700.
-   Windows (2026-10-26, after Cosmopolitan): CreateDirectoryA, mode ignored.
+   Windows (2026-10-26): CreateDirectoryA, mode ignored.
    The template must end in XXXXXX. EEXIST retries. Any other error, and a
    retry limit, put XXXXXX back and return NULL. __mkdir stays on the Unix
    branch: it has no Windows import, and the Python front end folds one tape. */
