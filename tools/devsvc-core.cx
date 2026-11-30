@@ -4607,10 +4607,87 @@ static int mg_lane_stage_outputs(const char *rd, const char *wt, MGLaneRow *rows
     return 0;
 }
 
+static const char mg_shard_glob[] = "tests/manifests/tools-compile-*.tsv";
+
+static int mg_lane_shards_due(const char *wt) {
+    char path[PW + 64];
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    long rows = 0, registered = 0;
+    if (cx_fmt(path, sizeof path, "%s/tests/tools-compile-sources.tsv", wt) ||
+        sy_read_file(path, &bytes, &n, 1 << 20)) return -1;
+    for (long at = 0; at < n;) {
+        long width = tx_chr((char *)bytes + at, n - at, '\n');
+        if (width <= 0) { mm_free(bytes); return -1; }
+        rows++;
+        at += width + 1;
+    }
+    mm_free(bytes);
+    if (cx_fmt(path, sizeof path, "%s/tests/batches.tsv", wt) ||
+        sy_read_file(path, &bytes, &n, 4 << 20)) return -1;
+    for (long at = 0; at < n;) {
+        long width = tx_chr((char *)bytes + at, n - at, '\n');
+        if (width < 0) { mm_free(bytes); return -1; }
+        if (tx_prefix((char *)bytes + at, width, "tools-compile-", 14)) registered++;
+        at += width + 1;
+    }
+    mm_free(bytes);
+    return registered < (rows + 7) / 8;
+}
+
+static int mg_lane_register_shards(const char *root, const char *rd, const char *wt, const char *gd) {
+    int due = mg_lane_shards_due(wt);
+    if (due <= 0) return due < 0 ? mg_lane_step_failed("tools-compile-shard-plan", 2) : 0;
+    char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32], workopt[PW + 32];
+    if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
+        cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
+        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx) ||
+        cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt)) return mg_lane_step_failed("tools-compile-shard-paths", 2);
+    const char *phases[] = {"prepare-runner", "register"};
+    const char *marks[] = {"REGISTER_QUALIFY_PREPARE\t", "REGISTER_SYNC\tstatus=PUBLISHED\t"};
+    char *args[] = {"--qualify-tree", "--tool"};
+    for (int i = 0; i < 2; i++) {
+        char log[PW + 64], output[8192] = "", why[160];
+        if (cx_fmt(log, sizeof log, "%s/tools-compile-shard-%s.log", mg_tmp, phases[i]))
+            return mg_lane_step_failed("tools-compile-shard-log", 2);
+        char *v[] = {"env", genv, wenv, ienv, "UNISACC_TABLES=tests", "sh", "-c", (char *)mg_capture,
+                     "devsvc-shard", log, "sh", prod, "tools/register.cx", "--", args[i], i ? "--sync" : "--prepare", 0};
+        np_result r = {0};
+        printf("MERGE_DERIVE_BEGIN\tphase=tools-compile-shards-%s\tbound_s=55\n", phases[i]);
+        fflush(stdout);
+        int launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+        int rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
+        long n = mg_output_tail(log, output, sizeof output);
+        if (n) fwrite(output, 1, (size_t)n, stdout);
+        if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+        np_free(&r);
+        if (!rc && tx_find(output, n, marks[i], strlen(marks[i])) < 0) rc = 2;
+        if (rc) {
+            char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
+            clean(tail);
+            printf("MERGE_HINT\tlane-derive-step-failed\tstep=tools-compile-shards-%s\tbound_s=55\trc=%d\ttail=%s\n",
+                   phases[i], rc, tail[0] ? tail : "-");
+            return 1;
+        }
+    }
+    char buf[1024];
+    char *add[] = {workopt, "add", "-A", "--", "tests/tools-compile-sources.tsv", "tests/batches.tsv",
+                   "tests/coverage.tsv", (char *)mg_shard_glob, 0};
+    int rc = mg_git(rd, add, buf, sizeof buf);
+    if (rc) {
+        clean(buf);
+        printf("MERGE_HINT\tlane-derive-step-failed\tstep=tools-compile-shard-stage\trc=%d\ttail=%s\n", rc, buf);
+        return 1;
+    }
+    if (mg_lane_shards_due(wt) != 0) return mg_lane_step_failed("tools-compile-shard-projection", 2);
+    printf("MERGE_DERIVE_STAGE\tphase=tools-compile-shards\tbound_s=55\n");
+    return 0;
+}
+
 /* Keep the merged snapshot private across bounded write groups. The same
  * derive plan supplies the order that a single --write would have used. */
 static int mg_lane_write(const char *root, const char *rd, const char *wt, const char *gd,
-                         const char *names, MGLaneRow *rows, int nrows) {
+                         const char *names, MGLaneRow *rows, int nrows, int new_tool) {
     enum { GROUP_ROWS = 3, EXCLUSIVE_BOUND_S = 40 };
     int count = 1;
     for (const char *p = names; *p; p++) if (*p == ',') count++;
@@ -4669,6 +4746,8 @@ static int mg_lane_write(const char *root, const char *rd, const char *wt, const
                 if (j && caps[next] >= EXCLUSIVE_BOUND_S) break;
                 if (cx_fmt(group + used, sizeof group - used, "%s%s", used ? "," : "", picked[next])) return 1;
                 used += strlen(group + used);
+                /* Register the new shard before any consumer projects the batch registry. */
+                if (new_tool && tx_eqz(picked[next], "tools-compile-inventory")) { next++; break; }
             }
         }
         long start = sy_now_ms();
@@ -4680,6 +4759,8 @@ static int mg_lane_write(const char *root, const char *rd, const char *wt, const
             return 1;
         }
         if (mg_lane_stage_outputs(rd, wt, rows, nrows, group)) return 1;
+        if (new_tool && mg_lane_name_selected(group, "tools-compile-inventory", 23) &&
+            mg_lane_register_shards(root, rd, wt, gd)) return 1;
         printf("MERGE_DERIVE_STAGE\tphase=write\tpart=%d\tbound_s=55\tms=%ld\tonly=%s\n",
                part, sy_now_ms() - start, group);
     }
@@ -4763,6 +4844,9 @@ static int mg_prepared_output(const MGLaneRow *rows, int count, const char *path
             long len = end ? end - p : (long)strlen(p);
             if (len > 0 && (tx_same(path, n, p, len) || (p[len - 1] == '/' && tx_prefix(path, n, p, len))))
                 return 1;
+            if (tx_same(p, len, mg_shard_glob, sizeof mg_shard_glob - 1) &&
+                tx_prefix(path, n, "tests/manifests/tools-compile-", 30) && tx_suffix(path, n, ".tsv", 4) &&
+                n >= 37 && n <= 39 && strspn(path + 30, "0123456789") == n - 34) return 1;
             if (!end) break;
             p = end + 1;
         }
@@ -4816,6 +4900,7 @@ static int mg_prepared_write(const char *rd, const char *wt, const char *receipt
             char path[PW], full[PW + 64];
             const char *end = strchr(p, ' ');
             long len = end ? end - p : (long)strlen(p);
+            if (tx_same(p, len, mg_shard_glob, sizeof mg_shard_glob - 1)) break;
             if (tx_copy(path, sizeof path, p, len) || cx_fmt(full, sizeof full, "%s/%s", wt, path)) return 1;
             char *ignore[] = {option, "check-ignore", "-q", "--", path, 0};
             char *add[] = {option, "add", "-f", "--", path, 0};
@@ -4845,15 +4930,20 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     int lane_inputs = 0;
     int nr = mg_lane_plan(rd, old, tree, rows, names, sizeof names, &lane_inputs);
     if (nr < 0) { printf("MERGE_HINT\tlane-derive-plan-failed\n"); return 1; }
+    int new_tool = mg_lane_has_new_tool(rd, old, tree);
+    if (new_tool < 0) return mg_lane_step_failed("new-tool-diff", new_tool);
     char prepared_names[1088];
-    if (cx_fmt(prepared_names, sizeof prepared_names, "%s%s", names, lane_inputs ? ":lane-inputs-gen" : ""))
+    if (cx_fmt(prepared_names, sizeof prepared_names, "%s%s%s", names, lane_inputs ? ":lane-inputs-gen" : "",
+               new_tool ? ":tools-compile-shards" : ""))
         return mg_lane_step_failed("lane-inputs-plan", 2);
     if (lane_inputs) {
         if (nr == MG_MAX) return mg_lane_step_failed("lane-inputs-plan", 2);
         rows[nr++] = (MGLaneRow){"lane-inputs-gen", "", "build/lane-inputs.tsv", 1};
     }
-    int new_tool = mg_lane_has_new_tool(rd, old, tree);
-    if (new_tool < 0) return mg_lane_step_failed("new-tool-diff", new_tool);
+    if (new_tool) {
+        if (nr == MG_MAX) return mg_lane_step_failed("tools-compile-shard-plan", 2);
+        rows[nr++] = (MGLaneRow){"tools-compile-shards", "", "tests/manifests/tools-compile-*.tsv", 1};
+    }
     if (!nr && !new_tool) return 0;
     if (cx_fmt(lane, sizeof lane, "%s/.claude/worktrees/w-%s", main_root, lane_br + 2) ||
         sy_lstat(lane, &lane_stat) || lane_stat.kind != 'd') {
@@ -4893,8 +4983,8 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
         if (mg_git(rd, read, buf, sizeof buf)) return mg_lane_step_failed("restore-prepared-index", 2);
         printf("MERGE_PREPARED\tstatus=reused\tinput=%s\ttree=%s\n", raw, cached);
     } else {
-        if (names[0] && mg_lane_write(root, rd, wt, gd, names, rows, nr)) return 1;
-        if (lane_inputs && mg_lane_write_inputs(root, rd, wt, gd, &rows[nr - 1])) return 1;
+        if (names[0] && mg_lane_write(root, rd, wt, gd, names, rows, nr, new_tool)) return 1;
+        if (lane_inputs && mg_lane_write_inputs(root, rd, wt, gd, &rows[nr - 1 - new_tool])) return 1;
     }
     char *write[] = {"write-tree", 0};
     step_rc = mg_git(rd, write, tree, tcap);
