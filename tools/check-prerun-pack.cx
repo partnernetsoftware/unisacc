@@ -1,0 +1,95 @@
+/* tools/check-prerun-pack.cx -- product check (prerun-drive): window packing under the outer 58 s bound.
+ *   sh ./unisacc.com tools/check-prerun-pack.cx [-- --mutate nopolicy|lowpct]
+ * Covers: near-bound batches run alone (policy table tests/prerun-pack-policy.tsv), lanes x jobs <= nproc,
+ * missing policy key refused. Root cause: plans/prerun-timeout-root-cause.md.
+ * Ends: CHECK_PRERUN_PACK<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.ckrun
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use mem.bytes
+#pragma cx use text.text
+
+static int cpp_has(const char *b, size_t n, const char *s) {
+    size_t sl = strlen(s);
+    for (size_t i = 0; i + sl <= n; i++) if (mm_same(b + i, s, sl)) return 1;
+    return 0;
+}
+#define HAS(b, n, s) cpp_has((b), (n), (s))
+#define CPP_PW 4400
+#define CPP_OUT 32768
+
+static long cpp_nproc(void) {
+    size_t n = 0; long c = 0;
+    char *b = (char *)cx_read("/proc/stat", &n);
+    if (!b) return 1;
+    for (size_t i = 0; i + 4 < n; i++)
+        if ((i == 0 || b[i - 1] == '\n') && b[i] == 'c' && b[i + 1] == 'p' && b[i + 2] == 'u' && b[i + 3] >= '0' && b[i + 3] <= '9') c++;
+    free(b);
+    return c < 1 ? 1 : c;
+}
+
+static char *cpp_plan(const char *cwd, const char *work, const char *tag, const char *extra, size_t *wn, char *out) {
+    char cmd[8192], dir[CPP_PW], wp[CPP_PW];
+    cx_fmt(dir, sizeof dir, "%s/plan-%s", work, tag);
+    cx_fmt(cmd, sizeof cmd,
+           "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s/ids' --times-file '%s/times' --out '%s' --warmup 2 --normal-jobs 8 %s",
+           cwd, cwd, work, work, dir, extra);
+    ckk_sh("check-prerun-pack", cmd, out, CPP_OUT);
+    cx_fmt(wp, sizeof wp, "%s/windows.tsv", dir);
+    return (char *)cx_read(wp, wn);
+}
+
+int main(int argc, char **argv) {
+    char cwd[CPP_PW], base[CPP_PW], work[CPP_PW], out[CPP_OUT], p[CPP_PW];
+    int mut_nopolicy = 0, mut_lowpct = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc) {
+            i++;
+            if (!strcmp(argv[i], "nopolicy")) mut_nopolicy = 1;
+            else if (!strcmp(argv[i], "lowpct")) mut_lowpct = 1;
+            else return 2;
+        } else return 2;
+    }
+    if (!getcwd(cwd, sizeof cwd) || sr_default("check-prerun-pack", base, sizeof base)) return 2;
+    mkdir(base, 0700);
+    if (cx_fmt(work, sizeof work, "%s/cpp-%d", base, (int)getpid())) return 2;
+    mkdir(work, 0700);
+    const char *ids = "w1\nw2\npragma-spelling\nh1\nb1\nb2\nb3\nb4\nb5\nb6\nb7\nb8\n";
+    const char *times = "w1\t3000\nw2\t3000\npragma-spelling\t37500\nh1\t30000\nb1\t3000\nb2\t3000\nb3\t3000\nb4\t3000\nb5\t3000\nb6\t3000\nb7\t3000\nb8\t3000\n";
+    const char *pol = mut_lowpct ? "near_bound_pct\t100\tmutated\n" : "near_bound_pct\t60\tx\n";
+    cx_fmt(p, sizeof p, "%s/ids", work); cx_write(p, ids, strlen(ids));
+    cx_fmt(p, sizeof p, "%s/times", work); cx_write(p, times, strlen(times));
+    cx_fmt(p, sizeof p, "%s/pol", work); cx_write(p, pol, strlen(pol));
+    cx_fmt(p, sizeof p, "%s/badpol", work); cx_write(p, "other\t1\n", 8);
+
+    size_t on = 0, nn = 0, cn = 0;
+    char *ow = cpp_plan(cwd, work, "old", "", &on, out);
+    char pextra[CPP_PW * 2];
+    cx_fmt(pextra, sizeof pextra, "%s%s/pol", mut_nopolicy ? "" : "--pack-policy ", mut_nopolicy ? "" : work);
+    if (mut_nopolicy) pextra[0] = 0;
+    char *nw = cpp_plan(cwd, work, "new", pextra, &nn, out);
+    /* old packer (no policy): the 37.5 s batch is a lane-shareable long window beside another long window. */
+    ck(ow && HAS(ow, on, "\tlong\t1\tpragma-spelling\n") && HAS(ow, on, "\tlong\t1\th1\n"),
+       "old-packer-shares-near-bound: pragma-spelling stays a lane-shareable long window beside heavy neighbour h1");
+    ck(nw && HAS(nw, nn, "\tnear-bound-warm\t1\tpragma-spelling\n") && HAS(nw, nn, "\tlong\t1\th1\n"),
+       "new-packer-isolates-near-bound: pragma-spelling gets an exclusive near-bound-warm window, h1 unchanged");
+    char need[64];
+    long np = cpp_nproc();
+    long lanes = np / 8 < 1 ? 1 : (np / 8 > 8 ? 8 : np / 8);
+    char pextra2[CPP_PW * 2];
+    cx_fmt(pextra2, sizeof pextra2, "--window-lanes 8 --pack-policy %s/pol", work);
+    char *cw = cpp_plan(cwd, work, "cap", pextra2, &cn, out);
+    cx_fmt(need, sizeof need, "# window-lanes=%ld\n", lanes);
+    ck(cw && tx_find(cw, (long)cn, need, (long)strlen(need)) >= 0,
+       "lanes-capped-at-nproc: window-lanes 8 with jobs 8 is capped to nproc/8 read at run time");
+    size_t bn = 0;
+    cx_fmt(pextra2, sizeof pextra2, "--pack-policy %s/badpol", work);
+    char *bw = cpp_plan(cwd, work, "bad", pextra2, &bn, out);
+    ck(!bw && ckk_has(out, CPP_OUT, "read-pack-policy"), "policy-without-key-refused: pack policy lacking near_bound_pct is refused");
+    free(ow); free(nw); free(cw); free(bw);
+    printf("CHECK_PRERUN_PACK\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
