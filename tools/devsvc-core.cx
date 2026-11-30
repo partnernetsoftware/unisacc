@@ -4330,6 +4330,59 @@ static int mg_lane_step_failed(const char *step, int rc) {
     return 1;
 }
 
+static int mg_lane_has_new_tool(const char *rd, const char *old, const char *tree) {
+    char *v[] = {"git", "diff", "--diff-filter=A", "--no-renames", "--name-only", "-z",
+                 (char *)old, (char *)tree, "--", "tools", 0};
+    np_result r = {0}; char why[160];
+    int found = 0;
+    if (np_run(v, rd, 0, 55, &r, why, sizeof why) || r.rc || r.timed_out || r.residue ||
+        (r.outn && r.out[r.outn - 1])) {
+        np_free(&r);
+        return -1;
+    }
+    for (long at = 0; at < (long)r.outn;) {
+        long n = tx_len(r.out + at, (long)r.outn - at);
+        if (tx_suffix(r.out + at, n, ".cx", 3)) { found = 1; break; }
+        at += n + 1;
+    }
+    np_free(&r);
+    return found;
+}
+
+static int mg_lane_precommit(const char *root, const char *wt, const char *gd) {
+    char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
+    if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
+        cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) ||
+        cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
+        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx))
+        return mg_lane_step_failed("merged-precommit-paths", -1);
+    char *v[] = {"env", genv, wenv, ienv, "UNISACC_PRECOMMIT_NO_ISOLATE=1", "sh", prod, "tools/precommit.cx", 0};
+    np_result r = {0}; char why[160];
+    int rc = np_run(v, wt, 0, 55, &r, why, sizeof why);
+    if (!rc) rc = r.timed_out ? 124 : (r.residue && !r.rc) ? 125 : r.rc;
+    if (!rc) {
+        int verdicts = 0, passed = 0;
+        for (long p = 0; p < (long)r.outn;) {
+            long e = tx_chr(r.out + p, (long)r.outn - p, '\n');
+            if (e < 0) break;
+            if (tx_prefix(r.out + p, e, "PRECOMMIT\t", 10)) {
+                long off, len;
+                verdicts++;
+                if (!tx_field(r.out + p, e, '\t', 2, &off, &len) && tx_same(r.out + p + off, len, "blocked=0", 9))
+                    passed = 1;
+            }
+            p += e + 1;
+        }
+        if (verdicts != 1 || !passed) rc = 2;
+    }
+    if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    np_free(&r);
+    if (rc) return mg_lane_step_failed("merged-precommit", rc);
+    printf("MERGE_PRECOMMIT\tstatus=checked\n");
+    return 0;
+}
+
 static int mg_lane_verify(const char *root, const char *wt, const char *gd, const char *lane,
                           const char *old, const char *theirs, const char *gate) {
     char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
@@ -4358,7 +4411,9 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     sy_stat_t lane_stat;
     int nr = mg_lane_plan(rd, old, tree, rows, names, sizeof names);
     if (nr < 0) { printf("MERGE_HINT\tlane-derive-plan-failed\n"); return 1; }
-    if (!nr) return 0;
+    int new_tool = mg_lane_has_new_tool(rd, old, tree);
+    if (new_tool < 0) return mg_lane_step_failed("new-tool-diff", new_tool);
+    if (!nr && !new_tool) return 0;
     if (cx_fmt(lane, sizeof lane, "%s/.claude/worktrees/w-%s", main_root, lane_br + 2) ||
         sy_lstat(lane, &lane_stat) || lane_stat.kind != 'd') {
         printf("MERGE_HINT\tlane-worktree-unavailable\tbranch=%s\n", lane_br); return 1;
@@ -4423,6 +4478,13 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     chomp(tree);
     if (names[0] && mg_derive_at(root, wt, "--check", names, gd, mg_idx, tail, sizeof tail)) {
         printf("MERGE_HINT\tlane-derive-check-failed\tonly=%s\t%s\n", names, tail); return 1;
+    }
+    if (new_tool) {
+        if (mg_lane_precommit(root, wt, gd)) return 1;
+        char checked[64];
+        step_rc = mg_git(rd, write, checked, sizeof checked);
+        chomp(checked);
+        if (step_rc || strcmp(checked, tree)) return mg_lane_step_failed("merged-precommit-tree-changed", step_rc);
     }
     if (mg_lane_verify(root, wt, gd, lane, old, theirs, "genall") ||
         mg_lane_verify(root, wt, gd, lane, old, theirs, "derive")) return 1;
