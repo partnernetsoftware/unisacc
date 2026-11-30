@@ -319,7 +319,7 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 | Item | Target Version | Notes |
 | --- | --- | --- |
 | Order 13 tier docs (`docs/cx/ext-package-tiers.md`, `docs/cx/ext-package-consumer-guide.md`) | v0.1.15 | Doc-only unit queued after U1-U4 |
-| tcc/cosmo purge slices A and B | v0.1.16 | Deferred from v0.1.15 |
+| 清理旧外部编译器依赖及引用，分片 A 和 B | v0.1.16 | 从 v0.1.15 递延 |
 | random-expr `gcc_cx`/`clang_cx` switch | v0.1.16 | Full cx-oracle switch deferred from v0.1.15 |
 
 ### 2026-11-30 v0.1.15 冻结范围与 v0.1.16 推迟项(cc 裁定)
@@ -346,5 +346,5 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 | 门卫波次 W1 到 W5 手册(V16-gatekeeper-waves-runbook)与依赖图(5063b36a) | v0.1.16 | W5 等已发布 U6 OID 与可达 U8 textx 输入 |
 | release-post 第 3 步前置备份清单写入模式 | v0.1.16 | 本版因缺清单在第 3 步被拒;须把 backup-evidence 写入模式列为 release-post 前置或在 execute 第 3 步创建 |
 | 预跑 parallel-8 外层 58 秒窗口装箱、runnerprep 上限、预跑 STOP 告警 | v0.1.16 | W0160/W0162/W0169/W0219/W0227 超时 rc=124,根因未定位 |
-| allowlist 到期取 max(冻结截止, 现在加 3 小时);chain-ready 的上一公开版登记检查;冻结感知 preflight;所有者 RE-ARM 动词;退役三条 win-arm64 allowlist 行;hosttcc 退役 W3a | v0.1.16 | 见 v0.1.15 账本 |
+| allowlist 到期取 max(冻结截止, 现在加 3 小时);chain-ready 的上一公开版登记检查;冻结感知 preflight;所有者 RE-ARM 动词;退役三条 win-arm64 allowlist 行;旧参考编译器材料退役 W3a | v0.1.16 | 见 v0.1.15 账本 |
 | PRODUCT_MAP_QUERY independent-bytes-mismatch(根换 0.1.15 后 derive 唯一拒绝) | v0.1.16 优先 1 | cdx 隔离诊断中,会卡下一版 chain-ready |
