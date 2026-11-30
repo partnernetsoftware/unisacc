@@ -4482,6 +4482,20 @@ static int mg_lane_precommit(const char *root, const char *wt, const char *gd) {
     return 0;
 }
 
+static long mg_qualify_tail(const char *path, char *out, long cap) {
+    int fd = sy_open_read(path);
+    sy_stat_t st;
+    long n = 0;
+    if (fd < 0) return 0;
+    if (!sy_fstat(fd, &st) && st.kind == 'f' && st.size >= 0) {
+        n = st.size < cap - 1 ? st.size : cap - 1;
+        if (sy_lseek(fd, st.size - n, SEEK_SET) < 0 || (n && sy_read_full(fd, out, n))) n = 0;
+    }
+    sy_close(fd);
+    out[n] = 0;
+    return n;
+}
+
 static int mg_lane_qualify(const char *root, const char *wt, const char *gd, const char *tree) {
     char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
     if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
@@ -4516,21 +4530,27 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
     np_free(&r);
     if (!good) return mg_lane_step_failed("qualify-batch-query", 2);
     for (int i = 0; i < nr; i++) {
-        char *v[] = {"env", genv, wenv, ienv, "sh", prod, "tools/register.cx", "--", "--qualify-tree",
-                     (char *)tree, ids[i], 0};
-        char pass[240];
-        if (cx_fmt(pass, sizeof pass, "REGISTER_LAYOUT_SELFTEST\tid=%s\tstatus=PASS\t", ids[i]) ||
+        char log[PW + 64], output[8192] = "", pass[240];
+        if (cx_fmt(log, sizeof log, "%s/qualify-%d.log", mg_tmp, i) ||
+            cx_fmt(pass, sizeof pass, "REGISTER_LAYOUT_SELFTEST\tid=%s\tstatus=PASS\t", ids[i]) ||
             cx_fmt(summary, sizeof summary, "REGISTER_QUALIFY_TREE\ttree=%s\tids=1\tbad=0\n", tree))
             return mg_lane_step_failed("qualify-verdict", 2);
+        char *v[] = {"env", genv, wenv, ienv, "sh", "-c",
+                     "log=$1; shift; exec \"$@\" > \"$log\" 2>&1", "devsvc-qualify", log,
+                     "sh", prod, "tools/register.cx", "--", "--qualify-tree", (char *)tree, ids[i], 0};
         launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
-        int rc = launch || r.timed_out || r.residue ? 2 : r.rc;
-        good = !rc && r.out && tx_find(r.out, (long)r.outn, pass, strlen(pass)) >= 0 &&
-               tx_suffix(r.out, (long)r.outn, summary, strlen(summary));
-        if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+        int rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
+        long n = mg_qualify_tail(log, output, sizeof output);
+        good = !rc && tx_find(output, n, pass, strlen(pass)) >= 0 && tx_suffix(output, n, summary, strlen(summary));
+        if (n) fwrite(output, 1, (size_t)n, stdout);
         if (r.errn) fwrite(r.err, 1, r.errn, stderr);
         np_free(&r);
         if (!good) {
-            printf("MERGE_HINT\tlane-batch-qualification-failed\tid=%s\trc=%d\n", ids[i], rc);
+            char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
+            clean(tail);
+            printf("MERGE_HINT\tlane-batch-qualification-failed\tid=%s\trc=%d\tbound_s=55\tenv=inherited"
+                   "\tcmd=sh %s tools/register.cx -- --qualify-tree %s %s\ttail=%s\n",
+                   ids[i], rc ? rc : 2, prod, tree, ids[i], tail[0] ? tail : "-");
             return 1;
         }
     }
