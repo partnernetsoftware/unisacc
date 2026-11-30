@@ -345,7 +345,73 @@ static int cpd_lane_deferral(const char *entry) {
     return ck_failures() ? 1 : 0;
 }
 
+static int cpd_verified_row(const char *entry, int bad_writer) {
+    long t0 = sy_now_ms();
+    char cwd[CPD_PW], dir[CPD_PW], invoke[CPD_PW], cmd[10000], out[CPD_OUT];
+    char root[CPD_PW], policy[384], ledger[2200];
+    const char *td = sy_tmpdir();
+    if (sy_cwd(cwd, sizeof cwd) < 0 ||
+        cx_fmt(dir, sizeof dir, "%s/cpd-verified-%d", td, (int)getpid()) ||
+        cx_fmt(root, sizeof root, "%s/lane", dir) ||
+        (entry ? cx_fmt(invoke, sizeof invoke, "'%s'", entry) :
+         cx_fmt(invoke, sizeof invoke, "sh '%s/unisacc.com' '%s/tools/precommit.cx' --", cwd, cwd)) ||
+        cx_fmt(cmd, sizeof cmd,
+            "mkdir -p '%s/build' '%s/foreign' && cd '%s' && git init -q -b main && "
+            "git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm base --allow-empty && "
+            "git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm lane --allow-empty && "
+            "git init -q -b main '%s/foreign' && "
+            "printf '%%s\\n' '#!/bin/sh' 'printf \"DERIVE_SUMMARY\\tfixture\\tdrift=0\\trefused=0\\tdone\\n\"' > unisacc.com && "
+            "git log -1 --format=%%T%%x09%%P", root, dir, root, dir)) cpd_abort("verified-setup");
+    cpd_sh(cmd, out);
+    if (strlen(out) != 82 || out[40] != '\t') cpd_abort("verified-tree");
+    out[40] = 0; out[81] = 0;
+    char tree[41], old[41];
+    if (cx_fmt(tree, sizeof tree, "%s", out) || cx_fmt(old, sizeof old, "%s", out + 41)) cpd_abort("verified-oids");
+    if (cx_fmt(policy, sizeof policy, "integrator merge --only %0330d", 1) ||
+        cx_fmt(ledger, sizeof ledger, "%s\t1\t%s\tderive\tintegrator-derived\t%s\t%s\t%s", "DEFERRED", root, tree, old, policy))
+        cpd_abort("verified-long-command");
+    char preimage[2350], digest[65], line[2350], local[CPD_PW], common[CPD_PW];
+    if (cx_fmt(preimage, sizeof preimage, "%064d\t%s", 0, ledger) ||
+        sy_sha256_hex(preimage, strlen(preimage), digest) || cx_fmt(line, sizeof line, "%s\t%s\n", ledger, digest) ||
+        cx_fmt(local, sizeof local, "%s/build/deferred-gates.tsv", root) ||
+        cx_fmt(common, sizeof common, "%s/.git/unisacc-deferred-gates.tsv", root) ||
+        cx_write(local, line, strlen(line)) || cx_write(common, line, strlen(line))) cpd_abort("verified-debt");
+    if (cx_fmt(cmd, sizeof cmd,
+        "cd '%s/foreign' && DEVSVC_OWNER=cc %s --verify-deferred --gate derive --merge-lane '%s' %s %s 2>&1",
+        dir, invoke, root, old, old)) cpd_abort("verified-foreign");
+    int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    ck(rc == 2 && ckk_has(out, CPD_OUT, "verify-deferred-foreign-anchor"), "private-merge-refuses-real-lane-ledger");
+    if (cx_fmt(cmd, sizeof cmd,
+        "cd '%s' && DEVSVC_OWNER=cc %s --verify-deferred --gate derive --merge-lane '%s' %s $(git rev-parse HEAD) 2>&1",
+        root, invoke, root, old)) cpd_abort("verified-invoke");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    size_t n = 0;
+    char *actual = (char *)cx_read(local, &n);
+    char expected[100];
+    if (cx_fmt(expected, sizeof expected, "\tverified_deferred_tree=%s cmd=", tree)) cpd_abort("verified-witness");
+    if (bad_writer) {
+        ck(rc == 1 && ckk_has(out, CPD_OUT, "deferred-verified-detail-invalid") &&
+           actual && tx_same(actual, (long)n, line, (long)strlen(line)),
+           "verified-without-tree-refused-before-append");
+    } else {
+        ck(rc == 0 && ckk_has(out, CPD_OUT, "\tcleared=1\n") &&
+           actual && tx_find(actual, (long)n, expected, strlen(expected)) >= 0,
+           "verifier-retains-tree-with-long-derived-command");
+        rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+        ck(rc == 0 && ckk_has(out, CPD_OUT, "\tcleared=0\n"), "verifier-output-rereads-as-valid");
+    }
+    if (actual) mm_free(actual);
+    if (cx_fmt(cmd, sizeof cmd, "cmp '%s' '%s'", local, common)) cpd_abort("verified-anchor-cmp");
+    ck(ckk_sh("check-precommit-derive", cmd, out, sizeof out) == 0, "verified-anchors-agree");
+    if (sy_remove_all(dir)) cpd_abort("verified-cleanup");
+    printf("CHECK_PRECOMMIT_DERIVE\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+    return ck_failures() ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && tx_eqz(argv[1], "--verified-row"))
+        return cpd_verified_row(argc >= 3 && argv[2][0] == '/' ? argv[2] : 0, argc == 4 && tx_eqz(argv[3], "--bad-writer"));
     if (argc > 1 && tx_eqz(argv[1], "--r1b")) return cpd_run_r1b();
     if (argc > 1 && tx_eqz(argv[1], "--lane-deferral")) return cpd_lane_deferral(argc == 3 && argv[2][0] == '/' ? argv[2] : 0);
     long t0 = sy_now_ms();

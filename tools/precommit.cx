@@ -907,6 +907,17 @@ typedef struct {
     int verified;
 } PcDefRow;
 
+static int pc_verified_tree(const char *detail, long n) {
+    const char *key = "verified_deferred_tree=";
+    const int start = 23, end = 63;
+    if (n < end || !tx_prefix(detail, n, key, start) || (n > end && detail[end] != ' ')) return -1;
+    for (int i = start; i < end; i++) {
+        char c = detail[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return -1;
+    }
+    return start;
+}
+
 static int pc_git_common_anchor(const char *top, char *afp, size_t acap) {
     char gitp[1200], gd[1200];
     sy_stat_t st;
@@ -1115,26 +1126,18 @@ static int pc_deferred_scan_file(const char *path, const char *top, int require_
                     r->verified = 0;
                 }
             } else {
-                long vo = tx_find(ln + fo[7], fl[7], "verified_deferred_tree=", 23);
-                long dt_off, dt_len = 0;
+                int vo = pc_verified_tree(ln + fo[7], fl[7]);
                 int matched = 0, j;
                 if (vo < 0) {
                     mm_free(buf);
-                    if (err_out) (void)cx_fmt(err_out, ecap, "VERIFIED row at line %ld missing verified_deferred_tree in %s", lno, path);
-                    return -1;
-                }
-                dt_off = fo[7] + vo + 23;
-                while (dt_off + dt_len < fo[7] + fl[7] && ln[dt_off + dt_len] != ' ') dt_len++;
-                if (dt_len <= 0) {
-                    mm_free(buf);
-                    if (err_out) (void)cx_fmt(err_out, ecap, "empty verified_deferred_tree at line %ld in %s", lno, path);
+                    if (err_out) (void)cx_fmt(err_out, ecap, "VERIFIED row at line %ld missing or invalid verified_deferred_tree in %s", lno, path);
                     return -1;
                 }
                 if (rows && nrows_out) {
                     for (j = 0; j < *nrows_out; j++) {
                         if (!rows[j].verified &&
                             tx_len(rows[j].gate, 32) == fl[3] && tx_same(rows[j].gate, fl[3], ln + fo[3], fl[3]) &&
-                            tx_len(rows[j].tree, 64) == dt_len && tx_same(rows[j].tree, dt_len, ln + dt_off, dt_len)) {
+                            tx_len(rows[j].tree, 64) == 40 && tx_same(rows[j].tree, 40, ln + fo[7] + vo, 40)) {
                             rows[j].verified = 1;
                             matched = 1;
                             break;
@@ -1262,6 +1265,19 @@ static int pc_append_deferred_record(const char *rec_type, const char *gate, con
     pc_sanitize_ledger_col(c_tree, sizeof c_tree, tree_sha, '_');
     pc_sanitize_ledger_col(c_head, sizeof c_head, head_sha, '_');
     pc_sanitize_ledger_col(clean_dtl, sizeof clean_dtl, detail, ' ');
+    if (tx_eqz(c_type, "VERIFIED")) {
+        int off = pc_verified_tree(clean_dtl, tx_len(clean_dtl, sizeof clean_dtl));
+        int pending = 0;
+        for (int i = 0; off >= 0 && i < nrows; i++) {
+            if (!rows[i].verified && tx_eqz(rows[i].gate, c_gate) &&
+                tx_same(rows[i].tree, tx_len(rows[i].tree, sizeof rows[i].tree), clean_dtl + off, 40))
+                pending = 1;
+        }
+        if (!pending) {
+            sy_eprintf("precommit: BLOCKED deferred-verified-detail-invalid gate=%s\n", c_gate);
+            return -1;
+        }
+    }
     if (cx_fmt(body, sizeof body, "%s\t%ld\t%s\t%s\t%s\t%s\t%s\t%s",
                c_type, sy_wall_s(), c_top, c_gate, c_reason, c_tree, c_head, clean_dtl)) return -1;
     if (cx_fmt(hin, sizeof hin, "%s\t%s", prev_sha, body) ||
@@ -1351,6 +1367,26 @@ static int pc_lane_integration_ref(void) {
     return ok;
 }
 
+static int pc_same_merge_anchor(const char *anchor) {
+    char *args[] = {"git", "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
+    long n = 0;
+    char *gitdir = slurp_run(args, &n);
+    char parent[1200], actual[1200], canonical[1200];
+    const char *leaf = strrchr(anchor, '/');
+    sy_stat_t st;
+    int stat_rc = sy_lstat(anchor, &st);
+    int ok = 0;
+    if (gitdir && !slurp_last_rc && n > 1 && gitdir[n - 1] == '\n' &&
+        leaf && (stat_rc == -ENOENT || (!stat_rc && st.kind == 'f'))) {
+        gitdir[n - 1] = 0;
+        ok = !cx_fmt(parent, sizeof parent, "%.*s", (int)(leaf - anchor), anchor) &&
+             sy_realpath(gitdir, actual, sizeof actual) >= 0 &&
+             sy_realpath(parent, canonical, sizeof canonical) >= 0 && tx_eqz(actual, canonical);
+    }
+    if (gitdir) mm_free(gitdir);
+    return ok;
+}
+
 /* Semantic contract (7): each VERIFIED row proves the deferred gate passed for verified_deferred_tree=<orig_tree>.
  * Verification must be run per-gate with --gate <G> (<=55s per gate); omitting --gate when unverified rows exist
  * lists pending gates and exits rc=2 instead of running multiple gates serially beyond 55s. */
@@ -1386,8 +1422,12 @@ static int pc_verify_deferred(int argc, char **argv) {
             strlen(old) != 40 || strspn(old, "0123456789abcdef") != 40 ||
             strlen(source) != 40 || strspn(source, "0123456789abcdef") != 40 ||
             sy_cwd(merge_top, sizeof merge_top) < 0 ||
-            cx_fmt(top, sizeof top, "%s", lane) || cx_fmt(range, sizeof range, "%s..%s", old, source) ||
+            sy_realpath(lane, top, sizeof top) < 0 || cx_fmt(range, sizeof range, "%s..%s", old, source) ||
             pc_lane_deferred_anchors(top, dfp, sizeof dfp, afp, sizeof afp, 0) != 0) return 2;
+        if (!pc_same_merge_anchor(afp)) {
+            sy_eprintf("precommit: REFUSE verify-deferred-foreign-anchor\n");
+            return 2;
+        }
         char *args[] = {"git", "log", "--format=%T%x09%P", range, "--", 0};
         history = slurp_run(args, &histn);
         if (!history || slurp_last_rc) return 2;
@@ -1599,8 +1639,9 @@ static int pc_verify_deferred(int argc, char **argv) {
             for (i = 0; i < nrows; i++) {
                 if (!rows[i].verified && tx_eqz(rows[i].gate, gn)) {
                     char vdtl[384], used_dfp[1200];
-                    (void)cx_fmt(vdtl, sizeof vdtl, "verified_deferred_tree=%s cmd=%s", rows[i].tree, cmd_disp);
-                    if (pc_append_deferred_record("VERIFIED", gn, "VERIFY_DEFERRED_PASS", v_tree, v_head, vdtl, used_dfp, sizeof used_dfp) != 0) {
+                    /* Preserve the tree witness even when the aggregated command exceeds the ledger column. */
+                    if (cx_fmt(vdtl, sizeof vdtl, "verified_deferred_tree=%s cmd=%.300s", rows[i].tree, cmd_disp) ||
+                        pc_append_deferred_record("VERIFIED", gn, "VERIFY_DEFERRED_PASS", v_tree, v_head, vdtl, used_dfp, sizeof used_dfp) != 0) {
                         sy_eprintf("precommit: BLOCKED verify-deferred-write-failed gate=%s\n", gn);
                         return 1;
                     }
