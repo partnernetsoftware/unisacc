@@ -946,6 +946,38 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
         return -1;
     }
 
+    int prep_bound = fc_budget_remaining_s(t0_ms, budget_ms, 60, detail, cap);
+    if (prep_bound < 0) {
+        cx_fmt(why_tag, 64, "check-budget-exceeded");
+        return -1;
+    }
+    char *prep[16];
+    int pa = 0;
+    prep[pa++] = "env"; prep[pa++] = "-i";
+    prep[pa++] = env_path; prep[pa++] = env_home; prep[pa++] = env_tmp; prep[pa++] = env_ih;
+    if (env_owner[0]) prep[pa++] = env_owner;
+    prep[pa++] = "sh"; prep[pa++] = uc; prep[pa++] = "tools/chain-ready.cx"; prep[pa++] = "--";
+    prep[pa++] = "--repo"; prep[pa++] = abs_repo; prep[pa++] = "--prepare-candidate-native";
+    prep[pa] = 0;
+    np_result prepared = {0};
+    char prep_why[256] = {0};
+    long prep_start = sy_now_ms();
+    int prep_transport = np_run(prep, abs_repo, 0, prep_bound, &prepared, prep_why, sizeof prep_why);
+    const char *prep_marker = "step=candidate-chain-runner\tstatus=PREPARED\t";
+    int prep_ok = !prep_transport && !prepared.rc && prepared.out &&
+        tx_find(prepared.out, (long)prepared.outn, prep_marker, (long)strlen(prep_marker)) >= 0;
+    printf("FREEZE_CUT_PREPARE\tphase=candidate-native\tstatus=%s\tms=%ld\n",
+           prep_ok ? "PREPARED" : "REFUSE", sy_now_ms() - prep_start);
+    fflush(stdout);
+    if (!prep_ok) {
+        cx_fmt(why_tag, 64, "candidate-native-prepare-failed");
+        cx_fmt(detail, cap, "rc=%d transport=%s stderr=%.180s", prepared.rc, prep_why,
+               prepared.err ? prepared.err : "");
+        np_free(&prepared);
+        return -1;
+    }
+    np_free(&prepared);
+
     const char *stage_expect_row[13] = {
         "2a-derive\tPASS\t",
         "2a-derive\tPASS\t",
@@ -963,8 +995,8 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
     };
     /* env-root checks for in-flight construction. Finish it before a sibling
      * preflight can start compiling candidate-chain.cx. */
-    enum { env_root_stage = 7 };
-    static const int sched_order[13] = { env_root_stage, 0, 11, 8, 9, 10, 6, 3, 1, 2, 4, 5, 12 };
+    enum { env_root_stage = 7, union_stage = 11, union_slot = 3 };
+    static const int sched_order[13] = { env_root_stage, 10, 6, union_stage, 0, 8, 9, 3, 1, 2, 4, 5, 12 };
     const int max_par = 3;
     pid_t wpids[13];
     char wres[13][512];
@@ -976,7 +1008,9 @@ static int fc_check_chain_ready(const char *repo, long t0_ms, long budget_ms, ch
     for (si = 0; si < 13; si++) { wpids[si] = 0; wres[si][0] = 0; wdone[si] = 0; welapsed[si] = 0; }
     while (completed < 13 && failed_si < 0) {
         while (active < max_par && next_k < 13 && (next_k == 0 || wdone[env_root_stage])) {
-            int idx = sched_order[next_k++];
+            int idx = sched_order[next_k];
+            if ((idx == union_stage && active) || (next_k > union_slot && !wdone[union_stage])) break;
+            next_k++;
             int bound_s = fc_budget_remaining_s(t0_ms, budget_ms, 55, detail, cap);
             if (bound_s < 0) {
                 cx_fmt(fail_tag, sizeof fail_tag, "check-budget-exceeded");

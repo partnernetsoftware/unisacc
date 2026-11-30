@@ -3096,6 +3096,73 @@ static int cr_run_repo_derive(const char *repo, const char *uc_abs, const char *
     return rc;
 }
 
+static int cr_prepare_candidate_native(const char *repo, const char *uc_abs, const char *b_abs, int use_kit) {
+    char cdir[4096], cid[65], bdir[4200], cbin[4400], ccert[4500], ctmp[4500], ctmpc[4600], kdir[4200], tprep[4400], rwhy[256] = {0}, hex[66];
+    const char *cc_act = "reused";
+    int cunits = 0;
+    if (!cx_fmt(cdir, sizeof cdir, "%s/unisacc-cr-prep-cache", sy_tmpdir()) &&
+        (!sy_mkdir(cdir, 0700) || errno == EEXIST) &&
+        rn_identity(repo, "tools/candidate-chain.cx", cid, &cunits, rwhy, sizeof rwhy) == 0 &&
+        !cx_fmt(bdir, sizeof bdir, "%s/%s", cdir, cid) &&
+        !cx_fmt(cbin, sizeof cbin, "%s/candidate-chain", bdir) &&
+        !cx_fmt(ccert, sizeof ccert, "%s/candidate-chain.sha256", bdir) &&
+        !cx_fmt(ctmp, sizeof ctmp, "%s/.prep-%d", bdir, (int)sy_pid()) &&
+        !cx_fmt(ctmpc, sizeof ctmpc, "%s.sha256", ctmp)) {
+        int hit = 0;
+        if (sy_exists(cbin) == 1 && sy_exists(ccert) == 1) {
+            size_t cn = 0; char *cb = cx_read(ccert, &cn); char nowh[65];
+            if (cb && cn == 65 && cb[64] == '\n' && rn_file_sha(cbin, nowh) == 0 && !memcmp(nowh, cb, 64)) hit = 1;
+            if (cb) mm_free(cb);
+        }
+        if (!hit) {
+            int brc = -1;
+            (void)sy_mkdir(bdir, 0700);
+            if (use_kit && !tp_kit_dir(repo, kdir, sizeof kdir) && !cx_fmt(tprep, sizeof tprep, "%s/tlib-prep", kdir) && sy_exists(tprep) == 1) {
+                char *tv[] = {b_abs, "50", tprep, "prep", "tools/candidate-chain.cx", "-o", ctmp, "--root", (char *)repo, 0};
+                np_result tr = {0}; char twhy[200] = {0};
+                if (np_run(tv, repo, 0, 52, &tr, twhy, sizeof twhy) == 0 && tr.rc == 0 && sy_exists(ctmp) == 1) brc = 0;
+                np_free(&tr);
+            }
+            if (brc != 0) {
+                char *sv[] = {b_abs, "55", "sh", uc_abs, "tools/candidate-chain.cx", "-o", ctmp, 0};
+                np_result sr = {0}; char swhy[200] = {0};
+                if (np_run(sv, repo, 0, 57, &sr, swhy, sizeof swhy) == 0 && sr.rc == 0 && sy_exists(ctmp) == 1) brc = 0;
+                else fprintf(stderr, "CHAIN_READY_NATIVE_BUILD\trc=%d\treason=%s\n",
+                             sr.rc, sr.timed_out ? "timeout" : swhy[0] ? swhy : "compile-refused");
+                np_free(&sr);
+            }
+            if (brc == 0 && rn_file_sha(ctmp, hex) == 0) {
+                hex[64] = '\n'; hex[65] = 0;
+                if (!cx_write(ctmpc, hex, 65) && !sy_rename(ctmp, cbin) && !sy_rename(ctmpc, ccert)) cc_act = "built";
+                else { (void)sy_unlink(ctmp); (void)sy_unlink(ctmpc); cc_act = "failed"; }
+            } else {
+                (void)sy_unlink(ctmp);
+                cc_act = "failed";
+            }
+        }
+        printf("CHAIN_READY_PREPARE_STEP\tstep=candidate-chain-runner\tstatus=%s\taction=%s\tid=%.12s\n",
+               tx_eqz(cc_act, "failed") ? "FAIL" : "PREPARED", cc_act, cid);
+        return tx_eqz(cc_act, "failed");
+    }
+    return 1;
+}
+
+static int cmd_prepare_candidate_native(const char *repo) {
+    char root[4096], tmp[4096], uc[4400], bound[4400];
+    if (sy_realpath(repo, root, sizeof root) < 0 || sy_realpath(sy_tmpdir(), tmp, sizeof tmp) < 0 ||
+        (!strncmp(root, tmp, strlen(root)) && (tmp[strlen(root)] == '/' || !tmp[strlen(root)])) ||
+        cx_fmt(uc, sizeof uc, "%s/unisacc.com", root) ||
+        cx_fmt(bound, sizeof bound, "%s/tools/bound", root)) {
+        printf("REFUSE\tCHAIN_READY_NATIVE_PREPARE\treason=paths\n");
+        return 2;
+    }
+    if (cr_prepare_candidate_native(root, uc, bound, 0)) {
+        printf("REFUSE\tCHAIN_READY_NATIVE_PREPARE\treason=candidate-chain-build-or-certification\n");
+        return 2;
+    }
+    return 0;
+}
+
 static int cmd_prepare(const char *repo, const char *helper_out) {
     long t0 = sy_now_ms();
     char ih_path[4400], uc_abs[4400], b_abs[4400], src_sha[65], bin_sha[65], out[4096];
@@ -3166,52 +3233,7 @@ static int cmd_prepare(const char *repo, const char *helper_out) {
         }
     }
     printf("CHAIN_READY_PREPARE_STEP\tstep=table-index\tstatus=PREPARED\taction=%s\n", ti_act);
-    {
-        char cdir[4096], cid[65], bdir[4200], cbin[4400], ccert[4500], ctmp[4500], ctmpc[4600], kdir[4200], tprep[4400], rwhy[256] = {0}, hex[66];
-        const char *cc_act = "reused";
-        int cunits = 0;
-        if (!cx_fmt(cdir, sizeof cdir, "%s/unisacc-cr-prep-cache", sy_tmpdir()) &&
-            (!sy_mkdir(cdir, 0700) || errno == EEXIST) &&
-            rn_identity(repo, "tools/candidate-chain.cx", cid, &cunits, rwhy, sizeof rwhy) == 0 &&
-            !cx_fmt(bdir, sizeof bdir, "%s/%s", cdir, cid) &&
-            !cx_fmt(cbin, sizeof cbin, "%s/candidate-chain", bdir) &&
-            !cx_fmt(ccert, sizeof ccert, "%s/candidate-chain.sha256", bdir) &&
-            !cx_fmt(ctmp, sizeof ctmp, "%s/.prep-%d", bdir, (int)sy_pid()) &&
-            !cx_fmt(ctmpc, sizeof ctmpc, "%s.sha256", ctmp)) {
-            int hit = 0;
-            if (sy_exists(cbin) == 1 && sy_exists(ccert) == 1) {
-                size_t cn = 0; char *cb = cx_read(ccert, &cn); char nowh[65];
-                if (cb && cn == 65 && cb[64] == '\n' && rn_file_sha(cbin, nowh) == 0 && !memcmp(nowh, cb, 64)) hit = 1;
-                if (cb) mm_free(cb);
-            }
-            if (!hit) {
-                int brc = -1;
-                (void)sy_mkdir(bdir, 0700);
-                if (!tp_kit_dir(repo, kdir, sizeof kdir) && !cx_fmt(tprep, sizeof tprep, "%s/tlib-prep", kdir) && sy_exists(tprep) == 1) {
-                    char *tv[] = {b_abs, "50", tprep, "prep", "tools/candidate-chain.cx", "-o", ctmp, "--root", (char *)repo, 0};
-                    np_result tr = {0}; char twhy[200] = {0};
-                    if (np_run(tv, repo, 0, 52, &tr, twhy, sizeof twhy) == 0 && tr.rc == 0 && sy_exists(ctmp) == 1) brc = 0;
-                    np_free(&tr);
-                }
-                if (brc != 0) {
-                    char *sv[] = {b_abs, "55", "sh", uc_abs, "tools/candidate-chain.cx", "-o", ctmp, 0};
-                    np_result sr = {0}; char swhy[200] = {0};
-                    if (np_run(sv, repo, 0, 57, &sr, swhy, sizeof swhy) == 0 && sr.rc == 0 && sy_exists(ctmp) == 1) brc = 0;
-                    np_free(&sr);
-                }
-                if (brc == 0 && rn_file_sha(ctmp, hex) == 0) {
-                    hex[64] = '\n'; hex[65] = 0;
-                    if (!cx_write(ctmpc, hex, 65) && !sy_rename(ctmp, cbin) && !sy_rename(ctmpc, ccert)) cc_act = "built";
-                    else { (void)sy_unlink(ctmp); (void)sy_unlink(ctmpc); cc_act = "failed"; }
-                } else {
-                    (void)sy_unlink(ctmp);
-                    cc_act = "failed";
-                }
-            }
-            printf("CHAIN_READY_PREPARE_STEP\tstep=candidate-chain-runner\tstatus=%s\taction=%s\tid=%.12s\n",
-                   tx_eqz(cc_act, "failed") ? "FAIL" : "PREPARED", cc_act, cid);
-        }
-    }
+    (void)cr_prepare_candidate_native(repo, uc_abs, b_abs, 1);
     printf("CHAIN_READY_PREPARE\tstatus=PREPARED\thelper=%s\tderive_native=%d/%d\ttable_index=%s\tms=%ld\n",
            ih_path, nshards, nshards, ti_act, sy_now_ms() - t0);
     return 0;
@@ -3474,7 +3496,7 @@ static int registry_plan_evidence(int argc, char **argv) {
 int main(int argc, char **argv) {
     if (argc > 1 && tx_eqz(argv[1], "--registry-plan-evidence"))
         return registry_plan_evidence(argc, argv);
-    int fast = 0, a, do_prepare = 0, do_prepare_helper = 0, do_launch_env = 0, do_stage_list = 0, strict_helper = 0, require_persist = 0;
+    int fast = 0, a, do_prepare = 0, do_prepare_native = 0, do_prepare_helper = 0, do_launch_env = 0, do_stage_list = 0, strict_helper = 0, require_persist = 0;
     const char *repo = ".", *since = 0, *pat = "candidate-chain", *only = 0, *tver = 0, *rootarg = 0, *revarg = 0, *pftable = 0, *pf_bound_s = "55", *helper_out = 0;
     const char *stage_arg = 0, *run_id_arg = 0, *receipt_dir_arg = 0;
     char roster_sha[65], stage_rev40[48];
@@ -3494,6 +3516,7 @@ int main(int argc, char **argv) {
                 return 2;
             } else if (tx_eqz(argv[a], "--fast")) fast = 1;
             else if (tx_eqz(argv[a], "--prepare")) do_prepare = 1;
+            else if (tx_eqz(argv[a], "--prepare-candidate-native")) do_prepare_native = 1;
             else if (tx_eqz(argv[a], "--prepare-helper")) do_prepare_helper = 1;
             else if (tx_eqz(argv[a], "--launch-env")) do_launch_env = 1;
             else if (tx_eqz(argv[a], "--stage-list")) do_stage_list = 1;
@@ -3550,6 +3573,14 @@ int main(int argc, char **argv) {
         }
         if (!cr_collect_and_validate_only(argc, argv, &only, only_joined, sizeof only_joined)) {
             return 2;
+        }
+        if (do_prepare_native) {
+            if (only || stage_arg || do_prepare || do_prepare_helper || do_launch_env ||
+                do_stage_list || receipt_dir_arg || judge_only) {
+                printf("REFUSE\tCHAIN_READY_NATIVE_PREPARE\treason=incompatible-mode\n");
+                return 2;
+            }
+            return cmd_prepare_candidate_native(repo);
         }
         if (do_stage_list) {
             if (only || stage_arg || do_prepare || do_prepare_helper || do_launch_env || judge_only) {

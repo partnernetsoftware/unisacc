@@ -755,6 +755,13 @@ int main(int argc, char **argv) {
             "    printf 'CHECK_SHARD_REGISTRY\\tsources=9\\tshards=2\\tmissing=0\\textra=0\\tdup=0\\tstatus=PASS\\n'\n"
             "    exit 0 ;;\n"
             "  *chain-ready.cx*)\n"
+            "    case \" $* \" in *' --prepare-candidate-native '*)\n"
+            "      if [ -f .git/native-refuse ]; then printf 'REFUSE\\tCHAIN_READY_NATIVE_PREPARE\\treason=fixture-build-timeout\\n' >&2; exit 2; fi\n"
+            "      action=reused\n"
+            "      if [ ! -f .git/native-prepared ]; then printf 'native\\n' > .git/native-prepared; action=built; fi\n"
+            "      printf 'CHAIN_READY_PREPARE_STEP\\tstep=candidate-chain-runner\\tstatus=PREPARED\\taction=%%s\\n' \"$action\"\n"
+            "      exit 0 ;;\n"
+            "    esac\n"
             "    st_arg=\"\"\n"
             "    prev=\"\"\n"
             "    for a in \"$@\"; do\n"
@@ -763,6 +770,9 @@ int main(int argc, char **argv) {
             "    done\n"
             "    if [ -z \"$st_arg\" ]; then\n"
             "      printf '0-stage-entry\\tFAIL\\tmissing-stage-arg\\nREADY=no\\n'; exit 1\n"
+            "    fi\n"
+            "    if [ ! -f .git/native-prepared ]; then\n"
+            "      printf 'stage-entry\\tFAIL\\tnative-material-not-prepared\\nREADY=no\\n'; exit 1\n"
             "    fi\n"
             "    if [ -f .git/env-order-fixture ]; then\n"
             "      if [ \"$st_arg\" = env-root ]; then\n"
@@ -774,6 +784,14 @@ int main(int argc, char **argv) {
             "      elif [ ! -f .git/env-root-finished ]; then\n"
             "        printf '8-inflight\\tFAIL\\tsibling-entered-before-env-root-finished\\nREADY=no\\n'; exit 1\n"
             "      fi\n"
+            "      case \"$st_arg\" in\n"
+            "        env-root) ;;\n"
+            "        gen-preflight-c|tri-chain-c) sleep 1; printf 'done\\n' > \".git/order-$st_arg\" ;;\n"
+            "        union-a)\n"
+            "          if [ ! -f .git/order-gen-preflight-c ] || [ ! -f .git/order-tri-chain-c ]; then printf 'stage-order\\tFAIL\\tunion-before-preflight\\nREADY=no\\n'; exit 1; fi\n"
+            "          sleep 1; printf 'done\\n' > .git/order-union-a ;;\n"
+            "        *) if [ ! -f .git/order-union-a ]; then printf 'stage-order\\tFAIL\\tunion-overlapped\\nREADY=no\\n'; exit 1; fi ;;\n"
+            "      esac\n"
             "    fi\n"
             "    printf '%%s\\n' \"$st_arg\" >> .git/stages_ran.log\n"
             "    for v in $(env | cut -d= -f1); do\n"
@@ -833,6 +851,8 @@ int main(int argc, char **argv) {
                repo_g4);
         run_fc(env_g4, args, &r);
         ck(r.rc == 0 && fc_has(&r, "FREEZE_CUT\tPASS\tversion=0.1.3"), "g4-all-four-gates-green-cut-pass", &r);
+        ck(r.rc == 0 && fc_has(&r, "FREEZE_CUT_PREPARE\tphase=candidate-native\tstatus=PREPARED"),
+           "cold-native-material-prepared-before-stages", &r);
         pr_free(&r);
         {
             char fixture[1200], finished[1200], foreign_file[1200], verify_args[2048], pid_text[32];
@@ -844,6 +864,8 @@ int main(int argc, char **argv) {
             if (setup) run_fc(env_g4, verify_args, &r);
             ck(setup && r.rc == 0 && fc_has(&r, "FREEZE_CUT\tCHECK_PASS"),
                "env-root-finishes-before-sibling-construction", setup ? &r : 0);
+            ck(setup && r.rc == 0 && fc_has(&r, "CHAIN_READY_STAGE\tstage=union-a\tverdict=READY"),
+               "union-a-runs-after-preflight-and-alone", setup ? &r : 0);
             if (setup) pr_free(&r);
             char *foreign[] = {"/bin/sh", "-c", "exec sleep 10", "candidate-chain.cx", 0};
             int pid = setup ? sy_spawn_inherit(foreign, -1) : -1;
@@ -860,6 +882,16 @@ int main(int argc, char **argv) {
             }
             if (setup) { (void)sy_unlink(fixture); (void)sy_unlink(finished); (void)sy_unlink(foreign_file); }
         }
+        cx_fmt(shcmd, sizeof shcmd, "touch '%s/.git/native-refuse'", repo_g4);
+        fc_sh(g_root, shcmd, 10, &r); pr_free(&r);
+        cx_fmt(args, sizeof args, "--check --repo '%s' --version 0.1.3 --owner cc", repo_g4);
+        run_fc(env_g4, args, &r);
+        ck(r.rc == 2 && fc_has(&r, "candidate-native-prepare-failed") &&
+           fc_has(&r, "fixture-build-timeout") && !fc_has(&r, "CHAIN_READY_STAGE"),
+           "native-prepare-refusal-stops-before-stages", &r);
+        pr_free(&r);
+        cx_fmt(shcmd, sizeof shcmd, "rm -f '%s/.git/native-refuse'", repo_g4);
+        fc_sh(g_root, shcmd, 10, &r); pr_free(&r);
 
         /* 14b2: Gate (b) staged timeout gives named refusal chain-ready-stage-timeout:<stage>; the stage cap is the production 55 s, so it runs against a private fixture copy in the background from here and is collected before 14c. */
         /* 14b2 launch */
