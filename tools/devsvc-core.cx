@@ -4295,7 +4295,15 @@ static int mg_lane_matches(const char *inputs, const char *path, long length) {
     return 0;
 }
 
-static int mg_lane_plan(const char *rd, const char *old, const char *tree, MGLaneRow *rows, char *names, size_t cap) {
+static int mg_lane_inputs_changed(const char *path, long n, char status) {
+    if (mg_lane_matches("build/core-closure.tsv cxroot.tsv seed/ident.c tools/candidate-trigger-inputs.tsv tools/lane-inputs-gen.cx", path, n))
+        return 1;
+    if (status != 'A' && status != 'D' && status != 'T') return 0;
+    return mg_lane_matches("cx/* ext/* src/* kernel/* seed/* include/* exec/* weights/*", path, n);
+}
+
+static int mg_lane_plan(const char *rd, const char *old, const char *tree, MGLaneRow *rows,
+                        char *names, size_t cap, int *lane_inputs) {
     char spec[160], policy[32768];
     if (cx_fmt(spec, sizeof spec, "%s:exec/facts/derive.tsv", old)) return -1;
     char *show[] = {"git", "-C", (char *)rd, "show", spec, 0};
@@ -4318,13 +4326,16 @@ static int mg_lane_plan(const char *rd, const char *old, const char *tree, MGLan
         if (!end) break;
         p = end + 1;
     }
-    char *diff[] = {"git", "-C", (char *)rd, "diff", "--name-only", "--no-renames", "-z", (char *)old, (char *)tree, "--", 0};
+    char *diff[] = {"git", "-C", (char *)rd, "diff", "--name-status", "--no-renames", "-z", (char *)old, (char *)tree, "--", 0};
     np_result dr = {0}; char why[160];
     if (np_run(diff, rd, 0, 55, &dr, why, sizeof why) || dr.rc || dr.residue || (dr.outn && dr.out[dr.outn - 1])) {
         np_free(&dr); return -1;
     }
     for (long p = 0; p < (long)dr.outn;) {
+        char status = dr.out[p++];
+        if (p + 1 >= (long)dr.outn || dr.out[p++]) { np_free(&dr); return -1; }
         long n = tx_len(dr.out + p, (long)dr.outn - p);
+        if (mg_lane_inputs_changed(dr.out + p, n, status)) *lane_inputs = 1;
         for (int i = 0; i < nr; i++) if (mg_lane_matches(rows[i].inputs, dr.out + p, n)) rows[i].selected = 1;
         p += n + 1;
     }
@@ -4482,7 +4493,9 @@ static int mg_lane_precommit(const char *root, const char *wt, const char *gd) {
     return 0;
 }
 
-static long mg_qualify_tail(const char *path, char *out, long cap) {
+static const char mg_capture[] = "log=$1; shift; exec \"$@\" > \"$log\" 2>&1";
+
+static long mg_output_tail(const char *path, char *out, long cap) {
     int fd = sy_open_read(path);
     sy_stat_t st;
     long n = 0;
@@ -4535,12 +4548,11 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
             cx_fmt(pass, sizeof pass, "REGISTER_LAYOUT_SELFTEST\tid=%s\tstatus=PASS\t", ids[i]) ||
             cx_fmt(summary, sizeof summary, "REGISTER_QUALIFY_TREE\ttree=%s\tids=1\tbad=0\n", tree))
             return mg_lane_step_failed("qualify-verdict", 2);
-        char *v[] = {"env", genv, wenv, ienv, "sh", "-c",
-                     "log=$1; shift; exec \"$@\" > \"$log\" 2>&1", "devsvc-qualify", log,
+        char *v[] = {"env", genv, wenv, ienv, "sh", "-c", (char *)mg_capture, "devsvc-qualify", log,
                      "sh", prod, "tools/register.cx", "--", "--qualify-tree", (char *)tree, ids[i], 0};
         launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
         int rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
-        long n = mg_qualify_tail(log, output, sizeof output);
+        long n = mg_output_tail(log, output, sizeof output);
         good = !rc && tx_find(output, n, pass, strlen(pass)) >= 0 && tx_suffix(output, n, summary, strlen(summary));
         if (n) fwrite(output, 1, (size_t)n, stdout);
         if (r.errn) fwrite(r.err, 1, r.errn, stderr);
@@ -4674,22 +4686,59 @@ static int mg_lane_write(const char *root, const char *rd, const char *wt, const
     return 0;
 }
 
-static int mg_lane_verify(const char *root, const char *wt, const char *gd, const char *lane,
-                          const char *old, const char *theirs, const char *gate) {
+static int mg_lane_write_inputs(const char *root, const char *rd, const char *wt, const char *gd,
+                                MGLaneRow *row) {
     char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
     if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
         cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
         cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx))
+        return mg_lane_step_failed("lane-inputs-paths", 2);
+    char *v[] = {"env", genv, wenv, ienv, "sh", prod, "tools/lane-inputs-gen.cx", "--", "--write", ".", 0};
+    np_result r = {0}; char why[160];
+    long start = sy_now_ms();
+    printf("MERGE_DERIVE_BEGIN\tphase=lane-inputs\tbound_s=55\n");
+    fflush(stdout);
+    int launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+    int rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
+    if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    np_free(&r);
+    if (rc) {
+        printf("MERGE_HINT\tlane-derive-step-failed\tstep=lane-inputs-gen\tbound_s=55\trc=%d\n", rc);
+        return 1;
+    }
+    if (mg_lane_stage_outputs(rd, wt, row, 1, row->name)) return 1;
+    printf("MERGE_DERIVE_STAGE\tphase=lane-inputs\tbound_s=55\tms=%ld\n", sy_now_ms() - start);
+    return 0;
+}
+
+static int mg_lane_verify(const char *root, const char *wt, const char *gd, const char *lane,
+                          const char *old, const char *theirs, const char *gate) {
+    char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32], log[PW + 64];
+    if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
+        cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
+        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx) ||
+        cx_fmt(log, sizeof log, "%s/verify-%s.log", mg_tmp, gate))
         return mg_lane_step_failed("verify-paths", -1);
-    char *v[] = {"env", genv, wenv, ienv, "sh", prod, "tools/precommit.cx", "--", "--verify-deferred", "--gate",
+    char *v[] = {"env", genv, wenv, ienv, "sh", "-c", (char *)mg_capture, "devsvc-verify", log,
+                 "sh", prod, "tools/precommit.cx", "--", "--verify-deferred", "--gate",
                  (char *)gate, "--merge-lane", (char *)lane, (char *)old, (char *)theirs, 0};
     np_result r = {0}; char why[160];
     int launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
     int bad = launch || r.rc || r.timed_out || r.residue;
+    char output[8192] = "";
+    long n = mg_output_tail(log, output, sizeof output);
+    if (n) fwrite(output, 1, (size_t)n, stdout);
     if (r.outn) fwrite(r.out, 1, r.outn, stdout);
     if (r.errn) fwrite(r.err, 1, r.errn, stderr);
-    if (bad) printf("MERGE_HINT\tlane-deferred-check-failed\tgate=%s\tlaunch=%d\trc=%d\ttimeout=%d\tresidue=%d\n",
-                    gate, launch, r.rc, r.timed_out, r.residue);
+    if (bad) {
+        char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
+        clean(tail);
+        printf("MERGE_HINT\tlane-deferred-check-failed\tgate=%s\tlaunch=%d\trc=%d\ttimeout=%d\tresidue=%d"
+               "\tbound_s=55\tenv=inherited\tcmd=sh %s tools/precommit.cx -- --verify-deferred --gate %s"
+               " --merge-lane %s %s %s\ttail=%s\n",
+               gate, launch, r.rc, r.timed_out, r.residue, prod, gate, lane, old, theirs, tail[0] ? tail : "-");
+    }
     np_free(&r);
     return bad;
 }
@@ -4793,8 +4842,16 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     char names[1024] = "", wt[PW], prefix[PW + 32], product_link[PW + 32], product_path[PW + 32];
     char gd[PW], lane[PW], buf[1 << 13], tail[700], receipt[PW + 64], key[65], raw[41], cached[41], material[41];
     sy_stat_t lane_stat;
-    int nr = mg_lane_plan(rd, old, tree, rows, names, sizeof names);
+    int lane_inputs = 0;
+    int nr = mg_lane_plan(rd, old, tree, rows, names, sizeof names, &lane_inputs);
     if (nr < 0) { printf("MERGE_HINT\tlane-derive-plan-failed\n"); return 1; }
+    char prepared_names[1088];
+    if (cx_fmt(prepared_names, sizeof prepared_names, "%s%s", names, lane_inputs ? ":lane-inputs-gen" : ""))
+        return mg_lane_step_failed("lane-inputs-plan", 2);
+    if (lane_inputs) {
+        if (nr == MG_MAX) return mg_lane_step_failed("lane-inputs-plan", 2);
+        rows[nr++] = (MGLaneRow){"lane-inputs-gen", "", "build/lane-inputs.tsv", 1};
+    }
     int new_tool = mg_lane_has_new_tool(rd, old, tree);
     if (new_tool < 0) return mg_lane_step_failed("new-tool-diff", new_tool);
     if (!nr && !new_tool) return 0;
@@ -4822,7 +4879,7 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     chomp(gd);
     int enabled = !tx_copy(raw, sizeof raw, tree, strlen(tree)) &&
                   !cx_fmt(receipt, sizeof receipt, "%s/unisacc-merge-prepared.tsv", gd) &&
-                  !mg_prepared_key(product_path, gd, old, theirs, raw, names, key);
+                  !mg_prepared_key(product_path, gd, old, theirs, raw, prepared_names, key);
     int reused = enabled && mg_prepared_read(rd, receipt, key, raw, rows, nr, cached, material);
     if (reused) read[1] = material;
     step_rc = mg_git(rd, read, buf, sizeof buf);
@@ -4835,14 +4892,17 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
         read[1] = cached;
         if (mg_git(rd, read, buf, sizeof buf)) return mg_lane_step_failed("restore-prepared-index", 2);
         printf("MERGE_PREPARED\tstatus=reused\tinput=%s\ttree=%s\n", raw, cached);
-    } else if (names[0] && mg_lane_write(root, rd, wt, gd, names, rows, nr)) return 1;
+    } else {
+        if (names[0] && mg_lane_write(root, rd, wt, gd, names, rows, nr)) return 1;
+        if (lane_inputs && mg_lane_write_inputs(root, rd, wt, gd, &rows[nr - 1])) return 1;
+    }
     char *write[] = {"write-tree", 0};
     step_rc = mg_git(rd, write, tree, tcap);
     if (step_rc) return mg_lane_step_failed("write-checked-tree", step_rc);
     chomp(tree);
     if (enabled) {
         char current[65];
-        if (mg_prepared_key(product_path, gd, old, theirs, raw, names, current) || !tx_eqz(current, key))
+        if (mg_prepared_key(product_path, gd, old, theirs, raw, prepared_names, current) || !tx_eqz(current, key))
             return mg_lane_step_failed("prepared-product-moved", 2);
         if (!reused) {
             int saved = !mg_prepared_write(rd, wt, receipt, key, tree, rows, nr);
