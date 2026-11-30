@@ -269,7 +269,79 @@ static int run_flow_shards(const char *sel, long t0) {
     return (total_fail || r != 0) ? 1 : 0;
 }
 
+static int check_lane_derive_body(const char *cli) {
+    char cmd[8192], lane[300], hook[300], file[420];
+    if (cx_fmt(lane, sizeof lane, "%s/.claude/worktrees/w-alice-batch", fx) ||
+        cx_fmt(hook, sizeof hook, "%s/.git/hooks/pre-commit", fx)) return 2;
+    if (cx_fmt(cmd, sizeof cmd,
+        "git init -qb main && git config user.name fixture && git config user.email fixture@example.invalid && "
+        "mkdir -p exec/facts tools tests/manifests build .claude/worktrees && "
+        "ln -s '%s/unisacc.com' unisacc.com && ln -s '%s/cx' cx && ln -s '%s/ext' ext && ln -s '%s/tools/cxlib' tools/cxlib && "
+        "cp '%s/cxroot.tsv' . && cp '%s/tools/derive.cx' '%s/tools/tables-gen.cx' '%s/tools/reg-manifest.cx' '%s/tools/precommit.cx' "
+        "'%s/tools/devsvc-repo.tsv' '%s/tools/gitsync-run.cx' '%s/tools/bound' '%s/tools/bound.c' tools/",
+        root, root, root, root, root, root, root, root, root, root, root, root, root) || sh(cmd, fx)) return 2;
+    const char *policy =
+        "tables-gen\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/batches.tsv tests/coverage.tsv\ttests/manifests/*\t1\t20\tintegrator\n"
+        "lane-domains\ttools/lane-projection.cx\tsh ./unisacc.com tools/lane-projection.cx -- --check tests/batch-domain-index.tsv\tsh ./unisacc.com tools/lane-projection.cx -- --write tests/batch-domain-index.tsv\ttests/batch-domain-index.tsv\ttests/batches.tsv\t2\t20\tintegrator\n"
+        "lane-links\ttools/lane-projection.cx\tsh ./unisacc.com tools/lane-projection.cx -- --check build/links.tsv\tsh ./unisacc.com tools/lane-projection.cx -- --write build/links.tsv\tbuild/links.tsv\ttests/batches.tsv\t2\t20\tintegrator\n";
+    const char *projection =
+        "#pragma cx use sys.env\nint main(int n,char **v){\n"
+        " if(n!=3)return 2; char *s=cx_read(\"tests/batches.tsv\",0); if(!s)return 2;\n"
+        " const char *want=strstr(s,\"lane-batch\\t\")?\"lane-batch\\n\":\"base\\n\";\n"
+        " if(!strcmp(v[1],\"--write\"))return sy_env(\"LANE_TEST_WRITE_FAIL\")?2:cx_write(v[2],want,strlen(want));\n"
+        " char *got=cx_read(v[2],0);return !got||strcmp(got,want)!=0;\n}\n";
+    const char *manifest = "batch\tlane-batch\tIMPLEMENTED\ttools\ttools/lane-projection.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/lane-projection.cx\t-\ttools.lane-batch\trc0:CHECK_LANE\tproduct\tdaily\n"
+                           "coverage\ttools.lane-batch\ttools\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/lane-projection.cx\n"
+                           "packages\tbatch\tlane-batch\tall\t-\t-\t-\t-\t-\t-\n";
+    if (wfile(".gitignore", "unisacc.com\n.claude/worktrees/\nbuild/deferred-gates.tsv\n") ||
+        wfile("exec/facts/derive.tsv", policy) || wfile("tools/lane-projection.cx", projection) ||
+        wfile("tools/batch-packages-gen.cx", "int main(void){puts(\"# fixture package view\");return 0;}\n") ||
+        wfile("tests/batches.tsv", "# fixture\n") || wfile("tests/coverage.tsv", "# fixture\n") ||
+        wfile("tests/tools-compile-sources.tsv", "# fixture\n") || wfile("build/batch-packages.tsv", "# fixture\n") ||
+        wfile("tests/batch-domain-index.tsv", "base\n") || wfile("build/links.tsv", "base\n") ||
+        sh("git add -A && git commit -qm base && git worktree add -qb w/alice-batch .claude/worktrees/w-alice-batch && "
+           "ln -s ../../../unisacc.com .claude/worktrees/w-alice-batch/unisacc.com", fx)) return 2;
+    const char *hook_text = "#!/bin/sh\nexport UNISACC_PRECOMMIT_SERIAL=1 UNISACC_PRECOMMIT_NO_ISOLATE=1\nexec sh ./unisacc.com tools/precommit.cx\n";
+    if (sy_write_atomic(hook, hook_text, strlen(hook_text), 0700) ||
+        cx_fmt(file, sizeof file, "%s/tests/manifests", lane) || sy_mkdir_all(file, 0700) ||
+        cx_fmt(file, sizeof file, "%s/tests/manifests/lane-batch.tsv", lane) || cx_write(file, manifest, strlen(manifest))) return 2;
+    int rc = sh("git add tests/manifests/lane-batch.tsv && git commit -m manifest", lane);
+    if (out[0]) fputs(out, stdout);
+    ck(rc == 0 && has("PRECOMMIT_DEFERRED\tgate=derive\treason=integrator-derived"), "lane-derive-real-source-commit");
+    if (rc) return 1;
+    char inst_dir[220];
+    if (cx_fmt(inst_dir, sizeof inst_dir, "%s/instance", fx) ||
+        sy_setenv("UNISACC_DEVSVC_DIR", inst_dir, 1) || sy_setenv("DEVSVC_OWNER", "cc", 1)) return 2;
+    if (sh("git update-ref refs/test/lane-base HEAD", fx) || sy_setenv("LANE_TEST_WRITE_FAIL", "1", 1)) return 2;
+    char *merge[] = {(char *)cli, "git", "merge", "w/alice-batch", 0};
+    rc = run(merge, fx, 0);
+    ck(rc == 1 && has("MERGE_HINT\tlane-derive-write-failed") && has("DERIVE lane-domains REFUSED") && has("rc=2") &&
+       sh("test \"$(git rev-parse HEAD)\" = \"$(git rev-parse refs/test/lane-base)\" && ! grep -q '^VERIFIED' .git/unisacc-deferred-gates.tsv", fx) == 0,
+       "lane-derive-failure-does-not-land-or-verify");
+    sy_unsetenv("LANE_TEST_WRITE_FAIL");
+    rc = run(merge, fx, 0);
+    if (out[0]) fputs(out, stdout);
+    ck(rc == 0 && has("MERGE_DERIVED\t") && has("GIT_MERGE\trc=0"), "lane-derive-merge-landed");
+    ck(sh("git show HEAD:tests/batches.tsv | grep -q '^lane-batch' && git show HEAD:tests/coverage.tsv | grep -q '^tools.lane-batch' && "
+          "git show HEAD:tests/batch-domain-index.tsv | grep -qx lane-batch && git show HEAD:build/links.tsv | grep -qx lane-batch", fx) == 0,
+       "lane-derive-merge-contains-four-generated-rows");
+    rc = sh("sh ./unisacc.com tools/derive.cx -- --check --only tables-gen,lane-domains,lane-links && grep '^VERIFIED' .git/unisacc-deferred-gates.tsv", fx);
+    ck(rc == 0 && has("\tdrift=0\trefused=0\t") && has("verified_deferred_tree="), "lane-derive-clean-and-verified");
+    printf("CHECK_DEVSVC_GIT\tfailed=%d\n", nfail);
+    return nfail ? 1 : 0;
+}
+
+static int check_lane_derive(const char *cli) {
+    t_start = sy_now_ms();
+    if (cli[0] != '/' || sy_cwd(root, sizeof root) < 0 ||
+        sy_mkdtemp(sy_tmpdir(), "dv-lane-derive-", fx, sizeof fx)) return 2;
+    int rc = check_lane_derive_body(cli);
+    if (rc == 2 && out[0]) fputs(out, stderr);
+    return sy_remove_all(fx) ? 2 : rc;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--lane-derive")) return check_lane_derive(argv[2]);
     int A = 0, B = 0, C = 0, D = 0, E = 0, FF = 0, FF2 = 0;
     if (argc == 3 && !strcmp(argv[1], "--cases") && !strcmp(argv[2], "u")) {
         if (sy_cwd(root, sizeof root) < 0) return 2;

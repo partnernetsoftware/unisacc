@@ -81,6 +81,8 @@
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
 #pragma unisa use cxlib.flowexec
+#pragma unisa use cxlib.globspan
+#pragma unisa use text.text
 #pragma unisa use cxlib.commitpaths
 #pragma unisa use cxlib.sessionroot
 #pragma unisa use cxlib.devsearch
@@ -3941,15 +3943,27 @@ static void mg_stop(char **fl, int nf, const char *rd, const char *cur, const ch
     printf("GIT_MERGE\trc=1\tconflicts=%d\tbranch=%s\tcwd=%s\n", nf, cur, rd);
 }
 /* 在 rd 里跑 derive(经仓根 unisacc.com),输出末 600 字节放 tail */
-static int mg_derive(const char *root, const char *rd, const char *mode, const char *names, char *tail, int tcap) {
+static int mg_derive_at(const char *root, const char *rd, const char *mode, const char *names,
+                        const char *git_dir, const char *index_file, char *tail, int tcap) {
     char com[PW + 16]; np_result r; char why[200]; int rc; long n, off;
     F(com, sizeof com, "%s/%s", root, cfg.product);
-    {   char *v[] = {"sh", com, "tools/derive.cx", "--", (char *)mode, "--only", (char *)names, 0};
-        tail[0] = 0; if (np_run(v, rd, 0, 55, &r, why, sizeof why)) { F(tail, tcap, "start failed: %s", why); return -1; } }
+    char gd[PW + 32], ix[PW + 32], wt[PW + 32];
+    char *v[] = {"env", gd, ix, wt, "sh", com, "tools/derive.cx", "--", (char *)mode, "--only", (char *)names, 0};
+    if (git_dir && (cx_fmt(gd, sizeof gd, "GIT_DIR=%s", git_dir) ||
+                    cx_fmt(ix, sizeof ix, "GIT_INDEX_FILE=%s", index_file) ||
+                    cx_fmt(wt, sizeof wt, "GIT_WORK_TREE=%s", rd))) return -1;
+    tail[0] = 0;
+    if (ovf || np_run(v + (git_dir ? 0 : 4), rd, 0, 55, &r, why, sizeof why)) {
+        if (!ovf) F(tail, tcap, "start failed: %s", why);
+        return -1;
+    }
     rc = r.rc; n = (long)r.outn; off = n > tcap - 1 ? n - (tcap - 1) : 0;
     if (n - off > 0) { mm_copy(tail, (size_t)tcap, r.out + off, n - off); tail[n - off] = 0; }
     np_free(&r); clean(tail);
     return rc;
+}
+static int mg_derive(const char *root, const char *rd, const char *mode, const char *names, char *tail, int tcap) {
+    return mg_derive_at(root, rd, mode, names, 0, 0, tail, tcap);
 }
 /* 版本号 x.y.z 按段数值比较:a>b 返回 1,相等 0,小于 -1;段数不同时缺段按 0 */
 static int mg_vcmp(const char *a, long an, const char *b, long bn) {
@@ -4212,6 +4226,152 @@ static int mg_setup(void) {
     return sy_mkdir_all(mg_tmp, 0755) == 0 ? 0 : -1;
 }
 static void mg_teardown(void) { if (mg_tmp[0]) (void)sy_remove_all(mg_tmp); }
+
+typedef struct { char name[64], inputs[512], outputs[512]; int selected; } MGLaneRow;
+
+static int mg_lane_matches(const char *inputs, const char *path, long length) {
+    const char *p = inputs;
+    while (*p) {
+        while (*p == ' ') p++;
+        const char *end = strchr(p, ' ');
+        long n = end ? end - p : (long)strlen(p);
+        if (n && glob_span(p, n, path, length)) return 1;
+        if (!end) break;
+        p = end;
+    }
+    return 0;
+}
+
+static int mg_lane_plan(const char *rd, const char *old, const char *tree, MGLaneRow *rows, char *names, size_t cap) {
+    char spec[160], policy[32768];
+    if (cx_fmt(spec, sizeof spec, "%s:exec/facts/derive.tsv", old)) return -1;
+    char *show[] = {"git", "-C", (char *)rd, "show", spec, 0};
+    if (runcap(show, policy, sizeof policy)) return -1;
+    int nr = 0;
+    for (const char *p = policy; *p;) {
+        const char *end = strchr(p, '\n');
+        long n = end ? end - p : (long)strlen(p);
+        if (n && *p != '#') {
+            long o, l;
+            if (!tx_field(p, n, '\t', 8, &o, &l) &&
+                (tx_same(p + o, l, "integrator", 10) || tx_same(p + o, l, "owner=integrator", 16))) {
+                if (nr >= MG_MAX) return -1;
+                MGLaneRow *r = &rows[nr++];
+                if (tx_field(p, n, '\t', 0, &o, &l) || tx_copy(r->name, sizeof r->name, p + o, l) ||
+                    tx_field(p, n, '\t', 4, &o, &l) || tx_copy(r->outputs, sizeof r->outputs, p + o, l) ||
+                    tx_field(p, n, '\t', 5, &o, &l) || tx_copy(r->inputs, sizeof r->inputs, p + o, l)) return -1;
+            }
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    char *diff[] = {"git", "-C", (char *)rd, "diff", "--name-only", "--no-renames", "-z", (char *)old, (char *)tree, "--", 0};
+    np_result dr = {0}; char why[160];
+    if (np_run(diff, rd, 0, 55, &dr, why, sizeof why) || dr.rc || dr.residue || (dr.outn && dr.out[dr.outn - 1])) {
+        np_free(&dr); return -1;
+    }
+    for (long p = 0; p < (long)dr.outn;) {
+        long n = tx_len(dr.out + p, (long)dr.outn - p);
+        for (int i = 0; i < nr; i++) if (mg_lane_matches(rows[i].inputs, dr.out + p, n)) rows[i].selected = 1;
+        p += n + 1;
+    }
+    np_free(&dr);
+    for (int round = 0; round < nr; round++) {
+        int changed = 0;
+        for (int i = 0; i < nr; i++) if (rows[i].selected) {
+            for (const char *p = rows[i].outputs; *p;) {
+                const char *end = strchr(p, ' ');
+                long n = end ? end - p : (long)strlen(p);
+                for (int k = 0; k < nr; k++) if (!rows[k].selected && mg_lane_matches(rows[k].inputs, p, n)) {
+                    rows[k].selected = 1;
+                    changed = 1;
+                }
+                if (!end) break;
+                p = end + 1;
+            }
+        }
+        if (!changed) break;
+    }
+    size_t used = 0;
+    for (int i = 0; i < nr; i++) if (rows[i].selected) {
+        if (cx_fmt(names + used, cap - used, "%s%s", used ? "," : "", rows[i].name)) return -1;
+        used += strlen(names + used);
+    }
+    return nr;
+}
+
+static int mg_lane_verify(const char *root, const char *wt, const char *gd, const char *lane,
+                          const char *old, const char *theirs, const char *gate) {
+    char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
+    if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
+        cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
+        cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx)) return 1;
+    char *v[] = {"env", genv, wenv, ienv, "sh", prod, "tools/precommit.cx", "--", "--verify-deferred", "--gate",
+                 (char *)gate, "--merge-lane", (char *)lane, (char *)old, (char *)theirs, 0};
+    np_result r = {0}; char why[160];
+    int bad = np_run(v, wt, 0, 55, &r, why, sizeof why) || r.rc || r.residue;
+    if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    if (bad) printf("MERGE_HINT\tlane-deferred-check-failed\tgate=%s\n", gate);
+    np_free(&r);
+    return bad;
+}
+
+static int mg_lane_derive(const char *root, const char *rd, const char *lane_br, const char *old,
+                          const char *theirs, char *tree, int tcap) {
+    MGLaneRow rows[MG_MAX] = {0};
+    char names[1024] = "", wt[PW], prefix[PW + 32], product_link[PW + 32], product_path[PW + 32];
+    char gd[PW], lane[PW], buf[1 << 13], tail[700];
+    sy_stat_t lane_stat;
+    int nr = mg_lane_plan(rd, old, tree, rows, names, sizeof names);
+    if (nr < 0) { printf("MERGE_HINT\tlane-derive-plan-failed\n"); return 1; }
+    if (!nr) return 0;
+    if (cx_fmt(lane, sizeof lane, "%s/.claude/worktrees/w-%s", main_root, lane_br + 2) ||
+        sy_lstat(lane, &lane_stat) || lane_stat.kind != 'd') {
+        printf("MERGE_HINT\tlane-worktree-unavailable\tbranch=%s\n", lane_br); return 1;
+    }
+    char expected_ref[240], ref[240];
+    char *branch[] = {"git", "-C", lane, "symbolic-ref", "-q", "HEAD", 0};
+    if (cx_fmt(expected_ref, sizeof expected_ref, "refs/heads/%s\n", lane_br) ||
+        runcap(branch, ref, sizeof ref) || strcmp(ref, expected_ref)) {
+        printf("MERGE_HINT\tlane-worktree-ref-mismatch\tbranch=%s\n", lane_br); return 1;
+    }
+    if (cx_fmt(wt, sizeof wt, "%s/derived", mg_tmp) || cx_fmt(prefix, sizeof prefix, "--prefix=%s/", wt) ||
+        cx_fmt(product_link, sizeof product_link, "%s/%s", wt, cfg.product) ||
+        cx_fmt(product_path, sizeof product_path, "%s/%s", root, cfg.product) || sy_mkdir_all(wt, 0700)) return 1;
+    char *g[] = {"git", "-C", (char *)rd, "rev-parse", "--absolute-git-dir", 0};
+    char *read[] = {"read-tree", tree, 0};
+    char *extract[] = {"checkout-index", "--force", "--all", prefix, 0};
+    if (runcap(g, gd, sizeof gd) || mg_git(rd, read, buf, sizeof buf) || mg_git(rd, extract, buf, sizeof buf) ||
+        sy_symlink(product_path, product_link)) return 1;
+    chomp(gd);
+    if (names[0] && mg_derive_at(root, wt, "--write", names, gd, mg_idx, tail, sizeof tail)) {
+        printf("MERGE_HINT\tlane-derive-write-failed\tonly=%s\t%s\n", names, tail); return 1;
+    }
+    char workopt[PW + 32];
+    if (cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt)) return 1;
+    for (int i = 0; i < nr; i++) if (rows[i].selected) {
+        char *p = rows[i].outputs;
+        while (*p) {
+            char *end = strchr(p, ' ');
+            if (end) *end = 0;
+            char *add[] = {workopt, "add", "-A", "--", p, 0};
+            if (mg_git(rd, add, buf, sizeof buf)) return 1;
+            if (!end) break;
+            p = end + 1;
+        }
+    }
+    char *write[] = {"write-tree", 0};
+    if (mg_git(rd, write, tree, tcap)) return 1;
+    chomp(tree);
+    if (names[0] && mg_derive_at(root, wt, "--check", names, gd, mg_idx, tail, sizeof tail)) {
+        printf("MERGE_HINT\tlane-derive-check-failed\tonly=%s\t%s\n", names, tail); return 1;
+    }
+    if (mg_lane_verify(root, wt, gd, lane, old, theirs, "genall") ||
+        mg_lane_verify(root, wt, gd, lane, old, theirs, "derive")) return 1;
+    printf("MERGE_DERIVED\tonly=%s\tstatus=checked\ttree=%s\n", names, tree);
+    return sy_remove_all(wt) != 0;
+}
 /* 落地窗口锁 git-land:只覆盖 update-ref 加 gs_sync,合并计算不持锁。租期 60 秒,等待至多 MG_LOCK_WAIT_MS(3 秒),
    他人持有则按名拒绝(MERGE_LOCK_HELD 行加重试提示),rc 1;无实例时照跑不取锁(同 f/x/flow)。 */
 #define MG_LOCK "git-land"
@@ -4739,12 +4899,19 @@ static int git_merge(const char *root, int argc, char **argv) {
     }
     {   char spec[300]; F(spec, sizeof spec, "%s^{commit}", br);
         if (ovf || mg_rev(rd, spec, theirs, sizeof theirs)) { fprintf(stderr, "devsvc: REFUSE git merge: %s is not a commit\n", br); return 2; } }
+    unsigned major, minor, patch; char suffix;
+    const char *lane_br = br;
+    if (!strncmp(lane_br, "refs/heads/", 11)) lane_br += 11;
+    else if (!strncmp(lane_br, "refs/remotes/origin/", 20)) lane_br += 20;
+    else if (!strncmp(lane_br, "origin/", 7)) lane_br += 7;
+    int lane_merge = !strncmp(lane_br, "w/", 2) &&
+                     (!strcmp(cur, "main") || sscanf(cur, "v%u.%u.%u%c", &major, &minor, &patch, &suffix) == 3);
     F(dm, sizeof dm, "Merge branch '%s'", br); if (!msg) msg = dm;
     if (ovf || mg_setup()) { fprintf(stderr, "devsvc: git merge: temp setup failed\n"); return 1; }
     for (att = 0; att < 4; att++) {
         if (mg_rev(rd, "HEAD", old, sizeof old)) { mg_teardown(); fprintf(stderr, "devsvc: git merge: no HEAD\n"); return 1; }
         if (mg_anc(rd, theirs, old)) { mg_teardown(); printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tup_to_date=1\n", old, cur, rd); return 0; }
-        if (!no_ff && mg_anc(rd, old, theirs)) { ff = 1; F(nw, sizeof nw, "%s", theirs); }
+        if (!no_ff && !lane_merge && mg_anc(rd, old, theirs)) { ff = 1; F(nw, sizeof nw, "%s", theirs); }
         else {
             ff = 0; why[0] = 0;
             rc = mg_try(rd, old, theirs, tree, sizeof tree, &nu, why, sizeof why);
@@ -4764,6 +4931,11 @@ static int git_merge(const char *root, int argc, char **argv) {
                     printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\n", nw, cur, rd); return 0;
                 }
                 mg_report(rd, cur, nu, "conflict-with-local-changes-present");
+                return 1;
+            }
+            if (lane_merge && mg_lane_derive(root, rd, lane_br, old, theirs, tree, sizeof tree)) {
+                mg_teardown();
+                printf("GIT_MERGE\trc=1\treason=lane-derive\tbranch=%s\tcwd=%s\n", cur, rd);
                 return 1;
             }
             {   char *v[] = {"git", "-C", rd, "commit-tree", tree, "-p", old, "-p", theirs, "-m", (char *)msg, 0};
