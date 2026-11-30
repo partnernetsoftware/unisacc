@@ -1,0 +1,54 @@
+/* Release tooling contract: the pre-freeze notes command respects build/freeze.tsv. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.netpack
+
+#define ROW "0.1.16-FREEZE\t0123456789abcdef0123456789abcdef01234567\tcc2\t"
+#define ACTIVE ROW "9999999999\tsrc cx tests release\n"
+
+static int put(const char *path, const char *text) {
+    return sy_write_file(path, text, strlen(text), 0600);
+}
+
+static void probe(char *tool, char *root, int prefreeze, int rc,
+                  const char *expected, const char *label) {
+    char *args[] = {tool, "--version", "0.1.16", "--root", root,
+                    prefreeze ? "--pre-freeze" : 0, 0};
+    np_result result = {0};
+    char why[256];
+    int ok = !np_run(args, ".", 0, 8, &result, why, sizeof why) && result.rc == rc &&
+        result.out && strstr(result.out, expected) && !result.errn;
+    if (!ok && result.out) fputs(result.out, stderr);
+    if (!ok && result.err) fputs(result.err, stderr);
+    ck(ok, label);
+    np_free(&result);
+}
+
+int main(int argc, char **argv) {
+    if (ck_receipt_begin(&argc, argv) < 0 || argc != 3 || strcmp(argv[1], "--tool")) return 2;
+    char root[4096], release[4400], build[4400], freeze[4400], notes[4400];
+    if (sy_mkdtemp(sy_tmpdir(), "check-preflight-freeze-", root, sizeof root) ||
+        cx_fmt(release, sizeof release, "%s/release", root) || mkdir(release, 0700) ||
+        cx_fmt(build, sizeof build, "%s/build", root) || mkdir(build, 0700) ||
+        cx_fmt(freeze, sizeof freeze, "%s/build/freeze.tsv", root) ||
+        cx_fmt(notes, sizeof notes, "%s/release/notes-0.1.16.md", root) ||
+        put(notes, "# unisacc 0.1.16 release notes\n"
+                   "| CI run ID and checkout | TBD |\n"
+                   "| Candidate APE SHA256 (unisacc.com) | TBD |\n")) return 2;
+    if (put(freeze, "# " ACTIVE "\n \t\n")) return 2;
+    probe(argv[2], root, 1, 0, "PASS\tprefreeze-structure\tok\n", "retired-freeze-allows-prefreeze");
+    if (put(freeze, ACTIVE)) return 2;
+    probe(argv[2], root, 1, 1, "REFUSE\tfreeze-state\tactive-freeze\n", "armed-freeze-refuses-prefreeze");
+    probe(argv[2], root, 0, 1, "REFUSE\tnotes-tbd\tunresolved-placeholder\n",
+          "armed-freeze-keeps-publication-placeholder-check");
+    if (put(freeze, ROW "1\tsrc cx tests release\n")) return 2;
+    probe(argv[2], root, 1, 1, "REFUSE\tfreeze-state\texpired-freeze\n", "expired-freeze-refuses-prefreeze");
+    if (put(freeze, ROW "9999999999\t\n")) return 2;
+    probe(argv[2], root, 1, 1, "REFUSE\tfreeze-state\tmalformed-freeze\n", "malformed-freeze-refuses-prefreeze");
+    if (sy_remove_all(root)) return 2;
+    ck_receipt_finish();
+    printf("CHECK_PREFLIGHT_FREEZE\tassertions=%d\tfailed=%d\n", ck_assertions(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
