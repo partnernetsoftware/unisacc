@@ -4519,6 +4519,8 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
     np_result r = {0};
     char why[160], ids[64][128], summary[160];
     int nr = 0, good = 0;
+    printf("MERGE_QUALIFY_BEGIN\tphase=query\tbound_s=55\n");
+    fflush(stdout);
     int launch = np_run(query, wt, 0, 55, &r, why, sizeof why);
     if (r.errn) fwrite(r.err, 1, r.errn, stderr);
     if (!launch && !r.rc && !r.timed_out && !r.residue) {
@@ -4540,8 +4542,42 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
             }
         }
     }
+    if (!good) {
+        char *raw = r.errn ? r.err : r.outn ? r.out : launch ? why : 0;
+        long n = r.errn ? r.errn : r.outn ? r.outn : launch ? strlen(why) : 0;
+        char *tail = raw ? raw + (n > 600 ? n - 600 : 0) : 0;
+        if (tail) clean(tail);
+        printf("MERGE_HINT\tlane-batch-qualification-step-failed\tphase=query\tbound_s=55\trc=%d"
+               "\tenv=inherited\tcmd=sh %s tools/precommit.cx -- --new-tool-batches\ttail=%s\n",
+               r.timed_out ? 124 : r.residue ? 125 : launch || !r.rc ? 2 : r.rc, prod, tail && tail[0] ? tail : "-");
+        np_free(&r);
+        return 1;
+    }
     np_free(&r);
-    if (!good) return mg_lane_step_failed("qualify-batch-query", 2);
+    if (nr) {
+        char log[PW + 64], output[8192] = "";
+        if (cx_fmt(log, sizeof log, "%s/qualify-prepare.log", mg_tmp))
+            return mg_lane_step_failed("qualify-prepare-path", 2);
+        char *v[] = {"env", genv, wenv, ienv, "sh", "-c", (char *)mg_capture, "devsvc-qualify", log,
+                     "sh", prod, "tools/register.cx", "--", "--qualify-tree", "--prepare", 0};
+        printf("MERGE_QUALIFY_BEGIN\tphase=prepare-runner\tbound_s=55\n");
+        fflush(stdout);
+        launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+        int rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
+        long n = mg_output_tail(log, output, sizeof output);
+        if (n) fwrite(output, 1, (size_t)n, stdout);
+        if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+        np_free(&r);
+        static const char mark[] = "REGISTER_QUALIFY_PREPARE\t";
+        if (rc || tx_find(output, n, mark, sizeof mark - 1) < 0) {
+            char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
+            clean(tail);
+            printf("MERGE_HINT\tlane-batch-qualification-step-failed\tphase=prepare-runner\tbound_s=55\trc=%d"
+                   "\tenv=inherited\tcmd=sh %s tools/register.cx -- --qualify-tree --prepare\ttail=%s\n",
+                   rc ? rc : 2, prod, tail[0] ? tail : "-");
+            return 1;
+        }
+    }
     for (int i = 0; i < nr; i++) {
         char log[PW + 64], output[8192] = "", pass[240];
         if (cx_fmt(log, sizeof log, "%s/qualify-%d.log", mg_tmp, i) ||
@@ -4550,6 +4586,8 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
             return mg_lane_step_failed("qualify-verdict", 2);
         char *v[] = {"env", genv, wenv, ienv, "sh", "-c", (char *)mg_capture, "devsvc-qualify", log,
                      "sh", prod, "tools/register.cx", "--", "--qualify-tree", (char *)tree, ids[i], 0};
+        printf("MERGE_QUALIFY_BEGIN\tphase=batch\tid=%s\tbound_s=55\n", ids[i]);
+        fflush(stdout);
         launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
         int rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
         long n = mg_output_tail(log, output, sizeof output);
@@ -4561,7 +4599,7 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
             char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
             clean(tail);
             printf("MERGE_HINT\tlane-batch-qualification-failed\tid=%s\trc=%d\tbound_s=55\tenv=inherited"
-                   "\tcmd=sh %s tools/register.cx -- --qualify-tree %s %s\ttail=%s\n",
+                   "\tphase=batch\tcmd=sh %s tools/register.cx -- --qualify-tree %s %s\ttail=%s\n",
                    ids[i], rc ? rc : 2, prod, tree, ids[i], tail[0] ? tail : "-");
             return 1;
         }
