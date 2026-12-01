@@ -604,7 +604,12 @@ static int fixture_put(const char *leaf, const char *text) {
     return !cx_fmt(path, sizeof path, "%s/%s", out, leaf) &&
            !sy_write_atomic(path, text, strlen(text), 0600);
 }
+/* Self-test parts: 0 all fixtures, 1 core (no fixture that runs prerun-drive), 2 only the prerun-drive fixtures.
+ * Fixtures outside the selected part still run where later fixtures need their state, but print and count nothing. */
+static int self_part;
+static int self_drive_now;
 static void fixture_result(const char *name, int ok, int *failed) {
+    if ((self_part == 1 && self_drive_now) || (self_part == 2 && !self_drive_now)) return;
     printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
     if (!ok) (*failed)++;
 }
@@ -775,7 +780,8 @@ static int self_test(void) {
     int folded = !cx_fmt(fold, sizeof fold, "%s/fold", out) &&
         !cx_fmt(final, sizeof final, "%s/strict-final.tsv", fold) &&
         !pm_sha(receipt, 4L << 20, original_sha);
-    if (folded) {
+    self_drive_now = 1;
+    if (folded && self_part != 1) {
         char *merge[] = {"sh", "./unisacc.com", "tools/prerun-drive.cx", "--", "merge",
                          "--in-dir", out, "--out", fold, "--version", "0.1.12", 0};
         np_result result = {0};
@@ -788,6 +794,7 @@ static int self_test(void) {
             !pm_sha(receipt, 4L << 20, actual_sha) && !strcmp(original_sha, actual_sha);
     }
     fixture_result("stop-marker-resume-fold-keeps-fail", folded, &failed);
+    self_drive_now = 0;
     if (cx_fmt(lease, sizeof lease, "ACCEPT_TREE\tstate=active\tworktree=%s\tcommit=%s\texpires_ts=%ld\n",
                root, rev, sy_wall_s() - 1)) { sy_remove_all(out); return 2; }
     fixture_result("expired-tree-refused", !accept_lease(lease, sy_wall_s() + 60), &failed);
@@ -802,7 +809,9 @@ static int self_test(void) {
     fixture_result("authorized-launcher-repair-restores-link", launcher(1) && launcher(0), &failed);
     fixture_result("launcher-changed-bytes-refused", fixture_put("unisacc.com", "different fixture\n") &&
         !launcher(1) && fixture_put("unisacc.com", "fixture\n") && launcher(0), &failed);
-    fixture_result("ape-launcher-stop-mark-resume", launcher_resume_fixture(), &failed);
+    self_drive_now = 1;
+    fixture_result("ape-launcher-stop-mark-resume", self_part == 1 ? 0 : launcher_resume_fixture(), &failed);
+    self_drive_now = 0;
     fixture_result("quiet-list-omits-superseded-incomplete", quiet_fixture(), &failed);
     fixture_result("policy-expiry-three-hour-floor", policy_expiry(10001, 10000) == 20800, &failed);
     fixture_result("policy-expiry-later-freeze-deadline", policy_expiry(25000, 10000) == 25000, &failed);
@@ -814,6 +823,8 @@ int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--stamp-policy-row")) return stamp_policy_row(argv[2], argv[3]);
     if (argc >= 2 && !strcmp(argv[1], "--alert-self-test")) { self_noalert = argc == 3 && !strcmp(argv[2], "--noalert"); return alert_self_test(); }
     if (argc == 3 && !strcmp(argv[1], "--self-test") && !strcmp(argv[2], "--noalert")) { self_noalert = 1; return self_test(); }
+    if (argc == 2 && !strcmp(argv[1], "--self-test-core")) { self_part = 1; return self_test(); }
+    if (argc == 2 && !strcmp(argv[1], "--self-test-drive")) { self_part = 2; return self_test(); }
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     const char *root_arg = 0, *out_arg = 0, *candidate = 0, *ver = 0;
     const char *old = 0, *tmp = 0, *rev = 0;

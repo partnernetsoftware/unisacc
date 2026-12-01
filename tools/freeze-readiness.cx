@@ -13,11 +13,14 @@
  * (with ms=). Final FREEZE_READINESS ready=yes|no blockers=N elapsed_ms=M.
  * Manual table: tests/freeze-readiness-items.tsv. CONFLICT = manual done + computed fail.
  * Read-only report: --report --version V [--repo DIR] [--chain-results FILE] [--merge-log FILE]
- *                   [--now-epoch SEC]
+ *                   [--now-epoch SEC] [--cache-root DIR] [--work-root DIR] [--tmp-root DIR]
  * FILE is captured chain-ready stdout for this tree, read as historical results.
  * --now-epoch supplies a fixed clock for comparisons. READY covers open or
- * landed-unverified deferrals and DOING/QUEUED units. Deferrals are reconciled
+ * landed-unverified deferrals and units lacking DONE or WAIVED with a reason.
+ * The optional ninth roster column is waiver_reason. Deferrals are reconciled
  * against refs/remotes/origin/vVERSION. Invalid required data exits 2.
+ * The disk gate uses ~/.cache/unisacc and the version worktree by default.
+ * The helper's planned reclaim is advisory.
  * Check: tools/check-freeze-readiness.cx.
  */
 #pragma unisa use cxlib.ckrun
@@ -618,6 +621,9 @@ typedef struct { char name[64], result[16]; } FrReportGate;
 static FrScope fr_scopes[FR_REPORT_SCOPES];
 static FrDeferred fr_rows[FR_REPORT_ROWS], fr_deferred[FR_REPORT_ROWS];
 static FrReportGate fr_gates[FR_REPORT_GATES];
+typedef struct { char tree[41], parent[41]; } FrLedgerProof;
+static FrLedgerProof fr_ledger_proofs[FR_REPORT_ROWS];
+static int fr_ledger_proof_count;
 static int fr_scope_count, fr_deferred_count, fr_gate_count;
 
 static FrSpan fr_field(FrSpan s, int index) {
@@ -733,32 +739,59 @@ static int fr_version_match(FrSpan s, const char *version, int historical) {
     return historical && tx_prefix(version, (long)strlen(version), "0.1.", 4) && fr_eq(s, version + 4);
 }
 
+static FrSpan fr_waiver_reason(FrSpan reason) {
+    while (reason.n && reason.p[0] == ' ') { reason.p++; reason.n--; }
+    while (reason.n && reason.p[reason.n - 1] == ' ') reason.n--;
+    if (fr_eq(reason, "-")) reason.n = 0;
+    return reason;
+}
+
 static int fr_roster(const char *path, const char *version, const char *common, int *work) {
     FrSpan all, line;
-    int count[3] = {0}, other = 0, header = 0;
+    int count[3] = {0}, other = 0, waived_count = 0, blocked = 0, columns = 0;
     if (fr_read(path, 0, &all)) return 2;
     FrSpan rows = all;
     while (fr_line(&rows, &line)) {
         if (line.n == 0 || line.p[0] == '#') continue;
         FrSpan id = fr_field(line, 0), ver = fr_field(line, 1);
-        if (fr_eq(id, "id") && fr_eq(ver, "ver")) { header = 1; continue; }
-        if (!header || tx_fields(line.p, line.n, '\t') != 8 || !id.n || !ver.n) goto bad;
+        int fields = (int)tx_fields(line.p, line.n, '\t');
+        if (fr_eq(id, "id") && fr_eq(ver, "ver")) {
+            if (columns || (fields != 8 &&
+                            (fields != 9 || !fr_eq(fr_field(line, 8), "waiver_reason")))) goto bad;
+            columns = fields;
+            continue;
+        }
+        if (!columns || (fields != 8 && fields != columns) || !id.n || !ver.n) goto bad;
         if (!fr_version_match(ver, version, 1)) continue;
         FrSpan status = fr_field(line, 5), waits = fr_field(line, 6);
         if (!status.n || !waits.n || fr_roster_scopes(fr_field(line, 4), fr_field(line, 3), common)) goto bad;
-        if (fr_eq(status, "DONE")) count[0]++;
-        else if (fr_eq(status, "DOING")) count[1]++;
-        else if (fr_eq(status, "QUEUED")) count[2]++;
+        FrSpan reason = fr_waiver_reason(fr_field(line, 8));
+        int done = fr_eq(status, "DONE");
+        int waived = fr_eq(status, "WAIVED") && reason.n > 0;
+        int doing = fr_eq(status, "DOING"), queued = fr_eq(status, "QUEUED");
+        if (done) count[0]++;
+        else if (doing) count[1]++;
+        else if (queued) count[2]++;
+        else if (waived) waived_count++;
         else other++;
-        if (fr_eq(status, "WAIT") || fr_eq(status, "DOING") || fr_eq(status, "QUEUED") ||
-            (!fr_eq(status, "DONE") && !fr_eq(waits, "-")))
-            printf("UNIT_WAIT\t%.*s\t%.*s\t%.*s\n", (int)id.n, id.p,
-                   (int)status.n, status.p, (int)waits.n, waits.p);
+
+        if (waived) {
+            printf("UNIT_WAIVED\t%.*s\t%.*s\n", (int)id.n, id.p, (int)reason.n, reason.p);
+        } else if (!done) {
+            blocked++;
+            if (doing || queued || fr_eq(status, "WAIT") || !fr_eq(waits, "-"))
+                printf("UNIT_WAIT\t%.*s\t%.*s\t%.*s\n", (int)id.n, id.p,
+                       (int)status.n, status.p, (int)waits.n, waits.p);
+            else
+                printf("UNIT_BLOCKER\t%.*s\t%.*s\twaiver-reason-required\n", (int)id.n, id.p,
+                       (int)status.n, status.p);
+        }
     }
-    if (!header) goto bad;
+    if (!columns) goto bad;
     mm_free((void *)all.p);
-    printf("UNITS\tDONE=%d\tDOING=%d\tQUEUED=%d\tOTHER=%d\n", count[0], count[1], count[2], other);
-    *work = count[1] + count[2];
+    printf("UNITS\tDONE=%d\tDOING=%d\tQUEUED=%d\tOTHER=%d\tWAIVED=%d\tBLOCKED=%d\n",
+           count[0], count[1], count[2], other, waived_count, blocked);
+    *work = blocked;
     return 0;
 bad:
     mm_free((void *)all.p);
@@ -771,7 +804,16 @@ static int fr_find_scope(FrSpan path) {
     return -1;
 }
 
-static int fr_ledger_row(FrSpan row, int scope, int *count) {
+static int fr_remember_merge(FrSpan tree, FrSpan parent) {
+    for (int i = 0; i < fr_ledger_proof_count; i++)
+        if (fr_eq(tree, fr_ledger_proofs[i].tree) && fr_eq(parent, fr_ledger_proofs[i].parent)) return 0;
+    if (fr_ledger_proof_count >= FR_REPORT_ROWS) return 1;
+    FrLedgerProof *proof = &fr_ledger_proofs[fr_ledger_proof_count++];
+    return tx_copy(proof->tree, sizeof proof->tree, tree.p, tree.n) ||
+           tx_copy(proof->parent, sizeof proof->parent, parent.p, parent.n);
+}
+
+static int fr_ledger_row(FrSpan row, int scope, int *count, int common) {
     FrSpan kind = fr_field(row, 0), epoch = fr_field(row, 1), gate = fr_field(row, 3);
     FrSpan tree = fr_field(row, 5), head = fr_field(row, 6), digest = fr_field(row, 8);
     int64_t ts = 0;
@@ -809,6 +851,9 @@ static int fr_ledger_row(FrSpan row, int scope, int *count) {
         FrDeferred *d = &fr_rows[i];
         if (!d->cleared && d->scope == scope && fr_eq(gate, d->gate) && fr_eq(original, d->tree)) {
             d->cleared = 1;
+            /* Field five is the integrated tree. The detail key names the original debt. */
+            if (common && fr_eq(gate, "derive") && fr_eq(fr_field(row, 4), "VERIFY_DEFERRED_PASS"))
+                return fr_remember_merge(tree, head);
             return 0;
         }
     }
@@ -828,7 +873,7 @@ static int fr_ledger(const char *path, int local_scope) {
     while (!bad && fr_line(&lines, &line)) {
         int scope = fr_find_scope(fr_field(line, 2));
         if (local_scope >= 0 && scope != local_scope) bad = 1;
-        else if (scope >= 0) bad = fr_ledger_row(line, scope, &count);
+        else if (scope >= 0) bad = fr_ledger_row(line, scope, &count, local_scope < 0);
         else if (tx_fields(line.p, line.n, '\t') != 9) bad = 1;
     }
     mm_free((void *)all.p);
@@ -926,10 +971,21 @@ static int fr_merge_covers(const char *top, FrSpan line, const char *merge, cons
                            long deadline) {
     FrSpan tree = fr_field(line, 1), epoch = fr_field(line, 3), subject = fr_field(line, 4);
     int proof = 0;
+    if (source) {
+        /* This scan visits only first-parent merges of the pinned version. */
+        FrSpan parents = fr_field(line, 2);
+        FrSpan first = {parents.p, 40};
+        for (int i = 0; i < fr_ledger_proof_count; i++) {
+            if (fr_eq(tree, fr_ledger_proofs[i].tree) && fr_eq(first, fr_ledger_proofs[i].parent)) {
+                proof = 1;
+                break;
+            }
+        }
+    }
     int64_t timestamp = 0;
     if (tx_to_i64(epoch.p, epoch.n, 10, &timestamp)) return 1;
-    for (int i = 0; i < fr_proof_count; i++) {
-        if (!source && tx_eqz(merge, fr_proofs[i].commit) && fr_eq(tree, fr_proofs[i].tree)) {
+    for (int i = 0; !source && i < fr_proof_count; i++) {
+        if (tx_eqz(merge, fr_proofs[i].commit) && fr_eq(tree, fr_proofs[i].tree)) {
             proof = 1;
             break;
         }
@@ -999,22 +1055,87 @@ static int fr_history(const char *top, const char *ref, enum FrHistory mode, lon
     return bad ? fr_error(ref) : 0;
 }
 
+/* Return 1 for an object, 0 for a missing ref, and -1 for an error. */
+static int fr_git_oid(const char *top, const char *ref, char oid[41], long deadline) {
+    long left = (deadline - sy_now_ms()) / 1000;
+    if (left < 1) return -1;
+    char *out = 0;
+    size_t n = 0;
+    char *cmd[] = {"git", "-C", (char *)top, "rev-parse", "--verify", "--quiet", (char *)ref, 0};
+    int rc = cx_runv_timeout(cmd, left < 4 ? (int)left : 4, &out, &n);
+    int good = !rc && out && n == 41 && out[40] == '\n' &&
+               fr_hex((FrSpan){out, 40}, 40) && !tx_copy(oid, 41, out, 40);
+    mm_free(out);
+    return good ? 1 : rc == 1 ? 0 : -1;
+}
+
+/* A lane can be ahead by merge IDs that merely copied a version parent.
+ * Any other outside commit leaves work on the lane. */
+static int fr_lane_exhausted(const char *top, const char *tip, const char *lane, long deadline) {
+    if (!lane[0]) return 0;
+    char local[180], remote[180], a[41], b[41];
+    if (cx_fmt(local, sizeof local, "refs/heads/%s", lane) ||
+        cx_fmt(remote, sizeof remote, "refs/remotes/origin/%s", lane)) return -1;
+    int have_a = fr_git_oid(top, local, a, deadline), have_b = fr_git_oid(top, remote, b, deadline);
+    if (have_a < 0 || have_b < 0) return -1;
+    if (!have_a && !have_b) return 0;
+    char *cmd[] = {"git", "-C", (char *)top, "log", "--no-notes", "--no-show-signature",
+                   "--format=%T%x09%P", have_a ? a : b, "--not", (char *)tip, "--", 0, 0};
+    if (have_a && have_b) {
+        cmd[8] = b; cmd[9] = "--not"; cmd[10] = (char *)tip; cmd[11] = "--";
+    }
+    long left = (deadline - sy_now_ms()) / 1000;
+    if (left < 1) return -1;
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(cmd, left < 4 ? (int)left : 4, &out, &n);
+    int exhausted = rc ? -1 : 1;
+    FrSpan rows = {out, (long)n}, line;
+    while (exhausted == 1 && fr_line(&rows, &line)) {
+        FrSpan tree = fr_field(line, 0), parents = fr_field(line, 1);
+        if (parents.n != 81 || parents.p[40] != ' ') { exhausted = 0; break; }
+        FrSpan second = {parents.p + 41, 40};
+        char parent[41], tree_ref[50], parent_tree[41];
+        if (!fr_hex(tree, 40) || !fr_hex(second, 40) ||
+            tx_copy(parent, sizeof parent, second.p, second.n) ||
+            cx_fmt(tree_ref, sizeof tree_ref, "%s^{tree}", parent)) { exhausted = -1; break; }
+        exhausted = fr_ancestor(top, parent, tip, deadline);
+        if (exhausted == 1) {
+            int found = fr_git_oid(top, tree_ref, parent_tree, deadline);
+            exhausted = found == 1 ? fr_eq(tree, parent_tree) : -1;
+        }
+    }
+    mm_free(out);
+    return exhausted;
+}
+
+static int fr_retire_exhausted(const char *top, const char *tip, long deadline) {
+    int states[FR_REPORT_SCOPES] = {0};
+    for (int i = 0; i < fr_deferred_count; i++) {
+        FrDeferred *d = &fr_deferred[i];
+        if (d->commit[0] || d->retired) continue;
+        if (!states[d->scope]) {
+            int exhausted = fr_lane_exhausted(top, tip, fr_scopes[d->scope].lane, deadline);
+            if (exhausted < 0) return fr_error(fr_scopes[d->scope].path);
+            states[d->scope] = exhausted ? 1 : 2;
+        }
+        d->retired = states[d->scope] == 1;
+    }
+    return 0;
+}
+
 static int fr_reconcile(const char *top, const char *version, const char *merge_log) {
     char ref[80];
     if (fr_merge_log(merge_log, version)) return 2;
     if (!fr_deferred_count) return 0;
     if (cx_fmt(ref, sizeof ref, "refs/remotes/origin/v%s", version)) return fr_error("version-ref");
     long deadline = sy_now_ms() + 20000;
-    char *oid = 0, tip[41];
-    size_t n = 0;
-    char *cmd[] = {"git", "-C", (char *)top, "rev-parse", "--verify", ref, 0};
-    int bad = cx_runv_timeout(cmd, 4, &oid, &n) || !oid || n != 41 || oid[40] != '\n' ||
-              !fr_hex((FrSpan){oid, 40}, 40) || tx_copy(tip, sizeof tip, oid, 40);
-    mm_free(oid);
-    if (bad) return fr_error(ref);
+    char tip[41];
+    if (fr_git_oid(top, ref, tip, deadline) != 1) return fr_error(ref);
     return fr_history(top, tip, FR_LANDED, deadline) ||
            fr_history(top, tip, FR_UNLANDED, deadline) ||
            fr_history(top, tip, FR_RETIRE, deadline) ||
+           fr_retire_exhausted(top, tip, deadline) ||
            (fr_proof_count && fr_history(top, tip, FR_COVER, deadline));
 }
 
@@ -1162,8 +1283,69 @@ static int fr_gate_list(const char *top, const char *results) {
     return 0;
 }
 
+static int fr_disk_unavailable(const char *reason) {
+    printf("FREEZE_DISK\tready=no\treason=%s\n", reason);
+    return 1;
+}
+
+static int fr_disk_gate(const char *top, const char *cache, const char *work,
+                        const char *tmp, long deadline) {
+    char launcher[1400], helper[1400], cache_default[1400];
+    if (!cache) {
+        const char *home = sy_env_or("HOME", "");
+        if (home[0] != '/' ||
+            cx_fmt(cache_default, sizeof cache_default, "%s/.cache/unisacc", home))
+            return fr_disk_unavailable("DISK_UNMEASURED");
+        cache = cache_default;
+    }
+    sy_stat_t st;
+    if (cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", top) ||
+        cx_fmt(helper, sizeof helper, "%s/tools/freeze-disk-column.cx", top) ||
+        sy_lstat(helper, &st) || st.kind != 'f' || sy_chdir(top))
+        return fr_disk_unavailable("DISK_UNMEASURED");
+    char *cmd[] = {"sh", launcher, helper, "--", "--repo", (char *)top,
+                   "--cache-root", (char *)cache, "--work-root", (char *)(work ? work : top),
+                   0, 0, 0};
+    if (tmp) { cmd[10] = "--tmp-root"; cmd[11] = (char *)tmp; }
+    long left = (deadline - sy_now_ms()) / 1000;
+    if (left < 1) return fr_disk_unavailable("DISK_TIMEOUT");
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(cmd, left < 38 ? (int)left : 38, &out, &n);
+    if ((rc != 0 && rc != 1) || !out || n > FR_REPORT_BYTES) {
+        mm_free(out);
+        return fr_disk_unavailable(rc == 124 ? "DISK_TIMEOUT" : "DISK_UNMEASURED");
+    }
+    FrSpan rows = {out, (long)n}, line;
+    int final = 0, valid = 1;
+    while (fr_line(&rows, &line)) {
+        FrSpan kind = fr_field(line, 0);
+        if (fr_eq(kind, "FREEZE_DISK")) {
+            final++;
+            valid &= fr_eq(fr_key(line, "ready="), rc ? "no" : "yes") && fr_key(line, "reason=").n > 0;
+        } else if (final && (fr_eq(kind, "FREEZE_DISK_VOLUME") || fr_eq(kind, "FREEZE_DISK_RECLAIM"))) {
+            valid = 0;
+        }
+    }
+    if (final != 1 || !valid) {
+        mm_free(out);
+        return fr_disk_unavailable("DISK_UNMEASURED");
+    }
+    rows = (FrSpan){out, (long)n};
+    while (fr_line(&rows, &line)) {
+        FrSpan kind = fr_field(line, 0);
+        if (fr_eq(kind, "FREEZE_DISK") || fr_eq(kind, "FREEZE_DISK_VOLUME") ||
+            fr_eq(kind, "FREEZE_DISK_RECLAIM"))
+            printf("%.*s\n", (int)line.n, line.p);
+    }
+    mm_free(out);
+    return rc;
+}
+
 static int fr_report_main(int argc, char **argv) {
     const char *repo = ".", *version = 0, *results = 0, *merge_log = 0;
+    const char *disk_cache = 0, *disk_work = 0, *disk_tmp = 0;
+    long deadline = sy_now_ms() + 57000;
     char top[1100], common[1200] = "", path[1400];
     int64_t now = sy_wall_s();
     int work = 0;
@@ -1173,6 +1355,9 @@ static int fr_report_main(int argc, char **argv) {
         else if (tx_eqz(argv[a], "--version")) version = argv[++a];
         else if (tx_eqz(argv[a], "--chain-results")) results = argv[++a];
         else if (tx_eqz(argv[a], "--merge-log")) merge_log = argv[++a];
+        else if (tx_eqz(argv[a], "--cache-root")) disk_cache = argv[++a];
+        else if (tx_eqz(argv[a], "--work-root")) disk_work = argv[++a];
+        else if (tx_eqz(argv[a], "--tmp-root")) disk_tmp = argv[++a];
         else if (tx_eqz(argv[a], "--now-epoch")) {
             const char *value = argv[++a];
             if (tx_to_i64(value, (long)strlen(value), 10, &now) || now <= 0) return fr_error("now-epoch");
@@ -1180,6 +1365,8 @@ static int fr_report_main(int argc, char **argv) {
     }
     if (version && version[0] == 'v') version++;
     if (!version || !rs_version(version)) return fr_error("report-version-required");
+    if ((disk_cache && disk_cache[0] != '/') || (disk_work && disk_work[0] != '/') ||
+        (disk_tmp && disk_tmp[0] != '/')) return fr_error("disk-root-absolute-required");
     if (results && (strchr(results, '\t') || strchr(results, '\n') || strchr(results, '\r')))
         return fr_error("report-result-path");
     if (sy_realpath(repo, top, sizeof top) < 0 || fr_git_common(top, common, sizeof common) ||
@@ -1200,7 +1387,8 @@ static int fr_report_main(int argc, char **argv) {
         fr_counts(top, "plans/migration-admission-meta.tsv", -1, 0) ||
         fr_counts(top, "plans/migration-admission.tsv", 17, 0) ||
         fr_gate_list(top, results)) return 2;
-    int blocked = work || pending;
+    int disk_blocked = fr_disk_gate(top, disk_cache, disk_work, disk_tmp, deadline);
+    int blocked = work || pending || disk_blocked;
     printf("READY=%s\n", blocked ? "no" : "yes");
     return blocked;
 }

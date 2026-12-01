@@ -1,0 +1,85 @@
+/* tools/check-prerun-window-peak.cx -- product check (prerun-drive): a window records the PEAK host load, not only start/end.
+ *   sh ./unisacc.com tools/check-prerun-window-peak.cx [-- --mutate nopeak]
+ * A mock-runner window that takes about two seconds must print a PRERUN_WINDOW line with load_peak= (peak_load1_x100,
+ * peak_running, peak_batch_procs, samples) and at least two samples, i.e. periodic sampling during the child; no sampler
+ * process may survive the window. Mutant nopeak removes the peak key from the observed output.
+ * Ends: CHECK_PRERUN_WINDOW_PEAK<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.ckrun
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+#define PW 4400
+#define OUT 32768
+
+static int has(const char *s, const char *needle) {
+    if (!s) return 0;
+    size_t sl = strlen(s), nl = strlen(needle);
+    for (size_t i = 0; i + nl <= sl; i++) if (mm_same(s + i, needle, nl)) return 1;
+    return 0;
+}
+static int refuse(const char *why) {
+    printf("CHECK_PRERUN_WINDOW_PEAK\tREFUSE\treason=%s\n", why);
+    return 2;
+}
+/* samples=N of the load_peak key, -1 when absent */
+static long samples_of(const char *s) {
+    const char *k = "load_peak=";
+    size_t kl = strlen(k), sl = s ? strlen(s) : 0;
+    for (size_t i = 0; i + kl <= sl; i++) {
+        if (!mm_same(s + i, k, kl)) continue;
+        for (size_t j = i; j + 8 <= sl && s[j] != '\n'; j++)
+            if (mm_same(s + j, "samples=", 8)) { long v = 0; size_t q = j + 8; while (q < sl && s[q] >= '0' && s[q] <= '9') v = v * 10 + (s[q++] - '0'); return v; }
+        return -1;
+    }
+    return -1;
+}
+
+int main(int argc, char **argv) {
+    int mut = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc && !strcmp(argv[i + 1], "nopeak")) { mut = 1; i++; }
+        else printf("CHECK_PRERUN_WINDOW_PEAK\tNOTE\tignored-argument=%s\n", argv[i]);
+    }
+    char cwd[PW], base[PW], work[PW], ids[PW], mock[PW], plan[PW], cmd[8192], out[OUT];
+    if (!getcwd(cwd, sizeof cwd)) return refuse("getcwd");
+    if (sr_default("check-prerun-window-peak", base, sizeof base) || (mkdir(base, 0700) != 0 && errno != EEXIST)) return refuse("session-root");
+    if (cx_fmt(work, sizeof work, "%s/cwp-%d", base, (int)getpid()) || (mkdir(work, 0700) != 0 && errno != EEXIST)) return refuse("work");
+    cx_fmt(ids, sizeof ids, "%s/ids.txt", work); cx_fmt(mock, sizeof mock, "%s/mock.sh", work); cx_fmt(plan, sizeof plan, "%s/plan", work);
+    if (cx_write(ids, "p1\n", 3)) return refuse("fixture-write");
+    const char *ms =
+        "#!/bin/sh\nout=$5\nsleep 2\n"
+        "printf '# devsvc qualify\\n' > \"$out\"\n"
+        "printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' >> \"$out\"\n"
+        "printf 'p1\\tproduct-qualification\\tPASS\\t0\\taaa\\t50\\t1.0\\t0\\t-\\n' >> \"$out\"\n"
+        "printf 'RAW\\tBATCH_RUN\\tid=p1\\tstatus=PASS\\trc=0\\tcandidate=aaa\\n' >> \"$out\"\nexit 0\n";
+    if (cx_write(mock, ms, strlen(ms))) return refuse("fixture-write");
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0", cwd, cwd, ids, plan);
+    if (ckk_sh("check-prerun-window-peak", cmd, out, OUT) != 0) return refuse("plan");
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
+           cwd, cwd, work, plan, mock);
+    int rc = ckk_sh("check-prerun-window-peak", cmd, out, OUT);
+    if (mut) { for (char *q = out; *q; q++) if (mm_same(q, "load_peak=", 10)) q[0] = 'X'; }
+    ck(rc == 0 && has(out, "\tload_peak=peak_load1_x100=") && has(out, ";peak_running=") && has(out, ";peak_batch_procs="),
+       "window-records-peak: PRERUN_WINDOW carries load_peak with peak load, running tasks and batch process count");
+    ck(samples_of(out) >= 2, "peak-is-sampled-during-the-window: at least two samples in a two second window");
+    /* no sampler left behind: a forked sampler of this window would still hold the plan directory open */
+    usleep(1200000);
+    size_t pn = 0;
+    char pk[PW];
+    cx_fmt(pk, sizeof pk, "%s/strict-W0000.tsv.peak", plan);
+    char *b1 = (char *)cx_read(pk, &pn);
+    usleep(1300000);
+    size_t pn2 = 0;
+    char *b2 = (char *)cx_read(pk, &pn2);
+    ck(b1 && b2 && pn == pn2 && !memcmp(b1, b2, pn), "sampler-stopped: the peak file no longer changes after the window");
+    free(b1); free(b2);
+    sy_remove_all(work);
+    printf("CHECK_PRERUN_WINDOW_PEAK\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

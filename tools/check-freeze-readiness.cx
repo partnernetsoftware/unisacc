@@ -159,8 +159,9 @@ static int report_ledger_append(const char *root, const char *kind, const char *
     if (n >= cap || (n && n < 65)) return 1;
     const char *tail = n ? rows + n - 65 : zero;
     return tx_copy(previous, sizeof previous, tail, 64) ||
-           cx_fmt(body, sizeof body, "%s\t900\t%s\t%s\tfixture\t%s\t%s\t%s",
-                  kind, root, gate, tree, head, detail) ||
+           cx_fmt(body, sizeof body, "%s\t900\t%s\t%s\t%s\t%s\t%s\t%s",
+                  kind, root, gate, tx_eqz(kind, "VERIFIED") ? "VERIFY_DEFERRED_PASS" : "fixture",
+                  tree, head, detail) ||
            cx_fmt(input, sizeof input, "%s\t%s", previous, body) ||
            sy_sha256_hex(input, (long)strlen(input), sha) ||
            cx_fmt(rows + n, cap - n, "%s\t%s\n", body, sha);
@@ -168,16 +169,22 @@ static int report_ledger_append(const char *root, const char *kind, const char *
 
 static const char *report_merge_log;
 static const char *report_tool = "tools/freeze-readiness.cx";
+static const char *report_disk_cache;
+static int report_disk_custom_roots;
 
 static int report_check_run(const char *tree, const char *results, long deadline,
                             int expected_rc, const char *expected_ready, const char *line1,
                             const char *line2, const char *name) {
-    char *argv[] = {"sh", "./unisacc.com", (char *)report_tool, "--", "--report",
-                    "--repo", (char *)tree, "--version", "v0.1.16", "--now-epoch", "1000",
-                    0, 0, 0, 0, 0};
+    char *argv[22] = {"sh", "./unisacc.com", (char *)report_tool, "--", "--report",
+                      "--repo", (char *)tree, "--version", "v0.1.16", "--now-epoch", "1000"};
     int at = 11;
     if (results) { argv[at++] = "--chain-results"; argv[at++] = (char *)results; }
-    if (report_merge_log) { argv[at++] = "--merge-log"; argv[at] = (char *)report_merge_log; }
+    if (report_merge_log) { argv[at++] = "--merge-log"; argv[at++] = (char *)report_merge_log; }
+    if (report_disk_cache) { argv[at++] = "--cache-root"; argv[at++] = (char *)report_disk_cache; }
+    if (report_disk_custom_roots) {
+        argv[at++] = "--work-root"; argv[at++] = "/disk-fixture-work";
+        argv[at++] = "--tmp-root"; argv[at++] = "/disk-fixture-tmp";
+    }
     long left = (deadline - sy_now_ms()) / 1000;
     if (left < 1) { ck(0, name); return 0; }
     if (left > 12) left = 12;
@@ -198,10 +205,34 @@ static int report_check_run(const char *tree, const char *results, long deadline
     return 0;
 }
 
-#define REPORT_ROSTER_HEADER "id\tver\tgoal\towner\tbranch\tstate\twaits_on\tlast_sha\n"
+#define REPORT_ROSTER_COLUMNS "id\tver\tgoal\towner\tbranch\tstate\twaits_on\tlast_sha"
+#define REPORT_ROSTER_HEADER REPORT_ROSTER_COLUMNS "\n"
+#define REPORT_WAIVER_HEADER REPORT_ROSTER_COLUMNS "\twaiver_reason\n"
 #define REPORT_DONE "u1\tv0.1.16\tfixture\tcc\t-\tDONE\t-\t-\n"
 #define REPORT_FOREIGN "u2\tv0.1.15\tfixture\tcc\t-\tDOING\t-\t-\n"
 #define REPORT_WAIT "u3\tv0.1.16\tfixture\tcc\t-\tWAIT\tupstream\t-\n"
+
+static int report_disk_fixture(const char *tree) {
+    char product[1200], link[1400];
+    static const char source[] =
+        "int main(int n, char **a) {\n"
+        "    if (n != 7 && n != 9) return 2;\n"
+        "    if (strcmp(a[1], \"--repo\") || strcmp(a[3], \"--cache-root\") || strcmp(a[5], \"--work-root\")) return 2;\n"
+        "    if (n == 9 && (strcmp(a[6], \"/disk-fixture-work\") || strcmp(a[7], \"--tmp-root\") || strcmp(a[8], \"/disk-fixture-tmp\"))) return 2;\n"
+        "    if (n == 7 && strcmp(a[2], a[6])) return 2;\n"
+        "    if (!strcmp(a[4], \"/disk-fixture-error\")) return 2;\n"
+        "    if (!strcmp(a[4], \"/disk-fixture-mismatch\")) { puts(\"FREEZE_DISK\\tready=yes\\treason=OK\"); return 1; }\n"
+        "    int low = !strcmp(a[4], \"/disk-fixture-low\");\n"
+        "    if (low) puts(\"FREEZE_DISK_VOLUME\\tcache\\tfree_mib=1\\tfree_gib=0.001\\tneed_mib=2\\treason=DISK_LOW\");\n"
+        "    puts(\"FREEZE_DISK_RECLAIM\\tclass=fixture\\tplanned_bytes=10485760\\tmode=default\");\n"
+        "    if (low) puts(\"FREEZE_DISK\\tready=no\\treason=DISK_LOW\\tneed_mib=2\");\n"
+        "    else puts(\"FREEZE_DISK\\tready=yes\\treason=OK\\tneed_mib=2\");\n"
+        "    return low;\n"
+        "}\n";
+    return sy_realpath("./unisacc.com", product, sizeof product) < 0 ||
+           cx_fmt(link, sizeof link, "%s/unisacc.com", tree) || sy_symlink(product, link) ||
+           report_fixture_write(tree, "tools/freeze-disk-column.cx", source);
+}
 
 static void run_report_fixtures(void) {
     long deadline = sy_now_ms() + 40000;
@@ -212,7 +243,7 @@ static void run_report_fixtures(void) {
     }
     if (sy_realpath(scratch, tree, sizeof tree) < 0 ||
         report_fixture_dir(tree, "plans") || report_fixture_dir(tree, "build") ||
-        report_fixture_dir(tree, "tools") ||
+        report_fixture_dir(tree, "tools") || report_disk_fixture(tree) ||
         report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_ROSTER_HEADER REPORT_DONE REPORT_FOREIGN REPORT_WAIT) ||
         report_fixture_write(tree, "build/deferred-gates.tsv", "") ||
         report_fixture_write(tree, "prd_mempalace.md",
@@ -237,9 +268,11 @@ static void run_report_fixtures(void) {
     ck(git_rc == 0, "report-git-common-fixture");
     if (git_rc) { sy_remove_all(scratch); return; }
 
-    report_check_run(tree, results, deadline, 0, "READY=yes\n",
-                     "UNITS\tDONE=1\tDOING=0\tQUEUED=0\tOTHER=1\n",
+    report_check_run(tree, results, deadline, 1, "READY=no\n",
+                     "UNITS\tDONE=1\tDOING=0\tQUEUED=0\tOTHER=1\tWAIVED=0\tBLOCKED=1\n",
                      "UNIT_WAIT\tu3\tWAIT\tupstream\n", "report-roster-version-and-wait");
+    if (report_fixture_write(tree, "plans/v01x-units.tsv",
+                             REPORT_ROSTER_HEADER REPORT_DONE REPORT_FOREIGN)) goto seed_error;
     report_check_run(tree, results, deadline, 0, "READY=yes\n",
                      "DOC_COUNTS\tprd_mempalace.md\tUNMEASURED=1\tUNVERIFIED=1\tPENDING=1\n",
                      "DOC_COUNTS\tplans/migration-admission-meta.tsv\tUNMEASURED=1\tUNVERIFIED=0\tPENDING=1\n",
@@ -247,15 +280,53 @@ static void run_report_fixtures(void) {
     report_check_run(tree, results, deadline, 0, "READY=yes\n", expected,
                      "CHAIN_GATE\t2a-derive\tUNMEASURED\t-\n", "report-last-record-and-unmeasured");
 
+    if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_ROSTER_HEADER REPORT_DONE)) goto seed_error;
+    report_disk_cache = "/disk-fixture-low";
+    report_disk_custom_roots = 1;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n",
+                     "FREEZE_DISK\tready=no\treason=DISK_LOW\tneed_mib=2\n",
+                     "FREEZE_DISK_RECLAIM\tclass=fixture\tplanned_bytes=10485760\tmode=default\n",
+                     "report-disk-low-blocks-despite-reclaim");
+    report_disk_custom_roots = 0;
+    report_disk_cache = "/disk-fixture-error";
+    report_check_run(tree, 0, deadline, 1, "READY=no\n",
+                     "FREEZE_DISK\tready=no\treason=DISK_UNMEASURED\n", 0,
+                     "report-disk-helper-error-blocks");
+    report_disk_cache = "/disk-fixture-mismatch";
+    report_check_run(tree, 0, deadline, 1, "READY=no\n",
+                     "FREEZE_DISK\tready=no\treason=DISK_UNMEASURED\n", 0,
+                     "report-disk-contradictory-exit-blocks");
+    report_disk_cache = 0;
+
     if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_ROSTER_HEADER REPORT_DONE
                              "u4\tv0.1.16\tfixture\tcc\t-\tQUEUED\tu1\t-\n")) goto seed_error;
     report_check_run(tree, 0, deadline, 1, "READY=no\n",
                      "UNIT_WAIT\tu4\tQUEUED\tu1\n",
-                     "UNITS\tDONE=1\tDOING=0\tQUEUED=1\tOTHER=0\n", "report-queued-refuses");
+                     "UNITS\tDONE=1\tDOING=0\tQUEUED=1\tOTHER=0\tWAIVED=0\tBLOCKED=1\n", "report-queued-refuses");
     if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_ROSTER_HEADER
                              "u1\tv0.1.16\tfixture\tcc\t-\tDOING\t-\t-\n")) goto seed_error;
     report_check_run(tree, 0, deadline, 1, "READY=no\n",
-                     "UNITS\tDONE=0\tDOING=1\tQUEUED=0\tOTHER=0\n", 0, "report-doing-refuses");
+                     "UNITS\tDONE=0\tDOING=1\tQUEUED=0\tOTHER=0\tWAIVED=0\tBLOCKED=1\n", 0, "report-doing-refuses");
+
+    if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_WAIVER_HEADER REPORT_DONE REPORT_FOREIGN
+                              "u6\tv0.1.16\tfixture\tcc\t-\tWAIVED\t-\t-\trelease approval 7\n")) goto seed_error;
+    report_check_run(tree, 0, deadline, 0, "READY=yes\n",
+                     "UNIT_WAIVED\tu6\trelease approval 7\n",
+                     "UNITS\tDONE=1\tDOING=0\tQUEUED=0\tOTHER=0\tWAIVED=1\tBLOCKED=0\n",
+                     "report-waived-with-reason-passes");
+    if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_WAIVER_HEADER REPORT_DONE
+                              "u6\tv0.1.16\tfixture\tcc\t-\tWAIVED\t-\t-\t - \n"
+                              "u7\tv0.1.16\tfixture\tcc\t-\tWAIVED\t-\t-\t   \n")) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n",
+                     "UNIT_BLOCKER\tu6\tWAIVED\twaiver-reason-required\n",
+                     "UNITS\tDONE=1\tDOING=0\tQUEUED=0\tOTHER=2\tWAIVED=0\tBLOCKED=2\n",
+                     "report-waiver-without-reason-blocks");
+    if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_WAIVER_HEADER REPORT_DONE
+                              "u6\tv0.1.16\tfixture\tcc\t-\tQUEUED\t-\t-\trelease approval 7\n")) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n",
+                     "UNIT_WAIT\tu6\tQUEUED\t-\n",
+                     "UNITS\tDONE=1\tDOING=0\tQUEUED=1\tOTHER=0\tWAIVED=0\tBLOCKED=1\n",
+                     "report-queued-reason-alone-does-not-waive");
 
     char ids[4][41], tree_id[41], verification[80], landed[180], live[100];
     if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_ROSTER_HEADER REPORT_DONE) ||
@@ -318,7 +389,7 @@ static void run_report_fixtures(void) {
         cx_fmt(log_path, sizeof log_path, "%s/build/merge.log", tree) ||
         report_git(make_merge, merge) || report_git(publish_merge, 0) ||
         report_ledger_append(tree, "DEFERRED", "lint", tree_id, ids[1], "-", rows, sizeof rows) ||
-        report_ledger_append(scope, "DEFERRED", "ratchets", abandoned, ids[1], "-", lane_rows,
+        report_ledger_append(scope, "DEFERRED", "derive", abandoned, ids[1], "-", lane_rows,
                              sizeof lane_rows)) goto seed_error;
     size_t root_len = strlen(rows);
     if (cx_fmt(rows + root_len, sizeof rows - root_len, "%s", lane_rows) ||
@@ -346,6 +417,53 @@ static void run_report_fixtures(void) {
                      "DEFERRALS\topen=1\tcleared=1\tunverified_landed=0\topen_live=0\topen_dead=1\tcleared_by_descendant=1\n",
                      "report-covered-and-retired-do-not-block");
     report_merge_log = 0;
+    size_t lane_len = strlen(lane_rows);
+    if (cx_fmt(verification, sizeof verification, "verified_deferred_tree=%s", abandoned) ||
+        report_ledger_append(scope, "VERIFIED", "derive", abandoned, ids[2], verification,
+                             lane_rows, sizeof lane_rows) ||
+        cx_fmt(rows + root_len, sizeof rows - root_len, "%s", lane_rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", landed, 0,
+                     "report-ledger-with-unmatched-tree-stays-unverified");
+
+    lane_rows[lane_len] = 0;
+    if (report_ledger_append(scope, "VERIFIED", "derive", tree_id, ids[2], verification,
+                             lane_rows, sizeof lane_rows) ||
+        cx_fmt(rows + root_len, sizeof rows - root_len, "%s", lane_rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
+    report_check_run(tree, 0, deadline, 0, "READY=yes\n", covered, 0,
+                     "report-durable-ledger-covers-without-log");
+
+    char sync[41], changed_tree[41], changed_merge[41];
+    char *point_lane[] = {"git", "-C", tree, "update-ref", "refs/heads/w/no-work", ids[2], 0};
+    char *index_fixture[] = {"git", "-C", tree, "add", "--", "plans/v01x-units.tsv", 0};
+    char *write_tree[] = {"git", "-C", tree, "write-tree", 0};
+    char *point_remote[] = {"git", "-C", tree, "update-ref",
+                            "refs/remotes/origin/w/no-work", changed_merge, 0};
+    rows[0] = 0;
+    if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_ROSTER_HEADER REPORT_DONE
+                             "u6\tv0.1.16\tfixture\tlane-owner\tw/no-work\tDONE\t-\t-\n") ||
+        cx_fmt(scope, sizeof scope, "%s/.claude/worktrees/w-no-work", tree) ||
+        report_ledger_append(scope, "DEFERRED", "ratchets", abandoned, ids[1], "-", rows, sizeof rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows) ||
+        report_git(point_lane, 0)) goto seed_error;
+    report_check_run(tree, 0, deadline, 0, "READY=yes\n",
+                     "\tstate=OPEN_DEAD\tcommit=-\n", 0, "report-lane-with-no-ahead-is-retired");
+
+    make_merge[10] = ids[1];
+    make_merge[12] = ids[2];
+    make_merge[14] = "sync fixture";
+    point_lane[5] = sync;
+    if (report_git(make_merge, sync) || report_git(point_lane, 0)) goto seed_error;
+    report_check_run(tree, 0, deadline, 0, "READY=yes\n",
+                     "\tstate=OPEN_DEAD\tcommit=-\n", 0, "report-same-tree-sync-is-retired");
+
+    make_merge[8] = changed_tree;
+    make_merge[10] = sync;
+    if (report_git(index_fixture, 0) || report_git(write_tree, changed_tree) ||
+        report_git(make_merge, changed_merge) || report_git(point_remote, 0)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n",
+                     "\tstate=OPEN_LIVE\tcommit=-\n", 0, "report-remote-merge-with-extra-content-stays-live");
     sy_remove_all(scratch);
     return;
 
@@ -460,14 +578,18 @@ int main(int argc, char **argv) {
      * remain independent, and each retains its original timeout. */
     char *negative[] = {"timeout", "55s", "sh", "-c", cmd, 0};
     int pid = sy_spawn(negative);
+    /* The report and the legacy timing controls use separate scratch trees. */
+    char *report_job[] = {"timeout", "38s", "sh", "./unisacc.com",
+                          "tools/check-freeze-readiness.cx", "--", "--report", 0};
+    int report_pid = sy_spawn(report_job);
     rc = run_fr(extra);
     el = parse_elapsed();
     ck(rc == 0 && el > 0 && el < 55000 && el < 30000, "parallel-heavy-under-30s");
-    /* The report fixtures use a separate scratch tree while the serial control runs. */
-    run_report_fixtures();
     int exited, code, sig;
     ck(pid > 0 && sy_wait_status(pid, 0, &exited, &code, &sig) == pid &&
        ((exited && code != 0) || (!exited && sig != 0)), "mutant-serial-timeout-or-red");
+    ck(report_pid > 0 && sy_wait_status(report_pid, 0, &exited, &code, &sig) == report_pid &&
+       exited && code == 0, "report-suite-exits-zero");
 
     sy_remove_all(root);
     {

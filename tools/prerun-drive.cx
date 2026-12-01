@@ -1310,6 +1310,73 @@ static void pd_load_sample(char *dst, size_t cap) {
     cx_fmt(dst, cap, "load=%s;tasks=%s;batch_procs=%s", la, tk, pc);
 }
 
+/* Peak host load during a window: a forked sampler reads /proc/loadavg and counts run-batch processes about every
+ * half second and keeps the maxima in a small file until the parent stops it. Bounded: the sampler exits by itself
+ * after max_s seconds or when its parent is gone; the parent kills and reaps it. Evidence only, never a verdict. */
+static void pd_peak_scan(long *l1x100, long *running, int *procs) {
+    unsigned char *b = 0; int64_t n = 0;
+    *l1x100 = -1; *running = -1; *procs = -1;
+    if (!sy_read_file("/proc/loadavg", &b, &n, 4096) && b) {
+        int64_t i = 0; long ip = 0, fp = 0; int fd = 0;
+        while (i < n && b[i] >= '0' && b[i] <= '9') ip = ip * 10 + (b[i++] - '0');
+        if (i < n && b[i] == '.') { i++; while (i < n && b[i] >= '0' && b[i] <= '9') { if (fd < 2) { fp = fp * 10 + (b[i] - '0'); fd++; } i++; } }
+        while (fd < 2) { fp *= 10; fd++; }
+        *l1x100 = ip * 100 + fp;
+        int sp = 0;
+        while (i < n && sp < 3) { if (b[i] == ' ') sp++; i++; }
+        long r = 0;
+        while (i < n && b[i] >= '0' && b[i] <= '9') r = r * 10 + (b[i++] - '0');
+        *running = r;
+        mm_free(b);
+    }
+    sy_dir_t d;
+    if (!sy_dir_open(&d, "/proc")) {
+        *procs = 0;
+        while (sy_dir_next(&d) == 1) {
+            if (d.name[0] < '0' || d.name[0] > '9') continue;
+            char cp[64];
+            unsigned char *cb = 0; int64_t cn = 0;
+            if (cx_fmt(cp, sizeof cp, "/proc/%s/cmdline", d.name) || sy_read_file(cp, &cb, &cn, 8192) || !cb) continue;
+            for (int64_t i = 0; i + 9 <= cn; i++)
+                if (cb[i] == 'r' && mm_same(cb + i, "run-batch", 9)) { (*procs)++; break; }
+            mm_free(cb);
+        }
+        sy_dir_close(&d);
+    }
+}
+static int pd_peak_start(const char *path, long max_s) {
+    int parent = (int)getpid();
+    fflush(stdout);
+    int pid = (int)fork();
+    if (pid != 0) return pid;
+    long t0 = sy_now_ms(), mx_l = -1, mx_r = -1, samples = 0;
+    int mx_p = -1;
+    while (sy_now_ms() - t0 < max_s * 1000 && (int)getppid() == parent) {
+        long l, r; int p;
+        pd_peak_scan(&l, &r, &p);
+        if (l > mx_l) mx_l = l;
+        if (r > mx_r) mx_r = r;
+        if (p > mx_p) mx_p = p;
+        samples++;
+        char line[200];
+        if (!cx_fmt(line, sizeof line, "peak_load1_x100=%ld;peak_running=%ld;peak_batch_procs=%d;samples=%ld\n", mx_l, mx_r, mx_p, samples))
+            (void)sy_write_file(path, line, (int64_t)strlen(line), 0644);
+        sy_sleep_ms(500);
+    }
+    sy_exit(0);
+    return 0;
+}
+static void pd_peak_stop(int pid, const char *path, char *dst, size_t cap) {
+    cx_fmt(dst, cap, "UNMEASURED");
+    if (pid > 0) { kill(pid, SIGKILL); int st = 0; waitpid(pid, &st, 0); }
+    unsigned char *b = 0; int64_t n = 0;
+    if (path && !sy_read_file(path, &b, &n, 400) && b) {
+        while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) n--;
+        if (n > 0 && (size_t)n < cap) { mm_copy(dst, cap, b, (size_t)n); dst[n] = 0; }
+        mm_free(b);
+    }
+}
+
 static int pd_call_window(const char *root, const char *cand, const char *mock_runner,
                           const char *wid, const char *ids, const char *outp,
                           int jobs, int attempt, char *temp_env) {
@@ -1328,14 +1395,18 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
        so a later silent pass never leaves the earlier attempt's refusal reason next to the window. */
     if (have_ep) (void)sy_unlink(ep);
     int s1mp = 0; { const char *e = sy_env("UNISACC_S1_MAX_PROCS"); int v = (e && e[0]) ? atoi(e) : 0; if (v >= 1 && v <= 256) s1mp = v; }
-    char ld_start[160], ld_end[160];
+    char ld_start[160], ld_end[160], ld_peak[200], pkp[PD_PW];
     pd_load_sample(ld_start, sizeof ld_start);
+    int peak_pid = -1;
+    pkp[0] = 0;
+    if (outp && outp[0] && !cx_fmt(pkp, sizeof pkp, "%s.peak", outp)) peak_pid = pd_peak_start(pkp, PD_CHILD_SECONDS + 5);
     int tr = np_run_capped(mock_runner ? mock : real, root, temp_env ? env : 0, PD_CHILD_SECONDS, s1mp, &r, why, sizeof why);
+    pd_peak_stop(peak_pid, pkp[0] ? pkp : 0, ld_peak, sizeof ld_peak);
     pd_load_sample(ld_end, sizeof ld_end);
     {
-        char lp[PD_PW], lbuf[400];
+        char lp[PD_PW], lbuf[600];
         if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) &&
-            !cx_fmt(lbuf, sizeof lbuf, "load_start=%s\tload_end=%s\n", ld_start, ld_end))
+            !cx_fmt(lbuf, sizeof lbuf, "load_start=%s\tload_end=%s\tload_peak=%s\n", ld_start, ld_end, ld_peak))
             (void)sy_write_file(lp, lbuf, (int64_t)strlen(lbuf), 0644);
     }
     int rc = tr ? 124 : r.rc;
@@ -1356,13 +1427,13 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
 static void pd_log_window(const char *wid, const char *phase, const char *outp,
                           int jobs, int attempt, int rc, long wall_ms) {
     long sum_batch_ms = 0;
-    char ld[420] = "";
+    char ld[620] = "";
     {
         char lp[PD_PW];
         unsigned char *lb = 0; int64_t ln = 0;
-        if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) && !sy_read_file(lp, &lb, &ln, 400) && lb) {
+        if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) && !sy_read_file(lp, &lb, &ln, 600) && lb) {
             while (ln > 0 && (lb[ln - 1] == '\n' || lb[ln - 1] == '\r')) ln--;
-            if (ln > 0 && ln < 380) {
+            if (ln > 0 && ln < 580) {
                 ld[0] = '\t';
                 mm_copy(ld + 1, sizeof ld - 1, lb, (size_t)ln);
                 ld[ln + 1] = 0;
