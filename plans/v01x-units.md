@@ -133,3 +133,4 @@
 | V17-STD-7 | v0.1.17 | seed/ident.c support list and cxroot/core-closure mirror-path check, define std/ cxroot rule (STD-7, read-only report) | cc | v/cc | QUEUED | - | - |
 | V17-STD-8 | v0.1.17 | pin rows, manifests, mirror backflow, ext-package-tiers doc, guard hook rule (STD-8) | cc | v/cc | QUEUED | STD-1 to STD-7 delivered | - |
 | V17-cc-integrator | v0.1.17 | cc takes over integration and the 0.1.17 plan dispatch (plan plans/v0.1.17.md) | cc | v/cc | QUEUED | - | - |
+| V17-lane-manifest-shape-gate | v0.1.17 | lane staged-manifest shape gate shares field validation with the official registration (a bad row such as budget 0 slips through today); found by cdx-c work-not-shipped review | cdx-devsvc | w/cdx-devsvc | QUEUED | v0.1.16 published | - |
