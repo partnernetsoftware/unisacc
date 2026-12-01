@@ -22,7 +22,8 @@
  *   (17) ext-pin-argx-drift-under-same-rev (when argx pin present): 1-byte argx drift -> mirror-digest-mismatch;
  *   (18) all-zero placeholder OID;
  *   (19) scoped receipts and the two product mem aliases, including committed and snapshot mutations;
- *   (20) the six unlisted sysx aliases, with unknown and retargeted aliases refused. */
+ *   (20) the six unlisted sysx aliases, with unknown and retargeted aliases refused;
+ *   (21) the exact fsx path alias and the core-retained textx leaf. */
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use sys.proc
@@ -258,6 +259,49 @@ static int sysx_alias_cases(const char *tool, const char *base, int *assertions,
     if (commit_repo(repo, changed, sizeof changed) || fixture_link(path, "../../cx/sys")) return 2;
     fixture_expect(tool, repo, changed, "kernel", "sysx", "ext-pin-sysx-retargeted-committed-alias",
                    "reason=invalid-link-target", "EXT_PIN\tOK", 1, assertions, failed);
+    return 0;
+}
+
+static int migration_mirror_cases(const char *tool, const char *base, int *assertions, int *failed) {
+    FixturePin pins[] = {
+        {"fsx", "pkgs/fsx", "ext/fsx", "chain", "path", "../path", 1},
+        {"textx", "pkgs/textx", "ext/textx", "chain", "build.cx", "/* pinned */\n", 0},
+    };
+    char repo[4400], target[4400], alias[4400], retained[4400], extra[4400], out[1024], good[64], changed[64];
+    if (cx_fmt(repo, sizeof repo, "%s/migration-mirrors", base) || sy_mkdir_all(repo, 0700) ||
+        run_git(repo, "init", "-q", 0, out, sizeof out) || fixture_files(repo, pins, 2, 1) ||
+        cx_fmt(target, sizeof target, "%s/ext/path", repo) || sy_mkdir_all(target, 0700) ||
+        cx_fmt(target, sizeof target, "%s/ext/path/join.cx", repo) || sy_write_file(target, "/* target */\n", 13, 0600) ||
+        fixture_leaf(repo, &pins[0], alias) ||
+        cx_fmt(retained, sizeof retained, "%s/ext/textx/deflate.cx", repo) ||
+        sy_write_file(retained, "/* retained */\n", 15, 0600) || commit_repo(repo, good, sizeof good)) return 2;
+    fixture_expect(tool, repo, good, "chain", 0, "ext-pin-fsx-link-and-textx-retained",
+                   "EXT_PIN\tOK\tpackage=fsx\t", "EXT_PIN\tREFUSE", 0, assertions, failed);
+    if (fixture_link(alias, "../else")) return 2;
+    fixture_expect(tool, repo, good, "chain", 0, "ext-pin-fsx-link-retargeted",
+                   "reason=invalid-link-target\tpackage=fsx\tpath=ext/fsx/path", "EXT_PIN\tOK", 1, assertions, failed);
+    if (fixture_link(alias, "../path") || cx_fmt(extra, sizeof extra, "%s/ext/textx/extra.cx", repo) ||
+        sy_write_file(extra, "extra\n", 6, 0600)) return 2;
+    fixture_expect(tool, repo, good, "chain", 0, "ext-pin-textx-other-snapshot-leaf-refused",
+                   "reason=unexpected-mirror-file\tpackage=textx\tpath=ext/textx/extra.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (commit_repo(repo, changed, sizeof changed) || sy_unlink(extra)) return 2;
+    fixture_expect(tool, repo, changed, "chain", 0, "ext-pin-textx-other-committed-leaf-refused",
+                   "reason=unexpected-mirror-file\tpackage=textx\tpath=ext/textx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (fixture_link(retained, "build.cx")) return 2;
+    fixture_expect(tool, repo, good, "chain", 0, "ext-pin-textx-retained-symlink-refused",
+                   "reason=invalid-mirror-mode\tpackage=textx\tpath=ext/textx/deflate.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(retained) || sy_write_file(retained, "/* retained */\n", 15, 0600)) return 2;
+    pins[1].leaf = "deflate.cx";
+    pins[1].data = "/* retained */\n";
+    if (fixture_files(repo, pins, 2, 0) || commit_repo(repo, changed, sizeof changed)) return 2;
+    fixture_expect(tool, repo, changed, "chain", 0, "ext-pin-textx-retained-in-manifest-refused",
+                   "reason=core-retained-in-manifest\tpackage=textx\tpath=deflate.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    pins[1].leaf = "build.cx";
+    pins[1].data = "/* pinned */\n";
+    pins[0].leaf = "other";
+    if (sy_unlink(alias) || fixture_files(repo, pins, 2, 1) || commit_repo(repo, changed, sizeof changed)) return 2;
+    fixture_expect(tool, repo, changed, "chain", 0, "ext-pin-fsx-other-manifest-link-refused",
+                   "reason=unauthorized-mirror-link\tpackage=fsx\tpath=other", "EXT_PIN\tOK", 1, assertions, failed);
     return 0;
 }
 
@@ -637,7 +681,8 @@ int main(int argc, char **argv) {
         } else printf("PASS\text-pin-zero-oid-refused\n");
     }
 
-    if (scope_cases(tool, base, &assertions, &failed) || sysx_alias_cases(tool, base, &assertions, &failed)) {
+    if (scope_cases(tool, base, &assertions, &failed) || sysx_alias_cases(tool, base, &assertions, &failed) ||
+        migration_mirror_cases(tool, base, &assertions, &failed)) {
         failed++;
         printf("FAIL\text-pin-scope-fixture-setup\n");
     }

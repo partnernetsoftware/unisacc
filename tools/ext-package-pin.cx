@@ -39,25 +39,35 @@
 #pragma cx use text.fmt
 #pragma cx use mem.heap
 
+typedef struct { const char *leaf, *target, *directory; } PinLink;
+
+static const PinLink std_mem_link = {"mem", "../mem", "cx/mem"};
+static const PinLink fsx_path_link = {"path", "../path", "ext/path"};
+
 typedef struct {
     const char *pkg, *upstream, *mirror, *scope;
-    int mem_alias;
+    const PinLink *link;
+    const char *retained;
 } PinPolicy;
 
 static const PinPolicy policy[] = {
-    {"core", "std/core", "cx/core", "product", 1},
-    {"mem", "std/mem", "cx/mem", "product", 0},
-    {"stream", "std/stream", "cx/stream", "product", 0},
-    {"sys", "std/sys", "cx/sys", "product", 0},
-    {"text", "std/text", "cx/text", "product", 1},
+    {"core", "std/core", "cx/core", "product", &std_mem_link, 0},
+    {"mem", "std/mem", "cx/mem", "product", 0, 0},
+    {"stream", "std/stream", "cx/stream", "product", 0, 0},
+    {"sys", "std/sys", "cx/sys", "product", 0, 0},
+    {"text", "std/text", "cx/text", "product", &std_mem_link, 0},
     /* Each kernel leaf also has to be listed by kernelinputs. */
-    {"kernel-asm", "pkgs/kernel-asm", "exec/c/asm", "kernel", 0},
-    {"sysx", "pkgs/sysx", "ext/sysx", "kernel", 0},
+    {"kernel-asm", "pkgs/kernel-asm", "exec/c/asm", "kernel", 0, 0},
+    {"sysx", "pkgs/sysx", "ext/sysx", "kernel", 0, 0},
+    {"fsx", "pkgs/fsx", "ext/fsx", "chain", &fsx_path_link, 0},
+    /* deflate remains a core product input, outside the textx pin. */
+    {"textx", "pkgs/textx", "ext/textx", "chain", 0, "deflate.cx"},
 };
 
 typedef struct {
     char pkg[64], mirror[256], scope[32], oid[41], manifest[65];
-    int mem_alias;
+    const PinLink *link;
+    const char *retained;
     const char *row;
     long length;
 } Pin;
@@ -304,6 +314,10 @@ static const char *sysx_alias_target(const Pin *pin, const char *leaf, long n) {
     return epl_sysx_alias_target(leaf, n);
 }
 
+static int retained_leaf(const Pin *pin, const char *leaf, long n) {
+    return pin->retained && tx_same(leaf, n, pin->retained, strlen(pin->retained));
+}
+
 static int verify_committed_alias(const char *repo, const char *rev, const Pin *pin,
                                   const char *path, const char *target) {
     char blob[32];
@@ -316,7 +330,7 @@ static int verify_committed_alias(const char *repo, const char *rev, const Pin *
 }
 
 static int verify_committed_mirror_tree(const char *repo, const char *rev, const Pin *pin,
-                                        const MirrorLeaf listed[64], int nfiles) {
+                                        const MirrorLeaf listed[64], int nfiles, int *retained_in_rev) {
     const char *pkg = pin->pkg, *mirror_dir = pin->mirror;
     int kernel_asm = tx_eqz(pin->scope, "kernel") && tx_eqz(pkg, "kernel-asm");
     np_result result = {0};
@@ -347,6 +361,11 @@ static int verify_committed_mirror_tree(const char *repo, const char *rev, const
         if (path_n > root_n && path[root_n] == '/' && tx_prefix(path, path_n, mirror_dir, root_n)) {
             const char *leaf = path + root_n + 1;
             long leaf_n = path_n - root_n - 1;
+            if (retained_leaf(pin, leaf, leaf_n)) {
+                if (link) { rc = refuse("invalid-mirror-mode", pkg, path, "100644", "120000"); break; }
+                *retained_in_rev = 1;
+                continue;
+            }
             const char *alias = sysx_alias_target(pin, leaf, leaf_n);
             if (alias) {
                 rc = link ? verify_committed_alias(repo, rev, pin, path, alias) :
@@ -381,8 +400,9 @@ static int verify_committed_mirror_tree(const char *repo, const char *rev, const
 }
 
 static int verify_link(const char *repo, const char *rev, const char *root, const char *pkg,
-                       const char *rel, const char *full, const char *wanted) {
-    char target[8], blob[8], sha[65], mem_tree[64];
+                       const char *rel, const char *full, const char *wanted, const PinLink *rule) {
+    char target[32], blob[32], sha[65], tree[128];
+    long target_n = strlen(rule->target);
     sy_stat_t st;
     int rc = sy_lstat(full, &st);
     if (rc == -ENOENT) return refuse("mirror-file-missing", pkg, rel, "symlink", "missing");
@@ -390,20 +410,20 @@ static int verify_link(const char *repo, const char *rev, const char *root, cons
     if (st.kind != 'l') return refuse("invalid-mirror-mode", pkg, rel, "120000", "not-symlink");
     long n = sy_readlink(full, target, sizeof target);
     if (n < 0) return refuse("mirror-unreadable", pkg, rel, "readlink", "readlink-error");
-    if (!tx_same(target, n, "../mem", 6))
-        return refuse("invalid-link-target", pkg, rel, "../mem", "snapshot-target");
-    if (cx_fmt(mem_tree, sizeof mem_tree, "%s:cx/mem", rev)) return 2;
-    if (check_dir_hops(root, "cx/mem", 1) || !git_type(repo, mem_tree, "tree\n"))
-        return refuse("invalid-link-target-root", pkg, rel, "cx/mem-directory", "missing-or-not-directory");
+    if (!tx_same(target, n, rule->target, target_n))
+        return refuse("invalid-link-target", pkg, rel, rule->target, "snapshot-target");
+    if (cx_fmt(tree, sizeof tree, "%s:%s", rev, rule->directory)) return 2;
+    if (check_dir_hops(root, rule->directory, 1) || !git_type(repo, tree, "tree\n"))
+        return refuse("invalid-link-target-root", pkg, rel, rule->directory, "missing-or-not-directory");
     int64_t size = -1;
     if (git_blob_size(repo, rev, rel, &size))
         return refuse("git-object-missing", pkg, rel, rev, "cat-file-failed");
-    if (size != 6)
-        return refuse("invalid-link-target", pkg, rel, "../mem", "committed-size");
+    if (size != target_n)
+        return refuse("invalid-link-target", pkg, rel, rule->target, "committed-size");
     if (git_show_file(repo, rev, rel, blob, sizeof blob))
         return refuse("git-object-missing", pkg, rel, rev, "git-show-failed");
     if (!tx_same(blob, size, target, n))
-        return refuse("invalid-link-target", pkg, rel, "../mem", "committed-target");
+        return refuse("invalid-link-target", pkg, rel, rule->target, "committed-target");
     if (sy_sha256_hex((const unsigned char *)target, n, sha)) return 2;
     if (!tx_eqz(wanted, sha)) return refuse("mirror-digest-mismatch", pkg, rel, wanted, sha);
     return 0;
@@ -501,11 +521,15 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
                     mm_free(mb);
                     return refuse("local-alias-in-manifest", pkg, mrel, "unlisted", mode);
                 }
-                int link = tx_eqz(mode, "120000");
-                int alias_leaf = pin->mem_alias && tx_eqz(mrel, "mem");
-                if (link && (!alias_leaf || !tx_same(l + cs[0], cl[0], "mem", 3))) {
+                if (retained_leaf(pin, mrel, cl[1])) {
                     mm_free(mb);
-                    return refuse("unauthorized-mirror-link", pkg, mrel, "product-mem-alias", mode);
+                    return refuse("core-retained-in-manifest", pkg, mrel, "unlisted", mode);
+                }
+                int link = tx_eqz(mode, "120000");
+                int alias_leaf = pin->link && tx_eqz(mrel, pin->link->leaf);
+                if (link && (!alias_leaf || !tx_same(l + cs[0], cl[0], pin->link->leaf, strlen(pin->link->leaf)))) {
+                    mm_free(mb);
+                    return refuse("unauthorized-mirror-link", pkg, mrel, "approved-link", mode);
                 }
                 if (!link && (alias_leaf || !tx_eqz(mode, "100644"))) {
                     mm_free(mb);
@@ -535,7 +559,7 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
                     return refuse("unauthorized-kernel-input", pkg, rel_disp, "kernelinputs-source", "unlisted");
                 }
                 if (link) {
-                    int lrc = verify_link(repo, rev, root, pkg, rel_disp, full, want_sha);
+                    int lrc = verify_link(repo, rev, root, pkg, rel_disp, full, want_sha, pin->link);
                     if (lrc) { mm_free(mb); return lrc; }
                     saw_alias = 1;
                     line_no++;
@@ -601,12 +625,13 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
     }
     mm_free(mb);
     if (nfiles == 0) return refuse("invalid-pin-row", pkg, mf_rel, "non-empty", "0-files");
-    if (pin->mem_alias && !saw_alias)
-        return refuse("unauthorized-mirror-link", pkg, mirror_dir, "product-mem-alias", "missing");
+    if (pin->link && !saw_alias)
+        return refuse("unauthorized-mirror-link", pkg, mirror_dir, pin->link->leaf, "missing");
 
     /* Verify the declared mode and exact path set in REV. */
+    int retained_in_rev = 0, retained_in_snapshot = 0;
     {
-        int trc = verify_committed_mirror_tree(repo, rev, pin, listed, nfiles);
+        int trc = verify_committed_mirror_tree(repo, rev, pin, listed, nfiles, &retained_in_rev);
         if (trc != 0) return trc;
     }
 
@@ -628,6 +653,19 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
                     return 2;
                 }
                 if (kernel_asm && !kernel_leaf(extra, strlen(extra))) continue;
+                if (retained_in_rev && retained_leaf(pin, d.name, strlen(d.name))) {
+                    char full[4400];
+                    sy_stat_t st;
+                    if (cx_fmt(full, sizeof full, "%s/%s", root, extra)) { sy_dir_close(&d); return 2; }
+                    int rc = sy_lstat(full, &st);
+                    if (rc || st.kind != 'f' || (st.mode & 0111)) {
+                        sy_dir_close(&d);
+                        return refuse(rc ? "mirror-unreadable" : "invalid-mirror-mode", pkg, extra,
+                                      "regular-non-exec", rc ? "lstat-error" : "bad-mode-or-symlink");
+                    }
+                    retained_in_snapshot = 1;
+                    continue;
+                }
                 const char *alias = sysx_alias_target(pin, d.name, strlen(d.name));
                 if (alias) {
                     char full[4400], target[32];
@@ -657,6 +695,8 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
         sy_dir_close(&d);
         if (drc < 0) return refuse("mirror-unreadable", pkg, mirror_dir, "clean-eof", "readdir-error");
     }
+    if (retained_in_rev && !retained_in_snapshot)
+        return refuse("mirror-file-missing", pkg, pin->retained, "core-retained", "missing-in-snapshot");
     return 0;
 }
 
@@ -686,10 +726,10 @@ static int parse_pins(const char *bytes, long size, Pin pins[64], int *count) {
         if (*count && strcmp(pins[*count - 1].pkg, pkg) >= 0)
             return refuse("invalid-pin-row", pkg, table, "sorted-unique", "unsorted-or-dup");
         const PinPolicy *rule = 0;
-        if (!tx_eqz(scope, "chain") || tx_eqz(pkg, "sysx")) {
-            for (int i = 0; i < (int)(sizeof policy / sizeof policy[0]); i++) {
-                if (tx_eqz(pkg, policy[i].pkg)) { rule = &policy[i]; break; }
-            }
+        for (int i = 0; i < (int)(sizeof policy / sizeof policy[0]); i++) {
+            if (tx_eqz(pkg, policy[i].pkg)) { rule = &policy[i]; break; }
+        }
+        if (rule || !tx_eqz(scope, "chain")) {
             if (!rule || !tx_eqz(scope, rule->scope) || !tx_same(row + cs[1], cl[1], "cx-pkgs", 7) ||
                 !tx_same(row + cs[3], cl[3], rule->upstream, strlen(rule->upstream)) ||
                 !tx_same(row + cs[4], cl[4], rule->mirror, strlen(rule->mirror)))
@@ -697,7 +737,8 @@ static int parse_pins(const char *bytes, long size, Pin pins[64], int *count) {
         }
         if (*count >= 64) return 2;
         Pin *pin = &pins[(*count)++];
-        pin->mem_alias = rule && rule->mem_alias;
+        pin->link = rule ? rule->link : 0;
+        pin->retained = rule ? rule->retained : 0;
         pin->row = row;
         pin->length = n + 1;
         if (tx_copy(pin->pkg, sizeof pin->pkg, pkg, cl[0]) ||
@@ -705,7 +746,7 @@ static int parse_pins(const char *bytes, long size, Pin pins[64], int *count) {
             tx_copy(pin->scope, sizeof pin->scope, scope, cl[6]) ||
             tx_copy(pin->oid, sizeof pin->oid, row + cs[2], 40) ||
             tx_copy(pin->manifest, sizeof pin->manifest, row + cs[5], 64)) return 2;
-        need_mem |= pin->mem_alias;
+        need_mem |= pin->link == &std_mem_link;
         have_mem |= rule && tx_eqz(pkg, "mem");
     }
     if (!*count) return refuse("invalid-pin-row", "-", table, "non-empty", "0-rows");
