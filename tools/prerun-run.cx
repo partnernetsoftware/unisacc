@@ -2,7 +2,11 @@
    Stream driver progress while retaining only a bounded stop record.
    --stamp-policy-row FREEZE_DEADLINE_EPOCH ROW emits a new TSV policy row.
    Supply the eight policy columns with an empty fourth field and append the
-   emitted row to the policy file before starting the supervisor. */
+   emitted row to the policy file before starting the supervisor.
+   Exit codes: 0 done, 1 driver stop, 2 refusal, 3 stopped with alert: STOP.alert
+   (written by prerun-drive on a red stop: rc, nproc, loadavg running/total, out dir)
+   exists in the run directory; --status and the final summary print it as
+   PRERUN_STOP_ALERT_SURFACED. A new run removes a stale STOP.alert first. */
 #pragma cx use sys.env
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -287,6 +291,23 @@ static int fold_strict(const char *dir_path, Row *rows, int *count, int old) {
     }
     return 0;
 }
+#define PR_RC_ALERT 3
+static int stop_alert(void) {
+    char path[4400];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/STOP.alert", out) || sy_read_file(path, &b, &n, 4096) || !b) return 0;
+    while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) n--;
+    printf("PRERUN_STOP_ALERT_SURFACED\t%.*s\n", (int)n, (const char *)b);
+    free(b);
+    return 1;
+}
+static int self_noalert;
+/* Final exit decision of a run: a driver stop (rc not 0 or 2) with STOP.alert present exits PR_RC_ALERT. */
+static int finish_rc(int rc) {
+    if (rc != 0 && rc != 2 && stop_alert()) return PR_RC_ALERT;
+    return rc;
+}
 static int status(void) {
     if (fold_strict(out, latest, &nlatest, 0)) return 2;
     puts("batch\tstatus\tclass\treason");
@@ -295,7 +316,8 @@ static int status(void) {
         if (strcmp(r->state, "PASS"))
             printf("%s\t%s\t%s\t%s\n", r->id, r->state, p ? p->kind : "real-red", p ? p->reason : "-");
     }
-    return progress(0) ? 0 : refuse("status-window-plan");
+    if (!progress(0)) return refuse("status-window-plan");
+    return stop_alert() ? PR_RC_ALERT : 0;
 }
 static int shell_path(const char *s) {
     return s && s[0] == '/' &&
@@ -650,6 +672,26 @@ static int launcher_resume_fixture(void) {
     return ok;
 }
 
+/* A driver stand-in exits 1 after writing STOP.alert into the run dir; the run's final decision must be exit 3. */
+static int alert_fixture(int lock) {
+    char alert_child[4600], window[16] = "";
+    int ac = cx_fmt(alert_child, sizeof alert_child,
+        "%sprintf 'PRERUN_STOP\\tbatch=demo\\tretries=2\\twindow=W0000\\traw=demo\\tFAIL\\n'; exit 1",
+        self_noalert ? "" : "printf 'PRERUN_STOP_ALERT\\trc=1\\tnproc=16\\tloadavg_running_total=0.1 0.1 0.1 1/100 1\\tout=x\\n' > \"$ALERT_OUT/STOP.alert\"; ");
+    char *alert_run[] = {"sh", "-c", alert_child, 0};
+    int ar = ac || sy_setenv("ALERT_OUT", out, 1) ? -1 : stream_driver(alert_run, lock, 5, window);
+    (void)sy_unsetenv("ALERT_OUT");
+    return ar == 1 && finish_rc(ar) == PR_RC_ALERT;
+}
+static int alert_self_test(void) {
+    int lock, ok = 0;
+    if (sy_mkdtemp(sy_tmpdir(), "check-prerun-alert-", out, sizeof out)) return 2;
+    lock = pm_lock(out, -1, 0);
+    if (lock >= 0) { ok = alert_fixture(lock); sy_close(lock); }
+    printf("%s\tstop-alert-final-summary-exit-3\n", ok ? "PASS" : "FAIL");
+    (void)sy_remove_all(out);
+    return ok ? 0 : 1;
+}
 static int self_test(void) {
     static const char rev[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     char sha[65] = {0};
@@ -689,6 +731,7 @@ static int self_test(void) {
     fixture_result("stream-keeps-stop-and-inherits-lock", lock >= 0 &&
         stream_driver(progress_child, lock, 5, window) == 1 &&
         !strcmp(window, "W0000") && !strcmp(stop_id, "demo"), &failed);
+    fixture_result("stop-alert-final-summary-exit-3", alert_fixture(lock), &failed);
     if (lock >= 0) sy_close(lock);
     fixture_result("unlisted-red-stops", !mark_window("W0000") && sy_exists(mark) == 0, &failed);
     if (cx_fmt(policy[0].id, sizeof policy[0].id, "demo") ||
@@ -769,6 +812,8 @@ static int self_test(void) {
 }
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--stamp-policy-row")) return stamp_policy_row(argv[2], argv[3]);
+    if (argc >= 2 && !strcmp(argv[1], "--alert-self-test")) { self_noalert = argc == 3 && !strcmp(argv[2], "--noalert"); return alert_self_test(); }
+    if (argc == 3 && !strcmp(argv[1], "--self-test") && !strcmp(argv[2], "--noalert")) { self_noalert = 1; return self_test(); }
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     const char *root_arg = 0, *out_arg = 0, *candidate = 0, *ver = 0;
     const char *old = 0, *tmp = 0, *rev = 0;
@@ -814,6 +859,10 @@ int main(int argc, char **argv) {
     free(image);
     int lock = pm_lock(out, -1, 0);
     if (lock < 0) return refuse("run-lock-held");
+    {
+        char stale[4400];
+        if (!cx_fmt(stale, sizeof stale, "%s/STOP.alert", out)) sy_unlink(stale);
+    }
     long deadline = sy_wall_s() + 10800;
     int rc = 2;
     for (int i = 0; i <= policies; i++) {
@@ -834,5 +883,5 @@ int main(int argc, char **argv) {
         if (!progress(0)) { rc = refuse("progress"); break; }
     }
     sy_close(lock);
-    return rc;
+    return finish_rc(rc);
 }
