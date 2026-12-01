@@ -13,7 +13,7 @@ flowchart TD
     UNV["阻塞与未验证项真源:\nbuild/state-unverified.tsv\n校验: tools/state-gen.cx"]
     OWN["所有者需求只降不升:\nbuild/owner-reqs.tsv\n不得静默砍掉或顺延"]
     STRAT["战略层两表:\nbuild/north-star.tsv\nbuild/portfolio.tsv(上限7条)"]
-    REL["发布规则: 一候选一类大改\n起链即内容截止,发布期main冻结\n不删tag,回滚见 release/evidence/VER/rollback.txt"]
+    REL["发布规则: 一候选一类大改\n起链即内容截止,发布期main冻结\n不删tag,回滚见 release/evidence/VER/rollback.txt\nG1 只读 release/evidence/VER/expected-fail.tsv;预跑 allowlist 只管续跑\nprior 证据须为上一版公开 APE 在本版冻结源上实跑 (tools/release-exec.cx prior_compare)\nV17 修复前 release-exec 的 X/Y1/Y2 需集成者手补 (release/evidence/0.1.16/manual-y2.txt)"]
     VSEQ --> REL
     UNV --> REL
     OWN --> VSEQ
@@ -21,7 +21,7 @@ flowchart TD
   end
 
   subgraph S2["2. 协同与提交约束"]
-    DEV["devsvc 唯一写与协同入口:\nplans/devsvc.md | tools/devsvc.cx\n读路径直读不经 devsvc"]
+    DEV["devsvc 唯一写与协同入口:\nplans/devsvc.md | tools/devsvc.cx\n读路径直读不经 devsvc\nrelease-post thaw --dry 与 run --dry --step 8 会写 build/freeze.tsv,修复前禁用 (tools/release-post.cx)"]
     WRT["分支与提交:\n一分支内一写者,只提交自己路径\n禁 Co-Authored-By/Signed-off-by (tools/cxlib/trailer.cx)"]
     CXLIB["tools.cxlib 版本号:\n落 main 时按 HEAD 现取号\nlayer-api 与 iface-hash 同提交"]
     PMU["premerge-union:\nrelease/candidate.tsv 与 plans/v0.0.*\n固定取分支侧 rule=branch-side-version-slot"]
@@ -33,7 +33,7 @@ flowchart TD
   end
 
   subgraph S3["3. 门、证据与工具护栏"]
-    GATE["证据分层与单一 v3 回执:\ntools/cxlib/receipt.cx (rc_write3/rc_verify)\nLOCAL 证据不得冒充候选结果"]
+    GATE["证据分层与单一 v3 回执:\ntools/cxlib/receipt.cx (rc_write3/rc_verify)\nLOCAL 证据不得冒充候选结果\next/std 外部包 pin 只用 cx-pkgs origin/main 可达提交 (tools/ext-package-pin.cx)"]
     CHAIN["整链与预跑:\n工具取自 --rev 快照 (check-chain-tool-identity.cx)\n废除 load1 负载门,只用显式并发上限"]
     PRIV["隐私与卫生:\n禁绝对家目录路径 (ratchet no-home-path)\n写仓内文件只用 Edit/Write 或 .cx 工具"]
     LANE["车道归属与 pragma 方向:\napps/csih 与 ujs(论文B)不跨车道直改\n#pragma unisa -> #pragma cx 分阶段置换"]
