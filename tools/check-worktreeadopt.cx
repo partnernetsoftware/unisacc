@@ -51,6 +51,51 @@ static int equals(const char *file, const char *expected) {
     return ok;
 }
 
+static int roundtrip(const char *program, const char *root, const char *common, const char *mirror) {
+    char canonical[1024], legacy[1024], build[1200], local[1200];
+    char first[1700], second[1700], *out = 0;
+    wa_receipt proof;
+    if (cx_fmt(canonical, sizeof canonical, "%s/.claude/worktrees/w-bob", root) ||
+        cx_fmt(legacy, sizeof legacy, "%s/.claude/worktrees/v-bob", root) ||
+        cx_fmt(build, sizeof build, "%s/build", canonical) ||
+        seed(canonical, first, sizeof first) || seed(legacy, second, sizeof second) ||
+        check_git(root, "worktree", "add", "-qb", "w/bob", canonical) ||
+        sy_mkdir_all(build, 0700) || check_git(root, "worktree", "move", canonical, legacy, 0) ||
+        check_git(legacy, "branch", "-m", "v/bob", 0, 0) || sy_chdir(legacy) ||
+        sy_setenv("DEVSVC_OWNER", "bob", 1) ||
+        cx_fmt(local, sizeof local, "%s/build/deferred-gates.tsv", legacy) ||
+        sy_write_atomic(local, first, strlen(first), 0600) ||
+        sy_append_file(mirror, first, strlen(first), 0600)) return 1;
+    int rc = run_adopt(program, canonical, legacy, &out);
+    ckk_ok(rc == 0 && sy_exists(local) == 0, "worktreeadopt.roundtrip-first-rotation");
+    mm_free(out); out = 0;
+    if (rc || sy_write_atomic(local, second, strlen(second), 0600) ||
+        sy_append_file(mirror, second, strlen(second), 0600) || sy_chdir(root) ||
+        check_git(legacy, "branch", "-m", "w/bob", 0, 0) ||
+        check_git(root, "worktree", "move", legacy, canonical, 0) ||
+        cx_fmt(local, sizeof local, "%s/build/deferred-gates.tsv", canonical) || sy_chdir(canonical)) return 1;
+    rc = run_adopt(program, legacy, canonical, &out);
+    ckk_ok(rc == 0 && equals(local, first), "worktreeadopt.roundtrip-restores-canonical-chain");
+    ckk_ok(wa_load(common, "bob", canonical, &proof) == 1 && tx_eqz(proof.old, legacy) &&
+           wa_load(common, "bob", legacy, &proof) == 1 && tx_eqz(proof.old, canonical),
+           "worktreeadopt.roundtrip-keeps-two-receipts");
+    mm_free(out); out = 0;
+    char body[1500], input[1600], tail[65], line[1700];
+    const char oid[] = "2222222222222222222222222222222222222222";
+    if (cx_fmt(body, sizeof body, "%s\t901\t%s\tderive\tintegrator-derived\t%s\t%s\t-",
+               "DEFERRED", canonical, oid, oid) ||
+        cx_fmt(input, sizeof input, "%.64s\t%s", first + strlen(first) - 65, body) ||
+        sy_sha256_hex(input, strlen(input), tail) ||
+        cx_fmt(line, sizeof line, "%s\t%s\n", body, tail) ||
+        sy_append_file(local, line, strlen(line), 0600) ||
+        sy_append_file(mirror, line, strlen(line), 0600)) return 1;
+    rc = run_adopt(program, legacy, canonical, &out);
+    ckk_ok(rc == 0 && wa_load(common, "bob", legacy, &proof) == 1 && proof.rows == 1,
+           "worktreeadopt.old-receipt-survives-new-canonical-rows");
+    mm_free(out);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     char root[1024], old[1024], new_top[1024], dir[1024], src[1024], dst[1024];
     char local[1200], mirror[1200], common[1040], archived[1200], receipt[1200], next[1700];
@@ -105,10 +150,11 @@ int main(int argc, char **argv) {
     if (sy_write_atomic(archived, "corrupt\n", 8, 0600)) goto done;
     ckk_ok(wa_load(common, "alice", new_top, &proof) == -1,
            "worktreeadopt.reader-refuses-altered-archive");
+    if (roundtrip(argv[1], root, common, mirror)) goto done;
     int failed;
     int total = ckk_okcount(&failed);
     printf("CHECK_WORKTREEADOPT\tassertions=%d\tfailed=%d\n", total, failed);
-    rc = total != 6 || failed;
+    rc = total != 10 || failed;
 done:
     if (out) mm_free(out);
     if (sy_chdir(src) || sy_remove_all(root)) return 2;

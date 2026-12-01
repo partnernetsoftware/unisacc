@@ -123,6 +123,7 @@
 | V17-W5 | v0.1.17 | gatekeeper wave W5 | cdx-c | v/cdx-c | QUEUED | landed U5b staged-verifier receipt; published and reachable U6 full OID + package index/digest; independently reachable U8 textx full OID + package digest; order U6 then U8 then G1 | - |
 | V17-A-include | v0.1.17 | A-include (dependency graph W4 row) | cdx | v/cdx | QUEUED | W5 | - |
 | V17-B1B2-locate | v0.1.17 | locate the B1/B2 merge stack (UNLOCATED: only the batch name appears in V16-stage-devsvc-fixture-arms.md:3) | cdx-devsvc | v/cdx-devsvc | QUEUED | - | - |
+| V17-lane-shared-tool-facts | v0.1.17 | 两个批次共用一个工具时保留 tools-compile-inventory 的延期验证，覆盖 --part a/b | cdx-devsvc | v/cdx-devsvc | QUEUED | v0.1.16 发布后 | - |
 | V17-STD-1 | v0.1.17 | cx-pkgs std/sys: copy cx/sys (34 files) with checks, byte-identical (STD-1) | cc | v/cc | QUEUED | - | - |
 | V17-STD-2 | v0.1.17 | cx-pkgs std/mem and std/stream: copy cx/mem, cx/stream with README and tsv, byte-identical (STD-2) | cc | v/cc | QUEUED | - | - |
 | V17-STD-3 | v0.1.17 | cx-pkgs std/text: copy cx/text incl. subdirectory mem (STD-3) | cc | v/cc | QUEUED | - | - |
