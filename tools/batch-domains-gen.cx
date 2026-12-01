@@ -8,6 +8,14 @@
 typedef struct BgRow {char *id,*entry,*source,*tier,*layer,*object,*domain,*origin,*basis;int owns;} BgRow;
 typedef struct BgData {BdomRules rules;char *registry,*facts;BgRow*rows;int count,automatic,exceptions;char regsha[65],factsha[65],rulesha[65],contractsha[65];} BgData;
 static int bg_fail(char*w,size_t cap,const char*code,const char*id){if(cx_fmt(w,cap,"%s id=%s; add tests/batch-domains.tsv exception only when declarations cannot decide",code,id?id:"-"))return -2;return -1;}
+static void bg_write_error(char *why, size_t cap, const char *code, const char *path, int rc) {
+ char number[32];
+ const char *err = "unknown";
+ /* sy_rename can return -1 on products whose rename wrapper loses errno. */
+ if(rc < -1 && !cx_fmt(number,sizeof number,"%d",-rc)) err = number;
+ if(cx_fmt(why,cap,"%s errno=%s rc=%d id=%s",code,err,rc,path))
+  fprintf(stderr,"BATCH_DOMAINS\tWRITE_ERROR\t%s errno=%s rc=%d id=%s\n",code,err,rc,path);
+}
 static int bg_path(char*out,size_t cap,const char*root,const char*path){return path[0]=='/'?cx_fmt(out,cap,"%s",path):cx_fmt(out,cap,"%s/%s",root,path);}
 static char*bg_read(const char*path,size_t*n,char*w,size_t cap){char*b=cx_read(path,n);if(!b){bg_fail(w,cap,"read",path);return 0;}if(!*n||*n>8388608||strlen(b)!=*n||b[*n-1]!='\n'){mm_free(b);bg_fail(w,cap,"size-or-newline",path);return 0;}return b;}
 static int bg_fields(char*p,char**v,int want){int n=1;v[0]=p;for(char*q=p;*q;q++){if(*q=='\r')return 0;if(*q=='\t'){*q=0;if(n==want)return 0;v[n++]=q+1;}}if(n!=want)return 0;for(int i=0;i<n;i++)if(!*v[i])return 0;return 1;}
@@ -58,10 +66,10 @@ int main(int argc,char**argv){
  const char*root=".",*emit=0;int write=-1,dump=0;for(int a=1;a<argc;a++){if(!strcmp(argv[a],"--write")&&write<0)write=1;else if(!strcmp(argv[a],"--check")&&write<0)write=0;else if(!strcmp(argv[a],"--dump"))dump=1;else if(!strcmp(argv[a],"--root")&&a+1<argc)root=argv[++a];else if(!strcmp(argv[a],"--emit")&&a+1<argc){emit=argv[++a];write=2;}else return 2;}
  if(write<0||(write==1&&dump)){fprintf(stderr,"usage: batch-domains-gen --write|--check|--emit PATH [--root DIR] [--dump]\n");return 2;}
  BgData d;char why[1200]={0},path[8192];int rc=bg_load(root,&d,why,sizeof why);size_t n=0;char*out=0;if(!rc){out=bg_render(&d,&n,why,sizeof why);if(!out)rc=-1;}
- if(!rc&&write==2){rc=sy_write_atomic(emit,out,n,0644);if(rc)bg_fail(why,sizeof why,"emit-write",emit);}
+ if(!rc&&write==2){rc=sy_write_atomic(emit,out,n,0644);if(rc)bg_write_error(why,sizeof why,"emit-write",emit,rc);}
  else{
   if(!rc&&bg_path(path,sizeof path,root,"tests/batch-domain-index.tsv"))rc=-1;
-  if(!rc&&write==1){rc=sy_write_atomic(path,out,n,0644);if(rc)bg_fail(why,sizeof why,"index-write",path);}
+  if(!rc&&write==1){rc=sy_write_atomic(path,out,n,0644);if(rc)bg_write_error(why,sizeof why,"index-write",path,rc);}
   else if(!rc){size_t an=0;char*actual=cx_read(path,&an);if(!actual||an!=n||memcmp(out,actual,n))rc=bg_fail(why,sizeof why,"index-drift",path);mm_free(actual);}
  }
  if(rc)fprintf(stderr,"BATCH_DOMAINS\tREFUSE\t%s\n",why);else if(write!=2){FILE*f=dump?stderr:stdout;fprintf(f,"BATCH_DOMAINS\t%s\tclassified=%d\tautomatic=%d\texplicit=%d\tmissing=0\texecuted_batches=0\n",write?"WROTE":"OK",d.count,d.automatic,d.exceptions);for(int k=0;k<6;k++){int total=0;for(int i=0;i<d.count;i++)if(bdom_kind(d.rows[i].domain)==k)total++;fprintf(f,"BATCH_DOMAIN\t%s\tbatches=%d\n",bdom_name(k),total);}if(dump)fwrite(out,1,n,stdout);}
