@@ -1,6 +1,6 @@
 # 单元名册
 
-所有者 2026-12-01 令:plans 下不再用 tsv,单元名册以本表为准(取代 plans/v01x-units.tsv,读者改读本表由 cdx-devsvc 落地)。列:id | ver | goal | owner | branch | state | waits_on | last_sha。
+单元名册以本 Markdown 表为准。开发服务按单元查属主和分支，冻结就绪看板按版本读取状态和依赖。
 
 | id | ver | goal | owner | branch | state | waits_on | last_sha |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -36,9 +36,9 @@
 | U15-1 | 15 | m20, m54 guests | ccogweco | - | QUEUED | - | - |
 | U15-2 | 15 | split plan table | agy-h | - | QUEUED | - | - |
 | U15-3 | 15 | split by plan + replay | agy-h | - | QUEUED | U15-2 | - |
-| U16-1 | 16 | per-function profile | agyneon | - | QUEUED | machine free | - |
-| U16-2 | 16 | sha guest + diff oracle | agyneon3 | - | QUEUED | - | - |
-| U16-3 | 16 | other cold guests | - | - | WAIT | U16-1 data | - |
+| U16-1 | v0.1.17 | per-function profile | agyneon | - | QUEUED | machine free | - |
+| U16-2 | v0.1.17 | sha guest + diff oracle | agyneon3 | - | QUEUED | - | - |
+| U16-3 | v0.1.17 | other cold guests | - | - | WAIT | U16-1 data | - |
 | U17-1 | 17 | stateful guest ABI probe | agyneon2 | - | WAIT | I3 TODO-U17 clauses | - |
 | U18-1 | 18 | check-v01x-exit + stay-native gen | ccogweco | w/ccogweco-u18-1-exit | DOING | - | - |
 | U18-2 | 18 | six-target executor measurement | agy-h | - | WAIT | U11-1 landed | - |
@@ -76,10 +76,10 @@
 | V16-landlock | v0.1.16 | Landlock L0 v2 reconstruction (source patch 9e9aa7a4) after the toolsreg lane deferral | cdx | w/cdx-archive-refs | DONE | toolsreg lane deferral merged into v0.1.16 | ae2b1eff6 |
 | V16-release-post-backup | v0.1.16 | release-post step 3 backup-evidence precondition | cdx | w/cdx-release-post-backup | DONE | - | 46d33ee32 |
 | V16-prerun-policy | v0.1.16 | prerun allowlist expiry rule and previous-public registration check | cdx | w/cdx-prerun-policy | DONE | - | 285903cd9 |
-| V16-devsvc-branches | v0.1.16 | devsvc per-window branch default base and integrator-only version worktree | cdx-devsvc | v/cdx-devsvc | DOING | - | - |
-| V16-devsvc-deferred-freeze | v0.1.16 | 冻结前核对已合入窗口的延期账本和验收树，拒绝待核销记录 | cdx-devsvc | - | QUEUED | V16-devsvc-branches | - |
-| V16-devsvc-lane-facts | v0.1.16 | 补齐窗口头文件事实门的检查或延期，并在集成合并验证 | cdx-devsvc | - | QUEUED | V16-devsvc-branches | - |
-| V16-devsvc-lane-toolsreg | v0.1.16 | 窗口新工具携带登记事实，集成投影并核对工具清单与分片 | cdx-devsvc | - | QUEUED | V16-devsvc-branches | - |
+| V16-devsvc-branches | v0.1.16 | devsvc per-window branch default base and integrator-only version worktree | cdx-devsvc | v/cdx-devsvc | DONE | - | de1cb91b7 |
+| V16-devsvc-deferred-freeze | v0.1.16 | 冻结前核对已合入窗口的延期账本和验收树，拒绝待核销记录 | cdx-devsvc | - | DONE | - | 348dda1d6 |
+| V16-devsvc-lane-facts | v0.1.16 | 补齐窗口头文件事实门的检查或延期，并在集成合并验证 | cdx-devsvc | - | DONE | - | d9a05823b |
+| V16-devsvc-lane-toolsreg | v0.1.16 | 窗口新工具携带登记事实，集成投影并核对工具清单与分片 | cdx-devsvc | - | DOING | - | - |
 | V16-prerun-pack | v0.1.16 | prerun parallel-8 outer 58 s window packing, runnerprep cap, prerun STOP alert (root cause of W0160/W0162/W0169/W0219/W0227 rc=124) | cc3 | w/cc3-prerun-pack | DONE | - | ce10124d2 |
 | V16-preflight-rearm | v0.1.16 | freeze-aware preflight, owner RE-ARM verb, retire three win-arm64 allowlist rows | cdx-b | w/cdx-b-preflight-rearm | DONE | - | 4e4306403 |
 | V17-prep-stateful-guest | v0.1.16 | v0.1.17 stateful guest plan: unit list, dependencies on v0.1.16 deliverables, what can start now | cdx-c | w/cdx-c-prep-stateful-guest | DONE | - | c3d2fb262 |
@@ -95,7 +95,7 @@
 | V16-prerun-evidence-load | v0.1.16 | record load average, running tasks and concurrent batch count per window in strict evidence so the UNPROVEN contention cause in 0.1.15 windows can be answered next time | cc3 | w/cc3-prerun-evidence-load | DONE | - | 7591ed564 |
 | V16-product-map-install-wiring | v0.1.16 | call the product-map-query --refresh verb after the root swap in release-post step 5 and the root install flow, with fixture | cdx | w/cdx-product-map-install-wiring | DONE | V16-product-map-root-refresh merged | 1e6acae3a |
 | V16-chain-ready-mixed-lane-fixture | v0.1.16 | deterministic preparation failure before real child rc and stderr capture within 55 s (p1-mixed-lane assertion is a judge control today) | cdx | w/cdx-chain-ready-mixed-lane-fixture | DONE | - | 60bc8da79 |
-| V16-install-order-audit | v0.1.16 | read-only audit: list every release-post and root-install step that changes shared root bytes and which derived or local exports depend on root identity | cdx | v/cdx | QUEUED | - | - |
+| V16-install-order-audit | v0.1.16 | read-only audit: list every release-post and root-install step that changes shared root bytes and which derived or local exports depend on root identity | cdx | v/cdx | DONE | - | /tmp/cdx-work/V16-install-order-audit.md |
 | V16-check-prerun-run-split | v0.1.16 | split prerun-drive-dependent self-test fixtures of check-prerun-run into their own batch so each cold batch is under 40 s | cc3 | w/cc3-check-prerun-run-split | DONE | V16-prerun-evidence-load | c0773e0b6 |
 | V16-root-snapshot-reconcile | v0.1.16 | reproduce changed-root snap-cache-stale on the pinned release route and fix or prove | cdx | w/cdx-root-snapshot-reconcile | DONE | - | 03e4214b7 |
 | V16-derived-query-root-key | v0.1.16 | measure whether a root change can alter generator bytes without changing the generic content-query cache key | cdx | w/cdx-derived-query-root-key | DONE | - | 2994a735d |
