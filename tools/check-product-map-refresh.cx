@@ -1,0 +1,96 @@
+/* tools/check-product-map-refresh.cx -- product check (product-map-query): the local export follows the root.
+ *   sh ./unisacc.com tools/check-product-map-refresh.cx [-- --mutate fresh|norefresh]
+ * Fixture: fake root A (git archive of HEAD) gets its export by --refresh and passes --check; the root is swapped to
+ * B (reserved byte of unisacc.com flipped); the stale export must make --check refuse independent-bytes-mismatch;
+ * --refresh recomputes and --check is green again. Mutants: fresh (no swap: the stale assertion fails),
+ * norefresh (no recompute: the green-after assertion fails).
+ * Ends: CHECK_PRODUCT_MAP_REFRESH<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.netpack
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+#define PW 4400
+static char root[PW], product[PW], fx_root[PW], tree[PW], why[512];
+
+static int run(char **v, const char *cwd, np_result *r) {
+    char *clean[128] = {"env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "-u", "GIT_OBJECT_DIRECTORY", "-u", "GIT_ALTERNATE_OBJECT_DIRECTORIES"};
+    int k = 11;
+    for (int i = 0; v[i] && k < 126; i++) clean[k++] = v[i];
+    clean[k] = 0;
+    if (np_run(clean, cwd, 0, 55, r, why, sizeof why)) return -1;
+    return r->rc;
+}
+static int refuse(const char *why_s) {
+    printf("CHECK_PRODUCT_MAP_REFRESH\tREFUSE\treason=%s\n", why_s);
+    if (fx_root[0]) sy_remove_all(fx_root);
+    return 2;
+}
+static int query(const char *verb, np_result *r) {
+    char qs[PW];
+    cx_fmt(qs, sizeof qs, "%s/tools/product-map-query.cx", root);
+    char *v[] = {"sh", product, qs, "--", "--root", tree, (char *)verb, 0};
+    return run(v, root, r);
+}
+static int has(const char *s, const char *needle) {
+    if (!s) return 0;
+    size_t sl = strlen(s), nl = strlen(needle);
+    for (size_t i = 0; i + nl <= sl; i++) if (mm_same(s + i, needle, nl)) return 1;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int mut_fresh = 0, mut_norefresh = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc) {
+            i++;
+            if (!strcmp(argv[i], "fresh")) mut_fresh = 1;
+            else if (!strcmp(argv[i], "norefresh")) mut_norefresh = 1;
+            else return refuse("usage-unknown-mutation");
+        } else printf("CHECK_PRODUCT_MAP_REFRESH\tNOTE\tignored-argument=%s\n", argv[i]);
+    }
+    if (sy_cwd(root, sizeof root) < 0 || sy_realpath("unisacc.com", product, sizeof product) < 0) return refuse("cwd-or-product");
+    if (cx_fmt(fx_root, sizeof fx_root, "%s/product-map-refresh-XXXXXX", sy_tmpdir()) || !mkdtemp(fx_root)) { fx_root[0] = 0; return refuse("tmpdir"); }
+    char archive[PW], entry[PW];
+    if (cx_fmt(tree, sizeof tree, "%s/tree", fx_root) || cx_fmt(archive, sizeof archive, "%s/input.tar", fx_root) ||
+        cx_fmt(entry, sizeof entry, "%s/unisacc.com", tree) || sy_mkdir(tree, 0700)) return refuse("fixture-paths");
+    np_result r = {0};
+    char *pack[] = {"git", "archive", "--format=tar", "--output", archive, "HEAD", 0};
+    char *unpack[] = {"tar", "-xf", archive, "-C", tree, 0};
+    char *init[] = {"git", "init", "-q", 0};
+    char *index[] = {"git", "add", "-f", "--", ".", 0};
+    if (run(pack, root, &r) || run(unpack, root, &r) || run(init, tree, &r) || run(index, tree, &r)) return refuse("fixture-tree");
+    np_free(&r);
+    size_t n = 0;
+    char *pb = (char *)cx_read(product, &n);
+    if (!pb || cx_write(entry, pb, n)) return refuse("fixture-entry");
+    free(pb);
+    char mode[PW];
+    cx_fmt(mode, sizeof mode, "%s", "x");
+    /* root A: export and green check */
+    np_result a1 = {0}, a2 = {0}, b1 = {0}, b2 = {0}, b3 = {0};
+    int rc_a1 = query("--refresh", &a1), rc_a2 = query("--check", &a2);
+    ck(rc_a1 == 0 && rc_a2 == 0 && has(a2.out, "PRODUCT_MAP_QUERY_CHECK OK"), "root-a-export-green: --refresh then --check passes on root A");
+    /* swap to root B: flip the reserved byte of unisacc.com (the installed product the export is derived from) */
+    if (!mut_fresh) {
+        size_t m = 0;
+        unsigned char *e = (unsigned char *)cx_read(entry, &m);
+        if (!e || m < 65 || memcmp(e, "MZqFpD='", 8) || e[40] != '.' || e[64] != '\'') return refuse("ape-reserved-header-layout");
+        e[40] = '_';
+        if (sy_write_atomic(entry, e, m, 0700)) return refuse("ape-write");
+        free(e);
+    }
+    int rc_b1 = query("--check", &b1);
+    ck(rc_b1 == 2 && has(b1.err, "independent-bytes-mismatch"), "stale-export-refused: after the root swap --check refuses independent-bytes-mismatch");
+    int rc_b2 = mut_norefresh ? 0 : query("--refresh", &b2);
+    int rc_b3 = query("--check", &b3);
+    ck(rc_b2 == 0 && rc_b3 == 0 && has(b3.out, "PRODUCT_MAP_QUERY_CHECK OK"), "recompute-green: --refresh after the swap makes --check pass");
+    np_free(&a1); np_free(&a2); np_free(&b1); np_free(&b2); np_free(&b3);
+    sy_remove_all(fx_root);
+    printf("CHECK_PRODUCT_MAP_REFRESH\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
