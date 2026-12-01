@@ -1,0 +1,78 @@
+/* tools/check-register-warm.cx -- product check (register): every warm of a batch has its OWN bound, the warms share
+ * only a named total cap, and the warm list / single-warm verbs the merge tool consumes exist.
+ *   sh ./unisacc.com tools/check-register-warm.cx [-- --mutate shared]
+ * Fixture layout: a batch whose check names two tools; the layout launcher is a stub that takes 3 s per warm, the warm
+ * bound is 5 s and the total cap 30 s (nine seconds of warms exceed one shared 5 s but not the own bounds).
+ * Mutant shared restores the old shared deadline (UNISACC_REGISTER_WARM_SHARED=1): the batch no longer completes.
+ * Ends: CHECK_REGISTER_WARM<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.ckrun
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+#define PW 4400
+#define OUT 32768
+
+static int has(const char *s, const char *needle) {
+    if (!s) return 0;
+    size_t sl = strlen(s), nl = strlen(needle);
+    for (size_t i = 0; i + nl <= sl; i++) if (mm_same(s + i, needle, nl)) return 1;
+    return 0;
+}
+static int refuse(const char *why) {
+    printf("CHECK_REGISTER_WARM\tREFUSE\treason=%s\n", why);
+    return 2;
+}
+static int put(const char *dir, const char *rel, const char *text) {
+    char p[PW];
+    if (cx_fmt(p, sizeof p, "%s/%s", dir, rel)) return 1;
+    return cx_write(p, text, strlen(text));
+}
+
+int main(int argc, char **argv) {
+    int mut = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc && !strcmp(argv[i + 1], "shared")) { mut = 1; i++; }
+        else printf("CHECK_REGISTER_WARM\tNOTE\tignored-argument=%s\n", argv[i]);
+    }
+    char cwd[PW], base[PW], work[PW], lay[PW], p[PW], cmd[8192], out[OUT];
+    if (!getcwd(cwd, sizeof cwd)) return refuse("getcwd");
+    if (sr_default("check-register-warm", base, sizeof base) || (mkdir(base, 0700) != 0 && errno != EEXIST)) return refuse("session-root");
+    if (cx_fmt(work, sizeof work, "%s/crw-%d", base, (int)getpid()) || (mkdir(work, 0700) != 0 && errno != EEXIST)) return refuse("work");
+    cx_fmt(lay, sizeof lay, "%s/lay", work);
+    mkdir(lay, 0700);
+    cx_fmt(p, sizeof p, "%s/tests", lay); mkdir(p, 0700);
+    cx_fmt(p, sizeof p, "%s/tools", lay); mkdir(p, 0700);
+    if (put(lay, "tests/batches.tsv", "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+                "wb\tIMPLEMENTED\tproduct\ttools/check-wb.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-wb.cx\t-\tproduct.wb\trc0:X\tproduct\tcommit\n") ||
+        put(lay, "tests/coverage.tsv", "product.wb\tproduct\tIMPLEMENTED_SEPARATE_BATCH\twarm fixture\ttools/ta.cx tools/tb.cx tools/check-wb.cx\n") ||
+        put(lay, "tools/check-wb.cx", "/* runs tools/ta.cx and tools/tb.cx */\nint main(void){return 0;}\n") ||
+        put(lay, "tools/ta.cx", "int main(void){return 0;}\n") || put(lay, "tools/tb.cx", "int main(void){return 0;}\n") ||
+        put(lay, "unisacc.com", "#!/bin/sh\nsleep 3\nexit 0\n")) return refuse("fixture-write");
+    const char *envs = mut ? "UNISACC_REGISTER_WARM_SHARED=1 UNISACC_REGISTER_SHARED_S=5 " : "";
+    const char *bounds = "UNISACC_REGISTER_WARM_BOUND_S=5 UNISACC_REGISTER_PREPARE_CAP_S=30";
+    cx_fmt(cmd, sizeof cmd, "env %s sh '%s/unisacc.com' '%s/tools/register.cx' -- --warm-list '%s' wb", bounds, cwd, cwd, lay);
+    int rc = ckk_sh("check-register-warm", cmd, out, OUT);
+    ck(rc == 0 && has(out, "REGISTER_WARM_SOURCE\tid=wb\tindex=0\tsource=tools/check-wb.cx") && has(out, "index=1\tsource=tools/ta.cx") &&
+       has(out, "index=2\tsource=tools/tb.cx") && has(out, "REGISTER_WARM_COUNT\tid=wb\tcount=3\twarm_bound_s=5\tprepare_cap_s=30"),
+       "warm-list: entry first, then the named tools, with the warm bound and the total cap");
+    cx_fmt(cmd, sizeof cmd, "env %s %s sh '%s/unisacc.com' '%s/tools/register.cx' -- --warm-batch '%s' wb", envs, bounds, cwd, cwd, lay);
+    rc = ckk_sh("check-register-warm", cmd, out, OUT);
+    ck(rc == 0 && has(out, "REGISTER_WARM_DONE\tid=wb\tindex=2\tsource=tools/tb.cx") && has(out, "REGISTER_WARM_RESULT\tid=wb\trc=0"),
+       "own-bound-per-warm: three 3 s warms (9 s) complete under a 5 s warm bound each");
+    cx_fmt(cmd, sizeof cmd, "env %s sh '%s/unisacc.com' '%s/tools/register.cx' -- --warm-one '%s' wb 2", bounds, cwd, cwd, lay);
+    rc = ckk_sh("check-register-warm", cmd, out, OUT);
+    ck(rc == 0 && has(out, "REGISTER_WARM_DONE\tid=wb\tindex=2\t") && !has(out, "REGISTER_WARM_DONE\tid=wb\tindex=0\t"),
+       "warm-one: only the requested source is warmed");
+    cx_fmt(cmd, sizeof cmd, "env UNISACC_REGISTER_WARM_BOUND_S=5 UNISACC_REGISTER_PREPARE_CAP_S=4 sh '%s/unisacc.com' '%s/tools/register.cx' -- --warm-batch '%s' wb", cwd, cwd, lay);
+    rc = ckk_sh("check-register-warm", cmd, out, OUT);
+    ck(rc != 0 && !has(out, "REGISTER_WARM_DONE\tid=wb\tindex=2\t"), "total-cap-bounds-the-sum: a 4 s total cap stops the third warm");
+    sy_remove_all(work);
+    printf("CHECK_REGISTER_WARM\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
