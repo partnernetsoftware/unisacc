@@ -14,11 +14,25 @@
 typedef struct {
     char top[1024], gate[32], tree[41], head[41], certified[41];
     long offset;
-    int found, bad_digest, verified, full_gate;
+    int found, bad_digest, verified, full_gate, tip_receipt;
 } DrRow;
 
 static int dr_hex(const char *s, int n) {
     return strlen(s) == n && strspn(s, "0123456789abcdef") == n;
+}
+
+const char *dr_full_command(const char *gate) {
+    if (tx_eqz(gate, "derive")) return "sh ./unisacc.com tools/derive.cx -- --check";
+    if (tx_eqz(gate, "genall")) return "sh ./unisacc.com tools/gen-all-check.cx -- --root .";
+    return 0;
+}
+
+int dr_tip_detail(const char *gate, const char *tree, const char *detail) {
+    char expected[192];
+    const char *command = dr_full_command(gate);
+    return command && dr_hex(tree, 40) &&
+           !cx_fmt(expected, sizeof expected, "verified_deferred_tree=%s cmd=%s", tree, command) &&
+           tx_eqz(expected, detail);
 }
 
 static int dr_read(const char *path, unsigned char **out, int64_t *n) {
@@ -60,8 +74,9 @@ static int dr_find(const unsigned char *bytes, long size, const char *key, DrRow
                     !dr_hex(found->tree, 40) || !dr_hex(found->head, 40)) return 1;
                 found->found = 1;
                 found->offset = at;
-                found->verified = dr_one(line, n, 0, "VERIFIED") &&
-                                  dr_one(line, n, 4, "VERIFY_DEFERRED_PASS");
+                found->tip_receipt = dr_one(line, n, 0, "VERIFIED") && dr_one(line, n, 4, "VERIFY_TIP_PASS");
+                found->verified = found->tip_receipt || (dr_one(line, n, 0, "VERIFIED") &&
+                                  dr_one(line, n, 4, "VERIFY_DEFERRED_PASS"));
                 if (!found->verified && !dr_one(line, n, 0, "DEFERRED")) return 1;
                 if (found->verified) {
                     char detail[384];
@@ -78,6 +93,7 @@ static int dr_find(const unsigned char *bytes, long size, const char *key, DrRow
                          tx_eqz(suffix, " cmd=sh ./unisacc.com tools/derive.cx -- --check")) ||
                         (tx_eqz(found->gate, "genall") &&
                          tx_eqz(suffix, " cmd=sh ./unisacc.com tools/gen-all-check.cx -- --root ."));
+                    if (found->tip_receipt && (!found->full_gate || !tx_eqz(found->certified, found->tree))) return 1;
                 }
             } else if (pass) {
                 if (dr_field(line, n, 2, scope, sizeof scope)) return 1;
@@ -359,6 +375,39 @@ static const char *dr_unshipped(const char *root, const DrRow *origin,
     return reason;
 }
 
+static int dr_witness(const unsigned char *rows, const DrRow *proof) {
+    if (proof->tip_receipt) return 1;
+    for (long at = 0; at < proof->offset;) {
+        const char *row = (const char *)rows + at;
+        long n = tx_chr(row, proof->offset - at, '\n');
+        if (n <= 0) return 0;
+        if (dr_one(row, n, 0, "DEFERRED") && dr_one(row, n, 2, proof->top) &&
+            dr_one(row, n, 3, proof->gate) && dr_one(row, n, 5, proof->certified)) return 1;
+        at += n + 1;
+    }
+    return 0;
+}
+
+static int dr_final_gate(const unsigned char *rows, long size, const char *scope,
+                         const char *gate, const char *tip_tree, const char *tip,
+                         const char *root, long deadline) {
+    for (long at = 0; at < size && sy_now_ms() < deadline;) {
+        const char *row = (const char *)rows + at;
+        long n = tx_chr(row, size - at, '\n');
+        if (n <= 0) return 0;
+        at += n + 1;
+        if (!dr_one(row, n, 0, "VERIFIED") || !dr_one(row, n, 2, scope) ||
+            !dr_one(row, n, 3, gate) || !dr_one(row, n, 5, tip_tree)) continue;
+        char key[65], commit[41];
+        DrRow proof = {0};
+        if (dr_field(row, n, 8, key, sizeof key) || !dr_hex(key, 64) ||
+            dr_find(rows, size, key, &proof) || proof.bad_digest || !proof.full_gate ||
+            !dr_witness(rows, &proof)) continue;
+        if (!dr_commit(root, tip, &proof, commit, deadline) && tx_eqz(commit, tip)) return 1;
+    }
+    return 0;
+}
+
 static const char *dr_bind(const char *root, const char *common, const char *key, const char *verify,
                            const char *tip, char *line, size_t cap, const char *version,
                            const char *classification, long deadline) {
@@ -384,31 +433,32 @@ static const char *dr_bind(const char *root, const char *common, const char *key
     reason = "ledger-anchor-invalid";
     if (dr_path_scope(root, common, version, origin.top, deadline) ||
         (!tx_eqz(origin.top, proof.top) && dr_path_scope(root, common, version, proof.top, deadline))) goto done;
-    int has_witness = 0;
-    for (long at = 0; at < proof.offset;) {
-        const char *row = (const char *)rows + at;
-        long n = tx_chr(row, proof.offset - at, '\n');
-        if (n <= 0) break;
-        if (dr_one(row, n, 0, "DEFERRED") && dr_one(row, n, 2, proof.top) &&
-            dr_one(row, n, 3, proof.gate) && dr_one(row, n, 5, proof.certified)) {
-            has_witness = 1;
-            break;
-        }
-        at += n + 1;
-    }
     reason = "verified-witness-unbound";
-    if (!has_witness) goto done;
+    if (!dr_witness(rows, &proof)) goto done;
     reason = "verified-commit-unlanded";
     if (dr_commit(root, tip, &proof, commit, deadline)) goto done;
     reason = "final-tip-required";
     if (cx_fmt(version_scope, sizeof version_scope, "%s/.claude/worktrees/v%s", root, version)) goto done;
     int evolved = tx_eqz(classification, "evolved-path");
     int unshipped = tx_eqz(classification, "not-in-tip-history");
-    if ((unshipped || !tx_eqz(origin.top, proof.top)) &&
-        (!tx_eqz(commit, tip) || (!tx_eqz(proof.top, root) && !tx_eqz(proof.top, version_scope)))) goto done;
+    if (!tx_eqz(proof.top, root) && !tx_eqz(proof.top, version_scope)) goto done;
+    if (!tx_eqz(commit, tip) && (unshipped || !dr_preserved(root, &origin, commit, deadline))) goto done;
+    char tip_spec[49], tip_tree[41];
+    if (cx_fmt(tip_spec, sizeof tip_spec, "%s^{tree}", tip)) goto done;
+    char *tree_args[] = {"git", "-C", (char *)root, "rev-parse", "--verify", tip_spec, 0};
+    char *tree_out = 0;
+    size_t tree_size = 0;
+    int tree_ok = !dr_git(tree_args, &tree_out, &tree_size, deadline) && tree_size == 41 &&
+                  tree_out[40] == '\n' && !tx_copy(tip_tree, sizeof tip_tree, tree_out, 40) && dr_hex(tip_tree, 40);
+    mm_free(tree_out);
+    if (!tree_ok) goto done;
+    reason = "verified-gate-set-partial";
+    if ((!tx_eqz(commit, tip) || !proof.full_gate) &&
+        !dr_final_gate(rows, size, proof.top, origin.gate, tip_tree, tip, root, deadline)) goto done;
+    reason = "final-genall-missing";
+    if (tx_eqz(origin.gate, "derive") &&
+        !dr_final_gate(rows, size, proof.top, "genall", tip_tree, tip, root, deadline)) goto done;
     if (unshipped) {
-        reason = "verified-gate-set-partial";
-        if (!proof.full_gate) goto done;
         reason = dr_unshipped(root, &origin, tip, deadline);
         if (reason) goto done;
     } else if (evolved) {
