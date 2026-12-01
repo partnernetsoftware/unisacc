@@ -672,6 +672,26 @@ static int launcher_resume_fixture(void) {
     return ok;
 }
 
+/* A driver stand-in exits 1 after writing STOP.alert into the run dir; the run's final decision must be exit 3. */
+static int alert_fixture(int lock) {
+    char alert_child[4600], window[16] = "";
+    int ac = cx_fmt(alert_child, sizeof alert_child,
+        "%sprintf 'PRERUN_STOP\\tbatch=demo\\tretries=2\\twindow=W0000\\traw=demo\\tFAIL\\n'; exit 1",
+        self_noalert ? "" : "printf 'PRERUN_STOP_ALERT\\trc=1\\tnproc=16\\tloadavg_running_total=0.1 0.1 0.1 1/100 1\\tout=x\\n' > \"$ALERT_OUT/STOP.alert\"; ");
+    char *alert_run[] = {"sh", "-c", alert_child, 0};
+    int ar = ac || sy_setenv("ALERT_OUT", out, 1) ? -1 : stream_driver(alert_run, lock, 5, window);
+    (void)sy_unsetenv("ALERT_OUT");
+    return ar == 1 && finish_rc(ar) == PR_RC_ALERT;
+}
+static int alert_self_test(void) {
+    int lock, ok = 0;
+    if (sy_mkdtemp(sy_tmpdir(), "check-prerun-alert-", out, sizeof out)) return 2;
+    lock = pm_lock(out, -1, 0);
+    if (lock >= 0) { ok = alert_fixture(lock); sy_close(lock); }
+    printf("%s\tstop-alert-final-summary-exit-3\n", ok ? "PASS" : "FAIL");
+    (void)sy_remove_all(out);
+    return ok ? 0 : 1;
+}
 static int self_test(void) {
     static const char rev[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     char sha[65] = {0};
@@ -711,17 +731,7 @@ static int self_test(void) {
     fixture_result("stream-keeps-stop-and-inherits-lock", lock >= 0 &&
         stream_driver(progress_child, lock, 5, window) == 1 &&
         !strcmp(window, "W0000") && !strcmp(stop_id, "demo"), &failed);
-    {
-        char alert_child[4600];
-        window[0] = 0;
-        int ac = cx_fmt(alert_child, sizeof alert_child,
-            "%sprintf 'PRERUN_STOP\\tbatch=demo\\tretries=2\\twindow=W0000\\traw=demo\\tFAIL\\n'; exit 1",
-            self_noalert ? "" : "printf 'PRERUN_STOP_ALERT\\trc=1\\tnproc=16\\tloadavg_running_total=0.1 0.1 0.1 1/100 1\\tout=x\\n' > \"$ALERT_OUT/STOP.alert\"; ");
-        char *alert_run[] = {"sh", "-c", alert_child, 0};
-        int ar = ac || sy_setenv("ALERT_OUT", out, 1) ? -1 : stream_driver(alert_run, lock, 5, window);
-        (void)sy_unsetenv("ALERT_OUT");
-        fixture_result("stop-alert-final-summary-exit-3", ar == 1 && finish_rc(ar) == PR_RC_ALERT, &failed);
-    }
+    fixture_result("stop-alert-final-summary-exit-3", alert_fixture(lock), &failed);
     if (lock >= 0) sy_close(lock);
     fixture_result("unlisted-red-stops", !mark_window("W0000") && sy_exists(mark) == 0, &failed);
     if (cx_fmt(policy[0].id, sizeof policy[0].id, "demo") ||
@@ -802,6 +812,7 @@ static int self_test(void) {
 }
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--stamp-policy-row")) return stamp_policy_row(argv[2], argv[3]);
+    if (argc >= 2 && !strcmp(argv[1], "--alert-self-test")) { self_noalert = argc == 3 && !strcmp(argv[2], "--noalert"); return alert_self_test(); }
     if (argc == 3 && !strcmp(argv[1], "--self-test") && !strcmp(argv[2], "--noalert")) { self_noalert = 1; return self_test(); }
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     const char *root_arg = 0, *out_arg = 0, *candidate = 0, *ver = 0;
