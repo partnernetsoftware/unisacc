@@ -1,0 +1,115 @@
+#pragma cx use cxlib.ckrun
+#pragma cx use cxlib.sessionroot
+#pragma cx use dv.worktreeadopt
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sha
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static int check_git(const char *top, const char *verb, const char *a,
+                     const char *b, const char *c, const char *d) {
+    char *argv[] = {"git", "-C", (char *)top, "-c", "core.hooksPath=/dev/null",
+                    "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", (char *)verb,
+                    (char *)a, (char *)b, (char *)c, (char *)d, 0};
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(argv, 5, &out, &n);
+    if (out) mm_free(out);
+    return rc;
+}
+
+static int seed(const char *top, char *line, size_t cap) {
+    char body[1500], input[1600], hash[65];
+    const char oid[] = "1111111111111111111111111111111111111111";
+    char zero[65];
+    memset(zero, '0', sizeof zero - 1);
+    zero[sizeof zero - 1] = 0;
+    return cx_fmt(body, sizeof body, "%s\t900\t%s\tderive\tintegrator-derived\t%s\t%s\t-",
+                  "DEFERRED", top, oid, oid) ||
+           cx_fmt(input, sizeof input, "%s\t%s", zero, body) ||
+           sy_sha256_hex(input, strlen(input), hash) ||
+           cx_fmt(line, cap, "%s\t%s\n", body, hash);
+}
+
+static int run_adopt(const char *program, const char *old, const char *current, char **out) {
+    char *argv[] = {(char *)program, "worktree", "adopt", (char *)old, (char *)current, 0};
+    size_t n = 0;
+    return cx_runv_timeout(argv, 15, out, &n);
+}
+
+static int equals(const char *file, const char *expected) {
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    int ok = !sy_read_file(file, &bytes, &n, 4096) &&
+             tx_same((const char *)bytes, n, expected, strlen(expected));
+    if (bytes) mm_free(bytes);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    char root[1024], old[1024], new_top[1024], dir[1024], src[1024], dst[1024];
+    char local[1200], mirror[1200], common[1040], archived[1200], receipt[1200], next[1700];
+    char old_row[1700], new_row[1700], *out = 0;
+    wa_receipt proof;
+    int rc = 2;
+    if (argc != 2 || argv[1][0] != '/' || sy_cwd(src, sizeof src) < 0 ||
+        sy_mkdtemp(sy_tmpdir(), "check-worktreeadopt-", root, sizeof root)) return 2;
+    if (cx_fmt(old, sizeof old, "%s/.claude/worktrees/w-alice-unit", root) ||
+        cx_fmt(new_top, sizeof new_top, "%s/.claude/worktrees/v-alice", root) ||
+        cx_fmt(dir, sizeof dir, "%s/build", old) ||
+        cx_fmt(common, sizeof common, "%s/.git", root) ||
+        cx_fmt(mirror, sizeof mirror, "%s/unisacc-deferred-gates.tsv", common) ||
+        cx_fmt(receipt, sizeof receipt, "%s/unisacc-adopt-alice.tsv", common) ||
+        cx_fmt(archived, sizeof archived, "%s/unisacc-adopt-alice.ledger", common) ||
+        cx_fmt(local, sizeof local, "%s/build/deferred-gates.tsv", new_top) ||
+        sy_mkdir_all(root, 0700) || check_git(root, "init", "-qb", "main", 0, 0) ||
+        cx_fmt(dst, sizeof dst, "%s/tools", root) || sy_mkdir_all(dst, 0700) ||
+        cx_fmt(dst, sizeof dst, "%s/tools/devsvc-repo.tsv", root) ||
+        cx_fmt(next, sizeof next, "%s/tools/devsvc-repo.tsv", src) ||
+        sy_copy(next, dst, 0600) ||
+        check_git(root, "add", "tools/devsvc-repo.tsv", 0, 0, 0) ||
+        check_git(root, "commit", "-qm", "fixture", 0, 0) ||
+        check_git(root, "worktree", "add", "-qb", "w/alice-unit", old) ||
+        sy_mkdir_all(dir, 0700) || check_git(root, "worktree", "move", old, new_top, 0) ||
+        check_git(new_top, "branch", "-m", "v/alice", 0, 0) ||
+        sy_chdir(new_top) || seed(old, old_row, sizeof old_row) ||
+        seed(new_top, new_row, sizeof new_row) ||
+        sy_write_atomic(local, old_row, strlen(old_row), 0600)) goto done;
+    if (sy_setenv("DEVSVC_OWNER", "bob", 1)) goto done;
+    ckk_ok(run_adopt(argv[1], old, new_top, &out) == 1 && out &&
+           strstr(out, "reason=worktree-identity") && equals(local, old_row),
+           "worktreeadopt.foreign-owner-preserves-ledger");
+    mm_free(out); out = 0;
+    if (sy_setenv("DEVSVC_OWNER", "alice", 1)) goto done;
+    ckk_ok(run_adopt(argv[1], old, new_top, &out) == 1 && out &&
+           strstr(out, "reason=ledger-unmirrored") && equals(local, old_row) &&
+           sy_exists(receipt) == 0, "worktreeadopt.unmirrored-ledger-refused");
+    mm_free(out); out = 0;
+    if (sy_write_atomic(mirror, old_row, strlen(old_row), 0600)) goto done;
+    ckk_ok(run_adopt(argv[1], old, new_top, &out) == 0 && out &&
+           strstr(out, "WORKTREE_ADOPT\talice\t") && sy_exists(local) == 0,
+           "worktreeadopt.real-entry-rotates-only-after-receipt");
+    ckk_ok(wa_load(common, "alice", new_top, &proof) == 1 && proof.rows == 1 &&
+           tx_eqz(proof.old, old) && equals(archived, old_row) && equals(mirror, old_row),
+           "worktreeadopt.receipt-keeps-exact-old-anchor");
+    mm_free(out); out = 0;
+    if (sy_write_atomic(local, new_row, strlen(new_row), 0600) ||
+        sy_append_file(mirror, new_row, strlen(new_row), 0600)) goto done;
+    ckk_ok(run_adopt(argv[1], old, new_top, &out) == 0 && equals(local, new_row),
+           "worktreeadopt.retry-preserves-new-anchor");
+    if (sy_write_atomic(archived, "corrupt\n", 8, 0600)) goto done;
+    ckk_ok(wa_load(common, "alice", new_top, &proof) == -1,
+           "worktreeadopt.reader-refuses-altered-archive");
+    int failed;
+    int total = ckk_okcount(&failed);
+    printf("CHECK_WORKTREEADOPT\tassertions=%d\tfailed=%d\n", total, failed);
+    rc = total != 6 || failed;
+done:
+    if (out) mm_free(out);
+    if (sy_chdir(src) || sy_remove_all(root)) return 2;
+    return rc;
+}
