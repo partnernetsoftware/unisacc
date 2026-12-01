@@ -1,0 +1,91 @@
+/* tools/check-prerun-window-disk.cx -- product check (prerun-drive): a window records the e3cache and run-cache bytes
+ * before and after it (bounded walk, UNMEASURED over the cap).
+ *   sh ./unisacc.com tools/check-prerun-window-disk.cx [-- --mutate nogrowth]
+ * Fixture cache tree (UNISACC_PRERUN_DISK_HOME): e3cache 1000 bytes, run-cache files unisacc-* 500 bytes plus an
+ * unrelated 300 byte file that must not count. The mock window grows e3cache by 2000 bytes; mutant nogrowth does not.
+ * Ends: CHECK_PRERUN_WINDOW_DISK<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.ckrun
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+#define PW 4400
+#define OUT 32768
+
+static int has(const char *s, const char *needle) {
+    if (!s) return 0;
+    size_t sl = strlen(s), nl = strlen(needle);
+    for (size_t i = 0; i + nl <= sl; i++) if (mm_same(s + i, needle, nl)) return 1;
+    return 0;
+}
+static int refuse(const char *why) {
+    printf("CHECK_PRERUN_WINDOW_DISK\tREFUSE\treason=%s\n", why);
+    return 2;
+}
+static int blob(const char *path, size_t n) {
+    char *b = (char *)mm_alloc(n);
+    if (!b) return 1;
+    memset(b, 'x', n);
+    int rc = cx_write(path, b, n);
+    mm_free(b);
+    return rc;
+}
+static int run_window(const char *cwd, const char *work, const char *plan, const char *mock, const char *envpre, char *out) {
+    char cmd[8192];
+    cx_fmt(cmd, sizeof cmd, "%s sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
+           envpre, cwd, cwd, work, plan, mock);
+    return ckk_sh("check-prerun-window-disk", cmd, out, OUT);
+}
+
+int main(int argc, char **argv) {
+    int mut = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc && !strcmp(argv[i + 1], "nogrowth")) { mut = 1; i++; }
+        else printf("CHECK_PRERUN_WINDOW_DISK\tNOTE\tignored-argument=%s\n", argv[i]);
+    }
+    char cwd[PW], base[PW], work[PW], ids[PW], mock[PW], plan[PW], home[PW], e3[PW], p[PW], pre[PW * 2], out[OUT];
+    if (!getcwd(cwd, sizeof cwd)) return refuse("getcwd");
+    if (sr_default("check-prerun-window-disk", base, sizeof base) || (mkdir(base, 0700) != 0 && errno != EEXIST)) return refuse("session-root");
+    if (cx_fmt(work, sizeof work, "%s/cwd-%d", base, (int)getpid()) || (mkdir(work, 0700) != 0 && errno != EEXIST)) return refuse("work");
+    cx_fmt(ids, sizeof ids, "%s/ids.txt", work); cx_fmt(mock, sizeof mock, "%s/mock.sh", work); cx_fmt(plan, sizeof plan, "%s/plan", work);
+    cx_fmt(home, sizeof home, "%s/home", work); cx_fmt(e3, sizeof e3, "%s/.cache/unisacc/e3cache", home);
+    cx_fmt(p, sizeof p, "%s/.cache", home); mkdir(home, 0700); mkdir(p, 0700);
+    cx_fmt(p, sizeof p, "%s/.cache/unisacc", home); mkdir(p, 0700); mkdir(e3, 0700);
+    cx_fmt(p, sizeof p, "%s/a", e3); if (blob(p, 1000)) return refuse("fixture-write");
+    cx_fmt(p, sizeof p, "%s/b", e3); if (blob(p, 10)) return refuse("fixture-write");
+    cx_fmt(p, sizeof p, "%s/.cache/unisacc/unisacc-x", home); if (blob(p, 500)) return refuse("fixture-write");
+    cx_fmt(p, sizeof p, "%s/.cache/unisacc/other", home); if (blob(p, 300)) return refuse("fixture-write");
+    if (cx_write(ids, "p1\n", 3)) return refuse("fixture-write");
+    char ms[2000];
+    cx_fmt(ms, sizeof ms,
+        "#!/bin/sh\nout=$5\n%s"
+        "printf '# devsvc qualify\\n' > \"$out\"\n"
+        "printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' >> \"$out\"\n"
+        "printf 'p1\\tproduct-qualification\\tPASS\\t0\\taaa\\t50\\t1.0\\t0\\t-\\n' >> \"$out\"\n"
+        "printf 'RAW\\tBATCH_RUN\\tid=p1\\tstatus=PASS\\trc=0\\tcandidate=aaa\\n' >> \"$out\"\nexit 0\n",
+        mut ? "sleep 3\n" : "sleep 1\nhead -c 2000 /dev/zero >> \"$UNISACC_PRERUN_DISK_HOME/.cache/unisacc/e3cache/a\"\nsleep 2\n");
+    if (cx_write(mock, ms, strlen(ms))) return refuse("fixture-write");
+    cx_fmt(pre, sizeof pre, "UNISACC_PRERUN_DISK_INTERVAL_MS=500 UNISACC_PRERUN_DISK_HOME='%s'", home);
+    char cmd[8192];
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0", cwd, cwd, ids, plan);
+    if (ckk_sh("check-prerun-window-disk", cmd, out, OUT) != 0) return refuse("plan");
+    int rc = run_window(cwd, work, plan, mock, pre, out);
+    ck(rc == 0 && has(out, ";disk_first=e3cache_bytes=1010;runcache_bytes=500") && has(out, ";disk_last=e3cache_bytes=3010;runcache_bytes=500"),
+       "window-records-disk-growth: first 1010/500 and last 3010/500 (unrelated cache files not counted, growth measured)");
+    /* a cap of one entry makes the walk UNMEASURED, never a partial number */
+    cx_fmt(pre, sizeof pre, "UNISACC_PRERUN_DISK_INTERVAL_MS=500 UNISACC_PRERUN_DISK_HOME='%s' UNISACC_PRERUN_DISK_CAP_ENTRIES=1", home);
+    char plan2[PW];
+    cx_fmt(plan2, sizeof plan2, "%s/plan2", work);
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0", cwd, cwd, ids, plan2);
+    if (ckk_sh("check-prerun-window-disk", cmd, out, OUT) != 0) return refuse("plan2");
+    rc = run_window(cwd, work, plan2, mock, pre, out);
+    ck(rc == 0 && has(out, ";disk_first=e3cache_bytes=UNMEASURED;"), "cap-gives-unmeasured: over the entry cap the value is UNMEASURED");
+    sy_remove_all(work);
+    printf("CHECK_PRERUN_WINDOW_DISK\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
