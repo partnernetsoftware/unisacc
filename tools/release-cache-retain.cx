@@ -16,6 +16,11 @@
  * Execute requires clean main freeze state and a reachable, empty accept-tree registry.
  * Prerun execution selects completed unpinned runs with an existing writer lock.
  * The chain supervisor's locks do not cover the background starter's writes.
+ * With --execute --record-live-receipt --evidence-version VER, reserve a new
+ * receipt in that published version's committed evidence directory, then
+ * write class totals and the outcome after execution. Counts are apparent
+ * bytes removed, not a filesystem free-space delta. An unfinished receipt
+ * has no summary and certifies no deletion. Commit the new TSV for the audit.
  *   release-cache-retain --disk REPO PATH
  * Apparent bytes use lstat; symlinks are never followed during traversal.
  * Git publication/evidence advice is from committed facts and matching local tags.
@@ -346,12 +351,87 @@ static int no_leases(const char *key) {
     return ok;
 }
 
-static int receipt_reason(const char *relative, const Release *rel, long long bytes, int serial, const char *reason) {
-    char dir[CAP], path[CAP], row[CAP], canonical[CAP];
+static int evidence_dir(const Release *rel, char dir[CAP]) {
+    char canonical[CAP];
     sy_stat_t st;
-    if (cx_fmt(dir, sizeof dir, "%s/release/evidence/%s", repo, rel->version) ||
-        sy_lstat(dir, &st) || st.kind != 'd' ||
-        sy_realpath(dir, canonical, sizeof canonical) < 0 || strcmp(dir, canonical) ||
+    return !cx_fmt(dir, CAP, "%s/release/evidence/%s", repo, rel->version) &&
+        !sy_lstat(dir, &st) && st.kind == 'd' &&
+        sy_realpath(dir, canonical, sizeof canonical) >= 0 && !strcmp(dir, canonical);
+}
+
+static int sync_receipt_dir(const char *dir) {
+    int fd = sy_open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    int ok = !sy_fsync(fd);
+    return !sy_close(fd) && ok;
+}
+
+enum { LIVE_PRERUN, LIVE_STALE, LIVE_UNREFERENCED, LIVE_PUBLISHED, LIVE_CLASSES };
+typedef struct { unsigned long long bytes; int count, post_quiet; } LiveClass;
+static LiveClass live_classes[LIVE_CLASSES];
+static int live_requested, live_fd = -1;
+static char live_name[128];
+
+static int live_begin(const Release *destination) {
+    char dir[CAP], path[CAP];
+    if (!evidence_dir(destination, dir) ||
+        cx_fmt(live_name, sizeof live_name, "cache-prune-live-%ld-%d.tsv", now, sy_pid()) ||
+        cx_fmt(path, sizeof path, "%s/%s", dir, live_name)) return 0;
+    live_fd = sy_open_new(path, 0600);
+    if (live_fd < 0) return 0;
+    const char header[] = "# cache-prune-live-v1\n";
+    if (!sy_write_all(live_fd, header, sizeof header - 1) &&
+        !sy_fsync(live_fd) && sync_receipt_dir(dir)) return 1;
+    sy_close(live_fd);
+    live_fd = -1;
+    sy_unlink(path);
+    return 0;
+}
+
+static void live_deleted(int kind, long long bytes, int post_quiet) {
+    if (live_fd < 0) return;
+    LiveClass *r = &live_classes[kind];
+    if (r->bytes > 18446744073709551615ULL - (unsigned long long)bytes) {
+        failures++;
+        return;
+    }
+    r->bytes += (unsigned long long)bytes;
+    r->count++;
+    r->post_quiet += post_quiet;
+}
+
+static int live_finish(const Release *destination) {
+    static const char *classes[LIVE_CLASSES] = {
+        "PRERUN_PUBLISHED_OLD", "STALE_PARTIAL", "UNREFERENCED", "REFERENCED_PUBLISHED_OLD"};
+    static const char *checks[LIVE_CLASSES] = {
+        "writer-lock;identity;complete;inventory;no-pin;freeze;lease;deadline",
+        "writer-lock;identity;inventory;no-pin;age;freeze;lease;deadline",
+        "writer-lock;identity;inventory;no-pin;age;completion-metadata;class;freeze;lease;deadline;quiet-before-delete",
+        "writer-lock;identity;inventory;no-pin;completion-metadata;class;freeze;lease;deadline;quiet-before-delete"};
+    const char columns[] = "class\tdeleted_entries\tdeleted_apparent_bytes\trechecks_passed\tpost_delete_quiet_passes\n";
+    char row[512];
+    int total = 0;
+    int ok = !sy_write_all(live_fd, columns, sizeof columns - 1);
+    for (int i = 0; ok && i < LIVE_CLASSES; i++) {
+        const LiveClass *r = &live_classes[i];
+        total += r->count;
+        ok = !cx_fmt(row, sizeof row, "%s\t%d\t%llu\t%s\t%d\n",
+                     classes[i], r->count, r->bytes, r->count ? checks[i] : "-", r->post_quiet) &&
+            !sy_write_all(live_fd, row, strlen(row));
+    }
+    const char *state = failures ? (total ? "PARTIAL" : "REFUSED") : "COMPLETE";
+    if (ok) ok = !cx_fmt(row, sizeof row, "# outcome=%s\tversion=%s\trevision=%s\tfailed=%d\n",
+                         state, destination->version, revision, failures) &&
+        !sy_write_all(live_fd, row, strlen(row)) && !sy_fsync(live_fd);
+    if (sy_close(live_fd)) ok = 0;
+    live_fd = -1;
+    if (ok) printf("CACHE_PRUNE_LIVE\tversion=%s\tfile=%s\toutcome=%s\n", destination->version, live_name, state);
+    return ok;
+}
+
+static int receipt_reason(const char *relative, const Release *rel, long long bytes, int serial, const char *reason) {
+    char dir[CAP], path[CAP], row[CAP];
+    if (!evidence_dir(rel, dir) ||
         cx_fmt(path, sizeof path, "%s/cache-retention-%ld-%d-%d.tsv", dir, now, sy_pid(), serial) ||
         cx_fmt(row, sizeof row,
                "path\tbytes\treason\tversion\tevidence_revision\n%s\t%lld\t%s\t%s\t%s\n",
@@ -360,11 +440,7 @@ static int receipt_reason(const char *relative, const Release *rel, long long by
     if (fd < 0) return 0;
     int ok = !sy_write_all(fd, row, strlen(row)) && !sy_fsync(fd);
     if (sy_close(fd)) ok = 0;
-    if (ok) {
-        int dir_fd = sy_open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
-        ok = dir_fd >= 0 && !sy_fsync(dir_fd);
-        if (dir_fd >= 0 && sy_close(dir_fd)) ok = 0;
-    }
+    if (ok) ok = sync_receipt_dir(dir);
     if (!ok) sy_unlink(path);
     return ok;
 }
@@ -398,6 +474,7 @@ static void remove_prerun(const char *name, const char *parent, const char *path
         printf("PRUNE\tREFUSE(partial-quarantine)\tprerun/%s\t%s\n", name, q);
         failures++;
     } else {
+        live_deleted(LIVE_PRERUN, inv.bytes, 0);
         printf("PRUNE\tDELETED\tprerun/%s\tbytes=%lld\n", name, inv.bytes);
     }
     sy_close(fd);
@@ -1018,10 +1095,14 @@ static void prune_snapshot(const char *snap, const char *path, const char *name,
         failures++;
     } else {
         printf("SNAP_PRUNE\tDELETED\t%s\tbytes=%lld\n", name, inv.bytes);
-        if (complete && !quiet_producers()) {
+        int post_quiet = complete && quiet_producers();
+        if (complete && !post_quiet) {
             printf("SNAP_PRUNE\tREFUSE(maintenance-changed-after-delete)\t%s\n", name);
             failures++;
         }
+        int live_kind = kind == SC_UNREFERENCED ? LIVE_UNREFERENCED :
+                        kind == SC_PUBLISHED_OLD ? LIVE_PUBLISHED : LIVE_STALE;
+        live_deleted(live_kind, inv.bytes, post_quiet);
     }
 }
 
@@ -1177,6 +1258,9 @@ int main(int argc, char **argv) {
         } else if (execute && !strcmp(argv[at], "--maintenance-window") && !maintenance) {
             maintenance = 1;
             at++;
+        } else if (execute && !strcmp(argv[at], "--record-live-receipt") && !live_requested) {
+            live_requested = 1;
+            at++;
         } else if (execute && at + 1 < argc && !strcmp(argv[at], "--evidence-version") && !receipt_version) {
             receipt_version = argv[at + 1];
             at += 2;
@@ -1187,7 +1271,7 @@ int main(int argc, char **argv) {
     if (family && strcmp(family, "chains") && strcmp(family, "prerun") &&
         strcmp(family, "e3cache") && strcmp(family, "snap")) return 2;
     int snapshots = !family || !strcmp(family, "chains") || !strcmp(family, "snap");
-    if (execute && snapshots && !receipt_version) {
+    if (execute && (snapshots || live_requested) && !receipt_version) {
         puts("CACHE_RETENTION\tREFUSE\tsnapshot-evidence-version-required");
         return 1;
     }
@@ -1212,10 +1296,18 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (live_requested && !live_begin(destination)) {
+        puts("CACHE_PRUNE_LIVE\tREFUSE\topen-receipt");
+        return 1;
+    }
     if (!family || !strcmp(family, "chains")) scan_family(canonical_cache, "chains");
     if (snapshots && !failures) scan_snapshots(canonical_cache, destination);
     if (!family || !strcmp(family, "prerun")) scan_family(canonical_cache, "prerun");
     if (!family || !strcmp(family, "e3cache")) scan_family(canonical_cache, "e3cache");
+    if (live_requested && !live_finish(destination)) {
+        puts("CACHE_PRUNE_LIVE\tREFUSE\tfinish-receipt");
+        failures++;
+    }
     printf("CACHE_RETENTION\t%s\tfailed=%d\tmode=%s\tsource=%s\n", failures ? "REFUSE" : "PASS", failures,
            execute ? "execute" : list_only ? "list" : "dry-run", revision);
     return failures ? 1 : 0;
