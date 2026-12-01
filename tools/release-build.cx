@@ -71,6 +71,7 @@
 #pragma unisa use cxlib.procrun
 #pragma unisa use cxlib.limits
 #pragma unisa use cxlib.chainroot
+#pragma cx use cxlib.chainsnaplock
 #pragma unisa use cxlib.envcompat
 
 #define RB_FILES 128
@@ -1536,11 +1537,41 @@ static void rb_freeze_product(const char *root, const char *dir) {
     sy_printf("release-build\tfreeze-product\trewritten\n");
 }
 
+/* A chain-run child normally reuses an immutable, reader-locked snapshot.
+   A standalone freeze can populate a missing snapshot under the same writer inode. */
+static int rb_snapshot_tape_matches(const char *root, const char *snap) {
+    static const char *names[] = {"tape/tapemode.so", "tape/manifest.tsv"};
+    char src[2][RB_FULL], dst[2][RB_FULL];
+    sy_stat_t a, b;
+    int present = 0;
+    for (int i = 0; i < 2; i++) {
+        if (cx_fmt(src[i], sizeof src[i], "%s/%s", root, names[i]) ||
+            cx_fmt(dst[i], sizeof dst[i], "%s/%s", snap, names[i])) return 0;
+        int sr = sy_lstat(src[i], &a), dr = sy_lstat(dst[i], &b);
+        if (sr == -ENOENT && dr == -ENOENT) continue;
+        if (sr || dr || a.kind != 'f' || b.kind != 'f' || !rb_same_file(src[i], dst[i])) return 0;
+        present++;
+    }
+    return present == 0 || (present == 2 && rb_verify_tape_manifest(src[0], src[1]) == 0);
+}
+
+static int rb_snapshot_product_matches(const char *root, const char *snap) {
+    int layout = pp_layout(root);
+    if (layout < 0 || layout != pp_layout(snap)) return 0;
+    if (layout == PP_APE) return 1; /* csl_status checked build record and launcher. */
+    char a[65], b[65];
+    return !pp_product_digest(root, a) && !pp_product_digest(snap, b) && tx_eqz(a, b);
+}
+
+static int rb_snapshot_ready(const char *root, const char *dir, const char *identity) {
+    return csl_status(dir, root, rb_rev_full, identity) == 1 &&
+           rb_snapshot_product_matches(root, dir) && rb_snapshot_tape_matches(root, dir);
+}
+
 static void rb_freeze(const char *rev, char **root_slot) {
-    char root[RB_FULL], spec[96], dir[RB_FULL], mark[RB_FULL], cmd[2048], got[80], brief[11];
-    char *vp[5], *sh[4];
-    size_t mn;
-    char *marker;
+    char root[RB_FULL], spec[96], dir[RB_FULL], mark[RB_FULL], record[RB_FULL];
+    char got[80], brief[11], identity[9000];
+    char *vp[5];
     int i, n;
     if (!rev || !rev[0] || !root_slot || !*root_slot) rb_die("rev");
     if (sy_realpath(*root_slot, root, RB_FULL) < 0) rb_die("root");
@@ -1564,32 +1595,60 @@ static void rb_freeze(const char *rev, char **root_slot) {
     for (i = 0; i < 10; i++) brief[i] = rb_rev_full[i];
     brief[10] = 0;
     if (cr_snap(root, brief, 1, dir, sizeof dir)) rb_die("path");
-    if (cx_fmt(mark, sizeof mark, "%s/.release-rev", dir)) rb_die("path");
-    marker = cx_read(mark, &mn);
-    if (!(marker && mn >= 40 && mm_same(marker, rb_rev_full, 40))) {
-        if (marker) mm_free(marker);
-        if (sy_exists(dir)) rb_die("snapshot exists without a matching rev marker");
-        {
-            char *mk[] = {"mkdir", "-p", dir, 0};
-            if (rb_pipe("mkdir -p snap", mk, root, 0, 0)) rb_die("snapshot mkdir");
+    if (csl_identity(root, rb_rev_full, identity, sizeof identity) ||
+        cx_fmt(mark, sizeof mark, "%s/.release-rev", dir) ||
+        cx_fmt(record, sizeof record, "%s/.chain-snap", dir)) rb_die("snapshot identity");
+    long until = sy_now_ms() + 2000;
+    int fd = csl_take(dir, rb_rev_full, 1, until);
+    if (fd < 0) rb_die("snapshot reader lock refused");
+    if (!rb_snapshot_ready(root, dir, identity)) {
+        sy_close(fd);
+        fd = csl_take(dir, rb_rev_full, 2, until);
+        if (fd < 0) rb_die("snapshot mutation needs exclusive lock");
+        if (!rb_snapshot_ready(root, dir, identity)) {
+            sy_stat_t st;
+            int present = sy_lstat(dir, &st);
+            if (present == -ENOENT) {
+                char stage[RB_FULL], archive[RB_FULL], owner[RB_FULL], src_receipt[RB_FULL], dst_receipt[RB_FULL];
+                if (cx_fmt(stage, sizeof stage, "%s.partial", dir) ||
+                    cx_fmt(owner, sizeof owner, "%s.owner", stage) ||
+                    cx_fmt(archive, sizeof archive, "%s.archive", stage) ||
+                    sy_lstat(stage, &st) != -ENOENT || sy_lstat(owner, &st) != -ENOENT ||
+                    sy_lstat(archive, &st) != -ENOENT || sy_mkdir(stage, 0700) ||
+                    cx_write(owner, identity, strlen(identity))) rb_die("snapshot partial requires recovery");
+                char *pack[] = {"git", "archive", "--format=tar", "-o", archive, rb_rev_full, 0};
+                char *unpack[] = {"tar", "-xf", archive, "-C", stage, 0};
+                if (rb_pipe("git archive", pack, root, 0, 0) || rb_pipe("extract", unpack, root, 0, 0) ||
+                    sy_unlink(archive) || cx_fmt(mark, sizeof mark, "%s/.release-rev", stage) ||
+                    cx_fmt(record, sizeof record, "%s/.chain-snap", stage) ||
+                    cx_fmt(src_receipt, sizeof src_receipt, "%s/ape-receipt.txt", root) ||
+                    cx_fmt(dst_receipt, sizeof dst_receipt, "%s/ape-receipt.txt", stage))
+                    rb_die("snapshot archive");
+                int sr = sy_lstat(src_receipt, &st);
+                if (sr != -ENOENT && (sr || st.kind != 'f' || sy_copy(src_receipt, dst_receipt, 0644)))
+                    rb_die("snapshot product receipt");
+                rb_freeze_product(root, stage);
+                if (cx_write(mark, rb_rev_full, 40) || cx_write(record, identity, strlen(identity)) ||
+                    !rb_snapshot_ready(root, stage, identity) || sy_rename(stage, dir) || sy_unlink(owner))
+                    rb_die("snapshot publication identity mismatch");
+            } else {
+                size_t mn = 0;
+                if (present || st.kind != 'd' || sy_lstat(mark, &st) || st.kind != 'f')
+                    rb_die("snapshot exists without a matching rev marker");
+                char *marker = cx_read(mark, &mn);
+                int ok = marker && mn == 40 && mm_same(marker, rb_rev_full, 40);
+                if (marker) mm_free(marker);
+                if (!ok) rb_die("snapshot exists without a matching rev marker");
+                rb_freeze_product(root, dir);
+                if (cx_write(record, identity, strlen(identity)) || !rb_snapshot_ready(root, dir, identity))
+                    rb_die("snapshot refresh identity mismatch");
+            }
         }
-        if (cx_fmt(cmd, sizeof cmd, "git archive %s | tar -x -C %s", rb_rev_full, dir)) rb_die("path");
-        sh[0] = "sh";
-        sh[1] = "-c";
-        sh[2] = cmd;
-        sh[3] = 0;
-        if (rb_pipe("git archive", sh, root, 0, 0)) rb_die("git archive");
-        {
-            int fd = sy_open(mark, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd < 0 || sy_write_all(fd, rb_rev_full, 40) || sy_close(fd)) rb_die("snapshot marker");
-        }
-    } else {
-        mm_free(marker);
+        sy_close(fd);
+        fd = csl_take(dir, rb_rev_full, 1, sy_now_ms() + 2000);
+        if (fd < 0 || !rb_snapshot_ready(root, dir, identity)) rb_die("snapshot changed after publication");
     }
-    /* Copy either the self-contained APE or the receipt-listed split product.
-       The root-epoch record must retain the bytes matching THIS launcher;
-       git archive carries neither the product nor its build record. */
-    rb_freeze_product(root, dir);
+    /* The reader fd closes at process exit, after p3 or slice has finished. */
     n = 0;
     while (dir[n]) {
         if (n + 1 >= RB_FULL) rb_die("path");

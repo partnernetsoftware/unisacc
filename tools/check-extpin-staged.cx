@@ -1,0 +1,203 @@
+/* W5 staged package identity fixture. Git data lives below a temporary root.
+ * The check calls the real staged entry, verifier, and all three pinned packages.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.fmt
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+
+static int fixture_setup(char **argv, long deadline) {
+    long now = sy_now_ms();
+    if (now <= 0 || deadline - now < 1000) return 124;
+    char *out = 0;
+    size_t size = 0;
+    int rc = cx_runv_timeout(argv, (int)((deadline - now) / 1000), &out, &size);
+    if (out) {
+        if (rc != 0) sy_write_all(2, out, (long)size);
+        mm_free(out);
+    }
+    return rc;
+}
+
+static int fixture_copy(const char *root, const char *repo, const char *rel) {
+    char source[4400], dest[4400];
+    unsigned char *bytes = 0;
+    int64_t size = 0;
+    if (cx_fmt(source, sizeof source, "%s/%s", root, rel) ||
+        cx_fmt(dest, sizeof dest, "%s/%s", repo, rel)) return -1;
+    int rc = sy_read_file(source, &bytes, &size, 4194304);
+    if (rc == 0 && bytes) rc = sy_write_file(dest, bytes, size, 0644);
+    else rc = -1;
+    if (bytes) mm_free(bytes);
+    return rc;
+}
+
+static int fixture_pin_table(const char *root, const char *dest) {
+    char source[4400], selected[4096];
+    unsigned char *raw = 0;
+    int64_t size = 0;
+    long written = 0;
+    int rows = 0, rc = 2;
+    if (cx_fmt(source, sizeof source, "%s/build/ext-package-pins.tsv", root)) return 2;
+    if (sy_read_file(source, &raw, &size, 131072) != 0 || !raw) {
+        if (raw) mm_free(raw);
+        return 2;
+    }
+    const char *bytes = (const char *)raw;
+    for (long at = 0; at < size;) {
+        long end = at;
+        while (end < size && bytes[end] != '\n') end++;
+        if (end == size) break;
+        long len = end - at + 1;
+        int wanted = at == 0 ||
+                     (len >= 5 && tx_same(bytes + at, 5, "argx\t", 5)) ||
+                     (len >= 7 && tx_same(bytes + at, 7, "sqlite\t", 7)) ||
+                     (len >= 5 && tx_same(bytes + at, 5, "tsvx\t", 5));
+        if (wanted) {
+            if (mm_copy(selected + written, (size_t)(sizeof selected - written), bytes + at, (size_t)len)) break;
+            written += len;
+            rows++;
+        }
+        at = end + 1;
+        if (at == size && rows == 4) rc = sy_write_file(dest, (const unsigned char *)selected, written, 0644);
+    }
+    mm_free(raw);
+    return rc;
+}
+
+static int fixture_receipt(const char *output, size_t size, const char *prefix) {
+    long width = tx_len(prefix, 512);
+    if (!output || !width) return 0;
+    for (long at = 0; at < (long)size;) {
+        long len = tx_chr(output + at, (long)size - at, '\n');
+        if (len < 0) return 0;
+        if (tx_prefix(output + at, len + 1, prefix, width)) return 1;
+        at += len + 1;
+    }
+    return 0;
+}
+
+static int fixture_check(const char *name, char **argv, const char *repo, long deadline, int expected,
+                         const char *marker, const char *more) {
+    char stdout_path[4400], stderr_path[4400], refusal[192];
+    if (cx_fmt(stdout_path, sizeof stdout_path, "%s/.git/w5.stdout", repo) ||
+        cx_fmt(stderr_path, sizeof stderr_path, "%s/.git/w5.stderr", repo) ||
+        (expected && cx_fmt(refusal, sizeof refusal, "EXTPIN_STAGED\tREFUSE\treason=%s\trc=%d\n", marker, expected))) return 1;
+    int stdout_fd = sy_open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (stdout_fd < 0) return 1;
+    int stderr_fd = sy_open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (stderr_fd < 0) { sy_close(stdout_fd); return 1; }
+    long remaining = deadline - sy_now_ms();
+    sy_spawn_t cmd;
+    sy_exit_t status = {0};
+    sy_spawn_init(&cmd);
+    cmd.argv = argv; cmd.in_fd = SY_STDIO_NULL;
+    cmd.out_fd = stdout_fd; cmd.err_fd = stderr_fd; cmd.deadline_ms = remaining;
+    int rc = remaining < 1 ? 124 : sy_proc_run(&cmd, &status) ? 125 : sy_exit_code(&status);
+    int output_rc = sy_close(stdout_fd);
+    int error_rc = sy_close(stderr_fd);
+    unsigned char *output = 0, *error = 0;
+    int64_t out_n = 0, err_n = 0;
+    if (!output_rc) output_rc = sy_read_file(stdout_path, &output, &out_n, 1048576);
+    if (!error_rc) error_rc = sy_read_file(stderr_path, &error, &err_n, 1048576);
+    int matched = expected ? fixture_receipt((const char *)error, err_n, refusal)
+                           : fixture_receipt((const char *)output, out_n, marker);
+    int pass = !output_rc && !error_rc && rc == expected && matched &&
+               (!more || fixture_receipt((const char *)output, out_n, more));
+    sy_printf("%s\t%s\trc=%d\n", pass ? "PASS" : "FAIL", name, rc);
+    if (!pass && output && out_n) sy_write_all(2, output, out_n);
+    if (!pass && error && err_n) sy_write_all(2, error, err_n);
+    mm_free(output);
+    mm_free(error);
+    return !pass;
+}
+
+static int fixture_cases(const char *root, const char *repo, char *launcher, long deadline) {
+    static const char *dirs[] = {"build/ext-package-files", "ext/argx", "ext/sqlite", "ext/tsvx", "tools", 0};
+    static const char *files[] = {
+        "build/ext-package-files/argx.tsv",
+        "build/ext-package-files/sqlite.tsv", "build/ext-package-files/tsvx.tsv",
+        "ext/argx/args.cx", "ext/sqlite/db.cx", "ext/tsvx/merge3.cx",
+        "ext/tsvx/read.cx", "ext/tsvx/table.cx", 0
+    };
+    char dir[4400], entry[4400], prepared[4400], git_dir[4400], index[4400], pin[4400], decoy[4400];
+    int failed = 0;
+    if (cx_fmt(entry, sizeof entry, "%s/tools/extpin-staged.cx", root) ||
+        cx_fmt(prepared, sizeof prepared, "%s/staged-image", repo) ||
+        cx_fmt(git_dir, sizeof git_dir, "%s/.git", repo) ||
+        cx_fmt(index, sizeof index, "%s/.git/w5.index", repo) ||
+        cx_fmt(pin, sizeof pin, "%s/build/ext-package-pins.tsv", repo) ||
+        cx_fmt(decoy, sizeof decoy, "%s/tools/ext-package-pin.cx", repo)) return 2;
+    for (int i = 0; dirs[i]; i++) {
+        if (cx_fmt(dir, sizeof dir, "%s/%s", repo, dirs[i]) || sy_mkdir_all(dir, 0700)) return 2;
+    }
+    for (int i = 0; files[i]; i++) {
+        if (fixture_copy(root, repo, files[i])) return 2;
+    }
+    if (fixture_pin_table(root, pin)) return 2;
+    char *build_entry[] = {"/bin/sh", launcher, "-O0", entry, "-o", prepared, 0};
+    if (fixture_setup(build_entry, deadline)) return 2;
+    const char *fake = "int main(void) { return 77; }\n";
+    if (sy_write_file(decoy, (const unsigned char *)fake, tx_len(fake, 128), 0644)) return 2;
+    char *init[] = {"/usr/bin/git", "-C", (char *)repo, "init", "-q", "--template=", 0};
+    char *stage[] = {"/usr/bin/git", "-C", (char *)repo, "add", "--", "build", "ext", "tools", 0};
+    if (fixture_setup(init, deadline) || fixture_setup(stage, deadline) ||
+        sy_setenv("GIT_INDEX_FILE", index, 1) || fixture_setup(stage, deadline)) return 2;
+    char *invoke[] = {prepared, "--git-dir", git_dir, "--index", index,
+                      "--tool-root", (char *)root, "--launcher", launcher, 0};
+
+    char *missing[] = {prepared, 0};
+    failed += fixture_check("refuse-missing-binding", missing, repo, deadline, 2, "private-git-binding-required", 0);
+    invoke[6] = (char *)repo;
+    if (sy_unlink(decoy)) return 2;
+    failed += fixture_check("refuse-trusted-tool-missing", invoke, repo, deadline, 2, "trusted-tool-missing", 0);
+    invoke[6] = (char *)root;
+
+    failed += fixture_check("clean-sample-pass", invoke, repo, deadline, 0, "EXTPIN_STAGED\tPASS\t",
+                            "EXT_PIN\tOK\tpackage=tsvx\t");
+    const char *corrupt = "CORRUPT_WORKTREE\n";
+    if (sy_write_file(pin, (const unsigned char *)corrupt, tx_len(corrupt, 128), 0644)) return 2;
+    failed += fixture_check("staged-vs-worktree-isolation", invoke, repo, deadline, 0, "EXTPIN_STAGED\tPASS\t",
+                            "EXT_PIN\tOK\tpackage=argx\t");
+
+    char *stage_pin[] = {"/usr/bin/git", "-C", (char *)repo, "add", "--", "build/ext-package-pins.tsv", 0};
+    if (fixture_setup(stage_pin, deadline) || fixture_pin_table(root, pin) ||
+        sy_unsetenv("GIT_INDEX_FILE")) return 2;
+    failed += fixture_check("drift-sample-refused", invoke, repo, deadline, 1, "verifier-rejected",
+                            "EXT_PIN\tREFUSE\treason=invalid-pin-row\t");
+
+    char *remove_pin[] = {"/usr/bin/git", "-C", (char *)repo, "update-index", "--force-remove",
+                          "--", "build/ext-package-pins.tsv", 0};
+    if (sy_setenv("GIT_INDEX_FILE", index, 1) || fixture_setup(remove_pin, deadline) ||
+        sy_unsetenv("GIT_INDEX_FILE")) return 2;
+    failed += fixture_check("refuse-pin-deleted", invoke, repo, deadline, 1, "pin-table-missing-or-deleted", 0);
+
+    sy_printf("CHECK_EXTPIN_STAGED\tassertions=6\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
+
+int main(void) {
+    char root[4096], repo[4096], launcher[4096];
+    static const char *git_env[] = {
+        "GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_SYSTEM", "GIT_TEMPLATE_DIR", 0
+    };
+    for (int i = 0; git_env[i]; i++) {
+        if (sy_unsetenv(git_env[i])) return 2;
+    }
+    if (sy_setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1) || sy_setenv("GIT_CONFIG_NOSYSTEM", "1", 1)) return 2;
+    long now = sy_now_ms();
+    if (now <= 0 || sy_realpath(".", root, sizeof root) < 0 ||
+        sy_realpath("./unisacc.com", launcher, sizeof launcher) < 0 ||
+        sy_mkdtemp(sy_tmpdir(), "check-extpin-staged-", repo, sizeof repo)) return 2;
+    int rc = fixture_cases(root, repo, launcher, now + 25000);
+    if (sy_remove_all(repo)) return 2;
+    return rc;
+}
