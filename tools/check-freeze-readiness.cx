@@ -122,32 +122,61 @@ static int report_fixture_dir(const char *root, const char *rel) {
     return cx_fmt(path, sizeof path, "%s/%s", root, rel) || sy_mkdir_all(path, 0700);
 }
 
-static int report_fixture_ledger(const char *root, int verified,
-                                 char *rows, size_t cap) {
-    static const char zero[] = "0000000000000000000000000000000000000000000000000000000000000000";
-    static const char deferred[] = "1111111111111111111111111111111111111111";
-    static const char head[] = "2222222222222222222222222222222222222222";
-    char body[1800], input[1900], sha[65], next[65];
-    if (cx_fmt(body, sizeof body, "%s\t900\t%s\tderive\tfixture\t%s\t%s\t-\n", "DEFERRED", root, deferred, head) ||
-        cx_fmt(input, sizeof input, "%s\t%.*s", zero, (int)strlen(body) - 1, body) ||
-        sy_sha256_hex(input, (long)strlen(input), sha) ||
-        cx_fmt(rows, cap, "%.*s\t%s\n", (int)strlen(body) - 1, body, sha)) return 1;
-    if (!verified) return 0;
-    size_t used = strlen(rows);
-    return cx_fmt(body, sizeof body, "VERIFIED\t910\t%s\tderive\tfixture\t%s\t%s\tverified_deferred_tree=%s",
-                  root, head, head, deferred) ||
-           cx_fmt(input, sizeof input, "%s\t%s", sha, body) ||
-           sy_sha256_hex(input, (long)strlen(input), next) ||
-           cx_fmt(rows + used, cap - used, "%s\t%s\n", body, next);
+static int report_git(char **argv, char *oid) {
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(argv, 4, &out, &n);
+    if (!rc && oid && (!out || n != 41 || out[40] != '\n' ||
+                       tx_copy(oid, 41, out, 40))) rc = 1;
+    mm_free(out);
+    return rc;
 }
+
+static int report_history(const char *root, char commits[4][41], char tree[41]) {
+    /* All four commits deliberately have the same tree. A match by tree
+     * alone would mark the last, unpublished commit as landed too. */
+    for (int i = 0; i < 4; i++) {
+        char *commit[] = {
+            "git", "-C", (char *)root, "-c", "user.name=fixture",
+            "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false",
+            "commit", "--allow-empty", "--quiet", "-m", "readiness fixture", 0
+        };
+        char *head[] = {"git", "-C", (char *)root, "rev-parse", "HEAD", 0};
+        if (report_git(commit, 0) || report_git(head, commits[i])) return 1;
+    }
+    char *tree_id[] = {"git", "-C", (char *)root, "rev-parse", "HEAD^{tree}", 0};
+    char *publish[] = {"git", "-C", (char *)root, "update-ref",
+                       "refs/remotes/origin/v0.1.16", commits[2], 0};
+    return report_git(tree_id, tree) || report_git(publish, 0);
+}
+
+static int report_ledger_append(const char *root, const char *kind, const char *gate,
+                                const char *tree, const char *head, const char *detail,
+                                char *rows, size_t cap) {
+    static const char zero[] = "0000000000000000000000000000000000000000000000000000000000000000";
+    char body[1800], input[1900], sha[65], previous[65];
+    size_t n = strlen(rows);
+    if (n >= cap || (n && n < 65)) return 1;
+    const char *tail = n ? rows + n - 65 : zero;
+    return tx_copy(previous, sizeof previous, tail, 64) ||
+           cx_fmt(body, sizeof body, "%s\t900\t%s\t%s\tfixture\t%s\t%s\t%s",
+                  kind, root, gate, tree, head, detail) ||
+           cx_fmt(input, sizeof input, "%s\t%s", previous, body) ||
+           sy_sha256_hex(input, (long)strlen(input), sha) ||
+           cx_fmt(rows + n, cap - n, "%s\t%s\n", body, sha);
+}
+
+static const char *report_merge_log;
 
 static int report_check_run(const char *tree, const char *results, long deadline,
                             int expected_rc, const char *expected_ready, const char *line1,
                             const char *line2, const char *name) {
     char *argv[] = {"sh", "./unisacc.com", "tools/freeze-readiness.cx", "--", "--report",
                     "--repo", (char *)tree, "--version", "v0.1.16", "--now-epoch", "1000",
-                    0, 0, 0};
-    if (results) { argv[11] = "--chain-results"; argv[12] = (char *)results; }
+                    0, 0, 0, 0, 0};
+    int at = 11;
+    if (results) { argv[at++] = "--chain-results"; argv[at++] = (char *)results; }
+    if (report_merge_log) { argv[at++] = "--merge-log"; argv[at] = (char *)report_merge_log; }
     long left = (deadline - sy_now_ms()) / 1000;
     if (left < 1) { ck(0, name); return 0; }
     if (left > 12) left = 12;
@@ -175,7 +204,7 @@ static int report_check_run(const char *tree, const char *results, long deadline
 
 static void run_report_fixtures(void) {
     long deadline = sy_now_ms() + 40000;
-    char scratch[900], tree[900], results[1200], expected[1300], rows[4000], single[2100];
+    char scratch[900], tree[900], results[1200], expected[1300], rows[4000];
     if (sr_scratch("fr-report-check", scratch, sizeof scratch)) {
         ck(0, "report-scratch");
         return;
@@ -227,28 +256,100 @@ static void run_report_fixtures(void) {
     report_check_run(tree, 0, deadline, 1, "READY=no\n",
                      "UNITS\tDONE=0\tDOING=1\tQUEUED=0\tOTHER=0\n", 0, "report-doing-refuses");
 
+    char ids[4][41], tree_id[41], verification[80], landed[180], live[100];
     if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_ROSTER_HEADER REPORT_DONE) ||
-        report_fixture_ledger(tree, 0, single, sizeof single) ||
-        report_fixture_write(tree, "build/deferred-gates.tsv", single) ||
-        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", single)) goto seed_error;
-    report_check_run(tree, 0, deadline, 1, "READY=no\n", "DEFERRALS\topen=1\n",
-                     "DEFERRAL\tintegrator\tderive\tage_s=100\t", "report-open-deferral-mirror-dedup");
-    if (report_fixture_write(tree, "build/deferred-gates.tsv", "")) goto seed_error;
-    report_check_run(tree, 0, deadline, 1, "READY=no\n", "DEFERRALS\topen=1\n",
-                     0, "report-common-anchor-alone");
-    if (report_fixture_ledger(tree, 1, rows, sizeof rows) ||
+        report_history(tree, ids, tree_id) ||
+        cx_fmt(live, sizeof live, "\tstate=OPEN_LIVE\tcommit=%s\n", ids[3]) ||
+        cx_fmt(verification, sizeof verification, "verified_deferred_tree=%s", tree_id) ||
+        cx_fmt(landed, sizeof landed, "DEFERRAL\tintegrator\tlint\tage_s=100\t%s\tstate=UNVERIFIED_LANDED\tcommit=%s\n",
+               tree_id, ids[2])) goto seed_error;
+
+    rows[0] = 0;
+    if (report_ledger_append(tree, "DEFERRED", "ratchets", tree_id, ids[2], "-", rows, sizeof rows) ||
         report_fixture_write(tree, "build/deferred-gates.tsv", rows) ||
         report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
-    report_check_run(tree, 0, deadline, 0, "READY=yes\n", "DEFERRALS\topen=0\n",
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", "DEFERRALS\topen=1\tcleared=0\tunverified_landed=0\topen_live=1\topen_dead=0\tcleared_by_descendant=0\n",
+                     live, "report-open-deferral-mirror-dedup");
+    if (report_fixture_write(tree, "build/deferred-gates.tsv", "")) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", "DEFERRALS\topen=1\tcleared=0\tunverified_landed=0\topen_live=1\topen_dead=0\tcleared_by_descendant=0\n",
+                     0, "report-common-anchor-alone");
+    if (report_ledger_append(tree, "VERIFIED", "ratchets", tree_id, ids[2], verification, rows, sizeof rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", "DEFERRALS\topen=1\tcleared=0\tunverified_landed=0\topen_live=1\topen_dead=0\tcleared_by_descendant=0\n",
+                     0, "report-unlanded-with-proof-stays-open");
+
+    rows[0] = 0;
+    if (report_ledger_append(tree, "DEFERRED", "lint", tree_id, ids[1], "-", rows, sizeof rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", "DEFERRALS\topen=0\tcleared=0\tunverified_landed=1\topen_live=0\topen_dead=0\tcleared_by_descendant=0\n",
+                     landed, "report-landed-without-verification-refuses");
+
+    rows[0] = 0;
+    if (report_ledger_append(tree, "DEFERRED", "derive", tree_id, ids[0], "-", rows, sizeof rows) ||
+        report_fixture_write(tree, "build/deferred-gates.tsv", rows) ||
+        report_ledger_append(tree, "VERIFIED", "derive", tree_id, ids[2], verification, rows, sizeof rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
+    report_check_run(tree, 0, deadline, 0, "READY=yes\n", "DEFERRALS\topen=0\tcleared=1\tunverified_landed=0\topen_live=0\topen_dead=0\tcleared_by_descendant=0\n",
                      0, "report-exact-verification-clears");
+
+    if (report_ledger_append(tree, "DEFERRED", "lint", tree_id, ids[1], "-", rows, sizeof rows) ||
+        report_ledger_append(tree, "DEFERRED", "ratchets", tree_id, ids[2], "-", rows, sizeof rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", "DEFERRALS\topen=1\tcleared=1\tunverified_landed=1\topen_live=1\topen_dead=0\tcleared_by_descendant=0\n",
+                     landed, "report-reconciles-all-three-classes");
 
     rows[strlen(rows) - 2] = rows[strlen(rows) - 2] == '0' ? '1' : '0';
     if (report_fixture_write(tree, "build/deferred-gates.tsv", rows)) goto seed_error;
     report_check_run(tree, 0, deadline, 2, 0, 0, 0, "report-tampered-receipt-refuses");
+    if (report_fixture_write(tree, "build/deferred-gates.tsv", "")) goto seed_error;
+    char merge[41], scope[1200], log_path[1200], log[1000], lane_rows[2000], covered[160];
+    static const char abandoned[] = "1111111111111111111111111111111111111111";
+    char *make_merge[] = {"git", "-C", tree, "-c", "user.name=fixture",
+                          "-c", "user.email=fixture@example.invalid", "commit-tree",
+                          tree_id, "-p", ids[2], "-p", ids[3],
+                          "-m", "合入 w/fixture lane 末端", 0};
+    char *publish_merge[] = {"git", "-C", tree, "update-ref",
+                             "refs/remotes/origin/v0.1.16", merge, 0};
+    lane_rows[0] = rows[0] = 0;
+    if (report_fixture_write(tree, "plans/v01x-units.tsv", REPORT_ROSTER_HEADER REPORT_DONE
+                             "u5\tv0.1.16\tfixture\tlane-owner\tw/fixture\tDONE\t-\t-\n") ||
+        cx_fmt(scope, sizeof scope, "%s/.claude/worktrees/w-fixture", tree) ||
+        cx_fmt(log_path, sizeof log_path, "%s/build/merge.log", tree) ||
+        report_git(make_merge, merge) || report_git(publish_merge, 0) ||
+        report_ledger_append(tree, "DEFERRED", "lint", tree_id, ids[1], "-", rows, sizeof rows) ||
+        report_ledger_append(scope, "DEFERRED", "ratchets", abandoned, ids[1], "-", lane_rows,
+                             sizeof lane_rows)) goto seed_error;
+    size_t root_len = strlen(rows);
+    if (cx_fmt(rows + root_len, sizeof rows - root_len, "%s", lane_rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
+
+    report_check_run(tree, 0, deadline, 1, "READY=no\n",
+                     "\tstate=OPEN_DEAD\tcommit=-\n", landed, "report-abandoned-attempt-is-retired");
+    report_merge_log = log_path;
+    if (cx_fmt(log, sizeof log, "VERIFY_DEFERRED\tgate=derive\tstatus=PASS\tverified_tree=%s\n"
+               "GIT_MERGE\trc=0\tcommit=%s\tbranch=v0.1.16\n", tree_id, merge) ||
+        report_fixture_write(tree, "build/merge.log", log)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", landed, 0, "report-derive-alone-does-not-cover");
+    if (cx_fmt(log, sizeof log, "VERIFY_DEFERRED\tgate=genall\tstatus=CLEAN\tunverified=0\n"
+               "VERIFY_DEFERRED\tgate=derive\tstatus=PASS\tverified_tree=%s\n"
+               "GIT_MERGE\trc=0\tcommit=%s\tbranch=v0.1.16\n", abandoned, merge) ||
+        report_fixture_write(tree, "build/merge.log", log)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", landed, 0, "report-wrong-verified-tree-does-not-cover");
+    if (cx_fmt(log, sizeof log, "VERIFY_DEFERRED\tgate=genall\tstatus=CLEAN\tunverified=0\n"
+               "VERIFY_DEFERRED\tgate=derive\tstatus=PASS\tverified_tree=%s\n"
+               "GIT_MERGE\trc=0\tcommit=%s\tbranch=v0.1.16\n", tree_id, merge) ||
+        report_fixture_write(tree, "build/merge.log", log) ||
+        cx_fmt(covered, sizeof covered, "\tstate=CLEARED_BY_DESCENDANT\tcommit=%s\tcovering_merge=%s\n",
+               ids[2], merge)) goto seed_error;
+    report_check_run(tree, 0, deadline, 0, "READY=yes\n", covered,
+                     "DEFERRALS\topen=1\tcleared=1\tunverified_landed=0\topen_live=0\topen_dead=1\tcleared_by_descendant=1\n",
+                     "report-covered-and-retired-do-not-block");
+    report_merge_log = 0;
     sy_remove_all(scratch);
     return;
 
 seed_error:
+    report_merge_log = 0;
     ck(0, "report-mutate-fixtures");
     sy_remove_all(scratch);
 }
@@ -266,7 +367,6 @@ int main(int argc, char **argv) {
         return report_fixture_result();
     }
     if (argc != 1) return 2;
-    run_report_fixtures();
     char repo[900], items[900], extra[2400], cmd[2400]; int rc; long el;
     if (sy_cwd(cwd, sizeof cwd) < 0) return 2;
     if (sy_mkdtemp("/tmp", "fr-ck", root, sizeof root)) return 2;
@@ -361,6 +461,8 @@ int main(int argc, char **argv) {
     rc = run_fr(extra);
     el = parse_elapsed();
     ck(rc == 0 && el > 0 && el < 55000 && el < 30000, "parallel-heavy-under-30s");
+    /* The report fixtures use a separate scratch tree while the serial control runs. */
+    run_report_fixtures();
     int exited, code, sig;
     ck(pid > 0 && sy_wait_status(pid, 0, &exited, &code, &sig) == pid &&
        ((exited && code != 0) || (!exited && sig != 0)), "mutant-serial-timeout-or-red");
