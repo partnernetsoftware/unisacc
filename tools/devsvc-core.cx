@@ -91,6 +91,8 @@
 #pragma unisa use dv.relmem
 #pragma unisa use dv.procid
 #pragma unisa use dv.ownernorm
+#pragma cx use dv.worktreeadopt
+#pragma cx use dv.dvbranch
 #pragma unisa use cxlib.flowfile
 #pragma unisa use cxlib.flowdoc
 #pragma unisa use sys.sigwatch
@@ -911,141 +913,43 @@ static int units_find_row(const char *mroot, const char *unit_id, const char *br
     free(ub);
     return rc;
 }
-static void pick_unit_branch_and_leaf(const char *ow, const char *unit_id, const char *row_br, char br[128], char leaf[160]) {
-    char pfx[80];
-    if (cx_fmt(pfx, sizeof pfx, "w/%s-", ow) != 0) pfx[0] = 0;
-    br[0] = 0;
-    if (pfx[0] && row_br && row_br[0] && strcmp(row_br, "-") != 0) {
-        const char *p = row_br;
-        while (*p) {
-            const char *cm = strchr(p, ',');
-            long len = cm ? (long)(cm - p) : (long)strlen(p);
-            if (len > 0 && len < 120) {
-                char cand[128];
-                (void)mm_copy(cand, sizeof cand, p, (size_t)len); cand[len] = 0;
-                if (!strncmp(cand, pfx, strlen(pfx)) && safe_id_str(cand + 2, 118)) {
-                    (void)cx_fmt(br, 128, "%s", cand);
-                    break;
-                }
-            }
-            if (!cm) break;
-            p = cm + 1;
-        }
-    }
-    if (!br[0]) {
-        char ulow[64];
-        size_t i;
-        for (i = 0; unit_id[i] && i + 1 < sizeof ulow; i++) {
-            char ch = unit_id[i];
-            ulow[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
-        }
-        ulow[i] = 0;
-        (void)cx_fmt(br, 128, "w/%s-%s", ow, ulow);
-    }
-    {
-        size_t i;
-        for (i = 0; br[i] && i + 1 < 160; i++) leaf[i] = (br[i] == '/') ? '-' : br[i];
-        leaf[i] = 0;
-    }
-}
 static void srv_branch_create(const char *req_ow_raw, const char *unit_id, const char *env_ow_raw, const char *base_ref) {
     const char *mroot = main_root;
-    char req_ow[64], env_ow[64], want_ow[64], want_br[128], br[128], leaf[160], wt_base[PW], wt[PW], linkp[PW + 32], tgtp[PW + 32], cmt[64];
+    char req_ow[64], env_ow[64], br[80], wt[4096], cmt[64];
     strip_pane_owner(req_ow_raw, req_ow, sizeof req_ow);
     strip_pane_owner(env_ow_raw, env_ow, sizeof env_ow);
     if (!mroot[0]) { radd("ERR\tbranch-no-root\n"); return; }
     if (!req_ow_raw || !req_ow_raw[0] || !strcmp(req_ow_raw, "-")) { radd("ERR\tbranch-missing-owner\n"); return; }
-    if (!req_ow[0] || !safe_id_str(req_ow, 48)) { radd("ERR\tbranch-bad-owner\towner=%s\n", req_ow_raw); return; }
-    if (!unit_id || !safe_id_str(unit_id, 48)) { radd("ERR\tbranch-bad-unit\tunit=%s\n", unit_id && unit_id[0] ? unit_id : "-"); return; }
-    if (env_ow_raw && env_ow_raw[0] && strcmp(env_ow_raw, "-") != 0) {
-        if (!env_ow[0] || !safe_id_str(env_ow, 48)) {
-            radd("ERR\tbranch-bad-caller-owner\tcaller=%s\n", env_ow_raw);
-            return;
-        }
-        if (strcmp(env_ow, "cc") != 0 && strcmp(env_ow, req_ow) != 0) {
-            radd("ERR\tbranch-impersonation\tcaller=%s\trequested=%s\n", env_ow, req_ow);
-            return;
+    if (!own_agent_name(req_ow)) { radd("ERR\tbranch-bad-owner\towner=%s\n", req_ow_raw); return; }
+    if (env_ow_raw && env_ow_raw[0] && !tx_eqz(env_ow_raw, "-")) {
+        if (!own_agent_name(env_ow)) { radd("ERR\tbranch-bad-caller-owner\tcaller=%s\n", env_ow_raw); return; }
+        if (!tx_eqz(env_ow, "cc") && !tx_eqz(env_ow, req_ow)) {
+            radd("ERR\tbranch-impersonation\tcaller=%s\trequested=%s\n", env_ow, req_ow); return;
         }
     }
-    char version[48], version_ref[64];
-    int urc = units_find_row(mroot, unit_id, 0, want_ow, want_br, version);
-    if (urc == -2) { radd("ERR\tbranch-missing-units-table\t%s/plans/v01x-units.tsv\n", mroot); return; }
-    if (urc != 0) { radd("ERR\tbranch-unknown-unit\tunit=%s\trequested_owner=%s\n", unit_id, req_ow); return; }
-    if (strcmp(want_ow, req_ow) != 0) {
-        radd("ERR\tbranch-owner-mismatch\tunit=%s\trequested_owner=%s\texpected_owner=%s\n", unit_id, req_ow, want_ow[0] ? want_ow : "-");
-        return;
-    }
-    const char *base = (base_ref && base_ref[0] && strcmp(base_ref, "-")) ? base_ref : "HEAD";
-    if ((!base_ref || !base_ref[0] || !strcmp(base_ref, "-")) && version_branch(version)) {
-        if (cx_fmt(version_ref, sizeof version_ref, "refs/heads/%s", version)) {
-            radd("ERR\tbranch-bad-base\tbase=%s\n", version); return;
-        }
-        base = version_ref;
-    }
-    if (!safe_id_str(base, 64) && strcmp(base, "HEAD") != 0) {
-        for (const char *q = base; *q; q++) {
-            char c = *q;
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/')) {
-                radd("ERR\tbranch-bad-base\tbase=%s\n", base); return;
-            }
-        }
-        if (base[0] == '-' || strstr(base, "..") != 0) { radd("ERR\tbranch-bad-base\tbase=%s\n", base); return; }
-    }
-    pick_unit_branch_and_leaf(req_ow, unit_id, want_br, br, leaf);
-    if (cx_fmt(wt_base, sizeof wt_base, "%s/.claude/worktrees", mroot) != 0 ||
-        cx_fmt(wt, sizeof wt, "%s/%s", wt_base, leaf) != 0) {
-        radd("ERR\toverflow\tworktree path too long\n"); return;
-    }
-    if (sy_mkdir_all(wt_base, 0755) != 0) { radd("ERR\tbranch-mkdir-failed\t%s\n", wt_base); return; }
-    if (sy_exists(wt) != 0) {
-        char got_br[256];
-        char *bv[] = {"git", "-C", wt, "symbolic-ref", "--short", "HEAD", 0};
-        if (run_at_dir(wt, bv, got_br, sizeof got_br) == 0) {
-            chomp(got_br);
-            if (!strcmp(got_br, br)) {
-                char *hv[] = {"git", "-C", wt, "rev-parse", "HEAD", 0};
-                (void)run_at_dir(wt, hv, cmt, sizeof cmt); chomp(cmt);
-                radd("OK\tbranch-create\towner=%s\tunit=%s\tbranch=%s\tworktree=%s\tcommit=%s\texisted=1\n", req_ow, unit_id, br, wt, cmt);
-                return;
-            }
-        }
-        radd("ERR\tbranch-worktree-conflict\tpath=%s\tbranch=%s\n", wt, br);
-        return;
-    }
-    {
-        char ref[200], out[256];
-        cx_fmt(ref, sizeof ref, "refs/heads/%s", br);
-        char *ev[] = {"git", "-C", (char *)mroot, "rev-parse", "-q", "--verify", ref, 0};
-        int exists = (run_at_dir(mroot, ev, out, sizeof out) == 0);
-        int wrc;
-        if (exists) {
-            char *wv[] = {"git", "-C", (char *)mroot, "worktree", "add", wt, br, 0};
-            wrc = run_at_dir(mroot, wv, out, sizeof out);
-        } else {
-            char *wv[] = {"git", "-C", (char *)mroot, "worktree", "add", "-b", br, wt, (char *)base, 0};
-            wrc = run_at_dir(mroot, wv, out, sizeof out);
-        }
-        if (wrc != 0) {
-            radd("ERR\tbranch-git-worktree-failed\trc=%d\tbranch=%s\tworktree=%s\n", wrc, br, wt);
+    if (unit_id && !tx_eqz(unit_id, "-")) {
+        char want_ow[64], want_br[128];
+        if (!safe_id_str(unit_id, 48)) { radd("ERR\tbranch-bad-unit\tunit=%s\n", unit_id); return; }
+        int urc = units_find_row(mroot, unit_id, 0, want_ow, want_br, 0);
+        if (urc == -2) { radd("ERR\tbranch-missing-units-table\t%s/plans/v01x-units.tsv\n", mroot); return; }
+        if (urc) { radd("ERR\tbranch-unknown-unit\tunit=%s\trequested_owner=%s\n", unit_id, req_ow); return; }
+        if (!tx_eqz(want_ow, req_ow)) {
+            radd("ERR\tbranch-owner-mismatch\tunit=%s\trequested_owner=%s\texpected_owner=%s\n", unit_id, req_ow, want_ow);
             return;
         }
     }
-    if (cx_fmt(tgtp, sizeof tgtp, "%s/%s", mroot, cfg.product) == 0 &&
-        cx_fmt(linkp, sizeof linkp, "%s/%s", wt, cfg.product) == 0 &&
-        sy_exists(tgtp) != 0 && sy_exists(linkp) == 0) {
-        (void)sy_symlink(tgtp, linkp);
+    if (base_ref && !tx_eqz(base_ref, "-") &&
+        (base_ref[0] == '-' || strstr(base_ref, "..") || strlen(base_ref) > 128)) {
+        radd("ERR\tbranch-bad-base\tbase=%s\n", base_ref); return;
     }
-    {
-        char *hv[] = {"git", "-C", wt, "rev-parse", "HEAD", 0};
-        if (run_at_dir(wt, hv, cmt, sizeof cmt) != 0) (void)cx_fmt(cmt, sizeof cmt, "-");
-        chomp(cmt);
-    }
-    {
-        char ev[320];
-        F(ev, sizeof ev, "owner=%s\tunit=%s\tbranch=%s\tworktree=%s", req_ow, unit_id, br, wt);
-        ev_add("branch.create", ev);
-    }
-    radd("OK\tbranch-create\towner=%s\tunit=%s\tbranch=%s\tworktree=%s\tcommit=%s\texisted=0\n", req_ow, unit_id, br, wt, cmt);
+    int existed = 0;
+    const char *reason = dwt_create(mroot, req_ow, base_ref, cfg.product, br, wt, cmt, &existed);
+    if (reason) { radd("ERR\t%s\towner=%s\n", reason, req_ow); return; }
+    char event[320];
+    if (!cx_fmt(event, sizeof event, "owner=%s\tunit=%s\tbranch=%s\tworktree=%s", req_ow, unit_id, br, wt))
+        ev_add("branch.create", event);
+    radd("OK\tbranch-create\towner=%s\tunit=%s\tbranch=%s\tworktree=%s\tcommit=%s\texisted=%d\n",
+         req_ow, unit_id, br, wt, cmt, existed);
 }
 static int accept_seq_n;
 static void srv_accept_create(const char *ow_raw, const char *rev_arg, const char *ttl_s) {
@@ -1227,7 +1131,9 @@ static int handle(char *line) {   /* 返回 1 表示收到 stop */
         for (k = since; k < seq; k++) radd("EV\t%ld\t%ld\t%s\n", k + 1, ring_wall[k % RING], ring[k % RING]);
         return 0;
     }
-    if (!strcmp(f[0], "branch-create")) { srv_branch_create(f[1], f[2], f[3], f[4]); return 0; }
+    if (!strcmp(f[0], "agent-branch-create") || !strcmp(f[0], "branch-create")) {
+        srv_branch_create(f[1], f[2], f[3], f[4]); return 0;
+    }
     if (!strcmp(f[0], "accept-create")) { srv_accept_create(f[1], f[2], f[3]); return 0; }
     if (!strcmp(f[0], "accept-list")) {
         radd("OK\taccept-trees\tn=%d\n", n_accept_trees);
@@ -6144,7 +6050,7 @@ static int version_write_refused(const char *ref, const char *owner, const char 
     strip_pane_owner(getenv("DEVSVC_OWNER"), caller, sizeof caller);
     strip_pane_owner(owner, effective, sizeof effective);
     if (!strcmp(caller, "cc") && (!owner[0] || !strcmp(effective, "cc"))) return 0;
-    fprintf(stderr, "GIT_%s_REFUSE\treason=version-integrator-only\tbranch=%s\towner=%s\tnext=devsvc-branch-create-w/\n",
+    fprintf(stderr, "GIT_%s_REFUSE\treason=version-integrator-only\tbranch=%s\towner=%s\tnext=devsvc-branch-create-v/\n",
             verb, ref + 11, caller[0] ? caller : "-");
     return 1;
 }
@@ -7765,6 +7671,22 @@ static int main2(int argc, char **argv) {
         return 2;
     }
     if (inst_dir()) { fprintf(stderr, "devsvc: cannot resolve instance directory\n"); return 3; }
+    if (!strcmp(cmd, "worktree") && argc > 0 && !strcmp(argv[0], "adopt")) {
+        if (argc != 3) {
+            fprintf(stderr, "usage: devsvc worktree adopt OLD_ABSOLUTE NEW_ABSOLUTE\n");
+            return 2;
+        }
+        return wa_adopt(main_root, auto_owner(), argv[1], argv[2]);
+    }
+    if (!strcmp(cmd, "worktree") && argc == 1 &&
+        (tx_eqz(argv[0], "quota") || tx_eqz(argv[0], "migration"))) {
+        static DwtList inventory;
+        if (!main_root[0] || dwt_scan(main_root, &inventory)) {
+            puts("WORKTREES\tREFUSE\treason=git-inventory");
+            return 2;
+        }
+        return tx_eqz(argv[0], "quota") ? dwt_report(&inventory) : dwt_migration(main_root, &inventory);
+    }
     if(!strcmp(cmd,"timing")){
         char *v[14]={"--quiet","tools/dvtiming.cx",(char*)dir};if(argc>10)return 2;
         for(int i=0;i<argc;i++)v[3+i]=argv[i];v[3+argc]=0;return cmd_run(root,3+argc,v);
@@ -7950,17 +7872,25 @@ static int main2(int argc, char **argv) {
         return say(request(root, req, 1));
     }
     if (!strcmp(cmd, "branch")) {
+        if (argc == 1 && tx_eqz(argv[0], "list")) {
+            char base[144];
+            if (!main_root[0] || dwt_default_base(main_root, base, sizeof base)) {
+                puts("AGENT_BRANCHES\tREFUSE\treason=branch-version-base-unavailable");
+                return 2;
+            }
+            return dwt_list_branches(main_root, base);
+        }
         if (argc >= 1 && (!strcmp(argv[0], "--help") || !strcmp(argv[0], "-h"))) {
-            printf("usage: devsvc branch create --owner OWNER --unit UNIT_ID [--base REF]\n"
-                   "  default base: refs/heads/<unit ver> for a versioned unit; HEAD otherwise.\n"
+            printf("usage: devsvc branch create --owner OWNER [--unit UNIT_ID] [--base REF] | branch list\n"
+                   "  default base: latest numbered version on origin.\n"
                    "  note: DEVSVC_OWNER is caller-reported (cooperation guard, not a security boundary); missing or invalid owner is refused.\n");
             return 0;
         }
         if (argc < 1 || strcmp(argv[0], "create") != 0) {
-            fprintf(stderr, "devsvc: REFUSE branch-args: use devsvc branch create --owner OWNER --unit UNIT_ID [--base REF]\n");
+            fprintf(stderr, "devsvc: REFUSE branch-args: use devsvc branch create --owner OWNER [--unit UNIT_ID] [--base REF]\n");
             return 2;
         }
-        const char *req_ow = 0, *unit_id = 0, *base_ref = "-";
+        const char *req_ow = 0, *unit_id = "-", *base_ref = "-";
         for (int i = 1; i < argc; i++) {
             if (!strcmp(argv[i], "--owner") && i + 1 < argc) req_ow = argv[++i];
             else if (!strcmp(argv[i], "--unit") && i + 1 < argc) unit_id = argv[++i];
@@ -7973,16 +7903,12 @@ static int main2(int argc, char **argv) {
             fprintf(stderr, "devsvc: REFUSE branch-missing-owner: --owner or DEVSVC_OWNER required\n");
             return 2;
         }
-        if (!unit_id || !unit_id[0]) {
-            fprintf(stderr, "devsvc: REFUSE branch-args: --unit required\n");
-            return 2;
-        }
         if (strchr(req_ow, '\t') || strchr(req_ow, '\n') || strchr(unit_id, '\t') || strchr(unit_id, '\n') ||
             strchr(base_ref, '\t') || strchr(base_ref, '\n') || (env_ow && (strchr(env_ow, '\t') || strchr(env_ow, '\n')))) {
             fprintf(stderr, "devsvc: REFUSE branch-args: control chars disallowed\n");
             return 2;
         }
-        F(req, sizeof req, "branch-create\t%s\t%s\t%s\t%s", req_ow, unit_id, (env_ow && env_ow[0]) ? env_ow : "-", base_ref);
+        F(req, sizeof req, "agent-branch-create\t%s\t%s\t%s\t%s", req_ow, unit_id, (env_ow && env_ow[0]) ? env_ow : "-", base_ref);
         int rrc = request(main_root[0] ? main_root : root, req, 1);
         if (rrc == 0) {
             fputs(resp, stdout);
