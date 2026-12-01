@@ -2,6 +2,8 @@
  * Subcommands:
  *   plan   --ids-file FILE --out DIR [--win-size 8..12] [--heavy-file FILE] [--warmup N]
  *          [--times-file FILE --normal-jobs 1..16] [--priority-file FILE] [--near-bound-file FILE] [--window-lanes 1..8]
+ *   plan and prepare accept --window-memory-mib BUDGET PEAK_PER_LANE.
+ *          Both values are measured MiB. With this option --window-lanes is an optional ceiling.
  *   run    --root DIR --candidate APE --out DIR [--resume] [--max-jobs N] [--max-retries 2]
  *          [--window-lanes 1..8] (defaults to the new plan's width, 1 on legacy plans)
  *          (--load-cap N is still accepted but ignored with a PRERUN_DEPRECATED line: load gates retired 2026-11-20)
@@ -10,6 +12,7 @@
  *   g1-dry --root DIR --strict FILE --expected-fail FILE --expected-unmeasured FILE --out DIR [--version VER]
  *   rebase-rev --plan|--execute --from-dir DIR --to-rev COMMIT [--root REPO] [--out NEW_DIR]
  *   replay --ids-file FILE --evidence-dir DIR --out DIR [--expected-strict FILE] [--expected-g1dry FILE]
+ * plan and prepare accept --parallel-work-ms 22000..45000 with timings.
  * Batch result lines are kept verbatim. Timed windows can recover missing
  * evidence in single-batch runs, each with its own deadline. */
 #pragma unisa use sys.fs
@@ -95,6 +98,8 @@ static int pd_has_priority = 0;
 static int pd_mut_times_use_nonpass = 0;
 static int pd_normal_jobs = PD_DEFAULT_NORMAL_JOBS;
 static int pd_plan_lanes = PD_DEFAULT_LANES;
+static int pd_plan_lane_limit = PD_MAX_LANES;
+static unsigned long long pd_plan_memory_mib, pd_plan_lane_peak_mib;
 static int pd_keep_going = 1;
 static int pd_scout;
 static int pd_rebase_run;
@@ -102,6 +107,7 @@ static char *pd_expected_rows;
 static char pd_candidate_sha[65];
 static int pd_max_wins = PD_MAX_WINS;
 static long pd_unmeasured_ms = 0;
+static int pd_parallel_work_ms = 0;
 static int pd_has_overhead = 0;
 static long pd_measured_wall_ms = 0;
 static long pd_measured_batch_ms = 0;
@@ -693,16 +699,21 @@ static void pd_pack_normal_group(int *rem, int nrem, int win_size, int *w_normal
             pd_nwins++;
             continue;
         }
-        long cost = 0;
+        long cost = 0, work = 0;
+        int work_limit = w->jobs > 1 ? pd_parallel_work_ms : 0;
         /* dvqualify preserves --ids order and barriers every --segment-batches jobs. */
         while (pos < nrem && w->count < win_size &&
                !pd_is_isolated_long_id(pd_ids[rem[pos]].id) &&
-               cost + pd_ids[rem[pos]].time_ms <= PD_TIMED_BUDGET_MS) {
+               cost + pd_ids[rem[pos]].time_ms <= PD_TIMED_BUDGET_MS &&
+               (!work_limit || work + pd_ids[rem[pos]].time_ms <= work_limit)) {
             cost += pd_ids[rem[pos]].time_ms;
             for (int lane = 0; lane < w->jobs && pos < nrem && w->count < win_size &&
                  !pd_is_isolated_long_id(pd_ids[rem[pos]].id) &&
-                 (pd_ids[rem[pos]].measured || pd_unmeasured_ms > 0 || pd_is_compile_smoke_id(pd_ids[rem[pos]].id)); lane++)
+                 (pd_ids[rem[pos]].measured || pd_unmeasured_ms > 0 || pd_is_compile_smoke_id(pd_ids[rem[pos]].id)) &&
+                 (!work_limit || work + pd_ids[rem[pos]].time_ms <= work_limit); lane++) {
+                work += pd_ids[rem[pos]].time_ms;
                 w->idxs[w->count++] = rem[pos++];
+            }
         }
         if (!w->count) return;
         pd_nwins++;
@@ -720,7 +731,15 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
     int i, w_warmup = 0, w_heavy = 0, w_normal = 0, w_near_bound = 0, has_rc = -1;
     if (win_size < 8 || win_size > 12) return pd_refuse("win-size-must-be-8-to-12");
     if (pd_normal_jobs < 1 || pd_normal_jobs > 16) return pd_refuse("normal-jobs-must-be-1-to-16");
-    if (pd_policy_near_pct > 0) pd_plan_lanes = pd_lane_cap(pd_plan_lanes, 1);
+    long plan_cpus = 0;
+    if (pd_plan_lane_peak_mib) {
+        /* Only jobs=1 windows can be grouped by pd_can_share_window. */
+        plan_cpus = pd_nproc();
+        unsigned long long memory_lanes = pd_plan_memory_mib / pd_plan_lane_peak_mib;
+        pd_plan_lanes = pd_plan_lane_limit;
+        if (plan_cpus < pd_plan_lanes) pd_plan_lanes = (int)plan_cpus;
+        if (memory_lanes < (unsigned long long)pd_plan_lanes) pd_plan_lanes = (int)memory_lanes;
+    } else if (pd_policy_near_pct > 0) pd_plan_lanes = pd_lane_cap(pd_plan_lanes, 1);
     if (pd_max_wins < 1 || pd_max_wins > PD_MAX_WINS) return pd_refuse("invalid-max-wins");
     if (pd_unmeasured_ms < 0 || pd_unmeasured_ms > PD_BATCH_WINDOW_MS) return pd_refuse("invalid-unmeasured-ms");
     if (pd_nids <= 0) return pd_refuse("empty-ids-file");
@@ -747,6 +766,7 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
         }
         if (tx_eqz(pd_ids[i].id, "real-commit")) has_rc = i;
     }
+    if (pd_parallel_work_ms && !pd_has_times) return pd_refuse("parallel-work-needs-times");
     pd_nwins = 0;
 
     /* 1. Cold-cache warmup window (jobs=1, lightest single batch; avoid non-PASS and cold-heavy unit-frontcache-*) */
@@ -951,6 +971,11 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
             continue;
         }
         planned += w->count;
+        if (pd_parallel_work_ms && w->jobs > 1 && tx_eqz(w->phase, "normal")) {
+            long work = 0;
+            for (int k = 0; k < w->count; k++) work += pd_ids[w->idxs[k]].time_ms;
+            if (work > pd_parallel_work_ms) return pd_refuse("window-exceeds-parallel-work-budget");
+        }
         long wall = 0;
         for (int k = 0; k < w->count; k += w->jobs)
             wall += pd_ids[w->idxs[k]].time_ms;
@@ -1009,6 +1034,9 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
         buf[bp++] = '\n';
     }
     int wrc = sy_write_file(wpath, buf, (int64_t)bp, 0644);
+    if (!wrc && pd_plan_lane_peak_mib)
+        printf("PRERUN_LANE_PLAN\tlanes=%d\tnproc=%ld\tbudget_mib=%llu\tpeak_per_lane_mib=%llu\tlimit=%d\n",
+               pd_plan_lanes, plan_cpus, pd_plan_memory_mib, pd_plan_lane_peak_mib, pd_plan_lane_limit);
     mm_free(buf);
     if (wrc) return pd_refuse("write-windows");
     printf("PRERUN_PLAN\ttotal=%d\twindows=%d\twarmup=%d\theavy=%d\tnormal=%d\tout=%s\n",
@@ -1025,6 +1053,8 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
             printf("PRERUN_ESTIMATE\twave_ms=%ld\tmax_window_ms=%ld\tbudget_ms=%d\tscope=batch-timing-only\touter_overhead=UNMEASURED\treserve_ms=%d\n",
                    estimated, max_window, PD_TIMED_BUDGET_MS, PD_WINDOW_RESERVE_MS);
     }
+    if (pd_parallel_work_ms)
+        printf("PRERUN_ESTIMATE\tparallel_work_limit_ms=%d\tscope=normal-parallel\n", pd_parallel_work_ms);
     return 0;
 }
 
@@ -2443,7 +2473,7 @@ static int pd_text_has_enospc(const char *s, long n) {
     if (tx_find(s, n, "ENOSPC", 6) >= 0) return 1;
     return 0;
 }
-static int pd_parse_min_free(const char *s, unsigned long long *out) {
+static int pd_parse_positive_ull(const char *s, unsigned long long *out) {
     unsigned long long v = 0;
     if (!s[0]) return -1;
     for (const char *p = s; *p; p++) {
@@ -2455,6 +2485,12 @@ static int pd_parse_min_free(const char *s, unsigned long long *out) {
     if (v == 0) return -1;
     *out = v;
     return 0;
+}
+static int pd_plan_memory(const char *budget, const char *peak) {
+    return !pd_plan_lane_peak_mib &&
+        !pd_parse_positive_ull(budget, &pd_plan_memory_mib) &&
+        !pd_parse_positive_ull(peak, &pd_plan_lane_peak_mib) &&
+        pd_plan_memory_mib >= pd_plan_lane_peak_mib;
 }
 static long pd_mock_avail_mb = -2;
 static int pd_check_min_free(const char *out_dir, const char *wid, unsigned long long min_free_bytes) {
@@ -4479,10 +4515,20 @@ int main(int argc, char **argv) {
             else if (tx_eqz(argv[i], "--times-file") && i + 1 < argc) times_f = argv[++i];
             else if (tx_eqz(argv[i], "--priority-file") && i + 1 < argc) prio_f = argv[++i];
             else if (tx_eqz(argv[i], "--heavy-file") && i + 1 < argc) heavy_f = argv[++i];
+            else if (tx_eqz(argv[i], "--parallel-work-ms") && i + 1 < argc) {
+                pd_parallel_work_ms = pd_width(argv[++i], PD_WINDOW_TARGET_MS);
+                if (pd_parallel_work_ms < PD_TIMED_BUDGET_MS) return pd_refuse("invalid-parallel-work-ms");
+            }
             else if (tx_eqz(argv[i], "--normal-jobs") && i + 1 < argc) { pd_normal_jobs = atoi(argv[++i]); if (pd_normal_jobs < 1) pd_normal_jobs = 2; }
             else if (tx_eqz(argv[i], "--window-lanes") && i + 1 < argc) {
                 pd_plan_lanes = pd_width(argv[++i], PD_MAX_LANES);
                 if (!pd_plan_lanes) return pd_refuse("invalid-window-lanes");
+                pd_plan_lane_limit = pd_plan_lanes;
+            }
+            else if (tx_eqz(argv[i], "--window-memory-mib")) {
+                if (i + 2 >= argc || !pd_plan_memory(argv[i + 1], argv[i + 2]))
+                    return pd_refuse("invalid-window-memory-mib");
+                i += 2;
             }
             else if (tx_eqz(argv[i], "--win-size") && i + 1 < argc) win_sz = atoi(argv[++i]);
             else if (tx_eqz(argv[i], "--warmup") && i + 1 < argc) warmup = atoi(argv[++i]);
@@ -4505,10 +4551,20 @@ int main(int argc, char **argv) {
             else if (tx_eqz(argv[i], "--priority-file") && i + 1 < argc) prio_f = argv[++i];
             else if (tx_eqz(argv[i], "--near-bound-file") && i + 1 < argc) nb_f = argv[++i];
             else if (tx_eqz(argv[i], "--pack-policy") && i + 1 < argc) pol_f = argv[++i];
+            else if (tx_eqz(argv[i], "--parallel-work-ms") && i + 1 < argc) {
+                pd_parallel_work_ms = pd_width(argv[++i], PD_WINDOW_TARGET_MS);
+                if (pd_parallel_work_ms < PD_TIMED_BUDGET_MS) return pd_refuse("invalid-parallel-work-ms");
+            }
             else if (tx_eqz(argv[i], "--normal-jobs") && i + 1 < argc) { pd_normal_jobs = atoi(argv[++i]); if (pd_normal_jobs < 1) pd_normal_jobs = 2; }
             else if (tx_eqz(argv[i], "--window-lanes") && i + 1 < argc) {
                 pd_plan_lanes = pd_width(argv[++i], PD_MAX_LANES);
                 if (!pd_plan_lanes) return pd_refuse("invalid-window-lanes");
+                pd_plan_lane_limit = pd_plan_lanes;
+            }
+            else if (tx_eqz(argv[i], "--window-memory-mib")) {
+                if (i + 2 >= argc || !pd_plan_memory(argv[i + 1], argv[i + 2]))
+                    return pd_refuse("invalid-window-memory-mib");
+                i += 2;
             }
             else if (tx_eqz(argv[i], "--win-size") && i + 1 < argc) win_sz = atoi(argv[++i]);
             else if (tx_eqz(argv[i], "--warmup") && i + 1 < argc) warmup = atoi(argv[++i]);
@@ -4546,7 +4602,7 @@ int main(int argc, char **argv) {
             else if (tx_eqz(argv[i], "--load-cap") && i + 1 < argc) { load_cap = atoi(argv[++i]); fprintf(stderr, "PRERUN_DEPRECATED\t--load-cap\tignored: load gates retired 2026-11-20, use --max-jobs\n"); }
             else if (tx_eqz(argv[i], "--max-retries") && i + 1 < argc) max_ret = atoi(argv[++i]);
             else if (tx_eqz(argv[i], "--min-free")) {
-                if (i + 1 >= argc || pd_parse_min_free(argv[++i], &min_free_bytes) != 0)
+                if (i + 1 >= argc || pd_parse_positive_ull(argv[++i], &min_free_bytes) != 0)
                     return pd_refuse("invalid-min-free");
             }
             else if (tx_eqz(argv[i], "--mock-avail-mb")) {
@@ -4556,7 +4612,7 @@ int main(int argc, char **argv) {
                 else {
                     unsigned long long mv = 0;
                     if (tx_eqz(ms, "0")) pd_mock_avail_mb = 0;
-                    else if (pd_parse_min_free(ms, &mv) != 0 || mv > 1000000000ULL) return pd_refuse("invalid-mock-avail-mb");
+                    else if (pd_parse_positive_ull(ms, &mv) != 0 || mv > 1000000000ULL) return pd_refuse("invalid-mock-avail-mb");
                     else pd_mock_avail_mb = (long)mv;
                 }
             }
