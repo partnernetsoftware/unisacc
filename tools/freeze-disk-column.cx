@@ -1,0 +1,148 @@
+/* Read-only disk column for freeze-readiness.
+ * freeze-disk-column --repo REPO --cache-root CACHE --work-root WORK
+ *                   [--tmp-root TMP] [--retention-tool EXECUTABLE]
+ * The merge's dev.write.free floor is in MiB for every measured volume.
+ * Future reclaim never counts as free space. The retention child is dry-run.
+ * Exit 0 ready, 1 low or unmeasured volume, 2 usage.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sysx.processcore
+#pragma cx use cxlib.limits
+
+#define CAP 4400
+enum { RC_STALE, RC_UNREFERENCED, RC_PUBLISHED_OLD, RC_PRERUN, RC_COUNT };
+static const char *classes[] = {"STALE_PARTIAL", "UNREFERENCED", "REFERENCED_PUBLISHED_OLD", "PRERUN_PUBLISHED_OLD"};
+
+typedef struct {
+    long long bytes[RC_COUNT];
+    int seen[RC_COUNT];
+} Reclaim;
+
+static const char *disk_reason(long available, long need) {
+    if (available < 0 || need <= 0) return "DISK_UNMEASURED";
+    return available < need ? "DISK_LOW" : "OK";
+}
+
+static void volume(const char *name, long available, long need) {
+    if (available < 0) {
+        printf("FREEZE_DISK_VOLUME\t%s\tfree_mib=UNMEASURED\tfree_gib=UNMEASURED\tneed_mib=%ld\treason=DISK_UNMEASURED\n",
+               name, need);
+    } else {
+        printf("FREEZE_DISK_VOLUME\t%s\tfree_mib=%ld\tfree_gib=%.3f\tneed_mib=%ld\treason=%s\n",
+               name, available, available / 1024.0, need, disk_reason(available, need));
+    }
+}
+
+static int snap_total(char *line, Reclaim *r) {
+    char kind[64];
+    int entries, planned, used = 0;
+    long long total_bytes, planned_bytes;
+    if (sscanf(line, "SNAP_TOTAL\tclass=%63[^\t]\tentries=%d\tbytes=%lld\tplanned_entries=%d\tplanned_bytes=%lld%n",
+               kind, &entries, &total_bytes, &planned, &planned_bytes, &used) != 5) return 1;
+    for (int i = 0; i < RC_PRERUN; i++) {
+        if (strcmp(kind, classes[i])) continue;
+        if (r->seen[i] || line[used] || entries < 0 || planned < 0 || planned > entries ||
+            total_bytes < 0 || planned_bytes < 0 || planned_bytes > total_bytes) return 0;
+        r->seen[i] = 1;
+        r->bytes[i] = planned_bytes;
+    }
+    return 1;
+}
+
+static int prerun_total(char *line, Reclaim *r) {
+    const char *last = strrchr(line, '\t');
+    if (!last || strcmp(last + 1, "WOULD_DELETE")) return 1;
+    char name[512], ver[48];
+    long long bytes;
+    if (sscanf(line, "CACHE\tprerun/%511[^\t]\tversion=%47[^\t]\tbytes=%lld", name, ver, &bytes) != 3 ||
+        bytes < 0 || r->bytes[RC_PRERUN] > 9223372036854775807LL - bytes) return 0;
+    r->bytes[RC_PRERUN] += bytes;
+    return 1;
+}
+
+static int reclaim_rows(char *out, Reclaim *reclaim, int snapshot) {
+    int ready = 0;
+    for (char *line = out; *line;) {
+        char *end = strchr(line, '\n');
+        if (!end) return 0;
+        *end = 0;
+        if (snapshot && !strncmp(line, "SNAP_TOTAL\t", 11) && !snap_total(line, reclaim)) return 0;
+        if (!snapshot && !strncmp(line, "CACHE\tprerun/", 13) && !prerun_total(line, reclaim)) return 0;
+        if (!strncmp(line, "CACHE_RETENTION\tPASS\tfailed=0\tmode=dry-run\t",
+                     sizeof("CACHE_RETENTION\tPASS\tfailed=0\tmode=dry-run\t") - 1)) ready++;
+        line = end + 1;
+    }
+    if (ready != 1) return 0;
+    if (!snapshot) reclaim->seen[RC_PRERUN] = 1;
+    return 1;
+}
+
+static int measure_reclaim(const char *repo, const char *cache, char *runner,
+                           int snapshot, Reclaim *reclaim) {
+    char launcher[CAP], retention[CAP], why[256];
+    if (cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", repo) ||
+        cx_fmt(retention, sizeof retention, "%s/tools/release-cache-retain.cx", repo)) return 0;
+    char *family = snapshot ? "snap" : "prerun";
+    int bound = snapshot ? 21 : 14;
+    char *hosted[] = {"/bin/sh", launcher, retention, "--", "--prune", "--dry-run", "--include-published-old",
+                      (char *)repo, (char *)cache, family, 0};
+    char *native[] = {runner, "--prune", "--dry-run", "--include-published-old", (char *)repo, (char *)cache, family, 0};
+    np_result r = {0};
+    int ok = !pc_run(runner ? native : hosted, repo, 0, bound, &r, why, sizeof why, 1) &&
+        !r.rc && !r.residue && !r.timed_out && r.out && r.outn < (1 << 20) &&
+        !memchr(r.out, 0, r.outn) && reclaim_rows(r.out, reclaim, snapshot);
+    pc_free(&r);
+    return ok;
+}
+
+static int self_test(void) {
+    int failed = 0;
+    const long floor = 2048;
+    if (strcmp(disk_reason(floor, floor), "OK")) { puts("FAIL\tfloor-equality-ready"); failed++; }
+    else puts("PASS\tfloor-equality-ready");
+    if (strcmp(disk_reason(floor - 1, floor), "DISK_LOW")) { puts("FAIL\tbelow-floor-refused"); failed++; }
+    else puts("PASS\tbelow-floor-refused");
+    if (strcmp(disk_reason(-2, floor), "DISK_UNMEASURED")) { puts("FAIL\tstat-error-refused"); failed++; }
+    else puts("PASS\tstat-error-refused");
+    printf("FREEZE_DISK_SELFTEST\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
+    const char *values[5] = {0};
+    const char *options[] = {"--repo", "--cache-root", "--work-root", "--tmp-root", "--retention-tool"};
+    for (int at = 1; at < argc; at += 2) {
+        int i = 0;
+        while (i < 5 && strcmp(argv[at], options[i])) i++;
+        if (i == 5 || at + 1 >= argc || values[i] || argv[at + 1][0] != '/') return 2;
+        values[i] = argv[at + 1];
+    }
+    if (!values[0] || !values[1] || !values[2]) return 2;
+    if (!values[3]) values[3] = sy_tmpdir();
+    double raw = lm_get("dev.write.free", 0);
+    long need = raw >= 1 && raw <= 2147483647 && (long)raw == raw ? (long)raw : -1;
+    const char *names[] = {"cache", "work", "tmp"};
+    int low = 0, missing = 0;
+    for (int i = 0; i < 3; i++) {
+        long available = values[i + 1] ? sy_disk_avail_mb(values[i + 1]) : -1;
+        const char *reason = disk_reason(available, need);
+        volume(names[i], available, need);
+        low |= !strcmp(reason, "DISK_LOW");
+        missing |= !strcmp(reason, "DISK_UNMEASURED");
+    }
+    Reclaim reclaim = {0};
+    int snapshots_measured = measure_reclaim(values[0], values[1], (char *)values[4], 1, &reclaim);
+    int prerun_measured = measure_reclaim(values[0], values[1], (char *)values[4], 0, &reclaim);
+    for (int i = 0; i < RC_COUNT; i++) {
+        const char *mode = i == RC_PUBLISHED_OLD ? "opt-in" : "default";
+        int measured = i == RC_PRERUN ? prerun_measured : snapshots_measured;
+        if (measured && reclaim.seen[i])
+            printf("FREEZE_DISK_RECLAIM\tclass=%s\tplanned_bytes=%lld\tmode=%s\n", classes[i], reclaim.bytes[i], mode);
+        else printf("FREEZE_DISK_RECLAIM\tclass=%s\tplanned_bytes=UNMEASURED\tmode=%s\n", classes[i], mode);
+    }
+    printf("FREEZE_DISK\tready=%s\treason=%s\tneed_mib=%ld\n", low || missing ? "no" : "yes",
+           low ? "DISK_LOW" : missing ? "DISK_UNMEASURED" : "OK", need);
+    return low || missing ? 1 : 0;
+}
