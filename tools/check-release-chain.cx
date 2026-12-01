@@ -1,7 +1,8 @@
 /* Contract: checks tools/release-chain.cx (freeze to public as one resumable command) offline:
  * plan lists the five steps without side effects; a failing step names itself and prints the resume
  * command; done steps are skipped on resume while the stage commit is re-verified against HEAD;
- * usage errors refuse with rc 2. Layer: interfaces. Output: CHECK_RELEASE_CHAIN. */
+ * usage errors refuse with rc 2. Layer: interfaces. Output: CHECK_RELEASE_CHAIN.
+ * --part a..j [PREBUILT] runs one registered fixture group. */
 #pragma unisa use cxlib.netpack
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
@@ -17,12 +18,20 @@ static np_result actual(char **v) {
 }
 static int has(np_result *r, const char *s) { return r->out && strstr(r->out, s); }
 int main(int argc, char **argv) {
+    char part = 0;
+    const char *prepared = 0;
+    if ((argc == 3 || argc == 4) && !strcmp(argv[1], "--part") &&
+        strlen(argv[2]) == 1 && argv[2][0] >= 'a' && argv[2][0] <= 'j') {
+        part = argv[2][0];
+        if (argc == 4) prepared = argv[3];
+    } else if (argc == 2 && argv[1][0] != '-') prepared = argv[1];
+    else if (argc != 1) return 2;
     char base[4096]; sy_stat_t st;
     if (sr_default("release-chain", base, sizeof base) || (sy_mkdir(base, 0700) && (sy_lstat(base, &st) || st.kind != 'd' || st.uid != sy_uid() || st.mode != 0700)) ||
         sy_mkdtemp(base, "check", tmp, sizeof tmp) || cx_fmt(bin, sizeof bin, "%s/tool", tmp)) return 2;
     char driver[4096]; if (sy_realpath("./unisacc.com", driver, sizeof driver) < 0) return 2;
     char *build[] = {"sh", driver, "tools/release-chain.cx", "-o", bin, 0};
-    if (argc == 2) { if (sy_realpath(argv[1], bin, sizeof bin) < 0) return 2; }
+    if (prepared) { if (sy_realpath(prepared, bin, sizeof bin) < 0) return 2; }
     else { np_result b = actual(build); if (b.rc) { fprintf(stderr, "%s", b.err ? b.err : ""); return 2; } np_free(&b); }
     char inputs[4400], seg[4400], row[9200], state[4400], plan_state[4400];
     if (cx_fmt(inputs, sizeof inputs, "%s/inputs", tmp) || cx_fmt(seg, sizeof seg, "%s/seg", tmp) ||
@@ -30,90 +39,122 @@ int main(int argc, char **argv) {
         cx_write(seg, "x\n", 2) ||
         cx_fmt(row, sizeof row, "version\t0.0.99\ndate\t2026-01-01\nfreeze\t%s\nsegment\tinvalid\t%s\n", "0000000000000000000000000000000000000000", seg) ||
         cx_write(inputs, row, strlen(row))) return 2;
-    /* (1) plan: five steps + post-publish + precheck warnings, no state written */
-    char *plan[] = {bin, "plan", "--inputs", inputs, "--state", plan_state, "--layout", "/nonexistent-layout", 0};
-    np_result r = actual(plan);
-    ck(r.rc == 0 && has(&r, "CHAIN\tPRECHECK\tef-counts\t") && has(&r, "CHAIN\tCMD\t0a\tpack\t") && has(&r, "CHAIN\tCMD\t0b\twarm\t") &&
-       has(&r, "CHAIN\tCMD\t1\tprep\t") && has(&r, "CHAIN\tCMD\t2\tstage-a\t") && has(&r, "CHAIN\tCMD\t3\tstage-commit\t") &&
-       has(&r, "CHAIN\tCMD\t4\tstage-dry\t") && has(&r, "--strict release/evidence/v0.0.99-strict-2026-01-01.tsv") && has(&r, " --dry\n") &&
-       has(&r, "CHAIN\tCMD\t5\texecute\t") && has(&r, "CHAIN\tCMD\t6\tpost-publish\t") && has(&r, "mark-version-seq --version 0.0.99") && has(&r, "version-metrics-gen.cx -- --write-history") && has(&r, "CHAIN\tRESULT\tPLAN\tversion=0.0.99"), "plan-lists-five-steps");
-    ck(sy_exists(plan_state) == 0 && !has(&r, "CHAIN\tRUN\t"), "plan-runs-nothing");
-    ck(has(&r, "CHAIN\tCMD\tP0\tprerun-plan\t") && has(&r, "--ids-file \"${PRERUN_IDS:?}\"") && has(&r, "--normal-jobs 8 --window-lanes 3") &&
-       has(&r, "CHAIN\tCMD\tP1\tprerun-start\t") && has(&r, "--resume --max-jobs 4 --keep-going --min-free 2147483648; rc=$?; [ \"$rc\" -eq 0 ] && exit 0; [ \"$rc\" -eq 2 ] && exit 2; done; exit 1") &&
-       has(&r, "CHAIN\tCMD\tP1b\tprerun-parallel-docs\t") && has(&r, "release/rollback.txt and release/notes-0.0.99.md") &&
-       has(&r, "for attempt in 1 2; do") &&
-       has(&r, "supervise.log") && has(&r, "PRERUN_RUN status=DONE") &&
-       has(&r, "CHAIN\tCMD\tP2\tprerun-merge\t") && has(&r, "CHAIN\tCMD\tP3\tprerun-archive\t") &&
-       has(&r, "--repo . --version '0.0.99'"), "plan-prints-prerun-reentry-merge-and-archive");
-    {
-        char *lv[] = {"sh", "-c",
-            "run_loop(){ c=0; for attempt in 1 2; do c=$((c+1)); (exit \"$1\"); rc=$?; [ \"$rc\" -eq 0 ] && { echo \"C=$c RC=0\"; return 0; }; [ \"$rc\" -eq 2 ] && { echo \"C=$c RC=2\"; return 2; }; done; echo \"C=$c RC=1\"; return 1; }; "
-            "run_loop 2; echo E2=$?; run_loop 1; echo E1=$?; run_loop 0; echo E0=$?", 0};
-        np_result lr = actual(lv);
-        ck(has(&lr, "C=1 RC=2\nE2=2\n") && has(&lr, "C=2 RC=1\nE1=1\n") && has(&lr, "C=1 RC=0\nE0=0\n"),
-           "plan-prerun-start-rc2-stops-without-retry");
-        np_free(&lr);
+    np_result r;
+    if (!part || part == 'a') {
+        /* (1) plan: five steps + post-publish + precheck warnings, no state written */
+        char *plan[] = {bin, "plan", "--inputs", inputs, "--state", plan_state, "--layout", "/nonexistent-layout", 0};
+        r = actual(plan);
+        ck(r.rc == 0 && has(&r, "CHAIN\tPRECHECK\tef-counts\t") && has(&r, "CHAIN\tCMD\t0a\tpack\t") && has(&r, "CHAIN\tCMD\t0b\twarm\t") &&
+           has(&r, "CHAIN\tCMD\t1\tprep\t") && has(&r, "CHAIN\tCMD\t2\tstage-a\t") && has(&r, "CHAIN\tCMD\t3\tstage-commit\t") &&
+           has(&r, "CHAIN\tCMD\t4\tstage-dry\t") && has(&r, "--strict release/evidence/v0.0.99-strict-2026-01-01.tsv") && has(&r, " --dry\n") &&
+           has(&r, "CHAIN\tCMD\t5\texecute\t") && has(&r, "CHAIN\tCMD\t6\tpost-publish\t") && has(&r, "mark-version-seq --version 0.0.99") && has(&r, "version-metrics-gen.cx -- --write-history") && has(&r, "CHAIN\tRESULT\tPLAN\tversion=0.0.99"), "plan-lists-five-steps");
+        ck(sy_exists(plan_state) == 0 && !has(&r, "CHAIN\tRUN\t"), "plan-runs-nothing");
+        ck(has(&r, "CHAIN\tCMD\tP0\tprerun-plan\t") && has(&r, "--ids-file \"${PRERUN_IDS:?}\"") && has(&r, "--normal-jobs 8 --window-lanes 3") &&
+           has(&r, "CHAIN\tCMD\tP1\tprerun-start\t") && has(&r, "--resume --max-jobs 4 --keep-going --min-free 2147483648; rc=$?; [ \"$rc\" -eq 0 ] && exit 0; [ \"$rc\" -eq 2 ] && exit 2; done; exit 1") &&
+           has(&r, "CHAIN\tCMD\tP1b\tprerun-parallel-docs\t") && has(&r, "release/rollback.txt and release/notes-0.0.99.md") &&
+           has(&r, "for attempt in 1 2; do") &&
+           has(&r, "supervise.log") && has(&r, "PRERUN_RUN status=DONE") &&
+           has(&r, "CHAIN\tCMD\tP2\tprerun-merge\t") && has(&r, "CHAIN\tCMD\tP3\tprerun-archive\t") &&
+           has(&r, "--repo . --version '0.0.99'"), "plan-prints-prerun-reentry-merge-and-archive");
+        {
+            char *lv[] = {"sh", "-c",
+                "run_loop(){ c=0; for attempt in 1 2; do c=$((c+1)); (exit \"$1\"); rc=$?; [ \"$rc\" -eq 0 ] && { echo \"C=$c RC=0\"; return 0; }; [ \"$rc\" -eq 2 ] && { echo \"C=$c RC=2\"; return 2; }; done; echo \"C=$c RC=1\"; return 1; }; "
+                "run_loop 2; echo E2=$?; run_loop 1; echo E1=$?; run_loop 0; echo E0=$?", 0};
+            np_result lr = actual(lv);
+            ck(has(&lr, "C=1 RC=2\nE2=2\n") && has(&lr, "C=2 RC=1\nE1=1\n") && has(&lr, "C=1 RC=0\nE0=0\n"),
+               "plan-prerun-start-rc2-stops-without-retry");
+            np_free(&lr);
+        }
+        ck(has(&r, "CHAIN\tWARN\twarm\t") && has(&r, "CHAIN\tWARN\tdocs\trelease/rollback.txt or release/notes-0.0.99.md not yet updated for 0.0.99"), "plan-warns-missing-warm");
+        np_free(&r);
+        /* (1b) unregistered UNISACC_* var: warned in plan, refused rc=1 in run; allowlisted var accepted */
+        {
+            char cmd[9200];
+            cx_fmt(cmd, sizeof cmd, "UNISACC_STRAY_TEST=1 %s plan --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, plan_state);
+            char *vp[] = {"sh", "-c", cmd, 0};
+            r = actual(vp);
+            ck(r.rc == 0 && has(&r, "CHAIN\tWARN\tenv\tunregistered UNISACC_* var=UNISACC_STRAY_TEST"), "plan-warns-unregistered-env");
+            np_free(&r);
+            cx_fmt(cmd, sizeof cmd, "UNISACC_STRAY_TEST=1 %s run --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, state);
+            char *vr[] = {"sh", "-c", cmd, 0};
+            r = actual(vr);
+            ck(r.rc == 1 && has(&r, "CHAIN\tFAIL\t0\tenv-check\tunregistered UNISACC_* var=UNISACC_STRAY_TEST"), "run-refuses-unregistered-env");
+            np_free(&r);
+            cx_fmt(cmd, sizeof cmd, "UNISACC_IDENT_HELP=1 %s run --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, state);
+            char *vpfx[] = {"sh", "-c", cmd, 0};
+            r = actual(vpfx);
+            ck(r.rc == 1 && has(&r, "CHAIN\tFAIL\t0\tenv-check\tunregistered UNISACC_* var=UNISACC_IDENT_HELP"), "run-refuses-prefix-match-env");
+            np_free(&r);
+            cx_fmt(cmd, sizeof cmd, "UNISACC_IDENT_HELPER=/bin/true UNISACC_DEVSVC_DIR=/tmp/x %s plan --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, plan_state);
+            char *va[] = {"sh", "-c", cmd, 0};
+            r = actual(va);
+            ck(r.rc == 0 && !has(&r, "CHAIN\tWARN\tenv\t") && !has(&r, "CHAIN\tWARN\tident-helper\t"), "plan-allows-registered-env");
+            np_free(&r);
+            char *vap[] = {"env", "UNISACC_APE_SELF=/private/outer.ape", bin, "plan", "--inputs", inputs,
+                           "--state", plan_state, "--layout", "/nonexistent-layout", 0};
+            r = actual(vap);
+            ck(r.rc == 0 && has(&r, "CHAIN\tRESULT\tPLAN") &&
+               !has(&r, "unregistered UNISACC_* var=UNISACC_APE_SELF"), "plan-allows-ape-self-marker");
+            np_free(&r);
+            char self[4300], container[4300];
+            if (cx_fmt(self, sizeof self, "UNISACC_APE_SELF=%s", driver) ||
+                cx_fmt(container, sizeof container, "UNISACC_CONTAINER=%s", driver)) return 2;
+            char *paired[] = {"env", self, container, bin, "plan", "--inputs", inputs, "--state",
+                              plan_state, "--layout", "/nonexistent-layout", "--integrator", "fixture", 0};
+            r = actual(paired);
+            ck(r.rc == 0 && !has(&r, "unregistered UNISACC_* var=UNISACC_CONTAINER") &&
+               has(&r, "--integrator fixture"), "plan-binds-launcher-container-and-forwards-integrator");
+            np_free(&r);
+            paired[2] = "UNISACC_CONTAINER=/unrelated.ape";
+            paired[4] = "run";
+            r = actual(paired);
+            ck(r.rc == 1 && has(&r, "CHAIN\tFAIL\t0\tenv-check\tunregistered UNISACC_* var=UNISACC_CONTAINER"),
+               "run-refuses-unrelated-container");
+            np_free(&r);
+            if (cx_fmt(self, sizeof self, "UNISACC_APE_SELF=%s", bin) ||
+                cx_fmt(container, sizeof container, "UNISACC_CONTAINER=%s", bin)) return 2;
+            paired[2] = container;
+            r = actual(paired);
+            ck(r.rc == 1 && has(&r, "CHAIN\tFAIL\t0\tenv-check\tunregistered UNISACC_* var=UNISACC_CONTAINER"),
+               "run-refuses-equal-ape-variables-for-other-checkout");
+            np_free(&r);
+            cx_fmt(cmd, sizeof cmd, "env -u UNISACC_IDENT_HELPER %s plan --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, plan_state);
+            char *vi[] = {"sh", "-c", cmd, 0};
+            r = actual(vi);
+            ck(r.rc == 0 && has(&r, "CHAIN\tWARN\tident-helper\tUNISACC_IDENT_HELPER unset"), "plan-warns-unset-ident-helper");
+            np_free(&r);
+        }
+        /* Usage. */
+        char *bad[] = {bin, "run", "--inputs", inputs, "--layout", "/x", 0};
+        r = actual(bad); ck(r.rc == 2 && r.err && strstr(r.err, "REFUSE CHAIN_USAGE"), "missing-state-refused"); np_free(&r);
+        char *rel[] = {bin, "run", "--inputs", inputs, "--state", "relative", "--layout", "/x", 0};
+        r = actual(rel); ck(r.rc == 2, "relative-state-refused"); np_free(&r);
     }
-    ck(has(&r, "CHAIN\tWARN\twarm\t") && has(&r, "CHAIN\tWARN\tdocs\trelease/rollback.txt or release/notes-0.0.99.md not yet updated for 0.0.99"), "plan-warns-missing-warm");
-    np_free(&r);
-    /* (1b) unregistered UNISACC_* var: warned in plan, refused rc=1 in run; allowlisted var accepted */
-    {
-        char cmd[9200];
-        cx_fmt(cmd, sizeof cmd, "UNISACC_STRAY_TEST=1 %s plan --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, plan_state);
-        char *vp[] = {"sh", "-c", cmd, 0};
-        r = actual(vp);
-        ck(r.rc == 0 && has(&r, "CHAIN\tWARN\tenv\tunregistered UNISACC_* var=UNISACC_STRAY_TEST"), "plan-warns-unregistered-env");
+    if (!part || part == 'b') {
+        /* (2) a failing first step names itself, prints the child refusal and the resume command */
+        char *run[] = {bin, "run", "--inputs", inputs, "--state", state, "--layout", "/nonexistent-layout", 0, 0, 0};
+        r = actual(run);
+        ck(r.rc == 1 && has(&r, "CHAIN\tFAIL\t1\tprep\trc=2") && has(&r, "SEGMENT_IDENTITY") && has(&r, "NEXT\t1\t") && has(&r, " --from 1\n") &&
+           !has(&r, "CHAIN\tRUN\t2\t"), "failed-step-named-with-resume");
+        char marker[4500]; if (cx_fmt(marker, sizeof marker, "%s/prep.done", state)) return 2;
+        ck(sy_exists(marker) == 0, "failed-step-not-marked-done");
         np_free(&r);
-        cx_fmt(cmd, sizeof cmd, "UNISACC_STRAY_TEST=1 %s run --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, state);
-        char *vr[] = {"sh", "-c", cmd, 0};
-        r = actual(vr);
-        ck(r.rc == 1 && has(&r, "CHAIN\tFAIL\t0\tenv-check\tunregistered UNISACC_* var=UNISACC_STRAY_TEST"), "run-refuses-unregistered-env");
+        /* (3) resume: done steps below --from are skipped, the stage commit is re-verified against HEAD */
+        char m2[4500]; if (cx_fmt(m2, sizeof m2, "%s/stage-a.done", state) || cx_write(marker, "prep\trc=0\n", 10) || cx_write(m2, "stage-a\trc=0\n", 13)) return 2;
+        run[8] = "--from"; run[9] = "3";
+        r = actual(run);
+        ck(r.rc == 1 && has(&r, "CHAIN\tSKIP\t1\tprep\tdone") && has(&r, "CHAIN\tSKIP\t2\tstage-a\tdone") &&
+           has(&r, "CHAIN\tFAIL\t3\tstage-commit\tHEAD lacks the stage bytes of release/candidate.tsv") && has(&r, " --from 3\n") &&
+           !has(&r, "CHAIN\tCMD\t4\t"), "resume-skips-done-and-reverifies-stage");
         np_free(&r);
-        cx_fmt(cmd, sizeof cmd, "UNISACC_IDENT_HELP=1 %s run --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, state);
-        char *vpfx[] = {"sh", "-c", cmd, 0};
-        r = actual(vpfx);
-        ck(r.rc == 1 && has(&r, "CHAIN\tFAIL\t0\tenv-check\tunregistered UNISACC_* var=UNISACC_IDENT_HELP"), "run-refuses-prefix-match-env");
-        np_free(&r);
-        cx_fmt(cmd, sizeof cmd, "UNISACC_IDENT_HELPER=/bin/true UNISACC_DEVSVC_DIR=/tmp/x %s plan --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, plan_state);
-        char *va[] = {"sh", "-c", cmd, 0};
-        r = actual(va);
-        ck(r.rc == 0 && !has(&r, "CHAIN\tWARN\tenv\t") && !has(&r, "CHAIN\tWARN\tident-helper\t"), "plan-allows-registered-env");
-        np_free(&r);
-        char *vap[] = {"env", "UNISACC_APE_SELF=/private/outer.ape", bin, "plan", "--inputs", inputs,
-                       "--state", plan_state, "--layout", "/nonexistent-layout", 0};
-        r = actual(vap);
-        ck(r.rc == 0 && has(&r, "CHAIN\tRESULT\tPLAN") &&
-           !has(&r, "unregistered UNISACC_* var=UNISACC_APE_SELF"), "plan-allows-ape-self-marker");
-        np_free(&r);
-        cx_fmt(cmd, sizeof cmd, "env -u UNISACC_IDENT_HELPER %s plan --inputs %s --state %s --layout /nonexistent-layout", bin, inputs, plan_state);
-        char *vi[] = {"sh", "-c", cmd, 0};
-        r = actual(vi);
-        ck(r.rc == 0 && has(&r, "CHAIN\tWARN\tident-helper\tUNISACC_IDENT_HELPER unset"), "plan-warns-unset-ident-helper");
+        /* (4) --from 1 reruns a step even when marked done */
+        run[9] = "1";
+        r = actual(run);
+        ck(r.rc == 1 && !has(&r, "CHAIN\tSKIP\t1\t") && has(&r, "CHAIN\tFAIL\t1\tprep\t"), "from-reruns-marked-step");
         np_free(&r);
     }
-    /* (2) a failing first step names itself, prints the child refusal and the resume command */
-    char *run[] = {bin, "run", "--inputs", inputs, "--state", state, "--layout", "/nonexistent-layout", 0, 0, 0};
-    r = actual(run);
-    ck(r.rc == 1 && has(&r, "CHAIN\tFAIL\t1\tprep\trc=2") && has(&r, "SEGMENT_IDENTITY") && has(&r, "NEXT\t1\t") && has(&r, " --from 1\n") &&
-       !has(&r, "CHAIN\tRUN\t2\t"), "failed-step-named-with-resume");
-    char marker[4500]; if (cx_fmt(marker, sizeof marker, "%s/prep.done", state)) return 2;
-    ck(sy_exists(marker) == 0, "failed-step-not-marked-done");
-    np_free(&r);
-    /* (3) resume: done steps below --from are skipped, the stage commit is re-verified against HEAD */
-    char m2[4500]; if (cx_fmt(m2, sizeof m2, "%s/stage-a.done", state) || cx_write(marker, "prep\trc=0\n", 10) || cx_write(m2, "stage-a\trc=0\n", 13)) return 2;
-    run[8] = "--from"; run[9] = "3";
-    r = actual(run);
-    ck(r.rc == 1 && has(&r, "CHAIN\tSKIP\t1\tprep\tdone") && has(&r, "CHAIN\tSKIP\t2\tstage-a\tdone") &&
-       has(&r, "CHAIN\tFAIL\t3\tstage-commit\tHEAD lacks the stage bytes of release/candidate.tsv") && has(&r, " --from 3\n") &&
-       !has(&r, "CHAIN\tCMD\t4\t"), "resume-skips-done-and-reverifies-stage");
-    np_free(&r);
-    /* (4) --from 1 reruns a step even when marked done */
-    run[9] = "1";
-    r = actual(run);
-    ck(r.rc == 1 && !has(&r, "CHAIN\tSKIP\t1\t") && has(&r, "CHAIN\tFAIL\t1\tprep\t"), "from-reruns-marked-step");
-    np_free(&r);
     /* (4b) step 3 X_PUSHED check: committed to HEAD but not pushed to origin/main -> FAIL X_PUSHED; pushed -> PASS step 3 */
-    {
+    if (!part || part == 'c') {
         char cmd1[9200], cmd2[4096];
         cx_fmt(cmd1, sizeof cmd1,
             "T=%s/xpush; mkdir -p \"$T/repo/release/evidence/0.0.99\" \"$T/st/stage/release/evidence/0.0.99\" && "
@@ -146,7 +187,7 @@ int main(int argc, char **argv) {
         np_free(&r);
     }
     /* (5b) retry-ci: dry mode, real recovery with fake gh + fake evidence, idempotent rerun, non-draft refusal, bad run-id */
-    {
+    if (!part || part == 'd') {
         char cmd[9200];
         cx_fmt(cmd, sizeof cmd,
             "T=%s/rci; mkdir -p \"$T/ev\" && "
@@ -188,8 +229,8 @@ int main(int argc, char **argv) {
            has(&r, "HDRONLYRC=2\n") && has(&r, "candidate needs header + data row"), "retry-ci-bad-run-id-rc2");
         np_free(&r);
     }
-    /* (5c) steps 0a/0b split + idempotency + check-ef-counts positive & negative controls */
-    {
+    /* Steps 0a/0b split and warm receipt replay. */
+    if (!part || part == 'e') {
         char cmd[9200];
         cx_fmt(cmd, sizeof cmd,
             "T=%s/pre0; mkdir -p \"$T/st\" \"$T/pk\" && "
@@ -197,6 +238,19 @@ int main(int argc, char **argv) {
             "%s plan --inputs \"$T/in-both.tsv\" --state \"$T/st\" --layout /nonexistent-layout; echo PBOTH=$?; "
             "printf 'version\\t0.0.99\\ndate\\t2026-01-01\\npack\\t%s/pre0/pk\\n' > \"$T/in-nowarm.tsv\" && "
             "%s run --inputs \"$T/in-nowarm.tsv\" --state \"$T/st\" --layout /nonexistent-layout; echo NWRC=$?; "
+            "rm -rf \"$T\"",
+            tmp, tmp, tmp, bin, tmp, bin);
+        char *vp[] = {"sh", "-c", cmd, 0};
+        r = actual(vp);
+        ck(has(&r, "PBOTH=0\n") && has(&r, "CHAIN\tSKIP\t0a\tpack\tprovided-in-inputs\n") && has(&r, "CHAIN\tSKIP\t0b\twarm\tprovided-in-inputs\n"), "plan-skips-provided-pack-and-warm");
+        ck(has(&r, "NWRC=1\n") && has(&r, "CHAIN\tRUN\t0b\twarm\t") && has(&r, "CHAIN\tFAIL\t0b\twarm\t"), "run-executes-split-warm-step-before-prep");
+        np_free(&r);
+    }
+    if (!part || part == 'j') {
+        char cmd[9200];
+        cx_fmt(cmd, sizeof cmd,
+            "T=%s/pre0; mkdir -p \"$T/st\" \"$T/pk\" && "
+            "printf 'version\\t0.0.99\\ndate\\t2026-01-01\\npack\\t%s/pre0/pk\\n' > \"$T/in-nowarm.tsv\" && "
             "printf '%s/pre0/warm-fake.tsv\\n' > \"$T/st/warm.done\" && "
             "%s run --inputs \"$T/in-nowarm.tsv\" --state \"$T/st\" --layout /nonexistent-layout; echo WDONE=$?; "
             "grep -q 'warm\t%s/pre0/warm-fake.tsv' \"$T/st/inputs-resolved.tsv\" && echo RESOLVED_OK=1; "
@@ -207,15 +261,15 @@ int main(int argc, char **argv) {
             "%s run --inputs \"$T/in-nowarm.tsv\" --state \"$T/st\" --layout /nonexistent-layout --from 3; "
             "grep -qx 'warm\t%s/pre0/warm-fake.tsv' \"$T/st/inputs-resolved.tsv\" && echo FROM3_WARM=1; "
             "rm -rf \"$T\"",
-            tmp, tmp, tmp, bin, tmp, bin, tmp, bin, tmp, bin, tmp, bin, tmp);
+            tmp, tmp, tmp, bin, tmp, bin, tmp, bin, tmp);
         char *vp[] = {"sh", "-c", cmd, 0};
         r = actual(vp);
-        ck(has(&r, "PBOTH=0\n") && has(&r, "CHAIN\tSKIP\t0a\tpack\tprovided-in-inputs\n") && has(&r, "CHAIN\tSKIP\t0b\twarm\tprovided-in-inputs\n"), "plan-skips-provided-pack-and-warm");
-        ck(has(&r, "NWRC=1\n") && has(&r, "CHAIN\tRUN\t0b\twarm\t") && has(&r, "CHAIN\tFAIL\t0b\twarm\t"), "run-executes-split-warm-step-before-prep");
         ck(has(&r, "WDONE=1\n") && has(&r, "CHAIN\tSKIP\t0b\twarm\tdone\n") && has(&r, "RESOLVED_OK=1\n"), "run-skips-done-warm-and-injects-resolved-inputs");
         ck(has(&r, "FROM2_WARM=1\n") && has(&r, "FROM3_WARM=1\n"), "resume-after-prep-restores-warm-input");
         np_free(&r);
-
+    }
+    if (!part || part == 'f') {
+        char cmd[9200];
         cx_fmt(cmd, sizeof cmd,
             "T=%s/efc; mkdir -p \"$T\" && "
             "%s check-ef-counts --expected-fail release/evidence/0.0.86/expected-fail.tsv --strict release/evidence/v0.0.86-strict-2026-11-20.tsv; echo REAL86=$?; "
@@ -245,7 +299,7 @@ int main(int argc, char **argv) {
         np_free(&r);
     }
     /* Freeze conflict policy: retire one query-only table, keep the rest staged as conflicts. */
-    {
+    if (!part || part == 'g') {
         char cmd[9200];
         cx_fmt(cmd, sizeof cmd,
             "T=%s/freeze; git init -q -b fixture \"$T\" && cd \"$T\" && "
@@ -290,7 +344,7 @@ int main(int argc, char **argv) {
         if (cx_fmt(fixture, sizeof fixture, "%s/freeze", tmp) || sy_remove_all(fixture)) return 2;
     }
     /* (4b) mark-version-seq verifies tag + INDEX + readback before updating state atomically, is idempotent, and refuses missing preconditions */
-    {
+    if (!part || part == 'h') {
         char mrepo[4400], vseq[4400], idxdir[4400], idx99[4400], idx999[4400], gcmd[4800];
         if (cx_fmt(mrepo, sizeof mrepo, "%s/mrepo", tmp) ||
             cx_fmt(vseq, sizeof vseq, "%s/mrepo/build/version-seq.tsv", tmp) ||
@@ -495,7 +549,7 @@ int main(int argc, char **argv) {
         if (sy_remove_all(mrepo)) return 2;
     }
     /* (4c) R71 backup-evidence pre-gate: copies 7 chain+prerun artifacts to out-of-repo backup with sha256 manifest, and refuses execute (step 5) when missing or tampered */
-    {
+    if (!part || part == 'i') {
         char btest[4400], brepo[4400], bchain[4400], bpre[4400], bdir[4400], binrepo[4400], bst[4400], bcmd[8192];
         if (cx_fmt(btest, sizeof btest, "%s/bktest", tmp) ||
             cx_fmt(brepo, sizeof brepo, "%s/bktest/repo", tmp) ||
@@ -702,11 +756,6 @@ int main(int argc, char **argv) {
         np_free(&rrl);
         if (sy_remove_all(btest)) return 2;
     }
-    /* (5) usage */
-    char *bad[] = {bin, "run", "--inputs", inputs, "--layout", "/x", 0};
-    r = actual(bad); ck(r.rc == 2 && r.err && strstr(r.err, "REFUSE CHAIN_USAGE"), "missing-state-refused"); np_free(&r);
-    char *rel[] = {bin, "run", "--inputs", inputs, "--state", "relative", "--layout", "/x", 0};
-    r = actual(rel); ck(r.rc == 2, "relative-state-refused"); np_free(&r);
     if (cx_rmtree(tmp)) return 2;
     printf("CHECK_RELEASE_CHAIN\tpass=%d\tfail=%d\n", passed, failed);
     return failed != 0;

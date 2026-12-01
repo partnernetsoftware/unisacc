@@ -11,6 +11,7 @@
 #pragma cx use sys.env
 #pragma cx use sys.proc
 #pragma cx use sys.posix
+#pragma cx use sys.sha
 #pragma cx use text.text
 #pragma cx use text.fmt
 #pragma cx use mem.heap
@@ -28,6 +29,30 @@ static int copy_rel(const char *root, const char *base, const char *rel, int mod
     char s[4400], d[4400];
     if (cx_fmt(s, sizeof s, "%s/%s", root, rel) || cx_fmt(d, sizeof d, "%s/%s", base, rel)) return -1;
     return copy_f(s, d, mode);
+}
+
+static int fixture_pins(const char *base, const char *dest) {
+    const char *packages[] = {"argx", "sqlite", "tsvx"};
+    char table[1024] = "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\n";
+    long used = strlen(table);
+    for (int i = 0; i < 3; i++) {
+        const char *pkg = packages[i];
+        char path[4400], sha[65];
+        unsigned char *data = 0;
+        int64_t size = 0;
+        if (cx_fmt(path, sizeof path, "%s/build/ext-package-files/%s.tsv", base, pkg)) return 1;
+        if (sy_read_file(path, &data, &size, 1048576) < 0 || !data || size <= 0) {
+            if (data) mm_free(data);
+            return 1;
+        }
+        int rc = sy_sha256_hex(data, size, sha);
+        mm_free(data);
+        if (rc || cx_fmt(table + used, sizeof table - used,
+                         "%s\tcx-pkgs\t1111111111111111111111111111111111111111\tpkgs/%s\text/%s\t%s\tchain\n",
+                         pkg, pkg, pkg, sha)) return 1;
+        used += strlen(table + used);
+    }
+    return sy_write_file(dest, table, used, 0644) < 0;
 }
 
 static int run_pc(const char *repo, const char *root, const char *scratch, char *out, int ocap) {
@@ -61,7 +86,6 @@ int main(int argc, char **argv) {
     char root[4096], parent[4400], base[4400], scratch[4400], dp[4400], dd[4400], sp[4400], sd[4400], p[4400], out[16384];
     int asserts = 0, failed = 0, rc;
     static const char *rels[] = {
-        "build/ext-package-pins.tsv",
         "build/ext-package-files/argx.tsv",
         "build/ext-package-files/sqlite.tsv",
         "build/ext-package-files/tsvx.tsv",
@@ -70,6 +94,10 @@ int main(int argc, char **argv) {
         "ext/tsvx/merge3.cx",
         "ext/tsvx/read.cx",
         "ext/tsvx/table.cx",
+        /* Runtime imports resolved via cxroot.tsv, separate from the fixture's pins. */
+        "ext/sysx/process.cx",
+        "ext/sysx/processcore.cx",
+        "ext/sysx/reaper.cx",
         "tools/ext-package-pin.cx",
         0
     };
@@ -86,7 +114,7 @@ int main(int argc, char **argv) {
     if (sy_mkdtemp(sy_tmpdir(), "pc-extpin-chk-", parent, sizeof parent) != 0 ||
         cx_fmt(base, sizeof base, "%s/repo", parent) || cx_fmt(scratch, sizeof scratch, "%s/scratch", parent) ||
         sy_mkdir_all(base, 0700) || sy_mkdir_all(scratch, 0700) ||
-        cx_fmt(sp, sizeof sp, "%s/build/ext-package-pins.tsv", root) ||
+        cx_fmt(sp, sizeof sp, "%s/fixture-pins.tsv", parent) ||
         cx_fmt(sd, sizeof sd, "%s/ext/sqlite/db.cx", root) ||
         cx_fmt(dp, sizeof dp, "%s/build/ext-package-pins.tsv", base) ||
         cx_fmt(dd, sizeof dd, "%s/ext/sqlite/db.cx", base)) return 2;
@@ -95,11 +123,13 @@ int main(int argc, char **argv) {
     if (cx_fmt(p, sizeof p, "%s/ext/argx", base)) return 2; sy_mkdir_all(p, 0700);
     if (cx_fmt(p, sizeof p, "%s/ext/sqlite", base)) return 2; sy_mkdir_all(p, 0700);
     if (cx_fmt(p, sizeof p, "%s/ext/tsvx", base)) return 2; sy_mkdir_all(p, 0700);
+    if (cx_fmt(p, sizeof p, "%s/ext/sysx", base) || sy_mkdir_all(p, 0700)) return 2;
     if (cx_fmt(p, sizeof p, "%s/tools", base)) return 2; sy_mkdir_all(p, 0700);
 
     for (int i = 0; rels[i]; i++) {
         if (copy_rel(root, base, rels[i], 0644) < 0) { sy_remove_all(parent); return 2; }
     }
+    if (fixture_pins(base, sp) || copy_f(sp, dp, 0644) < 0) { sy_remove_all(parent); return 2; }
 
     /* Commit baseline with a 1-byte placeholder in ext/sqlite/db.cx so Case 1 staging clean db.cx
      * produces a non-empty git diff --cached and genuinely invokes ext_pin_staged_gate. */

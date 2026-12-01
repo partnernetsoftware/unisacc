@@ -2,6 +2,9 @@
  *
  *   sh ./unisacc.com tools/release-exec.cx -- --execute CANDIDATE_TSV --layout DIR
  *        [--from-step N] [--dry] [--out DIR] [--strict FILE] [--baseline APE]
+ *   sh ./unisacc.com tools/release-exec.cx -- --preflight CANDIDATE_TSV --layout DIR [--strict FILE] [--integrator OWNER]
+ * --preflight collects independent G1 failures. Gates needing a write, remote state,
+ * or evidence produced by a failed prerequisite are PENDING. No release state is written.
  *   (also reached as: tools/release-run.cx -- --execute ...)
  *
  * Runs in the repo root (cwd). Seven steps, same order and commands as release-run --plan:
@@ -59,6 +62,7 @@
 #pragma unisa use text.fmt
 #pragma unisa use cxlib.netpack
 #pragma unisa use cxlib.releasecandidate
+#pragma unisa use cxlib.commitpaths
 #pragma unisa use cxlib.releaseseq
 #pragma unisa use cxlib.outfmt
 #pragma unisa use sys.posix
@@ -69,9 +73,17 @@
 #define REPO cand.repo
 static char checkout_product[260];
 static RcCandidate cand;
+static const char *release_integrator;
 static char here[4096], table[4096], layout[4096], outdir[4096], evdir[4400], strictp[4400], baseline[4096];
 static char indexp[4500], xsha[64], y1sha[64], runid[32], prevtag[64], timebuf[64];
 static int dry, redispatch, from_step = 1, cur_step, published, deferred;
+static int preflight;
+static long preflight_deadline;
+static char *preflight_strict_bytes;
+static long preflight_strict_len;
+static char *preflight_policy_bytes;
+static long preflight_policy_len;
+enum { PREFLIGHT_GATE_FAILED = 42 };
 static long step_t0;
 static const char *step_names[8] = {"-", "X-commit", "draft", "ci", "Y1", "publish", "readback", "Y2"};
 
@@ -88,9 +100,13 @@ static char public_notes_source[160];
 static void say(const char *tag, const char *a, const char *b) {
     sy_printf("%s\t%d\t%s\t%s\n", tag, cur_step, a, b ? b : "-");
 }
+static void gate_pending(const char *gate, const char *detail) {
+    sy_printf("GATE\t%d\t%s\tPENDING\t%s\n", cur_step, gate, detail);
+}
 static void refuse(const char *gate, const char *detail) {
     sy_printf("GATE\t%d\t%s\tFAIL\t%s\n", cur_step, gate, detail);
     sy_eprintf("release-exec: REFUSE RELEASE_EXEC_GATE_%s step=%d %s\n", gate, cur_step, detail);
+    if (preflight) sy_exit(PREFLIGHT_GATE_FAILED);
     if (cur_step == 3 && is_digits(runid) && (tx_eqz(gate, "CI_SUCCESS") || tx_eqz(gate, "CI_VERDICT"))) {
         sy_printf("NEXT\t%d\ttransient CI failure (same candidate): release-exec --execute %s --layout %s --from-step 3 --redispatch\n",
                   cur_step, table, layout);
@@ -109,6 +125,11 @@ static void gate_deferred(const char *gate, const char *detail) { deferred++; sy
 static int run(char **v, int secs, char *o, long cap) {
     np_result r = {0}; char why[512] = {0}; int rc;
     if (o && cap > 0) o[0] = 0;
+    if (preflight) {
+        long remaining = (preflight_deadline - sy_now_ms()) / 1000;
+        if (remaining < 1) return -1;
+        if (remaining < secs) secs = (int)remaining;
+    }
     if (np_run(v, here, 0, secs, &r, why, sizeof why)) { np_free(&r); return -1; }
     rc = r.rc;
     if (o && cap > 0) {
@@ -229,6 +250,75 @@ static int tab_field(const char *l, long ll, int col, char *o, long cap) {
     o[j] = 0;
     return 1;
 }
+
+static int integrator_name(const char *name) {
+    size_t n = strlen(name);
+    return n > 0 && n < 64 && strspn(name,
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == n;
+}
+
+/* Returns 0 for a checkout with no active row, 1 for a bound proof, -1 on refusal. */
+static int release_owner_proof(void) {
+    char bytes[16384], tracked[256], tag[80], base[64], owner[64], expiry[32], paths[1200], expected[80];
+    char *lookup[] = {"git", "--no-replace-objects", "ls-tree", "HEAD", "--", "build/freeze.tsv", 0};
+    char *show_freeze[] = {"git", "--no-replace-objects", "show", "HEAD:build/freeze.tsv", 0};
+    if (run(lookup, 5, tracked, sizeof tracked)) return -1;
+    if (!tracked[0]) return release_integrator ? -1 : 0;
+    if (run(show_freeze, 5, bytes, sizeof bytes)) return -1;
+    long at = 0, len, size = tlen(bytes);
+    const char *line;
+    int rows = 0;
+    while (line_next(bytes, size, &at, &line, &len)) {
+        if (!len || line[0] == '#') continue;
+        if (rows++ || !tab_field(line, len, 0, tag, sizeof tag) ||
+            !tab_field(line, len, 1, base, sizeof base) || !is_hex(base, 40) ||
+            !tab_field(line, len, 2, owner, sizeof owner) || !integrator_name(owner) ||
+            !tab_field(line, len, 3, expiry, sizeof expiry) ||
+            !tab_field(line, len, 4, paths, sizeof paths) || !paths[0] || tab_field(line, len, 5, tracked, sizeof tracked) ||
+            len != (long)(strlen(tag) + strlen(base) + strlen(owner) + strlen(expiry) + strlen(paths) + 4))
+            return -1;
+    }
+    if (!rows) return release_integrator ? -1 : 0;
+    if (!release_integrator || !tx_eqz(release_integrator, owner) ||
+        cx_fmt(expected, sizeof expected, "%s-FREEZE", cand.version) || !tx_eqz(expected, tag) ||
+        !expiry[0] || strlen(expiry) > 18 || strspn(expiry, "0123456789") != strlen(expiry) ||
+        atoll(expiry) <= sy_wall_s()) return -1;
+    char *follows_base[] = {"git", "--no-replace-objects", "merge-base", "--is-ancestor", base, cand.commit, 0};
+    char *contains_f[] = {"git", "--no-replace-objects", "merge-base", "--is-ancestor", cand.commit, "HEAD", 0};
+    return run(follows_base, 5, 0, 0) || run(contains_f, 5, 0, 0) ? -1 : 1;
+}
+
+static int release_git_act(char **argv) {
+    if (dry) return act(argv, 55, 0, 0);
+    int owner = release_owner_proof();
+    if (owner < 0) refuse("FREEZE_OWNER", "release git write requires the current candidate's live freeze owner");
+    if (!owner) return act(argv, 55, 0, 0);
+    char integ[96], devowner[96], *scoped[130];
+    int k = 0;
+    if (cx_fmt(integ, sizeof integ, "UNISACC_INTEGRATOR=%s", release_integrator) ||
+        cx_fmt(devowner, sizeof devowner, "DEVSVC_OWNER=%s", release_integrator)) die("integrator scope");
+    scoped[k++] = "env"; scoped[k++] = "-u"; scoped[k++] = "DEVSVC_DEV";
+    scoped[k++] = integ; scoped[k++] = devowner;
+    for (int i = 0; argv[i]; i++) {
+        if (k + 1 >= 130) die("release git argv");
+        scoped[k++] = argv[i];
+    }
+    scoped[k] = 0;
+    return act(scoped, 55, 0, 0);
+}
+
+static void prepare_release_worker(void) {
+    char receipt[256], head[64], ending[80];
+    char *rev[] = {"git", "rev-parse", "HEAD", 0};
+    char *warm[] = {"env", "-u", "DEVSVC_DEV", "sh", checkout_product, "tools/devsvc.cx", "--", "prebuild-self", 0};
+    if (run(rev, 5, head, sizeof head) || !is_hex(head, 40) ||
+        cx_fmt(ending, sizeof ending, "\tcommit=%s", head) ||
+        run(warm, 55, receipt, sizeof receipt) || strncmp(receipt, "PREPARED\tkey=", 13) ||
+        strlen(receipt) != 33 + strlen(ending) || !rcand_hex(receipt + 13, 20) ||
+        !tx_eqz(receipt + 33, ending))
+        die("RELEASE_EXEC_GATE_DEVSVC_PREPARE: run devsvc prebuild-self for the release checkout before retry");
+    sy_printf("RELEASE_EXEC\tDEVSVC\t%s\n", receipt);
+}
 /* release/evidence/V/INDEX.tsv: first column in {a,b} -> column 3 (path_or_ref) */
 static int index_ref(const char *a, const char *b, char *o, long cap) {
     char p[4500], f0[128]; long n, at = 0, ll; const char *ls; char *t; int found = 0;
@@ -259,6 +349,7 @@ static int pushed(const char *sha) {
  * Main advanced is not a candidate defect: no automatic merge, no rollback of public state;
  * the operator merges, re-checks and resumes with --from-step. Missing refs or history refuse. */
 static void refuse_main(const char *gate, const char *detail) {
+    if (preflight) refuse(gate, detail);
     sy_printf("GATE\t%d\t%s\tFAIL\t%s\n", cur_step, gate, detail);
     sy_eprintf("release-exec: REFUSE RELEASE_EXEC_GATE_%s step=%d %s\n", gate, cur_step, detail);
     sy_printf("NEXT\t%d\tmerge origin/main, verify SOURCES_SID unchanged, then resume --from-step %d with --post-chain-merge REASON; or return HEAD to chain_rev and --from-step %d\n",
@@ -274,7 +365,8 @@ static void gate_main(void) {
     char *rh[] = {"git", "rev-parse", "--verify", "--quiet", "HEAD", 0};
     char *an[] = {"git", "merge-base", "--is-ancestor", "origin/main", "HEAD", 0};
     if (cur_step < from_step) return;
-    if (dry) show(fe, "DRY");
+    if (preflight) gate_pending("MAIN_FETCH", "remote ancestry must be refreshed on execute");
+    else if (dry) show(fe, "DRY");
     else { show(fe, "READ"); if (run(fe, 30, o, sizeof o)) refuse_main("MAIN_FETCH", "git fetch origin failed"); }
     if (run(rm, 10, om, sizeof om) || !is_hex(om, 40)) refuse_main("MAIN_UNKNOWN", "no refs/remotes/origin/main");
     if (run(rh, 10, head, sizeof head) || !is_hex(head, 40)) refuse_main("MAIN_UNKNOWN", "no HEAD commit");
@@ -348,7 +440,10 @@ static int expected_fail(const char *id, char *want, long cap, char *reason, lon
     char p[4500], f0[128]; long n, at = 0, ll; const char *ls; char *t; int ok = 0;
     want[0] = 0;
     if (reason && rcap > 0) reason[0] = 0;
-    if (cx_fmt(p, sizeof p, "%s/expected-fail.tsv", evdir) || !(t = slurp(p, &n))) return 0;
+    if (preflight) { t = preflight_policy_bytes; n = preflight_policy_len; }
+    else if (cx_fmt(p, sizeof p, "%s/expected-fail.tsv", evdir)) return 0;
+    else t = slurp(p, &n);
+    if (!t) return 0;
     while (line_next(t, n, &at, &ls, &ll)) {
         if (!ll || ls[0] == '#') continue;
         tab_field(ls, ll, 0, f0, sizeof f0);
@@ -358,17 +453,18 @@ static int expected_fail(const char *id, char *want, long cap, char *reason, lon
             ok = want[0] != 0;
         }
     }
-    free(t);
+    if (!preflight) free(t);
     return ok;
 }
-static void find_strict(void) {
+static const char *find_strict(void) {
     char dir[4500], pre[128], best[512]; static char nb[262144]; int fd, cnt, pos = 0;
-    if (strictp[0]) return;
+    if (strictp[0]) return 0;
     best[0] = 0;
-    if (cx_fmt(dir, sizeof dir, "%s/release/evidence", here) || cx_fmt(pre, sizeof pre, "v%s-strict-", cand.version)) die("strict path");
+    if (cx_fmt(dir, sizeof dir, "%s/release/evidence", here) || cx_fmt(pre, sizeof pre, "v%s-strict-", cand.version)) return "strict path too long";
     fd = sy_open(dir, O_RDONLY, 0);
-    if (fd < 0) refuse("STRICT", "release/evidence unreadable");
+    if (fd < 0) return "release/evidence unreadable";
     cnt = sy_dir_names(fd, nb, (int)sizeof nb); sy_close(fd);
+    if (cnt < 0) return "cannot enumerate release/evidence";
     while (cnt > 0 && pos < (int)sizeof nb) {
         const char *nm = nb + pos; long len = tx_len(nm, (long)sizeof nb - pos);
         if (len <= 0) break;
@@ -376,8 +472,9 @@ static void find_strict(void) {
             mm_copy(best, (long)sizeof best, nm, len + 1);
         pos += (int)len + 1; cnt--;
     }
-    if (!best[0]) refuse("STRICT", "no release/evidence/vVERSION-strict-*.tsv");
-    if (cx_fmt(strictp, sizeof strictp, "%s/%s", dir, best)) die("strict path");
+    if (!best[0]) return "no release/evidence/vVERSION-strict-*.tsv";
+    if (cx_fmt(strictp, sizeof strictp, "%s/%s", dir, best)) return "strict path too long";
+    return 0;
 }
 /* Fold qualify's append-only evidence in its recorded order, like --resume.
    RAW identifies the execution associated with the latest structured row. */
@@ -924,6 +1021,11 @@ static void prior_record(const char *id,const char *sha,const prior_result *resu
     np_puts(&prior_weak_notes,line);
 }
 
+static void check_public_ascii(const char *bytes, size_t n, const char *gate) {
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)bytes[i] > 127) refuse(gate, "release body contains non-ASCII bytes");
+}
+
 static void prepare_public_notes(void) {
     long n=0;
     if(cx_fmt(public_notes_source,sizeof public_notes_source,"release/notes-%s.md",cand.version))die("release notes path");
@@ -933,9 +1035,8 @@ static void prepare_public_notes(void) {
     np_put(&public_body,notes,public_notes_n);
     free(notes);
     if(prior_weak_notes.n)np_put(&public_body,prior_weak_notes.p,prior_weak_notes.n);
-    for(size_t i=0;i<public_body.n;i++)
-        if((unsigned char)public_body.p[i]>127)refuse("PUBLIC_NOTES","release body contains non-ASCII bytes");
-    gate_pass("PUBLIC_NOTES","release body is ASCII");
+    check_public_ascii(public_body.p, public_body.n, "PUBLIC_NOTES");
+    gate_pass("PUBLIC_NOTES", preflight ? "base notes are ASCII" : "release body is ASCII");
 }
 
 static void prior_save(void) {
@@ -949,8 +1050,12 @@ static void prior_save(void) {
 
 static int prior_policies(const char *strict,long strict_n) {
     char path[4500],published[80]={0};long n,at=0,len;const char *line;
-    if(cx_fmt(path,sizeof path,"%s/expected-fail.tsv",evdir))die("expected-fail path");
-    char *policies=slurp(path,&n);
+    char *policies;
+    if (preflight) { policies = preflight_policy_bytes; n = preflight_policy_len; }
+    else {
+        if(cx_fmt(path,sizeof path,"%s/expected-fail.tsv",evdir))die("expected-fail path");
+        policies = slurp(path, &n);
+    }
     if(!policies)return 0;
     int count=0;
     while(line_next(policies,n,&at,&line,&len)){
@@ -974,16 +1079,13 @@ static int prior_policies(const char *strict,long strict_n) {
         prior_record(id,want+6,&result);
         count++;
     }
-    free(policies);
+    if (!preflight) free(policies);
     return count;
 }
 
-static void gate_strict(void) {
-    long n, at = 0, ll; const char *ls; char *t, id[128], st[32], c[80], d[512], want[192], got[192], reason[256];
-    int rows = 0, xf = 0, ver = 0;
-    find_strict();
-    if (!(t = slurp(strictp, &n))) refuse("STRICT", strictp);
-    xf = prior_policies(t,n);
+static void gate_strict_rows(char *t, long n, int xf) {
+    long at = 0, ll; const char *ls; char id[128], st[32], c[80], d[512], want[192], got[192], reason[256];
+    int rows = 0, ver = 0;
     long row=0;int superseded=0;
     while (line_next(t, n, &at, &ls, &ll)) {
         row++;
@@ -1009,7 +1111,10 @@ static void gate_strict(void) {
             int raw_unknown=raw && tx_eqz(st,"UNKNOWN");
             long replacement=raw && (tx_eqz(st,"FAIL") || raw_unknown) ? later_pass(t,n,at,row,id) : 0;
             if (tx_eqz(st, "FAIL") && expected_fail(id, want, sizeof want, reason, sizeof reason)) {
-                if (!strncmp(want,"prior=",6)) { free(t); refuse("EXPECTED_FAIL","prior-policy-changed-during-gate"); }
+                if (!strncmp(want,"prior=",6)) {
+                    if (preflight) continue; /* The independent prior group verifies these declarations. */
+                    free(t); refuse("EXPECTED_FAIL","prior-policy-changed-during-gate");
+                }
                 int match = 0;
                 got[0] = 0;
                 if (!strncmp(want, "image=", 6)) {
@@ -1157,18 +1262,34 @@ static void gate_strict(void) {
     free(t);
     if (!rows) refuse("STRICT", "no BATCH_RUN rows");
     if (!ver) refuse("APE_VERSION", "strict file lacks a --version line equal to the candidate version");
-    prepare_public_notes();
-    prior_save();
-    cx_fmt(d, sizeof d, "%s rows=%d expected_fail=%d", strictp, rows, xf);
-    if(superseded)cx_fmt(d,sizeof d,"%s rows=%d expected_fail=%d superseded=%d",strictp,rows,xf,superseded);
+    if (!preflight) { prepare_public_notes(); prior_save(); }
+    if (preflight) cx_fmt(d, sizeof d, "%s rows=%d ordinary_expected_fail=%d superseded=%d", strictp, rows, xf, superseded);
+    else if (superseded) cx_fmt(d, sizeof d, "%s rows=%d expected_fail=%d superseded=%d", strictp, rows, xf, superseded);
+    else cx_fmt(d, sizeof d, "%s rows=%d expected_fail=%d", strictp, rows, xf);
     gate_pass("STRICT", d);
     gate_pass("CANDIDATE_SHA", "every BATCH_RUN candidate= equals ape_sha256");
+}
+static void gate_strict(void) {
+    long n;
+    const char *err = find_strict();
+    if (err) refuse("STRICT", err);
+    char *t = slurp(strictp, &n);
+    if (!t) refuse("STRICT", strictp);
+    gate_strict_rows(t, n, prior_policies(t, n));
 }
 static void gate_ape(void) {
     char p[4500], hex[65], o[256], want[128];
     if (cx_fmt(p, sizeof p, "%s/%s", layout, cand.name[0])) die("ape path");
     sha_file(p, hex);
-    if (!tx_eqz(hex, cand.sha[0])) refuse("CANDIDATE_SHA", "layout APE sha256 differs from candidate");
+    if (!tx_eqz(hex, cand.sha[0])) {
+        if (preflight) gate_pending("APE_VERSION", "layout APE must match the candidate digest first");
+        refuse("CANDIDATE_SHA", "layout APE sha256 differs from candidate");
+    }
+    if (preflight) {
+        gate_pass("APE_DIGEST", "layout APE matches the candidate digest");
+        gate_pending("APE_VERSION", "launching the layout APE may write its extraction cache");
+        return;
+    }
     { char *v[] = {"sh", p, "--version", 0}; run(v, 20, o, sizeof o); }
     cx_fmt(want, sizeof want, "unisacc %s", cand.version);
     if (!tx_eqz(o, want)) { char d[400]; cx_fmt(d, sizeof d, "APE --version '%s' != '%s'", o, want); refuse("APE_VERSION", d); }
@@ -1188,6 +1309,11 @@ static void gate_ratchets(void) {
     if (cx_fmt(p, sizeof p, "%s/ratchets.txt", evdir)) die("ratchets path");
     cx_fmt(src, sizeof src, "evidence");
     if (!(t = slurp(p, &n))) {
+        if (preflight) {
+            if (sy_exists(p) != 0) refuse("RATCHETS", "cannot read saved ratchets evidence");
+            gate_pending("RATCHETS", "saved ratchets evidence is missing");
+            return;
+        }
         /* no recorded evidence: run the ratchets now (local, read-only) and keep the output */
         char *v[] = {"sh", checkout_product, "tools/ratchets.cx", 0};
         persist = dry && frozen_checkout();
@@ -1290,24 +1416,153 @@ static void gate_chain_rev(void) {
     if (tx_eqz(head, cand.commit)) { gate_pass("F_CHAIN_REV", head); return; }
     if (post_chain_reason[0]) {
         cx_fmt(d, sizeof d, "HEAD=%s chain_rev=%s waived: %s", head, cand.commit, post_chain_reason);
-        if (!index_has_key("exec-1-post-chain-merge")) index_named("exec-1-post-chain-merge", "WAIVED", head, d);
+        if (!preflight && !index_has_key("exec-1-post-chain-merge")) index_named("exec-1-post-chain-merge", "WAIVED", head, d);
         gate_pass("F_CHAIN_REV", d);
         return;
     }
     cx_fmt(d, sizeof d, "HEAD=%s chain_rev=%s (X must sit on the chain rev; return HEAD to chain_rev and resume --from-step 1, or verify SOURCES_SID unchanged and pass --post-chain-merge REASON)", head, cand.commit);
     if (dry) { gate_deferred("F_CHAIN_REV", d); return; }
-    sy_printf("NEXT\t%d\treturn HEAD to chain_rev (%s) and --from-step 1; or verify SOURCES_SID unchanged and pass --post-chain-merge REASON\n",
-              cur_step, cand.commit);
+    if (!preflight)
+        sy_printf("NEXT\t%d\treturn HEAD to chain_rev (%s) and --from-step 1; or verify SOURCES_SID unchanged and pass --post-chain-merge REASON\n",
+                  cur_step, cand.commit);
     refuse("F_NOT_CHAIN_REV", d);
 }
+
+static void gate_checkout_candidate(void) {
+    char path[4500], resolved[4096];
+    if (cx_fmt(path, sizeof path, "%s/release/candidate.tsv", here)) die("path");
+    if (sy_realpath(path, resolved, sizeof resolved) < 0 || !tx_eqz(resolved, table))
+        refuse("CANDIDATE_SHA", "CANDIDATE_TSV must be the checkout's release/candidate.tsv");
+}
+
+static void preflight_priors(void) {
+    prior_policies(preflight_strict_bytes, preflight_strict_len);
+    gate_pass("PRIOR_POLICY", "declared previous-product failures verified");
+    check_public_ascii(prior_weak_notes.p, prior_weak_notes.n, "PUBLIC_NOTES_APPENDIX");
+    gate_pass("PUBLIC_NOTES_APPENDIX", "previous-product appendix is ASCII");
+}
+
+static void preflight_strict(void) {
+    gate_strict_rows(preflight_strict_bytes, preflight_strict_len, 0);
+}
+
+static void preflight_owner(void) {
+    int proof = release_owner_proof();
+    if (proof < 0) refuse("FREEZE_OWNER", "supply --integrator matching the active freeze row, version and candidate history");
+    gate_pass("FREEZE_OWNER", proof ? "live freeze owner and candidate history verified" : "no active freeze row");
+    if (proof) gate_pending("DEVSVC_PREPARE", "pinned worker preparation requires execute");
+}
+
+static void preflight_x(void) {
+    char head[64];
+    gate_checkout_candidate();
+    if (index_ref("exec-1-X-commit", "commit-X", xsha, sizeof xsha) && x_candidate_ok(xsha)) {
+        check_x_index(xsha);
+    } else if (!committed_x(head, sizeof head)) {
+        gate_chain_rev();
+        check_x_index(0);
+    }
+}
+
+/* Give each independent group a refusal boundary. Within a group the production
+ * gate functions retain their fail-fast order and may share derived evidence. */
+static int preflight_poll(int pid, long until, int *exited, int *code) {
+    for (;;) {
+        int status = sy_wait_status(pid, 1, exited, code, 0);
+        if (status) return status;
+        long now = sy_now_ms();
+        if (now < 0 || now >= until) return 0;
+        long remaining = until - now;
+        sy_sleep_ms(remaining > 20 ? 20 : remaining);
+    }
+}
+
+static int preflight_collect(void (*check)(void), const char *gate) {
+    if (sy_now_ms() >= preflight_deadline) {
+        gate_pending(gate, "preflight deadline exhausted");
+        return 0;
+    }
+    if (!fflush(0)) {
+        int pid = fork();
+        if (pid == 0) { check(); sy_exit(0); }
+        int exited = 0, code = 0;
+        if (pid > 0) {
+            int status = preflight_poll(pid, preflight_deadline, &exited, &code);
+            if (status == pid && exited) {
+                if (!code) return 0;
+                if (code == PREFLIGHT_GATE_FAILED) return 1;
+            } else if (!status) {
+                (void)sy_signal(pid, SIGKILL);
+                status = preflight_poll(pid, sy_now_ms() + 500, &exited, &code);
+                sy_printf("GATE\t%d\t%s\tFAIL\tpreflight check exceeded deadline%s\n", cur_step, gate,
+                          status == pid ? "" : " (worker reap not confirmed)");
+                return 1;
+            }
+        }
+    }
+    sy_printf("GATE\t%d\t%s\tFAIL\tpreflight check did not complete\n", cur_step, gate);
+    return 1;
+}
+
+static char *preflight_input(const char *path, long *len) {
+    sy_stat_t st;
+    return !sy_stat(path, &st) && st.kind == 'f' ? slurp(path, len) : 0;
+}
+
+static int preflight_main(void) {
+    if (sy_setenv("GIT_OPTIONAL_LOCKS", "0", 1) || sy_setenv("GIT_NO_LAZY_FETCH", "1", 1))
+        die("preflight read-only Git environment");
+    cur_step = 1;
+    preflight_deadline = sy_now_ms() + 50000;
+    if (cx_fmt(indexp, sizeof indexp, "%s/INDEX.tsv", evdir)) die("index path");
+    int failures = 0;
+    const char *strict_error = find_strict();
+    if (!strict_error) {
+        preflight_strict_bytes = preflight_input(strictp, &preflight_strict_len);
+        if (!preflight_strict_bytes) strict_error = strictp;
+    }
+    char policy_path[4500];
+    if (cx_fmt(policy_path, sizeof policy_path, "%s/expected-fail.tsv", evdir)) die("expected-fail path");
+    preflight_policy_bytes = preflight_input(policy_path, &preflight_policy_len);
+    if (strict_error) {
+        sy_printf("GATE\t1\tSTRICT\tFAIL\t%s\n", strict_error);
+        gate_pending("PRIOR_POLICY", "strict evidence could not be loaded");
+        gate_pending("PUBLIC_NOTES_APPENDIX", "previous-product failures were not verified");
+        failures++;
+    } else if (!preflight_policy_bytes && sy_exists(policy_path) != 0) {
+        sy_printf("GATE\t1\tEXPECTED_FAIL\tFAIL\tcannot read expected-fail.tsv\n");
+        gate_pending("STRICT", "expected-failure policy could not be loaded");
+        gate_pending("PRIOR_POLICY", "expected-failure policy could not be loaded");
+        gate_pending("PUBLIC_NOTES_APPENDIX", "previous-product failures were not verified");
+        failures++;
+    } else {
+        if (preflight_collect(preflight_priors, "PRIOR_POLICY")) {
+            gate_pending("PUBLIC_NOTES_APPENDIX", "previous-product appendix could not be verified");
+            failures++;
+        }
+        failures += preflight_collect(preflight_strict, "STRICT");
+    }
+    free(preflight_strict_bytes);
+    free(preflight_policy_bytes);
+    failures += preflight_collect(prepare_public_notes, "PUBLIC_NOTES");
+    failures += preflight_collect(gate_ape, "APE_VERSION");
+    failures += preflight_collect(gate_ratchets, "RATCHETS");
+    failures += preflight_collect(gate_main, "MAIN_ANCESTOR");
+    failures += preflight_collect(preflight_x, "X_INDEX");
+    failures += preflight_collect(preflight_owner, "FREEZE_OWNER");
+    gate_pending("RELEASE_BRANCH", "remote branch check or creation requires execute");
+    gate_pending("X_PUSHED", "remote X push and readback require execute");
+    sy_printf("RELEASE_EXEC\tPREFLIGHT\tfail=%d\n", failures);
+    return failures ? 2 : 0;
+}
+
 static void step_x(void) {
-    char head[64], p[4500], msg[200];
+    char head[64], msg[200];
     char *v[] = {"sh", checkout_product, "tools/devsvc.cx", "--", "git", "commit", "-m", msg, "--whole", "release/candidate.tsv", "--push", 0};
     cx_fmt(msg, sizeof msg, "v%s X: candidate table", cand.version);
     gate_strict(); gate_ape(); gate_ratchets();
     gate_main();
-    if (cx_fmt(p, sizeof p, "%s/release/candidate.tsv", here)) die("path");
-    { char rp[4096]; if (sy_realpath(p, rp, sizeof rp) < 0 || !tx_eqz(rp, table)) refuse("CANDIDATE_SHA", "CANDIDATE_TSV must be the checkout's release/candidate.tsv"); }
+    gate_checkout_candidate();
     {
         char ref[300],spec[600],answer[512];
         if(cx_fmt(ref,sizeof ref,"refs/heads/%s",cand.workflow_ref) || cx_fmt(spec,sizeof spec,"%s:%s",ref,ref))die("release branch");
@@ -1335,7 +1590,7 @@ static void step_x(void) {
     } else {
         gate_chain_rev();
         if(!dry)check_x_index(0);
-        if (act(v, 55, 0, 0)) refuse("X_PUSHED", "devsvc git commit X failed");
+        if (release_git_act(v)) refuse("X_PUSHED", "devsvc git commit X failed");
         if (dry) { gate_deferred("X_PUSHED", "X not created in --dry"); cx_fmt(xsha, sizeof xsha, "{commit-x}"); return; }
         { char *g[] = {"git", "log", "-1", "--format=%H", "--", "release/candidate.tsv", 0};
           if (run(g, 15, head, sizeof head) || !x_candidate_ok(head)) refuse("X_PUSHED", "X commit not found for the current candidate");
@@ -1680,33 +1935,121 @@ static void set_ci_run_id(void) {
     free(t); free(b.p);
     sy_printf("EDIT\t%d\trelease/candidate.tsv\tci_run_id=%s\n", cur_step, runid);
 }
-/* devsvc git commit --whole takes files, not a directory (0.0.74 Y1: "git hash-object failed:
-   release/evidence/0.0.74"): expand release/evidence/V into its regular files, sorted names. */
-static char ev_names[96][300];
-static int ev_expand(char **v, int k, int cap) {
-    char dir[600], p[1000]; static char nb[65536]; int fd, cnt, pos = 0, m = 0;
+/* Gather regular evidence leaves, then compare on-disk blobs with HEAD in
+ * two bounded Git calls. The live index is deliberately outside this comparison. */
+#define RELEASE_PATH_SCAN 256
+static char ev_names[RELEASE_PATH_SCAN][300];
+
+static int release_paths(np_buf *list, const char **top_paths) {
+    char dir[600], *paths[RELEASE_PATH_SCAN], hashes[RELEASE_PATH_SCAN * 41 + 1];
+    static char nb[65536];
     if (cx_fmt(dir, sizeof dir, "release/evidence/%s", cand.version)) die("evidence dir");
-    fd = sy_open(dir, O_RDONLY, 0);
-    if (fd < 0) refuse("Y1_PUSHED", "evidence dir unreadable");
-    cnt = sy_dir_names(fd, nb, (int)sizeof nb); sy_close(fd);
-    if(cnt<0)refuse("Y1_PUSHED","cannot enumerate evidence directory");
-    while (cnt > 0 && pos < (int)sizeof nb) {
-        const char *nm = nb + pos; long len = tx_len(nm, (long)sizeof nb - pos);
-        if (len <= 0) break;
+    int fd = sy_open(dir, O_RDONLY, 0);
+    if (fd < 0) refuse("RELEASE_PATHS", "evidence dir unreadable");
+    int cnt = sy_dir_names(fd, nb, sizeof nb);
+    sy_close(fd);
+    if (cnt < 0) refuse("RELEASE_PATHS", "cannot enumerate evidence directory");
+    int m = 0, pos = 0;
+    for (int i = 0; top_paths[i]; i++) {
         sy_stat_t st;
-        if(nm[0]!='.'){
-            if(cx_fmt(p,sizeof p,"%s/%s",dir,nm) || sy_lstat(p,&st))refuse("Y1_PUSHED","cannot inspect evidence file");
-            if(st.kind=='f'){
-                if(m>=96 || k+m>=cap-8 || cx_fmt(ev_names[m],sizeof ev_names[m],"%s",p))refuse("Y1_PUSHED","evidence file list too long");
-                m++;
-            }
-        }
-        pos += (int)len + 1; cnt--;
+        int stat_rc = sy_lstat(top_paths[i], &st);
+        if (dry && stat_rc == -ENOENT) continue;
+        if (stat_rc || st.kind != 'f')
+            refuse("RELEASE_PATHS", "required release input is not a regular file");
+        paths[m++] = (char *)top_paths[i];
     }
-    for (int i = 1; i < m; i++) for (int j = i; j > 0 && strcmp(ev_names[j - 1], ev_names[j]) > 0; j--) {
-        char t[300]; memcpy(t, ev_names[j], 300); memcpy(ev_names[j], ev_names[j - 1], 300); memcpy(ev_names[j - 1], t, 300); }
-    for (int i = 0; i < m && k < cap - 8; i++) v[k++] = ev_names[i];
-    return k;
+    int top_count = m;
+    while (cnt-- > 0) {
+        if (pos >= (int)sizeof nb) refuse("RELEASE_PATHS", "evidence names exceed capacity");
+        const char *name = nb + pos;
+        long len = tx_len(name, sizeof nb - pos);
+        if (len <= 0 || len >= (long)sizeof nb - pos)
+            refuse("RELEASE_PATHS", "invalid evidence name");
+        pos += (int)len + 1;
+        if (name[0] == '.') continue;
+        char path[600];
+        sy_stat_t st;
+        if (cx_fmt(path, sizeof path, "%s/%s", dir, name) || sy_lstat(path, &st))
+            refuse("RELEASE_PATHS", "cannot inspect evidence path");
+        if (st.kind != 'f') continue;
+        if (m == RELEASE_PATH_SCAN || cx_fmt(ev_names[m], sizeof ev_names[m], "%s", path))
+            refuse("RELEASE_PATHS", "evidence inventory capacity");
+        paths[m] = ev_names[m];
+        m++;
+    }
+    for (int i = top_count + 1; i < m; i++) {
+        char *p = paths[i];
+        int j = i;
+        while (j > top_count && strcmp(paths[j - 1], p) > 0) { paths[j] = paths[j - 1]; j--; }
+        paths[j] = p;
+    }
+    if (!m && dry) return 0;
+    char *tree[RELEASE_PATH_SCAN + 9] = {"git", "--no-replace-objects", "--literal-pathspecs",
+                                          "ls-tree", "-z", "-r", "HEAD", "--"};
+    char *hash[RELEASE_PATH_SCAN + 5] = {"git", "hash-object", "--", 0};
+    for (int i = 0; i < m; i++) { tree[i + 8] = paths[i]; hash[i + 3] = paths[i]; }
+    tree[m + 8] = 0;
+    hash[m + 3] = 0;
+    np_result result = {0};
+    char why[256];
+    if (run(hash, 15, hashes, sizeof hashes) || tlen(hashes) != m * 41 - 1 ||
+        np_run(tree, here, 0, 10, &result, why, sizeof why) || result.rc) {
+        np_free(&result);
+        refuse("RELEASE_PATHS", "cannot compare worktree with HEAD");
+    }
+    int changed = 0;
+    for (int i = 0; i < m; i++) {
+        const char *oid = hashes + i * 41;
+        if (!rcand_hex(oid, 40) || (i + 1 < m && oid[40] != '\n'))
+            refuse("RELEASE_PATHS", "malformed worktree blob list");
+        int same = 0;
+        for (size_t at = 0; at < result.outn; ) {
+            const char *line = result.out + at;
+            const char *end = memchr(line, 0, result.outn - at);
+            if (!end) refuse("RELEASE_PATHS", "unterminated HEAD tree entry");
+            const char *tab = memchr(line, '\t', end - line);
+            if (!tab) refuse("RELEASE_PATHS", "malformed HEAD tree entry");
+            if (!strcmp(tab + 1, paths[i])) {
+                same = tab - line == 52 &&
+                    (!memcmp(line, "100644 blob ", 12) || !memcmp(line, "100755 blob ", 12)) &&
+                    !memcmp(line + 12, oid, 40);
+                break;
+            }
+            at += (size_t)(end - line) + 1;
+        }
+        if (!same) {
+            if (++changed > CP_MAX_PATHS) refuse("RELEASE_PATHS", "changed paths exceed devsvc limit of 64");
+            np_puts(list, paths[i]);
+            np_puts(list, "\n");
+        }
+    }
+    np_free(&result);
+    if (!changed && !dry) refuse("RELEASE_PATHS", "no changed release paths");
+    return changed;
+}
+
+static int release_commit_paths(char **argv, int k, const char **top) {
+    char dir[4500], file[4600], *parsed[CP_MAX_PATHS];
+    np_buf list = {0};
+    int count = release_paths(&list, top);
+    if (!count) { free(list.p); return 0; }
+    if (list.n > CP_MAX_BYTES || sy_mkdtemp(outdir, "commit-paths-", dir, sizeof dir))
+        refuse("RELEASE_PATHS", "cannot stage path manifest");
+    char check[CP_MAX_BYTES + 1];
+    if (cx_fmt(file, sizeof file, "%s/whole.tsv", dir) ||
+        mm_copy(check, sizeof check, list.p, list.n) ||
+        cp_parse(check, list.n, parsed, CP_MAX_PATHS) != count ||
+        sy_write_file(file, list.p, list.n, 0600)) {
+        (void)sy_remove_all(dir);
+        refuse("RELEASE_PATHS", "invalid or unwritable path manifest");
+    }
+    free(list.p);
+    argv[k++] = "--whole-from"; argv[k++] = file;
+    argv[k++] = "--push"; argv[k] = 0;
+    int rc = release_git_act(argv);
+    if (!dry && sy_remove_all(dir))
+        sy_eprintf("release-exec: path manifest cleanup failed: %s\n", dir);
+    return rc;
 }
 /* Segmented version token match: surrounding characters must not be ASCII digit or '.'
  * so 0.0.86 does not match 0.0.860 and 0.0.8 does not match 0.0.85. */
@@ -1835,7 +2178,7 @@ static int recover_y1(const char *subject, const char *notes) {
     if (!pushed(sha)) {
         if (cur_step < from_step) refuse("Y1_PUSHED", "Y1 is local; resume from step 4 to push it");
         char *push[] = {"sh", checkout_product, "tools/devsvc.cx", "--", "git", "push", sha, 0};
-        (void)act(push, 55, 0, 0);
+        (void)release_git_act(push);
         gate_main(); /* the remote may have advanced before the caller timed out */
     }
     if (!pushed(sha)) refuse("Y1_PUSHED", "Y1 landed locally but has not reached origin/main");
@@ -1877,14 +2220,13 @@ static void step_y1(void) {
     char *dv[] = {"sh", checkout_product, "tools/release-decide.cx", "--", "--candidate", "release/candidate.tsv", "--evidence", evpath, "--assets", layout, 0};
     char *v[120]; int k = 0;
     v[k++] = "sh"; v[k++] = checkout_product; v[k++] = "tools/devsvc.cx"; v[k++] = "--"; v[k++] = "git"; v[k++] = "commit"; v[k++] = "-m"; v[k++] = msg;
-    v[k++] = "--whole"; v[k++] = "release/candidate.tsv"; k = ev_expand(v, k, 120);
-    v[k++] = notes; v[k++] = "release/evidence.tsv"; v[k++] = "release/decision.txt"; v[k++] = "release/rollback.txt"; v[k++] = "--push"; v[k] = 0;
+    const char *top[] = {"release/candidate.tsv", notes, "release/evidence.tsv", "release/decision.txt", "release/rollback.txt", 0};
     if (cx_fmt(notes, sizeof notes, "release/notes-%s.md", cand.version) ||
         cx_fmt(msg, sizeof msg, "v%s Y1", cand.version)) die("Y1 notes path or subject");
     if(!dry&&notes_have_placeholder(public_body.p,public_notes_n))
         refuse("PUBLIC_NOTES","release notes contain an unresolved TBD placeholder");
     gate_main();
-    if (index_ref("exec-4-Y1", "commit-Y1", y1sha, sizeof y1sha)) { show(dv, "DONE"); show(v, "DONE"); say("SKIP", "Y1 already recorded", y1sha); }
+    if (index_ref("exec-4-Y1", "commit-Y1", y1sha, sizeof y1sha)) { show(dv, "DONE"); say("SKIP", "Y1 already recorded", y1sha); }
     else if (!dry && recover_y1(msg, notes)) record_y1();
     else if (cur_step < from_step) refuse("RESUME", "no Y1 recorded for a verify-only step");
     else {
@@ -1895,7 +2237,7 @@ static void step_y1(void) {
         show(dv, "LOCAL");
         if (run_to(dv, 55, dp)) refuse("DECISION", "release-decide failed");
         check_decision_current(dp, cand.version);
-        int rc = act(v, 55, 0, 0);
+        int rc = release_commit_paths(v, k, top);
         if (dry) { gate_deferred("Y1_PUSHED", "Y1 not created in --dry"); return; }
         if (rc) {
             gate_main();
@@ -2176,8 +2518,7 @@ static void step_y2(void) {
     char *dv[] = {"sh", checkout_product, "tools/release-decide.cx", "--", "--candidate", "release/candidate.tsv", "--evidence", evpath, "--assets", layout, 0};
     char *v[120]; int k = 0;
     v[k++] = "sh"; v[k++] = checkout_product; v[k++] = "tools/devsvc.cx"; v[k++] = "--"; v[k++] = "git"; v[k++] = "commit"; v[k++] = "-m"; v[k++] = msg;
-    v[k++] = "--whole"; k = ev_expand(v, k, 120);
-    v[k++] = "release/decision.txt"; v[k++] = "release/rollback.txt"; v[k++] = "--push"; v[k] = 0;
+    const char *top[] = {"release/decision.txt", "release/rollback.txt", 0};
     cx_fmt(msg, sizeof msg, "v%s Y2: public readback", cand.version);
     gate_main();
     gate_y1_frozen();
@@ -2192,9 +2533,9 @@ static void step_y2(void) {
     free(ta); free(tb);
     if (!same) refuse("DECISION", "release-decide recompute differs from release/decision.txt");
     gate_pass("DECISION", "recompute equals release/decision.txt");
-    if (index_ref("exec-7-Y2-done", 0, ref, sizeof ref)) { show(v, "DONE"); say("SKIP", "Y2 already recorded", ref); post_root_backup_gate(); hint_release_post(); return; }
+    if (index_ref("exec-7-Y2-done", 0, ref, sizeof ref)) { say("SKIP", "Y2 already recorded", ref); post_root_backup_gate(); hint_release_post(); return; }
     if (!dry) index_row("Y2", "-", "pending", "evidence INDEX and decision recomputed equal; Y2 commit follows");
-    if (act(v, 55, 0, 0)) refuse("Y2", "devsvc git commit Y2 failed");
+    if (release_commit_paths(v, k, top)) refuse("Y2", "devsvc git commit Y2 failed");
     if (!dry) {
         char *g[] = {"git", "rev-parse", "HEAD", 0};
         if (run(g, 10, ref, sizeof ref) || !is_hex(ref, 40)) refuse("Y2", "Y2 commit lookup");
@@ -2369,9 +2710,12 @@ int main(int argc, char **argv) {
     char why[512]; int i;
     const char *home = sy_env("HOME");
     int warm = argc >= 3 && tx_eqz(argv[1], "--warm");
-    if (argc < 3 || (!warm && !tx_eqz(argv[1], "--execute")))
-        die("usage --execute CANDIDATE_TSV --layout DIR [--from-step N] [--dry] [--out DIR] [--strict FILE] [--baseline APE] [--post-chain-merge REASON] | --warm CANDIDATE_TSV --layout DIR [--out DIR]");
+    preflight = argc >= 3 && tx_eqz(argv[1], "--preflight");
+    if (argc < 3 || (!warm && !preflight && !tx_eqz(argv[1], "--execute")))
+        die("usage --execute CANDIDATE_TSV --layout DIR [--integrator OWNER] [--from-step N] [--dry] [--out DIR] [--strict FILE] [--baseline APE] [--post-chain-merge REASON] | --warm CANDIDATE_TSV --layout DIR [--out DIR] | --preflight CANDIDATE_TSV --layout DIR [--strict FILE] [--integrator OWNER]");
     if (sy_cwd(here, sizeof here)) die("cwd");
+    if (sy_unsetenv("UNISACC_INTEGRATOR") || sy_unsetenv("UNISA_INTEGRATOR"))
+        die("clear inherited integrator environment");
     /* When launched inside devsvc x, the outer devsvc.cx sets DEVSVC_REPO_TABLE and DEVSVC_REPO_TABLE_PIN
      * for its pinned core binary. Clearing them before spawning nested devsvc.cx prevents cfg_load from
      * treating the staged table as an override with headtab_n=0 (which would shift the pin key and trigger
@@ -2393,14 +2737,23 @@ int main(int argc, char **argv) {
         if (tx_eqz(argv[i], "--layout")) { if (sy_realpath(argv[++i], layout, sizeof layout) < 0) die("layout dir"); }
         else if (tx_eqz(argv[i], "--from-step")) { from_step = (int)atol(argv[++i]); if (from_step < 1 || from_step > 7) die("--from-step 1..7"); }
         else if (tx_eqz(argv[i], "--out")) { if (cx_fmt(outdir, sizeof outdir, "%s", argv[++i]) || outdir[0] != '/') die("--out absolute"); }
-        else if (tx_eqz(argv[i], "--strict")) { if (sy_realpath(argv[++i], strictp, sizeof strictp) < 0) die("strict file"); }
+        else if (tx_eqz(argv[i], "--strict")) {
+            const char *strict_arg = argv[++i];
+            if (preflight ? cx_fmt(strictp, sizeof strictp, "%s", strict_arg) || !strictp[0]
+                          : sy_realpath(strict_arg, strictp, sizeof strictp) < 0) die("strict file");
+        }
         else if (tx_eqz(argv[i], "--baseline")) { if (cx_fmt(baseline, sizeof baseline, "%s", argv[++i])) die("baseline"); }
+        else if (tx_eqz(argv[i], "--integrator")) {
+            if (release_integrator || !integrator_name(argv[++i])) die("--integrator OWNER");
+            release_integrator = argv[i];
+        }
         else if (tx_eqz(argv[i], "--post-chain-merge")) {
             const char *r = argv[++i];
             if (!r[0] || strchr(r, '\t') || strchr(r, '\n') || cx_fmt(post_chain_reason, sizeof post_chain_reason, "%s", r)) die("--post-chain-merge REASON: one line, no tab, at most 399 bytes");
         }
         else die("unknown option");
     }
+    if (preflight && (dry || redispatch || from_step != 1)) die("--preflight checks G1 only");
     if (!layout[0]) die("--layout DIR required (six persistent release assets)");
     if (rcand_load(table, &cand, why, sizeof why)) die(why);
     if(!rs_version(cand.version))die("version shape");
@@ -2420,7 +2773,21 @@ int main(int argc, char **argv) {
     }
     free(cfg);
     if(!checkout_product[0])die("checkout product missing");
+    if (!warm && !dry) {
+        if (sy_env("GIT_DIR") || sy_env("GIT_WORK_TREE") || sy_env("GIT_COMMON_DIR") ||
+            sy_env("GIT_INDEX_FILE") || sy_env("GIT_OBJECT_DIRECTORY") ||
+            sy_env("GIT_ALTERNATE_OBJECT_DIRECTORIES") || sy_env("GIT_NAMESPACE") ||
+            sy_env("GIT_CONFIG_COUNT") || sy_env("GIT_CONFIG_PARAMETERS") ||
+            sy_env("GIT_GRAFT_FILE") || sy_env("GIT_SHALLOW_FILE"))
+            die("RELEASE_EXEC_GATE_FREEZE_OWNER: remove Git routing overrides");
+        if (!preflight) {
+            int proof = release_owner_proof();
+            if (proof < 0) die("RELEASE_EXEC_GATE_FREEZE_OWNER: supply --integrator matching the active freeze row, version and candidate history");
+            if (proof) prepare_release_worker();
+        }
+    }
     if (cx_fmt(evdir, sizeof evdir, "%s/release/evidence/%s", here, cand.version)) die("evidence path");
+    if (preflight) return preflight_main();
     if (!outdir[0]) {
         const char *j = sy_env("CLAUDE_JOB_DIR");
         if (cx_fmt(outdir, sizeof outdir, "%s/release-exec-%s", j && j[0] ? j : "/tmp", cand.version)) die("out path");

@@ -426,6 +426,39 @@ static int sm_verify_reg(int fd, int idx, const SmEntry *e, sm_chunk_cb on_chunk
     if (on_chunk && on_chunk(idx, e, 0, 0, 1, ud)) return sm_fail(r, rc, d, dc, "snapshot-callback", e->path);
     return 0;
 }
+/* Check target bytes without following an alias in the snapshot. A target
+ * that traverses another manifest symlink has no lexical containment proof. */
+static int sm_link_stays_in_tree(const SmManifest *m, const char *rel, char *target, long size) {
+    if (!size || target[0] == '/' || memchr(target, 0, (size_t)size)) return 0;
+    target[size] = 0;
+    char path[SM_PATH];
+    const char *slash = strrchr(rel, '/');
+    long used = slash ? (long)(slash - rel) : 0;
+    mm_copy(path, sizeof path, rel, used);
+    path[used] = 0;
+    for (char *part = target; part;) {
+        char *next = strchr(part, '/');
+        if (next) *next++ = 0;
+        if (!part[0] || !strcmp(part, ".")) { part = next; continue; }
+        if (!strcmp(part, "..")) {
+            if (!used) return 0;
+            while (used && path[used - 1] != '/') used--;
+            if (used) used--;
+            path[used] = 0;
+        } else {
+            if (!strcmp(part, ".git")) return 0;
+            long n = (long)strlen(part);
+            if (used + !!used + n >= SM_PATH) return 0;
+            if (used) path[used++] = '/';
+            mm_copy(path + used, sizeof path - (size_t)used, part, n + 1);
+            used += n;
+            int hit = sm_find(m, path);
+            if (hit >= 0 && m->entries[hit].kind == 'l') return 0;
+        }
+        part = next;
+    }
+    return 1;
+}
 static int sm_walk_dir(SmManifest *m, int dfd, const char *relp, sm_chunk_cb on_chunk, void *ud,
                        long deadline_ms, char *r, long rc, char *d, long dc) {
     if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", relp[0] ? relp : ".");
@@ -469,6 +502,7 @@ static int sm_walk_dir(SmManifest *m, int dfd, const char *relp, sm_chunk_cb on_
             if (!S_ISLNK(lst.st_mode)) err = sm_fail(r, rc, d, dc, "snapshot-type-mismatch", rel);
             else if (rn < 0 || rn >= (long)sizeof lbuf || (uint64_t)rn != e->size) err = sm_fail(r, rc, d, dc, "snapshot-size-mismatch", rel);
             else if (sy_sha256_any_hex(lbuf, rn, sha) || strcmp(sha, e->sha256)) err = sm_fail(r, rc, d, dc, "snapshot-sha-mismatch", rel);
+            else if (!sm_link_stays_in_tree(m, rel, lbuf, rn)) err = sm_fail(r, rc, d, dc, "snapshot-symlink-escape", rel);
             continue;
         }
         int fd = sy_openat(dfd, p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);

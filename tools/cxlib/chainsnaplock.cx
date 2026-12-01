@@ -1,0 +1,143 @@
+#pragma cx module chainsnaplock
+/* The named inode outlives the snapshot. The cache pruner takes LOCK_EX on it.
+ * Shared readers and exclusive writers never unlink or replace this file.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use sys.time
+#pragma cx use text.fmt
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+static int csl_same_inode(const sy_stat_t *a, const sy_stat_t *b) {
+    return a->kind == 'f' && b->kind == 'f' && a->dev == b->dev && a->ino == b->ino;
+}
+
+/* deadline is the caller's absolute monotonic bound. Returns fd or -errno. */
+int csl_take(const char *snap, const char *rev, int mode, long deadline) {
+    char lock[4400];
+    sy_stat_t named, opened, current;
+    const char *why = "snapshot-lock-identity";
+    long start = sy_now_ms();
+    if (start < 0 || (mode != 1 && mode != 2) ||
+        cx_fmt(lock, sizeof lock, "%s.partial.lock", snap)) return -EINVAL;
+    int rc = sy_lstat(lock, &named);
+    int fd;
+    if (rc == -ENOENT) {
+        fd = sy_open(lock, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            if (sy_lstat(lock, &named)) {
+                sy_close(fd);
+                return -EINVAL;
+            }
+        } else if (fd == -EEXIST) {
+            if (sy_lstat(lock, &named)) return -EINVAL;
+        } else return fd;
+    } else if (rc != 0) return rc;
+    else fd = -1;
+    if (fd < 0) {
+        if (named.kind != 'f') return -EINVAL;
+        fd = sy_open(lock, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+        if (fd < 0) return fd;
+    }
+    rc = -EINVAL;
+    if (!sy_fstat(fd, &opened) && csl_same_inode(&named, &opened)) {
+        long stop = start + 2000;
+        if (deadline > 0 && deadline < stop) stop = deadline;
+        for (;;) {
+            long now = sy_now_ms();
+            if (now < 0) break;
+            if (now >= stop) {
+                rc = -ETIMEDOUT;
+                why = "snapshot-lock-timeout";
+                break;
+            }
+            rc = sy_flock(fd, mode | 4);
+            if (rc == 0) {
+                if (!sy_lstat(lock, &current) && csl_same_inode(&opened, &current)) return fd;
+                rc = -EINVAL;
+                break;
+            }
+            if (rc != -EAGAIN && rc != -EWOULDBLOCK && rc != -EINTR) {
+                why = "snapshot-lock-flock";
+                break;
+            }
+            long delay = stop - now;
+            if (delay > 25) delay = 25;
+            sy_sleep_ms(delay);
+        }
+    }
+    sy_close(fd);
+    sy_eprintf("REFUSE\t%s\tpath=%s\trev=%s\tmode=%s\twait_ms=%ld\n",
+               why, lock, rev, mode == 1 ? "shared" : "exclusive", sy_now_ms() - start);
+    return rc;
+}
+
+/* Compare regular files and complete metadata while the caller holds the lock. */
+static int csl_sha(const char *root, const char *rel, char *hash, int follow) {
+    char path[4400];
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    sy_stat_t st;
+    if (cx_fmt(path, sizeof path, "%s/%s", root, rel) || (follow ? sy_stat(path, &st) : sy_lstat(path, &st)) || st.kind != 'f')
+        return -1;
+    int rc = sy_read_file(path, &bytes, &n, 64L << 20);
+    if (rc == 0) rc = sy_sha256_hex(bytes, n, hash);
+    if (bytes) mm_free(bytes);
+    return rc;
+}
+
+int csl_identity(const char *root, const char *rev, char *identity, int cap) {
+    char record[65], launcher[65];
+    if (csl_sha(root, "unisacc.com.build.json", record, 1) || csl_sha(root, "unisacc.com", launcher, 1))
+        return -1;
+    return cx_fmt(identity, cap, "chain-snap-v1\nroot=%s\nrev=%s\nproduct=%s\n%s\n",
+                  root, rev, record, launcher);
+}
+
+static int csl_marker(const char *snap, const char *name, const char *expect, int max) {
+    char path[4400];
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    sy_stat_t st;
+    if (cx_fmt(path, sizeof path, "%s/%s", snap, name) || sy_lstat(path, &st) || st.kind != 'f')
+        return -1;
+    int rc = sy_read_file(path, &bytes, &n, max);
+    if (rc == 0 && (!bytes || !tx_same((const char *)bytes, n, expect, tx_len(expect, max)))) rc = -1;
+    if (bytes) mm_free(bytes);
+    return rc;
+}
+
+/* 1 complete, 0 absent, -1 existing with invalid or changed identity. */
+int csl_status(const char *snap, const char *root, const char *rev, const char *identity) {
+    sy_stat_t st;
+    char actual[9000], record[65], launcher[65];
+    int rc = sy_lstat(snap, &st);
+    if (rc == -ENOENT) return 0;
+    if (rc || st.kind != 'd' || csl_marker(snap, ".release-rev", rev, 41) ||
+        csl_marker(snap, ".chain-snap", identity, sizeof actual) ||
+        csl_sha(snap, "unisacc.com.build.json", record, 0) || csl_sha(snap, "unisacc.com", launcher, 0) ||
+        cx_fmt(actual, sizeof actual, "chain-snap-v1\nroot=%s\nrev=%s\nproduct=%s\n%s\n",
+               root, rev, record, launcher) || !tx_eqz(actual, identity)) return -1;
+    return 1;
+}
+
+/* Freeze the same optional tape pair that release-build consumes. */
+int csl_copy_tape(const char *root, const char *stage) {
+    char from[4400], to[4400], so[4400], mf[4400], pair[4400];
+    sy_stat_t tape, a, b;
+    if (cx_fmt(from, sizeof from, "%s/tape", root) || cx_fmt(to, sizeof to, "%s/tape", stage) ||
+        cx_fmt(so, sizeof so, "%s/tapemode.so", from) || cx_fmt(mf, sizeof mf, "%s/manifest.tsv", from))
+        return -1;
+    int rc = sy_lstat(from, &tape);
+    if (rc == -ENOENT) return 0;
+    if (rc || tape.kind != 'd') return -1;
+    int rs = sy_lstat(so, &a), rm = sy_lstat(mf, &b);
+    if (rs == -ENOENT && rm == -ENOENT) return 0;
+    if (rs || rm || a.kind != 'f' || b.kind != 'f' || sy_mkdir_all(to, 0700)) return -1;
+    if (cx_fmt(pair, sizeof pair, "%s/tapemode.so", to) || sy_copy(so, pair, 0755) ||
+        cx_fmt(pair, sizeof pair, "%s/manifest.tsv", to) || sy_copy(mf, pair, 0644)) return -1;
+    return 0;
+}

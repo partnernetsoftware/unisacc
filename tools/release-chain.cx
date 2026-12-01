@@ -1,8 +1,8 @@
 /* release-chain -- freeze-merge commit to public release as one resumable command.
  *
  *   sh ./unisacc.com tools/release-chain.cx -- run --inputs FILE --state ABS_DIR --layout DIR
- *        [--decisions FILE] [--from N]
- *   sh ./unisacc.com tools/release-chain.cx -- plan --inputs FILE --state ABS_DIR --layout DIR [--decisions FILE]
+ *        [--decisions FILE] [--integrator OWNER] [--from N]
+ *   sh ./unisacc.com tools/release-chain.cx -- plan --inputs FILE --state ABS_DIR --layout DIR [--decisions FILE] [--integrator OWNER]
  *   sh ./unisacc.com tools/release-chain.cx -- retry-ci --version V --run-id ID --evidence-dir DIR
  *        --candidate FILE [--tag TAG] [--gh BIN] [--dry]
  *   sh ./unisacc.com tools/release-chain.cx -- check-ef-counts --expected-fail FILE [--batches FILE] [--strict FILE]
@@ -52,6 +52,7 @@
 #pragma unisa use mem.bytes
 
 static const char *inputs, *state, *layout, *decisions, *version, *date;
+static const char *integrator;
 static int execute, from = 1, planning;
 static char driver[4096], cwd[4096];
 static const char *names[] = {"", "prep", "stage-a", "stage-commit", "stage-dry", "execute"};
@@ -106,8 +107,9 @@ static void show_prerun(void) {
     show_prerun_version();
 }
 static void next_line(int n, const char *what) {
-    sy_printf("NEXT\t%d\t%s; then: release-chain run --inputs %s --state %s --layout %s%s%s%s --from %d\n",
-              n, what, inputs, state, layout, decisions ? " --decisions " : "", decisions ? decisions : "", execute ? " --execute" : "", n);
+    sy_printf("NEXT\t%d\t%s; then: release-chain run --inputs %s --state %s --layout %s%s%s%s%s%s --from %d\n",
+              n, what, inputs, state, layout, decisions ? " --decisions " : "", decisions ? decisions : "",
+              integrator ? " --integrator " : "", integrator ? integrator : "", execute ? " --execute" : "", n);
 }
 static char *marker(int n) {
     char *p = cat2(state, names[n]); size_t k = strlen(p) + 6; char *m = malloc(k);
@@ -149,6 +151,13 @@ static int allowed_unisacc_env(const char *k, size_t kl) {
         "UNISACC_DEVSVC_DIR", "UNISACC_TMPDIR", "UNISACC_BATCH_TIMES",
         "UNISACC_COMMIT_OWN_RUN", "UNISACC_APE_SELF", 0
     };
+    if (kl == 17 && !memcmp(k, "UNISACC_CONTAINER", 17)) {
+        const char *self = sy_env("UNISACC_APE_SELF");
+        const char *container = k + kl + 1;
+        char actual[4096];
+        return k[kl] == '=' && self && *self && !strcmp(self, container) &&
+               sy_realpath(container, actual, sizeof actual) >= 0 && !strcmp(actual, driver);
+    }
     for (int i = 0; ok[i]; i++) if (strlen(ok[i]) == kl && !memcmp(k, ok[i], kl)) return 1;
     return 0;
 }
@@ -1507,6 +1516,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(k, "--state")) state = v;
         else if (!strcmp(k, "--layout")) layout = v;
         else if (!strcmp(k, "--decisions")) decisions = v;
+        else if (!strcmp(k, "--integrator")) {
+            size_t n = strlen(v);
+            if (integrator || !n || n >= 64 || strspn(v,
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != n) usage(k);
+            integrator = v;
+        }
         else if (!strcmp(k, "--from")) { from = atoi(v); if (from < 0 || from > 5) usage("--from 0..5"); }
         else usage(k);
         i++;
@@ -1527,7 +1542,8 @@ int main(int argc, char **argv) {
     char *s2[] = {"sh", driver, "tools/release-flow.cx", "--", "stage-a", "--inputs", (char *)eff_inputs, "--prep", prep, "--out", stage, 0, 0, 0};
     if (decisions) { s1[9] = "--decisions"; s1[10] = (char *)decisions; s2[11] = "--decisions"; s2[12] = (char *)decisions; }
     char *s4[] = {"sh", driver, "tools/release-exec.cx", "--", "--execute", "release/candidate.tsv", "--layout", (char *)layout, "--strict", strict, "--out", cat2(state, "dry"), "--dry", 0};
-    char *s5[] = {"sh", driver, "tools/release-exec.cx", "--", "--execute", "release/candidate.tsv", "--layout", (char *)layout, "--strict", strict, "--out", cat2(state, "exec"), 0};
+    char *s5[] = {"sh", driver, "tools/release-exec.cx", "--", "--execute", "release/candidate.tsv", "--layout", (char *)layout, "--strict", strict, "--out", cat2(state, "exec"), 0, 0, 0};
+    if (integrator) { s5[12] = "--integrator"; s5[13] = (char *)integrator; }
     step(1, s1); step(2, s2); stage_commit(); step(4, s4);
     if (!planning) {
         char bwhy[512];

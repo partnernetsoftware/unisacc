@@ -1,0 +1,302 @@
+/* Generate an ext package manifest from two fixed Git commits.
+ *
+ *   sh ./unisacc.com tools/ext-manifest-gen.cx -- --upstream-repo DIR
+ *     --upstream-rev OID --upstream-path ROOT --repo DIR --rev OID [--check FILE]
+ *
+ * Stdout is the complete TSV on success. --check also compares it byte for
+ * byte with FILE, before printing. --compare is an alias for --check.
+ */
+#pragma cx use cxlib.extpinlayout
+#pragma cx use cxlib.kernelinputs
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use sys.time
+#pragma cx use sysx.process
+#pragma cx use text.conv
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+#define MANIFEST_ROWS 64
+#define BLOB_BYTES (4 * 1024 * 1024)
+#define TREE_BYTES (64 * 1024)
+#define MANIFEST_BYTES (40 * 1024)
+
+typedef struct {
+    const char *upstream;
+    const char *mirror;
+    const char *upstream_check;
+    int mem_alias;
+    int kernel_asm;
+} Package;
+
+static const Package packages[] = {
+    {"pkgs/argx", "ext/argx", "check-args.cx", 0, 0},
+    {"pkgs/sqlite", "ext/sqlite", "check-db.cx", 0, 0},
+    {"pkgs/tsvx", "ext/tsvx", 0, 0, 0},
+    {"std/core", "cx/core", 0, 1, 0},
+    {"std/mem", "cx/mem", 0, 0, 0},
+    {"std/stream", "cx/stream", 0, 0, 0},
+    {"std/sys", "cx/sys", 0, 0, 0},
+    {"std/text", "cx/text", 0, 1, 0},
+    {"pkgs/kernel-asm", "exec/c/asm", 0, 0, 1},
+    {"pkgs/sysx", "ext/sysx", 0, 0, 0},
+};
+
+typedef struct {
+    const char *repo;
+    const char *rev;
+} Source;
+
+typedef struct {
+    char name[256];
+    char oid[41];
+    long size;
+    int link;
+} Leaf;
+
+typedef struct {
+    Leaf leaf[MANIFEST_ROWS];
+    int count;
+} Inventory;
+
+static long deadline;
+
+static int refuse(const char *reason, const char *path) {
+    fprintf(stderr, "EXT_MANIFEST\tREFUSE\treason=%s\tpath=%s\n", reason, path);
+    return 1;
+}
+
+static int full_oid(const char *s, long n) {
+    if (n != 40) return 0;
+    int nonzero = 0;
+    for (long i = 0; i < n; i++) {
+        char c = s[i];
+        if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return 0;
+        if (c != '0') nonzero = 1;
+    }
+    return nonzero;
+}
+
+static int flat_name(const char *s, long n) {
+    if (n <= 0 || n >= 256 || tx_same(s, n, ".", 1) || tx_same(s, n, "..", 2)) return 0;
+    for (long i = 0; i < n; i++) {
+        unsigned char c = s[i];
+        if (c < 0x20 || c > 0x7e || c == '/' || c == '\\') return 0;
+    }
+    return 1;
+}
+
+static int git_read(const Source *src, const char *const args[], np_result *result) {
+    char *argv[20] = {"git", "--no-replace-objects", "--literal-pathspecs",
+                      "-c", "protocol.allow=never", "-C", (char *)src->repo};
+    char *env[] = {"GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0", 0};
+    char why[128];
+    int n = 7;
+    for (int i = 0; args[i]; i++) argv[n++] = (char *)args[i];
+    argv[n] = 0;
+    long remain = (deadline - sy_now_ms()) / 1000;
+    if (remain <= 0) return 1;
+    int rc = np_run(argv, 0, env, remain < 5 ? (int)remain : 5, result, why, sizeof why);
+    return rc || result->rc || result->residue;
+}
+
+static int git_object_type(const Source *src, const char *object, const char *type) {
+    const char *args[] = {"cat-file", "-t", object, 0};
+    np_result result = {0};
+    int bad = git_read(src, args, &result) ||
+              !tx_same(result.out, (long)result.outn, type, strlen(type));
+    np_free(&result);
+    return bad;
+}
+
+static int leaf_cmp(const void *a, const void *b) {
+    const Leaf *left = a, *right = b;
+    return strcmp(left->name, right->name);
+}
+
+static const char *parse_leaf(const char *row, long n, const char *root, Leaf *leaf) {
+    long tab = tx_chr(row, n, '\t');
+    if (tab <= 52 || !tx_prefix(row + 6, n - 6, " blob ", 6) || !full_oid(row + 12, 40))
+        return "tree-entry";
+    if (tx_same(row, 6, "120000", 6)) leaf->link = 1;
+    else if (!tx_same(row, 6, "100644", 6)) return "tree-mode";
+    long pos = 52;
+    if (row[pos] != ' ') return "blob-size";
+    while (pos < tab && row[pos] == ' ') pos++;
+    int64_t size;
+    if (tx_to_i64(row + pos, tab - pos, 10, &size) || size < 0 || size > BLOB_BYTES)
+        return "blob-size";
+    leaf->size = (long)size;
+    long root_n = strlen(root), path_n = n - tab - 1;
+    const char *path = row + tab + 1;
+    if (path_n <= root_n || !tx_prefix(path, path_n, root, root_n) || path[root_n] != '/')
+        return "tree-path";
+    const char *name = path + root_n + 1;
+    long name_n = path_n - root_n - 1;
+    if (!flat_name(name, name_n) || tx_copy(leaf->name, sizeof leaf->name, name, name_n) ||
+        tx_copy(leaf->oid, sizeof leaf->oid, row + 12, 40))
+        return "tree-path";
+    return 0;
+}
+
+static int listed_kernel_source(const char *path, long n) {
+    for (int i = 0; i < ki_kernel_source_count(); i++) {
+        const char *source = ki_kernel_source(i);
+        if (tx_same(path, n, source, strlen(source))) return 1;
+    }
+    return 0;
+}
+
+static int read_blob(const Source *src, const Leaf *leaf, np_result *result) {
+    const char *args[] = {"cat-file", "blob", leaf->oid, 0};
+    return git_read(src, args, result) || result->outn != (size_t)leaf->size ||
+           (result->outn && tx_chr(result->out, (long)result->outn, 0) >= 0);
+}
+
+static int valid_local_alias(const Source *src, const Leaf *leaf, const char *target) {
+    if (!leaf->link) return 0;
+    np_result blob = {0};
+    int ok = !read_blob(src, leaf, &blob) &&
+             tx_same(blob.out, (long)blob.outn, target, strlen(target));
+    np_free(&blob);
+    return ok;
+}
+
+static int read_inventory(const Source *src, const Package *pkg, int upstream, Inventory *inventory) {
+    const char *root = upstream ? pkg->upstream : pkg->mirror;
+    int sysx = tx_eqz(pkg->upstream, "pkgs/sysx");
+    char object[112];
+    if (cx_fmt(object, sizeof object, "%s:%s", src->rev, root) ||
+        git_object_type(src, src->rev, "commit\n") || git_object_type(src, object, "tree\n"))
+        return refuse("git-commit-or-package-tree", root);
+    const char *args[] = {"ls-tree", "--full-tree", "-r", "-l", "-z", src->rev, "--", root, 0};
+    np_result result = {0};
+    const char *reason = 0;
+    if (git_read(src, args, &result) || result.outn > TREE_BYTES) reason = "git-ls-tree";
+    for (long at = 0; !reason && at < (long)result.outn;) {
+        const char *row = result.out + at;
+        long n = tx_chr(row, (long)result.outn - at, 0);
+        Leaf leaf = {0};
+        if (n < 0) { reason = "tree-entry"; break; }
+        at += n + 1;
+        if (pkg->kernel_asm && !upstream) {
+            long tab = tx_chr(row, n, '\t');
+            if (tab < 0) { reason = "tree-entry"; break; }
+            if (!listed_kernel_source(row + tab + 1, n - tab - 1)) continue;
+        }
+        reason = parse_leaf(row, n, root, &leaf);
+        if (reason) break;
+        const char *alias = sysx ? epl_sysx_alias_target(leaf.name, strlen(leaf.name)) : 0;
+        if (alias) {
+            if (upstream || !valid_local_alias(src, &leaf, alias)) {
+                reason = "sysx-local-alias";
+                break;
+            }
+            continue;
+        }
+        if (leaf.link != (pkg->mem_alias && tx_eqz(leaf.name, "mem"))) { reason = "tree-link"; break; }
+        /* The existing chain pins exclude precisely these two upstream checks. */
+        if (upstream && pkg->upstream_check && tx_eqz(leaf.name, pkg->upstream_check)) continue;
+        if (inventory->count == MANIFEST_ROWS) { reason = "tree-count"; break; }
+        inventory->leaf[inventory->count++] = leaf;
+    }
+    np_free(&result);
+    if (reason) return refuse(reason, root);
+    if (!inventory->count) return refuse("empty-package", root);
+    qsort(inventory->leaf, inventory->count, sizeof(Leaf), leaf_cmp);
+    int has_alias = 0;
+    for (int i = 0; i < inventory->count; i++) {
+        if (i && tx_eqz(inventory->leaf[i - 1].name, inventory->leaf[i].name))
+            return refuse("duplicate-path", inventory->leaf[i].name);
+        has_alias |= inventory->leaf[i].link;
+    }
+    return pkg->mem_alias && !has_alias ? refuse("missing-mem-link", root) : 0;
+}
+
+static int compare_blob(const Source *upstream, const Leaf *u, const Source *mirror, const Leaf *m,
+                        char sha[65]) {
+    np_result from = {0}, to = {0};
+    const char *reason = 0;
+    if (read_blob(upstream, u, &from) || read_blob(mirror, m, &to))
+        reason = "git-blob";
+    else if (from.outn != to.outn ||
+             (from.outn && !tx_same(from.out, (long)from.outn, to.out, (long)to.outn)))
+        reason = "mirror-bytes";
+    else if (u->link && !tx_same(from.out, (long)from.outn, "../mem", 6))
+        reason = "mem-link-target";
+    else if (sy_sha256_hex(from.outn ? from.out : "", (long)from.outn, sha))
+        reason = "sha256";
+    np_free(&from);
+    np_free(&to);
+    return reason ? refuse(reason, u->name) : 0;
+}
+
+static int gen(const Source *upstream, const Source *mirror, const Package *pkg, const char *check) {
+    static Inventory u, m;
+    static char out[MANIFEST_BYTES] = "upstream_relative\tmirror_relative\tmode\tsha256\n";
+    long written = strlen(out);
+    if (read_inventory(upstream, pkg, 1, &u) || read_inventory(mirror, pkg, 0, &m)) return 1;
+    if (u.count != m.count) return refuse("mirror-path-set", pkg->mirror);
+    if (pkg->mem_alias) {
+        char u_mem[64], m_mem[64];
+        if (cx_fmt(u_mem, sizeof u_mem, "%s:std/mem", upstream->rev) ||
+            cx_fmt(m_mem, sizeof m_mem, "%s:cx/mem", mirror->rev) ||
+            git_object_type(upstream, u_mem, "tree\n") || git_object_type(mirror, m_mem, "tree\n"))
+            return refuse("missing-mem-tree", pkg->mirror);
+    }
+    for (int i = 0; i < u.count; i++) {
+        const Leaf *left = &u.leaf[i], *right = &m.leaf[i];
+        char sha[65];
+        if (!tx_eqz(left->name, right->name)) return refuse("mirror-path-set", left->name);
+        if (left->link != right->link) return refuse("mirror-mode", left->name);
+        if (compare_blob(upstream, left, mirror, right, sha)) return 1;
+        if (cx_fmt(out + written, sizeof out - written, "%s\t%s\t%s\t%s\n",
+                   left->name, right->name, left->link ? "120000" : "100644", sha))
+            return refuse("manifest-size", pkg->mirror);
+        written += strlen(out + written);
+    }
+    if (check) {
+        unsigned char *expected = 0;
+        int64_t n = 0;
+        int rc = sy_read_file(check, &expected, &n, MANIFEST_BYTES);
+        int same = rc == 0 && tx_same(out, written, (const char *)expected, n);
+        if (expected) mm_free(expected);
+        if (!same) return refuse(rc ? "manifest-read" : "manifest-mismatch", check);
+    }
+    return fputs(out, stdout) < 0 || fflush(stdout) ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    Source upstream = {0}, mirror = {0};
+    const char *root = 0, *check = 0;
+    for (int i = 1; i < argc; i += 2) {
+        const char **dest = 0;
+        if (i + 1 >= argc || !argv[i + 1][0]) goto usage;
+        if (tx_eqz(argv[i], "--upstream-repo")) dest = &upstream.repo;
+        else if (tx_eqz(argv[i], "--upstream-rev")) dest = &upstream.rev;
+        else if (tx_eqz(argv[i], "--upstream-path")) dest = &root;
+        else if (tx_eqz(argv[i], "--repo")) dest = &mirror.repo;
+        else if (tx_eqz(argv[i], "--rev")) dest = &mirror.rev;
+        else if (tx_eqz(argv[i], "--check") || tx_eqz(argv[i], "--compare")) dest = &check;
+        if (!dest || *dest) goto usage;
+        *dest = argv[i + 1];
+    }
+    if (!upstream.repo || !upstream.rev || !root || !mirror.repo || !mirror.rev ||
+        !full_oid(upstream.rev, strlen(upstream.rev)) || !full_oid(mirror.rev, strlen(mirror.rev)))
+        goto usage;
+    if (sy_env("GIT_DIR") || sy_env("GIT_COMMON_DIR") || sy_env("GIT_WORK_TREE") ||
+        sy_env("GIT_INDEX_FILE") || sy_env("GIT_OBJECT_DIRECTORY") || sy_env("GIT_NAMESPACE") ||
+        sy_env("GIT_ALTERNATE_OBJECT_DIRECTORIES"))
+        return refuse("git-environment", root);
+    deadline = sy_now_ms() + 42000;
+    for (int i = 0; i < (int)(sizeof packages / sizeof packages[0]); i++) {
+        if (tx_eqz(root, packages[i].upstream)) return gen(&upstream, &mirror, &packages[i], check);
+    }
+    return refuse("unknown-package-root", root);
+usage:
+    fprintf(stderr, "usage: ext-manifest-gen.cx -- --upstream-repo DIR --upstream-rev OID "
+                    "--upstream-path ROOT --repo DIR --rev OID [--check FILE]\n");
+    return 2;
+}

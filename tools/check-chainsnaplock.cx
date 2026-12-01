@@ -1,0 +1,146 @@
+/* Product chain snapshot lock contract. Native controller and step are prepared materials. */
+#pragma cx use cxlib.chainroot
+#pragma cx use cxlib.chainsnaplock
+#pragma cx use cxlib.procrun
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static int failures;
+static int assertions;
+
+static void check(int ok, const char *name) {
+    assertions++;
+    if (!ok) failures++;
+    sy_printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
+}
+
+static int setup_run(char **argv, const char *root, int seconds) {
+    pr_result r;
+    int rc = pr_run("snapshot-fixture-setup", argv, root, 0, seconds, &r);
+    int ok = !rc && !r.rc && !r.residue;
+    if (!ok) pr_echo(&r);
+    pr_free(&r);
+    return ok ? 0 : -1;
+}
+
+static int put(const char *root, const char *leaf, const char *bytes) {
+    char path[4400];
+    return cx_fmt(path, sizeof path, "%s/%s", root, leaf) ||
+           sy_write_file(path, (const unsigned char *)bytes, tx_len(bytes, 9000), 0600);
+}
+
+static int output_record(const char *text, size_t n, const char *prefix) {
+    long width = tx_len(prefix, 200);
+    if (!text || !width) return 0;
+    for (long at = 0; at < (long)n;) {
+        long len = tx_chr(text + at, (long)n - at, '\n');
+        if (len < 0) return 0;
+        if (tx_prefix(text + at, len + 1, prefix, width)) return 1;
+        at += len + 1;
+    }
+    return 0;
+}
+
+static int controller(char **argv, const char *root, int expected, const char *marker) {
+    pr_result r;
+    int rc = pr_run("snapshot-fixture-controller", argv, root, 0, 12, &r);
+    int witnessed = expected ? output_record(r.err, r.errn, marker) &&
+                               !output_record(r.out, r.outn, "unexpected-child\n")
+                             : output_record(r.out, r.outn, marker);
+    int ok = !rc && !r.residue && r.rc == expected && witnessed;
+    if (!ok) pr_echo(&r);
+    pr_free(&r);
+    return ok;
+}
+
+static int cases(const char *tmp, const char *runner, const char *step) {
+    char root[4400], home[4400], snap[4400], lock[4400], limits[4400], fixture_limits[4400], rev[41], id[9000];
+    if (sy_realpath("build/limits.tsv", limits, sizeof limits) < 0 ||
+        cx_fmt(root, sizeof root, "%s/repo", tmp) || cx_fmt(home, sizeof home, "%s/home", tmp) ||
+        cx_fmt(fixture_limits, sizeof fixture_limits, "%s/build/limits.tsv", root) ||
+        cx_fmt(snap, sizeof snap, "%s/build", root) ||
+        sy_mkdir_all(snap, 0700) || sy_mkdir_all(home, 0700) ||
+        sy_copy(limits, fixture_limits, 0600) || sy_setenv("HOME", home, 1) ||
+        sy_unsetenv("UNISACC_CHAIN_BASE")) return 2;
+    static const char *git_env[] = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", 0};
+    for (int i = 0; git_env[i]; i++) {
+        if (sy_unsetenv(git_env[i])) return 2;
+    }
+    char *init[] = {"/usr/bin/git", "init", "-q", "--template=", 0};
+    char *commit[] = {"/usr/bin/git", "-c", "user.name=fixture", "-c",
+                      "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture", 0};
+    if (setup_run(init, root, 3) || setup_run(commit, root, 3)) return 2;
+    char *head[] = {"/usr/bin/git", "rev-parse", "HEAD", 0};
+    pr_result r;
+    int rc = pr_run("snapshot-fixture-rev", head, root, 0, 3, &r);
+    int valid = !rc && !r.rc && !r.residue && r.outn == 41 &&
+                !tx_copy(rev, sizeof rev, r.out, 40);
+    pr_free(&r);
+    if (!valid || cr_snap(root, rev, 1, snap, sizeof snap) ||
+        cx_fmt(lock, sizeof lock, "%s.partial.lock", snap) ||
+        sy_mkdir_all(snap, 0700) ||
+        put(root, "unisacc.com", "fixture launcher\n") ||
+        put(root, "unisacc.com.build.json", "fixture record\n") ||
+        put(snap, "unisacc.com", "fixture launcher\n") ||
+        put(snap, "unisacc.com.build.json", "fixture record\n") ||
+        csl_identity(root, rev, id, sizeof id) ||
+        put(snap, ".release-rev", rev) || put(snap, ".chain-snap", id)) return 2;
+
+    int a = csl_take(snap, rev, 1, sy_now_ms() + 100);
+    int b = csl_take(snap, rev, 1, sy_now_ms() + 100);
+    check(a >= 0 && b >= 0, "snapshot-two-readers-share");
+    int other = sy_open(lock, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+    int busy = other >= 0 ? sy_flock(other, 2 | 4) : 0;
+    check(a >= 0 && busy == -EWOULDBLOCK, "snapshot-reader-excludes-prune");
+    if (other >= 0) sy_close(other);
+    if (b >= 0) sy_close(b);
+    if (a >= 0) sy_close(a);
+
+    char *observe[] = {(char *)runner, "--snapshot-lock-fixture", rev, "/bin/sh", "-c",
+                        "/usr/bin/flock -n -x \"$1\" true; test \"$?\" -eq 1 || exit 19; "
+                        "printf 'reader-held\\n'; for f in /proc/$$/fd/*; do "
+                        "test \"$(/usr/bin/readlink \"$f\")\" != \"$1\" || exit 20; done; "
+                        "printf 'reader-cloexec\\n'; exec \"$2\" snap \"$3\"",
+                        "snapshot-reader-child", lock, (char *)step, rev, 0};
+    check(controller(observe, root, 0, "reader-held\n"), "snapshot-reader-held-through-child");
+    check(controller(observe, root, 0, "CHAIN\tsnap\treused="), "snapshot-chain-step-reuse-no-self-lock");
+    check(controller(observe, root, 0, "reader-cloexec\n"), "snapshot-reader-fd-cloexec");
+
+    int writer = csl_take(snap, rev, 2, sy_now_ms() + 100);
+    check(writer >= 0, "snapshot-release-after-terminal");
+    char *unexpected[] = {(char *)runner, "--snapshot-lock-fixture", rev, "/bin/echo", "unexpected-child", 0};
+    long start = sy_now_ms();
+    int refused = writer >= 0 && controller(unexpected, root, 2, "REFUSE\tsnapshot-lock-timeout\t");
+    long duration = sy_now_ms() - start;
+    check(refused && duration >= 500 && duration < 4000, "snapshot-writer-wait-bounded");
+    if (writer >= 0) sy_close(writer);
+
+    if (put(snap, ".chain-snap", "foreign revision\n")) return 2;
+    check(csl_status(snap, root, rev, id) < 0, "snapshot-rechecks-receipt");
+    /* A valid-looking directory or a missing writer lock may never bypass identity. */
+    check(controller(unexpected, root, 2, "snapshot-prepare-failed\n"), "snapshot-no-unlocked-fallback");
+    char displaced[4400];
+    if (cx_fmt(displaced, sizeof displaced, "%s.old", lock) ||
+        sy_rename(lock, displaced) || sy_symlink(displaced, lock)) return 2;
+    int substituted = csl_take(snap, rev, 1, sy_now_ms() + 100);
+    check(substituted < 0, "snapshot-lock-rejects-symlink");
+    if (substituted >= 0) sy_close(substituted);
+    return failures != 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 || argv[1][0] != '/' || argv[2][0] != '/') return 2;
+    char tmp[4096];
+    if (sy_mkdtemp(sy_tmpdir(), "check-chainsnaplock-", tmp, sizeof tmp)) return 2;
+    int rc = cases(tmp, argv[1], argv[2]);
+    if (sy_remove_all(tmp)) return 2;
+    sy_printf("CHECK_CHAINSNAPLOCK\tassertions=%d\tfailed=%d\n", assertions, failures);
+    return rc;
+}

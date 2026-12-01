@@ -1,0 +1,352 @@
+/* tools/release-inputs.cx -- machine-checked release input contract (U2 / R2).
+ *
+ *   cx tools/release-inputs.cx -- --check --version V [--phase pre-exec|exec|all] [--repo DIR] [--table PATH]
+ *   cx tools/release-inputs.cx -- --instantiate --version V --template PATH --out PATH
+ *
+ * Enforces:
+ *   (1) exact header: phase<TAB>path<TAB>station<TAB>command<TAB>digest
+ *   (2) phase split (pre-exec=7, exec=7, all=14) so pre-release checks never refuse exec outputs
+ *   (3) version binding: table filename and versioned paths must match --version V
+ *   (4) regular non-empty file check (rejects directories, missing files, and 0-byte files)
+ *   (5) glob support (e.g. ci-*.json) and 64-hex sha256 digest verification
+ */
+#pragma cx use fsx.fs
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+enum { RI_PRE_ROWS = 10, RI_EXEC_ROWS = 7, RI_ALL_ROWS = 17 };
+
+static int is_hex64(const char *s, long n) {
+    long i;
+    if (n != 64) return 0;
+    for (i = 0; i < 64; i++) {
+        int c = (unsigned char)s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int file_nonempty_sha(const char *path, char out[65], int *is_empty) {
+    *is_empty = 0;
+    if (fsx_is_dir(path) == 1) return -2;
+    if (fsx_is_file(path) != 1) return -1;
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 64L << 20) < 0) return -1;
+    if (n <= 0) {
+        if (b) mm_free(b);
+        *is_empty = 1;
+        return -3;
+    }
+    if (out) sy_sha256_hex(b, (size_t)n, out);
+    mm_free(b);
+    return 0;
+}
+
+static int check_version_binding(const char *s, const char *ver) {
+    long sl = tx_len(s, 1200), vl = tx_len(ver, 64);
+    /* Check inputs-<X>.tsv */
+    long idx = tx_find(s, sl, "inputs-", 7);
+    if (idx >= 0) {
+        long start = idx + 7;
+        long dot = tx_find(s + start, sl - start, ".tsv", 4);
+        if (dot > 0 && !tx_same(s + start, dot, "template", 8)) {
+            if (dot != vl || !tx_same(s + start, dot, ver, vl)) return -1;
+        }
+    }
+    /* Check release/evidence/<X>/ */
+    idx = tx_find(s, sl, "release/evidence/", 17);
+    if (idx >= 0) {
+        long start = idx + 17;
+        long sl2 = start;
+        while (sl2 < sl && s[sl2] != '/') sl2++;
+        if (sl2 < sl && sl2 > start) {
+            if ((sl2 - start) != vl || !tx_same(s + start, sl2 - start, ver, vl)) return -1;
+        }
+    }
+    /* Check release/notes-<X>.md */
+    idx = tx_find(s, sl, "release/notes-", 14);
+    if (idx >= 0) {
+        long start = idx + 14;
+        long md = tx_find(s + start, sl - start, ".md", 3);
+        if (md > 0) {
+            if (md != vl || !tx_same(s + start, md, ver, vl)) return -1;
+        }
+    }
+    return 0;
+}
+
+static int has_glob_char(const char *s) {
+    while (*s) { if (*s == '*' || *s == '?') return 1; s++; }
+    return 0;
+}
+
+static int check_glob_entry(const char *repo, const char *rel, const char *dig, long dlen, const char *stn) {
+    /* Split rel into dir + pattern */
+    long rl = tx_len(rel, 512), last_sl = -1, i;
+    for (i = 0; i < rl; i++) if (rel[i] == '/') last_sl = i;
+    char dir_rel[512], pat[256], dir_full[1600];
+    if (last_sl >= 0) {
+        mm_copy(dir_rel, 511, rel, last_sl);
+        dir_rel[last_sl] = 0;
+        mm_copy(pat, 255, rel + last_sl + 1, rl - last_sl - 1);
+        pat[rl - last_sl - 1] = 0;
+        if (cx_fmt(dir_full, sizeof dir_full, "%s/%s", repo, dir_rel)) return 1;
+    } else {
+        dir_rel[0] = 0;
+        mm_copy(pat, 255, rel, rl);
+        pat[rl] = 0;
+        if (cx_fmt(dir_full, sizeof dir_full, "%s", repo)) return 1;
+    }
+    int w = 0;
+    if (fsx_walk_open(&w, dir_full, 0, pat) < 0) {
+        printf("RELEASE_INPUTS\tREFUSE\treason=missing-input\tpath=%s\tstation=%s\n", rel, stn);
+        return 1;
+    }
+    const char *mrel = 0;
+    int kind = 0, found = 0, bad = 0;
+    while (fsx_walk_next(w, &mrel, &kind) == 1) {
+        if (kind != 'f') continue;
+        char full[1600];
+        if (fsx_join(full, sizeof full, dir_full, mrel) < 0) continue;
+        char got[65];
+        int empty = 0;
+        int rc = file_nonempty_sha(full, is_hex64(dig, dlen) ? got : 0, &empty);
+        if (rc == -3) {
+            printf("RELEASE_INPUTS\tREFUSE\treason=empty-file\tpath=%s\tstation=%s\n", rel, stn);
+            bad = 1;
+        } else if (rc == 0) {
+            found++;
+            if (is_hex64(dig, dlen) && !tx_eqz(got, dig)) {
+                printf("RELEASE_INPUTS\tREFUSE\treason=digest-mismatch\tpath=%s\texpected=%s\tactual=%s\n", rel, dig, got);
+                bad = 1;
+            }
+        }
+    }
+    fsx_walk_close(w);
+    if (bad) return 1;
+    if (found == 0) {
+        printf("RELEASE_INPUTS\tREFUSE\treason=missing-input\tpath=%s\tstation=%s\n", rel, stn);
+        return 1;
+    }
+    return 0;
+}
+
+static int do_instantiate(const char *ver, const char *tmpl, const char *outp) {
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    if (sy_read_file(tmpl, &buf, &len, 1 << 20) < 0 || !buf) {
+        printf("RELEASE_INPUTS\tREFUSE\treason=missing-template\tpath=%s\n", tmpl);
+        return 1;
+    }
+    long vl = tx_len(ver, 64);
+    long cap = (long)len * 2 + 256;
+    char *dst = (char *)mm_alloc((size_t)cap);
+    if (!dst) { mm_free(buf); return 2; }
+    long i = 0, o = 0;
+    while (i < len) {
+        if (i + 5 <= len && tx_same((const char *)buf + i, 5, "<ver>", 5)) {
+            if (o + vl >= cap) { mm_free(dst); mm_free(buf); return 2; }
+            mm_copy(dst + o, cap - o, ver, vl);
+            o += vl;
+            i += 5;
+        } else {
+            if (o + 1 >= cap) { mm_free(dst); mm_free(buf); return 2; }
+            dst[o++] = (char)buf[i++];
+        }
+    }
+    mm_free(buf);
+    int wrc = fsx_write(outp, dst, o, 0644);
+    mm_free(dst);
+    if (wrc < 0) {
+        printf("RELEASE_INPUTS\tREFUSE\treason=write-failed\tpath=%s\n", outp);
+        return 1;
+    }
+    printf("RELEASE_INPUTS\tINSTANTIATED\tversion=%s\tout=%s\n", ver, outp);
+    return 0;
+}
+
+static int check_expected_fail_leaves(const char *repo, const char *ver, const char *ef_full) {
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    if (sy_read_file(ef_full, &buf, &len, 1 << 20) < 0 || !buf) return 0;
+    const char *p = (const char *)buf, *end = p + len;
+    int refusals = 0;
+    while (p < end) {
+        const char *nl = p;
+        while (nl < end && *nl != '\n') nl++;
+        long rlen = nl - p;
+        if (rlen > 0 && p[0] != '#') {
+            long idx = tx_find(p, rlen, "evidence=", 9);
+            if (idx >= 0) {
+                long s = idx + 9, e = s;
+                while (e < rlen && p[e] != ' ' && p[e] != '\t' && p[e] != ';' && p[e] != '\r') e++;
+                long ll = e - s;
+                if (ll > 0 && ll < 255) {
+                    char leaf[256], lfull[1600];
+                    mm_copy(leaf, 255, p + s, ll);
+                    leaf[ll] = 0;
+                    if (cx_fmt(lfull, sizeof lfull, "%s/release/evidence/%s/%s", repo, ver, leaf) == 0) {
+                        int empty = 0;
+                        int rc = file_nonempty_sha(lfull, 0, &empty);
+                        if (rc < 0) {
+                            printf("RELEASE_INPUTS\tREFUSE\treason=missing-prior-leaf\tpath=release/evidence/%s/%s\n", ver, leaf);
+                            refusals++;
+                        }
+                    }
+                }
+            }
+        }
+        p = (nl < end) ? nl + 1 : end;
+    }
+    mm_free(buf);
+    return refusals;
+}
+
+int main(int argc, char **argv) {
+    const char *ver = 0, *repo = ".", *table = 0, *phase = "all", *tmpl = 0, *outp = 0, *strict_ov = 0;
+    int do_check = 0, do_inst = 0, a;
+    for (a = 1; a < argc; a++) {
+        if (tx_eqz(argv[a], "--check")) do_check = 1;
+        else if (tx_eqz(argv[a], "--instantiate")) do_inst = 1;
+        else if (tx_eqz(argv[a], "--version") && a + 1 < argc) ver = argv[++a];
+        else if (tx_eqz(argv[a], "--phase") && a + 1 < argc) phase = argv[++a];
+        else if (tx_eqz(argv[a], "--repo") && a + 1 < argc) repo = argv[++a];
+        else if (tx_eqz(argv[a], "--table") && a + 1 < argc) table = argv[++a];
+        else if (tx_eqz(argv[a], "--strict") && a + 1 < argc) strict_ov = argv[++a];
+        else if (tx_eqz(argv[a], "--template") && a + 1 < argc) tmpl = argv[++a];
+        else if (tx_eqz(argv[a], "--out") && a + 1 < argc) outp = argv[++a];
+        else { fprintf(stderr, "release-inputs: bad arg %s\n", argv[a]); return 2; }
+    }
+    if (do_inst) {
+        if (!ver || !ver[0] || !tmpl || !outp) return 2;
+        return do_instantiate(ver, tmpl, outp);
+    }
+    if (!do_check || !ver || !ver[0]) return 2;
+    if (!tx_eqz(phase, "all") && !tx_eqz(phase, "pre-exec") && !tx_eqz(phase, "exec")) return 2;
+
+    char tpath[1200];
+    if (table) {
+        if (cx_fmt(tpath, sizeof tpath, "%s", table)) return 2;
+    } else {
+        if (cx_fmt(tpath, sizeof tpath, "%s/release/inputs-%s.tsv", repo, ver)) return 2;
+    }
+    if (check_version_binding(tpath, ver) < 0) {
+        printf("RELEASE_INPUTS\tREFUSE\treason=version-mismatch\tversion=%s\ttable=%s\n", ver, tpath);
+        return 1;
+    }
+
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    if (sy_read_file(tpath, &buf, &len, 1 << 20) < 0 || !buf) {
+        printf("RELEASE_INPUTS\tREFUSE\treason=missing-table\tpath=%s\n", tpath);
+        return 1;
+    }
+
+    const char *p = (const char *)buf, *end = p + len, *nl = p;
+    while (nl < end && *nl != '\n') nl++;
+    const char *want_hdr = "phase\tpath\tstation\tcommand\tdigest";
+    long hlen = nl - p;
+    if (hlen > 0 && p[hlen - 1] == '\r') hlen--;
+    if (!tx_same(p, hlen, want_hdr, tx_len(want_hdr, 128))) {
+        mm_free(buf);
+        printf("RELEASE_INPUTS\tREFUSE\treason=bad-header\tpath=%s\n", tpath);
+        return 1;
+    }
+    p = (nl < end) ? nl + 1 : end;
+
+    int checked_rows = 0, refusals = 0;
+    while (p < end) {
+        nl = p;
+        while (nl < end && *nl != '\n') nl++;
+        long rlen = nl - p;
+        if (rlen > 0 && p[rlen - 1] == '\r') rlen--;
+        if (rlen > 0 && p[0] != '#') {
+            const char *c0 = p, *c1 = 0, *c2 = 0, *c3 = 0, *c4 = 0;
+            long l0 = 0, l1 = 0, l2 = 0, l3 = 0, l4 = 0;
+            const char *s = p, *re = p + rlen, *cs = p;
+            int col = 0;
+            while (s <= re) {
+                if (s == re || *s == '\t') {
+                    if (col == 0) { c0 = cs; l0 = s - cs; }
+                    else if (col == 1) { c1 = cs; l1 = s - cs; }
+                    else if (col == 2) { c2 = cs; l2 = s - cs; }
+                    else if (col == 3) { c3 = cs; l3 = s - cs; }
+                    else if (col == 4) { c4 = cs; l4 = s - cs; }
+                    col++; cs = s + 1;
+                }
+                s++;
+            }
+            if (col != 5 || l0 <= 0 || l1 <= 0 || l2 <= 0 || l3 <= 0 || l4 <= 0) {
+                printf("RELEASE_INPUTS\tREFUSE\treason=bad-row\trow=%d\n", checked_rows + 1);
+                refusals++;
+            } else {
+                char rph[32], rel[512], stn[128], dig[80], full[1600];
+                if (l0 >= 31 || l1 >= 511 || l2 >= 127 || l4 >= 79) {
+                    printf("RELEASE_INPUTS\tREFUSE\treason=field-bound\n");
+                    refusals++;
+                } else {
+                    mm_copy(rph, 31, c0, l0); rph[l0] = 0;
+                    mm_copy(rel, 511, c1, l1); rel[l1] = 0;
+                    mm_copy(stn, 127, c2, l2); stn[l2] = 0;
+                    mm_copy(dig, 79, c4, l4); dig[l4] = 0;
+                    int is_opt = tx_eqz(rph, "pre-exec-opt");
+                    int in_phase = tx_eqz(phase, "all") || tx_eqz(phase, rph) || (tx_eqz(phase, "pre-exec") && is_opt);
+                    if (check_version_binding(rel, ver) < 0) {
+                        printf("RELEASE_INPUTS\tREFUSE\treason=version-mismatch\tversion=%s\tpath=%s\n", ver, rel);
+                        refusals++;
+                    } else if (in_phase) {
+                        checked_rows++;
+                        const char *eff_rel = rel;
+                        if (strict_ov && tx_find(rel, l1, "strict", 6) >= 0) eff_rel = strict_ov;
+                        if (has_glob_char(eff_rel)) {
+                            if (check_glob_entry(repo, eff_rel, dig, l4, stn)) refusals++;
+                        } else if (cx_fmt(full, sizeof full, "%s/%s", repo, eff_rel)) {
+                            printf("RELEASE_INPUTS\tREFUSE\treason=path-bound\tpath=%s\n", eff_rel);
+                            refusals++;
+                        } else {
+                            char got[65];
+                            int empty = 0;
+                            int rc = file_nonempty_sha(full, is_hex64(dig, l4) ? got : 0, &empty);
+                            if (rc == -1 && is_opt) {
+                                /* optional pre-exec input absent (e.g. ratchets live-run) */
+                            } else if (rc == -2) {
+                                printf("RELEASE_INPUTS\tREFUSE\treason=not-regular-file\tpath=%s\tstation=%s\n", eff_rel, stn);
+                                refusals++;
+                            } else if (rc == -1) {
+                                printf("RELEASE_INPUTS\tREFUSE\treason=missing-input\tpath=%s\tstation=%s\n", eff_rel, stn);
+                                refusals++;
+                            } else if (rc == -3) {
+                                printf("RELEASE_INPUTS\tREFUSE\treason=empty-file\tpath=%s\tstation=%s\n", eff_rel, stn);
+                                refusals++;
+                            } else {
+                                if (is_hex64(dig, l4) && !tx_eqz(got, dig)) {
+                                    printf("RELEASE_INPUTS\tREFUSE\treason=digest-mismatch\tpath=%s\texpected=%s\tactual=%s\n", eff_rel, dig, got);
+                                    refusals++;
+                                }
+                                if (tx_find(eff_rel, tx_len(eff_rel, 512), "expected-fail.tsv", 17) >= 0) {
+                                    refusals += check_expected_fail_leaves(repo, ver, full);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p = (nl < end) ? nl + 1 : end;
+    }
+    mm_free(buf);
+
+    int want_rows = tx_eqz(phase, "pre-exec") ? RI_PRE_ROWS : (tx_eqz(phase, "exec") ? RI_EXEC_ROWS : RI_ALL_ROWS);
+    if (checked_rows != want_rows) {
+        printf("RELEASE_INPUTS\tREFUSE\treason=row-count-mismatch\tphase=%s\texpected=%d\tactual=%d\n", phase, want_rows, checked_rows);
+        refusals++;
+    }
+    if (refusals > 0) return 1;
+    printf("RELEASE_INPUTS\tOK\tversion=%s\tphase=%s\trows=%d\n", ver, phase, checked_rows);
+    return 0;
+}

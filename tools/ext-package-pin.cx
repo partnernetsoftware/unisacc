@@ -1,15 +1,17 @@
 /* tools/ext-package-pin.cx -- offline verifier for build/ext-package-pins.tsv and tracked mirror files.
  *
- *   cx tools/ext-package-pin.cx -- verify --repo REPO --rev REV --root SNAP [--package PKG]
+ *   cx tools/ext-package-pin.cx -- verify --repo REPO --rev REV --root SNAP [--package PKG] [--scope S]
  *
  * Enforces:
  *   (1) full 40-hex REV in REPO (with --no-replace-objects): reads build/ext-package-pins.tsv,
  *       build/ext-package-files/<pkg>.tsv, and every committed mirror blob from git show REV:<path>;
  *       verifies exact byte length via git cat-file -s and enforces a NUL-free source contract on
  *       both committed blobs and SNAP files; checks git ls-tree -r REV on mirror_path for exact
- *       path set and Git mode 100644;
+ *       path set and Git modes. kernel-asm pins inventory the sources listed by
+ *       kernelinputs. In sysx, the six local aliases must be excluded from
+ *       the manifest and are checked against their fixed relative targets;
  *   (2) strict schema (ASCII + trailing LF, exact headers, exact column count, valid repo, lowercase hex,
- *       sorted unique keys, bounds-checked scope, git mode 100644);
+ *       sorted unique keys, and authorized package root and scope);
  *   (3) snapshot mode policy (intended contract): committed mirror files MUST have Git mode 100644;
  *       snapshot files in SNAP MUST be regular files with (mode & 0111) == 0 (non-executable; e.g. 0644
  *       or 0444 read-only snapshots are accepted);
@@ -22,16 +24,62 @@
  * Output:
  *   EXT_PIN<TAB>OK<TAB>package=<P><TAB>commit=<OID><TAB>manifest=<SHA><TAB>scope=<S>
  *   EXT_PIN_SET<TAB>sha256=<SHA>
+ *   EXT_PIN_SCOPE_SET<TAB>scope=<S><TAB>sha256=<SHA> (explicit scope only)
  * Refusals exit 1 with:
  *   EXT_PIN<TAB>REFUSE<TAB>reason=<R><TAB>package=<P><TAB>path=<PATH><TAB>expected=<E><TAB>actual=<A>
  * Usage errors exit 2. */
+#pragma cx use cxlib.extpinlayout
+#pragma cx use cxlib.kernelinputs
 #pragma cx use sys.fs
 #pragma cx use sys.posix
 #pragma cx use sys.proc
 #pragma cx use sys.sha
+#pragma cx use sysx.process
 #pragma cx use text.text
 #pragma cx use text.fmt
 #pragma cx use mem.heap
+
+typedef struct { const char *leaf, *target, *directory; } PinLink;
+
+static const PinLink std_mem_link = {"mem", "../mem", "cx/mem"};
+static const PinLink fsx_path_link = {"path", "../path", "ext/path"};
+
+typedef struct {
+    const char *pkg, *upstream, *mirror, *scope;
+    const PinLink *link;
+    const char *retained;
+} PinPolicy;
+
+static const PinPolicy policy[] = {
+    {"core", "std/core", "cx/core", "product", &std_mem_link, 0},
+    {"mem", "std/mem", "cx/mem", "product", 0, 0},
+    {"stream", "std/stream", "cx/stream", "product", 0, 0},
+    {"sys", "std/sys", "cx/sys", "product", 0, 0},
+    {"text", "std/text", "cx/text", "product", &std_mem_link, 0},
+    /* Each kernel leaf also has to be listed by kernelinputs. */
+    {"kernel-asm", "pkgs/kernel-asm", "exec/c/asm", "kernel", 0, 0},
+    {"sysx", "pkgs/sysx", "ext/sysx", "kernel", 0, 0},
+    {"fsx", "pkgs/fsx", "ext/fsx", "chain", &fsx_path_link, 0},
+    /* deflate remains a core product input, outside the textx pin. */
+    {"textx", "pkgs/textx", "ext/textx", "chain", 0, "deflate.cx"},
+};
+
+typedef struct {
+    char pkg[64], mirror[256], scope[32], oid[41], manifest[65];
+    const PinLink *link;
+    const char *retained;
+    const char *row;
+    long length;
+} Pin;
+
+typedef struct {
+    char name[260];
+    int link;
+} MirrorLeaf;
+
+static int valid_scope(const char *scope) {
+    return tx_eqz(scope, "chain") || tx_eqz(scope, "product") || tx_eqz(scope, "kernel");
+}
 
 static int refuse(const char *reason, const char *pkg, const char *path, const char *exp, const char *act) {
     printf("EXT_PIN\tREFUSE\treason=%s\tpackage=%s\tpath=%s\texpected=%s\tactual=%s\n",
@@ -237,88 +285,160 @@ static int git_blob_size(const char *repo, const char *rev, const char *rel, int
     return 0;
 }
 
-static int git_ls_tree_mirror(const char *repo, const char *rev, const char *mirror_dir, char *out, int ocap) {
-    char *av[12];
+static int git_type(const char *repo, const char *object, const char *type) {
+    char *av[] = {"timeout", "20", "git", "--no-replace-objects", "-C", (char *)repo,
+                  "cat-file", "-t", (char *)object, 0};
+    char out[16];
     int cut = 0;
-    av[0] = "timeout"; av[1] = "20"; av[2] = "git"; av[3] = "--no-replace-objects";
-    av[4] = "-C"; av[5] = (char *)repo; av[6] = "ls-tree"; av[7] = "-r";
-    av[8] = (char *)rev; av[9] = "--"; av[10] = (char *)mirror_dir; av[11] = 0;
-    out[0] = 0;
-    int rc = sy_run(av, out, ocap, &cut);
-    return (rc == 0 && !cut) ? 0 : -1;
+    return sy_run(av, out, sizeof out, &cut) == 0 && !cut && tx_eqz(out, type);
 }
 
-static int verify_committed_mirror_tree(const char *repo, const char *rev, const char *pkg,
-                                        const char *mirror_dir, char listed[64][260], int nfiles) {
-    char *ls = (char *)mm_alloc(65536);
-    long pos = 0, len;
-    int found[64], total = 0;
-    if (!ls) return 2;
-    for (int i = 0; i < nfiles; i++) found[i] = 0;
-    if (git_ls_tree_mirror(repo, rev, mirror_dir, ls, 65536) != 0) {
-        mm_free(ls);
-        return refuse("git-object-missing", pkg, mirror_dir, rev, "ls-tree-failed");
+static int git_ls_tree_mirror(const char *repo, const char *rev, const char *mirror_dir, np_result *result) {
+    char *av[] = {"git", "--no-replace-objects", "--literal-pathspecs", "-C", (char *)repo,
+                  "ls-tree", "--full-tree", "-r", "-z", (char *)rev, "--", (char *)mirror_dir, 0};
+    char why[128];
+    return np_run(av, 0, 0, 20, result, why, sizeof why) || result->rc || result->residue ||
+           result->outn >= 65536;
+}
+
+static int kernel_leaf(const char *path, long n) {
+    for (int i = 0; i < ki_kernel_source_count(); i++) {
+        const char *source = ki_kernel_source(i);
+        if (tx_same(path, n, source, strlen(source))) return 1;
     }
-    len = tx_len(ls, 65536);
-    while (pos < len) {
-        long end = pos;
-        while (end < len && ls[end] != '\n') end++;
-        if (end > pos) {
-            long tab = pos;
-            while (tab < end && ls[tab] != '\t') tab++;
-            if (tab >= end || tab - pos < 12) {
-                mm_free(ls);
-                return refuse("invalid-mirror-mode", pkg, mirror_dir, "100644-blob", "malformed-ls-tree");
-            }
-            if (!tx_same(ls + pos, 11, "100644 blob", 11)) {
-                char badmode[16];
-                long ml = (tab - pos < 15) ? (tab - pos) : 15;
-                for (long j = 0; j < ml; j++) badmode[j] = ls[pos + j];
-                badmode[ml] = 0;
-                mm_free(ls);
-                return refuse("invalid-mirror-mode", pkg, mirror_dir, "100644 blob", badmode);
-            }
-            {
-                const char *ep = ls + tab + 1;
-                long el = end - (tab + 1);
-                int matched = 0;
-                for (int i = 0; i < nfiles; i++) {
-                    char wantp[512];
-                    if (cx_fmt(wantp, sizeof wantp, "%s/%s", mirror_dir, listed[i])) { mm_free(ls); return 2; }
-                    if (tx_same(ep, el, wantp, tx_len(wantp, sizeof wantp))) {
-                        found[i] = 1; matched = 1; break;
-                    }
-                }
-                if (!matched) {
-                    mm_free(ls);
-                    return refuse("unexpected-mirror-file", pkg, mirror_dir, "listed-in-manifest", "unlisted-in-rev");
-                }
-                total++;
-            }
-        }
-        pos = end + 1;
-    }
-    mm_free(ls);
-    for (int i = 0; i < nfiles; i++) {
-        if (!found[i]) {
-            char miss[512];
-            (void)cx_fmt(miss, sizeof miss, "%s/%s", mirror_dir, listed[i]);
-            return refuse("mirror-file-missing", pkg, miss, "committed-100644", "missing-in-rev");
-        }
-    }
-    if (total != nfiles) return refuse("unexpected-mirror-file", pkg, mirror_dir, "exact-count", "count-mismatch");
     return 0;
 }
 
-static int verify_manifest(const char *repo, const char *rev, const char *root,
-                           const char *pkg, const char *mirror_dir, const char *want_mf_sha) {
+static const char *sysx_alias_target(const Pin *pin, const char *leaf, long n) {
+    if (!tx_eqz(pin->scope, "kernel") || !tx_eqz(pin->pkg, "sysx")) return 0;
+    return epl_sysx_alias_target(leaf, n);
+}
+
+static int retained_leaf(const Pin *pin, const char *leaf, long n) {
+    return pin->retained && tx_same(leaf, n, pin->retained, strlen(pin->retained));
+}
+
+static int verify_committed_alias(const char *repo, const char *rev, const Pin *pin,
+                                  const char *path, const char *target) {
+    char blob[32];
+    int64_t size = -1;
+    if (git_blob_size(repo, rev, path, &size) || git_show_file(repo, rev, path, blob, sizeof blob))
+        return refuse("git-object-missing", pin->pkg, path, rev, "alias-read-failed");
+    if (!tx_same(blob, size, target, strlen(target)))
+        return refuse("invalid-link-target", pin->pkg, path, target, "committed-target");
+    return 0;
+}
+
+static int verify_committed_mirror_tree(const char *repo, const char *rev, const Pin *pin,
+                                        const MirrorLeaf listed[64], int nfiles, int *retained_in_rev) {
+    const char *pkg = pin->pkg, *mirror_dir = pin->mirror;
+    int kernel_asm = tx_eqz(pin->scope, "kernel") && tx_eqz(pkg, "kernel-asm");
+    np_result result = {0};
+    int found[64] = {0};
+    int rc = 0;
+    if (git_ls_tree_mirror(repo, rev, mirror_dir, &result)) {
+        np_free(&result);
+        return refuse("git-object-missing", pkg, mirror_dir, rev, "ls-tree-failed");
+    }
+    long root_n = strlen(mirror_dir);
+    for (long pos = 0; pos < (long)result.outn;) {
+        const char *row = result.out + pos;
+        long n = tx_chr(row, (long)result.outn - pos, 0);
+        if (n <= 53 || row[52] != '\t') {
+            rc = refuse("invalid-mirror-mode", pkg, mirror_dir, "declared-blob-mode", "malformed-ls-tree");
+            break;
+        }
+        const char *path = row + 53;
+        long path_n = n - 53;
+        pos += n + 1;
+        if (kernel_asm && !kernel_leaf(path, path_n)) continue;
+        int link = tx_same(row, 12, "120000 blob ", 12);
+        if ((!link && !tx_same(row, 12, "100644 blob ", 12)) || !is_lower_hex(row + 12, 40)) {
+            rc = refuse("invalid-mirror-mode", pkg, mirror_dir, "declared-blob-mode", "malformed-ls-tree");
+            break;
+        }
+        int i = 0;
+        if (path_n > root_n && path[root_n] == '/' && tx_prefix(path, path_n, mirror_dir, root_n)) {
+            const char *leaf = path + root_n + 1;
+            long leaf_n = path_n - root_n - 1;
+            if (retained_leaf(pin, leaf, leaf_n)) {
+                if (link) { rc = refuse("invalid-mirror-mode", pkg, path, "100644", "120000"); break; }
+                *retained_in_rev = 1;
+                continue;
+            }
+            const char *alias = sysx_alias_target(pin, leaf, leaf_n);
+            if (alias) {
+                rc = link ? verify_committed_alias(repo, rev, pin, path, alias) :
+                            refuse("invalid-mirror-mode", pkg, path, "120000", "100644");
+                if (rc) break;
+                continue;
+            }
+            for (; i < nfiles; i++)
+                if (tx_same(leaf, leaf_n, listed[i].name, strlen(listed[i].name))) break;
+        } else i = nfiles;
+        if (i == nfiles || found[i]) {
+            rc = refuse("unexpected-mirror-file", pkg, mirror_dir, "listed-once", "extra-in-rev");
+            break;
+        }
+        if (link != listed[i].link) {
+            rc = refuse("invalid-mirror-mode", pkg, listed[i].name,
+                        listed[i].link ? "120000" : "100644", link ? "120000" : "100644");
+            break;
+        }
+        found[i] = 1;
+    }
+    np_free(&result);
+    if (rc) return rc;
+    for (int i = 0; i < nfiles; i++) {
+        if (!found[i]) {
+            char miss[512];
+            (void)cx_fmt(miss, sizeof miss, "%s/%s", mirror_dir, listed[i].name);
+            return refuse("mirror-file-missing", pkg, miss, "committed-blob", "missing-in-rev");
+        }
+    }
+    return 0;
+}
+
+static int verify_link(const char *repo, const char *rev, const char *root, const char *pkg,
+                       const char *rel, const char *full, const char *wanted, const PinLink *rule) {
+    char target[32], blob[32], sha[65], tree[128];
+    long target_n = strlen(rule->target);
+    sy_stat_t st;
+    int rc = sy_lstat(full, &st);
+    if (rc == -ENOENT) return refuse("mirror-file-missing", pkg, rel, "symlink", "missing");
+    if (rc) return refuse("mirror-unreadable", pkg, rel, "symlink", "lstat-error");
+    if (st.kind != 'l') return refuse("invalid-mirror-mode", pkg, rel, "120000", "not-symlink");
+    long n = sy_readlink(full, target, sizeof target);
+    if (n < 0) return refuse("mirror-unreadable", pkg, rel, "readlink", "readlink-error");
+    if (!tx_same(target, n, rule->target, target_n))
+        return refuse("invalid-link-target", pkg, rel, rule->target, "snapshot-target");
+    if (cx_fmt(tree, sizeof tree, "%s:%s", rev, rule->directory)) return 2;
+    if (check_dir_hops(root, rule->directory, 1) || !git_type(repo, tree, "tree\n"))
+        return refuse("invalid-link-target-root", pkg, rel, rule->directory, "missing-or-not-directory");
+    int64_t size = -1;
+    if (git_blob_size(repo, rev, rel, &size))
+        return refuse("git-object-missing", pkg, rel, rev, "cat-file-failed");
+    if (size != target_n)
+        return refuse("invalid-link-target", pkg, rel, rule->target, "committed-size");
+    if (git_show_file(repo, rev, rel, blob, sizeof blob))
+        return refuse("git-object-missing", pkg, rel, rev, "git-show-failed");
+    if (!tx_same(blob, size, target, n))
+        return refuse("invalid-link-target", pkg, rel, rule->target, "committed-target");
+    if (sy_sha256_hex((const unsigned char *)target, n, sha)) return 2;
+    if (!tx_eqz(wanted, sha)) return refuse("mirror-digest-mismatch", pkg, rel, wanted, sha);
+    return 0;
+}
+
+static int verify_manifest(const char *repo, const char *rev, const char *root, const Pin *pin) {
+    const char *pkg = pin->pkg, *mirror_dir = pin->mirror, *want_mf_sha = pin->manifest;
+    int kernel_asm = tx_eqz(pin->scope, "kernel") && tx_eqz(pkg, "kernel-asm");
     char mf_rel[256], mf_path[4400], got_mf_sha[65], rev_mf_sha[65];
     unsigned char *mb = 0;
     int64_t mn = 0;
     char *git_mf = 0;
     long pos = 0;
-    int line_no = 0, nfiles = 0, hrc, rrc;
-    char listed[64][260];
+    int line_no = 0, nfiles = 0, hrc, rrc, saw_alias = 0;
+    MirrorLeaf listed[64];
     char prev_rel[260];
     prev_rel[0] = 0;
     got_mf_sha[0] = 0;
@@ -348,14 +468,16 @@ static int verify_manifest(const char *repo, const char *rev, const char *root,
 
     git_mf = (char *)mm_alloc(131072);
     if (!git_mf) { mm_free(mb); return 2; }
-    if (git_show_file(repo, rev, mf_rel, git_mf, 131072) != 0) {
+    int64_t rev_mn = -1;
+    if (git_blob_size(repo, rev, mf_rel, &rev_mn) || git_show_file(repo, rev, mf_rel, git_mf, 131072)) {
         mm_free(git_mf); mm_free(mb);
         return refuse("git-object-missing", pkg, mf_rel, rev, "git-show-failed");
     }
-    if (sy_sha256_hex((const unsigned char *)git_mf, (int64_t)tx_len(git_mf, 131072), rev_mf_sha) != 0 ||
+    if (rev_mn != mn || tx_len(git_mf, 131072) != mn ||
+        sy_sha256_hex((const unsigned char *)git_mf, mn, rev_mf_sha) != 0 ||
         !tx_eqz(rev_mf_sha, got_mf_sha)) {
         mm_free(git_mf); mm_free(mb);
-        return refuse("manifest-digest-mismatch", pkg, mf_rel, rev_mf_sha, got_mf_sha);
+        return refuse("manifest-digest-mismatch", pkg, mf_rel, rev_mf_sha[0] ? rev_mf_sha : "committed-bytes", got_mf_sha);
     }
     mm_free(git_mf);
 
@@ -395,9 +517,23 @@ static int verify_manifest(const char *repo, const char *rev, const char *root,
                 for (long j = 0; j < cl[1]; j++) mrel[j] = l[cs[1] + j]; mrel[cl[1]] = 0;
                 for (long j = 0; j < 6; j++) mode[j] = l[cs[2] + j]; mode[6] = 0;
                 for (long j = 0; j < 64; j++) want_sha[j] = l[cs[3] + j]; want_sha[64] = 0;
-                if (!tx_eqz(mode, "100644")) {
+                if (sysx_alias_target(pin, mrel, cl[1])) {
                     mm_free(mb);
-                    return refuse("invalid-mirror-mode", pkg, mrel, "100644", mode);
+                    return refuse("local-alias-in-manifest", pkg, mrel, "unlisted", mode);
+                }
+                if (retained_leaf(pin, mrel, cl[1])) {
+                    mm_free(mb);
+                    return refuse("core-retained-in-manifest", pkg, mrel, "unlisted", mode);
+                }
+                int link = tx_eqz(mode, "120000");
+                int alias_leaf = pin->link && tx_eqz(mrel, pin->link->leaf);
+                if (link && (!alias_leaf || !tx_same(l + cs[0], cl[0], pin->link->leaf, strlen(pin->link->leaf)))) {
+                    mm_free(mb);
+                    return refuse("unauthorized-mirror-link", pkg, mrel, "approved-link", mode);
+                }
+                if (!link && (alias_leaf || !tx_eqz(mode, "100644"))) {
+                    mm_free(mb);
+                    return refuse("invalid-mirror-mode", pkg, mrel, alias_leaf ? "120000" : "100644", mode);
                 }
                 if (prev_rel[0] && strcmp(prev_rel, mrel) >= 0) {
                     mm_free(mb);
@@ -405,7 +541,8 @@ static int verify_manifest(const char *repo, const char *rev, const char *root,
                 }
                 (void)cx_fmt(prev_rel, sizeof prev_rel, "%s", mrel);
                 if (nfiles >= 64) { mm_free(mb); return 2; }
-                (void)cx_fmt(listed[nfiles], sizeof listed[nfiles], "%s", mrel);
+                (void)cx_fmt(listed[nfiles].name, sizeof listed[nfiles].name, "%s", mrel);
+                listed[nfiles].link = link;
                 nfiles++;
 
                 if (cx_fmt(rel_disp, sizeof rel_disp, "%s/%s", mirror_dir, mrel) ||
@@ -416,6 +553,18 @@ static int verify_manifest(const char *repo, const char *rev, const char *root,
                 if (g_inject_eacces && tx_eqz(g_inject_eacces, rel_disp)) {
                     mm_free(mb);
                     return refuse("mirror-unreadable", pkg, rel_disp, want_sha, "injected-eacces");
+                }
+                if (kernel_asm && !kernel_leaf(rel_disp, strlen(rel_disp))) {
+                    mm_free(mb);
+                    return refuse("unauthorized-kernel-input", pkg, rel_disp, "kernelinputs-source", "unlisted");
+                }
+                if (link) {
+                    int lrc = verify_link(repo, rev, root, pkg, rel_disp, full, want_sha, pin->link);
+                    if (lrc) { mm_free(mb); return lrc; }
+                    saw_alias = 1;
+                    line_no++;
+                    pos = end + 1;
+                    continue;
                 }
                 rrc = read_regular_file_once(full, &fb, &fn, 4194304);
                 if (rrc == -2) { mm_free(mb); return refuse("mirror-file-missing", pkg, rel_disp, want_sha, "missing"); }
@@ -476,10 +625,13 @@ static int verify_manifest(const char *repo, const char *rev, const char *root,
     }
     mm_free(mb);
     if (nfiles == 0) return refuse("invalid-pin-row", pkg, mf_rel, "non-empty", "0-files");
+    if (pin->link && !saw_alias)
+        return refuse("unauthorized-mirror-link", pkg, mirror_dir, pin->link->leaf, "missing");
 
-    /* Verify committed mirror tree in REV (mode 100644 + exact path set) */
+    /* Verify the declared mode and exact path set in REV. */
+    int retained_in_rev = 0, retained_in_snapshot = 0;
     {
-        int trc = verify_committed_mirror_tree(repo, rev, pkg, mirror_dir, listed, nfiles);
+        int trc = verify_committed_mirror_tree(repo, rev, pin, listed, nfiles, &retained_in_rev);
         if (trc != 0) return trc;
     }
 
@@ -493,10 +645,49 @@ static int verify_manifest(const char *repo, const char *rev, const char *root,
         while ((drc = sy_dir_next(&d)) == 1) {
             if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
             int found = 0;
-            for (int k = 0; k < nfiles; k++) if (tx_eqz(listed[k], d.name)) { found = 1; break; }
+            for (int k = 0; k < nfiles; k++) if (tx_eqz(listed[k].name, d.name)) { found = 1; break; }
             if (!found) {
                 char extra[512];
-                (void)cx_fmt(extra, sizeof extra, "%s/%s", mirror_dir, d.name);
+                if (cx_fmt(extra, sizeof extra, "%s/%s", mirror_dir, d.name)) {
+                    sy_dir_close(&d);
+                    return 2;
+                }
+                if (kernel_asm && !kernel_leaf(extra, strlen(extra))) continue;
+                if (retained_in_rev && retained_leaf(pin, d.name, strlen(d.name))) {
+                    char full[4400];
+                    sy_stat_t st;
+                    if (cx_fmt(full, sizeof full, "%s/%s", root, extra)) { sy_dir_close(&d); return 2; }
+                    int rc = sy_lstat(full, &st);
+                    if (rc || st.kind != 'f' || (st.mode & 0111)) {
+                        sy_dir_close(&d);
+                        return refuse(rc ? "mirror-unreadable" : "invalid-mirror-mode", pkg, extra,
+                                      "regular-non-exec", rc ? "lstat-error" : "bad-mode-or-symlink");
+                    }
+                    retained_in_snapshot = 1;
+                    continue;
+                }
+                const char *alias = sysx_alias_target(pin, d.name, strlen(d.name));
+                if (alias) {
+                    char full[4400], target[32];
+                    sy_stat_t st;
+                    if (cx_fmt(full, sizeof full, "%s/%s", root, extra)) {
+                        sy_dir_close(&d);
+                        return 2;
+                    }
+                    int rc = sy_lstat(full, &st);
+                    if (rc || st.kind != 'l') {
+                        sy_dir_close(&d);
+                        return refuse(rc ? "mirror-unreadable" : "invalid-mirror-mode",
+                                      pkg, extra, "120000", rc ? "lstat-error" : "not-symlink");
+                    }
+                    long n = sy_readlink(full, target, sizeof target);
+                    if (!tx_same(target, n, alias, strlen(alias))) {
+                        sy_dir_close(&d);
+                        return refuse(n < 0 ? "mirror-unreadable" : "invalid-link-target",
+                                      pkg, extra, alias, n < 0 ? "readlink-error" : "snapshot-target");
+                    }
+                    continue;
+                }
                 sy_dir_close(&d);
                 return refuse("unexpected-mirror-file", pkg, extra, "listed-in-manifest", "unlisted");
             }
@@ -504,27 +695,120 @@ static int verify_manifest(const char *repo, const char *rev, const char *root,
         sy_dir_close(&d);
         if (drc < 0) return refuse("mirror-unreadable", pkg, mirror_dir, "clean-eof", "readdir-error");
     }
+    if (retained_in_rev && !retained_in_snapshot)
+        return refuse("mirror-file-missing", pkg, pin->retained, "core-retained", "missing-in-snapshot");
+    return 0;
+}
+
+static int parse_pins(const char *bytes, long size, Pin pins[64], int *count) {
+    const char *table = "build/ext-package-pins.tsv";
+    const char header[] = "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope";
+    long pos = tx_chr(bytes, size, '\n');
+    if (!tx_same(bytes, pos, header, sizeof header - 1))
+        return refuse("invalid-pin-row", "-", table, "pin-header", "bad-header");
+    int need_mem = 0, have_mem = 0;
+    for (pos++; pos < size;) {
+        const char *row = bytes + pos;
+        long n = tx_chr(row, size - pos, '\n'), cs[7], cl[7];
+        if (n < 0) return refuse("invalid-pin-row", "-", table, "trailing-lf", "missing-lf");
+        pos += n + 1;
+        if (!n) continue;
+        if (split_exact_tabs(row, n, cs, cl, 7) ||
+            !valid_pkg_name(row + cs[0], cl[0]) || !valid_repo_name(row + cs[1], cl[1]) ||
+            cl[2] != 40 || !is_lower_hex(row + cs[2], 40) || is_all_zero_hex(row + cs[2], 40) ||
+            !valid_rel_path(row + cs[3], cl[3]) || !valid_rel_path(row + cs[4], cl[4]) ||
+            cl[5] != 64 || !is_lower_hex(row + cs[5], 64) || cl[6] <= 0 || cl[6] >= 32)
+            return refuse("invalid-pin-row", "-", table, "valid-7-cols", "bad-row");
+        char pkg[64], scope[32];
+        if (tx_copy(pkg, sizeof pkg, row + cs[0], cl[0]) ||
+            tx_copy(scope, sizeof scope, row + cs[6], cl[6])) return 2;
+        if (!valid_scope(scope)) return refuse("invalid-pin-row", pkg, table, "chain|product|kernel", scope);
+        if (*count && strcmp(pins[*count - 1].pkg, pkg) >= 0)
+            return refuse("invalid-pin-row", pkg, table, "sorted-unique", "unsorted-or-dup");
+        const PinPolicy *rule = 0;
+        for (int i = 0; i < (int)(sizeof policy / sizeof policy[0]); i++) {
+            if (tx_eqz(pkg, policy[i].pkg)) { rule = &policy[i]; break; }
+        }
+        if (rule || !tx_eqz(scope, "chain")) {
+            if (!rule || !tx_eqz(scope, rule->scope) || !tx_same(row + cs[1], cl[1], "cx-pkgs", 7) ||
+                !tx_same(row + cs[3], cl[3], rule->upstream, strlen(rule->upstream)) ||
+                !tx_same(row + cs[4], cl[4], rule->mirror, strlen(rule->mirror)))
+                return refuse("unauthorized-package-root", pkg, table, "approved-repo-root-and-scope", scope);
+        }
+        if (*count >= 64) return 2;
+        Pin *pin = &pins[(*count)++];
+        pin->link = rule ? rule->link : 0;
+        pin->retained = rule ? rule->retained : 0;
+        pin->row = row;
+        pin->length = n + 1;
+        if (tx_copy(pin->pkg, sizeof pin->pkg, pkg, cl[0]) ||
+            tx_copy(pin->mirror, sizeof pin->mirror, row + cs[4], cl[4]) ||
+            tx_copy(pin->scope, sizeof pin->scope, scope, cl[6]) ||
+            tx_copy(pin->oid, sizeof pin->oid, row + cs[2], 40) ||
+            tx_copy(pin->manifest, sizeof pin->manifest, row + cs[5], 64)) return 2;
+        need_mem |= pin->link == &std_mem_link;
+        have_mem |= rule && tx_eqz(pkg, "mem");
+    }
+    if (!*count) return refuse("invalid-pin-row", "-", table, "non-empty", "0-rows");
+    if (need_mem && !have_mem)
+        return refuse("missing-mem-pin", "mem", table, "product-pin", "missing");
+    return 0;
+}
+
+static int verify_pins(const char *repo, const char *rev, const char *root,
+                       const Pin pins[64], int count, const char *scope, const char *only_pkg) {
+    static char canon[65536];
+    char set_sha[65];
+    int selected = 0, matched = 0, outside_scope = 0;
+    for (int i = 0; i < count; i++) {
+        int in_scope = !scope || tx_eqz(scope, pins[i].scope);
+        selected += in_scope;
+        if (only_pkg && tx_eqz(only_pkg, pins[i].pkg)) {
+            matched = 1;
+            outside_scope = !in_scope;
+        }
+    }
+    if (outside_scope) return refuse("package-outside-scope", only_pkg, "-", scope, "different-scope");
+    if (scope && only_pkg && !matched) return refuse("unknown-package", only_pkg, "-", "registered", "missing");
+    if (!selected) return refuse("empty-scope", "-", "-", scope, "0-pins");
+    if (scope ? cx_fmt(canon, sizeof canon, "unisacc-ext-pins-scope-v1\t%s\n", scope) :
+                cx_fmt(canon, sizeof canon, "unisacc-ext-pins-v1\n")) return 2;
+    long used = strlen(canon);
+    for (int i = 0; i < count; i++) {
+        const Pin *pin = &pins[i];
+        if (scope && !tx_eqz(scope, pin->scope)) continue;
+        int rc = verify_manifest(repo, rev, root, pin);
+        if (rc) return rc;
+        if (pin->length > (long)sizeof canon - used) return 2;
+        for (long j = 0; j < pin->length; j++) canon[used++] = pin->row[j];
+    }
+    if (sy_sha256_hex((const unsigned char *)canon, used, set_sha)) return 2;
+    for (int i = 0; i < count; i++) {
+        const Pin *pin = &pins[i];
+        if (scope && !tx_eqz(scope, pin->scope)) continue;
+        if (only_pkg && !tx_eqz(only_pkg, pin->pkg)) continue;
+        printf("EXT_PIN\tOK\tpackage=%s\tcommit=%s\tmanifest=%s\tscope=%s\n",
+               pin->pkg, pin->oid, pin->manifest, pin->scope);
+    }
+    if (scope) printf("EXT_PIN_SCOPE_SET\tscope=%s\tsha256=%s\n", scope, set_sha);
+    else printf("EXT_PIN_SET\tsha256=%s\n", set_sha);
     return 0;
 }
 
 int main(int argc, char **argv) {
-    const char *repo = 0, *rev = 0, *root = 0, *only_pkg = 0;
+    const char *repo = 0, *rev = 0, *root = 0, *only_pkg = 0, *scope = 0;
     int i, hrc, rrc;
-    char pin_path[4400], snap_pin_sha[65], rev_pin_sha[65], set_sha[65];
+    char pin_path[4400], snap_pin_sha[65], rev_pin_sha[65];
     unsigned char *pb = 0;
     int64_t pn = 0;
     char *git_pin = 0;
-    long pos = 0;
-    int line_no = 0, rows = 0;
-    char *canon = 0;
-    long cpos = 0, ccap = 65536;
-    char prev_pkg[64];
-    prev_pkg[0] = 0;
+    static Pin pins[64];
+    int rows = 0;
     snap_pin_sha[0] = 0;
     rev_pin_sha[0] = 0;
 
     if (argc < 2 || !tx_eqz(argv[1], "verify")) {
-        fprintf(stderr, "usage: ext-package-pin.cx -- verify --repo R --rev OID --root SNAP [--package P]\n");
+        fprintf(stderr, "usage: ext-package-pin.cx -- verify --repo R --rev OID --root SNAP [--package P] [--scope S]\n");
         return 2;
     }
     for (i = 2; i < argc; i++) {
@@ -532,10 +816,14 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[i], "--rev") && i + 1 < argc) rev = argv[++i];
         else if (tx_eqz(argv[i], "--root") && i + 1 < argc) root = argv[++i];
         else if (tx_eqz(argv[i], "--package") && i + 1 < argc) only_pkg = argv[++i];
+        else if (tx_eqz(argv[i], "--scope") && i + 1 < argc) scope = argv[++i];
         else if (tx_eqz(argv[i], "--inject-eacces") && i + 1 < argc) g_inject_eacces = argv[++i];
         else return 2;
     }
-    if (!repo || !repo[0] || !rev || tx_len(rev, 64) != 40 || !is_lower_hex(rev, 40) || !root || !root[0]) return 2;
+    if (!repo || !repo[0] || !rev || tx_len(rev, 64) != 40 || !is_lower_hex(rev, 40) ||
+        is_all_zero_hex(rev, 40) || !root || !root[0] || (scope && !valid_scope(scope))) return 2;
+    if (!git_type(repo, rev, "commit\n"))
+        return refuse("git-object-missing", "-", "-", rev, "not-a-commit");
     if (cx_fmt(pin_path, sizeof pin_path, "%s/build/ext-package-pins.tsv", root)) return 2;
 
     hrc = check_dir_hops(root, "build/ext-package-pins.tsv", 0);
@@ -556,83 +844,23 @@ int main(int argc, char **argv) {
 
     git_pin = (char *)mm_alloc(131072);
     if (!git_pin) { mm_free(pb); return 2; }
-    if (git_show_file(repo, rev, "build/ext-package-pins.tsv", git_pin, 131072) != 0) {
+    int64_t rev_pn = -1;
+    if (git_blob_size(repo, rev, "build/ext-package-pins.tsv", &rev_pn) ||
+        git_show_file(repo, rev, "build/ext-package-pins.tsv", git_pin, 131072)) {
         mm_free(git_pin); mm_free(pb);
         return refuse("git-object-missing", "-", "build/ext-package-pins.tsv", rev, "git-show-failed");
     }
-    if (sy_sha256_hex((const unsigned char *)git_pin, (int64_t)tx_len(git_pin, 131072), rev_pin_sha) != 0 ||
+    if (rev_pn != pn || tx_len(git_pin, 131072) != pn ||
+        sy_sha256_hex((const unsigned char *)git_pin, pn, rev_pin_sha) != 0 ||
         !tx_eqz(rev_pin_sha, snap_pin_sha)) {
         mm_free(git_pin); mm_free(pb);
-        return refuse("manifest-digest-mismatch", "-", "build/ext-package-pins.tsv", rev_pin_sha, snap_pin_sha);
+        return refuse("manifest-digest-mismatch", "-", "build/ext-package-pins.tsv",
+                      rev_pin_sha[0] ? rev_pin_sha : "committed-bytes", snap_pin_sha);
     }
     mm_free(git_pin);
 
-    canon = (char *)mm_alloc(ccap);
-    if (!canon) { mm_free(pb); return 2; }
-    {
-        const char *hdr = "unisacc-ext-pins-v1\n";
-        long hl = tx_len(hdr, 64);
-        for (long j = 0; j < hl; j++) canon[cpos++] = hdr[j];
-    }
-
-    while (pos < (long)pn) {
-        long end = pos;
-        while (end < (long)pn && pb[end] != '\n') end++;
-        if (line_no == 0) {
-            if (!tx_same((const char *)pb + pos, end - pos, "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope", 67)) {
-                mm_free(canon); mm_free(pb);
-                return refuse("invalid-pin-row", "-", "build/ext-package-pins.tsv", "pin-header", "bad-header");
-            }
-            line_no++; pos = end + 1; continue;
-        }
-        if (end > pos) {
-            long cs[7], cl[7];
-            const char *l = (const char *)pb + pos;
-            if (split_exact_tabs(l, end - pos, cs, cl, 7) != 0 ||
-                !valid_pkg_name(l + cs[0], cl[0]) || !valid_repo_name(l + cs[1], cl[1]) ||
-                cl[2] != 40 || !is_lower_hex(l + cs[2], 40) || is_all_zero_hex(l + cs[2], 40) ||
-                !valid_rel_path(l + cs[3], cl[3]) || !valid_rel_path(l + cs[4], cl[4]) ||
-                cl[5] != 64 || !is_lower_hex(l + cs[5], 64) ||
-                cl[6] <= 0 || cl[6] >= 32) {
-                mm_free(canon); mm_free(pb);
-                return refuse("invalid-pin-row", "-", "build/ext-package-pins.tsv", "valid-7-cols", "bad-row");
-            }
-            {
-                char pkg[64], oid[41], mdir[260], mf_sha[65], scope[32];
-                for (long j = 0; j < cl[0]; j++) pkg[j] = l[cs[0] + j]; pkg[cl[0]] = 0;
-                for (long j = 0; j < 40; j++) oid[j] = l[cs[2] + j]; oid[40] = 0;
-                for (long j = 0; j < cl[4]; j++) mdir[j] = l[cs[4] + j]; mdir[cl[4]] = 0;
-                for (long j = 0; j < 64; j++) mf_sha[j] = l[cs[5] + j]; mf_sha[64] = 0;
-                for (long j = 0; j < cl[6]; j++) scope[j] = l[cs[6] + j]; scope[cl[6]] = 0;
-                if (!tx_eqz(scope, "chain") && !tx_eqz(scope, "product") && !tx_eqz(scope, "kernel")) {
-                    mm_free(canon); mm_free(pb);
-                    return refuse("invalid-pin-row", pkg, "build/ext-package-pins.tsv", "chain|product|kernel", scope);
-                }
-                if (prev_pkg[0] && strcmp(prev_pkg, pkg) >= 0) {
-                    mm_free(canon); mm_free(pb);
-                    return refuse("invalid-pin-row", pkg, "build/ext-package-pins.tsv", "sorted-unique", "unsorted-or-dup");
-                }
-                (void)cx_fmt(prev_pkg, sizeof prev_pkg, "%s", pkg);
-
-                if (cpos + (end - pos) + 2 >= ccap) { mm_free(canon); mm_free(pb); return 2; }
-                for (long j = 0; j < end - pos; j++) canon[cpos++] = l[j];
-                canon[cpos++] = '\n';
-
-                int rc = verify_manifest(repo, rev, root, pkg, mdir, mf_sha);
-                if (rc != 0) { mm_free(canon); mm_free(pb); return rc; }
-                if (!only_pkg || tx_eqz(only_pkg, pkg)) {
-                    printf("EXT_PIN\tOK\tpackage=%s\tcommit=%s\tmanifest=%s\tscope=%s\n", pkg, oid, mf_sha, scope);
-                }
-                rows++;
-            }
-        }
-        line_no++;
-        pos = end + 1;
-    }
+    int rc = parse_pins((const char *)pb, (long)pn, pins, &rows);
+    if (!rc) rc = verify_pins(repo, rev, root, pins, rows, scope, only_pkg);
     mm_free(pb);
-    if (rows == 0) { mm_free(canon); return refuse("invalid-pin-row", "-", "build/ext-package-pins.tsv", "non-empty", "0-rows"); }
-    if (sy_sha256_hex((const unsigned char *)canon, (int64_t)cpos, set_sha) != 0) { mm_free(canon); return 2; }
-    mm_free(canon);
-    printf("EXT_PIN_SET\tsha256=%s\n", set_sha);
-    return 0;
+    return rc;
 }

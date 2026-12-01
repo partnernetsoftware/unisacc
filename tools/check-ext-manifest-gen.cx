@@ -1,0 +1,248 @@
+/* Run from the unisacc source root:
+ *   sh ./unisacc.com tools/check-ext-manifest-gen.cx -- [CX_PKGS UNISACC_REPO UNISACC_REV]
+ * The optional repositories add comparisons against the published chain pins.
+ */
+#pragma cx use cxlib.faultinj
+#pragma cx use mem.bytes
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sysx.process
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static long deadline;
+static int passed, failed;
+
+static void record(int ok, const char *test, const np_result *result) {
+    if (ok) {
+        passed++;
+        printf("PASS\t%s\n", test);
+    } else {
+        failed++;
+        printf("FAIL\t%s\trc=%d\t%.*s\n", test, result ? result->rc : -1,
+               result && result->errn ? (int)(result->errn < 450 ? result->errn : 450) : 0,
+               result && result->err ? result->err : "");
+    }
+}
+
+static int run(char *const args[], np_result *result) {
+    char why[160];
+    long remaining = (deadline - sy_now_ms()) / 1000;
+    if (remaining <= 0) return 1;
+    return np_run(args, 0, 0, remaining < 12 ? (int)remaining : 12, result, why, sizeof why) ||
+           result->residue;
+}
+
+static int git(const char *repo, const char *const args[], np_result *result) {
+    char *argv[20] = {"git", "--no-replace-objects", "-C", (char *)repo,
+                      "-c", "core.hooksPath=/dev/null", "-c", "user.name=manifest-check",
+                      "-c", "user.email=manifest-check@example.invalid", "-c", "commit.gpgSign=false"};
+    int n = 12;
+    for (int i = 0; args[i]; i++) argv[n++] = (char *)args[i];
+    argv[n] = 0;
+    return run(argv, result) || result->rc;
+}
+
+static int git_file(const char *repo, const char *rev, const char *path, np_result *result) {
+    char object[512];
+    if (cx_fmt(object, sizeof object, "%s:%s", rev, path)) return 1;
+    const char *args[] = {"cat-file", "blob", object, 0};
+    return git(repo, args, result);
+}
+
+static int upstream_pin(const np_result *pins, const char *name, char rev[41]) {
+    for (long at = 0; at < (long)pins->outn;) {
+        const char *row = pins->out + at;
+        long n = tx_chr(row, (long)pins->outn - at, '\n'), col, len;
+        if (n < 0) return 1;
+        if (tx_field(row, n, '\t', 0, &col, &len) == 0 && tx_same(row + col, len, name, strlen(name))) {
+            return tx_field(row, n, '\t', 2, &col, &len) || len != 40 ||
+                   tx_copy(rev, 41, row + col, len);
+        }
+        at += n + 1;
+    }
+    return 1;
+}
+
+static void expect(const char *test, const char *upstream, const char *u_rev, const char *root,
+                   const char *mirror, const char *m_rev, const char *check,
+                   const char *bytes, long length, const char *refusal) {
+    const char *launcher = sy_env_or("UNISACC", "./unisacc.com"); /* lint:allow R1-product uses the caller's launcher override */
+    char *argv[] = {"sh", (char *)launcher, "tools/ext-manifest-gen.cx", "--",
+                    "--upstream-repo", (char *)upstream, "--upstream-rev", (char *)u_rev,
+                    "--upstream-path", (char *)root, "--repo", (char *)mirror, "--rev", (char *)m_rev,
+                    check ? "--check" : 0, (char *)check, 0};
+    np_result result = {0};
+    int ok = !run(argv, &result);
+    if (ok && refusal)
+        ok = result.rc == 1 && result.outn == 0 && result.err &&
+             tx_contains(result.err, (long)result.errn, refusal, strlen(refusal));
+    else if (ok)
+        ok = result.rc == 0 && tx_same(result.out, (long)result.outn, bytes, length);
+    record(ok, test, &result);
+    np_free(&result);
+}
+
+static int changed_manifest(const char *temp, const char *upstream, const char *u_rev,
+                            const char *mirror, const char *rev, const np_result *known) {
+    char path[4400], changed[2048], reordered[2048];
+    long n = (long)known->outn;
+    if (n <= 0 || n >= sizeof changed || cx_fmt(path, sizeof path, "%s/manifest.tsv", temp)) return 1;
+    long header = tx_chr(known->out, n, '\n') + 1;
+    long first = tx_chr(known->out + header, n - header, '\n') + 1;
+    long second = tx_chr(known->out + header + first, n - header - first, '\n') + 1;
+    if (!header || !first || !second || header + first + second >= n) return 1;
+    if (mm_copy(changed, sizeof changed, known->out, n) != 0) return 1;
+    changed[n - 2] = changed[n - 2] == '0' ? '1' : '0';
+    if (sy_write_file(path, known->out, n, 0600)) return 1;
+    expect("check-exact", upstream, u_rev, "pkgs/tsvx", mirror, rev, path, known->out, n, 0);
+    if (sy_write_file(path, changed, n, 0600)) return 1;
+    expect("check-changed-byte", upstream, u_rev, "pkgs/tsvx", mirror, rev, path,
+           0, 0, "reason=manifest-mismatch");
+    if (cx_fmt(reordered, sizeof reordered, "%.*s%.*s%.*s%.*s",
+               (int)header, known->out, (int)second, known->out + header + first,
+               (int)first, known->out + header, (int)(n - header - first - second),
+               known->out + header + first + second) || sy_write_file(path, reordered, n, 0600))
+        return 1;
+    expect("check-reordered", upstream, u_rev, "pkgs/tsvx", mirror, rev, path,
+           0, 0, "reason=manifest-mismatch");
+    if (sy_write_file(path, known->out, header + first + second, 0600)) return 1;
+    expect("check-missing-row", upstream, u_rev, "pkgs/tsvx", mirror, rev, path,
+           0, 0, "reason=manifest-mismatch");
+    return 0;
+}
+
+static int git_quiet(const char *repo, const char *const args[]) {
+    np_result result = {0};
+    int bad = git(repo, args, &result);
+    np_free(&result);
+    return bad;
+}
+
+static int commit_fixture(const char *repo, char rev[41]) {
+    const char *add[] = {"add", "-A", 0};
+    const char *commit[] = {"commit", "-qm", "fixture", 0};
+    const char *head[] = {"rev-parse", "HEAD", 0};
+    np_result result = {0};
+    int bad = git_quiet(repo, add) || git_quiet(repo, commit) || git(repo, head, &result) ||
+              result.outn != 41 || result.out[40] != '\n' || tx_copy(rev, 41, result.out, 40);
+    np_free(&result);
+    return bad;
+}
+
+static int write_fixture(const char *repo, const char *root, const char *name, int link) {
+    char dir[4400], path[4400];
+    if (cx_fmt(dir, sizeof dir, "%s/%s", repo, root) || sy_mkdir_all(dir, 0700) ||
+        cx_fmt(path, sizeof path, "%s/%s", dir, name)) return 1;
+    if (link) return sy_symlink("../mem", path);
+    return sy_write_file(path, "a", 1, 0600);
+}
+
+static int link_fixture(const char *temp) {
+    const char expected[] = "upstream_relative\tmirror_relative\tmode\tsha256\n"
+        "a.cx\ta.cx\t100644\tca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\n"
+        "mem\tmem\t120000\t1de22ff200c6619bb8cdfe5c6f9c6472e6549a3a5b69e99e961c1506df16a5d0\n";
+    char repo[4400], path[4400], clean[41], changed[41], missing[41];
+    const char *init[] = {"init", "-q", "--template=", 0};
+    if (cx_fmt(repo, sizeof repo, "%s/repo", temp) || sy_mkdir(repo, 0700) || git_quiet(repo, init) ||
+        write_fixture(repo, "std/mem", "a.cx", 0) || write_fixture(repo, "cx/mem", "a.cx", 0) ||
+        write_fixture(repo, "std/text", "a.cx", 0) || write_fixture(repo, "cx/text", "a.cx", 0) ||
+        write_fixture(repo, "std/text", "mem", 1) || write_fixture(repo, "cx/text", "mem", 1) ||
+        commit_fixture(repo, clean)) return 1;
+    expect("link-target-bytes", repo, clean, "std/text", repo, clean, 0,
+           expected, sizeof expected - 1, 0);
+    if (cx_fmt(path, sizeof path, "%s/cx/text/a.cx", repo) || sy_write_file(path, "b", 1, 0600) ||
+        commit_fixture(repo, changed)) return 1;
+    expect("mirror-changed-byte", repo, clean, "std/text", repo, changed, 0, 0, 0, "reason=mirror-bytes");
+    if (sy_unlink(path) || commit_fixture(repo, missing)) return 1;
+    expect("mirror-missing-file", repo, clean, "std/text", repo, missing, 0, 0, 0, "reason=mirror-path-set");
+
+    if (cx_fmt(path, sizeof path, "%s/expected.tsv", temp) ||
+        sy_write_file(path, expected, sizeof expected - 1, 0600)) return 1;
+    expect("check-product-exact", repo, clean, "std/text", repo, clean, path,
+           expected, sizeof expected - 1, 0);
+    if (sy_write_file(path, expected, sizeof expected - 2, 0600)) return 1;
+    expect("check-product-truncated", repo, clean, "std/text", repo, clean, path,
+           0, 0, "reason=manifest-mismatch");
+    return 0;
+}
+
+static int kernel_fixture(const char *temp) {
+    const char expected[] = "upstream_relative\tmirror_relative\tmode\tsha256\n"
+        "transition_x86_64.S\ttransition_x86_64.S\t100644\t"
+        "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\n";
+    const char *init[] = {"init", "-q", "--template=", 0};
+    char repo[4400], rev[41], changed[41];
+    if (cx_fmt(repo, sizeof repo, "%s/kernel", temp) || sy_mkdir(repo, 0700) || git_quiet(repo, init) ||
+        write_fixture(repo, "pkgs/kernel-asm", "transition_x86_64.S", 0) ||
+        write_fixture(repo, "exec/c/asm", "transition_x86_64.S", 0) ||
+        write_fixture(repo, "exec/c/asm", "README.md", 0) ||
+        commit_fixture(repo, rev)) return 1;
+    expect("kernel-canonical-manifest", repo, rev, "pkgs/kernel-asm", repo, rev, 0,
+           expected, sizeof expected - 1, 0);
+    if (write_fixture(repo, "pkgs/kernel-asm", "README.md", 0) || commit_fixture(repo, changed))
+        return 1;
+    expect("kernel-extra-upstream-leaf", repo, changed, "pkgs/kernel-asm", repo, rev, 0,
+           0, 0, "reason=mirror-path-set");
+    return 0;
+}
+
+static int sysx_fixture(const char *temp) {
+    const char expected[] = "upstream_relative\tmirror_relative\tmode\tsha256\n"
+        "reaper.cx\treaper.cx\t100644\t"
+        "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\n";
+    const char *init[] = {"init", "-q", "--template=", 0};
+    char repo[4400], alias[4400], rev[41], changed[41];
+    if (cx_fmt(repo, sizeof repo, "%s/sysx", temp) || sy_mkdir(repo, 0700) || git_quiet(repo, init) ||
+        write_fixture(repo, "pkgs/sysx", "reaper.cx", 0) || write_fixture(repo, "ext/sysx", "reaper.cx", 0) ||
+        cx_fmt(alias, sizeof alias, "%s/ext/sysx/sys", repo) || sy_symlink("../../cx/sys", alias) ||
+        commit_fixture(repo, rev)) return 1;
+    expect("sysx-manifest-omits-local-alias", repo, rev, "pkgs/sysx", repo, rev, 0,
+           expected, sizeof expected - 1, 0);
+    if (sy_unlink(alias) || sy_symlink("../../cx/text", alias) || commit_fixture(repo, changed)) return 1;
+    expect("sysx-manifest-rejects-retargeted-alias", repo, rev, "pkgs/sysx", repo, changed,
+           0, 0, 0, "reason=sysx-local-alias");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 1 && argc != 4) {
+        fprintf(stderr, "usage: check-ext-manifest-gen.cx -- [CX_PKGS UNISACC_REPO UNISACC_REV]\n");
+        return 2;
+    }
+    if (sy_env("GIT_DIR") || sy_env("GIT_COMMON_DIR") || sy_env("GIT_WORK_TREE") ||
+        sy_env("GIT_INDEX_FILE") || sy_env("GIT_OBJECT_DIRECTORY") || sy_env("GIT_NAMESPACE") ||
+        sy_env("GIT_ALTERNATE_OBJECT_DIRECTORIES")) {
+        fprintf(stderr, "check-ext-manifest-gen: unset Git repository overrides\n");
+        return 2;
+    }
+    deadline = sy_now_ms() + 50000;
+    char temp[4096];
+    if (fi_open(temp, sizeof temp)) return 2;
+    int setup = link_fixture(temp) || kernel_fixture(temp) || sysx_fixture(temp);
+    if (!setup && argc == 4) {
+        const char *upstream = argv[1], *mirror = argv[2], *rev = argv[3];
+        const char *packages[] = {"argx", "sqlite", "tsvx"};
+        np_result pins = {0};
+        setup = git_file(mirror, rev, "build/ext-package-pins.tsv", &pins);
+        for (int i = 0; !setup && i < 3; i++) {
+            const char *pkg = packages[i];
+            char u_rev[41], path[128], root[64];
+            np_result known = {0};
+            setup = upstream_pin(&pins, pkg, u_rev) ||
+                    cx_fmt(path, sizeof path, "build/ext-package-files/%s.tsv", pkg) ||
+                    cx_fmt(root, sizeof root, "pkgs/%s", pkg) || git_file(mirror, rev, path, &known);
+            if (!setup) {
+                expect(pkg, upstream, u_rev, root, mirror, rev, 0, known.out, (long)known.outn, 0);
+                if (tx_eqz(pkg, "tsvx")) setup = changed_manifest(temp, upstream, u_rev, mirror, rev, &known);
+            }
+            np_free(&known);
+        }
+        np_free(&pins);
+    }
+    if (setup) record(0, "fixture-setup", 0);
+    if (fi_close(temp)) record(0, "fixture-cleanup", 0);
+    printf("CHECK_EXT_MANIFEST_GEN\tpassed=%d\tfailed=%d\n", passed, failed);
+    return failed || passed != (argc == 4 ? 16 : 9) ? 1 : 0;
+}

@@ -55,6 +55,8 @@ static long slurp_bound_ms = 0;   /* >0: this one slurp uses a tighter bound (af
  * --from-run: read DIR/out/<id>.out and the node's rc from DIR/events.tsv instead of spawning; a node that
  * is missing, timed out or skipped counts as "did not run".  The judgement code stays only here. */
 static const char *cur_gate = 0, *plan_dir = 0, *from_run = 0;
+static int pc_preview_ledgers;
+static char pc_preview_dir[1024], pc_preview_top[1024];
 static char *gate_slurp(char **argv, long *n) {
     char p[1200], *ev, *b; size_t en = 0, bn = 0; long i = 0; int rc = -1, k, seen = 0; long il = tx_len(cur_gate, 64);
     *n = 0;
@@ -157,6 +159,113 @@ static char *slurp_run(char **argv, long *n) {
     }
     b[*n] = 0;
     return b;
+}
+
+/* Read fresh bytes from the staged index. Keep a bounded number of blob
+ * responses per process and let each caller judge every blob independently. */
+#define PC_BLOB_SHARD 16
+static char pc_blob_dir[1200];
+typedef int (*PcBlobSelect)(const char *, long);
+typedef int (*PcBlobVisit)(const char *, long, const char *, long, void *);
+
+static int pc_cx_blob(const char *path, long n) {
+    return n >= 3 && tx_same(path + n - 3, 3, ".cx", 3);
+}
+
+static int pc_blob_shard(const char *query, const char **paths, int count, PcBlobVisit visit, void *ctx) {
+    char *argv[] = {"sh", "-c", "exec git cat-file --batch --buffer < \"$1\"", "sh", (char *)query, 0};
+    long total = 0, at = 0;
+    char *bytes = slurp_run(argv, &total);
+    int blocked = 0;
+    for (int i = 0; bytes && i < count; i++) {
+        long end = tx_chr(bytes + at, total - at, '\n');
+        long space = end < 0 ? -1 : tx_chr(bytes + at, end, ' ');
+        if ((space != 40 && space != 64) || end <= space + 6 ||
+            !tx_same(bytes + at + space, 6, " blob ", 6)) goto malformed;
+        long size = 0;
+        for (long j = space + 6; j < end; j++) {
+            int d = bytes[at + j] - '0';
+            if (d < 0 || d > 9 || size > (total - d) / 10) goto malformed;
+            size = size * 10 + d;
+        }
+        at += end + 1;
+        if (size >= total - at || bytes[at + size] != '\n') goto malformed;
+        blocked += visit(paths[i], strlen(paths[i]), bytes + at, size, ctx);
+        at += size + 1;
+    }
+    if (!bytes || at != total) goto malformed;
+    mm_free(bytes);
+    return blocked;
+malformed:
+    sy_eprintf("precommit: BLOCKED staged-blob-shard: incomplete or malformed Git response (first path %s)\n", paths[0]);
+    mm_free(bytes);
+    return blocked + 1;
+}
+
+static int pc_visit_staged(const char *names, long n, PcBlobSelect select, PcBlobVisit visit, void *ctx) {
+    const char *paths[PC_BLOB_SHARD];
+    char query[1300];
+    int blocked = 0;
+    for (long at = 0; at < n;) {
+        int count = 0, fd = -1;
+        while (at < n && count < PC_BLOB_SHARD) {
+            const char *path = names + at;
+            long len = tx_len(path, n - at);
+            if (!len || len >= n - at) {
+                sy_eprintf("precommit: BLOCKED staged-blob-shard: malformed staged path list\n");
+                blocked++;
+                at = n;
+                break;
+            }
+            at += len + 1;
+            if (len >= 4398 || !select(path, len)) continue;
+            if (strchr(path, '\n') || strchr(path, '\r')) {
+                char spec[4410];
+                long size = 0;
+                if (cx_fmt(spec, sizeof spec, ":%s", path)) { blocked++; continue; }
+                char *one[] = {"git", "show", spec, 0};
+                char *blob = slurp_run(one, &size);
+                if (!blob) {
+                    sy_eprintf("precommit: BLOCKED staged-blob: cannot read staged path %s\n", path);
+                    blocked++;
+                } else blocked += visit(path, len, blob, size, ctx);
+                mm_free(blob);
+                continue;
+            }
+            if (fd < 0) {
+                if ((!pc_blob_dir[0] && sy_mkdtemp(sy_tmpdir(), "precommit-blobs-", pc_blob_dir, sizeof pc_blob_dir)) ||
+                    cx_fmt(query, sizeof query, "%s/requests", pc_blob_dir) ||
+                    (fd = sy_open(query, O_WRONLY | O_TRUNC | O_CREAT | O_NOFOLLOW, 0600)) < 0) {
+                    sy_eprintf("precommit: BLOCKED staged-blob-shard: cannot open request file\n");
+                    return blocked + 1;
+                }
+            }
+            if (sy_write_all(fd, ":", 1) || sy_write_all(fd, path, len) || sy_write_all(fd, "\n", 1)) {
+                sy_close(fd);
+                sy_eprintf("precommit: BLOCKED staged-blob-shard: cannot write request file\n");
+                return blocked + 1;
+            }
+            paths[count++] = path;
+        }
+        if (fd >= 0) {
+            if (sy_close(fd)) {
+                sy_eprintf("precommit: BLOCKED staged-blob-shard: cannot close request file\n");
+                return blocked + 1;
+            }
+            blocked += pc_blob_shard(query, paths, count, visit, ctx);
+        }
+    }
+    return blocked;
+}
+
+static int pc_scan_staged(const char *phase, const char *names, long n, PcBlobSelect select, PcBlobVisit visit, void *ctx) {
+    long start = sy_now_ms();
+    slurp_last_timeout = 0;
+    gate_phase(phase, 1, 0);
+    int blocked = pc_visit_staged(names, n, select, visit, ctx);
+    slurp_last_rc = blocked != 0;
+    gate_phase(phase, 0, sy_now_ms() - start);
+    return blocked;
 }
 
 /* 退出码 1 有两种来源:子工具跑完且有红行,或子工具自身编译失败/崩溃(unisacc.com 编译错同样 rc 1)。
@@ -1116,16 +1225,16 @@ static int pc_deferred_anchors(char *top_out, size_t tcap, char *dfp_out, size_t
     }
     tl = tx_len(top_out, (long)tcap);
     while (tl > 1 && top_out[tl - 1] == '/') top_out[--tl] = 0;
-    if (env_dfp && env_dfp[0]) {
+    if (!pc_preview_ledgers && env_dfp && env_dfp[0]) {
         if (cx_fmt(dfp_out, dcap, "%s", env_dfp) || cx_fmt(afp_out, acap, "%s.anchor", env_dfp)) return -1;
         return 0;
     }
-    if (from_run && from_run[0] && (!sy_env("UNISACC_FLOW_FROM_PRECOMMIT") || pc_is_temp_idx)) {
+    if (!pc_preview_ledgers && from_run && from_run[0] && (!sy_env("UNISACC_FLOW_FROM_PRECOMMIT") || pc_is_temp_idx)) {
         if (cx_fmt(dfp_out, dcap, "%s/deferred-gates.tsv", from_run) ||
             cx_fmt(afp_out, acap, "%s/deferred-gates.tsv.anchor", from_run)) return -1;
         return 0;
     }
-    if (pc_is_temp_idx && pc_outer_idx[0] && (!env_commit || env_commit[0] != '1')) {
+    if (!pc_preview_ledgers && pc_is_temp_idx && pc_outer_idx[0] && (!env_commit || env_commit[0] != '1')) {
         if (cx_fmt(dfp_out, dcap, "%s.deferred.tsv", pc_outer_idx) ||
             cx_fmt(afp_out, acap, "%s.deferred.tsv.anchor", pc_outer_idx)) return -1;
         return 0;
@@ -1414,6 +1523,33 @@ static int pc_deferred_lock(const char *anchor) {
     return fd;
 }
 
+static int pc_copy_preview_anchor(const char *source, const char *target) {
+    sy_stat_t st;
+    int rc = sy_lstat(source, &st);
+    if (rc == -ENOENT) return 0;
+    if (rc || st.kind != 'f' || st.size <= 0) return -1;
+    unsigned char *bytes = 0;
+    int64_t size = 0;
+    rc = sy_read_file(source, &bytes, &size, st.size);
+    if (!rc) rc = size == st.size ? sy_write_file(target, bytes, size, 0600) : -1;
+    if (bytes) mm_free(bytes);
+    return rc;
+}
+
+static int pc_preview_anchors(const char *top, char *dfp, size_t dcap, char *afp, size_t acap) {
+    char local[1200], common[1200];
+    if (!pc_preview_dir[0] &&
+        sy_mkdtemp(sy_tmpdir(), "precommit-ledger-preview-", pc_preview_dir, sizeof pc_preview_dir)) return -1;
+    if (cx_fmt(local, sizeof local, "%s/deferred-gates.tsv", pc_preview_dir) ||
+        cx_fmt(common, sizeof common, "%s/unisacc-deferred-gates.tsv", pc_preview_dir)) return -1;
+    if (!pc_preview_top[0]) {
+        if (pc_copy_preview_anchor(dfp, local) || pc_copy_preview_anchor(afp, common) ||
+            cx_fmt(pc_preview_top, sizeof pc_preview_top, "%s", top)) return -1;
+    }
+    if (!tx_eqz(pc_preview_top, top)) return -1;
+    return cx_fmt(dfp, dcap, "%s", local) || cx_fmt(afp, acap, "%s", common);
+}
+
 static int pc_append_deferred_record(const char *rec_type, const char *gate, const char *reason,
                                      const char *tree_sha, const char *head_sha, const char *detail,
                                      char *dfp_used, size_t dcap) {
@@ -1426,8 +1562,12 @@ static int pc_append_deferred_record(const char *rec_type, const char *gate, con
     if (pc_merge_deferred_top || tx_eqz(reason, "integrator-derived")) {
         int origin_rc = pc_merge_deferred_top ? cx_fmt(top, sizeof top, "%s", pc_merge_deferred_top) : pc_lane_origin(top, sizeof top);
         if (origin_rc) { sy_eprintf("precommit: BLOCKED deferred-lane-origin-unavailable\n"); return -1; }
-        if (pc_lane_deferred_anchors(top, dfp, sizeof dfp, afp, sizeof afp, 1)) return -1;
-    } else if (pc_deferred_anchors(top, sizeof top, dfp, sizeof dfp, afp, sizeof afp, 1) != 0) return -1;
+        if (pc_lane_deferred_anchors(top, dfp, sizeof dfp, afp, sizeof afp, !pc_preview_ledgers)) return -1;
+    } else if (pc_deferred_anchors(top, sizeof top, dfp, sizeof dfp, afp, sizeof afp, !pc_preview_ledgers) != 0) return -1;
+    if (pc_preview_ledgers && pc_preview_anchors(top, dfp, sizeof dfp, afp, sizeof afp)) {
+        sy_eprintf("precommit: BLOCKED deferred-preview-copy-failed\n");
+        return -1;
+    }
     int fd = pc_deferred_lock(afp), rc = -1;
     if (fd < 0) return -1;
     if (pc_deferred_scan_dual(top, dfp, afp, prev_sha, rows, 128, &nrows, err, sizeof err) < 0) {
@@ -1479,8 +1619,8 @@ static int pc_lane_defer(const char *gate, const char *only) {
         tree[40] = 0; head[40] = 0;
         if (!cx_fmt(detail, sizeof detail, "integrator merge%s%s", only[0] ? " --only " : "", only) &&
             pc_append_deferred_record("DEFERRED", gate, reason, tree, head, detail, ledger, sizeof ledger) == 0) {
-            sy_eprintf("PRECOMMIT_DEFERRED\tgate=%s\treason=%s\tonly=%s\ttree=%s\thead=%s\n",
-                       gate, reason, only[0] ? only : "all", tree, head);
+            sy_eprintf("PRECOMMIT_DEFERRED\tgate=%s\treason=%s\tonly=%s\ttree=%s\thead=%s%s\n",
+                       gate, reason, only[0] ? only : "all", tree, head, pc_preview_ledgers ? "\tscope=preview" : "");
             rc = 0;
         }
     }
@@ -1904,9 +2044,17 @@ static int pc_handle_gate_unavailable(const char *gate, const char *unavail_tag,
         if (wo) mm_free(wo);
         if (ho) mm_free(ho);
         if (pc_append_deferred_record("DEFERRED", gate, reason, tree_sha, head_sha, rerun_cmd, dfp, sizeof dfp) == 0) {
-            sy_eprintf("precommit: WARN DEFERRED_GATE gate=%s reason=%s tree=%s head=%s ledger=%s rerun='%s'\n",
-                       gate, reason, tree_sha, head_sha, dfp, rerun_cmd);
+            if (pc_preview_ledgers)
+                sy_eprintf("PRECOMMIT_DEFERRED\tgate=%s\treason=%s\ttree=%s\thead=%s\tscope=preview\n",
+                           gate, reason, tree_sha, head_sha);
+            else
+                sy_eprintf("precommit: WARN DEFERRED_GATE gate=%s reason=%s tree=%s head=%s ledger=%s rerun='%s'\n",
+                           gate, reason, tree_sha, head_sha, dfp, rerun_cmd);
         } else {
+            if (pc_preview_ledgers) {
+                sy_eprintf("precommit: BLOCKED deferred-preview-ledger-write-failed gate=%s reason=%s\n", gate, reason);
+                return 1;
+            }
             if (fz_st != 0) {
                 sy_eprintf("precommit: BLOCKED deferred-ledger-write-failed gate=%s reason=%s tree=%s head=%s (cannot write dual-anchor deferred-gates ledger during freeze window; rerun='%s')\n",
                            gate, reason, tree_sha, head_sha, rerun_cmd);
@@ -2156,6 +2304,31 @@ static int mkdirs(char *path) {   /* 逐级建目录;已存在视为成功 */
     for (i = 1; path[i]; i++) if (path[i] == '/') { path[i] = 0; if (sy_mkdir(path, 0700) && sy_exists(path) != 1) { path[i] = '/'; return -1; } path[i] = '/'; }
     return 0;
 }
+typedef struct {
+    const char *dir;
+    char **paths;
+    long count;
+} PcLintStage;
+
+static int pc_lint_stage(const char *name, long nl, const char *blob, long bn, void *ctx) {
+    PcLintStage *stage = ctx;
+    size_t cap = strlen(stage->dir) + (size_t)nl + 2;
+    char *p = mm_alloc(cap);
+    int fd;
+    if (p && !cx_fmt(p, cap, "%s/%.*s", stage->dir, (int)nl, name) && !mkdirs(p)) {
+        if ((plan_dir || from_run) && sy_exists(p) == 1) (void)sy_unlink(p);
+        fd = sy_open_new(p, 0600);
+        if (fd >= 0) {
+            int wr = sy_write_all(fd, blob, bn);
+            int cl = sy_close(fd);
+            if (!wr && !cl) { stage->paths[stage->count++] = p; return 0; }
+        }
+    }
+    sy_eprintf("precommit: lint: cannot stage %.*s for cx-lint\n", (int)nl, name);
+    mm_free(p);
+    return 1;
+}
+
 static int lint_gate(const char *names, long sn, int *absent) {
     char dir[1200], **paths; long at, np = 0, i; int blocked = 0;
     int private_lint = !plan_dir && !from_run;
@@ -2178,22 +2351,9 @@ static int lint_gate(const char *names, long sn, int *absent) {
     if (private_lint) (void)tx_copy(pc_lint_dir, sizeof pc_lint_dir, dir, tx_len(dir, 1100));
     paths = mm_alloc((size_t)(sn + 8) * sizeof *paths);
     if (!paths) { if (private_lint) { (void)sy_remove_all(dir); pc_lint_dir[0] = 0; } return 1; }
-    for (at = 0; at < sn; ) {
-        long nl = tx_len(names + at, sn - at), bn; char spec[4410], *blob, *p; char *sv[] = {"git", "show", spec, 0}; int fd;
-        if (nl <= 0) break;
-        if (nl < 4398 && nl >= 3 && tx_same(names + at + nl - 3, 3, ".cx", 3)) {
-            spec[0] = ':'; mm_copy(spec + 1, sizeof spec - 1, names + at, (size_t)nl); spec[nl + 1] = 0;
-            blob = slurp(sv, &bn);
-            p = mm_alloc((size_t)(tx_len(dir, 1200) + nl + 2));
-            if (blob && p && !cx_fmt(p, (size_t)(tx_len(dir, 1200) + nl + 2), "%s/%.*s", dir, (int)nl, names + at) && !mkdirs(p) &&
-                ((plan_dir || from_run) && sy_exists(p) == 1 ? sy_unlink(p) : 0, (fd = sy_open_new(p, 0600)) >= 0)) {
-                if (sy_write_all(fd, blob, bn) == 0) paths[np++] = p; else mm_free(p);
-                sy_close(fd);
-            } else { sy_eprintf("precommit: lint: cannot stage %.*s for cx-lint\n", (int)nl, names + at); mm_free(p); blocked++; }
-            mm_free(blob);
-        }
-        at += nl + 1;
-    }
+    PcLintStage stage = {dir, paths, 0};
+    blocked += pc_scan_staged("lint-blobs", names, sn, pc_cx_blob, pc_lint_stage, &stage);
+    np = stage.count;
     if (np) {
         char **lv = mm_alloc((size_t)(np + 8) * sizeof *lv); long rn, k; char *rows; int j;
         if (!lv) blocked++;
@@ -2915,6 +3075,8 @@ static int dg_owner_is_integrator(const char *s, long l) {
 
 static int dg_lane_owns_check(const char *branch) { return own_agent_lane(branch); }
 
+static const char dg_inventory[] = "tools-compile-inventory";
+
 static int dg_lane_names(const char *anchor, long size, const char *paths, long pn, char *out, long cap) {
     int fit = 1;
     for (long at = 0; at < size;) {
@@ -3002,7 +3164,7 @@ static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) 
     char *v[] = {"git", "cat-file", "blob", oid, 0};
     long size = 0, branch_len = (long)strlen(branch);
     char *rows = slurp_run(v, &size);
-    int found = 0;
+    int registered = 0, found = 0;
     mm_free(oid);
     if (!rows) return 0;
     if (own_roster_rows(rows, &size)) { mm_free(rows); return -1; }
@@ -3010,10 +3172,11 @@ static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) 
         long end = tx_chr(rows + at, size - at, '\n');
         long n = end < 0 ? size - at : end;
         const char *row = rows + at;
-        long vo, vl, bo, bl, oo, ol;
+        long vo, vl, bo, bl, oo, ol, so, sl;
         at += n + 1;
         if (n == 0 || row[0] == '#' || tx_field(row, n, '\t', 1, &vo, &vl) ||
-            tx_field(row, n, '\t', 3, &oo, &ol) || tx_field(row, n, '\t', 4, &bo, &bl)) continue;
+            tx_field(row, n, '\t', 3, &oo, &ol) || tx_field(row, n, '\t', 4, &bo, &bl) ||
+            tx_field(row, n, '\t', 5, &so, &sl)) continue;
         for (long p = 0; p < bl;) {
             long comma = tx_chr(row + bo + p, bl - p, ',');
             long length = comma < 0 ? bl - p : comma;
@@ -3026,6 +3189,8 @@ static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) 
             if (length == branch_len && (alias || tx_same(name, length, branch, branch_len))) {
                 char version[48], candidate[96];
                 if (tx_copy(version, sizeof version, row + vo, vl) || !dg_is_version_branch(version)) break;
+                registered = 1;
+                if (tx_same(row + so, sl, "DONE", 4)) break;
                 if (cx_fmt(candidate, sizeof candidate, "refs/remotes/origin/%s", version)) {
                     mm_free(rows);
                     return -1;
@@ -3053,6 +3218,8 @@ static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) 
         }
     }
     mm_free(rows);
+    /* A registered lane with no usable active ref must not inherit main policy. */
+    if (registered && !found) return -1;
     return found;
 }
 
@@ -3081,6 +3248,51 @@ static void pc_detect_lane_sync(void) {
     }
     if (bytes) mm_free(bytes);
     if (path) mm_free(path);
+}
+
+static const char *dg_inventory_row(const char *policy, long size, long *width) {
+    static const char prefix[] = "tools-compile-inventory\t";
+    for (long at = 0; at < size;) {
+        const char *row = policy + at;
+        long e = tx_chr(row, size - at, '\n'), n = e < 0 ? size - at : e;
+        if (tx_prefix(row, n, prefix, sizeof prefix - 1)) {
+            *width = n;
+            return row;
+        }
+        at += n + 1;
+    }
+    return 0;
+}
+
+/* Keep the fork policy and take only a missing inventory row from the same
+ * trusted integration ref. The lane index and worktree cannot supply it. */
+static char *dg_complete_inventory_policy(char *anchor, long *n, const char *ref) {
+    long width = 0;
+    if (dg_inventory_row(anchor, *n, &width)) return anchor;
+    char spec[160];
+    if (cx_fmt(spec, sizeof spec, "%s:exec/facts/derive.tsv", ref)) return anchor;
+    char *v[] = {"git", "show", spec, 0};
+    long size = 0, owner, length;
+    char *policy = slurp_run(v, &size);
+    const char *row = policy ? dg_inventory_row(policy, size, &width) : 0;
+    if (row && !tx_field(row, width, '\t', 8, &owner, &length) &&
+        dg_owner_is_integrator(row + owner, length)) {
+        long at = *n + (anchor[*n - 1] != '\n'), end = at + width + 1;
+        char *expanded = mm_grow(anchor, (size_t)(end + 1));
+        if (!expanded) {
+            mm_free(anchor);
+            mm_free(policy);
+            return 0;
+        }
+        expanded[at - 1] = '\n';
+        mm_copy(expanded + at, (size_t)(end + 1 - at), row, (size_t)width);
+        expanded[end - 1] = '\n';
+        expanded[end] = 0;
+        anchor = expanded;
+        *n = end;
+    }
+    mm_free(policy);
+    return anchor;
 }
 
 static char *dg_read_anchor_derive(const char *branch, long *out_n) {
@@ -3120,7 +3332,7 @@ static char *dg_read_anchor_derive(const char *branch, long *out_n) {
                     *out_n = sn;
                     if (registered)
                         sy_eprintf("PRECOMMIT_DERIVE_ANCHOR\tbranch=%s\tref=%s\n", branch, bases[i]);
-                    return sb;
+                    return dg_complete_inventory_policy(sb, out_n, bases[i]);
                 }
                 if (sb) mm_free(sb);
             }
@@ -3178,7 +3390,7 @@ static int dg_check_window_derive_tamper(const char *cur_branch, const char *anc
     return blocked;
 }
 
-static int derive_gate(int lane_manifest, int *deferred_cxlib) {
+static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxlib) {
     const char *wt = sy_env("GIT_WORK_TREE");
     char dp[1200], tp[1200], cur_branch[160];
     size_t dn = 0;
@@ -3249,6 +3461,12 @@ static int derive_gate(int lane_manifest, int *deferred_cxlib) {
         if (dex < 0 || tex < 0) {
             mm_free(allz);
             if (adz) mm_free(adz);
+            return 1;
+        }
+        if (lane_inventory > 0 && (dex == 0 || tex == 0)) {
+            sy_eprintf("precommit: BLOCKED lane-manifest-policy-missing gate=%s\n", dg_inventory);
+            mm_free(allz);
+            mm_free(adz);
             return 1;
         }
         if (!plan_dir && freeze_window_active() && sy_exists("cxroot.tsv") != 1) {
@@ -3329,6 +3547,10 @@ static int derive_gate(int lane_manifest, int *deferred_cxlib) {
         if (lane && !blocked) blocked += dg_lane_names(anc, ancn, allz, alln, defer_only, sizeof defer_only);
         if (lane_manifest && !dg_lane_has_name(defer_only, "tables-gen")) {
             sy_eprintf("precommit: BLOCKED lane-manifest-policy-missing gate=tables-gen\n");
+            blocked++;
+        }
+        if (lane_inventory > 0 && !dg_lane_has_name(defer_only, dg_inventory)) {
+            sy_eprintf("precommit: BLOCKED lane-manifest-policy-missing gate=%s\n", dg_inventory);
             blocked++;
         }
         mm_free(anc);
@@ -3627,24 +3849,32 @@ static int flow_route(void) {
  * 总 deadline 55 秒(timeout -k 2 55),超时输出 PRECHECK_TIMEOUT 与已评估/未评估的门。 */
 #define PRECHECK_DEADLINE_S "55"
 static int precheck(int argc, char **argv) {
-    char idx[512], log[512], sc[1600], *av[300]; size_t n = 0; long at = 0, total = 0, slow_ms = -1, rn0 = 0;
+    char scratch[512], log[512], sc[2000], *av[300]; size_t n = 0; long at = 0, total = 0, slow_ms = -1, rn0 = 0;
     const char *jd = sy_env("CLAUDE_JOB_DIR"); char *b; int k = 0, i, rc = -1, blocked = 0, timed = 0;
     char gname[16][32]; long gms[16]; int gblk[16], gend[16], ng = 0, cur = -1; char greason[16][200];
     char slow[32] = "none";
     if (argc < 3) { sy_eprintf("precommit: usage: precommit.cx -- --precheck PATH...\n"); return 2; }
-    if (cx_fmt(idx, sizeof idx, "%s/precheck-%d.idx", (jd && jd[0]) ? jd : sy_tmpdir(), sy_pid()) ||
-        cx_fmt(log, sizeof log, "%s/precheck-%d.log", (jd && jd[0]) ? jd : sy_tmpdir(), sy_pid())) return 2;
-    if (idx[0] != '/') { sy_eprintf("precommit: precheck temp dir not absolute: %s\n", idx); return 2; }
+    const char *temp = (jd && jd[0]) ? jd : sy_tmpdir();
+    if (temp[0] != '/') { sy_eprintf("precommit: precheck temp dir not absolute: %s\n", temp); return 2; }
+    if (cx_fmt(log, sizeof log, "%s/precheck-%d.log", temp, sy_pid())) return 2;
     (void)sy_unlink(log);
     if (cx_fmt(sc, sizeof sc,
-        "I=\"$1\"; L=\"$2\"; shift 2; export GIT_INDEX_FILE=\"$I\"; "
-        "git read-tree HEAD >>\"$L\" 2>&1 && git add -A -- \"$@\" >>\"$L\" 2>&1 || { echo PRECHECK_RC=3 >>\"$L\"; rm -f \"$I\"; exit 0; }; "
+        "D=\"$1\"; L=\"$2\"; shift 2; "
+        "O=$(git rev-parse --path-format=absolute --git-path objects 2>>\"$L\") && mkdir \"$D/objects\" || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
+        "export GIT_INDEX_FILE=\"$D/index\" GIT_OBJECT_DIRECTORY=\"$D/objects\" "
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$O${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}\"; "
+        "git read-tree HEAD >>\"$L\" 2>&1 && git add -A -- \"$@\" >>\"$L\" 2>&1 || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
         "UNISACC_PRECOMMIT_SERIAL=1 UNISACC_COMMIT_PHASE_LOG=\"$L\" timeout -k 2 " PRECHECK_DEADLINE_S
-        " sh ./unisacc.com tools/precommit.cx >>\"$L\" 2>&1; echo PRECHECK_RC=$? >>\"$L\"; rm -f \"$I\"")) return 2;
-    av[k++] = "sh"; av[k++] = "-c"; av[k++] = sc; av[k++] = "precheck"; av[k++] = idx; av[k++] = log;
+        " sh ./unisacc.com tools/precommit.cx -- --preview-ledgers >>\"$L\" 2>&1; echo PRECHECK_RC=$? >>\"$L\"")) return 2;
+    if (sy_mkdtemp(temp, "precheck-objects-", scratch, sizeof scratch)) return 2;
+    av[k++] = "sh"; av[k++] = "-c"; av[k++] = sc; av[k++] = "precheck"; av[k++] = scratch; av[k++] = log;
     for (i = 2; i < argc && k < 298; i++) av[k++] = argv[i];
     av[k] = 0;
     {   long t0 = sy_now_ms(); char *o = slurp_run(av, &rn0); total = sy_now_ms() - t0; if (o) mm_free(o); }
+    if (sy_remove_all(scratch)) {
+        sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=%ld slowest=none reason=private-objects-cleanup\n", total);
+        return 1;
+    }
     b = (char *)cx_read(log, &n);
     if (!b) { sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=%ld slowest=none reason=no-log\n", total); return 1; }
     while (at < (long)n) {
@@ -3659,6 +3889,9 @@ static int precheck(int argc, char **argv) {
                     if (m >= 0) for (m += ne + 3; m < e && b[m] >= '0' && b[m] <= '9'; m++) gms[g] = gms[g] * 10 + (b[m] - '0'); } }
         } else if (l > 12 && tx_same(b + at, 12, "PRECHECK_RC=", 12)) {
             rc = 0; for (i = 12; i < l && b[at + i] >= '0' && b[at + i] <= '9'; i++) rc = rc * 10 + (b[at + i] - '0');
+        } else if (tx_prefix(b + at, l, "PRECOMMIT_DEFERRED\t", 19) &&
+                   tx_find(b + at, l, "\tscope=preview", 14) >= 0) {
+            sy_printf("%.*s\n", (int)l, b + at);
         } else if (tx_find(b + at, l, "BLOCKED", 7) >= 0 || tx_find(b + at, l, "REFUSE", 6) >= 0 || tx_find(b + at, l, "OVER", 4) >= 0 || tx_find(b + at, l, "precommit: blocked", 18) >= 0) {
             int g = cur;
             if (g < 0 && ng < 16) { g = ng++; mm_copy(gname[g], 32, "pre", 4); gms[g] = 0; gblk[g] = 0; gend[g] = 1; greason[g][0] = 0; }
@@ -4126,9 +4359,28 @@ static int stdio_allow_gate(void) {
     return blocked;
 }
 
+static int pc_marker_blob(const char *path, long n, const char *blob, long bn, void *ctx) {
+    (void)ctx;
+    for (long pos = 0, lno = 1; pos < bn; lno++) {
+        long e = tx_chr(blob + pos, bn - pos, '\n');
+        long l = e < 0 ? bn - pos : e;
+        long cl = l > 0 && blob[pos + l - 1] == '\r' ? l - 1 : l;
+        const char *ln = blob + pos;
+        if ((cl >= 8 && tx_prefix(ln, cl, "<<<<" "<<< ", 8)) ||
+            (cl == 7 && tx_same(ln, 7, "====" "===", 7)) ||
+            (cl >= 8 && tx_prefix(ln, cl, ">>>>" ">>> ", 8))) {
+            sy_eprintf("precommit: BLOCKED conflict-markers: %.*s:%ld has unresolved merge conflict marker '%.*s'\n",
+                       (int)n, path, lno, (int)(cl > 40 ? 40 : cl), ln);
+            return 1;
+        }
+        pos += l + 1;
+    }
+    return 0;
+}
+
 static int conflict_marker_gate(void) {
     char *av[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z", 0};
-    long sn = 0, at = 0; int bad = 0;
+    long sn = 0;
     char *names;
     if (plan_dir || from_run) return 0;
     names = slurp_run(av, &sn);
@@ -4136,41 +4388,22 @@ static int conflict_marker_gate(void) {
         sy_eprintf("precommit: BLOCKED git diff --cached (conflict-markers) failed\n");
         return 1;
     }
-    while (at < sn) {
-        long nl = tx_len(names + at, sn - at);
-        if (nl <= 0) break;
-        if (nl < 4398 && is_table_or_source_path(names + at, nl)) {
-            char spec[4410]; long j, bn = 0, pos = 0, lno = 1; char *blob; char *sv[4];
-            spec[0] = ':'; for (j = 0; j < nl; j++) spec[j + 1] = names[at + j]; spec[nl + 1] = 0;
-            sv[0] = "git"; sv[1] = "show"; sv[2] = spec; sv[3] = 0;
-            blob = slurp_run(sv, &bn);
-            if (!blob) {
-                sy_eprintf("precommit: BLOCKED conflict-markers: cannot read staged blob %.*s\n", (int)nl, names + at);
-                bad++;
-            } else {
-                while (pos < bn) {
-                    long e = tx_chr(blob + pos, bn - pos, '\n');
-                    long l = e < 0 ? bn - pos : e;
-                    long cl = (l > 0 && blob[pos + l - 1] == '\r') ? l - 1 : l;
-                    const char *ln = blob + pos;
-                    if ((cl >= 8 && tx_prefix(ln, cl, "<<<<" "<<< ", 8)) ||
-                        (cl == 7 && tx_same(ln, 7, "====" "===", 7)) ||
-                        (cl >= 8 && tx_prefix(ln, cl, ">>>>" ">>> ", 8))) {
-                        sy_eprintf("precommit: BLOCKED conflict-markers: %.*s:%ld has unresolved merge conflict marker '%.*s'\n",
-                                   (int)nl, names + at, lno, (int)(cl > 40 ? 40 : cl), ln);
-                        bad++;
-                        break;
-                    }
-                    pos += l + 1;
-                    lno++;
-                }
-                mm_free(blob);
-            }
-        }
-        at += nl + 1;
-    }
+    int bad = pc_scan_staged("conflict-marker-blobs", names, sn, is_table_or_source_path, pc_marker_blob, 0);
     mm_free(names);
     return bad;
+}
+
+static int pc_shebang_blob(const char *path, long n, const char *blob, long bn, void *ctx) {
+    (void)ctx;
+    if (bn < 2 || blob[0] != '#' || blob[1] != '!') return 0;
+    long e = tx_chr(blob, bn, '\n');
+    if (e < 0) e = bn;
+    if (tx_find(blob, e, "bash", 4) < 0 && tx_find(blob, e, "/sh", 3) < 0 &&
+        tx_find(blob, e, "zsh", 3) < 0 && tx_find(blob, e, "python", 6) < 0 &&
+        tx_find(blob, e, "perl", 4) < 0 && tx_find(blob, e, "node", 4) < 0 &&
+        tx_find(blob, e, "bun", 3) < 0) return 0;
+    sy_eprintf("precommit: %.*s: .cx 只放 cx 源码,shell 薄入口用 .sh\n", (int)n, path);
+    return 1;
 }
 
 static void pc_cleanup_all_tmp(void) {
@@ -4184,12 +4417,14 @@ static void pc_cleanup_all_tmp(void) {
         (void)sy_kill(cpid);
     }
     (void)sy_chdir("/");
+    if (pc_blob_dir[0]) { (void)sy_remove_all(pc_blob_dir); pc_blob_dir[0] = 0; }
     if (pc_lint_dir[0]) { (void)sy_remove_all(pc_lint_dir); pc_lint_dir[0] = 0; }
     if (pc_cov_idx_dir[0]) { (void)sy_remove_all(pc_cov_idx_dir); pc_cov_idx_dir[0] = 0; }
     if (pc_cov_head_dir[0]) { (void)sy_remove_all(pc_cov_head_dir); pc_cov_head_dir[0] = 0; }
     if (pc_genall_dir[0]) { (void)sy_remove_all(pc_genall_dir); pc_genall_dir[0] = 0; }
     if (pc_toolsreg_dir[0]) { (void)sy_remove_all(pc_toolsreg_dir); pc_toolsreg_dir[0] = 0; }
     if (pc_flow_dir[0]) { (void)sy_remove_all(pc_flow_dir); pc_flow_dir[0] = 0; }
+    if (pc_preview_dir[0]) { (void)sy_remove_all(pc_preview_dir); pc_preview_dir[0] = 0; }
     if (pc_iso_idx[0]) { (void)sy_unlink(pc_iso_idx); pc_iso_idx[0] = 0; }
     if (pc_iso_dir[0]) { (void)sy_remove_all(pc_iso_dir); pc_iso_dir[0] = 0; }
     if (!cx_fmt(f1, sizeof f1, "%s/precommit-rk-%d.rows", base_td, pid)) (void)sy_unlink(f1);
@@ -5266,6 +5501,10 @@ int main(int argc, char **argv) {
     char identity_root[4096];
     if (pc_u1e_bind_snapshot(argc, argv, &snap_active, &snap_cli) != 0) return 2;
     if (argc == 3 && tx_eqz(argv[1], "--verify-tip") && !snap_active) return pc_verify_tip(argv[2]);
+    if (!snap_active && argc == 2 && tx_eqz(argv[1], "--preview-ledgers")) {
+        pc_preview_ledgers = 1;
+        argc = 1;
+    }
     if (argc >= 2 && tx_eqz(argv[1], "--new-tool-batches")) return pc_new_tool_batches(argc, argv);
     if (sy_realpath(".", identity_root, sizeof identity_root) >= 0)
         dw_identity_emit("precommit", identity_root, 1);
@@ -5346,7 +5585,7 @@ int main(int argc, char **argv) {
         }
         if (cnames) mm_free(cnames);
     }
-    if (argc == 1) { int fr = flow_route(); if (fr >= 0) return fr; }
+    if (argc == 1 && !pc_preview_ledgers) { int fr = flow_route(); if (fr >= 0) return fr; }
     char *rv[] = {"sh", "./unisacc.com", "tools/ratchets.cx", 0};
     char *fgv[] = {"sh", "./unisacc.com", "tools/facts-gen.cx", "--", "--check", ".", "pp-autoinc-gen", 0};
     char *esv[] = {"sh", "./unisacc.com", "tools/check-env-semantics.cx", "--", 0};
@@ -5354,30 +5593,7 @@ int main(int argc, char **argv) {
     char *names = gate_diff("cx", &sn), *rows;
     if (!names) { sy_eprintf("precommit: git diff --cached failed\n"); return 1; }
     for (at = 0; at < sn; ) { long l = tx_len(names + at, sn - at); if (l <= 0) break; staged++; at += l + 1; }
-    { long a2;
-      for (a2 = 0; a2 < sn; ) {
-          long nl = tx_len(names + a2, sn - a2); if (nl <= 0) break;
-          if (nl >= 3 && tx_same(names + a2 + nl - 3, 3, ".cx", 3)) {
-              char spec[4410]; long j, bn, e; char *blob; char *sv[4];
-              if (nl < 4398) {
-                  spec[0] = ':'; for (j = 0; j < nl; j++) spec[j + 1] = names[a2 + j]; spec[nl + 1] = 0;
-                  sv[0] = "git"; sv[1] = "show"; sv[2] = spec; sv[3] = 0;
-                  blob = slurp(sv, &bn);
-                  if (blob && bn >= 2 && blob[0] == '#' && blob[1] == '!') {
-                      e = 0; while (e < bn && blob[e] != '\n') e++;
-                      if (tx_find(blob, e, "bash", 4) >= 0 || tx_find(blob, e, "/sh", 3) >= 0 ||
-                          tx_find(blob, e, "zsh", 3) >= 0 || tx_find(blob, e, "python", 6) >= 0 ||
-                          tx_find(blob, e, "perl", 4) >= 0 || tx_find(blob, e, "node", 4) >= 0 ||
-                          tx_find(blob, e, "bun", 3) >= 0) {
-                          sy_eprintf("precommit: %.*s: .cx 只放 cx 源码,shell 薄入口用 .sh\n", (int)nl, names + a2);
-                          blocked++;
-                      }
-                  }
-              }
-          }
-          a2 += nl + 1;
-      }
-    }
+    blocked += pc_scan_staged("shebang-blobs", names, sn, pc_cx_blob, pc_shebang_blob, 0);
     char lane_branch[160];
     int lane_manifest = 0, lane_inventory = 0;
     { /* 清单闸(DSG-REG1):暂存区动了 tests/manifests、三表之一时,按索引核对每份清单的三行俱在(reg-manifest --index) */
@@ -5649,7 +5865,7 @@ int main(int argc, char **argv) {
     { int b0 = blocked; blocked += freeze_gate(); if (blocked > b0) pc_mark_block("freeze", "freeze-window"); }
     { int b0 = blocked; blocked += ledger_gate(); if (blocked > b0) pc_mark_block("ledger", "ledger-format"); }
     int deferred_cxlib = 0;
-    { int b0 = blocked; blocked += derive_gate(lane_manifest, &deferred_cxlib); if (blocked > b0) pc_mark_block("derive", "derived-table-drift"); }
+    { int b0 = blocked; blocked += derive_gate(lane_manifest, lane_inventory, &deferred_cxlib); if (blocked > b0) pc_mark_block("derive", "derived-table-drift"); }
     { int b0 = blocked; blocked += ext_pin_staged_gate(plan_dir); if (blocked > b0) pc_mark_block("ext-pin", "ext-pin-refused"); }
     if (!plan_dir) gt_line();
     if (!staged) { pt_total(pc_times_t0, "precommit", blocked); sy_printf("PRECOMMIT\tstaged_cx=0\tblocked=%d\n", blocked); if (blocked) pc_emit_gate_fail(); return blocked ? 1 : 0; }

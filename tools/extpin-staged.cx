@@ -1,0 +1,189 @@
+/* Verify external package pins against one explicit private Git index for W5.
+ * The launcher and verifier come from a caller-selected trusted root.
+ * Git supplies data only. The receipt binds the index tree and pin set.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.conv
+#pragma cx use text.fmt
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+static int staged_refuse(const char *reason, int rc) {
+    sy_eprintf("EXTPIN_STAGED\tREFUSE\treason=%s\trc=%d\n", reason, rc);
+    return rc;
+}
+
+static int staged_hex(const char *bytes, long size) {
+    for (long i = 0; i < size; i++) {
+        char c = bytes[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int staged_run(char **argv, long deadline, char **out, size_t *size) {
+    long now = sy_now_ms();
+    *out = 0;
+    *size = 0;
+    if (now <= 0 || deadline - now < 1000) return 124;
+    return cx_runv_timeout(argv, (int)((deadline - now) / 1000), out, size);
+}
+
+static int staged_oid(char **argv, long deadline, char *oid) {
+    char *out;
+    size_t size;
+    int rc = staged_run(argv, deadline, &out, &size);
+    if (rc == 0) {
+        if (!out || size != 41 || out[40] != '\n' || !staged_hex(out, 40) ||
+            tx_copy(oid, 41, out, 40) != 0) rc = 2;
+    }
+    if (out) mm_free(out);
+    return rc;
+}
+
+static int staged_bind(const char *git_dir, const char *index) {
+    static const char *clear[] = {
+        "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_WORK_TREE", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_SYSTEM", "GIT_NAMESPACE", "GIT_PREFIX", 0
+    };
+    for (int i = 0; clear[i]; i++) {
+        if (sy_unsetenv(clear[i]) != 0) return -1;
+    }
+    return sy_setenv("GIT_DIR", git_dir, 1) ||
+           sy_setenv("GIT_INDEX_FILE", index, 1) ||
+           sy_setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1) ||
+           sy_setenv("GIT_CONFIG_NOSYSTEM", "1", 1) ||
+           sy_setenv("GIT_NO_LAZY_FETCH", "1", 1) ||
+           sy_setenv("GIT_NO_REPLACE_OBJECTS", "1", 1) ||
+           sy_setenv("GIT_ALLOW_PROTOCOL", "", 1) ||
+           sy_setenv("PATH", "/usr/bin:/bin", 1);
+}
+
+static int staged_existing(const char *path, char kind) {
+    sy_stat_t st;
+    return path[0] == '/' && sy_lstat(path, &st) == 0 && st.kind == kind;
+}
+
+static int staged_pin_set(const char *out, size_t size, char *digest) {
+    const char *prefix = "EXT_PIN_SET\tsha256=";
+    long len = tx_len(prefix, 64);
+    int found = 0;
+    if (!out || size == 0) return -1;
+    for (size_t at = 0; at < size;) {
+        size_t end = at;
+        while (end < size && out[end] != '\n') end++;
+        if (end - at >= (size_t)len && tx_same(out + at, len, prefix, len)) {
+            if (found || end == size || end - at != (size_t)(len + 64) ||
+                !staged_hex(out + at + len, 64) ||
+                tx_copy(digest, 65, out + at + len, 64)) return -1;
+            found = 1;
+        }
+        at = end + 1;
+    }
+    return found ? 0 : -1;
+}
+
+static int staged_verify(const char *repo, const char *rev, const char *snap,
+                         const char *launcher, const char *tool, long deadline,
+                         const char **reason, char *digest) {
+    char *out;
+    size_t size;
+    char *argv[] = {"/bin/sh", (char *)launcher, (char *)tool, "--", "verify",
+                    "--repo", (char *)repo, "--rev", (char *)rev, "--root", (char *)snap, 0};
+    int rc = staged_run(argv, deadline, &out, &size);
+    if (rc == 0 && staged_pin_set(out, size, digest)) {
+        *reason = "pin-set-receipt-invalid";
+        rc = 2;
+    } else if (rc != 0) {
+        *reason = "verifier-rejected";
+    }
+    if (out) {
+        sy_write_all(1, out, (long)size);
+        mm_free(out);
+    }
+    return rc;
+}
+
+static int staged_snapshot(const char *rev, const char *snap,
+                           const char *archive, long deadline, const char **reason) {
+    char *out;
+    size_t size;
+    char *pack[] = {"/usr/bin/git", "archive", "--format=tar", "--output",
+                    (char *)archive, (char *)rev, 0};
+    char *unpack[] = {"/bin/tar", "-xf", (char *)archive, "-C", (char *)snap, 0};
+    int rc;
+    *reason = "archive-failed";
+    rc = staged_run(pack, deadline, &out, &size);
+    if (out) mm_free(out);
+    if (rc != 0) return rc;
+    *reason = "extract-failed";
+    rc = staged_run(unpack, deadline, &out, &size);
+    if (out) mm_free(out);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    char tree[41], rev[41], tool[4400], launcher[4096], dir[4096], snap[4400], archive[4400], digest[65];
+    char *out;
+    size_t size;
+    const char *reason;
+    sy_stat_t st;
+    int64_t budget = 30000;
+    if ((argc != 9 && argc != 11) || !tx_eqz(argv[1], "--git-dir") ||
+        !tx_eqz(argv[3], "--index") || !tx_eqz(argv[5], "--tool-root") ||
+        !tx_eqz(argv[7], "--launcher"))
+        return staged_refuse("private-git-binding-required", 2);
+    if (argc == 11 && (!tx_eqz(argv[9], "--budget-ms") ||
+        tx_to_i64(argv[10], tx_len(argv[10], 16), 10, &budget) ||
+        budget < 1000 || budget > 30000)) return staged_refuse("invalid-budget", 2);
+
+    const char *repo = argv[2], *index = argv[4], *root = argv[6];
+    if (!staged_existing(repo, 'd') || !staged_existing(index, 'f'))
+        return staged_refuse("private-git-binding-required", 2);
+    if (!staged_existing(root, 'd') || cx_fmt(tool, sizeof tool, "%s/tools/ext-package-pin.cx", root) ||
+        !staged_existing(tool, 'f')) return staged_refuse("trusted-tool-missing", 2);
+    if (argv[8][0] != '/' || sy_realpath(argv[8], launcher, sizeof launcher) < 0 ||
+        sy_lstat(launcher, &st) != 0 || st.kind != 'f') return staged_refuse("trusted-launcher-missing", 2);
+    if (staged_bind(repo, index)) return staged_refuse("git-bind-failed", 2);
+
+    long now = sy_now_ms();
+    if (now <= 0) return staged_refuse("clock-failed", 2);
+    long deadline = now + budget;
+    char *write_tree[] = {"/usr/bin/git", "write-tree", 0};
+    int rc = staged_oid(write_tree, deadline, tree);
+    if (rc != 0) return staged_refuse("write-tree-failed", rc == 124 ? 124 : 2);
+    char *list_pin[] = {"/usr/bin/git", "ls-tree", "--name-only", tree, "--",
+                        "build/ext-package-pins.tsv", 0};
+    rc = staged_run(list_pin, deadline, &out, &size);
+    if (out) mm_free(out);
+    if (rc != 0) return staged_refuse("pin-tree-read-failed", rc == 124 ? 124 : 2);
+    if (!size) return staged_refuse("pin-table-missing-or-deleted", 1);
+
+    char *commit[] = {"/usr/bin/git", "-c", "commit.gpgSign=false", "-c", "user.name=extpin-staged", "-c",
+                      "user.email=extpin@example.invalid", "commit-tree", tree,
+                      "-m", "extpin staged snapshot", 0};
+    rc = staged_oid(commit, deadline, rev);
+    if (rc != 0) return staged_refuse("commit-tree-failed", rc == 124 ? 124 : 2);
+
+    if (sy_mkdtemp(sy_tmpdir(), "extpin-staged-", dir, sizeof dir) != 0)
+        return staged_refuse("scratch-create-failed", 2);
+    if (cx_fmt(snap, sizeof snap, "%s/root", dir) || cx_fmt(archive, sizeof archive, "%s/tree.tar", dir) ||
+        sy_mkdir_all(snap, 0700) != 0) {
+        rc = 2;
+        reason = "scratch-create-failed";
+    } else {
+        rc = staged_snapshot(rev, snap, archive, deadline, &reason);
+        if (rc == 0) rc = staged_verify(repo, rev, snap, launcher, tool, deadline, &reason, digest);
+    }
+    if (sy_remove_all(dir) != 0) return staged_refuse("cleanup-failed", 2);
+    if (rc != 0) return staged_refuse(reason, rc == 124 ? 124 : (rc == 1 ? 1 : 2));
+    if (sy_now_ms() >= deadline) return staged_refuse("deadline-exceeded", 124);
+    sy_printf("EXTPIN_STAGED\tPASS\ttree=%s\tset_sha256=%s\n", tree, digest);
+    return 0;
+}

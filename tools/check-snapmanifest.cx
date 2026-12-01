@@ -1,4 +1,4 @@
-/* tools/check-snapmanifest.cx -- V16-P2b-a1 snapmanifest unit checks (U01..U10) under a hard-bounded 25 s worker. */
+/* tools/check-snapmanifest.cx -- snapmanifest unit checks under a hard-bounded 25 s worker. */
 #pragma cx use cxlib.snapmanifest
 #pragma cx use sys.fs
 #pragma cx use sys.env
@@ -96,6 +96,25 @@ static int cs_verify_refuse(const char *man, const char *snap, const char *want_
     if (!rc) rc = sm_verify_tree(&m, snap, 0, 0, deadline_ms, why, sizeof why, det, sizeof det);
     sm_free(&m);
     return rc == 2 && !strcmp(why, want_why);
+}
+
+static int cs_link_refused(const char *tmp, const char *target, long deadline_ms) {
+    const char *paths[] = {"alias", "sub/link"};
+    const int kinds[] = {2, 2};
+    char root[600], man[600], alias[640], dir[640], leaf[640], sha[65];
+    if (cx_fmt(root, sizeof root, "%s/link-tree", tmp) ||
+        cx_fmt(man, sizeof man, "%s/link-manifest.tsv", tmp) ||
+        cx_fmt(alias, sizeof alias, "%s/alias", root) ||
+        cx_fmt(dir, sizeof dir, "%s/sub", root) ||
+        cx_fmt(leaf, sizeof leaf, "%s/link", dir) ||
+        sy_mkdir_all(dir, 0700)) return 0;
+    int ok = !sy_symlink("sub", alias) && !sy_symlink(target, leaf) &&
+             !cs_emit_man(root, man, paths, kinds, 2, sha) &&
+             !sy_chmod(dir, 0500) && !sy_chmod(root, 0500) &&
+             cs_verify_refuse(man, root, "snapshot-symlink-escape", deadline_ms);
+    int cleanup = sy_chmod(root, 0700) || sy_chmod(dir, 0700) ||
+                  sy_remove_all(root) || sy_unlink(man);
+    return ok && !cleanup;
 }
 
 static int cs_worker_run(const char *tmp, long deadline_ms) {
@@ -337,6 +356,9 @@ static int cs_worker_run(const char *tmp, long deadline_ms) {
         }
     }
     ck(u11_scan && u11_load && u11_alw && u11_walk, "U11-inloop-scan-parse-walk-deadline");
+    ck(cs_link_refused(tmp, "/outside", deadline_ms), "U12-manifested-absolute-link-refused");
+    ck(cs_link_refused(tmp, "../../outside", deadline_ms), "U13-manifested-parent-escape-refused");
+    ck(cs_link_refused(tmp, "../alias/../outside", deadline_ms), "U14-manifested-alias-traversal-refused");
     /* U12: restore writable modes, verify recursive cleanup rc and deadline */
     int cl_ok = !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0600, 0700) &&
                 !sy_remove_all(tmp) && !sy_exists(tmp);

@@ -113,6 +113,27 @@ static int wa_paths(const char *common, const char *owner, const char *top, char
            cx_fmt(archive, 1200, "%s/unisacc-%s-%s.ledger", common, kind, owner);
 }
 
+/* The lifecycle command must not strand a local or mirrored scope or
+   invalidate a historical adoption. This is a read-only eligibility check. */
+int wa_move_empty(const char *common, const char *owner, const char *top, const char *old,
+                  const char *target) {
+    char path[1200], receipt[1200], archive[1200];
+    sy_stat_t st;
+    if (cx_fmt(path, sizeof path, "%s/build", top)) return 0;
+    int state = sy_lstat(path, &st);
+    if (state != -ENOENT && (state || st.kind != 'd')) return 0;
+    if (cx_fmt(path, sizeof path, "%s/build/deferred-gates.tsv", top) ||
+        sy_lstat(path, &st) != -ENOENT) return 0;
+    const char *scopes[]={old,target};
+    for (int i=0;i<2;i++) {
+        if (wa_paths(common,owner,scopes[i],receipt,archive) ||
+            sy_lstat(receipt,&st)!=-ENOENT || sy_lstat(archive,&st)!=-ENOENT) return 0;
+    }
+    wa_receipt proof;
+    return !wa_check(common, old, 0, 0, 0, &proof) &&
+           !wa_check(common, target, 0, 0, 0, &proof);
+}
+
 static int wa_render(char *line, size_t cap, const char *owner, const char *new_top,
                      const wa_receipt *proof) {
     return cx_fmt(line, cap, "WORKTREE_ADOPT\t%s\t%s\t%s\t%ld\t%s\t%s\n",
@@ -150,6 +171,39 @@ static int wa_git(const char *top, const char *verb, const char *option, const c
     int ok = !rc && out && n > 1 && out[n - 1] == '\n' && tx_same(out, n - 1, expected, strlen(expected));
     if (out) mm_free(out);
     return ok;
+}
+
+static int wa_admin_backlink(const char *admin, const char *top) {
+    char path[1300], expected[1100];
+    unsigned char *bytes=0; int64_t n=0;
+    if (cx_fmt(path,sizeof path,"%s/gitdir",admin) || cx_fmt(expected,sizeof expected,"%s/.git\n",top)) return 0;
+    int ok=wa_read(path,&bytes,&n)==1 && tx_same((const char *)bytes,n,expected,strlen(expected));
+    mm_free(bytes);
+    return ok;
+}
+
+/* An empty first move leaves no adoption receipt. Git retains its original
+ * administrative leaf even after both worktree moves and branch renames. */
+static int wa_empty_first_move(const char *root,const char *common,const char *owner,
+                               const char *old,const char *new_top) {
+    if (strrchr(new_top,'/')[1]!='w') return 0;
+    char *argv[]={"git","-C",(char *)new_top,"rev-parse","--absolute-git-dir",0};
+    char actual[1200], admin[1200], prior[1024], receipt[1200], archive[1200];
+    char *out=0; size_t n=0; sy_stat_t st; wa_receipt proof;
+    int rc=cx_runv_timeout(argv,5,&out,&n);
+    int copied=!rc && out && n>1 && out[n-1]=='\n' && !tx_copy(actual,sizeof actual,out,n-1);
+    mm_free(out);
+    if (!copied || strpbrk(actual,"\t\r\n")) return 0;
+    const char *leaf=strrchr(actual,'/');
+    if (!leaf || !leaf[1] || cx_fmt(admin,sizeof admin,"%s/worktrees/%s",common,leaf+1) ||
+        !tx_eqz(actual,admin) || sy_lstat(admin,&st) || st.kind!='d' ||
+        cx_fmt(prior,sizeof prior,"%s/.claude/worktrees/%s",root,leaf+1)) return 0;
+    if (!wa_path(root,owner,prior,old)) return 0;
+    if (!wa_admin_backlink(admin,new_top)) return 0;
+    if (!tx_eqz(prior,new_top) && sy_lstat(prior,&st)!=-ENOENT) return 0;
+    if (wa_check(common,prior,0,0,0,&proof)) return 0;
+    return !wa_paths(common,owner,old,receipt,archive) &&
+           sy_lstat(receipt,&st)==-ENOENT && sy_lstat(archive,&st)==-ENOENT;
 }
 
 static int wa_refuse(const char *reason) {
@@ -208,12 +262,15 @@ int wa_adopt(const char *root, const char *owner, const char *old, const char *n
         !wa_git(new_top, "rev-parse", "--path-format=absolute", "--git-common-dir", common) ||
         !wa_git(new_top, "symbolic-ref", "HEAD", 0, branch))
         return wa_refuse("worktree-identity");
+    int empty_first_move=0;
     if (!wa_git(new_top, "rev-parse", "--absolute-git-dir", 0, admin)) {
         wa_receipt previous;
         if (strrchr(new_top, '/')[1] != 'w' || wa_load(common, owner, old, &previous) != 1 ||
             cx_fmt(admin, sizeof admin, "%s/worktrees/%s", common, strrchr(previous.old, '/') + 1) ||
-            !wa_git(new_top, "rev-parse", "--absolute-git-dir", 0, admin))
-            return wa_refuse("worktree-identity");
+            !wa_git(new_top, "rev-parse", "--absolute-git-dir", 0, admin)) {
+            if (!wa_empty_first_move(root,common,owner,old,new_top)) return wa_refuse("worktree-identity");
+            empty_first_move=1;
+        }
     }
     if (wa_paths(common, owner, new_top, receipt, archive) ||
         cx_fmt(build, sizeof build, "%s/build", new_top) ||
@@ -229,6 +286,10 @@ int wa_adopt(const char *root, const char *owner, const char *old, const char *n
     if (sy_lockf(fd, 1, 0)) {
         if (sy_close(fd)) return wa_refuse("lock-close");
         return wa_refuse("lock-held");
+    }
+    if (empty_first_move && !wa_empty_first_move(root,common,owner,old,new_top)) {
+        sy_close(fd);
+        return wa_refuse("worktree-identity");
     }
     wa_receipt proof;
     int known = wa_load(common, owner, new_top, &proof);

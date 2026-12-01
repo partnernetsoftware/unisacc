@@ -1028,7 +1028,37 @@ int main(int argc, char **argv) {
         free(wb);
     }
 
-
+    /* Plan-time admission uses measured MiB and preserves the width in the plan. */
+    {
+        const int cpus[] = {16, 16, 2, 16, 16};
+        const int budgets[] = {6144, 16384, 16384, 16384, 512};
+        const int widths[] = {6, 8, 2, 3, 0};
+        const char *names[] = {"lane-plan-memory-bound", "lane-plan-eight-cap",
+                               "lane-plan-cpu-bound", "lane-plan-explicit-cap",
+                               "lane-plan-insufficient-memory-refused"};
+        for (int i = 0; i < 5; i++) {
+            char dest[CPD_PW], wp[CPD_PW], header[64], marker[128];
+            if (cx_fmt(dest, sizeof dest, "%s/plan-memory-%d", work, i) ||
+                cx_fmt(wp, sizeof wp, "%s/windows.tsv", dest) ||
+                cx_fmt(cmd, sizeof cmd,
+                       "UNISACC_PRERUN_NCPU=%d sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- "
+                       "plan --ids-file '%s' --out '%s' --window-memory-mib %d 1024%s",
+                       cpus[i], cwd, cwd, ids421, dest, budgets[i], i == 3 ? " --window-lanes 3" : ""))
+                return 2;
+            int rc = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
+            if (!widths[i]) {
+                ck(rc == 2 && ckk_has(out, CPD_OUT, "reason=invalid-window-memory-mib") &&
+                   sy_exists(wp) == 0, names[i]);
+                continue;
+            }
+            size_t wn = 0;
+            char *wb = cx_read(wp, &wn);
+            int ok = !cx_fmt(header, sizeof header, "# window-lanes=%d\n", widths[i]) &&
+                !cx_fmt(marker, sizeof marker, "PRERUN_LANE_PLAN\tlanes=%d\tnproc=%d\t", widths[i], cpus[i]);
+            ck(ok && rc == 0 && wb && rows_have(wb, wn, header) && ckk_has(out, CPD_OUT, marker), names[i]);
+            free(wb);
+        }
+    }
 
     /* (2) run with mock runner: prebuild-self + --resume + stop after 2 retries with raw line */
     char rdir[CPD_PW], mock[CPD_PW], sids[CPD_PW];
@@ -1370,6 +1400,24 @@ int main(int argc, char **argv) {
            ckk_has(out, CPD_OUT, "PRERUN_PLAN\ttotal=12\twindows=5\t"),
            "plan-times-and-priority: priority stays first and normal waves fit the 22s budget");
         if (ck_failures() != prior && wb) printf("PLAN_DETAIL\n%.*s", (int)wn, wb);
+        free(wb);
+
+        if (cx_fmt(tpdir, sizeof tpdir, "%s/plan-work-cap", work) ||
+            cx_fmt(cmd, sizeof cmd,
+                "sh '%s/unisacc.com' '%s' -- plan --ids-file '%s' --times-file '%s' --priority-file '%s' --out '%s' --win-size 8 --warmup 2 --normal-jobs 8 --parallel-work-ms 45000",
+                cwd, pd_p5, tids, tfile, pfile, tpdir)) return 2;
+        rc = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
+        if (cx_fmt(wp, sizeof wp, "%s/windows.tsv", tpdir)) return 2;
+        wn = 0;
+        wb = (char *)cx_read(wp, &wn);
+        ck(rc == 0 && wb &&
+           rows_have(wb, wn, "W0000\t1\twarmup\t2\tw1,w2\n") &&
+           rows_have(wb, wn, "W0001\t8\tnormal\t2\tb10,b9\n") &&
+           rows_have(wb, wn, "W0002\t8\tnormal\t2\tb1,b2\n") &&
+           rows_have(wb, wn, "W0003\t8\tnormal\t3\tb3,b4,b5\n") &&
+           rows_have(wb, wn, "W0004\t8\tnormal\t3\tb6,b7,b8\n") &&
+           ckk_has(out, CPD_OUT, "parallel_work_limit_ms=45000"),
+           "plan-parallel-work-cap: split eight-job waves without dropping any batch");
         free(wb);
     }
 

@@ -12,6 +12,7 @@
 #pragma unisa use sys.env
 #pragma unisa use sys.time
 #pragma unisa use sys.posix
+#pragma cx use sys.sha
 #pragma unisa use text.text
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
@@ -141,20 +142,99 @@ static int pred_y2_fail_row_refused(const char *tool_dir) {
     return rc != 0 && has("missing-exec-7-Y2-done") && has("BLOCKED:thaw-freeze");
 }
 
+static const char *const backup_roles[] = {
+    "chain/heartbeat.tsv", "chain/chain-run.tsv", "chain/exit.tsv", "chain/bg.log",
+    "chain/ape-final/unisacc-next.com", "prerun/supervise.log", "prerun/strict-final.tsv"
+};
+
+static const char *backup_input_root(const char *role, const char *chain_dir, const char *prerun_dir) {
+    return tx_prefix(role, tx_len(role, 100), "chain/", 6) ? chain_dir : prerun_dir;
+}
+
+static int same_backup_manifest(const char *path, const char *expected, size_t n) {
+    size_t actual_n = 0;
+    char *actual = cx_read(path, &actual_n);
+    int same = actual && tx_same(actual, actual_n, expected, n);
+    mm_free(actual);
+    return same;
+}
+
+static int fixture_backup(int argc, char **argv) {
+    const char *version = 0, *repo = 0, *backup = 0, *chain_dir = 0, *prerun_dir = 0;
+    int verify = 0;
+    for (int i = 3; i < argc; i++) {
+        const char *opt = argv[i];
+        if (tx_eqz(opt, "--verify")) { verify = 1; continue; }
+        if (i + 1 >= argc) return 2;
+        const char *value = argv[++i];
+        if (tx_eqz(opt, "--version")) version = value;
+        else if (tx_eqz(opt, "--repo")) repo = value;
+        else if (tx_eqz(opt, "--backup-dir")) backup = value;
+        else if (tx_eqz(opt, "--chain-dir")) chain_dir = value;
+        else if (tx_eqz(opt, "--prerun-dir")) prerun_dir = value;
+        else return 2;
+    }
+    if (!version || !repo || !backup || (!verify && (!chain_dir || !prerun_dir))) return 2;
+    char manifest[16384] = "# role_rel\tbackup_path\tsha256\tbytes\n";
+    size_t used = (size_t)tx_len(manifest, sizeof manifest);
+    char mirror_dir[1100], mirror[1200], receipt[1200], nested[1200];
+    if (cx_fmt(mirror_dir, sizeof mirror_dir, "%s/release/evidence/%s", repo, version) ||
+        cx_fmt(mirror, sizeof mirror, "%s/backup-evidence.tsv", mirror_dir) ||
+        cx_fmt(receipt, sizeof receipt, "%s/backup-evidence.tsv", backup)) return 2;
+    if (!verify &&
+        (cx_fmt(nested, sizeof nested, "%s/chain/ape-final", backup) || sy_mkdir_all(nested, 0700) ||
+         cx_fmt(nested, sizeof nested, "%s/prerun", backup) || sy_mkdir_all(nested, 0700))) return 2;
+    for (int i = 0; i < 7; i++) {
+        const char *role = backup_roles[i];
+        char src[1200], dst[1200], sha[65];
+        if (cx_fmt(dst, sizeof dst, "%s/%s", backup, role)) return 2;
+        const char *input = dst;
+        if (!verify) {
+            const char *base = backup_input_root(role, chain_dir, prerun_dir);
+            if (cx_fmt(src, sizeof src, "%s/%s", base, role + tx_chr(role, tx_len(role, 100), '/') + 1)) return 2;
+            input = src;
+        }
+        size_t bytes = 0;
+        char *contents = cx_read(input, &bytes);
+        if (!contents || !bytes) { mm_free(contents); return 2; }
+        cx_sha256_hex(contents, bytes, sha);
+        int rc = verify ? 0 : sy_write_atomic(dst, contents, bytes, 0644);
+        mm_free(contents);
+        if (rc || cx_fmt(manifest + used, sizeof manifest - used,
+                         "%s\t%s\t%s\t%zu\n", role, dst, sha, bytes)) return 2;
+        used += (size_t)tx_len(manifest + used, sizeof manifest - used);
+    }
+    if (verify) {
+        if (!same_backup_manifest(receipt, manifest, used) || !same_backup_manifest(mirror, manifest, used)) return 2;
+        printf("BACKUP_VERIFY\tPASS\tversion=%s\tfiles=7\trepo=%s\n", version, repo);
+    } else {
+        if (sy_mkdir_all(mirror_dir, 0700) || sy_write_atomic(receipt, manifest, used, 0644) ||
+            sy_write_atomic(mirror, manifest, used, 0644)) return 2;
+        printf("BACKUP_EVIDENCE\tOK\tversion=%s\tfiles=7\tdir=%s\n", version, backup);
+    }
+    return 0;
+}
+
+static int seed_chain(void) {
+    char self[1100], image[1100], script[1400], dir[1100], path[1200];
+    if (sy_self_path(self, sizeof self) < 0 || cx_fmt(image, sizeof image, "%s/fake-chain-backup", root) ||
+        sy_copy(tx_prefix(self, tx_len(self, sizeof self), "/memfd:", 7) ? "/proc/self/exe" : self, image, 0700) ||
+        cx_fmt(script, sizeof script,
+               "#!/bin/sh\ncase \"$1\" in\n backup-evidence) exec '%s' --fixture-backup \"$@\";;\n"
+               " mark-version-seq) exit 0;;\n *) exit 2;;\nesac\n", image) ||
+        sy_write_atomic(chain, script, tx_len(script, sizeof script), 0700) ||
+        cx_fmt(dir, sizeof dir, "%s/ape-final", cdir) || sy_mkdir_all(dir, 0700)) return 2;
+    for (int i = 0; i < 7; i++) {
+        const char *role = backup_roles[i];
+        if (cx_fmt(path, sizeof path, "%s/%s", backup_input_root(role, cdir, pdir),
+                   role + tx_chr(role, tx_len(role, 100), '/') + 1) ||
+            cx_write(path, role, (size_t)tx_len(role, 100))) return 2;
+    }
+    return 0;
+}
+
 static int seed_ok_bins(void) {
     char cmd[8000];
-    if (cx_fmt(cmd, sizeof cmd,
-        "printf '#!/bin/sh\\n"
-        "echo CHAIN_FAKE\\n"
-        "for a in \"$@\"; do\\n"
-        "  case \"$a\" in\\n"
-        "    --verify) echo \"BACKUP_VERIFY\\tPASS\\tversion=9.9.9\\tfiles=7\"; exit 0;;\\n"
-        "    --dry) echo MARK_DRY; exit 0;;\\n"
-        "    --commit) echo MARK_COMMIT; exit 0;;\\n"
-        "  esac\\n"
-        "done\\n"
-        "exit 0\\n' > '%s' && chmod 700 '%s'", chain, chain)) return 2;
-    if (ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10) != 0) return 2;
     if (cx_fmt(cmd, sizeof cmd,
         "printf '#!/bin/sh\\necho MET\\nexit 0\\n' > '%s' && chmod 700 '%s' && "
         "printf '#!/bin/sh\\necho DAY\\nexit 0\\n' > '%s' && chmod 700 '%s' && "
@@ -207,6 +287,8 @@ static int seed_ok_bins(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 2 && tx_eqz(argv[1], "--fixture-backup") && tx_eqz(argv[2], "backup-evidence"))
+        return fixture_backup(argc, argv);
     int part_b = argc == 2 && tx_eqz(argv[1], "--part-b");
     int no_mut = (argc >= 2 && tx_eqz(argv[1], "--no-mutants"));
     char cmd[6000]; int rc; long now;
@@ -234,32 +316,8 @@ int main(int argc, char **argv) {
         cx_fmt(ape997, sizeof ape997, "%s/ape_997.com", root)) return 2;
     sy_mkdir_all(ev, 0700); sy_mkdir_all(cdir, 0700); sy_mkdir_all(pdir, 0700); sy_mkdir_all(bdir, 0700);
 
+    if (seed_chain()) return 2;
     if (!part_b) {
-        if (cx_fmt(cmd, sizeof cmd,
-            "cat > '%s' <<'EOF'\n"
-            "#!/bin/sh\n"
-            "test \"$1\" = backup-evidence || exit 2\n"
-            "shift\n"
-            "while test $# -gt 0; do\n"
-            " case \"$1\" in\n"
-            " --verify) verify=yes; shift;;\n"
-            " --chain-dir) chain_dir=$2; shift 2;;\n"
-            " --prerun-dir) prerun_dir=$2; shift 2;;\n"
-            " --backup-dir) backup_dir=$2; shift 2;;\n"
-            " *) shift 2;;\n"
-            " esac\n"
-            "done\n"
-            "test \"$backup_dir\" = '%s' || exit 2\n"
-            "if test \"$verify\" = yes; then\n"
-            " test -f \"$backup_dir/backup-evidence.tsv\" || { echo 'REFUSE BACKUP_EVIDENCE missing-manifest path=fixture' >&2; exit 2; }\n"
-            " printf 'BACKUP_VERIFY\\tPASS\\tfiles=7\\n'\n"
-            "else\n"
-            " test \"$chain_dir\" = '%s' && test \"$prerun_dir\" = '%s' || exit 2\n"
-            " touch \"$backup_dir/backup-evidence.tsv\" && printf 'BACKUP_EVIDENCE\\tOK\\tfiles=7\\n'\n"
-            "fi\n"
-            "EOF\n",
-            chain, bdir, cdir, pdir)) return 2;
-        if (ckk_sh_t("backup-fixture", cmd, out, (int)sizeof out, 10) != 0) return 2;
         rc = run_rp_raw("run --version 9.9.9 --dry --step 3");
         ck(rc != 0 && has("backup-evidence-verify"), "backup-dry-refuses-missing-manifest");
         rc = run_rp_raw("run --version 9.9.9 --execute --step 3");
@@ -655,6 +713,32 @@ int main(int argc, char **argv) {
     if (cx_fmt(cmd, sizeof cmd, "chmod 644 '%s/build/freeze.tsv'", root)) return 2;
     (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
 
+    char freeze_path[950];
+    size_t freeze_n = 0, state_n = 0;
+    if (cx_fmt(freeze_path, sizeof freeze_path, "%s/build/freeze.tsv", root)) return 2;
+    char *freeze_before = (char *)cx_read(freeze_path, &freeze_n);
+    int state_exists = sy_exists(stf);
+    char *state_before = state_exists == 1 ? (char *)cx_read(stf, &state_n) : 0;
+    if (!freeze_before || state_exists < 0 || (state_exists == 1 && !state_before)) return 2;
+    const char *dry_thaw[] = {"thaw --version 9.9.9 --dry", "run --version 9.9.9 --dry --step 8"};
+    const char *dry_checks[] = {"dry-thaw-keeps-freeze", "dry-run-step-8-keeps-freeze"};
+    for (int i = 0; i < 2; i++) {
+        rc = run_rp_raw(dry_thaw[i]);
+        size_t after_n = 0;
+        char *after = (char *)cx_read(freeze_path, &after_n);
+        size_t after_state_n = 0;
+        char *after_state = state_exists ? (char *)cx_read(stf, &after_state_n) : 0;
+        ck(rc == 0 && has("POST_STEP\t8\tthaw-freeze\tOK\tdry-ready-to-thaw") &&
+           after && tx_same(freeze_before, freeze_n, after, after_n) &&
+           (state_exists ? after_state && tx_same(state_before, state_n, after_state, after_state_n)
+                         : sy_exists(stf) == 0),
+           dry_checks[i]);
+        mm_free(after_state);
+        mm_free(after);
+    }
+    mm_free(freeze_before);
+    mm_free(state_before);
+
     /* (g) Matching 9.9.9 root + real Y2 -> thaw exits 0, writes Y2; re-run already-thawed-verified */
     rc = run_rp_raw("thaw --version 9.9.9 --execute");
     ck(rc == 0 && has("POST_THAW_GATE\tPASS\t9.9.9-FREEZE") &&
@@ -667,6 +751,13 @@ int main(int argc, char **argv) {
     ck(rc == 0 && has("POST_STEP\t8\tthaw-freeze\tOK\talready-thawed-verified"), "b4c-already-thawed-verified-passes");
 
     /* (h) Full E2E: stale 9.9.8 root + active 9.9.9-FREEZE -> Step 5 auto-upgrades -> Step 8 thaws -> DONE */
+    char backup_receipt[1200], backup_mirror[1200];
+    if (cx_fmt(backup_receipt, sizeof backup_receipt, "%s/backup-evidence.tsv", bdir) ||
+        cx_fmt(backup_mirror, sizeof backup_mirror, "%s/release/evidence/9.9.9/backup-evidence.tsv", root)) return 2;
+    int receipt_state = sy_exists(backup_receipt), mirror_state = sy_exists(backup_mirror);
+    if (receipt_state < 0 || mirror_state < 0 ||
+        (receipt_state == 1 && sy_unlink(backup_receipt)) ||
+        (mirror_state == 1 && sy_unlink(backup_mirror))) return 2;
     if (cx_fmt(cmd, sizeof cmd, "printf '# freeze\\n9.9.9-FREEZE\\t2026-11-26\\tfreeze-test\\n' > '%s/build/freeze.tsv'", root)) return 2;
     (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
     seed_root_files(ape998, "");

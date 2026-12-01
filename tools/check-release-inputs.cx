@@ -1,0 +1,168 @@
+/* tools/check-release-inputs.cx -- offline tests for tools/release-inputs.cx.
+ * No hardcoded /tmp, no PATH cx/timeout dependency; uses fsx_scratch + ./tools/bound 15 sh ./unisacc.com.
+ */
+#pragma cx use fsx.fs
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.sha
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void check_eq(const char *name, long got, long want) {
+    if (got == want) g_pass++;
+    else { g_fail++; fprintf(stderr, "FAIL %s: got=%ld want=%ld\n", name, got, want); }
+}
+
+static void check_has(const char *name, const char *out, const char *needle) {
+    long ol = tx_len(out, 4095), nl = tx_len(needle, 128), i;
+    int ok = 0;
+    if (nl > 0 && ol >= nl) {
+        for (i = 0; i <= ol - nl; i++) {
+            if (mm_same(out + i, needle, nl)) { ok = 1; break; }
+        }
+    }
+    check_eq(name, ok, 1);
+}
+
+static int run_ri(const char *a1, const char *a2, const char *a3, const char *a4,
+                  const char *a5, const char *a6, const char *a7, const char *a8,
+                  char *out, int cap) {
+    char pbuf[64];
+    cx_fmt(pbuf, sizeof pbuf, "%s/%s", ".", "unisacc.com");
+    const char *prod = pbuf;
+    char *av[16];
+    int k = 0;
+    av[k++] = "./tools/bound";
+    av[k++] = "15";
+    av[k++] = "sh";
+    av[k++] = (char *)prod;
+    av[k++] = "tools/release-inputs.cx";
+    av[k++] = "--";
+    if (a1) av[k++] = (char *)a1;
+    if (a2) av[k++] = (char *)a2;
+    if (a3) av[k++] = (char *)a3;
+    if (a4) av[k++] = (char *)a4;
+    if (a5) av[k++] = (char *)a5;
+    if (a6) av[k++] = (char *)a6;
+    if (a7) av[k++] = (char *)a7;
+    if (a8) av[k++] = (char *)a8;
+    av[k] = 0;
+    int cut = 0;
+    return sy_run(av, out, cap, &cut);
+}
+
+static void mk_file(const char *root, const char *rel, const char *body) {
+    char p[1024];
+    if (fsx_join(p, sizeof p, root, rel) >= 0) fsx_write(p, body, tx_len(body, 4096), 0644);
+}
+
+int main(void) {
+    char dir[1024], out[4096];
+    int sh = 0;
+    if (fsx_scratch(&sh, "ri-chk") < 0) return 2;
+    const char *root = fsx_scratch_dir(sh);
+    if (!root) { fsx_scratch_drop(sh); return 2; }
+
+    if (fsx_join(dir, sizeof dir, root, "release") >= 0) sy_mkdir(dir, 0755);
+    if (fsx_join(dir, sizeof dir, root, "release/evidence") >= 0) sy_mkdir(dir, 0755);
+    if (fsx_join(dir, sizeof dir, root, "release/evidence/9.9.9") >= 0) sy_mkdir(dir, 0755);
+    if (fsx_join(dir, sizeof dir, root, "tests") >= 0) sy_mkdir(dir, 0755);
+
+    /* 1. Instantiate template for 9.9.9 */
+    char tpath[1024];
+    fsx_join(tpath, sizeof tpath, root, "release/inputs-9.9.9.tsv");
+    check_eq("inst-rc", run_ri("--instantiate", "--version", "9.9.9", "--template", "release/inputs-template.tsv", "--out", tpath, 0, out, 4095), 0);
+    check_has("inst-ok", out, "INSTANTIATED");
+
+    /* Populate only pre-exec files first (leave pre-exec-opt ratchets.txt & evidence-rows.tsv absent) */
+    mk_file(root, "release/candidate.tsv", "ver\t9.9.9\n");
+    mk_file(root, "release/evidence/v9.9.9-strict-final.tsv", "batch\tPASS\n");
+    mk_file(root, "release/evidence/9.9.9/expected-fail.tsv", "batch\texpected\treason\nb1\tprior=abc\texpires=9.9.9 evidence=prior-b1.tsv\n");
+    mk_file(root, "release/evidence/9.9.9/prior-b1.tsv", "b1\tFAIL\n");
+    mk_file(root, "release/evidence/9.9.9/expected-unmeasured.tsv", "batch\treason\n");
+    mk_file(root, "release/notes-9.9.9.md", "# notes\n");
+    mk_file(root, "release/rollback.txt", "rollback\n");
+    mk_file(root, "tests/split-parents.tsv", "p\n");
+    mk_file(root, "cxroot.tsv", "CXROOT1\n");
+
+    /* 2. --phase pre-exec passes even before exec outputs exist (and with optional ratchets/evidence-rows absent) */
+    check_eq("pre-ok-rc", run_ri("--check", "--version", "9.9.9", "--phase", "pre-exec", "--repo", root, 0, out, 4095), 0);
+    check_has("pre-ok-row", out, "rows=10");
+
+    /* 2b. Missing prior leaf referenced by expected-fail.tsv evidence= -> refused */
+    char leafp[1024];
+    fsx_join(leafp, sizeof leafp, root, "release/evidence/9.9.9/prior-b1.tsv");
+    sy_unlink(leafp);
+    check_eq("leaf-miss-rc", run_ri("--check", "--version", "9.9.9", "--phase", "pre-exec", "--repo", root, 0, out, 4095), 1);
+    check_has("leaf-miss-reason", out, "reason=missing-prior-leaf");
+    mk_file(root, "release/evidence/9.9.9/prior-b1.tsv", "b1\tFAIL\n");
+
+    /* 3. --phase all refuses missing exec outputs */
+    check_eq("all-miss-rc", run_ri("--check", "--version", "9.9.9", "--repo", root, 0, 0, 0, out, 4095), 1);
+    check_has("all-miss-reason", out, "reason=missing-input");
+
+    /* Populate exec files -> all passes */
+    mk_file(root, "release/evidence/9.9.9/INDEX.tsv", "item\n");
+    mk_file(root, "release/evidence/9.9.9/prior-expected-fail.tsv", "p\n");
+    mk_file(root, "release/evidence/9.9.9/draft-readback.txt", "ok\n");
+    mk_file(root, "release/evidence/9.9.9/ci-123.json", "{}\n");
+    mk_file(root, "release/evidence/9.9.9/public-readback.txt", "ok\n");
+    mk_file(root, "release/evidence.tsv", "e\n");
+    mk_file(root, "release/decision.txt", "d\n");
+
+    check_eq("all-ok-rc", run_ri("--check", "--version", "9.9.9", "--repo", root, 0, 0, 0, out, 4095), 0);
+    check_has("all-ok-row", out, "rows=17");
+
+    /* 4. Version mismatch refused */
+    check_eq("ver-mis-rc", run_ri("--check", "--version", "0.1.17", "--repo", root, "--table", tpath, 0, out, 4095), 1);
+    check_has("ver-mis-reason", out, "reason=version-mismatch");
+
+    /* 5. Empty file refused */
+    mk_file(root, "release/decision.txt", "");
+    check_eq("empty-rc", run_ri("--check", "--version", "9.9.9", "--repo", root, 0, 0, 0, out, 4095), 1);
+    check_has("empty-reason", out, "reason=empty-file");
+    mk_file(root, "release/decision.txt", "d\n");
+
+    /* 6. Directory in place of file refused */
+    char decp[1024];
+    fsx_join(decp, sizeof decp, root, "release/decision.txt");
+    sy_unlink(decp);
+    sy_mkdir(decp, 0755);
+    check_eq("dir-rc", run_ri("--check", "--version", "9.9.9", "--repo", root, 0, 0, 0, out, 4095), 1);
+    check_has("dir-reason", out, "reason=not-regular-file");
+    sy_rmdir(decp);
+    mk_file(root, "release/decision.txt", "d\n");
+
+    /* 7. Row-count mismatch refused */
+    char short_t[1024];
+    fsx_join(short_t, sizeof short_t, root, "release/inputs-9.9.9.tsv");
+    fsx_write(short_t, "phase\tpath\tstation\tcommand\tdigest\npre-exec\tcxroot.tsv\ts\tc\t-\n", 63, 0644);
+    check_eq("rowcnt-rc", run_ri("--check", "--version", "9.9.9", "--phase", "pre-exec", "--repo", root, 0, out, 4095), 1);
+    check_has("rowcnt-reason", out, "reason=row-count-mismatch");
+
+    /* 8. Digest mismatch refused */
+    const char *bad_dig = "phase\tpath\tstation\tcommand\tdigest\n"
+        "pre-exec\trelease/candidate.tsv\ts\tc\t0000000000000000000000000000000000000000000000000000000000000000\n"
+        "pre-exec\trelease/evidence/v9.9.9-strict-*.tsv\ts\tc\t-\n"
+        "pre-exec\trelease/evidence/9.9.9/expected-fail.tsv\ts\tc\t-\n"
+        "pre-exec\trelease/evidence/9.9.9/expected-unmeasured.tsv\ts\tc\t-\n"
+        "pre-exec-opt\trelease/evidence/9.9.9/ratchets.txt\ts\tc\t-\n"
+        "pre-exec-opt\trelease/evidence/9.9.9/evidence-rows.tsv\ts\tc\t-\n"
+        "pre-exec\trelease/notes-9.9.9.md\ts\tc\t-\n"
+        "pre-exec\trelease/rollback.txt\ts\tc\t-\n"
+        "pre-exec\ttests/split-parents.tsv\ts\tc\t-\n"
+        "pre-exec\tcxroot.tsv\ts\tc\t-\n";
+    fsx_write(short_t, bad_dig, tx_len(bad_dig, 4096), 0644);
+    check_eq("dig-rc", run_ri("--check", "--version", "9.9.9", "--phase", "pre-exec", "--repo", root, 0, out, 4095), 1);
+    check_has("dig-reason", out, "reason=digest-mismatch");
+
+    fsx_scratch_drop(sh);
+    printf("CHECK_RELEASE_INPUTS\tpass=%d\tfail=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

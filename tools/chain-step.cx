@@ -56,6 +56,7 @@
 #pragma unisa use cxlib.shamemo
 #pragma unisa use cxlib.limits
 #pragma unisa use cxlib.chainroot
+#pragma cx use cxlib.chainsnaplock
 #pragma unisa use cxlib.chaincall
 #pragma unisa use sys.posix
 #pragma unisa use cxlib.envcompat
@@ -499,39 +500,35 @@ static int cs_snap(const char *rev, const char *out) {
     brief[10] = 0;
     /* 快照目录只经 cxlib.chainroot cr_snap 取得(HOME/.cache/unisacc/chains/snap/REV10-根摘要8位),
        不在 ROOT/out 下;旧合同的 OUT 参数已撤,给了就拒绝。 */
-    char stage[4400], owner[4400], lock[4400], root[4400], identity[9000], hash[65];
+    char stage[4400], owner[4400], root[4400], identity[9000], hash[65];
     if (out) cs_die("snap takes REV only; the snapshot directory comes from chainroot", out);
     if (sy_realpath(".", root, sizeof root) < 0 || cr_snap(root, brief, 1, dir, sizeof dir)) cs_die("snap chainroot path", brief);
-    if (cx_fmt(stage,sizeof stage,"%s.partial",dir) || cx_fmt(owner,sizeof owner,"%s.owner",stage) || cx_fmt(lock,sizeof lock,"%s.lock",stage)) cs_die("path",dir);
-    int lockfd=sy_open(lock,O_RDWR|O_CREAT,0600);
-    if(lockfd<0 || sy_flock(lockfd,2|4)) cs_die("snapshot live owner",dir);
-    struct stat st;
-    if(!lstat(stage,&st) && !S_ISDIR(st.st_mode)) cs_die("partial is not a real directory",stage);
-    if(!lstat(dir,&st) && !S_ISDIR(st.st_mode)) cs_die("snapshot is not a real directory",dir);
-    cs_sha("unisacc.com.build.json",hash);
-    if(cx_fmt(identity,sizeof identity,"chain-snap-v1\nroot=%s\nrev=%s\nproduct=%s\n",root,full,hash)) cs_die("identity",dir);
-    char launcher_hash[65]; cs_sha("unisacc.com",launcher_hash);
-    long identity_at=strlen(identity);
-    cs_puts(identity,sizeof identity,&identity_at,launcher_hash);
-    cs_puts(identity,sizeof identity,&identity_at,"\n");
-    if (cx_fmt(mark, sizeof mark, "%s/.release-rev", dir)) cs_die("path", dir);
-    char *old=cs_load(mark,&n);
-    if(old) {
-        if(n!=40 || memcmp(old,full,40)) cs_die("snapshot revision mismatch",dir);
-        free(old);
-        char receipt[4400],actual[65],product[4400];
-        if(cx_fmt(receipt,sizeof receipt,"%s/.chain-snap",dir)) cs_die("path",dir);
-        old=cs_load(receipt,&n);
-        if(!old || n!=(long)strlen(identity) || memcmp(old,identity,n)) cs_die("snapshot identity mismatch or legacy format; quarantine explicitly",dir);
-        free(old);
-        if(cx_fmt(product,sizeof product,"%s/unisacc.com",dir)) cs_die("path",dir);
-        cs_sha(product,actual);if(strcmp(actual,launcher_hash))cs_die("snapshot launcher mismatch",dir);
-        if(cx_fmt(product,sizeof product,"%s/unisacc.com.build.json",dir)) cs_die("path",dir);
-        cs_sha(product,actual);if(strcmp(actual,hash))cs_die("snapshot build record mismatch",dir);
+    if (cx_fmt(stage, sizeof stage, "%s.partial", dir) ||
+        cx_fmt(owner, sizeof owner, "%s.owner", stage) ||
+        csl_identity(root, full, identity, sizeof identity)) cs_die("snapshot identity", dir);
+    long deadline = sy_now_ms() + 2000;
+    int lockfd = csl_take(dir, full, 1, deadline);
+    if (lockfd < 0) cs_die("snapshot reader lock refused", dir);
+    int ready = csl_status(dir, root, full, identity);
+    if (ready == 0) {
         sy_close(lockfd);
-        sy_printf("CHAIN\tsnap\treused=%s\trev=%.10s\n",dir,full); return 0;
+        lockfd = csl_take(dir, full, 2, deadline);
+        if (lockfd < 0) cs_die("snapshot writer lock refused", dir);
+        ready = csl_status(dir, root, full, identity);
     }
-    if(sy_exists(dir)) cs_die("unowned snapshot requires explicit quarantine",dir);
+    if (ready < 0) cs_die("snapshot identity mismatch or legacy format; quarantine explicitly", dir);
+    if (ready == 1) {
+        sy_close(lockfd);
+        sy_printf("CHAIN\tsnap\treused=%s\trev=%.10s\n", dir, full);
+        return 0;
+    }
+    struct stat st;
+    if (!lstat(stage, &st) && !S_ISDIR(st.st_mode)) cs_die("partial is not a real directory", stage);
+    if (sy_exists(dir) != 0) cs_die("unowned snapshot requires explicit quarantine", dir);
+    cs_sha("unisacc.com.build.json", hash);
+    char launcher_hash[65];
+    cs_sha("unisacc.com", launcher_hash);
+    char *old;
     old=cs_load(owner,&n);
     if(old && (n!=(long)strlen(identity)||memcmp(old,identity,n))) cs_die("partial snapshot identity mismatch",stage);
     if(!old && sy_exists(stage)) cs_die("unowned partial snapshot",stage);
@@ -556,7 +553,7 @@ static int cs_snap(const char *rev, const char *out) {
     }
     free(old);
     /* No second cold compilation of release-build inside the 90-second snap child. */
-    char *cp[]={"cp","-a","unisacc.com","unisacc.com.build.json",stage,0};
+    char *cp[]={"cp","-L","unisacc.com","unisacc.com.build.json",stage,0};
     if(cs_run(cp,".")) cs_die("copy product",stage);
     if(sy_exists("unisacc.com.dev")) {
         char devdest[4400];
@@ -565,6 +562,11 @@ static int cs_snap(const char *rev, const char *out) {
         char *dev[]={"cp","-a","unisacc.com.dev",stage,0};
         if(cs_run(dev,".")) cs_die("copy split product",stage);
     }
+    if (sy_exists("ape-receipt.txt") == 1) {
+        char *receipt_copy[] = {"cp", "-L", "ape-receipt.txt", stage, 0};
+        if (cs_run(receipt_copy, ".")) cs_die("copy split receipt", stage);
+    }
+    if (csl_copy_tape(root, stage)) cs_die("copy tape pair", stage);
     char copied[4400],copied_hash[65];
     if(cx_fmt(copied,sizeof copied,"%s/unisacc.com",stage)) cs_die("path",stage);
     cs_sha(copied,copied_hash);if(strcmp(copied_hash,launcher_hash))cs_die("copied launcher identity changed",stage);
@@ -573,7 +575,7 @@ static int cs_snap(const char *rev, const char *out) {
     char receipt[4400];
     if(cx_fmt(receipt,sizeof receipt,"%s/.chain-snap",stage)) cs_die("path",stage);
     cs_save(receipt,identity,strlen(identity));
-    if(sy_rename(stage,dir)) cs_die("publish snapshot",dir);
+    if(csl_status(stage, root, full, identity) != 1 || sy_rename(stage,dir)) cs_die("publish snapshot",dir);
     if(sy_unlink(owner)) cs_die("owner unlink",owner);
     sy_close(lockfd);
     sy_printf("CHAIN\tsnap\tfile=%s\trev=%.10s\n", dir, full);

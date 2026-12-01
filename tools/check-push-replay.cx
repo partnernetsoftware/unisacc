@@ -12,6 +12,7 @@
 #pragma unisa use text.text
 
 static int failed;
+static int64_t published_deadline;
 static char origin[4200], repo[4200], parent[4096], source[4096], product[4200];
 static char push_image[4300], commit_image[4300], sync_image[4300], cli_image[4300];
 
@@ -25,7 +26,13 @@ static void setup_error(const char *what) {
 }
 static int run(const char *cwd,char **args,np_result *r) {
     char why[256]="";
-    if(np_run(args,cwd,0,52,r,why,sizeof why)||r->residue) {
+    int secs = 52;
+    if (published_deadline) {
+        int64_t now = sy_mono_ns();
+        if (now < 0 || published_deadline - now < 1000000000LL) return 124;
+        secs = (int)((published_deadline - now) / 1000000000LL);
+    }
+    if(np_run(args,cwd,0,secs,r,why,sizeof why)||r->residue) {
         fprintf(stderr,"CHECK_PUSH_REPLAY_CHILD\t%s\t%s\n",args[0],why);
         return 2;
     }
@@ -1117,8 +1124,206 @@ static void exact_parent(void) {
     np_free(&r);
 }
 
+static long published_freeze_until;
+
+static void published_freeze_row(char row[160], const char *frozen) {
+    if (cx_fmt(row, 160, "0.1.16-FREEZE\t%s\tcc\t%ld\tsrc\n", frozen, published_freeze_until))
+        setup_error("published freeze row");
+}
+
+static int published_worker(const char *worker, const char *caller, char *tip,
+                            const char *frozen, const char *expected_main, np_result *r) {
+    char deadline[32], row[160], sha[65], expiry[32];
+    int64_t now = sy_mono_ns();
+    int64_t end = now + 15000000000LL;
+    if (end > published_deadline) end = published_deadline;
+    if (now < 0 || end - now < 5000000000LL || cx_fmt(deadline, sizeof deadline, "%lld", (long long)end) ||
+        sy_setenv("DEVSVC_OWNER", caller, 1)) setup_error("published worker arguments");
+    char *v[] = {(char *)worker, repo, repo, repo, deadline, "--push-owner", "cc",
+                 "--promote-published", "v0.1.16", (char *)frozen, (char *)expected_main, sha, expiry, tip, 0};
+    if (frozen) {
+        published_freeze_row(row, frozen);
+        file("build/freeze.tsv", row, 0600);
+        if (sy_sha256_hex(row, strlen(row), sha) || cx_fmt(expiry, sizeof expiry, "%ld", published_freeze_until))
+            setup_error("published approval carrier");
+    } else { v[7] = tip; v[8] = 0; }
+    return run(repo, v, r);
+}
+
+static void published_ff(const char *worker, const char *core) {
+    char old[41], frozen[41], candidate[41], version[41], fresh[41], observed[41], other[4400], merge_tip[41];
+    char freeze_path[4400], build[4400];
+    published_freeze_until = sy_wall_s() + 120;
+    if (cx_fmt(other, sizeof other, "%s/other-origin", parent) ||
+        cx_fmt(build, sizeof build, "%s/build", repo) || sy_mkdir_all(build, 0700) ||
+        cx_fmt(freeze_path, sizeof freeze_path, "%s/build/freeze.tsv", repo)) setup_error("published fixture paths");
+    file(".git/info/exclude", "/build/freeze.tsv\n", 0644);
+    char *seed[] = {"git", "push", "-q", "origin", "HEAD:refs/heads/main", 0};
+    char *second[] = {"git", "init", "-q", "--bare", "-b", "main", other, 0};
+    char *seed_other[] = {"git", "push", "-q", other, "HEAD:refs/heads/main", 0};
+    check_setup(repo, seed); check_setup(parent, second); check_setup(repo, seed_other);
+    git_oid(repo, "HEAD", old);
+    file("frozen-base.txt", "frozen candidate\n", 0644); commit("freeze base");
+    git_oid(repo, "HEAD", frozen);
+    if (tx_eqz(frozen, old)) setup_error("independent freeze and remote main inputs");
+
+    char *side[] = {"git", "switch", "-qc", "legacy-side", 0};
+    check_setup(repo, side);
+    file("legacy-side.txt", "version side\n", 0644); commit("side");
+    char *back[] = {"git", "switch", "-q", "main", 0};
+    check_setup(repo, back);
+    char *merge[] = {"git", "merge", "-q", "--no-ff", "-m", "Merge branch main", "legacy-side", 0};
+    check_setup(repo, merge);
+    git_oid(repo, "HEAD", merge_tip);
+    file("evidence.txt", "release evidence\n", 0644); commit("evidence");
+    git_oid(repo, "HEAD", candidate);
+    file("version-followup.txt", "version only\n", 0644); commit("version tip");
+    git_oid(repo, "HEAD", version);
+    char *to_candidate[] = {"git", "reset", "--hard", candidate, 0};
+    char *fake[] = {"git", "update-ref", "refs/remotes/origin/v0.1.16", version, 0};
+    char version_spec[100], unofficial_spec[100];
+    if (cx_fmt(version_spec, sizeof version_spec, "%s:refs/heads/v0.1.16", version) ||
+        cx_fmt(unofficial_spec, sizeof unofficial_spec, "%s:refs/heads/v/unofficial", version))
+        setup_error("version refspecs");
+    char *unofficial[] = {"git", "push", "-q", "origin", unofficial_spec, 0};
+    char *publish[] = {"git", "push", "-q", "origin", version_spec, 0};
+    check_setup(repo, to_candidate); check_setup(repo, fake); check_setup(repo, unofficial);
+    file(".git/hooks/pre-push", "#!/bin/sh\nprintf 'PUBLISHED_FIXTURE_HOOK\\n' >&2\n", 0700);
+    np_result r = {0};
+    int rc = published_worker(worker, "cc", candidate, frozen, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-proof") && !has(&r, "PUBLISHED_FIXTURE_HOOK") &&
+           tx_eqz(observed, old), "published-local-tracking-and-unofficial-ref-refused");
+    np_free(&r);
+    check_setup(repo, publish);
+
+    char *split[] = {"git", "config", "remote.origin.pushurl", other, 0};
+    char *unsplit[] = {"git", "config", "--unset", "remote.origin.pushurl", 0};
+    check_setup(repo, split);
+    rc = published_worker(worker, "cc", candidate, frozen, old, &r);
+    git_oid(other, "refs/heads/main", observed);
+    char main_observed[41];
+    git_oid(origin, "refs/heads/main", main_observed);
+    expect(rc == 1 && has(&r, "reason=published-proof") && tx_eqz(observed, old) && tx_eqz(main_observed, old),
+           "published-proof-must-use-push-endpoint");
+    np_free(&r); check_setup(repo, unsplit);
+
+    rc = published_worker(worker, "cdx", candidate, frozen, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-mode-or-owner") && tx_eqz(observed, old),
+           "published-non-integrator-refused");
+    np_free(&r);
+
+    rc = published_worker(worker, "cc", candidate, 0, 0, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=unowned-pending") && tx_eqz(observed, old),
+           "published-ordinary-worker-entry-keeps-ownership");
+    np_free(&r);
+    char *drift[] = {"git", "update-ref", "refs/heads/main", merge_tip, old, 0};
+    char *restore[] = {"git", "update-ref", "refs/heads/main", old, merge_tip, 0};
+    check_setup(origin, drift);
+    rc = published_worker(worker, "cc", candidate, frozen, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-base-moved") && tx_eqz(observed, merge_tip),
+           "published-drifted-but-still-ancestor-main-refused");
+    np_free(&r); check_setup(origin, restore);
+
+    char side_oid[41];
+    git_oid(repo, "refs/heads/legacy-side", side_oid);
+    rc = published_worker(worker, "cc", candidate, side_oid, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-proof") && tx_eqz(observed, old),
+           "published-independent-freeze-base-must-be-on-first-parent-line");
+    np_free(&r);
+    char *to_side[] = {"git", "reset", "--hard", side_oid, 0};
+    check_setup(repo, to_side);
+    rc = published_worker(worker, "cc", side_oid, frozen, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-proof") && tx_eqz(observed, old),
+           "published-second-parent-is-not-release-line");
+    np_free(&r); check_setup(repo, to_candidate);
+
+    file("unowned-gap.txt", "new gap\n", 0644); commit("unowned gap");
+    file("unpublished-tip.txt", "new tip\n", 0644); commit("unpublished tip");
+    git_oid(repo, "HEAD", fresh);
+    rc = published_worker(worker, "cc", fresh, frozen, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-proof") && tx_eqz(observed, old),
+           "published-ancestor-does-not-authorize-new-tail");
+    np_free(&r); check_setup(repo, to_candidate);
+
+    file(".git/hooks/pre-push", "#!/bin/sh\nprintf 'PUBLISHED_FIXTURE_HOOK_REFUSE\\n' >&2\nexit 1\n", 0700);
+    rc = published_worker(worker, "cc", candidate, frozen, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-pre-push-hook") &&
+           has(&r, "PUBLISHED_FIXTURE_HOOK_REFUSE") && tx_eqz(observed, old),
+           "published-real-hook-still-refuses");
+    np_free(&r);
+
+    file(".git/hooks/pre-push", "#!/bin/sh\n"
+         "rm -- build/freeze.tsv || exit 1\n"
+         "printf 'PUBLISHED_FIXTURE_REVOKED_IN_HOOK\\n' >&2\n", 0700);
+    rc = published_worker(worker, "cc", candidate, frozen, old, &r);
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 1 && has(&r, "reason=published-release-approval-changed") &&
+           has(&r, "PUBLISHED_FIXTURE_REVOKED_IN_HOOK") && sy_exists(freeze_path) == 0 &&
+           tx_eqz(observed, old), "published-revocation-after-real-hook-refuses");
+    np_free(&r);
+
+    file(".git/hooks/pre-push", "#!/bin/sh\nprintf 'PUBLISHED_FIXTURE_HOOK\\n'\n", 0700);
+    if (!core) rc = published_worker(worker, "cc", candidate, frozen, old, &r);
+    else {
+        char launcher[4400], row[160];
+        isolate_cli();
+        if (cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", repo) || sy_unlink(launcher) ||
+            sy_setenv("DEVSVC_SELF_BIN", core, 1) || sy_setenv("PUBLISHED_FIXTURE_WORKER", worker, 1))
+            setup_error("published CLI fixture");
+        file("unisacc.com", "#!/bin/sh\n"
+             "[ \"$1\" = tools/push-replay.cx ] && [ \"$2\" = -- ] || exit 2\n"
+             "shift 2\nexec \"$PUBLISHED_FIXTURE_WORKER\" \"$@\"\n", 0700);
+        char *start[] = {(char *)core, "start", "--ttl", "60", "--idle", "30", 0};
+        char *entry[] = {(char *)core, "git", "push", candidate, "--promote-published", "v0.1.16", old, 0};
+        char *stop[] = {(char *)core, "stop", 0};
+        check_setup(repo, start);
+        rc = run(repo, entry, &r);
+        git_oid(origin, "refs/heads/main", observed);
+        expect(rc == 1 && has(&r, "reason=published-release-approval") && tx_eqz(observed, old),
+               "published-cli-refuses-without-active-approval");
+        np_free(&r);
+        if (cx_fmt(row, sizeof row, "0.1.17-FREEZE\t%s\tcc\t%ld\tsrc\n", frozen, published_freeze_until))
+            setup_error("wrong-version approval control");
+        file("build/freeze.tsv", row, 0600);
+        rc = run(repo, entry, &r);
+        git_oid(origin, "refs/heads/main", observed);
+        expect(rc == 1 && has(&r, "reason=published-release-approval") && tx_eqz(observed, old),
+               "published-cli-refuses-same-owner-wrong-version");
+        np_free(&r);
+        published_freeze_row(row, frozen);
+        file("build/freeze.tsv", row, 0600);
+        rc = run(repo, entry, &r);
+        check_setup(repo, stop);
+    }
+    git_oid(origin, "refs/heads/main", observed);
+    expect(rc == 0 && has(&r, "PUSH_REPLAY_PUBLICATION\tref=refs/heads/v0.1.16") &&
+           has(&r, "PUBLISHED_FIXTURE_HOOK") && has(&r, "GIT_PUSH\trc=0") && tx_eqz(observed, candidate),
+           "published-version-descendant-authorizes-fast-forward");
+    np_free(&r);
+    git_oid(origin, "refs/heads/v0.1.16", observed);
+    expect(tx_eqz(observed, version), "published-version-ref-unchanged");
+}
+
 int main(int argc,char **argv) {
     const char *svc=0,*which=0,*root=".";
+    if((argc==3 || (argc==4 && argv[3][0]=='/')) && tx_eqz(argv[1],"--published-ff") && argv[2][0]=='/') {
+        if (sy_realpath(root, source, sizeof source) < 0 ||
+            cx_fmt(product, sizeof product, "%s/unisacc.com", source)) return 2;
+        int64_t now = sy_mono_ns();
+        if (now < 0) return 2;
+        published_deadline = now + 50000000000LL;
+        prepare();
+        published_ff(argv[2], argc == 4 ? argv[3] : 0);
+        return finish();
+    }
     if(argc==2)which=argv[1];
     else if(argc==3&&argv[2][0]=='/'&&(tx_eqz(argv[1],"--registered-lane")||tx_eqz(argv[1],"--version-lanes"))){which=argv[1];svc=argv[2];}
     else if(argc>=3&&argc<=4&&argv[2][0]=='/'){root=argv[1];svc=argv[2];if(argc==4)which=argv[3];}

@@ -67,6 +67,7 @@
 #pragma unisa use cxlib.chainrunproc
 #pragma unisa use cxlib.limits
 #pragma unisa use cxlib.chainroot
+#pragma cx use cxlib.chainsnaplock
 #pragma unisa use cxlib.chaincall
 #pragma unisa use cxlib.exitclass
 #pragma unisa use cxlib.awpath
@@ -96,6 +97,8 @@ static long seg_end_ms; static int segment_s, segments, max_segments, owed;
 static char memo_path[4400], memo_id[65]; static int memo_derived;
 static int amortize_jobs=1;
 static const char *tools_root_arg;
+static long snapshot_end_ms;
+static int snapshot_reader_fd = -1;
 static char g_tools_root[4400], g_tools_root_mode[32];
 /* The group names are cxlib.chaincall's: the same list candidate-chain accepts as a group target. */
 static const char *jobs_group(const char *id) { return ccp_group_of(id); }
@@ -809,92 +812,112 @@ static void record_candidate_tool_receipt(const char *rev, const char *src_path,
               tr, mode, shash, native_sha ? native_sha : "-");
 }
 
-static int ensure_rev_snapshot(const char *rev, char *snap_out, size_t snap_cap) {
-    char root_abs[4400], mark[4400], rec[4400], stage[4400], owner[4400], lock[4400];
-    char bjson[4400], lpath[4400], jhash[65], lhash[65], identity[9000], cmd[14000];
-    size_t n = 0;
-    char *old = 0;
-    if (sy_realpath(".", root_abs, sizeof root_abs) < 0) return -1;
-    if (cr_snap(root_abs, rev, 1, snap_out, (long)snap_cap)) return -1;
-    if (cx_fmt(mark, sizeof mark, "%s/.release-rev", snap_out) ||
-        cx_fmt(rec, sizeof rec, "%s/.chain-snap", snap_out)) return -1;
-    old = cx_read(mark, &n);
-    if (old) {
-        int ok = (n == 40 && !memcmp(old, rev, 40));
-        free(old);
-        if (ok && sy_exists(rec) == 1) return 0;
+/* fd is intentionally held to process teardown, after the last child is reaped.
+   CLOEXEC prevents unrelated execs from extending this segment's lease. */
+static int snapshot_read_lock(const char *root, const char *rev, const char *snap,
+                              const char *identity) {
+    int fd = csl_take(snap, rev, 1, snapshot_end_ms);
+    if (fd < 0) return fd;
+    int ready = csl_status(snap, root, rev, identity);
+    if (ready == 1) {
+        snapshot_reader_fd = fd;
+        return 1;
     }
-    if (sy_exists(".git") == 0) return -1;
-    if (cx_fmt(bjson, sizeof bjson, "%s/unisacc.com.build.json", root_abs) ||
-        cx_fmt(lpath, sizeof lpath, "%s/unisacc.com", root_abs)) return -1;
-    if (file_sha256_hex(bjson, jhash) || file_sha256_hex(lpath, lhash)) return -1;
-    if (cx_fmt(identity, sizeof identity, "chain-snap-v1\nroot=%s\nrev=%s\nproduct=%s\n%s\n",
-               root_abs, rev, jhash, lhash)) return -1;
-    if (cx_fmt(stage, sizeof stage, "%s.partial", snap_out) ||
-        cx_fmt(owner, sizeof owner, "%s.owner", stage) ||
-        cx_fmt(lock, sizeof lock, "%s.lock", stage)) return -1;
-    int lockfd = sy_open(lock, O_RDWR | O_CREAT, 0600);
-    if (lockfd < 0 || sy_flock(lockfd, 2)) { if (lockfd >= 0) sy_close(lockfd); return -1; }
-    old = cx_read(mark, &n);
-    if (old) {
-        int ok = (n == 40 && !memcmp(old, rev, 40));
-        free(old);
-        sy_close(lockfd);
-        return ok ? 0 : -1;
-    }
-    if (sy_exists(snap_out) != 0) { sy_close(lockfd); return -1; }
-    if (cx_write(owner, identity, strlen(identity))) { sy_close(lockfd); return -1; }
-    if (cx_fmt(cmd, sizeof cmd,
-               "rm -rf '%s' '%s.archive' && mkdir -p '%s' && "
-               "git archive --format=tar -o '%s.archive' '%s' && "
-               "tar -xf '%s.archive' -C '%s' && rm -f '%s.archive' && "
-               "cp -a '%s/unisacc.com' '%s/unisacc.com.build.json' '%s/' && "
-               "if [ -e '%s/unisacc.com.dev' ]; then cp -a '%s/unisacc.com.dev' '%s/'; fi",
-               stage, stage, stage, stage, rev, stage, stage, stage,
-               root_abs, root_abs, stage, root_abs, root_abs, stage)) {
-        sy_close(lockfd);
-        return -1;
-    }
-    char *shv[] = {"/bin/sh", "-c", cmd, 0};
-    pr_result r;
-    int trc = pr_run("snap-prepare", shv, root_abs, 0, phase_bound, &r);
-    int bad = trc || r.rc || r.residue;
-    pr_free(&r);
-    if (bad) {
-        (void)sy_unlink(owner);
-        sy_close(lockfd);
-        return -1;
-    }
-    char smark[4400], srec[4400];
-    if (cx_fmt(smark, sizeof smark, "%s/.release-rev", stage) ||
-        cx_fmt(srec, sizeof srec, "%s/.chain-snap", stage) ||
-        cx_write(smark, rev, 40) ||
-        cx_write(srec, identity, strlen(identity)) ||
-        sy_rename(stage, snap_out)) {
-        (void)sy_unlink(owner);
-        sy_close(lockfd);
-        return -1;
-    }
-    (void)sy_unlink(owner);
-    sy_close(lockfd);
-    return 0;
+    sy_close(fd);
+    if (ready < 0) sy_eprintf("REFUSE\tsnapshot-identity-mismatch\tpath=%s\trev=%s\n", snap, rev);
+    return ready == 0 ? 0 : -EINVAL;
 }
 
-static int resolve_tools_root(const char *rev) {
-    char snap_dir[4400];
-    if (g_tools_root[0]) return 0;
-    if (!ensure_rev_snapshot(rev, snap_dir, sizeof snap_dir) && sy_exists(snap_dir) == 1) {
-        cx_fmt(g_tools_root, sizeof g_tools_root, "%s", snap_dir);
-        cx_fmt(g_tools_root_mode, sizeof g_tools_root_mode, "%s", "snapshot");
-        return 0;
+static int ensure_rev_snapshot(const char *root, const char *rev, const char *snap) {
+    char stage[4400], owner[4400], identity[9000], cmd[14000];
+    if (csl_identity(root, rev, identity, sizeof identity)) return -EINVAL;
+    int status = snapshot_read_lock(root, rev, snap, identity);
+    if (status != 0) return status == 1 ? 0 : status;
+    if (sy_exists(".git") != 1 || cx_fmt(stage, sizeof stage, "%s.partial", snap) ||
+        cx_fmt(owner, sizeof owner, "%s.owner", stage)) return -EINVAL;
+    int fd = csl_take(snap, rev, 2, snapshot_end_ms);
+    if (fd < 0) return fd;
+    status = csl_status(snap, root, rev, identity);
+    int build_rc = status < 0 ? -EINVAL : 0;
+    if (status == 0) {
+        long left = (snapshot_end_ms - sy_now_ms()) / 1000;
+        int bound = left < phase_bound ? (int)left : phase_bound;
+        if (bound < 1) build_rc = -ETIMEDOUT;
+        else if (cx_write(owner, identity, strlen(identity)) ||
+                 cx_fmt(cmd, sizeof cmd,
+                        "rm -rf '%s' '%s.archive' && mkdir -p '%s' && "
+                        "git archive --format=tar -o '%s.archive' '%s' && "
+                        "tar -xf '%s.archive' -C '%s' && rm -f '%s.archive' && "
+                        "cp -L '%s/unisacc.com' '%s/unisacc.com.build.json' '%s/' && "
+                        "if [ -e '%s/unisacc.com.dev' ]; then cp -a '%s/unisacc.com.dev' '%s/'; fi && "
+                        "if [ -f '%s/ape-receipt.txt' ]; then cp -L '%s/ape-receipt.txt' '%s/'; fi",
+                        stage, stage, stage, stage, rev, stage, stage, stage,
+                        root, root, stage, root, root, stage, root, root, stage)) build_rc = -EINVAL;
+        else {
+            char mark[4400], rec[4400];
+            char *shv[] = {"/bin/sh", "-c", cmd, 0};
+            pr_result r;
+            int trc = pr_run("snap-prepare", shv, root, 0, bound, &r);
+            if (trc || r.rc || r.residue) build_rc = r.timed_out ? -ETIMEDOUT : -EINVAL;
+            pr_free(&r);
+            if (!build_rc && (csl_copy_tape(root, stage) ||
+                cx_fmt(mark, sizeof mark, "%s/.release-rev", stage) ||
+                cx_fmt(rec, sizeof rec, "%s/.chain-snap", stage) ||
+                cx_write(mark, rev, 40) || cx_write(rec, identity, strlen(identity)) ||
+                csl_status(stage, root, rev, identity) != 1 || sy_rename(stage, snap)))
+                build_rc = -EINVAL;
+        }
+        (void)sy_unlink(owner);
     }
-    if (!cr_snap(".", rev, 0, snap_dir, sizeof snap_dir) && sy_exists(snap_dir) == 1) {
-        cx_fmt(g_tools_root, sizeof g_tools_root, "%s", snap_dir);
-        cx_fmt(g_tools_root_mode, sizeof g_tools_root_mode, "%s", "snapshot");
+    sy_close(fd);
+    if (build_rc) return build_rc;
+    /* Another writer can win the interval between exclusive and shared. Recheck
+       all metadata before allowing any consumer to read the returned path. */
+    status = snapshot_read_lock(root, rev, snap, identity);
+    return status == 1 ? 0 : (status < 0 ? status : -EINVAL);
+}
+
+static int resolve_tools_root(const char *rev, int bind_tools, int force) {
+    char root[4400], snap[4400], managed[4400], base[4400];
+    sy_stat_t st;
+    if (sy_realpath(".", root, sizeof root) < 0 || cr_snap(root, rev, 0, snap, sizeof snap) ||
+        cr_base(root, base, sizeof base) || cx_fmt(managed, sizeof managed, "%s/snap/", base)) return -EINVAL;
+    int using_snap = g_tools_root[0] && tx_eqz(g_tools_root, snap);
+    if (g_tools_root[0] && !using_snap &&
+        (!strcmp(g_tools_root_mode, "snapshot") || !strncmp(g_tools_root, managed, strlen(managed))))
+        return -EINVAL;
+    if (!force && !using_snap && (g_tools_root[0] || sy_lstat(snap, &st) == -ENOENT))
         return 0;
+    if (snapshot_reader_fd >= 0) return 0;
+    if (cr_snap(root, rev, 1, snap, sizeof snap)) return -EINVAL;
+    int rc = ensure_rev_snapshot(root, rev, snap);
+    if (!rc && bind_tools && !g_tools_root[0] &&
+        (cx_fmt(g_tools_root, sizeof g_tools_root, "%s", snap) ||
+         cx_fmt(g_tools_root_mode, sizeof g_tools_root_mode, "%s", "snapshot"))) return -EINVAL;
+    return rc;
+}
+
+static int snapshot_block(const char *phase, int rc) {
+    return blocker(phase, rc == -ETIMEDOUT ? "snapshot-lock-timeout" : "snapshot-prepare-failed", 2);
+}
+
+static void snapshot_budget(long entered, long seconds) {
+    char file[4400];
+    path(file, "chain-run.budget");
+    snapshot_end_ms = entered + seconds * 1000;
+    if (segment_s && entered + (long)segment_s * 1000 < snapshot_end_ms)
+        snapshot_end_ms = entered + (long)segment_s * 1000;
+    int present = sy_exists(file);
+    if (present < 0) die("budget stat failed");
+    if (present == 1) {
+        size_t n = 0;
+        char *record = cx_read(file, &n);
+        long persisted = 0;
+        int ok = record && sscanf(record, "%ld ", &persisted) == 1 && persisted > 0;
+        free(record);
+        if (!ok) die("budget mismatch");
+        if (persisted < snapshot_end_ms) snapshot_end_ms = persisted;
     }
-    if (sy_exists(".git") != 0) return -1;
-    return 0;
 }
 
 static void print_chain_driver_diff(const char *rev) {
@@ -1229,15 +1252,9 @@ static int repin_tool(const char *rev, const char *tool, const char *reason) {
                 die("repin session identity");
             cx_fmt(g_tools_root, sizeof g_tools_root, "%s", id_tr);
             cx_fmt(g_tools_root_mode, sizeof g_tools_root_mode, "%s", had_id_mode ? id_mode : "snapshot");
-            if (!strcmp(g_tools_root_mode, "snapshot") && sy_exists(g_tools_root) != 1) {
-                char snap_dir[4400];
-                if (ensure_rev_snapshot(rev, snap_dir, sizeof snap_dir) || sy_exists(g_tools_root) != 1)
-                    return blocker("repin", "snapshot-prepare-failed", 2);
-            }
-        } else if (!g_tools_root[0]) {
-            if (resolve_tools_root(rev) < 0)
-                return blocker("repin", "snapshot-prepare-failed", 2);
         }
+        int rc = resolve_tools_root(rev, 1, !g_tools_root[0] && sy_exists(".git") == 1);
+        if (rc < 0) return snapshot_block("repin", rc);
     }
     path(native, is_runner ? "chain-run-native" : is_watch ? "chain-run-watch" : "chain-run-candidate");
     if (cx_fmt(pin, sizeof pin, "%s.pin", native) ||
@@ -1348,6 +1365,22 @@ int main(int argc,char **argv) {
     if(ccp_limits_load(&call_limits)) die("call limits");
     max_attempts=lim_int("attempts"); max_resumes=lim_int("resumes");
     widen_need=lim_int("width.recover.clean"); widen_max=lim_int("width.recover.max");
+    /* Narrow fixture entry. It uses the production snapshot acquisition and
+       waits for a real child before leaving the reader lease. */
+    if (argc >= 4 && tx_eqz(argv[1], "--snapshot-lock-fixture")) {
+        if (strlen(argv[2]) != 40 || argv[3][0] != '/') return 2;
+        snapshot_end_ms = sy_now_ms() + 2000;
+        if (resolve_tools_root(argv[2], 1, 1) < 0) {
+            sy_eprintf("snapshot-prepare-failed\n");
+            return 2;
+        }
+        pr_result r;
+        int rc = pr_run("snapshot-lock-fixture", argv + 3, 0, 0, 8, &r);
+        pr_echo(&r);
+        int ok = !rc && !r.rc && !r.residue;
+        pr_free(&r);
+        return ok ? 0 : 2;
+    }
     /* Explicit synthetic-only seam: same scheduler/inventory, no product preparation. */
     if(argc==5&&!strcmp(argv[1],"--partition-fixture")) {
         out=argv[2]; partition_work=out; end_ms=sy_now_ms()+30000;
@@ -1445,9 +1478,12 @@ int main(int argc,char **argv) {
     if(supervising) return supervise(argc,argv,extra<argc||!strcmp(argv[argc-1],"--")?extra-1:argc,runner);
     char lock[4400]; path(lock,"chain-run.lock"); int lockfd=sy_open(lock,O_RDWR|O_CREAT,0644);
     if(lockfd<0||sy_flock(lockfd,2|4)) die("runner already owns output");
+    snapshot_budget(entered, repin ? phase_bound : seconds);
     if (repin) return repin_tool(rev, repin, reason);
-    int snap_rc = 0;
-    if (!candidate && !g_tools_root[0]) snap_rc = resolve_tools_root(rev);
+    int git_root = sy_exists(".git");
+    if (git_root < 0) return snapshot_block("prepare-candidate", -EINVAL);
+    int snap_rc = resolve_tools_root(rev, !candidate, git_root == 1 || rehearse);
+    if (snap_rc < 0) return snapshot_block("prepare-candidate", snap_rc);
     char identity[16000],p[4400];
     int used=snprintf(identity,sizeof identity,"rev=%s\nmode=%s\ncandidate=%s\nctor=%s\nobjects=%s\npkg=%s\n",rev,rehearse?"rehearse":"full",candidate?candidate:"source",ctor?ctor:"-",objs?objs:"-",pkg?pkg:"-");
     if(used<0||(size_t)used>=sizeof identity) die("identity bound");
@@ -1549,9 +1585,6 @@ int main(int argc,char **argv) {
     }
     if (!(done("pack") && (lookup("compare") < 0 || done("compare")))) {
         char cand_compile_src[4500];
-        if (!g_tools_root[0] && !candidate && snap_rc < 0) {
-            return blocker("prepare-candidate", "snapshot-prepare-failed", 2);
-        }
         print_chain_driver_diff(rev);
         if (g_tools_root[0]) {
             if (cx_fmt(cand_compile_src, sizeof cand_compile_src, "%s/tools/candidate-chain.cx", g_tools_root))
