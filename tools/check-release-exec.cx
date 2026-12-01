@@ -40,6 +40,7 @@
 #pragma unisa use cxlib.netpack
 #pragma unisa use cxlib.outfmt
 #pragma unisa use cxlib.releasecandidate
+#pragma unisa use cxlib.commitpaths
 #pragma cx use cxlib.archiveidentity
 
 static int failed;
@@ -187,10 +188,52 @@ static int fake_gh(int argc, char **argv) {
     }
     return 3;
 }
+static int fake_commit_from(int argc, char **argv, const char *subject, int local_only) {
+    int opt = argi(argc, argv, "--whole-from");
+    if (opt < 0 || opt + 1 >= argc) return 2;
+    size_t n = 0;
+    char *bytes = cx_read(argv[opt + 1], &n);
+    char *paths[64], *add[68] = {"git", "add", "--"};
+    int count = bytes ? cp_parse(bytes, n, paths, 64) : -1;
+    if (count < 1) { free(bytes); return 2; }
+    for (int i = 0; i < count; i++) add[3 + i] = paths[i];
+    add[3 + count] = 0;
+    flog("whole-from", count, paths, 0);
+    char *commit[] = {"git", "-c", "commit.gpgsign=false", "commit", "-qm", (char *)subject, 0};
+    char *push[] = {"git", "push", "-q", "origin", "HEAD:main", 0};
+    int rc = sh(add, ".", 0, 0) || sh(commit, ".", 0, 0) || (!local_only && sh(push, ".", 0, 0));
+    free(bytes);
+    return rc;
+}
+
 static int fake_unisacc(int argc, char **argv) {
     char q[4400]; char *t;
     flog("unisacc", argc, argv, 3);
     if (argc < 4) return 3;
+    if (sy_env("CHECK_RX_INTEGRATOR")) {
+        int dev = tx_eqz(argv[3], "tools/devsvc.cx");
+        const char *owner = sy_env("UNISACC_INTEGRATOR");
+        if (dev && argi(argc, argv, "git") > 0) {
+            const char *service_owner = sy_env("DEVSVC_OWNER");
+            if (!owner || !tx_eqz(owner, "fixture-owner") || !service_owner ||
+                !tx_eqz(service_owner, owner) || sy_env("DEVSVC_DEV")) return 94;
+            int msg = argi(argc, argv, "-m");
+            const char *kind = msg < 0 ? "scoped-push" : strstr(argv[msg + 1], " Y2:") ? "scoped-y2" :
+                               has(argv[msg + 1], " Y1") ? "scoped-y1" : "scoped-x";
+            if (put(fdir, kind, "1")) return 94;
+        } else if (owner) {
+            put(fdir, "integrator-leaked", "1");
+            return 95;
+        }
+        if (dev && argi(argc, argv, "prebuild-self") > 0) {
+            char head[80];
+            char *rev[] = {"git", "rev-parse", "HEAD", 0};
+            if (sy_env("DEVSVC_DEV") || sh(rev, ".", head, sizeof head)) return 96;
+            if (sy_env("CHECK_RX_WRONG_PREPARED")) head[0] = head[0] == 'f' ? 'e' : 'f';
+            sy_printf("PREPARED\tkey=0123456789abcdef0123\tcommit=%s\n", head);
+            return 0;
+        }
+    }
     /* N4 fixture run cache: keyed by the tool path exactly as passed (as the product keys it) */
     if (argc >= 6 && tx_eqz(argv[4], "--") && (tx_eqz(argv[5], "warm") || tx_eqz(argv[5], "--list-steps"))) {
         char key[4400]; long i, n = tlen(argv[3]); int existed, uncached;
@@ -273,10 +316,24 @@ static int fake_unisacc(int argc, char **argv) {
             if(sh(add,".",0,0)||sh(commit,".",0,0)||sh(push,".",0,0))return 1;
         }
         if(mi>0 && mi+1<argc && has(argv[mi+1]," Y1")){
-            if(argi(argc,argv,"release/evidence/0.0.99/INDEX.tsv")<0 && argi(argc,argv,"release/evidence/0.0.85/INDEX.tsv")<0 && argi(argc,argv,"release/evidence/0.0.86/INDEX.tsv")<0)return 2;
-            for(int i=argi(argc,argv,"--whole")+1;i<argc && argv[i][0]!='-';i++){
-                sy_stat_t st;if(!sy_lstat(argv[i],&st) && st.kind=='d')return 2;
+            int opt = argi(argc, argv, "--whole-from");
+            if (opt < 0 || opt + 1 >= argc) return 2;
+            char *list = slurp(argv[opt + 1]);
+            if (!list) return 2;
+            char *paths[64];
+            int count = cp_parse(list, strlen(list), paths, 64);
+            if (count < 1) { free(list); return 2; }
+            flog("whole-from", count, paths, 0);
+            int index = 0;
+            for (int i = 0; i < count; i++) {
+                sy_stat_t st;
+                if (sy_lstat(paths[i], &st) || st.kind != 'f') { free(list); return 2; }
+                if (tx_eqz(paths[i], "release/evidence/0.0.99/INDEX.tsv")) index = 1;
             }
+            if (!index) { free(list); return 2; }
+            free(list);
+            if (sy_env("CHECK_RX_INTEGRATOR"))
+                return fake_commit_from(argc, argv, argv[mi + 1], 1) ? 2 : 124;
             sy_printf("Y1_FIXTURE_REGULAR_FILES\n");
             if (cx_fmt(q, sizeof q, "%s/y1-fail-before-commit", fdir)) return 2;
             if (sy_exists(q) == 1) return 1;
@@ -291,6 +348,9 @@ static int fake_unisacc(int argc, char **argv) {
                 return 124;
             }
         }
+        if (mi > 0 && mi + 1 < argc && strstr(argv[mi + 1], " Y2:") &&
+            sy_env("CHECK_RX_INTEGRATOR"))
+            return fake_commit_from(argc, argv, argv[mi + 1], 0);
         sy_printf("OK\tfake devsvc\n"); return 0;
     }
     if (tx_eqz(argv[3], "tools/release-decide.cx")) { cx_fmt(q, sizeof q, "%s/decision.txt", fdir); t = slurp(q); if (t) sy_printf("%s", t); free(t); return 0; }
@@ -320,6 +380,13 @@ static int fake_unisacc(int argc, char **argv) {
             if(sy_unlink(q) || put(fdir,"fresh-output-verified","yes"))return 2;
         }
         advance_main("advance-at-readback");
+        if (sy_env("CHECK_RX_Y2_PATHS")) {
+            for (int i = 0; i < 52; i++) {
+                char path[300];
+                if (cx_fmt(path, sizeof path, "release/evidence/0.0.99/y2-new-%02d.tsv", i) ||
+                    put(".", path, "new Y2 evidence\n")) return 2;
+            }
+        }
         cx_fmt(q, sizeof q, "%s/readback-fail", fdir);
         sy_printf("READBACK_STEP fake %s home=%s/cache sys=/ho" "me/fixture-user/out mac=/Us" "ers/mac-user/out\n", sy_exists(q) == 1 ? "FAIL" : "PASS", sy_env("HOME") ? sy_env("HOME") : "");
         sy_printf("{\"isDraft\":false}\n");
@@ -496,12 +563,19 @@ static char *candidate_input="release/candidate.tsv";
 static const char *rx_out_leaf = "xout";
 static int chain_waive = 0;
 static int receipt_home;
+static int integrator_fixture_paths, integrator_fixture_bad_receipt;
 static int rx(const char *a1, const char *a2, const char *a3, const char *tool) {
     char ex[4400], up[4400], tp[4400]; char *v[20]; int k = 0, rc; np_result r = {0}; char why[256];
     char *env[] = {pathenv, fakeenv, "HOME=/custom-home/tester", "DEVSVC_REPO_TABLE=/bogus/pinned/devsvc-repo.tsv", "DEVSVC_REPO_TABLE_PIN=HEAD:/bogus/pinned/devsvc-repo.tsv", "RELEASE_EXEC_POLL_MS=10", "RELEASE_EXEC_POLL_MAX=3", 0};
     char realenv[4200]; cx_fmt(realenv, sizeof realenv, "CHECK_RX_REAL=%s", root);
     char *env2[] = {pathenv, fakeenv, "HOME=/custom-home/tester", "DEVSVC_REPO_TABLE=/bogus/pinned/devsvc-repo.tsv", "DEVSVC_REPO_TABLE_PIN=HEAD:/bogus/pinned/devsvc-repo.tsv", "RELEASE_EXEC_POLL_MS=10", "RELEASE_EXEC_POLL_MAX=3", realenv, 0};
     char home[4400];
+    char *integrator_env[] = {pathenv, fakeenv, "HOME=/custom-home/tester",
+        "RELEASE_EXEC_POLL_MS=10", "RELEASE_EXEC_POLL_MAX=3", "CHECK_RX_INTEGRATOR=1",
+        "DEVSVC_DEV=1", "UNISACC_INTEGRATOR=untrusted-inherited", 0, 0, 0};
+    int extra = 8;
+    if (integrator_fixture_paths) integrator_env[extra++] = "CHECK_RX_Y2_PATHS=1";
+    if (integrator_fixture_bad_receipt) integrator_env[extra++] = "CHECK_RX_WRONG_PREPARED=1";
     if (receipt_home) {
         cx_fmt(home, sizeof home, "HOME=%s", td);
         env[2] = home; env2[2] = home;
@@ -517,7 +591,8 @@ static int rx(const char *a1, const char *a2, const char *a3, const char *tool) 
       if (chain_waive && !is_dry) { v[k++] = "--post-chain-merge"; v[k++] = "fixture-head-is-not-chain-rev"; } }
     v[k] = 0;
     out[0] = 0;
-    if (np_run(v, fx, tool ? env2 : env, 55, &r, why, sizeof why)) { np_free(&r); return 125; }
+    char **child_env = a1 && tx_eqz(a1, "--integrator") ? integrator_env : tool ? env2 : env;
+    if (np_run(v, fx, child_env, 55, &r, why, sizeof why)) { np_free(&r); return 125; }
     { size_t n = 0; for (size_t i = 0; i < r.outn && n + 1 < sizeof out; i++) out[n++] = r.out[i];
       for (size_t i = 0; i < r.errn && n + 1 < sizeof out; i++) out[n++] = r.err[i]; out[n] = 0; }
     rc = r.rc; np_free(&r);
@@ -960,6 +1035,60 @@ static void f_fixture(char *head, long cap) {
         git("rev-parse", "HEAD", 0, 0, 0, head, cap)) die("F fixture");
     free(current);
 }
+static int scoped_receipt(const char *name) {
+    char path[4400];
+    return !cx_fmt(path, sizeof path, "%s/%s", td, name) && sy_exists(path) == 1;
+}
+
+static void part_integrator(int mode) {
+    char head[128], row[400];
+    f_fixture(head, sizeof head);
+    if (mode == 1) {
+        for (int i = 0; i < 65; i++) {
+            char path[300];
+            if (cx_fmt(path, sizeof path, "release/evidence/0.0.99/unchanged-%02d.tsv", i) ||
+                put(fx, path, "fixture evidence\n")) die("Y2 unchanged inventory");
+        }
+        if (git("add", "--", "release/evidence/0.0.99", 0, 0, 0, 0) ||
+            put(td, "push-real", "1")) die("Y2 fixture inventory index");
+    }
+    if (cx_fmt(row, sizeof row, "0.0.99-FREEZE\t%s\tfixture-owner\t4102444800\tsrc release\n", fx_head) ||
+        put(fx, "build/freeze.tsv", row) ||
+        git("add", "--", "build/freeze.tsv", 0, 0, 0, 0) ||
+        git("commit", "-qm", "fixture freeze", 0, 0, 0, 0) ||
+        git("push", "origin", "main", 0, 0, 0, 0)) die("integrator fixture");
+    chain_waive = 1;
+    integrator_fixture_paths = mode == 1;
+    integrator_fixture_bad_receipt = mode == 2;
+    int rc = rx("--integrator", mode ? "fixture-owner" : "wrong-owner", 0, 0);
+    chain_waive = 0;
+    integrator_fixture_paths = integrator_fixture_bad_receipt = 0;
+    if (mode == 1) {
+        if (rc) sy_eprintf("integrator fixture rc=%d\n%s\n", rc, out);
+        ck(has(out, "RELEASE_EXEC\tDEVSVC\tPREPARED") && has(out, "GATE\t1\tX_PUSHED\tPASS") &&
+           scoped_receipt("scoped-x") && !scoped_receipt("integrator-leaked"), "integrator.x-scoped-and-pinned");
+        ck(scoped_receipt("scoped-y1") && scoped_receipt("scoped-push") &&
+           has(out, "GATE\t4\tY1_PUSHED\tPASS"), "integrator.y1-commit-and-recovery-push-scoped");
+        char changes[12000];
+        int gr = git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD", changes, sizeof changes);
+        int count = 0;
+        if (!gr && changes[0]) {
+            count = 1;
+            for (const char *p = changes; *p; p++) if (*p == '\n') count++;
+        }
+        ck(rc == 0 && scoped_receipt("scoped-y2") && !scoped_receipt("integrator-leaked") &&
+           count == 54 && has(changes, "y2-new-51.tsv") && !strstr(changes, "unchanged-") &&
+           !has(out, "ROLLBACK\t7\tRUN"), "integrator.y2-commits-54-of-at-least-65-without-rollback");
+    } else {
+        char *log = calls();
+        ck(rc == 2 && !scoped_receipt("scoped-x") && (!log || !has(log, "gh ")) &&
+           (mode == 2 ? strstr(out, "RELEASE_EXEC_GATE_DEVSVC_PREPARE") != 0 :
+            strstr(out, "RELEASE_EXEC_GATE_FREEZE_OWNER") != 0 && (!log || !has(log, "prebuild-self"))),
+           mode == 2 ? "integrator.wrong-worker-head-refused" : "integrator.wrong-owner-refused-before-write");
+        free(log);
+    }
+}
+
 static void part_f(void) {
     char head[128], ip[4500], *ix, *cl, want[400]; int rc;
     chain_waive = 0;
@@ -1976,6 +2105,26 @@ static void y1_prepare(void) {
         has_y1_receipt() || put(td, "calls.log", "")) die("Y1 pre-commit fixture");
 }
 
+static void part_y1_changed_paths(void) {
+    char leaf[300];
+    fixture(99, 0, 0, 1);
+    for (int i = 0; i < 65; i++) {
+        if (cx_fmt(leaf, sizeof leaf, "release/evidence/0.0.99/unchanged-%02d.tsv", i) ||
+            put(fx, leaf, "fixture evidence\n")) die("Y1 inventory fixture");
+    }
+    if (git("add", "--", "release/evidence/0.0.99", 0, 0, 0, 0) ||
+        git("commit", "-qm", "evidence inventory", 0, 0, 0, 0) ||
+        git("push", "-q", "origin", "HEAD:refs/heads/main", 0, 0, 0) ||
+        put(fx, "release/evidence/0.0.99/new-evidence.tsv", "new evidence\n") ||
+        put(td, "y1-fail-before-commit", "1")) die("Y1 changed fixture");
+    int rc = rx(0, 0, 0, 0);
+    char *log = calls();
+    ck(rc == 2 && has(out, y1_no_match) && log &&
+       strstr(log, "git commit -m v0.0.99 Y1") && strstr(log, "new-evidence.tsv") &&
+       !strstr(log, "unchanged-"), "Y1.omits-65-unchanged-evidence-files");
+    free(log);
+}
+
 static void y1_commit(const char *subject, int other_author) {
     char *a[] = {"git", "add", "--", "release/candidate.tsv", "release/evidence.tsv",
                  "release/decision.txt", "release/notes-0.0.99.md", "release/rollback.txt", 0};
@@ -2226,6 +2375,10 @@ int main(int argc, char **argv) {
     if (strchr(part, 'r')) part_r();
     if (strchr(part, 'f')) part_f();
     if (strchr(part, 'g')) part_g();
+    if (strchr(part, 'i')) part_integrator(1);
+    if (strchr(part, 'j')) part_integrator(0);
+    if (strchr(part, 'k')) part_y1_changed_paths();
+    if (strchr(part, 'l')) part_integrator(2);
     rmrf(td);
     sy_printf("CHECK_RELEASE_EXEC\t%s\tpart=%s\tfailed=%d\n", failed ? "FAIL" : "PASS", part, failed);
     return failed ? 1 : 0;

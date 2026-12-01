@@ -59,6 +59,7 @@
 #pragma unisa use text.fmt
 #pragma unisa use cxlib.netpack
 #pragma unisa use cxlib.releasecandidate
+#pragma unisa use cxlib.commitpaths
 #pragma unisa use cxlib.releaseseq
 #pragma unisa use cxlib.outfmt
 #pragma unisa use sys.posix
@@ -69,6 +70,7 @@
 #define REPO cand.repo
 static char checkout_product[260];
 static RcCandidate cand;
+static const char *release_integrator;
 static char here[4096], table[4096], layout[4096], outdir[4096], evdir[4400], strictp[4400], baseline[4096];
 static char indexp[4500], xsha[64], y1sha[64], runid[32], prevtag[64], timebuf[64];
 static int dry, redispatch, from_step = 1, cur_step, published, deferred;
@@ -228,6 +230,75 @@ static int tab_field(const char *l, long ll, int col, char *o, long cap) {
     while (i < ll && l[i] != '\t' && l[i] != '\r' && j + 1 < cap) o[j++] = l[i++];
     o[j] = 0;
     return 1;
+}
+
+static int integrator_name(const char *name) {
+    size_t n = strlen(name);
+    return n > 0 && n < 64 && strspn(name,
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == n;
+}
+
+/* Returns 0 for a checkout with no active row, 1 for a bound proof, -1 on refusal. */
+static int release_owner_proof(void) {
+    char bytes[16384], tracked[256], tag[80], base[64], owner[64], expiry[32], paths[1200], expected[80];
+    char *show_freeze[] = {"git", "--no-replace-objects", "show", "HEAD:build/freeze.tsv", 0};
+    if (run(show_freeze, 5, bytes, sizeof bytes)) {
+        char *lookup[] = {"git", "ls-tree", "HEAD", "--", "build/freeze.tsv", 0};
+        return !release_integrator && !run(lookup, 5, tracked, sizeof tracked) && !tracked[0] ? 0 : -1;
+    }
+    long at = 0, len, size = tlen(bytes);
+    const char *line;
+    int rows = 0;
+    while (line_next(bytes, size, &at, &line, &len)) {
+        if (!len || line[0] == '#') continue;
+        if (rows++ || !tab_field(line, len, 0, tag, sizeof tag) ||
+            !tab_field(line, len, 1, base, sizeof base) || !is_hex(base, 40) ||
+            !tab_field(line, len, 2, owner, sizeof owner) || !integrator_name(owner) ||
+            !tab_field(line, len, 3, expiry, sizeof expiry) ||
+            !tab_field(line, len, 4, paths, sizeof paths) || !paths[0] || tab_field(line, len, 5, tracked, sizeof tracked) ||
+            len != (long)(strlen(tag) + strlen(base) + strlen(owner) + strlen(expiry) + strlen(paths) + 4))
+            return -1;
+    }
+    if (!rows) return release_integrator ? -1 : 0;
+    if (!release_integrator || !tx_eqz(release_integrator, owner) ||
+        cx_fmt(expected, sizeof expected, "%s-FREEZE", cand.version) || !tx_eqz(expected, tag) ||
+        !expiry[0] || strlen(expiry) > 18 || strspn(expiry, "0123456789") != strlen(expiry) ||
+        atoll(expiry) <= sy_wall_s()) return -1;
+    char *follows_base[] = {"git", "--no-replace-objects", "merge-base", "--is-ancestor", base, cand.commit, 0};
+    char *contains_f[] = {"git", "--no-replace-objects", "merge-base", "--is-ancestor", cand.commit, "HEAD", 0};
+    return run(follows_base, 5, 0, 0) || run(contains_f, 5, 0, 0) ? -1 : 1;
+}
+
+static int release_git_act(char **argv) {
+    if (dry) return act(argv, 55, 0, 0);
+    int owner = release_owner_proof();
+    if (owner < 0) refuse("FREEZE_OWNER", "release git write requires the current candidate's live freeze owner");
+    if (!owner) return act(argv, 55, 0, 0);
+    char integ[96], devowner[96], *scoped[130];
+    int k = 0;
+    if (cx_fmt(integ, sizeof integ, "UNISACC_INTEGRATOR=%s", release_integrator) ||
+        cx_fmt(devowner, sizeof devowner, "DEVSVC_OWNER=%s", release_integrator)) die("integrator scope");
+    scoped[k++] = "env"; scoped[k++] = "-u"; scoped[k++] = "DEVSVC_DEV";
+    scoped[k++] = integ; scoped[k++] = devowner;
+    for (int i = 0; argv[i]; i++) {
+        if (k + 1 >= 130) die("release git argv");
+        scoped[k++] = argv[i];
+    }
+    scoped[k] = 0;
+    return act(scoped, 55, 0, 0);
+}
+
+static void prepare_release_worker(void) {
+    char receipt[256], head[64], ending[80];
+    char *rev[] = {"git", "rev-parse", "HEAD", 0};
+    char *warm[] = {"env", "-u", "DEVSVC_DEV", "sh", checkout_product, "tools/devsvc.cx", "--", "prebuild-self", 0};
+    if (run(rev, 5, head, sizeof head) || !is_hex(head, 40) ||
+        cx_fmt(ending, sizeof ending, "\tcommit=%s", head) ||
+        run(warm, 55, receipt, sizeof receipt) || strncmp(receipt, "PREPARED\tkey=", 13) ||
+        strlen(receipt) != 33 + strlen(ending) || !rcand_hex(receipt + 13, 20) ||
+        !tx_eqz(receipt + 33, ending))
+        die("RELEASE_EXEC_GATE_DEVSVC_PREPARE: run devsvc prebuild-self for the release checkout before retry");
+    sy_printf("RELEASE_EXEC\tDEVSVC\t%s\n", receipt);
 }
 /* release/evidence/V/INDEX.tsv: first column in {a,b} -> column 3 (path_or_ref) */
 static int index_ref(const char *a, const char *b, char *o, long cap) {
@@ -1335,7 +1406,7 @@ static void step_x(void) {
     } else {
         gate_chain_rev();
         if(!dry)check_x_index(0);
-        if (act(v, 55, 0, 0)) refuse("X_PUSHED", "devsvc git commit X failed");
+        if (release_git_act(v)) refuse("X_PUSHED", "devsvc git commit X failed");
         if (dry) { gate_deferred("X_PUSHED", "X not created in --dry"); cx_fmt(xsha, sizeof xsha, "{commit-x}"); return; }
         { char *g[] = {"git", "log", "-1", "--format=%H", "--", "release/candidate.tsv", 0};
           if (run(g, 15, head, sizeof head) || !x_candidate_ok(head)) refuse("X_PUSHED", "X commit not found for the current candidate");
@@ -1680,33 +1751,121 @@ static void set_ci_run_id(void) {
     free(t); free(b.p);
     sy_printf("EDIT\t%d\trelease/candidate.tsv\tci_run_id=%s\n", cur_step, runid);
 }
-/* devsvc git commit --whole takes files, not a directory (0.0.74 Y1: "git hash-object failed:
-   release/evidence/0.0.74"): expand release/evidence/V into its regular files, sorted names. */
-static char ev_names[96][300];
-static int ev_expand(char **v, int k, int cap) {
-    char dir[600], p[1000]; static char nb[65536]; int fd, cnt, pos = 0, m = 0;
+/* Gather regular evidence leaves, then compare on-disk blobs with HEAD in
+ * two bounded Git calls. The live index is deliberately outside this comparison. */
+#define RELEASE_PATH_SCAN 256
+static char ev_names[RELEASE_PATH_SCAN][300];
+
+static int release_paths(np_buf *list, const char **top_paths) {
+    char dir[600], *paths[RELEASE_PATH_SCAN], hashes[RELEASE_PATH_SCAN * 41 + 1];
+    static char nb[65536];
     if (cx_fmt(dir, sizeof dir, "release/evidence/%s", cand.version)) die("evidence dir");
-    fd = sy_open(dir, O_RDONLY, 0);
-    if (fd < 0) refuse("Y1_PUSHED", "evidence dir unreadable");
-    cnt = sy_dir_names(fd, nb, (int)sizeof nb); sy_close(fd);
-    if(cnt<0)refuse("Y1_PUSHED","cannot enumerate evidence directory");
-    while (cnt > 0 && pos < (int)sizeof nb) {
-        const char *nm = nb + pos; long len = tx_len(nm, (long)sizeof nb - pos);
-        if (len <= 0) break;
+    int fd = sy_open(dir, O_RDONLY, 0);
+    if (fd < 0) refuse("RELEASE_PATHS", "evidence dir unreadable");
+    int cnt = sy_dir_names(fd, nb, sizeof nb);
+    sy_close(fd);
+    if (cnt < 0) refuse("RELEASE_PATHS", "cannot enumerate evidence directory");
+    int m = 0, pos = 0;
+    for (int i = 0; top_paths[i]; i++) {
         sy_stat_t st;
-        if(nm[0]!='.'){
-            if(cx_fmt(p,sizeof p,"%s/%s",dir,nm) || sy_lstat(p,&st))refuse("Y1_PUSHED","cannot inspect evidence file");
-            if(st.kind=='f'){
-                if(m>=96 || k+m>=cap-8 || cx_fmt(ev_names[m],sizeof ev_names[m],"%s",p))refuse("Y1_PUSHED","evidence file list too long");
-                m++;
-            }
-        }
-        pos += (int)len + 1; cnt--;
+        int stat_rc = sy_lstat(top_paths[i], &st);
+        if (dry && stat_rc == -ENOENT) continue;
+        if (stat_rc || st.kind != 'f')
+            refuse("RELEASE_PATHS", "required release input is not a regular file");
+        paths[m++] = (char *)top_paths[i];
     }
-    for (int i = 1; i < m; i++) for (int j = i; j > 0 && strcmp(ev_names[j - 1], ev_names[j]) > 0; j--) {
-        char t[300]; memcpy(t, ev_names[j], 300); memcpy(ev_names[j], ev_names[j - 1], 300); memcpy(ev_names[j - 1], t, 300); }
-    for (int i = 0; i < m && k < cap - 8; i++) v[k++] = ev_names[i];
-    return k;
+    int top_count = m;
+    while (cnt-- > 0) {
+        if (pos >= (int)sizeof nb) refuse("RELEASE_PATHS", "evidence names exceed capacity");
+        const char *name = nb + pos;
+        long len = tx_len(name, sizeof nb - pos);
+        if (len <= 0 || len >= (long)sizeof nb - pos)
+            refuse("RELEASE_PATHS", "invalid evidence name");
+        pos += (int)len + 1;
+        if (name[0] == '.') continue;
+        char path[600];
+        sy_stat_t st;
+        if (cx_fmt(path, sizeof path, "%s/%s", dir, name) || sy_lstat(path, &st))
+            refuse("RELEASE_PATHS", "cannot inspect evidence path");
+        if (st.kind != 'f') continue;
+        if (m == RELEASE_PATH_SCAN || cx_fmt(ev_names[m], sizeof ev_names[m], "%s", path))
+            refuse("RELEASE_PATHS", "evidence inventory capacity");
+        paths[m] = ev_names[m];
+        m++;
+    }
+    for (int i = top_count + 1; i < m; i++) {
+        char *p = paths[i];
+        int j = i;
+        while (j > top_count && strcmp(paths[j - 1], p) > 0) { paths[j] = paths[j - 1]; j--; }
+        paths[j] = p;
+    }
+    if (!m && dry) return 0;
+    char *tree[RELEASE_PATH_SCAN + 9] = {"git", "--no-replace-objects", "--literal-pathspecs",
+                                          "ls-tree", "-z", "-r", "HEAD", "--"};
+    char *hash[RELEASE_PATH_SCAN + 5] = {"git", "hash-object", "--", 0};
+    for (int i = 0; i < m; i++) { tree[i + 8] = paths[i]; hash[i + 3] = paths[i]; }
+    tree[m + 8] = 0;
+    hash[m + 3] = 0;
+    np_result result = {0};
+    char why[256];
+    if (run(hash, 15, hashes, sizeof hashes) || tlen(hashes) != m * 41 - 1 ||
+        np_run(tree, here, 0, 10, &result, why, sizeof why) || result.rc) {
+        np_free(&result);
+        refuse("RELEASE_PATHS", "cannot compare worktree with HEAD");
+    }
+    int changed = 0;
+    for (int i = 0; i < m; i++) {
+        const char *oid = hashes + i * 41;
+        if (!rcand_hex(oid, 40) || (i + 1 < m && oid[40] != '\n'))
+            refuse("RELEASE_PATHS", "malformed worktree blob list");
+        int same = 0;
+        for (size_t at = 0; at < result.outn; ) {
+            const char *line = result.out + at;
+            const char *end = memchr(line, 0, result.outn - at);
+            if (!end) refuse("RELEASE_PATHS", "unterminated HEAD tree entry");
+            const char *tab = memchr(line, '\t', end - line);
+            if (!tab) refuse("RELEASE_PATHS", "malformed HEAD tree entry");
+            if (!strcmp(tab + 1, paths[i])) {
+                same = tab - line == 52 &&
+                    (!memcmp(line, "100644 blob ", 12) || !memcmp(line, "100755 blob ", 12)) &&
+                    !memcmp(line + 12, oid, 40);
+                break;
+            }
+            at += (size_t)(end - line) + 1;
+        }
+        if (!same) {
+            if (++changed > CP_MAX_PATHS) refuse("RELEASE_PATHS", "changed paths exceed devsvc limit of 64");
+            np_puts(list, paths[i]);
+            np_puts(list, "\n");
+        }
+    }
+    np_free(&result);
+    if (!changed && !dry) refuse("RELEASE_PATHS", "no changed release paths");
+    return changed;
+}
+
+static int release_commit_paths(char **argv, int k, const char **top) {
+    char dir[4500], file[4600], *parsed[CP_MAX_PATHS];
+    np_buf list = {0};
+    int count = release_paths(&list, top);
+    if (!count) { free(list.p); return 0; }
+    if (list.n > CP_MAX_BYTES || sy_mkdtemp(outdir, "commit-paths-", dir, sizeof dir))
+        refuse("RELEASE_PATHS", "cannot stage path manifest");
+    char check[CP_MAX_BYTES + 1];
+    if (cx_fmt(file, sizeof file, "%s/whole.tsv", dir) ||
+        mm_copy(check, sizeof check, list.p, list.n) ||
+        cp_parse(check, list.n, parsed, CP_MAX_PATHS) != count ||
+        sy_write_file(file, list.p, list.n, 0600)) {
+        (void)sy_remove_all(dir);
+        refuse("RELEASE_PATHS", "invalid or unwritable path manifest");
+    }
+    free(list.p);
+    argv[k++] = "--whole-from"; argv[k++] = file;
+    argv[k++] = "--push"; argv[k] = 0;
+    int rc = release_git_act(argv);
+    if (!dry && sy_remove_all(dir))
+        sy_eprintf("release-exec: path manifest cleanup failed: %s\n", dir);
+    return rc;
 }
 /* Segmented version token match: surrounding characters must not be ASCII digit or '.'
  * so 0.0.86 does not match 0.0.860 and 0.0.8 does not match 0.0.85. */
@@ -1835,7 +1994,7 @@ static int recover_y1(const char *subject, const char *notes) {
     if (!pushed(sha)) {
         if (cur_step < from_step) refuse("Y1_PUSHED", "Y1 is local; resume from step 4 to push it");
         char *push[] = {"sh", checkout_product, "tools/devsvc.cx", "--", "git", "push", sha, 0};
-        (void)act(push, 55, 0, 0);
+        (void)release_git_act(push);
         gate_main(); /* the remote may have advanced before the caller timed out */
     }
     if (!pushed(sha)) refuse("Y1_PUSHED", "Y1 landed locally but has not reached origin/main");
@@ -1877,14 +2036,13 @@ static void step_y1(void) {
     char *dv[] = {"sh", checkout_product, "tools/release-decide.cx", "--", "--candidate", "release/candidate.tsv", "--evidence", evpath, "--assets", layout, 0};
     char *v[120]; int k = 0;
     v[k++] = "sh"; v[k++] = checkout_product; v[k++] = "tools/devsvc.cx"; v[k++] = "--"; v[k++] = "git"; v[k++] = "commit"; v[k++] = "-m"; v[k++] = msg;
-    v[k++] = "--whole"; v[k++] = "release/candidate.tsv"; k = ev_expand(v, k, 120);
-    v[k++] = notes; v[k++] = "release/evidence.tsv"; v[k++] = "release/decision.txt"; v[k++] = "release/rollback.txt"; v[k++] = "--push"; v[k] = 0;
+    const char *top[] = {"release/candidate.tsv", notes, "release/evidence.tsv", "release/decision.txt", "release/rollback.txt", 0};
     if (cx_fmt(notes, sizeof notes, "release/notes-%s.md", cand.version) ||
         cx_fmt(msg, sizeof msg, "v%s Y1", cand.version)) die("Y1 notes path or subject");
     if(!dry&&notes_have_placeholder(public_body.p,public_notes_n))
         refuse("PUBLIC_NOTES","release notes contain an unresolved TBD placeholder");
     gate_main();
-    if (index_ref("exec-4-Y1", "commit-Y1", y1sha, sizeof y1sha)) { show(dv, "DONE"); show(v, "DONE"); say("SKIP", "Y1 already recorded", y1sha); }
+    if (index_ref("exec-4-Y1", "commit-Y1", y1sha, sizeof y1sha)) { show(dv, "DONE"); say("SKIP", "Y1 already recorded", y1sha); }
     else if (!dry && recover_y1(msg, notes)) record_y1();
     else if (cur_step < from_step) refuse("RESUME", "no Y1 recorded for a verify-only step");
     else {
@@ -1895,7 +2053,7 @@ static void step_y1(void) {
         show(dv, "LOCAL");
         if (run_to(dv, 55, dp)) refuse("DECISION", "release-decide failed");
         check_decision_current(dp, cand.version);
-        int rc = act(v, 55, 0, 0);
+        int rc = release_commit_paths(v, k, top);
         if (dry) { gate_deferred("Y1_PUSHED", "Y1 not created in --dry"); return; }
         if (rc) {
             gate_main();
@@ -2176,8 +2334,7 @@ static void step_y2(void) {
     char *dv[] = {"sh", checkout_product, "tools/release-decide.cx", "--", "--candidate", "release/candidate.tsv", "--evidence", evpath, "--assets", layout, 0};
     char *v[120]; int k = 0;
     v[k++] = "sh"; v[k++] = checkout_product; v[k++] = "tools/devsvc.cx"; v[k++] = "--"; v[k++] = "git"; v[k++] = "commit"; v[k++] = "-m"; v[k++] = msg;
-    v[k++] = "--whole"; k = ev_expand(v, k, 120);
-    v[k++] = "release/decision.txt"; v[k++] = "release/rollback.txt"; v[k++] = "--push"; v[k] = 0;
+    const char *top[] = {"release/decision.txt", "release/rollback.txt", 0};
     cx_fmt(msg, sizeof msg, "v%s Y2: public readback", cand.version);
     gate_main();
     gate_y1_frozen();
@@ -2192,9 +2349,9 @@ static void step_y2(void) {
     free(ta); free(tb);
     if (!same) refuse("DECISION", "release-decide recompute differs from release/decision.txt");
     gate_pass("DECISION", "recompute equals release/decision.txt");
-    if (index_ref("exec-7-Y2-done", 0, ref, sizeof ref)) { show(v, "DONE"); say("SKIP", "Y2 already recorded", ref); post_root_backup_gate(); hint_release_post(); return; }
+    if (index_ref("exec-7-Y2-done", 0, ref, sizeof ref)) { say("SKIP", "Y2 already recorded", ref); post_root_backup_gate(); hint_release_post(); return; }
     if (!dry) index_row("Y2", "-", "pending", "evidence INDEX and decision recomputed equal; Y2 commit follows");
-    if (act(v, 55, 0, 0)) refuse("Y2", "devsvc git commit Y2 failed");
+    if (release_commit_paths(v, k, top)) refuse("Y2", "devsvc git commit Y2 failed");
     if (!dry) {
         char *g[] = {"git", "rev-parse", "HEAD", 0};
         if (run(g, 10, ref, sizeof ref) || !is_hex(ref, 40)) refuse("Y2", "Y2 commit lookup");
@@ -2370,8 +2527,10 @@ int main(int argc, char **argv) {
     const char *home = sy_env("HOME");
     int warm = argc >= 3 && tx_eqz(argv[1], "--warm");
     if (argc < 3 || (!warm && !tx_eqz(argv[1], "--execute")))
-        die("usage --execute CANDIDATE_TSV --layout DIR [--from-step N] [--dry] [--out DIR] [--strict FILE] [--baseline APE] [--post-chain-merge REASON] | --warm CANDIDATE_TSV --layout DIR [--out DIR]");
+        die("usage --execute CANDIDATE_TSV --layout DIR [--integrator OWNER] [--from-step N] [--dry] [--out DIR] [--strict FILE] [--baseline APE] [--post-chain-merge REASON] | --warm CANDIDATE_TSV --layout DIR [--out DIR]");
     if (sy_cwd(here, sizeof here)) die("cwd");
+    if (sy_unsetenv("UNISACC_INTEGRATOR") || sy_unsetenv("UNISA_INTEGRATOR"))
+        die("clear inherited integrator environment");
     /* When launched inside devsvc x, the outer devsvc.cx sets DEVSVC_REPO_TABLE and DEVSVC_REPO_TABLE_PIN
      * for its pinned core binary. Clearing them before spawning nested devsvc.cx prevents cfg_load from
      * treating the staged table as an override with headtab_n=0 (which would shift the pin key and trigger
@@ -2395,6 +2554,10 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[i], "--out")) { if (cx_fmt(outdir, sizeof outdir, "%s", argv[++i]) || outdir[0] != '/') die("--out absolute"); }
         else if (tx_eqz(argv[i], "--strict")) { if (sy_realpath(argv[++i], strictp, sizeof strictp) < 0) die("strict file"); }
         else if (tx_eqz(argv[i], "--baseline")) { if (cx_fmt(baseline, sizeof baseline, "%s", argv[++i])) die("baseline"); }
+        else if (tx_eqz(argv[i], "--integrator")) {
+            if (release_integrator || !integrator_name(argv[++i])) die("--integrator OWNER");
+            release_integrator = argv[i];
+        }
         else if (tx_eqz(argv[i], "--post-chain-merge")) {
             const char *r = argv[++i];
             if (!r[0] || strchr(r, '\t') || strchr(r, '\n') || cx_fmt(post_chain_reason, sizeof post_chain_reason, "%s", r)) die("--post-chain-merge REASON: one line, no tab, at most 399 bytes");
@@ -2420,6 +2583,17 @@ int main(int argc, char **argv) {
     }
     free(cfg);
     if(!checkout_product[0])die("checkout product missing");
+    if (!warm && !dry) {
+        if (sy_env("GIT_DIR") || sy_env("GIT_WORK_TREE") || sy_env("GIT_COMMON_DIR") ||
+            sy_env("GIT_INDEX_FILE") || sy_env("GIT_OBJECT_DIRECTORY") ||
+            sy_env("GIT_ALTERNATE_OBJECT_DIRECTORIES") || sy_env("GIT_NAMESPACE") ||
+            sy_env("GIT_CONFIG_COUNT") || sy_env("GIT_CONFIG_PARAMETERS") ||
+            sy_env("GIT_GRAFT_FILE") || sy_env("GIT_SHALLOW_FILE"))
+            die("RELEASE_EXEC_GATE_FREEZE_OWNER: remove Git routing overrides");
+        int proof = release_owner_proof();
+        if (proof < 0) die("RELEASE_EXEC_GATE_FREEZE_OWNER: supply --integrator matching the active freeze row, version and candidate history");
+        if (proof) prepare_release_worker();
+    }
     if (cx_fmt(evdir, sizeof evdir, "%s/release/evidence/%s", here, cand.version)) die("evidence path");
     if (!outdir[0]) {
         const char *j = sy_env("CLAUDE_JOB_DIR");
