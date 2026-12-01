@@ -16,7 +16,8 @@
  *                   [--now-epoch SEC]
  * FILE is captured chain-ready stdout for this tree, read as historical results.
  * --now-epoch supplies a fixed clock for comparisons. READY covers open or
- * landed-unverified deferrals and DOING/QUEUED units. Deferrals are reconciled
+ * landed-unverified deferrals and units lacking DONE or WAIVED with a reason.
+ * The optional ninth roster column is waiver_reason. Deferrals are reconciled
  * against refs/remotes/origin/vVERSION. Invalid required data exits 2.
  * Check: tools/check-freeze-readiness.cx.
  */
@@ -738,32 +739,59 @@ static int fr_version_match(FrSpan s, const char *version, int historical) {
     return historical && tx_prefix(version, (long)strlen(version), "0.1.", 4) && fr_eq(s, version + 4);
 }
 
+static FrSpan fr_waiver_reason(FrSpan reason) {
+    while (reason.n && reason.p[0] == ' ') { reason.p++; reason.n--; }
+    while (reason.n && reason.p[reason.n - 1] == ' ') reason.n--;
+    if (fr_eq(reason, "-")) reason.n = 0;
+    return reason;
+}
+
 static int fr_roster(const char *path, const char *version, const char *common, int *work) {
     FrSpan all, line;
-    int count[3] = {0}, other = 0, header = 0;
+    int count[3] = {0}, other = 0, waived_count = 0, blocked = 0, columns = 0;
     if (fr_read(path, 0, &all)) return 2;
     FrSpan rows = all;
     while (fr_line(&rows, &line)) {
         if (line.n == 0 || line.p[0] == '#') continue;
         FrSpan id = fr_field(line, 0), ver = fr_field(line, 1);
-        if (fr_eq(id, "id") && fr_eq(ver, "ver")) { header = 1; continue; }
-        if (!header || tx_fields(line.p, line.n, '\t') != 8 || !id.n || !ver.n) goto bad;
+        int fields = (int)tx_fields(line.p, line.n, '\t');
+        if (fr_eq(id, "id") && fr_eq(ver, "ver")) {
+            if (columns || (fields != 8 &&
+                            (fields != 9 || !fr_eq(fr_field(line, 8), "waiver_reason")))) goto bad;
+            columns = fields;
+            continue;
+        }
+        if (!columns || (fields != 8 && fields != columns) || !id.n || !ver.n) goto bad;
         if (!fr_version_match(ver, version, 1)) continue;
         FrSpan status = fr_field(line, 5), waits = fr_field(line, 6);
         if (!status.n || !waits.n || fr_roster_scopes(fr_field(line, 4), fr_field(line, 3), common)) goto bad;
-        if (fr_eq(status, "DONE")) count[0]++;
-        else if (fr_eq(status, "DOING")) count[1]++;
-        else if (fr_eq(status, "QUEUED")) count[2]++;
+        FrSpan reason = fr_waiver_reason(fr_field(line, 8));
+        int done = fr_eq(status, "DONE");
+        int waived = fr_eq(status, "WAIVED") && reason.n > 0;
+        int doing = fr_eq(status, "DOING"), queued = fr_eq(status, "QUEUED");
+        if (done) count[0]++;
+        else if (doing) count[1]++;
+        else if (queued) count[2]++;
+        else if (waived) waived_count++;
         else other++;
-        if (fr_eq(status, "WAIT") || fr_eq(status, "DOING") || fr_eq(status, "QUEUED") ||
-            (!fr_eq(status, "DONE") && !fr_eq(waits, "-")))
-            printf("UNIT_WAIT\t%.*s\t%.*s\t%.*s\n", (int)id.n, id.p,
-                   (int)status.n, status.p, (int)waits.n, waits.p);
+
+        if (waived) {
+            printf("UNIT_WAIVED\t%.*s\t%.*s\n", (int)id.n, id.p, (int)reason.n, reason.p);
+        } else if (!done) {
+            blocked++;
+            if (doing || queued || fr_eq(status, "WAIT") || !fr_eq(waits, "-"))
+                printf("UNIT_WAIT\t%.*s\t%.*s\t%.*s\n", (int)id.n, id.p,
+                       (int)status.n, status.p, (int)waits.n, waits.p);
+            else
+                printf("UNIT_BLOCKER\t%.*s\t%.*s\twaiver-reason-required\n", (int)id.n, id.p,
+                       (int)status.n, status.p);
+        }
     }
-    if (!header) goto bad;
+    if (!columns) goto bad;
     mm_free((void *)all.p);
-    printf("UNITS\tDONE=%d\tDOING=%d\tQUEUED=%d\tOTHER=%d\n", count[0], count[1], count[2], other);
-    *work = count[1] + count[2];
+    printf("UNITS\tDONE=%d\tDOING=%d\tQUEUED=%d\tOTHER=%d\tWAIVED=%d\tBLOCKED=%d\n",
+           count[0], count[1], count[2], other, waived_count, blocked);
+    *work = blocked;
     return 0;
 bad:
     mm_free((void *)all.p);
