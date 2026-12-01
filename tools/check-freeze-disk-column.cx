@@ -1,0 +1,88 @@
+/* Release tooling contract: freeze disk floor and read-only cache reclaim advice. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sysx.processcore
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.limits
+
+static const char dry_fixture[] =
+    "#!/bin/sh\n"
+    "test \"$1\" = --prune && test \"$2\" = --dry-run && test \"$3\" = --include-published-old || exit 22\n"
+    "case \"$6\" in\n"
+    "snap) printf '%s\\n' "
+    "'SNAP_TOTAL	class=STALE_PARTIAL	entries=2	bytes=100	planned_entries=1	planned_bytes=12' "
+    "'SNAP_TOTAL	class=UNREFERENCED	entries=4	bytes=999	planned_entries=2	planned_bytes=400' "
+    "'SNAP_TOTAL	class=REFERENCED_PUBLISHED_OLD	entries=5	bytes=900	planned_entries=1	planned_bytes=420';;\n"
+    "prerun) test ! -e \"$0.fail\" || exit 23; printf '%s\\n' "
+    "'CACHE	prerun/v0.1.11-run	version=0.1.11	bytes=90	age_s=500	evidence=yes	published=yes	WOULD_DELETE' "
+    "'CACHE	prerun/v0.1.12-run	version=0.1.12	bytes=123	age_s=500	evidence=yes	published=yes	WOULD_DELETE' "
+    "'CACHE	prerun/v0.1.13-run	version=0.1.13	bytes=120	age_s=500	evidence=yes	published=yes	KEPT(pinned)';;\n"
+    "*) exit 24;; esac\n"
+    "printf '%s\\n' "
+    "'CACHE_RETENTION	PASS	failed=0	mode=dry-run	source=fixture'\n";
+
+static char *tool;
+static char cwd[4096], tmp[4096], ret[4190], missing[4190];
+static np_result r;
+
+static int child(char *work, int expect) {
+    char *av[] = {tool, "--repo", cwd, "--cache-root", tmp, "--work-root", work,
+                  "--tmp-root", tmp, "--retention-tool", ret, 0};
+    char why[192];
+    pc_free(&r);
+    return !pc_run(av, cwd, 0, 5, &r, why, sizeof why, 1) &&
+        !r.timed_out && !r.residue && r.rc == expect;
+}
+static int has(const char *line) { return r.out && strstr(r.out, line) != 0; }
+
+int main(int argc, char **argv) {
+    if (ck_receipt_begin(&argc, argv) < 0 || argc != 3 || strcmp(argv[1], "--tool")) return 2;
+    tool = argv[2];
+    if (sy_cwd(cwd, sizeof cwd) || sy_mkdtemp(sy_tmpdir(), "freeze-disk-", tmp, sizeof tmp) ||
+        cx_fmt(ret, sizeof ret, "%s/retention", tmp) ||
+        cx_fmt(missing, sizeof missing, "%s/absent", tmp) ||
+        sy_write_file(ret, dry_fixture, sizeof dry_fixture - 1, 0700)) return 2;
+
+    char *self[] = {tool, "--self-test", 0};
+    char why[192], expected[256];
+    int ok = !pc_run(self, cwd, 0, 4, &r, why, sizeof why, 1) && !r.timed_out && !r.residue;
+    ck(ok && has("PASS\tfloor-equality-ready\n"), "floor-equality-ready");
+    ck(ok && has("PASS\tbelow-floor-refused\n"), "below-floor-refused");
+    ck(ok && has("PASS\tstat-error-refused\n"), "stat-error-refused");
+
+    long floor = (long)lm_get("dev.write.free", 0);
+    long free_mib = sy_disk_avail_mb(tmp);
+    if (floor <= 0 || free_mib < 0) return 2;
+    int expected_rc = free_mib < floor;
+    ok = child(tmp, expected_rc);
+    ck(ok && !cx_fmt(expected, sizeof expected, "FREEZE_DISK\tready=%s\treason=%s\tneed_mib=%ld\n",
+                     expected_rc ? "no" : "yes", expected_rc ? "DISK_LOW" : "OK", floor) && has(expected),
+       "board-shares-merge-floor");
+    ck(ok && has("class=STALE_PARTIAL\tplanned_bytes=12\tmode=default\n"), "stale-partial-planned");
+    ck(ok && has("class=UNREFERENCED\tplanned_bytes=400\tmode=default\n"), "unreferenced-planned");
+    ck(ok && has("class=REFERENCED_PUBLISHED_OLD\tplanned_bytes=420\tmode=opt-in\n"), "published-old-opt-in");
+    ck(ok && has("class=PRERUN_PUBLISHED_OLD\tplanned_bytes=213\tmode=default\n"), "prerun-sums-only-would-delete");
+
+    ok = child(missing, 1);
+    ck(ok && has("FREEZE_DISK_VOLUME\twork\tfree_mib=UNMEASURED") &&
+       has("FREEZE_DISK\tready=no\t") && has("class=UNREFERENCED\tplanned_bytes=400\t"),
+       "missing-volume-cannot-be-rescued-by-reclaim");
+
+    char marker[4200];
+    if (cx_fmt(marker, sizeof marker, "%s.fail", ret) || sy_write_file(marker, "x", 1, 0600)) return 2;
+    ok = child(tmp, expected_rc);
+    ck(ok && has("class=UNREFERENCED\tplanned_bytes=400\t") &&
+       has("class=PRERUN_PUBLISHED_OLD\tplanned_bytes=UNMEASURED\t"),
+       "independent-retention-families");
+
+    static const char broken[] = "#!/bin/sh\nexit 1\n";
+    if (sy_write_file(ret, broken, sizeof broken - 1, 0700)) return 2;
+    ok = child(tmp, expected_rc);
+    ck(ok && has("class=UNREFERENCED\tplanned_bytes=UNMEASURED\t") &&
+       has("FREEZE_DISK\tready="), "unavailable-reclaim-is-advisory");
+
+    pc_free(&r);
+    ck_receipt_finish();
+    printf("CHECK_FREEZE_DISK_COLUMN passed=%d failed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() != 0;
+}
