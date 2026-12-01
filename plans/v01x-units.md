@@ -99,7 +99,7 @@
 | V16-check-prerun-run-split | v0.1.16 | split prerun-drive-dependent self-test fixtures of check-prerun-run into their own batch so each cold batch is under 40 s | cc3 | w/cc3-check-prerun-run-split | DONE | - | c0773e0b6 |
 | V16-root-snapshot-reconcile | v0.1.16 | reproduce changed-root snap-cache-stale on the pinned release route and fix or prove | cdx | w/cdx-root-snapshot-reconcile | DONE | - | 03e4214b7 |
 | V16-derived-query-root-key | v0.1.16 | measure whether a root change can alter generator bytes without changing the generic content-query cache key | cdx | w/cdx-derived-query-root-key | DONE | - | 2994a735d |
-| V17-snapshot-reader-lock | v0.1.17 | reader-side shared lock in chain-run ensure_rev_snapshot (design in cdx-b proposal); release-train core change so after v0.1.16 freeze | cdx-b | v/cdx-b | QUEUED | v0.1.16 已公开，见 build/version-seq.tsv 及公开读回 | - |
+| V17-snapshot-reader-lock | v0.1.17 | 快照读取与清理共用同一锁 | cdx-b | w/cdx-b | PREPARED | v0.1.16 公开后集成，并实跑锁竞争与释放检查 | 6263c0996 |
 | V16-freeze-disk-column | v0.1.16 | freeze-readiness board disk line: free GiB, planned reclaim bytes per retention class (read-only), READY gate on DISK_LOW constant; new helper tool plus check, interface agreed with cdx-c | cdx-b | w/cdx-b-freeze-disk-column | DONE | - | c21a3493c |
 | V16-train-disk-estimate | v0.1.16 | from 0.1.15 train evidence compute bytes one full train needs and print next to free space; read-only tool plus check | cdx-b | w/cdx-b-train-disk-estimate | DONE | - | 2bbbb6d48 |
 | V16-prerun-window-peak-load | v0.1.16 | peak load sampling during the prerun window child (bounded periodic /proc/loadavg read), fixture and mutant | cc3 | w/cc3-prerun-window-peak-load | DONE | - | b4271e95e |
@@ -116,21 +116,36 @@
 | V16-win-arm64-allowlist-retire | v0.1.16 | list and fix or evidence the three win-arm64 and ten image-class allowlist rows | cdx | v/cdx | DONE | - | eea8356a6 |
 | V16-e3cache-growth-measure | v0.1.16 | measure historical e3cache growth and peak per phase from 0.1.14 and 0.1.15 evidence, read-only tool and check | cdx | v/cdx | DONE | - | eea8356a6 |
 | V16-A3-1-purge-landing | v0.1.16 | land A3-1 from red/green evidence /tmp/cdx-work/v016-purge-landing.YLQtgy/a3-1-*.out (A3-2 and A3-3 already landed: 52a7df1e5, 009e49ba2) | cdx | v/cdx | DONE | - | 50b851be7 |
-| V17-U5b-redo | v0.1.17 | U5b v3 redone from scratch (plan /tmp/cdx-work/V16-queue-index.md:25; patch lost); W5 prerequisite | cdx-b | v/cdx-b | QUEUED | - | - |
-| V17-P2b-a2 | v0.1.17 | P2b-a2 (plan V16-gatekeeper-waves-runbook.md:97; patch lost); needs layer-api regeneration, too risky at freeze | cdx | v/cdx | QUEUED | - | - |
+| V17-U5b-redo | v0.1.17 | 绑定私有索引的离线包钉检查，W5 前置 | cdx-b | w/cdx-b | PREPARED | 集成后重生登记投影，实跑 extpin-staged 并绑定 W5 私有索引 | 306ad1bcc |
+| V17-P2b-a2 | v0.1.17 | 按现存合同重建快照链接边界检查 | cdx | w/cdx | PREPARED | 原 runbook 行已失；集成须重生 layer-api，并实跑根外链接检查 | c5249eae7 |
 | V17-U6-httpd | v0.1.17 | net.httpd migration (queue-index:26); external repo release, base SID recompute | cdx-c | v/cdx-c | QUEUED | plans/v016-gatekeeper-waves.md W2b 的 cx-pkgs net.httpd 已发布完整 OID、包索引与摘要 | - |
 | V17-U8-textx | v0.1.17 | textx mapping switch; textx not in cx-pkgs yet | cdx-c | v/cdx-c | QUEUED | plans/v016-gatekeeper-waves.md W5 的独立 cx-pkgs textx 包入口、可达 OID 和包摘要 | - |
 | V17-W5 | v0.1.17 | gatekeeper wave W5 | cdx-c | v/cdx-c | QUEUED | V17-U6-httpd、V17-U8-textx、V17-U5b-redo 已交付，含各自登记的源 OID 和摘要 | - |
 | V17-A-include | v0.1.17 | A-include (dependency graph W4 row) | cdx | v/cdx | QUEUED | V17-W5 完成并交付同树 G1 验证输入和回执 | - |
-| V17-B1B2-locate | v0.1.17 | locate the B1/B2 merge stack (UNLOCATED: only the batch name appears in V16-stage-devsvc-fixture-arms.md:3) | cdx-devsvc | v/cdx-devsvc | QUEUED | - | - |
-| V17-lane-shared-tool-facts | v0.1.17 | 两个批次共用一个工具时保留 tools-compile-inventory 的延期验证，覆盖 --part a/b | cdx-devsvc | v/cdx-devsvc | QUEUED | v0.1.16 已公开，见 build/version-seq.tsv 及公开读回 | - |
-| V17-STD-1 | v0.1.17 | cx-pkgs std/sys: copy cx/sys (34 files) with checks, byte-identical (STD-1) | cc | v/cc | QUEUED | - | - |
-| V17-STD-2 | v0.1.17 | cx-pkgs std/mem and std/stream: copy cx/mem, cx/stream with README and tsv, byte-identical (STD-2) | cc | v/cc | QUEUED | - | - |
-| V17-STD-3 | v0.1.17 | cx-pkgs std/text: copy cx/text incl. subdirectory mem (STD-3) | cc | v/cc | QUEUED | - | - |
-| V17-STD-4 | v0.1.17 | cx-pkgs std/core: copy cx/core incl. subdirectory mem (STD-4) | cc | v/cc | QUEUED | - | - |
-| V17-STD-5 | v0.1.17 | cx-pkgs std/ in-closure ext packages: verify closure evidence first then copy confirmed ones (STD-5) | cc | v/cc | QUEUED | - | - |
-| V17-STD-6 | v0.1.17 | ext-package-pin verifier supports product and kernel scopes, manifest generation as a tool (STD-6) | cc | v/cc | QUEUED | - | - |
-| V17-STD-7 | v0.1.17 | seed/ident.c support list and cxroot/core-closure mirror-path check, define std/ cxroot rule (STD-7, read-only report) | cc | v/cc | QUEUED | - | - |
-| V17-STD-8 | v0.1.17 | pin rows, manifests, mirror backflow, ext-package-tiers doc, guard hook rule (STD-8) | cc | v/cc | QUEUED | V17-STD-1 至 V17-STD-7 已交付，含镜像 OID、包清单和闭包核对结果 | - |
+| V17-B1B2-locate | v0.1.17 | 检索已关闭 CLOSED-LOST。原栈遗失，未重建；仅在具名失败说明缺失行为时重开 | cdx | w/cdx | DONE | - | b9354754f |
+| V17-lane-shared-tool-facts | v0.1.17 | 两个批次共用一个工具时保留 tools-compile-inventory 的延期验证，覆盖 --part a/b | cdx-devsvc | w/cdx-devsvc | PREPARED | v0.1.16 公开后集成 | 7690c8a3d |
+| V17-STD-1 | v0.1.17 | cx-pkgs std/sys 镜像 | cc | v/cc | DONE | - | 0e9caefcd8ee603c64e118dc8c84714be689eb11 |
+| V17-STD-2 | v0.1.17 | cx-pkgs std/mem 与 std/stream 镜像 | cc | v/cc | DONE | - | 0e9caefcd8ee603c64e118dc8c84714be689eb11 |
+| V17-STD-3 | v0.1.17 | cx-pkgs std/text 镜像，mem 保留符号链接 | cc | v/cc | DONE | - | 4ee0c64af6af16e7c0a0793c2f642794c6b2babd |
+| V17-STD-4 | v0.1.17 | cx-pkgs std/core 镜像，mem 保留符号链接 | cc | v/cc | DONE | - | 4ee0c64af6af16e7c0a0793c2f642794c6b2babd |
+| V17-STD-5 | v0.1.17 | 核对闭包内扩展包与核心保留项 | cc | v/cc | DONE | - | 91df8cfb6 |
+| V17-STD-6 | v0.1.17 | 离线验证器与生成器，补齐六个 chain 包、kernel sysx 与 fsx/path 符号链接规则 | cdx-c | w/cdx-c | DOING | V17-MIG-B 的 sysx 交付已备；待核六个 chain 生成映射和 fsx/path 后实跑 | 69374149d |
+| V17-STD-7 | v0.1.17 | 核对 seed/ident.c 与镜像映射，确认 SID 输入路径 | cc | v/cc | DONE | - | 91df8cfb6 |
+| V17-STD-8 | v0.1.17 | 集成钉表、清单、镜像及迁移规则 | cc | v/cc | QUEUED | 上游 main 5a80cfb1e13858a0979472076f2d3bec83fedb2f 须再核发布引用；MIG-B 最终校验、MIG-CD fa4932be8 与 MIG-E 草案须同树验收 | - |
+| V17-prerun-accept-warm | v0.1.17 | 预跑首次租约查询前预热固定客户端 | cdx | w/cdx | PREPARED | 集成后跑冷查询红绿，保持查询 15 秒限时 | cd16ed9a1 |
+| V17-prerun-multired | v0.1.17 | 逐批核对多红项授权并写 v2 标记 | cdx | w/cdx | PREPARED | 集成后跑监督器、共享读取器和再授权夹具 | 2b7b2bec0 |
+| V17-prerun-lanes | v0.1.17 | 按 CPU 和实测内存预算在计划时选预跑宽度 | cdx | w/cdx | PREPARED | 单车道真实峰值 UNMEASURED，待集成实跑 | dfafe5f39 |
+| V17-W5-order | v0.1.17 | U8、U6、U5b 顺序的静态核对和 W5 取证清单 | cdx | w/cdx | PREPARED | 已检查静态应用；正式 W5 尚需已发布上游 OID 和同树收据 | 3c106ba44 |
+| V17-crypto-adopt | v0.1.17 | 独立采纳 cx-pkgs 的 16 个 crypto 库文件 | cdx | w/cdx | DONE | 已裁定延至 v0.1.18；定向检查通过，清单生成器与验证器缺 crypto 映射 | cac365901 |
+| V17-precommit-cost | v0.1.17 | 分片读取暂存 blob，压缩逐路径 Git 进程数 | cdx | w/cdx | PREPARED | 300 路径冷门低于 55 秒 UNMEASURED | d6ec6c740 |
+| V17-devsvc-cold-accept | v0.1.17 | 预跑租约读取直连现有开发服务 | cdx-devsvc | w/cdx-devsvc | PREPARED | 集成后实跑冷态租约读取 | 3f827bb5d |
+| V17-prerun-allowlist-gen | v0.1.17 | 预跑授权表生成和历史回放 | cdx-devsvc | w/cdx-devsvc | PREPARED | 集成实跑；设计说明 4c107fd1e | 808b87e94 |
+| V17-freeze-readiness-rebind | v0.1.17 | 冻结就绪看板重绑定 | agy-cage | w/agy-cage | PREPARED | 集成后实跑 | 30e00bbe5 |
+| V17-merge-dup-rows | v0.1.17 | 合并时的重复行检查 | cdx-b | w/cdx-b | PREPARED | 集成后实跑重复行负控 | d0a0c192e |
+| V17-release-post-dry-no-write | v0.1.17 | 发布后 dry 的防写修复 | cdx-devsvc | w/cdx-devsvc | PREPARED | 集成后跑只读负控 | 140ed6bab |
+| V17-MIG-A | v0.1.17 | cx-pkgs 上游镜像，sysx 只收常规叶 | agy-cage | w/agy-cage | PREPARED | last_sha 是 cx-pkgs main，发布引用可达性须在钉入前读回 | 5a80cfb1e13858a0979472076f2d3bec83fedb2f |
+| V17-MIG-B | v0.1.17 | 范围验证和 sysx 别名隔离 | cdx-c | w/cdx-c | PREPARED | 以 adfebf012 为基点应用差异；cee0835d5、fd7d3935d 为前置；STD-6 剩余包映射与实跑未完成 | 69374149d |
+| V17-MIG-CD | v0.1.17 | C/D 共用交付，准备 pin 和六包清单 | cdx-b | w/cdx-b | PREPARED | 继承 13e3b923d 的草稿合同；核对发布 OID，sysx 通过内核范围检查后准入 | fa4932be8 |
+| V17-MIG-E | v0.1.17 | tiers、守卫说明、名册与迁移集成顺序 | cdx | w/cdx | PREPARED | a80d06978 为首稿；静态版须在 v0.1.16 发布后集成 | 985843712 |
 | V17-cc-integrator | v0.1.17 | cc takes over integration and the 0.1.17 plan dispatch (plan plans/v0.1.17.md) | cc | v/cc | QUEUED | - | - |
 | V17-lane-manifest-shape-gate | v0.1.17 | lane staged-manifest shape gate shares field validation with the official registration (a bad row such as budget 0 slips through today); found by cdx-c work-not-shipped review | cdx-devsvc | w/cdx-devsvc | QUEUED | v0.1.16 已公开，见 build/version-seq.tsv 及公开读回 | - |
