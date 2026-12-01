@@ -1,0 +1,157 @@
+/* tools/prerun-prewarm.cx -- warm the run-cache of the tools a prerun plan invokes (a PREPARED step, never a test result).
+ *   sh ./unisacc.com tools/prerun-prewarm.cx -- --root DIR --plan DIR [--launcher PATH] [--jobs N] [--per-tool-s S]
+ *        [--total-s S] [--max-tools N] [--home DIR]
+ * Reads DIR/windows.tsv (ids in plan order) and ROOT/tests/batches.tsv (id -> entry), then runs
+ * "sh LAUNCHER --warm ENTRY" (the compiler's cache-populating mode: nothing is executed) for the test runners and
+ * the entries of the first windows, N at a time. Every tool has its own deadline, the whole step a total one, and
+ * the tool count is capped; plan ids whose entry was not warmed are counted in skipped=. Idempotent: a warm entry returns at once.
+ * A failure is reported, never fatal: the window run still finds a real defect. --home sets HOME and TMPDIR of the
+ * children (fixtures only). Output: PRERUN_PREWARM_TOOL lines and one PRERUN_PREWARM summary (scope=run-cache-only). */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+#define PP_PW 4400
+#define PP_MAX 4096
+#define PP_JOBS 16
+
+static char *entries[PP_MAX];
+static int nentries;
+
+static int pp_refuse(const char *why) {
+    printf("PRERUN_PREWARM\tREFUSE\treason=%s\n", why);
+    fprintf(stderr, "PRERUN_PREWARM\tREFUSE\treason=%s\n", why);
+    return 2;
+}
+static void pp_add(const char *s, size_t n, int max) {
+    if (!n || nentries >= max || nentries >= PP_MAX) return;
+    for (int i = 0; i < nentries; i++) if (strlen(entries[i]) == n && mm_same(entries[i], s, n)) return;
+    char *p = (char *)mm_alloc(n + 1);
+    if (!p) return;
+    mm_copy(p, n + 1, s, n);
+    p[n] = 0;
+    entries[nentries++] = p;
+}
+static int pp_ends_cx(const char *s, size_t n) { return n > 3 && s[n - 3] == '.' && s[n - 2] == 'c' && s[n - 1] == 'x'; }
+
+/* tab column c (0-based) of the line [b, e): start/len, 0 when absent */
+static int pp_col(const char *b, const char *e, int c, const char **s, size_t *n) {
+    int k = 0;
+    const char *p = b;
+    while (k < c) {
+        while (p < e && *p != '\t') p++;
+        if (p >= e) return 0;
+        p++;
+        k++;
+    }
+    const char *q = p;
+    while (q < e && *q != '\t') q++;
+    *s = p;
+    *n = (size_t)(q - p);
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    const char *root = 0, *plan = 0, *launcher = "./unisacc.com", *home = 0;
+    int jobs = 4, max_tools = 80;
+    long per_tool_s = 40, total_s = 240;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (!strcmp(argv[i], "--plan") && i + 1 < argc) plan = argv[++i];
+        else if (!strcmp(argv[i], "--launcher") && i + 1 < argc) launcher = argv[++i];
+        else if (!strcmp(argv[i], "--home") && i + 1 < argc) home = argv[++i];
+        else if (!strcmp(argv[i], "--jobs") && i + 1 < argc) jobs = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--max-tools") && i + 1 < argc) max_tools = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--per-tool-s") && i + 1 < argc) per_tool_s = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--total-s") && i + 1 < argc) total_s = atol(argv[++i]);
+        else return pp_refuse("usage");
+    }
+    if (!root || !plan || jobs < 1 || jobs > PP_JOBS || max_tools < 1 || per_tool_s < 1 || total_s < 1) return pp_refuse("usage");
+    if (home && (sy_setenv("HOME", home, 1) || sy_setenv("TMPDIR", home, 1))) return pp_refuse("home");
+    long t0 = sy_now_ms();
+    char path[PP_PW];
+    unsigned char *bt = 0, *wt = 0;
+    int64_t bn = 0, wn = 0;
+    if (cx_fmt(path, sizeof path, "%s/tests/batches.tsv", root) || sy_read_file(path, &bt, &bn, 16 << 20)) return pp_refuse("batches-tsv");
+    if (cx_fmt(path, sizeof path, "%s/windows.tsv", plan) || sy_read_file(path, &wt, &wn, 16 << 20)) return pp_refuse("windows-tsv");
+    pp_add("tests/run-batch.cx", 18, max_tools);
+    pp_add("tests/run.cx", 12, max_tools);
+    int skipped = 0;
+    /* windows.tsv rows: window jobs phase count ids; ids comma separated, in plan order */
+    for (int64_t pos = 0; pos < wn;) {
+        int64_t ls = pos;
+        while (pos < wn && wt[pos] != '\n') pos++;
+        const char *b = (const char *)wt + ls, *e = (const char *)wt + pos;
+        if (pos < wn) pos++;
+        if (e <= b || b[0] != 'W') continue;
+        const char *ids; size_t idn;
+        if (!pp_col(b, e, 4, &ids, &idn)) continue;
+        for (size_t i = 0; i < idn;) {
+            size_t j = i;
+            while (j < idn && ids[j] != ',') j++;
+            /* id -> entry (column 8 of tests/batches.tsv) */
+            for (int64_t q = 0; q < bn;) {
+                int64_t qs = q;
+                while (q < bn && bt[q] != '\n') q++;
+                const char *rb = (const char *)bt + qs, *re = (const char *)bt + q;
+                if (q < bn) q++;
+                const char *c0; size_t n0;
+                if (!pp_col(rb, re, 0, &c0, &n0) || n0 != j - i || !mm_same(c0, ids + i, n0)) continue;
+                const char *en; size_t enn;
+                if (pp_col(rb, re, 8, &en, &enn) && pp_ends_cx(en, enn)) {
+                    if (nentries >= max_tools) skipped++;
+                    else pp_add(en, enn, max_tools);
+                }
+                break;
+            }
+            i = j + 1;
+        }
+    }
+    int prepared = 0, failed = 0, timedout = 0, next = 0, active = 0;
+    sy_child_t kids[PP_JOBS];
+    int slot_entry[PP_JOBS];
+    long slot_start[PP_JOBS];
+    int slot_used[PP_JOBS] = {0};
+    long total_deadline = t0 + total_s * 1000;
+    while (next < nentries || active) {
+        for (int s = 0; s < jobs && next < nentries && sy_now_ms() < total_deadline; s++) {
+            if (slot_used[s]) continue;
+            char *args[] = {"sh", (char *)launcher, "--warm", entries[next], 0};
+            sy_spawn_t o;
+            sy_spawn_init(&o);
+            o.argv = args;
+            o.cwd = root;
+            o.in_fd = SY_STDIO_NULL;
+            o.out_fd = SY_STDIO_NULL;
+            o.err_fd = SY_STDIO_NULL;
+            o.pgroup = -1;
+            o.deadline_ms = per_tool_s * 1000;
+            if (sy_proc_spawn(&o, &kids[s]) < 0) { printf("PRERUN_PREWARM_TOOL\tentry=%s\tstatus=FAILED\treason=spawn\n", entries[next]); failed++; next++; continue; }
+            slot_used[s] = 1; slot_entry[s] = next; slot_start[s] = sy_now_ms(); active++; next++;
+        }
+        if (!active) break;
+        for (int s = 0; s < jobs; s++) {
+            if (!slot_used[s]) continue;
+            sy_exit_t st;
+            int w = sy_proc_try_wait(&kids[s], &st);
+            if (w == 0) continue;
+            slot_used[s] = 0; active--;
+            long ms = sy_now_ms() - slot_start[s];
+            int rc = w < 0 ? -1 : sy_exit_code(&st);
+            if (rc == 0) { prepared++; printf("PRERUN_PREWARM_TOOL\tentry=%s\tstatus=PREPARED\tms=%ld\n", entries[slot_entry[s]], ms); }
+            else if (rc == 124) { timedout++; printf("PRERUN_PREWARM_TOOL\tentry=%s\tstatus=TIMEOUT\tms=%ld\n", entries[slot_entry[s]], ms); }
+            else { failed++; printf("PRERUN_PREWARM_TOOL\tentry=%s\tstatus=FAILED\trc=%d\tms=%ld\n", entries[slot_entry[s]], rc, ms); }
+            sy_proc_close(&kids[s]);
+        }
+        if (active) sy_sleep_ms(20);
+        if (sy_now_ms() >= total_deadline && next < nentries) { skipped += nentries - next; next = nentries; }
+    }
+    printf("PRERUN_PREWARM\ttools=%d\tprepared=%d\tfailed=%d\ttimeout=%d\tskipped=%d\twall_ms=%ld\tscope=run-cache-only-not-a-test-result\n",
+           nentries, prepared, failed, timedout, skipped, sy_now_ms() - t0);
+    return 0;
+}
