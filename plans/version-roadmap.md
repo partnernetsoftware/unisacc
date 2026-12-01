@@ -385,3 +385,27 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 | R1 v4、R2、R3 | 已落库(f6f1a3bb2、4278d6f20),上文"修改中"一行已过时 | git log 第一父链 |
 | A v3 | A3-2、A3-3 已落(52a7df1e5、009e49ba2);A3-1 必进 v0.1.16(单元 V16-A3-1-purge-landing) | 红绿证据 /tmp/cdx-work/v016-purge-landing.YLQtgy/a3-1-*.out,不依赖其它项 |
 | U5b、P2b-a2、U6、U8、W5、A-include、B1/B2 | 顺延 v0.1.17,名册行为 V17-*(U6 等已发布 OID,U8 等 cx-pkgs 的 textx 输入,W5 等二者与 U5b) | 补丁原件已丢,须重做或重生 layer-api;W5 前置三项均不存在,放进本版只会拖长冻结 |
+
+### 2026-12-01 v0.1.16 第三批落库归属
+
+版本第一父链从 `867325d45` 到 `1a1619872`，两端均计入。车道开发属主按源码提交的 `X-Unisacc-Window` 记录。合入回执中的验证结论只适用于该行标明的树和门。
+
+| 交付物 | 属主 | 版本提交与车道提交 | 证据 |
+| --- | --- | --- | --- |
+| 清理执行回执区分隔离未完成与事后复查失败 | cdx-b | 合入 `867325d45`，源码 `0abd5b1da` | `seq-v_cdx-b.txt:27,31` 为 derive `PASS`（树 `7a28d681`，`cleared=1`）及 `GIT_MERGE rc=0`。隔离回执 `isolated-layout.log:55` 为 `BATCH_RUN id=release-cache-retain status=PASS rc=0 assertions=41`。 |
+| 摘除迁移准入表的旧派生策略行 | cdx-devsvc 补丁，cc 整合 | `15a689c16` | 提交说明点名 `migration-admission-table` 的权重、输入映射和策略行，`pol2.out:1-2` 记录 `COMMITTED` 与 `GIT_PUSH rc=0`。 |
+| 冻结门与开发服务切换 Markdown 名册 | cdx-devsvc | 合入 `f42817e8b`，源码 `bc3f02b28` | 提交说明记录冻结门与开发服务读者切换，`seq51.out:5-6` 记录该版本合入和推送均为 `rc=0`。 |
+| 版本门兼容 w 属主车道与两代工作树锚点 | cdx-devsvc | 合入 `6f79294fc`，源码 `10c5cfce3` | `seq-v_cdx-devsvc.txt:23,30,34` 记录 genall `CLEAN`、derive `PASS`（树 `64e04713`，`cleared=1`）及 `GIT_MERGE rc=0`。 |
+| 预跑磁盘采样进程生命周期及独立检查 | cc3 | 合入 `1f2afa3a6`，源码 `8b0f24f59`、`449a6d90c` | 源码提交说明记录磁盘样本共用预算、有界回收和父进程退出后的看门狗。 `seq-v_cc3.txt:86,100,110` 记录生命周期检查 `PASS`（10023 ms）、父进程检查 `PASS`（9486 ms）及 `GIT_MERGE rc=0`。 |
+| 两份历史豁免表和退役看板夹具切换 Markdown | cdx | 合入 `c231787cd`，源码 `eb15ce15f`、`fd87907ad` | 两条源码提交说明分别记录历史表和看板夹具迁移，`seq54.out:5-6` 记录该版本合入和推送均为 `rc=0`。 |
+| 版本树文档与退役表检查切换读者路径 | cdx-c | 合入 `f1bccb077`，源码 `adfebf012` | 提交回执 `250104304-911091` 记录 29 路径。 `seq-v_cdx-c.txt:31,33,37` 记录 genall、derive 在同一树 `bb2f4ff4` 上各 `PASS cleared=1`，以及 `GIT_MERGE rc=0`。 |
+| 名册将车道工具登记标记为完成 | cc | `262f25282` | 提交说明将 `lane-toolsreg` 标记为 `DONE`，并指明源码证据 `8b0f24f59` 和版本合入 `1f2afa3a6`。 |
+| 版本树删除 21 份旧计划 TSV | cc | `bf8d560ee` | 提交说明记录删除 21 份旧表，读者切换到 Markdown 与 `exec/facts/nn-migration-baseline/`。 `del21.out:40` 确认提交，`push.out:2` 记录 `GIT_PUSH rc=0`。 |
+| 按冻结树历史核销派生延期并固定真实祖先图 | cdx | 合入 `93ac1a60f`，源码 `e9d35ebd0`、`10967ea11` | 两条源码提交说明给出冻结树历史与真实 Git 祖先图。 `seq-v_cdx.txt:27,29,33` 记录 genall `CLEAN`、derive `PASS`（树 `b1bc5d18`，`cleared=2`）及 `GIT_MERGE rc=0`。 |
+| 登记 V17 车道清单字段校验补落项 | cc 登记，cdx-devsvc 执行 | `1a1619872` | 提交说明点名 `V17-lane-manifest-shape-gate`。 `r27.out:10-11` 记录名册提交及推送成功。 |
+
+#### V17 补落单元
+
+`V17-lane-manifest-shape-gate` 归 cdx-devsvc，车道 `w/cdx-devsvc`，状态 `QUEUED`。名册的 `waits_on` 为 `v0.1.16 published`，沿用 `1a1619872` 已登记的单元。旧 derive 键 `9e1405e1309c` 和 genall 键 `56ecaf7261dd` 共用这一个单元。
+
+接口为 `tools/tables-gen.cx --shape --index` 使用 `tools/cxlib/testplan.cx` 的正式登记字段约束。验收在 `tools/check-precommit-derive.cx` 增加暂存清单回归，要求字段数与枚举都正确但预算为 `0` 的行在生成投影前被具名拒绝，并核对材料、入口和预期标记约束及合法行在两条入口的判定一致。
