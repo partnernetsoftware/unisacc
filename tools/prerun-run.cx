@@ -302,6 +302,12 @@ static int stop_alert(void) {
     free(b);
     return 1;
 }
+static int self_noalert;
+/* Final exit decision of a run: a driver stop (rc not 0 or 2) with STOP.alert present exits PR_RC_ALERT. */
+static int finish_rc(int rc) {
+    if (rc != 0 && rc != 2 && stop_alert()) return PR_RC_ALERT;
+    return rc;
+}
 static int status(void) {
     if (fold_strict(out, latest, &nlatest, 0)) return 2;
     puts("batch\tstatus\tclass\treason");
@@ -705,6 +711,17 @@ static int self_test(void) {
     fixture_result("stream-keeps-stop-and-inherits-lock", lock >= 0 &&
         stream_driver(progress_child, lock, 5, window) == 1 &&
         !strcmp(window, "W0000") && !strcmp(stop_id, "demo"), &failed);
+    {
+        char alert_child[4600];
+        window[0] = 0;
+        int ac = cx_fmt(alert_child, sizeof alert_child,
+            "%sprintf 'PRERUN_STOP\\tbatch=demo\\tretries=2\\twindow=W0000\\traw=demo\\tFAIL\\n'; exit 1",
+            self_noalert ? "" : "printf 'PRERUN_STOP_ALERT\\trc=1\\tnproc=16\\tloadavg_running_total=0.1 0.1 0.1 1/100 1\\tout=x\\n' > \"$ALERT_OUT/STOP.alert\"; ");
+        char *alert_run[] = {"sh", "-c", alert_child, 0};
+        int ar = ac || sy_setenv("ALERT_OUT", out, 1) ? -1 : stream_driver(alert_run, lock, 5, window);
+        (void)sy_unsetenv("ALERT_OUT");
+        fixture_result("stop-alert-final-summary-exit-3", ar == 1 && finish_rc(ar) == PR_RC_ALERT, &failed);
+    }
     if (lock >= 0) sy_close(lock);
     fixture_result("unlisted-red-stops", !mark_window("W0000") && sy_exists(mark) == 0, &failed);
     if (cx_fmt(policy[0].id, sizeof policy[0].id, "demo") ||
@@ -785,6 +802,7 @@ static int self_test(void) {
 }
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--stamp-policy-row")) return stamp_policy_row(argv[2], argv[3]);
+    if (argc == 3 && !strcmp(argv[1], "--self-test") && !strcmp(argv[2], "--noalert")) { self_noalert = 1; return self_test(); }
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     const char *root_arg = 0, *out_arg = 0, *candidate = 0, *ver = 0;
     const char *old = 0, *tmp = 0, *rev = 0;
@@ -854,6 +872,5 @@ int main(int argc, char **argv) {
         if (!progress(0)) { rc = refuse("progress"); break; }
     }
     sy_close(lock);
-    if (rc != 0 && rc != 2 && stop_alert()) return PR_RC_ALERT;
-    return rc;
+    return finish_rc(rc);
 }
