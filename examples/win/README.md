@@ -173,7 +173,7 @@ unisacc: no host function GetCursorPos     <- 编译干净，运行 exit 127
 ## 两条路线（用户 2026-10-03 补充的要求）与它们各自的实测边界
 
 Windows 上要同时支持两条路线：**原生 Win32 libc/DLL**，和**包装出来的 Win POSIX**
-（类似 cosmopolitan，但更轻）。实测下来这两条路线不是二选一，而是应该分工——
+（由 unisacc 自带轻量层实现，原历史类比见 `archive/external-compiler-purge-sliceA/INDEX.md`）。实测下来这两条路线不是二选一，而是应该分工——
 因为仓库里其实有**三条**互不相同的 Windows 互操作通道，各自的能力上限不同：
 
 | 通道 | 名字来源 | 参数个数 | 实测上限 |

@@ -1,0 +1,200 @@
+/* tools/check-commit-own-emit.cx -- U1a v6 isolated fixtures for commit-own --emit-tree --expect-old OLD.
+ *
+ * Killing mutations paired per assertion:
+ *   1. emit-dup-expect-old     <- drop duplicate --expect-old refusal
+ *   2. emit-invalid-oid        <- drop co_is_hex40() check
+ *   3. emit-hook-not-fired     <- drop -c core.hooksPath=/dev/null in co_build_idx / write-tree
+ *   4. emit-split-index-clean  <- drop -c core.splitIndex=false in co_build_idx / write-tree
+ *   5. emit-aba-foreign-row    <- drop --base-rev OLD in co_owndiff (reads live HEAD instead of OLD)
+ *   6. emit-b-deletes-a-file   <- read HEAD instead of expect_old in deletion check
+ *   7. emit-head-moved-refused <- drop final HEAD comparison
+ *   8. emit-whole-ambiguous-old-bound <- read live HEAD during the ambiguity guard */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static int coe_sh(const char *cmd, char *out, long out_sz) {
+    char *v[] = {"/bin/sh", "-c", (char *)cmd, 0};
+    char *buf = 0; size_t bn = 0;
+    int rc = cx_runv_timeout(v, 30, &buf, &bn);
+    if (out && out_sz > 0) {
+        long n = (long)bn >= out_sz ? out_sz - 1 : (long)bn;
+        if (buf && n > 0) {
+            for (long i = 0; i < n; i++) out[i] = buf[i];
+            out[n] = 0;
+        } else out[0] = 0;
+    }
+    if (buf) mm_free(buf);
+    return rc;
+}
+
+static int coe_has(const char *s, const char *sub) {
+    long size = tx_len(s, 4096), wanted = tx_len(sub, 256);
+    for (long offset = 0; offset <= size - wanted; offset++)
+        if (tx_same(s + offset, wanted, sub, wanted)) return 1;
+    return 0;
+}
+
+static void coe_ck(const char *name, int ok, int *a, int *f) {
+    (*a)++;
+    if (ok) sy_printf("PASS\t%s\n", name);
+    else { (*f)++; sy_printf("FAIL\t%s\n", name); }
+}
+
+static int coe_oid(const char *s) {
+    for (int i = 0; i < 40; i++) if (!s[i] || !strchr("0123456789abcdef", s[i])) return 0;
+    return 1;
+}
+
+static int coe_tree(const char *out, const char *old, char tree[41]) {
+    const char *prefix = "COMMIT_OWN_TREE\t";
+    long pl = strlen(prefix), n = strlen(out);
+    if (n != pl + 82 || !tx_prefix(out, n, prefix, pl) || !coe_oid(out + pl) ||
+        out[pl + 40] != '\t' || !tx_same(out + pl + 41, 40, old, 40) || out[n - 1] != '\n') return 0;
+    return tx_copy(tree, 41, out + pl, 40) == 0;
+}
+
+static int coe_aba_git(const char *base, char *shim, size_t cap) {
+    char path[700];
+    const char *script = "#!/bin/sh\n"
+        "case \"$COE_MODE:$1:$2:$4\" in\n"
+        "table:show:*:table.tsv:|delete:ls-tree:*:keep.txt)\n"
+        "  \"$COE_GIT\" update-ref HEAD \"$COE_B\" \"$COE_A\" || exit 88\n"
+        "  \"$COE_GIT\" \"$@\"; rc=$?\n"
+        "  \"$COE_GIT\" update-ref HEAD \"$COE_A\" \"$COE_B\" || exit 89\n"
+        "  printf '%s\\n' ABA >>\"$COE_MARK\" || exit 90\n"
+        "  exit \"$rc\";;\n"
+        "esac\nexec \"$COE_GIT\" \"$@\"\n";
+    return cx_fmt(shim, cap, "%s/bin", base) || sy_mkdir_all(shim, 0700) ||
+           cx_fmt(path, sizeof path, "%s/git", shim) || sy_write_atomic(path, script, strlen(script), 0700);
+}
+
+int main(void) {
+    char base[512], repo[600], cmd[4800], out[4096], cwd[4096], oid_a[64], oid_b[64], tree[41], git_path[1024], shim[680], marker[680];
+    int asserts = 0, failed = 0, rc;
+    if (sy_cwd(cwd, (int)sizeof cwd) < 0) return 2;
+    sy_unsetenv("GIT_DIR");
+    sy_unsetenv("GIT_WORK_TREE");
+    sy_unsetenv("GIT_INDEX_FILE");
+    sy_unsetenv("DEVSVC_SELF_BIN");
+    if (sy_mkdtemp(sy_tmpdir(), "check-co-emit-", base, sizeof base) < 0) return 2;
+    if (cx_fmt(repo, sizeof repo, "%s/r", base)) { (void)sy_remove_all(base); return 2; }
+
+    /* Setup isolated repo with commit A containing table.tsv and keep.txt */
+    if (cx_fmt(cmd, sizeof cmd,
+               "mkdir -p '%s' && ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -s '%s/tools' '%s/tools' && "
+               "ln -s '%s/cx' '%s/cx' && ln -s '%s/ext' '%s/ext' && cp '%s/cxroot.tsv' '%s/cxroot.tsv' && "
+               "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE git -C '%s' -c core.hooksPath=/dev/null init -q -b main && "
+               "printf 'k1\tv1\nk2\tv2\n' > '%s/table.tsv' && echo a > '%s/keep.txt' && "
+               "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE git -C '%s' -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com add table.tsv keep.txt && "
+               "env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE git -C '%s' -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m A && "
+               "git -C '%s' rev-parse HEAD",
+               repo, cwd, repo, cwd, repo, cwd, repo, cwd, repo, cwd, repo, repo, repo, repo, repo, repo, repo) ||
+        coe_sh(cmd, oid_a, sizeof oid_a) != 0 || tx_len(oid_a, sizeof oid_a) < 40) {
+        (void)sy_remove_all(base); return 2;
+    }
+    oid_a[40] = 0;
+
+    /* 1. emit-dup-expect-old */
+    if (!cx_fmt(cmd, sizeof cmd,
+                "cd '%s' && sh ./unisacc.com tools/commit-own.cx -- --emit-tree --expect-old '%s' --expect-old '%s' --whole keep.txt 2>&1",
+                repo, oid_a, oid_a)) {
+        rc = coe_sh(cmd, out, sizeof out);
+        coe_ck("emit-dup-expect-old", rc == 2 && coe_has(out, "duplicate --expect-old"), &asserts, &failed);
+    }
+
+    /* 2. emit-invalid-oid */
+    if (!cx_fmt(cmd, sizeof cmd,
+                "cd '%s' && sh ./unisacc.com tools/commit-own.cx -- --emit-tree --expect-old zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz --whole keep.txt 2>&1",
+                repo)) {
+        rc = coe_sh(cmd, out, sizeof out);
+        coe_ck("emit-invalid-oid", rc == 2 && coe_has(out, "--expect-old"), &asserts, &failed);
+    }
+
+    /* A real index write first proves the hook can leave its witness. */
+    int live_hook = 0;
+    if (!cx_fmt(cmd, sizeof cmd,
+                "mkdir -p '%s/.git/hooks' && printf '#!/bin/sh\\ntouch %s/hook-fired\\n' > '%s/.git/hooks/post-index-change' && "
+                "chmod +x '%s/.git/hooks/post-index-change' && git -C '%s' config core.hooksPath '%s/.git/hooks' && "
+                "cd '%s' && printf 'probe\\n' > hook-probe && git add hook-probe && git -c core.hooksPath=/dev/null read-tree HEAD",
+                repo, base, repo, repo, repo, repo, repo) && !coe_sh(cmd, out, sizeof out) &&
+        !cx_fmt(marker, sizeof marker, "%s/hook-fired", base) && sy_exists(marker) == 1 && !sy_unlink(marker)) live_hook = 1;
+    if (!cx_fmt(cmd, sizeof cmd,
+                "git -C '%s' config core.splitIndex true && "
+                "cd '%s' && sh ./unisacc.com tools/commit-own.cx -- --emit-tree --expect-old '%s' --whole keep.txt 2>/dev/null",
+                repo, repo, oid_a)) {
+        rc = coe_sh(cmd, out, sizeof out);
+        coe_ck("emit-hook-not-fired", live_hook && rc == 0 && coe_tree(out, oid_a, tree) && sy_exists(marker) == 0, &asserts, &failed);
+        if (!cx_fmt(cmd, sizeof cmd, "test -z \"$(ls '%s/.git'/sharedindex.* 2>/dev/null)\"", repo)) {
+            coe_ck("emit-split-index-clean", rc == 0 && coe_sh(cmd, out, sizeof out) == 0, &asserts, &failed);
+        }
+    }
+
+    /* B changes the foreign row and deletes keep.txt. */
+    if (coe_sh("command -v git", git_path, sizeof git_path) || git_path[0] != '/' ||
+        cx_fmt(cmd, sizeof cmd,
+               "cd '%s' && git config core.splitIndex false && printf 'k1\\tv1\\nk2\\tv2_foreign\\n' > table.tsv && "
+               "git rm -q keep.txt && git add table.tsv && git -c user.name=t -c user.email=t@example.invalid commit -qm B && "
+               "git rev-parse HEAD && git -c core.hooksPath=/dev/null reset -q --hard '%s'", repo, oid_a) ||
+        coe_sh(cmd, oid_b, sizeof oid_b) || strlen(oid_b) != 41 || !coe_oid(oid_b) ||
+        coe_aba_git(base, shim, sizeof shim)) { (void)sy_remove_all(base); return 2; }
+    git_path[strcspn(git_path, "\n")] = 0;
+    oid_b[40] = 0;
+
+    const char *aba = "PATH='%s':\"$PATH\" COE_GIT='%s' COE_A='%s' COE_B='%s' COE_MARK='%s'";
+    char prefix[2200];
+    int ok = 0;
+    if (!cx_fmt(marker, sizeof marker, "%s/table-moved", base) &&
+        !cx_fmt(prefix, sizeof prefix, aba, shim, git_path, oid_a, oid_b, marker) &&
+        !cx_fmt(cmd, sizeof cmd, "cd '%s' && printf 'k1\\tv1_new\\nk2\\tv2_foreign\\n' > table.tsv && "
+                "%s COE_MODE=table sh ./unisacc.com tools/commit-own.cx -- --emit-tree --expect-old '%s' --keyed table.tsv k1 2>/dev/null",
+                repo, prefix, oid_a)) {
+        rc = coe_sh(cmd, out, sizeof out);
+        ok = rc == 0 && sy_exists(marker) == 1 && coe_tree(out, oid_a, tree) &&
+             !cx_fmt(cmd, sizeof cmd, "git -C '%s' show '%s:table.tsv'", repo, tree) &&
+             coe_sh(cmd, out, sizeof out) == 0 && tx_eqz(out, "k1\tv1_new\nk2\tv2\n");
+    }
+    coe_ck("emit-aba-foreign-row", ok, &asserts, &failed);
+
+    ok = 0;
+    if (!cx_fmt(marker, sizeof marker, "%s/delete-moved", base) &&
+        !cx_fmt(prefix, sizeof prefix, aba, shim, git_path, oid_a, oid_b, marker) &&
+        !cx_fmt(cmd, sizeof cmd, "cd '%s' && rm keep.txt && %s COE_MODE=delete "
+                "sh ./unisacc.com tools/commit-own.cx -- --emit-tree --expect-old '%s' --whole keep.txt 2>/dev/null",
+                repo, prefix, oid_a)) {
+        rc = coe_sh(cmd, out, sizeof out);
+        ok = rc == 0 && sy_exists(marker) == 1 && coe_tree(out, oid_a, tree) &&
+             !cx_fmt(cmd, sizeof cmd, "git -C '%s' ls-tree '%s' -- keep.txt", repo, tree) &&
+             coe_sh(cmd, out, sizeof out) == 0 && out[0] == 0;
+    }
+    coe_ck("emit-b-deletes-a-file", ok, &asserts, &failed);
+
+    ok = 0;
+    if (!cx_fmt(cmd, sizeof cmd, "cd '%s' && git update-ref HEAD '%s' '%s' && sh ./unisacc.com tools/commit-own.cx -- "
+                "--emit-tree --expect-old '%s' --keyed table.tsv k1 2>&1", repo, oid_b, oid_a, oid_a)) {
+        rc = coe_sh(cmd, out, sizeof out);
+        ok = rc == 2 && coe_has(out, "emit-tree HEAD moved from --expect-old") && !coe_has(out, "COMMIT_OWN_TREE\t");
+    }
+    coe_ck("emit-head-moved-refused", ok, &asserts, &failed);
+
+    ok = 0;
+    if (!cx_fmt(marker, sizeof marker, "%s/ambiguous-moved", base) &&
+        !cx_fmt(prefix, sizeof prefix, aba, shim, git_path, oid_a, oid_b, marker) &&
+        !cx_fmt(cmd, sizeof cmd, "cd '%s' && git update-ref HEAD '%s' '%s' && printf 'staged\\n' > keep.txt && git add keep.txt && "
+                "printf 'worktree\\n' > keep.txt && %s COE_MODE=delete "
+                "sh ./unisacc.com tools/commit-own.cx -- --emit-tree --expect-old '%s' --whole keep.txt 2>&1",
+                repo, oid_a, oid_b, prefix, oid_a)) {
+        rc = coe_sh(cmd, out, sizeof out);
+        ok = rc == 1 && sy_exists(marker) == 1 && coe_has(out, "WHOLE_AMBIGUOUS: keep.txt") && !coe_has(out, "COMMIT_OWN_TREE\t");
+    }
+    coe_ck("emit-whole-ambiguous-old-bound", ok, &asserts, &failed);
+
+    if (sy_remove_all(base)) return 2;
+    sy_printf("COMMIT_OWN_EMIT_CHECK\tassertions=%d\tfailed=%d\n", asserts, failed);
+    return asserts != 8 ? 2 : failed ? 1 : 0;
+}
