@@ -6,8 +6,8 @@
 
 <!-- identity-begin -->
 product_kind	ape1
-product_digest	89709432eaa6cc2ec85d93af4ce01bafe65243fb01b244fc7e28210a6b827300
-unisacc.com	89709432eaa6cc2ec85d93af4ce01bafe65243fb01b244fc7e28210a6b827300	9774664
+product_digest	69bd63566fca2596692b628cc68fa48c4cc7ffbb79aa24397ace337a34a7de76
+unisacc.com	69bd63566fca2596692b628cc68fa48c4cc7ffbb79aa24397ace337a34a7de76	9775228
 <!-- identity-end -->
 
 ## 身份判定规则
