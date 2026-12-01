@@ -822,7 +822,9 @@ static int rg_cold_shard(const char *stage,const char *sources,size_t sn,const c
     char *extract[]={"./tools/bound","55","tar","-xf",tar,"-C",lay,0};
     if(run(ar,buf,sizeof buf)||run(extract,buf,sizeof buf)||sy_unlink(tar)||sy_unlink(idx))return 2;
     rg_file(p,sizeof p,lay,"tests");if(sy_lstat(p,&st)||st.kind!='d')return 2;
-    for(int i=0;i<4;i++){
+    /* The merge has already staged its projection. In that case the archive
+       supplies the tables without reading or overlaying working-tree bytes. */
+    for(int i=0;sources && i<4;i++){
         char testdir[4500],live[4500];size_t n;rg_file(testdir,sizeof testdir,lay,"tests");
         char rel[64];rg_file(live,sizeof live,rg_tdir(),rg_names[i]);
         if(cx_fmt(rel,sizeof rel,"tests/%s",rg_names[i]))return 2;
@@ -1545,6 +1547,42 @@ static int rg_prepare_inventory(char bin[4400]) {
     if (rc) fprintf(stderr, "register: --tool: %s\n", why);
     return rc != 0;
 }
+
+/* A merge may project first, then run the same cold gate in a separate
+   bounded phase. Neither operation may use the shared checkout or index. */
+static int rg_private_merge(void) {
+    char root[4400], expected[4400], actual[4400];
+    const char *idx = sy_env("GIT_INDEX_FILE");
+    if (!idx || !tx_eqz(rg_tdir(), "tests") || sy_realpath(".", root, sizeof root) < 0 ||
+        cx_fmt(expected, sizeof expected, "%s/tests/manifests", root) ||
+        sy_realpath("tests/manifests", actual, sizeof actual) < 0 || !tx_eqz(expected, actual))
+        return 0;
+    char *end = strrchr(root, '/');
+    if (!end || !tx_eqz(end + 1, "derived")) return 0;
+    *end = 0;
+    const char *leaf = strrchr(root, '/');
+    sy_stat_t st;
+    return leaf && !strncmp(leaf + 1, "devsvc-merge-", 13) &&
+           !sy_lstat(root, &st) && st.kind == 'd' && st.uid == (long)sy_uid() && st.mode == 0700 &&
+           !cx_fmt(expected, sizeof expected, "%s/index", root) && tx_eqz(expected, idx) &&
+           !sy_lstat(idx, &st) && st.kind == 'f';
+}
+
+static int rg_verify_merge_shard(const char *id) {
+    char key[64], stage[4400], root[4400], want[48];
+    if (!rg_private_merge()) rg_die("REFUSE merge-private-shard-scope", id);
+    if (cx_fmt(key, sizeof key, "%s\t", id)) return 2;
+    long shard = rg_shard_of(key, strlen(key));
+    if (shard < 0 || cx_fmt(want, sizeof want, "tools-compile-%03ld", shard) ||
+        !tx_eqz(id, want) || !has_key(rg_bpath(), id)) rg_die("REFUSE merge-shard-id", id);
+    if (sy_realpath(".", root, sizeof root) < 0 ||
+        sr_write_space("merge-cold-shard", root) ||
+        sy_mkdtemp(root, "register-shard-", stage, sizeof stage)) return 2;
+    int rc = rg_cold_shard(stage, 0, 0, 0, 0, 0, 0, (int)shard);
+    if (rg_clean_layout(stage)) rg_die("REFUSE merge-cold-shard-cleanup", id);
+    return rc;
+}
+
 static int rg_tool_mode(int argc, char **argv) {
     static char buf[1 << 15];
     const char *tools[RG_TOOLS_MAX], *kinds[RG_TOOLS_MAX], *owner = 0; int staged[RG_TOOLS_MAX], have[RG_TOOLS_MAX], nt = 0, i, j, rc, lk;
@@ -1552,9 +1590,12 @@ static int rg_tool_mode(int argc, char **argv) {
     long at, rows = 0, shards, added_src = 0, added_sh = 0, removed_sh = 0, added_pin = 0, need_pin = 0, ins, *seen;
     int ch_s, ch_b, ch_p = 0, dirty = 0;
     int sync_dry=argc==4 && tx_eqz(argv[1],"--tool") && tx_eqz(argv[2],"--sync") && tx_eqz(argv[3],"--dry");
-    int publishing=argc==3 && tx_eqz(argv[1],"--tool") && tx_eqz(argv[2],"--sync");
+    int merge_projection=argc==4 && tx_eqz(argv[1],"--tool") && tx_eqz(argv[2],"--sync") &&
+                         tx_eqz(argv[3],"--merge-project-shards");
+    int publishing=(argc==3 && tx_eqz(argv[1],"--tool") && tx_eqz(argv[2],"--sync")) || merge_projection;
     int sync=publishing || sync_dry;
     char stage[4400],stage_tests[4500],stage_sources[4600],stage_batches[4600];
+    if (merge_projection && !rg_private_merge()) rg_die("REFUSE merge-private-shard-scope", 0);
     for (i = 1; !sync && i < argc; i++) {
         if (tx_eqz(argv[i], "--tool") && i + 1 < argc) {
             const char *t = argv[++i]; size_t tl = strlen(t); struct stat st; int dup = 0;
@@ -1681,7 +1722,7 @@ static int rg_tool_mode(int argc, char **argv) {
         rc=run(verify,buf,sizeof buf);
         if(cx_fmt(want,sizeof want,"%ld\n",shards) || rc || !tx_eqz(buf,want))rg_die("sync shard verification",buf);
         RgShardPlan plan={0};rg_plan_shards(&plan,stage,bb,bn,nb,nbn);
-        if(publishing && added_sh){
+        if(publishing && added_sh && !merge_projection){
             rg_unlock(lk);
             for(j=0;j<shards;j++)if(!seen[j] && rg_cold_shard(stage,ns,nsn,nb,nbn,plan.coverage,plan.cn,j)){
                 rg_clean_layout(stage);rg_die("cold-shard-preflight",0);
@@ -1836,6 +1877,8 @@ int main(int argc, char **argv) {
         else rg_recover();
         rg_unlock(fd);return 0;
     }
+    if (argc == 4 && tx_eqz(argv[1], "--qualify-tree") && tx_eqz(argv[2], "--cold-shard"))
+        return rg_verify_merge_shard(argv[3]);
     /* The split merge route takes a tree OID and a private per-batch directory:
        --prepare-layout creates the shallow layout, --prepare-batch prepares its materials,
        and --run-batch consumes those materials using the native runner.

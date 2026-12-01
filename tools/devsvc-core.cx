@@ -4825,6 +4825,28 @@ static int mg_lane_shards_due(const char *wt) {
     return registered < (rows + 7) / 8;
 }
 
+static int mg_lane_shard_step(char **argv, const char *wt, const char *log, const char *step,
+                              const char *id, const char *marker) {
+    np_result r = {0};
+    char output[8192] = "", why[1024];
+    printf("MERGE_DERIVE_BEGIN\tphase=tools-compile-shards-%s\tbound_s=55\tid=%s\n", step, id);
+    fflush(stdout);
+    int launch = np_run(argv, wt, 0, 55, &r, why, sizeof why);
+    int rc = r.residue ? 125 : r.timed_out ? 124 : launch ? 2 : r.rc;
+    long n = mg_output_tail(log, output, sizeof output);
+    if (n) fwrite(output, 1, (size_t)n, stdout);
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    if (launch) fprintf(stderr, "MERGE_SHARD_TRANSPORT\tphase=%s\t%s\n", step, why);
+    np_free(&r);
+    if (!rc && tx_find(output, n, marker, strlen(marker)) < 0) rc = 2;
+    if (!rc) return 0;
+    char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
+    clean(tail);
+    printf("MERGE_HINT\tlane-derive-step-failed\tstep=tools-compile-shards-%s\tbound_s=55\tid=%s\trc=%d\ttail=%s\n",
+           step, id, rc, tail[0] ? tail : "-");
+    return 1;
+}
+
 static int mg_lane_register_shards(const char *root, const char *rd, const char *wt, const char *gd) {
     int due = mg_lane_shards_due(wt);
     if (due <= 0) return due < 0 ? mg_lane_step_failed("tools-compile-shard-plan", 2) : 0;
@@ -4833,44 +4855,56 @@ static int mg_lane_register_shards(const char *root, const char *rd, const char 
         cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
         cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", mg_idx) ||
         cx_fmt(workopt, sizeof workopt, "--work-tree=%s", wt)) return mg_lane_step_failed("tools-compile-shard-paths", 2);
-    const char *phases[] = {"prepare-runner", "register"};
-    const char *marks[] = {"REGISTER_QUALIFY_PREPARE\t", "REGISTER_SYNC\tstatus=PUBLISHED\t"};
-    char *args[] = {"--qualify-tree", "--tool"};
-    for (int i = 0; i < 2; i++) {
-        if (sr_write_space(phases[i], wt) || sr_write_space(phases[i], sy_tmpdir())) return 1;
-        char log[PW + 64], output[8192] = "", why[160];
-        if (cx_fmt(log, sizeof log, "%s/tools-compile-shard-%s.log", mg_tmp, phases[i]))
-            return mg_lane_step_failed("tools-compile-shard-log", 2);
-        char *v[] = {"env", genv, wenv, ienv, "UNISACC_TABLES=tests", "sh", "-c", (char *)mg_capture,
-                     "devsvc-shard", log, "sh", prod, "tools/register.cx", "--", args[i], i ? "--sync" : "--prepare", 0};
-        np_result r = {0};
-        printf("MERGE_DERIVE_BEGIN\tphase=tools-compile-shards-%s\tbound_s=55\n", phases[i]);
-        fflush(stdout);
-        int launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
-        int rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
-        long n = mg_output_tail(log, output, sizeof output);
-        if (n) fwrite(output, 1, (size_t)n, stdout);
-        if (r.errn) fwrite(r.err, 1, r.errn, stderr);
-        np_free(&r);
-        if (!rc && tx_find(output, n, marks[i], strlen(marks[i])) < 0) rc = 2;
-        if (rc) {
-            char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
-            clean(tail);
-            printf("MERGE_HINT\tlane-derive-step-failed\tstep=tools-compile-shards-%s\tbound_s=55\trc=%d\ttail=%s\n",
-                   phases[i], rc, tail[0] ? tail : "-");
-            return 1;
-        }
+    char log[PW + 64], table[PW + 64];
+    if (cx_fmt(log, sizeof log, "%s/tools-compile-shard.log", mg_tmp) ||
+        cx_fmt(table, sizeof table, "%s/tests/batches.tsv", wt))
+        return mg_lane_step_failed("tools-compile-shard-paths", 2);
+    if (sr_write_space("tools-compile-shards", wt) || sr_write_space("tools-compile-shards", sy_tmpdir())) return 1;
+    char *v[] = {"env", genv, wenv, ienv, "UNISACC_TABLES=tests", "sh", "-c", (char *)mg_capture,
+                 "devsvc-shard", log, "sh", prod, "tools/register.cx", "--", "--qualify-tree", "--prepare", 0, 0};
+    if (mg_lane_shard_step(v, wt, log, "prepare-runner", "-", "REGISTER_QUALIFY_PREPARE\t")) return 1;
+    unsigned char *before = 0, *after = 0;
+    int64_t bn = 0, an = 0;
+    if (sy_read_file(table, &before, &bn, 4 << 20)) return mg_lane_step_failed("tools-compile-shard-read-before", 2);
+    v[14] = "--tool"; v[15] = "--sync"; v[16] = "--merge-project-shards";
+    if (mg_lane_shard_step(v, wt, log, "register", "-", "REGISTER_SYNC\tstatus=PUBLISHED\t")) {
+        mm_free(before);
+        return 1;
     }
     char buf[1024];
     char *add[] = {workopt, "add", "-A", "--", "tests/tools-compile-sources.tsv", "tests/batches.tsv",
                    "tests/coverage.tsv", (char *)mg_shard_glob, 0};
     int rc = mg_git(rd, add, buf, sizeof buf);
     if (rc) {
+        mm_free(before);
         clean(buf);
         printf("MERGE_HINT\tlane-derive-step-failed\tstep=tools-compile-shard-stage\trc=%d\ttail=%s\n", rc, buf);
         return 1;
     }
-    if (mg_lane_shards_due(wt) != 0) return mg_lane_step_failed("tools-compile-shard-projection", 2);
+    if (mg_lane_shards_due(wt) != 0 || sy_read_file(table, &after, &an, 4 << 20)) {
+        mm_free(before);
+        return mg_lane_step_failed("tools-compile-shard-projection", 2);
+    }
+    int tested = 0;
+    for (long at = 0; at < an && !rc;) {
+        const char *row = (char *)after + at;
+        long width = tx_chr(row, an - at, '\n');
+        if (width < 0) { rc = 2; break; }
+        at += width + 1;
+        if (!tx_prefix(row, width, "tools-compile-", 14)) continue;
+        long idn = tx_chr(row, width, '\t');
+        char id[64], key[70], marker[96];
+        if (idn < 15 || tx_copy(id, sizeof id, row, idn) ||
+            cx_fmt(key, sizeof key, "\n%s\t", id) ||
+            cx_fmt(marker, sizeof marker, "REGISTER_COLD\tid=%s\t", id)) { rc = 2; break; }
+        if (tx_find((char *)before, bn, key, strlen(key)) >= 0) continue;
+        v[14] = "--qualify-tree"; v[15] = "--cold-shard"; v[16] = id;
+        rc = mg_lane_shard_step(v, wt, log, "cold-shard", id, marker);
+        tested++;
+    }
+    mm_free(before); mm_free(after);
+    if (rc == 1) return 1; /* The failed cold phase already emitted its own hint. */
+    if (rc || !tested) return mg_lane_step_failed("tools-compile-shard-cold-proof", rc ? rc : 2);
     printf("MERGE_DERIVE_STAGE\tphase=tools-compile-shards\tbound_s=55\n");
     return 0;
 }
