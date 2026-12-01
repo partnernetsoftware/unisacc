@@ -1,0 +1,167 @@
+// Read-only release-train capacity estimate from a retained published run.
+// Counts apparent regular-file bytes by path. Shared e3 is a cold-pool
+// allowance. Historical e3 growth, temporary artifacts and peak are unmeasured.
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sys.posix
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.releaseversion
+#pragma cx use sysx.processcore
+
+#define CAP 4096
+typedef struct { long long bytes; unsigned int files; long end; } Usage;
+
+static int field(const char *text, size_t n, const char *prefix, char *out, size_t cap) {
+    int found = 0;
+    size_t k = strlen(prefix);
+    for (size_t at = 0; at < n;) {
+        const char *line = text + at;
+        const char *nl = memchr(line, '\n', n - at);
+        size_t len = nl ? (size_t)(nl - line) : n - at;
+        if (len >= k && !memcmp(line, prefix, k)) {
+            if (found++ || len == k || len - k >= cap ||
+                cx_fmt(out, cap, "%.*s", (int)(len - k), line + k)) return 0;
+        }
+        at += len + (nl != 0);
+    }
+    return found == 1;
+}
+static int hex_revision(const char *rev) {
+    return strlen(rev) == 40 && strspn(rev, "0123456789abcdef") == 40;
+}
+static int within(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    return !strncmp(path, dir, n) && path[n] == '/' && path[n + 1];
+}
+static int read_field(const char *root, const char *leaf, const char *key, char *out, size_t cap) {
+    char path[CAP];
+    sy_stat_t st;
+    if (cx_fmt(path, sizeof path, "%s/%s", root, leaf) || sy_lstat(path, &st) ||
+        st.kind != 'f' || st.size < 1 || st.size > 65536) return 0;
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    int ok = !sy_read_file(path, &bytes, &n, 65536) && bytes && n == st.size &&
+        !memchr(bytes, 0, n) && field((const char *)bytes, n, key, out, cap);
+    free(bytes);
+    return ok;
+}
+static int measure(const char *path, unsigned long device, int depth, Usage *u) {
+    sy_stat_t st;
+    if (depth > 48 || ++u->files > 2000000 ||
+        (!(u->files & 255) && sy_now_ms() >= u->end) ||
+        sy_lstat(path, &st) || st.dev != device) return 0;
+    if (st.kind == 'l') return 1;
+    if (st.kind == 'f') {
+        if (st.size < 0 || u->bytes > 9223372036854775807LL - st.size) return 0;
+        u->bytes += st.size;
+        return 1;
+    }
+    if (st.kind != 'd') return 0;
+    sy_dir_t dir;
+    if (sy_dir_open(&dir, path)) return 0;
+    int status = 0, ok = 1;
+    while (ok && (status = sy_dir_next(&dir)) == 1) {
+        char child[CAP];
+        ok = !cx_fmt(child, sizeof child, "%s/%s", path, dir.name) &&
+            measure(child, device, depth + 1, u);
+    }
+    return !sy_dir_close(&dir) && ok && status == 0;
+}
+static int usage(const char *path, long end, long long *bytes) {
+    sy_stat_t st;
+    Usage u = {0, 0, end};
+    if (sy_now_ms() >= end || sy_lstat(path, &st) || st.kind != 'd' ||
+        !measure(path, st.dev, 0, &u)) return 0;
+    *bytes = u.bytes;
+    return 1;
+}
+static int has_line(const char *text, const char *line) {
+    size_t n = strlen(line);
+    for (const char *p = text; *p;) {
+        const char *end = strchr(p, '\n');
+        if (!end) return 0;
+        if ((size_t)(end - p) == n && !memcmp(p, line, n)) return 1;
+        p = end + 1;
+    }
+    return 0;
+}
+static int git_field(const char *repo, char *op, char *spec, const char *prefix, char *out, size_t cap) {
+    char *arg[] = {"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+        "/usr/bin/git", "--no-replace-objects", (char *)op, spec, 0};
+    char why[256];
+    np_result r = {0};
+    int ok = !pc_run(arg, repo, 0, 4, &r, why, sizeof why, 1) && !r.rc && !r.timed_out &&
+        !r.residue && r.outn && r.outn <= 65536 && !memchr(r.out, 0, r.outn) &&
+        field(r.out, r.outn, prefix, out, cap);
+    if (ok && !strcmp(op, "show")) {
+        ok = has_line(r.out, "READBACK_STEP metadata PASS") &&
+            has_line(r.out, "READBACK_STEP tag PASS") &&
+            has_line(r.out, "READBACK_STEP asset-sha PASS");
+    }
+    pc_free(&r);
+    return ok;
+}
+static int publication(const char *repo, const char *version, char *rev) {
+    char tag[128], spec[256], prefix[256], tail[1024], boundary[128], top[CAP];
+    if (!rv_valid(version) ||
+        !git_field(repo, "rev-parse", "--show-toplevel", "", top, sizeof top) || strcmp(top, repo)) return 0;
+    return !cx_fmt(tag, sizeof tag, "refs/tags/v%s^{commit}", version) &&
+        git_field(repo, "rev-parse", tag, "", rev, 41) && hex_revision(rev) &&
+        !cx_fmt(spec, sizeof spec, "HEAD:release/evidence/%s/public-readback.txt", version) &&
+        !cx_fmt(prefix, sizeof prefix, "# public-readback tag=v%s version=%s commit=", version, version) &&
+        !cx_fmt(boundary, sizeof boundary, "%s ", rev) &&
+        git_field(repo, "show", spec, prefix, tail, sizeof tail) && !strncmp(tail, boundary, strlen(boundary));
+}
+static int refuse(const char *why) {
+    printf("TRAIN_DISK REFUSE reason=%s\n", why);
+    return 1;
+}
+int main(int argc, char **argv) {
+    if (argc != 7) {
+        fprintf(stderr, "usage: train-disk-estimate REPO VERSION CACHE CHAIN PRERUN WORK\n");
+        return 2;
+    }
+    char repo[CAP], cache[CAP], chain[CAP], prerun[CAP], snap[CAP], work[CAP], parent[CAP], pool[CAP];
+    char rev[41], fact[CAP];
+    if (sy_realpath(argv[1], repo, sizeof repo) < 0 ||
+        sy_realpath(argv[3], cache, sizeof cache) < 0 ||
+        sy_realpath(argv[4], chain, sizeof chain) < 0 ||
+        sy_realpath(argv[5], prerun, sizeof prerun) < 0 ||
+        sy_realpath(argv[6], work, sizeof work) < 0) return refuse("layout");
+    if (!publication(repo, argv[2], rev)) return refuse("publication");
+    if (cx_fmt(parent, sizeof parent, "%s/chains", cache) || !within(chain, parent) ||
+        !read_field(chain, "chain-run.identity", "rev=", fact, sizeof fact) || strcmp(fact, rev) ||
+        !read_field(chain, "chain-run.identity", "tools_root=", fact, sizeof fact) ||
+        sy_realpath(fact, snap, sizeof snap) < 0 ||
+        cx_fmt(parent, sizeof parent, "%s/chains/snap", cache) || !within(snap, parent) ||
+        within(chain, parent) ||
+        !read_field(snap, ".release-rev", "", fact, sizeof fact) || strcmp(fact, rev))
+        return refuse("chain-snapshot-identity");
+    if (cx_fmt(parent, sizeof parent, "%s/prerun", cache) || !within(prerun, parent) ||
+        !read_field(prerun, "frozen-source.rev", "", fact, sizeof fact) || strcmp(fact, rev) ||
+        !read_field(prerun, "run.done", "status\t", fact, sizeof fact) || strcmp(fact, "DONE"))
+        return refuse("prerun-identity");
+    long end = sy_now_ms() + 12000;
+    long long c, p, s, e;
+    if (!usage(chain, end, &c) || !usage(prerun, end, &p) || !usage(snap, end, &s) ||
+        c > 9223372036854775807LL - p || c + p > 9223372036854775807LL - s)
+        return refuse("retained-bytes-unmeasured");
+    long long total = c + p + s;
+    long cache_free = sy_disk_avail_mb(cache), work_free = sy_disk_avail_mb(work);
+    if (cache_free < 0 || work_free < 0) return refuse("free-space-unmeasured");
+    printf("TRAIN_DISK_COMPONENT role=chain bytes=%lld\n", c);
+    printf("TRAIN_DISK_COMPONENT role=prerun bytes=%lld\n", p);
+    printf("TRAIN_DISK_COMPONENT role=snap bytes=%lld\n", s);
+    printf("TRAIN_DISK_SPACE cache_free_mib=%ld work_free_mib=%ld\n", cache_free, work_free);
+    if (!cx_fmt(pool, sizeof pool, "%s/e3cache", cache) && usage(pool, end, &e) &&
+        total <= 9223372036854775807LL - e) {
+        printf("TRAIN_DISK_COMPONENT role=shared-e3cache bytes=%lld\n", e);
+        printf("TRAIN_DISK_PLAN cold_pool_bytes=%lld\n", total + e);
+    } else {
+        printf("TRAIN_DISK_PLAN cold_pool_bytes=UNMEASURED\n");
+    }
+    printf("TRAIN_DISK PASS version=%s rev=%s retained_bytes=%lld historical_e3_growth=UNMEASURED peak=UNMEASURED\n",
+        argv[2], rev, total);
+    return 0;
+}
