@@ -1336,7 +1336,7 @@ static long pd_walk_bytes(const char *dir, long cap_entries, long deadline_ms, i
     sy_dir_close(&d);
     return total;
 }
-static void pd_disk_sample(char *dst, size_t cap) {
+static void pd_disk_sample(char *dst, size_t cap, long deadline_ms) {
     const char *home = sy_env("UNISACC_PRERUN_DISK_HOME");
     if (!home || !home[0]) home = sy_env("HOME");
     const char *capenv = sy_env("UNISACC_PRERUN_DISK_CAP_ENTRIES");
@@ -1348,11 +1348,11 @@ static void pd_disk_sample(char *dst, size_t cap) {
         !cx_fmt(rc, sizeof rc, "%s/.cache/unisacc", home)) {
         int over = 0;
         pd_disk_entries = 0;
-        long t = pd_walk_bytes(e3, cap_entries, sy_now_ms() + 4000, &over, 0);
+        long t = pd_walk_bytes(e3, cap_entries, deadline_ms, &over, 0);
         if (!over) cx_fmt(a, sizeof a, "%ld", t);
         over = 0;
         pd_disk_entries = 0;
-        t = pd_walk_bytes(rc, cap_entries, sy_now_ms() + 4000, &over, 1);
+        t = pd_walk_bytes(rc, cap_entries, deadline_ms, &over, 1);
         if (!over) cx_fmt(b, sizeof b, "%ld", t);
     }
     cx_fmt(dst, cap, "e3cache_bytes=%s;runcache_bytes=%s", a, b);
@@ -1394,11 +1394,32 @@ static int pd_peak_start(const char *path, long max_s) {
     fflush(stdout);
     int pid = (int)fork();
     if (pid != 0) return pid;
-    long t0 = sy_now_ms(), mx_l = -1, mx_r = -1, samples = 0, last_disk = -1, disk_every = 5000;
+    (void)setpgid(0, 0); /* own process group: the parent can end sampler and watchdog together */
+    long t0 = sy_now_ms(), mx_l = -1, mx_r = -1, samples = 0, last_disk = -1, disk_every = 5000, stall_ms = 0;
     int mx_p = -1;
+    { /* fixtures shrink the sampler lifetime and can make a sample block; both are bounded below */
+        const char *mx = sy_env("UNISACC_PRERUN_SAMPLER_MAX_S"), *st = sy_env("UNISACC_PRERUN_SAMPLER_STALL_MS");
+        if (mx && mx[0] && atol(mx) >= 1 && atol(mx) < max_s) max_s = atol(mx);
+        if (st && st[0]) stall_ms = atol(st);
+    }
+    /* Hard containment even if a sample blocks in the kernel or the parent died without a kill: a watchdog child
+     * (no I/O, only sleeps) kills this sampler a few seconds after its own deadline and exits on its own as soon as
+     * the sampler is gone. */
+    {
+        int sampler = (int)getpid();
+        fflush(stdout);
+        int wd = (int)fork();
+        if (wd == 0) {
+            long dl = t0 + (max_s + 3) * 1000;
+            while (sy_now_ms() < dl && (int)getppid() == sampler) sy_sleep_ms(200);
+            if ((int)getppid() == sampler) kill(sampler, SIGKILL);
+            sy_exit(0);
+        }
+    }
     char dfirst[120] = "UNMEASURED", dlast[120] = "UNMEASURED";
     { const char *iv = sy_env("UNISACC_PRERUN_DISK_INTERVAL_MS"); if (iv && iv[0] && atol(iv) >= 100) disk_every = atol(iv); }
-    while (sy_now_ms() - t0 < max_s * 1000 && (int)getppid() == parent) {
+    long end_ms = t0 + max_s * 1000;
+    while (sy_now_ms() < end_ms && (int)getppid() == parent) {
         long l, r; int p;
         pd_peak_scan(&l, &r, &p);
         if (l > mx_l) mx_l = l;
@@ -1408,22 +1429,45 @@ static int pd_peak_start(const char *path, long max_s) {
         /* The disk walk (up to about a second on a large cache) runs here, off the window's critical path: first and
          * last sample of the window, not exact start/end. */
         if (last_disk < 0 || sy_now_ms() - last_disk >= disk_every) {
-            pd_disk_sample(dlast, sizeof dlast);
+            if (stall_ms > 0 && last_disk >= 0) { sy_sleep_ms(stall_ms); stall_ms = 0; } /* fixture: a blocked sample */
+            long dl = sy_now_ms() + 4000; /* one budget for the whole sample, never past the sampler's own deadline */
+            if (dl > end_ms) dl = end_ms;
+            pd_disk_sample(dlast, sizeof dlast, dl);
+            if ((int)getppid() != parent) sy_exit(0);
             if (last_disk < 0) mm_copy(dfirst, sizeof dfirst, dlast, strlen(dlast) + 1);
             last_disk = sy_now_ms();
         }
         char line[520];
-        if (!cx_fmt(line, sizeof line, "peak_load1_x100=%ld;peak_running=%ld;peak_batch_procs=%d;samples=%ld;disk_first=%s;disk_last=%s\n",
-                    mx_l, mx_r, mx_p, samples, dfirst, dlast))
+        if (!cx_fmt(line, sizeof line, "peak_load1_x100=%ld;peak_running=%ld;peak_batch_procs=%d;samples=%ld;disk_first=%s;disk_last=%s;pid=%d\n",
+                    mx_l, mx_r, mx_p, samples, dfirst, dlast, (int)getpid()))
             (void)sy_write_file(path, line, (int64_t)strlen(line), 0644);
         sy_sleep_ms(500);
     }
     sy_exit(0);
     return 0;
 }
-static void pd_peak_stop(int pid, const char *path, char *dst, size_t cap) {
+/* Stop and reap the sampler without ever blocking the window verdict: kill, then a bounded nonblocking reap that
+ * retries EINTR and gives up after 2 s. The outcome is evidence only (sidecar sampler= key), never part of rc. */
+static const char *pd_peak_reap(int pid) {
+    int st = 0, r;
+    if (pid <= 0) return "none";
+    r = waitpid(pid, &st, WNOHANG);
+    if (r == pid) return "exited-before-stop";
+    int kr = kill(-pid, SIGKILL); /* the sampler leads its own group: this also ends the watchdog */
+    if (kr != 0) kr = kill(pid, SIGKILL);
+    long until = sy_now_ms() + 2000;
+    for (;;) {
+        r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) return kr == 0 ? "reaped" : "reaped-kill-failed";
+        if (r < 0 && errno == EINTR) { if (sy_now_ms() >= until) return "unreaped"; continue; }
+        if (r < 0) return errno == ECHILD ? "reaped-elsewhere" : "wait-failed";
+        if (sy_now_ms() >= until) return "unreaped";
+        sy_sleep_ms(10);
+    }
+}
+static void pd_peak_stop(int pid, const char *path, char *dst, size_t cap, const char **life) {
     cx_fmt(dst, cap, "UNMEASURED");
-    if (pid > 0) { kill(pid, SIGKILL); int st = 0; waitpid(pid, &st, 0); }
+    *life = pd_peak_reap(pid);
     unsigned char *b = 0; int64_t n = 0;
     if (path && !sy_read_file(path, &b, &n, 500) && b) {
         while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) n--;
@@ -1456,12 +1500,13 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
     pkp[0] = 0;
     if (outp && outp[0] && !cx_fmt(pkp, sizeof pkp, "%s.peak", outp)) peak_pid = pd_peak_start(pkp, PD_CHILD_SECONDS + 5);
     int tr = np_run_capped(mock_runner ? mock : real, root, temp_env ? env : 0, PD_CHILD_SECONDS, s1mp, &r, why, sizeof why);
-    pd_peak_stop(peak_pid, pkp[0] ? pkp : 0, ld_peak, sizeof ld_peak);
+    const char *sampler_life = "none";
+    pd_peak_stop(peak_pid, pkp[0] ? pkp : 0, ld_peak, sizeof ld_peak, &sampler_life);
     pd_load_sample(ld_end, sizeof ld_end);
     {
         char lp[PD_PW], lbuf[600];
         if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) &&
-            !cx_fmt(lbuf, sizeof lbuf, "load_start=%s\tload_end=%s\tload_peak=%s\n", ld_start, ld_end, ld_peak))
+            !cx_fmt(lbuf, sizeof lbuf, "load_start=%s\tload_end=%s\tload_peak=%s\tsampler=%s\n", ld_start, ld_end, ld_peak, sampler_life))
             (void)sy_write_file(lp, lbuf, (int64_t)strlen(lbuf), 0644);
     }
     int rc = tr ? 124 : r.rc;
