@@ -19,7 +19,10 @@
  *   (14) ext-pin-root-parent-symlink-refused: symlink ancestor in SNAP root path -> invalid-mirror-mode;
  *   (15) ext-pin-unreadable-mirror-refused: injected EACCES at mirror read boundary -> mirror-unreadable;
  *   (16) ext-pin-committed-nul-suffix-refused: committed blob has unchanged prefix + NUL + extra bytes -> mirror-digest-mismatch;
- *   (17) ext-pin-argx-drift-under-same-rev (when argx pin present): two-pin clean + 1-byte argx drift -> mirror-digest-mismatch. */
+ *   (17) ext-pin-argx-drift-under-same-rev (when argx pin present): 1-byte argx drift -> mirror-digest-mismatch;
+ *   (18) all-zero placeholder OID;
+ *   (19) scoped receipts and the two product mem aliases, including committed and snapshot mutations;
+ *   (20) the six unlisted sysx aliases, with unknown and retargeted aliases refused. */
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use sys.proc
@@ -28,14 +31,23 @@
 #pragma cx use text.fmt
 #pragma cx use mem.heap
 
-static int run_tool(const char *tool, const char *repo, const char *rev, const char *snap, char *out, int ocap) {
-    char *av[13];
+static int run_tool_select(const char *tool, const char *repo, const char *rev, const char *snap,
+                           const char *scope, const char *pkg, char *out, int ocap) {
+    char *av[17];
     int cut = 0;
     av[0] = "timeout"; av[1] = "30"; av[2] = "cx"; av[3] = (char *)tool; av[4] = "--";
     av[5] = "verify"; av[6] = "--repo"; av[7] = (char *)repo; av[8] = "--rev"; av[9] = (char *)rev;
-    av[10] = "--root"; av[11] = (char *)snap; av[12] = 0;
+    av[10] = "--root"; av[11] = (char *)snap;
+    int n = 12;
+    if (scope) { av[n++] = "--scope"; av[n++] = (char *)scope; }
+    if (pkg) { av[n++] = "--package"; av[n++] = (char *)pkg; }
+    av[n] = 0;
     out[0] = 0;
     return sy_run(av, out, ocap, &cut);
+}
+
+static int run_tool(const char *tool, const char *repo, const char *rev, const char *snap, char *out, int ocap) {
+    return run_tool_select(tool, repo, rev, snap, 0, 0, out, ocap);
 }
 
 static int run_git(const char *repo, const char *a1, const char *a2, const char *a3, char *out, int ocap) {
@@ -59,6 +71,18 @@ static int copy_file(const char *src, const char *dst, int mode) {
     return rc;
 }
 
+static int copy_tsvx(const char *src, const char *dest) {
+    const char *paths[] = {"build/ext-package-files/tsvx.tsv", "ext/tsvx/merge3.cx",
+                           "ext/tsvx/read.cx", "ext/tsvx/table.cx"};
+    char from[4400], to[4400];
+    if (cx_fmt(to, sizeof to, "%s/ext/tsvx", dest) || sy_mkdir_all(to, 0700)) return 1;
+    for (int i = 0; i < 4; i++) {
+        if (cx_fmt(from, sizeof from, "%s/%s", src, paths[i]) ||
+            cx_fmt(to, sizeof to, "%s/%s", dest, paths[i]) || copy_file(from, to, 0644)) return 1;
+    }
+    return 0;
+}
+
 static int commit_repo(const char *repo, char *rev_out, int rcap) {
     char out[1024];
     char *cv[13];
@@ -77,13 +101,177 @@ static int commit_repo(const char *repo, char *rev_out, int rcap) {
     return 0;
 }
 
+typedef struct {
+    const char *pkg, *upstream, *root, *scope, *leaf, *data;
+    int link;
+} FixturePin;
+
+static int fixture_leaf(const char *repo, const FixturePin *pin, char path[4400]) {
+    return cx_fmt(path, 4400, "%s/%s/%s", repo, pin->root, pin->leaf);
+}
+
+static int fixture_link(const char *path, const char *target) {
+    int rc = sy_unlink(path);
+    return (rc && rc != -ENOENT) || sy_symlink(target, path);
+}
+
+static int fixture_files(const char *repo, const FixturePin *pins, int n, int write_leaves) {
+    char table[4096] = "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\n";
+    char path[4400];
+    long used = strlen(table);
+    if (cx_fmt(path, sizeof path, "%s/build/ext-package-files", repo) || sy_mkdir_all(path, 0700)) return 1;
+    for (int i = 0; i < n; i++) {
+        const FixturePin *p = &pins[i];
+        char sha[65], sha_manifest[65], manifest[512];
+        if (write_leaves) {
+            if (cx_fmt(path, sizeof path, "%s/%s", repo, p->root) || sy_mkdir_all(path, 0700) ||
+                fixture_leaf(repo, p, path)) return 1;
+            if (p->link ? fixture_link(path, p->data) : sy_write_file(path, p->data, strlen(p->data), 0600))
+                return 1;
+        }
+        if (sy_sha256_hex((const unsigned char *)p->data, strlen(p->data), sha) ||
+            cx_fmt(manifest, sizeof manifest, "upstream_relative\tmirror_relative\tmode\tsha256\n%s\t%s\t%s\t%s\n",
+                   p->leaf, p->leaf, p->link ? "120000" : "100644", sha) ||
+            sy_sha256_hex((const unsigned char *)manifest, strlen(manifest), sha_manifest) ||
+            cx_fmt(path, sizeof path, "%s/build/ext-package-files/%s.tsv", repo, p->pkg) ||
+            sy_write_file(path, manifest, strlen(manifest), 0600) ||
+            cx_fmt(table + used, sizeof table - used, "%s\tcx-pkgs\t1111111111111111111111111111111111111111\t%s\t%s\t%s\t%s\n",
+                   p->pkg, p->upstream, p->root, sha_manifest, p->scope)) return 1;
+        used += strlen(table + used);
+    }
+    return cx_fmt(path, sizeof path, "%s/build/ext-package-pins.tsv", repo) ||
+           sy_write_file(path, table, used, 0600);
+}
+
+static void fixture_expect(const char *tool, const char *repo, const char *rev, const char *scope,
+                           const char *pkg, const char *test, const char *want, const char *absent,
+                           int refuse_expected, int *assertions, int *failed) {
+    char output[4096];
+    int rc = run_tool_select(tool, repo, rev, repo, scope, pkg, output, sizeof output);
+    long n = tx_len(output, sizeof output);
+    int ok = rc == refuse_expected && tx_contains(output, n, want, strlen(want)) &&
+             (!absent || !tx_contains(output, n, absent, strlen(absent)));
+    (*assertions)++;
+    if (!ok) (*failed)++;
+    printf("%s\t%s\trc=%d\n%.*s", ok ? "PASS" : "FAIL", test, rc, n > 0 ? (int)n : 0, output);
+}
+
+static int scope_cases(const char *tool, const char *base, int *assertions, int *failed) {
+    FixturePin pins[] = {
+        {"core", "std/core", "cx/core", "product", "mem", "../mem", 1},
+        {"kernel-asm", "pkgs/kernel-asm", "exec/c/asm", "kernel", "transition_x86_64.S", "/* fixture */\n", 0},
+        {"mem", "std/mem", "cx/mem", "product", "arena.cx", "/* arena */\n", 0},
+        {"sqlite", "pkgs/sqlite", "ext/sqlite", "chain", "db.cx", "/* db */\n", 0},
+        {"text", "std/text", "cx/text", "product", "mem", "../mem", 1},
+    };
+    char repo[4400], raw[1024], good[64], changed[64], leaf[4400], backup[4400], parent[4400];
+    FixturePin *text = &pins[4];
+    if (cx_fmt(repo, sizeof repo, "%s/scopes", base) || sy_mkdir_all(repo, 0700) ||
+        run_git(repo, "init", "-q", 0, raw, sizeof raw) || fixture_files(repo, pins, 5, 1) ||
+        cx_fmt(leaf, sizeof leaf, "%s/exec/c/asm/README.md", repo) || sy_write_file(leaf, "notes\n", 6, 0700) ||
+        commit_repo(repo, good, sizeof good) || fixture_leaf(repo, text, leaf)) return 2;
+    fixture_expect(tool, repo, good, 0, 0, "ext-pin-all-scopes", "EXT_PIN_SET\tsha256=", "EXT_PIN_SCOPE_SET", 0, assertions, failed);
+    fixture_expect(tool, repo, good, "product", 0, "ext-pin-product-links", "EXT_PIN_SCOPE_SET\tscope=product", "package=sqlite", 0, assertions, failed);
+    fixture_expect(tool, repo, good, "chain", 0, "ext-pin-chain-scope", "EXT_PIN_SCOPE_SET\tscope=chain", "package=text", 0, assertions, failed);
+    fixture_expect(tool, repo, good, "kernel", 0, "ext-pin-kernel-scope", "EXT_PIN_SCOPE_SET\tscope=kernel", "package=core", 0, assertions, failed);
+    fixture_expect(tool, repo, good, "kernel", "text", "ext-pin-wrong-scope", "reason=package-outside-scope", "EXT_PIN\tOK", 1, assertions, failed);
+    pins[1].leaf = "README.md";
+    if (fixture_files(repo, pins, 5, 0) || commit_repo(repo, changed, sizeof changed)) return 2;
+    fixture_expect(tool, repo, changed, "kernel", 0, "ext-pin-kernel-non-input", "reason=unauthorized-kernel-input", "EXT_PIN\tOK", 1, assertions, failed);
+    pins[1].leaf = "transition_x86_64.S";
+    if (fixture_files(repo, pins, 5, 0)) return 2;
+
+    if (fixture_link(leaf, "../men")) return 2;
+    fixture_expect(tool, repo, good, 0, 0, "ext-pin-snap-target-changed", "reason=invalid-link-target", "EXT_PIN\tOK", 1, assertions, failed);
+    if (commit_repo(repo, changed, sizeof changed) || fixture_link(leaf, "../mem")) return 2;
+    fixture_expect(tool, repo, changed, 0, 0, "ext-pin-git-target-changed", "reason=invalid-link-target", "EXT_PIN\tOK", 1, assertions, failed);
+    text->data = "../men";
+    if (fixture_files(repo, pins, 5, 1) || commit_repo(repo, changed, sizeof changed)) return 2;
+    fixture_expect(tool, repo, changed, 0, 0, "ext-pin-target-rehashed", "reason=invalid-link-target", "EXT_PIN\tOK", 1, assertions, failed);
+    text->data = "../mem";
+    if (fixture_files(repo, pins, 5, 1)) return 2;
+
+    text->upstream = "std/other";
+    if (fixture_files(repo, pins, 5, 0) || commit_repo(repo, changed, sizeof changed)) return 2;
+    fixture_expect(tool, repo, changed, 0, "sqlite", "ext-pin-package-cannot-hide-invalid-scope", "reason=unauthorized-package-root", "EXT_PIN\tOK", 1, assertions, failed);
+    text->upstream = "std/text";
+    text->leaf = "other";
+    if (sy_unlink(leaf) || fixture_files(repo, pins, 5, 1) || commit_repo(repo, changed, sizeof changed)) return 2;
+    fixture_expect(tool, repo, changed, 0, 0, "ext-pin-non-whitelisted-link", "reason=unauthorized-mirror-link", "EXT_PIN\tOK", 1, assertions, failed);
+    if (fixture_leaf(repo, text, leaf) || sy_unlink(leaf)) return 2;
+    text->leaf = "mem";
+    if (fixture_files(repo, pins, 5, 1) || fixture_leaf(repo, text, leaf)) return 2;
+    if (sy_unlink(leaf) || sy_write_file(leaf, "../mem", 6, 0600)) return 2;
+    fixture_expect(tool, repo, good, 0, 0, "ext-pin-link-as-regular-file", "reason=invalid-mirror-mode\tpackage=text\tpath=cx/text/mem", "EXT_PIN\tOK", 1, assertions, failed);
+    if (commit_repo(repo, changed, sizeof changed) || fixture_link(leaf, "../mem")) return 2;
+    fixture_expect(tool, repo, changed, 0, 0, "ext-pin-git-link-as-regular-file", "reason=invalid-mirror-mode\tpackage=text\tpath=mem", "EXT_PIN\tOK", 1, assertions, failed);
+    if (cx_fmt(parent, sizeof parent, "%s/cx/mem", repo) ||
+        cx_fmt(backup, sizeof backup, "%s/cx/mem-real", repo) || sy_rename(parent, backup) ||
+        sy_symlink("mem-real", parent)) return 2;
+    fixture_expect(tool, repo, good, "product", 0, "ext-pin-target-directory-symlink", "reason=invalid-link-target-root", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(parent) || sy_rename(backup, parent) || fixture_leaf(repo, &pins[3], leaf) ||
+        fixture_link(leaf, "../elsewhere")) return 2;
+    fixture_expect(tool, repo, good, "chain", 0, "ext-pin-regular-leaf-symlink", "reason=invalid-mirror-mode\tpackage=sqlite\tpath=ext/sqlite/db.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(leaf) || sy_write_file(leaf, pins[3].data, strlen(pins[3].data), 0600) ||
+        cx_fmt(parent, sizeof parent, "%s/cx/text", repo) ||
+        cx_fmt(backup, sizeof backup, "%s/cx/text-real", repo) || sy_rename(parent, backup) ||
+        sy_symlink("text-real", parent)) return 2;
+    fixture_expect(tool, repo, good, 0, 0, "ext-pin-link-parent-refused", "reason=invalid-mirror-mode\tpackage=text\tpath=cx/text", "EXT_PIN\tOK", 1, assertions, failed);
+    return 0;
+}
+
+static int sysx_alias_cases(const char *tool, const char *base, int *assertions, int *failed) {
+    const FixturePin pin = {"sysx", "pkgs/sysx", "ext/sysx", "kernel",
+                            "reaper.cx", "/* fixture */\n", 0};
+    const char *const aliases[][2] = {
+        {"fd.cx", "../../cx/sys/fd.cx"},
+        {"guard.cx", "../../cx/sys/guard.cx"},
+        {"net.cx", "../../cx/sys/net.cx"},
+        {"poll.cx", "../../cx/sys/poll.cx"},
+        {"sys", "../../cx/sys"},
+        {"tty.cx", "../../cx/sys/tty.cx"},
+    };
+    char repo[4400], path[4400], out[1024], good[64], changed[64];
+    if (cx_fmt(repo, sizeof repo, "%s/sysx-aliases", base) || sy_mkdir_all(repo, 0700) ||
+        run_git(repo, "init", "-q", 0, out, sizeof out) || fixture_files(repo, &pin, 1, 1))
+        return 2;
+    for (int i = 0; i < (int)(sizeof aliases / sizeof aliases[0]); i++) {
+        if (cx_fmt(path, sizeof path, "%s/ext/sysx/%s", repo, aliases[i][0]) ||
+            sy_symlink(aliases[i][1], path)) return 2;
+    }
+    if (commit_repo(repo, good, sizeof good)) return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-sysx-six-unlisted-aliases",
+                   "EXT_PIN\tOK\tpackage=sysx\t", 0, 0, assertions, failed);
+
+    if (cx_fmt(path, sizeof path, "%s/ext/sysx/unknown.cx", repo) || sy_symlink("../../cx/sys/fd.cx", path))
+        return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-sysx-extra-snapshot-alias",
+                   "reason=unexpected-mirror-file", "EXT_PIN\tOK", 1, assertions, failed);
+    if (commit_repo(repo, changed, sizeof changed) || sy_unlink(path)) return 2;
+    fixture_expect(tool, repo, changed, "kernel", "sysx", "ext-pin-sysx-extra-committed-alias",
+                   "reason=unexpected-mirror-file", "EXT_PIN\tOK", 1, assertions, failed);
+
+    if (cx_fmt(path, sizeof path, "%s/ext/sysx/sys", repo) || fixture_link(path, "../../cx/text"))
+        return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-sysx-retargeted-snapshot-alias",
+                   "reason=invalid-link-target", "EXT_PIN\tOK", 1, assertions, failed);
+    if (commit_repo(repo, changed, sizeof changed) || fixture_link(path, "../../cx/sys")) return 2;
+    fixture_expect(tool, repo, changed, "kernel", "sysx", "ext-pin-sysx-retargeted-committed-alias",
+                   "reason=invalid-link-target", "EXT_PIN\tOK", 1, assertions, failed);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *root = (argc >= 2 && argv[1][0]) ? argv[1] : ".";
     char tool[4400], base[4400], repo[4400], snap[4400], snap_sp[4400], rev[64], rev_empty[64], out[4096];
     char d1[4400], d2[4400], sp[4400], sm[4400], sd[4400], dp[4400], dm[4400], dd[4400];
     char rp[4400], rm[4400], rd[4400];
     char sam[4400], sas[4400], ram[4400], ras[4400], dam[4400], das[4400], da[4400];
-    int assertions = 0, failed = 0, rc, has_argx = 0;
+    int assertions = 0, failed = 0, rc, has_argx = 0, has_tsvx = 0;
+
+    if (sy_env("GIT_DIR") || sy_env("GIT_COMMON_DIR") || sy_env("GIT_WORK_TREE") ||
+        sy_env("GIT_INDEX_FILE") || sy_env("GIT_OBJECT_DIRECTORY") || sy_env("GIT_NAMESPACE") ||
+        sy_env("GIT_ALTERNATE_OBJECT_DIRECTORIES")) return 2;
 
     if (cx_fmt(tool, sizeof tool, "%s/tools/ext-package-pin.cx", root) ||
         cx_fmt(base, sizeof base, "%s/ext-pin-v61-%d", sy_tmpdir(), sy_pid()) ||
@@ -104,6 +292,7 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (tx_contains((const char *)pin_b, (long)pin_n, "\nargx\t", 6)) has_argx = 1;
+        if (tx_contains((const char *)pin_b, (long)pin_n, "\ntsvx\t", 6)) has_tsvx = 1;
         mm_free(pin_b);
     }
 
@@ -129,6 +318,7 @@ int main(int argc, char **argv) {
 
     if (copy_file(sp, rp, 0644) < 0 || copy_file(sm, rm, 0644) < 0 || copy_file(sd, rd, 0644) < 0) return 2;
     if (has_argx && (copy_file(sam, ram, 0644) < 0 || copy_file(sas, ras, 0644) < 0)) return 2;
+    if (has_tsvx && copy_tsvx(root, repo)) return 2;
     if (commit_repo(repo, rev, sizeof rev) != 0) return 2;
 
     /* Prepare clean snapshot */
@@ -144,6 +334,7 @@ int main(int argc, char **argv) {
     if (has_argx) sy_mkdir_all(da, 0700);
     if (copy_file(sp, dp, 0644) < 0 || copy_file(sm, dm, 0644) < 0 || copy_file(sd, dd, 0644) < 0) return 2;
     if (has_argx && (copy_file(sam, dam, 0644) < 0 || copy_file(sas, das, 0644) < 0)) return 2;
+    if (has_tsvx && copy_tsvx(root, snap)) return 2;
 
     /* 1. Positive control (single-pin sqlite or two-pin argx+sqlite) */
     rc = run_tool(tool, repo, rev, snap, out, sizeof out);
@@ -238,6 +429,7 @@ int main(int argc, char **argv) {
         sy_mkdir_all(sp_da, 0700);
         copy_file(sam, sp_am, 0644); copy_file(sas, sp_as, 0644);
     }
+    if (has_tsvx && copy_tsvx(root, snap_sp)) return 2;
     rc = run_tool(tool, repo, rev, snap_sp, out, sizeof out);
     assertions++;
     if (rc != 0 || !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=sqlite", 25)) {
@@ -445,6 +637,10 @@ int main(int argc, char **argv) {
         } else printf("PASS\text-pin-zero-oid-refused\n");
     }
 
+    if (scope_cases(tool, base, &assertions, &failed) || sysx_alias_cases(tool, base, &assertions, &failed)) {
+        failed++;
+        printf("FAIL\text-pin-scope-fixture-setup\n");
+    }
     printf("EXT_PIN_CHECK\tassertions=%d\tfailed=%d\n", assertions, failed);
     return failed ? 1 : 0;
 }
