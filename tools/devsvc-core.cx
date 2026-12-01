@@ -4599,6 +4599,10 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
             cx_fmt(pass, sizeof pass, "REGISTER_LAYOUT_SELFTEST\tid=%s\tstatus=PASS\t", ids[i]) ||
             cx_fmt(summary, sizeof summary, "REGISTER_QUALIFY_TREE\ttree=%s\tids=1\tbad=0\n", tree))
             return mg_lane_step_failed("qualify-verdict", 2);
+        char seed[PW + 96];
+        if (cx_fmt(stage, sizeof stage, "%s/batch-%d", mg_tmp, i) ||
+            cx_fmt(seed, sizeof seed, "%s/layout-seed.tsv", stage))
+            return mg_lane_step_failed("qualify-layout-path", 2);
         char *v[] = {"env", genv, wenv, ienv, "sh", "-c", (char *)mg_capture, "devsvc-qualify", log,
                      "sh", prod, "tools/register.cx", "--", "--qualify-tree", (char *)tree,
                      "--prepare-layout", ids[i], stage, 0};
@@ -4610,8 +4614,6 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
             v[15] = p ? "--prepare-batch" : "--prepare-layout";
             for (int attempt = 1; ; attempt++) {
                 if (sr_write_space(phase, mg_tmp) || sr_write_space(phase, sy_tmpdir())) return 1;
-                if (!p && cx_fmt(stage, sizeof stage, "%s/batch-%d-%d", mg_tmp, i, attempt))
-                    return mg_lane_step_failed("qualify-layout-path", 2);
                 printf("MERGE_QUALIFY_BEGIN\tphase=%s\tid=%s\tbound_s=55\tattempt=%d\n", phase, ids[i], attempt);
                 fflush(stdout);
                 launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
@@ -4623,8 +4625,15 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
                 np_free(&r);
                 if (good) break;
                 if (attempt < 3 && (rc == 124 || rc == 142)) {
-                    if (!p && sy_remove_all(stage) && sy_exists(stage) != 0)
-                        return mg_lane_step_failed("qualify-layout-cleanup", 2);
+                    if (!p) {
+                        sy_stat_t marker;
+                        int state = sy_lstat(seed, &marker);
+                        if (state == -ENOENT) {
+                            if (sy_remove_all(stage) && sy_lstat(stage, &marker) != -ENOENT)
+                                return mg_lane_step_failed("qualify-layout-cleanup", 2);
+                        } else if (state || marker.kind != 'f')
+                            return mg_lane_step_failed("qualify-layout-seed-read", state);
+                    }
                     continue;
                 }
                 char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
