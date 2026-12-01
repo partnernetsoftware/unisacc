@@ -1919,7 +1919,7 @@ static int in_root(const char *path, long pl, const char *rt, long rl) {
    layer-api/tlib-packages rows: cb95b01649 ff_ctx_lookup).  Cheap probe: tools/layer-api.cx --sha-only (one
    -cx-interface per unit, no manifest, no closure check; about 1 s hot for tools.cxlib).  A body-only change
    keeps the sha and passes.  Skipped in --plan/--from-run (no flow node yet) and when the tool is absent. */
-static int tlib_api_gate(const char *root, const char *cp, char pkgs[][64], int npkg) {
+static int tlib_api_gate(const char *root, const char *cp, char pkgs[][64], int npkg, int deferred_cxlib) {
     char lp[1200], *av[16], *rows; long rn, at; int i, k, blocked = 0;
     if (plan_dir || from_run || npkg <= 0) return 0;
     if (cx_fmt(lp, sizeof lp, "%s/tools/layer-api.cx", root)) return 0;
@@ -1940,6 +1940,14 @@ static int tlib_api_gate(const char *root, const char *cp, char pkgs[][64], int 
             long le = tx_chr(rows + at, rn - at, '\n'), l = le < 0 ? rn - at : le, so, sl;
             if (tx_prefix(rows + at, l, "API_SHA\t", 8) && !tx_field(rows + at, l, '\t', 2, &so, &sl) &&
                 sl == 7 && tx_same(rows + at + so, sl, "differs", 7)) {
+                long po, pl;
+                if (deferred_cxlib && tx_eqz(pkgs[i], "tools.cxlib") &&
+                    !tx_field(rows + at, l, '\t', 1, &po, &pl) &&
+                    tx_same(rows + at + po, pl, "tools.cxlib", 11)) {
+                    sy_printf("TLIB_API_DEFERRED\ttools.cxlib\tgate=derive\n");
+                    at += l + 1;
+                    continue;
+                }
                 sy_printf("TLIB_API_STALE\t%s\tthe commit changes a public interface of %s but build/tlib-packages.tsv api_sha (and build/layer-api/%s.tsv) still name the old one: %.*s\n",
                           pkgs[i], pkgs[i], pkgs[i], (int)l, rows + at);
                 sy_eprintf("precommit: TLIB_API_STALE %s: recommit with --derive (sh ./unisacc.com tools/commit-own.cx -- --derive ...), or first run sh ./unisacc.com tools/derive.cx -- --write --only layer-api and take the derived tables into the commit\n", pkgs[i]);
@@ -1994,7 +2002,7 @@ static void tlib_reserve_hint(const char *root, const char *cp, char pkgs[][64],
 
 static int pc_exists_checked(const char *gate, const char *path);
 
-static int tlib_frozen_gate(const char *names, long sn) {
+static int tlib_frozen_gate(const char *names, long sn, int deferred_cxlib) {
     const char *wt = sy_env("GIT_WORK_TREE"), *root = (wt && wt[0]) ? wt : ".";
     char tp[1200], fp[1200], cp[1200], pkgs[32][64], *av[40], *t, *rows;
     size_t tn = 0; long i = 0, e, at, rn = 0; int npkg = 0, k, blocked = 0, tp_ex, fp_ex = 0, cp_ex = 0;
@@ -2074,7 +2082,7 @@ static int tlib_frozen_gate(const char *names, long sn) {
                                                   "sh ./unisacc.com tools/check-tlib-frozen.cx -- --fast .");
         if (cp_ex == 1) {
             tlib_reserve_hint(root, cp, pkgs, npkg);
-            blocked += tlib_api_gate(root, cp, pkgs, npkg);
+            blocked += tlib_api_gate(root, cp, pkgs, npkg, deferred_cxlib);
         }
         return blocked;
     }
@@ -2109,7 +2117,7 @@ static int tlib_frozen_gate(const char *names, long sn) {
         }
     }
     tlib_reserve_hint(root, cp, pkgs, npkg);
-    blocked += tlib_api_gate(root, cp, pkgs, npkg);
+    blocked += tlib_api_gate(root, cp, pkgs, npkg, deferred_cxlib);
     return blocked;
 }
 
@@ -3116,7 +3124,7 @@ static int dg_check_window_derive_tamper(const char *cur_branch, const char *anc
     return blocked;
 }
 
-static int derive_gate(int lane_manifest) {
+static int derive_gate(int lane_manifest, int *deferred_cxlib) {
     const char *wt = sy_env("GIT_WORK_TREE");
     char dp[1200], tp[1200], cur_branch[160];
     size_t dn = 0;
@@ -3275,7 +3283,14 @@ static int derive_gate(int lane_manifest) {
             mm_free(allz);
             return blocked;
         }
-        if (defer_only[0]) blocked += pc_lane_defer("derive", defer_only);
+        if (defer_only[0]) {
+            int defer_rc = pc_lane_defer("derive", defer_only);
+            blocked += defer_rc;
+            /* Only the anchored policy and a successfully recorded derive debt
+               can defer the tools.cxlib ABI mismatch to the integrator. */
+            if (!defer_rc && !plan_dir && dg_lane_has_name(defer_only, "layer-api") &&
+                dg_lane_has_name(defer_only, "iface-hash")) *deferred_cxlib = 1;
+        }
     }
 
     db = (char *)cx_read(dp, &dn);
@@ -5275,12 +5290,13 @@ int main(int argc, char **argv) {
     { int b0 = blocked; blocked += stdio_allow_gate(); if (blocked > b0) pc_mark_block("stdio-allow", "stdio-allow-added"); }
     { int b0 = blocked; blocked += freeze_gate(); if (blocked > b0) pc_mark_block("freeze", "freeze-window"); }
     { int b0 = blocked; blocked += ledger_gate(); if (blocked > b0) pc_mark_block("ledger", "ledger-format"); }
-    { int b0 = blocked; blocked += derive_gate(lane_manifest); if (blocked > b0) pc_mark_block("derive", "derived-table-drift"); }
+    int deferred_cxlib = 0;
+    { int b0 = blocked; blocked += derive_gate(lane_manifest, &deferred_cxlib); if (blocked > b0) pc_mark_block("derive", "derived-table-drift"); }
     { int b0 = blocked; blocked += ext_pin_staged_gate(plan_dir); if (blocked > b0) pc_mark_block("ext-pin", "ext-pin-refused"); }
     if (!plan_dir) gt_line();
     if (!staged) { pt_total(pc_times_t0, "precommit", blocked); sy_printf("PRECOMMIT\tstaged_cx=0\tblocked=%d\n", blocked); if (blocked) pc_emit_gate_fail(); return blocked ? 1 : 0; }
     { int b0 = blocked; blocked += new_tools(lane_inventory > 0); if (blocked > b0) pc_mark_block("new-tools", "missing-check"); }
-    { int b0 = blocked; blocked += tlib_frozen_gate(names, sn); if (blocked > b0) pc_mark_block("tlib-frozen", "tlib-bump"); }
+    { int b0 = blocked; blocked += tlib_frozen_gate(names, sn, deferred_cxlib); if (blocked > b0) pc_mark_block("tlib-frozen", "tlib-bump"); }
     { int b0 = blocked; blocked += lint_gate(names, sn, &lint_absent); if (blocked > b0) pc_mark_block("lint", "cx-lint"); }
     if (lint_absent) {
         sy_eprintf("precommit: lint=absent (no ./unisacc.com or tools/cx-lint.cx in cwd)\n");
