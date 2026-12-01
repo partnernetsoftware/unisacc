@@ -38,6 +38,7 @@
 #pragma cx use dv.ownernorm
 #pragma cx use dv.worktreeadopt
 #pragma cx use dv.dvbranch
+#pragma cx use dv.deferredretire
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 
@@ -614,7 +615,7 @@ static void run_serial(char ids[][64], int n) {
 typedef struct { const char *p; long n; } FrSpan;
 typedef struct { char path[1200], owner[80], tip[65], lane[128]; } FrScope;
 typedef struct {
-    int scope, cleared, landed, retired;
+    int scope, cleared, landed, retired, receipt_retired;
     int64_t epoch;
     char gate[64], tree[41], head[41], commit[41], digest[65], covering[41];
 } FrDeferred;
@@ -834,6 +835,7 @@ static int fr_ledger_row(FrSpan row, int scope, int *count, int common) {
         d->scope = scope;
         d->cleared = 0;
         d->landed = d->retired = 0;
+        d->receipt_retired = 0;
         d->commit[0] = d->covering[0] = 0;
         d->epoch = ts;
         return tx_copy(d->gate, sizeof d->gate, gate.p, gate.n) ||
@@ -1126,7 +1128,7 @@ static int fr_retire_exhausted(const char *top, const char *tip, long deadline) 
     return 0;
 }
 
-static int fr_reconcile(const char *top, const char *version, const char *merge_log) {
+static int fr_reconcile(const char *top, const char *common, const char *version, const char *merge_log) {
     char ref[80];
     if (fr_merge_log(merge_log, version)) return 2;
     if (!fr_deferred_count) return 0;
@@ -1134,20 +1136,37 @@ static int fr_reconcile(const char *top, const char *version, const char *merge_
     long deadline = sy_now_ms() + 20000;
     char tip[41];
     if (fr_git_oid(top, ref, tip, deadline) != 1) return fr_error(ref);
-    return fr_history(top, tip, FR_LANDED, deadline) ||
+    if (fr_history(top, tip, FR_LANDED, deadline) ||
            fr_history(top, tip, FR_UNLANDED, deadline) ||
            fr_history(top, tip, FR_RETIRE, deadline) ||
            fr_retire_exhausted(top, tip, deadline) ||
-           (fr_proof_count && fr_history(top, tip, FR_COVER, deadline));
+           (fr_proof_count && fr_history(top, tip, FR_COVER, deadline))) return 1;
+    if (common[0]) {
+        long n = strlen(common);
+        char root[1200];
+        if (n < 6 || !tx_eqz(common + n - 5, "/.git") ||
+            tx_copy(root, sizeof root, common, n - 5)) return fr_error("retirement-root");
+        for (int i = 0; i < fr_deferred_count; i++) {
+            FrDeferred *d = &fr_deferred[i];
+            int result = dr_resolve(root, common, version, tip, d->digest, deadline);
+            if (result < 0) return fr_error(d->digest);
+            d->receipt_retired = result;
+        }
+        char after[41];
+        if (fr_git_oid(top, ref, after, deadline) != 1 || !tx_eqz(tip, after))
+            return fr_error("retirement-tip-changed");
+    }
+    return 0;
 }
 
 static int fr_report_deferrals(int64_t now) {
-    int live = 0, dead = 0, cleared = 0, descendant = 0, unverified = 0;
+    int live = 0, dead = 0, cleared = 0, descendant = 0, unverified = 0, certified = 0;
     for (int i = 0; i < fr_deferred_count; i++) {
         const FrDeferred *d = &fr_deferred[i];
         const char *state;
-        if (d->landed && d->cleared) { cleared++; continue; }
-        if (d->covering[0]) { descendant++; state = "CLEARED_BY_DESCENDANT"; }
+        if (d->receipt_retired) { certified++; state = "RETIRED"; }
+        else if (d->landed && d->cleared) { cleared++; continue; }
+        else if (d->covering[0]) { descendant++; state = "CLEARED_BY_DESCENDANT"; }
         else if (d->landed) { unverified++; state = "UNVERIFIED_LANDED"; }
         else if (d->retired) { dead++; state = "OPEN_DEAD"; }
         else { live++; state = "OPEN_LIVE"; }
@@ -1156,10 +1175,12 @@ static int fr_report_deferrals(int64_t now) {
                (long long)(now >= d->epoch ? now - d->epoch : 0), d->tree,
                state, d->commit[0] ? d->commit : "-");
         if (d->covering[0]) printf("\tcovering_merge=%s", d->covering);
+        if (d->receipt_retired) printf("\tkey=%s", d->digest);
         putchar('\n');
     }
     printf("DEFERRALS\topen=%d\tcleared=%d\tunverified_landed=%d\topen_live=%d\topen_dead=%d\tcleared_by_descendant=%d\n",
            live + dead, cleared + descendant, unverified, live, dead, descendant);
+    if (certified) printf("DEFERRAL_RETIREMENTS\tcount=%d\n", certified);
     return live + unverified;
 }
 
@@ -1396,7 +1417,7 @@ static int fr_report_main(int argc, char **argv) {
     }
     if (common[0] && (cx_fmt(path, sizeof path, "%s/unisacc-deferred-gates.tsv", common) ||
                       fr_ledger(path, -1))) return 2;
-    if (fr_reconcile(top, version, merge_log)) return 2;
+    if (fr_reconcile(top, common, version, merge_log)) return 2;
     int pending = fr_report_deferrals(now);
     static DwtList inventory;
     if (common[0] && dwt_scan(top, &inventory)) return fr_error("worktree-inventory");
