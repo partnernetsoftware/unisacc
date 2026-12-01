@@ -1,0 +1,40 @@
+// Exercise the real census with deterministic mtime boundaries and byte counts.
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sysx.processcore
+
+static int stamp(char *path, char *epoch) {
+    char *argv[] = {"touch", "-d", epoch, path, 0};
+    char why[256];
+    np_result r = {0};
+    int ok = !pc_run(argv, ".", 0, 4, &r, why, sizeof why, 1) &&
+        !r.rc && !r.timed_out && !r.residue;
+    pc_free(&r);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    char root[] = "/tmp/e3cache-census-XXXXXX";
+    char a[4096], b[4096], why[256];
+    if (!mkdtemp(root) || cx_fmt(a, sizeof a, "%s/a.plan", root) ||
+        cx_fmt(b, sizeof b, "%s/b.plan", root)) return 2;
+    int setup = !sy_write_file(a, "abc", 3, 0600) && !sy_write_file(b, "defgh", 5, 0600) &&
+        stamp(a, "@100") && stamp(b, "@200");
+    char *cmd[] = {"sh", "./unisacc.com", argv[1], "--", root,
+        "a", "100", "200", "b", "200", "300", 0};
+    np_result r = {0};
+    int ok = setup && !pc_run(cmd, ".", 0, 40, &r, why, sizeof why, 1) &&
+        !r.rc && !r.timed_out && !r.residue && r.out &&
+        strstr(r.out, "E3CACHE_PHASE a start=100 end=200 surviving_files=1 surviving_mtime_bytes=3\n") &&
+        strstr(r.out, "E3CACHE_PHASE b start=200 end=300 surviving_files=1 surviving_mtime_bytes=5\n") &&
+        strstr(r.out, "E3CACHE_MEASURE OK files=2 current_bytes=8\n") &&
+        strstr(r.out, "GROWTH UNMEASURED peak=UNMEASURED basis=surviving-mtime-only\n");
+    if (!ok && r.out) printf("%s", r.out);
+    pc_free(&r);
+    if (setup) {
+        if (sy_unlink(a) || sy_unlink(b) || sy_rmdir(root)) return 2;
+    }
+    printf("CHECK_E3CACHE_GROWTH %s\n", ok ? "PASS" : "FAIL phase-boundaries-or-unmeasured");
+    return ok ? 0 : 1;
+}
