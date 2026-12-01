@@ -16,6 +16,7 @@
 #pragma unisa use cxlib.ckassert
 #pragma unisa use cxlib.ckrun
 #pragma unisa use sys.fs
+#pragma unisa use sys.posix
 #pragma unisa use sys.time
 #pragma unisa use sys.env
 #pragma unisa use sys.sha
@@ -145,12 +146,12 @@ static int cpd_run_r1b(void) {
         ck(ok, "r1b.output-matching-inputs-glob-still-refused");
     }
 
-    /* (4) Window branch never skips generator drift check */
+    /* (4) A legacy window branch outside w/ still checks generator drift. */
     {
         int ok = 0;
         if (cpd_r1b_prep(cwd, r4, out) &&
             !cx_fmt(cmd, sizeof cmd,
-                "cd '%s' && git checkout -qb w/alice-drift && "
+                "cd '%s' && git checkout -qb feature/alice-drift && "
                 "printf '#pragma unisa use sys.io\\nint main(void){sy_printf(\"DERIVE\\\\tsignal-targets\\\\tDRIFT\\\\t5\\\\nDERIVE_SUMMARY\\\\tok=0\\\\tdrift=1\\\\trefused=0\\\\tskipped=0\\\\telapsed_ms=5\\\\n\");return 1;}\\n' > tools/derive.cx && "
                 "printf 'sig1\\n' >> exec/facts/signal-targets.tsv && git add exec/facts/signal-targets.tsv && "
                 "unset UNISA_CONTAINER UNISACC_CONTAINER && UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com '%s/tools/precommit.cx'", r4, cwd)) {
@@ -255,8 +256,304 @@ static int cpd_run_r1b(void) {
     return ck_failures() ? 1 : 0;
 }
 
+static void cpd_family_control(const char *tmp, char *out) {
+    char cmd[8192], path[CPD_PW], policy[2400];
+    const char *check = "tools/check-fixture-family.cx";
+    const char *helper = "tools/fixturefamily/helper.cx";
+    if (cx_fmt(cmd, sizeof cmd,
+        "cd '%s' && git switch -qf w/alice-manifest && mkdir -p tools/fixturefamily && "
+        "printf 'int main(void){return 0;}\\n' > '%s' && printf 'int sample(void){return 3;}\\n' > '%s'",
+        tmp, check, helper)) cpd_abort("family-paths");
+    cpd_sh(cmd, out);
+    if (cx_fmt(path, sizeof path, "%s/tests/manifests/fixture-family.tsv", tmp)) cpd_abort("family-manifest");
+    const char *refs[] = {"tools/fixturefamily/helper.cx-other", helper, helper};
+    const char *ids[] = {"interfaces.fixture-family", "interfaces.another", "interfaces.fixture-family"};
+    const char *cases[] = {"family-check-requires-exact-helper-path", "family-check-requires-matching-coverage-id",
+                           "family-check-accepts-explicit-manifest-coverage"};
+    for (int i = 0; i < 3; i++) {
+        if (cx_fmt(policy, sizeof policy,
+            "batch\tfixture-family\tIMPLEMENTED\tinterfaces\t%s\tSOURCE\tlnx/x86_64\t55\t-\t%s\t-\tinterfaces.fixture-family\trc0\tproduct\tcommit\n"
+            "coverage\t%s\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\t%s %s\n"
+            "packages\tbatch\tfixture-family\tall\t-\t-\t-\t-\t-\t-\ncompile\t%s\tregular\ncompile\t%s\tregular\n",
+            check, check, ids[i], check, refs[i], check, helper) ||
+            cx_write(path, policy, strlen(policy)) ||
+            cx_fmt(cmd, sizeof cmd,
+                "cd '%s' && git add '%s' '%s' tests/manifests/fixture-family.tsv && git commit -m family 2>&1",
+                tmp, check, helper)) cpd_abort("family-commit");
+        int rc = ckk_sh("check-precommit-derive", cmd, out, CPD_OUT);
+        if (out[0]) fputs(out, stdout);
+        ck(i == 2 ? rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_TOOLSREG\tstatus=deferred\tcompile_facts=2") :
+           rc != 0 && ckk_has(out, CPD_OUT, "new tool tools/fixturefamily/helper.cx missing check-*.cx"), cases[i]);
+        if (i < 2 && rc == 0) {
+            if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git reset -q --soft HEAD^", tmp)) cpd_abort("family-red-reset");
+            cpd_sh(cmd, out);
+        }
+    }
+}
+
+static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_coverage) {
+    long t0 = sy_now_ms();
+    char tmp[512], cwd[CPD_PW], out[CPD_OUT], cmd[8192], hook[CPD_PW];
+    const char *policy = "lane-map\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/lane-map.tsv\ttests/manifests/*\t1\t20\tintegrator\n"
+                         "tables-gen\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/batches.tsv tests/coverage.tsv\ttests/manifests/*\t1\t20\tintegrator\n";
+    const char *driver = "int main(void){printf(\"DERIVE\\tlane-map\\tDRIFT\\t1\\nDERIVE_SUMMARY\\tok=0\\tdrift=1\\trefused=0\\tskipped=0\\telapsed_ms=1\\n\");return 1;}\n";
+    const char *registry = "int main(void){printf(\"MISSING\\ttests/batches.tsv\\tlane-batch\\n\");return 1;}\n";
+    const char *genall = "int main(void){printf(\"GEN_CHECK\\tfixture\\tDIFF\\t1\\nGEN_ALL_SUMMARY\\ttotal=1\\tpass=0\\tdiff=1\\terror=0\\tuncovered=0\\tms=1\\n\");return 1;}\n";
+    const char *manifest = "batch\tlane-batch\tIMPLEMENTED\tinterfaces\ttools/check-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-a.cx\t-\tinterfaces.lane-batch\trc0:CHECK_A\tproduct\tdaily\n"
+                           "coverage\tinterfaces.lane-batch\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/check-a.cx\n"
+                           "packages\tbatch\tlane-batch\tall\t-\t-\t-\t-\t-\t-\n";
+    const char *bad_shape = "batch\tlane-batch\tIMPLEMENTED\tinterfaces\ttools/check-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-a.cx\t-\tinterfaces.lane-batch\trc0:CHECK_A\tproduct\tdaily\n"
+                            "coverage\tinterfaces.lane-batch\ttools\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/check-a.cx\n"
+                            "packages\tbatch\tlane-batch\tall\t-\t-\t-\t-\t-\t-\n";
+    const char *bad_batch = "batch\tlane-batch\tIMPLEMENTED\ttools\ttools/check-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-a.cx\t-\tinterfaces.lane-batch\trc0:CHECK_A\tproduct\tdaily\n"
+                            "coverage\tinterfaces.lane-batch\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttools/check-a.cx\n"
+                            "packages\tbatch\tlane-batch\tall\t-\t-\t-\t-\t-\t-\n";
+    if (!getcwd(cwd, sizeof cwd) || sy_mkdtemp(sy_tmpdir(), "cpd-lane-", tmp, sizeof tmp)) cpd_abort("lane-root");
+    if (cx_fmt(cmd, sizeof cmd,
+               "cd '%s' && git init -qb main && git config user.name fixture && git config user.email fixture@example.invalid && "
+               "mkdir -p tools build exec/facts tests/manifests plans && ln -s '%s/unisacc.com' unisacc.com && ln -s '%s/cx' cx && "
+               "ln -s '%s/tools/cxlib' tools/cxlib && cp '%s/cxroot.tsv' cxroot.tsv && cp '%s/tools/tables-gen.cx' tools/ && "
+               "mkdir -p hook-tree/build && ln -s ../tools ../exec ../tests ../cx ../cxroot.tsv ../unisacc.com hook-tree/",
+               tmp, cwd, cwd, cwd, cwd, cwd)) cpd_abort("lane-setup");
+    cpd_sh(cmd, out);
+    char file[CPD_PW];
+    const char *roster = "id\tver\tgoal\towner\tbranch\tstate\twaits_on\tlast_sha\n"
+                         "V16-fixture\tv0.1.16\tfixture\talice\tw/alice-manifest\tDOING\t-\t-\n";
+    if (cx_fmt(file, sizeof file, "%s/exec/facts/derive.tsv", tmp) || cx_write(file, policy, strlen(policy)) ||
+        cx_fmt(file, sizeof file, "%s/tools/derive.cx", tmp) || cx_write(file, driver, strlen(driver)) ||
+        cx_fmt(file, sizeof file, "%s/tools/reg-manifest.cx", tmp) || cx_write(file, registry, strlen(registry)) ||
+        cx_fmt(file, sizeof file, "%s/tools/gen-all-check.cx", tmp) || cx_write(file, genall, strlen(genall)) ||
+        cx_fmt(file, sizeof file, "%s/tests/batches.tsv", tmp) || cx_write(file, "# fixture\n", 10) ||
+        cx_fmt(file, sizeof file, "%s/tests/coverage.tsv", tmp) || cx_write(file, "# fixture\n", 10) ||
+        cx_fmt(file, sizeof file, "%s/plans/v01x-units.tsv", tmp) || cx_write(file, roster, strlen(roster))) cpd_abort("lane-inputs");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add exec/facts tests plans tools/derive.cx tools/reg-manifest.cx tools/tables-gen.cx tools/gen-all-check.cx && git commit -qm base && git switch -qc w/alice-manifest", tmp)) cpd_abort("lane-branch");
+    cpd_sh(cmd, out);
+    if (version_anchor) {
+        char version_policy[1400];
+        if (cx_fmt(version_policy, sizeof version_policy,
+                   "%sversion-map\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/version-map.tsv\ttests/manifests/*\t1\t20\tintegrator\n", policy) ||
+            cx_fmt(file, sizeof file, "%s/exec/facts/derive.tsv", tmp) || cx_write(file, version_policy, strlen(version_policy)) ||
+            cx_fmt(cmd, sizeof cmd, "cd '%s' && git update-ref refs/remotes/origin/main HEAD && git add exec/facts/derive.tsv && "
+                   "git commit -qm version-policy && git update-ref refs/remotes/origin/v0.1.16 HEAD", tmp)) cpd_abort("version-anchor");
+        cpd_sh(cmd, out);
+    }
+    char invocation[CPD_PW];
+    if (cx_fmt(hook, sizeof hook, "%s/.git/hooks/pre-commit", tmp) ||
+        (entry ? cx_fmt(invocation, sizeof invocation, "exec '%s'", entry) :
+                 cx_fmt(invocation, sizeof invocation, "exec sh ./unisacc.com '%s/tools/precommit.cx'", cwd)) ||
+        cx_fmt(cmd, sizeof cmd,
+               "#!/bin/sh\nexport UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 UNISACC_PRECOMMIT_IN_TREE=1\n"
+               "export GIT_DIR='%s/.git' GIT_INDEX_FILE='%s/.git/index' GIT_WORK_TREE='%s/hook-tree'\ncd \"$GIT_WORK_TREE\" || exit 2\n%s\n",
+               tmp, tmp, tmp, invocation) ||
+        sy_write_atomic(hook, cmd, strlen(cmd), 0700) ||
+        cx_fmt(file, sizeof file, "%s/tests/manifests/lane-batch.tsv", tmp)) cpd_abort("lane-manifest");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add tests/manifests/lane-batch.tsv && git commit -m manifest 2>&1", tmp)) cpd_abort("lane-commit");
+    const char *bad_rows[] = {bad_shape, bad_batch};
+    const char *reasons[] = {"coverage\tcoverage-shape", "batch\tbatch-layer"};
+    const char *cases[] = {"lane-refuses-invalid-manifest-layer-before-projection", "lane-refuses-invalid-batch-layer-before-projection"};
+    for (int i = 0; i < 2; i++) {
+        if (cx_write(file, bad_rows[i], strlen(bad_rows[i]))) cpd_abort("lane-invalid-manifest");
+        int bad = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+        if (out[0]) fputs(out, stdout);
+        ck(bad != 0 && ckk_has(out, CPD_OUT, "BLOCKED manifest-shape MALFORMED\tlane-batch.tsv\t") &&
+           ckk_has(out, CPD_OUT, reasons[i]), cases[i]);
+        if (bad == 0) {
+            char reset[8192];
+            if (cx_fmt(reset, sizeof reset, "cd '%s' && git reset --soft HEAD^", tmp)) cpd_abort("lane-red-reset");
+            cpd_sh(reset, out);
+        }
+    }
+    if (cx_write(file, manifest, strlen(manifest))) cpd_abort("lane-valid-manifest");
+    int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    ck(rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED\tgate=derive\treason=integrator-derived\tonly=lane-map") &&
+       !ckk_has(out, CPD_OUT, "BLOCKED derived-table-drift"), "lane-source-manifest-commit-deferred");
+    if (version_anchor) {
+        ck(rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_DERIVE_ANCHOR\tbranch=w/alice-manifest\tref=refs/remotes/origin/v0.1.16") &&
+           ckk_has(out, CPD_OUT, "only=lane-map,tables-gen,version-map"), "lane-uses-registered-version-derive-policy");
+        char target[CPD_PW];
+        if (cx_fmt(target, sizeof target, "%s/build/version-map.tsv", tmp) || cx_write(target, "unowned\n", 8) ||
+            cx_fmt(cmd, sizeof cmd, "cd '%s' && git add build/version-map.tsv && git commit -m forbidden 2>&1", tmp)) cpd_abort("version-protected");
+        int wrong = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+        ck(wrong != 0 && ckk_has(out, CPD_OUT, "derived-owner-refused branch=w/alice-manifest path=build/version-map.tsv"),
+           "lane-version-anchor-protects-generated-output");
+        if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git update-ref -d refs/remotes/origin/v0.1.16 && git commit -m no-version-anchor 2>&1", tmp))
+            cpd_abort("missing-version-anchor");
+        int missing = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+        ck(missing != 0 && ckk_has(out, CPD_OUT, "derive-policy-unreadable branch=w/alice-manifest"),
+           "registered-lane-does-not-fall-back-to-main-policy");
+        if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git update-ref refs/remotes/origin/v0.1.16 HEAD^ && git reset -q -- build/version-map.tsv", tmp))
+            cpd_abort("version-anchor-reset");
+        cpd_sh(cmd, out);
+    }
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git show HEAD:tests/manifests/lane-batch.tsv >/dev/null && cmp build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && test ! -e hook-tree/build/deferred-gates.tsv", tmp)) cpd_abort("lane-ledger");
+    ck(ckk_sh("check-precommit-derive", cmd, out, sizeof out) == 0, "lane-commit-recorded-in-both-anchors");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git switch -qf main && git reset -q && sh ./unisacc.com '%s/tools/precommit.cx' -- --verify-deferred --gate derive", tmp, cwd)) cpd_abort("lane-verify");
+    /* The fixture's single worktree keeps the same two ledger paths on both branches. */
+    ck(ckk_sh("check-precommit-derive", cmd, out, sizeof out) == 1 &&
+       ckk_has(out, CPD_OUT, "integrator merge required"), "lane-debt-cannot-be-cleared-on-local-tree");
+    char manifests[CPD_PW];
+    if (cx_fmt(manifests, sizeof manifests, "%s/tests/manifests", tmp) || sy_mkdir_all(manifests, 0700) ||
+        cx_write(file, manifest, strlen(manifest)) ||
+        cx_fmt(cmd, sizeof cmd, "cd '%s' && git add tests/manifests/lane-batch.tsv && git commit -m manifest 2>&1", tmp)) cpd_abort("integrator-commit");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    ck(rc != 0 && ckk_has(out, CPD_OUT, "BLOCKED derived-table-drift name=lane-map") &&
+       !ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED"), "integrator-manifest-still-refuses-drift");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git reset -q && git switch -qc w/alice-genall && printf 'fixture\\n' > exec/facts/lane-genall.tsv && git add exec/facts/lane-genall.tsv && git commit -m genall 2>&1", tmp)) cpd_abort("lane-genall");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    ck(rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED\tgate=genall\treason=integrator-derived") &&
+       !ckk_has(out, CPD_OUT, "GEN_CHECK\tfixture"), "lane-genall-dispatched-at-integration");
+    if (helper_coverage) cpd_family_control(tmp, out);
+    if (sy_remove_all(tmp)) cpd_abort("lane-cleanup");
+    printf("CHECK_PRECOMMIT_DERIVE\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+    return ck_failures() ? 1 : 0;
+}
+
+static int cpd_verified_row(const char *entry, int bad_writer) {
+    long t0 = sy_now_ms();
+    char cwd[CPD_PW], dir[CPD_PW], invoke[CPD_PW], cmd[10000], out[CPD_OUT];
+    char root[CPD_PW], policy[384], ledger[2200];
+    const char *td = sy_tmpdir();
+    if (sy_cwd(cwd, sizeof cwd) < 0 ||
+        cx_fmt(dir, sizeof dir, "%s/cpd-verified-%d", td, (int)getpid()) ||
+        cx_fmt(root, sizeof root, "%s/lane", dir) ||
+        (entry ? cx_fmt(invoke, sizeof invoke, "'%s'", entry) :
+         cx_fmt(invoke, sizeof invoke, "sh '%s/unisacc.com' '%s/tools/precommit.cx' --", cwd, cwd)) ||
+        cx_fmt(cmd, sizeof cmd,
+            "mkdir -p '%s/build' '%s/foreign' && cd '%s' && git init -q -b main && "
+            "git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm base --allow-empty && "
+            "git -c user.name=fixture -c user.email=fixture@example.invalid commit -qm lane --allow-empty && "
+            "git init -q -b main '%s/foreign' && "
+            "printf '%%s\\n' '#!/bin/sh' 'printf \"DERIVE_SUMMARY\\tfixture\\tdrift=0\\trefused=0\\tdone\\n\"' > unisacc.com && "
+            "git log -1 --format=%%T%%x09%%P", root, dir, root, dir)) cpd_abort("verified-setup");
+    cpd_sh(cmd, out);
+    if (strlen(out) != 82 || out[40] != '\t') cpd_abort("verified-tree");
+    out[40] = 0; out[81] = 0;
+    char tree[41], old[41];
+    if (cx_fmt(tree, sizeof tree, "%s", out) || cx_fmt(old, sizeof old, "%s", out + 41)) cpd_abort("verified-oids");
+    if (cx_fmt(policy, sizeof policy, "integrator merge --only %0330d", 1) ||
+        cx_fmt(ledger, sizeof ledger, "%s\t1\t%s\tderive\tintegrator-derived\t%s\t%s\t%s", "DEFERRED", root, tree, old, policy))
+        cpd_abort("verified-long-command");
+    char preimage[2350], digest[65], line[2350], local[CPD_PW], common[CPD_PW];
+    if (cx_fmt(preimage, sizeof preimage, "%064d\t%s", 0, ledger) ||
+        sy_sha256_hex(preimage, strlen(preimage), digest) || cx_fmt(line, sizeof line, "%s\t%s\n", ledger, digest) ||
+        cx_fmt(local, sizeof local, "%s/build/deferred-gates.tsv", root) ||
+        cx_fmt(common, sizeof common, "%s/.git/unisacc-deferred-gates.tsv", root) ||
+        cx_write(local, line, strlen(line)) || cx_write(common, line, strlen(line))) cpd_abort("verified-debt");
+    if (cx_fmt(cmd, sizeof cmd,
+        "cd '%s/foreign' && DEVSVC_OWNER=cc %s --verify-deferred --gate derive --merge-lane '%s' %s %s 2>&1",
+        dir, invoke, root, old, old)) cpd_abort("verified-foreign");
+    int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    ck(rc == 2 && ckk_has(out, CPD_OUT, "verify-deferred-foreign-anchor"), "private-merge-refuses-real-lane-ledger");
+    if (cx_fmt(cmd, sizeof cmd,
+        "cd '%s' && DEVSVC_OWNER=cc %s --verify-deferred --gate derive --merge-lane '%s' %s $(git rev-parse HEAD) 2>&1",
+        root, invoke, root, old)) cpd_abort("verified-invoke");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    size_t n = 0;
+    char *actual = (char *)cx_read(local, &n);
+    char expected[100];
+    if (cx_fmt(expected, sizeof expected, "\tverified_deferred_tree=%s cmd=", tree)) cpd_abort("verified-witness");
+    if (bad_writer) {
+        ck(rc == 1 && ckk_has(out, CPD_OUT, "deferred-verified-detail-invalid") &&
+           actual && tx_same(actual, (long)n, line, (long)strlen(line)),
+           "verified-without-tree-refused-before-append");
+    } else {
+        ck(rc == 0 && ckk_has(out, CPD_OUT, "\tcleared=1\n") &&
+           actual && tx_find(actual, (long)n, expected, strlen(expected)) >= 0,
+           "verifier-retains-tree-with-long-derived-command");
+        rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+        ck(rc == 0 && ckk_has(out, CPD_OUT, "\tcleared=0\n"), "verifier-output-rereads-as-valid");
+    }
+    if (actual) mm_free(actual);
+    if (cx_fmt(cmd, sizeof cmd, "cmp '%s' '%s'", local, common)) cpd_abort("verified-anchor-cmp");
+    ck(ckk_sh("check-precommit-derive", cmd, out, sizeof out) == 0, "verified-anchors-agree");
+    if (sy_remove_all(dir)) cpd_abort("verified-cleanup");
+    printf("CHECK_PRECOMMIT_DERIVE\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+    return ck_failures() ? 1 : 0;
+}
+
+static int cpd_lane_sync(const char *entry) {
+    long t0 = sy_now_ms();
+    char tmp[512], cwd[CPD_PW], path[CPD_PW], cmd[10000], out[CPD_OUT], invoke[CPD_PW];
+    const char *header = "id\tver\tgoal\towner\tbranch\tstate\twaits_on\tlast_sha\n";
+    const char *lane = "V16-sync\tv0.1.16\tlocal task\talice\tw/alice-sync\tDOING\t-\t-\n";
+    const char *incoming = "V16-other\tv0.1.16\tintegrated task\tbob\tw/bob-other\tDONE\t-\t-\n";
+    const char *policy =
+        "version-map\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/version-map.tsv\ttests/manifests/*\t1\t20\tintegrator\n";
+    if (sy_cwd(cwd, sizeof cwd) < 0 || sy_mkdtemp(sy_tmpdir(), "cpd-sync-", tmp, sizeof tmp) ||
+        cx_fmt(cmd, sizeof cmd,
+           "cd '%s' && git init -qb main && git config user.name fixture && git config user.email fixture@example.invalid && "
+           "mkdir -p plans tests/manifests tools build exec/facts && ln -s '%s/unisacc.com' unisacc.com",
+           tmp, cwd)) cpd_abort("sync-init");
+    cpd_sh(cmd, out);
+    char roster[1024], table[CPD_PW];
+    if (cx_fmt(path, sizeof path, "%s/plans/v01x-units.tsv", tmp) ||
+        cx_write(path, header, strlen(header)) ||
+        cx_fmt(cmd, sizeof cmd, "cd '%s' && git add plans && git commit -qm base && git branch v0.1.16 && git switch -qc w/alice-sync", tmp))
+        cpd_abort("sync-main-base");
+    cpd_sh(cmd, out);
+    if (cx_fmt(roster, sizeof roster, "%s%s", header, lane) || cx_write(path, roster, strlen(roster)) ||
+        cx_fmt(cmd, sizeof cmd, "cd '%s' && git commit -qam lane && git update-ref refs/remotes/origin/main HEAD && git switch -q v0.1.16", tmp))
+        cpd_abort("sync-lane-base");
+    cpd_sh(cmd, out);
+    if (cx_fmt(roster, sizeof roster, "%s%s", header, incoming) || cx_write(path, roster, strlen(roster)) ||
+        cx_fmt(table, sizeof table, "%s/exec/facts/derive.tsv", tmp) || cx_write(table, policy, strlen(policy)) ||
+        cx_fmt(table, sizeof table, "%s/build/version-map.tsv", tmp) || cx_write(table, "integrated\n", 11) ||
+        cx_fmt(table, sizeof table, "%s/tools/archive-refs-exempt.cx", tmp) || cx_write(table, "int main(void){return 0;}\n", 26) ||
+        cx_fmt(table, sizeof table, "%s/tools/derive.cx", tmp) || cx_write(table, "int main(void){return 0;}\n", 26) ||
+        cx_fmt(table, sizeof table, "%s/tests/manifests/legacy.tsv", tmp) || cx_write(table, "# legacy registration\n", 22) ||
+        cx_fmt(table, sizeof table, "%s/tests/tools-compile-sources.tsv", tmp) || cx_write(table, "tools/archive-refs-exempt.cx\tregular\n", 37) ||
+        cx_fmt(cmd, sizeof cmd,
+           "cd '%s' && git add plans exec build tools tests && git commit -qm version && "
+           "git update-ref refs/remotes/origin/v0.1.16 HEAD && git switch -q w/alice-sync && git merge --no-edit origin/v0.1.16 2>&1",
+           tmp)) cpd_abort("sync-version-parent");
+    int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    ck(rc == 1 && ckk_has(out, CPD_OUT, "CONFLICT (content): Merge conflict in plans/v01x-units.tsv"),
+       "lane-sync-has-real-roster-conflict");
+    if (rc != 1) cpd_abort("sync-no-conflict");
+    if (cx_fmt(roster, sizeof roster, "%s%s%s", header, lane, incoming) || cx_write(path, roster, strlen(roster)) ||
+        cx_fmt(path, sizeof path, "%s/.git/hooks/pre-commit", tmp) ||
+        (entry ? cx_fmt(invoke, sizeof invoke, "exec '%s'", entry) :
+                 cx_fmt(invoke, sizeof invoke, "exec sh '%s/unisacc.com' '%s/tools/precommit.cx'", cwd, cwd)) ||
+        cx_fmt(cmd, sizeof cmd,
+               "#!/bin/sh\nexport UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1\n%s\n", invoke) ||
+        sy_write_atomic(path, cmd, strlen(cmd), 0700) ||
+        cx_fmt(cmd, sizeof cmd,
+               "cd '%s' && git add plans/v01x-units.tsv && printf 'unauthorized\\n' > build/version-map.tsv && "
+               "git add build/version-map.tsv && GIT_EDITOR=true git merge --continue 2>&1", tmp)) cpd_abort("sync-owned-control");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    ck(rc != 0 && ckk_has(out, CPD_OUT, "derived-owner-refused branch=w/alice-sync path=build/version-map.tsv"),
+       "lane-sync-still-refuses-edited-generated-output");
+    if (!rc) cpd_abort("sync-unexpected-land");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git restore --source=MERGE_HEAD --staged --worktree -- build/version-map.tsv && "
+               "GIT_EDITOR=true git merge --continue 2>&1", tmp)) cpd_abort("sync-continue");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    if (out[0]) fputs(out, stdout);
+    ck(rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_SYNC_PARENT\tbranch=w/alice-sync\tref=refs/remotes/origin/v0.1.16") &&
+       !ckk_has(out, CPD_OUT, "lane-tool-compile-fact-missing"), "lane-sync-continue-accepts-exact-integrated-tool");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && test \"$(git rev-parse HEAD^2)\" = \"$(git rev-parse origin/v0.1.16)\" && "
+               "git show HEAD:plans/v01x-units.tsv | grep -q 'V16-other' && git show HEAD:plans/v01x-units.tsv | grep -q V16-sync",
+               tmp)) cpd_abort("sync-history");
+    ck(ckk_sh("check-precommit-derive", cmd, out, sizeof out) == 0, "lane-sync-retains-both-parents-and-roster-rows");
+    if (sy_remove_all(tmp)) cpd_abort("sync-cleanup");
+    printf("CHECK_PRECOMMIT_DERIVE\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+    return ck_failures() ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && tx_eqz(argv[1], "--lane-sync"))
+        return cpd_lane_sync(argc == 3 && argv[2][0] == '/' ? argv[2] : 0);
+    if (argc > 1 && tx_eqz(argv[1], "--verified-row"))
+        return cpd_verified_row(argc >= 3 && argv[2][0] == '/' ? argv[2] : 0, argc == 4 && tx_eqz(argv[3], "--bad-writer"));
     if (argc > 1 && tx_eqz(argv[1], "--r1b")) return cpd_run_r1b();
+    if (argc > 1 && (tx_eqz(argv[1], "--lane-deferral") || tx_eqz(argv[1], "--lane-version-anchor") ||
+                     tx_eqz(argv[1], "--lane-helper-coverage")))
+        return cpd_lane_deferral(argc == 3 && argv[2][0] == '/' ? argv[2] : 0,
+                                 tx_eqz(argv[1], "--lane-version-anchor"), tx_eqz(argv[1], "--lane-helper-coverage"));
     long t0 = sy_now_ms();
     char out[CPD_OUT], cwd[CPD_PW], work[CPD_PW], repo[CPD_PW], repo2[CPD_PW], cmd[8192], p[CPD_PW];
     const char *td = sy_tmpdir();

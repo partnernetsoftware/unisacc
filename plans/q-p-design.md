@@ -4,7 +4,7 @@
 
 ## 要解决的问题
 
-整域分母 609 里混着四种东西:应测且可测(PASS/FAIL 有意义)、应测但缺材料(no-producer)、本平台不适用(平台不适用 15)、尚未实现的源(非 IMPLEMENTED SOURCE 9),以及环境缺失(kernels 多相备料 1、缺主机 tcc 1)。笼统说 "UNKNOWN=0" 会逼人把不适用的批放宽成 PASS 或删掉,违反不缩覆盖。需要一张具名分类让分母诚实。
+整域分母 609 里混着四种东西:应测且可测(PASS/FAIL 有意义)、应测但缺材料(no-producer)、本平台不适用(平台不适用 15)、尚未实现的源(非 IMPLEMENTED SOURCE 9),以及环境缺失(kernels 多相备料 1、缺已退役外部参考编译器 1;原记录见 `archive/external-compiler-purge-sliceA/INDEX.md`)。笼统说 "UNKNOWN=0" 会逼人把不适用的批放宽成 PASS 或删掉,违反不缩覆盖。需要一张具名分类让分母诚实。
 
 ## 分类(每批在登记表里有且只有一个资格状态)
 
@@ -14,7 +14,7 @@
 | required-external | 应测,但需要外目标执行环境(arm64、osx、win 执行格) | 是,按格 | 本机格 PASS;外目标格由同候选 CI 六目标证据绑定,没有 CI 证据记 UNVERIFIED 并使 Q-P 不能称满 |
 | not-applicable | 本平台或本候选结构上不适用(例如只对 win 的批在 lnx 跑) | 否,但列名单 | 名单变化须评审 |
 | not-implemented | 合同还没有实现的源(IMPLEMENTED 之外) | 否,但列名单与目标版本 | 名单只许缩小,新增须评审 |
-| env-missing | 环境缺失(主机 tcc、多相备料) | 是 | 补环境或具名退役,到期未补则发布门红 |
+| env-missing | 环境缺失(已退役外部参考编译器、多相备料) | 是 | 补环境或具名退役,到期未补则发布门红 |
 
 约束:状态只能由登记表工具改,不能由批次自己或发布单覆盖;降级(required -> not-applicable)需带理由与评审人,并在 prd_mempalace 留一行;不得因为 FAIL 改状态。
 

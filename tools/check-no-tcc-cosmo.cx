@@ -1,0 +1,668 @@
+/* Audit Git-tracked paths, symlink targets, and worktree text outside archive/.
+ * Run with --check [--root ROOT].
+ * --history-write and --history-check publish or verify the history projection.
+ * --records ROOT FILE reads a wire fixture and emits a distinct receipt. */
+#pragma cx use cxlib.netpack
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use mem.bytes
+
+#define NTC_BINARY_HEAD 8000
+#define NTC_TEXT_MAX (16UL << 20)
+#define NTC_PINNED_COUNT 5
+
+typedef struct {
+    const char *path;
+    const char *sha;
+} ntc_pin;
+
+static const ntc_pin ntc_pins[NTC_PINNED_COUNT] = {
+    {"tests/corpus-ctestsuite/oracle-evidence.tsv",
+     "524c996bda916a392e7441aa85942e5c" "872f29a83fc5034b209a5feeaad05b71"},
+    {"release/notes-0.1.11.md",
+     "a173138b96747c55b9b679b09ff3dd94" "c37430fa28f8d403c51767d7d9805b23"},
+    {"release/evidence/0.1.3/prerun-inputs/frozen-root.manifest.tsv",
+     "e70c7a0f88ad548eb37fde7960e50fad" "2a7e3617c203e25d9e88f47bafc0b230"},
+    {"release/evidence/0.1.3/prerun-inputs/times.tsv",
+     "066cfa9b1406643dcac7028a47ad4826" "7d2e0a7b382333cf7ba64ff0f2bf504d"},
+    {"release/evidence/ledger-selection-2026-11-19/round-080/comparison.tsv",
+     "e1d36fc9b05d641a50fa5876b43119d3" "1d584ceec9ed87e98fa7ef392b430d80"}
+};
+
+static const char *const ui = "apps/csih/tui.cx";
+static const char *const needle = "t" "cc";
+static const char *const short_name = "co" "smo";
+
+static int ntc_lower_ascii(int c) {
+    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+static int ntc_ident(int c) {
+    c = ntc_lower_ascii(c);
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+static int ntc_hex_lower(int c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+static int ntc_same_word(const char *text, size_t n, const char *word) {
+    if (strlen(word) != n) return 0;
+    for (size_t i = 0; i < n; i++) if (ntc_lower_ascii((unsigned char)text[i]) != word[i]) return 0;
+    return 1;
+}
+
+static int ntc_prefix_word(const char *text, size_t n, const char *word) {
+    size_t k = strlen(word);
+    return n >= k && ntc_same_word(text, k, word) && (n == k || text[k] == '_');
+}
+
+static int ntc_suffix_word(const char *text, size_t n, const char *word) {
+    size_t k = strlen(word);
+    return n > k && text[n - k - 1] == '_' && ntc_same_word(text + n - k, k, word);
+}
+
+static int ntc_appears(const char *line, const char *word) {
+    size_t k = strlen(word);
+    for (size_t i = 0; line[i]; i++) {
+        size_t j = 0;
+        while (j < k && line[i + j] && ntc_lower_ascii((unsigned char)line[i + j]) == word[j]) j++;
+        if (j == k) return 1;
+    }
+    return 0;
+}
+
+static int ntc_source_file(const char *path) {
+    const char *ext = strrchr(path, '.');
+    return ext && (!strcmp(ext, ".cx") || !strcmp(ext, ".c") ||
+                   !strcmp(ext, ".h") || !strcmp(ext, ".cc"));
+}
+
+static int ntc_pinned_index(const char *path) {
+    for (int i = 0; i < NTC_PINNED_COUNT; i++)
+        if (!strcmp(path, ntc_pins[i].path)) return i;
+    return -1;
+}
+
+static int ntc_field_escape(const char *text, size_t at, int quote, int source) {
+    if (!source || quote != '"') return 0;
+    size_t slash = at;
+    while (text[slash] == '\\') slash++;
+    if (text[slash] != 't' || !ntc_same_word(text + slash + 1, 2, "cc")) return 0;
+    const char *after = text + slash + 3;
+    if (slash - at == 1)
+        return (*after != '/' && *after != '\\' && *after != '.')
+            || (*after == '\\' && (after[1] == 't' || after[1] == 'n' || after[1] == 'r'));
+    /* In a C string, a shell format field has matching encoded separators.
+       Require an earlier separator too, so a quoted Windows command stays visible. */
+    if (slash - at != 2 || after[0] != '\\' || after[1] != '\\' ||
+        !(after[2] == 't' || after[2] == 'n' || after[2] == 'r')) return 0;
+    static const char freeze_owner[] = "printf 'freeze";
+    size_t prefix = sizeof freeze_owner - 1;
+    if (after[2] == 't' && at >= prefix && !memcmp(text + at - prefix, freeze_owner, prefix)) return 1;
+    for (size_t p = 0; p + 2 < at; p++)
+        if (text[p] == '\\' && text[p + 1] == '\\' && text[p + 2] == 't') return 1;
+    return 0;
+}
+
+static int ntc_component(const char *word, size_t n, const char *name) {
+    for (size_t at = 0; at < n; ) {
+        size_t end = at;
+        while (end < n && word[end] != '_') end++;
+        if (ntc_same_word(word + at, end - at, name)) return 1;
+        at = end + 1;
+    }
+    return 0;
+}
+
+static int ntc_auditor_symbol(const char *word, size_t n) {
+    static const char *const names[] = {
+        "no_" "t" "cc_co" "smo", "check_no_" "t" "cc_co" "smo",
+        "no_" "t" "cc_co" "smo_allow", "no_" "t" "cc_co" "smo_finding",
+        "no_" "t" "cc_co" "smo_fixture", "no_" "t" "cc_co" "smo_manual"
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++)
+        if (ntc_same_word(word, n, names[i])) return 1;
+    return 0;
+}
+
+static int ntc_ui_call_prefix(const char *line, size_t amp) {
+    static const char *const calls[] = {
+        "tui_state_init(", "tui_type(", "tui_log_plain("
+    };
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        size_t k = strlen(calls[i]);
+        if (amp >= k && !memcmp(line + amp - k, calls[i], k) &&
+            (amp == k || !ntc_ident((unsigned char)line[amp - k - 1])))
+            return 1;
+    }
+    return 0;
+}
+
+static int ntc_ui_variable(const char *line, size_t at, const char *tail, int quote) {
+    if (quote) return 0;
+    if (at >= 10 && !memcmp(line + at - 10, "tui_state ", 10) && *tail == ';') return 1;
+    if (at && line[at - 1] == '&' && *tail == ',' && ntc_ui_call_prefix(line, at - 1)) return 1;
+    const char *const members[] = {"mode", "busy", "npending", "pending", "log", "nlog", "why", "history", "nhistory"};
+    if (*tail == '.') {
+        const char *end = tail + 1;
+        while (ntc_ident((unsigned char)*end)) end++;
+        for (size_t i = 0; i < sizeof members / sizeof members[0]; i++)
+            if (ntc_same_word(tail + 1, (size_t)(end - tail - 1), members[i])) return 1;
+    }
+    return 0;
+}
+
+static size_t ntc_next_word(const char *line, size_t at, const char *word) {
+    size_t start = at;
+    while (line[at] == ' ' || line[at] == '\t' || line[at] == '_' || line[at] == '-') at++;
+    if (at == start) return 0;
+    size_t begin = at;
+    while (line[at] && (ntc_ident((unsigned char)line[at]) && line[at] != '_')) at++;
+    return ntc_same_word(line + begin, at - begin, word) ? at : 0;
+}
+
+static const char *ntc_match(const char *line, int allow_ui, int source) {
+    static const char *const ids[] = {
+        "no-" "t" "cc-co" "smo", "check-no-" "t" "cc-co" "smo",
+        "check-check-no-" "t" "cc-co" "smo", "check-no-" "t" "cc-co" "smo-tool"
+    };
+    static const char *const tiny = "tiny-" "c-" "compiler";
+    static const char *const cos = "co" "smopolitan-toolchain";
+    int quote = 0, escaped = 0, comment = 0;
+    for (size_t at = 0; line[at]; ) {
+        size_t begin = at;
+        if (!escaped && line[at] == '\\') {
+            if (ntc_field_escape(line, at, quote, source)) {
+                at += line[at + 1] == '\\' ? 3 : 2;
+                continue;
+            }
+            if (source && quote && (line[at + 1] == 't' || line[at + 1] == 'n' ||
+                                     line[at + 1] == 'r') &&
+                strncmp(line + at + 1, needle, 3)) {
+                at += 2;
+                continue;
+            }
+        }
+        if (!quote && line[at] == '/' && (line[at + 1] == '/' || line[at + 1] == '*')) comment = 1;
+        if (escaped) escaped = 0;
+        else if (quote && line[at] == '\\') escaped = 1;
+        else if (quote && line[at] == quote) quote = 0;
+        else if (!quote && (line[at] == '\'' || line[at] == '"')) quote = line[at];
+        if (!ntc_ident((unsigned char)line[at])) { at++; continue; }
+        size_t skip = 0;
+        if (!at || (!ntc_ident((unsigned char)line[at - 1]) && line[at - 1] != '-')) {
+            for (size_t k = 0; k < sizeof ids / sizeof ids[0]; k++) {
+                size_t len = strlen(ids[k]);
+                if (!strncmp(line + at, ids[k], len) && !ntc_ident((unsigned char)line[at + len]) &&
+                    line[at + len] != '-') { skip = len; break; }
+            }
+        }
+        if (skip) { at += skip; continue; }
+        while (ntc_ident((unsigned char)line[at])) at++;
+        const char *word = line + begin;
+        size_t n = at - begin;
+        if (ntc_auditor_symbol(word, n)) continue;
+        if (ntc_same_word(word, n, needle)) {
+            if (allow_ui && !comment && !memcmp(word, needle, n) && ntc_ui_variable(line, begin, line + at, quote)) continue;
+            return tiny;
+        }
+        if (ntc_component(word, n, needle) ||
+            ntc_same_word(word, n, "t" "ccflags") || ntc_prefix_word(word, n, "host" "t" "cc") ||
+            ntc_prefix_word(word, n, "lib" "t" "cc") || ntc_prefix_word(word, n, "tiny" "cc"))
+            return tiny;
+        if (ntc_same_word(word, n, "tiny")) {
+            size_t c = ntc_next_word(line, at, "c");
+            if (c && ntc_next_word(line, c, "compiler")) return tiny;
+        }
+        if (ntc_component(word, n, "co" "smocc") || ntc_component(word, n, "co" "smopolitan") ||
+            ((ntc_same_word(word, n, "co" "smoc") || ntc_suffix_word(word, n, "co" "smoc")) &&
+             !strncmp(line + at, "++", 2)))
+            return cos;
+        if (ntc_same_word(word, n, short_name) &&
+            ((begin && line[begin - 1] == '/') || line[at] == '.' ||
+             ntc_appears(line, "compiler") || ntc_appears(line, "compile") || ntc_appears(line, "elf") ||
+             ntc_appears(line, "mach-o") || ntc_appears(line, "posix") || ntc_appears(line, "ape") ||
+             ntc_appears(line, "式一文件多目标")))
+            return cos;
+    }
+    return 0;
+}
+
+static int ntc_refuse(const char *reason) {
+    fprintf(stderr, "NO_TCC_COSMO\tREFUSE\t%s\n", reason);
+    return 2;
+}
+
+#define HISTORY_FACTS "plans/compiler-audit-history-facts.tsv"
+#define HISTORY_TABLE "build/compiler-audit-history.tsv"
+static const char history_header[] = "class\tpath\tline\tsha256\treason\tevidence\n";
+static char *history_bytes;
+static struct history_entry {
+    const char *kind;
+    const char *path;
+    long line;
+    const char *sha;
+    int seen;
+} history[128];
+static int history_count, history_index_mask;
+static long history_exempt;
+
+static int ntc_history_parse(char *text, size_t n) {
+    size_t h = sizeof history_header - 1;
+    if (!text || n < h || memcmp(text, history_header, h) || memchr(text, 0, n)) return -1;
+    for (char *row = text + h; *row;) {
+        char *end = strchr(row, '\n');
+        if (!end || history_count == 128) return -1;
+        *end = 0;
+        char *fields[6] = {row, 0, 0, 0, 0, 0};
+        for (int i = 1; i < 6; i++) {
+            char *tab = strchr(fields[i - 1], '\t');
+            if (!tab || tab == fields[i - 1]) return -1;
+            *tab = 0;
+            fields[i] = tab + 1;
+        }
+        const char *kind = fields[0], *path = fields[1], *number = fields[2], *sha = fields[3];
+        char *past = 0;
+        long line = strtol(number, &past, 10);
+        if (strspn(number, "0123456789") != strlen(number) || *past || line < 0 || line > 10000000 ||
+            strlen(sha) != 64 || strspn(sha, "0123456789abcdef") != 64 ||
+            !fields[5][0] || strchr(fields[5], '\t') || strchr(fields[5], '\r') ||
+            strstr(path, "..") || strchr(path, '\\')) return -1;
+        size_t len = strlen(path);
+        int research = !strcmp(kind, "research-line") && line > 0 && !strncmp(path, "research/", 9) &&
+            len > 9 && (!strcmp(path + len - 3, ".md") || !strcmp(path + len - 6, ".patch"));
+        int roadmap = !strcmp(kind, "roadmap-line") && line > 0 &&
+            !strcmp(path, "plans/roadmap-0.0.83-0.0.99.md");
+        int published = !strcmp(kind, "published-notes") && line == 0 &&
+            !strcmp(path, "release/notes-0.1.15.md");
+        if (!research && !roadmap && !published) return -1;
+        for (int i = 0; i < history_count; i++)
+            if (!strcmp(history[i].path, path) && (!history[i].line || !line || history[i].line == line)) return -1;
+        struct history_entry entry = {kind, path, line, sha, 0};
+        history[history_count++] = entry;
+        row = end + 1;
+    }
+    return 0;
+}
+
+static int ntc_history_load(const char *root, int write) {
+    char facts[8192], table[8192];
+    if (cx_fmt(facts, sizeof facts, "%s/%s", root, HISTORY_FACTS) ||
+        cx_fmt(table, sizeof table, "%s/%s", root, HISTORY_TABLE)) return ntc_refuse("history-path-bound");
+    sy_stat_t fst, tst;
+    int f = sy_lstat(facts, &fst), t = sy_lstat(table, &tst);
+    if (!write && f == -ENOENT && t == -ENOENT) return 0;
+    if (f || fst.kind != 'f' || (!write && (t || tst.kind != 'f')) ||
+        (write && t != -ENOENT && (t || tst.kind != 'f'))) return ntc_refuse("history-table-kind");
+    unsigned char *raw = 0, *projection = 0;
+    int64_t n = 0, projected = 0;
+    if (sy_read_file(facts, &raw, &n, 65536)) return ntc_refuse("history-facts-unreadable");
+    history_bytes = malloc((size_t)n + 1);
+    if (!history_bytes) return ntc_refuse("history-facts-allocation");
+    if (mm_copy(history_bytes, (long)n + 1, raw, (long)n)) return ntc_refuse("history-facts-copy");
+    history_bytes[n] = 0;
+    if (ntc_history_parse(history_bytes, (size_t)n)) return ntc_refuse("history-facts-invalid");
+    if (write) {
+        if (sy_write_atomic(table, raw, n, 0644)) return ntc_refuse("history-write");
+        printf("COMPILER_HISTORY_GEN\tWRITE\trows=%d\n", history_count);
+    } else {
+        if (sy_read_file(table, &projection, &projected, 65536) || projected != n ||
+            memcmp(raw, projection, (size_t)n)) return ntc_refuse("history-table-drift");
+        free(projection);
+    }
+    free(raw);
+    return 0;
+}
+
+static void ntc_history_fail(const struct history_entry *e, const char *reason, long *hits) {
+    printf("NO_TCC_COSMO_FINDING\t%s\t%ld\t%s\n", e->path, e->line, reason);
+    (*hits)++;
+}
+
+static int ntc_history_digest(struct history_entry *e, const char *bytes, size_t n, long *hits) {
+    char sha[65];
+    e->seen = 1;
+    if (!sy_sha256_hex(bytes, (long)n, sha) && !strcmp(sha, e->sha)) return 1;
+    ntc_history_fail(e, "history-digest-changed", hits);
+    return 0;
+}
+
+static int ntc_in_archive(const char *path) {
+    return !strncmp(path, "archive/", 8);
+}
+
+static int ntc_clean_path(const char *p) {
+    return p[0] && p[0] != '/' && !strchr(p, '\n') && !strchr(p, '\r') && !strchr(p, '\t');
+}
+
+static int ntc_check_pinned(const char *root, long *hits) {
+    for (int i = 0; i < NTC_PINNED_COUNT; i++) {
+        char path[8192], sha[65];
+        sy_stat_t st;
+        unsigned char *b = 0;
+        int64_t n = 0;
+        if (cx_fmt(path, sizeof path, "%s/%s", root, ntc_pins[i].path) ||
+            sy_lstat(path, &st) || st.kind != 'f' ||
+            sy_read_file(path, &b, &n, 4L << 20))
+            return ntc_refuse("pinned-evidence-unreadable");
+        int rc = sy_sha256_hex(b, (long)n, sha);
+        free(b);
+        if (rc) return ntc_refuse("pinned-evidence-hash");
+        if (strcmp(sha, ntc_pins[i].sha)) {
+            printf("NO_TCC_COSMO_FINDING\t%s\t0\tpinned-evidence-digest-changed\n", ntc_pins[i].path);
+            (*hits)++;
+        } else {
+            printf("NO_TCC_COSMO_ALLOW\t%s\tsha256=%s\n", ntc_pins[i].path, sha);
+        }
+    }
+    return 0;
+}
+
+/* Wire fixture format: path NUL decimal-line NUL text LF. */
+static int ntc_scan_records(char *data, size_t n, long *hits) {
+    char *p = data, *end = data + n;
+    while (p < end) {
+        char *path = p, *sep = memchr(p, 0, (size_t)(end - p));
+        if (!sep || !ntc_clean_path(path)) return ntc_refuse("records-path-wire");
+        char *line = sep + 1;
+        sep = memchr(line, 0, (size_t)(end - line));
+        if (!sep || line == sep || strspn(line, "0123456789") != (size_t)(sep - line))
+            return ntc_refuse("records-line-wire");
+        char *content = sep + 1, *nl = memchr(content, '\n', (size_t)(end - content));
+        if (!nl || memchr(content, 0, (size_t)(nl - content))) return ntc_refuse("records-text-wire");
+        *nl = 0;
+        p = nl + 1;
+        if (ntc_in_archive(path) || ntc_pinned_index(path) >= 0) continue;
+        const char *kind = ntc_match(content, !strcmp(path, ui), ntc_source_file(path));
+        if (kind) {
+            printf("NO_TCC_COSMO_FINDING\t%s\t%s\t%s\n", path, line, kind);
+            (*hits)++;
+        }
+    }
+    return 0;
+}
+
+/* Read each tracked regular file ONCE from the worktree so the 8000-byte NUL
+ * binary sniff, candidate prefilter, and formal line scan share the exact same bytes.
+ * Returns: 1 = binary (NUL in zero-based offsets 0..7999), 0 = text loaded, -1 = error. */
+static int ntc_read_text_file(const char *full, char **bufp, size_t *capp, size_t *lenp) {
+    int fd = sy_open_read(full);
+    if (fd < 0) return -1;
+    unsigned char head[NTC_BINARY_HEAD];
+    size_t got = 0;
+    while (got < NTC_BINARY_HEAD) {
+        long r = sy_read(fd, head + got, (long)(NTC_BINARY_HEAD - got));
+        if (r < 0) { sy_close(fd); return -1; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    if (got && memchr(head, 0, got)) {
+        sy_close(fd);
+        return 1;
+    }
+    if (*capp < got + 1) {
+        size_t nc = got < 16384 ? 16384 : got + 1;
+        char *nb = realloc(*bufp, nc);
+        if (!nb) { sy_close(fd); return -1; }
+        *bufp = nb;
+        *capp = nc;
+    }
+    if (got && mm_copy(*bufp, *capp, head, got)) { sy_close(fd); return -1; }
+    size_t len = got;
+    if (got == NTC_BINARY_HEAD) {
+        for (;;) {
+            if (*capp < len + 65537) {
+                size_t nc = *capp * 2;
+                if (nc < len + 65537) nc = len + 65537;
+                if (nc > NTC_TEXT_MAX + 2) nc = NTC_TEXT_MAX + 2;
+                if (nc > *capp) {
+                    char *nb = realloc(*bufp, nc);
+                    if (!nb) { sy_close(fd); return -1; }
+                    *bufp = nb;
+                    *capp = nc;
+                }
+            }
+            size_t remain = (NTC_TEXT_MAX + 1) - len;
+            size_t want = remain > 65536 ? 65536 : remain;
+            long r = sy_read(fd, *bufp + len, (long)want);
+            if (r < 0) { sy_close(fd); return -1; }
+            if (r == 0) break;
+            len += (size_t)r;
+            if (len > NTC_TEXT_MAX) { sy_close(fd); return -1; }
+        }
+    }
+    sy_close(fd);
+    (*bufp)[len] = 0;
+    *lenp = len;
+    return 0;
+}
+
+/* Strict superset prefilter over the already-loaded text buffer. */
+static int ntc_has_candidate(const char *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        int c = ntc_lower_ascii((unsigned char)buf[i]);
+        if (c == 't') {
+            if (i + 2 < len &&
+                ntc_lower_ascii((unsigned char)buf[i + 1]) == 'c' &&
+                ntc_lower_ascii((unsigned char)buf[i + 2]) == 'c')
+                return 1;
+            if (i + 3 < len &&
+                ntc_lower_ascii((unsigned char)buf[i + 1]) == 'i' &&
+                ntc_lower_ascii((unsigned char)buf[i + 2]) == 'n' &&
+                ntc_lower_ascii((unsigned char)buf[i + 3]) == 'y')
+                return 1;
+        } else if (c == 'c') {
+            if (i + 4 < len &&
+                ntc_lower_ascii((unsigned char)buf[i + 1]) == 'o' &&
+                ntc_lower_ascii((unsigned char)buf[i + 2]) == 's' &&
+                ntc_lower_ascii((unsigned char)buf[i + 3]) == 'm' &&
+                ntc_lower_ascii((unsigned char)buf[i + 4]) == 'o')
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static void ntc_scan_text_buffer(const char *path, char *buf, size_t len, long *hits) {
+    int history_file = 0, published = 0;
+    for (int i = 0; i < history_count; i++) {
+        struct history_entry *e = &history[i];
+        if (strcmp(e->path, path)) continue;
+        history_file = 1;
+        if (!e->line) published = ntc_history_digest(e, buf, len, hits);
+    }
+    for (size_t k = NTC_BINARY_HEAD; k < len; k++)
+        if (!buf[k]) buf[k] = ' ';
+    if (!history_file && !ntc_has_candidate(buf, len)) return;
+    int allow_ui = !strcmp(path, ui);
+    int src = ntc_source_file(path);
+    long lineno = 1;
+    size_t at = 0;
+    while (at < len) {
+        char *line = buf + at;
+        char *nl = memchr(line, '\n', len - at);
+        size_t span = nl ? (size_t)(nl - line) : (len - at);
+        int exempt = published;
+        const char *class_name = "published-notes";
+        if (history_file && !published) for (int i = 0; i < history_count; i++) {
+            struct history_entry *e = &history[i];
+            if (e->line != lineno || strcmp(e->path, path)) continue;
+            exempt = ntc_history_digest(e, line, span + (nl != 0), hits);
+            class_name = e->kind;
+            break;
+        }
+        if (span && line[span - 1] == '\r') line[span - 1] = 0;
+        if (nl) *nl = 0;
+        const char *kind = ntc_match(line, allow_ui, src);
+        if (kind && exempt) {
+            printf("COMPILER_HISTORY_EXEMPT\t%s\t%ld\t%s\n", path, lineno, class_name);
+            history_exempt++;
+        } else if (kind) {
+            printf("NO_TCC_COSMO_FINDING\t%s\t%ld\t%s\n", path, lineno, kind);
+            (*hits)++;
+        }
+        lineno++;
+        at += nl ? (span + 1) : span;
+    }
+}
+
+/* git ls-files -s -z prints: <6-octal-mode> <oid> <stage>\t<path>\0 */
+static int ntc_scan_tracked(const char *abs, char *data, size_t n, long *hits, unsigned *pinned_mask) {
+    char *buf = 0;
+    size_t cap = 0;
+    int rc = 0;
+    for (size_t at = 0; at < n; ) {
+        char *rec = data + at;
+        char *nul = memchr(rec, 0, n - at);
+        if (!nul) { rc = ntc_refuse("git-tracked-wire"); break; }
+        size_t rlen = (size_t)(nul - rec);
+        at = (size_t)(nul - data) + 1;
+        if (rlen < 50) { rc = ntc_refuse("git-tracked-wire"); break; }
+        for (size_t m = 0; m < 6; m++)
+            if (rec[m] < '0' || rec[m] > '7') { rc = ntc_refuse("git-tracked-wire"); break; }
+        if (rc) break;
+        if (rec[6] != ' ') { rc = ntc_refuse("git-tracked-wire"); break; }
+        size_t off = 7;
+        while (off < rlen && ntc_hex_lower((unsigned char)rec[off])) off++;
+        size_t oid_len = off - 7;
+        if ((oid_len != 40 && oid_len != 64) || off + 3 >= rlen || rec[off] != ' ') {
+            rc = ntc_refuse("git-tracked-wire");
+            break;
+        }
+        char stage = rec[off + 1];
+        if (stage >= '1' && stage <= '3') { rc = ntc_refuse("git-unmerged-index"); break; }
+        if (stage != '0' || rec[off + 2] != '\t') { rc = ntc_refuse("git-tracked-wire"); break; }
+        const char *path = rec + off + 3;
+        if (!ntc_clean_path(path)) { rc = ntc_refuse("git-path-wire"); break; }
+        if (ntc_in_archive(path)) continue;
+        int is_reg = !memcmp(rec, "100644", 6) || !memcmp(rec, "100755", 6);
+        int is_link = !memcmp(rec, "120000", 6);
+        int is_sub = !memcmp(rec, "160000", 6);
+        if (!is_reg && !is_link && !is_sub) { rc = ntc_refuse("git-tracked-mode"); break; }
+        if (is_reg && !strcmp(path, HISTORY_FACTS)) history_index_mask |= 1;
+        if (is_reg && !strcmp(path, HISTORY_TABLE)) history_index_mask |= 2;
+        int pi = ntc_pinned_index(path);
+        if (pi >= 0) {
+            if (!is_reg) { rc = ntc_refuse("pinned-evidence-not-regular"); break; }
+            *pinned_mask |= (1u << pi);
+            continue;
+        }
+        const char *pk = ntc_match(path, 0, 0);
+        if (pk) {
+            printf("NO_TCC_COSMO_FINDING\t%s\t0\t%s\n", path, pk);
+            (*hits)++;
+        }
+        if (is_sub) continue;
+        char full[8192];
+        if (cx_fmt(full, sizeof full, "%s/%s", abs, path)) {
+            rc = ntc_refuse("tracked-path-too-long");
+            break;
+        }
+        sy_stat_t st;
+        if (sy_lstat(full, &st)) {
+            rc = ntc_refuse(is_link ? "tracked-symlink-unreadable" : "tracked-file-stat");
+            break;
+        }
+        if (is_link) {
+            if (st.kind != 'l') { rc = ntc_refuse("tracked-symlink-unreadable"); break; }
+            char target[4096];
+            long tn = sy_readlink(full, target, (long)(sizeof target - 1));
+            if (tn < 0 || tn >= (long)(sizeof target - 1)) {
+                rc = ntc_refuse("tracked-symlink-unreadable");
+                break;
+            }
+            target[tn] = 0;
+            const char *tk = ntc_match(target, 0, 0);
+            if (tk) {
+                printf("NO_TCC_COSMO_FINDING\t%s\t1\t%s\n", path, tk);
+                (*hits)++;
+            }
+            continue;
+        }
+        if (st.kind != 'f') { rc = ntc_refuse("tracked-file-kind"); break; }
+        size_t flen = 0;
+        int rr = ntc_read_text_file(full, &buf, &cap, &flen);
+        if (rr < 0) { rc = ntc_refuse("tracked-text-unreadable"); break; }
+        if (rr == 0) ntc_scan_text_buffer(path, buf, flen, hits);
+    }
+    free(buf);
+    return rc;
+}
+
+static int ntc_git_result(char **args, const char *root, np_result *r) {
+    char *argv[28] = {"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+                      "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+                      "GIT_ATTR_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0", "/usr/bin/git"};
+    int n = 9;
+    while (*args) {
+        if (n >= (int)(sizeof argv / sizeof argv[0]) - 1) return 1;
+        argv[n++] = *args++;
+    }
+    argv[n] = 0;
+    char why[512];
+    int rc = np_run(argv, root, 0, 15, r, why, sizeof why);
+    return rc || r->residue || r->rc;
+}
+
+int main(int argc, char **argv) {
+    int fixtures = argc == 4 && !strcmp(argv[1], "--records");
+    int history_write = argc >= 2 && !strcmp(argv[1], "--history-write");
+    int history_check = argc >= 2 && !strcmp(argv[1], "--history-check");
+    const char *root = ".";
+    if (fixtures) root = argv[2];
+    else if (argc == 4 && (history_write || history_check || !strcmp(argv[1], "--check")) &&
+             !strcmp(argv[2], "--root")) root = argv[3];
+    else if (argc != 2 || (!history_write && !history_check && strcmp(argv[1], "--check")))
+        return ntc_refuse("usage: --check|--history-write|--history-check [--root ROOT]");
+    char abs[4096];
+    if (sy_realpath(root, abs, sizeof abs) < 0) return ntc_refuse("root");
+    if (history_write) return ntc_history_load(abs, 1);
+    if (history_check) {
+        int rc = ntc_history_load(abs, 0);
+        if (rc) return rc;
+        if (!history_bytes) return ntc_refuse("history-policy-missing");
+        printf("COMPILER_HISTORY_GEN\tCHECK\trows=%d\n", history_count);
+        free(history_bytes);
+        return 0;
+    }
+    long hits = 0;
+    int rc = ntc_check_pinned(abs, &hits);
+    if (rc) return rc;
+    if (fixtures) {
+        unsigned char *b = 0;
+        int64_t n = 0;
+        if (sy_read_file(argv[3], &b, &n, 4L << 20)) return ntc_refuse("records-file");
+        rc = ntc_scan_records((char *)b, (size_t)n, &hits);
+        free(b);
+        if (rc) return rc;
+    } else {
+        rc = ntc_history_load(abs, 0);
+        if (rc) return rc;
+        np_result r = {0};
+        char *top[] = {"rev-parse", "--path-format=absolute", "--show-toplevel", 0};
+        const size_t abs_len = strlen(abs);
+        if (ntc_git_result(top, abs, &r) || r.outn != abs_len + 1 ||
+            memcmp(r.out, abs, abs_len) || r.out[abs_len] != '\n') {
+            np_free(&r);
+            return ntc_refuse("git-root-mismatch");
+        }
+        np_free(&r);
+        char *tracked[] = {"ls-files", "-s", "-z", "--", ".", ":(exclude)archive/**", 0};
+        if (ntc_git_result(tracked, abs, &r)) { np_free(&r); return ntc_refuse("git-tracked-inventory"); }
+        unsigned pinned_mask = 0;
+        rc = ntc_scan_tracked(abs, r.out ? r.out : "", r.outn, &hits, &pinned_mask);
+        np_free(&r);
+        if (rc) return rc;
+        if (pinned_mask != ((1u << NTC_PINNED_COUNT) - 1u))
+            return ntc_refuse("pinned-evidence-untracked");
+        if (history_bytes && history_index_mask != 3) return ntc_refuse("history-policy-untracked");
+        for (int i = 0; i < history_count; i++) if (!history[i].seen)
+            ntc_history_fail(&history[i], "history-anchor-missing", &hits);
+        if (history_bytes) printf("COMPILER_HISTORY_SUMMARY\texempt=%ld\n", history_exempt);
+    }
+    free(history_bytes);
+    printf("%s\t%s\tfindings=%ld\n", fixtures ? "NO_TCC_COSMO_FIXTURE" : "NO_TCC_COSMO",
+           hits ? "FAIL" : "PASS", hits);
+    return hits ? 1 : 0;
+}
