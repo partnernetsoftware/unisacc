@@ -13,19 +13,19 @@
 | I7 | - | exit gate criteria, gate naming | ccogweco | w/ccogweco-i7-exit-gates | FROZEN | - | - |
 | I8 | - | executor-selection vocab + receipts | agyneon3 | w/agyneon3-iface-i1-i8 | FROZEN | - | 731dcb41e |
 | U9 | 9 | v0.1.9 chain, prerun, G1, publish | agy-flow | v0.1.9 | RUNNING | - | 7645c4c78 |
-| U10-1 | 10 | win stack probes | agyneon2 | w/agyneon2-v0110-win-probe | REVIEW | cdx nop mutations | b2b456c00 |
-| U10-2 | 10 | win runtime gate | agy-h | w/agy-h-win-runtime | REVIEW | gatekeeper | 33a14a107 |
-| U10-3 | 10 | seq_next_version + guard w/ | agyneon | w/agyneon-seq-next-version,w/agyneon-guard-w | DOING | canonical-path negative | 8a3b9a603 |
+| U10-1 | 10 | win stack probes | agyneon2 | w/agyneon2-v0110-win-probe | REVIEW | - | b2b456c00 |
+| U10-2 | 10 | win runtime gate | agy-h | w/agy-h-win-runtime | REVIEW | - | 33a14a107 |
+| U10-3 | 10 | seq_next_version + guard w/ | agyneon | w/agyneon-seq-next-version,w/agyneon-guard-w | DOING | - | 8a3b9a603 |
 | U10-5 | 10 | v0.1.10 exit gate red-first | agyneon | - | QUEUED | - | - |
-| U10-4 | 10 | stack, freeze, chain | agy-flow | v0.1.10 | WAIT | U9 publish | - |
+| U10-4 | 10 | stack, freeze, chain | agy-flow | v0.1.10 | WAIT | - | - |
 | U11-1 | 11 | unit-table pipeline + cdx2 final | agyneon3 | v0.1.11 | DONE | - | 4bd5d2ccc |
 | U11-2 | 11 | lnx/arm64 S3 wiring | agyneon3 | v0.1.11 | DONE | - | b0dcda7ea |
 | K2 | 11 | chain-facts definition order and iface table sync | cc | v0.1.11 | DONE | - | 0f889708d |
 | K4 | 11 | U14-2/U15-1 stack removed from v0.1.11 | cc | v0.1.11 | DONE | - | 19f6d04e5 |
 | A2 | 11 | executor status out of product bytes | cc | v0.1.11 | DONE | - | 16bf4b561 |
-| U11-8 | 11 | six-target executor measurement | cdx | - | WAIT | chain APE sha | - |
+| U11-8 | 11 | six-target executor measurement | cdx | - | QUEUED | - | - |
 | U11-3 | 11 | path S2 | ccogweco | w/ccogweco-v0111-path-land | DONE | - | bf2e6ae1e |
-| U11-4 | 11 | driveutil S2 | ccogweco | w/ccogweco-v0111-driveutil | DONE | gatekeeper recheck | 0eccafe14 |
+| U11-4 | 11 | driveutil S2 | ccogweco | w/ccogweco-v0111-driveutil | DONE | - | 0eccafe14 |
 | U12-1 | 12 | de-libc rebase + replay script | agyneon2 | w/agyneon2-u12-delibc | DOING | - | - |
 | U12-2 | 12 | tx_casecmp/ncasecmp | agyneon | - | READY | - | - |
 | U13-1 | 13 | sy_sha256_bytes + check-exit-dedup red | agyneon | - | READY | - | - |
@@ -35,24 +35,24 @@
 | U14-3 | 14 | calls_per_run, marginal host cost | agyneon3 | - | QUEUED | - | - |
 | U15-1 | 15 | m20, m54 guests | ccogweco | - | QUEUED | - | - |
 | U15-2 | 15 | split plan table | agy-h | - | QUEUED | - | - |
-| U15-3 | 15 | split by plan + replay | agy-h | - | QUEUED | U15-2 | - |
-| U16-1 | v0.1.17 | per-function profile | agyneon | - | QUEUED | machine free | - |
+| U15-3 | 15 | split by plan + replay | agy-h | - | QUEUED | U15-2 的最终拆分单元清单、旧新路径映射及入口签名 | - |
+| U16-1 | v0.1.17 | per-function profile | agyneon | - | QUEUED | - | - |
 | U16-2 | v0.1.17 | sha guest + diff oracle | agyneon3 | - | QUEUED | - | - |
-| U16-3 | v0.1.17 | other cold guests | - | - | WAIT | U16-1 data | - |
-| U17-1 | 17 | stateful guest ABI probe | agyneon2 | - | WAIT | I3 TODO-U17 clauses | - |
+| U16-3 | v0.1.17 | other cold guests | - | - | WAIT | U16-1 同候选逐函数画像，含单元归属、原生与 VM 计时和墙钟分母 | - |
+| U17-1 | 17 | stateful guest ABI probe | agyneon2 | - | WAIT | I3 按 plans/v0.1.17-stateful-guest-plan.md 的 TODO-U17 两回调交付槽 ID、形状、生命周期和可见写入合同 | - |
 | U18-1 | 18 | check-v01x-exit + stay-native gen | ccogweco | w/ccogweco-u18-1-exit | DOING | - | - |
-| U18-2 | 18 | six-target executor measurement | agy-h | - | WAIT | U11-1 landed | - |
-| T1 | tool | prerun ids derived, counts derived | agy-flow | - | WAIT | U9 publish | - |
-| T2 | tool | continuous qualifier | agyneon2 | - | QUEUED | U12-1 | - |
+| U18-2 | 18 | six-target executor measurement | agy-h | - | QUEUED | - | - |
+| T1 | tool | prerun ids derived, counts derived | agy-flow | - | QUEUED | - | - |
+| T2 | tool | continuous qualifier | agyneon2 | - | QUEUED | U12-1 的去 libc 重基结果与 replay 脚本，包含可复跑基线 OID | - |
 | T3 | tool | commit gate cost | ccogweco | w/ccogweco-precommit-rk-once | DOING | - | 7e94dc7df |
 | T5 | tool | P-384, SHA-384/512 | agy-h | - | QUEUED | - | - |
 | T4 | tool | cx doc | agyneon | - | QUEUED | - | - |
 | T6 | tool | glue packages | ccogweco | - | READY | - | - |
 | T7 | tool | core lease + affinity (dev never pauses) | ccogweco | w/ccogweco-t7-core-lease | DOING | - | - |
-| T8 | tool | devsvc remote-check on GitHub | agy-h | w/agy-h-t8-remote-check | QUEUED | T5 | - |
+| T8 | tool | devsvc remote-check on GitHub | agy-h | w/agy-h-t8-remote-check | QUEUED | - | - |
 | T9 | tool | product-input-id + cross-chain artifact identity | agyneon3 | w/agyneon3-t9-input-id | QUEUED | - | - |
-| T10 | tool | cross-chain reuse of jobs/build artifacts (identity-verified) | agyneon3 | w/agyneon3-t10-chain-reuse | QUEUED | T9 | - |
-| T11 | tool | chain phase CPU/width sampling | agy-flow | - | WAIT | next formal chain | - |
+| T10 | tool | cross-chain reuse of jobs/build artifacts (identity-verified) | agyneon3 | w/agyneon3-t10-chain-reuse | QUEUED | T9 的产品输入身份、跨链材料身份和摘要校验接口 | - |
+| T11 | tool | chain phase CPU/width sampling | agy-flow | - | WAIT | plans/v016-freeze-train-plan.md S2 的正式链 F、OWNER/EXIT 及逐相位原始采样 | - |
 | T12 | tool | release from version-branch ref (main never frozen) | agy-flow | w/agy-flow-relref | DOING | - | - |
 | V12-A1 | 12 | 预跑 prepare 从冻结表补齐适用 split 组的子批和 witness，并用私有夹具验证与 G1 一致 | cdx | v/cdx | READY | - | - |
 | V12-A3 | 12 | 起草 clock-targets 的 tools 分片并保留原 8 项断言，登记留待解冻 | cdx | v/cdx | READY | - | - |
@@ -61,19 +61,19 @@
 | V11-PACK | 11 | release pack root: writable work tree at the release REV for release-run --pack | cc | w/cc-v11-pack | READY | - | - |
 | V12-B | 12 | cdx-b lane: v0.1.12 first-wave units A2 A7 A8 C12 C13 (one lane branch per window) | cdx-b | v/cdx-b | READY | - | - |
 | U12-P1 | 12 | pragma spelling: tools accept both #pragma unisa and #pragma cx through one helper tools/cxlib/pragmaword.cx (about 25 parsers), check-pragma-spelling batch | cdx-b | v/cdx-b | READY | - | - |
-| U12-P2 | 12 | pragma spelling: compiler frontend accepts both spellings (cxmod.cx, cx0/plan.cx, src/cxmod.c), four new cases, check-cxmod-tri exact | cdx | v/cdx | READY | U12-P1 helper (names only) | - |
-| U12-P3 | 12 | pragma spelling: tools/pragma-respell.cx plus check and batch; full dry-run of the rewrite on private archives of unisacc, moltbaby, cx-pkgs with a private root built from the v0.1.12 branch | cdx-b | v/cdx-b | READY | U12-P1,U12-P2 (private root) | - |
+| U12-P2 | 12 | pragma spelling: compiler frontend accepts both spellings (cxmod.cx, cx0/plan.cx, src/cxmod.c), four new cases, check-cxmod-tri exact | cdx | v/cdx | READY | - | - |
+| U12-P3 | 12 | pragma spelling: tools/pragma-respell.cx plus check and batch; full dry-run of the rewrite on private archives of unisacc, moltbaby, cx-pkgs with a private root built from the v0.1.12 branch | cdx-b | v/cdx-b | READY | - | - |
 | U12-H1 | 12 | cxcc host compat tools part: sanitizer and coverage flag forwarding, PCH skip under sanitizers, --cx-safe preset (from the cx-pkgs window patch cxcc-host-compat.patch); tools only | agy-cage | - | READY | - | - |
-| U12-H2 | 12 | investigate ext/crypto/bn.cx:199 borrow << 32 shift-count-overflow: undefined behaviour or benign; crypto correctness | cc | - | READY | agy-cage types and runtime sanitizer result | - |
-| U12-H2b | 12 | ext/crypto/x25519.cx:33 cs_gf_carry o[i] -= c << 16 with negative long long c: undefined left shift (C99 6.5.7p4), found by the UBSan scan of the cx-pkgs window; fix c * 65536 or an unsigned conversion; same class as U12-H2 | agy-cage | - | READY | U12-H2 gatekeeper verdict | - |
+| U12-H2 | 12 | investigate ext/crypto/bn.cx:199 borrow << 32 shift-count-overflow: undefined behaviour or benign; crypto correctness | cc | - | READY | - | - |
+| U12-H2b | 12 | ext/crypto/x25519.cx:33 cs_gf_carry o[i] -= c << 16 with negative long long c: undefined left shift (C99 6.5.7p4), found by the UBSan scan of the cx-pkgs window; fix c * 65536 or an unsigned conversion; same class as U12-H2 | agy-cage | - | READY | - | - |
 | U12-H3 | 12 | host compile gaps of three checks (cx/driver/sys/mem.cx __mmap undeclared, cx/sys/ffi.cx needs unisacc_ffi.h, check-source-frame int-to-pointer under clang): tooling compatibility only, low priority | agy-cage | - | QUEUED | - | - |
-| U12-H4 | 12 | latent shift hazards from the static review: cs_ror (ext/crypto/sha256.cx:42), cs_rotl32 (chacha20poly1305.cx:30), xs_rot (cx/stream/pipe.cx:68) are undefined for n == 0 (x << 32): guard or mask the count; cx/runtime/codec.cx:201 fastdecode is safe only while bitcnt < 8 on entry: assertion of the invariant; product inputs: lands on a version branch after review; low priority | agy-cage | - | QUEUED | H2 and H2b landed | - |
+| U12-H4 | 12 | latent shift hazards from the static review: cs_ror (ext/crypto/sha256.cx:42), cs_rotl32 (chacha20poly1305.cx:30), xs_rot (cx/stream/pipe.cx:68) are undefined for n == 0 (x << 32): guard or mask the count; cx/runtime/codec.cx:201 fastdecode is safe only while bitcnt < 8 on entry: assertion of the invariant; product inputs: lands on a version branch after review; low priority | agy-cage | - | QUEUED | - | - |
 | U12-D2 | 12 | tools/deliver-check.cx: private main copy with the window patch set applied, stage 1 apply, stage 2 window-fixable gates via precommit-preview, stage 3 integrator obligations as an APPLY list, ends DELIVER_OK or DELIVER_BLOCKED; check-deliver-check six fixtures (P1 replay, C19 replay, docs only, conflict, blocked-count mutant, shared checkout unchanged); devsvc forwarding subcommand; dispatch skill rule (5f) | cdx-devsvc | - | QUEUED | - | - |
-| U12-H5 | 12 | six (long)byte << 24 sites undefined on LLP64 (win) when the byte is >= 0x80: cx/compiler/winprocess.cx:11, cx/runtime/frameparts.cx:103, frames.cx:86-87, holdframe.cx:21,221,222, cx/driver/drivestream_m1_impl.cx:199; same form of fix as der.cx; windows bytes change by design; product core: evaluate before v0.1.12 | agy-cage | - | QUEUED | U12-H2 and der verdict | - |
-| V12 | 12 | version branch v0.1.12: product-input changes only (P2 frontend dual-accept, H2 bn.cx shift, H2b x25519 shift, der.cx length shift, rotate and fastdecode contract comments); everything else lands on main | cc | v0.1.12 | READY | P1 P3 on main, C02 C08 | - |
+| U12-H5 | 12 | six (long)byte << 24 sites undefined on LLP64 (win) when the byte is >= 0x80: cx/compiler/winprocess.cx:11, cx/runtime/frameparts.cx:103, frames.cx:86-87, holdframe.cx:21,221,222, cx/driver/drivestream_m1_impl.cx:199; same form of fix as der.cx; windows bytes change by design; product core: evaluate before v0.1.12 | agy-cage | - | QUEUED | - | - |
+| V12 | 12 | version branch v0.1.12: product-input changes only (P2 frontend dual-accept, H2 bn.cx shift, H2b x25519 shift, der.cx length shift, rotate and fastdecode contract comments); everything else lands on main | cc | v0.1.12 | READY | - | - |
 | V16-b12 | v0.1.16 | chain-ready enum strict b12 landing with regenerated tables | omp-ggl-api | w/omp-ggl-api-b12 | DONE | - | fc9a55af6 |
 | V16-archive-refs | v0.1.16 | archive-refs history exemption fact table and generator | cdx | w/cdx-archive-refs | DONE | - | 30d271ef5 |
-| V16-landlock | v0.1.16 | Landlock L0 v2 reconstruction (source patch 9e9aa7a4) after the toolsreg lane deferral | cdx | w/cdx-archive-refs | DONE | toolsreg lane deferral merged into v0.1.16 | ae2b1eff6 |
+| V16-landlock | v0.1.16 | Landlock L0 v2 reconstruction (source patch 9e9aa7a4) after the toolsreg lane deferral | cdx | w/cdx-archive-refs | DONE | - | ae2b1eff6 |
 | V16-release-post-backup | v0.1.16 | release-post step 3 backup-evidence precondition | cdx | w/cdx-release-post-backup | DONE | - | 46d33ee32 |
 | V16-prerun-policy | v0.1.16 | prerun allowlist expiry rule and previous-public registration check | cdx | w/cdx-prerun-policy | DONE | - | 285903cd9 |
 | V16-devsvc-branches | v0.1.16 | devsvc per-window branch default base and integrator-only version worktree | cdx-devsvc | v/cdx-devsvc | DONE | - | de1cb91b7 |
@@ -93,18 +93,18 @@
 | V16-sy-rename-errno | v0.1.16 | L0 sy_rename keeps errno (prelude wrapper discards it: strace shows EISDIR, sy_rename returns -1) | cdx | w/cdx-sy-rename-errno | DONE | - | 53516d138 |
 | V16-prerun-prewarm | v0.1.16 | prerun-run prewarm phase: warm the tools/run-cache of the product tools before the first window so the first window does not time out cold (0.1.15 W0160 class) | cc3 | w/cc3-prerun-prewarm | DONE | - | 0e67591cf |
 | V16-prerun-evidence-load | v0.1.16 | record load average, running tasks and concurrent batch count per window in strict evidence so the UNPROVEN contention cause in 0.1.15 windows can be answered next time | cc3 | w/cc3-prerun-evidence-load | DONE | - | 7591ed564 |
-| V16-product-map-install-wiring | v0.1.16 | call the product-map-query --refresh verb after the root swap in release-post step 5 and the root install flow, with fixture | cdx | w/cdx-product-map-install-wiring | DONE | V16-product-map-root-refresh merged | 1e6acae3a |
+| V16-product-map-install-wiring | v0.1.16 | call the product-map-query --refresh verb after the root swap in release-post step 5 and the root install flow, with fixture | cdx | w/cdx-product-map-install-wiring | DONE | - | 1e6acae3a |
 | V16-chain-ready-mixed-lane-fixture | v0.1.16 | deterministic preparation failure before real child rc and stderr capture within 55 s (p1-mixed-lane assertion is a judge control today) | cdx | w/cdx-chain-ready-mixed-lane-fixture | DONE | - | 60bc8da79 |
 | V16-install-order-audit | v0.1.16 | read-only audit: list every release-post and root-install step that changes shared root bytes and which derived or local exports depend on root identity | cdx | v/cdx | DONE | - | /tmp/cdx-work/V16-install-order-audit.md |
-| V16-check-prerun-run-split | v0.1.16 | split prerun-drive-dependent self-test fixtures of check-prerun-run into their own batch so each cold batch is under 40 s | cc3 | w/cc3-check-prerun-run-split | DONE | V16-prerun-evidence-load | c0773e0b6 |
+| V16-check-prerun-run-split | v0.1.16 | split prerun-drive-dependent self-test fixtures of check-prerun-run into their own batch so each cold batch is under 40 s | cc3 | w/cc3-check-prerun-run-split | DONE | - | c0773e0b6 |
 | V16-root-snapshot-reconcile | v0.1.16 | reproduce changed-root snap-cache-stale on the pinned release route and fix or prove | cdx | w/cdx-root-snapshot-reconcile | DONE | - | 03e4214b7 |
 | V16-derived-query-root-key | v0.1.16 | measure whether a root change can alter generator bytes without changing the generic content-query cache key | cdx | w/cdx-derived-query-root-key | DONE | - | 2994a735d |
-| V17-snapshot-reader-lock | v0.1.17 | reader-side shared lock in chain-run ensure_rev_snapshot (design in cdx-b proposal); release-train core change so after v0.1.16 freeze | cdx-b | v/cdx-b | QUEUED | v0.1.16 published | - |
+| V17-snapshot-reader-lock | v0.1.17 | reader-side shared lock in chain-run ensure_rev_snapshot (design in cdx-b proposal); release-train core change so after v0.1.16 freeze | cdx-b | v/cdx-b | QUEUED | v0.1.16 已公开，见 build/version-seq.tsv 及公开读回 | - |
 | V16-freeze-disk-column | v0.1.16 | freeze-readiness board disk line: free GiB, planned reclaim bytes per retention class (read-only), READY gate on DISK_LOW constant; new helper tool plus check, interface agreed with cdx-c | cdx-b | w/cdx-b-freeze-disk-column | DONE | - | c21a3493c |
 | V16-train-disk-estimate | v0.1.16 | from 0.1.15 train evidence compute bytes one full train needs and print next to free space; read-only tool plus check | cdx-b | w/cdx-b-train-disk-estimate | DONE | - | 2bbbb6d48 |
-| V16-prerun-window-peak-load | v0.1.16 | peak load sampling during the prerun window child (bounded periodic /proc/loadavg read), fixture and mutant | cc3 | w/cc3-prerun-window-peak-load | DONE | V16-check-prerun-run-split | b4271e95e |
-| V16-unit-roster-gate | v0.1.16 | freeze-readiness checks every roster row of the version is DONE or waived with a reason (no silent QUEUED at freeze) | cdx-c | w/cdx-c-unit-roster-gate | DONE | V16-freeze-readiness deferral durable source | 79f63fc9c |
-| V16-merge-kit-prepare-residue | v0.1.17 | find the descendant left behind (rc 125) or cold bound (rc 142) in merge kit-prepare; reproduce with cold HOME; retry rule only if residue proven benign | cdx-devsvc | v/cdx-devsvc | QUEUED | U2 v5 | - |
+| V16-prerun-window-peak-load | v0.1.16 | peak load sampling during the prerun window child (bounded periodic /proc/loadavg read), fixture and mutant | cc3 | w/cc3-prerun-window-peak-load | DONE | - | b4271e95e |
+| V16-unit-roster-gate | v0.1.16 | freeze-readiness checks every roster row of the version is DONE or waived with a reason (no silent QUEUED at freeze) | cdx-c | w/cdx-c-unit-roster-gate | DONE | - | 79f63fc9c |
+| V16-merge-kit-prepare-residue | v0.1.17 | find the descendant left behind (rc 125) or cold bound (rc 142) in merge kit-prepare; reproduce with cold HOME; retry rule only if residue proven benign | cdx-devsvc | v/cdx-devsvc | QUEUED | plans/v016-gatekeeper-waves.md W1 的 U2 v5 绑定树及 register --qualify-tree --prepare-kit 原始 rc=125 或 142 回执 | - |
 | V16-split-rollback-product-map | v0.1.16 | audit legacy --rollback-split against local product-map export refresh; fix only if stale | cdx | w/cdx-split-rollback-product-map | DONE | - | 317b7ea4b |
 | V16-merge-tools-compile-shard-register | v0.1.16 | merge-time tools-compile cold shard witness with named hint | cdx-devsvc | w/cdx-devsvc-branches | DONE | - | 64a07fc72 |
 | V16-layout-selftest-hint | v0.1.16 | layout self-test refusal prints child tail, expected marker, first lines and replay command | cdx-devsvc | v/cdx-devsvc | DONE | - | a3aa35928 |
@@ -118,12 +118,12 @@
 | V16-A3-1-purge-landing | v0.1.16 | land A3-1 from red/green evidence /tmp/cdx-work/v016-purge-landing.YLQtgy/a3-1-*.out (A3-2 and A3-3 already landed: 52a7df1e5, 009e49ba2) | cdx | v/cdx | DONE | - | 50b851be7 |
 | V17-U5b-redo | v0.1.17 | U5b v3 redone from scratch (plan /tmp/cdx-work/V16-queue-index.md:25; patch lost); W5 prerequisite | cdx-b | v/cdx-b | QUEUED | - | - |
 | V17-P2b-a2 | v0.1.17 | P2b-a2 (plan V16-gatekeeper-waves-runbook.md:97; patch lost); needs layer-api regeneration, too risky at freeze | cdx | v/cdx | QUEUED | - | - |
-| V17-U6-httpd | v0.1.17 | net.httpd migration (queue-index:26); external repo release, base SID recompute | cdx-c | v/cdx-c | QUEUED | published U6 OID | - |
-| V17-U8-textx | v0.1.17 | textx mapping switch; textx not in cx-pkgs yet | cdx-c | v/cdx-c | QUEUED | textx input in cx-pkgs | - |
-| V17-W5 | v0.1.17 | gatekeeper wave W5 | cdx-c | v/cdx-c | QUEUED | U6 OID, U8 textx input, U5b | - |
-| V17-A-include | v0.1.17 | A-include (dependency graph W4 row) | cdx | v/cdx | QUEUED | W5 | - |
+| V17-U6-httpd | v0.1.17 | net.httpd migration (queue-index:26); external repo release, base SID recompute | cdx-c | v/cdx-c | QUEUED | plans/v016-gatekeeper-waves.md W2b 的 cx-pkgs net.httpd 已发布完整 OID、包索引与摘要 | - |
+| V17-U8-textx | v0.1.17 | textx mapping switch; textx not in cx-pkgs yet | cdx-c | v/cdx-c | QUEUED | plans/v016-gatekeeper-waves.md W5 的独立 cx-pkgs textx 包入口、可达 OID 和包摘要 | - |
+| V17-W5 | v0.1.17 | gatekeeper wave W5 | cdx-c | v/cdx-c | QUEUED | V17-U6-httpd、V17-U8-textx、V17-U5b-redo 已交付，含各自登记的源 OID 和摘要 | - |
+| V17-A-include | v0.1.17 | A-include (dependency graph W4 row) | cdx | v/cdx | QUEUED | V17-W5 完成并交付同树 G1 验证输入和回执 | - |
 | V17-B1B2-locate | v0.1.17 | locate the B1/B2 merge stack (UNLOCATED: only the batch name appears in V16-stage-devsvc-fixture-arms.md:3) | cdx-devsvc | v/cdx-devsvc | QUEUED | - | - |
-| V17-lane-shared-tool-facts | v0.1.17 | 两个批次共用一个工具时保留 tools-compile-inventory 的延期验证，覆盖 --part a/b | cdx-devsvc | v/cdx-devsvc | QUEUED | v0.1.16 发布后 | - |
+| V17-lane-shared-tool-facts | v0.1.17 | 两个批次共用一个工具时保留 tools-compile-inventory 的延期验证，覆盖 --part a/b | cdx-devsvc | v/cdx-devsvc | QUEUED | v0.1.16 已公开，见 build/version-seq.tsv 及公开读回 | - |
 | V17-STD-1 | v0.1.17 | cx-pkgs std/sys: copy cx/sys (34 files) with checks, byte-identical (STD-1) | cc | v/cc | QUEUED | - | - |
 | V17-STD-2 | v0.1.17 | cx-pkgs std/mem and std/stream: copy cx/mem, cx/stream with README and tsv, byte-identical (STD-2) | cc | v/cc | QUEUED | - | - |
 | V17-STD-3 | v0.1.17 | cx-pkgs std/text: copy cx/text incl. subdirectory mem (STD-3) | cc | v/cc | QUEUED | - | - |
@@ -131,6 +131,6 @@
 | V17-STD-5 | v0.1.17 | cx-pkgs std/ in-closure ext packages: verify closure evidence first then copy confirmed ones (STD-5) | cc | v/cc | QUEUED | - | - |
 | V17-STD-6 | v0.1.17 | ext-package-pin verifier supports product and kernel scopes, manifest generation as a tool (STD-6) | cc | v/cc | QUEUED | - | - |
 | V17-STD-7 | v0.1.17 | seed/ident.c support list and cxroot/core-closure mirror-path check, define std/ cxroot rule (STD-7, read-only report) | cc | v/cc | QUEUED | - | - |
-| V17-STD-8 | v0.1.17 | pin rows, manifests, mirror backflow, ext-package-tiers doc, guard hook rule (STD-8) | cc | v/cc | QUEUED | STD-1 to STD-7 delivered | - |
+| V17-STD-8 | v0.1.17 | pin rows, manifests, mirror backflow, ext-package-tiers doc, guard hook rule (STD-8) | cc | v/cc | QUEUED | V17-STD-1 至 V17-STD-7 已交付，含镜像 OID、包清单和闭包核对结果 | - |
 | V17-cc-integrator | v0.1.17 | cc takes over integration and the 0.1.17 plan dispatch (plan plans/v0.1.17.md) | cc | v/cc | QUEUED | - | - |
-| V17-lane-manifest-shape-gate | v0.1.17 | lane staged-manifest shape gate shares field validation with the official registration (a bad row such as budget 0 slips through today); found by cdx-c work-not-shipped review | cdx-devsvc | w/cdx-devsvc | QUEUED | v0.1.16 published | - |
+| V17-lane-manifest-shape-gate | v0.1.17 | lane staged-manifest shape gate shares field validation with the official registration (a bad row such as budget 0 slips through today); found by cdx-c work-not-shipped review | cdx-devsvc | w/cdx-devsvc | QUEUED | v0.1.16 已公开，见 build/version-seq.tsv 及公开读回 | - |
