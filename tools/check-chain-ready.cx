@@ -250,6 +250,10 @@ static void check_p1_live(void) {
         "#!/bin/sh\n"
         "if [ \"$1\" = child ]; then\n"
         "  shift\n"
+        "  if [ \"$P1_CASE\" = mixed ]; then\n"
+        "    [ \"$#\" -eq 2 ] && [ \"$1\" = p1-b.cx ] && [ \"$2\" = tests/cxclash/main.cx ] || exit 97\n"
+        "    printf '%s\\n' \"$1\" > mixed-child && printf 'mixed child\\n' >&2; exit 23\n"
+        "  fi\n"
         "  [ \"$#\" -eq 2 ] && [ \"$1\" = p1-a.cx ] && [ \"$2\" = tests/cxclash/main.cx ] || exit 97\n"
         "  printf '@@FILE\\t%s\\nRC=0\\n' \"$1\"\n"
         "  printf '@@FILE\\t%s\\nRC=1\\ncx: %s:1: m does not export f\\n@@END\\t2\\n' \"$2\" \"$2\"\n"
@@ -283,6 +287,7 @@ static void check_p1_live(void) {
         "P1_BOUND=$2/tools/bound; P1_CASE=$3; "
         "export BOUND_CACHE=\"${BOUND_CACHE:-${TMPDIR:-/tmp}/unisacc-bound-$(id -u)}\"; "
         "cd \"$1\"; TMPDIR=$PWD/scratch; export P1_BOUND P1_CASE TMPDIR; "
+        "if [ \"$P1_CASE\" = mixed ]; then export UNISACC_P1_TEST_CAPTURE_SETUP_BATCH=1; fi; "
         "if [ -n \"$4\" ]; then exec \"$4\" --only 4-p1; fi; "
         "exec sh \"$2/unisacc.com\" \"$2/tools/chain-ready.cx\" -- --only 4-p1";
     char cwd[1400], dir[400], tools[420], path[440], out[8192];
@@ -325,6 +330,35 @@ static void check_p1_live(void) {
     ck(rc == 1 && has(out, "4-p1\tFAIL\t2 files planned by cx0_plan, rejected(any text)=0, new-text rejections=0, negative fixtures still refused=0, child failures=2 capture_setup_batch=p1-a.cx capture_setup=mkstemp\t") &&
        !has(out, "batch_rc=") &&
        has(out, "READY\tno\tfailed=4-p1\t"), "p1-live-scratch-names-operation-and-batch");
+    /* Restore the fixture TMPDIR before the mixed run. Its first batch now has 16 inputs. */
+    char scratch[440], saved[460];
+    int mixed_ok = !cx_fmt(scratch, sizeof scratch, "%s/scratch", dir) &&
+                   !cx_fmt(saved, sizeof saved, "%s/scratch.saved", dir) &&
+                   !sy_unlink(scratch) && !sy_rename(saved, scratch);
+    for (int i = 0; mixed_ok && i < 15; i++) {
+        mixed_ok = !cx_fmt(path, sizeof path, "%s/p1-a%02d.cx", dir, i) &&
+                   !cx_write(path, "#pragma cx use m\n", 17);
+    }
+    if (mixed_ok)
+        mixed_ok = !cx_fmt(path, sizeof path, "%s/p1-b.cx", dir) &&
+                   !cx_write(path, "#pragma cx use m\n", 17);
+    if (mixed_ok) {
+        char *add[] = {"./tools/bound", "10", "git", "-C", dir, "add", "--all", 0};
+        mixed_ok = run(add, out, sizeof out) == 0;
+    }
+    if (mixed_ok) {
+        v[8] = "mixed";
+        rc = run(v, out, sizeof out);
+        size_t seen_n = 0;
+        char *seen = !cx_fmt(path, sizeof path, "%s/mixed-child", dir) ? cx_read(path, &seen_n) : 0;
+        mixed_ok = rc == 1 && seen && seen_n == 8 && !memcmp(seen, "p1-b.cx\n", 8) &&
+                   has(out, "18 files planned by cx0_plan") &&
+                   has(out, "first_failed_batch=p1-b.cx batch_rc=23 stderr=mixed child  capture_setup_batch=p1-a.cx capture_setup=mkstemp") &&
+                   has(out, "READY\tno\tfailed=4-p1\t") && !has(out, "@@FILE");
+        if (seen) mm_free(seen);
+        if (!mixed_ok) printf("NOTE\tp1-live-mixed\trc=%d\t%s\n", rc, out);
+    }
+    ck(mixed_ok, "p1-live-mixed-prep-before-real-child");
     cx_rmtree(dir);
 }
 
@@ -682,6 +716,7 @@ int main(int argc, char **argv) {
             if (tx_eqz(part_name, "core")) { run_core = 1; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
             else if (tx_eqz(part_name, "core-preflight")) { run_core = 0; run_core_preflight = 1; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
             else if (tx_eqz(part_name, "core-tail")) { run_core = 0; run_core_tail = 1; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "p1-live")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
             else if (tx_eqz(part_name, "p1-enum")) { run_core = 0; run_p1_enum = 1; run_launch = 0; run_ident = 0; run_stage = 0; }
             else if (tx_eqz(part_name, "negfix")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
             else if (tx_eqz(part_name, "launch")) { run_core = 0; run_p1_enum = 0; run_launch = 1; run_ident = 0; run_stage = 0; }
@@ -711,6 +746,12 @@ int main(int argc, char **argv) {
     }
     char repo[400], out[8192]; int rc;
     if (sy_mkdtemp(sy_tmpdir(), "chain-ready-check-", tmpd, sizeof tmpd) != 0) { puts("FAIL\ttmpdir"); return 1; }
+    if (tx_eqz(part_name, "p1-live")) {
+        check_p1_live();
+        (void)cx_rmtree(tmpd);
+        printf("CHAIN_READY_CHECK\tpassed=%d\tfailed=%d\n", passed, failed);
+        return failed ? 1 : 0;
+    }
     if (run_core) check_previous_public_registration();
     if (run_p1_enum) check_p1_enum_strict();
     if (tx_eqz(part_name, "p1-enum")) {
