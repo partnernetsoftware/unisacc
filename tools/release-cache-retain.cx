@@ -272,22 +272,43 @@ static int prerun_complete(const char *path, const char *name, const char *versi
     return ok;
 }
 
-static int no_freeze(void) {
+/* Row text is emitted from the same probe that refused the deletion. */
+static void recheck_row(const char *key, const char *check, const char *path,
+                        const char *row, long n) {
+    if (!key) return;
+    if (n > 440) n = 440;
+    printf("SNAP_RECHECK\tkey=%s\tcheck=%s\tpath=%s\trow=%.*s\n",
+           key, check, path, (int)n, row ? row : "");
+}
+
+static int no_freeze(const char *key) {
     char head[48], main[48], path[CAP];
+    if (cx_fmt(path, sizeof path, "%s/build/freeze.tsv", repo)) return 0;
     if (!git_line("rev-parse", "--verify", "HEAD^{commit}", 0, head) ||
         !git_line("rev-parse", "--verify", "refs/heads/main^{commit}", 0, main) ||
-        strcmp(head, main) || strcmp(head, revision) ||
-        cx_fmt(path, sizeof path, "%s/build/freeze.tsv", repo)) return 0;
+        strcmp(head, main) || strcmp(head, revision)) {
+        recheck_row(key, "freeze-revision", path, "HEAD, main and pinned revision must match", sizeof("HEAD, main and pinned revision must match") - 1);
+        return 0;
+    }
     np_result r = {0};
-    int clean = git_result(&r, "status", "--porcelain", "--", "build/freeze.tsv") && !r.outn;
+    int status_ok = git_result(&r, "status", "--porcelain", "--", "build/freeze.tsv");
+    int clean = status_ok && !r.outn;
+    if (!clean) {
+        const char *row = status_ok ? r.out : "git status unavailable";
+        recheck_row(key, "freeze-status", path, row, strcspn(row, "\r\n"));
+    }
     pc_free(&r);
     if (!clean) return 0;
     unsigned char *text = 0;
     int64_t n = 0;
     int ok = read_regular(path, &text, &n, 65536) && n > 0;
+    if (!ok) recheck_row(key, "freeze-read", path, "table unavailable or empty", sizeof("table unavailable or empty") - 1);
     for (const char *line = (const char *)text; ok && *line;) {
         const char *nl = strchr(line, '\n');
-        if (!nl || (nl != line && *line != '#')) ok = 0;
+        if (!nl || (nl != line && *line != '#')) {
+            recheck_row(key, nl ? "freeze-row" : "freeze-format", path, line, strcspn(line, "\r\n"));
+            ok = 0;
+        }
         else line = nl + 1;
     }
     mm_free(text);
@@ -304,9 +325,23 @@ static int lease_query(np_result *r) {
         !r->residue && !r->timed_out && r->out && !memchr(r->out, 0, r->outn);
 }
 
-static int no_leases(void) {
+static void registry_diag(const char *key, const np_result *r, int active) {
+    if (!key) return;
+    const char *row = r->out && *r->out ? r->out : "accept-tree list unavailable";
+    do {
+        long end = strcspn(row, "\r\n");
+        recheck_row(key, active ? "lease-row" : "accept-tree-registry", "devsvc accept-tree list", row, end);
+        if (row[end] != '\n') break;
+        row += end + 1;
+    } while (*row);
+}
+
+static int no_leases(const char *key) {
     np_result r = {0};
-    int ok = lease_query(&r) && !strcmp(r.out, "OK\taccept-trees\tn=0\n");
+    int available = lease_query(&r);
+    int ok = available && !strcmp(r.out, "OK\taccept-trees\tn=0\n");
+    if (!ok) registry_diag(key, &r, available &&
+        !strncmp(r.out, "OK\taccept-trees\tn=", sizeof("OK\taccept-trees\tn=") - 1));
     pc_free(&r);
     return ok;
 }
@@ -348,7 +383,7 @@ static void remove_prerun(const char *name, const char *parent, const char *path
         st.dev == initial->dev && prerun_complete(path, name, rel->version) &&
         scan(path, &st, st.dev, 0, &inv) && !inv.foreign && !inv.pinned &&
         !cx_fmt(q, sizeof q, "%s/.no-purge", parent) && sy_exists(q) == 0 &&
-        no_freeze() && no_leases() && sy_now_ms() < ending;
+        no_freeze(0) && no_leases(0) && sy_now_ms() < ending;
     if (!safe) {
         printf("PRUNE\tKEPT(recheck-refused)\tprerun/%s\n", name);
     } else if (cx_fmt(relative, sizeof relative, "prerun/%s", name) ||
@@ -399,7 +434,7 @@ static void measure(const char *family, const char *name, const char *parent, in
         else {
             sy_close(fd);
             if (!authority_checked) {
-                authority_clear = no_freeze() && no_leases();
+                authority_clear = no_freeze(0) && no_leases(0);
                 authority_checked = 1;
             }
             if (!authority_clear) reason = "freeze-or-lease-unverified";
@@ -562,7 +597,7 @@ static void chain_refs(const char *run, const char *provider, const char *rev,
     if (!found && !remember_ref("", rev, provider, version, protected)) failures++;
 }
 
-static int lease_refs(void) {
+static int lease_refs(const char *key) {
     np_result r = {0};
     int ok = lease_query(&r);
     char *line = ok ? r.out : 0;
@@ -581,8 +616,10 @@ static int lease_refs(void) {
             cx_fmt(leased_revs[lease_count], 48, "%.40s", rev)) { ok = 0; break; }
         lease_count++;
     }
+    ok = ok && lease_count == expected;
+    if (!ok) registry_diag(key, &r, 0);
     pc_free(&r);
-    return ok && lease_count == expected;
+    return ok;
 }
 
 static char tag_revs[LIMIT][48];
@@ -918,12 +955,18 @@ static int refresh_complete_class(const char *snap, const char *path, const char
     nrefs = 0;
     lease_count = 0;
     discover_references(chains);
-    leases_verified = lease_refs();
+    leases_verified = lease_refs(name);
+    if (!leases_verified) return 0;
     for (int i = 0; i < nr; i++) tag_revs[i][0] = 0;
     tags_verified = tag_refs();
     refreshing_refs = 1;
     int current = complete_class(name, path, age);
     refreshing_refs = 0;
+    if (current != kind) {
+        char row[140];
+        if (!cx_fmt(row, sizeof row, "before=%s after=%s", snap_classes[kind], snap_classes[current]))
+            recheck_row(name, "class-change", path, row, strlen(row));
+    }
     return current == kind;
 }
 
@@ -941,10 +984,22 @@ static void prune_snapshot(const char *snap, const char *path, const char *name,
     int safe = !sy_lstat(path, &st) && st.kind == initial->kind &&
         st.ino == initial->ino && st.dev == initial->dev &&
         scan(path, &st, st.dev, 0, &inv) && !inv.foreign && !inv.pinned &&
-        (kind == SC_PUBLISHED_OLD || (inv.mtime > 0 && now - inv.mtime > SNAP_OLD_S)) &&
-        (!complete || (complete_snapshot(path, name) &&
-         refresh_complete_class(snap, path, name, now - inv.mtime, kind))) &&
-        no_freeze() && no_leases() && sy_now_ms() < ending && (!complete || quiet_producers());
+        (kind == SC_PUBLISHED_OLD || (inv.mtime > 0 && now - inv.mtime > SNAP_OLD_S));
+    if (!safe) recheck_row(name, "snapshot-state", path, "file identity, age, pin or scan changed", sizeof("file identity, age, pin or scan changed") - 1);
+    if (safe && complete && !complete_snapshot(path, name)) {
+        recheck_row(name, "snapshot-identity", path, "completion metadata changed", sizeof("completion metadata changed") - 1);
+        safe = 0;
+    }
+    if (safe && complete) safe = refresh_complete_class(snap, path, name, now - inv.mtime, kind);
+    if (safe) safe = no_freeze(name) && no_leases(name);
+    if (safe && sy_now_ms() >= ending) {
+        recheck_row(name, "deadline", path, "retention probe budget exhausted", sizeof("retention probe budget exhausted") - 1);
+        safe = 0;
+    }
+    if (safe && complete && !quiet_producers()) {
+        recheck_row(name, "maintenance-changed", path, "producer probe refused", sizeof("producer probe refused") - 1);
+        safe = 0;
+    }
     if (!safe) {
         printf("SNAP_PRUNE\t%s(recheck-refused)\t%s\n", complete ? "REFUSE" : "KEPT", name);
         if (complete) failures++;
@@ -990,7 +1045,7 @@ static void scan_snapshots(const char *root, const Release *destination) {
     }
     int pinned_parent = chain_pin == 0 || snap_pin == 0;
     discover_references(chains);
-    leases_verified = lease_refs();
+    leases_verified = lease_refs(0);
     tags_verified = tag_refs();
     sy_dir_t dir;
     if (sy_dir_open(&dir, snap)) { failures++; return; }
@@ -1015,7 +1070,15 @@ static void scan_snapshots(const char *root, const Release *destination) {
         if (complete) {
             char lock[CAP];
             if (cx_fmt(lock, sizeof lock, "%s/%s.partial.lock", snap, dir.name)) candidate = 0;
-            else { fd = named_lock(lock); candidate = fd >= 0; }
+            else {
+                fd = named_lock(lock);
+                candidate = fd >= 0;
+                if (execute && !candidate) {
+                    char row[64];
+                    if (!cx_fmt(row, sizeof row, "flock or inode validation rc=%d", fd))
+                        recheck_row(dir.name, "writer-lock", lock, row, strlen(row));
+                }
+            }
         }
         if (inv.pinned || (pinned_parent && !candidate)) {
             pinned_snap_count++;
@@ -1026,7 +1089,7 @@ static void scan_snapshots(const char *root, const Release *destination) {
             stale_ready_bytes += inv.bytes;
         }
         if (candidate && !list_only && !authority_checked) {
-            authority_clear = no_freeze() && no_leases();
+            authority_clear = no_freeze(0) && no_leases(0);
             authority_checked = 1;
         }
         int planned = candidate && (complete || authority_clear);
