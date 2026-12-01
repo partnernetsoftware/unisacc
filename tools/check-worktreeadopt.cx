@@ -96,6 +96,62 @@ static int roundtrip(const char *program, const char *root, const char *common, 
     return 0;
 }
 
+enum { ADMIN_OK, ADMIN_MIRRORED, ADMIN_FOREIGN, ADMIN_BACKLINK, ADMIN_OLD_PRESENT };
+
+static int old_admin_case(const char *program, const char *source, const char *parent, int arm) {
+    const char *labels[]={"worktreeadopt.old-admin-empty-first-move",
+        "worktreeadopt.old-admin-public-row-refused", "worktreeadopt.old-admin-foreign-leaf-refused",
+        "worktreeadopt.old-admin-backlink-refused", "worktreeadopt.old-admin-old-path-present-refused"};
+    const char *leaf=arm==ADMIN_FOREIGN?"w-mallory-unit":"w-alice-unit";
+    char root[1024], common[1040], prior[1100], old[1100], top[1100], build[1200];
+    char src[1200], dst[1200], tools[1200], local[1250], mirror[1200], archive[1200], receipt[1200];
+    char row[1700], old_row[1700], public_rows[3500]; char *out=0;
+    if (cx_fmt(root,sizeof root,"%s/old-admin-%d",parent,arm) || sy_mkdir(root,0700) ||
+        cx_fmt(common,sizeof common,"%s/.git",root) || check_git(root,"init","-qb","main",0,0) ||
+        cx_fmt(tools,sizeof tools,"%s/tools",root) || sy_mkdir(tools,0700) ||
+        cx_fmt(src,sizeof src,"%s/tools/devsvc-repo.tsv",source) ||
+        cx_fmt(dst,sizeof dst,"%s/devsvc-repo.tsv",tools) || sy_copy(src,dst,0600) ||
+        check_git(root,"add","tools/devsvc-repo.tsv",0,0,0) || check_git(root,"commit","-qm","fixture",0,0) ||
+        cx_fmt(prior,sizeof prior,"%s/.claude/worktrees/%s",root,leaf) ||
+        cx_fmt(old,sizeof old,"%s/.claude/worktrees/v-alice",root) ||
+        cx_fmt(top,sizeof top,"%s/.claude/worktrees/w-alice",root) ||
+        cx_fmt(mirror,sizeof mirror,"%s/unisacc-deferred-gates.tsv",common) ||
+        cx_fmt(archive,sizeof archive,"%s/unisacc-adopt2-alice.ledger",common) ||
+        cx_fmt(receipt,sizeof receipt,"%s/unisacc-adopt2-alice.receipt",common) ||
+        check_git(root,"worktree","add","-qb","w/alice-unit",prior) ||
+        check_git(root,"worktree","move",prior,old,0) || check_git(old,"branch","-m","v/alice",0,0) ||
+        cx_fmt(build,sizeof build,"%s/build",old) || sy_mkdir(build,0700) ||
+        cx_fmt(local,sizeof local,"%s/deferred-gates.tsv",build) || seed(old,row,sizeof row) ||
+        seed(prior,old_row,sizeof old_row) ||
+        cx_fmt(public_rows,sizeof public_rows,"%s%s",arm==ADMIN_MIRRORED?old_row:"",row) ||
+        sy_write_atomic(mirror,public_rows,strlen(public_rows),0600) ||
+        sy_write_atomic(local,row,strlen(row),0600) || check_git(old,"branch","-m","w/alice",0,0) ||
+        check_git(root,"worktree","move",old,top,0) ||
+        cx_fmt(local,sizeof local,"%s/build/deferred-gates.tsv",top) || sy_chdir(top) ||
+        sy_setenv("DEVSVC_OWNER","alice",1)) return 1;
+    if (arm==ADMIN_BACKLINK) {
+        char link[1300], wrong[1100];
+        if (cx_fmt(link,sizeof link,"%s/worktrees/%s/gitdir",common,leaf) ||
+            cx_fmt(wrong,sizeof wrong,"%s/elsewhere/.git\n",root) || sy_write_atomic(link,wrong,strlen(wrong),0600)) return 1;
+    }
+    if (arm==ADMIN_OLD_PRESENT && sy_mkdir(old,0700)) return 1;
+    int rc=run_adopt(program,old,top,&out), good;
+    if (arm==ADMIN_OK) {
+        wa_receipt proof; sy_stat_t st;
+        good=rc==0 && out && strstr(out,"WORKTREE_ADOPT\talice\t") &&
+             wa_load(common,"alice",top,&proof)==1 && proof.rows==1 && tx_eqz(proof.old,old) &&
+             equals(receipt,out) && equals(archive,row) && sy_lstat(local,&st)==-ENOENT;
+    } else {
+        sy_stat_t st;
+        good=rc==1 && out && tx_eqz(out,"WORKTREE_ADOPT\tREFUSE\treason=worktree-identity\n") &&
+             equals(local,row) && sy_lstat(receipt,&st)==-ENOENT && sy_lstat(archive,&st)==-ENOENT;
+    }
+    if (out) fputs(out,stdout);
+    ckk_ok(good && equals(mirror,public_rows),labels[arm]);
+    mm_free(out);
+    return sy_chdir(parent);
+}
+
 int main(int argc, char **argv) {
     char root[1024], old[1024], new_top[1024], dir[1024], src[1024], dst[1024];
     char local[1200], mirror[1200], common[1040], archived[1200], receipt[1200], next[1700];
@@ -151,10 +207,12 @@ int main(int argc, char **argv) {
     ckk_ok(wa_load(common, "alice", new_top, &proof) == -1,
            "worktreeadopt.reader-refuses-altered-archive");
     if (roundtrip(argv[1], root, common, mirror)) goto done;
+    for (int arm=ADMIN_OK;arm<=ADMIN_OLD_PRESENT;arm++)
+        if (old_admin_case(argv[1],src,root,arm)) goto done;
     int failed;
     int total = ckk_okcount(&failed);
     printf("CHECK_WORKTREEADOPT\tassertions=%d\tfailed=%d\n", total, failed);
-    rc = total != 10 || failed;
+    rc = total != 15 || failed;
 done:
     if (out) mm_free(out);
     if (sy_chdir(src) || sy_remove_all(root)) return 2;
