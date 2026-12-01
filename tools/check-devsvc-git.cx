@@ -269,17 +269,20 @@ static int run_flow_shards(const char *sel, long t0) {
     return (total_fail || r != 0) ? 1 : 0;
 }
 
-static int check_lane_derive_body(const char *cli, int tool_case) {
+static int check_lane_derive_body(const char *cli, int tool_case, int owner_lane) {
     char cmd[8192], lane[300], hook[300], file[420];
-    if (cx_fmt(lane, sizeof lane, "%s/.claude/worktrees/w-alice-batch", fx) ||
+    const char *branch = owner_lane ? "v/alice" : "w/alice-batch";
+    const char *leaf = owner_lane ? "v-alice" : "w-alice-batch";
+    if (cx_fmt(lane, sizeof lane, "%s/.claude/worktrees/%s", fx, leaf) ||
         cx_fmt(hook, sizeof hook, "%s/.git/hooks/pre-commit", fx)) return 2;
     if (cx_fmt(cmd, sizeof cmd,
         "git init -qb main && git config user.name fixture && git config user.email fixture@example.invalid && "
-        "mkdir -p exec/facts tools tests/manifests build .claude/worktrees && "
+        "mkdir -p exec/facts tools/dv tests/manifests build plans .claude/worktrees && "
         "ln -s '%s/unisacc.com' unisacc.com && ln -s '%s/cx' cx && ln -s '%s/ext' ext && ln -s '%s/tools/cxlib' tools/cxlib && "
         "cp '%s/cxroot.tsv' . && cp '%s/tools/derive.cx' '%s/tools/tables-gen.cx' '%s/tools/reg-manifest.cx' '%s/tools/precommit.cx' "
-        "'%s/tools/devsvc-repo.tsv' '%s/tools/gitsync-run.cx' '%s/tools/bound' '%s/tools/bound.c' tools/",
-        root, root, root, root, root, root, root, root, root, root, root, root, root) || sh(cmd, fx)) return 2;
+        "'%s/tools/devsvc-repo.tsv' '%s/tools/gitsync-run.cx' '%s/tools/bound' '%s/tools/bound.c' tools/ && "
+        "cp '%s/tools/dv/ownernorm.cx' tools/dv/",
+        root, root, root, root, root, root, root, root, root, root, root, root, root, root) || sh(cmd, fx)) return 2;
     const char *policy =
         "tables-gen\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/batches.tsv tests/coverage.tsv\ttests/manifests/*\t1\t20\tintegrator\n"
         "lane-domains\ttools/lane-projection.cx\tsh ./unisacc.com tools/lane-projection.cx -- --check tests/batch-domain-index.tsv\tsh ./unisacc.com tools/lane-projection.cx -- --write tests/batch-domain-index.tsv\ttests/batch-domain-index.tsv\ttests/batches.tsv\t2\t20\tintegrator\n"
@@ -372,6 +375,10 @@ static int check_lane_derive_body(const char *cli, int tool_case) {
     }
     if (tool_case == 4 && wfile("build/lane-inputs.tsv", "# fixture\n")) return 2;
     if (tool_case == 5 && wfile("build/fixture-shard.tsv", shard)) return 2;
+    if (owner_lane && wfile("plans/v01x-units.tsv",
+         "id\tver\tgoal\towner\tbranch\tstate\twaits_on\tlast_sha\n"
+         "u1\tv0.1.16\tactive\talice\tv/alice\tDOING\t-\t-\n"
+         "u2\tv0.1.17\tqueued\talice\tv/alice\tQUEUED\t-\t-\n")) return 2;
     if (wfile(".gitignore", "unisacc.com\n.claude/worktrees/\nbuild/deferred-gates.tsv\nbuild/lane-local.tsv\n") ||
         wfile("exec/facts/derive.tsv", policy) || wfile("tools/lane-projection.cx", projection) ||
         wfile("tools/batch-packages-gen.cx", tool_case == 7 ?
@@ -385,8 +392,33 @@ static int check_lane_derive_body(const char *cli, int tool_case) {
         wfile("tests/batch-domain-index.tsv", "base\n") || wfile("build/links.tsv", "base\n") ||
         (tool_case && (wfile("tools/affected.cx", "int main(void){puts(\"REGISTRY_CLOSURE\\tfixture\");puts(\"AFFECTED_REGISTRY_CHECK\\tfixture\");return 0;}\n") ||
          cx_fmt(cmd, sizeof cmd, "cp '%s/tests/tools-compile.cx' tests/", root) || sh(cmd, fx))) ||
-        sh("git add -A && git commit -qm base && git worktree add -qb w/alice-batch .claude/worktrees/w-alice-batch && "
-           "ln -s ../../../unisacc.com .claude/worktrees/w-alice-batch/unisacc.com", fx)) return 2;
+        cx_fmt(cmd, sizeof cmd, "git add -A && git commit -qm base && git worktree add -qb %s .claude/worktrees/%s && "
+               "ln -s ../../../unisacc.com .claude/worktrees/%s/unisacc.com", branch, leaf, leaf) || sh(cmd, fx)) return 2;
+    if (owner_lane) {
+        char from[420], target[420], instance[240];
+        if (sh("git update-ref refs/remotes/origin/main HEAD && git update-ref refs/remotes/origin/v0.1.16 HEAD", fx) ||
+            cx_fmt(from, sizeof from, "%s/build/links.tsv", fx) ||
+            cx_fmt(target, sizeof target, "%s/owner-lane-note.txt", lane) ||
+            cx_fmt(instance, sizeof instance, "%s/fi", fx) ||
+            sy_setenv("UNISACC_DEVSVC_DIR", instance, 1) ||
+            sy_setenv("DEVSVC_SELF_BIN", cli, 1)) return 2;
+        char *start[] = {(char *)cli, "start", "--ttl", "35", "--idle", "15", 0};
+        char *write[] = {(char *)cli, "f", "write", target, "--from", from, 0};
+        char *stop[] = {(char *)cli, "stop", 0};
+        if (run(start, lane, 0)) return 2;
+        if (sy_setenv("DEVSVC_OWNER", "alice", 1)) return 2;
+        int allowed = run(write, lane, 0);
+        if (allowed && out[0]) fputs(out, stdout);
+        ck(allowed == 0 && sy_exists(target) == 1, "v-agent-owner-write-permitted");
+        if (allowed == 0 && sy_unlink(target)) return 2;
+        if (sy_setenv("DEVSVC_OWNER", "bob", 1)) return 2;
+        int foreign = run(write, lane, 0);
+        ck(foreign == 1 && has("REFUSE shared-checkout") && sy_exists(target) == 0,
+           "v-agent-foreign-owner-write-refused");
+        int stopped = run(stop, lane, 0);
+        if (stopped || sy_unsetenv("DEVSVC_OWNER") || sy_unsetenv("UNISACC_DEVSVC_DIR") ||
+            sy_unsetenv("DEVSVC_SELF_BIN")) return 2;
+    }
     const char *hook_text = "#!/bin/sh\nexport UNISACC_PRECOMMIT_SERIAL=1 UNISACC_PRECOMMIT_NO_ISOLATE=1\nexec sh ./unisacc.com tools/precommit.cx\n";
     if (sy_write_atomic(hook, hook_text, strlen(hook_text), 0700) ||
         cx_fmt(file, sizeof file, "%s/tests/manifests", lane) || sy_mkdir_all(file, 0700) ||
@@ -415,6 +447,9 @@ static int check_lane_derive_body(const char *cli, int tool_case) {
                             "git add tests/manifests/lane-batch.tsv && git commit -m manifest", lane);
     if (out[0]) fputs(out, stdout);
     ck(rc == 0 && has("PRECOMMIT_DEFERRED\tgate=derive\treason=integrator-derived"), "lane-derive-real-source-commit");
+    if (owner_lane)
+        ck(rc == 0 && has("PRECOMMIT_DERIVE_ANCHOR\tbranch=v/alice\tref=refs/remotes/origin/v0.1.16"),
+           "v-agent-unpublished-future-policy-excluded");
     if (tool_case) ck(rc == 0 && has("PRECOMMIT_TOOLSREG\tstatus=deferred\tcompile_facts=1"), "lane-tools-have-staged-compile-fact");
     if (tool_case) ck(rc == 0 && has("tools-compile-inventory,target-gen"), "lane-tool-and-target-facts-defer-together");
     if (rc) return 1;
@@ -430,7 +465,7 @@ static int check_lane_derive_body(const char *cli, int tool_case) {
     if (cx_fmt(inst_dir, sizeof inst_dir, "%s/instance", fx) ||
         sy_setenv("UNISACC_DEVSVC_DIR", inst_dir, 1) || sy_setenv("DEVSVC_OWNER", "cc", 1)) return 2;
     if (sh("git update-ref refs/test/lane-base HEAD", fx)) return 2;
-    char *merge[] = {(char *)cli, "git", "merge", "w/alice-batch", 0};
+    char *merge[] = {(char *)cli, "git", "merge", (char *)branch, 0};
     if (tool_case == 7) {
         if (sy_setenv("LANE_TEST_SECOND_FAIL", "1", 1) || sy_setenv("LANE_TEST_KIT_RETRY", "1", 1)) return 2;
         rc = run(merge, fx, 0);
@@ -566,24 +601,25 @@ static int check_lane_derive_body(const char *cli, int tool_case) {
     return nfail ? 1 : 0;
 }
 
-static int check_lane_derive(const char *cli, int tool_case) {
+static int check_lane_derive(const char *cli, int tool_case, int owner_lane) {
     t_start = sy_now_ms();
     if (cli[0] != '/' || sy_cwd(root, sizeof root) < 0 ||
         sy_mkdtemp(sy_tmpdir(), "dv-lane-derive-", fx, sizeof fx)) return 2;
-    int rc = check_lane_derive_body(cli, tool_case);
+    int rc = check_lane_derive_body(cli, tool_case, owner_lane);
     if (rc == 2 && out[0]) fputs(out, stderr);
     return sy_remove_all(fx) ? 2 : rc;
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--lane-derive")) return check_lane_derive(argv[2], 0);
-    if (argc == 3 && !strcmp(argv[1], "--lane-tools")) return check_lane_derive(argv[2], 1);
-    if (argc == 3 && !strcmp(argv[1], "--lane-tools-qualify-refusal")) return check_lane_derive(argv[2], 2);
-    if (argc == 3 && !strcmp(argv[1], "--lane-deferred-genall-refusal")) return check_lane_derive(argv[2], 3);
-    if (argc == 3 && !strcmp(argv[1], "--lane-input-add")) return check_lane_derive(argv[2], 4);
-    if (argc == 3 && !strcmp(argv[1], "--lane-tools-missing-shard")) return check_lane_derive(argv[2], 5);
-    if (argc == 3 && !strcmp(argv[1], "--lane-tools-prepare-refusal")) return check_lane_derive(argv[2], 6);
-    if (argc == 3 && !strcmp(argv[1], "--lane-qualify-resume")) return check_lane_derive(argv[2], 7);
+    if (argc == 3 && !strcmp(argv[1], "--lane-derive")) return check_lane_derive(argv[2], 0, 0);
+    if (argc == 3 && !strcmp(argv[1], "--v-lane-derive")) return check_lane_derive(argv[2], 0, 1);
+    if (argc == 3 && !strcmp(argv[1], "--lane-tools")) return check_lane_derive(argv[2], 1, 0);
+    if (argc == 3 && !strcmp(argv[1], "--lane-tools-qualify-refusal")) return check_lane_derive(argv[2], 2, 0);
+    if (argc == 3 && !strcmp(argv[1], "--lane-deferred-genall-refusal")) return check_lane_derive(argv[2], 3, 0);
+    if (argc == 3 && !strcmp(argv[1], "--lane-input-add")) return check_lane_derive(argv[2], 4, 0);
+    if (argc == 3 && !strcmp(argv[1], "--lane-tools-missing-shard")) return check_lane_derive(argv[2], 5, 0);
+    if (argc == 3 && !strcmp(argv[1], "--lane-tools-prepare-refusal")) return check_lane_derive(argv[2], 6, 0);
+    if (argc == 3 && !strcmp(argv[1], "--lane-qualify-resume")) return check_lane_derive(argv[2], 7, 0);
     int A = 0, B = 0, C = 0, D = 0, E = 0, FF = 0, FF2 = 0;
     if (argc == 3 && !strcmp(argv[1], "--cases") && !strcmp(argv[2], "u")) {
         if (sy_cwd(root, sizeof root) < 0) return 2;

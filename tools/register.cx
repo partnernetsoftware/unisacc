@@ -257,9 +257,11 @@ static int run_collect(int pid, int ofd, char *out, long cap) {
     if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return -1;
     return code;
 }
-static int run(char **argv, char *out, long cap) {
+static int run_with_head(char **argv, char *out, long cap, char *head, long head_cap) {
     int ofd, pid, ex = 0, code = 0, sig = 0; long n = 0, r, k, half = (cap - 1) / 2;
+    long first = 0;
     out[0] = 0;
+    if (head) head[0] = 0;
     if (!argv[0] || !tx_eqz(argv[0], "./tools/bound") || !argv[1]) return -1;
     pid = sy_spawn_pipe(argv, 0, 0, &ofd, 0);
     if (pid < 0) return -1;
@@ -267,12 +269,23 @@ static int run(char **argv, char *out, long cap) {
         if (n == cap - 1) { for (k = 0; k < n - half; k++) out[k] = out[k + half]; n -= half; }
         r = sy_read(ofd, out + n, cap - 1 - n);
         if (r <= 0) break;
+        if (head && first < head_cap - 1) {
+            long keep = r < head_cap - 1 - first ? r : head_cap - 1 - first;
+            if (!mm_copy(head + first, head_cap - first, out + n, keep)) {
+                first += keep;
+                head[first] = 0;
+            }
+        }
         n += r;
     }
     out[n] = 0;
     sy_close(ofd);
     if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return -1;
     return code;
+}
+
+static int run(char **argv, char *out, long cap) {
+    return run_with_head(argv, out, cap, 0, 0);
 }
 
 /* REGISTRY_SHRANK guard: a registry table with fewer lines than its git HEAD copy, or missing, means
@@ -870,7 +883,7 @@ static void rg_mkdirs(const char *dir){
     for(size_t i=1;i<n;i++)if(tmp[i]=='/'){tmp[i]=0;sy_mkdir(tmp,0700);tmp[i]='/';}
     sy_mkdir(tmp,0700);
 }
-static int rg_batch_materials(const char *tab_path, const char *id, char *out, size_t cap) {
+static int rg_batch_field(const char *tab_path, const char *id, int field, char *out, size_t cap) {
     size_t n = 0, il = strlen(id), at = 0;
     char *b = cx_read(tab_path, &n);
     out[0] = 0;
@@ -879,25 +892,87 @@ static int rg_batch_materials(const char *tab_path, const char *id, char *out, s
         size_t e = at;
         while (e < n && b[e] != '\n') e++;
         if (e - at > il && !memcmp(b + at, id, il) && b[at + il] == '\t') {
-            int col = 0;
-            size_t p = at;
-            while (p < e && col < 7) {
-                if (b[p] == '\t') col++;
-                p++;
-            }
-            if (col == 7) {
-                size_t me = p;
-                while (me < e && b[me] != '\t') me++;
-                if (me > p && me - p < cap && mm_copy(out, (long)cap, b + p, (long)(me - p)) == 0) {
-                    out[me - p] = 0;
-                }
-            }
+            long off, width;
+            if (!tx_field(b + at, e - at, '\t', field, &off, &width) &&
+                tx_copy(out, cap, b + at + off, width)) out[0] = 0;
             break;
         }
         at = e + 1;
     }
     free(b);
     return (out[0] && !tx_eqz(out, "-")) ? 1 : 0;
+}
+
+static void rg_layout_quote(const char *arg) {
+    fputc('\'', stderr);
+    for (; *arg; arg++) {
+        if (*arg == '\'') fputs("'\\''", stderr);
+        else fputc(*arg, stderr);
+    }
+    fputc('\'', stderr);
+}
+
+static void rg_layout_excerpt(const char *s, size_t n) {
+    if (!n) fputc('-', stderr);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\n') fputs("\\n", stderr);
+        else if (c == '\t') fputs("\\t", stderr);
+        else if (c == '\r') fputs("\\r", stderr);
+        else if (c == '\\') fputs("\\\\", stderr);
+        else if (c < 32 || c == 127) fprintf(stderr, "\\x%02x", (unsigned)c);
+        else fputc(c, stderr);
+    }
+}
+
+static void rg_layout_refusal_detail(const char *id, const char *tree, const char *layout, int split,
+                                     char **trial, const char *first, const char *last) {
+    char table[4600], expect[512] = "";
+    if (!cx_fmt(table, sizeof table, "%s/tests/batches.tsv", layout))
+        rg_batch_field(table, id, 11, expect, sizeof expect);
+    const char *marker = !strncmp(expect, "rc0:", 4) ? expect + 4 : "";
+    fputs("REGISTER_LAYOUT_CHILD\tcmd=", stderr);
+    for (int i = 0; trial[i]; i++) {
+        if (i) fputc(' ', stderr);
+        rg_layout_quote(trial[i]);
+    }
+    fputc('\n', stderr);
+    if (tree) {
+        fputs("REGISTER_LAYOUT_REPLAY\tcmd=", stderr);
+        const char *phases[] = {"--prepare-layout", "--prepare-batch", "--run-batch"};
+        int count = split ? 3 : 1;
+        if (count == 3) fputs("p=$(mktemp -d) && ", stderr);
+        for (int i = 0; i < count; i++) {
+            if (i) fputs(" && ", stderr);
+            fputs("./tools/bound 55 sh ./unisacc.com tools/register.cx -- --qualify-tree ", stderr);
+            rg_layout_quote(tree);
+            if (count == 3) fprintf(stderr, " %s", phases[i]);
+            fputc(' ', stderr);
+            rg_layout_quote(id);
+            if (count == 3) fputs(" \"$p/layout\"", stderr);
+        }
+        fputc('\n', stderr);
+    }
+    size_t h = 0, n = strlen(last), ml = strlen(marker);
+    for (int lines = 0; first[h] && lines < 3; h++)
+        if (first[h] == '\n') lines++;
+    fprintf(stderr, "REGISTER_LAYOUT_DETAIL\tid=%s\texpected_marker=%s\tmarker_boundary=TAB-or-EOL\tfirst_lines=", id,
+            *marker ? marker : "-");
+    rg_layout_excerpt(first, h);
+    fputs("\tseen_marker=", stderr);
+    const char *seen = 0;
+    for (const char *p = last; *p && ml; ) {
+        if (!strncmp(p, marker, ml)) { seen = p; break; }
+        const char *end = strchr(p, '\n');
+        if (!end) break;
+        p = end + 1;
+    }
+    size_t seen_len = seen ? strcspn(seen, "\n") : 0;
+    rg_layout_excerpt(seen ? seen : "", seen_len > 160 ? 160 : seen_len);
+    fputs("\ttail=", stderr);
+    size_t begin = n > 600 ? n - 600 : 0;
+    rg_layout_excerpt(last + begin, n - begin);
+    fputc('\n', stderr);
 }
 
 static long rg_mat_deadline_ms = 0;
@@ -1082,7 +1157,7 @@ static int rg_prepare_batch(const char *lay, const char *id, char *cache, char *
     if (rg_split_phase == RG_MATERIALS) {
         rg_file(path, sizeof path, lay, "tests/batches.tsv");
         buf[0] = 0;
-        if (rg_batch_materials(path, id, mats, sizeof mats)) {
+        if (rg_batch_field(path, id, 7, mats, sizeof mats)) {
             if (rg_bound_rem(55, secs)) return 2;
             char *v[] = {"./tools/bound", secs, "env", "-C", (char *)lay,
                          "-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "-u", "UNISACC_TABLES",
@@ -1303,7 +1378,7 @@ layout_ready:
     if (!rg_split_stage) {
         char lay_b[4600], mats[512];
         if (cx_fmt(lay_b, sizeof lay_b, "%s/tests/batches.tsv", lay) == 0 &&
-            rg_batch_materials(lay_b, id, mats, sizeof mats)) {
+            rg_batch_field(lay_b, id, 7, mats, sizeof mats)) {
             char no_prod[128], mat_name[128];
             int steps = 0;
             size_t mn = 0;
@@ -1349,11 +1424,12 @@ layout_ready:
         n += count;
     }
     trial[n]=0;
+    char first[321];
     long start=sy_now_ms();
-    int rc=run(trial,buf,sizeof buf);
+    int rc=run_with_head(trial,buf,sizeof buf,first,sizeof first);
     long elapsed=sy_now_ms()-start;
-    rg_qualify_cleanup(stage, gitlink);
     if(rc==0 && strstr(buf,want)){
+        rg_qualify_cleanup(stage, gitlink);
         printf("REGISTER_LAYOUT_SELFTEST\tid=%s\tstatus=PASS\tms=%ld\n",id,elapsed);
         return 0;
     }
@@ -1362,7 +1438,10 @@ layout_ready:
     else if(strstr(buf,"not a valid object name") || strstr(buf,"unknown revision") || strstr(buf,"bad object"))why="git-history-dependency";
     else if(strstr(buf,"CLAUDE_JOB_DIR"))why="env-dependency";
     printf("REGISTER_LAYOUT_SELFTEST\tid=%s\tstatus=REFUSE\treason=%s\trc=%d\tms=%ld\n",id,why,rc,elapsed);
+    fflush(stdout);
     fputs(buf,stderr);
+    rg_layout_refusal_detail(id, treeish, lay, rg_split_phase == RG_RUN, trial, first, buf);
+    rg_qualify_cleanup(stage, gitlink);
     return 1;
 }
 typedef struct {const RegRow *old,*next;RegRow pkg;char hash[65],*file;size_t bytes;int mode;} RgShard;
