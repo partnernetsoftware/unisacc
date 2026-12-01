@@ -17,6 +17,8 @@ typedef struct {
     int found, bad_digest, verified, full_gate, tip_receipt;
 } DrRow;
 
+enum { DR_ANCHOR_NONE, DR_ANCHOR_NORMAL, DR_ANCHOR_AUDIT };
+
 static int dr_hex(const char *s, int n) {
     return strlen(s) == n && strspn(s, "0123456789abcdef") == n;
 }
@@ -186,6 +188,116 @@ static int dr_path_scope(const char *root, const char *common, const char *versi
         }
     }
     return sy_dir_close(&dir) || !ok;
+}
+
+static int dr_no_adoption(const char *common, const char *prefix, const char *scope, long deadline) {
+    const char marker[] = "unisacc-adopt-";
+    sy_dir_t dir;
+    if (sy_dir_open(&dir, common)) return 0;
+    int next = -1;
+    while (sy_now_ms() < deadline && (next = sy_dir_next(&dir)) == 1) {
+        const char *name = dir.name;
+        long n = strlen(name), head = sizeof marker - 1;
+        if (!tx_prefix(name, n, marker, head)) continue;
+        int archive = tx_suffix(name, n, ".ledger", 7);
+        if (!archive && !tx_suffix(name, n, ".tsv", 4)) continue;
+        long width = n - head - (archive ? 7 : 4);
+        char owner[64], current[1024];
+        wa_receipt adopted;
+        if (width < 1 || tx_copy(owner, sizeof owner, name + head, width) || !own_agent_name(owner) ||
+            cx_fmt(current, sizeof current, "%sv-%s", prefix, owner) ||
+            wa_load(common, owner, current, &adopted) != 1 || tx_eqz(adopted.old, scope)) break;
+    }
+    return !sy_dir_close(&dir) && !next && sy_now_ms() < deadline;
+}
+
+static int dr_audit_field(const char *row, long n, int column, const char *expect) {
+    long at, width;
+    if (tx_field(row, n, '|', column, &at, &width)) return 0;
+    while (width && row[at] == ' ') { at++; width--; }
+    while (width && row[at + width - 1] == ' ') width--;
+    return tx_same(row + at, width, expect, strlen(expect));
+}
+
+static int dr_audit_key(const char *root, const char *tip, const char *key,
+                        const DrRow *origin, long deadline) {
+    char spec[96], *out = 0;
+    size_t size = 0;
+    if (!dr_hex(tip, 40) || cx_fmt(spec, sizeof spec, "%s:plans/v016-freeze-deferral-audit.md", tip)) return 0;
+    char *cmd[] = {"git", "-C", (char *)root, "cat-file", "blob", spec, 0};
+    int seen = 0, valid = 0;
+    if (!dr_git(cmd, &out, &size, deadline) && out && size && size <= (1 << 20) &&
+        !memchr(out, 0, size)) {
+        size_t at = 0;
+        while (at < size && sy_now_ms() < deadline) {
+            const char *row = out + at;
+            long n = tx_chr(row, size - at, '\n');
+            if (n < 0) break;
+            at += n + 1;
+            if (!n || row[0] != '|' || row[n - 1] != '|' || tx_fields(row, n, '|') != 11 ||
+                !dr_audit_field(row, n, 3, key)) continue;
+            if (++seen != 1 || !dr_audit_field(row, n, 2, origin->gate) ||
+                !dr_audit_field(row, n, 4, origin->tree)) { seen = 0; break; }
+        }
+        valid = seen == 1 && at == size && sy_now_ms() < deadline;
+    }
+    mm_free(out);
+    return valid;
+}
+
+static int dr_audit_chain(const unsigned char *rows, long size, const char *key,
+                          const DrRow *origin, long deadline) {
+    char previous[65];
+    memset(previous, '0', 64);
+    previous[64] = 0;
+    int seen = 0;
+    long at = 0;
+    while (at < size && sy_now_ms() < deadline) {
+        const char *row = (const char *)rows + at;
+        long n = tx_chr(row, size - at, '\n'), digest, width;
+        if (n <= 0 || memchr(row, 0, n) || tx_fields(row, n, '\t') != 9) return 0;
+        at += n + 1;
+        if (!dr_one(row, n, 2, origin->top)) continue;
+        char input[2400], actual[65];
+        if (tx_field(row, n, '\t', 8, &digest, &width) || digest < 1 || width != 64 ||
+            cx_fmt(input, sizeof input, "%s\t%.*s", previous, (int)digest - 1, row) ||
+            sy_sha256_hex(input, strlen(input), actual) || !tx_same(actual, 64, row + digest, width) ||
+            tx_copy(previous, sizeof previous, actual, 64)) return 0;
+        if (tx_eqz(actual, key) && (!dr_one(row, n, 0, "DEFERRED") || ++seen != 1)) return 0;
+    }
+    return at == size && seen == 1 && sy_now_ms() < deadline;
+}
+
+static int dr_original_scope(const char *root, const char *common, const char *version,
+                             const char *tip, const char *key, const DrRow *origin,
+                             const unsigned char *rows, long size, long deadline) {
+    if (!dr_path_scope(root, common, version, origin->top, deadline)) return DR_ANCHOR_NORMAL;
+    char prefix[1100];
+    sy_stat_t st;
+    if (!tx_eqz(version, "0.1.16") ||
+        cx_fmt(prefix, sizeof prefix, "%s/.claude/worktrees/", root) ||
+        !tx_prefix(origin->top, strlen(origin->top), prefix, strlen(prefix))) return DR_ANCHOR_NONE;
+    const char *leaf = origin->top + strlen(prefix);
+    if (leaf[0] != 'w' || !own_agent_leaf(leaf) || sy_lstat(origin->top, &st) != -ENOENT ||
+        !dr_no_adoption(common, prefix, origin->top, deadline) ||
+        !dr_audit_key(root, tip, key, origin, deadline) ||
+        !dr_audit_chain(rows, size, key, origin, deadline)) return DR_ANCHOR_NONE;
+    return DR_ANCHOR_AUDIT;
+}
+
+/* Read-only admission for a DEFERRED anchor, with the same scope checks as retirement. */
+int dr_original_anchor(const char *root, const char *common, const char *version,
+                       const char *tip, const char *key, long deadline) {
+    char ledger[1200];
+    unsigned char *rows = 0;
+    int64_t size = 0;
+    DrRow origin = {0};
+    if (!dr_hex(key, 64) || cx_fmt(ledger, sizeof ledger, "%s/unisacc-deferred-gates.tsv", common) ||
+        dr_read(ledger, &rows, &size) != 1) return 0;
+    int valid = !dr_find(rows, size, key, &origin) && origin.found && !origin.verified && !origin.bad_digest &&
+                dr_original_scope(root, common, version, tip, key, &origin, rows, size, deadline);
+    mm_free(rows);
+    return valid;
 }
 
 static int dr_ancestor(const char *root, const char *commit, const char *tip, long deadline) {
@@ -433,8 +545,9 @@ static const char *dr_bind(const char *root, const char *common, const char *key
     reason = "verified-gate-mismatch";
     if (!tx_eqz(origin.gate, proof.gate)) goto done;
     reason = "ledger-anchor-invalid";
-    if (dr_path_scope(root, common, version, origin.top, deadline) ||
-        (!tx_eqz(origin.top, proof.top) && dr_path_scope(root, common, version, proof.top, deadline))) goto done;
+    int anchor = dr_original_scope(root, common, version, tip, key, &origin, rows, size, deadline);
+    if (!anchor || ((anchor == DR_ANCHOR_AUDIT || !tx_eqz(origin.top, proof.top)) &&
+                    dr_path_scope(root, common, version, proof.top, deadline))) goto done;
     reason = "verified-witness-unbound";
     if (!dr_witness(rows, &proof)) goto done;
     reason = "verified-commit-unlanded";
