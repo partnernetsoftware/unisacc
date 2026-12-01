@@ -4509,7 +4509,39 @@ static long mg_output_tail(const char *path, char *out, long cap) {
     return n;
 }
 
-static int mg_lane_qualify(const char *root, const char *wt, const char *gd, const char *tree) {
+static int mg_qualified_prefix(const char *path, const char *binding, char ids[][128], int count) {
+    unsigned char *data = 0;
+    int64_t size = 0;
+    sy_stat_t st;
+    if (sy_lstat(path, &st) || st.kind != 'f' || sy_read_file(path, &data, &size, 10000)) return 0;
+    long at = strlen(binding);
+    int n = 0;
+    if (tx_prefix((char *)data, size, binding, at)) {
+        while (n < count && at < size) {
+            long width = tx_chr((char *)data + at, size - at, '\n');
+            if (width < 0 || !tx_same((char *)data + at, width, ids[n], strlen(ids[n]))) break;
+            n++;
+            at += width + 1;
+        }
+        if (at != size) n = 0;
+    }
+    mm_free(data);
+    return n;
+}
+
+static int mg_save_qualified(const char *path, const char *binding, char ids[][128], int count) {
+    char record[10000];
+    if (cx_fmt(record, sizeof record, "%s", binding)) return 1;
+    size_t used = strlen(record);
+    for (int i = 0; i < count; i++) {
+        if (cx_fmt(record + used, sizeof record - used, "%s\n", ids[i])) return 1;
+        used += strlen(record + used);
+    }
+    return sy_write_atomic(path, record, used, 0600);
+}
+
+static int mg_lane_qualify(const char *root, const char *wt, const char *gd, const char *tree,
+                           const char *merge_key) {
     char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
     if (cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product) ||
         cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) || cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", wt) ||
@@ -4554,7 +4586,14 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
         return 1;
     }
     np_free(&r);
-    if (nr) {
+    char receipt[PW + 64], binding[160];
+    if (cx_fmt(receipt, sizeof receipt, "%s/unisacc-merge-qualified.tsv", gd) ||
+        cx_fmt(binding, sizeof binding, "MERGE_BATCH_PASSES_V1\t%s\t%s\n", merge_key ? merge_key : "-", tree))
+        return mg_lane_step_failed("qualify-receipt-path", 2);
+    int done = merge_key ? mg_qualified_prefix(receipt, binding, ids, nr) : 0;
+    for (int i = 0; i < done; i++)
+        printf("MERGE_QUALIFY_REUSED\tid=%s\ttree=%s\n", ids[i], tree);
+    if (nr > done) {
         char log[PW + 64], output[8192] = "";
         if (cx_fmt(log, sizeof log, "%s/qualify-prepare.log", mg_tmp))
             return mg_lane_step_failed("qualify-prepare-path", 2);
@@ -4577,15 +4616,71 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
                    rc ? rc : 2, prod, tail[0] ? tail : "-");
             return 1;
         }
+        v[14] = "--prepare-kit";
+        for (int attempt = 1; ; attempt++) {
+            printf("MERGE_QUALIFY_BEGIN\tphase=kit-prepare\tbound_s=55\tattempt=%d\n", attempt);
+            fflush(stdout);
+            launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+            rc = r.residue ? 125 : r.timed_out ? 124 : launch ? 2 : r.rc;
+            n = mg_output_tail(log, output, sizeof output);
+            if (n) fwrite(output, 1, (size_t)n, stdout);
+            if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+            np_free(&r);
+            static const char kit[] = "MERGE_KIT_PREPARE\tstatus=PREPARED\n";
+            if (!rc && tx_suffix(output, n, kit, sizeof kit - 1)) break;
+            if (!rc) rc = 2;
+            printf("MERGE_KIT_PREPARE\tstatus=UNKNOWN\tattempt=%d\trc=%d\n", attempt, rc);
+            if (attempt < 3 && (rc == 124 || rc == 142)) continue;
+            char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
+            clean(tail);
+            printf("MERGE_HINT\tlane-batch-qualification-step-failed\tphase=kit-prepare\tbound_s=55\tattempts=%d"
+                   "\trc=%d\tenv=inherited\tcmd=sh %s tools/register.cx -- --qualify-tree --prepare-kit\ttail=%s\n",
+                   attempt, rc, prod, tail[0] ? tail : "-");
+            return 1;
+        }
     }
-    for (int i = 0; i < nr; i++) {
-        char log[PW + 64], output[8192] = "", pass[240];
+    for (int i = done; i < nr; i++) {
+        char log[PW + 64], stage[PW + 64], output[8192] = "", pass[240], prepared[240];
         if (cx_fmt(log, sizeof log, "%s/qualify-%d.log", mg_tmp, i) ||
             cx_fmt(pass, sizeof pass, "REGISTER_LAYOUT_SELFTEST\tid=%s\tstatus=PASS\t", ids[i]) ||
             cx_fmt(summary, sizeof summary, "REGISTER_QUALIFY_TREE\ttree=%s\tids=1\tbad=0\n", tree))
             return mg_lane_step_failed("qualify-verdict", 2);
         char *v[] = {"env", genv, wenv, ienv, "sh", "-c", (char *)mg_capture, "devsvc-qualify", log,
-                     "sh", prod, "tools/register.cx", "--", "--qualify-tree", (char *)tree, ids[i], 0};
+                     "sh", prod, "tools/register.cx", "--", "--qualify-tree", (char *)tree,
+                     "--prepare-layout", ids[i], stage, 0};
+        for (int p = 0; p < 2; p++) {
+            const char *phase = p ? "prepare-materials" : "prepare-layout";
+            const char *mark = p ? "REGISTER_BATCH_PREPARED" : "REGISTER_BATCH_LAYOUT";
+            if (cx_fmt(prepared, sizeof prepared, "%s\ttree=%s\tid=%s\n", mark, tree, ids[i]))
+                return mg_lane_step_failed("qualify-verdict", 2);
+            v[15] = p ? "--prepare-batch" : "--prepare-layout";
+            for (int attempt = 1; ; attempt++) {
+                if (!p && cx_fmt(stage, sizeof stage, "%s/batch-%d-%d", mg_tmp, i, attempt))
+                    return mg_lane_step_failed("qualify-layout-path", 2);
+                printf("MERGE_QUALIFY_BEGIN\tphase=%s\tid=%s\tbound_s=55\tattempt=%d\n", phase, ids[i], attempt);
+                fflush(stdout);
+                launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
+                int rc = r.residue ? 125 : r.timed_out ? 124 : launch ? 2 : r.rc;
+                long n = mg_output_tail(log, output, sizeof output);
+                good = !rc && tx_suffix(output, n, prepared, strlen(prepared));
+                if (n) fwrite(output, 1, (size_t)n, stdout);
+                if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+                np_free(&r);
+                if (good) break;
+                if (attempt < 3 && (rc == 124 || rc == 142)) {
+                    if (!p && sy_remove_all(stage) && sy_exists(stage) != 0)
+                        return mg_lane_step_failed("qualify-layout-cleanup", 2);
+                    continue;
+                }
+                char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
+                clean(tail);
+                printf("MERGE_HINT\tlane-batch-qualification-step-failed\tphase=%s\tid=%s\tbound_s=55\tattempts=%d\trc=%d"
+                       "\tenv=inherited\tcmd=sh %s tools/register.cx -- --qualify-tree %s %s %s %s\ttail=%s\n",
+                       phase, ids[i], attempt, rc ? rc : 2, prod, tree, v[15], ids[i], stage, tail[0] ? tail : "-");
+                return 1;
+            }
+        }
+        v[15] = "--run-batch";
         printf("MERGE_QUALIFY_BEGIN\tphase=batch\tid=%s\tbound_s=55\n", ids[i]);
         fflush(stdout);
         launch = np_run(v, wt, 0, 55, &r, why, sizeof why);
@@ -4599,10 +4694,16 @@ static int mg_lane_qualify(const char *root, const char *wt, const char *gd, con
             char *tail = n ? output + (n > 600 ? n - 600 : 0) : launch ? why : output;
             clean(tail);
             printf("MERGE_HINT\tlane-batch-qualification-failed\tid=%s\trc=%d\tbound_s=55\tenv=inherited"
-                   "\tphase=batch\tcmd=sh %s tools/register.cx -- --qualify-tree %s %s\ttail=%s\n",
-                   ids[i], rc ? rc : 2, prod, tree, ids[i], tail[0] ? tail : "-");
+                   "\tphase=batch\tcmd=sh %s tools/register.cx -- --qualify-tree %s --run-batch %s %s\ttail=%s\n",
+                   ids[i], rc ? rc : 2, prod, tree, ids[i], stage, tail[0] ? tail : "-");
             return 1;
         }
+        if (merge_key) {
+            int saved = mg_save_qualified(receipt, binding, ids, i + 1);
+            printf("MERGE_QUALIFY_PROGRESS\tid=%s\ttree=%s\tstatus=%s\n",
+                   ids[i], tree, saved ? "unavailable" : "saved");
+        }
+        if (sy_remove_all(stage)) return mg_lane_step_failed("qualify-layout-cleanup", 2);
     }
     return 0;
 }
@@ -5048,7 +5149,7 @@ static int mg_lane_derive(const char *root, const char *rd, const char *lane_br,
     }
     if (new_tool) {
         if (mg_lane_precommit(root, wt, gd)) return 1;
-        if (mg_lane_qualify(root, wt, gd, tree)) return 1;
+        if (mg_lane_qualify(root, wt, gd, tree, enabled ? key : 0)) return 1;
         char checked[64];
         step_rc = mg_git(rd, write, checked, sizeof checked);
         chomp(checked);

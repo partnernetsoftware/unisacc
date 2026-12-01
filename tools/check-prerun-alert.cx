@@ -1,0 +1,67 @@
+/* tools/check-prerun-alert.cx -- product check (prerun-drive): a red stop is loud.
+ *   sh ./unisacc.com tools/check-prerun-alert.cx [-- --mutate noalert]
+ * A failing mock window must print PRERUN_STOP_ALERT on stdout and write STOP.alert (nproc and loadavg
+ * running/total) in the run dir. Split from tools/check-prerun-pack.cx to stay inside the batch bound cold.
+ * Ends: CHECK_PRERUN_ALERT<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.ckrun
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use mem.bytes
+#pragma cx use text.text
+
+#define CPA_PW 4400
+#define CPA_OUT 32768
+
+static int cpa_has(const char *b, size_t n, const char *s) {
+    size_t sl = strlen(s);
+    for (size_t i = 0; i + sl <= n; i++) if (mm_same(b + i, s, sl)) return 1;
+    return 0;
+}
+
+static int cpa_refuse(const char *why, const char *detail) {
+    printf("CHECK_PRERUN_ALERT\tREFUSE\treason=%s\tdetail=%s\n", why, detail ? detail : "-");
+    fprintf(stderr, "CHECK_PRERUN_ALERT\tREFUSE\treason=%s\tdetail=%s\n", why, detail ? detail : "-");
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    char cwd[CPA_PW], base[CPA_PW], work[CPA_PW], out[CPA_OUT], cmd[8192];
+    int mut_noalert = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc) {
+            i++;
+            if (!strcmp(argv[i], "noalert")) mut_noalert = 1;
+            else return cpa_refuse("usage-unknown-mutation", argv[i]);
+        } else printf("CHECK_PRERUN_ALERT\tNOTE\tignored-argument=%s\n", argv[i]);
+    }
+    if (!getcwd(cwd, sizeof cwd)) return cpa_refuse("getcwd", "-");
+    if (sr_default("check-prerun-alert", base, sizeof base)) return cpa_refuse("sr_default-session-root", getenv("TMPDIR") ? getenv("TMPDIR") : "TMPDIR-unset");
+    if (mkdir(base, 0700) != 0 && errno != EEXIST) return cpa_refuse("mkdir-session-base", base);
+    if (cx_fmt(work, sizeof work, "%s/cpa-%d", base, (int)getpid())) return cpa_refuse("work-path-bound", base);
+    if (mkdir(work, 0700) != 0 && errno != EEXIST) return cpa_refuse("mkdir-work", work);
+    char sdir[CPA_PW], sids[CPA_PW], smock[CPA_PW], ap[CPA_PW];
+    cx_fmt(sdir, sizeof sdir, "%s/stop", work);
+    cx_fmt(sids, sizeof sids, "%s/sids", work);
+    cx_fmt(smock, sizeof smock, "%s/smock.sh", work);
+    cx_write(sids, "s1\n", 3);
+    const char *ms = "#!/bin/sh\nout=$5\nprintf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' > \"$out\"\n"
+                     "printf 's1\\tproduct-qualification\\tFAIL\\t1\\taaa\\t10\\t1.0\\t0\\tx\\n' >> \"$out\"\nexit 1\n";
+    cx_write(smock, ms, strlen(ms));
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0", cwd, cwd, sids, sdir);
+    int prc = ckk_sh("check-prerun-alert", cmd, out, CPA_OUT);
+    if (prc != 0) printf("CHECK_PRERUN_ALERT\tPLAN_RC\trc=%d\tout=%.200s\n", prc, out);
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
+           cwd, cwd, work, sdir, smock);
+    int src = ckk_sh("check-prerun-alert", cmd, out, CPA_OUT);
+    cx_fmt(ap, sizeof ap, "%s/STOP.alert", sdir);
+    size_t an = 0;
+    char *ab = mut_noalert ? 0 : (char *)cx_read(ap, &an);
+    ck(src != 0 && ckk_has(out, CPA_OUT, "PRERUN_STOP_ALERT\trc=") && ab && cpa_has(ab, an, "\tnproc=") && cpa_has(ab, an, "\tloadavg_running_total="),
+       "stop-alert-loud: a red stop prints PRERUN_STOP_ALERT and writes STOP.alert with nproc and loadavg running/total");
+    free(ab);
+    printf("CHECK_PRERUN_ALERT\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

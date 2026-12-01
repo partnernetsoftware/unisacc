@@ -4,6 +4,7 @@
 #pragma cx use sys.env
 #pragma cx use sys.fs
 #pragma cx use sys.posix
+#pragma cx use sys.time
 #pragma cx use mem.heap
 
 static int digit(unsigned char c) { return c >= '0' && c <= '9'; }
@@ -241,6 +242,57 @@ static int check_prefreeze(const char *path) {
     return refused;
 }
 
+/* The structural stage is only meaningful before freeze. An expired row is
+ * still a freeze, just as in prepush. The final publication checks remain
+ * available during freeze and retain their strict rules. */
+static const char *prefreeze_blocker(const char *path) {
+    int exists = sy_exists(path);
+    if (!exists) return 0;
+    sy_stat_t st;
+    unsigned char *input = 0;
+    int64_t size = 0;
+    const char *reason = 0;
+    if (exists < 0 || sy_lstat(path, &st) || st.kind != 'f' ||
+        sy_read_file(path, &input, &size, 1 << 16)) return "unreadable-freeze-table";
+    if (!input || memchr(input, 0, size)) reason = "malformed-freeze";
+    const char *end = input ? (const char *)input + size : 0;
+    for (const char *line = (const char *)input; !reason && line < end;) {
+        const char *nl = memchr(line, '\n', end - line);
+        const char *last = nl ? nl : end;
+        const char *next = nl ? nl + 1 : end;
+        if (last > line && last[-1] == '\r') last--;
+        trim(&line, &last);
+        if (line < last && *line != '#') {
+            const char *fields[5], *ends[5];
+            const char *start = line;
+            for (int i = 0; i < 5; i++) {
+                fields[i] = start;
+                const char *tab = memchr(start, '\t', last - start);
+                ends[i] = tab ? tab : last;
+                if (start == ends[i] || !!tab != (i < 4)) {
+                    reason = "malformed-freeze";
+                    break;
+                }
+                start = tab ? tab + 1 : last;
+            }
+            if (!reason) {
+                long deadline = 0;
+                if (ends[1] - fields[1] != 40 || strspn(fields[1], "0123456789abcdef") != 40 ||
+                    ends[3] - fields[3] > 18) reason = "malformed-freeze";
+                for (const char *p = fields[3]; !reason && p < ends[3]; p++) {
+                    if (!digit(*p)) reason = "malformed-freeze";
+                    else deadline = deadline * 10 + (*p - '0');
+                }
+                if (!reason) reason = !deadline ? "malformed-freeze" :
+                    deadline > sy_wall_s() ? "active-freeze" : "expired-freeze";
+            }
+        }
+        line = next;
+    }
+    mm_free(input);
+    return reason;
+}
+
 int main(int argc, char **argv) {
     static const char usage[] = "usage: release-notes-preflight --version VER [--root DIR] [--pre-freeze]\n";
     const char *version = 0, *root = ".";
@@ -265,7 +317,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s", usage);
         return 2;
     }
-    if (pre_freeze) return check_prefreeze(notes) ? 1 : 0;
+    if (pre_freeze) {
+        char freeze[4400];
+        if (cx_fmt(freeze, sizeof freeze, "%s/build/freeze.tsv", root))
+            return report(0, "freeze-state", "unreadable-freeze-table");
+        const char *blocked = prefreeze_blocker(freeze);
+        if (blocked) return report(0, "freeze-state", blocked);
+        return check_prefreeze(notes) ? 1 : 0;
+    }
     int refused = check_notes(notes);
     refused += report(scan_evidence(evidence), "evidence-filenames", "unsafe-name-or-unreadable-directory");
     return refused ? 1 : 0;
