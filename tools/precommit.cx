@@ -3075,6 +3075,8 @@ static int dg_owner_is_integrator(const char *s, long l) {
 
 static int dg_lane_owns_check(const char *branch) { return own_agent_lane(branch); }
 
+static const char dg_inventory[] = "tools-compile-inventory";
+
 static int dg_lane_names(const char *anchor, long size, const char *paths, long pn, char *out, long cap) {
     int fit = 1;
     for (long at = 0; at < size;) {
@@ -3243,6 +3245,51 @@ static void pc_detect_lane_sync(void) {
     if (path) mm_free(path);
 }
 
+static const char *dg_inventory_row(const char *policy, long size, long *width) {
+    static const char prefix[] = "tools-compile-inventory\t";
+    for (long at = 0; at < size;) {
+        const char *row = policy + at;
+        long e = tx_chr(row, size - at, '\n'), n = e < 0 ? size - at : e;
+        if (tx_prefix(row, n, prefix, sizeof prefix - 1)) {
+            *width = n;
+            return row;
+        }
+        at += n + 1;
+    }
+    return 0;
+}
+
+/* Keep the fork policy and take only a missing inventory row from the same
+ * trusted integration ref. The lane index and worktree cannot supply it. */
+static char *dg_complete_inventory_policy(char *anchor, long *n, const char *ref) {
+    long width = 0;
+    if (dg_inventory_row(anchor, *n, &width)) return anchor;
+    char spec[160];
+    if (cx_fmt(spec, sizeof spec, "%s:exec/facts/derive.tsv", ref)) return anchor;
+    char *v[] = {"git", "show", spec, 0};
+    long size = 0, owner, length;
+    char *policy = slurp_run(v, &size);
+    const char *row = policy ? dg_inventory_row(policy, size, &width) : 0;
+    if (row && !tx_field(row, width, '\t', 8, &owner, &length) &&
+        dg_owner_is_integrator(row + owner, length)) {
+        long at = *n + (anchor[*n - 1] != '\n'), end = at + width + 1;
+        char *expanded = mm_grow(anchor, (size_t)(end + 1));
+        if (!expanded) {
+            mm_free(anchor);
+            mm_free(policy);
+            return 0;
+        }
+        expanded[at - 1] = '\n';
+        mm_copy(expanded + at, (size_t)(end + 1 - at), row, (size_t)width);
+        expanded[end - 1] = '\n';
+        expanded[end] = 0;
+        anchor = expanded;
+        *n = end;
+    }
+    mm_free(policy);
+    return anchor;
+}
+
 static char *dg_read_anchor_derive(const char *branch, long *out_n) {
     if (pc_lane_sync_oid[0]) {
         char spec[128];
@@ -3280,7 +3327,7 @@ static char *dg_read_anchor_derive(const char *branch, long *out_n) {
                     *out_n = sn;
                     if (registered)
                         sy_eprintf("PRECOMMIT_DERIVE_ANCHOR\tbranch=%s\tref=%s\n", branch, bases[i]);
-                    return sb;
+                    return dg_complete_inventory_policy(sb, out_n, bases[i]);
                 }
                 if (sb) mm_free(sb);
             }
@@ -3338,7 +3385,7 @@ static int dg_check_window_derive_tamper(const char *cur_branch, const char *anc
     return blocked;
 }
 
-static int derive_gate(int lane_manifest, int *deferred_cxlib) {
+static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxlib) {
     const char *wt = sy_env("GIT_WORK_TREE");
     char dp[1200], tp[1200], cur_branch[160];
     size_t dn = 0;
@@ -3409,6 +3456,12 @@ static int derive_gate(int lane_manifest, int *deferred_cxlib) {
         if (dex < 0 || tex < 0) {
             mm_free(allz);
             if (adz) mm_free(adz);
+            return 1;
+        }
+        if (lane_inventory > 0 && (dex == 0 || tex == 0)) {
+            sy_eprintf("precommit: BLOCKED lane-manifest-policy-missing gate=%s\n", dg_inventory);
+            mm_free(allz);
+            mm_free(adz);
             return 1;
         }
         if (!plan_dir && freeze_window_active() && sy_exists("cxroot.tsv") != 1) {
@@ -3489,6 +3542,10 @@ static int derive_gate(int lane_manifest, int *deferred_cxlib) {
         if (lane && !blocked) blocked += dg_lane_names(anc, ancn, allz, alln, defer_only, sizeof defer_only);
         if (lane_manifest && !dg_lane_has_name(defer_only, "tables-gen")) {
             sy_eprintf("precommit: BLOCKED lane-manifest-policy-missing gate=tables-gen\n");
+            blocked++;
+        }
+        if (lane_inventory > 0 && !dg_lane_has_name(defer_only, dg_inventory)) {
+            sy_eprintf("precommit: BLOCKED lane-manifest-policy-missing gate=%s\n", dg_inventory);
             blocked++;
         }
         mm_free(anc);
@@ -5803,7 +5860,7 @@ int main(int argc, char **argv) {
     { int b0 = blocked; blocked += freeze_gate(); if (blocked > b0) pc_mark_block("freeze", "freeze-window"); }
     { int b0 = blocked; blocked += ledger_gate(); if (blocked > b0) pc_mark_block("ledger", "ledger-format"); }
     int deferred_cxlib = 0;
-    { int b0 = blocked; blocked += derive_gate(lane_manifest, &deferred_cxlib); if (blocked > b0) pc_mark_block("derive", "derived-table-drift"); }
+    { int b0 = blocked; blocked += derive_gate(lane_manifest, lane_inventory, &deferred_cxlib); if (blocked > b0) pc_mark_block("derive", "derived-table-drift"); }
     { int b0 = blocked; blocked += ext_pin_staged_gate(plan_dir); if (blocked > b0) pc_mark_block("ext-pin", "ext-pin-refused"); }
     if (!plan_dir) gt_line();
     if (!staged) { pt_total(pc_times_t0, "precommit", blocked); sy_printf("PRECOMMIT\tstaged_cx=0\tblocked=%d\n", blocked); if (blocked) pc_emit_gate_fail(); return blocked ? 1 : 0; }
