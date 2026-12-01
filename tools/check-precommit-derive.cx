@@ -477,12 +477,14 @@ static int cpd_verified_row(const char *entry, int bad_writer) {
     return ck_failures() ? 1 : 0;
 }
 
-static int cpd_lane_sync(const char *entry) {
+static int cpd_lane_sync(const char *entry, int alias) {
     long t0 = sy_now_ms();
     char tmp[512], cwd[CPD_PW], path[CPD_PW], cmd[10000], out[CPD_OUT], invoke[CPD_PW];
     const char *header = "| id | ver | goal | owner | branch | state | waits_on | last_sha |\n"
                          "| --- | --- | --- | --- | --- | --- | --- | --- |\n";
-    const char *lane = "| V16-sync | v0.1.16 | local task | alice | w/alice-sync | DOING | - | - |\n";
+    const char *branch = alias ? "w/alice" : "w/alice-sync";
+    const char *lane = alias ? "| V16-sync | v0.1.16 | local task | alice | v/alice | DOING | - | - |\n" :
+                               "| V16-sync | v0.1.16 | local task | alice | w/alice-sync | DOING | - | - |\n";
     const char *incoming = "| V16-other | v0.1.16 | integrated task | bob | w/bob-other | DONE | - | - |\n";
     const char *policy =
         "version-map\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/version-map.tsv\ttests/manifests/*\t1\t20\tintegrator\n";
@@ -495,7 +497,7 @@ static int cpd_lane_sync(const char *entry) {
     char roster[1024], table[CPD_PW];
     if (cx_fmt(path, sizeof path, "%s/plans/v01x-units.md", tmp) ||
         cx_write(path, header, strlen(header)) ||
-        cx_fmt(cmd, sizeof cmd, "cd '%s' && git add plans && git commit -qm base && git branch v0.1.16 && git switch -qc w/alice-sync", tmp))
+        cx_fmt(cmd, sizeof cmd, "cd '%s' && git add plans && git commit -qm base && git branch v0.1.16 && git switch -qc '%s'", tmp, branch))
         cpd_abort("sync-main-base");
     cpd_sh(cmd, out);
     if (cx_fmt(roster, sizeof roster, "%s%s", header, lane) || cx_write(path, roster, strlen(roster)) ||
@@ -511,8 +513,8 @@ static int cpd_lane_sync(const char *entry) {
         cx_fmt(table, sizeof table, "%s/tests/tools-compile-sources.tsv", tmp) || cx_write(table, "tools/archive-refs-exempt.cx\tregular\n", 37) ||
         cx_fmt(cmd, sizeof cmd,
            "cd '%s' && git add plans exec build tools tests && git commit -qm version && "
-           "git update-ref refs/remotes/origin/v0.1.16 HEAD && git switch -q w/alice-sync && git merge --no-edit origin/v0.1.16 2>&1",
-           tmp)) cpd_abort("sync-version-parent");
+           "git update-ref refs/remotes/origin/v0.1.16 HEAD && git switch -q '%s' && git merge --no-edit origin/v0.1.16 2>&1",
+           tmp, branch)) cpd_abort("sync-version-parent");
     int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
     ck(rc == 1 && ckk_has(out, CPD_OUT, "CONFLICT (content): Merge conflict in plans/v01x-units.md"),
        "lane-sync-has-real-roster-conflict");
@@ -529,15 +531,21 @@ static int cpd_lane_sync(const char *entry) {
                "git add build/version-map.tsv && GIT_EDITOR=true git merge --continue 2>&1", tmp)) cpd_abort("sync-owned-control");
     rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
     if (out[0]) fputs(out, stdout);
-    ck(rc != 0 && ckk_has(out, CPD_OUT, "derived-owner-refused branch=w/alice-sync path=build/version-map.tsv"),
+    char named[160];
+    if (cx_fmt(named, sizeof named, "derived-owner-refused branch=%s path=build/version-map.tsv", branch))
+        cpd_abort("sync-owner-receipt");
+    ck(rc != 0 && ckk_has(out, CPD_OUT, named),
        "lane-sync-still-refuses-edited-generated-output");
     if (!rc) cpd_abort("sync-unexpected-land");
     if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git restore --source=MERGE_HEAD --staged --worktree -- build/version-map.tsv && "
                "GIT_EDITOR=true git merge --continue 2>&1", tmp)) cpd_abort("sync-continue");
     rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
     if (out[0]) fputs(out, stdout);
-    ck(rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_SYNC_PARENT\tbranch=w/alice-sync\tref=refs/remotes/origin/v0.1.16") &&
-       !ckk_has(out, CPD_OUT, "lane-tool-compile-fact-missing"), "lane-sync-continue-accepts-exact-integrated-tool");
+    if (cx_fmt(named, sizeof named, "PRECOMMIT_SYNC_PARENT\tbranch=%s\tref=refs/remotes/origin/v0.1.16", branch))
+        cpd_abort("sync-parent-receipt");
+    ck(rc == 0 && ckk_has(out, CPD_OUT, named) &&
+       !ckk_has(out, CPD_OUT, "lane-tool-compile-fact-missing"),
+       alias ? "canonical-lane-uses-registered-legacy-alias" : "lane-sync-continue-accepts-exact-integrated-tool");
     if (cx_fmt(cmd, sizeof cmd, "cd '%s' && test \"$(git rev-parse HEAD^2)\" = \"$(git rev-parse origin/v0.1.16)\" && "
                "git show HEAD:plans/v01x-units.md | grep -q 'V16-other' && git show HEAD:plans/v01x-units.md | grep -q V16-sync",
                tmp)) cpd_abort("sync-history");
@@ -548,8 +556,8 @@ static int cpd_lane_sync(const char *entry) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 1 && tx_eqz(argv[1], "--lane-sync"))
-        return cpd_lane_sync(argc == 3 && argv[2][0] == '/' ? argv[2] : 0);
+    if (argc > 1 && (tx_eqz(argv[1], "--lane-sync") || tx_eqz(argv[1], "--lane-sync-owner-alias")))
+        return cpd_lane_sync(argc == 3 && argv[2][0] == '/' ? argv[2] : 0, tx_eqz(argv[1], "--lane-sync-owner-alias"));
     if (argc > 1 && tx_eqz(argv[1], "--verified-row"))
         return cpd_verified_row(argc >= 3 && argv[2][0] == '/' ? argv[2] : 0, argc == 4 && tx_eqz(argv[3], "--bad-writer"));
     if (argc > 1 && tx_eqz(argv[1], "--r1b")) return cpd_run_r1b();
