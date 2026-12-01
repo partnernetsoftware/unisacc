@@ -1,0 +1,302 @@
+/* Release tooling contract: inventory, retention locks, and receipts on a fake cache. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sysx.processcore
+#pragma cx use cxlib.ckassert
+
+#define HEADER "slot\tversion\tclass\tstate\tnote\n"
+#define PUBLIC "\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80"
+#define FREEZE "# candidate_sid\tbase_commit\towner\tdeadline_epoch_s\tpaths\n"
+#define LEASES "OK\taccept-trees\tn=0\n"
+
+static char tmp[4096], repo[4400], cache[4400], evidence[4400];
+static char eligible[4400], pinned[4400], newest[4400], lockpath[4400];
+static char tip[48], eligible_name[96], program[4400];
+
+static int dir(const char *root, const char *rel) {
+    char path[4400];
+    return cx_fmt(path, sizeof path, "%s/%s", root, rel) || sy_mkdir_all(path, 0700);
+}
+
+static int put(const char *root, const char *rel, const char *text, int mode) {
+    char path[4400];
+    return cx_fmt(path, sizeof path, "%s/%s", root, rel) ||
+        sy_write_file(path, text, strlen(text), mode);
+}
+
+static int git(char *a, char *b, char *c, char *d, char out[48]) {
+    char *args[] = {"/usr/bin/git", a, b, c, d, 0};
+    char *env[] = {"GIT_AUTHOR_NAME=fixture", "GIT_AUTHOR_EMAIL=fixture@example.invalid",
+                   "GIT_COMMITTER_NAME=fixture", "GIT_COMMITTER_EMAIL=fixture@example.invalid",
+                   "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", 0};
+    np_result r = {0};
+    char why[256];
+    int ok = !pc_run(args, repo, env, 6, &r, why, sizeof why, 1) && !r.rc && !r.residue;
+    if (ok && out) ok = r.outn == 41 && r.out[40] == '\n' &&
+        strspn(r.out, "0123456789abcdef") == 40 &&
+        !cx_fmt(out, 48, "%.40s", r.out);
+    if (!ok && r.err) fputs(r.err, stderr);
+    pc_free(&r);
+    return ok;
+}
+
+static int publish(const char *version) {
+    char tag[48], rel[128], readback[512];
+    return cx_fmt(tag, sizeof tag, "v%s", version) ||
+        cx_fmt(rel, sizeof rel, "release/evidence/%s", version) || dir(repo, rel) ||
+        cx_fmt(rel, sizeof rel, "release/evidence/%s/public-readback.txt", version) ||
+        cx_fmt(readback, sizeof readback,
+               "# public\n# public-readback tag=%s version=%s commit=%s CAND_SUMS_SHA=fixture\n"
+               "READBACK_STEP metadata PASS\nREADBACK_STEP tag PASS\nREADBACK_STEP asset-sha PASS\n",
+               tag, version, tip) || put(repo, rel, readback, 0600) ||
+        !git("tag", tag, tip, 0, 0);
+}
+
+static int setup(void) {
+    char line[64];
+    if (sy_mkdtemp(sy_tmpdir(), "check-release-cache-retain-", tmp, sizeof tmp) ||
+        cx_fmt(repo, sizeof repo, "%s/repo", tmp) ||
+        cx_fmt(cache, sizeof cache, "%s/cache", tmp) ||
+        dir(repo, "build") || dir(repo, "tools") || dir(cache, "prerun") ||
+        dir(cache, "chains/formal-v0112") || dir(cache, "e3cache") ||
+        put(repo, "build/freeze.tsv", FREEZE, 0600) ||
+        put(repo, "build/version-seq.tsv", HEADER
+            "100\t0.1.15\tfixture\t" PUBLIC "\t-\n"
+            "102\t0.1.12\tfixture\t" PUBLIC "\t-\n"
+            "101\t0.1.14\tfixture\t" PUBLIC "\t-\n"
+            "103\t0.1.16\tfixture\tunpublished\t-\n", 0600) ||
+        put(repo, "unisacc.com", "#!/bin/sh\nexec /bin/cat fixture-leases.tsv\n", 0700) ||
+        put(repo, "fixture-leases.tsv", LEASES, 0600) ||
+        put(repo, "tools/release-cache-retain-policy.tsv", "fact\tvalue\nadvisory_free_mib\t1073741823\n", 0600) ||
+        !git("init", "-q", "-b", "main", 0) || !git("add", ".", 0, 0, 0) ||
+        !git("commit", "-qm", "fixture base", 0, 0) || !git("rev-parse", "HEAD", 0, 0, tip) ||
+        publish("0.1.12") || publish("0.1.14") || publish("0.1.15") ||
+        !git("add", "release", 0, 0, 0) || !git("commit", "-qm", "fixture evidence", 0, 0) ||
+        cx_fmt(evidence, sizeof evidence, "%s/release/evidence/0.1.12", repo) ||
+        cx_fmt(eligible_name, sizeof eligible_name, "v0.1.12-%.9s", tip) ||
+        cx_fmt(pinned, sizeof pinned, "%s/prerun/v0.1.12-pinned", cache) ||
+        cx_fmt(newest, sizeof newest, "%s/prerun/v0.1.15-recent", cache) ||
+        cx_fmt(eligible, sizeof eligible, "%s/prerun/%s", cache, eligible_name) ||
+        cx_fmt(lockpath, sizeof lockpath, "%s/.prerun-run.lock", eligible) ||
+        cx_fmt(line, sizeof line, "%s\n", tip) || sy_mkdir(eligible, 0700) ||
+        sy_mkdir(pinned, 0700) || sy_mkdir(newest, 0700) ||
+        put(eligible, "frozen-source.rev", line, 0600) ||
+        put(eligible, "run.done", "status\tDONE\n", 0600) ||
+        put(eligible, ".prerun-run.lock", "", 0600) ||
+        put(pinned, ".no-purge", "", 0600) || put(pinned, "payload", "fixture pin\n", 0600) ||
+        put(cache, "e3cache/opaque.plan", "fixture e3\n", 0600)) return 0;
+    return 1;
+}
+
+static int run(char *mode, char *option, char *arg, int rc, const char *need, const char *also) {
+    char *with[] = {program, mode, option, repo, arg, "prerun", 0};
+    char *without[] = {program, mode, repo, arg, 0};
+    np_result r = {0};
+    char why[256];
+    int ok = !pc_run(option ? with : without, repo, 0, 12, &r, why, sizeof why, 1) &&
+        r.rc == rc && r.out && strstr(r.out, need) && (!also || strstr(r.out, also)) && !r.residue;
+    if (!ok && r.out) fputs(r.out, stderr);
+    if (!ok && r.err) fputs(r.err, stderr);
+    pc_free(&r);
+    return ok;
+}
+
+static int receipt_found(void) {
+    sy_dir_t d;
+    if (sy_dir_open(&d, evidence)) return 0;
+    int next, count = 0;
+    while ((next = sy_dir_next(&d)) == 1) {
+        if (strncmp(d.name, "cache-retention-", 16)) continue;
+        char p[4400], expected[128], header[128], row[512], extra[8];
+        if (cx_fmt(p, sizeof p, "%s/%s", evidence, d.name) ||
+            cx_fmt(expected, sizeof expected, "prerun/%s", eligible_name)) break;
+        FILE *in = fopen(p, "r");
+        if (!in) break;
+        int two_rows = fgets(header, sizeof header, in) && fgets(row, sizeof row, in) &&
+            !fgets(extra, sizeof extra, in) && !ferror(in);
+        if (fclose(in)) break;
+        if (!two_rows || strcmp(header, "path\tbytes\treason\tversion\tevidence_revision\n")) continue;
+        char *bytes = strchr(row, '\t');
+        char *reason = bytes ? strchr(bytes + 1, '\t') : 0;
+        char *version = reason ? strchr(reason + 1, '\t') : 0;
+        char *commit = version ? strchr(version + 1, '\t') : 0;
+        if (!commit) continue;
+        *bytes++ = *reason++ = *version++ = *commit++ = 0;
+        if (!strcmp(row, expected) && *bytes && strlen(bytes) == strspn(bytes, "0123456789") &&
+            !strcmp(reason, "published-old-completed") && !strcmp(version, "0.1.12") &&
+            strlen(commit) == 41 && commit[40] == '\n' &&
+            strspn(commit, "0123456789abcdef") == 40) count++;
+    }
+    return !sy_dir_close(&d) && next == 0 && count == 1;
+}
+
+#define FRESH_SNAP "aaaaaaaaaa-11111111"
+#define STALE_SNAP "bbbbbbbbbb-22222222"
+#define HELD_SNAP "cccccccccc-33333333"
+#define PIN_SNAP "dddddddddd-44444444"
+static char snap[4400], complete[80], snap_dir[4400], chain_lock[4400], snap_lock[4400];
+
+static int age_snap(const char *name) {
+    char path[4400];
+    long past = sy_wall_s() - 172801;
+    return !cx_fmt(path, sizeof path, "%s/%s", snap, name) &&
+        !sy_utimes(path, past, 0, past, 0);
+}
+
+static int snap_setup(void) {
+    char record[256], chain[4400], pos[4400];
+    if (cx_fmt(snap, sizeof snap, "%s/chains/snap", cache) ||
+        cx_fmt(complete, sizeof complete, "%.10s-55555555", tip) ||
+        cx_fmt(snap_dir, sizeof snap_dir, "%s/%s", snap, complete) ||
+        cx_fmt(chain, sizeof chain, "%s/chains/formal-v0112/%s", cache, tip) ||
+        cx_fmt(chain_lock, sizeof chain_lock, "%s/chain-run.lock", chain) ||
+        cx_fmt(snap_lock, sizeof snap_lock, "%s/" HELD_SNAP ".partial.lock", snap) ||
+        dir(cache, "chains/snap") || dir(snap, FRESH_SNAP ".partial") ||
+        dir(snap, STALE_SNAP ".partial") || dir(snap, HELD_SNAP ".partial") ||
+        dir(snap, PIN_SNAP ".partial") || sy_mkdir_all(chain, 0700) ||
+        sy_mkdir(snap_dir, 0700) ||
+        put(cache, "chains/.no-purge", "", 0600) || put(snap, ".no-purge", "", 0600) ||
+        put(snap, FRESH_SNAP ".partial.lock", "", 0600) ||
+        put(snap, STALE_SNAP ".partial.lock", "", 0600) ||
+        put(snap, HELD_SNAP ".partial.lock", "", 0600) ||
+        put(snap, PIN_SNAP ".partial.lock", "", 0600) ||
+        put(snap, PIN_SNAP ".partial/.no-purge", "", 0600) ||
+        put(snap, STALE_SNAP ".partial.archive", "old archive", 0600) ||
+        put(snap_dir, ".release-rev", tip, 0600) ||
+        cx_fmt(record, sizeof record, "chain-snap-v1\nrev=%s\n", tip) ||
+        put(snap_dir, ".chain-snap", record, 0600) ||
+        put(chain, "chain-run.lock", "", 0600) ||
+        cx_fmt(pos, sizeof pos, "tools_root=%s", snap_dir) ||
+        cx_fmt(record, sizeof record, "%s\n", pos) ||
+        put(chain, "chain-run.identity", record, 0600)) return 0;
+    return age_snap(STALE_SNAP ".partial") && age_snap(STALE_SNAP ".partial.archive") &&
+        age_snap(HELD_SNAP ".partial") && age_snap(PIN_SNAP ".partial/.no-purge") &&
+        age_snap(PIN_SNAP ".partial");
+}
+
+static int snap_result(char *option, char *destination, np_result *r) {
+    char *dry[] = {program, "--prune", repo, cache, "snap", 0};
+    char *unbound[] = {program, "--prune", option, repo, cache, "snap", 0};
+    char *bound[] = {program, "--prune", option, "--evidence-version", destination, repo, cache, "snap", 0};
+    char why[256];
+    return !pc_run(!option ? dry : destination ? bound : unbound, repo, 0, 12, r, why, sizeof why, 1) &&
+        !r->residue && r->out;
+}
+
+static int snap_line(const char *out, const char *name, const char *kind, const char *action) {
+    char prefix[256];
+    if (cx_fmt(prefix, sizeof prefix, "SNAP\t%s\tclass=%s\t", name, kind)) return 0;
+    long prefix_len = strlen(prefix), action_len = strlen(action);
+    for (const char *line = out; *line;) {
+        const char *end = strchr(line, '\n');
+        if (!end) break;
+        if (end - line > prefix_len + action_len &&
+            !memcmp(line, prefix, prefix_len) && end[-action_len - 1] == '\t' &&
+            !memcmp(end - action_len, action, action_len)) return 1;
+        line = end + 1;
+    }
+    return 0;
+}
+
+static int snap_exists(const char *name, const char *path) {
+    char p[4400];
+    return cx_fmt(p, sizeof p, "%s/%s", path, name) ? -1 : sy_exists(p);
+}
+
+static int snapshot_receipts(void) {
+    sy_dir_t d;
+    if (sy_dir_open(&d, evidence)) return 0;
+    int next, stage = 0, archive = 0;
+    while ((next = sy_dir_next(&d)) == 1) {
+        if (strncmp(d.name, "cache-retention-", 16)) continue;
+        char path[4400], header[128], line[512];
+        if (cx_fmt(path, sizeof path, "%s/%s", evidence, d.name)) break;
+        FILE *in = fopen(path, "r");
+        if (!in) break;
+        int ok = fgets(header, sizeof header, in) && fgets(line, sizeof line, in);
+        if (fclose(in)) break;
+        if (!ok) continue;
+        char *tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = 0;
+        stage += !strcmp(line, "chains/snap/" STALE_SNAP ".partial");
+        archive += !strcmp(line, "chains/snap/" STALE_SNAP ".partial.archive");
+    }
+    return !sy_dir_close(&d) && next == 0 && stage == 1 && archive == 1;
+}
+
+static int snapshot_cases(void) {
+    if (!snap_setup()) return 2;
+    int held = sy_open(snap_lock, O_RDWR | O_CLOEXEC, 0);
+    int chain = sy_open(chain_lock, O_RDWR | O_CLOEXEC, 0);
+    if (held < 0 || chain < 0 || sy_flock(held, 2 | 4) || sy_flock(chain, 2 | 4)) return 2;
+    np_result readout = {0};
+    if (!snap_result(0, 0, &readout) || readout.rc) return 2;
+    ck(snap_line(readout.out, FRESH_SNAP ".partial", "FRESH_PARTIAL", "KEEP"), "snap-fresh-partial-kept");
+    ck(snap_line(readout.out, STALE_SNAP ".partial", "STALE_PARTIAL", "WOULD_DELETE") &&
+       snap_line(readout.out, STALE_SNAP ".partial.archive", "STALE_PARTIAL", "WOULD_DELETE") &&
+       strstr(readout.out, "SNAP_TOTAL\tclass=ELIGIBLE_STALE_PARTIAL\tentries=2\tbytes="),
+       "snap-stale-partial-and-archive-total");
+    ck(snap_line(readout.out, HELD_SNAP ".partial", "PARTIAL_BUSY", "KEEP"), "snap-held-writer-kept");
+    ck(snap_line(readout.out, complete, "COMPLETE_REFERENCED", "KEEP"), "snap-complete-live-reference-kept");
+    ck(snap_line(readout.out, PIN_SNAP ".partial", "STALE_PARTIAL", "KEPT(no-purge)"),
+       "snap-individual-pin-kept");
+    pc_free(&readout);
+    np_result refuse = {0};
+    ck(snap_result("--execute", 0, &refuse) && refuse.rc == 1 &&
+       strstr(refuse.out, "snapshot-evidence-version-required") && snap_exists(STALE_SNAP ".partial", snap) == 1,
+       "snap-evidence-version-required");
+    pc_free(&refuse);
+    np_result execute = {0};
+    ck(snap_result("--execute", "0.1.12", &execute) && !execute.rc &&
+       strstr(execute.out, "SNAP_PRUNE\tDELETED\t" STALE_SNAP ".partial\t") &&
+       strstr(execute.out, "SNAP_PRUNE\tDELETED\t" STALE_SNAP ".partial.archive\t") &&
+       snap_exists(STALE_SNAP ".partial", snap) == 0 &&
+       snap_exists(STALE_SNAP ".partial.archive", snap) == 0 &&
+       snap_exists(STALE_SNAP ".partial.lock", snap) == 1 &&
+       snap_exists(FRESH_SNAP ".partial", snap) == 1 && snap_exists(HELD_SNAP ".partial", snap) == 1 &&
+       snap_exists(PIN_SNAP ".partial", snap) == 1 && snap_exists(complete, snap) == 1 &&
+       snap_exists(".no-purge", snap) == 1 && snap_exists("chains/.no-purge", cache) == 1 &&
+       snapshot_receipts(), "snap-only-stale-pair-deleted-with-receipts-under-parent-pin");
+    pc_free(&execute);
+    return sy_close(chain) || sy_close(held);
+}
+
+int main(int argc, char **argv) {
+    if (ck_receipt_begin(&argc, argv) < 0 || argc != 3 || strcmp(argv[1], "--tool") ||
+        sy_realpath(argv[2], program, sizeof program) < 0 || !setup()) return 2;
+    ck(run("--list", 0, cache, 0, "evidence=yes\tpublished=yes\tKEPT(no-purge)", "KEPT(newest-two)"),
+       "published-pin-and-newest-two-inventory");
+    ck(run("--list", 0, cache, 0, "CACHE\tcache/e3cache\tversion=-", "KEPT(version-unattributed)"),
+       "content-addressed-cache-is-unattributed");
+    ck(run("--prune", 0, cache, 0, "WOULD_DELETE", "mode=dry-run") && sy_exists(eligible) == 1 &&
+       !receipt_found(), "default-is-read-only-dry-run");
+    int fd = sy_open(lockpath, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0 || sy_flock(fd, 2 | 4)) return 2;
+    ck(run("--prune", "--execute", cache, 0, "KEPT(writer-lock-unavailable)", 0) &&
+       sy_exists(eligible) == 1, "active-writer-protects-directory");
+    if (sy_close(fd) || put(repo, "fixture-leases.tsv", "OK\taccept-trees\tn=1\n", 0600)) return 2;
+    ck(run("--prune", "--execute", cache, 0, "KEPT(freeze-or-lease-unverified)", 0) &&
+       sy_exists(eligible) == 1, "active-lease-protects-directory");
+    if (put(repo, "fixture-leases.tsv", LEASES, 0600) ||
+        put(repo, "build/freeze.tsv", FREEZE "0.1.16-FREEZE\tactive\n", 0600)) return 2;
+    ck(run("--prune", "--execute", cache, 0, "KEPT(freeze-or-lease-unverified)", 0) &&
+       sy_exists(eligible) == 1, "dirty-frozen-state-protects-directory");
+    if (put(repo, "build/freeze.tsv", FREEZE, 0600)) return 2;
+    char aside[4400];
+    if (cx_fmt(aside, sizeof aside, "%s/evidence-aside", tmp) || sy_rename(evidence, aside)) return 2;
+    ck(run("--prune", "--execute", cache, 1, "REFUSE(receipt)", 0) &&
+       sy_exists(eligible) == 1, "missing-receipt-directory-blocks-purge");
+    if (sy_rename(aside, evidence)) return 2;
+    ck(run("--prune", "--execute", cache, 0, "PRUNE\tDELETED\tprerun/", "mode=execute") &&
+       receipt_found() && sy_exists(eligible) == 0 && sy_exists(pinned) == 1 &&
+       sy_exists(newest) == 1, "only-eligible-run-removed-with-receipt");
+    ck(run("--disk", 0, cache, 0, "DISK_LOW", "threshold_mib=1073741823"), "disk-advisory-uses-fact");
+    ck(run("--disk", 0, eligible, 0, "DISK_UNMEASURED", 0), "unreadable-filesystem-is-unmeasured");
+    if (snapshot_cases() || sy_remove_all(tmp)) return 2;
+    ck_receipt_finish();
+    printf("CHECK_RELEASE_CACHE_RETAIN\tassertions=%d\tfailed=%d\n", ck_assertions(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

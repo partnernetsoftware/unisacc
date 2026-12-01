@@ -348,3 +348,20 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 | 预跑 parallel-8 外层 58 秒窗口装箱、runnerprep 上限、预跑 STOP 告警 | v0.1.16 | W0160/W0162/W0169/W0219/W0227 超时 rc=124,根因未定位 |
 | allowlist 到期取 max(冻结截止, 现在加 3 小时);chain-ready 的上一公开版登记检查;冻结感知 preflight;所有者 RE-ARM 动词;退役三条 win-arm64 allowlist 行;旧参考编译器材料退役 W3a | v0.1.16 | 见 v0.1.15 账本 |
 | PRODUCT_MAP_QUERY independent-bytes-mismatch(根换 0.1.15 后 derive 唯一拒绝) | v0.1.16 优先 1 | cdx 隔离诊断中,会卡下一版 chain-ready |
+
+### 2026-12-01 v0.1.16 已落库交付物归属(cc 记录,提交为 origin/v0.1.16 第一父链)
+
+| 交付物 | 归属 | 提交 | 证据 |
+|---|---|---|---|
+| lane 守卫、裁定 C(lane 提交只带源码与事实清单,生成表延期到合并)、延期台账 | v0.1.16 | 8301a9a1e、4f65544dd | 合并输出 VERIFY_DEFERRED genall/derive PASS |
+| archive-refs 豁免表、header idents、Slice B、no-tcc 门(findings=0 exempt=15)、W3a/W3b 收口 | v0.1.16 | 30d271ef5、812792b4a、4278d6f20 | check-no-tcc-cosmo、compiler-reference-audit PASS |
+| P2b-a1 v2、environ v2、U1a/U1e/U5a v4 | v0.1.16 | ad66b8ac6、46c3d708e | U1a 8 断言、U1e CLI/环境两路 rc=0 |
+| release-post 备份前置、预跑策略(allowlist 到期取 max、chain-ready 上一公开版登记) | v0.1.16 | 46d33ee32、285903cd9 | check-release-post、check-chain-ready |
+| Landlock L0 v2(cx.sys 0.1.31) | v0.1.16 | ae2b1eff6 | l0-landlock 26/26 运行时断言 |
+| 合并流程:lane-inputs 派生、批次资格分阶段与续跑、kit 准备重试、同步合并豁免、分阶段 derive 写入、磁盘前置 DISK_LOW(tools.cxlib 0.4.58) | v0.1.16 | f965e68bd、4b77f6638、54d6e7302、6d1f44bc7 | 各夹具红绿,真实合并读回 |
+| 预跑装箱(近限批次独占窗口、通道上限、STOP 告警显性化) | v0.1.16 | ce10124d2、8c72970b6 | check-prerun-pack、check-prerun-alert、check-prerun-alert-surface |
+| 冻结感知预检、重新授权动词、allowlist 版本守卫 | v0.1.16 | 4e4306403 | 5/0、9/0、5/0,各自变异红 |
+| doc-links 派生覆盖、chain-ready negfix 与核心预算拆分 | v0.1.16 | 118e6ddd7、1334fccbd、28ed8d673 | 核心 87/87、58/58、16/16 各自在 55 秒内 |
+| v0.1.17 有状态 guest 准备材料(计划、I3 向量、原生预言、I3 原生子集) | v0.1.17 准备,随 v0.1.16 线合入 | c3d2fb262 | CHECK_TAPELINK_I3_NATIVE 2/0,预言四变异红 |
+| 发布缓存保留工具(dry-run 默认,不做实删) | v0.1.16 | 7a17fccd6 | 夹具 10/0,三条真实 dry-run rc=0 |
+| 在途:cc3 产品全景换根刷新、cdx-b 快照映射、cdx-c 冻结就绪报告、cdx sy_rename errno、cdx-devsvc lane-cxlib-api 与 U2/U3 | v0.1.16 | - | 见 plans/v01x-units.tsv |
