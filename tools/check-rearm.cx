@@ -1,0 +1,128 @@
+/* Release contract check: owner RE-ARM produces a new auditable policy. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use sys.posix
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.netpack
+
+#define SRC "0123456789abcdef0123456789abcdef01234567"
+#define CAND "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define FHEADER "# candidate_sid\tbase_commit\towner\tdeadline_epoch_s\tpaths\n"
+#define PHEADER "batch\tclass\tsource\texpires_ts\tauthorizer\tevidence\tevidence_sha256\treason\n"
+#define SEQ "slot\tversion\tclass\tstate\tnote\n1\t0.1.16\ttools\t"
+#define OPEN "\xe8\xbf\x9b\xe8\xa1\x8c\xe4\xb8\xad"
+#define PUBLIC "\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80"
+#define FSTART "0.1.16-FREEZE\t" SRC "\towner\t"
+#define EXPIRED FHEADER FSTART "1\tsrc cx\n"
+#define WITHDRAWN FHEADER "# " FSTART "2\tsrc cx (withdrawn earlier)\n"
+#define ARMED FHEADER FSTART "4102444800\tsrc cx\n"
+
+static char root[4096], freeze[4400], seq[4400], policy[4400], evidence[4400];
+static char marker[4400], strict[4400], out[4400];
+
+static int put(char *path, const char *text) {
+    return sy_write_file(path, text, strlen(text), 0600);
+}
+
+static int propose(char *tool, int allowlist, const char *ledger, char *owner,
+                   int proof, char *candidate, const char *message, const char *receipt) {
+    char digest[65], owner_env[128];
+    if (sy_sha256_hex(ledger, strlen(ledger), digest) ||
+        cx_fmt(owner_env, sizeof owner_env, "DEVSVC_OWNER=%s", owner)) return 0;
+    char *env[] = {owner_env, 0};
+    char *args[] = {tool, "RE-ARM", root, out, "0.1.16", allowlist ? "allowlist" : "freeze",
+                    allowlist ? "demo" : "0.1.16-FREEZE", SRC, digest, "4200000000",
+                    "bounded retry", proof ? root : 0, "W0025", candidate, 0};
+    np_result r = {0};
+    char why[256];
+    int ok = !np_run(args, ".", env, 8, &r, why, sizeof why) &&
+        r.rc == (receipt ? 0 : 1) && r.out && strstr(r.out, message) && !r.errn;
+    if (receipt) {
+        size_t n;
+        char *actual = cx_read(out, &n);
+        ok = ok && actual && strstr(actual, receipt);
+        free(actual);
+        if (unlink(out)) ok = 0;
+    } else {
+        ok = ok && sy_exists(out) == 0;
+        if (sy_exists(out) == 1) unlink(out);
+    }
+    if (!ok && r.out) fputs(r.out, stderr);
+    if (!ok && r.err) fputs(r.err, stderr);
+    np_free(&r);
+    return ok;
+}
+
+static int setup(void) {
+    char build[4400], release[4400];
+    return sy_mkdtemp(sy_tmpdir(), "check-rearm-", root, sizeof root) ||
+        cx_fmt(build, sizeof build, "%s/build", root) || mkdir(build, 0700) ||
+        cx_fmt(release, sizeof release, "%s/release/evidence/0.1.16", root) ||
+        sy_mkdir_all(release, 0700) ||
+        cx_fmt(freeze, sizeof freeze, "%s/build/freeze.tsv", root) ||
+        cx_fmt(seq, sizeof seq, "%s/build/version-seq.tsv", root) ||
+        cx_fmt(policy, sizeof policy, "%s/release/prerun-allowlist-0.1.16.tsv", root) ||
+        cx_fmt(evidence, sizeof evidence, "%s/leaf.tsv", release) ||
+        cx_fmt(marker, sizeof marker, "%s/done.W0025", root) ||
+        cx_fmt(strict, sizeof strict, "%s/strict-W0025.tsv", root) ||
+        cx_fmt(out, sizeof out, "%s/review.tsv", root) ||
+        put(seq, SEQ OPEN "\tfixture\n");
+}
+
+static int freeze_cases(char *tool) {
+    if (put(freeze, EXPIRED)) return 2;
+    ck(propose(tool, 0, EXPIRED, "owner", 0, CAND, "RE-ARM\tPROPOSED",
+               "\treason=bounded retry\n" FSTART "4200000000\tsrc cx\n"),
+       "expired-freeze-renewal-writes-audit");
+    ck(propose(tool, 0, EXPIRED, "stranger", 0, CAND, "REFUSE\towner-mismatch\n", 0),
+       "non-owner-refused");
+    ck(propose(tool, 0, ARMED, "owner", 0, CAND, "REFUSE\tledger-digest-mismatch\n", 0),
+       "changed-ledger-refused");
+    if (put(freeze, WITHDRAWN)) return 2;
+    ck(propose(tool, 0, WITHDRAWN, "owner", 0, CAND, "RE-ARM\tPROPOSED",
+               WITHDRAWN "# RE-ARM\tversion=0.1.16"),
+       "withdrawn-freeze-retains-history");
+    if (put(seq, SEQ PUBLIC "\tfixture\n")) return 2;
+    ck(propose(tool, 0, WITHDRAWN, "owner", 0, CAND, "REFUSE\tversion-not-open\n", 0),
+       "published-version-refused");
+    return put(seq, SEQ OPEN "\tfixture\n") || put(freeze, ARMED) ? 2 : 0;
+}
+
+static int allowlist_cases(char *tool) {
+    char row[768], evidence_sha[65], strict_sha[65], proof[768], marker_sha[65], expected[512];
+    if (sy_sha256_hex("evidence\n", 9, evidence_sha) ||
+        sy_sha256_hex("strict\n", 7, strict_sha) ||
+        put(evidence, "evidence\n") || put(strict, "strict\n") ||
+        cx_fmt(row, sizeof row, PHEADER
+               "demo\tprior\t" SRC "\t4102444800\told-owner\tleaf.tsv\t%s\toriginal failure\n",
+               evidence_sha) || put(policy, row) ||
+        cx_fmt(proof, sizeof proof,
+               "MANUAL_RESUME\t1\nwindow\tW0025\nclass\tprior\nbatch\tdemo\nrev\t" SRC "\n"
+               "candidate_sha256\t" CAND "\nstrict_sha256\t%s\nexpires_ts\t4102444800\n"
+               "authorizer\told-owner\nreason\toriginal failure\n", strict_sha) ||
+        put(marker, proof) || sy_sha256_hex(proof, strlen(proof), marker_sha) ||
+        cx_fmt(expected, sizeof expected, "\tconsumed_marker=W0025\tmarker_sha256=%s\treason=bounded retry\n"
+               "demo\tprior\t" SRC "\t4200000000\towner\tleaf.tsv\t%s\toriginal failure\n",
+               marker_sha, evidence_sha)) return 2;
+    ck(propose(tool, 1, row, "owner", 1, CAND, "RE-ARM\tPROPOSED", expected),
+       "consumed-marker-renewal-preserves-evidence");
+    ck(propose(tool, 1, row, "owner", 0, CAND, "REFUSE\tauthorization-still-active\n", 0),
+       "active-policy-without-consumption-refused");
+    ck(propose(tool, 1, row, "owner", 1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+               "REFUSE\tconsumed-marker-invalid\n", 0), "mismatched-marker-candidate-refused");
+    if (put(evidence, "different\n")) return 2;
+    ck(propose(tool, 1, row, "owner", 1, CAND, "REFUSE\tallowlist-evidence-digest-mismatch\n", 0),
+       "changed-policy-evidence-refused");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (ck_receipt_begin(&argc, argv) < 0 || argc != 3 || strcmp(argv[1], "--tool") || setup()) return 2;
+    int rc = freeze_cases(argv[2]);
+    if (!rc) rc = allowlist_cases(argv[2]);
+    if (sy_remove_all(root) || rc) return 2;
+    ck_receipt_finish();
+    printf("CHECK_REARM\tassertions=%d\tfailed=%d\n", ck_assertions(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
