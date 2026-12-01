@@ -64,16 +64,17 @@ package (P4)                          2904461   32.2%  P 4; 40 models, 1823 stag
    - 无签名 PE 在运行期从自身尾部解压并落地再 `CreateProcess` 执行 `.exe`, 是 Windows Defender / 第三方杀软典型的 dropper 行为特征, 极易触发启发式拦截或 SmartScreen 阻断;
    - 缓解手段需代码签名证书(EV/OV)或改为“仅发布单平台包 + 保留原始未压缩 PE 作为 Windows 形态”。建议 U1 路线先评估去掉冗余内嵌 `win/arm64`(立省 `546 KiB`、零杀软风险), 再权衡是否引入 Windows 自解压桩。
 
-## 三、`osx/arm64` `.text` 重量重测与 `plans/unit-text.tsv` (0.0.87 `lnx/x86_64`) 对照
+## 三、`osx/arm64` `.text` 重量重测与 `exec/facts/nn-migration-baseline/unit-text.tsv` (0.0.87 `lnx/x86_64`) 对照
 
-### 1. 实测原行 (`tools/slice-audit.cx --macho ... --unit-tsv plans/unit-text.tsv`)
+### 1. 实测原行与复跑路径
+复跑用 `tools/slice-audit.cx --macho ... --unit-tsv exec/facts/nn-migration-baseline/unit-text.tsv`。下方原行来自旧目录。
 - `MACHO_AUDIT file=.../fixedpoint/g2/osx-arm64/slice-osx-arm64 bytes=4194274 cputype=0x100000c text=4106384 seg_text=4112384 seg_data=49152 seg_linkedit=32738 nsyms=0`
 - `UNIT_TEXT_REF file=plans/unit-text.tsv units=99 text_total=2441257 obj_total=15197776 default_yes=71 default_yes_text=1649901`
 
 ### 2. 对照结论与 `UNMEASURED` 说明
 | 口径 | 目标 | 总 `.text` (B) | 镜像总大小 (B) | 逐单元明细 |
 |---|---|---|---|---|
-| 旧口径 (`plans/unit-text.tsv`, 0.0.87 `g3`) | `lnx/x86_64` | `2,441,257` (99 单元; `default_path=YES` 71 单元占 `1,649,901 B` / 67.6%) | `2,379,494` (0.0.93 `lnx/x86_64`) | 已实测 (99 单元) |
+| 旧口径（同字节重量表， 0.0.87 `g3`） | `lnx/x86_64` | `2,441,257` (99 单元; `default_path=YES` 71 单元占 `1,649,901 B` / 67.6%) | `2,379,494` (0.0.93 `lnx/x86_64`) | 已实测 (99 单元) |
 | 本次重测 (0.0.93 `a206d09fa1` `g2`) | `osx/arm64` | **`4,106,384`** (`__TEXT,__text`, 占镜像 97.9%; `__TEXT` 段 `4,112,384 B`, `__DATA` `49,152 B`, `__LINKEDIT` `32,738 B`) | `4,194,274` | **`UNMEASURED`** |
 
 - **差异解释**: `osx/arm64` `__TEXT,__text` (`4,106,384 B`) 为 `0.0.87` `lnx/x86_64` 99 单元 `.text` 总和 (`2,441,257 B`) 的 **`1.682x` (`+1,665,127 B`)**, 主要源于 ARM64 定长 4 字节指令密度(x86_64 变长短指令更紧凑)以及 `0.0.87 -> 0.0.93` 期间新增/扩展单元。

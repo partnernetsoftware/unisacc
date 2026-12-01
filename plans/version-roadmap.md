@@ -25,7 +25,7 @@
 
 cc 执行的边界规则:
 
-(1) 准入:一版一类,按 `plans/slice-units.tsv` 的目的地列(表 / VM / 先拆后迁 / 留原生)加目标集判定。跨类、跨目标或不服务本版退出判据的产品改动进下一版;工具与检查进 main,不占版本。
+(1) 准入:一版一类,按 `exec/facts/nn-migration-baseline/slice-units.tsv` 的目的地列(表 / VM / 先拆后迁 / 留原生)加目标集判定。跨类、跨目标或不服务本版退出判据的产品改动进下一版;工具与检查进 main,不占版本。
 
 (2) 切点:只有当退出判据的每个数字都在同一候选身份上实测为绿才冻结;不做按日期降级的发布(0.1.5 以 `NOT_QUALIFIED` 发布,不重复)。到估计两倍仍不绿:缩范围并重写判据,绝不带缺口发布。
 
@@ -35,7 +35,7 @@ cc 执行的边界规则:
 
 ## 未排槽:六单元表迁移批 1(cc 在 agyneon2 对账后,2026-11-27)
 
-六单元表批当前**没有版本槽**:产品级尚未开始,只有 LOCAL 原型。单元集合仍为全部 6 个 `FINITE`、`dest==1` 表迁移单元,合计 `48,602`B:`route.o` 12,979、`m25.o` 9,405、`m20.o` 8,435、`modelnumber.o` 7,106、`driveargs.o` 6,701、`m54.o` 3,976;默认路径优先 route、m25、modelnumber、driveargs,合计 `36,191`B。依据:版本边界是改动类别(`plans/slice-units.tsv` 的目的地列),不是 `tools/slice-migration-gen.cx:110` 的规模启发式。
+六单元表批当前**没有版本槽**:产品级尚未开始,只有 LOCAL 原型。单元集合仍为全部 6 个 `FINITE`、`dest==1` 表迁移单元,合计 `48,602`B:`route.o` 12,979、`m25.o` 9,405、`m20.o` 8,435、`modelnumber.o` 7,106、`driveargs.o` 6,701、`m54.o` 3,976;默认路径优先 route、m25、modelnumber、driveargs,合计 `36,191`B。依据:版本边界是改动类别(`exec/facts/nn-migration-baseline/slice-units.tsv` 的目的地列),不是 `tools/slice-migration-gen.cx:110` 的规模启发式。
 
 LOCAL 原型证据(均不支持“按大小迁移”):
 - m25 经 tape:宿主开销 `+3,315`B,总量 `+9,370`B,尺寸被证伪;
@@ -47,7 +47,7 @@ LOCAL 原型证据(均不支持“按大小迁移”):
 
 ## v0.1.x 收尾与 v0.2.x 循环(fable 采纳,2026-11-27,所有者方向:v0.2.x = 持续自优化,asm 切片做到极限加 nn 迭代)
 
-- **v0.1.x 出口门**(一个检查 `check-v01x-exit`,开版即红):`plans/slice-units.tsv` 每个单元要么“留原生”要么“已迁且权威”;六目标各自 `cxsa_valid 0`、移出字节相等、fork 根回到 1;tape 16 档 `<=15x`,64/102 档 15x 项由预先定义的 stay-native 判定取代——证据:`agyneon` 真实 tier 64 `416.2M` 步、load1 2.43,全部 `[r6-OFF]` frame-slot ld/st `14.58%`(r6_64 `6.95%` + r6_n `7.62%`),加 `[r7+OFF]` 后 `24.3% < 25%`,故判 stay-native;这是应用预设 fallback,不是放宽;热启动 `<=1.10x` 新 v0.1.8。
+- **v0.1.x 出口门**(一个检查 `check-v01x-exit`,开版即红):`exec/facts/nn-migration-baseline/slice-units.tsv` 每个单元要么“留原生”要么“已迁且权威”;六目标各自 `cxsa_valid 0`、移出字节相等、fork 根回到 1;tape 16 档 `<=15x`,64/102 档 15x 项由预先定义的 stay-native 判定取代——证据:`agyneon` 真实 tier 64 `416.2M` 步、load1 2.43,全部 `[r6-OFF]` frame-slot ld/st `14.58%`(r6_64 `6.95%` + r6_n `7.62%`),加 `[r7+OFF]` 后 `24.3% < 25%`,故判 stay-native;这是应用预设 fallback,不是放宽;热启动 `<=1.10x` 新 v0.1.8。
 - **v0.1.x 尾段**:v0.1.6 载体;v0.1.7 作废(内容移入 v0.1.8);v0.1.8 M1 嵌入 lnx;v0.1.9 纯 libc 副本去除类(20 单元,LOCAL -444,835B / -21.70%,APE 9,308,637B sha 67e52510);六单元表批**未排槽**;v0.1.10 tape 运行时范围加收窄速度门(102 cmp EQUAL、16 档 15x,64/102 VM 判 stay-native);v0.1.11 下一静态重复类;v0.1.12 薄宿主调用表加表批 A;v0.1.13 批 B 加先拆后迁批 2;v0.1.14 冷 VM 与剩余拆分(新 wall-clock share 判据、stay-native 复测);v0.1.15 有状态 guest;v0.1.16 六目标加出口门(六目标一致从 v0.2.0 移到这里)。
 - **v0.2.x 循环**:账本 `build/opt-ledger.tsv` 绑定候选身份(每切片每目标 `.text` 字节;每基准指令数与中位墙钟,load1>2 记 NOISY;nn 权重字节与节点;tape 步数/原生指令)。基准集 `tests/bench/` 加 `build/bench-set.tsv`,v0.1.x 末冻结 12 项,只追加。候选:A=对性能最热的“留原生”函数做 asm 重写;B=从 gold 构造的 nn 结构/权重改动(不训练)。验证:A 以旧实现为 oracle,全枚举或 golden 字节 cmp,变异先红;B 逐项评估相等;两者都过字节等价回归。仅当目标指标超过噪声带 `>=3%`、其他回退 `<=1%`、六目标验证全绿才保留,否则当天回退并记 REJECTED。每个 v0.2.N = 一个改进类加一个目标增量。
 - **前三个**(阈值提议,v0.1.14 重新基线):v0.2.0 nn 体积与步率(暂定先做:权重 `-15%`,tape 倍率 `15x -> 10x`,评估相等);v0.2.1 lnx/x86_64 asm 热类 1(前 5 函数,基准指令中位 `-10%`,`.text` 不增,其他目标保持参考实现);v0.2.2 arm64 asm 加第二批热点(每架构 `-8%`,其他地方零回退)。
@@ -138,7 +138,7 @@ LOCAL 原型证据(均不支持“按大小迁移”):
 
 ## v0.1.10 至 v0.1.18 全并行工作单元(fable 2026-11-28 11:35,cc 采纳;所有者令:一次规划全并行,滚动叠栈集成)
 
-接口先冻(截止 12:30):I1 tape-units.tsv 列与阶段词表(agyneon3);I2 slice-units.tsv 追加去向/版本槽/状态/re-entry 列(ccogweco 起草);I3 宿主调用表格式,shape 上限 16(agyneon2);I4 纯 guest 合同:入口、max_ret、budget、refuse_tag、BSS 窗比较、ZCAP+1 变异、本地 oracle 断言(agyneon3,以 path/driveutil 为范本);I5 L0 新名:sy_sha256_bytes、tx_ 大小写比较、库包准入契约(agyneon);I6 共享表协议:w/ 分支不提交派生表,只带自己的 manifest 与登记行,派生表由集成者叠栈时 derive --write(cc);I7 出口门判据与输出格式,版本门按内容命名 check-exit-<类> 加版本映射表(ccogweco);I8 executor-selection.tsv status 词表与口径(agyneon3)。
+接口先冻(截止 12:30):I1 tape-units.tsv 列与阶段词表(agyneon3);I2 在单元事实表追加去向/版本槽/状态/re-entry 列(ccogweco 起草);I3 宿主调用表格式,shape 上限 16(agyneon2);I4 纯 guest 合同:入口、max_ret、budget、refuse_tag、BSS 窗比较、ZCAP+1 变异、本地 oracle 断言(agyneon3,以 path/driveutil 为范本);I5 L0 新名:sy_sha256_bytes、tx_ 大小写比较、库包准入契约(agyneon);I6 共享表协议:w/ 分支不提交派生表,只带自己的 manifest 与登记行,派生表由集成者叠栈时 derive --write(cc);I7 出口门判据与输出格式,版本门按内容命名 check-exit-<类> 加版本映射表(ccogweco);I8 executor-selection.tsv status 词表与口径(agyneon3)。
 
 | id | 版 | 目标 | 窗口 | 现在可开 |
 |---|---|---|---|---|
@@ -157,7 +157,7 @@ LOCAL 原型证据(均不支持“按大小迁移”):
 | U14-2 | 14 | 批 A 纯 guest:route、modelnumber | ccogweco | I4 后 |
 | U14-3 | 14 | calls_per_run 与边际宿主成本测量 | agyneon3 | U11-1 后 |
 | U15-1 | 15 | 批 B 纯 guest:m20、m54 | ccogweco | I4 后 |
-| U15-2 | 15 | 先拆后迁批 2 拆分计划表 plans/split-plan.tsv | agy-h | 是 |
+| U15-2 | 15 | 先拆后迁批 2 的拆分计划 | agy-h | 是 |
 | U15-3 | 15 | 按表拆分改源 | 待定 | U13-2 后 |
 | U16-1 | 16 | 每函数画像与 wall-clock share | agyneon | 是(重跑排队) |
 | U16-2 | 16 | sha 迁 VM 字节码、冷单元 | 待定 | U13-1、U16-1 后 |
@@ -364,7 +364,7 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 | doc-links 派生覆盖、chain-ready negfix 与核心预算拆分 | v0.1.16 | 118e6ddd7、1334fccbd、28ed8d673 | 核心 87/87、58/58、16/16 各自在 55 秒内 |
 | v0.1.17 有状态 guest 准备材料(计划、I3 向量、原生预言、I3 原生子集) | v0.1.17 准备,随 v0.1.16 线合入 | c3d2fb262 | CHECK_TAPELINK_I3_NATIVE 2/0,预言四变异红 |
 | 发布缓存保留工具(dry-run 默认,不做实删) | v0.1.16 | 7a17fccd6 | 夹具 10/0,三条真实 dry-run rc=0 |
-| 在途:cc3 产品全景换根刷新、cdx-b 快照映射、cdx-c 冻结就绪报告、cdx sy_rename errno、cdx-devsvc lane-cxlib-api 与 U2/U3 | v0.1.16 | - | 见 plans/v01x-units.tsv |
+| 在途:cc3 产品全景换根刷新、cdx-b 快照映射、cdx-c 冻结就绪报告、cdx sy_rename errno、cdx-devsvc lane-cxlib-api 与 U2/U3 | v0.1.16 | - | 见 plans/v01x-units.md |
 
 ### 2026-12-01 第二批 v0.1.16 落库归属(cc 记录)
 

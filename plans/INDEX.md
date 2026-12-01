@@ -11,7 +11,7 @@
 | 现行路线 | roadmap-0.0.83-0.0.99.md、speed-first-rev4.md、nn-migration-rev3.md、cx-lib-roadmap-2026-11-16.md、standing-goal.md、memory-safety.md(2026-11-21,向 Rust 学习内存安全的分期路线与采用门);roadmap-rev3.md 已归档到 archive/plans-pre094/ |
 | 现行版本计划 | v0.0.94.md 及以后各版(已公开版本的计划随下一轮归档);0.0.90 到 0.0.93 已公开并归档到 archive/plans-pre094/;0.0.86 到 0.0.89 在 archive/plans-pre090/ |
 | 设计与规范 | devsvc.md、cx-layers.md、cx-modules.md、cx-dock-pragma.md、cx-dev.md、q-p-design.md、root-identity.md、test-loader-com.md、m7-material-spec.md、macos-signing.md、notcovered-plan.md、dev-methodology-2026-10-28.md |
-| 表(被工具读取或跟踪) | slice-units.tsv、unit-text.tsv(slice-migration-gen 输入)、slice-nn-migration.md(其产出)、v0.0.73-speed-tracker.tsv |
+| 表(被工具读取或跟踪) | 单元名册 v01x-units.md、切片迁移清单 slice-nn-migration.md |
 | 审阅记录 | nn-table-review-2026-11-18.md、reviews/(2026-11-20 起 fable 报告正文拷贝:asm-acceleration、core-layer-marking、devsvc-evolution、chain-incremental、table-construction、layer-lanes、core-ext-matrix、fast-iteration;gate-086-edit-rerun 已归档);分车道条文改写稿 archive/plans-pre094/claude-md-layer-lanes-draft.md(暂不生效);团队编排骨架 layer-orchestration.md(第 (12) 节主调度流程改进规则) |
 | 历史但留原位(有工具或登记表字面量) | release-0.0.43.md(tools/release-board.cx 等读取)、v0.0.78.md(tools/tests/cx 引用) |
 | 子目录 | briefs/(简报规范与模板)、pending/、patches/、w5-patches/ |
@@ -59,7 +59,7 @@
 | [archive/plans/patches/driver-diagnostics.diff](../archive/plans/patches/driver-diagnostics.diff) | 已归档 | v0.0.48+ | 10-28 旧诊断补丁提案 |
 | [archive/plans/patches/x1-runcache-key-v2.patch](../archive/plans/patches/x1-runcache-key-v2.patch) | 已归档 | v0.0.69+ | 11-16 X1 运行缓存键补丁 v2(0 活引用) |
 | [archive/plans/patches/x1-runcache-key.patch](../archive/plans/patches/x1-runcache-key.patch) | 已归档 | v0.0.69+ | 11-16 X1 运行缓存键补丁 v1(0 活引用) |
-| [archive/plans/perf-bottlenecks-2026-10-30.md](../archive/plans/perf-bottlenecks-2026-10-30.md) | 已归档 | plans/v0.0.73-speed-tracker.tsv | 2026-10-30 编译提速瓶颈地图 |
+| [archive/plans/perf-bottlenecks-2026-10-30.md](../archive/plans/perf-bottlenecks-2026-10-30.md) | 已归档 | Git 历史中的 0.0.73+ 提速跟踪表 | 2026-10-30 编译提速瓶颈地图 |
 | [archive/plans-2026-11/product-refactor-plan.md](../archive/plans-2026-11/product-refactor-plan.md) | 已归档 | 已公开(0.0.79-0.0.81) | unisacc 产品整体结构小型重构计划 |
 | [archive/plans-2026-11/q11-merge-rehearsal.md](../archive/plans-2026-11/q11-merge-rehearsal.md) | 已归档 | 已公开 | Q-11 合并预演与冻结流水线 |
 | [archive/plans/rc1-gates-2026-11-06.md](../archive/plans/rc1-gates-2026-11-06.md) | 已归档 | v0.0.48+ | 0.0.44-rc1 发布门槛(tests 矩阵 20 处引用) |
@@ -71,7 +71,7 @@
 | [archive/plans/release-notes-0.0.61.md](../archive/plans/release-notes-0.0.61.md) | 已归档 | release/notes-0.0.61.md | 0.0.61 发布说明草稿 |
 | [archive/plans/release-notes-0.0.67.md](../archive/plans/release-notes-0.0.67.md) | 已归档 | release/notes-0.0.67.md | 0.0.67 发布说明草稿 |
 | [archive/plans/release-notes-0.0.68.md](../archive/plans/release-notes-0.0.68.md) | 已归档 | release/notes-0.0.68.md | 0.0.68 发布说明草稿 |
-| [archive/plans/release-speedup-plan.md](../archive/plans/release-speedup-plan.md) | 已归档 | plans/v0.0.73-speed-tracker.tsv | 0.0.68-0.0.69 发布提速计划 |
+| [archive/plans/release-speedup-plan.md](../archive/plans/release-speedup-plan.md) | 已归档 | Git 历史中的 0.0.73+ 提速跟踪表 | 0.0.68-0.0.69 发布提速计划 |
 | [archive/plans-2026-11/roadmap-v0.0.80-v0.0.89.md](../archive/plans-2026-11/roadmap-v0.0.80-v0.0.89.md) | 已归档 | roadmap-rev3 | 0.0.80 到 0.0.89 路线图修订版 2 |
 | [archive/plans-pre094/roadmap-rev3.md](../archive/plans-pre094/roadmap-rev3.md) | 已归档 | plans/roadmap-0.0.83-0.0.99.md 发布节奏裁决节 | 路线图修订版 3(2026-11-19);有约束力的发布节奏裁决已并入 roadmap-0.0.83-0.0.99.md |
 | [plans/roadmap-0.0.83-0.0.99.md](roadmap-0.0.83-0.0.99.md) | 现行 | - | 0.0.83 到 0.0.99 容量模型与逐版编排,及 0.0.100 汇编级精修阶段入口准则(估计值,每 3 版重估);汇编支持基本需求见修订注 2026-11-20 |
@@ -90,21 +90,21 @@
 | [plans/root-identity.md](root-identity.md) | 现行 | - | 本地根产品身份规范(11-17 维护,10 活引用) |
 | [archive/plans/runtime-speedup-lessons-2026-11-16.md](../archive/plans/runtime-speedup-lessons-2026-11-16.md) | 已归档 | roadmap-v0.0.80-v0.0.89 | 运行与启动加速外部经验与落地设计 |
 | [plans/slice-nn-migration.md](slice-nn-migration.md) | 现行 | - | M10a 切片 NN 化迁移清单(slice-migration-gen 硬编码产出) |
-| [plans/slice-units.tsv](slice-units.tsv) | 现行 | - | M10a 切片单元事实表(slice-migration-gen 硬编码输入) |
-| [archive/plans/speed-0.0.69.md](../archive/plans/speed-0.0.69.md) | 已归档 | plans/v0.0.73-speed-tracker.tsv | 0.0.69 速度一期任务书(R1/X1) |
-| [archive/plans/speed-hotspots-2026-11-02.md](../archive/plans/speed-hotspots-2026-11-02.md) | 已归档 | plans/v0.0.73-speed-tracker.tsv | 2026-11-02 提速热点表 |
+| [exec/facts/nn-migration-baseline/slice-units.tsv](../exec/facts/nn-migration-baseline/slice-units.tsv) | 现行 | - | M10a 切片单元事实表 |
+| [archive/plans/speed-0.0.69.md](../archive/plans/speed-0.0.69.md) | 已归档 | Git 历史中的 0.0.73+ 提速跟踪表 | 0.0.69 速度一期任务书(R1/X1) |
+| [archive/plans/speed-hotspots-2026-11-02.md](../archive/plans/speed-hotspots-2026-11-02.md) | 已归档 | Git 历史中的 0.0.73+ 提速跟踪表 | 2026-11-02 提速热点表 |
 | [plans/standing-goal.md](standing-goal.md) | 现行 | - | cc 自驱常设目标 |
 | [archive/plans/t2-pin-rationale.tsv](../archive/plans/t2-pin-rationale.tsv) | 已归档 | v0.0.59+ | 2026-11-08 T2 pin 变更依据表 |
 | [plans/test-loader-com.md](test-loader-com.md) | 现行 | - | TEST-LOADER-COM 测试部件加载器设计(11-17 维护) |
 | [archive/plans/unit-frontcache.md](../archive/plans/unit-frontcache.md) | 已归档 | v0.0.76+ | 单元前端(e2/e1)身份缓存键合同 |
-| [plans/unit-text.tsv](unit-text.tsv) | 现行 | - | 切片单元 .text 估量表(slice-migration-gen 硬编码输入) |
+| [exec/facts/nn-migration-baseline/unit-text.tsv](../exec/facts/nn-migration-baseline/unit-text.tsv) | 现行 | - | 切片单元 .text 估量表 |
 | [archive/plans/v0.0.43-units.md](../archive/plans/v0.0.43-units.md) | 已归档 | v0.0.78+ | 0.0.43 单元化重构边界设计 |
 | [archive/plans/v0.0.43.md](../archive/plans/v0.0.43.md) | 已归档 | v0.0.78+ | 0.0.43 版本计划(tests 矩阵 8 处引用) |
 | [archive/plans/v0.0.47-corpus-feasibility.md](../archive/plans/v0.0.47-corpus-feasibility.md) | 已归档 | v0.0.78+ | 0.0.47 外部语料可行性首轮 |
 | [archive/plans/v0.0.47-vm-resource-contract.md](../archive/plans/v0.0.47-vm-resource-contract.md) | 已归档 | v0.0.78+ | 0.0.47 UNIKERN1 执行器资源合同缺口 |
 | [archive/plans/v0.0.48-unisacc.md](../archive/plans/v0.0.48-unisacc.md) | 已归档 | v0.0.78+ | 0.0.48 版本计划 |
 | [archive/plans/v0.0.59-unisacc.md](../archive/plans/v0.0.59-unisacc.md) | 已归档;DOC-1 到 DOC-5 作废(原计划规模口径过时,见 INDEX 备注) | v0.0.78+ | 0.0.59 版本计划任务树 |
-| [plans/v0.0.73-speed-tracker.tsv](v0.0.73-speed-tracker.tsv) | 现行 | - | 0.0.73+ 提速跟踪表(cc 指定保留) |
+| 0.0.73+ 提速跟踪表 | 已退役 | Git 历史 | 保留历史度量及旧引用 |
 | [archive/plans/v0.0.73.md](../archive/plans/v0.0.73.md) | 已归档 | v0.0.78+ | 0.0.73 版本计划草稿(诊断一期) |
 | [archive/plans/v0.0.75-r2-w3.md](../archive/plans/v0.0.75-r2-w3.md) | 已归档 | v0.0.78+ | 0.0.75 R2 一期 W3 纯链接步设计 |
 | [archive/plans/v0.0.75-r2-w3a2.md](../archive/plans/v0.0.75-r2-w3a2.md) | 已归档 | v0.0.78+ | 0.0.75 R2 W3a2 对象进程槽具名化设计 |
