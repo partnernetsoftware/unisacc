@@ -1,0 +1,78 @@
+/* tools/check-prerun-evidence-load.cx -- product check (prerun-drive): each window records the host load around it.
+ *   sh ./unisacc.com tools/check-prerun-evidence-load.cx [-- --mutate noload]
+ * A mock-runner window run must print a PRERUN_WINDOW line carrying load_start=/load_end= (loadavg, running/total
+ * tasks, run-batch process count), and those extra keys must not disturb the readers: the same output is fed back as
+ * --times-file of a plan. Ends: CHECK_PRERUN_EVIDENCE_LOAD<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.ckrun
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+#define PW 4400
+#define OUT 32768
+
+static int has(const char *s, const char *needle) {
+    if (!s) return 0;
+    size_t sl = strlen(s), nl = strlen(needle);
+    for (size_t i = 0; i + nl <= sl; i++) if (mm_same(s + i, needle, nl)) return 1;
+    return 0;
+}
+static int refuse(const char *why) {
+    printf("CHECK_PRERUN_EVIDENCE_LOAD\tREFUSE\treason=%s\n", why);
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    int mut_noload = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc && !strcmp(argv[i + 1], "noload")) { mut_noload = 1; i++; }
+        else printf("CHECK_PRERUN_EVIDENCE_LOAD\tNOTE\tignored-argument=%s\n", argv[i]);
+    }
+    char cwd[PW], base[PW], work[PW], p[PW], ids[PW], mock[PW], plan[PW], times[PW], cmd[8192], out[OUT];
+    if (!getcwd(cwd, sizeof cwd)) return refuse("getcwd");
+    if (sr_default("check-prerun-evidence-load", base, sizeof base) || (mkdir(base, 0700) != 0 && errno != EEXIST)) return refuse("session-root");
+    if (cx_fmt(work, sizeof work, "%s/cel-%d", base, (int)getpid()) || (mkdir(work, 0700) != 0 && errno != EEXIST)) return refuse("work");
+    cx_fmt(ids, sizeof ids, "%s/ids.txt", work); cx_fmt(mock, sizeof mock, "%s/mock.sh", work);
+    cx_fmt(plan, sizeof plan, "%s/plan", work); cx_fmt(times, sizeof times, "%s/times.tsv", work);
+    if (cx_write(ids, "p1\np2\n", 6)) return refuse("fixture-write");
+    const char *ms =
+        "#!/bin/sh\nmode=$1; wid=$2; jobs=$3; ids=$4; out=$5\n"
+        "printf '# devsvc qualify\\n' > \"$out\"\n"
+        "printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' >> \"$out\"\n"
+        "printf 'p1\\tproduct-qualification\\tPASS\\t0\\taaa\\t50\\t1.0\\t0\\t-\\n' >> \"$out\"\n"
+        "printf 'RAW\\tBATCH_RUN\\tid=p1\\tstatus=PASS\\trc=0\\tcandidate=aaa\\n' >> \"$out\"\n"
+        "printf 'p2\\tproduct-qualification\\tPASS\\t0\\taaa\\t60\\t1.0\\t0\\t-\\n' >> \"$out\"\n"
+        "printf 'RAW\\tBATCH_RUN\\tid=p2\\tstatus=PASS\\trc=0\\tcandidate=aaa\\n' >> \"$out\"\nexit 0\n";
+    if (cx_write(mock, ms, strlen(ms))) return refuse("fixture-write");
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0", cwd, cwd, ids, plan);
+    if (ckk_sh("check-prerun-evidence-load", cmd, out, OUT) != 0) return refuse("plan");
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
+           cwd, cwd, work, plan, mock);
+    int rc = ckk_sh("check-prerun-evidence-load", cmd, out, OUT);
+    char *seen = out;
+    if (mut_noload) { char *q = out; while (*q) { if (mm_same(q, "load_start=", 11)) q[0] = 'X'; q++; } }
+    ck(rc == 0 && has(seen, "PRERUN_WINDOW\twindow=W0000") && has(seen, "\tload_start=load=") && has(seen, "\tload_end=load=") &&
+       has(seen, ";tasks=") && has(seen, ";batch_procs="),
+       "window-records-load: PRERUN_WINDOW carries load_start and load_end with loadavg, tasks and batch_procs");
+    /* the extra keys must not break the readers: the run output is a valid --times-file for a new plan */
+    {
+        /* batch timing rows plus the run output itself, as a supervise log would be */
+        static char tbuf[OUT + 64];
+        cx_fmt(tbuf, sizeof tbuf, "p1\t3000\np2\t3000\n%s", out);
+        if (cx_write(times, tbuf, strlen(tbuf))) return refuse("fixture-write");
+    }
+    char plan2[PW];
+    cx_fmt(plan2, sizeof plan2, "%s/plan2", work);
+    cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --times-file '%s' --out '%s' --win-size 8 --warmup 0",
+           cwd, cwd, ids, times, plan2);
+    int rc2 = ckk_sh("check-prerun-evidence-load", cmd, out, OUT);
+    ck(rc2 == 0 && has(out, "PRERUN_PLAN\ttotal=2"), "extra-keys-tolerated: the run output with load keys is accepted as --times-file");
+    sy_remove_all(work);
+    printf("CHECK_PRERUN_EVIDENCE_LOAD\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

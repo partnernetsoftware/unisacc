@@ -1263,6 +1263,53 @@ static int pd_sum_window_batch_ms(const char *outp, long *out_sum) {
     return count;
 }
 
+/* Evidence of host load around a window: loadavg 1/5/15, running/total tasks and the number of run-batch
+ * processes on the host (all lanes and other windows), sampled before and after the window; written as keyed
+ * fields next to the window output and appended to its PRERUN_WINDOW line. Readers key on window=, wall_ms= etc., so
+ * the extra keys are ignored by them. UNMEASURED when /proc is unreadable. */
+static void pd_load_sample(char *dst, size_t cap) {
+    char la[96] = "UNMEASURED", tk[48] = "UNMEASURED";
+    unsigned char *b = 0; int64_t n = 0;
+    if (!sy_read_file("/proc/loadavg", &b, &n, 4096) && b) {
+        int64_t i = 0, f = 0, s = 0;
+        char l1[24] = "", l5[24] = "", l15[24] = "";
+        while (i < n && f < 4) {
+            int64_t st = i;
+            while (i < n && b[i] != ' ' && b[i] != '\n') i++;
+            int64_t len = i - st;
+            if (len > 0 && len < 24) {
+                char *d = f == 0 ? l1 : f == 1 ? l5 : f == 2 ? l15 : tk;
+                size_t dcap = f == 3 ? sizeof tk : 24;
+                mm_copy(d, dcap, b + st, (size_t)len);
+                d[len] = 0;
+            }
+            f++;
+            i++;
+            (void)s;
+        }
+        cx_fmt(la, sizeof la, "%s/%s/%s", l1, l5, l15);
+        mm_free(b);
+    }
+    int procs = -1;
+    sy_dir_t d;
+    if (!sy_dir_open(&d, "/proc")) {
+        procs = 0;
+        while (sy_dir_next(&d) == 1) {
+            if (d.name[0] < '0' || d.name[0] > '9') continue;
+            char cp[64];
+            unsigned char *cb = 0; int64_t cn = 0;
+            if (cx_fmt(cp, sizeof cp, "/proc/%s/cmdline", d.name) || sy_read_file(cp, &cb, &cn, 8192) || !cb) continue;
+            for (int64_t i = 0; i + 9 <= cn; i++)
+                if (cb[i] == 'r' && mm_same(cb + i, "run-batch", 9)) { procs++; break; }
+            mm_free(cb);
+        }
+        sy_dir_close(&d);
+    }
+    char pc[24];
+    if (procs < 0) cx_fmt(pc, sizeof pc, "UNMEASURED"); else cx_fmt(pc, sizeof pc, "%d", procs);
+    cx_fmt(dst, cap, "load=%s;tasks=%s;batch_procs=%s", la, tk, pc);
+}
+
 static int pd_call_window(const char *root, const char *cand, const char *mock_runner,
                           const char *wid, const char *ids, const char *outp,
                           int jobs, int attempt, char *temp_env) {
@@ -1281,7 +1328,16 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
        so a later silent pass never leaves the earlier attempt's refusal reason next to the window. */
     if (have_ep) (void)sy_unlink(ep);
     int s1mp = 0; { const char *e = sy_env("UNISACC_S1_MAX_PROCS"); int v = (e && e[0]) ? atoi(e) : 0; if (v >= 1 && v <= 256) s1mp = v; }
+    char ld_start[160], ld_end[160];
+    pd_load_sample(ld_start, sizeof ld_start);
     int tr = np_run_capped(mock_runner ? mock : real, root, temp_env ? env : 0, PD_CHILD_SECONDS, s1mp, &r, why, sizeof why);
+    pd_load_sample(ld_end, sizeof ld_end);
+    {
+        char lp[PD_PW], lbuf[400];
+        if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) &&
+            !cx_fmt(lbuf, sizeof lbuf, "load_start=%s\tload_end=%s\n", ld_start, ld_end))
+            (void)sy_write_file(lp, lbuf, (int64_t)strlen(lbuf), 0644);
+    }
     int rc = tr ? 124 : r.rc;
     /* Keep the child's stderr next to the window output: the candidate refusal reason (e.g. a
      * duplicate label), PRECHECK/LAYOUT/KIT evidence.  Only adds a file; never changes the verdict,
@@ -1300,16 +1356,30 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
 static void pd_log_window(const char *wid, const char *phase, const char *outp,
                           int jobs, int attempt, int rc, long wall_ms) {
     long sum_batch_ms = 0;
+    char ld[420] = "";
+    {
+        char lp[PD_PW];
+        unsigned char *lb = 0; int64_t ln = 0;
+        if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) && !sy_read_file(lp, &lb, &ln, 400) && lb) {
+            while (ln > 0 && (lb[ln - 1] == '\n' || lb[ln - 1] == '\r')) ln--;
+            if (ln > 0 && ln < 380) {
+                ld[0] = '\t';
+                mm_copy(ld + 1, sizeof ld - 1, lb, (size_t)ln);
+                ld[ln + 1] = 0;
+            }
+            mm_free(lb);
+        }
+    }
     if (pd_sum_window_batch_ms(outp, &sum_batch_ms) > 0) {
         long overhead_ms = wall_ms - sum_batch_ms;
         pd_run_wall_ms += wall_ms;
         pd_run_batch_ms += sum_batch_ms;
         pd_run_measured_wins++;
-        printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\tsum_batch_ms=%ld\touter_overhead_ms=%ld\n",
-               wid, phase, attempt, jobs, rc, wall_ms, sum_batch_ms, overhead_ms);
+        printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\tsum_batch_ms=%ld\touter_overhead_ms=%ld%s\n",
+               wid, phase, attempt, jobs, rc, wall_ms, sum_batch_ms, overhead_ms, ld);
     } else {
-        printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\touter_overhead=UNMEASURED\n",
-               wid, phase, attempt, jobs, rc, wall_ms);
+        printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\touter_overhead=UNMEASURED%s\n",
+               wid, phase, attempt, jobs, rc, wall_ms, ld);
     }
     fflush(stdout);
 }
