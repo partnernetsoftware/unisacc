@@ -29,6 +29,10 @@ static char branch_key[65], session_base[4300], session_ref[160];
 static char committer[2][4400];
 static const char *merge_owner;
 static const char *exact_ref, *exact_old;
+static const char *promote_version, *promote_frozen, *promote_main;
+static const char *promote_sha;
+static long promote_expiry;
+static int promotion_caller;
 static int deadline_hit;
 typedef struct { char from[41], to[41]; } range_pair;
 static range_pair explicit_ranges[16];
@@ -740,8 +744,11 @@ static int refuse_nonfast_merge(const commits *owned) {
 /* Exact-parent transport supports local bare endpoints. Every transport
  * child starts with private Git metadata and a fixed environment. */
 static char ep_git[4500], ep_path[4096], ep_hook[4200];
+static char ep_config[16384] = "[core]\n bare = true\n";
+static int ep_promotion_https;
 static char ep_owner_env[96], ep_integrator_env[96], ep_root_env[4200], ep_hook_env[4300], ep_home_env[4300];
 static char ep_hook_rc_path[4600], ep_hook_rc_env[4630];
+static char ep_freeze_env[4340], ep_seal_env[4630], ep_expiry_env[65];
 static const char *ep_hook_names[] = {
     "UNISACC_DEVSVC_DIR", "DEVSVC_HOME", "DV_PIN_DIR", "PUSH_AUDIT_LOG", "PREPUSH_NOW", "TMPDIR"
 };
@@ -758,13 +765,25 @@ static int ep_capture_hook_env(void) {
 }
 
 static int ep_call(char **sub, np_result *out) {
-    char *v[40] = {"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+    char *v[224] = {"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
                   "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+                  "GIT_GRAFT_FILE=/dev/null", "GIT_TERMINAL_PROMPT=0",
                   ep_owner_env, ep_integrator_env, ep_root_env, ep_hook_env, ep_home_env, ep_hook_rc_env};
-    int n = 12;
+    int n = 14;
     for (size_t i = 0; i < sizeof ep_hook_names / sizeof ep_hook_names[0]; i++)
         if (ep_hook_forward[i][0]) v[n++] = ep_hook_forward[i];
+    if (ep_expiry_env[0]) {
+        v[n++] = ep_freeze_env;
+        v[n++] = ep_seal_env;
+        v[n++] = ep_expiry_env;
+    }
     v[n++] = "/usr/bin/git";
+    v[n++] = "--no-replace-objects";
+    if (ep_promotion_https) {
+        v[n++] = "-c"; v[n++] = "http.sslVerify=true";
+        v[n++] = "-c"; v[n++] = "http.followRedirects=false";
+        v[n++] = "-c"; v[n++] = "http.proxy=";
+    }
     v[n++] = "--git-dir";
     v[n++] = ep_git;
     for (int i = 0; sub[i]; i++) {
@@ -847,13 +866,71 @@ static const char *ep_second_rewrite(const char *url) {
     return why;
 }
 
-static const char *ep_prepare(const char *owner) {
+/* Authentication is copied as fixed arguments. Transport routing, TLS
+ * overrides and alternate executable configuration stay out of this path. */
+static int ep_render_credential(char *key, const char *value) {
+    char *setting = strrchr(key, '.');
+    if (!setting || strncmp(key, "credential.", 11)) return 0;
+    *setting++ = 0;
+    if (!tx_eqz(setting, "helper") && !tx_eqz(setting, "usehttppath")) return 0;
+    if (tx_eqz(setting, "helper") && *value &&
+        !tx_eqz(value, "store") && !tx_eqz(value, "cache") && !tx_eqz(value, "manager") &&
+        !tx_eqz(value, "manager-core") && !tx_eqz(value, "!gh auth git-credential") &&
+        !tx_eqz(value, "!/usr/bin/gh auth git-credential")) return 0;
+    if (tx_eqz(setting, "usehttppath") && !tx_eqz(value, "true") && !tx_eqz(value, "false")) return 0;
+    if (strpbrk(key, "\\\"\t\r\n")) return 0;
+    size_t n = strlen(ep_config);
+    if (tx_eqz(key, "credential"))
+        return !cx_fmt(ep_config + n, sizeof ep_config - n, "[credential]\n %s = \"%s\"\n", setting, value);
+    return !cx_fmt(ep_config + n, sizeof ep_config - n, "[credential \"%s\"]\n %s = \"%s\"\n",
+                   key + 11, setting, value);
+}
+
+static int ep_https_credentials(void) {
+    char *http[] = {"git", "config", "--name-only", "--get-regexp", "^http\\.", 0};
+    char *credentials[] = {"git", "config", "--null", "--get-regexp", "^credential\\.", 0};
+    np_result r = {0};
+    int rc = call(http, 0, &r);
+    int normal = rc == 1 && !r.outn && !r.errn;
+    np_free(&r);
+    if (!normal) return 0;
+    rc = call(credentials, 0, &r);
+    int ok = rc == 1 ? !r.outn && !r.errn : rc == 0 && !r.errn;
+    for (size_t at = 0; ok && at < r.outn;) {
+        char *p = r.out + at;
+        char *end = memchr(p, 0, r.outn - at);
+        char *sep = end ? memchr(p, '\n', end - p) : 0;
+        if (!sep) {
+            ok = 0;
+            break;
+        }
+        *sep = 0;
+        if (!ep_render_credential(p, sep + 1)) {
+            ok = 0;
+            break;
+        }
+        at = end - r.out + 1;
+    }
+    np_free(&r);
+    return ok;
+}
+
+static const char *ep_prepare(const char *owner, int promotion) {
     static const char bridge[] =
         "#!/bin/sh\n"
         "unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX\n"
         "cd \"$DEVSVC_EXACT_ROOT\" || exit 1\n"
+        "approval() {\n"
+        "    [ -z \"$DEVSVC_PROMOTION_EXPIRY\" ] && return 0\n"
+        "    now=$(/usr/bin/date +%s) && [ \"$now\" -lt \"$DEVSVC_PROMOTION_EXPIRY\" ] &&\n"
+        "        [ -f \"$DEVSVC_PROMOTION_TABLE\" ] && [ ! -L \"$DEVSVC_PROMOTION_TABLE\" ] &&\n"
+        "        /usr/bin/cmp -s -- \"$DEVSVC_PROMOTION_SEAL\" \"$DEVSVC_PROMOTION_TABLE\"\n"
+        "}\n"
+        "approval_refuse() { printf 'approval\\n' > \"$DEVSVC_EXACT_HOOK_RC\"; exit 1; }\n"
+        "approval || approval_refuse\n"
         "\"$DEVSVC_EXACT_HOOK\" \"$@\"\n"
         "rc=$?\n"
+        "if [ \"$rc\" -eq 0 ]; then approval || approval_refuse; fi\n"
         "printf '%s\\n' \"$rc\" > \"$DEVSVC_EXACT_HOOK_RC\" || exit 1\n"
         "exit \"$rc\"\n";
     char url[4096], second[4096], objects[4200], alt[4300], raw_hook[4200];
@@ -862,12 +939,18 @@ static const char *ep_prepare(const char *owner) {
     if (exact(get, 0, url, sizeof url) || !url[0] || strpbrk(url, "\r\n\t"))
         return "exact-push-endpoint-unbound";
     char *rewrite[] = {"git", "ls-remote", "--get-url", "--", url, 0};
-    if (exact(rewrite, 0, second, sizeof second) || strcmp(url, second))
+    if (!promotion && (exact(rewrite, 0, second, sizeof second) || strcmp(url, second)))
         return "exact-second-url-rewrite";
-    const char *rewrite_why = ep_second_rewrite(url);
+    const char *rewrite_why = promotion ? 0 : ep_second_rewrite(url);
     if (rewrite_why) return rewrite_why;
     const char *path = !strncmp(url, "file://", 7) ? url + 7 : url;
-    if (path[0] != '/' || strpbrk(path, "%?#") || sy_realpath(path, ep_path, sizeof ep_path) < 0)
+    int https = promotion && !strncmp(url, "https://", 8);
+    if (https) {
+        if (!url[8] || url[8] == '/' || strpbrk(url, " @%?#\\") ||
+            cx_fmt(ep_path, sizeof ep_path, "%s", url) || !ep_https_credentials())
+            return "promotion-transport-unsupported";
+        ep_promotion_https = 1;
+    } else if (path[0] != '/' || strpbrk(path, "%?#") || sy_realpath(path, ep_path, sizeof ep_path) < 0)
         return "exact-transport-unsupported";
     char *hook_path[] = {"git", "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", 0};
     sy_stat_t st;
@@ -891,9 +974,10 @@ static const char *ep_prepare(const char *owner) {
         cx_fmt(ep_hook_rc_env, sizeof ep_hook_rc_env, "DEVSVC_EXACT_HOOK_RC=%s", ep_hook_rc_path) ||
         !ep_mkdir("objects/info") || !ep_mkdir("refs/heads") || !ep_mkdir("hooks") ||
         !ep_write("HEAD", "ref: refs/heads/isolated\n", 0600) ||
-        !ep_write("config", "[core]\n bare = true\n", 0600) ||
+        !ep_write("config", ep_config, 0600) ||
         !ep_write("objects/info/alternates", alt, 0600) ||
         !ep_write("hooks/pre-push", bridge, 0700)) return "exact-private-transport";
+    if (https) return 0;
     char *bare[] = {"--git-dir", ep_path, "rev-parse", "--is-bare-repository", 0};
     np_result r = {0};
     int ok = !ep_call(bare, &r) && r.out && r.outn == 5 && !memcmp(r.out, "true\n", 5);
@@ -938,7 +1022,7 @@ static int exact_push(const char *owner) {
         puts("GIT_PUSH_REFUSE\treason=exact-freeze-write-needs-renewal-route");
         return 1;
     }
-    const char *why = ep_prepare(owner);
+    const char *why = ep_prepare(owner, 0);
     if (why) { printf("GIT_PUSH_REFUSE\treason=%s\n", why); return 1; }
     if (!ep_ref(seen) || !exact_local(next)) {
         puts("GIT_PUSH_REFUSE\treason=exact-ref-unverified");
@@ -978,6 +1062,162 @@ static int exact_push(const char *owner) {
         return 1;
     }
     printf("GIT_PUSH_UNKNOWN\treason=exact-remote-not-verified\tcommit=%s\tpush_rc=%d\n", next, rc);
+    return 1;
+}
+
+static int promotion_version(const char *ref) {
+    if (strncmp(ref, "refs/heads/v", 12)) return 0;
+    const char *p = ref + 12;
+    for (int part = 0; part < 3; part++) {
+        size_t n = strspn(p, "0123456789");
+        if (!n) return 0;
+        p += n;
+        if (part < 2 && *p++ != '.') return 0;
+    }
+    return !*p;
+}
+
+static int promotion_ancestor(const char *old, const char *next) {
+    char *args[] = {"merge-base", "--is-ancestor", (char *)old, (char *)next, 0};
+    np_result r = {0};
+    int rc = ep_call(args, &r);
+    np_free(&r);
+    return rc == 0;
+}
+
+static int promotion_proof(const char *old, const char *next, char witness[256], char head[41]) {
+    if (cx_fmt(witness, 256, "refs/heads/%s", promote_version) || !promotion_version(witness)) return 0;
+    char *query[] = {"ls-remote", "--refs", "--heads", "--", ep_path, witness, 0};
+    np_result r = {0};
+    int ok = 0, saw_version = 0;
+    if (ep_call(query, &r) || !r.out || !r.outn || r.outn > 512) goto done;
+    for (size_t at = 0; at < r.outn;) {
+        char *row = r.out + at, *nl = memchr(row, '\n', r.outn - at);
+        if (!nl || nl - row < 42 || row[40] != '\t') goto done;
+        at = nl - r.out + 1;
+        *nl = row[40] = 0;
+        const char *ref = row + 41;
+        if (!oid(row) || strlen(ref) != nl - ref || strchr(ref, '\t')) goto done;
+        if (!tx_eqz(ref, witness) || saw_version++ || tx_copy(head, 41, row, 40)) goto done;
+    }
+    if (!saw_version || !promotion_ancestor(old, next)) goto done;
+    if (!tx_eqz(head, next)) {
+        char spec[300];
+        if (cx_fmt(spec, sizeof spec, "%s:refs/heads/published-witness", witness)) goto done;
+        char *fetch[] = {"fetch", "--no-tags", "--no-write-fetch-head",
+                         "--no-recurse-submodules", "--refmap=", "--", ep_path, spec, 0};
+        np_result fetched = {0};
+        int rc = ep_call(fetch, &fetched);
+        np_free(&fetched);
+        if (rc) goto done;
+        char *verify[] = {"rev-parse", "--verify", "refs/heads/published-witness", 0};
+        np_result readback = {0};
+        int same = !ep_call(verify, &readback) && readback.outn == 41 &&
+                   readback.out[40] == '\n' && !memcmp(readback.out, head, 40);
+        np_free(&readback);
+        if (!same) goto done;
+    }
+    /* Find NEW and then F along the published first-parent line. */
+    char *walk[] = {"rev-list", "--first-parent", "--max-count=4096", head, 0};
+    np_result chain = {0};
+    int seen = 0;
+    if (!ep_call(walk, &chain) && chain.outn && chain.outn % 41 == 0) {
+        for (size_t i = 0; i < chain.outn; i += 41) {
+            if (chain.out[i + 40] != '\n') break;
+            if (!memcmp(chain.out + i, next, 40)) seen = 1;
+            if (!memcmp(chain.out + i, promote_frozen, 40)) { ok = seen; break; }
+        }
+    }
+    np_free(&chain);
+done:
+    np_free(&r);
+    return ok;
+}
+
+/* The core has parsed these exact bytes and pinned version, owner, F and
+ * expiry. The digest binds that approval even if a new row has the same owner. */
+static int promotion_approval_unchanged(int seal) {
+    char table[4200], private_file[4600], hash[65];
+    int64_t size = 0;
+    unsigned char *bytes = 0;
+    sy_stat_t st;
+    long now = sy_wall_s();
+    if (now <= 0 || now >= promote_expiry ||
+        cx_fmt(table, sizeof table, "%s/build/freeze.tsv", root) ||
+        sy_lstat(table, &st) || st.kind != 'f' ||
+        sy_read_file(table, &bytes, &size, 1 << 16) || !bytes) return 0;
+    int ok = size > 0 && !sy_sha256_hex(bytes, size, hash) && tx_eqz(hash, promote_sha);
+    if (ok && seal) {
+        ok = !cx_fmt(private_file, sizeof private_file, "%s/promotion.freeze", ep_git) &&
+             !cx_fmt(ep_freeze_env, sizeof ep_freeze_env, "DEVSVC_PROMOTION_TABLE=%s", table) &&
+             !cx_fmt(ep_seal_env, sizeof ep_seal_env, "DEVSVC_PROMOTION_SEAL=%s", private_file) &&
+             !cx_fmt(ep_expiry_env, sizeof ep_expiry_env, "DEVSVC_PROMOTION_EXPIRY=%ld", promote_expiry) &&
+             !sy_write_atomic(private_file, bytes, size, 0400);
+    }
+    mm_free(bytes);
+    now = sy_wall_s();
+    return ok && now > 0 && now < promote_expiry;
+}
+
+static int promotion_hook_revoked(void) {
+    unsigned char *line = 0;
+    int64_t size = 0;
+    if (sy_read_file(ep_hook_rc_path, &line, &size, 16) || !line) return 0;
+    int revoked = size == 9 && !memcmp(line, "approval\n", 9);
+    mm_free(line);
+    return revoked;
+}
+
+/* An explicit promotion never falls back to the ordinary replay route. */
+static int published_fast_forward(const char *old, const char *next) {
+    char ref[256], head[41], spec[340], lease[340], seen[41];
+    if (!promotion_approval_unchanged(0)) {
+        puts("PUSH_REPLAY_REFUSE\treason=published-release-approval-changed");
+        return 1;
+    }
+    if (ep_prepare("cc", 1) || !exact_local(next)) {
+        puts("PUSH_REPLAY_REFUSE\treason=published-context");
+        return 1;
+    }
+    if (!promotion_proof(old, next, ref, head) || !exact_local(next) ||
+        cx_fmt(spec, sizeof spec, "%s:%s", next, branch) ||
+        cx_fmt(lease, sizeof lease, "--force-with-lease=%s:%s", branch, old)) {
+        puts("PUSH_REPLAY_REFUSE\treason=published-proof");
+        return 1;
+    }
+    printf("PUSH_REPLAY_PUBLICATION\tref=%s\tpublished=%s\tbase=%s\ttip=%s\n", ref, head, old, next);
+    char *send[] = {"push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
+                    lease, "--", ep_path, spec, 0};
+    if (!promotion_approval_unchanged(1)) {
+        puts("PUSH_REPLAY_REFUSE\treason=published-release-approval-changed");
+        return 1;
+    }
+    np_result r = {0};
+    int rc = ep_call(send, &r);
+    char stale[440];
+    int rejected = rc == 1 && r.out &&
+                   !cx_fmt(stale, sizeof stale, "\n!\t%s\t[rejected] (stale info)\n", spec) &&
+                   strstr(r.out, stale);
+    if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    np_free(&r);
+    if (!rc) return 0;
+    if (promotion_hook_revoked()) {
+        puts("PUSH_REPLAY_REFUSE\treason=published-release-approval-changed");
+        return 1;
+    }
+    if (ep_ref(seen)) {
+        if (tx_eqz(seen, next)) return 0;
+        if (rejected) {
+            puts("PUSH_REPLAY_REFUSE\treason=published-base-moved");
+            return 1;
+        }
+        if (tx_eqz(seen, old) && ep_hook_refused()) {
+            puts("PUSH_REPLAY_REFUSE\treason=published-pre-push-hook");
+            return 1;
+        }
+    }
+    puts("PUSH_REPLAY_UNKNOWN\treason=published-push-not-verified");
     return 1;
 }
 
@@ -1077,6 +1317,19 @@ int main(int argc, char **argv) {
         } else if (tx_eqz(argv[start], "--push-owner") && start + 1 < argc) {
             if (push_owner[0] || !norm_owner(argv[start + 1], push_owner, sizeof push_owner)) return 2;
             start += 2;
+        } else if (tx_eqz(argv[start], "--promote-published") && start + 5 < argc) {
+            char *end = 0;
+            if (promote_version || !oid(argv[start + 2]) || !oid(argv[start + 3]) ||
+                strlen(argv[start + 4]) != 64 || strspn(argv[start + 4], "0123456789abcdef") != 64 ||
+                !argv[start + 5][0] || strlen(argv[start + 5]) > 18 ||
+                strspn(argv[start + 5], "0123456789") != strlen(argv[start + 5])) return 2;
+            promote_version = argv[start + 1];
+            promote_frozen = argv[start + 2];
+            promote_main = argv[start + 3];
+            promote_sha = argv[start + 4];
+            promote_expiry = strtol(argv[start + 5], &end, 10);
+            if (!end || *end || promote_expiry <= 0) return 2;
+            start += 6;
         } else if (tx_eqz(argv[start], "--from-receipt")) {
             from_receipt = 1;
             start++;
@@ -1089,6 +1342,11 @@ int main(int argc, char **argv) {
             nexplicit++;
             start += 2;
         } else return 2;
+    }
+    char caller[64];
+    if (norm_owner(sy_env("DEVSVC_OWNER"), caller, sizeof caller)) {
+        char *suffix = strchr(caller, ':');
+        promotion_caller = tx_eqz(suffix ? suffix + 1 : caller, "cc") && tx_eqz(push_owner, "cc");
     }
     if (push_owner[0] && sy_setenv("DEVSVC_OWNER", push_owner, 1)) return 2;
     requested.n=argc-start;
@@ -1119,13 +1377,27 @@ int main(int argc, char **argv) {
     if (exact(read_branch, 0, branch, sizeof branch) ||
         strncmp(branch,"refs/heads/",11)||exact(read_top,0,top,sizeof top)||!tx_eqz(root,top))return 2;
     if (exact_ref) {
-        if (!push_owner[0] || merge_owner || from_receipt || nexplicit || requested.n != 1 ||
+        if (promote_version || !push_owner[0] || merge_owner || from_receipt || nexplicit || requested.n != 1 ||
             strcmp(branch, exact_ref) || !strcmp(exact_old, requested.id[0])) return 2;
         int status = exact_push(push_owner);
         if (ep_git[0]) {
             end_ns = cleanup_ns;
             if (remove_tree(ep_git)) fprintf(stderr, "PUSH_REPLAY_NOTE\tcleanup=%s\n", ep_git);
         }
+        return status;
+    }
+    if (promote_version) {
+        if (!promotion_caller || !tx_eqz(branch, "refs/heads/main") || merge_owner ||
+            from_receipt || nexplicit || requested.n != 1 || getenv("GIT_COMMON_DIR") ||
+            getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES") || getenv("GIT_SHALLOW_FILE") ||
+            getenv("GIT_CONFIG_COUNT") || getenv("GIT_CONFIG_PARAMETERS")) {
+            puts("PUSH_REPLAY_REFUSE\treason=published-mode-or-owner");
+            return 1;
+        }
+        int status = published_fast_forward(promote_main, requested.id[0]);
+        end_ns = cleanup_ns;
+        if (ep_git[0] && remove_tree(ep_git)) fprintf(stderr, "PUSH_REPLAY_NOTE\tcleanup=%s\n", ep_git);
+        if (!status) printf("GIT_PUSH\trc=0\tcommit=%s\tmode=promote-published\n", requested.id[0]);
         return status;
     }
     char *verify[]={"git","cat-file","-t",requested.id[requested.n-1],0};char kind[32];

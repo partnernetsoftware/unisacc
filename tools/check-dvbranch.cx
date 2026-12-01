@@ -14,6 +14,7 @@
 #pragma unisa use sys.proc
 #pragma unisa use sys.time
 #pragma unisa use sys.env
+#pragma unisa use sys.sha
 #pragma unisa use sysx.process
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
@@ -89,13 +90,265 @@ static int extract_kv(const char *s, const char *key, char *dst, int cap) {
     return -1;
 }
 
+static int lifecycle_run(const char *repo, const char *cmd, long deadline, char *out, int cap) {
+    long remaining = (deadline - sy_now_ms()) / 1000;
+    if (remaining < 1) { out[0] = 0; return -1; }
+    return run_sh(repo, cmd, remaining > 10 ? 10 : (int)remaining, out, cap);
+}
+
+static void check_read_only_git_output(const char *repo, const char *owner, const char *old, long deadline) {
+    static const struct { const char *args, *subcommand, *name; } cases[] = {
+        {"archive --output=.claude/worktrees/v-bob/git-output.tmp HEAD", "archive", "lifecycle-archive-output-refused"},
+        {"archive -vo.claude/worktrees/v-bob/git-output.tmp HEAD", "archive", "lifecycle-archive-cluster-output-refused"},
+        {"diff --output .claude/worktrees/v-bob/git-output.tmp HEAD", "diff", "lifecycle-diff-output-refused"},
+        {"diff --outp=.claude/worktrees/v-bob/git-output.tmp HEAD", "diff", "lifecycle-diff-abbreviated-output-refused"},
+        {"log -1 --output=.claude/worktrees/v-bob/git-output.tmp HEAD", "log", "lifecycle-log-output-refused"},
+        {"show --outpu .claude/worktrees/v-bob/git-output.tmp HEAD", "show", "lifecycle-show-output-refused"},
+        {"shortlog --output=.claude/worktrees/v-bob/git-output.tmp -1 HEAD", "shortlog", "lifecycle-shortlog-output-refused"},
+        {"rev-list --output=.claude/worktrees/v-bob/git-output.tmp -1 HEAD", "rev-list", "lifecycle-rev-list-output-refused"},
+        {"blame --output=.claude/worktrees/v-bob/git-output.tmp HEAD -- .gitignore", "blame", "lifecycle-blame-output-refused"}
+    };
+    char command[4096], out[8192], expected[96], leaf[4200];
+    if (cx_fmt(leaf, sizeof leaf, "%s/git-output.tmp", old)) return;
+    sy_stat_t st;
+    for (int i = 0; i < (int)(sizeof cases / sizeof cases[0]); i++) {
+        if (cx_fmt(command, sizeof command, "%s git %s", owner, cases[i].args) ||
+            cx_fmt(expected, sizeof expected, "GIT_REFUSE\treason=read-only-output-option\tcommand=%s\n",
+                   cases[i].subcommand)) return;
+        int rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+        ck(rc == 2 && !strcmp(out, expected) && sy_lstat(leaf, &st) == -ENOENT, cases[i].name, out);
+    }
+    if (cx_fmt(command, sizeof command, "%s git archive --format=tar 'HEAD^{tree}' .gitignore", owner)) return;
+    int archive = !lifecycle_run(repo, command, deadline, out, sizeof out) &&
+                  !strncmp(out, ".gitignore", sizeof ".gitignore" - 1);
+    if (cx_fmt(command, sizeof command, "%s git diff --name-only HEAD -- --output", owner)) return;
+    int diff = !lifecycle_run(repo, command, deadline, out, sizeof out);
+    if (cx_fmt(command, sizeof command, "%s git log -1 --format=%%s HEAD", owner)) return;
+    int log = !lifecycle_run(repo, command, deadline, out, sizeof out) && !strcmp(out, "init\n");
+    if (cx_fmt(command, sizeof command, "%s git show -s --format=%%s HEAD", owner)) return;
+    int show = !lifecycle_run(repo, command, deadline, out, sizeof out) && !strcmp(out, "init\n");
+    ck(archive && diff && log && show && sy_lstat(leaf, &st) == -ENOENT,
+       "lifecycle-read-only-git-stdout-still-available", out);
+    if (cx_fmt(command, sizeof command, "%s git grep -o -h clean -- plans/readme.txt", owner)) return;
+    int rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(rc == 0 && !strcmp(out, "clean\n"), "lifecycle-grep-short-o-keeps-only-matching-stdout", out);
+}
+
+static int lifecycle_index_sha(const char *path, char sha[65]) {
+    unsigned char *bytes = 0;
+    int64_t size = 0;
+    if (sy_read_file(path, &bytes, &size, 65536) || !bytes) return 1;
+    int rc = sy_sha256_hex(bytes, size, sha);
+    mm_free(bytes);
+    return rc;
+}
+
+static void check_status_index(const char *repo, const char *owner, long deadline) {
+    char command[4096], out[8192], index[4200], tracked[4200], before[65], after[65], raw[65];
+    if (cx_fmt(command, sizeof command, "GIT_OPTIONAL_LOCKS=1 %s git status", owner) ||
+        cx_fmt(index, sizeof index, "%s/.git/index", repo) ||
+        cx_fmt(tracked, sizeof tracked, "%s/plans/readme.txt", repo) ||
+        lifecycle_index_sha(index, before) ||
+        sy_write_atomic(tracked, "clean-base\n", sizeof "clean-base\n" - 1, 0644)) return;
+    int rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    int unchanged = !rc && strstr(out, "GIT_STATUS\t") &&
+                    !lifecycle_index_sha(index, after) && !strcmp(before, after);
+    /* A real status with optional locks enabled must refresh this setup. */
+    rc = lifecycle_run(repo, "GIT_OPTIONAL_LOCKS=1 git status --porcelain", deadline, out, sizeof out);
+    ck(unchanged && !rc && !lifecycle_index_sha(index, raw) && strcmp(before, raw),
+       "lifecycle-no-arg-status-keeps-index-bytes", out);
+}
+
+static void check_lifecycle(const char *repo, const char *inst, const char *peer, const char *bin) {
+    char command[4096], out[8192], tip[64], owner[2048], rename[4096], old[4096], target[4096], dirty[4200];
+    char lock_path[4200], intent[4200];
+    long deadline = sy_now_ms() + 28000;
+    if (cx_fmt(owner, sizeof owner, "env DEVSVC_OWNER=cc UNISACC_DEVSVC_DIR='%s' DEVSVC_SELF_BIN='%s' '%s'", inst, bin, bin) ||
+        cx_fmt(old, sizeof old, "%s/.claude/worktrees/v-bob", repo) ||
+        cx_fmt(target, sizeof target, "%s/.claude/worktrees/w-bob", repo) ||
+        cx_fmt(dirty, sizeof dirty, "%s/local.txt", old) ||
+        cx_fmt(lock_path, sizeof lock_path, "%s/.git/unisacc-worktree-lifecycle.lock", repo) ||
+        cx_fmt(intent, sizeof intent, "%s/.git/unisacc-worktree-rename-bob.intent", repo)) {
+        ck(0, "lifecycle-setup", "buffer");
+        return;
+    }
+    if (lifecycle_run(repo, "git worktree add -qb v/bob .claude/worktrees/v-bob", deadline, out, sizeof out) ||
+        lifecycle_run(old, "git rev-parse HEAD", deadline, tip, sizeof tip)) return;
+    trim_ws(tip);
+    if (cx_fmt(rename, sizeof rename, "%s worktree rename --owner bob --from v-bob --expect-tip %s", owner, tip) ||
+        cx_fmt(command, sizeof command, "%s --dry", rename)) return;
+    sy_stat_t st;
+    int initially_absent = sy_lstat(lock_path, &st) == -ENOENT && sy_lstat(intent, &st) == -ENOENT;
+    int rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(initially_absent && rc == 1 &&
+       !strcmp(out, "WORKTREE_RENAME\tstatus=REFUSE\treason=lifecycle-lock-uninitialized\n") &&
+       sy_lstat(lock_path, &st) == -ENOENT && sy_lstat(intent, &st) == -ENOENT &&
+       sy_exists(old) == 1 && sy_lstat(target, &st) == -ENOENT, "lifecycle-first-dry-creates-no-lock-or-intent", out);
+    if (cx_fmt(command, sizeof command, "%s branch create --owner alice --unit U-ALICE", owner)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(!rc && strstr(out, "branch=w/alice\t") && strstr(out, "/.claude/worktrees/w-alice\t"), "lifecycle-canonical-create", out);
+    if (cx_fmt(command, sizeof command, "%s worktree switch --owner alice", owner)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(!rc && strstr(out, "branch=w/alice\t") && strstr(out, "existed=1"), "lifecycle-existing-switch", out);
+    if (cx_fmt(command, sizeof command, "%s worktree rename --owner bob --from v0.1.16 --expect-tip %s", owner, tip)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(rc == 2 && strstr(out, "status=REFUSE\treason=args-or-git-environment"), "lifecycle-version-refused", out);
+    if (cx_fmt(command, sizeof command, "%s branch create --owner ujs", owner)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "branch-bad-owner"), "lifecycle-ujs-refused", out);
+    if (cx_fmt(command, sizeof command, "%s branch create --owner v-bob", owner)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "branch-bad-owner"), "lifecycle-v-name-refused", out);
+
+    char ahead[64], rollback[160], protected_path[4200];
+    if (lifecycle_run(old, "git commit -q --allow-empty -m unmerged", deadline, out, sizeof out) ||
+        lifecycle_run(old, "git rev-parse HEAD", deadline, ahead, sizeof ahead)) return;
+    trim_ws(ahead);
+    if (cx_fmt(command, sizeof command, "%s worktree rename --owner bob --from v-bob --expect-tip %s", owner, ahead)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    int unmerged = rc == 1 && strstr(out, "reason=source-ahead-of-version") &&
+                   sy_exists(old) == 1 && sy_exists(target) == 0;
+    rc = lifecycle_run(repo, "git rev-parse --verify refs/heads/v/bob", deadline, out, sizeof out);
+    trim_ws(out);
+    unmerged = unmerged && !rc && !strcmp(out, ahead);
+    rc = lifecycle_run(repo, "git rev-parse --verify --quiet refs/heads/w/bob", deadline, out, sizeof out);
+    ck(unmerged && rc == 1, "lifecycle-ahead-keeps-both-refs", out);
+    if (cx_fmt(rollback, sizeof rollback, "git reset -q --hard %s", tip) ||
+        lifecycle_run(old, rollback, deadline, out, sizeof out) ||
+        sy_write_atomic(dirty, "keep\n", 5, 0644)) return;
+    rc = lifecycle_run(repo, rename, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "status=REFUSE\treason=worktree-dirty") &&
+       sy_is_reg(dirty) == 1 && sy_exists(target) == 0, "lifecycle-dirty-refused", out);
+    if (sy_unlink(dirty) || cx_fmt(protected_path, sizeof protected_path, "%s/.git/unisacc-merge-hold", repo) ||
+        sy_write_atomic(protected_path, "hold\n", 5, 0600)) return;
+    rc = lifecycle_run(repo, rename, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "reason=freeze-or-merge-hold") && sy_exists(old) == 1 && sy_exists(target) == 0,
+       "lifecycle-merge-hold-refused", out);
+    if (sy_unlink(protected_path) || sy_mkdir(target, 0700)) return;
+    rc = lifecycle_run(repo, rename, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "reason=target-exists") && sy_exists(old) == 1 && sy_exists(target) == 1,
+       "lifecycle-target-exists-refused", out);
+    static const char ledger_ignore[] = "/build/deferred-gates.tsv\n";
+    if (sy_rmdir(target) ||
+        cx_fmt(protected_path, sizeof protected_path, "%s/.git/info/exclude", repo) ||
+        sy_write_atomic(protected_path, ledger_ignore, sizeof ledger_ignore - 1, 0644) ||
+        cx_fmt(protected_path, sizeof protected_path, "%s/build", old) || sy_mkdir(protected_path, 0700) ||
+        cx_fmt(protected_path, sizeof protected_path, "%s/build/deferred-gates.tsv", old) ||
+        sy_write_atomic(protected_path, "preserve\n", 9, 0600) ||
+        lifecycle_run(old, "git check-ignore -q -- build/deferred-gates.tsv", deadline, out, sizeof out) ||
+        lifecycle_run(old, "git --no-optional-locks status --porcelain", deadline, out, sizeof out) || out[0]) return;
+    rc = lifecycle_run(repo, rename, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "reason=ledger-adoption-required") &&
+       sy_is_reg(protected_path) == 1 && sy_exists(target) == 0, "lifecycle-anchored-ledger-refused", out);
+    if (sy_unlink(protected_path)) return;
+    const char *adoptions[]={"unisacc-adopt-bob.tsv","unisacc-adopt2-bob.receipt"};
+    const char *checks[]={"lifecycle-legacy-adoption-refused","lifecycle-canonical-adoption-refused"};
+    for (int i=0;i<2;i++) {
+        if (cx_fmt(protected_path,sizeof protected_path,"%s/.git/%s",repo,adoptions[i]) ||
+            sy_write_atomic(protected_path,"keep\n",5,0600)) return;
+        rc=lifecycle_run(repo,rename,deadline,out,sizeof out);
+        ck(rc==1 && strstr(out,"reason=ledger-adoption-required") &&
+           sy_is_reg(protected_path)==1 && sy_exists(old)==1 && sy_exists(target)==0,checks[i],out);
+        if (sy_unlink(protected_path)) return;
+    }
+    int locked = sy_open(lock_path, O_RDWR, 0600);
+    if (locked < 0) return;
+    if (sy_flock(locked, 6) || cx_fmt(command, sizeof command, "%s x --par 1 --bg -- sleep 4", owner)) {
+        sy_close(locked);
+        return;
+    }
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "JOB_REFUSE\treason=worktree-lifecycle-active"),
+       "lifecycle-held-lock-refuses-new-job", out);
+    if (cx_fmt(command, sizeof command, "%s f write plans/readme.txt --from plans/readme.txt", owner)) {
+        sy_close(locked);
+        return;
+    }
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "DEVSVC_REFUSE\treason=worktree-lifecycle-active\tcommand=f"),
+       "lifecycle-held-lock-refuses-foreground-write", out);
+    check_read_only_git_output(repo, owner, old, deadline);
+    check_status_index(repo, owner, deadline);
+    if (sy_close(locked)) return;
+    char peer_call[2048];
+    if (cx_fmt(peer_call, sizeof peer_call, "env DEVSVC_OWNER=cc UNISACC_DEVSVC_DIR='%s' DEVSVC_SELF_BIN='%s' '%s'", peer, bin, bin) ||
+        cx_fmt(command, sizeof command, "%s x --par 1 --bg -- sleep 4", peer_call)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    char id[64];
+    char *start = strstr(out, "JOB\t");
+    char *end = start ? strchr(start + 4, '\t') : 0;
+    if (rc || !end || tx_copy(id, sizeof id, start + 4, end - start - 4) ||
+        !id[0] || strspn(id, "0123456789-") != strlen(id)) return;
+    rc = lifecycle_run(repo, rename, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "reason=jobs-or-lifecycle-active") &&
+       sy_exists(old) == 1 && sy_exists(target) == 0, "lifecycle-real-job-refuses-rename", out);
+    if (cx_fmt(command, sizeof command, "%s --dry", rename)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(rc == 1 && strstr(out, "reason=jobs-or-lifecycle-active") && !strstr(out, "status=PLAN"),
+       "lifecycle-peer-job-refuses-dry-plan", out);
+    if (cx_fmt(command, sizeof command, "%s wait %s --timeout-ms 6000", peer_call, id) ||
+        lifecycle_run(repo, command, deadline, out, sizeof out)) return;
+    locked = sy_open(lock_path, O_RDWR, 0600);
+    if (locked < 0) return;
+    int available = 0;
+    long unlock_deadline = sy_now_ms() + 1000;
+    while (sy_now_ms() < unlock_deadline) {
+        if (!sy_flock(locked, 6)) { available = 1; break; }
+        sy_sleep_ms(10);
+    }
+    if (sy_close(locked) || !available) return;
+    char ready[4200], lc_env[4200];
+    if (cx_fmt(ready, sizeof ready, "%s/.git/lifecycle-foreground-ready", repo) ||
+        cx_fmt(lc_env, sizeof lc_env, "UNISACC_DEVSVC_DIR=%s", peer)) return;
+    char *actor[] = {"env", "DEVSVC_OWNER=cc", lc_env, (char *)bin, "x", "--par", "1",
+                     "--", "sh", "-c", "printf 'ready\\n' > \"$1\" && exec sleep 4", "sh", ready, 0};
+    sy_spawn_t launch;
+    sy_spawn_init(&launch);
+    launch.argv = actor;
+    launch.cwd = repo;
+    launch.pgroup = -1;
+    launch.deadline_ms = 7000;
+    launch.out_fd = SY_STDIO_NULL;
+    launch.err_fd = SY_STDIO_NULL;
+    sy_child_t child;
+    if (sy_proc_spawn(&launch, &child)) return;
+    long ready_end = sy_now_ms() + 1500;
+    while (sy_now_ms() < ready_end && sy_exists(ready) == 0) sy_sleep_ms(10);
+    int witness = sy_is_reg(ready) == 1;
+    rc = witness && !cx_fmt(command, sizeof command, "%s --dry", rename) ?
+        lifecycle_run(repo, command, deadline, out, sizeof out) : -1;
+    ck(witness && rc == 1 && strstr(out, "reason=jobs-or-lifecycle-active") && !strstr(out, "status=PLAN"),
+       "lifecycle-peer-foreground-writer-refuses-dry-plan", out);
+    rc = witness ? lifecycle_run(repo, rename, deadline, out, sizeof out) : -1;
+    ck(witness && rc == 1 && strstr(out, "reason=jobs-or-lifecycle-active") &&
+       sy_exists(old) == 1 && sy_exists(target) == 0, "lifecycle-peer-foreground-writer-refuses-rename", out);
+    sy_exit_t stopped;
+    if (sy_proc_wait(&child, &stopped) || sy_exit_code(&stopped) || sy_unlink(ready) ||
+        cx_fmt(command, sizeof command, "%s --dry", rename)) return;
+    rc = lifecycle_run(repo, command, deadline, out, sizeof out);
+    ck(!rc && strstr(out, "status=PLAN") && sy_exists(old) == 1 && sy_exists(target) == 0,
+       "lifecycle-dry-keeps-paths", out);
+    rc = lifecycle_run(repo, rename, deadline, out, sizeof out);
+    int moved = !rc && strstr(out, "status=OK") && sy_exists(old) == 0 && sy_exists(target) == 1;
+    rc = lifecycle_run(target, "git symbolic-ref --short HEAD", deadline, out, sizeof out);
+    ck(moved && !rc && !strcmp(out, "w/bob\n"), "lifecycle-moved-ref", out);
+    rc = lifecycle_run(target, "git rev-parse HEAD", deadline, out, sizeof out);
+    trim_ws(out);
+    ck(!rc && !strcmp(out, tip), "lifecycle-tip-kept", out);
+    rc = lifecycle_run(repo, rename, deadline, out, sizeof out);
+    ck(!rc && strstr(out, "status=OK") && sy_exists(old) == 0 && sy_exists(target) == 1,
+       "lifecycle-retry-idempotent", out);
+}
+
 int main(int argc, char **argv) {
     char root[4096], tmp[4096], fx[4096], inst[4096], dv_bin[4096], src_pay[4096];
     char out[32768], cmd[8192];
     const char *prepared_core = 0;
+    int lifecycle_only = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--quiet")) g_quiet = 1;
+        else if (!strcmp(argv[i], "--lifecycle-only")) lifecycle_only = 1;
         else if (argv[i][0] != '-' && !prepared_core) prepared_core = argv[i];
     }
     if (!prepared_core || prepared_core[0] != '/' || sy_is_reg(prepared_core) != 1) {
@@ -118,7 +371,7 @@ int main(int argc, char **argv) {
                      "git init -q \"%s\" && "
                      "git -C \"%s\" config user.email dvbr@test && git -C \"%s\" config user.name dvbr",
                      fx, fx, fx, fx, fx);
-        int rc0 = run_sh(tmp, cmd, 20, out, (int)sizeof out);
+        int rc0 = run_sh(tmp, cmd, lifecycle_only ? 4 : 20, out, (int)sizeof out);
 
         (void)cx_fmt(repo_tsv, sizeof repo_tsv, "%s/tools/devsvc-repo.tsv", fx);
         (void)cx_fmt(units_tsv, sizeof units_tsv, "%s/plans/v01x-units.md", fx);
@@ -142,7 +395,8 @@ int main(int argc, char **argv) {
                 "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
                 "| U10-1 | 10 | win stack probes | agyneon2 | w/agyneon2-v0110-win-probe | REVIEW | - | b2b456c00 |\n"
                 "| U-ALICE | 10 | devsvc branch \\| unit test | alice | w/alice | DOING | - | - |\n"
-                "| U-ALICE-SECOND | 10 | second unit | alice | w/alice | DOING | - | - |\n";
+                "| U-ALICE-SECOND | 10 | second unit | alice | w/alice | DOING | - | - |\n"
+                "| U-ALICE-OLD | 10 | legacy unit | alice | w/alice-old | DONE | - | - |\n";
             int w1 = sy_write_atomic(repo_tsv, rt_buf, (long)strlen(rt_buf), 0644);
             int w2 = sy_write_atomic(units_tsv, ut_buf, (long)strlen(ut_buf), 0644);
             int w3 = sy_write_atomic(dummy_cx, "clean-base\n", 11, 0644);
@@ -152,7 +406,8 @@ int main(int argc, char **argv) {
                          "git -C \"%s\" add plans tools .gitignore && git -C \"%s\" commit -q -m init && "
                          "git -C \"%s\" update-ref refs/remotes/origin/v0.1.16 HEAD",
                          root, fx, fx, fx, fx, fx);
-            int rc1 = (rc0 == 0 && w1 == 0 && w2 == 0 && w3 == 0) ? run_sh(fx, cmd, 20, out, (int)sizeof out) : -1;
+            int rc1 = (rc0 == 0 && w1 == 0 && w2 == 0 && w3 == 0) ?
+                run_sh(fx, cmd, lifecycle_only ? 4 : 20, out, (int)sizeof out) : -1;
             ck(rc1 == 0, "fixture-repo-setup", out);
             if (rc1 != 0) { (void)sy_remove_all(tmp); return 1; }
         }
@@ -163,8 +418,27 @@ int main(int argc, char **argv) {
         (void)cx_fmt(cmd, sizeof cmd,
                      "env -u DEVSVC_OWNER UNISACC_DEVSVC_DIR=\"%s\" DEVSVC_SELF_BIN=\"%s\" \"%s\" start --ttl 60 --idle 30",
                      inst, dv_bin, dv_bin);
-        int rcs = run_sh(fx, cmd, 20, out, (int)sizeof out);
+        int rcs = run_sh(fx, cmd, lifecycle_only ? 4 : 20, out, (int)sizeof out);
         ck(rcs == 0 && (strstr(out, "OK\tstarted") != 0 || strstr(out, "OK\talready") != 0), "start-isolated-devsvc", out);
+    }
+
+    if (lifecycle_only) {
+        char peer[4096];
+        if (cx_fmt(peer, sizeof peer, "%s/peer", tmp) ||
+            cx_fmt(cmd, sizeof cmd, "env UNISACC_DEVSVC_DIR='%s' DEVSVC_SELF_BIN='%s' '%s' start --ttl 60 --idle 30",
+                   peer, dv_bin, dv_bin)) return 2;
+        int started = !run_sh(fx, cmd, 4, out, sizeof out) && strstr(out, "OK\tstarted");
+        ck(started, "lifecycle-start-peer-instance", out);
+        if (started) {
+            check_lifecycle(fx, inst, peer, dv_bin);
+            if (cx_fmt(cmd, sizeof cmd, "env UNISACC_DEVSVC_DIR='%s' '%s' stop", peer, dv_bin) ||
+                run_sh(fx, cmd, 3, out, sizeof out)) g_fail++;
+        }
+        if (cx_fmt(cmd, sizeof cmd, "env UNISACC_DEVSVC_DIR='%s' '%s' stop", inst, dv_bin) ||
+            run_sh(fx, cmd, 3, out, sizeof out)) g_fail++;
+        if (sy_remove_all(tmp)) g_fail++;
+        sy_printf("CHECK_DVBRANCH_LIFECYCLE\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+        return g_pass == 38 && !g_fail ? 0 : 1;
     }
 
     /* 3. Own-owner branch create rc 0 + server creates worktree under .claude/worktrees/ */
@@ -313,11 +587,17 @@ int main(int argc, char **argv) {
                    dv_bin)) return 2;
         int quota = run_sh(fx, cmd, 15, out, (int)sizeof out);
         ck(quota == 1 && strstr(out, "WORKTREES\talice=2"), "duplicated-owner-worktree-counted", out);
+        if (cx_fmt(cmd, sizeof cmd, "'%s' branch list", dv_bin)) return 2;
+        int listed = run_sh(fx, cmd, 15, out, (int)sizeof out);
+        const char *legacy = strstr(out, "owner=alice\tbranch=w/alice-old\t");
+        ck(listed == 0 && legacy && strstr(legacy, "\tname=LEGACY\n") &&
+           !strstr(out, "owner=alice-old\t"), "legacy-branch-list-uses-roster-owner", out);
         if (cx_fmt(cmd, sizeof cmd, "'%s' worktree migration", dv_bin)) return 2;
         int migration = run_sh(fx, cmd, 15, out, (int)sizeof out);
-        ck(migration == 0 && strstr(out, "rename=git branch -m w/alice-old w/alice") &&
-           strstr(out, "rename=git branch -m v/legacy w/legacy") &&
-           strstr(out, "rename=git worktree move"), "legacy-migration-plan-is-read-only", out);
+        ck(migration == 0 && strstr(out, "name=w/alice-old\towner=alice\ttarget=w/alice") &&
+           strstr(out, "name=v/legacy\towner=legacy\ttarget=w/legacy") &&
+           strstr(out, "target=") && strstr(out, "/.claude/worktrees/w-alice-old"),
+           "legacy-migration-plan-is-read-only", out);
         if (run_sh(fx, "git worktree remove .claude/worktrees/w-alice-old", 10, out, (int)sizeof out)) return 2;
     } else {
         ck(0, "commit-on-created-branch", "no wt_alice");
