@@ -79,7 +79,7 @@
 | V16-devsvc-branches | v0.1.16 | devsvc per-window branch default base and integrator-only version worktree | cdx-devsvc | v/cdx-devsvc | DONE | - | de1cb91b7 |
 | V16-devsvc-deferred-freeze | v0.1.16 | 冻结前核对已合入窗口的延期账本和验收树，拒绝待核销记录 | cdx-devsvc | - | DONE | - | 348dda1d6 |
 | V16-devsvc-lane-facts | v0.1.16 | 补齐窗口头文件事实门的检查或延期，并在集成合并验证 | cdx-devsvc | - | DONE | - | d9a05823b |
-| V16-devsvc-lane-toolsreg | v0.1.16 | 窗口新工具携带登记事实，集成投影并核对工具清单与分片 | cdx-devsvc | - | DOING | - | - |
+| V16-devsvc-lane-toolsreg | v0.1.16 | 窗口新工具携带登记事实，集成投影并核对工具清单与分片 | cdx-devsvc | - | DONE | - | 1f2afa3a6 |
 | V16-prerun-pack | v0.1.16 | prerun parallel-8 outer 58 s window packing, runnerprep cap, prerun STOP alert (root cause of W0160/W0162/W0169/W0219/W0227 rc=124) | cc3 | w/cc3-prerun-pack | DONE | - | ce10124d2 |
 | V16-preflight-rearm | v0.1.16 | freeze-aware preflight, owner RE-ARM verb, retire three win-arm64 allowlist rows | cdx-b | w/cdx-b-preflight-rearm | DONE | - | 4e4306403 |
 | V17-prep-stateful-guest | v0.1.16 | v0.1.17 stateful guest plan: unit list, dependencies on v0.1.16 deliverables, what can start now | cdx-c | w/cdx-c-prep-stateful-guest | DONE | - | c3d2fb262 |
