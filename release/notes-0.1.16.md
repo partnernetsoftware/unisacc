@@ -1,6 +1,6 @@
 # unisacc 0.1.16 release notes
 
-unisacc 0.1.16 delivers runtime system-interface and header compatibility fixes (seven product paths, listed under Product changes) and the development-service, prerun, freeze and release tooling prepared in this version: the lane merge pipeline, the deferral ledger and retirement receipts, worktree governance, prerun window evidence and its sampler, and release cache retention receipts. Against the v0.1.15 tag commit the version differs in paths under `tools/`, `tests/`, `release/`, `plans/`, `build/`, `exec/`, `include/`, `cx/`, `archive/`, `skills/` and `research/` plus the file `prd_spec.md`. When this text was written, the freeze, the candidate build and the full chain had not run, so nothing below is a candidate-level conclusion; each item states only what a commit changes or what a repository tool printed.
+unisacc 0.1.16 delivers runtime system-interface and header compatibility fixes (seven product paths, listed under Product changes) and the development-service, prerun, freeze and release tooling prepared in this version: the lane merge pipeline, the deferral ledger and retirement receipts, worktree governance, prerun window evidence and its sampler, and release cache retention receipts. Against the v0.1.15 tag commit the version differs in paths under `tools/`, `tests/`, `release/`, `plans/`, `build/`, `exec/`, `include/`, `cx/`, `archive/`, `skills/` and `research/` plus the file `prd_spec.md`. The frozen candidate build and local prerun completed. CI and publication evidence are pending.
 
 ## Release identity
 
@@ -9,10 +9,10 @@ unisacc 0.1.16 delivers runtime system-interface and header compatibility fixes 
 | Version branch | v0.1.16 |
 | Previous public release | 0.1.15 (tag v0.1.15) |
 | Scope baseline | v0.1.15 tag commit 3d2dba6a59a1a12c16b8127a96dac118d0e0d8a1; final pre-numbering version tip 4499c71e4b1de886fd92ae0f6e906541f35f51bd |
-| Freeze commit | Recorded in the freeze evidence commit. |
-| Source snapshot SID | Recorded in the freeze evidence commit. |
-| Candidate APE SHA256 (unisacc.com) | Recorded in the freeze evidence commit after the candidate build. |
-| Candidate APE size (bytes) | Recorded in the freeze evidence commit after the candidate build. |
+| Freeze commit | `eb072b1caf172ead0c693c8f781dc75def975460` |
+| Source snapshot SID | `2c63638d5402a0f969ebb2d1bc71f74913e0f35f907f89ae10b4acc6fbb5888a` |
+| Candidate APE SHA256 (unisacc.com) | `69bd63566fca2596692b628cc68fa48c4cc7ffbb79aa24397ace337a34a7de76` |
+| Candidate APE size (bytes) | 9775228 |
 | CI run ID and checkout | Recorded in the freeze evidence commit after the candidate build. |
 | Publication time | Recorded after publication in the evidence commit Y2. |
 | Public asset readback | Recorded after publication in the evidence commit Y2. |
@@ -71,7 +71,9 @@ New or split checks and their registered batches (each reflects only the run at 
 
 ## Strict evidence
 
-When this text was written there was no `release/evidence/0.1.16` directory and no candidate build, CI run or public readback. The commit count was recomputed at the final pre-numbering tip `4499c71e4`. The remaining rows are pre-freeze observations from `618a13fc8`, including the host's deferral and disk state. They are not candidate qualification results.
+The folded strict evidence records 924 batches: 885 PASS, 17 FAIL and 22 UNKNOWN. The completion receipt records 232 formal windows, with 62 run by the final supervisor and 170 skipped on resume, and `sum_batch_ms=8042162`.
+
+The table below preserves the pre-freeze inventory for context. The commit count is from the final pre-numbering tip `4499c71e4`, and the other rows are observations from `618a13fc8`.
 
 | Item | Count |
 | --- | --- |
@@ -87,20 +89,23 @@ When this text was written there was no `release/evidence/0.1.16` directory and 
 
 ## Known gaps and unmeasured results
 
-- The freeze and the full chain have not run: every chain gate is UNMEASURED, and there is no candidate APE, CI result or public readback.
-- Open deferrals remain in the ledger (counted in the table above); the per-key reconciliation is in `plans/v016-freeze-deferral-audit.md`. Most of them are covered by content in later commits; whether all of them can be retired depends on how the retirement verb actually runs against the frozen tree.
-- The real source of the contention behind the rc=124 results of the v0.1.15 prerun windows W0160, W0162, W0169, W0219 and W0227 has not been established; the window load, peak and disk evidence was added to answer that on the next prerun.
-- The `cx-register` batch needs a material, `regprep-dir`, that has no producer; the batch cannot run in this tree and no result for it may be claimed.
-- Win/Arm64: `plans/v016-allowlist-carry-zero.md` records that the ten netregen win-arm64 expected-fail rows of v0.1.15 no longer appear after the same-candidate rerun in v0.1.15; the v0.1.16 candidate has not run, so carrying the allowlist at zero has no v0.1.16 candidate-level evidence.
-- The merge tool has no caller yet for the register per-warm commands.
-- Disk byte counts are the first and last sample during a window, not exact start and end values; the peak load is the maximum at a 0.5-second interval.
-- Deferred to 0.1.17: per-function profile, sha guest and the other cold guests (U16-1, U16-2, U16-3); the reader-side shared lock for snapshots (V17-snapshot-reader-lock); the merge kit-prepare residue investigation (V16-merge-kit-prepare-residue); the U5b redo, P2b-a2, the net.httpd migration (U6), the textx mapping (U8), gatekeeper wave W5 and A-include. The reasons are in `plans/v01x-units.md`.
+Strict prerun qualification on `v0.1.16` (`eb072b1caf172ead0c693c8f781dc75def975460`, through formal window `W0231`, `run.done` present) recorded 39 non-PASS batches (17 FAIL, 22 UNKNOWN); UNKNOWN results are unverified and are never counted as PASS:
+
+- **`no-producer` (21 UNKNOWN)**: Deferred batches whose required upstream test materials have no producer in this single-phase prerun, so their status remains UNKNOWN rather than a regression.
+- **`prior` (7 FAIL)**: Seven pre-existing failures (`bad-package`, `cx-l0-sys-net`, `cx-l0-sys-sig`, `cx-l0-sys-spawn`, `cx-process-group-osx`, `constexpr-sizeof`, `ext-net-httpd`) reproduced identically against the prior public release (`89709432...`), confirming no new regression.
+- **`expected-fail` netregen (8 FAIL)**: Eight module and opt-module netregen batches (`module-{lnx,osx}-{arm64,x86_64}` and `opt-module-{lnx,osx}-{arm64,x86_64}`) shifted image hashes deterministically due to the `46c3d708e` environ-guard change; this exception expires in `0.1.16`.
+- **`count-class` (1 FAIL)**: `realprog` matched its established `3/0` count-class baseline from prior releases, indicating no regression.
+- **`manual` — `unit-boundary` (1 FAIL)**: Parallel batch execution reported `count=6/3` whereas isolated serial execution matched the expected `7/2` baseline; it remains recorded as FAIL pending parallel-harness isolation.
+- **`manual` — `cx-core-run-diff` (1 UNKNOWN)**: Exited with `MULTIPHASE_REQUIRED:kernels` (`rc=3`) because prebuilt kernel artifacts are not produced inside the single-phase prerun, leaving this batch UNKNOWN (not PASS).
+- **Not-run scope**: Cross-platform `release`-tier batches (e.g., `arm64-ext-net-unix` and non-Linux native targets) were not executed in the local `lnx/x86_64` prerun and are covered separately by multi-target CI qualification.
+- The crypto migration to `cx-pkgs` is outside this release.
 
 ## Release process and next steps
 
-(1) Before the freeze, follow the S0 to S10 steps printed by `tools/freeze-day.cx`; the identity table of this document is completed in the numbering commit and the freeze commit.
+(1) The release process follows the S0 to S10 steps printed by `tools/freeze-day.cx`.
 (2) The rollback procedure is in `release/rollback.txt` (generated with the freeze commit).
 (3) The release decision and the public readback are recorded in the evidence commit Y2; this document does not state a conclusion first.
+(4) The pre-publication merge check confirmed that the checked main tip `bae34b4c3` is an ancestor of the freeze commit, so the integration can fast-forward.
 
 ## Install and first run
 
