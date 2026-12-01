@@ -1,0 +1,91 @@
+/* Release policy contract: the ten v0.1.14 image exceptions cannot be reused. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.netpack
+
+#define OLD "5a6befbd9219e7b82d98a865335d75d7b6d1662c"
+#define NEW "0123456789abcdef0123456789abcdef01234567"
+#define HIST "release/prerun-allowlist-0.1.14.tsv"
+#define HEADER "batch\tclass\tsource\texpires_ts\tauthorizer\tevidence\tevidence_sha256\treason\n"
+#define DIGEST "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+#define MINI "demo\tprior\t" NEW "\t4102444800\towner\tleaf.tsv\t" DIGEST "\tfixture\n"
+
+static const char *ids[] = {
+    "small", "nested", "multi", "module", "boundary", "opt-small",
+    "opt-nested", "opt-multi", "opt-module", "opt-boundary"
+};
+
+static int historical(const char *path) {
+    unsigned char *raw = 0;
+    int64_t size = 0;
+    if (sy_read_file(HIST, &raw, &size, 64 << 10)) return 1;
+    np_buf fixture = {0};
+    np_puts(&fixture, HEADER);
+    int rows = 0;
+    for (const char *p = (const char *)raw, *end = p + size; p < end;) {
+        const char *nl = memchr(p, '\n', end - p);
+        if (!nl) break;
+        for (int i = 0; i < 10; i++) {
+            char prefix[128];
+            if (cx_fmt(prefix, sizeof prefix, "netregen-%s-win-arm64\texpected-fail\t" OLD "\t1796610000\t", ids[i])) {
+                free(raw);
+                free(fixture.p);
+                return 1;
+            }
+            if (nl - p >= (long)strlen(prefix) && !memcmp(p, prefix, strlen(prefix))) {
+                np_put(&fixture, p, nl - p + 1);
+                rows++;
+            }
+        }
+        p = nl + 1;
+    }
+    int rc = rows != 10 || sy_write_file(path, fixture.p, fixture.n, 0600);
+    free(raw);
+    free(fixture.p);
+    return rc;
+}
+
+static void judge(char *tool, char *path, char *source, char *floor, int rc,
+                  int historic, const char *expected, const char *name) {
+    char *args[] = {tool, "--check-policy", "0.1.16", source, path, floor, 0};
+    np_result r = {0};
+    char why[256];
+    int ok = !np_run(args, ".", 0, 8, &r, why, sizeof why) && r.rc == rc &&
+        r.out && strstr(r.out, expected) && !r.errn;
+    for (int i = 0; historic && ok && i < 10; i++) {
+        char want[200];
+        ok = !cx_fmt(want, sizeof want,
+                    "PRERUN_POLICY\tREFUSE\tbatch=netregen-%s-win-arm64\tversion=mismatch\tsource=match\texpiry=expired\n",
+                    ids[i]) && strstr(r.out, want);
+    }
+    if (!ok && r.out) fputs(r.out, stderr);
+    if (!ok && r.err) fputs(r.err, stderr);
+    ck(ok, name);
+    np_free(&r);
+}
+
+int main(int argc, char **argv) {
+    if (ck_receipt_begin(&argc, argv) < 0 || argc != 3 || strcmp(argv[1], "--tool")) return 2;
+    char root[4096], old[4400], current[4400];
+    if (sy_mkdtemp(sy_tmpdir(), "check-release-prerun-policy-", root, sizeof root) ||
+        cx_fmt(old, sizeof old, "%s/prerun-allowlist-0.1.14.tsv", root) ||
+        cx_fmt(current, sizeof current, "%s/prerun-allowlist-0.1.16.tsv", root) ||
+        historical(old) || sy_write_file(current, HEADER MINI, sizeof(HEADER MINI) - 1, 0600)) return 2;
+    judge(argv[2], old, OLD, "1796610000", 1, 1,
+          "PRERUN_POLICY\tREFUSE\trows=10\tfailed=10\n", "ten-historical-rows-expired-and-wrong-version");
+    judge(argv[2], current, NEW, 0, 0, 0,
+          "PRERUN_POLICY\tPASS\trows=1\tfailed=0\n", "fresh-same-version-policy-passes");
+    judge(argv[2], current, OLD, 0, 1, 0,
+          "batch=demo\tversion=match\tsource=mismatch\texpiry=current\n", "renamed-different-source-refused");
+    judge(argv[2], current, NEW, "4102444800", 1, 0,
+          "batch=demo\tversion=match\tsource=match\texpiry=expired\n", "same-version-expiry-boundary-refused");
+    if (sy_write_file(old, HEADER MINI, sizeof(HEADER MINI) - 1, 0600)) return 2;
+    judge(argv[2], old, NEW, 0, 1, 0,
+          "batch=demo\tversion=mismatch\tsource=match\texpiry=current\n", "unexpired-prior-version-refused");
+    if (sy_remove_all(root)) return 2;
+    ck_receipt_finish();
+    printf("CHECK_RELEASE_PRERUN_POLICY\tassertions=%d\tfailed=%d\n", ck_assertions(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
