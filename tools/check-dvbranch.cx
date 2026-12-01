@@ -138,14 +138,17 @@ int main(int argc, char **argv) {
             const char *ut_buf =
                 "id\tver\tgoal\towner\tbranch\tstate\twaits_on\tlast_sha\n"
                 "U10-1\t10\twin stack probes\tagyneon2\tw/agyneon2-v0110-win-probe\tREVIEW\t-\tb2b456c00\n"
-                "U-ALICE\t10\tdevsvc branch unit test\talice\t-\tDOING\t-\t-\n";
+                "U-ALICE\t10\tdevsvc branch unit test\talice\tv/alice\tDOING\t-\t-\n"
+                "U-ALICE-SECOND\t10\tsecond unit\talice\tv/alice\tDOING\t-\t-\n";
             int w1 = sy_write_atomic(repo_tsv, rt_buf, (long)strlen(rt_buf), 0644);
             int w2 = sy_write_atomic(units_tsv, ut_buf, (long)strlen(ut_buf), 0644);
             int w3 = sy_write_atomic(dummy_cx, "clean-base\n", 11, 0644);
             (void)cx_fmt(cmd, sizeof cmd,
                          "ln -sf \"%s/unisacc.com\" \"%s/unisacc.com\" && "
-                         "git -C \"%s\" add plans tools && git -C \"%s\" commit -q -m init",
-                         root, fx, fx, fx);
+                         "printf 'unisacc.com\\n.claude/\\n' > '%s/.gitignore' && "
+                         "git -C \"%s\" add plans tools .gitignore && git -C \"%s\" commit -q -m init && "
+                         "git -C \"%s\" update-ref refs/remotes/origin/v0.1.16 HEAD",
+                         root, fx, fx, fx, fx, fx);
             int rc1 = (rc0 == 0 && w1 == 0 && w2 == 0 && w3 == 0) ? run_sh(fx, cmd, 20, out, (int)sizeof out) : -1;
             ck(rc1 == 0, "fixture-repo-setup", out);
             if (rc1 != 0) { (void)sy_remove_all(tmp); return 1; }
@@ -162,7 +165,7 @@ int main(int argc, char **argv) {
     }
 
     /* 3. Own-owner branch create rc 0 + server creates worktree under .claude/worktrees/ */
-    char wt_alice[4096] = "", alice_sha[64] = "";
+    char wt_alice[4096] = "", alice_sha[64] = "", alice_tip[64] = "";
     {
         (void)cx_fmt(cmd, sizeof cmd,
                      "env DEVSVC_OWNER=alice UNISACC_DEVSVC_DIR=\"%s\" DEVSVC_SELF_BIN=\"%s\" \"%s\" branch create --owner alice --unit U-ALICE",
@@ -172,9 +175,19 @@ int main(int argc, char **argv) {
         int ex_br = (rc == 0 && extract_kv(out, "branch", br, sizeof br) == 0 &&
                      extract_kv(out, "worktree", wt_alice, sizeof wt_alice) == 0 &&
                      extract_kv(out, "commit", alice_sha, sizeof alice_sha) == 0);
-        int wt_ok = (ex_br && strstr(wt_alice, "/.claude/worktrees/w-alice-u-alice") != 0 &&
-                     sy_exists(wt_alice) == 1 && !strcmp(br, "w/alice-u-alice"));
+        int wt_ok = (ex_br && strstr(wt_alice, "/.claude/worktrees/v-alice") != 0 &&
+                     sy_exists(wt_alice) == 1 && !strcmp(br, "v/alice"));
         ck(wt_ok, "own-owner-branch-create-rc0", out);
+        char cmd_again[8192];
+        if (cx_fmt(cmd_again, sizeof cmd_again,
+                   "env DEVSVC_OWNER=alice UNISACC_DEVSVC_DIR='%s' DEVSVC_SELF_BIN='%s' '%s' branch create --owner alice --unit U-ALICE-SECOND",
+                   inst, dv_bin, dv_bin)) return 2;
+        int rc_again = run_sh(fx, cmd_again, 15, out, (int)sizeof out);
+        ck(rc_again == 0 && strstr(out, "existed=1") && strstr(out, wt_alice), "second-unit-reuses-owner-tree", out);
+        if (cx_fmt(cmd_again, sizeof cmd_again, "'%s' branch list", dv_bin)) return 2;
+        rc_again = run_sh(fx, cmd_again, 15, out, (int)sizeof out);
+        ck(rc_again == 0 && strstr(out, "owner=alice\tbranch=v/alice\tahead=0"),
+           "owner-branch-ahead-is-version-relative", out);
     }
 
     /* 4. Missing/invalid owner, impersonation, owner mismatch, unknown unit all refused by name */
@@ -223,12 +236,42 @@ int main(int argc, char **argv) {
         char fp[4200];
         (void)cx_fmt(fp, sizeof fp, "%s/plans/readme.txt", wt_alice);
         (void)sy_write_atomic(fp, "alice-patch\n", 12, 0644);
+        if (cx_fmt(cmd, sizeof cmd,
+                   "env DEVSVC_OWNER=alice UNISACC_DEVSVC_DIR='%s' DEVSVC_SELF_BIN='%s' '%s' branch create --owner alice",
+                   inst, dv_bin, dv_bin)) return 2;
+        int dirty = run_sh(fx, cmd, 15, out, (int)sizeof out);
+        ck(dirty != 0 && strstr(out, "branch-worktree-dirty"), "dirty-owner-worktree-refused", out);
         (void)cx_fmt(cmd, sizeof cmd,
                      "git -C \"%s\" add plans/readme.txt && git -C \"%s\" commit -q -m alice-change && git -C \"%s\" rev-parse HEAD",
                      wt_alice, wt_alice, wt_alice);
         int rca = run_sh(wt_alice, cmd, 20, alice_sha, (int)sizeof alice_sha);
         trim_ws(alice_sha);
         ck(rca == 0 && strlen(alice_sha) == 40, "commit-on-created-branch", alice_sha);
+        if (cx_fmt(cmd, sizeof cmd,
+                   "env DEVSVC_OWNER=alice UNISACC_DEVSVC_DIR='%s' DEVSVC_SELF_BIN='%s' '%s' branch create --owner alice",
+                   inst, dv_bin, dv_bin)) return 2;
+        int ahead = run_sh(fx, cmd, 15, out, (int)sizeof out);
+        ck(ahead != 0 && strstr(out, "branch-unmerged"), "unmerged-owner-branch-refused", out);
+        if (cx_fmt(cmd, sizeof cmd,
+                   "git update-ref refs/remotes/origin/v0.1.16 \"$(git commit-tree '%s^{tree}' -p '%s' -m integrated)\" && "
+                   "env DEVSVC_OWNER=alice UNISACC_DEVSVC_DIR='%s' DEVSVC_SELF_BIN='%s' '%s' branch create --owner alice",
+                   alice_sha, alice_sha, inst, dv_bin, dv_bin)) return 2;
+        int advance = run_sh(fx, cmd, 15, out, (int)sizeof out);
+        int verified = advance == 0 && extract_kv(out, "commit", alice_tip, sizeof alice_tip) == 0 &&
+                       strlen(alice_tip) == 40 && strcmp(alice_tip, alice_sha) && strstr(out, "existed=1");
+        advance = run_sh(wt_alice, "git rev-parse HEAD", 10, out, (int)sizeof out);
+        trim_ws(out);
+        ck(verified && advance == 0 && !strcmp(out, alice_tip), "merged-owner-branch-fast-forwards", out);
+        if (cx_fmt(cmd, sizeof cmd,
+                   "git worktree add -qb w/alice-old .claude/worktrees/w-alice-old && '%s' worktree quota",
+                   dv_bin)) return 2;
+        int quota = run_sh(fx, cmd, 15, out, (int)sizeof out);
+        ck(quota == 1 && strstr(out, "WORKTREES\talice=2"), "duplicated-owner-worktree-counted", out);
+        if (cx_fmt(cmd, sizeof cmd, "'%s' worktree migration", dv_bin)) return 2;
+        int migration = run_sh(fx, cmd, 15, out, (int)sizeof out);
+        ck(migration == 0 && strstr(out, "rename=git branch -m w/alice-old v/alice") &&
+           strstr(out, "rename=git worktree move"), "legacy-migration-plan-is-read-only", out);
+        if (run_sh(fx, "git worktree remove .claude/worktrees/w-alice-old", 10, out, (int)sizeof out)) return 2;
     } else {
         ck(0, "commit-on-created-branch", "no wt_alice");
     }
@@ -276,10 +319,10 @@ int main(int argc, char **argv) {
             char lst_out[4096];
             int rl = run_sh(fx, cmd, 15, lst_out, (int)sizeof lst_out);
             char br_sha[128] = "";
-            (void)cx_fmt(cmd, sizeof cmd, "git -C \"%s\" rev-parse refs/heads/w/alice-u-alice", fx);
+            (void)cx_fmt(cmd, sizeof cmd, "git -C \"%s\" rev-parse refs/heads/v/alice", fx);
             int rbr = run_sh(fx, cmd, 15, br_sha, (int)sizeof br_sha);
             trim_ws(br_sha);
-            ck(gone_after_ttl && rl == 0 && strstr(lst_out, "n=0") != 0 && rbr == 0 && !strcmp(br_sha, alice_sha),
+            ck(gone_after_ttl && rl == 0 && strstr(lst_out, "n=0") != 0 && rbr == 0 && !strcmp(br_sha, alice_tip),
                "accept-tree-expires-and-branch-remains", lst_out);
         } else {
             ck(0, "writes-inside-accept-tree-refused", out);

@@ -1,0 +1,359 @@
+#pragma cx module dvbranch
+#pragma cx use ownernorm
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sysx.process
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+enum { DWT_MAX = 128, DWT_PATH = 4096 };
+typedef struct {
+    char path[DWT_PATH], branch[128], owner[64];
+    int version;
+} DwtEntry;
+typedef struct { int count; DwtEntry entry[DWT_MAX]; } DwtList;
+static DwtList dwt_create_inventory;
+
+int dwt_version(const char *s) {
+    if (*s++ != 'v') return 0;
+    for (int part = 0; part < 3; part++) {
+        if (*s < '0' || *s > '9') return 0;
+        do s++; while (*s >= '0' && *s <= '9');
+        if (part != 2 && *s++ != '.') return 0;
+    }
+    return !*s;
+}
+
+static int dwt_branch_matches(const char *row, long n, const char *branch) {
+    if (!*branch) return 0;
+    for (long at = 0; at < n;) {
+        long len = tx_chr(row + at, n - at, ',');
+        if (len < 0) len = n - at;
+        if (tx_same(row + at, len, branch, strlen(branch))) return 1;
+        at += len + 1;
+    }
+    return 0;
+}
+
+static int dwt_owner(DwtEntry *entry, const char *root, const unsigned char *roster, long n) {
+    const char *leaf = strrchr(entry->path, '/');
+    if (!leaf || !leaf[1]) return 2;
+    leaf++;
+    entry->version = dwt_version(leaf) || dwt_version(entry->branch);
+    if (entry->version) return 0;
+    if (!strncmp(leaf, "accept-", 7)) {
+        char path[DWT_PATH + 32];
+        unsigned char *data = 0;
+        int64_t size = 0;
+        if (cx_fmt(path, sizeof path, "%s/.devsvc-accept-tree.marker", entry->path) ||
+            sy_read_file(path, &data, &size, 1024)) return 2;
+        long off, len;
+        int bad = tx_field((char *)data, size, '\t', 2, &off, &len) || len <= 6 ||
+            !tx_prefix((char *)data + off, len, "owner=", 6) ||
+            tx_copy(entry->owner, sizeof entry->owner, (char *)data + off + 6, len - 6);
+        mm_free(data);
+        return bad ? 2 : 0;
+    }
+    size_t rn = strlen(root);
+    int local = !strncmp(entry->path, root, rn) &&
+        !strncmp(entry->path + rn, "/.claude/worktrees/", 19);
+    if (!strncmp(entry->branch, "v/", 2) && own_agent_name(entry->branch + 2))
+        return tx_copy(entry->owner, sizeof entry->owner, entry->branch + 2, strlen(entry->branch + 2)) ? 2 : 0;
+    if (local && !strncmp(leaf, "v-", 2) && own_agent_name(leaf + 2) && !entry->branch[0])
+        return tx_copy(entry->owner, sizeof entry->owner, leaf + 2, strlen(leaf + 2)) ? 2 : 0;
+    const char *suffix = local && !strncmp(leaf, "w-", 2) ? leaf + 2 : 0;
+    long best = 0;
+    for (long at = 0; at < n;) {
+        const char *row = (const char *)roster + at;
+        long width = tx_chr(row, n - at, '\n');
+        if (width < 0) width = n - at;
+        at += width + 1;
+        long off, len, boff, blen;
+        if (!width || *row == '#' || tx_prefix(row, width, "id\t", 3) ||
+            tx_field(row, width, '\t', 3, &off, &len) || len < 1 || len >= 64 ||
+            tx_field(row, width, '\t', 4, &boff, &blen)) continue;
+        int exact = dwt_branch_matches(row + boff, blen, entry->branch);
+        if (exact || (suffix && len > best && !strncmp(suffix, row + off, len) &&
+                      (suffix[len] == 0 || suffix[len] == '-'))) {
+            if (tx_copy(entry->owner, sizeof entry->owner, row + off, len)) return 2;
+            best = len;
+            if (exact) return 0;
+        }
+    }
+    return 0;
+}
+
+/* Git 2.34 uses newline porcelain. Refuse quoted paths rather than guessing
+   their bytes. The first record is the shared checkout. */
+int dwt_scan(const char *repo, DwtList *list) {
+    char *args[] = {"git", "worktree", "list", "--porcelain", 0};
+    np_result r = {0};
+    char why[160], roster_path[DWT_PATH + 32], root[DWT_PATH] = "";
+    unsigned char *roster = 0;
+    int64_t rn = 0;
+    int main_seen = 0, record = 0, rc = 2;
+    list->count = 0;
+    if (np_run(args, repo, 0, 8, &r, why, sizeof why) || r.rc || r.residue || r.timed_out) goto done;
+    DwtEntry entry = {0};
+    for (long at = 0; at < (long)r.outn;) {
+        const char *p = r.out + at;
+        long n = tx_chr(p, r.outn - at, '\n');
+        if (n < 0) goto done;
+        at += n + 1;
+        if (tx_prefix(p, n, "worktree ", 9)) {
+            if (record || tx_copy(entry.path, sizeof entry.path, p + 9, n - 9) || entry.path[0] != '/') goto done;
+            record = 1;
+        } else if (tx_prefix(p, n, "branch refs/heads/", 18)) {
+            if (!record || tx_copy(entry.branch, sizeof entry.branch, p + 18, n - 18)) goto done;
+        } else if (!n) {
+            if (!record) goto done;
+            if (!main_seen) {
+                if (tx_copy(root, sizeof root, entry.path, strlen(entry.path)) ||
+                    cx_fmt(roster_path, sizeof roster_path, "%s/plans/v01x-units.tsv", root)) goto done;
+                int read = sy_read_file(roster_path, &roster, &rn, 1 << 20);
+                if (read && read != -ENOENT) goto done;
+                main_seen = 1;
+            } else {
+                if (list->count == DWT_MAX || dwt_owner(&entry, root, roster, rn)) goto done;
+                list->entry[list->count++] = entry;
+            }
+            memset(&entry, 0, sizeof entry);
+            record = 0;
+        } else if (!record) goto done;
+    }
+    if (main_seen && !record) rc = 0;
+done:
+    mm_free(roster);
+    np_free(&r);
+    return rc;
+}
+
+int dwt_count(const DwtList *list, const char *owner) {
+    int n = 0;
+    for (int i = 0; i < list->count; i++)
+        if (tx_eqz(list->entry[i].owner, owner)) n++;
+    return n;
+}
+
+/* Read-only board and CLI use the same report and return code. */
+int dwt_report(const DwtList *list) {
+    int rc = 0;
+    for (int i = 0; i < list->count; i++) {
+        const DwtEntry *e = &list->entry[i];
+        if (e->version) continue;
+        if (!e->owner[0]) {
+            printf("WORKTREES\torphan=%s\n", e->path);
+            rc = 1;
+            continue;
+        }
+        int j = 0;
+        for (; j < i; j++) if (tx_eqz(list->entry[j].owner, e->owner)) break;
+        if (j != i) continue;
+        int n = dwt_count(list, e->owner);
+        printf("WORKTREES\t%s=%d\n", e->owner, n);
+        if (n > 1) rc = 1;
+    }
+    return rc;
+}
+
+int dwt_default_base(const char *root, char *base, size_t cap) {
+    char *args[] = {"git", "for-each-ref", "--sort=-version:refname", "--format=%(refname)",
+                    "refs/remotes/origin/v*", 0};
+    np_result result = {0};
+    char why[160];
+    int rc = 1;
+    if (!np_run(args, root, 0, 8, &result, why, sizeof why) &&
+        !result.rc && !result.residue && !result.timed_out) {
+        for (long at = 0; at < (long)result.outn;) {
+            const char prefix[] = "refs/remotes/origin/";
+            const char *line = result.out + at;
+            long n = tx_chr(line, result.outn - at, '\n');
+            if (n < 0) break;
+            at += n + 1;
+            if (!tx_prefix(line, n, prefix, sizeof prefix - 1)) continue;
+            char version[80];
+            if (tx_copy(version, sizeof version, line + sizeof prefix - 1, n - (sizeof prefix - 1)) ||
+                !dwt_version(version)) continue;
+            rc = tx_copy(base, cap, line, n);
+            break;
+        }
+    }
+    np_free(&result);
+    return rc;
+}
+
+int dwt_list_branches(const char *root, const char *base) {
+    char *args[] = {"git", "for-each-ref", "--format=%(refname:short)", "refs/heads/v/", 0};
+    np_result result = {0};
+    char why[160];
+    int rc = 2;
+    long deadline = sy_now_ms() + 45000;
+    if (np_run(args, root, 0, 8, &result, why, sizeof why) ||
+        result.rc || result.residue || result.timed_out) goto done;
+    int count = 0;
+    for (long at = 0; at < (long)result.outn;) {
+        const char *line = result.out + at;
+        long n = tx_chr(line, result.outn - at, '\n');
+        char branch[80];
+        if (n < 0 || tx_copy(branch, sizeof branch, line, n) || !own_agent_lane(branch)) goto done;
+        at += n + 1;
+        long left = (deadline - sy_now_ms()) / 1000;
+        if (left < 1) goto done;
+        char *query[] = {"git", "rev-list", "--count", branch, "--not", (char *)base, 0};
+        np_result ahead = {0};
+        int failed = np_run(query, root, 0, left > 4 ? 4 : (int)left, &ahead, why, sizeof why) ||
+                     ahead.rc || ahead.residue || ahead.timed_out ||
+                     !ahead.outn || ahead.out[ahead.outn - 1] != '\n';
+        if (!failed) printf("AGENT_BRANCH\towner=%s\tbranch=%s\tahead=%.*s\tbase=%s\n",
+                            branch + 2, branch, (int)ahead.outn - 1, ahead.out, base);
+        np_free(&ahead);
+        if (failed) goto done;
+        count++;
+    }
+    printf("AGENT_BRANCHES\tcount=%d\n", count);
+    rc = 0;
+done:
+    np_free(&result);
+    return rc;
+}
+
+int dwt_migration(const char *root, const DwtList *inventory) {
+    char *args[] = {"git", "for-each-ref", "--format=%(refname:short)", "refs/heads", 0};
+    np_result result = {0};
+    char why[160], table[DWT_PATH + 32];
+    unsigned char *roster = 0;
+    int64_t length = 0;
+    int rc = 2;
+    if (cx_fmt(table, sizeof table, "%s/plans/v01x-units.tsv", root)) return 2;
+    int read = sy_read_file(table, &roster, &length, 1 << 20);
+    if (read && read != -ENOENT) return 2;
+    if (np_run(args, root, 0, 8, &result, why, sizeof why) ||
+        result.rc || result.residue || result.timed_out) goto done;
+    for (long at = 0; at < (long)result.outn;) {
+        const char *line = result.out + at;
+        long n = tx_chr(line, result.outn - at, '\n');
+        DwtEntry entry = {0};
+        if (n < 1 || tx_copy(entry.branch, sizeof entry.branch, line, n)) goto done;
+        at += n + 1;
+        if (dwt_version(entry.branch) || (entry.branch[0] == 'v' && own_agent_lane(entry.branch)) ||
+            tx_eqz(entry.branch, "main") || !strncmp(entry.branch, "devsvc", 6) ||
+            tx_eqz(entry.branch, "csih") || tx_eqz(entry.branch, "ujs") ||
+            !strncmp(entry.branch, "accept-", 7)) continue;
+        if (cx_fmt(entry.path, sizeof entry.path, "%s/.claude/worktrees/-", root)) goto done;
+        if (!strncmp(entry.branch, "w/", 2) && own_agent_lane(entry.branch) &&
+            cx_fmt(entry.path, sizeof entry.path, "%s/.claude/worktrees/w-%s", root, entry.branch + 2)) goto done;
+        if (dwt_owner(&entry, root, roster, length)) goto done;
+        printf("WORKTREE_MIGRATION\tkind=branch\tname=%s", entry.branch);
+        if (own_agent_name(entry.owner) && !strncmp(entry.branch, "w/", 2) && own_agent_lane(entry.branch))
+            printf("\towner=%s\trename=git branch -m %s v/%s\n", entry.owner, entry.branch, entry.owner);
+        else puts("\towner=-\trename=REVIEW");
+    }
+    for (int i = 0; i < inventory->count; i++) {
+        const DwtEntry *entry = &inventory->entry[i];
+        char canonical[DWT_PATH];
+        if (entry->version) continue;
+        if (cx_fmt(canonical, sizeof canonical, "%s/.claude/worktrees/v-%s", root, entry->owner)) goto done;
+        if (tx_eqz(canonical, entry->path) && entry->branch[0] == 'v' && own_agent_lane(entry->branch)) continue;
+        printf("WORKTREE_MIGRATION\tkind=worktree\tpath=%s", entry->path);
+        if (own_agent_name(entry->owner) && !strchr(entry->path, '\'') && !strchr(canonical, '\''))
+            printf("\towner=%s\trename=git worktree move '%s' '%s'\n", entry->owner, entry->path, canonical);
+        else puts("\towner=-\trename=REVIEW");
+    }
+    rc = 0;
+done:
+    if (roster) mm_free(roster);
+    np_free(&result);
+    return rc;
+}
+
+static int dwt_git(const char *cwd, char **args, long deadline, char *out, size_t cap) {
+    np_result result = {0};
+    char why[160];
+    long left = (deadline - sy_now_ms()) / 1000;
+    if (left <= 0) return -1;
+    int rc = np_run(args, cwd, 0, left > 8 ? 8 : (int)left, &result, why, sizeof why);
+    if (rc || result.residue || result.timed_out) rc = -1;
+    else if (!result.rc && out && result.outn && tx_copy(out, cap, result.out, result.outn)) rc = -1;
+    else {
+        if (!result.rc && out && !result.outn) out[0] = 0;
+        rc = result.rc;
+    }
+    np_free(&result);
+    return rc;
+}
+
+static int dwt_head(const char *cwd, const char *ref, long deadline, char *oid) {
+    char *args[] = {"git", "rev-parse", "--verify", "--quiet", (char *)ref, 0};
+    int rc = dwt_git(cwd, args, deadline, oid, 64);
+    if (rc) return rc;
+    if (strlen(oid) != 41 || oid[40] != '\n') return -1;
+    oid[40] = 0;
+    return 0;
+}
+
+/* The caller holds the serial server request. Existing lanes advance only by Git ff-only. */
+const char *dwt_create(const char *root, const char *owner, const char *base, const char *product,
+                       char *branch, char *tree, char *commit, int *existed) {
+    if (!own_agent_name(owner)) return "branch-bad-owner";
+    char parent[DWT_PATH], ref[96], link[DWT_PATH + 128], target[DWT_PATH + 128], base_ref[144];
+    if (cx_fmt(parent, sizeof parent, "%s/.claude/worktrees", root) ||
+        cx_fmt(tree, DWT_PATH, "%s/v-%s", parent, owner) ||
+        cx_fmt(branch, 80, "v/%s", owner) ||
+        cx_fmt(ref, sizeof ref, "refs/heads/%s", branch) ||
+        cx_fmt(link, sizeof link, "%s/%s", tree, product) ||
+        cx_fmt(target, sizeof target, "%s/%s", root, product)) return "branch-path-size";
+    if (!base || !base[0] || tx_eqz(base, "-")) {
+        if (dwt_default_base(root, base_ref, sizeof base_ref)) return "branch-version-base-unavailable";
+        base = base_ref;
+    }
+    if (dwt_scan(root, &dwt_create_inventory)) return "branch-worktree-read";
+    int count = dwt_count(&dwt_create_inventory, owner);
+    if (count > 1) return "branch-worktree-quota";
+    if (count == 1) {
+        for (int i = 0; i < dwt_create_inventory.count; i++) {
+            const DwtEntry *entry = &dwt_create_inventory.entry[i];
+            if (tx_eqz(owner, entry->owner) && !tx_eqz(tree, entry->path)) return "branch-worktree-migration-required";
+        }
+    }
+    sy_stat_t st;
+    int found = sy_lstat(tree, &st);
+    if (found != -ENOENT && (found || st.kind != 'd' || !count)) return "branch-worktree-conflict";
+    *existed = found == 0;
+    long deadline = sy_now_ms() + 35000;
+    char old[64], pin[64];
+    if (dwt_head(root, base, deadline, pin)) return "branch-base-unavailable";
+    int branch_rc = dwt_head(root, ref, deadline, old);
+    if (branch_rc != 0 && branch_rc != 1) return "branch-ref-read";
+    if (*existed) {
+        char lane[100], expected[90], status[2];
+        char *get[] = {"git", "symbolic-ref", "--quiet", "HEAD", 0};
+        char *dirty[] = {"git", "status", "--porcelain", "--untracked-files=normal", 0};
+        if (branch_rc || cx_fmt(expected, sizeof expected, "%s\n", ref) ||
+            dwt_git(tree, get, deadline, lane, sizeof lane) || !tx_eqz(lane, expected))
+            return "branch-worktree-branch-mismatch";
+        if (dwt_git(tree, dirty, deadline, status, sizeof status) || status[0]) return "branch-worktree-dirty";
+    }
+    if (branch_rc == 0) {
+        char *ancestor[] = {"git", "merge-base", "--is-ancestor", old, pin, 0};
+        int rc = dwt_git(root, ancestor, deadline, 0, 0);
+        if (rc) return rc == 1 ? "branch-unmerged" : "branch-ancestor-read";
+    }
+    if (!*existed) {
+        if (sy_mkdir_all(parent, 0755)) return "branch-mkdir-failed";
+        char *attach[] = {"git", "worktree", "add", tree, branch, 0};
+        char *create[] = {"git", "worktree", "add", "-b", branch, tree, pin, 0};
+        if (dwt_git(root, branch_rc == 0 ? attach : create, deadline, 0, 0))
+            return "branch-git-worktree-failed";
+    }
+    if (branch_rc == 0 && !tx_eqz(old, pin)) {
+        char *advance[] = {"git", "merge", "--ff-only", "--no-edit", pin, 0};
+        if (dwt_git(tree, advance, deadline, 0, 0)) return "branch-fast-forward-failed";
+    }
+    if (dwt_head(tree, "HEAD", deadline, commit) || !tx_eqz(commit, pin)) return "branch-tip-mismatch";
+    int link_state = sy_lstat(link, &st);
+    if (link_state == -ENOENT && sy_exists(target) == 1 && sy_symlink(target, link))
+        return "branch-product-link-failed";
+    if (link_state != 0 && link_state != -ENOENT) return "branch-product-link-read";
+    return 0;
+}
