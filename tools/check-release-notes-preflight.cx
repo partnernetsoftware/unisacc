@@ -34,13 +34,37 @@ static int run(const char *tool, char *version, int want, const char *first, con
     return ok;
 }
 
+static int run_pf(const char *tool, char *version, int want, const char *first, const char *second) {
+    char *args[] = {(char *)tool, "--version", version, "--root", root, "--pre-freeze", 0};
+    char why[256];
+    np_result result = {0};
+    int ok = !np_run(args, ".", 0, 8, &result, why, sizeof why) && result.rc == want &&
+        (!first || (result.out && strstr(result.out, first))) &&
+        (!second || (result.out && strstr(result.out, second)));
+    if (!ok && result.out) fputs(result.out, stderr);
+    if (!ok && result.err) fputs(result.err, stderr);
+    np_free(&result);
+    return ok;
+}
+
 static int invalid_version(const char *tool) {
+    static const char usage[] = "usage: release-notes-preflight --version VER [--root DIR] [--pre-freeze]\n";
     char *args[] = {(char *)tool, "--version", "../0.1.15", "--root", root, 0};
     char why[256];
     np_result result = {0};
     int ok = !np_run(args, ".", 0, 8, &result, why, sizeof why) && result.rc == 2 &&
-        !result.outn && result.err &&
-        !strcmp(result.err, "usage: release-notes-preflight --version VER [--root DIR]\n");
+        !result.outn && result.err && !strcmp(result.err, usage);
+    np_free(&result);
+    return ok;
+}
+
+static int prefreeze_empty_version(const char *tool) {
+    static const char usage[] = "usage: release-notes-preflight --version VER [--root DIR] [--pre-freeze]\n";
+    char *args[] = {(char *)tool, "--version", "", "--root", root, "--pre-freeze", 0};
+    char why[256];
+    np_result result = {0};
+    int ok = !np_run(args, ".", 0, 8, &result, why, sizeof why) && result.rc == 2 &&
+        !result.outn && result.err && !strcmp(result.err, usage);
     np_free(&result);
     return ok;
 }
@@ -85,6 +109,72 @@ static int cases(const char *tool) {
                               "REFUSE\tevidence-filenames\tunsafe-name-or-unreadable-directory\n"),
                               "evidence-pathlike-basename-refused");
     ck(invalid_version(tool), "invalid-version-refused-before-scan");
+
+    /* PF-NOTES v3: pre-freeze structural gate matching real release skeleton labels
+     * ("CI run ID and checkout" and "Candidate APE SHA256 (unisacc.com)"), single
+     * non-empty cell discipline, path hygiene, and non-interference with evidence dir. */
+    static const char pf_ok[] =
+        "# unisacc 0.1.15 release notes\n\n"
+        "| Item | Identity |\n| --- | --- |\n"
+        "| Candidate APE SHA256 (unisacc.com) | [FILL: sha256] |\n"
+        "| CI run ID and checkout | [FILL: ci_run_id] (candidate-native.yml on [FILL: ci_checkout_sha], [FILL: ci_conclusion]) |\n"
+        "TBD allowed before freeze.\n";
+    static const char pf_prose[] =
+        "# unisacc 0.1.15 release notes\n\n"
+        "Candidate APE SHA256 (unisacc.com) and CI run ID and checkout appear only in prose.\n";
+    static const char pf_empty_ci[] =
+        "# unisacc 0.1.15 release notes\n"
+        "| Candidate APE SHA256 (unisacc.com) | [FILL: sha256] |\n"
+        "| CI run ID and checkout |   |\n";
+    static const char pf_dup_ci[] =
+        "# unisacc 0.1.15 release notes\n"
+        "| Candidate APE SHA256 (unisacc.com) | [FILL: sha256] |\n"
+        "| CI run ID and checkout | [FILL: ci_run_id] |\n"
+        "| CI run ID and checkout | [FILL: second] |\n";
+    static const char pf_missing_cand[] =
+        "# unisacc 0.1.15 release notes\n"
+        "| CI run ID and checkout | [FILL: ci_run_id] |\n";
+    static const char pf_empty_cand[] =
+        "# unisacc 0.1.15 release notes\n"
+        "| Candidate APE SHA256 (unisacc.com) |   |\n"
+        "| CI run ID and checkout | [FILL: ci_run_id] |\n";
+    static const char pf_no_title[] =
+        "| Candidate APE SHA256 (unisacc.com) | [FILL: sha256] |\n"
+        "| CI run ID and checkout | [FILL: ci_run_id] |\n";
+    if (put(notes, pf_ok)) return 2;
+    ck(run_pf(tool, "0.1.15", 0,
+              "STAGE\tpre-freeze-structural\nPASS\tprefreeze-structure\tok\nPASS\tnotes-paths\tok\n", 0),
+       "prefreeze-fillable-skeleton-passes");
+    if (put(notes, pf_prose)) return 2;
+    ck(run_pf(tool, "0.1.15", 1,
+              "STAGE\tpre-freeze-structural\nREFUSE\tprefreeze-structure\texpected-one-nonempty-ci-row\n", 0),
+       "prefreeze-prose-without-table-rows-refused");
+    if (put(notes, pf_empty_ci)) return 2;
+    ck(run_pf(tool, "0.1.15", 1,
+              "REFUSE\tprefreeze-structure\texpected-one-nonempty-ci-row\n", 0),
+       "prefreeze-empty-ci-cell-refused");
+    if (put(notes, pf_dup_ci)) return 2;
+    ck(run_pf(tool, "0.1.15", 1,
+              "REFUSE\tprefreeze-structure\texpected-one-nonempty-ci-row\n", 0),
+       "prefreeze-duplicate-ci-row-refused");
+    if (put(notes, pf_missing_cand)) return 2;
+    ck(run_pf(tool, "0.1.15", 1,
+              "REFUSE\tprefreeze-structure\texpected-one-nonempty-candidate-sha-row\n", 0),
+       "prefreeze-missing-candidate-sha-row-refused");
+    if (put(notes, pf_empty_cand)) return 2;
+    ck(run_pf(tool, "0.1.15", 1,
+              "REFUSE\tprefreeze-structure\texpected-one-nonempty-candidate-sha-row\n", 0),
+       "prefreeze-empty-candidate-sha-cell-refused");
+    if (put(notes, pf_no_title)) return 2;
+    ck(run_pf(tool, "0.1.15", 1,
+              "REFUSE\tprefreeze-structure\tmissing-title-heading\n", 0),
+       "prefreeze-missing-title-heading-refused");
+    if (cx_fmt(text, sizeof text, "%sSee /tmp/receipt.\n", pf_ok) || put(notes, text)) return 2;
+    ck(run_pf(tool, "0.1.15", 1,
+              "PASS\tprefreeze-structure\tok\n",
+              "REFUSE\tnotes-paths\tlocal-path-in-notes\n"),
+       "prefreeze-local-path-refused");
+    ck(prefreeze_empty_version(tool), "prefreeze-empty-version-usage-rc2");
     return 0;
 }
 

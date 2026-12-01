@@ -1,6 +1,7 @@
 /* tools/tables-gen.cx -- the registration tables' manifest-owned rows are generated from tests/manifests (S7, DSG-REG1 step 3).
  *
  *   cx tools/tables-gen.cx -- --check|--write [--index] [--root DIR]
+ *   cx tools/tables-gen.cx -- --shape --index
  *
  * tests/manifests/<batch-id>.tsv is the source of truth for the rows it names ("KIND<TAB>ROW"):
  *   batch<TAB>ROW      14 columns, key column 1 (= file stem)          -> tests/batches.tsv
@@ -29,7 +30,7 @@ static const char *TG_KIND[TG_NT] = {"batch", "coverage", "compile"};
 static const char *TG_TABLE[TG_NT] = {"tests/batches.tsv", "tests/coverage.tsv", "tests/tools-compile-sources.tsv"};
 static const int TG_COLS[TG_NT] = {14, 5, 2};
 
-static int tg_index, tg_write, tg_stale, tg_written, tg_hard;
+static int tg_index, tg_shape, tg_write, tg_stale, tg_written, tg_hard;
 static char *tg_buf[TG_NT]; static size_t tg_n[TG_NT]; static int tg_dirty[TG_NT], tg_absent[TG_NT];
 
 static char *tg_all; static size_t tg_alln, tg_cur;   /* index mode: output of one git grep over tests/manifests; tg_cur = scan position */
@@ -127,13 +128,48 @@ static int tg_apply(int t, const char *row) {
     return 0;
 }
 
+static int tg_choice(const char *row, int col, const char *choices) {
+    long off, length;
+    if (tx_field(row, strlen(row), '\t', col, &off, &length) || !length) return 0;
+    for (const char *p = choices; *p;) {
+        const char *end = strchr(p, '|');
+        long n = end ? end - p : (long)strlen(p);
+        if (n == length && tx_same(row + off, length, p, n)) return 1;
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+
+static const char *tg_shape_error(int kind, const char *row) {
+    const char *layers = "interfaces|contract|product|negative|library|platform|properties";
+    for (const char *p = row; *p; p++) {
+        if ((*p == '\t' && (p == row || !p[1] || p[1] == '\t')) ||
+            ((unsigned char)*p < 32 && *p != '\t') || (unsigned char)*p == 127) return "row-wire";
+    }
+    if (kind == 1) {
+        if (!tg_choice(row, 1, layers)) return "coverage-shape";
+        if (!tg_choice(row, 2, "IMPLEMENTED|IMPLEMENTED_SEPARATE_BATCH|NOT_READY|NOT_IMPLEMENTED|PLANNED|DECLARED_DEPENDENCY"))
+            return "coverage-state";
+    } else if (kind == 0) {
+        if (!tg_choice(row, 1, "IMPLEMENTED|PLANNED")) return "batch-state";
+        if (!tg_choice(row, 2, layers)) return "batch-layer";
+        if (!tg_choice(row, 4, "SOURCE|PREPARED")) return "batch-mode";
+        if (!tg_choice(row, 5, "lnx/x86_64|lnx/arm64|osx/x86_64|osx/arm64|win/x86_64|win/arm64") &&
+            !(tg_choice(row, 1, "PLANNED") && tg_choice(row, 5, "all-six"))) return "batch-platform";
+        if (!tg_choice(row, 12, "product|tree")) return "unknown-headers";
+        if (!tg_choice(row, 13, "commit|daily|release")) return "unknown-tier";
+    } else if (!tg_choice(row, 1, "regular|symlink")) return "compile-shape";
+    return 0;
+}
+
 static void tg_one(const char *root, const char *file, const char *stem) {
     char path[4400], ln[8300]; size_t sz = 0, i = 0, sl = strlen(stem); char *m; int got[TG_NT] = {0, 0, 0}, k;
     if (cx_fmt(path, sizeof path, "tests/manifests/%s", file)) { tg_hard++; return; }
     m = tg_index ? tg_manifest(path, &sz) : tg_read(root, path, &sz);
     if (!m) { sy_printf("MALFORMED\t%s\tunreadable\n", file); tg_hard++; return; }
     /* pass 1 validates the whole manifest, pass 2 applies it: a malformed manifest changes nothing */
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < (tg_shape ? 1 : 2); k++) {
         i = 0;
         while (i < sz) {
             size_t e = i, t; int found = -1, q;
@@ -148,6 +184,10 @@ static void tg_one(const char *root, const char *file, const char *stem) {
             if (found < 0 || !ln[t] || (found < 2 && got[found])) { sy_printf("MALFORMED\t%s\tbad or duplicate kind line\n", file); tg_hard++; mm_free(m); return; }
             if (tg_cols(ln + t + 1) != TG_COLS[found]) { sy_printf("MALFORMED\t%s\t%s needs %d columns\n", file, TG_KIND[found], TG_COLS[found]); tg_hard++; mm_free(m); return; }
             if (found == 0 && (strncmp(ln + t + 1, stem, sl) || ln[t + 1 + sl] != '\t')) { sy_printf("MALFORMED\t%s\tbatch id is not the file stem\n", file); tg_hard++; mm_free(m); return; }
+            if (tg_shape) {
+                const char *why = tg_shape_error(found, ln + t + 1);
+                if (why) { sy_printf("MALFORMED\t%s\t%s\t%s\n", file, TG_KIND[found], why); tg_hard++; mm_free(m); return; }
+            }
             got[found]++;
         }
         if (k == 0 && !(got[0] && got[1])) { sy_printf("MALFORMED\t%s\tneed batch and coverage lines\n", file); tg_hard++; mm_free(m); return; }
@@ -166,13 +206,16 @@ int main(int argc, char **argv) {
     const char *root = "."; int check = 0, a, n = 0, t; long legacy = 0; char dir[4400], stem[300], file[300];
     for (a = 1; a < argc; a++) {
         if (!strcmp(argv[a], "--check")) check = 1;
+        else if (!strcmp(argv[a], "--shape")) tg_shape = 1;
         else if (!strcmp(argv[a], "--write")) tg_write = 1;
         else if (!strcmp(argv[a], "--index")) tg_index = 1;
         else if (!strcmp(argv[a], "--root") && a + 1 < argc) root = argv[++a];
-        else { sy_printf("usage: tables-gen.cx -- --check|--write [--index] [--root DIR]\n"); return 2; }
+        else { sy_printf("usage: tables-gen.cx -- --check|--write [--index] [--root DIR] | --shape --index\n"); return 2; }
     }
-    if (check == tg_write || (tg_index && tg_write)) { sy_printf("usage: tables-gen.cx -- --check|--write [--index] [--root DIR]\n"); return 2; }
-    for (t = 0; t < TG_NT; t++) {
+    if (check + tg_write + tg_shape != 1 || (tg_index && tg_write) || (tg_shape && !tg_index)) {
+        sy_printf("usage: tables-gen.cx -- --check|--write [--index] [--root DIR] | --shape --index\n"); return 2;
+    }
+    for (t = 0; !tg_shape && t < TG_NT; t++) {
         /* an unreadable table is a hard error only once a manifest row needs it (tg_apply): a tree or index
            with no manifests and no such table has nothing generated to compare */
         tg_buf[t] = tg_read(root, TG_TABLE[t], &tg_n[t]);
@@ -180,8 +223,12 @@ int main(int argc, char **argv) {
     }
     { size_t i = 0; while (i < tg_n[0]) { if (tg_buf[0][i] == '\n') legacy++; i++; } if (legacy > 0) legacy--; }   /* data rows of batches.tsv */
     if (tg_index) {
-        char *lv[] = {"git", "ls-files", "--", "tests/manifests", 0}, *o = 0; size_t on = 0, i = 0; const char *pre = "tests/manifests/"; size_t pl = strlen(pre);
-        if (cx_runv_timeout(lv, 20, &o, &on) != 0) { sy_printf("TABLES_GEN\tindex listing failed\n"); return 2; }
+        char *lv[] = {"git", "ls-files", "-z", "--", "tests/manifests", 0};
+        char *changes[] = {"git", "diff", "--cached", "--name-only", "--no-renames", "--diff-filter=ACMRT", "-z", "--", "tests/manifests", 0};
+        char *o = 0; size_t on = 0, i = 0; const char *pre = "tests/manifests/"; size_t pl = strlen(pre);
+        if (cx_runv_timeout(tg_shape ? changes : lv, 20, &o, &on) || (on && o[on - 1])) {
+            sy_printf("MALFORMED\tindex\tmanifest listing failed\n"); mm_free(o); return 2;
+        }
         /* every manifest of the index in one process: "path<NUL>line" per line (-z: the path ends at a NUL, so a file name with a colon is
            read right), files in index (byte) order, the same order as ls-files above.  (a "git show :path" per manifest cost about 13 ms
            each, 742 of them, ten seconds of the gate.)  The output must not depend on the user's git configuration: no colour, no line
@@ -192,7 +239,7 @@ int main(int argc, char **argv) {
           int grc = cx_runv_timeout(gw, 20, &tg_all, &tg_alln);
           if (grc != 0 && grc != 1) { mm_free(tg_all); tg_all = 0; tg_alln = 0; } }
         while (i < on) {
-            size_t e = i; while (e < on && o[e] != '\n') e++;
+            size_t e = i; while (e < on && o[e]) e++;
             if (e - i > pl && e - i - pl < sizeof file && !memcmp(o + i, pre, pl)) {
                 mm_copy(file, sizeof file, o + i + pl, e - i - pl); file[e - i - pl] = 0;
                 if (tg_stem(file, e - i - pl, stem, sizeof stem)) { tg_one(root, file, stem); n++; }

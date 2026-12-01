@@ -12,10 +12,17 @@
  * --mutant-serial forces serial (fixture red / timeout). Stream FR_ITEM as each finishes
  * (with ms=). Final FREEZE_READINESS ready=yes|no blockers=N elapsed_ms=M.
  * Manual table: tests/freeze-readiness-items.tsv. CONFLICT = manual done + computed fail.
+ * Read-only report: --report --version V [--repo DIR] [--chain-results FILE] [--merge-log FILE]
+ *                   [--now-epoch SEC]
+ * FILE is captured chain-ready stdout for this tree, read as historical results.
+ * --now-epoch supplies a fixed clock for comparisons. READY covers open or
+ * landed-unverified deferrals and DOING/QUEUED units. Deferrals are reconciled
+ * against refs/remotes/origin/vVERSION. Invalid required data exits 2.
  * Check: tools/check-freeze-readiness.cx.
  */
 #pragma unisa use cxlib.ckrun
 #pragma unisa use cxlib.sessionroot
+#pragma cx use cxlib.releaseseq
 #pragma unisa use sys.fs
 #pragma unisa use sys.env
 #pragma unisa use sys.time
@@ -23,6 +30,8 @@
 #pragma unisa use sys.posix
 #pragma unisa use text.text
 #pragma unisa use text.num
+#pragma cx use text.conv
+#pragma cx use sys.sha
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 
@@ -589,7 +598,617 @@ static void run_serial(char ids[][64], int n) {
     for (i = 0; i < n; i++) run_one_id(ids[i]);
 }
 
+/* The release checklist keeps its existing entry. The report only reads
+ * recorded inputs and its READY value covers the roster and open deferrals. */
+#define FR_REPORT_BYTES (4L << 20)
+#define FR_REPORT_SCOPES 128
+#define FR_REPORT_ROWS 1024
+#define FR_REPORT_GATES 128
+
+typedef struct { const char *p; long n; } FrSpan;
+typedef struct { char path[1200], owner[80], tip[65], lane[128]; } FrScope;
+typedef struct {
+    int scope, cleared, landed, retired;
+    int64_t epoch;
+    char gate[64], tree[41], head[41], commit[41], digest[65], covering[41];
+} FrDeferred;
+typedef struct { char name[64], result[16]; } FrReportGate;
+
+static FrScope fr_scopes[FR_REPORT_SCOPES];
+static FrDeferred fr_rows[FR_REPORT_ROWS], fr_deferred[FR_REPORT_ROWS];
+static FrReportGate fr_gates[FR_REPORT_GATES];
+static int fr_scope_count, fr_deferred_count, fr_gate_count;
+
+static FrSpan fr_field(FrSpan s, int index) {
+    long off, n;
+    if (tx_field(s.p, s.n, '\t', index, &off, &n)) return (FrSpan){ "", 0 };
+    return (FrSpan){s.p + off, n};
+}
+
+static int fr_eq(FrSpan s, const char *z) {
+    return tx_same(s.p, s.n, z, (long)strlen(z));
+}
+
+static int fr_line(FrSpan *text, FrSpan *line) {
+    if (text->n <= 0) return 0;
+    long n = tx_chr(text->p, text->n, '\n');
+    if (n < 0) n = text->n;
+    *line = (FrSpan){text->p, n};
+    long used = n < text->n ? n + 1 : n;
+    text->p += used;
+    text->n -= used;
+    return 1;
+}
+
+static int fr_error(const char *path) {
+    fprintf(stderr, "FREEZE_REPORT_ERROR\t%s\n", path);
+    return 2;
+}
+
+static int fr_read(const char *path, int optional, FrSpan *text) {
+    sy_stat_t st;
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    int rc = sy_lstat(path, &st);
+    *text = (FrSpan){0, 0};
+    if (rc == -ENOENT && optional) return 0;
+    if (rc || st.kind != 'f' || st.size < 0 || st.size > FR_REPORT_BYTES) return fr_error(path);
+    if (st.size == 0) return 0;
+    if (sy_read_file(path, &bytes, &n, FR_REPORT_BYTES) || n != st.size || !bytes ||
+        tx_chr((const char *)bytes, (long)n, 0) >= 0 ||
+        tx_chr((const char *)bytes, (long)n, '\r') >= 0) {
+        mm_free(bytes);
+        return fr_error(path);
+    }
+    *text = (FrSpan){(const char *)bytes, (long)n};
+    return 0;
+}
+
+static int fr_hex(FrSpan s, long n) {
+    if (s.n != n) return 0;
+    for (long i = 0; i < n; i++) {
+        char c = s.p[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+
+static int fr_add_scope(const char *path, FrSpan owner, FrSpan lane) {
+    for (int i = 0; i < fr_scope_count; i++) {
+        if (tx_eqz(path, fr_scopes[i].path)) {
+            if (i == 0 && tx_eqz(fr_scopes[i].owner, "integrator"))
+                return tx_copy(fr_scopes[i].owner, sizeof fr_scopes[i].owner, owner.p, owner.n) ||
+                       tx_copy(fr_scopes[i].lane, sizeof fr_scopes[i].lane, lane.p, lane.n);
+            return !fr_eq(owner, fr_scopes[i].owner) || !fr_eq(lane, fr_scopes[i].lane);
+        }
+    }
+    if (fr_scope_count >= FR_REPORT_SCOPES || !owner.n) return 1;
+    FrScope *scope = &fr_scopes[fr_scope_count++];
+    return cx_fmt(scope->path, sizeof scope->path, "%s", path) ||
+           tx_copy(scope->owner, sizeof scope->owner, owner.p, owner.n) ||
+           tx_copy(scope->lane, sizeof scope->lane, lane.p, lane.n);
+}
+
+static int fr_git_common(const char *top, char *common, size_t cap) {
+    sy_stat_t st;
+    char dotgit[1200], *out = 0;
+    size_t n = 0;
+    if (cx_fmt(dotgit, sizeof dotgit, "%s/.git", top)) return 1;
+    int rc = sy_lstat(dotgit, &st);
+    if (rc == -ENOENT) return 0;
+    if (rc) return 1;
+    char *cmd[] = {"git", "-C", (char *)top, "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
+    rc = cx_runv_timeout(cmd, 4, &out, &n);
+    int invalid = rc || !out || n < 2 || out[0] != '/' || out[n - 1] != '\n' ||
+                  tx_chr(out, (long)n - 1, '\n') >= 0 || tx_copy(common, cap, out, (long)n - 1);
+    mm_free(out);
+    return invalid;
+}
+
+static int fr_roster_scopes(FrSpan branches, FrSpan owner, const char *common) {
+    long len = (long)strlen(common);
+    if (len <= 5 || !tx_same(common + len - 5, 5, "/.git", 5)) return 0;
+    while (branches.n > 0) {
+        long comma = tx_chr(branches.p, branches.n, ',');
+        long n = comma < 0 ? branches.n : comma;
+        if (n > 2 && tx_prefix(branches.p, n, "w/", 2)) {
+            for (long i = 2; i < n; i++) {
+                char c = branches.p[i];
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) return 1;
+            }
+            char path[1200];
+            if (cx_fmt(path, sizeof path, "%.*s/.claude/worktrees/w-%.*s",
+                       (int)(len - 5), common, (int)(n - 2), branches.p + 2) ||
+                fr_add_scope(path, owner, (FrSpan){branches.p, n})) return 1;
+        }
+        if (comma < 0) break;
+        branches.p += comma + 1;
+        branches.n -= comma + 1;
+    }
+    return 0;
+}
+
+static int fr_version_match(FrSpan s, const char *version, int historical) {
+    if (s.n && s.p[0] == 'v') { s.p++; s.n--; }
+    if (fr_eq(s, version)) return 1;
+    return historical && tx_prefix(version, (long)strlen(version), "0.1.", 4) && fr_eq(s, version + 4);
+}
+
+static int fr_roster(const char *path, const char *version, const char *common, int *work) {
+    FrSpan all, line;
+    int count[3] = {0}, other = 0, header = 0;
+    if (fr_read(path, 0, &all)) return 2;
+    FrSpan rows = all;
+    while (fr_line(&rows, &line)) {
+        if (line.n == 0 || line.p[0] == '#') continue;
+        FrSpan id = fr_field(line, 0), ver = fr_field(line, 1);
+        if (fr_eq(id, "id") && fr_eq(ver, "ver")) { header = 1; continue; }
+        if (!header || tx_fields(line.p, line.n, '\t') != 8 || !id.n || !ver.n) goto bad;
+        if (!fr_version_match(ver, version, 1)) continue;
+        FrSpan status = fr_field(line, 5), waits = fr_field(line, 6);
+        if (!status.n || !waits.n || fr_roster_scopes(fr_field(line, 4), fr_field(line, 3), common)) goto bad;
+        if (fr_eq(status, "DONE")) count[0]++;
+        else if (fr_eq(status, "DOING")) count[1]++;
+        else if (fr_eq(status, "QUEUED")) count[2]++;
+        else other++;
+        if (fr_eq(status, "WAIT") || fr_eq(status, "DOING") || fr_eq(status, "QUEUED") ||
+            (!fr_eq(status, "DONE") && !fr_eq(waits, "-")))
+            printf("UNIT_WAIT\t%.*s\t%.*s\t%.*s\n", (int)id.n, id.p,
+                   (int)status.n, status.p, (int)waits.n, waits.p);
+    }
+    if (!header) goto bad;
+    mm_free((void *)all.p);
+    printf("UNITS\tDONE=%d\tDOING=%d\tQUEUED=%d\tOTHER=%d\n", count[0], count[1], count[2], other);
+    *work = count[1] + count[2];
+    return 0;
+bad:
+    mm_free((void *)all.p);
+    return fr_error(path);
+}
+
+static int fr_find_scope(FrSpan path) {
+    for (int i = 0; i < fr_scope_count; i++)
+        if (fr_eq(path, fr_scopes[i].path)) return i;
+    return -1;
+}
+
+static int fr_ledger_row(FrSpan row, int scope, int *count) {
+    FrSpan kind = fr_field(row, 0), epoch = fr_field(row, 1), gate = fr_field(row, 3);
+    FrSpan tree = fr_field(row, 5), head = fr_field(row, 6), digest = fr_field(row, 8);
+    int64_t ts = 0;
+    if (tx_fields(row.p, row.n, '\t') != 9 || !gate.n ||
+        tx_to_i64(epoch.p, epoch.n, 10, &ts) || ts <= 0 ||
+        !fr_hex(tree, 40) || !fr_hex(head, 40) || !fr_hex(digest, 64)) return 1;
+    char input[2400], hash[65];
+    if (cx_fmt(input, sizeof input, "%s\t%.*s", fr_scopes[scope].tip,
+               (int)(digest.p - row.p - 1), row.p) ||
+        sy_sha256_hex(input, (long)strlen(input), hash) || !fr_eq(digest, hash)) return 1;
+    if (tx_copy(fr_scopes[scope].tip, sizeof fr_scopes[scope].tip, hash, 64)) return 1;
+
+    if (fr_eq(kind, "DEFERRED")) {
+        if (*count >= FR_REPORT_ROWS) return 1;
+        FrDeferred *d = &fr_rows[(*count)++];
+        d->scope = scope;
+        d->cleared = 0;
+        d->landed = d->retired = 0;
+        d->commit[0] = d->covering[0] = 0;
+        d->epoch = ts;
+        return tx_copy(d->gate, sizeof d->gate, gate.p, gate.n) ||
+               tx_copy(d->tree, sizeof d->tree, tree.p, tree.n) ||
+               tx_copy(d->head, sizeof d->head, head.p, head.n) ||
+               tx_copy(d->digest, sizeof d->digest, hash, 64);
+    }
+    const char key[] = "verified_deferred_tree=";
+    FrSpan detail = fr_field(row, 7);
+    long at = tx_find(detail.p, detail.n, key, sizeof key - 1);
+    if (!fr_eq(kind, "VERIFIED") || at < 0) return 1;
+    at += sizeof key - 1;
+    if (detail.n - at < 40 || (detail.n - at > 40 && detail.p[at + 40] != ' ')) return 1;
+    FrSpan original = { detail.p + at, 40 };
+    if (!fr_hex(original, 40)) return 1;
+    for (int i = 0; i < *count; i++) {
+        FrDeferred *d = &fr_rows[i];
+        if (!d->cleared && d->scope == scope && fr_eq(gate, d->gate) && fr_eq(original, d->tree)) {
+            d->cleared = 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int fr_ledger(const char *path, int local_scope) {
+    FrSpan all, line;
+    if (fr_read(path, 1, &all)) return 2;
+    if (!all.n) return 0;
+    int count = 0, bad = all.p[all.n - 1] != '\n';
+    for (int i = 0; i < fr_scope_count; i++) {
+        mm_fill(fr_scopes[i].tip, 65, '0', 64);
+        fr_scopes[i].tip[64] = 0;
+    }
+    FrSpan lines = all;
+    while (!bad && fr_line(&lines, &line)) {
+        int scope = fr_find_scope(fr_field(line, 2));
+        if (local_scope >= 0 && scope != local_scope) bad = 1;
+        else if (scope >= 0) bad = fr_ledger_row(line, scope, &count);
+        else if (tx_fields(line.p, line.n, '\t') != 9) bad = 1;
+    }
+    mm_free((void *)all.p);
+    if (bad) return fr_error(path);
+    for (int i = 0; i < count; i++) {
+        FrDeferred *d = &fr_rows[i];
+        int j = 0;
+        while (j < fr_deferred_count && !tx_eqz(d->digest, fr_deferred[j].digest)) j++;
+        if (j < fr_deferred_count) {
+            fr_deferred[j].cleared |= d->cleared;
+        } else {
+            if (fr_deferred_count >= FR_REPORT_ROWS) return fr_error(path);
+            fr_deferred[fr_deferred_count++] = *d;
+        }
+    }
+    return 0;
+}
+
+typedef struct { char commit[41], tree[41]; } FrMergeProof;
+static FrMergeProof fr_proofs[FR_REPORT_ROWS];
+static int fr_proof_count;
+
+static FrSpan fr_key(FrSpan line, const char *key) {
+    long n = (long)strlen(key);
+    int fields = (int)tx_fields(line.p, line.n, '\t');
+    for (int i = 1; i < fields; i++) {
+        FrSpan field = fr_field(line, i);
+        if (field.n > n && tx_prefix(field.p, field.n, key, n))
+            return (FrSpan){field.p + n, field.n - n};
+    }
+    return (FrSpan){"", 0};
+}
+
+/* A receipt covers one completed, non-fast-forward merge. */
+static int fr_merge_log(const char *path, const char *version) {
+    if (!path) return 0;
+    FrSpan all, line, verified = {"", 0};
+    char branch[80];
+    if (cx_fmt(branch, sizeof branch, "v%s", version) || fr_read(path, 0, &all)) return 2;
+    FrSpan lines = all;
+    int clean = 0, bad = 0;
+    while (fr_line(&lines, &line)) {
+        FrSpan kind = fr_field(line, 0);
+        if (fr_eq(kind, "VERIFY_DEFERRED")) {
+            FrSpan gate = fr_key(line, "gate="), status = fr_key(line, "status=");
+            if (fr_eq(gate, "genall")) {
+                clean = fr_eq(status, "CLEAN") && fr_eq(fr_key(line, "unverified="), "0");
+                verified = (FrSpan){"", 0};
+            } else if (fr_eq(gate, "derive")) {
+                verified = fr_eq(status, "PASS") ? fr_key(line, "verified_tree=") : (FrSpan){"", 0};
+            }
+        } else if (fr_eq(kind, "GIT_MERGE")) {
+            FrSpan commit = fr_key(line, "commit=");
+            if (clean && fr_hex(verified, 40) && fr_hex(commit, 40) &&
+                fr_eq(fr_key(line, "rc="), "0") && fr_eq(fr_key(line, "branch="), branch)) {
+                if (fr_proof_count >= FR_REPORT_ROWS) { bad = 1; break; }
+                FrMergeProof *p = &fr_proofs[fr_proof_count++];
+                if (tx_copy(p->commit, sizeof p->commit, commit.p, commit.n) ||
+                    tx_copy(p->tree, sizeof p->tree, verified.p, verified.n)) { bad = 1; break; }
+            }
+            clean = 0;
+            verified = (FrSpan){"", 0};
+        } else if (tx_prefix(line.p, line.n, "== ", 3) || fr_eq(kind, "GIT_COMMIT") ||
+                   fr_eq(kind, "GIT_PUSH") || fr_eq(kind, "REFUSE")) {
+            clean = 0;
+            verified = (FrSpan){"", 0};
+        }
+    }
+    mm_free((void *)all.p);
+    return bad ? fr_error(path) : 0;
+}
+
+static int fr_ancestor(const char *top, const char *before, const char *after, long deadline) {
+    long left = (deadline - sy_now_ms()) / 1000;
+    if (left < 1) return -1;
+    char *cmd[] = {"git", "-C", (char *)top, "merge-base", "--is-ancestor",
+                   (char *)before, (char *)after, 0};
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(cmd, left < 3 ? (int)left : 3, &out, &n);
+    mm_free(out);
+    return rc == 124 || rc < 0 ? -1 : rc == 0;
+}
+
+static int fr_lane_subject(FrSpan subject, const char *lane) {
+    if (!lane[0]) return 0;
+    char prefix[200];
+    if (cx_fmt(prefix, sizeof prefix, "合入 %s lane", lane)) return 0;
+    long n = (long)strlen(prefix);
+    return tx_prefix(subject.p, subject.n, prefix, n) &&
+           (subject.n == n || subject.p[n] == ' ');
+}
+
+static int fr_merge_covers(const char *top, FrSpan line, const char *merge, const char *source,
+                           long deadline) {
+    FrSpan tree = fr_field(line, 1), epoch = fr_field(line, 3), subject = fr_field(line, 4);
+    int proof = 0;
+    int64_t timestamp = 0;
+    if (tx_to_i64(epoch.p, epoch.n, 10, &timestamp)) return 1;
+    for (int i = 0; i < fr_proof_count; i++) {
+        if (!source && tx_eqz(merge, fr_proofs[i].commit) && fr_eq(tree, fr_proofs[i].tree)) {
+            proof = 1;
+            break;
+        }
+    }
+    for (int i = 0; i < fr_deferred_count; i++) {
+        FrDeferred *d = &fr_deferred[i];
+        if (d->landed && !d->cleared && !d->covering[0] && proof && !tx_eqz(d->commit, merge)) {
+            int ancestor = fr_ancestor(top, d->commit, merge, deadline);
+            if (ancestor < 0 || (ancestor && tx_copy(d->covering, sizeof d->covering, merge, 40)))
+                return 1;
+        } else if (source && !d->commit[0] && !d->retired && timestamp >= d->epoch &&
+                   fr_lane_subject(subject, fr_scopes[d->scope].lane) && !tx_eqz(d->head, source)) {
+            int ancestor = fr_ancestor(top, d->head, source, deadline);
+            if (ancestor < 0) return 1;
+            d->retired = ancestor;
+        }
+    }
+    return 0;
+}
+
+/* The ledger records the pre-commit HEAD and staged tree, not the commit.
+ * Match both fields before using either reachability or a merge receipt. */
+enum FrHistory { FR_LANDED, FR_UNLANDED, FR_RETIRE, FR_COVER };
+
+static int fr_history(const char *top, const char *ref, enum FrHistory mode, long deadline) {
+    char *history = 0;
+    size_t size = 0;
+    char *cmd[] = {"git", "-C", (char *)top, "log", "--no-notes", "--no-show-signature",
+                   "--format=%H%x09%T%x09%P%x09%ct%x09%s", 0, 0, 0, 0, 0};
+    if (mode == FR_UNLANDED) {
+        cmd[7] = "--all"; cmd[8] = "--not"; cmd[9] = (char *)ref; cmd[10] = "--";
+    } else if (mode == FR_RETIRE) {
+        cmd[7] = "--first-parent"; cmd[8] = "--merges"; cmd[9] = (char *)ref; cmd[10] = "--";
+    } else if (mode == FR_COVER) {
+        cmd[7] = "--merges"; cmd[8] = (char *)ref; cmd[9] = "--";
+    } else {
+        cmd[7] = (char *)ref; cmd[8] = "--";
+    }
+    long left = (deadline - sy_now_ms()) / 1000;
+    int bad = left < 1 || cx_runv_timeout(cmd, left < 8 ? (int)left : 8, &history, &size) ||
+              (mode == FR_LANDED && (!history || !size));
+    FrSpan rows = {history, (long)size}, line;
+    while (!bad && fr_line(&rows, &line)) {
+        FrSpan commit = fr_field(line, 0), tree = fr_field(line, 1), parents = fr_field(line, 2);
+        long end = tx_chr(parents.p, parents.n, ' ');
+        FrSpan first = {parents.p, end < 0 ? parents.n : end};
+        if (!fr_hex(commit, 40) || !fr_hex(tree, 40) || (first.n && !fr_hex(first, 40))) {
+            bad = 1;
+        } else if (mode == FR_RETIRE || mode == FR_COVER) {
+            char merge[41], source[41];
+            if (end != 40 || parents.n < 81) { bad = 1; break; }
+            FrSpan second = {parents.p + 41, 40};
+            bad = !fr_hex(second, 40) ||
+                  tx_copy(merge, sizeof merge, commit.p, commit.n) ||
+                  tx_copy(source, sizeof source, second.p, second.n) ||
+                  fr_merge_covers(top, line, merge, mode == FR_RETIRE ? source : 0, deadline);
+        } else if (first.n) {
+            for (int i = 0; i < fr_deferred_count; i++) {
+                FrDeferred *d = &fr_deferred[i];
+                if (d->commit[0] || !fr_eq(tree, d->tree) || !fr_eq(first, d->head)) continue;
+                if (tx_copy(d->commit, sizeof d->commit, commit.p, commit.n)) { bad = 1; break; }
+                d->landed = mode == FR_LANDED;
+            }
+        }
+    }
+    mm_free(history);
+    return bad ? fr_error(ref) : 0;
+}
+
+static int fr_reconcile(const char *top, const char *version, const char *merge_log) {
+    char ref[80];
+    if (fr_merge_log(merge_log, version)) return 2;
+    if (!fr_deferred_count) return 0;
+    if (cx_fmt(ref, sizeof ref, "refs/remotes/origin/v%s", version)) return fr_error("version-ref");
+    long deadline = sy_now_ms() + 20000;
+    char *oid = 0, tip[41];
+    size_t n = 0;
+    char *cmd[] = {"git", "-C", (char *)top, "rev-parse", "--verify", ref, 0};
+    int bad = cx_runv_timeout(cmd, 4, &oid, &n) || !oid || n != 41 || oid[40] != '\n' ||
+              !fr_hex((FrSpan){oid, 40}, 40) || tx_copy(tip, sizeof tip, oid, 40);
+    mm_free(oid);
+    if (bad) return fr_error(ref);
+    return fr_history(top, tip, FR_LANDED, deadline) ||
+           fr_history(top, tip, FR_UNLANDED, deadline) ||
+           fr_history(top, tip, FR_RETIRE, deadline) ||
+           (fr_proof_count && fr_history(top, tip, FR_COVER, deadline));
+}
+
+static int fr_report_deferrals(int64_t now) {
+    int live = 0, dead = 0, cleared = 0, descendant = 0, unverified = 0;
+    for (int i = 0; i < fr_deferred_count; i++) {
+        const FrDeferred *d = &fr_deferred[i];
+        const char *state;
+        if (d->landed && d->cleared) { cleared++; continue; }
+        if (d->covering[0]) { descendant++; state = "CLEARED_BY_DESCENDANT"; }
+        else if (d->landed) { unverified++; state = "UNVERIFIED_LANDED"; }
+        else if (d->retired) { dead++; state = "OPEN_DEAD"; }
+        else { live++; state = "OPEN_LIVE"; }
+        printf("DEFERRAL\t%s\t%s\tage_s=%lld\t%s\tstate=%s\tcommit=%s",
+               fr_scopes[d->scope].owner, d->gate,
+               (long long)(now >= d->epoch ? now - d->epoch : 0), d->tree,
+               state, d->commit[0] ? d->commit : "-");
+        if (d->covering[0]) printf("\tcovering_merge=%s", d->covering);
+        putchar('\n');
+    }
+    printf("DEFERRALS\topen=%d\tcleared=%d\tunverified_landed=%d\topen_live=%d\topen_dead=%d\tcleared_by_descendant=%d\n",
+           live + dead, cleared + descendant, unverified, live, dead, descendant);
+    return live + unverified;
+}
+
+static const char *const fr_words[] = {"UNMEASURED", "UNVERIFIED", "PENDING"};
+
+static int fr_word_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int fr_has_word(FrSpan line, const char *word) {
+    long w = (long)strlen(word);
+    for (long i = 0; i + w <= line.n; i++) {
+        if ((i == 0 || !fr_word_char(line.p[i - 1])) &&
+            (i + w == line.n || !fr_word_char(line.p[i + w])) &&
+            tx_same(line.p + i, w, word, w)) return 1;
+    }
+    return 0;
+}
+
+/* For TSVs with a state column, count the state only. For static metadata,
+ * count exact fields per row. For Markdown, count tagged lines in blockers. */
+static int fr_counts(const char *top, const char *rel, int state, const char *version) {
+    char path[1400];
+    FrSpan all, line;
+    int counts[3] = {0}, depth = 0;
+    if (cx_fmt(path, sizeof path, "%s/%s", top, rel) || fr_read(path, 1, &all)) return 2;
+    if (!all.p) {
+        printf("DOC_COUNTS\t%s\tUNMEASURED\n", rel);
+        return 0;
+    }
+    FrSpan lines = all;
+    while (fr_line(&lines, &line)) {
+        if (!line.n) continue;
+        if (state == -2) {
+            int level = 0;
+            while (level < line.n && line.p[level] == '#') level++;
+            if (level && level < line.n && line.p[level] == ' ') {
+                if (depth && level <= depth) depth = 0;
+                if (tx_find(line.p, line.n, "阻塞", (long)strlen("阻塞")) >= 0 ||
+                    tx_find(line.p, line.n, "未验证", (long)strlen("未验证")) >= 0 ||
+                    tx_find(line.p, line.n, "Blockers", 8) >= 0 ||
+                    tx_find(line.p, line.n, "blockers", 8) >= 0) depth = level;
+                continue;
+            }
+            if (depth) for (int j = 0; j < 3; j++) counts[j] += fr_has_word(line, fr_words[j]);
+        } else if (line.p[0] != '#' && (!version || fr_version_match(fr_field(line, 1), version, 0))) {
+            if (state >= 0) {
+                FrSpan cell = fr_field(line, state);
+                for (int j = 0; j < 3; j++) counts[j] += fr_eq(cell, fr_words[j]);
+            } else {
+                int found[3] = {0};
+                int fields = (int)tx_fields(line.p, line.n, '\t');
+                for (int i = 0; i < fields; i++) {
+                    FrSpan cell = fr_field(line, i);
+                    for (int j = 0; j < 3; j++) if (fr_eq(cell, fr_words[j])) found[j] = 1;
+                }
+                for (int j = 0; j < 3; j++) counts[j] += found[j];
+            }
+        }
+    }
+    mm_free((void *)all.p);
+    printf("DOC_COUNTS\t%s\tUNMEASURED=%d\tUNVERIFIED=%d\tPENDING=%d\n",
+           rel, counts[0], counts[1], counts[2]);
+    return 0;
+}
+
+static int fr_gate_list(const char *top, const char *results) {
+    char path[1400];
+    FrSpan source, line;
+    if (cx_fmt(path, sizeof path, "%s/tools/chain-ready.cx", top) || fr_read(path, 1, &source)) return 2;
+    FrSpan lines = source;
+    const char roster[] = "#define CR_GATE_ROSTER(X)";
+    const char entry[] = "X(CR_G_";
+    int roster_found = 0, bad = 0;
+    while (fr_line(&lines, &line)) {
+        if (!roster_found) {
+            roster_found = tx_prefix(line.p, line.n, roster, sizeof roster - 1);
+            continue;
+        }
+        while (line.n && (line.p[0] == ' ' || line.p[0] == '\t')) { line.p++; line.n--; }
+        if (!tx_prefix(line.p, line.n, entry, sizeof entry - 1)) break;
+        long first = tx_chr(line.p, line.n, '"');
+        long n = first < 0 ? -1 : tx_chr(line.p + first + 1, line.n - first - 1, '"');
+        if (n <= 0 || fr_gate_count >= FR_REPORT_GATES ||
+            tx_copy(fr_gates[fr_gate_count].name, sizeof fr_gates[0].name, line.p + first + 1, n)) {
+            bad = 1;
+            break;
+        }
+        fr_gate_count++;
+    }
+    mm_free((void *)source.p);
+    if (bad) return fr_error(path);
+    if (!fr_gate_count) {
+        printf("CHAIN_GATES\tUNMEASURED\troster-unavailable\n");
+        return 0;
+    }
+    if (results) {
+        FrSpan all;
+        if (fr_read(results, 0, &all)) return 2;
+        lines = all;
+        while (fr_line(&lines, &line)) {
+            FrSpan gate = fr_field(line, 0), status = fr_field(line, 1);
+            long fields = tx_fields(line.p, line.n, '\t');
+            FrSpan elapsed = fields >= 4 ? fr_field(line, (int)fields - 1) : (FrSpan){ "", 0 };
+            int64_t ms = 0;
+            if (!elapsed.n || tx_to_i64(elapsed.p, elapsed.n, 10, &ms) || ms < 0 ||
+                !(fr_eq(status, "PASS") || fr_eq(status, "FAIL") ||
+                  fr_eq(status, "SKIPPED") || fr_eq(status, "UNMEASURED"))) continue;
+            for (int i = 0; i < fr_gate_count; i++) {
+                if (fr_eq(gate, fr_gates[i].name) &&
+                    tx_copy(fr_gates[i].result, sizeof fr_gates[i].result, status.p, status.n)) bad = 1;
+            }
+        }
+        mm_free((void *)all.p);
+        if (bad) return fr_error(results);
+    }
+    for (int i = 0; i < fr_gate_count; i++) {
+        const FrReportGate *g = &fr_gates[i];
+        printf("CHAIN_GATE\t%s\t%s\t%s\n", g->name, g->result[0] ? g->result : "UNMEASURED",
+               g->result[0] ? results : "-");
+    }
+    return 0;
+}
+
+static int fr_report_main(int argc, char **argv) {
+    const char *repo = ".", *version = 0, *results = 0, *merge_log = 0;
+    char top[1100], common[1200] = "", path[1400];
+    int64_t now = sy_wall_s();
+    int work = 0;
+    for (int a = 2; a < argc; a++) {
+        if (a + 1 >= argc) return fr_error("report-arguments");
+        if (tx_eqz(argv[a], "--repo")) repo = argv[++a];
+        else if (tx_eqz(argv[a], "--version")) version = argv[++a];
+        else if (tx_eqz(argv[a], "--chain-results")) results = argv[++a];
+        else if (tx_eqz(argv[a], "--merge-log")) merge_log = argv[++a];
+        else if (tx_eqz(argv[a], "--now-epoch")) {
+            const char *value = argv[++a];
+            if (tx_to_i64(value, (long)strlen(value), 10, &now) || now <= 0) return fr_error("now-epoch");
+        } else return fr_error("report-arguments");
+    }
+    if (version && version[0] == 'v') version++;
+    if (!version || !rs_version(version)) return fr_error("report-version-required");
+    if (results && (strchr(results, '\t') || strchr(results, '\n') || strchr(results, '\r')))
+        return fr_error("report-result-path");
+    if (sy_realpath(repo, top, sizeof top) < 0 || fr_git_common(top, common, sizeof common) ||
+        fr_add_scope(top, (FrSpan){"integrator", 10}, (FrSpan){"", 0}) ||
+        cx_fmt(path, sizeof path, "%s/plans/v01x-units.tsv", top)) return fr_error("report-root");
+    printf("FREEZE_REPORT\tversion=%s\n", version);
+    if (fr_roster(path, version, common, &work)) return 2;
+    for (int i = 0; i < fr_scope_count; i++) {
+        if (cx_fmt(path, sizeof path, "%s/build/deferred-gates.tsv", fr_scopes[i].path) || fr_ledger(path, i))
+            return 2;
+    }
+    if (common[0] && (cx_fmt(path, sizeof path, "%s/unisacc-deferred-gates.tsv", common) ||
+                      fr_ledger(path, -1))) return 2;
+    if (fr_reconcile(top, version, merge_log)) return 2;
+    int pending = fr_report_deferrals(now);
+    if (fr_counts(top, "prd_mempalace.md", -2, 0) ||
+        fr_counts(top, "build/state-unverified.tsv", 3, version) ||
+        fr_counts(top, "plans/migration-admission-meta.tsv", -1, 0) ||
+        fr_counts(top, "plans/migration-admission.tsv", 17, 0) ||
+        fr_gate_list(top, results)) return 2;
+    int blocked = work || pending;
+    printf("READY=%s\n", blocked ? "no" : "yes");
+    return blocked;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && tx_eqz(argv[1], "--report")) return fr_report_main(argc, argv);
     int a = 1; char ids[FR_MAX][64]; int nid = 0; long elapsed;
     g_repo[0] = g_items[0] = g_ver[0] = g_hl[0] = g_sess[0] = g_btimes[0] = 0;
     g_chain_bin[0] = g_rat_bin[0] = g_prep_bin[0] = g_only[0] = 0;

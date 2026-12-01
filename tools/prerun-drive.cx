@@ -167,6 +167,50 @@ static int pd_is_heavy_id(const char *id) {
     return 0;
 }
 
+/* Pack policy facts (tests/manifests/prerun-pack-policy.tsv): near-bound threshold percent of the outer window bound. */
+static int pd_policy_near_pct = 0;
+
+/* Online cpus read at run time from /proc/stat cpuN lines; lanes x jobs must not exceed it. */
+static long pd_nproc(void) {
+    unsigned char *b = 0; int64_t n = 0; long c = 0;
+    const char *ov = getenv("UNISACC_PRERUN_NCPU");
+    if (ov && atol(ov) > 0) return atol(ov);
+    if (sy_read_file("/proc/stat", &b, &n, 1 << 20) || !b) return 1;
+    for (int64_t i = 0; i + 4 < n; i++)
+        if ((i == 0 || b[i - 1] == '\n') && b[i] == 'c' && b[i + 1] == 'p' && b[i + 2] == 'u' && b[i + 3] >= '0' && b[i + 3] <= '9') c++;
+    mm_free(b);
+    return c < 1 ? 1 : c;
+}
+
+static int pd_lane_cap(int lanes, int jobs) {
+    long cap = pd_nproc() / (jobs < 1 ? 1 : jobs);
+    if (cap < 1) cap = 1;
+    return lanes > cap ? (int)cap : lanes;
+}
+
+static int pd_load_pack_policy(const char *path) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 1 << 16)) return -1;
+    int64_t pos = 0; int got = 0;
+    while (pos < n) {
+        int64_t ls = pos;
+        while (pos < n && b[pos] != '\n') pos++;
+        int64_t le = pos;
+        if (pos < n) pos++;
+        if (le <= ls || b[ls] == '#') continue;
+        const char *key = "near_bound_pct\t";
+        int64_t kl = 15;
+        if (le - ls > kl && mm_same(b + ls, key, (size_t)kl)) {
+            int v = 0; int64_t p = ls + kl;
+            while (p < le && b[p] >= '0' && b[p] <= '9') v = v * 10 + (b[p++] - '0');
+            if (v < 1 || v > 100) { mm_free(b); return -1; }
+            pd_policy_near_pct = v; got = 1;
+        }
+    }
+    mm_free(b);
+    return got ? 0 : -1;
+}
+
 /* Explicit heavy declarations are exclusive unless the material contract is known.
  * Each netregen uses its own out/material paths. Early canaries keep their barriers. */
 static int pd_can_share_window(const char *phase, const char *ids, int jobs) {
@@ -676,6 +720,7 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
     int i, w_warmup = 0, w_heavy = 0, w_normal = 0, w_near_bound = 0, has_rc = -1;
     if (win_size < 8 || win_size > 12) return pd_refuse("win-size-must-be-8-to-12");
     if (pd_normal_jobs < 1 || pd_normal_jobs > 16) return pd_refuse("normal-jobs-must-be-1-to-16");
+    if (pd_policy_near_pct > 0) pd_plan_lanes = pd_lane_cap(pd_plan_lanes, 1);
     if (pd_max_wins < 1 || pd_max_wins > PD_MAX_WINS) return pd_refuse("invalid-max-wins");
     if (pd_unmeasured_ms < 0 || pd_unmeasured_ms > PD_BATCH_WINDOW_MS) return pd_refuse("invalid-unmeasured-ms");
     if (pd_nids <= 0) return pd_refuse("empty-ids-file");
@@ -697,6 +742,8 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
                     pd_ids[i].id, pd_ids[i].time_ms, PD_BATCH_WINDOW_MS);
                 return pd_refuse("batch-exceeds-single-window-estimate");
             }
+            if (pd_policy_near_pct > 0 && pd_ids[i].time_ms * 100 >= (long)pd_policy_near_pct * PD_CHILD_SECONDS * 1000)
+                pd_ids[i].near_bound = 1;
         }
         if (tx_eqz(pd_ids[i].id, "real-commit")) has_rc = i;
     }
@@ -1216,6 +1263,53 @@ static int pd_sum_window_batch_ms(const char *outp, long *out_sum) {
     return count;
 }
 
+/* Evidence of host load around a window: loadavg 1/5/15, running/total tasks and the number of run-batch
+ * processes on the host (all lanes and other windows), sampled before and after the window; written as keyed
+ * fields next to the window output and appended to its PRERUN_WINDOW line. Readers key on window=, wall_ms= etc., so
+ * the extra keys are ignored by them. UNMEASURED when /proc is unreadable. */
+static void pd_load_sample(char *dst, size_t cap) {
+    char la[96] = "UNMEASURED", tk[48] = "UNMEASURED";
+    unsigned char *b = 0; int64_t n = 0;
+    if (!sy_read_file("/proc/loadavg", &b, &n, 4096) && b) {
+        int64_t i = 0, f = 0, s = 0;
+        char l1[24] = "", l5[24] = "", l15[24] = "";
+        while (i < n && f < 4) {
+            int64_t st = i;
+            while (i < n && b[i] != ' ' && b[i] != '\n') i++;
+            int64_t len = i - st;
+            if (len > 0 && len < 24) {
+                char *d = f == 0 ? l1 : f == 1 ? l5 : f == 2 ? l15 : tk;
+                size_t dcap = f == 3 ? sizeof tk : 24;
+                mm_copy(d, dcap, b + st, (size_t)len);
+                d[len] = 0;
+            }
+            f++;
+            i++;
+            (void)s;
+        }
+        cx_fmt(la, sizeof la, "%s/%s/%s", l1, l5, l15);
+        mm_free(b);
+    }
+    int procs = -1;
+    sy_dir_t d;
+    if (!sy_dir_open(&d, "/proc")) {
+        procs = 0;
+        while (sy_dir_next(&d) == 1) {
+            if (d.name[0] < '0' || d.name[0] > '9') continue;
+            char cp[64];
+            unsigned char *cb = 0; int64_t cn = 0;
+            if (cx_fmt(cp, sizeof cp, "/proc/%s/cmdline", d.name) || sy_read_file(cp, &cb, &cn, 8192) || !cb) continue;
+            for (int64_t i = 0; i + 9 <= cn; i++)
+                if (cb[i] == 'r' && mm_same(cb + i, "run-batch", 9)) { procs++; break; }
+            mm_free(cb);
+        }
+        sy_dir_close(&d);
+    }
+    char pc[24];
+    if (procs < 0) cx_fmt(pc, sizeof pc, "UNMEASURED"); else cx_fmt(pc, sizeof pc, "%d", procs);
+    cx_fmt(dst, cap, "load=%s;tasks=%s;batch_procs=%s", la, tk, pc);
+}
+
 static int pd_call_window(const char *root, const char *cand, const char *mock_runner,
                           const char *wid, const char *ids, const char *outp,
                           int jobs, int attempt, char *temp_env) {
@@ -1234,7 +1328,16 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
        so a later silent pass never leaves the earlier attempt's refusal reason next to the window. */
     if (have_ep) (void)sy_unlink(ep);
     int s1mp = 0; { const char *e = sy_env("UNISACC_S1_MAX_PROCS"); int v = (e && e[0]) ? atoi(e) : 0; if (v >= 1 && v <= 256) s1mp = v; }
+    char ld_start[160], ld_end[160];
+    pd_load_sample(ld_start, sizeof ld_start);
     int tr = np_run_capped(mock_runner ? mock : real, root, temp_env ? env : 0, PD_CHILD_SECONDS, s1mp, &r, why, sizeof why);
+    pd_load_sample(ld_end, sizeof ld_end);
+    {
+        char lp[PD_PW], lbuf[400];
+        if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) &&
+            !cx_fmt(lbuf, sizeof lbuf, "load_start=%s\tload_end=%s\n", ld_start, ld_end))
+            (void)sy_write_file(lp, lbuf, (int64_t)strlen(lbuf), 0644);
+    }
     int rc = tr ? 124 : r.rc;
     /* Keep the child's stderr next to the window output: the candidate refusal reason (e.g. a
      * duplicate label), PRECHECK/LAYOUT/KIT evidence.  Only adds a file; never changes the verdict,
@@ -1253,16 +1356,30 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
 static void pd_log_window(const char *wid, const char *phase, const char *outp,
                           int jobs, int attempt, int rc, long wall_ms) {
     long sum_batch_ms = 0;
+    char ld[420] = "";
+    {
+        char lp[PD_PW];
+        unsigned char *lb = 0; int64_t ln = 0;
+        if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) && !sy_read_file(lp, &lb, &ln, 400) && lb) {
+            while (ln > 0 && (lb[ln - 1] == '\n' || lb[ln - 1] == '\r')) ln--;
+            if (ln > 0 && ln < 380) {
+                ld[0] = '\t';
+                mm_copy(ld + 1, sizeof ld - 1, lb, (size_t)ln);
+                ld[ln + 1] = 0;
+            }
+            mm_free(lb);
+        }
+    }
     if (pd_sum_window_batch_ms(outp, &sum_batch_ms) > 0) {
         long overhead_ms = wall_ms - sum_batch_ms;
         pd_run_wall_ms += wall_ms;
         pd_run_batch_ms += sum_batch_ms;
         pd_run_measured_wins++;
-        printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\tsum_batch_ms=%ld\touter_overhead_ms=%ld\n",
-               wid, phase, attempt, jobs, rc, wall_ms, sum_batch_ms, overhead_ms);
+        printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\tsum_batch_ms=%ld\touter_overhead_ms=%ld%s\n",
+               wid, phase, attempt, jobs, rc, wall_ms, sum_batch_ms, overhead_ms, ld);
     } else {
-        printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\touter_overhead=UNMEASURED\n",
-               wid, phase, attempt, jobs, rc, wall_ms);
+        printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\touter_overhead=UNMEASURED%s\n",
+               wid, phase, attempt, jobs, rc, wall_ms, ld);
     }
     fflush(stdout);
 }
@@ -1607,7 +1724,7 @@ static int pd_next_window(const unsigned char *wb, int64_t wn, int64_t *offset,
         }
         w->jobs = pd_width(jobs, 16);
         if (!w->jobs) return -2;
-        if (strpbrk(w->wid, "/\\") ||
+        if (strpbrk(w->wid, "/\\,") ||
             cx_fmt(w->done, sizeof w->done, "%s/done.%s", out_dir, w->wid) ||
             cx_fmt(w->strict, sizeof w->strict, "%s/strict-%s.tsv", out_dir, w->wid)) return -1;
         return 1;
@@ -2244,10 +2361,14 @@ static void pd_track_repeat_rc2(int win_rc, const char *outp, const char *wid,
     }
 }
 
+static int pd_run_started = 0;
+static int pd_run_started_lanes = 0;
 
 static int pd_run_windows(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
     char wpath[PD_PW], real_root[PD_PW];
     unsigned char *wb = 0; int64_t wn = 0;
+    pd_run_started = 0;
+    pd_run_started_lanes = 0;
     pd_run_wall_ms = 0;
     pd_run_batch_ms = 0;
     pd_run_measured_wins = 0;
@@ -2268,6 +2389,14 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
                 mm_free(wb); return pd_refuse("invalid-window-lanes");
             }
             lanes = start[0] - '0';
+        }
+    }
+    {
+        int cj = 1; /* only jobs=1 windows share lanes (pd_can_share_window) */
+        int capped = pd_lane_cap(lanes, cj);
+        if (capped != lanes) {
+            printf("PRERUN_LANE_CAP\tlanes=%d\tcapped=%d\tjobs=%d\tnproc=%ld\n", lanes, capped, cj, pd_nproc());
+            lanes = capped;
         }
     }
     if (timed && atoi((char *)wb + sizeof PD_TIMED_HEADER - 1) > max_jobs) {
@@ -2366,6 +2495,10 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         mm_free(wb);
         return pd_refuse("prepare-entry-link-incomplete");
     }
+    pd_run_started = 1;
+    pd_run_started_lanes = lanes;
+    printf("PRERUN_RUN_START\tplan_lanes=%d\n", lanes);
+    fflush(stdout);
     int64_t pos = 0;
     int ran = 0, skipped = 0, incomplete = 0;
     char infra_ref[256] = {0};
@@ -2438,13 +2571,28 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
                 if (!mock_runner && !frozen_rev[0]) {
                     mm_free(wb); return pd_refuse("window-lanes-require-frozen-source");
                 }
-                printf("PRERUN_LANES\tfirst=%s\twindows=%d\n", wid, queued);
+                char members[512];
+                long mp = 0;
+                members[0] = 0;
+                for (int mi = 0; mi < queued; mi++) {
+                    const char *mw = group[mi].window.wid;
+                    long ml = (long)tx_len(mw, 32);
+                    if (mi > 0 && mp + 1 < (long)sizeof members) members[mp++] = ',';
+                    if (mp + ml < (long)sizeof members) {
+                        mm_copy(members + mp, sizeof members - (size_t)mp, mw, (size_t)ml);
+                        mp += ml;
+                    }
+                }
+                members[mp] = 0;
+                printf("PRERUN_LANES\tfirst=%s\twindows=%d\tplan_lanes=%d\tmembers=%s\n", wid, queued, lanes, members);
+                fflush(stdout);
                 long wave_start = sy_now_ms();
                 if (pd_lane_attempts(group, queued, canonical_dir, eff_root, cand, mock_runner, 1)) {
                     mm_free(wb); return pd_refuse("window-lane-worker-failed");
                 }
-                printf("PRERUN_LANE_WALL\tfirst=%s\twindows=%d\twall_ms=%ld\n",
-                       wid, queued, sy_now_ms() - wave_start);
+                printf("PRERUN_LANE_WALL\tfirst=%s\twindows=%d\tplan_lanes=%d\twall_ms=%ld\tmembers=%s\n",
+                       wid, queued, lanes, sy_now_ms() - wave_start, members);
+                fflush(stdout);
                 prefetched = &group[0];
                 next = 1;
             }
@@ -2772,6 +2920,26 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
     return 0;
 }
 
+/* A red stop must be reported loudly by the tool: stdout line, stderr banner and STOP.alert in the run dir.
+ * Records the load average (running/total tasks) and nproc at stop so contention causes can be answered afterwards. */
+static void pd_stop_alert(const char *out_dir, int rc) {
+    unsigned char *b = 0; int64_t n = 0;
+    char la[160] = "UNMEASURED", line[640], path[PD_PW];
+    if (!sy_read_file("/proc/loadavg", &b, &n, 4096) && b) {
+        int64_t m = n;
+        while (m > 0 && b[m - 1] == '\n') m--;
+        if (m > 150) m = 150;
+        mm_copy(la, sizeof la, b, (size_t)m);
+        la[m] = 0;
+        mm_free(b);
+    }
+    if (cx_fmt(line, sizeof line, "PRERUN_STOP_ALERT\trc=%d\tnproc=%ld\tloadavg_running_total=%s\tout=%s\n", rc, pd_nproc(), la, out_dir)) return;
+    fputs(line, stdout);
+    fputs("!!! ", stderr);
+    fputs(line, stderr);
+    if (!cx_fmt(path, sizeof path, "%s/STOP.alert", out_dir)) sy_write_file(path, line, (int64_t)strlen(line), 0644);
+}
+
 static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
     int inherited = -1;
     const char *lock_arg = getenv("UNISACC_PRERUN_LOCK_STDIN");
@@ -2795,6 +2963,12 @@ static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, i
     pd_lane_interrupted = 0;
     int rc = pd_run_windows(root, cand, out_dir, resume, max_jobs, load_cap, max_retries, lanes, mock_runner, min_free_bytes);
     if (pd_lane_finish() && !rc) rc = 2;
+    if (pd_run_started) {
+        printf("PRERUN_RUN_END\trc=%d\tplan_lanes=%d\n", rc, pd_run_started_lanes);
+        fflush(stdout);
+        pd_run_started = 0;
+    }
+    if (rc) pd_stop_alert(out_dir, rc);
     if (pd_lane_handlers) {
         (void)sy_sig_default(SIGHUP);
         (void)sy_sig_default(SIGTERM);
@@ -4150,7 +4324,7 @@ int main(int argc, char **argv) {
         return pd_cmd_prepare(chain_d, root_d, ver, out_d, ids_f, times_f, prio_f, heavy_f, win_sz, warmup);
     }
     if (tx_eqz(sub, "plan")) {
-        const char *ids_f = 0, *out_d = 0, *heavy_f = 0, *times_f = 0, *prio_f = 0, *nb_f = 0;
+        const char *ids_f = 0, *out_d = 0, *heavy_f = 0, *times_f = 0, *prio_f = 0, *nb_f = 0, *pol_f = 0;
         int win_sz = 10, warmup = -1;
         for (int i = 2; i < argc; i++) {
             if (tx_eqz(argv[i], "--ids-file") && i + 1 < argc) ids_f = argv[++i];
@@ -4159,6 +4333,7 @@ int main(int argc, char **argv) {
             else if (tx_eqz(argv[i], "--times-file") && i + 1 < argc) times_f = argv[++i];
             else if (tx_eqz(argv[i], "--priority-file") && i + 1 < argc) prio_f = argv[++i];
             else if (tx_eqz(argv[i], "--near-bound-file") && i + 1 < argc) nb_f = argv[++i];
+            else if (tx_eqz(argv[i], "--pack-policy") && i + 1 < argc) pol_f = argv[++i];
             else if (tx_eqz(argv[i], "--normal-jobs") && i + 1 < argc) { pd_normal_jobs = atoi(argv[++i]); if (pd_normal_jobs < 1) pd_normal_jobs = 2; }
             else if (tx_eqz(argv[i], "--window-lanes") && i + 1 < argc) {
                 pd_plan_lanes = pd_width(argv[++i], PD_MAX_LANES);
@@ -4177,6 +4352,7 @@ int main(int argc, char **argv) {
         if (times_f && pd_load_times_file(times_f)) return pd_refuse("read-times-file");
         if (prio_f && pd_load_priority_file(prio_f)) return pd_refuse("read-priority-file");
         if (nb_f && pd_load_near_bound_file(nb_f)) return pd_refuse("read-near-bound-file");
+        if (pol_f && pd_load_pack_policy(pol_f)) return pd_refuse("read-pack-policy");
         if (warmup < 0) warmup = pd_has_times ? 1 : 4;
         return pd_build_plan(win_sz, warmup, out_d);
     }

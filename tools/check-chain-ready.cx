@@ -5,6 +5,7 @@
 #pragma unisa use sys.proc
 #pragma unisa use sys.fs
 #pragma unisa use sys.time
+#pragma unisa use sys.poll
 #pragma unisa use text.text
 #pragma unisa use text.conv
 #pragma unisa use mem.heap
@@ -13,9 +14,11 @@
 #pragma unisa use sys.sha
 #pragma unisa use cxlib.receipt
 #pragma unisa use cxlib.outfmt
+#pragma cx use cxlib.netpack
 
 #define UC "./unisacc.com" /* lint:allow R1 fixtures run tools/chain-ready.cx under the installed product */
 static int passed, failed;
+static const char *prepared_chain_ready = "";
 static char tmpd[300];
 static int launch_from = 0, launch_count = -1;
 static int l_in_range(int idx) {
@@ -247,6 +250,10 @@ static void check_p1_live(void) {
         "#!/bin/sh\n"
         "if [ \"$1\" = child ]; then\n"
         "  shift\n"
+        "  if [ \"$P1_CASE\" = mixed ]; then\n"
+        "    [ \"$#\" -eq 2 ] && [ \"$1\" = p1-b.cx ] && [ \"$2\" = tests/cxclash/main.cx ] || exit 97\n"
+        "    printf '%s\\n' \"$1\" > mixed-child && printf 'mixed child\\n' >&2; exit 23\n"
+        "  fi\n"
         "  [ \"$#\" -eq 2 ] && [ \"$1\" = p1-a.cx ] && [ \"$2\" = tests/cxclash/main.cx ] || exit 97\n"
         "  printf '@@FILE\\t%s\\nRC=0\\n' \"$1\"\n"
         "  printf '@@FILE\\t%s\\nRC=1\\ncx: %s:1: m does not export f\\n@@END\\t2\\n' \"$2\" \"$2\"\n"
@@ -280,6 +287,8 @@ static void check_p1_live(void) {
         "P1_BOUND=$2/tools/bound; P1_CASE=$3; "
         "export BOUND_CACHE=\"${BOUND_CACHE:-${TMPDIR:-/tmp}/unisacc-bound-$(id -u)}\"; "
         "cd \"$1\"; TMPDIR=$PWD/scratch; export P1_BOUND P1_CASE TMPDIR; "
+        "if [ \"$P1_CASE\" = mixed ]; then export UNISACC_P1_TEST_CAPTURE_SETUP_BATCH=1; fi; "
+        "if [ -n \"$4\" ]; then exec \"$4\" --only 4-p1; fi; "
         "exec sh \"$2/unisacc.com\" \"$2/tools/chain-ready.cx\" -- --only 4-p1";
     char cwd[1400], dir[400], tools[420], path[440], out[8192];
     if (sy_cwd(cwd, sizeof cwd) || cx_fmt(dir, sizeof dir, "%s/p1-live", tmpd) ||
@@ -295,7 +304,7 @@ static void check_p1_live(void) {
         cx_rmtree(dir);
         return;
     }
-    char *v[] = {"./tools/bound", "40", "sh", "-c", (char *)launch, "p1-gate", dir, cwd, "timeout", 0};
+    char *v[] = {"./tools/bound", "40", "sh", "-c", (char *)launch, "p1-gate", dir, cwd, "timeout", (char *)prepared_chain_ready, 0};
     char preview[301], expected[700];
     mm_fill(preview, sizeof preview, '0', 300);
     mm_copy(preview, sizeof preview, "timeout  ", 9);
@@ -321,24 +330,406 @@ static void check_p1_live(void) {
     ck(rc == 1 && has(out, "4-p1\tFAIL\t2 files planned by cx0_plan, rejected(any text)=0, new-text rejections=0, negative fixtures still refused=0, child failures=2 capture_setup_batch=p1-a.cx capture_setup=mkstemp\t") &&
        !has(out, "batch_rc=") &&
        has(out, "READY\tno\tfailed=4-p1\t"), "p1-live-scratch-names-operation-and-batch");
+    /* Restore the fixture TMPDIR before the mixed run. Its first batch now has 16 inputs. */
+    char scratch[440], saved[460];
+    int mixed_ok = !cx_fmt(scratch, sizeof scratch, "%s/scratch", dir) &&
+                   !cx_fmt(saved, sizeof saved, "%s/scratch.saved", dir) &&
+                   !sy_unlink(scratch) && !sy_rename(saved, scratch);
+    for (int i = 0; mixed_ok && i < 15; i++) {
+        mixed_ok = !cx_fmt(path, sizeof path, "%s/p1-a%02d.cx", dir, i) &&
+                   !cx_write(path, "#pragma cx use m\n", 17);
+    }
+    if (mixed_ok)
+        mixed_ok = !cx_fmt(path, sizeof path, "%s/p1-b.cx", dir) &&
+                   !cx_write(path, "#pragma cx use m\n", 17);
+    if (mixed_ok) {
+        char *add[] = {"./tools/bound", "10", "git", "-C", dir, "add", "--all", 0};
+        mixed_ok = run(add, out, sizeof out) == 0;
+    }
+    if (mixed_ok) {
+        v[8] = "mixed";
+        rc = run(v, out, sizeof out);
+        size_t seen_n = 0;
+        char *seen = !cx_fmt(path, sizeof path, "%s/mixed-child", dir) ? cx_read(path, &seen_n) : 0;
+        mixed_ok = rc == 1 && seen && seen_n == 8 && !memcmp(seen, "p1-b.cx\n", 8) &&
+                   has(out, "18 files planned by cx0_plan") &&
+                   has(out, "first_failed_batch=p1-b.cx batch_rc=23 stderr=mixed child  capture_setup_batch=p1-a.cx capture_setup=mkstemp") &&
+                   has(out, "READY\tno\tfailed=4-p1\t") && !has(out, "@@FILE");
+        if (seen) mm_free(seen);
+        if (!mixed_ok) printf("NOTE\tp1-live-mixed\trc=%d\t%s\n", rc, out);
+    }
+    ck(mixed_ok, "p1-live-mixed-prep-before-real-child");
     cx_rmtree(dir);
 }
 
+/* Live rejection controls for strict 4-p1 enumeration within one supervised 45 s hard deadline
+ * (strictly bounded under the 55 s chain-ready-p1-enum batch budget even on a cold tree)
+ * covering setup, all subprocess calls (6 marker cases, spawn-fail, 3 live 4-p1 entry fault
+ * controls for partial-read/grow/0ms-list-grow, and 3 direct helper --judge checks), and checked
+ * cleanup: every failure mode must emit a named 4-p1 FAIL + READY=no and never touch the
+ * child-batch dispatch marker; a complete NUL-terminated list touches the marker and PASSes. */
+static long p1_enum_rem_floor_s(long deadline_ms) {
+    long now = sy_now_ms();
+    if (deadline_ms <= 0 || now < 0 || now >= deadline_ms) return 0;
+    return (deadline_ms - now) / 1000;
+}
+/* Single pre-dispatch deadline gate for every subprocess in check_p1_enum_strict_worker:
+ * samples remaining whole seconds immediately before dispatch and refuses without spawning when < 1 s. */
+static int p1_enum_dispatch_bounded(long deadline_ms, char **argv, char *out, size_t cap, int *rc_out) {
+    char bsec[16];
+    long rem = p1_enum_rem_floor_s(deadline_ms);
+    if (rem < 1 || cx_fmt(bsec, sizeof bsec, "%ld", rem)) return -1;
+    argv[1] = bsec;
+    *rc_out = run(argv, out, cap);
+    return 0;
+}
+static int check_p1_enum_strict_worker(const char *dir, const char *dir_nobound, long deadline_ms) {
+    passed = 0; failed = 0;
+    const char *bound_script =
+        "#!/bin/sh\n"
+        "if [ \"$1\" = child ]; then\n"
+        "  shift\n"
+        "  printf '@@FILE\\t%s\\nRC=0\\n' \"$1\"\n"
+        "  if [ \"$#\" -ge 2 ]; then\n"
+        "    printf '@@FILE\\t%s\\nRC=1\\ncx: %s:1: m does not export f\\n' \"$2\" \"$2\"\n"
+        "  fi\n"
+        "  printf '@@END\\t%d\\n' \"$#\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "case \"$2\" in\n"
+        "  git)\n"
+        "    [ \"$5\" = ls-files ] || exit 97\n"
+        "    case \"$P1_ENUM_CASE\" in\n"
+        "      rc128) printf 'p1-a.cx\\000'; exit 128;;\n"
+        "      sigterm) printf 'p1-a.cx\\000'; kill -TERM \"$$\"; exit 97;;\n"
+        "      unterm) printf 'p1-a.cx\\000tests/cxclash/main.cx'; exit 0;;\n"
+        "      emptyrec) printf 'p1-a.cx\\000\\000'; exit 0;;\n"
+        "      unreadable) printf 'p1-a.cx\\000missing-enum.cx\\000'; exit 0;;\n"
+        "      clean) printf 'p1-a.cx\\000tests/cxclash/main.cx\\000'; exit 0;;\n"
+        "      *) exit 97;;\n"
+        "    esac;;\n"
+        "  sh)\n"
+        "    if [ -n \"${P1_DISPATCH_MARK:-}\" ]; then : > \"$P1_DISPATCH_MARK\"; fi\n"
+        "    [ \"$4\" = tools/check-cxmod-tri.cx ] && [ \"$6\" = --cx0-batch ] || exit 97\n"
+        "    seconds=$1; shift 6\n"
+        "    exec \"$P1_BOUND\" \"$seconds\" sh ./tools/bound child \"$@\";;\n"
+        "  *) exit 97;;\n"
+        "esac\n";
+    const char *launch =
+        "set -eu; unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR; "
+        "P1_BOUND=$2/tools/bound; P1_ENUM_CASE=$3; P1_DISPATCH_MARK=$5; "
+        "export BOUND_CACHE=\"${BOUND_CACHE:-$4/unisacc-bound-$(id -u)}\"; "
+        "cd \"$1\"; TMPDIR=$PWD/scratch; export P1_BOUND P1_ENUM_CASE P1_DISPATCH_MARK TMPDIR; "
+        "exec sh \"$2/unisacc.com\" \"$2/tools/chain-ready.cx\" -- --only 4-p1";
+    const char *tbase = sy_tmpdir();
+    const char *src_use = "#pragma cx use m\n";
+    char cwd[1400], tools[440], path[460], mark[460], mark_nb[460];
+    char clash_dir[460], scratch_dir[460], f_a[460], f_clash[480];
+    char grow_in[460], j_in[460], j_grow[460], out[8192];
+    /* Pure directory fixture (no .git repo root: fake ./tools/bound handles git ls-files, so cx_rmtree cleans cleanly). */
+    if (deadline_ms <= 0 || !tbase || !tbase[0] || sy_cwd(cwd, sizeof cwd) ||
+        cx_fmt(tools, sizeof tools, "%s/tools", dir) ||
+        cx_fmt(path, sizeof path, "%s/bound", tools) ||
+        cx_fmt(clash_dir, sizeof clash_dir, "%s/tests/cxclash", dir) ||
+        cx_fmt(scratch_dir, sizeof scratch_dir, "%s/scratch", dir) ||
+        cx_fmt(f_a, sizeof f_a, "%s/p1-a.cx", dir) ||
+        cx_fmt(f_clash, sizeof f_clash, "%s/main.cx", clash_dir) ||
+        cx_fmt(mark, sizeof mark, "%s/dispatch.mark", dir) ||
+        cx_fmt(mark_nb, sizeof mark_nb, "%s/dispatch.mark", dir_nobound) ||
+        cx_fmt(grow_in, sizeof grow_in, "%s/grow.in", dir) ||
+        cx_fmt(j_in, sizeof j_in, "%s/judge.in", dir) ||
+        cx_fmt(j_grow, sizeof j_grow, "%s/judge-grow.in", dir) ||
+        sy_mkdir(dir, 0700) || sy_mkdir(dir_nobound, 0700) ||
+        sy_mkdir(tools, 0700) || sy_mkdir_all(clash_dir, 0700) || sy_mkdir(scratch_dir, 0700) ||
+        cx_write(path, bound_script, tx_len(bound_script, 4096)) || sy_chmod(path, 0700) ||
+        cx_write(f_a, src_use, tx_len(src_use, 64)) || cx_write(f_clash, src_use, tx_len(src_use, 64)) ||
+        cx_write(grow_in, "0123456789", 10) ||
+        cx_write(j_in, "x", 1) || cx_write(j_grow, grow_in, tx_len(grow_in, sizeof grow_in))) {
+        ck(0, "p1-enum-setup");
+        (void)cx_rmtree(dir);
+        (void)cx_rmtree(dir_nobound);
+        fflush(stdout);
+        return 1;
+    }
+    /* M3 kill: expired deadline (< 1 s remaining) must refuse before spawning subprocess and leave marker untouched. */
+    {
+        char mark_exp[460];
+        int exp_rc = -99, disp_ret = 0;
+        if (!cx_fmt(mark_exp, sizeof mark_exp, "%s/expired.mark", dir)) {
+            (void)sy_unlink(mark_exp);
+            char *ev_exp[] = {"./tools/bound", "1", "sh", "-c", ": > \"$1\"", "p1-exp", mark_exp, 0};
+            long exp_dl = sy_now_ms();
+            disp_ret = p1_enum_dispatch_bounded(exp_dl >= 0 ? exp_dl : 1, ev_exp, out, sizeof out, &exp_rc);
+        }
+        ck(disp_ret == -1 && exp_rc == -99 && sy_exists(mark_exp) == 0, "p1-enum-expired-budget-refuses-dispatch");
+    }
+    const char *cases[6] = {"rc128", "sigterm", "unterm", "emptyrec", "unreadable", "clean"};
+    const char *names[6] = {
+        "p1-enum-nonzero-rc-rejected",
+        "p1-enum-signal-rejected",
+        "p1-enum-unterminated-tail-rejected",
+        "p1-enum-empty-record-rejected",
+        "p1-enum-unreadable-file-rejected",
+        "p1-enum-clean-nul-passes"
+    };
+    const char *expects[6] = {
+        "4-p1\tFAIL\tgit ls-files failed rc=128\t",
+        "4-p1\tFAIL\tgit ls-files killed by signal 15\t",
+        "4-p1\tFAIL\tgit ls-files truncated record (unterminated tail at byte 8/29)\t",
+        "4-p1\tFAIL\tgit ls-files malformed empty record at byte 8/9\t",
+        "4-p1\tFAIL\tcannot read enumerated file missing-enum.cx\t",
+        "4-p1\tPASS\t2 files planned by cx0_plan, rejected(any text)=1, new-text rejections=0, negative fixtures still refused=1, child failures=0\t"
+    };
+    for (int ci = 0; ci < 6; ci++) {
+        (void)sy_unlink(mark);
+        int rc = -1;
+        char *v[] = {"./tools/bound", "1", "sh", "-c", (char *)launch, "p1-enum", (char *)dir, cwd, (char *)cases[ci], (char *)tbase, mark, 0};
+        if (p1_enum_dispatch_bounded(deadline_ms, v, out, sizeof out, &rc) != 0) { ck(0, names[ci]); continue; }
+        if (ci < 5) {
+            ck(rc == 1 && has(out, expects[ci]) && has(out, "READY\tno\tfailed=4-p1\t") &&
+               !has(out, "files planned") && sy_exists(mark) == 0, names[ci]);
+        } else {
+            ck(rc == 0 && has(out, expects[ci]) && has(out, "READY\tyes\tfailed=none\t") &&
+               sy_exists(mark) == 1, names[ci]);
+        }
+    }
+    {
+        (void)sy_unlink(mark_nb);
+        char scratch_nb[460];
+        int mk_ok = !cx_fmt(scratch_nb, sizeof scratch_nb, "%s/scratch", dir_nobound) && !sy_mkdir(scratch_nb, 0700);
+        int rc = -1;
+        char *v[] = {"./tools/bound", "1", "sh", "-c", (char *)launch, "p1-enum", (char *)dir_nobound, cwd, "clean", (char *)tbase, mark_nb, 0};
+        if (!mk_ok || p1_enum_dispatch_bounded(deadline_ms, v, out, sizeof out, &rc) != 0) {
+            ck(0, "p1-enum-spawn-fail-rejected");
+        } else {
+            ck(rc == 1 && has(out, "4-p1\tFAIL\tcannot start git ls-files\t") &&
+               has(out, "READY\tno\tfailed=4-p1\t") && sy_exists(mark_nb) == 0,
+               "p1-enum-spawn-fail-rejected");
+        }
+    }
+    {
+        /* Live 4-p1 entry controls: read-after-partial-data (SLURP_READ), real grow refusal
+         * (SLURP_GROW), and same-millisecond list-grow failure (0 ms -> -1 -> printed 1 ms),
+         * each through tools/chain-ready.cx -- --only 4-p1 with dispatch marker asserted absent. */
+        const char *l_env1[3] = {
+            "UNISACC_P1_TEST_SLURP_READ_AFTER=8",
+            "UNISACC_P1_TEST_SLURP_MAX_CAP=8",
+            "UNISACC_P1_TEST_LIST_MAX_CAP=1"
+        };
+        const char *l_env2[3] = {
+            "UNISACC_P1_TEST_ZERO_MS=0",
+            "UNISACC_P1_TEST_ZERO_MS=0",
+            "UNISACC_P1_TEST_ZERO_MS=1"
+        };
+        const char *l_names[3] = {
+            "p1-enum-live-slurp-read-after-data-rejected",
+            "p1-enum-live-slurp-grow-rejected",
+            "p1-enum-live-fail-ms-zero-and-list-grow-rejected"
+        };
+        const char *l_wants[3] = {
+            "4-p1\tFAIL\tgit ls-files slurp failed (read)\t",
+            "4-p1\tFAIL\tgit ls-files slurp failed (grow)\t",
+            "4-p1\tFAIL\tcannot grow file list\t1\n"
+        };
+        for (int li = 0; li < 3; li++) {
+            (void)sy_unlink(mark);
+            int rc = -1;
+            char *lv[] = {
+                "./tools/bound", "1", "env",
+                "-u", "UNISACC_P1_TEST_SLURP_READ_AFTER",
+                "-u", "UNISACC_P1_TEST_SLURP_MAX_CAP",
+                "-u", "UNISACC_P1_TEST_LIST_MAX_CAP",
+                "-u", "UNISACC_P1_TEST_ZERO_MS",
+                (char *)l_env1[li], (char *)l_env2[li],
+                "sh", "-c", (char *)launch, "p1-enum", (char *)dir, cwd, "clean", (char *)tbase, mark, 0
+            };
+            if (p1_enum_dispatch_bounded(deadline_ms, lv, out, sizeof out, &rc) != 0) { ck(0, l_names[li]); continue; }
+            ck(rc == 1 && has(out, l_wants[li]) && has(out, "READY\tno\tfailed=4-p1\t") &&
+               !has(out, "files planned") && sy_exists(mark) == 0, l_names[li]);
+        }
+    }
+    {
+        /* Direct unit checks on slurp/slurp_bounded/p1_fail_ms_from/p1_list_push helpers,
+         * invoked via the same cd "$dir" + "$cwd/tools/chain-ready.cx" key as launch so cold runs compile once. */
+        const char *jlaunch = "set -eu; cd \"$1\"; exec sh \"$2/unisacc.com\" \"$2/tools/chain-ready.cx\" -- --judge \"$3\" \"$4\" 0";
+        const char *jkinds[3] = {"p1-slurp-read", "p1-slurp-grow", "p1-fail-ms-zero"};
+        const char *jfiles[3] = {j_in, j_grow, j_in};
+        const char *jnames[3] = {"p1-enum-helper-slurp-read", "p1-enum-helper-slurp-grow", "p1-enum-helper-fail-ms-zero"};
+        const char *jwants[3] = {
+            "FAIL\tgit ls-files slurp failed (read)\n",
+            "FAIL\tgit ls-files slurp failed (grow)\n",
+            "FAIL\tcannot grow file list ms0=-1 msneg=-1 mspos=-7\n"
+        };
+        for (int ji = 0; ji < 3; ji++) {
+            int rc = -1;
+            char *jv[] = {"./tools/bound", "1", "sh", "-c", (char *)jlaunch, "p1-judge", (char *)dir, cwd, (char *)jkinds[ji], (char *)jfiles[ji], 0};
+            if (p1_enum_dispatch_bounded(deadline_ms, jv, out, sizeof out, &rc) != 0) { ck(0, jnames[ji]); continue; }
+            ck(rc == 0 && has(out, jwants[ji]), jnames[ji]);
+        }
+    }
+    int rm1 = cx_rmtree(dir);
+    int rm2 = cx_rmtree(dir_nobound);
+    ck(rm1 == 0 && rm2 == 0 && sy_exists(dir) == 0 && sy_exists(dir_nobound) == 0, "p1-enum-cleanup-rc-and-removed");
+    fflush(stdout);
+    return failed ? 1 : 0;
+}
+static void check_p1_enum_strict(void) {
+    long t0 = sy_now_ms();
+    long deadline_ms = t0 >= 0 ? t0 + 45000 : -1;
+    char dir[400], dir_nobound[420];
+    if (deadline_ms <= 0 || cx_fmt(dir, sizeof dir, "%s/p1-enum", tmpd) ||
+        cx_fmt(dir_nobound, sizeof dir_nobound, "%s/p1-enum-nobound", tmpd)) {
+        ck(0, "p1-enum-strict-within-45s");
+        return;
+    }
+    int pfd[2];
+    if (pipe(pfd) != 0) { ck(0, "p1-enum-strict-within-45s"); return; }
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); ck(0, "p1-enum-strict-within-45s"); return; }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        close(pfd[0]);
+        if (dup2(pfd[1], 1) < 0) _exit(2);
+        close(pfd[1]);
+        _exit(check_p1_enum_strict_worker(dir, dir_nobound, deadline_ms));
+    }
+    (void)setpgid(pid, pid);
+    close(pfd[1]);
+    int timed_out = 0, w_passed = 0, w_failed = 0, line_pos = 0;
+    char rbuf[4096], lbuf[512];
+    for (;;) {
+        long now = sy_now_ms();
+        long left = (now < 0) ? 0 : (deadline_ms - now);
+        if (left <= 0) { timed_out = 1; break; }
+        sy_pollfd_t pf; pf.fd = pfd[0]; pf.events = SY_POLLIN; pf.revents = 0;
+        int pr = sy_poll(&pf, 1, left);
+        if (pr <= 0) { timed_out = 1; break; }
+        long k = sy_read(pfd[0], rbuf, sizeof rbuf);
+        if (k <= 0) break;
+        fwrite(rbuf, 1, (size_t)k, stdout);
+        for (long i = 0; i < k; i++) {
+            if (rbuf[i] == '\n') {
+                lbuf[line_pos] = 0;
+                if (!strncmp(lbuf, "PASS\t", 5)) { w_passed++; passed++; }
+                else if (!strncmp(lbuf, "FAIL\t", 5)) { w_failed++; failed++; }
+                line_pos = 0;
+            } else if (line_pos + 1 < (int)sizeof lbuf) {
+                lbuf[line_pos++] = rbuf[i];
+            }
+        }
+    }
+    close(pfd[0]);
+    int st = 0, reaped = 0;
+    if (!timed_out) {
+        for (;;) {
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid) { reaped = 1; break; }
+            if (w < 0) break;
+            long now = sy_now_ms();
+            if (now < 0 || now >= deadline_ms) { timed_out = 1; break; }
+            sy_poll(0, 0, 10);
+        }
+    }
+    if (timed_out || !reaped) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        if (waitpid(pid, &st, 0) == pid) reaped = 1;
+    }
+    int leftover = (sy_exists(dir) != 0 || sy_exists(dir_nobound) != 0);
+    if (leftover) {
+        pid_t cpid = fork();
+        if (cpid == 0) {
+            (void)setpgid(0, 0);
+            (void)cx_rmtree(dir);
+            (void)cx_rmtree(dir_nobound);
+            _exit(0);
+        }
+        if (cpid > 0) {
+            (void)setpgid(cpid, cpid);
+            long cdl = sy_now_ms() + 2000;
+            int cst = 0, creaped = 0;
+            for (;;) {
+                pid_t cw = waitpid(cpid, &cst, WNOHANG);
+                if (cw == cpid) { creaped = 1; break; }
+                if (cw < 0) break;
+                long cnow = sy_now_ms();
+                if (cnow < 0 || cnow >= cdl) break;
+                sy_poll(0, 0, 10);
+            }
+            if (!creaped) { kill(-cpid, SIGKILL); kill(cpid, SIGKILL); (void)waitpid(cpid, &cst, 0); }
+        }
+    }
+    long tend = sy_now_ms();
+    ck(!timed_out && reaped && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+       !leftover && sy_exists(dir) == 0 && sy_exists(dir_nobound) == 0 &&
+       w_passed >= 15 && w_failed == 0 && tend >= 0 && tend <= deadline_ms,
+       "p1-enum-strict-within-45s");
+}
+
+static void check_previous_public_registration(void) {
+    char repo[600], dir[700], path[800], out[4096];
+    const char seq[] = "slot\tversion\tclass\tstate\tnote\n1\t0.1.15\told\t已公开\t-\n";
+    const char header[] = "version\trepo\ttag\tasset\tbytes\tsha256\n";
+    const char registered[] = "version\trepo\ttag\tasset\tbytes\tsha256\n"
+        "0.1.15\tpartnernetsoftware/unisacc\tv0.1.15\tunisacc.com\t1\t"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+    if (cx_fmt(repo, sizeof repo, "%s/previous-public", tmpd) ||
+        cx_fmt(dir, sizeof dir, "%s/build", repo) || sy_mkdir_all(dir, 0700) ||
+        cx_fmt(path, sizeof path, "%s/version-seq.tsv", dir) || cx_write(path, seq, sizeof seq - 1) ||
+        cx_fmt(dir, sizeof dir, "%s/tools", repo) || sy_mkdir_all(dir, 0700) ||
+        cx_fmt(path, sizeof path, "%s/old-product-assets.tsv", dir) || cx_write(path, header, sizeof header - 1)) {
+        ck(0, "previous-public-fixture-setup");
+        return;
+    }
+    char *source[] = {"sh", UC, "tools/chain-ready.cx", "--", "--only", "17-root-public", "--version", "0.1.16", "--repo", repo, 0};
+    char *native[] = {(char *)prepared_chain_ready, "--only", "17-root-public", "--version", "0.1.16", "--repo", repo, 0};
+    char **run = *prepared_chain_ready ? native : source;
+    np_result result = {0};
+    int transport = np_run(run, 0, 0, 45, &result, out, sizeof out);
+    int rc = transport || result.residue ? -1 : result.rc;
+    ck(rc == 1 && result.out && strstr(result.out, "17-root-public\tFAIL") && strstr(result.out, "previous-public-not-registered"),
+       "previous-public-unregistered-refuses");
+    np_free(&result);
+    if (cx_write(path, registered, sizeof registered - 1)) {
+        ck(0, "previous-public-fixture-register");
+        return;
+    }
+    transport = np_run(run, 0, 0, 45, &result, out, sizeof out);
+    ck(!transport && !result.residue && result.rc == 0 && result.out && strstr(result.out, "17-root-public\tPASS"),
+       "previous-public-registered-passes");
+    np_free(&result);
+}
+
 int main(int argc, char **argv) {
-    int run_core = 1, run_launch = 1, run_ident = 1, run_stage = 1, run_stage_cases = 1, run_stage_mut1 = 1, run_stage_mut2 = 1;
+    if (argc == 2 && tx_eqz(argv[1], "--previous-public-only")) {
+        if (sy_mkdtemp(sy_tmpdir(), "chain-ready-check-", tmpd, sizeof tmpd) != 0) return 2;
+        check_previous_public_registration();
+        (void)cx_rmtree(tmpd);
+        return failed ? 1 : 0;
+    }
+    int run_core = 1, run_core_preflight = 0, run_core_tail = 0, run_p1_enum = 1, run_launch = 1, run_ident = 1, run_stage = 1, run_stage_cases = 1, run_stage_mut1 = 1, run_stage_mut2 = 1;
     const char *part_name = "all";
     for (int a = 1; a < argc; a++) {
         if (tx_eqz(argv[a], "--part") && a + 1 < argc) {
             part_name = argv[++a];
-            if (tx_eqz(part_name, "core")) { run_core = 1; run_launch = 0; run_ident = 0; run_stage = 0; }
-            else if (tx_eqz(part_name, "launch")) { run_core = 0; run_launch = 1; run_ident = 0; run_stage = 0; }
-            else if (tx_eqz(part_name, "ident")) { run_core = 0; run_launch = 0; run_ident = 1; run_stage = 0; }
-            else if (tx_eqz(part_name, "stage")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 1; run_stage_mut1 = 1; run_stage_mut2 = 1; }
-            else if (tx_eqz(part_name, "stage-cases")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 1; run_stage_mut1 = 0; run_stage_mut2 = 0; }
-            else if (tx_eqz(part_name, "stage-mut1")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 1; run_stage_mut2 = 0; }
-            else if (tx_eqz(part_name, "stage-mut2")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 0; run_stage_mut2 = 1; }
-            else if (tx_eqz(part_name, "stage-mut")) { run_core = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 1; run_stage_mut2 = 1; }
+            if (tx_eqz(part_name, "core")) { run_core = 1; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "core-preflight")) { run_core = 0; run_core_preflight = 1; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "core-tail")) { run_core = 0; run_core_tail = 1; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "p1-live")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "p1-enum")) { run_core = 0; run_p1_enum = 1; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "negfix")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "launch")) { run_core = 0; run_p1_enum = 0; run_launch = 1; run_ident = 0; run_stage = 0; }
+            else if (tx_eqz(part_name, "ident")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 1; run_stage = 0; }
+            else if (tx_eqz(part_name, "stage")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 1; run_stage_mut1 = 1; run_stage_mut2 = 1; }
+            else if (tx_eqz(part_name, "stage-cases")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 1; run_stage_mut1 = 0; run_stage_mut2 = 0; }
+            else if (tx_eqz(part_name, "stage-mut1")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 1; run_stage_mut2 = 0; }
+            else if (tx_eqz(part_name, "stage-mut2")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 0; run_stage_mut2 = 1; }
+            else if (tx_eqz(part_name, "stage-mut")) { run_core = 0; run_p1_enum = 0; run_launch = 0; run_ident = 0; run_stage = 1; run_stage_cases = 0; run_stage_mut1 = 1; run_stage_mut2 = 1; }
             else { printf("FAIL\tbad-part\t%s\n", part_name); return 2; }
+        } else if (tx_eqz(argv[a], "--chain-ready-tool") && a + 1 < argc) {
+            prepared_chain_ready = argv[++a];
+            if (prepared_chain_ready[0] != '/' || strchr(prepared_chain_ready, '\'')) return 2;
         } else if (tx_eqz(argv[a], "--merge-shards") && a + 1 < argc) {
             return merge_cr_shards(argc - (a + 1), argv + a + 1);
         } else if (tx_eqz(argv[a], "--case-range") && a + 2 < argc) {
@@ -355,6 +746,30 @@ int main(int argc, char **argv) {
     }
     char repo[400], out[8192]; int rc;
     if (sy_mkdtemp(sy_tmpdir(), "chain-ready-check-", tmpd, sizeof tmpd) != 0) { puts("FAIL\ttmpdir"); return 1; }
+    if (tx_eqz(part_name, "p1-live")) {
+        check_p1_live();
+        (void)cx_rmtree(tmpd);
+        printf("CHAIN_READY_CHECK\tpassed=%d\tfailed=%d\n", passed, failed);
+        return failed ? 1 : 0;
+    }
+    if (run_core) check_previous_public_registration();
+    if (run_p1_enum) check_p1_enum_strict();
+    if (tx_eqz(part_name, "p1-enum")) {
+        (void)cx_rmtree(tmpd);
+        printf("SHARD_RESULT\tpart=%s\tpassed=%d\tfailed=%d\trc=%d\n", part_name, passed, failed, failed ? 1 : 0);
+        printf("CHAIN_READY_CHECK\tpassed=%d\tfailed=%d\n", passed, failed);
+        return failed ? 1 : 0;
+    }
+    if (run_core || run_core_preflight) {
+        cx_fmt(repo, sizeof repo, "%s/repo", tmpd);
+        char *init[] = {"./tools/bound", "20", "git", "init", "-q", "-b", "main", repo, 0};
+        run(init, out, sizeof out);
+        char file[420];
+        cx_fmt(file, sizeof file, "%s/f.txt", repo);
+        cx_write(file, "a\n", 2);
+        git(repo, "add", "f.txt", 0);
+        git(repo, "commit", "-qm", "init");
+    }
     if (run_core) {
     /* judges */
     jt("rev-clean-pass", "rev", "", "0", "PASS", "no uncommitted");
@@ -502,10 +917,6 @@ int main(int argc, char **argv) {
     jt("affected-rc1-fail", "affected", "FAIL\tb2\nAFFECTED_RUN\tpass=2\tfail=1\tdeferred=0\n", "1", "FAIL", "rc=1");
     jt("affected-rc0-pass", "affected", "AFFECTED_RUN\tpass=2\tfail=0\tdeferred=0\n", "0", "PASS", 0);
     /* a fake git repo: clean, then dirty (untracked file under src) */
-    cx_fmt(repo, sizeof repo, "%s/repo", tmpd);
-    { char *v[] = {"./tools/bound", "20", "git", "init", "-q", "-b", "main", repo, 0}; run(v, out, sizeof out); }
-    { char f[420]; cx_fmt(f, sizeof f, "%s/f.txt", repo); cx_write(f, "a\n", 2); }
-    git(repo, "add", "f.txt", 0); git(repo, "commit", "-qm", "init");
     {   char *v[] = {"./tools/bound", "60", "sh", UC, "tools/chain-ready.cx", "--", "--repo", repo, "--only", "1-rev", 0};
         rc = run(v, out, sizeof out);
         ck(rc == 0 && has(out, "1-rev\tPASS") && has(out, "READY\tyes"), "repo-clean-ready-yes");
@@ -588,13 +999,17 @@ int main(int argc, char **argv) {
         cx_fmt(env_td2, sizeof env_td2, "TMPDIR=%s", glink);
         {   char *v[] = {"./tools/bound", "60", "env", "-u", "UNISACC_BOUND_DEADLINE_MONO", "-u", "UNISACC_RUN_CACHE", "-u", "UNISACC_CACHE_DIR", env_td1,
                          "sh", UC, "tools/chain-ready.cx", "--", "--only", "10-envhygiene", 0};
-            rc = run(v, out, sizeof out);
+            char *native[] = {"./tools/bound", "20", "env", "-u", "UNISACC_BOUND_DEADLINE_MONO", "-u", "UNISACC_RUN_CACHE", "-u", "UNISACC_CACHE_DIR", env_td1,
+                              (char *)prepared_chain_ready, "--only", "10-envhygiene", 0};
+            rc = run(*prepared_chain_ready ? native : v, out, sizeof out);
             ck(rc == 1 && has(out, "10-envhygiene\tFAIL") && has(out, "TMPDIR") && has(out, "inside-git-repo") && has(out, "READY\tno"),
                "envhygiene-tmpdir-inside-git-repo-refused");
         }
         {   char *v[] = {"./tools/bound", "60", "env", "-u", "UNISACC_BOUND_DEADLINE_MONO", "-u", "UNISACC_RUN_CACHE", "-u", "UNISACC_CACHE_DIR", env_td2,
                          "sh", UC, "tools/chain-ready.cx", "--", "--only", "10-envhygiene", 0};
-            rc = run(v, out, sizeof out);
+            char *native[] = {"./tools/bound", "20", "env", "-u", "UNISACC_BOUND_DEADLINE_MONO", "-u", "UNISACC_RUN_CACHE", "-u", "UNISACC_CACHE_DIR", env_td2,
+                              (char *)prepared_chain_ready, "--only", "10-envhygiene", 0};
+            rc = run(*prepared_chain_ready ? native : v, out, sizeof out);
             ck(rc == 1 && has(out, "10-envhygiene\tFAIL") && has(out, "TMPDIR") && has(out, "inside-git-repo") && has(out, "READY\tno"),
                "envhygiene-tmpdir-symlink-into-git-repo-refused");
         }
@@ -648,14 +1063,16 @@ int main(int argc, char **argv) {
                "envhygiene-booter-chain-out-registered-in-chain-env-tsv-pass");
         }
     }
+    }
+    if (run_core || tx_eqz(part_name, "negfix")) {
     /* is_negfix: the real function text is cut out of chain-ready.cx into a tiny probe program (no interface change) */
     {   size_t sn; char *src = cx_read("tools/chain-ready.cx", &sn); long a = -1, b = -1, i;
         static const char *P[] = {"tests/cxclash/main.cx", "tools/install-fixes/iproto/main.cx", "tools/install-fixes/iproto/user.cx", "tools/symindex/fixture/proto/user.cx",
-            "tests/cxpack/bad-call/main.cx", "tests/export/x10-use-unexported/main.cx", "tests/export/x11-call-private/main.cx",
+            "tests/cxpack/bad-call/main.cx", "tests/export/x10-use-unexported/main.cx", "tests/export/x11-call-private/main.cx", "tests/diagfx/q_sym.cx",
             "tests/cxclash/left/u.cx", "tools/install-fixes/iproto/mid.cx", "tools/symindex/fixture/proto/lib.cx", "archive/tests/cxclash/main.cx", "src/main.cx",
             "tests/cxclash/main.cxx", "tests/cxclash/main.c", "tools/install-fixes/iproto/user.cx/", "tools/symindex/fixture/proto/user.c", 0};
-        static const int W[] = {1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-        char pf[420], body[8192], pout[1024], exp[256]; int k, bl = 0;
+        static const int W[] = {1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        char pf[420], body[8192], exp[256]; int k, bl = 0;
         if (src) {
             for (i = 0; i + 21 < (long)sn; i++) if (!memcmp(src + i, "static int is_negfix(", 21)) { a = i; break; }
             if (a >= 0) for (i = a; i + 2 < (long)sn; i++) if (src[i] == '\n' && src[i + 1] == '}' && src[i + 2] == '\n') { b = i + 3; break; }
@@ -671,17 +1088,29 @@ int main(int argc, char **argv) {
             {   char lk[420], rt[420]; const char *rtx = "CXROOT1\nR\ttext\tr/cx/text\nR\tsys\tr/cx/sys\nR\tmem\tr/cx/mem\n";   /* out-of-tree unit: own package root through a link to the repo */
                 cx_fmt(lk, sizeof lk, "%s/r", tmpd); cx_fmt(rt, sizeof rt, "%s/cxroot.tsv", tmpd);
                 { char cw[400]; if (sy_cwd(cw, sizeof cw) == 0) sy_symlink(cw, lk); } cx_write(rt, rtx, tx_len(rtx, 256)); }
-            {   char *v[24]; int n = 0, np = 0; v[n++] = "./tools/bound"; v[n++] = "60"; v[n++] = "sh"; v[n++] = UC; v[n++] = pf; v[n++] = "--";
+            {   char *v[24]; int n = 0, np = 0; v[n++] = "sh"; v[n++] = UC; v[n++] = pf; v[n++] = "--";
                 for (np = 0; P[np]; np++) v[n++] = (char *)P[np]; v[n] = 0;
-                rc = run(v, pout, sizeof pout);
+                np_result probe = {0}; char why[256];
+                int transport = np_run(v, 0, 0, 20, &probe, why, sizeof why);
+                const char *pout = probe.out ? probe.out : "";
+                int ok = !transport && !probe.residue && probe.rc == 0;
                 exp[0] = 0; for (k = 0; k < np; k++) { int l = (int)tx_len(exp, 256); cx_fmt(exp + l, sizeof exp - l, "%d\n", W[k]); }
-                ck(rc == 0 && !strcmp(pout, exp), "negfix-7-exact-paths-1-others-0");
-                ck(rc == 0 && pout[0] == '1' && pout[2] == '1' && pout[4] == '1' && pout[6] == '1', "negfix-four-paths-each-1");
-                ck(rc == 0 && pout[8] == '1' && pout[10] == '1' && pout[12] == '1', "negfix-d1a-three-paths-each-1");
-                ck(rc == 0 && !strcmp(pout + 14, exp + 14), "negfix-neighbours-archive-src-longer-shorter-0");
+                ck(ok && !strcmp(pout, exp), "negfix-eight-exact-paths-1-others-0");
+                ck(ok && probe.outn >= 8 && pout[0] == '1' && pout[2] == '1' && pout[4] == '1' && pout[6] == '1', "negfix-four-paths-each-1");
+                ck(ok && probe.outn >= 16 && pout[8] == '1' && pout[10] == '1' && pout[12] == '1' && pout[14] == '1', "negfix-d1a-and-qsym-paths-each-1");
+                ck(ok && probe.outn >= 16 && !strcmp(pout + 16, exp + 16), "negfix-neighbours-archive-src-longer-shorter-0");
+                np_free(&probe);
             }
         }
     }
+    }
+    if (tx_eqz(part_name, "negfix")) {
+        (void)cx_rmtree(tmpd);
+        printf("SHARD_RESULT\tpart=%s\tpassed=%d\tfailed=%d\trc=%d\n", part_name, passed, failed, failed ? 1 : 0);
+        printf("CHAIN_READY_CHECK\tpassed=%d\tfailed=%d\n", passed, failed);
+        return failed ? 1 : 0;
+    }
+    if (run_core_preflight || tx_eqz(part_name, "all")) {
     /* 19-chain-preflight: chain-preflight nodes + three version-scope mechanical checks (planned_units number, a_class unique, hand-modified lane-A files <= a_files_cap) */
     {
         char srepo[420], pft_ok[440], pft_bad[440], planf[440], lanef[440], d[440], f[460];
@@ -1097,6 +1526,7 @@ int main(int argc, char **argv) {
                     "    if [ -n \"$CR_AFFECTED_LIST_FILE\" ]; then cat \"$CR_AFFECTED_LIST_FILE\"; exit \"${CR_AFFECTED_LIST_RC:-0}\"; fi\n"
                     "    printf 'AFFECTED_SUMMARY\\tchanged=1\\tbatches=0\\tscanned=1\\tnot_applicable=0\\n'; exit 0;;\n"
                     "  tools/release-packcheck.cx) printf 'VERSION_SLOT\\tOK\\tversion=0.0.87\\ttarget=0.0.87\\tsource=branch\\texpect_self_report=unisacc 0.0.87\\n'; exit 0;;\n"
+                    "  tools/old-product-material.cx) [ \"$1\" = select ] && [ \"$3\" = 0.0.87 ] || exit 97; printf 'OLD_PRODUCT_MATERIAL\\tSELECTED\\tversion=0.0.1\\n'; exit 0;;\n"
                     "  tools/gen-all-check.cx) printf 'GEN_ALL_SUMMARY\\ttotal=1\\tchecked=1\\tdiff=0\\terror=0\\tuncovered=0\\n'; exit 0;;\n"
                     "  tools/verseq-gen.cx) printf 'VERSEQ_SUMMARY\\tchecks=5\\tfail=0\\n'; exit 0;;\n"
                     "  tools/premerge-union.cx) printf 'PREMERGE_UNION_SUMMARY\\tverdict=PASS\\tshard=prep\\tconflict=0\\tgen_fail=0\\tderive_drift=0\\tderive_refused=0\\tcheck_derive_fail=0\\tms=1\\n'; exit 0;;\n"
@@ -1124,14 +1554,18 @@ int main(int argc, char **argv) {
                 char *sv[] = {"./tools/bound", "25", "sh", "-c", dcmd, 0};
                 int s_rc = run(sv, out, sizeof out);
                 if (s_rc == 0) {
-                    char rcmd[2400];
+                    char rcmd[2400], launch_ready[1500];
+                    if (*prepared_chain_ready)
+                        cx_fmt(launch_ready, sizeof launch_ready, "'%s'", prepared_chain_ready);
+                    else
+                        cx_fmt(launch_ready, sizeof launch_ready, "sh '%s/unisacc.com' tools/chain-ready.cx --", cwd_core);
                     (void)sy_unlink(markf);
                     cx_fmt(rcmd, sizeof rcmd,
                         "cd '%s' && env -u UNISACC_BOUND_DEADLINE_MONO -u UNISACC_RUN_CACHE -u UNISACC_CACHE_DIR "
                         "DEVSVC_OWNER=tester UNISACC_FREEZE_NO_FETCH=1 UNISACC_IDENT_HELPER='%s' "
-                        "sh '%s/unisacc.com' tools/chain-ready.cx -- --repo '%s' --root '%s' --since HEAD~1 "
+                        "%s --repo '%s' --root '%s' --since HEAD~1 "
                         "--pgrep-pat __no_such_chain_proc__ --preflight-table '%s' --disk-free-gb 30",
-                        drepo, ih_def, cwd_core, drepo, drepo, pft_both_ok);
+                        drepo, ih_def, launch_ready, drepo, drepo, pft_both_ok);
                     char *rv1[] = {"./tools/bound", "45", "sh", "-c", rcmd, 0};
                     rc = run(rv1, out, sizeof out);
                     mb = cx_read(markf, &mn);
@@ -1144,9 +1578,9 @@ int main(int argc, char **argv) {
                     cx_fmt(rcmd, sizeof rcmd,
                         "cd '%s' && env -u UNISACC_BOUND_DEADLINE_MONO -u UNISACC_RUN_CACHE -u UNISACC_CACHE_DIR "
                         "DEVSVC_OWNER=tester UNISACC_FREEZE_NO_FETCH=1 UNISACC_IDENT_HELPER='%s' "
-                        "sh '%s/unisacc.com' tools/chain-ready.cx -- --repo '%s' --root '%s' --since HEAD~1 "
+                        "%s --repo '%s' --root '%s' --since HEAD~1 "
                         "--pgrep-pat __no_such_chain_proc__ --preflight-table '%s' --disk-free-gb 30",
-                        drepo, ih_def, cwd_core, drepo, drepo, pft_six_fail);
+                        drepo, ih_def, launch_ready, drepo, drepo, pft_six_fail);
                     char *rv2[] = {"./tools/bound", "45", "sh", "-c", rcmd, 0};
                     rc = run(rv2, out, sizeof out);
                     mb = cx_read(markf, &mn);
@@ -1159,8 +1593,8 @@ int main(int argc, char **argv) {
                      * and swapping two commands (ratchets <-> cx0-extract) while keeping gate IDs fails at runtime. */
                     (void)sy_unlink(disp_f);
                     cx_fmt(rcmd, sizeof rcmd,
-                        "cd '%s' && CR_DISPATCH_LOG='%s' sh '%s/unisacc.com' tools/chain-ready.cx -- --repo '%s' --only 2b-ratchets,3b-cx0-extract",
-                        drepo, disp_f, cwd_core, drepo);
+                        "cd '%s' && CR_DISPATCH_LOG='%s' %s --repo '%s' --only 2b-ratchets,3b-cx0-extract",
+                        drepo, disp_f, launch_ready, drepo);
                     int r_disp = run((char *[]){"./tools/bound", "30", "sh", "-c", rcmd, 0}, out, sizeof out);
                     size_t dn = 0; char *db = cx_read(disp_f, &dn);
                     int ok_disp = (r_disp == 0 &&
@@ -1169,8 +1603,8 @@ int main(int argc, char **argv) {
                                    db && has(db, "tools/ratchets.cx ") && has(db, "tools/cx0-extract.cx --check"));
                     if (db) mm_free(db);
                     cx_fmt(rcmd, sizeof rcmd,
-                        "cd '%s' && CR_SWAP_RAT_EXT=1 sh '%s/unisacc.com' tools/chain-ready.cx -- --repo '%s' --only 2b-ratchets",
-                        drepo, cwd_core, drepo);
+                        "cd '%s' && CR_SWAP_RAT_EXT=1 %s --repo '%s' --only 2b-ratchets",
+                        drepo, launch_ready, drepo);
                     int r_swap = run((char *[]){"./tools/bound", "30", "sh", "-c", rcmd, 0}, out, sizeof out);
                     int ok_swap_killed = (r_swap == 1 && has(out, "2b-ratchets\tFAIL") && has(out, "READY\tno\tfailed=2b-ratchets"));
                     ck(ok_disp && ok_swap_killed, "gate-dispatch-command-and-output-matched-by-gate-name");
@@ -1193,13 +1627,15 @@ int main(int argc, char **argv) {
                 (void)sy_mkdir_all(long_tmp, 0700);
                 cx_fmt(env_lt, sizeof env_lt, "TMPDIR=%s", long_tmp);
                 char *tv1[] = {"./tools/bound", "30", "env", env_lt, "sh", UC, "tools/chain-ready.cx", "--", "--only", "5-candidate-chain,7-recipe", 0};
-                rc = run(tv1, out, sizeof out);
+                char *nv1[] = {"./tools/bound", "20", "env", env_lt, (char *)prepared_chain_ready, "--only", "5-candidate-chain,7-recipe", 0};
+                rc = run(*prepared_chain_ready ? nv1 : tv1, out, sizeof out);
                 ck(rc == 1 && has(out, "5-candidate-chain\tFAIL\tno private scratch directory for candidate-chain") &&
                    has(out, "7-recipe\tUNMEASURED") && has(out, "READY\tno\tfailed=5-candidate-chain"),
                    "candidate-chain-5-no-tmpdir-fails-not-silently-skipped");
 
                 char *tv2[] = {"./tools/bound", "30", "env", env_lt, "sh", UC, "tools/chain-ready.cx", "--", "--only", "5-candidate-chain2", 0};
-                rc = run(tv2, out, sizeof out);
+                char *nv2[] = {"./tools/bound", "20", "env", env_lt, (char *)prepared_chain_ready, "--only", "5-candidate-chain2", 0};
+                rc = run(*prepared_chain_ready ? nv2 : tv2, out, sizeof out);
                 ck(rc == 1 && has(out, "5-candidate-chain\tFAIL\tno private scratch directory for candidate-chain") &&
                    has(out, "READY\tno\tfailed=5-candidate-chain"),
                    "candidate-chain-5-shard-no-tmpdir-fails-not-silently-skipped");
@@ -1422,6 +1858,8 @@ int main(int argc, char **argv) {
         rc = run(v, out, sizeof out);
         ck(rc == 1 && has(out, "4-p1\tSKIPPED") && has(out, "READY\tno"), "skipped-still-not-ready");
     }
+    }
+    if (run_core_tail || tx_eqz(part_name, "all")) {
     /* 22-premerge-union branch selection: must test the target version/checked-out branch, never an earlier broken branch */
     {   char pmr[360], setup[2400];
         cx_fmt(pmr, sizeof pmr, "%s/pm-br-repo", tmpd);
@@ -2498,6 +2936,7 @@ int main(int argc, char **argv) {
             }
         }
     }
+    if (!tx_eqz(part_name, "core") && !run_core_preflight) {
     {
         char seq_dir[512], seq_file[560], cmd_seq[1024], out_seq[4096];
         if (!cx_fmt(seq_dir, sizeof seq_dir, "%s/seq_next_repo", tmpd) &&
@@ -2581,6 +3020,7 @@ int main(int argc, char **argv) {
                 ck(src == 0 && strstr(sbuf, "11-version-slot\tPASS") != 0, "seq-next-version-two-active-pins-first");
             }
         }
+    }
     }
     printf("SHARD_RESULT\tpart=%s\tpassed=%d\tfailed=%d\trc=%d\n", part_name, passed, failed, failed ? 1 : 0);
     printf("CHAIN_READY_CHECK\tpassed=%d\tfailed=%d\n", passed, failed);

@@ -48,6 +48,7 @@
 #pragma unisa use cxlib.loadavg
 #pragma unisa use cxlib.toolprep
 #pragma unisa use cxlib.tlibpkg
+#pragma unisa use cxlib.sessionroot
 
 #define MAXB 1024
 #define WINDOW_S 60
@@ -698,6 +699,8 @@ int main(int argc, char **argv) {
     if (resume && outp && strcmp(resume, outp)) return die("--resume appends to its evidence file", 0);
     if (resume && allow_overwrite) return die("--resume and --allow-overwrite are mutually exclusive", 0);
     if (resume) outp = resume;
+    if (sr_write_space("qualify-layout", sy_tmpdir()) ||
+        (outp && sr_write_parent_space("qualify-evidence", outp))) return 2;
     /* (1) precheck */
     long t0 = sy_now_ms();
     sockp = sy_env("DEVSVC_SOCK"); cx_fmt(jobbuf, sizeof jobbuf, "qualify-%ld-%d", t0, sy_pid()); job_id = jobbuf;
@@ -718,7 +721,10 @@ int main(int argc, char **argv) {
         }
         int flags=resume ? O_RDWR|O_APPEND : O_WRONLY|O_CREAT;
         evidence_fd=sy_open(outp,flags|O_CLOEXEC|O_NONBLOCK,0666);
-        if(evidence_fd<0)return die(resume?"cannot read evidence ":"cannot write evidence ",outp);
+        if(evidence_fd<0){
+            fprintf(stderr,"QUALIFY_WRITE_ERROR errno=%d path=%s\n",-evidence_fd,outp);
+            return 2;
+        }
         int locked=sy_flock(evidence_fd,2|4);
         if(locked){
             sy_close(evidence_fd);
@@ -755,6 +761,7 @@ int main(int argc, char **argv) {
     int count = 0, completed = 0, number = 0;
     for (int i = 0; i < nb; i++) if (!resumed[i]) pending[count++] = i;
     for(int attempt=1;count && attempt<=2;attempt++){
+        if (sr_write_space("qualify-kit", sy_tmpdir())) { if (outp) fclose(f); return 2; }
         int kit_state=prepare_kit();
         if(!kit_state)break;
         if(kit_state==1){
@@ -769,12 +776,18 @@ int main(int argc, char **argv) {
         if(outp)fclose(f);
         return kit_state;
     }
-    if(prepare_first(pending,count,jobs)){if(outp)fclose(f);return 2;}
+    if(sr_write_space("qualify-materials", sy_tmpdir()) ||
+       prepare_first(pending,count,jobs)){if(outp)fclose(f);return 2;}
 #ifdef DVQUALIFY_S2_TAP
     s2_open();
 #endif
     long stop = t0 + 1720000L;
     while (completed < count && sy_now_ms() < stop) {
+        if (sr_write_space("qualify-window", sy_tmpdir()) ||
+            (outp && sr_write_parent_space("qualify-evidence", outp))) {
+            if (outp) fclose(f);
+            return 2;
+        }
         long began = sy_now_ms();
         int size = count - completed;
         if (size > segment) size = segment;
