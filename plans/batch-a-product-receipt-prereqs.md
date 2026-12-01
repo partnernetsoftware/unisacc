@@ -4,7 +4,7 @@ To promote a Batch A unit from `level=table` (`PENDING`) to `level=product` (`AD
 
 1. **Common Prerequisites (all 3 units)**:
    - Private relinked product binary (or `priv-relink` candidate APE) executing the migrated unit through the shared TapeRuntime / thin host call table (`TapeUnitSpec`).
-   - Counting-stub measurement on the real product binary recording `calls_per_run` and `steps_per_call` (plus `elapsed_ms`), deriving `cost_us_per_run = calls * (10.68 + steps * 0.00177)` from `plans/migration-cost-model.tsv`.
+   - Counting-stub measurement on the real product binary recording `calls_per_run` and `steps_per_call` (plus `elapsed_ms`), deriving `cost_us_per_run = calls * (10.68 + steps * 0.00177)` from `exec/facts/nn-migration-baseline/migration-cost-model.tsv`.
    - `shape-scan` output confirming `blockers_n = 0`.
    - Receipt v2 (`rc_write2` / `rc_fresh`-valid `binding_sha`, 64-hex `candidate_sha` of the real product binary, `unit`, `level=product`, `golden_pass`, `calls_per_run`, `steps_per_call`, `blockers_n`).
 

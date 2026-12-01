@@ -16,7 +16,7 @@
 | driveargs | `src/driveargs.cx` | `dv_word(word,is_object)` 调 `bx_tool`/`bx_cli_word`/`bx_more_src` | 命令行词:无界串 | 不是有限键;`dv_parse_args` 还持 opts/compat 指针与回调,属 MIXED |
 | model_number | `cx/runtime/model_number.cx` | tag / hex / budget / number | 字节流解析,budget 十进制任意长 | 不是有限键;是解析器,hex 一个小函数可表化 |
 
-决定:批次 1 先落前三个(合计 .text 约 9405+8435+3976);driveargs 的 `dv_word` 等 entrybind 的三个分类函数先迁表后再谈,`dv_parse_args` 留壳;model_number 只迁 `cxmn_hex`,其余按批次 2 的"拆分后迁"。此裁剪写回 `slice-units.tsv` 显式覆盖行,不改批次号表里的数字,由 `slice-migration-gen --check` 复核。
+决定:批次 1 先落前三个(合计 .text 约 9405+8435+3976);driveargs 的 `dv_word` 等 entrybind 的三个分类函数先迁表后再谈,`dv_parse_args` 留壳;model_number 只迁 `cxmn_hex`,其余按批次 2 的"拆分后迁"。此裁剪写回 `exec/facts/nn-migration-baseline/slice-units.tsv` 显式覆盖行,不改批次号表里的数字,由 `slice-migration-gen --check` 复核。
 
 ## 2. 通用"表到网"生成器合同(`tools/table-net-gen.cx`,待建,带 `--check`)
 

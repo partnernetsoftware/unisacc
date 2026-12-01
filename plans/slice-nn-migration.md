@@ -1,6 +1,6 @@
 # 切片逻辑 NN 化迁移清单(M10a)
 
-生成物:`sh ./unisacc.com tools/slice-migration-gen.cx -- --write`;校验 `--check`。输入 `plans/unit-text.tsv`(.text 估量,切片 lnx/x86_64)+ `plans/slice-units.tsv`(源文件、use 依赖、堆/递归事实、显式覆盖)。手改本文件会被 `--check` 拒绝;改事实表再生成。
+生成物:`sh ./unisacc.com tools/slice-migration-gen.cx -- --write`;校验 `--check`。输入 `exec/facts/nn-migration-baseline/unit-text.tsv`(.text 估量,切片 lnx/x86_64)+ `exec/facts/nn-migration-baseline/slice-units.tsv`(源文件、use 依赖、堆/递归事实、显式覆盖)。手改本文件会被 `--check` 拒绝;改事实表再生成。
 
 方向(项目所有者 2026-11-07):六个 ISA 切片全部保留;切片内逻辑迁为 NN(事实表→生成器→网/执行器字节码);切片只留 FFI/dl/host syscall/ABI 薄层。体积下降是结果不是手段。
 
@@ -8,7 +8,7 @@
 
 合计:99 单元,.text 2441257 字节。留切片 27 单元/515445 字节;迁表 6 单元/48602 字节;迁VM字节码 24 单元/1039516 字节;先拆分后迁 42 单元/837694 字节。批次 1/2/3/4 = 5/16/27/24。
 
-对照(2026-11-07 旧基线 `88f265cc17` `plans/unit-text.tsv`):81 单元/.text 1845680 字节 -> 现 99 单元/.text 2441257 字节(净增 +18 单元/+595577 字节)。
+对照(2026-11-07 旧基线 `88f265cc17` 的历史路径 `plans/unit-text.tsv`):81 单元/.text 1845680 字节 -> 现 99 单元/.text 2441257 字节(净增 +18 单元/+595577 字节)。
 
 ## 1. 薄层边界清单(留切片)
 
@@ -162,4 +162,4 @@
 slice-migration-gen	IMPLEMENTED	interfaces	tools/check-slice-migration-gen.cx	SOURCE	lnx/x86_64	55	-	tools/check-slice-migration-gen.cx	-	interfaces.slice-migration-gen	rc0:CHECK_SLICE_MIGRATION_GEN	product
 ```
 
-`tests/coverage.tsv` 建议行:`interfaces.slice-migration-gen	interfaces	IMPLEMENTED_SEPARATE_BATCH	M10a migration list generator --check against unit-text/slice-units	plans/unit-text.tsv;plans/slice-units.tsv;tools/slice-migration-gen.cx;plans/slice-nn-migration.md`。`tests/toolsloc.tsv` TOTAL 需 +264(gen 227 + check 37),由 cc 授权。
+`tests/coverage.tsv` 建议行:`interfaces.slice-migration-gen	interfaces	IMPLEMENTED_SEPARATE_BATCH	M10a migration list generator --check against unit-text/slice-units	exec/facts/nn-migration-baseline/unit-text.tsv;exec/facts/nn-migration-baseline/slice-units.tsv;tools/slice-migration-gen.cx;plans/slice-nn-migration.md`。`tests/toolsloc.tsv` TOTAL 需 +264(gen 227 + check 37),由 cc 授权。
