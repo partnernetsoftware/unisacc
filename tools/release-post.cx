@@ -68,7 +68,7 @@ static void post_step(int n, const char *st, const char *detail) {
 }
 
 static int run_bound(const char *tag, const char *cmd, char *out, int ocap) {
-    char full[3200];
+    char full[5500];
     if (cx_fmt(full, sizeof full, "./tools/bound 55 %s", cmd)) return -1;
     out[0] = 0;
     return ckk_sh_t(tag, full, out, ocap, 55);
@@ -82,6 +82,13 @@ static int has_line_prefix(const char *buf, const char *pref) {
         at = e + (e < n ? 1 : 0);
     }
     return 0;
+}
+
+static int rp_product_map_receipt(const char *out) {
+    const char *line = strstr(out, "PRODUCT_MAP_QUERY_REFRESH OK ");
+    if (!line || (line != out && line[-1] != '\n')) return 0;
+    printf("%.*s\n", (int)strcspn(line, "\r\n"), line);
+    return 1;
 }
 
 static void load_state(void) {
@@ -385,15 +392,33 @@ static int step_mark_version_seq(void) {
 
 static int step_backup(void) {
     char cmd[2400], out[1 << 15]; int rc;
-    if (g_backup_dir[0]) {
-        if (cx_fmt(cmd, sizeof cmd,
-                   "%s backup-evidence --version %s --repo %s --backup-dir %s --verify",
-                   g_chain_bin, g_ver, g_repo, g_backup_dir)) return -1;
-    } else {
-        if (cx_fmt(cmd, sizeof cmd,
-                   "%s backup-evidence --version %s --repo %s --verify",
-                   g_chain_bin, g_ver, g_repo)) return -1;
+    char manifest[1200], backup_arg[1000] = "";
+    if (strchr(g_repo, '\'') || strchr(g_ver, '\'') || strchr(g_backup_dir, '\'')) {
+        post_step(3, "FAIL", "backup-evidence-argument"); return 1;
     }
+    if (g_backup_dir[0]) {
+        if (cx_fmt(manifest, sizeof manifest, "%s/backup-evidence.tsv", g_backup_dir) ||
+            cx_fmt(backup_arg, sizeof backup_arg, " --backup-dir '%s'", g_backup_dir)) return -1;
+    } else if (cx_fmt(manifest, sizeof manifest, "%s/release/evidence/%s/backup-evidence.tsv", g_repo, g_ver)) return -1;
+    int present = sy_exists(manifest);
+    if (present < 0) {
+        post_step(3, "FAIL", "backup-evidence-manifest-stat"); return 1;
+    }
+    if (g_exec && present == 0 && g_chain_dir[0] && g_prerun_dir[0]) {
+        if (strchr(g_chain_dir, '\'') || strchr(g_prerun_dir, '\'')) {
+            post_step(3, "FAIL", "backup-evidence-write-argument"); return 1;
+        }
+        char write_cmd[5200];
+        if (cx_fmt(write_cmd, sizeof write_cmd,
+                   "%s backup-evidence --version '%s' --repo '%s' --chain-dir '%s' --prerun-dir '%s'%s",
+                   g_chain_bin, g_ver, g_repo, g_chain_dir, g_prerun_dir, backup_arg)) return -1;
+        rc = run_bound("rp-backup-write", write_cmd, out, sizeof out);
+        if (rc != 0 || !has_line_prefix(out, "BACKUP_EVIDENCE\tOK\t")) {
+            post_step(3, "FAIL", "backup-evidence-write"); return 1;
+        }
+    }
+    if (cx_fmt(cmd, sizeof cmd, "%s backup-evidence --version '%s' --repo '%s'%s --verify",
+               g_chain_bin, g_ver, g_repo, backup_arg)) return -1;
     rc = run_bound("rp-backup", cmd, out, (int)sizeof out);
     if (rc != 0 || !has_line_prefix(out, "BACKUP_VERIFY\tPASS")) {
         post_step(3, "FAIL", "backup-evidence-verify"); return 1;
@@ -600,6 +625,7 @@ static int step_root_upgrade(void) {
         post_step(5, "FAIL", "install-ape-write");
         return 1;
     }
+    int map_refreshed = rp_product_map_receipt(out);
 
     /* Post-install verification: sha256 + record + --version + mandatory smoke; failure triggers verified rollback */
     int v_ok = (rp_file_sha(root_com, new_sha) == 0 && tx_eqz(new_sha, want_sha));
@@ -637,6 +663,14 @@ static int step_root_upgrade(void) {
     }
     if (!v_ok) {
         return rp_do_rollback(root_com, want_sha, old_sha, "post-install-verify");
+    }
+    if (!map_refreshed) {
+        if (strchr(g_install_root, '\'') ||
+            cx_fmt(cmd, sizeof cmd,
+                   "sh -c 'cd \"$1\" && exec sh ./unisacc.com tools/product-map-query.cx -- --refresh' refresh '%s'",
+                   g_install_root) ||
+            run_bound("rp-product-map", cmd, out, sizeof out) != 0 || !rp_product_map_receipt(out))
+            return rp_do_rollback(root_com, want_sha, old_sha, "product-map-refresh");
     }
 
     printf("POST_ROOT_SNAP_SYNC\thint=warm tools via cx tools/tool-index.cx -- --check; check 13-snap-cache before next chain\n");

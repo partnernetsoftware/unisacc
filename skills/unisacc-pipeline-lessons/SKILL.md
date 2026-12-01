@@ -39,7 +39,7 @@ The supervisor loads the allowlist once. Before resuming, verify the table diges
 
 ## (8) Classify material deferrals from the producer log
 
-For UNKNOWN rc=3, follow the exact window stderr QUALIFY_BATCH_LOG to its final attempt and read DEFERRED. The no-producer class requires a matching producer slug and no RAW row. W0244 MULTIPHASE_REQUIRED and W0263 HOST_TOOL_MISSING did not meet that automatic contract. Route legacy host-tool tests through a pinned explicit input when approved. random-expr uses GCC and tcc as independent references; keep the package, executable and library digests with the run.
+For UNKNOWN rc=3, follow the exact window stderr QUALIFY_BATCH_LOG to its final attempt and read DEFERRED. The no-producer class requires a matching producer slug and no RAW row. W0244 MULTIPHASE_REQUIRED and W0263 HOST_TOOL_MISSING did not meet that automatic contract. Route legacy host-tool tests through a pinned explicit input when approved. random-expr uses in-repo gcc_cx, clang_cx and unisacc for three-way differential verification (historical W0263 reference-compiler note archived in archive/external-compiler-purge-a3/a3-2.md).
 
 ## (9) Prove cold versus warm and isolate scheduler interference
 

@@ -1,0 +1,68 @@
+/* Validate both publish modes and the protected-code refusal in a private tree. */
+#pragma cx use cxlib.netpack
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+
+static int failures;
+static int assertions;
+
+static void check(int ok, const char *name) {
+    assertions++;
+    failures += !ok;
+    printf("%s\tarchive-refs-exempt.%s\n", ok ? "PASS" : "FAIL", name);
+}
+
+static int command(char **args, const char *cwd, const char *expected_error) {
+    np_result r = {0};
+    char why[128];
+    int transport = np_run(args, cwd, 0, 12, &r, why, sizeof why);
+    int rc = transport ? -1 : r.rc;
+    if (expected_error && (!r.err || !strstr(r.err, expected_error))) rc = -1;
+    np_free(&r);
+    return rc;
+}
+
+static int put(const char *root, const char *leaf, const char *data) {
+    char dst[4600];
+    return cx_fmt(dst, sizeof dst, "%s/%s", root, leaf) ||
+        sy_write_atomic(dst, data, (int64_t)strlen(data), 0644);
+}
+
+int main(void) {
+    char root[4096], dir[4600];
+    if (sy_mkdtemp(sy_tmpdir(), "check-archive-refs-exempt-", root, sizeof root)) return 2;
+    const char *dirs[] = {"archive", "plans", "build", "research", 0};
+    for (int i = 0; dirs[i]; i++)
+        if (cx_fmt(dir, sizeof dir, "%s/%s", root, dirs[i]) || sy_mkdir(dir, 0755)) return 2;
+    const char *fact_path = "plans/archive-refs-history-facts.tsv";
+    const char *valid = "class\tpath_selector\treason\tevidence\n"
+        "research-patch\tresearch/*.patch\tverbatim\tarchive/ARCHIVE.tsv\n";
+    const char *bad = "class\tpath_selector\treason\tevidence\n"
+        "research-patch\ttools/*\tbypass\tarchive/ARCHIVE.tsv\n";
+    if (put(root, fact_path, valid) ||
+        put(root, "archive/ARCHIVE.tsv", "# original_path\nretired/sample.cx\n") ||
+        put(root, "research/history.patch", "+retired/sample.cx\n") ||
+        put(root, "research/unrelated.patch", "no archived path\n")) return 2;
+    char *init[] = {"git", "init", "-q", 0};
+    char *add[] = {"git", "add", "--", "archive", "research", 0};
+    if (command(init, root, 0) || command(add, root, 0)) return 2;
+    char *gen[] = {"sh", "./unisacc.com", "tools/archive-refs-exempt.cx", "--", "--write", root, 0};
+    check(command(gen, ".", 0) == 0, "write");
+    gen[4] = "--check";
+    check(command(gen, ".", 0) == 0, "byte-check");
+    if (cx_fmt(dir, sizeof dir, "%s/build/archive-refs-exempt.tsv", root)) return 2;
+    size_t n = 0;
+    char *table = cx_read(dir, &n);
+    const char *want = "class\tpath\treason\tevidence\n"
+        "research-patch\tresearch/history.patch\tverbatim\tarchive/ARCHIVE.tsv\n";
+    check(table && n == strlen(want) && !memcmp(table, want, n), "tracked-references-only");
+    free(table);
+    if (put(root, fact_path, bad)) return 2;
+    check(command(gen, ".", "history-selector-or-evidence\ttools/*") == 2, "reject-tools-prefix");
+    if (put(root, fact_path, valid) || put(root, "research/history.patch", "no archived path\n")) return 2;
+    check(command(gen, ".", "DIFF") == 1, "stale-output-diff");
+    (void)sy_remove_all(root);
+    printf("CHECK_ARCHIVE_REFS_EXEMPT\tassertions=%d\tfailed=%d\n", assertions, failures);
+    return failures ? 1 : 0;
+}

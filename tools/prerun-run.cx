@@ -1,5 +1,12 @@
 /* Run and resume the prerun under a single output-directory lock.
-   Stream driver progress while retaining only a bounded stop record. */
+   Stream driver progress while retaining only a bounded stop record.
+   --stamp-policy-row FREEZE_DEADLINE_EPOCH ROW emits a new TSV policy row.
+   Supply the eight policy columns with an empty fourth field and append the
+   emitted row to the policy file before starting the supervisor.
+   Exit codes: 0 done, 1 driver stop, 2 refusal, 3 stopped with alert: STOP.alert
+   (written by prerun-drive on a red stop: rc, nproc, loadavg running/total, out dir)
+   exists in the run directory; --status and the final summary print it as
+   PRERUN_STOP_ALERT_SURFACED. A new run removes a stale STOP.alert first. */
 #pragma cx use sys.env
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -107,6 +114,26 @@ static int number(const char *s, long *out_num) {
     errno = 0;
     *out_num = strtol(s, &end, 10);
     return !errno && *s && !*end;
+}
+static long policy_expiry(long freeze_deadline, long now) {
+    if (freeze_deadline <= 0 || now <= 0 || now > LONG_MAX - 10800) return 0;
+    long floor = now + 10800;
+    return freeze_deadline > floor ? freeze_deadline : floor;
+}
+
+/* Emit one new policy row. The caller supplies an empty expires_ts field. */
+static int stamp_policy_row(const char *deadline, char *row) {
+    char *v[8]; long freeze;
+    if (!number(deadline, &freeze) || strlen(row) >= 1000 || strchr(row, '\n') ||
+        strchr(row, '\r') || split(row, v, 8) != 8 || !safe(v[0]) ||
+        !pm_class(v[1]) || !pm_hex(v[2], 40) || v[3][0] || !safe(v[4]) ||
+        !safe(v[5]) || v[5][0] == '.' || !pm_hex(v[6], 64) || !v[7][0])
+        return refuse("stamp-policy-row");
+    long expires = policy_expiry(freeze, sy_wall_s());
+    if (!expires) return refuse("stamp-policy-expiry");
+    printf("%s\t%s\t%s\t%ld\t%s\t%s\t%s\t%s\n",
+           v[0], v[1], v[2], expires, v[4], v[5], v[6], v[7]);
+    return 0;
 }
 static int load_strict(const char *path, int bound) {
     FILE *f = fopen(path, "r");
@@ -264,6 +291,23 @@ static int fold_strict(const char *dir_path, Row *rows, int *count, int old) {
     }
     return 0;
 }
+#define PR_RC_ALERT 3
+static int stop_alert(void) {
+    char path[4400];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/STOP.alert", out) || sy_read_file(path, &b, &n, 4096) || !b) return 0;
+    while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) n--;
+    printf("PRERUN_STOP_ALERT_SURFACED\t%.*s\n", (int)n, (const char *)b);
+    free(b);
+    return 1;
+}
+static int self_noalert;
+/* Final exit decision of a run: a driver stop (rc not 0 or 2) with STOP.alert present exits PR_RC_ALERT. */
+static int finish_rc(int rc) {
+    if (rc != 0 && rc != 2 && stop_alert()) return PR_RC_ALERT;
+    return rc;
+}
 static int status(void) {
     if (fold_strict(out, latest, &nlatest, 0)) return 2;
     puts("batch\tstatus\tclass\treason");
@@ -272,7 +316,8 @@ static int status(void) {
         if (strcmp(r->state, "PASS"))
             printf("%s\t%s\t%s\t%s\n", r->id, r->state, p ? p->kind : "real-red", p ? p->reason : "-");
     }
-    return progress(0) ? 0 : refuse("status-window-plan");
+    if (!progress(0)) return refuse("status-window-plan");
+    return stop_alert() ? PR_RC_ALERT : 0;
 }
 static int shell_path(const char *s) {
     return s && s[0] == '/' &&
@@ -559,7 +604,12 @@ static int fixture_put(const char *leaf, const char *text) {
     return !cx_fmt(path, sizeof path, "%s/%s", out, leaf) &&
            !sy_write_atomic(path, text, strlen(text), 0600);
 }
+/* Self-test parts: 0 all fixtures, 1 core (no fixture that runs prerun-drive), 2 only the prerun-drive fixtures.
+ * Fixtures outside the selected part still run where later fixtures need their state, but print and count nothing. */
+static int self_part;
+static int self_drive_now;
 static void fixture_result(const char *name, int ok, int *failed) {
+    if ((self_part == 1 && self_drive_now) || (self_part == 2 && !self_drive_now)) return;
     printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
     if (!ok) (*failed)++;
 }
@@ -627,6 +677,26 @@ static int launcher_resume_fixture(void) {
     return ok;
 }
 
+/* A driver stand-in exits 1 after writing STOP.alert into the run dir; the run's final decision must be exit 3. */
+static int alert_fixture(int lock) {
+    char alert_child[4600], window[16] = "";
+    int ac = cx_fmt(alert_child, sizeof alert_child,
+        "%sprintf 'PRERUN_STOP\\tbatch=demo\\tretries=2\\twindow=W0000\\traw=demo\\tFAIL\\n'; exit 1",
+        self_noalert ? "" : "printf 'PRERUN_STOP_ALERT\\trc=1\\tnproc=16\\tloadavg_running_total=0.1 0.1 0.1 1/100 1\\tout=x\\n' > \"$ALERT_OUT/STOP.alert\"; ");
+    char *alert_run[] = {"sh", "-c", alert_child, 0};
+    int ar = ac || sy_setenv("ALERT_OUT", out, 1) ? -1 : stream_driver(alert_run, lock, 5, window);
+    (void)sy_unsetenv("ALERT_OUT");
+    return ar == 1 && finish_rc(ar) == PR_RC_ALERT;
+}
+static int alert_self_test(void) {
+    int lock, ok = 0;
+    if (sy_mkdtemp(sy_tmpdir(), "check-prerun-alert-", out, sizeof out)) return 2;
+    lock = pm_lock(out, -1, 0);
+    if (lock >= 0) { ok = alert_fixture(lock); sy_close(lock); }
+    printf("%s\tstop-alert-final-summary-exit-3\n", ok ? "PASS" : "FAIL");
+    (void)sy_remove_all(out);
+    return ok ? 0 : 1;
+}
 static int self_test(void) {
     static const char rev[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     char sha[65] = {0};
@@ -666,6 +736,7 @@ static int self_test(void) {
     fixture_result("stream-keeps-stop-and-inherits-lock", lock >= 0 &&
         stream_driver(progress_child, lock, 5, window) == 1 &&
         !strcmp(window, "W0000") && !strcmp(stop_id, "demo"), &failed);
+    fixture_result("stop-alert-final-summary-exit-3", alert_fixture(lock), &failed);
     if (lock >= 0) sy_close(lock);
     fixture_result("unlisted-red-stops", !mark_window("W0000") && sy_exists(mark) == 0, &failed);
     if (cx_fmt(policy[0].id, sizeof policy[0].id, "demo") ||
@@ -709,7 +780,8 @@ static int self_test(void) {
     int folded = !cx_fmt(fold, sizeof fold, "%s/fold", out) &&
         !cx_fmt(final, sizeof final, "%s/strict-final.tsv", fold) &&
         !pm_sha(receipt, 4L << 20, original_sha);
-    if (folded) {
+    self_drive_now = 1;
+    if (folded && self_part != 1) {
         char *merge[] = {"sh", "./unisacc.com", "tools/prerun-drive.cx", "--", "merge",
                          "--in-dir", out, "--out", fold, "--version", "0.1.12", 0};
         np_result result = {0};
@@ -722,6 +794,7 @@ static int self_test(void) {
             !pm_sha(receipt, 4L << 20, actual_sha) && !strcmp(original_sha, actual_sha);
     }
     fixture_result("stop-marker-resume-fold-keeps-fail", folded, &failed);
+    self_drive_now = 0;
     if (cx_fmt(lease, sizeof lease, "ACCEPT_TREE\tstate=active\tworktree=%s\tcommit=%s\texpires_ts=%ld\n",
                root, rev, sy_wall_s() - 1)) { sy_remove_all(out); return 2; }
     fixture_result("expired-tree-refused", !accept_lease(lease, sy_wall_s() + 60), &failed);
@@ -736,13 +809,22 @@ static int self_test(void) {
     fixture_result("authorized-launcher-repair-restores-link", launcher(1) && launcher(0), &failed);
     fixture_result("launcher-changed-bytes-refused", fixture_put("unisacc.com", "different fixture\n") &&
         !launcher(1) && fixture_put("unisacc.com", "fixture\n") && launcher(0), &failed);
-    fixture_result("ape-launcher-stop-mark-resume", launcher_resume_fixture(), &failed);
+    self_drive_now = 1;
+    fixture_result("ape-launcher-stop-mark-resume", self_part == 1 ? 0 : launcher_resume_fixture(), &failed);
+    self_drive_now = 0;
     fixture_result("quiet-list-omits-superseded-incomplete", quiet_fixture(), &failed);
+    fixture_result("policy-expiry-three-hour-floor", policy_expiry(10001, 10000) == 20800, &failed);
+    fixture_result("policy-expiry-later-freeze-deadline", policy_expiry(25000, 10000) == 25000, &failed);
     fixture_result("fixture-cleanup", !sy_remove_all(out), &failed);
     printf("PRERUN_RUN_SELFTEST\tfailed=%d\n", failed);
     return failed ? 1 : 0;
 }
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--stamp-policy-row")) return stamp_policy_row(argv[2], argv[3]);
+    if (argc >= 2 && !strcmp(argv[1], "--alert-self-test")) { self_noalert = argc == 3 && !strcmp(argv[2], "--noalert"); return alert_self_test(); }
+    if (argc == 3 && !strcmp(argv[1], "--self-test") && !strcmp(argv[2], "--noalert")) { self_noalert = 1; return self_test(); }
+    if (argc == 2 && !strcmp(argv[1], "--self-test-core")) { self_part = 1; return self_test(); }
+    if (argc == 2 && !strcmp(argv[1], "--self-test-drive")) { self_part = 2; return self_test(); }
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
     const char *root_arg = 0, *out_arg = 0, *candidate = 0, *ver = 0;
     const char *old = 0, *tmp = 0, *rev = 0;
@@ -788,6 +870,20 @@ int main(int argc, char **argv) {
     free(image);
     int lock = pm_lock(out, -1, 0);
     if (lock < 0) return refuse("run-lock-held");
+    {
+        char stale[4400];
+        if (!cx_fmt(stale, sizeof stale, "%s/STOP.alert", out)) sy_unlink(stale);
+    }
+    {
+        /* PREPARED only, never a result: warm the run-cache of the tools the first windows invoke, bounded and idempotent. */
+        char *warm[] = {"sh", "./unisacc.com", "tools/prerun-prewarm.cx", "--", "--root", root, "--plan", out,
+                        "--max-tools", "60", "--total-s", "240", 0};
+        np_result w = {0};
+        (void)child(warm, 0, 280, &w);
+        if (w.out) fputs(w.out, stdout);
+        np_free(&w);
+        fflush(stdout);
+    }
     long deadline = sy_wall_s() + 10800;
     int rc = 2;
     for (int i = 0; i <= policies; i++) {
@@ -808,5 +904,5 @@ int main(int argc, char **argv) {
         if (!progress(0)) { rc = refuse("progress"); break; }
     }
     sy_close(lock);
-    return rc;
+    return finish_rc(rc);
 }
