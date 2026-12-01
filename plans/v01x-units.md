@@ -99,7 +99,7 @@
 | V16-check-prerun-run-split | v0.1.16 | split prerun-drive-dependent self-test fixtures of check-prerun-run into their own batch so each cold batch is under 40 s | cc3 | w/cc3-check-prerun-run-split | DONE | V16-prerun-evidence-load | c0773e0b6 |
 | V16-root-snapshot-reconcile | v0.1.16 | reproduce changed-root snap-cache-stale on the pinned release route and fix or prove | cdx | w/cdx-root-snapshot-reconcile | DONE | - | 03e4214b7 |
 | V16-derived-query-root-key | v0.1.16 | measure whether a root change can alter generator bytes without changing the generic content-query cache key | cdx | w/cdx-derived-query-root-key | DONE | - | 2994a735d |
-| V17-snapshot-reader-lock | v0.1.17 | reader-side shared lock in chain-run ensure_rev_snapshot (design in cdx-b proposal); release-train core change so after v0.1.16 freeze | cdx-b | v/cdx-b | QUEUED | v0.1.16 published | - |
+| V17-snapshot-reader-lock | v0.1.17 | reader-side shared lock in chain-run ensure_rev_snapshot (design in cdx-b proposal); release-train core change so after v0.1.16 freeze | cdx-b | v/cdx-b | QUEUED | validated public readback or tag of 0.1.16 as release signal; design plans/v017-snapshot-reader-lock.md | - |
 | V16-freeze-disk-column | v0.1.16 | freeze-readiness board disk line: free GiB, planned reclaim bytes per retention class (read-only), READY gate on DISK_LOW constant; new helper tool plus check, interface agreed with cdx-c | cdx-b | w/cdx-b-freeze-disk-column | DONE | - | c21a3493c |
 | V16-train-disk-estimate | v0.1.16 | from 0.1.15 train evidence compute bytes one full train needs and print next to free space; read-only tool plus check | cdx-b | w/cdx-b-train-disk-estimate | DONE | - | 2bbbb6d48 |
 | V16-prerun-window-peak-load | v0.1.16 | peak load sampling during the prerun window child (bounded periodic /proc/loadavg read), fixture and mutant | cc3 | w/cc3-prerun-window-peak-load | DONE | V16-check-prerun-run-split | b4271e95e |
@@ -116,11 +116,11 @@
 | V16-win-arm64-allowlist-retire | v0.1.16 | list and fix or evidence the three win-arm64 and ten image-class allowlist rows | cdx | v/cdx | DONE | - | eea8356a6 |
 | V16-e3cache-growth-measure | v0.1.16 | measure historical e3cache growth and peak per phase from 0.1.14 and 0.1.15 evidence, read-only tool and check | cdx | v/cdx | DONE | - | eea8356a6 |
 | V16-A3-1-purge-landing | v0.1.16 | land A3-1 from red/green evidence /tmp/cdx-work/v016-purge-landing.YLQtgy/a3-1-*.out (A3-2 and A3-3 already landed: 52a7df1e5, 009e49ba2) | cdx | v/cdx | DONE | - | 50b851be7 |
-| V17-U5b-redo | v0.1.17 | U5b v3 redone from scratch (plan /tmp/cdx-work/V16-queue-index.md:25; patch lost); W5 prerequisite | cdx-b | v/cdx-b | QUEUED | - | - |
+| V17-U5b-redo | v0.1.17 | U5b v3 redone from scratch (plan /tmp/cdx-work/V16-queue-index.md:25; patch lost); W5 prerequisite | cdx-b | v/cdx-b | QUEUED | U5a v4 argx/sqlite/tsvx pins and verifier or accepted equivalent receipts; staged/index read-view contract and batch registration projection | - |
 | V17-P2b-a2 | v0.1.17 | P2b-a2 (plan V16-gatekeeper-waves-runbook.md:97; patch lost); needs layer-api regeneration, too risky at freeze | cdx | v/cdx | QUEUED | - | - |
-| V17-U6-httpd | v0.1.17 | net.httpd migration (queue-index:26); external repo release, base SID recompute | cdx-c | v/cdx-c | QUEUED | published U6 OID | - |
-| V17-U8-textx | v0.1.17 | textx mapping switch; textx not in cx-pkgs yet | cdx-c | v/cdx-c | QUEUED | textx input in cx-pkgs | - |
-| V17-W5 | v0.1.17 | gatekeeper wave W5 | cdx-c | v/cdx-c | QUEUED | U6 OID, U8 textx input, U5b | - |
+| V17-U6-httpd | v0.1.17 | net.httpd migration (queue-index:26); external repo release, base SID recompute | cdx-c | v/cdx-c | QUEUED | published cx-pkgs full OID, remotely reachable, plus HTTPD package index and digest/closure blobs | - |
+| V17-U8-textx | v0.1.17 | textx mapping switch; textx not in cx-pkgs yet | cdx-c | v/cdx-c | QUEUED | U6 pin landed; independently reachable cx-pkgs textx input full OID and textx package index/digest | - |
+| V17-W5 | v0.1.17 | gatekeeper wave W5 | cdx-c | v/cdx-c | QUEUED | landed U5b staged-verifier receipt; published and reachable U6 full OID + package index/digest; independently reachable U8 textx full OID + package digest; order U6 then U8 then G1 | - |
 | V17-A-include | v0.1.17 | A-include (dependency graph W4 row) | cdx | v/cdx | QUEUED | W5 | - |
 | V17-B1B2-locate | v0.1.17 | locate the B1/B2 merge stack (UNLOCATED: only the batch name appears in V16-stage-devsvc-fixture-arms.md:3) | cdx-devsvc | v/cdx-devsvc | QUEUED | - | - |
 | V17-STD-1 | v0.1.17 | cx-pkgs std/sys: copy cx/sys (34 files) with checks, byte-identical (STD-1) | cc | v/cc | QUEUED | - | - |
