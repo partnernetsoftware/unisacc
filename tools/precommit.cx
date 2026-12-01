@@ -21,7 +21,8 @@
  *   Genesis : DEFERRED_GENESIS_SHA = "0000000000000000000000000000000000000000000000000000000000000000"
  *   Columns : rec_type\ttimestamp_s\ttop\tgate\treason\ttree_sha\thead_sha\tdetail\tchain_sha256
  *   Chaining: per-top SHA-256("<prev_chain_sha256_for_top>\t<col0..col7>").
- *   Verify  : sh ./unisacc.com tools/precommit.cx -- --verify-deferred [--gate derive|genall|tlibfrozen|lint|ratchets] */
+ *   Verify  : sh ./unisacc.com tools/precommit.cx -- --verify-deferred [--gate derive|genall|tlibfrozen|lint|ratchets]
+ *   Tip     : as integrator in the version checkout, sh ./unisacc.com tools/precommit.cx -- --verify-tip REV */
 #pragma unisa use cxlib.globspan
 #pragma unisa use cxlib.sessionroot
 #pragma unisa use cxlib.dirtywatch
@@ -29,9 +30,11 @@
 #pragma unisa use sys.proc
 #pragma unisa use sys.fs
 #pragma cx use dv.ownernorm
+#pragma cx use dv.deferredretire
 #pragma unisa use sys.io
 #pragma unisa use sys.sha
 #pragma unisa use text.text
+#pragma cx use text.conv
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 #pragma unisa use sys.env
@@ -1274,6 +1277,15 @@ static int pc_deferred_scan_file(const char *path, const char *top, int require_
                     mm_copy(r->detail, sizeof r->detail, ln + fo[7], (size_t)dtl); r->detail[dtl] = 0;
                     r->verified = 0;
                 }
+            } else if (tx_same(ln + fo[4], fl[4], "VERIFY_TIP_PASS", 15)) {
+                char gate[32], tree[41], detail[192];
+                if (tx_copy(gate, sizeof gate, ln + fo[3], fl[3]) ||
+                    tx_copy(tree, sizeof tree, ln + fo[5], fl[5]) ||
+                    tx_copy(detail, sizeof detail, ln + fo[7], fl[7]) || !dr_tip_detail(gate, tree, detail)) {
+                    mm_free(buf);
+                    if (err_out) (void)cx_fmt(err_out, ecap, "invalid tip VERIFIED row at line %ld in %s", lno, path);
+                    return -1;
+                }
             } else {
                 int vo = pc_verified_tree(ln + fo[7], fl[7]);
                 int matched = 0, j;
@@ -1388,6 +1400,20 @@ static int pc_lane_origin(char *top, size_t cap) {
     return ok ? 0 : -1;
 }
 
+static int pc_tip_append(const char *local, const char *common, const char *bytes);
+
+static int pc_deferred_lock(const char *anchor) {
+    char path[1300];
+    size_t len = strlen(anchor);
+    const char ledger[] = "/unisacc-deferred-gates.tsv";
+    if (tx_suffix(anchor, len, ledger, sizeof ledger - 1)) {
+        if (cx_fmt(path, sizeof path, "%.*s/unisacc-deferred-retire.lock", (int)(len - sizeof ledger + 1), anchor)) return -1;
+    } else if (cx_fmt(path, sizeof path, "%s.lock", anchor)) return -1;
+    int fd = sy_open(path, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd >= 0 && sy_lockf(fd, 1, 0)) { (void)sy_close(fd); return -1; }
+    return fd;
+}
+
 static int pc_append_deferred_record(const char *rec_type, const char *gate, const char *reason,
                                      const char *tree_sha, const char *head_sha, const char *detail,
                                      char *dfp_used, size_t dcap) {
@@ -1402,10 +1428,12 @@ static int pc_append_deferred_record(const char *rec_type, const char *gate, con
         if (origin_rc) { sy_eprintf("precommit: BLOCKED deferred-lane-origin-unavailable\n"); return -1; }
         if (pc_lane_deferred_anchors(top, dfp, sizeof dfp, afp, sizeof afp, 1)) return -1;
     } else if (pc_deferred_anchors(top, sizeof top, dfp, sizeof dfp, afp, sizeof afp, 1) != 0) return -1;
+    int fd = pc_deferred_lock(afp), rc = -1;
+    if (fd < 0) return -1;
     if (pc_deferred_scan_dual(top, dfp, afp, prev_sha, rows, 128, &nrows, err, sizeof err) < 0) {
         if (pc_merge_deferred_top || tx_eqz(reason, "integrator-derived"))
             sy_eprintf("precommit: BLOCKED deferred-lane-anchor-invalid %s\n", err);
-        return -1;
+        goto unlock;
     }
     pc_sanitize_ledger_col(c_type, sizeof c_type, rec_type, '_');
     pc_sanitize_ledger_col(c_top, sizeof c_top, top, '_');
@@ -1424,18 +1452,19 @@ static int pc_append_deferred_record(const char *rec_type, const char *gate, con
         }
         if (!pending) {
             sy_eprintf("precommit: BLOCKED deferred-verified-detail-invalid gate=%s\n", c_gate);
-            return -1;
+            goto unlock;
         }
     }
     if (cx_fmt(body, sizeof body, "%s\t%ld\t%s\t%s\t%s\t%s\t%s\t%s",
-               c_type, sy_wall_s(), c_top, c_gate, c_reason, c_tree, c_head, clean_dtl)) return -1;
+               c_type, sy_wall_s(), c_top, c_gate, c_reason, c_tree, c_head, clean_dtl)) goto unlock;
     if (cx_fmt(hin, sizeof hin, "%s\t%s", prev_sha, body) ||
         sy_sha256_hex(hin, tx_len(hin, sizeof hin), csha) ||
-        cx_fmt(rec, sizeof rec, "%s\t%s\n", body, csha)) return -1;
-    if (sy_append_file(dfp, rec, tx_len(rec, sizeof rec), 0600) != 0) return -1;
-    if (sy_append_file(afp, rec, tx_len(rec, sizeof rec), 0600) != 0) return -1;
+        cx_fmt(rec, sizeof rec, "%s\t%s\n", body, csha) || pc_tip_append(dfp, afp, rec)) goto unlock;
     if (dfp_used && dcap > 0) (void)cx_fmt(dfp_used, dcap, "%s", dfp);
-    return 0;
+    rc = 0;
+unlock:
+    (void)sy_close(fd);
+    return rc;
 }
 
 static int pc_lane_defer(const char *gate, const char *only) {
@@ -4929,10 +4958,314 @@ static int ext_pin_staged_gate(const char *plan_dir) {
     return 0;
 }
 
+static int pc_tip_oid(char **argv, char oid[41]) {
+    char *out = 0;
+    size_t size = 0;
+    int ok = !cx_runv_timeout(argv, 5, &out, &size) && size == 41 && out[40] == '\n' &&
+             !tx_copy(oid, 41, out, 40) && strspn(oid, "0123456789abcdef") == 40;
+    mm_free(out);
+    return ok;
+}
+
+static int pc_tip_value(const char *row, long n, int col, const char *key, int64_t *value) {
+    long at, width, k = strlen(key);
+    return !tx_field(row, n, '\t', col, &at, &width) && width > k &&
+           tx_prefix(row + at, width, key, k) && !tx_to_i64(row + at + k, width - k, 10, value) && *value >= 0;
+}
+
+static int pc_tip_summary(const char *out, long size, int genall) {
+    const char *marker = genall ? "GEN_ALL_SUMMARY\t" : "DERIVE_SUMMARY\t";
+    const char *rt = "GEN_UNCOVERED\ttools/rt-shared-gen.cx\tknown-gap:unlisted-stdlib-state;expires=0.0.87";
+    const char *ucn = "GEN_UNCOVERED\ttools/ucn-pp-gen.cx\tneeds-pristine-root;expires=0.0.87";
+    int summaries = 0, rt_seen = 0, ucn_seen = 0;
+    int64_t uncovered = 0, first, second, third, fourth, elapsed;
+    for (long at = 0; out && at < size;) {
+        const char *row = out + at;
+        long n = tx_chr(row, size - at, '\n');
+        if (n < 0) return 0;
+        at += n + 1;
+        if (genall && tx_prefix(row, n, "GEN_UNCOVERED\t", 14)) {
+            if (tx_same(row, n, rt, strlen(rt)) && !rt_seen++) continue;
+            if (tx_same(row, n, ucn, strlen(ucn)) && !ucn_seen++) continue;
+            return 0;
+        }
+        if (!tx_prefix(row, n, marker, strlen(marker))) continue;
+        if (++summaries != 1) return 0;
+        if (genall) {
+            if (tx_fields(row, n, '\t') != 7 || !pc_tip_value(row, n, 1, "total=", &first) || first <= 0 ||
+                !pc_tip_value(row, n, 2, "pass=", &second) || second != first ||
+                !pc_tip_value(row, n, 3, "diff=", &third) || third ||
+                !pc_tip_value(row, n, 4, "error=", &fourth) || fourth ||
+                !pc_tip_value(row, n, 5, "uncovered=", &uncovered) ||
+                !pc_tip_value(row, n, 6, "ms=", &elapsed)) return 0;
+        } else if (tx_fields(row, n, '\t') != 6 || !pc_tip_value(row, n, 1, "ok=", &first) || first <= 0 ||
+                   !pc_tip_value(row, n, 2, "drift=", &second) || second ||
+                   !pc_tip_value(row, n, 3, "refused=", &third) || third ||
+                   !pc_tip_value(row, n, 4, "skipped=", &fourth) || fourth ||
+                   !pc_tip_value(row, n, 5, "elapsed_ms=", &elapsed)) return 0;
+    }
+    return summaries == 1 && uncovered == rt_seen + ucn_seen;
+}
+
+static int pc_tip_gate(int genall) {
+    char *derive[] = {"sh", "./unisacc.com", "tools/derive.cx", "--", "--check", 0};
+    char *gen[] = {"sh", "./unisacc.com", "tools/gen-all-check.cx", "--", "--root", ".", 0};
+    char *out = 0;
+    size_t size = 0;
+    long start = sy_now_ms();
+    int rc = cx_runv_timeout(genall ? gen : derive, 55, &out, &size);
+    int ok = !rc && pc_tip_summary(out, size, genall);
+    sy_printf("VERIFY_TIP_PHASE\tgate=%s\tstatus=%s\trc=%d\tms=%ld\n", genall ? "genall" : "derive",
+              ok ? "PASS" : "REFUSE", rc, sy_now_ms() - start);
+    if (!ok && out) sy_eprintf("%s", out + (size > 1000 ? size - 1000 : 0));
+    mm_free(out);
+    return !ok;
+}
+
+static int pc_tip_mask(const char *path, const char *rev, const char *tree) {
+    size_t size = 0;
+    char *bytes = cx_read(path, &size);
+    int mask = 0;
+    for (long at = 0; bytes && at < (long)size;) {
+        const char *row = bytes + at;
+        long n = tx_chr(row, size - at, '\n'), start, width;
+        if (n <= 0) break;
+        at += n + 1;
+        if (!tx_prefix(row, n, "VERIFIED\t", 9) ||
+            tx_field(row, n, '\t', 4, &start, &width) || !tx_same(row + start, width, "VERIFY_TIP_PASS", 15) ||
+            tx_field(row, n, '\t', 5, &start, &width) || !tx_same(row + start, width, tree, 40) ||
+            tx_field(row, n, '\t', 6, &start, &width) || !tx_same(row + start, width, rev, 40) ||
+            tx_field(row, n, '\t', 3, &start, &width)) continue;
+        if (tx_same(row + start, width, "derive", 6)) mask |= 1;
+        if (tx_same(row + start, width, "genall", 6)) mask |= 2;
+    }
+    mm_free(bytes);
+    return mask;
+}
+
+/* Both anchor writers hold the common lock. Roll back ordinary I/O errors.
+ * If killed between writes, the different digests block the next publication and
+ * retirement. Preserve both files and reconcile their authenticated common prefix
+ * before running the gates again. Never infer a missing row from the other copy. */
+static int pc_tip_append(const char *local, const char *common, const char *bytes) {
+    const char *paths[] = {local, common};
+    int fds[] = {-1, -1}, created[] = {0, 0};
+    sy_stat_t before[2];
+    int rc = 1;
+    for (int i = 0; i < 2; i++) {
+        int stat = sy_lstat(paths[i], &before[i]);
+        if (stat && stat != -ENOENT) goto done;
+        if (!stat && before[i].kind != 'f') goto done;
+        if (stat) before[i].size = 0;
+        fds[i] = sy_open(paths[i], O_WRONLY | O_APPEND | O_NOFOLLOW | (stat ? O_CREAT | O_EXCL : 0), 0600);
+        if (fds[i] < 0) goto done;
+        created[i] = stat != 0;
+    }
+    for (int i = 0; i < 2; i++)
+        if (sy_write_all(fds[i], bytes, strlen(bytes)) || sy_fsync(fds[i])) goto rollback;
+    rc = 0;
+    goto done;
+rollback:
+    for (int i = 0; i < 2; i++)
+        if (!created[i] && (sy_truncate(fds[i], before[i].size) || sy_fsync(fds[i])))
+            sy_eprintf("VERIFY_TIP_ROLLBACK_ERROR\tanchor=%d\n", i);
+done:
+    for (int i = 0; i < 2; i++) {
+        if (fds[i] >= 0) (void)sy_close(fds[i]);
+        if (rc && created[i] && sy_unlink(paths[i])) sy_eprintf("VERIFY_TIP_ROLLBACK_ERROR\tanchor=%d\n", i);
+    }
+    return rc;
+}
+
+static int pc_tip_at_revision(const char *rev);
+
+static int pc_tip_publish(const char *top, const char *local, const char *common, const char *rev,
+                          const char *tree) {
+    static PcDefRow rows[128];
+    char previous[65], err[256], bytes[4096] = "";
+    int fd = pc_deferred_lock(common);
+    if (fd < 0) return 1;
+    int rc = 1, count = 0;
+    if (!pc_tip_at_revision(rev)) goto done;
+    if (pc_deferred_scan_dual(top, local, common, previous, rows, 128, &count, err, sizeof err) < 0) {
+        sy_eprintf("VERIFY_TIP_ANCHOR_ERROR\t%s\n", err);
+        goto done;
+    }
+    int mask = pc_tip_mask(local, rev, tree);
+    for (int i = 0; i < 2; i++) {
+        if (mask & (1 << i)) continue;
+        const char *gate = i ? "genall" : "derive";
+        char body[1800], input[2000];
+        size_t used = strlen(bytes);
+        if (cx_fmt(body, sizeof body, "VERIFIED\t%ld\t%s\t%s\tVERIFY_TIP_PASS\t%s\t%s\tverified_deferred_tree=%s cmd=%s",
+                   sy_wall_s(), top, gate, tree, rev, tree, dr_full_command(gate)) ||
+            cx_fmt(input, sizeof input, "%s\t%s", previous, body) ||
+            sy_sha256_hex(input, strlen(input), previous) ||
+            cx_fmt(bytes + used, sizeof bytes - used, "%s\t%s\n", body, previous)) goto done;
+    }
+    if (!pc_tip_at_revision(rev) || (*bytes && pc_tip_append(local, common, bytes))) goto done;
+    sy_printf("VERIFY_TIP\tPASS\trev=%s\ttree=%s\tstatus=%s\n", rev, tree, *bytes ? "recorded" : "already-recorded");
+    rc = 0;
+done:
+    (void)sy_close(fd);
+    return rc;
+}
+
+static int pc_tip_at_revision(const char *rev) {
+    char branch[80], remote[128], head[41];
+    char *sym[] = {"git", "symbolic-ref", "--quiet", "--short", "HEAD", 0};
+    char *out = 0;
+    size_t n = 0;
+    int ok = !cx_runv_timeout(sym, 5, &out, &n) && n > 3 && n < sizeof branch &&
+             out[0] == 'v' && out[n - 1] == '\n' && strspn(out + 1, "0123456789.") == n - 2 &&
+             !tx_copy(branch, sizeof branch, out, n - 1) && !cx_fmt(remote, sizeof remote, "refs/remotes/origin/%s", branch);
+    mm_free(out);
+    char *local[] = {"git", "--no-replace-objects", "rev-parse", "--verify", "HEAD", 0};
+    char *origin[] = {"git", "--no-replace-objects", "rev-parse", "--verify", remote, 0};
+    return ok && pc_tip_oid(local, head) && tx_eqz(head, rev) && pc_tip_oid(origin, head) && tx_eqz(head, rev);
+}
+
+static int pc_tip_run(char **argv, int seconds) {
+    char *out = 0;
+    size_t size = 0;
+    int rc = cx_runv_timeout(argv, seconds, &out, &size);
+    if (rc && out) sy_eprintf("%s", out);
+    mm_free(out);
+    return rc;
+}
+
+static const char pc_tip_attributes[] = "* -text -filter -working-tree-encoding -ident -eol\n";
+
+static int pc_tip_path_cmp(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static int pc_tip_inventory(char sha[65]) {
+    char *args[] = {"find", "-P", ".", "-path", "./.git", "-prune", "-o", "-print0", 0};
+    char *out = 0, *ordered = 0;
+    char **paths = 0;
+    size_t size = 0, count = 0;
+    int rc = 1;
+    if (cx_runv_timeout(args, 10, &out, &size) || !out || !size || size > (4 << 20) || out[size - 1]) goto done;
+    for (size_t at = 0; at < size; at += strlen(out + at) + 1) count++;
+    paths = mm_alloc(count * sizeof *paths);
+    ordered = mm_alloc(size);
+    if (!paths || !ordered) goto done;
+    size_t i = 0, used = 0;
+    for (size_t at = 0; at < size; at += strlen(out + at) + 1) paths[i++] = out + at;
+    qsort(paths, count, sizeof *paths, pc_tip_path_cmp);
+    for (i = 0; i < count; i++) {
+        size_t n = strlen(paths[i]) + 1;
+        if (mm_copy(ordered + used, size - used, paths[i], n)) goto done;
+        used += n;
+    }
+    rc = sy_sha256_hex(ordered, used, sha);
+done:
+    mm_free(ordered);
+    mm_free(paths);
+    mm_free(out);
+    return rc;
+}
+
+static int pc_tip_verify_snapshot(const char *rev, const char *tree, const char *product,
+                                  const char *alternate) {
+    char actual[41], link[1100];
+    size_t size = 0;
+    char *attrs = cx_read(".git/info/attributes", &size);
+    int intact = attrs && tx_same(attrs, size, pc_tip_attributes, sizeof pc_tip_attributes - 1);
+    mm_free(attrs);
+    char *objects = cx_read(".git/objects/info/alternates", &size);
+    long link_size = sy_readlink("unisacc.com", link, sizeof link);
+    intact = intact && objects && tx_same(objects, size, alternate, strlen(alternate)) && link_size > 0 &&
+             tx_same(link, link_size, product, strlen(product));
+    mm_free(objects);
+    char *head[] = {"git", "rev-parse", "--verify", "HEAD", 0};
+    char *add[] = {"git", "-c", "core.fileMode=true", "-c", "core.symlinks=true", "add", "--renormalize", "-u", "--", ".", 0};
+    char *write[] = {"git", "write-tree", 0};
+    return intact && pc_tip_oid(head, actual) && tx_eqz(actual, rev) && !pc_tip_run(add, 20) &&
+           pc_tip_oid(write, actual) && tx_eqz(actual, tree);
+}
+
+static const char *pc_tip_phase(const char *snap, const char *rev, const char *tree,
+                                const char *product, const char *alternate, int genall) {
+    char inventory[65], after[65];
+    if (sy_mkdir(snap, 0700) || sy_chdir(snap)) return "snapshot";
+    char *init[] = {"git", "init", "-q", "--template=", 0};
+    char *head[] = {"git", "update-ref", "--no-deref", "HEAD", (char *)rev, 0};
+    char *read[] = {"git", "read-tree", (char *)tree, 0};
+    char *checkout[] = {"git", "-c", "core.symlinks=true", "checkout-index", "--all", 0};
+    if (pc_tip_run(init, 5) || sy_mkdir_all(".git/info", 0700) || sy_mkdir_all(".git/objects/info", 0700) ||
+        sy_write_file(".git/objects/info/alternates", alternate, strlen(alternate), 0600) ||
+        sy_write_file(".git/info/attributes", pc_tip_attributes, sizeof pc_tip_attributes - 1, 0600) ||
+        pc_tip_run(head, 5) || pc_tip_run(read, 10) || pc_tip_run(checkout, 20) ||
+        sy_symlink(product, "unisacc.com") || !pc_tip_verify_snapshot(rev, tree, product, alternate) ||
+        pc_tip_inventory(inventory)) return "snapshot";
+    if (pc_tip_gate(genall)) return genall ? "genall" : "derive";
+    if (!pc_tip_verify_snapshot(rev, tree, product, alternate))
+        return genall ? "snapshot-changed-after-genall" : "snapshot-changed-after-derive";
+    if (pc_tip_inventory(after) || !tx_eqz(inventory, after))
+        return genall ? "snapshot-entries-changed-after-genall" : "snapshot-entries-changed-after-derive";
+    return 0;
+}
+
+static int pc_verify_tip(const char *rev) {
+    char owner[64], tree[41], spec[49], top[1024], local[1200], common[1200], alternate[1200];
+    char temp[1024], snap[1100], product[1100];
+    const char *reason = "arguments-or-environment";
+    if (strlen(rev) != 40 || strspn(rev, "0123456789abcdef") != 40 ||
+        !norm_owner(sy_env("DEVSVC_OWNER"), owner, sizeof owner) || !tx_eqz(owner, "cc")) goto refuse;
+    const char *dirty_env[] = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_SHALLOW_FILE", "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS", "UNISACC_DEFERRED_GATES_FILE", "UNISACC_PRECOMMIT_LOCAL_TOP",
+        "UNISACC_PRECOMMIT_WORK_TOP", "UNISACC_PRECOMMIT_IN_TREE", "UNISACC_PRECOMMIT_TEMP_IDX", 0};
+    for (int i = 0; dirty_env[i]; i++) if (sy_env(dirty_env[i])) goto refuse;
+    if (cx_fmt(spec, sizeof spec, "%s^{tree}", rev)) goto refuse;
+    char *read_tree[] = {"git", "--no-replace-objects", "rev-parse", "--verify", spec, 0};
+    reason = "tip-binding";
+    if (pc_capture_work_top() || !pc_local_top[0] || sy_chdir(pc_local_top) ||
+        !pc_tip_at_revision(rev) || !pc_tip_oid(read_tree, tree) ||
+        pc_deferred_anchors(top, sizeof top, local, sizeof local, common, sizeof common, 0) ||
+        cx_fmt(product, sizeof product, "%s/unisacc.com", top) || sy_exists(product) != 1) goto refuse;
+    char *objects[] = {"git", "rev-parse", "--path-format=absolute", "--git-path", "objects", 0};
+    char *out = 0;
+    size_t size = 0;
+    int dir_ok = !cx_runv_timeout(objects, 5, &out, &size) && size > 1 && out[0] == '/' &&
+                 out[size - 1] == '\n' && tx_chr(out, size - 1, '\n') < 0 && !tx_copy(alternate, sizeof alternate, out, size);
+    mm_free(out);
+    if (!dir_ok) goto refuse;
+    reason = "snapshot";
+    if (sy_mkdtemp(sy_tmpdir(), "precommit-verify-tip-", temp, sizeof temp)) goto refuse;
+    if (sy_setenv("GIT_CONFIG_NOSYSTEM", "1", 1) || sy_setenv("GIT_CONFIG_GLOBAL", "/dev/null", 1) ||
+        sy_setenv("GIT_ATTR_NOSYSTEM", "1", 1) || sy_setenv("GIT_NO_REPLACE_OBJECTS", "1", 1) ||
+        sy_setenv("GIT_GRAFT_FILE", "/dev/null", 1)) goto cleanup;
+    for (int i = 0; i < 2; i++) {
+        reason = "snapshot";
+        if (cx_fmt(snap, sizeof snap, "%s/tree", temp)) goto cleanup;
+        reason = pc_tip_phase(snap, rev, tree, product, alternate, i);
+        if (reason) goto cleanup;
+        reason = "cleanup";
+        if (sy_chdir(top) || sy_remove_all(snap)) goto cleanup;
+    }
+    reason = "tip-moved";
+    if (sy_chdir(top) || !pc_tip_at_revision(rev)) goto cleanup;
+    reason = "cleanup";
+    if (sy_remove_all(temp)) goto refuse;
+    reason = "ledger-write";
+    if (pc_tip_publish(top, local, common, rev, tree)) goto refuse;
+    return 0;
+cleanup:
+    (void)sy_chdir(top);
+    (void)sy_remove_all(temp);
+refuse:
+    sy_printf("VERIFY_TIP\tREFUSE\treason=%s\n", reason);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     long sn, rn, at; int staged = 0, blocked = 0, lint_absent = 0, snap_active = 0, snap_cli = 0;
     char identity_root[4096];
     if (pc_u1e_bind_snapshot(argc, argv, &snap_active, &snap_cli) != 0) return 2;
+    if (argc == 3 && tx_eqz(argv[1], "--verify-tip") && !snap_active) return pc_verify_tip(argv[2]);
     if (argc >= 2 && tx_eqz(argv[1], "--new-tool-batches")) return pc_new_tool_batches(argc, argv);
     if (sy_realpath(".", identity_root, sizeof identity_root) >= 0)
         dw_identity_emit("precommit", identity_root, 1);
