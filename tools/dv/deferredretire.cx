@@ -14,7 +14,7 @@
 typedef struct {
     char top[1024], gate[32], tree[41], head[41], certified[41];
     long offset;
-    int found, bad_digest, verified;
+    int found, bad_digest, verified, full_gate;
 } DrRow;
 
 static int dr_hex(const char *s, int n) {
@@ -72,6 +72,12 @@ static int dr_find(const unsigned char *bytes, long size, const char *key, DrRow
                         (detail[m + 40] && detail[m + 40] != ' ') ||
                         tx_copy(found->certified, sizeof found->certified, detail + m, 40) ||
                         !dr_hex(found->certified, 40)) return 1;
+                    const char *suffix = detail + m + 40;
+                    found->full_gate =
+                        (tx_eqz(found->gate, "derive") &&
+                         tx_eqz(suffix, " cmd=sh ./unisacc.com tools/derive.cx -- --check")) ||
+                        (tx_eqz(found->gate, "genall") &&
+                         tx_eqz(suffix, " cmd=sh ./unisacc.com tools/gen-all-check.cx -- --root ."));
                 }
             } else if (pass) {
                 if (dr_field(line, n, 2, scope, sizeof scope)) return 1;
@@ -207,9 +213,9 @@ static int dr_commit(const char *root, const char *tip, const DrRow *proof, char
 static int dr_preserved(const char *root, const DrRow *origin, const char *tip, long deadline) {
     char *changed = 0, *missing = 0;
     size_t n = 0, m = 0;
-    char *delta[] = {"git", "-C", (char *)root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
+    char *delta[] = {"git", "-C", (char *)root, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z",
                      (char *)origin->head, (char *)origin->tree, "--", 0};
-    char *compare[] = {"git", "-C", (char *)root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z",
+    char *compare[] = {"git", "-C", (char *)root, "diff", "--no-ext-diff", "--no-renames", "--ignore-submodules=none", "--name-only", "-z",
                        (char *)origin->tree, (char *)tip, "--", 0};
     int bad = dr_git(delta, &changed, &n, deadline) || dr_git(compare, &missing, &m, deadline) ||
               !n || n > (4 << 20) || m > (4 << 20) || changed[n - 1] || (m && missing[m - 1]);
@@ -228,9 +234,135 @@ static int dr_preserved(const char *root, const DrRow *origin, const char *tip, 
     return !bad;
 }
 
+/* git --raw -z emits one fixed-width record followed by its path with
+   SHA-1, no abbreviation and rename detection disabled. */
+static int dr_raw(const char *record, long n) {
+    return n == 98 && record[0] == ':' && record[7] == ' ' &&
+        record[14] == ' ' && record[55] == ' ' && record[96] == ' ';
+}
+
+static int dr_blob_mode(const char *mode) {
+    return tx_same(mode, 6, "100644", 6) || tx_same(mode, 6, "100755", 6) ||
+           tx_same(mode, 6, "120000", 6);
+}
+
+static const char *dr_path_witness(const char *root, const char *tip, const char *path,
+                                   const char *wanted, char witness[41], long deadline) {
+    char *history = 0, commit[41] = "";
+    size_t size = 0;
+    char *cmd[] = {"git", "--literal-pathspecs", "-C", (char *)root, "log", "--root",
+        "--full-history", "--first-parent", "--diff-merges=first-parent", "--raw", "-z",
+        "--no-abbrev", "--no-renames", "--ignore-submodules=none", "--no-ext-diff", "--no-color", "--no-notes",
+        "--no-show-signature", "--format=commit %H", (char *)tip, "--", (char *)path, 0};
+    const char *reason = "evolved-history-invalid";
+    if (dr_git(cmd, &history, &size, deadline) || size > (4 << 20)) goto done;
+    reason = "evolved-tip-path-missing";
+    int seen = 0;
+    for (long at = 0; at < (long)size && sy_now_ms() < deadline;) {
+        const char *record = history + at;
+        long n = tx_chr(record, size - at, 0);
+        if (n < 0) { reason = "evolved-history-invalid"; break; }
+        at += n + 1;
+        while (n && *record == '\n') { record++; n--; }
+        if (!n) continue;
+        if (n == 47 && tx_prefix(record, n, "commit ", 7)) {
+            if (tx_copy(commit, sizeof commit, record + 7, 40) || !dr_hex(commit, 40)) {
+                reason = "evolved-history-invalid";
+                break;
+            }
+            continue;
+        }
+        const char *name = history + at;
+        long name_len = tx_chr(name, size - at, 0);
+        if (!commit[0] || !dr_raw(record, n) || name_len < 1) {
+            reason = "evolved-history-invalid";
+            break;
+        }
+        at += name_len + 1;
+        if (!tx_same(name, name_len, path, strlen(path))) continue;
+        if (!dr_blob_mode(record + 8)) break;
+        seen = 1;
+        reason = "evolved-blob-not-landed";
+        if (tx_same(record + 8, 6, wanted + 8, 6) &&
+            tx_same(record + 56, 40, wanted + 56, 40)) {
+            reason = tx_copy(witness, 41, commit, 40) ? "evolved-history-invalid" : 0;
+            break;
+        }
+        if (!dr_blob_mode(record + 1)) break;  /* Stop at creation or replacement of the current path. */
+    }
+    if (sy_now_ms() >= deadline && reason) reason = "evolved-history-timeout";
+    if (!seen && !reason) reason = "evolved-tip-path-missing";
+done:
+    mm_free(history);
+    return reason;
+}
+
+static const char *dr_evolved(const char *root, const DrRow *orig, const char *tip,
+                              char *evidence, size_t cap, long deadline) {
+    char *delta = 0;
+    size_t size = 0, used = 0;
+    char *cmd[] = {"git", "-C", (char *)root, "diff", "--raw", "-z", "--no-abbrev",
+        "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+        (char *)orig->head, (char *)orig->tree, "--", 0};
+    const char *reason = "evolved-delta-invalid";
+    if (dr_git(cmd, &delta, &size, deadline) || !size || size > (4 << 20)) goto done;
+    for (long at = 0; at < (long)size;) {
+        const char *record = delta + at;
+        long n = tx_chr(record, size - at, 0);
+        if (!dr_raw(record, n)) goto done;
+        at += n + 1;
+        const char *path = delta + at;
+        long path_len = tx_chr(path, size - at, 0);
+        if (path_len < 1) goto done;
+        at += path_len + 1;
+        if (!dr_blob_mode(record + 8)) { reason = "evolved-original-not-blob"; goto done; }
+        char witness[41];
+        reason = dr_path_witness(root, tip, path, record, witness, deadline);
+        if (reason) goto done;
+        if (cx_fmt(evidence + used, cap - used, "%s%s", used ? "," : "", witness)) {
+            reason = "evolved-evidence-limit";
+            goto done;
+        }
+        used += 40 + (used != 0);
+        reason = "evolved-delta-invalid";
+    }
+    reason = 0;
+done:
+    mm_free(delta);
+    return reason;
+}
+
+static const char *dr_unshipped(const char *root, const DrRow *origin,
+                               const char *tip, long deadline) {
+    char *depth[] = {"git", "-C", (char *)root, "rev-parse", "--is-shallow-repository", 0};
+    if (!dr_line(depth, "false", deadline)) return "debt-history-incomplete";
+    char *args[] = {"git", "-C", (char *)root, "log", "--no-notes", "--no-show-signature",
+        "--no-color", "--format=%T", (char *)tip, "--", 0};
+    char *out = 0;
+    size_t n = 0;
+    const char *reason = "debt-history-invalid";
+    if (!dr_git(args, &out, &n, deadline) && out && n && n % 41 == 0 && n <= (16 << 20)) {
+        reason = 0;
+        for (size_t at = 0; at < n; at += 41) {
+            if (sy_now_ms() >= deadline || out[at + 40] != '\n' ||
+                strspn(out + at, "0123456789abcdef") != 40) {
+                reason = "debt-history-invalid";
+                break;
+            }
+            if (tx_same(out + at, 40, origin->tree, 40)) {
+                reason = "debt-tree-in-tip-history";
+                break;
+            }
+        }
+    }
+    mm_free(out);
+    return reason;
+}
+
 static const char *dr_bind(const char *root, const char *common, const char *key, const char *verify,
-                           const char *tip, char *line, size_t cap, const char *version, long deadline) {
-    char ledger[1200], commit[41], body[1950], digest[65], version_scope[1200];
+                           const char *tip, char *line, size_t cap, const char *version,
+                           const char *classification, long deadline) {
+    char ledger[1200], commit[41], body[6600], digest[65], version_scope[1200], evidence[4400];
     unsigned char *rows = 0;
     int64_t size = 0;
     DrRow origin = {0}, proof = {0};
@@ -270,13 +402,28 @@ static const char *dr_bind(const char *root, const char *common, const char *key
     if (dr_commit(root, tip, &proof, commit, deadline)) goto done;
     reason = "final-tip-required";
     if (cx_fmt(version_scope, sizeof version_scope, "%s/.claude/worktrees/v%s", root, version)) goto done;
-    if (!tx_eqz(origin.top, proof.top) &&
+    int evolved = tx_eqz(classification, "evolved-path");
+    int unshipped = tx_eqz(classification, "not-in-tip-history");
+    if ((unshipped || !tx_eqz(origin.top, proof.top)) &&
         (!tx_eqz(commit, tip) || (!tx_eqz(proof.top, root) && !tx_eqz(proof.top, version_scope)))) goto done;
-    reason = "original-content-drift";
-    if (!dr_preserved(root, &origin, tip, deadline)) goto done;
+    if (unshipped) {
+        reason = "verified-gate-set-partial";
+        if (!proof.full_gate) goto done;
+        reason = dr_unshipped(root, &origin, tip, deadline);
+        if (reason) goto done;
+    } else if (evolved) {
+        reason = dr_evolved(root, &origin, tip, evidence, sizeof evidence, deadline);
+        if (reason) goto done;
+    } else if (!dr_preserved(root, &origin, tip, deadline)) {
+        reason = "original-content-drift";
+        goto done;
+    }
     reason = "receipt-format";
     if (cx_fmt(body, sizeof body, "RETIRED\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s",
-               key, version, tip, verify, commit, proof.tree, origin.gate, origin.top) ||
+               key, version, tip, verify, commit, proof.tree, origin.gate, origin.top)) goto done;
+    size_t used = strlen(body);
+    if (((evolved || unshipped) && cx_fmt(body + used, sizeof body - used, "\t%s\t%s",
+                                         classification, evolved ? evidence : origin.tree)) ||
         sy_sha256_hex(body, strlen(body), digest) ||
         cx_fmt(line, cap, "%s\t%s\n", body, digest)) goto done;
     reason = 0;
@@ -291,7 +438,7 @@ static int dr_receipt_path(const char *common, const char *key, const char *tip,
 
 int dr_resolve(const char *root, const char *common, const char *version,
                const char *tip, const char *key, long deadline) {
-    char path[1300], verify[65], expected[2100];
+    char path[1300], verify[65], expected[6800], classification[32] = "exact";
     unsigned char *line = 0;
     int64_t n = 0;
     if (!dr_hex(key, 64) || !dr_hex(tip, 40) ||
@@ -299,11 +446,16 @@ int dr_resolve(const char *root, const char *common, const char *version,
     int rc = dr_read(path, &line, &n);
     if (rc <= 0) return rc;
     const char *row = (const char *)line;
-    int valid = n > 0 && row[n - 1] == '\n' && tx_fields(row, n - 1, '\t') == 10 &&
+    long fields = n > 0 ? tx_fields(row, n - 1, '\t') : 0;
+    int shape = fields == 10 || (fields == 12 &&
+        !dr_field(row, n - 1, 9, classification, sizeof classification) &&
+        (tx_eqz(classification, "evolved-path") || tx_eqz(classification, "not-in-tip-history")));
+    int valid = n > 0 && row[n - 1] == '\n' && shape &&
                 dr_one(row, n - 1, 0, "RETIRED") && dr_one(row, n - 1, 1, key) &&
                 dr_one(row, n - 1, 2, version) && dr_one(row, n - 1, 3, tip) &&
                 !dr_field(row, n - 1, 4, verify, sizeof verify) && dr_hex(verify, 64) &&
-                !dr_bind(root, common, key, verify, tip, expected, sizeof expected, version, deadline) &&
+                !dr_bind(root, common, key, verify, tip, expected, sizeof expected, version,
+                         classification, deadline) &&
                 tx_same(row, n, expected, strlen(expected));
     mm_free(line);
     return valid ? 1 : -1;
@@ -328,17 +480,21 @@ static int dr_root(const char *cwd, char *root, size_t cap, char *common,
 }
 
 int dr_retire(const char *cwd, int argc, char **argv) {
-    char owner[64], root[1024], common[1040], path[1300], mutex[1200], line[2100], version_ref[80];
-    const char *key = 0, *version = 0, *tip = 0, *verify = 0;
+    char owner[64], root[1024], common[1040], path[1300], mutex[1200], line[6800], version_ref[80];
+    const char *key = 0, *version = 0, *tip = 0, *verify = 0, *classification = 0;
     long deadline = sy_now_ms() + 52000;
     for (int i = 0; i + 1 < argc; i += 2) {
         if (!key && tx_eqz(argv[i], "--key")) key = argv[i + 1];
         else if (!version && tx_eqz(argv[i], "--version")) version = argv[i + 1];
         else if (!tip && tx_eqz(argv[i], "--tip")) tip = argv[i + 1];
         else if (!verify && tx_eqz(argv[i], "--verified-key")) verify = argv[i + 1];
+        else if (!classification && tx_eqz(argv[i], "--class")) classification = argv[i + 1];
         else return dr_refuse("arguments");
     }
-    if (argc != 8 || !key || !version || !tip || !verify ||
+    if (!classification) classification = "exact";
+    int unshipped = tx_eqz(classification, "not-in-tip-history");
+    if ((argc != 8 && argc != 10) || !key || !version || !tip || !verify ||
+        (!unshipped && !tx_eqz(classification, "exact") && !tx_eqz(classification, "evolved-path")) ||
         !dr_hex(key, 64) || !dr_hex(tip, 40) || !dr_hex(verify, 64) ||
         !*version || strlen(version) > 40 || strspn(version, "0123456789.") != strlen(version) ||
         strstr(version, "..") || cx_fmt(version_ref, sizeof version_ref, "v%s", version))
@@ -352,7 +508,8 @@ int dr_retire(const char *cwd, int argc, char **argv) {
         return dr_refuse("git-environment");
     if (!dr_root(cwd, root, sizeof root, common, sizeof common, deadline) ||
         !dr_tip(root, version, tip, deadline)) return dr_refuse("version-tip-mismatch");
-    const char *reason = dr_bind(root, common, key, verify, tip, line, sizeof line, version, deadline);
+    const char *reason = dr_bind(root, common, key, verify, tip, line, sizeof line, version,
+                                classification, deadline);
     if (reason) return dr_refuse(reason);
     if (dr_receipt_path(common, key, tip, path, sizeof path) ||
         cx_fmt(mutex, sizeof mutex, "%s/unisacc-deferred-retire.lock", common)) return dr_refuse("receipt-path");
@@ -367,7 +524,8 @@ int dr_retire(const char *cwd, int argc, char **argv) {
     int exists = dr_read(path, &prior, &n);
     if (exists < 0 || (exists && !tx_same((const char *)prior, n, line, strlen(line)))) reason = "receipt-conflict";
     else {
-        reason = dr_bind(root, common, key, verify, tip, line, sizeof line, version, deadline);
+        reason = dr_bind(root, common, key, verify, tip, line, sizeof line, version,
+                         classification, deadline);
         if (!reason && !dr_tip(root, version, tip, deadline)) reason = "version-tip-mismatch";
         if (!reason && !exists) {
             if (sy_write_atomic(path, line, strlen(line), 0600)) reason = "receipt-write";

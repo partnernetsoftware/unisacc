@@ -113,6 +113,96 @@ static int lost_path(char *tool, const char *root, char *tip, const char *first,
                  "original-content-drift") == 0;
 }
 
+static int class_case(char *tool, const char *root, const char *local, const char *common,
+                      char *tip, const char *base, const char *debt_tree, const char *proof_tree,
+                      char *kind, const char *gate_cmd, const char *refusal,
+                      const char *evidence, const char *name) {
+    char rows[8192], body[4096], key[65], verified[65], why[256], receipt_path[4096];
+    char *publish[] = {"git", "update-ref", (char *)version_ref, tip, 0};
+    if (!git(root, publish, 0) ||
+        cx_fmt(body, sizeof body, "%s\t900\t%s\tderive\tintegrator-derived\t%s\t%s\t%s",
+               "DEFERRED", root, debt_tree, base, name) || !receipt(rows, sizeof rows, zero, body, key))
+        return 0;
+    if (gate_cmd) {
+        size_t used = strlen(rows);
+        if (cx_fmt(body, sizeof body, "VERIFIED\t910\t%s\tderive\tVERIFY_DEFERRED_PASS\t%s\t%s\tverified_deferred_tree=%s cmd=%s",
+                   root, proof_tree, tip, debt_tree, gate_cmd) ||
+            !receipt(rows + used, sizeof rows - used, key, body, verified)) return 0;
+    } else if (cx_fmt(verified, sizeof verified, "%s", zero)) return 0;
+    if (cx_fmt(receipt_path, sizeof receipt_path, "%s/.git/unisacc-retired-%s-%s.tsv", root, key, tip) ||
+        sy_write_file(local, rows, strlen(rows), 0600) ||
+        sy_write_file(common, rows, strlen(rows), 0600)) return 0;
+    char *cmd[] = {tool, "deferred", "retire", "--key", key, "--version", "0.1.16",
+        "--tip", tip, "--verified-key", verified, "--class", kind, 0};
+    np_result r = {0};
+    int ok = !pc_run(cmd, root, 0, 8, &r, why, sizeof why, 1) &&
+        !r.timed_out && !r.residue && r.out;
+    if (refusal) {
+        char expected[192];
+        ok = ok && !cx_fmt(expected, sizeof expected, "DEFERRED_RETIRE\tREFUSE\treason=%s\n", refusal) &&
+            r.rc == 1 && strcmp(r.out, expected) == 0 && sy_exists(receipt_path) == 0;
+    } else {
+        size_t n = 0;
+        char *saved = cx_read(receipt_path, &n);
+        char expected[160];
+        ok = ok && !r.rc && strstr(r.out, "\tstatus=recorded\n") && saved &&
+            !cx_fmt(expected, sizeof expected, "\t%s\t%s\t", kind, evidence) && strstr(saved, expected) &&
+            board(root, key);
+        mm_free(saved);
+    }
+    if (!ok && r.out) printf("%s", r.out);
+    pc_free(&r);
+    ok = ok && same_file(local, rows) && same_file(common, rows);
+    printf("%s\tcheck-deferral-retired.%s\n", ok ? "PASS" : "FAIL", name);
+    return ok;
+}
+
+static int expanded(char *tool, const char *root, const char *tracked, const char *local,
+                    const char *common, char first[41], char tip[41], char tree[41]) {
+    const char *full = "sh ./unisacc.com tools/derive.cx -- --check";
+    char later_tree[41], omitted_tree[41], stray_tree[41], mixed_tree[41], later[41], omitted[41], recreated[41];
+    char cacheinfo[96];
+    char *stage[] = {"git", "add", "landed.txt", 0};
+    char *read[] = {"git", "write-tree", 0};
+    char *remove[] = {"git", "rm", "--cached", "-q", "landed.txt", 0};
+    char *add_link[] = {"git", "update-index", "--add", "--cacheinfo", cacheinfo, 0};
+    char *ignore_links[] = {"git", "config", "diff.ignoreSubmodules", "all", 0};
+    char *commit[] = {"git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+        "commit-tree", later_tree, "-p", tip, "-m", "path evolved", 0};
+    int ok = 0;
+    ok += class_case(tool, root, local, common, tip, first, tree, tree,
+                     "not-in-tip-history", full, "debt-tree-in-tip-history", 0, "n-refuses-shipped-tree");
+    ok += class_case(tool, root, local, common, tip, first, tree, tree,
+                     "not-in-tip-history", 0, "missing-verified", 0, "n-requires-verified");
+    ok += class_case(tool, root, local, common, tip, first, tree, tree, "not-in-tip-history",
+                     "sh ./unisacc.com tools/derive.cx -- --check --only doc-links",
+                     "verified-gate-set-partial", 0, "n-refuses-partial-gate");
+    if (sy_write_file(tracked, "evolved fixture content\n", 24, 0600) ||
+        !git(root, stage, 0) || !git(root, read, later_tree) || !git(root, commit, later) ||
+        sy_write_file(tracked, "unlanded fixture content\n", 25, 0600) ||
+        !git(root, stage, 0) || !git(root, read, stray_tree) ||
+        !git(root, remove, 0) || !git(root, read, omitted_tree)) return ok;
+    commit[6] = omitted_tree; commit[8] = later; commit[10] = "path deleted";
+    if (!git(root, commit, omitted)) return ok;
+    commit[6] = later_tree; commit[8] = omitted; commit[10] = "path recreated";
+    if (!git(root, commit, recreated) || !git(root, stage, 0) ||
+        cx_fmt(cacheinfo, sizeof cacheinfo, "160000,%s,external", tip) ||
+        !git(root, add_link, 0) || !git(root, read, mixed_tree) || !git(root, ignore_links, 0)) return ok;
+    ok += class_case(tool, root, local, common, later, first, tree, later_tree,
+                     "evolved-path", full, 0, tip, "e-finds-first-parent-blob");
+    ok += class_case(tool, root, local, common, later, first, stray_tree, later_tree,
+                     "evolved-path", full, "evolved-blob-not-landed", 0, "e-refuses-unlanded-blob");
+    ok += class_case(tool, root, local, common, omitted, first, tree, omitted_tree,
+                     "evolved-path", full, "evolved-tip-path-missing", 0, "e-refuses-deleted-tip-path");
+    ok += class_case(tool, root, local, common, recreated, first, tree, later_tree,
+                     "evolved-path", full, "evolved-blob-not-landed", 0, "e-refuses-recreated-path");
+    ok += class_case(tool, root, local, common, later, first, mixed_tree, later_tree,
+                     "evolved-path", full, "evolved-original-not-blob", 0, "e-refuses-hidden-gitlink");
+    ok += class_case(tool, root, local, common, later, first, stray_tree, later_tree,
+                     "not-in-tip-history", full, 0, stray_tree, "n-accepts-unshipped-staged-tree");
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2 || argv[1][0] != '/') return 2;
     char root[4096], tracked[4096];
@@ -186,8 +276,9 @@ int main(int argc, char **argv) {
     mm_free(saved);
     printf("%s\tcheck-deferral-retired.recorded-and-counted-once\n", recorded ? "PASS" : "FAIL");
     printf("%s\tcheck-deferral-retired.replay-idempotent\n", replay ? "PASS" : "FAIL");
+    int extra = expanded(argv[1], root, tracked, local, common, first, tip, tree);
     if (sy_remove_all(root)) return 2;
-    int failed = (absent != 0) + (tampered != 0) + (corrupt != 0) + (unlanded != 0) + !recorded + !replay;
-    printf("CHECK_DEFERRAL_RETIRED\tok=%d\tfailed=%d\n", 6 - failed, failed);
+    int failed = (absent != 0) + (tampered != 0) + (corrupt != 0) + (unlanded != 0) + !recorded + !replay + (9 - extra);
+    printf("CHECK_DEFERRAL_RETIRED\tok=%d\tfailed=%d\n", 15 - failed, failed);
     return failed != 0;
 }
