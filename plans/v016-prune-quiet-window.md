@@ -7,7 +7,7 @@
 先暂停调度新的 chain-run、bg-candidate、prerun 及预热子进程，等在途生产者退出。集成者持有整个静默窗口。已有验收租约由属主在读者完成后移除，或等其过期。工具会对每个完整快照持有对应写锁，复核引用类别、冻结行、租约和生产者，并在删除后再探一次生产者。
 
 ```sh
-REPO=/home/devali/repos/unisacc
+REPO=~/repos/unisacc
 TOOLROOT="$REPO/.claude/worktrees/v0.1.16"
 CACHE="$(realpath "$HOME/.cache/unisacc")"
 TARGET_BYTES=21539260990

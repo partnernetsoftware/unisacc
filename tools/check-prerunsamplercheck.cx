@@ -1,0 +1,60 @@
+/* Exercise the sampler helpers with a disposable process, peak file and launcher. */
+#pragma cx use cxlib.ckrun
+#pragma cx use dv.prerunsamplercheck
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+
+static void check_process(void) {
+    pid_t self = getpid();
+    ckk_ok(sampler_fixture_ppid(self) == (long)getppid(), "ppid-matches-live-process");
+    ckk_ok(sampler_fixture_ppid(-1) == -1, "ppid-missing-process");
+    ckk_ok(!sampler_fixture_gone_within(self, 0), "live-process-is-not-gone");
+
+    pid_t child = fork();
+    if (child == 0) _exit(0);
+    int gone = child > 0 && sampler_fixture_gone_within(child, 1000);
+    ckk_ok(gone, "exited-child-is-gone");
+    if (child > 0 && !gone) (void)waitpid(child, 0, WNOHANG);
+}
+
+int main(void) {
+    char scratch[SAMPLER_PATH_CAP];
+    PrerunSamplerFixture f = {0};
+    char plan[SAMPLER_PATH_CAP], peak[SAMPLER_PATH_CAP], launcher[SAMPLER_PATH_CAP];
+    const char peak_data[] = "pid=123\tsamples=7\n";
+    const char launcher_data[] = "#!/bin/sh\nprintf '%s\\n' \"$PSC_SAMPLER_TOKEN\" \"$@\"\n";
+
+    if (sy_mkdtemp(sy_tmpdir(), "psc-", scratch, sizeof scratch)) return 2;
+    if (cx_fmt(f.cwd, sizeof f.cwd, "%s/sampler root", scratch) ||
+        cx_fmt(f.work, sizeof f.work, "%s/window dir", f.cwd) ||
+        cx_fmt(f.mock, sizeof f.mock, "%s/mock runner", f.work) ||
+        cx_fmt(plan, sizeof plan, "%s/plan", f.work) ||
+        cx_fmt(peak, sizeof peak, "%s/strict-W0000.tsv.peak", plan) ||
+        cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", f.cwd) ||
+        sy_mkdir_all(plan, 0700) ||
+        cx_write(peak, peak_data, sizeof peak_data - 1) ||
+        cx_write(launcher, launcher_data, sizeof launcher_data - 1)) {
+        (void)sy_remove_all(scratch);
+        return 2;
+    }
+
+    check_process();
+    ckk_ok(sampler_fixture_peak_number(&f, "pid=") == 123 &&
+           sampler_fixture_peak_number(&f, "samples=") == 7, "read-pid-and-sample-count");
+    ckk_ok(sampler_fixture_peak_number(&f, "missing=") == -1, "peak-missing-key");
+
+    char cmd[8192], out[4096], expected[4096];
+    sampler_fixture_run_cmd(&f, "PSC_SAMPLER_TOKEN=fixture", cmd, sizeof cmd);
+    int formatted = cx_fmt(expected, sizeof expected,
+        "fixture\n%s/tools/prerun-drive.cx\n--\nrun\n--root\n%s\n--out\n%s\n--mock-runner\n%s\n--max-retries\n1\n",
+        f.cwd, f.work, plan, f.mock);
+    ckk_ok(!formatted && ckk_sh("check-prerunsamplercheck", cmd, out, sizeof out) == 0 &&
+           !strcmp(out, expected), "run-command-passes-environment-and-exact-arguments");
+
+    int cleanup = sy_remove_all(scratch);
+    ckk_ok(cleanup == 0, "remove-fixture");
+    int failed, total = ckk_okcount(&failed);
+    printf("CHECK_PRERUNSAMPLERCHECK\tok=%d\tfailed=%d\n", total - failed, failed);
+    return failed ? 1 : 0;
+}

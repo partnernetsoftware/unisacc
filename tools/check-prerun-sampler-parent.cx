@@ -12,68 +12,21 @@
  * Ends: CHECK_PRERUN_SAMPLER_PARENT<TAB>ok=N<TAB>failed=M */
 #pragma cx use cxlib.ckassert
 #pragma cx use cxlib.ckrun
+#pragma cx use dv.prerunsamplercheck
 #pragma cx use cxlib.sessionroot
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use sys.posix
 #pragma cx use sys.time
-#pragma cx use mem.bytes
-#pragma cx use mem.heap
 
 #define PW 4400
 #define OUT 32768
 
-static int has(const char *s, const char *needle) {
-    if (!s) return 0;
-    size_t sl = strlen(s), nl = strlen(needle);
-    for (size_t i = 0; i + nl <= sl; i++) if (mm_same(s + i, needle, nl)) return 1;
-    return 0;
-}
 static int refuse(const char *why) {
     printf("CHECK_PRERUN_SAMPLER_PARENT\tREFUSE\treason=%s\n", why);
     return 2;
 }
-static long num_after(const char *s, const char *key) {
-    if (!s) return -1;
-    size_t sl = strlen(s), kl = strlen(key);
-    for (size_t i = 0; i + kl <= sl; i++) if (mm_same(s + i, key, kl)) {
-        long v = 0; size_t q = i + kl; int d = 0;
-        while (q < sl && s[q] >= '0' && s[q] <= '9') { v = v * 10 + (s[q++] - '0'); d++; }
-        return d ? v : -1;
-    }
-    return -1;
-}
-static int alive(long pid) { return pid > 0 && kill((pid_t)pid, 0) == 0; }
-static int gone_within(long pid, long ms) {
-    long end = sy_now_ms() + ms;
-    for (;;) {
-        int st = 0;
-        (void)waitpid((pid_t)pid, &st, WNOHANG); /* only reaps if it is our child: harmless otherwise */
-        if (!alive(pid)) return 1;
-        /* a zombie of a foreign parent still answers kill 0: look at /proc state */
-        char p[64]; size_t n = 0;
-        cx_fmt(p, sizeof p, "/proc/%ld/stat", pid);
-        char *b = (char *)cx_read(p, &n);
-        if (b) { const char *c = b; int zombie = 0; for (size_t i = 0; i + 4 < n; i++) if (b[i] == ')' && b[i + 1] == ' ' && b[i + 2] == 'Z') { zombie = 1; break; } (void)c; free(b); if (zombie) return 1; }
-        else return 1;
-        if (sy_now_ms() >= end) return 0;
-        sy_sleep_ms(100);
-    }
-}
-static long ppid_of(long pid) {
-    char p[64]; size_t n = 0;
-    cx_fmt(p, sizeof p, "/proc/%ld/stat", pid);
-    char *b = (char *)cx_read(p, &n);
-    if (!b) return -1;
-    long v = -1;
-    for (size_t i = 0; i + 4 < n; i++) if (b[i] == ')' && b[i + 1] == ' ') { v = num_after(b + i + 4, ""); break; }
-    free(b);
-    return v;
-}
-
-typedef struct { char cwd[PW], work[PW], mock[PW], ids[PW]; } Fx;
-
-static int setup(Fx *f, const char *tag, int sleep_s) {
+static int setup(PrerunSamplerFixture *f, const char *tag, int sleep_s) {
     char base[PW], p[PW];
     if (!getcwd(f->cwd, sizeof f->cwd)) return 1;
     if (sr_default("check-prerun-sampler-parent", base, sizeof base) || (mkdir(base, 0700) != 0 && errno != EEXIST)) return 1;
@@ -93,27 +46,6 @@ static int setup(Fx *f, const char *tag, int sleep_s) {
     cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 0", f->cwd, f->cwd, f->ids, p);
     return ckk_sh("check-prerun-sampler-parent", cmd, out, OUT) != 0;
 }
-static void run_cmd(const Fx *f, const char *envpre, char *cmd, size_t cap) {
-    cx_fmt(cmd, cap, "%s sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- run --root '%s' --out '%s/plan' --mock-runner '%s' --max-retries 1",
-           envpre, f->cwd, f->cwd, f->work, f->work, f->mock);
-}
-static long pid_from_peak(const Fx *f) {
-    char p[PW]; size_t n = 0;
-    cx_fmt(p, sizeof p, "%s/plan/strict-W0000.tsv.peak", f->work);
-    char *b = (char *)cx_read(p, &n);
-    long v = b ? num_after(b, "pid=") : -1;
-    free(b);
-    return v;
-}
-static long samples_from_peak(const Fx *f) {
-    char p[PW]; size_t n = 0;
-    cx_fmt(p, sizeof p, "%s/plan/strict-W0000.tsv.peak", f->work);
-    char *b = (char *)cx_read(p, &n);
-    long v = b ? num_after(b, "samples=") : -1;
-    free(b);
-    return v;
-}
-
 int main(int argc, char **argv) {
     int mut = 0, part = 2; /* this tool is the parent-death half; tools/check-prerun-sampler-lifecycle.cx is the other */
     for (int i = 1; i < argc; i++) {
@@ -123,25 +55,25 @@ int main(int argc, char **argv) {
         else printf("CHECK_PRERUN_SAMPLER_PARENT\tNOTE\tignored-argument=%s\n", argv[i]);
     }
     char cmd[8192], out[OUT];
-    Fx f;
+    PrerunSamplerFixture f;
     int rc = 0;
     long pid = -1;
     /* normal */
     if (part != 2) {
     if (setup(&f, "n", 2)) return refuse("setup-normal");
-    run_cmd(&f, "UNISACC_PRERUN_DISK_INTERVAL_MS=500", cmd, sizeof cmd);
+    sampler_fixture_run_cmd(&f, "UNISACC_PRERUN_DISK_INTERVAL_MS=500", cmd, sizeof cmd);
     rc = ckk_sh("check-prerun-sampler-parent", cmd, out, OUT);
-    pid = pid_from_peak(&f);
-    ck(rc == 0 && pid > 0 && (has(out, "sampler=reaped") || has(out, "sampler=exited-before-stop")) && gone_within(pid, mut ? 0 : 3000),
+    pid = sampler_fixture_peak_number(&f, "pid=");
+    ck(rc == 0 && pid > 0 && (ckk_has(out, OUT, "sampler=reaped") || ckk_has(out, OUT, "sampler=exited-before-stop")) && sampler_fixture_gone_within(pid, mut ? 0 : 3000),
        "normal: the window passes, the sampler is reaped and its pid is gone");
     sy_remove_all(f.work);
     /* self-timeout */
     if (setup(&f, "t", 3)) return refuse("setup-timeout");
-    run_cmd(&f, "UNISACC_PRERUN_SAMPLER_MAX_S=1", cmd, sizeof cmd);
+    sampler_fixture_run_cmd(&f, "UNISACC_PRERUN_SAMPLER_MAX_S=1", cmd, sizeof cmd);
     rc = ckk_sh("check-prerun-sampler-parent", cmd, out, OUT);
-    pid = pid_from_peak(&f);
-    long smp = samples_from_peak(&f);
-    ck(rc == 0 && smp >= 1 && smp <= (mut ? 0 : 3) && pid > 0 && gone_within(pid, mut ? 0 : 3000),
+    pid = sampler_fixture_peak_number(&f, "pid=");
+    long smp = sampler_fixture_peak_number(&f, "samples=");
+    ck(rc == 0 && smp >= 1 && smp <= (mut ? 0 : 3) && pid > 0 && sampler_fixture_gone_within(pid, mut ? 0 : 3000),
        "self-timeout: a sampler capped at 1 s stops sampling by itself on a 3 s window and is gone, the window still passes");
     sy_remove_all(f.work);
     }
@@ -150,14 +82,14 @@ int main(int argc, char **argv) {
     if (setup(&f, "p", 8)) return refuse("setup-parent");
     {
         char bg[8300];
-        run_cmd(&f, "UNISACC_PRERUN_DISK_INTERVAL_MS=500", cmd, sizeof cmd);
+        sampler_fixture_run_cmd(&f, "UNISACC_PRERUN_DISK_INTERVAL_MS=500", cmd, sizeof cmd);
         cx_fmt(bg, sizeof bg, "( %s > '%s/bg.out' 2>&1 & )", cmd, f.work);
         ckk_sh("check-prerun-sampler-parent", bg, out, OUT);
         long spid = -1;
-        for (int k = 0; k < 60 && spid < 0; k++) { sy_sleep_ms(250); spid = pid_from_peak(&f); }
-        long par = spid > 0 ? ppid_of(spid) : -1;
+        for (int k = 0; k < 60 && spid < 0; k++) { sy_sleep_ms(250); spid = sampler_fixture_peak_number(&f, "pid="); }
+        long par = spid > 0 ? sampler_fixture_ppid(spid) : -1;
         int killed = par > 1 && kill((pid_t)par, SIGKILL) == 0;
-        ck(spid > 0 && killed && gone_within(spid, mut ? 0 : 4000),
+        ck(spid > 0 && killed && sampler_fixture_gone_within(spid, mut ? 0 : 4000),
            "parent-kill: after a kill -9 of the sampler's parent only, the sampler exits by itself within 4 s");
         /* the orphaned mock window child sleeps 8 s and ends alone */
     }
@@ -167,12 +99,12 @@ int main(int argc, char **argv) {
     if (part != 2) {
     /* blocked: the second disk sample blocks for 60 s */
     if (setup(&f, "b", 3)) return refuse("setup-blocked");
-    run_cmd(&f, "UNISACC_PRERUN_DISK_INTERVAL_MS=500 UNISACC_PRERUN_SAMPLER_MAX_S=2 UNISACC_PRERUN_SAMPLER_STALL_MS=60000", cmd, sizeof cmd);
+    sampler_fixture_run_cmd(&f, "UNISACC_PRERUN_DISK_INTERVAL_MS=500 UNISACC_PRERUN_SAMPLER_MAX_S=2 UNISACC_PRERUN_SAMPLER_STALL_MS=60000", cmd, sizeof cmd);
     long t0 = sy_now_ms();
     rc = ckk_sh("check-prerun-sampler-parent", cmd, out, OUT);
     long took = sy_now_ms() - t0;
-    pid = pid_from_peak(&f);
-    ck(rc == 0 && took < (mut ? 1000 : 40000) && pid > 0 && gone_within(pid, mut ? 0 : 3000),
+    pid = sampler_fixture_peak_number(&f, "pid=");
+    ck(rc == 0 && took < (mut ? 1000 : 40000) && pid > 0 && sampler_fixture_gone_within(pid, mut ? 0 : 3000),
        "blocked: a sample blocked for 60 s does not hold the window, stop kills and reaps it, the window passes");
     sy_remove_all(f.work);
     }
@@ -180,15 +112,15 @@ int main(int argc, char **argv) {
     if (setup(&f, "w", 10)) return refuse("setup-watchdog");
     {
         char bg[8300];
-        run_cmd(&f, "UNISACC_PRERUN_DISK_INTERVAL_MS=500 UNISACC_PRERUN_SAMPLER_MAX_S=2 UNISACC_PRERUN_SAMPLER_STALL_MS=60000", cmd, sizeof cmd);
+        sampler_fixture_run_cmd(&f, "UNISACC_PRERUN_DISK_INTERVAL_MS=500 UNISACC_PRERUN_SAMPLER_MAX_S=2 UNISACC_PRERUN_SAMPLER_STALL_MS=60000", cmd, sizeof cmd);
         cx_fmt(bg, sizeof bg, "( %s > '%s/bg.out' 2>&1 & )", cmd, f.work);
         ckk_sh("check-prerun-sampler-parent", bg, out, OUT);
         long spid = -1;
-        for (int k = 0; k < 60 && spid < 0; k++) { sy_sleep_ms(250); spid = pid_from_peak(&f); }
+        for (int k = 0; k < 60 && spid < 0; k++) { sy_sleep_ms(250); spid = sampler_fixture_peak_number(&f, "pid="); }
         sy_sleep_ms(1000); /* let the sampler enter the blocked second sample */
-        long par = spid > 0 ? ppid_of(spid) : -1;
+        long par = spid > 0 ? sampler_fixture_ppid(spid) : -1;
         int killed = par > 1 && kill((pid_t)par, SIGKILL) == 0;
-        ck(spid > 0 && killed && gone_within(spid, mut ? 0 : 8000),
+        ck(spid > 0 && killed && sampler_fixture_gone_within(spid, mut ? 0 : 8000),
            "blocked-parent-kill: a blocked sampler whose parent died is ended by its watchdog within 8 s");
     }
     sy_sleep_ms(500);

@@ -12,6 +12,8 @@
  *   8. real-commit-unrelated-zero-overhead real `git commit` on notes.txt succeeds with no derive node planned
  *   9. fail-safe-unavailable-allows       broken tools/derive.cx prints DERIVE_GATE_UNAVAILABLE warning and allows commit (rc 0)
  *  10. table-index-new-tool-real-commit   real `git commit` adding tools/ with ignored build/product-map.tsv: check- tool passes, reader tool blocks until table-index recomputed and staged
+ * Chain-ready tip receipts: two standalone VERIFY_TIP_PASS rows and rehashed malformed variants.
+ * Run these cases alone with -- --verify-tip-ready.
  * Last line: CHECK_PRECOMMIT_DERIVE<TAB>ok=N<TAB>failed=M<TAB>ms=T (rc 0 only when failed=0). */
 #pragma unisa use cxlib.ckassert
 #pragma unisa use cxlib.ckrun
@@ -63,6 +65,91 @@ static void cpd_sh(const char *cmd, char *out) {
         fprintf(stderr, "check-precommit-derive: setup failed:\n%s\n", out);
         cpd_abort("setup-sh");
     }
+}
+
+static int cpd_tip_rows(const char *top, const char *head, const char *tree,
+                        const char *second_gate, const char *second_tree, const char *second_cmd,
+                        const char *local, const char *common) {
+    const char *gates[] = {"derive", second_gate};
+    const char *trees[] = {tree, second_tree};
+    const char *commands[] = {"sh ./unisacc.com tools/derive.cx -- --check", second_cmd};
+    char prior[65], ledger[4800];
+    long used = 0;
+    memset(prior, '0', 64);
+    prior[64] = 0;
+    for (int row = 0; row < 2; row++) {
+        char body[2200], preimage[2400], digest[65];
+        if (cx_fmt(body, sizeof body,
+                   "VERIFIED\t%d\t%s\t%s\tVERIFY_TIP_PASS\t%s\t%s\tverified_deferred_tree=%s cmd=%s",
+                   1700000200 + row, top, gates[row], trees[row], head, trees[row], commands[row]) ||
+            cx_fmt(preimage, sizeof preimage, "%s\t%s", prior, body) ||
+            sy_sha256_hex(preimage, strlen(preimage), digest) ||
+            cx_fmt(ledger + used, sizeof ledger - used, "%s\t%s\n", body, digest))
+            return -1;
+        used += strlen(ledger + used);
+        if (tx_copy(prior, sizeof prior, digest, 64)) return -1;
+    }
+    return sy_write_file(local, ledger, used, 0600) || sy_write_file(common, ledger, used, 0600);
+}
+
+static void cpd_verify_tip_ready(void) {
+    const char *tag = "check-precommit-derive";
+    const char *git_env = "env -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE "
+                          "-u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_NAMESPACE";
+    const char *genall = "sh ./unisacc.com tools/gen-all-check.cx -- --root .";
+    char dir[1024], top[1024], quoted[2100], build[1200], local[1200], common[1200];
+    char cmd[8192], out[CPD_OUT], tree[41], head[41], short_tree[41], nonhex_tree[41];
+    if (sy_mkdtemp(sy_tmpdir(), "cpd-verify-tip-", dir, sizeof dir)) {
+        ck(0, "verify-tip-ready-fixture-directory");
+        return;
+    }
+    long deadline = sy_now_ms() + 28000;
+    if (sy_realpath(dir, top, sizeof top) <= 0 || ckk_shq(quoted, sizeof quoted, top) ||
+        cx_fmt(build, sizeof build, "%s/build", top) || sy_mkdir(build, 0700) ||
+        cx_fmt(local, sizeof local, "%s/deferred-gates.tsv", build) ||
+        cx_fmt(common, sizeof common, "%s/.git/unisacc-deferred-gates.tsv", top) ||
+        cx_fmt(cmd, sizeof cmd,
+               "%s git -C %s init -q -b v0.1.16 --template= && "
+               "%s git -C %s -c user.name=fixture -c user.email=fixture@example.invalid "
+               "-c core.hooksPath=/dev/null -c commit.gpgsign=false commit -qm fixture --allow-empty && "
+               "%s git -C %s log -1 --format='%%T%%x09%%H'",
+               git_env, quoted, git_env, quoted, git_env, quoted) ||
+        ckk_sh_t(tag, cmd, out, sizeof out, 8) || strlen(out) != 82 || out[40] != '\t' ||
+        tx_copy(tree, sizeof tree, out, 40) || tx_copy(head, sizeof head, out + 41, 40) ||
+        tx_copy(short_tree, sizeof short_tree, tree, 39) ||
+        tx_copy(nonhex_tree, sizeof nonhex_tree, tree, 40) ||
+        /* Bind the reader's Git subprocesses to the fixture, including queries
+         * in the status judge that run in the tool's own working directory. */
+        cx_fmt(cmd, sizeof cmd,
+               "%s GIT_DIR=%s/.git GIT_WORK_TREE=%s sh ./unisacc.com tools/chain-ready.cx -- --repo %s --only 1-rev 2>&1",
+               git_env, quoted, quoted, quoted)) {
+        ck(0, "verify-tip-ready-fixture-setup");
+    } else {
+        nonhex_tree[0] = 'g';
+        const char *names[] = {"verify-tip-ready-valid-pair", "verify-tip-ready-bad-command",
+                               "verify-tip-ready-bad-tree-width", "verify-tip-ready-bad-tree-hex",
+                               "verify-tip-ready-bad-gate"};
+        const char *trees[] = {tree, tree, short_tree, nonhex_tree, tree};
+        for (int i = 0; i < 5; i++) {
+            const char *gate = i == 4 ? "ratchets" : "genall";
+            const char *command = i == 1 ? "sh ./unisacc.com tools/gen-all-check.cx -- --rooT ." : genall;
+            long remaining = (deadline - sy_now_ms()) / 1000;
+            if (remaining < 1 || cpd_tip_rows(top, head, tree, gate, trees[i], command, local, common)) {
+                ck(0, names[i]);
+                continue;
+            }
+            int rc = ckk_sh_t(tag, cmd, out, sizeof out, (int)remaining);
+            printf("VERIFY_TIP_READY_CASE\t%s\trc=%d\n%s", names[i], rc, out);
+            if (i == 0)
+                ck(rc == 0 && ckk_has(out, sizeof out, "1-rev\tPASS\t") &&
+                   ckk_has(out, sizeof out, "READY\tyes\tfailed=none\t"), names[i]);
+            else
+                ck(rc == 1 && ckk_has(out, sizeof out,
+                                      "1-rev\tFAIL\tdeferred-gates-tampered: invalid VERIFY_TIP row at line 2 ") &&
+                   ckk_has(out, sizeof out, "READY\tno\tfailed=1-rev\t"), names[i]);
+        }
+    }
+    if (sy_remove_all(dir)) ck(0, "verify-tip-ready-fixture-cleanup");
 }
 
 static int cpd_r1b_prep(const char *cwd, const char *rep, char *out) {
@@ -556,6 +643,13 @@ static int cpd_lane_sync(const char *entry, int alias) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && tx_eqz(argv[1], "--verify-tip-ready")) {
+        long t0 = sy_now_ms();
+        cpd_verify_tip_ready();
+        printf("CHECK_PRECOMMIT_DERIVE\tok=%d\tfailed=%d\tms=%ld\n",
+               ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+        return ck_failures() ? 1 : 0;
+    }
     if (argc > 1 && (tx_eqz(argv[1], "--lane-sync") || tx_eqz(argv[1], "--lane-sync-owner-alias")))
         return cpd_lane_sync(argc == 3 && argv[2][0] == '/' ? argv[2] : 0, tx_eqz(argv[1], "--lane-sync-owner-alias"));
     if (argc > 1 && tx_eqz(argv[1], "--verified-row"))
@@ -571,6 +665,7 @@ int main(int argc, char **argv) {
     const char *base_td = (td && td[0] == '/') ? td : "/tmp";
     setvbuf(stdout, 0, _IONBF, 0);
 
+    cpd_verify_tip_ready();
     if (!getcwd(cwd, sizeof cwd)) cpd_abort("cwd");
     if (cx_fmt(work, sizeof work, "%s/check-precommit-derive-%d", base_td, (int)getpid())) cpd_abort("work");
     cpd_mk(work);
