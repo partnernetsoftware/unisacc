@@ -7,6 +7,10 @@
  * probe all producer PIDs, acquire the snapshot writer lock, recheck that no
  * freeze or lease exists, and require an eligible complete reference class.
  * Re-probe producer PIDs after each delete and abort on change.
+ * Producer names: chain-run, bg-candidate, prerun-drive, prerun-run,
+ * prerun-prewarm, and other prerun wrappers. The prewarm can still read
+ * release cache inputs before a runner takes its lock. A devsvc git commit
+ * is not a cache reader. Actual producer children are probed on their own.
  * --include-published-old adds referenced old published snapshots to the plan.
  * Retention preserves individual pins and leaves parent sentinels in place.
  * Execute requires clean main freeze state and a reachable, empty accept-tree registry.
@@ -822,42 +826,89 @@ static int snapshot_class(const char *snap, const char *name, const char *path,
     return held_partial(snap, name, fd);
 }
 
-static int producer_arg(const char *s) {
-    const char *name = strrchr(s, '/');
-    name = name ? name + 1 : s;
-    const char *tools[] = {"chain-run", "prerun", "prerun-drive", "prerun-run", "bg-candidate"};
-    for (int i = 0; i < sizeof tools / sizeof tools[0]; i++) {
-        long n = strlen(tools[i]);
-        if (!strncmp(name, tools[i], n) && (!name[n] || name[n] == '.' || name[n] == '-')) return 1;
+static const char *arg_leaf(const char *arg) {
+    const char *slash = strrchr(arg, '/');
+    return slash ? slash + 1 : arg;
+}
+
+static int tool_stem(const char *leaf, const char *stem) {
+    long n = strlen(stem);
+    return !strncmp(leaf, stem, n) && (!leaf[n] || leaf[n] == '.' || leaf[n] == '-');
+}
+
+static int commit_args(const char *args, long n, long at) {
+    if (at < n && !strcmp(args + at, "--")) at += 3;
+    if (at >= n || strcmp(args + at, "git")) return 0;
+    at += 4;
+    return at < n && !strcmp(args + at, "commit");
+}
+
+static const char *producer_class(const char *cmd, long n) {
+    const char *classes[] = {
+        "chain-run", "bg-candidate", "prerun-prewarm", "prerun-drive", "prerun-run", "prerun"
+    };
+    for (long at = 0; at < n; at += strlen(cmd + at) + 1) {
+        const char *name = arg_leaf(cmd + at);
+        if (tool_stem(name, "devsvc") && commit_args(cmd, n, at + strlen(cmd + at) + 1)) return 0;
+        for (int i = 0; i < sizeof classes / sizeof classes[0]; i++) {
+            if (tool_stem(name, classes[i])) return classes[i];
+        }
     }
     return 0;
 }
 
-/* No substitute for a maintained quiet window: this is an observed PID set.
- * Probe the real producer command lines again after each complete removal. */
+static void busy_row(const char *pid, const char *kind, const unsigned char *cmd, long n) {
+    char preview[81];
+    long len = n < 80 ? n : 80;
+    while (len > 0 && !cmd[len - 1]) len--;
+    for (long i = 0; i < len; i++) {
+        unsigned char c = cmd[i];
+        preview[i] = !c ? ' ' : (c >= 32 && c <= 126 ? c : '?');
+    }
+    preview[len] = 0;
+    printf("MAINTENANCE_BUSY\tpid=%s\tprobe=%s\tcmdline=%s\n", pid, kind, preview);
+}
+
+/* Report every match in the bounded scan. A read failure is a refusal.
+ * Re-probe the live PID set after each complete removal. */
 static int quiet_producers(void) {
     sy_dir_t proc;
-    if (sy_dir_open(&proc, "/proc")) return 0;
-    int next = 0, quiet = 1;
-    while (quiet && (next = sy_dir_next(&proc)) == 1) {
+    if (sy_dir_open(&proc, "/proc")) {
+        puts("MAINTENANCE_PROBE_REFUSE\tprobe=proc-open");
+        return 0;
+    }
+    int next = 0, quiet = 1, visited = 0;
+    while ((next = sy_dir_next(&proc)) == 1) {
         if (strlen(proc.name) != strspn(proc.name, "0123456789")) continue;
         char path[128];
-        if (sy_now_ms() >= ending ||
-            cx_fmt(path, sizeof path, "/proc/%s/cmdline", proc.name)) { quiet = 0; break; }
+        if (++visited > 8192 || sy_now_ms() >= ending ||
+            cx_fmt(path, sizeof path, "/proc/%s/cmdline", proc.name)) {
+            puts("MAINTENANCE_PROBE_REFUSE\tprobe=proc-scan-bound");
+            quiet = 0;
+            break;
+        }
         unsigned char *cmd = 0;
         int64_t n = 0;
         int rc = sy_read_file(path, &cmd, &n, 2 << 20);
         if (rc == -ENOENT || rc == -ESRCH) continue;
-        if (rc || !cmd) quiet = 0;
-        for (long i = 0; quiet && i < n; i += strlen((char *)cmd + i) + 1) {
-            if (producer_arg((char *)cmd + i)) {
-                printf("MAINTENANCE_BUSY\tpid=%s\n", proc.name);
+        if (rc || !cmd) {
+            printf("MAINTENANCE_PROBE_REFUSE\tpid=%s\tprobe=cmdline-unreadable\trc=%d\n",
+                   proc.name, rc);
+            quiet = 0;
+        } else {
+            const char *kind = producer_class((const char *)cmd, n);
+            if (kind) {
+                busy_row(proc.name, kind, cmd, n);
                 quiet = 0;
             }
         }
         mm_free(cmd);
     }
-    return !sy_dir_close(&proc) && quiet && next == 0;
+    if (sy_dir_close(&proc) || next < 0) {
+        puts("MAINTENANCE_PROBE_REFUSE\tprobe=proc-directory");
+        return 0;
+    }
+    return quiet && next == 0;
 }
 
 static int refresh_complete_class(const char *snap, const char *path, const char *name,
