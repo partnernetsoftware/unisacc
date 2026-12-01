@@ -1,0 +1,471 @@
+/* Release cache inventory and default dry-run retention plan.
+ *   release-cache-retain --list REPO CACHE [chains|prerun|e3cache]
+ *   release-cache-retain --prune [--dry-run|--execute] REPO CACHE [chains|prerun|e3cache]
+ * Execute requires clean main freeze state and a reachable, empty accept-tree registry.
+ * Only complete, unpinned preruns with an existing writer lock are deletable.
+ * The chain supervisor's locks do not cover the background starter's writes.
+ *   release-cache-retain --disk REPO PATH
+ * Apparent bytes use lstat; symlinks are never followed during traversal.
+ * Git publication/evidence advice is from committed facts and matching local tags.
+ * Incomplete inventory exits nonzero. Partition by family to stay within the scan bound.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use sysx.processcore
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.releaseversion
+
+#define LIMIT 256
+#define CAP 4400
+
+typedef struct {
+    char version[24];
+    int evidence, published, newest;
+} Release;
+
+typedef struct {
+    long long bytes;
+    long mtime;
+    int pinned, foreign;
+} Inventory;
+
+static const char *repo;
+static char revision[48];
+static Release releases[LIMIT];
+static int nr;
+static long now, ending;
+static unsigned long entries;
+static int failures, list_only, execute, serial_number;
+static int authority_checked, authority_clear;
+
+static int git_result(np_result *r, char *verb, char *a, char *b, char *c) {
+    char *args[] = {"/usr/bin/git", "--no-replace-objects", "-C", (char *)repo, verb, a, b, c, 0};
+    char why[200];
+    if (sy_now_ms() + 4500 >= ending) return 0;
+    return !pc_run(args, repo, 0, 4, r, why, sizeof why, 1) && !r->timed_out && !r->residue && !r->rc;
+}
+
+static int hex40(const char *s) {
+    return strlen(s) == 40 && strspn(s, "0123456789abcdef") == 40;
+}
+
+static int git_line(char *verb, char *a, char *b, char *c, char out[48]) {
+    np_result r = {0};
+    int ok = git_result(&r, verb, a, b, c) && r.outn == 41 && r.out[40] == '\n';
+    if (ok) {
+        r.out[40] = 0;
+        ok = hex40(r.out) && !cx_fmt(out, 48, "%s", r.out);
+    }
+    pc_free(&r);
+    return ok;
+}
+
+static int contains_line(const char *text, const char *line) {
+    long len = strlen(line);
+    for (const char *p = text; p && *p;) {
+        const char *end = strchr(p, '\n');
+        if (!end) return 0;
+        if (end - p == len && !memcmp(p, line, len)) return 1;
+        p = end + 1;
+    }
+    return 0;
+}
+
+static int public_readback(const char *version, char *object) {
+    np_result r = {0};
+    char ref[80], tag[48], heading[168];
+    if (cx_fmt(ref, sizeof ref, "refs/tags/v%s^{commit}", version) ||
+        !git_line("rev-parse", "--verify", ref, 0, tag) ||
+        cx_fmt(heading, sizeof heading, "# public-readback tag=v%s version=%s commit=%s ", version, version, tag))
+        return 0;
+    int ok = 0;
+    if (git_result(&r, "show", object, 0, 0) && r.out && r.outn < (64 << 10) && !memchr(r.out, 0, r.outn)) {
+        const char *eol = strchr(r.out, '\n');
+        ok = eol && !strncmp(eol + 1, heading, strlen(heading)) &&
+            contains_line(r.out, "READBACK_STEP metadata PASS") &&
+            contains_line(r.out, "READBACK_STEP tag PASS") &&
+            contains_line(r.out, "READBACK_STEP asset-sha PASS");
+    }
+    pc_free(&r);
+    return ok;
+}
+
+static int compare(const char *a, const char *b) {
+    for (int part = 0; part < 4; part++) {
+        long x = 0, y = 0;
+        while (*a >= '0' && *a <= '9') x = 10*x + (*a++ - '0');
+        while (*b >= '0' && *b <= '9') y = 10*y + (*b++ - '0');
+        if (x != y) return x < y ? -1 : 1;
+        if (*a == '.') a++;
+        if (*b == '.') b++;
+    }
+    return 0;
+}
+
+static Release *version_row(const char *version) {
+    for (int i = 0; i < nr; i++) {
+        if (!strcmp(releases[i].version, version)) return releases + i;
+    }
+    return 0;
+}
+
+static int load_releases(void) {
+    if (sy_env("GIT_DIR") || sy_env("GIT_WORK_TREE") || sy_env("GIT_COMMON_DIR") ||
+        sy_env("GIT_INDEX_FILE") || sy_env("GIT_NAMESPACE") || sy_env("GIT_OBJECT_DIRECTORY") ||
+        sy_env("GIT_ALTERNATE_OBJECT_DIRECTORIES") ||
+        !git_line("rev-parse", "--verify", "HEAD^{commit}", 0, revision)) return 0;
+    char spec[128];
+    if (cx_fmt(spec, sizeof spec, "%s:build/version-seq.tsv", revision)) return 0;
+    np_result r = {0};
+    if (!git_result(&r, "show", spec, 0, 0) || !r.out || r.outn > (1 << 20) ||
+        memchr(r.out, 0, r.outn) || strncmp(r.out, "slot\tversion\tclass\tstate\tnote\n", sizeof("slot\tversion\tclass\tstate\tnote\n") - 1)) {
+        pc_free(&r);
+        return 0;
+    }
+    char *p = strchr(r.out, '\n') + 1;
+    int ok = 1;
+    for (; *p && ok; ) {
+        char *next = strchr(p, '\n');
+        if (!next) { ok = 0; break; }
+        *next++ = 0;
+        if (*p && *p != '#') {
+            char *v = strchr(p, '\t');
+            char *kind = v ? strchr(v + 1, '\t') : 0;
+            char *state = kind ? strchr(kind + 1, '\t') : 0;
+            char *note = state ? strchr(state + 1, '\t') : 0;
+            if (!note || nr == LIMIT) { ok = 0; break; }
+            *kind = *note = 0;
+            v++;
+            state++;
+            if (!rv_valid(v) || version_row(v) ||
+                cx_fmt(releases[nr].version, sizeof releases[nr].version, "%s", v)) {
+                ok = 0;
+                break;
+            }
+            releases[nr++].published = !strcmp(state, "\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80") ? -1 : 0;
+        }
+        p = next;
+    }
+    pc_free(&r);
+    if (!ok) return 0;
+    for (int i = 0; i < nr; i++) {
+        if (!releases[i].published) continue;
+        int newer = 0;
+        for (int j = 0; j < nr; j++) {
+            if (releases[j].published && compare(releases[j].version, releases[i].version) > 0) newer++;
+        }
+        releases[i].newest = newer < 2;
+    }
+    return 1;
+}
+
+static void publication(Release *rel) {
+    if (rel->evidence) return;
+    char spec[128];
+    np_result r = {0};
+    if (cx_fmt(spec, sizeof spec, "%s:release/evidence/%s", revision, rel->version)) return;
+    rel->evidence = git_result(&r, "cat-file", "-t", spec, 0) && r.out && !strcmp(r.out, "tree\n") ? 1 : -1;
+    pc_free(&r);
+    if (rel->published == -1 && rel->evidence == 1 &&
+        !cx_fmt(spec, sizeof spec, "%s:release/evidence/%s/public-readback.txt", revision, rel->version) &&
+        public_readback(rel->version, spec)) rel->published = 1;
+}
+
+static int version_of(const char *family, const char *name, char version[24]) {
+    if (!strcmp(family, "chains")) {
+        const char *v = !strncmp(name, "retired-", 8) ? name + 8 : name;
+        if (strncmp(v, "formal-v01", 10)) return 0;
+        v += 10;
+        long n = strspn(v, "0123456789");
+        if (n == 0 || n > 5 || cx_fmt(version, 24, "0.1.%.*s", (int)n, v)) return 0;
+        return rv_valid(version);
+    }
+    if (strcmp(family, "prerun")) return 0;
+    const char *v = !strncmp(name, "scout-", 6) ? name + 6 : !strncmp(name, "retired-", 8) ? name + 8 : name;
+    if (*v++ != 'v') return 0;
+    long n = strspn(v, "0123456789.");
+    return n > 0 && n < 24 && !cx_fmt(version, 24, "%.*s", (int)n, v) && rv_valid(version);
+}
+
+static int scan(const char *path, const sy_stat_t *st, unsigned long device, int depth, Inventory *inv) {
+    if (depth > 48 || ++entries > 2000000 ||
+        ((entries & 255) == 0 && sy_now_ms() >= ending) || st->size < 0 ||
+        inv->bytes > 9223372036854775807LL - st->size) return 0;
+    if (st->mtime > inv->mtime) inv->mtime = st->mtime;
+    if (st->dev != device) { inv->foreign = 1; return 1; }
+    inv->bytes += st->size;
+    if (st->kind != 'd') return 1;
+    sy_dir_t dir;
+    if (sy_dir_open(&dir, path)) return 0;
+    int next = 0, ok = 1;
+    while (ok && (next = sy_dir_next(&dir)) == 1) {
+        sy_stat_t child_st;
+        char child[CAP];
+        if (!strcmp(dir.name, ".no-purge")) inv->pinned = 1;
+        ok = !cx_fmt(child, sizeof child, "%s/%s", path, dir.name) &&
+            !sy_lstat(child, &child_st) && scan(child, &child_st, device, depth+1, inv);
+    }
+    return !sy_dir_close(&dir) && ok && next == 0;
+}
+
+static int read_regular(const char *path, unsigned char **bytes, int64_t *n, long cap) {
+    sy_stat_t st;
+    return !sy_lstat(path, &st) && st.kind == 'f' &&
+        !sy_read_file(path, bytes, n, cap) && *bytes && !memchr(*bytes, 0, *n);
+}
+
+/* The supervisor uses this exact lock inode. Dry-run never creates a lock. */
+static int writer_lock(const char *path) {
+    char lock[CAP];
+    sy_stat_t named, opened;
+    if (cx_fmt(lock, sizeof lock, "%s/.prerun-run.lock", path) ||
+        sy_lstat(lock, &named) || named.kind != 'f') return -1;
+    int fd = sy_open(lock, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    if (sy_fstat(fd, &opened) || named.ino != opened.ino || named.dev != opened.dev ||
+        sy_flock(fd, 2 | 4)) {
+        sy_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int prerun_complete(const char *path, const char *name, const char *version) {
+    char item[CAP], prefix[32];
+    if (cx_fmt(prefix, sizeof prefix, "v%s-", version) || strncmp(name, prefix, strlen(prefix))) return 0;
+    const char *short_rev = name + strlen(prefix);
+    long k = strlen(short_rev);
+    if (k < 8 || k > 40 || (long)strspn(short_rev, "0123456789abcdef") != k) return 0;
+    unsigned char *rev = 0, *done = 0;
+    int64_t n = 0;
+    int ok = !cx_fmt(item, sizeof item, "%s/frozen-source.rev", path) &&
+        read_regular(item, &rev, &n, 64) && n == 41 && rev[40] == '\n' &&
+        strspn((char *)rev, "0123456789abcdef") == 40 && !memcmp(rev, short_rev, k) &&
+        !cx_fmt(item, sizeof item, "%s/run.done", path) &&
+        read_regular(item, &done, &n, 4096) && contains_line((char *)done, "status\tDONE");
+    mm_free(rev);
+    mm_free(done);
+    return ok;
+}
+
+static int no_freeze(void) {
+    char head[48], main[48], path[CAP];
+    if (!git_line("rev-parse", "--verify", "HEAD^{commit}", 0, head) ||
+        !git_line("rev-parse", "--verify", "refs/heads/main^{commit}", 0, main) ||
+        strcmp(head, main) || strcmp(head, revision) ||
+        cx_fmt(path, sizeof path, "%s/build/freeze.tsv", repo)) return 0;
+    np_result r = {0};
+    int clean = git_result(&r, "status", "--porcelain", "--", "build/freeze.tsv") && !r.outn;
+    pc_free(&r);
+    if (!clean) return 0;
+    unsigned char *text = 0;
+    int64_t n = 0;
+    int ok = read_regular(path, &text, &n, 65536) && n > 0;
+    for (const char *line = (const char *)text; ok && *line;) {
+        const char *nl = strchr(line, '\n');
+        if (!nl || (nl != line && *line != '#')) ok = 0;
+        else line = nl + 1;
+    }
+    mm_free(text);
+    return ok;
+}
+
+static int no_leases(void) {
+    char launcher[CAP];
+    if (sy_now_ms() + 6500 >= ending ||
+        cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", repo)) return 0;
+    char *cmd[] = {"/bin/sh", launcher, "tools/devsvc.cx", "--", "accept-tree", "list", 0};
+    char why[200];
+    np_result r = {0};
+    int ok = !pc_run(cmd, repo, 0, 6, &r, why, sizeof why, 1) && !r.rc &&
+        !r.residue && !r.timed_out && r.out && !strcmp(r.out, "OK\taccept-trees\tn=0\n");
+    pc_free(&r);
+    return ok;
+}
+
+static int receipt(const char *relative, const Release *rel, long long bytes, int serial) {
+    char dir[CAP], path[CAP], row[CAP], canonical[CAP];
+    sy_stat_t st;
+    if (cx_fmt(dir, sizeof dir, "%s/release/evidence/%s", repo, rel->version) ||
+        sy_lstat(dir, &st) || st.kind != 'd' ||
+        sy_realpath(dir, canonical, sizeof canonical) < 0 || strcmp(dir, canonical) ||
+        cx_fmt(path, sizeof path, "%s/cache-retention-%ld-%d-%d.tsv", dir, now, sy_pid(), serial) ||
+        cx_fmt(row, sizeof row,
+               "path\tbytes\treason\tversion\tevidence_revision\n%s\t%lld\tpublished-old-completed\t%s\t%s\n",
+               relative, bytes, rel->version, revision)) return 0;
+    int fd = sy_open_new(path, 0600);
+    if (fd < 0) return 0;
+    int ok = !sy_write_all(fd, row, strlen(row)) && !sy_fsync(fd);
+    if (sy_close(fd)) ok = 0;
+    if (ok) {
+        int dir_fd = sy_open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        ok = dir_fd >= 0 && !sy_fsync(dir_fd);
+        if (dir_fd >= 0 && sy_close(dir_fd)) ok = 0;
+    }
+    if (!ok) sy_unlink(path);
+    return ok;
+}
+
+static void remove_prerun(const char *name, const char *parent, const char *path,
+                          const Release *rel, const sy_stat_t *initial) {
+    int fd = writer_lock(path);
+    if (fd < 0) {
+        printf("PRUNE\tKEPT(writer-lock-unavailable)\tprerun/%s\n", name);
+        return;
+    }
+    sy_stat_t st;
+    Inventory inv = {0};
+    char q[CAP], tomb[CAP], relative[CAP];
+    int safe = !sy_lstat(path, &st) && st.kind == 'd' && st.ino == initial->ino &&
+        st.dev == initial->dev && prerun_complete(path, name, rel->version) &&
+        scan(path, &st, st.dev, 0, &inv) && !inv.foreign && !inv.pinned &&
+        !cx_fmt(q, sizeof q, "%s/.no-purge", parent) && sy_exists(q) == 0 &&
+        no_freeze() && no_leases() && sy_now_ms() < ending;
+    if (!safe) {
+        printf("PRUNE\tKEPT(recheck-refused)\tprerun/%s\n", name);
+    } else if (cx_fmt(relative, sizeof relative, "prerun/%s", name) ||
+               !receipt(relative, rel, inv.bytes, ++serial_number)) {
+        printf("PRUNE\tREFUSE(receipt)\tprerun/%s\n", name);
+        failures++;
+    } else if (sy_mkdtemp(parent, ".cache-retain-", q, sizeof q) ||
+               cx_fmt(tomb, sizeof tomb, "%s/retired", q) || sy_rename(path, tomb)) {
+        printf("PRUNE\tREFUSE(quarantine)\tprerun/%s\n", name);
+        failures++;
+    } else if (sy_remove_all(tomb) || sy_rmdir(q)) {
+        printf("PRUNE\tREFUSE(partial-quarantine)\tprerun/%s\t%s\n", name, q);
+        failures++;
+    } else {
+        printf("PRUNE\tDELETED\tprerun/%s\tbytes=%lld\n", name, inv.bytes);
+    }
+    sy_close(fd);
+}
+
+static int valid_label(const char *s) {
+    return *s && !strpbrk(s, "\t\r\n");
+}
+
+static void measure(const char *family, const char *name, const char *parent, int parent_pinned) {
+    if (!valid_label(name)) { failures++; return; }
+    char path[CAP], version[24] = "-";
+    sy_stat_t st;
+    Inventory inv = {0};
+    if (cx_fmt(path, sizeof path, "%s/%s", parent, name) || sy_lstat(path, &st) ||
+        !scan(path, &st, st.dev, 0, &inv)) {
+        printf("CACHE\t%s/%s\tversion=-\tbytes=UNMEASURED\tKEPT(inventory-incomplete)\n", family, name);
+        failures++;
+        return;
+    }
+    int attributed = version_of(family, name, version);
+    Release *rel = attributed ? version_row(version) : 0;
+    if (rel) publication(rel);
+    const char *reason = (parent_pinned || inv.pinned) ? "no-purge" :
+        inv.foreign ? "foreign-device" :
+        !rel ? "version-unattributed" :
+        rel->published != 1 ? "publication-unverified" :
+        rel->newest ? "newest-two" :
+        strcmp(family, "prerun") || st.kind != 'd' ? "needs-writer-exclusion" :
+        !prerun_complete(path, name, rel->version) ? "completion-unverified" : 0;
+    if (!reason && !list_only) {
+        int fd = writer_lock(path);
+        if (fd < 0) reason = "writer-lock-unavailable";
+        else {
+            sy_close(fd);
+            if (!authority_checked) {
+                authority_clear = no_freeze() && no_leases();
+                authority_checked = 1;
+            }
+            if (!authority_clear) reason = "freeze-or-lease-unverified";
+        }
+    }
+    long age = inv.mtime > 0 && now > inv.mtime ? now - inv.mtime : 0;
+    printf("CACHE\t%s/%s\tversion=%s\tbytes=%lld\tage_s=%ld\tevidence=%s\tpublished=%s\t%s%s%s\n",
+           family, name, attributed ? version : "-", inv.bytes, age,
+           rel && rel->evidence == 1 ? "yes" : rel ? "no" : "unknown",
+           rel && rel->published == 1 ? "yes" : rel && rel->published == 0 ? "no" : "unknown",
+           reason ? "KEPT(" : list_only ? "CANDIDATE" : "WOULD_DELETE",
+           reason ? reason : "", reason ? ")" : "");
+    if (execute && !reason) remove_prerun(name, parent, path, rel, &st);
+}
+
+static void scan_family(const char *root, const char *family) {
+    char path[CAP], pin[CAP];
+    sy_stat_t st;
+    if (cx_fmt(path, sizeof path, "%s/%s", root, family)) { failures++; return; }
+    int found = sy_lstat(path, &st);
+    if (found == -ENOENT) return;
+    if (found || st.kind != 'd') { failures++; return; }
+    if (!strcmp(family, "e3cache")) {
+        measure("cache", family, root, 0);
+        return;
+    }
+    if (cx_fmt(pin, sizeof pin, "%s/.no-purge", path)) { failures++; return; }
+    int pinned = sy_exists(pin);
+    if (pinned < 0) { failures++; return; }
+    sy_dir_t dir;
+    if (sy_dir_open(&dir, path)) { failures++; return; }
+    int next = 0;
+    while (sy_now_ms() < ending && (next = sy_dir_next(&dir)) == 1) {
+        if (dir.name[0] != '.') measure(family, dir.name, path, pinned);
+    }
+    if (sy_dir_close(&dir) || next || sy_now_ms() >= ending) failures++;
+}
+
+static int disk(const char *root, const char *path) {
+    char policy[CAP];
+    if (cx_fmt(policy, sizeof policy, "%s/tools/release-cache-retain-policy.tsv", root)) return 2;
+    int64_t n = 0;
+    unsigned char *text = 0;
+    if (sy_read_file(policy, &text, &n, 256) || !text) return 2;
+    const char *header = "fact\tvalue\nadvisory_free_mib\t";
+    long length = strlen(header);
+    long threshold = 0;
+    int ok = n > length + 1 && !memcmp(text, header, length) && text[n-1] == '\n';
+    for (long i = length; ok && i < n-1; i++) {
+        if (text[i] < '0' || text[i] > '9' || threshold > 107374182L) ok = 0;
+        else threshold = 10*threshold + text[i] - '0';
+    }
+    mm_free(text);
+    if (!ok || threshold <= 0) return 2;
+    long free_mib = sy_disk_avail_mb(path);
+    printf("%s\tavailable_mib=%ld\tthreshold_mib=%ld\n",
+           free_mib < 0 ? "DISK_UNMEASURED" : free_mib < threshold ? "DISK_LOW" : "DISK_OK",
+           free_mib, threshold);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--disk")) return disk(argv[2], argv[3]);
+    if (argc >= 3 && !strcmp(argv[1], "--prune") &&
+        (!strcmp(argv[2], "--dry-run") || !strcmp(argv[2], "--execute"))) {
+        execute = !strcmp(argv[2], "--execute");
+        argv[2] = argv[1];
+        argv++;
+        argc--;
+    }
+    if (argc < 4 || argc > 5 || (strcmp(argv[1], "--list") && strcmp(argv[1], "--prune"))) return 2;
+    char canonical_repo[CAP], canonical_cache[CAP];
+    if (sy_realpath(argv[2], canonical_repo, sizeof canonical_repo) < 0 ||
+        sy_realpath(argv[3], canonical_cache, sizeof canonical_cache) < 0 ||
+        !strcmp(canonical_cache, "/")) return 2;
+    repo = canonical_repo;
+    if (execute && (strcmp(argv[3], canonical_cache) || strcmp(argv[2], canonical_repo))) return 2;
+    list_only = !strcmp(argv[1], "--list");
+    const char *family = argc == 5 ? argv[4] : 0;
+    if (family && strcmp(family, "chains") && strcmp(family, "prerun") && strcmp(family, "e3cache")) return 2;
+    now = sy_wall_s();
+    ending = sy_now_ms() + 48000;
+    if (now <= 0 || !load_releases()) {
+        puts("CACHE_RETENTION\tREFUSE\tpublication-ledger-unverified");
+        return 1;
+    }
+    if (!family || !strcmp(family, "chains")) scan_family(canonical_cache, "chains");
+    if (!family || !strcmp(family, "prerun")) scan_family(canonical_cache, "prerun");
+    if (!family || !strcmp(family, "e3cache")) scan_family(canonical_cache, "e3cache");
+    printf("CACHE_RETENTION\t%s\tfailed=%d\tmode=%s\tsource=%s\n", failures ? "REFUSE" : "PASS", failures,
+           execute ? "execute" : list_only ? "list" : "dry-run", revision);
+    return failures ? 1 : 0;
+}
