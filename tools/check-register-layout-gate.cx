@@ -12,6 +12,9 @@
 #pragma unisa use sys.time
 #pragma unisa use sys.proc
 #pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use sysx.process
+#pragma cx use mem.heap
 #pragma unisa use text.text
 
 #define CRLG_PW 4400
@@ -35,7 +38,245 @@ static int crlg_reg(const char *cmd, char *out, int cap) {
     return rc;
 }
 
+static int retry_fixture_file(const char *root, const char *rel, const char *body, int mode) {
+    char path[CRLG_PW];
+    return cx_fmt(path, sizeof path, "%s/%s", root, rel) ||
+           sy_write_atomic(path, body, strlen(body), mode);
+}
+
+static int retry_fixture(const char *root, const char *actor) {
+    char path[CRLG_PW], product[CRLG_PW], cmd[8192], out[4096];
+    if (root[0] != '/' || actor[0] != '/' || strchr(root, '\'') || strchr(actor, '\'') ||
+        sy_mkdir(root, 0700) ||
+        cx_fmt(path, sizeof path, "%s/tools", root) || sy_mkdir_all(path, 0700) ||
+        cx_fmt(path, sizeof path, "%s/tests", root) || sy_mkdir_all(path, 0700) ||
+        cx_fmt(product, sizeof product, "#!/bin/sh\nexec '%s' --fixture-retry-warm \"$@\"\n", actor))
+        return 2;
+    if (retry_fixture_file(root, "unisacc.com", product, 0700) ||
+        retry_fixture_file(root, "tools/bound", "#!/bin/sh\nexec timeout --foreground --kill-after=1s \"$@\"\n", 0700) ||
+        retry_fixture_file(root, "tools/check-retry-a.cx", "/* tools/retry-b.cx */\n", 0644) ||
+        retry_fixture_file(root, "tools/retry-b.cx", "int main(void) { return 0; }\n", 0644) ||
+        retry_fixture_file(root, "tests/batches.tsv",
+            "retry-layout\tIMPLEMENTED\tinterfaces\ttools/check-retry-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-retry-a.cx\t-\tinterfaces.retry-layout\trc0:RETRY_LAYOUT\tproduct\tcommit\n", 0644) ||
+        retry_fixture_file(root, "tests/coverage.tsv",
+            "interfaces.retry-layout\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tretry fixture\ttools/check-retry-a.cx tools/retry-b.cx\n", 0644) ||
+        cx_fmt(cmd, sizeof cmd,
+            "cd '%s' && git init -qb main && git add tools tests && "
+            "git -c core.hooksPath=/dev/null -c user.name=fixture -c user.email=fixture@example.invalid "
+            "commit -qm retry && git rev-parse HEAD^{tree}", root)) return 2;
+    if (ckk_sh_t("crlg-retry", cmd, out, sizeof out, 10)) return 2;
+    printf("RETRY_FIXTURE_TREE\t%s", out);
+    return 0;
+}
+
+static int retry_warm(int argc, char **argv) {
+    if (argc != 5 || !tx_eqz(argv[2], "--warm")) return 2;
+    const char *leaf = strrchr(argv[3], '/');
+    const char *cache = sy_env("UNISACC_CACHE_DIR");
+    if (!leaf || !cache) return 2;
+    int first = tx_eqz(leaf + 1, "check-retry-a.cx");
+    if (!first && !tx_eqz(leaf + 1, "retry-b.cx")) return 2;
+    char path[CRLG_PW];
+    const char *id = first ? "a" : "b";
+    if (cx_fmt(path, sizeof path, "%s/warm-%s", cache, id)) return 2;
+    int hit = sy_exists(path);
+    if (hit < 0) return 2;
+    printf("RETRY_FIXTURE_WARM\ttool=%s\thit=%d\n", id, hit);
+    fflush(stdout);
+    if (hit) return 0;
+    /* Each fake tool takes 25 seconds. Cold A also pays one 6.5-second setup. */
+    if ((first && sy_sleep_ms(6500)) || sy_sleep_ms(25000)) return 2;
+    return sy_write_atomic(path, "prepared\n", 9, 0600) ? 2 : 0;
+}
+
+typedef struct {
+    char base[CRLG_PW], repo[CRLG_PW], a[CRLG_PW], b[CRLG_PW], caller[CRLG_PW];
+    char events[CRLG_PW], tree[41], home[CRLG_PW], tmp[CRLG_PW];
+    const char *reg;
+    long deadline;
+} BindFixture;
+
+static int bind_setup(BindFixture *f, const char *product) {
+    if (sy_mkdtemp(sy_tmpdir(), "register-bind-", f->base, sizeof f->base) ||
+        cx_fmt(f->repo, sizeof f->repo, "%s/repo", f->base) ||
+        cx_fmt(f->a, sizeof f->a, "%s/product-a.com", f->base) ||
+        cx_fmt(f->b, sizeof f->b, "%s/product-b.com", f->base) ||
+        cx_fmt(f->caller, sizeof f->caller, "%s/unisacc.com", f->repo) ||
+        cx_fmt(f->events, sizeof f->events, "%s/events", f->base) ||
+        cx_fmt(f->home, sizeof f->home, "%s/home", f->base) ||
+        cx_fmt(f->tmp, sizeof f->tmp, "%s/tmp", f->base) ||
+        sy_mkdir(f->home, 0700) || sy_mkdir(f->tmp, 0700)) return 2;
+    unsigned char *bytes = 0;
+    int64_t size = 0;
+    if (sy_read_file(product, &bytes, &size, 64 << 20)) return 2;
+    const char mark[] = "# UPI1 pid=";
+    long off = tx_find((const char *)bytes, size < 4096 ? size : 4096, mark, sizeof mark - 1);
+    int rc = off < 0 || sy_write_atomic(f->a, bytes, size, 0700);
+    if (!rc) {
+        /* Exercise a different digest without altering the executable payload or its footer. */
+        bytes[off + 1] = '\t';
+        rc = sy_write_atomic(f->b, bytes, size, 0700);
+    }
+    mm_free(bytes);
+    if (rc) return 2;
+    char path[CRLG_PW], cmd[8192], out[4096];
+    if (cx_fmt(path, sizeof path, "%s/tools", f->repo) || sy_mkdir_all(path, 0700) ||
+        cx_fmt(path, sizeof path, "%s/tests", f->repo) || sy_mkdir_all(path, 0700) ||
+        sy_copy(f->a, f->caller, 0700) ||
+        sy_setenv("HOME", f->home, 1) || sy_setenv("TMPDIR", f->tmp, 1) ||
+        sy_setenv("GIT_CONFIG_NOSYSTEM", "1", 1) || sy_setenv("BIND_FIXTURE_EVENTS", f->events, 1))
+        return 2;
+    static const char material[] =
+        "int main(void) {\n"
+        " const char *dir = getenv(\"UNISACC_PREP_CACHE\"), *events = getenv(\"BIND_FIXTURE_EVENTS\");\n"
+        " char path[4096]; if (!dir || !events) return 2;\n"
+        " int n = snprintf(path, sizeof path, \"%s/prepared-A\", dir);\n"
+        " if (n < 0 || n >= sizeof path) return 2;\n"
+        " FILE *f = fopen(path, \"wb\"); if (!f || fputs(\"A\\n\", f) < 0 || fclose(f)) return 2;\n"
+        " FILE *log = fopen(events, \"ab\"); if (!log || fputs(\"prepare\\n\", log) < 0 || fclose(log)) return 2;\n"
+        " printf(\"%s\\tbind-fixture\\tbound-material\\t%s\\n\", \"MATERIAL\", path); return 0;\n"
+        "}\n";
+    static const char runner[] =
+        "int main(int argc, char **argv) {\n"
+        " if (argc != 5 || strcmp(argv[3], \"bind-fixture\") || strncmp(argv[4], \"bound-material=\", 15)) return 2;\n"
+        " FILE *f = fopen(argv[4] + 15, \"rb\"); if (!f || fgetc(f) != 'A' || fgetc(f) != '\\n' || fgetc(f) != EOF || fclose(f)) return 2;\n"
+        " const char *p = getenv(\"BIND_FIXTURE_EVENTS\"); if (!p) return 2;\n"
+        " FILE *log = fopen(p, \"ab\"); if (!log || fputs(\"run\\n\", log) < 0 || fclose(log)) return 2;\n"
+        " printf(\"%s\\tid=bind-fixture\\tstatus=PASS\\tassertions=1\\n\", \"BATCH_RUN\"); return 0;\n"
+        "}\n";
+    if (retry_fixture_file(f->repo, ".gitignore", "unisacc.com\ntools/ignored-override.cx\n", 0644) ||
+        retry_fixture_file(f->repo, "tools/bound", "#!/bin/sh\nexec timeout --foreground --kill-after=1s \"$@\"\n", 0700) ||
+        retry_fixture_file(f->repo, "tools/check-bind.cx", "int main(void) { return 0; }\n", 0644) ||
+        retry_fixture_file(f->repo, "tools/affected.cx", material, 0644) ||
+        retry_fixture_file(f->repo, "tests/run-batch.cx", runner, 0644) ||
+        retry_fixture_file(f->repo, "tests/batches.tsv",
+            "bind-fixture\tIMPLEMENTED\tinterfaces\ttools/check-bind.cx\tSOURCE\tlnx/x86_64\t55\tbound-material:path\ttools/check-bind.cx\t-\tinterfaces.bind-fixture\trc0:BIND_FIXTURE\tproduct\tcommit\n", 0644) ||
+        retry_fixture_file(f->repo, "tests/coverage.tsv",
+            "interfaces.bind-fixture\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tbinding fixture\ttools/check-bind.cx\n", 0644) ||
+        cx_fmt(cmd, sizeof cmd, "cd '%s' && git init -qb main && git add .gitignore tools tests && "
+                "git -c core.hooksPath=/dev/null -c user.name=fixture -c user.email=fixture@example.invalid "
+                "commit -qm fixture && git rev-parse HEAD^{tree}", f->repo) ||
+        ckk_sh_t("crlg-bind", cmd, out, sizeof out, 10) || strlen(out) != 41 || out[40] != '\n' ||
+        tx_copy(f->tree, sizeof f->tree, out, 40)) return 2;
+    return 0;
+}
+
+static int bind_phase(const BindFixture *f, const char *stage, const char *phase,
+                      int want_rc, const char *reason) {
+    char *argv[] = {(char *)f->reg, "--qualify-tree", (char *)f->tree, (char *)phase,
+                    "bind-fixture", (char *)stage, 0};
+    np_result r = {0};
+    char why[180];
+    long left = (f->deadline - sy_now_ms()) / 1000;
+    if (left < 1) return 0;
+    int launch = np_run(argv, f->repo, 0, left > 13 ? 13 : (int)left, &r, why, sizeof why);
+    int pass = !launch && !r.timed_out && !r.residue && r.rc == want_rc &&
+               (!reason || (r.err && strstr(r.err, reason)));
+    if (!pass) fprintf(stderr, "BIND_FIXTURE\tphase=%s\trc=%d\tstdout=%.800s\tstderr=%.800s\n",
+                       phase, r.rc, r.out ? r.out : "", r.err ? r.err : "");
+    np_free(&r);
+    return pass;
+}
+
+static int bind_digest(const char *stage, const char *rel, char digest[65]) {
+    char path[CRLG_PW];
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/%s", stage, rel) || sy_read_file(path, &bytes, &n, 64 << 20)) return 1;
+    int rc = sy_sha256_hex(bytes, n, digest);
+    mm_free(bytes);
+    return rc;
+}
+
+static int bind_event(const BindFixture *f, const char *expected) {
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    int rc = sy_read_file(f->events, &bytes, &n, 1024);
+    int equal = rc == -ENOENT ? !expected[0] : !rc && tx_same((const char *)bytes, n, expected, strlen(expected));
+    if (bytes) mm_free(bytes);
+    return equal;
+}
+
+static int bind_case(const BindFixture *f, int which) {
+    char stage[CRLG_PW], product[CRLG_PW], before[65], after[65], b_sha[65], caller_sha[65], layout_sha[65];
+    char seed[65], materials[65], artifact[65], a_sha[65];
+    if (cx_fmt(stage, sizeof stage, "%s/stage-%d", f->base, which) ||
+        cx_fmt(product, sizeof product, "%s/tree/unisacc.com", stage) ||
+        sy_copy(f->a, f->caller, 0700) || sy_write_atomic(f->events, "", 0, 0600) ||
+        !bind_phase(f, stage, "--prepare-layout", 0, 0)) return 0;
+    int run_case = which == 0 || which == 2 || which == 4;
+    if (run_case && !bind_phase(f, stage, "--prepare-batch", 0, 0)) return 0;
+    const char *proof = run_case ? "prepared.tsv" : "layout.tsv";
+    if (bind_digest(stage, proof, before) || bind_digest(stage, "layout-seed.tsv", seed) ||
+        (run_case && (bind_digest(stage, "materials.tsv", materials) ||
+                      bind_digest(stage, "tree/out/cold-prep/prepared-A", artifact)))) return 0;
+    if (which == 0)
+        return bind_phase(f, stage, "--run-batch", 0, 0) && bind_event(f, "prepare\nrun\n");
+    if (which < 3) {
+        if (sy_copy(f->b, f->caller, 0700) || sy_copy(f->b, product, 0700) ||
+            bind_digest(f->base, "product-a.com", a_sha) || bind_digest(f->base, "product-b.com", b_sha) ||
+            bind_digest(f->repo, "unisacc.com", caller_sha) ||
+            bind_digest(stage, "tree/unisacc.com", layout_sha) || !tx_eqz(b_sha, caller_sha) ||
+            !tx_eqz(b_sha, layout_sha) || tx_eqz(b_sha, a_sha)) return 0;
+    } else if (retry_fixture_file(stage, "tree/tools/ignored-override.cx", "int override;\n", 0644)) return 0;
+    const char *reason = which < 3 ? "reason=layout-seed-binding" :
+                                       "reason=layout-untracked-input\tpath=tools/ignored-override.cx";
+    if (!bind_phase(f, stage, run_case ? "--run-batch" : "--prepare-batch", run_case ? 1 : 2, reason) ||
+        !bind_event(f, run_case ? "prepare\n" : "") ||
+        bind_digest(stage, proof, after) || !tx_eqz(before, after) ||
+        bind_digest(stage, "layout-seed.tsv", after) || !tx_eqz(seed, after)) return 0;
+    if (run_case)
+        return !bind_digest(stage, "materials.tsv", after) && tx_eqz(materials, after) &&
+               !bind_digest(stage, "tree/out/cold-prep/prepared-A", after) && tx_eqz(artifact, after);
+    char prepared[CRLG_PW], manifest[CRLG_PW];
+    return !cx_fmt(prepared, sizeof prepared, "%s/prepared.tsv", stage) &&
+           !cx_fmt(manifest, sizeof manifest, "%s/materials.tsv", stage) &&
+           sy_exists(prepared) == 0 && sy_exists(manifest) == 0;
+}
+
+static int bind_check(const char *reg) {
+    BindFixture fixture = {0};
+    fixture.reg = reg;
+    fixture.deadline = sy_now_ms() + 47000;
+    char product[CRLG_PW], native[CRLG_PW];
+    if ((reg && reg[0] != '/') || sy_realpath("./unisacc.com", product, sizeof product) < 0 ||
+        bind_setup(&fixture, product)) {
+        if (fixture.base[0] && sy_remove_all(fixture.base)) return 2;
+        return 2;
+    }
+    if (!reg) {
+        int formatted = cx_fmt(native, sizeof native, "%s/register-worker", fixture.base);
+        char *argv[] = {"sh", product, "tools/register.cx", "-o", native, 0};
+        np_result build = {0};
+        char why[180];
+        long left = (fixture.deadline - sy_now_ms()) / 1000;
+        int failed = formatted || left < 1 ||
+                     np_run(argv, 0, 0, left > 32 ? 32 : (int)left, &build, why, sizeof why) ||
+                     build.rc || build.timed_out || build.residue;
+        if (failed && build.err) fprintf(stderr, "%.2000s", build.err);
+        np_free(&build);
+        if (failed) {
+            if (sy_remove_all(fixture.base)) return 2;
+            return 2;
+        }
+        fixture.reg = native;
+    }
+    const char *names[] = {"split-product-a-unchanged", "split-product-a-to-b-prepare-refused",
+                           "split-product-a-to-b-run-refused", "split-untracked-source-prepare-refused",
+                           "split-untracked-source-run-refused"};
+    for (int i = 0; i < 5; i++) ck(bind_case(&fixture, i), names[i]);
+    if (sy_remove_all(fixture.base)) return 2;
+    printf("CHECK_REGISTER_SPLIT_BINDING\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    if ((argc == 2 || argc == 3) && tx_eqz(argv[1], "--split-binding"))
+        return bind_check(argc == 3 ? argv[2] : 0);
+    if (argc == 4 && tx_eqz(argv[1], "--retry-fixture"))
+        return retry_fixture(argv[2], argv[3]);
+    if (argc >= 2 && tx_eqz(argv[1], "--fixture-retry-warm"))
+        return retry_warm(argc, argv);
     /* Self-contained fixture modes invoked by register.cx during the test */
     if (argc >= 2 && argv[1] && tx_eqz(argv[1], "--fixture-hist")) {
         char out[4096];

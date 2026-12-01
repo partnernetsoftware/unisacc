@@ -2962,7 +2962,9 @@ static char *dg_read_merge_head_anchor(long *out_n) {
 }
 
 static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) {
-    char *probe[] = {"git", "rev-parse", "--verify", "-q", "refs/remotes/origin/main:plans/v01x-units.tsv", 0};
+    char roster_ref[128];
+    if (cx_fmt(roster_ref, sizeof roster_ref, "refs/remotes/origin/main:%s", own_roster_path())) return -1;
+    char *probe[] = {"git", "rev-parse", "--verify", "-q", roster_ref, 0};
     long probe_n = 0;
     char *oid = slurp_run(probe, &probe_n);
     ref[0] = 0;
@@ -2974,18 +2976,25 @@ static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) 
     int found = 0;
     mm_free(oid);
     if (!rows) return 0;
+    if (own_roster_rows(rows, &size)) { mm_free(rows); return -1; }
     for (long at = 0; at < size;) {
         long end = tx_chr(rows + at, size - at, '\n');
         long n = end < 0 ? size - at : end;
         const char *row = rows + at;
-        long vo, vl, bo, bl;
+        long vo, vl, bo, bl, oo, ol;
         at += n + 1;
         if (n == 0 || row[0] == '#' || tx_field(row, n, '\t', 1, &vo, &vl) ||
-            tx_field(row, n, '\t', 4, &bo, &bl)) continue;
+            tx_field(row, n, '\t', 3, &oo, &ol) || tx_field(row, n, '\t', 4, &bo, &bl)) continue;
         for (long p = 0; p < bl;) {
             long comma = tx_chr(row + bo + p, bl - p, ',');
             long length = comma < 0 ? bl - p : comma;
-            if (length == branch_len && tx_same(row + bo + p, length, branch, branch_len)) {
+            const char *name = row + bo + p;
+            int alias = length == branch_len && length > 2 &&
+                        (own_canonical_lane(branch) || (branch[0] == 'v' && own_agent_lane(branch))) &&
+                        (name[0] == 'w' || name[0] == 'v') && name[1] == '/' &&
+                        tx_same(name + 2, length - 2, branch + 2, branch_len - 2) &&
+                        tx_same(row + oo, ol, branch + 2, branch_len - 2);
+            if (length == branch_len && (alias || tx_same(name, length, branch, branch_len))) {
                 char version[48], candidate[96];
                 if (tx_copy(version, sizeof version, row + vo, vl) || !dg_is_version_branch(version)) break;
                 if (cx_fmt(candidate, sizeof candidate, "refs/remotes/origin/%s", version)) {
@@ -2995,7 +3004,7 @@ static int dg_registered_version_ref(const char *branch, char *ref, size_t cap) 
                 if (found && !strcmp(candidate, ref)) break;
                 /* A permanent owner branch appears in future roster rows too.
                  * An unpublished version cannot supply the ownership policy. */
-                if (!strncmp(branch, "v/", 2)) {
+                if (own_canonical_lane(branch) || !strncmp(branch, "v/", 2)) {
                     char *verify[] = {"git", "show-ref", "--verify", "--quiet", candidate, 0};
                     long ignored = 0;
                     char *result = slurp_run(verify, &ignored);

@@ -36,6 +36,9 @@
 #pragma cx use text.conv
 #pragma cx use sys.sha
 #pragma cx use dv.ownernorm
+#pragma cx use dv.worktreeadopt
+#pragma cx use dv.dvbranch
+#pragma cx use dv.deferredretire
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 
@@ -612,7 +615,7 @@ static void run_serial(char ids[][64], int n) {
 typedef struct { const char *p; long n; } FrSpan;
 typedef struct { char path[1200], owner[80], tip[65], lane[128]; } FrScope;
 typedef struct {
-    int scope, cleared, landed, retired;
+    int scope, cleared, landed, retired, receipt_retired;
     int64_t epoch;
     char gate[64], tree[41], head[41], commit[41], digest[65], covering[41];
 } FrDeferred;
@@ -725,6 +728,14 @@ static int fr_roster_scopes(FrSpan branches, FrSpan owner, const char *common) {
                 (leaf[0] == 'v' && !fr_eq(owner, leaf + 2)) ||
                 cx_fmt(path, sizeof path, "%.*s/.claude/worktrees/%s", (int)(len - 5), common, leaf) ||
                 fr_add_scope(path, owner, (FrSpan){branches.p, n})) return 1;
+            if (fr_eq(owner, leaf + 2)) {
+                char other[128];
+                char prefix = leaf[0] == 'w' ? 'v' : 'w';
+                if (cx_fmt(other, sizeof other, "%c/%s", prefix, leaf + 2) ||
+                    cx_fmt(path, sizeof path, "%.*s/.claude/worktrees/%c-%s",
+                           (int)(len - 5), common, prefix, leaf + 2) ||
+                    fr_add_scope(path, owner, (FrSpan){other, strlen(other)})) return 1;
+            }
         }
         if (comma < 0) break;
         branches.p += comma + 1;
@@ -750,6 +761,7 @@ static int fr_roster(const char *path, const char *version, const char *common, 
     FrSpan all, line;
     int count[3] = {0}, other = 0, waived_count = 0, blocked = 0, columns = 0;
     if (fr_read(path, 0, &all)) return 2;
+    if (own_roster_rows((char *)all.p, &all.n)) goto bad;
     FrSpan rows = all;
     while (fr_line(&rows, &line)) {
         if (line.n == 0 || line.p[0] == '#') continue;
@@ -832,6 +844,7 @@ static int fr_ledger_row(FrSpan row, int scope, int *count, int common) {
         d->scope = scope;
         d->cleared = 0;
         d->landed = d->retired = 0;
+        d->receipt_retired = 0;
         d->commit[0] = d->covering[0] = 0;
         d->epoch = ts;
         return tx_copy(d->gate, sizeof d->gate, gate.p, gate.n) ||
@@ -1124,7 +1137,7 @@ static int fr_retire_exhausted(const char *top, const char *tip, long deadline) 
     return 0;
 }
 
-static int fr_reconcile(const char *top, const char *version, const char *merge_log) {
+static int fr_reconcile(const char *top, const char *common, const char *version, const char *merge_log) {
     char ref[80];
     if (fr_merge_log(merge_log, version)) return 2;
     if (!fr_deferred_count) return 0;
@@ -1132,20 +1145,37 @@ static int fr_reconcile(const char *top, const char *version, const char *merge_
     long deadline = sy_now_ms() + 20000;
     char tip[41];
     if (fr_git_oid(top, ref, tip, deadline) != 1) return fr_error(ref);
-    return fr_history(top, tip, FR_LANDED, deadline) ||
+    if (fr_history(top, tip, FR_LANDED, deadline) ||
            fr_history(top, tip, FR_UNLANDED, deadline) ||
            fr_history(top, tip, FR_RETIRE, deadline) ||
            fr_retire_exhausted(top, tip, deadline) ||
-           (fr_proof_count && fr_history(top, tip, FR_COVER, deadline));
+           (fr_proof_count && fr_history(top, tip, FR_COVER, deadline))) return 1;
+    if (common[0]) {
+        long n = strlen(common);
+        char root[1200];
+        if (n < 6 || !tx_eqz(common + n - 5, "/.git") ||
+            tx_copy(root, sizeof root, common, n - 5)) return fr_error("retirement-root");
+        for (int i = 0; i < fr_deferred_count; i++) {
+            FrDeferred *d = &fr_deferred[i];
+            int result = dr_resolve(root, common, version, tip, d->digest, deadline);
+            if (result < 0) return fr_error(d->digest);
+            d->receipt_retired = result;
+        }
+        char after[41];
+        if (fr_git_oid(top, ref, after, deadline) != 1 || !tx_eqz(tip, after))
+            return fr_error("retirement-tip-changed");
+    }
+    return 0;
 }
 
 static int fr_report_deferrals(int64_t now) {
-    int live = 0, dead = 0, cleared = 0, descendant = 0, unverified = 0;
+    int live = 0, dead = 0, cleared = 0, descendant = 0, unverified = 0, certified = 0;
     for (int i = 0; i < fr_deferred_count; i++) {
         const FrDeferred *d = &fr_deferred[i];
         const char *state;
-        if (d->landed && d->cleared) { cleared++; continue; }
-        if (d->covering[0]) { descendant++; state = "CLEARED_BY_DESCENDANT"; }
+        if (d->receipt_retired) { certified++; state = "RETIRED"; }
+        else if (d->landed && d->cleared) { cleared++; continue; }
+        else if (d->covering[0]) { descendant++; state = "CLEARED_BY_DESCENDANT"; }
         else if (d->landed) { unverified++; state = "UNVERIFIED_LANDED"; }
         else if (d->retired) { dead++; state = "OPEN_DEAD"; }
         else { live++; state = "OPEN_LIVE"; }
@@ -1154,10 +1184,12 @@ static int fr_report_deferrals(int64_t now) {
                (long long)(now >= d->epoch ? now - d->epoch : 0), d->tree,
                state, d->commit[0] ? d->commit : "-");
         if (d->covering[0]) printf("\tcovering_merge=%s", d->covering);
+        if (d->receipt_retired) printf("\tkey=%s", d->digest);
         putchar('\n');
     }
     printf("DEFERRALS\topen=%d\tcleared=%d\tunverified_landed=%d\topen_live=%d\topen_dead=%d\tcleared_by_descendant=%d\n",
            live + dead, cleared + descendant, unverified, live, dead, descendant);
+    if (certified) printf("DEFERRAL_RETIREMENTS\tcount=%d\n", certified);
     return live + unverified;
 }
 
@@ -1371,24 +1403,41 @@ static int fr_report_main(int argc, char **argv) {
         return fr_error("report-result-path");
     if (sy_realpath(repo, top, sizeof top) < 0 || fr_git_common(top, common, sizeof common) ||
         fr_add_scope(top, (FrSpan){"integrator", 10}, (FrSpan){"", 0}) ||
-        cx_fmt(path, sizeof path, "%s/plans/v01x-units.tsv", top)) return fr_error("report-root");
+        cx_fmt(path, sizeof path, "%s/%s", top, own_roster_path())) return fr_error("report-root");
     printf("FREEZE_REPORT\tversion=%s\n", version);
     if (fr_roster(path, version, common, &work)) return 2;
+    int current_scopes = fr_scope_count;
+    for (int i = 1; common[0] && i < current_scopes; i++) {
+        FrScope *scope = &fr_scopes[i];
+        if (!own_agent_lane(scope->lane) || !tx_eqz(scope->lane + 2, scope->owner)) continue;
+        wa_receipt adopted;
+        int rc = wa_load(common, scope->owner, scope->path, &adopted);
+        if (rc < 0) return fr_error("worktree-adoption");
+        if (rc == 0) continue;
+        int old_scope = fr_find_scope((FrSpan){adopted.old, strlen(adopted.old)});
+        if (old_scope >= 0) {
+            if (!tx_eqz(scope->owner, fr_scopes[old_scope].owner)) return fr_error("worktree-adoption-owner");
+        } else if (fr_add_scope(adopted.old, (FrSpan){scope->owner, strlen(scope->owner)},
+                   (FrSpan){scope->lane, strlen(scope->lane)})) return fr_error("worktree-adoption");
+    }
     for (int i = 0; i < fr_scope_count; i++) {
         if (cx_fmt(path, sizeof path, "%s/build/deferred-gates.tsv", fr_scopes[i].path) || fr_ledger(path, i))
             return 2;
     }
     if (common[0] && (cx_fmt(path, sizeof path, "%s/unisacc-deferred-gates.tsv", common) ||
                       fr_ledger(path, -1))) return 2;
-    if (fr_reconcile(top, version, merge_log)) return 2;
+    if (fr_reconcile(top, common, version, merge_log)) return 2;
     int pending = fr_report_deferrals(now);
+    static DwtList inventory;
+    if (common[0] && dwt_scan(top, &inventory)) return fr_error("worktree-inventory");
+    int quota_blocked = common[0] ? dwt_report(&inventory) : 0;
     if (fr_counts(top, "prd_mempalace.md", -2, 0) ||
         fr_counts(top, "build/state-unverified.tsv", 3, version) ||
-        fr_counts(top, "plans/migration-admission-meta.tsv", -1, 0) ||
-        fr_counts(top, "plans/migration-admission.tsv", 17, 0) ||
+        fr_counts(top, "exec/facts/nn-migration-baseline/migration-admission-meta.tsv", -1, 0) ||
+        fr_counts(top, "exec/facts/nn-migration-baseline/migration-admission.tsv", 17, 0) ||
         fr_gate_list(top, results)) return 2;
     int disk_blocked = fr_disk_gate(top, disk_cache, disk_work, disk_tmp, deadline);
-    int blocked = work || pending || disk_blocked;
+    int blocked = work || pending || disk_blocked || quota_blocked;
     printf("READY=%s\n", blocked ? "no" : "yes");
     return blocked;
 }
