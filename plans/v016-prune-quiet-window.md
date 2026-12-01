@@ -109,7 +109,7 @@ df -B1 --output=source,avail,target "$CACHE" "$TOOLROOT" /tmp
 
 ## (4) 提交回执与故障恢复
 
-逐轮使用 `02-unreferenced.log` 或 `04-published-old.log`。从 `CACHE_PRUNE_LIVE` 的 `file=` 取一个裸文件名，必须匹配 `cache-prune-live-<epoch>-<pid>.tsv`。若终止前无此输出，保留原始日志和新建的未完成回执供排查。示例从第一轮取文件名。
+逐轮使用 `02-unreferenced.log` 或 `04-published-old.log`。从 `CACHE_PRUNE_LIVE` 的 `file=` 取一个裸文件名，必须匹配 `cache-prune-live-<epoch>-<pid>.tsv`。工具在扫描前创建回执并同步表头，执行结束才追加分类行和终态。没有有效的 `# outcome=` 尾行一律记 UNKNOWN。即使已有表头、分类行或删除前回执，也不能据此判断已删条目或认定没有变更。若终止前无文件名输出，保留原始日志和新建的未完成回执供排查。示例从第一轮取文件名。
 
 ```sh
 RECEIPT="$(rg -o --no-filename 'file=cache-prune-live-[0-9]+-[0-9]+\.tsv' "$LOG/02-unreferenced.log" | cut -d= -f2)"
@@ -122,6 +122,6 @@ git -C "$REPO" status --short -- "release/evidence/0.1.15/$RECEIPT"
 
 ```
 
-核对尾行的版本、执行源码 revision、结果和失败计数，再核各类条目数、表观字节和已通过的复核。将该轮新摘要与同 epoch/pid 的逐项删除前回执按列出的明确路径提交。仅出现逐项删除前回执时，不能把它算作已删除。PARTIAL 或 REFUSED 的回执按实际结果保留。已有发布证据原位保留。
+核对尾行的版本、执行源码 revision、结果和失败计数，再核各类条目数、表观字节和已通过的复核。将该轮新摘要与同 epoch/pid 的逐项删除前回执按列出的明确路径提交。仅出现逐项删除前回执时，不能把它算作已删除。PARTIAL 或 REFUSED 的回执按实际结果保留。`quarantined_unfinished` 表示原路径已经移入隔离区但清理未完成，结果为 PARTIAL。它不计入已删条目或已清理字节。字节溢出记 UNMEASURED，仍保留实际已删条目数。过期部分产物和旧预跑完成删除后的事后静默探测标记为 `not-required`。没有完成删除的类别标记为 `skipped`。已有发布证据原位保留。
 
 清理没有 Git 回滚。若日志显示 partial-quarantine，停止并保留日志给出的隔离目录。仍有完整隔离副本时，在确认原路径空闲、写锁及引用后才恢复原名。已经删除的快照只能从独立的受核验备份恢复，或从发布所绑定的源提交重建，再核对 revision 和快照身份。
