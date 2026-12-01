@@ -16,7 +16,10 @@
 #pragma cx use sys.proc
 #pragma cx use sys.sha
 #pragma cx use sys.time
-#pragma cx use sysx.poll
+#pragma cx use net.tcp
+#pragma cx use net.unix
+#pragma cx use os.osx
+#pragma cx use sys.netpoll
 #pragma cx use sysx.reaper
 #pragma cx use mem.bytes
 #pragma cx use cxlib.netpack
@@ -601,6 +604,139 @@ static int accept_lease(const char *text, long deadline) {
     free(copy);
     return matches == 1 && good == 1;
 }
+
+/* The caller is already running. Do not start devsvc-core, load its pinned
+   executable, or substitute the accept-trees.tsv persistence file. */
+static int accept_git(char **argv, char *out, size_t cap, const sy_deadline_t *d) {
+    long left = sy_deadline_left(d) / 1000;
+    if (left <= 0) return 0;
+    if (left > 3) left = 3;
+    np_result r = {0};
+    char why[200];
+    int rc = np_run(argv, ".", 0, (int)left, &r, why, sizeof why);
+    int ok = !rc && !r.rc && !r.timed_out && !r.residue && r.out && r.outn > 0 &&
+             r.outn < cap && !memchr(r.out, 0, r.outn) && r.out[r.outn - 1] == '\n' &&
+             !mm_copy(out, cap, r.out, r.outn);
+    if (ok) out[r.outn] = 0;
+    np_free(&r);
+    return ok;
+}
+
+/* Match the keys from the coordinator's committed devsvc configuration.
+   A worktree override may select the instance, never redefine these keys. */
+static int accept_config(char *table, char cache[128], char inst[64]) {
+    for (char *s = table; *s; ) {
+        char *next_line = strchr(s, '\n');
+        if (!next_line) return 0;
+        *next_line++ = 0;
+        char *v = 0, *dst = 0;
+        size_t cap = 0;
+        if (!strncmp(s, "cache_sub\t", 10)) { v = s + 10; dst = cache; cap = 128; }
+        if (!strncmp(s, "inst_env\t", 9)) { v = s + 9; dst = inst; cap = 64; }
+        if (v) {
+            char *tab = strchr(v, '\t');
+            if (tab) *tab = 0;
+            if (*dst || !*v || v[0] == '/' || strstr(v, "..") || strchr(v, '\r') ||
+                cx_fmt(dst, cap, "%s", v)) return 0;
+        }
+        s = next_line;
+    }
+    return cache[0] && safe(inst);
+}
+
+static int accept_socket(char path[100], const sy_deadline_t *d) {
+    static const char *const git_overrides[] = {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", 0
+    };
+    for (int i = 0; git_overrides[i]; i++) if (sy_env(git_overrides[i])) return 0;
+    static char table[1 << 16];
+    char *cfg[] = {"git", "--no-optional-locks", "show", "HEAD:tools/devsvc-repo.tsv", 0};
+    char cache[128] = "", inst[64] = "";
+    if (!accept_git(cfg, table, sizeof table, d) || !accept_config(table, cache, inst)) return 0;
+    const char *explicit_dir = sy_env(inst);
+    if (explicit_dir && *explicit_dir)
+        return explicit_dir[0] == '/' && !cx_fmt(path, 100, "%s/sock", explicit_dir);
+
+    char *query[] = {"git", "--no-optional-locks", "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
+    char common[4096], home[4096], sha[65];
+    if (!accept_git(query, common, sizeof common, d) || common[0] != '/') return 0;
+    char *nl = strchr(common, '\n');
+    if (!nl || nl[1] || strchr(common, '\r')) return 0;
+    *nl = 0;
+    long n = (long)(nl - common);
+    /* Same historical instance key as devsvc-core inst_dir(). */
+    if (n > 5 && !strcmp(common + n - 5, "/.git")) n -= 5;
+    if (!n || sy_sha256_hex(common, n, sha)) return 0;
+    sha[16] = 0;
+    const char *base = sy_env("DEVSVC_HOME");
+    if (!base || !*base) base = sy_env("DV_PIN_DIR");
+    if (base && *base) return base[0] == '/' && !cx_fmt(path, 100, "%s/%s/sock", base, sha);
+    return sy_homedir(home, sizeof home) >= 0 && !cx_fmt(path, 100, "%s/%s/%s/sock", home, cache, sha);
+}
+
+static int accept_reply_complete(const char *s) {
+    static const char prefix[] = "OK\taccept-trees\tn=";
+    if (strncmp(s, prefix, sizeof prefix - 1)) return 0;
+    s += sizeof prefix - 1;
+    const char *nl = strchr(s, '\n');
+    if (!nl || nl == s || nl - s > 2 || strspn(s, "0123456789") != (size_t)(nl - s)) return 0;
+    long rows = strtol(s, 0, 10);
+    if (rows > 64) return 0;
+    s = nl + 1;
+    for (long i = 0; i < rows; i++) {
+        nl = strchr(s, '\n');
+        if (!nl || strncmp(s, "ACCEPT_TREE\t", 12) || nl - s <= 12) return 0;
+        s = nl + 1;
+    }
+    return !*s;
+}
+
+static int accept_resident(const char *socket, sy_deadline_t d, long lease_until) {
+    if (sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-timeout");
+    int fd = sy_unix_connect(socket, d);
+    if (fd == -ENOENT || fd == -ECONNREFUSED) return refuse("accept-tree-instance-unavailable");
+    if (fd == -ETIMEDOUT) return refuse("accept-tree-instance-timeout");
+    if (fd < 0) return refuse("accept-tree-instance-unverified");
+    static const char request[] = "accept-list\n";
+    static char reply[1 << 18];
+    long n = 0, r = sy_send_all_until(fd, request, sizeof request - 1, d);
+    if (!r) {
+        do {
+            r = sy_recv_until(fd, reply + n, sizeof reply - n - 1, d);
+            if (r > 0) n += r;
+        } while (r > 0 && n < (long)sizeof reply - 1);
+    }
+    sy_close(fd);
+    if (r == -ETIMEDOUT || sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-timeout");
+    if (r || n <= 0 || memchr(reply, 0, (size_t)n) || memchr(reply, '\r', (size_t)n))
+        return refuse("accept-tree-instance-reply-invalid");
+    reply[n] = 0;
+    if (!accept_reply_complete(reply)) return refuse("accept-tree-instance-reply-invalid");
+    return accept_lease(reply, lease_until) ? 0 : refuse("accept-tree-lease-shorter-than-remaining-run-or-unverified");
+}
+
+static int accept_resident_lease(long lease_until) {
+    sy_deadline_t d = sy_deadline_in(12000);
+    char socket[100];
+    if (!accept_socket(socket, &d))
+        return refuse(sy_deadline_left(&d) <= 0 ? "accept-tree-instance-timeout" : "accept-tree-instance-config");
+    return accept_resident(socket, d, lease_until);
+}
+
+static int accept_deadline(long *deadline, long now) {
+    if (now <= 0 || now > LONG_MAX - 10800) return 0;
+    if (!*deadline) *deadline = now + 10800;
+    return now < *deadline;
+}
+
+/* Instance preparation belongs to the orchestrator. The supervisor only
+   reads leases, with one wall-clock deadline for all resumed windows. */
+static int accept_entry(long *deadline) {
+    if (!accept_deadline(deadline, sy_wall_s())) return refuse("prerun-deadline");
+    return accept_resident_lease(*deadline);
+}
+
 static int launcher_digest(const char *path, char sha[65]) {
     char resolved[4096];
     return sy_realpath(path, resolved, sizeof resolved) < 0 ||
@@ -724,33 +860,6 @@ static int child(char **argv, char **env, int seconds, np_result *result) {
     return rc;
 }
 
-static int warm_accept_client(const char *launcher_path) {
-    char *argv[] = {"sh", (char *)launcher_path, "tools/devsvc.cx", "--", "prebuild-self", 0};
-    np_result result = {0};
-    int ok = !child(argv, 0, 55, &result) && !result.rc;
-    if (result.out) fputs(result.out, stdout);
-    if (!ok && result.err) fputs(result.err, stderr);
-    np_free(&result);
-    return ok;
-}
-
-static int query_accept_lease(const char *launcher_path, long deadline) {
-    char *argv[] = {"sh", (char *)launcher_path, "tools/devsvc.cx", "--", "accept-tree", "list", 0};
-    np_result result = {0};
-    int ok = !child(argv, 0, 15, &result) && !result.rc && result.out && accept_lease(result.out, deadline);
-    np_free(&result);
-    return ok;
-}
-
-/* A zero deadline starts a new supervisor. Resumes keep its original deadline. */
-static int accept_entry(const char *launcher_path, long *deadline) {
-    if (!*deadline) {
-        if (!warm_accept_client(launcher_path)) return -1;
-        *deadline = sy_wall_s() + 10800;
-    }
-    return query_accept_lease(launcher_path, *deadline);
-}
-
 static int stream_driver(char **argv, int lock, long seconds, char window[16]) {
     const char *key = "UNISACC_PRERUN_LOCK_STDIN";
     if (sy_env(key) || sy_setenv(key, "1", 1)) return 2;
@@ -779,8 +888,7 @@ static int stream_driver(char **argv, int lock, long seconds, char window[16]) {
             if (waited > 0) running = 0;
         }
         if (eof) { if (running) sy_sleep_ms(20); continue; }
-        sy_pollfd_t watch = {job.out_fd, 1, 0};
-        int polled = sy_poll(&watch, 1, 100);
+        int polled = sy_sock_poll(job.out_fd, SY_POLLIN, 100);
         if (polled < 0 && polled != -EINTR) { failed = 1; break; }
         if (polled <= 0) continue;
         char chunk[4096];
@@ -821,34 +929,6 @@ static int fixture_put(const char *leaf, const char *text) {
            !sy_write_atomic(path, text, strlen(text), 0600);
 }
 
-static int cold_accept_fixture(const char *lease, long deadline) {
-    char mock[4400];
-    if (cx_fmt(mock, sizeof mock, "%s/mock-accept.sh", out) ||
-        !fixture_put("mock-accept.sh.lease", lease) ||
-        !fixture_put("mock-accept.sh",
-            "#!/bin/sh\n"
-            "test \"$1\" = tools/devsvc.cx && test \"$2\" = -- || exit 2\n"
-            "case \"$3:$4\" in\n"
-            "  prebuild-self:) test ! -f \"$0.warm\" && : > \"$0.warm\" ;;\n"
-            "  accept-tree:list)\n"
-            "    if test ! -f \"$0.warm\"; then\n"
-            "      : > \"$0.cold\" || exit 2\n"
-            "      exit 124\n"
-            "    fi\n"
-            "    cat \"$0.lease\" ;;\n"
-            "  *) exit 2 ;;\n"
-            "esac\n")) return 0;
-    char cold[4450];
-    long run_deadline = 0;
-    if (cx_fmt(cold, sizeof cold, "%s.cold", mock) ||
-        query_accept_lease(mock, deadline) || sy_exists(cold) != 1 ||
-        accept_entry(mock, &run_deadline) != 1 || run_deadline <= 0) return 0;
-    long first = run_deadline;
-    if (accept_entry(mock, &run_deadline) != 1 || run_deadline != first ||
-        query_accept_lease(mock, deadline + 2)) return 0;
-    run_deadline = 0;
-    return accept_entry(mock, &run_deadline) == -1 && run_deadline == 0;
-}
 /* Self-test parts: 0 all fixtures, 1 core (no fixture that runs prerun-drive), 2 only the prerun-drive fixtures.
  * Fixtures outside the selected part still run where later fixtures need their state, but print and count nothing. */
 static int self_part;
@@ -1066,6 +1146,47 @@ static void prior_fixture(int *failed) {
     previous_public_sha = 0;
 }
 
+typedef struct { int listener; const char *reply; } AcceptPeer;
+
+static int accept_peer(void *opaque) {
+    AcceptPeer *peer = (AcceptPeer *)opaque;
+    static const char request[] = "accept-list\n";
+    char got[sizeof request - 1];
+    int fd = sy_tcp_accept_from(peer->listener, sy_deadline_in(1800), 0);
+    sy_close(peer->listener);
+    if (fd < 0) return 1;
+    sy_deadline_t d = sy_deadline_in(1800);
+    long n = 0;
+    while (n < (long)sizeof got) {
+        long r = sy_recv_until(fd, got + n, sizeof got - n, d);
+        if (r <= 0) break;
+        n += r;
+    }
+    int ok = n == (long)sizeof got && !memcmp(got, request, sizeof got) &&
+             !sy_send_all_until(fd, peer->reply, strlen(peer->reply), d);
+    sy_close(fd);
+    return ok ? 0 : 1;
+}
+
+static int accept_exchange_fixture(const char *reply, long until, int want_rc) {
+    char dir[100], socket[100];
+    if (sy_mkdtemp("/tmp", "pr-lease-", dir, sizeof dir)) return 0;
+    if (cx_fmt(socket, sizeof socket, "%s/sock", dir)) { (void)sy_remove_all(dir); return 0; }
+    AcceptPeer peer = {sy_unix_listen(socket, 1), reply};
+    int pipes[2], pid = peer.listener < 0 ? -1 : sy_fork_session(accept_peer, &peer, pipes);
+    if (peer.listener >= 0) sy_close(peer.listener);
+    int rc = -1, waited = -1;
+    if (pid > 0) {
+        rc = accept_resident(socket, sy_deadline_in(2500), until);
+        waited = sy_wait(pid, 0);
+        sy_close(pipes[0]);
+        sy_close(pipes[1]);
+    }
+    int removed = sy_unlink(socket);
+    int clean = (removed == 0 || removed == -ENOENT) && !sy_remove_all(dir);
+    return rc == want_rc && waited == 0 && clean;
+}
+
 static int self_test(void) {
     static const char rev[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     char sha[65] = {0};
@@ -1171,12 +1292,36 @@ static int self_test(void) {
     int lease_ok = !cx_fmt(lease, sizeof lease, "ACCEPT_TREE\tstate=active\tworktree=%s\tcommit=%s\texpires_ts=%ld\n",
                 root, rev, need + 1) && accept_lease(lease, need) && !accept_lease(lease, need + 2);
     fixture_result("lease-compares-remaining-deadline", lease_ok, &failed);
-    long cold_need = sy_wall_s() + 10860;
-    fixture_result("cold-accept-client-prebuilt-before-lease-query",
-                   !cx_fmt(lease, sizeof lease,
-                           "ACCEPT_TREE\tstate=active\tworktree=%s\tcommit=%s\texpires_ts=%ld\n",
-                           root, rev, cold_need + 1) &&
-                   cold_accept_fixture(lease, cold_need), &failed);
+    char no_socket[4400] = "";
+    int missing_instance = 0;
+    if (!cx_fmt(no_socket, sizeof no_socket, "%s/missing.sock", out) && sy_exists(no_socket) == 0) {
+        long t0 = sy_now_ms();
+        int res = accept_resident(no_socket, sy_deadline_in(12000), need);
+        long t1 = sy_now_ms();
+        missing_instance = res == 2 && t0 >= 0 && t1 >= t0 && t1 - t0 < 15000 && sy_exists(no_socket) == 0;
+    }
+    fixture_result("accept-tree-no-instance-under-15s", missing_instance, &failed);
+    fixture_result("accept-tree-expired-transport-refused",
+        no_socket[0] && accept_resident(no_socket, sy_deadline_in(0), need) == 2, &failed);
+    int wire_ok = !cx_fmt(lease, sizeof lease,
+        "OK\taccept-trees\tn=1\nACCEPT_TREE\tid=fixture\towner=fixture\tcommit=%s\tworktree=%s"
+        "\texpires_in_s=61\texpires_ts=%ld\treadonly=dac-guarded\tstate=active\n", rev, root, need + 1);
+    fixture_result("accept-tree-real-socket-lease", wire_ok && accept_exchange_fixture(lease, need, 0), &failed);
+    fixture_result("accept-tree-real-socket-short-lease-refused",
+                   wire_ok && accept_exchange_fixture(lease, need + 2, 2), &failed);
+    int truncated = wire_ok && strlen(lease) > 1;
+    if (truncated) lease[strlen(lease) - 1] = 0;
+    fixture_result("accept-tree-truncated-response-refused",
+                   truncated && accept_exchange_fixture(lease, need, 2), &failed);
+    fixture_result("accept-tree-wire-row-count-enforced",
+        accept_reply_complete("OK\taccept-trees\tn=1\nACCEPT_TREE\tstate=active\n") &&
+        !accept_reply_complete("OK\taccept-trees\tn=2\nACCEPT_TREE\tstate=active\n"), &failed);
+    long run_deadline = 0;
+    fixture_result("accept-tree-resume-keeps-original-run-deadline",
+        !accept_deadline(&run_deadline, -1) && !run_deadline &&
+        accept_deadline(&run_deadline, 100) && run_deadline == 10900 &&
+        accept_deadline(&run_deadline, 200) && run_deadline == 10900 &&
+        !accept_deadline(&run_deadline, 10900), &failed);
     char trusted[4400];
     if (cx_fmt(trusted, sizeof trusted, "%s/unisacc.com", root) ||
         pm_sha(trusted, 256L << 20, launcher_sha)) { sy_remove_all(out); return 2; }
@@ -1269,17 +1414,14 @@ int main(int argc, char **argv) {
     long deadline = 0;
     int rc = 2;
     for (int i = 0; i <= policies; i++) {
-        int lease_ok = accept_entry("./unisacc.com", &deadline);
-        if (lease_ok <= 0) {
-            rc = refuse(lease_ok < 0 ? "accept-tree-client-prewarm" :
-                        "accept-tree-lease-shorter-than-remaining-run-or-unverified");
-            break;
-        }
+        rc = accept_entry(&deadline);
+        if (rc) break;
         if (!launcher(repair)) { rc = refuse("dangling-launcher"); break; }
         char *run[] = {"sh", "./unisacc.com", "tools/prerun-drive.cx", "--", "run", "--root", root,
                        "--candidate", (char *)candidate, "--out", out, "--resume", "--no-keep-going", 0};
-        long left = deadline - sy_wall_s();
-        if (left < 1) { rc = refuse("prerun-deadline"); break; }
+        long now = sy_wall_s();
+        if (now <= 0 || now >= deadline) { rc = refuse("prerun-deadline"); break; }
+        long left = deadline - now;
         char window[16] = "";
         rc = stream_driver(run, lock, left, window);
         int resume = rc == 1 && window[0] && mark_window(window);
