@@ -439,6 +439,7 @@ static void ci_json(int bad) {
     put(td, "ci.json", b.p); free(b.p);
 }
 static char fx_head[64];
+static int fixture_version_canary;
 static void set_fx_chain_rev(const char *sha) {
     put(td, "chain_rev", sha);
 }
@@ -478,7 +479,9 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
         "3\t0.0.106\tfixture\t已公开\t-\n4\t0.0.107\tfixture\t已公开\t-\n"
         "5\t0.0.108\tfixture\t建议\t-\n6\t0.0.97\tfixture\t已公开\t-\n");
     /* fake APE and assets */
-    cx_fmt(t, sizeof t, "#!/bin/sh\necho unisacc %s\n", apever); put(lay, leafs[0], t);
+    if (cx_fmt(t, sizeof t, fixture_version_canary ?
+               "#!/bin/sh\nprintf 'ran\\n' > \"$HOME/preflight-version-ran\"\necho unisacc %s\n" :
+               "#!/bin/sh\necho unisacc %s\n", apever) || put(lay, leafs[0], t)) die("layout APE");
     put(lay, "pkg.bin", "pkg bytes\n"); put(lay, "slice-win-arm64", "slice bytes\n");
     put(lay, "unisacc.com.build.json", "{\"version\":\"0.0.99\"}\n"); put(lay, "build.json", "{\"version\":\"0.0.99\"}\n");
     for (int i = 0; i < 5; i++) { cx_fmt(p, sizeof p, "%s/%s", lay, leafs[i]); sha_of(p, sha[i]); }
@@ -583,9 +586,11 @@ static int rx(const char *a1, const char *a2, const char *a3, const char *tool) 
     cx_fmt(up, sizeof up, "%s/%s", root, leafs[0]); cx_fmt(tp, sizeof tp, "%s/%s", root, tool ? tool : "tools/release-exec.cx");
     if (cx_fmt(ex, sizeof ex, "%s/%s", td, rx_out_leaf)) die("fixture output path");
     v[k++]=tool?hookbin:execbin;
-    v[k++] = "--execute"; v[k++] = candidate_input; v[k++] = "--layout"; v[k++] = lay;
+    int preflight_mode = a1 && tx_eqz(a1, "--preflight");
+    v[k++] = preflight_mode ? "--preflight" : "--execute";
+    v[k++] = candidate_input; v[k++] = "--layout"; v[k++] = lay;
     v[k++] = "--out"; v[k++] = ex; v[k++] = "--baseline"; v[k++] = "/nonexistent-baseline";
-    if (a1) v[k++] = (char *)a1; if (a2) v[k++] = (char *)a2; if (a3) v[k++] = (char *)a3;
+    if (a1 && !preflight_mode) v[k++] = (char *)a1; if (a2) v[k++] = (char *)a2; if (a3) v[k++] = (char *)a3;
     /* Production default: chain_waive = 0 (no --post-chain-merge), so regular execute fixtures cover HEAD == chain_rev. */
     { int is_dry = (a1 && tx_eqz(a1, "--dry")) || (a2 && tx_eqz(a2, "--dry")) || (a3 && tx_eqz(a3, "--dry"));
       if (chain_waive && !is_dry) { v[k++] = "--post-chain-merge"; v[k++] = "fixture-head-is-not-chain-rev"; } }
@@ -857,16 +862,9 @@ static void prior_strict(const char *path,const char *id,const char *header_sha,
     free(bytes.p);
 }
 
-static void part_prior(void) {
-    const char *old="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const char *other="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+static void prior_fixture_history(const char *old) {
     const char *cand_rel="release/candidate.tsv";
-    const char *old_rel="release/evidence/0.0.99/prior.tsv";
-    const char *cur_rel="release/evidence/v0.0.99-strict-2026-01-01.tsv";
-    const char *policy_rel="release/evidence/0.0.99/expected-fail.tsv";
-    const char *id="prior-case";
-    char path[4500],previous[1024],policy[1024],digest[65],line[480];
-    fixture(99,0,0,0);
+    char path[4500], previous[1024];
     if(cx_fmt(path,sizeof path,"%s/%s",fx,cand_rel))die("prior fixture path");
     char *current=slurp(path);
     if(!current||
@@ -879,6 +877,18 @@ static void part_prior(void) {
        put(fx,cand_rel,current)||git("add",cand_rel,0,0,0,0,0)||
        git("commit","-qm","new release numbering slot",0,0,0,0))die("prior fixture history");
     free(current);
+}
+
+static void part_prior(void) {
+    const char *old="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *other="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const char *old_rel="release/evidence/0.0.99/prior.tsv";
+    const char *cur_rel="release/evidence/v0.0.99-strict-2026-01-01.tsv";
+    const char *policy_rel="release/evidence/0.0.99/expected-fail.tsv";
+    const char *id="prior-case";
+    char path[4500],policy[1024],digest[65],line[480];
+    fixture(99,0,0,0);
+    prior_fixture_history(old);
     if(cx_fmt(path,sizeof path,"%s/release/evidence/0.0.99/prior-link.tsv",fx)||
        symlink("prior.tsv",path))die("prior symlink fixture");
     const char *names[]={"G1.prior-matches","G1.prior-sha-mismatch","G1.prior-row-missing",
@@ -1087,6 +1097,105 @@ static void part_integrator(int mode) {
            mode == 2 ? "integrator.wrong-worker-head-refused" : "integrator.wrong-owner-refused-before-write");
         free(log);
     }
+}
+
+static void part_preflight(void) {
+    const char *old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *old_leaf = "release/evidence/0.0.99/prior.tsv";
+    const char *policy = "release/evidence/0.0.99/expected-fail.tsv";
+    const char *notes = "release/notes-0.0.99.md";
+    char output[4400], fetched[4400], strict_path[4500], old_path[4500], receipt[4500], index[4500];
+    if (cx_fmt(output, sizeof output, "%s/xout", td) ||
+        cx_fmt(fetched, sizeof fetched, "%s/.git/FETCH_HEAD", fx) ||
+        cx_fmt(strict_path, sizeof strict_path, "%s/release/evidence/v0.0.99-strict-2026-01-01.tsv", fx) ||
+        cx_fmt(old_path, sizeof old_path, "%s/%s", fx, old_leaf) ||
+        cx_fmt(receipt, sizeof receipt, "%s/release/evidence/0.0.99/prior-expected-fail.tsv", fx) ||
+        cx_fmt(index, sizeof index, "%s/release/evidence/0.0.99/INDEX.tsv", fx)) die("preflight paths");
+    fixture(99, 0, 0, 0);
+    prior_fixture_history(old);
+    np_buf strict = {0};
+    char line[600], digest[65], policy_row[560];
+    if (cx_fmt(line, sizeof line, "%s\n# source=%s ape_sha256=%s\n", of_strict_header(), fx_head, sha[0]))
+        die("preflight strict header");
+    np_puts(&strict, line);
+    prior_strict_row(&strict, "prior-case", sha[0], sha[0], "FAIL", 1, "7", "7/2", 0);
+    prior_strict_row(&strict, "unlisted-red", sha[0], sha[0], "FAIL", 1, "1", "1/1", 0);
+    if (cx_fmt(line, sizeof line, "SUMMARY\tUNKNOWN=0\tINVALID=0\tape_sha256=%s\tversion=unisacc 0.0.99\n", sha[0]))
+        die("preflight strict summary");
+    np_puts(&strict, line);
+    if (cx_write(strict_path, strict.p, strict.n) || put(fx, notes, "# release notes\nNon-ASCII: \xe9.\n") ||
+        put(td, "calls.log", "")) die("preflight fixture");
+    free(strict.p);
+    prior_strict(old_leaf, "prior-case", old, old, "FAIL", 1, "7", "7/2", 19);
+    sha_of(old_path, digest);
+    if (cx_fmt(policy_row, sizeof policy_row,
+               "batch\texpected\treason\nprior-case\tprior=%s\texpires=0.0.100 evidence=prior.tsv evidence-sha256=%s\n", old, digest) ||
+        put(fx, policy, policy_row)) die("preflight prior policy");
+    int rc = rx("--preflight", 0, 0, 0);
+    sy_printf("PREFLIGHT_FIXTURE\trc=%d\n%s", rc, out);
+    ck(rc == 2 && has(out, "GATE\t1\tEXPECTED_FAIL\tFAIL\tprior-source-differs batch=prior-case") &&
+       has(out, "GATE\t1\tSTRICT\tFAIL\tbatch unlisted-red status=FAIL not PASS and not in expected-fail.tsv") &&
+       has(out, "GATE\t1\tPUBLIC_NOTES\tFAIL\trelease body contains non-ASCII bytes") &&
+       has(out, "RELEASE_EXEC\tPREFLIGHT\tfail=3"), "preflight.collects-three-independent-failures");
+    ck(has(out, "GATE\t1\tPUBLIC_NOTES_APPENDIX\tPENDING") && has(out, "GATE\t1\tMAIN_FETCH\tPENDING") &&
+       has(out, "GATE\t1\tRELEASE_BRANCH\tPENDING") && has(out, "GATE\t1\tX_PUSHED\tPENDING") &&
+       !has(out, "GATE\t1\tPUBLIC_NOTES_APPENDIX\tPASS"), "preflight.leaves-dependent-and-remote-checks-pending");
+    char *log = calls();
+    ck(log && !*log && sy_exists(output) == 0 && sy_exists(fetched) == 0 && !has(out, "ROLLBACK\t"),
+       "preflight.no-output-directory-fetch-or-release-action");
+    free(log);
+
+    prior_strict(old_leaf, "prior-case", old, old, "FAIL", 1, "7", "7/2", 0);
+    sha_of(old_path, digest);
+    if (cx_fmt(policy_row, sizeof policy_row,
+               "batch\texpected\treason\nprior-case\tprior=%s\texpires=0.0.100 evidence=prior.tsv evidence-sha256=%s\n"
+               "unlisted-red\t1/1\tfixture\n", old, digest) || put(fx, policy, policy_row) ||
+        put(fx, notes, "# release notes\n")) die("preflight corrected inputs");
+    char index_before[65], index_after[65];
+    sha_of(index, index_before);
+    rc = rx("--preflight", 0, 0, 0);
+    sha_of(index, index_after);
+    ck(rc == 0 && has(out, "GATE\t1\tPRIOR_POLICY\tPASS") && has(out, "GATE\t1\tSTRICT\tPASS") &&
+       has(out, "GATE\t1\tPUBLIC_NOTES_APPENDIX\tPASS") && has(out, "GATE\t1\tPUBLIC_NOTES\tPASS") &&
+       tx_eqz(index_before, index_after) && sy_exists(receipt) == 0 && sy_exists(output) == 0,
+       "preflight.valid-prior-does-not-persist-receipts");
+
+    fixture_version_canary = 1;
+    fixture(99, 0, 0, 1);
+    fixture_version_canary = 0;
+    char ratchets[4400], version_canary[4400];
+    if (cx_fmt(ratchets, sizeof ratchets, "%s/release/evidence/0.0.99/ratchets.txt", fx) ||
+        cx_fmt(version_canary, sizeof version_canary, "%s/preflight-version-ran", td) ||
+        sy_unlink(ratchets) || put(td, "calls.log", "")) die("preflight missing ratchets fixture");
+    receipt_home = 1;
+    rc = rx("--preflight", 0, 0, 0);
+    receipt_home = 0;
+    log = calls();
+    ck(rc == 0 && has(out, "GATE\t1\tRATCHETS\tPENDING") && has(out, "GATE\t1\tPUBLIC_NOTES\tPASS") &&
+       has(out, "RELEASE_EXEC\tPREFLIGHT\tfail=0") &&
+       log && !*log && sy_exists(ratchets) == 0 && sy_exists(output) == 0,
+       "preflight.missing-ratchets-receipt-does-not-run-or-write");
+    ck(has(out, "GATE\t1\tAPE_DIGEST\tPASS") && has(out, "GATE\t1\tAPE_VERSION\tPENDING") &&
+       sy_exists(version_canary) == 0, "preflight.layout-version-does-not-write-home");
+    free(log);
+}
+
+/* Verify the end-to-end deadline separately from the short gate fixture. */
+static void part_preflight_timeout(void) {
+    char notes[4400];
+    fixture(99, 0, 0, 1);
+    if (cx_fmt(notes, sizeof notes, "%s/release/notes-0.0.99.md", fx) || sy_unlink(notes))
+        die("preflight timeout fixture path");
+    char *fifo[] = {"mkfifo", "--", notes, 0};
+    if (sh(fifo, fx, 0, 0)) die("preflight timeout fixture FIFO");
+    long start = sy_now_ms();
+    int rc = rx("--preflight", 0, 0, 0);
+    long elapsed = sy_now_ms() - start;
+    sy_printf("PREFLIGHT_TIMEOUT\trc=%d\telapsed_ms=%ld\n%s", rc, elapsed, out);
+    ck(rc == 2 && elapsed >= 48000 && elapsed < 54000 &&
+       has(out, "GATE\t1\tPUBLIC_NOTES\tFAIL\tpreflight check exceeded deadline") &&
+       !has(out, "worker reap not confirmed"),
+       "preflight.reaps-blocked-gate-worker-before-outer-bound");
 }
 
 static void part_f(void) {
@@ -2373,7 +2482,9 @@ int main(int argc, char **argv) {
     else if (strchr(part, 'b')) { part_b(); part_y1(0); }
     if (strchr(part, 'c')) part_c();
     if (strchr(part, 'r')) part_r();
-    if (strchr(part, 'f')) part_f();
+    if (strchr(part, 'f')) { part_f(); part_preflight(); }
+    else if (strchr(part, 'e')) part_preflight();
+    if (strchr(part, 't')) part_preflight_timeout();
     if (strchr(part, 'g')) part_g();
     if (strchr(part, 'i')) part_integrator(1);
     if (strchr(part, 'j')) part_integrator(0);
