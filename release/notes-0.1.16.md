@@ -71,7 +71,7 @@ New or split checks and their registered batches (each reflects only the run at 
 
 ## Strict evidence
 
-The folded strict evidence records 924 batches: 885 PASS, 17 FAIL and 22 UNKNOWN. The completion receipt records 232 formal windows, with 62 run by the final supervisor and 170 skipped on resume, and `sum_batch_ms=8042162`.
+The folded strict evidence records 924 batches: 886 PASS, 17 FAIL and 21 UNKNOWN (after the serial supplements `X9001` and `X9002`). The completion receipt records 232 formal windows, with 62 run by the final supervisor and 170 skipped on resume, and `sum_batch_ms=8042162`.
 
 The table below preserves the pre-freeze inventory for context. The commit count is from the final pre-numbering tip `4499c71e4`, and the other rows are observations from `618a13fc8`.
 
@@ -89,14 +89,14 @@ The table below preserves the pre-freeze inventory for context. The commit count
 
 ## Known gaps and unmeasured results
 
-Strict prerun qualification on `v0.1.16` (`eb072b1caf172ead0c693c8f781dc75def975460`, through formal window `W0231`, `run.done` present) recorded 39 non-PASS batches (17 FAIL, 22 UNKNOWN); UNKNOWN results are unverified and are never counted as PASS:
+Strict prerun qualification on `v0.1.16` (`eb072b1caf172ead0c693c8f781dc75def975460`, through formal window `W0231`, `run.done` present) recorded 39 non-PASS batches in the prerun windows (17 FAIL, 22 UNKNOWN); after the `X9002` supplement 38 remain non-PASS (17 FAIL, 21 UNKNOWN). UNKNOWN results are unverified and are never counted as PASS:
 
 - **`no-producer` (21 UNKNOWN)**: Deferred batches whose required upstream test materials have no producer in this single-phase prerun, so their status remains UNKNOWN rather than a regression.
 - **`prior` (7 FAIL)**: Seven pre-existing failures (`bad-package`, `cx-l0-sys-net`, `cx-l0-sys-sig`, `cx-l0-sys-spawn`, `cx-process-group-osx`, `constexpr-sizeof`, `ext-net-httpd`) reproduced identically against the prior public release (`89709432...`), confirming no new regression.
 - **`expected-fail` netregen (8 FAIL)**: Eight module and opt-module netregen batches (`module-{lnx,osx}-{arm64,x86_64}` and `opt-module-{lnx,osx}-{arm64,x86_64}`) shifted image hashes deterministically due to the `46c3d708e` environ-guard change; this exception expires in `0.1.16`.
 - **`count-class` (1 FAIL)**: `realprog` matched its established `3/0` count-class baseline from prior releases, indicating no regression.
-- **`manual` — `unit-boundary` (1 FAIL)**: Parallel batch execution reported `count=6/3` whereas isolated serial execution matched the expected `7/2` baseline; it remains recorded as FAIL pending parallel-harness isolation.
-- **`manual` — `cx-core-run-diff` (1 UNKNOWN)**: Exited with `MULTIPHASE_REQUIRED:kernels` (`rc=3`) because prebuilt kernel artifacts are not produced inside the single-phase prerun, leaving this batch UNKNOWN (not PASS).
+- **`manual` - `unit-boundary` (1 FAIL, expected `7/2`)**: The prerun window reported `count=6/3` because `tests/unit-boundary.cx` builds its compiler command in a fixed 12000-byte buffer from absolute paths under `TMPDIR`; the long prerun session `TMPDIR` overflowed it for the 255/256/257-unit rows (`command-line-bound`, the product was never invoked). A serial supplement `X9001` under `TMPDIR=/tmp`, the same environment as 0.1.12-0.1.15, recorded `count=7/2` and is the count of record; both rows are kept in the strict evidence. The test fix (relative paths or a dynamic buffer) is scheduled for 0.1.17.
+- **`manual` - `cx-core-run-diff` (UNKNOWN in the prerun, then PASS)**: The prerun deferred it with `MULTIPHASE_REQUIRED:kernels` (`rc=3`) because kernel artifacts are not produced inside the single-phase prerun. An explicit-input supplement `X9002` (same practice as 0.1.15 `Z162`) ran it with the formal chain `fixedpoint/g3` kernels (`x86_64.kernel` SHA256 `dc848eddf5c6ea6b71868b959cce580bd1625d991a3d45ef5cac954a0fafc14d`) against the candidate APE: `CORE_RUN_DIFF cases=5 failed=0`, PASS. The original UNKNOWN rows are retained.
 - **Not-run scope**: Cross-platform `release`-tier batches (e.g., `arm64-ext-net-unix` and non-Linux native targets) were not executed in the local `lnx/x86_64` prerun and are covered separately by multi-target CI qualification.
 - The crypto migration to `cx-pkgs` is outside this release.
 
