@@ -45,19 +45,19 @@ static int wa_read(const char *path, unsigned char **buf, int64_t *n) {
 }
 
 static int wa_path(const char *dir, const char *owner, const char *old, const char *new_top) {
-    char expected[1024], prefix[1024];
+    char legacy[1024], canonical[1024];
     if (!own_agent_name(owner) || strchr(dir, '\t') || strchr(dir, '\n') || strchr(dir, '\r') ||
-        cx_fmt(expected, sizeof expected, "%s/.claude/worktrees/v-%s", dir, owner) ||
-        !tx_eqz(expected, new_top) ||
-        cx_fmt(prefix, sizeof prefix, "%s/.claude/worktrees/w-%s", dir, owner)) return 0;
-    long n = strlen(prefix);
-    return tx_prefix(old, strlen(old), prefix, n) &&
-           (!old[n] || old[n] == '-') && own_agent_leaf(strrchr(old, '/') + 1) &&
-           !strchr(old + n, '/');
+        cx_fmt(legacy, sizeof legacy, "%s/.claude/worktrees/v-%s", dir, owner) ||
+        cx_fmt(canonical, sizeof canonical, "%s/.claude/worktrees/w-%s", dir, owner)) return 0;
+    if (tx_eqz(new_top, canonical)) return tx_eqz(old, legacy);
+    long n = strlen(canonical);
+    return tx_eqz(new_top, legacy) && tx_prefix(old, strlen(old), canonical, n) &&
+           (!old[n] || old[n] == '-') && !strchr(old + n, '/') &&
+           own_agent_leaf(strrchr(old, '/') + 1);
 }
 
 static int wa_check(const char *common, const char *old, const unsigned char *bytes, long length,
-                    wa_receipt *proof) {
+                    int prefix, wa_receipt *proof) {
     char path[1200], tail[65];
     memset(tail, '0', sizeof tail - 1);
     tail[sizeof tail - 1] = 0;
@@ -74,6 +74,7 @@ static int wa_check(const char *common, const char *old, const unsigned char *by
             tx_field(row, n, '\t', 2, &top, &tn)) goto done;
         at += n + 1;
         if (!tx_same(row + top, tn, old, strlen(old))) continue;
+        if (prefix && consumed == length) continue;
         char input[2400], computed[65];
         if (n + 1 > length - consumed || !tx_same(row, n + 1, (const char *)bytes + consumed, n + 1) ||
             tx_field(row, n, '\t', 8, &digest, &dn) || digest < 1 || dn != 64 ||
@@ -97,15 +98,19 @@ int wa_exact_anchor(const char *common, const char *top, const char *local) {
     unsigned char *bytes = 0;
     int64_t size = 0;
     wa_receipt proof;
-    int rc = wa_read(local, &bytes, &size) != 1 || wa_check(common, top, bytes, size, &proof);
+    int rc = wa_read(local, &bytes, &size) != 1 || wa_check(common, top, bytes, size, 0, &proof);
     if (bytes) mm_free(bytes);
     return rc;
 }
 
-static int wa_paths(const char *common, const char *owner, char *receipt, char *archive) {
+static int wa_paths(const char *common, const char *owner, const char *top, char *receipt, char *archive) {
+    const char *leaf = strrchr(top, '/');
+    int canonical = leaf && !strncmp(leaf + 1, "w-", 2);
+    const char *kind = canonical ? "adopt2" : "adopt";
     return !own_agent_name(owner) ||
-           cx_fmt(receipt, 1200, "%s/unisacc-adopt-%s.tsv", common, owner) ||
-           cx_fmt(archive, 1200, "%s/unisacc-adopt-%s.ledger", common, owner);
+           cx_fmt(receipt, 1200, "%s/unisacc-%s-%s.%s", common, kind, owner,
+                  canonical ? "receipt" : "tsv") ||
+           cx_fmt(archive, 1200, "%s/unisacc-%s-%s.ledger", common, kind, owner);
 }
 
 static int wa_render(char *line, size_t cap, const char *owner, const char *new_top,
@@ -121,14 +126,14 @@ int wa_load(const char *common, const char *owner, const char *new_top, wa_recei
     int64_t n = 0, b = 0;
     long old, on, root_n = strlen(common) - 5;
     if (root_n <= 0 || !tx_eqz(common + root_n, "/.git") ||
-        tx_copy(dir, sizeof dir, common, root_n) || wa_paths(common, owner, receipt, archive)) return -1;
+        tx_copy(dir, sizeof dir, common, root_n) || wa_paths(common, owner, new_top, receipt, archive)) return -1;
     int rc = wa_read(receipt, &row, &n);
     if (rc <= 0) return rc;
     rc = -1;
     if (!tx_field((const char *)row, n, '\t', 2, &old, &on) &&
         !tx_copy(proof->old, sizeof proof->old, (const char *)row + old, on) &&
         wa_path(dir, owner, proof->old, new_top) && wa_read(archive, &bytes, &b) == 1 &&
-        !wa_check(common, proof->old, bytes, b, proof) &&
+        !wa_check(common, proof->old, bytes, b, 1, proof) &&
         !wa_render(rendered, sizeof rendered, owner, new_top, proof) &&
         tx_same(rendered, strlen(rendered), (const char *)row, n)) rc = 1;
     if (bytes) mm_free(bytes);
@@ -159,6 +164,34 @@ static int wa_fsync_directory(const char *path) {
     return sy_close(fd) || rc;
 }
 
+/* A returning w- path can already have a history in the common ledger.
+   Restore its authenticated prefix before the next gate appends to it. */
+static int wa_publish_local(const char *common, const char *owner, const char *from, const char *to,
+                            const char *build, const char *local, int found) {
+    const char *leaf = strrchr(to, '/');
+    if (!leaf || strncmp(leaf + 1, "w-", 2))
+        return found && (sy_unlink(local) || wa_fsync_directory(build));
+    wa_receipt previous, exact;
+    unsigned char *saved = 0;
+    int64_t n = 0;
+    int rc = wa_load(common, owner, from, &previous);
+    if (rc < 0) return 1;
+    if (rc == 1 && tx_eqz(previous.old, to)) {
+        char receipt[1200], archive[1200], digest[65];
+        if (wa_paths(common, owner, from, receipt, archive) || wa_read(archive, &saved, &n) != 1) return 1;
+        if (sy_sha256_hex(saved, n, digest) || !tx_eqz(digest, previous.digest)) {
+            mm_free(saved);
+            return 1;
+        }
+    }
+    rc = wa_check(common, to, saved, n, 0, &exact);
+    if (!rc && n)
+        rc = sy_mkdir_all(build, 0755) || sy_write_atomic(local, saved, n, 0644) || wa_fsync_directory(build);
+    if (!rc && !n && found) rc = sy_unlink(local) || wa_fsync_directory(build);
+    mm_free(saved);
+    return rc;
+}
+
 int wa_adopt(const char *root, const char *owner, const char *old, const char *new_top) {
     char actual[1024], common[1040], admin[1200], branch[80], build[1200], local[1200];
     char receipt[1200], archive[1200], line[2400], candidate[65];
@@ -169,14 +202,20 @@ int wa_adopt(const char *root, const char *owner, const char *old, const char *n
         sy_realpath(new_top, actual, sizeof actual) < 0 || !tx_eqz(actual, new_top) ||
         cx_fmt(common, sizeof common, "%s/.git", root) ||
         cx_fmt(admin, sizeof admin, "%s/worktrees/%s", common, strrchr(old, '/') + 1) ||
-        cx_fmt(branch, sizeof branch, "refs/heads/v/%s", owner) ||
+        cx_fmt(branch, sizeof branch, "refs/heads/%c/%s", strrchr(new_top, '/')[1], owner) ||
         !wa_git(root, "rev-parse", "--show-toplevel", 0, root) ||
         !wa_git(new_top, "rev-parse", "--show-toplevel", 0, new_top) ||
-        !wa_git(new_top, "rev-parse", "--absolute-git-dir", 0, admin) ||
         !wa_git(new_top, "rev-parse", "--path-format=absolute", "--git-common-dir", common) ||
         !wa_git(new_top, "symbolic-ref", "HEAD", 0, branch))
         return wa_refuse("worktree-identity");
-    if (wa_paths(common, owner, receipt, archive) ||
+    if (!wa_git(new_top, "rev-parse", "--absolute-git-dir", 0, admin)) {
+        wa_receipt previous;
+        if (strrchr(new_top, '/')[1] != 'w' || wa_load(common, owner, old, &previous) != 1 ||
+            cx_fmt(admin, sizeof admin, "%s/worktrees/%s", common, strrchr(previous.old, '/') + 1) ||
+            !wa_git(new_top, "rev-parse", "--absolute-git-dir", 0, admin))
+            return wa_refuse("worktree-identity");
+    }
+    if (wa_paths(common, owner, new_top, receipt, archive) ||
         cx_fmt(build, sizeof build, "%s/build", new_top) ||
         cx_fmt(local, sizeof local, "%s/deferred-gates.tsv", build)) return wa_refuse("path-size");
     int brc = sy_lstat(build, &st);
@@ -200,21 +239,21 @@ int wa_adopt(const char *root, const char *owner, const char *old, const char *n
     if (found < 0) goto done;
     if (known) {
         if (found && sy_sha256_hex(bytes, n, candidate)) goto done;
-        if (found && tx_eqz(proof.digest, candidate)) {
-            if (sy_unlink(local) || wa_fsync_directory(build)) { error = "rotate-ledger"; goto done; }
+        if (!found || tx_eqz(proof.digest, candidate)) {
+            if (wa_publish_local(common, owner, old, new_top, build, local, found)) { error = "rotate-ledger"; goto done; }
         } else if (found) {
             wa_receipt current;
-            if (wa_check(common, new_top, bytes, n, &current)) { error = "new-ledger-unmirrored"; goto done; }
+            if (wa_check(common, new_top, bytes, n, 0, &current)) { error = "new-ledger-unmirrored"; goto done; }
         }
     } else {
         if (tx_copy(proof.old, sizeof proof.old, old, strlen(old)) ||
-            wa_check(common, old, bytes, n, &proof)) { error = "ledger-unmirrored"; goto done; }
+            wa_check(common, old, bytes, n, 0, &proof)) { error = "ledger-unmirrored"; goto done; }
         if (wa_render(line, sizeof line, owner, new_top, &proof) ||
             sy_write_atomic(archive, n ? bytes : (const unsigned char *)"", n, 0600) ||
             sy_write_atomic(receipt, line, strlen(line), 0600) ||
             wa_fsync_directory(common)) { error = "persist-receipt"; goto done; }
         if (wa_load(common, owner, new_top, &proof) != 1) { error = "receipt-unverified"; goto done; }
-        if (found && (sy_unlink(local) || wa_fsync_directory(build))) { error = "rotate-ledger"; goto done; }
+        if (wa_publish_local(common, owner, old, new_top, build, local, found)) { error = "rotate-ledger"; goto done; }
     }
     if (wa_render(line, sizeof line, owner, new_top, &proof)) goto done;
     fputs(line, stdout);
