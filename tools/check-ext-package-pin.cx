@@ -84,6 +84,38 @@ static int copy_tsvx(const char *src, const char *dest) {
     return 0;
 }
 
+/* Keep the legacy arm's pin table closed over the packages it populates.
+ * The scoped synthetic arms below build their own tables. */
+static int legacy_fixture_pins(const char *src, const char *dest, int *has_argx, int *has_tsvx) {
+    unsigned char *bytes = 0;
+    int64_t size = 0;
+    int sqlite = 0;
+    if (sy_read_file(src, &bytes, &size, 1048576) < 0 || !bytes || size <= 0) {
+        if (bytes) mm_free(bytes);
+        return 1;
+    }
+    int64_t used = 0;
+    for (int64_t start = 0; start < size;) {
+        int64_t end = start;
+        while (end < size && bytes[end] != '\n') end++;
+        if (end < size) end++;
+        const char *line = (const char *)bytes + start;
+        int argx = tx_prefix(line, end - start, "argx\t", 5);
+        int tsvx = tx_prefix(line, end - start, "tsvx\t", 5);
+        int sql = tx_prefix(line, end - start, "sqlite\t", 7);
+        if (start == 0 || argx || tsvx || sql) {
+            for (int64_t i = start; i < end; i++) bytes[used++] = bytes[i];
+        }
+        *has_argx |= argx;
+        *has_tsvx |= tsvx;
+        sqlite |= sql;
+        start = end;
+    }
+    int rc = !sqlite || sy_write_file(dest, bytes, used, 0644) < 0;
+    mm_free(bytes);
+    return rc;
+}
+
 static int commit_repo(const char *repo, char *rev_out, int rcap) {
     char out[1024];
     char *cv[13];
@@ -308,7 +340,7 @@ static int migration_mirror_cases(const char *tool, const char *base, int *asser
 int main(int argc, char **argv) {
     const char *root = (argc >= 2 && argv[1][0]) ? argv[1] : ".";
     char tool[4400], base[4400], repo[4400], snap[4400], snap_sp[4400], rev[64], rev_empty[64], out[4096];
-    char d1[4400], d2[4400], sp[4400], sm[4400], sd[4400], dp[4400], dm[4400], dd[4400];
+    char d1[4400], d2[4400], source_pins[4400], sp[4400], sm[4400], sd[4400], dp[4400], dm[4400], dd[4400];
     char rp[4400], rm[4400], rd[4400];
     char sam[4400], sas[4400], ram[4400], ras[4400], dam[4400], das[4400], da[4400];
     int assertions = 0, failed = 0, rc, has_argx = 0, has_tsvx = 0;
@@ -322,23 +354,14 @@ int main(int argc, char **argv) {
         cx_fmt(repo, sizeof repo, "%s/repo", base) ||
         cx_fmt(snap, sizeof snap, "%s/snap", base) ||
         cx_fmt(snap_sp, sizeof snap_sp, "%s/snap with spaces", base) ||
-        cx_fmt(sp, sizeof sp, "%s/build/ext-package-pins.tsv", root) ||
+        cx_fmt(source_pins, sizeof source_pins, "%s/build/ext-package-pins.tsv", root) ||
+        cx_fmt(sp, sizeof sp, "%s/fixture-pins.tsv", base) ||
         cx_fmt(sm, sizeof sm, "%s/build/ext-package-files/sqlite.tsv", root) ||
         cx_fmt(sd, sizeof sd, "%s/ext/sqlite/db.cx", root) ||
         cx_fmt(sam, sizeof sam, "%s/build/ext-package-files/argx.tsv", root) ||
         cx_fmt(sas, sizeof sas, "%s/ext/argx/args.cx", root)) return 2;
 
-    {
-        unsigned char *pin_b = 0;
-        int64_t pin_n = 0;
-        if (sy_read_file(sp, &pin_b, &pin_n, 1048576) < 0 || !pin_b || pin_n <= 0) {
-            if (pin_b) mm_free(pin_b);
-            return 2;
-        }
-        if (tx_contains((const char *)pin_b, (long)pin_n, "\nargx\t", 6)) has_argx = 1;
-        if (tx_contains((const char *)pin_b, (long)pin_n, "\ntsvx\t", 6)) has_tsvx = 1;
-        mm_free(pin_b);
-    }
+    if (sy_mkdir_all(base, 0700) || legacy_fixture_pins(source_pins, sp, &has_argx, &has_tsvx)) return 2;
 
     if (cx_fmt(d1, sizeof d1, "%s/build/ext-package-files", repo) ||
         cx_fmt(d2, sizeof d2, "%s/ext/sqlite", repo) ||
@@ -385,7 +408,7 @@ int main(int argc, char **argv) {
     assertions++;
     if (rc != 0 || !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=sqlite", 25) ||
         (has_argx && !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN\tOK\tpackage=argx", 23))) {
-        failed++; printf("FAIL\text-pin-clean\trc=%d\n", rc);
+        failed++; printf("FAIL\text-pin-clean\trc=%d\n%s", rc, out);
     } else printf("PASS\text-pin-clean\n");
 
     /* 2. Coherent tamper of all 3 snapshot files under unchanged REV -> refused */
