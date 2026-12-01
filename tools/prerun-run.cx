@@ -1,6 +1,8 @@
 /* Run and resume the prerun under a single output-directory lock.
    Stream driver progress while retaining only a bounded stop record.
    --stamp-policy-row FREEZE_DEADLINE_EPOCH ROW emits a new TSV policy row.
+   --prior-evidence ROOT REV POLICY VER PREVIOUS_APE PREVIOUS_SHA OUT BATCH
+   runs one prior-class batch, making it possible to schedule the rows serially.
    Supply the eight policy columns with an empty fourth field and append the
    emitted row to the policy file before starting the supervisor.
    Exit codes: 0 done, 1 driver stop, 2 refusal, 3 stopped with alert: STOP.alert
@@ -25,6 +27,7 @@
 typedef struct {
     char id[96], state[16], kind[32], reason[256], candidate[65];
     char source[41], evidence[128], evidence_sha[65], authorizer[64], strict_file[128];
+    char prior_shape[65];
     long rc, ms, expires;
     int raw, timeout, deferred;
 } Row;
@@ -32,6 +35,7 @@ static Row policy[PR_MAX], latest[PR_MAX], current[PR_MAX], history[PR_MAX];
 static int policies, nlatest, ncurrent;
 static char root[4096], out[4096], revision[41], digest[65], stop_id[96], version[32], policy_dir[4400];
 static char launcher_sha[65];
+static const char *previous_public_sha;
 static char files[PR_MAX][128];
 
 static int refuse(const char *detail) {
@@ -135,6 +139,16 @@ static int stamp_policy_row(const char *deadline, char *row) {
            v[0], v[1], v[2], expires, v[4], v[5], v[6], v[7]);
     return 0;
 }
+static int prior_raw_shape(const OfBatchRun *raw, char sha[65]) {
+    char shape[512];
+    return !raw->transport && !strcmp(raw->status, "FAIL") &&
+        !strcmp(raw->scope, "actual-one-batch-no-cached-result") &&
+        (!strcmp(raw->assertions, "UNMEASURED") ||
+         (*raw->assertions && strspn(raw->assertions, "0123456789") == strlen(raw->assertions))) &&
+        !cx_fmt(shape, sizeof shape, "%s\t%s\t%s", raw->marker, raw->headers, raw->assertions) &&
+        !sy_sha256_hex(shape, strlen(shape), sha);
+}
+
 static int load_strict(const char *path, int bound) {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
@@ -149,6 +163,9 @@ static int load_strict(const char *path, int bound) {
             continue;
         }
         if (!line[0] || line[0] == '#') continue;
+        OfBatchRun full_raw = {0};
+        int have_full_raw = previous_public_sha && !strncmp(line, "RAW\t", 4) &&
+            of_parse_batch_run(line + 4, strlen(line + 4), &full_raw, 0, 0) == 1;
         int nf = split(line, v, 24);
         if (nf < 2) { n = -1; break; }
         if (!strcmp(v[0], "SUMMARY") || !strcmp(v[0], "CHECKPOINT") ||
@@ -168,6 +185,7 @@ static int load_strict(const char *path, int bound) {
             if ((!strcmp(r->state, "FAIL") || !strcmp(r->state, "PASS")) &&
                 strcmp(value(v + 2, nf - 2, "transport"), "0"))
                 r->raw = 0;
+            if (r->raw && have_full_raw) (void)prior_raw_shape(&full_raw, r->prior_shape);
             continue;
         }
         if (nf != 9 || !safe(v[0])) { n = -1; break; }
@@ -190,12 +208,171 @@ static int load_strict(const char *path, int bound) {
     fclose(f);
     return n == 0 && (have_source || (!bound && !ncurrent));
 }
+static int prior_header(const char *line, const char *rev, const char *ape) {
+    if (strncmp(line, "# source=", 9) || strncmp(line + 9, rev, 40)) return 0;
+    const char *tail = line + 49;
+    if (*tail && *tail != ' ' && *tail != '\t') return 0;
+    if (!ape) return 1;
+    const char *field = strstr(tail, " ape_sha256=");
+    if (!field || strncmp(field + 12, ape, 64)) return 0;
+    char end = field[76];
+    return !end || end == ' ' || end == '\t';
+}
+
+static int prior_result_file(const char *path, const char *batch, const char *rev,
+                             const char *ape, const char *want_sha, char sha[65],
+                             OfBatchRun *witness) {
+    unsigned char *bytes = 0;
+    int64_t size = 0;
+    if (sy_is_reg(path) != 1 || sy_read_file(path, &bytes, &size, 256L << 10)) return 0;
+    int ok = size > 0 && bytes[size - 1] == '\n' && !memchr(bytes, 0, size) &&
+             !sy_sha256_hex(bytes, size, sha) && (!want_sha || !strcmp(sha, want_sha));
+    int header = 0, bound = 0, summary = 0, pending = 0, matched = 0;
+    OfStrictRow row = {0};
+    for (char *line = (char *)bytes; ok && *line; ) {
+        char *end = strchr(line, '\n');
+        *end = 0;
+        long len = end - line;
+        if (memchr(line, '\r', len)) ok = 0;
+        else if (!strcmp(line, of_strict_header())) {
+            ok = !header++ && !bound && !summary;
+        } else if (!strncmp(line, "# source=", 9)) {
+            ok = header && !bound++ && !summary && prior_header(line, rev, ape);
+        } else if (!strncmp(line, "RAW\t", 4)) {
+            OfBatchRun raw = {0};
+            char shape[65];
+            ok = pending && of_parse_batch_run(line + 4, len - 4, &raw, 0, 0) == 1 &&
+                 !strcmp(raw.id, batch) && !strcmp(raw.candidate, ape) &&
+                 !strcmp(raw.status, row.status) && raw.rc == row.rc;
+            pending = 0;
+            matched = ok && raw.rc > 0 && prior_raw_shape(&raw, shape);
+            if (matched) *witness = raw;
+        } else if (!strncmp(line, "SUMMARY\t", 8)) {
+            char *cols[24];
+            int nc = split(line, cols, 24);
+            ok = bound && !summary++ && !pending && matched && nc > 1 &&
+                 !strcmp(value(cols, nc, "batches"), "1") && !strcmp(value(cols, nc, "PASS"), "0") &&
+                 !strcmp(value(cols, nc, "FAIL"), "1") && !strcmp(value(cols, nc, "UNKNOWN"), "0") &&
+                 !strcmp(value(cols, nc, "INVALID"), "0") && !strcmp(value(cols, nc, "ape_sha256"), ape);
+        } else if (len && line[0] != '#') {
+            ok = bound && !summary && !pending && of_parse_strict_row(line, len, &row, 0, 0) == 1 &&
+                 !strcmp(row.batch, batch) && !strcmp(row.candidate, ape);
+            pending = 1;
+            matched = 0;
+        } else if (pending) {
+            ok = 0;
+        }
+        line = end + 1;
+    }
+    free(bytes);
+    return ok && header == 1 && bound == 1 && summary == 1 && matched && !pending;
+}
+
+static int prior_version(const char *s) {
+    if (strlen(s) >= sizeof version) return 0;
+    for (int part = 0; part < 3; part++) {
+        const char *start = s;
+        while (*s >= '0' && *s <= '9') s++;
+        if (s == start || *s != (part == 2 ? '\0' : '.')) return 0;
+        if (part < 2) s++;
+    }
+    return 1;
+}
+
+static int prior_git_env_clean(void) {
+    static const char *keys[] = {
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE", "GIT_QUARANTINE_PATH", "GIT_PREFIX", "GIT_IMPLICIT_WORK_TREE",
+        "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE", 0
+    };
+    for (int i = 0; keys[i]; i++) if (sy_env(keys[i])) return 0;
+    return 1;
+}
+
+static int prior_checkout_bound(const char *rev) {
+    char why[256], expected[4200];
+    np_result result = {0};
+    char *head[] = {"git", "--no-replace-objects", "rev-parse", "--show-toplevel", "HEAD", 0};
+    if (cx_fmt(expected, sizeof expected, "%s\n%s\n", root, rev)) return 0;
+    int rc = np_run(head, root, 0, 5, &result, why, sizeof why);
+    int valid = !rc && !result.rc && result.outn == strlen(expected) &&
+                !memcmp(result.out, expected, result.outn);
+    np_free(&result);
+    return valid;
+}
+
+static int prior_evidence(char **args) {
+    const char *rev = args[1], *ver = args[3], *want = args[5], *batch = args[7];
+    char ape[4400], scratch[4400], leaf[160], staged[4500], fragment[4500], target[4500], row_target[4500];
+    char sha[65], row[768], why[256];
+    if (!prior_git_env_clean()) return refuse("prior-git-env");
+    if (!pm_hex(rev, 40) || !pm_hex(want, 64) || !prior_version(ver) || !safe(batch) ||
+        sy_realpath(args[0], root, sizeof root) < 0 ||
+        sy_realpath(args[4], ape, sizeof ape) < 0 ||
+        sy_realpath(args[6], out, sizeof out) < 0 || !load_policy(args[2]) ||
+        cx_fmt(revision, sizeof revision, "%s", rev) ||
+        pm_sha(ape, 256L << 20, digest) || strcmp(want, digest)) return refuse("prior-input");
+    Row *p = row_find(policy, policies, batch);
+    if (!p || strcmp(p->kind, "prior") || strcmp(p->source, rev) || p->expires <= sy_wall_s())
+        return refuse("prior-policy");
+    np_result result = {0};
+    if (!prior_checkout_bound(rev)) return refuse("prior-root-rev");
+    sy_stat_t st;
+    if (cx_fmt(leaf, sizeof leaf, "prior%s-%s.tsv", ver, batch) ||
+        cx_fmt(target, sizeof target, "%s/%s", out, leaf) ||
+        cx_fmt(row_target, sizeof row_target, "%s/expected-fail.%s", out, leaf) ||
+        sy_lstat(target, &st) != -ENOENT || sy_lstat(row_target, &st) != -ENOENT)
+        return refuse("prior-output-exists-or-unavailable");
+    if (sy_mkdtemp(out, ".prior-", scratch, sizeof scratch)) return refuse("prior-stage");
+    const char *error = "prior-stage-path";
+    if (!cx_fmt(staged, sizeof staged, "%s/evidence.tsv", scratch) &&
+        !cx_fmt(fragment, sizeof fragment, "%s/expected.tsv", scratch)) {
+        char *run[] = {"env", "TMPDIR=/tmp", "GIT_NO_REPLACE_OBJECTS=1", "sh", "./unisacc.com", "tools/dvqualify.cx", "--", ".",
+                       "--candidate", ape, "--ids", (char *)batch, "--jobs", "1",
+                       "--segment-batches", "1", "--out", staged, 0};
+        int rc = np_run(run, root, 0, 55, &result, why, sizeof why);
+        if (rc) fprintf(stderr, "PRERUN_CHILD\t%s\n", why);
+        if (result.out) fputs(result.out, stdout);
+        if (result.err) fputs(result.err, stderr);
+        int complete = !rc && !result.rc;
+        np_free(&result);
+        error = "prior-child-incomplete";
+        if (complete) {
+            error = "prior-not-a-bound-fail";
+            OfBatchRun old = {0};
+            if (prior_checkout_bound(rev) && prior_result_file(staged, batch, rev, digest, 0, sha, &old) &&
+                !cx_fmt(row, sizeof row, "%s\tprior=%s\texpires=%s evidence=%s evidence-sha256=%s\n",
+                        batch, digest, ver, leaf, sha)) {
+                error = "prior-publish";
+                if (!sy_write_file(fragment, row, strlen(row), 0600) && !sy_link(staged, target)) {
+                    if (!sy_link(fragment, row_target)) error = 0;
+                    else if (sy_unlink(target)) error = "prior-publish-rollback";
+                }
+            }
+        }
+    }
+    if (sy_remove_all(scratch) && !error) error = "prior-stage-cleanup";
+    if (error) return refuse(error);
+    printf("PRERUN_PRIOR\tbatch=%s\tsource=%s\tleaf=%s\tevidence_sha256=%s\n", batch, rev, leaf, sha);
+    return 0;
+}
+
 static Row *classify(const Row *r) {
+    if (!r) return 0;
     Row *p = row_find(policy, policies, r->id);
     if (!p || strcmp(p->source, r->source) || p->expires <= sy_wall_s()) return 0;
     char path[4400], actual[65];
-    if (cx_fmt(path, sizeof path, "%s/%s", policy_dir, p->evidence) ||
-        pm_sha(path, 256L << 10, actual) || strcmp(actual, p->evidence_sha)) return 0;
+    if (cx_fmt(path, sizeof path, "%s/%s", policy_dir, p->evidence)) return 0;
+    if (!strcmp(p->kind, "prior")) {
+        OfBatchRun old = {0};
+        char shape[65];
+        if (!previous_public_sha || !strcmp(previous_public_sha, r->candidate) ||
+            (revision[0] && strcmp(revision, p->source)) ||
+            !r->prior_shape[0] || !prior_result_file(path, r->id, p->source, previous_public_sha, p->evidence_sha, actual, &old) ||
+            old.rc != r->rc || !prior_raw_shape(&old, shape) || strcmp(shape, r->prior_shape)) return 0;
+    } else if (pm_sha(path, 256L << 10, actual) || strcmp(actual, p->evidence_sha)) return 0;
     if (!strcmp(r->state, "FAIL") && r->raw &&
         (!strcmp(p->kind, "expected-fail") || !strcmp(p->kind, "prior") || !strcmp(p->kind, "count-class"))) return p;
     if (!strcmp(r->state, "UNKNOWN")) {
@@ -821,6 +998,74 @@ static int alert_self_test(void) {
     (void)sy_remove_all(out);
     return ok ? 0 : 1;
 }
+static int prior_fixture_leaf(const char *file, const char *rev, const char *ape,
+                              const char *id, const char *status, int rc) {
+    char text[2048];
+    return !cx_fmt(text, sizeof text,
+        "%s\n# source=%s set=ids jobs=1 ape_sha256=%s\n"
+        "%s\tproduct-qualification\t%s\t%d\t%s\t10\t1.0\t0\t-\n"
+        "RAW\tBATCH_RUN\tid=%s\tstatus=%s\trc=%d\ttransport=0\tmarker=DEMO\tcandidate=%s\t"
+        "headers=product\tscope=actual-one-batch-no-cached-result\tassertions=1\n"
+        "SUMMARY\tbatches=1\tPASS=%d\tFAIL=%d\tUNKNOWN=0\tINVALID=0\tape_sha256=%s\n",
+        of_strict_header(), rev, ape, id, status, rc, ape, id, status, rc, ape, !rc, !!rc, ape) &&
+        fixture_put(file, text);
+}
+
+static void prior_fixture(int *failed) {
+    char path[4400], candidate[4400], head[256];
+    const char *older = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const char *other = "cccccccccccccccccccccccccccccccccccccccc";
+    Row *p = &policy[0], saved = *p;
+    int saved_count = policies;
+    previous_public_sha = older;
+    policies = 1;
+    p->expires = sy_wall_s() + 60;
+    int ready = !cx_fmt(path, sizeof path, "%s/prior-fixture.tsv", out) &&
+        !cx_fmt(candidate, sizeof candidate, "%s/prior-candidate.tsv", out) &&
+        prior_fixture_leaf("prior-candidate.tsv", revision, digest, "demo", "FAIL", 1) &&
+        load_strict(candidate, 1) && ncurrent == 1 &&
+        !cx_fmt(p->kind, sizeof p->kind, "prior") &&
+        !cx_fmt(p->evidence, sizeof p->evidence, "prior-fixture.tsv");
+    int linked = ready && prior_fixture_leaf("prior-fixture.tsv", revision, older, "demo", "FAIL", 1) &&
+        !pm_sha(path, 256L << 10, p->evidence_sha) && classify(&current[0]);
+    fixture_result("prior-policy-admits-bound-old-failure", linked, failed);
+    const char *names[] = {"prior-refuses-stale-source", "prior-refuses-other-batch", "prior-refuses-old-pass",
+                           "prior-refuses-wrong-ape", "prior-refuses-different-rc"};
+    for (int i = 0; i < 5; i++) {
+        int changed = linked && prior_fixture_leaf("prior-fixture.tsv", i == 0 ? other : revision,
+            i == 3 ? digest : older, i == 1 ? "other" : "demo", i == 2 ? "PASS" : "FAIL",
+            i == 2 ? 0 : i == 4 ? 2 : 1);
+        fixture_result(names[i], changed && !pm_sha(path, 256L << 10, p->evidence_sha) &&
+                       !classify(&current[0]), failed);
+    }
+    fixture_result("prior-policy-refuses-header-only", linked &&
+        !cx_fmt(head, sizeof head, "%s\n# source=%s ape_sha256=%s\n", of_strict_header(), revision, older) &&
+        fixture_put("prior-fixture.tsv", head) && !pm_sha(path, 256L << 10, p->evidence_sha) &&
+        !classify(&current[0]), failed);
+    size_t leaf_size = 0;
+    char *leaf = linked && prior_fixture_leaf("prior-fixture.tsv", revision, older, "demo", "FAIL", 1)
+        ? (char *)cx_read(path, &leaf_size) : 0;
+    const char *first_row = leaf ? strstr(leaf, "\ndemo\t") : 0;
+    char malformed[4096];
+    fixture_result("prior-policy-refuses-rehashed-unclosed-row", first_row &&
+        !cx_fmt(malformed, sizeof malformed,
+            "%.*sdemo\tproduct-qualification\tFAIL\t1\t%s\t10\t1.0\t0\t-\n%s",
+            (int)(first_row + 1 - leaf), leaf, older, first_row + 1) &&
+        fixture_put("prior-fixture.tsv", malformed) && !pm_sha(path, 256L << 10, p->evidence_sha) &&
+        !classify(&current[0]), failed);
+    free(leaf);
+    if (!sy_env("GIT_DIR")) {
+        int blocked = !sy_setenv("GIT_DIR", "/nonexistent-prior-git-dir", 1) && !prior_git_env_clean();
+        int restored = !sy_unsetenv("GIT_DIR");
+        fixture_result("prior-git-redirect-refused", blocked && restored, failed);
+    } else {
+        fixture_result("prior-git-redirect-refused", !prior_git_env_clean(), failed);
+    }
+    *p = saved;
+    policies = saved_count;
+    previous_public_sha = 0;
+}
+
 static int self_test(void) {
     static const char rev[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     char sha[65] = {0};
@@ -942,6 +1187,7 @@ static int self_test(void) {
     self_drive_now = 1;
     fixture_result("ape-launcher-stop-mark-resume", self_part == 1 ? 0 : launcher_resume_fixture(), &failed);
     self_drive_now = 0;
+    prior_fixture(&failed);
     fixture_result("quiet-list-omits-superseded-incomplete", quiet_fixture(), &failed);
     fixture_result("policy-expiry-three-hour-floor", policy_expiry(10001, 10000) == 20800, &failed);
     fixture_result("policy-expiry-later-freeze-deadline", policy_expiry(25000, 10000) == 25000, &failed);
@@ -957,6 +1203,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--self-test-core")) { self_part = 1; return self_test(); }
     if (argc == 2 && !strcmp(argv[1], "--self-test-drive")) { self_part = 2; return self_test(); }
     if (argc == 2 && !strcmp(argv[1], "--self-test")) return self_test();
+    if (argc == 10 && !strcmp(argv[1], "--prior-evidence")) return prior_evidence(argv + 2);
     const char *root_arg = 0, *out_arg = 0, *candidate = 0, *ver = 0;
     const char *old = 0, *tmp = 0, *rev = 0;
     int show = 0, repair = 0, quiet = 0;
@@ -965,6 +1212,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out_arg = argv[++i];
         else if (!strcmp(argv[i], "--candidate") && i + 1 < argc) candidate = argv[++i];
         else if (!strcmp(argv[i], "--version") && i + 1 < argc) ver = argv[++i];
+        else if (!strcmp(argv[i], "--prior-ape-sha") && i + 1 < argc && !previous_public_sha) {
+            previous_public_sha = argv[++i];
+            if (!pm_hex(previous_public_sha, 64)) return refuse("prior-ape-sha");
+        }
         else if (!strcmp(argv[i], "--status")) show = 1;
         else if (!strcmp(argv[i], "--quiet-list")) quiet = 1;
         else if (!strcmp(argv[i], "--old-dir") && i + 1 < argc) old = argv[++i];
