@@ -7,7 +7,7 @@
 
 ```
 kind	id	parent	function	size_bytes	size_note	sha256	aux	cmd	content_id	cold_s	hot_s	last_s
-layer	L0	-	L0 sy/mem/text	359593	source-bytes	-	dirs=cx/sys,cx/mem,cx/text	git ls-files -z -- DIR && stat bytes	419f2e92be88d006c74accd79a7bce60582b1682bdd7fe040637a60a01814c58	UNMEASURED	UNMEASURED	UNMEASURED
+layer	L0	-	L0 sy/mem/text	368695	source-bytes	-	dirs=cx/sys,cx/mem,cx/text	git ls-files -z -- DIR && stat bytes	9383b8abdda7147220dae8c5d6ce08594ed2603da21bdc1205aea03c97308122	UNMEASURED	UNMEASURED	UNMEASURED
 layer	L1	-	L1 core/driver/runtime/compiler	1214757	source-bytes	-	dirs=cx/core,cx/driver,cx/runtime,cx/compiler	git ls-files -z -- DIR && stat bytes	66bc75448267f57cd9c5d5ac87d770a05501ac3ceda4e55dbc8d332105d8f68a	UNMEASURED	UNMEASURED	UNMEASURED
 layer	src.host	src	host launch	16853	source-bytes	-	file=src/host.cx	stat src/host.cx	0340ef9bd64ae7974b095697697bcf429b1f284618f7c2d0cfa296eb73287f88	UNMEASURED	UNMEASURED	UNMEASURED
 layer	src.packmodel	src	pack model	5182	source-bytes	-	file=src/packmodel.cx	stat src/packmodel.cx	914bd4b6c6e074d4d4608974a9c7d4c006b6bd425d4a7d943a12269c6411cf9a	UNMEASURED	UNMEASURED	UNMEASURED

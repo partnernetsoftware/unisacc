@@ -1,0 +1,124 @@
+/* Checks cx/sys Landlock ABI masks, path guards and Linux child filesystem confinement. */
+#pragma cx use sys.landlock
+#pragma cx use sys.sysnums
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sysinfo
+#pragma cx use text.text
+
+static int checks, failed;
+
+static void ck(int good, const char *name) {
+    checks++;
+    failed += !good;
+    printf("%s\tlandlock.%s\n", good ? "PASS" : "FAIL", name);
+}
+
+#define LL_NUM(t, n) (sn_##t##_##n##_hi * 65536L + sn_##t##_##n##_lo)
+#define LL_EMPTY(t) (!(LL_NUM(t, syp_landlock_create_ruleset) | LL_NUM(t, syp_landlock_add_rule) | \
+    LL_NUM(t, syp_landlock_restrict_self) | LL_NUM(t, syp_pr_set_no_new_privs) | \
+    LL_NUM(t, syp_o_path) | LL_NUM(t, syp_o_nofollow)))
+#define LL_LINUX(t, nofollow) (LL_NUM(t, syp_landlock_create_ruleset) == 444 && \
+    LL_NUM(t, syp_landlock_add_rule) == 445 && LL_NUM(t, syp_landlock_restrict_self) == 446 && \
+    LL_NUM(t, syp_pr_set_no_new_privs) == 38 && LL_NUM(t, syp_o_path) == 2097152 && \
+    LL_NUM(t, syp_o_nofollow) == nofollow)
+
+static int wait_code(int pid) {
+    if (pid <= 0) return -1;
+    int result, exited = 0, code = 0;
+    do { result = sy_wait_status(pid, 0, &exited, &code, 0); } while (result == -EINTR);
+    return result == pid && exited ? code : -1;
+}
+
+static int make_tree(const char *tmp, char *allow, char *ok, char *deny, char *add, char *sym, char *slash) {
+    char hidden[640];
+    if (cx_fmt(allow, 640, "%s/allow", tmp) || cx_fmt(hidden, sizeof hidden, "%s/deny", tmp) ||
+        cx_fmt(ok, 640, "%s/ok.txt", allow) || cx_fmt(deny, 640, "%s/secret.txt", hidden) ||
+        cx_fmt(add, 640, "%s/new.txt", allow) || cx_fmt(sym, 640, "%s/sym", tmp) ||
+        cx_fmt(slash, 640, "%s/", sym)) return 1;
+    return sy_mkdir(allow, 0700) || sy_mkdir(hidden, 0700) ||
+        cx_write(ok, "ok", 2) || cx_write(deny, "no", 2) || sy_symlink(allow, sym);
+}
+
+static int open_denied(const char *path, int flags) {
+    int fd = sy_open(path, flags, 0600);
+    if (fd >= 0) (void)sy_close(fd);
+    return fd == -EACCES;
+}
+
+static int exercise(int rs, const char *allow, const char *ok, const char *deny, const char *add) {
+    if (sy_ll_add_path(rs, allow, SY_LL_FS_RO_DIR, 0) ||
+        sy_ll_no_new_privs() || sy_ll_restrict_self(rs)) return 128;
+    (void)sy_close(rs);
+    int result = 0;
+    char bytes[2];
+    int fd = sy_open(ok, O_RDONLY, 0);
+    if (fd < 0 || sy_read_full(fd, bytes, 2) != 0 || bytes[0] != 'o' || bytes[1] != 'k') result |= 1;
+    if (fd >= 0) (void)sy_close(fd);
+    if (!open_denied(deny, O_RDONLY)) result |= 2;
+    if (!open_denied(ok, O_WRONLY)) result |= 4;
+    if (!open_denied(add, O_WRONLY | O_CREAT)) result |= 8;
+    if (sy_unlink(ok) != -EACCES) result |= 16;
+    return result;
+}
+
+int main(void) {
+    ck(LL_LINUX(lnx_x86_64, 131072) && LL_LINUX(lnx_arm64, 32768), "linux-sysnums");
+    ck(LL_EMPTY(osx_x86_64) && LL_EMPTY(osx_arm64) && LL_EMPTY(win_x86_64) &&
+       LL_EMPTY(win_arm64) && LL_EMPTY(fallback), "other-sysnums-zero");
+    int abi = sy_ll_abi_version();
+    if (!tx_eqz(sy_os_name(), "linux") ||
+        (!tx_eqz(sy_arch_name(), "x86_64") && !tx_eqz(sy_arch_name(), "arm64"))) {
+        ck(abi == -ENOSYS && sy_ll_create_ruleset(0) == -ENOSYS &&
+           sy_ll_add_path_fd(-1, -1, 0) == -ENOSYS && sy_ll_add_path(-1, 0, 0, 0) == -ENOSYS &&
+           sy_ll_no_new_privs() == -ENOSYS && sy_ll_restrict_self(-1) == -ENOSYS, "other-platform-refused");
+        printf("CHECK_L0_LANDLOCK\tchecks=%d\tfailed=%d\n", checks, failed);
+        return failed != 0;
+    }
+    if (abi == -ENOSYS || abi == -EOPNOTSUPP) {
+        printf("LANDLOCK_UNSUPPORTED\trc=%d\n", abi);
+        return 3;
+    }
+    ck(abi >= 1, "abi-version");
+    ck(sy_ll_create_ruleset(0) == -EINVAL, "arg-create-zero");
+    ck(sy_ll_create_ruleset(1ULL << 13) == -EINVAL, "arg-create-abi2-bit-refused");
+    ck(sy_ll_add_path_fd(-1, 0, SY_LL_FS_RO_FILE) == -EBADF, "arg-negative-ruleset");
+    ck(sy_ll_add_path_fd(0, -1, SY_LL_FS_RO_FILE) == -EBADF, "arg-negative-parent");
+    ck(sy_ll_add_path_fd(0, 0, 0) == -EINVAL, "arg-add-path-fd-zero");
+    ck(sy_ll_add_path_fd(0, 0, 1ULL << 13) == -EINVAL, "arg-add-path-fd-abi2-bit-refused");
+    ck(sy_ll_add_path(0, 0, SY_LL_FS_RO_DIR, 0) == -EINVAL, "arg-null-path");
+    ck(sy_ll_add_path(0, "", SY_LL_FS_RO_DIR, 0) == -EINVAL, "arg-empty-path");
+    ck(sy_ll_restrict_self(-1) == -EBADF, "arg-restrict-bad-fd");
+    char tmp[512] = {0}, allow[640], ok[640], deny[640], add[640], sym[640], slash[640];
+    int setup = !sy_mkdtemp(sy_tmpdir(), "landlock-check-", tmp, sizeof tmp) &&
+        !make_tree(tmp, allow, ok, deny, add, sym, slash);
+    ck(setup, "temporary-tree");
+    int rs = setup ? sy_ll_create_ruleset(SY_LL_ABI1_FS_MASK) : -1;
+    ck(rs >= 0, "create-ruleset");
+    if (rs >= 0) {
+        ck(sy_ll_add_path(rs, add, 1ULL << 13, 0) == -EINVAL, "arg-invalid-mask-before-open");
+        ck(sy_ll_add_path(rs, sym, SY_LL_FS_RO_DIR, 0) == -ELOOP, "symlink-nofollow-dir");
+        ck(sy_ll_add_path(rs, sym, SY_LL_FS_RO_FILE, 0) == -ELOOP, "symlink-nofollow-file");
+        ck(sy_ll_add_path(rs, slash, SY_LL_FS_RO_DIR, 0) == -ELOOP, "symlink-nofollow-slash");
+        ck(sy_ll_add_path(rs, sym, SY_LL_FS_RO_DIR, 1) == 0, "symlink-follow-dir");
+        int child = fork();
+        if (!child) _exit(sy_ll_restrict_self(rs) == -EPERM ? 0 : 1);
+        ck(wait_code(child) == 0, "no-new-privs-required");
+        child = fork();
+        if (!child) _exit(exercise(rs, allow, ok, deny, add));
+        int status = wait_code(child);
+        int applied = status >= 0 && status < 128;
+        ck(applied, "enforce-ro-isolation");
+        ck(applied && !(status & 1), "allow-read");
+        ck(applied && !(status & 2), "deny-outside-read");
+        ck(applied && !(status & 4), "deny-write");
+        ck(applied && !(status & 8), "deny-create");
+        ck(applied && !(status & 16), "deny-unlink");
+        (void)sy_close(rs);
+    }
+    if (tmp[0]) (void)sy_remove_all(tmp);
+    printf("CHECK_L0_LANDLOCK\tchecks=%d\tfailed=%d\n", checks, failed);
+    return failed != 0;
+}
