@@ -11,6 +11,7 @@
 #pragma unisa use sys.env
 #pragma unisa use sys.time
 #pragma unisa use sys.proc
+#pragma cx use sys.posix
 #pragma unisa use text.text
 
 #define CRLG_PW 4400
@@ -59,9 +60,16 @@ int main(int argc, char **argv) {
         puts("FIXTURE_CLEAN");
         return 0;
     }
+    if (argc >= 2 && tx_eqz(argv[1], "--fixture-hint")) {
+        if (sy_env("CLAUDE_JOB_DIR")) { puts("FIXTURE_HINT\tpassed=1"); return 0; }
+        puts("HINT_PREVIEW\nFIXTURE_HINT passed=1");
+        for (int i = 0; i < 80; i++) puts("hint-padding");
+        return 0;
+    }
 
     int env_mode = (argc >= 2 && argv[1] && tx_eqz(argv[1], "--env"));
     int clean_mode = (argc >= 2 && argv[1] && tx_eqz(argv[1], "--clean"));
+    int hint_mode = (argc >= 2 && tx_eqz(argv[1], "--hint"));
     long t0 = sy_now_ms();
     char cwd[CRLG_PW], work[CRLG_PW], tdir[CRLG_PW], cmd[8192];
     static char out[CRLG_OUT];
@@ -80,6 +88,31 @@ int main(int argc, char **argv) {
         cwd, cwd, tdir)) crlg_abort("cp-tables");
     if (ckk_sh("crlg", cmd, out, sizeof out) != 0) crlg_abort("cp-tables-run");
 
+    if (hint_mode) {
+        const char *reg = argc == 3 ? argv[2] : "tools/register.cx";
+        if (cx_fmt(cmd, sizeof cmd,
+            "CLAUDE_JOB_DIR=/tmp/crlg-fake-job UNISACC_TABLES='%s' sh '%s/unisacc.com' '%s' -- --layout-selftest "
+            "crlg-hint-bad tools/check-register-layout-gate.cx FIXTURE_HINT 'crlg marker boundary fixture' "
+            "tools/check-register-layout-gate.cx contract --args --fixture-hint", tdir, cwd, reg)) crlg_abort("hint");
+        int rc = crlg_reg(cmd, out, sizeof out);
+        ck(rc == 1 && strstr(out, "REGISTER_LAYOUT_SELFTEST\tid=crlg-hint-bad\tstatus=REFUSE\treason=layout-selftest-failed\trc=1\t") &&
+           strstr(out, "REGISTER\tid=crlg-hint-bad\tstatus=ROLLED_BACK"), "space-marker-refused-with-rollback");
+        const char *detail = strstr(out, "REGISTER_LAYOUT_DETAIL\tid=crlg-hint-bad\texpected_marker=FIXTURE_HINT\tmarker_boundary=TAB-or-EOL\tfirst_lines=");
+        const char *seen = detail ? strstr(detail, "\tseen_marker=FIXTURE_HINT passed=1\t") : 0;
+        const char *tail = seen ? strstr(seen, "\ttail=") : 0;
+        const char *end = detail ? strchr(detail, '\n') : 0;
+        const char *preview = detail ? strstr(detail, "HINT_PREVIEW\\nFIXTURE_HINT passed=1") : 0;
+        const char *last = tail ? strstr(tail, "BATCH_TIMING\\tid=crlg-hint-bad") : 0;
+        const char *child = strstr(out, "REGISTER_LAYOUT_CHILD\tcmd='./tools/bound' ");
+        const char *child_id = child ? strstr(child, "'crlg-hint-bad'") : 0;
+        const char *child_end = child ? strchr(child, '\n') : 0;
+        ck(preview && seen && preview < seen && tail && last && end && last < end && end - tail < 720 &&
+           child_id && child_end && child_id < child_end, "layout-refusal-shows-marker-head-tail-and-command");
+        if (sy_remove_all(work)) crlg_abort("hint-cleanup");
+        printf("CHECK_REGISTER_LAYOUT_HINT\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+        return ck_failures() ? 1 : 0;
+    }
+
     if (env_mode) {
         int rc;
         if (cx_fmt(cmd, sizeof cmd,
@@ -92,6 +125,8 @@ int main(int argc, char **argv) {
            ckk_has(out, CRLG_OUT, "REGISTER_LAYOUT_SELFTEST\tid=crlg-env-bad\tstatus=REFUSE\treason=env-dependency\t") &&
            ckk_has(out, CRLG_OUT, "REGISTER\tid=crlg-env-bad\tstatus=ROLLED_BACK\t"),
            "env-dep-refused-by-layout-gate: CLAUDE_JOB_DIR dependency refused with reason=env-dependency and rolled back");
+        ck(strstr(out, "REGISTER_LAYOUT_DETAIL\tid=crlg-env-bad\texpected_marker=FIXTURE_ENV\t") &&
+           strstr(out, "REGISTER_LAYOUT_CHILD\tcmd='./tools/bound' "), "env-layout-refusal-has-diagnostics");
         { char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv, out, sizeof out); }
         printf("CHECK_REGISTER_LAYOUT_ENV\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
         return ck_failures() ? 1 : 0;
