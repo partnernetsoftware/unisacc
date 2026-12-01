@@ -1,0 +1,129 @@
+/* Checks: cx/compiler/tapelink.cx native symbol and callback trace.
+ * Run: sh ./unisacc.com tools/check-tapelink-native-trace.cx --
+ * Negative controls: --mutate symbols|output|spans|diagnostic. */
+#pragma cx use compiler.tapelink
+#pragma cx use mem.bytes
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use text.text
+
+enum { TRACE_CAP = 512, SPAN_CAP = 8, SYMBOL_STEPS = 4 };
+
+static char unit_alpha[] =
+    ".unit 2\n.global alpha\n.extern beta\nalpha:\n  call beta\nlocal:\n  ret\n.end\n";
+static char unit_beta[] =
+    ".unit 2\n.global beta\nbeta:\nlocal:\n  ret\n.end\n";
+static char unit_missing[] =
+    ".unit 2\n.extern missing\n.end\n";
+
+#define ALPHA_TAPE ".unit 0 0:\nalpha:\n  call beta\n__u0_local:\n  ret\n"
+#define BETA_TAPE ".unit 1 0:\nbeta:\n__u1_local:\n  ret\n"
+#define FINISH_TAPE "__init:\n  call __init_u0\n  call __init_u1\n  ret\n.end\n"
+
+static char output[TRACE_CAP];
+static char diagnostic[TRACE_CAP];
+static int output_size;
+static int diagnostic_size;
+static int diagnostic_calls;
+static int span_count;
+static int spans[SPAN_CAP];
+static int symbol_bits[SYMBOL_STEPS];
+
+static int capture_span(const char *src, int n) {
+    if (n <= 0 || span_count >= SPAN_CAP ||
+        mm_copy(output + output_size, sizeof output - output_size, src, (size_t)n)) return 1;
+    spans[span_count++] = n;
+    output_size += n;
+    return 0;
+}
+
+static int capture_diagnostic(char *msg) {
+    long n = tx_len(msg, sizeof diagnostic);
+    if (n <= 0 || n >= (long)sizeof diagnostic ||
+        mm_copy(diagnostic, sizeof diagnostic, msg, (size_t)n)) return 1;
+    diagnostic_size = (int)n;
+    diagnostic_calls++;
+    return 0;
+}
+
+static int defined_bits(void) {
+    return tl_defined("alpha", 5) + 2 * tl_defined("beta", 4);
+}
+
+static int trace_native(void) {
+    if (tl_bind_span(capture_span, capture_diagnostic) || tl_begin()) return 1;
+    symbol_bits[0] = defined_bits();
+    if (tl_unitver(unit_alpha, sizeof unit_alpha - 1) ||
+        tl_note_links(unit_alpha, sizeof unit_alpha - 1) ||
+        tl_unit(unit_alpha, sizeof unit_alpha - 1, 0)) return 1;
+    symbol_bits[1] = defined_bits();
+    if (tl_unitver(unit_beta, sizeof unit_beta - 1) ||
+        tl_note_links(unit_beta, sizeof unit_beta - 1) ||
+        tl_unit(unit_beta, sizeof unit_beta - 1, 1) ||
+        tl_check_undef() || tl_finish(2) || diagnostic_calls) return 1;
+    symbol_bits[2] = defined_bits();
+
+    if (tl_begin()) return 1;
+    symbol_bits[3] = defined_bits();
+    if (tl_unitver(unit_missing, sizeof unit_missing - 1) ||
+        tl_note_links(unit_missing, sizeof unit_missing - 1)) return 1;
+    return tl_check_undef() != 1;
+}
+
+static void trace_hex(const char *name, const char *bytes, int n) {
+    const char *digits = "0123456789abcdef";
+    char hex[2 * TRACE_CAP + 1];
+    for (int i = 0; i < n; i++) {
+        unsigned char byte = (unsigned char)bytes[i];
+        hex[2 * i] = digits[byte >> 4];
+        hex[2 * i + 1] = digits[byte & 15];
+    }
+    hex[2 * n] = 0;
+    sy_printf("TAPELINK_TRACE\t%s\t%s\n", name, hex);
+}
+
+static int assertion(const char *name, int ok) {
+    sy_printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
+    return !ok;
+}
+
+int main(int argc, char **argv) {
+    const char *mutation = "";
+    if (argc == 3 && tx_eqz(argv[1], "--mutate")) mutation = argv[2];
+    else if (argc != 1) return 2;
+    if (argc == 3 && !tx_eqz(mutation, "symbols") && !tx_eqz(mutation, "output") &&
+        !tx_eqz(mutation, "spans") && !tx_eqz(mutation, "diagnostic")) return 2;
+
+    if (trace_native()) {
+        sy_eprintf("TAPELINK_TRACE_ERROR\tnative-entry\n");
+        return 2;
+    }
+
+    if (tx_eqz(mutation, "symbols")) symbol_bits[3] = symbol_bits[2];
+    if (tx_eqz(mutation, "output")) output[0] ^= 1;
+    if (tx_eqz(mutation, "spans")) spans[0]++;
+    if (tx_eqz(mutation, "diagnostic")) diagnostic[0] ^= 1;
+
+    const char expected_output[] = ALPHA_TAPE BETA_TAPE FINISH_TAPE;
+    const char expected_diagnostic[] = "link: undefined reference to missing\n";
+    int failed = assertion("tapelink.native.symbols",
+                           symbol_bits[0] == 0 && symbol_bits[1] == 1 &&
+                           symbol_bits[2] == 3 && symbol_bits[3] == 0);
+    failed += assertion("tapelink.native.output",
+                        tx_same(output, output_size, expected_output, sizeof expected_output - 1));
+    failed += assertion("tapelink.native.spans",
+                        span_count == 3 && spans[0] == sizeof ALPHA_TAPE - 1 &&
+                        spans[1] == sizeof BETA_TAPE - 1 && spans[2] == sizeof FINISH_TAPE - 1);
+    failed += assertion("tapelink.native.diagnostic",
+                        diagnostic_calls == 1 &&
+                        tx_same(diagnostic, diagnostic_size, expected_diagnostic, sizeof expected_diagnostic - 1));
+    if (!failed) {
+        sy_printf("TAPELINK_TRACE\tsymbols\t%d,%d,%d,%d\n",
+                  symbol_bits[0], symbol_bits[1], symbol_bits[2], symbol_bits[3]);
+        sy_printf("TAPELINK_TRACE\tspans\t%d,%d,%d\n", spans[0], spans[1], spans[2]);
+        trace_hex("output_hex", output, output_size);
+        trace_hex("diagnostic_hex", diagnostic, diagnostic_size);
+    }
+    sy_printf("CHECK_TAPELINK_NATIVE_TRACE\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
