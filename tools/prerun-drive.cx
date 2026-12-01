@@ -1313,6 +1313,51 @@ static void pd_load_sample(char *dst, size_t cap) {
 /* Peak host load during a window: a forked sampler reads /proc/loadavg and counts run-batch processes about every
  * half second and keeps the maxima in a small file until the parent stops it. Bounded: the sampler exits by itself
  * after max_s seconds or when its parent is gone; the parent kills and reaps it. Evidence only, never a verdict. */
+/* Bytes of the e3cache directory tree and of the run-cache files (unisacc-* directly under HOME/.cache/unisacc),
+ * walked with a cap on entries (UNISACC_PRERUN_DISK_CAP_ENTRIES, default 200000) and a time cap (4 s): over a cap the
+ * value is UNMEASURED, never a partial number. Evidence only. */
+static long pd_disk_entries;
+static long pd_walk_bytes(const char *dir, long cap_entries, long deadline_ms, int *over, int only_prefix) {
+    sy_dir_t d;
+    long total = 0;
+    if (sy_dir_open(&d, dir)) return 0;
+    while (sy_dir_next(&d) == 1) {
+        if (d.name[0] == '.' && (d.name_n == 1 || (d.name_n == 2 && d.name[1] == '.'))) continue;
+        if (only_prefix && !(d.name_n > 8 && mm_same(d.name, "unisacc-", 8))) continue;
+        if (++pd_disk_entries > cap_entries || sy_now_ms() > deadline_ms) { *over = 1; break; }
+        char sub[PD_PW];
+        if (cx_fmt(sub, sizeof sub, "%s/%s", dir, d.name)) continue;
+        sy_stat_t st;
+        if (sy_lstat(sub, &st)) continue;
+        if (st.kind == 'd') { if (!only_prefix) total += pd_walk_bytes(sub, cap_entries, deadline_ms, over, 0); }
+        else total += st.size;
+        if (*over) break;
+    }
+    sy_dir_close(&d);
+    return total;
+}
+static void pd_disk_sample(char *dst, size_t cap) {
+    const char *home = sy_env("UNISACC_PRERUN_DISK_HOME");
+    if (!home || !home[0]) home = sy_env("HOME");
+    const char *capenv = sy_env("UNISACC_PRERUN_DISK_CAP_ENTRIES");
+    long cap_entries = capenv && capenv[0] ? atol(capenv) : 200000;
+    char e3[PD_PW], rc[PD_PW], a[40], b[40];
+    cx_fmt(a, sizeof a, "UNMEASURED");
+    cx_fmt(b, sizeof b, "UNMEASURED");
+    if (home && home[0] && cap_entries > 0 && !cx_fmt(e3, sizeof e3, "%s/.cache/unisacc/e3cache", home) &&
+        !cx_fmt(rc, sizeof rc, "%s/.cache/unisacc", home)) {
+        int over = 0;
+        pd_disk_entries = 0;
+        long t = pd_walk_bytes(e3, cap_entries, sy_now_ms() + 4000, &over, 0);
+        if (!over) cx_fmt(a, sizeof a, "%ld", t);
+        over = 0;
+        pd_disk_entries = 0;
+        t = pd_walk_bytes(rc, cap_entries, sy_now_ms() + 4000, &over, 1);
+        if (!over) cx_fmt(b, sizeof b, "%ld", t);
+    }
+    cx_fmt(dst, cap, "e3cache_bytes=%s;runcache_bytes=%s", a, b);
+}
+
 static void pd_peak_scan(long *l1x100, long *running, int *procs) {
     unsigned char *b = 0; int64_t n = 0;
     *l1x100 = -1; *running = -1; *procs = -1;
@@ -1349,8 +1394,10 @@ static int pd_peak_start(const char *path, long max_s) {
     fflush(stdout);
     int pid = (int)fork();
     if (pid != 0) return pid;
-    long t0 = sy_now_ms(), mx_l = -1, mx_r = -1, samples = 0;
+    long t0 = sy_now_ms(), mx_l = -1, mx_r = -1, samples = 0, last_disk = -1, disk_every = 5000;
     int mx_p = -1;
+    char dfirst[120] = "UNMEASURED", dlast[120] = "UNMEASURED";
+    { const char *iv = sy_env("UNISACC_PRERUN_DISK_INTERVAL_MS"); if (iv && iv[0] && atol(iv) >= 100) disk_every = atol(iv); }
     while (sy_now_ms() - t0 < max_s * 1000 && (int)getppid() == parent) {
         long l, r; int p;
         pd_peak_scan(&l, &r, &p);
@@ -1358,8 +1405,16 @@ static int pd_peak_start(const char *path, long max_s) {
         if (r > mx_r) mx_r = r;
         if (p > mx_p) mx_p = p;
         samples++;
-        char line[200];
-        if (!cx_fmt(line, sizeof line, "peak_load1_x100=%ld;peak_running=%ld;peak_batch_procs=%d;samples=%ld\n", mx_l, mx_r, mx_p, samples))
+        /* The disk walk (up to about a second on a large cache) runs here, off the window's critical path: first and
+         * last sample of the window, not exact start/end. */
+        if (last_disk < 0 || sy_now_ms() - last_disk >= disk_every) {
+            pd_disk_sample(dlast, sizeof dlast);
+            if (last_disk < 0) mm_copy(dfirst, sizeof dfirst, dlast, strlen(dlast) + 1);
+            last_disk = sy_now_ms();
+        }
+        char line[520];
+        if (!cx_fmt(line, sizeof line, "peak_load1_x100=%ld;peak_running=%ld;peak_batch_procs=%d;samples=%ld;disk_first=%s;disk_last=%s\n",
+                    mx_l, mx_r, mx_p, samples, dfirst, dlast))
             (void)sy_write_file(path, line, (int64_t)strlen(line), 0644);
         sy_sleep_ms(500);
     }
@@ -1370,7 +1425,7 @@ static void pd_peak_stop(int pid, const char *path, char *dst, size_t cap) {
     cx_fmt(dst, cap, "UNMEASURED");
     if (pid > 0) { kill(pid, SIGKILL); int st = 0; waitpid(pid, &st, 0); }
     unsigned char *b = 0; int64_t n = 0;
-    if (path && !sy_read_file(path, &b, &n, 400) && b) {
+    if (path && !sy_read_file(path, &b, &n, 500) && b) {
         while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) n--;
         if (n > 0 && (size_t)n < cap) { mm_copy(dst, cap, b, (size_t)n); dst[n] = 0; }
         mm_free(b);
@@ -1395,7 +1450,7 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
        so a later silent pass never leaves the earlier attempt's refusal reason next to the window. */
     if (have_ep) (void)sy_unlink(ep);
     int s1mp = 0; { const char *e = sy_env("UNISACC_S1_MAX_PROCS"); int v = (e && e[0]) ? atoi(e) : 0; if (v >= 1 && v <= 256) s1mp = v; }
-    char ld_start[160], ld_end[160], ld_peak[200], pkp[PD_PW];
+    char ld_start[160], ld_end[160], ld_peak[360], pkp[PD_PW];
     pd_load_sample(ld_start, sizeof ld_start);
     int peak_pid = -1;
     pkp[0] = 0;
@@ -1427,13 +1482,13 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
 static void pd_log_window(const char *wid, const char *phase, const char *outp,
                           int jobs, int attempt, int rc, long wall_ms) {
     long sum_batch_ms = 0;
-    char ld[620] = "";
+    char ld[920] = "";
     {
         char lp[PD_PW];
         unsigned char *lb = 0; int64_t ln = 0;
-        if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) && !sy_read_file(lp, &lb, &ln, 600) && lb) {
+        if (outp && outp[0] && !cx_fmt(lp, sizeof lp, "%s.load", outp) && !sy_read_file(lp, &lb, &ln, 900) && lb) {
             while (ln > 0 && (lb[ln - 1] == '\n' || lb[ln - 1] == '\r')) ln--;
-            if (ln > 0 && ln < 580) {
+            if (ln > 0 && ln < 880) {
                 ld[0] = '\t';
                 mm_copy(ld + 1, sizeof ld - 1, lb, (size_t)ln);
                 ld[ln + 1] = 0;
