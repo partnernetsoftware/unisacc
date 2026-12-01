@@ -281,8 +281,8 @@ static int check_lane_derive_body(const char *cli, int tool_case, int owner_lane
         "ln -s '%s/unisacc.com' unisacc.com && ln -s '%s/cx' cx && ln -s '%s/ext' ext && ln -s '%s/tools/cxlib' tools/cxlib && "
         "cp '%s/cxroot.tsv' . && cp '%s/tools/derive.cx' '%s/tools/tables-gen.cx' '%s/tools/reg-manifest.cx' '%s/tools/precommit.cx' "
         "'%s/tools/devsvc-repo.tsv' '%s/tools/gitsync-run.cx' '%s/tools/bound' '%s/tools/bound.c' tools/ && "
-        "cp '%s/tools/dv/ownernorm.cx' tools/dv/",
-        root, root, root, root, root, root, root, root, root, root, root, root, root, root) || sh(cmd, fx)) return 2;
+        "cp '%s/tools/dv/ownernorm.cx' '%s/tools/dv/deferredretire.cx' '%s/tools/dv/worktreeadopt.cx' tools/dv/",
+        root, root, root, root, root, root, root, root, root, root, root, root, root, root, root, root) || sh(cmd, fx)) return 2;
     const char *policy =
         "tables-gen\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/batches.tsv tests/coverage.tsv\ttests/manifests/*\t1\t20\tintegrator\n"
         "lane-domains\ttools/lane-projection.cx\tsh ./unisacc.com tools/lane-projection.cx -- --check tests/batch-domain-index.tsv\tsh ./unisacc.com tools/lane-projection.cx -- --write tests/batch-domain-index.tsv\ttests/batch-domain-index.tsv\ttests/batches.tsv\t2\t20\tintegrator\n"
@@ -611,6 +611,65 @@ static int check_lane_derive(const char *cli, int tool_case, int owner_lane) {
     return sy_remove_all(fx) ? 2 : rc;
 }
 
+static int check_v_owner_write(const char *cli) {
+    char cmd[4000], cwd[440], legacy[440], source[440], target[440], fallback[440], instance[120];
+    t_start = sy_now_ms();
+    if (cli[0] != '/' || sy_cwd(root, sizeof root) < 0 ||
+        sy_mkdtemp(sy_tmpdir(), "dv-v-owner-", fx, sizeof fx)) return 2;
+    int setup = cx_fmt(cmd, sizeof cmd,
+        "git init -qb main && git config user.name fixture && git config user.email fixture@example.invalid && "
+        "mkdir -p tools .claude/worktrees && cp '%s/tools/devsvc-repo.tsv' '%s/tools/commit-own.cx' tools/ && "
+        "ln -s '%s/tools/cxlib' tools/cxlib && ln -s '%s/tools/dv' tools/dv && "
+        "ln -s '%s/cx' cx && ln -s '%s/ext' ext && "
+        "cp '%s/cxroot.tsv' . && printf 'base\\n' > note.txt && "
+        "printf 'unisacc.com\\n.claude/\\n' > .gitignore && git add -A && git commit -qm base && "
+        "git worktree add -qb v/alice .claude/worktrees/v-alice && "
+        "git worktree add -qb v/bob .claude/worktrees/v-bob && "
+        "git worktree add -qb w/legacy .claude/worktrees/w-legacy && "
+        "ln -s '%s/unisacc.com' unisacc.com && "
+        "ln -s '%s/unisacc.com' .claude/worktrees/v-alice/unisacc.com && "
+        "ln -s '%s/unisacc.com' .claude/worktrees/w-legacy/unisacc.com",
+        root, root, root, root, root, root, root, root, root, root);
+    if (setup || sh(cmd, fx) ||
+        cx_fmt(cwd, sizeof cwd, "%s/.claude/worktrees/v-alice", fx) ||
+        cx_fmt(legacy, sizeof legacy, "%s/.claude/worktrees/w-legacy", fx) ||
+        cx_fmt(target, sizeof target, "%s/note.txt", cwd) ||
+        cx_fmt(fallback, sizeof fallback, "%s/note.txt", legacy) ||
+        cx_fmt(source, sizeof source, "%s/payload.txt", fx) ||
+        cx_fmt(instance, sizeof instance, "%s/inst", fx) ||
+        sy_write_atomic(source, "new\n", 4, 0644) ||
+        sy_setenv("DEVSVC_SELF_BIN", cli, 1) || sy_setenv("UNISACC_DEVSVC_DIR", instance, 1)) goto done;
+    char *start[] = {(char *)cli, "start", "--ttl", "55", "--idle", "30", 0};
+    char *stop[] = {(char *)cli, "stop", 0};
+    char *write[] = {(char *)cli, "f", "write", target, "--from", source, 0};
+    char *commit[] = {(char *)cli, "git", "commit", "--whole", "note.txt", "-m", "Owner fixture",
+                      "--cwd", cwd, 0};
+    if (run(start, cwd, 0)) goto done;
+    if (!sy_setenv("DEVSVC_OWNER", "bob", 1)) {
+        ck(run(write, cwd, 0) == 1 && has("REFUSE shared-checkout") && has("/worktrees/v-bob"),
+           "v-agent-foreign-owner-write-refused-with-expected-leaf");
+        ck(run(commit, fx, 0) == 1 && has("REFUSE shared-checkout"),
+           "v-agent-foreign-owner-commit-refused");
+    } else ck(0, "v-agent-foreign-owner-setup");
+    if (!sy_setenv("DEVSVC_OWNER", "alice", 1)) {
+        ck(run(write, cwd, 0) == 0 && sh("grep -qx new note.txt", cwd) == 0, "v-agent-owner-write-permitted");
+        ck(run(commit, fx, 0) == 0 && has("GIT_COMMIT\trc=0") &&
+           sh("git show HEAD:note.txt | grep -qx new", cwd) == 0, "v-agent-owner-commit-permitted");
+    } else ck(0, "v-agent-owner-setup");
+    if (!sy_setenv("DEVSVC_OWNER", "legacy", 1)) {
+        write[3] = fallback;
+        ck(run(write, legacy, 0) == 0 && sh("grep -qx new note.txt", legacy) == 0, "legacy-w-owner-write-fallback");
+    } else ck(0, "legacy-w-owner-setup");
+    ck(run(stop, cwd, 0) == 0, "v-agent-fixture-stop");
+    int cleaned = sy_remove_all(fx);
+    printf("CHECK_DEVSVC_GIT\tfailed=%d\n", nfail);
+    return cleaned ? 2 : nfail ? 1 : 0;
+
+done:
+    if (out[0]) fputs(out, stderr);
+    return sy_remove_all(fx) ? 3 : 2;
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--lane-derive")) return check_lane_derive(argv[2], 0, 0);
     if (argc == 3 && !strcmp(argv[1], "--v-lane-derive")) return check_lane_derive(argv[2], 0, 1);
@@ -621,6 +680,7 @@ int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--lane-tools-missing-shard")) return check_lane_derive(argv[2], 5, 0);
     if (argc == 3 && !strcmp(argv[1], "--lane-tools-prepare-refusal")) return check_lane_derive(argv[2], 6, 0);
     if (argc == 3 && !strcmp(argv[1], "--lane-qualify-resume")) return check_lane_derive(argv[2], 7, 0);
+    if (argc == 3 && !strcmp(argv[1], "--v-owner-write")) return check_v_owner_write(argv[2]);
     int A = 0, B = 0, C = 0, D = 0, E = 0, FF = 0, FF2 = 0;
     if (argc == 3 && !strcmp(argv[1], "--cases") && !strcmp(argv[2], "u")) {
         if (sy_cwd(root, sizeof root) < 0) return 2;
