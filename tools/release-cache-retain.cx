@@ -1,8 +1,11 @@
 /* Release cache inventory and default dry-run retention plan.
- *   release-cache-retain --list REPO CACHE [chains|prerun|e3cache]
+ *   release-cache-retain --list REPO CACHE [chains|prerun|e3cache|snap]
  *   release-cache-retain --prune [--dry-run|--execute] REPO CACHE [chains|prerun|e3cache]
+ * Snapshot execution takes --evidence-version VER immediately after --execute.
+ * Chains and snap parent pins protect complete snapshots; only an old partial
+ * with the writer lock acquired can be removed under those pins.
  * Execute requires clean main freeze state and a reachable, empty accept-tree registry.
- * Only complete, unpinned preruns with an existing writer lock are deletable.
+ * Prerun execution selects completed unpinned runs with an existing writer lock.
  * The chain supervisor's locks do not cover the background starter's writes.
  *   release-cache-retain --disk REPO PATH
  * Apparent bytes use lstat; symlinks are never followed during traversal.
@@ -218,20 +221,28 @@ static int read_regular(const char *path, unsigned char **bytes, int64_t *n, lon
         !sy_read_file(path, bytes, n, cap) && *bytes && !memchr(*bytes, 0, *n);
 }
 
-/* The supervisor uses this exact lock inode. Dry-run never creates a lock. */
-static int writer_lock(const char *path) {
-    char lock[CAP];
-    sy_stat_t named, opened;
-    if (cx_fmt(lock, sizeof lock, "%s/.prerun-run.lock", path) ||
-        sy_lstat(lock, &named) || named.kind != 'f') return -1;
-    int fd = sy_open(lock, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
-    if (fd < 0) return -1;
-    if (sy_fstat(fd, &opened) || named.ino != opened.ino || named.dev != opened.dev ||
-        sy_flock(fd, 2 | 4)) {
+/* Both writers flock their established inode. A probe never creates a lock. */
+static int named_lock(const char *path) {
+    sy_stat_t named, opened, current;
+    int rc = sy_lstat(path, &named);
+    if (rc) return rc;
+    if (named.kind != 'f') return -EINVAL;
+    int fd = sy_open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) return fd;
+    rc = sy_flock(fd, 2 | 4);
+    if (rc || sy_fstat(fd, &opened) || sy_lstat(path, &current) ||
+        named.ino != opened.ino || named.dev != opened.dev ||
+        current.ino != opened.ino || current.dev != opened.dev) {
         sy_close(fd);
-        return -1;
+        return rc ? rc : -EINVAL;
     }
     return fd;
+}
+
+static int writer_lock(const char *path) {
+    char lock[CAP];
+    if (cx_fmt(lock, sizeof lock, "%s/.prerun-run.lock", path)) return -EINVAL;
+    return named_lock(lock);
 }
 
 static int prerun_complete(const char *path, const char *name, const char *version) {
@@ -287,7 +298,7 @@ static int no_leases(void) {
     return ok;
 }
 
-static int receipt(const char *relative, const Release *rel, long long bytes, int serial) {
+static int receipt_reason(const char *relative, const Release *rel, long long bytes, int serial, const char *reason) {
     char dir[CAP], path[CAP], row[CAP], canonical[CAP];
     sy_stat_t st;
     if (cx_fmt(dir, sizeof dir, "%s/release/evidence/%s", repo, rel->version) ||
@@ -295,8 +306,8 @@ static int receipt(const char *relative, const Release *rel, long long bytes, in
         sy_realpath(dir, canonical, sizeof canonical) < 0 || strcmp(dir, canonical) ||
         cx_fmt(path, sizeof path, "%s/cache-retention-%ld-%d-%d.tsv", dir, now, sy_pid(), serial) ||
         cx_fmt(row, sizeof row,
-               "path\tbytes\treason\tversion\tevidence_revision\n%s\t%lld\tpublished-old-completed\t%s\t%s\n",
-               relative, bytes, rel->version, revision)) return 0;
+               "path\tbytes\treason\tversion\tevidence_revision\n%s\t%lld\t%s\t%s\t%s\n",
+               relative, bytes, reason, rel->version, revision)) return 0;
     int fd = sy_open_new(path, 0600);
     if (fd < 0) return 0;
     int ok = !sy_write_all(fd, row, strlen(row)) && !sy_fsync(fd);
@@ -328,7 +339,7 @@ static void remove_prerun(const char *name, const char *parent, const char *path
     if (!safe) {
         printf("PRUNE\tKEPT(recheck-refused)\tprerun/%s\n", name);
     } else if (cx_fmt(relative, sizeof relative, "prerun/%s", name) ||
-               !receipt(relative, rel, inv.bytes, ++serial_number)) {
+               !receipt_reason(relative, rel, inv.bytes, ++serial_number, "published-old-completed")) {
         printf("PRUNE\tREFUSE(receipt)\tprerun/%s\n", name);
         failures++;
     } else if (sy_mkdtemp(parent, ".cache-retain-", q, sizeof q) ||
@@ -391,6 +402,273 @@ static void measure(const char *family, const char *name, const char *parent, in
     if (execute && !reason) remove_prerun(name, parent, path, rel, &st);
 }
 
+/* A snapshot builder serializes stage, archive, and owner updates on
+ * NAME.partial.lock. Keep that inode in place throughout and after cleanup. */
+enum { SC_COMPLETE, SC_REFERENCED, SC_FRESH, SC_STALE, SC_BUSY, SC_UNVERIFIED,
+       SC_LOCK, SC_OWNER, SC_OTHER, SC_COUNT };
+static const char *snap_classes[] = {
+    "COMPLETE", "COMPLETE_REFERENCED", "FRESH_PARTIAL", "STALE_PARTIAL",
+    "PARTIAL_BUSY", "PARTIAL_UNVERIFIED", "LOCK", "OWNER", "OTHER"
+};
+#define SNAP_OLD_S 86400
+#define SNAP_KEY 19
+static char referenced[LIMIT][SNAP_KEY + 1];
+static int nreferences;
+static const char *receipt_version;
+static long long snap_bytes[SC_COUNT], stale_ready_bytes, pinned_snap_bytes;
+static int snap_count[SC_COUNT], stale_ready_count, pinned_snap_count;
+
+static int key_shape(const char *s) {
+    if (strlen(s) < SNAP_KEY || s[10] != '-') return 0;
+    for (int i = 0; i < SNAP_KEY; i++) {
+        if (i != 10 && !strchr("0123456789abcdef", s[i])) return 0;
+    }
+    return 1;
+}
+
+static int child_stat(const char *root, const char *name, sy_stat_t *st) {
+    char path[CAP];
+    if (cx_fmt(path, sizeof path, "%s/%s", root, name)) return -ENAMETOOLONG;
+    return sy_lstat(path, st);
+}
+
+static int chain_protected(const char *chain, const char *rev, int frozen) {
+    if (frozen) return 1;
+    const char *locks[] = {"chain-run.lock", "chain-supervise.lock"};
+    for (int i = 0; i < 2; i++) {
+        char path[CAP];
+        if (cx_fmt(path, sizeof path, "%s/%s", chain, locks[i])) return 1;
+        int fd = named_lock(path);
+        if (fd < 0 && fd != -ENOENT) return 1;
+        if (fd >= 0) sy_close(fd);
+    }
+    unsigned char *data = 0, *end = 0;
+    int64_t n = 0;
+    char path[CAP], owner_rev[48];
+    long epoch, deadline;
+    int guard, pid, pgid, exit_pid = 0;
+    int has_owner = !cx_fmt(path, sizeof path, "%s/owner.tsv", chain) &&
+        read_regular(path, &data, &n, 4096) &&
+        sscanf((char *)data, "OWNER\t%ld\t%47s\tguard=%d\tpid=%d\tpgid=%d\tdeadline_s=%ld",
+               &epoch, owner_rev, &guard, &pid, &pgid, &deadline) == 6 &&
+        !strcmp(owner_rev, rev) && guard > 0 && pid > 0 && pgid > 0;
+    int has_exit = has_owner && !cx_fmt(path, sizeof path, "%s/exit.tsv", chain) &&
+        read_regular(path, &end, &n, 4096) &&
+        sscanf((char *)end, "EXIT\t%ld\tpid=%d", &epoch, &exit_pid) == 2 && exit_pid == pid;
+    mm_free(data);
+    mm_free(end);
+    return has_owner && !has_exit && (sy_getpgid(guard) >= 0 || sy_getpgid(pid) >= 0);
+}
+
+static int version_frozen(const char *version) {
+    char path[CAP], prefix[80];
+    unsigned char *data = 0;
+    int64_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/build/freeze.tsv", repo) ||
+        cx_fmt(prefix, sizeof prefix, "%s-FREEZE\t", version) ||
+        !read_regular(path, &data, &n, 65536)) { mm_free(data); return 0; }
+    int frozen = 0;
+    for (const char *p = (char *)data; *p && !frozen;) {
+        frozen = !strncmp(p, prefix, strlen(prefix));
+        const char *next = strchr(p, '\n');
+        if (!next) break;
+        p = next + 1;
+    }
+    mm_free(data);
+    return frozen;
+}
+
+static void remember_snapshot(const char *child, const char *snap) {
+    char path[CAP], prefix[CAP];
+    unsigned char *data = 0;
+    int64_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/chain-run.identity", child) ||
+        cx_fmt(prefix, sizeof prefix, "tools_root=%s/", snap) ||
+        !read_regular(path, &data, &n, 64 << 10)) { mm_free(data); return; }
+    for (const char *line = (char *)data; *line;) {
+        const char *nl = strchr(line, '\n');
+        if (!nl) break;
+        if (nl - line == (long)strlen(prefix) + SNAP_KEY && !strncmp(line, prefix, strlen(prefix))) {
+            const char *key = line + strlen(prefix);
+            if (!key_shape(key)) break;
+            if (nreferences < LIMIT && !cx_fmt(referenced[nreferences], SNAP_KEY + 1, "%.*s", SNAP_KEY, key))
+                nreferences++;
+            else failures++;
+            break;
+        }
+        line = nl + 1;
+    }
+    mm_free(data);
+}
+
+static void discover_references(const char *chains, const char *snap) {
+    sy_dir_t group;
+    if (sy_dir_open(&group, chains)) { failures++; return; }
+    int g = 0;
+    while (sy_now_ms() < ending && (g = sy_dir_next(&group)) == 1) {
+        char version[24], path[CAP];
+        sy_stat_t st;
+        int versioned = version_of("chains", group.name, version);
+        if (!versioned && strcmp(group.name, "bg-b1")) continue;
+        if (child_stat(chains, group.name, &st) || st.kind != 'd' ||
+            cx_fmt(path, sizeof path, "%s/%s", chains, group.name)) continue;
+        sy_dir_t run;
+        if (sy_dir_open(&run, path)) { failures++; break; }
+        int frozen = versioned && version_frozen(version);
+        int r = 0;
+        while (sy_now_ms() < ending && (r = sy_dir_next(&run)) == 1) {
+            char child[CAP];
+            if (!hex40(run.name) || child_stat(path, run.name, &st) || st.kind != 'd' ||
+                cx_fmt(child, sizeof child, "%s/%s", path, run.name)) continue;
+            if (chain_protected(child, run.name, frozen)) remember_snapshot(child, snap);
+        }
+        if (sy_dir_close(&run) || sy_now_ms() >= ending || r < 0) { failures++; break; }
+    }
+    if (sy_dir_close(&group) || sy_now_ms() >= ending || g < 0) failures++;
+}
+
+static int complete_snapshot(const char *path, const char *key) {
+    char leaf[CAP], row[64];
+    unsigned char *rev = 0, *identity = 0;
+    int64_t n = 0;
+    int ok = !cx_fmt(leaf, sizeof leaf, "%s/.release-rev", path) &&
+        read_regular(leaf, &rev, &n, 48) && n == 40 && hex40((char *)rev) && !memcmp(rev, key, 10) &&
+        !cx_fmt(row, sizeof row, "rev=%s", rev) &&
+        !cx_fmt(leaf, sizeof leaf, "%s/.chain-snap", path) &&
+        read_regular(leaf, &identity, &n, 9000) &&
+        !strncmp((char *)identity, "chain-snap-v1\n", 14) && contains_line((char *)identity, row);
+    mm_free(rev);
+    mm_free(identity);
+    return ok;
+}
+
+static int held_partial(const char *snap, const char *name, int *fd) {
+    char lock[CAP], owner[CAP];
+    if (cx_fmt(lock, sizeof lock, "%s/%.*s.partial.lock", snap, SNAP_KEY, name) ||
+        cx_fmt(owner, sizeof owner, "%s/%.*s.partial.owner", snap, SNAP_KEY, name)) return SC_UNVERIFIED;
+    *fd = named_lock(lock);
+    if (*fd == -EAGAIN || *fd == -EWOULDBLOCK) return SC_BUSY;
+    if (*fd < 0) return SC_UNVERIFIED;
+    sy_stat_t st;
+    int rc = sy_lstat(owner, &st);
+    if (rc == -ENOENT) return SC_STALE;
+    if (rc || st.kind != 'f' || st.mtime <= 0) return SC_UNVERIFIED;
+    return now - st.mtime > SNAP_OLD_S ? SC_STALE : SC_BUSY;
+}
+
+static int snapshot_class(const char *snap, const char *name, const char *path,
+                          const sy_stat_t *st, const Inventory *inv, int *fd) {
+    if (!key_shape(name)) return SC_OTHER;
+    const char *suffix = name + SNAP_KEY;
+    if (!*suffix && st->kind == 'd' && complete_snapshot(path, name)) {
+        for (int i = 0; i < nreferences; i++) {
+            if (!strcmp(referenced[i], name)) return SC_REFERENCED;
+        }
+        return SC_COMPLETE;
+    }
+    if (!strcmp(suffix, ".partial.lock") && st->kind == 'f') return SC_LOCK;
+    if (!strcmp(suffix, ".partial.owner") && st->kind == 'f') return SC_OWNER;
+    if ((strcmp(suffix, ".partial") || st->kind != 'd') &&
+        (strcmp(suffix, ".partial.archive") || st->kind != 'f')) return SC_OTHER;
+    if (inv->mtime <= 0) return SC_UNVERIFIED;
+    if (now - inv->mtime <= SNAP_OLD_S) return SC_FRESH;
+    return held_partial(snap, name, fd);
+}
+
+static void prune_partial(const char *snap, const char *path, const char *name,
+                          const sy_stat_t *initial, const Release *destination) {
+    sy_stat_t st;
+    Inventory inv = {0};
+    char relative[CAP], q[CAP], tomb[CAP];
+    int safe = !sy_lstat(path, &st) && st.kind == initial->kind &&
+        st.ino == initial->ino && st.dev == initial->dev &&
+        scan(path, &st, st.dev, 0, &inv) && !inv.foreign && !inv.pinned &&
+        inv.mtime > 0 && now - inv.mtime > SNAP_OLD_S && no_freeze() &&
+        no_leases() && sy_now_ms() < ending;
+    if (!safe) {
+        printf("SNAP_PRUNE\tKEPT(recheck-refused)\t%s\n", name);
+    } else if (cx_fmt(relative, sizeof relative, "chains/snap/%s", name) ||
+               !receipt_reason(relative, destination, inv.bytes, ++serial_number, "stale-snapshot-partial")) {
+        printf("SNAP_PRUNE\tREFUSE(receipt)\t%s\n", name);
+        failures++;
+    } else if (sy_mkdtemp(snap, ".cache-retain-", q, sizeof q) ||
+               cx_fmt(tomb, sizeof tomb, "%s/retired", q) || sy_rename(path, tomb)) {
+        printf("SNAP_PRUNE\tREFUSE(quarantine)\t%s\n", name);
+        failures++;
+    } else if (sy_remove_all(tomb) || sy_rmdir(q)) {
+        printf("SNAP_PRUNE\tREFUSE(partial-quarantine)\t%s\t%s\n", name, q);
+        failures++;
+    } else {
+        printf("SNAP_PRUNE\tDELETED\t%s\tbytes=%lld\n", name, inv.bytes);
+    }
+}
+
+static void scan_snapshots(const char *root, const Release *destination) {
+    char snap[CAP], chains[CAP];
+    sy_stat_t base, parent;
+    if (cx_fmt(chains, sizeof chains, "%s/chains", root) ||
+        cx_fmt(snap, sizeof snap, "%s/chains/snap", root)) { failures++; return; }
+    int rc = sy_lstat(chains, &parent);
+    if (rc == -ENOENT) return;
+    if (rc || parent.kind != 'd') { failures++; return; }
+    rc = sy_lstat(snap, &base);
+    if (rc == -ENOENT) return;
+    if (rc || base.kind != 'd' || base.dev != parent.dev) { failures++; return; }
+    sy_stat_t pin;
+    int chain_pin = child_stat(chains, ".no-purge", &pin);
+    int snap_pin = child_stat(snap, ".no-purge", &pin);
+    if ((chain_pin && chain_pin != -ENOENT) || (snap_pin && snap_pin != -ENOENT)) {
+        failures++;
+        return;
+    }
+    int pinned_parent = chain_pin == 0 || snap_pin == 0;
+    discover_references(chains, snap);
+    sy_dir_t dir;
+    if (sy_dir_open(&dir, snap)) { failures++; return; }
+    int next = 0;
+    while (sy_now_ms() < ending && (next = sy_dir_next(&dir)) == 1) {
+        sy_stat_t st;
+        char path[CAP];
+        Inventory inv = {0};
+        if (!valid_label(dir.name) || cx_fmt(path, sizeof path, "%s/%s", snap, dir.name) ||
+            sy_lstat(path, &st) || !scan(path, &st, base.dev, 0, &inv)) {
+            failures++;
+            continue;
+        }
+        int fd = -1;
+        int kind = snapshot_class(snap, dir.name, path, &st, &inv, &fd);
+        snap_count[kind]++;
+        snap_bytes[kind] += inv.bytes;
+        int candidate = kind == SC_STALE && !inv.pinned && !inv.foreign;
+        if (inv.pinned || (pinned_parent && !candidate)) {
+            pinned_snap_count++;
+            pinned_snap_bytes += inv.bytes;
+        }
+        if (candidate) {
+            stale_ready_count++;
+            stale_ready_bytes += inv.bytes;
+        }
+        if (candidate && !list_only && !authority_checked) {
+            authority_clear = no_freeze() && no_leases();
+            authority_checked = 1;
+        }
+        int planned = candidate && authority_clear;
+        printf("SNAP\t%s\tclass=%s\tbytes=%lld\tage_s=%ld\t%s\n",
+               dir.name, snap_classes[kind], inv.bytes, now > inv.mtime ? now - inv.mtime : 0,
+               candidate ? list_only ? "CANDIDATE" : planned ? "WOULD_DELETE" : "KEPT(freeze-or-lease-unverified)" :
+               inv.pinned ? "KEPT(no-purge)" : "KEEP");
+        if (planned && execute && destination && !failures) prune_partial(snap, path, dir.name, &st, destination);
+        if (fd >= 0) sy_close(fd);
+    }
+    if (sy_dir_close(&dir) || next || sy_now_ms() >= ending) failures++;
+    for (int i = 0; i < SC_COUNT; i++) {
+        printf("SNAP_TOTAL\tclass=%s\tentries=%d\tbytes=%lld\n", snap_classes[i], snap_count[i], snap_bytes[i]);
+    }
+    printf("SNAP_TOTAL\tclass=ELIGIBLE_STALE_PARTIAL\tentries=%d\tbytes=%lld\n",
+           stale_ready_count, stale_ready_bytes);
+    printf("SNAP_TOTAL\tclass=PINNED\tentries=%d\tbytes=%lld\n", pinned_snap_count, pinned_snap_bytes);
+}
+
 static void scan_family(const char *root, const char *family) {
     char path[CAP], pin[CAP];
     sy_stat_t st;
@@ -439,30 +717,48 @@ static int disk(const char *root, const char *path) {
 
 int main(int argc, char **argv) {
     if (argc == 4 && !strcmp(argv[1], "--disk")) return disk(argv[2], argv[3]);
-    if (argc >= 3 && !strcmp(argv[1], "--prune") &&
-        (!strcmp(argv[2], "--dry-run") || !strcmp(argv[2], "--execute"))) {
-        execute = !strcmp(argv[2], "--execute");
-        argv[2] = argv[1];
-        argv++;
-        argc--;
+    if (argc < 4 || (strcmp(argv[1], "--list") && strcmp(argv[1], "--prune"))) return 2;
+    list_only = !strcmp(argv[1], "--list");
+    int at = 2;
+    if (!list_only && (!strcmp(argv[at], "--dry-run") || !strcmp(argv[at], "--execute"))) {
+        execute = !strcmp(argv[at++], "--execute");
     }
-    if (argc < 4 || argc > 5 || (strcmp(argv[1], "--list") && strcmp(argv[1], "--prune"))) return 2;
+    if (execute && at + 1 < argc && !strcmp(argv[at], "--evidence-version")) {
+        receipt_version = argv[at + 1];
+        at += 2;
+    }
+    if (argc - at < 2 || argc - at > 3) return 2;
+    const char *family = argc - at == 3 ? argv[at + 2] : 0;
+    if (family && strcmp(family, "chains") && strcmp(family, "prerun") &&
+        strcmp(family, "e3cache") && strcmp(family, "snap")) return 2;
+    int snapshots = !family || !strcmp(family, "chains") || !strcmp(family, "snap");
+    if (execute && snapshots && !receipt_version) {
+        puts("CACHE_RETENTION\tREFUSE\tsnapshot-evidence-version-required");
+        return 1;
+    }
     char canonical_repo[CAP], canonical_cache[CAP];
-    if (sy_realpath(argv[2], canonical_repo, sizeof canonical_repo) < 0 ||
-        sy_realpath(argv[3], canonical_cache, sizeof canonical_cache) < 0 ||
+    if (sy_realpath(argv[at], canonical_repo, sizeof canonical_repo) < 0 ||
+        sy_realpath(argv[at + 1], canonical_cache, sizeof canonical_cache) < 0 ||
         !strcmp(canonical_cache, "/")) return 2;
     repo = canonical_repo;
-    if (execute && (strcmp(argv[3], canonical_cache) || strcmp(argv[2], canonical_repo))) return 2;
-    list_only = !strcmp(argv[1], "--list");
-    const char *family = argc == 5 ? argv[4] : 0;
-    if (family && strcmp(family, "chains") && strcmp(family, "prerun") && strcmp(family, "e3cache")) return 2;
+    if (execute && (strcmp(argv[at + 1], canonical_cache) || strcmp(argv[at], canonical_repo))) return 2;
     now = sy_wall_s();
-    ending = sy_now_ms() + 48000;
+    ending = sy_now_ms() + 33000;
     if (now <= 0 || !load_releases()) {
         puts("CACHE_RETENTION\tREFUSE\tpublication-ledger-unverified");
         return 1;
     }
+    Release *destination = 0;
+    if (receipt_version) {
+        destination = rv_valid(receipt_version) ? version_row(receipt_version) : 0;
+        if (destination) publication(destination);
+        if (!destination || destination->published != 1) {
+            puts("CACHE_RETENTION\tREFUSE\tsnapshot-evidence-version-unverified");
+            return 1;
+        }
+    }
     if (!family || !strcmp(family, "chains")) scan_family(canonical_cache, "chains");
+    if (snapshots && !failures) scan_snapshots(canonical_cache, destination);
     if (!family || !strcmp(family, "prerun")) scan_family(canonical_cache, "prerun");
     if (!family || !strcmp(family, "e3cache")) scan_family(canonical_cache, "e3cache");
     printf("CACHE_RETENTION\t%s\tfailed=%d\tmode=%s\tsource=%s\n", failures ? "REFUSE" : "PASS", failures,
