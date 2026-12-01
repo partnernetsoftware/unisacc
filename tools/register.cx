@@ -60,6 +60,7 @@
 #pragma unisa use sys.time
 #pragma unisa use sys.env
 #pragma unisa use sys.sha
+#pragma cx use cxlib.tlibpkg
 #pragma unisa use text.text
 #pragma unisa use mem.bytes
 #pragma unisa use text.fmt
@@ -1151,6 +1152,82 @@ static int rg_material_rows(const char *rows, const char *id, char **argv, int c
     return count;
 }
 
+/* Warm bounds. Every warm gets its OWN bound (RG_WARM_BOUND_S, 55 s); the warms of one batch share only a named total
+ * cap (RG_PREPARE_CAP_S, 165 s = three warms), so two or three tools of about 25 s each no longer exhaust one shared
+ * 55 s. UNISACC_REGISTER_WARM_BOUND_S / UNISACC_REGISTER_PREPARE_CAP_S shrink them for fixtures; the old shared
+ * deadline is kept behind UNISACC_REGISTER_WARM_SHARED=1 (the mutant of tools/check-register-warm.cx).
+ * The caller that launches the phase (the merge tool) keeps its own process bound; one warm per process is what the
+ * --warm-one verb is for. */
+#define RG_WARM_BOUND_S 55
+#define RG_PREPARE_CAP_S 165
+enum { RG_WARM_ALL = 0, RG_WARM_LIST, RG_WARM_ONE };
+static long rg_env_s(const char *name, long dflt) {
+    const char *s = getenv(name);
+    long v = 0;
+    if (!s || !*s) return dflt;
+    while (*s >= '0' && *s <= '9' && v < 100000L) v = v * 10 + (*s++ - '0');
+    return (*s || v < 1) ? dflt : v;
+}
+static int rg_warm_arm(long cap_deadline_ms) {
+    if (getenv("UNISACC_REGISTER_WARM_SHARED") && *getenv("UNISACC_REGISTER_WARM_SHARED") == '1') return 0;
+    long own = sy_now_ms() + rg_env_s("UNISACC_REGISTER_WARM_BOUND_S", RG_WARM_BOUND_S) * 1000L;
+    rg_mat_deadline_ms = own < cap_deadline_ms ? own : cap_deadline_ms;
+    return 0;
+}
+/* The warm sources of one batch in order: the entry, then every top-level tool named by the coverage inputs that the
+ * check text names. mode LIST prints them, ONE warms only the source `only`, ALL warms all of them. */
+static int rg_warm_sources(const char *lay, const char *id, char *cache, char *prep, char *tmp,
+                           char *buf, size_t cap, int mode, int only) {
+    char path[4600];
+    static char srcs[40][512];
+    int n = 0;
+    if (cx_fmt(srcs[n++], sizeof srcs[0], "%s", rg_split_entry)) return 2;
+    rg_file(path, sizeof path, lay, rg_split_entry);
+    char *check = cx_read(path, 0);
+    rg_file(path, sizeof path, lay, "tests/coverage.tsv");
+    char *coverage = cx_read(path, 0);
+    if (!check || !coverage) { free(check); free(coverage); return 2; }
+    for (const char *p = coverage; *p;) {
+        const char *e = strchr(p, '\n');
+        if (!e) break;
+        long off, width;
+        if (!tx_field(p, e - p, '\t', 0, &off, &width) && tx_same(p + off, width, rg_split_coverage, strlen(rg_split_coverage)) &&
+            !tx_field(p, e - p, '\t', 4, &off, &width)) {
+            const char *deps = p + off, *end = deps + width;
+            while (deps < end && n < 40) {
+                const char *q = deps;
+                while (q < end && *q != ' ' && *q != ';') q++;
+                char source[512];
+                if (tx_prefix(deps, q - deps, "tools/", 6) && tx_suffix(deps, q - deps, ".cx", 3) &&
+                    !memchr(deps + 6, '/', q - deps - 6) && !tx_copy(source, sizeof source, deps, q - deps) &&
+                    !tx_eqz(source, rg_split_entry) && strstr(check, source) && !cx_fmt(srcs[n], sizeof srcs[0], "%s", source))
+                    n++;
+                deps = q + 1;
+            }
+            break;
+        }
+        p = e + 1;
+    }
+    free(check); free(coverage);
+    long bound_s = rg_env_s("UNISACC_REGISTER_WARM_BOUND_S", RG_WARM_BOUND_S), cap_s = rg_env_s("UNISACC_REGISTER_PREPARE_CAP_S", RG_PREPARE_CAP_S);
+    if (mode == RG_WARM_LIST) {
+        for (int i = 0; i < n; i++)
+            printf("REGISTER_WARM_SOURCE\tid=%s\tindex=%d\tsource=%s\theaders=%s\n", id, i, srcs[i], i ? "product" : rg_split_headers);
+        printf("REGISTER_WARM_COUNT\tid=%s\tcount=%d\twarm_bound_s=%ld\tprepare_cap_s=%ld\n", id, n, bound_s, cap_s);
+        return 0;
+    }
+    if (mode == RG_WARM_ONE && (only < 0 || only >= n)) return 2;
+    long cap_deadline = sy_now_ms() + cap_s * 1000L;
+    int rc = 0;
+    for (int i = 0; i < n && !rc; i++) {
+        if (mode == RG_WARM_ONE && i != only) continue;
+        rg_warm_arm(cap_deadline);
+        rc = rg_warm_batch_source(lay, srcs[i], i ? "product" : rg_split_headers, cache, prep, tmp, buf, cap);
+        if (!rc) printf("REGISTER_WARM_DONE\tid=%s\tindex=%d\tsource=%s\n", id, i, srcs[i]);
+    }
+    return rc;
+}
+
 static int rg_prepare_batch(const char *lay, const char *id, char *cache, char *prep, char *tmp,
                             char *buf, size_t cap) {
     char path[4600], secs[16], mats[512];
@@ -1173,38 +1250,7 @@ static int rg_prepare_batch(const char *lay, const char *id, char *cache, char *
         rg_file(path, sizeof path, rg_split_stage, "materials.tsv");
         return sy_write_atomic(path, buf, strlen(buf), 0600);
     }
-    int warm = rg_warm_batch_source(lay, rg_split_entry, rg_split_headers, cache, prep, tmp, buf, cap);
-    if (warm) return warm;
-    /* Coverage lists the inputs. Only directly named top-level tool commands need a separate image. */
-    rg_file(path, sizeof path, lay, rg_split_entry);
-    char *check = cx_read(path, 0);
-    rg_file(path, sizeof path, lay, "tests/coverage.tsv");
-    char *coverage = cx_read(path, 0);
-    if (!check || !coverage) { free(check); free(coverage); return 2; }
-    int rc = 0;
-    for (const char *p = coverage; *p && !rc;) {
-        const char *e = strchr(p, '\n');
-        if (!e) break;
-        long off, width;
-        if (!tx_field(p, e - p, '\t', 0, &off, &width) && tx_same(p + off, width, rg_split_coverage, strlen(rg_split_coverage)) &&
-            !tx_field(p, e - p, '\t', 4, &off, &width)) {
-            const char *deps = p + off, *end = deps + width;
-            while (deps < end && !rc) {
-                const char *q = deps;
-                while (q < end && *q != ' ' && *q != ';') q++;
-                char source[512];
-                if (tx_prefix(deps, q - deps, "tools/", 6) && tx_suffix(deps, q - deps, ".cx", 3) &&
-                    !memchr(deps + 6, '/', q - deps - 6) && !tx_copy(source, sizeof source, deps, q - deps) &&
-                    !tx_eqz(source, rg_split_entry) && strstr(check, source))
-                    rc = rg_warm_batch_source(lay, source, "product", cache, prep, tmp, buf, cap);
-                deps = q + 1;
-            }
-            break;
-        }
-        p = e + 1;
-    }
-    free(check); free(coverage);
-    return rc;
+    return rg_warm_sources(lay, id, cache, prep, tmp, buf, cap, RG_WARM_ALL, -1);
 }
 
 static int rg_material_args(const char *stage, const char *id, char **argv, int cap,
@@ -1228,22 +1274,37 @@ static int rg_qualify_layout_selftest(const char *root,const char *id,const char
     char privtmp[4600],coldcache[4600],coldprep[4600],envtmp[4700],envcache[4700],envprep[4700],want[128],bs[16];
     static char buf[1<<16];
     sy_stat_t st;
+    int layout_reused = 0;
+    char product_sha[65];
     long lay_start = sy_now_ms();
     if (rg_split_stage) {
+        if (tp_sha_file("./unisacc.com", product_sha)) return 2;
         if (tx_copy(stage, sizeof stage, rg_split_stage, strlen(rg_split_stage))) return 2;
         rg_file(lay, sizeof lay, stage, "tree");
         rg_file(gitlink, sizeof gitlink, lay, ".git");
-        if (rg_split_phase != RG_LAYOUT) {
+        int stage_state = sy_lstat(stage, &st);
+        if (stage_state != -ENOENT && (stage_state || st.kind != 'd')) return 2;
+        if (rg_split_phase != RG_LAYOUT || stage_state == 0) {
             char receipt[4600], expected[220];
             size_t size = 0;
-            const char *mark = rg_split_phase == RG_RUN ? "REGISTER_BATCH_PREPARED" : "REGISTER_BATCH_LAYOUT";
-            rg_file(receipt, sizeof receipt, stage, rg_split_phase == RG_RUN ? "prepared.tsv" : "layout.tsv");
-            if (cx_fmt(expected, sizeof expected, "%s\ttree=%s\tid=%s\n", mark, treeish, id)) return 2;
+            const char *mark = rg_split_phase == RG_RUN ? "REGISTER_BATCH_PREPARED" :
+                               rg_split_phase == RG_LAYOUT ? "REGISTER_BATCH_LAYOUT_SEED" : "REGISTER_BATCH_LAYOUT";
+            const char *leaf = rg_split_phase == RG_RUN ? "prepared.tsv" :
+                               rg_split_phase == RG_LAYOUT ? "layout-seed.tsv" : "layout.tsv";
+            rg_file(receipt, sizeof receipt, stage, leaf);
+            if (rg_split_phase == RG_LAYOUT ?
+                cx_fmt(expected, sizeof expected, "%s\ttree=%s\tid=%s\tproduct=%s\n", mark, treeish, id, product_sha) :
+                cx_fmt(expected, sizeof expected, "%s\ttree=%s\tid=%s\n", mark, treeish, id)) return 2;
             const char *saved = sy_lstat(receipt, &st) || st.kind != 'f' ? 0 : cx_read(receipt, &size);
             int bound = saved && tx_same(saved, size, expected, strlen(expected));
             free((void *)saved);
             if (!bound) { fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=receipt-mismatch\n"); return 2; }
-            char want[48];
+            char want[48], installed[65], product[4600];
+            rg_file(product, sizeof product, lay, "unisacc.com");
+            if (tp_sha_file(product, installed) || !tx_eqz(product_sha, installed)) {
+                fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=layout-product-changed\n");
+                return 2;
+            }
             if (cx_fmt(want, sizeof want, "%s\n", treeish) || rg_bound_rem(10, bs)) return 2;
             char *inspect[] = {"./tools/bound", bs, "env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE",
                                "-u", "GIT_INDEX_FILE", "git", "-C", lay, "rev-parse", "HEAD^{tree}", 0};
@@ -1253,6 +1314,10 @@ static int rg_qualify_layout_selftest(const char *root,const char *id,const char
                 rg_bound_rem(10, bs) || run(diff, buf, sizeof buf)) {
                 fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=layout-tree-changed\n");
                 return 2;
+            }
+            if (rg_split_phase == RG_LAYOUT) {
+                layout_reused = 1;
+                printf("REGISTER_BATCH_LAYOUT_REUSED\ttree=%s\tid=%s\n", treeish, id);
             }
             goto layout_ready;
         }
@@ -1329,6 +1394,13 @@ static int rg_qualify_layout_selftest(const char *root,const char *id,const char
     }
     rg_file(p,sizeof p,lay,"unisacc.com");
     if(!realpath("./unisacc.com",ape)||sy_lstat(p,&st)!=-ENOENT||sy_copy(ape,p,0755)){rg_clean_layout(stage);return 2;}
+    if (rg_split_stage) {
+        char installed[65];
+        if (tp_sha_file(p, installed) || !tx_eqz(product_sha, installed)) {
+            fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=layout-product-changed\n");
+            return 2;
+        }
+    }
     rg_file(db,sizeof db,stage,"shallow-git");
     if(cx_fmt(dbarg,sizeof dbarg,"--separate-git-dir=%s",db)){rg_clean_layout(stage);return 2;}
     rg_file(gitlink,sizeof gitlink,lay,".git");
@@ -1356,10 +1428,10 @@ static int rg_qualify_layout_selftest(const char *root,const char *id,const char
         if (run(commit, buf, sizeof buf)) { sy_unlink(gitlink); rg_clean_layout(stage); return 2; }
     }
 layout_ready:
-    rg_file(p,sizeof p,lay,"out");if(rg_split_phase <= RG_LAYOUT && sy_mkdir(p,0700)){rg_qualify_cleanup(stage,gitlink);return 2;}
+    rg_file(p,sizeof p,lay,"out");if(rg_split_phase <= RG_LAYOUT && !layout_reused && sy_mkdir(p,0700)){rg_qualify_cleanup(stage,gitlink);return 2;}
     rg_file(out,sizeof out,p,"trial");rg_file(privtmp,sizeof privtmp,p,"cold-tmp");
     rg_file(coldcache,sizeof coldcache,p,"cold-cache");rg_file(coldprep,sizeof coldprep,p,"cold-prep");
-    if((rg_split_phase <= RG_LAYOUT && (sy_mkdir(out,0700)||sy_mkdir(privtmp,0700)||sy_mkdir(coldcache,0700)||sy_mkdir(coldprep,0700)))||
+    if((rg_split_phase <= RG_LAYOUT && !layout_reused && (sy_mkdir(out,0700)||sy_mkdir(privtmp,0700)||sy_mkdir(coldcache,0700)||sy_mkdir(coldprep,0700)))||
        cx_fmt(envtmp,sizeof envtmp,"TMPDIR=%s",privtmp)||cx_fmt(envcache,sizeof envcache,"UNISACC_CACHE_DIR=%s",coldcache)||
        cx_fmt(envprep,sizeof envprep,"UNISACC_PREP_CACHE=%s",coldprep)||cx_fmt(want,sizeof want,"BATCH_RUN\tid=%s\tstatus=PASS\t",id)){
         rg_qualify_cleanup(stage,gitlink);return 2;
@@ -1367,6 +1439,12 @@ layout_ready:
     if (rg_split_stage && rg_split_phase != RG_RUN) {
         char receipt[4600], expected[220];
         const char *mark = rg_split_phase == RG_LAYOUT ? "REGISTER_BATCH_LAYOUT" : "REGISTER_BATCH_PREPARED";
+        if (rg_split_phase == RG_LAYOUT && !layout_reused) {
+            rg_file(receipt, sizeof receipt, stage, "layout-seed.tsv");
+            if (cx_fmt(expected, sizeof expected, "REGISTER_BATCH_LAYOUT_SEED\ttree=%s\tid=%s\tproduct=%s\n",
+                       treeish, id, product_sha) ||
+                sy_write_atomic(receipt, expected, strlen(expected), 0600)) return 2;
+        }
         rg_file(receipt, sizeof receipt, stage, rg_split_phase == RG_LAYOUT ? "layout.tsv" : "prepared.tsv");
         if (cx_fmt(expected, sizeof expected, "%s\ttree=%s\tid=%s\n", mark, treeish, id)) return 2;
         int rc = rg_prepare_batch(lay, id, envcache, envprep, envtmp, buf, sizeof buf);
@@ -1936,6 +2014,46 @@ int main(int argc, char **argv) {
         size_t pn=0,on=0;char *pb=cx_read(argv[4],&pn);if(!pb){fprintf(stderr,"register: layout-rows read %s\n",argv[4]);return 2;}
         char *o=rg_layout_rows(argv[2],argv[3],pb,pn,&on);if(!o)return 2;
         fwrite(o,1,on,stdout);free(o);free(pb);return 0;
+    }
+    /* --warm-list|--warm-batch LAY ID and --warm-one LAY ID K: the warm phase of one batch of a layout directory,
+       one process per warm when asked (fixture entry for tools/check-register-warm.cx and the interface the merge
+       tool consumes). LAY holds tests/batches.tsv, tests/coverage.tsv, the sources and ./unisacc.com. */
+    if ((argc == 4 && (tx_eqz(argv[1], "--warm-list") || tx_eqz(argv[1], "--warm-batch"))) || (argc == 5 && tx_eqz(argv[1], "--warm-one"))) {
+        static char wl_entry[512], wl_cov[256], wl_hdr[64], wl_log[1 << 16];
+        char path[4600], c_cache[4700], c_prep[4700], c_tmp[4700], d[4600];
+        const char *lay = argv[2], *id = argv[3];
+        size_t bn = 0;
+        rg_file(path, sizeof path, lay, "tests/batches.tsv");
+        char *bt = cx_read(path, &bn);
+        if (!bt) { fprintf(stderr, "register: warm: cannot read %s\n", path); return 2; }
+        int have = 0;
+        for (const char *p = bt; *p && !have;) {
+            const char *e = strchr(p, '\n');
+            if (!e) e = p + strlen(p);
+            size_t il = strlen(id);
+            long off, n;
+            if ((size_t)(e - p) > il && !memcmp(p, id, il) && p[il] == '\t' &&
+                !tx_field(p, e - p, '\t', 8, &off, &n) && !tx_copy(wl_entry, sizeof wl_entry, p + off, n) &&
+                !tx_field(p, e - p, '\t', 10, &off, &n) && !tx_copy(wl_cov, sizeof wl_cov, p + off, n) &&
+                !tx_field(p, e - p, '\t', 12, &off, &n) && !tx_copy(wl_hdr, sizeof wl_hdr, p + off, n)) have = 1;
+            p = *e ? e + 1 : e;
+        }
+        free(bt);
+        if (!have) { fprintf(stderr, "register: warm: no batch row for %s\n", id); return 2; }
+        rg_split_entry = wl_entry; rg_split_coverage = wl_cov; rg_split_headers = wl_hdr;
+        rg_file(d, sizeof d, lay, ".warm");
+        if ((sy_mkdir(d, 0700) && sy_exists(d) != 1) || cx_fmt(c_cache, sizeof c_cache, "UNISACC_CACHE_DIR=%s/cache", d) ||
+            cx_fmt(c_prep, sizeof c_prep, "UNISACC_PREP_CACHE=%s/prep", d) || cx_fmt(c_tmp, sizeof c_tmp, "TMPDIR=%s/tmp", d)) return 2;
+        for (const char *sub = "cache"; sub; sub = !strcmp(sub, "cache") ? "prep" : !strcmp(sub, "prep") ? "tmp" : 0) {
+            char dd[4700];
+            if (cx_fmt(dd, sizeof dd, "%s/%s", d, sub) || (sy_mkdir(dd, 0700) && sy_exists(dd) != 1)) return 2;
+        }
+        int mode = tx_eqz(argv[1], "--warm-list") ? RG_WARM_LIST : tx_eqz(argv[1], "--warm-one") ? RG_WARM_ONE : RG_WARM_ALL;
+        if (mode == RG_WARM_ALL && getenv("UNISACC_REGISTER_WARM_SHARED") && *getenv("UNISACC_REGISTER_WARM_SHARED") == '1')
+            rg_mat_deadline_ms = sy_now_ms() + rg_env_s("UNISACC_REGISTER_SHARED_S", 54) * 1000L;
+        int rc = rg_warm_sources(lay, id, c_cache, c_prep, c_tmp, wl_log, sizeof wl_log, mode, mode == RG_WARM_ONE ? atoi(argv[4]) : -1);
+        if (mode != RG_WARM_LIST) printf("REGISTER_WARM_RESULT\tid=%s\trc=%d\n", id, rc);
+        return rc ? 1 : 0;
     }
     if(argc==6 && tx_eqz(argv[1],"--test-mat-retry")){
         size_t tn=0; char *tb=cx_read(argv[5],&tn);

@@ -169,6 +169,7 @@ static int report_ledger_append(const char *root, const char *kind, const char *
 
 static const char *report_merge_log;
 static const char *report_tool = "tools/freeze-readiness.cx";
+static int report_native;
 static const char *report_disk_cache;
 static int report_disk_custom_roots;
 
@@ -178,6 +179,11 @@ static int report_check_run(const char *tree, const char *results, long deadline
     char *argv[22] = {"sh", "./unisacc.com", (char *)report_tool, "--", "--report",
                       "--repo", (char *)tree, "--version", "v0.1.16", "--now-epoch", "1000"};
     int at = 11;
+    if (report_native) {
+        argv[0] = (char *)report_tool;
+        for (int i = 1; i < at - 3; i++) argv[i] = argv[i + 3];
+        at -= 3;
+    }
     if (results) { argv[at++] = "--chain-results"; argv[at++] = (char *)results; }
     if (report_merge_log) { argv[at++] = "--merge-log"; argv[at++] = (char *)report_merge_log; }
     if (report_disk_cache) { argv[at++] = "--cache-root"; argv[at++] = (char *)report_disk_cache; }
@@ -185,6 +191,7 @@ static int report_check_run(const char *tree, const char *results, long deadline
         argv[at++] = "--work-root"; argv[at++] = "/disk-fixture-work";
         argv[at++] = "--tmp-root"; argv[at++] = "/disk-fixture-tmp";
     }
+    argv[at] = 0;
     long left = (deadline - sy_now_ms()) / 1000;
     if (left < 1) { ck(0, name); return 0; }
     if (left > 12) left = 12;
@@ -397,6 +404,28 @@ static void run_report_fixtures(void) {
 
     report_check_run(tree, 0, deadline, 1, "READY=no\n",
                      "\tstate=OPEN_DEAD\tcommit=-\n", landed, "report-v-owner-ledger-and-abandoned-attempt");
+    char old_scope[1200], adoption[3400], ledger_sha[65];
+    if (cx_fmt(old_scope, sizeof old_scope, "%s/.claude/worktrees/w-lane-owner-old", tree)) goto seed_error;
+    lane_rows[0] = 0;
+    if (report_ledger_append(old_scope, "DEFERRED", "derive", abandoned, ids[1], "-", lane_rows,
+                             sizeof lane_rows) ||
+        sy_sha256_hex(lane_rows, strlen(lane_rows), ledger_sha) ||
+        cx_fmt(adoption, sizeof adoption, "WORKTREE_ADOPT\tlane-owner\t%s\t%s\t1\t%s\t%.64s\n",
+               old_scope, scope, ledger_sha, lane_rows + strlen(lane_rows) - 65) ||
+        cx_fmt(rows + root_len, sizeof rows - root_len, "%s", lane_rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows) ||
+        report_fixture_write(tree, ".git/unisacc-adopt-lane-owner.ledger", lane_rows) ||
+        report_fixture_write(tree, ".git/unisacc-adopt-lane-owner.tsv", adoption)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", "\tstate=OPEN_DEAD\tcommit=-\n", landed,
+                     "report-adoption-preserves-old-deferral");
+    char receipt_path[1200];
+    if (cx_fmt(receipt_path, sizeof receipt_path, "%s/.git/unisacc-adopt-lane-owner.tsv", tree) ||
+        sy_unlink(receipt_path)) goto seed_error;
+    lane_rows[0] = 0;
+    if (report_ledger_append(scope, "DEFERRED", "derive", abandoned, ids[1], "-", lane_rows,
+                             sizeof lane_rows) ||
+        cx_fmt(rows + root_len, sizeof rows - root_len, "%s", lane_rows) ||
+        report_fixture_write(tree, ".git/unisacc-deferred-gates.tsv", rows)) goto seed_error;
     report_merge_log = log_path;
     if (cx_fmt(log, sizeof log, "VERIFY_DEFERRED\tgate=derive\tstatus=PASS\tverified_tree=%s\n"
                "GIT_MERGE\trc=0\tcommit=%s\tbranch=v0.1.16\n", tree_id, merge) ||
@@ -464,6 +493,16 @@ static void run_report_fixtures(void) {
         report_git(make_merge, changed_merge) || report_git(point_remote, 0)) goto seed_error;
     report_check_run(tree, 0, deadline, 1, "READY=no\n",
                      "\tstate=OPEN_LIVE\tcommit=-\n", 0, "report-remote-merge-with-extra-content-stays-live");
+    if (report_fixture_dir(tree, ".claude/worktrees")) goto seed_error;
+    char own_path[1400], duplicate_path[1400];
+    if (cx_fmt(own_path, sizeof own_path, "%s/.claude/worktrees/v-lane-owner", tree) ||
+        cx_fmt(duplicate_path, sizeof duplicate_path, "%s/.claude/worktrees/w-lane-owner-copy", tree))
+        goto seed_error;
+    char *own[] = {"git", "-C", tree, "worktree", "add", "-qb", "v/lane-owner", own_path, 0};
+    char *duplicate[] = {"git", "-C", tree, "worktree", "add", "-qb", "w/lane-owner-copy", duplicate_path, 0};
+    if (report_git(own, 0) || report_git(duplicate, 0)) goto seed_error;
+    report_check_run(tree, 0, deadline, 1, "READY=no\n", "WORKTREES\tlane-owner=2\n", 0,
+                     "report-worktree-quota-counts-owner-prefix-once");
     sy_remove_all(scratch);
     return;
 
@@ -483,6 +522,12 @@ static int report_fixture_result(void) {
 int main(int argc, char **argv) {
     if ((argc == 2 || argc == 3) && tx_eqz(argv[1], "--report")) {
         if (argc == 3) report_tool = argv[2];
+        run_report_fixtures();
+        return report_fixture_result();
+    }
+    if (argc == 3 && tx_eqz(argv[1], "--report-native") && argv[2][0] == '/') {
+        report_tool = argv[2];
+        report_native = 1;
         run_report_fixtures();
         return report_fixture_result();
     }
