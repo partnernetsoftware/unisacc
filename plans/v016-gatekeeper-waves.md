@@ -1,6 +1,6 @@
 # v0.1.16 门卫 W1 至 W5
 
-源为当前 `plans/v01x-units.tsv`、 `plans/version-roadmap.md`，及 `/tmp/cdx-work/` 中的 `V16-gatekeeper-waves-runbook.md`（主手册）、`V16-gatekeeper-dependency-graph.md`（依赖图）、`V16-sc-gatekeeper-runbook.md`、`V16-W1-readiness.md`、`V16-W1-readiness-current.tsv`、`V16-W3b-inventory.md`。以下均为门禁预期。新一轮执行结果和未明输入、窗口标 `UNMEASURED`。
+源为当前 `plans/v01x-units.md`、 `plans/version-roadmap.md`，及 `/tmp/cdx-work/` 中的 `V16-gatekeeper-waves-runbook.md`（主手册）、`V16-gatekeeper-dependency-graph.md`（依赖图）、`V16-sc-gatekeeper-runbook.md`、`V16-W1-readiness.md`、`V16-W1-readiness-current.tsv`、`V16-W3b-inventory.md`。以下均为门禁预期。新一轮执行结果和未明输入、窗口标 `UNMEASURED`。
 
 按依赖图第 48 至 54 行，等 cc2 解除 v0.1.15 发布静默后再执行。重波最多两个，只允许 W1+W2b、W2a+W2b、W2a+W3a。W3a 后排 W3b，W4、W5 串行。每窗口复用唯一工作树，隔离验收各用独立源归档、索引、缓存和服务实例。每仓唯一写者合入。原着陆顺序为 W4 的 A-docs/B/A3 -> W5 -> G1（含 A-include）-> R3 -> 最终 strict。当前裁定以版本路线图第 386 至 387 行和名册为准，W5、A-include、U5b、P2b-a2、U6、U8 与 B1/B2 顺延 v0.1.17。下表保留顺延项的验收合同。
 

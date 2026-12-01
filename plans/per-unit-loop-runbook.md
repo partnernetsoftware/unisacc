@@ -38,7 +38,7 @@ sh ./unisacc.com .work/m1-ape/m1_wall_bench.cx --
 
 ## (3) 表类 (agyneon m54, 提交 7d69626da, 6687fb2ab, 1f9838efd)
 
-事实表在 `plans/UNIT-table-facts.tsv`. 生成器先查后写:
+以下是该轮单元生成器的操作记录。每个单元使用当时的事实表，生成器先查后写。
 
 ```
 sh ./unisacc.com tools/table-gen-UNIT.cx -- --check
@@ -51,7 +51,7 @@ m54 的生成器拒绝同时给 `--write` 和 `--check` (`TABLE_GEN_M54 ERR`). �
 sh ./unisacc.com tools/check-table-UNIT.cx --
 ```
 
-m54 读 `plans/m54-table-facts.tsv`, 读不到是 `REFUSE`, rc=2. 过了才加路由, 不手改生成表:
+当时的 m54 生成器读不到单元事实表会返回 `REFUSE`（rc=2）。检查通过才加路由，生成表由生成器写入。
 
 ```
 lnx/x86_64:MODULE -> cx/.../UNIT_tbl.cx

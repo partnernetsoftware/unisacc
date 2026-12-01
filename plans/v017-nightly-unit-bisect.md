@@ -27,7 +27,7 @@ sh ./unisacc.com tools/bg-candidate.cx -- status <MAIN40>
 
 ## 红链按单元二分
 
-单元是 plans/slice-units.tsv 的一个 .o, 共 99 个. 合同是导出符号加 sig_sha, uses 列表, 以及该单元 .o 回执的输入输出 sha.
+单元是 exec/facts/nn-migration-baseline/slice-units.tsv 的一个 .o, 共 99 个. 合同是导出符号加 sig_sha, uses 列表, 以及该单元 .o 回执的输入输出 sha.
 
 输入: 一个红的全链或夜间链 rev, 加上一份绿的基线回执. 没有绿基线就停, 不二分, 交全链.
 

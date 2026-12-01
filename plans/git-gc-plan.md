@@ -112,7 +112,7 @@ sha256: `2cb385febedde528e582495c6005c35ff4f4ffff61ebedb62288dfce0e6196b2`
 
 证据前缀: 在 `plans/`, `prd_mempalace.md`, `release/`, `skills/`, `build/` 里命中的 42 个 9 字符前缀全部在 bundle 的 tip 里. `EVIDENCE_IN_BUNDLE 42`, `EVIDENCE_MISSING 0`.
 
-账本: `plans/omp-grk-ledger.tsv` 行 `GIT-GC-BUNDLE`.
+账本已退役。原行 `GIT-GC-BUNDLE` 见 Git 历史 `867325d45:plans/omp-grk-ledger.tsv`。
 
 gc 本身由 cc 排到正规链结束之后. 本回执不授权 `git gc --prune=30.days`.
 
