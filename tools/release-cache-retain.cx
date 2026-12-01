@@ -2,8 +2,13 @@
  *   release-cache-retain --list REPO CACHE [chains|prerun|e3cache|snap]
  *   release-cache-retain --prune [--dry-run|--execute] REPO CACHE [chains|prerun|e3cache]
  * Snapshot execution takes --evidence-version VER immediately after --execute.
- * Chains and snap parent pins protect complete snapshots; only an old partial
- * with the writer lock acquired can be removed under those pins.
+ * Complete deletion requires --maintenance-window and an explicit published
+ * --evidence-version. The operator holds the train quiet. Before each delete,
+ * probe all producer PIDs, acquire the snapshot writer lock, recheck that no
+ * freeze or lease exists, and require an eligible complete reference class.
+ * Re-probe producer PIDs after each delete and abort on change.
+ * --include-published-old adds referenced old published snapshots to the plan.
+ * Retention preserves individual pins and leaves parent sentinels in place.
  * Execute requires clean main freeze state and a reachable, empty accept-tree registry.
  * Prerun execution selects completed unpinned runs with an existing writer lock.
  * The chain supervisor's locks do not cover the background starter's writes.
@@ -285,15 +290,19 @@ static int no_freeze(void) {
     return ok;
 }
 
-static int no_leases(void) {
+static int lease_query(np_result *r) {
     char launcher[CAP];
     if (sy_now_ms() + 6500 >= ending ||
         cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", repo)) return 0;
     char *cmd[] = {"/bin/sh", launcher, "tools/devsvc.cx", "--", "accept-tree", "list", 0};
     char why[200];
+    return !pc_run(cmd, repo, 0, 6, r, why, sizeof why, 1) && !r->rc &&
+        !r->residue && !r->timed_out && r->out && !memchr(r->out, 0, r->outn);
+}
+
+static int no_leases(void) {
     np_result r = {0};
-    int ok = !pc_run(cmd, repo, 0, 6, &r, why, sizeof why, 1) && !r.rc &&
-        !r.residue && !r.timed_out && r.out && !strcmp(r.out, "OK\taccept-trees\tn=0\n");
+    int ok = lease_query(&r) && !strcmp(r.out, "OK\taccept-trees\tn=0\n");
     pc_free(&r);
     return ok;
 }
@@ -405,18 +414,20 @@ static void measure(const char *family, const char *name, const char *parent, in
 /* A snapshot builder serializes stage, archive, and owner updates on
  * NAME.partial.lock. Keep that inode in place throughout and after cleanup. */
 enum { SC_COMPLETE, SC_REFERENCED, SC_FRESH, SC_STALE, SC_BUSY, SC_UNVERIFIED,
-       SC_LOCK, SC_OWNER, SC_OTHER, SC_COUNT };
+       SC_LOCK, SC_OWNER, SC_OTHER, SC_UNREFERENCED, SC_PUBLISHED_OLD,
+       SC_REFERENCE_UNKNOWN, SC_COUNT };
 static const char *snap_classes[] = {
     "COMPLETE", "COMPLETE_REFERENCED", "FRESH_PARTIAL", "STALE_PARTIAL",
-    "PARTIAL_BUSY", "PARTIAL_UNVERIFIED", "LOCK", "OWNER", "OTHER"
+    "PARTIAL_BUSY", "PARTIAL_UNVERIFIED", "LOCK", "OWNER", "OTHER",
+    "UNREFERENCED", "REFERENCED_PUBLISHED_OLD", "REFERENCE_UNKNOWN"
 };
 #define SNAP_OLD_S 86400
 #define SNAP_KEY 19
-static char referenced[LIMIT][SNAP_KEY + 1];
-static int nreferences;
 static const char *receipt_version;
 static long long snap_bytes[SC_COUNT], stale_ready_bytes, pinned_snap_bytes;
 static int snap_count[SC_COUNT], stale_ready_count, pinned_snap_count;
+static int planned_snap_count[SC_COUNT];
+static long long planned_snap_bytes[SC_COUNT];
 
 static int key_shape(const char *s) {
     if (strlen(s) < SNAP_KEY || s[10] != '-') return 0;
@@ -478,30 +489,263 @@ static int version_frozen(const char *version) {
     return frozen;
 }
 
-static void remember_snapshot(const char *child, const char *snap) {
-    char path[CAP], prefix[CAP];
-    unsigned char *data = 0;
-    int64_t n = 0;
-    if (cx_fmt(path, sizeof path, "%s/chain-run.identity", child) ||
-        cx_fmt(prefix, sizeof prefix, "tools_root=%s/", snap) ||
-        !read_regular(path, &data, &n, 64 << 10)) { mm_free(data); return; }
-    for (const char *line = (char *)data; *line;) {
-        const char *nl = strchr(line, '\n');
-        if (!nl) break;
-        if (nl - line == (long)strlen(prefix) + SNAP_KEY && !strncmp(line, prefix, strlen(prefix))) {
-            const char *key = line + strlen(prefix);
-            if (!key_shape(key)) break;
-            if (nreferences < LIMIT && !cx_fmt(referenced[nreferences], SNAP_KEY + 1, "%.*s", SNAP_KEY, key))
-                nreferences++;
-            else failures++;
-            break;
-        }
-        line = nl + 1;
+typedef struct {
+    char key[20], rev[48], chain[CAP], version[24];
+    int protected, exact;
+} SnapshotRef;
+static SnapshotRef refs[1024];
+static int nrefs, leases_verified, maintenance, include_published_old, refreshing_refs;
+static char leased_revs[LIMIT][48];
+static int lease_count;
+
+static int remember_ref(const char *key, const char *rev, const char *chain,
+                        const char *version, int protected) {
+    for (int i = 0; i < nrefs; i++) {
+        if (!strcmp(refs[i].key, key) && !strcmp(refs[i].chain, chain)) return 1;
     }
-    mm_free(data);
+    if (nrefs == 1024) return 0;
+    SnapshotRef *r = refs + nrefs;
+    if (cx_fmt(r->key, sizeof r->key, "%s", key) || cx_fmt(r->rev, sizeof r->rev, "%s", rev) ||
+        cx_fmt(r->chain, sizeof r->chain, "%s", chain) ||
+        cx_fmt(r->version, sizeof r->version, "%s", version)) return 0;
+    r->protected = protected;
+    r->exact = *key != 0;
+    nrefs++;
+    return 1;
 }
 
-static void discover_references(const char *chains, const char *snap) {
+/* Recognize a cache key in a manifest even when evidence sanitizes its home path. */
+static int manifest_keys(const char *text, const char *rev, const char *chain,
+                         const char *version, int protected) {
+    static const char anchor[] = "chains/snap/";
+    long n = strlen(text), prefix = sizeof anchor - 1;
+    int matches = 0;
+    for (long at = 0; at + prefix + SNAP_KEY <= n; at++) {
+        const char *start = text + at;
+        if (memcmp(start, anchor, prefix)) continue;
+        const char *key = start + prefix;
+        if (!key_shape(key)) continue;
+        char exact[SNAP_KEY + 1];
+        if (cx_fmt(exact, sizeof exact, "%.*s", SNAP_KEY, key) ||
+            !remember_ref(exact, rev, chain, version, protected)) return -1;
+        matches++;
+        at += prefix + SNAP_KEY - 1;
+    }
+    return matches;
+}
+
+static void chain_refs(const char *run, const char *provider, const char *rev,
+                       const char *version, int protected) {
+    const char *leaves[] = {"chain-run.identity", "chain-tools-receipt.tsv", "candidate.tsv",
+                            "candidate.identity", "plan.tsv", "pack-inputs.tsv", "chain-run.tsv"};
+    int found = 0;
+    for (int i = 0; i < sizeof leaves / sizeof leaves[0]; i++) {
+        char path[CAP];
+        unsigned char *bytes = 0;
+        int64_t n = 0;
+        if (cx_fmt(path, sizeof path, "%s/%s", run, leaves[i])) { failures++; return; }
+        if (sy_exists(path) == 0) continue;
+        if (!read_regular(path, &bytes, &n, 2 << 20)) {
+            mm_free(bytes);
+            failures++;
+            return;
+        }
+        int keys = manifest_keys((const char *)bytes, rev, provider, version, protected);
+        mm_free(bytes);
+        if (keys < 0) { failures++; return; }
+        found += keys;
+    }
+    if (!found && !remember_ref("", rev, provider, version, protected)) failures++;
+}
+
+static int lease_refs(void) {
+    np_result r = {0};
+    int ok = lease_query(&r);
+    char *line = ok ? r.out : 0;
+    char *end = line ? strchr(line, '\n') : 0;
+    int expected = -1, used = 0;
+    if (!end || sscanf(line, "OK\taccept-trees\tn=%d%n", &expected, &used) != 1 ||
+        used != end - line || expected < 0 || expected > LIMIT) ok = 0;
+    for (line = ok ? end + 1 : 0; ok && *line; line = end + 1) {
+        end = strchr(line, '\n');
+        if (!end || strncmp(line, "ACCEPT_TREE\t", 12) || lease_count == LIMIT) { ok = 0; break; }
+        const char *rev = 0;
+        for (const char *p = line; p + 49 <= end; p++) {
+            if (!memcmp(p, "\tcommit=", 8) && p[48] == '\t') { rev = p + 8; break; }
+        }
+        if (!rev || strspn(rev, "0123456789abcdef") != 40 ||
+            cx_fmt(leased_revs[lease_count], 48, "%.40s", rev)) { ok = 0; break; }
+        lease_count++;
+    }
+    pc_free(&r);
+    return ok && lease_count == expected;
+}
+
+static char tag_revs[LIMIT][48];
+static int tags_verified;
+
+/* A local version tag is a revision reference even when a release receipt
+ * omits the absolute cache path. Validate publication before aging the ref. */
+static int tag_refs(void) {
+    np_result r = {0};
+    int ok = git_result(&r, "for-each-ref",
+        "--format=%(refname)%09%(objectname)%09%(*objectname)", "refs/tags", 0) &&
+        r.out && !memchr(r.out, 0, r.outn);
+    for (char *line = ok ? r.out : 0; ok && *line;) {
+        char *eol = strchr(line, '\n');
+        if (!eol) { ok = 0; break; }
+        *eol = 0;
+        char *obj = strchr(line, '\t');
+        char *peeled = obj ? strchr(obj + 1, '\t') : 0;
+        if (!peeled) { ok = 0; break; }
+        *obj++ = 0;
+        *peeled++ = 0;
+        Release *entry = !strncmp(line, "refs/tags/v", 11) ? version_row(line + 11) : 0;
+        const char *target = *peeled ? peeled : obj;
+        if (entry && hex40(target) &&
+            cx_fmt(tag_revs[entry - releases], 48, "%s", target)) { ok = 0; break; }
+        line = eol + 1;
+    }
+    pc_free(&r);
+    return ok;
+}
+
+typedef struct { int count, old_only, protected, complete; } RefClass;
+
+static void announce_ref(const char *key, const char *kind, const char *provider,
+                         const char *version, int protected, int exact, RefClass *state) {
+    Release *r = version_row(version);
+    if (r) publication(r);
+    if (!refreshing_refs) printf("SNAP_REF\t%s\tkind=%s\tprovider=%s\tversion=%s\tpublished=%s\tprotected=%s\n",
+           key, kind, provider, version,
+           r && r->published == 1 ? "yes" : r && r->published == 0 ? "no" : "unknown", protected ? "yes" : "no");
+    state->count++;
+    if (protected) state->protected = 1;
+    if (!r || r->published != 1 || r->newest || r->evidence != 1 || protected || !exact)
+        state->old_only = 0;
+}
+
+static void ledger_refs(const char *key, RefClass *state) {
+    char pattern[64], why[200];
+    if (sy_now_ms() + 4500 >= ending ||
+        cx_fmt(pattern, sizeof pattern, "chains/snap/%s", key)) { state->complete = 0; return; }
+    char *cmd[] = {"/usr/bin/git", "--no-replace-objects", "-C", (char *)repo,
+                   "grep", "-l", "-a", "-F", "-e", pattern, revision, "--",
+                   "release/evidence", "release/candidate.tsv", "build/freeze.tsv", 0};
+    np_result r = {0};
+    if (pc_run(cmd, repo, 0, 4, &r, why, sizeof why, 1) || r.timed_out || r.residue || r.errn ||
+        (r.rc != 0 && r.rc != 1) || (r.rc == 1 && r.outn)) {
+        state->complete = 0;
+        pc_free(&r);
+        return;
+    }
+    for (char *line = r.out; line && *line;) {
+        char *nl = strchr(line, '\n');
+        if (!nl || strncmp(line, revision, 40) || line[40] != ':') { state->complete = 0; break; }
+        *nl = 0;
+        const char *path = line + 41;
+        char ver[24] = "-";
+        const char *label = "release/evidence/";
+        if (!strncmp(path, label, strlen(label))) {
+            const char *v = path + strlen(label);
+            const char *slash = strchr(v, '/');
+            if (!slash || slash - v >= sizeof ver || cx_fmt(ver, sizeof ver, "%.*s", (int)(slash - v), v))
+                state->complete = 0;
+        }
+        announce_ref(key, "ledger", path, ver, !strcmp(path, "build/freeze.tsv"), 1, state);
+        line = nl + 1;
+    }
+    pc_free(&r);
+}
+
+static int release_revision(const char *path, char rev[48], const char *key) {
+    char leaf[CAP];
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    int ok = !cx_fmt(leaf, sizeof leaf, "%s/.release-rev", path) &&
+        read_regular(leaf, &bytes, &n, 48) && n == 40 && hex40((char *)bytes) &&
+        !memcmp(bytes, key, 10) && !cx_fmt(rev, 48, "%s", bytes);
+    mm_free(bytes);
+    return ok;
+}
+
+/* A freeze base or publication candidate names a revision even without a path. */
+static void revision_refs(const char *key, const char *rev, RefClass *state) {
+    char path[CAP], candidate_spec[128];
+    unsigned char *freeze = 0;
+    int64_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/build/freeze.tsv", repo) ||
+        !read_regular(path, &freeze, &n, 65536)) {
+        mm_free(freeze);
+        state->complete = 0;
+    } else {
+        for (const char *line = (char *)freeze; *line;) {
+            const char *nl = strchr(line, '\n');
+            if (!nl) { state->complete = 0; break; }
+            if (*line != '#' && nl != line) {
+                const char *tab = memchr(line, '\t', nl - line);
+                if (!tab || nl - tab < 42) state->complete = 0;
+                else if (tab[41] == '\t' && !memcmp(tab + 1, rev, 40)) {
+                    char v[24] = "-";
+                    long length = tab - line - 7;
+                    if (length > 0 && length < sizeof v &&
+                        !memcmp(tab - 7, "-FREEZE", 7) && cx_fmt(v, sizeof v, "%.*s", (int)length, line)) {
+                        state->complete = 0;
+                        break;
+                    }
+                    announce_ref(key, "freeze", "build/freeze.tsv", v, 1, 0, state);
+                }
+            }
+            line = nl + 1;
+        }
+        mm_free(freeze);
+    }
+    np_result candidate = {0};
+    if (cx_fmt(candidate_spec, sizeof candidate_spec, "%s:release/candidate.tsv", revision) ||
+        !git_result(&candidate, "show", candidate_spec, 0, 0) || !candidate.out)
+        state->complete = 0;
+    else {
+        const char *row = strchr(candidate.out, '\n');
+        if (row && row[1]) {
+            char name[96], tag[48], sha[48], v[24];
+            if (sscanf(row + 1, "%95s\t%47s\t%47s\t%23s", name, tag, sha, v) != 4) state->complete = 0;
+            else if (!strcmp(rev, sha)) announce_ref(key, "candidate", "release/candidate.tsv", v, 0, 1, state);
+        }
+    }
+    pc_free(&candidate);
+}
+
+static int complete_class(const char *key, const char *path, long age) {
+    char rev[48];
+    if (!release_revision(path, rev, key)) return SC_COMPLETE;
+    RefClass state = {0};
+    state.old_only = 1;
+    state.complete = leases_verified && tags_verified && !failures;
+    for (int i = 0; i < nrefs; i++) {
+        const SnapshotRef *r = refs + i;
+        if (r->exact ? !strcmp(r->key, key) : !strcmp(r->rev, rev))
+            announce_ref(key, r->exact ? "chain" : "chain-revision", r->chain, r->version,
+                         r->protected, r->exact, &state);
+    }
+    ledger_refs(key, &state);
+    revision_refs(key, rev, &state);
+    for (int i = 0; i < nr; i++) {
+        char ref[64];
+        if (!strcmp(tag_revs[i], rev) &&
+            !cx_fmt(ref, sizeof ref, "refs/tags/v%s", releases[i].version))
+            announce_ref(key, "release-tag", ref, releases[i].version, 0, 1, &state);
+    }
+    for (int i = 0; i < lease_count; i++) {
+        if (!strcmp(leased_revs[i], rev)) announce_ref(key, "lease", "accept-tree", "-", 1, 0, &state);
+    }
+    if (state.protected) return SC_REFERENCED;
+    if (!state.complete) return SC_REFERENCE_UNKNOWN;
+    if (!state.count && age > SNAP_OLD_S) return SC_UNREFERENCED;
+    if (state.count && state.old_only) return SC_PUBLISHED_OLD;
+    return SC_COMPLETE;
+}
+
+static void discover_references(const char *chains) {
     sy_dir_t group;
     if (sy_dir_open(&group, chains)) { failures++; return; }
     int g = 0;
@@ -510,17 +754,23 @@ static void discover_references(const char *chains, const char *snap) {
         sy_stat_t st;
         int versioned = version_of("chains", group.name, version);
         if (!versioned && strcmp(group.name, "bg-b1")) continue;
-        if (child_stat(chains, group.name, &st) || st.kind != 'd' ||
-            cx_fmt(path, sizeof path, "%s/%s", chains, group.name)) continue;
+        if (child_stat(chains, group.name, &st) ||
+            cx_fmt(path, sizeof path, "%s/%s", chains, group.name)) { failures++; continue; }
+        if (st.kind != 'd') continue;
         sy_dir_t run;
         if (sy_dir_open(&run, path)) { failures++; break; }
         int frozen = versioned && version_frozen(version);
         int r = 0;
         while (sy_now_ms() < ending && (r = sy_dir_next(&run)) == 1) {
             char child[CAP];
-            if (!hex40(run.name) || child_stat(path, run.name, &st) || st.kind != 'd' ||
-                cx_fmt(child, sizeof child, "%s/%s", path, run.name)) continue;
-            if (chain_protected(child, run.name, frozen)) remember_snapshot(child, snap);
+            if (!hex40(run.name)) continue;
+            if (child_stat(path, run.name, &st) ||
+                cx_fmt(child, sizeof child, "%s/%s", path, run.name)) { failures++; continue; }
+            if (st.kind != 'd') continue;
+            char provider[CAP];
+            if (cx_fmt(provider, sizeof provider, "chains/%s/%s", group.name, run.name)) { failures++; break; }
+            chain_refs(child, provider, run.name, versioned ? version : "-",
+                       chain_protected(child, run.name, frozen));
         }
         if (sy_dir_close(&run) || sy_now_ms() >= ending || r < 0) { failures++; break; }
     }
@@ -561,10 +811,7 @@ static int snapshot_class(const char *snap, const char *name, const char *path,
     if (!key_shape(name)) return SC_OTHER;
     const char *suffix = name + SNAP_KEY;
     if (!*suffix && st->kind == 'd' && complete_snapshot(path, name)) {
-        for (int i = 0; i < nreferences; i++) {
-            if (!strcmp(referenced[i], name)) return SC_REFERENCED;
-        }
-        return SC_COMPLETE;
+        return complete_class(name, path, now > inv->mtime ? now - inv->mtime : 0);
     }
     if (!strcmp(suffix, ".partial.lock") && st->kind == 'f') return SC_LOCK;
     if (!strcmp(suffix, ".partial.owner") && st->kind == 'f') return SC_OWNER;
@@ -575,20 +822,85 @@ static int snapshot_class(const char *snap, const char *name, const char *path,
     return held_partial(snap, name, fd);
 }
 
-static void prune_partial(const char *snap, const char *path, const char *name,
-                          const sy_stat_t *initial, const Release *destination) {
+static int producer_arg(const char *s) {
+    const char *name = strrchr(s, '/');
+    name = name ? name + 1 : s;
+    const char *tools[] = {"chain-run", "prerun", "prerun-drive", "prerun-run", "bg-candidate"};
+    for (int i = 0; i < sizeof tools / sizeof tools[0]; i++) {
+        long n = strlen(tools[i]);
+        if (!strncmp(name, tools[i], n) && (!name[n] || name[n] == '.' || name[n] == '-')) return 1;
+    }
+    return 0;
+}
+
+/* No substitute for a maintained quiet window: this is an observed PID set.
+ * Probe the real producer command lines again after each complete removal. */
+static int quiet_producers(void) {
+    sy_dir_t proc;
+    if (sy_dir_open(&proc, "/proc")) return 0;
+    int next = 0, quiet = 1;
+    while (quiet && (next = sy_dir_next(&proc)) == 1) {
+        if (strlen(proc.name) != strspn(proc.name, "0123456789")) continue;
+        char path[128];
+        if (sy_now_ms() >= ending ||
+            cx_fmt(path, sizeof path, "/proc/%s/cmdline", proc.name)) { quiet = 0; break; }
+        unsigned char *cmd = 0;
+        int64_t n = 0;
+        int rc = sy_read_file(path, &cmd, &n, 2 << 20);
+        if (rc == -ENOENT || rc == -ESRCH) continue;
+        if (rc || !cmd) quiet = 0;
+        for (long i = 0; quiet && i < n; i += strlen((char *)cmd + i) + 1) {
+            if (producer_arg((char *)cmd + i)) {
+                printf("MAINTENANCE_BUSY\tpid=%s\n", proc.name);
+                quiet = 0;
+            }
+        }
+        mm_free(cmd);
+    }
+    return !sy_dir_close(&proc) && quiet && next == 0;
+}
+
+static int refresh_complete_class(const char *snap, const char *path, const char *name,
+                                  long age, int kind) {
+    char chains[CAP];
+    if (cx_fmt(chains, sizeof chains, "%s/..", snap)) return 0;
+    nrefs = 0;
+    lease_count = 0;
+    discover_references(chains);
+    leases_verified = lease_refs();
+    for (int i = 0; i < nr; i++) tag_revs[i][0] = 0;
+    tags_verified = tag_refs();
+    refreshing_refs = 1;
+    int current = complete_class(name, path, age);
+    refreshing_refs = 0;
+    return current == kind;
+}
+
+static void prune_snapshot(const char *snap, const char *path, const char *name,
+                          const sy_stat_t *initial, const Release *destination, int kind) {
     sy_stat_t st;
     Inventory inv = {0};
     char relative[CAP], q[CAP], tomb[CAP];
+    int complete = kind == SC_UNREFERENCED || kind == SC_PUBLISHED_OLD;
+    if (complete && (!maintenance || !quiet_producers())) {
+        printf("SNAP_PRUNE\tREFUSE(maintenance-not-quiet)\t%s\n", name);
+        failures++;
+        return;
+    }
     int safe = !sy_lstat(path, &st) && st.kind == initial->kind &&
         st.ino == initial->ino && st.dev == initial->dev &&
         scan(path, &st, st.dev, 0, &inv) && !inv.foreign && !inv.pinned &&
-        inv.mtime > 0 && now - inv.mtime > SNAP_OLD_S && no_freeze() &&
-        no_leases() && sy_now_ms() < ending;
+        (kind == SC_PUBLISHED_OLD || (inv.mtime > 0 && now - inv.mtime > SNAP_OLD_S)) &&
+        (!complete || (complete_snapshot(path, name) &&
+         refresh_complete_class(snap, path, name, now - inv.mtime, kind))) &&
+        no_freeze() && no_leases() && sy_now_ms() < ending && (!complete || quiet_producers());
     if (!safe) {
-        printf("SNAP_PRUNE\tKEPT(recheck-refused)\t%s\n", name);
+        printf("SNAP_PRUNE\t%s(recheck-refused)\t%s\n", complete ? "REFUSE" : "KEPT", name);
+        if (complete) failures++;
     } else if (cx_fmt(relative, sizeof relative, "chains/snap/%s", name) ||
-               !receipt_reason(relative, destination, inv.bytes, ++serial_number, "stale-snapshot-partial")) {
+               !receipt_reason(relative, destination, inv.bytes, ++serial_number,
+                  kind == SC_UNREFERENCED ? "unreferenced-snapshot" :
+                  kind == SC_PUBLISHED_OLD ? "published-old-snapshot" : "stale-snapshot-partial")) {
         printf("SNAP_PRUNE\tREFUSE(receipt)\t%s\n", name);
         failures++;
     } else if (sy_mkdtemp(snap, ".cache-retain-", q, sizeof q) ||
@@ -600,6 +912,10 @@ static void prune_partial(const char *snap, const char *path, const char *name,
         failures++;
     } else {
         printf("SNAP_PRUNE\tDELETED\t%s\tbytes=%lld\n", name, inv.bytes);
+        if (complete && !quiet_producers()) {
+            printf("SNAP_PRUNE\tREFUSE(maintenance-changed-after-delete)\t%s\n", name);
+            failures++;
+        }
     }
 }
 
@@ -622,7 +938,9 @@ static void scan_snapshots(const char *root, const Release *destination) {
         return;
     }
     int pinned_parent = chain_pin == 0 || snap_pin == 0;
-    discover_references(chains, snap);
+    discover_references(chains);
+    leases_verified = lease_refs();
+    tags_verified = tag_refs();
     sy_dir_t dir;
     if (sy_dir_open(&dir, snap)) { failures++; return; }
     int next = 0;
@@ -639,12 +957,20 @@ static void scan_snapshots(const char *root, const Release *destination) {
         int kind = snapshot_class(snap, dir.name, path, &st, &inv, &fd);
         snap_count[kind]++;
         snap_bytes[kind] += inv.bytes;
-        int candidate = kind == SC_STALE && !inv.pinned && !inv.foreign;
+        int partial = kind == SC_STALE && !inv.pinned && !inv.foreign;
+        int complete = (kind == SC_UNREFERENCED || (include_published_old && kind == SC_PUBLISHED_OLD)) &&
+            !inv.pinned && !inv.foreign;
+        int candidate = partial || complete;
+        if (complete) {
+            char lock[CAP];
+            if (cx_fmt(lock, sizeof lock, "%s/%s.partial.lock", snap, dir.name)) candidate = 0;
+            else { fd = named_lock(lock); candidate = fd >= 0; }
+        }
         if (inv.pinned || (pinned_parent && !candidate)) {
             pinned_snap_count++;
             pinned_snap_bytes += inv.bytes;
         }
-        if (candidate) {
+        if (partial) {
             stale_ready_count++;
             stale_ready_bytes += inv.bytes;
         }
@@ -652,17 +978,24 @@ static void scan_snapshots(const char *root, const Release *destination) {
             authority_clear = no_freeze() && no_leases();
             authority_checked = 1;
         }
-        int planned = candidate && authority_clear;
+        int planned = candidate && (complete || authority_clear);
+        if (execute && complete && !maintenance) planned = 0;
+        if (!list_only && planned) {
+            planned_snap_count[kind]++;
+            planned_snap_bytes[kind] += inv.bytes;
+        }
         printf("SNAP\t%s\tclass=%s\tbytes=%lld\tage_s=%ld\t%s\n",
                dir.name, snap_classes[kind], inv.bytes, now > inv.mtime ? now - inv.mtime : 0,
-               candidate ? list_only ? "CANDIDATE" : planned ? "WOULD_DELETE" : "KEPT(freeze-or-lease-unverified)" :
+               candidate ? list_only ? "CANDIDATE" : planned ? "WOULD_DELETE" : complete ? "KEPT(maintenance-window-required)" : "KEPT(freeze-or-lease-unverified)" :
                inv.pinned ? "KEPT(no-purge)" : "KEEP");
-        if (planned && execute && destination && !failures) prune_partial(snap, path, dir.name, &st, destination);
+        if (planned && execute && destination && !failures)
+            prune_snapshot(snap, path, dir.name, &st, destination, kind);
         if (fd >= 0) sy_close(fd);
     }
     if (sy_dir_close(&dir) || next || sy_now_ms() >= ending) failures++;
     for (int i = 0; i < SC_COUNT; i++) {
-        printf("SNAP_TOTAL\tclass=%s\tentries=%d\tbytes=%lld\n", snap_classes[i], snap_count[i], snap_bytes[i]);
+        printf("SNAP_TOTAL\tclass=%s\tentries=%d\tbytes=%lld\tplanned_entries=%d\tplanned_bytes=%lld\n",
+               snap_classes[i], snap_count[i], snap_bytes[i], planned_snap_count[i], planned_snap_bytes[i]);
     }
     printf("SNAP_TOTAL\tclass=ELIGIBLE_STALE_PARTIAL\tentries=%d\tbytes=%lld\n",
            stale_ready_count, stale_ready_bytes);
@@ -723,9 +1056,17 @@ int main(int argc, char **argv) {
     if (!list_only && (!strcmp(argv[at], "--dry-run") || !strcmp(argv[at], "--execute"))) {
         execute = !strcmp(argv[at++], "--execute");
     }
-    if (execute && at + 1 < argc && !strcmp(argv[at], "--evidence-version")) {
-        receipt_version = argv[at + 1];
-        at += 2;
+    while (at < argc && argv[at][0] == '-') {
+        if (!strcmp(argv[at], "--include-published-old") && !include_published_old) {
+            include_published_old = 1;
+            at++;
+        } else if (execute && !strcmp(argv[at], "--maintenance-window") && !maintenance) {
+            maintenance = 1;
+            at++;
+        } else if (execute && at + 1 < argc && !strcmp(argv[at], "--evidence-version") && !receipt_version) {
+            receipt_version = argv[at + 1];
+            at += 2;
+        } else return 2;
     }
     if (argc - at < 2 || argc - at > 3) return 2;
     const char *family = argc - at == 3 ? argv[at + 2] : 0;
