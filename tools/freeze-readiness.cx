@@ -13,12 +13,14 @@
  * (with ms=). Final FREEZE_READINESS ready=yes|no blockers=N elapsed_ms=M.
  * Manual table: tests/freeze-readiness-items.tsv. CONFLICT = manual done + computed fail.
  * Read-only report: --report --version V [--repo DIR] [--chain-results FILE] [--merge-log FILE]
- *                   [--now-epoch SEC]
+ *                   [--now-epoch SEC] [--cache-root DIR] [--work-root DIR] [--tmp-root DIR]
  * FILE is captured chain-ready stdout for this tree, read as historical results.
  * --now-epoch supplies a fixed clock for comparisons. READY covers open or
  * landed-unverified deferrals and units lacking DONE or WAIVED with a reason.
  * The optional ninth roster column is waiver_reason. Deferrals are reconciled
  * against refs/remotes/origin/vVERSION. Invalid required data exits 2.
+ * The disk gate uses ~/.cache/unisacc and the version worktree by default.
+ * The helper's planned reclaim is advisory.
  * Check: tools/check-freeze-readiness.cx.
  */
 #pragma unisa use cxlib.ckrun
@@ -1283,8 +1285,69 @@ static int fr_gate_list(const char *top, const char *results) {
     return 0;
 }
 
+static int fr_disk_unavailable(const char *reason) {
+    printf("FREEZE_DISK\tready=no\treason=%s\n", reason);
+    return 1;
+}
+
+static int fr_disk_gate(const char *top, const char *cache, const char *work,
+                        const char *tmp, long deadline) {
+    char launcher[1400], helper[1400], cache_default[1400];
+    if (!cache) {
+        const char *home = sy_env_or("HOME", "");
+        if (home[0] != '/' ||
+            cx_fmt(cache_default, sizeof cache_default, "%s/.cache/unisacc", home))
+            return fr_disk_unavailable("DISK_UNMEASURED");
+        cache = cache_default;
+    }
+    sy_stat_t st;
+    if (cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", top) ||
+        cx_fmt(helper, sizeof helper, "%s/tools/freeze-disk-column.cx", top) ||
+        sy_lstat(helper, &st) || st.kind != 'f' || sy_chdir(top))
+        return fr_disk_unavailable("DISK_UNMEASURED");
+    char *cmd[] = {"sh", launcher, helper, "--", "--repo", (char *)top,
+                   "--cache-root", (char *)cache, "--work-root", (char *)(work ? work : top),
+                   0, 0, 0};
+    if (tmp) { cmd[10] = "--tmp-root"; cmd[11] = (char *)tmp; }
+    long left = (deadline - sy_now_ms()) / 1000;
+    if (left < 1) return fr_disk_unavailable("DISK_TIMEOUT");
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(cmd, left < 38 ? (int)left : 38, &out, &n);
+    if ((rc != 0 && rc != 1) || !out || n > FR_REPORT_BYTES) {
+        mm_free(out);
+        return fr_disk_unavailable(rc == 124 ? "DISK_TIMEOUT" : "DISK_UNMEASURED");
+    }
+    FrSpan rows = {out, (long)n}, line;
+    int final = 0, valid = 1;
+    while (fr_line(&rows, &line)) {
+        FrSpan kind = fr_field(line, 0);
+        if (fr_eq(kind, "FREEZE_DISK")) {
+            final++;
+            valid &= fr_eq(fr_key(line, "ready="), rc ? "no" : "yes") && fr_key(line, "reason=").n > 0;
+        } else if (final && (fr_eq(kind, "FREEZE_DISK_VOLUME") || fr_eq(kind, "FREEZE_DISK_RECLAIM"))) {
+            valid = 0;
+        }
+    }
+    if (final != 1 || !valid) {
+        mm_free(out);
+        return fr_disk_unavailable("DISK_UNMEASURED");
+    }
+    rows = (FrSpan){out, (long)n};
+    while (fr_line(&rows, &line)) {
+        FrSpan kind = fr_field(line, 0);
+        if (fr_eq(kind, "FREEZE_DISK") || fr_eq(kind, "FREEZE_DISK_VOLUME") ||
+            fr_eq(kind, "FREEZE_DISK_RECLAIM"))
+            printf("%.*s\n", (int)line.n, line.p);
+    }
+    mm_free(out);
+    return rc;
+}
+
 static int fr_report_main(int argc, char **argv) {
     const char *repo = ".", *version = 0, *results = 0, *merge_log = 0;
+    const char *disk_cache = 0, *disk_work = 0, *disk_tmp = 0;
+    long deadline = sy_now_ms() + 57000;
     char top[1100], common[1200] = "", path[1400];
     int64_t now = sy_wall_s();
     int work = 0;
@@ -1294,6 +1357,9 @@ static int fr_report_main(int argc, char **argv) {
         else if (tx_eqz(argv[a], "--version")) version = argv[++a];
         else if (tx_eqz(argv[a], "--chain-results")) results = argv[++a];
         else if (tx_eqz(argv[a], "--merge-log")) merge_log = argv[++a];
+        else if (tx_eqz(argv[a], "--cache-root")) disk_cache = argv[++a];
+        else if (tx_eqz(argv[a], "--work-root")) disk_work = argv[++a];
+        else if (tx_eqz(argv[a], "--tmp-root")) disk_tmp = argv[++a];
         else if (tx_eqz(argv[a], "--now-epoch")) {
             const char *value = argv[++a];
             if (tx_to_i64(value, (long)strlen(value), 10, &now) || now <= 0) return fr_error("now-epoch");
@@ -1301,6 +1367,8 @@ static int fr_report_main(int argc, char **argv) {
     }
     if (version && version[0] == 'v') version++;
     if (!version || !rs_version(version)) return fr_error("report-version-required");
+    if ((disk_cache && disk_cache[0] != '/') || (disk_work && disk_work[0] != '/') ||
+        (disk_tmp && disk_tmp[0] != '/')) return fr_error("disk-root-absolute-required");
     if (results && (strchr(results, '\t') || strchr(results, '\n') || strchr(results, '\r')))
         return fr_error("report-result-path");
     if (sy_realpath(repo, top, sizeof top) < 0 || fr_git_common(top, common, sizeof common) ||
@@ -1321,7 +1389,8 @@ static int fr_report_main(int argc, char **argv) {
         fr_counts(top, "plans/migration-admission-meta.tsv", -1, 0) ||
         fr_counts(top, "plans/migration-admission.tsv", 17, 0) ||
         fr_gate_list(top, results)) return 2;
-    int blocked = work || pending;
+    int disk_blocked = fr_disk_gate(top, disk_cache, disk_work, disk_tmp, deadline);
+    int blocked = work || pending || disk_blocked;
     printf("READY=%s\n", blocked ? "no" : "yes");
     return blocked;
 }
