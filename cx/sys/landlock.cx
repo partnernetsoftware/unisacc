@@ -1,0 +1,134 @@
+/* Landlock ABI 1 filesystem rules. Restrictions apply to this thread and
+ * future descendants and cannot be removed. Already-open descriptors remain
+ * usable. ABI 1 does not cover metadata operations, truncate or networking. */
+#pragma cx module landlock
+#pragma cx use sys.sysnums
+#pragma cx use sys.syscall
+#pragma cx use sys.sysinfo
+#pragma cx use sys.posix
+#pragma cx use sys.fs
+#pragma cx use text.text
+
+enum {
+    SY_LL_ACCESS_FS_EXECUTE = 1 << 0,
+    SY_LL_ACCESS_FS_WRITE_FILE = 1 << 1,
+    SY_LL_ACCESS_FS_READ_FILE = 1 << 2,
+    SY_LL_ACCESS_FS_READ_DIR = 1 << 3,
+    SY_LL_ACCESS_FS_REMOVE_DIR = 1 << 4,
+    SY_LL_ACCESS_FS_REMOVE_FILE = 1 << 5,
+    SY_LL_ACCESS_FS_MAKE_CHAR = 1 << 6,
+    SY_LL_ACCESS_FS_MAKE_DIR = 1 << 7,
+    SY_LL_ACCESS_FS_MAKE_REG = 1 << 8,
+    SY_LL_ACCESS_FS_MAKE_SOCK = 1 << 9,
+    SY_LL_ACCESS_FS_MAKE_FIFO = 1 << 10,
+    SY_LL_ACCESS_FS_MAKE_BLOCK = 1 << 11,
+    SY_LL_ACCESS_FS_MAKE_SYM = 1 << 12,
+    SY_LL_ABI1_FS_MASK = 0x1fff,
+    SY_LL_FS_RO_FILE = SY_LL_ACCESS_FS_READ_FILE,
+    SY_LL_FS_RO_DIR = SY_LL_ACCESS_FS_READ_FILE | SY_LL_ACCESS_FS_READ_DIR,
+    SY_LL_FS_RO_EXEC_DIR = SY_LL_FS_RO_DIR | SY_LL_ACCESS_FS_EXECUTE,
+    SY_LL_CREATE_RULESET_VERSION = 1,
+    SY_LL_RULE_PATH_BENEATH = 1
+};
+
+typedef struct {
+    const char *arch;
+    long create_ruleset;
+    long add_rule;
+    long restrict_self;
+    long prctl;
+    long no_new_privs;
+    int path;
+    int cloexec;
+    int nofollow;
+} LlTarget;
+
+#define LL_NR(arch, name) (sn_lnx_##arch##_##name##_hi * 65536L + sn_lnx_##arch##_##name##_lo)
+#define LL_TARGET(name, arch) {name, LL_NR(arch, syp_landlock_create_ruleset), \
+    LL_NR(arch, syp_landlock_add_rule), LL_NR(arch, syp_landlock_restrict_self), \
+    LL_NR(arch, syp_prctl), LL_NR(arch, syp_pr_set_no_new_privs), \
+    LL_NR(arch, syp_o_path), LL_NR(arch, syp_o_cloexec), LL_NR(arch, syp_o_nofollow)}
+static const LlTarget targets[] = {LL_TARGET("x86_64", x86_64), LL_TARGET("arm64", arm64)};
+#undef LL_TARGET
+#undef LL_NR
+
+static const LlTarget *ll_target(void) {
+    if (!tx_eqz(sy_os_name(), "linux")) return 0;
+    const char *arch = sy_arch_name();
+    for (unsigned i = 0; i < sizeof targets / sizeof targets[0]; i++)
+        if (tx_eqz(arch, targets[i].arch)) return &targets[i];
+    return 0;
+}
+
+static int ll_valid(uint64_t access) {
+    return access && !(access & ~(uint64_t)SY_LL_ABI1_FS_MASK);
+}
+
+static void ll_le(unsigned char *bytes, uint64_t value, unsigned width) {
+    for (unsigned i = 0; i < width; i++) bytes[i] = (unsigned char)(value >> (8 * i));
+}
+
+int sy_ll_abi_version(void) {
+    const LlTarget *target = ll_target();
+    if (!target) return -ENOSYS;
+    return (int)sy_syscall6(target->create_ruleset, 0, 0, SY_LL_CREATE_RULESET_VERSION, 0, 0);
+}
+
+int sy_ll_create_ruleset(uint64_t handled_access_fs) {
+    const LlTarget *target = ll_target();
+    if (!target) return -ENOSYS;
+    if (!ll_valid(handled_access_fs)) return -EINVAL;
+    unsigned char attr[8];
+    ll_le(attr, handled_access_fs, sizeof attr);
+    return (int)sy_syscall6(target->create_ruleset, (long)attr, sizeof attr, 0, 0, 0);
+}
+
+int sy_ll_add_path_fd(int ruleset_fd, int parent_fd, uint64_t allowed_access) {
+    const LlTarget *target = ll_target();
+    if (!target) return -ENOSYS;
+    if (ruleset_fd < 0 || parent_fd < 0) return -EBADF;
+    if (!ll_valid(allowed_access)) return -EINVAL;
+    unsigned char attr[12];
+    ll_le(attr, allowed_access, 8);
+    ll_le(attr + 8, (uint32_t)parent_fd, 4);
+    return (int)sy_syscall6(target->add_rule, ruleset_fd, SY_LL_RULE_PATH_BENEATH, (long)attr, 0, 0);
+}
+
+/* When follow_symlinks is zero, reject a final symlink and a non-root
+ * trailing slash. Intermediate path components retain openat semantics. */
+int sy_ll_add_path(int ruleset_fd, const char *path, uint64_t allowed_access, int follow_symlinks) {
+    const LlTarget *target = ll_target();
+    if (!target) return -ENOSYS;
+    if (ruleset_fd < 0) return -EBADF;
+    if (!path || !path[0] || !ll_valid(allowed_access)) return -EINVAL;
+    if (!follow_symlinks) {
+        long len = tx_len(path, 4096);
+        if (len < 0) return -ENAMETOOLONG;
+        if (len > 1 && path[len - 1] == '/') return -ELOOP;
+    }
+    int flags = target->path | target->cloexec | (follow_symlinks ? 0 : target->nofollow);
+    int fd = sy_openat(sy_at_fdcwd(), path, flags, 0);
+    if (fd < 0) return fd;
+    int rc = 0;
+    if (!follow_symlinks) {
+        sy_stat_t st;
+        rc = sy_fstat(fd, &st);
+        if (!rc && st.kind == 'l') rc = -ELOOP;
+    }
+    if (!rc) rc = sy_ll_add_path_fd(ruleset_fd, fd, allowed_access);
+    (void)sy_close(fd);
+    return rc;
+}
+
+int sy_ll_no_new_privs(void) {
+    const LlTarget *target = ll_target();
+    if (!target) return -ENOSYS;
+    return (int)sy_syscall6(target->prctl, target->no_new_privs, 1, 0, 0, 0);
+}
+
+int sy_ll_restrict_self(int ruleset_fd) {
+    const LlTarget *target = ll_target();
+    if (!target) return -ENOSYS;
+    if (ruleset_fd < 0) return -EBADF;
+    return (int)sy_syscall6(target->restrict_self, ruleset_fd, 0, 0, 0, 0);
+}

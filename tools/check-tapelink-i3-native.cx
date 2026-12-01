@@ -1,0 +1,133 @@
+/* Checks: cx/compiler/tapelink.cx, native projections of I3 vectors i3-06 and i3-11.
+ * Run: sh ./unisacc.com tools/check-tapelink-i3-native.cx --
+ * The native linker is a singleton. These projections exercise a new serial
+ * link and an unresolved symbol with a successful diagnostic callback. */
+#pragma cx use compiler.tapelink
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use text.text
+
+typedef struct {
+    const char *output;
+    long size;
+} Expectation;
+
+static char alpha[] = ".unit 2\n.global alpha\nalpha:\n  ret\n.end\n";
+static char imports[] = ".unit 2\n.extern missing\n.end\n";
+static char diagnostic[128];
+static long diagnostic_size;
+static int diagnostic_calls;
+static int output_calls;
+
+static int capture_output(const char *bytes, int n) {
+    if (!bytes || n <= 0) return 1;
+    output_calls++;
+    return 0;
+}
+
+static int capture_diagnostic(char *msg) {
+    long n = tx_len(msg, sizeof diagnostic);
+    if (n <= 0 || n >= (long)sizeof diagnostic ||
+        mm_copy(diagnostic, sizeof diagnostic, msg, (size_t)n)) return 1;
+    diagnostic_calls++;
+    diagnostic_size = n;
+    return 0;
+}
+
+static int read_expectation(const char *text, long size, const char *id,
+                            const char *rejection, Expectation *expect) {
+    int found = 0;
+    for (long at = 0; at < size;) {
+        const char *row = text + at;
+        long n = tx_chr(row, size - at, '\n');
+        long off, len;
+        if (n < 0) return 1;
+        if (!tx_field(row, n, '\t', 0, &off, &len) &&
+            tx_same(row + off, len, id, 5)) {
+            if (found || tx_fields(row, n, '\t') != 6 ||
+                tx_field(row, n, '\t', 5, &off, &len) ||
+                !tx_same(row + off, len, rejection, tx_len(rejection, 32)) ||
+                tx_field(row, n, '\t', 3, &off, &len)) return 1;
+            expect->output = row + off;
+            expect->size = len;
+            found = 1;
+        }
+        at += n + 1;
+    }
+    return !found;
+}
+
+static int replay_reset(int skip_reset, int *actual) {
+    if (tl_bind_span(capture_output, capture_diagnostic) || tl_begin() ||
+        tl_unitver(alpha, sizeof alpha - 1) || tl_note_links(alpha, sizeof alpha - 1) ||
+        tl_unit(alpha, sizeof alpha - 1, 0) || tl_finish(1) ||
+        diagnostic_calls || !tl_defined("alpha", 5)) return 1;
+    if (!skip_reset && tl_begin()) return 1;
+    *actual = tl_defined("alpha", 5);
+    return 0;
+}
+
+static int replay_rejection(int *rc, int *emitted) {
+    int initial_output = output_calls;
+    if (tl_begin() || tl_unitver(alpha, sizeof alpha - 1) ||
+        tl_note_links(alpha, sizeof alpha - 1) ||
+        tl_unitver(imports, sizeof imports - 1) ||
+        tl_note_links(imports, sizeof imports - 1)) return 1;
+    *rc = tl_check_undef();
+    *emitted = output_calls - initial_output;
+    return 0;
+}
+
+static int diagnostic_matches(Expectation expect) {
+    const char prefix[] = "A1.diagnostic(";
+    const char *digits = "0123456789abcdef";
+    long prefix_size = sizeof prefix - 1;
+    if (!tx_prefix(expect.output, expect.size, prefix, prefix_size)) return 0;
+    const char *hex = expect.output + prefix_size;
+    long hex_size = tx_chr(hex, expect.size - prefix_size, ')');
+    if (hex_size <= 0 || hex_size != 2 * diagnostic_size) return 0;
+    for (long i = 0; i < diagnostic_size; i++) {
+        unsigned char byte = (unsigned char)diagnostic[i];
+        if (hex[2 * i] != digits[byte >> 4] || hex[2 * i + 1] != digits[byte & 15]) return 0;
+    }
+    return 1;
+}
+
+int main(int argc, char **argv) {
+    int skip_reset = argc == 2 && tx_eqz(argv[1], "--mutate-skip-reset");
+    int drop_diagnostic = argc == 2 && tx_eqz(argv[1], "--mutate-drop-diagnostic");
+    if (argc != 1 && !skip_reset && !drop_diagnostic) return 2;
+
+    unsigned char *facts = 0;
+    int64_t size = 0;
+    Expectation reset, rejection;
+    if (sy_read_file("tests/cases/tapelink-stateful/i3-vectors.tsv", &facts, &size, 16384) ||
+        read_expectation((const char *)facts, (long)size, "i3-06", "-", &reset) ||
+        read_expectation((const char *)facts, (long)size, "i3-11", "UNDEFINED_SYMBOL", &rejection) ||
+        reset.size < 9 || !tx_prefix(reset.output, reset.size, "lookup=", 7) ||
+        (reset.output[7] != '0' && reset.output[7] != '1') || reset.output[8] != ',') {
+        sy_eprintf("TAPELINK_I3_ERROR\tvector-facts\n");
+        mm_free(facts);
+        return 2;
+    }
+
+    int actual, rc, emitted;
+    if (replay_reset(skip_reset, &actual) || replay_rejection(&rc, &emitted)) {
+        sy_eprintf("TAPELINK_I3_ERROR\tnative-entry\n");
+        mm_free(facts);
+        return 2;
+    }
+    if (drop_diagnostic) diagnostic_size = 0;
+
+    int reset_ok = actual == reset.output[7] - '0';
+    int rejection_ok = rc == 1 && emitted == 0 && diagnostic_calls == 1 && diagnostic_matches(rejection);
+    mm_free(facts);
+    sy_printf("%s\ttapelink.i3-06.native-reset\n", reset_ok ? "PASS" : "FAIL");
+    sy_printf("%s\ttapelink.i3-11.native-diagnostic\n", rejection_ok ? "PASS" : "FAIL");
+    sy_printf("CHECK_TAPELINK_I3_NATIVE\tpassed=%d\tfailed=%d\n",
+              reset_ok + rejection_ok, 2 - reset_ok - rejection_ok);
+    return reset_ok && rejection_ok ? 0 : 1;
+}

@@ -1,0 +1,117 @@
+/* tools/check-prerun-prewarm.cx -- product check (prerun-prewarm): the run-cache of the plan's tools is warm before window 1.
+ *   sh ./unisacc.com tools/check-prerun-prewarm.cx [-- --mutate noprewarm]
+ * Fixture: a root with two tiny entries and a plan listing them, children with a private HOME. Cache population is
+ * counted as files under HOME/.cache. Without prewarm the first run of an entry adds cache files (cold compile); after
+ * prewarm it adds none (warm); a second prewarm adds none (idempotent).
+ * Ends: CHECK_PRERUN_PREWARM<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+#define PW 4400
+
+static long count_files(const char *dir) {
+    sy_dir_t d;
+    long n = 0;
+    if (sy_dir_open(&d, dir)) return 0;
+    int rr;
+    while ((rr = sy_dir_next(&d)) == 1) {
+        if (d.name[0] == '.' && (d.name_n == 1 || (d.name_n == 2 && d.name[1] == '.'))) continue;
+        char sub[PW];
+        if (cx_fmt(sub, sizeof sub, "%s/%s", dir, d.name)) continue;
+        if (d.kind == 'd') n += count_files(sub);
+        else n++;
+    }
+    sy_dir_close(&d);
+    return n;
+}
+static int has(const char *s, const char *needle) {
+    if (!s) return 0;
+    size_t sl = strlen(s), nl = strlen(needle);
+    for (size_t i = 0; i + nl <= sl; i++) if (mm_same(s + i, needle, nl)) return 1;
+    return 0;
+}
+static int refuse(const char *why) {
+    printf("CHECK_PRERUN_PREWARM\tREFUSE\treason=%s\n", why);
+    return 2;
+}
+
+int main(int argc, char **argv) {
+    int mut_noprewarm = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc && !strcmp(argv[i + 1], "noprewarm")) { mut_noprewarm = 1; i++; }
+        else printf("CHECK_PRERUN_PREWARM\tNOTE\tignored-argument=%s\n", argv[i]);
+    }
+    char cwd[PW], base[PW], work[PW], launcher[PW], p[PW], root[PW], plan[PW], hot[PW], cold[PW], cache[PW];
+    if (!getcwd(cwd, sizeof cwd)) return refuse("getcwd");
+    if (sr_default("check-prerun-prewarm", base, sizeof base) || (mkdir(base, 0700) != 0 && errno != EEXIST)) return refuse("session-root");
+    if (cx_fmt(work, sizeof work, "%s/cpw-%d", base, (int)getpid()) || (mkdir(work, 0700) != 0 && errno != EEXIST)) return refuse("work");
+    if (cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", cwd) || access(launcher, R_OK) != 0) return refuse("launcher");
+    cx_fmt(root, sizeof root, "%s/root", work); cx_fmt(plan, sizeof plan, "%s/plan", work);
+    cx_fmt(hot, sizeof hot, "%s/home-hot", work); cx_fmt(cold, sizeof cold, "%s/home-cold", work);
+    cx_fmt(p, sizeof p, "%s/tests", root);
+    if (mkdir(root, 0700) && errno != EEXIST) return refuse("mkdir");
+    mkdir(p, 0700); mkdir(plan, 0700); mkdir(hot, 0700); mkdir(cold, 0700);
+    cx_fmt(p, sizeof p, "%s/tools", root); mkdir(p, 0700);
+    const char *tiny = "int main(void){return 0;}\n";
+    const char *files[] = {"tools/fx-a.cx", "tools/fx-b.cx", "tests/run-batch.cx", "tests/run.cx", 0};
+    for (int i = 0; files[i]; i++) { cx_fmt(p, sizeof p, "%s/%s", root, files[i]); if (cx_write(p, tiny, strlen(tiny))) return refuse("fixture-write"); }
+    const char *batches = "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\n"
+                          "fx-a\tIMPLEMENTED\tproduct\ttools/fx-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/fx-a.cx\n"
+                          "fx-b\tIMPLEMENTED\tproduct\ttools/fx-b.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/fx-b.cx\n";
+    const char *windows = "# prerun-drive windows\nwindow\tjobs\tphase\tcount\tids\nW0000\t1\twarmup\t1\tfx-a\nW0001\t2\tnormal\t1\tfx-b\n";
+    cx_fmt(p, sizeof p, "%s/tests/batches.tsv", root); if (cx_write(p, batches, strlen(batches))) return refuse("fixture-write");
+    cx_fmt(p, sizeof p, "%s/windows.tsv", plan); if (cx_write(p, windows, strlen(windows))) return refuse("fixture-write");
+    cx_fmt(cache, sizeof cache, "%s/.cache", hot);
+    char tool[PW];
+    cx_fmt(tool, sizeof tool, "%s/tools/prerun-prewarm.cx", cwd);
+
+    /* cold contrast: a first run in a private empty HOME compiles and fills the cache */
+    char hc[PW + 8], tc[PW + 8], hh[PW + 8], th[PW + 8];
+    cx_fmt(hc, sizeof hc, "HOME=%s", cold); cx_fmt(tc, sizeof tc, "TMPDIR=%s", cold);
+    cx_fmt(hh, sizeof hh, "HOME=%s", hot); cx_fmt(th, sizeof th, "TMPDIR=%s", hot);
+    char fxa[PW];
+    cx_fmt(fxa, sizeof fxa, "tools/fx-a.cx");
+    char *envc[] = {hc, tc, 0}, *envh[] = {hh, th, 0};
+    np_result r = {0};
+    char why[256] = {0};
+    char cache_cold[PW];
+    cx_fmt(cache_cold, sizeof cache_cold, "%s/.cache", cold);
+    char *run_a[] = {"sh", launcher, fxa, "--", 0};
+    int rc0 = np_run(run_a, root, envc, 55, &r, why, sizeof why);
+    np_free(&r);
+    long cold_files = count_files(cache_cold);
+    ck(rc0 == 0 && cold_files > 0, "cold-first-run-fills-cache: without prewarm the first run compiles and adds cache files");
+
+    /* prewarm into the hot HOME */
+    if (!mut_noprewarm) {
+        char rootarg[PW], planarg[PW], homearg[PW], lau[PW];
+        cx_fmt(rootarg, sizeof rootarg, "%s", root); cx_fmt(planarg, sizeof planarg, "%s", plan);
+        cx_fmt(homearg, sizeof homearg, "%s", hot); cx_fmt(lau, sizeof lau, "%s", launcher);
+        char *pre[] = {"sh", launcher, tool, "--", "--root", rootarg, "--plan", planarg, "--launcher", lau, "--home", homearg, "--jobs", "2", 0};
+        np_result pr = {0};
+        int rcp = np_run(pre, cwd, 0, 55, &pr, why, sizeof why);
+        long after_prewarm = count_files(cache);
+        ck(rcp == 0 && has(pr.out, "entry=tools/fx-a.cx\tstatus=PREPARED") && has(pr.out, "entry=tools/fx-b.cx\tstatus=PREPARED") &&
+           has(pr.out, "failed=0") && after_prewarm > 0, "prewarm-prepares-plan-tools: both plan entries PREPARED and the cache is filled");
+        np_free(&pr);
+        np_result pr2 = {0};
+        int rcp2 = np_run(pre, cwd, 0, 55, &pr2, why, sizeof why);
+        ck(rcp2 == 0 && count_files(cache) == after_prewarm && has(pr2.out, "failed=0"), "prewarm-idempotent: a second prewarm adds no cache files");
+        np_free(&pr2);
+    }
+    long before_run = count_files(cache);
+    np_result r2 = {0};
+    int rc1 = np_run(run_a, root, envh, 55, &r2, why, sizeof why);
+    np_free(&r2);
+    ck(rc1 == 0 && before_run > 0 && count_files(cache) == before_run, "first-window-run-warm: after prewarm the first run of a plan entry adds no cache files");
+    sy_remove_all(work);
+    printf("CHECK_PRERUN_PREWARM\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

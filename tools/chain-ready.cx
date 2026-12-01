@@ -1179,6 +1179,91 @@ static void p1_failure_detail(char *ev, int cap, const P1Failure *failure) {
     cx_fmt(ev, (size_t)cap, "%s%s", failure->child, failure->setup);
 }
 
+/* ---- strict enumeration I/O and failure-timing helpers ---- */
+enum { SLURP_OK = 0, SLURP_ALLOC = -1, SLURP_READ = -2, SLURP_GROW = -3 };
+/* Fail-closed test-only env parser (UNISACC_P1_TEST_*): positive decimal integer in [1, 1<<28], else 0.
+ * Never set by any production caller; zero allocation / zero behavior change when unset;
+ * callers only tighten caps or inject read/timing failures (strictly fail-closed). */
+static long p1_test_env_pos(const char *name) {
+    const char *s = sy_env(name);
+    long v = 0;
+    if (!s || s[0] < '1' || s[0] > '9') return 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9' || v > (1L << 28)) return 0;
+        v = v * 10 + (*s - '0');
+    }
+    return v > (1L << 28) ? 0 : v;
+}
+static int slurp_bounded(int fd, char **buf, long *n, long init_cap, long max_cap) {
+    long cap = init_cap > 1 ? init_cap : 2, r;
+    long test_read_fail_after = p1_test_env_pos("UNISACC_P1_TEST_SLURP_READ_AFTER");
+    char *b;
+    *buf = 0;
+    *n = 0;
+    b = mm_alloc(cap);
+    if (!b) return SLURP_ALLOC;
+    for (;;) {
+        if (*n + 1 >= cap) {
+            if (cap > max_cap) { mm_free(b); *n = 0; return SLURP_GROW; }
+            char *g = mm_grow(b, cap * 2);
+            if (!g) { mm_free(b); *n = 0; return SLURP_GROW; }
+            b = g;
+            cap *= 2;
+        }
+        long want = cap - 1 - *n;
+        if (test_read_fail_after > 0) {
+            if (*n >= test_read_fail_after) r = -1;
+            else {
+                long lim = test_read_fail_after - *n;
+                if (want > lim) want = lim;
+                r = sy_read(fd, b + *n, want);
+            }
+        } else {
+            r = sy_read(fd, b + *n, want);
+        }
+        if (r < 0) { mm_free(b); *n = 0; return SLURP_READ; }
+        if (r == 0) break;
+        *n += r;
+    }
+    b[*n] = 0;
+    *buf = b;
+    return SLURP_OK;
+}
+static int slurp(int fd, char **buf, long *n) {
+    long init_cap = 1L << 16, max_cap = 1L << 29;
+    long test_cap = p1_test_env_pos("UNISACC_P1_TEST_SLURP_MAX_CAP");
+    if (test_cap > 0 && test_cap < max_cap) {
+        max_cap = test_cap;
+        if (init_cap > test_cap) init_cap = test_cap;
+    }
+    return slurp_bounded(fd, buf, n, init_cap, max_cap);
+}
+static void p1_slurp_ev(int sres, char *ev, int cap) {
+    const char *why = sres == SLURP_ALLOC ? "alloc" : sres == SLURP_READ ? "read" : "grow";
+    cx_fmt(ev, (size_t)cap, "git ls-files slurp failed (%s)", why);
+}
+static long p1_fail_ms_from(long t0, long now) {
+    long dt = now - t0;
+    return dt > 0 ? -dt : -1;
+}
+static long p1_fail_ms(long t0) {
+    const char *z = sy_env("UNISACC_P1_TEST_ZERO_MS");
+    long now = (z && z[0] == '1' && !z[1]) ? t0 : sy_now_ms();
+    return p1_fail_ms_from(t0, now);
+}
+static int p1_list_push(char ***names, long *cnt, long *ncap, char *item, long max_cap) {
+    if (*cnt == *ncap) {
+        if (*ncap >= max_cap) return 0;
+        long nc = *ncap ? *ncap * 2 : 2048;
+        if (nc > max_cap) nc = max_cap;
+        char **g = *names ? mm_grow(*names, nc * (long)sizeof **names) : mm_alloc(nc * (long)sizeof **names);
+        if (!g) return 0;
+        *names = g; *ncap = nc;
+    }
+    (*names)[(*cnt)++] = item;
+    return 1;
+}
+
 static int judge_kind(const char *kind, const char *o, long n, int rc, char *ev, int cap) {
     long kl = (long)tx_len(kind, 256);
     if (tx_eqz(kind, "rev")) return j_rev(o, n, rc, ev, cap);
@@ -1206,20 +1291,42 @@ static int judge_kind(const char *kind, const char *o, long n, int rc, char *ev,
         return 0;
     }
     if (tx_eqz(kind, "p1file")) { put_ev(ev, cap, "p1file"); return j_p1file(o, n); }
+    if (tx_eqz(kind, "p1-slurp-read")) {
+        char *b = 0; long len = -1;
+        int sres = slurp(-1, &b, &len);
+        if (sres == SLURP_READ && !b && len == 0) { p1_slurp_ev(sres, ev, cap); return 0; }
+        if (b) mm_free(b);
+        put_ev(ev, cap, "unexpected slurp-read result");
+        return 1;
+    }
+    if (tx_eqz(kind, "p1-slurp-grow")) {
+        char *b = 0; long len = -1;
+        int gfd = (o && n > 0) ? sy_open_read(o) : -1;
+        int sres = gfd >= 0 ? slurp_bounded(gfd, &b, &len, 4, 4) : SLURP_READ;
+        if (gfd >= 0) sy_close(gfd);
+        if (gfd >= 0 && sres == SLURP_GROW && !b && len == 0) { p1_slurp_ev(sres, ev, cap); return 0; }
+        if (b) mm_free(b);
+        put_ev(ev, cap, "unexpected slurp-grow result");
+        return 1;
+    }
+    if (tx_eqz(kind, "p1-fail-ms-zero")) {
+        long m0 = p1_fail_ms_from(1000, 1000);
+        long mneg = p1_fail_ms_from(1000, 995);
+        long mpos = p1_fail_ms_from(1000, 1007);
+        char **names = 0; long cnt = 1, ncap = 1;
+        int pushed = p1_list_push(&names, &cnt, &ncap, "p1-a.cx", 0);
+        long ms = p1_fail_ms_from(5000, 5000);
+        if (m0 == -1 && mneg == -1 && mpos == -7 && !pushed && ms == -1) {
+            cx_fmt(ev, (size_t)cap, "cannot grow file list ms0=%ld msneg=%ld mspos=%ld", m0, mneg, mpos);
+            return 0;
+        }
+        put_ev(ev, cap, "unexpected fail-ms-zero result");
+        return 1;
+    }
     put_ev(ev, cap, "unknown judge kind"); return -1;
 }
 
 /* ---- processes ---- */
-static void slurp(int fd, char **buf, long *n) {
-    long cap = 1 << 16, r; char *b = mm_alloc(cap);
-    *n = 0;
-    while (b && (r = sy_read(fd, b + *n, cap - 1 - *n)) > 0) {
-        *n += r;
-        if (*n + 1 >= cap) { char *g = mm_grow(b, cap * 2); if (!g) break; b = g; cap *= 2; }
-    }
-    if (b) b[*n] = 0;
-    *buf = b;
-}
 static int start_with_stderr(Job *j, int stderr_fd) {
     long deadline_ms = 0; (void)deadline_ms;   /* the deadline lives in the ./tools/bound argv prefix */
     j->t0 = sy_now_ms();
@@ -1548,36 +1655,122 @@ static int is_negfix(const char *nm) {
     /* exact files only: helpers in those directories (cxclash left/ right/, iproto mid.cx, symindex proto libs) are ordinary inputs */
     return tx_eqz(nm, "tests/cxclash/main.cx") || tx_eqz(nm, "tools/install-fixes/iproto/main.cx") || tx_eqz(nm, "tools/install-fixes/iproto/user.cx") || tx_eqz(nm, "tools/symindex/fixture/proto/user.cx") || tx_eqz(nm, "tests/cxpack/bad-call/main.cx") || tx_eqz(nm, "tests/export/x10-use-unexported/main.cx") || tx_eqz(nm, "tests/export/x11-call-private/main.cx") || tx_eqz(nm, "tests/diagfx/q_sym.cx");
 }
-static void run_p1(long *ms_out, char *ev, int cap) {
+static void p1_safe_rel(const char *rel, char *dst, long cap) {
+    long i = 0;
+    if (!dst || cap <= 0) return;
+    while (rel && rel[i] && i + 1 < cap) {
+        unsigned char c = (unsigned char)rel[i];
+        dst[i] = (c < 32 || c == 127) ? ' ' : (char)c;
+        i++;
+    }
+    dst[i] = 0;
+}
+static int run_p1(long *ms_out, char *ev, int cap) {
     long negok = 0, t0 = sy_now_ms(), nfiles = 0, rejected = 0, newrej = 0, failed_start = 0, at = 0;
     const char *rp = (cr_repo && cr_repo[0]) ? cr_repo : ".";
-    char *lb; long ln; int fd, pid, ex = 0, code = 0, sig = 0; char *gv[] = {"./tools/bound", "30", "git", "-C", (char *)rp, "ls-files", "-z", "--", "*.cx", ":!archive", 0};   /* archive/ is retired legacy, never in a chain build */
+    char *lb = 0; long ln = 0; int fd = -1, pid = -1, ex = 0, code = 0, sig = 0, sres, w;
+    char *gv[] = {"./tools/bound", "30", "git", "-C", (char *)rp, "ls-files", "-z", "--", "*.cx", ":!archive", 0};   /* archive/ is retired legacy, never in a chain build */
     char **names = 0; long ncap = 0, cnt = 0, next = 0; char first[160]; first[0] = 0;
     P1Failure failure = {0};
+    long test_setup_batch = p1_test_env_pos("UNISACC_P1_TEST_CAPTURE_SETUP_BATCH");
     Job lane[LANES]; long lfrom[LANES], lnum[LANES]; int ready[LANES], errfd[LANES], i, active = 0;
-    /* gv is ./tools/bound 30 git ls-files: bound-limited */
-    pid = sy_spawn_pipe(gv, 0, 0, &fd, 0);
-    if (pid <= 0) { put_ev(ev, cap, "cannot start git ls-files"); *ms_out = sy_now_ms() - t0; return; }
-    slurp(fd, &lb, &ln); sy_close(fd); sy_wait_status(pid, 0, &ex, &code, &sig);
-    while (lb && at < ln) {   /* NUL-separated; keep the ones that hold a use pragma; no cap (an old 1400 cap truncated silently) */
-        long e = tx_chr(lb + at, ln - at, 0), len = e < 0 ? ln - at : e;
-        if (len > 0) {
-            size_t sz; char *src; char fpath[1400]; lb[at + len] = 0;
-            if (tx_eqz(rp, ".")) src = cx_read(lb + at, &sz);
-            else { cx_fmt(fpath, sizeof fpath, "%s/%s", rp, lb + at); src = cx_read(fpath, &sz); }
-            if (src) {
-                if (pw_find_kind(src, (long)sz, "use") >= 0) {
-                    if (cnt == ncap) {
-                        long nc = ncap ? ncap * 2 : 2048; char **g = names ? mm_grow(names, nc * (long)sizeof *names) : mm_alloc(nc * (long)sizeof *names);
-                        if (!g) { mm_free(src); put_ev(ev, cap, "cannot grow file list"); *ms_out = -(sy_now_ms() - t0); return; }
-                        names = g; ncap = nc;
-                    }
-                    names[cnt++] = lb + at;
-                }
-                mm_free(src);
-            }
+    /* gv is ./tools/bound 30 git ls-files: bound-limited; keep stderr out of the NUL-delimited path stream */
+    {
+        sy_spawn_t gopts;
+        sy_child_t gchild;
+        sy_spawn_init(&gopts);
+        gopts.argv = gv;
+        gopts.pgroup = -1;
+        gopts.in_fd = SY_STDIO_NULL;
+        gopts.out_fd = SY_STDIO_PIPE;
+        gopts.err_fd = SY_STDIO_NULL;
+        if (sy_proc_spawn(&gopts, &gchild) != 0 || gchild.pid <= 0) {
+            put_ev(ev, cap, "cannot start git ls-files");
+            *ms_out = p1_fail_ms(t0);
+            return 0;
         }
-        at += len + 1;
+        pid = gchild.pid;
+        fd = gchild.out_fd;
+    }
+    sres = slurp(fd, &lb, &ln);
+    sy_close(fd);
+    w = sy_wait_status(pid, 0, &ex, &code, &sig);
+    if (sres != SLURP_OK) {
+        p1_slurp_ev(sres, ev, cap);
+        if (lb) mm_free(lb);
+        *ms_out = p1_fail_ms(t0);
+        return 0;
+    }
+    if (w != pid) {
+        cx_fmt(ev, (size_t)cap, "git ls-files wait failed (w=%d)", w);
+        mm_free(lb);
+        *ms_out = p1_fail_ms(t0);
+        return 0;
+    }
+    if (!ex) {
+        cx_fmt(ev, (size_t)cap, "git ls-files killed by signal %d", sig);
+        mm_free(lb);
+        *ms_out = p1_fail_ms(t0);
+        return 0;
+    }
+    if (code != 0) {
+        cx_fmt(ev, (size_t)cap, "git ls-files failed rc=%d", code);
+        mm_free(lb);
+        *ms_out = p1_fail_ms(t0);
+        return 0;
+    }
+    while (at < ln) {   /* NUL-separated; every record must be complete, NUL-terminated, non-empty, and readable */
+        long e = tx_chr(lb + at, ln - at, 0);
+        if (e < 0) {
+            cx_fmt(ev, (size_t)cap, "git ls-files truncated record (unterminated tail at byte %ld/%ld)", at, ln);
+            if (names) mm_free(names);
+            mm_free(lb);
+            *ms_out = p1_fail_ms(t0);
+            return 0;
+        }
+        if (e == 0) {
+            cx_fmt(ev, (size_t)cap, "git ls-files malformed empty record at byte %ld/%ld", at, ln);
+            if (names) mm_free(names);
+            mm_free(lb);
+            *ms_out = p1_fail_ms(t0);
+            return 0;
+        }
+        {
+            size_t sz; char *src; char fpath[1400];
+            const char *rel = lb + at;
+            if (tx_eqz(rp, ".")) src = cx_read(rel, &sz);
+            else if (cx_fmt(fpath, sizeof fpath, "%s/%s", rp, rel)) {
+                char safe[121]; p1_safe_rel(rel, safe, sizeof safe);
+                cx_fmt(ev, (size_t)cap, "git ls-files path too long: %s", safe);
+                if (names) mm_free(names);
+                mm_free(lb);
+                *ms_out = p1_fail_ms(t0);
+                return 0;
+            } else src = cx_read(fpath, &sz);
+            if (!src) {
+                char safe[121]; p1_safe_rel(rel, safe, sizeof safe);
+                cx_fmt(ev, (size_t)cap, "cannot read enumerated file %s", safe);
+                if (names) mm_free(names);
+                mm_free(lb);
+                *ms_out = p1_fail_ms(t0);
+                return 0;
+            }
+            if (pw_find_kind(src, (long)sz, "use") >= 0) {
+                long list_max = 1L << 26;
+                long test_lmax = p1_test_env_pos("UNISACC_P1_TEST_LIST_MAX_CAP");
+                if (test_lmax > 0 && test_lmax < list_max) list_max = test_lmax;
+                if (!p1_list_push(&names, &cnt, &ncap, lb + at, list_max)) {
+                    mm_free(src);
+                    put_ev(ev, cap, "cannot grow file list");
+                    if (names) mm_free(names);
+                    mm_free(lb);
+                    *ms_out = p1_fail_ms(t0);
+                    return 0;
+                }
+            }
+            mm_free(src);
+        }
+        at += e + 1;
     }
     for (i = 0; i < LANES; i++) lane[i].state = 0;
     while (next < cnt || active > 0) {
@@ -1590,7 +1783,8 @@ static void run_p1(long *ms_out, char *ev, int cap) {
                 lane[i].argv[7 + k] = 0; lnum[i] = k; lane[i].name = lane[i].argv[7];
                 /* A file cannot fill a pipe while the scheduler waits for stdout HUP. */
                 char errpath[4400];
-                int errwrite = sy_mkstemp(0, "chain-p1-", errpath, sizeof errpath);
+                int errwrite = test_setup_batch == lfrom[i] / BATCH + 1 ? -EIO :
+                               sy_mkstemp(0, "chain-p1-", errpath, sizeof errpath);
                 errfd[i] = errwrite < 0 ? -1 : sy_open_read(errpath);
                 int unlinked = errwrite >= 0 && sy_unlink(errpath) == 0;
                 const char *setup_op = errwrite < 0 ? "mkstemp" : errfd[i] < 0 ? "open" : !unlinked ? "unlink" : 0;
@@ -1647,12 +1841,19 @@ static void run_p1(long *ms_out, char *ev, int cap) {
             }
         }
     }
+    if (names) mm_free(names);
+    mm_free(lb);
     char batch_ev[568];
     p1_failure_detail(batch_ev, sizeof batch_ev, &failure);
     cx_fmt(ev, (size_t)cap, "%ld files planned by cx0_plan, rejected(any text)=%ld, new-text rejections=%ld, negative fixtures still refused=%ld%s%s, child failures=%ld%s",
            nfiles, rejected, newrej, negok, first[0] ? " first=" : "", first, failed_start, batch_ev);
+    if (newrej || failed_start || nfiles != cnt) {
+        *ms_out = p1_fail_ms(t0);
+        return 0;
+    }
     *ms_out = sy_now_ms() - t0;
-    if (newrej || failed_start) { *ms_out = *ms_out > 0 ? -*ms_out : -1; }
+    if (*ms_out < 0) *ms_out = 0;
+    return 1;
 }
 
 /* ---- 12-14: the product files the chain starts from (0.0.81: four failed starts, 33 minutes) ---- */
@@ -4219,10 +4420,11 @@ int main(int argc, char **argv) {
     }
     {
         int w19_full = WANT_G(CR_G_19_CHAIN_PREFLIGHT);
-        int w19_a = (only != 0) && WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET);
-        int w19_b1 = (only != 0) && WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B1);
-        int w19_b2 = (only != 0) && WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B2);
-        int w19_snap = (only != 0) && WANT_G(CR_G_19B_PREFLIGHT_SNAP);
+        /* Poll the roster even when the default entry emits only the aggregate row. */
+        int w19_a = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET) && only != 0;
+        int w19_b1 = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B1) && only != 0;
+        int w19_b2 = WANT_G(CR_G_19A_PREFLIGHT_SIXTARGET_B2) && only != 0;
+        int w19_snap = WANT_G(CR_G_19B_PREFLIGHT_SNAP) && only != 0;
         /* In --stage gen-preflight-c, 19-chain-preflight aggregates b2+snap (a and b1 run in gen-preflight-a/b). */
         int full_needs_all = w19_full && !stage_arg;
         int need_a = full_needs_all || w19_a;
@@ -4290,12 +4492,28 @@ int main(int argc, char **argv) {
             row_judged_g(CR_G_19_CHAIN_PREFLIGHT, ok_all, ev_all, ms_a + ms_b1 + ms_b2 + ms_snap);
         }
     }
-    /* 17-root-public (0.0.87 S4): a Root installed from an unpublished candidate is fine for a chain and for
-       development, but not for a release step; listed here, never counted as a failure. */
+    /* A candidate Root is advisory. The release's previous-public asset registration is required. */
     if (WANT_G(CR_G_17_ROOT_PUBLIC)) {
         char mk[4400], ev[640], rev[48]; size_t mn = 0; char *mb; long at;
         cx_fmt(mk, sizeof mk, "%s/unisacc.com.candidate.tsv", rootarg ? rootarg : repo);
-        if (sy_exists(mk) != 1) row_g(CR_G_17_ROOT_PUBLIC, "PASS", "Root is not a candidate install (no unisacc.com.candidate.tsv): release steps may use it as the baseline", 0);
+        int pin_ok = 1;
+        if (tver) {
+            np_result pin = {0};
+            char why[256];
+            const char *version = tver[0] == 'v' ? tver + 1 : tver;
+            char *av[] = {"sh", (char *)UC, "tools/old-product-material.cx", "--", "select", (char *)repo, (char *)version, 0}; /* lint:allow R1 registered previous-public selector */
+            pin_ok = !np_run(av, 0, 0, 30, &pin, why, sizeof why) && !pin.rc && !pin.residue;
+            if (!pin_ok) {
+                const char *detail = pin.out && pin.out[0] ? pin.out : "selector unavailable";
+                int len = (int)strcspn(detail, "\r\n");
+                if (len > 450) len = 450;
+                cx_fmt(ev, sizeof ev, "previous-public registration failed: %.*s", len, detail);
+                for (int i = 0; ev[i]; i++) if (ev[i] == '\t') ev[i] = ' ';
+            }
+            np_free(&pin);
+        }
+        if (!pin_ok) row_judged_g(CR_G_17_ROOT_PUBLIC, 0, ev, 0);
+        else if (sy_exists(mk) != 1) row_g(CR_G_17_ROOT_PUBLIC, "PASS", "Root is not a candidate install (no unisacc.com.candidate.tsv): release steps may use it as the baseline", 0);
         else {
             rev[0] = 0;
             if ((mb = cx_read(mk, &mn)) != 0) { at = tx_find(mb, (long)mn, "rev=", 4); if (at >= 0 && at + 44 <= (long)mn) { mm_copy(rev, (long)sizeof rev, mb + at + 4, 40); rev[40] = 0; } mm_free(mb); }
@@ -4305,7 +4523,7 @@ int main(int argc, char **argv) {
     }
     if (WANT_G(CR_G_4_P1)) {
         if (fast) row_g(CR_G_4_P1, "SKIPPED", "--fast: cx0_plan scan of every .cx with a use pragma not run", 0);
-        else { char ev[768]; long ms; run_p1(&ms, ev, sizeof ev); row_judged_g(CR_G_4_P1, ms >= 0, ev, ms < 0 ? -ms : ms); }
+        else { char ev[768]; long ms; int ok = run_p1(&ms, ev, sizeof ev); row_judged_g(CR_G_4_P1, ok && ms >= 0, ev, ms < 0 ? -ms : ms); }
     }
     if (WANT_G(CR_G_16_DISK_FREE)) {
         /* Safe subset (cc 2026-11-24 裁定 (b)): the MULTIPLIER is NOT here yet -- the thresholds stay 8G/20G.

@@ -13,6 +13,7 @@
 #pragma unisa use sys.posix
 #pragma unisa use sys.env
 #pragma unisa use sysx.run
+#pragma cx use cxlib.netpack
 
 static int failed;
 static void ck(int ok, const char *name) { if (!ok) failed++; printf("%s\tdoc-links-gen.%s\n", ok ? "PASS" : "FAIL", name); }
@@ -31,7 +32,13 @@ static int run(char **argv, const char *cwd, char *out, long cap) {
 static const char *U;   /* the launcher, set in main */
 static int gen(const char *root, const char *mode, char *out, long cap) {
     char *argv[] = {"sh", (char *)U, "tools/doc-links-gen.cx", "--", (char *)mode, "--root", (char *)root, 0};
-    return run(argv, 0, out, cap);
+    np_result result = {0}; char why[256];
+    int transport = np_run(argv, 0, 0, 20, &result, why, sizeof why);
+    int rc = transport || result.residue ? -1 : result.rc;
+    out[0] = 0;
+    if (result.out && tx_copy(out, cap, result.out, result.outn)) rc = -1;
+    np_free(&result);
+    return rc;
 }
 /* a whole output line equal to WANT */
 static int has(const char *s, const char *want) {
@@ -124,7 +131,22 @@ int main(void) {
         if (put(dir, "build/doc-links.tsv", "src\tsrc_sec\tline\tkind\tdst\tdst_sec\ttext\texists\tdst_sha\n")) failed++;
         rc = run(cv, 0, o, sizeof o);
         ck(rc == 1 && starts(o, "STALE\tbuild/doc-links.tsv"), "check-rejects-tampered-table");
-        rc = run(mv, 0, o, sizeof o);
+        char manifest[800], row[3000];
+        char *dc[] = {"sh", (char *)U, "tools/derive.cx", "--", "--check", "--manifest", manifest, 0};
+        char *dw[] = {"sh", (char *)U, "tools/derive.cx", "--", "--write", "--only", "doc-links", "--manifest", manifest, 0};
+        if (cx_fmt(manifest, sizeof manifest, "%s/derive.tsv", dir) ||
+            cx_fmt(row, sizeof row,
+                "doc-links\ttools/doc-links-gen.cx\tsh %s tools/doc-links-gen.cx -- --check --root %s --baseline tools-baseline.tsv\t"
+                "sh %s tools/doc-links-gen.cx -- --write --root %s --baseline tools-baseline.tsv\t%s/build/doc-links.tsv\t*.md\t6\t55\n",
+                U, dir, U, dir, dir) || put(dir, "derive.tsv", row) || run(ga, dir, o, sizeof o) != 0) {
+            printf("FAIL\tdoc-links-gen.derive-fixture-setup\n"); return 1;
+        }
+        rc = run(dc, 0, o, sizeof o);
+        ck(rc == 1 && starts(o, "DERIVE\tdoc-links\tDRIFT"), "derive-default-rejects-stale-tracked-table");
+        rc = run(dw, 0, o, sizeof o);
+        ck(rc == 0, "derive-write-doc-links");
+        rc = run(dc, 0, o, sizeof o);
+        ck(rc == 0 && starts(o, "DERIVE\tdoc-links\tOK"), "derive-default-passes-after-write");
         if (put(dir, "sub/b.md", "# B/C\n## Inner\ntext [x](../more-missing.md)\n## Repo map\nx\n")) failed++;
         rc = run(mv, 0, o, sizeof o);
         ck(rc == 1 && has(o, "NEW_BROKEN\tsub/b.md\tmore-missing.md"), "new-broken-fails");

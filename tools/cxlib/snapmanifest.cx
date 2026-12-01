@@ -1,0 +1,496 @@
+/* tools/cxlib/snapmanifest.cx -- shared read-only SNAPSHOT_MANIFEST v1 & pure-streaming sealed-tree verifier. */
+#pragma cx module snapmanifest
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use sys.time
+#pragma cx use sys.env
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+
+#define SM_MAX_NEG     256
+#define SM_PATH        4096
+#define SM_META_LIMIT  (64L << 20)
+#define SM_ALLOW_LIMIT (1L << 20)
+
+typedef struct { const char *path; char oid[41], sha256[65]; uint64_t size; int mode, kind, seen; } SmEntry;
+typedef struct { char rev[41], tree_oid[41], manifest_sha[65]; SmEntry *entries; long count; unsigned char *raw; } SmManifest;
+typedef struct { const char *path, *reason; char sha256[65]; int manifest_idx, consumed; } SmNegative;
+typedef struct { char allowlist_sha[65]; SmNegative rows[256]; int count; unsigned char *raw; } SmAllowlist;
+typedef int (*sm_raw_chunk_cb)(const unsigned char *buf, long n, void *ud);
+typedef int (*sm_chunk_cb)(int entry_idx, const SmEntry *e, const unsigned char *chunk, long n, int is_eof, void *ud);
+
+static int sm_fail(char *r, long rc, char *d, long dc, const char *why, const char *det) {
+    if (r && rc > 0) cx_fmt(r, (size_t)rc, "%s", why ? why : "error");
+    if (d && dc > 0) cx_fmt(d, (size_t)dc, "%s", det ? det : "");
+    return 2;
+}
+static char sm_test_tag[32];
+static long sm_test_seen;
+static int sm_expired(long deadline_ms) {
+    if (deadline_ms <= 0) return 0;
+    const char *spec = sy_env("UNISACC_SM_TEST_EXPIRE_AT");
+    if (spec && spec[0]) {
+        const char *col = strchr(spec, ':');
+        if (col && col > spec && (size_t)(col - spec) < sizeof sm_test_tag && col[1] >= '1' && col[1] <= '9') {
+            long lim = 0; int ok = 1;
+            for (const char *p = col + 1; *p; p++) {
+                if (*p < '0' || *p > '9' || lim > 1000000L) { ok = 0; break; }
+                lim = lim * 10 + (*p - '0');
+            }
+            if (ok && lim >= 1) {
+                size_t tl = (size_t)(col - spec);
+                if (strlen(sm_test_tag) != tl || memcmp(sm_test_tag, spec, tl)) {
+                    mm_copy(sm_test_tag, sizeof sm_test_tag, spec, (long)tl);
+                    sm_test_tag[tl] = 0;
+                    sm_test_seen = 0;
+                }
+                sm_test_seen++;
+                if (sm_test_seen >= lim) return 1;
+            }
+        }
+    }
+    long now = sy_now_ms();
+    return now < 0 || now >= deadline_ms;
+}
+static int sm_ucmp(const char *a, const char *b) {
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+    while (*x && *x == *y) { x++; y++; }
+    return (int)*x - (int)*y;
+}
+static int sm_ends(const char *s, const char *end) {
+    size_t sn = strlen(s), en = strlen(end);
+    return sn >= en && !strcmp(s + sn - en, end);
+}
+static uint32_t sm_rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+static void sm_sha_init(uint32_t h[8]) {
+    static const uint32_t iv[8] = {
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
+    };
+    for (int i = 0; i < 8; i++) h[i] = iv[i];
+}
+static void sm_sha_block(uint32_t h[8], const unsigned char b[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+    };
+    uint32_t w[64], a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 16; i++)
+        w[i] = ((uint32_t)b[4 * i] << 24) | ((uint32_t)b[4 * i + 1] << 16) | ((uint32_t)b[4 * i + 2] << 8) | (uint32_t)b[4 * i + 3];
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = sm_rotr(w[i - 15], 7) ^ sm_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = sm_rotr(w[i - 2], 17) ^ sm_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = sm_rotr(e, 6) ^ sm_rotr(e, 11) ^ sm_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = hh + s1 + ch + k[i] + w[i];
+        uint32_t s0 = sm_rotr(a, 2) ^ sm_rotr(a, 13) ^ sm_rotr(a, 22);
+        uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+        uint32_t t2 = s0 + maj;
+        hh = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+static void sm_sha_update(uint32_t h[8], uint64_t *len, unsigned char blk[64], int *blen, const unsigned char *p, long n) {
+    *len += (uint64_t)n;
+    long off = 0;
+    if (*blen > 0) {
+        long take = 64 - *blen;
+        if (take > n) take = n;
+        mm_copy(blk + *blen, 64 - *blen, p, take);
+        *blen += (int)take; off += take;
+        if (*blen == 64) { sm_sha_block(h, blk); *blen = 0; }
+    }
+    while (n - off >= 64) { sm_sha_block(h, p + off); off += 64; }
+    if (off < n) { mm_copy(blk, 64, p + off, n - off); *blen = (int)(n - off); }
+}
+static void sm_sha_final(uint32_t h[8], uint64_t len, unsigned char blk[64], int blen, char hex[65]) {
+    uint64_t bits = len << 3;
+    blk[blen++] = 0x80;
+    if (blen > 56) { while (blen < 64) blk[blen++] = 0; sm_sha_block(h, blk); blen = 0; }
+    while (blen < 56) blk[blen++] = 0;
+    for (int i = 0; i < 8; i++) blk[56 + i] = (unsigned char)(bits >> (56 - 8 * i));
+    sm_sha_block(h, blk);
+    for (int i = 0; i < 8; i++) {
+        for (int j = 0; j < 4; j++) {
+            unsigned char byte = (unsigned char)(h[i] >> (24 - 8 * j));
+            hex[8 * i + 2 * j] = "0123456789abcdef"[byte >> 4];
+            hex[8 * i + 2 * j + 1] = "0123456789abcdef"[byte & 15];
+        }
+    }
+    hex[64] = 0;
+}
+int sm_hex(const char *s, int len) {
+    for (int i = 0; i < len; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return s[len] == 0;
+}
+static int sm_u64(const char *s, uint64_t *out) {
+    if (!s[0] || (s[0] == '0' && s[1])) return 0;
+    uint64_t v = 0;
+    for (int i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (~(uint64_t)0 - d) / 10) return 0;
+        v = v * 10 + d;
+    }
+    *out = v; return 1;
+}
+static int sm_valid_path(const char *p) {
+    long n = tx_len(p, SM_PATH), seg = 0;
+    if (n < 1 || n >= SM_PATH || p[0] == '/' || p[n - 1] == '/') return 0;
+    for (long i = 0; i <= n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == '\t' || c == '\n' || c == '\r') return 0;
+        if (c == '/' || c == 0) {
+            long sl = i - seg;
+            if (!sl || (sl == 1 && p[seg] == '.') || (sl == 2 && p[seg] == '.' && p[seg + 1] == '.') ||
+                (sl == 4 && !memcmp(p + seg, ".git", 4))) return 0;
+            seg = i + 1;
+        }
+    }
+    return 1;
+}
+static int sm_split(char *line, char **cols, int want) {
+    int k = 0;
+    for (char *p = line;;) {
+        if (k >= want) return 0;
+        cols[k++] = p;
+        char *t = strchr(p, '\t');
+        if (!t) break;
+        *t = 0; p = t + 1;
+    }
+    return k == want;
+}
+static int sm_scan_text_lines(const unsigned char *buf, int64_t sz, long *lines_out, long deadline_ms) {
+    long lines = 0;
+    for (int64_t off = 0; off < sz; ) {
+        if (sm_expired(deadline_ms)) return -ETIMEDOUT;
+        int64_t chunk = sz - off;
+        if (chunk > 65536) chunk = 65536;
+        if (memchr(buf + off, 0, (size_t)chunk) || memchr(buf + off, '\r', (size_t)chunk)) return -EINVAL;
+        if (lines_out) {
+            for (int64_t i = 0; i < chunk; i++) if (buf[off + i] == '\n') lines++;
+        }
+        off += chunk;
+    }
+    if (sm_expired(deadline_ms)) return -ETIMEDOUT;
+    if (lines_out) *lines_out = lines;
+    return 0;
+}
+static int sm_open_dir_chain(const char *abs_path, long len, long deadline_ms) {
+    if (sm_expired(deadline_ms)) return -ETIMEDOUT;
+    if (!abs_path || len < 1 || abs_path[0] != '/') return -EINVAL;
+    int fd = sy_openat(sy_at_fdcwd(), "/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0 || len == 1) return fd;
+    for (long i = 1; i < len;) {
+        if (sm_expired(deadline_ms)) { sy_close(fd); return -ETIMEDOUT; }
+        long j = i;
+        while (j < len && abs_path[j] != '/') j++;
+        long sl = j - i;
+        if (sl < 1 || sl >= SM_PATH || (sl == 1 && abs_path[i] == '.') ||
+            (sl == 2 && abs_path[i] == '.' && abs_path[i + 1] == '.')) { sy_close(fd); return -EINVAL; }
+        char seg[SM_PATH];
+        mm_copy(seg, sizeof seg, abs_path + i, sl); seg[sl] = 0;
+        int nfd = sy_openat(fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+        sy_close(fd);
+        if (nfd < 0) return nfd;
+        fd = nfd;
+        if (j < len && j + 1 == len) { sy_close(fd); return -EINVAL; }
+        i = j + 1;
+    }
+    return fd;
+}
+/* O_NONBLOCK prevents FIFO/device open from blocking and remains set on the fd.
+ * Regular-file disk I/O latency is hard-bounded by the outer bounded worker
+ * (./tools/bound / supervisor process group kill), while sm_expired() bounds
+ * every 64 KiB read/hash/scan chunk and parse/walk iteration inside this process. */
+static int sm_open_reg_nonblock(const char *path, int nofollow_chain, int cloexec, long deadline_ms) {
+    if (sm_expired(deadline_ms)) return -ETIMEDOUT;
+    if (!path || !path[0]) return -EINVAL;
+    int fd, flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | (cloexec ? O_CLOEXEC : 0);
+    if (nofollow_chain) {
+        if (path[0] != '/') return -EINVAL;
+        const char *sl = strrchr(path, '/');
+        if (!sl || !sl[1] || (sl > path && sl[-1] == '/') || !strcmp(sl + 1, ".") || !strcmp(sl + 1, "..")) return -EINVAL;
+        int dfd = sm_open_dir_chain(path, sl == path ? 1 : (long)(sl - path), deadline_ms);
+        if (dfd < 0) return dfd;
+        fd = sy_openat(dfd, sl + 1, flags, 0);
+        sy_close(dfd);
+    } else {
+        fd = sy_openat(sy_at_fdcwd(), path, flags, 0);
+    }
+    if (fd < 0) return fd;
+    if (sm_expired(deadline_ms)) { sy_close(fd); return -ETIMEDOUT; }
+    sy_stat_t st;
+    if (sy_fstat(fd, &st) || st.kind != 'f') { sy_close(fd); return -EINVAL; }
+    return fd;
+}
+int sm_open_file_nofollow(const char *abs_path, int cloexec) {
+    return sm_open_reg_nonblock(abs_path, 1, cloexec, 0);
+}
+static int sm_stream_core(int fd, int has_max, uint64_t max_bytes, uint64_t *out_len, char sha_out[65],
+                          sm_raw_chunk_cb raw_cb, sm_chunk_cb tree_cb, int tree_idx, const SmEntry *tree_e,
+                          unsigned char **ab_buf, int64_t *ab_len, int64_t *ab_cap, void *ud, long deadline_ms) {
+    if (sm_expired(deadline_ms)) return -ETIMEDOUT;
+    unsigned char *buf = mm_alloc(65536), sblk[64];
+    if (!buf) return -ENOMEM;
+    uint32_t sh[8]; uint64_t slen = 0, total = 0; int sblen = 0, rc = 0;
+    if (sha_out) sm_sha_init(sh);
+    while (!rc) {
+        if (sm_expired(deadline_ms)) { rc = -ETIMEDOUT; break; }
+        long k = sy_read(fd, buf, 65536);
+        if (sm_expired(deadline_ms)) { rc = -ETIMEDOUT; break; }
+        if (k < 0) { rc = -EIO; break; }
+        if (k == 0) break;
+        if (has_max && ((uint64_t)k > max_bytes || total > max_bytes - (uint64_t)k)) { rc = -EFBIG; break; }
+        if (sha_out) sm_sha_update(sh, &slen, sblk, &sblen, buf, k);
+        if (ab_buf) {
+            int64_t lim = (int64_t)max_bytes;
+            if (*ab_len > lim - k) { rc = -EFBIG; break; }
+            if (*ab_len + k >= *ab_cap) {
+                int64_t ncap = *ab_cap ? *ab_cap * 2 : 4096;
+                while (ncap <= *ab_len + k) ncap *= 2;
+                if (ncap > lim + 1) ncap = lim + 1;
+                unsigned char *nb = mm_alloc((size_t)ncap);
+                if (!nb) { rc = -ENOMEM; break; }
+                if (*ab_len > 0) mm_copy(nb, (long)ncap, *ab_buf, (long)*ab_len);
+                mm_free(*ab_buf); *ab_buf = nb; *ab_cap = ncap;
+            }
+            mm_copy(*ab_buf + *ab_len, (long)(*ab_cap - *ab_len), buf, k);
+            *ab_len += k;
+        }
+        if (raw_cb) {
+            int cb = raw_cb(buf, k, ud);
+            if (cb) { rc = cb < 0 ? cb : -ECANCELED; break; }
+        }
+        if (tree_cb) {
+            int cb = tree_cb(tree_idx, tree_e, buf, k, 0, ud);
+            if (cb) { rc = cb < 0 ? cb : -ECANCELED; break; }
+        }
+        total += (uint64_t)k;
+    }
+    mm_free(buf);
+    if (!rc && sm_expired(deadline_ms)) rc = -ETIMEDOUT;
+    if (rc) return rc;
+    if (sha_out) sm_sha_final(sh, slen, sblk, sblen, sha_out);
+    if (out_len) *out_len = total;
+    return 0;
+}
+int sm_stream_fd(int fd, int has_max, uint64_t max_bytes, uint64_t *out_len, char sha_out[65], sm_raw_chunk_cb on_chunk, void *ud, long deadline_ms) {
+    return sm_stream_core(fd, has_max, max_bytes, out_len, sha_out, on_chunk, 0, 0, 0, 0, 0, 0, ud, deadline_ms);
+}
+int sm_hash_fd(int fd, uint64_t *out_len, char sha[65], long deadline_ms) {
+    if (sm_expired(deadline_ms)) return -ETIMEDOUT;
+    if (sy_lseek(fd, 0, SEEK_SET) != 0) return -EIO;
+    return sm_stream_core(fd, 0, 0, out_len, sha, 0, 0, 0, 0, 0, 0, 0, 0, deadline_ms);
+}
+static int sm_read_bounded_sha(const char *path, int nofollow_chain, unsigned char **out_buf, int64_t *out_len,
+                               int64_t max_bytes, char sha_out[65], long deadline_ms) {
+    *out_buf = 0; *out_len = 0;
+    if (max_bytes < 0) return -EINVAL;
+    if (sm_expired(deadline_ms)) return -ETIMEDOUT;
+    int fd = sm_open_reg_nonblock(path, nofollow_chain, 1, deadline_ms);
+    if (fd < 0) return fd;
+    sy_stat_t st;
+    if (sm_expired(deadline_ms)) { sy_close(fd); return -ETIMEDOUT; }
+    if (sy_fstat(fd, &st) || st.kind != 'f') { sy_close(fd); return -EINVAL; }
+    if (st.size < 0 || st.size > max_bytes) { sy_close(fd); return -EFBIG; }
+    int64_t ab_cap = st.size + 1, ab_len = 0;
+    unsigned char *ab_buf = mm_alloc((size_t)ab_cap);
+    if (!ab_buf) { sy_close(fd); return -ENOMEM; }
+    uint64_t got = 0;
+    int rc = sm_stream_core(fd, 1, (uint64_t)max_bytes, &got, sha_out, 0, 0, 0, 0, &ab_buf, &ab_len, &ab_cap, 0, deadline_ms);
+    sy_close(fd);
+    if (rc) { mm_free(ab_buf); return rc; }
+    ab_buf[ab_len] = 0;
+    *out_buf = ab_buf; *out_len = ab_len;
+    return 0;
+}
+int sm_read_file_bounded(const char *path, int nofollow_chain, unsigned char **out_buf, int64_t *out_len, int64_t max_bytes, long deadline_ms) {
+    return sm_read_bounded_sha(path, nofollow_chain, out_buf, out_len, max_bytes, 0, deadline_ms);
+}
+int sm_find(const SmManifest *m, const char *rel) {
+    for (long lo = 0, hi = m->count - 1; lo <= hi;) {
+        long mid = lo + (hi - lo) / 2; int c = sm_ucmp(m->entries[mid].path, rel);
+        if (c == 0) return (int)mid;
+        if (c < 0) lo = mid + 1; else hi = mid - 1;
+    }
+    return -1;
+}
+int sm_load(const char *path, SmManifest *out, long deadline_ms, char *r, long rc, char *d, long dc) {
+    memset(out, 0, sizeof *out);
+    if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", path);
+    int64_t sz = 0;
+    int rrc = sm_read_bounded_sha(path, 0, &out->raw, &sz, SM_META_LIMIT, out->manifest_sha, deadline_ms);
+    if (rrc == -ETIMEDOUT) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", path);
+    if (rrc == -EFBIG) return sm_fail(r, rc, d, dc, "manifest-too-large", path);
+    if (rrc || !out->raw) return sm_fail(r, rc, d, dc, "manifest-read", path);
+    if (sz < 1 || out->raw[sz - 1] != '\n') return sm_fail(r, rc, d, dc, "manifest-truncated", path);
+    long lines = 0, row = 0;
+    int sscan = sm_scan_text_lines(out->raw, sz, &lines, deadline_ms);
+    if (sscan == -ETIMEDOUT) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", path);
+    if (sscan) return sm_fail(r, rc, d, dc, "manifest-bad-bytes", path);
+    if (lines < 3) return sm_fail(r, rc, d, dc, "manifest-empty", path);
+    if (!(out->entries = mm_zalloc((size_t)(lines - 2) * sizeof *out->entries))) return sm_fail(r, rc, d, dc, "manifest-alloc", path);
+    for (char *at = (char *)out->raw, *end = at + sz; at < end; row++) {
+        if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", path);
+        char *nl = memchr(at, '\n', (size_t)(end - at)), *cols[6];
+        *nl = 0;
+        if (row == 0) {
+            if (!sm_split(at, cols, 4) || strcmp(cols[0], "SNAPSHOT_MANIFEST")) return sm_fail(r, rc, d, dc, "manifest-bad-header", path);
+            if (strcmp(cols[1], "1")) return sm_fail(r, rc, d, dc, "manifest-bad-version", cols[1]);
+            if (!sm_hex(cols[2], 40) || !sm_hex(cols[3], 40)) return sm_fail(r, rc, d, dc, "manifest-bad-header", path);
+            mm_copy(out->rev, 41, cols[2], 41); mm_copy(out->tree_oid, 41, cols[3], 41);
+        } else if (row == 1) {
+            if (strcmp(at, "mode\ttype\toid\tsha256\tsize\tpath")) return sm_fail(r, rc, d, dc, "manifest-bad-columns", path);
+        } else {
+            if (!at[0] || at[0] == '#' || !sm_split(at, cols, 6)) return sm_fail(r, rc, d, dc, "manifest-bad-row", path);
+            SmEntry *e = &out->entries[out->count];
+            if (!strcmp(cols[0], "100644") && !strcmp(cols[1], "blob")) { e->mode = 0100644; e->kind = 'f'; }
+            else if (!strcmp(cols[0], "100755") && !strcmp(cols[1], "blob")) { e->mode = 0100755; e->kind = 'f'; }
+            else if (!strcmp(cols[0], "120000") && !strcmp(cols[1], "symlink")) { e->mode = 0120000; e->kind = 'l'; }
+            else return sm_fail(r, rc, d, dc, "manifest-bad-mode", cols[0]);
+            if (!sm_hex(cols[2], 40)) return sm_fail(r, rc, d, dc, "manifest-bad-oid", cols[5]);
+            if (!sm_hex(cols[3], 64)) return sm_fail(r, rc, d, dc, "manifest-bad-sha256", cols[5]);
+            if (!sm_u64(cols[4], &e->size)) return sm_fail(r, rc, d, dc, "manifest-bad-size", cols[5]);
+            if (!sm_valid_path(cols[5])) return sm_fail(r, rc, d, dc, "manifest-bad-path", cols[5]);
+            if (out->count > 0 && sm_ucmp(out->entries[out->count - 1].path, cols[5]) >= 0)
+                return sm_fail(r, rc, d, dc, "manifest-unsorted-or-dup", cols[5]);
+            for (char *sl = strchr(cols[5], '/'); sl; sl = strchr(sl + 1, '/')) {
+                *sl = 0; int hit = sm_find(out, cols[5]); *sl = '/';
+                if (hit >= 0) return sm_fail(r, rc, d, dc, "manifest-path-conflict", cols[5]);
+            }
+            mm_copy(e->oid, 41, cols[2], 41); mm_copy(e->sha256, 65, cols[3], 65);
+            e->path = cols[5]; out->count++;
+        }
+        at = nl + 1;
+    }
+    return 0;
+}
+int sm_load_allowlist(const char *tsv, const SmManifest *m, SmAllowlist *out, long deadline_ms, char *r, long rc, char *d, long dc) {
+    const char *hdr = "path\tsha256\treason\n", *pfx = "tests/cases/pragma-by-name-legacy-";
+    memset(out, 0, sizeof *out);
+    if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", tsv);
+    int64_t sz = 0;
+    int rrc = sm_read_bounded_sha(tsv, 0, &out->raw, &sz, SM_ALLOW_LIMIT, out->allowlist_sha, deadline_ms);
+    if (rrc == -ETIMEDOUT) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", tsv);
+    if (rrc || !out->raw || (size_t)sz < strlen(hdr) || memcmp(out->raw, hdr, strlen(hdr)))
+        return sm_fail(r, rc, d, dc, "negative-list", tsv);
+    int ascan = sm_scan_text_lines(out->raw, sz, 0, deadline_ms);
+    if (ascan == -ETIMEDOUT) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", tsv);
+    if (ascan) return sm_fail(r, rc, d, dc, "negative-list", tsv);
+    for (char *at = (char *)out->raw + strlen(hdr), *end = (char *)out->raw + sz; at < end;) {
+        if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", tsv);
+        char *nl = memchr(at, '\n', (size_t)(end - at)), *cols[3];
+        if (!nl || out->count >= SM_MAX_NEG) return sm_fail(r, rc, d, dc, "negative-row", tsv);
+        *nl = 0;
+        if (!sm_split(at, cols, 3) || !cols[2][0] || (!sm_ends(cols[0], ".cx") && !sm_ends(cols[0], ".c")))
+            return sm_fail(r, rc, d, dc, "negative-row", tsv);
+        if (strncmp(cols[0], pfx, strlen(pfx)) || strchr(cols[0] + strlen(pfx), '/'))
+            return sm_fail(r, rc, d, dc, "activation-negative-not-dedicated", cols[0]);
+        if (!sm_hex(cols[1], 64)) return sm_fail(r, rc, d, dc, "negative-digest", cols[0]);
+        for (int i = 0; i < out->count; i++) if (!strcmp(out->rows[i].path, cols[0])) return sm_fail(r, rc, d, dc, "negative-duplicate", cols[0]);
+        int idx = sm_find(m, cols[0]);
+        if (idx < 0 || m->entries[idx].kind != 'f') return sm_fail(r, rc, d, dc, "negative-missing-from-manifest", cols[0]);
+        if (strcmp(m->entries[idx].sha256, cols[1])) return sm_fail(r, rc, d, dc, "negative-witness", cols[0]);
+        SmNegative *row = &out->rows[out->count++];
+        row->path = cols[0]; row->reason = cols[2]; row->manifest_idx = idx;
+        mm_copy(row->sha256, 65, cols[1], 65);
+        at = nl + 1;
+    }
+    return 0;
+}
+static int sm_verify_reg(int fd, int idx, const SmEntry *e, sm_chunk_cb on_chunk, void *ud,
+                         long deadline_ms, char *r, long rc, char *d, long dc) {
+    sy_stat_t fst; char sha[65]; uint64_t got = 0;
+    if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", e->path);
+    if (sy_fstat(fd, &fst) || fst.kind != 'f') return sm_fail(r, rc, d, dc, "snapshot-type-mismatch", e->path);
+    if ((fst.mode & 0777) != 0400) return sm_fail(r, rc, d, dc, "snapshot-mode-mismatch", e->path);
+    if ((uint64_t)fst.size != e->size) return sm_fail(r, rc, d, dc, "snapshot-size-mismatch", e->path);
+    int src = sm_stream_core(fd, 1, e->size, &got, sha, 0, on_chunk, idx, e, 0, 0, 0, ud, deadline_ms);
+    if (src == -ETIMEDOUT) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", e->path);
+    if (src == -ECANCELED) return sm_fail(r, rc, d, dc, "snapshot-callback", e->path);
+    if (src == -EFBIG || src || got != e->size) return sm_fail(r, rc, d, dc, "snapshot-size-drift", e->path);
+    if (strcmp(sha, e->sha256)) return sm_fail(r, rc, d, dc, "snapshot-sha-mismatch", e->path);
+    if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", e->path);
+    if (on_chunk && on_chunk(idx, e, 0, 0, 1, ud)) return sm_fail(r, rc, d, dc, "snapshot-callback", e->path);
+    return 0;
+}
+static int sm_walk_dir(SmManifest *m, int dfd, const char *relp, sm_chunk_cb on_chunk, void *ud,
+                       long deadline_ms, char *r, long rc, char *d, long dc) {
+    if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", relp[0] ? relp : ".");
+    sy_stat_t dst;
+    if (sy_fstat(dfd, &dst) || dst.kind != 'd' || (dst.mode & 0777) != 0500)
+        return sm_fail(r, rc, d, dc, "snapshot-dir-mode-mismatch", relp[0] ? relp : ".");
+    int cap = 65536, n = -ENOSPC, err = 0; char *names = 0;
+    for (; n == -ENOSPC && cap <= (4 << 20); cap *= 2) {
+        if (sm_expired(deadline_ms)) { err = sm_fail(r, rc, d, dc, "batch-deadline-exceeded", relp[0] ? relp : "."); break; }
+        mm_free(names); names = mm_alloc((size_t)cap);
+        if (!names) return sm_fail(r, rc, d, dc, "snapshot-alloc", relp);
+        n = sy_dir_names(dfd, names, cap);
+    }
+    if (!err && n < 0) err = sm_fail(r, rc, d, dc, "snapshot-readdir", relp);
+    else if (!err && relp[0] && n == 0) err = sm_fail(r, rc, d, dc, "snapshot-empty-dir", relp);
+    const char *p = names;
+    for (int i = 0; !err && i < n; i++, p += strlen(p) + 1) {
+        char rel[SM_PATH]; struct stat lst;
+        if (sm_expired(deadline_ms)) { err = sm_fail(r, rc, d, dc, "batch-deadline-exceeded", p); break; }
+        if (!strcmp(p, ".git")) { err = sm_fail(r, rc, d, dc, "snapshot-contains-git", relp[0] ? relp : ".git"); break; }
+        if (relp[0] ? cx_fmt(rel, sizeof rel, "%s/%s", relp, p) : cx_fmt(rel, sizeof rel, "%s", p)) {
+            err = sm_fail(r, rc, d, dc, "snapshot-path-too-long", p); break;
+        }
+        if (fstatat(dfd, p, &lst, AT_SYMLINK_NOFOLLOW) != 0) { err = sm_fail(r, rc, d, dc, "snapshot-stat", rel); break; }
+        if (S_ISDIR(lst.st_mode)) {
+            int sfd = sy_openat(dfd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+            if (sfd < 0) err = sm_fail(r, rc, d, dc, sfd == -ELOOP ? "snapshot-symlink-escape" : "snapshot-dir", rel);
+            else { err = sm_walk_dir(m, sfd, rel, on_chunk, ud, deadline_ms, r, rc, d, dc); sy_close(sfd); }
+            continue;
+        }
+        if (!S_ISREG(lst.st_mode) && !S_ISLNK(lst.st_mode)) { err = sm_fail(r, rc, d, dc, "snapshot-special-file", rel); break; }
+        int idx = sm_find(m, rel);
+        if (idx < 0) { err = sm_fail(r, rc, d, dc, "snapshot-unlisted-entry", rel); break; }
+        SmEntry *e = &m->entries[idx];
+        if (e->seen) { err = sm_fail(r, rc, d, dc, "snapshot-dup-entry", rel); break; }
+        e->seen = 1;
+        if (e->kind == 'l') {
+            char fdp[SM_PATH], lbuf[SM_PATH], sha[65];
+            long rn = S_ISLNK(lst.st_mode) && !cx_fmt(fdp, sizeof fdp, "/proc/self/fd/%d/%s", dfd, p)
+                      ? sy_readlink(fdp, lbuf, sizeof lbuf) : -2;
+            if (!S_ISLNK(lst.st_mode)) err = sm_fail(r, rc, d, dc, "snapshot-type-mismatch", rel);
+            else if (rn < 0 || rn >= (long)sizeof lbuf || (uint64_t)rn != e->size) err = sm_fail(r, rc, d, dc, "snapshot-size-mismatch", rel);
+            else if (sy_sha256_any_hex(lbuf, rn, sha) || strcmp(sha, e->sha256)) err = sm_fail(r, rc, d, dc, "snapshot-sha-mismatch", rel);
+            continue;
+        }
+        int fd = sy_openat(dfd, p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+        if (fd < 0) { err = sm_fail(r, rc, d, dc, fd == -ELOOP ? "snapshot-symlink-escape" : "snapshot-open", rel); break; }
+        err = sm_verify_reg(fd, idx, e, on_chunk, ud, deadline_ms, r, rc, d, dc);
+        sy_close(fd);
+    }
+    mm_free(names); return err;
+}
+int sm_verify_tree(SmManifest *m, const char *root, sm_chunk_cb on_chunk, void *ud, long deadline_ms, char *r, long rc, char *d, long dc) {
+    if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", root ? root : "");
+    long rlen = root ? tx_len(root, SM_PATH) : 0;
+    int rfd = (rlen > 1 && rlen < SM_PATH && root[rlen - 1] != '/') ? sm_open_dir_chain(root, rlen, deadline_ms) : -EINVAL;
+    if (rfd == -ETIMEDOUT) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", root ? root : "");
+    if (rfd < 0) return sm_fail(r, rc, d, dc, rfd == -ELOOP ? "snapshot-symlink-escape" : "snapshot-bad-root", root);
+    int err = sm_walk_dir(m, rfd, "", on_chunk, ud, deadline_ms, r, rc, d, dc);
+    sy_close(rfd);
+    for (long i = 0; !err && i < m->count; i++) {
+        if (sm_expired(deadline_ms)) return sm_fail(r, rc, d, dc, "batch-deadline-exceeded", m->entries[i].path);
+        if (!m->entries[i].seen) return sm_fail(r, rc, d, dc, "snapshot-missing-entry", m->entries[i].path);
+    }
+    return err;
+}
+void sm_free(SmManifest *m) { mm_free(m->entries); mm_free(m->raw); memset(m, 0, sizeof *m); }
+void sm_free_allowlist(SmAllowlist *a) { mm_free(a->raw); memset(a, 0, sizeof *a); }
