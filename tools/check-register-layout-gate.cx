@@ -35,7 +35,62 @@ static int crlg_reg(const char *cmd, char *out, int cap) {
     return rc;
 }
 
+static int retry_fixture_file(const char *root, const char *rel, const char *body, int mode) {
+    char path[CRLG_PW];
+    return cx_fmt(path, sizeof path, "%s/%s", root, rel) ||
+           sy_write_atomic(path, body, strlen(body), mode);
+}
+
+static int retry_fixture(const char *root, const char *actor) {
+    char path[CRLG_PW], product[CRLG_PW], cmd[8192], out[4096];
+    if (root[0] != '/' || actor[0] != '/' || strchr(root, '\'') || strchr(actor, '\'') ||
+        sy_mkdir(root, 0700) ||
+        cx_fmt(path, sizeof path, "%s/tools", root) || sy_mkdir_all(path, 0700) ||
+        cx_fmt(path, sizeof path, "%s/tests", root) || sy_mkdir_all(path, 0700) ||
+        cx_fmt(product, sizeof product, "#!/bin/sh\nexec '%s' --fixture-retry-warm \"$@\"\n", actor))
+        return 2;
+    if (retry_fixture_file(root, "unisacc.com", product, 0700) ||
+        retry_fixture_file(root, "tools/bound", "#!/bin/sh\nexec timeout --foreground --kill-after=1s \"$@\"\n", 0700) ||
+        retry_fixture_file(root, "tools/check-retry-a.cx", "/* tools/retry-b.cx */\n", 0644) ||
+        retry_fixture_file(root, "tools/retry-b.cx", "int main(void) { return 0; }\n", 0644) ||
+        retry_fixture_file(root, "tests/batches.tsv",
+            "retry-layout\tIMPLEMENTED\tinterfaces\ttools/check-retry-a.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/check-retry-a.cx\t-\tinterfaces.retry-layout\trc0:RETRY_LAYOUT\tproduct\tcommit\n", 0644) ||
+        retry_fixture_file(root, "tests/coverage.tsv",
+            "interfaces.retry-layout\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tretry fixture\ttools/check-retry-a.cx tools/retry-b.cx\n", 0644) ||
+        cx_fmt(cmd, sizeof cmd,
+            "cd '%s' && git init -qb main && git add tools tests && "
+            "git -c core.hooksPath=/dev/null -c user.name=fixture -c user.email=fixture@example.invalid "
+            "commit -qm retry && git rev-parse HEAD^{tree}", root)) return 2;
+    if (ckk_sh_t("crlg-retry", cmd, out, sizeof out, 10)) return 2;
+    printf("RETRY_FIXTURE_TREE\t%s", out);
+    return 0;
+}
+
+static int retry_warm(int argc, char **argv) {
+    if (argc != 5 || !tx_eqz(argv[2], "--warm")) return 2;
+    const char *leaf = strrchr(argv[3], '/');
+    const char *cache = sy_env("UNISACC_CACHE_DIR");
+    if (!leaf || !cache) return 2;
+    int first = tx_eqz(leaf + 1, "check-retry-a.cx");
+    if (!first && !tx_eqz(leaf + 1, "retry-b.cx")) return 2;
+    char path[CRLG_PW];
+    const char *id = first ? "a" : "b";
+    if (cx_fmt(path, sizeof path, "%s/warm-%s", cache, id)) return 2;
+    int hit = sy_exists(path);
+    if (hit < 0) return 2;
+    printf("RETRY_FIXTURE_WARM\ttool=%s\thit=%d\n", id, hit);
+    fflush(stdout);
+    if (hit) return 0;
+    /* Each fake tool takes 25 seconds. Cold A also pays one 6.5-second setup. */
+    if ((first && sy_sleep_ms(6500)) || sy_sleep_ms(25000)) return 2;
+    return sy_write_atomic(path, "prepared\n", 9, 0600) ? 2 : 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && tx_eqz(argv[1], "--retry-fixture"))
+        return retry_fixture(argv[2], argv[3]);
+    if (argc >= 2 && tx_eqz(argv[1], "--fixture-retry-warm"))
+        return retry_warm(argc, argv);
     /* Self-contained fixture modes invoked by register.cx during the test */
     if (argc >= 2 && argv[1] && tx_eqz(argv[1], "--fixture-hist")) {
         char out[4096];
