@@ -17,10 +17,10 @@
  * Prerun execution selects completed unpinned runs with an existing writer lock.
  * The chain supervisor's locks do not cover the background starter's writes.
  * With --execute --record-live-receipt --evidence-version VER, reserve a new
- * receipt in that published version's committed evidence directory, then
- * write class totals and the outcome after execution. Counts are apparent
- * bytes removed, not a filesystem free-space delta. An unfinished receipt
- * has no summary and certifies no deletion. Commit the new TSV for the audit.
+ * receipt and sync its header before scanning. Write class totals and the
+ * outcome after execution. Consumers treat missing outcome as UNKNOWN.
+ * Count apparent bytes only for completed removals. Quarantined unfinished
+ * entries and byte overflow are explicit. Commit the new TSV for the audit.
  *   release-cache-retain --disk REPO PATH
  * Apparent bytes use lstat; symlinks are never followed during traversal.
  * Git publication/evidence advice is from committed facts and matching local tags.
@@ -367,7 +367,10 @@ static int sync_receipt_dir(const char *dir) {
 }
 
 enum { LIVE_PRERUN, LIVE_STALE, LIVE_UNREFERENCED, LIVE_PUBLISHED, LIVE_CLASSES };
-typedef struct { unsigned long long bytes; int count, post_quiet; } LiveClass;
+typedef struct {
+    unsigned long long bytes;
+    int count, post_quiet, quarantined, overflow;
+} LiveClass;
 static LiveClass live_classes[LIVE_CLASSES];
 static int live_requested, live_fd = -1;
 static char live_name[128];
@@ -379,7 +382,7 @@ static int live_begin(const Release *destination) {
         cx_fmt(path, sizeof path, "%s/%s", dir, live_name)) return 0;
     live_fd = sy_open_new(path, 0600);
     if (live_fd < 0) return 0;
-    const char header[] = "# cache-prune-live-v1\n";
+    const char header[] = "# cache-prune-live-v2\n";
     if (!sy_write_all(live_fd, header, sizeof header - 1) &&
         !sy_fsync(live_fd) && sync_receipt_dir(dir)) return 1;
     sy_close(live_fd);
@@ -391,13 +394,19 @@ static int live_begin(const Release *destination) {
 static void live_deleted(int kind, long long bytes, int post_quiet) {
     if (live_fd < 0) return;
     LiveClass *r = &live_classes[kind];
+    r->count++;
+    r->post_quiet += post_quiet;
+    if (r->overflow) return;
     if (r->bytes > 18446744073709551615ULL - (unsigned long long)bytes) {
+        r->overflow = 1;
         failures++;
         return;
     }
     r->bytes += (unsigned long long)bytes;
-    r->count++;
-    r->post_quiet += post_quiet;
+}
+
+static void live_quarantined(int kind) {
+    if (live_fd >= 0) live_classes[kind].quarantined++;
 }
 
 static int live_finish(const Release *destination) {
@@ -408,18 +417,25 @@ static int live_finish(const Release *destination) {
         "writer-lock;identity;inventory;no-pin;age;freeze;lease;deadline",
         "writer-lock;identity;inventory;no-pin;age;completion-metadata;class;freeze;lease;deadline;quiet-before-delete",
         "writer-lock;identity;inventory;no-pin;completion-metadata;class;freeze;lease;deadline;quiet-before-delete"};
-    const char columns[] = "class\tdeleted_entries\tdeleted_apparent_bytes\trechecks_passed\tpost_delete_quiet_passes\n";
+    const char columns[] = "class\tdeleted_entries\tdeleted_apparent_bytes\trechecks_passed\tpost_delete_quiet_passes\tpost_delete_quiet_state\tquarantined_unfinished\n";
     char row[512];
-    int total = 0;
+    int changed = 0;
     int ok = !sy_write_all(live_fd, columns, sizeof columns - 1);
     for (int i = 0; ok && i < LIVE_CLASSES; i++) {
         const LiveClass *r = &live_classes[i];
-        total += r->count;
-        ok = !cx_fmt(row, sizeof row, "%s\t%d\t%llu\t%s\t%d\n",
-                     classes[i], r->count, r->bytes, r->count ? checks[i] : "-", r->post_quiet) &&
+        changed |= r->count || r->quarantined;
+        const char *post = !r->count ? "skipped" :
+                           i == LIVE_PRERUN || i == LIVE_STALE ? "not-required" :
+                           r->post_quiet == r->count ? "passed" : "failed";
+        char bytes[32];
+        int metric = r->overflow ? cx_fmt(bytes, sizeof bytes, "UNMEASURED") :
+                                   cx_fmt(bytes, sizeof bytes, "%llu", r->bytes);
+        ok = !metric && !cx_fmt(row, sizeof row, "%s\t%d\t%s\t%s\t%d\t%s\t%d\n",
+                     classes[i], r->count, bytes, r->count || r->quarantined ? checks[i] : "-",
+                     r->post_quiet, post, r->quarantined) &&
             !sy_write_all(live_fd, row, strlen(row));
     }
-    const char *state = failures ? (total ? "PARTIAL" : "REFUSED") : "COMPLETE";
+    const char *state = failures ? (changed ? "PARTIAL" : "REFUSED") : "COMPLETE";
     if (ok) ok = !cx_fmt(row, sizeof row, "# outcome=%s\tversion=%s\trevision=%s\tfailed=%d\n",
                          state, destination->version, revision, failures) &&
         !sy_write_all(live_fd, row, strlen(row)) && !sy_fsync(live_fd);
@@ -470,10 +486,15 @@ static void remove_prerun(const char *name, const char *parent, const char *path
                cx_fmt(tomb, sizeof tomb, "%s/retired", q) || sy_rename(path, tomb)) {
         printf("PRUNE\tREFUSE(quarantine)\tprerun/%s\n", name);
         failures++;
-    } else if (sy_remove_all(tomb) || sy_rmdir(q)) {
+    } else if (sy_remove_all(tomb)) {
         printf("PRUNE\tREFUSE(partial-quarantine)\tprerun/%s\t%s\n", name, q);
+        live_quarantined(LIVE_PRERUN);
         failures++;
     } else {
+        if (sy_rmdir(q)) {
+            printf("PRUNE\tREFUSE(quarantine-dir-cleanup)\tprerun/%s\t%s\n", name, q);
+            failures++;
+        }
         live_deleted(LIVE_PRERUN, inv.bytes, 0);
         printf("PRUNE\tDELETED\tprerun/%s\tbytes=%lld\n", name, inv.bytes);
     }
@@ -1047,12 +1068,21 @@ static int refresh_complete_class(const char *snap, const char *path, const char
     return current == kind;
 }
 
+/* Fault injection can only turn a successful post-delete probe into refusal. */
+static int post_delete_quiet(void) {
+    if (!quiet_producers()) return 0;
+    const char *fault = sy_env("UNISACC_CACHE_RETAIN_POST_DELETE_FAULT");
+    return !fault || strcmp(fault, "refuse");
+}
+
 static void prune_snapshot(const char *snap, const char *path, const char *name,
                           const sy_stat_t *initial, const Release *destination, int kind) {
     sy_stat_t st;
     Inventory inv = {0};
     char relative[CAP], q[CAP], tomb[CAP];
     int complete = kind == SC_UNREFERENCED || kind == SC_PUBLISHED_OLD;
+    int live_kind = kind == SC_UNREFERENCED ? LIVE_UNREFERENCED :
+                    kind == SC_PUBLISHED_OLD ? LIVE_PUBLISHED : LIVE_STALE;
     if (complete && (!maintenance || !quiet_producers())) {
         printf("SNAP_PRUNE\tREFUSE(maintenance-not-quiet)\t%s\n", name);
         failures++;
@@ -1090,18 +1120,21 @@ static void prune_snapshot(const char *snap, const char *path, const char *name,
                cx_fmt(tomb, sizeof tomb, "%s/retired", q) || sy_rename(path, tomb)) {
         printf("SNAP_PRUNE\tREFUSE(quarantine)\t%s\n", name);
         failures++;
-    } else if (sy_remove_all(tomb) || sy_rmdir(q)) {
+    } else if (sy_remove_all(tomb)) {
         printf("SNAP_PRUNE\tREFUSE(partial-quarantine)\t%s\t%s\n", name, q);
+        live_quarantined(live_kind);
         failures++;
     } else {
+        if (sy_rmdir(q)) {
+            printf("SNAP_PRUNE\tREFUSE(quarantine-dir-cleanup)\t%s\t%s\n", name, q);
+            failures++;
+        }
         printf("SNAP_PRUNE\tDELETED\t%s\tbytes=%lld\n", name, inv.bytes);
-        int post_quiet = complete && quiet_producers();
+        int post_quiet = complete && post_delete_quiet();
         if (complete && !post_quiet) {
             printf("SNAP_PRUNE\tREFUSE(maintenance-changed-after-delete)\t%s\n", name);
             failures++;
         }
-        int live_kind = kind == SC_UNREFERENCED ? LIVE_UNREFERENCED :
-                        kind == SC_PUBLISHED_OLD ? LIVE_PUBLISHED : LIVE_STALE;
         live_deleted(live_kind, inv.bytes, post_quiet);
     }
 }
