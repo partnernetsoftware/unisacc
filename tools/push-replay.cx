@@ -6,6 +6,7 @@
 #pragma unisa use sys.sha
 #pragma unisa use sys.posix
 #pragma unisa use dv.procid
+#pragma unisa use dv.ownernorm
 #pragma unisa use sysx.reaper
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
@@ -27,6 +28,7 @@ static const char *worker,*syncer;
 static char branch_key[65], session_base[4300], session_ref[160];
 static char committer[2][4400];
 static const char *merge_owner;
+static const char *exact_ref, *exact_old;
 static int deadline_hit;
 typedef struct { char from[41], to[41]; } range_pair;
 static range_pair explicit_ranges[16];
@@ -735,6 +737,250 @@ static int refuse_nonfast_merge(const commits *owned) {
     return rc;
 }
 
+/* Exact-parent transport supports local bare endpoints. Every transport
+ * child starts with private Git metadata and a fixed environment. */
+static char ep_git[4500], ep_path[4096], ep_hook[4200];
+static char ep_owner_env[96], ep_integrator_env[96], ep_root_env[4200], ep_hook_env[4300], ep_home_env[4300];
+static char ep_hook_rc_path[4600], ep_hook_rc_env[4630];
+static const char *ep_hook_names[] = {
+    "UNISACC_DEVSVC_DIR", "DEVSVC_HOME", "DV_PIN_DIR", "PUSH_AUDIT_LOG", "PREPUSH_NOW", "TMPDIR"
+};
+static char ep_hook_forward[sizeof ep_hook_names / sizeof ep_hook_names[0]][4140];
+
+static int ep_capture_hook_env(void) {
+    for (size_t i = 0; i < sizeof ep_hook_names / sizeof ep_hook_names[0]; i++) {
+        const char *value = sy_env(ep_hook_names[i]);
+        if (value && (strlen(value) >= 4079 ||
+                      cx_fmt(ep_hook_forward[i], sizeof ep_hook_forward[i], "%s=%s", ep_hook_names[i], value)))
+            return 0;
+    }
+    return 1;
+}
+
+static int ep_call(char **sub, np_result *out) {
+    char *v[40] = {"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+                  "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+                  ep_owner_env, ep_integrator_env, ep_root_env, ep_hook_env, ep_home_env, ep_hook_rc_env};
+    int n = 12;
+    for (size_t i = 0; i < sizeof ep_hook_names / sizeof ep_hook_names[0]; i++)
+        if (ep_hook_forward[i][0]) v[n++] = ep_hook_forward[i];
+    v[n++] = "/usr/bin/git";
+    v[n++] = "--git-dir";
+    v[n++] = ep_git;
+    for (int i = 0; sub[i]; i++) {
+        if (n + 1 >= (int)(sizeof v / sizeof v[0])) return -1;
+        v[n++] = sub[i];
+    }
+    v[n] = 0;
+    return call(v, 0, out);
+}
+
+static int ep_ref(char value[41]) {
+    char *v[] = {"ls-remote", "--exit-code", "--refs", "--", ep_path, branch, 0};
+    np_result out = {0};
+    long n = strlen(branch);
+    int rc = ep_call(v, &out);
+    int ok = !rc && out.out && out.outn == 42 + n && out.out[40] == '\t' &&
+             !memcmp(out.out + 41, branch, n) && out.out[41 + n] == '\n';
+    if (ok) {
+        memcpy(value, out.out, 40);
+        value[40] = 0;
+        ok = oid(value);
+    }
+    np_free(&out);
+    return ok;
+}
+
+static int ep_write(const char *leaf, const char *data, int mode) {
+    char path[4600];
+    return !cx_fmt(path, sizeof path, "%s/%s", ep_git, leaf) &&
+           !sy_write_atomic(path, data, strlen(data), mode);
+}
+
+static int ep_mkdir(const char *leaf) {
+    char path[4600];
+    return !cx_fmt(path, sizeof path, "%s/%s", ep_git, leaf) && !sy_mkdir_all(path, 0700);
+}
+
+static int ep_remote_options(void) {
+    char *v[] = {"git", "config", "--name-only", "--get-regexp", "^remote\\.origin\\.", 0};
+    np_result r = {0};
+    int ok = !call(v, 0, &r) && r.out;
+    if (ok) {
+        for (const char *p = r.out, *end = p + r.outn; p < end;) {
+            const char *e = memchr(p, '\n', end - p);
+            if (!e || ((e - p != 17 || memcmp(p, "remote.origin.url", 17)) &&
+                      (e - p != 21 || memcmp(p, "remote.origin.pushurl", 21)) &&
+                      (e - p != 19 || memcmp(p, "remote.origin.fetch", 19)))) {
+                ok = 0; break;
+            }
+            p = e + 1;
+        }
+    }
+    np_free(&r);
+    return ok;
+}
+
+/* ls-remote checks fetch rewrites only. Reject any applicable second prefix
+ * even if the original remote had an explicit pushurl. */
+static const char *ep_second_rewrite(const char *url) {
+    char *v[] = {"git", "config", "--null", "--get-regexp",
+                 "^url\\..*\\.(insteadof|pushinsteadof)$", 0};
+    np_result r = {0};
+    int rc = call(v, 0, &r);
+    const char *why = 0;
+    if (rc == 1 && !r.outn && !r.errn) {
+        np_free(&r);
+        return 0;
+    }
+    if (rc || r.errn || !r.out || !r.outn) why = "exact-url-config-unavailable";
+    if (!why) {
+        for (const char *p = r.out, *end = p + r.outn; p < end;) {
+            const char *e = memchr(p, 0, end - p);
+            const char *nl = e ? memchr(p, '\n', e - p) : 0;
+            if (!nl || nl == p) { why = "exact-url-config-unavailable"; break; }
+            if (!strncmp(url, nl + 1, e - nl - 1)) { why = "exact-second-url-rewrite"; break; }
+            p = e + 1;
+        }
+    }
+    np_free(&r);
+    return why;
+}
+
+static const char *ep_prepare(const char *owner) {
+    static const char bridge[] =
+        "#!/bin/sh\n"
+        "unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX\n"
+        "cd \"$DEVSVC_EXACT_ROOT\" || exit 1\n"
+        "\"$DEVSVC_EXACT_HOOK\" \"$@\"\n"
+        "rc=$?\n"
+        "printf '%s\\n' \"$rc\" > \"$DEVSVC_EXACT_HOOK_RC\" || exit 1\n"
+        "exit \"$rc\"\n";
+    char url[4096], second[4096], objects[4200], alt[4300], raw_hook[4200];
+    char *get[] = {"git", "remote", "get-url", "--push", "--all", "origin", 0};
+    if (!ep_remote_options()) return "exact-remote-options-unsupported";
+    if (exact(get, 0, url, sizeof url) || !url[0] || strpbrk(url, "\r\n\t"))
+        return "exact-push-endpoint-unbound";
+    char *rewrite[] = {"git", "ls-remote", "--get-url", "--", url, 0};
+    if (exact(rewrite, 0, second, sizeof second) || strcmp(url, second))
+        return "exact-second-url-rewrite";
+    const char *rewrite_why = ep_second_rewrite(url);
+    if (rewrite_why) return rewrite_why;
+    const char *path = !strncmp(url, "file://", 7) ? url + 7 : url;
+    if (path[0] != '/' || strpbrk(path, "%?#") || sy_realpath(path, ep_path, sizeof ep_path) < 0)
+        return "exact-transport-unsupported";
+    char *hook_path[] = {"git", "rev-parse", "--path-format=absolute", "--git-path", "hooks/pre-push", 0};
+    sy_stat_t st;
+    if (exact(hook_path, 0, raw_hook, sizeof raw_hook) || raw_hook[0] != '/' ||
+        sy_realpath(raw_hook, ep_hook, sizeof ep_hook) < 0 ||
+        sy_lstat(ep_hook, &st) || st.kind != 'f' || !(st.mode & 0111))
+        return "exact-hook-unavailable";
+    char *obj[] = {"git", "rev-parse", "--path-format=absolute", "--git-path", "objects", 0};
+    const char *home = sy_env("HOME");
+    if (!home || home[0] != '/' || !ep_capture_hook_env() || exact(obj, 0, objects, sizeof objects) ||
+        objects[0] != '/' || strpbrk(objects, "\r\n") ||
+        cx_fmt(alt, sizeof alt, "%s\n", objects) ||
+        cx_fmt(ep_owner_env, sizeof ep_owner_env, "DEVSVC_OWNER=%s", owner) ||
+        cx_fmt(ep_integrator_env, sizeof ep_integrator_env, "UNISACC_INTEGRATOR=%s", sy_env_or("UNISACC_INTEGRATOR", "")) ||
+        cx_fmt(ep_root_env, sizeof ep_root_env, "DEVSVC_EXACT_ROOT=%s", root) ||
+        cx_fmt(ep_hook_env, sizeof ep_hook_env, "DEVSVC_EXACT_HOOK=%s", ep_hook) ||
+        cx_fmt(ep_home_env, sizeof ep_home_env, "HOME=%s", home))
+        return "exact-transport-context";
+    if (sy_mkdtemp(sy_tmpdir(), "exact-push-", ep_git, sizeof ep_git) ||
+        cx_fmt(ep_hook_rc_path, sizeof ep_hook_rc_path, "%s/hook.rc", ep_git) ||
+        cx_fmt(ep_hook_rc_env, sizeof ep_hook_rc_env, "DEVSVC_EXACT_HOOK_RC=%s", ep_hook_rc_path) ||
+        !ep_mkdir("objects/info") || !ep_mkdir("refs/heads") || !ep_mkdir("hooks") ||
+        !ep_write("HEAD", "ref: refs/heads/isolated\n", 0600) ||
+        !ep_write("config", "[core]\n bare = true\n", 0600) ||
+        !ep_write("objects/info/alternates", alt, 0600) ||
+        !ep_write("hooks/pre-push", bridge, 0700)) return "exact-private-transport";
+    char *bare[] = {"--git-dir", ep_path, "rev-parse", "--is-bare-repository", 0};
+    np_result r = {0};
+    int ok = !ep_call(bare, &r) && r.out && r.outn == 5 && !memcmp(r.out, "true\n", 5);
+    np_free(&r);
+    return ok ? 0 : "exact-transport-not-bare";
+}
+
+static int exact_local(const char *next) {
+    char observed[64], ref[256];
+    char *bv[] = {"git", "symbolic-ref", "--quiet", "HEAD", 0};
+    return !exact(bv, 0, ref, sizeof ref) && !strcmp(ref, branch) &&
+           read_ref(branch, observed) == 1 && !strcmp(observed, next);
+}
+
+static int ep_hook_refused(void) {
+    int64_t n = 0;
+    unsigned char *line = 0;
+    if (sy_read_file(ep_hook_rc_path, &line, &n, 4) || !line) return 0;
+    int rc = 0;
+    int64_t i = 0;
+    while (i < n && i < 3 && line[i] >= '0' && line[i] <= '9')
+        rc = rc * 10 + (line[i++] - '0');
+    int refused = i > 0 && i + 1 == n && line[i] == '\n' && rc > 0 && rc <= 255;
+    mm_free(line);
+    return refused;
+}
+
+static int exact_push(const char *owner) {
+    char parent[96], seen[41], spec[340], lease[340];
+    char *next = requested.id[0];
+    char *pv[] = {"git", "--no-replace-objects", "show", "-s", "--format=%P", next, 0};
+    if (exact(pv, 0, parent, sizeof parent) || strcmp(exact_old, parent) || !exact_local(next)) {
+        puts("GIT_PUSH_REFUSE\treason=exact-local-parent-or-tip");
+        return 1;
+    }
+    char *freeze[] = {"git", "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-only",
+                      "-r", (char *)exact_old, next, "--", "build/freeze.tsv", 0};
+    np_result fr = {0};
+    int forbidden = call(freeze, 0, &fr) || fr.outn;
+    np_free(&fr);
+    if (forbidden) {
+        puts("GIT_PUSH_REFUSE\treason=exact-freeze-write-needs-renewal-route");
+        return 1;
+    }
+    const char *why = ep_prepare(owner);
+    if (why) { printf("GIT_PUSH_REFUSE\treason=%s\n", why); return 1; }
+    if (!ep_ref(seen) || !exact_local(next)) {
+        puts("GIT_PUSH_REFUSE\treason=exact-ref-unverified");
+        return 1;
+    }
+    if (!strcmp(seen, next)) {
+        printf("GIT_PUSH\trc=0\tcommit=%s\tattempts=0\tmode=exact-parent\n", next);
+        return 0;
+    }
+    if (strcmp(seen, exact_old)) {
+        printf("GIT_PUSH_REFUSE\treason=exact-remote-moved\tobserved=%s\n", seen);
+        return 1;
+    }
+    if (cx_fmt(spec, sizeof spec, "%s:%s", next, branch) ||
+        cx_fmt(lease, sizeof lease, "--force-with-lease=%s:%s", branch, exact_old)) return 2;
+    char *push[] = {"push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", lease,
+                    "--", ep_path, spec, 0};
+    np_result r = {0};
+    int rc = ep_call(push, &r);
+    char stale[440];
+    int rejected = rc == 1 && r.out && !cx_fmt(stale, sizeof stale, "\n!\t%s\t[rejected] (stale info)\n", spec) &&
+                   strstr(r.out, stale);
+    if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    np_free(&r);
+    int observed = ep_ref(seen);
+    if (observed && !strcmp(seen, next)) {
+        printf("GIT_PUSH\trc=0\tcommit=%s\tattempts=1\tmode=exact-parent\n", next);
+        return 0;
+    }
+    if (observed && rejected) {
+        printf("GIT_PUSH_REFUSE\treason=exact-remote-moved\tobserved=%s\n", seen);
+        return 1;
+    }
+    if (observed && rc && !strcmp(seen, exact_old) && ep_hook_refused()) {
+        puts("GIT_PUSH_REFUSE\treason=exact-pre-push-hook");
+        return 1;
+    }
+    printf("GIT_PUSH_UNKNOWN\treason=exact-remote-not-verified\tcommit=%s\tpush_rc=%d\n", next, rc);
+    return 1;
+}
+
 static int run_push(void) {
     char spec[520],remote[64]="",current[64]="",original[64],journal[360];
     unsigned pid = (unsigned)sy_pid();
@@ -815,11 +1061,21 @@ int main(int argc, char **argv) {
     worker=argv[2];syncer=argv[3];
     if (getenv("GIT_DIR")||getenv("GIT_WORK_TREE")||getenv("GIT_INDEX_FILE")||getenv("GIT_OBJECT_DIRECTORY"))
         return 2;
+    char push_owner[64] = "";
     int start = 5;
     while (start < argc && argv[start][0] == '-') {
         if (tx_eqz(argv[start], "--merge-owner") && start + 1 < argc) {
             if (strlen(argv[start + 1]) != 64 || strspn(argv[start + 1], "0123456789abcdef") != 64) return 2;
             merge_owner = argv[start + 1];
+            start += 2;
+        } else if (tx_eqz(argv[start], "--exact-parent") && start + 2 < argc) {
+            if (exact_ref || strncmp(argv[start + 1], "refs/heads/", 11) ||
+                !oid(argv[start + 2])) return 2;
+            exact_ref = argv[start + 1];
+            exact_old = argv[start + 2];
+            start += 3;
+        } else if (tx_eqz(argv[start], "--push-owner") && start + 1 < argc) {
+            if (push_owner[0] || !norm_owner(argv[start + 1], push_owner, sizeof push_owner)) return 2;
             start += 2;
         } else if (tx_eqz(argv[start], "--from-receipt")) {
             from_receipt = 1;
@@ -834,6 +1090,7 @@ int main(int argc, char **argv) {
             start += 2;
         } else return 2;
     }
+    if (push_owner[0] && sy_setenv("DEVSVC_OWNER", push_owner, 1)) return 2;
     requested.n=argc-start;
     if (requested.n < 1) return 2;
     if (requested.n > OWN_MAX) {
@@ -861,6 +1118,16 @@ int main(int argc, char **argv) {
     char top[4096];
     if (exact(read_branch, 0, branch, sizeof branch) ||
         strncmp(branch,"refs/heads/",11)||exact(read_top,0,top,sizeof top)||!tx_eqz(root,top))return 2;
+    if (exact_ref) {
+        if (!push_owner[0] || merge_owner || from_receipt || nexplicit || requested.n != 1 ||
+            strcmp(branch, exact_ref) || !strcmp(exact_old, requested.id[0])) return 2;
+        int status = exact_push(push_owner);
+        if (ep_git[0]) {
+            end_ns = cleanup_ns;
+            if (remove_tree(ep_git)) fprintf(stderr, "PUSH_REPLAY_NOTE\tcleanup=%s\n", ep_git);
+        }
+        return status;
+    }
     char *verify[]={"git","cat-file","-t",requested.id[requested.n-1],0};char kind[32];
     if (exact(verify,0,kind,sizeof kind)||!tx_eqz(kind,"commit")) {
         puts("PUSH_REPLAY_REFUSE\treason=owned-commit-not-found");

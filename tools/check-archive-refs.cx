@@ -18,10 +18,53 @@
 #pragma unisa use sys.posix
 #pragma unisa use sys.env
 #pragma unisa use sysx.run
+#pragma unisa use cxlib.genkit
 
 #define CAP (1L << 16)
 static char out[CAP];
 static int failed, rows, live_rows;
+static struct history_row { const char *path; int seen; } history[512];
+static int history_count;
+
+static int history_load(void) {
+    size_t size = 0;
+    char *data = cx_read("build/archive-refs-exempt.tsv", &size);
+    const char *header = "class\tpath\treason\tevidence\n";
+    size_t width = strlen(header);
+    if (!data || size < width || memcmp(data, header, width) || !gk_tracked_load(".")) return 1;
+    for (char *p = data + width; *p;) {
+        char *end = strchr(p, '\n');
+        if (!end || history_count == 512) return 1;
+        *end = 0;
+        char *path = strchr(p, '\t');
+        if (!path || path == p) return 1;
+        *path = 0;
+        char *reason = strchr(++path, '\t');
+        if (!reason || reason == path) return 1;
+        *reason++ = 0;
+        if ((!strncmp(path, "tools/", 6) && (strcmp(p, "historical-identity-data") ||
+             strcmp(path, "tools/archive-refs-identity.tsv"))) || !strncmp(path, "cx/", 3) ||
+             !strncmp(path, "src/", 4) ||
+             (!strncmp(path, "tests/", 6) && strcmp(path, "tests/waivers-0.0.43.tsv"))) return 1;
+        char *evidence = strchr(reason, '\t');
+        if (!evidence || evidence == reason || !evidence[1] ||
+            strchr(evidence + 1, '\t') || !gk_tracked_has(path) || !gk_tracked_has(evidence + 1)) return 1;
+        if (history_count && strcmp(history[history_count - 1].path, path) >= 0) return 1;
+        history[history_count++].path = path;
+        p = end + 1;
+    }
+    return 0;
+}
+
+static int history_reference(const char *path) {
+    for (int i = 0; i < history_count; i++) {
+        if (!strcmp(history[i].path, path)) {
+            history[i].seen = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /* A match at C is the archived home when the text just before it is
    "archive/<one-level-dir>/" and that directory exists in the tree. The
@@ -53,10 +96,11 @@ static int git(char **av) {
     if (pid < 0) return -1;
     while (n < CAP - 1 && (r = sy_read(ofd, out + n, CAP - 1 - n)) > 0) n += r;
     out[n] = 0;
-    while (sy_read(ofd, junk, sizeof junk) > 0) {}
+    int overflow = 0;
+    while (sy_read(ofd, junk, sizeof junk) > 0) overflow = 1;
     while (sy_read(efd, junk, sizeof junk) > 0) {}
     sy_close(ofd); sy_close(efd);
-    if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return -1;
+    if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex || overflow) return -1;
     return code;
 }
 
@@ -121,6 +165,7 @@ int main(void) {
     long mn = 0;
     char *m = cx_read("archive/ARCHIVE.tsv", &mn);
     if (!m) { printf("FAIL\tarchive-refs.manifest-missing\nARCHIVE_REFS\tfailed=1\n"); return 1; }
+    if (history_load()) { printf("FAIL\tarchive-refs.history-table-invalid\nARCHIVE_REFS\tfailed=1\n"); return 1; }
     long at = 0;
     while (at < mn) {
         long e = at; while (e < mn && m[e] != '\n') e++;
@@ -133,38 +178,38 @@ int main(void) {
             p[pl] = 0;
             rows++;
             char *a1b[4]; a1b[0] = "ls-files"; a1b[1] = "--"; a1b[2] = p; a1b[3] = 0;
-            git(a1b);
+            if (git(a1b)) { printf("FAIL\tarchive-refs.git-ls-files\t%s\n", p); return 1; }
             int still = out[0] != 0;
             /* -n: every matching line, so an archive/<path> mention (the new home) is told apart from
                a live reference, and every file is judged, not only the first git lists. */
             /* ujs/ is the paper-B lane's own tree (AGENTS.md lane ownership); its notes are not live unisacc files */
             char *a2[12]; a2[0] = "grep"; a2[1] = "-n"; a2[2] = "-F"; a2[3] = p;
             a2[4] = "--"; a2[5] = "."; a2[6] = ":!archive"; a2[7] = ":!out"; a2[8] = ":!work"; a2[9] = ":!ujs"; a2[10] = 0;
-            git(a2);
+            int grep_rc = git(a2);
+            if (grep_rc != 0 && grep_rc != 1) {
+                printf("FAIL\tarchive-refs.git-grep\t%s\n", p);
+                return 1;
+            }
             char who[512]; who[0] = 0;
             int refd = 0; long q = 0, pn = tx_len(p, 512);
-            while (out[q] && !refd) {
+            while (out[q]) {
                 long ls = q, le = q; while (out[le] && out[le] != '\n') le++;
                 long fe = ls; while (fe < le && out[fe] != ':') fe++;
                 long fl = fe - ls < 511 ? fe - ls : 511, k;
                 char f[512]; for (k = 0; k < fl; k++) f[k] = out[ls + k]; f[fl] = 0;
-                /* ignore audit artifacts and dated notes that name every path by design */
-                int exempt = tx_eqz(f, "build/pkg-gaps.tsv") || tx_prefix(f, fl, "archive/", 8) || tx_prefix(f, fl, "out/", 4) ||
-                             tx_prefix(f, fl, "plans/tools-inventory-", 22) || tx_prefix(f, fl, "docs/sweep/", 11) || tx_prefix(f, fl, "ujs/archive/", 12) ||
-                             tx_eqz(f, "plans/release-0.0.43.md") ||
-                             tx_eqz(f, "tests/waivers-0.0.43.tsv") ||   /* 0.0.43 已发布版的豁免记录 */
-                             tx_eqz(f, "plans/defects-c43.md") || tx_eqz(f, "plans/identity-inventory-2026-11-02.md") ||
-                             tx_eqz(f, "plans/materials-inventory-2026-11-02.md") ||
-                             /* release plans and dated notes that predate an archive move keep the path as history */
-                             tx_prefix(f, fl, "plans/v0.0.44", 13) || tx_prefix(f, fl, "plans/w5-patches/", 17);
-                if (!exempt) {   /* a live hit unless every occurrence on the line is the archive/<dir>/ form */
+                if (!tx_prefix(f, fl, "archive/", 8) && !tx_prefix(f, fl, "out/", 4) &&
+                    !tx_prefix(f, fl, "ujs/archive/", 12)) {
                     long c;
                     for (c = fe; c + pn <= le; c++) {
                         if (memcmp(out + c, p, (size_t)pn)) continue;
                         if (archived_at(c)) continue;
-                        refd = 1; break;
+                        if (!history_reference(f) && !refd) {
+                            refd = 1;
+                            for (k = 0; k < fl; k++) who[k] = f[k];
+                            who[fl] = 0;
+                        }
+                        break;
                     }
-                    if (refd) { for (k = 0; k < fl; k++) who[k] = f[k]; who[fl] = 0; }
                 }
                 q = out[le] ? le + 1 : le;
             }
@@ -176,6 +221,10 @@ int main(void) {
         at = e + 1;
     }
     free(m);
+    for (int i = 0; i < history_count; i++) if (!history[i].seen) {
+        printf("FAIL\tarchive-refs.history-stale\t%s\n", history[i].path);
+        failed++;
+    }
     printf("ARCHIVE_REFS\trows=%d\tlive_references=%d\tfailed=%d\n", rows, live_rows, failed);
     return failed ? 1 : 0;
 }

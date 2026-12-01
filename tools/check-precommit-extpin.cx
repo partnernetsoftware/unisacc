@@ -1,0 +1,191 @@
+/* tools/check-precommit-extpin.cx -- real fixtures for U5 precommit staged-tree ext-pin gate v4.
+ *
+ *   cx tools/check-precommit-extpin.cx -- [ROOT]
+ *
+ * Copies all three pinned packages (argx, sqlite, tsvx) and their manifests into a temp git repo:
+ *   1. Clean staged ext/sqlite/db.cx (differs from baseline commit) -> actually invokes validator -> rc=0;
+ *   2. Zero-OID staged with CLEAN worktree restored -> proves gate reads staged index bytes -> rc!=0;
+ *   3. 1-byte sqlite mirror drift staged with CLEAN worktree restored -> package=sqlite mirror-digest-mismatch;
+ *   4. Bad schema staged with CLEAN worktree restored -> invalid-pin-row. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static int copy_f(const char *src, const char *dst, int mode) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(src, &b, &n, 4194304) < 0 || !b) { if (b) mm_free(b); return -1; }
+    int rc = sy_write_file(dst, b, n, mode);
+    mm_free(b);
+    return rc;
+}
+
+static int copy_rel(const char *root, const char *base, const char *rel, int mode) {
+    char s[4400], d[4400];
+    if (cx_fmt(s, sizeof s, "%s/%s", root, rel) || cx_fmt(d, sizeof d, "%s/%s", base, rel)) return -1;
+    return copy_f(s, d, mode);
+}
+
+static int run_pc(const char *repo, const char *root, const char *scratch, char *out, int ocap) {
+    char cmd[8192];
+    char *av[6];
+    int cut = 0;
+    char source[4400];
+    const char *entry = sy_env("EXTPIN_FIXTURE_PRECOMMIT");
+    if (!entry && cx_fmt(source, sizeof source, "%s/tools/precommit.cx", root)) return 2;
+    if (!entry) entry = source;
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && env -u UNISACC_SNAPSHOT_ROOT -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE "
+               "./tools/bound 45 sh ./unisacc.com '%s' -- --snapshot-root '%s' --git-dir '%s/.git' "
+               "--index '%s/.git/index' --scratch-dir '%s' 2>&1", repo, entry, repo, repo, repo, scratch)) return 2;
+    av[0] = "timeout"; av[1] = "50"; av[2] = "sh"; av[3] = "-c"; av[4] = cmd; av[5] = 0;
+    out[0] = 0;
+    int rc = sy_run(av, out, ocap, &cut);
+    return cut ? 2 : rc;
+}
+
+static int git_stage(const char *repo, const char *rel) {
+    char *av[8];
+    char out[256];
+    int cut = 0;
+    av[0] = "timeout"; av[1] = "10"; av[2] = "git"; av[3] = "-C"; av[4] = (char *)repo;
+    av[5] = "add"; av[6] = (char *)rel; av[7] = 0;
+    return sy_run(av, out, sizeof out, &cut);
+}
+
+int main(int argc, char **argv) {
+    const char *raw_root = (argc >= 2 && argv[1][0]) ? argv[1] : ".";
+    char root[4096], parent[4400], base[4400], scratch[4400], dp[4400], dd[4400], sp[4400], sd[4400], p[4400], out[16384];
+    int asserts = 0, failed = 0, rc;
+    static const char *rels[] = {
+        "build/ext-package-pins.tsv",
+        "build/ext-package-files/argx.tsv",
+        "build/ext-package-files/sqlite.tsv",
+        "build/ext-package-files/tsvx.tsv",
+        "ext/argx/args.cx",
+        "ext/sqlite/db.cx",
+        "ext/tsvx/merge3.cx",
+        "ext/tsvx/read.cx",
+        "ext/tsvx/table.cx",
+        "tools/ext-package-pin.cx",
+        0
+    };
+
+    if (raw_root[0] == '/') {
+        if (cx_fmt(root, sizeof root, "%s", raw_root)) return 2;
+    } else {
+        char cwd[3000];
+        if (sy_cwd(cwd, sizeof cwd) != 0) return 2;
+        if (tx_eqz(raw_root, ".")) { if (cx_fmt(root, sizeof root, "%s", cwd)) return 2; }
+        else { if (cx_fmt(root, sizeof root, "%s/%s", cwd, raw_root)) return 2; }
+    }
+
+    if (sy_mkdtemp(sy_tmpdir(), "pc-extpin-chk-", parent, sizeof parent) != 0 ||
+        cx_fmt(base, sizeof base, "%s/repo", parent) || cx_fmt(scratch, sizeof scratch, "%s/scratch", parent) ||
+        sy_mkdir_all(base, 0700) || sy_mkdir_all(scratch, 0700) ||
+        cx_fmt(sp, sizeof sp, "%s/build/ext-package-pins.tsv", root) ||
+        cx_fmt(sd, sizeof sd, "%s/ext/sqlite/db.cx", root) ||
+        cx_fmt(dp, sizeof dp, "%s/build/ext-package-pins.tsv", base) ||
+        cx_fmt(dd, sizeof dd, "%s/ext/sqlite/db.cx", base)) return 2;
+
+    if (cx_fmt(p, sizeof p, "%s/build/ext-package-files", base)) return 2; sy_mkdir_all(p, 0700);
+    if (cx_fmt(p, sizeof p, "%s/ext/argx", base)) return 2; sy_mkdir_all(p, 0700);
+    if (cx_fmt(p, sizeof p, "%s/ext/sqlite", base)) return 2; sy_mkdir_all(p, 0700);
+    if (cx_fmt(p, sizeof p, "%s/ext/tsvx", base)) return 2; sy_mkdir_all(p, 0700);
+    if (cx_fmt(p, sizeof p, "%s/tools", base)) return 2; sy_mkdir_all(p, 0700);
+
+    for (int i = 0; rels[i]; i++) {
+        if (copy_rel(root, base, rels[i], 0644) < 0) { sy_remove_all(parent); return 2; }
+    }
+
+    /* Commit baseline with a 1-byte placeholder in ext/sqlite/db.cx so Case 1 staging clean db.cx
+     * produces a non-empty git diff --cached and genuinely invokes ext_pin_staged_gate. */
+    {
+        char cmd[8192];
+        char *av[6];
+        int cut = 0;
+        if (sy_write_file(dd, "/* baseline */\n", 15, 0644) < 0 ||
+            cx_fmt(cmd, sizeof cmd,
+                   "git -C '%s' init -q -b main && ln -sfn '%s/unisacc.com' '%s/unisacc.com' && "
+                   "ln -sfn '%s/cx' '%s/cx' && ln -sfn '%s/cxroot.tsv' '%s/cxroot.tsv' && "
+                   "ln -sfn '%s/tools/bound' '%s/tools/bound' && ln -sfn '%s/tools/bound.c' '%s/tools/bound.c' && "
+                   "ln -sfn '%s/tools/cxlib' '%s/tools/cxlib' && ln -sfn '%s/tools/sys' '%s/tools/sys' && "
+                   "ln -sfn '%s/tools/mem' '%s/tools/mem' && ln -sfn '%s/tools/text' '%s/tools/text' && "
+                   "git -C '%s' add build ext tools/ext-package-pin.cx && "
+                   "git -C '%s' -c user.name=test -c user.email=test@example.com commit -qm baseline",
+                   base, root, base, root, base, root, base, root, base, root, base,
+                   root, base, root, base, root, base, root, base, base, base)) {
+            sy_remove_all(parent);
+            return 2;
+        }
+        av[0] = "timeout"; av[1] = "15"; av[2] = "sh"; av[3] = "-c"; av[4] = cmd; av[5] = 0;
+        if (sy_run(av, out, sizeof out, &cut) != 0) { fputs(out, stderr); sy_remove_all(parent); return 2; }
+    }
+
+    /* 1. Clean staged ext/sqlite/db.cx (all 3 packages valid) -> reaches validator -> rc=0 */
+    copy_f(sd, dd, 0644);
+    git_stage(base, "ext/sqlite/db.cx");
+    rc = run_pc(base, root, scratch, out, sizeof out);
+    asserts++;
+    if (rc != 0 || !tx_contains(out, tx_len(out, sizeof out), "blocked=0", 9) ||
+        !tx_contains(out, tx_len(out, sizeof out), "EXT_PIN_STAGED\tstatus=PASS\t", 27)) {
+        failed++; printf("FAIL\tprecommit-extpin-clean-staged\trc=%d\n%s", rc, out);
+    } else printf("PASS\tprecommit-extpin-clean-staged\n");
+
+    /* 2. All-zero OID staged + CLEAN worktree restored -> proves gate reads staged index bytes */
+    {
+        const char *z = "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\nsqlite\tcx-pkgs\t0000000000000000000000000000000000000000\tpkgs/sqlite\text/sqlite\t4d200845e6337c3a6ff5f99f36de6b22df2225a5e9018d09b27ce9af71007156\tchain\n";
+        sy_write_file(dp, z, tx_len(z, 512), 0644);
+        git_stage(base, "build/ext-package-pins.tsv");
+        copy_f(sp, dp, 0644); /* restore CLEAN worktree while index stays BAD */
+        rc = run_pc(base, root, scratch, out, sizeof out);
+        asserts++;
+        if (rc == 0 || !tx_contains(out, tx_len(out, sizeof out), "gate=ext-pin", 12) ||
+            !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-pin-row", 22)) {
+            failed++; printf("FAIL\tprecommit-extpin-zero-oid-staged\trc=%d\n%s", rc, out);
+        } else printf("PASS\tprecommit-extpin-zero-oid-staged\n");
+        git_stage(base, "build/ext-package-pins.tsv");
+    }
+
+    /* 3. 1-byte sqlite mirror drift staged + CLEAN worktree restored -> package=sqlite mirror-digest-mismatch */
+    {
+        unsigned char *b = 0; int64_t n = 0;
+        if (sy_read_file(dd, &b, &n, 4194304) == 0 && b && n > 0) {
+            b[0] = (unsigned char)(b[0] ^ 1);
+            sy_write_file(dd, b, n, 0644);
+            mm_free(b);
+        }
+        git_stage(base, "ext/sqlite/db.cx");
+        copy_f(sd, dd, 0644); /* restore CLEAN worktree while index stays DRIFTED */
+        rc = run_pc(base, root, scratch, out, sizeof out);
+        asserts++;
+        if (rc == 0 || !tx_contains(out, tx_len(out, sizeof out), "gate=ext-pin", 12) ||
+            !tx_contains(out, tx_len(out, sizeof out), "reason=mirror-digest-mismatch", 29) ||
+            !tx_contains(out, tx_len(out, sizeof out), "package=sqlite", 14)) {
+            failed++; printf("FAIL\tprecommit-extpin-digest-drift-staged\trc=%d\n%s", rc, out);
+        } else printf("PASS\tprecommit-extpin-digest-drift-staged\n");
+        git_stage(base, "ext/sqlite/db.cx");
+    }
+
+    /* 4. Bad schema (3 cols) staged + CLEAN worktree restored -> invalid-pin-row */
+    {
+        const char *bad = "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\nsqlite\tcx-pkgs\tbad\n";
+        sy_write_file(dp, bad, tx_len(bad, 512), 0644);
+        git_stage(base, "build/ext-package-pins.tsv");
+        copy_f(sp, dp, 0644); /* restore CLEAN worktree while index stays BAD */
+        rc = run_pc(base, root, scratch, out, sizeof out);
+        asserts++;
+        if (rc == 0 || !tx_contains(out, tx_len(out, sizeof out), "gate=ext-pin", 12) ||
+            !tx_contains(out, tx_len(out, sizeof out), "reason=invalid-pin-row", 22)) {
+            failed++; printf("FAIL\tprecommit-extpin-bad-schema-staged\trc=%d\n%s", rc, out);
+        } else printf("PASS\tprecommit-extpin-bad-schema-staged\n");
+        git_stage(base, "build/ext-package-pins.tsv");
+    }
+
+    if (sy_remove_all(parent)) return 2;
+    printf("PRECOMMIT_EXTPIN_CHECK\tassertions=%d\tfailed=%d\n", asserts, failed);
+    return failed ? 1 : 0;
+}

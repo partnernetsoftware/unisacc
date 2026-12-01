@@ -1,0 +1,441 @@
+/* tools/check-snapmanifest.cx -- V16-P2b-a1 snapmanifest unit checks (U01..U10) under a hard-bounded 25 s worker. */
+#pragma cx use cxlib.snapmanifest
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.poll
+#pragma cx use sys.sha
+#pragma cx use sys.time
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+
+static int checks, failed;
+static void ck(int ok, const char *name) {
+    checks++;
+    printf("%s\tpragma-snapshot.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) failed++;
+}
+
+static int cs_chmod_tree(const char *root, const char **dirs, int nd, const char **files, int nf, int skip_idx, int fm, int dm) {
+    char p[4096];
+    int err = 0;
+    if (dm == 0700) {
+        if (sy_chmod(root, dm)) err = 1;
+        for (int i = 0; i < nd; i++)
+            if (cx_fmt(p, sizeof p, "%s/%s", root, dirs[i]) || sy_chmod(p, dm)) err = 1;
+    }
+    for (int i = 0; i < nf; i++)
+        if (i != skip_idx && (cx_fmt(p, sizeof p, "%s/%s", root, files[i]) || sy_chmod(p, fm))) err = 1;
+    if (dm != 0700) {
+        for (int i = nd - 1; i >= 0; i--)
+            if (cx_fmt(p, sizeof p, "%s/%s", root, dirs[i]) || sy_chmod(p, dm)) err = 1;
+        if (sy_chmod(root, dm)) err = 1;
+    }
+    return err;
+}
+static int cs_put(const char *root, const char *rel, const void *b, long n) {
+    char p[4096], d[4096];
+    if (cx_fmt(p, sizeof p, "%s/%s", root, rel)) return 1;
+    const char *sl = strrchr(p, '/');
+    if (sl && (size_t)(sl - p) < sizeof d) {
+        mm_copy(d, sizeof d, p, sl - p); d[sl - p] = 0;
+        if (sy_mkdir_all(d, 0700)) return 1;
+    }
+    (void)sy_chmod(p, 0600);
+    return sy_write_file(p, b, n, 0600);
+}
+static int cs_emit_man(const char *root, const char *mpath, const char **paths, const int *kinds, int n, char sha_out[65]) {
+    char buf[16384], p[4096], lbuf[512], sha[65];
+    int off = snprintf(buf, sizeof buf, "SNAPSHOT_MANIFEST\t1\t0123456789abcdef0123456789abcdef01234567\tfedcba9876543210fedcba9876543210fedcba98\nmode\ttype\toid\tsha256\tsize\tpath\n");
+    for (int i = 0; i < n; i++) {
+        if (cx_fmt(p, sizeof p, "%s/%s", root, paths[i])) return 1;
+        if (kinds[i] == 2) {
+            long sz = sy_readlink(p, lbuf, sizeof lbuf);
+            if (sz < 0 || sy_sha256_any_hex(lbuf, sz, sha)) return 1;
+            off += snprintf(buf + off, sizeof buf - (size_t)off, "120000\tsymlink\t1111111111111111111111111111111111111111\t%s\t%ld\t%s\n", sha, sz, paths[i]);
+        } else {
+            unsigned char *b = 0; int64_t rn = 0;
+            if (sy_read_file(p, &b, &rn, 1L << 20) || !b || sy_sha256_any_hex(b, (long)rn, sha)) { mm_free(b); return 1; }
+            mm_free(b);
+            off += snprintf(buf + off, sizeof buf - (size_t)off, "%s\tblob\t2222222222222222222222222222222222222222\t%s\t%lld\t%s\n", kinds[i] ? "100755" : "100644", sha, (long long)rn, paths[i]);
+        }
+    }
+    return sy_write_file(mpath, buf, off, 0600) || sy_sha256_any_hex(buf, off, sha_out);
+}
+static int cs_allow(const char *ap, const char *rel, const char *body, char asha[65]) {
+    char bsha[65], txt[512];
+    if (sy_sha256_any_hex(body, (long)strlen(body), bsha)) return 1;
+    int n = snprintf(txt, sizeof txt, "path\tsha256\treason\n%s\t%s\tdedicated snapshot negative\n", rel, bsha);
+    return sy_write_file(ap, txt, n, 0600) || sy_sha256_any_hex(txt, n, asha);
+}
+typedef struct { uint64_t bytes; int eofs; } CsTreeCount;
+static int cs_count_cb(int entry_idx, const SmEntry *e, const unsigned char *chunk, long n, int is_eof, void *ud) {
+    CsTreeCount *c = (CsTreeCount *)ud;
+    (void)entry_idx; (void)e; (void)chunk;
+    if (is_eof) c->eofs++; else if (n > 0) c->bytes += (uint64_t)n;
+    return 0;
+}
+typedef struct { int calls; } CsSleepRaw;
+static int cs_sleep_raw_cb(const unsigned char *buf, long n, void *ud) {
+    CsSleepRaw *c = (CsSleepRaw *)ud;
+    (void)buf; (void)n;
+    if (c->calls++ == 0) (void)sy_poll(0, 0, 70);
+    return 0;
+}
+typedef struct { int chunks, eofs; } CsSleepTree;
+static int cs_sleep_tree_cb(int entry_idx, const SmEntry *e, const unsigned char *chunk, long n, int is_eof, void *ud) {
+    CsSleepTree *c = (CsSleepTree *)ud;
+    (void)entry_idx; (void)e; (void)chunk; (void)n;
+    if (is_eof) c->eofs++;
+    else if (c->chunks++ == 0) (void)sy_poll(0, 0, 70);
+    return 0;
+}
+static int cs_verify_refuse(const char *man, const char *snap, const char *want_why, long deadline_ms) {
+    SmManifest m = {0}; char why[128] = {0}, det[512] = {0};
+    int rc = sm_load(man, &m, deadline_ms, why, sizeof why, det, sizeof det);
+    if (!rc) rc = sm_verify_tree(&m, snap, 0, 0, deadline_ms, why, sizeof why, det, sizeof det);
+    sm_free(&m);
+    return rc == 2 && !strcmp(why, want_why);
+}
+
+static int cs_worker_run(const char *tmp, long deadline_ms) {
+    static const char *paths[11] = {
+        "data/blob.bin", "release/ci/apecore.cx", "release/ci/capsulezip.cx", "release/ci/json.cx",
+        "release/ci/seal-bind.cx", "release/ci/validate-manifest.cx", "src/clean.cx", "src/hdr.h",
+        "tests/cases/pragma-by-name-legacy-snap.cx", "tools/exec.cx", "tools/link.cx"
+    };
+    static const int kinds[11] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2};
+    static const char *dirs[7] = {"data", "release", "release/ci", "src", "tests", "tests/cases", "tools"};
+    const char *mod = "#pragma cx dock\nint main(void){return 0;}\n", *hdr = "int hdr_ok = 1;\n", *neg = "#pragma unisa\n";
+    const char bin[4] = {0, 1, 2, (char)0xff};
+    char snap[600], man[600], alw[600], fifo[600], lnk[600], sfile[600], msha[65], asha[65], p[640];
+    if (cx_fmt(snap, sizeof snap, "%s/snap", tmp) || cx_fmt(man, sizeof man, "%s/m.tsv", tmp) ||
+        cx_fmt(alw, sizeof alw, "%s/a.tsv", tmp) || cx_fmt(fifo, sizeof fifo, "%s/in.fifo", tmp) ||
+        cx_fmt(lnk, sizeof lnk, "%s/in.lnk", tmp) || cx_fmt(sfile, sizeof sfile, "%s/sha.bin", tmp) ||
+        sy_mkdir_all(snap, 0700)) { ck(0, "U00-prepare"); return 1; }
+    int bad = cs_put(snap, paths[0], bin, 4) || cs_put(snap, paths[7], hdr, (long)strlen(hdr)) ||
+              cs_put(snap, paths[8], neg, (long)strlen(neg)) || cs_put(snap, paths[9], mod, (long)strlen(mod));
+    for (int i = 1; i <= 6 && !bad; i++) bad = cs_put(snap, paths[i], mod, (long)strlen(mod));
+    if (bad || cx_fmt(p, sizeof p, "%s/tools/link.cx", snap) || sy_symlink("../src/clean.cx", p) ||
+        cs_emit_man(snap, man, paths, kinds, 11, msha) || cs_allow(alw, paths[8], neg, asha)) {
+        ck(0, "U00-prepare");
+        (void)sy_remove_all(tmp);
+        return 1;
+    }
+    /* U01..U06: non-blocking open, O_NONBLOCK retention, deadlines, streaming SHA-256 boundaries */
+    int mk_ok = !sy_mkfifo(fifo, 0600);
+    unsigned char *ub = 0; int64_t ulen = 0;
+    ck(mk_ok && sm_read_file_bounded(fifo, 0, &ub, &ulen, 4096, deadline_ms) < 0 && !ub, "U01-read-bounded-fifo-nonblock");
+    ck(sm_read_file_bounded(man, 0, &ub, &ulen, 1L << 20, 1) == -ETIMEDOUT && !ub, "U02-read-bounded-expired-deadline");
+    int sym_ok = !sy_symlink(man, lnk);
+    ck(mk_ok && sym_ok && sm_open_file_nofollow(fifo, 1) < 0 && sm_open_file_nofollow(lnk, 1) == -ELOOP, "U03-open-nofollow-fifo-and-symlink");
+    int hfd = sm_open_file_nofollow(man, 1), hfl = hfd >= 0 ? fcntl(hfd, F_GETFL) : -1;
+    char hsha[65];
+    ck(hfd >= 0 && hfl >= 0 && (hfl & O_NONBLOCK) != 0 &&
+       sm_hash_fd(hfd, 0, hsha, 1) == -ETIMEDOUT &&
+       !sm_hash_fd(hfd, 0, hsha, deadline_ms) && !strcmp(hsha, msha), "U04-hash-fd-nonblock-deadline-and-digest");
+    if (hfd >= 0) sy_close(hfd);
+    SmManifest um = {0}; SmAllowlist ua = {0};
+    char uwhy[128] = {0}, udet[512] = {0};
+    int u5_m = sm_load(man, &um, 1, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "batch-deadline-exceeded");
+    sm_free(&um);
+    int u5_ok = !sm_load(man, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) && !strcmp(um.manifest_sha, msha);
+    uwhy[0] = 0;
+    int u5_a = u5_ok && sm_load_allowlist(alw, &um, &ua, 1, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "batch-deadline-exceeded");
+    uwhy[0] = 0;
+    int u5_t = u5_ok && sm_verify_tree(&um, snap, 0, 0, 1, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "batch-deadline-exceeded");
+    sm_free_allowlist(&ua); sm_free(&um);
+    ck(u5_m && u5_a && u5_t, "U05-load-allowlist-tree-expired-deadline");
+    static const long blens[5] = {0, 55, 56, 64, 70000};
+    unsigned char *sbuf = mm_alloc(70000);
+    int sha_ok = sbuf != 0;
+    for (int i = 0; sha_ok && i < 70000; i++) sbuf[i] = (unsigned char)((i * 31 + 17) & 0xff);
+    for (int bi = 0; sha_ok && bi < 5; bi++) {
+        char ref_sha[65], got_sha[65]; uint64_t gl = 0;
+        if (sy_write_file(sfile, sbuf, blens[bi], 0600) || sy_sha256_any_hex(sbuf, blens[bi], ref_sha)) { sha_ok = 0; break; }
+        int sfd = sm_open_file_nofollow(sfile, 1);
+        if (sfd < 0 || sm_hash_fd(sfd, &gl, got_sha, deadline_ms) || gl != (uint64_t)blens[bi] || strcmp(got_sha, ref_sha)) sha_ok = 0;
+        if (sfd >= 0) sy_close(sfd);
+    }
+    mm_free(sbuf);
+    ck(sha_ok, "U06-stream-sha256-boundaries");
+    /* U07: malformed manifest refusals (CRLF, unsorted, non-adjacent prefix conflict) */
+    const char *crlf = "SNAPSHOT_MANIFEST\t1\t0123456789abcdef0123456789abcdef01234567\tfedcba9876543210fedcba9876543210fedcba98\r\n";
+    int u7a = !sy_write_file(sfile, crlf, (long)strlen(crlf), 0600) &&
+              sm_load(sfile, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "manifest-bad-bytes");
+    sm_free(&um);
+    const char *swp[2] = {paths[6], paths[0]}; const int sws[2] = {0, 0};
+    char tmpsha[65];
+    int u7b = !cs_emit_man(snap, sfile, swp, sws, 2, tmpsha) &&
+              sm_load(sfile, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "manifest-unsorted-or-dup");
+    sm_free(&um);
+    char nonadj[1024];
+    int nonadj_n = snprintf(nonadj, sizeof nonadj,
+        "SNAPSHOT_MANIFEST\t1\t0123456789abcdef0123456789abcdef01234567\tfedcba9876543210fedcba9876543210fedcba98\nmode\ttype\toid\tsha256\tsize\tpath\n"
+        "100644\tblob\t2222222222222222222222222222222222222222\t%s\t1\ta\n"
+        "100644\tblob\t2222222222222222222222222222222222222222\t%s\t1\ta-\n"
+        "100644\tblob\t2222222222222222222222222222222222222222\t%s\t1\ta/b\n", msha, msha, msha);
+    int u7c = !sy_write_file(sfile, nonadj, nonadj_n, 0600) &&
+              sm_load(sfile, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "manifest-path-conflict");
+    sm_free(&um);
+    ck(u7a && u7b && u7c, "U07-manifest-malformed-refusals");
+    /* U08: allowlist validation and refusals */
+    int u8_load = !sm_load(man, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet);
+    int u8_ok = u8_load && !sm_load_allowlist(alw, &um, &ua, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) &&
+                ua.count == 1 && !strcmp(ua.allowlist_sha, asha);
+    sm_free_allowlist(&ua);
+    int u8_ext = u8_load && !cs_allow(sfile, "tests/cases/pragma-by-name-legacy-bad.txt", neg, tmpsha) &&
+                 sm_load_allowlist(sfile, &um, &ua, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "negative-row");
+    sm_free_allowlist(&ua);
+    int u8_mis = u8_load && !cs_allow(sfile, "tests/cases/pragma-by-name-legacy-absent.cx", neg, tmpsha) &&
+                 sm_load_allowlist(sfile, &um, &ua, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "negative-missing-from-manifest");
+    sm_free_allowlist(&ua);
+    int u8_wit = u8_load && !cs_allow(sfile, paths[8], mod, tmpsha) &&
+                 sm_load_allowlist(sfile, &um, &ua, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) == 2 && !strcmp(uwhy, "negative-witness");
+    sm_free_allowlist(&ua); sm_free(&um);
+    ck(u8_ok && u8_ext && u8_mis && u8_wit, "U08-allowlist-valid-and-refusals");
+    /* U09: sealed 0400/0500 tree verification + tamper refusals */
+    int u9_clean = !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0400, 0500) &&
+                   !sm_load(man, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet);
+    CsTreeCount tc = {0, 0};
+    uint64_t want_bytes = 0;
+    for (long i = 0; u9_clean && i < um.count; i++) if (um.entries[i].kind == 'f') want_bytes += um.entries[i].size;
+    u9_clean = u9_clean && !sm_verify_tree(&um, snap, cs_count_cb, &tc, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) &&
+               tc.eofs == 10 && tc.bytes == want_bytes;
+    sm_free(&um);
+    int u9_git = !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0600, 0700) && !cs_put(snap, ".git", "x\n", 2) &&
+                 !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0400, 0500) && cs_verify_refuse(man, snap, "snapshot-contains-git", deadline_ms);
+    int r1 = cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0600, 0700) || cx_fmt(p, sizeof p, "%s/.git", snap) || sy_unlink(p);
+    int u9_ext = !r1 && !cs_put(snap, "src/extra.cx", mod, (long)strlen(mod)) &&
+                 !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0400, 0500) && cs_verify_refuse(man, snap, "snapshot-unlisted-entry", deadline_ms);
+    int r2 = cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0600, 0700) || cx_fmt(p, sizeof p, "%s/src/extra.cx", snap) || sy_unlink(p);
+    int u9_mis = !r2 && !cx_fmt(p, sizeof p, "%s/src/clean.cx", snap) && !sy_unlink(p) &&
+                 !cs_chmod_tree(snap, dirs, 7, paths, 10, 6, 0400, 0500) && cs_verify_refuse(man, snap, "snapshot-missing-entry", deadline_ms);
+    int r3 = cs_chmod_tree(snap, dirs, 7, paths, 10, 6, 0600, 0700) || cs_put(snap, paths[6], mod, (long)strlen(mod));
+    int u9_emp = !r3 && !cx_fmt(p, sizeof p, "%s/empty", snap) && !sy_mkdir(p, 0500) &&
+                 !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0400, 0500) && cs_verify_refuse(man, snap, "snapshot-empty-dir", deadline_ms);
+    int r4 = cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0600, 0700) || sy_chmod(p, 0700) || sy_rmdir(p);
+    int u9_sha = !r4 && !cs_put(snap, paths[6], "#pragma cx dock\nint main(void){return 1;}\n", (long)strlen(mod)) &&
+                 !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0400, 0500) && cs_verify_refuse(man, snap, "snapshot-sha-mismatch", deadline_ms);
+    int r5 = cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0600, 0700) || cs_put(snap, paths[6], mod, (long)strlen(mod)) ||
+             cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0400, 0500);
+    int u9_fm = !r5 && !cx_fmt(p, sizeof p, "%s/src/clean.cx", snap) && !sy_chmod(p, 0644) &&
+                cs_verify_refuse(man, snap, "snapshot-mode-mismatch", deadline_ms) && !sy_chmod(p, 0400);
+    int u9_dm = !cx_fmt(p, sizeof p, "%s/src", snap) && !sy_chmod(p, 0700) &&
+                cs_verify_refuse(man, snap, "snapshot-dir-mode-mismatch", deadline_ms);
+    int u9_sl = !cx_fmt(p, sizeof p, "%s/src/clean.cx", snap) && !sy_unlink(p) && !sy_symlink("/etc/hosts", p) &&
+                !cx_fmt(p, sizeof p, "%s/src", snap) && !sy_chmod(p, 0500) &&
+                cs_verify_refuse(man, snap, "snapshot-symlink-escape", deadline_ms);
+    ck(u9_clean && u9_git && u9_ext && u9_mis && u9_emp && u9_sha && u9_fm && u9_dm && u9_sl, "U09-verify-tree-clean-and-tamper");
+    /* U10: real-clock mid-stream (sm_stream_fd raw_cb) and mid-walk (sm_verify_tree on_chunk) deadline advance */
+    int u10_prep = !cs_chmod_tree(snap, dirs, 7, paths, 10, 6, 0600, 0700) &&
+                   !cx_fmt(p, sizeof p, "%s/src/clean.cx", snap) && !sy_unlink(p) &&
+                   !cs_put(snap, paths[6], mod, (long)strlen(mod)) &&
+                   !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0400, 0500);
+    int u10_stream = 0, u10_walk = 0;
+    {
+        unsigned char *big = mm_alloc(131072);
+        if (big) {
+            memset(big, 'x', 131072);
+            if (!sy_write_file(sfile, big, 131072, 0600)) {
+                int sfd = sm_open_file_nofollow(sfile, 1);
+                if (sfd >= 0) {
+                    CsSleepRaw sr = {0}; uint64_t gl = 0; char gsha[65];
+                    long sdl = sy_now_ms() + 50;
+                    int r_st = sm_stream_fd(sfd, 0, 0, &gl, gsha, cs_sleep_raw_cb, &sr, sdl);
+                    sy_close(sfd);
+                    u10_stream = (r_st == -ETIMEDOUT && sr.calls == 1);
+                }
+            }
+            mm_free(big);
+        }
+        if (u10_prep && !sm_load(man, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet)) {
+            CsSleepTree stc = {0, 0};
+            uwhy[0] = 0;
+            long sdl2 = sy_now_ms() + 50;
+            int r_vt = sm_verify_tree(&um, snap, cs_sleep_tree_cb, &stc, sdl2, uwhy, sizeof uwhy, udet, sizeof udet);
+            u10_walk = (r_vt == 2 && !strcmp(uwhy, "batch-deadline-exceeded") && stc.chunks == 1 && stc.eofs == 0);
+            sm_free(&um);
+        }
+    }
+    ck(u10_prep && u10_stream && u10_walk, "U10-midstream-and-midwalk-real-clock-deadline");
+    /* U11: deterministic in-loop deadline kills for sm_scan_text_lines, sm_load, sm_load_allowlist, and sm_walk_dir */
+    int u11_scan = 0, u11_load = 0, u11_alw = 0, u11_walk = 0;
+    {
+        unsigned char *bscan = mm_alloc(70000);
+        if (bscan) {
+            memset(bscan, 'a', 70000);
+            bscan[69998] = '\r'; bscan[69999] = '\n';
+            if (!sy_write_file(sfile, bscan, 70000, 0600) && !sy_setenv("UNISACC_SM_TEST_EXPIRE_AT", "scan:15", 1)) {
+                uwhy[0] = 0;
+                int rc1 = sm_load(sfile, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet);
+                (void)sy_unsetenv("UNISACC_SM_TEST_EXPIRE_AT");
+                sm_free(&um);
+                u11_scan = (rc1 == 2 && !strcmp(uwhy, "batch-deadline-exceeded"));
+            }
+            mm_free(bscan);
+        }
+        if (!sy_setenv("UNISACC_SM_TEST_EXPIRE_AT", "load:16", 1)) {
+            uwhy[0] = 0;
+            int rc2 = sm_load(man, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet);
+            (void)sy_unsetenv("UNISACC_SM_TEST_EXPIRE_AT");
+            sm_free(&um);
+            u11_load = (rc2 == 2 && !strcmp(uwhy, "batch-deadline-exceeded"));
+        }
+        char nsha[65], m2buf[1024], a2buf[1024], m2p[600], a2p[600];
+        if (!sy_sha256_any_hex(neg, (long)strlen(neg), nsha) &&
+            !cx_fmt(m2p, sizeof m2p, "%s/m2.tsv", tmp) && !cx_fmt(a2p, sizeof a2p, "%s/a2.tsv", tmp)) {
+            int m2n = snprintf(m2buf, sizeof m2buf,
+                "SNAPSHOT_MANIFEST\t1\t0123456789abcdef0123456789abcdef01234567\tfedcba9876543210fedcba9876543210fedcba98\nmode\ttype\toid\tsha256\tsize\tpath\n"
+                "100644\tblob\t2222222222222222222222222222222222222222\t%s\t%zu\ttests/cases/pragma-by-name-legacy-a.cx\n"
+                "100644\tblob\t2222222222222222222222222222222222222222\t%s\t%zu\ttests/cases/pragma-by-name-legacy-b.cx\n",
+                nsha, strlen(neg), nsha, strlen(neg));
+            int a2n = snprintf(a2buf, sizeof a2buf,
+                "path\tsha256\treason\n"
+                "tests/cases/pragma-by-name-legacy-a.cx\t%s\tlegacy a\n"
+                "tests/cases/pragma-by-name-legacy-b.cx\t%s\tlegacy b\n", nsha, nsha);
+            if (!sy_write_file(m2p, m2buf, m2n, 0600) && !sy_write_file(a2p, a2buf, a2n, 0600) &&
+                !sm_load(m2p, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet)) {
+                int a_ok = !sm_load_allowlist(a2p, &um, &ua, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) && ua.count == 2;
+                sm_free_allowlist(&ua);
+                if (a_ok && !sy_setenv("UNISACC_SM_TEST_EXPIRE_AT", "alw:15", 1)) {
+                    uwhy[0] = 0;
+                    int rc3 = sm_load_allowlist(a2p, &um, &ua, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet);
+                    (void)sy_unsetenv("UNISACC_SM_TEST_EXPIRE_AT");
+                    sm_free_allowlist(&ua);
+                    u11_alw = (rc3 == 2 && !strcmp(uwhy, "batch-deadline-exceeded"));
+                }
+                sm_free(&um);
+            }
+        }
+        char symroot[600], symman[600], sp[640], wspec[32], symsha[65];
+        static const char *spaths[3] = {"l1", "l2", "l3"};
+        static const int skinds[3] = {2, 2, 2};
+        if (!cx_fmt(symroot, sizeof symroot, "%s/sym", tmp) && !cx_fmt(symman, sizeof symman, "%s/sym.tsv", tmp) &&
+            !sy_mkdir(symroot, 0700) &&
+            !cx_fmt(sp, sizeof sp, "%s/l1", symroot) && !sy_symlink("t1", sp) &&
+            !cx_fmt(sp, sizeof sp, "%s/l2", symroot) && !sy_symlink("t2", sp) &&
+            !cx_fmt(sp, sizeof sp, "%s/l3", symroot) && !sy_symlink("t3", sp) &&
+            !cs_emit_man(symroot, symman, spaths, skinds, 3, symsha) && !sy_chmod(symroot, 0500)) {
+            int slashes = 0;
+            for (const char *q = symroot; *q; q++) if (*q == '/') slashes++;
+            int w_base = !sm_load(symman, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) &&
+                         !sm_verify_tree(&um, symroot, 0, 0, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet);
+            sm_free(&um);
+            if (w_base && !sm_load(symman, &um, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet) &&
+                !cx_fmt(wspec, sizeof wspec, "walk:%d", 10 + slashes) &&
+                !sy_setenv("UNISACC_SM_TEST_EXPIRE_AT", wspec, 1)) {
+                uwhy[0] = 0;
+                int rc4 = sm_verify_tree(&um, symroot, 0, 0, deadline_ms, uwhy, sizeof uwhy, udet, sizeof udet);
+                (void)sy_unsetenv("UNISACC_SM_TEST_EXPIRE_AT");
+                sm_free(&um);
+                u11_walk = (rc4 == 2 && !strcmp(uwhy, "batch-deadline-exceeded"));
+            } else {
+                sm_free(&um);
+            }
+            (void)sy_chmod(symroot, 0700);
+        }
+    }
+    ck(u11_scan && u11_load && u11_alw && u11_walk, "U11-inloop-scan-parse-walk-deadline");
+    /* U12: restore writable modes, verify recursive cleanup rc and deadline */
+    int cl_ok = !cs_chmod_tree(snap, dirs, 7, paths, 10, -1, 0600, 0700) &&
+                !sy_remove_all(tmp) && !sy_exists(tmp);
+    long tend = sy_now_ms();
+    ck(cl_ok && tend >= 0 && tend <= deadline_ms, "U12-cleanup-rc-and-removed");
+    fflush(stdout);
+    return failed ? 1 : 0;
+}
+
+int main(void) {
+    long t0 = sy_now_ms();
+    if (t0 < 0) return 2;
+    long deadline_ms = t0 + 25000;
+    char rawtmp[512], tmp[512];
+    if (sy_mkdtemp(sy_tmpdir(), "check-snapmanifest-", rawtmp, sizeof rawtmp) ||
+        sy_realpath(rawtmp, tmp, sizeof tmp) < 0) return 2;
+    int pfd[2];
+    if (pipe(pfd) != 0) { (void)sy_remove_all(tmp); return 2; }
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); (void)sy_remove_all(tmp); return 2; }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        close(pfd[0]);
+        if (dup2(pfd[1], 1) < 0) _exit(2);
+        close(pfd[1]);
+        _exit(cs_worker_run(tmp, deadline_ms));
+    }
+    (void)setpgid(pid, pid);
+    close(pfd[1]);
+    int timed_out = 0, w_passed = 0, w_failed = 0, line_pos = 0;
+    char rbuf[4096], lbuf[512];
+    for (;;) {
+        long now = sy_now_ms();
+        long left = (now < 0) ? 0 : (deadline_ms - now);
+        if (left <= 0) { timed_out = 1; break; }
+        sy_pollfd_t pf; pf.fd = pfd[0]; pf.events = SY_POLLIN; pf.revents = 0;
+        int pr = sy_poll(&pf, 1, left);
+        if (pr <= 0) { timed_out = 1; break; }
+        long k = sy_read(pfd[0], rbuf, sizeof rbuf);
+        if (k <= 0) break;
+        fwrite(rbuf, 1, (size_t)k, stdout);
+        for (long i = 0; i < k; i++) {
+            if (rbuf[i] == '\n') {
+                lbuf[line_pos] = 0;
+                if (!strncmp(lbuf, "PASS\t", 5)) w_passed++;
+                else if (!strncmp(lbuf, "FAIL\t", 5)) w_failed++;
+                line_pos = 0;
+            } else if (line_pos + 1 < (int)sizeof lbuf) {
+                lbuf[line_pos++] = rbuf[i];
+            }
+        }
+    }
+    close(pfd[0]);
+    int st = 0, reaped = 0;
+    if (!timed_out) {
+        for (;;) {
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid) { reaped = 1; break; }
+            if (w < 0) break;
+            long now = sy_now_ms();
+            if (now < 0 || now >= deadline_ms) { timed_out = 1; break; }
+            sy_poll(0, 0, 10);
+        }
+    }
+    if (timed_out || !reaped) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        if (waitpid(pid, &st, 0) == pid) reaped = 1;
+    }
+    int tmp_left = sy_exists(tmp);
+    if (tmp_left) {
+        pid_t cpid = fork();
+        if (cpid == 0) {
+            (void)setpgid(0, 0);
+            (void)sy_chmod(tmp, 0700);
+            (void)sy_remove_all(tmp);
+            _exit(0);
+        }
+        if (cpid > 0) {
+            (void)setpgid(cpid, cpid);
+            long cdl = sy_now_ms() + 2000;
+            int cst = 0, creaped = 0;
+            for (;;) {
+                pid_t cw = waitpid(cpid, &cst, WNOHANG);
+                if (cw == cpid) { creaped = 1; break; }
+                if (cw < 0) break;
+                long cnow = sy_now_ms();
+                if (cnow < 0 || cnow >= cdl) break;
+                sy_poll(0, 0, 10);
+            }
+            if (!creaped) { kill(-cpid, SIGKILL); kill(cpid, SIGKILL); (void)waitpid(cpid, &cst, 0); }
+        }
+    }
+    long tend = sy_now_ms();
+    int w_ok = !timed_out && reaped && WIFEXITED(st) && WEXITSTATUS(st) == 0 &&
+               !tmp_left && !sy_exists(tmp) && w_passed >= 12 && w_failed == 0 &&
+               tend >= 0 && tend <= deadline_ms;
+    printf("%s\tpragma-snapshot.W01-bounded-worker-within-25s\n", w_ok ? "PASS" : "FAIL");
+    if (w_ok) w_passed++; else w_failed++;
+    printf("CHECK_PRAGMA_SNAPSHOT\tpassed=%d\tfailed=%d\n", w_passed, w_failed);
+    return w_failed ? 1 : 0;
+}

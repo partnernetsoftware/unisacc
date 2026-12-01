@@ -1,0 +1,401 @@
+/* --tool ABS --root ROOT [--fixtures-only]. The tracked-tree fixture uses a disposable Git index. */
+#pragma cx use cxlib.netpack
+#pragma cx use sys.env
+#pragma cx use mem.bytes
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+
+#define AUDIT_PIN_COUNT 5
+
+static const char *const audit_pins[AUDIT_PIN_COUNT] = {
+    "tests/corpus-ctestsuite/oracle-evidence.tsv",
+    "release/notes-0.1.11.md",
+    "release/evidence/0.1.3/prerun-inputs/frozen-root.manifest.tsv",
+    "release/evidence/0.1.3/prerun-inputs/times.tsv",
+    "release/evidence/ledger-selection-2026-11-19/round-080/comparison.tsv"
+};
+
+static int audit_failures;
+
+static void audit_expect(int ok, const char *name) {
+    printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) audit_failures++;
+}
+
+static int audit_run_case_env(char **args, const char *root, char **env, int rc, const char *receipt, const char *detail) {
+    np_result r = {0};
+    char why[512];
+    int transport = np_run(args, root, env, 34, &r, why, sizeof why);
+    int ok = !transport && r.rc == rc && !r.residue;
+    if (rc == 2) ok = ok && r.err && strstr(r.err, receipt);
+    else ok = ok && r.out && strstr(r.out, receipt) && (!detail || strstr(r.out, detail));
+    if (!ok) {
+        if (r.out) fputs(r.out, stderr);
+        if (r.err) fputs(r.err, stderr);
+    }
+    np_free(&r);
+    return ok;
+}
+
+static int audit_run_case(char **args, const char *root, int rc, const char *receipt, const char *detail) {
+    return audit_run_case_env(args, root, 0, rc, receipt, detail);
+}
+
+static int audit_git_op(const char *root, char *index_env, char *a0, char *a1, char *a2, char *a3) {
+    char *av[16] = {"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LC_ALL=C",
+                    "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"};
+    int n = 6;
+    if (index_env) av[n++] = index_env;
+    av[n++] = "/usr/bin/git";
+    if (a0) av[n++] = a0;
+    if (a1) av[n++] = a1;
+    if (a2) av[n++] = a2;
+    if (a3) av[n++] = a3;
+    av[n] = 0;
+    np_result r = {0};
+    char why[512];
+    int bad = np_run(av, root, 0, 5, &r, why, sizeof why) || r.rc || r.residue;
+    if (bad && r.err) fputs(r.err, stderr);
+    np_free(&r);
+    return bad;
+}
+
+static int audit_copy_pins(const char *src_root, const char *dst_root) {
+    for (int i = 0; i < AUDIT_PIN_COUNT; i++) {
+        char src[8192], dst[8192], dir[8192];
+        if (cx_fmt(src, sizeof src, "%s/%s", src_root, audit_pins[i]) ||
+            cx_fmt(dst, sizeof dst, "%s/%s", dst_root, audit_pins[i]))
+            return -1;
+        const char *slash = strrchr(dst, '/');
+        if (!slash || (size_t)(slash - dst) >= sizeof dir) return -1;
+        if (mm_copy(dir, sizeof dir, dst, (size_t)(slash - dst))) return -1;
+        dir[slash - dst] = 0;
+        if (sy_mkdir_all(dir, 0700) || sy_copy(src, dst, 0600)) return -1;
+    }
+    return 0;
+}
+
+static int audit_git_add_pins(const char *root, char *index_env, int from, int to) {
+    for (int i = from; i < to; i++)
+        if (audit_git_op(root, index_env, "add", "--", (char *)audit_pins[i], 0)) return -1;
+    return 0;
+}
+
+static int audit_flip_first_byte(const char *path) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 4L << 20) || n <= 0) {
+        free(b);
+        return -1;
+    }
+    b[0] ^= 1;
+    int rc = sy_write_atomic(path, (const char *)b, (size_t)n, 0600);
+    free(b);
+    return rc;
+}
+
+static void audit_tracked_fixture(const char *tool, const char *cwd, const char *root) {
+    static const char clean[] = "compiler=cc\n";
+    static const char forbidden[] = "bin\\" "t" "cc -run input.c\n";
+    static const char bin_blob[] = "bin\\" "t" "cc -run input.c\0rest\n";
+    static const char attr_bin[] = "*.bin binary\n";
+    static const char attr_nodiff[] = "*.bin binary\nsource.md -diff\n";
+    static const char attr_textconv[] = "*.bin binary\nsource.md diff=scrub\n";
+    char path[8192], blob_path[8192], attr_path[8192];
+    char n7999_path[8192], n8000_path[8192], link_path[8192], skip_path[8192], ce_path[8192];
+    char index_env[8300], nested[4096];
+    if (cx_fmt(path, sizeof path, "%s/source.md", root) ||
+        cx_fmt(blob_path, sizeof blob_path, "%s/blob.bin", root) ||
+        cx_fmt(attr_path, sizeof attr_path, "%s/.gitattributes", root) ||
+        cx_fmt(n7999_path, sizeof n7999_path, "%s/nul7999.bin", root) ||
+        cx_fmt(n8000_path, sizeof n8000_path, "%s/nul8000.txt", root) ||
+        cx_fmt(link_path, sizeof link_path, "%s/doc-link", root) ||
+        cx_fmt(skip_path, sizeof skip_path, "%s/skip.md", root) ||
+        cx_fmt(ce_path, sizeof ce_path, "%s/cevalid.md", root) ||
+        cx_fmt(index_env, sizeof index_env, "GIT_INDEX_FILE=%s/alternate-index", root) ||
+        audit_git_op(root, 0, "init", ".", 0, 0) ||
+        sy_write_atomic(path, clean, sizeof clean - 1, 0600)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-setup");
+        return;
+    }
+    char *check[] = {(char *)tool, "--check", "--root", (char *)root, 0};
+    audit_expect(audit_run_case(check, cwd, 2, "NO_TCC_COSMO\tREFUSE\tpinned-evidence-untracked\n", 0),
+                 "compiler-audit-untracked-pin-refused");
+    if (audit_git_add_pins(root, 0, 0, AUDIT_PIN_COUNT - 1) ||
+        audit_git_op(root, 0, "add", "--", "source.md", 0)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-partial-pins");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 2, "NO_TCC_COSMO\tREFUSE\tpinned-evidence-untracked\n", 0),
+                 "compiler-audit-partial-untracked-pin-refused");
+    if (audit_git_add_pins(root, 0, AUDIT_PIN_COUNT - 1, AUDIT_PIN_COUNT) ||
+        audit_git_add_pins(root, index_env, 0, AUDIT_PIN_COUNT)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-indexes");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 0, "NO_TCC_COSMO\tPASS\tfindings=0\n",
+                                "NO_TCC_COSMO_ALLOW\trelease/notes-0.1.11.md\tsha256="),
+                 "compiler-audit-real-tracked-green");
+
+    /* Forbidden word BEFORE early NUL proves the early-binary skip itself is active. */
+    if (sy_write_atomic(blob_path, bin_blob, sizeof bin_blob - 1, 0600) ||
+        sy_write_atomic(attr_path, attr_bin, sizeof attr_bin - 1, 0600) ||
+        audit_git_op(root, 0, "add", "--", "blob.bin", 0) ||
+        audit_git_op(root, 0, "add", "--", ".gitattributes", 0)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-binary");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 0, "NO_TCC_COSMO\tPASS\tfindings=0\n", 0),
+                 "compiler-audit-real-binary-skipped");
+
+    /* Paired zero-based offset 7999 vs 8000 NUL controls. */
+    char buf7999[8006];
+    memset(buf7999, ' ', sizeof buf7999);
+    memcpy(buf7999, forbidden, sizeof forbidden - 2);
+    buf7999[7999] = '\0';
+    memcpy(buf7999 + 8000, "after\n", 6);
+    if (sy_write_atomic(n7999_path, buf7999, sizeof buf7999, 0600) ||
+        audit_git_op(root, 0, "add", "--", "nul7999.bin", 0)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-nul7999");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 0, "NO_TCC_COSMO\tPASS\tfindings=0\n", 0),
+                 "compiler-audit-nul-offset-7999-skipped");
+
+    char buf8000[8002 + sizeof forbidden - 1];
+    memset(buf8000, 'a', 8000);
+    buf8000[8000] = '\0';
+    buf8000[8001] = ' ';
+    memcpy(buf8000 + 8002, forbidden, sizeof forbidden - 1);
+    if (sy_write_atomic(n8000_path, buf8000, sizeof buf8000, 0600) ||
+        audit_git_op(root, 0, "add", "--", "nul8000.txt", 0)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-nul8000");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\tnul8000.txt\t1\t" "tiny-" "c-" "compiler"),
+                 "compiler-audit-nul-offset-8000-scanned");
+    if (audit_git_op(root, 0, "rm", "-f", "--", "nul8000.txt")) {
+        audit_expect(0, "compiler-audit-real-git-fixture-nul8000-rm");
+        return;
+    }
+
+    /* Tracked symlink (mode 120000) with clean filename and forbidden target. */
+    if (sy_symlink("../vendor/" "t" "cc/bin", link_path) ||
+        audit_git_op(root, 0, "add", "--", "doc-link", 0)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-symlink");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\tdoc-link\t1\t" "tiny-" "c-" "compiler"),
+                 "compiler-audit-tracked-symlink-target-red");
+    if (audit_git_op(root, 0, "rm", "-f", "--", "doc-link")) {
+        audit_expect(0, "compiler-audit-real-git-fixture-symlink-rm");
+        return;
+    }
+
+    /* Tracked entry marked skip-worktree with forbidden worktree content. */
+    if (sy_write_atomic(skip_path, clean, sizeof clean - 1, 0600) ||
+        audit_git_op(root, 0, "add", "--", "skip.md", 0) ||
+        audit_git_op(root, 0, "update-index", "--skip-worktree", "--", "skip.md") ||
+        sy_write_atomic(skip_path, forbidden, sizeof forbidden - 1, 0600)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-skip-worktree");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\tskip.md\t1\t" "tiny-" "c-" "compiler"),
+                 "compiler-audit-skip-worktree-red");
+    if (audit_git_op(root, 0, "update-index", "--no-skip-worktree", "--", "skip.md") ||
+        audit_git_op(root, 0, "rm", "-f", "--", "skip.md")) {
+        audit_expect(0, "compiler-audit-real-git-fixture-skip-worktree-rm");
+        return;
+    }
+
+    /* Tracked entry marked assume-unchanged (CE_VALID) with clean index and forbidden worktree. */
+    if (sy_write_atomic(ce_path, clean, sizeof clean - 1, 0600) ||
+        audit_git_op(root, 0, "add", "--", "cevalid.md", 0) ||
+        audit_git_op(root, 0, "update-index", "--assume-unchanged", "--", "cevalid.md") ||
+        sy_write_atomic(ce_path, forbidden, sizeof forbidden - 1, 0600)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-assume-unchanged");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\tcevalid.md\t1\t" "tiny-" "c-" "compiler"),
+                 "compiler-audit-assume-unchanged-red");
+    if (audit_git_op(root, 0, "update-index", "--no-assume-unchanged", "--", "cevalid.md") ||
+        audit_git_op(root, 0, "rm", "-f", "--", "cevalid.md")) {
+        audit_expect(0, "compiler-audit-real-git-fixture-assume-unchanged-rm");
+        return;
+    }
+
+    /* Real tracked red + .gitattributes -diff + textconv + env/config isolation. */
+    if (sy_write_atomic(path, forbidden, sizeof forbidden - 1, 0600) ||
+        audit_git_op(root, 0, "add", "--", "source.md", 0)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-red-source");
+        return;
+    }
+    const char *finding = "NO_TCC_COSMO_FINDING\tsource.md\t1\t" "tiny-" "c-" "compiler";
+    audit_expect(audit_run_case(check, cwd, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n", finding),
+                 "compiler-audit-real-tracked-red");
+    if (sy_write_atomic(attr_path, attr_nodiff, sizeof attr_nodiff - 1, 0600) ||
+        audit_git_op(root, 0, "add", "--", ".gitattributes", 0)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-nodiff");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n", finding),
+                 "compiler-audit-gitattributes-nodiff-not-skipped");
+    if (sy_write_atomic(attr_path, attr_textconv, sizeof attr_textconv - 1, 0600) ||
+        audit_git_op(root, 0, "add", "--", ".gitattributes", 0) ||
+        audit_git_op(root, 0, "config", "diff.scrub.textconv", "/bin/true", 0)) {
+        audit_expect(0, "compiler-audit-real-git-fixture-textconv");
+        return;
+    }
+    audit_expect(audit_run_case(check, cwd, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n", finding),
+                 "compiler-audit-textconv-not-skipped");
+    char *env[] = {index_env, 0};
+    audit_expect(audit_run_case_env(check, cwd, env, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n", finding),
+                 "compiler-audit-redirected-index-ignored");
+    char *config[] = {"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.bare",
+                      "GIT_CONFIG_VALUE_0=true", 0};
+    audit_expect(audit_run_case_env(check, cwd, config, 1, "NO_TCC_COSMO\tFAIL\tfindings=1\n", finding),
+                 "compiler-audit-git-config-ignored");
+    if (cx_fmt(nested, sizeof nested, "%s/subdir", root) ||
+        audit_copy_pins(root, nested)) {
+        audit_expect(0, "compiler-audit-git-root-fixture-setup");
+        return;
+    }
+    check[3] = nested;
+    audit_expect(audit_run_case(check, cwd, 2, "NO_TCC_COSMO\tREFUSE\tgit-root-mismatch\n", 0),
+                 "compiler-audit-nested-root-refused");
+}
+
+static int audit_fixture(const char *tool, const char *root) {
+    static const char green[] =
+        "tools/owner.cx\0" "3\0" "printf(\"owner\\t" "cc\\n\");\n"
+        "tools/host.cc\0" "4\0" "printf(\"CC=%s\\t" "cc=%s\\t" "cc-version=%s\");\n"
+        "docs/build.md\0" "5\0" "compiler=cc; use gcc_cx and clang_cx\n"
+        "docs/sky.md\0" "6\0" "The co" "smo survey covers the co" "smos.\n"
+        "tools/check-no-tcc-cosmo.cx\0" "7\0" "usage: tools/check-no-tcc-cosmo.cx\n"
+        "archive/old.md\0" "8\0" "old compiler: t" "cc\n"
+        "tests/corpus-ctestsuite/oracle-evidence.tsv\0" "9\0" "compiler: t" "cc\n"
+        "release/notes-0.1.11.md\0" "9\0" "historical: t" "cc\n"
+        "apps/csih/tui.cx\0" "10\0" "static tui_state t" "cc;\n"
+        "apps/csih/tui.cx\0" "11\0" "tui_state_init(&t" "cc, 0); t" "cc.mode = 1;\n"
+        "apps/csih/tui.cx\0" "5574\0" "tui_type(&t" "cc, \"/status\");\n"
+        "apps/csih/tui.cx\0" "5604\0" "tui_log_plain(&t" "cc, r);\n"
+        "tools/check-chain-ready-freeze.cx\0" "89\0"
+        "#define ROW_OK \"printf 'sid1\\\\t%s\\\\t" "cc\\\\t4102444800\\\\tsrc\\\\n' "
+        "\\\"$(git rev-parse HEAD)\\\" > build/freeze.tsv\"\n"
+        "tools/check-chain-ready-freeze.cx\0" "96\0"
+        "    {\"expired-row\", \"printf 'sid1\\\\t%s\\\\t" "cc\\\\t1\\\\tsrc\\\\n' "
+        "\\\"$(git rev-parse HEAD)\\\" > build/freeze.tsv\" COMMIT_PUSH, \"DEVSVC_OWNER=cc\", \"FAIL\", \"FREEZE_NOT_ARMED\"},\n"
+        "tools/check-freeze-cut.cx\0" "85\0"
+        "        \"# 0.1.2-FREEZE\\\\t11223344556677889900aabbccddeeff00112233\\\\t" "cc\\\\t4102444800\\\\tsrc\\\\n' > build/freeze.tsv; \"\n"
+        "tools/check-prepush.cx\0" "217\0"
+        "    FMT(b, sizeof b, \"FX\\\\tabc\\\\t" "Cc\\\\t%ld\\\\tsrc\\\\n\", now + 3600); tsv(b);\n"
+        "apps/csih/tui.cx\0" "5586\0"
+        "            tx_snprintf(t" "cc.history[0], sizeof t" "cc.history[0], \"跑一下测试\"); t" "cc.nhistory = 1;\n";
+    static const char red_general[] =
+        "tools/case.cx\0" "12\0" "exe = \"t" "cc\";\n"
+        "tests/active.tsv\0" "13\0" "random-expr\t" "host" "t" "cc:path\n"
+        "tests/active.tsv\0" "14\0" "T" "CC_REAL=/usr/bin/sh\n"
+        "tools/case.cx\0" "15\0" "C:\\t" "cc.exe -run input.c\n"
+        "docs/build.md\0" "16\0" "Use Tiny " "C " "Compiler here.\n"
+        "docs/build.md\0" "17\0" "Run co" "smocc to build the image.\n"
+        "include/example.h\0" "18\0" "/* Windows after Co" "smopolitan */\n"
+        "docs/build.md\0" "19\0" "co" "smo POSIX build\n"
+        "apps/csih/tui.cx\0" "20\0" "const char *compiler = \"t" "cc.mode\";\n"
+        "tools/check-no-tcc-cosmo.cx\0" "21\0" "no-tcc-cosmo && t" "cc input.c\n"
+        "tools/case.cx\0" "22\0" "printf(\"\\t" "t" "cc -run\");\n"
+        "tools/case.cx\0" "23\0" "USE_" "T" "CC=1\n"
+        "docs/build.md\0" "24\0" "Try co" "smoc++ for C++.\n";
+    static const char red_relwin[] =
+        "docs/build.md\0" "25\0" "bin\\" "t" "cc -run input.c\n";
+    static const char red_mid_a[] =
+        "tools/case.cx\0" "26\0" "getenv(\"UNISACC_" "T" "CC_PATH\");\n";
+    static const char red_mid_b[] =
+        "tools/case.cx\0" "27\0" "USE_CO" "SMOCC_BIN=1\n";
+    static const char red_mid_c[] =
+        "tools/case.cx\0" "28\0" "USE_CO" "SMOPOLITAN_LIBC=1\n";
+    static const char red_ui_addr[] =
+        "apps/csih/tui.cx\0" "29\0" "other_fn(&t" "cc, 0);\n"
+        "apps/csih/tui.cx\0" "30\0" "tui_type(&t" "cc);\n"
+        "apps/csih/tui.cx\0" "31\0" "fake_tui_type(&t" "cc, 0);\n";
+    static const char freeze_owner[] =
+        "tools/check-prepush.cx\0" "71\0"
+        "FMT(c, cap, \"printf 'freeze\\\\t" "cc\\\\t%ld\\\\t0\\\\n'\", exp);\n";
+    static const char freeze_invocation[] =
+        "tools/check-prepush.cx\0" "72\0"
+        "FMT(c, cap, \"printf 'freeze\\\\t" "cc -run input.c'\");\n";
+    char d[4096], records[8192], pin_oracle[8192], pin_release[8192];
+    if (sy_mkdtemp(sy_tmpdir(), "no-external-compiler-", d, sizeof d)) return 2;
+    if (audit_copy_pins(root, d) ||
+        cx_fmt(records, sizeof records, "%s/records-wire", d) ||
+        cx_fmt(pin_oracle, sizeof pin_oracle, "%s/%s", d, audit_pins[0]) ||
+        cx_fmt(pin_release, sizeof pin_release, "%s/%s", d, audit_pins[1])) {
+        sy_remove_all(d);
+        return 2;
+    }
+    char *av[] = {(char *)tool, "--records", d, records, 0};
+    audit_expect(!sy_write_atomic(records, freeze_owner, sizeof freeze_owner - 1, 0600) &&
+                 audit_run_case(av, root, 0, "NO_TCC_COSMO_FIXTURE\tPASS\tfindings=0\n", 0),
+                 "compiler-audit-first-freeze-owner-field");
+    audit_expect(!sy_write_atomic(records, freeze_invocation, sizeof freeze_invocation - 1, 0600) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\ttools/check-prepush.cx\t72\t"),
+                 "compiler-audit-freeze-prefix-with-real-invocation");
+    audit_expect(!sy_write_atomic(records, green, sizeof green - 1, 0600) &&
+                 audit_run_case(av, root, 0, "NO_TCC_COSMO_FIXTURE\tPASS\tfindings=0\n",
+                                "NO_TCC_COSMO_ALLOW\ttests/corpus-ctestsuite/oracle-evidence.tsv\tsha256="),
+                 "compiler-audit-escapes-and-closed-exceptions");
+    audit_expect(!sy_write_atomic(records, red_general, sizeof red_general - 1, 0600) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=13\n",
+                                "NO_TCC_COSMO_FINDING\tapps/csih/tui.cx\t20\t" "tiny-" "c-" "compiler"),
+                 "compiler-audit-active-families-and-ui-quoted-command");
+    audit_expect(!sy_write_atomic(records, red_relwin, sizeof red_relwin - 1, 0600) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\tdocs/build.md\t25\t" "tiny-" "c-" "compiler"),
+                 "compiler-audit-relative-windows-command");
+    audit_expect(!sy_write_atomic(records, red_mid_a, sizeof red_mid_a - 1, 0600) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\ttools/case.cx\t26\t" "tiny-" "c-" "compiler"),
+                 "compiler-audit-underscore-middle");
+    audit_expect(!sy_write_atomic(records, red_mid_b, sizeof red_mid_b - 1, 0600) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\ttools/case.cx\t27\t" "co" "smopolitan-toolchain"),
+                 "compiler-audit-toolchain-cc-underscore-middle");
+    audit_expect(!sy_write_atomic(records, red_mid_c, sizeof red_mid_c - 1, 0600) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\ttools/case.cx\t28\t" "co" "smopolitan-toolchain"),
+                 "compiler-audit-toolchain-libc-underscore-middle");
+    audit_expect(!sy_write_atomic(records, red_ui_addr, sizeof red_ui_addr - 1, 0600) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=3\n",
+                                "NO_TCC_COSMO_FINDING\tapps/csih/tui.cx\t29\t" "tiny-" "c-" "compiler"),
+                 "compiler-audit-ui-bare-addr-negative");
+    audit_tracked_fixture(tool, root, d);
+    audit_expect(!sy_write_atomic(records, green, sizeof green - 1, 0600) &&
+                 !audit_flip_first_byte(pin_oracle) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\ttests/corpus-ctestsuite/oracle-evidence.tsv\t0\tpinned-evidence-digest-changed"),
+                 "compiler-audit-pinned-oracle-1byte-tamper-refused");
+    audit_expect(!audit_flip_first_byte(pin_oracle) &&
+                 !audit_flip_first_byte(pin_release) &&
+                 audit_run_case(av, root, 1, "NO_TCC_COSMO_FIXTURE\tFAIL\tfindings=1\n",
+                                "NO_TCC_COSMO_FINDING\trelease/notes-0.1.11.md\t0\tpinned-evidence-digest-changed"),
+                 "compiler-audit-pinned-release-1byte-tamper-refused");
+    audit_expect(!sy_remove_all(d), "compiler-audit-fixture-cleanup");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if ((argc != 5 && argc != 6) || strcmp(argv[1], "--tool") || argv[2][0] != '/' ||
+        strcmp(argv[3], "--root") || (argc == 6 && strcmp(argv[5], "--fixtures-only"))) return 2;
+    if (audit_fixture(argv[2], argv[4])) return 2;
+    if (argc == 5) {
+        char *av[] = {argv[2], "--check", "--root", argv[4], 0};
+        audit_expect(audit_run_case(av, argv[4], 0, "NO_TCC_COSMO\tPASS\tfindings=0\n", 0),
+                     "compiler-audit-real-tracked-tree");
+    }
+    printf("CHECK_NO_TCC_COSMO\tfailed=%d\n", audit_failures);
+    return audit_failures ? 1 : 0;
+}

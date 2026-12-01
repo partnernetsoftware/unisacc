@@ -192,7 +192,7 @@ tty:
 - (2) Windows 长期是二等: bellard 版只支持 MinGW 交叉构建; ng 把 Windows 与 MSVC 提为一等并改用 CMake, 每个 PR 在 50 多种配置上测。[文档实查 diff.md]
 - (3) 没有路径抽象: 分隔符、盘符、大小写全由脚本自己处理。
 - (4) ng v0.13.0 删除了大端支持, v0.14.0 又修了原生大端构建, 说明目标集合本身也在变。[文档实查 releases]
-- (5) 2024-01-13 起 bellard 版支持 cosmopolitan 构建; ng v0.18.0 也加了。与 unisacc.com 的单文件多目标形态最接近的先例在这里。
+- (5) 2024-01-13 起 bellard 版支持单文件多操作系统构建; ng v0.18.0 也加了(原历史注记见 `archive/external-compiler-purge-sliceA/INDEX.md`)。与 unisacc.com 的单文件多目标形态最接近的先例在这里。
 
 与 cx 规则对照: QuickJS 把平台 `#if` 集中在 libc 一个文件, 上层(JS)完全不写平台分支, 这点与 "平台差异只放 L0" 一致;
 不同的是它让面本身随平台伸缩, cx 若要六目标同面, 就得走"同名同签名, 不支持时返回明确错误"的路线。

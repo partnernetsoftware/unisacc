@@ -1607,7 +1607,7 @@ static int pd_next_window(const unsigned char *wb, int64_t wn, int64_t *offset,
         }
         w->jobs = pd_width(jobs, 16);
         if (!w->jobs) return -2;
-        if (strpbrk(w->wid, "/\\") ||
+        if (strpbrk(w->wid, "/\\,") ||
             cx_fmt(w->done, sizeof w->done, "%s/done.%s", out_dir, w->wid) ||
             cx_fmt(w->strict, sizeof w->strict, "%s/strict-%s.tsv", out_dir, w->wid)) return -1;
         return 1;
@@ -2244,10 +2244,14 @@ static void pd_track_repeat_rc2(int win_rc, const char *outp, const char *wid,
     }
 }
 
+static int pd_run_started = 0;
+static int pd_run_started_lanes = 0;
 
 static int pd_run_windows(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
     char wpath[PD_PW], real_root[PD_PW];
     unsigned char *wb = 0; int64_t wn = 0;
+    pd_run_started = 0;
+    pd_run_started_lanes = 0;
     pd_run_wall_ms = 0;
     pd_run_batch_ms = 0;
     pd_run_measured_wins = 0;
@@ -2366,6 +2370,10 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         mm_free(wb);
         return pd_refuse("prepare-entry-link-incomplete");
     }
+    pd_run_started = 1;
+    pd_run_started_lanes = lanes;
+    printf("PRERUN_RUN_START\tplan_lanes=%d\n", lanes);
+    fflush(stdout);
     int64_t pos = 0;
     int ran = 0, skipped = 0, incomplete = 0;
     char infra_ref[256] = {0};
@@ -2438,13 +2446,28 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
                 if (!mock_runner && !frozen_rev[0]) {
                     mm_free(wb); return pd_refuse("window-lanes-require-frozen-source");
                 }
-                printf("PRERUN_LANES\tfirst=%s\twindows=%d\n", wid, queued);
+                char members[512];
+                long mp = 0;
+                members[0] = 0;
+                for (int mi = 0; mi < queued; mi++) {
+                    const char *mw = group[mi].window.wid;
+                    long ml = (long)tx_len(mw, 32);
+                    if (mi > 0 && mp + 1 < (long)sizeof members) members[mp++] = ',';
+                    if (mp + ml < (long)sizeof members) {
+                        mm_copy(members + mp, sizeof members - (size_t)mp, mw, (size_t)ml);
+                        mp += ml;
+                    }
+                }
+                members[mp] = 0;
+                printf("PRERUN_LANES\tfirst=%s\twindows=%d\tplan_lanes=%d\tmembers=%s\n", wid, queued, lanes, members);
+                fflush(stdout);
                 long wave_start = sy_now_ms();
                 if (pd_lane_attempts(group, queued, canonical_dir, eff_root, cand, mock_runner, 1)) {
                     mm_free(wb); return pd_refuse("window-lane-worker-failed");
                 }
-                printf("PRERUN_LANE_WALL\tfirst=%s\twindows=%d\twall_ms=%ld\n",
-                       wid, queued, sy_now_ms() - wave_start);
+                printf("PRERUN_LANE_WALL\tfirst=%s\twindows=%d\tplan_lanes=%d\twall_ms=%ld\tmembers=%s\n",
+                       wid, queued, lanes, sy_now_ms() - wave_start, members);
+                fflush(stdout);
                 prefetched = &group[0];
                 next = 1;
             }
@@ -2795,6 +2818,11 @@ static int pd_cmd_run(const char *root, const char *cand, const char *out_dir, i
     pd_lane_interrupted = 0;
     int rc = pd_run_windows(root, cand, out_dir, resume, max_jobs, load_cap, max_retries, lanes, mock_runner, min_free_bytes);
     if (pd_lane_finish() && !rc) rc = 2;
+    if (pd_run_started) {
+        printf("PRERUN_RUN_END\trc=%d\tplan_lanes=%d\n", rc, pd_run_started_lanes);
+        fflush(stdout);
+        pd_run_started = 0;
+    }
     if (pd_lane_handlers) {
         (void)sy_sig_default(SIGHUP);
         (void)sy_sig_default(SIGTERM);
