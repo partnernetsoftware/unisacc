@@ -170,6 +170,31 @@ static int marker_field(const char *text, const char *key, Field match) {
     return count == 1;
 }
 
+static int marker_approved(const char *text, int64_t n, Field *row) {
+    if (!strncmp(text, "MANUAL_RESUME\t2\n", 16)) {
+        const int policy_columns[] = {0, 1, 3, 4, 7};
+        for (const char *line = text; *line;) {
+            const char *nl = strchr(line, '\n');
+            Field entry[6];
+            if (!nl) return 0;
+            if (fields(line, nl, entry, 6) && equal(entry[0], "batch") &&
+                entry[1].n == row[0].n && !memcmp(entry[1].s, row[0].s, row[0].n)) {
+                for (int i = 0; i < 5; i++) {
+                    Field wanted = row[policy_columns[i]];
+                    if (entry[i + 1].n != wanted.n || memcmp(entry[i + 1].s, wanted.s, wanted.n)) return 0;
+                }
+                return 1;
+            }
+            line = nl + 1;
+        }
+        return 0;
+    }
+    return n <= 4096 && !strncmp(text, "MANUAL_RESUME\t1\n", 16) &&
+        marker_field(text, "batch", row[0]) && marker_field(text, "class", row[1]) &&
+        marker_field(text, "expires_ts", row[3]) && marker_field(text, "authorizer", row[4]) &&
+        marker_field(text, "reason", row[7]);
+}
+
 /* The shared validator proves the marker's revision, candidate, window,
  * strict digest and expiry. Bind its originally approved row as well. */
 static int consumed(char **proof, const char *source, Field *row, char digest[65]) {
@@ -180,14 +205,17 @@ static int consumed(char **proof, const char *source, Field *row, char digest[65
         cx_fmt(marker, sizeof marker, "%s/done.%s", run, window) ||
         cx_fmt(strict, sizeof strict, "%s/strict-%s.tsv", run, window)) return 0;
     int64_t n = 0;
-    char *receipt = read_table(marker, &n);
-    if (!receipt) return 0;
-    int ok = n <= 4096 && !strncmp(receipt, "MANUAL_RESUME\t1\n", 16) &&
-        marker_field(receipt, "batch", row[0]) && marker_field(receipt, "class", row[1]) &&
-        marker_field(receipt, "expires_ts", row[3]) && marker_field(receipt, "authorizer", row[4]) &&
-        marker_field(receipt, "reason", row[7]) && !sy_sha256_hex(receipt, n, digest) &&
+    unsigned char *receipt = 0;
+    sy_stat_t st;
+    if (sy_lstat(marker, &st) || st.kind != 'f' ||
+        sy_read_file(marker, &receipt, &n, 2L << 20) || !receipt ||
+        !n || receipt[n - 1] != '\n' || memchr(receipt, 0, n)) {
+        mm_free(receipt);
+        return 0;
+    }
+    int ok = marker_approved((const char *)receipt, n, row) && !sy_sha256_hex(receipt, n, digest) &&
         !pm_verify_marker(marker, strict, window, source, candidate) &&
-        !pm_sha(marker, 4096, reread) && !strcmp(digest, reread);
+        !pm_sha(marker, 2L << 20, reread) && !strcmp(digest, reread);
     mm_free(receipt);
     return ok;
 }

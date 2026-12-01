@@ -60,14 +60,82 @@ static int pm_native(const char *text, const char *window) {
            (!strncmp(text, "PREBUILD_SELF\tKEEP_GOING\trc=", 27) &&
             strchr(text, '\n') == text + strlen(text) - 1);
 }
+static long pm_expiry(const char *text) {
+    if (!*text || text[strspn(text, "0123456789")]) return 0;
+    errno = 0;
+    long expires = strtol(text, 0, 10);
+    return errno || expires <= 0 ? 0 : expires;
+}
+
+static const char *pm_manual_v2(char *p, const char *strict, const char *window,
+                                const char *revision, const char *candidate) {
+    const char *keys[] = {"window\t", "rev\t", "candidate_sha256\t", "strict_sha256\t"};
+    char *identity[4], *ids[4096];
+    const char *token = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ._-";
+    const char *bad = "done-marker-format";
+    for (int i = 0; i < 4; i++) {
+        char *end = strchr(p, '\n');
+        size_t k = strlen(keys[i]);
+        if (!end || (size_t)(end - p) <= k || strncmp(p, keys[i], k)) return bad;
+        *end = 0;
+        identity[i] = p + k;
+        p = end + 1;
+    }
+    if (strcmp(identity[0], window) || !pm_hex(identity[1], 40) ||
+        !pm_hex(identity[2], 64) || !pm_hex(identity[3], 64)) return bad;
+    if (strcmp(identity[1], revision) || strcmp(identity[2], candidate))
+        return "done-marker-identity";
+    int count = 0;
+    long now = sy_wall_s();
+    while (*p) {
+        char *end = strchr(p, '\n');
+        if (!end || count == 4096 || strncmp(p, "batch\t", 6)) return bad;
+        *end = 0;
+        char *fields[5];
+        char *field = p + 6;
+        for (int i = 0; i < 5; i++) {
+            char *tab = strchr(field, '\t');
+            if (!!tab != (i < 4) || field == tab || !*field) return bad;
+            if (tab) *tab = 0;
+            if (strchr(field, '\r')) return bad;
+            fields[i] = field;
+            if (tab) field = tab + 1;
+        }
+        if (fields[0][strspn(fields[0], token)] || fields[3][strspn(fields[3], token)] ||
+            !pm_class(fields[1])) return bad;
+        long expires = pm_expiry(fields[2]);
+        if (!expires) return bad;
+        if (now >= expires) return "done-marker-expired";
+        for (int i = 0; i < count; i++) if (!strcmp(ids[i], fields[0])) return bad;
+        ids[count++] = fields[0];
+        p = end + 1;
+    }
+    if (!count) return bad;
+    char actual[65];
+    if (pm_sha(strict, 4L << 20, actual) || strcmp(actual, identity[3]))
+        return "done-marker-strict-changed";
+    return 0;
+}
+
 const char *pm_verify_marker(const char *marker, const char *strict, const char *window,
                              const char *revision, const char *candidate) {
-    size_t n;
+    int64_t n = 0;
     sy_stat_t st;
-    if (sy_lstat(marker, &st) || st.kind != 'f' || st.size <= 0 || st.size > 4096)
+    if (sy_lstat(marker, &st) || st.kind != 'f' || st.size <= 0 || st.size > (2L << 20))
         return "done-marker-unreadable";
-    char *text = cx_read(marker, &n);
-    if (!text || n > 4096 || memchr(text, 0, n)) { free(text); return "done-marker-unreadable"; }
+    unsigned char *raw = 0;
+    if (sy_read_file(marker, &raw, &n, 2L << 20) || !raw || !n || memchr(raw, 0, n)) {
+        free(raw);
+        return "done-marker-unreadable";
+    }
+    char *text = (char *)raw;
+    const char *v2 = "MANUAL_RESUME\t2\n";
+    if (!strncmp(text, v2, strlen(v2))) {
+        const char *why = pm_manual_v2(text + strlen(v2), strict, window, revision, candidate);
+        free(text);
+        return why;
+    }
+    if (n > 4096) { free(text); return "done-marker-unreadable"; }
     if (pm_native(text, window)) { free(text); return 0; }
     const char *keys[] = {"window", "class", "batch", "rev", "candidate_sha256", "strict_sha256",
                          "expires_ts", "authorizer", "reason"};
@@ -92,10 +160,8 @@ const char *pm_verify_marker(const char *marker, const char *strict, const char 
     if (strcmp(values[0], window) || !pm_class(values[1]) ||
         !pm_hex(values[3], 40) || !pm_hex(values[4], 64) || !pm_hex(values[5], 64))
         goto finish;
-    for (const char *p = values[6]; *p; p++) if (*p < '0' || *p > '9') goto finish;
-    errno = 0;
-    long expires = strtol(values[6], 0, 10);
-    if (errno || expires <= 0) goto finish;
+    long expires = pm_expiry(values[6]);
+    if (!expires) goto finish;
     if (strcmp(revision, values[3]) || strcmp(candidate, values[4])) {
         why = "done-marker-identity"; goto finish;
     }

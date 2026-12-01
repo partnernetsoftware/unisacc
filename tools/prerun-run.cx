@@ -222,12 +222,15 @@ static int progress(const char *wanted) {
         total++;
         if (wanted && !strcmp(v[0], wanted)) {
             int accounted = 0, red = 0;
+            unsigned char seen[PR_MAX] = {0};
             long expected;
             for (char *id = v[4]; id; ) {
                 char *comma = strchr(id, ',');
                 if (comma) *comma++ = 0;
                 Row *r = row_find(current, ncurrent, id);
                 if (!r || (!strcmp(r->state, "PASS") ? (!r->raw || r->rc) : !classify(r))) break;
+                if (seen[r - current]) break;
+                seen[r - current] = 1;
                 if (strcmp(r->state, "PASS")) red++;
                 accounted++;
                 id = comma;
@@ -482,7 +485,7 @@ static int producer_evidence(const char *window, const Row *p) {
     return match;
 }
 static int mark_window(const char *window) {
-    char path[4400], marker[4096], name[4400], strict_sha[65];
+    char path[4400], name[4400], strict_sha[65];
     if (!window_name(window) || cx_fmt(path, sizeof path, "%s/strict-%s.tsv", out, window) || sy_is_reg(path) != 1 ||
         !load_strict(path, 1) || !progress(window) ||
         !row_find(current, ncurrent, stop_id) ||
@@ -490,24 +493,33 @@ static int mark_window(const char *window) {
         cx_fmt(name, sizeof name, "%s/done.%s", out, window) ||
         pm_sha(path, 4L << 20, strict_sha))
         return 0;
-    Row *approved = 0;
+    size_t cap = 512 + (size_t)ncurrent * 480;
+    char *marker = malloc(cap);
+    if (!marker) return 0;
+    int used = snprintf(marker, cap, "MANUAL_RESUME\t2\nwindow\t%s\nrev\t%s\n"
+                        "candidate_sha256\t%s\nstrict_sha256\t%s\n",
+                        window, revision, digest, strict_sha);
+    if (used < 0 || (size_t)used >= cap) { free(marker); return 0; }
+    int approved = 0;
     for (int i = 0; i < ncurrent; i++) {
+        if (!strcmp(current[i].state, "PASS")) continue;
         Row *p = classify(&current[i]);
-        if (!p || !strcmp(current[i].state, "PASS")) continue;
-        if (!strcmp(p->kind, "no-producer") && !producer_evidence(window, p)) return 0;
-        if (approved) return 0; /* Contract v1 names exactly one authorized red. */
-        approved = p;
+        if (!p || strpbrk(p->reason, "\t\r\n") ||
+            (!strcmp(p->kind, "no-producer") && !producer_evidence(window, p))) {
+            free(marker);
+            return 0;
+        }
+        int n = snprintf(marker + used, cap - (size_t)used, "batch\t%s\t%s\t%ld\t%s\t%s\n",
+                         p->id, p->kind, p->expires, p->authorizer, p->reason);
+        if (n < 0 || (size_t)n >= cap - (size_t)used) { free(marker); return 0; }
+        used += n;
+        approved++;
     }
-    if (!approved || cx_fmt(marker, sizeof marker,
-        "MANUAL_RESUME\t1\nwindow\t%s\nclass\t%s\nbatch\t%s\nrev\t%s\ncandidate_sha256\t%s\n"
-        "strict_sha256\t%s\nexpires_ts\t%ld\nauthorizer\t%s\nreason\t%s\n",
-        window, approved->kind, approved->id, revision, digest, strict_sha, approved->expires,
-        approved->authorizer, approved->reason)) return 0;
-    int rc = pm_publish_marker(out, name, marker);
+    int rc = approved ? pm_publish_marker(out, name, marker) : -1;
     if (rc == -EEXIST) refuse("done-marker-exists");
-    if (rc) return 0;
-    fputs(marker, stdout);
-    return 1;
+    if (!rc) fputs(marker, stdout);
+    free(marker);
+    return !rc;
 }
 static int read_stop(char *text, char *window, int cap) {
     int found = 0;
@@ -668,6 +680,62 @@ static void fixture_result(const char *name, int ok, int *failed) {
     if ((self_part == 1 && self_drive_now) || (self_part == 2 && !self_drive_now)) return;
     printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
     if (!ok) (*failed)++;
+}
+
+static void multired_fixture(int *failed) {
+    static const char *ids[] = {"demo", "second", "third"};
+    char strict[4096], marker[4400], receipt[4400];
+    int used = snprintf(strict, sizeof strict, "# source=%s\n", revision);
+    int ready = used > 0 && (size_t)used < sizeof strict;
+    for (int i = 0; ready && i < 3; i++) {
+        int n = i == 2 ? snprintf(strict + used, sizeof strict - (size_t)used,
+            "third\tproduct-qualification\tUNKNOWN\t3\t-\t10\t1.0\t0\tno-BATCH_RUN rc=3\n") :
+            snprintf(strict + used, sizeof strict - (size_t)used,
+            "%s\tproduct-qualification\tFAIL\t1\t%s\t10\t1.0\t0\t-\n"
+            "RAW\tBATCH_RUN\tid=%s\tstatus=FAIL\trc=1\ttransport=0\tcandidate=%s\tassertions=1\n",
+            ids[i], digest, ids[i], digest);
+        if (n < 0 || (size_t)n >= sizeof strict - (size_t)used) ready = 0;
+        else used += n;
+        policy[i] = policy[0];
+        if (cx_fmt(policy[i].id, sizeof policy[i].id, "%s", ids[i])) ready = 0;
+    }
+    ready = ready && !cx_fmt(marker, sizeof marker, "%s/done.W0001", out) &&
+        !cx_fmt(receipt, sizeof receipt, "%s/strict-W0001.tsv", out) &&
+        !cx_fmt(stop_id, sizeof stop_id, "demo") &&
+        fixture_put("strict-W0001.tsv", strict) &&
+        fixture_put("windows.tsv", "window\tjobs\tphase\tcount\tids\n"
+            "W0000\t1\tnormal\t1\tdemo\nW0001\t1\tnormal\t3\tdemo,second,third\n");
+    policies = 2;
+    fixture_result("multired-one-unlisted-stops", ready && !mark_window("W0001") &&
+                   sy_exists(marker) == 0, failed);
+    policies = 3;
+    ready = ready && !cx_fmt(policy[2].kind, sizeof policy[2].kind, "no-producer") &&
+        !cx_fmt(policy[2].reason, sizeof policy[2].reason, "no-producer=fixture");
+    fixture_result("multired-missing-producer-evidence-stops",
+                   ready && !mark_window("W0001") && sy_exists(marker) == 0, failed);
+    char body[8192], log_dir[4400], deferred[256], why[80];
+    OfDeferred no_producer = {0};
+    ready = ready && !cx_fmt(no_producer.id, sizeof no_producer.id, "%s", ids[2]) &&
+        !cx_fmt(no_producer.reason, sizeof no_producer.reason, "prepare-failed=%s", policy[2].reason) &&
+        of_fmt_deferred(deferred, sizeof deferred, &no_producer, why, sizeof why) > 0;
+    ready = ready && !cx_fmt(log_dir, sizeof log_dir, "%s/qualify-log-fixture", out) &&
+        !sy_mkdir(log_dir, 0700) &&
+        !cx_fmt(body, sizeof body, "QUALIFY_BATCH_LOG\tthird\tattempt=1\tpath=%s/third.1.out\n", log_dir) &&
+        fixture_put("strict-W0001.tsv.stderr", body) &&
+        fixture_put("qualify-log-fixture/third.1.out", deferred);
+    int good = ready && mark_window("W0001") &&
+               !pm_verify_marker(marker, receipt, "W0001", revision, digest);
+    unsigned char *text = 0;
+    int64_t bytes = 0;
+    good = good && !sy_read_file(marker, &text, &bytes, sizeof body) && text &&
+        !strncmp((const char *)text, "MANUAL_RESUME\t2\n", 16);
+    for (int i = 0; good && i < 3; i++)
+        good = !cx_fmt(body, sizeof body, "\nbatch\t%s\t%s\t%ld\tfixture-cc\t%s\n",
+                       ids[i], policy[i].kind, policy[i].expires, policy[i].reason) &&
+               strstr((const char *)text, body);
+    free(text);
+    fixture_result("multired-all-listed-marked-and-resumable", good, failed);
+    policies = 1;
 }
 static int quiet_fixture(void) {
     char strict[1024], path[4400];
@@ -877,6 +945,7 @@ static int self_test(void) {
     fixture_result("quiet-list-omits-superseded-incomplete", quiet_fixture(), &failed);
     fixture_result("policy-expiry-three-hour-floor", policy_expiry(10001, 10000) == 20800, &failed);
     fixture_result("policy-expiry-later-freeze-deadline", policy_expiry(25000, 10000) == 25000, &failed);
+    if (self_part != 2) multired_fixture(&failed);
     fixture_result("fixture-cleanup", !sy_remove_all(out), &failed);
     printf("PRERUN_RUN_SELFTEST\tfailed=%d\n", failed);
     return failed ? 1 : 0;
