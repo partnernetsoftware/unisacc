@@ -1,0 +1,58 @@
+/* tools/check-prerun-alert-surface.cx -- product check (prerun-run): STOP.alert is surfaced by --status.
+ *   sh ./unisacc.com tools/check-prerun-alert-surface.cx [-- --mutate noalert]
+ * With STOP.alert in the run dir, --status prints PRERUN_STOP_ALERT_SURFACED and exits 3; without it, no such
+ * line and exit 0. Ends: CHECK_PRERUN_ALERT_SURFACE<TAB>ok=N<TAB>failed=M */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use mem.bytes
+#pragma cx use text.text
+
+#define CAS_PW 4400
+
+static int cas_status(const char *dir, const char *alert, int *rc_out, char *seen, size_t seen_cap) {
+    char path[CAS_PW], why[256] = {0};
+    char *argv[] = {"sh", "./unisacc.com", "tools/prerun-run.cx", "--", "--status", "--out", (char *)dir, "--version", "0.1.14", 0};
+    np_result r = {0};
+    if (cx_fmt(path, sizeof path, "%s/windows.tsv", dir) || cx_write(path, "W0000\t1\tlong\t1\tx1\n", 18)) return -1;
+    if (cx_fmt(path, sizeof path, "%s/STOP.alert", dir)) return -1;
+    sy_unlink(path);
+    if (alert && cx_write(path, alert, strlen(alert))) return -1;
+    int rc = np_run(argv, ".", 0, 45, &r, why, sizeof why);
+    *rc_out = rc ? 100 : r.rc;
+    seen[0] = 0;
+    if (r.out) {
+        const char *k = "PRERUN_STOP_ALERT_SURFACED\t";
+        size_t kl = strlen(k), n = strlen(r.out);
+        for (size_t i = 0; i + kl <= n; i++)
+            if (mm_same(r.out + i, k, kl)) { cx_fmt(seen, (int)seen_cap, "%.120s", r.out + i); break; }
+    }
+    np_free(&r);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    char base[CAS_PW], work[CAS_PW], d1[CAS_PW], d2[CAS_PW], s1[256], s2[256];
+    int mut_noalert = 0, rc1 = -1, rc2 = -1;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) continue;
+        if (!strcmp(argv[i], "--mutate") && i + 1 < argc && !strcmp(argv[i + 1], "noalert")) { mut_noalert = 1; i++; }
+        else printf("CHECK_PRERUN_ALERT_SURFACE\tNOTE\tignored-argument=%s\n", argv[i]);
+    }
+    if (sr_default("check-prerun-alert-surface", base, sizeof base) || mkdir(base, 0700) != 0 && errno != EEXIST ||
+        cx_fmt(work, sizeof work, "%s/cas-%d", base, (int)getpid()) || mkdir(work, 0700) != 0 && errno != EEXIST ||
+        cx_fmt(d1, sizeof d1, "%s/with", work) || mkdir(d1, 0700) != 0 && errno != EEXIST ||
+        cx_fmt(d2, sizeof d2, "%s/without", work) || mkdir(d2, 0700) != 0 && errno != EEXIST) {
+        printf("CHECK_PRERUN_ALERT_SURFACE\tREFUSE\treason=session-setup\tdetail=%s\n", base);
+        return 2;
+    }
+    const char *alert = "PRERUN_STOP_ALERT\trc=1\tnproc=16\tloadavg_running_total=0.5 0.4 0.3 3/812 1234\tout=/x\n";
+    cas_status(d1, mut_noalert ? 0 : alert, &rc1, s1, sizeof s1);
+    cas_status(d2, 0, &rc2, s2, sizeof s2);
+    ck(rc1 == 3 && s1[0] && strstr(s1, "nproc=16") && strstr(s1, "loadavg_running_total="),
+       "alert-present-surfaced: --status prints the STOP.alert line and exits 3");
+    ck(rc2 == 0 && !s2[0], "alert-absent-quiet: --status without STOP.alert prints no alert line and exits 0");
+    printf("CHECK_PRERUN_ALERT_SURFACE\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

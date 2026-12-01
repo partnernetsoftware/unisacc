@@ -2,7 +2,11 @@
    Stream driver progress while retaining only a bounded stop record.
    --stamp-policy-row FREEZE_DEADLINE_EPOCH ROW emits a new TSV policy row.
    Supply the eight policy columns with an empty fourth field and append the
-   emitted row to the policy file before starting the supervisor. */
+   emitted row to the policy file before starting the supervisor.
+   Exit codes: 0 done, 1 driver stop, 2 refusal, 3 stopped with alert: STOP.alert
+   (written by prerun-drive on a red stop: rc, nproc, loadavg running/total, out dir)
+   exists in the run directory; --status and the final summary print it as
+   PRERUN_STOP_ALERT_SURFACED. A new run removes a stale STOP.alert first. */
 #pragma cx use sys.env
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -287,6 +291,17 @@ static int fold_strict(const char *dir_path, Row *rows, int *count, int old) {
     }
     return 0;
 }
+#define PR_RC_ALERT 3
+static int stop_alert(void) {
+    char path[4400];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/STOP.alert", out) || sy_read_file(path, &b, &n, 4096) || !b) return 0;
+    while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) n--;
+    printf("PRERUN_STOP_ALERT_SURFACED\t%.*s\n", (int)n, (const char *)b);
+    free(b);
+    return 1;
+}
 static int status(void) {
     if (fold_strict(out, latest, &nlatest, 0)) return 2;
     puts("batch\tstatus\tclass\treason");
@@ -295,7 +310,8 @@ static int status(void) {
         if (strcmp(r->state, "PASS"))
             printf("%s\t%s\t%s\t%s\n", r->id, r->state, p ? p->kind : "real-red", p ? p->reason : "-");
     }
-    return progress(0) ? 0 : refuse("status-window-plan");
+    if (!progress(0)) return refuse("status-window-plan");
+    return stop_alert() ? PR_RC_ALERT : 0;
 }
 static int shell_path(const char *s) {
     return s && s[0] == '/' &&
@@ -814,6 +830,10 @@ int main(int argc, char **argv) {
     free(image);
     int lock = pm_lock(out, -1, 0);
     if (lock < 0) return refuse("run-lock-held");
+    {
+        char stale[4400];
+        if (!cx_fmt(stale, sizeof stale, "%s/STOP.alert", out)) sy_unlink(stale);
+    }
     long deadline = sy_wall_s() + 10800;
     int rc = 2;
     for (int i = 0; i <= policies; i++) {
@@ -834,5 +854,6 @@ int main(int argc, char **argv) {
         if (!progress(0)) { rc = refuse("progress"); break; }
     }
     sy_close(lock);
+    if (rc != 0 && rc != 2 && stop_alert()) return PR_RC_ALERT;
     return rc;
 }
