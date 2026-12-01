@@ -340,6 +340,39 @@ static void bench(const char *which) {
     }
 }
 
+static void group_blob_shards(void) {
+    char tmp[1200], repo[1400], file[1500], src[2400], cmd[6000];
+    if (sy_realpath(".", src, sizeof src) < 0 ||
+        sy_mkdtemp(sy_tmpdir(), "check-precommit-blobs-", tmp, sizeof tmp)) {
+        ck(0, "blob-shards.setup");
+        return;
+    }
+    int ok = !cx_fmt(repo, sizeof repo, "%s/repo", tmp) && !sy_mkdir(repo, 0700) &&
+        !cx_fmt(cmd, sizeof cmd,
+            "git -C '%s' init -q && git -C '%s' -c user.name=fixture -c user.email=t@t commit --allow-empty -qm base "
+            "&& sh '%s/unisacc.com' -o '%s/pc.bin' '%s/tools/precommit.cx'", repo, repo, src, tmp, src) &&
+        !sh(cmd, out, sizeof out, 0);
+    for (int i = 0; ok && i < 300; i++) {
+        ok = !cx_fmt(file, sizeof file, "%s/entry-%03d.tsv", repo, i) &&
+             !sy_write_file(file, "clean\trow\n", 10, 0600);
+    }
+    const char *marker = "<<<<" "<<< staged\n";
+    ok = ok && !cx_fmt(file, sizeof file, "%s/entry-299.tsv", repo) &&
+        !cx_fmt(cmd, sizeof cmd, "git -C '%s' add -- .", repo) && !sh(cmd, out, sizeof out, 0) &&
+        !sy_write_file(file, marker, strlen(marker), 0600) &&
+        !cx_fmt(cmd, sizeof cmd, "cd '%s' && UNISACC_PRECOMMIT_SERIAL=1 '%s/pc.bin'", repo, tmp);
+    ck(ok && !sh(cmd, out, sizeof out, 0) && has(out, "PRECOMMIT\tstaged_cx=0\tblocked=0"),
+       "blob-shards.300-clean-index-ignores-worktree-marker");
+    if (ok && !sy_write_file(file, marker, strlen(marker), 0600) &&
+        !cx_fmt(cmd, sizeof cmd,
+            "cd '%s' && git add -- entry-299.tsv && UNISACC_PRECOMMIT_SERIAL=1 '%s/pc.bin'", repo, tmp)) {
+        int rc = sh(cmd, out, sizeof out, 0);
+        ck(rc == 1 && has(out, "conflict-markers: entry-299.tsv:1"),
+           "blob-shards.marker-in-last-shard-refused");
+    } else ck(0, "blob-shards.marker-in-last-shard-refused");
+    (void)sy_remove_all(tmp);
+}
+
 /* PC: commit gate evaluates staged tree only (immune to unstaged foreign edits in shared worktree),
  * never shares inodes/hardlinks (st_nlink==1) in precommit-tree.* or cov_link_dir, cleans up all
  * precommit-* dirs on normal/fail/timeout(SIGTERM)/flow exits, and sweeps >30min dead-PID stale dirs on startup. */
@@ -935,8 +968,8 @@ int main(int argc, char **argv) {
     }
     if (bn && (tx_eqz(bn, "before") || tx_eqz(bn, "after"))) { setup("bench",prepared); bench(bn); unlock(); return 0; }
     if (!group || tx_eqz(group, "all")) {
-        static const char *const all_s[] = {"na", "canary-cxlib", "reuse-verdict", "reuse-key", "reuse-commit", "toolsreg-a", "toolsreg-a2", "toolsreg-b", "toolsreg-c", "toolsreg-d", "tree-isolate", "stale-lock", "merge-disjoint"};
-        return run_flow_shards("all", all_s, 13, 4, t0);
+        static const char *const all_s[] = {"na", "canary-cxlib", "reuse-verdict", "reuse-key", "reuse-commit", "toolsreg-a", "toolsreg-a2", "toolsreg-b", "toolsreg-c", "toolsreg-d", "tree-isolate", "stale-lock", "merge-disjoint", "blob-shards"};
+        return run_flow_shards("all", all_s, 14, 4, t0);
     }
     if (tx_eqz(group, "pc")) {
         static const char *const pc_s[] = {"tree-isolate", "stale-lock", "merge-disjoint"};
@@ -950,12 +983,13 @@ int main(int argc, char **argv) {
         static const char *const tr_s[] = {"toolsreg-a", "toolsreg-a2", "toolsreg-b", "toolsreg-c", "toolsreg-d"};
         return run_flow_shards("toolsreg", tr_s, 5, 5, t0);
     }
-    if (group && (tx_eqz(group, "canary-cxlib") || tx_eqz(group, "tree-isolate") || tx_eqz(group, "stale-lock") || tx_eqz(group, "stale-lock-core") || tx_eqz(group, "stale-lock-e2e") || tx_eqz(group, "merge-disjoint"))) {
+    if (group && (tx_eqz(group, "canary-cxlib") || tx_eqz(group, "tree-isolate") || tx_eqz(group, "stale-lock") || tx_eqz(group, "stale-lock-core") || tx_eqz(group, "stale-lock-e2e") || tx_eqz(group, "merge-disjoint") || tx_eqz(group, "blob-shards"))) {
         if (tx_eqz(group, "canary-cxlib")) group_canary_cxlib(prepared);
         if (tx_eqz(group, "tree-isolate")) group_tree_isolate();
         if (tx_eqz(group, "stale-lock") || tx_eqz(group, "stale-lock-core")) group_stale_lock();
         if (tx_eqz(group, "stale-lock") || tx_eqz(group, "stale-lock-e2e")) group_stale_lock_e2e();
         if (tx_eqz(group, "merge-disjoint")) group_merge_disjoint();
+        if (tx_eqz(group, "blob-shards")) group_blob_shards();
         sy_printf("CHECK_PRECOMMIT_GATES\tgroup=%s\tfailed=%d\twall_ms=%ld\n", group, failed, sy_now_ms() - t0);
         return failed ? 1 : 0;
     }

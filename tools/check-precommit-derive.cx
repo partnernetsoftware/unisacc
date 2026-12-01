@@ -379,11 +379,14 @@ static void cpd_family_control(const char *tmp, char *out) {
     }
 }
 
-static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_coverage) {
+static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_coverage, const char *rehearsal_mode) {
     long t0 = sy_now_ms();
     char tmp[512], cwd[CPD_PW], out[CPD_OUT], cmd[8192], hook[CPD_PW];
     const char *policy = "lane-map\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/lane-map.tsv\ttests/manifests/*\t1\t20\tintegrator\n"
                          "tables-gen\ttools/tables-gen.cx\tsh ./unisacc.com tools/tables-gen.cx -- --check\tsh ./unisacc.com tools/tables-gen.cx -- --write\ttests/batches.tsv tests/coverage.tsv\ttests/manifests/*\t1\t20\tintegrator\n";
+    int generic_mode = rehearsal_mode && tx_eqz(rehearsal_mode, "--lane-preview-unavailable");
+    if (generic_mode)
+        policy = "lane-map\ttools/derive.cx\tsh ./unisacc.com tools/derive.cx\tsh ./unisacc.com tools/derive.cx -- --write\tbuild/lane-map.tsv\tplans/preview-input.txt\t1\t20\tintegrator\n";
     const char *driver = "int main(void){printf(\"DERIVE\\tlane-map\\tDRIFT\\t1\\nDERIVE_SUMMARY\\tok=0\\tdrift=1\\trefused=0\\tskipped=0\\telapsed_ms=1\\n\");return 1;}\n";
     const char *registry = "int main(void){printf(\"MISSING\\ttests/batches.tsv\\tlane-batch\\n\");return 1;}\n";
     const char *genall = "int main(void){printf(\"GEN_CHECK\\tfixture\\tDIFF\\t1\\nGEN_ALL_SUMMARY\\ttotal=1\\tpass=0\\tdiff=1\\terror=0\\tuncovered=0\\tms=1\\n\");return 1;}\n";
@@ -400,9 +403,10 @@ static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_c
     if (cx_fmt(cmd, sizeof cmd,
                "cd '%s' && git init -qb main && git config user.name fixture && git config user.email fixture@example.invalid && "
                "mkdir -p tools build exec/facts tests/manifests plans && ln -s '%s/unisacc.com' unisacc.com && ln -s '%s/cx' cx && "
-               "ln -s '%s/tools/cxlib' tools/cxlib && cp '%s/cxroot.tsv' cxroot.tsv && cp '%s/tools/tables-gen.cx' tools/ && "
+               "ln -s '%s/tools/cxlib' tools/cxlib && ln -s '%s/tools/dv' tools/dv && "
+               "cp '%s/cxroot.tsv' cxroot.tsv && cp '%s/tools/tables-gen.cx' tools/ && "
                "mkdir -p hook-tree/build && ln -s ../tools ../exec ../tests ../cx ../cxroot.tsv ../unisacc.com hook-tree/",
-               tmp, cwd, cwd, cwd, cwd, cwd)) cpd_abort("lane-setup");
+               tmp, cwd, cwd, cwd, cwd, cwd, cwd)) cpd_abort("lane-setup");
     cpd_sh(cmd, out);
     char file[CPD_PW];
     const char *roster = "| id | ver | goal | owner | branch | state | waits_on | last_sha |\n"
@@ -440,7 +444,7 @@ static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_c
     const char *bad_rows[] = {bad_shape, bad_batch};
     const char *reasons[] = {"coverage\tcoverage-shape", "batch\tbatch-layer"};
     const char *cases[] = {"lane-refuses-invalid-manifest-layer-before-projection", "lane-refuses-invalid-batch-layer-before-projection"};
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; !rehearsal_mode && i < 2; i++) {
         if (cx_write(file, bad_rows[i], strlen(bad_rows[i]))) cpd_abort("lane-invalid-manifest");
         int bad = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         if (out[0]) fputs(out, stdout);
@@ -451,6 +455,89 @@ static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_c
             if (cx_fmt(reset, sizeof reset, "cd '%s' && git reset --soft HEAD^", tmp)) cpd_abort("lane-red-reset");
             cpd_sh(reset, out);
         }
+    }
+    if (rehearsal_mode) {
+        char rehearsal[8192];
+        int precheck_mode = tx_eqz(rehearsal_mode, "--lane-precheck-ledger");
+        int reject_mode = tx_eqz(rehearsal_mode, "--lane-preview-single-anchor");
+        if (cx_write(file, bad_shape, strlen(bad_shape)) ||
+            cx_fmt(rehearsal, sizeof rehearsal,
+                "cd '%s' && ln -s '%s/tools/precommit.cx' tools/precommit.cx && ln -s '%s/ext' ext && "
+                "git add tests/manifests/lane-batch.tsv && cp .git/index original.index", tmp, cwd, cwd))
+            cpd_abort("lane-preview-staged-baseline");
+        cpd_sh(rehearsal, out);
+        if (cx_write(file, manifest, strlen(manifest))) cpd_abort("lane-preview-working-manifest");
+        if (precheck_mode) {
+            if (cx_fmt(rehearsal, sizeof rehearsal,
+                "cd '%s' && blob=$(git hash-object --no-filters tests/manifests/lane-batch.tsv) && "
+                "if git cat-file -e \"$blob\"; then exit 2; else "
+                "UNISACC_PRECOMMIT_NO_ISOLATE=1 sh ./unisacc.com tools/precommit.cx -- --precheck tests/manifests/lane-batch.tsv; fi",
+                tmp)) cpd_abort("lane-precheck-ledgers");
+            int trial = ckk_sh("check-precommit-derive", rehearsal, out, sizeof out);
+            ck(trial == 0 && ckk_has(out, CPD_OUT, "PRECHECK_SUMMARY blocked=0") &&
+               ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED\tgate=derive\t") &&
+               ckk_has(out, CPD_OUT, "scope=preview"), "lane-precheck-exercises-private-deferral");
+            if (cx_fmt(rehearsal, sizeof rehearsal,
+                "cd '%s' && cmp original.index .git/index && test ! -e build/deferred-gates.tsv && "
+                "test ! -e .git/unisacc-deferred-gates.tsv && "
+                "blob=$(git hash-object --no-filters tests/manifests/lane-batch.tsv) && ! git cat-file -e \"$blob\"",
+                tmp)) cpd_abort("lane-check-anchors");
+            ck(ckk_sh("check-precommit-derive", rehearsal, out, sizeof out) == 0,
+               "lane-precheck-preserves-index-anchors-and-objects");
+        } else {
+            if (generic_mode) {
+                if (cx_fmt(rehearsal, sizeof rehearsal, "git -C '%s' symbolic-ref HEAD refs/heads/main", tmp))
+                    cpd_abort("lane-preview-unavailable-branch");
+                cpd_sh(rehearsal, out);
+                char d[CPD_PW], input[CPD_PW];
+                const char *unavailable = "int main(void){return 99;}\n";
+                if (cx_fmt(d, sizeof d, "%s/tools/derive.cx", tmp) ||
+                    cx_write(d, unavailable, strlen(unavailable)) ||
+                    cx_fmt(input, sizeof input, "%s/plans/preview-input.txt", tmp) ||
+                    cx_write(input, "fixture\n", 8)) cpd_abort("lane-preview-unavailable-driver");
+            }
+            char local[CPD_PW], mirror[CPD_PW], body[1200], hash_input[1300], digest[65], seed[1400];
+            if (cx_fmt(rehearsal, sizeof rehearsal, "git -C '%s' rev-parse 'HEAD^{tree}' HEAD", tmp))
+                cpd_abort("lane-preview-oids");
+            cpd_sh(rehearsal, out);
+            if (strlen(out) != 82 || out[40] != '\n' || out[81] != '\n' ||
+                cx_fmt(body, sizeof body, "%s\t1\t%s\tderive\tintegrator-derived\t%.40s\t%.40s\tintegrator merge --only lane-map",
+                       "DEFERRED", tmp, out, out + 41) ||
+                cx_fmt(hash_input, sizeof hash_input, "%064d\t%s", 0, body) ||
+                sy_sha256_hex(hash_input, strlen(hash_input), digest) ||
+                cx_fmt(seed, sizeof seed, "%s\t%s\n", body, digest) ||
+                cx_fmt(local, sizeof local, "%s/build/deferred-gates.tsv", tmp) ||
+                cx_fmt(mirror, sizeof mirror, "%s/.git/unisacc-deferred-gates.tsv", tmp) ||
+                cx_write(local, seed, strlen(seed)) || (!reject_mode && cx_write(mirror, seed, strlen(seed))) ||
+                cx_fmt(local, sizeof local, "%s/preview-baseline.tsv", tmp) ||
+                cx_write(local, seed, strlen(seed))) cpd_abort("lane-preview-seed");
+            if (cx_fmt(rehearsal, sizeof rehearsal,
+                "cd '%s' && UNISACC_PRECOMMIT_NO_ISOLATE=1 sh ./unisacc.com '%s/tools/precommit-preview.cx' -- "
+                "--preview --root '%s' --files %s", tmp, cwd, cwd,
+                generic_mode ? "plans/preview-input.txt" : "tests/manifests/lane-batch.tsv"))
+                cpd_abort("lane-preview-ledgers");
+            int trial = ckk_sh("check-precommit-derive", rehearsal, out, sizeof out);
+            if (reject_mode)
+                ck(trial == 1 && ckk_has(out, CPD_OUT, "deferred-lane-anchor-invalid") &&
+                   !ckk_has(out, CPD_OUT, "scope=preview"), "lane-preview-refuses-single-anchor");
+            else
+                ck(trial == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_PREVIEW\tblocked=0") &&
+                   ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED gate=derive") &&
+                   ckk_has(out, CPD_OUT, "scope=preview") &&
+                   (!generic_mode || (ckk_has(out, CPD_OUT, "DERIVE_GATE_UNAVAILABLE") &&
+                    !ckk_has(out, CPD_OUT, "WARN DEFERRED_GATE gate=derive"))),
+                   "lane-preview-exercises-private-deferral");
+            if (cx_fmt(rehearsal, sizeof rehearsal,
+                "cd '%s' && cmp original.index .git/index && cmp preview-baseline.tsv build/deferred-gates.tsv && %s",
+                tmp, reject_mode ? "test ! -e .git/unisacc-deferred-gates.tsv" :
+                                   "cmp preview-baseline.tsv .git/unisacc-deferred-gates.tsv")) cpd_abort("lane-preview-anchors");
+            ck(ckk_sh("check-precommit-derive", rehearsal, out, sizeof out) == 0,
+               "lane-preview-leaves-index-and-both-anchors-unchanged");
+        }
+        if (sy_remove_all(tmp)) cpd_abort("lane-preview-cleanup");
+        printf("CHECK_PRECOMMIT_DERIVE\tok=%d\tfailed=%d\tms=%ld\n",
+               ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+        return ck_failures() ? 1 : 0;
     }
     if (cx_write(file, manifest, strlen(manifest))) cpd_abort("lane-valid-manifest");
     int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
@@ -658,7 +745,10 @@ int main(int argc, char **argv) {
     if (argc > 1 && (tx_eqz(argv[1], "--lane-deferral") || tx_eqz(argv[1], "--lane-version-anchor") ||
                      tx_eqz(argv[1], "--lane-helper-coverage")))
         return cpd_lane_deferral(argc == 3 && argv[2][0] == '/' ? argv[2] : 0,
-                                 tx_eqz(argv[1], "--lane-version-anchor"), tx_eqz(argv[1], "--lane-helper-coverage"));
+                                 tx_eqz(argv[1], "--lane-version-anchor"), tx_eqz(argv[1], "--lane-helper-coverage"), 0);
+    if (argc == 2 && (tx_eqz(argv[1], "--lane-precheck-ledger") || tx_eqz(argv[1], "--lane-preview-ledger") ||
+                     tx_eqz(argv[1], "--lane-preview-unavailable") || tx_eqz(argv[1], "--lane-preview-single-anchor")))
+        return cpd_lane_deferral(0, 0, 0, argv[1]);
     long t0 = sy_now_ms();
     char out[CPD_OUT], cwd[CPD_PW], work[CPD_PW], repo[CPD_PW], repo2[CPD_PW], cmd[8192], p[CPD_PW];
     const char *td = sy_tmpdir();
