@@ -140,7 +140,7 @@
 | V17-precommit-cost | v0.1.17 | 分片读取暂存 blob，压缩逐路径 Git 进程数 | cdx | w/cdx | DONE | - | 16965b19f |
 | V17-devsvc-cold-accept | v0.1.17 | 预跑租约读取直连现有开发服务 | cdx-devsvc | w/cdx-devsvc | DONE | - | 100613158 |
 | V17-prerun-allowlist-gen | v0.1.18 | 预跑授权表生成和历史回放 | cdx-devsvc | w/cdx-devsvc | DEFERRED | U18-3 预跑生产者相位延至 v0.1.18(plans/version-roadmap.md:129) | 808b87e94 |
-| V17-freeze-readiness-rebind | v0.1.17 | 冻结就绪看板重绑定 | agy-cage | w/agy-cage | PREPARED | 集成后实跑 | 30e00bbe5 |
+| V17-freeze-readiness-rebind | v0.1.17 | 冻结就绪看板重绑定 | agy-cage | w/agy-cage | DONE | - | f0eeeaddb |
 | V17-merge-dup-rows | v0.1.18 | 合并时的重复行检查 | cdx-b | w/cdx-b | DEFERRED | cc 裁定延至 v0.1.18 首槽：d0a0c192e 为 6 文件近门改动(防共享表重复键与尾片缺失) | d0a0c192e |
 | V17-release-post-dry-no-write | v0.1.17 | 发布后 dry 的防写修复 | cdx-devsvc | w/cdx-devsvc | DONE | - | 4c0608901 |
 | V17-MIG-A | v0.1.17 | cx-pkgs 上游镜像，sysx 只收常规叶 | agy-cage | w/agy-cage | DONE | - | 83512cd55 |
