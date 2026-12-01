@@ -233,6 +233,30 @@ static int snapshot_receipts(void) {
     return !sy_dir_close(&d) && next == 0 && stage == 1 && archive == 1;
 }
 
+static int live_summary_has(const np_result *run, const char *state, const char *row) {
+    const char mark[] = "CACHE_PRUNE_LIVE\tversion=0.1.12\tfile=";
+    char name[128], path[4400], endrow[128];
+    const char *record = run->out;
+    while (record && *record && strncmp(record, mark, sizeof mark - 1)) {
+        const char *nl = strchr(record, '\n');
+        record = nl ? nl + 1 : 0;
+    }
+    if (!record || !*record) return 0;
+    if (!record || sscanf(record + strlen(mark), "%127[^\t\n]", name) != 1 ||
+        strncmp(name, "cache-prune-live-", sizeof("cache-prune-live-") - 1) ||
+        strchr(name, '/') || cx_fmt(path, sizeof path, "%s/%s", evidence, name) ||
+        cx_fmt(endrow, sizeof endrow, "# outcome=%s\tversion=0.1.12\trevision=", state)) return 0;
+    FILE *in = fopen(path, "r");
+    if (!in) return 0;
+    char line[512];
+    int exact = 0, outcome = 0;
+    while (fgets(line, sizeof line, in)) {
+        exact += !strcmp(line, row);
+        outcome += !strncmp(line, endrow, strlen(endrow));
+    }
+    return !fclose(in) && exact == 1 && outcome == 1;
+}
+
 static int snapshot_cases(void) {
     if (!snap_setup()) return 2;
     int held = sy_open(snap_lock, O_RDWR | O_CLOEXEC, 0);
@@ -255,8 +279,32 @@ static int snapshot_cases(void) {
        strstr(refuse.out, "snapshot-evidence-version-required") && snap_exists(STALE_SNAP ".partial", snap) == 1,
        "snap-evidence-version-required");
     pc_free(&refuse);
+    char *dry_receipt[] = {program, "--prune", "--dry-run", "--record-live-receipt",
+                           "--evidence-version", "0.1.12", repo, cache, "snap", 0};
     np_result execute = {0};
-    ck(snap_result("--execute", "0.1.12", &execute) && !execute.rc &&
+    char why[256];
+    ck(!pc_run(dry_receipt, repo, 0, 12, &execute, why, sizeof why, 1) && execute.rc == 2 &&
+       snap_exists(STALE_SNAP ".partial", snap) == 1, "live-receipt-refuses-dry-run");
+    pc_free(&execute);
+
+    char stage_path[4400], archive_path[4400], expected[256], aside[4400];
+    sy_stat_t stage, archive;
+    if (cx_fmt(stage_path, sizeof stage_path, "%s/" STALE_SNAP ".partial", snap) ||
+        cx_fmt(archive_path, sizeof archive_path, "%s/" STALE_SNAP ".partial.archive", snap) ||
+        sy_lstat(stage_path, &stage) || sy_lstat(archive_path, &archive) ||
+        cx_fmt(expected, sizeof expected, "STALE_PARTIAL\t2\t%lld\twriter-lock;identity;inventory;no-pin;age;freeze;lease;deadline\t0\n",
+               (long long)stage.size + archive.size) ||
+        cx_fmt(aside, sizeof aside, "%s/live-evidence-aside", tmp) ||
+        sy_rename(evidence, aside)) return 2;
+    char *record[] = {program, "--prune", "--execute", "--record-live-receipt",
+                      "--evidence-version", "0.1.12", repo, cache, "snap", 0};
+    ck(!pc_run(record, repo, 0, 12, &execute, why, sizeof why, 1) &&
+       execute.rc == 1 && execute.out && strstr(execute.out, "CACHE_PRUNE_LIVE\tREFUSE\topen-receipt") &&
+       snap_exists(STALE_SNAP ".partial", snap) == 1,
+       "live-receipt-open-failure-prevents-deletion");
+    pc_free(&execute);
+    if (sy_rename(aside, evidence)) return 2;
+    ck(!pc_run(record, repo, 0, 12, &execute, why, sizeof why, 1) && !execute.rc && execute.out &&
        strstr(execute.out, "SNAP_PRUNE\tDELETED\t" STALE_SNAP ".partial\t") &&
        strstr(execute.out, "SNAP_PRUNE\tDELETED\t" STALE_SNAP ".partial.archive\t") &&
        snap_exists(STALE_SNAP ".partial", snap) == 0 &&
@@ -266,6 +314,9 @@ static int snapshot_cases(void) {
        snap_exists(PIN_SNAP ".partial", snap) == 1 && snap_exists(complete, snap) == 1 &&
        snap_exists(".no-purge", snap) == 1 && snap_exists("chains/.no-purge", cache) == 1 &&
        snapshot_receipts(), "snap-only-stale-pair-deleted-with-receipts-under-parent-pin");
+    ck(live_summary_has(&execute, "COMPLETE", expected), "live-receipt-binds-deleted-bytes-and-checks");
+    ck(live_summary_has(&execute, "COMPLETE", "UNREFERENCED\t0\t0\t-\t0\n"),
+       "live-receipt-excludes-undeleted-classes");
     pc_free(&execute);
     return sy_close(chain) || sy_close(held);
 }
@@ -305,6 +356,68 @@ static int diag_row(const char *out, int pid, const char *kind, const char *cmd)
         if (end - line >= n && !memcmp(line, expected, n) && (!kind || end - line == n)) return 1;
         line = end + 1;
     }
+    return 0;
+}
+
+/* The fake accept-tree launcher presents a different registry on its later read.
+   Its state is entirely inside the fixture, as are the snapshots and locks. */
+static int recheck_cases(char **window, char **no_window) {
+    np_result r = {0};
+    char path[4400];
+    if (cx_fmt(path, sizeof path, "%s/" UNREF_SNAP ".partial.lock", snap)) return 2;
+    int fd = sy_open(path, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0 || sy_flock(fd, 2 | 4)) return 2;
+    ck(map_call(no_window, &r) && r.out &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=writer-lock\tpath=") &&
+       strstr(r.out, UNREF_SNAP ".partial.lock\trow=flock or inode validation rc=") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-writer-lock");
+    pc_free(&r);
+    if (sy_close(fd)) return 2;
+
+    if (put(repo, "build/freeze.tsv", FREEZE "0.1.16-FREEZE\t" LEDGER_REV "\tfixture\t9999999999\ttools\n", 0600) ||
+        !git("add", "build/freeze.tsv", 0, 0, 0) ||
+        !git("commit", "-qm", "active freeze fixture", 0, 0)) return 2;
+    char *record[] = {program, "--prune", "--execute", "--maintenance-window", "--record-live-receipt",
+                      "--evidence-version", "0.1.12", repo, cache, "snap", 0};
+    ck(map_call(record, &r) && r.rc == 1 &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=freeze-row\tpath=") &&
+       strstr(r.out, "build/freeze.tsv\trow=0.1.16-FREEZE\t" LEDGER_REV "\tfixture") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-freeze-row");
+    ck(live_summary_has(&r, "REFUSED", "UNREFERENCED\t0\t0\t-\t0\n"),
+       "live-receipt-refused-run-reports-zero");
+    pc_free(&r);
+    if (put(repo, "build/freeze.tsv", FREEZE, 0600) ||
+        !git("add", "build/freeze.tsv", 0, 0, 0) ||
+        !git("commit", "-qm", "retire freeze fixture", 0, 0)) return 2;
+
+    const char *unrelated =
+        "OK\taccept-trees\tn=1\nACCEPT_TREE\tid=fixture-other\tcommit=" LEDGER_REV "\tstate=active\n";
+    if (put(repo, "fixture-leases.tsv", unrelated, 0600)) return 2;
+    ck(map_call(window, &r) && r.rc == 1 &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=lease-row\tpath=devsvc accept-tree list\trow=ACCEPT_TREE\tid=fixture-other") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-lease-row");
+    pc_free(&r);
+
+    static const char changing[] =
+        "#!/bin/sh\n"
+        "if test -e fixture-probe-seen; then exec /bin/cat fixture-leases.tsv; fi\n"
+        ": >fixture-probe-seen\n"
+        "printf 'OK\\taccept-trees\\tn=0\\n'\n";
+    if (put(repo, "unisacc.com", changing, 0700) ||
+        put(repo, "fixture-leases.tsv", "BROKEN-REGISTRY\n", 0600)) return 2;
+    ck(map_call(window, &r) && r.rc == 1 &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=accept-tree-registry\tpath=devsvc accept-tree list\trow=BROKEN-REGISTRY") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-accept-tree-registry");
+    pc_free(&r);
+
+    if (cx_fmt(path, sizeof path, "%s/fixture-probe-seen", repo) || sy_unlink(path) ||
+        put(repo, "fixture-leases.tsv",
+            "OK\taccept-trees\tn=1\nACCEPT_TREE\tid=fixture-target\tcommit=" UNREF_REV "\tstate=active\n", 0600)) return 2;
+    ck(map_call(window, &r) && r.rc == 1 &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=class-change\tpath=") &&
+       strstr(r.out, UNREF_SNAP "\trow=before=UNREFERENCED after=COMPLETE_REFERENCED") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-class-change");
+    pc_free(&r);
     return 0;
 }
 
@@ -374,7 +487,7 @@ static int snapshot_map_cases(void) {
        "snap-quiet-probe-reports-prewarm-pid-and-80-chars");
     ck(ok && !diag_row(r.out, commit_pid, 0, 0), "snap-quiet-probe-excludes-devsvc-commit");
     pc_free(&r);
-    return 0;
+    return recheck_cases(window, no_window);
 }
 
 int main(int argc, char **argv) {

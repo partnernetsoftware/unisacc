@@ -1,0 +1,51 @@
+// Read-only census of surviving cache files. Intervals are [start,end).
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sys.posix
+
+int main(int argc, char **argv) {
+    if (argc < 5 || (argc - 2) % 3 || argc > 50) return 2;
+    int phases = (argc - 2) / 3;
+    long start[16], end[16], count[16] = {0}, entries = 0;
+    long long bytes[16] = {0}, total = 0;
+    for (int i = 0; i < phases; ++i) {
+        char *a, *b;
+        start[i] = strtol(argv[3 + 3*i], &a, 10);
+        end[i] = strtol(argv[4 + 3*i], &b, 10);
+        if (*a || *b || start[i] <= 0 || end[i] <= start[i] ||
+            (i && start[i] < end[i-1])) return 2;
+    }
+    sy_stat_t root;
+    sy_dir_t dir;
+    if (sy_lstat(argv[1], &root) || root.kind != 'd' || sy_dir_open(&dir, argv[1])) return 1;
+    int rc, ok = 1;
+    long deadline = sy_now_ms() + 12000;
+    while ((rc = sy_dir_next(&dir)) == 1) {
+        char path[4096];
+        sy_stat_t st;
+        if (dir.name[0] == '.') continue;
+        if (++entries > 2000000 || (!(entries & 255) && sy_now_ms() >= deadline) ||
+            cx_fmt(path, sizeof path, "%s/%s", argv[1], dir.name) || sy_lstat(path, &st) ||
+            st.kind != 'f' || st.size < 0 || total > 9223372036854775807LL - st.size) {
+            ok = 0;
+            break;
+        }
+        total += st.size;
+        for (int i = 0; i < phases; ++i) {
+            if (st.mtime < start[i] || st.mtime >= end[i]) continue;
+            bytes[i] += st.size;
+            ++count[i];
+            break;
+        }
+    }
+    if (sy_dir_close(&dir) || !ok || rc) {
+        printf("E3CACHE_MEASURE REFUSE reason=census-incomplete\n");
+        return 1;
+    }
+    for (int i = 0; i < phases; ++i)
+        printf("E3CACHE_PHASE %s start=%ld end=%ld surviving_files=%ld surviving_mtime_bytes=%lld\n",
+               argv[2 + 3*i], start[i], end[i], count[i], bytes[i]);
+    printf("E3CACHE_MEASURE OK files=%ld current_bytes=%lld\n", entries, total);
+    printf("GROWTH UNMEASURED peak=UNMEASURED basis=surviving-mtime-only\n");
+    return 0;
+}
