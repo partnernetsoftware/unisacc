@@ -134,10 +134,13 @@ static int class_case(char *tool, const char *root, const char *local, const cha
     char final_derive[65], genall_key[65];
     char *publish[] = {"git", "update-ref", (char *)version_ref, tip, 0};
     int cross = tx_eqz(name, "n-requires-origin-anchor");
-    int proof_cross = tx_eqz(name, "n-requires-proof-anchor");
-    int ancestor_proof = tx_eqz(name, "n-refuses-ancestor-proof");
+    int outside_proof = tx_eqz(name, "n-refuses-outside-proof-scope");
+    int proof_cross = outside_proof || tx_eqz(name, "n-requires-proof-anchor");
+    int bad_tip_tree = tx_eqz(name, "n-refuses-misbound-tip-receipt");
+    int ancestor_proof = tx_eqz(name, "n-refuses-ancestor-proof") || tx_eqz(name, "e-refuses-unpreserved-ancestor-proof");
     if (cx_fmt(foreign, sizeof foreign, "%s/.claude/worktrees/w-fixture", root) ||
         cx_fmt(proof_scope, sizeof proof_scope, "%s/.claude/worktrees/v0.1.16", root)) return 0;
+    const char *proof_top = outside_proof ? foreign : proof_cross ? proof_scope : root;
     if (!git(root, publish, 0) ||
         cx_fmt(body, sizeof body, "%s\t900\t%s\tderive\tintegrator-derived\t%s\t%s\t%s",
                "DEFERRED", cross ? foreign : root, debt_tree, base, name) || !receipt(rows, sizeof rows, zero, body, key))
@@ -159,15 +162,20 @@ static int class_case(char *tool, const char *root, const char *local, const cha
     } else if (gate_cmd) {
         size_t used = strlen(rows);
         if (cx_fmt(body, sizeof body, "VERIFIED\t910\t%s\tderive\t%s\t%s\t%s\tverified_deferred_tree=%s cmd=%s",
-                   proof_cross ? proof_scope : root, proof_cross ? "VERIFY_TIP_PASS" : "VERIFY_DEFERRED_PASS",
+                   proof_top, proof_cross || bad_tip_tree ? "VERIFY_TIP_PASS" : "VERIFY_DEFERRED_PASS",
                    proof_tree, tip, proof_cross ? proof_tree : debt_tree, gate_cmd) ||
             !receipt(rows + used, sizeof rows - used, proof_cross ? zero : cross ? prev : key, body, verified) ||
             (!tx_eqz(name, "n-requires-genall") &&
-             !add_tip_gate(rows, sizeof rows, verified, proof_cross ? proof_scope : root, tip, proof_tree, 1, genall_key))) return 0;
+             !add_tip_gate(rows, sizeof rows, verified, proof_top, tip, proof_tree, 1, genall_key))) return 0;
     } else if (cx_fmt(verified, sizeof verified, "%s", zero)) return 0;
     char local_rows[8192];
     if (!proof_cross) local_len = strlen(rows + local_at);
     if (cx_fmt(local_rows, sizeof local_rows, "%.*s", (int)local_len, rows + local_at)) return 0;
+    char proof_build[1300], proof_local[1400];
+    if (outside_proof &&
+        (cx_fmt(proof_build, sizeof proof_build, "%s/build", proof_top) || sy_mkdir_all(proof_build, 0700) ||
+         cx_fmt(proof_local, sizeof proof_local, "%s/deferred-gates.tsv", proof_build) ||
+         sy_write_file(proof_local, rows + local_len, strlen(rows + local_len), 0600))) return 0;
     if (cx_fmt(receipt_path, sizeof receipt_path, "%s/.git/unisacc-retired-%s-%s.tsv", root, key, tip) ||
         sy_write_file(local, local_rows, local_len, 0600) ||
         sy_write_file(common, rows, strlen(rows), 0600)) return 0;
@@ -192,6 +200,7 @@ static int class_case(char *tool, const char *root, const char *local, const cha
     if (!ok && r.out) printf("%s", r.out);
     pc_free(&r);
     ok = ok && same_file(local, local_rows) && same_file(common, rows);
+    if (outside_proof) ok = ok && same_file(proof_local, rows + local_len);
     printf("%s\tcheck-deferral-retired.%s\n", ok ? "PASS" : "FAIL", name);
     return ok;
 }
@@ -267,6 +276,10 @@ static int expanded(char *tool, const char *root, const char *tracked, const cha
                      "not-in-tip-history", full, 0, stray_tree, "n-accepts-unshipped-staged-tree");
     ok += class_case(tool, root, local, common, later, first, stray_tree, later_tree,
                      "not-in-tip-history", full, "final-tip-required", 0, "n-refuses-ancestor-proof");
+    ok += class_case(tool, root, local, common, later, first, later_tree, later_tree,
+                     "evolved-path", full, "final-tip-required", 0, "e-refuses-unpreserved-ancestor-proof");
+    ok += class_case(tool, root, local, common, later, first, stray_tree, later_tree,
+                     "not-in-tip-history", full, "ledger-format", 0, "n-refuses-misbound-tip-receipt");
     char version_dir[1200], version_checkout[1200];
     char *linked[] = {"git", "worktree", "add", "--quiet", "--detach", version_checkout, later, 0};
     if (cx_fmt(version_dir, sizeof version_dir, "%s/.claude/worktrees", root) ||
@@ -274,6 +287,9 @@ static int expanded(char *tool, const char *root, const char *tracked, const cha
         sy_mkdir_all(version_dir, 0700) || !git(root, linked, 0)) return ok;
     ok += class_case(tool, root, local, common, later, first, stray_tree, later_tree,
                      "not-in-tip-history", full, "ledger-anchor-invalid", 0, "n-requires-proof-anchor");
+    if (cx_fmt(version_checkout, sizeof version_checkout, "%s/w-fixture", version_dir) || !git(root, linked, 0)) return ok;
+    ok += class_case(tool, root, local, common, later, first, stray_tree, later_tree,
+                     "not-in-tip-history", full, "final-tip-required", 0, "n-refuses-outside-proof-scope");
     char *pack[] = {"git", "pack-refs", "--all", 0};
     if (!git(root, pack, 0) || cx_fmt(graft_path, sizeof graft_path, "%s/.git/%s", root, version_ref) ||
         sy_exists(graft_path) != 0) return ok;
@@ -490,7 +506,7 @@ int main(int argc, char **argv) {
     int extra = expanded(argv[1], root, tracked, local, common, first, tip, tree);
     int tip_count = argc == 3 ? tip_producer(argv[1], argv[2], root, product, local, common) : 0;
     if (sy_remove_all(root)) return 2;
-    int expected = argc == 3 ? 35 : 25;
+    int expected = argc == 3 ? 38 : 28;
     int passed = (absent == 0) + (tampered == 0) + (corrupt == 0) + (unlanded == 0) + recorded + replay + extra + tip_count;
     int failed = expected - passed;
     printf("CHECK_DEFERRAL_RETIRED\tok=%d\tfailed=%d\n", passed, failed);
