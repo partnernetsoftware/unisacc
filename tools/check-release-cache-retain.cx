@@ -257,6 +257,24 @@ static int live_summary_has(const np_result *run, const char *state, const char 
     return !fclose(in) && exact == 1 && outcome == 1;
 }
 
+/* Find the specific failed quarantine and make the synthetic files removable. */
+static int fixture_quarantine(const char *parent) {
+    sy_dir_t dir;
+    if (sy_dir_open(&dir, parent)) return 0;
+    int next, found = 0;
+    while ((next = sy_dir_next(&dir)) == 1) {
+        if (strncmp(dir.name, ".cache-retain-", sizeof(".cache-retain-") - 1)) continue;
+        char q[4400], tomb[4400];
+        if (cx_fmt(q, sizeof q, "%s/%s", parent, dir.name) ||
+            cx_fmt(tomb, sizeof tomb, "%s/retired", q)) break;
+        if (sy_exists(tomb) != 1) continue;
+        char blocked[4400];
+        if (cx_fmt(blocked, sizeof blocked, "%s/blocked", tomb) || sy_chmod(blocked, 0700)) break;
+        found++;
+    }
+    return !sy_dir_close(&dir) && next == 0 && found == 1;
+}
+
 static int snapshot_cases(void) {
     if (!snap_setup()) return 2;
     int held = sy_open(snap_lock, O_RDWR | O_CLOEXEC, 0);
@@ -292,7 +310,7 @@ static int snapshot_cases(void) {
     if (cx_fmt(stage_path, sizeof stage_path, "%s/" STALE_SNAP ".partial", snap) ||
         cx_fmt(archive_path, sizeof archive_path, "%s/" STALE_SNAP ".partial.archive", snap) ||
         sy_lstat(stage_path, &stage) || sy_lstat(archive_path, &archive) ||
-        cx_fmt(expected, sizeof expected, "STALE_PARTIAL\t2\t%lld\twriter-lock;identity;inventory;no-pin;age;freeze;lease;deadline\t0\n",
+        cx_fmt(expected, sizeof expected, "STALE_PARTIAL\t2\t%lld\twriter-lock;identity;inventory;no-pin;age;freeze;lease;deadline\t0\tnot-required\t0\n",
                (long long)stage.size + archive.size) ||
         cx_fmt(aside, sizeof aside, "%s/live-evidence-aside", tmp) ||
         sy_rename(evidence, aside)) return 2;
@@ -315,7 +333,7 @@ static int snapshot_cases(void) {
        snap_exists(".no-purge", snap) == 1 && snap_exists("chains/.no-purge", cache) == 1 &&
        snapshot_receipts(), "snap-only-stale-pair-deleted-with-receipts-under-parent-pin");
     ck(live_summary_has(&execute, "COMPLETE", expected), "live-receipt-binds-deleted-bytes-and-checks");
-    ck(live_summary_has(&execute, "COMPLETE", "UNREFERENCED\t0\t0\t-\t0\n"),
+    ck(live_summary_has(&execute, "COMPLETE", "UNREFERENCED\t0\t0\t-\t0\tskipped\t0\n"),
        "live-receipt-excludes-undeleted-classes");
     pc_free(&execute);
     return sy_close(chain) || sy_close(held);
@@ -383,7 +401,7 @@ static int recheck_cases(char **window, char **no_window) {
        strstr(r.out, "key=" UNREF_SNAP "\tcheck=freeze-row\tpath=") &&
        strstr(r.out, "build/freeze.tsv\trow=0.1.16-FREEZE\t" LEDGER_REV "\tfixture") &&
        snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-freeze-row");
-    ck(live_summary_has(&r, "REFUSED", "UNREFERENCED\t0\t0\t-\t0\n"),
+    ck(live_summary_has(&r, "REFUSED", "UNREFERENCED\t0\t0\t-\t0\tskipped\t0\n"),
        "live-receipt-refused-run-reports-zero");
     pc_free(&r);
     if (put(repo, "build/freeze.tsv", FREEZE, 0600) ||
@@ -417,6 +435,64 @@ static int recheck_cases(char **window, char **no_window) {
        strstr(r.out, "key=" UNREF_SNAP "\tcheck=class-change\tpath=") &&
        strstr(r.out, UNREF_SNAP "\trow=before=UNREFERENCED after=COMPLETE_REFERENCED") &&
        snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-class-change");
+    pc_free(&r);
+    return 0;
+}
+
+#define COMPLETE_RECHECKS "writer-lock;identity;inventory;no-pin;age;completion-metadata;class;freeze;lease;deadline;quiet-before-delete"
+
+static int unref_bytes(long long *bytes) {
+    const char *leaf[] = {UNREF_SNAP, UNREF_SNAP "/.release-rev", UNREF_SNAP "/.chain-snap"};
+    *bytes = 0;
+    for (int i = 0; i < 3; i++) {
+        char path[4400]; sy_stat_t st;
+        if (cx_fmt(path, sizeof path, "%s/%s", snap, leaf[i]) || sy_lstat(path, &st)) return 0;
+        *bytes += st.size;
+    }
+    return 1;
+}
+
+static int complete_receipt_cases(void) {
+    if (put(repo, "unisacc.com", "#!/bin/sh\nexec /bin/cat fixture-leases.tsv\n", 0700) ||
+        put(repo, "fixture-leases.tsv", LEASES, 0600)) return 2;
+    char *record[] = {program, "--prune", "--execute", "--maintenance-window", "--record-live-receipt",
+                      "--evidence-version", "0.1.12", repo, cache, "snap", 0};
+    np_result r = {0};
+    char expected[512], protected_path[4400], why[256];
+    long long bytes = 0;
+    if (!unref_bytes(&bytes) ||
+        cx_fmt(expected, sizeof expected, "UNREFERENCED\t1\t%lld\t" COMPLETE_RECHECKS "\t1\tpassed\t0\n", bytes)) return 2;
+    int ran = map_call(record, &r);
+    ck(ran && !r.rc && snap_exists(UNREF_SNAP, snap) == 0 &&
+       live_summary_has(&r, "COMPLETE", expected), "live-receipt-complete-post-delete-quiet");
+    pc_free(&r);
+    if (snap_exists(UNREF_SNAP, snap) == 1) {
+        if (!age_snap(UNREF_SNAP)) return 2;
+    } else if (!make_complete(UNREF_SNAP, UNREF_REV)) return 2;
+    if (!unref_bytes(&bytes) ||
+        cx_fmt(expected, sizeof expected, "UNREFERENCED\t1\t%lld\t" COMPLETE_RECHECKS "\t0\tfailed\t0\n", bytes)) return 2;
+    char *fault[] = {"UNISACC_CACHE_RETAIN_POST_DELETE_FAULT=refuse", 0};
+    ran = !pc_run(record, repo, fault, 14, &r, why, sizeof why, 1) && !r.residue && r.out;
+    ck(ran && r.rc == 1 && strstr(r.out, "REFUSE(maintenance-changed-after-delete)") &&
+       snap_exists(UNREF_SNAP, snap) == 0 && live_summary_has(&r, "PARTIAL", expected),
+       "live-receipt-failed-post-delete-probe-is-partial");
+    pc_free(&r);
+
+    if (snap_exists(UNREF_SNAP, snap) == 1) {
+        if (!age_snap(UNREF_SNAP)) return 2;
+    } else if (!make_complete(UNREF_SNAP, UNREF_REV)) return 2;
+    if (cx_fmt(protected_path, sizeof protected_path, "%s/" UNREF_SNAP, snap) ||
+        dir(protected_path, "blocked") || put(protected_path, "blocked/file", "keep", 0600) ||
+        !age_snap(UNREF_SNAP "/blocked/file") || !age_snap(UNREF_SNAP "/blocked") || !age_snap(UNREF_SNAP) ||
+        cx_fmt(protected_path, sizeof protected_path, "%s/" UNREF_SNAP "/blocked", snap) ||
+        sy_chmod(protected_path, 0500)) return 2;
+    ran = map_call(record, &r);
+    int quarantined = fixture_quarantine(snap);
+    if (!quarantined && snap_exists(UNREF_SNAP, snap) == 1 && sy_chmod(protected_path, 0700)) return 2;
+    ck(ran && r.rc == 1 && strstr(r.out, "REFUSE(partial-quarantine)") && quarantined &&
+       snap_exists(UNREF_SNAP, snap) == 0 &&
+       live_summary_has(&r, "PARTIAL", "UNREFERENCED\t0\t0\t" COMPLETE_RECHECKS "\t0\tskipped\t1\n"),
+       "live-receipt-snapshot-quarantine-is-partial");
     pc_free(&r);
     return 0;
 }
@@ -487,7 +563,8 @@ static int snapshot_map_cases(void) {
        "snap-quiet-probe-reports-prewarm-pid-and-80-chars");
     ck(ok && !diag_row(r.out, commit_pid, 0, 0), "snap-quiet-probe-excludes-devsvc-commit");
     pc_free(&r);
-    return recheck_cases(window, no_window);
+    if (recheck_cases(window, no_window)) return 2;
+    return complete_receipt_cases();
 }
 
 int main(int argc, char **argv) {
@@ -519,6 +596,25 @@ int main(int argc, char **argv) {
     ck(run("--prune", "--execute", cache, 0, "PRUNE\tDELETED\tprerun/", "mode=execute") &&
        receipt_found() && sy_exists(eligible) == 0 && sy_exists(pinned) == 1 &&
        sy_exists(newest) == 1, "only-eligible-run-removed-with-receipt");
+    char prerun_root[4400], blocked[4400], source_rev[48];
+    if (cx_fmt(source_rev, sizeof source_rev, "%s\n", tip) || sy_mkdir(eligible, 0700) ||
+        put(eligible, "frozen-source.rev", source_rev, 0600) ||
+        put(eligible, "run.done", "status\tDONE\n", 0600) || put(eligible, ".prerun-run.lock", "", 0600) ||
+        cx_fmt(prerun_root, sizeof prerun_root, "%s/prerun", cache) || dir(eligible, "blocked") ||
+        put(eligible, "blocked/file", "keep", 0600) || cx_fmt(blocked, sizeof blocked, "%s/blocked", eligible) ||
+        sy_chmod(blocked, 0500)) return 2;
+    char *record[] = {program, "--prune", "--execute", "--record-live-receipt",
+                      "--evidence-version", "0.1.12", repo, cache, "prerun", 0};
+    np_result recorded = {0};
+    int ran = map_call(record, &recorded);
+    int restored = fixture_quarantine(prerun_root);
+    ck(ran && recorded.rc == 1 && strstr(recorded.out, "PRUNE\tREFUSE(partial-quarantine)") && restored &&
+       live_summary_has(&recorded, "PARTIAL",
+           "PRERUN_PUBLISHED_OLD\t0\t0\twriter-lock;identity;complete;inventory;no-pin;freeze;lease;deadline\t0\tskipped\t1\n"),
+       "live-receipt-prerun-quarantine-is-partial");
+    pc_free(&recorded);
+    if (!restored && sy_exists(eligible) == 1 &&
+        (sy_chmod(blocked, 0700) || sy_remove_all(eligible))) return 2;
     ck(run("--disk", 0, cache, 0, "DISK_LOW", "threshold_mib=1073741823"), "disk-advisory-uses-fact");
     ck(run("--disk", 0, eligible, 0, "DISK_UNMEASURED", 0), "unreadable-filesystem-is-unmeasured");
     if (snapshot_cases() || snapshot_map_cases() || sy_remove_all(tmp)) return 2;
