@@ -535,6 +535,33 @@ static int child(char **argv, char **env, int seconds, np_result *result) {
     return rc;
 }
 
+static int warm_accept_client(const char *launcher_path) {
+    char *argv[] = {"sh", (char *)launcher_path, "tools/devsvc.cx", "--", "prebuild-self", 0};
+    np_result result = {0};
+    int ok = !child(argv, 0, 55, &result) && !result.rc;
+    if (result.out) fputs(result.out, stdout);
+    if (!ok && result.err) fputs(result.err, stderr);
+    np_free(&result);
+    return ok;
+}
+
+static int query_accept_lease(const char *launcher_path, long deadline) {
+    char *argv[] = {"sh", (char *)launcher_path, "tools/devsvc.cx", "--", "accept-tree", "list", 0};
+    np_result result = {0};
+    int ok = !child(argv, 0, 15, &result) && !result.rc && result.out && accept_lease(result.out, deadline);
+    np_free(&result);
+    return ok;
+}
+
+/* A zero deadline starts a new supervisor. Resumes keep its original deadline. */
+static int accept_entry(const char *launcher_path, long *deadline) {
+    if (!*deadline) {
+        if (!warm_accept_client(launcher_path)) return -1;
+        *deadline = sy_wall_s() + 10800;
+    }
+    return query_accept_lease(launcher_path, *deadline);
+}
+
 static int stream_driver(char **argv, int lock, long seconds, char window[16]) {
     const char *key = "UNISACC_PRERUN_LOCK_STDIN";
     if (sy_env(key) || sy_setenv(key, "1", 1)) return 2;
@@ -603,6 +630,35 @@ static int fixture_put(const char *leaf, const char *text) {
     char path[4400];
     return !cx_fmt(path, sizeof path, "%s/%s", out, leaf) &&
            !sy_write_atomic(path, text, strlen(text), 0600);
+}
+
+static int cold_accept_fixture(const char *lease, long deadline) {
+    char mock[4400];
+    if (cx_fmt(mock, sizeof mock, "%s/mock-accept.sh", out) ||
+        !fixture_put("mock-accept.sh.lease", lease) ||
+        !fixture_put("mock-accept.sh",
+            "#!/bin/sh\n"
+            "test \"$1\" = tools/devsvc.cx && test \"$2\" = -- || exit 2\n"
+            "case \"$3:$4\" in\n"
+            "  prebuild-self:) test ! -f \"$0.warm\" && : > \"$0.warm\" ;;\n"
+            "  accept-tree:list)\n"
+            "    if test ! -f \"$0.warm\"; then\n"
+            "      : > \"$0.cold\" || exit 2\n"
+            "      exit 124\n"
+            "    fi\n"
+            "    cat \"$0.lease\" ;;\n"
+            "  *) exit 2 ;;\n"
+            "esac\n")) return 0;
+    char cold[4450];
+    long run_deadline = 0;
+    if (cx_fmt(cold, sizeof cold, "%s.cold", mock) ||
+        query_accept_lease(mock, deadline) || sy_exists(cold) != 1 ||
+        accept_entry(mock, &run_deadline) != 1 || run_deadline <= 0) return 0;
+    long first = run_deadline;
+    if (accept_entry(mock, &run_deadline) != 1 || run_deadline != first ||
+        query_accept_lease(mock, deadline + 2)) return 0;
+    run_deadline = 0;
+    return accept_entry(mock, &run_deadline) == -1 && run_deadline == 0;
 }
 /* Self-test parts: 0 all fixtures, 1 core (no fixture that runs prerun-drive), 2 only the prerun-drive fixtures.
  * Fixtures outside the selected part still run where later fixtures need their state, but print and count nothing. */
@@ -802,6 +858,12 @@ static int self_test(void) {
     int lease_ok = !cx_fmt(lease, sizeof lease, "ACCEPT_TREE\tstate=active\tworktree=%s\tcommit=%s\texpires_ts=%ld\n",
                 root, rev, need + 1) && accept_lease(lease, need) && !accept_lease(lease, need + 2);
     fixture_result("lease-compares-remaining-deadline", lease_ok, &failed);
+    long cold_need = sy_wall_s() + 10860;
+    fixture_result("cold-accept-client-prebuilt-before-lease-query",
+                   !cx_fmt(lease, sizeof lease,
+                           "ACCEPT_TREE\tstate=active\tworktree=%s\tcommit=%s\texpires_ts=%ld\n",
+                           root, rev, cold_need + 1) &&
+                   cold_accept_fixture(lease, cold_need), &failed);
     char trusted[4400];
     if (cx_fmt(trusted, sizeof trusted, "%s/unisacc.com", root) ||
         pm_sha(trusted, 256L << 20, launcher_sha)) { sy_remove_all(out); return 2; }
@@ -884,14 +946,15 @@ int main(int argc, char **argv) {
         np_free(&w);
         fflush(stdout);
     }
-    long deadline = sy_wall_s() + 10800;
+    long deadline = 0;
     int rc = 2;
     for (int i = 0; i <= policies; i++) {
-        char *accept[] = {"sh", "./unisacc.com", "tools/devsvc.cx", "--", "accept-tree", "list", 0};
-        np_result a = {0};
-        int ok = !child(accept, 0, 15, &a) && !a.rc && a.out && accept_lease(a.out, deadline);
-        np_free(&a);
-        if (!ok) { rc = refuse("accept-tree-lease-shorter-than-remaining-run-or-unverified"); break; }
+        int lease_ok = accept_entry("./unisacc.com", &deadline);
+        if (lease_ok <= 0) {
+            rc = refuse(lease_ok < 0 ? "accept-tree-client-prewarm" :
+                        "accept-tree-lease-shorter-than-remaining-run-or-unverified");
+            break;
+        }
         if (!launcher(repair)) { rc = refuse("dangling-launcher"); break; }
         char *run[] = {"sh", "./unisacc.com", "tools/prerun-drive.cx", "--", "run", "--root", root,
                        "--candidate", (char *)candidate, "--out", out, "--resume", "--no-keep-going", 0};
