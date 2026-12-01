@@ -308,6 +308,64 @@ static int diag_row(const char *out, int pid, const char *kind, const char *cmd)
     return 0;
 }
 
+/* The fake accept-tree launcher presents a different registry on its later read.
+   Its state is entirely inside the fixture, as are the snapshots and locks. */
+static int recheck_cases(char **window, char **no_window) {
+    np_result r = {0};
+    char path[4400];
+    if (cx_fmt(path, sizeof path, "%s/" UNREF_SNAP ".partial.lock", snap)) return 2;
+    int fd = sy_open(path, O_RDWR | O_CLOEXEC, 0);
+    if (fd < 0 || sy_flock(fd, 2 | 4)) return 2;
+    ck(map_call(no_window, &r) && r.out &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=writer-lock\tpath=") &&
+       strstr(r.out, UNREF_SNAP ".partial.lock\trow=flock or inode validation rc=") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-writer-lock");
+    pc_free(&r);
+    if (sy_close(fd)) return 2;
+
+    if (put(repo, "build/freeze.tsv", FREEZE "0.1.16-FREEZE\t" LEDGER_REV "\tfixture\t9999999999\ttools\n", 0600) ||
+        !git("add", "build/freeze.tsv", 0, 0, 0) ||
+        !git("commit", "-qm", "active freeze fixture", 0, 0)) return 2;
+    ck(map_call(window, &r) && r.rc == 1 &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=freeze-row\tpath=") &&
+       strstr(r.out, "build/freeze.tsv\trow=0.1.16-FREEZE\t" LEDGER_REV "\tfixture") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-freeze-row");
+    pc_free(&r);
+    if (put(repo, "build/freeze.tsv", FREEZE, 0600) ||
+        !git("add", "build/freeze.tsv", 0, 0, 0) ||
+        !git("commit", "-qm", "retire freeze fixture", 0, 0)) return 2;
+
+    const char *unrelated =
+        "OK\taccept-trees\tn=1\nACCEPT_TREE\tid=fixture-other\tcommit=" LEDGER_REV "\tstate=active\n";
+    if (put(repo, "fixture-leases.tsv", unrelated, 0600)) return 2;
+    ck(map_call(window, &r) && r.rc == 1 &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=lease-row\tpath=devsvc accept-tree list\trow=ACCEPT_TREE\tid=fixture-other") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-lease-row");
+    pc_free(&r);
+
+    static const char changing[] =
+        "#!/bin/sh\n"
+        "if test -e fixture-probe-seen; then exec /bin/cat fixture-leases.tsv; fi\n"
+        ": >fixture-probe-seen\n"
+        "printf 'OK\\taccept-trees\\tn=0\\n'\n";
+    if (put(repo, "unisacc.com", changing, 0700) ||
+        put(repo, "fixture-leases.tsv", "BROKEN-REGISTRY\n", 0600)) return 2;
+    ck(map_call(window, &r) && r.rc == 1 &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=accept-tree-registry\tpath=devsvc accept-tree list\trow=BROKEN-REGISTRY") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-accept-tree-registry");
+    pc_free(&r);
+
+    if (cx_fmt(path, sizeof path, "%s/fixture-probe-seen", repo) || sy_unlink(path) ||
+        put(repo, "fixture-leases.tsv",
+            "OK\taccept-trees\tn=1\nACCEPT_TREE\tid=fixture-target\tcommit=" UNREF_REV "\tstate=active\n", 0600)) return 2;
+    ck(map_call(window, &r) && r.rc == 1 &&
+       strstr(r.out, "key=" UNREF_SNAP "\tcheck=class-change\tpath=") &&
+       strstr(r.out, UNREF_SNAP "\trow=before=UNREFERENCED after=COMPLETE_REFERENCED") &&
+       snap_exists(UNREF_SNAP, snap) == 1, "snap-recheck-class-change");
+    pc_free(&r);
+    return 0;
+}
+
 static int snapshot_map_cases(void) {
     char lock[96], tag_alias[80];
     if (cx_fmt(tag_alias, sizeof tag_alias, "%.10s-88888888", tip) ||
@@ -374,7 +432,7 @@ static int snapshot_map_cases(void) {
        "snap-quiet-probe-reports-prewarm-pid-and-80-chars");
     ck(ok && !diag_row(r.out, commit_pid, 0, 0), "snap-quiet-probe-excludes-devsvc-commit");
     pc_free(&r);
-    return 0;
+    return recheck_cases(window, no_window);
 }
 
 int main(int argc, char **argv) {
