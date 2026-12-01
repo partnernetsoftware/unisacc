@@ -293,6 +293,21 @@ static int map_call(char **args, np_result *r) {
     return !pc_run(args, repo, 0, 14, r, why, sizeof why, 1) && !r->residue && r->out;
 }
 
+static int diag_row(const char *out, int pid, const char *kind, const char *cmd) {
+    char expected[256];
+    if (cx_fmt(expected, sizeof expected, "MAINTENANCE_BUSY\tpid=%d\t", pid)) return 0;
+    if (kind && cx_fmt(expected, sizeof expected,
+                       "MAINTENANCE_BUSY\tpid=%d\tprobe=%s\tcmdline=%.80s", pid, kind, cmd)) return 0;
+    long n = strlen(expected);
+    for (const char *line = out; *line;) {
+        const char *end = strchr(line, '\n');
+        if (!end) break;
+        if (end - line >= n && !memcmp(line, expected, n) && (!kind || end - line == n)) return 1;
+        line = end + 1;
+    }
+    return 0;
+}
+
 static int snapshot_map_cases(void) {
     char lock[96], tag_alias[80];
     if (cx_fmt(tag_alias, sizeof tag_alias, "%.10s-88888888", tip) ||
@@ -327,19 +342,37 @@ static int snapshot_map_cases(void) {
        snap_exists(UNREF_SNAP, snap) == 1, "snap-execute-needs-maintenance");
     pc_free(&r);
 
-    /* This shell keeps a producer-shaped argv until its short sleep exits.
-     * It has no real chain child and writes no cache. */
-    char *busy[] = {"/usr/bin/timeout", "5", "/bin/sh", "-c", "sleep 3; exit 0", "chain-run.cx", 0};
-    int output = -1;
-    int pid = sy_spawn_pipe(busy, repo, 0, &output, 0);
-    if (pid <= 0) return 2;
-    sy_close(output);
+    /* Bounded shells provide stable argv and PIDs without a real chain child. */
+    const char *padding = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    char *chain_probe[] = {"/usr/bin/timeout", "7", "/bin/sh", "-c", "sleep 5; exit 0", "chain-run.cx", 0};
+    char *prewarm_probe[] = {"/usr/bin/timeout", "7", "/bin/sh", "-c", "sleep 5; exit 0",
+                             "prerun-prewarm", (char *)padding, 0};
+    char *commit_probe[] = {"/usr/bin/timeout", "7", "/bin/sh", "-c", "sleep 5; exit 0",
+                            "tools/devsvc.cx", "--", "git", "commit", "tools/chain-run.cx", 0};
+    int chain_out = -1, prewarm_out = -1, commit_out = -1;
+    int chain_pid = sy_spawn_pipe(chain_probe, repo, 0, &chain_out, 0);
+    int prewarm_pid = sy_spawn_pipe(prewarm_probe, repo, 0, &prewarm_out, 0);
+    int commit_pid = sy_spawn_pipe(commit_probe, repo, 0, &commit_out, 0);
+    if (chain_pid <= 0 || prewarm_pid <= 0 || commit_pid <= 0) return 2;
+    sy_close(chain_out);
+    sy_close(prewarm_out);
+    sy_close(commit_out);
     int ok = map_call(window, &r);
-    int ended = 0, rc = 0, sig = 0;
-    if (sy_wait_status(pid, 0, &ended, &rc, &sig) != pid) return 2;
+    if (sy_wait_status(chain_pid, 0, 0, 0, 0) != chain_pid ||
+        sy_wait_status(prewarm_pid, 0, 0, 0, 0) != prewarm_pid ||
+        sy_wait_status(commit_pid, 0, 0, 0, 0) != commit_pid) return 2;
+    char prewarm_cmd[256];
+    if (cx_fmt(prewarm_cmd, sizeof prewarm_cmd,
+               "/usr/bin/timeout 7 /bin/sh -c sleep 5; exit 0 prerun-prewarm %s", padding)) return 2;
     ck(ok && r.rc == 1 && strstr(r.out, "MAINTENANCE_BUSY\tpid=") &&
        strstr(r.out, "REFUSE(maintenance-not-quiet)") && snap_exists(UNREF_SNAP, snap) == 1,
        "snap-live-producer-refuses-complete-delete");
+    ck(ok && diag_row(r.out, chain_pid, "chain-run",
+                     "/usr/bin/timeout 7 /bin/sh -c sleep 5; exit 0 chain-run.cx"),
+       "snap-quiet-probe-reports-chain-pid-and-command");
+    ck(ok && diag_row(r.out, prewarm_pid, "prerun-prewarm", prewarm_cmd),
+       "snap-quiet-probe-reports-prewarm-pid-and-80-chars");
+    ck(ok && !diag_row(r.out, commit_pid, 0, 0), "snap-quiet-probe-excludes-devsvc-commit");
     pc_free(&r);
     return 0;
 }
