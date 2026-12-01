@@ -2761,18 +2761,14 @@ static int resolve_norm_target(const char *base, const char *p, char *norm, size
     }
     return -1;
 }
-static int shared_wleaf_ok(const char *leaf) {
+static int shared_version_leaf_ok(const char *leaf) {
     const char *q;
-    if (leaf && leaf[0] == 'v' && leaf[1] >= '0' && leaf[1] <= '9') {   /* a version-branch worktree vX.Y.Z is a shared work area for every owner */
-        for (q = leaf + 1; *q; q++) if (!((*q >= '0' && *q <= '9') || *q == '.')) return 0;
-        return 1;
-    }
-    if (!leaf || leaf[0] != 'w' || leaf[1] != '-' || !leaf[2]) return 0;
-    for (q = leaf + 2; *q; q++) {
-        char c = *q;
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return 0;
-    }
+    if (!leaf || leaf[0] != 'v' || leaf[1] < '0' || leaf[1] > '9') return 0;
+    for (q = leaf + 1; *q; q++) if (!((*q >= '0' && *q <= '9') || *q == '.')) return 0;
     return 1;
+}
+static int shared_wleaf_ok(const char *leaf) {
+    return leaf && (shared_version_leaf_ok(leaf) || own_agent_leaf(leaf));
 }
 static int has_window_worktrees(const char *wt_base) {
     sy_dir_t d;
@@ -2834,11 +2830,18 @@ static int shared_checkout_write_gate(const char *root, int use_flow_root, const
         const char *s = strchr(ow, ':'); s = (s && s[1]) ? s + 1 : ow;
         if (s[0] && strcmp(s, "cc")) {
             char leaf[80];
-            int lrc = (!strncmp(s, "w-", 2)) ? cx_fmt(leaf, sizeof leaf, "%s", s) : cx_fmt(leaf, sizeof leaf, "w-%s", s);
-            if (!lrc && shared_wleaf_ok(leaf)) {
+            const char *name = own_agent_leaf(s) ? s + 2 : s;
+            if (!cx_fmt(leaf, sizeof leaf, "v-%s", name) && own_agent_leaf(leaf) &&
+                !cx_fmt(own_wt, sizeof own_wt, "%s/%s", wt_base, leaf)) {
+                sy_stat_t st;
+                int rc = sy_lstat(own_wt, &st);
+                if (rc == -ENOENT) {
+                    if (cx_fmt(own_wt, sizeof own_wt, "%s/w-%s", wt_base, name)) own_wt[0] = 0;
+                } else if (rc || st.kind != 'd') own_wt[0] = 0;
+            } else if (!cx_fmt(leaf, sizeof leaf, "w-%s", name) && own_agent_leaf(leaf)) {
                 if (cx_fmt(own_wt, sizeof own_wt, "%s/%s", wt_base, leaf)) own_wt[0] = 0;
-                if (own_wt[0] && cx_fmt(hint_wt, sizeof hint_wt, "%s", own_wt)) hint_wt[0] = 0;
             }
+            if (own_wt[0] && cx_fmt(hint_wt, sizeof hint_wt, "%s", own_wt)) hint_wt[0] = 0;
         }
     }
     if (root && root[0]) {
@@ -2852,9 +2855,9 @@ static int shared_checkout_write_gate(const char *root, int use_flow_root, const
                 mm_copy(leaf, sizeof leaf, ls, (size_t)(le - ls));
                 leaf[le - ls] = 0;
                 if (shared_wleaf_ok(leaf) && own_wt[0]) {
-                    /* the caller runs inside a version-branch worktree: that tree is a work area for every owner, besides its own w-<owner> */
-                    if (leaf[0] == 'v' && cx_fmt(cwd_vwt, sizeof cwd_vwt, "%s/%s", wt_base, leaf)) cwd_vwt[0] = 0;
-                } else if (shared_wleaf_ok(leaf)) {
+                    /* A numbered version tree remains shared. An agent tree does not. */
+                    if (shared_version_leaf_ok(leaf) && cx_fmt(cwd_vwt, sizeof cwd_vwt, "%s/%s", wt_base, leaf)) cwd_vwt[0] = 0;
+                } else if (shared_wleaf_ok(leaf) && !es[0] && !as[0]) {
                     if (cx_fmt(own_wt, sizeof own_wt, "%s/%s", wt_base, leaf)) own_wt[0] = 0;
                     if (own_wt[0] && cx_fmt(hint_wt, sizeof hint_wt, "%s", own_wt)) hint_wt[0] = 0;
                 }
@@ -2863,9 +2866,9 @@ static int shared_checkout_write_gate(const char *root, int use_flow_root, const
     }
     if (!hint_wt[0]) {
         const char *au = auto_owner();
-        int hrc = (!strncmp(au, "w-", 2)) ? cx_fmt(hint_wt, sizeof hint_wt, "%s/%s", wt_base, au)
-                                          : cx_fmt(hint_wt, sizeof hint_wt, "%s/w-%s", wt_base, au);
-        if (hrc) (void)cx_fmt(hint_wt, sizeof hint_wt, ".claude/worktrees/w-<owner>");
+        int hrc = own_agent_leaf(au) ? cx_fmt(hint_wt, sizeof hint_wt, "%s/%s", wt_base, au)
+                                    : cx_fmt(hint_wt, sizeof hint_wt, "%s/v-%s", wt_base, au);
+        if (hrc) (void)cx_fmt(hint_wt, sizeof hint_wt, ".claude/worktrees/v-<owner>");
     }
     if (hwt < 0 || resolve_norm_target(base, path, norm_t, sizeof norm_t) != 0) {
         fprintf(stderr, "%s\t%s\trefused\tREFUSE shared-checkout (cooperating-window accident guard, caller-provided DEVSVC_OWNER=%s, not authentication): unresolvable write target %s in %s; use own worktree %s (nothing written)\n",
