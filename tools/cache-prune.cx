@@ -1,0 +1,236 @@
+/* tools/cache-prune.cx -- safe, dry-run-by-default pruner for ~/.cache/unisacc/{prerun,chains}.
+ *
+ *   cx tools/cache-prune.cx -- [--dry-run|--execute] [--cache-root DIR] [--repo DIR] [--min-age-s N]
+ *
+ * Safety invariants (all must hold before a directory is pruned):
+ *   (1) directory name maps to a version V that is published (listed in build/version-seq.tsv as 已公开);
+ *   (2) <repo>/release/evidence/<V>/ exists as a directory;
+ *   (3) V is NOT one of the newest two published versions;
+ *   (4) no live process references the directory path (pgrep -f);
+ *   (5) directory mtime is older than --min-age-s (default 86400 = 24h).
+ *
+ * Output:
+ *   PRUNE <path> <MB>
+ *   CACHE_PRUNE freed_mb=<n> kept=<n>
+ */
+#pragma cx use fsx.fs
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+enum { CP_MAX_PUB = 256 };
+
+static char g_pub[CP_MAX_PUB][32];
+static int g_npub = 0;
+
+static int is_dig(int c) { return c >= '0' && c <= '9'; }
+
+/* Extract version "0.X.Y" from dirname: supports "v0.1.15..." and compact "v0114..." */
+static int extract_ver(const char *name, char out[32]) {
+    long n = tx_len(name, 256), i;
+    for (i = 0; i < n; i++) {
+        if (name[i] != 'v' && name[i] != 'V') continue;
+        /* Dotted form: v0.1.15 */
+        if (i + 5 < n && is_dig(name[i + 1]) && name[i + 2] == '.') {
+            long p = i + 1, k = 0;
+            int dots = 0;
+            while (p < n && k < 30 && (is_dig(name[p]) || name[p] == '.')) {
+                if (name[p] == '.') dots++;
+                out[k++] = name[p++];
+            }
+            while (k > 0 && out[k - 1] == '.') { k--; dots--; }
+            if (dots == 2 && k >= 5) { out[k] = 0; return 0; }
+        }
+        /* Compact form: v0114 -> 0.1.14 */
+        if (i + 4 < n && name[i + 1] == '0' && is_dig(name[i + 2]) && is_dig(name[i + 3]) && is_dig(name[i + 4])) {
+            int minor = name[i + 2] - '0';
+            int patch = (name[i + 3] - '0') * 10 + (name[i + 4] - '0');
+            if (cx_fmt(out, 32, "0.%d.%d", minor, patch) == 0) return 0;
+        }
+    }
+    return -1;
+}
+
+static int load_published(const char *repo) {
+    char p[1200];
+    if (cx_fmt(p, sizeof p, "%s/build/version-seq.tsv", repo)) return -1;
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(p, &b, &n, 1 << 20) < 0 || !b) return -1;
+    const char *s = (const char *)b, *end = s + n;
+    g_npub = 0;
+    while (s < end && g_npub < CP_MAX_PUB) {
+        const char *nl = s;
+        while (nl < end && *nl != '\n') nl++;
+        long rl = nl - s;
+        if (rl > 0 && s[0] != '#') {
+            /* col 1 = version, col 3 = status ("已公开") */
+            const char *c1 = 0, *c3 = 0;
+            long l1 = 0, l3 = 0;
+            int col = 0;
+            const char *q = s, *cs = s;
+            while (q <= nl) {
+                if (q == nl || *q == '\t') {
+                    if (col == 1) { c1 = cs; l1 = q - cs; }
+                    else if (col == 3) { c3 = cs; l3 = q - cs; }
+                    col++; cs = q + 1;
+                }
+                q++;
+            }
+            if (c1 && l1 > 0 && l1 < 31 && c3 && l3 >= 9 && tx_same(c3, 9, "\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80", 9)) {
+                mm_copy(g_pub[g_npub], 31, c1, l1);
+                g_pub[g_npub][l1] = 0;
+                g_npub++;
+            }
+        }
+        s = (nl < end) ? nl + 1 : end;
+    }
+    mm_free(b);
+    return 0;
+}
+
+static int pub_index(const char *ver) {
+    int i;
+    for (i = 0; i < g_npub; i++) if (tx_eqz(g_pub[i], ver)) return i;
+    return -1;
+}
+
+static int has_live_proc(const char *full_path) {
+    char pat[1620];
+    if (!full_path || !full_path[0]) return 0;
+    if (cx_fmt(pat, sizeof pat, "[%c]%s", full_path[0], full_path + 1)) return 1;
+    char *av[6];
+    av[0] = "timeout";
+    av[1] = "5";
+    av[2] = "pgrep";
+    av[3] = "-f";
+    av[4] = pat;
+    av[5] = 0;
+    char out[256];
+    int cut = 0;
+    int rc = sy_run(av, out, (int)sizeof out - 1, &cut);
+    return rc == 0 ? 1 : 0;
+}
+
+static long dir_size_mb(const char *full_path) {
+    char *av[6];
+    av[0] = "timeout";
+    av[1] = "15";
+    av[2] = "du";
+    av[3] = "-sm";
+    av[4] = (char *)full_path;
+    av[5] = 0;
+    char out[256];
+    int cut = 0;
+    if (sy_run(av, out, (int)sizeof out - 1, &cut) != 0) return 0;
+    long v = 0;
+    const char *p = out;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    return v;
+}
+
+static int remove_tree(const char *full_path) {
+    char *av[6];
+    av[0] = "timeout";
+    av[1] = "30";
+    av[2] = "rm";
+    av[3] = "-rf";
+    av[4] = (char *)full_path;
+    av[5] = 0;
+    char out[128];
+    int cut = 0;
+    return sy_run(av, out, (int)sizeof out - 1, &cut);
+}
+
+static void scan_sub(const char *cache_root, const char *sub, const char *repo,
+                     int execute, long min_age_s, long now_s, long *freed_mb, int *kept) {
+    char base[1200];
+    if (fsx_join(base, sizeof base, cache_root, sub) < 0) return;
+    sy_dir_t d;
+    if (sy_dir_open(&d, base) < 0) return;
+    while (sy_dir_next(&d) == 1) {
+        const char *nm = d.name;
+        if (tx_eqz(nm, ".") || tx_eqz(nm, "..")) continue;
+        char full[1600];
+        if (fsx_join(full, sizeof full, base, nm) < 0) continue;
+        sy_stat_t st;
+        if (sy_lstat(full, &st) < 0 || st.kind != 'd') continue;
+
+        char ver[32];
+        int keep = 0;
+        if (extract_ver(nm, ver) < 0) {
+            keep = 1;
+        } else {
+            int idx = pub_index(ver);
+            if (idx < 0) keep = 1;                    /* not published */
+            else if (idx >= g_npub - 2) keep = 1;     /* newest two published versions */
+            else {
+                char evp[1400];
+                if (cx_fmt(evp, sizeof evp, "%s/release/evidence/%s", repo, ver) || fsx_is_dir(evp) != 1) {
+                    keep = 1;                         /* no release/evidence/<ver>/ */
+                } else if (now_s - st.mtime < min_age_s) {
+                    keep = 1;                         /* younger than 24h */
+                } else if (has_live_proc(full)) {
+                    keep = 1;                         /* live process references path */
+                }
+            }
+        }
+        if (keep) {
+            (*kept)++;
+            continue;
+        }
+        long mb = dir_size_mb(full);
+        printf("PRUNE %s %ld\n", full, mb);
+        *freed_mb += mb;
+        if (execute) remove_tree(full);
+    }
+    sy_dir_close(&d);
+}
+
+int main(int argc, char **argv) {
+    int execute = 0;
+    const char *cache_root = 0;
+    const char *repo = ".";
+    long min_age_s = 86400;
+    int a;
+    for (a = 1; a < argc; a++) {
+        if (tx_eqz(argv[a], "--dry-run")) execute = 0;
+        else if (tx_eqz(argv[a], "--execute")) execute = 1;
+        else if (tx_eqz(argv[a], "--cache-root") && a + 1 < argc) cache_root = argv[++a];
+        else if (tx_eqz(argv[a], "--repo") && a + 1 < argc) repo = argv[++a];
+        else if (tx_eqz(argv[a], "--min-age-s") && a + 1 < argc) {
+            const char *s = argv[++a];
+            long v = 0;
+            while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+            min_age_s = v;
+        } else {
+            fprintf(stderr, "cache-prune: usage: [--dry-run|--execute] [--cache-root DIR] [--repo DIR] [--min-age-s N]\n");
+            return 2;
+        }
+    }
+
+    char def_root[1200];
+    if (!cache_root) {
+        const char *home = sy_env("HOME");
+        if (!home || !home[0] || cx_fmt(def_root, sizeof def_root, "%s/.cache/unisacc", home)) return 2;
+        cache_root = def_root;
+    }
+    if (load_published(repo) < 0) {
+        fprintf(stderr, "cache-prune: cannot read %s/build/version-seq.tsv\n", repo);
+        return 2;
+    }
+
+    long now_s = sy_wall_s();
+    long freed_mb = 0;
+    int kept = 0;
+    scan_sub(cache_root, "prerun", repo, execute, min_age_s, now_s, &freed_mb, &kept);
+    scan_sub(cache_root, "chains", repo, execute, min_age_s, now_s, &freed_mb, &kept);
+    printf("CACHE_PRUNE freed_mb=%ld kept=%d\n", freed_mb, kept);
+    return 0;
+}

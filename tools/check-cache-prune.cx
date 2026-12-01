@@ -1,0 +1,105 @@
+/* tools/check-cache-prune.cx -- offline tests for tools/cache-prune.cx.
+ * Synthetic cache root under .work/cache-prune-check:
+ *   - published old version with evidence (>24h, no live proc) -> pruned
+ *   - newest two published versions -> kept
+ *   - live-process dir -> kept
+ *   - young dir (<24h) -> kept
+ *   - no-evidence dir -> kept
+ */
+#pragma cx use fsx.fs
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void check_eq(const char *name, long got, long want) {
+    if (got == want) g_pass++;
+    else { g_fail++; fprintf(stderr, "FAIL %s: got=%ld want=%ld\n", name, got, want); }
+}
+
+static int has_str(const char *out, const char *needle) {
+    long ol = tx_len(out, 8191), nl = tx_len(needle, 256), i;
+    if (nl <= 0 || ol < nl) return 0;
+    for (i = 0; i <= ol - nl; i++) if (mm_same(out + i, needle, nl)) return 1;
+    return 0;
+}
+
+static int run_sh(const char *cmd, char *out, int cap) {
+    char *av[6];
+    av[0] = "timeout"; av[1] = "20"; av[2] = "sh"; av[3] = "-c"; av[4] = (char *)cmd; av[5] = 0;
+    int cut = 0;
+    return sy_run(av, out, cap, &cut);
+}
+
+int main(void) {
+    const char *base = ".work/cache-prune-check";
+    char cmd[2048], out[8192];
+
+    /* Setup synthetic repo + cache tree under .work/cache-prune-check */
+    cx_fmt(cmd, sizeof cmd,
+           "rm -rf %s && mkdir -p %s/repo/build %s/repo/release/evidence/0.1.10 %s/repo/release/evidence/0.1.11 "
+           "%s/repo/release/evidence/0.1.15 %s/repo/release/evidence/0.1.16 "
+           "%s/cache/prerun/v0.1.10-old %s/cache/prerun/v0.1.11-live %s/cache/prerun/v0.1.11-young "
+           "%s/cache/prerun/v0.1.12-noev %s/cache/prerun/v0.1.15-new2 %s/cache/chains/v0.1.16-new1",
+           base, base, base, base, base, base, base, base, base, base, base, base);
+    run_sh(cmd, out, 255);
+
+    /* Write synthetic version-seq.tsv (published: 0.1.10, 0.1.11, 0.1.12, 0.1.15, 0.1.16) */
+    const char *vseq =
+        "seq\tver\tsummary\tstatus\tnote\n"
+        "1\t0.1.10\told\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\t-\n"
+        "2\t0.1.11\told2\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\t-\n"
+        "3\t0.1.12\tnoev\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\t-\n"
+        "4\t0.1.15\tnew2\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\t-\n"
+        "5\t0.1.16\tnew1\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\t-\n";
+    char vpath[512];
+    cx_fmt(vpath, sizeof vpath, "%s/repo/build/version-seq.tsv", base);
+    fsx_write(vpath, vseq, tx_len(vseq, 1024), 0644);
+
+    /* Make old/live/noev/new2/new1 older than 48h; keep v0.1.11-young fresh */
+    cx_fmt(cmd, sizeof cmd,
+           "touch -d '48 hours ago' %s/cache/prerun/v0.1.10-old %s/cache/prerun/v0.1.11-live "
+           "%s/cache/prerun/v0.1.12-noev %s/cache/prerun/v0.1.15-new2 %s/cache/chains/v0.1.16-new1",
+           base, base, base, base, base);
+    run_sh(cmd, out, 255);
+
+    /* Run dry-run with a live background sleep referencing v0.1.11-live */
+    cx_fmt(cmd, sizeof cmd,
+           "(sleep 15 -- %s/cache/prerun/v0.1.11-live >/dev/null 2>&1 & PID=$!; "
+           "sh ./unisacc.com tools/cache-prune.cx -- --dry-run --cache-root %s/cache --repo %s/repo; "
+           "RC=$?; kill $PID 2>/dev/null; exit $RC)",
+           base, base, base);
+    int rc = run_sh(cmd, out, (int)sizeof out - 1);
+    check_eq("dry-rc", rc, 0);
+    check_eq("dry-prunes-old", has_str(out, "PRUNE .work/cache-prune-check/cache/prerun/v0.1.10-old"), 1);
+    check_eq("dry-keeps-live", has_str(out, "v0.1.11-live"), 0);
+    check_eq("dry-keeps-young", has_str(out, "v0.1.11-young"), 0);
+    check_eq("dry-keeps-noev", has_str(out, "v0.1.12-noev"), 0);
+    check_eq("dry-keeps-new2", has_str(out, "v0.1.15-new2"), 0);
+    check_eq("dry-keeps-new1", has_str(out, "v0.1.16-new1"), 0);
+    check_eq("dry-kept-5", has_str(out, "kept=5"), 1);
+
+    /* Verify dry-run did NOT delete v0.1.10-old */
+    char oldp[512];
+    cx_fmt(oldp, sizeof oldp, "%s/cache/prerun/v0.1.10-old", base);
+    check_eq("dry-not-deleted", fsx_is_dir(oldp), 1);
+
+    /* Execute mode deletes v0.1.10-old only */
+    cx_fmt(cmd, sizeof cmd,
+           "sh ./unisacc.com tools/cache-prune.cx -- --execute --cache-root %s/cache --repo %s/repo",
+           base, base);
+    rc = run_sh(cmd, out, (int)sizeof out - 1);
+    check_eq("exec-rc", rc, 0);
+    check_eq("exec-deleted-old", fsx_is_dir(oldp), 0);
+
+    /* Cleanup */
+    cx_fmt(cmd, sizeof cmd, "rm -rf %s", base);
+    run_sh(cmd, out, 255);
+
+    printf("CHECK_CACHE_PRUNE\tpass=%d\tfail=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
