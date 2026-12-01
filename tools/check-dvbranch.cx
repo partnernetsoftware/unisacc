@@ -8,6 +8,7 @@
  * so the batch never compiles tools/devsvc-core.cx under its 55s budget.
  */
 #pragma unisa use sys.fs
+#pragma unisa use sys.sha
 #pragma unisa use sys.io
 #pragma unisa use sys.posix
 #pragma unisa use sys.proc
@@ -109,7 +110,7 @@ int main(int argc, char **argv) {
     (void)cx_fmt(src_pay, sizeof src_pay, "%s/payload.txt", tmp);
     (void)sy_write_atomic(src_pay, "hello-accept\n", 13, 0644);
 
-    /* 1. Prepare isolated fixture git repo with plans/v01x-units.tsv and tools/devsvc-repo.tsv */
+    /* Prepare an isolated repository with the Markdown roster and devsvc policy. */
     {
         char repo_tsv[4200], units_tsv[4200], dummy_cx[4200];
         (void)cx_fmt(cmd, sizeof cmd,
@@ -120,7 +121,7 @@ int main(int argc, char **argv) {
         int rc0 = run_sh(tmp, cmd, 20, out, (int)sizeof out);
 
         (void)cx_fmt(repo_tsv, sizeof repo_tsv, "%s/tools/devsvc-repo.tsv", fx);
-        (void)cx_fmt(units_tsv, sizeof units_tsv, "%s/plans/v01x-units.tsv", fx);
+        (void)cx_fmt(units_tsv, sizeof units_tsv, "%s/plans/v01x-units.md", fx);
         (void)cx_fmt(dummy_cx, sizeof dummy_cx, "%s/plans/readme.txt", fx);
         {
             const char *rt_buf =
@@ -136,10 +137,12 @@ int main(int argc, char **argv) {
                 "cache_sub\t.cache/unisacc/devsvc\tcs\n"
                 "inst_env\tUNISACC_DEVSVC_DIR\tie\n";
             const char *ut_buf =
-                "id\tver\tgoal\towner\tbranch\tstate\twaits_on\tlast_sha\n"
-                "U10-1\t10\twin stack probes\tagyneon2\tw/agyneon2-v0110-win-probe\tREVIEW\t-\tb2b456c00\n"
-                "U-ALICE\t10\tdevsvc branch unit test\talice\tv/alice\tDOING\t-\t-\n"
-                "U-ALICE-SECOND\t10\tsecond unit\talice\tv/alice\tDOING\t-\t-\n";
+                "# Fixture roster\n\n"
+                "| id | ver | goal | owner | branch | state | waits_on | last_sha |\n"
+                "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                "| U10-1 | 10 | win stack probes | agyneon2 | w/agyneon2-v0110-win-probe | REVIEW | - | b2b456c00 |\n"
+                "| U-ALICE | 10 | devsvc branch \\| unit test | alice | v/alice | DOING | - | - |\n"
+                "| U-ALICE-SECOND | 10 | second unit | alice | v/alice | DOING | - | - |\n";
             int w1 = sy_write_atomic(repo_tsv, rt_buf, (long)strlen(rt_buf), 0644);
             int w2 = sy_write_atomic(units_tsv, ut_buf, (long)strlen(ut_buf), 0644);
             int w3 = sy_write_atomic(dummy_cx, "clean-base\n", 11, 0644);
@@ -188,6 +191,33 @@ int main(int argc, char **argv) {
         rc_again = run_sh(fx, cmd_again, 15, out, (int)sizeof out);
         ck(rc_again == 0 && strstr(out, "owner=alice\tbranch=v/alice\tahead=0"),
            "owner-branch-ahead-is-version-relative", out);
+    }
+
+    if (wt_alice[0]) {
+        char target[4096], alias[4096], digest[65];
+        if (cx_fmt(target, sizeof target, "%s/remove.txt", wt_alice) ||
+            cx_fmt(alias, sizeof alias, "%s/remove-link", wt_alice) ||
+            sy_write_file(target, "payload\n", 8, 0644) || sy_symlink(target, alias) ||
+            sy_sha256_hex("payload\n", 8, digest)) return 2;
+        char *remove[] = {dv_bin, "f", "rm", target, "--expect-sha", "wrong", 0};
+        if (sy_setenv("UNISACC_DEVSVC_DIR", inst, 1) || sy_setenv("DEVSVC_OWNER", "alice", 1)) return 2;
+        int rc = run_cmd(wt_alice, remove, 10, out, sizeof out);
+        ck(rc == 1 && strstr(out, "ESHA:") && sy_exists(target) == 1, "remove-wrong-digest-refused", out);
+        remove[3] = alias;
+        remove[5] = digest;
+        rc = run_cmd(wt_alice, remove, 10, out, sizeof out);
+        ck(rc == 1 && sy_exists(alias) == 1 && sy_exists(target) == 1, "remove-link-refused", out);
+        remove[3] = target;
+        if (sy_setenv("DEVSVC_OWNER", "bob", 1)) return 2;
+        rc = run_cmd(wt_alice, remove, 10, out, sizeof out);
+        ck(rc == 1 && strstr(out, "REFUSE shared-checkout") && sy_exists(target) == 1, "remove-foreign-worktree-refused", out);
+        if (sy_setenv("DEVSVC_OWNER", "alice", 1)) return 2;
+        rc = run_cmd(wt_alice, remove, 10, out, sizeof out);
+        ck(rc == 0 && strstr(out, "F\trm\tok\tsha=") && strstr(out, digest) &&
+           sy_exists(target) == 0, "remove-own-file-receipt", out);
+        if (sy_unlink(alias)) return 2;
+        sy_unsetenv("UNISACC_DEVSVC_DIR");
+        sy_unsetenv("DEVSVC_OWNER");
     }
 
     /* 4. Missing/invalid owner, impersonation, owner mismatch, unknown unit all refused by name */
