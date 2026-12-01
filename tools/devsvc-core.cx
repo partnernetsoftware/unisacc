@@ -886,8 +886,11 @@ static int units_find_row(const char *mroot, const char *unit_id, const char *br
     char upath[PW];
     unsigned char *ub = 0; int64_t un = 0;
     want_owner[0] = 0; want_branch[0] = 0;
-    if (cx_fmt(upath, sizeof upath, "%s/plans/v01x-units.tsv", mroot) != 0) return -2;
+    if (cx_fmt(upath, sizeof upath, "%s/%s", mroot, own_roster_path()) != 0) return -2;
     if (sy_read_file(upath, &ub, &un, 1 << 20) != 0 || !ub) return -2;
+    long roster_size = (long)un;
+    if (own_roster_rows((char *)ub, &roster_size)) { mm_free(ub); return -3; }
+    un = roster_size;
     int rc = -1;
     for (long pos = 0; pos < (long)un;) {
         long e = pos;
@@ -911,7 +914,7 @@ static int units_find_row(const char *mroot, const char *unit_id, const char *br
         }
         pos = (e < (long)un) ? e + 1 : (long)un;
     }
-    free(ub);
+    mm_free(ub);
     return rc;
 }
 static void srv_branch_create(const char *req_ow_raw, const char *unit_id, const char *env_ow_raw, const char *base_ref) {
@@ -932,7 +935,8 @@ static void srv_branch_create(const char *req_ow_raw, const char *unit_id, const
         char want_ow[64], want_br[128];
         if (!safe_id_str(unit_id, 48)) { radd("ERR\tbranch-bad-unit\tunit=%s\n", unit_id); return; }
         int urc = units_find_row(mroot, unit_id, 0, want_ow, want_br, 0);
-        if (urc == -2) { radd("ERR\tbranch-missing-units-table\t%s/plans/v01x-units.tsv\n", mroot); return; }
+        if (urc == -2) { radd("ERR\tbranch-missing-units-table\t%s/%s\n", mroot, own_roster_path()); return; }
+        if (urc == -3) { radd("ERR\tbranch-malformed-units-table\t%s/%s\n", mroot, own_roster_path()); return; }
         if (urc) { radd("ERR\tbranch-unknown-unit\tunit=%s\trequested_owner=%s\n", unit_id, req_ow); return; }
         if (!tx_eqz(want_ow, req_ow)) {
             radd("ERR\tbranch-owner-mismatch\tunit=%s\trequested_owner=%s\texpected_owner=%s\n", unit_id, req_ow, want_ow);
@@ -2859,13 +2863,52 @@ static int dv_fd_write(const char *root, const char *op, const char *fop, const 
 /* f read PATH [OFF LIM] | f write PATH --from SRC [--expect-sha X] [--mkdir] | f edit PATH --old-file A --new-file B [--expect-sha X] [--all] [--chomp]
    f write PATH --stdin | f edit PATH --stdin [--sep L] [--all] | f edits PATH --stdin [--sep L] [--sep-next L] [--expect-sha X]
    直接调 file 算子(单节点不必过引擎);write/edit 在有实例时先取路径锁。 */
+/* cmd_f has already checked the owner, freeze and path lock. */
+static int f_remove(const char *root, const char *path, const char *expect, ff_out *out) {
+    char full[PW * 2], target[PW * 2], real_root[PW];
+    sy_stat_t st;
+    int rc;
+    if ((path[0] == '/' ? cx_fmt(full, sizeof full, "%s", path) :
+                         cx_fmt(full, sizeof full, "%s/%s", root, path)) ||
+        sy_realpath(root, real_root, sizeof real_root) < 0)
+        rc = -EINVAL;
+    else if ((rc = sy_lstat(full, &st)) == 0) {
+        if (st.kind != 'f' || resolve_norm_target(root, path, target, sizeof target) ||
+            strncmp(target, real_root, strlen(real_root)) || target[strlen(real_root)] != '/' ||
+            strstr(target + strlen(real_root), "/.git/") ||
+            !strcmp(strrchr(target, '/'), "/.git")) rc = -EINVAL;
+        else {
+            unsigned char *bytes = 0;
+            int64_t len = 0;
+            rc = sy_read_file(target, &bytes, &len, 1 << 26);
+            if (!rc && sy_sha256_hex(bytes, len, out->sha)) rc = -EIO;
+            mm_free(bytes);
+            if (!rc && *expect && strcmp(expect, out->sha)) {
+                if (cx_fmt(out->why, sizeof out->why, "ESHA: expect %s have %s", expect, out->sha))
+                    out->why[0] = 0;
+                return 1;
+            }
+            sy_stat_t current;
+            if (!rc) rc = sy_lstat(target, &current);
+            if (!rc && (current.kind != 'f' || current.ino != st.ino || current.dev != st.dev ||
+                        current.ctime_ns != st.ctime_ns || current.mtime_ns != st.mtime_ns))
+                rc = -EAGAIN;
+            if (!rc) rc = sy_unlink(target);
+        }
+    }
+    if (rc && cx_fmt(out->why, sizeof out->why, "remove refused errno=%d path=%s", -rc, path))
+        out->why[0] = 0;
+    return rc != 0;
+}
+
 static int cmd_f(const char *root, int argc, char **argv) {
     AB b = {0, 0, 0}; ff_out o; const char *op, *path, *xs; char fop[16], nm[64], ev[EVW]; int r, i, wr; long t0 = sy_now_ms(), wait;
     if (argc < 2) return 2;
     op = argv[0]; path = argv[1];
     static char tmpf[PW], ehex[65]; int nedit = 0;
     tmpf[0] = 0;
-    if (strcmp(op, "read") && strcmp(op, "write") && strcmp(op, "edit") && strcmp(op, "edits")) return 2;
+    int remove_file = !strcmp(op, "rm");
+    if (!remove_file && strcmp(op, "read") && strcmp(op, "write") && strcmp(op, "edit") && strcmp(op, "edits")) return 2;
     wr = strcmp(op, "read") != 0;
     /* 相对路径必须落在调用者自己的工作树根:继承来的 UNISACC_FLOW_ROOT 指向别的检出时具名拒绝,
        否则 f write cx/x.cx 会静默写进他人工作树(2026-11-22 复现:worktree 内调用落到主检出)。 */
@@ -2938,6 +2981,12 @@ static int cmd_f(const char *root, int argc, char **argv) {
         free(cur);
         ab_kv(&b, "from", tmpf, strlen(tmpf));
         xs = ehex;
+    } else if (remove_file) {
+        for (i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--expect-sha") && strcmp(argv[i], "--owner") &&
+                strcmp(argv[i], "--lock-wait-ms")) return 2;
+            if (++i == argc || !argv[i][0]) return 2;
+        }
     } else if (flag(argc, argv, "--stdin")) {
         /* stdin = old 段、独占一行的分隔标记、new 段;分隔行前的那个换行与 stdin 末尾的一个换行不算内容 */
         long n = stdin_all(), p, a2 = 0, a3 = 0, ge; const char *sep = opt(argc, argv, "--sep", SEP_NEW);
@@ -2984,7 +3033,8 @@ static int cmd_f(const char *root, int argc, char **argv) {
     }
     if (flow_root_env(root)) { lk_drop(root); return 2; }
     memset(&o, 0, sizeof o);
-    r = wr ? dv_ff_write(root, op, fop, path, b.p, &o, argc, argv) : ff_run(fop, b.p, &o);
+    if (remove_file) r = f_remove(root, path, xs, &o);
+    else r = wr ? dv_ff_write(root, op, fop, path, b.p, &o, argc, argv) : ff_run(fop, b.p, &o);
     if (tmpf[0]) sy_unlink(tmpf);
     lk_drop(root);
     if (snprintf(ev, sizeof ev, "0\tf.%s\t%s\t%ld\t%d\t%.200s %.120s", op, r ? "fail" : "ok", sy_now_ms() - t0, r ? (o.rc ? o.rc : 1) : 0, path, r ? o.why : o.sha) > 0) flow_emit(root, ev);
@@ -3001,7 +3051,8 @@ static int cmd_f(const char *root, int argc, char **argv) {
         if (o.buf && o.n > 0) fwrite(o.buf, 1, (size_t)o.n, stdout);
         fflush(stdout);
         fprintf(stderr, "F\tread\tok\tsha=%s\tlines=%ld\tbytes=%ld\n", o.sha, o.lines, o.n);
-    } else printf("F\t%s\tok\tsha=%s\tlines=%ld\tcount=%ld\tvia=%s\tlocks=%d\n", op, o.sha, o.lines, nedit ? (long)nedit : o.count, svc_on ? "svc" : "local", svc_on ? 1 : 0);
+    } else if (remove_file) printf("F\trm\tok\tsha=%s\tpath=%s\tvia=%s\n", o.sha, path, svc_on ? "svc" : "local");
+    else printf("F\t%s\tok\tsha=%s\tlines=%ld\tcount=%ld\tvia=%s\tlocks=%d\n", op, o.sha, o.lines, nedit ? (long)nedit : o.count, svc_on ? "svc" : "local", svc_on ? 1 : 0);
     ff_out_free(&o);
     return 0;
 }
@@ -7154,7 +7205,7 @@ static int usage(void) {
                     "       devsvc task open|amend|status|done|list ...  -> tools/devtask.cx task ...; devsvc task SUB --help gives the full syntax; devsvc f --help\n"
                     "       devsvc win set|beat|status|lost ...: window state, task, blocker and heartbeat; devsvc win --help gives the full syntax\n"
                     "       devsvc task open: --cwd absolute or repo-relative (under .claude/worktrees/ or a --write-ext dir); --write repo-relative prefixes or absolute under the repo root\n"
-                    "       devsvc branch create --owner O --unit U [--base REF]: server-verified branch+worktree from plans/v01x-units.tsv (DEVSVC_OWNER is self-reported cooperation guard, not a security boundary; missing/invalid owner refused)\n"
+                    "       devsvc branch create --owner O --unit U [--base REF]: server-verified branch+worktree from plans/v01x-units.md (DEVSVC_OWNER is self-reported cooperation guard, not a security boundary; missing/invalid owner refused)\n"
                     "       devsvc accept-tree [create] --commit REV --owner R [--ttl S] | list | remove ID: dac-guarded (0444/0555 + entry refusal, same-UID can undo) expiry review worktree; expired trees also cleaned on service start\n");
     return 2;
 }
@@ -7836,6 +7887,7 @@ static int main2(int argc, char **argv) {
     }
     if (!strcmp(cmd, "f") && argc >= 1 && (!strcmp(argv[0], "--help") || !strcmp(argv[0], "-h") || (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))))) {
         printf("usage: devsvc f read PATH [OFF LIM]\n"
+               "       devsvc f rm PATH [--expect-sha X] [--owner O] [--lock-wait-ms N]\n"
                "       devsvc f write PATH (--from SRC | --stdin) [--expect-sha X] [--mkdir]\n"
                "       devsvc f edit PATH --old-file A --new-file B [--expect-sha X] [--all] [--chomp]\n"
                "       devsvc f edits PATH --stdin [--sep S] [--sep-next S2] [--expect-sha X]   (stdin: old/new groups, each old exactly once, one atomic write)\n"
