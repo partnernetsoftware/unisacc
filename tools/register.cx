@@ -1253,15 +1253,43 @@ static int rg_prepare_batch(const char *lay, const char *id, char *cache, char *
     return rg_warm_sources(lay, id, cache, prep, tmp, buf, cap, RG_WARM_ALL, -1);
 }
 
-static int rg_material_args(const char *stage, const char *id, char **argv, int cap,
-                            char storage[][4400]) {
+static int rg_material_args(const char *stage, const char *id, const char *expected_sha,
+                            char **argv, int cap, char storage[][4400]) {
     char path[4600];
     rg_file(path, sizeof path, stage, "materials.tsv");
-    char *rows = cx_read(path, 0);
+    size_t size = 0;
+    char *rows = cx_read(path, &size);
     if (!rows) return -1;
-    int count = rg_material_rows(rows, id, argv, cap, storage);
+    char actual_sha[65];
+    tp_sha(rows, size, actual_sha);
+    int count = tx_eqz(expected_sha, actual_sha) ? rg_material_rows(rows, id, argv, cap, storage) : -1;
     free(rows);
     return count;
+}
+
+static int rg_bound_receipt(char *line, size_t cap, const char *mark, const char *tree,
+                            const char *id, const char *product, const char *materials) {
+    if (materials)
+        return cx_fmt(line, cap, "%s\ttree=%s\tid=%s\tproduct=%s\tmaterials=%s\n",
+                      mark, tree, id, product, materials);
+    return cx_fmt(line, cap, "%s\ttree=%s\tid=%s\tproduct=%s\n", mark, tree, id, product);
+}
+
+static int rg_receipt_matches(const char *path, const char *expected) {
+    sy_stat_t st;
+    size_t n = strlen(expected), seen = 0;
+    if (sy_lstat(path, &st) || st.kind != 'f' || st.size != n) return 0;
+    char *saved = cx_read(path, &seen);
+    int matches = saved && tx_same(saved, seen, expected, n);
+    free(saved);
+    return matches;
+}
+
+static int rg_material_sha(const char *stage, char *sha) {
+    char path[4600];
+    sy_stat_t st;
+    rg_file(path, sizeof path, stage, "materials.tsv");
+    return sy_lstat(path, &st) || st.kind != 'f' || st.size > (1 << 16) || tp_sha_file(path, sha);
 }
 
 /* NEW-BATCH-QUALIFY-LAYOUT-SELFTEST-GATE: run a newly registered batch inside a single-commit
@@ -1275,7 +1303,7 @@ static int rg_qualify_layout_selftest(const char *root,const char *id,const char
     static char buf[1<<16];
     sy_stat_t st;
     int layout_reused = 0;
-    char product_sha[65];
+    char product_sha[65], material_sha[65];
     long lay_start = sy_now_ms();
     if (rg_split_stage) {
         if (tp_sha_file("./unisacc.com", product_sha)) return 2;
@@ -1285,34 +1313,62 @@ static int rg_qualify_layout_selftest(const char *root,const char *id,const char
         int stage_state = sy_lstat(stage, &st);
         if (stage_state != -ENOENT && (stage_state || st.kind != 'd')) return 2;
         if (rg_split_phase != RG_LAYOUT || stage_state == 0) {
-            char receipt[4600], expected[220];
-            size_t size = 0;
-            const char *mark = rg_split_phase == RG_RUN ? "REGISTER_BATCH_PREPARED" :
-                               rg_split_phase == RG_LAYOUT ? "REGISTER_BATCH_LAYOUT_SEED" : "REGISTER_BATCH_LAYOUT";
-            const char *leaf = rg_split_phase == RG_RUN ? "prepared.tsv" :
-                               rg_split_phase == RG_LAYOUT ? "layout-seed.tsv" : "layout.tsv";
-            rg_file(receipt, sizeof receipt, stage, leaf);
-            if (rg_split_phase == RG_LAYOUT ?
-                cx_fmt(expected, sizeof expected, "%s\ttree=%s\tid=%s\tproduct=%s\n", mark, treeish, id, product_sha) :
-                cx_fmt(expected, sizeof expected, "%s\ttree=%s\tid=%s\n", mark, treeish, id)) return 2;
-            const char *saved = sy_lstat(receipt, &st) || st.kind != 'f' ? 0 : cx_read(receipt, &size);
-            int bound = saved && tx_same(saved, size, expected, strlen(expected));
-            free((void *)saved);
-            if (!bound) { fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=receipt-mismatch\n"); return 2; }
+            char receipt[4600], expected[320];
+            rg_file(receipt, sizeof receipt, stage, "layout-seed.tsv");
+            if (rg_bound_receipt(expected, sizeof expected, "REGISTER_BATCH_LAYOUT_SEED",
+                                 treeish, id, product_sha, 0) || !rg_receipt_matches(receipt, expected)) {
+                fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=layout-seed-binding\n");
+                return 2;
+            }
+            if (rg_split_phase != RG_LAYOUT) {
+                rg_file(receipt, sizeof receipt, stage, "layout.tsv");
+                if (rg_bound_receipt(expected, sizeof expected, "REGISTER_BATCH_LAYOUT",
+                                     treeish, id, product_sha, 0) || !rg_receipt_matches(receipt, expected)) {
+                    fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=layout-receipt-binding\n");
+                    return 2;
+                }
+            }
+            if (rg_split_phase == RG_RUN) {
+                rg_file(receipt, sizeof receipt, stage, "prepared.tsv");
+                if (rg_material_sha(stage, material_sha) ||
+                    rg_bound_receipt(expected, sizeof expected, "REGISTER_BATCH_PREPARED",
+                                     treeish, id, product_sha, material_sha) || !rg_receipt_matches(receipt, expected)) {
+                    fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=prepared-receipt-binding\n");
+                    return 2;
+                }
+            }
             char want[48], installed[65], product[4600];
             rg_file(product, sizeof product, lay, "unisacc.com");
-            if (tp_sha_file(product, installed) || !tx_eqz(product_sha, installed)) {
+            if (sy_lstat(product, &st) || st.kind != 'f' ||
+                tp_sha_file(product, installed) || !tx_eqz(product_sha, installed)) {
                 fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=layout-product-changed\n");
                 return 2;
             }
             if (cx_fmt(want, sizeof want, "%s\n", treeish) || rg_bound_rem(10, bs)) return 2;
             char *inspect[] = {"./tools/bound", bs, "env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE",
-                               "-u", "GIT_INDEX_FILE", "git", "-C", lay, "rev-parse", "HEAD^{tree}", 0};
+                               "-u", "GIT_INDEX_FILE", "-u", "GIT_COMMON_DIR",
+                               "git", "-C", lay, "rev-parse", "HEAD^{tree}", 0};
             char *diff[] = {"./tools/bound", bs, "env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE",
-                            "-u", "GIT_INDEX_FILE", "git", "-C", lay, "diff", "--quiet", "HEAD", "--", 0};
+                            "-u", "GIT_INDEX_FILE", "-u", "GIT_COMMON_DIR",
+                            "git", "-C", lay, "diff", "--quiet", "HEAD", "--", 0};
+            char *untracked[] = {"./tools/bound", bs, "env", "-u", "GIT_DIR", "-u", "GIT_WORK_TREE",
+                                 "-u", "GIT_INDEX_FILE", "-u", "GIT_COMMON_DIR",
+                                 "git", "-C", lay, "ls-files", "--others", "-z",
+                                 "--exclude=/unisacc.com", "--exclude=/out/trial/", "--exclude=/out/cold-tmp/",
+                                 "--exclude=/out/cold-cache/", "--exclude=/out/cold-prep/", "--", 0};
             if (run(inspect, buf, sizeof buf) || !tx_eqz(buf, want) ||
                 rg_bound_rem(10, bs) || run(diff, buf, sizeof buf)) {
                 fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=layout-tree-changed\n");
+                return 2;
+            }
+            if (rg_bound_rem(10, bs) || run(untracked, buf, sizeof buf)) {
+                fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=layout-untracked-check\n");
+                return 2;
+            }
+            if (buf[0]) {
+                fputs("REGISTER_BATCH_PREPARE_REFUSE\treason=layout-untracked-input\tpath=", stderr);
+                rg_layout_excerpt(buf, tx_len(buf, 240));
+                fputc('\n', stderr);
                 return 2;
             }
             if (rg_split_phase == RG_LAYOUT) {
@@ -1437,20 +1493,26 @@ layout_ready:
         rg_qualify_cleanup(stage,gitlink);return 2;
     }
     if (rg_split_stage && rg_split_phase != RG_RUN) {
-        char receipt[4600], expected[220];
+        char receipt[4600], expected[320];
         const char *mark = rg_split_phase == RG_LAYOUT ? "REGISTER_BATCH_LAYOUT" : "REGISTER_BATCH_PREPARED";
         if (rg_split_phase == RG_LAYOUT && !layout_reused) {
             rg_file(receipt, sizeof receipt, stage, "layout-seed.tsv");
-            if (cx_fmt(expected, sizeof expected, "REGISTER_BATCH_LAYOUT_SEED\ttree=%s\tid=%s\tproduct=%s\n",
-                       treeish, id, product_sha) ||
+            if (rg_bound_receipt(expected, sizeof expected, "REGISTER_BATCH_LAYOUT_SEED",
+                                 treeish, id, product_sha, 0) ||
                 sy_write_atomic(receipt, expected, strlen(expected), 0600)) return 2;
         }
         rg_file(receipt, sizeof receipt, stage, rg_split_phase == RG_LAYOUT ? "layout.tsv" : "prepared.tsv");
-        if (cx_fmt(expected, sizeof expected, "%s\ttree=%s\tid=%s\n", mark, treeish, id)) return 2;
         int rc = rg_prepare_batch(lay, id, envcache, envprep, envtmp, buf, sizeof buf);
         if (rc) return rc > 0 ? rc : 2;
+        const char *material = 0;
+        if (rg_split_phase == RG_MATERIALS) {
+            if (rg_material_sha(stage, material_sha)) return 2;
+            material = material_sha;
+        }
+        if (rg_bound_receipt(expected, sizeof expected, mark, treeish, id, product_sha, material)) return 2;
         if (sy_write_atomic(receipt, expected, strlen(expected), 0600)) return 2;
-        fputs(expected, stdout);
+        /* The merge command's handoff line stays stable. Later phases verify the file. */
+        printf("%s\ttree=%s\tid=%s\n", mark, treeish, id);
         return 0;
     }
     if (!rg_split_stage) {
@@ -1484,6 +1546,18 @@ layout_ready:
             return 1;
         }
     }
+    static char split_runner[4400];
+    if (rg_split_phase == RG_RUN) {
+        char cache[4400], why[512];
+        int reused;
+        if (cx_fmt(cache, sizeof cache, "%s/unisacc-register-native", sy_tmpdir()) ||
+            rn_prepare(root, "tests/run-batch.cx", cache, split_runner, sizeof split_runner,
+                       &reused, why, sizeof why)) {
+            fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=runner-preparation\n");
+            return 2;
+        }
+        batchbin = split_runner;
+    }
     char *trial[64]; int n=0;
     if (rg_bound_rem(55, bs)) return 2;
     trial[n++]="./tools/bound"; trial[n++]=bs; trial[n++]="env"; trial[n++]="-C"; trial[n++]=lay;
@@ -1497,8 +1571,11 @@ layout_ready:
     trial[n++]=lay; trial[n++]=out; trial[n++]=(char *)id;
     static char material[16][4400];
     if (rg_split_phase == RG_RUN) {
-        int count = rg_material_args(stage, id, trial + n, 16, material);
-        if (count < 0) return 2;
+        int count = rg_material_args(stage, id, material_sha, trial + n, 16, material);
+        if (count < 0) {
+            fprintf(stderr, "REGISTER_BATCH_PREPARE_REFUSE\treason=prepared-materials-changed\n");
+            return 2;
+        }
         n += count;
     }
     trial[n]=0;
@@ -2124,7 +2201,7 @@ int main(int argc, char **argv) {
         if (rg_split_stage && sr_write_parent_space("register-qualify-layout", rg_split_stage)) return 2;
         if (sy_realpath(".", qroot, sizeof qroot) < 0 || cx_fmt(qcache, sizeof qcache, "%s/unisacc-register-native", sy_tmpdir()) || cx_fmt(qspec, sizeof qspec, "%s:tests/batches.tsv", tree)) rg_die("prepare path", 0);
         if (sy_mkdir(qcache, 0700) && sy_exists(qcache) != 1) rg_die("prepare directory", qcache);
-        if ((!rg_split_stage || rg_split_phase == RG_RUN) &&
+        if (!rg_split_stage &&
             rn_prepare(qroot, "tests/run-batch.cx", qcache, qbin, sizeof qbin, &qre, qwhy, sizeof qwhy)) rg_die(qwhy, 0);
         {   char *sv[] = {"./tools/bound", "20", "git", "show", qspec, 0};
             if (run(sv, qtab, sizeof qtab) != 0) rg_die("--qualify-tree: cannot read tests/batches.tsv of the tree", tree); }
