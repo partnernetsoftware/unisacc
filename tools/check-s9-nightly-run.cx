@@ -8,6 +8,9 @@
 #pragma unisa use cxlib.die
 #pragma unisa use cxlib.toolprep
 
+#define REFUSAL_LINE "s9-nightly: REFUSE output: not-session-root"
+#define REFUSAL_DETAIL "extra refusal detail"
+
 static int failed;
 static char why[512];
 static void die(const char *s) { tool_die("check-s9-nightly-run", s, 0, 2); }
@@ -31,7 +34,7 @@ static int runv(char **v, const char *cwd, int sec, char *out, int cap) {
 }
 
 int main(int argc, char **argv) {
-    /* 模式: neg=三条负例; pass=假 PASS 跑; fail=假 FAIL 跑; 无参=neg+pass。
+    /* 模式: neg=拒绝检查; pass=假 PASS 跑; fail=假 FAIL 跑; 无参=neg+pass。
      * 各模式单独批次:公共准备(克隆/编译假 s9)后每次假跑约 25s,合并在 s9 并行 wave 下超 55s。 */
     const char *am = argc == 2 ? argv[1] : "";
     int fm = !strcmp(am, "fail"), neg = !*am || !strcmp(am, "neg"), pass = !*am || !strcmp(am, "pass");
@@ -74,6 +77,12 @@ int main(int argc, char **argv) {
                 if (cx_fmt(from, sizeof from, "%s/%s", root, ov[q]) || cx_fmt(to, sizeof to, "%s/%s", org, ov[q])) die("fmt");
                 rc = runv(cp3, dir, 10, buf, sizeof buf);
                 ck(rc == 0, "overlay-worktree");
+            }
+            if (neg && !pass) {
+                static const char child[] =
+                    "int main(void) { fputs(\"" REFUSAL_LINE "\\n" REFUSAL_DETAIL "\\n\", stderr); return 2; }\n";
+                char to[4400];
+                if (cx_fmt(to,sizeof to,"%s/%s",org,ov[0]) || cx_write(to,child,sizeof child-1)) die("refusal-child");
             }
             rc = runv(gc, dir, 10, buf, sizeof buf);
             ck(rc == 0, "overlay-commit");
@@ -128,6 +137,18 @@ int main(int argc, char **argv) {
       f = fopen(mk, "w"); if (f) fclose(f); }
     rc = runv(v, root, 20, buf, sizeof buf);
     ck(rc == 2 && strstr(buf, "REFUSED reason=no-root"), "no-root");
+    }
+    if (neg && !pass) {
+        v[5] = cl;
+        rc = runv(v,root,20,buf,sizeof buf);
+        ck(rc == 2 && strstr(buf,"S9_NIGHTLY_RUN status=REFUSED") &&
+           strstr(buf,"reason=" REFUSAL_LINE "\n") && !strstr(buf,REFUSAL_DETAIL), "child-refusal-output");
+        char *s = cx_read(idx,&n);
+        const char *marker = "\tcommit\tREFUSED\t-\t";
+        const char *row = s ? strstr(s,marker) : 0;
+        const char *reason = row ? strchr(row + strlen(marker),'\t') : 0;
+        ck(reason && !strcmp(reason+1,REFUSAL_LINE "\n"), "child-refusal-index-reason");
+        free(s);
     }
     v[5] = cl; v[14] = "--fake"; v[15] = fake; v[16] = 0;
     if (pass) {

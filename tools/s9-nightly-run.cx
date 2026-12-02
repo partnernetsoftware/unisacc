@@ -6,6 +6,7 @@
  *   S9_LOAD load1=.. record-only 作记录,不降档、不加 nice、不拒跑。
  *   并发宽度 S9_WIDTH 是 s9-shards.cx 的运行期变量(环境变量 1..15,缺省 10;S9F-2 写域),是固定显式上限。
  * 退出码: 0 通过; 1 s9-nightly 失败; 2 拒绝/用法。(原 4 SKIPPED_LOAD 已移除)
+ * index.tsv: 拒绝且无子进程摘要时，前六列不变，第七列为 stderr 首行。
  * DIR 必须是专用仓外克隆(拒绝共享检出),并自带 unisacc.com。--fake 只给检查用。 */
 #pragma unisa use sys.fs
 #pragma unisa use sys.env
@@ -20,15 +21,24 @@
 static char why[512];
 static void die(const char *a, const char *b) { tool_die("s9-nightly-run", a, b, 2); }
 static int L_I(const char *id) { double v = lm_get(id, 0); if (v < 0) die("limit-unknown", id); return (int)v; }
-static int run(char **v, const char *cwd, int sec, char *out, int cap) {
+static int run(char **v, const char *cwd, int sec, char *out, int cap, char *first_err, size_t errcap) {
     np_result r = {0};
     int rc;
+    if (first_err && errcap) first_err[0] = 0;
     if (np_run(v, cwd, 0, sec, &r, why, sizeof why)) { np_free(&r); return 99; }
     rc = r.rc;
     if (out && cap > 0) {
         size_t n = r.outn < (size_t)(cap - 1) ? r.outn : (size_t)(cap - 1);
         if (r.out && n && mm_copy(out, cap, r.out, (long)n)) die("copy", 0);
         out[n] = 0;
+    }
+    if (first_err && errcap && rc == 2 && r.err) {
+        size_t n = 0;
+        while (n < r.errn && n + 1 < errcap && r.err[n] != '\n' && r.err[n] != '\r') {
+            first_err[n] = r.err[n] == '\t' ? ' ' : r.err[n];
+            n++;
+        }
+        first_err[n] = 0;
     }
     np_free(&r);
     return rc;
@@ -51,6 +61,8 @@ int main(int argc, char **argv) {
     double load_max = 12.0, load = 0;
     char dir[4096], ev[4096], com[4400], tool[4400], runp[4400], sha[128], buf[8000], status[64] = "UNKNOWN";
     char report[4400] = "-", copy[4400], idx[4400], date[32], steps[16], datebuf[32];
+    char first_err[512];
+    const char *refusal = 0;
     char *v[24];
     long t0 = sy_now_ms(), ws;
     size_t n;
@@ -89,9 +101,9 @@ int main(int argc, char **argv) {
         char *f[] = {"git", "-C", dir, "fetch", "-q", "origin", 0};
         char *r[] = {"git", "-C", dir, "reset", "-q", "--hard", "origin/main", 0};
         char *h[] = {"git", "-C", dir, "rev-parse", "HEAD", 0};
-        if (run(f, dir, 120, buf, sizeof buf)) die("git-fetch", why);
-        if (run(r, dir, L_I("s9run.git"), buf, sizeof buf)) die("git-reset", buf);
-        if (run(h, dir, 10, sha, sizeof sha)) die("git-rev-parse", 0);
+        if (run(f, dir, 120, buf, sizeof buf, 0, 0)) die("git-fetch", why);
+        if (run(r, dir, L_I("s9run.git"), buf, sizeof buf, 0, 0)) die("git-reset", buf);
+        if (run(h, dir, 10, sha, sizeof sha, 0, 0)) die("git-rev-parse", 0);
         trim(sha);
     }
     if (!sy_exists(tool)) { printf("S9_NIGHTLY_RUN status=REFUSED reason=no-tool commit=%s\n", sha); return 2; }
@@ -116,9 +128,15 @@ int main(int argc, char **argv) {
     if (fake) { v[k++] = "--fake"; v[k++] = (char *)fake; }
     v[k] = 0;
     buf[0]=0;
-    rc = run(v, dir, L_I("s9run.run"), buf, sizeof buf);
+    rc = run(v, dir, L_I("s9run.run"), buf, sizeof buf, first_err, sizeof first_err);
     printf("%s", buf);
-    if(!last_summary(buf,status,sizeof status,report,sizeof report)&&rc==99)cx_fmt(status,sizeof status,"TIMEOUT");
+    if (!last_summary(buf,status,sizeof status,report,sizeof report)) {
+        if (rc == 99) cx_fmt(status,sizeof status,"TIMEOUT");
+        else if (rc == 2) {
+            cx_fmt(status,sizeof status,"REFUSED");
+            refusal = first_err[0] ? first_err : "child-exit-2-without-diagnostic";
+        }
+    }
     /* (4) 证据 */
     if (cx_fmt(ev, sizeof ev, "%s", evid)) die("path", 0);
     sy_mkdir(ev, 0755);
@@ -130,9 +148,13 @@ int main(int argc, char **argv) {
     {
         FILE *fp = fopen(idx, "a");
         if (!fp) die("open-index", idx);
-        fprintf(fp, "%s\t%s\t%s\t%s\t%s\t%ld\n", date, sha, tier, status, copy, sy_now_ms() - t0);
+        fprintf(fp, "%s\t%s\t%s\t%s\t%s\t%ld", date, sha, tier, status, copy, sy_now_ms() - t0);
+        if (refusal) fprintf(fp, "\t%s", refusal);
+        fputc('\n', fp);
         fclose(fp);
     }
-    printf("S9_NIGHTLY_RUN status=%s commit=%s index=%s\n", status, sha, idx);
-    return rc == 0 ? 0 : 1;
+    printf("S9_NIGHTLY_RUN status=%s commit=%s index=%s", status, sha, idx);
+    if (refusal) printf(" reason=%s", refusal);
+    putchar('\n');
+    return refusal ? 2 : rc == 0 ? 0 : 1;
 }
