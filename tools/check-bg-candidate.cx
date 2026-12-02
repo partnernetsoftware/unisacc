@@ -647,27 +647,60 @@ int main(int argc, char **argv) {
        lines("NEED\tinput\tp3\t", "bytes=3", 0, 0) == 1 && lines("NEED\tinput\tlnx/x86_64\t", "bytes=5", 0, 0) == 1, "promote-check-accepts-and-prints-needs");
     for (i = 0, rc = 0; leaves[i]; i++) rc |= sha_file(dir, leaves[i], after) || !tx_eqz(after, before[i]);
     ck(!rc && !present(dir, "promoted") && rows(dir, "owner.tsv", "OWNER\t", 0, 0) == 1 && rows(dir, "exit.tsv", "EXIT\t", 0, 0) == 1, "promote-check-writes-nothing");
-    /* Unit D: --require-shadow-clean 5 cases (missing, clean, new-reds, rev-mismatch, rc124) */
+    /* Unit D: --require-shadow-clean (missing, clean, new-reds, rev-mismatch, rc124, replaced-seal) */
     {
-        char shs[512], shp[P];
+        char shs[512], shp[P], sorig[4096], snew[4608], shex[65];
+        size_t sorig_n = 0;
+        char *orig_seal = 0;
+        if (join(shp, dir, "seal.tsv") == 0) orig_seal = cx_read(shp, &sorig_n);
+        int spid = DEAD;
+        if (orig_seal) {
+            if (sorig_n < sizeof sorig) { mm_copy(sorig, sizeof sorig, orig_seal, (long)sorig_n); sorig[sorig_n] = 0; }
+            mm_free(orig_seal);
+        }
         rc = tool(b2, "promote", "--check", "--require-shadow-clean", "--rev", REV_A, 0);
         ck(rc == 1 && lines("PROMOTE_CHECK\tREFUSE\t", "reason=shadow-missing", 0, 0) == 1, "unit-d-F0-missing-shadow-refused");
         (void)cx_fmt(shs, sizeof shs, "rev=%s\nape_sha=%s\nnew_reds=0\nrc124=0\n", REV_A, ape);
         (void)put(dir, "shadow-seal.tsv", shs);
+        /* F5: replaced/unsealed shadow-seal.tsv (not covered by seal.tsv) -> shadow-seal-tampered */
+        rc = tool(b2, "promote", "--check", "--require-shadow-clean", "--rev", REV_A, 0);
+        ck(rc == 1 && lines("PROMOTE_CHECK\tREFUSE\t", "reason=shadow-seal-tampered", 0, 0) == 1, "unit-d-F5-replaced-seal-refused");
+        /* Seal F1 clean shadow-seal.tsv -> admitted */
+        (void)sha_file(dir, "shadow-seal.tsv", shex);
+        mm_copy(snew, sizeof snew, sorig, (long)sorig_n);
+        (void)cx_fmt(snew + sorig_n, (long)sizeof snew - (long)sorig_n, "SEAL\t%d\tshadow-seal.tsv\t%s\n", spid, shex);
+        (void)put(dir, "seal.tsv", snew);
         rc = tool(b2, "promote", "--check", "--require-shadow-clean", "--rev", REV_A, 0);
         ck(rc == 0 && lines("PROMOTE_CHECK\tOK", "rev=" REV_A, 0, 0) == 1, "unit-d-F1-clean-shadow-admitted");
+        /* F2: new_reds=1 (sealed) -> shadow-new-reds */
         (void)cx_fmt(shs, sizeof shs, "rev=%s\nape_sha=%s\nnew_reds=1\nrc124=0\n", REV_A, ape);
         (void)put(dir, "shadow-seal.tsv", shs);
+        (void)sha_file(dir, "shadow-seal.tsv", shex);
+        mm_copy(snew, sizeof snew, sorig, (long)sorig_n);
+        (void)cx_fmt(snew + sorig_n, (long)sizeof snew - (long)sorig_n, "SEAL\t%d\tshadow-seal.tsv\t%s\n", spid, shex);
+        (void)put(dir, "seal.tsv", snew);
         rc = tool(b2, "promote", "--check", "--require-shadow-clean", "--rev", REV_A, 0);
         ck(rc == 1 && lines("PROMOTE_CHECK\tREFUSE\t", "reason=shadow-new-reds", 0, 0) == 1, "unit-d-F2-new-red-refused");
+        /* F3: rev mismatch (sealed) -> shadow-stale */
         (void)cx_fmt(shs, sizeof shs, "rev=%s\nape_sha=%s\nnew_reds=0\nrc124=0\n", REV_B, ape);
         (void)put(dir, "shadow-seal.tsv", shs);
+        (void)sha_file(dir, "shadow-seal.tsv", shex);
+        mm_copy(snew, sizeof snew, sorig, (long)sorig_n);
+        (void)cx_fmt(snew + sorig_n, (long)sizeof snew - (long)sorig_n, "SEAL\t%d\tshadow-seal.tsv\t%s\n", spid, shex);
+        (void)put(dir, "seal.tsv", snew);
         rc = tool(b2, "promote", "--check", "--require-shadow-clean", "--rev", REV_A, 0);
         ck(rc == 1 && lines("PROMOTE_CHECK\tREFUSE\t", "reason=shadow-stale", 0, 0) == 1, "unit-d-F3-rev-mismatch-refused");
+        /* F4: rc124=1 (sealed) -> shadow-rc124 */
         (void)cx_fmt(shs, sizeof shs, "rev=%s\nape_sha=%s\nnew_reds=0\nrc124=1\n", REV_A, ape);
         (void)put(dir, "shadow-seal.tsv", shs);
+        (void)sha_file(dir, "shadow-seal.tsv", shex);
+        mm_copy(snew, sizeof snew, sorig, (long)sorig_n);
+        (void)cx_fmt(snew + sorig_n, (long)sizeof snew - (long)sorig_n, "SEAL\t%d\tshadow-seal.tsv\t%s\n", spid, shex);
+        (void)put(dir, "seal.tsv", snew);
         rc = tool(b2, "promote", "--check", "--require-shadow-clean", "--rev", REV_A, 0);
         ck(rc == 1 && lines("PROMOTE_CHECK\tREFUSE\t", "reason=shadow-rc124", 0, 0) == 1, "unit-d-F4-rc124-refused");
+        /* Restore original seal.tsv and unlink shadow-seal.tsv */
+        (void)put(dir, "seal.tsv", sorig);
         if (join(shp, dir, "shadow-seal.tsv") == 0) (void)sy_unlink(shp);
     }
     if (join(t, b2, ".no-purge") || sy_unlink(t)) return 2;
@@ -895,6 +928,116 @@ int main(int argc, char **argv) {
                    "bootstrap-from-existing-snap-overrides-root");
             } else {
                 ck(0, "bootstrap-from-existing-snap-overrides-root");
+            }
+        }
+    }
+
+    /* Unit D: end-to-end --with-shadow-prerun runner crash, timeout, unbound/empty/short-row reds, no-runner */
+    {
+        char sb[P], r_crash[P], r_to[P], r_unbound[P], r_empty[P], r_short[P], shc[2 * P], sdir[P], sp[P];
+        if (join(sb, work, "shadow_e2e") == 0 && sy_mkdir(sb, 0755) == 0 &&
+            join(r_crash, work, "sh_crash.sh") == 0 &&
+            join(r_to, work, "sh_to.sh") == 0 &&
+            join(r_unbound, work, "sh_unbound.sh") == 0 &&
+            join(r_empty, work, "sh_empty.sh") == 0 &&
+            join(r_short, work, "sh_short.sh") == 0) {
+            (void)put(work, "sh_crash.sh", "#!/bin/sh\nexit 1\n");
+            (void)put(work, "sh_to.sh", "#!/bin/sh\nsleep 10\n");
+            (void)put(work, "sh_unbound.sh", "#!/bin/sh\nprintf 'batch\\tstatus\\trc\\nb1\\tPASS\\t0\\n' > \"$4\"\nexit 0\n");
+            (void)put(work, "sh_empty.sh", "#!/bin/sh\nsha=$(sha256sum \"$3\" | awk '{print $1}')\nprintf '# rev=%s\\n# ape_sha=%s\\nbatch\\tstatus\\trc\\n' \"$2\" \"$sha\" > \"$4\"\nexit 0\n");
+            (void)put(work, "sh_short.sh", "#!/bin/sh\nsha=$(sha256sum \"$3\" | awk '{print $1}')\nprintf '# rev=%s\\n# ape_sha=%s\\nbatch\\tstatus\\trc\\nonlytwo\\tPASS\\n' \"$2\" \"$sha\" > \"$4\"\nexit 0\n");
+            (void)chmod(r_crash, 0755); (void)chmod(r_to, 0755); (void)chmod(r_unbound, 0755);
+            (void)chmod(r_empty, 0755); (void)chmod(r_short, 0755);
+
+            /* F6: runner crashes -> shadow-seal.tsv has new_reds>=1 and is covered by seal.tsv */
+            cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --with-shadow-prerun --shadow-runner '%s' --shadow-timeout-s 5 -- --fixture-case ok",
+                   bin, REV_A, self, fxroot, sb, r_crash);
+            { char *sv[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; (void)cx_runv_timeout(sv, 20, &last, &lastn); }
+            for (int wt = 0; wt < 80; wt++) { if (join(sdir, sb, REV_A) == 0 && present(sdir, "shadow-seal.tsv")) break; sy_sleep_ms(50); }
+            {
+                size_t n1 = 0, n2 = 0;
+                char *b1s = (join(sp, sdir, "shadow-seal.tsv") == 0) ? cx_read(sp, &n1) : 0;
+                char *b2s = (join(sp, sdir, "seal.tsv") == 0) ? cx_read(sp, &n2) : 0;
+                ck(b1s && strstr(b1s, "new_reds=0") == 0 && b2s && strstr(b2s, "\tshadow-seal.tsv\t") != 0, "unit-d-F6-runner-crash-not-clean");
+                mm_free(b1s); mm_free(b2s);
+            }
+
+            /* F7: runner times out (--shadow-timeout-s 1, sleeps 10s) -> killed + rc124>=1 */
+            cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --with-shadow-prerun --shadow-runner '%s' --shadow-timeout-s 1 -- --fixture-case ok",
+                   bin, REV_B, self, fxroot, sb, r_to);
+            { char *sv[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; (void)cx_runv_timeout(sv, 20, &last, &lastn); }
+            for (int wt = 0; wt < 80; wt++) { if (join(sdir, sb, REV_B) == 0 && present(sdir, "shadow-seal.tsv")) break; sy_sleep_ms(50); }
+            {
+                size_t n1 = 0;
+                char *b1s = (join(sp, sdir, "shadow-seal.tsv") == 0) ? cx_read(sp, &n1) : 0;
+                ck(b1s && strstr(b1s, "rc124=1") != 0 && strstr(b1s, "new_reds=0") == 0, "unit-d-F7-runner-timeout-not-clean");
+                mm_free(b1s);
+            }
+
+            /* F8: runner exits 0 but writes shadow-reds.tsv without rev/ape_sha binding -> not clean */
+            cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --with-shadow-prerun --shadow-runner '%s' --shadow-timeout-s 5 -- --fixture-case ok",
+                   bin, REV_C, self, fxroot, sb, r_unbound);
+            { char *sv[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; (void)cx_runv_timeout(sv, 20, &last, &lastn); }
+            for (int wt = 0; wt < 80; wt++) { if (join(sdir, sb, REV_C) == 0 && present(sdir, "shadow-seal.tsv")) break; sy_sleep_ms(50); }
+            {
+                size_t n1 = 0;
+                char *b1s = (join(sp, sdir, "shadow-seal.tsv") == 0) ? cx_read(sp, &n1) : 0;
+                ck(b1s && strstr(b1s, "new_reds=0") == 0, "unit-d-F8-stale-reds-unbound-not-clean");
+                mm_free(b1s);
+            }
+
+            /* F9: header-only shadow-reds.tsv (0 data rows) -> not clean */
+            char sb2[P];
+            if (join(sb2, work, "shadow_e2e2") == 0 && sy_mkdir(sb2, 0755) == 0) {
+                cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --with-shadow-prerun --shadow-runner '%s' --shadow-timeout-s 5 -- --fixture-case ok",
+                       bin, REV_A, self, fxroot, sb2, r_empty);
+                { char *sv[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; (void)cx_runv_timeout(sv, 20, &last, &lastn); }
+                for (int wt = 0; wt < 80; wt++) { if (join(sdir, sb2, REV_A) == 0 && present(sdir, "shadow-seal.tsv")) break; sy_sleep_ms(50); }
+                {
+                    size_t n1 = 0;
+                    char *b1s = (join(sp, sdir, "shadow-seal.tsv") == 0) ? cx_read(sp, &n1) : 0;
+                    ck(b1s && strstr(b1s, "new_reds=0") == 0, "unit-d-F9-header-only-reds-not-clean");
+                    mm_free(b1s);
+                }
+
+                /* F10: row with fewer than 3 fields -> not clean */
+                cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --with-shadow-prerun --shadow-runner '%s' --shadow-timeout-s 5 -- --fixture-case ok",
+                       bin, REV_B, self, fxroot, sb2, r_short);
+                { char *sv[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; (void)cx_runv_timeout(sv, 20, &last, &lastn); }
+                for (int wt = 0; wt < 80; wt++) { if (join(sdir, sb2, REV_B) == 0 && present(sdir, "shadow-seal.tsv")) break; sy_sleep_ms(50); }
+                {
+                    size_t n1 = 0;
+                    char *b1s = (join(sp, sdir, "shadow-seal.tsv") == 0) ? cx_read(sp, &n1) : 0;
+                    ck(b1s && strstr(b1s, "new_reds=0") == 0, "unit-d-F10-short-row-reds-not-clean");
+                    mm_free(b1s);
+                }
+
+                /* F11: no runner set with old shadow-reds.tsv present -> unlinked, not clean */
+                cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --with-shadow-prerun -- --fixture-case ok",
+                       bin, REV_C, self, fxroot, sb2);
+                { char *sv[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; (void)cx_runv_timeout(sv, 20, &last, &lastn); }
+                for (int wt = 0; wt < 80; wt++) { if (join(sdir, sb2, REV_C) == 0 && present(sdir, "shadow-seal.tsv")) break; sy_sleep_ms(50); }
+                {
+                    size_t n1 = 0;
+                    char *b1s = (join(sp, sdir, "shadow-seal.tsv") == 0) ? cx_read(sp, &n1) : 0;
+                    ck(b1s && strstr(b1s, "new_reds=0") == 0, "unit-d-F11-no-runner-not-clean");
+                    mm_free(b1s);
+                }
+
+                /* F12: runner exits 0 with clean bound reds but leaves a background grandchild alive -> killed, not clean */
+                char r_gc[P], sb3[P];
+                if (join(r_gc, work, "sh_gc.sh") == 0 && join(sb3, work, "shadow_e2e3") == 0 && sy_mkdir(sb3, 0755) == 0) {
+                    (void)put(work, "sh_gc.sh", "#!/bin/sh\nsleep 10 &\nsha=$(sha256sum \"$3\" | awk '{print $1}')\nprintf '# rev=%s\\n# ape_sha=%s\\nbatch\\tstatus\\trc\\nb1\\tPASS\\t0\\n' \"$2\" \"$sha\" > \"$4\"\nexit 0\n");
+                    (void)chmod(r_gc, 0755);
+                    cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --with-shadow-prerun --shadow-runner '%s' --shadow-timeout-s 5 -- --fixture-case ok",
+                           bin, REV_A, self, fxroot, sb3, r_gc);
+                    { char *sv[] = {"sh", "-c", shc, 0}; mm_free(last); last = 0; lastn = 0; (void)cx_runv_timeout(sv, 20, &last, &lastn); }
+                    for (int wt = 0; wt < 80; wt++) { if (join(sdir, sb3, REV_A) == 0 && present(sdir, "shadow-seal.tsv")) break; sy_sleep_ms(50); }
+                    size_t n1 = 0;
+                    char *b1s = (join(sp, sdir, "shadow-seal.tsv") == 0) ? cx_read(sp, &n1) : 0;
+                    ck(b1s && strstr(b1s, "new_reds=0") == 0, "unit-d-F12-grandchild-survivor-not-clean");
+                    mm_free(b1s);
+                }
             }
         }
     }
