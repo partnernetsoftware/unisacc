@@ -47,6 +47,7 @@ static int g_stale;
 static int g_read_err;
 static int g_scan_generator_rows;
 static int g_generator_findings;
+static int g_commit_bounds, g_commit_bad;
 
 static long parse_pos_num(const char *s) {
     if (!s || s[0] < '0' || s[0] > '9') return -1;
@@ -306,8 +307,104 @@ static void scan_batch_literal(const char *rel, int lno, const char *row, const 
     }
 }
 
+/* Scoped to tools/commit-own.cx only. Git plumbing keeps 30 s;
+ * longer command budgets must use a registered table tier. */
+static const char *skip_commit_bound_trivia(const char *p, const char *end) {
+    while (p < end) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            p++;
+        } else if (end - p > 1 && p[0] == '/' && p[1] == '/') {
+            while (p < end && *p != '\n') p++;
+        } else if (end - p > 1 && p[0] == '/' && p[1] == '*') {
+            p += 2;
+            while (end - p > 1 && !(p[0] == '*' && p[1] == '/')) p++;
+            p = end - p > 1 ? p + 2 : end;
+        } else break;
+    }
+    return p;
+}
+static void commit_bound_refuse(int line, const char *reason) {
+    sy_printf("FAIL\tcommit-own-bound\tline=%d\treason=%s\n", line, reason);
+    g_commit_bad++;
+}
+
+static int commit_bound_increment(const char *p, const char *end) {
+    return end - p >= 2 && (*p == '+' || *p == '-') && p[0] == p[1];
+}
+
+static int commit_bound_compound(const char *p, const char *end) {
+    if (end - p < 2) return 0;
+    if (p[1] == '=' && strchr("+-*/%&|^", p[0]) && p[0]) return 1;
+    return end - p >= 3 && (p[0] == '<' || p[0] == '>') && p[0] == p[1] && p[2] == '=';
+}
+
+/* Locate the timeout argument without counting commas inside the argv expression. */
+static void scan_commit_direct_timeout(const char *p, const char *end, int line) {
+    p = skip_commit_bound_trivia(p, end);
+    if (p == end || *p++ != '(') return;
+    int depth = 0;
+    for (; (p = skip_commit_bound_trivia(p, end)) < end; p++) {
+        if (*p == ',' && !depth) break;
+        if (*p == ')' && !depth) return;
+        if (*p == '(' || *p == '[' || *p == '{') depth++;
+        else if (*p == ')' || *p == ']' || *p == '}') depth--;
+        else if (*p == '\'' || *p == '"') {
+            char quote = *p++;
+            while (p < end && *p != quote) {
+                if (*p == '\\' && end - p > 1) p++;
+                p++;
+            }
+            if (p == end) return;
+        }
+    }
+    if (p == end) return;
+    p = skip_commit_bound_trivia(p + 1, end);
+    for (;;) {
+        if (p == end) return;
+        if (*p == '(' || *p == '+' || *p == '-') {
+            p = skip_commit_bound_trivia(p + 1, end);
+        } else if (end - p >= 4 && !memcmp(p, "int)", 4)) {
+            p = skip_commit_bound_trivia(p + 4, end);
+        } else if (end - p >= 5 && !memcmp(p, "long)", 5)) {
+            p = skip_commit_bound_trivia(p + 5, end);
+        } else break;
+    }
+    if (*p < '0' || *p > '9') return;
+    if (end - p >= 2 && (!memcmp(p, "15", 2) || !memcmp(p, "30", 2))) {
+        const char *after = skip_commit_bound_trivia(p + 2, end);
+        while (after < end && *after == ')') after = skip_commit_bound_trivia(after + 1, end);
+        if (after < end && *after == ',') return;
+    }
+    commit_bound_refuse(line, "direct-timeout-literal");
+}
+
+
+static void scan_commit_bound(const char *p, const char *end, int line) {
+    p = skip_commit_bound_trivia(p, end);
+    if (commit_bound_increment(p, end) || commit_bound_compound(p, end)) {
+        commit_bound_refuse(line, "non-table-write");
+        return;
+    }
+    if (p == end || *p++ != '=' || (p < end && *p == '=')) return;
+    p = skip_commit_bound_trivia(p, end);
+    static const char *const tiers[] = {
+        "cl_batch_budget_ms() / 1000;", "cl_cmd_window_ms() / 1000;",
+        "cl_cmd_outer_ms() / 1000;", "cl_cmd_inner_ms() / 1000;"
+    };
+    for (int i = 0; i < (int)(sizeof tiers / sizeof tiers[0]); i++) {
+        size_t len = strlen(tiers[i]);
+        if (end - p >= (long)len && !memcmp(p, tiers[i], len)) {
+            g_commit_bounds++;
+            return;
+        }
+    }
+    if (end - p >= 3 && !memcmp(p, "30;", 3)) return;
+    commit_bound_refuse(line, "non-table-assignment");
+}
+
 static void scan_generator_rows(const char *rel, const char *p, const char *end) {
     int lno = 1;
+    int commit_own = tx_eqz(rel, "tools/commit-own.cx");
     while (p < end) {
         if (*p == '/' && end - p > 1 && p[1] == '/') {
             while (p < end && *p != '\n') p++;
@@ -327,6 +424,18 @@ static void scan_generator_rows(const char *rel, const char *p, const char *end)
             }
             if (quote == '"') scan_batch_literal(rel, start_line, literal, p);
             if (p < end) p++;
+        } else if (commit_own && commit_bound_increment(p, end)) {
+            const char *id = skip_commit_bound_trivia(p + 2, end);
+            if (end - id >= 9 && !memcmp(id, "g_bound_s", 9) &&
+                (end - id == 9 || !is_id_c(id[9])))
+                commit_bound_refuse(lno, "non-table-write");
+            p += 2;
+        } else if (commit_own && is_id_c(*p)) {
+            const char *id = p++;
+            while (p < end && is_id_c(*p)) p++;
+            if (p - id == 9 && !memcmp(id, "g_bound_s", 9)) scan_commit_bound(p, end, lno);
+            else if (p - id == 15 && !memcmp(id, "cx_runv_timeout", 15))
+                scan_commit_direct_timeout(p, end, lno);
         } else if (*p++ == '\n') {
             lno++;
         }
@@ -505,14 +614,20 @@ static void walk_dir(const char *root, const char *sub) {
     sy_dir_close(&d);
 }
 
-static int code_has_fragment(const char *source, size_t n, const char *fragment, long length) {
-    const char *end = source + n;
-    for (const char *line = source; line < end;) {
-        const char *next = memchr(line, '\n', (size_t)(end - line));
+static int code_has_fragment(char *source, size_t n, const char *fragment, long length, int consume_line) {
+    char *end = source + n;
+    for (char *line = source; line < end;) {
+        char *next = memchr(line, '\n', (size_t)(end - line));
         if (!next) next = end;
         while (line < next && (*line == ' ' || *line == '\t')) line++;
-        if (line < next && *line != '/' && *line != '*' &&
-            tx_find(line, (long)(next - line), fragment, length) >= 0) return 1;
+        if (line < next && *line != '/' && *line != '*') {
+            if (consume_line) {
+                if (next - line == length && !memcmp(line, fragment, length)) {
+                    *line = 0;
+                    return 1;
+                }
+            } else if (tx_find(line, (long)(next - line), fragment, length) >= 0) return 1;
+        }
         line = next == end ? end : next + 1;
     }
     return 0;
@@ -528,7 +643,8 @@ static int check_consumers(const char *root) {
         return 2;
     }
     char current[300] = "";
-    int total = 0, failed = 0;
+    int total = 0, failed = 0, commit_registered = 0;
+    int commit_seen = 0;
     char *end = list + n;
     for (char *line = list; line < end;) {
         char *next = memchr(line, '\n', (size_t)(end - line));
@@ -541,7 +657,12 @@ static int check_consumers(const char *root) {
                 failed++;
             } else {
                 *tab = 0;
+                int commit_own = tx_eqz(line, "tools/commit-own.cx");
                 if (strcmp(current, line)) {
+                    if (commit_own && commit_seen++) {
+                        sy_printf("FAIL\tconsumer-site\tfile=%s\treason=split-commit-own-group\n", line);
+                        failed++;
+                    }
                     mm_free(source);
                     if (cx_fmt(current, sizeof current, "%s", line) ||
                         cx_fmt(path, sizeof path, "%s/%s", root, current)) {
@@ -551,10 +672,12 @@ static int check_consumers(const char *root) {
                     source = cx_read(path, &source_n);
                 }
                 long length = (long)(next - tab - 1);
-                if (!source || !code_has_fragment(source, source_n, tab + 1, length)) {
+                int commit_bound = commit_own && tx_find(tab + 1, length, "g_bound_s =", 11) >= 0;
+                if (!source || !code_has_fragment(source, source_n, tab + 1, length, commit_bound)) {
                     sy_printf("FAIL\tconsumer-site\tfile=%s\texpected=%.*s\n", current, (int)length, tab + 1);
                     failed++;
                 }
+                else if (commit_bound) commit_registered++;
             }
         }
         line = next == end ? end : next + 1;
@@ -565,9 +688,12 @@ static int check_consumers(const char *root) {
     g_scan_generator_rows = 1;
     walk_dir(root, "tools");
     walk_dir(root, "tests");
+    int commit_failed = commit_registered != g_commit_bounds || g_commit_bad;
+    sy_printf("%s\tcommit-own-bounds\tregistered=%d\tactual=%d\tinvalid=%d\n",
+              commit_failed ? "FAIL" : "PASS", commit_registered, g_commit_bounds, g_commit_bad);
     sy_printf("%s\tgenerator-batch-budgets\tfailed=%d\tread_errors=%d\n",
               g_generator_findings || g_read_err ? "FAIL" : "PASS", g_generator_findings, g_read_err);
-    return !total || failed || g_generator_findings || g_read_err;
+    return !total || failed || commit_failed || g_generator_findings || g_read_err;
 }
 
 int main(int argc, char **argv) {

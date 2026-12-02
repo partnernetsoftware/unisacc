@@ -105,7 +105,7 @@ int main(void) {
         "file\tline\tval\tsnippet\ttier_or_exempt\treason\n"
         "tools/sample.cx\t1\t55\tlm_get(\"batch.budget\")\tconverted\tuses-lm_get\n";
 
-    char sroot[512], d1[1024], d2[1024], d3[1024], d4[1024];
+    char sroot[512], d1[1024], d2[1024], d3[1024], d4[1024], d5[1024];
     if (sr_default("check-limit-family", sroot, sizeof sroot) != 0) {
         sy_eprintf("check-limit-family: sr_default failed\n");
         return 2;
@@ -114,7 +114,8 @@ int main(void) {
     if (cx_fmt(d1, sizeof d1, "%s/c1-clean", sroot) ||
         cx_fmt(d2, sizeof d2, "%s/c2-stale", sroot) ||
         cx_fmt(d3, sizeof d3, "%s/c3-missing", sroot) ||
-        cx_fmt(d4, sizeof d4, "%s/c4-inv", sroot)) return 2;
+        cx_fmt(d4, sizeof d4, "%s/c4-inv", sroot) ||
+        cx_fmt(d5, sizeof d5, "%s/c5-commit-own", sroot)) return 2;
 
     mk_fixture(d1, base_limits, clean_sites, clean_cx);
     mk_fixture(d2, base_limits, stale_sites, clean_cx);
@@ -199,6 +200,73 @@ int main(void) {
                    r.out ? r.out : "no-out");
         np_free(&r);
     } else check_case("generator-rejects-old-manifest-and-registry-budgets", 0, "np_run-err");
+
+    mk_fixture(d5, base_limits, clean_sites, clean_cx);
+    if (cx_fmt(consumer_path, sizeof consumer_path, "%s/build/limit-consumers.tsv", d5) ||
+        cx_fmt(source_path, sizeof source_path, "%s/tools/commit-own.cx", d5)) return 2;
+    const char *ledger =
+        "tools/sample.cx\tint timeout\n"
+        "tools/commit-own.cx\tg_bound_s = cl_batch_budget_ms() / 1000;\n"
+        "tools/commit-own.cx\tg_bound_s = cl_cmd_window_ms() / 1000;\n";
+    const char *migrated =
+        "static long g_bound_s = 30;\n"
+        "void f(void) {\n"
+        "    g_bound_s = cl_batch_budget_ms() / 1000;\n"
+        "    g_bound_s = cl_cmd_window_ms() / 1000;\n"
+        "    g_bound_s = 30;\n"
+        "    /* g_bound_s = 55; */\n"
+        "}\n";
+    const char *missing =
+        "tools/sample.cx\tint timeout\n"
+        "tools/commit-own.cx\tg_bound_s = cl_batch_budget_ms() / 1000;\n";
+    const char *duplicate =
+        "tools/sample.cx\tint timeout\n"
+        "tools/commit-own.cx\tg_bound_s = cl_batch_budget_ms() / 1000;\n"
+        "tools/commit-own.cx\tg_bound_s = cl_batch_budget_ms() / 1000;\n";
+    for (int arm = 0; arm < 6; arm++) {
+        write_f(consumer_path, arm == 1 ? missing : arm == 3 ? duplicate : ledger);
+        char with_literal[512];
+        if (arm == 5 ?
+            cx_fmt(with_literal, sizeof with_literal, "%svoid extra(void) { g_bound_s /* split */\n = 90L; }\n", migrated) :
+            cx_fmt(with_literal, sizeof with_literal, "%svoid extra(void) { g_bound_s = %d; }\n",
+                   migrated, arm == 4 ? 150 : 55)) return 2;
+        write_f(source_path, arm == 2 || arm >= 4 ? with_literal : migrated);
+        int rc = run_lf(d5, "--check-consumers", &r);
+        const char *name = arm == 0 ? "commit-own-command-bounds-registered" :
+                           arm == 1 ? "commit-own-command-bounds-missing-consumer" :
+                           arm == 2 ? "commit-own-command-bounds-extra-legacy-bound" :
+                           arm == 3 ? "commit-own-command-bounds-duplicate-consumer" :
+                           arm == 4 ? "commit-own-command-bounds-no-150-second-exemption" :
+                           "commit-own-command-bounds-rejects-split-literal";
+        const char *want = arm == 0 ? "commit-own-bounds\tregistered=2\tactual=2\tinvalid=0" :
+                          (arm == 2 || arm >= 4) ? "commit-own-bounds\tregistered=2\tactual=2\tinvalid=1" :
+                          "commit-own-bounds\tregistered=1\tactual=2\tinvalid=0";
+        check_case(name, rc == 0 && r.rc == (arm ? 1 : 0) && r.out && strstr(r.out, want),
+                   rc == 0 && r.out ? r.out : "no-out");
+        if (rc == 0) np_free(&r);
+    }
+    static const char *const unsupported[][2] = {
+        {"commit-own-bounds-no-add-assignment", "g_bound_s += 55;"},
+        {"commit-own-bounds-no-subtract-assignment", "g_bound_s -= 55;"},
+        {"commit-own-bounds-no-multiply-assignment", "g_bound_s *= 2;"},
+        {"commit-own-bounds-no-post-increment", "g_bound_s++;"},
+        {"commit-own-bounds-no-pre-increment", "++ /* split */ g_bound_s;"},
+        {"commit-own-bounds-no-direct-timeout-literal",
+         "cx_runv_timeout((char *[]) {\"git\", 0}, (int)(150L), &out, &n);"}
+    };
+    write_f(consumer_path, ledger);
+    for (size_t arm = 0; arm < sizeof unsupported / sizeof unsupported[0]; arm++) {
+        char source[512];
+        if (cx_fmt(source, sizeof source, "%svoid extra(void) { %s }\n",
+                   migrated, unsupported[arm][1])) return 2;
+        write_f(source_path, source);
+        int rc = run_lf(d5, "--check-consumers", &r);
+        check_case(unsupported[arm][0],
+                   rc == 0 && r.rc == 1 && r.out &&
+                   strstr(r.out, "commit-own-bounds\tregistered=2\tactual=2\tinvalid=1"),
+                   rc == 0 && r.out ? r.out : "no-out");
+        if (rc == 0) np_free(&r);
+    }
 
     sy_printf("CHECK_LIMIT_FAMILY\tpass=%d\tfail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
