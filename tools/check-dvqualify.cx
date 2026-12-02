@@ -408,19 +408,11 @@ int main(int argc, char **argv) {
     const char *parts[]={"--evidence","--layout","--resume","--route","--planned-unmeasured"};
     if(argc==2)for(int i=0;i<5;i++)if(!strcmp(argv[1],parts[i]))part=i+1;
     if(argc==3 && !strcmp(argv[1],"--planned-unmeasured")) part=5;
-    if(argc==2 && !strcmp(argv[1],"--limits")){
-        /* --ids over the old fixed 8192 copy: 150 ids x 60 chars (~9150 bytes) must all list; an id over 95 chars is refused by name */
-        static char idsarg[12000], longid[200]; long w=0;
-        const char *launcher=sy_env_or("UNISACC","./unisacc.com"); /* lint:allow R1-product repository launcher */
-        for(int i=0;i<150;i++){ int k=snprintf(idsarg+w,sizeof idsarg-(size_t)w,"%sid-%03d-",i?",":"",i); w+=k; for(int j=k-(i?1:0);j<60;j++)idsarg[w++]='p'; idsarg[w]=0; }
-        char *v[]={"sh",(char*)launcher,"tools/dvqualify.cx","--",root,"--ids",idsarg,"--list",0};
-        check("ids-overlimit-8192-all-listed", runv(v,root,50,&rc) && rc==0 && has(out,"set=ids\tbatches=150\t") && has(out,"QUALIFY_LIST\tid-149-"));
-        for(int j=0;j<120;j++)longid[j]='q'; longid[120]=0;
-        char *v2[]={"sh",(char*)launcher,"tools/dvqualify.cx","--",root,"--ids",longid,"--list",0};
-        check("ids-long-id-refused-by-name", runv(v2,root,50,&rc) && rc==2 && has(out,"id over limit limit=95 actual=120"));
-        printf("CHECK_DVQUALIFY\tpassed=%d\tfailed=%d\n",passed,failed);
-        char *del[]={"rm","-rf",tmp,0}; runv(del,0,10,&rc); return failed?1:0;
-    }
+    int limits=argc==2 && !strcmp(argv[1],"--limits");
+    int evidence_limits=argc==4&&!strcmp(argv[1],"--evidence")&&!strcmp(argv[2],"--limits");
+    int resume_plan=argc==4&&!strcmp(argv[1],"--resume")&&!strcmp(argv[2],"--planned-unmeasured");
+    if(evidence_limits)part=1;
+    if(resume_plan)part=3;
     if (part==5 && argc==3) { if (sy_realpath(argv[2], bin, sizeof bin) < 0) return 2; }
     else if (!part && !gate && !kit && argc == 2) { if (sy_realpath(argv[1], bin, sizeof bin) < 0) return 2; }
     else if(kit) {
@@ -429,7 +421,27 @@ int main(int argc, char **argv) {
         char *v[]={"sh",(char*)launcher,"-DDVQUALIFY_GATE_FIXTURE","tools/dvqualify.cx","-o",bin,0};
         if(!runv(v,root,55,&rc)||rc){fprintf(stderr,"%s\n",out);return 2;}
     }
-    else if(!gate && part!=4) { char s[4200]; if ((!part && argc != 1) || cx_fmt(bin, sizeof bin, "%s/dvqualify", tmp) || cx_fmt(s, sizeof s, "%s/tools/dvqualify.cx", root) || tq_native(root, s, bin, why, sizeof why)) { fprintf(stderr, "build failed: %s\n", why); return 2; } }
+    else if(evidence_limits||resume_plan){
+        if(argv[3][0]!='/'||sy_realpath(argv[3],bin,sizeof bin)<0)return 2;
+    }
+    else if(!gate && part!=4) { char s[4200]; if ((!part && argc != 1&&!limits) || cx_fmt(bin, sizeof bin, "%s/dvqualify", tmp) || cx_fmt(s, sizeof s, "%s/tools/dvqualify.cx", root) || tq_native(root, s, bin, why, sizeof why)) { fprintf(stderr, "build failed: %s\n", why); return 2; } }
+    if(limits||evidence_limits){
+        /* 150 ids x 60 chars exceed the old 8192 byte copy; one ID over 95 chars must refuse by name. */
+        static char idsarg[12000],longid[200];long w=0;
+        for(int i=0;i<150;i++){
+            int k=snprintf(idsarg+w,sizeof idsarg-(size_t)w,"%sid-%03d-",i?",":"",i);
+            w+=k;for(int j=k-(i?1:0);j<60;j++)idsarg[w++]='p';idsarg[w]=0;
+        }
+        char *v[]={bin,root,"--ids",idsarg,"--list",0};
+        check("ids-overlimit-8192-all-listed",runv(v,root,50,&rc)&&rc==0&&has(out,"set=ids\tbatches=150\t")&&has(out,"QUALIFY_LIST\tid-149-"));
+        for(int j=0;j<120;j++)longid[j]='q';longid[120]=0;
+        v[3]=longid;
+        check("ids-long-id-refused-by-name",runv(v,root,50,&rc)&&rc==2&&has(out,"id over limit limit=95 actual=120"));
+        if(limits){
+            printf("CHECK_DVQUALIFY\tpassed=%d\tfailed=%d\n",passed,failed);
+            char *del[]={"rm","-rf",tmp,0};runv(del,0,10,&rc);return failed?1:0;
+        }
+    }
     if (cx_fmt(repo, sizeof repo, "%s/repo", tmp) || cx_fmt(apep, sizeof apep, "%s/ape.com", tmp) || cx_fmt(ev, sizeof ev, "%s/ev.tsv", tmp) ||
         cx_fmt(tmpenv, sizeof tmpenv, "TMPDIR=%s", tmp)) return 2;
     /* fixture repository with a domain index and one committed file */
@@ -449,7 +461,7 @@ int main(int argc, char **argv) {
     { char *v[] = {"git", "-C", repo, "-c", "user.name=f", "-c", "user.email=f@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture", 0};
       if (!runv(v, 0, 30, &rc) || rc) { fprintf(stderr, "fixture commit failed: %s\n", out); return 2; } }
     { unsigned char *b = 0; int64_t n = 0; if (sy_read_file(apep, &b, &n, 1 << 20) || sy_sha256_hex(b, (long)n, sha)) return 2; free(b); }
-    if(part==5){
+    if(part==5||resume_plan){
         static const char *const proof[]={
             "printf 'PLAN_UNMEASURED\\talpha\\tno-producer=missing\\nDEFERRED\\talpha\\tprepare-failed=no-producer=missing\\n'",
             "printf 'DEFERRED\\talpha\\tprepare-failed=no-producer=missing\\n'",
@@ -479,8 +491,10 @@ int main(int argc, char **argv) {
                 ran && rc==(i?1:4) && bytes && has(bytes,"\nSUMMARY\tbatches=1\tPASS=0\tFAIL=0\tUNKNOWN=1\tINVALID=0"));
             free(bytes);
         }
-        printf("CHECK_DVQUALIFY\tpassed=%d\tfailed=%d\n",passed,failed);
-        char *del[]={"rm","-rf",tmp,0};runv(del,0,10,&rc);return failed?1:0;
+        if(part==5){
+            printf("CHECK_DVQUALIFY\tpassed=%d\tfailed=%d\n",passed,failed);
+            char *del[]={"rm","-rf",tmp,0};runv(del,0,10,&rc);return failed?1:0;
+        }
     }
     if(kit){int r=kit_fixture();char *del[]={"rm","-rf",tmp,0};runv(del,0,20,&rc);return r;}
     if(gate){
