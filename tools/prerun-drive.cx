@@ -1611,12 +1611,19 @@ static void pd_log_window(const char *wid, const char *phase, const char *outp,
     fflush(stdout);
 }
 
+static const char *pd_attempt_tmp, *pd_attempt_archive;
+static int pd_attempt_archive_failed;
+static int pd_archive_attempt(const char *tmp, const char *dir, const char *strict,
+                              const char *ids, int rc);
+
 static int pd_window_attempt(const char *root, const char *cand, const char *mock_runner,
                              const char *wid, const char *phase, const char *ids,
                              const char *outp, int jobs, int attempt) {
     long started = sy_now_ms();
     int rc = pd_call_window(root, cand, mock_runner, wid, ids, outp, jobs, attempt, 0);
     pd_log_window(wid, phase, outp, jobs, attempt, rc, sy_now_ms() - started);
+    if (pd_attempt_tmp && pd_archive_attempt(pd_attempt_tmp, pd_attempt_archive, outp, ids, rc))
+        pd_attempt_archive_failed = 1;
     return rc;
 }
 
@@ -1726,6 +1733,7 @@ static int pd_recover_serial(const char *root, const char *cand, const char *out
             sy_unlink(outp);
             rc = pd_window_attempt(root, cand, mock_runner, part, "serial-recovery",
                                    ids[i], outp, 1, attempt);
+            if (pd_attempt_archive_failed) return -1;
             if (pd_collect_reds && (rc == 2 || pd_collect_identity(outp))) return -1;
             matched = pd_batch_receipt(outp, ids[i], rc);
             if (matched == 1) break;
@@ -2109,11 +2117,10 @@ static int pd_lane_remove_jobs(const char *tmp) {
 
 /* prerun-reds looks up the batch's original log and binds its RAW receipt.
  * Keep competing attempts in separate directories so disagreements survive. */
-static int pd_lane_diagnostics(const PdLane *lane, const char *out_dir) {
-    const char *id = lane->window.ids;
-    const char *tmp = lane->env + strlen("TMPDIR=");
+static int pd_lane_diagnostics(const char *tmp, const char *out_dir, const char *strict,
+                               const char *id, int rc) {
     if (strpbrk(id, "/\\") || !*id) return -1;
-    if (pd_batch_receipt(lane->window.strict, id, lane->rc) == 1) return 0;
+    if (pd_batch_receipt(strict, id, rc) == 1) return 0;
     sy_dir_t jobs;
     if (sy_dir_open(&jobs, tmp)) return -1;
     int next, err = 0;
@@ -2143,6 +2150,22 @@ static int pd_lane_diagnostics(const PdLane *lane, const char *out_dir) {
     }
     sy_dir_close(&jobs);
     return err || next < 0 ? -1 : 0;
+}
+
+static int pd_archive_attempt(const char *tmp, const char *dir, const char *strict,
+                              const char *ids, int rc) {
+    int bad = 0;
+    for (const char *p = ids; *p;) {
+        const char *end = strchr(p, ',');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        char id[128];
+        if (!n || n >= sizeof id || mm_copy(id, sizeof id, p, n)) return -1;
+        id[n] = 0;
+        if (pd_lane_diagnostics(tmp, dir, strict, id, rc)) bad = 1;
+        p += n + !!end;
+    }
+    if (!bad && pd_lane_remove_jobs(tmp)) bad = 1;
+    return bad ? -1 : 0;
 }
 
 static int pd_lane_attempts(PdLane *group, int count, const char *dir,
@@ -2215,7 +2238,8 @@ static int pd_lane_attempts(PdLane *group, int count, const char *dir,
     }
     for (int i = 0; i < count; i++) {
         if (!group[i].env[0]) continue;
-        if (pd_lane_diagnostics(&group[i], dir)) {
+        if (pd_lane_diagnostics(group[i].env + strlen("TMPDIR="), dir, group[i].window.strict,
+                                group[i].window.ids, group[i].rc)) {
             fprintf(stderr, "PRERUN_LANE_DIAGNOSTICS\twindow=%s\tstatus=FAILED\n", group[i].window.wid);
             bad = 1;
         }
@@ -2659,6 +2683,514 @@ static void pd_track_repeat_rc2(int win_rc, const char *outp, const char *wid,
 static int pd_run_started = 0;
 static int pd_run_started_lanes = 0;
 
+typedef struct {
+    int ran, incomplete, final_rc, nretry;
+    int retry_counts[PD_MAX_IDS];
+    char retry_ids[PD_MAX_IDS][128];
+} PdWindowRun;
+
+static int pd_run_one_window(PdWindowRun *run, const PdWindow *window, PdLane *prefetched,
+                             const char *root, const char *eff_root, const char *cand,
+                             const char *out_dir, const char *canonical_dir, const char *mock_runner,
+                             const char *frozen_rev, int jobs, int timed, int resume,
+                             int max_jobs, int max_retries) {
+    const char *wid = window->wid, *phase = window->phase, *ids = window->ids;
+    const char *outp = window->strict, *donep = window->done;
+    int *retry_counts = run->retry_counts;
+    char (*retry_ids)[128] = run->retry_ids;
+    int nretry = run->nretry, ran = 0, incomplete = 0;
+    sy_stat_t st;
+        char win_ids[32][128];
+        int passed_flags[32] = {0};
+        int nwin = 0;
+        {
+            const char *q = ids;
+            while (*q && nwin < 32) {
+                const char *c = strchr(q, ',');
+                size_t l = c ? (size_t)(c - q) : strlen(q);
+                if (l > 0 && l < 127) {
+                    mm_copy(win_ids[nwin], 128, q, l);
+                    win_ids[nwin][l] = 0;
+                    nwin++;
+                }
+                if (!c) break;
+                q = c + 1;
+            }
+        }
+        static char saved_hdr[2048], saved_rows[32768];
+        char rem_ids[4096];
+        size_t saved_len = 0;
+        saved_hdr[0] = 0;
+        saved_rows[0] = 0;
+        cx_fmt(rem_ids, sizeof rem_ids, "%s", ids);
+        if (!prefetched && resume && sy_lstat(outp, &st) == 0) {
+            if (pd_collect_reds && pd_collect_identity(outp)) {
+                return pd_refuse("collect-reds-strict-identity");
+            }
+            if (pd_verify_window_source(outp, wid, 0, eff_root, frozen_rev)) {
+                return 1;
+            }
+            pd_harvest_passed(outp, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows, &saved_len,
+                              passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
+            if (!rem_ids[0]) {
+                char dline[128];
+                cx_fmt(dline, sizeof dline, "QUALIFY_DONE\twindow=%s\tjobs=%d\tattempts=1\n", wid, jobs);
+                sy_write_file(donep, dline, (int64_t)strlen(dline), 0644);
+                run->ran++;
+                run->final_rc = -2;
+                return 0;
+            }
+        }
+
+        char serialp[PD_PW];
+        if (cx_fmt(serialp, sizeof serialp, "%s/serial.%s", out_dir, wid)) {
+            return pd_refuse("serial-path-bound");
+        }
+        int serial = timed && resume && sy_exists(serialp) == 1;
+        int attempt = 0;
+        int win_final_rc = -1;
+        for (;;) {
+            if (pd_lane_interrupted) return pd_refuse("window-lane-interrupted");
+            if (serial) {
+                int result = pd_recover_serial(eff_root, cand, out_dir, mock_runner, wid,
+                                               win_ids, passed_flags, nwin, max_retries, resume);
+                if (result < 0) return pd_refuse("serial-recovery-receipt-write");
+                if (result == 2) return 1;
+                if (result == 0) {
+                    if (sy_write_atomic(donep, "SERIAL_DONE\n", 12, 0644)) {
+                        return pd_refuse("serial-window-receipt-write");
+                    }
+                    ran++;
+                } else {
+                    incomplete++;
+                    if (pd_keep_going != 2) return 1;
+                }
+                break;
+            }
+            attempt++;
+            size_t prev_saved_len = saved_len;
+            const char *run_ids = rem_ids[0] ? rem_ids : ids;
+            int rc;
+            if (prefetched && attempt == 1) {
+                rc = prefetched->rc;
+                pd_log_window(wid, phase, outp, jobs, attempt, rc, prefetched->wall_ms);
+            } else {
+                sy_unlink(outp);
+                if (prefetched) {
+                    if (pd_lane_attempts(prefetched, 1, canonical_dir, eff_root, cand, mock_runner, attempt)) {
+                        return pd_refuse("window-lane-worker-failed");
+                    }
+                    rc = prefetched->rc;
+                    pd_log_window(wid, phase, outp, jobs, attempt, rc, prefetched->wall_ms);
+                } else {
+                    rc = pd_window_attempt(eff_root, cand, mock_runner, wid, phase, run_ids, outp, jobs, attempt);
+                }
+            }
+            if (pd_attempt_archive_failed) return pd_refuse("window-lane-diagnostics");
+            {
+                int enospc_hit = 0;
+                if (rc != 0) {
+                    enospc_hit = 1;
+                    pd_infra_enospc(outp, &enospc_hit);
+                }
+                if (enospc_hit) {
+                    printf("PRERUN_INFRA\treason=ENOSPC\twindow=%s\n", wid);
+                    return 2;
+                }
+            }
+            if (pd_verify_window_source(outp, wid, attempt, eff_root, frozen_rev)) {
+                return 1;
+            }
+
+            if (pd_collect_reds && pd_collect_identity(outp)) {
+                return pd_refuse("collect-reds-strict-identity");
+            }
+            /* Harvest before merging history: an exit 4 must carry a newly accounted plan row. */
+            int fresh_planned = pd_harvest_passed(outp, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows,
+                                                 &saved_len, passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
+            if (rc == 4 && (!fresh_planned || rem_ids[0])) {
+                char rejected[PD_PW];
+                if (cx_fmt(rejected, sizeof rejected, "%s.rejected-rc4", outp)) {
+                    return pd_refuse("planned-window-quarantine-path");
+                }
+                int moved = sy_rename(outp, rejected);
+                if (moved && moved != -ENOENT) {
+                    return pd_refuse("planned-window-quarantine-evidence");
+                }
+                if (prev_saved_len) pd_prepend_saved(outp, saved_hdr, saved_rows, prev_saved_len);
+                printf("PRERUN_INCOMPLETE\twindow=%s\tids=%s\traw=planned-window-missing-evidence rc=4\n",
+                       wid, rem_ids[0] ? rem_ids : ids);
+                incomplete++;
+                break;
+            }
+            if (prev_saved_len > 0) {
+                pd_prepend_saved(outp, saved_hdr, saved_rows, prev_saved_len);
+            }
+            if (timed && rc == 124 && jobs > 1 && rem_ids[0]) {
+                if (sy_write_atomic(serialp, "jobs=1\n", 7, 0644)) {
+                    return pd_refuse("serial-recovery-marker-write");
+                }
+                printf("PRERUN_RECOVER\twindow=%s\tfrom_jobs=%d\tto_jobs=1\tremaining=%s\n", wid, jobs, rem_ids);
+                serial = 1;
+                continue;
+            }
+
+            unsigned char *ob = 0; int64_t on = 0;
+            int has_nonpass = 0, bad_rc = rc, bad_prod_fail = 0;
+            char bad_id[128] = {0}, bad_raw[1024] = {0};
+            pd_nstates = 0;
+            if (sy_read_file(outp, &ob, &on, 4 << 20) == 0 && ob && on > 0) {
+                pd_ingest_strict_buf((const char *)ob, on);
+                if (tx_eqz(phase, "warmup") && tx_find((const char *)ob, (long)on, "kit-window\t", 11) >= 0) {
+                    has_nonpass = 1;
+                    cx_fmt(bad_id, sizeof bad_id, "kit-window");
+                    cx_fmt(bad_raw, sizeof bad_raw, "warmup-kit-window-not-ready");
+                }
+                for (int k = 0; k < pd_nstates; k++) {
+                    if (pd_states[k].planned_unmeasured) continue;
+                    if (!tx_eqz(pd_states[k].status, "PASS")) {
+                        int is_pf = (tx_eqz(pd_states[k].domain, "product-qualification") && tx_eqz(pd_states[k].status, "FAIL"));
+                        if (!has_nonpass || (is_pf && !bad_prod_fail)) {
+                            has_nonpass = 1;
+                            bad_prod_fail = is_pf;
+                            bad_rc = pd_states[k].rc;
+                            cx_fmt(bad_id, sizeof bad_id, "%s", pd_states[k].id);
+                            cx_fmt(bad_raw, sizeof bad_raw, "%s", pd_states[k].raw_line);
+                        }
+                        if (bad_prod_fail) break;
+                    }
+                }
+                mm_free(ob);
+            } else {
+                has_nonpass = 1;
+                cx_fmt(bad_id, sizeof bad_id, "%s", wid);
+                cx_fmt(bad_raw, sizeof bad_raw, "no-output rc=%d", rc);
+            }
+
+            /* Exit 4 is only a scheduling completion receipt, never a qualification pass. */
+            if (!has_nonpass && !rem_ids[0] && (rc == 0 || (rc == 4 && fresh_planned))) {
+                if (tx_eqz(phase, "warmup")) {
+                    printf("PRERUN_WARMUP_READY\twindow=%s\tids=%s\tlayout=ready\tkit=ready\n", wid, ids);
+                    fflush(stdout);
+                }
+                char dline[128];
+                cx_fmt(dline, sizeof dline, "QUALIFY_DONE\twindow=%s\tjobs=%d\tattempts=%d\n", wid, jobs, attempt);
+                sy_write_file(donep, dline, (int64_t)strlen(dline), 0644);
+                ran++;
+                win_final_rc = 0;
+                break;
+            }
+            if (!has_nonpass && rem_ids[0]) {
+                has_nonpass = 1;
+                const char *comma = strchr(rem_ids, ',');
+                size_t bl = comma ? (size_t)(comma - rem_ids) : strlen(rem_ids);
+                if (bl >= sizeof bad_id) bl = sizeof bad_id - 1;
+                mm_copy(bad_id, sizeof bad_id, rem_ids, bl);
+                bad_id[bl] = 0;
+                cx_fmt(bad_raw, sizeof bad_raw, "window-timeout-remaining=%s rc=%d", rem_ids, rc);
+            }
+            int only_unknown = (pd_nstates > 0 && !bad_prod_fail);
+            for (int i = 0; i < nwin && only_unknown; i++) {
+                if (passed_flags[i]) continue;
+                int st_idx = pd_state_find(win_ids[i]);
+                if (st_idx < 0 || !pd_states[st_idx].seen || !tx_eqz(pd_states[st_idx].status, "UNKNOWN"))
+                    only_unknown = 0;
+            }
+            /* Track per-batch retry count; stop immediately after max_retries (default 2) */
+            int ridx = -1;
+            for (int k = 0; k < nretry; k++) if (tx_eqz(retry_ids[k], bad_id)) { ridx = k; break; }
+            if (ridx < 0 && nretry < PD_MAX_IDS) {
+                ridx = nretry++;
+                cx_fmt(retry_ids[ridx], sizeof retry_ids[ridx], "%s", bad_id);
+                retry_counts[ridx] = 0;
+            }
+            if (ridx >= 0) retry_counts[ridx]++;
+            int cnt = (ridx >= 0) ? retry_counts[ridx] : attempt;
+            if (cnt >= max_retries) {
+                if (pd_collect_reds && rc == 2) return pd_refuse("collect-reds-window-infrastructure");
+                if (bad_prod_fail) {
+                    int all_accounted = 1, unexpected = 0;
+                    for (int j = 0; j < nwin; j++) {
+                        int k = pd_state_find(win_ids[j]);
+                        if (k < 0 || !pd_states[k].seen) { all_accounted = 0; continue; }
+                        PdState *s = &pd_states[k];
+                        if (tx_eqz(s->status, "PASS") || s->planned_unmeasured) continue;
+                        if (tx_eqz(s->status, "FAIL") && tx_eqz(s->domain, "product-qualification") && pd_expected_red(s))
+                            printf("PRERUN_EXPECTED_RED\tbatch=%s\twindow=%s\traw=%s\n", s->id, wid, s->raw_line);
+                        else {
+                            unexpected++;
+                            if (pd_scout) printf("PRERUN_SCOUT_RED\tbatch=%s\twindow=%s\traw=%s\n", s->id, wid, s->raw_line);
+                        }
+                    }
+                    if (pd_scout || (all_accounted && !unexpected)) {
+                        const char *receipt = pd_scout ? "SCOUT_ONLY\n" : "EXPECTED_FAIL\n";
+                        if (sy_write_atomic(donep, receipt, strlen(receipt), 0644)) return pd_refuse("red-receipt-write");
+                        ran++;
+                        break;
+                    }
+                    if (!pd_collect_reds || pd_mut_stop_on_fail) {
+                        printf("PRERUN_PRODUCT_RED_STOP\tbatch=%s\tdomain=product-qualification\tstatus=FAIL\trc=%d\tretries=%d\twindow=%s\ttriage=inspect-strict-%s.tsv\traw=%s\n",
+                               bad_id, bad_rc, cnt, wid, wid, bad_raw);
+                        printf("PRERUN_STOP\tbatch=%s\tretries=%d\twindow=%s\traw=%s\n", bad_id, cnt, wid, bad_raw);
+                        return 1;
+                    }
+                }
+                if (pd_collect_reds) {
+                    if (tx_eqz(bad_id, "kit-window") || (rc != 124 && rem_ids[0] && !pd_nstates)) {
+                        return pd_refuse("collect-reds-window-infrastructure");
+                    }
+                    for (int j = 0; j < nwin; j++) {
+                        int k = pd_state_find(win_ids[j]);
+                        if (k >= 0 && pd_states[k].seen) {
+                            if (!tx_eqz(pd_states[k].status, "PASS") && !pd_states[k].planned_unmeasured)
+                                printf("PRERUN_COLLECTED_RED\tbatch=%s\twindow=%s\tstatus=%s\n",
+                                       win_ids[j], wid, pd_states[k].status);
+                        } else if (rc == 124) {
+                            if (pd_record_missing(out_dir, wid, win_ids[j])) {
+                                return pd_refuse("collect-reds-incomplete-write");
+                            }
+                            printf("PRERUN_INCOMPLETE\tbatch=%s\twindow=%s\traw=timed-window-missing-evidence rc=124\n", win_ids[j], wid);
+                        } else {
+                            return pd_refuse("collect-reds-window-missing-evidence");
+                        }
+                    }
+                    incomplete++;
+                    break;
+                }
+                if (pd_keep_going == 2 || (pd_keep_going >= 1 && only_unknown)) {
+                    win_final_rc = rc;
+                    if (timed) {
+                        int missing = 0;
+                        for (int i = 0; i < nwin; i++) {
+                            int state = pd_state_find(win_ids[i]);
+                            if (state >= 0 && pd_states[state].seen) continue;
+                            printf("PRERUN_INCOMPLETE\tbatch=%s\twindow=%s\traw=timed-window-missing-evidence rc=%d\n",
+                                   win_ids[i], wid, rc);
+                            missing = 1;
+                        }
+                        if (missing) { incomplete++; break; }
+                    } else if (rc == 124 && rem_ids[0] && !mock_runner) {
+                        size_t prev_sl = saved_len;
+                        sy_unlink(outp);
+                        pd_window_attempt(root, cand, 0, wid, phase, rem_ids, outp, max_jobs, attempt + 1);
+                        if (prev_sl > 0) pd_prepend_saved(outp, saved_hdr, saved_rows, prev_sl);
+                    }
+                    char dline[256];
+                    cx_fmt(dline, sizeof dline, "QUALIFY_DONE\twindow=%s\tjobs=%d\tattempts=%d\tfail-kept=1\tbatch=%s\n", wid, jobs, attempt, bad_id);
+                    sy_write_file(donep, dline, (int64_t)strlen(dline), 0644);
+                    printf("PRERUN_KEEP_GOING\tbatch=%s\tretries=%d\twindow=%s\traw=%s\n", bad_id, cnt, wid, bad_raw);
+                    ran++;
+                    break;
+                }
+                printf("PRERUN_STOP\tbatch=%s\tretries=%d\twindow=%s\traw=%s\n", bad_id, cnt, wid, bad_raw);
+                return 1;
+            }
+            if (!timed) jobs = 1;
+        }
+    run->final_rc = win_final_rc;
+    run->nretry = nretry;
+    run->ran += ran;
+    run->incomplete += incomplete;
+    return 0;
+}
+
+typedef struct {
+    const char *root, *eff_root, *cand, *out_dir, *canonical_dir, *mock, *rev, *layout_base;
+    int max_jobs, max_retries, budget, slots, stdout_fd, stderr_fd;
+    unsigned long long min_free_bytes;
+} PdRolling;
+
+typedef struct {
+    PdWindow window;
+    const PdRolling *run;
+    int pid, fds[2];
+    long deadline_ms;
+    char temp[PD_PW];
+} PdRollingSlot;
+
+typedef struct {
+    int rc, ran, incomplete, final_rc, measured;
+    long wall_ms, batch_ms;
+} PdRollingResult;
+
+static int pd_normal_ids(const char *ids, const char *other) {
+    for (const char *p = ids; *p;) {
+        const char *end = strchr(p, ',');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        char id[128];
+        if (!n || n >= sizeof id) return 0;
+        mm_copy(id, sizeof id, p, n);
+        id[n] = 0;
+        if (strpbrk(id, "/\\") || pd_is_early_canary_id(id)) return 0;
+        for (const char *q = other; q && *q;) {
+            const char *stop = strchr(q, ',');
+            size_t m = stop ? (size_t)(stop - q) : strlen(q);
+            if (m == n && !memcmp(p, q, n)) return 0;
+            q += m + !!stop;
+        }
+        p += n + !!end;
+    }
+    return *ids != 0;
+}
+
+static int pd_rolling_eligible(const PdWindow *w, int resume, const char *dir) {
+    char serial[PD_PW];
+    return (tx_eqz(w->phase, "normal") || pd_can_share_window(w->phase, w->ids, w->jobs)) &&
+           pd_normal_ids(w->ids, 0) &&
+           (!resume || (!cx_fmt(serial, sizeof serial, "%s/serial.%s", dir, w->wid) &&
+                        sy_exists(serial) == 0 && sy_exists(w->strict) == 0 && sy_exists(w->done) == 0));
+}
+
+static int pd_rolling_child(void *opaque) {
+    PdRollingSlot *s = (PdRollingSlot *)opaque;
+    const PdRolling *r = s->run;
+    int receipt = sy_dup(1);
+    if (receipt < 0 || fcntl(receipt, F_SETFD, FD_CLOEXEC) ||
+        sy_dup2(r->stdout_fd, 1) != 1 || sy_dup2(r->stderr_fd, 2) != 2 ||
+        sy_setenv("UNISACC_QUALIFY_LAYOUT_BASE", r->layout_base, 1) ||
+        sy_setenv("TMPDIR", s->temp, 1)) return 1;
+    sy_close(r->stdout_fd);
+    sy_close(r->stderr_fd);
+    pd_attempt_tmp = s->temp;
+    pd_attempt_archive = r->canonical_dir;
+    static PdWindowRun progress;
+    pd_run_wall_ms = pd_run_batch_ms = pd_run_measured_wins = 0;
+    PdRollingResult result;
+    result.rc = pd_run_one_window(&progress, &s->window, 0, r->root, r->eff_root, r->cand,
+                                  r->out_dir, r->canonical_dir, r->mock, r->rev,
+                                  s->window.jobs, 1, 0, r->max_jobs, r->max_retries);
+    result.ran = progress.ran;
+    result.incomplete = progress.incomplete;
+    result.final_rc = progress.final_rc;
+    result.wall_ms = pd_run_wall_ms;
+    result.batch_ms = pd_run_batch_ms;
+    result.measured = pd_run_measured_wins;
+    fflush(stdout);
+    fflush(stderr);
+    return write(receipt, &result, sizeof result) != sizeof result;
+}
+
+static int pd_rolling_stream(int fd) {
+    int copy = sy_dup(fd);
+    if (copy >= 0 && fcntl(copy, F_SETFD, FD_CLOEXEC)) {
+        sy_close(copy);
+        return -1;
+    }
+    return copy;
+}
+
+/* Consume a contiguous normal segment. A barrier is left unread for the serial
+ * driver. Jobs are reserved through the whole window, including recovery. */
+static int pd_rolling_segment(PdRolling *r, PdWindow *pending, const unsigned char *wb, int64_t wn,
+                              int64_t *pos, int resume, int *ran, int *incomplete,
+                              char *infra_ref, size_t infra_cap, int *infra_same) {
+    if (!r->mock && !r->rev[0]) return pd_refuse("window-lanes-require-frozen-source");
+    if (!pd_lane_handlers) {
+        pd_lane_handlers = 1;
+        if (sy_sig_handle(SIGTERM, pd_lane_interrupt) || sy_sig_handle(SIGINT, pd_lane_interrupt) ||
+            sy_sig_handle(SIGHUP, pd_lane_interrupt)) return pd_refuse("window-lane-signal-handlers");
+    }
+    if (!pd_lane_root[0]) {
+        if (pd_lane_temp_root(pd_lane_root, sizeof pd_lane_root)) return pd_refuse("window-lane-temp-root");
+        printf("PRERUN_LANE_TMP\tpid=%d\troot=%s\n", sy_pid(), pd_lane_root);
+    }
+    r->stdout_fd = pd_rolling_stream(1);
+    r->stderr_fd = pd_rolling_stream(2);
+    static PdRollingSlot slots[PD_MAX_LANES];
+    int in_flight = 0, jobs = 0, have = 1, rc = 0;
+    const char *mut = r->mock ? sy_env("UNISACC_PRERUN_ROLLING_MUTATION") : 0;
+    int wave = mut && tx_eqz(mut, "M-wait-for-wave");
+    int no_cap = mut && tx_eqz(mut, "M-drop-job-cap");
+    int no_barrier = mut && tx_eqz(mut, "M-cross-barrier");
+    int draining = 0;
+    if (r->stdout_fd < 0 || r->stderr_fd < 0) rc = pd_refuse("window-lane-stream");
+    while (!rc && !pd_lane_interrupted && (have || in_flight)) {
+        while (have && !pd_lane_interrupted && in_flight < r->slots && (!wave || !draining || !in_flight)) {
+            if (pending->jobs > r->max_jobs) pending->jobs = r->max_jobs;
+            if (pending->jobs > r->budget) pending->jobs = r->budget;
+            if (!no_cap && jobs + pending->jobs > r->budget) break;
+            int slot = 0, conflict = 0;
+            for (int i = 0; i < r->slots; i++) {
+                if (!slots[i].pid) slot = i;
+                else if (tx_eqz(pending->wid, slots[i].window.wid) ||
+                         !pd_normal_ids(pending->ids, slots[i].window.ids)) conflict = 1;
+            }
+            if (conflict) break;
+            PdRollingSlot *s = &slots[slot];
+            if (pd_check_min_free(r->out_dir, pending->wid, r->min_free_bytes)) { rc = 2; break; }
+            s->window = *pending;
+            s->run = r;
+            int count = 1;
+            for (const char *p = pending->ids; *p; p++) if (*p == ',') count++;
+            /* Watchdog for the worker itself, not an extension of the attempt
+             * bound. At most count batches can exhaust each retry allowance. */
+            s->deadline_ms = sy_now_ms() + (2L * count * r->max_retries + 1) *
+                             (pd_child_seconds + pd_outer_seconds) * 1000L;
+            if (cx_fmt(s->temp, sizeof s->temp, "%s/n%d", pd_lane_root, slot) || sy_mkdir_all(s->temp, 0700)) {
+                rc = pd_refuse("window-lane-slot-temp"); break;
+            }
+            printf("PRERUN_ROLLING_START\twindow=%s\tjobs=%d\tactive_jobs=%d\tjob_cap=%d\n",
+                   pending->wid, pending->jobs, jobs + pending->jobs, r->budget);
+            fflush(stdout);
+            s->pid = sy_fork_session(pd_rolling_child, s, s->fds);
+            if (s->pid <= 0) { s->pid = 0; rc = pd_refuse("window-lane-worker-start"); break; }
+            in_flight++;
+            jobs += pending->jobs;
+            int64_t look = *pos;
+            have = pd_next_window(wb, wn, &look, r->out_dir, pending) == 1 &&
+                   (pd_rolling_eligible(pending, resume, r->out_dir) ||
+                    (no_barrier && tx_eqz(pending->phase, "heavy")));
+            if (have) *pos = look;
+        }
+        draining = 1;
+        if (rc || pd_lane_interrupted) break;
+        int finished = 0;
+        for (int i = 0; i < r->slots && !rc; i++) {
+            PdRollingSlot *s = &slots[i];
+            if (!s->pid) continue;
+            int status = 0, got = waitpid(s->pid, &status, WNOHANG);
+            if (!got || (got < 0 && errno == EINTR)) {
+                if (sy_now_ms() >= s->deadline_ms) rc = pd_refuse("window-lane-worker-deadline");
+                continue;
+            }
+            PdRollingResult result;
+            int n = got > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ?
+                    read(s->fds[0], &result, sizeof result) : -1;
+            sy_close(s->fds[0]);
+            sy_close(s->fds[1]);
+            s->pid = 0;
+            in_flight--;
+            jobs -= s->window.jobs;
+            finished = 1;
+            if (n != sizeof result) { rc = pd_refuse("window-lane-worker-failed"); break; }
+            if (result.rc) { rc = result.rc; break; }
+            *ran += result.ran;
+            *incomplete += result.incomplete;
+            pd_run_wall_ms += result.wall_ms;
+            pd_run_batch_ms += result.batch_ms;
+            pd_run_measured_wins += result.measured;
+            int stop = 0;
+            pd_track_repeat_rc2(result.final_rc, s->window.strict, s->window.wid,
+                                infra_ref, infra_cap, infra_same, &stop);
+            if (stop) rc = 2;
+        }
+        if (in_flight && !finished && !rc) sy_sleep_ms(10);
+    }
+    for (int i = 0; i < r->slots; i++) {
+        PdRollingSlot *s = &slots[i];
+        if (!s->pid) continue;
+        char report[256];
+        rp_kill_tree(s->pid, 100, 0, 0, report, sizeof report);
+        (void)waitpid(s->pid, 0, WNOHANG);
+        sy_close(s->fds[0]);
+        sy_close(s->fds[1]);
+        s->pid = 0;
+    }
+    if (r->stdout_fd >= 0) sy_close(r->stdout_fd);
+    if (r->stderr_fd >= 0) sy_close(r->stderr_fd);
+    return pd_lane_interrupted ? pd_refuse("window-lane-interrupted") : rc;
+}
+
 static int pd_run_windows(const char *root, const char *cand, const char *out_dir, int resume, int max_jobs, int load_cap, int max_retries, int lanes, const char *mock_runner, unsigned long long min_free_bytes) {
     char wpath[PD_PW], real_root[PD_PW];
     unsigned char *wb = 0; int64_t wn = 0;
@@ -2686,13 +3218,13 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             lanes = start[0] - '0';
         }
     }
-    {
-        int cj = 1; /* only jobs=1 windows share lanes (pd_can_share_window) */
-        int capped = pd_lane_cap(lanes, cj);
-        if (capped != lanes) {
-            printf("PRERUN_LANE_CAP\tlanes=%d\tcapped=%d\tjobs=%d\tnproc=%ld\n", lanes, capped, cj, pd_nproc());
-            lanes = capped;
-        }
+    long online = pd_nproc();
+    int job_cap = online < 1 ? 1 : online < 16 ? (int)online : 16;
+    /* Each active window owns at least one token. The same cap also bounds
+     * the legacy jobs=1 groups; --window-lanes only sets the slot ceiling. */
+    if (lanes > job_cap) {
+        printf("PRERUN_LANE_CAP\tlanes=%d\tcapped=%d\tjobs=1\tnproc=%ld\n", lanes, job_cap, online);
+        lanes = job_cap;
     }
     if (timed && atoi((char *)wb + sizeof PD_TIMED_HEADER - 1) > max_jobs) {
         mm_free(wb);
@@ -2810,9 +3342,15 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
     int ran = 0, skipped = 0, incomplete = 0;
     char infra_ref[256] = {0};
     int infra_same = 0;
-    int retry_counts[PD_MAX_IDS];
-    char retry_ids[PD_MAX_IDS][128];
-    int nretry = 0;
+    static PdWindowRun progress;
+    memset(&progress, 0, sizeof progress);
+    char layout_base[PD_PW] = "/tmp";
+    if (timed && lanes > 1 && sy_realpath(sy_tmpdir(), layout_base, sizeof layout_base) <= 0) {
+        mm_free(wb);
+        return pd_refuse("window-lane-layout-base");
+    }
+    PdRolling rolling = {root, eff_root, cand, out_dir, canonical_dir, mock_runner, frozen_rev, layout_base,
+                         max_jobs, max_retries, job_cap, lanes, -1, -1, min_free_bytes};
     static PdLane group[PD_MAX_LANES];
     int queued = 0, next = 0;
     while (pos < wn || next < queued) {
@@ -2856,7 +3394,14 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             mm_free(wb);
             return 2;
         }
-        if (!prefetched && lanes > 1 && pd_can_share_window(phase, ids, current.jobs) &&
+        if (!prefetched && timed && lanes > 1 && rolling.budget > 1 &&
+            pd_rolling_eligible(&current, resume, out_dir)) {
+            int rc = pd_rolling_segment(&rolling, &current, wb, wn, &pos, resume,
+                                        &ran, &incomplete, infra_ref, sizeof infra_ref, &infra_same);
+            if (rc) { mm_free(wb); return rc; }
+            continue;
+        }
+        if (!prefetched && !timed && lanes > 1 && pd_can_share_window(phase, ids, current.jobs) &&
             (!resume || (sy_exists(outp) == 0 && sy_exists(donep) == 0))) {
             group[0].window = current;
             queued = 1;
@@ -2946,299 +3491,17 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             ran++;
             continue;
         }
+        int result = pd_run_one_window(&progress, &current, prefetched, root, eff_root, cand,
+                                       out_dir, canonical_dir, mock_runner, frozen_rev,
+                                       jobs, timed, resume, max_jobs, max_retries);
+        if (result) { mm_free(wb); return result; }
+        ran += progress.ran;
+        incomplete += progress.incomplete;
+        progress.ran = progress.incomplete = 0;
 
-        char win_ids[32][128];
-        int passed_flags[32] = {0};
-        int nwin = 0;
-        {
-            const char *q = ids;
-            while (*q && nwin < 32) {
-                const char *c = strchr(q, ',');
-                size_t l = c ? (size_t)(c - q) : strlen(q);
-                if (l > 0 && l < 127) {
-                    mm_copy(win_ids[nwin], 128, q, l);
-                    win_ids[nwin][l] = 0;
-                    nwin++;
-                }
-                if (!c) break;
-                q = c + 1;
-            }
-        }
-        static char saved_hdr[2048], saved_rows[32768];
-        char rem_ids[4096];
-        size_t saved_len = 0;
-        saved_hdr[0] = 0;
-        saved_rows[0] = 0;
-        cx_fmt(rem_ids, sizeof rem_ids, "%s", ids);
-        if (!prefetched && resume && sy_lstat(outp, &st) == 0) {
-            if (pd_collect_reds && pd_collect_identity(outp)) {
-                mm_free(wb); return pd_refuse("collect-reds-strict-identity");
-            }
-            if (pd_verify_window_source(outp, wid, 0, eff_root, frozen_rev)) {
-                mm_free(wb); return 1;
-            }
-            pd_harvest_passed(outp, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows, &saved_len,
-                              passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
-            if (!rem_ids[0]) {
-                char dline[128];
-                cx_fmt(dline, sizeof dline, "QUALIFY_DONE\twindow=%s\tjobs=%d\tattempts=1\n", wid, jobs);
-                sy_write_file(donep, dline, (int64_t)strlen(dline), 0644);
-                ran++;
-                continue;
-            }
-        }
-
-        char serialp[PD_PW];
-        if (cx_fmt(serialp, sizeof serialp, "%s/serial.%s", out_dir, wid)) {
-            mm_free(wb); return pd_refuse("serial-path-bound");
-        }
-        int serial = timed && resume && sy_exists(serialp) == 1;
-        int attempt = 0;
-        int win_final_rc = -1;
-        for (;;) {
-            if (pd_lane_interrupted) { mm_free(wb); return pd_refuse("window-lane-interrupted"); }
-            if (serial) {
-                int result = pd_recover_serial(eff_root, cand, out_dir, mock_runner, wid,
-                                               win_ids, passed_flags, nwin, max_retries, resume);
-                if (result < 0) { mm_free(wb); return pd_refuse("serial-recovery-receipt-write"); }
-                if (result == 2) { mm_free(wb); return 1; }
-                if (result == 0) {
-                    if (sy_write_atomic(donep, "SERIAL_DONE\n", 12, 0644)) {
-                        mm_free(wb); return pd_refuse("serial-window-receipt-write");
-                    }
-                    ran++;
-                } else {
-                    incomplete++;
-                    if (pd_keep_going != 2) { mm_free(wb); return 1; }
-                }
-                break;
-            }
-            attempt++;
-            size_t prev_saved_len = saved_len;
-            const char *run_ids = rem_ids[0] ? rem_ids : ids;
-            int rc;
-            if (prefetched && attempt == 1) {
-                rc = prefetched->rc;
-                pd_log_window(wid, phase, outp, jobs, attempt, rc, prefetched->wall_ms);
-            } else {
-                sy_unlink(outp);
-                if (prefetched) {
-                    if (pd_lane_attempts(prefetched, 1, canonical_dir, eff_root, cand, mock_runner, attempt)) {
-                        mm_free(wb); return pd_refuse("window-lane-worker-failed");
-                    }
-                    rc = prefetched->rc;
-                    pd_log_window(wid, phase, outp, jobs, attempt, rc, prefetched->wall_ms);
-                } else {
-                    rc = pd_window_attempt(eff_root, cand, mock_runner, wid, phase, run_ids, outp, jobs, attempt);
-                }
-            }
-            {
-                int enospc_hit = 0;
-                if (rc != 0) {
-                    enospc_hit = 1;
-                    pd_infra_enospc(outp, &enospc_hit);
-                }
-                if (enospc_hit) {
-                    printf("PRERUN_INFRA\treason=ENOSPC\twindow=%s\n", wid);
-                    mm_free(wb);
-                    return 2;
-                }
-            }
-            if (pd_verify_window_source(outp, wid, attempt, eff_root, frozen_rev)) {
-                mm_free(wb);
-                return 1;
-            }
-
-            if (pd_collect_reds && pd_collect_identity(outp)) {
-                mm_free(wb); return pd_refuse("collect-reds-strict-identity");
-            }
-            /* Harvest before merging history: an exit 4 must carry a newly accounted plan row. */
-            int fresh_planned = pd_harvest_passed(outp, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows,
-                                                 &saved_len, passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
-            if (rc == 4 && (!fresh_planned || rem_ids[0])) {
-                char rejected[PD_PW];
-                if (cx_fmt(rejected, sizeof rejected, "%s.rejected-rc4", outp)) {
-                    mm_free(wb); return pd_refuse("planned-window-quarantine-path");
-                }
-                int moved = sy_rename(outp, rejected);
-                if (moved && moved != -ENOENT) {
-                    mm_free(wb); return pd_refuse("planned-window-quarantine-evidence");
-                }
-                if (prev_saved_len) pd_prepend_saved(outp, saved_hdr, saved_rows, prev_saved_len);
-                printf("PRERUN_INCOMPLETE\twindow=%s\tids=%s\traw=planned-window-missing-evidence rc=4\n",
-                       wid, rem_ids[0] ? rem_ids : ids);
-                incomplete++;
-                break;
-            }
-            if (prev_saved_len > 0) {
-                pd_prepend_saved(outp, saved_hdr, saved_rows, prev_saved_len);
-            }
-            if (timed && rc == 124 && jobs > 1 && rem_ids[0]) {
-                if (sy_write_atomic(serialp, "jobs=1\n", 7, 0644)) {
-                    mm_free(wb); return pd_refuse("serial-recovery-marker-write");
-                }
-                printf("PRERUN_RECOVER\twindow=%s\tfrom_jobs=%d\tto_jobs=1\tremaining=%s\n", wid, jobs, rem_ids);
-                serial = 1;
-                continue;
-            }
-
-            unsigned char *ob = 0; int64_t on = 0;
-            int has_nonpass = 0, bad_rc = rc, bad_prod_fail = 0;
-            char bad_id[128] = {0}, bad_raw[1024] = {0};
-            pd_nstates = 0;
-            if (sy_read_file(outp, &ob, &on, 4 << 20) == 0 && ob && on > 0) {
-                pd_ingest_strict_buf((const char *)ob, on);
-                if (tx_eqz(phase, "warmup") && tx_find((const char *)ob, (long)on, "kit-window\t", 11) >= 0) {
-                    has_nonpass = 1;
-                    cx_fmt(bad_id, sizeof bad_id, "kit-window");
-                    cx_fmt(bad_raw, sizeof bad_raw, "warmup-kit-window-not-ready");
-                }
-                for (int k = 0; k < pd_nstates; k++) {
-                    if (pd_states[k].planned_unmeasured) continue;
-                    if (!tx_eqz(pd_states[k].status, "PASS")) {
-                        int is_pf = (tx_eqz(pd_states[k].domain, "product-qualification") && tx_eqz(pd_states[k].status, "FAIL"));
-                        if (!has_nonpass || (is_pf && !bad_prod_fail)) {
-                            has_nonpass = 1;
-                            bad_prod_fail = is_pf;
-                            bad_rc = pd_states[k].rc;
-                            cx_fmt(bad_id, sizeof bad_id, "%s", pd_states[k].id);
-                            cx_fmt(bad_raw, sizeof bad_raw, "%s", pd_states[k].raw_line);
-                        }
-                        if (bad_prod_fail) break;
-                    }
-                }
-                mm_free(ob);
-            } else {
-                has_nonpass = 1;
-                cx_fmt(bad_id, sizeof bad_id, "%s", wid);
-                cx_fmt(bad_raw, sizeof bad_raw, "no-output rc=%d", rc);
-            }
-
-            /* Exit 4 is only a scheduling completion receipt, never a qualification pass. */
-            if (!has_nonpass && !rem_ids[0] && (rc == 0 || (rc == 4 && fresh_planned))) {
-                if (tx_eqz(phase, "warmup")) {
-                    printf("PRERUN_WARMUP_READY\twindow=%s\tids=%s\tlayout=ready\tkit=ready\n", wid, ids);
-                    fflush(stdout);
-                }
-                char dline[128];
-                cx_fmt(dline, sizeof dline, "QUALIFY_DONE\twindow=%s\tjobs=%d\tattempts=%d\n", wid, jobs, attempt);
-                sy_write_file(donep, dline, (int64_t)strlen(dline), 0644);
-                ran++;
-                win_final_rc = 0;
-                break;
-            }
-            if (!has_nonpass && rem_ids[0]) {
-                has_nonpass = 1;
-                const char *comma = strchr(rem_ids, ',');
-                size_t bl = comma ? (size_t)(comma - rem_ids) : strlen(rem_ids);
-                if (bl >= sizeof bad_id) bl = sizeof bad_id - 1;
-                mm_copy(bad_id, sizeof bad_id, rem_ids, bl);
-                bad_id[bl] = 0;
-                cx_fmt(bad_raw, sizeof bad_raw, "window-timeout-remaining=%s rc=%d", rem_ids, rc);
-            }
-            int only_unknown = (pd_nstates > 0 && !bad_prod_fail);
-            for (int i = 0; i < nwin && only_unknown; i++) {
-                if (passed_flags[i]) continue;
-                int st_idx = pd_state_find(win_ids[i]);
-                if (st_idx < 0 || !pd_states[st_idx].seen || !tx_eqz(pd_states[st_idx].status, "UNKNOWN"))
-                    only_unknown = 0;
-            }
-            /* Track per-batch retry count; stop immediately after max_retries (default 2) */
-            int ridx = -1;
-            for (int k = 0; k < nretry; k++) if (tx_eqz(retry_ids[k], bad_id)) { ridx = k; break; }
-            if (ridx < 0 && nretry < PD_MAX_IDS) {
-                ridx = nretry++;
-                cx_fmt(retry_ids[ridx], sizeof retry_ids[ridx], "%s", bad_id);
-                retry_counts[ridx] = 0;
-            }
-            if (ridx >= 0) retry_counts[ridx]++;
-            int cnt = (ridx >= 0) ? retry_counts[ridx] : attempt;
-            if (cnt >= max_retries) {
-                if (pd_collect_reds && rc == 2) { mm_free(wb); return pd_refuse("collect-reds-window-infrastructure"); }
-                if (bad_prod_fail) {
-                    int all_accounted = 1, unexpected = 0;
-                    for (int j = 0; j < nwin; j++) {
-                        int k = pd_state_find(win_ids[j]);
-                        if (k < 0 || !pd_states[k].seen) { all_accounted = 0; continue; }
-                        PdState *s = &pd_states[k];
-                        if (tx_eqz(s->status, "PASS") || s->planned_unmeasured) continue;
-                        if (tx_eqz(s->status, "FAIL") && tx_eqz(s->domain, "product-qualification") && pd_expected_red(s))
-                            printf("PRERUN_EXPECTED_RED\tbatch=%s\twindow=%s\traw=%s\n", s->id, wid, s->raw_line);
-                        else {
-                            unexpected++;
-                            if (pd_scout) printf("PRERUN_SCOUT_RED\tbatch=%s\twindow=%s\traw=%s\n", s->id, wid, s->raw_line);
-                        }
-                    }
-                    if (pd_scout || (all_accounted && !unexpected)) {
-                        const char *receipt = pd_scout ? "SCOUT_ONLY\n" : "EXPECTED_FAIL\n";
-                        if (sy_write_atomic(donep, receipt, strlen(receipt), 0644)) { mm_free(wb); return pd_refuse("red-receipt-write"); }
-                        ran++;
-                        break;
-                    }
-                    if (!pd_collect_reds || pd_mut_stop_on_fail) {
-                        printf("PRERUN_PRODUCT_RED_STOP\tbatch=%s\tdomain=product-qualification\tstatus=FAIL\trc=%d\tretries=%d\twindow=%s\ttriage=inspect-strict-%s.tsv\traw=%s\n",
-                               bad_id, bad_rc, cnt, wid, wid, bad_raw);
-                        printf("PRERUN_STOP\tbatch=%s\tretries=%d\twindow=%s\traw=%s\n", bad_id, cnt, wid, bad_raw);
-                        mm_free(wb);
-                        return 1;
-                    }
-                }
-                if (pd_collect_reds) {
-                    if (tx_eqz(bad_id, "kit-window") || (rc != 124 && rem_ids[0] && !pd_nstates)) {
-                        mm_free(wb); return pd_refuse("collect-reds-window-infrastructure");
-                    }
-                    for (int j = 0; j < nwin; j++) {
-                        int k = pd_state_find(win_ids[j]);
-                        if (k >= 0 && pd_states[k].seen) {
-                            if (!tx_eqz(pd_states[k].status, "PASS") && !pd_states[k].planned_unmeasured)
-                                printf("PRERUN_COLLECTED_RED\tbatch=%s\twindow=%s\tstatus=%s\n",
-                                       win_ids[j], wid, pd_states[k].status);
-                        } else if (rc == 124) {
-                            if (pd_record_missing(out_dir, wid, win_ids[j])) {
-                                mm_free(wb); return pd_refuse("collect-reds-incomplete-write");
-                            }
-                            printf("PRERUN_INCOMPLETE\tbatch=%s\twindow=%s\traw=timed-window-missing-evidence rc=124\n", win_ids[j], wid);
-                        } else {
-                            mm_free(wb); return pd_refuse("collect-reds-window-missing-evidence");
-                        }
-                    }
-                    incomplete++;
-                    break;
-                }
-                if (pd_keep_going == 2 || (pd_keep_going >= 1 && only_unknown)) {
-                    win_final_rc = rc;
-                    if (timed) {
-                        int missing = 0;
-                        for (int i = 0; i < nwin; i++) {
-                            int state = pd_state_find(win_ids[i]);
-                            if (state >= 0 && pd_states[state].seen) continue;
-                            printf("PRERUN_INCOMPLETE\tbatch=%s\twindow=%s\traw=timed-window-missing-evidence rc=%d\n",
-                                   win_ids[i], wid, rc);
-                            missing = 1;
-                        }
-                        if (missing) { incomplete++; break; }
-                    } else if (rc == 124 && rem_ids[0] && !mock_runner) {
-                        size_t prev_sl = saved_len;
-                        sy_unlink(outp);
-                        pd_window_attempt(root, cand, 0, wid, phase, rem_ids, outp, max_jobs, attempt + 1);
-                        if (prev_sl > 0) pd_prepend_saved(outp, saved_hdr, saved_rows, prev_sl);
-                    }
-                    char dline[256];
-                    cx_fmt(dline, sizeof dline, "QUALIFY_DONE\twindow=%s\tjobs=%d\tattempts=%d\tfail-kept=1\tbatch=%s\n", wid, jobs, attempt, bad_id);
-                    sy_write_file(donep, dline, (int64_t)strlen(dline), 0644);
-                    printf("PRERUN_KEEP_GOING\tbatch=%s\tretries=%d\twindow=%s\traw=%s\n", bad_id, cnt, wid, bad_raw);
-                    ran++;
-                    break;
-                }
-                printf("PRERUN_STOP\tbatch=%s\tretries=%d\twindow=%s\traw=%s\n", bad_id, cnt, wid, bad_raw);
-                mm_free(wb);
-                return 1;
-            }
-            if (!timed) jobs = 1;
-        }
-        {
+        if (progress.final_rc != -2) {
             int repeat_stop = 1;
-            pd_track_repeat_rc2(win_final_rc, outp, wid, infra_ref, sizeof infra_ref, &infra_same, &repeat_stop);
+            pd_track_repeat_rc2(progress.final_rc, outp, wid, infra_ref, sizeof infra_ref, &infra_same, &repeat_stop);
             if (repeat_stop) {
                 mm_free(wb);
                 return 2;

@@ -372,6 +372,106 @@ static int check_collect_reds(const char *work) {
     return 0;
 }
 
+static int check_rolling_lanes(const char *work, char *out) {
+    static const char table[] =
+        "# prerun-drive windows\n# timing=wave-v1 jobs=8 budget_ms=75000\n# window-lanes=3\n"
+        "window\tjobs\tphase\tcount\tids\n"
+        "W0000\t8\tnormal\t2\ta0,a1\nW0001\t8\tnormal\t2\tb0,b1\n"
+        "W0002\t8\tnormal\t2\tc0,c1\nW0003\t1\tlong\t1\tlong-probe\n"
+        "W0004\t1\theavy\t1\tnetregen-probe\nW0005\t1\theavy\t1\texclusive\n";
+    static const char script[] =
+        "P=${5%/*}\n"
+        "await() { for i in $(seq 1 100); do [ -s \"$P/$1\" ] && return 0; sleep .05; done; return 1; }\n"
+        "case $2 in\n"
+        "W0000) [ \"$3\" = 8 ] || exit 2; printf '%s\\n' \"$$\" > \"$P/slow\"; await refill || exit 2; sleep .2;;\n"
+        "W0001) [ \"$3\" = 8 ] && await slow || exit 2; sleep .2; printf '%s\\n' \"$$\" > \"$P/fast\";;\n"
+        "W0002) [ \"$3\" = 8 ] && [ -s \"$P/fast\" ] && [ -s \"$P/slow\" ] || exit 2;\n"
+        "       ! kill -0 \"$(cat \"$P/fast\")\" 2>/dev/null && kill -0 \"$(cat \"$P/slow\")\" 2>/dev/null || exit 2;\n"
+        "       printf '%s\\n' \"$$\" > \"$P/refill\";;\n"
+        "W0003|W0004) [ \"$3\" = 1 ] && [ -s \"$P/refill\" ] || exit 2;;\n"
+        "W0005) [ -s \"$P/refill\" ] && [ -s \"$P/slow\" ] &&\n"
+        "       ! kill -0 \"$(cat \"$P/refill\")\" 2>/dev/null && ! kill -0 \"$(cat \"$P/slow\")\" 2>/dev/null || exit 2;;\n"
+        "*) exit 2;; esac\n"
+        "printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' > \"$5\"\n"
+        "IFS=,; for id in $4; do printf '%s\\tproduct-qualification\\tPASS\\t0\\t-\\t1\\t0\\t0\\t-\\n' \"$id\"; done >> \"$5\"\n";
+    char plan[CPD_PW], windows[CPD_PW], mock[CPD_PW], cmd[8192];
+    if (cx_fmt(plan, sizeof plan, "%s/rolling", work) || sy_mkdir(plan, 0700) || sr_pin_no_purge(plan) ||
+        cx_fmt(windows, sizeof windows, "%s/windows.tsv", plan) || cx_write(windows, table, sizeof table - 1) ||
+        cx_fmt(mock, sizeof mock, "%s/runner.sh", plan) || cx_write(mock, script, sizeof script - 1) ||
+        cx_fmt(cmd, sizeof cmd, "UNISACC_PRERUN_NCPU=16 '%s' run --root '%s' --out '%s' --mock-runner '%s' --max-jobs 8 --max-retries 1 --keep-going",
+               cpd_pd_bin, work, plan, mock)) return 2;
+    int rc = ckk_sh("rolling-lanes", cmd, out, CPD_OUT);
+    int ok = rc == 0 && ckk_has(out, CPD_OUT, "PRERUN_RUN\tstatus=DONE\tran=6\t") &&
+             !ckk_has(out, CPD_OUT, "fail-kept=") &&
+             ckk_has(out, CPD_OUT, "window=W0002\tphase=normal\tattempt=1\tjobs=8\trc=0") &&
+             !ckk_has(out, CPD_OUT, "active_jobs=24\t") &&
+             ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0003\tjobs=1\t") &&
+             ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0004\tjobs=1\t") &&
+             !ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0005");
+    if (!ok) fprintf(stderr, "rolling lanes rc=%d\n%.4400s", rc, out);
+    ck(ok, "normal-rolling-refills-before-slow-window-within-token-budget-and-drains-before-heavy");
+    return 0;
+}
+
+static int check_rolling_resume(const char *work, char *out) {
+    static const char table[] =
+        "# prerun-drive windows\n# timing=wave-v1 jobs=2 budget_ms=75000\n# window-lanes=3\n"
+        "window\tjobs\tphase\tcount\tids\n"
+        "W0000\t2\tnormal\t1\ta0\nW0001\t2\tnormal\t2\tb0,b1\nW0002\t2\tnormal\t1\tc0\n";
+    static const char marker[] = "QUALIFY_DONE\twindow=W0000\tjobs=2\tattempts=1\n";
+    static const char script[] =
+        "case \"$2/$4/$6\" in W0001/b1/1|W0002/c0/1) ;; *) exit 2;; esac\n"
+        "printf '# source=%s layout=fixture ape_sha256=%s\\n' \"$COLLECT_REV\" \"$COLLECT_SHA\" > \"$5\"\n"
+        "printf '%s\\tproduct-qualification\\tPASS\\t0\\t%s\\t1\\t0\\t0\\t-\\n' \"$4\" \"$COLLECT_SHA\" >> \"$5\"\n";
+    const char *rev = "0123456789012345678901234567890123456789";
+    char runner[CPD_PW], cand[CPD_PW], plan[CPD_PW], path[CPD_PW], cmd[8192], sha[65], rows[1024];
+    if (cx_fmt(runner, sizeof runner, "%s/rolling-resume.sh", work) ||
+        cx_write(runner, script, sizeof script - 1) ||
+        cx_fmt(cand, sizeof cand, "%s/rolling-candidate", work) || cx_write(cand, "candidate\n", 10) ||
+        sy_sha256_hex("candidate\n", 10, sha) || sy_setenv("COLLECT_REV", rev, 1) ||
+        sy_setenv("COLLECT_SHA", sha, 1)) return 2;
+    for (int lanes = 1; lanes <= 3; lanes += 2) {
+        if (cx_fmt(plan, sizeof plan, "%s/rolling-resume-%d", work, lanes) || sy_mkdir(plan, 0700) ||
+            sr_pin_no_purge(plan) || cx_fmt(path, sizeof path, "%s/windows.tsv", plan) ||
+            cx_write(path, table, sizeof table - 1) || cx_fmt(path, sizeof path, "%s/frozen-source.rev", plan) ||
+            cx_fmt(rows, sizeof rows, "%s\n", rev) || cx_write(path, rows, strlen(rows)) ||
+            cx_fmt(path, sizeof path, "%s/prerun-env.tsv", plan) ||
+            cx_fmt(rows, sizeof rows, "rev\t%s\nape_sha256\t%s\n", rev, sha) || cx_write(path, rows, strlen(rows))) return 2;
+        for (int k = 0; k < 2; k++) {
+            if (cx_fmt(path, sizeof path, "%s/strict-W000%d.tsv", plan, k) ||
+                cx_fmt(rows, sizeof rows, "# source=%s layout=fixture ape_sha256=%s\n"
+                       "%c0\tproduct-qualification\tPASS\t0\t%s\t1\t0\t0\t-\n",
+                       rev, sha, 'a' + k, sha) || cx_write(path, rows, strlen(rows))) return 2;
+        }
+        if (cx_fmt(path, sizeof path, "%s/done.W0000", plan) || cx_write(path, marker, sizeof marker - 1) ||
+            cx_fmt(cmd, sizeof cmd, "UNISACC_PRERUN_NCPU=16 '%s' run --root '%s' --out '%s' --candidate '%s' "
+                   "--mock-runner '%s' --max-jobs 2 --window-lanes %d --max-retries 1 --collect-reds --resume",
+                   cpd_pd_bin, work, plan, cand, runner, lanes)) return 2;
+        int rc = ckk_sh("rolling-resume", cmd, out, CPD_OUT);
+        int ok = rc == 0 && ckk_has(out, CPD_OUT, "status=DONE\tran=2\tskipped=1\t") &&
+                 !ckk_has(out, CPD_OUT, "window=W0000\tphase=") &&
+                 ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0002") == (lanes > 1) &&
+                 !ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0001");
+        if (!ok) fprintf(stderr, "resume lanes=%d rc=%d\n%.4400s", lanes, rc, out);
+        ck(ok, lanes == 1 ? "serial-resume-skips-done-and-runs-only-unfinished" :
+                           "rolling-resume-skips-done-and-runs-only-unfinished");
+        if (cx_fmt(path, sizeof path, "%s/strict-W0000.tsv", plan) ||
+            cx_fmt(rows, sizeof rows, "# source=%s layout=fixture ape_sha256=%064d\n", rev, 0) ||
+            cx_write(path, rows, strlen(rows))) return 2;
+        rc = ckk_sh("rolling-resume-wrong-strict", cmd, out, CPD_OUT);
+        ck(rc == 2 && ckk_has(out, CPD_OUT, "reason=collect-reds-strict-identity") &&
+           !ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\t"),
+           lanes == 1 ? "serial-resume-refuses-wrong-strict-candidate" : "rolling-resume-refuses-wrong-strict-candidate");
+        if (cx_fmt(path, sizeof path, "%s/done.W0000", plan) ||
+            cx_write(path, "wrong window\n", 13)) return 2;
+        rc = ckk_sh("rolling-resume-bad-marker", cmd, out, CPD_OUT);
+        ck(rc == 2 && ckk_has(out, CPD_OUT, "reason=done-marker-format") &&
+           !ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\t"),
+           lanes == 1 ? "serial-resume-refuses-malformed-done" : "rolling-resume-refuses-malformed-done");
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     long t0 = sy_now_ms();
     double window_s = lm_get("cmd.window", 0);
@@ -380,19 +480,20 @@ int main(int argc, char **argv) {
     int batch_window_ms = (int)window_s * 1000 - 4000;
     char cwd[CPD_PW], base_td[CPD_PW], work[CPD_PW], cmd[8192], out[CPD_OUT];
     int infra_only = 0, main_only = 0, rebase_only = 0, lane_only = 0, split_only = 0, planned_only = 0;
-    int collect_only = 0;
+    int collect_only = 0, rolling_only = 0;
     const char *tool_arg = 0;
     for (int ai = 1; ai < argc; ai++) {
         if (!strcmp(argv[ai], "--infra")) infra_only = 1;
         else if (!strcmp(argv[ai], "--main")) main_only = 1;
         else if (!strcmp(argv[ai], "--rebase")) rebase_only = 1;
         else if (!strcmp(argv[ai], "--lane-only")) lane_only = 1;
+        else if (!strcmp(argv[ai], "--rolling-only")) rolling_only = 1;
         else if (!strcmp(argv[ai], "--split-only")) split_only = 1;
         else if (!strcmp(argv[ai], "--collect-only")) collect_only = 1;
         else if (!strcmp(argv[ai], "--planned-unmeasured")) planned_only = 1;
         else if (!strcmp(argv[ai], "--tool") && ai + 1 < argc) tool_arg = argv[++ai];
         else if (!strcmp(argv[ai], "--")) continue;
-        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only|--split-only|--collect-only|--planned-unmeasured] [--tool BIN]\n"); return 2; }
+        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only|--rolling-only|--split-only|--collect-only|--planned-unmeasured] [--tool BIN]\n"); return 2; }
     }
     if (infra_only && main_only) { fprintf(stderr, "check-prerun-drive: --infra and --main are mutually exclusive\n"); return 2; }
     if (!getcwd(cwd, sizeof cwd)) return 2;
@@ -421,6 +522,14 @@ int main(int argc, char **argv) {
             printf("PREPARED\tprerun-drive-native\tno-test-result\t(compiled once to private binary under work/)\n");
         }
         if (cx_fmt(cpd_pd_pat, sizeof cpd_pd_pat, "sh '%s/unisacc.com' '%s' --", cwd, pd_src)) return 2;
+    }
+    if (rolling_only || lane_only || (!infra_only && !main_only && !rebase_only && !split_only && !collect_only && !planned_only)) {
+        if (check_rolling_lanes(work, out) || check_rolling_resume(work, out)) return 2;
+        if (rolling_only) {
+            char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv, out, sizeof out);
+            printf("CHECK_PRERUN_ROLLING\tfailed=%d\n", ck_failures());
+            return ck_failures() ? 1 : 0;
+        }
     }
     if (planned_only) {
         static const char windows[] = "# prerun-drive windows\n# timing=wave-v1 jobs=1 budget_ms=55000\n"
@@ -583,8 +692,14 @@ int main(int argc, char **argv) {
             ck(rc == 0 && !strcmp(out, "QUALIFY_LAYOUT_MATERIAL\treused\nQUALIFY_LAYOUT_MATERIAL\treused\nW0001/1\nW0003/1\n"),
                "second wave reuses both layouts and preserves both diagnostic archives");
         }
-        if (cx_fmt(plan,sizeof plan,"%s/interrupt-plan",repo) || sy_mkdir(plan,0700) || sr_pin_no_purge(plan) ||
-            cx_fmt(windows,sizeof windows,"%s/windows.tsv",plan) || cx_write(windows,table,strlen(table)) ||
+        static const char timed_interrupt[] =
+            "# prerun-drive windows\n# timing=wave-v1 jobs=1 budget_ms=75000\n# window-lanes=2\n"
+            "window\tjobs\tphase\tcount\tids\nW0000\t1\tnormal\t1\talpha\nW0001\t1\tlong\t1\tbeta\n";
+        for (int timed = 0; timed <= 1; timed++) {
+        const char *interrupt_table = timed ? timed_interrupt : table;
+        if (cx_fmt(plan,sizeof plan,"%s/interrupt-plan-%d",repo,timed) || sy_mkdir(plan,0700) || sr_pin_no_purge(plan) ||
+            cx_fmt(windows,sizeof windows,"%s/windows.tsv",plan) ||
+            cx_write(windows,interrupt_table,strlen(interrupt_table)) ||
             cx_fmt(cmd,sizeof cmd,
                 "P='%s'; : > \"$P/interrupt\"; TMPDIR='%s' '%s' run --root '%s' --out \"$P\" --mock-runner '%s' > \"$P/output\" 2>&1 & p=$!; "
                 "i=0; until [ -f \"$P/ready.W0000\" ] && [ -f \"$P/ready.W0001\" ]; do "
@@ -593,11 +708,13 @@ int main(int argc, char **argv) {
                 "case \"$owner\" in ''|*[!0-9]*) exit 4;; esac; "
                 "kill -TERM \"$owner\" && { wait \"$p\"; status=$?; }; "
                 "test \"$status\" = 2 && test ! -e \"$P/run.done\" && "
-                "d=$(cat \"$P/tmp.W0000.1\") && test ! -e \"${d%%/*}\" && echo CLEAN || "
+                "d=$(cat \"$P/tmp.W0000.1\") && test -n \"$d\" && test ! -e \"$(dirname \"$d\")\" && echo CLEAN || "
                 "{ printf 'status=%%s lane=%%s\\n' \"$status\" \"$d\"; cat \"$P/output\"; exit 1; }", plan, inherited, cpd_pd_bin, repo, runner)) return 2;
         int rc = ckk_sh("lane-interrupt", cmd, out, sizeof out);
-        ck(rc == 0 && ckk_has(out, CPD_OUT, "CLEAN\n"), "SIGTERM during a wave removes its layout root");
+        ck(rc == 0 && ckk_has(out, CPD_OUT, "CLEAN\n"),
+           timed ? "SIGTERM during rolling windows removes the lane root" : "SIGTERM during a wave removes its layout root");
         if (rc) fprintf(stderr, "lane interrupt fixture: rc=%d\n%.2200s", rc, out);
+        }
     }
     if (lane_only) {
         char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv, out, sizeof out);
