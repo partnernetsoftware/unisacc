@@ -186,6 +186,22 @@ jobs:
             timeout 60 sh ./unisacc.com -b "$t" -o "$o" tools/surf-probe.cx
             ls -l "$o"
           done
+      - name: Build the ARM64 core differential from the candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ]
+          [ "$(sha256sum ./unisacc.com | cut -d' ' -f1)" = "$APE_SHA" ]
+          mkdir -p cell-tools/core-run
+          d=cell-tools/core-run
+          timeout 60 sh ./unisacc.com tools/kernel-route.cx -- "$PWD" "$RUNNER_TEMP/core-run-arm64" \
+            --constructor "$PWD/unisacc.com" --constructor-sha "$APE_SHA" --isa arm64
+          cp "$RUNNER_TEMP/core-run-arm64/arm64.kernel" "$RUNNER_TEMP/core-run-arm64/route.tsv" "$d/"
+          for tool in check-core-run-diff core-run-diff-cx core-run-diff-kernel; do
+            timeout 60 sh ./unisacc.com -b osx/arm64 -o "$d/$tool" "tools/$tool.cx"
+          done
+          printf '%s\t%s\n' "$COMMIT" "$APE_SHA" > "$d/identity.tsv"
+          sha256sum "$d"/{arm64.kernel,route.tsv,identity.tsv,check-core-run-diff,core-run-diff-cx,core-run-diff-kernel} > "$d/SHA256SUMS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cell-tools
@@ -387,6 +403,29 @@ jobs:
               printf 'APE_NOEXEC\ttarget=%s\tstatus=UNMEASURED\troot=-\treason=%s\n' "$TARGET" "${NOEXEC_WHY:-no-usable-noexec-mount}" | tee -a "$OUT"
             fi
           fi
+      - name: Compare reference, unpacked and packed core runs on native ARM64
+        if: matrix.arch == 'arm64' && matrix.os != 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in aarch64|arm64) ;; *) exit 2 ;; esac
+          d=cell-tools/core-run
+          [ "$(cat "$d/identity.tsv")" = "$(printf '%s\t%s' "$COMMIT" "$APE_SHA")" ]
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ]
+          if [ "$TARGET" = osx/arm64 ]; then
+            shasum -a 256 -c "$d/SHA256SUMS"
+            kernel_sha=$(shasum -a 256 "$d/arm64.kernel" | cut -d' ' -f1)
+            chmod +x "$d"/{check-core-run-diff,core-run-diff-cx,core-run-diff-kernel}
+            tools/bound 55 "$d/check-core-run-diff" "$PWD" "$PWD/$d" --isa arm64 --native \
+              "$d/core-run-diff-cx" "$d/core-run-diff-kernel" | tee "evidence/core-diff-osx-arm64.log"
+          else
+            sha256sum -c "$d/SHA256SUMS"
+            kernel_sha=$(sha256sum "$d/arm64.kernel" | cut -d' ' -f1)
+            tools/bound 55 sh ./unisacc.com tools/check-core-run-diff.cx -- "$PWD" "$PWD/$d" --isa arm64 |
+              tee "evidence/core-diff-lnx-arm64.log"
+          fi
+          printf 'CORE_DIFF\ttarget=%s\tcommit=%s\tape_sha256=%s\tkernel_sha256=%s\tstatus=PASS\n' \
+            "$TARGET" "$COMMIT" "$APE_SHA" "$kernel_sha" | tee "evidence/core-diff-${{ matrix.os }}-arm64.tsv"
       - name: Cleanup APE noexec tmpfs mount (Linux)
         if: always() && matrix.os == 'lnx'
         timeout-minutes: 1
@@ -934,9 +973,27 @@ jobs:
               ape_rc=1
             fi
           done
+          : > evidence/core-diff-summary.tsv
+          kernel_sha=""
+          for target in lnx/arm64 osx/arm64; do
+            file="evidence/core-diff-${target/\//-}.tsv"
+            prefix=$(printf 'CORE_DIFF\ttarget=%s\tcommit=%s\tape_sha256=%s\tkernel_sha256=' "$target" "$COMMIT" "$APE_SHA")
+            suffix=$(printf '\tstatus=PASS')
+            got=$(cat "$file" 2>/dev/null || true)
+            digest=${got#"$prefix"}
+            digest=${digest%"$suffix"}
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ || "$got" != "$prefix$digest$suffix" || ( -n "$kernel_sha" && "$digest" != "$kernel_sha" ) ]]; then
+              echo "::error::missing or invalid native core differential evidence for $target"
+              ape_rc=1
+            else
+              kernel_sha=$digest
+              printf '%s\n' "$got" >> evidence/core-diff-summary.tsv
+            fi
+          done
           printf '\n## APE First-Unpack / Linux noexec\n```\n' >> "$GITHUB_STEP_SUMMARY"
           cat evidence/ape-noexec-summary.tsv >> "$GITHUB_STEP_SUMMARY"
           cat evidence/ape-start-summary.tsv >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/core-diff-summary.tsv >> "$GITHUB_STEP_SUMMARY"
           printf '```\n' >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then exit "$rc"; fi
           if [ "$surf_rc" -ne 0 ]; then exit "$surf_rc"; fi
