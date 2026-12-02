@@ -14,6 +14,7 @@
 #pragma unisa use sys.fs
 #pragma unisa use sys.proc
 #pragma unisa use sys.time
+#pragma cx use sysx.linuxns
 #pragma unisa use sysx.net
 #pragma unisa use sysx.poll
 #pragma unisa use sys.posix
@@ -143,6 +144,7 @@ static void check_net(void) {
     cfd2 = sy_tcp_dial("localhost", port);
     afd2 = cfd2 >= 0 ? sy_tcp_accept(lfd, 1000) : -1;
     ok(cfd2 >= 0 && afd2 >= 0, "net: sy_tcp_dial resolves localhost through the system resolver");
+    if (cfd2 < 0) printf("  localhost IPv4 dial -> %d \"%s\"\n", cfd2, sy_net_error(cfd2));
     if (cfd2 >= 0) sy_close(cfd2);
     if (afd2 >= 0) sy_close(afd2);
     /* the peer goes away: sends fail with -EPIPE/-ECONNRESET, the process is not killed */
@@ -196,7 +198,8 @@ static void check_tty(void) {
             return;
         }
     }
-    if (cx_fmt(td, sizeof td, "%s/cx-sys-net-XXXXXX", sy_env_or("TMPDIR", "/tmp")) || !mkdtemp(td) || cx_fmt(path, sizeof path, "%s/t.tty", td)) { ok(0, "tty: path"); return; }
+    if (sy_mkdtemp("/tmp", "cx-sys-net-tty-", td, sizeof td) ||
+        cx_fmt(path, sizeof path, "%s/t.tty", td)) { ok(0, "tty: path"); return; }
     /* stty sets the pty to 37 rows x 101 columns first, so sy_tty_size has known values to read */
     if (cx_fmt(cmd, sizeof cmd, "script -qec 'stty rows 37 cols 101 && sh %s -run %s -- child tty %s' /dev/null >/dev/null 2>&1",
                sy_env_or("UNISACC", "./unisacc.com"), self, path)) { ok(0, "tty: command"); return; }
@@ -217,7 +220,7 @@ static void check_tty(void) {
 
 static void check_net_w5(void) {
     sy_addr_t a, b, c, pr, lo6;
-    char t[96], tiny[4], up[160], big[200], buf[32];
+    char t[96], tiny[4], ud[96], up[160], big[200], buf[32];
     long v = -9;
     int l, s, k, u, u2, p, r, i;
     ok(sy_addr_parse(&a, "10.1.2.3", 80) == 0 && a.family == SY_AF_INET4 && a.ip[0] == 10 && a.ip[3] == 3 && a.port == 80, "w5: addr_parse v4");
@@ -233,7 +236,9 @@ static void check_net_w5(void) {
        && sy_addr_parse(&c, "1::2::3", 1) == -EINVAL && sy_addr_parse(&c, "1:2:3", 1) == -EINVAL && sy_addr_parse(&c, "12345::", 1) == -EINVAL, "w5: v6 parse forms and refusals");
     ok(sy_addr_loopback(&c, SY_AF_INET4, 5) == 0 && c.ip[0] == 127 && c.ip[3] == 1 && sy_addr_loopback(&c, 99, 5) == -EAFNOSUPPORT, "w5: addr_loopback");
     ok(sy_addr_any(&c, SY_AF_INET6, 5) == 0 && c.ip[15] == 0 && sy_addr_any(&c, 99, 5) == -EAFNOSUPPORT, "w5: addr_any");
-    ok(sy_resolve("localhost", 80, SY_AF_INET4, &c, 1) == 1 && c.family == SY_AF_INET4 && c.ip[0] == 127 && c.port == 80, "w5: sy_resolve localhost v4");
+    int localhost = sy_resolve("localhost", 80, SY_AF_INET4, &c, 1);
+    ok(localhost == 1 && c.family == SY_AF_INET4 && c.ip[0] == 127 && c.port == 80, "w5: sy_resolve localhost v4");
+    if (localhost < 0) printf("  localhost IPv4 address -> %d \"%s\"\n", localhost, sy_net_error(localhost));
     ok(sy_resolve("no-such-host.invalid", 80, 0, &c, 1) <= -4096 && sy_resolve("", 80, 0, &c, 1) == -EINVAL, "w5: sy_resolve refusals");
     sy_addr_loopback(&a, SY_AF_INET4, 0);
     l = sy_tcp_listen_at(&a, 4, SY_LISTEN_REUSEADDR);
@@ -287,9 +292,10 @@ static void check_net_w5(void) {
     ok(sy_udp_recv_from(u, buf, 4, 0, 2000) == -EMSGSIZE, "w5: udp_recv_from truncation -EMSGSIZE");
     ok(sy_udp_send_to(u2, "x", 1, 0) == -EINVAL && sy_udp_bind(0) == -EINVAL, "w5: udp null refusals");
     sy_close(u); sy_close(u2);
-    r = cx_fmt(up, sizeof up, "%s/cxw5-%d.sock", sy_env_or("TMPDIR", "/tmp"), sy_pid());
-    sy_unlink(up);
-    l = r ? -1 : sy_unix_listen(up, 4);
+    /* sun_path has a fixed kernel limit, independent of the runner's TMPDIR. */
+    if (sy_mkdtemp("/tmp", "cx-sys-net-unix-", ud, sizeof ud) ||
+        cx_fmt(up, sizeof up, "%s/net.sock", ud)) { ok(0, "w5: unix fixture path"); return; }
+    l = sy_unix_listen(up, 4);
     ok(l >= 0, "w5: unix_listen");
     ok(sy_unix_listen(up, 4) < 0, "w5: unix_listen does not remove existing path");
     s = sy_unix_connect(up, 1000);
@@ -298,14 +304,53 @@ static void check_net_w5(void) {
     sy_close(s); sy_close(k); sy_close(l);
     sy_unlink(up);
     ok(sy_unix_connect(up, 500) < 0, "w5: unix_connect missing path fails");
+    sy_rmdir(ud);
     for (i = 0; i < 150; i++) big[i] = 'a';
     big[0] = '/'; big[150] = 0;
     ok(sy_unix_listen(big, 1) == -ENAMETOOLONG && sy_unix_connect(big, 1) == -ENAMETOOLONG && sy_unix_listen("", 1) == -EINVAL, "w5: unix path > 107 -ENAMETOOLONG");
 }
 
+static int write_id_map(const char *path, const char *text) {
+    int fd = sy_open(path, O_WRONLY, 0);
+    if (fd < 0) return fd;
+    int rc = sy_write_all(fd, text, strlen(text));
+    sy_close(fd);
+    return rc;
+}
+
+/* Change only this test process's resolver view. The public resolver APIs
+ * still use the real libc NSS path, including non-numeric and refusal cases. */
+static int resolver_fixture(void) {
+    static const char hosts[] = "127.0.0.1 localhost\n::1 localhost\n";
+    static const char nss[] = "hosts: files\n";
+    char dir[4096], hp[4200], np[4200], uid[64], gid[64];
+    if (cx_fmt(uid, sizeof uid, "0 %d 1\n", sy_uid()) ||
+        cx_fmt(gid, sizeof gid, "0 %ld 1\n", sy_gid()) ||
+        sy_mkdtemp(sy_tmpdir(), "sys-net-resolver-", dir, sizeof dir)) return -1;
+    int rc = -1;
+    if (!cx_fmt(hp, sizeof hp, "%s/hosts", dir) &&
+        !cx_fmt(np, sizeof np, "%s/nsswitch.conf", dir) &&
+        !(rc = sy_write_file(hp, hosts, sizeof hosts - 1, 0644)) &&
+        !(rc = sy_write_file(np, nss, sizeof nss - 1, 0644)) &&
+        !(rc = sy_unshare(SY_CLONE_NEWUSER | SY_CLONE_NEWNS)) &&
+        !(rc = write_id_map("/proc/self/uid_map", uid)) &&
+        !(rc = write_id_map("/proc/self/setgroups", "deny\n")) &&
+        !(rc = write_id_map("/proc/self/gid_map", gid)) &&
+        !(rc = sy_mount(0, "/", 0, SY_MS_REC | SY_MS_PRIVATE, 0)) &&
+        !(rc = sy_mount(hp, "/etc/hosts", 0, SY_MS_BIND, 0)))
+        rc = sy_mount(np, "/etc/nsswitch.conf", 0, SY_MS_BIND, 0);
+    int cleanup = sy_remove_all(dir);
+    return rc ? rc : cleanup;
+}
+
 int main(int argc, char **argv) {
     sy_child_guard(argc, argv);
     if (argc == 4 && tx_eq(argv[1], "child", 8) && tx_eq(argv[2], "tty", 4)) return child_tty(argv[3]);
+    int resolver = resolver_fixture();
+    if (resolver) {
+        fprintf(stderr, "CX_SYS_NET resolver fixture setup failed: %d\n", resolver);
+        return 2;
+    }
     check_time();
     check_poll();
     check_net();

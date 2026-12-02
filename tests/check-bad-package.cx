@@ -8,9 +8,10 @@
  *
  * 每种变异都必须：rc != 0、stderr 有具名原因、不出产物。一个正例：原样拷贝能编通并运行。
  *   1 missing      p3-package.bin 缺失            -> "missing …/p3-package.bin"
- *   2 trunc-1      去掉尾部 1 字节                -> "bad or missing package footer"
- *   3 trunc-half   去掉一半                       -> "bad or missing package footer"
- *   4 footer        footer 魔数改坏               -> "bad or missing package footer"
+ *   2 trunc-1      去掉尾部 1 字节
+ *   3 trunc-half   去掉一半
+ *   4 footer        footer 魔数改坏
+ *     包尾三臂：APE 拒于 DRIVEARGS_M1_REFUSE/embed-footer-invalid，split 保留包加载器的具名拒绝。
  *   5 kernel-bytes 包里 \0kernel/x86_64 的记录改名(找不到该 kernel) -> "assembly kernel not specified"
  *   6 kernel-magic UNIKERN1 头魔数改坏            -> "bad kernel header"
  *   7 kernel-bounds kernel 头声明的长度大于实际   -> "bad kernel bounds"
@@ -64,50 +65,42 @@ static void put64(char *p, long v) {
     for (j = 0; j < 8; j++) { p[j] = (char)(v & 255); v = v >> 8; }
 }
 
-/* 一次编译：在 WORK 里用拷来的产品编 t.c；返回 rc，stderr 落到 why。 */
-static int build(const char *dir, char *why, long cap) {
+/* 编译一次，直接在该次子进程 stderr 核对具名拒绝。 */
+static int build(const char *dir, const char *want, int *named) {
     np_result r;
-    char src[4400], obj[4400], err[4400];
+    char src[4400], obj[4400], why[8192];
     char *v[12];
     int i = 0;
-    if (cx_fmt(src, sizeof src, "%s/t.c", dir) || cx_fmt(obj, sizeof obj, "%s/t.o", dir) ||
-        cx_fmt(err, sizeof err, "%s/e.txt", dir)) die("path");
+    if (cx_fmt(src, sizeof src, "%s/t.c", dir) || cx_fmt(obj, sizeof obj, "%s/t.o", dir))
+        die("path");
     if (sy_exists(obj) == 1) sy_unlink(obj);
     v[i++] = "sh"; v[i++] = prod; v[i++] = "-c"; v[i++] = "-b"; v[i++] = "lnx/x86_64";
     v[i++] = src; v[i++] = "-o"; v[i++] = obj; v[i] = 0;
-    if (np_run(v, dir, 0, 55, &r, why, (size_t)cap)) die(why);
-    why[0] = 0;
-    if (r.err && r.errn) {
-        long k = 0;
-        while (k < (long)r.errn && k < cap - 1) { why[k] = r.err[k]; k++; }
-        why[k] = 0;
-    }
+    if (np_run(v, dir, 0, 55, &r, why, sizeof why)) die(why);
+    if (named) *named = r.err && tx_find(r.err, r.errn, want, tx_len(want, 256)) >= 0;
+    int rc = r.rc;
     np_free(&r);
-    return r.rc;
-}
-static int has(const char *s, const char *needle) {
-    long n = tx_len(s, 8192), m = tx_len(needle, 256);
-    return tx_find(s, n, needle, m) >= 0;
+    return rc;
 }
 
 /* 把整包换成 B（n 字节），然后编译并断言：rc!=0、stderr 含 WANT、无产物。
    split：包是 dev 目录的 p3-package.bin；ape：包与 footer 都在产品文件里，写产品副本。 */
 static int g_ape;
 static void case_bad(const char *name, const char *b, long n, const char *want) {
-    char why[8192], obj[4400], p[4400];
-    int rc;
+    char obj[4400], p[4400];
+    int rc, named;
     if (cx_fmt(p, sizeof p, "%s/unisacc.com.dev/p3-package.bin", work)) die("path");
     if (g_ape) { if (cx_fmt(p, sizeof p, "%s/unisacc.com", work)) die("path"); }
     if (n <= 0) { if (sy_exists(p) == 1) sy_unlink(p); }
     else if (cx_write(p, b, (size_t)n)) die("write package");
-    rc = build(work, why, (long)sizeof why);
+    rc = build(work, want, &named);
     if (cx_fmt(obj, sizeof obj, "%s/t.o", work)) die("path");
     {
         char label[256];
         if (cx_fmt(label, sizeof label, "%s.rc-nonzero", name)) die("label");
         ck(rc != 0, label);
         if (cx_fmt(label, sizeof label, "%s.named(%s)", name, want)) die("label");
-        ck(has(why, want), label);
+        ck(named, label);
         if (cx_fmt(label, sizeof label, "%s.no-artifact", name)) die("label");
         ck(sy_exists(obj) != 1, label);
     }
@@ -116,7 +109,7 @@ static void case_bad(const char *name, const char *b, long n, const char *want) 
 int main(int argc, char **argv) {
     char tmpl[4400], *orig = 0, *m = 0;
     long on = 0, i, fo;
-    char src[4400], why[8192];
+    char src[4400];
 
     if (argc == 3 && tx_eqz(argv[1], "--")) {
         if (cx_fmt(tmpl, sizeof tmpl, "%s/check-bad-package-XXXXXX", argv[2])) die("path");
@@ -147,7 +140,7 @@ int main(int argc, char **argv) {
     if (cx_write(src, "int main(void){return 0;}\n", 26)) die("write source");
 
     /* 0. 正例：原样拷贝能编通，产物存在。 */
-    {   int rc = build(work, why, (long)sizeof why);
+    {   int rc = build(work, 0, 0);
         char obj[4400];
         if (cx_fmt(obj, sizeof obj, "%s/t.o", work)) die("path");
         ck(rc == 0, "0.copy-builds");
@@ -161,18 +154,22 @@ int main(int argc, char **argv) {
     /* 1. 包缺失 */
     case_bad("1.missing", 0, 0, g_ape ? "cannot open" : "missing");
 
+    const char *footer_reason = g_ape
+        ? "DRIVEARGS_M1_REFUSE\treason=embed-footer-invalid\t"
+        : "bad or missing package footer";
+
     /* 2. 去掉尾部 1 字节 */
-    case_bad("2.trunc-1", orig, on - 1, "bad or missing package footer");
+    case_bad("2.trunc-1", orig, on - 1, footer_reason);
 
     /* 3. 去掉一半 */
-    case_bad("3.trunc-half", orig, on / 2, "bad or missing package footer");
+    case_bad("3.trunc-half", orig, on / 2, footer_reason);
 
     /* 4. footer 魔数改坏（最后 16 字节的前 8 字节） */
     m = malloc((size_t)on);
     if (!m) die("alloc");
     if (mm_copy(m, on, orig, on)) die("copy package");
     if (mm_copy(m + fo, 8, "BADPKG99", 8)) die("footer");
-    case_bad("4.footer", m, on, "bad or missing package footer");
+    case_bad("4.footer", m, on, footer_reason);
 
     /* 5. 包内 kernel/x86_64 的记录改名：找不到该 kernel */
     if (mm_copy(m, on, orig, on)) die("copy package");

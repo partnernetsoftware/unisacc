@@ -637,7 +637,8 @@ static void test_server_loopback_and_fork_conns(void) {
     sy_close(c2);
     pump_until_children_zero(srv, &tctx, 500);
 
-    /* 5. hs_close(drain_ms) kills process group + grandchild (zero orphans/zombies) */
+    /* hs_close kills the worker group and reaps its direct children.
+     * An outer batch runner can adopt the grandchild and reap it later. */
     c1 = sy_tcp_connect(port);
     send_req(c1, "GET /orphan-hang HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
     rn = pump_until_client(srv, &tctx, c1, buf, sizeof buf, 1000);
@@ -655,10 +656,25 @@ static void test_server_loopback_and_fork_conns(void) {
     dt = sy_now_ms() - t0;
     ck(dt < 1000, "close-drain-bounded");
     {
-        int w;
-        for (w = 0; w < 30 && gpid > 0 && sy_signal(gpid, 0) == 0; w++) sy_sleep_ms(10);
+        int dead = 0;
+        for (int w = 0; gpid > 0 && w <= 30; w++) {
+            char path[64], stat[512];
+            if (cx_fmt(path, sizeof path, "/proc/%d/stat", gpid)) break;
+            int fd = sy_open_read(path);
+            if (fd == -ENOENT && sy_signal(gpid, 0) == -ESRCH) { dead = 1; break; }
+            if (fd >= 0) {
+                long n = sy_read(fd, stat, sizeof stat - 1);
+                sy_close(fd);
+                if (n > 0) {
+                    stat[n] = 0;
+                    const char *comm_end = strrchr(stat, ')');
+                    if (comm_end && comm_end[1] == ' ' && comm_end[2] == 'Z') { dead = 1; break; }
+                }
+            }
+            if (w < 30) sy_sleep_ms(10);
+        }
+        ck(dead, "orphan-grandchild-killed");
     }
-    ck(gpid > 0 && sy_signal(gpid, 0) == -ESRCH, "orphan-grandchild-killed");
     ckv(sy_wait_any(SY_WAIT_NOHANG, 0, 0, 0), -ECHILD, "close-zero-zombies");
 }
 
