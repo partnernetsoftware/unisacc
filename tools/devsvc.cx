@@ -18,11 +18,12 @@
  * 工单时钟:子命令为 flow/f/x/doc/git 且 $DEVSVC_OWNER 名下有未完成的 devtask 工单时,命令结束后在 stderr 逐单打
  *   TASK_LEFT<TAB>id=ID<TAB>left_s=N<TAB>used_s=M(过期则 TASK_OVERDUE ... over_s=N);只读工单文件,不改退出码。检查 tools/check-devsvc-remain.cx。
  * 子命令 bump(tlib 包版本预留)不经核心,转 tools/bump.cx -- --root ROOT ARGS...,用法见该文件头注与 plans/devsvc.md。
- * 有界:构造 55 s;被转交的 devsvc 自带各子命令上限,本入口另设 3700 s 总上限(flow 截止上限 3600 s 加余量)。
- * 本入口自身仍按工作副本即编即跑,所以保持短小、只依赖 cx/ 与 ext/sysx,不 use tools/cxlib。
+ * 自动构造按 batch.budget，显式预建沿用 85 s。子命令各带上限，入口总上限 3700 s。
+ * 本入口自身按工作副本即编即跑，命令上限从 cxlib.commandlimits 取值。
  * 服务提交、合入或拉取推进 HEAD 后，后台调用 prebuild-self。相同内容键共享构造锁；普通调用等锁至多 30 秒，超时走原构造路径。
  * 预热仅返回材料 PREPARED 收据。已在跑的实例仍在 ttl 或 idle 自退后换新。 */
 #pragma unisa use sys.time
+#pragma cx use cxlib.commandlimits
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
 #pragma unisa use sys.proc
@@ -91,11 +92,11 @@ static int cfg_load(const char *root, int dev, int *from_head) {
     }
     {   int r = cfg_parse((const char *)b, (long)n); free(b); return r; }
 }
-/* 有界跑一条命令(55 s),stdout 收进 out;返回退出码,起不来或装不下为负 */
+/* 按 batch.budget 跑一条命令，stdout 收进 out，起不来或装不下为负。 */
 static int runcap(char **argv, const char *cwd, char *out, int cap) {
     np_result r; char why[200]; int rc; long n;
     memset(out, 0, cap);
-    if (np_run(argv, cwd, 0, 55, &r, why, sizeof why)) return -1;
+    if (np_run(argv, cwd, 0, (int)(cl_batch_budget_ms() / 1000), &r, why, sizeof why)) return -1;
     n = (long)r.outn; rc = r.rc;
     if (n > cap - 1 || (n > 0 && mm_copy(out, cap, r.out, n))) rc = -2;
     np_free(&r);
@@ -206,7 +207,8 @@ static int compile_to(const char *prod, const char *src, const char *cwd, const 
     F(out, sizeof out, "%s.tmp%d", bin, sy_pid());
     if (ovf) return -1;
     lf = sy_open(logp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    sy_spawn_init(&o); o.argv = v; o.cwd = cwd; o.pgroup = preparing ? 0 : -1; o.deadline_ms = preparing ? 85000 : 55000;
+    sy_spawn_init(&o); o.argv = v; o.cwd = cwd; o.pgroup = preparing ? 0 : -1;
+    o.deadline_ms = cl_batch_budget_ms();
     o.in_fd = SY_STDIO_NULL; o.out_fd = lf >= 0 ? lf : SY_STDIO_NULL; o.err_fd = lf >= 0 ? lf : SY_STDIO_NULL;
     rc = sy_proc_run(&o, &ex);
     if (lf >= 0) sy_close(lf);
@@ -723,7 +725,7 @@ static int run_notice_tool(char **argv, int first, int argc, const char *root,
     v[n++] = "--root"; v[n++] = (char *)root;
     for (int i = first; i < argc; i++) v[n++] = argv[i];
     v[n] = 0;
-    return run_through(v, 60000);
+    return run_through(v, cl_cmd_outer_ms());
 }
 
 int main(int argc, char **argv) {

@@ -24,6 +24,7 @@
  *   Verify  : sh ./unisacc.com tools/precommit.cx -- --verify-deferred [--gate derive|genall|tlibfrozen|lint|ratchets]
  *   Tip     : as integrator in the version checkout, sh ./unisacc.com tools/precommit.cx -- --verify-tip REV */
 #pragma unisa use cxlib.globspan
+#pragma cx use cxlib.commandlimits
 #pragma unisa use cxlib.sessionroot
 #pragma unisa use cxlib.dirtywatch
 #pragma unisa use cxlib.pretimes
@@ -47,7 +48,7 @@
 static int slurp_okrc = 0;   /* 允许的最大退出码:0=仅成功;ratchets.cx 用 1 表示「跑完了但有红行」 */
 static int slurp_last_timeout = 0, slurp_last_rc = 0, slurp_from_run_unplanned = 0;
 static volatile int pc_active_child_pid = 0;
-#define SLURP_DEADLINE_MS 55000   /* 每个子进程(含 ratchets/cx-lint/verify-deferred)最多 55 s:超时杀进程组,统一按 GATE_TIMEOUT 处理 */
+#define SLURP_DEADLINE_MS (cl_batch_budget_ms())
 static long slurp_bound_ms = 0;   /* >0: this one slurp uses a tighter bound (affected-canary 10 s), reset by the caller */
 /* --plan DIR / --from-run DIR (tools/precommit-flow.cx): the gate subprocesses become flow nodes.
  * cur_gate names the gate about to call slurp (manifest, tables, runlist, facts, tlibfrozen, lint, lintr1,
@@ -2256,7 +2257,7 @@ static int tlib_frozen_gate(const char *names, long sn, int deferred_cxlib) {
     if (fp_ex != 1 || cp_ex != 1) {
         if (!plan_dir)
             blocked += pc_handle_gate_unavailable("tlibfrozen", "TLIB_FROZEN_GATE_UNAVAILABLE", 0,
-                                                  58, npkg, "(missing tools/check-tlib-frozen.cx or ./unisacc.com)",
+                                                  (int)(cl_cmd_window_ms() / 1000), npkg, "(missing tools/check-tlib-frozen.cx or ./unisacc.com)",
                                                   "sh ./unisacc.com tools/check-tlib-frozen.cx -- --fast .");
         if (cp_ex == 1) {
             tlib_reserve_hint(root, cp, pkgs, npkg);
@@ -2274,7 +2275,7 @@ static int tlib_frozen_gate(const char *names, long sn, int deferred_cxlib) {
         if (!rows) {
             if (!plan_dir)
                 blocked += pc_handle_gate_unavailable("tlibfrozen", "TLIB_FROZEN_GATE_UNAVAILABLE", is_to,
-                                                      58, npkg, "(tools/check-tlib-frozen.cx --fast did not run)",
+                                                      (int)(cl_cmd_window_ms() / 1000), npkg, "(tools/check-tlib-frozen.cx --fast did not run)",
                                                       "sh ./unisacc.com tools/check-tlib-frozen.cx -- --fast .");
         } else if (incomplete(rows, rn, "TLIB_FAST\t", "check-tlib-frozen")) {
             mm_free(rows);
@@ -2851,7 +2852,7 @@ static char *pc_zbuf_concat(char *a, long *an, char *b, long bn) {
 static int dg_genall_gate(const char *wt, const char *allz, long alln, const char *adz, long adn, int lane) {
     char gp[1200], only_list[512], scmd[2048];
     long pa = 0, gon = 0;
-    int hit = 0, tool_only = 1, blocked = 0, staged_total = 0, bound_s = 55, is_to = 0;
+    int hit = 0, tool_only = 1, blocked = 0, staged_total = 0, bound_s = (int)(cl_batch_budget_ms() / 1000), is_to = 0;
     int is_merge = pc_is_merge_commit_in_progress();
     char *gout = 0;
     {
@@ -2859,7 +2860,7 @@ static int dg_genall_gate(const char *wt, const char *allz, long alln, const cha
         if (bs_env && bs_env[0]) {
             int bv = 0;
             for (int k = 0; bs_env[k] >= '0' && bs_env[k] <= '9' && k < 4; k++) bv = bv * 10 + (bs_env[k] - '0');
-            if (bv >= 1 && bv <= 55) bound_s = bv;
+            if (bv >= 1 && bv <= (int)(cl_batch_budget_ms() / 1000)) bound_s = bv;
         }
     }
     if (is_merge) tool_only = 0;
@@ -3487,7 +3488,7 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
         }
         if (tex == 0) {
             if (freeze_window_active()) {
-                blocked += pc_handle_gate_unavailable("derive", "DERIVE_GATE_UNAVAILABLE", 0, 58, 0,
+                blocked += pc_handle_gate_unavailable("derive", "DERIVE_GATE_UNAVAILABLE", 0, (int)(cl_cmd_window_ms() / 1000), 0,
                                                       "(tools/derive.cx missing while exec/facts/derive.tsv exists)",
                                                       "sh ./unisacc.com tools/derive.cx -- --check");
             }
@@ -3664,7 +3665,7 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
             (void)cx_fmt(dtl, sizeof dtl, "only=%s (tools/derive.cx did not run)", only);
             (void)cx_fmt(rcmd, sizeof rcmd, "sh ./unisacc.com tools/derive.cx -- --check --only %s", only);
             if (dout) mm_free(dout);
-            blocked += pc_handle_gate_unavailable("derive", "DERIVE_GATE_UNAVAILABLE", is_to, 58, staged_total, dtl, rcmd);
+            blocked += pc_handle_gate_unavailable("derive", "DERIVE_GATE_UNAVAILABLE", is_to, (int)(cl_cmd_window_ms() / 1000), staged_total, dtl, rcmd);
             blocked += dg_genall_gate(wt, allz, alln, adz, adn, lane);
             if (adz) mm_free(adz);
             mm_free(allz);
@@ -3846,8 +3847,7 @@ static int flow_route(void) {
 /* -- --precheck PATH...(plans/devsvc.md 6 P6):把给定工作树路径放进一份私有临时索引(HEAD 树加这些路径),
  * 以 UNISACC_PRECOMMIT_SERIAL=1 重新跑本文件的无参门(同一份判定代码,不另抄),门的 COMMIT_PHASE 与 stderr
  * 追加进同一份日志,按出现顺序把 BLOCKED/REFUSE 行归到最近一道门。真索引不读不写;不缓存:每次实跑。
- * 总 deadline 55 秒(timeout -k 2 55),超时输出 PRECHECK_TIMEOUT 与已评估/未评估的门。 */
-#define PRECHECK_DEADLINE_S "55"
+ * 总截止取 batch.budget，超时输出 PRECHECK_TIMEOUT 与已评估、未评估的门。 */
 static int precheck(int argc, char **argv) {
     char scratch[512], log[512], sc[2000], *av[300]; size_t n = 0; long at = 0, total = 0, slow_ms = -1, rn0 = 0;
     const char *jd = sy_env("CLAUDE_JOB_DIR"); char *b; int k = 0, i, rc = -1, blocked = 0, timed = 0;
@@ -3864,13 +3864,18 @@ static int precheck(int argc, char **argv) {
         "export GIT_INDEX_FILE=\"$D/index\" GIT_OBJECT_DIRECTORY=\"$D/objects\" "
         "GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$O${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}\"; "
         "git read-tree HEAD >>\"$L\" 2>&1 && git add -A -- \"$@\" >>\"$L\" 2>&1 || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
-        "UNISACC_PRECOMMIT_SERIAL=1 UNISACC_COMMIT_PHASE_LOG=\"$L\" timeout -k 2 " PRECHECK_DEADLINE_S
-        " sh ./unisacc.com tools/precommit.cx -- --preview-ledgers >>\"$L\" 2>&1; echo PRECHECK_RC=$? >>\"$L\"")) return 2;
+        "UNISACC_PRECOMMIT_SERIAL=1 UNISACC_COMMIT_PHASE_LOG=\"$L\" timeout -k 2 %d"
+        " sh ./unisacc.com tools/precommit.cx -- --preview-ledgers >>\"$L\" 2>&1; echo PRECHECK_RC=$? >>\"$L\"", (int)(cl_batch_budget_ms() / 1000))) return 2;
     if (sy_mkdtemp(temp, "precheck-objects-", scratch, sizeof scratch)) return 2;
     av[k++] = "sh"; av[k++] = "-c"; av[k++] = sc; av[k++] = "precheck"; av[k++] = scratch; av[k++] = log;
     for (i = 2; i < argc && k < 298; i++) av[k++] = argv[i];
     av[k] = 0;
-    {   long t0 = sy_now_ms(); char *o = slurp_run(av, &rn0); total = sy_now_ms() - t0; if (o) mm_free(o); }
+    {   long t0 = sy_now_ms();
+        slurp_bound_ms = cl_cmd_window_ms();
+        char *o = slurp_run(av, &rn0);
+        slurp_bound_ms = 0;
+        total = sy_now_ms() - t0;
+        if (o) mm_free(o); }
     if (sy_remove_all(scratch)) {
         sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=%ld slowest=none reason=private-objects-cleanup\n", total);
         return 1;
@@ -3909,7 +3914,7 @@ static int precheck(int argc, char **argv) {
     }
     if (rc > 0 && !timed && !blocked) { sy_printf("PRECHECK gate=other verdict=BLOCKED ms=0 reason=precommit_rc=%d_see_%s\n", rc, log); blocked++; }
     if (timed) {
-        sy_printf("PRECHECK_TIMEOUT deadline_s=" PRECHECK_DEADLINE_S " evaluated=");
+        sy_printf("PRECHECK_TIMEOUT deadline_s=%d evaluated=", (int)(cl_batch_budget_ms() / 1000));
         for (i = 0; i < ng; i++) if (gend[i]) sy_printf("%s,", gname[i]);
         sy_printf(" unevaluated=");
         for (i = 0; i < ng; i++) if (!gend[i]) sy_printf("%s,", gname[i]);
@@ -5248,7 +5253,7 @@ static int pc_tip_gate(int genall) {
     char *out = 0;
     size_t size = 0;
     long start = sy_now_ms();
-    int rc = cx_runv_timeout(genall ? gen : derive, 55, &out, &size);
+    int rc = cx_runv_timeout(genall ? gen : derive, (int)(cl_batch_budget_ms() / 1000), &out, &size);
     int ok = !rc && pc_tip_summary(out, size, genall);
     sy_printf("VERIFY_TIP_PHASE\tgate=%s\tstatus=%s\trc=%d\tms=%ld\n", genall ? "genall" : "derive",
               ok ? "PASS" : "REFUSE", rc, sy_now_ms() - start);

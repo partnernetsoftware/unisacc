@@ -1,6 +1,73 @@
 /* 生成库 cxlib.limits 的直接 API 合同: 值等于当前字面量, 未知 id 返回 -1, 覆盖行(启用时)按 scope 前缀命中。 */
 #pragma unisa use cxlib.limits
 #pragma unisa use text.text
+#pragma cx use cxlib.commandlimits
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+
+static int check_command_tier(const char *id, long actual_ms, long expected_s) {
+    int ok = lm_get(id, 0) == expected_s && actual_ms == expected_s * 1000;
+    printf("%s\tcommand-tier\tid=%s\ttable_s=%.0f\tconsumer_ms=%ld\texpected_s=%ld\n",
+           ok ? "PASS" : "FAIL", id, lm_get(id, 0), actual_ms, expected_s);
+    return !ok;
+}
+
+static int check_batch_budgets(void) {
+    size_t n = 0;
+    char *table = cx_read("tests/batches.tsv", &n);
+    if (!table) {
+        puts("FAIL\tbatches-budget\treason=read");
+        return 1;
+    }
+    int rows = 0, standard = 0, legacy = 0, invalid = 0;
+    long limit = (int)(cl_batch_budget_ms() / 1000);
+    char *end = table + n;
+    for (char *line = table; line < end;) {
+        char *next = memchr(line, '\n', (size_t)(end - line));
+        if (!next) next = end;
+        if (line < next && line != table && *line != '#') {
+            rows++;
+            char *first = memchr(line, '\t', (size_t)(next - line));
+            char *budget = first;
+            for (int col = 1; col < 6 && budget; col++)
+                budget = memchr(budget + 1, '\t', (size_t)(next - budget - 1));
+            char *last = budget ? memchr(budget + 1, '\t', (size_t)(next - budget - 1)) : 0;
+            long seconds = 0;
+            if (last && last > budget + 1) {
+                for (char *p = budget + 1; p < last && seconds <= limit; p++) {
+                    if (*p < '0' || *p > '9') { seconds = 0; break; }
+                    seconds = seconds * 10 + (*p - '0');
+                }
+            }
+            if (seconds == 55) legacy++;
+            if (seconds == limit) standard++;
+            if (seconds < 1 || seconds > limit) {
+                invalid++;
+                printf("FAIL\tbatch-budget\tid=%.*s\tseconds=%ld\tlimit_s=%ld\n",
+                       (int)((first ? first : next) - line), line, seconds, limit);
+            }
+        }
+        line = next == end ? end : next + 1;
+    }
+    free(table);
+    int ok = rows > 0 && standard > 0 && legacy == 0 && invalid == 0;
+    printf("%s\tbatches-budget\trows=%d\tstandard=%d\tlegacy_55=%d\tinvalid=%d\n",
+           ok ? "PASS" : "FAIL", rows, standard, legacy, invalid);
+    return !ok;
+}
+
+static int check_consumer_sites(void) {
+    char *argv[] = {"sh", "./unisacc.com", "tools/limit-family.cx", "--", "--check-consumers", 0};
+    sy_spawn_t opts;
+    sy_exit_t status;
+    sy_spawn_init(&opts);
+    opts.argv = argv;
+    opts.pgroup = -1;
+    opts.deadline_ms = cl_cmd_inner_ms();
+    fflush(stdout);
+    return sy_proc_run(&opts, &status) != 0 || sy_exit_code(&status) != 0;
+}
+
 int main(void){int failed=0;
 if(!(lm_get("phase.bound",0)==90&&lm_get("segment",0)==270&&lm_get("op.rule",0)==300&&lm_get("segment.margin",0)==30))failed++;
 if(!(lm_get("resumes",0)==3&&lm_get("attempts",0)==4096&&lm_get("deadline.s",0)==5400&&lm_get("cmd.front",0)==45))failed++;
@@ -8,4 +75,10 @@ if(!(lm_get("ctor",0)==55&&lm_get("s9.cmd",0)==55&&lm_get("s9.outer",0)==300.5&&
 if(!(lm_get("no.such",0)==-1.0&&lm_max("no.such","x")==-1.0))failed++;
 if(!(lm_max("phase.bound","kernels-g2")>=lm_get("phase.bound","kernels-g2")&&lm_max("phase.bound","kernels-g2")<=lm_get("segment",0)-3))failed++;
 if(!(lm_count()>=13))failed++;
+failed += check_command_tier("cmd.outer", cl_cmd_outer_ms(), 90);
+failed += check_command_tier("cmd.window", cl_cmd_window_ms(), 88);
+failed += check_command_tier("batch.budget", cl_batch_budget_ms(), 85);
+failed += check_command_tier("cmd.inner", cl_cmd_inner_ms(), 83);
+failed += check_batch_budgets();
+failed += check_consumer_sites();
 printf("CHECK_LIMITS\tfailed=%d\n",failed);return failed?1:0;}

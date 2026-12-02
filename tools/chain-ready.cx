@@ -104,6 +104,7 @@
 #pragma unisa use cxlib.chainroot
 #pragma unisa use cxlib.sessionroot
 #pragma unisa use cxlib.netpack
+#pragma cx use cxlib.commandlimits
 #pragma unisa use cxlib.releaseversion
 #pragma unisa use cxlib.releaseseq
 #pragma unisa use cxlib.pik1
@@ -2452,7 +2453,7 @@ static int check_version_scope(const char *repo, const char *revarg, const char 
 /* chain-preflight.cx bounds each node to its table timeout_s (<=55s) via tools/bound; each shard invocation is also process-group bounded to bound_s (default 55s) */
 static void prep_19_preflight_job(Job *jb, char **v_storage, const char *repo, const char *root, const char *revarg, const char *pftable, const char *shard, const char *bound_s) {
     int k = 0;
-    const char *eff_bound = (bound_s && bound_s[0]) ? bound_s : "55";
+    const char *eff_bound = bound_s;
     mm_fill(jb, sizeof *jb, 0, sizeof *jb);
     v_storage[k++] = "./tools/bound"; v_storage[k++] = (char *)eff_bound;
     v_storage[k++] = "sh"; v_storage[k++] = UC; v_storage[k++] = "tools/chain-preflight.cx"; v_storage[k++] = "--";
@@ -2469,7 +2470,7 @@ static int judge_19_preflight_job(Job *jb, const char *repo, const char *revarg,
     const char *out = jb->out;
     int pass = 0;
     char fail_item[240], sum_line[240], scope_ev[320];
-    const char *eff_bound = (bound_s && bound_s[0]) ? bound_s : "55";
+    const char *eff_bound = bound_s;
     fail_item[0] = 0; sum_line[0] = 0; scope_ev[0] = 0;
     if (jb->state == 3) {
         cx_fmt(ev, (size_t)cap, "READY=no chain-preflight-not-started");
@@ -3721,7 +3722,10 @@ int main(int argc, char **argv) {
     if (argc > 1 && tx_eqz(argv[1], "--registry-plan-evidence"))
         return registry_plan_evidence(argc, argv);
     int fast = 0, a, do_prepare = 0, do_prepare_native = 0, do_prepare_helper = 0, do_launch_env = 0, do_stage_list = 0, strict_helper = 0, require_persist = 0;
-    const char *repo = ".", *since = 0, *pat = "candidate-chain", *only = 0, *tver = 0, *rootarg = 0, *revarg = 0, *pftable = 0, *pf_bound_s = "55", *helper_out = 0;
+    char default_pf_bound[16], window_bound[16];
+    if (cx_fmt(default_pf_bound, sizeof default_pf_bound, "%d", (int)(cl_batch_budget_ms() / 1000)) ||
+        cx_fmt(window_bound, sizeof window_bound, "%ld", cl_cmd_window_ms() / 1000)) return 2;
+    const char *repo = ".", *since = 0, *pat = "candidate-chain", *only = 0, *tver = 0, *rootarg = 0, *revarg = 0, *pftable = 0, *pf_bound_s = default_pf_bound, *helper_out = 0;
     const char *stage_arg = 0, *run_id_arg = 0, *receipt_dir_arg = 0;
     char roster_sha[65], stage_rev40[48];
     static char only_joined[CR_ONLY_BUF_CAP];
@@ -3758,8 +3762,8 @@ int main(int argc, char **argv) {
             else if (tx_eqz(argv[a], "--preflight-table") && a + 1 < argc) pftable = argv[++a];
             else if (tx_eqz(argv[a], "--preflight-bound-s") && a + 1 < argc) {
                 int64_t bv = -1;
-                if (tx_to_i64(argv[a + 1], (long)tx_len(argv[a + 1], 16), 10, &bv) || bv < 1 || bv > 55) {
-                    fprintf(stderr, "chain-ready: bad --preflight-bound-s %s (expected 1..55)\n", argv[a + 1]);
+                if (tx_to_i64(argv[a + 1], (long)tx_len(argv[a + 1], 16), 10, &bv) || bv < 1 || bv > (int)(cl_batch_budget_ms() / 1000)) {
+                    fprintf(stderr, "chain-ready: bad --preflight-bound-s %s (expected 1..%d)\n", argv[a + 1], (int)(cl_batch_budget_ms() / 1000));
                     return 2;
                 }
                 pf_bound_s = argv[++a];
@@ -3791,7 +3795,7 @@ int main(int argc, char **argv) {
                 pik1_set_capture_cap((long)cv);
                 a++;
             } else {
-                fprintf(stderr, "usage: tools/chain-ready.cx [-- [--fast] [--prepare] [--prepare-helper] [--launch-env] [--helper-out PATH] [--strict-helper] [--require-persistent-helper] [--repo DIR] [--root DIR] [--rev REV] [--since REV] [--pgrep-pat PAT] [--only ITEM-PREFIX] [--version V] [--preflight-table FILE] [--preflight-bound-s 1..55] [--disk-free-gb N] [--chain-base ABS] | [--repo DIR] --judge KIND FILE RC]\n");
+                fprintf(stderr, "usage: tools/chain-ready.cx [-- [--fast] [--prepare] [--prepare-helper] [--launch-env] [--helper-out PATH] [--strict-helper] [--require-persistent-helper] [--repo DIR] [--root DIR] [--rev REV] [--since REV] [--pgrep-pat PAT] [--only ITEM-PREFIX] [--version V] [--preflight-table FILE] [--preflight-bound-s 1..%d] [--disk-free-gb N] [--chain-base ABS] | [--repo DIR] --judge KIND FILE RC]\n", (int)(cl_batch_budget_ms() / 1000));
                 return 2;
             }
         }
@@ -3899,24 +3903,24 @@ int main(int argc, char **argv) {
     char *g_derive6[] = {"./tools/bound", "45", "sh", (char *)UC, "tools/derive.cx", "--", "--check", "--only", "doc-links,tool-index", 0};
     char *g_derive7[] = {"./tools/bound", "45", "sh", (char *)UC, "tools/derive.cx", "--", "--check", "--only", "table-index", 0};
     char *g_derive8[] = {"./tools/bound", "45", "sh", (char *)UC, "tools/derive.cx", "--", "--check", "--only", "daily-compile-smoke,d3-masonry,units-gen", 0};
-    char *g_rat[] = {"./tools/bound", "60", "sh", (char *)UC, "tools/ratchets.cx", 0};
-    char *g_tri[] = {"./tools/bound", "55", 0, "--core", 0, 0};
-    char *g_tri_exports[] = {"./tools/bound", "55", 0, "--exports", 0};
-    char *g_ext[] = {"./tools/bound", "55", "sh", (char *)UC, "tools/cx0-extract.cx", "--", "--check", 0};
-    char *g_chain1[] = {"./tools/bound", "60", "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "core-a", 0};
-    char *g_chain2[] = {"./tools/bound", "60", "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "core-b", 0};
-    char *g_chain3[] = {"./tools/bound", "60", "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "core-c", 0};
-    char *g_chain4[] = {"./tools/bound", "60", "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "objects", 0};
-    char *g_chain5[] = {"./tools/bound", "60", "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "watch", 0};
+    char *g_rat[] = {"./tools/bound", window_bound, "sh", (char *)UC, "tools/ratchets.cx", 0};
+    char *g_tri[] = {"./tools/bound", default_pf_bound, 0, "--core", 0, 0};
+    char *g_tri_exports[] = {"./tools/bound", default_pf_bound, 0, "--exports", 0};
+    char *g_ext[] = {"./tools/bound", default_pf_bound, "sh", (char *)UC, "tools/cx0-extract.cx", "--", "--check", 0};
+    char *g_chain1[] = {"./tools/bound", window_bound, "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "core-a", 0};
+    char *g_chain2[] = {"./tools/bound", window_bound, "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "core-b", 0};
+    char *g_chain3[] = {"./tools/bound", window_bound, "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "core-c", 0};
+    char *g_chain4[] = {"./tools/bound", window_bound, "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "objects", 0};
+    char *g_chain5[] = {"./tools/bound", window_bound, "sh", (char *)UC, "tools/check-candidate-chain.cx", "--", 0, 0, "--cases", "watch", 0};
     char *g_pg[] = {"./tools/bound", "20", "pgrep", "-af", 0, 0};
     char *g_slot[] = {"./tools/bound", "40", "sh", (char *)UC, "tools/release-packcheck.cx", "--", "slot", 0, 0, 0, 0};
-    char *g_genall[] = {"./tools/bound", "60", "sh", (char *)UC, "tools/gen-all-check.cx", "--", "--root", 0, 0};
+    char *g_genall[] = {"./tools/bound", window_bound, "sh", (char *)UC, "tools/gen-all-check.cx", "--", "--root", 0, 0};
     char *g_versq[] = {"./tools/bound", "45", "sh", (char *)UC, "tools/verseq-gen.cx", "--", "--check", 0};
-    char *g_premerge0[] = {"./tools/bound", "55", "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "prep", 0, 0, 0};
-    char *g_premerge1[] = {"./tools/bound", "55", "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "derive-a", 0, 0, 0};
-    char *g_premerge2[] = {"./tools/bound", "55", "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "derive-b", 0, 0, 0};
-    char *g_premerge3[] = {"./tools/bound", "55", "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "derive-c", 0, 0, 0};
-    char *g_premerge4[] = {"./tools/bound", "55", "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "check-derive", 0, 0, 0};
+    char *g_premerge0[] = {"./tools/bound", default_pf_bound, "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "prep", 0, 0, 0};
+    char *g_premerge1[] = {"./tools/bound", default_pf_bound, "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "derive-a", 0, 0, 0};
+    char *g_premerge2[] = {"./tools/bound", default_pf_bound, "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "derive-b", 0, 0, 0};
+    char *g_premerge3[] = {"./tools/bound", default_pf_bound, "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "derive-c", 0, 0, 0};
+    char *g_premerge4[] = {"./tools/bound", default_pf_bound, "sh", (char *)UC, "tools/premerge-union.cx", "--", "--repo", 0, "--shard", "check-derive", 0, 0, 0};
     typedef struct { int gid; char **argv; const char *kind; int prio; } CrTabSpec;
     CrTabSpec tab_specs[] = {
         { CR_G_1_REV,                 g_status,      "rev",                                                 9 },
@@ -4080,7 +4084,7 @@ int main(int argc, char **argv) {
                             while (s < naff && nj < MAXJ) {
                                 int end = s + per < naff ? s + per : naff;
                                 int ac = 0, j;
-                                J[nj].argv[ac++] = "./tools/bound"; J[nj].argv[ac++] = "60"; J[nj].argv[ac++] = "sh"; J[nj].argv[ac++] = UC;
+                                J[nj].argv[ac++] = "./tools/bound"; J[nj].argv[ac++] = window_bound; J[nj].argv[ac++] = "sh"; J[nj].argv[ac++] = UC;
                                 J[nj].argv[ac++] = "tools/affected.cx"; J[nj].argv[ac++] = "--"; J[nj].argv[ac++] = "--ids";
                                 for (j = s; j < end && ac < 20; j++) J[nj].argv[ac++] = aff_ids[j];
                                 J[nj].argv[ac++] = "--run"; J[nj].argv[ac] = 0;
