@@ -80,6 +80,51 @@ static void check_version(void){
  ck(!cx_write(paths[1],"no slot",7),"missing fixture");ck(pack()!=0,"missing slot refusal");memcpy(b,slot,32);memcpy(b+32,slot,32);ck(!cx_write(paths[1],b,64),"duplicate fixture");ck(pack()!=0,"duplicate slot refusal");
  for(int i=0;i<6;i++)remove(paths[i]);remove(output);
 }
+static int pack_host(void) {
+    char *av[] = {"sh", exe, "-run", tool, "--", "--host-pe", output,
+                  paths[0], paths[1], paths[2], paths[3], paths[4], 0};
+    np_result r = {0};
+    char why[256];
+    int rc = np_run(av, dir, 0, 55, &r, why, sizeof why);
+    int status = rc ? 2 : r.rc;
+    np_free(&r);
+    return status;
+}
+
+static void check_host_pe(void) {
+    unsigned char b[2048], h[304];
+    pe(b);
+    ck(!mm_copy(h, sizeof h, b + 64, sizeof h), "host PE copy header");
+    memset(b + 64, 0, sizeof b - 64);
+    ck(!mm_copy(b + 128, sizeof b - 128, h, sizeof h), "host PE shifted header");
+    put32(b + 60, 128);
+    b[150] = 2; /* executable image */
+    put32(b + 140, 1536); /* COFF symbol file offset */
+    put32(b + 152 + 112 + 6 * 8, 4096 + 16);
+    put32(b + 152 + 116 + 6 * 8, 28);
+    put32(b + 1024 + 16 + 24, 1200); /* debug data file offset */
+    b[1200] = 0x49;
+    b[1536] = 0x74;
+    for (int i = 1; i < 5; i++) ck(!cx_write(paths[i], "slice", 5), "host PE POSIX control");
+    ck(!cx_write(paths[0], b, sizeof b) && !pack_host(), "pack ordinary linker header");
+    size_t n = 0;
+    unsigned char *packed = (unsigned char *)cx_read(output, &n);
+    ck(packed && n > sizeof b, "read host APE");
+    unsigned long ph = get32(packed + 60);
+    ck(ph > 128 && ph < n - 304 && !memcmp(packed + ph, "PE\0\0", 4), "host PE signature moved");
+    unsigned long raw = get32(packed + ph + 24 + 240 + 20);
+    ck(raw > 1024 && raw <= n - 1024 && raw % 512 == 0, "host PE file alignment");
+    ck(get32(packed + ph + 24 + 240 + 12) == 4096, "host PE RVA unchanged");
+    ck(get32(packed + ph + 12) == raw + 512 && packed[raw + 512] == 0x74, "host COFF symbol offset");
+    ck(get32(packed + raw + 16 + 24) == raw + 176 && packed[raw + 176] == 0x49, "host debug data offset");
+    free(packed);
+    ck(!remove(output), "host APE cleanup");
+    put32(b + 152 + 112 + 4 * 8, sizeof b - 16);
+    put32(b + 152 + 116 + 4 * 8, 16);
+    ck(!cx_write(paths[0], b, sizeof b) && pack_host() == 1 && !sy_exists(output), "signed host PE refused without output");
+    for (int i = 0; i < 5; i++) ck(!remove(paths[i]), "host PE fixture cleanup");
+}
+
 int main(void){
  ck(!sy_cwd(root,sizeof root),"root cwd");ck(!cx_fmt(exe,sizeof exe,"%s/unisacc.com",root),"compiler path capacity");ck(!cx_fmt(tool,sizeof tool,"%s/tools/ape-pack.cx",root),"packer path capacity");
  ck(!cx_fmt(dir,sizeof dir,"/tmp/release-version-pack-%d",sy_pid()),"private path capacity");ck(!sy_mkdir(dir,0700),"private directory");
@@ -90,5 +135,6 @@ int main(void){
  ck(!tx_copy(version,sizeof version,"0.0.48.1",8),"official four-part version capacity");check_version();ck(!tx_copy(version,sizeof version,"65535.65535.65535.65535",23),"maximum four-part version capacity");check_version();
  const char *bad[]={"1.2.3.65536","1.2.3.01","1.2.3.4.5","65536.65535.65535.65535"};
  for(int i=0;i<sizeof bad/sizeof bad[0];i++){ck(!tx_copy(version,sizeof version,bad[i],strlen(bad[i])),"invalid version capacity");candidate();ck(pack()!=0&&!sy_exists(output),"invalid four-part pack refused without product");}
+ check_host_pe();
  remove(table);rmdir(release);for(int i=0;i<4;i++){char target[4400];ck(!cx_fmt(target,sizeof target,"%s/%s",dir,links[i]),"cleanup path capacity");remove(target);}rmdir(dir);puts("RELEASE_VERSION_PACK\tok");return 0;
 }
