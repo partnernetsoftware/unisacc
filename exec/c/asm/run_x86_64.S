@@ -1,6 +1,7 @@
 /* System V complete generic run lifecycle; no C execution fallback. */
 #include "layout.h"
 #include "../core.h"
+#include "actions.h"
 #ifdef _WIN32
 #error Windows_x64_binding_not_implemented
 #endif
@@ -13,7 +14,36 @@
 #if (MACHINE_SIZE % 8) != 0 || (RESULT_SIZE % 8) != 0 || PS_SIZE != 64
 #error ABI_alignment_or_PS_SIZE_mismatch
 #endif
+#if OP_ADV != 0 || OP_MARK != 1 || OP_JUMP != 2 || OP_LDI != 3 || OP_COPYW != 4 || OP_ALU != 5 || OP_ALUI != 6 || OP_CMP != 7 || OP_CMPI != 8 || OP_RLD != 9 || OP_BYTE != 45 || OP_C64 != 53 || OP_C64U != 54 || OP_INC != 55 || OP_COUNT != 57
+#error Fast_action_dispatch_table_no_longer_matches_actions_h
+#endif
+#if FRAME_SIZE != 32
+#error Fast_action_frame_stride_no_longer_matches_layout_h
+#endif
 .text
+.macro FRAMEP
+    movl M_FRAMES+STACK_COUNT(%r12),%edi
+    decl %edi
+    shlq $5,%rdi
+    addq M_FRAMES+STACK_ENTRIES(%r12),%rdi
+.endm
+/* r10 = action words, r11d = remaining actions, r8d = decoded arity. */
+.macro FDISP
+    movl (%r10),%eax
+    cmpl $OP_COUNT,%eax
+    jae Lfa_slow
+    leaq Lxrarity(%rip),%r8
+    movzbl (%r8,%rax),%r8d
+    movslq (%r9,%rax,4),%rax
+    addq %r9,%rax
+    jmp *%rax
+.endm
+.macro FNEXT
+    leaq 8(%r10,%r8,8),%r10
+    decl %r11d
+    je Lxrloop
+    FDISP
+.endm
 .p2align 2
 Lxrfree_if:
     testq %rdi,%rdi
@@ -279,32 +309,162 @@ Lxt_dispatch:
     testl %r15d,%r15d
     js Lxrmissing
     movq CM_QOFF(%rbx),%rax
-    movslq (%rax,%rcx,4),%rax
-    shlq $3,%rax
-    addq CM_QA(%rbx),%rax
-    movq %rax,336(%rsp)
+    movslq (%rax,%rcx,4),%r10
+    shlq $3,%r10
+    addq CM_QA(%rbx),%r10
     movq CM_QLEN(%rbx),%rax
-    movl (%rax,%rcx,4),%eax
-    movl %eax,348(%rsp)
-    movl $0,344(%rsp)
-Lxractions:
-    movl 344(%rsp),%eax
-    cmpl 348(%rsp),%eax
-    jge Lxrloop
+    movl (%rax,%rcx,4),%r11d
+    testl %r11d,%r11d
+    jle Lxrloop
+    movq M_REGS(%r12),%rsi
+    leaq Lfa_tab(%rip),%r9
+    FDISP
+Lfa_ADV:
+    FRAMEP
+    incq FRAME_CURSOR(%rdi)
+    FNEXT
+Lfa_MARK:
+    FRAMEP
+    movq FRAME_CURSOR(%rdi),%rax
+    movq 8(%r10),%rcx
+    movq %rax,(%rsi,%rcx,8)
+    FNEXT
+Lfa_JUMP:
+    movq 8(%r10),%rax
+    movq (%rsi,%rax,8),%rax
+    FRAMEP
+    movq %rax,FRAME_CURSOR(%rdi)
+    FNEXT
+Lfa_LDI:
+    movq 16(%r10),%rax
+    movq 8(%r10),%rcx
+    movq %rax,(%rsi,%rcx,8)
+    FNEXT
+Lfa_COPYW:
+    movq 16(%r10),%rax
+    movq (%rsi,%rax,8),%rax
+    movq 8(%r10),%rcx
+    movq %rax,(%rsi,%rcx,8)
+    FNEXT
+Lfa_RLD:
+    movq 8(%r10),%rax
+    movq (%rsi,%rax,8),%rax
+    movl $256,%ecx
+    cmpq %rcx,%rax
+    cmova %rcx,%rax
+    movq %rax,M_R(%r12)
+    FNEXT
+Lfa_INC:
+    movq 8(%r10),%rax
+    movl (%rsi,%rax,8),%edx
+    incl %edx
+    movq %rdx,(%rsi,%rax,8)
+    FNEXT
+Lfa_BYTE:
+    xorl %eax,%eax
+    FRAMEP
+    movq FRAME_CURSOR(%rdi),%rcx
+    cmpq FRAME_END(%rdi),%rcx
+    jge Lfa_BYTEw
+    movq FRAME_BYTES(%rdi),%rdx
+    movzbl (%rdx,%rcx),%eax
+Lfa_BYTEw:
+    movq 8(%r10),%rcx
+    movq %rax,(%rsi,%rcx,8)
+    FNEXT
+Lfa_CMPI:
+    movq 8(%r10),%rax
+    movq (%rsi,%rax,8),%rcx
+    movq 16(%r10),%rdx
+    xorl %eax,%eax
+    xorl %edi,%edi
+    cmpq %rdx,%rcx
+    setge %al
+    setg %dil
+    addq %rdi,%rax
+    movq %rax,M_R(%r12)
+    FNEXT
+Lfa_CMP:
+    movq 8(%r10),%rax
+    movq (%rsi,%rax,8),%rcx
+    movq 16(%r10),%rdx
+    movq (%rsi,%rdx,8),%rdx
+    xorl %eax,%eax
+    xorl %edi,%edi
+    cmpq %rdx,%rcx
+    setge %al
+    setg %dil
+    addq %rdi,%rax
+    movq %rax,M_R(%r12)
+    FNEXT
+Lfa_CMPU:
+    movq 8(%r10),%rax
+    movq (%rsi,%rax,8),%rcx
+    movq 16(%r10),%rdx
+    movq (%rsi,%rdx,8),%rdx
+    xorl %eax,%eax
+    xorl %edi,%edi
+    cmpq %rdx,%rcx
+    setae %al
+    seta %dil
+    addq %rdi,%rax
+    movq %rax,M_R(%r12)
+    FNEXT
+Lfa_ALUI:
+    movl 8(%r10),%edi
+    movq 24(%r10),%rax
+    movq 32(%r10),%rdx
+    movq (%rsi,%rax,8),%rsi
+    jmp Lfa_alucall
+Lfa_ALU:
+    movl 8(%r10),%edi
+    movq 24(%r10),%rax
+    movq 32(%r10),%rdx
+    movq (%rsi,%rdx,8),%rdx
+    movq (%rsi,%rax,8),%rsi
+Lfa_alucall:
+    movq %r10,336(%rsp)
+    movl %r8d,344(%rsp)
+    movl %r11d,348(%rsp)
+    call CSYM(core_alu32)
+    movq 336(%rsp),%r10
+    movl 344(%rsp),%r8d
+    movl 348(%rsp),%r11d
+    movq M_REGS(%r12),%rsi
+    leaq Lfa_tab(%rip),%r9
+    movq 16(%r10),%rcx
+    movq %rax,(%rsi,%rcx,8)
+    FNEXT
+Lfa_slow:
+    movq %r10,336(%rsp)
+    movl %r11d,348(%rsp)
     movq %r12,%rdi
-    movq 336(%rsp),%rsi
+    movq %r10,%rsi
     call CSYM(core_action)
     testl %eax,%eax
     jne Lxrfinished
-    movq 336(%rsp),%rdx
-    movl (%rdx),%eax
-    leaq Lxrarity(%rip),%rcx
-    movzbl (%rcx,%rax),%eax
-    incl %eax
-    leaq (%rdx,%rax,8),%rax
-    movq %rax,336(%rsp)
-    incl 344(%rsp)
-    jmp Lxractions
+    movq 336(%rsp),%r10
+    movl 348(%rsp),%r11d
+    movl (%r10),%eax
+    leaq Lxrarity(%rip),%r8
+    movzbl (%r8,%rax),%r8d
+    movq M_REGS(%r12),%rsi
+    leaq Lfa_tab(%rip),%r9
+    FNEXT
+.p2align 2
+Lfa_tab:
+    .long Lfa_ADV-Lfa_tab, Lfa_MARK-Lfa_tab, Lfa_JUMP-Lfa_tab, Lfa_LDI-Lfa_tab, Lfa_COPYW-Lfa_tab
+    .long Lfa_ALU-Lfa_tab, Lfa_ALUI-Lfa_tab, Lfa_CMP-Lfa_tab, Lfa_CMPI-Lfa_tab, Lfa_RLD-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_BYTE-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_CMP-Lfa_tab, Lfa_CMPU-Lfa_tab
+    .long Lfa_INC-Lfa_tab, Lfa_slow-Lfa_tab
 Lxt_domain:
     leaq Lxt_domain_text(%rip),%rax
     movq %rax,RESULT_REASON(%rbp)
