@@ -13,29 +13,62 @@ static int number(const unsigned char *p, size_t n, size_t *at, unsigned long *o
     *out=v; return digits;
 }
 static int delimiter(const unsigned char *p,size_t n,size_t *at,int ch) { if(*at>=n||p[*at]!=ch)return 0; (*at)++; return 1; }
+
+static int model_ok(CxCodecCrc *crc, int version, unsigned long format, const unsigned char *stored,
+                    unsigned long packed, unsigned long unpacked, unsigned long expected) {
+    if (unpacked < 9 || unpacked > 2147483647UL) return 0;
+    const unsigned char *raw = stored;
+    unsigned char *owned = 0;
+    if (format == 1) {
+        owned = malloc(unpacked);
+        if (!owned) return 0;
+        raw = owned;
+        if (cxcodec_inflate(owned, unpacked, stored, packed)) { free(owned); return 0; }
+    } else if (version != '4' || format != 0 || packed != unpacked) return 0;
+
+    uint32_t actual;
+    int ok = !cxcodec_crc(crc, (const char *)raw, (int)unpacked, &actual) &&
+             actual == expected && mm_same(raw, "UNINETB1N", 9);
+    free(owned);
+    return ok;
+}
+
+static void model_cases(CxCodecCrc *crc) {
+    static const unsigned char raw[] = "UNINETB1N";
+    static const unsigned char bad_magic[] = "UNINETB1X";
+    static const unsigned char compressed[] = {1, 9, 0, 246, 255, 'U','N','I','N','E','T','B','1','N', 0};
+    uint32_t good = 0, bad = 0;
+    int checksums = !cxcodec_crc(crc, (const char *)raw, 9, &good) &&
+                    !cxcodec_crc(crc, (const char *)bad_magic, 9, &bad);
+    check(checksums && model_ok(crc, '4', 0, raw, 9, 9, good), "p4-raw-model");
+    check(!model_ok(crc, '4', 0, raw, 10, 9, good), "p4-raw-extent-mismatch-refused");
+    check(!model_ok(crc, '4', 0, raw, 9, 9, good ^ 1), "p4-raw-bad-crc-refused");
+    check(checksums && !model_ok(crc, '4', 0, bad_magic, 9, 9, bad), "p4-raw-bad-magic-refused");
+    check(!model_ok(crc, '4', 2, raw, 9, 9, good), "p4-unknown-model-format-refused");
+    check(!model_ok(crc, '3', 0, raw, 9, 9, good), "p3-raw-model-refused");
+    check(checksums && model_ok(crc, '3', 1, compressed, sizeof compressed - 1, 9, good), "p3-deflate-model");
+    check(!model_ok(crc, '4', 1, compressed, sizeof compressed, 9, good), "p4-deflate-trailing-refused");
+}
+
 static int real_member(CxCodecCrc *crc) {
-    size_t n=0, at; unsigned char *raw=0; PackageFooter f;
+    size_t n=0, at; PackageFooter f;
     char root[4400]; unsigned char *file = sy_cwd(root, sizeof root) < 0 ? 0 : (unsigned char *)pp_read_package(root,&n);
-    unsigned long models, stages, resources, packed, unpacked, format, expected; uint32_t actual; int ok=0;
+    unsigned long models, stages, resources, packed, unpacked, format, expected; int ok=0;
     if(!file||n>2147483647||!packagefooter_locate_bytes(file,(long)n,&f))goto done;
     const unsigned char *p=file+f.package_offset; n=(size_t)f.package_length; at=4;
-    /* The installed product may carry P3 or P4 (--compress-resources).  Model
-     * records are the same five words in both, so only the version token decides
-     * which package this is; pinning "P 3 " here would silently stop covering an
-     * installed P4 product. */
+    /* P3 requires deflate; P4 also permits raw model members. */
     if(n<4||p[0]!='P'||p[1]!=' '||(p[2]!='3'&&p[2]!='4')||p[3]!=' '||!number(p,n,&at,&models)||!delimiter(p,n,&at,' ')||
        !number(p,n,&at,&stages)||!delimiter(p,n,&at,' ')||!number(p,n,&at,&resources)||!delimiter(p,n,&at,'\n')||!models)goto done;
     for(unsigned long i=0;i<stages;i++){while(at<n&&p[at]!='\n')at++;if(!delimiter(p,n,&at,'\n'))goto done;}
     for(unsigned long i=0;i<models;i++) {
         if(!delimiter(p,n,&at,'M')||!delimiter(p,n,&at,' ')||!number(p,n,&at,&packed)||!delimiter(p,n,&at,' ')||
            !number(p,n,&at,&unpacked)||!delimiter(p,n,&at,' ')||!number(p,n,&at,&format)||!delimiter(p,n,&at,' ')||
-           !number(p,n,&at,&expected)||!delimiter(p,n,&at,'\n')||format!=1||packed>n-at||unpacked>2147483647UL)goto done;
-        raw=malloc(unpacked?unpacked:1); if(!raw)goto done;
-        if(cxcodec_inflate(raw,unpacked,p+at,packed) || cxcodec_crc(crc,(char *)raw,(int)unpacked,&actual) || actual!=expected || unpacked<9 || memcmp(raw,"UNINETB1N",9))goto done;
-        free(raw); raw=0; at+=packed;
+           !number(p,n,&at,&expected)||!delimiter(p,n,&at,'\n')||packed>n-at||
+           !model_ok(crc,p[2],format,p+at,packed,unpacked,expected))goto done;
+        at+=packed;
     }
     ok=1;
-done: free(raw); free(file); return ok;
+done: free(file); return ok;
 }
 int main(void) {
     CxCodecCrc a, b; unsigned char out[6] = {0};
@@ -52,6 +85,7 @@ int main(void) {
     check(cxcodec_inflate(out, 5, extended, sizeof extended) != 0, "trailing-rejected");
     check(cxcodec_inflate(out, 4, compressed, sizeof compressed) != 0, "short-output-rejected");
     check(cxcodec_inflate(0, 5, compressed, sizeof compressed) != 0, "null-output-rejected");
-    check(real_member(&a), "installed-p3-all-members-inflate-crc");
+    model_cases(&a);
+    check(real_member(&a), "installed-model-members-codec-crc");
     printf("CXCODEC\tfailed=%d\n", failures); return failures ? 1 : 0;
 }
