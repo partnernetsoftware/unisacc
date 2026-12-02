@@ -302,6 +302,8 @@ jobs:
           done
           wait_pids_bounded 60 $pids
           [ -s "$T/v1" ]
+          printf 'unisacc %s\n' "$RELEASE_VERSION" > "$T/version.expected"
+          cmp "$T/version.expected" "$T/v1"
           for i in 2 3 4; do cmp -s "$T/v1" "$T/v$i"; done
           # 2. Read-only cache -> private fallback + zero staging residue
           chmod 500 "$T/ro"
@@ -309,6 +311,28 @@ jobs:
           wait_pids_bounded 45 $!
           cmp -s "$T/v1" "$T/vro"
           [ -z "$(find "$T/tmp" -maxdepth 1 -name 'unisacc-*' 2>/dev/null)" ]
+          # The system bash on macOS is 3.2. Do not let a newer runner bash
+          # substitute: the cold launch must prove the packed bytes in 3.2.
+          start_shell=sh
+          if [ "${{ matrix.os }}" = osx ]; then
+            bash_version=$(/bin/bash --noprofile --norc -c 'printf "%s" "$BASH_VERSION"')
+            case "$bash_version" in
+              3.2.*) ;;
+              *) echo "::error::APE bash 3.2 startup unmeasured (system bash is $bash_version)"; exit 1 ;;
+            esac
+            mkdir "$T/h4"
+            HOME="$T/h4" XDG_CACHE_HOME="$T/h4/.cache" TMPDIR="$T/tmp" \
+              /bin/bash --noprofile --norc ./unisacc.com --version > "$T/vbash32" 2> "$T/ebash32" &
+            wait_pids_bounded 45 $!
+            cmp "$T/version.expected" "$T/vbash32"
+            if [ -s "$T/ebash32" ]; then cat "$T/ebash32" >&2; exit 1; fi
+            printf 'APE_MACOS_BASH\tversion=%s\n' "$bash_version"
+            start_shell=bash-3.2
+          fi
+          if command -v sha256sum >/dev/null; then got=$(sha256sum ./unisacc.com | cut -d' ' -f1); else got=$(shasum -a 256 ./unisacc.com | cut -d' ' -f1); fi
+          [ "$got" = "$APE_SHA" ] || { echo "::error::packed APE changed during startup"; exit 1; }
+          printf 'APE_START\ttarget=%s\tsha256=%s\tshell=%s\tstatus=PASS\n' "$TARGET" "$got" "$start_shell" |
+            tee "evidence/ape-start-${{ matrix.os }}-${{ matrix.arch }}.tsv"
           printf 'APE_UNPACK\ttarget=%s\tstatus=PASS\n' "$TARGET" | tee -a "$OUT"
           # 3. Linux noexec cache fallback: probe /run/lock, else job-private tmpfs via sudo -n
           if [ "${{ matrix.os }}" = lnx ]; then
@@ -518,7 +542,14 @@ jobs:
             exit 0
           }
           $version = Invoke-Bounded $com @('--version')
-          Add-Row 'version' $(if ($version.Code -eq 0 -and !$version.Err -and $version.Out -cmatch $versionPattern) { 'PASS' } else { 'FAIL' }) $version.Code "$($version.Out) $($version.Err)"
+          $versionOK = $version.Code -eq 0 -and !$version.Err -and $version.Out -cmatch $versionPattern
+          Add-Row 'version' $(if ($versionOK) { 'PASS' } else { 'FAIL' }) $version.Code "$($version.Out) $($version.Err)"
+          # This is the SHA-verified outer PE, not the separately tested ARM64 slice.
+          if ($versionOK) {
+            $row = "APE_START`ttarget=$env:TARGET`tsha256=$hash`tshell=native-pe`tstatus=PASS"
+            Write-Output $row
+            [IO.File]::WriteAllText((Join-Path $PWD 'evidence/ape-start-win-x86_64.tsv'), "$row`n")
+          }
           [IO.File]::WriteAllText((Join-Path $PWD 'out/hello.c'), "#include <stdio.h>`nint main(void){puts(`"candidate-hello`");return 0;}`n")
           $build = Invoke-Bounded $com @('-o', 'out/hello.exe', 'out/hello.c')
           if ($build.Code -ne 0) { Add-Row 'hello' 'FAIL' $build.Code "compile: $($build.Err)" }
@@ -887,8 +918,25 @@ jobs:
               esac
             fi
           done
+          : > evidence/ape-start-summary.tsv
+          for target in lnx/x86_64 lnx/arm64 osx/x86_64 osx/arm64 win/x86_64; do
+            case "$target" in
+              osx/*) engine=bash-3.2 ;;
+              win/*) engine=native-pe ;;
+              *) engine=sh ;;
+            esac
+            file="evidence/ape-start-${target/\//-}.tsv"
+            expected=$(printf 'APE_START\ttarget=%s\tsha256=%s\tshell=%s\tstatus=PASS' "$target" "$APE_SHA" "$engine")
+            if [ -f "$file" ] && [ "$(cat "$file")" = "$expected" ]; then
+              printf '%s\n' "$expected" >> evidence/ape-start-summary.tsv
+            else
+              echo "::error::missing or invalid packed APE startup evidence for $target"
+              ape_rc=1
+            fi
+          done
           printf '\n## APE First-Unpack / Linux noexec\n```\n' >> "$GITHUB_STEP_SUMMARY"
           cat evidence/ape-noexec-summary.tsv >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/ape-start-summary.tsv >> "$GITHUB_STEP_SUMMARY"
           printf '```\n' >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then exit "$rc"; fi
           if [ "$surf_rc" -ne 0 ]; then exit "$surf_rc"; fi
