@@ -1,0 +1,214 @@
+/* tools/prerun-kernels-prep.cx -- Pre-window kernels material preparation phase (closes W0420 cx-core-run-diff).
+ *
+ * Runs before prerun windows start:
+ *   - Computes full input key = sha256(candidate_ape_sha + kernel_inputs_sha + builder_sha).
+ *   - Runs each kernel-build stage strictly bounded at <=55s; fails closed before any window runs.
+ *   - Verifies material directory (prep-key.txt matches key AND builder --verify prints VERIFIED<TAB>kernels<TAB>).
+ *   - --verify-only refuses missing, stale (key mismatch), or damaged (--verify fail) material.
+ *
+ * Usage:
+ *   sh ./unisacc.com tools/prerun-kernels-prep.cx -- --root DIR --candidate APE --out DIR
+ *       [--builder PATH] [--stages A,B,...] [--stage-bound-s N] [--verify-only]
+ *
+ * Marker: PRERUN_KERNELS_PREP. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.kernelinputs
+
+#define PKP_PW 4096
+
+static int pkp_refuse(const char *reason, const char *detail) {
+    sy_printf("PRERUN_KERNELS_PREP\tREFUSE\treason=%s\tdetail=%s\n", reason, detail ? detail : "-");
+    return 1;
+}
+
+static int file_sha256(const char *path, char hex[65]) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 64 << 20) != 0 || !b) {
+        if (b) mm_free(b);
+        return -1;
+    }
+    int r = sy_sha256_hex(b, n, hex);
+    mm_free(b);
+    return r;
+}
+
+static int compute_full_key(const char *root, const char *cand, const char *builder, char key_hex[65]) {
+    char cand_sha[65], bld_sha[65], ki_sha[65], buf[512];
+    if (file_sha256(cand, cand_sha) != 0) return -1;
+    if (file_sha256(builder, bld_sha) != 0) return -1;
+    /* Hash all kernel inputs under root if present; fall back to root/tools/kernel-build.cx if fixture root. */
+    char ki_path[PKP_PW];
+    if (!cx_fmt(ki_path, sizeof ki_path, "%s/%s", root, ki_kernel_source(0)) && sy_exists(ki_path) == 1) {
+        char fsha[24][65];
+        const char *ptrs[24];
+        for (int i = 0; i < ki_kernel_source_count(); i++) {
+            if (cx_fmt(ki_path, sizeof ki_path, "%s/%s", root, ki_kernel_source(i)) ||
+                file_sha256(ki_path, fsha[i]) != 0) return -1;
+            ptrs[i] = fsha[i];
+        }
+        ki_kernel_source_sha(ptrs, ki_sha);
+    } else {
+        mm_copy(ki_sha, sizeof ki_sha, bld_sha, 65);
+    }
+    if (cx_fmt(buf, sizeof buf, "cand=%s\nbuilder=%s\ninputs=%s\n", cand_sha, bld_sha, ki_sha)) return -1;
+    return sy_sha256_hex((const unsigned char *)buf, (int64_t)strlen(buf), key_hex);
+}
+
+static int run_builder_stage(const char *cand, const char *builder, const char *root,
+                             const char *outdir, const char *stage, int bound_s,
+                             int *timed_out, char *out_buf, long out_cap) {
+    char *av[10];
+    int ac = 0;
+    long blen = (long)strlen(builder);
+    if (blen > 3 && tx_same(builder + blen - 3, 3, ".cx", 3)) {
+        av[ac++] = "sh";
+        av[ac++] = (char *)cand;
+        av[ac++] = (char *)builder;
+        av[ac++] = "--";
+    } else {
+        av[ac++] = (char *)builder;
+    }
+    av[ac++] = (char *)root;
+    av[ac++] = (char *)outdir;
+    av[ac++] = (char *)stage;
+    av[ac] = 0;
+
+    np_result r;
+    char why[256];
+    int tr = np_run(av, root, 0, bound_s, &r, why, sizeof why);
+    if (timed_out) *timed_out = (tr != 0 && r.timed_out) ? 1 : 0;
+    if (out_buf && out_cap > 0) {
+        long n = 0;
+        if (r.out && r.outn > 0) {
+            long m = (long)r.outn < out_cap - 1 ? (long)r.outn : out_cap - 1;
+            mm_copy(out_buf, out_cap, r.out, m);
+            n = m;
+        }
+        out_buf[n] = 0;
+    }
+    int rc = tr != 0 ? (r.timed_out ? 124 : -1) : r.rc;
+    np_free(&r);
+    return rc;
+}
+
+static int verify_dir(const char *cand, const char *builder, const char *root,
+                      const char *outdir, const char *want_key, int bound_s,
+                      const char **why_out) {
+    if (sy_exists(outdir) != 1) { *why_out = "missing"; return -1; }
+    char kp[PKP_PW];
+    if (cx_fmt(kp, sizeof kp, "%s.prep-key", outdir)) { *why_out = "path"; return -1; }
+    unsigned char *kb = 0;
+    int64_t kn = 0;
+    if (sy_read_file(kp, &kb, &kn, 4096) != 0 || !kb) {
+        if (kb) mm_free(kb);
+        *why_out = "missing-key";
+        return -1;
+    }
+    int key_ok = (kn >= 64 && mm_same(kb, want_key, 64));
+    mm_free(kb);
+    if (!key_ok) { *why_out = "stale"; return -1; }
+
+    char vout[4096];
+    int to = 0;
+    int rc = run_builder_stage(cand, builder, root, outdir, "--verify", bound_s, &to, vout, sizeof vout);
+    if (rc != 0 || tx_find(vout, (long)strlen(vout), "VERIFIED\tkernels\t", 17) < 0) {
+        *why_out = to ? "verify-timeout" : "damaged";
+        return -1;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *root = 0, *cand = 0, *outdir = 0, *builder = 0;
+    const char *stages_csv = "bootstrap,prepare,prepare-assembler,preprocess-x86_64,assemble-x86_64,link-x86_64,preprocess-arm64,assemble-arm64,link-arm64,--seal";
+    int bound_s = 55;
+    int verify_only = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--")) continue;
+        else if (tx_eqz(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (tx_eqz(argv[i], "--candidate") && i + 1 < argc) cand = argv[++i];
+        else if (tx_eqz(argv[i], "--out") && i + 1 < argc) outdir = argv[++i];
+        else if (tx_eqz(argv[i], "--builder") && i + 1 < argc) builder = argv[++i];
+        else if (tx_eqz(argv[i], "--stages") && i + 1 < argc) stages_csv = argv[++i];
+        else if (tx_eqz(argv[i], "--stage-bound-s") && i + 1 < argc) bound_s = atoi(argv[++i]);
+        else if (tx_eqz(argv[i], "--verify-only")) verify_only = 1;
+        else return pkp_refuse("usage", argv[i]);
+    }
+    if (!root || !cand || !outdir || bound_s < 1 || bound_s > 55) return pkp_refuse("usage", "missing-args-or-bound");
+
+    char def_bld[PKP_PW];
+    if (!builder) {
+        if (cx_fmt(def_bld, sizeof def_bld, "%s/tools/kernel-build.cx", root)) return pkp_refuse("path", "builder");
+        builder = def_bld;
+    }
+
+    char key[65];
+    if (compute_full_key(root, cand, builder, key) != 0) return pkp_refuse("key-input", "unreadable-input");
+
+    const char *vwhy = 0;
+    if (verify_only) {
+        if (verify_dir(cand, builder, root, outdir, key, bound_s, &vwhy) == 0) {
+            sy_printf("PRERUN_KERNELS_PREP\tOK\tdir=%s\tkey=%.16s\n", outdir, key);
+            return 0;
+        }
+        return pkp_refuse(vwhy ? vwhy : "damaged", outdir);
+    }
+
+    long t0 = sy_now_ms();
+    if (verify_dir(cand, builder, root, outdir, key, bound_s, &vwhy) == 0) {
+        sy_printf("PRERUN_KERNELS_PREP\tPREPARED\treused=1\tdir=%s\tkey=%.16s\tstages=0\tms=%ld\n",
+                  outdir, key, sy_now_ms() - t0);
+        return 0;
+    }
+
+    if (sy_exists(outdir) == 1) (void)sy_remove_all(outdir);
+    /* kernel-build.cx bootstrap requires a new (non-existent) directory; create parent only if needed. */
+    if (strncmp(stages_csv, "bootstrap", 9) != 0) {
+        if (sy_mkdir_all(outdir, 0755) != 0) return pkp_refuse("mkdir", outdir);
+    }
+
+    int nstages = 0;
+    const char *p = stages_csv;
+    while (*p) {
+        const char *c = p;
+        while (*c && *c != ',') c++;
+        long sl = (long)(c - p);
+        if (sl > 0 && sl < 120) {
+            char stg[128];
+            mm_copy(stg, sizeof stg, p, sl);
+            stg[sl] = 0;
+            int to = 0;
+            int rc = run_builder_stage(cand, builder, root, outdir, stg, bound_s, &to, 0, 0);
+            if (rc != 0) {
+                sy_printf("PRERUN_KERNELS_PREP\tFAIL\tstage=%s\trc=%d\ttimeout=%d\n", stg, rc, to);
+                return to ? 124 : 1;
+            }
+            nstages++;
+        }
+        p = *c ? c + 1 : c;
+    }
+
+    char kp[PKP_PW], kbody[128];
+    if (cx_fmt(kp, sizeof kp, "%s.prep-key", outdir) ||
+        cx_fmt(kbody, sizeof kbody, "%s\n", key) ||
+        sy_write_file(kp, (const unsigned char *)kbody, (long)strlen(kbody), 0644) != 0) {
+        return pkp_refuse("write-key", outdir);
+    }
+
+    if (verify_dir(cand, builder, root, outdir, key, bound_s, &vwhy) != 0) {
+        return pkp_refuse(vwhy ? vwhy : "post-verify-failed", outdir);
+    }
+    sy_printf("PRERUN_KERNELS_PREP\tPREPARED\treused=0\tdir=%s\tkey=%.16s\tstages=%d\tms=%ld\n",
+              outdir, key, nstages, sy_now_ms() - t0);
+    return 0;
+}

@@ -159,6 +159,57 @@ int main(int argc, char **argv) {
         int erc5 = np_run(eav5, cwd, 0, 55, &ep, why, sizeof why);
         ck(erc5 == 0 && ep.rc != 0 && has(ep.out, "REFUTE"), "unit-e-par-exp-refute: rc124/speedup regression refuted");
         np_free(&ep);
+
+        /* W0420: prerun-kernels-prep.cx (missing, prepare+reuse, stale key, damaged material) */
+        char ktool[PW], kbld[PW], kout[PW], kkey[PW], kmat[PW];
+        cx_fmt(ktool, sizeof ktool, "%s/tools/prerun-kernels-prep.cx", cwd);
+        cx_fmt(kbld, sizeof kbld, "%s/fake-kb.sh", eu);
+        cx_fmt(kout, sizeof kout, "%s/kernels-out", eu);
+        cx_fmt(kkey, sizeof kkey, "%s.prep-key", kout);
+        cx_fmt(kmat, sizeof kmat, "%s/material.tsv", kout);
+        const char *kb_s =
+            "#!/bin/sh\n"
+            "OUT=\"$2\"; STG=\"$3\"\n"
+            "if [ \"$STG\" = \"--verify\" ]; then\n"
+            "  if [ -f \"$OUT/material.tsv\" ] && grep -q '^OK$' \"$OUT/material.tsv\"; then\n"
+            "    printf 'VERIFIED\\tkernels\\tfixture\\n'; exit 0\n"
+            "  fi\n"
+            "  exit 1\n"
+            "fi\n"
+            "printf 'OK\\n' > \"$OUT/material.tsv\"\n"
+            "exit 0\n";
+        cx_write(kbld, kb_s, strlen(kb_s));
+        (void)chmod(kbld, 0755);
+
+        /* 1. Missing material -> refused */
+        char *kav1[] = {"sh", launcher, ktool, "--", "--root", root, "--candidate", launcher, "--out", kout, "--builder", kbld, "--verify-only", 0};
+        int krc1 = np_run(kav1, cwd, 0, 55, &ep, why, sizeof why);
+        ck(krc1 == 0 && ep.rc == 1 && has(ep.out, "reason=missing"), "w0420-kernels-missing-refused: missing material refused");
+        np_free(&ep);
+
+        /* 2. Prepare + verify -> PREPARED reused=0, then second call reused=1 */
+        char *kav2[] = {"sh", launcher, ktool, "--", "--root", root, "--candidate", launcher, "--out", kout, "--builder", kbld, "--stages", "s1,s2", 0};
+        int krc2 = np_run(kav2, cwd, 0, 55, &ep, why, sizeof why);
+        ck(krc2 == 0 && ep.rc == 0 && has(ep.out, "PRERUN_KERNELS_PREP\tPREPARED\treused=0"), "w0420-kernels-prepare-ok: stages prepared and verified");
+        np_free(&ep);
+        int krc2b = np_run(kav2, cwd, 0, 55, &ep, why, sizeof why);
+        ck(krc2b == 0 && ep.rc == 0 && has(ep.out, "PRERUN_KERNELS_PREP\tPREPARED\treused=1"), "w0420-kernels-reuse-ok: matching key reused");
+        np_free(&ep);
+
+        /* 3. Stale key -> refused */
+        const char *bad_k = "0000000000000000000000000000000000000000000000000000000000000000\n";
+        cx_write(kkey, bad_k, strlen(bad_k));
+        int krc3 = np_run(kav1, cwd, 0, 55, &ep, why, sizeof why);
+        ck(krc3 == 0 && ep.rc == 1 && has(ep.out, "reason=stale"), "w0420-kernels-stale-refused: stale prep-key refused");
+        np_free(&ep);
+
+        /* 4. Re-prepare then damage material.tsv -> refused */
+        int krc4a = np_run(kav2, cwd, 0, 55, &ep, why, sizeof why);
+        np_free(&ep);
+        cx_write(kmat, "CORRUPT\n", 8);
+        int krc4b = np_run(kav1, cwd, 0, 55, &ep, why, sizeof why);
+        ck(krc4a == 0 && krc4b == 0 && ep.rc == 1 && has(ep.out, "reason=damaged"), "w0420-kernels-damaged-refused: damaged material refused");
+        np_free(&ep);
     }
     sy_remove_all(work);
     printf("CHECK_PRERUN_PREWARM\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
