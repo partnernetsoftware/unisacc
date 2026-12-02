@@ -126,6 +126,9 @@ static void reap_killed_launch(int pgid, long until) {
 static void private_signals(const char *ape_path,const char *helper){
     char home[4400],dir[4400],cb[4400],shim[4400],stage[4400],lease[4400],fifo[4400],gate[4400],release[4400];
     char h[8800],x[8800],t[8800],route[8800],ready[8800],go[8800];
+    char kill_log[4400], kill_env[8800];
+    static const char observe_kill[] =
+        "kill() { if [ \"$1\" = -KILL ]; then printf '%s\\n' \"$2\" > \"$APE_TEST_KILL_LOG\"; fi; command kill \"$@\"; }; . \"$0\"";
     if(sy_mkdtemp(sy_tmpdir(),"ape-signals-",home,sizeof home))die("signal home");
     if(sy_child_subreaper())die("signal fixture subreaper");
     path(cb,sizeof cb,home,"cache");make(cb);path(dir,sizeof dir,cb,"unisacc");make(dir);
@@ -136,14 +139,17 @@ static void private_signals(const char *ape_path,const char *helper){
     if(cx_fmt(h,sizeof h,"HOME=%s",home)||cx_fmt(x,sizeof x,"XDG_CACHE_HOME=%s",cb)||cx_fmt(t,sizeof t,"TMPDIR=%s",home)||
        cx_fmt(route,sizeof route,"PATH=%s:/usr/bin:/bin",home)||cx_fmt(ready,sizeof ready,"APE_RACE_READY=%s",gate)||
        cx_fmt(go,sizeof go,"APE_RACE_GO=%s",release))die("signal env");
+    path(kill_log,sizeof kill_log,home,"kill-attempt");
+    if(cx_fmt(kill_env,sizeof kill_env,"APE_TEST_KILL_LOG=%s",kill_log))die("signal observer env");
     char *ordinary[]={"/bin/sh",(char*)ape_path,"--version",0};
-    char *blocking[]={"/bin/sh",(char*)ape_path,"--hold",fifo,0};
-    char *stubborn[]={"/bin/sh",(char*)ape_path,"--hold",fifo,release,0};
+    char *blocking[]={"/bin/sh","-c",(char*)observe_kill,(char*)ape_path,"--hold",fifo,0};
+    char *interrupt[]={"/bin/sh",(char*)ape_path,"--hold",fifo,0};
+    char *stubborn[]={"/bin/sh","-c",(char*)observe_kill,(char*)ape_path,"--hold",fifo,release,0};
     int signals[]={15,2,9,15};
     for(int i=0;i<4;i++){
-        char *env[]={h,x,t,route,i==2?ready:0,i==2?go:0,0};
+        char *env[]={h,x,t,route,kill_env,i==2?ready:0,i==2?go:0,0};
         sy_spawn_t o;sy_child_t c;sy_exit_t st;sy_spawn_init(&o);
-        o.env=env;o.argv=i==2?ordinary:i==3?stubborn:blocking;o.pgroup=-1;o.deadline_ms=6000;
+        o.env=env;o.argv=i==0?blocking:i==1?interrupt:i==2?ordinary:stubborn;o.pgroup=-1;o.deadline_ms=6000;
         if(sy_proc_spawn(&o,&c))die("signal spawn");int pid=c.pid,present=0,marker=0;
         long until=c.deadline_at_ms;
         for(long end=sy_now_ms()+2400;sy_now_ms()<end;sy_sleep_ms(10)){
@@ -157,6 +163,11 @@ static void private_signals(const char *ape_path,const char *helper){
         ck(present&&marker&&sent&&!rc&&!st.timed_out&&sy_exit_code(&st)==128+signals[i]&&left==(i==2),
            i==0?"TERM reaches private child and removes stage":i==1?"INT reaches private child and removes stage":
            i==2?"KILL leaves only the nontrappable stage":"TERM-resistant child is killed before the enclosing deadline");
+        if(i==0){
+            ck(!exists(kill_log),"TERM-responsive child is never sent KILL");
+            if(exists(kill_log)&&sy_unlink(kill_log))die("signal observer reset");
+        }
+        if(i==3)ck(exists(kill_log),"TERM-resistant child requires KILL escalation");
         if(i==2&&left){
             char *fresh_env[]={h,x,t,route,0};
             ck(race_launch(ordinary,fresh_env)==7&&exists(stage),"young stage from dead launcher is not swept");
