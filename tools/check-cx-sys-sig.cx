@@ -43,7 +43,8 @@ static void bye(void) { sy_write_all(1, "ATEXIT ran\n", 11); }
 /* Run AV to its end under DEADLINE_MS. Spool stdout and copy up to CAP-1 bytes
    into OUT (NUL-terminated). Leave stderr visible separately so compiler diagnostics
    cannot displace the child's stdout. PGROUP as in
-   sy_spawn_t (-1 its own group, 0 the caller's).  0 with *ST filled, or -errno (ST then untouched). */
+   sy_spawn_t (-1 its own group, positive joins that group, 0 with a deadline makes a new group).
+   0 with *ST filled, or -errno (ST then untouched). */
 static int run_bounded(char **av, char *out, long cap, int pgroup, long deadline_ms, sy_exit_t *st) {
     char spool[512];
     unsigned char *b = 0;
@@ -138,8 +139,7 @@ static int child_r(void) {
     return 0;
 }
 
-/* h: started by sy_run, so in the parent's process group and not its leader; sy_setpgid(0, 0)
-   makes a new group whose id is this pid */
+/* Report the process group before and after sy_setpgid(0, 0). */
 static int child_h(void) {
     long before = sy_getpgid(0), after;
     int me = sy_pid(), rc = sy_setpgid(0, 0);
@@ -148,8 +148,21 @@ static int child_h(void) {
     return 0;
 }
 
+static int child_h_group(void) {
+    const char *u = sy_env_or("UNISACC", "./unisacc.com"); /* lint:allow R1-product 本检查自身的子进程跑法 */
+    char *av[] = {"sh", (char *)u, "-run", (char *)self, "--", "child", "h", 0};
+    char out[512];
+    sy_exit_t st;
+    int group = sy_pid();
+    if (sy_getpgid(0) != group) return 2;
+    int rc = run_bounded(av, out, sizeof out, group, CHILD_DEADLINE_MS, &st);
+    printf("%s", out);
+    return rc == 0 ? sy_exit_code(&st) : 2;
+}
+
 static int child(const char *m) {
     if (tx_eqz(m, "h")) return child_h();
+    if (tx_eqz(m, "h-group")) return child_h_group();
     if (tx_eqz(m, "a")) return child_a();
     if (tx_eqz(m, "x")) return child_x();
     if (tx_eqz(m, "c")) return child_c();
@@ -230,14 +243,18 @@ static int in_session(void *ud) {
 static void check_setpgid(void) {
     const char *u = sy_env_or("UNISACC", "./unisacc.com"); /* lint:allow R1-product 同 run_child:本检查自身的子进程跑法 */
     char *av[] = { "sh", (char *)u, "-run", (char *)self, "--", "child", "h", 0 };
+    char *group_av[] = {"sh", (char *)u, "-run", (char *)self, "--", "child", "h-group", 0};
     char out[512];
     int rc, fds[2] = {-1, -1}, pid;
     long n = 0, k;
     sy_exit_t st;
-    rc = run_bounded(av, out, sizeof out, 0, CHILD_DEADLINE_MS, &st);   /* 0: stays in this group, not its leader */
+    rc = run_bounded(group_av, out, sizeof out, -1, CHILD_DEADLINE_MS, &st);
     if (rc == 0) rc = sy_exit_code(&st);
     ck(rc == 0 && at(out, "PGID before_self=0 rc=0 after_self=1\n") >= 0, "setpgid-0-0-new-group-id-is-own-pid");
     if (at(out, "PGID before_self=0 rc=0 after_self=1\n") < 0) printf("  child h: rc=%d out<<%s>>\n", rc, out);
+    rc = run_bounded(av, out, sizeof out, 0, CHILD_DEADLINE_MS, &st);
+    ck(rc == 0 && sy_exit_code(&st) == 0 && at(out, "PGID before_self=1 rc=0 after_self=1\n") >= 0,
+       "spawn-deadline-default-creates-own-group");
     pid = sy_fork_session(in_session, 0, fds);
     if (pid > 0) {
         while (n < (long)sizeof out - 1 && (k = sy_read(fds[0], out + n, sizeof out - 1 - n)) > 0) n += k;
@@ -299,8 +316,8 @@ static void check_symlink(void) {
 
 int main(int argc, char **argv) {
     sy_child_guard(argc, argv);
-    if (argc == 3 && tx_eqz(argv[1], "child")) return child(argv[2]);
     if (argc > 0 && argv[0] && argv[0][0]) self = argv[0];
+    if (argc == 3 && tx_eqz(argv[1], "child")) return child(argv[2]);
     check_refusals();
     check_children();
     check_symlink();

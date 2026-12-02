@@ -11,7 +11,7 @@
  * szparen 0, and CE.off -> OFF.open when the identifier is __builtin_offsetof.  Sizes come from the same
  * type facts as before (data model included); no constant is written here.
  * Cases:
- *   table-*      the four table rows above are present once and the old reject row is gone;
+ *   table-*      sizeof and offsetof routes are unique and the old direct reject edges are gone;
  *   paren-*      the parenthesised spellings run with the product in use (any version; regression guard);
  *   neg-*        a bound that is not constant (`g[n]`, `g[sizeof n + n]`) is still refused, by name;
  *   bare-*, offsetof-*   the new spellings compile and print the values a host C compiler prints (LP64).
@@ -21,6 +21,7 @@
  * Prints PASS/FAIL/UNVERIFIED per case and CHECK_CONSTEXPR_SIZEOF<TAB>failed=N<TAB>unverified=M; exit 1 when N > 0. */
 #pragma unisa use sys.proc
 #pragma unisa use sys.io
+#pragma cx use sys.fs
 #pragma unisa use sys.env
 #pragma unisa use sys.sig
 #pragma unisa use mem.heap
@@ -31,6 +32,36 @@
 static int failed, unverified;
 static void ck(int ok, const char *name) { if (ok) sy_printf("PASS\tcheck-constexpr-sizeof.%s\n", name); else { failed++; sy_printf("FAIL\tcheck-constexpr-sizeof.%s\n", name); } }
 static void die(const char *s) { sy_eprintf("check-constexpr-sizeof: REFUSE %s\n", s); sy_exit(2); }
+
+static int table_rows(const char *table, long bytes, const char *prefix) {
+    long width = tx_len(prefix, 160);
+    int count = 0;
+    for (long at = 0; at < bytes;) {
+        long end = at;
+        while (end < bytes && table[end] != '\n') end++;
+        if (end - at >= width && tx_same(table + at, width, prefix, width)) count++;
+        at = end + 1;
+    }
+    return count;
+}
+
+static void check_offsetof_route(void) {
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    if (sy_read_file("exec/parse2/constexpr-result.tsv", &bytes, &n, 1 << 20))
+        die("read constexpr-result table");
+    const char *t = (const char *)bytes;
+    ck(table_rows(t, n, "atom\t$ce_fresh20\t1\tDEAD\t") == 0
+       && table_rows(t, n, "atom\t$ce_fresh20\t1\tCE.off\t") == 1
+       && table_rows(t, n, "atom\tCE.off.b\t1\tCE.off.go\t") == 1
+       && table_rows(t, n, "atom\tCE.off.open\t*\tOFF.open\t[[\"PUSH\",\"CE.sizeof.expr.done\"]]") == 1
+       && table_rows(t, n, "atom\tCE.off.b\t*\tDEAD\t") == 0
+       && table_rows(t, n, "atom\tCE.off.b\t*\tCE.bi\t") == 1
+       && table_rows(t, n, "atom\tCE.bi\t0\tCE.refuse3\t") == 1
+       && table_rows(t, n, "atom\tCE.refuse3\t1\tDEAD\t[[\"@\",\"reject3\"]]") == 1,
+       "offsetof-route-and-nonconstant-rejection");
+    mm_free(bytes);
+}
 
 #define S_STRUCT "struct s { int a; long b; };\n"
 #define S_OFF    "#include <stddef.h>\nstruct t { int a; int b; long c; };\n"
@@ -60,12 +91,7 @@ int main(void) {
        "grep -c \"^atom${t}CE\\.sizeof\\.bare\\.b${t}@token3${t}SZ\\.id${t}\" $f; "
        "grep -c \"^atom${t}CE\\.sizeof\\.bare\\.b${t}\\*${t}SZ\\.expr${t}\" $f; echo END", out, sizeof out);
     ck(ckk_has(out, sizeof out, "0\n1\n1\n1\nEND") && tx_len(out, sizeof out) == 12, "table-bare-sizeof-enters-the-control-sizeof-rows");
-    ckk_sh("check-constexpr-sizeof", "f=exec/parse2/constexpr-result.tsv; t=$(printf '\\t'); "
-       "grep -c \"^atom${t}.ce_fresh20${t}1${t}DEAD${t}\" $f; "
-       "grep -c \"^atom${t}.ce_fresh20${t}1${t}CE\\.off${t}\" $f; "
-       "grep -c \"^atom${t}CE\\.off\\.b${t}\\*${t}DEAD${t}.*reject3\" $f; "
-       "grep -c \"^atom${t}CE\\.off\\.open${t}\\*${t}OFF\\.open${t}.*CE\\.sizeof\\.expr\\.done\" $f; echo END", out, sizeof out);
-    ck(ckk_has(out, sizeof out, "0\n1\n1\n1\nEND") && tx_len(out, sizeof out) == 12, "table-offsetof-enters-the-control-offsetof-rows-else-nonconstant");
+    check_offsetof_route();
 
     if (ckk_sh("check-constexpr-sizeof", "sh ./unisacc.com --version", out, sizeof out) ||
         rs_product_version(out, version)) die("product version line");
