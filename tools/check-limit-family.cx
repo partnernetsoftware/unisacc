@@ -1,0 +1,165 @@
+/* Behavioral check for tools/limit-family.cx.
+ * Runs tools/limit-family.cx on small temp fixtures and asserts output + exit code,
+ * including clean pass, stale-row mutation, missing-row mutation, and invariant fail.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use text.text
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.sessionroot
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void write_f(const char *path, const char *text) {
+    long n = (long)strlen(text);
+    if (sy_write_file(path, text, (unsigned long)n, 0644) != 0) {
+        sy_eprintf("check-limit-family: write failed: %s\n", path);
+        exit(2);
+    }
+}
+
+static void mk_fixture(const char *dir, const char *limits_tsv, const char *sites_tsv, const char *sample_cx) {
+    char p[1024];
+    sy_mkdir(dir, 0755);
+    if (cx_fmt(p, sizeof p, "%s/build", dir)) exit(2);
+    sy_mkdir(p, 0755);
+    if (cx_fmt(p, sizeof p, "%s/tools", dir)) exit(2);
+    sy_mkdir(p, 0755);
+    if (cx_fmt(p, sizeof p, "%s/tests", dir)) exit(2);
+    sy_mkdir(p, 0755);
+    if (cx_fmt(p, sizeof p, "%s/build/limits.tsv", dir)) exit(2);
+    write_f(p, limits_tsv);
+    if (cx_fmt(p, sizeof p, "%s/build/limit-sites.tsv", dir)) exit(2);
+    write_f(p, sites_tsv);
+    if (cx_fmt(p, sizeof p, "%s/tools/sample.cx", dir)) exit(2);
+    write_f(p, sample_cx);
+    if (cx_fmt(p, sizeof p, "%s/tests/batches.tsv", dir)) exit(2);
+    write_f(p, "# id\tstatus\tlayer\tentry\tmode\tplatform\tbudget_s\targs\n");
+}
+
+static int run_lf(const char *fixdir, int gate, np_result *r) {
+    char *av[9];
+    int n = 0;
+    av[n++] = "sh";
+    av[n++] = "./unisacc.com";
+    av[n++] = "tools/limit-family.cx";
+    av[n++] = "--";
+    av[n++] = "--root";
+    av[n++] = (char *)fixdir;
+    av[n++] = gate ? "--gate" : "--report-only";
+    av[n] = 0;
+    char why[256];
+    if (np_run(av, 0, 0, 50, r, why, sizeof why) != 0) {
+        sy_eprintf("check-limit-family: np_run failed: %s\n", why);
+        return -1;
+    }
+    return 0;
+}
+
+static void check_case(const char *name, int ok, const char *detail) {
+    if (ok) {
+        g_pass++;
+        sy_printf("PASS\t%s\n", name);
+    } else {
+        g_fail++;
+        sy_printf("FAIL\t%s\t%s\n", name, detail);
+    }
+}
+
+int main(void) {
+    const char *base_limits =
+        "id\tunit\tdefault\tmax\tplatform\tmode\tscope\n"
+        "phase.bound\ts\t90\t120\t*\t-\t-\n"
+        "cmd.outer\ts\t60\t90\t*\t-\t-\n"
+        "cmd.window\ts\t58\t88\t*\t-\t-\n"
+        "batch.budget\ts\t55\t85\t*\t-\t-\n"
+        "cmd.inner\ts\t53\t83\t*\t-\t-\n"
+        "s9.step\ts\t150\t180\t*\t-\t-\n";
+
+    const char *bad_limits =
+        "id\tunit\tdefault\tmax\tplatform\tmode\tscope\n"
+        "phase.bound\ts\t90\t120\t*\t-\t-\n"
+        "cmd.outer\ts\t60\t90\t*\t-\t-\n"
+        "cmd.window\ts\t58\t88\t*\t-\t-\n"
+        "batch.budget\ts\t55\t85\t*\t-\t-\n"
+        "cmd.inner\ts\t55\t83\t*\t-\t-\n"
+        "s9.step\ts\t150\t180\t*\t-\t-\n";
+
+    const char *clean_cx =
+        "int a(void) { return lm_get(\"batch.budget\"); }\n"
+        "int b(void) { int timeout = 55; return timeout; }\n";
+
+    const char *clean_sites =
+        "file\tline\tval\tsnippet\ttier_or_exempt\treason\n"
+        "tools/sample.cx\t1\t55\tlm_get(\"batch.budget\")\tconverted\tuses-lm_get\n"
+        "tools/sample.cx\t2\t55\tint timeout = 55;\texempt\tfixture-exempt\n";
+
+    const char *stale_sites =
+        "file\tline\tval\tsnippet\ttier_or_exempt\treason\n"
+        "tools/sample.cx\t1\t55\tlm_get(\"batch.budget\")\tconverted\tuses-lm_get\n"
+        "tools/sample.cx\t2\t55\tint timeout = 99;\texempt\tstale-snippet\n";
+
+    const char *missing_sites =
+        "file\tline\tval\tsnippet\ttier_or_exempt\treason\n"
+        "tools/sample.cx\t1\t55\tlm_get(\"batch.budget\")\tconverted\tuses-lm_get\n";
+
+    char sroot[512], d1[1024], d2[1024], d3[1024], d4[1024];
+    if (sr_default("check-limit-family", sroot, sizeof sroot) != 0) {
+        sy_eprintf("check-limit-family: sr_default failed\n");
+        return 2;
+    }
+    sy_mkdir(sroot, 0755);
+    if (cx_fmt(d1, sizeof d1, "%s/c1-clean", sroot) ||
+        cx_fmt(d2, sizeof d2, "%s/c2-stale", sroot) ||
+        cx_fmt(d3, sizeof d3, "%s/c3-missing", sroot) ||
+        cx_fmt(d4, sizeof d4, "%s/c4-inv", sroot)) return 2;
+
+    mk_fixture(d1, base_limits, clean_sites, clean_cx);
+    mk_fixture(d2, base_limits, stale_sites, clean_cx);
+    mk_fixture(d3, base_limits, missing_sites, clean_cx);
+    mk_fixture(d4, bad_limits, clean_sites, clean_cx);
+
+    np_result r;
+    if (run_lf(d1, 1, &r) == 0) {
+        int ok = (r.rc == 0 && r.out && tx_find(r.out, r.outn, "converted=1", 11) >= 0 &&
+                  tx_find(r.out, r.outn, "exempt=1", 8) >= 0 &&
+                  tx_find(r.out, r.outn, "stale=0", 7) >= 0 &&
+                  tx_find(r.out, r.outn, "legacy_literal=0", 16) >= 0 &&
+                  tx_find(r.out, r.outn, "\tOK\n", 4) >= 0);
+        check_case("clean-gate-pass", ok, r.out ? r.out : "no-out");
+        np_free(&r);
+    } else check_case("clean-gate-pass", 0, "np_run-err");
+
+    if (run_lf(d2, 1, &r) == 0) {
+        int ok = (r.rc == 1 && r.out && tx_find(r.out, r.outn, "stale=1", 7) >= 0 &&
+                  tx_find(r.out, r.outn, "\tFAIL\n", 6) >= 0);
+        check_case("stale-row-mutation", ok, r.out ? r.out : "no-out");
+        np_free(&r);
+    } else check_case("stale-row-mutation", 0, "np_run-err");
+
+    if (run_lf(d3, 1, &r) == 0) {
+        int ok = (r.rc == 1 && r.out && tx_find(r.out, r.outn, "LIMIT_FAMILY_FINDING", 20) >= 0 &&
+                  tx_find(r.out, r.outn, "legacy_literal=1", 16) >= 0 &&
+                  tx_find(r.out, r.outn, "\tFAIL\n", 6) >= 0);
+        check_case("missing-row-gate-fail", ok, r.out ? r.out : "no-out");
+        np_free(&r);
+    } else check_case("missing-row-gate-fail", 0, "np_run-err");
+
+    if (run_lf(d3, 0, &r) == 0) {
+        int ok = (r.rc == 0 && r.out && tx_find(r.out, r.outn, "legacy_literal=1", 16) >= 0 &&
+                  tx_find(r.out, r.outn, "\tREPORT\n", 8) >= 0);
+        check_case("missing-row-report-only", ok, r.out ? r.out : "no-out");
+        np_free(&r);
+    } else check_case("missing-row-report-only", 0, "np_run-err");
+
+    if (run_lf(d4, 1, &r) == 0) {
+        int ok = (r.rc == 1 && r.out && tx_find(r.out, r.outn, "LIMIT_FAMILY_INVARIANT_FAIL", 27) >= 0);
+        check_case("invariant-violation-mutation", ok, r.out ? r.out : "no-out");
+        np_free(&r);
+    } else check_case("invariant-violation-mutation", 0, "np_run-err");
+
+    sy_printf("CHECK_LIMIT_FAMILY\tpass=%d\tfail=%d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

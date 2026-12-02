@@ -1,0 +1,459 @@
+/* tools/check-limit-family.cx -- Bound-family (60/58/55/53 -> 90/88/85/83) migration gate.
+ *
+ * Addresses all ompcdx1 rework items:
+ *   1. Scans: tools/ & tests/ .cx files, tools/flows/*.tsv (timeout_ms= AND last-col bound),
+ *      and tests/batches.tsv (column 7 budget). Read failures fail closed (rc=2).
+ *   2. String-aware comment stripping: // and /* *\/ inside string/char literals do NOT strip code.
+ *   3. Float exclusion: 60.5 is skipped as float, not misread as integer 60.
+ *   4. Contexts: bound, cx_runv_timeout/np_run/tk_run/pr_run, deadline_ms, now_ms(),
+ *      sy_deadline_in(, pf_bound_s, call_ms, timeout/timeout_s/timeout_ms, cap_seconds,
+ *      secs/seconds, _S/_MS macros, 1..N, and nanosecond 55000000000LL forms.
+ *   5. 1-to-1 per-occurrence matching by (file, line, val, snippet): each site row is consumed
+ *      at most once, so one row cannot hide another line or a second literal on the same line.
+ *   6. Closed-enum kind validation (cmd.outer|cmd.window|batch.budget|cmd.inner|exempt|converted);
+ *      'converted' checks that the exact line no longer has the old literal AND calls lm_get(
+ *      on that line (comments stripped).
+ *
+ * Usage: check-limit-family.cx [--root DIR]
+ * Marker: LIMIT_FAMILY. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+
+enum { MAX_SITES = 4096 };
+
+typedef struct {
+    char file[200];
+    int line;
+    char val[32];
+    char snippet[160];
+    char kind[32];
+    int matched;
+    int converted_ok;
+} SiteRow;
+
+static SiteRow g_sites[MAX_SITES];
+static int g_nsites;
+static int g_legacy;
+static int g_converted;
+static int g_exempt;
+static int g_stale;
+static int g_read_err;
+
+static long parse_pos_num(const char *s) {
+    if (!s || s[0] < '0' || s[0] > '9') return -1;
+    long v = 0;
+    for (int i = 0; s[i] && s[i] != '\t' && s[i] != ' ' && s[i] != '\r' && s[i] != '\n'; i++) {
+        if (s[i] == '.') break;
+        if (s[i] < '0' || s[i] > '9') return -1;
+        v = v * 10 + (long)(s[i] - '0');
+    }
+    return v;
+}
+
+static int valid_kind(const char *k) {
+    return tx_eqz(k, "cmd.outer") || tx_eqz(k, "cmd.window") ||
+           tx_eqz(k, "batch.budget") || tx_eqz(k, "cmd.inner") ||
+           tx_eqz(k, "exempt") || tx_eqz(k, "converted");
+}
+
+static int load_limits(const char *root, long *outer, long *window, long *budget,
+                       long *inner, long *pbound, long *s9_step) {
+    char p[1024];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    *outer = *window = *budget = *inner = *pbound = *s9_step = -1;
+    if (cx_fmt(p, sizeof p, "%s/build/limits.tsv", root) ||
+        sy_read_file(p, &b, &n, 1 << 20) != 0 || !b) {
+        if (b) mm_free(b);
+        return 1;
+    }
+    long pos = 0;
+    while (pos < (long)n) {
+        long e = pos;
+        char line[512];
+        while (e < (long)n && b[e] != '\n') e++;
+        long l = e - pos;
+        while (l > 0 && b[pos + l - 1] == '\r') l--;
+        if (l > 0 && l < (long)sizeof line && b[pos] != '#') {
+            mm_copy(line, (long)sizeof line, b + pos, l);
+            line[l] = 0;
+            char *t1 = strchr(line, '\t');
+            char *t2 = t1 ? strchr(t1 + 1, '\t') : 0;
+            char *t3 = t2 ? strchr(t2 + 1, '\t') : 0;
+            char *t4 = t3 ? strchr(t3 + 1, '\t') : 0;
+            if (t1 && t2 && t3 && t4) {
+                *t1 = 0;
+                char *t5 = strchr(t4 + 1, '\t');
+                if (t5) *t5 = 0;
+                if (tx_eqz(t4 + 1, "*")) {
+                    long val = parse_pos_num(t2 + 1);
+                    if (tx_eqz(line, "cmd.outer")) *outer = val;
+                    else if (tx_eqz(line, "cmd.window")) *window = val;
+                    else if (tx_eqz(line, "batch.budget")) *budget = val;
+                    else if (tx_eqz(line, "cmd.inner")) *inner = val;
+                    else if (tx_eqz(line, "phase.bound")) *pbound = val;
+                    else if (tx_eqz(line, "s9.step")) *s9_step = val;
+                }
+            }
+        }
+        pos = e < (long)n ? e + 1 : (long)n;
+    }
+    mm_free(b);
+    return 0;
+}
+
+static int load_sites(const char *root) {
+    char p[1024];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (cx_fmt(p, sizeof p, "%s/build/limit-sites.tsv", root) ||
+        sy_read_file(p, &b, &n, 2 << 20) != 0 || !b) {
+        if (b) mm_free(b);
+        return 1;
+    }
+    long pos = 0;
+    while (pos < (long)n) {
+        long e = pos;
+        char line[512];
+        while (e < (long)n && b[e] != '\n') e++;
+        long l = e - pos;
+        while (l > 0 && b[pos + l - 1] == '\r') l--;
+        if (l > 0 && l < (long)sizeof line && b[pos] != '#' &&
+            strncmp((const char *)(b + pos), "file\t", 5) != 0) {
+            if (g_nsites >= MAX_SITES) { mm_free(b); return 1; }
+            mm_copy(line, (long)sizeof line, b + pos, l);
+            line[l] = 0;
+            char *t1 = strchr(line, '\t');
+            char *t2 = t1 ? strchr(t1 + 1, '\t') : 0;
+            char *t3 = t2 ? strchr(t2 + 1, '\t') : 0;
+            char *t4 = t3 ? strchr(t3 + 1, '\t') : 0;
+            char *t5 = t4 ? strchr(t4 + 1, '\t') : 0;
+            if (!t1 || !t2 || !t3 || !t4 || !t5) { mm_free(b); return 1; }
+            *t1 = 0; *t2 = 0; *t3 = 0; *t4 = 0; *t5 = 0;
+            long lno = parse_pos_num(t1 + 1);
+            if (lno <= 0 || !valid_kind(t4 + 1)) { mm_free(b); return 1; }
+            SiteRow *r = &g_sites[g_nsites++];
+            (void)cx_fmt(r->file, sizeof r->file, "%s", line);
+            r->line = (int)lno;
+            (void)cx_fmt(r->val, sizeof r->val, "%s", t2 + 1);
+            (void)cx_fmt(r->snippet, sizeof r->snippet, "%s", t3 + 1);
+            (void)cx_fmt(r->kind, sizeof r->kind, "%s", t4 + 1);
+            r->matched = 0;
+            r->converted_ok = 0;
+        }
+        pos = e < (long)n ? e + 1 : (long)n;
+    }
+    mm_free(b);
+    return 0;
+}
+
+static int is_id_c(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+static int has_sub(const char *hay, const char *ndl) {
+    long hlen = (long)strlen(hay), nlen = (long)strlen(ndl);
+    if (nlen == 0) return 1;
+    if (nlen > hlen) return 0;
+    for (long i = 0; i <= hlen - nlen; i++) {
+        long j = 0;
+        while (j < nlen && hay[i + j] == ndl[j]) j++;
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int is_bound_context(const char *line) {
+    if (has_sub(line, "bound ") || has_sub(line, "bound\"") || has_sub(line, "pf_bound_s")) return 1;
+    if (has_sub(line, "cx_runv_timeout") || has_sub(line, "np_run") ||
+        has_sub(line, "tk_run") || has_sub(line, "pr_run")) return 1;
+    if (has_sub(line, "deadline_ms") || has_sub(line, "sy_deadline_in(") ||
+        has_sub(line, "now_ms()") || has_sub(line, "call_ms")) return 1;
+    if (has_sub(line, "timeout") || has_sub(line, "cap_seconds") ||
+        has_sub(line, "secs=") || has_sub(line, "secs =") ||
+        has_sub(line, "seconds=") || has_sub(line, "seconds =")) return 1;
+    if (has_sub(line, "#define") && (has_sub(line, "_S ") || has_sub(line, "_MS "))) return 1;
+    if (has_sub(line, "1..")) return 1;
+    return 0;
+}
+
+/* One-to-one consumption by exact (file, line, val, snippet). */
+static int match_site_occ(const char *rel, int lno, const char *val, const char *line) {
+    for (int i = 0; i < g_nsites; i++) {
+        if (!g_sites[i].matched && g_sites[i].line == lno &&
+            tx_eqz(g_sites[i].file, rel) && tx_eqz(g_sites[i].val, val) &&
+            g_sites[i].snippet[0] && has_sub(line, g_sites[i].snippet)) {
+            g_sites[i].matched = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int is_family_val(const char *num) {
+    static const char *const vals[] = {
+        "52000000000", "53000000000", "55000000000", "58000000000", "60000000000",
+        "52000", "53000", "55000", "58000", "60000",
+        "52", "53", "55", "58", "60", 0
+    };
+    for (int k = 0; vals[k]; k++) if (tx_eqz(num, vals[k])) return 1;
+    return 0;
+}
+
+static void check_line_occurrences(const char *rel, int lno, const char *line) {
+    long len = (long)strlen(line);
+    long i = 0;
+    while (i < len) {
+        if (line[i] >= '0' && line[i] <= '9' && (i == 0 || !is_id_c(line[i - 1]))) {
+            long st = i;
+            while (i < len && line[i] >= '0' && line[i] <= '9') i++;
+            long dlen = i - st;
+            /* Skip floating-point literals like 60.5 */
+            if (i < len && line[i] == '.' && i + 1 < len && line[i + 1] >= '0' && line[i + 1] <= '9') {
+                i++;
+                while (i < len && line[i] >= '0' && line[i] <= '9') i++;
+                continue;
+            }
+            while (i < len && (line[i] == 'L' || line[i] == 'l' || line[i] == 'U' || line[i] == 'u')) i++;
+            if (i < len && is_id_c(line[i])) continue;
+            if (dlen < 30) {
+                char num[32];
+                mm_copy(num, sizeof num, line + st, dlen);
+                num[dlen] = 0;
+                if (is_family_val(num) && !match_site_occ(rel, lno, num, line)) {
+                    sy_printf("LIMIT_FAMILY_FINDING\tfile=%s\tline=%d\tval=%s\tsnippet=%.80s\n", rel, lno, num, line);
+                    g_legacy++;
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+}
+
+static void check_converted_line(const char *rel, int lno, const char *clean) {
+    for (int i = 0; i < g_nsites; i++) {
+        if (tx_eqz(g_sites[i].kind, "converted") && g_sites[i].line == lno && tx_eqz(g_sites[i].file, rel)) {
+            if (has_sub(clean, "lm_get(")) g_sites[i].converted_ok = 1;
+        }
+    }
+}
+
+static void scan_cx_file(const char *full, const char *rel) {
+    if (tx_eqz(rel, "tools/limit-family.cx")) return;
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(full, &b, &n, 4 << 20) != 0 || !b) {
+        if (b) mm_free(b);
+        g_read_err++;
+        return;
+    }
+    int in_block = 0;
+    int lno = 0;
+    long pos = 0;
+    while (pos < (long)n) {
+        long e = pos;
+        char raw[1024], clean[1024];
+        lno++;
+        while (e < (long)n && b[e] != '\n') e++;
+        long l = e - pos;
+        while (l > 0 && b[pos + l - 1] == '\r') l--;
+        if (l > 0 && l < (long)sizeof raw) {
+            mm_copy(raw, (long)sizeof raw, b + pos, l);
+            raw[l] = 0;
+            /* String-aware comment stripping */
+            long ci = 0;
+            char in_q = 0;
+            for (long k = 0; k < l; ) {
+                if (in_block) {
+                    if (k + 1 < l && raw[k] == '*' && raw[k + 1] == '/') { in_block = 0; k += 2; }
+                    else k++;
+                } else if (in_q) {
+                    clean[ci++] = raw[k];
+                    if (raw[k] == '\\' && k + 1 < l) { clean[ci++] = raw[k + 1]; k += 2; continue; }
+                    if (raw[k] == in_q) in_q = 0;
+                    k++;
+                } else if (raw[k] == '"' || raw[k] == '\'') {
+                    in_q = raw[k];
+                    clean[ci++] = raw[k++];
+                } else if (k + 1 < l && raw[k] == '/' && raw[k + 1] == '/') {
+                    break;
+                } else if (k + 1 < l && raw[k] == '/' && raw[k + 1] == '*') {
+                    in_block = 1; k += 2;
+                } else {
+                    clean[ci++] = raw[k++];
+                }
+            }
+            clean[ci] = 0;
+            if (ci > 0) {
+                check_converted_line(rel, lno, clean);
+                if (is_bound_context(clean)) check_line_occurrences(rel, lno, clean);
+            }
+        }
+        pos = e < (long)n ? e + 1 : (long)n;
+    }
+    mm_free(b);
+}
+
+static void scan_flow_tsv(const char *full, const char *rel) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (sy_read_file(full, &b, &n, 1 << 20) != 0 || !b) {
+        if (b) mm_free(b);
+        g_read_err++;
+        return;
+    }
+    long pos = 0;
+    int lno = 0;
+    while (pos < (long)n) {
+        long e = pos;
+        char line[1024];
+        lno++;
+        while (e < (long)n && b[e] != '\n') e++;
+        long l = e - pos;
+        while (l > 0 && b[pos + l - 1] == '\r') l--;
+        if (l > 0 && l < (long)sizeof line && b[pos] != '#') {
+            mm_copy(line, (long)sizeof line, b + pos, l);
+            line[l] = 0;
+            if (strstr(line, "timeout_ms=") != 0) {
+                check_line_occurrences(rel, lno, line);
+            } else {
+                /* Also check last TSV column for bare family timeout (e.g. chain-preflight.tsv) */
+                char *last = strrchr(line, '\t');
+                if (last && is_family_val(last + 1)) {
+                    if (!match_site_occ(rel, lno, last + 1, line)) {
+                        sy_printf("LIMIT_FAMILY_FINDING\tfile=%s\tline=%d\tval=%s\tsnippet=%.80s\n", rel, lno, last + 1, line);
+                        g_legacy++;
+                    }
+                }
+            }
+        }
+        pos = e < (long)n ? e + 1 : (long)n;
+    }
+    mm_free(b);
+}
+
+static void scan_batches_tsv(const char *root) {
+    char p[1024];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (cx_fmt(p, sizeof p, "%s/tests/batches.tsv", root)) { g_read_err++; return; }
+    if (sy_read_file(p, &b, &n, 4 << 20) != 0 || !b) {
+        if (b) mm_free(b);
+        g_read_err++;
+        return;
+    }
+    long pos = 0;
+    int lno = 0;
+    while (pos < (long)n) {
+        long e = pos;
+        char line[1024];
+        lno++;
+        while (e < (long)n && b[e] != '\n') e++;
+        long l = e - pos;
+        while (l > 0 && b[pos + l - 1] == '\r') l--;
+        if (l > 0 && l < (long)sizeof line && b[pos] != '#') {
+            mm_copy(line, (long)sizeof line, b + pos, l);
+            line[l] = 0;
+            /* Column 7 (0-based index 6) is batch budget_s */
+            char *cur = line;
+            for (int col = 0; col < 6 && cur; col++) {
+                cur = strchr(cur, '\t');
+                if (cur) cur++;
+            }
+            if (cur) {
+                char *end = strchr(cur, '\t');
+                char bval[32];
+                long bl = end ? (long)(end - cur) : (long)strlen(cur);
+                if (bl > 0 && bl < 30) {
+                    mm_copy(bval, sizeof bval, cur, bl);
+                    bval[bl] = 0;
+                    if (is_family_val(bval) && !match_site_occ("tests/batches.tsv", lno, bval, line)) {
+                        sy_printf("LIMIT_FAMILY_FINDING\tfile=tests/batches.tsv\tline=%d\tval=%s\tsnippet=%.80s\n", lno, bval, line);
+                        g_legacy++;
+                    }
+                }
+            }
+        }
+        pos = e < (long)n ? e + 1 : (long)n;
+    }
+    mm_free(b);
+}
+
+static void walk_dir(const char *root, const char *sub) {
+    char dirp[1024];
+    if (cx_fmt(dirp, sizeof dirp, "%s/%s", root, sub)) return;
+    sy_dir_t d;
+    if (sy_dir_open(&d, dirp) != 0) { g_read_err++; return; }
+    int dr;
+    while ((dr = sy_dir_next(&d)) == 1) {
+        if (d.name_n <= 0 || d.name[0] == '.') continue;
+        char csub[1024], cfull[1024];
+        if (cx_fmt(csub, sizeof csub, "%s/%.*s", sub, (int)d.name_n, d.name) ||
+            cx_fmt(cfull, sizeof cfull, "%s/%s", root, csub)) continue;
+        sy_stat_t st;
+        if (sy_lstat(cfull, &st) != 0) { g_read_err++; continue; }
+        if (st.kind == 'd') {
+            walk_dir(root, csub);
+        } else if (st.kind == 'f' && d.name_n > 3 && memcmp(d.name + d.name_n - 3, ".cx", 3) == 0) {
+            scan_cx_file(cfull, csub);
+        } else if (st.kind == 'f' && strncmp(csub, "tools/flows/", 12) == 0 &&
+                   d.name_n > 4 && memcmp(d.name + d.name_n - 4, ".tsv", 4) == 0) {
+            scan_flow_tsv(cfull, csub);
+        }
+    }
+    if (dr < 0) g_read_err++;
+    sy_dir_close(&d);
+}
+
+int main(int argc, char **argv) {
+    const char *root = ".";
+    int report_only = 1;
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (tx_eqz(argv[i], "--report-only")) report_only = 1;
+        else if (tx_eqz(argv[i], "--gate")) report_only = 0;
+        else { sy_eprintf("LIMIT_FAMILY REFUSE unknown-arg %s\n", argv[i]); return 2; }
+    }
+    long outer, window, budget, inner, pbound, s9_step;
+    if (load_limits(root, &outer, &window, &budget, &inner, &pbound, &s9_step) != 0) {
+        sy_eprintf("LIMIT_FAMILY REFUSE unreadable-limits-tsv\n");
+        return 2;
+    }
+    if (load_sites(root) != 0) {
+        sy_eprintf("LIMIT_FAMILY REFUSE unreadable-or-invalid-limit-sites-tsv\n");
+        return 2;
+    }
+    int inv_ok = (inner > 0 && budget > inner && window > budget && outer > window && pbound >= outer &&
+                  (s9_step <= 0 || budget + 63 < s9_step));
+    if (!inv_ok) {
+        sy_printf("LIMIT_FAMILY_INVARIANT_FAIL\tinner=%ld\tbudget=%ld\twindow=%ld\touter=%ld\tphase.bound=%ld\ts9.step=%ld\ts9_node_n0=%ld\n",
+                  inner, budget, window, outer, pbound, s9_step, budget + 63);
+    }
+    walk_dir(root, "tools");
+    walk_dir(root, "tests");
+    scan_batches_tsv(root);
+    if (g_read_err > 0) {
+        sy_eprintf("LIMIT_FAMILY REFUSE scan-read-errors=%d\n", g_read_err);
+        return 2;
+    }
+    for (int i = 0; i < g_nsites; i++) {
+        if (tx_eqz(g_sites[i].kind, "exempt")) {
+            g_exempt++;
+            if (!g_sites[i].matched) g_stale++;
+        } else if (tx_eqz(g_sites[i].kind, "converted")) {
+            g_converted++;
+            /* Must NOT match old literal AND that exact line must call lm_get( */
+            if (g_sites[i].matched || !g_sites[i].converted_ok) g_stale++;
+        }
+    }
+    int ok = inv_ok && (report_only || (g_legacy == 0 && g_stale == 0));
+    sy_printf("LIMIT_FAMILY\tsites=%d\tconverted=%d\texempt=%d\tstale=%d\tlegacy_literal=%d\touter=%ld\twindow=%ld\tbudget=%ld\tinner=%ld\t%s\n",
+              g_nsites, g_converted, g_exempt, g_stale, g_legacy, outer, window, budget, inner,
+              report_only ? (inv_ok ? "REPORT" : "FAIL") : (ok ? "OK" : "FAIL"));
+    return ok ? 0 : 1;
+}
