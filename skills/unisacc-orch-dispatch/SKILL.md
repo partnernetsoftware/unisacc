@@ -21,7 +21,7 @@ description: 编排者向执行者窗口或子代理派工、并把交付落库�
 ## (2) 通用规则
 
 - 中文、无 emoji、箭头写 ->,编号写 (1)(2)。
-- 命令 55 秒内;长作业用 `sh ./unisacc.com tools/devsvc.cx -- x --bg` 加 `wait --timeout-ms`。原因:铁律 60 秒上限,留 5 秒给清理。
+- 批次默认 85 秒，命令窗口 88 秒，含后代清理最多 90 秒。长作业用 `sh ./unisacc.com tools/devsvc.cx -- x --bg` 加 `wait --timeout-ms`，各子作业沿用自己的截止。
 - 临时产物:一次性小物写 `$CLAUDE_JOB_DIR/tmp`,不写仓库 out/;每条跑检查、冷测、register、commit-own 的命令前加 `export TMPDIR=<自己的 w- 树>/.work/tmp`,让工具会话根落进自己的树。严禁往 /tmp 与 ~/.local/share/unisacc 新建仓树副本、补丁、报告或工作目录(这两处不是工作目录;/tmp 只留 tmux 与 claude 运行文件)。
 - 改仓内文件只用 devsvc `f write/edit` 或 Edit/Write,不用 sed/awk/python/perl。
 - 不用 load1 做任何判定。原因:负载不是根因,rc 2 与 REFUSE 默认当确定性缺陷。
@@ -100,7 +100,7 @@ devsvc 与 commit-own 单次最多 64 条路径。超过时先提交工具、检
 
 ### (5f) 交付前自检清单(2026-11-29,v0.1.11 到 v0.1.12 整合期 209 个提交作业的失败数据)
 
-窗口交付补丁或车道提交前,必须在自己的树里对交付路径跑提交门的只读预演,并把结果行贴进交付信封:`cx tools/precommit.cx -- --precheck PATH...`(私有索引,总时限 55 秒,至多 57 条路径,devsvc 入口 `precheck --files`)或 `cx tools/precommit-preview.cx -- --files PATH...`(内部上限较长,须拆路径分次跑)。窗口可修的阻塞类:`outfmt-prefix`、`tools-compile registry`(用 `register.cx` 产生登记行)、`R4-source-anchor`(不允许 `lint:allow`,用行为入口或测试入口)、`dup-census`(不用符号链接复制同一文件)、`whole-ambiguous`。集成者侧的类(`derive` 漂移、`lane-inputs-gen`、`tables-gen` 生成表、manifest 归属、`derived-owner-refused`)窗口看不到,交付信封须写明"需要集成者执行"的清单。改已有批次的覆盖文案时,同改 `tests/manifests/<批次>.tsv`,不手改覆盖表。交付件必须写明基线提交;集成者收件时先核基线是否等于当前 origin/main,不等则要求窗口先合并再交。后续工具 `tools/deliver-check.cx`(单元 U12-D2)会把这些步骤做成分阶段的 `DELIVER_OK` 与集成者 `APPLY` 清单,落地前以本节为准。
+窗口交付补丁或车道提交前,必须在自己的树里对交付路径跑提交门的只读预演,并把结果行贴进交付信封:`cx tools/precommit.cx -- --precheck PATH...`(私有索引,总时限取 `batch.budget` 即 85 秒,至多 57 条路径,devsvc 入口 `precheck --files`)或 `cx tools/precommit-preview.cx -- --files PATH...`(内部上限较长,须拆路径分次跑)。窗口可修的阻塞类:`outfmt-prefix`、`tools-compile registry`(用 `register.cx` 产生登记行)、`R4-source-anchor`(不允许 `lint:allow`,用行为入口或测试入口)、`dup-census`(不用符号链接复制同一文件)、`whole-ambiguous`。集成者侧的类(`derive` 漂移、`lane-inputs-gen`、`tables-gen` 生成表、manifest 归属、`derived-owner-refused`)窗口看不到,交付信封须写明"需要集成者执行"的清单。改已有批次的覆盖文案时,同改 `tests/manifests/<批次>.tsv`,不手改覆盖表。交付件必须写明基线提交;集成者收件时先核基线是否等于当前 origin/main,不等则要求窗口先合并再交。后续工具 `tools/deliver-check.cx`(单元 U12-D2)会把这些步骤做成分阶段的 `DELIVER_OK` 与集成者 `APPLY` 清单,落地前以本节为准。
 
 ## (6) 常见拦截与处置
 

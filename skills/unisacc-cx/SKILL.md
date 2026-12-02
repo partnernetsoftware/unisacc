@@ -1,6 +1,6 @@
 ---
 name: unisacc-cx
-description: 写脚本、自动化、批处理、文本与文件处理、TSV 表、子进程、测试夹具、构建胶水、小型本机服务工具时，优先用 `sh ./unisacc.com FILE.cx -- ARGS`（unisacc 自带的 .cx 方言，直接运行、不落盘），而不是 python / node / bun。覆盖：三分钟上手、python/node 惯用法到 cx 模块的迁移对照表（每条实跑）、架构规则（不直调 libc、有界 API、≤60 秒）、模块化与内存安全现状、常用工具箱、常见坑、逐步迁移路线。不适用：需要大型三方生态（numpy/pandas、浏览器、ORM、HTTP 框架）、JSON/正则/哈希表这些 cx 还没有的模块——先查 `cx/`、`ext/`、`tools/cxlib/` 有没有，没有就把缺口登记到 `build/pkg-gaps.tsv`,临时实现仍用 cx,不追加历史档案。
+description: 写脚本、自动化、批处理、文本与文件处理、TSV 表、子进程、测试夹具、构建胶水、小型本机服务工具时，优先用 `sh ./unisacc.com FILE.cx -- ARGS`（unisacc 自带的 .cx 方言，直接运行、不落盘），而不是 python / node / bun。覆盖：三分钟上手、python/node 惯用法到 cx 模块的迁移对照表（每条实跑）、架构规则（不直调 libc、有界 API、单命令最多 90 秒）、模块化与内存安全现状、常用工具箱、常见坑、逐步迁移路线。不适用：需要大型三方生态（numpy/pandas、浏览器、ORM、HTTP 框架）、JSON/正则/哈希表这些 cx 还没有的模块——先查 `cx/`、`ext/`、`tools/cxlib/` 有没有，没有就把缺口登记到 `build/pkg-gaps.tsv`,临时实现仍用 cx,不追加历史档案。
 ---
 
 # unisacc + .cx：把脚本从 python/node/bun 换过来
@@ -171,7 +171,7 @@ cleaned dir=0
 - **不写平台 `#if`**（`__linux__`、`_WIN32`、`__x86_64__`…），**不写 `__syscallN`**：差异只放 L0 的 `sy_*_os` 静态助手或表（棘轮 `tests/cxplatform.cx`）。
 - **有界 API**：不用 `strcpy/strcat/sprintf/gets`（`tests/cxapis.cx`）；不丢弃 `snprintf/strncpy/memcpy` 的返回值去做可随输入变长的截断写入（`tests/cxtrunc.cx`）；复制用 `mm_copy(dst,dcap,src,n)`、`tx_copy(dst,cap,src,n)`。
 - **临时目录**：mkdtemp 语义（原子、0700、不可预测名）；不用 pid 命名；清理只删确切路径，禁用通配符 `rm -rf $DIR/*`。
-- **每条命令及其子进程 ≤60 秒**：子进程用 `cx_runv_timeout`/`np_run` 给 deadline；超时清理整棵树（`sys.process` → `sy_kill_tree`）。不用 `sleep` 轮询等；等待要有总 deadline 和次数上限。
+- **每条命令含后代清理最多 90 秒**。从 `build/limits.tsv` 选适用档，子进程用 `cx_runv_timeout` 或 `np_run` 传剩余时限。超时用 `sy_kill_tree` 清理整棵树。等待要有总截止和次数上限。
 - **管道**：`cmd | head` 吞掉 `cmd` 的退出码；判断上游失败用 `set -o pipefail`，或让程序自己读完再截断。
 - **编译行为差异进表**：事实表 → 生成器（`--check`）→ 网；不在 `drive.cx`/`host.cx` 写特判。`kernel/` 是生成物，禁止手改。
 - **十三个棘轮一次跑完**：`sh ./unisacc.com tools/ratchets.cx`，末行 `RATCHETS ok=N fail=0`。工具行数不设上限,新增工具须带 `check-*.cx` 并登记批次。
@@ -242,7 +242,7 @@ other_still=1
 
 ## 7. 逐步迁移路线
 
-**先换**（收益高、风险低）：① 一次性文本/TSV 处理与报表（`tx_fields` + `sb_*`）；② 测试夹具生成与 golden 比对（`cx_read` + `mm_same`，本文的 check 就是）；③ 构建胶水与子进程编排（`sy_run`/`cx_runv_timeout`，天然带 60 秒 deadline）。
+先换 (1) 一次性文本和 TSV 处理与报表（`tx_fields`、`sb_*`）。(2) 测试夹具生成与 golden 比对（`cx_read`、`mm_same`）。(3) 构建胶水与子进程编排（`sy_run`、`cx_runv_timeout`），按适用档传入截止。
 
 **验收 = 行为等价对照**：同一输入分别喂旧脚本与新 `.cx`，stdout、stderr、退出码、产物逐字节比较（`cmp`/`sha256sum`），对照至少覆盖正例、空输入、坏输入三类；对照通过后旧脚本移到 `archive/` 并在 `prd_mempalace.md` 记一行，不删历史。
 
