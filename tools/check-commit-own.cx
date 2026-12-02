@@ -23,6 +23,14 @@
 
 static int failed;
 static char base[4096];   /* sy_tmpdir()/check-commit-own-PID: the throwaway clone's parent */
+static const char *derive_sources[] = {
+    "tools/derive.cx", "tools/tables-gen.cx", "tools/doc-links-gen.cx",
+    "tools/batch-times.cx", "tests/daily-compile-smoke.cx", "tools/tool-index.cx",
+    "tools/derived-query.cx", "tools/links-gen.cx", "tools/batch-packages-gen.cx",
+    "tools/fixture-gate-tool.cx",
+};
+#define CO_DERIVE_IMAGES ((int)(sizeof derive_sources / sizeof derive_sources[0]))
+static char **derive_images;
 static void ck(int ok, const char *name) { if (ok) sy_printf("PASS\tcheck-commit-own.%s\n", name); else { failed++; sy_printf("FAIL\tcheck-commit-own.%s\n", name); } }
 static void die(const char *s) { sy_eprintf("check-commit-own: REFUSE %s\n", s); sy_exit(2); }
 
@@ -407,6 +415,43 @@ static void prepare_materialized_catalog(int publish){
     if(sh(script,out,sizeof out))die("catalog-baseline");
     if(publish){if(cx_fmt(script,sizeof script,"cd %s/clone && sh ./unisacc.com tools/links-gen.cx -- --write",base)||sh(script,out,sizeof out))die("catalog-explicit-links");}
 }
+/* Only the private derive slot and the fixture's explicit result queries dispatch to images.
+ * Keep the real APE for the separate devsvc compile/gate paths and all non-derive fixtures. */
+static void install_derive_fixture_launcher(void) {
+    char dir[4400], driver[4400], ape[4400], text[4096];
+    if (cx_fmt(dir, sizeof dir, "%s/clone", base) ||
+        cx_fmt(driver, sizeof driver, "%s/derive-launch", dir) ||
+        cx_fmt(ape, sizeof ape, "%s/unisacc.com", dir)) die("derive-launch-path");
+    FILE *fp = fopen(driver, "w");
+    if (!fp) die("derive-launch-open");
+    if (fputs("#!/bin/sh\n"
+              "case \"$1\" in\n", fp) < 0) die("derive-launch-write");
+    for (int i = 0; i < CO_DERIVE_IMAGES; i++) {
+        char key[48];
+        if (cx_fmt(key, sizeof key, "COMMIT_GATE_DERIVE_IMAGE_%d", i) ||
+            sy_setenv(key, derive_images[i], 1) ||
+            (tx_eqz(derive_sources[i], "tools/batch-packages-gen.cx") &&
+             sy_setenv("PCG_PACKAGES_TOOL", derive_images[i], 1)) ||
+            fprintf(fp, "  %s) image=\"${%s:?}\" ;;\n", derive_sources[i], key) < 0)
+            die("derive-launch-image");
+    }
+    if (fputs("  *) printf 'REFUSE\\tCOMMIT_OWN_DERIVE_FIXTURE\\treason=unknown-tool\\ttool=%s\\n' \"$1\" >&2; exit 2 ;;\n"
+              "esac\n"
+              "[ \"$2\" = -- ] || exit 2\n"
+              "shift 2\nexec \"$image\" \"$@\"\n", fp) < 0 || fclose(fp))
+        die("derive-launch-write");
+    const char *shim = "#!/bin/sh\n"
+        "if [ \"${COMMIT_GATE_DERIVE_QUERY:-}\" = 1 ]; then exec sh \"${COMMIT_GATE_DERIVE_LAUNCH:?}\" \"$@\"; fi\n"
+        "case \"$PWD\" in\n"
+        "  */commit-own-d*.root) if [ \"${UNISACC_DEVMETA_DIR:-}\" = \"$PWD/.devsvc\" ]; then\n"
+        "    exec sh \"${COMMIT_GATE_DERIVE_LAUNCH:?}\" \"$@\"\n"
+        "  fi ;;\n"
+        "esac\n"
+        "exec sh \"${COMMIT_GATE_FIXTURE_PRODUCT:?}\" \"$@\"\n";
+    if (cx_fmt(text, sizeof text, "%s", shim) || sy_unlink(ape) ||
+        sy_write_atomic(ape, text, strlen(text), 0700) ||
+        sy_setenv("COMMIT_GATE_DERIVE_LAUNCH", driver, 1)) die("derive-launch-install");
+}
 static void case_derive(int part) {
     if(part==0||part==2)prepare_materialized_catalog(0);
     /* the product's -run cache is keyed by path: with the clone's own copy of unisacc.com every generator compiled
@@ -415,7 +460,9 @@ static void case_derive(int part) {
        stays warm as it does in the shared checkout) */
     {   char o[256], s[9000], r[4096];
         if (sy_cwd(r, sizeof r) < 0) die("cwd");
-        if (!cx_fmt(s, sizeof s, "rm -f %s/clone/tools/on-change.cx; cd %s/clone && for f in unisacc.com unisacc.com.ape.sha256 unisacc.com.build.json; do [ -e %s/$f ] && ln -sf %s/$f $f; done; true", base, base, r, r, 0)) sh(s, o, sizeof o); }
+        if (cx_fmt(s, sizeof s, "rm -f %s/clone/tools/on-change.cx; cd %s/clone && for f in unisacc.com unisacc.com.ape.sha256 unisacc.com.build.json; do [ -e %s/$f ] && ln -sf %s/$f $f; done; true", base, base, r, r, 0) ||
+            sh(s, o, sizeof o)) die("derive-product-link"); }
+    if (derive_images && (part == 1 || part == 3)) install_derive_fixture_launcher();
     if (part == 0)
     s2_want("printf '/* tools/zz-dt.cx -- zz derive fixture tool */\\nint main(void){return 0;}\\n' > tools/zz-dt.cx; "
             "printf 'zzforeigndt\\tforeign row\\n' >> build/tool-index.tsv; "
@@ -423,12 +470,15 @@ static void case_derive(int part) {
             "echo HEAD; git show HEAD:build/tool-index.tsv | grep -c '^zz-dt.cx'; git show --name-only --format= HEAD | grep -c '^build/tool-index.tsv'; "
             "git show HEAD:build/tool-index.tsv | grep -c zzforeigndt; echo WORK; grep -c zzforeigndt build/tool-index.tsv; grep -c '^zz-dt.cx' build/tool-index.tsv; echo END",
             "RC=0\n1\nHEAD\n1\n1\n0\nWORK\n1\n1\nEND", "derive-tool-index-same-commit-foreign-kept");
-    /* reg-prep (part 3): the same set with --dry-run.  It asserts the derive pass on its own (rc 0, stage ok, the
-       links and batch-packages files derived, HEAD unchanged) and leaves the derive slot's -run cache warm: a group
-       killed at its bound mid-compile stores nothing, so the cold pass (derive.cx 10 s, tables-gen 6 s,
-       batch-packages-gen 24.7 s) never became warm while reg ran alone.  reg (part 1) then runs the real commit
-       (measured 48 s warm); the batch list runs reg-prep first. */
-#define CO_DR_SETUP CO_MK "mk zzdr; extra=$(cat fixture-zzdr.out); "
+    /* Two independent cases: dry-run proves identical HEAD; real run proves the commit and
+       live query projections. Registered native preparation stores executables, never a verdict. */
+/* The query-only control starts with neither derived table materialized, even if the
+ * host checkout tracks a historical build/links.tsv. Change only the throwaway clone. */
+#define CO_DR_SETUP CO_MK "git rm -q --ignore-unmatch -- build/links.tsv build/batch-packages.tsv || exit 2; " \
+    "if ! git diff --cached --quiet; then git commit -qm query-only-baseline || exit 2; fi; " \
+    "if [ -n \"${COMMIT_GATE_DERIVE_LAUNCH:-}\" ]; then " \
+    "sh \"$COMMIT_GATE_DERIVE_LAUNCH\" tools/fixture-gate-tool.cx -- --fixture-batch zzdr commit-own > fixture-zzdr.out || exit 2; " \
+    "else mk zzdr; fi; extra=$(cat fixture-zzdr.out); app=${COMMIT_GATE_DERIVE_LAUNCH:-./unisacc.com}; "
     if (part == 3)
     s2_want(CO_DR_SETUP "H0=$(git rev-parse HEAD); " CO_RUN "-m dr --registered zzdr $extra --whole tools/check-zzdr.cx --whole tests/tools-compile-sources.tsv --derive --dry-run > dp.out 2>&1; echo RC=$?; "
             "grep -c 'COMMIT_OWN_DERIVE.rc=0.stage=ok' dp.out; grep -c '^DERIVED.build/links.tsv' dp.out; grep -c '^DERIVED.build/batch-packages.tsv' dp.out; "
@@ -436,9 +486,9 @@ static void case_derive(int part) {
             "RC=0\n1\n0\n0\nSAMEHEAD\nEND", "derive-registered-dry-run-derives-commits-nothing");
     if (part == 1)
     s2_want(CO_DR_SETUP CO_RUN "-m dr --registered zzdr $extra --whole tools/check-zzdr.cx --whole tests/tools-compile-sources.tsv --derive > dr.out 2>&1; echo RC=$?; "
-            "echo HEAD; sh ./unisacc.com tools/derived-query.cx -- links 2>/dev/null | grep -q zzdr && echo 1 || echo 0; "
-            "sh ./unisacc.com tools/derived-query.cx -- links --check >/dev/null 2>&1 && echo 1 || echo 0; "
-            "git show HEAD:tests/batches.tsv > head-registry.tsv && sh ./unisacc.com tools/batch-packages-gen.cx -- --query --registry head-registry.tsv --row zzdr | grep -c zzdr; "
+            "echo HEAD; COMMIT_GATE_DERIVE_QUERY=1 sh \"$app\" tools/derived-query.cx -- links 2>/dev/null | grep -q zzdr && echo 1 || echo 0; "
+            "COMMIT_GATE_DERIVE_QUERY=1 sh \"$app\" tools/derived-query.cx -- links --check >/dev/null 2>&1 && echo 1 || echo 0; "
+            "git show HEAD:tests/batches.tsv > head-registry.tsv && sh \"$app\" tools/batch-packages-gen.cx -- --query --registry head-registry.tsv --row zzdr | grep -c zzdr; "
             "git ls-tree HEAD build/links.tsv | wc -l; git ls-tree HEAD build/batch-packages.tsv | wc -l; echo END",
             "RC=0\nHEAD\n1\n1\n1\n0\n0\nEND", "derive-registered-links-and-packages-same-commit");
     if (part == 2) {
@@ -535,14 +585,23 @@ int main(int argc, char **argv) {
     char out[8192];
     const char *g = co_group(argc, argv);
     char prep[2048], clone[4400];
-    {   int i;
-        for (i = 1; i < argc; i++)
-            if (!strcmp(argv[i], "--devsvc")) {
-                if (i + 1 >= argc || argv[i + 1][0] != '/' || sy_exists(argv[i + 1]) != 1)
-                    die("unusable --devsvc path");
-                (void)sy_setenv("DEVSVC_SELF_BIN", argv[i + 1], 1);
-                i++;
-            } }
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--devsvc")) {
+            if (++i >= argc || argv[i][0] != '/' || sy_exists(argv[i]) != 1 ||
+                sy_setenv("DEVSVC_SELF_BIN", argv[i], 1)) die("unusable --devsvc path");
+        } else if (tx_eqz(argv[i], "--derive-images")) {
+            if (derive_images || argc - i - 1 != CO_DERIVE_IMAGES ||
+                !g || (!tx_eqz(g, "derive-reg") && !tx_eqz(g, "derive-reg-prep")))
+                die("derive-image-inventory");
+            derive_images = argv + i + 1;
+            for (int j = 0; j < CO_DERIVE_IMAGES; j++) {
+                sy_stat_t st;
+                if (derive_images[j][0] != '/' || sy_stat(derive_images[j], &st) < 0 ||
+                    st.kind != 'f' || !(st.mode & 0111)) die("derive-image-path");
+            }
+            break;
+        }
+    }
     ensure_self_bin();
     if (cx_fmt(base, sizeof base, "%s/check-commit-own-%d", sy_tmpdir(), (int)sy_pid()) || cx_fmt(clone, sizeof clone, "%s/clone", base)) die("path");
     if (cx_fmt(prep, sizeof prep, "rm -rf %s && mkdir -p %s && git clone -q --local . %s && "
