@@ -3,6 +3,7 @@
  *
  *   sh ./unisacc.com tools/check-precommit-gates.cx -- --cases na|reuse|toolsreg-a|toolsreg-b|toolsreg-c|toolsreg-d   (six batches, each measured under 35 s)
  *   sh ./unisacc.com tools/check-precommit-gates.cx -- --cases toolsreg   (toolsreg-a, -b and -c in one run; not a batch)
+ *   The registered toolsreg-c batch passes --precommit-tool with its prepared executable.
  *   sh ./unisacc.com tools/check-precommit-gates.cx -- --bench before|after  (a measurement, not a batch)
  *
  * Fixture: a fixed private copy ~/.cache/unisacc/check-precommit-gates/fx-GROUP (git archive HEAD, the working
@@ -37,7 +38,7 @@
 #define PCG_BASE_CO "b94d1a83a2"    /* tools/commit-own.cx before the reuse record */
 #define T "\t"
 #define PCG_MK "mk(){ sh \"$COMMIT_GATE_FIXTURE_PRODUCT\" \"$COMMIT_GATE_FIXTURE_SOURCE\" -- --fixture-batch \"$1\" precommit > \"fixture-$1.out\"; }; "
-#define PCG_RUN "pcg_run(){ tool=$1; shift; if [ -n \"${DEVSVC_SELF_BIN:-}\" ] && [ -x \"$DEVSVC_SELF_BIN\" ]; then \"$DEVSVC_SELF_BIN\" run --local --quiet \"$tool\" -- \"$@\"; else sh ./unisacc.com \"$tool\" -- \"$@\"; fi; }; "
+#define PCG_RUN "pcg_run(){ tool=$1; shift; if [ \"$tool\" = tools/precommit.cx ] && [ -n \"${PCG_PRECOMMIT_TOOL:-}\" ]; then \"$PCG_PRECOMMIT_TOOL\" \"$@\"; elif [ -n \"${DEVSVC_SELF_BIN:-}\" ] && [ -x \"$DEVSVC_SELF_BIN\" ]; then \"$DEVSVC_SELF_BIN\" run --local --quiet \"$tool\" -- \"$@\"; else sh ./unisacc.com \"$tool\" -- \"$@\"; fi; }; "
 
 static int failed;
 static double batch_hard_at;
@@ -110,6 +111,7 @@ static void consume_ready(void) {
 }
 
 static void ensure_self_bin(void) {
+    if (sy_env("PCG_PRECOMMIT_TOOL")) return;
     const char *cur = sy_env("DEVSVC_SELF_BIN");
     char out[1024], key[21], cmd[1024];
     if (cur && cur[0] == '/' && sy_exists(cur) == 1) return;
@@ -315,7 +317,11 @@ static void group_toolsreg(int part) {
         return;
     }
     if (cx_fmt(c, sizeof c, PCG_RUN "%s%s%s", part >= 2 ? preb : sa, part == 0 || part == 2 ? sr : "", part == 0 || part == 3 ? sb : "")) die("script");
-    sh(c, out, sizeof out, 1);
+    int script_rc = sh(c, out, sizeof out, 1);
+    if (part == 3 && script_rc == 124) {
+        sy_printf("%s", out);
+        die("toolsreg-c-step-deadline");
+    }
     if (part == 0 || part == 1) {
         ck(has(out, "ARC=1\n") && has(out, "AMSG=1\n"), "toolsreg.added-unregistered-refused-by-name");
         ck(has(out, "AHINT=") && !has(out, "AHINT=0\n"), "toolsreg.blocked-hint-names-register-tool");
@@ -924,6 +930,7 @@ static void group_canary_cxlib(int prepared) {
 }
 
 int main(int argc, char **argv) {
+    if (sy_unsetenv("PCG_PRECOMMIT_TOOL")) die("prepared precommit environment");
     double inherited_at, now = be_now();
     const char *why = 0;
     int inherited = be_deadline(&inherited_at, &why);
@@ -997,12 +1004,20 @@ int main(int argc, char **argv) {
         else sy_printf("PREPARED\tfixture=%s\ttool=%s\tno-test-result\n", argv[2], argv[3]);
         unlock(); return prepared_rc;
     }
-    const char *group = 0, *bn = 0; int a, prepared=0; long t0 = sy_now_ms();
+    const char *group = 0, *bn = 0, *precommit_tool = 0; int a, prepared=0; long t0 = sy_now_ms();
     for (a = 1; a < argc; a++) {
         if (tx_eqz(argv[a], "--cases") && a + 1 < argc) group = argv[++a];
         else if (tx_eqz(argv[a], "--bench") && a + 1 < argc) bn = argv[++a];
+        else if (tx_eqz(argv[a], "--precommit-tool") && a + 1 < argc) precommit_tool = argv[++a];
         else if (tx_eqz(argv[a], "--prepared")) prepared=1;
         else { sy_eprintf("check-precommit-gates: usage: check-precommit-gates.cx [-- --cases na|canary-cxlib|reuse|toolsreg|toolsreg-a|toolsreg-b|toolsreg-c|toolsreg-d|pc|all | --bench before|after]\n"); return 2; }
+    }
+    if (precommit_tool) {
+        sy_stat_t st;
+        if (!group || !tx_eqz(group, "toolsreg-c") || precommit_tool[0] != '/' ||
+            sy_stat(precommit_tool, &st) || st.kind != 'f' || access(precommit_tool, X_OK) != 0 ||
+            sy_setenv("PCG_PRECOMMIT_TOOL", precommit_tool, 1))
+            die("invalid prepared precommit tool");
     }
     if (bn && (tx_eqz(bn, "before") || tx_eqz(bn, "after"))) { setup("bench",prepared); bench(bn); unlock(); return 0; }
     if (!group || tx_eqz(group, "all")) {
