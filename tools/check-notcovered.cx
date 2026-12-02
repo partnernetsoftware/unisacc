@@ -1,14 +1,17 @@
 /* tools/check-notcovered.cx -- re-measure every measured row of tests/notcovered.tsv.
  *
- *   sh ./unisacc.com tools/check-notcovered.cx [-- --par N]
+ *   sh ./unisacc.com tools/check-notcovered.cx [-- --par N --launcher PATH]
  *
  * For each row whose measured column is ACCEPT or REJECT, each repro named in its repro column
- * (tests/notcovered-cases/NAME.cx) is compiled and run once with the installed product, all repros in one
- * devsvc flow (default --par 8, each node under the flow's own 60 s bound).  A repro agrees with
+ * (tests/notcovered-cases/NAME.cx) is compiled and run once with the layout's product.
+ * The direct runner starts up to --par N repros per wave (default 8). Each child
+ * owns its process group and has a deadline no later than the 47 s run deadline.
+ * Every in-flight deadline is swept without blocking on another child.
+ * A repro agrees with
  *   REJECT  when the run exits nonzero (not 124/125: a timeout or a refused node is not a rejection) and the
  *           first remaining nonblank stderr line names an error ("error" or "reject");
  *   ACCEPT  when the run exits 0 with empty remaining stderr.
- * Read the flow's per-node stderr and exclude only compiler legacy-pragma warnings.
+ * Read each child's separate stderr file and exclude only compiler legacy-pragma warnings.
  * A row passes when all its repros agree.  UNMEASURED rows are counted, never run and never PASS.
  * Prints PASS|FAIL notcovered.ROW-MESSAGE lines and ends with
  *   CHECK_NOTCOVERED<TAB>passed=P<TAB>failed=F<TAB>unmeasured=U<TAB>repros=R<TAB>run=DIR<TAB>elapsed_ms=T
@@ -26,8 +29,13 @@
 #pragma unisa use mem.bytes
 
 #define MAXP 200
+#define MAX_PAR 32
+#define REPRO_MS 15000
+#define RUN_MS 47000
+#define REAP_MS 500
 static char *pn[MAXP]; static int prc[MAXP], pdone[MAXP], perr0[MAXP], pfirst_err[MAXP], np;
 static char rundir[1200];
+static const char *launcher;
 
 static int field(const char *s, long n, int f, const char **fs, long *fn) {
     long a = 0, i; int c = 0;
@@ -38,7 +46,15 @@ static int repro_ix(const char *s, long n, int add) {
     int i;
     for (i = 0; i < np; i++) if ((long)tx_len(pn[i], 200) == n && mm_same(pn[i], s, n)) return i;
     if (!add || np >= MAXP || n <= 0 || n > 120) return -1;
-    pn[np] = mm_alloc(n + 1); mm_copy(pn[np], n + 1, s, n); pn[np][n] = 0; prc[np] = -1; pdone[np] = 0;
+    for (long k = 0; k < n; k++) {
+        char c = s[k];
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && c != '_' && c != '-') return -1;
+    }
+    pn[np] = mm_alloc(n + 1);
+    if (!pn[np] || mm_copy(pn[np], n + 1, s, n)) return -1;
+    pn[np][n] = 0;
+    prc[np] = -1;
     return np++;
 }
 static int has(const char *h, long hn, const char *s) {
@@ -112,84 +128,379 @@ static int agrees(int i, int want) {
     if (want) return prc[i] != 0 && prc[i] != 124 && prc[i] != 125 && pfirst_err[i];
     return prc[i] == 0 && perr0[i];
 }
+typedef struct {
+    const char *message, *status, *repros;
+    long message_len, status_len, repros_len;
+} NcRow;
+
+static int shard_number(const char **input) {
+    const char *p = *input;
+    int n = 0;
+    if (*p < '1' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + (*p++ - '0');
+        if (n > MAXP) return 0;
+    }
+    *input = p;
+    return n;
+}
+
+static int parse_shard(const char *arg, int *shard, int *total) {
+    int k = shard_number(&arg);
+    if (!k || *arg != '/') return 0;
+    arg++;
+    int n = shard_number(&arg);
+    if (!n || *arg || k > n) return 0;
+    *shard = k;
+    *total = n;
+    return 1;
+}
+
+/* Parse and partition once. Scheduling the repros and judging them both consume
+ * the same measured rows. The ordinal advances only for measured rows. */
+static int select_rows(const char *table, long len, int shard, int total,
+                       NcRow *rows, int *unmeasured) {
+    int measured = 0, used = 0;
+    *unmeasured = 0;
+    for (long at = 0; at < len;) {
+        long end = at;
+        while (end < len && table[end] != '\n') end++;
+        if (at > 0 && end > at) {
+            const char *line = table + at;
+            long width = end - at;
+            NcRow row;
+            if (!field(line, width, 0, &row.message, &row.message_len) ||
+                !field(line, width, 5, &row.status, &row.status_len) ||
+                !field(line, width, 6, &row.repros, &row.repros_len)) return -1;
+            if (tx_same(row.status, row.status_len, "UNMEASURED", 10)) (*unmeasured)++;
+            else if (measured++ % total == shard - 1) rows[used++] = row;
+        }
+        at = end + 1;
+    }
+    return used;
+}
+
+static int shard_fixture(const char *table, long len, NcRow *all, int capacity) {
+    NcRow *left = mm_alloc((size_t)capacity * sizeof *left);
+    NcRow *right = mm_alloc((size_t)capacity * sizeof *right);
+    if (!left || !right) {
+        mm_free(left); mm_free(right);
+        return 1;
+    }
+    int ua, ub, uc, ai = 0, bi = 0;
+    int n = select_rows(table, len, 1, 1, all, &ua);
+    int a = select_rows(table, len, 1, 2, left, &ub);
+    int b = select_rows(table, len, 2, 2, right, &uc);
+    int ok = n > 1 && a > 0 && b > 0 && a + b == n && ua == ub && ua == uc;
+    for (int i = 0; ok && i < n; i++) {
+        int in_a = ai < a && all[i].message == left[ai].message;
+        int in_b = bi < b && all[i].message == right[bi].message;
+        if (in_a == in_b) ok = 0;
+        ai += in_a;
+        bi += in_b;
+    }
+    ok = ok && ai == a && bi == b;
+    printf("%s\tnotcovered.shards-disjoint-union-all\tmeasured=%d\tshard_1=%d\tshard_2=%d\tunmeasured=%d\n",
+           ok ? "PASS" : "FAIL", n, a, b, ua);
+    mm_free(left); mm_free(right);
+    return !ok;
+}
+
+static int repro_output(char *path, size_t cap, const char *name, const char *ext) {
+    return cx_fmt(path, cap, "%s/res/%s.%s", rundir, name, ext);
+}
+
+static int start_child(char **argv, int out, int err, long deadline, sy_child_t *child) {
+    sy_spawn_t opts;
+    sy_spawn_init(&opts);
+    opts.argv = argv;
+    opts.in_fd = SY_STDIO_NULL;
+    opts.out_fd = out;
+    opts.err_fd = err;
+    opts.pgroup = -1;
+    opts.deadline_ms = deadline;
+    return sy_proc_spawn(&opts, child);
+}
+
+static int start_repro(int i, long until, sy_child_t *child) {
+    char src[180], out_path[1500], err_path[1500];
+    if (cx_fmt(src, sizeof src, "tests/notcovered-cases/%s.cx", pn[i]) ||
+        repro_output(out_path, sizeof out_path, pn[i], "out") ||
+        repro_output(err_path, sizeof err_path, pn[i], "err")) return -1;
+    int out = sy_open(out_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (out < 0) return -1;
+    int err = sy_open(err_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (err < 0) { sy_close(out); return -1; }
+    char *argv[] = {"sh", (char *)launcher, src, "--", 0};
+    long left = until - sy_now_ms();
+    int rc = left > 0 ? start_child(argv, out, err, left < REPRO_MS ? left : REPRO_MS, child) : -1;
+    sy_close(err);
+    sy_close(out);
+    return rc;
+}
+
+typedef struct {
+    sy_child_t child;
+    int active, rc, pgid;
+    long killed_at, reaped_at;
+} NcChild;
+
+static int kill_group(int pgid) {
+    int rc = sy_killpg(pgid, SIGKILL);
+    return rc == 0 || rc == -ESRCH;
+}
+
+static void stop_child(NcChild *job, long now, int rc) {
+    job->rc = kill_group(job->pgid) ? rc : 125;
+    job->killed_at = now;
+}
+
+static int sweep_children(NcChild *jobs, int count, long until) {
+    for (;;) {
+        int active = 0;
+        long now = sy_now_ms();
+        for (int k = 0; k < count; k++) {
+            NcChild *job = &jobs[k];
+            if (!job->active) continue;
+            long deadline = job->child.deadline_at_ms;
+            if (deadline > until) deadline = until;
+            sy_exit_t status;
+            int ready = sy_proc_try_wait(&job->child, &status);
+            if (ready == 1) {
+                job->reaped_at = sy_now_ms();
+                if (!job->killed_at) job->rc = job->reaped_at > deadline ? 124 : sy_exit_code(&status);
+                if (!kill_group(job->pgid)) job->rc = 125;
+                job->active = 0;
+                sy_proc_close(&job->child);
+                continue;
+            }
+            active++;
+            if (job->killed_at) continue;
+            if (ready < 0 && ready != -EINTR) stop_child(job, now, 125);
+            else if (now >= deadline) stop_child(job, now, 124);
+        }
+        if (!active) return 0;
+        if (now >= until + REAP_MS) return 1;
+        sy_sleep_ms(5);
+    }
+}
+
+static void collect_repro(int i, int rc) {
+    prc[i] = rc;
+    char path[1500];
+    unsigned char *diagnostic = 0;
+    int64_t bytes = 0;
+    if (repro_output(path, sizeof path, pn[i], "err") ||
+        sy_read_file(path, &diagnostic, &bytes, 16L << 20)) {
+        fprintf(stderr, "check-notcovered: cannot read stderr for %s\n", pn[i]);
+        return;
+    }
+    stderr_contract((const char *)diagnostic, bytes, &perr0[i], &pfirst_err[i]);
+    mm_free(diagnostic);
+    pdone[i] = 1;
+}
+
+static int run_repros(int par, long until) {
+    char out[1500];
+    if (sy_mkdtemp(sy_tmpdir(), "check-notcovered-", rundir, sizeof rundir) ||
+        cx_fmt(out, sizeof out, "%s/res", rundir) || sy_mkdir(out, 0700)) return 1;
+    int survived = 0;
+    for (int at = 0; at < np && !survived && sy_now_ms() < until; at += par) {
+        NcChild children[MAX_PAR] = {0};
+        int count = np - at;
+        if (count > par) count = par;
+        for (int k = 0; k < count; k++) {
+            children[k].rc = 125;
+            children[k].active = !start_repro(at + k, until, &children[k].child);
+            if (children[k].active) children[k].pgid = children[k].child.h;
+        }
+        survived = sweep_children(children, count, until);
+        for (int k = 0; k < count; k++)
+            if (children[k].reaped_at) collect_repro(at + k, children[k].rc);
+    }
+    for (int i = 0; i < np; i++) {
+        const char *state = !pdone[i] ? "fail" : prc[i] == 124 ? "timeout" : prc[i] ? "fail" : "ok";
+        printf("NODE\t%s\t%s\trc=%d\n", pn[i], state, pdone[i] ? prc[i] : 125);
+    }
+    if (survived) fprintf(stderr, "check-notcovered: child-reap-deadline\n");
+    return survived ? -1 : 0;
+}
+
+static int wait_fixture_pid(int pid, long until) {
+    int signal = 0, rc;
+    do {
+        rc = sy_wait_status(pid, 1, 0, 0, &signal);
+        if (rc == pid) return signal == SIGKILL;
+        if (rc < 0 && rc != -EINTR) return 0;
+        sy_sleep_ms(5);
+    } while (sy_now_ms() < until);
+    return 0;
+}
+
+static int fixture_pid(const char *path, long until) {
+    do {
+        size_t n = 0;
+        char *pid_text = cx_read(path, &n);
+        long value = pid_text && n ? tx_atol(pid_text) : 0;
+        mm_free(pid_text);
+        if (value > 1 && value <= 2147483647) return (int)value;
+        sy_sleep_ms(5);
+    } while (sy_now_ms() < until);
+    return -1;
+}
+
+static int fixture_start(NcChild *job, char **argv, int deadline) {
+    job->active = !start_child(argv, SY_STDIO_NULL, SY_STDIO_NULL, deadline, &job->child);
+    if (job->active) job->pgid = job->child.h;
+    return job->active;
+}
+
+static int deadline_fixture(void) {
+    char dir[1200], path[1300];
+    if (sy_child_subreaper() || sy_mkdtemp(sy_tmpdir(), "notcovered-deadline-", dir, sizeof dir) ||
+        cx_fmt(path, sizeof path, "%s/grandchild", dir)) return 1;
+    char *peer[] = {"sh", "-c", "sleep 1", 0};
+    char *hung[] = {"sh", "-c", "sleep 4 & printf '%s\\n' \"$!\" > \"$1\"; wait", "notcovered-fixture", path, 0};
+    NcChild children[2] = {0};
+    fixture_start(&children[0], peer, 2500);
+    fixture_start(&children[1], hung, 400);
+    int direct = children[1].active ? children[1].child.pid : -1;
+    int ok = children[0].active && children[1].active;
+    int grandchild = ok ? fixture_pid(path, sy_now_ms() + 200) : -1;
+    int same_group = grandchild > 1 && sy_getpgid(grandchild) == direct;
+    int reaped = !sweep_children(children, 2, sy_now_ms() + 2500);
+    /* Even a real-looking error from a timed-out repro must not satisfy REJECT. */
+    pdone[0] = pfirst_err[0] = 1;
+    prc[0] = children[1].rc;
+    int deadline_ok = ok && reaped && children[0].rc == 0 && children[1].rc == 124 &&
+        children[1].killed_at > 0 && children[1].killed_at < children[0].reaped_at &&
+        !agrees(0, 1);
+    int no_survivor = same_group && wait_fixture_pid(grandchild, sy_now_ms() + REAP_MS) &&
+        sy_signal(direct, 0) == -ESRCH && sy_signal(grandchild, 0) == -ESRCH;
+    if (same_group && !no_survivor) {
+        (void)sy_signal(grandchild, SIGKILL);
+        (void)wait_fixture_pid(grandchild, sy_now_ms() + REAP_MS);
+    }
+    (void)sy_unlink(path);
+    (void)sy_rmdir(dir);
+    printf("%s\tnotcovered.direct-child-deadline-rc124\n", deadline_ok ? "PASS" : "FAIL");
+    printf("%s\tnotcovered.deadline-kills-entire-group-with-no-survivor\n", no_survivor ? "PASS" : "FAIL");
+    return !deadline_ok || !no_survivor;
+}
+
+static int completed_child_fixtures(void) {
+    char dir[1200], path[1300];
+    if (sy_child_subreaper() || sy_mkdtemp(sy_tmpdir(), "notcovered-finished-", dir, sizeof dir) ||
+        cx_fmt(path, sizeof path, "%s/grandchild", dir)) return 1;
+    char *done[] = {"sh", "-c", "exit 0", 0};
+    NcChild late = {0};
+    int late_ok = fixture_start(&late, done, 75);
+    sy_sleep_ms(150);
+    late_ok = !sweep_children(&late, 1, sy_now_ms() + 500) && late_ok &&
+              late.rc == 124 && late.reaped_at && !late.killed_at;
+
+    char *leader[] = {"sh", "-c", "sleep 4 & printf '%s\\n' \"$!\" > \"$1\"; exit 0", "notcovered-fixture", path, 0};
+    NcChild early = {0};
+    int early_ok = fixture_start(&early, leader, 2000);
+    int descendant = early_ok ? fixture_pid(path, sy_now_ms() + 400) : -1;
+    int same_group = descendant > 1 && sy_getpgid(descendant) == early.pgid;
+    early_ok = !sweep_children(&early, 1, sy_now_ms() + 1500) && early_ok && same_group &&
+               early.rc == 0 && early.reaped_at && !early.killed_at &&
+               wait_fixture_pid(descendant, sy_now_ms() + REAP_MS) && sy_signal(descendant, 0) == -ESRCH;
+    if (same_group && !early_ok) {
+        (void)sy_signal(descendant, SIGKILL);
+        (void)wait_fixture_pid(descendant, sy_now_ms() + REAP_MS);
+    }
+    (void)sy_unlink(path);
+    (void)sy_rmdir(dir);
+    printf("%s\tnotcovered.completed-after-deadline-is-timeout\n", late_ok ? "PASS" : "FAIL");
+    printf("%s\tnotcovered.exited-leader-does-not-leave-descendants\n", early_ok ? "PASS" : "FAIL");
+    return !late_ok || !early_ok;
+}
+
 int main(int argc, char **argv) {
-    size_t m = 0; char *t, *flow, *out; long tn, at, fn_ = 0, fcap = 1 << 16, on = 0, ocap = 1 << 16;
-    const char *par = "8"; long t0 = sy_now_ms(); int pass = 0, fail = 0, unm = 0, i, fd, pid, ex = 0, code = 0, sig = 0;
-    char fpath[600];
-    if (argc == 2 && tx_eqz(argv[1], "--self-test")) return stderr_fixture();
-    for (i = 1; i < argc; i++) { if (tx_eqz(argv[i], "--par") && i + 1 < argc) par = argv[++i]; else { fprintf(stderr, "usage: tools/check-notcovered.cx [--par N]\n"); return 2; } }
-    t = cx_read("tests/notcovered.tsv", &m);
-    if (!t) { fprintf(stderr, "check-notcovered: cannot read tests/notcovered.tsv\n"); return 2; }
-    tn = (long)m;
-    flow = mm_alloc(fcap); flow[0] = 0;
-    for (at = 0; at < tn;) {   /* pass 1: distinct repros -> flow nodes */
-        long e = at; const char *ms, *rp; long msn, rpn;
-        while (e < tn && t[e] != '\n') e++;
-        if (at > 0 && field(t + at, e - at, 5, &ms, &msn) && field(t + at, e - at, 6, &rp, &rpn) && !(msn == 10 && mm_same(ms, "UNMEASURED", 10))) {
-            long a = 0, k;
-            for (k = 0; k <= rpn; k++) if (k == rpn || rp[k] == ',') {
-                int before = np, ix = repro_ix(rp + a, k - a, 1);
-                if (ix >= 0 && ix == before) {
-                    char ln[600];
-                    if (cx_fmt(ln, sizeof ln, "%s\texec\t\ta0=sh;a1=./unisacc.com;a2=tests/notcovered-cases/%s.cx\n", pn[ix], pn[ix]) == 0 && fn_ + 600 < fcap) { long l = tx_len(ln, 600); mm_copy(flow + fn_, fcap - fn_, ln, l); fn_ += l; flow[fn_] = 0; }
-                }
-                a = k + 1;
+    size_t m = 0;
+    char *t;
+    long t0 = sy_now_ms();
+    int par = 8;
+    int pass = 0, fail = 0, unm = 0, i;
+    int shard = 1, total = 1, has_shard = 0;
+    int self_test = argc == 2 && tx_eqz(argv[1], "--self-test");
+    for (i = 1; !self_test && i < argc; i++) {
+        if (tx_eqz(argv[i], "--par") && i + 1 < argc) {
+            const char *number = argv[++i];
+            par = shard_number(&number);
+            if (!par || *number) {
+                fprintf(stderr, "check-notcovered: invalid --par\n");
+                return 2;
             }
+            if (par > MAX_PAR) par = MAX_PAR;
         }
-        at = e + 1;
-    }
-    if (np == 0) { printf("CHECK_NOTCOVERED\tpassed=0\tfailed=1\tunmeasured=?\trepros=0\telapsed_ms=%ld\n", sy_now_ms() - t0); return 1; }
-    if (cx_fmt(fpath, sizeof fpath, "%s/check-notcovered-%d.tsv", sy_tmpdir(), sy_pid()) || cx_write(fpath, flow, fn_)) { fprintf(stderr, "check-notcovered: cannot write flow table\n"); return 2; }
-    {   char *v[] = {"./tools/bound", "58", "sh", "./unisacc.com", "tools/devsvc.cx", "--", "flow", "run", fpath, "--par", (char *)par, 0};   /* whole flow under 58 s */
-        pid = sy_spawn_pipe(v, 0, 0, &fd, 0); }
-    if (pid < 0) { fprintf(stderr, "check-notcovered: cannot start devsvc flow\n"); return 2; }
-    out = mm_alloc(ocap);
-    for (;;) { long r; if (on + 4096 > ocap) { char *nb = mm_alloc(ocap * 2); mm_copy(nb, ocap * 2, out, on); mm_free(out); out = nb; ocap *= 2; } r = sy_read(fd, out + on, ocap - on - 1); if (r <= 0) break; on += r; }
-    out[on] = 0; sy_close(fd);
-    sy_wait_status(pid, 0, &ex, &code, &sig);
-    sy_unlink(fpath);
-    rundir[0] = 0;
-    for (at = 0; at < on;) {   /* NODE<TAB>id<TAB>state<TAB>rc=N ... ; DEVSVC_FLOW ... run=DIR */
-        long e = at; const char *f; long fl;
-        while (e < on && out[e] != '\n') e++;
-        if (e - at > 5 && mm_same(out + at, "NODE\t", 5) && field(out + at, e - at, 1, &f, &fl)) {
-            int ix = repro_ix(f, fl, 0); const char *r; long rl;
-            if (ix >= 0 && field(out + at, e - at, 3, &r, &rl) && rl > 3 && mm_same(r, "rc=", 3)) {
-                pdone[ix] = 1; prc[ix] = (int)tx_atol(r + 3);
-            }
-        } else if (e - at > 12 && mm_same(out + at, "DEVSVC_FLOW\t", 12)) {
-            long k = tx_find(out + at, e - at, "run=", 4);
-            if (k >= 0) { long l = e - at - k - 4, z; for (z = 0; z < l; z++) if (out[at + k + 4 + z] == '\t') { l = z; break; } if (l > 0 && l < (long)sizeof rundir) { mm_copy(rundir, sizeof rundir, out + at + k + 4, l); rundir[l] = 0; } }
-        }
-        at = e + 1;
-    }
-    if (!rundir[0]) { fwrite(out, 1, (size_t)on, stderr); fprintf(stderr, "check-notcovered: no DEVSVC_FLOW run= line (flow rc=%d)\n", code); return 2; }
-    for (i = 0; i < np; i++) {
-        char path[1500]; unsigned char *diagnostic = 0; int64_t bytes = 0;
-        if (!pdone[i]) continue;
-        if (cx_fmt(path, sizeof path, "%s/%s/%s.err", rundir, "out", pn[i]) ||
-            sy_read_file(path, &diagnostic, &bytes, 16L << 20)) {
-            fprintf(stderr, "check-notcovered: cannot read stderr for %s\n", pn[i]);
+        else if (tx_eqz(argv[i], "--launcher") && !launcher && i + 1 < argc) launcher = argv[++i];
+        else if (tx_eqz(argv[i], "--shard") && !has_shard && i + 1 < argc &&
+                 parse_shard(argv[++i], &shard, &total)) has_shard = 1;
+        else {
+            fprintf(stderr, "usage: tools/check-notcovered.cx [--par N] [--shard K/N] [--launcher PATH] | --self-test\n");
             return 2;
         }
-        stderr_contract((const char *)diagnostic, bytes, &perr0[i], &pfirst_err[i]);
-        mm_free(diagnostic);
     }
-    for (at = 0; at < tn;) {   /* pass 2: judge each row */
-        long e = at; const char *ms, *rp, *mg; long msn, rpn, mgn;
-        while (e < tn && t[e] != '\n') e++;
-        if (at > 0 && field(t + at, e - at, 0, &mg, &mgn) && field(t + at, e - at, 5, &ms, &msn) && field(t + at, e - at, 6, &rp, &rpn)) {
-            if (msn == 10 && mm_same(ms, "UNMEASURED", 10)) unm++;
-            else {
-                int want = msn == 6 && mm_same(ms, "REJECT", 6), known = want || (msn == 6 && mm_same(ms, "ACCEPT", 6)), ok = known; long a = 0, k;
-                for (k = 0; known && k <= rpn; k++) if (k == rpn || rp[k] == ',') { int ix = repro_ix(rp + a, k - a, 0); if (ix < 0 || !agrees(ix, want)) ok = 0; a = k + 1; }
-                if (ok) pass++; else fail++;
-                printf("%s\tnotcovered.%.*s\t%.*s\t%.*s\n", ok ? "PASS" : "FAIL", (int)mgn, mg, (int)msn, ms, (int)rpn, rp);
+    t = cx_read("tests/notcovered.tsv", &m);
+    if (!t) { fprintf(stderr, "check-notcovered: cannot read tests/notcovered.tsv\n"); return 2; }
+    int capacity = 1;
+    for (size_t j = 0; j < m; j++) if (t[j] == '\n') capacity++;
+    NcRow *rows = mm_alloc((size_t)capacity * sizeof *rows);
+    if (!rows) return 2;
+    if (self_test) {
+        int stderr_failed = stderr_fixture();
+        int shard_failed = shard_fixture(t, (long)m, rows, capacity);
+        int deadline_failed = deadline_fixture();
+        int completed_failed = completed_child_fixtures();
+        mm_free(rows); mm_free(t);
+        return stderr_failed || shard_failed || deadline_failed || completed_failed;
+    }
+    if (!launcher) launcher = sy_env("UNISACC_APE_SELF");
+    if (!launcher || !*launcher) {
+        fprintf(stderr, "check-notcovered: candidate launcher missing (use --launcher PATH)\n");
+        return 2;
+    }
+    int selected = select_rows(t, (long)m, shard, total, rows, &unm);
+    if (selected < 0) { fprintf(stderr, "check-notcovered: malformed measured table row\n"); return 2; }
+    for (int j = 0; j < selected; j++) {
+        const char *rp = rows[j].repros;
+        long rpn = rows[j].repros_len, a = 0;
+        for (long k = 0; k <= rpn; k++) if (k == rpn || rp[k] == ',') {
+            if (repro_ix(rp + a, k - a, 1) < 0) {
+                fprintf(stderr, "check-notcovered: invalid or excess repro name\n");
+                return 2;
             }
+            a = k + 1;
         }
-        at = e + 1;
     }
-    for (i = 0; i < np; i++) if (!pdone[i]) printf("NOTE\trepro %s has no NODE line\n", pn[i]);
+    if (np == 0) { printf("CHECK_NOTCOVERED\tpassed=0\tfailed=1\tunmeasured=%d\trepros=0\telapsed_ms=%ld\n", unm, sy_now_ms() - t0); return 1; }
+    int run_rc = run_repros(par, t0 + RUN_MS);
+    if (run_rc) {
+        if (run_rc > 0) fprintf(stderr, "check-notcovered: cannot create repro output directory\n");
+        return 2;
+    }
+    for (int j = 0; j < selected; j++) {
+        const NcRow *row = &rows[j];
+        const char *rp = row->repros;
+        long rpn = row->repros_len, a = 0;
+        int want = tx_same(row->status, row->status_len, "REJECT", 6);
+        int known = want || tx_same(row->status, row->status_len, "ACCEPT", 6);
+        int ok = known;
+        for (long k = 0; known && k <= rpn; k++) if (k == rpn || rp[k] == ',') {
+            int ix = repro_ix(rp + a, k - a, 0);
+            if (ix < 0 || !agrees(ix, want)) ok = 0;
+            a = k + 1;
+        }
+        if (ok) pass++; else fail++;
+        printf("%s\tnotcovered.%.*s\t%.*s\t%.*s\n", ok ? "PASS" : "FAIL",
+               (int)row->message_len, row->message, (int)row->status_len, row->status,
+               (int)rpn, rp);
+    }
+    mm_free(rows); mm_free(t);
+    for (i = 0; i < np; i++) if (!pdone[i]) printf("NOTE\trepro %s has no complete result\n", pn[i]);
     printf("CHECK_NOTCOVERED\tpassed=%d\tfailed=%d\tunmeasured=%d\trepros=%d\trun=%s\telapsed_ms=%ld\n", pass, fail, unm, np, rundir, sy_now_ms() - t0);
     return fail == 0 && pass > 0 ? 0 : 1;
 }
