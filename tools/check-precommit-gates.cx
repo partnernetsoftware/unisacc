@@ -222,6 +222,78 @@ static void group_na(void) {
     if (failed) sy_printf("%s\n", out);
 }
 
+/* The 9a69f28dbc baseline lacks aggregate derive. The current
+   tools-compile-inventory check runs unfiltered tables-gen --check, so this
+   incomplete manifest also reports its recomputed, unstaged fixture inventory. */
+static const char reuse_derive_block[] = "precommit: BLOCKED derived-table-unstaged name=tools-compile-inventory output=tests/tools-compile-sources.tsv (recomputed in worktree but not staged in this commit; stage it with this commit)\n";
+
+static long reuse_named_block(const char *p, long n) {
+    for (long at = 0; at < n;) {
+        long line = tx_chr(p + at, n - at, '\n');
+        if (line < 0) return -1;
+        if (tx_same(p + at, line + 1, reuse_derive_block, sizeof reuse_derive_block - 1)) return at;
+        at += line + 1;
+    }
+    return -1;
+}
+
+static long reuse_extra_at(const char *current, long n, const char *base, long b) {
+    long more = sizeof reuse_derive_block - 1;
+    if (n != b + more) return -1;
+    long at = reuse_named_block(current, n);
+    if (at < 0 || reuse_named_block(base, b) >= 0 ||
+        !tx_same(current, at, base, at) ||
+        !tx_same(current + at + more, b - at, base + at, b - at)) return -1;
+    return at;
+}
+
+static int reuse_exact_blockers(void) {
+    char p[2500];
+    unsigned char *dn = 0, *db = 0;
+    int64_t nn = 0, nb = 0;
+    int same = !cx_fmt(p, sizeof p, "%s/dn.blk", fx) && !sy_read_file(p, &dn, &nn, 16384) &&
+               !cx_fmt(p, sizeof p, "%s/db.blk", fx) && !sy_read_file(p, &db, &nb, 16384);
+    long at = same ? reuse_extra_at((char *)dn, nn, (char *)db, nb) : -1;
+    unsigned rejected = 0;
+    if (at >= 0) {
+        const char extra[] = "precommit: BLOCKED synthetic extra blocker\n";
+        long more = sizeof reuse_derive_block - 1;
+        long cap = nn + sizeof extra;
+        char *m = (char *)mm_alloc(cap);
+        if (!m || mm_copy(m, cap, dn, nn) ||
+            mm_copy(m + nn, cap - nn, extra, sizeof extra - 1)) die("reuse blocker fixture copy");
+        if (reuse_extra_at(m, nn + sizeof extra - 1, (char *)db, nb) < 0) rejected |= 1;
+        long drop = at ? 0 : more, len = tx_chr((char *)dn + drop, nn - drop, '\n');
+        if (len >= 0) {
+            if (mm_copy(m + drop, cap - drop, dn + drop + len + 1, nn - drop - len - 1))
+                die("reuse missing blocker fixture copy");
+            if (reuse_extra_at(m, nn - len - 1, (char *)db, nb) < 0) rejected |= 2;
+        }
+        if (mm_copy(m, cap, dn, nn)) die("reuse blocker reason fixture copy");
+        m[at + more - 3] = 'X';
+        if (reuse_extra_at(m, nn, (char *)db, nb) < 0) rejected |= 4;
+        mm_free(m);
+    }
+    ck((rejected & 1) != 0, "reuse.rejects-extra-blocker");
+    ck((rejected & 2) != 0, "reuse.rejects-missing-blocker");
+    ck((rejected & 4) != 0, "reuse.rejects-different-derive-reason");
+    if (dn) mm_free(dn);
+    if (db) mm_free(db);
+    return at >= 0;
+}
+
+static int reuse_blocked_plus_one(const char *now, const char *base) {
+    const char prefix[] = "PRECOMMIT\tstaged_cx=0\tblocked=";
+    long n = sizeof prefix - 1;
+    if (!tx_prefix(now, tx_len(now, 400), prefix, n) ||
+        !tx_prefix(base, tx_len(base, 400), prefix, n)) return 0;
+    now += n; base += n;
+    if (*now < '1' || *now > '9' || *base < '1' || *base > '9') return 0;
+    char *a = 0, *b = 0;
+    long current = strtol(now, &a, 10), old = strtol(base, &b, 10);
+    return *a == '\n' && *b == '\n' && current > old && current - old == 1;
+}
+
 static void group_reuse(int part) {
     static char out[16384];
     const char *stage=PCG_MK "mk zzg1 && git add tests/manifests/zzg1.tsv";
@@ -230,13 +302,13 @@ static void group_reuse(int part) {
     sh(PCG_RUN
        " ( pcg_run tools/precommit.cx > dn.out 2>&1; echo $? > dn.rc ) & ( pcg_run tools/precommit-base.cx > db.out 2>&1; echo $? > db.rc ) & wait;"
        " for x in dn db; do grep BLOCKED $x.out | sort > $x.blk; done;"
-       " echo DRC=$(cat dn.rc)/$(cat db.rc); cmp -s dn.blk db.blk && echo D_SAME;"
+       " echo DRC=$(cat dn.rc)/$(cat db.rc);"
        " echo DREAL=$(grep -c 'registration manifest.*zzg1' dn.blk);"
        " echo \"DL=$(grep '^PRECOMMIT" T "' dn.out)\"; echo \"BL=$(grep '^PRECOMMIT" T "' db.out)\"; grep '^PRECOMMIT_GATES' dn.out", out, sizeof out, 1);
-    ck(has(out, "DRC=1/1\n") && has(out, "D_SAME\n") && !has(out, "DREAL=0\n") && has(out, "DREAL=") && has(out, "PRECOMMIT_GATES\tnot_affected=6\tna=cx,runlist,affected-canary,facts,env-semantics,ledger\tsource=table\n"), "reuse.manifest-verdict-as-base");
+    int exact = reuse_exact_blockers();
+    ck(has(out, "DRC=1/1\n") && exact && !has(out, "DREAL=0\n") && has(out, "DREAL=") && has(out, "PRECOMMIT_GATES\tnot_affected=6\tna=cx,runlist,affected-canary,facts,env-semantics,ledger\tsource=table\n"), "reuse.manifest-verdict-as-base");
     {   const char *a = tx_find(out, tx_len(out, sizeof out), "DL=", 3) >= 0 ? out + tx_find(out, tx_len(out, sizeof out), "DL=", 3) + 3 : "", *b = tx_find(out, tx_len(out, sizeof out), "BL=", 3) >= 0 ? out + tx_find(out, tx_len(out, sizeof out), "BL=", 3) + 3 : "x";
-        long al = tx_chr(a, tx_len(a, 400), '\n'), bl = tx_chr(b, tx_len(b, 400), '\n');
-        ck(al > 10 && al == bl && tx_same(a, al, b, bl), "reuse.manifest-line-as-base"); }
+        ck(reuse_blocked_plus_one(a, b), "reuse.manifest-line-as-base"); }
     if (failed) sy_printf("%s\n", out);
     }
     if(part==1)return;
