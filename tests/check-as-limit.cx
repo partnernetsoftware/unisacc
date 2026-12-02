@@ -1,0 +1,123 @@
+/* tests/check-as-limit.cx -- built-in as/nm/objdump 262143-byte input limit refusal */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use text.text
+
+static int g_fail = 0;
+
+static void ck(int ok, const char *name) {
+    if (ok) printf("PASS\tcheck-as-limit.%s\n", name);
+    else { printf("FAIL\tcheck-as-limit.%s\n", name); g_fail++; }
+}
+
+static int run_sh(const char *cmd, char *out, size_t cap) {
+    FILE *p = popen(cmd, "r");
+    size_t n = 0, got;
+    int st;
+    if (!p) return -1;
+    while (n + 1 < cap) {
+        got = fread(out + n, 1, cap - 1 - n, p);
+        if (got == 0) break;
+        n += got;
+    }
+    out[n] = 0;
+    st = pclose(p);
+    return st;
+}
+
+static int write_exact_s(const char *path, long total, const char *tail) {
+    static char buf[270000];
+    const char *hdr = ".text\n.globl before_cut\nbefore_cut:\n\tret\n";
+    long tlen = (long)tx_len(tail, 4096);
+    long pad_end = total - tlen;
+    long n = 0, i;
+    if (total > 269000 || pad_end < 64) return 1;
+    for (i = 0; hdr[i]; i++) buf[n++] = hdr[i];
+    while (n + 64 <= pad_end) {
+        buf[n++] = '#';
+        for (i = 0; i < 62; i++) buf[n++] = 'a';
+        buf[n++] = '\n';
+    }
+    if (n < pad_end) {
+        buf[n++] = '#';
+        while (n < pad_end - 1) buf[n++] = 'b';
+        buf[n++] = '\n';
+    }
+    for (i = 0; i < tlen; i++) buf[n++] = tail[i];
+    return sy_write_atomic(path, buf, (size_t)n, 0644);
+}
+
+static int write_linecut_s(const char *path) {
+    static char buf[270000];
+    const char *hdr = ".text\n.globl before_cut\nbefore_cut:\n\tret\n";
+    const char *tail = ".globl after_cut\nafter_cut:\n\tret\n";
+    long n = 0, i;
+    for (i = 0; hdr[i]; i++) buf[n++] = hdr[i];
+    while (n + 64 <= 262143) {
+        buf[n++] = '#';
+        for (i = 0; i < 62; i++) buf[n++] = 'a';
+        buf[n++] = '\n';
+    }
+    if (n < 262143) {
+        buf[n++] = '#';
+        while (n < 262142) buf[n++] = 'b';
+        buf[n++] = '\n';
+    }
+    for (i = 0; tail[i]; i++) buf[n++] = tail[i];
+    return sy_write_atomic(path, buf, (size_t)n, 0644);
+}
+
+int main(int argc, char **argv) {
+    const char *prod = "./unisacc.com";
+    const char *shpre = "sh ";
+    char dir[512], s1[600], o1[600], s2[600], s3[600], cmd[2048], out[4096];
+    int i, rc;
+    size_t plen;
+    for (i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--product") && i + 1 < argc) { prod = argv[i + 1]; i++; }
+        else if (i == 2 && argv[i][0] != '-') prod = argv[i];
+    }
+    plen = tx_len(prod, 1024);
+    if (plen < 4 || !tx_eqz(prod + plen - 4, ".com")) shpre = "";
+    if (cx_fmt(dir, sizeof dir, "%s/check-as-limit-%d", sy_tmpdir(), (int)sy_pid())) return 2;
+    if (sy_mkdir(dir, 0700)) return 2;
+    if (cx_fmt(s1, sizeof s1, "%s/exact.s", dir) ||
+        cx_fmt(o1, sizeof o1, "%s/exact.o", dir) ||
+        cx_fmt(s2, sizeof s2, "%s/over.s", dir) ||
+        cx_fmt(s3, sizeof s3, "%s/cut.s", dir)) return 2;
+
+    if (write_exact_s(s1, 262143, ".globl at_end\nat_end:\n\tret\n")) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "%s%s as %s -o %s 2>&1", shpre, prod, s1, o1)) return 2;
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc == 0, "exact-262143-as-rc0");
+    if (cx_fmt(cmd, sizeof cmd, "%s%s nm %s 2>&1", shpre, prod, o1)) return 2;
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc == 0 && tx_find(out, tx_len(out, sizeof out), "at_end", 6) >= 0, "exact-262143-nm-has-at_end");
+
+    if (write_exact_s(s2, 262144, ".globl at_end\nat_end:\n\tret\n")) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "%s%s as %s -o %s 2>&1", shpre, prod, s2, o1)) return 2;
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc != 0 && tx_find(out, tx_len(out, sizeof out), "262143-byte limit", 17) >= 0, "over-262144-as-refused");
+
+    if (write_linecut_s(s3)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "%s%s as %s -o %s 2>&1", shpre, prod, s3, o1)) return 2;
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc != 0 && tx_find(out, tx_len(out, sizeof out), "262143-byte limit", 17) >= 0, "line-end-cut-as-refused");
+
+    if (cx_fmt(cmd, sizeof cmd, "%s%s nm %s 2>&1", shpre, prod, s2)) return 2;
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc != 0 && tx_find(out, tx_len(out, sizeof out), "262143-byte limit", 17) >= 0, "over-262144-nm-refused");
+
+    if (cx_fmt(cmd, sizeof cmd, "%s%s objdump -d %s 2>&1", shpre, prod, s2)) return 2;
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc != 0 && tx_find(out, tx_len(out, sizeof out), "262143-byte limit", 17) >= 0, "over-262144-objdump-refused");
+
+    sy_unlink(s1);
+    sy_unlink(o1);
+    sy_unlink(s2);
+    sy_unlink(s3);
+    sy_rmdir(dir);
+    printf("CHECK_AS_LIMIT\tfailed=%d\n", g_fail);
+    return g_fail ? 1 : 0;
+}
