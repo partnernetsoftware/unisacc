@@ -3,6 +3,10 @@
 #pragma unisa use sys.time
 #pragma unisa use sys.hostid
 #pragma unisa use mem.bytes
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.posix
 static int checks,failed;static long deadline;static char ape[4400],base[4400],key[17],manager_key[17],payload_sha[65];static const char *arch;
 static void die(const char*s){fprintf(stderr,"check-ape-pack: %s\n",s);exit(2);}
 static void ck(int yes,const char*s){checks++;failed+=!yes;printf("%s\t%s\n",yes?"PASS":"FAIL",s);}
@@ -31,4 +35,82 @@ for(int iteration=0;iteration<12;iteration++){int np=lease_names(d,previous);cha
 for(int i=0;i<6;i++){path(p,sizeof p,d,planted[i]);ck(!exists(p),"cross-key planted dead lease is reclaimed");}
 hash(file,after);ck(!strcmp(before,after),"hot path leaves touch-only manager fixture byte-identical");current_state(d);ck(count_prefix(d,"unisacc-",1)==4,"touch-only hot path retains four managed payloads");ck(count_prefix(tmp,0,0)==0,"touch-only hot path leaves no isolated TMP output");}
 static void attack(const char*label,int directory){if(!directory)hot_no_manager();char cache[4400],tmp[4400],d[4400],external[4400],script[4400],marker[4400],m[4400],target[4400],body[9000],h[65],after[65];fresh(label,cache,tmp,d);path(external,sizeof external,base,directory?"external-dir":"external-file");make(external);path(script,sizeof script,external,manager_key);path(marker,sizeof marker,external,"EXECUTED");if(cx_fmt(body,sizeof body,"#!/bin/sh\n: > '%s'\nexit 0\n",marker))die("external marker script");put(script,body);if(chmod(script,0700))die("external script mode");hash(script,h);path(m,sizeof m,d,".managers");if(directory){if(symlink(external,m))die("symlink manager directory");}else{make(m);path(target,sizeof target,m,manager_key);if(symlink(script,target))die("symlink manager file");}ck(launch(label,cache,tmp),directory?"symlink manager directory uses successful isolated fallback":"symlink manager file uses successful isolated fallback");ck(!exists(marker),directory?"symlink directory never executes external script":"symlink file never executes external script");hash(script,after);ck(!strcmp(h,after),"external manager target remains byte-identical");struct stat st;const char*link=directory?m:target;ck(!lstat(link,&st)&&S_ISLNK(st.st_mode),"unsafe symlink remains a symlink");ck(count_prefix(tmp,0,0)==0,"isolated fallback removes external TMP payload and directory");}
-int main(int argc,char**argv){if(argc!=3){fprintf(stderr,"usage: check-ape-pack APE arm64|x86_64\n");return 2;}if(strncmp(tn_self(),"osx/",4))die("Darwin host required");arch=!strcmp(argv[2],"arm64")?"-arm64":!strcmp(argv[2],"x86_64")?"-x86_64":0;if(!arch||!realpath(argv[1],ape))die("explicit candidate and architecture");deadline=sy_now_ms()+52000;char before[65],after[65];hash(ape,before);parse_keys();char pattern[]="/tmp/check-ape-pack-XXXXXX";if(!mkdtemp(pattern)||!realpath(pattern,base))die("private fixture root");printf("APE_PACK_IDENTITY\tsha256=%s\tarch=%s\tpayload_key=%s\tmanager_key=%s\tretained=%s\n",before,argv[2],key,manager_key,base);char cache[4400],tmp[4400],d[4400],m[4400],file[4400],h[65];fresh("retention",cache,tmp,d);old_payloads(d);ck(launch("cold",cache,tmp),"cold candidate version succeeds");ck(count_prefix(d,"unisacc-",1)==4,"exactly four managed payloads retained including current");current_state(d);path(m,sizeof m,d,".managers");struct stat ds,st;ck(!lstat(m,&ds)&&S_ISDIR(ds.st_mode)&&(ds.st_mode&0777)==0700&&ds.st_uid==getuid(),"single owned private managers directory");ck(count_prefix(m,0,0)==1,"managers directory has exactly one manager");path(file,sizeof file,m,manager_key);ck(regular(file,&st)&&(st.st_mode&0777)==0700,"manager is owned regular executable mode 0700");hash(file,h);ck(!strncmp(h,manager_key,16),"manager filename equals actual binary SHA16");struct stat initial=st;for(int i=0;i<2;i++){if(sy_sleep_ms(1100))die("mtime observation delay");ck(launch(i?"hot2":"hot1",cache,tmp),"hot candidate version succeeds");ck(regular(file,&st)&&st.st_ino==initial.st_ino&&st.st_dev==initial.st_dev&&st.st_mtime==initial.st_mtime&&st.st_size==initial.st_size,"hot launch reuses manager inode and mtime");current_state(d);ck(count_prefix(d,"unisacc-",1)==4,"hot launch retains exactly four payloads");}attack("symlink-file",0);attack("symlink-directory",1);hash(ape,after);ck(!strcmp(before,after),"explicit candidate SHA stable throughout check");if(sy_now_ms()>deadline)die("overall check deadline");printf("APE_PACK_CHECK\tchecks=%d\tfailed=%d\tarch=%s\tcandidate=%s\n",checks,failed,argv[2],before);return failed?1:0;}
+static int race_wait(const char *p,long end){
+    while(sy_now_ms()<end){int seen=sy_exists(p);if(seen)return seen==1;sy_sleep_ms(10);}
+    return 0;
+}
+/* The decompressor closes this gate only after writing the full payload. */
+static int race_gzip(void){
+    const char *ready=sy_env("APE_RACE_READY"),*go=sy_env("APE_RACE_GO");
+    char *v[]={"/usr/bin/gzip","-dc",0}; sy_spawn_t o;sy_child_t c;sy_exit_t st;
+    sy_spawn_init(&o);o.argv=v;o.deadline_ms=6000;
+    if(sy_proc_spawn(&o,&c))return 2;
+    int rc=sy_proc_wait(&c,&st);sy_proc_close(&c);
+    if(rc||sy_exit_code(&st))return 2;
+    if(!ready||!go||sy_exists(ready)==1)return 0;
+    return cx_write(ready,"",0)||!race_wait(go,sy_now_ms()+8000)?2:0;
+}
+static int race_child(const char *cache,char file[4400],struct stat *st){
+    DIR *dir=opendir(cache);if(!dir)return 0;
+    struct dirent *e;int n=0;
+    while((e=readdir(dir)))if(!strncmp(e->d_name,"unisacc-",8)&&hex16(e->d_name+8)){
+        path(file,4400,cache,e->d_name);n++;
+    }
+    closedir(dir);return n==1&&regular(file,st)&&(st->st_mode&0100);
+}
+static int race_launch(char **v,char **env){
+    np_result r={0};char why[192];
+    if(np_run(v,0,env,5,&r,why,sizeof why))return -1;
+    int rc=r.residue?-1:r.rc;np_free(&r);return rc;
+}
+static int first_publish(const char *arg,const char *shim){
+    char home[4400],cache[4400],cmd[4400],dir[4400],launch_ape[4400],helper[4400],route[8800];
+    char ready[2][4400],go[2][4400],file[4400],again[4400];
+    char h[8800],x[8800],t[8800],e[2][2][8800];
+    if(sy_realpath(arg,launch_ape,sizeof launch_ape)<0||sy_realpath(shim,helper,sizeof helper)<0||
+       sy_mkdtemp(sy_tmpdir(),"ape-first-publish-",home,sizeof home))die("race input");
+    path(cache,sizeof cache,home,".cache");path(dir,sizeof dir,cache,"unisacc");path(cmd,sizeof cmd,home,"gzip");
+    if(sy_symlink(helper,cmd)||cx_fmt(route,sizeof route,"PATH=%s:/usr/bin:/bin",home)||
+       cx_fmt(h,sizeof h,"HOME=%s",home)||cx_fmt(x,sizeof x,"XDG_CACHE_HOME=%s",cache)||cx_fmt(t,sizeof t,"TMPDIR=%s",home))die("race environment");
+    sy_child_t c[2];int started=0,ok=1,rc[2]={-1,-1};struct stat a={0},b={0};
+    for(int i=0;i<2;i++){
+        path(ready[i],sizeof ready[i],home,i?"ready-b":"ready-a");path(go[i],sizeof go[i],home,i?"go-b":"go-a");
+        if(cx_fmt(e[i][0],sizeof e[i][0],"APE_RACE_READY=%s",ready[i])||cx_fmt(e[i][1],sizeof e[i][1],"APE_RACE_GO=%s",go[i]))die("race gate");
+        char *v[]={"/bin/sh",launch_ape,"--version",0};char *varch[]={"/usr/bin/arch",(char*)arch,"/bin/sh",launch_ape,"--version",0};
+        char *env[]={route,h,x,t,e[i][0],e[i][1],0};sy_spawn_t o;sy_spawn_init(&o);o.argv=arch?varch:v;o.env=env;o.deadline_ms=12000;
+        if(sy_proc_spawn(&o,&c[i]))break;
+        started++;
+    }
+    long end=sy_now_ms()+6000;
+    int cold=started==2&&race_wait(ready[0],end)&&race_wait(ready[1],end)&&!race_child(dir,file,&a);
+    if(started>0){sy_exit_t st;ok=!cx_write(go[0],"",0);if(!sy_proc_wait(&c[0],&st))rc[0]=sy_exit_code(&st);sy_proc_close(&c[0]);}
+    int published=cold&&rc[0]==0&&race_child(dir,file,&a);
+    if(started>1){sy_exit_t st;if(cx_write(go[1],"",0))ok=0;if(!sy_proc_wait(&c[1],&st))rc[1]=sy_exit_code(&st);sy_proc_close(&c[1]);}
+    int retained=published&&rc[1]==0&&race_child(dir,again,&b)&&!strcmp(file,again)&&a.st_dev==b.st_dev&&a.st_ino==b.st_ino;
+    ck(cold,"two cold decoders finish before the first cache publication");
+    ck(published&&ok&&rc[1]==0,"both cold launchers execute complete payloads");
+    if(published&&rc[1]==0)printf("APE_PUBLISH_INODE\tfirst=%lu\tfinal=%lu\n",(unsigned long)a.st_ino,(unsigned long)b.st_ino);
+    ck(retained,"first publication keeps the same inode after the contender exits");
+    if(published&&rc[1]==0){
+        char backup[4400], hot_ready[4400], hot_env[8800];
+        char *v[]={"/bin/sh",launch_ape,"--version",0};char *varch[]={"/usr/bin/arch",(char*)arch,"/bin/sh",launch_ape,"--version",0};
+        path(hot_ready,sizeof hot_ready,home,"hot-ready");
+        if(cx_fmt(hot_env,sizeof hot_env,"APE_RACE_READY=%s",hot_ready))die("hot gate");
+        char *env[]={route,h,x,t,hot_env,e[0][1],0};
+        int hot=race_launch(arch?varch:v,env);
+        ck(hot==0&&!exists(hot_ready)&&race_child(dir,again,&a)&&a.st_ino==b.st_ino,"hot launch does not unpack or replace the published file");
+        path(backup,sizeof backup,home,"retained-payload");
+        if(sy_rename(file,backup)||sy_symlink(backup,file))die("symlink fixture");
+        env[4]=0;
+        struct stat leaf;
+        ck(race_launch(arch?varch:v,env)==1&&!lstat(file,&leaf)&&S_ISLNK(leaf.st_mode),"existing executable symlink is neither executed nor overwritten");
+        if(sy_unlink(file)||sy_mkdir(file,0700))die("directory fixture");
+        ck(race_launch(arch?varch:v,env)==1&&count_prefix(file,0,0)==0,"existing directory is not used as a publish destination");
+    }
+    if(cold)ck(count_prefix(dir,".publish.",0)==0&&count_prefix(dir,".payload.",0)==0,"no private staging paths remain");
+    if(sy_remove_all(home))die("race cleanup");
+    return failed?1:0;
+}
+int main(int argc,char**argv){const char *leaf=strrchr(argv[0],'/');if(!strcmp(leaf?leaf+1:argv[0],"gzip"))return race_gzip();
+if(argc==4&&!strcmp(argv[1],"--first-publish")){int rc=first_publish(argv[2],argv[3]);printf("APE_PACK_CHECK\tchecks=%d\tfailed=%d\n",checks,failed);return rc;}
+if(argc!=3){fprintf(stderr,"usage: check-ape-pack APE arm64|x86_64 | --first-publish APE NATIVE_CHECK\n");return 2;}if(strncmp(tn_self(),"osx/",4))die("Darwin host required");arch=!strcmp(argv[2],"arm64")?"-arm64":!strcmp(argv[2],"x86_64")?"-x86_64":0;if(!arch||!realpath(argv[1],ape))die("explicit candidate and architecture");deadline=sy_now_ms()+52000;char before[65],after[65];hash(ape,before);parse_keys();char pattern[]="/tmp/check-ape-pack-XXXXXX";if(!mkdtemp(pattern)||!realpath(pattern,base))die("private fixture root");printf("APE_PACK_IDENTITY\tsha256=%s\tarch=%s\tpayload_key=%s\tmanager_key=%s\tretained=%s\n",before,argv[2],key,manager_key,base);char cache[4400],tmp[4400],d[4400],m[4400],file[4400],h[65];fresh("retention",cache,tmp,d);old_payloads(d);ck(launch("cold",cache,tmp),"cold candidate version succeeds");ck(count_prefix(d,"unisacc-",1)==4,"exactly four managed payloads retained including current");current_state(d);path(m,sizeof m,d,".managers");struct stat ds,st;ck(!lstat(m,&ds)&&S_ISDIR(ds.st_mode)&&(ds.st_mode&0777)==0700&&ds.st_uid==getuid(),"single owned private managers directory");ck(count_prefix(m,0,0)==1,"managers directory has exactly one manager");path(file,sizeof file,m,manager_key);ck(regular(file,&st)&&(st.st_mode&0777)==0700,"manager is owned regular executable mode 0700");hash(file,h);ck(!strncmp(h,manager_key,16),"manager filename equals actual binary SHA16");struct stat initial=st;for(int i=0;i<2;i++){if(sy_sleep_ms(1100))die("mtime observation delay");ck(launch(i?"hot2":"hot1",cache,tmp),"hot candidate version succeeds");ck(regular(file,&st)&&st.st_ino==initial.st_ino&&st.st_dev==initial.st_dev&&st.st_mtime==initial.st_mtime&&st.st_size==initial.st_size,"hot launch reuses manager inode and mtime");current_state(d);ck(count_prefix(d,"unisacc-",1)==4,"hot launch retains exactly four payloads");}attack("symlink-file",0);attack("symlink-directory",1);hash(ape,after);ck(!strcmp(before,after),"explicit candidate SHA stable throughout check");if(sy_now_ms()>deadline)die("overall check deadline");printf("APE_PACK_CHECK\tchecks=%d\tfailed=%d\tarch=%s\tcandidate=%s\n",checks,failed,argv[2],before);return failed?1:0;}

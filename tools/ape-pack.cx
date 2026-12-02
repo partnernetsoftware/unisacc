@@ -187,6 +187,20 @@ static long cache_keep=4;
 static const char ape_launch_env[] =
     "UNISACC_CONTAINER=\"$0\"; UNISA_CONTAINER=\"$0\"; UNISACC_APE_SELF=\"$0\"; export UNISACC_CONTAINER UNISA_CONTAINER UNISACC_APE_SELF\n";
 static const char ape_clear_env[] = "unset UNISACC_APE_SELF\n";
+/* Pass the parent directory to ln: it attempts exactly one leaf, even if an
+   existing leaf is a directory or symlink. Only the contender's stage is removed. */
+static const char ape_publish[] =
+    "extract() { tail -c +$1 \"$0\" | { head -c $2; cat >/dev/null; } | gzip -dc >\"$3\"; }\n"
+    "cache_exec() { [ ! -L \"$1\" ] && [ -f \"$1\" ] && [ -O \"$1\" ] && [ -x \"$1\" ]; }\n"
+    "publish() (\n"
+    " p=$1; leaf=$2; stage=$(mktemp -d \"$p/.publish.XXXXXXXX\") || exit 1\n"
+    " trap 'rm -f \"$stage/$leaf\"; rmdir \"$stage\"' 0\n"
+    " trap 'exit 1' HUP INT TERM\n"
+    " extract \"$3\" \"$4\" \"$stage/$leaf\" && chmod 700 \"$stage/$leaf\" || exit 1\n"
+    " if ln \"$stage/$leaf\" \"$p\" 2>/dev/null; then exit 0; fi\n"
+    " cache_exec \"$p/$leaf\" || exit 1\n"
+    " exit 3\n"
+    ")\n";
 /* Opt-in native policy. The shell only extracts/dispatches; retention is CX. */
 static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
     char b[8192];int at=0;
@@ -203,28 +217,28 @@ static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
       "if [ -n \"$d\" ] && [ ! -d \"$d\" ]; then mkdir -m 700 -p \"$d\" 2>/dev/null; fi\n"
       "if [ -z \"$d\" ] || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then d=$(mktemp -d \"${TMPDIR:-/tmp}/%s-run.XXXXXXXX\") || exit 1; isolated=1; fi\n"
       "if [ \"$h\" != 0 ] && [ \"$isolated\" = 0 ] && [ ! -L \"$d/.managers\" ] && [ -d \"$d/.managers\" ] && [ -O \"$d/.managers\" ]; then chmod 700 \"$d\" \"$d/.managers\" || exit 1; else chmod 700 \"$d\" || exit 1; fi\n"
-      "t=\"$d/%s-$k\"\n"
-      "extract() { tail -c +$1 \"$0\" | { head -c $2; cat >/dev/null; } | gzip -dc >\"$3\"; }\n"
+      "t=\"$d/%s-$k\"\n%s"
       "fresh=0\n"
-      "if [ ! -x \"$t\" ]; then fresh=1; x=$(mktemp \"$d/.payload.XXXXXXXX\") || exit 1; extract $o $n \"$x\" && chmod 700 \"$x\" && mv -f \"$x\" \"$t\" || { rm -f \"$x\"; exit 1; }; fi\n"
+      "if ! cache_exec \"$t\"; then\n"
+      " publish \"$d\" \"${t##*/}\" \"$o\" \"$n\"; case $? in 0) fresh=1;; 3) :;; *) exit 1;; esac\n"
+      "fi\n"
       "if [ \"$h\" != 0 ] && [ \"$isolated\" = 0 ]; then\n"
       " manager_ready() {\n"
       "  c=\"$d/.managers\"\n"
-      "  if [ ! -e \"$c\" ] && [ ! -L \"$c\" ]; then mkdir -m 700 \"$c\" 2>/dev/null || return 1; fi\n"
+      "  if [ ! -e \"$c\" ] && [ ! -L \"$c\" ]; then mkdir -m 700 \"$c\" 2>/dev/null; fi\n"
       "  [ ! -L \"$c\" ] && [ -d \"$c\" ] && [ -O \"$c\" ] || return 1\n"
       /* Existing owned manager dirs are privatized with root in one chmod. */
       "  m=\"$c/$j\"\n"
-      "  if [ ! -e \"$m\" ] && [ ! -L \"$m\" ]; then\n"
-      "   x=$(mktemp \"$c/.new.XXXXXXXX\") || return 1\n"
-      "   extract $h $z \"$x\" && chmod 700 \"$x\" && mv -f \"$x\" \"$m\" || { rm -f \"$x\"; return 1; }\n"
+      "  if ! cache_exec \"$m\"; then\n"
+      "   publish \"$c\" \"$j\" \"$h\" \"$z\"; case $? in 0|3) :;; *) return 1;; esac\n"
       "  fi\n"
-      "  [ ! -L \"$m\" ] && [ -f \"$m\" ] && [ -O \"$m\" ] && [ -x \"$m\" ] || return 1\n"
+      "  cache_exec \"$m\"\n"
       " }\n"
       " manager() { manager_ready && \"$m\" \"$d\" %s \"$k\" %ld \"$$\" >/dev/null 2>&1; }\n"
       " hot() { [ \"$fresh\" = 0 ] && manager_ready && \"$m\" --touch \"$s\" \"$d\" %s \"$k\" %ld \"$$\" >/dev/null 2>&1; }\n"
       " if hot || manager; then :; else\n"
       "  d=$(mktemp -d \"${TMPDIR:-/tmp}/%s-run.XXXXXXXX\") || exit 1; isolated=1; t=\"$d/run\"; extract $o $n \"$t\" && chmod 700 \"$t\" || exit 1\n"
-      " fi\nfi\n",ape_tool,ape_tool,ape_tool,ape_tool,ape_tool,cache_keep,ape_tool,cache_keep,ape_tool);
+      " fi\nfi\n",ape_tool,ape_tool,ape_tool,ape_tool,ape_publish,ape_tool,cache_keep,ape_tool,cache_keep,ape_tool);
     if(ape_need)at+=snprintf(b+at,sizeof b-at,"lim=$(ulimit -v 2>/dev/null || true)\ncase $lim in ''|unlimited) ;; *) [ \"$lim\" -lt %ld ] && { echo \"run: out of memory\" >&2; exit 2; };; esac\n",ape_need);
     at+=snprintf(b+at,sizeof b-at,"%s",embedded?ape_launch_env:ape_clear_env);
     at+=snprintf(b+at,sizeof b-at,"if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; \"$t\" \"$@\"; exit $?; fi\nexec \"$t\" \"$@\"\n");
@@ -252,39 +266,32 @@ static void script(Buf *s, long off[5], long len[5], char key[5][17]) {
            made the extraction fail instead of falling back. (ujs's text was this
            one with ujs for TOOL.) */
         char rest[1024];
-        int rn;
-        if (!ape_need) rn = snprintf(rest, sizeof rest,
+        int rn = snprintf(rest, sizeof rest,
             "  *) echo \"%s.com: no slice for $u\" >&2; exit 1;;\n"
             "esac\n"
             "isolated=0\n"
             "case \"$XDG_CACHE_HOME\" in /*) d=\"$XDG_CACHE_HOME/%s\";; *) case \"$HOME\" in /*) d=\"$HOME/.cache/%s\";; *) d=;; esac;; esac\n"
-            "if [ -z \"$d\" ] || ! mkdir -p \"$d\" 2>/dev/null || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then\n"
+            "if [ -z \"$d\" ] || ! (umask 077; mkdir -p \"$d\") 2>/dev/null || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then\n"
             "  d=$(mktemp -d \"${TMPDIR:-/tmp}/%s-run.XXXXXXXX\") || exit 1; isolated=1\n"
             "fi\n"
             "t=\"$d/%s-$k\"\n"
-            "if [ ! -x \"$t\" ]; then\n"
-            "  tail -c +$o \"$0\" | { head -c $n; cat >/dev/null; } | gzip -dc > \"$t.$$\" && chmod +x \"$t.$$\" && mv -f \"$t.$$\" \"$t\" || { rm -f \"$t.$$\"; exit 1; }\n"
-            "fi\n",
+            "if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; fi\n",
             ape_tool, ape_tool, ape_tool, ape_tool, ape_tool);
-        else rn = snprintf(rest, sizeof rest,
-            "  *) echo \"%s.com: no slice for $u\" >&2; exit 1;;\n"
-            "esac\n"
-            "need=%ld\n"
-            "isolated=0\n"
-            "case \"$XDG_CACHE_HOME\" in /*) d=\"$XDG_CACHE_HOME/%s\";; *) case \"$HOME\" in /*) d=\"$HOME/.cache/%s\";; *) d=;; esac;; esac\n"
-            "if [ -z \"$d\" ] || ! mkdir -p \"$d\" 2>/dev/null || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then\n"
-            "  d=$(mktemp -d \"${TMPDIR:-/tmp}/%s-run.XXXXXXXX\") || exit 1; isolated=1\n"
-            "fi\n"
-            "t=\"$d/%s-$k\"\n"
-            "if [ ! -x \"$t\" ]; then\n"
-            "  tail -c +$o \"$0\" | { head -c $n; cat >/dev/null; } | gzip -dc > \"$t.$$\" && chmod +x \"$t.$$\" && mv -f \"$t.$$\" \"$t\" || { rm -f \"$t.$$\"; exit 1; }\n"
-            "fi\n"
-            "if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; fi\n"
-            "lim=$(ulimit -v 2>/dev/null || true)\n"
-            "case $lim in ''|unlimited) ;; *) [ \"$need\" -gt 0 ] && [ \"$lim\" -lt \"$need\" ] && { echo \"run: out of memory\" >&2; exit 2; } ;; esac\n",
-            ape_tool, ape_need, ape_tool, ape_tool, ape_tool, ape_tool);
         if (rn < 0 || rn >= (int)sizeof rest) { fprintf(stderr, "ape: tool script too long\n"); exit(1); }
         put(s, rest, rn);
+        put(s, ape_publish, sizeof ape_publish - 1);
+        {   static const char cold[] =
+                "if ! cache_exec \"$t\"; then\n"
+                " publish \"$d\" \"${t##*/}\" \"$o\" \"$n\"; case $? in 0|3) :;; *) exit 1;; esac\n"
+                "fi\n";
+            put(s, cold, sizeof cold - 1);
+        }
+        if (ape_need) {
+            rn = snprintf(rest, sizeof rest, "lim=$(ulimit -v 2>/dev/null || true)\n"
+                "case $lim in ''|unlimited) ;; *) [ \"$lim\" -lt %ld ] && { echo \"run: out of memory\" >&2; exit 2; };; esac\n", ape_need);
+            if (rn < 0 || rn >= (int)sizeof rest) { fprintf(stderr, "ape: limit script too long\n"); exit(1); }
+            put(s, rest, rn);
+        }
         if (embedded) put(s, ape_launch_env, sizeof ape_launch_env - 1);
         else put(s, ape_clear_env, sizeof ape_clear_env - 1);
         {   const char *tail = "if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; \"$t\" \"$@\"; exit $?; fi\nexec \"$t\" \"$@\"\n";
