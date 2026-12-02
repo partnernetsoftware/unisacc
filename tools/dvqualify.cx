@@ -53,7 +53,9 @@
 #pragma cx use cxlib.outfmt
 
 #define MAXB 1024
-#define WINDOW_S 60
+#pragma cx use cxlib.limits
+#define WINDOW_S ((int)lm_get("cmd.outer", 0))
+#define BUDGET_MS ((long)lm_get("batch.budget", 0) * 1000L)
 
 typedef struct {
     char id[96], domain[48], status[16], cand[72], load[16], note[256], raw[600];
@@ -405,7 +407,7 @@ static int prepare_first(const int *pending,int count,int jobs){
         size_t n=strlen(ids);if(cx_fmt(ids+n,sizeof ids-n,"%s%s",n?",":"",bs[pending[i]].id))return 0;
     }
     char *v[]={prepared_affected,"--ids",ids,"--native-run-batch","--prep-only",0};
-    char receipt[16384];long started=sy_now_ms(); int rc=run(v,lay,55,receipt,sizeof receipt);
+    char receipt[16384];long started=sy_now_ms(); int rc=run(v,lay,(int)lm_get("batch.budget",0),receipt,sizeof receipt);
     fprintf(stderr,"QUALIFY_PREP\tfirst=%s\trc=%d\tms=%ld\n",ids,rc,sy_now_ms()-started);
     if(rc || !strstr(receipt,"PREPARED\tnative-run-batch\t")){
         use_native=0;
@@ -501,17 +503,17 @@ static int populate_layout(void) {
      * evidence file in place.  Counting rule this protects: tools/deferred-census.cx. */
     char *ar[] = {"git", "-C", root, "archive", "--format=tar", "-o", tar, head, "--", ".",
                   ":(exclude,glob)**/release/evidence/**/*-deferred.tsv", 0};
-    if (run(ar, 0, 60, 0, 0)) return die("git archive ", root);
-    char *x[] = {"tar", "-xf", tar, "-C", lay, 0}; if (run(x, 0, 60, 0, 0)) return die("tar ", tar);
+    if (run(ar, 0, WINDOW_S, 0, 0)) return die("git archive ", root);
+    char *x[] = {"tar", "-xf", tar, "-C", lay, 0}; if (run(x, 0, WINDOW_S, 0, 0)) return die("tar ", tar);
     char *rt[] = {"rm", "-f", tar, 0}; run(rt, 0, 10, 0, 0);
     char dst[4200];sy_stat_t prior;
     if(cx_fmt(dst,sizeof dst,"%s/unisacc.com",lay) || sy_lstat(dst,&prior)!=-ENOENT ||
        sy_copy(ape,dst,0755))return die("install real candidate copy ",lay);
     char *gi[] = {"git", "-C", lay, "init", "-q", 0}; if (run(gi, 0, 30, 0, 0)) return die("git init ", lay);
-    char *ga[] = {"git", "-C", lay, "add", "-Af", "--", ".", ":(exclude)unisacc.com", 0}; if (run(ga, 0, 60, 0, 0)) return die("git add (private layout) ", lay);
+    char *ga[] = {"git", "-C", lay, "add", "-Af", "--", ".", ":(exclude)unisacc.com", 0}; if (run(ga, 0, WINDOW_S, 0, 0)) return die("git add (private layout) ", lay);
     char *gc[] = {"git", "-C", lay, "-c", "user.name=devsvc-qualify", "-c", "user.email=qualify@localhost", "-c", "commit.gpgsign=false",
                   "commit", "-q", "-m", "devsvc qualify layout", 0};
-    if (run(gc, 0, 60, out, sizeof out)) return die("git commit (private layout) ", lay);
+    if (run(gc, 0, WINDOW_S, out, sizeof out)) return die("git commit (private layout) ", lay);
     return 0;
 }
 
@@ -540,7 +542,7 @@ static int build_layout(void) {
         cx_fmt(receipt,sizeof receipt,"%s/ready",cache)) return die("private cache ",td);
     int fd=open(lock,O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     if(fd<0)return die("cannot open preparation lock ",cache);
-    long until=sy_now_ms()+55000;
+    long until=sy_now_ms()+BUDGET_MS;
     while(sy_flock(fd,6)) {
         if(sy_now_ms()>=until){sy_close(fd);return die("layout preparation deadline ",cache);}
         sy_sleep_ms(100);
@@ -594,7 +596,7 @@ static int prepare_kit(void) {
 #ifdef DVQUALIFY_GATE_FIXTURE
     long limit=sy_now_ms()+2500; /* Exercise actual producer cancellation in the bounded fixture. */
 #else
-    long limit=sy_now_ms()+55000;
+    long limit=sy_now_ms()+BUDGET_MS;
 #endif
     for(;;){
         int lk=sy_flock(fd,6);
@@ -719,9 +721,9 @@ int main(int argc, char **argv) {
     if (list) {
         for (int i = 0; i < nb; i++) printf("QUALIFY_LIST\t%s\t%s\twindow=%d\n", bs[i].id, bs[i].domain, i / jobs + 1);
         if (split_excluded > 0)
-            printf("QUALIFY_LIST_SUMMARY\tset=%s\tbatches=%d\tjobs=%d\twindows=%d\twindow_s=55\tseed=%ld\tsplit_parents_excluded=%d\n", ids ? "ids" : set, nb, jobs, (nb + jobs - 1) / jobs, seed, split_excluded);
+            printf("QUALIFY_LIST_SUMMARY\tset=%s\tbatches=%d\tjobs=%d\twindows=%d\twindow_s=%d\tseed=%ld\tsplit_parents_excluded=%d\n", ids ? "ids" : set, nb, jobs, (nb + jobs - 1) / jobs, (int)lm_get("batch.budget", 0), seed, split_excluded);
         else
-            printf("QUALIFY_LIST_SUMMARY\tset=%s\tbatches=%d\tjobs=%d\twindows=%d\twindow_s=55\tseed=%ld\n", ids ? "ids" : set, nb, jobs, (nb + jobs - 1) / jobs, seed);
+            printf("QUALIFY_LIST_SUMMARY\tset=%s\tbatches=%d\tjobs=%d\twindows=%d\twindow_s=%d\tseed=%ld\n", ids ? "ids" : set, nb, jobs, (nb + jobs - 1) / jobs, (int)lm_get("batch.budget", 0), seed);
         return 0;
     }
     if (!ape[0]) return die("--candidate APE is required", 0);
@@ -784,7 +786,7 @@ int main(int argc, char **argv) {
     }
     if (resume) fputc('\n', f);
     else fprintf(f, "# devsvc qualify: strict evidence bound to candidate APE bytes.\nbatch\tdomain\tstatus\trc\tcandidate\tms\tload1\tretries\tnote\n");
-    fprintf(f, "# source=%s layout=%s set=%s seed=%ld jobs=%d window_s=55 outer_s=60 ape_sha256=%s\n",head,lay,ids?"ids":set,seed,jobs,sha);
+    fprintf(f, "# source=%s layout=%s set=%s seed=%ld jobs=%d window_s=%d outer_s=%d ape_sha256=%s\n",head,lay,ids?"ids":set,seed,jobs,(int)lm_get("batch.budget",0),WINDOW_S,sha);
     if (!segment) segment = 5 * jobs;
     static int pending[MAXB], retry[MAXB];
     int count = 0, completed = 0, number = 0;
@@ -833,7 +835,7 @@ int main(int argc, char **argv) {
         fprintf(f, "# segment=%d batches=%d\n", ++number, size);
         if (fflush(f)) return die("cannot flush evidence ", outp);
         long retry_stop = segment_stop < stop ? segment_stop : stop;
-        if (nu && sy_now_ms() + 60000L < retry_stop) {
+        if (nu && sy_now_ms() + (long)WINDOW_S * 1000L < retry_stop) {
             int retried=run_set(retry,nu,1,1,retry_stop);
             for (int i = 0; i < retried; i++) {
                 write_batch(f, &bs[retry[i]]);

@@ -712,6 +712,20 @@ static int fallback_pick(const char *root, const char *base, const char *path, c
     return cx_fmt(bin, cap, "%s", exec);
 }
 
+static int run_notice_tool(char **argv, int first, int argc, const char *root,
+                           const char *prod, const char *tool, const char *resident) {
+    char path[PW], *v[260];
+    int n = 0;
+    F(path, sizeof path, "%s/%s", root, tool);
+    if (ovf) return 2;
+    if (sy_setenv("DEVSVC_RESIDENT_BIN", resident, 1)) return 3;
+    v[n++] = "sh"; v[n++] = (char *)prod; v[n++] = path; v[n++] = "--";
+    v[n++] = "--root"; v[n++] = (char *)root;
+    for (int i = first; i < argc; i++) v[n++] = argv[i];
+    v[n] = 0;
+    return run_through(v, 60000);
+}
+
 int main(int argc, char **argv) {
     long launch_begin=sy_now_ms();
     static char root[PW], prod[PW], selfp[PW], real[PW], trees[800], keysrc[2 * PW], base[PW], kd[PW], bin[PW], logp[PW + 16], lg[PW + 80];
@@ -779,6 +793,9 @@ int main(int argc, char **argv) {
 
     if (!memo && cfg_load(root, dev, &fromhead)) { fprintf(stderr, "devsvc: repo table unreadable or missing product/self/cache_sub/lib\n"); return 3; }
     F(prod, sizeof prod, "%s/%s", root, c_product); F(selfp, sizeof selfp, "%s/%s", root, c_self);
+    const char *notice_tool = !strcmp(argv[a], "bump") ? "tools/bump.cx" :
+                              !strcmp(argv[a], "train") ? "tools/devsvc-train.cx" : 0;
+    if (dev && notice_tool) return run_notice_tool(argv, a + 1, argc, root, prod, notice_tool, "");
     /* Only pure list arguments can bypass the working-copy service bootstrap. */
     if (dev && !strcmp(argv[a], "qualify") && argc-a <= 57) {
         int list = 0;
@@ -799,22 +816,6 @@ int main(int argc, char **argv) {
             if (rc == 124) fprintf(stderr,"devsvc: QUALIFY_LIST_TIMEOUT\n");
             return rc;
         }
-    }
-    if (!strcmp(argv[a], "bump")) {   /* 版本预留转 tools/bump.cx(工作副本即编即跑,自带锁与 20 s 内有界);本入口外层上限 60 s */
-        static char bp[PW]; F(bp, sizeof bp, "%s/tools/bump.cx", root);
-        if (ovf) { fprintf(stderr, "dv: path too long\n"); return 2; }
-        v[n++] = "sh"; v[n++] = prod; v[n++] = bp; v[n++] = "--"; v[n++] = "--root"; v[n++] = root;
-        for (i = a + 1; i < argc; i++) v[n++] = argv[i];
-        v[n] = 0;
-        return run_through(v, 60000);
-    }
-    if (!strcmp(argv[a], "train")) {  /* R1 集成列车转 tools/devsvc-train.cx(只读 merge-tree 冲突矩阵与合入后持锁派生);外层上限 60 s */
-        static char tp[PW]; F(tp, sizeof tp, "%s/tools/devsvc-train.cx", root);
-        if (ovf) { fprintf(stderr, "dv: path too long\n"); return 2; }
-        v[n++] = "sh"; v[n++] = prod; v[n++] = tp; v[n++] = "--"; v[n++] = "--root"; v[n++] = root;
-        for (i = a + 1; i < argc; i++) v[n++] = argv[i];
-        v[n] = 0;
-        return run_through(v, 60000);
     }
     if (argc == a + 1 && !strcmp(argv[a], "closure-bin")) {   /* U7: 按 devsvc 递归闭包单元内容哈希加产品身份复用预构建执行体 */
         char ph[65], chex[65], cbase[PW], cdir[PW], cbin[PW], stbuf[64]; int nu = 0;
@@ -895,6 +896,7 @@ int main(int argc, char **argv) {
             if (got && fromhead && fg_commit[0] && !strcmp(hd, fg_commit)) memo_save(trees);   /* 只在全程钉在已知提交号上时记备忘 */
         }
         if (!got || sy_realpath(prod, real, sizeof real) < 0 || sy_file_size(real, &psz)) {
+            if (notice_tool) return run_notice_tool(argv, a + 1, argc, root, prod, notice_tool, "");
             fprintf(stderr, "dv: no committed %s at HEAD here, using the working copy\n", c_self); dev = 1; wcfb = 1; }
     }
     if (preparing && (dev || !fromhead || !strcmp(hd, "HEAD"))) return 1;
@@ -925,6 +927,10 @@ int main(int argc, char **argv) {
         recover = fromhead && fr == 0 && !strcmp(hd, fg_commit) && !fallback_path(base, root, lg, sizeof lg);
         F(kd, sizeof kd, "%s/%s", base, hex); F(bin, sizeof bin, "%s/devsvc", kd); F(logp, sizeof logp, "%s/build.log", kd);
         if (ovf) { fprintf(stderr, "dv: path too long\n"); return 2; }
+        if (notice_tool) {
+            /* Optional delivery cannot construct either the current or a fallback core. */
+            return run_notice_tool(argv, a + 1, argc, root, prod, notice_tool, bin_ok(bin) ? bin : "");
+        }
         if (!bin_ok(bin)) {
             if (sy_mkdir_all(kd, 0700)) return 3;
             rc = prepare_bin(root, prod, bin, logp, preparing);

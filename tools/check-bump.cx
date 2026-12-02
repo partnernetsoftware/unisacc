@@ -107,6 +107,41 @@ int main(void) {
         if (fd >= 0) { sy_flock(fd, 8); sy_close(fd); }
         ck(bump("BUMP_NOW=1060", "foo.bar --owner z") == 0, "lock-free-again");
     }
+    {
+        char product[1200], notify[1200], trace[1200], compiler[1200], env[3000];
+        const char trap[] = "#!/bin/sh\nprintf 'compile\\n' > \"$BUMP_NOTIFY_COMPILE\"\nexit 61\n";
+        const char observer[] = "#!/bin/sh\nprintf '%s %s %s\\n' \"$1\" \"$2\" \"$3\" > \"$BUMP_NOTIFY_TRACE\"\n";
+        int ready = !cx_fmt(product, sizeof product, "%s/unisacc.com", T) &&
+            !cx_fmt(notify, sizeof notify, "%s/notify", T) &&
+            !cx_fmt(trace, sizeof trace, "%s/notify.trace", T) &&
+            !cx_fmt(compiler, sizeof compiler, "%s/notify.compile", T) &&
+            !cx_fmt(env, sizeof env, "BUMP_EMIT=1 BUMP_NOW=1061 DEVSVC_RESIDENT_BIN=%s BUMP_NOTIFY_TRACE=%s BUMP_NOTIFY_COMPILE=%s",
+                    notify, trace, compiler) &&
+            !sy_write_file(product, trap, sizeof trap - 1, 0700) &&
+            !sy_write_file(notify, observer, sizeof observer - 1, 0700);
+        unsigned char *payload = 0;
+        int64_t n = 0;
+        ck(ready && bump(env, "foo.bar --owner notify") == 0 &&
+           !sy_read_file(trace, &payload, &n, 100) &&
+           has((char *)payload, n, "events emit bump.reserve\n") && sy_exists(compiler) == 0,
+           "notification-uses-prepared-core-without-launching-product");
+        free(payload);
+        int missing = !cx_fmt(env, sizeof env,
+                             "BUMP_EMIT=1 BUMP_NOW=1062 DEVSVC_RESIDENT_BIN=%s/missing BUMP_NOTIFY_COMPILE=%s",
+                             T, compiler);
+        ck(ready && missing && bump(env, "foo.bar --owner absent") == 0 &&
+           out_has("OWNER=absent") && err_has("BUMP_EMIT_FAIL\tbump.reserve\treason=resident-not-prepared") &&
+           sy_exists(compiler) == 0, "notification-missing-core-keeps-reservation-and-skips-compile");
+        const char refused[] = "#!/bin/sh\nprintf 'attempted\\n' > \"$BUMP_NOTIFY_TRACE\"\nexit 37\n";
+        int rewritten = !sy_unlink(trace) && !sy_write_file(notify, refused, sizeof refused - 1, 0700) &&
+            !cx_fmt(env, sizeof env,
+                    "BUMP_EMIT=1 BUMP_NOW=1063 DEVSVC_RESIDENT_BIN=%s BUMP_NOTIFY_TRACE=%s BUMP_NOTIFY_COMPILE=%s",
+                    notify, trace, compiler);
+        ck(ready && rewritten && bump(env, "foo.bar --owner refused") == 0 &&
+           out_has("OWNER=refused") && err_has("BUMP_EMIT_FAIL\tbump.reserve\trc=37") &&
+           sy_exists(trace) == 1 && sy_exists(compiler) == 0,
+           "notification-failing-core-keeps-reservation-and-reports-failure");
+    }
     np_free(&r);
     if (cx_fmt(cmd, sizeof cmd, "rm -rf %s", T) == 0) sh(cmd);
     printf("CHECK_BUMP\tfailed=%d\tassertions=%d\tms=%ld\n", failed, assertions, sy_now_ms() - t0);

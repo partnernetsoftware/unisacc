@@ -23,7 +23,7 @@
  *   DIR/bump-events.tsv (time kind text), DIR/bump.lock (flock). DIR: --dir, else $BUMP_DIR, else the devsvc instance
  *   directory of the repo (cxlib.devtask dt_instdir; the same place as leases and locks).
  * Events bump.reserve, bump.release, bump.expire: always appended to DIR/bump-events.tsv, and sent to the devsvc event
- *   log through devsvc events emit unless $BUMP_EMIT=0 (checks).
+ *   log through the prepared core unless $BUMP_EMIT=0 (checks).
  * Bounds: lock wait $BUMP_LOCK_WAIT_MS (default 5000, cap 20000) then refusal; git and emit subprocesses 10 s each.
  *   $BUMP_NOW (epoch seconds) replaces the clock, for checks only.
  * K4: layer-api --bump PKG --version V writes the reserved V (refused unless V is a live reservation of the caller or
@@ -143,10 +143,22 @@ static void event(const char *kind, const char *text) {
 static void emit_all(void) {
     const char *e = getenv("BUMP_EMIT");
     if (e && !strcmp(e, "0")) return;
+    const char *resident = getenv("DEVSVC_RESIDENT_BIN");
     for (int i = 0; i < nev; i++) {
-        char prod[1100], *v[] = {"sh", prod, "tools/devsvc.cx", "--", "events", "emit", evk[i], evq[i], 0}; np_result r = {0};
-        if (cx_fmt(prod, sizeof prod, "%s/unisacc.com", root)) { fprintf(stderr, "BUMP_EMIT_FAIL\t%s\tpath too long\n", evk[i]); continue; } /* lint:allow R1-product events emit runs the installed product of ROOT, as devsvc itself does */
-        if (run_cap(v, &r)) fprintf(stderr, "BUMP_EMIT_FAIL\t%s\trc=%d\n", evk[i], r.rc);
+        if (!resident || resident[0] != '/' || sy_exists(resident) == 0) {
+            fprintf(stderr, "BUMP_EMIT_FAIL\t%s\treason=resident-not-prepared\n", evk[i]);
+            continue;
+        }
+        if (sy_setenv("DEVSVC_SELF_BIN", resident, 1)) {
+            fprintf(stderr, "BUMP_EMIT_FAIL\t%s\treason=resident-env\n", evk[i]);
+            continue;
+        }
+        char *v[] = {(char *)resident, "events", "emit", evk[i], evq[i], 0};
+        np_result r = {0};
+        char why[256];
+        if (np_run(v, root, 0, 10, &r, why, sizeof why))
+            fprintf(stderr, "BUMP_EMIT_FAIL\t%s\treason=resident-call-failed\n", evk[i]);
+        else if (r.rc) fprintf(stderr, "BUMP_EMIT_FAIL\t%s\trc=%d\n", evk[i], r.rc);
         np_free(&r);
     }
 }

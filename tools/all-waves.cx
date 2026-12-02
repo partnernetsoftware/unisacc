@@ -362,13 +362,13 @@ static void spawn(Job *j,const char *wavedir,const as_manifest *m){ char *v[80];
 static int cmd_wave(int argc,char **argv){
  if(argc<6)die("usage","wave ROOT SESSION [--s9-supervised [--shared-wt RUN/wt-epoch-N]] [--child-seconds N] --light ID... | --heavy ID");int supervised=!strcmp(argv[4],"--s9-supervised");outer_window_limit(supervised?300.5:57.5);canonical_root(argv[2]);existing_session(argv[3]);
  if(!supervised&&!strcmp(argv[4],"--shared-wt"))die("shared-wt-requires-s9-supervised",argv[4]);
- int at=supervised?5:4,cap_seconds=55;
+ int at=supervised?5:4,cap_seconds=(int)lm_get("batch.budget",0);
  /* S9 wave-level worktree gate: the supervisor measured the tree against its sealed snapshot
     before launching this child and measures it once more after every child of the step has
     ended (wt-close).  The aggregate refuses this session unless that epoch record lists it with
     moved=0, so skipping the per-child scans never skips the measurement itself. */
  const char *shared_wt=0;if(supervised&&at+1<argc&&!strcmp(argv[at],"--shared-wt")){shared_wt=argv[at+1];if(shared_wt[0]!='/'||!strstr(shared_wt,"/wt-epoch-")||strchr(shared_wt,'\n')||strchr(shared_wt,'\t'))die("shared-wt-path",shared_wt);at+=2;}
- if(at+1<argc&&!strcmp(argv[at],"--tier")){select_tier(argv[at+1]);at+=2;}if(at>=argc)die("usage","wave selection missing");if(tx_eqz(argv[at], "--child-seconds")){if(at+2>=argc)die("usage","--child-seconds N");cap_seconds=atoi(argv[at+1]);if(cap_seconds<1||cap_seconds>55)die("child-seconds-range",argv[at+1]);at+=2;}
+ if(at+1<argc&&!strcmp(argv[at],"--tier")){select_tier(argv[at+1]);at+=2;}if(at>=argc)die("usage","wave selection missing");if(tx_eqz(argv[at], "--child-seconds")){if(at+2>=argc)die("usage","--child-seconds N");cap_seconds=atoi(argv[at+1]);if(cap_seconds<1||cap_seconds>(int)lm_get("batch.budget",0))die("child-seconds-range",argv[at+1]);at+=2;}
  int heavy=!strcmp(argv[at],"--heavy"),light=!strcmp(argv[at],"--light");if(!heavy&&!light)die("usage","--light or --heavy");at++;int count=argc-at;if(count<1||count>WAVE_JOBS_MAX)die("wave-shape","light-or-heavy-takes-one-to-WAVE_JOBS_MAX-ids");
  /* Selection may omit a known batch, but must not hide a misspelled ID. */
  if(tier_filter){as_registry selected_reg;if(as_registry_load(root,&selected_reg,why,sizeof why))die("registry-metadata",why);
@@ -513,14 +513,14 @@ static int cmd_start(int argc,char **argv){
  long long t=as_now();np_buf sb={0,0,0};np_puts(&sb,"START\tmode=split\tdir=");np_puts(&sb,dir);np_puts(&sb,"\tids=");np_puts(&sb,id);np_puts(&sb,"\tnonce=");np_puts(&sb,nonce);np_puts(&sb,"\tsnapshot=");np_puts(&sb,ssha);np_puts(&sb,"\tstart_ns=");np_putll(&sb,t);np_puts(&sb,"\n");
  char mp[4400];join(mp,sizeof mp,session,"session.tsv");int fd=open(mp,O_WRONLY|O_APPEND|O_CLOEXEC|O_NOFOLLOW);if(fd<0)die("manifest-open",mp);if(as_append(fd,session,"start",m.seq+1,sb.p,sb.n,why,sizeof why))die("manifest-append",why);close(fd);free(sb.p);
  printf("START\t%s\tattempt=%s\tdir=%s\tinputs=%d\tbudget=%d\tqualification=NOT_DECIDED_HERE\n",id,nonce,base,j.ninput,b->budget);
- printf("NEXT_RUN\t%s/tools/bound 58 %s/executor/all-waves run %s %s %s\n",root,session,root,session,id);
- printf("NEXT_FINISH\t%s/tools/bound 55 sh %s %s/tools/all-waves.cx -- finish %s %s %s %s\n",root,candidate,root,root,session,id,nonce);
+ printf("NEXT_RUN\t%s/tools/bound %d %s/executor/all-waves run %s %s %s\n",root,(int)lm_get("cmd.window",0),session,root,session,id);
+ printf("NEXT_FINISH\t%s/tools/bound %d sh %s %s/tools/all-waves.cx -- finish %s %s %s %s\n",root,(int)lm_get("batch.budget",0),candidate,root,root,session,id,nonce);
  as_registry_free(&reg);as_free(&m);close(lock);return 0;
 }
 /* Native executor only.  The bound rc recorded here is the one this process observed with waitpid(). */
 static int cmd_run(int argc,char **argv){
  if(argc!=5)die("usage","run ROOT SESSION ID");const char *id=argv[4];
- {double at=0;const char *why=0;int st=be_deadline(&at,&why);if(st==0)die("outer-bound-required","run under tools/bound 58");if(st!=1)die(why,be_name());double left=be_left(at);if(left<=0||left>60.5)die(why,be_name());deadline=at;}
+ {double at=0;const char *why=0;int st=be_deadline(&at,&why);if(st==0)die("outer-bound-required","run under tools/bound window");if(st!=1)die(why,be_name());double left=be_left(at);if(left<=0||left>lm_get("cmd.outer",0)+0.5)die(why,be_name());deadline=at;}
  double left_at_entry=deadline-now_s();canonical_root(argv[2]);existing_session(argv[3]);
  char self[4096],want[4400],rb[4400],h[65];join(want,sizeof want,session,"executor/all-waves");join(rb,sizeof rb,session,"executor/run-batch");if(!realpath("/proc/self/exe",self)||!tx_eqz(self, want))die("run-requires-the-session-native-executor",want);
  int lock=as_lock(session,1,why,sizeof why);if(lock<0)die("session-lock",why);as_manifest m;if(as_load(session,&m,why,sizeof why))die("session-manifest",why);if(!tx_eqz(m.root, root))die("session-root-mismatch",m.root);
@@ -532,7 +532,7 @@ static int cmd_run(int argc,char **argv){
  char *v[48];char storage[33][4400];int n=0,s=0;char base[4400],out[4400],err[4400],status[4400],secs[16];join(base,sizeof base,session,w->dir);jobpath(out,base,id,"stdout");jobpath(err,base,id,"stderr");jobpath(status,base,id,"status");
  /* bound 58 has a hard deadline at +60.  Keep four seconds for waitpid,
     hashing and the RUN append; a prompt fork still grants the child all 55. */
- int seconds=55;{double avail=deadline-now_s()-4.0;if(avail<55)seconds=(int)avail;int need=b->budget<55?b->budget:55;if(seconds<need)die("run-window-below-budget","run under tools/bound 58");}{ if (cx_fmt(secs,sizeof secs,"%d",seconds)) { fprintf(stderr, "all-waves: text too long for secs\n"); exit(2); } }
+ int bcap=(int)lm_get("batch.budget",0),seconds=bcap;{double avail=deadline-now_s()-4.0;if(avail<bcap)seconds=(int)avail;int need=b->budget<bcap?b->budget:bcap;if(seconds<need)die("run-window-below-budget","run under tools/bound window");}{ if (cx_fmt(secs,sizeof secs,"%d",seconds)) { fprintf(stderr, "all-waves: text too long for secs\n"); exit(2); } }
  v[n++]=bound;v[n++]="--status";v[n++]=status;v[n++]=secs;v[n++]=rb;v[n++]=root;v[n++]=base;v[n++]=(char *)id;
  if(!tx_eqz(b->materials, "-")){const char *q=b->materials;tp_material_decl d;while(tp_material_next(&q,&d)>0){const char *name=d.name;if(s==32)die("material-args",id);const as_material *x=as_find_material(&m,name);if(!x||x->kind!=d.kind)die("material-unregistered-or-type",name);char fp[65];if(as_material_fp(x,fp,why,sizeof why)||!tx_eqz(fp, x->fingerprint))die("material-changed-since-registration",name);{ if (cx_fmt(storage[s],sizeof storage[s],"%s=%s",name,x->path)) { fprintf(stderr, "all-waves: text too long for storage[s]\n"); exit(2); } }v[n++]=storage[s++];}}
  v[n]=0;double left_at_fork=deadline-now_s();long long t0=as_now();pid_t pid=fork();if(pid<0)die("fork",id);

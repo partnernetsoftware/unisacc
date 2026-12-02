@@ -79,6 +79,7 @@
   --plan: list only; each AFFECTED row gains reason= (declared prefixes, model<-naming node, or via:file).
   Checked by tools/check-affected-product-inputs.cx. */
 #pragma cx use sys.fs
+#pragma cx use cxlib.limits
 #pragma cx use sys.proc
 #pragma cx use sys.time
 #pragma cx use sysx.poll
@@ -843,7 +844,7 @@ static int native_prepare(const char *candidate,const char **reason) {
         *reason="build-failed";
         char *v[]={"sh",(char *)candidate,"tests/run-batch.cx","-o",temp,0};np_result result={0};char why[256];
         int s1mp = 0; { const char *e = sy_env("UNISACC_S1_MAX_PROCS"); int v = (e && e[0]) ? atoi(e) : 0; if (v >= 1 && v <= 256) s1mp = v; }
-        if(!np_run_capped(v,root,0,55,s1mp,&result,why,sizeof why) && !result.rc &&
+        if(!np_run_capped(v,root,0,(int)lm_get("batch.budget",0),s1mp,&result,why,sizeof why) && !result.rc &&
            !file_sha(temp,native_digest) && !native_key(candidate,again) && !strcmp(again,key) &&
            !sy_rename(temp,native_runner) && !sy_write_atomic(receipt,native_digest,64,0600))rc=1;
         np_free(&result);sy_unlink(temp);
@@ -1237,7 +1238,7 @@ static int registry_plan_wave(const char *binary, char **args) {
     int count = registry_plan_number(args[2]);
     if (binary[0] != '/' || first < 0 || end <= first || end > count ||
         count > MAXBATCH || args[3][0] != '/' || args[4][0] != '/') return 2;
-    long deadline = sy_now_ms() + 53000L;
+    long deadline = sy_now_ms() + (long)lm_get("cmd.inner", 0) * 1000L;
     for (int i = first; i < end; i++) {
         long left = (deadline - sy_now_ms()) / 1000;
         char id[12], receipt[4500], why[160] = "";
@@ -1370,7 +1371,9 @@ static int optf4_prepare(void) {
     tp_sha(idl, (size_t)tx_len(idl, sizeof idl), id);
     if (cx_fmt(out, sizeof out, "%s/opt-frame4-material-%.16s.dir", cachedir, id)) return -1;
     if (sy_lstat(out, &st) == -ENOENT) {
-        char *v[] = {bound, "55", "sh", launcher, "tools/opt-frame4-material.cx", "--", "prepare", root, product, out, 0};
+        char bbuf[16];
+        if (cx_fmt(bbuf, sizeof bbuf, "%d", (int)lm_get("batch.budget", 0))) return -1;
+        char *v[] = {bound, bbuf, "sh", launcher, "tools/opt-frame4-material.cx", "--", "prepare", root, product, out, 0};
         rc = read_all(v, &o);
         if (rc) { cx_fmt(optf4_why, sizeof optf4_why, "opt-frame4-material-refused=prepare:rc=%d", rc); return -1; }
         o.n = 0;
@@ -1719,7 +1722,7 @@ static int prep_start(PJob *J, int k) {
         static const char *iscript = "exec \"$1\" \"$8\" cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -w \"$3\" -o \"$4\"";   /* same flags as chain-step seed-helper */
         long left = (hard_deadline - (sy_now_ms() - t_main)) / 1000 - 2;   /* a build never outlives the run's own kill deadline */
         J->secs = left < PREP_SECS ? (int)left : PREP_SECS;
-        if (P->kind == PK_MDIR && tx_eqz(P->name, "entry-link") && J->secs > 55) J->secs = 55;
+        { int bcap = (int)lm_get("batch.budget", 0); if (P->kind == PK_MDIR && tx_eqz(P->name, "entry-link") && J->secs > bcap) J->secs = bcap; }
         if (J->secs < 6) return -2;
         /* The kit attempt gets the whole job budget: a big tool (candidate-chain.cx) needs ~24 s in the kit; a fixed 20 s cap killed it every time and the fallback full compile never fitted in the rest (v0.1.10 prerun, packing-authority-chain). */
         if (cx_fmt(s_all, sizeof s_all, "%d", J->secs) || cx_fmt(s_kit, sizeof s_kit, "%d", J->secs)) return -1;
@@ -2053,7 +2056,7 @@ static int run(int *sel, int nsel, int jobs) {
     Child ch[MAXJOBS]; int nrun = 0, next = 0, pass = 0, fail = 0, deferred = 0, k, m;
     char runner[4400], candidate[4400];
     long t_start = sy_now_ms(), t0 = t_start, kit_ms = 0, prep_ms = 0; const char *cu = "unknown";
-    window_end = t_start + (deadline_hook ? hard_deadline : 57000);   /* 60 秒总上限,留 3 秒收尾 */
+    window_end = t_start + (deadline_hook ? hard_deadline : ((long)lm_get("cmd.outer", 0) * 1000L - 3000L));   /* 60 秒总上限,留 3 秒收尾 */
     if (prep_on && !prep_only) {
         int measurable = plan_measurable(sel, nsel);
         deferred = nsel - measurable;
@@ -2112,7 +2115,7 @@ static int run(int *sel, int nsel, int jobs) {
                 av[nav] = 0;
             }
             C->bi = sel[next]; C->out.p = 0; C->out.n = C->out.cap = 0; C->err = C->out;
-            C->deadline = sy_now_ms() + (B->budget > 0 ? B->budget : 55) * 1000L + 2000;
+            C->deadline = sy_now_ms() + (B->budget > 0 ? B->budget : (int)lm_get("batch.budget", 0)) * 1000L + 2000;
             if (C->deadline > window_end) C->deadline = window_end;
             C->t_spawn = sy_now_ms();
             C->pid = sy_spawn_pipe(av, root, SY_SPAWN_STDERR_SPLIT, &C->ofd, &C->efd);
