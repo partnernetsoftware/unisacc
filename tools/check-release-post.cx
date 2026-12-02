@@ -13,6 +13,7 @@
 #pragma unisa use sys.time
 #pragma unisa use sys.posix
 #pragma cx use sys.sha
+#pragma cx use sys.proc
 #pragma unisa use text.text
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
@@ -22,18 +23,41 @@ static char root[900], cwd[800], ev[950], stf[950];
 static char chain[950], met[950], day[950], inst[950], fakegh[950];
 static char cdir[950], pdir[950], bdir[950];
 static char ape998[950], ape999[950], ape997[950], sha998[80], sha999[80], sha997[80];
-static char real_y2[64];
+static char real_y2[64], probe_pat[96];
+static char prepared_cmd[6][1200], historic_bins[2600];
+static const struct { const char *from, *to; } mutations[] = {
+    {0, 0},
+    {"g_dry = 0; g_exec = 0; g_root_up = 1;", "g_dry = 0; g_exec = 0; g_root_up = 0;"},
+    {"if (rc == 0 && !g_step_skipped[n] && g_exec) {", "if (rc >= 0 && g_exec) {"},
+    {"if (!gate_ok) {", "if (0 && !gate_ok) {"},
+    {"    /* Unconditional verification BEFORE consulting build/freeze.tsv: Y2 + release SHA + live Gate 24 */\n",
+     "    if (!cx_fmt(frz_p, sizeof frz_p, \"%s/build/freeze.tsv\", g_repo) && rp_freeze_row_find(frz_p, g_ver, 0, 0, 0, 0) == 0) { post_step(8, \"OK\", \"already-thawed-or-absent\"); return 0; }\n"},
+    {"                rp_status_is_bad(l + c2o, c2l) ||\n                rp_status_is_bad(l + c4o, c4l)) {\n                bad = 1;\n                break;\n            }",
+     "                0) { bad = 1; break; }"}
+};
+
+static const char *post_cmd(int variant) {
+    return prepared_cmd[variant][0] ? prepared_cmd[variant] : "cx tools/release-post.cx --";
+}
+
+static int material_path(const char *p) {
+    sy_stat_t st;
+    return p[0] == '/' && strspn(p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-") == strlen(p) &&
+           sy_lstat(p, &st) == 0 && st.kind == 'f' && (st.mode & 0100);
+}
 
 static int run_rp_in(const char *tool_dir, const char *extra) {
     char cmd[5200];
+    int variant = tool_dir == cwd ? 0 : tool_dir[tx_len(tool_dir, 1100) - 1] - '0';
+    if (variant < 0 || variant >= 6) return -1;
     if (cx_fmt(cmd, sizeof cmd,
-        "cd '%s' && cx tools/release-post.cx -- %s"
+        "cd '%s' && %s %s"
         " --repo '%s' --evidence-dir '%s' --state-file '%s'"
         " --chain-dir '%s' --prerun-dir '%s' --backup-dir '%s'"
         " --chain-bin 'sh %s' --metrics-bin 'sh %s' --day-bin 'sh %s' --install-bin 'sh %s'"
-        " --gh-bin '%s' --install-root '%s' --pgrep-pat '[z]zz-no-such-proc-zzz'",
-        tool_dir, extra, root, ev, stf, cdir, pdir, bdir,
-        chain, met, day, inst, fakegh, root)) return -1;
+        " --gh-bin '%s' --install-root '%s' --pgrep-pat '%s'",
+        tool_dir, post_cmd(variant), extra, root, ev, stf, cdir, pdir, bdir,
+        chain, met, day, inst, fakegh, root, probe_pat)) return -1;
     return ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 55);
 }
 
@@ -71,10 +95,11 @@ static long rp_byte_span_find(const char *hay, long hn, const char *needle, long
     return -1;
 }
 
-static int prepare_alt_rp_tree(const char *tag, const char *find_str, const char *sub_str, char *mdir_out, size_t mcap) {
+static int prepare_alt_rp_tree(int variant, char *mdir_out, size_t mcap) {
+    const char *find_str = mutations[variant].from, *sub_str = mutations[variant].to;
     char p[1300], cmd[5600];
     size_t sn = 0; char *src;
-    if (cx_fmt(mdir_out, mcap, "%s/alt-%s", root, tag)) return -1;
+    if (cx_fmt(mdir_out, mcap, "%s/alt-%d", root, variant)) return -1;
     if (cx_fmt(cmd, sizeof cmd,
         "rm -rf '%s' && mkdir -p '%s/tools' && "
         "[ ! -d '%s/cx' ] && ln -sT '%s/cx' '%s/cx' && ln -s '%s/cxroot.tsv' '%s/cxroot.tsv' && "
@@ -108,6 +133,27 @@ static int prepare_alt_rp_tree(const char *tag, const char *find_str, const char
     if (cx_write(p, mb, mn)) { mm_free(mb); return -1; }
     mm_free(mb);
     return 0;
+}
+
+static int prepare_mutant(const char *id, const char *product, const char *image) {
+    char mdir[1100], source[1200]; sy_stat_t st;
+    const char *tmp = sy_env("TMPDIR");
+    if (strlen(id) != 1 || id[0] < '1' || id[0] > '5' || product[0] != '/' ||
+        image[0] != '/' || sy_lstat(image, &st) != -ENOENT ||
+        sy_cwd(cwd, sizeof cwd) ||
+        sy_mkdtemp(tmp && tmp[0] == '/' ? tmp : "/tmp", "release-post-mutant", root, sizeof root))
+        return 2;
+    int rc = 2;
+    if (!prepare_alt_rp_tree(id[0] - '0', mdir, sizeof mdir) &&
+        !cx_fmt(source, sizeof source, "%s/tools/release-post.cx", mdir)) {
+        char *v[] = {"sh", (char *)product, source, "-o", (char *)image, 0};
+        char *text = 0; size_t n = 0;
+        rc = cx_runv_timeout(v, 55, &text, &n);
+        if (rc != 0 && n) fprintf(stderr, "%.*s", (int)n, text);
+        mm_free(text);
+    }
+    if (sy_remove_all(root) || rc < 0) return 2;
+    return rc;
 }
 
 static int seed_root_files(const char *ape_path, const char *commit_or_empty) {
@@ -292,6 +338,16 @@ static int seed_ok_bins(void) {
 int main(int argc, char **argv) {
     if (argc > 2 && tx_eqz(argv[1], "--fixture-backup") && tx_eqz(argv[2], "backup-evidence"))
         return fixture_backup(argc, argv);
+    if (argc == 5 && tx_eqz(argv[1], "--prepare-mutant"))
+        return prepare_mutant(argv[2], argv[3], argv[4]);
+    if (argc > 1 && tx_eqz(argv[1], "--prepared")) {
+        if (argc != 10) return 2;
+        for (int i = 2; i < argc; i++) {
+            if (!material_path(argv[i])) return 2;
+            if (i < 8 && cx_fmt(prepared_cmd[i-2], sizeof prepared_cmd[0], "'%s'", argv[i])) return 2;
+        }
+        if (cx_fmt(historic_bins, sizeof historic_bins, " --chain-bin '%s' --install-bin '%s'", argv[8], argv[9])) return 2;
+    }
     int part_b = argc == 2 && tx_eqz(argv[1], "--part-b");
     int no_mut = (argc >= 2 && tx_eqz(argv[1], "--no-mutants"));
     char cmd[6000]; int rc; long now;
@@ -301,6 +357,8 @@ int main(int argc, char **argv) {
     cx_fmt(cwd, sizeof cwd, "%s", out);
     { long n = tx_len(cwd, sizeof cwd); while (n > 0 && cwd[n - 1] == '\n') cwd[--n] = 0; }
     now = sy_wall_s();
+    /* Use a per-run process probe that cannot match its own command line. */
+    if (cx_fmt(probe_pat, sizeof probe_pat, "[r]p-fixture-inflight-%d-%ld", (int)sy_pid(), sy_now_ms())) return 2;
     if (cx_fmt(root, sizeof root, "%s/rp-check-%ld", td, now % 1000000000)) return 2;
     sy_remove_all(root);
     if (sy_mkdir_all(root, 0700)) return 2;
@@ -420,9 +478,9 @@ int main(int argc, char **argv) {
 
     /* Stale backup gate MUST refuse */
     if (cx_fmt(cmd, sizeof cmd,
-        "FAKE_INST_STALE_BACKUP_DRY=1 cx tools/release-post.cx -- run --version 9.9.9 --dry "
+        "FAKE_INST_STALE_BACKUP_DRY=1 %s run --version 9.9.9 --dry "
         "--repo '%s' --evidence-dir '%s' --install-root '%s' --install-bin 'sh %s' --step 5",
-        root, ev, root, inst)) return 2;
+        post_cmd(0), root, ev, root, inst)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 25);
     ck(rc != 0 && has("POST_ROOT_BACKUP_GATE\tFAIL") && has("POST_STEP\t5\troot-upgrade\tFAIL\tPOST_ROOT_BACKUP_GATE"),
        "stale-backup-gate-refused");
@@ -483,9 +541,9 @@ int main(int argc, char **argv) {
 
     /* --no-root-upgrade injection & blocked */
     if (cx_fmt(cmd, sizeof cmd,
-        "cx tools/release-post.cx -- run --version 9.9.9 --execute --no-root-upgrade \"$(printf 'bad\\n5\\tDONE')\" "
+        "%s run --version 9.9.9 --execute --no-root-upgrade \"$(printf 'bad\\n5\\tDONE')\" "
         "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s'",
-        root, ev, stf, root)) return 2;
+        post_cmd(0), root, ev, stf, root)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 15);
     ck(rc == 2, "no-root-upgrade-newline-injection-refused");
     sy_unlink(stf);
@@ -500,11 +558,11 @@ int main(int argc, char **argv) {
 
     seed_root_files(ape998, "");
     if (cx_fmt(cmd, sizeof cmd,
-        "FAKE_INST_LAYOUT=1 FAKE_GH_FAIL=1 cx tools/release-post.cx -- run --version 9.9.9 --execute --step 5 "
+        "FAKE_INST_LAYOUT=1 FAKE_GH_FAIL=1 %s run --version 9.9.9 --execute --step 5 "
         "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' "
-        "--gh-bin '%s' --pgrep-pat '[z]zz' --layout '%s/layout' --smoke-cmd 'exit 0' && "
+        "--gh-bin '%s' --pgrep-pat '%s' --layout '%s/layout' --smoke-cmd 'exit 0' && "
         "cmp '%s/layout/unisacc.com.build.json' '%s/unisacc.com.build.json'",
-        root, ev, stf, root, inst, fakegh, root, root, root)) return 2;
+        post_cmd(0), root, ev, stf, root, inst, fakegh, probe_pat, root, root, root)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 25);
     ck(rc == 0 && has("root-upgraded"), "layout-install-preserves-candidate-build-json");
 
@@ -534,25 +592,25 @@ int main(int argc, char **argv) {
     /* Interrupted installer swap + rollback failure modes */
     seed_root_files(ape998, "");
     if (cx_fmt(cmd, sizeof cmd,
-        "FAKE_INST_SWAP_THEN_FAIL=1 cx tools/release-post.cx -- run --version 9.9.9 --execute --step 5 "
-        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --gh-bin '%s' --pgrep-pat '[z]zz'",
-        root, ev, stf, root, inst, fakegh)) return 2;
+        "FAKE_INST_SWAP_THEN_FAIL=1 %s run --version 9.9.9 --execute --step 5 "
+        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --gh-bin '%s' --pgrep-pat '%s'",
+        post_cmd(0), root, ev, stf, root, inst, fakegh, probe_pat)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 25);
     ck(rc != 0 && has("POST_ROOT_ROLLBACK\t") && has("install-interrupted-rolled-back"), "interrupted-install-triggers-rollback");
 
     if (cx_fmt(cmd, sizeof cmd,
-        "FAKE_INST_RB_FAIL=1 cx tools/release-post.cx -- run --version 9.9.9 --execute --step 5 "
-        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --ape '%s' --ape-sha '%s' --smoke-cmd 'exit 1' --pgrep-pat '[z]zz'",
-        root, ev, stf, root, inst, ape999, sha999)) return 2;
+        "FAKE_INST_RB_FAIL=1 %s run --version 9.9.9 --execute --step 5 "
+        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --ape '%s' --ape-sha '%s' --smoke-cmd 'exit 1' --pgrep-pat '%s'",
+        post_cmd(0), root, ev, stf, root, inst, ape999, sha999, probe_pat)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 25);
     ck(rc != 0 && has("POST_ROOT_ROLLBACK_FAILED\t") && has("post-install-verify-rollback-failed") && !has("verify-rolled-back"),
        "rollback-rc-fail-never-claims-rolled-back");
 
     seed_root_files(ape998, "");
     if (cx_fmt(cmd, sizeof cmd,
-        "FAKE_INST_RB_WRONG_SHA=1 cx tools/release-post.cx -- run --version 9.9.9 --execute --step 5 "
-        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --ape '%s' --ape-sha '%s' --smoke-cmd 'exit 1' --pgrep-pat '[z]zz'",
-        root, ev, stf, root, inst, ape999, sha999)) return 2;
+        "FAKE_INST_RB_WRONG_SHA=1 %s run --version 9.9.9 --execute --step 5 "
+        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --ape '%s' --ape-sha '%s' --smoke-cmd 'exit 1' --pgrep-pat '%s'",
+        post_cmd(0), root, ev, stf, root, inst, ape999, sha999, probe_pat)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 25);
     ck(rc != 0 && has("POST_ROOT_ROLLBACK_FAILED\t") && has("post-install-verify-rollback-failed"),
        "rollback-wrong-sha-never-claims-rolled-back");
@@ -566,23 +624,23 @@ int main(int argc, char **argv) {
     (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
 
     if (cx_fmt(cmd, sizeof cmd,
-        "FAKE_GH_FAIL=1 cx tools/release-post.cx -- run --version 9.9.9 --execute --step 5 "
-        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --gh-bin '%s' --pgrep-pat '[z]zz'",
-        root, ev, stf, root, inst, fakegh)) return 2;
+        "FAKE_GH_FAIL=1 %s run --version 9.9.9 --execute --step 5 "
+        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --gh-bin '%s' --pgrep-pat '%s'",
+        post_cmd(0), root, ev, stf, root, inst, fakegh, probe_pat)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 20);
     ck(rc != 0 && has("gh-download-failed"), "gh-download-failure-named");
 
     if (cx_fmt(cmd, sizeof cmd,
-        "FAKE_GH_BADSHA=1 cx tools/release-post.cx -- run --version 9.9.9 --execute --step 5 "
-        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --gh-bin '%s' --pgrep-pat '[z]zz'",
-        root, ev, stf, root, inst, fakegh)) return 2;
+        "FAKE_GH_BADSHA=1 %s run --version 9.9.9 --execute --step 5 "
+        "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --gh-bin '%s' --pgrep-pat '%s'",
+        post_cmd(0), root, ev, stf, root, inst, fakegh, probe_pat)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 20);
     ck(rc != 0 && has("gh-download-sha-mismatch"), "gh-bad-sha-failure-named");
 
     if (cx_fmt(cmd, sizeof cmd,
-        "cx tools/release-post.cx -- run --version 9.9.9 --execute --step 5 "
+        "%s run --version 9.9.9 --execute --step 5 "
         "--repo '%s' --evidence-dir '%s' --state-file '%s' --install-root '%s' --install-bin 'sh %s' --pgrep-pat '['",
-        root, ev, stf, root, inst)) return 2;
+        post_cmd(0), root, ev, stf, root, inst)) return 2;
     rc = ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 20);
     ck(rc != 0 && has("inflight-probe-failed"), "bad-pgrep-regex-fail-closed");
     }
@@ -605,7 +663,7 @@ int main(int argc, char **argv) {
             ck(1, "real-093-dry-unmeasured");
         } else {
             /* 0.0.93 predates build/freeze.tsv (0.0.107+): steps 1..7 pass --dry and step 8 enforces B4a absent-freeze refusal. */
-            if (cx_fmt(cmd93, sizeof cmd93, "cx tools/release-post.cx -- run --version 0.0.93 --dry --repo '%s'", cwd)) return 2;
+            if (cx_fmt(cmd93, sizeof cmd93, "%s run --version 0.0.93 --dry --repo '%s'%s", post_cmd(0), cwd, historic_bins)) return 2;
             rc = ckk_sh_t("check-release-post", cmd93, out, (int)sizeof out, 55);
             ck(rc != 0 &&
                has("POST_STEP\t1\tindex-seal\tOK") &&
@@ -631,7 +689,7 @@ int main(int argc, char **argv) {
             printf("UNMEASURED\treal-013-dry\tmissing-0.1.3-INDEX-backup-tag-or-current-root\n");
             ck(1, "real-013-dry-unmeasured");
         } else {
-            if (cx_fmt(cmd13, sizeof cmd13, "cx tools/release-post.cx -- run --version 0.1.3 --dry --repo '%s'", cwd)) return 2;
+            if (cx_fmt(cmd13, sizeof cmd13, "%s run --version 0.1.3 --dry --repo '%s'%s", post_cmd(0), cwd, historic_bins)) return 2;
             rc = ckk_sh_t("check-release-post", cmd13, out, (int)sizeof out, 55);
             ck(rc == 0 && has("RELEASE_POST\tstatus=DONE") && has("POST_STEP\t1\tindex-seal\tOK") &&
                has("POST_STEP\t3\tbackup-evidence\tOK") && has("POST_STEP\t5\troot-upgrade\tOK") &&
@@ -649,7 +707,7 @@ int main(int argc, char **argv) {
             printf("UNMEASURED\treal-094-dry\t0.0.94-already-has-Y2-done\n");
             ck(1, "real-094-dry-unmeasured");
         } else {
-            if (cx_fmt(cmd94, sizeof cmd94, "cx tools/release-post.cx -- run --version 0.0.94 --dry --repo '%s'", cwd)) return 2;
+            if (cx_fmt(cmd94, sizeof cmd94, "%s run --version 0.0.94 --dry --repo '%s'%s", post_cmd(0), cwd, historic_bins)) return 2;
             rc = ckk_sh_t("check-release-post", cmd94, out, (int)sizeof out, 55);
             ck(rc != 0 && has("BLOCKED:index-seal"), "real-094-dry-blocked-index-seal");
         }
@@ -815,7 +873,7 @@ int main(int argc, char **argv) {
         if (cx_write(live_freeze_path, live_freeze, strlen(live_freeze))) return 2;
         seed_root_files(ape998, "");
         sy_unlink(stf);
-        if (prepare_alt_rp_tree("disable-root-up", "g_dry = 0; g_exec = 0; g_root_up = 1;", "g_dry = 0; g_exec = 0; g_root_up = 0;", mdir, sizeof mdir) == 0) {
+        if (prepare_alt_rp_tree(1, mdir, sizeof mdir) == 0) {
             rc = run_rp_in(mdir, "run --version 9.9.9 --execute --integrator freeze-test");
             int rc_step5_blk = (rc != 0 && has("POST_STEP\t5\troot-upgrade\tSKIPPED") && has("BLOCKED:root-upgrade"));
             ck(rc_step5_blk && pred_thaw_stale_refused(cwd) && pred_thaw_stale_refused(mdir),
@@ -824,7 +882,7 @@ int main(int argc, char **argv) {
 
         /* Mutant 2: SKIPPED wrongly sets DONE on Step 5 */
         sy_unlink(stf);
-        if (prepare_alt_rp_tree("skip-marks-done", "if (rc == 0 && !g_step_skipped[n] && g_exec) {", "if (rc >= 0 && g_exec) {", mdir, sizeof mdir) == 0) {
+        if (prepare_alt_rp_tree(2, mdir, sizeof mdir) == 0) {
             rc = run_rp_in(mdir, "run --version 9.9.9 --execute --no-root-upgrade defer-reason --integrator freeze-test");
             int rc_skip_blk = (rc != 0 && has("POST_STEP\t5\troot-upgrade\tSKIPPED") && has("BLOCKED:root-upgrade"));
             ck(rc_skip_blk && pred_thaw_stale_refused(cwd) && pred_thaw_stale_refused(mdir),
@@ -832,7 +890,7 @@ int main(int argc, char **argv) {
         } else ck(0, "mutant-skip-marks-done-still-blocks-thaw");
 
         /* Mutant 3 (B5): skip-thaw-root-gate killed by pred_thaw_stale_refused (clean=1, mutant=0) */
-        if (prepare_alt_rp_tree("skip-thaw-root-gate", "if (!gate_ok) {", "if (0 && !gate_ok) {", mdir, sizeof mdir) == 0) {
+        if (prepare_alt_rp_tree(3, mdir, sizeof mdir) == 0) {
             int clean_ok = pred_thaw_stale_refused(cwd);
             int mut_esc  = pred_thaw_stale_refused(mdir);
             ck(clean_ok == 1 && mut_esc == 0, "mutant-skip-thaw-root-gate-killed-red-then-green");
@@ -841,10 +899,7 @@ int main(int argc, char **argv) {
         /* Mutant 4 (B4a + B5): early shortcut when freeze.tsv has no active row killed by pred_thaw_empty_freeze_stale_refused */
         if (cx_fmt(cmd, sizeof cmd, "printf '# freeze\\n' > '%s/build/freeze.tsv'", root)) return 2;
         (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
-        if (prepare_alt_rp_tree("b4a-early-return",
-                "    /* Unconditional verification BEFORE consulting build/freeze.tsv: Y2 + release SHA + live Gate 24 */\n",
-                "    if (!cx_fmt(frz_p, sizeof frz_p, \"%s/build/freeze.tsv\", g_repo) && rp_freeze_row_find(frz_p, g_ver, 0, 0, 0, 0) == 0) { post_step(8, \"OK\", \"already-thawed-or-absent\"); return 0; }\n",
-                mdir, sizeof mdir) == 0) {
+        if (prepare_alt_rp_tree(4, mdir, sizeof mdir) == 0) {
             int clean_ok = pred_thaw_empty_freeze_stale_refused(cwd);
             int mut_esc  = pred_thaw_empty_freeze_stale_refused(mdir);
             ck(clean_ok == 1 && mut_esc == 0, "mutant-b4a-early-return-killed-red-then-green");
@@ -857,10 +912,7 @@ int main(int argc, char **argv) {
             root, real_y2, real_y2, ev)) return 2;
         (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
         seed_root_files(ape999, "11223344556677889900aabbccddeeff00112233");
-        if (prepare_alt_rp_tree("b4b-early-break",
-                "                rp_status_is_bad(l + c2o, c2l) ||\n                rp_status_is_bad(l + c4o, c4l)) {\n                bad = 1;\n                break;\n            }",
-                "                0) { bad = 1; break; }",
-                mdir, sizeof mdir) == 0) {
+        if (prepare_alt_rp_tree(5, mdir, sizeof mdir) == 0) {
             /* Also strip break loop check behavior by checking clean=1 vs mutant on FAIL row */
             int clean_ok = pred_y2_fail_row_refused(cwd);
             int mut_esc  = pred_y2_fail_row_refused(mdir);

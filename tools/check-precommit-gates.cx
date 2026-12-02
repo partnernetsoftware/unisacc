@@ -20,6 +20,8 @@
  * Last line CHECK_PRECOMMIT_GATES<TAB>failed=N; rc 1 when N > 0. */
 #pragma unisa use cxlib.flowexec
 #pragma unisa use cxlib.productpkg
+#pragma cx use cxlib.boundenv
+#pragma cx use cxlib.commandlimits
 #pragma unisa use sys.posix
 #pragma unisa use sys.proc
 #pragma unisa use sys.io
@@ -37,18 +39,34 @@
 #define PCG_RUN "pcg_run(){ tool=$1; shift; if [ -n \"${DEVSVC_SELF_BIN:-}\" ] && [ -x \"$DEVSVC_SELF_BIN\" ]; then \"$DEVSVC_SELF_BIN\" run --local --quiet \"$tool\" -- \"$@\"; else sh ./unisacc.com \"$tool\" -- \"$@\"; fi; }; "
 
 static int failed;
+static double batch_hard_at;
 static char root[2048], fx[2400], lockd[2500], ready[2500], out[16384];
 static void ck(int ok, const char *name) { if (ok) sy_printf("PASS\tcheck-precommit-gates.%s\n", name); else { failed++; sy_printf("FAIL\tcheck-precommit-gates.%s\n", name); } }
 static void unlock(void) { char p[2600]; if (!lockd[0]) return; if (!cx_fmt(p, sizeof p, "%s/pid", lockd)) sy_unlink(p); sy_rmdir(lockd); }
 static void die(const char *s) { sy_eprintf("check-precommit-gates: REFUSE %s\n", s); unlock(); exit(2); }
 static int has(const char *o, const char *s) { return tx_find(o, tx_len(o, 1 << 20), s, tx_len(s, 4096)) >= 0; }
 
+static int fixture_step_seconds(void) {
+    long inner_ms = cl_cmd_inner_ms();
+    long cleanup_ms = cl_batch_budget_ms() - inner_ms;
+    double usable_ms = be_left(batch_hard_at) * 1000.0 - cleanup_ms;
+    if (usable_ms < 1000.0) return 0;
+    return (int)((usable_ms < inner_ms ? usable_ms : inner_ms) / 1000.0);
+}
+
 /* sh -c SCRIPT (cwd = the fixture when INFX); stdout+stderr into OUT; bounded */
 static int sh(const char *script, char *out, int cap, int infx) {
     char *av[] = {"sh", "-c", 0, 0}, *o = 0; size_t on = 0; int rc; static char full[12000];
+    int secs = fixture_step_seconds();
+    if (!secs) {
+        if (cap > 0) out[0] = 0;
+        sy_eprintf("PCG_STEP_TIMEOUT\tseconds=0\n");
+        return 124;
+    }
     if (cx_fmt(full, sizeof full, "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; %s%s%s { %s\n} 2>&1", infx ? "cd " : "", infx ? fx : "", infx ? " &&" : "", script)) die("script too long");
     av[2] = full;
-    rc = cx_runv_timeout(av, 50, &o, &on);
+    rc = cx_runv_timeout(av, secs, &o, &on);
+    if (rc == 124) sy_eprintf("PCG_STEP_TIMEOUT\tseconds=%d\n", secs);
     if (cap > 0) { size_t m = o ? on : 0; if (m > (size_t)cap - 1) m = (size_t)cap - 1; if (m) tx_copy(out, cap, o, (long)m); else cx_fmt(out, (size_t)cap, "%s", o ? o : ""); out[m] = 0; }
     if (o) mm_free(o);
     return rc;
@@ -116,11 +134,14 @@ static void setup(const char *group, int prepared) {
         cx_fmt(flkp, sizeof flkp, "%s.flock", fx)) die("path");
     if (!cx_fmt(c, sizeof c, "%s/.cache/unisacc/check-precommit-gates", home)) (void)sy_mkdir_all(c, 0755);
     lfd = sy_open(flkp, 2 | 64, 0600);
-    if (lfd >= 0) for (li = 0; li < 600; li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
+    if (lfd >= 0) for (li = 0; li < 600 && fixture_step_seconds(); li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
     if (cx_fmt(c, sizeof c, "mkdir -p %s/.cache/unisacc/check-precommit-gates && if mkdir %s 2>/dev/null; then echo $PPID > %s/pid; echo LOCK_OK; "
                             "elif kill -0 \"$(cat %s/pid 2>/dev/null)\" 2>/dev/null; then echo LOCK_HELD; else echo $PPID > %s/pid; echo LOCK_OK; fi", home, lockd, lockd, lockd, lockd)) die("script");
-    sh(c, out, sizeof out, 0);
-    if (!has(out, "LOCK_OK")) { lockd[0] = 0; die("another check-precommit-gates run holds the fixture lock"); }
+    int lock_rc = sh(c, out, sizeof out, 0);
+    if (!has(out, "LOCK_OK")) {
+        lockd[0] = 0;
+        die(lock_rc == 124 ? "fixture lock deadline" : "another check-precommit-gates run holds the fixture lock");
+    }
     if(prepared)consume_ready();
     else {
     if(sy_exists(ready)==1&&sy_unlink(ready))die("fixture readiness cleanup");
@@ -136,7 +157,8 @@ static void setup(const char *group, int prepared) {
                                register any shard the fixture inventory now needs, with the exact tools-compile batch contract */
                             " && n=$(grep -c . tests/tools-compile-sources.tsv) && i=$(grep -c '^tools-compile-' tests/batches.tsv) && while [ $i -lt $(( (n + 7) / 8 )) ]; do"
                             " printf 'tools-compile-%%03d" T "IMPLEMENTED" T "contract" T "tests/tools-compile.cx" T "SOURCE" T "lnx/x86_64" T "85" T "-" T "tests/tools-compile.cx" T "{root};{out};%%d" T "tools.compile-all" T "rc0:TOOLS_COMPILE" T "product" T "commit\\n' $i $i >> tests/batches.tsv; i=$((i + 1)); done"
-                            " && git add -A && echo SETUP_INDEX_BEGIN && pcg_run tools/tool-index.cx --tables && git add build/table-index.tsv && git commit -qm base && echo SETUP_OK",
+                            " && git add -A && echo SETUP_INDEX_BEGIN && pcg_run tools/tool-index.cx --tables && git add build/table-index.tsv && git commit -qm base"
+                            " && git update-ref refs/heads/main HEAD && echo SETUP_OK",
                fx, fx, root, fx, root, root, root, fx, root, root, fx, root, root, root, fx, root, fx, fx, root)) die("script");
     int setup_rc=sh(c, out, sizeof out, 0);
     if (!has(out, "SETUP_OK")) {
@@ -270,9 +292,13 @@ static void group_toolsreg(int part) {
     if (cx_fmt(sr, sizeof sr,
        " git add tests/tools-compile-sources.tsv; %s BRC=$?; echo BMSG=$(grep -c 'BLOCKED tools' p.out); grep '^PRECOMMIT_GATES' p.out | sed 's/^/B_/';",
        pc)) die("script");
+    /* The deletion is a window action. Its generated registry update is an integrator action. */
     if (cx_fmt(sb, sizeof sb,
        " git commit -qm zzt --no-verify; git rm -q tools/zzt.cx; %s CRC=$?; echo CMSG=$(grep -c 'BLOCKED tools-compile registry REFUSE removed" T "tools/zzt.cx' p.out);"
-       " grep -v '^tools/zzt.cx' tests/tools-compile-sources.tsv > tcs.tmp; mv tcs.tmp tests/tools-compile-sources.tsv; git add tests/tools-compile-sources.tsv; %s DRC=$?; echo DMSG=$(grep -c 'BLOCKED tools' p.out)",
+       " work_branch=$(git symbolic-ref --short HEAD) && anchor=$(git rev-parse refs/heads/main) &&"
+       " git update-ref refs/heads/main HEAD && git switch -q main || exit 2;"
+       " grep -v '^tools/zzt.cx' tests/tools-compile-sources.tsv > tcs.tmp; mv tcs.tmp tests/tools-compile-sources.tsv; git add tests/tools-compile-sources.tsv; %s DRC=$?; echo DMSG=$(grep -c 'BLOCKED tools' p.out);"
+       " git switch -q \"$work_branch\" && git update-ref refs/heads/main \"$anchor\"",
        pc, pc)) die("script");
     if (part == 4) {
         if (cx_fmt(c, sizeof c, PCG_RUN
@@ -827,7 +853,7 @@ static int ccx_setup_repo(const char *tmp, char *out, int cap, int warm_tools) {
         "ln -s '%s/unisacc.com' '%s/repo/unisacc.com' && "
         "cd '%s/repo' && git init -q && git config user.name pcg && git config user.email pcg@e && "
         "git add -A && sh '%s/unisacc.com' '%s/tools/tool-index.cx' -- --tables --root '%s/repo' >/dev/null 2>&1 && "
-        "git add build/table-index.tsv && git commit -qm base%s && echo PREP_OK",
+        "git add build/table-index.tsv && git commit -qm base && git update-ref refs/heads/main HEAD%s && echo PREP_OK",
         tmp, root2, tmp, root2, tmp, root2, tmp, root2, tmp, tmp, root2, root2, tmp, warm)) return -1;
     return sh(cmd, out, cap, 0);
 }
@@ -842,7 +868,7 @@ static int ccx_consume_ready(char *tmp, size_t tcap) {
         cx_fmt(flkp, sizeof flkp, "%s/.cache/unisacc/check-precommit-gates/fx-canary-cxlib.flock", home))
         return 1;
     lfd = sy_open(flkp, 2 | 64, 0600);
-    if (lfd >= 0) for (li = 0; li < 600; li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
+    if (lfd >= 0) for (li = 0; li < 600 && fixture_step_seconds(); li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
     if (!sy_read_file(rpath, &saved, &n, 4096) && saved && n > 16 && !strncmp((const char *)saved, "ccx-ready-v1\ndir=", 17)) {
         long i = 17, k = 0;
         while (i < n && saved[i] != '\n' && k + 1 < (long)tcap) tmp[k++] = (char)saved[i++];
@@ -893,6 +919,13 @@ static void group_canary_cxlib(int prepared) {
 }
 
 int main(int argc, char **argv) {
+    double inherited_at, now = be_now();
+    const char *why = 0;
+    int inherited = be_deadline(&inherited_at, &why);
+    if (now < 0.0) die("deadline-clock-unreadable");
+    if (inherited < 0) die(why);
+    batch_hard_at = now + cl_batch_budget_ms() / 1000.0;
+    if (inherited > 0 && inherited_at < batch_hard_at) batch_hard_at = inherited_at;
     if (argc == 3 && tx_eqz(argv[1], "--fixture-register-tool")) return pcg_fixture_register(argv[2]);
     if (argc == 4 && tx_eqz(argv[1], "--fixture-batch")) return pcg_fixture_batch(argv[2],argv[3]);
     if (argc == 4 && tx_eqz(argv[1], "--prepare")) {
@@ -913,7 +946,7 @@ int main(int argc, char **argv) {
                     cx_fmt(repo, sizeof repo, "%s/repo", tmp)) die("path");
                 (void)sy_mkdir_all(cdir, 0755);
                 lfd = sy_open(flkp, 2 | 64, 0600);
-                if (lfd >= 0) for (li = 0; li < 600; li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
+                if (lfd >= 0) for (li = 0; li < 600 && fixture_step_seconds(); li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
                 if (sy_exists(rpath) == 1) {
                     unsigned char *old = 0; int64_t on = 0;
                     if (!sy_read_file(rpath, &old, &on, 4096) && old && on > 16 && !strncmp((const char *)old, "ccx-ready-v1\ndir=", 17)) {
