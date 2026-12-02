@@ -356,6 +356,14 @@ static int fake_unisacc(int argc, char **argv) {
                 if(put(fdir,"y1-pushed-without-reply","1"))return 1;
                 return 124;
             }
+            if (cx_fmt(q, sizeof q, "%s/draft-lost-at-y1", fdir)) return 2;
+            if (sy_exists(q) == 1) {
+                if (cx_fmt(q, sizeof q, "%s/state", fdir)) return 2;
+                char *state = slurp(q);
+                int was_draft = state && tx_eqz(state, "true");
+                free(state);
+                if (!was_draft || cx_write(q, "none", 4)) return 2;
+            }
         }
         if (mi > 0 && mi + 1 < argc && strstr(argv[mi + 1], " Y2:") &&
             sy_env("CHECK_RX_INTEGRATOR"))
@@ -377,6 +385,13 @@ static int fake_unisacc(int argc, char **argv) {
         if(argi(argc,argv,"--list-steps")>0){sy_printf("%s",readback_steps);return 0;}
         if(argc<=11)return 2;
         int draft=tx_eqz(argv[9],"true"), final=tx_eqz(argv[11],"zip-members");
+        if (draft && tx_eqz(argv[11], "metadata")) {
+            if (cx_fmt(q, sizeof q, "%s/state", fdir)) return 2;
+            char *state = slurp(q);
+            int is_draft = state && tx_eqz(state, "true");
+            free(state);
+            if (!is_draft) return 1;
+        }
         cx_fmt(q, sizeof q, "%s/readback-timeout-once", fdir);
         if(!draft && sy_exists(q)==1){
             if(argc<10 || sy_mkdir(argv[7],0700))return 2;
@@ -536,7 +551,7 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     ci_json(0);
     put(td, "ci.log", "report\tx\t2026Z lnx=/ho" "me/runner/work osx=/Us" "ers/runner/work CANDIDATE_QUALIFY\tverdict=QUALIFIED\tpass=42\tfail=0\tnot_run=0\tinvalid=0\n");
     put(td, "state", "none"); put(td, "calls.log", "");
-    static const char *markers[] = {"corrupt-download", "readback-fail", "draft-final-fail", "y1-lost-after-push",
+    static const char *markers[] = {"corrupt-download", "readback-fail", "draft-final-fail", "draft-lost-at-y1", "y1-lost-after-push",
                                     "y1-pushed-without-reply", "y1-fail-before-commit", "push-real",
                                     "bare-push-seen", "advance-at-ci", "advance-at-readback",
                                     "pin-env-leaked", "events-hang", "events-fail", 0};
@@ -1594,7 +1609,7 @@ static void part_w(void) {
     cx_fmt(p, sizeof p, "%s/warm-near-prefix", td); rmrf(p);
     cx_fmt(p, sizeof p, "%s/nocache", td); rmrf(p);
 }
-/* Reuse with an alternate executor built with M-skip-draft-readback. */
+/* Reuse with M-skip-draft-readback and M2-skip-private-draft-state executors. */
 static void part_draft_before_publish(void) {
     for (int wrong_baseline = 0; wrong_baseline <= 1; wrong_baseline++) {
         fixture(99, 0, 0, 1);
@@ -1616,6 +1631,22 @@ static void part_draft_before_publish(void) {
         free(state);
         free(c);
     }
+
+    fixture(99, 0, 0, 1);
+    if (put(td, "draft-lost-at-y1", "1")) die("lost draft fixture");
+    int rc = rx(0, 0, 0, 0);
+    char p[4400];
+    if (cx_fmt(p, sizeof p, "%s/state", td)) die("lost draft state path");
+    char *state = catf(p), *c = calls();
+    int ok = rc == 2 && state && tx_eqz(state, "none") && c &&
+             has(out, "release-exec: REFUSE RELEASE_EXEC_GATE_DRAFT_FULL_READBACK step=5 expected a private draft before publish") &&
+             !has(c, "unisacc tools/check-run-comm -- --verify-old-control") &&
+             !has(c, "unisacc release/tools/c47-1-readback") &&
+             !has(c, "gh -R example/fixture release edit");
+    if (!ok) sy_printf("lost draft fixture rc=%d state=%s\n%s\n", rc, state ? state : "(missing)", out);
+    ck(ok, "draft.missing-at-step-five-refuses-before-readback-or-publish");
+    free(state);
+    free(c);
 }
 
 static void part_g(void) {
