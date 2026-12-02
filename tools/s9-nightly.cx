@@ -5,9 +5,6 @@
  * tier: commit -> init 带 "--tier commit";daily -> init 不带 --tier(s9-shards 只认 commit,缺省即全层)。
  * Real execution admits only canonical absolute RUN accepted by cxlib.sessionroot, except release chains.
  * invalid output is refused before construction or preparation state. --output-controls tests this contract.
- * --priority runs the timed tool queue without constructing the full nightly map.
- * One --max-steps window admits one batch; this partial lane never qualifies a full nightly.
- * --priority-state DIR persists progress for the exact source and candidate only.
  *   cx tools/s9-nightly.cx -- ROOT --resume RUN [--tier T] [--date D] [--max-steps N] [--step-s S] [--fake SCRIPT]
  *
  * --resume RUN: 沿用已 init+prepare 的 RUN(须含 session.tsv),跳过 build/init/prepare,
@@ -60,9 +57,6 @@
 #pragma unisa use cxlib.sessionroot
 #pragma unisa use cxlib.allsession
 #pragma unisa use cxlib.kernelinputs
-#pragma unisa use cxlib.outfmt
-#pragma unisa use sys.posix
-#pragma unisa use cxlib.productpkg
 
 static char root[4096], why[512];
 static const char *fake;
@@ -71,7 +65,6 @@ static char logbuf[8000];
 static int logn, truncated;
 static long last_ms;
 static int step_s_cur; /* >0 仅在 step 调用期间设置 */
-static long boot_deadline=-1;
 static const char *xa4, *xa5;
 static void die(const char *a, const char *b) { tool_die("s9-nightly", a, b, 2); }
 static int L_I(const char *id) { double v = lm_get(id, 0); if (v < 0) die("limit-unknown", id); return (int)v; }
@@ -111,16 +104,10 @@ static char *step_env[2];
 static char step_env_buf[96];
 static int run_step(char **v, const char *cwd, int sec, np_result *r) {
     char **ev = 0;
-    if(boot_deadline>=0) {
-        int left=nd_remaining(boot_deadline)-8;
-        if(left<=0)return 124;
-        if(sec>left)sec=left;
-    }
     /* step 动词:子进程环境带 UNISACC_BOUND_DEADLINE_MONO=单调时钟(CLOCK_MONOTONIC)当前+step_s,与 s9-shards as_now 同源 */
     if (v[0] && step_s_cur > 0) {
         sy_ts_t t;
-        int grant=step_s_cur<sec?step_s_cur:sec;
-        if (sy_mono(&t) || cx_fmt(step_env_buf, sizeof step_env_buf, "UNISACC_BOUND_DEADLINE_MONO=%.9f", (double)t.sec + (double)t.nsec / 1e9 + grant)) die("deadline-env", 0);
+        if (sy_mono(&t) || cx_fmt(step_env_buf, sizeof step_env_buf, "UNISACC_BOUND_DEADLINE_MONO=%.9f", (double)t.sec + (double)t.nsec / 1e9 + step_s_cur)) die("deadline-env", 0);
         step_env[0] = step_env_buf;
         step_env[1] = 0;
         ev = step_env;
@@ -438,31 +425,6 @@ static int scan_run(const char *runp, int *starts, int *dones) {
     closedir(d);
     return nu;
 }
-/* Only final aggregate output (including a cleanly reported batch failure)
- * has verified states. Phase reports and refused/aborted aggregates do not. */
-static const char *report_aggregate;
-static void append_batch_report(np_buf *report, const char *source) {
-    size_t n=0;
-    char *data=cx_read(source,&n);
-    if(!data)die("read-aggregate-report",source);
-    int section=0;
-    for(const char *line=data,*end=data+n;line<end;){
-        const char *e=memchr(line,'\n',end-line);
-        if(!e)break;
-        if(e-line>6&&!memcmp(line,"BATCH\t",6)){
-            const char *id=line+6,*v=memchr(id,'\t',e-id);
-            if(v&&v>id){
-                const char *a=memchr(v+1,'\t',e-v-1);
-                if(a&&e-a>10&&!memcmp(a,"\tattempts=",10)&&a[10]>='1'&&a[10]<='9'){
-                    if(!section){np_puts(report,"batch_id\tverdict\n");section=1;}
-                    np_put(report,id,a-id);np_puts(report,"\n");
-                }
-            }
-        }
-        line=e+1;
-    }
-    free(data);
-}
 static void write_report(const char *path, const char *status) {
     char body[9000];
     int n;
@@ -470,12 +432,7 @@ static void write_report(const char *path, const char *status) {
                  "s9-nightly\nstatus\t%s\npass\t%d\nfail\t%d\nnot_executed\t%d\ntruncated\t%d\nlog\tname\twall_ms\n%s",
                  status, pass_n, fail_n, notexec_n, truncated, logbuf);
     if (n < 0 || n >= (int)sizeof body) die("report-bound", 0);
-    if(report_aggregate){
-        np_buf report={0};np_put(&report,body,(size_t)n);
-        append_batch_report(&report,report_aggregate);
-        if(cx_write(path,report.p,report.n))die("write",path);
-        free(report.p);
-    } else if (cx_write(path, body, (size_t)n)) die("write", path);
+    if (cx_write(path, body, (size_t)n)) die("write", path);
 }
 /* 初始化收据只缓存构造，不缓存任何测试结论。调用方 cwd 必须是本工具源码树。
  * build -> map -> init-session -> prepare-1..6；每次显式子相只运行一相。
@@ -937,438 +894,6 @@ static int map_family_phase(const char *run,const char *tier,const char *family,
     mapfile[canonical.n]=0;free(canonical.p);
     if(map_verify_only)return evidence_file(mappath,mapfile,0)==1?0:-1;
     return cx_write(mappath,mapfile,strlen(mapfile));
-}
-
-/* The timed F tool contracts, in execution order. Registry rows, not this
- * list, decide tier, executability, declared material inputs and oracle. */
-static const char *const priority_ids[] = {
-    "chain-ready-freeze","chain-ready-freeze-m0","chain-ready-freeze-m0-b","chain-ready-freeze-m0-c",
-    "chain-ready-freeze-m1","chain-ready-freeze-m2","chain-ready-freeze-m3-a","chain-ready-freeze-m3-b",
-    "check-gen-all-check","check-gen-all-drift","check-gen-all-drift-lane-block","check-gen-all-drift-lane-sync",
-    "check-gen-all-hang","check-gen-all-part2","check-gen-all-pass","check-gen-all-ready",
-    "check-gen-all-ready-precommit","check-gen-all-split","check-gen-all-synth","check-gen-all-unstaged",
-    "devsvc-git-commit-local","prerun-alert","prerun-alert-surface","prerun-evidence-load","prerun-pack",
-    "prerun-prewarm","prerun-run-drive","prerun-sampler-lifecycle","prerun-sampler-parent",
-    "prerun-window-disk","prerun-window-peak"
-};
-enum { PRIORITY_N = sizeof priority_ids / sizeof priority_ids[0], PRIORITY_STATE_CAP = 32768 };
-static const char *const priority_tools[] = {
-    "check-devsvc-git-tool","devsvc-core-tool","commit-own-tool","push-replay-tool"
-};
-typedef struct {
-    char marker[128], headers[32], materials[512], reason[256], raw[840], status[16];
-    int eligible, historical;
-} PriorityBatch;
-static int priority_can_skip(const PriorityBatch *b){return b->historical&&!strcmp(b->status,"PASS");}
-static int priority_red(const PriorityBatch *b){return !strcmp(b->status,"FAIL");}
-static PriorityBatch priority_batches[PRIORITY_N];
-
-static int priority_materials(const char *at) {
-    tp_material_decl d;
-    int rc;
-    while ((rc=tp_material_next(&at,&d))>0) {
-        int k=0;
-        while (k<4 && strcmp(d.name,priority_tools[k])) k++;
-        if(k==4 || d.kind!=1)return 0;
-    }
-    return rc==0;
-}
-static void priority_observe(const tp_batch_view *row,void *ctx) {
-    int k=0;
-    while(k<PRIORITY_N&&strcmp(row->id,priority_ids[k]))k++;
-    if(k==PRIORITY_N)return;
-    PriorityBatch *b=&priority_batches[k];
-    const char *reason=0;
-    if(strcmp(row->tier,"commit")||strcmp(row->implementation,"IMPLEMENTED")||
-       strcmp(row->mode,"SOURCE")||!as_wave_platform_allowed(row->platform))reason="policy:registry-scope";
-    else if(!priority_materials(row->materials))reason="policy:requires-outside-priority-material";
-    if(cx_fmt(b->materials,sizeof b->materials,"%s",row->materials)||
-       cx_fmt(b->headers,sizeof b->headers,"%s",row->headers)||
-       strncmp(row->expect,"rc0:",4)||cx_fmt(b->marker,sizeof b->marker,"%s",row->expect+4))
-        reason="policy:registry-fields";
-    if(reason)cx_fmt(b->reason,sizeof b->reason,"%s",reason);
-    else b->eligible=1;
-}
-static void priority_ignore_coverage(const tp_coverage_view *row,void *ctx) { (void)row;(void)ctx; }
-static int priority_registry(void) {
-    char p[4400];size_t rn=0,cn=0;
-    if(as_join(p,sizeof p,root,"tests/batches.tsv"))return -1;
-    char *rows=as_read(p,0,&rn,why,sizeof why);
-    if(!rows)return -1;
-    if(as_join(p,sizeof p,root,"tests/coverage.tsv")){free(rows);return -1;}
-    char *cov=as_read(p,0,&cn,why,sizeof why);
-    tp_observer ob={priority_observe,priority_ignore_coverage,0};tp_summary summary;
-    int rc=!cov||tp_visit(root,rows,rn,cov,cn,&ob,&summary,why,sizeof why);
-    free(cov);free(rows);
-    return rc;
-}
-/* Accept exactly one complete runner record; unrelated, malformed, duplicated,
- * transported or stale-candidate output is not evidence of a tested batch. */
-static int priority_receipt(PriorityBatch *b,const char *id,const char *candidate,const char *s,size_t n,int rc) {
-    size_t at=0;const char *found=0;long found_n=0;
-    OfBatchRun r;
-    while(at<n) {
-        const char *p=s+at,*end=memchr(p,'\n',n-at);
-        if(!end)return 0;
-        long len=end-p;
-        at+=(size_t)len+1;
-        int parsed=of_parse_batch_run(p,len,&r,why,sizeof why);
-        if(!parsed)continue;
-        if(found||parsed!=1||strcmp(r.id,id)||
-           strcmp(r.candidate,candidate)||strcmp(r.headers,b->headers)||strcmp(r.marker,b->marker)||
-           strcmp(r.scope,"actual-one-batch-no-cached-result")||r.transport||
-           (!strcmp(r.status,"PASS")?(rc||r.rc):(strcmp(r.status,"FAIL")||rc!=1)))return 0;
-        found=p;found_n=len;
-    }
-    if(!found||tx_copy(b->raw,sizeof b->raw,found,found_n))return 0;
-    cx_fmt(b->status,sizeof b->status,"%s",r.status);
-    b->historical=0;b->reason[0]=0;
-    return 1;
-}
-static void priority_reason(PriorityBatch *b,const char *id,const np_result *r,int rc) {
-    for(const char *p=r->out;p&&*p;) {
-        const char *end=strchr(p,'\n');
-        OfDeferred d;
-        if(!end)break;
-        if(of_parse_deferred(p,end-p,&d,why,sizeof why)==1&&!strcmp(d.id,id)&&
-           !memchr(d.reason,'\r',strlen(d.reason))&&!cx_fmt(b->reason,sizeof b->reason,"%s",d.reason))return;
-        p=end+1;
-    }
-    cx_fmt(b->reason,sizeof b->reason,"no-valid-batch-receipt rc=%d",rc);
-}
-static const char *priority_family_reason(const char *name) {
-    if(!strcmp(name,"kernels"))return "policy:kernel-material-stages-required";
-    if(!strncmp(name,"ri-",3))return "policy:ri-material-not-prepared-in-priority-lane";
-    for(int k=0;k<PRIORITY_N;k++) {
-        PriorityBatch *b=&priority_batches[k];
-        if(tp_material_kind(b->materials,name,strlen(name))<1)continue;
-        if(b->status[0])return 0;
-        if(b->reason[0])return b->reason;
-        return "policy:priority-window-not-reached";
-    }
-    return "policy:outside-priority-material-closure";
-}
-
-static int priority_key(const char *head,const as_ident *inputs,const char *source,const char *queue,char digest[65]) {
-    char wire[4800];
-    if(cx_fmt(wire,sizeof wire,"S9-PRIORITY-ID-v1\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n",
-              root,head,inputs->candidate_kind,inputs->candidate,inputs->legacy_candidate,
-              inputs->registry,inputs->sid,inputs->harness,source,queue))return -1;
-    cx_sha256_hex(wire,strlen(wire),digest);
-    return 0;
-}
-static int priority_identity(char digest[65]) {
-    np_result r={0};as_ident inputs;
-    char source[65],queue[65];
-    char *v[]={"git","--no-replace-objects","rev-parse","--verify","HEAD",0};
-    int rc=run_step(v,root,10,&r);
-    const char *p=sy_env("UNISACC_S9_NIGHTLY_SOURCE");
-    if(rc||r.residue||r.outn!=41||r.out[40]!='\n'||strspn(r.out,"0123456789abcdef")!=40||
-       as_identity(root,1,&inputs,why,sizeof why)||
-       as_sha_file(p&&*p?p:"tools/s9-nightly.cx",1,source,0,why,sizeof why)){np_free(&r);return -1;}
-    r.out[40]=0;
-    np_buf order={0};
-    for(int k=0;k<PRIORITY_N;k++){np_puts(&order,priority_ids[k]);np_puts(&order,"\n");}
-    cx_sha256_hex(order.p,order.n,queue);free(order.p);
-    rc=priority_key(r.out,&inputs,source,queue,digest);np_free(&r);
-    return rc;
-}
-static int priority_checkpoint(const char *path,const char *identity,const char *candidate,int *next,int write_it) {
-    char header[120];
-    if(write_it) {
-        if(cx_fmt(header,sizeof header,"S9-PRIORITY-v1\t%s\t%d\n",identity,*next))return -1;
-        np_buf wire={0};np_puts(&wire,header);
-        for(int k=0;k<PRIORITY_N;k++)if(priority_batches[k].status[0]) {
-            np_puts(&wire,priority_batches[k].raw);np_puts(&wire,"\n");
-        }
-        int rc=wire.n>PRIORITY_STATE_CAP?-1:sy_write_atomic(path,wire.p,wire.n,0600);free(wire.p);
-        return rc;
-    }
-    sy_stat_t st;int rc=sy_lstat(path,&st);
-    if(rc==-ENOENT)return 0;
-    if(rc||st.kind!='f'||st.uid!=(long)sy_uid())return -1;
-    unsigned char *bytes=0;int64_t n=0;
-    if(st.size>PRIORITY_STATE_CAP||sy_read_file(path,&bytes,&n,PRIORITY_STATE_CAP))return -1;
-    if(cx_fmt(header,sizeof header,"S9-PRIORITY-v1\t%s\t",identity)){free(bytes);return -1;}
-    size_t pn=strlen(header),at=pn;int cursor=0,ok=0;
-    if((size_t)n<=pn||memcmp(bytes,header,pn)||bytes[at]<'0'||bytes[at]>'9')goto done;
-    while(at<(size_t)n&&bytes[at]>='0'&&bytes[at]<='9') {
-        cursor=cursor*10+bytes[at++]-'0';
-        if(cursor>=PRIORITY_N||at>pn+2)goto done;
-    }
-    if(at==(size_t)n||bytes[at++]!='\n')goto done;
-    while(at<(size_t)n) {
-        const char *p=(char *)bytes+at,*end=memchr(p,'\n',(size_t)n-at);
-        OfBatchRun r;
-        if(!end||of_parse_batch_run(p,end-p,&r,why,sizeof why)!=1)goto done;
-        int k=0;while(k<PRIORITY_N&&strcmp(r.id,priority_ids[k]))k++;
-        if(k==PRIORITY_N||!priority_batches[k].eligible||priority_batches[k].status[0]||
-           !priority_receipt(&priority_batches[k],priority_ids[k],candidate,p,(size_t)(end-p+1),strcmp(r.status,"PASS")?1:0))goto done;
-        priority_batches[k].historical=1;
-        at+=(size_t)(end-p+1);
-    }
-    *next=cursor;ok=1;
-done:
-    free(bytes);
-    return ok?0:-1;
-}
-static int priority_lock(const char *dir,const char *identity,char *state,size_t cap) {
-    char real[4096],lock[4400];sy_stat_t st,now;size_t n=strlen(root);
-    if(sy_realpath(dir,real,sizeof real)<0||strcmp(real,dir)||
-       (!strncmp(real,root,n)&&(!real[n]||real[n]=='/'))||
-       sy_lstat(real,&st)||st.kind!='d'||st.uid!=(long)sy_uid()||
-       cx_fmt(state,cap,"%s/priority-%s.tsv",real,identity)||!sr_chain_ok(root,state,0,0)||
-       cx_fmt(lock,sizeof lock,"%s/.s9-priority.lock",real))return -1;
-    int fd=sy_open(lock,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
-    if(fd<0)return -1;
-    if(sy_fstat(fd,&st)||st.kind!='f'||st.uid!=(long)sy_uid()||sy_lstat(lock,&now)||
-       st.ino!=now.ino||st.dev!=now.dev||sy_flock(fd,6)){sy_close(fd);return -1;}
-    return fd;
-}
-/* One round-robin position spans HEAD changes; it conveys no batch result.
- * Commit the identity-bound verdict checkpoint first, then the position.
- * A crash between them may repeat an attempt on a newer HEAD, never skip proof. */
-static int priority_rotation(const char *dir,int *next,int write_it) {
-    const char *prefix="S9-PRIORITY-TURN-v1\t";
-    char path[4400],row[180];
-    if(cx_fmt(path,sizeof path,"%s/.s9-priority-turn.tsv",dir))return -1;
-    if(write_it) {
-        if(cx_fmt(row,sizeof row,"%s%s\n",prefix,priority_ids[*next]))return -1;
-        return sy_write_atomic(path,row,strlen(row),0600);
-    }
-    sy_stat_t st;int rc=sy_lstat(path,&st);
-    if(rc==-ENOENT)return 0;
-    if(rc||st.kind!='f'||st.uid!=(long)sy_uid()||st.size>=sizeof row)return -1;
-    int fd=sy_open_read(path);
-    if(fd<0)return -1;
-    rc=sy_read_full(fd,row,st.size);sy_close(fd);if(rc)return -1;
-    long n=st.size;
-    size_t pn=strlen(prefix);
-    if(n<=(long)pn+1||row[n-1]!='\n'||memcmp(row,prefix,pn)||
-       memchr(row+pn,'\n',n-pn-1)||memchr(row+pn,0,n-pn-1))return -1;
-    row[n-1]=0;
-    for(int k=0;k<PRIORITY_N;k++)if(!strcmp(row+pn,priority_ids[k])){*next=k;return 0;}
-    *next=0; /* A removed queue member is not a reusable position. */
-    return 0;
-}
-static int priority_sync_dir(const char *dir) {
-    int fd=sy_open(dir,O_RDONLY|O_DIRECTORY|O_CLOEXEC,0);
-    if(fd<0)return -1;
-    int rc=sy_fsync(fd);sy_close(fd);
-    return rc;
-}
-static int priority_run(const char *report,int max_steps,const char *state_dir) {
-    char product[4400],tool[4400],candidate[65],after[65],identity[65],state[4400];
-    int lock=-1,next=0;
-    if(priority_registry())die("REFUSE priority-registry",why);
-    int families=map_families_load();
-    if(families<0)die("REFUSE priority-materials",why);
-    if(as_join(product,sizeof product,root,"unisacc.com")||
-       as_join(tool,sizeof tool,root,"tools/affected.cx")||
-       pp_product_digest(root,candidate))die("REFUSE priority-candidate",why);
-    if(state_dir) {
-        if(priority_identity(identity))die("REFUSE priority-identity",why);
-        lock=priority_lock(state_dir,identity,state,sizeof state);
-        if(lock<0)die("REFUSE priority-state-directory-or-busy",state_dir);
-        if(priority_rotation(state_dir,&next,0))die("REFUSE priority-rotation",state_dir);
-        if(priority_checkpoint(state,identity,candidate,&next,0))die("REFUSE priority-checkpoint",state);
-    }
-    int launched=0,pass=0,fail=0,historical=0,first=next;
-    int window=L_I("s9.cmd");
-    for(int i=0;i<PRIORITY_N;i++) {
-        int k=(first+i)%PRIORITY_N;
-        PriorityBatch *b=&priority_batches[k];
-        if(priority_can_skip(b)){historical++;continue;}
-        if(!b->eligible||launched==max_steps)continue;
-        if(boot_deadline>=0&&nd_remaining(boot_deadline)<window+20) {
-            cx_fmt(b->reason,sizeof b->reason,"policy:nightly-deadline-before-window");
-            continue;
-        }
-        const char *id=priority_ids[k];
-        char *v[]={"sh",product,tool,"--","--tier","commit","--ids",(char *)id,
-                   "--prepare-materials","--run","-j","1",0};
-        np_result result={0};
-        launched++;
-        int rc=run_step(v,root,window,&result);
-        if(!result.residue&&priority_receipt(b,id,candidate,result.out,result.outn,rc)) {
-            if(priority_red(b))fail++;else pass++;
-        } else priority_reason(b,id,&result,rc);
-        np_free(&result);
-        next=(k+1)%PRIORITY_N;
-        if(state_dir) {
-            if(priority_identity(after)||strcmp(after,identity))die("REFUSE priority-identity-changed",0);
-            if(priority_checkpoint(state,identity,candidate,&next,1)||priority_sync_dir(state_dir))
-                die("REFUSE priority-checkpoint-write",state);
-            if(priority_rotation(state_dir,&next,1)||priority_sync_dir(state_dir))
-                die("REFUSE priority-rotation-write",state_dir);
-        }
-    }
-    if(pp_product_digest(root,after)||strcmp(candidate,after))die("REFUSE priority-candidate-changed",why);
-    int unresolved_red=0;
-    for(int k=0;k<PRIORITY_N;k++)unresolved_red+=priority_red(&priority_batches[k]);
-    const char *status=unresolved_red?"FAIL":"UNMEASURED";
-    char head[520];
-    if(cx_fmt(head,sizeof head,"s9-nightly\nscope\tpriority-commit-tool-batches\nrotation\tround-robin across HEADs; receipts same identity only; retain FAIL until valid PASS\nstatus\t%s\npass\t%d\nfail\t%d\nnot_executed\t%d\nearlier_verified\t%d\nunresolved_fail\t%d\n",
-              status,pass,fail,PRIORITY_N-pass-fail,historical,unresolved_red))die("priority-report-bound",0);
-    np_buf wire={0};
-    np_puts(&wire,head);
-    for(int k=0;k<PRIORITY_N;k++) {
-        PriorityBatch *b=&priority_batches[k];char row[560];
-        if(b->historical) {
-            if(priority_red(b)) {
-                if(cx_fmt(row,sizeof row,"PRIORITY_UNRESOLVED_FAIL\t%s\t%s\n",priority_ids[k],
-                          b->reason[0]?b->reason:"valid-rerun-not-observed"))die("priority-red-bound",0);
-                np_puts(&wire,row);
-            }
-            continue;
-        }
-        if(b->status[0]) {
-            np_puts(&wire,b->raw);np_puts(&wire,"\n");
-        } else {
-            if(cx_fmt(row,sizeof row,"BATCH_UNMEASURED\t%s\t%s\n",priority_ids[k],
-                      b->reason[0]?b->reason:b->eligible?"priority-window-not-reached":"registry-row-missing"))
-                die("priority-unmeasured-bound",0);
-            np_puts(&wire,row);
-        }
-    }
-    for(int k=0;k<families;k++) {
-        const char *name=map_families[k],*reason=priority_family_reason(name);
-        char row[560];
-        if(!reason)continue;
-        if(cx_fmt(row,sizeof row,"FAMILY\t%s\tUNMEASURED\t%s\n",name,reason))die("priority-family-bound",0);
-        np_puts(&wire,row);
-    }
-    for(int k=0;k<map_planned_n;k++) {
-        char row[320];
-        if(cx_fmt(row,sizeof row,"FAMILY\t%s\tUNMEASURED\tpolicy:not-implemented\n",map_planned[k]))die("priority-family-bound",0);
-        np_puts(&wire,row);
-    }
-    if(pass||fail)np_puts(&wire,"batch_id\tverdict\n");
-    for(int k=0;k<PRIORITY_N;k++)if(priority_batches[k].status[0]&&!priority_batches[k].historical) {
-        char row[160];
-        if(cx_fmt(row,sizeof row,"%s\t%s\n",priority_ids[k],priority_batches[k].status))die("priority-row-bound",0);
-        np_puts(&wire,row);
-    }
-    if(sy_write_atomic(report,wire.p,wire.n,0600))die("priority-report-write",report);
-    free(wire.p);
-    if(lock>=0)sy_close(lock);
-    for(int k=0;k<PRIORITY_N;k++)if(priority_batches[k].status[0]&&!priority_batches[k].historical)
-        printf("%s\t%s\n",priority_ids[k],priority_batches[k].status);
-    printf("S9_NIGHTLY\tstatus=%s\tpass=%d\tfail=%d\tlaunched=%d\tunresolved_fail=%d\treport=%s\n",status,pass,fail,launched,unresolved_red,report);
-    return 1;
-}
-
-static int priority_controls(void) {
-    static const char candidate[]="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    PriorityBatch b={0};char line[840],two[1700];int bad=0;
-    cx_fmt(b.headers,sizeof b.headers,"product");
-    cx_fmt(b.marker,sizeof b.marker,"EXPECTED");
-    OfBatchRun sample={0};
-    cx_fmt(sample.id,sizeof sample.id,"tool-check");
-    cx_fmt(sample.status,sizeof sample.status,"PASS");
-    cx_fmt(sample.marker,sizeof sample.marker,"%s",b.marker);
-    cx_fmt(sample.candidate,sizeof sample.candidate,"%s",candidate);
-    cx_fmt(sample.headers,sizeof sample.headers,"%s",b.headers);
-    cx_fmt(sample.scope,sizeof sample.scope,"actual-one-batch-no-cached-result");
-    cx_fmt(sample.assertions,sizeof sample.assertions,"1");
-    if(of_fmt_batch_run(line,sizeof line,&sample,why,sizeof why)<0||
-       cx_fmt(two,sizeof two,"%s%s",line,line))return 2;
-    bad+=!priority_materials("-");
-    bad+=priority_materials("kernels:path")||priority_materials("ri-flow-runtime:path");
-    bad+=priority_materials("devsvc-core-tool:sha256")||
-         !priority_materials("check-devsvc-git-tool:path,devsvc-core-tool:path,commit-own-tool:path,push-replay-tool:path");
-    bad+=!priority_receipt(&b,"tool-check",candidate,line,strlen(line),0);
-    bad+=priority_receipt(&b,"tool-check",candidate,"",0,0);
-    bad+=priority_receipt(&b,"other-id",candidate,line,strlen(line),0);
-    bad+=priority_receipt(&b,"tool-check","wrong-candidate",line,strlen(line),0);
-    bad+=priority_receipt(&b,"tool-check",candidate,two,strlen(two),0);
-    bad+=priority_receipt(&b,"tool-check",candidate,line,strlen(line)-1,0);
-    bad+=priority_receipt(&b,"tool-check",candidate,line,strlen(line),1);
-    OfDeferred def={0};char denied[512];
-    cx_fmt(def.id,sizeof def.id,"tool-check");
-    cx_fmt(def.reason,sizeof def.reason,"prepare-failed=devsvc-core-tool producer-missing");
-    if(of_fmt_deferred(denied,sizeof denied,&def,why,sizeof why)<0)return 2;
-    np_result r={0};r.out=denied;
-    priority_reason(&b,"tool-check",&r,3);
-    bad+=strcmp(b.reason,"prepare-failed=devsvc-core-tool producer-missing")!=0;
-    char state_dir[4400],state[4400],other[4400],checkpoint[3500];
-    if(sy_realpath(".",root,sizeof root)<0||sr_scratch("nightly-priority-check-",state_dir,sizeof state_dir)||
-       cx_fmt(sample.id,sizeof sample.id,"%s",priority_ids[0])||
-       of_fmt_batch_run(line,sizeof line,&sample,why,sizeof why)<0)return 2;
-    as_ident id={0};
-    char head[41]="0123456789012345678901234567890123456789";
-    char queue[65],key[65],different[65];
-    cx_fmt(queue,sizeof queue,"%s",candidate);
-    cx_fmt(id.candidate,sizeof id.candidate,"%s",candidate);
-    cx_fmt(id.registry,sizeof id.registry,"%s",candidate);
-    if(priority_key(head,&id,candidate,queue,key))return 2;
-    int owner=priority_lock(state_dir,key,state,sizeof state),next=1;
-    if(owner<0)return 2;
-    int contender=priority_lock(state_dir,key,other,sizeof other);
-    if(contender>=0){bad++;sy_close(contender);}
-    b.eligible=1;b.status[0]=0;
-    priority_batches[0]=b;
-    if(!priority_receipt(&priority_batches[0],priority_ids[0],candidate,line,strlen(line),0)||
-       priority_checkpoint(state,key,candidate,&next,1)||priority_sync_dir(state_dir))return 2;
-    priority_batches[0]=b;next=0;
-    char *inputs[]={head,id.candidate,id.registry,queue};
-    const char *labels[]={"head","product","registry","queue"};
-    for(int k=0;k<4;k++) {
-        inputs[k][0]='f';
-        if(priority_key(head,&id,candidate,queue,different))return 2;
-        inputs[k][0]='0';
-        priority_batches[0]=b;
-        if(!strcmp(key,different)||!priority_checkpoint(state,different,candidate,&next,0)) {
-            printf("FAIL\tpriority-identity-%s\n",labels[k]);bad++;
-        }
-    }
-    priority_batches[0]=b;
-    bad+=priority_checkpoint(state,key,"changed-candidate",&next,0)==0;
-    bad+=priority_checkpoint(state,key,candidate,&next,0)!=0||next!=1||
-        !priority_batches[0].historical||strcmp(priority_batches[0].status,"PASS");
-    /* A checkout-valid prior red must be retried, not skipped as historical PASS. */
-    cx_fmt(sample.status,sizeof sample.status,"FAIL");sample.rc=1;
-    if(of_fmt_batch_run(line,sizeof line,&sample,why,sizeof why)<0||
-       cx_fmt(checkpoint,sizeof checkpoint,"S9-PRIORITY-v1\t%s\t1\n%s",key,line)||
-       sy_write_atomic(state,checkpoint,strlen(checkpoint),0600))return 2;
-    priority_batches[0]=b;
-    if(priority_checkpoint(state,key,candidate,&next,0))return 2;
-    if(priority_can_skip(&priority_batches[0])) {
-        printf("FAIL\tpriority-checkpoint-suppresses-red\n");
-        bad++;
-    }
-    bad+=priority_receipt(&priority_batches[0],priority_ids[0],candidate,"",0,3)||
-         !priority_red(&priority_batches[0])||!priority_batches[0].historical;
-    cx_fmt(sample.status,sizeof sample.status,"PASS");sample.rc=0;
-    if(of_fmt_batch_run(line,sizeof line,&sample,why,sizeof why)<0)return 2;
-    bad+=!priority_receipt(&priority_batches[0],priority_ids[0],candidate,line,strlen(line),0)||
-         priority_red(&priority_batches[0])||priority_batches[0].historical;
-    priority_batches[0]=b;
-    if(cx_fmt(checkpoint,sizeof checkpoint,"S9-PRIORITY-v1\t%s\t1\n%s%s",key,line,line)||
-       sy_write_atomic(state,checkpoint,strlen(checkpoint),0600))return 2;
-    bad+=priority_checkpoint(state,key,candidate,&next,0)==0;
-    priority_batches[0]=b;
-    static char oversized[PRIORITY_STATE_CAP+1];
-    if(cx_fmt(oversized,sizeof oversized,"S9-PRIORITY-v1\t%s\t0\n",key)||
-       sy_write_atomic(state,oversized,sizeof oversized,0600))return 2;
-    bad+=priority_checkpoint(state,key,candidate,&next,0)==0;
-    next=7;
-    if(priority_rotation(state_dir,&next,1)||priority_sync_dir(state_dir))return 2;
-    if(priority_key("1123456789012345678901234567890123456789",&id,candidate,queue,different)||
-       cx_fmt(other,sizeof other,"%s/priority-%s.tsv",state_dir,different))return 2;
-    next=0;
-    bad+=priority_rotation(state_dir,&next,0)!=0||
-         priority_checkpoint(other,different,candidate,&next,0)!=0||next!=7||priority_batches[0].status[0];
-    contender=priority_lock(".",candidate,other,sizeof other);
-    if(contender>=0){bad++;sy_close(contender);}
-    sy_close(owner);
-    if(cx_rmtree(state_dir))return 2;
-    long deadline=nd_default_deadline();
-    bad+=deadline<0||nd_remaining(deadline)<1700||
-        nd_remaining(deadline+1800)>=0||nd_remaining(deadline-1800)>=0||
-        nd_deadline_parse("0 trailing")>=0;
-    printf("S9_PRIORITY_CONTROLS\tfailed=%d\n",bad);
-    return bad?1:0;
 }
 /* 底层封印必须与实际字节一致；不能把「存在」当成成功。 */
 static int phase_sha(const char *run,const char *leaf,char hash[65]) {
@@ -1862,13 +1387,11 @@ static int map_registry_controls(const char *fixture_root) {
 
 int main(int argc, char **argv) {
     if(argc==2&&tx_eqz(argv[1],"--output-controls"))return output_controls();
-    if(argc==2&&tx_eqz(argv[1],"--priority-controls"))return priority_controls();
     if(argc==2&&!strcmp(argv[1],"--ri-controls"))return ri_controls();
     if(argc==2&&!strcmp(argv[1],"--map-controls"))return map_controls();
     if(argc==3&&!strcmp(argv[1],"--map-controls"))return map_registry_controls(argv[2]);
     const char *run = 0, *tier = "commit", *date = 0;
-    const char *priority_state=0;
-    int resume = 0, phase = 0, agg_parts = 0, max_set = 0, step_set = 0, priority = 0;
+    int resume = 0, phase = 0, agg_parts = 0, max_set = 0, step_set = 0; /* phase: 0 all, 1 init, 2 steps, 3 aggregate */
     char report[4400], tmp[4000], datebuf[32], aggout[4400];
     static const char *const sfxs[] = {"", "-init", "-steps", "-aggregate", "-build", "-map", "-init-session", "-prepare-1", "-prepare-2", "-prepare-3", "-prepare-4", "-prepare-5", "-prepare-6"};
     int i, rc, steps, max_steps = 4, step_s = L_I("s9.step.max"), step_done = 0;
@@ -1887,12 +1410,6 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--tier") && i + 1 < argc) tier = argv[++i];
         else if (!strcmp(argv[i], "--date") && i + 1 < argc) date = argv[++i];
         else if (!strcmp(argv[i], "--fake") && i + 1 < argc) fake = argv[++i];
-        else if (!strcmp(argv[i], "--priority")) priority = 1;
-        else if (!strcmp(argv[i], "--priority-state") && i+1<argc && !priority_state) priority_state=argv[++i];
-        else if (!strcmp(argv[i], "--boot-deadline") && i+1<argc && boot_deadline<0) {
-            boot_deadline=nd_deadline_parse(argv[++i]);
-            if(nd_remaining(boot_deadline)<=8)die("REFUSE nightly-deadline",0);
-        }
         else if (!strcmp(argv[i], "--map-family") && i + 1 < argc) map_family = argv[++i];
         else if(!strcmp(argv[i],"--native-material-dir")&&i+1<argc)native_material_dir=argv[++i];
         else if(!strcmp(argv[i],"--seal-native-materials")&&i+2<argc){native_material_shards=argv[++i];native_material_waves=argv[++i];}
@@ -1975,13 +1492,6 @@ int main(int argc, char **argv) {
                 die("REFUSE candidate not executable", why2);
             }
         }
-    }
-    if(priority_state&&!priority)die("REFUSE priority-state-requires-priority",0);
-    if(priority) {
-        if(resume||phase||fake||strcmp(tier,"commit")||map_family||material_stage||
-           native_material_dir||native_material_shards||daily_no_candidate||agg_parts||step_set||steps_par_n||max_steps>64)
-            die("REFUSE priority-options",0);
-        return priority_run(report,max_steps,priority_state);
     }
     native_tier=tier;
     if(native_material_dir&&fake)die("native-materials","requires real prepared executors");
@@ -2166,7 +1676,6 @@ int main(int argc, char **argv) {
     save_to = 0;
     note("aggregate");
     }
-    if(rc==0||rc==1)report_aggregate=aggout;
     if (rc != 0) { fail_n++; write_report(report, "FAIL"); printf("S9_NIGHTLY\tstatus=FAIL\tstep=aggregate\trc=%d\treport=%s\n", rc, report); return 1; }
     pass_n++;
     notexec_n = 0;
