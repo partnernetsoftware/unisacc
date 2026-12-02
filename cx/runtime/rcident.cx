@@ -133,16 +133,16 @@ static void ri_find_root(const char *entry) {
     ri_rootn = 0;
     ri_root[0] = 0;
     if (!entry || !entry[0]) return;
+    n = tx_len(entry, 4095);
+    if (n <= 0 || tx_find(entry, n, "..", 2) >= 0) return;
     if (entry[0] == '/') {
-        n = tx_len(entry, 4095);
-        if (n <= 0 || tx_copy(dir, 4096, entry, n)) return;
+        if (tx_copy(dir, 4096, entry, n)) return;
     } else if (ri_cwdn > 0) {
-        long el = tx_len(entry, 4095);
-        if (el <= 0 || ri_cwdn + 1 + el >= 4095) return;
+        if (ri_cwdn + 1 + n >= 4095) return;
         if (tx_copy(dir, 4096, ri_cwd, ri_cwdn)) return;
         dir[ri_cwdn] = '/';
-        if (tx_copy(dir + ri_cwdn + 1, 4096 - ri_cwdn - 1, entry, el)) return;
-        n = ri_cwdn + 1 + el;
+        if (tx_copy(dir + ri_cwdn + 1, 4096 - ri_cwdn - 1, entry, n)) return;
+        n = ri_cwdn + 1 + n;
     } else return;
     while (n > 1) {
         i = n - 1;
@@ -162,14 +162,28 @@ static void ri_find_root(const char *entry) {
     }
 }
 
+static int ri_under_root(const char *p, long n) {
+    return ri_rootn > 0 && n >= (long)ri_rootn + 2 && tx_same(p, (long)ri_rootn, ri_root, (long)ri_rootn) &&
+           p[ri_rootn] == '/' && p[ri_rootn + 1] != '/';
+}
+
+static const char *ri_abs_rel(const char *p, char buf[4096]) {
+    long n;
+    if (!p || !p[0] || p[0] == '/' || ri_rootn <= 0 || ri_cwdn <= 0) return p;
+    n = tx_len(p, 4095);
+    if (n <= 0 || tx_find(p, n, "..", 2) >= 0 || ri_cwdn + 1 + n >= 4095) return p;
+    if (tx_copy(buf, 4096, ri_cwd, ri_cwdn)) return p;
+    buf[ri_cwdn] = '/';
+    if (tx_copy(buf + ri_cwdn + 1, 4096 - ri_cwdn - 1, p, n)) return p;
+    return buf;
+}
+
 const char *rk_norm(const char *p) {
     long n;
     if (!p) return p;
     n = tx_len(p, 4096);
     if (ri_rootn > 0) {
-        if (n >= (long)ri_rootn + 2 && tx_same(p, (long)ri_rootn, ri_root, (long)ri_rootn) &&
-            p[ri_rootn] == '/' && p[ri_rootn + 1] != '/')
-            return p + ri_rootn + 1;
+        if (ri_under_root(p, n)) return p + ri_rootn + 1;
         return p;
     }
     if (ri_cwdn <= 0) return p;
@@ -179,16 +193,47 @@ const char *rk_norm(const char *p) {
     return p + ri_cwdn + 1;
 }
 
+int rk_receipt_enc(const char *p, char *out, int cap) {
+    long n;
+    if (!p || !p[0] || !out || cap <= 4) return 1;
+    n = tx_len(p, 4096);
+    if (n <= 0 || n >= cap - 3) return 1;
+    if (p[0] != '/') {
+        out[0] = 'C'; out[1] = ':';
+        return tx_copy(out + 2, cap - 2, p, n);
+    }
+    if (ri_under_root(p, n)) {
+        out[0] = 'R'; out[1] = ':';
+        return tx_copy(out + 2, cap - 2, p + ri_rootn + 1, n - ri_rootn - 1);
+    }
+    if (ri_rootn == 0 && ri_cwdn > 0 && n >= (long)ri_cwdn + 2 && tx_same(p, (long)ri_cwdn, ri_cwd, (long)ri_cwdn) &&
+        p[ri_cwdn] == '/' && p[ri_cwdn + 1] != '/') {
+        out[0] = 'C'; out[1] = ':';
+        return tx_copy(out + 2, cap - 2, p + ri_cwdn + 1, n - ri_cwdn - 1);
+    }
+    return tx_copy(out, cap, p, n);
+}
+
 int rk_resolve(const char *rp, char *out, int cap) {
     long rl;
     if (!rp || !rp[0] || !out || cap <= 1) return 1;
     rl = tx_len(rp, cap);
     if (rl <= 0 || rl >= cap) return 1;
-    if (rp[0] == '/' || ri_rootn <= 0) return tx_copy(out, cap, rp, rl);
-    if (ri_rootn + 1 + rl >= cap) return 1;
+    if (rp[0] == '/') return tx_copy(out, cap, rp, rl);
+    if (rl > 2 && rp[0] == 'R' && rp[1] == ':') {
+        if (ri_rootn <= 0 || ri_rootn + 1 + (rl - 2) >= cap) return 1;
+        if (tx_copy(out, cap, ri_root, ri_rootn)) return 1;
+        out[ri_rootn] = '/';
+        return tx_copy(out + ri_rootn + 1, cap - ri_rootn - 1, rp + 2, rl - 2);
+    }
+    if (rl > 2 && rp[0] == 'C' && rp[1] == ':') return tx_copy(out, cap, rp + 2, rl - 2);
+    return tx_copy(out, cap, rp, rl);
+}
+
+int rk_root_map(char *out, int cap) {
+    if (!out || ri_rootn <= 0 || ri_rootn + 12 >= cap) return 1;
     if (tx_copy(out, cap, ri_root, ri_rootn)) return 1;
-    out[ri_rootn] = '/';
-    return tx_copy(out + ri_rootn + 1, cap - ri_rootn - 1, rp, rl);
+    return tx_copy(out + ri_rootn, cap - ri_rootn, "/cxroot.tsv", 11);
 }
 
 
@@ -282,6 +327,16 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
     rule = pin_rule_version();
     if (ri_app(&acc, &n, &cap, rule, tx_len(rule, 64) + 1)) goto bad;
     if (nsrc > 0 && sources[0]) ri_find_root(sources[0]);
+    if (ri_rootn > 0 && nsrc > 1) {
+        int sj = 1;
+        while (sj < nsrc) {
+            char ab[4096];
+            const char *sp = ri_abs_rel(sources[sj], ab);
+            long sl = sp ? tx_len(sp, 4096) : 0;
+            if (!sp || !ri_under_root(sp, sl)) { ri_rootn = 0; ri_root[0] = 0; break; }
+            sj = sj + 1;
+        }
+    }
     if (ri_rootn > 0) {
         char map[4096];
         char mhex[65];
@@ -294,13 +349,14 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
     j = 1;
     while (j < argc) {
         long ln;
+        char ab[4096];
         const char *a;
         if (!argv[j]) goto bad;
         if (tx_eq(argv[j], "--", 8)) break;
         ln = tx_len(argv[j], 4096);
         if (ln < 0) goto bad;
         if (ri_app(&leg, &ln2, &cap2, argv[j], ln + 1)) goto bad;
-        a = rk_norm(argv[j]);
+        a = rk_norm(ri_abs_rel(argv[j], ab));
         ln = tx_len(a, 4096);
         if (ln < 0) goto bad;
         if (ri_app(&acc, &n, &cap, a[0] == '/' ? "A" : "R", 1) || ri_app(&acc, &n, &cap, a, ln + 1)) goto bad;
@@ -314,13 +370,14 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
         char *body;
         size_t bn;
         long pl;
+        char ab[4096];
         const char *s;
         if (!sources[j]) goto bad;
         pl = tx_len(sources[j], 4096);
         if (pl < 0) goto bad;
         if (sy_stat(sources[j], &st) || st.kind != 'f' || st.size < 0 || st.size > (1L << 26)) goto bad;
         if (ri_app(&leg, &ln2, &cap2, sources[j], pl + 1)) goto bad;
-        s = rk_norm(sources[j]);
+        s = rk_norm(ri_abs_rel(sources[j], ab));
         pl = tx_len(s, 4096);
         if (pl < 0) goto bad;
         if (ri_app(&acc, &n, &cap, s[0] == '/' ? "A" : "R", 1) || ri_app(&acc, &n, &cap, s, pl + 1)) goto bad;
