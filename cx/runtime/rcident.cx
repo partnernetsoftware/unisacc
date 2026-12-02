@@ -111,11 +111,15 @@ int rk_prod(const char *path, char hex[65]) {
    one is absent. */
 static char ri_cwd[4096];
 static int ri_cwdn;
+static char ri_root[4096];
+static int ri_rootn;
 
 int rk_open(void) {
     long n;
     ri_cwdn = 0;
     ri_cwd[0] = 0;
+    ri_rootn = 0;
+    ri_root[0] = 0;
     if (sy_cwd(ri_cwd, 4096)) return 1;
     n = tx_len(ri_cwd, 4096);
     if (n <= 0 || n >= 4095) return 1;
@@ -123,14 +127,68 @@ int rk_open(void) {
     return 0;
 }
 
+static void ri_find_root(const char *entry) {
+    char dir[4096], probe[4096];
+    long n, i;
+    ri_rootn = 0;
+    ri_root[0] = 0;
+    if (!entry || !entry[0]) return;
+    if (entry[0] == '/') {
+        n = tx_len(entry, 4095);
+        if (n <= 0 || tx_copy(dir, 4096, entry, n)) return;
+    } else if (ri_cwdn > 0) {
+        long el = tx_len(entry, 4095);
+        if (el <= 0 || ri_cwdn + 1 + el >= 4095) return;
+        if (tx_copy(dir, 4096, ri_cwd, ri_cwdn)) return;
+        dir[ri_cwdn] = '/';
+        if (tx_copy(dir + ri_cwdn + 1, 4096 - ri_cwdn - 1, entry, el)) return;
+        n = ri_cwdn + 1 + el;
+    } else return;
+    while (n > 1) {
+        i = n - 1;
+        while (i > 0 && dir[i] != '/') i = i - 1;
+        if (i <= 0) break;
+        dir[i] = 0;
+        n = i;
+        if (n + 11 < 4096) {
+            if (!tx_copy(probe, 4096, dir, n) && !tx_copy(probe + n, 4096 - n, "/cxroot.tsv", 11)) {
+                sy_stat_t st;
+                if (!sy_stat(probe, &st) && st.kind == 'f') {
+                    if (!tx_copy(ri_root, 4096, dir, n)) ri_rootn = (int)n;
+                    return;
+                }
+            }
+        }
+    }
+}
+
 const char *rk_norm(const char *p) {
     long n;
-    if (!p || ri_cwdn <= 0) return p;
+    if (!p) return p;
     n = tx_len(p, 4096);
+    if (ri_rootn > 0) {
+        if (n >= (long)ri_rootn + 2 && tx_same(p, (long)ri_rootn, ri_root, (long)ri_rootn) &&
+            p[ri_rootn] == '/' && p[ri_rootn + 1] != '/')
+            return p + ri_rootn + 1;
+        return p;
+    }
+    if (ri_cwdn <= 0) return p;
     if (n < (long)ri_cwdn + 2 || !tx_same(p, (long)ri_cwdn, ri_cwd, (long)ri_cwdn)) return p;
     /* "cwd//x" would turn into the absolute "/x": kept verbatim */
     if (p[ri_cwdn] != '/' || p[ri_cwdn + 1] == '/') return p;
     return p + ri_cwdn + 1;
+}
+
+int rk_resolve(const char *rp, char *out, int cap) {
+    long rl;
+    if (!rp || !rp[0] || !out || cap <= 1) return 1;
+    rl = tx_len(rp, cap);
+    if (rl <= 0 || rl >= cap) return 1;
+    if (rp[0] == '/' || ri_rootn <= 0) return tx_copy(out, cap, rp, rl);
+    if (ri_rootn + 1 + rl >= cap) return 1;
+    if (tx_copy(out, cap, ri_root, ri_rootn)) return 1;
+    out[ri_rootn] = '/';
+    return tx_copy(out + ri_rootn + 1, cap - ri_rootn - 1, rp, rl);
 }
 
 
@@ -223,6 +281,15 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
     *pin = 0;
     rule = pin_rule_version();
     if (ri_app(&acc, &n, &cap, rule, tx_len(rule, 64) + 1)) goto bad;
+    if (nsrc > 0 && sources[0]) ri_find_root(sources[0]);
+    if (ri_rootn > 0) {
+        char map[4096];
+        char mhex[65];
+        if (!tx_copy(map, 4096, ri_root, ri_rootn) && !tx_copy(map + ri_rootn, 4096 - ri_rootn, "/cxroot.tsv", 11) &&
+            !rk_file(map, mhex, 0)) {
+            if (ri_app(&acc, &n, &cap, "M", 1) || ri_app(&acc, &n, &cap, mhex, 64)) goto bad;
+        }
+    }
     if (ri_cwdn <= 0 || ri_app(&leg, &ln2, &cap2, ri_cwd, (long)ri_cwdn + 1)) goto bad;
     j = 1;
     while (j < argc) {
@@ -236,7 +303,7 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
         a = rk_norm(argv[j]);
         ln = tx_len(a, 4096);
         if (ln < 0) goto bad;
-        if (ri_app(&acc, &n, &cap, a == argv[j] ? "A" : "R", 1) || ri_app(&acc, &n, &cap, a, ln + 1)) goto bad;
+        if (ri_app(&acc, &n, &cap, a[0] == '/' ? "A" : "R", 1) || ri_app(&acc, &n, &cap, a, ln + 1)) goto bad;
         j = j + 1;
     }
     /* -D definitions are a virtual file of the unit: their path macro, fragments or pastes count too */
@@ -256,7 +323,7 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
         s = rk_norm(sources[j]);
         pl = tx_len(s, 4096);
         if (pl < 0) goto bad;
-        if (ri_app(&acc, &n, &cap, s == sources[j] ? "A" : "R", 1) || ri_app(&acc, &n, &cap, s, pl + 1)) goto bad;
+        if (ri_app(&acc, &n, &cap, s[0] == '/' ? "A" : "R", 1) || ri_app(&acc, &n, &cap, s, pl + 1)) goto bad;
         body = cx_read(sources[j], &bn);
         if (!body || (long)bn != st.size) {
             mm_free(body);
