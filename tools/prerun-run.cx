@@ -25,6 +25,7 @@
 #pragma cx use cxlib.netpack
 #pragma cx use cxlib.outfmt
 #pragma cx use cxlib.prerunresume
+#pragma cx use cxlib.limits
 
 #define PR_MAX 4096
 typedef struct {
@@ -36,6 +37,7 @@ typedef struct {
 } Row;
 static Row policy[PR_MAX], latest[PR_MAX], current[PR_MAX], history[PR_MAX];
 static int policies, nlatest, ncurrent;
+static long strict_window_min_ms;
 static char root[4096], out[4096], revision[41], digest[65], stop_id[96], version[32], policy_dir[4400];
 static char launcher_sha[65];
 static const char *previous_public_sha;
@@ -203,7 +205,7 @@ static int load_strict(const char *path, int bound) {
             cx_fmt(r->source, sizeof r->source, "%s", source) ||
             cx_fmt(r->candidate, sizeof r->candidate, "%s", v[4]) ||
             !number(v[3], &r->rc) || !number(v[5], &r->ms)) { n = -1; break; }
-        r->timeout = !strcmp(v[8], "transport-failed-raw-neg1") && r->rc == 0 && r->ms >= 53000;
+        r->timeout = !strcmp(v[8], "transport-failed-raw-neg1") && r->rc == 0 && r->ms >= strict_window_min_ms;
         r->deferred = r->rc == 3 && !strcmp(v[8], "no-BATCH_RUN rc=3");
         if (bound && strcmp(r->candidate, digest) &&
             (strcmp(r->state, "UNKNOWN") || strcmp(r->candidate, "-"))) { n = -1; break; }
@@ -573,7 +575,8 @@ static int quiet_list(FILE *output, const char *old, const char *ape, const char
             Row *prior = row_find(history, nhistory, batch);
             if (prior) fprintf(output, "%ld\t%s\t", prior->ms, prior->strict_file);
             else fputs("UNMEASURED\t-\t", output);
-            fputs("window-timeout only for UNKNOWN rc=0 >=53000ms with matching RAW transport=-1 assertions=UNMEASURED\n", output);
+            fprintf(output, "window-timeout only for UNKNOWN rc=0 >=%ldms with matching RAW transport=-1 assertions=UNMEASURED\n",
+                    strict_window_min_ms);
         }
         if (rr < 0) break;
     }
@@ -994,6 +997,25 @@ static void multired_fixture(int *failed) {
     fixture_result("multired-all-listed-marked-and-resumable", good, failed);
     policies = 1;
 }
+static void window_threshold_fixture(int *failed) {
+    const char *names[] = {"window-threshold-minus-one-not-timeout", "window-threshold-is-timeout",
+                           "window-threshold-bad-column-refused"};
+    long bound_ms = (long)lm_get("cmd.inner", 0) * 1000L;
+    char path[4400], strict[800];
+    int path_ok = !cx_fmt(path, sizeof path, "%s/window-threshold.tsv", out);
+    for (int i = 0; i < 3; i++) {
+        int ready = path_ok && !cx_fmt(strict, sizeof strict,
+            "# source=%s\nsample\tproduct-qualification\tUNKNOWN\t0\t%s\t%ld%s\t1\t0\ttransport-failed-raw-neg1\n"
+            "RAW\tBATCH_RUN\tid=sample\tstatus=UNKNOWN\trc=0\tcandidate=%s\ttransport=-1\tassertions=UNMEASURED\n",
+            revision, digest, bound_ms - (i == 0), i == 2 ? "x" : "", digest) &&
+            fixture_put("window-threshold.tsv", strict);
+        int loaded = ready && load_strict(path, 1);
+        Row *row = loaded ? row_find(current, ncurrent, "sample") : 0;
+        fixture_result(names[i], ready && (i == 2 ? !loaded : row && row->raw && row->timeout == (i == 1)), failed);
+    }
+    printf("PRERUN_RUN_WINDOW_THRESHOLD\tms=%ld\n", bound_ms);
+}
+
 static int quiet_fixture(void) {
     char strict[1024], path[4400];
     if (cx_fmt(path, sizeof path, "%s/quiet.tsv", out) ||
@@ -1014,14 +1036,15 @@ static int quiet_fixture(void) {
     if (fclose(fp) || rc) return 0;
     fp = fopen(path, "r");
     if (!fp) return 0;
-    char line[8192], expected[8192], *v[7];
+    char line[8192], expected[8192], hint[160], *v[7];
     int ok = !cx_fmt(expected, sizeof expected,
         "TMPDIR=\"$(mktemp -d '/fixture/tmp/quiet-still-incomplete.XXXXXX')\" sh ./unisacc.com tools/dvqualify.cx -- '%s' --candidate '/fixture/ape' --ids 'still-incomplete' --jobs 1 --segment-batches 1 --out '%s/strict-Z93-quiet-still-incomplete.tsv'",
         root, out) &&
         next(fp, line, sizeof line) == 1 && next(fp, line, sizeof line) == 1 &&
         split(line, v, 7) == 7 && !strcmp(v[0], "still-incomplete") &&
         !strcmp(v[1], "W0001") && !strcmp(v[2], "INCOMPLETE rc=124") &&
-        !strcmp(v[3], expected) && next(fp, line, sizeof line) == 0;
+        !strcmp(v[3], expected) && !cx_fmt(hint, sizeof hint, "window-timeout only for UNKNOWN rc=0 >=%ldms ",
+        (long)lm_get("cmd.inner", 0) * 1000L) && strstr(v[6], hint) && next(fp, line, sizeof line) == 0;
     fclose(fp);
     return ok;
 }
@@ -1334,6 +1357,7 @@ static int self_test(void) {
     self_drive_now = 0;
     prior_fixture(&failed);
     fixture_result("quiet-list-omits-superseded-incomplete", quiet_fixture(), &failed);
+    if (self_part != 2) window_threshold_fixture(&failed);
     fixture_result("policy-expiry-three-hour-floor", policy_expiry(10001, 10000) == 20800, &failed);
     fixture_result("policy-expiry-later-freeze-deadline", policy_expiry(25000, 10000) == 25000, &failed);
     if (self_part != 2) multired_fixture(&failed);
@@ -1342,6 +1366,9 @@ static int self_test(void) {
     return failed ? 1 : 0;
 }
 int main(int argc, char **argv) {
+    double inner = lm_get("cmd.inner", 0);
+    if (inner < 1 || inner > 2147483 || inner != (int)inner) return refuse("invalid-command-limit cmd.inner");
+    strict_window_min_ms = (int)inner * 1000L;
     if (argc == 4 && !strcmp(argv[1], "--stamp-policy-row")) return stamp_policy_row(argv[2], argv[3]);
     if (argc >= 2 && !strcmp(argv[1], "--alert-self-test")) { self_noalert = argc == 3 && !strcmp(argv[2], "--noalert"); return alert_self_test(); }
     if (argc == 3 && !strcmp(argv[1], "--self-test") && !strcmp(argv[2], "--noalert")) { self_noalert = 1; return self_test(); }
