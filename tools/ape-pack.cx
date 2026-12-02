@@ -1,13 +1,14 @@
 #!/usr/bin/env -S unisacc.com -run
 /* ujs APE packer (.cx, no #include). Layout = seed/ape.c / unisa ape:
  *   ape-pack OUT WIN_X86_64 LNX_X86_64 LNX_ARM64 OSX_X86_64 OSX_ARM64
- * Stored gzip slices; PE DOS stub holds shell polyglot. No .c/.py/zlib.
- * --deflate: compressed gzip slices instead (cx/text/deflate.cx); the default output is unchanged.
+ * PE DOS stub skips the native headers; the launcher lives before the first raw section.
+ * --deflate: compressed gzip payload slices instead (cx/text/deflate.cx).
  */
 #pragma unisa use text.text
 #pragma unisa use text.deflate
 #pragma unisa use cxlib.releaseversion
 #pragma unisa use cxlib.netpack
+#pragma cx use mem.bytes
 typedef struct { unsigned char *p; long n, cap; } Buf;
 static void put(Buf *b, const void *s, long n) {
     if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = realloc(b->p, b->cap); if (!b->p) { perror("ape"); exit(1); } }
@@ -185,9 +186,117 @@ fallback:
 }
 static long manager_off[2]={1073741824,1073741824};
 static long cache_keep=4;
+static long payload_size[5], manager_size[2];
 static const char ape_launch_env[] =
     "UNISACC_CONTAINER=\"$0\"; UNISA_CONTAINER=\"$0\"; UNISACC_APE_SELF=\"$0\"; export UNISACC_CONTAINER UNISA_CONTAINER UNISACC_APE_SELF\n";
 static const char ape_clear_env[] = "unset UNISACC_APE_SELF\n";
+/* Pass the parent directory to ln: it attempts exactly one leaf, even if an
+   existing leaf is a directory or symlink. Only the contender's stage is removed. */
+static const char ape_publish[] =
+    "decode() {\n"
+    " if [ -z \"$1\" ]; then gzip -dc; else\n"
+    "  sh -c 'printf \"%s\\n\" \"$$\" >\"$1\" || exit 1; exec gzip -dc' sh \"$1\"\n"
+    " fi\n"
+    "}\n"
+    "extract() { tail -c +$1 \"$0\" | { head -c $2; cat >/dev/null; } | decode \"${4:-}\" >\"$3\"; }\n"
+    "cache_file() { [ ! -L \"$1\" ] && [ -f \"$1\" ] && [ -O \"$1\" ]; }\n"
+    "cache_extent() {\n"
+    " case $u in Darwin*) bytes=$(/usr/bin/stat -f %z \"$1\");; *) bytes=$(stat -c %s \"$1\");; esac\n"
+    " [ \"$bytes\" = \"$2\" ]\n"
+    "}\n"
+    /* dash 0.5.11 and bash 5.1 consult kernel access here. Shells whose -x
+       examines mode bits alone cannot preflight noexec on the hot exec path. */
+    "cache_exec() { cache_file \"$1\" && [ -x \"$1\" ] && cache_extent \"$1\" \"$2\"; }\n"
+    /* Only complete private stage names are swept, after one day and when both owners are gone. */
+    "positive_pid() { case $1 in ''|0*|*[!0-9]*) return 1;; esac; }\n"
+    "sweep_stages() (\n"
+    " now=\n"
+    " for old in \"$1\"/\"$2\"*; do\n"
+    "  [ ! -L \"$old\" ] && [ -d \"$old\" ] && [ -O \"$old\" ] || continue\n"
+    "  id=${old##*/}; id=${id#\"$2\"}; pid=${id%%.*}; token=${id#*.}\n"
+    "  [ \"$id\" != \"$token\" ] && positive_pid \"$pid\" || continue\n"
+    "  case $token in ????????) case $token in *[!a-zA-Z0-9]*) continue;; esac;; *) continue;; esac\n"
+    "  kill -0 \"$pid\" 2>/dev/null && continue\n"
+    "  if [ -z \"$now\" ]; then now=$(date +%s) || exit 0; fi\n"
+    "  case $u in Darwin*) then_ts=$(/usr/bin/stat -f %m \"$old\");; *) then_ts=$(stat -c %Y \"$old\");; esac\n"
+    "  case $then_ts in ''|*[!0-9]*) continue;; esac\n"
+    "  [ \"$((now-then_ts))\" -ge 86400 ] || continue\n"
+    "  for lease in \"$old/.user\" \"$old/.decoder\"; do\n"
+    "   if [ -e \"$lease\" ] || [ -L \"$lease\" ]; then\n"
+    "    cache_file \"$lease\" && IFS= read -r worker <\"$lease\" && positive_pid \"$worker\" || continue 2\n"
+    "    kill -0 \"$worker\" 2>/dev/null && continue 2\n"
+    "   fi\n"
+    "  done\n"
+    "  file=\n"
+    "  for candidate in \"$old\"/*; do\n"
+    "   [ -e \"$candidate\" ] || [ -L \"$candidate\" ] || continue\n"
+    "   [ -z \"$file\" ] && cache_file \"$candidate\" || continue 2\n"
+    "   file=$candidate\n"
+    "  done\n"
+    "  if [ -n \"$file\" ]; then rm -f \"$file\" || continue; fi\n"
+    "  rm -f \"$old/.user\" \"$old/.decoder\" && rmdir \"$old\" 2>/dev/null\n"
+    " done\n"
+    ")\n"
+    "publish() (\n"
+    " p=$1; leaf=$2; stage=$(mktemp -d \"$p/.publish.$$.XXXXXXXX\") || exit 2\n"
+    " trap 'rm -f \"$stage/$leaf\" \"$stage/.decoder\"; rmdir \"$stage\"' 0\n"
+    " trap 'exit 1' HUP INT TERM\n"
+    " extract \"$3\" \"$4\" \"$stage/$leaf\" \"$stage/.decoder\" && rm -f \"$stage/.decoder\" && chmod 700 \"$stage/$leaf\" || exit 2\n"
+    " cache_file \"$stage/$leaf\" && cache_extent \"$stage/$leaf\" \"$5\" || exit 1\n"
+    " [ -x \"$stage/$leaf\" ] || exit 2\n"
+    " if ln \"$stage/$leaf\" \"$p\" 2>/dev/null; then exit 0; fi\n"
+    " if cache_exec \"$p/$leaf\" \"$5\"; then exit 3; fi\n"
+    " [ \"$6\" = private ] && [ ! -L \"$p/$leaf\" ] && { [ ! -e \"$p/$leaf\" ] || cache_file \"$p/$leaf\"; } || exit 1\n"
+    " printf '%s\\n' \"$stage\" || exit 1\n"
+    " trap - 0; exit 4\n"
+    ")\n"
+    "clean_private() { rm -f \"$t\" \"$d/.user\" \"$d/.decoder\"; rmdir \"$d\" 2>/dev/null; }\n"
+    "stop_private() {\n"
+    " trap '' HUP INT TERM\n"
+    " if [ -n \"$worker\" ]; then\n"
+    "  if kill -TERM \"$worker\" 2>/dev/null; then\n"
+    "   for grace in 1 2; do\n"
+    "    kill -0 \"$worker\" 2>/dev/null || { wait \"$worker\"; exit \"$1\"; }\n"
+    "    sleep 1\n"
+    "   done\n"
+    "   if kill -0 \"$worker\" 2>/dev/null; then kill -KILL \"$worker\" 2>/dev/null; fi\n"
+    "  fi\n"
+    "  wait \"$worker\"\n"
+    " fi\n"
+    " exit \"$1\"\n"
+    "}\n"
+    "arm_private() {\n"
+    " worker=; trap clean_private 0; trap 'stop_private 129' HUP; trap 'stop_private 130' INT; trap 'stop_private 143' TERM\n"
+    "}\n"
+    "run_private() {\n"
+    " { UNISACC_APE_PRIVATE=1 sh -c 'printf \"%s\\n\" \"$$\" >\"$1/.user\" || exit 1; shift; exec \"$@\"' sh \"$d\" \"$t\" \"$@\" <&3 3<&- &\n"
+    "   worker=$!; wait \"$worker\"; } 3<&0\n"
+    "}\n"
+    "private_payload() {\n"
+    " leaf=${t##*/}; tmp=${TMPDIR:-/tmp}; prefix=${leaf%-*}-run.\n"
+    " sweep_stages \"$tmp\" \"$prefix\"\n"
+    " d=$(mktemp -d \"$tmp/$prefix$$.XXXXXXXX\" 2>/dev/null) || {\n"
+    "  [ \"$tmp\" != /tmp ] && d=$(mktemp -d \"/tmp/$prefix$$.XXXXXXXX\" 2>/dev/null) || {\n"
+    "   printf '%s\\n' 'APE: cannot create a private unpack directory' >&2; return 1;\n"
+    "  }\n"
+    " }\n"
+    " isolated=1\n"
+    " t=\"$d/run\"; arm_private\n"
+    " extract \"$o\" \"$n\" \"$t\" \"$d/.decoder\" && rm -f \"$d/.decoder\" && chmod 700 \"$t\" &&\n"
+    "  cache_file \"$t\" && cache_extent \"$t\" \"$raw\" || return 1\n"
+    " [ -x \"$t\" ] || { printf '%s\\n' 'APE: private payload is not executable (check TMPDIR mount options)' >&2; return 1; }\n"
+    "}\n"
+    "prepare_payload() {\n"
+    " fresh=0\n"
+    " if [ \"$isolated\" = 1 ]; then private_payload; return $?; fi\n"
+    " sweep_stages \"$d\" .publish.\n"
+    " if cache_exec \"$t\" \"$raw\"; then return 0; fi\n"
+    " [ ! -L \"$t\" ] && { [ ! -e \"$t\" ] || cache_file \"$t\"; } || return 1\n"
+    " if [ -e \"$t\" ]; then printf '%s\\n' 'APE: incomplete cache entry; using a private payload' >&2; fi\n"
+    " leaf=${t##*/}; stage=$(publish \"$d\" \"$leaf\" \"$o\" \"$n\" \"$raw\" private)\n"
+    " case $? in 0) fresh=1;; 2) private_payload; return $?;; 3) :;;\n"
+    "  4) d=$stage; t=\"$d/$leaf\"; isolated=1; arm_private;; *) return 1;; esac\n"
+    "}\n";
 /* Opt-in native policy. The shell only extracts/dispatches; retention is CX. */
 static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
     char b[8192];int at=0;
@@ -198,37 +307,36 @@ static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
         if(i>=2)at+=snprintf(b+at,sizeof b-at," h=%ld z=%ld j=%s s=%s",manager_off[i-2],manager_img[i-2].n,manager_key[i-2],payload_sha[i]);
         at+=snprintf(b+at,sizeof b-at,";;\n");
     }
+    at+=snprintf(b+at,sizeof b-at,"*) exit 1;;\nesac\ncase \"$k\" in\n");
+    for(int i=0;i<4;i++)at+=snprintf(b+at,sizeof b-at,"%s) raw=%ld;;\n",key[i],payload_size[i]);
+    at+=snprintf(b+at,sizeof b-at,"esac\ncase \"$j\" in\n");
+    for(int i=0;i<2;i++)at+=snprintf(b+at,sizeof b-at,"%s) mr=%ld;;\n",manager_key[i],manager_size[i]);
     at+=snprintf(b+at,sizeof b-at,
-      "*) exit 1;;\nesac\nisolated=0\n"
+      "esac\nisolated=0\n"
       "case \"$XDG_CACHE_HOME\" in /*) d=\"$XDG_CACHE_HOME/%s\";; *) case \"$HOME\" in /*) d=\"$HOME/.cache/%s\";; *) d=;; esac;; esac\n"
       "if [ -n \"$d\" ] && [ ! -d \"$d\" ]; then mkdir -m 700 -p \"$d\" 2>/dev/null; fi\n"
-      "if [ -z \"$d\" ] || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then d=$(mktemp -d \"${TMPDIR:-/tmp}/%s-run.XXXXXXXX\") || exit 1; isolated=1; fi\n"
-      "if [ \"$h\" != 0 ] && [ \"$isolated\" = 0 ] && [ ! -L \"$d/.managers\" ] && [ -d \"$d/.managers\" ] && [ -O \"$d/.managers\" ]; then chmod 700 \"$d\" \"$d/.managers\" || exit 1; else chmod 700 \"$d\" || exit 1; fi\n"
-      "t=\"$d/%s-$k\"\n"
-      "extract() { tail -c +$1 \"$0\" | { head -c $2; cat >/dev/null; } | gzip -dc >\"$3\"; }\n"
-      "fresh=0\n"
-      "if [ ! -x \"$t\" ]; then fresh=1; x=$(mktemp \"$d/.payload.XXXXXXXX\") || exit 1; extract $o $n \"$x\" && chmod 700 \"$x\" && mv -f \"$x\" \"$t\" || { rm -f \"$x\"; exit 1; }; fi\n"
+      "if [ -z \"$d\" ] || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then isolated=1\n"
+      "elif [ \"$h\" != 0 ] && [ ! -L \"$d/.managers\" ] && [ -d \"$d/.managers\" ] && [ -O \"$d/.managers\" ]; then chmod 700 \"$d\" \"$d/.managers\" || exit 1; else chmod 700 \"$d\" || exit 1; fi\n"
+      "t=\"$d/%s-$k\"\n%s"
+      "prepare_payload || exit 1\n"
       "if [ \"$h\" != 0 ] && [ \"$isolated\" = 0 ]; then\n"
       " manager_ready() {\n"
       "  c=\"$d/.managers\"\n"
-      "  if [ ! -e \"$c\" ] && [ ! -L \"$c\" ]; then mkdir -m 700 \"$c\" 2>/dev/null || return 1; fi\n"
+      "  if [ ! -e \"$c\" ] && [ ! -L \"$c\" ]; then mkdir -m 700 \"$c\" 2>/dev/null; fi\n"
       "  [ ! -L \"$c\" ] && [ -d \"$c\" ] && [ -O \"$c\" ] || return 1\n"
       /* Existing owned manager dirs are privatized with root in one chmod. */
-      "  m=\"$c/$j\"\n"
-      "  if [ ! -e \"$m\" ] && [ ! -L \"$m\" ]; then\n"
-      "   x=$(mktemp \"$c/.new.XXXXXXXX\") || return 1\n"
-      "   extract $h $z \"$x\" && chmod 700 \"$x\" && mv -f \"$x\" \"$m\" || { rm -f \"$x\"; return 1; }\n"
-      "  fi\n"
-      "  [ ! -L \"$m\" ] && [ -f \"$m\" ] && [ -O \"$m\" ] && [ -x \"$m\" ] || return 1\n"
+      "  sweep_stages \"$c\" .publish.; m=\"$c/$j\"\n"
+      "  if cache_exec \"$m\" \"$mr\"; then return 0; fi\n"
+      "  publish \"$c\" \"$j\" \"$h\" \"$z\" \"$mr\" manager; case $? in 0|3) return 0;; *) return 1;; esac\n"
       " }\n"
       " manager() { manager_ready && \"$m\" \"$d\" %s \"$k\" %ld \"$$\" >/dev/null 2>&1; }\n"
       " hot() { [ \"$fresh\" = 0 ] && manager_ready && \"$m\" --touch \"$s\" \"$d\" %s \"$k\" %ld \"$$\" >/dev/null 2>&1; }\n"
       " if hot || manager; then :; else\n"
-      "  d=$(mktemp -d \"${TMPDIR:-/tmp}/%s-run.XXXXXXXX\") || exit 1; isolated=1; t=\"$d/run\"; extract $o $n \"$t\" && chmod 700 \"$t\" || exit 1\n"
-      " fi\nfi\n",ape_tool,ape_tool,ape_tool,ape_tool,ape_tool,cache_keep,ape_tool,cache_keep,ape_tool);
+      "  private_payload || exit 1\n"
+      " fi\nfi\n",ape_tool,ape_tool,ape_tool,ape_publish,ape_tool,cache_keep,ape_tool,cache_keep);
     if(ape_need)at+=snprintf(b+at,sizeof b-at,"lim=$(ulimit -v 2>/dev/null || true)\ncase $lim in ''|unlimited) ;; *) [ \"$lim\" -lt %ld ] && { echo \"run: out of memory\" >&2; exit 2; };; esac\n",ape_need);
     at+=snprintf(b+at,sizeof b-at,"%s",embedded?ape_launch_env:ape_clear_env);
-    at+=snprintf(b+at,sizeof b-at,"if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; \"$t\" \"$@\"; exit $?; fi\nexec \"$t\" \"$@\"\n");
+    at+=snprintf(b+at,sizeof b-at,"if [ \"$isolated\" = 1 ]; then run_private \"$@\"; exit $?; fi\nunset UNISACC_APE_PRIVATE\nexec \"$t\" \"$@\"\n");
     if(at<0||at>=sizeof b){fputs("ape: manager script bound\n",stderr);exit(2);}s->n=0;put(s,b,at);
 }
 /* off/len/key carry up to five payload slices; the fifth is win/arm64. */
@@ -253,42 +361,34 @@ static void script(Buf *s, long off[5], long len[5], char key[5][17]) {
            made the extraction fail instead of falling back. (ujs's text was this
            one with ujs for TOOL.) */
         char rest[1024];
-        int rn;
-        if (!ape_need) rn = snprintf(rest, sizeof rest,
+        int rn = snprintf(rest, sizeof rest,
             "  *) echo \"%s.com: no slice for $u\" >&2; exit 1;;\n"
             "esac\n"
             "isolated=0\n"
             "case \"$XDG_CACHE_HOME\" in /*) d=\"$XDG_CACHE_HOME/%s\";; *) case \"$HOME\" in /*) d=\"$HOME/.cache/%s\";; *) d=;; esac;; esac\n"
-            "if [ -z \"$d\" ] || ! mkdir -p \"$d\" 2>/dev/null || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then\n"
-            "  d=$(mktemp -d \"${TMPDIR:-/tmp}/%s-run.XXXXXXXX\") || exit 1; isolated=1\n"
+            "if [ -z \"$d\" ] || ! (umask 077; mkdir -p \"$d\") 2>/dev/null || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then\n"
+            "  isolated=1\n"
             "fi\n"
-            "t=\"$d/%s-$k\"\n"
-            "if [ ! -x \"$t\" ]; then\n"
-            "  tail -c +$o \"$0\" | { head -c $n; cat >/dev/null; } | gzip -dc > \"$t.$$\" && chmod +x \"$t.$$\" && mv -f \"$t.$$\" \"$t\" || { rm -f \"$t.$$\"; exit 1; }\n"
-            "fi\n",
-            ape_tool, ape_tool, ape_tool, ape_tool, ape_tool);
-        else rn = snprintf(rest, sizeof rest,
-            "  *) echo \"%s.com: no slice for $u\" >&2; exit 1;;\n"
-            "esac\n"
-            "need=%ld\n"
-            "isolated=0\n"
-            "case \"$XDG_CACHE_HOME\" in /*) d=\"$XDG_CACHE_HOME/%s\";; *) case \"$HOME\" in /*) d=\"$HOME/.cache/%s\";; *) d=;; esac;; esac\n"
-            "if [ -z \"$d\" ] || ! mkdir -p \"$d\" 2>/dev/null || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then\n"
-            "  d=$(mktemp -d \"${TMPDIR:-/tmp}/%s-run.XXXXXXXX\") || exit 1; isolated=1\n"
-            "fi\n"
-            "t=\"$d/%s-$k\"\n"
-            "if [ ! -x \"$t\" ]; then\n"
-            "  tail -c +$o \"$0\" | { head -c $n; cat >/dev/null; } | gzip -dc > \"$t.$$\" && chmod +x \"$t.$$\" && mv -f \"$t.$$\" \"$t\" || { rm -f \"$t.$$\"; exit 1; }\n"
-            "fi\n"
-            "if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; fi\n"
-            "lim=$(ulimit -v 2>/dev/null || true)\n"
-            "case $lim in ''|unlimited) ;; *) [ \"$need\" -gt 0 ] && [ \"$lim\" -lt \"$need\" ] && { echo \"run: out of memory\" >&2; exit 2; } ;; esac\n",
-            ape_tool, ape_need, ape_tool, ape_tool, ape_tool, ape_tool);
+            "t=\"$d/%s-$k\"\n",
+            ape_tool, ape_tool, ape_tool, ape_tool);
         if (rn < 0 || rn >= (int)sizeof rest) { fprintf(stderr, "ape: tool script too long\n"); exit(1); }
         put(s, rest, rn);
+        {   static const char cases[]="case \"$k\" in\n", cold[]="esac\n";
+            put(s,cases,sizeof cases-1);
+            for(i=0;i<4;i++){cx_fmt_chk(line,sizeof line,"%s) raw=%ld;;\n",key[i],payload_size[i]);put(s,line,strlen(line));}
+            put(s,cold,sizeof cold-1);
+        }
+        put(s, ape_publish, sizeof ape_publish - 1);
+        {   static const char cold[]="prepare_payload || exit 1\n";put(s,cold,sizeof cold-1); }
+        if (ape_need) {
+            rn = snprintf(rest, sizeof rest, "lim=$(ulimit -v 2>/dev/null || true)\n"
+                "case $lim in ''|unlimited) ;; *) [ \"$lim\" -lt %ld ] && { echo \"run: out of memory\" >&2; exit 2; };; esac\n", ape_need);
+            if (rn < 0 || rn >= (int)sizeof rest) { fprintf(stderr, "ape: limit script too long\n"); exit(1); }
+            put(s, rest, rn);
+        }
         if (embedded) put(s, ape_launch_env, sizeof ape_launch_env - 1);
         else put(s, ape_clear_env, sizeof ape_clear_env - 1);
-        {   const char *tail = "if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; \"$t\" \"$@\"; exit $?; fi\nexec \"$t\" \"$@\"\n";
+        {   const char *tail = "if [ \"$isolated\" = 1 ]; then run_private \"$@\"; exit $?; fi\nunset UNISACC_APE_PRIVATE\nexec \"$t\" \"$@\"\n";
             put(s, tail, (long)strlen(tail));
         }
     }
@@ -338,9 +438,9 @@ static int pe_move_offset(unsigned char *p, unsigned long old, unsigned long del
     return 0;
 }
 
-/* Replacing the DOS stub moves file offsets, never RVAs. Keep the original
-   release path below byte-stable; ordinary linkers need their own layout pass. */
-static Buf host_pe_with_stub(Buf pe, Buf stub) {
+/* The launcher lives in a raw file gap after the mapped PE headers. Move
+   section, COFF and debug file offsets together; never move an RVA. */
+static Buf host_pe_with_stub(Buf pe, Buf stub, long gap) {
     Buf out = {0, 0, 0};
     unsigned char dos[64] = {0};
     unsigned long size = (unsigned long)pe.n, ph, opt, ns, hdr, old, align, next, delta, dirs;
@@ -364,7 +464,7 @@ static Buf host_pe_with_stub(Buf pe, Buf stub) {
     next = (dest + hdr + align - 1) & ~(align - 1);
     if (next < old) next = old;
     if (next > rd32(oh + 56)) goto bad;
-    delta = next - old;
+    delta = next - old + (((unsigned long)gap + align - 1) & ~(align - 1));
     for (unsigned long i = 0; i < dirs; i++) {
         const unsigned char *d = oh + 112 + 8 * i;
         unsigned long rva = rd32(d), len = rd32(d + 4);
@@ -389,7 +489,7 @@ static Buf host_pe_with_stub(Buf pe, Buf stub) {
     put(&out, dos, 64);
     put(&out, stub.p + 62, stub.n - 62);
     put(&out, pe.p + ph, hdr);
-    while ((unsigned long)out.n < next) putc1(&out, 0);
+    while ((unsigned long)out.n < old + delta) putc1(&out, 0);
     put(&out, pe.p + old, size - old);
     unsigned char *head = out.p + dest;
     wr32(head + 24 + 60, next);
@@ -408,22 +508,37 @@ bad:
     return out;
 }
 
-/* the PE with `stub` (= "qFpD='\n...'\n" + script) in its DOS header */
-static Buf pe_with_stub(Buf pe, Buf stub) {
-    if (host_pe) return host_pe_with_stub(pe, stub);
-    Buf o = {0, 0, 0}; unsigned long peoff = rd32(pe.p + 0x3C), nsect, opt, hdr, i, delta;
+/* Install the DOS polyglot prefix; leave a raw gap outside mapped headers. */
+static Buf pe_with_stub(Buf pe, Buf stub, long gap) {
+    if (host_pe) return host_pe_with_stub(pe, stub, gap);
+    Buf o = {0, 0, 0}; unsigned long nsect, opt, hdr, i, delta, need, first, align;
     unsigned char dos[64];
-    if (pe.n < 1024 || pe.p[0] != 'M' || pe.p[1] != 'Z' || peoff != 64 || memcmp(pe.p + 64, "PE\0\0", 4)) { fprintf(stderr, "ape: win slice is not a plain unisacc PE\n"); exit(1); }
+    if (pe.n < 1024 || pe.p[0] != 'M' || pe.p[1] != 'Z' || rd32(pe.p + 0x3C) != 64 || memcmp(pe.p + 64, "PE\0\0", 4)) { fprintf(stderr, "ape: win slice is not a plain unisacc PE\n"); exit(1); }
     nsect = pe.p[64 + 6] | pe.p[64 + 7] << 8; opt = pe.p[64 + 20] | pe.p[64 + 21] << 8;
     hdr = 4 + 20 + opt + 40 * nsect;
-    if (rd32(pe.p + 64 + 24 + 60) != 1024) { fprintf(stderr, "ape: unexpected SizeOfHeaders\n"); exit(1); }
-    {   unsigned long want = 488 + (unsigned long)stub.n;
-        unsigned long hf = (want + 511) / 512 * 512; if (hf < 1024) hf = 1024; delta = hf - 1024; }
+    if (!nsect || opt < 68 || hdr > 1024 - 64 || rd32(pe.p + 64 + 24 + 60) != 1024) { fprintf(stderr, "ape: unexpected PE headers\n"); exit(1); }
+    align = rd32(pe.p + 64 + 24 + 32);
+    if (rd32(pe.p + 64 + 24 + 36) != 512 || align < 512 || (align & (align - 1))) { fprintf(stderr, "ape: unsupported alignment\n"); exit(1); }
+    first = rd32(pe.p + 64 + 24 + opt + 12);
+    for (i = 1; i < nsect; i++) {
+        unsigned long va = rd32(pe.p + 64 + 24 + opt + 40 * i + 12);
+        if (va < first) first = va;
+    }
+    /* Also reserve the section header for optional version resources. */
+    need = ((2 + (unsigned long)stub.n + hdr + 40 + 511) / 512) * 512;
+    if (need < 1024) need = 1024;
+    if (first % align || first < 1024) { fprintf(stderr, "ape: invalid section RVA\n"); exit(1); }
+    if (need > first) {
+        fprintf(stderr, "ape: DOS stub exceeds PE header room: need=%lu limit=%lu excess=%lu\n", need, first, need-first);
+        exit(1);
+    }
+    delta = need + (unsigned long)gap - 1024;
     memset(dos, 0, 64); dos[0] = 'M'; dos[1] = 'Z';
     { void *cx_kept = memcpy(dos + 2, stub.p, 62); (void)cx_kept; } wr32(dos + 0x3C, (unsigned long)stub.n + 2);
     put(&o, dos, 64); put(&o, stub.p + 62, stub.n - 62);
     {   long ph = o.n; put(&o, pe.p + 64, (long)hdr);
-        wr32(o.p + ph + 24 + 60, 1024 + delta);
+        wr32(o.p + ph + 24 + 60, need);
+        wr32(o.p + ph + 24 + 64, 0); /* The original PE checksum no longer describes the file. */
         for (i = 0; i < nsect; i++) {
             unsigned char *s = o.p + ph + 24 + opt + 40 * i;
             if (rd32(s + 20)) wr32(s + 20, rd32(s + 20) + delta);
@@ -524,21 +639,40 @@ static Buf add_version_info(Buf src, const char *name, const char *ver) {
         wr32(h + 8, (unsigned long)res.n); wr32(h + 12, rva); wr32(h + 16, rawsize); wr32(h + 20, raw); wr32(h + 36, 0x40000040UL); }
     return out;
 }
-static void mkstub(Buf *st, Buf *sc, long want) {
+static void mkstub(Buf *st) {
     static const char dots[] = "...................................................";  /* 51 */
     st->n = 0; put(st, "qFpD='\n", 7); put(st, dots, 51); put(st, "....'\n", 6);
     if (upi1_pid[0]) {
         put(st, "# UPI1 pid=", 11); put(st, upi1_pid, 64); putc1(st, '\n');
     }
-    put(st, sc->p, sc->n);
-    if (want) {   /* pad the script back to a fixed length with a comment */
-        long room = want - sc->n; if (room < 2) { fprintf(stderr, "ape: script grew\n"); exit(1); }
-        putc1(st, '#'); while (room-- > 2) putc1(st, '.'); putc1(st, '\n');
+    /* Never execute the redirection: old shells may implement it with a
+       temporary file, before our launcher can validate TMPDIR. */
+    static const char start[] = "case '' in 1) : <<'UNISAPEHDR'\n";
+    long pad = (8 - (2 + st->n + (long)sizeof start - 1 + 2) % 8) % 8;
+    putc1(st, '#'); while (pad-- > 0) putc1(st, '.'); putc1(st, '\n');
+    put(st, start, sizeof start-1);
+}
+
+enum { launcher_limit = 8192 };
+static const char header_end[] = "\nUNISAPEHDR\n;; esac\n";
+static const char launcher_end[] = "exit $?\n";
+
+/* Some shells discard NULs in a heredoc. Refuse the delimiter even after
+ * stripping NUL and CR, and even when it is not a line on its own. */
+static int header_delimiter(const unsigned char *p, unsigned long n) {
+    static const char word[] = "UNISAPEHDR";
+    unsigned int at = 0;
+    for (unsigned long i=0; i<n; i++) {
+        if (!p[i] || p[i]=='\r') continue;
+        if (p[i]==word[at]) {
+            if (++at==sizeof word-1) return 1;
+        } else at=p[i]==word[0] ? 1 : 0;
     }
+    return 0;
 }
 int main(int argc, char **argv) {
     Buf win, img[5], sc = {0, 0, 0}, st = {0, 0, 0}, head, out = {0, 0, 0};
-    long off[5], len[5], want, base, at; char key[5][17]; int i, nposix; FILE *fp;
+    long off[5], len[5], body_at, gap, base, at; char key[5][17]; int i, nposix; FILE *fp;
     char release_ver[24];
     const char *payload = 0, *pname = 0, *pver = 0; Buf pkg = {0, 0, 0};
     while (argc > 1 && argv[1][0] == '-') {
@@ -587,7 +721,7 @@ int main(int argc, char **argv) {
     if (compiler_product(pname)) stamp_version(win, pver);
     char win_full_sha[65], tmp16[17];
     sha256hex(win.p, win.n, tmp16); cx_fmt_chk(win_full_sha, 65, "%s", last_full_sha);
-    if(manager_path[0])for(i=0;i<2;i++){Buf raw=slurp(manager_path[i]);sha256hex(raw.p,raw.n,manager_key[i]);cx_fmt_chk(manager_full_sha[i],65,"%s",last_full_sha);manager_img[i]=deflate_on?gz_deflate(raw):gz(raw);free(raw.p);}
+    if(manager_path[0])for(i=0;i<2;i++){Buf raw=slurp(manager_path[i]);manager_size[i]=raw.n;sha256hex(raw.p,raw.n,manager_key[i]);cx_fmt_chk(manager_full_sha[i],65,"%s",last_full_sha);manager_img[i]=deflate_on?gz_deflate(raw):gz(raw);free(raw.p);}
     for (i = 0; i < nposix; i++) {
         Buf raw = slurp(argv[3 + i]);
         /* The APE carries one package at its end; a slice must be the bare base
@@ -599,6 +733,7 @@ int main(int argc, char **argv) {
         }
         if (compiler_product(pname)) { stamp_version(raw, pver); resign_macho(raw); }
         if (pname && i == 4) { Buf v = add_version_info(raw, pname, pver); free(raw.p); raw = v; }
+        payload_size[i]=raw.n;
         img[i] = deflate_on ? gz_deflate(raw) : gz(raw);
         sha256hex(raw.p, raw.n, manager_path[0] ? key[i] : tmp16);
         cx_fmt_chk(payload_sha[i], 65, "%s", last_full_sha);
@@ -617,19 +752,33 @@ int main(int argc, char **argv) {
         free(pidb.p);
     }
     script(&sc, off, len, key);
-    want = sc.n + 40;
-    { long n0 = 2 + 64 + (upi1_pid[0] ? 76 : 0); want += (8 - (n0 + want) % 8) % 8; }   /* PE signature 8-aligned */
-    mkstub(&st, &sc, want);
-    head = pe_with_stub(win, st);
+    const long shell_extra = sizeof header_end + sizeof launcher_end - 2;
+    if (sc.n + shell_extra > launcher_limit) { fprintf(stderr, "ape: launcher body exceeds limit: size=%ld limit=%d excess=%ld\n", sc.n+shell_extra, launcher_limit, sc.n+shell_extra-launcher_limit); return 1; }
+    gap = (sc.n + shell_extra + 511) / 512 * 512;
+    mkstub(&st);
+    head = pe_with_stub(win, st, gap);
+    unsigned long lf = 0;
+    while (lf < 80 && lf < (unsigned long)head.n && head.p[lf] && head.p[lf] != '\n') lf++;
+    if (lf == 80 || lf == (unsigned long)head.n || head.p[lf] != '\n') {
+        fprintf(stderr, "ape: DOS first line needs a newline before byte 80 and before any NUL\n"); return 1;
+    }
     if (pname) { Buf v = add_version_info(head, pname, pver); free(head.p); head = v; }
+    unsigned long pe = rd32(head.p + 0x3C);
+    body_at = rd32(head.p + pe + 24 + 60);
+    if (pe % 8) { fprintf(stderr, "ape: PE offset not 8-aligned\n"); return 1; }
+    if (header_delimiter(head.p + pe, (unsigned long)body_at - pe)) { fprintf(stderr, "ape: shell delimiter in PE headers\n"); return 1; }
     base = (head.n + 15) / 16 * 16; at = base;
     for (i = 0; i < nposix; i++) { off[i] = at + 1;if(!manager_path[0])sha256hex(img[i].p,img[i].n,key[i]); at += (img[i].n + 15) / 16 * 16; }
     if(manager_path[0])for(i=0;i<2;i++){manager_off[i]=at+1;at+=(manager_img[i].n+15)/16*16;}
-    script(&sc, off, len, key); mkstub(&st, &sc, want);
-    free(head.p); head = pe_with_stub(win, st);
-    if (pname) { Buf v = add_version_info(head, pname, pver); free(head.p); head = v; }
-    if ((head.n + 15) / 16 * 16 != base) { fprintf(stderr, "ape: header length moved\n"); return 1; }
-    if (rd32(head.p + 0x3C) % 8) { fprintf(stderr, "ape: PE offset not 8-aligned\n"); return 1; }
+    script(&sc, off, len, key);
+    if (sc.n + shell_extra > gap) { fprintf(stderr, "ape: launcher exceeds raw gap: size=%ld limit=%ld excess=%ld\n", sc.n+shell_extra, gap, sc.n+shell_extra-gap); return 1; }
+    {   unsigned char *p = head.p + body_at;
+        if (mm_copy(p, gap, header_end, sizeof header_end-1) ||
+            mm_copy(p + sizeof header_end-1, gap-(sizeof header_end-1), sc.p, sc.n) ||
+            mm_copy(p + sizeof header_end-1 + sc.n, gap-(sizeof header_end-1)-sc.n, launcher_end, sizeof launcher_end-1)) {
+            fprintf(stderr, "ape: launcher copy exceeds raw gap\n"); return 1;
+        }
+    }
     put(&out, head.p, head.n); while (out.n < base) putc1(&out, 0);
     for (i = 0; i < nposix; i++) { put(&out, img[i].p, img[i].n); while (out.n % 16) putc1(&out, 0); }
     if(manager_path[0])for(i=0;i<2;i++){put(&out,manager_img[i].p,manager_img[i].n);while(out.n%16)putc1(&out,0);}

@@ -186,6 +186,22 @@ jobs:
             timeout 60 sh ./unisacc.com -b "$t" -o "$o" tools/surf-probe.cx
             ls -l "$o"
           done
+      - name: Build the ARM64 core differential from the candidate checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ]
+          [ "$(sha256sum ./unisacc.com | cut -d' ' -f1)" = "$APE_SHA" ]
+          mkdir -p cell-tools/core-run
+          d=cell-tools/core-run
+          timeout 60 sh ./unisacc.com tools/kernel-route.cx -- "$PWD" "$RUNNER_TEMP/core-run-arm64" \
+            --constructor "$PWD/unisacc.com" --constructor-sha "$APE_SHA" --isa arm64
+          cp "$RUNNER_TEMP/core-run-arm64/arm64.kernel" "$RUNNER_TEMP/core-run-arm64/route.tsv" "$d/"
+          for tool in check-core-run-diff core-run-diff-cx core-run-diff-kernel; do
+            timeout 60 sh ./unisacc.com -b osx/arm64 -o "$d/$tool" "tools/$tool.cx"
+          done
+          printf '%s\t%s\n' "$COMMIT" "$APE_SHA" > "$d/identity.tsv"
+          sha256sum "$d"/{arm64.kernel,route.tsv,identity.tsv,check-core-run-diff,core-run-diff-cx,core-run-diff-kernel} > "$d/SHA256SUMS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cell-tools
@@ -256,6 +272,171 @@ jobs:
             tool=cell-tools/candidate-qualify-$s
             chmod +x "$tool" "cell-tools/stdio-crossunit-$s" "cell-tools/check-stream-pipe-$s"
             "$tool" cell "$TARGET" "$APE_SHA" "$COMMIT" "$EVIDENCE"
+          fi
+      - name: Verify APE first-unpack (cold race, read-only/noexec fallback, staging)
+        if: matrix.os != 'win'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p evidence
+          OUT="evidence/ape-unpack-${{ matrix.os }}-${{ matrix.arch }}.tsv"
+          : > "$OUT"
+          T=$(mktemp -d "${TMPDIR:-/tmp}/ape-ci.XXXXXX")
+          trap 'chmod -R u+w "$T" 2>/dev/null || true; rm -rf "$T"' EXIT
+          mkdir -p "$T/h1" "$T/h2" "$T/h3" "$T/ro" "$T/tmp"
+          wait_pids_bounded() {
+            limit="$1"; shift
+            elapsed=0
+            while [ "$elapsed" -lt "$limit" ]; do
+              alive=0
+              for p in "$@"; do
+                if kill -0 "$p" 2>/dev/null; then alive=1; break; fi
+              done
+              if [ "$alive" -eq 0 ]; then break; fi
+              sleep 1
+              elapsed=$((elapsed + 1))
+            done
+            if [ "$elapsed" -ge "$limit" ]; then
+              for p in "$@"; do kill "$p" 2>/dev/null || true; done
+              sleep 1
+              for p in "$@"; do kill -9 "$p" 2>/dev/null || true; done
+              echo "::error::APE first-unpack wait exceeded ${limit}s"
+              return 124
+            fi
+            rc=0
+            for p in "$@"; do
+              wait "$p" || rc=$?
+            done
+            return "$rc"
+          }
+          # 1. Parallel cold first-unpack into shared empty cache (real first-start on osx too)
+          pids=""
+          for i in 1 2 3 4; do
+            HOME="$T/h1" XDG_CACHE_HOME="$T/h1/.cache" TMPDIR="$T/tmp" sh ./unisacc.com --version > "$T/v$i" &
+            pids="$pids $!"
+          done
+          wait_pids_bounded 60 $pids
+          [ -s "$T/v1" ]
+          printf 'unisacc %s\n' "$RELEASE_VERSION" > "$T/version.expected"
+          cmp "$T/version.expected" "$T/v1"
+          for i in 2 3 4; do cmp -s "$T/v1" "$T/v$i"; done
+          # 2. Read-only cache -> private fallback + zero staging residue
+          chmod 500 "$T/ro"
+          HOME="$T/h2" XDG_CACHE_HOME="$T/ro" TMPDIR="$T/tmp" sh ./unisacc.com --version > "$T/vro" &
+          wait_pids_bounded 45 $!
+          cmp -s "$T/v1" "$T/vro"
+          [ -z "$(find "$T/tmp" -maxdepth 1 -name 'unisacc-*' 2>/dev/null)" ]
+          # The system bash on macOS is 3.2. Do not let a newer runner bash
+          # substitute: the cold launch must prove the packed bytes in 3.2.
+          start_shell=sh
+          if [ "${{ matrix.os }}" = osx ]; then
+            bash_version=$(/bin/bash --noprofile --norc -c 'printf "%s" "$BASH_VERSION"')
+            case "$bash_version" in
+              3.2.*) ;;
+              *) echo "::error::APE bash 3.2 startup unmeasured (system bash is $bash_version)"; exit 1 ;;
+            esac
+            mkdir "$T/h4"
+            HOME="$T/h4" XDG_CACHE_HOME="$T/h4/.cache" TMPDIR="$T/tmp" \
+              /bin/bash --noprofile --norc ./unisacc.com --version > "$T/vbash32" 2> "$T/ebash32" &
+            wait_pids_bounded 45 $!
+            cmp "$T/version.expected" "$T/vbash32"
+            if [ -s "$T/ebash32" ]; then cat "$T/ebash32" >&2; exit 1; fi
+            printf 'APE_MACOS_BASH\tversion=%s\n' "$bash_version"
+            start_shell=bash-3.2
+          fi
+          if command -v sha256sum >/dev/null; then got=$(sha256sum ./unisacc.com | cut -d' ' -f1); else got=$(shasum -a 256 ./unisacc.com | cut -d' ' -f1); fi
+          [ "$got" = "$APE_SHA" ] || { echo "::error::packed APE changed during startup"; exit 1; }
+          printf 'APE_START\ttarget=%s\tsha256=%s\tshell=%s\tstatus=PASS\n' "$TARGET" "$got" "$start_shell" |
+            tee "evidence/ape-start-${{ matrix.os }}-${{ matrix.arch }}.tsv"
+          printf 'APE_UNPACK\ttarget=%s\tstatus=PASS\n' "$TARGET" | tee -a "$OUT"
+          # 3. Linux noexec cache fallback: probe /run/lock, else job-private tmpfs via sudo -n
+          if [ "${{ matrix.os }}" = lnx ]; then
+            NOEXEC_ROOT=""
+            NOEXEC_WHY=""
+            printf '#!/bin/sh\nexit 0\n' > "$T/probe-ok"
+            chmod 700 "$T/probe-ok"
+            "$T/probe-ok"
+            if [ -d /run/lock ] && [ -w /run/lock ]; then
+              pd=$(mktemp -d /run/lock/ape-noexec-probe.XXXXXX 2>/dev/null || true)
+              if [ -n "$pd" ]; then
+                printf '#!/bin/sh\nexit 0\n' > "$pd/p"
+                chmod 700 "$pd/p"
+                set +e
+                "$pd/p" >/dev/null 2>&1
+                prc=$?
+                set -e
+                if [ "$prc" -eq 126 ]; then NOEXEC_ROOT="/run/lock"; fi
+                rm -rf "$pd"
+              fi
+            fi
+            if [ -z "$NOEXEC_ROOT" ]; then
+              MNT="${RUNNER_TEMP:-/tmp}/ape-noexec-mnt"
+              mkdir -p "$MNT"
+              if sudo -n mount -t tmpfs -o size=16m,noexec,nosuid,nodev,mode=1777 tmpfs "$MNT" 2>/dev/null; then
+                pd=$(mktemp -d "$MNT/ape-noexec-probe.XXXXXX")
+                printf '#!/bin/sh\nexit 0\n' > "$pd/p"
+                chmod 700 "$pd/p"
+                set +e
+                "$pd/p" >/dev/null 2>&1
+                prc=$?
+                set -e
+                rm -rf "$pd"
+                if [ "$prc" -eq 126 ]; then
+                  NOEXEC_ROOT="$MNT"
+                else
+                  NOEXEC_WHY="mounted-tmpfs-exec-rc-$prc"
+                fi
+              else
+                NOEXEC_WHY="no-usable-noexec-mount"
+              fi
+            fi
+            if [ -n "$NOEXEC_ROOT" ]; then
+              nd=$(mktemp -d "$NOEXEC_ROOT/ape-ci.XXXXXX")
+              HOME="$T/h3" XDG_CACHE_HOME="$nd" TMPDIR="$T/tmp" sh ./unisacc.com --version > "$T/vnoexec" &
+              wait_pids_bounded 45 $!
+              cmp -s "$T/v1" "$T/vnoexec"
+              rm -rf "$nd"
+              [ -z "$(find "$T/tmp" -maxdepth 1 -name 'unisacc-*' 2>/dev/null)" ]
+              printf 'APE_NOEXEC\ttarget=%s\tstatus=MEASURED\troot=%s\treason=ok\n' "$TARGET" "$NOEXEC_ROOT" | tee -a "$OUT"
+            else
+              printf 'APE_NOEXEC\ttarget=%s\tstatus=UNMEASURED\troot=-\treason=%s\n' "$TARGET" "${NOEXEC_WHY:-no-usable-noexec-mount}" | tee -a "$OUT"
+            fi
+          fi
+      - name: Compare reference, unpacked and packed core runs on native ARM64
+        if: matrix.arch == 'arm64' && matrix.os != 'win'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in aarch64|arm64) ;; *) exit 2 ;; esac
+          d=cell-tools/core-run
+          [ "$(cat "$d/identity.tsv")" = "$(printf '%s\t%s' "$COMMIT" "$APE_SHA")" ]
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ]
+          if [ "$TARGET" = osx/arm64 ]; then
+            shasum -a 256 -c "$d/SHA256SUMS"
+            kernel_sha=$(shasum -a 256 "$d/arm64.kernel" | cut -d' ' -f1)
+            chmod +x "$d"/{check-core-run-diff,core-run-diff-cx,core-run-diff-kernel}
+            tools/bound 55 "$d/check-core-run-diff" "$PWD" "$PWD/$d" --isa arm64 --native \
+              "$d/core-run-diff-cx" "$d/core-run-diff-kernel" | tee "evidence/core-diff-osx-arm64.log"
+          else
+            sha256sum -c "$d/SHA256SUMS"
+            kernel_sha=$(sha256sum "$d/arm64.kernel" | cut -d' ' -f1)
+            tools/bound 55 sh ./unisacc.com tools/check-core-run-diff.cx -- "$PWD" "$PWD/$d" --isa arm64 |
+              tee "evidence/core-diff-lnx-arm64.log"
+          fi
+          printf 'CORE_DIFF\ttarget=%s\tcommit=%s\tape_sha256=%s\tkernel_sha256=%s\tstatus=PASS\n' \
+            "$TARGET" "$COMMIT" "$APE_SHA" "$kernel_sha" | tee "evidence/core-diff-${{ matrix.os }}-arm64.tsv"
+      - name: Cleanup APE noexec tmpfs mount (Linux)
+        if: always() && matrix.os == 'lnx'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          MNT="${RUNNER_TEMP:-/tmp}/ape-noexec-mnt"
+          if [ -d "$MNT" ]; then
+            if mountpoint -q "$MNT" 2>/dev/null; then
+              sudo -n umount "$MNT" || echo "::warning::failed to unmount $MNT"
+            fi
+            rmdir "$MNT" 2>/dev/null || true
           fi
       - name: Run L0 SURF probe (POSIX)
         if: matrix.os != 'win'
@@ -400,7 +581,14 @@ jobs:
             exit 0
           }
           $version = Invoke-Bounded $com @('--version')
-          Add-Row 'version' $(if ($version.Code -eq 0 -and !$version.Err -and $version.Out -cmatch $versionPattern) { 'PASS' } else { 'FAIL' }) $version.Code "$($version.Out) $($version.Err)"
+          $versionOK = $version.Code -eq 0 -and !$version.Err -and $version.Out -cmatch $versionPattern
+          Add-Row 'version' $(if ($versionOK) { 'PASS' } else { 'FAIL' }) $version.Code "$($version.Out) $($version.Err)"
+          # This is the SHA-verified outer PE, not the separately tested ARM64 slice.
+          if ($versionOK) {
+            $row = "APE_START`ttarget=$env:TARGET`tsha256=$hash`tshell=native-pe`tstatus=PASS"
+            Write-Output $row
+            [IO.File]::WriteAllText((Join-Path $PWD 'evidence/ape-start-win-x86_64.tsv'), "$row`n")
+          }
           [IO.File]::WriteAllText((Join-Path $PWD 'out/hello.c'), "#include <stdio.h>`nint main(void){puts(`"candidate-hello`");return 0;}`n")
           $build = Invoke-Bounded $com @('-o', 'out/hello.exe', 'out/hello.c')
           if ($build.Code -ne 0) { Add-Row 'hello' 'FAIL' $build.Code "compile: $($build.Err)" }
@@ -745,8 +933,71 @@ jobs:
             cat evidence/surf-summary.tsv >> "$GITHUB_STEP_SUMMARY"
             printf '```\n' >> "$GITHUB_STEP_SUMMARY"
           fi
+          ape_rc=0
+          : > evidence/ape-noexec-summary.tsv
+          for t in lnx-x86_64 lnx-arm64; do
+            f="evidence/ape-unpack-${t}.tsv"
+            line=""
+            if [ -f "$f" ]; then
+              line=$(grep -E '^APE_NOEXEC	target=lnx/(x86_64|arm64)	status=(MEASURED|UNMEASURED)	root=[^	]+	reason=[^	]+$' "$f" | tail -n 1 || true)
+            fi
+            if [ -z "$line" ]; then
+              echo "::error::missing required APE_NOEXEC line for $t in $f"
+              printf 'APE_NOEXEC\ttarget=%s\tstatus=MISSING\troot=-\treason=missing-evidence-line\n' "$t" >> evidence/ape-noexec-summary.tsv
+              ape_rc=1
+            else
+              printf '%s\n' "$line" >> evidence/ape-noexec-summary.tsv
+              case "$line" in
+                *"	status=MEASURED	"*) ;;
+                *)
+                  why=$(printf '%s\n' "$line" | sed -n 's/.*	reason=//p')
+                  echo "::error::APE_NOEXEC not MEASURED for $t (reason=${why:-unknown})"
+                  ape_rc=1
+                  ;;
+              esac
+            fi
+          done
+          : > evidence/ape-start-summary.tsv
+          for target in lnx/x86_64 lnx/arm64 osx/x86_64 osx/arm64 win/x86_64; do
+            case "$target" in
+              osx/*) engine=bash-3.2 ;;
+              win/*) engine=native-pe ;;
+              *) engine=sh ;;
+            esac
+            file="evidence/ape-start-${target/\//-}.tsv"
+            expected=$(printf 'APE_START\ttarget=%s\tsha256=%s\tshell=%s\tstatus=PASS' "$target" "$APE_SHA" "$engine")
+            if [ -f "$file" ] && [ "$(cat "$file")" = "$expected" ]; then
+              printf '%s\n' "$expected" >> evidence/ape-start-summary.tsv
+            else
+              echo "::error::missing or invalid packed APE startup evidence for $target"
+              ape_rc=1
+            fi
+          done
+          : > evidence/core-diff-summary.tsv
+          kernel_sha=""
+          for target in lnx/arm64 osx/arm64; do
+            file="evidence/core-diff-${target/\//-}.tsv"
+            prefix=$(printf 'CORE_DIFF\ttarget=%s\tcommit=%s\tape_sha256=%s\tkernel_sha256=' "$target" "$COMMIT" "$APE_SHA")
+            suffix=$(printf '\tstatus=PASS')
+            got=$(cat "$file" 2>/dev/null || true)
+            digest=${got#"$prefix"}
+            digest=${digest%"$suffix"}
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ || "$got" != "$prefix$digest$suffix" || ( -n "$kernel_sha" && "$digest" != "$kernel_sha" ) ]]; then
+              echo "::error::missing or invalid native core differential evidence for $target"
+              ape_rc=1
+            else
+              kernel_sha=$digest
+              printf '%s\n' "$got" >> evidence/core-diff-summary.tsv
+            fi
+          done
+          printf '\n## APE First-Unpack / Linux noexec\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/ape-noexec-summary.tsv >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/ape-start-summary.tsv >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/core-diff-summary.tsv >> "$GITHUB_STEP_SUMMARY"
+          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          exit "$surf_rc"
+          if [ "$surf_rc" -ne 0 ]; then exit "$surf_rc"; fi
+          exit "$ape_rc"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

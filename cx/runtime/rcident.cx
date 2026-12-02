@@ -83,9 +83,16 @@ int ri_cont_id(const char *path, char hex[65]) {
    compiler image. Uses UPI1 content pid from the first 8 KiB when present
    (so copying an APE or appending cache/ entries keeps the same identity),
    falling back to stat identity otherwise. */
+int rk_file(const char *path, char hex[65], int *names);
 int rk_prod(const char *path, char hex[65]) {
     char two[130];
-    if (ri_cont_id(path, two) || ri_cont_id("/proc/self/exe", two + 65)) return 1;
+    if (ri_cont_id(path, two)) return 1;
+    /* The marker only chooses how to measure the actual running image. It
+       never supplies an identity: a replacement image hashes differently. */
+    const char *private_image=sy_env("UNISACC_APE_PRIVATE");
+    if (private_image && private_image[0]=='1' && !private_image[1]) {
+        if (rk_file("/proc/self/exe", two+65, 0)) return 1;
+    } else if (ri_cont_id("/proc/self/exe", two+65)) return 1;
     two[64] = '\n';
     two[129] = '\n';
     cx_sha256_hex(two, 130, hex);
@@ -104,11 +111,15 @@ int rk_prod(const char *path, char hex[65]) {
    one is absent. */
 static char ri_cwd[4096];
 static int ri_cwdn;
+static char ri_root[4096];
+static int ri_rootn;
 
 int rk_open(void) {
     long n;
     ri_cwdn = 0;
     ri_cwd[0] = 0;
+    ri_rootn = 0;
+    ri_root[0] = 0;
     if (sy_cwd(ri_cwd, 4096)) return 1;
     n = tx_len(ri_cwd, 4096);
     if (n <= 0 || n >= 4095) return 1;
@@ -116,14 +127,128 @@ int rk_open(void) {
     return 0;
 }
 
+static int ri_has_dotdot(const char *p, long n) {
+    long i = 0;
+    while (i + 1 < n) {
+        if (p[i] == '.' && p[i + 1] == '.' && (i == 0 || p[i - 1] == '/') && (i + 2 == n || p[i + 2] == '/')) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
+
+static void ri_find_root(const char *entry) {
+    char dir[4096], probe[4096];
+    long n, i;
+    ri_rootn = 0;
+    ri_root[0] = 0;
+    if (!entry || !entry[0]) return;
+    n = tx_len(entry, 4095);
+    if (n <= 0 || ri_has_dotdot(entry, n)) return;
+    if (entry[0] == '/') {
+        if (tx_copy(dir, 4096, entry, n)) return;
+    } else if (ri_cwdn > 0) {
+        if (ri_cwdn + 1 + n >= 4095) return;
+        if (tx_copy(dir, 4096, ri_cwd, ri_cwdn)) return;
+        dir[ri_cwdn] = '/';
+        if (tx_copy(dir + ri_cwdn + 1, 4096 - ri_cwdn - 1, entry, n)) return;
+        n = ri_cwdn + 1 + n;
+    } else return;
+    while (n > 1) {
+        i = n - 1;
+        while (i > 0 && dir[i] != '/') i = i - 1;
+        if (i <= 0) break;
+        dir[i] = 0;
+        n = i;
+        if (n + 11 < 4096) {
+            if (!tx_copy(probe, 4096, dir, n) && !tx_copy(probe + n, 4096 - n, "/cxroot.tsv", 11)) {
+                sy_stat_t st;
+                if (!sy_stat(probe, &st) && st.kind == 'f') {
+                    if (!tx_copy(ri_root, 4096, dir, n)) ri_rootn = (int)n;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+static int ri_under_root(const char *p, long n) {
+    return ri_rootn > 0 && n >= (long)ri_rootn + 2 && !ri_has_dotdot(p, n) &&
+           tx_same(p, (long)ri_rootn, ri_root, (long)ri_rootn) &&
+           p[ri_rootn] == '/' && p[ri_rootn + 1] != '/';
+}
+
+static const char *ri_abs_rel(const char *p, char buf[4096]) {
+    long n;
+    if (!p || !p[0] || p[0] == '/' || p[0] == '-' || ri_rootn <= 0 || ri_cwdn <= 0) return p;
+    n = tx_len(p, 4095);
+    if (n <= 0 || ri_has_dotdot(p, n) || ri_cwdn + 1 + n >= 4095) return p;
+    if (tx_copy(buf, 4096, ri_cwd, ri_cwdn)) return p;
+    buf[ri_cwdn] = '/';
+    if (tx_copy(buf + ri_cwdn + 1, 4096 - ri_cwdn - 1, p, n)) return p;
+    return buf;
+}
+
 const char *rk_norm(const char *p) {
     long n;
-    if (!p || ri_cwdn <= 0) return p;
+    if (!p) return p;
     n = tx_len(p, 4096);
+    if (ri_rootn > 0) {
+        if (ri_under_root(p, n)) return p + ri_rootn + 1;
+        return p;
+    }
+    if (ri_cwdn <= 0) return p;
     if (n < (long)ri_cwdn + 2 || !tx_same(p, (long)ri_cwdn, ri_cwd, (long)ri_cwdn)) return p;
     /* "cwd//x" would turn into the absolute "/x": kept verbatim */
     if (p[ri_cwdn] != '/' || p[ri_cwdn + 1] == '/') return p;
     return p + ri_cwdn + 1;
+}
+
+int rk_receipt_enc(const char *p, int pin, char *out, int cap) {
+    long n;
+    if (!p || !p[0] || !out || cap <= 4) return 1;
+    n = tx_len(p, 4096);
+    if (n <= 0 || n >= cap - 3) return 1;
+    if (pin) {
+        out[0] = 'A'; out[1] = ':';
+        return tx_copy(out + 2, cap - 2, p, n);
+    }
+    if (p[0] != '/') {
+        out[0] = 'C'; out[1] = ':';
+        return tx_copy(out + 2, cap - 2, p, n);
+    }
+    if (ri_under_root(p, n)) {
+        out[0] = 'R'; out[1] = ':';
+        return tx_copy(out + 2, cap - 2, p + ri_rootn + 1, n - ri_rootn - 1);
+    }
+    if (ri_rootn == 0 && ri_cwdn > 0 && n >= (long)ri_cwdn + 2 && tx_same(p, (long)ri_cwdn, ri_cwd, (long)ri_cwdn) &&
+        p[ri_cwdn] == '/' && p[ri_cwdn + 1] != '/') {
+        out[0] = 'C'; out[1] = ':';
+        return tx_copy(out + 2, cap - 2, p + ri_cwdn + 1, n - ri_cwdn - 1);
+    }
+    out[0] = 'A'; out[1] = ':';
+    return tx_copy(out + 2, cap - 2, p, n);
+}
+
+int rk_resolve(const char *rp, char *out, int cap) {
+    long rl;
+    if (!rp || !rp[0] || !out || cap <= 1) return 1;
+    rl = tx_len(rp, cap);
+    if (rl <= 0 || rl >= cap) return 1;
+    if (rl > 2 && rp[0] == 'A' && rp[1] == ':') return tx_copy(out, cap, rp + 2, rl - 2);
+    if (rl > 2 && rp[0] == 'R' && rp[1] == ':') {
+        if (ri_rootn <= 0 || ri_rootn + 1 + (rl - 2) >= cap) return 1;
+        if (tx_copy(out, cap, ri_root, ri_rootn)) return 1;
+        out[ri_rootn] = '/';
+        return tx_copy(out + ri_rootn + 1, cap - ri_rootn - 1, rp + 2, rl - 2);
+    }
+    if (rl > 2 && rp[0] == 'C' && rp[1] == ':') return tx_copy(out, cap, rp + 2, rl - 2);
+    return tx_copy(out, cap, rp, rl);
+}
+
+int rk_root_map(char *out, int cap) {
+    if (!out || ri_rootn <= 0 || ri_rootn + 12 >= cap) return 1;
+    if (tx_copy(out, cap, ri_root, ri_rootn)) return 1;
+    return tx_copy(out + ri_rootn, cap - ri_rootn, "/cxroot.tsv", 11);
 }
 
 
@@ -216,20 +341,42 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
     *pin = 0;
     rule = pin_rule_version();
     if (ri_app(&acc, &n, &cap, rule, tx_len(rule, 64) + 1)) goto bad;
+    ri_rootn = 0;
+    ri_root[0] = 0;
+    if (nsrc > 0 && sources[0]) ri_find_root(sources[0]);
+    if (ri_rootn > 0 && nsrc > 1) {
+        int sj = 1;
+        while (sj < nsrc) {
+            char ab[4096];
+            const char *sp = ri_abs_rel(sources[sj], ab);
+            long sl = sp ? tx_len(sp, 4096) : 0;
+            if (!sp || !ri_under_root(sp, sl)) { ri_rootn = 0; ri_root[0] = 0; break; }
+            sj = sj + 1;
+        }
+    }
+    if (ri_rootn > 0) {
+        char map[4096];
+        char mhex[65];
+        if (!tx_copy(map, 4096, ri_root, ri_rootn) && !tx_copy(map + ri_rootn, 4096 - ri_rootn, "/cxroot.tsv", 11) &&
+            !rk_file(map, mhex, 0)) {
+            if (ri_app(&acc, &n, &cap, "M", 1) || ri_app(&acc, &n, &cap, mhex, 64)) goto bad;
+        }
+    }
     if (ri_cwdn <= 0 || ri_app(&leg, &ln2, &cap2, ri_cwd, (long)ri_cwdn + 1)) goto bad;
     j = 1;
     while (j < argc) {
         long ln;
+        char ab[4096];
         const char *a;
         if (!argv[j]) goto bad;
         if (tx_eq(argv[j], "--", 8)) break;
         ln = tx_len(argv[j], 4096);
         if (ln < 0) goto bad;
         if (ri_app(&leg, &ln2, &cap2, argv[j], ln + 1)) goto bad;
-        a = rk_norm(argv[j]);
+        a = rk_norm(ri_abs_rel(argv[j], ab));
         ln = tx_len(a, 4096);
         if (ln < 0) goto bad;
-        if (ri_app(&acc, &n, &cap, a == argv[j] ? "A" : "R", 1) || ri_app(&acc, &n, &cap, a, ln + 1)) goto bad;
+        if (ri_app(&acc, &n, &cap, a[0] == '/' ? "A" : (ri_rootn > 0 && a != argv[j] ? "R" : "C"), 1) || ri_app(&acc, &n, &cap, a, ln + 1)) goto bad;
         j = j + 1;
     }
     /* -D definitions are a virtual file of the unit: their path macro, fragments or pastes count too */
@@ -240,16 +387,17 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
         char *body;
         size_t bn;
         long pl;
+        char ab[4096];
         const char *s;
         if (!sources[j]) goto bad;
         pl = tx_len(sources[j], 4096);
         if (pl < 0) goto bad;
         if (sy_stat(sources[j], &st) || st.kind != 'f' || st.size < 0 || st.size > (1L << 26)) goto bad;
         if (ri_app(&leg, &ln2, &cap2, sources[j], pl + 1)) goto bad;
-        s = rk_norm(sources[j]);
+        s = rk_norm(ri_abs_rel(sources[j], ab));
         pl = tx_len(s, 4096);
         if (pl < 0) goto bad;
-        if (ri_app(&acc, &n, &cap, s == sources[j] ? "A" : "R", 1) || ri_app(&acc, &n, &cap, s, pl + 1)) goto bad;
+        if (ri_app(&acc, &n, &cap, s[0] == '/' ? "A" : "R", 1) || ri_app(&acc, &n, &cap, s, pl + 1)) goto bad;
         body = cx_read(sources[j], &bn);
         if (!body || (long)bn != st.size) {
             mm_free(body);

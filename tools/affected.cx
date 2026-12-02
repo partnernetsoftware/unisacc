@@ -114,11 +114,18 @@ static char root[4096];
 static const char *candidate_dir;
 static int native_requested, native_ready;
 static char native_runner[4400], native_digest[65];
+/* The batch registry selects each ID at most once; only W0095 makes a proof. */
+static char gen_all_proof_dir[4380];
 static long root_n;
 static const char *root_product_relative = "./unisacc.com"; /* lint:allow R1-product Explicit current-root candidate launcher; preserve the existing relative argv contract. */
 static int layout_candidate(char *dst,size_t cap,const char *layout){return cx_fmt(dst,cap,"%s/unisacc.com",layout);}
 static int root_candidate(char *dst,size_t cap){return layout_candidate(dst,cap,root);}
-static void die(const char *s) { fprintf(stderr, "affected: %s\n", s); exit(2); }
+static int gen_all_proof_dispose(void);
+static void die(const char *s) {
+    (void)gen_all_proof_dispose();
+    fprintf(stderr, "affected: %s\n", s);
+    exit(2);
+}
 static char *keep(const char *s, long n) { char *p = ar_dup(arena, s, n); if (!p) die("out of memory"); return p; }
 static char *zkeep(const char *s) { return keep(s, tx_len(s, CAP)); }
 
@@ -575,8 +582,21 @@ static void mark_batch(Batch *B) {
         mark_root("tests/module/image.cx");
         for (int i = 0; module_units_inputs[i]; i++) mark_root(module_units_inputs[i]);
         named_file("cxroot.tsv", V_ARG);
-    } else if (tx_eqz(B->materials, "check-unit-limit-tool:path")) {
-        mark_root("tools/check-unit-limit.cx");
+    }
+    /* General rule: any <X>-tool:path material selects tools/<X>.cx as a root. */
+    if (B->materials[0] && !tx_eqz(B->materials, "-")) {
+        const char *mp = B->materials;
+        while (*mp) {
+            long mn = 0;
+            while (mp[mn] && mp[mn] != ',') mn++;
+            if (mn > 10 && mm_same(mp + mn - 10, "-tool:path", 10) && mn - 10 < 200) {
+                char tp[256];
+                if (!cx_fmt(tp, sizeof tp, "tools/%.*s.cx", (int)(mn - 10), mp) && sy_exists(tp) == 1)
+                    mark_root(tp);
+            }
+            mp += mn;
+            if (*mp) mp++;
+        }
     }
     if (tx_eqz(B->id, "tools-default-regression")) mark_root(checker_old);
     mark_guards(B->id);
@@ -919,6 +939,9 @@ static int release_post_mutant(const char *name) {
     return strlen(name) == 20 && !memcmp(name, "release-post-m", 14) &&
            name[14] >= '1' && name[14] <= '5' && tx_eqz(name + 15, "-tool");
 }
+static int chain_ready_roster_mutant(const char *name) {
+    return tx_eqz(name, "chain-ready-roster-mutant-tool");
+}
 static int prep_kind_of(const char *name, int kind) {
     long nl = tx_len(name, 256);
     if (kind == 2) {
@@ -959,8 +982,11 @@ static int prep_source(const char *name, int kind, char *src, long cap, char *wh
     if (pk == PK_OLDP) { cx_fmt(src, cap, "tools/old-product-material.cx"); return 0; }
     if (tx_eqz(name, "module-units-tool")) return cx_fmt(src, cap, "tests/module/image.cx");
     if (tx_eqz(name, "tests-tools-compile-tool")) return cx_fmt(src, cap, "tests/tools-compile.cx");
+    if (tx_eqz(name, "fixture-gate-tool")) return cx_fmt(src, cap, "tools/fixture-gate-tool.cx");
+    if (tx_eqz(name, "daily-compile-smoke-tool")) return cx_fmt(src, cap, "tests/daily-compile-smoke.cx");
     if (kind==1 && dvqualify_fixture_options(name)) return cx_fmt(src,cap,"tools/dvqualify.cx");
     if (kind == 1 && release_post_mutant(name)) return cx_fmt(src, cap, "tools/check-release-post.cx");
+    if (kind == 1 && chain_ready_roster_mutant(name)) return cx_fmt(src, cap, "tools/check-chain-ready.cx");
     if (pk == PK_OPTFRAME4) { cx_fmt(src, cap, "tools/opt-frame4-material.cx"); return 0; }
     if (pk == PK_CLASSIC_REF) return cx_fmt(src,cap,"tools/ref-material.cx");
     if (pk == PK_BOOTER_RAW) return cx_fmt(src,cap,"sealed-chain:fixedpoint/g2/lnx-x86_64/entry.elf");
@@ -1645,6 +1671,15 @@ static int prep_plan(const char *name, int kind, char *why, int cap) {
         }
         cx_sha256_hex(combined, strlen(combined), P->closure);
     }
+    if (chain_ready_roster_mutant(P->name)) {
+        char code[65], combined[256];
+        if (closure_sha("tools/chain-ready.cx", code) ||
+            cx_fmt(combined, sizeof combined, "%s\n%s\n%s", P->closure, code, P->name)) {
+            cx_fmt(why, cap, "closure-unreadable=chain-ready-roster-mutant");
+            return -1;
+        }
+        cx_sha256_hex(combined, strlen(combined), P->closure);
+    }
     if (tx_eqz(P->name, "module-units-tool")) {
         Buf inputs = {0}; char sha[65], path[4400];
         puts_(&inputs, "module-units-v1\n"); puts_(&inputs, P->closure);
@@ -1762,6 +1797,9 @@ static int prep_start(PJob *J, int k) {
         if (release_post_mutant(P->name)) {
             av[n++]=bound;av[n++]=s_all;av[n++]="sh";av[n++]=product;av[n++]=srcabs;av[n++]="--";
             av[n++]="--prepare-mutant";av[n++]=variant;av[n++]=product;av[n++]=J->tmp;
+        } else if (chain_ready_roster_mutant(P->name)) {
+            av[n++]=bound;av[n++]=s_all;av[n++]="sh";av[n++]=product;av[n++]=srcabs;av[n++]="--";
+            av[n++]="--prepare-roster-mutant";av[n++]=product;av[n++]=J->tmp;
         } else if(fixture){
             av[n++]=bound;av[n++]=s_all;av[n++]="sh";av[n++]=product;
             for(int i=0;fixture[i];i++)av[n++]=(char *)fixture[i];
@@ -2029,20 +2067,63 @@ static void prebuild(const int *sel, int nsel) {
     prep_print("PREBUILD\tmaterials=%d\thit=%d\tbuilt=%d\tfailed=%d\tdeferred=%d\telapsed_ms=%ld\n", nprep, hits, built, failed, deferred, sy_now_ms() - t0);
     pb_materials = nprep; pb_hits = hits; pb_built = built; pb_failed = failed + deferred;
 }
-static char prep_val[32][4400];
+static char prep_val[TP_BATCH_MATERIAL_CAP][4400];
 /* the material arguments of batch B, or a named reason */
 static int prepare_materials(const Batch *B, const char **av, int *nav, char *why, int cap) {
     const char *at = B->materials; tp_material_decl d; int rc, n = 0;
     while ((rc = tp_material_next(&at, &d)) > 0) {
         int k = prep_find(d.name);
-        if (n >= 32) { cx_fmt(why, cap, "too-many-materials"); return 1; }
+        if (n >= TP_BATCH_MATERIAL_CAP) { cx_fmt(why, cap, "batch-material-capacity"); return 1; }
         if (k < 0) { if (prep_plan(d.name, d.kind, why, cap) < 0) return 1; k = prep_find(d.name); }
         if (k < 0 || prep[k].state != PS_READY) { cx_fmt(why, cap, "%s", k >= 0 && prep[k].why[0] ? prep[k].why : "not-prepared"); return 1; }
-        cx_fmt(prep_val[n], sizeof prep_val[0], "%s=%s", d.name, prep[k].path);
+        if (cx_fmt(prep_val[n], sizeof prep_val[0], "%s=%s", d.name, prep[k].path)) { cx_fmt(why, cap, "material-argument-too-long"); return 1; }
         av[*nav] = prep_val[n]; (*nav)++; n++;
     }
     if (rc < 0) { cx_fmt(why, cap, "materials-syntax"); return 1; }
     return 0;
+}
+
+static int gen_all_proof_dispose(void) {
+    if (!gen_all_proof_dir[0]) return 0;
+    char path[4400];
+    int leaf = cx_fmt(path, sizeof path, "%s/materials.tsv", gen_all_proof_dir)
+        ? -ENAMETOOLONG : sy_unlink(path);
+    int dir = sy_rmdir(gen_all_proof_dir);
+    if ((leaf && leaf != -ENOENT) || (dir && dir != -ENOENT)) {
+        fprintf(stderr, "affected: gen-all-proof cleanup failed path=%s leaf_rc=%d dir_rc=%d\n",
+                gen_all_proof_dir, leaf, dir);
+        return -1;
+    }
+    gen_all_proof_dir[0] = 0;
+    return 0;
+}
+
+/* Per-launch identity handoff, only for the live generator check. Nothing in
+ * this file is a test result. Each image below was verified by this prebuild. */
+static int gen_all_launch_proof(const Batch *b, char *env, size_t cap) {
+    char path[4400];
+    if (gen_all_proof_dir[0] || strpbrk(root, "\t\r\n") ||
+        sy_mkdtemp(outparent, ".gen-all-prep-", gen_all_proof_dir, sizeof gen_all_proof_dir)) return -1;
+    if (cx_fmt(path, sizeof path, "%s/materials.tsv", gen_all_proof_dir) ||
+        cx_fmt(env, cap, "UNISACC_GEN_ALL_PREP_PROOF=%s", path)) goto failed;
+    int fd = sy_open_new(path, 0600);
+    if (fd < 0) goto failed;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) { sy_close(fd); goto failed; }
+    int bad = fprintf(fp, "GEN_ALL_PREP_V1\t%s\t%s\n", root, prod_sha) < 0;
+    const char *at = b->materials;
+    tp_material_decl d;
+    int rc = 0;
+    while (!bad && (rc = tp_material_next(&at, &d)) > 0) {
+        int k = prep_find(d.name);
+        bad = k < 0 || prep[k].kind != PK_TOOL || prep[k].state != PS_READY ||
+              strpbrk(prep[k].path, "\t\r\n") ||
+              fprintf(fp, "%s\t%s\t%s\n", d.name, prep[k].sha, prep[k].path) < 0;
+    }
+    if (!fclose(fp) && !bad && rc >= 0) return 0;
+failed:
+    (void)gen_all_proof_dispose();
+    return -1;
 }
 static void report_prepare_failed(const char *id, const char *why) {
     printf("DEFERRED\t%s\tprepare-failed=%s\n", id, why);
@@ -2144,7 +2225,8 @@ static int run(int *sel, int nsel, int jobs) {
             if (!deadline_hook && now + need_ms > window_end && (next > 0 || now >= window_end)) {
                 window_defer = 1; break;
             }
-            const char *av[48] = {"sh", candidate, runner, "--"}; int nav = 4;
+            const char *av[2 + 4 + 2 + 3 + TP_BATCH_MATERIAL_CAP + 1] = {"sh", candidate, runner, "--"}; int nav = 4;
+            char proof_env[4496];
             if(native_ready){
                 if(!native_intact())die("NATIVE_RUNBATCH_IDENTITY_MISMATCH");
                 av[0]=native_runner;nav=1;
@@ -2156,6 +2238,13 @@ static int run(int *sel, int nsel, int jobs) {
                 if (!prep_on) { printf("DEFERRED\t%s\tneeds-materials=%s\n", B->id, B->materials); deferred++; next++; continue; }
                 if (prepare_materials(B, av, &nav, why, sizeof why)) { report_prepare_failed(B->id, why); deferred++; next++; continue; }
                 av[nav] = 0;
+            }
+            if (tx_eqz(B->id, "check-gen-all-ready") && !tx_eqz(B->materials, "-")) {
+                if (gen_all_launch_proof(B, proof_env, sizeof proof_env)) {
+                    report_prepare_failed(B->id, "gen-all-launch-proof"); deferred++; next++; continue;
+                }
+                memmove(av + 2, av, (size_t)(nav + 1) * sizeof av[0]);
+                av[0] = "env"; av[1] = proof_env;
             }
             C->bi = sel[next]; C->out.p = 0; C->out.n = C->out.cap = 0; C->err = C->out;
             C->deadline = sy_now_ms() + (B->budget > 0 ? B->budget : (int)lm_get("batch.budget", 0)) * 1000L + 2000;
@@ -2216,6 +2305,7 @@ static int run(int *sel, int nsel, int jobs) {
         }
     }
 summary:
+    if (gen_all_proof_dispose()) fail++;
     /* kit_use: prepared = the tlib kit reported rebuilt=0 (its own content/identity check passed, nothing rebuilt);
        rebuilt = identity mismatched and the kit was rebuilt here; unknown = no PREPARED line.  Never a test result. */
     printf("AFFECTED_RUN\tpass=%d\tfail=%d\tdeferred=%d\tnot_applicable=%d\telapsed_ms=%ld\tkit_ms=%ld\tprep_ms=%ld\trun_ms=%ld\tkit_use=%s\tcompile_use=%s\n",

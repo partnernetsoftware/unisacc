@@ -1,81 +1,91 @@
-/* check-core-run-diff.cx ROOT KERNELS -- the two core_run links must agree byte for byte.
- *
- *   cx tools/check-core-run-diff.cx -- /repo /repo/out/<generation>
- *
- * cx/core/execute.cx (the CX reference kernel) and cx/sys/kernel.cx (the assembly kernel the
- * product links) are separate programs, so their agreement is observed through two drivers
- * that share one model definition (tools/core_run_spec.cx) and print one line each:
- *   CORE_RUN case=N st=S outn=A errn=B outsha=H errsha=H
- * This check runs both drivers on the three fixed inputs (empty, "ab", every byte class),
- * requires rc 0 from both and compares the two lines as whole bytes, so a difference in the
- * status, the extents or the produced bytes is red.  KERNELS is the directory holding
- * x86_64.kernel (the batch is registered for lnx/x86_64; the file name is the target's own).
- * Ends with CORE_RUN_DIFF<TAB>cases=3<TAB>failed=N and exits 0 only when all agree. */
+/* ROOT KERNELS [--isa x86_64|arm64 [--native REFERENCE ASM_DRIVER]].
+ * Compare the CX reference kernel with unpacked and packed assembly on five
+ * fixed cases and two bounded, deterministic seeds covering all fast actions.
+ * macOS CI passes target-native driver executables built from this checkout
+ * because default -run is itself under qualification there. */
 #pragma unisa use cxlib.netpack
 #pragma unisa use sys.fs
 #pragma unisa use sys.io
 #pragma unisa use text.text
+#pragma cx use core_run_spec
 static int failed;
 static void die(const char *s) { sy_eprintf("check-core-run-diff: %s\n", s); exit(2); }
 static void join(char *p, size_t cap, const char *a, const char *b) {
     int n = snprintf(p, cap, "%s/%s", a, b);
     if (n < 0 || (size_t)n >= cap) die("path bound");
 }
-/* One child: sh PRODUCT DRIVER -- CASES [KERNEL] [EXTRA]; returns its stdout line, or 0 on a bad run. */
-static char *side(const char *root, const char *driver, const char *cs, const char *kernel,
-                  const char *extra, size_t *outn, char *why, size_t wl) {
-    char product[4096], script[4096];
+static void side(const char *root, const char *driver, const char *kernel,
+                 int packed, int native, np_result *r) {
+    char product[4096], script[4096], why[1024];
     char *v[8];
-    int k = 0;
-    np_result r;
-    join(product, sizeof product, root, "unisacc.com");
-    join(script, sizeof script, root, driver);
-    v[k++] = (char *)"sh"; v[k++] = product; v[k++] = script; v[k++] = (char *)"--";
-    v[k++] = (char *)cs;
-    if (kernel) v[k++] = (char *)kernel;
-    if (extra) v[k++] = (char *)extra;
-    v[k] = 0;
-    memset(&r, 0, sizeof r);
-    if (np_run(v, root, 0, 45, &r, why, wl)) return 0;
-    if (r.rc != 0) {
-        snprintf(why, wl, "rc=%d err=%.120s", r.rc, r.err ? r.err : "");
-        free(r.out); free(r.err);
-        return 0;
+    int k=0;
+    if(native) {
+        if(!realpath(driver,script)) die("native driver path");
+        v[k++]=script;
+    } else {
+        join(product,sizeof product,root,"unisacc.com");
+        join(script,sizeof script,root,driver);
+        v[k++]="sh"; v[k++]=product; v[k++]=script; v[k++]="--";
     }
-    *outn = r.outn;
-    free(r.err);
-    return r.out;
+    if(kernel) v[k++]=(char *)kernel;
+    if(packed) v[k++]="--packed";
+    v[k]=0;
+    int tr=np_run(v,root,0,45,r,why,sizeof why);
+    if(tr||r->rc||r->residue) {
+        sy_eprintf("core-run-diff: driver %s packed=%d transport=%d rc=%d %s\n%s\n",
+                   driver,packed,tr,r->rc,tr?why:"",r->err?r->err:"");
+        failed++;
+    }
 }
+
+static const char *row(const np_result *r, size_t *at, int ci, size_t *n) {
+    char expected[40];
+    if(cx_fmt(expected,sizeof expected,"CORE_RUN case=%d ",ci)) die("case prefix bound");
+    size_t prefix=strlen(expected);
+    if(!r->out || *at>=r->outn) { *n=0; return 0; }
+    const char *p=r->out+*at, *end=memchr(p,'\n',r->outn-*at);
+    if(!end) { *n=0; return 0; }
+    *n=(size_t)(end-p)+1; *at+=*n;
+    return *n>prefix&&!memcmp(p,expected,prefix)?p:0;
+}
+
 int main(int argc, char **argv) {
     char root[4096], kernel[4096];
-    const char *cases[5] = {"0", "1", "2", "3", "4"};
-    int i;
-    if (argc != 3) { sy_eprintf("usage: check-core-run-diff.cx ROOT KERNELS\n"); return 2; }
-    if (!realpath(argv[1], root)) die("root");
-    join(kernel, sizeof kernel, argv[2], "x86_64.kernel");
-    if (!sy_exists(kernel)) { sy_eprintf("check-core-run-diff: no kernel at %s\n", kernel); return 2; }
-    for (i = 0; i < 5; i++) {
-        char why[512] = "";
-        size_t an = 0, bn = 0, pn = 0;
-        char *a = side(root, "tools/core-run-diff-cx.cx", cases[i], 0, 0, &an, why, sizeof why);
-        char *b = 0, *p = 0;
-        if (!a) { sy_printf("CORE_RUN_CASE\tcase=%s\tERROR\tcx: %s\n", cases[i], why); failed++; free(a); continue; }
-        why[0] = 0;
-        b = side(root, "tools/core-run-diff-kernel.cx", cases[i], kernel, 0, &bn, why, sizeof why);
-        if (!b) { sy_printf("CORE_RUN_CASE\tcase=%s\tERROR\tkernel: %s\n", cases[i], why); failed++; free(a); free(b); continue; }
-        why[0] = 0;
-        p = side(root, "tools/core-run-diff-kernel.cx", cases[i], kernel, "--packed", &pn, why, sizeof why);
-        if (!p) { sy_printf("CORE_RUN_CASE\tcase=%s\tERROR\tpacked: %s\n", cases[i], why); failed++; free(a); free(b); free(p); continue; }
-        if (an == bn && memcmp(a, b, an) == 0 && an == pn && memcmp(a, p, an) == 0) {
-            sy_printf("CORE_RUN_CASE\tcase=%s\tok\t%.*s", cases[i], (int)(an > 200 ? 200 : an), a);
-        } else {
-            sy_printf("CORE_RUN_CASE\tcase=%s\tDIFF\n  cx     %.*s  kernel %.*s  packed %.*s", cases[i],
-                      (int)(an > 200 ? 200 : an), a, (int)(bn > 200 ? 200 : bn), b,
-                      (int)(pn > 200 ? 200 : pn), p);
+    const char *isa="x86_64", *ref="tools/core-run-diff-cx.cx", *asm_driver="tools/core-run-diff-kernel.cx";
+    int native=argc==8;
+    if(argc!=3 && argc!=5 && !native) die("usage: ROOT KERNELS [--isa x86_64|arm64 [--native REF ASM_DRIVER]]");
+    if(argc>=5){
+        if(strcmp(argv[3],"--isa") || (strcmp(argv[4],"x86_64")&&strcmp(argv[4],"arm64"))) die("expected --isa x86_64 or arm64");
+        isa=argv[4];
+    }
+    if(native){
+        if(strcmp(argv[5],"--native")) die("expected --native REF ASM_DRIVER");
+        ref=argv[6]; asm_driver=argv[7];
+    }
+    if(!realpath(argv[1],root)) die("root");
+    join(kernel,sizeof kernel,argv[2],!strcmp(isa,"arm64")?"arm64.kernel":"x86_64.kernel");
+    if(!sy_exists(kernel)) { sy_eprintf("core-run-diff: no kernel at %s\n",kernel); return 2; }
+
+    np_result a={0},b={0},p={0};
+    side(root,ref,0,0,native,&a);
+    side(root,asm_driver,kernel,0,native,&b);
+    side(root,asm_driver,kernel,1,native,&p);
+    size_t ai=0,bi=0,pi=0;
+    if(!failed) {
+        for(int ci=0;ci<crs_cases();ci++){
+            size_t an,bn,pn;
+            const char *ar=row(&a,&ai,ci,&an),*br=row(&b,&bi,ci,&bn),*pr=row(&p,&pi,ci,&pn);
+            if(ar&&br&&pr&&an==bn&&an==pn&&!memcmp(ar,br,an)&&!memcmp(ar,pr,an)){
+                if(ci<5) sy_printf("CORE_RUN_CASE\tcase=%d\tok\t%.*s",ci,(int)an,ar);
+                continue;
+            }
+            sy_printf("CORE_RUN_CASE\tcase=%d\tDIFF\n  cx %.*s  kernel %.*s  packed %.*s",
+                      ci,ar?(int)an:0,ar?ar:"",br?(int)bn:0,br?br:"",pr?(int)pn:0,pr?pr:"");
             failed++;
         }
-        free(a); free(b); free(p);
+        if(ai!=a.outn||bi!=b.outn||pi!=p.outn) { sy_eprintf("core-run-diff: trailing case output\n"); failed++; }
     }
-    sy_printf("CORE_RUN_DIFF\tcases=5\tfailed=%d\n", failed);
-    return failed ? 1 : 0;
+    np_free(&a); np_free(&b); np_free(&p);
+    sy_printf("CORE_RUN_DIFF\tcases=%d\tfailed=%d\n",crs_cases(),failed);
+    return failed?1:0;
 }

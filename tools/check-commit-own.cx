@@ -23,6 +23,14 @@
 
 static int failed;
 static char base[4096];   /* sy_tmpdir()/check-commit-own-PID: the throwaway clone's parent */
+static const char *derive_sources[] = {
+    "tools/derive.cx", "tools/tables-gen.cx", "tools/doc-links-gen.cx",
+    "tools/batch-times.cx", "tests/daily-compile-smoke.cx", "tools/tool-index.cx",
+    "tools/derived-query.cx", "tools/links-gen.cx", "tools/batch-packages-gen.cx",
+    "tools/fixture-gate-tool.cx",
+};
+#define CO_DERIVE_IMAGES ((int)(sizeof derive_sources / sizeof derive_sources[0]))
+static char **derive_images;
 static void ck(int ok, const char *name) { if (ok) sy_printf("PASS\tcheck-commit-own.%s\n", name); else { failed++; sy_printf("FAIL\tcheck-commit-own.%s\n", name); } }
 static void die(const char *s) { sy_eprintf("check-commit-own: REFUSE %s\n", s); sy_exit(2); }
 
@@ -38,14 +46,28 @@ static int sh(const char *script, char *out, int cap) {
     return rc;
 }
 
+static void co_dvcmd(char *dst, int cap, const char *root) {
+    const char *dv = sy_env("DEVSVC_SELF_BIN");
+    if (dv && dv[0] == '/' && sy_exists(dv) == 1) {
+        if (cx_fmt(dst, cap, "%s", dv)) die("devsvc");
+    } else if (root && root[0]) {
+        if (cx_fmt(dst, cap, "sh ./unisacc.com %s/tools/devsvc.cx --", root)) die("devsvc");
+    } else {
+        if (cx_fmt(dst, cap, "sh ./unisacc.com tools/devsvc.cx --")) die("devsvc");
+    }
+}
+
 static void case_(const char *name, int lock_s) {
-    char out[8192], script[2048];
+    char out[8192], script[4096], root[4096], dvcmd[2048];
+    if (sy_cwd(root, sizeof root) < 0) die("cwd");
+    co_dvcmd(dvcmd, sizeof dvcmd, root);
     if (cx_fmt(script, sizeof script,
-        "cd %s/clone && printf 'n\\n' > %s.txt && "
+        "cd %s/clone && for f in unisacc.com unisacc.com.ape.sha256 unisacc.com.build.json; do [ -e %s/$f ] && ln -sf %s/$f $f; done; "
+        "printf 'n\\n' > %s.txt && "
         "if [ %d -gt 0 ]; then ( touch .git/index.lock; sleep %d; rm -f .git/index.lock ) & sleep 0.3; fi; "
-        "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m %s --whole %s.txt 2>&1 | grep -v DEVSVC_RUN | tail -1; wait; "
+        "%s run --local tools/commit-own.cx -- -m %s --whole %s.txt 2>&1 | grep -v DEVSVC_RUN | tail -1; wait; "
         "echo STATUS; git status --short -- %s.txt; echo ENTRY; git ls-files -s -- %s.txt | cut -c1-6",
-        base, name, lock_s, lock_s, name, name, name, name)) die("script");
+        base, root, root, name, lock_s, lock_s, dvcmd, name, name, name, name)) die("script");
     sh(script, out, sizeof out);
     {   const char *a = "index_unsynced=0", *b = "STATUS\nENTRY\n100644";
         ck(tx_find(out, tx_len(out, sizeof out), a, tx_len(a, 64)) >= 0 && tx_find(out, tx_len(out, sizeof out), b, tx_len(b, 64)) >= 0, name); }
@@ -53,12 +75,13 @@ static void case_(const char *name, int lock_s) {
 
 /* a --whole symlink commits as 120000 with the target string as the blob, not as a 100644 copy of its target. */
 static void case_symlink(void) {
-    char out[8192], script[2048];
+    char out[8192], script[4096], dvcmd[2048];
+    co_dvcmd(dvcmd, sizeof dvcmd, 0);
     if (cx_fmt(script, sizeof script,
         "cd %s/clone && ln -sf target.c tools/link.c && "
-        "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m symlink --whole tools/link.c 2>&1 | grep -v DEVSVC_RUN | tail -1; "
+        "%s run --local tools/commit-own.cx -- -m symlink --whole tools/link.c 2>&1 | grep -v DEVSVC_RUN | tail -1; "
         "echo MODE; git ls-tree HEAD -- tools/link.c | cut -c1-6; echo TARGET; git cat-file -p HEAD:tools/link.c",
-        base, 0, 0, 0, 0)) die("script");
+        base, dvcmd, 0, 0, 0)) die("script");
     sh(script, out, sizeof out);
     {   const char *a = "index_unsynced=0", *m = "MODE\n120000", *t = "TARGET\ntarget.c";
         ck(tx_find(out, tx_len(out, sizeof out), a, tx_len(a, 64)) >= 0 &&
@@ -68,12 +91,13 @@ static void case_symlink(void) {
 
 /* a --whole directory symlink commits as 120000 too (tools/cxlib/sys -> ../../cx/sys is one). */
 static void case_dirlink(void) {
-    char out[8192], script[2048];
+    char out[8192], script[4096], dvcmd[2048];
+    co_dvcmd(dvcmd, sizeof dvcmd, 0);
     if (cx_fmt(script, sizeof script,
         "cd %s/clone && mkdir -p realdir && ln -sf realdir tools/dlink && "
-        "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m dirlink --whole tools/dlink 2>&1 | grep -v DEVSVC_RUN | tail -1; "
+        "%s run --local tools/commit-own.cx -- -m dirlink --whole tools/dlink 2>&1 | grep -v DEVSVC_RUN | tail -1; "
         "echo MODE; git ls-tree HEAD -- tools/dlink | cut -c1-6; echo TARGET; git cat-file -p HEAD:tools/dlink",
-        base, 0, 0, 0, 0)) die("script");
+        base, dvcmd, 0, 0, 0)) die("script");
     sh(script, out, sizeof out);
     {   const char *a = "index_unsynced=0", *m = "MODE\n120000", *t = "TARGET\nrealdir";
         ck(tx_find(out, tx_len(out, sizeof out), a, tx_len(a, 64)) >= 0 &&
@@ -83,13 +107,14 @@ static void case_dirlink(void) {
 
 /* --keyed KEY is a whole TAB-delimited field, not a substring: rows A (whose text mentions A-B) and A-B coexist. */
 static void case_keyed(void) {
-    char out[8192], script[4096];
+    char out[8192], script[4096], dvcmd[2048];
+    co_dvcmd(dvcmd, sizeof dvcmd, 0);
     /* (1) --keyed A-B: A's row is removed in the work tree by someone else and A-B is edited; A must stay in the commit. */
     if (cx_fmt(script, sizeof script,
         "cd %s/clone && printf 'x\\nA\\tsee A-B\\nA-B\\tone\\ny\\n' > k1.tsv && git add k1.tsv && git commit -qm k1 -- k1.tsv && "
         "printf 'x\\nA-B\\ttwo\\ny\\n' > k1.tsv && "
-        "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m k1b --keyed k1.tsv A-B >/dev/null 2>&1; echo SHOW; git show HEAD:k1.tsv",
-        base, 0, 0, 0, 0)) die("script");
+        "%s run --local tools/commit-own.cx -- -m k1b --keyed k1.tsv A-B >/dev/null 2>&1; echo SHOW; git show HEAD:k1.tsv",
+        base, dvcmd, 0, 0, 0)) die("script");
     sh(script, out, sizeof out);
     ck(tx_find(out, tx_len(out, sizeof out), "\nA\tsee A-B\n", 11) >= 0 && tx_find(out, tx_len(out, sizeof out), "\nA-B\ttwo\n", 9) >= 0 &&
        tx_find(out, tx_len(out, sizeof out), "\nA-B\tone\n", 9) < 0, "keyed-AB-keeps-A-row");
@@ -97,8 +122,8 @@ static void case_keyed(void) {
     if (cx_fmt(script, sizeof script,
         "cd %s/clone && printf 'x\\nA-B\\tone\\ny\\nz\\n' > k2.tsv && git add k2.tsv && git commit -qm k2 -- k2.tsv && "
         "printf 'x\\nA-B\\ttwo\\ny\\nz\\nA\\tnew\\n' > k2.tsv && "
-        "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m k2b --keyed k2.tsv A >/dev/null 2>&1; echo SHOW; git show HEAD:k2.tsv",
-        base, 0, 0, 0, 0)) die("script");
+        "%s run --local tools/commit-own.cx -- -m k2b --keyed k2.tsv A >/dev/null 2>&1; echo SHOW; git show HEAD:k2.tsv",
+        base, dvcmd, 0, 0, 0)) die("script");
     sh(script, out, sizeof out);
     ck(tx_find(out, tx_len(out, sizeof out), "\nA-B\tone\n", 9) >= 0 && tx_find(out, tx_len(out, sizeof out), "\nA\tnew\n", 7) >= 0 &&
        tx_find(out, tx_len(out, sizeof out), "\nA-B\ttwo\n", 9) < 0, "keyed-A-leaves-AB-row");
@@ -109,13 +134,14 @@ static void case_keyed(void) {
    the work tree.  Before the fix each --keyed was its own entry and the private index kept the last blob only:
    the KEY1 row was lost.  Then a key no line of the file carries refuses with exit 2, named, nothing committed. */
 static void case_multikey(void) {
-    char out[8192], script[4096];
+    char out[8192], script[4096], dvcmd[2048];
+    co_dvcmd(dvcmd, sizeof dvcmd, 0);
     if (cx_fmt(script, sizeof script,
         "cd %s/clone && printf 'h\\nF1\\told\\nM1\\told\\nM2\\told\\ny\\n' > mk.tsv && git add mk.tsv && git commit -qm mk -- mk.tsv && "
         "printf 'h\\nF1\\tnew\\nM1\\tnew\\nM2\\tnew\\ny\\nF2\\tadd\\n' > mk.tsv && "
-        "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m mk2 --keyed mk.tsv M1 --keyed mk.tsv M2,M1 > mk.out 2>&1; echo RC=$?; "
+        "%s run --local tools/commit-own.cx -- -m mk2 --keyed mk.tsv M1 --keyed mk.tsv M2,M1 > mk.out 2>&1; echo RC=$?; "
         "echo SHOW; git show HEAD:mk.tsv; echo WORK; grep -c '^F' mk.tsv; echo END",
-        base, 0, 0, 0, 0)) die("script");
+        base, dvcmd, 0, 0, 0)) die("script");
     sh(script, out, sizeof out);
     {   long n = tx_len(out, sizeof out); int ok;   /* own-diff --emit decides where the kept foreign F1 line sits */
         ok = tx_find(out, n, "RC=0\nSHOW\nh\n", 12) >= 0 && tx_find(out, n, "\nM1\tnew\n", 8) >= 0 && tx_find(out, n, "\nM2\tnew\n", 8) >= 0 &&
@@ -125,10 +151,10 @@ static void case_multikey(void) {
         ck(ok, "multikey-same-path-union-dedup-foreign-kept"); }
     if (cx_fmt(script, sizeof script,
         "cd %s/clone && H0=$(git rev-parse HEAD) && printf 'M3\\tx\\n' >> mk.tsv && "
-        "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m mk3 --keyed mk.tsv M3 --keyed mk.tsv ZZNOKEY > mk3.out 2>&1; echo RC=$?; "
+        "%s run --local tools/commit-own.cx -- -m mk3 --keyed mk.tsv M3 --keyed mk.tsv ZZNOKEY > mk3.out 2>&1; echo RC=$?; "
         "grep -c 'COMMIT_OWN_MISSING_KEY.path=mk.tsv.key=ZZNOKEY' mk3.out; grep -c 'COMMIT_OWN_FAIL.class=args' mk3.out; "
         "[ \"$H0\" = \"$(git rev-parse HEAD)\" ] && echo SAMEHEAD; echo END",
-        base, 0, 0, 0, 0)) die("script");
+        base, dvcmd, 0, 0, 0)) die("script");
     sh(script, out, sizeof out);
     ck(tx_find(out, tx_len(out, sizeof out), "RC=2\n1\n1\nSAMEHEAD\nEND", 21) >= 0, "multikey-missing-key-refused-named");
 }
@@ -389,6 +415,43 @@ static void prepare_materialized_catalog(int publish){
     if(sh(script,out,sizeof out))die("catalog-baseline");
     if(publish){if(cx_fmt(script,sizeof script,"cd %s/clone && sh ./unisacc.com tools/links-gen.cx -- --write",base)||sh(script,out,sizeof out))die("catalog-explicit-links");}
 }
+/* Only the private derive slot and the fixture's explicit result queries dispatch to images.
+ * Keep the real APE for the separate devsvc compile/gate paths and all non-derive fixtures. */
+static void install_derive_fixture_launcher(void) {
+    char dir[4400], driver[4400], ape[4400], text[4096];
+    if (cx_fmt(dir, sizeof dir, "%s/clone", base) ||
+        cx_fmt(driver, sizeof driver, "%s/derive-launch", dir) ||
+        cx_fmt(ape, sizeof ape, "%s/unisacc.com", dir)) die("derive-launch-path");
+    FILE *fp = fopen(driver, "w");
+    if (!fp) die("derive-launch-open");
+    if (fputs("#!/bin/sh\n"
+              "case \"$1\" in\n", fp) < 0) die("derive-launch-write");
+    for (int i = 0; i < CO_DERIVE_IMAGES; i++) {
+        char key[48];
+        if (cx_fmt(key, sizeof key, "COMMIT_GATE_DERIVE_IMAGE_%d", i) ||
+            sy_setenv(key, derive_images[i], 1) ||
+            (tx_eqz(derive_sources[i], "tools/batch-packages-gen.cx") &&
+             sy_setenv("PCG_PACKAGES_TOOL", derive_images[i], 1)) ||
+            fprintf(fp, "  %s) image=\"${%s:?}\" ;;\n", derive_sources[i], key) < 0)
+            die("derive-launch-image");
+    }
+    if (fputs("  *) printf 'REFUSE\\tCOMMIT_OWN_DERIVE_FIXTURE\\treason=unknown-tool\\ttool=%s\\n' \"$1\" >&2; exit 2 ;;\n"
+              "esac\n"
+              "[ \"$2\" = -- ] || exit 2\n"
+              "shift 2\nexec \"$image\" \"$@\"\n", fp) < 0 || fclose(fp))
+        die("derive-launch-write");
+    const char *shim = "#!/bin/sh\n"
+        "if [ \"${COMMIT_GATE_DERIVE_QUERY:-}\" = 1 ]; then exec sh \"${COMMIT_GATE_DERIVE_LAUNCH:?}\" \"$@\"; fi\n"
+        "case \"$PWD\" in\n"
+        "  */commit-own-d*.root) if [ \"${UNISACC_DEVMETA_DIR:-}\" = \"$PWD/.devsvc\" ]; then\n"
+        "    exec sh \"${COMMIT_GATE_DERIVE_LAUNCH:?}\" \"$@\"\n"
+        "  fi ;;\n"
+        "esac\n"
+        "exec sh \"${COMMIT_GATE_FIXTURE_PRODUCT:?}\" \"$@\"\n";
+    if (cx_fmt(text, sizeof text, "%s", shim) || sy_unlink(ape) ||
+        sy_write_atomic(ape, text, strlen(text), 0700) ||
+        sy_setenv("COMMIT_GATE_DERIVE_LAUNCH", driver, 1)) die("derive-launch-install");
+}
 static void case_derive(int part) {
     if(part==0||part==2)prepare_materialized_catalog(0);
     /* the product's -run cache is keyed by path: with the clone's own copy of unisacc.com every generator compiled
@@ -397,7 +460,9 @@ static void case_derive(int part) {
        stays warm as it does in the shared checkout) */
     {   char o[256], s[9000], r[4096];
         if (sy_cwd(r, sizeof r) < 0) die("cwd");
-        if (!cx_fmt(s, sizeof s, "rm -f %s/clone/tools/on-change.cx; cd %s/clone && for f in unisacc.com unisacc.com.ape.sha256 unisacc.com.build.json; do [ -e %s/$f ] && ln -sf %s/$f $f; done; true", base, base, r, r, 0)) sh(s, o, sizeof o); }
+        if (cx_fmt(s, sizeof s, "rm -f %s/clone/tools/on-change.cx; cd %s/clone && for f in unisacc.com unisacc.com.ape.sha256 unisacc.com.build.json; do [ -e %s/$f ] && ln -sf %s/$f $f; done; true", base, base, r, r, 0) ||
+            sh(s, o, sizeof o)) die("derive-product-link"); }
+    if (derive_images && (part == 1 || part == 3)) install_derive_fixture_launcher();
     if (part == 0)
     s2_want("printf '/* tools/zz-dt.cx -- zz derive fixture tool */\\nint main(void){return 0;}\\n' > tools/zz-dt.cx; "
             "printf 'zzforeigndt\\tforeign row\\n' >> build/tool-index.tsv; "
@@ -405,12 +470,15 @@ static void case_derive(int part) {
             "echo HEAD; git show HEAD:build/tool-index.tsv | grep -c '^zz-dt.cx'; git show --name-only --format= HEAD | grep -c '^build/tool-index.tsv'; "
             "git show HEAD:build/tool-index.tsv | grep -c zzforeigndt; echo WORK; grep -c zzforeigndt build/tool-index.tsv; grep -c '^zz-dt.cx' build/tool-index.tsv; echo END",
             "RC=0\n1\nHEAD\n1\n1\n0\nWORK\n1\n1\nEND", "derive-tool-index-same-commit-foreign-kept");
-    /* reg-prep (part 3): the same set with --dry-run.  It asserts the derive pass on its own (rc 0, stage ok, the
-       links and batch-packages files derived, HEAD unchanged) and leaves the derive slot's -run cache warm: a group
-       killed at its bound mid-compile stores nothing, so the cold pass (derive.cx 10 s, tables-gen 6 s,
-       batch-packages-gen 24.7 s) never became warm while reg ran alone.  reg (part 1) then runs the real commit
-       (measured 48 s warm); the batch list runs reg-prep first. */
-#define CO_DR_SETUP CO_MK "mk zzdr; extra=$(cat fixture-zzdr.out); "
+    /* Two independent cases: dry-run proves identical HEAD; real run proves the commit and
+       live query projections. Registered native preparation stores executables, never a verdict. */
+/* The query-only control starts with neither derived table materialized, even if the
+ * host checkout tracks a historical build/links.tsv. Change only the throwaway clone. */
+#define CO_DR_SETUP CO_MK "git rm -q --ignore-unmatch -- build/links.tsv build/batch-packages.tsv || exit 2; " \
+    "if ! git diff --cached --quiet; then git commit -qm query-only-baseline || exit 2; fi; " \
+    "if [ -n \"${COMMIT_GATE_DERIVE_LAUNCH:-}\" ]; then " \
+    "sh \"$COMMIT_GATE_DERIVE_LAUNCH\" tools/fixture-gate-tool.cx -- --fixture-batch zzdr commit-own > fixture-zzdr.out || exit 2; " \
+    "else mk zzdr; fi; extra=$(cat fixture-zzdr.out); app=${COMMIT_GATE_DERIVE_LAUNCH:-./unisacc.com}; "
     if (part == 3)
     s2_want(CO_DR_SETUP "H0=$(git rev-parse HEAD); " CO_RUN "-m dr --registered zzdr $extra --whole tools/check-zzdr.cx --whole tests/tools-compile-sources.tsv --derive --dry-run > dp.out 2>&1; echo RC=$?; "
             "grep -c 'COMMIT_OWN_DERIVE.rc=0.stage=ok' dp.out; grep -c '^DERIVED.build/links.tsv' dp.out; grep -c '^DERIVED.build/batch-packages.tsv' dp.out; "
@@ -418,9 +486,9 @@ static void case_derive(int part) {
             "RC=0\n1\n0\n0\nSAMEHEAD\nEND", "derive-registered-dry-run-derives-commits-nothing");
     if (part == 1)
     s2_want(CO_DR_SETUP CO_RUN "-m dr --registered zzdr $extra --whole tools/check-zzdr.cx --whole tests/tools-compile-sources.tsv --derive > dr.out 2>&1; echo RC=$?; "
-            "echo HEAD; sh ./unisacc.com tools/derived-query.cx -- links 2>/dev/null | grep -q zzdr && echo 1 || echo 0; "
-            "sh ./unisacc.com tools/derived-query.cx -- links --check >/dev/null 2>&1 && echo 1 || echo 0; "
-            "git show HEAD:tests/batches.tsv > head-registry.tsv && sh ./unisacc.com tools/batch-packages-gen.cx -- --query --registry head-registry.tsv --row zzdr | grep -c zzdr; "
+            "echo HEAD; COMMIT_GATE_DERIVE_QUERY=1 sh \"$app\" tools/derived-query.cx -- links 2>/dev/null | grep -q zzdr && echo 1 || echo 0; "
+            "COMMIT_GATE_DERIVE_QUERY=1 sh \"$app\" tools/derived-query.cx -- links --check >/dev/null 2>&1 && echo 1 || echo 0; "
+            "git show HEAD:tests/batches.tsv > head-registry.tsv && sh \"$app\" tools/batch-packages-gen.cx -- --query --registry head-registry.tsv --row zzdr | grep -c zzdr; "
             "git ls-tree HEAD build/links.tsv | wc -l; git ls-tree HEAD build/batch-packages.tsv | wc -l; echo END",
             "RC=0\nHEAD\n1\n1\n1\n0\n0\nEND", "derive-registered-links-and-packages-same-commit");
     if (part == 2) {
@@ -517,6 +585,23 @@ int main(int argc, char **argv) {
     char out[8192];
     const char *g = co_group(argc, argv);
     char prep[2048], clone[4400];
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--devsvc")) {
+            if (++i >= argc || argv[i][0] != '/' || sy_exists(argv[i]) != 1 ||
+                sy_setenv("DEVSVC_SELF_BIN", argv[i], 1)) die("unusable --devsvc path");
+        } else if (tx_eqz(argv[i], "--derive-images")) {
+            if (derive_images || argc - i - 1 != CO_DERIVE_IMAGES ||
+                !g || (!tx_eqz(g, "derive-reg") && !tx_eqz(g, "derive-reg-prep")))
+                die("derive-image-inventory");
+            derive_images = argv + i + 1;
+            for (int j = 0; j < CO_DERIVE_IMAGES; j++) {
+                sy_stat_t st;
+                if (derive_images[j][0] != '/' || sy_stat(derive_images[j], &st) < 0 ||
+                    st.kind != 'f' || !(st.mode & 0111)) die("derive-image-path");
+            }
+            break;
+        }
+    }
     ensure_self_bin();
     if (cx_fmt(base, sizeof base, "%s/check-commit-own-%d", sy_tmpdir(), (int)sy_pid()) || cx_fmt(clone, sizeof clone, "%s/clone", base)) die("path");
     if (cx_fmt(prep, sizeof prep, "rm -rf %s && mkdir -p %s && git clone -q --local . %s && "
@@ -572,10 +657,11 @@ int main(int argc, char **argv) {
     if (!g) {   char o[256], s[9000];
         if (!cx_fmt(s, sizeof s, "cp tools/on-change.cx %s/tools/", clone, 0, 0, 0, 0)) sh(s, o, sizeof o); }
     if (co_has(g, "foreign", 0))
-    {   char out[8192], script[2048];
+    {   char out[8192], script[4096], dvcmd[2048];
+        co_dvcmd(dvcmd, sizeof dvcmd, 0);
         if (cx_fmt(script, sizeof script,
             "cd %s/clone && printf 'f\\n' > foreign.txt && git add -- foreign.txt && printf 'm\\n' > mine-own.txt && "
-            "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m mine --whole mine-own.txt 2>&1; echo CACHED; git diff --cached --name-only", base))
+            "%s run --local tools/commit-own.cx -- -m mine --whole mine-own.txt 2>&1; echo CACHED; git diff --cached --name-only", base, dvcmd))
             die("script");
         sh(script, out, sizeof out);
         ck(tx_find(out, tx_len(out, sizeof out), "cached-foreign", 14) >= 0 &&
@@ -595,26 +681,28 @@ int main(int argc, char **argv) {
                 "STAGED_RC=2\n1\nWHOLE_RC=1\n1\nv1\nv2-staged-old\nv3-work\nRC=0\n1\nSAMEBLOB\nv3-work\nST\nEND", "prestaged-refusal-and-owned-aligned-index");
     if(co_has(g,"artifacts",0))prepare_materialized_catalog(1);
     if (co_has(g, "artifacts", 0)) 
-    {   char out[8192], script[2048];   /* pending-derived 提示:改 tools/ 下 .cx 含 tool-index;无关路径不含;提示不改 rc */
+    {   char out[8192], script[4096], dvcmd[2048];   /* pending-derived 提示:改 tools/ 下 .cx 含 tool-index;无关路径不含;提示不改 rc */
+        co_dvcmd(dvcmd, sizeof dvcmd, 0);
         if (cx_fmt(script, sizeof script,
             "cd %s/clone && printf 'int main(void){return 0;}\\n' > tools/zz-pend.cx && "
-            "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m pend --whole tools/zz-pend.cx 2>&1; echo RC=$?", base)) die("script");
+            "%s run --local tools/commit-own.cx -- -m pend --whole tools/zz-pend.cx 2>&1; echo RC=$?", base, dvcmd)) die("script");
         sh(script, out, sizeof out);
         ck(tx_find(out, tx_len(out, sizeof out), "pending-derived=tool-index", 26) >= 0 &&
            tx_find(out, tx_len(out, sizeof out), "RC=0", 4) >= 0, "pending-derived-tool-index");
         if (cx_fmt(script, sizeof script,
             "cd %s/clone && printf 'q\\n' > zz-plain.txt && "
-            "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m plain --whole zz-plain.txt 2>&1; echo RC=$?", base)) die("script");
+            "%s run --local tools/commit-own.cx -- -m plain --whole zz-plain.txt 2>&1; echo RC=$?", base, dvcmd)) die("script");
         sh(script, out, sizeof out);
         ck(tx_find(out, tx_len(out, sizeof out), "pending-derived=", 16) < 0 &&
            tx_find(out, tx_len(out, sizeof out), "RC=0", 4) >= 0, "no-pending-derived-for-unrelated");
     }
     if (co_has(g, "hookfail", 0)) 
-    {   char out[8192], script[2048];   /* git commit 失败:末行 refused 带 git stderr 首行原因(此处由失败的 pre-commit 钩子给出) */
+    {   char out[8192], script[4096], dvcmd[2048];   /* git commit 失败:末行 refused 带 git stderr 首行原因(此处由失败的 pre-commit 钩子给出) */
+        co_dvcmd(dvcmd, sizeof dvcmd, 0);
         if (cx_fmt(script, sizeof script,
             "cd %s/clone && mkdir -p zzhooks && printf '#!/bin/sh\\necho ZZHOOKREASON >&2\\nexit 1\\n' > zzhooks/pre-commit && chmod +x zzhooks/pre-commit && "
             "printf 'h\\n' > zz-hookfail.txt && GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=$PWD/zzhooks "
-            "sh ./unisacc.com tools/devsvc.cx -- run --local tools/commit-own.cx -- -m hookfail --whole zz-hookfail.txt 2>&1 | grep -v DEVSVC_RUN | tail -1", base)) die("script");
+            "%s run --local tools/commit-own.cx -- -m hookfail --whole zz-hookfail.txt 2>&1 | grep -v DEVSVC_RUN | tail -1", base, dvcmd)) die("script");
         sh(script, out, sizeof out);
         ck(tx_find(out, tx_len(out, sizeof out), "git commit refused (rc 1): ZZHOOKREASON", 39) >= 0, "commit-refused-names-git-reason");
     }

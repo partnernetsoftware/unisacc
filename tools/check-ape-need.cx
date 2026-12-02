@@ -19,6 +19,7 @@
 #pragma unisa use cxlib.netpack
 #pragma unisa use sys.env
 #pragma unisa use sys.posix
+#pragma cx use sys.fs
 #pragma unisa use cxlib.ckassert
 
 
@@ -47,6 +48,70 @@ static void ck_build(char **av, const char *label) {
     if (r.rc != 0) fprintf(stderr, "--- %s rc=%d ---\n%.*s", label, r.rc, (int)r.errn, r.err ? r.err : "");
     ck(r.rc == 0, label);
     np_free(&r);
+}
+
+static unsigned pe16(const unsigned char *p) { return (unsigned)p[0] | (unsigned)p[1]<<8; }
+static unsigned pe32(const unsigned char *p) { return pe16(p) | pe16(p+2)<<16; }
+static void pe32_write(unsigned char *p, unsigned v) {
+    for (int i=0;i<4;i++) p[i]=v>>(8*i);
+}
+
+/* Mutated copies of real compiler slices: ARM64's bad RVA reaches
+ * add_version_info; the dense x64 header reaches the DOS-stub geometry gate. */
+static void ck_pe_refuses(const char *work, const char *pe, const char *arm,
+                          const char *elf, const char *dummy, int dense) {
+    size_t n=0; unsigned char *b=(unsigned char*)cx_read(dense?pe:arm,&n);
+    if(!b||n<1024||b[60]!=64)ck_die("PE mutation input");
+    unsigned count=pe16(b+70), opt=88, sect=opt+pe16(b+84);
+    if(!count||count>=16||sect+16*40>1024)ck_die("PE mutation section bounds");
+    unsigned long limit=1024;
+    if(dense){
+        pe32_write(b+opt+32,512);
+        pe32_write(b+sect+12,limit);
+        for(unsigned i=count;i<16;i++){
+            unsigned char *s=b+sect+40*i;
+            memset(s,0,40);s[0]='.';
+            pe32_write(s+12,0x10000+512*i);
+        }
+        b[70]=16;
+    } else pe32_write(b+sect+12,1025);
+    char input[4400], output[4400], why[512]; np_result r={0};struct stat st;
+    ck_path(input,sizeof input,work,dense?"dense.exe":"bad-arm.exe");
+    ck_path(output,sizeof output,work,dense?"dense.com":"bad-arm.com");
+    if(cx_write(input,(char*)b,n))ck_die("PE mutation write");
+    free(b);
+    char *v[]={"sh",(char*)sy_env_or("UNISACC","./unisacc.com"),"tools/ape-pack.cx","--","--deflate","--product","PEFixture","0.1.18",
+               output,(char*)(dense?input:pe),(char*)elf,(char*)dummy,(char*)dummy,(char*)dummy,(char*)(dense?arm:input),0};
+    if(np_run(v,ck_root,0,55,&r,why,sizeof why))ck_die(why);
+    int named=0;
+    if(r.err&&dense){
+        const char *line=strstr(r.err,"ape: DOS stub exceeds PE header room:");
+        unsigned long need=0, reported=0, excess=0;
+        named=line&&sscanf(line,"ape: DOS stub exceeds PE header room: need=%lu limit=%lu excess=%lu",
+                           &need,&reported,&excess)==3&&reported==limit&&need>limit&&need%512==0&&excess==need-limit;
+    }else if(r.err)named=ck_contains(r.err,r.errn,"ape: invalid section RVA");
+    ck(r.rc==1&&!r.residue&&named&&lstat(output,&st)<0&&errno==ENOENT,
+       dense?"A0.DOS-bootstrap-refuses-oversized-headers":"A0.arm64-refuses-bad-rva");
+    np_free(&r);
+}
+
+static void ck_pe_geometry(const char *pack, const char *pe) {
+    size_t n=0, original_n=0;
+    unsigned char *b=(unsigned char*)cx_read(pack,&n), *o=(unsigned char*)cx_read(pe,&original_n);
+    if(!b||!o||n<1024||original_n<1024)ck_die("read packed PE geometry");
+    unsigned h=pe32(b+60), opt=h+24;
+    if(h<64||h+24>n||pe16(b+h+20)<64||opt+pe16(b+h+20)+40>n)ck_die("packed PE geometry bounds");
+    unsigned s=opt+pe16(b+h+20), so=88+pe16(o+84), raw=pe32(b+s+20), oldraw=pe32(o+so+20), size=pe32(o+so+16);
+    unsigned headers=pe32(b+opt+60), va=pe32(b+s+12), align=pe32(b+opt+32);
+    unsigned line=0;while(line<80&&b[line]&&b[line]!='\n')line++;
+    ck(line<80&&b[line]=='\n',"A0.DOS-first-line-ends-before-byte-80-and-before-NUL");
+    ck(!pe32(b+opt+64),"A0.packed-win64-checksum-is-zero");
+    ck(pe16(b+h+4)==0x8664 && h%8==0 && headers==1024 && align==4096 &&
+       va==pe32(o+so+12) && va>=headers && raw>headers && raw%512==0 &&
+       size==pe32(b+s+16) && raw<=n && size<=n-raw &&
+       oldraw<=original_n && size<=original_n-oldraw && !memcmp(b+raw,o+oldraw,size),
+       "A0.packed-win64-keeps-rva-and-text-bytes-outside-launcher-gap");
+    free(o);free(b);
 }
 
 /* run PACK through sh with the launcher cache in CACHE, after "ulimit -v LIMIT" when LIMIT is given */
@@ -130,44 +195,99 @@ static void ck_rel_cache_cases(const char *kind, const char *pack, const char *w
 }
 
 int main(int argc, char **argv) {
-    char work[4096], src[4400], elf[4400], pe[4400], dummy[4400], managed[4400], plain[4400], noneed[4400], cache[4400];
+    char work[4096], src[4400], win_src[4400], elf[4400], pe[4400], arm[4400], dummy[4400], managed[4400], plain[4400], noneed[4400], cache[4400];
     (void)argv;
     if (argc != 1) ck_die("usage: no arguments (repo root)");
     if (!getcwd(ck_root, sizeof ck_root)) ck_die("getcwd");
     if (snprintf(work, sizeof work, "%s/unisacc-affected-apeneed-%d", sy_tmpdir(), (int)getpid()) >= (int)sizeof work) ck_die("path");
     if (mkdir(work, 0700)) ck_die("work directory must be new");
-    ck_path(src, sizeof src, work, "seven.c"); ck_path(elf, sizeof elf, work, "seven"); ck_path(pe, sizeof pe, work, "seven.exe");
+    /* The signal slice can live outside the checkout. Give it an explicit
+     * package root pointing at the same source modules as the batch. */
+    {
+        static const char map[] = "CXROOT1\nR\tsys\trepo-cx/sys\n";
+        char modules[4400], link[4400], map_path[4400];
+        ck_path(modules, sizeof modules, ck_root, "cx");
+        ck_path(link, sizeof link, work, "repo-cx");
+        ck_path(map_path, sizeof map_path, work, "cxroot.tsv");
+        if (sy_symlink(modules, link) || cx_write(map_path, map, sizeof map - 1))
+            ck_die("write launcher slice package root");
+    }
+    ck_path(src, sizeof src, work, "seven.cx"); ck_path(win_src, sizeof win_src, work, "win-seven.cx");
+    ck_path(elf, sizeof elf, work, "seven"); ck_path(pe, sizeof pe, work, "seven.exe");
+    ck_path(arm, sizeof arm, work, "seven-arm.exe");
     ck_path(dummy, sizeof dummy, work, "dummy.bin"); ck_path(managed, sizeof managed, work, "managed.com");
     ck_path(plain, sizeof plain, work, "plain.com"); ck_path(noneed, sizeof noneed, work, "noneed.com");
     ck_path(cache, sizeof cache, work, "cache");
-    if (cx_write(src, "int main(void){return 7;}\n", 26)) ck_die("write seven.c");
+    static const char hold_source[]="#pragma cx use sys.sig\nint main(int argc,char **argv){ if(argc==4){if(sy_sig_ignore(15))return 2;FILE *r=fopen(argv[3],\"w\");if(!r)return 2;fclose(r);} if(argc>=3){FILE *f=fopen(argv[2],\"r\");if(!f)return 2;fclose(f);} return 7;}\n";
+    if (cx_write(src,hold_source,sizeof hold_source-1)||cx_write(win_src,"int main(void){return 7;}\n",26)) ck_die("write launcher slices");
     if (cx_write(dummy, "dummy\n", 6)) ck_die("write dummy.bin");
     if (mkdir(cache, 0700)) ck_die("cache directory");
 
     {   char *av[] = {"sh", "./unisacc.com", "-O1", src, "-o", elf, 0};
         ck_build(av, "A0a.build-lnx-slice");
     }
-    {   char *av[] = {"sh", "./unisacc.com", "-b", "win/x86_64", src, "-o", pe, 0};
+    {   char *av[] = {"sh", "./unisacc.com", "-b", "win/x86_64", win_src, "-o", pe, 0};
         ck_build(av, "A0b.build-win-slice");
     }
+    {   /* A legal COFF timestamp containing LF and a single quote must pack. */
+        size_t n=0;char *b=cx_read(pe,&n);
+        if(!b||n<1024)ck_die("COFF timestamp fixture");
+        b[73]='\n';b[74]='\'';
+        if(cx_write(pe,b,n))ck_die("COFF timestamp fixture write");
+        free(b);
+    }
+    {   char *av[] = {"sh", "./unisacc.com", "-b", "win/arm64", win_src, "-o", arm, 0};
+        ck_build(av, "A0b.build-win-arm64-slice");
+    }
     {   char *av[] = {"sh", "./unisacc.com", "tools/ape-pack.cx", "--", "--cache-manager-osx", dummy, dummy, "--tool", "unisacc",
-                      "--need", "53248", "--deflate", managed, pe, elf, dummy, dummy, dummy, 0};
+                      "--need", "53248", "--deflate", "--product", "PEFixture", "0.1.18", managed, pe, elf, dummy, dummy, dummy, arm, 0};
         ck_build(av, "A0c.pack-managed-head");
     }
     {   char *av[] = {"sh", "./unisacc.com", "tools/ape-pack.cx", "--", "--tool", "unisacc",
-                      "--need", "53248", "--deflate", plain, pe, elf, dummy, dummy, dummy, 0};
+                      "--need", "53248", "--deflate", "--product", "PEFixture", "0.1.18", plain, pe, elf, dummy, dummy, dummy, arm, 0};
         ck_build(av, "A0d.pack-plain-head");
     }
     {   char *av[] = {"sh", "./unisacc.com", "tools/ape-pack.cx", "--", "--tool", "unisacc",
-                      "--deflate", noneed, pe, elf, dummy, dummy, dummy, 0};
+                      "--deflate", "--product", "PEFixture", "0.1.18", noneed, pe, elf, dummy, dummy, dummy, arm, 0};
         ck_build(av, "A0e.pack-noneed-head");
+    }
+    ck_pe_refuses(work,pe,arm,elf,dummy,0);
+    ck_pe_refuses(work,pe,arm,elf,dummy,1);
+    if (ck_failures()) goto done;
+    ck_pe_geometry(managed,pe);
+    {
+        char link[4400], why[512], route[8800];np_result r={0};
+        ck_path(link,sizeof link,work,"launcher alias.com");
+        if(chmod(managed,0700)||sy_symlink(managed,link)||
+           cx_fmt(route,sizeof route,"%s:/usr/bin:/bin",work))ck_die("APE alias fixture");
+        char *v[]={"/bin/sh","-c","XDG_CACHE_HOME=\"$1\" PATH=\"$2\" TMPDIR=/proc; export XDG_CACHE_HOME PATH TMPDIR; exec \"$0\"",
+                   "launcher alias.com",cache,route,0};
+        if(np_run(v,ck_root,0,10,&r,why,sizeof why))ck_die(why);
+        if(r.rc!=7||r.residue||r.outn||r.errn)
+            fprintf(stderr,"note\talias: rc=%d residue=%d stdout=[%.*s] stderr=[%.*s]\n",
+                    r.rc,r.residue,(int)r.outn,r.out?r.out:"",(int)r.errn,r.err?r.err:"");
+        ck(r.rc==7&&!r.residue&&!r.outn&&!r.errn,"A0.shell-loads-spaced-PATH-symlink-with-unwritable-TMPDIR");
+        np_free(&r);
     }
     ck_pack_cases("managed", managed, cache);
     ck_pack_cases("plain", plain, cache);
     ck_rel_cache_cases("managed", managed, work);
     ck_rel_cache_cases("plain", plain, work);
     ck_rel_cache_cases("noneed", noneed, work);
+    {
+        char native[4400], why[512]; np_result r={0};
+        ck_path(native,sizeof native,work,"check-ape-pack");
+        char *build[]={"sh",(char*)sy_env_or("UNISACC","./unisacc.com"),"-O0","tools/check-ape-pack.cx","-o",native,0};
+        ck_build(build,"build-first-publication-check");
+        char *run[]={native,"--first-publish",managed,native,"7",0};
+        if(np_run(run,ck_root,0,15,&r,why,sizeof why))ck_die(why);
+        if(r.outn)fwrite(r.out,1,r.outn,stdout);
+        if(r.errn)fwrite(r.err,1,r.errn,stderr);
+        ck(!r.rc&&!r.residue,"first publication preserves inode and privately handles cache failures");
+        np_free(&r);
+    }
 
+done:
     if (sy_remove_all(work)) fprintf(stderr, "note\twork directory not removed: %s\n", work);
     printf("CHECK_APE_NEED\tassertions=%d\tfailed=%d\n", ck_assertions(), ck_failures());
     return ck_failures() ? 1 : 0;

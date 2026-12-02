@@ -10,11 +10,32 @@
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
 #pragma cx use mem.bytes
 #pragma cx use mem.heap
 #pragma cx use testx.check
 
 #define PW 4400
+
+static int proc_alive(int pid) {
+    if (pid <= 1) return 0;
+    if (kill(pid, 0) != 0) return 0;
+    char sp[64];
+    unsigned char *sb = 0; int64_t sn = 0;
+    if (!cx_fmt(sp, sizeof sp, "/proc/%d/stat", pid) && !sy_read_file(sp, &sb, &sn, 512) && sb) {
+        int dead = 0;
+        for (int64_t i = sn - 1; i >= 0; i--) {
+            if (sb[i] == ')') {
+                if (i + 2 < sn && sb[i + 2] == 'Z') dead = 1;
+                break;
+            }
+        }
+        mm_free(sb);
+        if (dead) return 0;
+    }
+    return 1;
+}
 
 static long count_files(const char *dir) {
     sy_dir_t d;
@@ -210,6 +231,124 @@ int main(int argc, char **argv) {
         int krc4b = np_run(kav1, cwd, 0, 55, &ep, why, sizeof why);
         ck(krc4a == 0 && krc4b == 0 && ep.rc == 1 && has(ep.out, "reason=damaged"), "w0420-kernels-damaged-refused: damaged material refused");
         np_free(&ep);
+    }
+    /* fixture-tools list check: non-empty and all 13 entries exist in repo root, refused when missing, failed warm named */
+    {
+        np_result fp = {0};
+        char *fav1[] = {"sh", launcher, tool, "--", "--check-fixture-tools", "--root", cwd, 0};
+        int frc1 = np_run(fav1, cwd, 0, 55, &fp, why, sizeof why);
+        ck(frc1 == 0 && fp.rc == 0 && has(fp.out, "PRERUN_PREWARM_FIXTURE_TOOLS\tcount=13\tok=1"), "fixture-tools-all-exist: all 13 fixture tools present in repo root");
+        np_free(&fp);
+
+        char ftbl[PW];
+        cx_fmt(ftbl, sizeof ftbl, "%s/tests/prerun-fixture-tools.tsv", root);
+        cx_write(ftbl, "tools/nonexistent-fixture-tool.cx\n", 34);
+        char *fav2[] = {"sh", launcher, tool, "--", "--check-fixture-tools", "--root", root, 0};
+        int frc2 = np_run(fav2, cwd, 0, 55, &fp, why, sizeof why);
+        ck(frc2 == 0 && fp.rc == 2 && has(fp.err, "missing-fixture-tool"), "fixture-tools-missing-refused: missing fixture tool refused with rc 2");
+        np_free(&fp);
+        (void)unlink(ftbl);
+
+        char badf[PW], badb[PW], badw[PW];
+        cx_fmt(badf, sizeof badf, "%s/tools/fx-bad.cx", root);
+        cx_write(badf, "this is not valid c syntax {{{;\n", 32);
+        cx_fmt(badb, sizeof badb, "%s/tests/batches.tsv", root);
+        const char *bb = "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\n"
+                         "fx-bad\tIMPLEMENTED\tproduct\ttools/fx-bad.cx\tSOURCE\tlnx/x86_64\t55\t-\ttools/fx-bad.cx\n";
+        cx_write(badb, bb, strlen(bb));
+        cx_fmt(badw, sizeof badw, "%s/windows.tsv", plan);
+        const char *bw = "window\tjobs\tphase\tcount\tids\nW0000\t1\twarmup\t1\tfx-bad\n";
+        cx_write(badw, bw, strlen(bw));
+        char *fav3[] = {"sh", launcher, tool, "--", "--root", root, "--plan", plan, "--launcher", launcher, "--home", hot, "--jobs", "1", 0};
+        int frc3 = np_run(fav3, cwd, 0, 55, &fp, why, sizeof why);
+        ck(frc3 == 0 && fp.rc == 0 && has(fp.out, "PRERUN_PREWARM_TOOL\tentry=tools/fx-bad.cx\tstatus=FAILED"), "fixture-tools-failed-warm-named: failed warm reported by entry name");
+        np_free(&fp);
+
+        /* total_s clamp: per_tool_s=70 clamped to remaining total_s=2 kills slow tool by name and leaves no child alive */
+        char slowl[PW], pidf[PW], lbody[512];
+        cx_fmt(slowl, sizeof slowl, "%s/slow-launcher.sh", work);
+        cx_fmt(pidf, sizeof pidf, "%s/slow.pid", work);
+        cx_fmt(lbody, sizeof lbody, "#!/bin/sh\nsleep 30 &\necho $! > %s\nwait\n", pidf);
+        cx_write(slowl, lbody, strlen(lbody));
+        (void)chmod(slowl, 0755);
+        long t_cl0 = sy_now_ms();
+        char *fav4[] = {"sh", launcher, tool, "--", "--root", root, "--plan", plan, "--launcher", slowl, "--home", hot, "--jobs", "1", "--per-tool-s", "70", "--total-s", "2", 0};
+        int frc4 = np_run(fav4, cwd, 0, 15, &fp, why, sizeof why);
+        long cl_ms = sy_now_ms() - t_cl0;
+        int child_dead = 0;
+        unsigned char *pb = 0; int64_t pn = 0;
+        if (!sy_read_file(pidf, &pb, &pn, 64) && pb) {
+            int cpid = atoi((const char *)pb);
+            mm_free(pb);
+            if (cpid > 1) {
+                for (int wi = 0; wi < 20 && proc_alive(cpid); wi++) sy_sleep_ms(50);
+                if (!proc_alive(cpid)) child_dead = 1;
+            }
+        }
+        int ok4 = (frc4 == 0 && fp.rc == 0 && cl_ms < 12000 && has(fp.out, "status=TIMEOUT") && child_dead);
+        if (!ok4) fprintf(stderr, "DIAG_CLAMP frc4=%d rc=%d cl_ms=%ld has_to=%d child_dead=%d\n", frc4, fp.rc, cl_ms, has(fp.out, "status=TIMEOUT"), child_dead);
+        ck(ok4, "prewarm-clamp-total-kills-child: per_tool_s clamped to total_s and child process group ends");
+        np_free(&fp);
+
+        /* parent killed (SIGTERM) -> active tool child process group also ends */
+        char pidf2[PW], ppidf2[PW], lbody2[512];
+        cx_fmt(pidf2, sizeof pidf2, "%s/slow2.pid", work);
+        cx_fmt(ppidf2, sizeof ppidf2, "%s/slow2.ppid", work);
+        cx_fmt(lbody2, sizeof lbody2, "#!/bin/sh\necho $PPID > %s\nsleep 30 &\necho $! > %s\nwait\n", ppidf2, pidf2);
+        cx_write(slowl, lbody2, strlen(lbody2));
+        (void)chmod(slowl, 0755);
+        char *fav5[] = {"sh", launcher, tool, "--", "--root", root, "--plan", plan, "--launcher", slowl, "--home", hot, "--jobs", "1", "--per-tool-s", "70", "--total-s", "30", 0};
+        sy_spawn_t po; sy_child_t pc; sy_exit_t pst;
+        sy_spawn_init(&po); po.argv = fav5; po.cwd = cwd; po.in_fd = SY_STDIO_NULL; po.out_fd = SY_STDIO_NULL; po.err_fd = SY_STDIO_NULL; po.pgroup = -1;
+        int psp = sy_proc_spawn(&po, &pc);
+        int cpid2 = 0, ppid2 = 0;
+        for (int wi = 0; wi < 200 && psp == 0; wi++) {
+            unsigned char *pb2 = 0, *ppb2 = 0; int64_t pn2 = 0, ppn2 = 0;
+            if (!sy_read_file(pidf2, &pb2, &pn2, 64) && pb2) { cpid2 = atoi((const char *)pb2); mm_free(pb2); }
+            if (!sy_read_file(ppidf2, &ppb2, &ppn2, 64) && ppb2) { ppid2 = atoi((const char *)ppb2); mm_free(ppb2); }
+            if (cpid2 > 1 && ppid2 > 1) break;
+            sy_sleep_ms(50);
+        }
+        if (psp == 0) {
+            if (ppid2 > 1) (void)kill(ppid2, 15);
+            else (void)sy_proc_kill(&pc, 9);
+            (void)sy_proc_wait(&pc, &pst);
+            sy_proc_close(&pc);
+        }
+        for (int wi = 0; wi < 20 && proc_alive(cpid2); wi++) sy_sleep_ms(50);
+        int alive2 = proc_alive(cpid2);
+        int ok5 = (psp == 0 && ppid2 > 1 && cpid2 > 1 && !alive2);
+        if (!ok5) fprintf(stderr, "DIAG_SIG psp=%d ppid2=%d cpid2=%d alive2=%d\n", psp, ppid2, cpid2, alive2);
+        ck(ok5, "prewarm-parent-killed-children-gone: SIGTERM to prewarm kills active tool child");
+
+        /* release-prep-runner --exec path restriction and UNISACC_PREP_CACHE / XDG_CACHE_HOME checks */
+        char rpr[PW], pcd[PW], xdgd[PW], esc[PW], okb[PW];
+        cx_fmt(rpr, sizeof rpr, "%s/tests/release-prep-runner.cx", cwd);
+        cx_fmt(pcd, sizeof pcd, "%s/rpr-pc", work); mkdir(pcd, 0700);
+        cx_fmt(xdgd, sizeof xdgd, "%s/rpr-xdg", work); mkdir(xdgd, 0700);
+        cx_fmt(esc, sizeof esc, "%s/escape", pcd);
+        cx_fmt(okb, sizeof okb, "%s/ok.sh", pcd);
+        (void)symlink("/bin/true", esc);
+        cx_write(okb, "#!/bin/sh\nexit 0\n", 17); (void)chmod(okb, 0755);
+        char *rav1[] = {"sh", launcher, rpr, "--", "--exec", "/bin/true", 0};
+        char *rav2[] = {"sh", launcher, rpr, "--", "--exec", esc, 0};
+        char *rav3[] = {"sh", launcher, rpr, "--", "--exec", okb, 0};
+        (void)sy_setenv("UNISACC_PREP_CACHE", pcd, 1);
+        int rrc1 = np_run(rav1, cwd, 0, 30, &fp, why, sizeof why);
+        ck(rrc1 == 0 && fp.rc == 2, "rpr-exec-outside-refused: --exec /bin/true refused rc 2");
+        np_free(&fp);
+        int rrc2 = np_run(rav2, cwd, 0, 30, &fp, why, sizeof why);
+        ck(rrc2 == 0 && fp.rc == 2, "rpr-exec-symlink-escape-refused: in-cache symlink to outside refused rc 2");
+        np_free(&fp);
+        int rrc3 = np_run(rav3, cwd, 0, 30, &fp, why, sizeof why);
+        ck(rrc3 == 0 && fp.rc == 0, "rpr-exec-prep-cache-ok: UNISACC_PREP_CACHE binary runs rc 0");
+        np_free(&fp);
+        (void)sy_setenv("XDG_CACHE_HOME", xdgd, 1);
+        int rrc4 = np_run(rav3, cwd, 0, 30, &fp, why, sizeof why);
+        ck(rrc4 == 0 && fp.rc == 0, "rpr-exec-xdg-with-prep-cache-ok: UNISACC_PREP_CACHE + XDG_CACHE_HOME runs rc 0");
+        np_free(&fp);
+        (void)sy_unsetenv("UNISACC_PREP_CACHE");
+        (void)sy_unsetenv("XDG_CACHE_HOME");
     }
     sy_remove_all(work);
     printf("CHECK_PRERUN_PREWARM\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());

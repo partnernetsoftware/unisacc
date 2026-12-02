@@ -27,6 +27,7 @@
 #pragma unisa use cxlib.ckassert
 #pragma unisa use cxlib.ckrun
 #pragma unisa use sys.fs
+#pragma cx use sys.sha
 #pragma unisa use sys.time
 #pragma unisa use sys.env
 #pragma unisa use mem.bytes
@@ -34,6 +35,135 @@
 
 #define CGAC_PW 4400
 #define CGAC_OUT 32768
+#define CGAC_READY_MATERIALS 49 /* chain-ready, gen-all-check, and 47 live generators */
+
+static int cgac_ready_sha(const char *path, const char *want) {
+    sy_stat_t st;
+    unsigned char *data = 0;
+    int64_t n = 0;
+    char got[65];
+    if (strlen(want) != 64 || sy_stat(path, &st) || st.kind != 'f' || st.size <= 0 ||
+        sy_read_file(path, &data, &n, 128L << 20)) return 0;
+    int same = n == st.size && !sy_sha256_hex(data, n, got) && !strcmp(got, want);
+    free(data);
+    return same;
+}
+
+static int cgac_ready_name(const char *path, const char *name) {
+    const char *base = strrchr(path, '/');
+    size_t n = strlen(name);
+    if (!base || strlen(++base) != n + 21 ||
+        memcmp(base, name, n) || base[n] != '-' || strcmp(base+n+17, ".bin")) return 0;
+    return strspn(base+n+1, "0123456789abcdef") == 16;
+}
+
+/* affected rechecks the source closure, APE and all artifacts before it
+ * launches this batch. Consume only that launch's names, paths and digests;
+ * check the actual image bytes again before the test-only launcher uses them. */
+static int cgac_ready_paths(const char *cwd, const char *candidate, char **images,
+                            char name[CGAC_READY_MATERIALS][128]) {
+    const char *proof = sy_env("UNISACC_GEN_ALL_PREP_PROOF");
+    if (!proof || proof[0] != '/' || candidate[0] != '/' ||
+        strchr(candidate, '\'') || strchr(cwd, '\'')) return -1;
+    sy_stat_t st;
+    if (sy_lstat(proof, &st) || st.kind != 'f' || st.uid != sy_uid() || st.mode != 0600)
+        return -1;
+    FILE *fp = fopen(proof, "r");
+    if (!fp) return -1;
+    long started = sy_now_ms();
+    char line[CGAC_PW + 256], root_ape[CGAC_PW], expected[CGAC_PW + 32];
+    int bad = !fgets(line, sizeof line, fp) ||
+              cx_fmt(expected, sizeof expected, "GEN_ALL_PREP_V1\t%s\t", cwd) ||
+              strncmp(line, expected, strlen(expected)) ||
+              cx_fmt(root_ape, sizeof root_ape, "%s/unisacc.com", cwd);
+    if (!bad) {
+        char *end = strchr(line, '\n'), *sha = line + strlen(expected);
+        if (!end || end[1]) bad = 1;
+        else {
+            *end = 0;
+            char a[CGAC_PW], b[CGAC_PW];
+            bad = !cgac_ready_sha(candidate, sha) || !realpath(root_ape, a) ||
+                  !realpath(candidate, b) || (strcmp(a, b) && !cgac_ready_sha(root_ape, sha));
+        }
+    }
+    for (int row = 0; !bad && row < CGAC_READY_MATERIALS; row++) {
+        if (!fgets(line, sizeof line, fp)) { bad = 1; break; }
+        char *sha = strchr(line, '\t'), *path = sha ? strchr(sha + 1, '\t') : 0;
+        char *end = path ? strchr(path + 1, '\n') : 0;
+        if (!end || end[1] || sha == line || (size_t)(sha - line) >= sizeof name[0]) {
+            bad = 1; break;
+        }
+        *sha++ = 0; *path++ = 0; *end = 0;
+        if (path[0] != '/' || strpbrk(path, "'\t\r\n") ||
+            strcmp(images[row], path) || !cgac_ready_name(images[row], line) ||
+            !cgac_ready_sha(path, sha) || tx_copy(name[row], sizeof name[row], line, strlen(line))) bad = 1;
+    }
+    if (fgetc(fp) != EOF || ferror(fp)) bad = 1;
+    if (fclose(fp)) bad = 1;
+    printf("CGAC_READY_PLAN\tms=%ld\tstatus=%s\n", sy_now_ms()-started, bad ? "REFUSED" : "VERIFIED");
+    return bad ? -1 : 0;
+}
+
+static int cgac_ready_image(char names[CGAC_READY_MATERIALS][128], const char *want) {
+    for (int i = 0; i < CGAC_READY_MATERIALS; i++) if (!strcmp(names[i], want)) {
+        names[i][0] = 0;
+        return i;
+    }
+    return -1;
+}
+
+static int cgac_ready_launcher(FILE *fp, const char *cwd, const char *gen, char **images,
+                               char names[CGAC_READY_MATERIALS][128], char *out) {
+    char cmd[CGAC_PW * 3];
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --root '%s' --list", gen, cwd) ||
+        ckk_sh("check-gen-all-check", cmd, out, CGAC_OUT)) return -1;
+    fprintf(fp, "#!/bin/sh\ncase \"${1-}\" in\n"
+                "tools/gen-all-check.cx) shift; [ \"$#\" = 3 ] && [ \"$1\" = -- ] && "
+                "[ \"$2\" = --root ] && [ \"$3\" = '%s' ] || exit 2; exec '%s' --root \"$3\";;\n",
+                cwd, gen);
+    int generators = 0;
+    for (char *s = out; *s;) {
+        char *end = strchr(s, '\n');
+        if (!end) return -1;
+        *end = 0;
+        if (!strncmp(s, "GEN_ITEM\t", 9)) {
+            char id[128], source[256], mode[16], wanted[128], rel[256];
+            if (sscanf(s+9, "%127[^\t]\t%255[^\t]\t%15[^\t]", id, source, mode) != 3 ||
+                strspn(id, "abcdefghijklmnopqrstuvwxyz0123456789-") != strlen(id) ||
+                cx_fmt(rel, sizeof rel, "tools/%s.cx", id) || strcmp(rel, source) ||
+                cx_fmt(wanted, sizeof wanted, "%s-tool", id)) return -1;
+            int i = cgac_ready_image(names, wanted);
+            if (i < 0) return -1;
+            if (!strcmp(mode, "root"))
+                fprintf(fp, "'%s') [ \"$#\" = 4 ] && [ \"$2\" = -- ] && [ \"$3\" = --check ] && [ \"$4\" = . ] || exit 2; exec '%s' --check .;;\n",
+                        source, images[i]);
+            else if (!strcmp(mode, "noarg"))
+                fprintf(fp, "'%s') [ \"$#\" = 3 ] && [ \"$2\" = -- ] && [ \"$3\" = --check ] || exit 2; exec '%s' --check;;\n",
+                        source, images[i]);
+            else return -1;
+            generators++;
+        }
+        s = end+1;
+    }
+    fputs("*) printf 'REFUSE prepared-generator-unlisted: %s\\n' \"${1-}\" >&2; exit 2;;\nesac\n", fp);
+    for (int i = 0; i < CGAC_READY_MATERIALS; i++) if (names[i][0]) return -1;
+    return generators == CGAC_READY_MATERIALS-2 && !ferror(fp) ? 0 : -1;
+}
+
+static int cgac_ready_prepared(const char *cwd, const char *work, const char *candidate, char **images,
+                               char *chain, size_t cap, char *out) {
+    char names[CGAC_READY_MATERIALS][128] = {{0}}, shim[CGAC_PW], dst[CGAC_PW], tools[CGAC_PW];
+    if (strchr(work, '\'') || cgac_ready_paths(cwd, candidate, images, names)) return -1;
+    int ch = cgac_ready_image(names, "chain-ready-tool"), gen = cgac_ready_image(names, "gen-all-check-tool");
+    if (ch < 0 || gen < 0 || cx_fmt(shim, sizeof shim, "%s/unisacc.com", work) ||
+        cx_fmt(dst, sizeof dst, "%s/tools", work) || cx_fmt(tools, sizeof tools, "%s/tools", cwd) ||
+        symlink(tools, dst)) return -1;
+    FILE *fp = fopen(shim, "w");
+    if (!fp) return -1;
+    int bad = cgac_ready_launcher(fp, cwd, images[gen], images, names, out);
+    if (fclose(fp) || bad) return -1;
+    return cx_fmt(chain, cap, "cd '%s' && '%s' --repo '%s'", work, images[ch], cwd);
+}
 
 static int cgac_count_items(const char *list_out) {
     int cnt = 0;
@@ -215,6 +345,7 @@ int main(int argc, char **argv) {
     int pass_mode = (argc >= 2 && argv[1] && tx_eqz(argv[1], "--pass-gates"));
     int ready_all = (argc >= 2 && argv[1] && tx_eqz(argv[1], "--chain-ready"));
     int ready_live = ready_all || (argc >= 2 && argv[1] && tx_eqz(argv[1], "--chain-ready-live"));
+    int ready_prepared = ready_live && argc > 2 && tx_eqz(argv[2], "--prepared");
     int ready_precommit = ready_all || (argc >= 2 && argv[1] && tx_eqz(argv[1], "--chain-ready-precommit"));
     int hang_mode = (argc >= 2 && argv[1] && tx_eqz(argv[1], "--hang"));
     int split_mode = (argc >= 2 && argv[1] && tx_eqz(argv[1], "--split-check"));
@@ -262,12 +393,15 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 11; i++) {
                 size_t idl = strlen(bids[i]);
                 size_t argl = strlen(bargs[i]);
+                int ready = tx_eqz(bids[i], "check-gen-all-ready");
                 const char *src_need = "tools/check-gen-all-check.cx";
                 size_t srcl = strlen(src_need);
                 if (clens[0] == idl && memcmp(cols[0], bids[i], idl) == 0 &&
                     clens[1] == 11 && memcmp(cols[1], "IMPLEMENTED", 11) == 0 &&
                     clens[3] == srcl && memcmp(cols[3], src_need, srcl) == 0 &&
-                    clens[9] == argl && memcmp(cols[9], bargs[i], argl) == 0) {
+                    ((!ready && clens[9] == argl && !memcmp(cols[9], bargs[i], argl)) ||
+                     (ready && clens[9] > argl + 12 && !memcmp(cols[9], bargs[i], argl) &&
+                      !memcmp(cols[9] + argl, ";--prepared;", 12)))) {
                     bfound[i]++;
                 }
             }
@@ -423,12 +557,21 @@ int main(int argc, char **argv) {
     }
 
     if (ready_live) {
-        char df[CGAC_PW];
+        char df[CGAC_PW], chain[CGAC_PW * 3], ready_cmd[CGAC_PW * 4];
         int rc_ok, rc_bad;
-        if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/chain-ready.cx' -- --only 15-gen-all", cwd, cwd))
-            cgac_abort("r1");
-        rc_ok = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
-        int ok_pass = (rc_ok == 0 && ckk_has(out, CGAC_OUT, "15-gen-all\tPASS\t") && ckk_has(out, CGAC_OUT, "READY\tyes\t"));
+        if (ready_prepared) {
+            if (argc != 4 + CGAC_READY_MATERIALS ||
+                cgac_ready_prepared(cwd, work, argv[3], argv+4, chain, sizeof chain, out))
+                cgac_abort("prepared-generator-inventory-or-identity");
+        } else if (cx_fmt(chain, sizeof chain, "sh '%s/unisacc.com' '%s/tools/chain-ready.cx' --", cwd, cwd))
+            cgac_abort("r0");
+        if (cx_fmt(ready_cmd, sizeof ready_cmd, "%s --only 15-gen-all", chain)) cgac_abort("r1");
+        long child_start = sy_now_ms();
+        rc_ok = ckk_sh("check-gen-all-check", ready_cmd, out, sizeof out);
+        if (ready_prepared) printf("CGAC_READY_CHILD\tsetup_ms=%ld\tms=%ld\trc=%d\n%s",
+                                  child_start-t0, sy_now_ms()-child_start, rc_ok, out);
+        int ok_pass = (rc_ok == 0 && ckk_has(out, CGAC_OUT, "15-gen-all\tPASS\t") && ckk_has(out, CGAC_OUT, "READY\tyes\t") &&
+                       (!ready_prepared || ckk_has(out, CGAC_OUT, "GEN_ALL_SUMMARY total=47 pass=47 ")));
 
         if (cx_fmt(df, sizeof df, "%s/fake-diff.tsv", work)) cgac_abort("rdf");
         {
@@ -436,18 +579,18 @@ int main(int argc, char **argv) {
                               "GEN_ALL_SUMMARY\ttotal=1\tpass=0\tdiff=1\terror=0\tuncovered=0\tms=120\n";
             if (cx_write(df, bad, strlen(bad))) cgac_abort("rwdf");
         }
-        if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/chain-ready.cx' -- --judge genall '%s' 1", cwd, cwd, df))
+        if (cx_fmt(ready_cmd, sizeof ready_cmd, "%s --judge genall '%s' 1", chain, df))
             cgac_abort("r2");
-        rc_bad = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
+        rc_bad = ckk_sh("check-gen-all-check", ready_cmd, out, sizeof out);
         int ok_fail = (rc_bad == 0 && ckk_has(out, CGAC_OUT, "FAIL\t") && ckk_has(out, CGAC_OUT, "k2-gen2"));
 
         {
             const char *bad_cnt = "GEN_ALL_SUMMARY\ttotal=99\tpass=99\tdiff=0\terror=0\tuncovered=2\tms=120\n";
             if (cx_write(df, bad_cnt, strlen(bad_cnt))) cgac_abort("rwdf-cnt");
         }
-        if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/chain-ready.cx' -- --judge genall '%s' 0", cwd, cwd, df))
+        if (cx_fmt(ready_cmd, sizeof ready_cmd, "%s --judge genall '%s' 0", chain, df))
             cgac_abort("r2-cnt");
-        rc_bad = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
+        rc_bad = ckk_sh("check-gen-all-check", ready_cmd, out, sizeof out);
         int ok_cnt = (rc_bad == 0 && ckk_has(out, CGAC_OUT, "FAIL\t") && ckk_has(out, CGAC_OUT, "cgac-generator-count-drift"));
 
         {
@@ -455,9 +598,9 @@ int main(int argc, char **argv) {
                                   "GEN_ALL_SUMMARY\ttotal=1\tpass=1\tdiff=0\terror=0\tuncovered=3\tms=120\n";
             if (cx_write(df, bad_unc, strlen(bad_unc))) cgac_abort("rwdf-unc");
         }
-        if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s/tools/chain-ready.cx' -- --judge genall '%s' 0", cwd, cwd, df))
+        if (cx_fmt(ready_cmd, sizeof ready_cmd, "%s --judge genall '%s' 0", chain, df))
             cgac_abort("r2-unc");
-        rc_bad = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
+        rc_bad = ckk_sh("check-gen-all-check", ready_cmd, out, sizeof out);
         int ok_unc = (rc_bad == 0 && ckk_has(out, CGAC_OUT, "FAIL\t") && ckk_has(out, CGAC_OUT, "uncovered-generator"));
 
         ck(ok_pass && ok_fail && ok_cnt && ok_unc, "chain-ready-15-gen-all: live 15-gen-all PASS and --judge genall refuses DIFF, CGAC_GENERATORS drift, and uncovered>2");

@@ -1,4 +1,6 @@
 #pragma unisa module core_run_spec
+#pragma cx use sys.io
+#pragma cx use sys.sha
 /* Single source of truth for the core_run differential check (tools/check-core-run-diff.cx).
    The two execution kernels -- cx/core/execute.cx (CX, the reference) and cx/sys/kernel.cx
    (the assembly blob the product links) -- are separate programs, so they cannot share a
@@ -27,7 +29,7 @@ typedef struct {
 } CRSModel;
 static CRSPackedState crs_packed_v[1];
 static CRSPackedState crs_net_packed_v[3];
-typedef struct { CRSBuf out, err; const char *reason; int reason_n; } CRSResult;
+typedef struct { CRSBuf out, err; const char *reason; int reason_n; CRSI steps; } CRSResult;
 
 #define CRS_NK 257
 static const int crs_keys_v[CRS_NK] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};
@@ -154,3 +156,118 @@ int crs_out_n(const void *r) { return ((const CRSResult *)r)->out.n; }
 int crs_err_n(const void *r) { return ((const CRSResult *)r)->err.n; }
 const void *crs_out_b(const void *r) { return ((const CRSResult *)r)->out.b; }
 const void *crs_err_b(const void *r) { return ((const CRSResult *)r)->err.b; }
+
+/* Probe decoded actions through observable state transitions, not dispatch counters.
+   Each seed runs every slot; random values vary registers' high bits, byte values,
+   positions and signed/unsigned branches without building unbounded models. */
+enum {
+    CRS_ADV=0, CRS_MARK=1, CRS_JUMP=2, CRS_LDI=3, CRS_COPYW=4,
+    CRS_ALU=5, CRS_ALUI=6, CRS_CMP=7, CRS_CMPI=8, CRS_RLD=9,
+    CRS_OUT=12, CRS_BYTE=45, CRS_ACCEPT=49, CRS_C64=53, CRS_C64U=54, CRS_INC=55,
+    CRS_PROBES=16, CRS_ROUNDS=4
+};
+static int crs_probe_modes[2]={0,2}, crs_probe_counts[2];
+static int crs_probe_next[2][CRS_NK], crs_probe_seq[2][CRS_NK];
+static int *crs_probe_nextp[2], *crs_probe_seqp[2];
+static int crs_probe_off[3], crs_probe_len[3];
+static CRSI crs_probe_code[32];
+static CRSPackedState crs_probe_packed[2];
+static unsigned char crs_probe_input[4];
+static int crs_probe_words, crs_probe_actions;
+
+static void crs_emit(int op, int n, CRSI a, CRSI b, CRSI c, CRSI d) {
+    crs_probe_code[crs_probe_words++]=op;
+    if(n>0) crs_probe_code[crs_probe_words++]=a;
+    if(n>1) crs_probe_code[crs_probe_words++]=b;
+    if(n>2) crs_probe_code[crs_probe_words++]=c;
+    if(n>3) crs_probe_code[crs_probe_words++]=d;
+    crs_probe_actions++;
+}
+static void crs_ld(int r, CRSI v) { crs_emit(CRS_LDI,2,r,v,0,0); }
+static void crs_cmp_i(int r, CRSI v) { crs_emit(CRS_CMPI,2,r,v,0,0); }
+static unsigned crs_rand(unsigned x) { x^=x<<13; x^=x>>17; return x^(x<<5); }
+
+int crs_cases(void) { return 5+2*CRS_ROUNDS*CRS_PROBES; }
+
+static void crs_probe(void *p, int ci, int packed) {
+    CRSModel *m=(CRSModel *)p;
+    int k=ci-5, slot=k%CRS_PROBES, round=(k/CRS_PROBES)%CRS_ROUNDS;
+    unsigned seed=k/CRS_PROBES<CRS_ROUNDS?11:12;
+    unsigned x=crs_rand(seed*2654435761u+(unsigned)k*2246822519u);
+    int neg=(x&1)!=0, want=1, pos=(x>>1)%3;
+    int lo=(x>>8)&255, rhs=(x>>16)&255, byte=(x>>24)|128;
+    CRSI wide=0x100000000LL+lo, sign=neg?-wide:wide;
+    crs_probe_input[0]=byte; crs_probe_input[1]=byte^255; crs_probe_input[2]=byte^127; crs_probe_input[3]=66;
+    crs_probe_words=0; crs_probe_actions=0;
+    switch(slot) {
+    case 0:
+        crs_emit(CRS_ADV,0,0,0,0,0);
+        crs_emit(CRS_BYTE,1,0,0,0,0); crs_cmp_i(0,crs_probe_input[1]); break;
+    case 1:
+        for(int i=0;i<=pos;i++) crs_emit(CRS_ADV,0,0,0,0,0);
+        crs_emit(CRS_MARK,1,0,0,0,0); crs_cmp_i(0,pos+1); break;
+    case 2:
+        crs_ld(0,pos); crs_emit(CRS_JUMP,1,0,0,0,0);
+        crs_emit(CRS_BYTE,1,1,0,0,0); crs_cmp_i(1,crs_probe_input[pos]); break;
+    case 3: crs_ld(0,sign); crs_cmp_i(0,sign); break;
+    case 4: crs_ld(0,sign); crs_emit(CRS_COPYW,2,1,0,0,0); crs_cmp_i(1,sign); break;
+    case 5: crs_ld(0,wide); crs_ld(1,rhs); crs_emit(CRS_ALU,4,0,2,0,1); crs_cmp_i(2,lo+rhs); break;
+    case 6: crs_ld(0,wide); crs_emit(CRS_ALUI,4,0,2,0,rhs); crs_cmp_i(2,lo+rhs); break;
+    case 7: crs_ld(0,sign); crs_ld(1,rhs); crs_emit(CRS_CMP,2,0,1,0,0); want=neg?0:2; break;
+    case 8: crs_ld(0,sign); crs_cmp_i(0,rhs); want=neg?0:2; break;
+    case 9:
+        crs_ld(0,round==0?-1:round==1?256:lo);
+        crs_emit(CRS_RLD,1,0,0,0,0); want=round<2?256:lo; break;
+    case 10: crs_emit(CRS_BYTE,1,0,0,0,0); crs_cmp_i(0,byte); break;
+    case 11: crs_ld(0,3); crs_emit(CRS_JUMP,1,0,0,0,0); crs_emit(CRS_BYTE,1,1,0,0,0); crs_cmp_i(1,0); break;
+    case 12: crs_ld(0,sign); crs_ld(1,rhs); crs_emit(CRS_C64,2,0,1,0,0); want=neg?0:2; break;
+    case 13: crs_ld(0,-wide); crs_ld(1,rhs); crs_emit(CRS_C64U,2,0,1,0,0); want=2; break;
+    case 14:
+        crs_ld(0,round==0?0xffffffffLL:wide);
+        crs_emit(CRS_INC,1,0,0,0,0); crs_cmp_i(0,round==0?0:lo+1); break;
+    case 15: crs_emit(CRS_OUT,1,'X',0,0,0); crs_emit(CRS_ACCEPT,0,0,0,0,0); want=0; break;
+    }
+    crs_probe_off[1]=crs_probe_words; crs_probe_len[0]=slot==15?-1:crs_probe_actions;
+    crs_emit(CRS_OUT,1,'Y',0,0,0); crs_emit(CRS_ACCEPT,0,0,0,0,0);
+    crs_probe_off[2]=crs_probe_words; crs_probe_len[1]=2;
+    crs_emit(CRS_OUT,1,'N',0,0,0); crs_emit(CRS_ACCEPT,0,0,0,0,0); crs_probe_len[2]=2;
+    memset(m,0,sizeof *m);
+    m->ns=2; m->nq=3; m->nrg=3;
+    m->qoff=crs_probe_off; m->qlen=crs_probe_len; m->qa=crs_probe_code;
+    m->mode=crs_probe_modes; m->count=crs_probe_counts;
+    m->next=crs_probe_nextp; m->seq=crs_probe_seqp;
+    memset(crs_probe_packed,0,sizeof crs_probe_packed);
+    for(int s=0;s<2;s++){
+        crs_probe_nextp[s]=crs_probe_next[s]; crs_probe_seqp[s]=crs_probe_seq[s];
+        for(int key=0;key<CRS_NK;key++){
+            crs_probe_next[s][key]=1; crs_probe_seq[s][key]=s==0?0:key==want?1:2;
+        }
+        crs_probe_packed[s].mode=crs_probe_modes[s];
+        crs_probe_packed[s].ret_seq=-1;
+        crs_probe_packed[s].next=crs_probe_next[s]; crs_probe_packed[s].seq=crs_probe_seq[s];
+    }
+    if(packed) m->packed=crs_probe_packed;
+}
+
+const unsigned char *crs_setup(void *m, int ci, int packed, int *n) {
+    if(ci>=5){
+        crs_probe(m,ci,packed); *n=3; return crs_probe_input;
+    }
+    if(ci>=3 ? (packed?crs_fill_net_packed(m):crs_fill_net(m)) :
+               (packed?crs_fill_packed(m):crs_fill(m))) return 0;
+    return crs_case(ci,n);
+}
+
+int crs_report(void *p, int ci, int st) {
+    CRSResult *r=(CRSResult *)p;
+    static const char empty[1]={0};
+    char oh[65],eh[65];
+    int bad=ci>=5&&(st||r->steps!=2||r->out.n!=1||r->out.b[0]!='Y'||r->err.n||crs_probe_input[3]!=66);
+    sy_sha256_hex(r->out.b?(const void *)r->out.b:empty,r->out.n,oh);
+    sy_sha256_hex(r->err.b?(const void *)r->err.b:empty,r->err.n,eh);
+    sy_printf("CORE_RUN case=%d st=%d outn=%d errn=%d outsha=%s errsha=%s\n",ci,st,r->out.n,r->err.n,oh,eh);
+    if(bad) sy_eprintf("core-run-diff: probe case=%d wanted Y in two steps, got st=%d steps=%lld out=%.*s\n",
+                      ci,st,r->steps,r->out.n,r->out.b?(char *)r->out.b:empty);
+    free(r->out.b); free(r->err.b);
+    return bad;
+}

@@ -2,6 +2,7 @@
    input and result storage are borrowed; accepted/error bytes transfer out. */
 #include "layout.h"
 #include "../core.h"
+#include "actions.h"
 #ifdef _WIN32
 #error Windows_ARM64_object_binding_not_implemented
 #endif
@@ -14,7 +15,37 @@
 #if (MACHINE_SIZE % 8) != 0 || (RESULT_SIZE % 8) != 0 || PS_SIZE != 64
 #error ABI_alignment_or_PS_SIZE_mismatch
 #endif
+#if OP_ADV != 0 || OP_MARK != 1 || OP_JUMP != 2 || OP_LDI != 3 || OP_COPYW != 4 || OP_CMP != 7 || OP_CMPI != 8 || OP_RLD != 9 || OP_BYTE != 45 || OP_C64 != 53 || OP_C64U != 54 || OP_INC != 55 || OP_COUNT != 57
+#error Fast_action_dispatch_table_no_longer_matches_actions_h
+#endif
+#if FRAME_SIZE != 32
+#error Fast_action_frame_stride_no_longer_matches_layout_h
+#endif
 .text
+.macro FRAMEP
+    ldr w14,[x19,#M_FRAMES+STACK_COUNT]
+    sub w14,w14,#1
+    ldr x13,[x19,#M_FRAMES+STACK_ENTRIES]
+    add x14,x13,x14,lsl #5
+.endm
+/* x26 = action words, w27 = remaining actions, w17 = decoded arity. */
+.macro FDISP
+    ldr w8,[x26]
+    cmp w8,#OP_COUNT
+    b.hs Lfa_slow
+    adr x9,Lrarity
+    ldrb w17,[x9,x8]
+    ldrsw x9,[x16,x8,lsl #2]
+    add x9,x16,x9
+    br x9
+.endm
+.macro FNEXT
+    add x26,x26,x17,lsl #3
+    add x26,x26,#8
+    subs w27,w27,#1
+    b.eq Lrloop
+    FDISP
+.endm
 .p2align 2
 Lrfree_if:
     cbz x0,Lrfree_skip
@@ -271,13 +302,98 @@ Ltdispatch:
     ldr x26,[x20,#CM_QA]
     add x26,x26,x8,lsl #3
     ldr x8,[x20,#CM_QLEN]
-    ldr w8,[x8,x25,lsl #2]
-    str w8,[sp,#416]
-    mov w27,#0
-Lractions:
-    ldr w8,[sp,#416]
-    cmp w27,w8
-    b.ge Lrloop
+    ldr w27,[x8,x25,lsl #2]
+    cmp w27,#0
+    b.le Lrloop
+    ldr x15,[x19,#M_REGS]
+    adr x16,Lfa_tab
+    FDISP
+Lfa_ADV:
+    FRAMEP
+    ldr x8,[x14,#FRAME_CURSOR]
+    add x8,x8,#1
+    str x8,[x14,#FRAME_CURSOR]
+    FNEXT
+Lfa_MARK:
+    FRAMEP
+    ldr x8,[x14,#FRAME_CURSOR]
+    ldr x9,[x26,#8]
+    str x8,[x15,x9,lsl #3]
+    FNEXT
+Lfa_JUMP:
+    ldr x8,[x26,#8]
+    ldr x8,[x15,x8,lsl #3]
+    FRAMEP
+    str x8,[x14,#FRAME_CURSOR]
+    FNEXT
+Lfa_LDI:
+    ldr x8,[x26,#16]
+    ldr x9,[x26,#8]
+    str x8,[x15,x9,lsl #3]
+    FNEXT
+Lfa_COPYW:
+    ldr x8,[x26,#16]
+    ldr x8,[x15,x8,lsl #3]
+    ldr x9,[x26,#8]
+    str x8,[x15,x9,lsl #3]
+    FNEXT
+Lfa_RLD:
+    ldr x8,[x26,#8]
+    ldr x8,[x15,x8,lsl #3]
+    mov x9,#256
+    cmp x8,x9
+    csel x8,x8,x9,ls
+    str x8,[x19,#M_R]
+    FNEXT
+Lfa_INC:
+    ldr x8,[x26,#8]
+    ldr x9,[x15,x8,lsl #3]
+    add w9,w9,#1
+    str x9,[x15,x8,lsl #3]
+    FNEXT
+Lfa_BYTE:
+    FRAMEP
+    mov x8,#0
+    ldr x9,[x14,#FRAME_CURSOR]
+    ldr x10,[x14,#FRAME_END]
+    cmp x9,x10
+    b.ge Lfa_BYTEw
+    ldr x11,[x14,#FRAME_BYTES]
+    ldrb w8,[x11,x9]
+Lfa_BYTEw:
+    ldr x9,[x26,#8]
+    str x8,[x15,x9,lsl #3]
+    FNEXT
+Lfa_CMPI:
+    ldr x8,[x26,#8]
+    ldr x8,[x15,x8,lsl #3]
+    ldr x9,[x26,#16]
+    cmp x8,x9
+    cset x10,ge
+    cinc x10,x10,gt
+    str x10,[x19,#M_R]
+    FNEXT
+Lfa_CMP:
+    ldr x8,[x26,#8]
+    ldr x8,[x15,x8,lsl #3]
+    ldr x9,[x26,#16]
+    ldr x9,[x15,x9,lsl #3]
+    cmp x8,x9
+    cset x10,ge
+    cinc x10,x10,gt
+    str x10,[x19,#M_R]
+    FNEXT
+Lfa_CMPU:
+    ldr x8,[x26,#8]
+    ldr x8,[x15,x8,lsl #3]
+    ldr x9,[x26,#16]
+    ldr x9,[x15,x9,lsl #3]
+    cmp x8,x9
+    cset x10,hs
+    cinc x10,x10,hi
+    str x10,[x19,#M_R]
+    FNEXT
+Lfa_slow:
     mov x0,x19
     mov x1,x26
     bl CSYM(core_action)
@@ -287,8 +403,29 @@ Lractions:
     ldrb w8,[x9,x8]
     add w8,w8,#1
     add x26,x26,x8,lsl #3
-    add w27,w27,#1
-    b Lractions
+    subs w27,w27,#1
+    b.eq Lrloop
+    ldr x15,[x19,#M_REGS]
+    adr x16,Lfa_tab
+    FDISP
+
+.macro FASLOW5
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+.endm
+.p2align 2
+Lfa_tab:
+    .long Lfa_ADV-Lfa_tab, Lfa_MARK-Lfa_tab, Lfa_JUMP-Lfa_tab, Lfa_LDI-Lfa_tab, Lfa_COPYW-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_CMP-Lfa_tab, Lfa_CMPI-Lfa_tab, Lfa_RLD-Lfa_tab
+    FASLOW5
+    FASLOW5
+    FASLOW5
+    FASLOW5
+    FASLOW5
+    FASLOW5
+    FASLOW5
+    .long Lfa_BYTE-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab
+    .long Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_slow-Lfa_tab, Lfa_CMP-Lfa_tab, Lfa_CMPU-Lfa_tab
+    .long Lfa_INC-Lfa_tab, Lfa_slow-Lfa_tab
 Ltdomain:
 #ifdef __APPLE__
     adrp x8,Ltdomain_text@PAGE

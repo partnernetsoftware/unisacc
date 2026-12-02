@@ -250,7 +250,7 @@ static int rc_key(char key[65], const char *route, int pin) {
     /* 0.0.99: the -c object route (rc_mode==5) also binds the source argv spelling (srcraw), because the
      * object embeds that spelling (relative source -> 'x.cx', absolute -> '/dir/x.cx') and a key without
      * it makes a second directory reuse the first directory's object with the wrong embedded path. -run
-     * and -o executable stay root-independent (X1). ver=14 for the new key.
+     * and -o executable stay root-independent (X1). ver=16 for the root-anchored key and tagged receipts.
      * Escape hatch: UNISACC_RUN_CACHE_KEY_OLD=1 reverts ONLY the key layout (ver 14 -> 13, drops the
      * srcraw line) for one release, to localize a red. Both layouts use the
      * versioned source and dependency path-pinning rule. */
@@ -258,7 +258,7 @@ static int rc_key(char key[65], const char *route, int pin) {
         const char *old = sy_env("UNISACC_RUN_CACHE_KEY_OLD");
         int legacy = (old && old[0] && old[0] != '0');
         int bindraw = (!legacy && rc_mode == 5 && pin == 0 && rc_srcraw[0]);
-        if (rc_cat(blob, 768, &at, legacy ? "USE33\nver=13\nmode=" : "USE33\nver=14\nmode=") || rc_cat(blob, 768, &at, rc_prod) ||
+        if (rc_cat(blob, 768, &at, legacy ? "USE33\nver=13\nmode=" : "USE33\nver=16\nmode=") || rc_cat(blob, 768, &at, rc_prod) ||
             rc_cat_u(blob, 768, &at, (unsigned long long)rc_mode) || rc_cat(blob, 768, &at, "\npkg=") || rc_cat(blob, 768, &at, rc_prod) ||
             rc_cat(blob, 768, &at, "\nroute=") || rc_cat(blob, 768, &at, route) ||
             rc_cat(blob, 768, &at, "\ntarget=") || rc_cat(blob, 768, &at, rc_target) ||
@@ -393,10 +393,9 @@ static int rc_store_kind(int elf, const unsigned char *tape, long tn) {
         unsigned char meta[16];
         unsigned char lb[2];
         long pl;
-        char one[65];
-        const char *rp;
-        rp = pin ? rc_have[i] : rk_norm(rc_have[i]);
-        pl = tx_len(rp, 4096);
+        char one[65], enc[4099];
+        const char *rp = rk_receipt_enc(rc_have[i], pin, enc, 4099) ? 0 : enc;
+        pl = rp ? tx_len(rp, 4096) : -1;
         if (pl <= 0 || pl > 4096) goto bad;
         if (sy_stat(rc_have[i], &st) || st.kind != 'f' || rk_file(rc_have[i], one, 0)) goto bad;
         lb[0] = (unsigned char)(pl & 255);
@@ -413,9 +412,9 @@ static int rc_store_kind(int elf, const unsigned char *tape, long tn) {
     while (i < abn) {
         unsigned char lb[2];
         long pl;
-        const char *rp;
-        rp = pin ? rc_miss[i] : rk_norm(rc_miss[i]);
-        pl = tx_len(rp, 4096);
+        char enc[4099];
+        const char *rp = rk_receipt_enc(rc_miss[i], pin, enc, 4099) ? 0 : enc;
+        pl = rp ? tx_len(rp, 4096) : -1;
         if (pl <= 0 || pl > 4096) goto bad;
         lb[0] = (unsigned char)(pl & 255);
         lb[1] = (unsigned char)((pl >> 8) & 255);
@@ -479,7 +478,7 @@ static int rc_try(int elf, const char *dir, const char *route, int pin, unsigned
     i = 0;
     while (i < hn) {
         unsigned pl;
-        char pp[4097];
+        char pp[4097], res[4097];
         char cur[65];
         int tx_copy(char *, long, const char *, long);
         if (at + 2 > n) goto miss;
@@ -488,7 +487,7 @@ static int rc_try(int elf, const char *dir, const char *route, int pin, unsigned
         if (!pl || pl > 4096 || at + (long)pl + 16 + 64 > n) goto miss;
         if (tx_copy(pp, 4097, (const char *)(file + at), (long)pl)) goto miss;
         at = at + (long)pl + 16;
-        if (rk_file(pp, cur, 0) || !tx_same(cur, 64, (const char *)(file + at), 64)) {
+        if (rk_resolve(pp, res, 4097) || rk_file(res, cur, 0) || !tx_same(cur, 64, (const char *)(file + at), 64)) {
             if (rc_debug()) rc_dbg_path("RR_MISS\tpresent", pp);
             goto miss;
         }
@@ -498,7 +497,7 @@ static int rc_try(int elf, const char *dir, const char *route, int pin, unsigned
     i = 0;
     while (i < abn) {
         unsigned pl;
-        char pp[4097];
+        char pp[4097], res[4097];
         int tx_copy(char *, long, const char *, long);
         if (at + 2 > n) goto miss;
         pl = (unsigned)file[at] | ((unsigned)file[at + 1] << 8);
@@ -506,7 +505,7 @@ static int rc_try(int elf, const char *dir, const char *route, int pin, unsigned
         if (!pl || pl > 4096 || at + (long)pl > n) goto miss;
         if (tx_copy(pp, 4097, (const char *)(file + at), (long)pl)) goto miss;
         at = at + (long)pl;
-        if (!rc_still_absent(pp)) {
+        if (rk_resolve(pp, res, 4097) || !rc_still_absent(res)) {
             if (rc_debug()) rc_dbg_path("RR_MISS\tabsent", pp);
             goto miss;
         }
@@ -593,6 +592,7 @@ int rc_open(const char *product, int argc, char **argv, const char **sources, in
     rc_nsrc = nsrc;
     if (rk_prod(product, rc_prod)) return 0;
     if (rk_open() || rk_sources2(argc, argv, sources, nsrc, rc_prod, rc_src, rc_raw, &rc_pin)) return 0;
+    { char mp[4096]; if (!rk_root_map(mp, 4096) && !rc_has(rc_have, rc_nh, mp)) (void)rc_push(&rc_have, &rc_nh, mp); }
     /* rc_srcraw: digest of the source argv spellings verbatim (NUL separated), for the -c object key.
        Only the strings dv_srcv holds are used, so no file is read; a relative 'x.cx' and an absolute
        '/d/x.cx' differ, which is what the embedded .unisa.tape records. */

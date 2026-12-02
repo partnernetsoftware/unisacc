@@ -1,5 +1,5 @@
 /* tools/check-chain-preflight.cx -- verify tools/flows/chain-preflight.tsv schema (structure only on live table:
- * columns, unique node names, timeout_s<=55, valid patterns, M2/M3/M4 node presence; never executes live heavy nodes)
+ * columns, unique node names, timeout_s within batch.budget, valid patterns, M2/M3/M4 node presence; never executes live heavy nodes)
  * and tools/chain-preflight.cx root-types, snap-cache-types (M2) and parse2-bind (M3) checks on fixture tables.
  * Marker: CHECK_CHAIN_PREFLIGHT<TAB>failed=N
  *
@@ -13,6 +13,7 @@
 #pragma unisa use mem.heap
 #pragma unisa use text.text
 #pragma unisa use cxlib.ckrun
+#pragma cx use cxlib.limits
 
 static int failed = 0, assertions = 0;
 static char fx[1024], pf_bin[1200];
@@ -260,16 +261,19 @@ int main(void) {
        has(out, "verdict=PASS\tfailed=-\tnodes=5\t"),
        "table-extensible-m3-m4-runs-5-nodes", out);
 
-    /* 8. Malformed table rows (timeout > 55, duplicate node name, or invalid patterns) refused with rc 2 */
+    /* 8. Malformed table rows (timeout over budget, duplicate node name, or invalid patterns) refused with rc 2 */
     cx_fmt(t_bad1, sizeof t_bad1, "%s/bad-timeout.tsv", fx);
-    wr_file(fx, "bad-timeout.tsv",
+    char bad_timeout[160];
+    if (cx_fmt(bad_timeout, sizeof bad_timeout,
         "name\tpatterns\tcmd\ttimeout_s\n"
-        "root-types\t*\ttrue\t60\n"
+        "root-types\t*\ttrue\t%d\n"
         "snap-cache-types\t*\ttrue\t10\n"
-        "parse2-bind\t*\ttrue\t30\n");
+        "parse2-bind\t*\ttrue\t30\n", (int)lm_get("batch.budget", 0) + 1)) return 2;
+    wr_file(fx, "bad-timeout.tsv", bad_timeout);
     cx_fmt(arg, sizeof arg, "--check-table --table %s", t_bad1);
-    ck(run_pf(arg, out, sizeof out) == 2 && has(out, "PREFLIGHT_TABLE\tstatus=FAIL"),
-       "table-timeout-over-55-refused", out);
+    ck(run_pf(arg, out, sizeof out) == 2 &&
+       has(out, "PREFLIGHT_TABLE\tstatus=FAIL\treason=timeout-out-of-range\tnode=root-types"),
+       "table-timeout-over-budget-refused", out);
 
     cx_fmt(t_bad2, sizeof t_bad2, "%s/bad-dup.tsv", fx);
     wr_file(fx, "bad-dup.tsv",
