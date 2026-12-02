@@ -206,10 +206,19 @@ static int fake_commit_from(int argc, char **argv, const char *subject, int loca
     return rc;
 }
 
+static const char readback_steps[] = "metadata\ntag\ndownload\nasset-sha\nversion\nsmoke\ncomm\nlayout-generate\nlayout-check\nchecksums\nzip-members\n";
+
 static int fake_unisacc(int argc, char **argv) {
     char q[4400]; char *t;
     flog("unisacc", argc, argv, 3);
     if (argc < 4) return 3;
+    if (argc == 7 && tx_eqz(argv[3], "tools/check-run-comm.cx") && tx_eqz(argv[5], "--verify-old-control")) {
+        if (!tx_eqz(argv[6], "/fixture-comm-control")) {
+            sy_eprintf("CHECK_RUN_COMM FAIL old-product-sha256\n");
+            return 2;
+        }
+        return 0;
+    }
     if (sy_env("CHECK_RX_INTEGRATOR")) {
         int dev = tx_eqz(argv[3], "tools/devsvc.cx");
         const char *owner = sy_env("UNISACC_INTEGRATOR");
@@ -253,7 +262,7 @@ static int fake_unisacc(int argc, char **argv) {
                            sy_exists(near) == 1 ? "exec-prepaXX" : "exec-prepare");
             } else sy_eprintf("RR_TIME\tlookup_hit=0\tns=1\nRR_TIME\toutput\tkind=exec-prepare\tbytes=1\tns=1\n");
         }
-        if (tx_eqz(argv[5], "--list-steps")) { sy_printf("metadata\nzip-members\n"); return 0; }
+        if (tx_eqz(argv[5], "--list-steps")) { sy_printf("%s", readback_steps); return 0; }
         return 2;
     }
     if(argv[3][0]=='/'){
@@ -365,37 +374,40 @@ static int fake_unisacc(int argc, char **argv) {
         return 2;
     }
     if (tx_eqz(argv[3], "release/tools/c47-1-readback.cx")) {
-        if(argi(argc,argv,"--list-steps")>0){sy_printf("metadata\nzip-members\n");return 0;}
-        cx_fmt(q,sizeof q,"%s/readback-timeout-once",fdir);
-        if(sy_exists(q)==1){
+        if(argi(argc,argv,"--list-steps")>0){sy_printf("%s",readback_steps);return 0;}
+        if(argc<=11)return 2;
+        int draft=tx_eqz(argv[9],"true"), final=tx_eqz(argv[11],"zip-members");
+        cx_fmt(q, sizeof q, "%s/readback-timeout-once", fdir);
+        if(!draft && sy_exists(q)==1){
             if(argc<10 || sy_mkdir(argv[7],0700))return 2;
             if(sy_unlink(q) || put(fdir,"first-output",argv[7]))return 2;
             return 124;
         }
         cx_fmt(q,sizeof q,"%s/first-output",fdir);
-        if(sy_exists(q)==1){
+        if(!draft && sy_exists(q)==1){
             char *first=slurp(q);
             if(!first || argc<10 || tx_eqz(argv[7],first) || sy_exists(first)!=1 || sy_exists(argv[7])!=0)return 2;
             free(first);
             if(sy_unlink(q) || put(fdir,"fresh-output-verified","yes"))return 2;
         }
-        advance_main("advance-at-readback");
-        if (sy_env("CHECK_RX_Y2_PATHS")) {
+        if (!draft && final) advance_main("advance-at-readback");
+        if (!draft && final && sy_env("CHECK_RX_Y2_PATHS")) {
             for (int i = 0; i < 52; i++) {
                 char path[300];
                 if (cx_fmt(path, sizeof path, "release/evidence/0.0.99/y2-new-%02d.tsv", i) ||
                     put(".", path, "new Y2 evidence\n")) return 2;
             }
         }
-        cx_fmt(q, sizeof q, "%s/readback-fail", fdir);
-        sy_printf("READBACK_STEP fake %s home=%s/cache sys=/ho" "me/fixture-user/out mac=/Us" "ers/mac-user/out\n", sy_exists(q) == 1 ? "FAIL" : "PASS", sy_env("HOME") ? sy_env("HOME") : "");
-        sy_printf("{\"isDraft\":false}\n");
-        if(argc>11 && tx_eqz(argv[11],"zip-members") && sy_exists(q)==0){
+        cx_fmt(q, sizeof q, "%s/%s", fdir, draft ? "draft-final-fail" : "readback-fail");
+        int bad = sy_exists(q)==1 && (!draft || final);
+        sy_printf("READBACK_STEP %s %s home=%s/cache sys=/ho" "me/fixture-user/out mac=/Us" "ers/mac-user/out\n", argv[11], bad ? "FAIL" : "PASS", sy_env("HOME") ? sy_env("HOME") : "");
+        sy_printf("{\"isDraft\":%s}\n", argv[9]);
+        if(final && !bad){
             RcCandidate c;char why[256];
             if(rcand_load(argv[6],&c,why,sizeof why))return 2;
-            sy_printf("C47_1_READBACK PASS expected_draft=false tag=%s version=%s commit=%s output=%s\n",c.tag,c.version,c.commit,argv[7]);
+            sy_printf("C47_1_READBACK PASS expected_draft=%s tag=%s version=%s commit=%s output=%s\n",argv[9],c.tag,c.version,c.commit,argv[7]);
         }
-        return sy_exists(q) == 1 ? 1 : 0;
+        return bad ? 1 : 0;
     }
     if (tx_eqz(argv[3], "tools/release-exec.cx")) {   /* the release-run hook: forward to the real tool */
         const char *real = sy_env("CHECK_RX_REAL"); char rp[4400], cwd[4096]; np_result r = {0}; char why[256]; char *v[40]; int k = 0, rc;
@@ -524,7 +536,7 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     ci_json(0);
     put(td, "ci.log", "report\tx\t2026Z lnx=/ho" "me/runner/work osx=/Us" "ers/runner/work CANDIDATE_QUALIFY\tverdict=QUALIFIED\tpass=42\tfail=0\tnot_run=0\tinvalid=0\n");
     put(td, "state", "none"); put(td, "calls.log", "");
-    static const char *markers[] = {"corrupt-download", "readback-fail", "y1-lost-after-push",
+    static const char *markers[] = {"corrupt-download", "readback-fail", "draft-final-fail", "y1-lost-after-push",
                                     "y1-pushed-without-reply", "y1-fail-before-commit", "push-real",
                                     "bare-push-seen", "advance-at-ci", "advance-at-readback",
                                     "pin-env-leaked", "events-hang", "events-fail", 0};
@@ -567,6 +579,7 @@ static const char *rx_out_leaf = "xout";
 static int chain_waive = 0;
 static int receipt_home;
 static int integrator_fixture_paths, integrator_fixture_bad_receipt;
+static const char *fixture_baseline = "/fixture-comm-control";
 static int rx(const char *a1, const char *a2, const char *a3, const char *tool) {
     char ex[4400], up[4400], tp[4400]; char *v[20]; int k = 0, rc; np_result r = {0}; char why[256];
     char *env[] = {pathenv, fakeenv, "HOME=/custom-home/tester", "DEVSVC_REPO_TABLE=/bogus/pinned/devsvc-repo.tsv", "DEVSVC_REPO_TABLE_PIN=HEAD:/bogus/pinned/devsvc-repo.tsv", "RELEASE_EXEC_POLL_MS=10", "RELEASE_EXEC_POLL_MAX=3", 0};
@@ -589,7 +602,7 @@ static int rx(const char *a1, const char *a2, const char *a3, const char *tool) 
     int preflight_mode = a1 && tx_eqz(a1, "--preflight");
     v[k++] = preflight_mode ? "--preflight" : "--execute";
     v[k++] = candidate_input; v[k++] = "--layout"; v[k++] = lay;
-    v[k++] = "--out"; v[k++] = ex; v[k++] = "--baseline"; v[k++] = "/nonexistent-baseline";
+    v[k++] = "--out"; v[k++] = ex; v[k++] = "--baseline"; v[k++] = (char *)fixture_baseline;
     if (a1 && !preflight_mode) v[k++] = (char *)a1; if (a2) v[k++] = (char *)a2; if (a3) v[k++] = (char *)a3;
     /* Production default: chain_waive = 0 (no --post-chain-merge), so regular execute fixtures cover HEAD == chain_rev. */
     { int is_dry = (a1 && tx_eqz(a1, "--dry")) || (a2 && tx_eqz(a2, "--dry")) || (a3 && tx_eqz(a3, "--dry"));
@@ -1581,6 +1594,30 @@ static void part_w(void) {
     cx_fmt(p, sizeof p, "%s/warm-near-prefix", td); rmrf(p);
     cx_fmt(p, sizeof p, "%s/nocache", td); rmrf(p);
 }
+/* Reuse with an alternate executor built with M-skip-draft-readback. */
+static void part_draft_before_publish(void) {
+    for (int wrong_baseline = 0; wrong_baseline <= 1; wrong_baseline++) {
+        fixture(99, 0, 0, 1);
+        if (wrong_baseline) fixture_baseline = "/fixture-wrong-control";
+        else if (put(td, "draft-final-fail", "1")) die("draft final fixture");
+        int rc = rx(0, 0, 0, 0);
+        fixture_baseline = "/fixture-comm-control";
+        char p[4400], *c = calls();
+        if (cx_fmt(p, sizeof p, "%s/state", td)) die("draft state path");
+        char *state = catf(p);
+        int ok = rc == 2 && state && tx_eqz(state, "true") && c &&
+           !has(c, "gh -R example/fixture release edit v0.0.99 --draft=false") &&
+           !has(c, "gh -R example/fixture release edit v0.0.98 --latest") &&
+           has(out, wrong_baseline ? "release-exec: REFUSE RELEASE_EXEC_GATE_COMM_CONTROL step=5 " :
+                                    "release-exec: REFUSE RELEASE_EXEC_GATE_DRAFT_FULL_READBACK step=5 ") &&
+           (wrong_baseline ? !has(out, "RUN\t5\treadback\tphase=metadata") : has(out, "RUN\t5\treadback\tphase=zip-members"));
+        if (!ok) sy_printf("draft fixture rc=%d state=%s\n%s\n", rc, state ? state : "(missing)", out);
+        ck(ok, wrong_baseline ? "draft.wrong-baseline-refuses-before-publish" : "draft.final-phase-failure-refuses-before-publish");
+        free(state);
+        free(c);
+    }
+}
+
 static void part_g(void) {
     int rc; char *c, *ix, p[4600], key[80], line[4800];
     const char *seq[] = {"unisacc ", "gh -R example/fixture release edit v0.0.99 --draft=false", "unisacc release/tools/c47-1-readback"};
@@ -1626,6 +1663,9 @@ static void part_g(void) {
     seq[0] = line;
     ck(rc == 0 && has(out, "GATE\t5\tREADBACK_PREWARM\tPASS\t") &&
        ordered(c, seq, 3), "G.hot-smoke-runs-before-publish-and-readback");
+    ck(has(out, "RUN\t5\treadback\tphase=zip-members") && has(out, "RUN\t6\treadback\tphase=zip-members") &&
+       has(out, "GATE\t5\tDRAFT_FULL_READBACK\tPASS") && has(out, "GATE\t6\tREADBACK\tPASS"),
+       "G.draft-and-public-full-readbacks");
     ck(has(out, "WARM\t6\tREADY\tkey="), "G.evidence-receipt-accepts-scrubbed-root");
     free(c);
     put(td, "calls.log", "");
@@ -2485,6 +2525,7 @@ int main(int argc, char **argv) {
     if (strchr(part, 'f')) { part_f(); part_preflight(); }
     else if (strchr(part, 'e')) part_preflight();
     if (strchr(part, 't')) part_preflight_timeout();
+    if (strchr(part, 'g') || strchr(part, 'd')) part_draft_before_publish();
     if (strchr(part, 'g')) part_g();
     if (strchr(part, 'i')) part_integrator(1);
     if (strchr(part, 'j')) part_integrator(0);

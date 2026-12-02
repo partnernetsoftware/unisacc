@@ -13,7 +13,7 @@
  *   G1 STRICT/EXPECTED_FAIL/CANDIDATE_SHA/APE_VERSION/RATCHETS  before X
  *   G2 X_PUSHED/ASSETS                                          before draft
  *   G3 DRAFT_READBACK                                           before CI dispatch
- *   G4 CI_SUCCESS/CI_VERDICT/Y1_PUSHED                          before publish
+ *   G4 CI_SUCCESS/CI_VERDICT/Y1_PUSHED/COMM_CONTROL/DRAFT_FULL_READBACK before publish
  *   G5 PUBLIC_SHA/READBACK                                      after publish
  *   G6 DECISION                                                 at Y2
  *   Y1_FROZEN at Y2: release/evidence.tsv and release/decision.txt must equal the sha256 pair Y1
@@ -2320,6 +2320,24 @@ static void publish_notes(char path[4500]) {
     if(sy_write_atomic(path,public_body.p,public_body.n,0644))die("write release notes");
 }
 
+static int full_readback(int draft, const char *transcript_path);
+
+static void gate_draft_full_readback(void) {
+    char *pin[] = {"sh", checkout_product, "tools/check-run-comm.cx", "--", "--verify-old-control", baseline, 0};
+    show(pin, dry ? "DRY" : "RUN");
+    if (dry) {
+        gate_deferred("COMM_CONTROL", "control SHA verified before actual publish");
+        gate_deferred("DRAFT_FULL_READBACK", "eleven draft phases run before actual publish");
+        return;
+    }
+    if (run(pin, 55, 0, 0)) refuse("COMM_CONTROL", "baseline APE does not match the pinned comm control SHA; correct --baseline");
+    gate_pass("COMM_CONTROL", "pinned comm control APE SHA verified");
+    char transcript[4500];
+    if (cx_fmt(transcript, sizeof transcript, "%s/draft-full-readback.txt", outdir)) die("draft readback transcript path");
+    if (full_readback(1, transcript)) refuse("DRAFT_FULL_READBACK", "draft readback failed or transcript incomplete");
+    gate_pass("DRAFT_FULL_READBACK", "all eleven phases checked on the draft");
+}
+
 static void step_publish(void) {
     char json[4500], log[4500], ref[600]; int st;
     char notes_path[4500];
@@ -2334,7 +2352,11 @@ static void step_publish(void) {
     if (st == 2 || (dry && index_ref("publish", "exec-5-publish", ref, sizeof ref))) { published = 1; show(v, "DONE"); say("SKIP", "release already public", cand.tag); }
     else if (cur_step < from_step && !dry) refuse("RESUME", "release not public for a verify-only step");
     else {
-        if (!dry) readback_prewarm();
+        if (!dry) {
+            if (st != 1) refuse("DRAFT_FULL_READBACK", "expected a private draft before publish");
+            readback_prewarm();
+        }
+        gate_draft_full_readback();
         publish_notes(notes_path);
         v[8]="--notes-file";v[9]=notes_path;
         if (act(v, 30, 0, 0)) refuse("PUBLIC_SHA", "gh release edit --draft=false failed");
@@ -2344,8 +2366,75 @@ static void step_publish(void) {
 
 /* ---- step 6: readback ------------------------------------------------------------------------- */
 static void warm_note(void);
+static int full_readback(int draft, const char *transcript_path) {
+    const char *gate = draft ? "DRAFT_FULL_READBACK" : "READBACK";
+    const char *kind = draft ? "draft" : "public";
+    char plan[400], pointer[4600], parent[4500], nout[4600];
+    long sn;
+    int rc = -1;
+    char *rb[] = {"sh", checkout_product, "release/tools/c47-1-readback.cx", "--", here, "release/candidate.tsv",
+                  nout, baseline, draft ? "true" : "false", "--step", 0, "--resume", 0};
+    char *list[] = {rb[0], rb[1], rb[2], "--", "--list-steps", 0};
+    if (run(list, 55, plan, sizeof plan) || !plan[0]) refuse(gate, "missing readback plan");
+    if (!draft && cx_fmt(pointer, sizeof pointer, "%s/readback-%s.active", outdir, cand.sha[6])) die("readback session path");
+    for (int attempt = 0; attempt < 2 && rc != 0; attempt++) {
+        if (!draft && !attempt && from_step >= 6 && sy_exists(pointer) == 1) {
+            char *leaf = slurp(pointer, &sn);
+            if (!leaf || sn != 16 || memcmp(leaf,"readback",8) || strspn(leaf+8,"abcdefghijklmnopqrstuvwxyz0123456789") != 8 ||
+                cx_fmt(parent, sizeof parent, "%s/%s", outdir, leaf)) die("invalid readback session");
+            free(leaf);
+            sy_stat_t st;
+            if (sy_lstat(parent, &st) || st.kind != 'd') die("invalid readback directory");
+        } else {
+            if (sy_mkdtemp(outdir, draft ? "draft-rb-" : "readback", parent, sizeof parent)) die("fresh readback output directory");
+            const char *leaf = strrchr(parent, '/') + 1;
+            if (!draft && sy_write_atomic(pointer, leaf, strlen(leaf), 0600)) die("readback session save");
+        }
+        if (cx_fmt(nout, sizeof nout, "%s/result", parent)) die("readback result path");
+        np_buf transcript = {0};
+        long at = 0, ll;
+        const char *line;
+        int phases = 0;
+        rc = 0;
+        char hdr[512];
+        if (cx_fmt(hdr, sizeof hdr, "# %s-readback tag=%s version=%s commit=%s CAND_SUMS_SHA=%s REMOTE_ASSET_COUNT=%d\n",
+                   kind, cand.tag, cand.version, cand.commit, cand.sha[6], rcand_upload_count(&cand))) die("readback header");
+        np_puts(&transcript, hdr);
+        while (!rc && line_next(plan, tlen(plan), &at, &line, &ll)) {
+            char name[64], log[4600];
+            if (ll < 1 || ll >= sizeof name || cx_fmt(name, sizeof name, "%.*s", (int)ll, line) ||
+                strspn(name, "abcdefghijklmnopqrstuvwxyz-") != (size_t)ll ||
+                cx_fmt(log, sizeof log, "%s/%s.log", parent, name)) die("invalid readback phase");
+            rb[10] = name;
+            show(rb, "RUN");
+            long start = sy_now_ms();
+            rc = run_to(rb, 55, log);
+            sy_printf("RUN\t%d\treadback\tphase=%s\tattempt=%d\tms=%ld\trc=%d\n", cur_step, name, attempt+1, sy_now_ms()-start, rc);
+            if (!rc) {
+                long len;
+                char *chunk = slurp(log, &len);
+                if (!chunk) die("missing readback output");
+                np_put(&transcript, chunk, len);
+                free(chunk);
+                phases++;
+            }
+        }
+        if (!rc) {
+            char final[5200];
+            if (cx_fmt(final, sizeof final, "C47_1_READBACK PASS expected_draft=%s tag=%s version=%s commit=%s output=%s\n",
+                       rb[8], cand.tag, cand.version, cand.commit, nout)) die("readback verdict length");
+            size_t len = strlen(final);
+            if (phases != 11 || transcript.n < len || memcmp(transcript.p+transcript.n-len, final, len)) rc = 1;
+        }
+        if (cx_write(transcript_path, transcript.p, transcript.n)) die("readback transcript");
+        free(transcript.p);
+        if (rc != 124) break; /* retry only the documented timeout, once */
+    }
+    return rc;
+}
+
 static void step_readback(void) {
-    char fresh[4500], p[4800], hex[65], o[400], nout[4500]; long sn; char *s; int rc = -1, attempt;
+    char fresh[4500], p[4800], hex[65], o[400], nout[4500]; long sn; char *s;
     int ei;
     char *dl[] = {"gh", "-R", REPO, "release", "download", cand.tag, "-D", fresh, "--clobber", 0};
     char *rb[] = {"sh", checkout_product, "release/tools/c47-1-readback.cx", "--", here, "release/candidate.tsv", nout, baseline, "false","--step",0,"--resume",0};
@@ -2406,47 +2495,7 @@ static void step_readback(void) {
     gate_pass("PUBLIC_SHA", hex);
     warm_note();
     cx_fmt(p, sizeof p, "%s/public-readback.txt", evdir);
-    char *list[]={rb[0],rb[1],rb[2],"--","--list-steps",0};
-    char plan[400],pointer[4600],parent[4400];
-    if(run(list,55,plan,sizeof plan) || !plan[0])refuse("READBACK","missing readback plan");
-    if(cx_fmt(pointer,sizeof pointer,"%s/readback-%s.active",outdir,cand.sha[6]))die("readback session path");
-    for (attempt = 0; attempt < 2 && rc != 0; attempt++) {
-        if(!attempt && from_step>=6 && sy_exists(pointer)==1){
-            char *leaf=slurp(pointer,&sn);
-            if(!leaf || sn!=16 || memcmp(leaf,"readback",8) || strspn(leaf+8,"abcdefghijklmnopqrstuvwxyz0123456789")!=8 ||
-               cx_fmt(parent,sizeof parent,"%s/%s",outdir,leaf))die("invalid readback session");
-            free(leaf);
-            sy_stat_t st;if(sy_lstat(parent,&st) || st.kind!='d')die("invalid readback directory");
-        }else{
-            if(sy_mkdtemp(outdir,"readback",parent,sizeof parent))die("fresh readback output directory");
-            const char *leaf=strrchr(parent,'/')+1;
-            if(sy_write_atomic(pointer,leaf,strlen(leaf),0600))die("readback session save");
-        }
-        if(cx_fmt(nout,sizeof nout,"%s/result",parent))die("readback result path");
-        np_buf transcript={0};long at=0,ll;const char *line;rc=0;
-        { char hdr[512];
-          if(!cx_fmt(hdr,sizeof hdr,"# public-readback tag=%s version=%s commit=%s CAND_SUMS_SHA=%s REMOTE_ASSET_COUNT=%d\n",
-                     cand.tag,cand.version,cand.commit,cand.sha[6],rcand_upload_count(&cand)))
-              np_puts(&transcript,hdr); }
-        while(!rc && line_next(plan,tlen(plan),&at,&line,&ll)){
-            char name[64],log[4600];
-            if(ll<1 || ll>=sizeof name || cx_fmt(name,sizeof name,"%.*s",(int)ll,line) || strspn(name,"abcdefghijklmnopqrstuvwxyz-")!=(size_t)ll ||
-               cx_fmt(log,sizeof log,"%s/%s.log",parent,name))die("invalid readback phase");
-            rb[10]=name;show(rb,"RUN");long start=sy_now_ms();
-            rc=run_to(rb,55,log);
-            sy_printf("RUN\t%d\treadback\tphase=%s\tattempt=%d\tms=%ld\trc=%d\n",cur_step,name,attempt+1,sy_now_ms()-start,rc);
-            if(!rc){long len;char *chunk=slurp(log,&len);if(!chunk)die("missing readback output");np_put(&transcript,chunk,len);free(chunk);}
-        }
-        if(!rc){
-            char final[5200];
-            if(cx_fmt(final,sizeof final,"C47_1_READBACK PASS expected_draft=false tag=%s version=%s commit=%s output=%s\n",cand.tag,cand.version,cand.commit,nout))die("readback verdict length");
-            size_t len=strlen(final);
-            if(transcript.n<len || memcmp(transcript.p+transcript.n-len,final,len))rc=1;
-        }
-        if(cx_write(p,transcript.p?transcript.p:"",transcript.n))die("readback transcript");
-        free(transcript.p);
-        if (rc != 124) break;   /* only the documented outer timeout is retried, once */
-    }
+    int rc = full_readback(0, p);
     { long n; char *t = slurp(p, &n); np_buf b = {0}; now_text();
       cx_fmt(o, sizeof o, "# c47-1-readback (public) %s via release-exec; rc=%d\n", timebuf, rc);
       np_puts(&b, o); if (t) scrub_home_put(&b, t, n);
