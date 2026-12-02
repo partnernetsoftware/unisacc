@@ -112,10 +112,22 @@ static void image_key_cases(const char *product,const char *helper){
     }
     free(bytes);if(sy_remove_all(dir))die("image key cleanup");
 }
+/* The Linux signal fixture is the nearest subreaper for its killed launch.
+ * Wait only for that launch's group, within its original deadline. */
+static void reap_killed_launch(int pgid, long until) {
+    for (;;) {
+        int rc = waitpid(-pgid, 0, WNOHANG);
+        if (rc < 0 && errno == ECHILD) return;
+        if ((rc < 0 && errno != EINTR) || sy_now_ms() >= until) die("reap killed launch group");
+        if (!rc) sy_sleep_ms(1);
+    }
+}
+
 static void private_signals(const char *ape_path,const char *helper){
     char home[4400],dir[4400],cb[4400],shim[4400],stage[4400],lease[4400],fifo[4400],gate[4400],release[4400];
     char h[8800],x[8800],t[8800],route[8800],ready[8800],go[8800];
     if(sy_mkdtemp(sy_tmpdir(),"ape-signals-",home,sizeof home))die("signal home");
+    if(sy_child_subreaper())die("signal fixture subreaper");
     path(cb,sizeof cb,home,"cache");make(cb);path(dir,sizeof dir,cb,"unisacc");make(dir);
     path(shim,sizeof shim,home,"ln");if(sy_symlink(helper,shim))die("signal ln fault");
     path(shim,sizeof shim,home,"gzip");if(sy_symlink(helper,shim))die("signal gzip gate");
@@ -131,14 +143,16 @@ static void private_signals(const char *ape_path,const char *helper){
     for(int i=0;i<4;i++){
         char *env[]={h,x,t,route,i==2?ready:0,i==2?go:0,0};
         sy_spawn_t o;sy_child_t c;sy_exit_t st;sy_spawn_init(&o);
-        o.env=env;o.argv=i==2?ordinary:i==3?stubborn:blocking;o.deadline_ms=6000;
+        o.env=env;o.argv=i==2?ordinary:i==3?stubborn:blocking;o.pgroup=-1;o.deadline_ms=6000;
         if(sy_proc_spawn(&o,&c))die("signal spawn");int pid=c.pid,present=0,marker=0;
+        long until=c.deadline_at_ms;
         for(long end=sy_now_ms()+2400;sy_now_ms()<end;sy_sleep_ms(10)){
             present=inspect_stage(dir,pid,stage);if(!present)continue;
             path(lease,sizeof lease,stage,".user");marker=exists(i==2?gate:i==3?release:lease);if(marker)break;
         }
         int sent=i==2?!sy_proc_kill(&c,signals[i]):!sy_signal(pid,signals[i]);
         int rc=sy_proc_wait(&c,&st);sy_proc_close(&c);
+        if(i==2&&sent)reap_killed_launch(pid,until);
         int left=inspect_stage(dir,pid,stage);
         ck(present&&marker&&sent&&!rc&&!st.timed_out&&sy_exit_code(&st)==128+signals[i]&&left==(i==2),
            i==0?"TERM reaches private child and removes stage":i==1?"INT reaches private child and removes stage":
