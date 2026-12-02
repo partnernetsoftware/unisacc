@@ -697,8 +697,16 @@ static int accept_reply_complete(const char *s) {
 
 static int accept_resident(const char *socket, sy_deadline_t d, long lease_until) {
     if (sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-timeout");
-    int fd = sy_unix_connect(socket, d);
-    if (fd == -ENOENT || fd == -ECONNREFUSED) return refuse("accept-tree-instance-unavailable");
+    int fd;
+    for (;;) {
+        fd = sy_unix_connect(socket, d);
+        if (fd != -ENOENT && fd != -ECONNREFUSED) break;
+        long left = sy_deadline_left(&d);
+        if (left <= 0) return refuse("accept-tree-instance-unavailable");
+        /* The orchestrator owns restart. Wait on the same socket and deadline. */
+        sy_sleep_ms(left < 50 ? left : 50);
+        if (sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-unavailable");
+    }
     if (fd == -ETIMEDOUT) return refuse("accept-tree-instance-timeout");
     if (fd < 0) return refuse("accept-tree-instance-unverified");
     static const char request[] = "accept-list\n";
@@ -733,8 +741,8 @@ static int accept_deadline(long *deadline, long now) {
     return now < *deadline;
 }
 
-/* Instance preparation belongs to the orchestrator. The supervisor only
-   reads leases, with one wall-clock deadline for all resumed windows. */
+/* Instance preparation and restart belong to the orchestrator. The supervisor
+   waits within the lease request deadline and keeps the original run deadline. */
 static int accept_entry(long *deadline) {
     if (!accept_deadline(deadline, sy_wall_s())) return refuse("prerun-deadline");
     return accept_resident_lease(*deadline);
@@ -1169,12 +1177,17 @@ static void prior_fixture(int *failed) {
     previous_public_sha = 0;
 }
 
-typedef struct { int listener; const char *reply; } AcceptPeer;
+typedef struct { int listener; const char *reply; const char *late_socket; } AcceptPeer;
 
 static int accept_peer(void *opaque) {
     AcceptPeer *peer = (AcceptPeer *)opaque;
     static const char request[] = "accept-list\n";
     char got[sizeof request - 1];
+    if (peer->late_socket) {
+        sy_sleep_ms(150);
+        peer->listener = sy_unix_listen(peer->late_socket, 1);
+        if (peer->listener < 0) return 1;
+    }
     int fd = sy_tcp_accept_from(peer->listener, sy_deadline_in(1800), 0);
     sy_close(peer->listener);
     if (fd < 0) return 1;
@@ -1191,12 +1204,12 @@ static int accept_peer(void *opaque) {
     return ok ? 0 : 1;
 }
 
-static int accept_exchange_fixture(const char *reply, long until, int want_rc) {
+static int accept_exchange_fixture(const char *reply, long until, int want_rc, int delayed) {
     char dir[100], socket[100];
-    if (sy_mkdtemp("/tmp", "pr-lease-", dir, sizeof dir)) return 0;
+    if (sy_mkdtemp(sy_tmpdir(), "pr-lease-", dir, sizeof dir)) return 0;
     if (cx_fmt(socket, sizeof socket, "%s/sock", dir)) { (void)sy_remove_all(dir); return 0; }
-    AcceptPeer peer = {sy_unix_listen(socket, 1), reply};
-    int pipes[2], pid = peer.listener < 0 ? -1 : sy_fork_session(accept_peer, &peer, pipes);
+    AcceptPeer peer = {delayed ? -1 : sy_unix_listen(socket, 1), reply, delayed ? socket : 0};
+    int pipes[2], pid = delayed || peer.listener >= 0 ? sy_fork_session(accept_peer, &peer, pipes) : -1;
     if (peer.listener >= 0) sy_close(peer.listener);
     int rc = -1, waited = -1;
     if (pid > 0) {
@@ -1319,7 +1332,7 @@ static int self_test(void) {
     int missing_instance = 0;
     if (!cx_fmt(no_socket, sizeof no_socket, "%s/missing.sock", out) && sy_exists(no_socket) == 0) {
         long t0 = sy_now_ms();
-        int res = accept_resident(no_socket, sy_deadline_in(12000), need);
+        int res = accept_resident(no_socket, sy_deadline_in(250), need);
         long t1 = sy_now_ms();
         missing_instance = res == 2 && t0 >= 0 && t1 >= t0 && t1 - t0 < 15000 && sy_exists(no_socket) == 0;
     }
@@ -1329,13 +1342,15 @@ static int self_test(void) {
     int wire_ok = !cx_fmt(lease, sizeof lease,
         "OK\taccept-trees\tn=1\nACCEPT_TREE\tid=fixture\towner=fixture\tcommit=%s\tworktree=%s"
         "\texpires_in_s=61\texpires_ts=%ld\treadonly=dac-guarded\tstate=active\n", rev, root, need + 1);
-    fixture_result("accept-tree-real-socket-lease", wire_ok && accept_exchange_fixture(lease, need, 0), &failed);
+    fixture_result("accept-tree-real-socket-lease", wire_ok && accept_exchange_fixture(lease, need, 0, 0), &failed);
+    fixture_result("accept-tree-delayed-instance-keeps-lease",
+                   wire_ok && accept_exchange_fixture(lease, need, 0, 1), &failed);
     fixture_result("accept-tree-real-socket-short-lease-refused",
-                   wire_ok && accept_exchange_fixture(lease, need + 2, 2), &failed);
+                   wire_ok && accept_exchange_fixture(lease, need + 2, 2, 0), &failed);
     int truncated = wire_ok && strlen(lease) > 1;
     if (truncated) lease[strlen(lease) - 1] = 0;
     fixture_result("accept-tree-truncated-response-refused",
-                   truncated && accept_exchange_fixture(lease, need, 2), &failed);
+                   truncated && accept_exchange_fixture(lease, need, 2, 0), &failed);
     fixture_result("accept-tree-wire-row-count-enforced",
         accept_reply_complete("OK\taccept-trees\tn=1\nACCEPT_TREE\tstate=active\n") &&
         !accept_reply_complete("OK\taccept-trees\tn=2\nACCEPT_TREE\tstate=active\n"), &failed);
