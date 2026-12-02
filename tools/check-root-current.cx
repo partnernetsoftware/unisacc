@@ -30,6 +30,12 @@ typedef struct {
 static int g_pass, g_fail;
 static int g_from = 0, g_count = -1;
 static char g_cwd[4096];
+static char g_current_cmd[4400] = "cx tools/root-current.cx --";
+static char g_current_sh_cmd[4400] = "sh ./unisacc.com tools/root-current.cx --"; /* lint:allow R1 direct fixture launcher */
+static char g_chain_cmd[4400] = "cx tools/chain-ready.cx --";
+static char g_status_cmd[4400] = "cx tools/status.cx --";
+static const char *g_current_tool;
+static char g_nested_cwd[512];
 static ccrc_res r;
 
 static void res_free(ccrc_res *rp) {
@@ -160,8 +166,9 @@ static int prepare_alt_tree(const char *dir, const char *tag, const char *find_s
 
 static int start_crc_job(ccrc_job *jb, const char *tool_dir, const char *repo, const char *rroot, const char *extra) {
     char cmd[4096];
-    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && cx tools/root-current.cx -- --repo '%s' --root '%s'%s%s",
-               tool_dir, repo, rroot, (extra && extra[0]) ? " " : "", extra ? extra : "")) return -1;
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && %s --repo '%s' --root '%s'%s%s",
+               tool_dir, tx_eqz(tool_dir, g_cwd) ? g_current_cmd : "cx tools/root-current.cx --",
+               repo, rroot, (extra && extra[0]) ? " " : "", extra ? extra : "")) return -1;
     return job_start(jb, cmd);
 }
 
@@ -205,6 +212,35 @@ static int pred_missing_tag_fails_closed(const char *tool_dir, const char *repo,
     res_free(&r); return ok;
 }
 
+static int prepared_cmd(char *dest, size_t cap, const char *path) {
+    return path[0] != '/' || strchr(path, '\'') || sy_is_reg(path) != 1 ||
+           cx_fmt(dest, cap, "'%s'", path);
+}
+
+/* Both real callers resolve ./unisacc.com from cwd. Supply the prepared sibling
+   only in this fixture cwd, without adding a binary override to the release gate. */
+static int prepare_nested_cwd(const char *dir) {
+    char path[1024], script[4600];
+    if (cx_fmt(g_nested_cwd, sizeof g_nested_cwd, "%s/native", dir) ||
+        sy_mkdir(g_nested_cwd, 0700) ||
+        cx_fmt(path, sizeof path, "%s/tools", g_nested_cwd)) return -1;
+    char tools[4400];
+    if (cx_fmt(tools, sizeof tools, "%s/tools", g_cwd) || sy_symlink(tools, path) ||
+        cx_fmt(path, sizeof path, "%s/unisacc.com", g_nested_cwd) ||
+        cx_fmt(script, sizeof script,
+               "test \"$1\" = tools/root-current.cx && test \"$2\" = -- || exit 2\n"
+               "shift 2\nexec '%s' \"$@\"\n", g_current_tool)) return -1;
+    return cx_write(path, script, tx_len(script, sizeof script));
+}
+
+static int nested_cmd(char *cmd, size_t cap, const char *tool,
+                      const char *flags, const char *repo, const char *root) {
+    const char *cwd = g_nested_cwd[0] ? g_nested_cwd : g_cwd;
+    if (repo) return cx_fmt(cmd, cap, "cd '%s' && %s %s --repo '%s' --root '%s'",
+                            cwd, tool, flags, repo, root);
+    return cx_fmt(cmd, cap, "cd '%s' && %s %s --root '%s' 2>&1", cwd, tool, flags, root);
+}
+
 int main(int argc, char **argv) {
     int no_mut = 0;
     for (int a = 1; a < argc; a++) {
@@ -221,6 +257,14 @@ int main(int argc, char **argv) {
             g_from = (int)f64;
             g_count = (int)c64;
             a += 2;
+        } else if (tx_eqz(argv[a], "--root-current-tool") && a + 1 < argc) {
+            g_current_tool = argv[++a];
+            if (prepared_cmd(g_current_cmd, sizeof g_current_cmd, g_current_tool) ||
+                prepared_cmd(g_current_sh_cmd, sizeof g_current_sh_cmd, g_current_tool)) return 2;
+        } else if (tx_eqz(argv[a], "--chain-ready-tool") && a + 1 < argc) {
+            if (prepared_cmd(g_chain_cmd, sizeof g_chain_cmd, argv[++a])) return 2;
+        } else if (tx_eqz(argv[a], "--status-tool") && a + 1 < argc) {
+            if (prepared_cmd(g_status_cmd, sizeof g_status_cmd, argv[++a])) return 2;
         } else {
             printf("FAIL\tbad-arg\t%s\n", argv[a]);
             return 2;
@@ -229,6 +273,12 @@ int main(int argc, char **argv) {
     if (sy_realpath(".", g_cwd, sizeof g_cwd) < 0) return 2;
     char dir[512];
     if (sy_mkdtemp(sy_tmpdir(), "check-rcur-", dir, sizeof dir) != 0) return 2;
+    /* An outer image needs the matching inner image, and the two outer images are prepared together. */
+    int nested = g_chain_cmd[0] == '\'' || g_status_cmd[0] == '\'';
+    if (nested && (!g_current_tool || g_chain_cmd[0] != '\'' || g_status_cmd[0] != '\'' || prepare_nested_cwd(dir))) {
+        printf("FAIL\tprepare-root-current-fixture\n");
+        return 2;
+    }
 
     char repo[1024], rroot[1024], cmd[8192];
     cx_fmt(repo, sizeof repo, "%s/repo", dir);
@@ -283,11 +333,11 @@ int main(int argc, char **argv) {
         int s1 = -1, s2 = -1, s3 = -1;
         if (r1) s1 = start_crc_job(&j1, g_cwd, repo, rroot, "");
         if (r2) {
-            cx_fmt(cmd, sizeof cmd, "cx tools/chain-ready.cx -- --only 24-root-current --repo '%s' --root '%s'", repo, rroot);
+            if (nested_cmd(cmd, sizeof cmd, g_chain_cmd, "--only 24-root-current", repo, rroot)) return 2;
             s2 = job_start(&j2, cmd);
         }
         if (r3) {
-            cx_fmt(cmd, sizeof cmd, "cx tools/status.cx -- --fast --no-fetch --section root --root '%s' 2>&1", repo);
+            if (nested_cmd(cmd, sizeof cmd, g_status_cmd, "--fast --no-fetch --section root", 0, repo)) return 2;
             s3 = job_start(&j3, cmd);
         }
         if (r1) {
@@ -302,7 +352,7 @@ int main(int argc, char **argv) {
         }
         if (r3) {
             if (s3 == 0) { job_wait(&j3); r = j3.res; } else { mm_fill(&r, sizeof r, 0, sizeof r); r.rc = -1; }
-            ck(has(&r, "root\tcurrent\t"), "status-section-root-emits-row");
+            ck(r.rc == 0 && has(&r, "root\tcurrent\tROOT_CURRENT RED reason=root-missing"), "status-section-root-emits-row");
             res_free(&r);
         }
     }
@@ -311,8 +361,8 @@ int main(int argc, char **argv) {
     if (in_range(4)) {
         cx_fmt(cmd, sizeof cmd,
             "sh '%s/seed_root.sh' '%s/ape_012_badsha' '%s' '0123456789012345678901234567890123456789' && "
-            "cx tools/root-current.cx -- --repo '%s' --root '%s'",
-            dir, dir, rroot, repo, rroot);
+            "%s --repo '%s' --root '%s'",
+            dir, dir, rroot, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "ROOT_CURRENT\tRED\treason=sha-mismatch\texpect=0.1.2") && has(&r, "actual=0.1.2"),
            "red-same-version-wrong-sha"); res_free(&r);
@@ -320,8 +370,8 @@ int main(int argc, char **argv) {
 
     /* 5. Symlink root binary refused */
     if (in_range(5)) {
-        cx_fmt(cmd, sizeof cmd, "rm -f '%s/unisacc.com' && ln -s '%s/ape_012' '%s/unisacc.com' && cx tools/root-current.cx -- --repo '%s' --root '%s'",
-               rroot, dir, rroot, repo, rroot);
+        cx_fmt(cmd, sizeof cmd, "rm -f '%s/unisacc.com' && ln -s '%s/ape_012' '%s/unisacc.com' && %s --repo '%s' --root '%s'",
+               rroot, dir, rroot, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "ROOT_CURRENT\tRED\treason=root-not-regular"), "negative-symlink-root-refused"); res_free(&r);
     }
@@ -335,8 +385,8 @@ int main(int argc, char **argv) {
             "sha256sum '%s/ape_012' | awk '{print $1}' >> release/evidence/0.1.2/public-readback.txt && "
             "printf 'READBACK_SHA unisacc.com aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n' >> release/evidence/0.1.2/public-readback.txt && "
             "git add release/evidence/0.1.2/public-readback.txt && git commit -qm rbconflict && git tag -f -a -m v0.1.2 v0.1.2 && "
-            "cd '%s' && cx tools/root-current.cx -- --repo '%s' --root '%s'",
-            rroot, dir, dir, rroot, repo, dir, g_cwd, repo, rroot);
+            "cd '%s' && %s --repo '%s' --root '%s'",
+            rroot, dir, dir, rroot, repo, dir, g_cwd, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "reason=expected-sha-conflict"), "red-readback-duplicate-conflict"); res_free(&r);
     }
@@ -350,21 +400,21 @@ int main(int argc, char **argv) {
         run_sh(cmd, &r); res_free(&r);
     }
     if (in_range(7)) {
-        cx_fmt(cmd, sizeof cmd, "cx tools/root-current.cx -- --repo '%s' --root '%s'", repo, rroot);
+        cx_fmt(cmd, sizeof cmd, "%s --repo '%s' --root '%s'", g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 0 && has(&r, "ROOT_CURRENT\tPASS\texpect=0.1.2"), "green-matching-root-passes"); res_free(&r);
     }
 
     if (in_range(8)) {
-        cx_fmt(cmd, sizeof cmd, "cx tools/chain-ready.cx -- --only 24-root-current --repo '%s' --root '%s'", repo, rroot);
+        if (nested_cmd(cmd, sizeof cmd, g_chain_cmd, "--only 24-root-current", repo, rroot)) return 2;
         run_sh(cmd, &r);
         ck(r.rc == 0 && has(&r, "24-root-current\tPASS") && has(&r, "READY\tyes"), "chain-ready-24-green-ready-yes"); res_free(&r);
     }
 
     /* B2 companion & symlinked --root directory adversarial negatives on otherwise matching 0.1.2 root */
     if (in_range(9)) {
-        cx_fmt(cmd, sizeof cmd, "ln -sfn '%s' '%s/root_link' && cx tools/root-current.cx -- --repo '%s' --root '%s/root_link'",
-               rroot, dir, repo, dir);
+        cx_fmt(cmd, sizeof cmd, "ln -sfn '%s' '%s/root_link' && %s --repo '%s' --root '%s/root_link'",
+               rroot, dir, g_current_cmd, repo, dir);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "reason=root-dir-symlink"), "b2-symlink-root-dir-refused"); res_free(&r);
     }
@@ -379,8 +429,8 @@ int main(int argc, char **argv) {
         cx_fmt(cmd, sizeof cmd,
             "ln -sf /nonexistent '%s/unisacc.com.build.json' && "
             "printf '0000000000000000000000000000000000000000000000000000000000000000\\t10\\tunisacc.com\\n' > '%s/unisacc.com.ape.sha256' && "
-            "cx tools/root-current.cx -- --repo '%s' --root '%s' --no-candidate-ahead",
-            rroot, rroot, repo, rroot);
+            "%s --repo '%s' --root '%s' --no-candidate-ahead",
+            rroot, rroot, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "ROOT_CURRENT\tRED\treason="), "b2-dangling-bjson-and-bad-sha-record-refused"); res_free(&r);
     }
@@ -391,8 +441,8 @@ int main(int argc, char **argv) {
             "S12=$(sha256sum '%s/ape_012' | awk '{print $1}') && B12=$(wc -c < '%s/ape_012' | tr -d ' ') && "
             "printf '%%s\\t%%s\\tunisacc.com\\n' \"$S12\" \"$B12\" > '%s/unisacc.com.ape.sha256' && "
             "printf '{\\n  \"bytes\": 10,\\n  \"commit\": \"0123456789012345678901234567890123456789\",\\n  \"product_kind\": \"ape1\",\\n  \"product_digest\": \"0000000000000000000000000000000000000000000000000000000000000000\"\\n}\\n' > '%s/unisacc.com.build.json' && "
-            "cx tools/root-current.cx -- --repo '%s' --root '%s' --no-candidate-ahead",
-            rroot, dir, dir, rroot, rroot, repo, rroot);
+            "%s --repo '%s' --root '%s' --no-candidate-ahead",
+            rroot, dir, dir, rroot, rroot, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "reason=root-build-json-digest-mismatch"), "b2-stale-build-json-digest-refused"); res_free(&r);
     }
@@ -403,8 +453,8 @@ int main(int argc, char **argv) {
             "S12=$(sha256sum '%s/ape_012' | awk '{print $1}') && B12=$(wc -c < '%s/ape_012' | tr -d ' ') && "
             "printf '%%s\\t%%s\\tunisacc.com\\n' \"$S12\" \"$B12\" > '%s/unisacc.com.ape.sha256' && "
             "printf '{\\n  \"bytes\": %%s,\\n  \"commit\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\\n  \"product_kind\": \"ape1\",\\n  \"product_digest\": \"%%s\"\\n}\\n' \"$B12\" \"$S12\" > '%s/unisacc.com.build.json' && "
-            "sh ./unisacc.com tools/root-current.cx -- --repo '%s' --root '%s'",
-            rroot, dir, dir, rroot, rroot, repo, rroot);
+            "%s --repo '%s' --root '%s'",
+            rroot, dir, dir, rroot, rroot, g_current_sh_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "reason=root-build-json-commit-mismatch"), "b2-stale-build-json-commit-refused"); res_free(&r);
     }
@@ -417,7 +467,7 @@ int main(int argc, char **argv) {
 
     /* 8. Missing published tag (partial) MUST fail closed */
     if (in_range(14)) {
-        cx_fmt(cmd, sizeof cmd, "git -C '%s' tag -d v0.1.2 >/dev/null && cx tools/root-current.cx -- --repo '%s' --root '%s'", repo, repo, rroot);
+        cx_fmt(cmd, sizeof cmd, "git -C '%s' tag -d v0.1.2 >/dev/null && %s --repo '%s' --root '%s'", repo, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "reason=published-version-missing-tag\tmissing=0.1.2"), "missing-partial-tag-fails-closed"); res_free(&r);
     }
@@ -441,8 +491,8 @@ int main(int argc, char **argv) {
             "set -e; cp -a '%s' '%s'; cd '%s'; "
             "GIT_COMMITTER_DATE='2026-11-25T12:00:00+0800' git tag -f -a -m v0.1.1 v0.1.1 HEAD~1; "
             "GIT_COMMITTER_DATE='2026-11-25T12:00:00+0800' git tag -f -a -m v0.1.2 v0.1.2 HEAD; "
-            "cd '%s'; cx tools/root-current.cx -- --repo '%s' --root '%s'",
-            repo, repo_tie, repo_tie, g_cwd, repo_tie, rroot);
+            "cd '%s'; %s --repo '%s' --root '%s'",
+            repo, repo_tie, repo_tie, g_cwd, g_current_cmd, repo_tie, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 0 && has(&r, "ROOT_CURRENT\tPASS\texpect=0.1.2"), "same-second-tiebreak-picks-descendant"); res_free(&r);
     }
@@ -471,14 +521,14 @@ int main(int argc, char **argv) {
         res_free(&r);
     }
     if (in_range(18)) {
-        cx_fmt(cmd, sizeof cmd, "sh '%s/seed_root.sh' '%s/ape_010' '%s' '' && cx tools/root-current.cx -- --repo '%s' --root '%s'",
-               dir, dir, rroot, repo_tag, rroot);
+        cx_fmt(cmd, sizeof cmd, "sh '%s/seed_root.sh' '%s/ape_010' '%s' '' && %s --repo '%s' --root '%s'",
+               dir, dir, rroot, g_current_cmd, repo_tag, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "expect=0.0.105\t") && has(&r, "actual=0.1.0"), "slot-order-trap-picks-latest-tag-time-not-slot"); res_free(&r);
     }
     if (in_range(19)) {
-        cx_fmt(cmd, sizeof cmd, "sh '%s/seed_root.sh' '%s/ape_105' '%s' '' && cx tools/root-current.cx -- --repo '%s' --root '%s'",
-               dir, dir, rroot, repo_tag, rroot);
+        cx_fmt(cmd, sizeof cmd, "sh '%s/seed_root.sh' '%s/ape_105' '%s' '' && %s --repo '%s' --root '%s'",
+               dir, dir, rroot, g_current_cmd, repo_tag, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 0 && has(&r, "ROOT_CURRENT\tPASS\texpect=0.0.105"), "slot-order-trap-green-when-latest-tag-installed"); res_free(&r);
     }
@@ -487,8 +537,8 @@ int main(int argc, char **argv) {
     if (in_range(20)) {
         cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git checkout -q -b wt011 HEAD~1 && sh '%s/seed_root.sh' '%s/ape_011' '%s' '' && "
-            "cd '%s' && cx tools/root-current.cx -- --repo '%s' --root '%s'",
-            repo, dir, dir, rroot, g_cwd, repo, rroot);
+            "cd '%s' && %s --repo '%s' --root '%s'",
+            repo, dir, dir, rroot, g_cwd, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "expect=0.1.2\t") && has(&r, "actual=0.1.1"), "worktree-lagging-reads-main-version-seq"); res_free(&r);
     }
@@ -506,7 +556,7 @@ int main(int argc, char **argv) {
     if (in_range(21)) ck(pred_empty_cand_red(g_cwd, repo, rroot), "b3-empty-candidate-marker-refused");
 
     if (in_range(22)) {
-        cx_fmt(cmd, sizeof cmd, "cx tools/chain-ready.cx -- --only 24-root-current --repo '%s' --root '%s'", repo, rroot);
+        if (nested_cmd(cmd, sizeof cmd, g_chain_cmd, "--only 24-root-current", repo, rroot)) return 2;
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "24-root-current\tFAIL") && has(&r, "READY\tno"), "b3-empty-candidate-blocks-gate24"); res_free(&r);
     }
@@ -523,8 +573,8 @@ int main(int argc, char **argv) {
             "S13=$(sha256sum '%s/ape_013' | awk '{print $1}'); B13=$(wc -c < '%s/ape_013' | tr -d ' '); "
             "C13='fedcba9876543210fedcba9876543210fedcba98'; "
             "printf 'CANDIDATE\\trev='\"$C13\"'\\tsha='\"$S13\"'\\tbytes='\"$B13\"'\\tversion=0.1.3\\tsource=%s\\tnot=PUBLISHED\\n' > '%s/unisacc.com.candidate.tsv' && "
-            "cx tools/root-current.cx -- --repo '%s' --root '%s'",
-            dir, dir, dir, rroot, repo, rroot);
+            "%s --repo '%s' --root '%s'",
+            dir, dir, dir, rroot, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         if (in_range(23)) ck(r.rc == 1 && has(&r, "reason=candidate-marker-invalid"), "b3-candidate-missing-in-candidate-tsv-refused");
         res_free(&r);
@@ -537,15 +587,15 @@ int main(int argc, char **argv) {
             "if [ \"$(git log -1 --format=%%s)\" != \"cand013\" ]; then "
             "printf 'org/r\\tv0.1.3\\t'\"$C13\"'\\t0.1.3\\tw\\tv0.1.3\\t0\\tunisacc.com\\t'\"$Z64\"'\\tp\\t'\"$Z64\"'\\tw\\t'\"$Z64\"'\\tr\\t'\"$Z64\"'\\tb\\t'\"$Z64\"'\\t-\\t-\\ts\\t'\"$Z64\"'\\n' >> release/candidate.tsv && "
             "git add release/candidate.tsv && git commit -qm cand013; fi && "
-            "cd '%s' && cx tools/root-current.cx -- --repo '%s' --root '%s'",
-            repo, g_cwd, repo, rroot);
+            "cd '%s' && %s --repo '%s' --root '%s'",
+            repo, g_cwd, g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         if (in_range(24)) ck(r.rc == 0 && has(&r, "ROOT_CURRENT\tPASS") && has(&r, "WARN=candidate-root-ahead"), "candidate-ahead-pass-with-warn");
         res_free(&r);
     }
 
     if (in_range(25)) {
-        cx_fmt(cmd, sizeof cmd, "cx tools/root-current.cx -- --repo '%s' --root '%s' --no-candidate-ahead", repo, rroot);
+        cx_fmt(cmd, sizeof cmd, "%s --repo '%s' --root '%s' --no-candidate-ahead", g_current_cmd, repo, rroot);
         run_sh(cmd, &r);
         ck(r.rc == 1 && has(&r, "reason=candidate-root-ahead-disallowed"), "no-candidate-ahead-refuses-candidate-root"); res_free(&r);
     }
