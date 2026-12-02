@@ -480,8 +480,10 @@ static void fc_first_match_line(const char *buf, size_t n, const char *tok1, con
     }
 }
 
-/* Gate (d): No DEFERRED escape for genall in build/deferred-gates.tsv or git-common-dir anchor */
-static int fc_scan_deferred_file_no_genall(const char *path, char *detail, size_t cap) {
+/* Gate (d): No DEFERRED escape for genall in build/deferred-gates.tsv or git-common-dir anchor.
+ * Only rows whose canonical top equals abs_repo are judged; foreign-top rows are skipped after
+ * structural validation so lane-merge integrator-derived rows do not block another checkout. */
+static int fc_scan_deferred_file_no_genall(const char *path, const char *abs_repo, char *detail, size_t cap) {
     sy_stat_t st;
     if (sy_lstat(path, &st) != 0) {
         int ex = sy_exists(path);
@@ -524,6 +526,17 @@ static int fc_scan_deferred_file_no_genall(const char *path, char *detail, size_
             mm_free(buf);
             cx_fmt(detail, cap, "bad-cols=%d line=%ld path=%s", c, lno, path);
             return -1;
+        }
+        {
+            char rtop[4096], ctop[4096];
+            if (fl[2] <= 0 || fl[2] >= (long)sizeof rtop || f[2][0] != '/') {
+                mm_free(buf);
+                cx_fmt(detail, cap, "bad-top line=%ld path=%s", lno, path);
+                return -1;
+            }
+            mm_copy(rtop, sizeof rtop, f[2], fl[2]); rtop[fl[2]] = 0;
+            const char *cmp_top = (sy_realpath(rtop, ctop, sizeof ctop) > 0) ? ctop : rtop;
+            if (!tx_eqz(cmp_top, abs_repo)) continue;
         }
         int is_def = (fl[0] == 8 && !memcmp(f[0], "DEFERRED", 8));
         int is_ver = (fl[0] == 8 && !memcmp(f[0], "VERIFIED", 8));
@@ -580,12 +593,12 @@ static int fc_check_deferred_no_genall(const char *repo, char *detail, size_t ca
     char abs_repo[4096], dfp[4400], afp[4400], cdir[4200];
     if (sy_realpath(repo, abs_repo, sizeof abs_repo) < 0) return -1;
     if (cx_fmt(dfp, sizeof dfp, "%s/build/deferred-gates.tsv", abs_repo)) return -1;
-    if (fc_scan_deferred_file_no_genall(dfp, detail, cap) != 0) return -1;
+    if (fc_scan_deferred_file_no_genall(dfp, abs_repo, detail, cap) != 0) return -1;
     char *gv[] = {"git", "rev-parse", "--git-common-dir", 0};
     if (fc_git(abs_repo, gv, cdir, sizeof cdir) == 0 && cdir[0]) {
         if (cdir[0] == '/') cx_fmt(afp, sizeof afp, "%s/unisacc-deferred-gates.tsv", cdir);
         else cx_fmt(afp, sizeof afp, "%s/%s/unisacc-deferred-gates.tsv", abs_repo, cdir);
-        if (fc_scan_deferred_file_no_genall(afp, detail, cap) != 0) return -1;
+        if (fc_scan_deferred_file_no_genall(afp, abs_repo, detail, cap) != 0) return -1;
     }
     return 0;
 }
