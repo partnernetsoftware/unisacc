@@ -8,6 +8,7 @@
  * Fixture: a fixed private copy ~/.cache/unisacc/check-precommit-gates/fx-GROUP (git archive HEAD, the working
  * precommit.cx, commit-own.cx and tests/precommit-gates.tsv, unisacc.com symlinked) so the -run compile cache,
  * keyed by path, is reused across runs; a pid lock directory refuses a second concurrent run (rc 2).
+ * The full fixtures start on the work branch master, with main anchored at the base commit.
  * tools/precommit-base.cx in the fixture is precommit.cx at PCG_BASE (the last version before read sets).
  * na:    --gates rows of the table equal the builtin fallback; a table missing a gate row fails closed;
  *        a staging disjoint from every read set prints not_affected=7, no PASS, and the same PRECOMMIT line
@@ -151,7 +152,7 @@ static void setup(const char *group, int prepared) {
                             " && test -s %s/tests/fixtures/precommit-gates/commit-own-base-" PCG_BASE_CO ".cx.txt"
                             " && cp %s/tests/fixtures/precommit-gates/precommit-base-" PCG_BASE ".cx.txt %s/tools/precommit-base.cx"
                             " && cp %s/tests/fixtures/precommit-gates/commit-own-base-" PCG_BASE_CO ".cx.txt %s/tools/commit-own-base.cx"
-                            " && cd %s && ln -s %s/unisacc.com unisacc.com && git init -q && git config user.name pcg && git config user.email pcg@example.invalid"
+                            " && cd %s && ln -s %s/unisacc.com unisacc.com && git init -q --initial-branch=master && git config user.name pcg && git config user.email pcg@example.invalid"
                             " && printf 'tools/commit-own-base.cx" T "regular\\ntools/precommit-base.cx" T "regular\\n' >> tests/tools-compile-sources.tsv"
                             /* the two base copies can push the inventory past a multiple of 8 (1088 -> 1090 needs shard 136):
                                register any shard the fixture inventory now needs, with the exact tools-compile batch contract */
@@ -269,7 +270,8 @@ static void group_reuse(int part) {
 /* toolsreg: a staged new tools/zzt.cx without its tools-compile-sources.tsv row is refused by name; with the row
  * staged it passes; the registry row left unstaged
  * is still refused (the gate judges the staged tables); a staged delete of a registered tool whose row stays is refused by name,
- * with the row removed it passes.  "Passes" means this gate: a bare new tool is still blocked by the cx gate's
+ * with the row removed the work branch is refused and the integrator branch passes. "Passes" means this gate:
+ * a bare new tool is still blocked by the cx gate's
  * new-tool rules (check and batch), which this group does not judge; deletes run no cx gate, so there rc 0. */
 /* PART: 0 = every case (--cases toolsreg, not a batch), 1 = the unregistered add cases (toolsreg-a), 2 = the
  * registered add case (toolsreg-b), 3 = the delete cases (toolsreg-c).  toolsreg-b and toolsreg-c first bring the
@@ -295,11 +297,13 @@ static void group_toolsreg(int part) {
     /* The deletion is a window action. Its generated registry update is an integrator action. */
     if (cx_fmt(sb, sizeof sb,
        " git commit -qm zzt --no-verify; git rm -q tools/zzt.cx; %s CRC=$?; echo CMSG=$(grep -c 'BLOCKED tools-compile registry REFUSE removed" T "tools/zzt.cx' p.out);"
+       " grep -v '^tools/zzt.cx' tests/tools-compile-sources.tsv > tcs.tmp; mv tcs.tmp tests/tools-compile-sources.tsv; git add tests/tools-compile-sources.tsv;"
+       " %s WRC=$?; echo WMSG=$(grep -F -c 'BLOCKED derived-owner-refused branch=master path=tests/tools-compile-sources.tsv derive=tools-compile-inventory owner=integrator' p.out);"
        " work_branch=$(git symbolic-ref --short HEAD) && anchor=$(git rev-parse refs/heads/main) &&"
        " git update-ref refs/heads/main HEAD && git switch -q main || exit 2;"
-       " grep -v '^tools/zzt.cx' tests/tools-compile-sources.tsv > tcs.tmp; mv tcs.tmp tests/tools-compile-sources.tsv; git add tests/tools-compile-sources.tsv; %s DRC=$?; echo DMSG=$(grep -c 'BLOCKED tools' p.out);"
+       " %s DRC=$?; echo DMSG=$(grep -c 'BLOCKED tools' p.out);"
        " git switch -q \"$work_branch\" && git update-ref refs/heads/main \"$anchor\"",
-       pc, pc)) die("script");
+       pc, pc, pc)) die("script");
     if (part == 4) {
         if (cx_fmt(c, sizeof c, PCG_RUN
             "printf 'int main(void) { return 0; }\\n' > tools/zzt.cx; rm -f r1 r2; git add tools/zzt.cx;"
@@ -328,6 +332,7 @@ static void group_toolsreg(int part) {
         ck(has(out, "BRC=") && has(out, "BMSG=0\n") && has(out, "B_PRECOMMIT_GATES") && !has(out, "toolsreg,") && !has(out, ",toolsreg\t"), "toolsreg.added-registered-passes");
     if (part == 0 || part == 3) {
         ck(has(out, "CRC=1\n") && has(out, "CMSG=1\n"), "toolsreg.deleted-still-registered-refused-by-name");
+        ck(has(out, "WRC=1\n") && has(out, "WMSG=1\n"), "toolsreg.work-branch-cannot-update-generated-registry");
         ck(has(out, "DRC=0\n") && has(out, "DMSG=0\n"), "toolsreg.deleted-unregistered-passes");
     }
     if (failed) sy_printf("%s\n", out);
@@ -851,7 +856,7 @@ static int ccx_setup_repo(const char *tmp, char *out, int cap, int warm_tools) {
         "cp '%s/tools/precommit.cx' '%s/repo/tools/precommit.cx' && "
         "cp '%s/tests/precommit-gates.tsv' '%s/repo/tests/precommit-gates.tsv' && "
         "ln -s '%s/unisacc.com' '%s/repo/unisacc.com' && "
-        "cd '%s/repo' && git init -q && git config user.name pcg && git config user.email pcg@e && "
+        "cd '%s/repo' && git init -q --initial-branch=master && git config user.name pcg && git config user.email pcg@e && "
         "git add -A && sh '%s/unisacc.com' '%s/tools/tool-index.cx' -- --tables --root '%s/repo' >/dev/null 2>&1 && "
         "git add build/table-index.tsv && git commit -qm base && git update-ref refs/heads/main HEAD%s && echo PREP_OK",
         tmp, root2, tmp, root2, tmp, root2, tmp, root2, tmp, tmp, root2, root2, tmp, warm)) return -1;
