@@ -681,7 +681,7 @@ static void bt_killed(const char *id, long ms) {
     if (!cx_fmt(ln, sizeof ln, "%ld\t%s\tKILLED\t%ld\t-1\t-\t-\taffected-kill\n", sy_wall_s(), id, ms)) (void)sy_append_file(tp, ln, tx_len(ln, 512), 0644);
 }
 static char outparent[4400];
-static long t_main, start_deadline = 45000, hard_deadline = 54000;
+static long t_main, start_deadline = -1, hard_deadline = -1;
 static int deadline_hook;   /* --start/--hard-deadline-ms 是测试钩子:给了就按给的数,不再按注册预算推导 */
 
 /* the last line of S starting with PREFIX, or 0 */
@@ -2137,8 +2137,13 @@ static int run(int *sel, int nsel, int jobs) {
     while (next < nsel || nrun) {
         sy_pollfd_t fds[2 * MAXJOBS]; int who[2 * MAXJOBS], isout[2 * MAXJOBS], nf = 0;
         long now = sy_now_ms();
+        int window_defer = 0;
         while (nrun < jobs && next < nsel && now - t_main < start_deadline) {
             Batch *B = &batch[sel[next]]; Child *C = &ch[nrun];
+            long need_ms = (B->budget > 0 ? B->budget : (int)lm_get("batch.budget", 0)) * 1000L + 2000L;
+            if (!deadline_hook && now + need_ms > window_end && (next > 0 || now >= window_end)) {
+                window_defer = 1; break;
+            }
             const char *av[48] = {"sh", candidate, runner, "--"}; int nav = 4;
             if(native_ready){
                 if(!native_intact())die("NATIVE_RUNBATCH_IDENTITY_MISMATCH");
@@ -2161,7 +2166,7 @@ static int run(int *sel, int nsel, int jobs) {
             if (C->pid < 0) { printf("RUN_REFUSED\t%s\tspawn=%d\n", B->id, C->pid); fail++; continue; }
             nrun++;
         }
-        if (next < nsel && now - t_main >= start_deadline) {
+        if (next < nsel && (now - t_main >= start_deadline || window_defer)) {
             for (; next < nsel; next++) { printf("DEFERRED\t%s\tstart-deadline\n", batch[sel[next]].id); deferred++; }
         }
         if (!nrun) continue;
@@ -2591,17 +2596,21 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[a], "--native-run-batch")) { native_requested=1; a++; }
         else if (tx_eqz(argv[a], "-j") && a + 1 < argc) { jobs = (int)parse_long(argv[a + 1], tx_len(argv[a + 1], 8)); if (jobs < 1 || jobs > MAXJOBS) die("-j N: 1..8"); a += 2; }
         else if (tx_eqz(argv[a], "--start-deadline-ms") && a + 1 < argc) {   /* test hook: start no batch after N ms */
+            long smax = (long)lm_get("cmd.outer", 0) * 1000L - 3000L;
             start_deadline = parse_long(argv[a + 1], tx_len(argv[a + 1], 8));
-            if (start_deadline < 0 || start_deadline > 45000) die("--start-deadline-ms 0..45000");
+            if (start_deadline < 0 || start_deadline > smax) die("--start-deadline-ms 0..cmd.outer-3s");
             deadline_hook = 1; a += 2;
         }
         else if (tx_eqz(argv[a], "--hard-deadline-ms") && a + 1 < argc) {   /* test hook: kill what still runs after N ms */
+            long hmax = (long)lm_get("cmd.outer", 0) * 1000L - 3000L;
             hard_deadline = parse_long(argv[a + 1], tx_len(argv[a + 1], 8));
-            if (hard_deadline < 0 || hard_deadline > 54000) die("--hard-deadline-ms 0..54000");
+            if (hard_deadline < 0 || hard_deadline > hmax) die("--hard-deadline-ms 0..cmd.outer-3s");
             deadline_hook = 1; a += 2;
         }
         else usage();
     }
+    if (start_deadline < 0) start_deadline = (long)lm_get("cmd.inner", 0) * 1000L;
+    if (hard_deadline < 0) hard_deadline = (long)lm_get("cmd.outer", 0) * 1000L - 3000L;
     if(candidate_dir && (!mode_run || prep_only || prep_plan_only))die("--candidate requires --run");
     if(native_requested && (!mode_run || prep_plan_only))die("--native-run-batch requires --run or --prep-only");
     if(domain_on&&(materials_dump||closure_dump||family_index||nmaterial_family))die("--domain supports --files, --since, --ids, --layer and domain-only selection");
