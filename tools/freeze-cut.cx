@@ -480,8 +480,10 @@ static void fc_first_match_line(const char *buf, size_t n, const char *tok1, con
     }
 }
 
-/* Gate (d): No DEFERRED escape for genall in build/deferred-gates.tsv or git-common-dir anchor */
-static int fc_scan_deferred_file_no_genall(const char *path, char *detail, size_t cap) {
+/* Gate (d): No DEFERRED escape for genall in build/deferred-gates.tsv or git-common-dir anchor.
+ * Only rows whose canonical top equals abs_repo are judged; foreign-top rows are skipped after
+ * structural validation so lane-merge integrator-derived rows do not block another checkout. */
+static int fc_scan_deferred_file_no_genall(const char *path, const char *abs_repo, char *detail, size_t cap) {
     sy_stat_t st;
     if (sy_lstat(path, &st) != 0) {
         int ex = sy_exists(path);
@@ -525,6 +527,17 @@ static int fc_scan_deferred_file_no_genall(const char *path, char *detail, size_
             cx_fmt(detail, cap, "bad-cols=%d line=%ld path=%s", c, lno, path);
             return -1;
         }
+        {
+            char rtop[4096], ctop[4096];
+            if (fl[2] <= 0 || fl[2] >= (long)sizeof rtop || f[2][0] != '/') {
+                mm_free(buf);
+                cx_fmt(detail, cap, "bad-top line=%ld path=%s", lno, path);
+                return -1;
+            }
+            mm_copy(rtop, sizeof rtop, f[2], fl[2]); rtop[fl[2]] = 0;
+            const char *cmp_top = (sy_realpath(rtop, ctop, sizeof ctop) > 0) ? ctop : rtop;
+            if (!tx_eqz(cmp_top, abs_repo)) continue;
+        }
         int is_def = (fl[0] == 8 && !memcmp(f[0], "DEFERRED", 8));
         int is_ver = (fl[0] == 8 && !memcmp(f[0], "VERIFIED", 8));
         int is_genall = (fl[3] == 6 && !memcmp(f[3], "genall", 6)) || (fl[3] == 7 && !memcmp(f[3], "gen-all", 7));
@@ -541,7 +554,12 @@ static int fc_scan_deferred_file_no_genall(const char *path, char *detail, size_
                 mm_free(buf);
                 return -1;
             }
-            if (nent < 128) {
+            if (nent >= 128) {
+                cx_fmt(detail, cap, "deferred-overflow line=%ld path=%s", lno, path);
+                mm_free(buf);
+                return -1;
+            }
+            {
                 long gl = fl[3] < 31 ? fl[3] : 31, trl = fl[5] < 63 ? fl[5] : 63;
                 mm_copy(entries[nent].gate, 32, f[3], gl); entries[nent].gate[gl] = 0;
                 mm_copy(entries[nent].tree, 64, f[5], trl); entries[nent].tree[trl] = 0;
@@ -580,12 +598,12 @@ static int fc_check_deferred_no_genall(const char *repo, char *detail, size_t ca
     char abs_repo[4096], dfp[4400], afp[4400], cdir[4200];
     if (sy_realpath(repo, abs_repo, sizeof abs_repo) < 0) return -1;
     if (cx_fmt(dfp, sizeof dfp, "%s/build/deferred-gates.tsv", abs_repo)) return -1;
-    if (fc_scan_deferred_file_no_genall(dfp, detail, cap) != 0) return -1;
+    if (fc_scan_deferred_file_no_genall(dfp, abs_repo, detail, cap) != 0) return -1;
     char *gv[] = {"git", "rev-parse", "--git-common-dir", 0};
     if (fc_git(abs_repo, gv, cdir, sizeof cdir) == 0 && cdir[0]) {
         if (cdir[0] == '/') cx_fmt(afp, sizeof afp, "%s/unisacc-deferred-gates.tsv", cdir);
         else cx_fmt(afp, sizeof afp, "%s/%s/unisacc-deferred-gates.tsv", abs_repo, cdir);
-        if (fc_scan_deferred_file_no_genall(afp, detail, cap) != 0) return -1;
+        if (fc_scan_deferred_file_no_genall(afp, abs_repo, detail, cap) != 0) return -1;
     }
     return 0;
 }
@@ -620,9 +638,7 @@ static int fc_check_gen_all(const char *repo, long t0_ms, long budget_ms, char *
         np_free(&r);
         return -1;
     }
-    int has_sum = (r.out && r.outn > 0 && tx_find(r.out, (long)r.outn, "GEN_ALL_SUMMARY\t", 16) >= 0);
-    int diff0 = (r.out && r.outn > 0 && tx_find(r.out, (long)r.outn, "\tdiff=0\t", 8) >= 0);
-    int err0 = (r.out && r.outn > 0 && tx_find(r.out, (long)r.outn, "\terror=0\t", 9) >= 0);
+    int has_sum = 0, diff0 = 0, err0 = 0;
     int need_tot = (sy_exists(cgacp) == 1);
     int want_tot = 0;
     if (need_tot) {
@@ -654,9 +670,10 @@ static int fc_check_gen_all(const char *repo, long t0_ms, long budget_ms, char *
             "tools/facts-gen.cx", "tools/win-argv-gen.cx", "tools/cx-flatten.cx",
             "tools/arity-gen.cx", "tools/libc-decl-scan.cx", 0
         };
+        /* Non-product generators excluded in lockstep with tools/gen-all-check.cx gac_is_nonproduct(). */
         static const char *skip_fn[] = {
             "chain-facts-gen.cx", "chain-phase-need-gen.cx", "decide-gen.cx", "exitclass-gen.cx",
-            "flow-gen.cx", "g2-budget-gen.cx", "limits-gen.cx", "manifest-gen.cx", "matrix-flip-gen.cx",
+            "ext-manifest-gen.cx", "flow-gen.cx", "g2-budget-gen.cx", "limits-gen.cx", "manifest-gen.cx", "matrix-flip-gen.cx",
             "opt-corpus-gen.cx", "reg-gen.cx", "registry-gen.cx", "slice-migration-gen.cx",
             "state-gen.cx", "surface-doc-gen.cx", "units-gen.cx", "verseq-gen.cx",
             "ucn-pp-gen.cx", "rt-shared-gen.cx", 0
@@ -692,23 +709,69 @@ static int fc_check_gen_all(const char *repo, long t0_ms, long budget_ms, char *
             }
         }
     }
-    int tot_ok = 1;
-    if (need_tot) {
-        if (want_tot <= 0 || !r.out || r.outn == 0) {
-            tot_ok = 0;
-        } else {
-            char tot_pat[32];
-            cx_fmt(tot_pat, sizeof tot_pat, "\ttotal=%d\t", want_tot);
-            tot_ok = (tx_find(r.out, (long)r.outn, tot_pat, (long)strlen(tot_pat)) >= 0);
+    int tot_ok = 1, uncov_ok = 1, sum_cnt = 0;
+    long sum_off = -1, sum_len = 0;
+    if (r.out && r.outn > 0) {
+        long ua = 0, ucnt = 0;
+        int seen_rt = 0, seen_ucn = 0;
+        while (ua < (long)r.outn) {
+            long ue = ua;
+            while (ue < (long)r.outn && r.out[ue] != '\n') ue++;
+            long ul = ue - ua;
+            if (ul > 16 && !memcmp(r.out + ua, "GEN_ALL_SUMMARY\t", 16)) {
+                sum_cnt++;
+                sum_off = ua;
+                sum_len = ul;
+            } else if (ul > 14 && !memcmp(r.out + ua, "GEN_UNCOVERED\t", 14)) {
+                ucnt++;
+                const char *ts = r.out + ua + 14;
+                long tl = 0;
+                while (14 + tl < ul && ts[tl] != '\t') tl++;
+                if ((tl == 22 && !memcmp(ts, "tools/rt-shared-gen.cx", 22)) ||
+                    (tl == 16 && !memcmp(ts, "rt-shared-gen.cx", 16))) {
+                    if (++seen_rt > 1) uncov_ok = 0;
+                } else if ((tl == 19 && !memcmp(ts, "tools/ucn-pp-gen.cx", 19)) ||
+                           (tl == 13 && !memcmp(ts, "ucn-pp-gen.cx", 13))) {
+                    if (++seen_ucn > 1) uncov_ok = 0;
+                } else {
+                    uncov_ok = 0;
+                }
+            }
+            ua = ue + 1;
         }
+        has_sum = (sum_cnt >= 1);
+        if (sum_cnt == 1) {
+            const char *sl = r.out + sum_off;
+            diff0 = (tx_find(sl, sum_len, "\tdiff=0\t", 8) >= 0);
+            err0 = (tx_find(sl, sum_len, "\terror=0\t", 9) >= 0);
+            char upat[32];
+            cx_fmt(upat, sizeof upat, "\tuncovered=%ld\t", ucnt);
+            if (tx_find(sl, sum_len, upat, (long)strlen(upat)) < 0) uncov_ok = 0;
+            if (need_tot) {
+                if (want_tot <= 0) tot_ok = 0;
+                else {
+                    char tot_pat[32], pass_pat[32];
+                    cx_fmt(tot_pat, sizeof tot_pat, "\ttotal=%d\t", want_tot);
+                    cx_fmt(pass_pat, sizeof pass_pat, "\tpass=%d\t", want_tot);
+                    tot_ok = (tx_find(sl, sum_len, tot_pat, (long)strlen(tot_pat)) >= 0) &&
+                             (tx_find(sl, sum_len, pass_pat, (long)strlen(pass_pat)) >= 0);
+                }
+            }
+        } else {
+            tot_ok = 0;
+            uncov_ok = 0;
+        }
+    } else {
+        tot_ok = 0;
+        uncov_ok = 0;
     }
-    if (r.rc != 0 || !has_sum || !diff0 || !err0 || !tot_ok) {
+    if (r.rc != 0 || !has_sum || sum_cnt != 1 || !diff0 || !err0 || !tot_ok || !uncov_ok) {
         char mline[256];
         fc_first_match_line(r.out, r.outn, "\tDIFF\t", "\tERROR\t", mline, sizeof mline);
         if (!mline[0] && r.err && r.errn > 0) fc_first_match_line(r.err, r.errn, "REFUSE", "ERROR", mline, sizeof mline);
         cx_fmt(why_tag, 64, "gen-all-check-failed");
-        cx_fmt(detail, cap, "rc=%d sum=%d diff0=%d err0=%d tot_ok=%d want=%d detail=%s",
-               r.rc, has_sum, diff0, err0, tot_ok, want_tot, mline[0] ? mline : "-");
+        cx_fmt(detail, cap, "rc=%d sum=%d sum_cnt=%d diff0=%d err0=%d tot_ok=%d uncov_ok=%d want=%d detail=%s",
+               r.rc, has_sum, sum_cnt, diff0, err0, tot_ok, uncov_ok, want_tot, mline[0] ? mline : "-");
         np_free(&r);
         return -1;
     }
