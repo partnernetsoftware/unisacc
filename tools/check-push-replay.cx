@@ -552,20 +552,36 @@ static int lane_call(const char *cwd, char **args, np_result *r) {
     if (r->errn) fwrite(r->err, 1, r->errn, stderr);
     return rc;
 }
+static void stop_lane_fixture(const char *svc) {
+    char *stop[] = {(char *)svc, "stop", 0};
+    np_result r = {0};
+    int rc = run(repo, stop, &r);
+    if (rc) {
+        const char *dir = sy_env("UNISACC_DEVSVC_DIR");
+        char sock[4400], absent[4500];
+        if (rc != 3 || !dir || cx_fmt(sock, sizeof sock, "%s/sock", dir) ||
+            cx_fmt(absent, sizeof absent, "devsvc: no instance at %s\n", sock) ||
+            !r.err || !tx_eqz(r.err, absent) || sy_exists(sock) != 0) {
+            if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+            setup_error("stop lane fixture");
+        }
+    }
+    np_free(&r);
+}
+
 static void registered_lane(const char *svc) {
     char plans[4400], lane[4400], lane_file[4500], before[41], after[41];
     const char *owner = "omp-ggl-api";
     if (cx_fmt(plans, sizeof plans, "%s/plans", repo) || sy_mkdir_all(plans, 0755) ||
-        cx_fmt(lane, sizeof lane, "%s/.claude/worktrees/w-omp-ggl-api-b12", repo) ||
+        cx_fmt(lane, sizeof lane, "%s/.claude/worktrees/w-%s", repo, owner) ||
         cx_fmt(lane_file, sizeof lane_file, "%s/lane.txt", lane)) setup_error("registered lane paths");
     file("plans/v01x-units.md", "| id | ver | goal | owner | branch | state | waits_on | last_sha |\n"
          "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
-         "| V16-b12 | v0.1.16 | fixture lane | omp-ggl-api | w/omp-ggl-api-b12 | DOING | - | - |\n", 0644);
+         "| V16-b12 | v0.1.16 | fixture lane | omp-ggl-api | w/omp-ggl-api | DOING | - | - |\n", 0644);
     file(".gitignore", "unisacc.com\n.claude/worktrees/\n", 0644);
     file(".git/hooks/pre-commit", "#!/bin/sh\n./tools/generate --check\n", 0700);
     commit("fixture unit roster");
     char *start[] = {(char *)svc, "start", "--ttl", "60", "--idle", "60", 0};
-    char *stop[] = {(char *)svc, "stop", 0};
     char *create[] = {(char *)svc, "branch", "create", "--unit", "V16-b12", "--base", "HEAD", 0};
     check_setup(repo, start);
     if (sy_setenv("DEVSVC_OWNER", owner, 1)) setup_error("registered lane owner");
@@ -585,7 +601,7 @@ static void registered_lane(const char *svc) {
     expect(rc == 0 && !tx_eqz(before, after) && tree_has(lane, after, "lane.txt") &&
            has(&r, "GIT_COMMIT\trc=0"), "registered-lane-owner-can-commit");
     np_free(&r);
-    check_setup(repo, stop);
+    stop_lane_fixture(svc);
 }
 static void version_lanes(const char *svc) {
     const char *version = "v0.1.16", *ref = "refs/heads/v0.1.16";
@@ -596,8 +612,8 @@ static void version_lanes(const char *svc) {
         cx_fmt(plans, sizeof plans, "%s/plans", repo) || sy_mkdir_all(plans, 0755)) setup_error("version layout");
     file("plans/v01x-units.md", "| id | ver | goal | owner | branch | state | waits_on | last_sha |\n"
          "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
-         "| A | v0.1.16 | fixture A | alice | w/alice-lanes | DOING | - | - |\n"
-         "| B | v0.1.16 | fixture B | bob | w/bob-lanes | DOING | - | - |\n", 0644);
+         "| A | v0.1.16 | fixture A | alice | w/alice | DOING | - | - |\n"
+         "| B | v0.1.16 | fixture B | bob | w/bob | DOING | - | - |\n", 0644);
     file(".gitignore", "unisacc.com\n.claude/worktrees/\n", 0644);
     file(".git/hooks/pre-commit", "#!/bin/sh\n./tools/generate --check\n", 0700);
     commit("fixture unit roster");
@@ -614,15 +630,14 @@ static void version_lanes(const char *svc) {
     char *untag[] = {"git", "tag", "-d", (char *)version, 0};
     check_setup(repo, tag);
     char *owners[] = {"alice", "bob"}, *ids[] = {"A", "B"};
-    char *branches[] = {"w/alice-lanes", "w/bob-lanes"};
+    char *branches[] = {"w/alice", "w/bob"};
     char *paths[] = {"alice.txt", "bob.txt"};
     char lanes[2][4400];
     char *start[] = {(char *)svc, "start", "--ttl", "60", "--idle", "60", 0};
-    char *stop[] = {(char *)svc, "stop", 0};
     check_setup(repo, start);
     for (int i = 0; i < 2; i++) {
         if (sy_setenv("DEVSVC_OWNER", owners[i], 1) ||
-            cx_fmt(lanes[i], sizeof lanes[i], "%s/.claude/worktrees/w-%s-lanes", repo, owners[i])) setup_error("lane identity");
+            cx_fmt(lanes[i], sizeof lanes[i], "%s/.claude/worktrees/w-%s", repo, owners[i])) setup_error("lane identity");
         char *create[] = {(char *)svc, "branch", "create", "--unit", ids[i], i ? "--base" : 0, "HEAD", 0};
         check_setup(repo, create);
         git_oid(lanes[i], "HEAD", observed);
@@ -642,7 +657,7 @@ static void version_lanes(const char *svc) {
     int rc = lane_call(lanes[0], direct, &r);
     git_oid(version_dir, "HEAD", observed);
     expect(rc == 1 && tx_eqz(observed, old) && has(&r, "GIT_COMMIT_REFUSE\treason=version-integrator-only") &&
-           has(&r, "next=devsvc-branch-create-w/"), "non-integrator-version-commit-refused");
+           has(&r, "next=devsvc-branch-create-v/"), "non-integrator-version-commit-refused");
     np_free(&r);
     if (!tx_eqz(observed, old)) {
         char *back[] = {"git", "reset", "--hard", old, 0};
@@ -671,7 +686,7 @@ static void version_lanes(const char *svc) {
     rc = lane_call(lanes[0], publish, &r);
     git_oid(origin, ref, remote);
     expect(rc == 1 && tx_eqz(remote, old) && has(&r, "GIT_PUSH_REFUSE\treason=version-integrator-only") &&
-           has(&r, "next=devsvc-branch-create-w/"), "non-integrator-version-push-refused");
+           has(&r, "next=devsvc-branch-create-v/"), "non-integrator-version-push-refused");
     np_free(&r);
     if (sy_setenv("DEVSVC_OWNER", "cc", 1)) setup_error("integrator actor");
     rc = lane_call(version_dir, publish, &r);
@@ -681,7 +696,7 @@ static void version_lanes(const char *svc) {
            tx_eqz(remote, tip) && tx_eqz(observed, first) && tree_has(origin, remote, paths[0]) &&
            tree_has(origin, remote, paths[1]) && !tree_has(origin, remote, "main-only"), "two-lane-merges-one-integrator-push");
     np_free(&r);
-    check_setup(repo, stop);
+    stop_lane_fixture(svc);
 }
 static void ff_range_push(const char *svc) {
     char base[41], tip176[41], received[41], fi_path[4400], range_arg[120];
