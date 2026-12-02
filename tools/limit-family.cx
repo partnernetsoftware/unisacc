@@ -14,7 +14,8 @@
  *      'converted' checks that the exact line no longer has the old literal AND calls lm_get(
  *      on that line (comments stripped).
  *
- * Usage: check-limit-family.cx [--root DIR]
+ * --check-consumers also checks legacy budget fields in generated batch row literals.
+ * Usage: limit-family.cx [--root DIR]
  * Marker: LIMIT_FAMILY. */
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -42,6 +43,8 @@ static int g_converted;
 static int g_exempt;
 static int g_stale;
 static int g_read_err;
+static int g_scan_generator_rows;
+static int g_generator_findings;
 
 static long parse_pos_num(const char *s) {
     if (!s || s[0] < '0' || s[0] > '9') return -1;
@@ -243,6 +246,91 @@ static void check_converted_line(const char *rel, int lno, const char *clean) {
     }
 }
 
+/* Manifest records prepend "batch" to the same fields used in batches.tsv. */
+static int generated_batch_budget(const char *row, const char *end, const char **id,
+                                  long *id_n, const char **budget) {
+    const char *columns[8];
+    long sizes[8];
+    int count = 7;
+    for (int i = 0; i < count; i++) {
+        long tab = tx_find(row, (long)(end - row), "\\t", 2);
+        if (tab < 1) return 0;
+        columns[i] = row;
+        sizes[i] = tab;
+        if (!i && tx_same(row, tab, "batch", 5)) count++;
+        row += tab + 2;
+    }
+    int base = count - 7;
+    if ((!tx_same(columns[base + 1], sizes[base + 1], "IMPLEMENTED", 11) &&
+         !tx_same(columns[base + 1], sizes[base + 1], "PLANNED", 7) &&
+         !tx_same(columns[base + 1], sizes[base + 1], "%s", 2)) ||
+        (!tx_same(columns[base + 4], sizes[base + 4], "SOURCE", 6) &&
+         !tx_same(columns[base + 4], sizes[base + 4], "PREPARED", 8)) ||
+        sizes[base + 6] != 2 || tx_find(row, (long)(end - row), "\\t", 2) < 1) return 0;
+    *id = columns[base];
+    *id_n = sizes[base];
+    *budget = columns[base + 6];
+    return (*budget)[0] == '5' && ((*budget)[1] == '3' || (*budget)[1] == '5' || (*budget)[1] == '8');
+}
+
+/* Test-only sources use synthetic budgets. In mixed tools, exclude only known sample IDs. */
+static int batch_row_example(const char *rel, const char *id, long n) {
+    if (!strncmp(rel, "tools/check-", 12) || !strncmp(rel, "tests/check-", 12) ||
+        !strncmp(rel, "tests/fixtures/", 15) || tx_eqz(rel, "tools/fixture-gate-tool.cx")) return 1;
+    if (tx_eqz(rel, "tests/plan.cx")) return n >= 17 && !memcmp(id, "testplan-control-", 17);
+    if (tx_eqz(rel, "tools/slice-migration-gen.cx")) return tx_same(id, n, "slice-migration-gen", 19);
+    if (!tx_eqz(rel, "tools/s9-nightly.cx")) return 0;
+    static const char *const rows[] = {
+        "host-row", "wave-row", "duplicate-family", "planned-row",
+        "prepared-row", "assembler", "blocked-row", "runtime-row"
+    };
+    for (int i = 0; i < (int)(sizeof rows / sizeof rows[0]); i++)
+        if (tx_same(id, n, rows[i], (long)strlen(rows[i]))) return 1;
+    return 0;
+}
+
+static void scan_batch_literal(const char *rel, int lno, const char *row, const char *end) {
+    while (row < end) {
+        const char *id, *budget;
+        long id_n, newline = tx_find(row, (long)(end - row), "\\n", 2);
+        const char *next = newline < 0 ? end : row + newline;
+        if (generated_batch_budget(row, next, &id, &id_n, &budget) &&
+            !batch_row_example(rel, id, id_n)) {
+            sy_printf("FAIL\tgenerator-batch-budget\tfile=%s\tline=%d\tid=%.*s\tbudget=%.*s\n",
+                      rel, lno, (int)id_n, id, 2, budget);
+            g_generator_findings++;
+        }
+        row = next == end ? end : next + 2;
+    }
+}
+
+static void scan_generator_rows(const char *rel, const char *p, const char *end) {
+    int lno = 1;
+    while (p < end) {
+        if (*p == '/' && end - p > 1 && p[1] == '/') {
+            while (p < end && *p != '\n') p++;
+        } else if (*p == '/' && end - p > 1 && p[1] == '*') {
+            p += 2;
+            while (end - p > 1 && !(p[0] == '*' && p[1] == '/')) {
+                if (*p++ == '\n') lno++;
+            }
+            p = end - p > 1 ? p + 2 : end;
+        } else if (*p == '"' || *p == '\'') {
+            char quote = *p++;
+            int start_line = lno;
+            const char *literal = p;
+            while (p < end && *p != quote) {
+                if (*p == '\\' && end - p > 1) p++;
+                if (*p++ == '\n') lno++;
+            }
+            if (quote == '"') scan_batch_literal(rel, start_line, literal, p);
+            if (p < end) p++;
+        } else if (*p++ == '\n') {
+            lno++;
+        }
+    }
+}
+
 static void scan_cx_file(const char *full, const char *rel) {
     if (tx_eqz(rel, "tools/limit-family.cx")) return;
     unsigned char *b = 0;
@@ -250,6 +338,11 @@ static void scan_cx_file(const char *full, const char *rel) {
     if (sy_read_file(full, &b, &n, 4 << 20) != 0 || !b) {
         if (b) mm_free(b);
         g_read_err++;
+        return;
+    }
+    if (g_scan_generator_rows) {
+        scan_generator_rows(rel, (const char *)b, (const char *)b + n);
+        mm_free(b);
         return;
     }
     int in_block = 0;
@@ -401,7 +494,7 @@ static void walk_dir(const char *root, const char *sub) {
             walk_dir(root, csub);
         } else if (st.kind == 'f' && d.name_n > 3 && memcmp(d.name + d.name_n - 3, ".cx", 3) == 0) {
             scan_cx_file(cfull, csub);
-        } else if (st.kind == 'f' && strncmp(csub, "tools/flows/", 12) == 0 &&
+        } else if (!g_scan_generator_rows && st.kind == 'f' && strncmp(csub, "tools/flows/", 12) == 0 &&
                    d.name_n > 4 && memcmp(d.name + d.name_n - 4, ".tsv", 4) == 0) {
             scan_flow_tsv(cfull, csub);
         }
@@ -467,7 +560,12 @@ static int check_consumers(const char *root) {
     mm_free(source);
     mm_free(list);
     sy_printf("%s\tconsumer-sites\trows=%d\tfailed=%d\n", total && !failed ? "PASS" : "FAIL", total, failed);
-    return !total || failed;
+    g_scan_generator_rows = 1;
+    walk_dir(root, "tools");
+    walk_dir(root, "tests");
+    sy_printf("%s\tgenerator-batch-budgets\tfailed=%d\tread_errors=%d\n",
+              g_generator_findings || g_read_err ? "FAIL" : "PASS", g_generator_findings, g_read_err);
+    return !total || failed || g_generator_findings || g_read_err;
 }
 
 int main(int argc, char **argv) {

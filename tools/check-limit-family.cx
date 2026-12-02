@@ -39,7 +39,7 @@ static void mk_fixture(const char *dir, const char *limits_tsv, const char *site
     write_f(p, "# id\tstatus\tlayer\tentry\tmode\tplatform\tbudget_s\targs\n");
 }
 
-static int run_lf(const char *fixdir, int gate, np_result *r) {
+static int run_lf(const char *fixdir, const char *mode, np_result *r) {
     char *av[9];
     int n = 0;
     av[n++] = "sh";
@@ -48,7 +48,7 @@ static int run_lf(const char *fixdir, int gate, np_result *r) {
     av[n++] = "--";
     av[n++] = "--root";
     av[n++] = (char *)fixdir;
-    av[n++] = gate ? "--gate" : "--report-only";
+    av[n++] = (char *)mode;
     av[n] = 0;
     char why[256];
     if (np_run(av, 0, 0, 50, r, why, sizeof why) != 0) {
@@ -122,7 +122,7 @@ int main(void) {
     mk_fixture(d4, bad_limits, clean_sites, clean_cx);
 
     np_result r;
-    if (run_lf(d1, 1, &r) == 0) {
+    if (run_lf(d1, "--gate", &r) == 0) {
         int ok = (r.rc == 0 && r.out && tx_find(r.out, r.outn, "converted=1", 11) >= 0 &&
                   tx_find(r.out, r.outn, "exempt=1", 8) >= 0 &&
                   tx_find(r.out, r.outn, "stale=0", 7) >= 0 &&
@@ -132,14 +132,14 @@ int main(void) {
         np_free(&r);
     } else check_case("clean-gate-pass", 0, "np_run-err");
 
-    if (run_lf(d2, 1, &r) == 0) {
+    if (run_lf(d2, "--gate", &r) == 0) {
         int ok = (r.rc == 1 && r.out && tx_find(r.out, r.outn, "stale=1", 7) >= 0 &&
                   tx_find(r.out, r.outn, "\tFAIL\n", 6) >= 0);
         check_case("stale-row-mutation", ok, r.out ? r.out : "no-out");
         np_free(&r);
     } else check_case("stale-row-mutation", 0, "np_run-err");
 
-    if (run_lf(d3, 1, &r) == 0) {
+    if (run_lf(d3, "--gate", &r) == 0) {
         int ok = (r.rc == 1 && r.out && tx_find(r.out, r.outn, "LIMIT_FAMILY_FINDING", 20) >= 0 &&
                   tx_find(r.out, r.outn, "legacy_literal=1", 16) >= 0 &&
                   tx_find(r.out, r.outn, "\tFAIL\n", 6) >= 0);
@@ -147,18 +147,46 @@ int main(void) {
         np_free(&r);
     } else check_case("missing-row-gate-fail", 0, "np_run-err");
 
-    if (run_lf(d3, 0, &r) == 0) {
+    if (run_lf(d3, "--report-only", &r) == 0) {
         int ok = (r.rc == 0 && r.out && tx_find(r.out, r.outn, "legacy_literal=1", 16) >= 0 &&
                   tx_find(r.out, r.outn, "\tREPORT\n", 8) >= 0);
         check_case("missing-row-report-only", ok, r.out ? r.out : "no-out");
         np_free(&r);
     } else check_case("missing-row-report-only", 0, "np_run-err");
 
-    if (run_lf(d4, 1, &r) == 0) {
+    if (run_lf(d4, "--gate", &r) == 0) {
         int ok = (r.rc == 1 && r.out && tx_find(r.out, r.outn, "LIMIT_FAMILY_INVARIANT_FAIL", 27) >= 0);
         check_case("invariant-violation-mutation", ok, r.out ? r.out : "no-out");
         np_free(&r);
     } else check_case("invariant-violation-mutation", 0, "np_run-err");
+
+    char consumer_path[1024], source_path[1024];
+    if (cx_fmt(consumer_path, sizeof consumer_path, "%s/build/limit-consumers.tsv", d1) ||
+        cx_fmt(source_path, sizeof source_path, "%s/tools/sample.cx", d1)) return 2;
+    write_f(consumer_path, "tools/sample.cx\tconst char *writer\n");
+    write_f(source_path,
+            "// \"comment\\tIMPLEMENTED\\tcontract\\ta.cx\\tSOURCE\\tp\\t55\\t-\\ta.cx\"\n"
+            "/* \"block\\tIMPLEMENTED\\tcontract\\ta.cx\\tSOURCE\\tp\\t53\\t-\\ta.cx\" */\n"
+            "const char *writer = \"batch\\tgood\\tIMPLEMENTED\\tcontract\\ta.cx\\tSOURCE\\tp\\t85\\t-\\ta.cx\\t55\\t-\\n\";\n");
+    if (run_lf(d1, "--check-consumers", &r) == 0) {
+        check_case("generator-ignores-comments-and-other-columns",
+                   r.rc == 0 && r.out && strstr(r.out, "generator-batch-budgets\tfailed=0"),
+                   r.out ? r.out : "no-out");
+        np_free(&r);
+    } else check_case("generator-ignores-comments-and-other-columns", 0, "np_run-err");
+
+    write_f(source_path,
+            "const char *writer = \"batch\\tdaily-%02d\\tIMPLEMENTED\\tcontract\\ta.cx\\tSOURCE\\tp\\t55\\t-\\ta.cx\\n\"\n"
+            "\"bare53\\t%s\\tcontract\\ta.cx\\tSOURCE\\tp\\t53\\t-\\ta.cx\\n"
+            "bare58\\tPLANNED\\tcontract\\ta.cx\\tPREPARED\\tp\\t58\\t-\\ta.cx\\n\";\n");
+    if (run_lf(d1, "--check-consumers", &r) == 0) {
+        check_case("generator-rejects-old-manifest-and-registry-budgets",
+                   r.rc == 1 && r.out && strstr(r.out, "id=daily-%02d\tbudget=55") &&
+                   strstr(r.out, "id=bare53\tbudget=53") && strstr(r.out, "id=bare58\tbudget=58") &&
+                   strstr(r.out, "generator-batch-budgets\tfailed=3"),
+                   r.out ? r.out : "no-out");
+        np_free(&r);
+    } else check_case("generator-rejects-old-manifest-and-registry-budgets", 0, "np_run-err");
 
     sy_printf("CHECK_LIMIT_FAMILY\tpass=%d\tfail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
