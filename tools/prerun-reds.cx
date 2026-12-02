@@ -165,11 +165,35 @@ static void inspect_batch_files(const char *base) {
         path(file,base,name); inspect(file,r);
     }
 }
+static void gather_missing(void) {
+    char *files[TP_BATCH_CAP], file[W];
+    int n = names(dir, "incomplete-", ".tsv", files, TP_BATCH_CAP);
+    for (int i = 0; i < n; i++) {
+        path(file, dir, files[i]);
+        char *buf = load(file, 0), *cursor = buf, *s = line(&cursor), *v[5];
+        char expected[W];
+        if (!s || (cursor && *cursor) || fields(s, v, 5) != 4 ||
+            !v[2][0] || !v[3][0] ||
+            strspn(v[2], "W0123456789.z") != strlen(v[2]) ||
+            strspn(v[3], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != strlen(v[3]) ||
+            cx_fmt(expected, sizeof expected, "incomplete-%s-%s.tsv", v[2], v[3]) || strcmp(expected, files[i]))
+            refuse("incomplete-row", file);
+        bind(revision, v[0], 40, file);
+        bind(pin, v[1], 64, file);
+        if (lookup(v[3])) { mm_free(buf); mm_free(files[i]); continue; }
+        if (nr == TP_BATCH_CAP) refuse("batch-limit", file);
+        Red *r = rows+nr++;
+        r->id = v[3]; r->window = v[2]; r->candidate = v[1];
+        r->domain = "-"; r->state = "INCOMPLETE"; r->rc = "124"; r->ms = "-"; r->note = "-";
+        mm_free(files[i]);
+    }
+}
+
 static void gather(const char *extra) {
     static char *files[8192], *lanes[128], *jobs[8192];
     char file[W], base[W], job[W];
     windows=names(dir,"strict-W",".tsv",files,8192);
-    if (!windows) refuse("no-strict-windows",dir);
+    /* A wholly timed-out run can have incomplete records but no strict file. */
     for (int i=0;i<windows;i++) { path(file,dir,files[i]); strict(file,files[i],0); }
     int nd=names(dir,"diag-","",files,8192);
     for (int i=0;i<nd;i++) {
@@ -215,6 +239,8 @@ static void emit(const char *out) {
         if (!strcmp(r->state,"FAIL") && !strcmp(r->domain,"product-qualification") &&
             r->expected && image_pair(r->note) && !strcmp(pin,r->candidate)) {
             cl="expected"; sig=r->note; key="expected-image"; expected++;
+        } else if (!strcmp(r->state,"INCOMPLETE")) {
+            cl="incomplete"; key="missing-evidence"; sig="rc=124-no-strict-evidence";
         } else if (!strcmp(r->rc,"124") || atol(r->ms)>=54000) {
             cl="near-bound"; key="near-bound"; sig=!strcmp(r->rc,"124") ? "rc=124" : "ms>=54000"; near++;
         } else if (term(first,"env") || strstr(first,"UNISA_CONTAINER") || strstr(first,"UNISACC_CONTAINER") ||
@@ -257,6 +283,8 @@ int main(int argc,char **argv) {
         if (!strncmp(s,"rev\t",4)) bind(revision,s+4,40,file);
     }
     gather(extra);
+    gather_missing();
+    if (!windows && !nr) refuse("no-strict-windows",dir);
     path(file,dir,"expected-fail.tsv"); table(file,1);
     if (!batches) {
         path(file,dir,"frozen-root/tests/batches.tsv");

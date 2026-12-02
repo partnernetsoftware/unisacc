@@ -20,6 +20,7 @@
 #pragma unisa use mem.heap
 #pragma unisa use text.text
 #pragma unisa use sys.sha
+#pragma cx use cxlib.netpack
 
 #define CPD_PW 4400
 #define CPD_OUT 32768
@@ -294,10 +295,87 @@ static int cpd_rebase(const char *work, const char *cwd) {
     return 0;
 }
 
+static int check_collect_reds(const char *work) {
+    const char *rev = "0123456789012345678901234567890123456789";
+    const char *table = "# prerun-drive windows\n# window-lanes=2\nwindow\tjobs\tphase\tcount\tids\n"
+        "W0000\t1\tlong\t1\tfirst\nW0001\t1\tlong\t1\tunknown\n"
+        "W0002\t1\tlong\t1\ttimeout\nW0003\t1\tlong\t1\tlast\n";
+    const char *serial = "# prerun-drive windows\n# timing=wave-v1 jobs=2 budget_ms=22000\n"
+        "window\tjobs\tphase\tcount\tids\nW0000\t2\tnormal\t3\tfirst,unknown,timeout\n"
+        "W0001\t1\tlong\t1\tlast\n";
+    const char *script =
+        "case $4 in first) state=FAIL; rc=1;; unknown) state=UNKNOWN; rc=3;; timeout|*,*) exit 124;; *) state=PASS; rc=0;; esac\n"
+        "printf '# source=%s layout=fixture ape_sha256=%s\\n' \"$COLLECT_REV\" \"$COLLECT_SHA\" > \"$5\"\n"
+        "printf '%s\\tproduct-qualification\\t%s\\t%s\\t%s\\t5\\t0\\t0\\t-\\n' \"$4\" \"$state\" \"$rc\" \"$COLLECT_SHA\" >> \"$5\"\n"
+        "exit \"$rc\"\n";
+    char runner[CPD_PW], cand[CPD_PW], wrong[CPD_PW], plan[CPD_PW], path[CPD_PW], ledger[CPD_PW];
+    char revline[42], sha[65], env[160];
+    if (cx_fmt(runner,sizeof runner,"%s/collect.sh",work) || cx_write(runner,script,strlen(script)) ||
+        cx_fmt(cand,sizeof cand,"%s/candidate",work) || cx_write(cand,"candidate\n",10) ||
+        cx_fmt(wrong,sizeof wrong,"%s/wrong-candidate",work) || cx_write(wrong,"wrong\n",6) ||
+        sy_sha256_hex("candidate\n",10,sha) || cx_fmt(revline,sizeof revline,"%s\n",rev) ||
+        cx_fmt(env,sizeof env,"rev\t%s\nape_sha256\t%s\n",rev,sha) ||
+        sy_setenv("COLLECT_REV",rev,1) || sy_setenv("COLLECT_SHA",sha,1)) return 2;
+    for (int arm=0;arm<3;arm++) {
+        const char *layout=arm==2 ? serial : table;
+        if (cx_fmt(plan,sizeof plan,"%s/collect-%d",work,arm) || sy_mkdir(plan,0700) || sr_pin_no_purge(plan) ||
+            cx_fmt(path,sizeof path,"%s/windows.tsv",plan) || cx_write(path,layout,strlen(layout)) ||
+            cx_fmt(path,sizeof path,"%s/frozen-source.rev",plan) || cx_write(path,revline,41) ||
+            cx_fmt(path,sizeof path,"%s/prerun-env.tsv",plan) || cx_write(path,env,strlen(env)) ||
+            cx_fmt(ledger,sizeof ledger,"%s/reds-%d.tsv",work,arm)) return 2;
+        for (int replay=0;replay<2;replay++) {
+            const char *candidate=replay && arm==1 ? wrong : cand;
+            char *av[]={cpd_pd_bin,"run","--root",(char *)work,"--out",plan,"--candidate",(char *)candidate,
+                        "--mock-runner",runner,"--max-jobs","2","--max-retries","1","--collect-reds",
+                        replay?"--resume":arm==1?"--mutate-stop-on-fail":0,0};
+            np_result run={0}; char why[256];
+            if (np_run(av,0,0,8,&run,why,sizeof why) || !run.out) return 2;
+            int rc=run.rc;
+            const char *out=run.out;
+            if (rc!=1 && !(arm==1 && replay)) fprintf(stderr,"collect arm=%d resume=%d rc=%d\n%s%s",arm,replay,rc,out,run.err?run.err:"");
+            if (arm==1 && !replay) {
+                ck(rc==1 && strstr(out,"PRERUN_PRODUCT_RED_STOP\tbatch=first") &&
+                   !strstr(out,"PRERUN_COLLECTED_RED\tbatch=unknown") &&
+                   !strstr(out,"window=W0003\tphase=long\tattempt="),"M-stop-on-fail-restores-first-product-stop");
+                np_free(&run);
+                continue;
+            }
+            if (arm==1) {
+                ck(rc==2 && run.err && strstr(run.err,"collect-reds-plan-identity"),"collect-resume-refuses-wrong-candidate");
+                np_free(&run);
+                continue;
+            }
+            ck(rc==1 && strstr(out,"PRERUN_COLLECTED_RED\tbatch=first") &&
+               strstr(out,"PRERUN_COLLECTED_RED\tbatch=unknown") &&
+               strstr(out,"PRERUN_INCOMPLETE\tbatch=timeout") &&
+               strstr(out,"PRERUN_RUN\tstatus=INCOMPLETE") &&
+               (replay ? strstr(out,"skipped=1") : strstr(out,"phase=long\tattempt=1\tjobs=1\trc=0")),
+               arm==2 ? "collect-serial-recovery-keeps-going" : replay ? "collect-resume-retains-pass" : "collect-lanes-reaches-last-pass");
+            if (!arm && !replay) ck(strstr(out,"PRERUN_LANES\tfirst=W0000\twindows=2")!=0,"collect-uses-two-lanes");
+            np_free(&run);
+            if (cx_fmt(path,sizeof path,"%s/run.done",plan)) return 2;
+            ck(sy_exists(path)==0,"collect-reds-do-not-publish-run-done");
+            char *lv[]={"sh","./unisacc.com","tools/prerun-reds.cx","--","--prerun",plan,"--out",ledger,0};
+            np_result red={0};
+            int lrc=np_run(lv,0,0,30,&red,why,sizeof why);
+            size_t n=0; char *report=cx_read(ledger,&n);
+            ck(lrc==0 && red.rc==0 && red.out && strstr(red.out,"PRERUN_REDS\trows=3\t") && report &&
+               strstr(report,"\nfirst\t") && strstr(report,"\nunknown\t") &&
+               strstr(report,"\ntimeout\t-\t124\t-\tUNMEASURED\trc=124-no-strict-evidence\tincomplete\t") &&
+               !strstr(report,"\nlast\t"),"collect-ledger-counts-each-red-once");
+            if (lrc || red.rc || !report) fprintf(stderr,"collect-ledger transport=%d rc=%d out=%s err=%s\n",lrc,red.rc,red.out?red.out:"",red.err?red.err:"");
+            np_free(&red);
+            free(report);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     long t0 = sy_now_ms();
     char cwd[CPD_PW], base_td[CPD_PW], work[CPD_PW], cmd[8192], out[CPD_OUT];
     int infra_only = 0, main_only = 0, rebase_only = 0, lane_only = 0, split_only = 0;
+    int collect_only = 0;
     const char *tool_arg = 0;
     for (int ai = 1; ai < argc; ai++) {
         if (!strcmp(argv[ai], "--infra")) infra_only = 1;
@@ -305,9 +383,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[ai], "--rebase")) rebase_only = 1;
         else if (!strcmp(argv[ai], "--lane-only")) lane_only = 1;
         else if (!strcmp(argv[ai], "--split-only")) split_only = 1;
+        else if (!strcmp(argv[ai], "--collect-only")) collect_only = 1;
         else if (!strcmp(argv[ai], "--tool") && ai + 1 < argc) tool_arg = argv[++ai];
         else if (!strcmp(argv[ai], "--")) continue;
-        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only|--split-only] [--tool BIN]\n"); return 2; }
+        else { fprintf(stderr, "usage: check-prerun-drive.cx [-- --infra|--main|--rebase|--lane-only|--split-only|--collect-only] [--tool BIN]\n"); return 2; }
     }
     if (infra_only && main_only) { fprintf(stderr, "check-prerun-drive: --infra and --main are mutually exclusive\n"); return 2; }
     if (!getcwd(cwd, sizeof cwd)) return 2;
@@ -336,6 +415,13 @@ int main(int argc, char **argv) {
             printf("PREPARED\tprerun-drive-native\tno-test-result\t(compiled once to private binary under work/)\n");
         }
         if (cx_fmt(cpd_pd_pat, sizeof cpd_pd_pat, "sh '%s/unisacc.com' '%s' --", cwd, pd_src)) return 2;
+    }
+    if (collect_only || (!infra_only && !lane_only && !rebase_only && !split_only && !main_only)) {
+        if (check_collect_reds(work)) return 2;
+        if (collect_only) {
+            printf("CHECK_PRERUN_DRIVE_COLLECT\tassertions=%d\tfailed=%d\n",ck_assertions(),ck_failures());
+            return ck_failures() ? 1 : 0;
+        }
     }
     if (split_only || (!infra_only && !lane_only && !rebase_only)) {
         char split_work[CPD_PW];
