@@ -308,6 +308,7 @@ static int check_collect_reds(const char *work) {
         "case $4 in first) state=FAIL; rc=1;; unknown) state=UNKNOWN; rc=3;; timeout|*,*) exit 124;; *) state=PASS; rc=0;; esac\n"
         "printf '# source=%s layout=fixture ape_sha256=%s\\n' \"$COLLECT_REV\" \"$COLLECT_SHA\" > \"$5\"\n"
         "printf '%s\\tproduct-qualification\\t%s\\t%s\\t%s\\t5\\t0\\t0\\t-\\n' \"$4\" \"$state\" \"$rc\" \"$COLLECT_SHA\" >> \"$5\"\n"
+        "if [ \"$state\" = PASS ]; then printf \"$CPD_RAW_PASS\" \"$4\" \"$COLLECT_SHA\" >> \"$5\"; fi\n"
         "exit \"$rc\"\n";
     char runner[CPD_PW], cand[CPD_PW], wrong[CPD_PW], plan[CPD_PW], path[CPD_PW], ledger[CPD_PW];
     char revline[42], sha[65], env[160];
@@ -413,62 +414,129 @@ static int check_rolling_lanes(const char *work, char *out) {
     return 0;
 }
 
+static int resume_raw(char *verdict, size_t cap, const char *id, const char *sha) {
+    OfBatchRun run = {0};
+    if (cx_fmt(run.id, sizeof run.id, "%s", id) ||
+        cx_fmt(run.candidate, sizeof run.candidate, "%s", sha) ||
+        cx_fmt(run.status, sizeof run.status, "PASS") ||
+        cx_fmt(run.marker, sizeof run.marker, "CHECK") ||
+        cx_fmt(run.headers, sizeof run.headers, "product") ||
+        cx_fmt(run.scope, sizeof run.scope, "actual-one-batch-no-cached-result") ||
+        cx_fmt(run.assertions, sizeof run.assertions, "1") ||
+        of_fmt_batch_run(verdict, cap, &run, 0, 0) <= 0) return -1;
+    return 0;
+}
+
+static int resume_row(char *row, size_t cap, const char *id, const char *sha, int raw) {
+    char verdict[256] = "";
+    if (raw && resume_raw(verdict, sizeof verdict, id, sha)) return -1;
+    return cx_fmt(row, cap, "%s\tproduct-qualification\tPASS\t0\t%s\t1\t0\t0\t-\n%s%s",
+                  id, sha, raw ? "RAW\t" : "", verdict);
+}
+
 static int check_rolling_resume(const char *work, char *out) {
     static const char table[] =
         "# prerun-drive windows\n# timing=wave-v1 jobs=2 budget_ms=75000\n# window-lanes=3\n"
         "window\tjobs\tphase\tcount\tids\n"
-        "W0000\t2\tnormal\t1\ta0\nW0001\t2\tnormal\t2\tb0,b1\nW0002\t2\tnormal\t1\tc0\n";
-    static const char marker[] = "QUALIFY_DONE\twindow=W0000\tjobs=2\tattempts=1\n";
+        "W0000\t2\tnormal\t1\ta0\nW0001\t2\tnormal\t2\tb0,b1\nW0002\t2\tnormal\t2\tc0,c1\n";
     static const char script[] =
-        "case \"$2/$4/$6\" in W0001/b1/1|W0002/c0/1) ;; *) exit 2;; esac\n"
+        "test \"$6\" = 1 || exit 2\n"
+        "case \"$2\" in\n"
+        "  W0001) test \"$4\" = \"$RESUME_EXPECT\" || exit 2\n"
+        "    if [ \"$RESUME_LANES\" -gt 1 ]; then\n"
+        "      n=0; until [ -f \"$RESUME_STAMP\" ]; do n=$((n+1)); [ \"$n\" -lt 20 ] || exit 2; sleep 0.05; done\n"
+        "    fi;;\n"
+        "  W0002) test \"$4\" = c1 || exit 2; : > \"$RESUME_STAMP\";;\n"
+        "  *) exit 2;;\n"
+        "esac\n"
         "printf '# source=%s layout=fixture ape_sha256=%s\\n' \"$COLLECT_REV\" \"$COLLECT_SHA\" > \"$5\"\n"
-        "printf '%s\\tproduct-qualification\\tPASS\\t0\\t%s\\t1\\t0\\t0\\t-\\n' \"$4\" \"$COLLECT_SHA\" >> \"$5\"\n";
+        "for id in $(printf '%s' \"$4\" | tr , ' '); do\n"
+        "  printf '%s\\tproduct-qualification\\tPASS\\t0\\t%s\\t1\\t0\\t0\\t-\\n' \"$id\" \"$COLLECT_SHA\" >> \"$5\"\n"
+        "  printf \"$CPD_RAW_PASS\" \"$id\" \"$COLLECT_SHA\" >> \"$5\"\n"
+        "done\n";
     const char *rev = "0123456789012345678901234567890123456789";
-    char runner[CPD_PW], cand[CPD_PW], plan[CPD_PW], path[CPD_PW], cmd[8192], sha[65], rows[1024];
+    const char *bad_sha = "0000000000000000000000000000000000000000000000000000000000000000";
+    const char *cases[] = {"partial-rolling", "done-missing-strict", "done-empty-strict",
+                           "done-partial-strict", "done-pass-missing-raw", "done-wrong-candidate",
+                           "done-malformed", "wrong-partial-without-marker", "older-pass-not-final",
+                           "plain-done-wrong-candidate", "plain-scout-missing-strict",
+                           "plain-prebuild-empty-strict", "plain-final-fail-no-lf"};
+    char runner[CPD_PW], cand[CPD_PW], plan[CPD_PW], path[CPD_PW], cmd[8192], sha[65], rows[1024], data[1440];
     if (cx_fmt(runner, sizeof runner, "%s/rolling-resume.sh", work) ||
         cx_write(runner, script, sizeof script - 1) ||
         cx_fmt(cand, sizeof cand, "%s/rolling-candidate", work) || cx_write(cand, "candidate\n", 10) ||
         sy_sha256_hex("candidate\n", 10, sha) || sy_setenv("COLLECT_REV", rev, 1) ||
         sy_setenv("COLLECT_SHA", sha, 1)) return 2;
-    for (int lanes = 1; lanes <= 3; lanes += 2) {
-        if (cx_fmt(plan, sizeof plan, "%s/rolling-resume-%d", work, lanes) || sy_mkdir(plan, 0700) ||
+    for (int lanes = 1; lanes <= 3; lanes += 2) for (int arm = 0; arm < sizeof cases / sizeof cases[0]; arm++) {
+        if (cx_fmt(plan, sizeof plan, "%s/rolling-resume-%d-%d", work, lanes, arm) || sy_mkdir(plan, 0700) ||
             sr_pin_no_purge(plan) || cx_fmt(path, sizeof path, "%s/windows.tsv", plan) ||
             cx_write(path, table, sizeof table - 1) || cx_fmt(path, sizeof path, "%s/frozen-source.rev", plan) ||
-            cx_fmt(rows, sizeof rows, "%s\n", rev) || cx_write(path, rows, strlen(rows)) ||
+            cx_fmt(data, sizeof data, "%s\n", rev) || cx_write(path, data, strlen(data)) ||
             cx_fmt(path, sizeof path, "%s/prerun-env.tsv", plan) ||
-            cx_fmt(rows, sizeof rows, "rev\t%s\nape_sha256\t%s\n", rev, sha) || cx_write(path, rows, strlen(rows))) return 2;
-        for (int k = 0; k < 2; k++) {
+            cx_fmt(data, sizeof data, "rev\t%s\nape_sha256\t%s\n", rev, sha) ||
+            cx_write(path, data, strlen(data))) return 2;
+        const char *ids[] = {"a0", "b0", "c0"};
+        for (int k = 0; k < 3; k++) {
+            if (k == 1 && (arm == 1 || arm == 10)) continue;
+            const char *pin = k == 1 && (arm == 5 || arm == 7 || arm == 9) ? bad_sha : sha;
+            char extra[400] = "";
+            if (k == 1 && (arm == 9 || arm == 12) && resume_row(extra, sizeof extra, "b1", pin, 1)) return 2;
             if (cx_fmt(path, sizeof path, "%s/strict-W000%d.tsv", plan, k) ||
-                cx_fmt(rows, sizeof rows, "# source=%s layout=fixture ape_sha256=%s\n"
-                       "%c0\tproduct-qualification\tPASS\t0\t%s\t1\t0\t0\t-\n",
-                       rev, sha, 'a' + k, sha) || cx_write(path, rows, strlen(rows))) return 2;
+                resume_row(rows, sizeof rows, ids[k], pin, k != 1 || arm != 4) ||
+                cx_fmt(data, sizeof data, "%s\n# source=%s layout=fixture ape_sha256=%s\n%s%s%s",
+                       of_strict_header(), rev, pin, rows, extra, k == 1 && arm == 8 ?
+                       "b0\tproduct-qualification\tFAIL\t1\t-\t1\t0\t0\t-\n" : k == 1 && arm == 12 ?
+                       "b0\tproduct-qualification\tFAIL\t1\t-\t1\t0\t0\t-" : "") ||
+                cx_write(path, data, k == 1 && (arm == 2 || arm == 11) ? 0 : strlen(data))) return 2;
         }
-        if (cx_fmt(path, sizeof path, "%s/done.W0000", plan) || cx_write(path, marker, sizeof marker - 1) ||
-            cx_fmt(cmd, sizeof cmd, "UNISACC_PRERUN_NCPU=16 '%s' run --root '%s' --out '%s' --candidate '%s' "
-                   "--mock-runner '%s' --max-jobs 2 --window-lanes %d --max-retries 1 --collect-reds --resume",
-                   cpd_pd_bin, work, plan, cand, runner, lanes)) return 2;
+        for (int k = 0; k <= (arm && arm != 7); k++) {
+            if (cx_fmt(path, sizeof path, "%s/done.W000%d", plan, k) ||
+                cx_fmt(data, sizeof data, k == 1 && arm == 6 ? "wrong marker %d\n" :
+                       "QUALIFY_DONE\twindow=W000%d\tjobs=2\tattempts=1\n", k) ||
+                (k == 1 && arm == 10 && cx_fmt(data, sizeof data, "SCOUT_ONLY\n")) ||
+                (k == 1 && arm == 11 && cx_fmt(data, sizeof data, "PREBUILD_SELF\tOK\n")) ||
+                cx_write(path, data, strlen(data))) return 2;
+        }
+        const char *expected = arm == 1 || arm == 2 || arm == 4 || arm == 8 ? "b0,b1" :
+                               arm == 12 ? "b0" : "b1";
+        if (cx_fmt(cmd, sizeof cmd, "RESUME_LANES=%d RESUME_EXPECT='%s' RESUME_STAMP='%s/resume-peer' "
+                   "UNISACC_PRERUN_NCPU=16 '%s' run --root '%s' --out '%s' --candidate '%s' "
+                   "--mock-runner '%s' --max-jobs 2 --window-lanes %d --max-retries 1 %s --resume",
+                   lanes, expected, plan, cpd_pd_bin, work, plan, cand, runner, lanes,
+                   arm < 9 ? "--collect-reds" : "")) return 2;
         int rc = ckk_sh("rolling-resume", cmd, out, CPD_OUT);
-        int ok = rc == 0 && ckk_has(out, CPD_OUT, "status=DONE\tran=2\tskipped=1\t") &&
-                 !ckk_has(out, CPD_OUT, "window=W0000\tphase=") &&
-                 ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0002") == (lanes > 1) &&
-                 !ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0001");
-        if (!ok) fprintf(stderr, "resume lanes=%d rc=%d\n%.4400s", lanes, rc, out);
-        ck(ok, lanes == 1 ? "serial-resume-skips-done-and-runs-only-unfinished" :
-                           "rolling-resume-skips-done-and-runs-only-unfinished");
-        if (cx_fmt(path, sizeof path, "%s/strict-W0000.tsv", plan) ||
-            cx_fmt(rows, sizeof rows, "# source=%s layout=fixture ape_sha256=%064d\n", rev, 0) ||
-            cx_write(path, rows, strlen(rows))) return 2;
-        rc = ckk_sh("rolling-resume-wrong-strict", cmd, out, CPD_OUT);
-        ck(rc == 2 && ckk_has(out, CPD_OUT, "reason=collect-reds-strict-identity") &&
-           !ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\t"),
-           lanes == 1 ? "serial-resume-refuses-wrong-strict-candidate" : "rolling-resume-refuses-wrong-strict-candidate");
-        if (cx_fmt(path, sizeof path, "%s/done.W0000", plan) ||
-            cx_write(path, "wrong window\n", 13)) return 2;
-        rc = ckk_sh("rolling-resume-bad-marker", cmd, out, CPD_OUT);
-        ck(rc == 2 && ckk_has(out, CPD_OUT, "reason=done-marker-format") &&
-           !ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\t"),
-           lanes == 1 ? "serial-resume-refuses-malformed-done" : "rolling-resume-refuses-malformed-done");
+        const char *refuse = arm == 6 ? "done-marker-format" :
+                             arm == 5 || arm == 7 ? "collect-reds-strict-identity" :
+                             arm == 9 ? "resume-strict-identity" :
+                             arm == 10 || arm == 11 ? "done-marker-phase" : 0;
+        int ok = refuse ?
+            rc == 2 && ckk_has(out, CPD_OUT, refuse) &&
+            !ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\t") && !ckk_has(out, CPD_OUT, "PRERUN_WINDOW\t") :
+            rc == 0 && ckk_has(out, CPD_OUT, "status=DONE\tran=2\tskipped=1\t") &&
+            !ckk_has(out, CPD_OUT, "window=W0000\tphase=") &&
+            ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0001") == (lanes > 1) &&
+            ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0002") == (lanes > 1);
+        if (cx_fmt(data, sizeof data, "%s-resume-%s", lanes == 1 ? "serial" : "rolling", cases[arm])) return 2;
+        if (!ok) fprintf(stderr, "resume lanes=%d case=%s rc=%d\n%.2500s\n", lanes, cases[arm], rc, out);
+        ck(ok, data);
     }
+    const char *second = strstr(table, "W0001\t");
+    if (!second || cx_fmt(plan, sizeof plan, "%s/resume-dash", work) || sy_mkdir(plan, 0700) ||
+        sr_pin_no_purge(plan) || cx_fmt(path, sizeof path, "%s/windows.tsv", plan) ||
+        cx_write(path, table, second - table) || cx_fmt(path, sizeof path, "%s/strict-W0000.tsv", plan) ||
+        resume_row(rows, sizeof rows, "a0", bad_sha, 1) ||
+        cx_fmt(data, sizeof data, "%s\n# source=%s layout=fixture ape_sha256=%s\n%s",
+               of_strict_header(), rev, bad_sha, rows) || cx_write(path, data, strlen(data)) ||
+        cx_fmt(path, sizeof path, "%s/done.W0000", plan) ||
+        cx_fmt(data, sizeof data, "QUALIFY_DONE\twindow=W0000\tjobs=2\tattempts=1\n") ||
+        cx_write(path, data, strlen(data)) ||
+        cx_fmt(cmd, sizeof cmd, "'%s' run --root '%s' --out '%s' --candidate - --resume",
+               cpd_pd_bin, work, plan)) return 2;
+    int dash = ckk_sh("resume-dash", cmd, out, CPD_OUT);
+    if (cx_fmt(path, sizeof path, "%s/run.done", plan)) return 2;
+    ck(dash == 2 && ckk_has(out, CPD_OUT, "run-requires-out-and-candidate") &&
+       !ckk_has(out, CPD_OUT, "PRERUN_RUN_START\t") && sy_exists(path) == 0,
+       "real-resume-rejects-dash-before-reusing-old-strict");
     return 0;
 }
 
@@ -543,6 +611,11 @@ int main(int argc, char **argv) {
     }
     if (infra_only && main_only) { fprintf(stderr, "check-prerun-drive: --infra and --main are mutually exclusive\n"); return 2; }
     if (!getcwd(cwd, sizeof cwd)) return 2;
+    char verdict[256], raw_format[264];
+    if (resume_raw(verdict, sizeof verdict, "%s", "%s") ||
+        cx_fmt(raw_format, sizeof raw_format, "RAW\t%s", verdict) ||
+        sy_setenv("CPD_RAW_PASS", raw_format, 1) ||
+        sy_setenv("CPD_FIXTURE_SHA", "aaa0000000000000000000000000000000000000000000000000000000000000", 1)) return 2;
     if (sr_default("check-prerun-drive", base_td, sizeof base_td) != 0) return 2;
     if (mkdir(base_td, 0700) != 0 && errno != EEXIST) return 2;
     if (cx_fmt(work, sizeof work, "%s/cpd-%d", base_td, (int)getpid())) return 2;
@@ -578,6 +651,7 @@ int main(int argc, char **argv) {
             return ck_failures() ? 1 : 0;
         }
     }
+    if (main_only && check_rolling_resume(work, out)) return 2;
     if (planned_only) {
         static const char windows[] = "# prerun-drive windows\n# timing=wave-v1 jobs=1 budget_ms=55000\n"
             "window\tjobs\tphase\tcount\tids\nW0000\t1\tlong\t1\talpha\n";
@@ -1387,7 +1461,8 @@ int main(int argc, char **argv) {
             "  exit 1\n"
             "fi\n"
             "for id in $(printf '%s' \"$ids\" | tr ',' ' '); do\n"
-            "  printf '%s\\tproduct-qualification\\tPASS\\t0\\taaa\\t50\\t1.0\\t0\\t-\\n' \"$id\" >> \"$out\"\n"
+            "  printf '%s\\tproduct-qualification\\tPASS\\t0\\t%s\\t50\\t1.0\\t0\\t-\\n' \"$id\" \"$CPD_FIXTURE_SHA\" >> \"$out\"\n"
+            "  printf \"$CPD_RAW_PASS\" \"$id\" \"$CPD_FIXTURE_SHA\" >> \"$out\"\n"
             "done\n"
             "exit 0\n";
         if (cx_write(mock, ms, strlen(ms))) return 2;
@@ -1798,15 +1873,21 @@ int main(int argc, char **argv) {
             "      if [ \"$1\" = \"--ids\" ]; then ids=\"$2\"; shift 2; continue; fi\n"
             "      shift\n"
             "    done\n"
-            "    echo \"# devsvc qualify\" > \"$out\"\n"
+            "    root=$(dirname \"$0\"); sha=$(sha256sum \"$0\"); sha=${sha%% *}\n"
+            "    rev=$(git -C \"$root\" rev-parse HEAD) || exit 2\n"
+            "    printf '# source=%s layout=fixture ape_sha256=%s\\n' \"$rev\" \"$sha\" > \"$out\"\n"
             "    printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' >> \"$out\"\n"
             "    for id in $(printf '%s' \"$ids\" | tr ',' ' '); do\n"
-            "      printf '%s\\tproduct-qualification\\tPASS\\t0\\taaa\\t50\\t1.0\\t0\\t-\\n' \"$id\" >> \"$out\"\n"
+            "      printf '%s\\tproduct-qualification\\tPASS\\t0\\t%s\\t50\\t1.0\\t0\\t-\\n' \"$id\" \"$sha\" >> \"$out\"\n"
+            "      printf \"$CPD_RAW_PASS\" \"$id\" \"$sha\" >> \"$out\"\n"
             "    done\n"
             "    exit 0 ;;\n"
             "esac\n"
             "exit 1\n";
         if (cx_write(pbcom, pb_launcher, strlen(pb_launcher))) return 2;
+        if (cx_fmt(cmd, sizeof cmd,
+            "git -C '%s' init -q && git -C '%s' -c user.name=fixture -c user.email=fixture@example.test -c commit.gpgsign=false commit --allow-empty -qm fixture",
+            pbroot, pbroot) || ckk_sh("check-prerun-drive", cmd, out, sizeof out)) return 2;
         if (cx_fmt(cmd, sizeof cmd,
             "sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- plan --ids-file '%s' --out '%s' --win-size 8 --warmup 2",
             cwd, cwd, pbids, pbdir)) return 2;
@@ -2244,10 +2325,13 @@ int main(int argc, char **argv) {
             "W0001\t1\tlong\t1\tlater\n";
         const char *script =
             "#!/bin/sh\n"
-            "if [ \"$3\" = 2 ]; then printf 'p1\\tdom\\tPASS\\t0\\taaa\\t5\\n' > \"$5\"; exit 124; fi\n"
+            "if [ \"$3\" = 2 ]; then\n"
+            "  printf 'p1\\tdom\\tPASS\\t0\\t%s\\t5\\t1.0\\t0\\t-\\n' \"$CPD_FIXTURE_SHA\" > \"$5\"\n"
+            "  printf \"$CPD_RAW_PASS\" p1 \"$CPD_FIXTURE_SHA\" >> \"$5\"; exit 124; fi\n"
             "if [ \"$4\" = p3 ] && [ ! -f allow-serial ]; then exit 124; fi\n"
-            "if [ \"$4\" = p4 ]; then printf 'p4\\tdom\\tFAIL\\t1\\taaa\\t7\\n' > \"$5\"; exit 1; fi\n"
-            "printf '%s\\tdom\\tPASS\\t0\\taaa\\t6\\n' \"$4\" > \"$5\"\n";
+            "if [ \"$4\" = p4 ]; then printf 'p4\\tdom\\tFAIL\\t1\\taaa\\t7\\t1.0\\t0\\t-\\n' > \"$5\"; exit 1; fi\n"
+            "printf '%s\\tdom\\tPASS\\t0\\t%s\\t6\\t1.0\\t0\\t-\\n' \"$4\" \"$CPD_FIXTURE_SHA\" > \"$5\"\n"
+            "printf \"$CPD_RAW_PASS\" \"$4\" \"$CPD_FIXTURE_SHA\" >> \"$5\"\n";
         if(cx_fmt(plan,sizeof plan,"%s/recovery",work)||sy_mkdir_all(plan,0700)||sr_pin_no_purge(plan)||
            cx_fmt(windows,sizeof windows,"%s/windows.tsv",plan)||cx_write(windows,layout,strlen(layout))||
            cx_fmt(mock,sizeof mock,"%s/recover.sh",work)||cx_write(mock,script,strlen(script))||
@@ -2272,8 +2356,12 @@ int main(int argc, char **argv) {
         if(cx_fmt(cmd,sizeof cmd,"sh '%s/unisacc.com' '%s/tools/prerun-drive.cx' -- merge --in-dir '%s' --out '%s'",cwd,cwd,plan,plan))return 2;
         rc=ckk_sh("check-prerun-drive",cmd,out,sizeof out);
         size_t mn=0; char *m=(char *)cx_read(merged,&mn);
+        char p1[256], p3[256];
+        const char *pin = sy_env("CPD_FIXTURE_SHA");
+        if (cx_fmt(p1, sizeof p1, "p1\tdom\tPASS\t0\t%s\t5\t1.0\t0\t-\n", pin) ||
+            cx_fmt(p3, sizeof p3, "p3\tdom\tPASS\t0\t%s\t6\t1.0\t0\t-\n", pin)) return 2;
         ck(rc==0&&ckk_has(out,CPD_OUT,"batches=5\tPASS=4\tFAIL=1\tUNKNOWN=0")&&
-           rows_have(m,mn,"p1\tdom\tPASS\t0\taaa\t5\n")&&rows_have(m,mn,"p3\tdom\tPASS\t0\taaa\t6\n"),
+           rows_have(m,mn,p1)&&rows_have(m,mn,p3),
            "merge-preserves-original-and-recovered-batch-rows");
         free(m);
     }

@@ -1147,12 +1147,86 @@ static void pd_ingest_strict_buf(const char *b, int64_t n) {
     }
 }
 
+static int pd_resume_pass_raw(const char *line, long len, const char *next, long remain) {
+    if (remain < 4 || memcmp(next, "RAW\t", 4)) return 0;
+    const char *end = memchr(next, '\n', remain);
+    OfStrictRow row;
+    OfBatchRun raw;
+    return of_parse_strict_row(line, len, &row, 0, 0) == 1 && row.rc == 0 &&
+        of_parse_batch_run(next + 4, (end ? end : next + remain) - next - 4, &raw, 0, 0) == 1 &&
+        raw.rc == 0 && raw.transport == 0 && tx_eqz(raw.status, "PASS") &&
+        tx_eqz(raw.id, row.batch) && tx_eqz(raw.candidate, row.candidate) && pm_hex(raw.candidate, 64);
+}
+
+static int pd_resume_has_later_row(const char *row, const char *end, const char *id, long len) {
+    while (row < end) {
+        const char *nl = memchr(row, '\n', end - row);
+        const char *stop = nl ? nl : end;
+        if (stop - row > len && row[len] == '\t' && !memcmp(row, id, len)) return 1;
+        row = nl ? nl + 1 : end;
+    }
+    return 0;
+}
+
+/* A native marker proves dispatch ended, not that every requested batch has
+ * a terminal receipt. Only the last strict row for each batch can complete it. */
+static int pd_window_completed_evidence(const char *path, const char *ids, int allow_red) {
+    sy_stat_t st;
+    unsigned char *bytes = 0;
+    int64_t n = 0;
+    if (sy_lstat(path, &st) || st.kind != 'f' || st.size <= 0 ||
+        sy_read_file(path, &bytes, &n, 4 << 20)) return 0;
+    int good = 1;
+    for (const char *id = ids; *id && good;) {
+        const char *comma = strchr(id, ',');
+        long idlen = comma ? comma - id : strlen(id);
+        int completed = 0;
+        const char *row = (const char *)bytes, *limit = row + n;
+        while (row < limit) {
+            const char *nl = memchr(row, '\n', limit - row);
+            const char *end = nl ? nl : limit;
+            const char *next = nl ? nl + 1 : limit;
+            const char *tab = memchr(row, '\t', end - row);
+            if (tab && tab - row == idlen && !memcmp(row, id, idlen)) {
+                OfStrictRow r;
+                completed = of_parse_strict_row(row, end - row, &r, 0, 0) == 1 &&
+                    (tx_eqz(r.status, "PASS") ?
+                     pd_resume_pass_raw(row, end - row, next, limit - next) :
+                     pd_planned_unmeasured(row, end - row, next, limit - next) ||
+                     (allow_red && (tx_eqz(r.status, "FAIL") || tx_eqz(r.status, "UNKNOWN"))));
+            }
+            row = next;
+        }
+        good = completed;
+        id += idlen + !!comma;
+    }
+    mm_free(bytes);
+    return good;
+}
+
+/* Manual, scout and prebuild markers have separate completion contracts. */
+static int pd_native_qualification(const char *path) {
+    char text[512];
+    int fd = sy_open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    long n = sy_read(fd, text, sizeof text - 1);
+    sy_close(fd);
+    if (n <= 0) return -1;
+    text[n] = 0;
+    if (!strncmp(text, "QUALIFY_DONE\t", 13)) return strstr(text, "\tfail-kept=1\t") ? 2 : 1;
+    if (tx_eqz(text, "EXPECTED_FAIL\n")) return 2;
+    if (tx_eqz(text, "SERIAL_DONE\n")) return 3;
+    if (tx_eqz(text, "SCOUT_ONLY\n")) return 4;
+    if (!strncmp(text, "PREBUILD_SELF\t", 14)) return 5;
+    return 0;
+}
+
 /* Harvest already-completed PASS and planned UNMEASURED rows from existing window evidence
  * so an outer window timeout or resumed partial window never discards completed batches. */
 static int pd_harvest_passed(const char *outp, char *saved_hdr, size_t hdr_cap,
                              char *saved_rows, size_t rows_cap, size_t *rows_len,
                              int *passed_flags, char win_ids[][128], int nwin,
-                             char *rem_ids, size_t rem_cap) {
+                             char *rem_ids, size_t rem_cap, int require_raw) {
     unsigned char *b = 0; int64_t n = 0;
     int fresh_planned = 0;
     if (sy_read_file(outp, &b, &n, 4 << 20) == 0 && b && n > 0) {
@@ -1201,6 +1275,9 @@ static int pd_harvest_passed(const char *outp, char *saved_hdr, size_t hdr_cap,
                 cols[nc] = line + cs; clens[nc] = p - cs; nc++; p++;
             }
             int pass = nc >= 3 && clens[2] == 4 && memcmp(cols[2], "PASS", 4) == 0;
+            if (require_raw && ((pass && !pd_resume_pass_raw(line, llen, (const char *)b + pos, n - pos)) ||
+                (nc >= 3 && pd_resume_has_later_row((const char *)b + pos, (const char *)b + n, cols[0], clens[0]))))
+                continue;
             if (pass || pd_planned_unmeasured(line, llen, (const char *)b + pos, n - pos)) {
                 for (int wi = 0; wi < nwin; wi++) {
                     if (!passed_flags[wi] && strlen(win_ids[wi]) == (size_t)clens[0] &&
@@ -1689,25 +1766,36 @@ static int pd_collect_identity(const char *path) {
     if (rc == -ENOENT) return 0;
     if (rc || !buf) { mm_free(buf); return -1; }
     if (!n) { mm_free(buf); return 0; }
-    char header[192];
-    int bad = cx_fmt(header, sizeof header, "# source=%s ", pd_collect_rev);
-    const char *end = memchr(buf, '\n', n);
-    if (!bad) {
-        size_t len = strlen(header);
-        const char *key = end && end - (const char *)buf >= (long)len ? strstr((const char *)buf, " ape_sha256=") : 0;
-        bad = !key || key >= end || end - key < 76 || memcmp(buf, header, len) ||
-              memcmp(key + 12, pd_collect_sha, 64) || (end - key != 76 && (end - key != 77 || key[76] != '\r'));
-    }
-    for (const char *row = bad ? 0 : end + 1, *limit = (const char *)buf + n; row && row < limit; ) {
-        const char *next = memchr(row, '\n', limit - row);
+    const char *limit = (const char *)buf + n;
+    int bad = 0, seen = 0;
+    for (const char *row = (const char *)buf; row < limit;) {
+        const char *end = memchr(row, '\n', limit - row);
+        const char *next = end ? end + 1 : limit;
+        long len = (end ? end : limit) - row;
+        if (len && row[len - 1] == '\r') len--;
+        if (len >= 9 && !memcmp(row, "# source=", 9)) {
+            const long key = tx_find(row, len, " ape_sha256=", 12);
+            if (len < 50 || row[49] != ' ' || memcmp(row + 9, pd_collect_rev, 40) ||
+                key < 50 || key + 76 != len || memcmp(row + key + 12, pd_collect_sha, 64)) {
+                bad = 1; break;
+            }
+            seen = 1;
+        }
         OfStrictRow parsed;
-        int status = of_parse_strict_row(row, (next ? next : limit) - row, &parsed, 0, 0);
-        if (status < 0 || (status > 0 && strcmp(parsed.status, "INVALID") && strcmp(parsed.candidate, "-") &&
-            strcmp(parsed.candidate, pd_collect_sha))) { bad = 1; break; }
-        row = next ? next + 1 : limit;
+        int status = of_parse_strict_row(row, len, &parsed, 0, 0);
+        if (status < 0 || (status > 0 && (!seen || (strcmp(parsed.status, "INVALID") &&
+            strcmp(parsed.candidate, "-") && strcmp(parsed.candidate, pd_collect_sha))))) {
+            bad = 1; break;
+        }
+        row = next;
     }
     mm_free(buf);
-    return bad ? -1 : 0;
+    return bad || !seen ? -1 : 0;
+}
+
+static const char *pd_resume_identity(const char *strict) {
+    if (!pd_collect_sha[0] || !pd_collect_identity(strict)) return 0;
+    return pd_collect_reds ? "collect-reds-strict-identity" : "resume-strict-identity";
 }
 
 /* Keep the original wave and its completed rows. Recovery receipts sort
@@ -1723,9 +1811,12 @@ static int pd_recover_serial(const char *root, const char *cand, const char *out
             cx_fmt(outp, sizeof outp, "%s/strict-%s.tsv", out_dir, part) ||
             cx_fmt(done, sizeof done, "%s/done.%s", out_dir, part)) return -1;
         if (resume && sy_exists(done) == 1) {
-            if (pd_collect_reds && pd_collect_identity(outp)) return -1;
+            int native = pd_native_qualification(done);
+            if (native < 0 || native == 5 || (native == 4 && !pd_scout) ||
+                pd_resume_identity(outp)) return -1;
             int prior = pd_batch_receipt(outp, ids[i], 0);
-            if (prior == 1 || (prior && !pd_collect_reds)) continue;
+            if ((prior == 1 || (prior && !pd_collect_reds)) &&
+                pd_window_completed_evidence(outp, ids[i], prior == 2)) continue;
         }
         int matched = 0, tries = 0, rc = 0;
         for (int attempt = 1; attempt <= max_retries; attempt++) {
@@ -2777,14 +2868,13 @@ static int pd_run_one_window(PdWindowRun *run, const PdWindow *window, PdLane *p
         saved_rows[0] = 0;
         cx_fmt(rem_ids, sizeof rem_ids, "%s", ids);
         if (!prefetched && resume && sy_lstat(outp, &st) == 0) {
-            if (pd_collect_reds && pd_collect_identity(outp)) {
-                return pd_refuse("collect-reds-strict-identity");
-            }
+            const char *why = pd_resume_identity(outp);
+            if (why) return pd_refuse(why);
             if (pd_verify_window_source(outp, wid, 0, eff_root, frozen_rev)) {
                 return 1;
             }
             pd_harvest_passed(outp, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows, &saved_len,
-                              passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
+                              passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids, 1);
             if (!rem_ids[0]) {
                 char dline[128];
                 cx_fmt(dline, sizeof dline, "QUALIFY_DONE\twindow=%s\tjobs=%d\tattempts=1\n", wid, jobs);
@@ -2860,7 +2950,7 @@ static int pd_run_one_window(PdWindowRun *run, const PdWindow *window, PdLane *p
             }
             /* Harvest before merging history: an exit 4 must carry a newly accounted plan row. */
             int fresh_planned = pd_harvest_passed(outp, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows,
-                                                 &saved_len, passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
+                                                 &saved_len, passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids, 0);
             if (rc == 4 && (!fresh_planned || rem_ids[0])) {
                 char rejected[PD_PW];
                 if (cx_fmt(rejected, sizeof rejected, "%s.rejected-rc4", outp)) {
@@ -3056,7 +3146,7 @@ typedef struct {
 typedef struct {
     PdWindow window;
     const PdRolling *run;
-    int pid, fds[2];
+    int pid, fds[2], resume;
     long deadline_ms;
     char temp[PD_PW];
 } PdRollingSlot;
@@ -3081,11 +3171,16 @@ static int pd_rolling_ids(const char *ids) {
 }
 
 static int pd_rolling_eligible(const PdWindow *w, int resume, const char *dir) {
+    if (!(tx_eqz(w->phase, "normal") || pd_can_share_window(w->phase, w->ids, w->jobs)) ||
+        !pd_rolling_ids(w->ids)) return 0;
+    if (!resume) return 1;
     char serial[PD_PW];
-    return (tx_eqz(w->phase, "normal") || pd_can_share_window(w->phase, w->ids, w->jobs)) &&
-           pd_rolling_ids(w->ids) &&
-           (!resume || (!cx_fmt(serial, sizeof serial, "%s/serial.%s", dir, w->wid) &&
-                        sy_exists(serial) == 0 && sy_exists(w->strict) == 0 && sy_exists(w->done) == 0));
+    if (cx_fmt(serial, sizeof serial, "%s/serial.%s", dir, w->wid) ||
+        sy_exists(serial) != 0 || sy_exists(w->done) != 0) return 0;
+    sy_stat_t st;
+    int rc = sy_lstat(w->strict, &st);
+    return rc == -ENOENT ||
+        (!rc && st.kind == 'f' && !pd_resume_identity(w->strict));
 }
 
 static int pd_rolling_child(void *opaque) {
@@ -3105,7 +3200,7 @@ static int pd_rolling_child(void *opaque) {
     PdRollingResult result;
     result.rc = pd_run_one_window(&progress, &s->window, 0, r->root, r->eff_root, r->cand,
                                   r->out_dir, r->canonical_dir, r->mock, r->rev,
-                                  s->window.jobs, 1, 0, r->max_jobs, r->max_retries);
+                                  s->window.jobs, 1, s->resume, r->max_jobs, r->max_retries);
     result.ran = progress.ran;
     result.incomplete = progress.incomplete;
     result.final_rc = progress.final_rc;
@@ -3162,6 +3257,7 @@ static int pd_rolling_segment(PdRolling *r, PdWindow *pending, const unsigned ch
             if (pd_check_min_free(r->out_dir, pending->wid, r->min_free_bytes)) { rc = 2; break; }
             s->window = *pending;
             s->run = r;
+            s->resume = resume;
             int count = 1;
             for (const char *p = pending->ids; *p; p++) if (*p == ',') count++;
             /* Watchdog for the worker itself, not an extension of the attempt
@@ -3272,7 +3368,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         mm_free(wb);
         return pd_refuse("timed-plan-exceeds-max-jobs");
     }
-    char frozen_root[PD_PW], frozen_rev[64], canonical_dir[PD_PW], resume_sha[65] = "";
+    char frozen_root[PD_PW], frozen_rev[64], canonical_dir[PD_PW];
     if (sy_realpath(out_dir, canonical_dir, sizeof canonical_dir) <= 0) {
         mm_free(wb); return pd_refuse("run-output-directory");
     }
@@ -3328,16 +3424,18 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         printf("PRERUN_FROZEN_SOURCE\trev=%s\troot=%s\n", frozen_rev, eff_root);
         fflush(stdout);
     }
-    if (pd_collect_reds) {
-        char plan_rev[64], plan_sha[65];
-        if (!pm_hex(frozen_rev, 40) || pd_file_sha256_hex(cand, pd_collect_sha) ||
-            cx_fmt(pd_collect_rev, sizeof pd_collect_rev, "%s", frozen_rev)) {
-            mm_free(wb); return pd_refuse("collect-reds-identity");
+    if (pd_collect_reds || (resume && !tx_eqz(cand, "-"))) {
+        int rev_ok = pm_hex(frozen_rev, 40) &&
+                     !cx_fmt(pd_collect_rev, sizeof pd_collect_rev, "%s", frozen_rev);
+        if (!rev_ok || pd_file_sha256_hex(cand, pd_collect_sha)) {
+            mm_free(wb); return pd_refuse(pd_collect_reds ? "collect-reds-identity" : "resume-identity");
         }
-        if (!pd_env_lookup(out_dir, "rev", plan_rev, sizeof plan_rev) ||
-            !pd_env_lookup(out_dir, "ape_sha256", plan_sha, sizeof plan_sha) ||
-            !tx_eqz(plan_rev, pd_collect_rev) || !tx_eqz(plan_sha, pd_collect_sha)) {
-            mm_free(wb); return pd_refuse("collect-reds-plan-identity");
+        char plan_rev[64], plan_sha[65];
+        int has_rev = pd_env_lookup(out_dir, "rev", plan_rev, sizeof plan_rev);
+        int has_sha = pd_env_lookup(out_dir, "ape_sha256", plan_sha, sizeof plan_sha);
+        if ((pd_collect_reds || has_rev || has_sha) &&
+            (!has_rev || !has_sha || !tx_eqz(plan_rev, pd_collect_rev) || !tx_eqz(plan_sha, pd_collect_sha))) {
+            mm_free(wb); return pd_refuse(pd_collect_reds ? "collect-reds-plan-identity" : "resume-plan-identity");
         }
     }
     pd_prepare_opt_frame4(eff_root, cand, out_dir, mock_runner, resume, wb, wn);
@@ -3387,19 +3485,27 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         if (resume) {
             int done_stat = sy_lstat(donep, &st);
             if (!done_stat) {
-                if (!tx_eqz(cand, "-") && !resume_sha[0] && pd_file_sha256_hex(cand, resume_sha)) {
-                    mm_free(wb); return pd_refuse("done-marker-candidate-unreadable");
-                }
-                const char *why = pm_verify_marker(donep, outp, wid, frozen_rev, resume_sha);
-                if (!why && pd_collect_reds && pd_collect_identity(outp)) why = "collect-reds-strict-identity";
+                const char *why = pm_verify_marker(donep, outp, wid, frozen_rev, pd_collect_sha);
+                if (!why) why = pd_resume_identity(outp);
                 if (why) {
                     printf("PRERUN_MARKER_REFUSE\twindow=%s\treason=%s\n", wid, why);
                     mm_free(wb); return 2;
                 }
-                skipped++;
-                continue;
+                int native = pd_native_qualification(donep);
+                if (native < 0) { mm_free(wb); return pd_refuse("done-marker-read"); }
+                int prebuild = tx_eqz(phase, "prebuild-self");
+                if ((native == 5) != prebuild || (native == 4 && !pd_scout)) {
+                    mm_free(wb); return pd_refuse("done-marker-phase");
+                }
+                if (!native || native == 5 ||
+                    (native != 3 && pd_window_completed_evidence(outp, ids, native == 2 || native == 4))) {
+                    skipped++;
+                    continue;
+                }
+                if (sy_unlink(donep)) { mm_free(wb); return pd_refuse("done-marker-incomplete-unlink"); }
+                printf("PRERUN_MARKER_RETRY\twindow=%s\treason=incomplete-strict\n", wid);
             }
-            if (done_stat != -ENOENT) { mm_free(wb); return pd_refuse("done-marker-stat"); }
+            if (done_stat && done_stat != -ENOENT) { mm_free(wb); return pd_refuse("done-marker-stat"); }
         }
         if (pd_check_min_free(out_dir, wid, min_free_bytes)) {
             mm_free(wb);
@@ -5070,7 +5176,7 @@ int main(int argc, char **argv) {
         }
         if (!root) root = ".";
         if (sy_realpath(root, real_root, sizeof real_root) > 0 && real_root[0]) root = real_root;
-        if (!out_d || (!cand && !mock_r)) return pd_refuse("run-requires-out-and-candidate");
+        if (!out_d || (!mock_r && (!cand || tx_eqz(cand, "-")))) return pd_refuse("run-requires-out-and-candidate");
         if (max_ret < 1 || max_ret > 3) return pd_refuse("invalid-max-retries");
         return pd_cmd_run(root, cand ? cand : "-", out_d, resume, max_j, load_cap, max_ret, lanes, mock_r, min_free_bytes);
     }
