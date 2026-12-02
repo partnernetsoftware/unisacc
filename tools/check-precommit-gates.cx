@@ -37,8 +37,8 @@
 #define PCG_BASE "9a69f28dbc"       /* tools/precommit.cx before read sets */
 #define PCG_BASE_CO "b94d1a83a2"    /* tools/commit-own.cx before the reuse record */
 #define T "\t"
-#define PCG_MK "mk(){ sh \"$COMMIT_GATE_FIXTURE_PRODUCT\" \"$COMMIT_GATE_FIXTURE_SOURCE\" -- --fixture-batch \"$1\" precommit > \"fixture-$1.out\"; }; "
-#define PCG_RUN "pcg_run(){ tool=$1; shift; if [ \"$tool\" = tools/precommit.cx ] && [ -n \"${PCG_PRECOMMIT_TOOL:-}\" ]; then \"$PCG_PRECOMMIT_TOOL\" \"$@\"; elif [ -n \"${DEVSVC_SELF_BIN:-}\" ] && [ -x \"$DEVSVC_SELF_BIN\" ]; then \"$DEVSVC_SELF_BIN\" run --local --quiet \"$tool\" -- \"$@\"; else sh ./unisacc.com \"$tool\" -- \"$@\"; fi; }; "
+#define PCG_MK "mk(){ if [ -n \"${PCG_FIXTURE_TOOL:-}\" ]; then \"$PCG_FIXTURE_TOOL\" --fixture-batch \"$1\" precommit; else sh \"$COMMIT_GATE_FIXTURE_PRODUCT\" \"$COMMIT_GATE_FIXTURE_SOURCE\" -- --fixture-batch \"$1\" precommit; fi > \"fixture-$1.out\"; }; "
+#define PCG_RUN "pcg_run(){ tool=$1; shift; if [ \"$tool\" = tools/precommit.cx ] && [ -n \"${PCG_PRECOMMIT_TOOL:-}\" ]; then \"$PCG_PRECOMMIT_TOOL\" \"$@\"; elif [ \"$tool\" = tools/tool-index.cx ] && [ -n \"${PCG_INDEX_TOOL:-}\" ]; then \"$PCG_INDEX_TOOL\" \"$@\"; elif [ -n \"${PCG_FLOW_TOOL:-}\" ]; then sh ./unisacc.com \"$tool\" -- \"$@\"; elif [ -n \"${DEVSVC_SELF_BIN:-}\" ] && [ -x \"$DEVSVC_SELF_BIN\" ]; then \"$DEVSVC_SELF_BIN\" run --local --quiet \"$tool\" -- \"$@\"; else sh ./unisacc.com \"$tool\" -- \"$@\"; fi; }; "
 
 static int failed;
 static double batch_hard_at;
@@ -294,10 +294,28 @@ static int reuse_blocked_plus_one(const char *now, const char *base) {
     return *a == '\n' && *b == '\n' && current > old && current - old == 1;
 }
 
+/* The current verdict calls flow, which in turn calls this same precommit for
+ * --plan and --from-run. Forward those existing tool entrypoints only in the
+ * private fixture; all gate inputs and every judge invocation stay live. */
+static void reuse_fixture_launcher(void) {
+    if (!sy_env("PCG_FLOW_TOOL")) return;
+    char path[2600];
+    const char shell[] =
+        "#!/bin/sh\n"
+        "case \"$1:$2\" in\n"
+        "tools/precommit.cx:--) shift 2; exec \"$PCG_PRECOMMIT_TOOL\" \"$@\" ;;\n"
+        "tools/precommit-flow.cx:--) shift 2; exec \"$PCG_FLOW_TOOL\" \"$@\" ;;\n"
+        "esac\n"
+        "exec sh \"$COMMIT_GATE_FIXTURE_PRODUCT\" \"$@\"\n";
+    if (cx_fmt(path,sizeof path,"%s/unisacc.com",fx) || sy_unlink(path) ||
+        sy_write_atomic(path,shell,sizeof shell-1,0700)) die("reuse fixture launcher");
+}
+
 static void group_reuse(int part) {
     static char out[16384];
     const char *stage=PCG_MK "mk zzg1 && git add tests/manifests/zzg1.tsv";
     if(sh(stage,out,sizeof out,1)) { sy_eprintf("%s\n",out); die("reuse fixture manifest"); }
+    if(part==1) reuse_fixture_launcher();
     if(part==0 || part==1) {
     sh(PCG_RUN
        " ( pcg_run tools/precommit.cx > dn.out 2>&1; echo $? > dn.rc ) & ( pcg_run tools/precommit-base.cx > db.out 2>&1; echo $? > db.rc ) & wait;"
@@ -1001,8 +1019,15 @@ static void group_canary_cxlib(int prepared) {
     if (failed) sy_printf("%s\n", out);
 }
 
+static int prepared_executable(const char *path) {
+    sy_stat_t st;
+    return path && path[0] == '/' && !sy_stat(path, &st) && st.kind == 'f' && access(path, X_OK) == 0;
+}
+
 int main(int argc, char **argv) {
-    if (sy_unsetenv("PCG_PRECOMMIT_TOOL")) die("prepared precommit environment");
+    if (sy_unsetenv("PCG_PRECOMMIT_TOOL") || sy_unsetenv("PCG_FIXTURE_TOOL") ||
+        sy_unsetenv("PCG_INDEX_TOOL") || sy_unsetenv("PCG_PACKAGES_TOOL") ||
+        sy_unsetenv("PCG_FLOW_TOOL")) die("prepared tool environment");
     double inherited_at, now = be_now();
     const char *why = 0;
     int inherited = be_deadline(&inherited_at, &why);
@@ -1076,20 +1101,33 @@ int main(int argc, char **argv) {
         else sy_printf("PREPARED\tfixture=%s\ttool=%s\tno-test-result\n", argv[2], argv[3]);
         unlock(); return prepared_rc;
     }
-    const char *group = 0, *bn = 0, *precommit_tool = 0; int a, prepared=0; long t0 = sy_now_ms();
+    const char *group = 0, *bn = 0, *precommit_tool = 0, *fixture_tool = 0;
+    const char *index_tool = 0, *packages_tool = 0, *flow_tool = 0;
+    int a, prepared=0; long t0 = sy_now_ms();
     for (a = 1; a < argc; a++) {
         if (tx_eqz(argv[a], "--cases") && a + 1 < argc) group = argv[++a];
         else if (tx_eqz(argv[a], "--bench") && a + 1 < argc) bn = argv[++a];
         else if (tx_eqz(argv[a], "--precommit-tool") && a + 1 < argc) precommit_tool = argv[++a];
+        else if (tx_eqz(argv[a], "--fixture-tool") && a + 1 < argc) fixture_tool = argv[++a];
+        else if (tx_eqz(argv[a], "--index-tool") && a + 1 < argc) index_tool = argv[++a];
+        else if (tx_eqz(argv[a], "--packages-tool") && a + 1 < argc) packages_tool = argv[++a];
+        else if (tx_eqz(argv[a], "--flow-tool") && a + 1 < argc) flow_tool = argv[++a];
         else if (tx_eqz(argv[a], "--prepared")) prepared=1;
         else { sy_eprintf("check-precommit-gates: usage: check-precommit-gates.cx [-- --cases na|canary-cxlib|reuse|toolsreg|toolsreg-a|toolsreg-b|toolsreg-c|toolsreg-d|pc|all | --bench before|after]\n"); return 2; }
     }
     if (precommit_tool) {
-        sy_stat_t st;
-        if (!group || !tx_eqz(group, "toolsreg-c") || precommit_tool[0] != '/' ||
-            sy_stat(precommit_tool, &st) || st.kind != 'f' || access(precommit_tool, X_OK) != 0 ||
+        if (!group || (!tx_eqz(group, "toolsreg-c") && !tx_eqz(group, "reuse-verdict")) ||
+            !prepared_executable(precommit_tool) ||
             sy_setenv("PCG_PRECOMMIT_TOOL", precommit_tool, 1))
             die("invalid prepared precommit tool");
+    }
+    if (fixture_tool || index_tool || packages_tool || flow_tool || (precommit_tool && tx_eqz(group,"reuse-verdict"))) {
+        if (!group || !tx_eqz(group, "reuse-verdict") || !prepared_executable(fixture_tool) ||
+            !prepared_executable(index_tool) || !prepared_executable(packages_tool) ||
+            !prepared_executable(precommit_tool) || !prepared_executable(flow_tool) ||
+            sy_setenv("PCG_FIXTURE_TOOL", fixture_tool, 1) || sy_setenv("PCG_INDEX_TOOL", index_tool, 1) ||
+            sy_setenv("PCG_PACKAGES_TOOL", packages_tool, 1) || sy_setenv("PCG_FLOW_TOOL", flow_tool, 1))
+            die("invalid prepared reuse verdict tools");
     }
     if (bn && (tx_eqz(bn, "before") || tx_eqz(bn, "after"))) { setup("bench",prepared); bench(bn); unlock(); return 0; }
     if (!group || tx_eqz(group, "all")) {
