@@ -340,6 +340,31 @@ static void check_lifecycle(const char *repo, const char *inst, const char *peer
        "lifecycle-retry-idempotent", out);
 }
 
+static void check_lane_status(const char *repo, const char *inst, const char *bin) {
+    char cmd[8300], out[32768];
+    if (cx_fmt(cmd, sizeof cmd, "UNISACC_DEVSVC_DIR='%s' '%s' status", inst, bin)) return;
+    int rc = run_sh(repo, cmd, 8, out, sizeof out);
+    ck(rc == 0 && strstr(out, "WINDOW_LANE\twindow=alice\tbranches=1\ttrees=1\tdetached=0\tstatus=OK\trefs=w/alice\t") &&
+       strstr(out, "WINDOW_LANE\twindow=bob\tbranches=1\ttrees=1\tdetached=0\tstatus=OK\trefs=w/bob\t"),
+       "lane-status-canonical", out);
+    if (run_sh(repo, "git branch w/alice-lab && git update-ref refs/remotes/origin/w/alice-remote HEAD", 8, out, sizeof out)) return;
+    rc = run_sh(repo, cmd, 8, out, sizeof out);
+    ck(rc == 0 && strstr(out, "WINDOW_LANE\twindow=alice-lab\tbranches=1\ttrees=0\tdetached=0\tstatus=OK\trefs=w/alice-lab\t") &&
+       !strstr(out, "alice-remote"), "lane-status-distinct-hyphenated-window-and-local-refs", out);
+    if (run_sh(repo, "git branch w/alice-extra", 8, out, sizeof out)) return;
+    rc = run_sh(repo, cmd, 8, out, sizeof out);
+    ck(rc == 1 && strstr(out, "WINDOW_LANE\twindow=alice\tbranches=2\ttrees=1\tdetached=0\tstatus=REFUSE\trefs=w/alice,w/alice-extra\t"),
+       "lane-status-extra-branch-refused", out);
+    if (run_sh(repo, "git branch -D w/alice-extra && git branch w/agyneon2-v0110-win-probe", 8, out, sizeof out)) return;
+    rc = run_sh(repo, cmd, 8, out, sizeof out);
+    ck(rc == 1 && strstr(out, "WINDOW_LANE\twindow=agyneon2\tbranches=1\ttrees=0\tdetached=0\tstatus=REFUSE\trefs=w/agyneon2-v0110-win-probe\t"),
+       "lane-status-sole-noncanonical-branch-refused", out);
+    if (run_sh(repo, "git branch -D w/agyneon2-v0110-win-probe && git worktree add -q --detach .claude/worktrees/w-alice-extra HEAD", 8, out, sizeof out)) return;
+    rc = run_sh(repo, cmd, 8, out, sizeof out);
+    ck(rc == 1 && strstr(out, "WINDOW_LANE\twindow=alice\tbranches=1\ttrees=2\tdetached=1\tstatus=REFUSE\trefs=w/alice\t") &&
+       strstr(out, "/.claude/worktrees/w-alice-extra"), "lane-status-extra-detached-tree-refused", out);
+}
+
 int main(int argc, char **argv) {
     char root[4096], tmp[4096], fx[4096], inst[4096], dv_bin[4096], src_pay[4096];
     char out[32768], cmd[8192];
@@ -396,7 +421,8 @@ int main(int argc, char **argv) {
                 "| U10-1 | 10 | win stack probes | agyneon2 | w/agyneon2-v0110-win-probe | REVIEW | - | b2b456c00 |\n"
                 "| U-ALICE | 10 | devsvc branch \\| unit test | alice | w/alice | DOING | - | - |\n"
                 "| U-ALICE-SECOND | 10 | second unit | alice | w/alice | DOING | - | - |\n"
-                "| U-ALICE-OLD | 10 | legacy unit | alice | w/alice-old | DONE | - | - |\n";
+                "| U-ALICE-OLD | 10 | legacy unit | alice | w/alice-old | DONE | - | - |\n"
+                "| U-ALICE-LAB | 10 | distinct owner | alice-lab | w/alice-lab | DOING | - | - |\n";
             int w1 = sy_write_atomic(repo_tsv, rt_buf, (long)strlen(rt_buf), 0644);
             int w2 = sy_write_atomic(units_tsv, ut_buf, (long)strlen(ut_buf), 0644);
             int w3 = sy_write_atomic(dummy_cx, "clean-base\n", 11, 0644);
@@ -436,9 +462,10 @@ int main(int argc, char **argv) {
         }
         if (cx_fmt(cmd, sizeof cmd, "env UNISACC_DEVSVC_DIR='%s' '%s' stop", inst, dv_bin) ||
             run_sh(fx, cmd, 3, out, sizeof out)) g_fail++;
+        if (started) check_lane_status(fx, inst, dv_bin);
         if (sy_remove_all(tmp)) g_fail++;
         sy_printf("CHECK_DVBRANCH_LIFECYCLE\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
-        return g_pass == 38 && !g_fail ? 0 : 1;
+        return g_pass == 43 && !g_fail ? 0 : 1;
     }
 
     /* 3. Own-owner branch create rc 0 + server creates worktree under .claude/worktrees/ */
