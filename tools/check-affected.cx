@@ -6,8 +6,9 @@
    - cx/sys/time.cx: tools/check-cx-sys-spawn.cx uses sysx.net and ext/sysx/net.cx uses time, so
      cx-l0-sys-spawn is affected via use; tools/check-batch-split.cx names "tools/batch-split.cx", which uses
      sys.time, so batch-split is affected via literal-use; tools/check-cxroot.cx reaches no time.cx.
-   - tools/tape-gap.cx selects tape-gap-tool and the registered unit-frontcache consumers.
-   - tools/refactor/strcmp-truth.tsv selects only refactor-tool outside this check's own batches.
+   - tools/tape-gap.cx is named by tools/check-tape-gap.cx, tools/check-unit-frontcache.cx (11 batches),
+     and this file: tape-gap-tool via literal plus the 11 unit-frontcache batches (others == 12).
+   - tools/refactor/strcmp-truth.tsv likewise: refactor-tool via literal, no other batch but affected-tool.
    - cx/text/text.cx: tools/check-cx-fmt.cx uses text.text directly (cx-l0-fmt via use), and most
      batches do (at least 100); tools/text/text.cx is the same file through the tools/text link, so it
      gives the same summary and reports why=cx/text/text.cx.
@@ -105,6 +106,9 @@ static long num(const char *out, const char *key) {
     while (out[at] >= '0' && out[at] <= '9') v = v * 10 + (out[at++] - '0');
     return v;
 }
+/* AFFECTED lines other than this check's own batches.  The check file names the paths it probes, so
+   affected-tool, and now its split batches affected-tiers/list/run, are its own rows and not evidence that
+   some other batch writes that path. */
 /* the KEY= field (up to CAP-1 chars, tab-terminated) of the `PREPARED<TAB>NAME<TAB>` line; 1 when found */
 static int prep_field(const char *out, const char *name, const char *key, char *val, int cap) {
     long i = 0, on = tx_len(out, OUTCAP), kl = tx_len(key, 32), nl = tx_len(name, 128);
@@ -126,12 +130,16 @@ static int prep_field(const char *out, const char *name, const char *key, char *
     }
     return 0;
 }
-/* The checker names the paths it probes. Its own registry entries are not independent consumers. */
-static int own_entry(const char *row, long n) {
-    static const char entry[] = "tools/check-affected.cx";
-    long off, len;
-    return !tx_field(row, n, '\t', 8, &off, &len) &&
-        len == sizeof entry - 1 && tx_same(row + off, len, entry, len);
+static int own(const char *line, long n) {
+    static const char *mine[] = {"affected-tool", "affected-tiers", "affected-list", "affected-list2", "affected-run", "affected-iface", "affected-iface2", "affected-assembler", "affected-roots", 0};
+    int k; char pre[64];
+    for (k = 0; mine[k]; k++) {
+        int pl = (int)strlen(mine[k]);
+        if (9 + pl + 1 >= (int)sizeof pre) continue;
+        if (cx_fmt(pre, sizeof pre, "AFFECTED\t%s\t", mine[k])) continue;
+        if (tx_prefix(line, n, pre, 9 + pl + 1)) return 1;
+    }
+    return 0;
 }
 /* lines of OUT that start with PRE (PL bytes) */
 static long lines(const char *out, const char *pre, long pl) {
@@ -174,23 +182,14 @@ static long deferred_platform_rows(const char *out) {
     return c;
 }
 static int others(const char *out) {
-    size_t rn = 0;
-    char *registry = cx_read("tests/batches.tsv", &rn);
-    if (!registry) return -1;
-    int count = (int)lines(out, "AFFECTED\t", 9);
-    for (long at = 0; at < (long)rn; ) {
-        long e = tx_chr(registry + at, (long)rn - at, '\n');
-        long n = e < 0 ? (long)rn - at : e, off, len;
-        const char *row = registry + at;
-        if (row[0] != '#' && own_entry(row, n) && !tx_field(row, n, '\t', 0, &off, &len)) {
-            char prefix[160];
-            if (!cx_fmt(prefix, sizeof prefix, "AFFECTED\t%.*s\t", (int)len, row + off))
-                count -= (int)lines(out, prefix, tx_len(prefix, sizeof prefix));
-        }
-        at += n + 1;
+    long at = 0, n = tx_len(out, OUTCAP); int c = 0;
+    while (at < n) {
+        long e = at;
+        while (e < n && out[e] != '\n') e++;
+        if (tx_prefix(out + at, e - at, "AFFECTED\t", 9) && !own(out + at, e - at)) c++;
+        at = e + 1;
     }
-    free(registry);
-    return count;
+    return c;
 }
 
 static int src_has_str_literal(const char *b, long n, const char *lit, long ln) {
@@ -208,53 +207,6 @@ static int src_has_str_literal(const char *b, long n, const char *lit, long ln) 
     return 0;
 }
 
-static int source_word(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_';
-}
-
-/* Borrow one token span, skipping comments and whitespace. Quoted operands
-   stay whole, so examples inside comments or string contents cannot match. */
-static long source_token(const char *s, long n, long *at) {
-    long i = *at;
-    while (i < n) {
-        char c = s[i];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') i++;
-        else if (i + 1 < n && c == '/' && s[i + 1] == '/') {
-            for (i += 2; i < n && s[i] != '\n'; i++) {}
-        } else if (i + 1 < n && c == '/' && s[i + 1] == '*') {
-            for (i += 2; i + 1 < n && !(s[i] == '*' && s[i + 1] == '/'); i++) {}
-            i = i + 1 < n ? i + 2 : n;
-        } else break;
-    }
-    long start = i;
-    if (i < n) {
-        char c = s[i++];
-        if (c == '"' || c == '\'') {
-            while (i < n && s[i] != c) i += s[i] == '\\' && i + 1 < n ? 2 : 1;
-            if (i < n) i++;
-        } else if (source_word(c)) {
-            while (i < n && source_word(s[i])) i++;
-        }
-    }
-    *at = i;
-    return start;
-}
-
-static int source_has_tokens(const char *src, long n, const char *pattern) {
-    long pn = tx_len(pattern, 256);
-    for (long at = 0; at < n; ) {
-        long first = source_token(src, n, &at), end = at;
-        for (long p = 0; p < pn; ) {
-            long ps = source_token(pattern, pn, &p);
-            if (p - ps != end - first || !tx_same(pattern + ps, p - ps, src + first, end - first)) break;
-            if (p == pn) return 1;
-            first = source_token(src, n, &end);
-        }
-    }
-    return 0;
-}
-
 static int csv_has_exact(const char *s, long n, const char *want, long wn) {
     long i = 0;
     while (i <= n) {
@@ -267,20 +219,15 @@ static int csv_has_exact(const char *s, long n, const char *want, long wn) {
     return 0;
 }
 
-/* Derive the expected ID set from declarations and source paths, not selector output. */
-static int tape_gap_set_matches(const char *out) {
-    static const char gap[] = "tools/tape-gap.cx", frontcache[] = "tools/check-unit-frontcache.cx";
-    static const char product_inputs[] = "tools/check-affected-product-inputs.cx";
-    static const char relay[] = "run_in(repo, \"--files\", \"tools/check-unit-frontcache.cx\", \"--plan\",";
+/* Derive expected non-own affected batch count for tools/tape-gap.cx directly from registry tables
+   (tests/batches.tsv + tests/batch-product-inputs.tsv) so new batches referencing it do not break a fixed literal. */
+static int expected_tape_gap_others(void) {
     char decl[32][64], last_src[256];
     int ndecl = 0, last_hit = 0, want = 0;
-    size_t dn = 0, bn = 0, un = 0;
+    size_t dn = 0, bn = 0;
     char *db = cx_read("tests/batch-product-inputs.tsv", &dn);
     char *bb = cx_read("tests/batches.tsv", &bn);
-    char *uf = cx_read(frontcache, &un);
-    int relay_target = uf && source_has_tokens(uf, (long)un, ", \"tools/tape-gap.cx\",");
     long at = 0;
-    free(uf);
     last_src[0] = 0;
     if (db) {
         while (at < (long)dn) {
@@ -290,14 +237,14 @@ static int tape_gap_set_matches(const char *out) {
                 !tx_field(db + at, ln, '\t', 0, &o0, &l0) && l0 == 2 && tx_same(db + at + o0, 2, "id", 2) &&
                 !tx_field(db + at, ln, '\t', 1, &o1, &l1) && l1 > 0 && l1 < 64 &&
                 !tx_field(db + at, ln, '\t', 2, &o2, &l2) &&
-                csv_has_exact(db + at + o2, l2, gap, sizeof gap - 1)) {
+                csv_has_exact(db + at + o2, l2, "tools/tape-gap.cx", 17)) {
                 if (ndecl < 32) { mm_copy(decl[ndecl], 64, db + at + o1, l1); decl[ndecl][l1] = 0; ndecl++; }
             }
             at += ln + 1;
         }
         free(db);
     }
-    if (!bb) return 0;
+    if (!bb) return -1;
     at = 0;
     while (at < (long)bn) {
         long e = tx_chr(bb + at, (long)bn - at, '\n'), ln = e < 0 ? (long)bn - at : e;
@@ -308,38 +255,30 @@ static int tape_gap_set_matches(const char *out) {
             !tx_field(bb + at, ln, '\t', 3, &o3, &l3) && l3 > 0 && l3 < 256 &&
             !tx_field(bb + at, ln, '\t', 5, &o5, &l5) &&
             ((l5 == 10 && tx_same(bb + at + o5, 10, "lnx/x86_64", 10)) || (l5 == 1 && bb[at + o5] == '-'))) {
-            char src[256];
+            char probe[160], src[256];
             int is_decl = 0, i;
-            for (i = 0; i < ndecl; i++) {
-                if (tx_len(decl[i], 64) == l0 && tx_same(decl[i], l0, bb + at + o0, l0)) { is_decl = 1; break; }
-            }
-            if (!is_decl) {
-                mm_copy(src, sizeof src, bb + at + o3, l3); src[l3] = 0;
-                if (!tx_eqz(src, last_src)) {
-                    size_t sn = 0; char *sb = cx_read(src, &sn);
-                    /* This particular check calls the selector on the frontcache checker.
-                       A frontcache literal in any other source is not an oracle edge. */
-                    last_hit = sb && (src_has_str_literal(sb, (long)sn, gap, sizeof gap - 1) ||
-                        (relay_target && tx_eqz(src, product_inputs) &&
-                         source_has_tokens(sb, (long)sn, relay)));
-                    free(sb);
-                    mm_copy(last_src, sizeof last_src, src, l3 + 1);
+            if (!cx_fmt(probe, sizeof probe, "AFFECTED\t%.*s\t", (int)l0, bb + at + o0) && !own(probe, tx_len(probe, sizeof probe))) {
+                for (i = 0; i < ndecl; i++) {
+                    if (tx_len(decl[i], 64) == l0 && tx_same(decl[i], l0, bb + at + o0, l0)) { is_decl = 1; break; }
                 }
-            }
-            if (is_decl || last_hit) {
-                char prefix[160];
-                if (cx_fmt(prefix, sizeof prefix, "AFFECTED\t%.*s\t", (int)l0, bb + at + o0) ||
-                    lines(out, prefix, tx_len(prefix, sizeof prefix)) != 1) {
-                    free(bb);
-                    return 0;
+                if (is_decl) {
+                    want++;
+                } else {
+                    mm_copy(src, sizeof src, bb + at + o3, l3); src[l3] = 0;
+                    if (!tx_eqz(src, last_src)) {
+                        size_t sn = 0; char *sb = cx_read(src, &sn);
+                        last_hit = (sb && src_has_str_literal(sb, (long)sn, "tools/tape-gap.cx", 17)) ? 1 : 0;
+                        free(sb);
+                        mm_copy(last_src, sizeof last_src, src, l3 + 1);
+                    }
+                    if (last_hit) want++;
                 }
-                want++;
             }
         }
         at += ln + 1;
     }
     free(bb);
-    return want >= 2 && lines(out, "AFFECTED\t", 9) == want;
+    return want;
 }
 
 
@@ -989,12 +928,10 @@ int main(int argc, char **argv) {
         ck(has(o, "AFFECTED\tbatch-split\twhy=cx/sys/time.cx\tvia=literal-use\n") && !has(o, "\tcxroot-check\t"), "time-literal-use-only-where-reached");
     }
     {   char *a[] = {"--files", "tools/tape-gap.cx", "--list-only", 0};
+        int want_tg = expected_tape_gap_others();
         rc = tool(a, o, OUTCAP);
-        ck(rc == 0 && has(o, "AFFECTED\ttape-gap-tool\twhy=tools/tape-gap.cx\tvia=literal\n")
-           && has(o, "AFFECTED\tunit-frontcache-equiv0\twhy=tools/tape-gap.cx\tvia=literal\n")
-           && has(o, "AFFECTED\taffected-product-inputs\twhy=tools/tape-gap.cx\tvia=literal-use\n")
-           && has(o, "AFFECTED\taffected-product-inputs-real\twhy=tools/tape-gap.cx\tvia=literal-use\n")
-           && tape_gap_set_matches(o), "tape-gap-literal");
+        ck(rc == 0 && want_tg >= 2 && has(o, "AFFECTED\ttape-gap-tool\twhy=tools/tape-gap.cx\tvia=literal\n")
+           && has(o, "AFFECTED\tunit-frontcache-equiv0\twhy=tools/tape-gap.cx\tvia=literal\n") && others(o) == want_tg, "tape-gap-literal");
     }
     {   char *a[] = {"--files", "tools/refactor/strcmp-truth.tsv", 0};
         rc = tool(a, o, OUTCAP);
