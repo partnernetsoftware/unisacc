@@ -2218,12 +2218,53 @@ static int pd_lane_temp_root(char *out, size_t cap) {
     return sy_mkdtemp("/tmp", prefix, out, cap);
 }
 
+static int pd_path_in_lane_root(const char *path) {
+    if (!path || path[0] != '/' || !pd_lane_root[0] || pd_lane_root[0] != '/') return 0;
+    long rlen = (long)strlen(pd_lane_root);
+    while (rlen > 1 && pd_lane_root[rlen - 1] == '/') rlen--;
+    if (rlen <= 1) return 0; /* refuse '/' */
+    long plen = (long)strlen(path);
+    if (plen < rlen || memcmp(path, pd_lane_root, (size_t)rlen) != 0) return 0;
+    if (plen > rlen && path[rlen] != '/') return 0;
+    for (long i = 0; i < plen; i++) {
+        if (path[i] == '.' && path[i + 1] == '.' &&
+            (i == 0 || path[i - 1] == '/') && (path[i + 2] == 0 || path[i + 2] == '/')) return 0;
+    }
+    /* Reject symlink at pd_lane_root, any intermediate component, or target itself. */
+    char cur[PD_PW];
+    if (plen >= (long)sizeof cur) return 0;
+    for (long i = rlen; i <= plen; i++) {
+        if (i == plen || path[i] == '/') {
+            if (i == 0) continue;
+            if (mm_copy(cur, sizeof cur, path, (size_t)i)) return 0;
+            cur[i] = 0;
+            struct stat st;
+            if (lstat(cur, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+            if (i == plen && st.st_uid != getuid()) return 0;
+        }
+    }
+    return 1;
+}
+
 static int pd_lane_remove(const char *path) {
+    if (!pd_path_in_lane_root(path)) {
+        fprintf(stderr, "PRERUN_LANE_CLEANUP\tpath=%s\tstatus=REFUSE\treason=outside-lane-root\n", path ? path : "-");
+        return -EACCES;
+    }
     np_result cr = {0};
     char why[128], *cv[] = {"chmod", "-R", "u+rwX", (char *)path, 0};
     (void)np_run(cv, 0, 0, 30, &cr, why, sizeof why);
     np_free(&cr);
     int rc = sy_remove_all(path);
+    if (rc && rc != -ENOENT) {
+        /* Bounded argv-only fallback for deep trees (>1024-byte child paths where L0 sy_remove_all returns -ENAMETOOLONG). */
+        np_result rr = {0};
+        char rwhy[128], *rv[] = {"rm", "-rf", "--", (char *)path, 0};
+        int nrc = np_run(rv, 0, 0, 30, &rr, rwhy, sizeof rwhy);
+        if (!nrc && rr.rc == 0 && !rr.residue && sy_exists(path) == 0) rc = 0;
+        else fprintf(stderr, "PRERUN_LANE_CLEANUP\tpath=%s\tstatus=FALLBACK_FAILED\tnrc=%d\trc=%d\n", path, nrc, rr.rc);
+        np_free(&rr);
+    }
     if (rc) fprintf(stderr, "PRERUN_LANE_CLEANUP\tpath=%s\tstatus=FAILED\trc=%d\n", path, rc);
     return rc;
 }

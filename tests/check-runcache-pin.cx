@@ -137,7 +137,8 @@ static int memo_find(const char *cache, const char *source, char path[4500]) {
 }
 
 static int memo_hashes(const char *record, const char *source, const char *text) {
-    static const char prefix[] = "pinscan-3\0Rp.cx\0Rp.cx\0";
+    /* No cxroot.tsv in the paste fixture: argv is cwd-relative (C), the unit is R. */
+    static const char prefix[] = "pinscan-3\0Cp.cx\0Rp.cx\0";
     static const char version[] = "pinscan-3";
     char material[9000], argv_hash[65], source_hash[65];
     size_t src_n = strlen(source) + 1, text_n = strlen(text);
@@ -155,7 +156,7 @@ static int memo_record(const char *path, const char *src, const char *text) {
     size_t n;
     char *body = cx_read(path, &n);
     char *s = memo_field(body, 'S', 261, 0);
-    int ok = s && !memcmp(body, "UPM2\n", 5) && s[260] == '6' && memo_hashes(s, src, text);
+    int ok = s && !memcmp(body, "UPM3\n", 5) && s[260] == '6' && memo_hashes(s, src, text);
     free(body);
     return ok;
 }
@@ -173,34 +174,54 @@ static int memo_drop_images(const char *cache) {
     return rc || next < 0;
 }
 
+/* Match the plan writer's integer wall-clock test, not time since a prior run. */
+static int memo_wait_eligible(const char *source) {
+    sy_stat_t st;
+    for (int probe = 0; probe <= 60; probe++) {
+        if (sy_stat(source, &st) || st.kind != 'f') return 0;
+        long now = sy_wall_s();
+        if (now < 2) return 0;
+        if ((long)st.ctime <= now - 2 && (long)st.mtime <= now - 2) return 1;
+        if (probe < 60) sy_sleep_ms(50);
+    }
+    return 0;
+}
+
 static void memo_checks(const char *out, char *candidate, const char *text) {
     char cache[4400], env[4500], cwd[2][4400], src[2][4500], plan[2][4500];
     if (cx_fmt(cache, sizeof cache, "%s/paste/cache", out) ||
         cx_fmt(env, sizeof env, "UNISACC_CACHE_DIR=%s", cache)) { check(0, "memo.setup"); return; }
-    sy_sleep_ms(1100);
     for (int i = 0; i < 2; i++) {
         if (cx_fmt(cwd[i], sizeof cwd[i], "%s/paste/d%d", out, i + 1) ||
-            cx_fmt(src[i], sizeof src[i], "%s/p.cx", cwd[i]) ||
-            !memo_run(candidate, cwd[i], src[i], env) || memo_find(cache, src[i], plan[i])) {
+            cx_fmt(src[i], sizeof src[i], "%s/p.cx", cwd[i])) {
+            check(0, "memo.setup");
+            return;
+        }
+        if (!memo_wait_eligible(src[i])) {
+            check(0, "memo.source-age-eligible");
+            return;
+        }
+        if (!memo_run(candidate, cwd[i], src[i], env) || memo_find(cache, src[i], plan[i])) {
             check(0, "memo.plan-present");
             return;
         }
         check(memo_record(plan[i], src[i], text), "memo.versioned-argv-and-source-keys-with-mask-six");
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         size_t n;
         char *body = cx_read(plan[0], &n);
         char *s = memo_field(body, 'S', 261, 0);
         if (!s || n < 5) {
             free(body); check(0, "memo.mutation-setup"); return;
         }
-        if (i) s[260] = '8';
-        else body[3] = '1';
+        if (i == 2) s[260] = '8';
+        else body[3] = i == 0 ? '1' : '2';
         int rewritten = !sy_write_atomic(plan[0], body, n, 0600) &&
                         memo_run(candidate, cwd[0], src[0], env) &&
                         memo_record(plan[0], src[0], text);
         free(body);
-        check(rewritten, i ? "memo.out-of-range-mask-is-rebuilt" : "memo.legacy-record-is-rebuilt");
+        check(rewritten, i == 0 ? "memo.legacy-record-is-rebuilt" :
+                         i == 1 ? "memo.upm2-record-is-rebuilt" : "memo.out-of-range-mask-is-rebuilt");
     }
     check(!memo_drop_images(cache) && memo_run(candidate, cwd[0], src[0], env) &&
           memo_run(candidate, cwd[1], src[1], env), "memo.mask-survives-image-rebuild-across-directories");
