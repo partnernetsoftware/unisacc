@@ -81,6 +81,10 @@ static const char *preflight_table;
    make that preflight refuse deterministically on any disk: without it the only way to observe the call is a
    machine that happens to be nearly full.  Negative means measure for real. */
 static long bg_disk_free_gb = -1;
+static int bg_with_shadow_prerun = 0;
+static int bg_require_shadow_clean = 0;
+static const char *bg_shadow_runner = 0;
+static const char *bg_shadow_allowlist = 0;
 
 typedef struct {
     char rev[41], dir[BG_PATH];
@@ -377,6 +381,73 @@ static int first_phase_selfcheck(const char *dir, const char *rev, long elapsed_
     return -1;
 }
 
+/* Unit D: consume Unit A red table (shadow-reds.tsv) and write shadow-seal.tsv. */
+static int shadow_in_allowlist(const char *allow_buf, const char *batch) {
+    if (!allow_buf || !batch || !batch[0]) return 0;
+    const char *s = allow_buf;
+    long bl = (long)strlen(batch);
+    while (*s) {
+        const char *e = strchr(s, '\n');
+        long l = e ? (long)(e - s) : (long)strlen(s);
+        if (l > bl && s[0] != '#' && memcmp(s, batch, (size_t)bl) == 0 && s[bl] == '\t') return 1;
+        s = e ? e + 1 : s + l;
+    }
+    return 0;
+}
+
+static void run_shadow_prerun(const char *dir, const char *rev) {
+    Cand c;
+    load(&c, rev);
+    if (!c.ape_sha[0]) return;
+    char reds[BG_PATH], sealp[BG_PATH], tmp[BG_PATH];
+    join(reds, dir, "shadow-reds.tsv");
+    join(sealp, dir, "shadow-seal.tsv");
+    join(tmp, dir, "shadow-seal.tsv.new");
+    if (bg_shadow_runner) {
+        char *sv[] = {(char *)bg_shadow_runner, (char *)dir, (char *)rev, c.ape, reds, 0};
+        int spid = fork();
+        if (spid == 0) { execvp(sv[0], sv); _exit(127); }
+        if (spid > 0) (void)sy_wait_status(spid, 0, 0, 0, 0);
+    }
+    char *allow = 0;
+    long an = 0;
+    if (bg_shadow_allowlist) {
+        unsigned char *ab = 0; int64_t al = 0;
+        if (sy_read_file(bg_shadow_allowlist, &ab, &al, 2 << 20) == 0 && ab) { allow = (char *)ab; an = (long)al; }
+    }
+    int new_reds = 0, rc124 = 0;
+    long rn = 0;
+    char *rb = slurp(dir, "shadow-reds.tsv", &rn);
+    if (rb) {
+        char *s = rb;
+        while (*s) {
+            char *e = strchr(s, '\n');
+            if (e) *e = 0;
+            if (s[0] && s[0] != '#' && strncmp(s, "batch\t", 6) != 0) {
+                char *f[8]; int nf = 0; char *p = s;
+                while (nf < 8) { f[nf++] = p; char *t = strchr(p, '\t'); if (!t) break; *t = 0; p = t + 1; }
+                if (nf >= 3) {
+                    const char *bid = f[0], *st = f[1], *rc_s = f[2];
+                    if (nf >= 4 && (strcmp(f[2], "FAIL") == 0 || strcmp(f[2], "UNKNOWN") == 0 || strcmp(f[2], "INCOMPLETE") == 0)) {
+                        st = f[2]; rc_s = f[3];
+                    }
+                    if (strcmp(rc_s, "124") == 0 || strcmp(st, "INCOMPLETE") == 0) rc124++;
+                    if (strcmp(st, "PASS") != 0 && !shadow_in_allowlist(allow, bid)) new_reds++;
+                }
+            }
+            s = e ? e + 1 : 0;
+        }
+        free(rb);
+    } else {
+        new_reds = 1;
+    }
+    if (allow) free(allow);
+    char out[512];
+    if (!cx_fmt(out, sizeof out, "rev=%s\nape_sha=%s\nnew_reds=%d\nrc124=%d\n", rev, c.ape_sha, new_reds, rc124)) {
+        if (sy_write_file(tmp, (const unsigned char *)out, (long)strlen(out), 0644) == 0) (void)sy_rename(tmp, sealp);
+    }
+}
+
 /* The guard: session leader, owns the chain's process group, never returns. */
 static void guard(int report, char **v, const char *dir, const char *rev, long deadline_s, int override) {
     char p[BG_PATH], row[600];
@@ -456,7 +527,10 @@ static void guard(int report, char **v, const char *dir, const char *rev, long d
     }
     if (cx_fmt(row, sizeof row, "EXIT\t%ld\tpid=%d\trc=%d\twhy=%s\n", sy_wall_s(), pid, rc, why)) _exit(2);
     append_row(dir, "exit.tsv", row);
-    if (rc == 0) seal(dir, pid);
+    if (rc == 0) {
+        seal(dir, pid);
+        if (bg_with_shadow_prerun) run_shadow_prerun(dir, rev);
+    }
     _exit(0);
 }
 static long number(const char *s, long lo, long hi, const char *name) {
@@ -827,6 +901,34 @@ static int cmd_promote(const char *rev) {
         free(b);
         return refuse(rev, "evidence-not-pinned", unpinned);
     }
+    if (bg_require_shadow_clean) {
+        long sn = 0;
+        char *sb = slurp(c.dir, "shadow-seal.tsv", &sn);
+        if (!sb) { free(b); return refuse(rev, "shadow-missing", 0); }
+        char srev[64], sape[80]; int snew = -1, s124 = -1;
+        srev[0] = sape[0] = 0;
+        char *p = sb;
+        while (*p) {
+            char *e = strchr(p, '\n'); if (e) *e = 0;
+            if (!strncmp(p, "rev=", 4)) (void)cx_fmt(srev, sizeof srev, "%s", p + 4);
+            else if (!strncmp(p, "ape_sha=", 8)) (void)cx_fmt(sape, sizeof sape, "%s", p + 8);
+            else if (!strncmp(p, "new_reds=", 9)) snew = atoi(p + 9);
+            else if (!strncmp(p, "rc124=", 6)) s124 = atoi(p + 6);
+            p = e ? e + 1 : 0;
+        }
+        free(sb);
+        if (strcmp(srev, rev) != 0 || strcmp(sape, c.ape_sha) != 0 || snew < 0 || s124 < 0) {
+            free(b); return refuse(rev, "shadow-stale", 0);
+        }
+        if (s124 > 0) {
+            char det[32]; (void)cx_fmt(det, sizeof det, "%d", s124);
+            free(b); return refuse(rev, "shadow-rc124", det);
+        }
+        if (snew > 0) {
+            char det[32]; (void)cx_fmt(det, sizeof det, "%d", snew);
+            free(b); return refuse(rev, "shadow-new-reds", det);
+        }
+    }
     sy_printf("PROMOTE_CHECK\tOK\trev=%s\tphases=%d/%d\tinputs=%d\tnot=PUBLISHED\tnot=PASS\n", rev, c.donec, c.total, inputs);
     sy_printf("NEED\tape\t%s\tsha=%s\tbytes=%ld\n", c.ape, c.ape_sha, c.ape_bytes);
     sy_printf("NEED\tsource_sid\t%s\n", sid);
@@ -904,6 +1006,8 @@ int main(int argc, char **argv) {
         const char *a = argv[i], *b = i + 1 < argc ? argv[i + 1] : 0;
         if (!strcmp(a, "--")) { extra = argv + i + 1; nextra = argc - i - 1; break; }
         if (!strcmp(a, "--check")) { check = 1; continue; }
+        if (!strcmp(a, "--with-shadow-prerun") && !strcmp(cmd, "start")) { bg_with_shadow_prerun = 1; continue; }
+        if (!strcmp(a, "--require-shadow-clean") && !strcmp(cmd, "promote")) { bg_require_shadow_clean = 1; continue; }
         if (!strcmp(a, "--react-owned") && !strcmp(cmd, "start")) { reactor_owned = 1; continue; }
         if (!strcmp(a, "--dry-run")) { dry = 1; continue; }
         if (a[0] != '-' && !only) { only = a; continue; }
@@ -913,6 +1017,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--root")) root_arg = b;
         else if (!strcmp(a, "--base")) base_arg = b;
         else if (!strcmp(a, "--chain")) chain = b;
+        else if (!strcmp(a, "--shadow-runner") && !strcmp(cmd, "start")) bg_shadow_runner = b;
+        else if (!strcmp(a, "--allowlist") && !strcmp(cmd, "start")) bg_shadow_allowlist = b;
         else if (!strcmp(a, "--preflight-table")) preflight_table = b;
         else if (!strcmp(a, "--disk-free-gb") && !strcmp(cmd, "start")) bg_disk_free_gb = number(b, 0, 1 << 24, a);
         else if (!strcmp(a, "--trash")) trash = b;
