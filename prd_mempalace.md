@@ -14,6 +14,8 @@ flowchart TD
     OWN["所有者需求只降不升:\nbuild/owner-reqs.tsv\n不得静默砍掉或顺延"]
     STRAT["战略层两表:\nbuild/north-star.tsv\nbuild/portfolio.tsv(上限7条)"]
     REL["发布规则: 一候选一类大改\n起链即内容截止,发布期main冻结\n不删tag,回滚见 release/evidence/VER/rollback.txt\nG1 只读 release/evidence/VER/expected-fail.tsv;预跑 allowlist 只管续跑\nprior 证据须为上一版公开 APE 在本版冻结源上实跑 (tools/release-exec.cx prior_compare)\nV17 修复前 release-exec 的 X/Y1/Y2 需集成者手补 (release/evidence/0.1.16/manual-y2.txt)"]
+    CUR["当前开发版本: v0.1.18\nplans/v0.1.18.md"]
+    VSEQ --> CUR
     VSEQ --> REL
     UNV --> REL
     OWN --> VSEQ
@@ -46,6 +48,8 @@ flowchart TD
     PUB["已公开不可撤回版本:\n版本与状态见 build/version-seq.tsv\nRoot 备份: ~/.unisacc-root-backups/ (不可清扫)"]
     HIST["历史决定与归档全文:\narchive/mempalace-flow-2026-11.md (原1-540行)\n含 v0.1.8-v0.1.12 编排决定与旧版本回滚"]
     FAC["门面仓方向(v0.2.x):\npartnernetsoftware/cx 对外门面\n先完成 #pragma cx 全量置换再迁"]
+    PUB17["v0.1.17 已公开并设为 Latest，Y2 cc448b9c8\nrelease/evidence/0.1.17/INDEX.tsv"]
+    PUB --> PUB17
     PUB --> HIST
     FAC --> HIST
   end
