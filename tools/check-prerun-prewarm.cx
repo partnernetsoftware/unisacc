@@ -18,6 +18,25 @@
 
 #define PW 4400
 
+static int proc_alive(int pid) {
+    if (pid <= 1) return 0;
+    if (kill(pid, 0) != 0) return 0;
+    char sp[64];
+    unsigned char *sb = 0; int64_t sn = 0;
+    if (!cx_fmt(sp, sizeof sp, "/proc/%d/stat", pid) && !sy_read_file(sp, &sb, &sn, 512) && sb) {
+        int dead = 0;
+        for (int64_t i = sn - 1; i >= 0; i--) {
+            if (sb[i] == ')') {
+                if (i + 2 < sn && sb[i + 2] == 'Z') dead = 1;
+                break;
+            }
+        }
+        mm_free(sb);
+        if (dead) return 0;
+    }
+    return 1;
+}
+
 static long count_files(const char *dir) {
     sy_dir_t d;
     long n = 0;
@@ -256,14 +275,19 @@ int main(int argc, char **argv) {
         char *fav4[] = {"sh", launcher, tool, "--", "--root", root, "--plan", plan, "--launcher", slowl, "--home", hot, "--jobs", "1", "--per-tool-s", "70", "--total-s", "2", 0};
         int frc4 = np_run(fav4, cwd, 0, 15, &fp, why, sizeof why);
         long cl_ms = sy_now_ms() - t_cl0;
-        int child_dead = 1;
+        int child_dead = 0;
         unsigned char *pb = 0; int64_t pn = 0;
         if (!sy_read_file(pidf, &pb, &pn, 64) && pb) {
             int cpid = atoi((const char *)pb);
             mm_free(pb);
-            if (cpid > 1 && kill(cpid, 0) == 0) child_dead = 0;
+            if (cpid > 1) {
+                for (int wi = 0; wi < 20 && proc_alive(cpid); wi++) sy_sleep_ms(50);
+                if (!proc_alive(cpid)) child_dead = 1;
+            }
         }
-        ck(frc4 == 0 && fp.rc == 0 && cl_ms < 12000 && has(fp.out, "status=TIMEOUT") && child_dead, "prewarm-clamp-total-kills-child: per_tool_s clamped to total_s and child process group ends");
+        int ok4 = (frc4 == 0 && fp.rc == 0 && cl_ms < 12000 && has(fp.out, "status=TIMEOUT") && child_dead);
+        if (!ok4) fprintf(stderr, "DIAG_CLAMP frc4=%d rc=%d cl_ms=%ld has_to=%d child_dead=%d\n", frc4, fp.rc, cl_ms, has(fp.out, "status=TIMEOUT"), child_dead);
+        ck(ok4, "prewarm-clamp-total-kills-child: per_tool_s clamped to total_s and child process group ends");
         np_free(&fp);
 
         /* parent killed (SIGTERM) -> active tool child process group also ends */
@@ -291,8 +315,11 @@ int main(int argc, char **argv) {
             (void)sy_proc_wait(&pc, &pst);
             sy_proc_close(&pc);
         }
-        for (int wi = 0; wi < 20 && cpid2 > 1 && kill(cpid2, 0) == 0; wi++) sy_sleep_ms(50);
-        ck(psp == 0 && ppid2 > 1 && cpid2 > 1 && kill(cpid2, 0) != 0, "prewarm-parent-killed-children-gone: SIGTERM to prewarm kills active tool child");
+        for (int wi = 0; wi < 20 && proc_alive(cpid2); wi++) sy_sleep_ms(50);
+        int alive2 = proc_alive(cpid2);
+        int ok5 = (psp == 0 && ppid2 > 1 && cpid2 > 1 && !alive2);
+        if (!ok5) fprintf(stderr, "DIAG_SIG psp=%d ppid2=%d cpid2=%d alive2=%d\n", psp, ppid2, cpid2, alive2);
+        ck(ok5, "prewarm-parent-killed-children-gone: SIGTERM to prewarm kills active tool child");
 
         /* release-prep-runner --exec path restriction and UNISACC_PREP_CACHE / XDG_CACHE_HOME checks */
         char rpr[PW], pcd[PW], xdgd[PW], esc[PW], okb[PW];
