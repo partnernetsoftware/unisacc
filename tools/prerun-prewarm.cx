@@ -22,22 +22,23 @@
 static char *entries[PP_MAX];
 static int nentries;
 
-static const char *const fixture_tools[] = {
-    "tools/layer-api.cx",
-    "tools/tables-gen.cx",
-    "tools/derive.cx",
-    "tools/precommit.cx",
-    "tools/precommit-flow.cx",
-    "tools/commit-own.cx",
-    "tools/tool-index.cx",
-    "tools/batch-packages-gen.cx",
-    "tools/links-gen.cx",
-    "tools/affected.cx",
-    "tools/chain-ready.cx",
-    "tools/chain-preflight.cx",
-    "tools/devsvc.cx",
-    0
-};
+static int pp_load_fixture_tools(const char *root, char out[][256], int cap) {
+    char p[PP_PW];
+    unsigned char *b = 0; int64_t n = 0;
+    if (cx_fmt(p, sizeof p, "%s/tests/prerun-fixture-tools.tsv", root) || sy_read_file(p, &b, &n, 1 << 20) || !b) return -1;
+    int cnt = 0;
+    for (int64_t pos = 0; pos < n && cnt < cap;) {
+        int64_t ls = pos; while (pos < n && b[pos] != '\n') pos++;
+        int64_t le = pos; if (pos < n) pos++;
+        if (le > ls && b[le - 1] == '\r') le--;
+        if (le <= ls || b[ls] == '#') continue;
+        int64_t len = le - ls; if (len > 255) len = 255;
+        mm_copy(out[cnt], 256, b + ls, len); out[cnt][len] = 0;
+        cnt++;
+    }
+    mm_free(b);
+    return cnt;
+}
 
 static int pp_refuse(const char *why) {
     printf("PRERUN_PREWARM\tREFUSE\treason=%s\n", why);
@@ -75,7 +76,7 @@ static int pp_col(const char *b, const char *e, int c, const char **s, size_t *n
 int main(int argc, char **argv) {
     const char *root = 0, *plan = 0, *launcher = "./unisacc.com", *home = 0;
     int jobs = 4, max_tools = 80, check_fixture_tools = 0;
-    long per_tool_s = 40, total_s = 240;
+    long per_tool_s = 70, total_s = 240;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--")) continue;
         else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
@@ -91,17 +92,17 @@ int main(int argc, char **argv) {
     }
     if (check_fixture_tools) {
         if (!root) return pp_refuse("usage");
-        int n = 0;
+        char fts[64][256];
+        int nf = pp_load_fixture_tools(root, fts, 64);
+        if (nf <= 0) return pp_refuse("empty-fixture-tools");
         char fp[PP_PW];
-        for (int i = 0; fixture_tools[i]; i++) {
-            if (cx_fmt(fp, sizeof fp, "%s/%s", root, fixture_tools[i]) || sy_exists(fp) != 1) {
-                fprintf(stderr, "PRERUN_PREWARM\tREFUSE\treason=missing-fixture-tool\tentry=%s\n", fixture_tools[i]);
+        for (int i = 0; i < nf; i++) {
+            if (cx_fmt(fp, sizeof fp, "%s/%s", root, fts[i]) || sy_exists(fp) != 1) {
+                fprintf(stderr, "PRERUN_PREWARM\tREFUSE\treason=missing-fixture-tool\tentry=%s\n", fts[i]);
                 return 2;
             }
-            n++;
         }
-        if (n == 0) return pp_refuse("empty-fixture-tools");
-        printf("PRERUN_PREWARM_FIXTURE_TOOLS\tcount=%d\tok=1\n", n);
+        printf("PRERUN_PREWARM_FIXTURE_TOOLS\tcount=%d\tok=1\n", nf);
         return 0;
     }
     if (!root || !plan || jobs < 1 || jobs > PP_JOBS || max_tools < 1 || per_tool_s < 1 || total_s < 1) return pp_refuse("usage");
@@ -112,13 +113,25 @@ int main(int argc, char **argv) {
     int64_t bn = 0, wn = 0;
     if (cx_fmt(path, sizeof path, "%s/tests/batches.tsv", root) || sy_read_file(path, &bt, &bn, 16 << 20)) return pp_refuse("batches-tsv");
     if (cx_fmt(path, sizeof path, "%s/windows.tsv", plan) || sy_read_file(path, &wt, &wn, 16 << 20)) return pp_refuse("windows-tsv");
-    pp_add("tests/run-batch.cx", 18, max_tools);
-    pp_add("tests/run.cx", 12, max_tools);
-    for (int i = 0; fixture_tools[i]; i++) {
-        char fp[PP_PW];
-        if (!cx_fmt(fp, sizeof fp, "%s/%s", root, fixture_tools[i]) && sy_exists(fp) == 1)
-            pp_add(fixture_tools[i], strlen(fixture_tools[i]), max_tools);
+    int failed = 0;
+    pp_add("tests/run-batch.cx", 18, PP_MAX);
+    pp_add("tests/run.cx", 12, PP_MAX);
+    {
+        char fts[64][256];
+        int nf = pp_load_fixture_tools(root, fts, 64);
+        if (nf > 0) {
+            for (int i = 0; i < nf; i++) {
+                char fp[PP_PW];
+                if (!cx_fmt(fp, sizeof fp, "%s/%s", root, fts[i]) && sy_exists(fp) == 1)
+                    pp_add(fts[i], strlen(fts[i]), PP_MAX);
+                else {
+                    printf("PRERUN_PREWARM_TOOL\tentry=%s\tstatus=FAILED\treason=missing\n", fts[i]);
+                    failed++;
+                }
+            }
+        }
     }
+    int plan_cap = nentries + max_tools;
     int skipped = 0;
     /* windows.tsv rows: window jobs phase count ids; ids comma separated, in plan order */
     for (int64_t pos = 0; pos < wn;) {
@@ -142,18 +155,19 @@ int main(int argc, char **argv) {
                 if (!pp_col(rb, re, 0, &c0, &n0) || n0 != j - i || !mm_same(c0, ids + i, n0)) continue;
                 const char *en; size_t enn;
                 if (pp_col(rb, re, 8, &en, &enn) && pp_ends_cx(en, enn)) {
-                    if (nentries >= max_tools) skipped++;
-                    else pp_add(en, enn, max_tools);
+                    if (nentries >= plan_cap) skipped++;
+                    else pp_add(en, enn, plan_cap);
                 }
                 break;
             }
             i = j + 1;
         }
     }
-    int prepared = 0, failed = 0, timedout = 0, next = 0, active = 0;
+    int prepared = 0, timedout = 0, next = 0, active = 0;
     sy_child_t kids[PP_JOBS];
     int slot_entry[PP_JOBS];
     long slot_start[PP_JOBS];
+    long slot_dl[PP_JOBS];
     int slot_used[PP_JOBS] = {0};
     long total_deadline = t0 + total_s * 1000;
     while (next < nentries || active) {
@@ -170,16 +184,30 @@ int main(int argc, char **argv) {
             o.out_fd = SY_STDIO_NULL;
             o.err_fd = SY_STDIO_NULL;
             o.pgroup = -1;
-            o.deadline_ms = per_tool_s * 1000;
+            long rem = total_deadline - sy_now_ms();
+            if (rem <= 0) break;
+            long dl = per_tool_s * 1000;
+            if (rem < dl) dl = rem;
+            o.deadline_ms = dl;
             if (sy_proc_spawn(&o, &kids[s]) < 0) { printf("PRERUN_PREWARM_TOOL\tentry=%s\tstatus=FAILED\treason=spawn\n", entries[next]); failed++; next++; continue; }
-            slot_used[s] = 1; slot_entry[s] = next; slot_start[s] = sy_now_ms(); active++; next++;
+            slot_used[s] = 1; slot_entry[s] = next; slot_start[s] = sy_now_ms(); slot_dl[s] = dl; active++; next++;
         }
         if (!active) break;
         for (int s = 0; s < jobs; s++) {
             if (!slot_used[s]) continue;
             sy_exit_t st;
             int w = sy_proc_try_wait(&kids[s], &st);
-            if (w == 0) continue;
+            if (w == 0) {
+                if (sy_now_ms() - slot_start[s] >= slot_dl[s]) {
+                    (void)sy_proc_kill(&kids[s], 9);
+                    (void)sy_proc_wait(&kids[s], &st);
+                    slot_used[s] = 0; active--;
+                    timedout++;
+                    printf("PRERUN_PREWARM_TOOL\tentry=%s\tstatus=TIMEOUT\tms=%ld\n", entries[slot_entry[s]], sy_now_ms() - slot_start[s]);
+                    sy_proc_close(&kids[s]);
+                }
+                continue;
+            }
             slot_used[s] = 0; active--;
             long ms = sy_now_ms() - slot_start[s];
             int rc = w < 0 ? -1 : sy_exit_code(&st);

@@ -10,6 +10,7 @@
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use sys.posix
+#pragma cx use sys.time
 #pragma cx use mem.bytes
 #pragma cx use mem.heap
 #pragma cx use testx.check
@@ -219,10 +220,14 @@ int main(int argc, char **argv) {
         ck(frc1 == 0 && fp.rc == 0 && has(fp.out, "PRERUN_PREWARM_FIXTURE_TOOLS\tcount=13\tok=1"), "fixture-tools-all-exist: all 13 fixture tools present in repo root");
         np_free(&fp);
 
+        char ftbl[PW];
+        cx_fmt(ftbl, sizeof ftbl, "%s/tests/prerun-fixture-tools.tsv", root);
+        cx_write(ftbl, "tools/nonexistent-fixture-tool.cx\n", 34);
         char *fav2[] = {"sh", launcher, tool, "--", "--check-fixture-tools", "--root", root, 0};
         int frc2 = np_run(fav2, cwd, 0, 55, &fp, why, sizeof why);
         ck(frc2 == 0 && fp.rc == 2 && has(fp.err, "missing-fixture-tool"), "fixture-tools-missing-refused: missing fixture tool refused with rc 2");
         np_free(&fp);
+        (void)unlink(ftbl);
 
         char badf[PW], badb[PW], badw[PW];
         cx_fmt(badf, sizeof badf, "%s/tools/fx-bad.cx", root);
@@ -237,6 +242,27 @@ int main(int argc, char **argv) {
         char *fav3[] = {"sh", launcher, tool, "--", "--root", root, "--plan", plan, "--launcher", launcher, "--home", hot, "--jobs", "1", 0};
         int frc3 = np_run(fav3, cwd, 0, 55, &fp, why, sizeof why);
         ck(frc3 == 0 && fp.rc == 0 && has(fp.out, "PRERUN_PREWARM_TOOL\tentry=tools/fx-bad.cx\tstatus=FAILED"), "fixture-tools-failed-warm-named: failed warm reported by entry name");
+        np_free(&fp);
+
+        /* total_s clamp: per_tool_s=70 clamped to remaining total_s=2 kills slow tool by name and leaves no child alive */
+        char slowl[PW], pidf[PW], lbody[512];
+        cx_fmt(slowl, sizeof slowl, "%s/slow-launcher.sh", work);
+        cx_fmt(pidf, sizeof pidf, "%s/slow.pid", work);
+        cx_fmt(lbody, sizeof lbody, "#!/bin/sh\nsleep 30 &\necho $! > %s\nwait\n", pidf);
+        cx_write(slowl, lbody, strlen(lbody));
+        (void)chmod(slowl, 0755);
+        long t_cl0 = sy_now_ms();
+        char *fav4[] = {"sh", launcher, tool, "--", "--root", root, "--plan", plan, "--launcher", slowl, "--home", hot, "--jobs", "1", "--per-tool-s", "70", "--total-s", "2", 0};
+        int frc4 = np_run(fav4, cwd, 0, 15, &fp, why, sizeof why);
+        long cl_ms = sy_now_ms() - t_cl0;
+        int child_dead = 1;
+        unsigned char *pb = 0; int64_t pn = 0;
+        if (!sy_read_file(pidf, &pb, &pn, 64) && pb) {
+            int cpid = atoi((const char *)pb);
+            mm_free(pb);
+            if (cpid > 1 && kill(cpid, 0) == 0) child_dead = 0;
+        }
+        ck(frc4 == 0 && fp.rc == 0 && cl_ms < 12000 && has(fp.out, "status=TIMEOUT") && child_dead, "prewarm-clamp-total-kills-child: per_tool_s clamped to total_s and child process group ends");
         np_free(&fp);
     }
     sy_remove_all(work);
