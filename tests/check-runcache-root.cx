@@ -8,6 +8,7 @@
 #pragma cx use sys.sig
 #pragma cx use mem.heap
 #pragma cx use text.text
+#pragma cx use runtime.rcident
 
 static int n_ok, n_fail;
 static void ck(int ok, const char *name) {
@@ -187,6 +188,48 @@ int main(int argc, char **argv) {
     if (cx_fmt(cwd, sizeof cwd, "%s/other", d) || cx_fmt(f1, sizeof f1, "%s/T1/app.cx", d)) return 2;
     b = a; rc = run_one(cand, cwd, c, "-O2", f1); a = count_files(c);
     ck(rc == 42 && a == b, "flag-O2-other-cwd-hit");
+
+    /* 12. Direct rcident unit killers for M1, M2, M4, M5, M7 (a,c), M8 (b) */
+    {
+        char h1[65], h2[65], r1[65], r2[65], enc[4099], res[4099], mp[4096];
+        char s1[1400], s2[1400], s3[1400], dotp[1400], upabs[1400];
+        int pin = 0;
+        if (cx_fmt(s1, sizeof s1, "%s/T1/app.cx", d) || cx_fmt(s2, sizeof s2, "%s/T2/app.cx", d) ||
+            cx_fmt(s3, sizeof s3, "%s/T3/app.cx", d) || cx_fmt(dotp, sizeof dotp, "%s/T1/sub/../app.cx", d) ||
+            cx_fmt(upabs, sizeof upabs, "%s/T1/../T2/app.cx", d)) return 2;
+        if (rk_open()) return 2;
+        /* M2: identical app.cx bytes & relative path, different cxroot.tsv -> distinct key */
+        {   char *av1[] = {"cc", s1, 0}; const char *sr1[] = {s1};
+            char *av3[] = {"cc", s3, 0}; const char *sr3[] = {s3};
+            ck(!rk_sources(2, av1, sr1, 1, h1, r1, &pin) && !rk_sources(2, av3, sr3, 1, h2, r2, &pin) && !tx_same(h1, 64, h2, 64),
+               "unit-M2-cxroot-M-line-changes-key"); }
+        /* M1: relative receipt path stays C:-tagged and resolves relative to cwd, not ri_root */
+        {   char *av1[] = {"cc", s1, 0}; const char *sr1[] = {s1};
+            (void)rk_sources(2, av1, sr1, 1, h1, r1, &pin);
+            ck(!rk_receipt_enc("sub/ab.h", 0, enc, sizeof enc) && enc[0] == 'C' && enc[1] == ':' &&
+               !rk_resolve(enc, res, sizeof res) && tx_eq(res, "sub/ab.h", 32),
+               "unit-M1-relative-receipt-C-tag-resolves-cwd"); }
+        /* M7 + (a) + (c): absolute /r/../x stays unstripped by rk_norm and distinct from relative ../x */
+        {   char *av_a[] = {"cc", upabs, s1, 0}; const char *sr1[] = {s1};
+            char *av_r[] = {"cc", "../T2/app.cx", s1, 0};
+            ck(!rk_sources(3, av_a, sr1, 1, h1, r1, &pin) && rk_norm(upabs) == upabs &&
+               !rk_sources(3, av_r, sr1, 1, h2, r2, &pin) && !tx_same(h1, 64, h2, 64),
+               "unit-M7-abs-dotdot-vs-rel-dotdot-distinct"); }
+        /* M4: '..' path component in entry falls back to ri_rootn == 0 */
+        {   char *avd[] = {"cc", dotp, 0}; const char *srd[] = {dotp};
+            ck(!rk_sources(2, avd, srd, 1, h1, r1, &pin) && rk_root_map(mp, sizeof mp) != 0,
+               "unit-M4-dotdot-entry-falls-back"); }
+        /* M5: sources in two roots fall back to ri_rootn == 0 */
+        {   char *av2[] = {"cc", s1, s2, 0}; const char *sr2[] = {s1, s2};
+            ck(!rk_sources(3, av2, sr2, 2, h1, r1, &pin) && rk_root_map(mp, sizeof mp) != 0,
+               "unit-M5-two-roots-falls-back"); }
+        /* M8 + (b): nsrc == 0 resets stale ri_root from prior call */
+        {   char *av1[] = {"cc", s1, 0}; const char *sr1[] = {s1};
+            char *av0[] = {"cc", 0};
+            (void)rk_sources(2, av1, sr1, 1, h1, r1, &pin);
+            ck(rk_root_map(mp, sizeof mp) == 0 && !rk_sources(1, av0, 0, 0, h2, r2, &pin) && rk_root_map(mp, sizeof mp) != 0,
+               "unit-M8-nsrc0-resets-stale-ri-root"); }
+    }
 
     sy_printf("CHECK_RUNCACHE_ROOT\tassertions=%d\tfailed=%d\n", n_ok + n_fail, n_fail);
     return n_fail ? 1 : 0;
