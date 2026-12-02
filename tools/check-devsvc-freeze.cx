@@ -193,6 +193,32 @@ static void check_git_entries(void) {
     if (ready) (void)sy_unlink(hook);
 }
 
+static void check_stale_merge(void) {
+    static const char thawed[] = "# empty\n";
+    char active[256], base[64], cmd[4600];
+    int rc = -1;
+    int ready = sh_in(repo, "git rev-parse HEAD") && strlen(out) == 41 && out[40] == '\n' &&
+        !cx_fmt(base, sizeof base, "%.40s", out) &&
+        !cx_fmt(active, sizeof active, "0.1.17-FREEZE\t%s\tcc\t%ld\tsrc/\n", base, sy_wall_s() + 600) &&
+        !wr(repo, "build/freeze.tsv", active) &&
+        sh_in(repo, "git -c user.name=fx -c user.email=fx@localhost -c commit.gpgsign=false commit -qam freeze && git branch v0.1.17") &&
+        sh_in(wt, "git reset --hard -q refs/heads/v0.1.17") &&
+        !wr(repo, "build/freeze.tsv", thawed) &&
+        sh_in(repo, "git -c user.name=fx -c user.email=fx@localhost -c commit.gpgsign=false commit -qam thaw && git update-ref refs/remotes/origin/main HEAD");
+    char *merge[] = {"git", "merge", "origin/main", "--cwd", wt, "--ff", 0};
+    char *locks[] = {"lock", "list", 0};
+    ck("stale-merge-fixture-lock-free", ready &&
+       run_dv(repo, "worker1", locks, &rc) && rc == 0 && !has(out, "LOCK\tfreeze\t"));
+    ck("stale-merge-shared-active-row-refuses", ready && !wr(repo, "build/freeze.tsv", active) &&
+       run_dv(wt, "worker1", merge, &rc) && rc == 1 &&
+       has(out, "LOCK_HELD freeze owner=cc") && has(out, "GIT_MERGE\trc=1\treason=lock-held"));
+    ck("stale-window-merge-follows-shared-thaw", ready && !wr(repo, "build/freeze.tsv", thawed) &&
+       run_dv(wt, "worker1", merge, &rc) && rc == 0 && has(out, "GIT_MERGE\trc=0") &&
+       !has(out, "LOCK_HELD freeze") &&
+       !cx_fmt(cmd, sizeof cmd, "git diff --quiet refs/remotes/origin/main HEAD -- build/freeze.tsv && git diff --quiet -- build/freeze.tsv") &&
+       sh_in(wt, cmd) && sh_in(wt, "git show HEAD:build/freeze.tsv") && !strcmp(out, thawed));
+}
+
 int main(int argc, char **argv) {
     char f_new[4400], f_old[4400], f_rep[4400], cmd[4800], gitp[4200];
     int rc = -1;
@@ -200,7 +226,8 @@ int main(int argc, char **argv) {
     int owner_only = argc == 3 && !strcmp(argv[2], "--owner-only");
     int lifecycle_only = argc == 3 && !strcmp(argv[2], "--lifecycle-only");
     int entry_only = argc == 3 && !strcmp(argv[2], "--entry-only");
-    int split = scope_only || owner_only || lifecycle_only || entry_only;
+    int stale_only = argc == 3 && !strcmp(argv[2], "--stale-merge-only");
+    int split = scope_only || owner_only || lifecycle_only || entry_only || stale_only;
     /* Keep real commits and merges. Registered slices skip the optional
        commit-own pending-derived hint and post-merge launcher rebuild. */
     const char *archive_paths = split
@@ -224,7 +251,7 @@ int main(int argc, char **argv) {
     { char wt_base[4300];
       if (cx_fmt(wt_base, sizeof wt_base, "%s/.work/tmp", root) || sy_mkdir_all(wt_base, 0700) ||
           sy_mkdtemp(wt_base, "dvf", tmp, sizeof tmp)) return 2; }
-    if (sy_mkdtemp("/tmp", "dvfs", inst, sizeof inst)) return 2;
+    if (sy_mkdtemp(stale_only ? sy_tmpdir() : "/tmp", "dvfs", inst, sizeof inst)) return 2;
     if (cx_fmt(prod, sizeof prod, "%s/unisacc.com", root) || /* lint:allow R1-product test harness invokes checkout product directly */
         cx_fmt(src_core, sizeof src_core, "%s/tools/devsvc-core.cx", root) ||
         cx_fmt(repo, sizeof repo, "%s/repo", tmp) ||
@@ -294,6 +321,11 @@ int main(int argc, char **argv) {
             failed++;
             goto done;
         }
+    }
+
+    if (stale_only) {
+        check_stale_merge();
+        goto done;
     }
 
     /* (2) acquire freeze via DEVSVC_OWNER (no --owner flag) with ttl=7200 and uppercase normalization */
@@ -804,7 +836,7 @@ done:
     if (sy_exists(tmp) != 0) (void)sy_remove_all(tmp);
     if (sy_exists(inst) != 0) (void)sy_remove_all(inst);
     ck("cleanup-tmp-and-pin-removed", sy_exists(tmp) == 0 && sy_exists(inst) == 0);
-    int expected = lifecycle_only ? 22 : owner_only ? 10 : scope_only ? 29 : 0;
+    int expected = lifecycle_only ? 22 : owner_only ? 10 : scope_only ? 29 : stale_only ? 5 : 0;
     if (expected && passed + failed != expected) {
         fprintf(stderr, "DEVSVC_FREEZE_COUNT expected=%d actual=%d\n", expected, passed + failed);
         failed++;

@@ -3627,10 +3627,12 @@ static int freeze_outside_main(const char *root, const FreezeRow *fr) {
     return 1;
 }
 
-static int freeze_check(const char *root, const char *owner, char *holder, size_t hcap) {   /* 1 表示 freeze 锁被他人持有或损坏/不可读闭锁; 0 放行 */
+static int freeze_check_policy(const char *root, const char *owner, char *holder, size_t hcap, int merge) {
     if (holder && hcap > 0) holder[0] = 0;
     FreezeRow fr;
-    int fz_state = freeze_load_effective(root, &fr);
+    /* A window may still carry the freeze row that this merge will remove. */
+    int fz_state = merge && main_root[0] ? freeze_parse_file(main_root, &fr)
+                                        : freeze_load_effective(root, &fr);
     if (freeze_outside_main(root, &fr)) return 0;
     int rc; const char *s, *e; char nown[64], nhold[64], lp[PW];
     int has_own = norm_owner(owner, nown, sizeof nown);
@@ -3759,13 +3761,21 @@ static int freeze_check(const char *root, const char *owner, char *holder, size_
     }
     return 0;
 }
+static int freeze_check(const char *root, const char *owner, char *holder, size_t cap) {
+    return freeze_check_policy(root, owner, holder, cap, 0);
+}
+
 /* The configured integrator may carry the freeze holder's declared identity
  * without changing the window that the shared-checkout guard sees. */
-static int freeze_check_integrator(const char *root, const char *owner, char *holder, size_t cap) {
-    if (!freeze_check(root, owner, holder, cap)) return 0;
+static int freeze_integrator_policy(const char *root, const char *owner, char *holder, size_t cap, int merge) {
+    if (!freeze_check_policy(root, owner, holder, cap, merge)) return 0;
     const char *integrator = getenv("UNISACC_INTEGRATOR");
     if (!integrator || !integrator[0]) return 1;
-    return freeze_check(root, integrator, holder, cap);
+    return freeze_check_policy(root, integrator, holder, cap, merge);
+}
+
+static int freeze_check_integrator(const char *root, const char *owner, char *holder, size_t cap) {
+    return freeze_integrator_policy(root, owner, holder, cap, 0);
 }
 static void freeze_report_holder(const char *holder) {
     if (!strcmp(holder, "freeze-svc-unreachable"))
@@ -3773,14 +3783,17 @@ static void freeze_report_holder(const char *holder) {
     else
         fprintf(stderr, "LOCK_HELD freeze owner=%s\n", holder);
 }
-static int freeze_refuse_if_held(const char *root, int argc, char **argv) {
+static int freeze_refuse_policy(const char *root, int argc, char **argv, int merge) {
     char ow[64], fh[64];
     const char *who = resolve_owner(argc, argv, ow, sizeof ow) ? ow : auto_owner();
-    if (freeze_check_integrator(root, who, fh, sizeof fh)) {
+    if (freeze_integrator_policy(root, who, fh, sizeof fh, merge)) {
         freeze_report_holder(fh);
         return 1;
     }
     return 0;
+}
+static int freeze_refuse_if_held(const char *root, int argc, char **argv) {
+    return freeze_refuse_policy(root, argc, argv, 0);
 }
 static int auto_lock(const char *root, const char *name, const char *ow, const char *pt) {
     char req[320]; long end = sy_now_ms() + 50000; int rc;
@@ -5792,7 +5805,7 @@ static int git_merge(const char *root, int argc, char **argv) {
             fprintf(stderr, "devsvc: git merge -m: first line must be body text (not empty, not a trailer)\n"); git_argerr = 1; return 2; } }
     if (d != root && d[0] != '/') { F(top, sizeof top, "%s/%s", root, d); d = top; }
     if (!realpath(d, rd)) { fprintf(stderr, "devsvc: REFUSE git merge --cwd %s: no such directory\n", d); return 2; }
-    if (freeze_refuse_if_held(rd, argc, argv)) { printf("GIT_MERGE\trc=1\treason=lock-held\tlock=freeze\n"); return 1; }
+    if (freeze_refuse_policy(rd, argc, argv, 1)) { printf("GIT_MERGE\trc=1\treason=lock-held\tlock=freeze\n"); return 1; }
     {   char *bv[] = {"git", "-C", rd, "symbolic-ref", "--short", "-q", "HEAD", 0};
         if (runcap(bv, cur, sizeof cur) != 0) { fprintf(stderr, "devsvc: REFUSE git merge: %s is not on a branch\n", rd); return 2; }
         chomp(cur); }
@@ -5810,7 +5823,7 @@ static int git_merge(const char *root, int argc, char **argv) {
                  !strcmp(target_dir, rd))) target_dir[0] = 0;
             free(tb);
         }
-        if (target_dir[0] && freeze_refuse_if_held(target_dir, argc, argv)) {
+        if (target_dir[0] && freeze_refuse_policy(target_dir, argc, argv, 1)) {
             printf("GIT_MERGE\trc=1\treason=lock-held\tlock=freeze\n");
             return 1;
         }
