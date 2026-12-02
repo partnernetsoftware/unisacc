@@ -114,11 +114,18 @@ static char root[4096];
 static const char *candidate_dir;
 static int native_requested, native_ready;
 static char native_runner[4400], native_digest[65];
+/* The batch registry selects each ID at most once; only W0095 makes a proof. */
+static char gen_all_proof_dir[4380];
 static long root_n;
 static const char *root_product_relative = "./unisacc.com"; /* lint:allow R1-product Explicit current-root candidate launcher; preserve the existing relative argv contract. */
 static int layout_candidate(char *dst,size_t cap,const char *layout){return cx_fmt(dst,cap,"%s/unisacc.com",layout);}
 static int root_candidate(char *dst,size_t cap){return layout_candidate(dst,cap,root);}
-static void die(const char *s) { fprintf(stderr, "affected: %s\n", s); exit(2); }
+static int gen_all_proof_dispose(void);
+static void die(const char *s) {
+    (void)gen_all_proof_dispose();
+    fprintf(stderr, "affected: %s\n", s);
+    exit(2);
+}
 static char *keep(const char *s, long n) { char *p = ar_dup(arena, s, n); if (!p) die("out of memory"); return p; }
 static char *zkeep(const char *s) { return keep(s, tx_len(s, CAP)); }
 
@@ -2045,18 +2052,33 @@ static int prepare_materials(const Batch *B, const char **av, int *nav, char *wh
     return 0;
 }
 
+static int gen_all_proof_dispose(void) {
+    if (!gen_all_proof_dir[0]) return 0;
+    char path[4400];
+    int leaf = cx_fmt(path, sizeof path, "%s/materials.tsv", gen_all_proof_dir)
+        ? -ENAMETOOLONG : sy_unlink(path);
+    int dir = sy_rmdir(gen_all_proof_dir);
+    if ((leaf && leaf != -ENOENT) || (dir && dir != -ENOENT)) {
+        fprintf(stderr, "affected: gen-all-proof cleanup failed path=%s leaf_rc=%d dir_rc=%d\n",
+                gen_all_proof_dir, leaf, dir);
+        return -1;
+    }
+    gen_all_proof_dir[0] = 0;
+    return 0;
+}
+
 /* Per-launch identity handoff, only for the live generator check. Nothing in
  * this file is a test result. Each image below was verified by this prebuild. */
 static int gen_all_launch_proof(const Batch *b, char *env, size_t cap) {
-    char path[4400], dir[4380];
-    if (strpbrk(root, "\t\r\n") ||
-        sy_mkdtemp(outparent, ".gen-all-prep-", dir, sizeof dir) ||
-        cx_fmt(path, sizeof path, "%s/materials.tsv", dir) ||
-        cx_fmt(env, cap, "UNISACC_GEN_ALL_PREP_PROOF=%s", path)) return -1;
+    char path[4400];
+    if (gen_all_proof_dir[0] || strpbrk(root, "\t\r\n") ||
+        sy_mkdtemp(outparent, ".gen-all-prep-", gen_all_proof_dir, sizeof gen_all_proof_dir)) return -1;
+    if (cx_fmt(path, sizeof path, "%s/materials.tsv", gen_all_proof_dir) ||
+        cx_fmt(env, cap, "UNISACC_GEN_ALL_PREP_PROOF=%s", path)) goto failed;
     int fd = sy_open_new(path, 0600);
-    if (fd < 0) return -1;
+    if (fd < 0) goto failed;
     FILE *fp = fdopen(fd, "w");
-    if (!fp) { sy_close(fd); return -1; }
+    if (!fp) { sy_close(fd); goto failed; }
     int bad = fprintf(fp, "GEN_ALL_PREP_V1\t%s\t%s\n", root, prod_sha) < 0;
     const char *at = b->materials;
     tp_material_decl d;
@@ -2067,7 +2089,10 @@ static int gen_all_launch_proof(const Batch *b, char *env, size_t cap) {
               strpbrk(prep[k].path, "\t\r\n") ||
               fprintf(fp, "%s\t%s\t%s\n", d.name, prep[k].sha, prep[k].path) < 0;
     }
-    return fclose(fp) || bad || rc < 0 ? -1 : 0;
+    if (!fclose(fp) && !bad && rc >= 0) return 0;
+failed:
+    (void)gen_all_proof_dispose();
+    return -1;
 }
 static void report_prepare_failed(const char *id, const char *why) {
     printf("DEFERRED\t%s\tprepare-failed=%s\n", id, why);
@@ -2249,6 +2274,7 @@ static int run(int *sel, int nsel, int jobs) {
         }
     }
 summary:
+    if (gen_all_proof_dispose()) fail++;
     /* kit_use: prepared = the tlib kit reported rebuilt=0 (its own content/identity check passed, nothing rebuilt);
        rebuilt = identity mismatched and the kit was rebuilt here; unknown = no PREPARED line.  Never a test result. */
     printf("AFFECTED_RUN\tpass=%d\tfail=%d\tdeferred=%d\tnot_applicable=%d\telapsed_ms=%ld\tkit_ms=%ld\tprep_ms=%ld\trun_ms=%ld\tkit_use=%s\tcompile_use=%s\n",
