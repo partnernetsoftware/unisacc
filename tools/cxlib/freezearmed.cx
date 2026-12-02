@@ -1,0 +1,223 @@
+/* 23-freeze-armed logic extracted from tools/chain-ready.cx so mutation checks
+ * recompile only this small module instead of the full 4600-line chain-ready.cx.
+ */
+#pragma cx module freezearmed
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.pik1
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use text.conv
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static void put_ev(char *ev, int cap, const char *s) {
+    if (!ev || cap <= 0) return;
+    long n = s ? (long)tx_len(s, (size_t)(cap - 1)) : 0;
+    if (n) mm_copy(ev, cap, s, n);
+    ev[n] = 0;
+}
+
+/* ---- 23-freeze-armed: the freeze commit F is the chain start commit itself ----
+   fa_git runs one bounded git command in REPO; stdout (trailing newlines cut) into OUT; returns rc, -1 transport. */
+int fa_git(const char *repo, char **argv, char *out, long cap) {
+    np_result r = {0}; char why[200]; int rc; size_t n;
+    if (out && cap > 0) out[0] = 0;
+    if (np_run(argv, repo, 0, 15, &r, why, sizeof why)) { np_free(&r); return -1; }
+    rc = r.rc;
+    if (out && cap > 0) {
+        n = r.outn < (size_t)(cap - 1) ? r.outn : (size_t)(cap - 1);
+        if (n) mm_copy(out, cap, r.out, (long)n);
+        out[n] = 0;
+        while (n && (out[n - 1] == '\n' || out[n - 1] == '\r')) out[--n] = 0;
+        if (r.outn >= (size_t)cap && !rc) rc = 124;
+    }
+    np_free(&r);
+    return rc;
+}
+static int fa_same(const char *a, long an, const char *b) {
+    long bn = b ? (long)tx_len(b, 64) : 0, i;
+    while (an > 0 && (a[an - 1] == ' ' || a[an - 1] == '\r')) an--;
+    if (!an || an != bn) return 0;
+    for (i = 0; i < an; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+    }
+    return 1;
+}
+static int fa_is_hex40(const char *s, long n) {
+    if (!s || n != 40) return 0;
+    for (long i = 0; i < 40; i++) {
+        char c = s[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return 1;
+}
+static int fa_has_paths(const char *l, long ln, long c3) {
+    if (c3 < 0 || c3 + 1 >= ln) return 0;
+    if (tx_chr(l + c3 + 1, ln - c3 - 1, '\t') >= 0) return 0;
+    for (long i = c3 + 1; i < ln; i++) {
+        if (l[i] != ' ' && l[i] != '\t' && l[i] != '\r') return 1;
+    }
+    return 0;
+}
+static int fa_base_ancestor(const char *repo, const char *base, long bl, char *ev, int cap) {
+    char sha[64], spec[80];
+    if (!base || bl <= 0 || bl >= (long)sizeof sha) {
+        cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_MALFORMED bad freeze base length");
+        return 0;
+    }
+    mm_copy(sha, sizeof sha, base, bl);
+    sha[bl] = 0;
+    if (cx_fmt(spec, sizeof spec, "%s^{commit}", sha)) {
+        cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_MALFORMED bad freeze base %.40s", sha);
+        return 0;
+    }
+    char *cv[] = {"git", "cat-file", "-e", spec, 0};
+    int cr = fa_git(repo, cv, 0, 0);
+    if (cr < 0) {
+        cx_fmt(ev, (size_t)cap, "FREEZE_SOURCE_UNREADABLE git cat-file on freeze base %.12s failed", sha);
+        return 0;
+    }
+    if (cr != 0) {
+        cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_MALFORMED build/freeze.tsv base %.12s is not a valid commit in repo", sha);
+        return 0;
+    }
+    char *av[] = {"git", "merge-base", "--is-ancestor", sha, "HEAD", 0};
+    int ar = fa_git(repo, av, 0, 0);
+    if (ar < 0) {
+        cx_fmt(ev, (size_t)cap, "FREEZE_SOURCE_UNREADABLE git merge-base --is-ancestor %.12s HEAD failed", sha);
+        return 0;
+    }
+    if (ar != 0) {
+        cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_MALFORMED build/freeze.tsv base %.12s is not an ancestor of HEAD", sha);
+        return 0;
+    }
+    return 1;
+}
+/* 1 PASS, 0 FAIL; every FAIL names one of FREEZE_NOT_ARMED FREEZE_TABLE_MALFORMED FREEZE_TABLE_DIRTY FREEZE_OWNER_MISMATCH
+   FREEZE_SOURCE_UNREADABLE FREEZE_ORIGIN_MAIN_UNKNOWN FREEZE_BEHIND_MAIN FREEZE_TLIB_AFTER_FREEZE. */
+int fa_freeze_armed(const char *repo, char *ev, int cap) {
+    const char *own = getenv("DEVSVC_OWNER"), *integ = getenv("UNISACC_INTEGRATOR");
+    char p[4400], common[4400], buf[256], fdirty[256], tlib_c[64], frz_c[64], armed_by[200];
+    size_t fn = 0; char *ft; long at = 0, now = sy_wall_s(); int active = 0, matched = 0, marker = 0, table_rows_owner_bad = 0;
+    char bad_owner[80]; int64_t behind = 0, non_pik1 = 0; bad_owner[0] = 0; armed_by[0] = 0;
+    {   char *fdv[] = {"git", "status", "--porcelain", "--untracked-files=all", "--", "build/freeze.tsv", 0};
+        if (fa_git(repo, fdv, fdirty, sizeof fdirty)) {
+            put_ev(ev, cap, "FREEZE_SOURCE_UNREADABLE git status on build/freeze.tsv failed");
+            return 0;
+        }
+        if (fdirty[0]) { cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_DIRTY uncommitted build/freeze.tsv diff (freeze table must match HEAD): %.120s", fdirty); return 0; }
+    }
+    if (cx_fmt(p, sizeof p, "%s/build/freeze.tsv", repo)) return 0;
+    {   int ex = sy_exists(p);
+        if (ex < 0) { cx_fmt(ev, (size_t)cap, "FREEZE_SOURCE_UNREADABLE %s", p); return 0; }
+        ft = ex ? cx_read(p, &fn) : 0;
+        if (ex && !ft) { cx_fmt(ev, (size_t)cap, "FREEZE_SOURCE_UNREADABLE %s", p); return 0; } }
+    while (ft && at < (long)fn) {
+        long e = tx_chr(ft + at, (long)fn - at, '\n'), ln = e < 0 ? (long)fn - at : e;
+        const char *l = ft + at; long c0, c1, c2, c3; int64_t dl = 0;
+        at += ln + 1;
+        while (ln > 0 && l[ln - 1] == '\r') ln--;
+        if (ln == 0 || l[0] == '#') continue;
+        c0 = tx_chr(l, ln, '\t'); c1 = c0 < 0 ? -1 : tx_chr(l + c0 + 1, ln - c0 - 1, '\t');
+        if (c1 >= 0) c1 += c0 + 1;
+        c2 = c1 < 0 ? -1 : tx_chr(l + c1 + 1, ln - c1 - 1, '\t');
+        if (c2 >= 0) c2 += c1 + 1;
+        c3 = c2 < 0 ? -1 : tx_chr(l + c2 + 1, ln - c2 - 1, '\t');
+        if (c3 >= 0) c3 += c2 + 1;
+        {   long dl_end = c3 < 0 ? ln : c3;
+            if (c2 < 0 || dl_end - c2 - 1 <= 0 || dl_end - c2 - 1 > 18 || tx_to_i64(l + c2 + 1, dl_end - c2 - 1, 10, &dl) || dl <= 0) {
+                mm_free(ft); cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_MALFORMED build/freeze.tsv row: %.80s (need sid base owner deadline_epoch_s paths)", l); return 0;
+            }
+        }
+        if (c0 <= 0 || c3 < 0 || c2 - c1 - 1 <= 0 || !fa_has_paths(l, ln, c3)) {
+            cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_MALFORMED build/freeze.tsv 5-column/paths check failed: %.80s", l); mm_free(ft); return 0;
+        }
+        if (!fa_is_hex40(l + c0 + 1, c1 - c0 - 1)) {
+            cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_MALFORMED build/freeze.tsv base must be 40-hex commit: %.80s", l); mm_free(ft); return 0;
+        }
+        if (!fa_base_ancestor(repo, l + c0 + 1, c1 - c0 - 1, ev, cap)) { mm_free(ft); return 0; }
+        if ((long)dl <= now) continue;
+        active++;
+        if (fa_same(l + c1 + 1, c2 - c1 - 1, own) || fa_same(l + c1 + 1, c2 - c1 - 1, integ)) {
+            matched = 1; cx_fmt(armed_by, sizeof armed_by, "freeze.tsv sid=%.*s owner=%.*s deadline=%lld", (int)(c0 < 60 ? c0 : 60), l, (int)(c2 - c1 - 1 < 40 ? c2 - c1 - 1 : 40), l + c1 + 1, (long long)dl);
+        } else if (!bad_owner[0]) { table_rows_owner_bad = 1; cx_fmt(bad_owner, sizeof bad_owner, "%.*s", (int)(c2 - c1 - 1 < 60 ? c2 - c1 - 1 : 60), l + c1 + 1); }
+    }
+    if (ft) mm_free(ft);
+    {   char *gv[] = {"git", "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
+        if (fa_git(repo, gv, common, sizeof common) || !common[0] || cx_fmt(p, sizeof p, "%s/PUSH-FREEZE", common)) {
+            cx_fmt(ev, (size_t)cap, "FREEZE_SOURCE_UNREADABLE git common dir of %s", repo); return 0; }
+        marker = sy_exists(p);
+        if (marker < 0) { cx_fmt(ev, (size_t)cap, "FREEZE_SOURCE_UNREADABLE %s", p); return 0; } }
+    if (!matched && table_rows_owner_bad) {
+        cx_fmt(ev, (size_t)cap, "FREEZE_OWNER_MISMATCH active freeze row owner=%s, DEVSVC_OWNER=%s UNISACC_INTEGRATOR=%s (the chain is started by the freezer)",
+               bad_owner, own && own[0] ? own : "-", integ && integ[0] ? integ : "-");
+        return 0;
+    }
+    if (!matched) {
+        if (!marker) { put_ev(ev, cap, "FREEZE_NOT_ARMED no unexpired build/freeze.tsv row and no PUSH-FREEZE marker: write the freeze row before the chain (F = chain start commit)"); return 0; }
+        if (!(own && own[0]) && !(integ && integ[0])) { put_ev(ev, cap, "FREEZE_OWNER_MISMATCH PUSH-FREEZE marker present but DEVSVC_OWNER and UNISACC_INTEGRATOR are both unset: owner cannot be bound"); return 0; }
+        cx_fmt(armed_by, sizeof armed_by, "PUSH-FREEZE marker owner-env=%s", own && own[0] ? own : integ);
+    }
+    {   const char *nofetch = getenv("UNISACC_FREEZE_NO_FETCH");
+        if (!(nofetch && nofetch[0] == '1')) {
+            char *fev[] = {"git", "fetch", "--quiet", "origin", 0};
+            np_result fr = {0}; char fwhy[200];
+            int ftr = np_run(fev, repo, 0, 20, &fr, fwhy, sizeof fwhy);
+            int frc = fr.rc;
+            np_free(&fr);
+            if (ftr || frc) {
+                put_ev(ev, cap, "FREEZE_ORIGIN_MAIN_UNKNOWN git fetch origin failed");
+                return 0;
+            }
+        }
+    }
+    {   char *bv[] = {"git", "rev-list", "--count", "HEAD..refs/remotes/origin/main", 0};
+        int64_t pik1_hits = 0; char first_pik1[180], pwhy[240];
+        first_pik1[0] = 0; pwhy[0] = 0; behind = -1;
+        if (fa_git(repo, bv, buf, sizeof buf) || tx_to_i64(buf, (long)tx_len(buf, 64), 10, &behind) || behind < 0) {
+            put_ev(ev, cap, "FREEZE_ORIGIN_MAIN_UNKNOWN git rev-list --count HEAD..origin/main failed (no origin/main ref?)"); return 0; }
+        if (behind > 0) {
+            if (pik1_rev_delta(repo, "HEAD", "refs/remotes/origin/main", &pik1_hits, &non_pik1, first_pik1, sizeof first_pik1, pwhy, sizeof pwhy) != 0) {
+                cx_fmt(ev, (size_t)cap, "FREEZE_SOURCE_UNREADABLE %s", pwhy[0] ? pwhy : "pik1_rev_delta failed");
+                return 0;
+            }
+        }
+        if (pik1_hits > 0) { cx_fmt(ev, (size_t)cap, "FREEZE_BEHIND_MAIN behind=%lld pik1_changed=%lld first=%s HEAD is behind origin/main on product-input paths: merge main first, then freeze and start the chain", (long long)behind, (long long)pik1_hits, first_pik1); return 0; } }
+    {   char *sv[] = {"git", "status", "--porcelain", "--untracked-files=all", "--", "build/tlib-packages.tsv", "build/layer-api", "build/iface-hash.tsv", 0};
+        if (fa_git(repo, sv, buf, sizeof buf)) { put_ev(ev, cap, "FREEZE_SOURCE_UNREADABLE git status on the numbering files failed"); return 0; }
+        if (buf[0]) { cx_fmt(ev, (size_t)cap, "FREEZE_TLIB_AFTER_FREEZE uncommitted numbering change after the freeze: %.120s", buf); return 0; } }
+    {   char *tv[] = {"git", "log", "-1", "--format=%H", "HEAD", "--", "build/tlib-packages.tsv", "build/layer-api", "build/iface-hash.tsv", 0};
+        char *fv[] = {"git", "log", "-1", "--format=%H", "HEAD", "--", "build/freeze.tsv", 0};
+        char *dv[] = {"git", "status", "--porcelain", "--untracked-files=all", "--", "build/freeze.tsv", 0};
+        if (fa_git(repo, tv, tlib_c, sizeof tlib_c) || fa_git(repo, dv, buf, sizeof buf)) { put_ev(ev, cap, "FREEZE_SOURCE_UNREADABLE git log on the numbering files failed"); return 0; }
+        if (buf[0]) { cx_fmt(ev, (size_t)cap, "FREEZE_TABLE_DIRTY uncommitted build/freeze.tsv diff: %.120s", buf); return 0; }
+        if (matched && tlib_c[0]) {
+            /* the freeze row is committed: the last numbering commit must be the freeze commit or an ancestor of it */
+            if (fa_git(repo, fv, frz_c, sizeof frz_c) || !frz_c[0]) { put_ev(ev, cap, "FREEZE_SOURCE_UNREADABLE git log build/freeze.tsv failed"); return 0; }
+            if (!tx_eqz(tlib_c, frz_c)) {
+                char *av[] = {"git", "merge-base", "--is-ancestor", tlib_c, frz_c, 0};
+                int r = fa_git(repo, av, 0, 0);
+                if (r == 1) { cx_fmt(ev, (size_t)cap, "FREEZE_TLIB_AFTER_FREEZE numbering commit %.12s is after the freeze row commit %.12s (no numbering inside the freeze)", tlib_c, frz_c); return 0; }
+                if (r) { put_ev(ev, cap, "FREEZE_SOURCE_UNREADABLE git merge-base --is-ancestor failed"); return 0; }
+            }
+        } else if (!matched && tlib_c[0]) {
+            /* marker only: compare the committer time of the last numbering commit with the marker mtime */
+            char *cv[] = {"git", "log", "-1", "--format=%ct", tlib_c, 0};
+            sy_stat_t st; int64_t ct = 0;
+            if (fa_git(repo, cv, buf, sizeof buf) || tx_to_i64(buf, (long)tx_len(buf, 64), 10, &ct) || sy_stat(p, &st)) { put_ev(ev, cap, "FREEZE_SOURCE_UNREADABLE commit time or marker mtime"); return 0; }
+            if (ct > st.mtime_ns / 1000000000) { cx_fmt(ev, (size_t)cap, "FREEZE_TLIB_AFTER_FREEZE numbering commit %.12s (t=%lld) is after the PUSH-FREEZE marker (t=%lld)", tlib_c, (long long)ct, (long long)(st.mtime_ns / 1000000000)); return 0; }
+        }
+    }
+    if (behind > 0) {
+        cx_fmt(ev, (size_t)cap, "armed: %s; HEAD behind origin/main=%lld (PIK1 unchanged, non_pik1=%lld); numbering files unchanged after the freeze",
+               armed_by, (long long)behind, (long long)non_pik1);
+    } else {
+        cx_fmt(ev, (size_t)cap, "armed: %s; HEAD behind origin/main=0; numbering files unchanged after the freeze", armed_by);
+    }
+    return 1;
+}
