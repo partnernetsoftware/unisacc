@@ -12,7 +12,7 @@
  *   g1-dry --root DIR --strict FILE --expected-fail FILE --expected-unmeasured FILE --out DIR [--version VER]
  *   rebase-rev --plan|--execute --from-dir DIR --to-rev COMMIT [--root REPO] [--out NEW_DIR]
  *   replay --ids-file FILE --evidence-dir DIR --out DIR [--expected-strict FILE] [--expected-g1dry FILE]
- * plan and prepare accept --parallel-work-ms 22000..45000 with timings.
+ * plan and prepare accept --parallel-work-ms from the timed budget up to the window target.
  * Batch result lines are kept verbatim. Timed windows can recover missing
  * evidence in single-batch runs, each with its own deadline. */
 #pragma unisa use sys.fs
@@ -34,23 +34,23 @@
 #pragma unisa use cxlib.sessionroot
 #pragma cx use cxlib.prerunresume
 #pragma cx use cxlib.outfmt
+#pragma cx use cxlib.limits
 
 #define PD_PW 4400
 #define PD_MAX_IDS TP_BATCH_CAP
 #define PD_PREP_MAXB 1024
 #define PD_MAX_WINS 2048
 #define PD_MAX_FILES (PD_MAX_WINS + PD_MAX_IDS)
-#define PD_CHILD_SECONDS 58
+static int pd_child_seconds, pd_batch_seconds, pd_outer_seconds;
 #define PD_MAX_LANES 8
 #define PD_DEFAULT_LANES 4
 #define PD_DEFAULT_NORMAL_JOBS 8
-/* Reserve 13 seconds before the 58s outer cutoff for dvqualify startup/layout overhead:
- * window packing target budget ceiling is <= 45000ms. Single batches with historical time
- * > 45000ms (up to the 54000ms single-window split limit) run in exclusive 1-batch windows. */
+/* Reserve time for dvqualify startup/layout overhead. A single batch may exceed
+ * the packing target, up to the larger single-window split limit. */
 #define PD_WINDOW_RESERVE_MS 13000
-#define PD_WINDOW_TARGET_MS (PD_CHILD_SECONDS * 1000 - PD_WINDOW_RESERVE_MS)
+#define PD_WINDOW_TARGET_MS (pd_child_seconds * 1000 - PD_WINDOW_RESERVE_MS)
 #define PD_SINGLE_RESERVE_MS 4000
-#define PD_BATCH_WINDOW_MS (PD_CHILD_SECONDS * 1000 - PD_SINGLE_RESERVE_MS)
+#define PD_BATCH_WINDOW_MS (pd_child_seconds * 1000 - PD_SINGLE_RESERVE_MS)
 #define PD_TIMED_BUDGET_MS 22000
 #define PD_DEFAULT_UNMEASURED_MS 15000
 #define PD_TIMED_HEADER "# prerun-drive windows\n# timing=wave-v1 jobs="
@@ -488,7 +488,7 @@ static int pd_load_times_file(const char *path) {
                     v = atol(nbuf);
                 }
                 if (v < 500) v = 500;
-                if (pd_ids[idx].heavy && !pd_mut_times_use_nonpass && v > PD_BATCH_WINDOW_MS && v <= 55000)
+                if (pd_ids[idx].heavy && !pd_mut_times_use_nonpass && v > PD_BATCH_WINDOW_MS && v <= pd_batch_seconds * 1000)
                     v = PD_BATCH_WINDOW_MS;
                 if (!pd_ids[idx].measured || v > pd_ids[idx].time_ms)
                     pd_ids[idx].time_ms = v;
@@ -765,7 +765,7 @@ static int pd_build_plan(int win_size, int warmup_n, const char *out_dir) {
                     pd_ids[i].id, pd_ids[i].time_ms, PD_BATCH_WINDOW_MS);
                 return pd_refuse("batch-exceeds-single-window-estimate");
             }
-            if (pd_policy_near_pct > 0 && pd_ids[i].time_ms * 100 >= (long)pd_policy_near_pct * PD_CHILD_SECONDS * 1000)
+            if (pd_policy_near_pct > 0 && pd_ids[i].time_ms * 100 >= (long)pd_policy_near_pct * pd_child_seconds * 1000)
                 pd_ids[i].near_bound = 1;
         }
         if (tx_eqz(pd_ids[i].id, "real-commit")) has_rc = i;
@@ -1532,8 +1532,8 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
     pd_load_sample(ld_start, sizeof ld_start);
     int peak_pid = -1;
     pkp[0] = 0;
-    if (outp && outp[0] && !cx_fmt(pkp, sizeof pkp, "%s.peak", outp)) peak_pid = pd_peak_start(pkp, PD_CHILD_SECONDS + 5);
-    int tr = np_run_capped(mock_runner ? mock : real, root, temp_env ? env : 0, PD_CHILD_SECONDS, s1mp, &r, why, sizeof why);
+    if (outp && outp[0] && !cx_fmt(pkp, sizeof pkp, "%s.peak", outp)) peak_pid = pd_peak_start(pkp, pd_child_seconds + 5);
+    int tr = np_run_capped(mock_runner ? mock : real, root, temp_env ? env : 0, pd_child_seconds, s1mp, &r, why, sizeof why);
     const char *sampler_life = "none";
     pd_peak_stop(peak_pid, pkp[0] ? pkp : 0, ld_peak, sizeof ld_peak, &sampler_life);
     pd_load_sample(ld_end, sizeof ld_end);
@@ -2145,7 +2145,7 @@ static int pd_lane_attempts(PdLane *group, int count, const char *dir,
         lane->attempt = attempt;
     }
     fflush(stdout);
-    long deadline = sy_now_ms() + PD_CHILD_SECONDS * 1000 + 500;
+    long deadline = sy_now_ms() + pd_child_seconds * 1000L + 500;
     for (int i = 0; i < count && !bad && !pd_lane_interrupted; i++) {
         PdLane *lane = &group[i];
         int rm = sy_unlink(lane->window.strict);
@@ -2253,7 +2253,7 @@ static void pd_prepare_opt_frame4(const char *eff_root, const char *cand, const 
     char *av[] = {"sh", "-c", cmd, 0};
     np_result r = {0};
     int s1mp = 0; { const char *e = sy_env("UNISACC_S1_MAX_PROCS"); int v = (e && e[0]) ? atoi(e) : 0; if (v >= 1 && v <= 256) s1mp = v; }
-    int tr = np_run_capped(av, run_cwd, 0, PD_CHILD_SECONDS, s1mp, &r, why, sizeof why);
+    int tr = np_run_capped(av, run_cwd, 0, pd_child_seconds, s1mp, &r, why, sizeof why);
     int rc = tr ? 124 : r.rc;
     if (rc == 0 && !mock_runner && r.out && r.outn > 0 && tx_find(r.out, (long)r.outn, "REFUSED=", 8) >= 0)
         rc = 1;
@@ -2476,7 +2476,7 @@ static int pd_prepare_entry_link(const char *eff_root, const char *cand, const c
     char donep[PD_PW], outp[PD_PW], cmd[8192], why[256], lay_dir[PD_PW];
     char full_id[65], art_path[PD_PW], ref_why[256], done_line[PD_PW + 160];
     const int max_passes = 6;
-    const int pass_timeout_s = 55;
+    const int pass_timeout_s = pd_batch_seconds;
     if (!wb || wn <= 0 || tx_find((const char *)wb, (long)wn, "piece-d-driveargs-link", 22) < 0) return 0;
     if (cx_fmt(donep, sizeof donep, "%s/done.prepare-entry-link", out_dir) ||
         cx_fmt(outp, sizeof outp, "%s/prepare-entry-link.tsv", out_dir)) return -1;
@@ -2894,7 +2894,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             }
             char *av[] = {"sh", "-c", cmd, 0};
             int s1mp = 0; { const char *e = sy_env("UNISACC_S1_MAX_PROCS"); int v = (e && e[0]) ? atoi(e) : 0; if (v >= 1 && v <= 256) s1mp = v; }
-    int tr = np_run_capped(av, run_cwd, 0, PD_CHILD_SECONDS, s1mp, &r, why, sizeof why);
+            int tr = np_run_capped(av, run_cwd, 0, pd_child_seconds, s1mp, &r, why, sizeof why);
             int rc = tr ? 124 : r.rc;
             np_free(&r);
             printf("PRERUN_WINDOW\twindow=%s\tphase=%s\tattempt=%d\tjobs=%d\trc=%d\twall_ms=%ld\touter_overhead=UNMEASURED\n",
@@ -4505,7 +4505,7 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
         for (int i = 0; i < ncf && k < 274; i++) av[k++] = cfiles[i];
         av[k] = 0;
         char *aout = 0; size_t alen = 0;
-        int ar = cx_runv_timeout(av, 60, &aout, &alen);
+        int ar = cx_runv_timeout(av, pd_outer_seconds, &aout, &alen);
         if (tmp[0] && sy_remove_all(tmp)) { free(aout); free(dout); return pd_refuse("rebase-plan-cleanup"); }
         if (ar || !aout || !strstr(aout, "AFFECTED_SUMMARY\t")) { free(aout); free(dout); return pd_refuse("affected-failed"); }
         if (strstr(aout, "unreadable")) conservative = 1;
@@ -4590,6 +4590,14 @@ static int pd_cmd_rebase_rev_plan(const char *from_dir, const char *from_rev_arg
 
 int main(int argc, char **argv) {
     if (argc < 2) return pd_refuse("usage: prepare|plan|run|merge|archive|replay|rebase-rev");
+    double outer = lm_get("cmd.outer", 0), window = lm_get("cmd.window", 0), batch = lm_get("batch.budget", 0);
+    if (outer < 1 || outer > 2147483 || window <= PD_WINDOW_RESERVE_MS / 1000 ||
+        window > 2147483 || batch < 1 || batch > 2147483 ||
+        outer != (int)outer || window != (int)window || batch != (int)batch)
+        return pd_refuse("invalid-command-limit");
+    pd_outer_seconds = (int)outer;
+    pd_child_seconds = (int)window;
+    pd_batch_seconds = (int)batch;
     const char *sub = argv[1];
     if (tx_eqz(sub, "rebase-rev") || tx_eqz(sub, "--rebase-rev")) {
         const char *from_d = 0, *from_r = 0, *to_r = 0, *root_d = 0, *out_d = 0;
