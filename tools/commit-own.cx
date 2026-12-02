@@ -879,9 +879,10 @@ static int co_cas_rebase_on(void) {
    runtime read sets (table pathspecs + generators + cx/ext/tools/cxlib + ratchets scope) are disjoint from
    basec..new_head, and all path[0..np) stayed untouched */
 static int co_gates_disjoint(const char *basec, const char *new_head, const char **path, int np, const char *del, int nreg, char old[][48]) {
-    static const char * const GNAMES[7] = {"manifest", "tables", "toolsreg", "runlist", "facts", "ledger", "cx"};
+    static const char * const GNAMES[] = {"manifest", "tables", "toolsreg", "runlist", "facts", "ledger", "cx", "env-semantics", "affected-canary"};
+    enum { NG = sizeof GNAMES / sizeof GNAMES[0], ENV_SEMANTICS = 7, AFFECTED_CANARY = 8 };
     size_t gtn = 0; char *gt = 0; long gat = 0;
-    long sp_off[7] = {0}, sp_len[7] = {0}; int seen[7] = {0};
+    long sp_off[NG] = {0}, sp_len[NG] = {0}; int seen[NG] = {0};
     unsigned trig = 0;
     int k, i;
     char *dbuf = 0; long dlen = 0, at = 0;
@@ -901,22 +902,25 @@ static int co_gates_disjoint(const char *basec, const char *new_head, const char
                 tx_field(gt + gat, l, '\t', 2, &so, &sl) || gl <= 0 || fl <= 0 || sl <= 0) {
                 mm_free(gt); return 0;
             }
-            for (i = 0; i < 7; i++) if (co_is_path(gt + gat + go, gl, GNAMES[i])) { gi = i; break; }
+            for (i = 0; i < NG; i++) if (co_is_path(gt + gat + go, gl, GNAMES[i])) { gi = i; break; }
             if (gi < 0 || seen[gi]) { mm_free(gt); return 0; }   /* unknown or duplicate gate: fail closed */
             seen[gi] = 1; sp_off[gi] = gat + so; sp_len[gi] = sl;
         }
         gat += l + (e >= 0);
     }
-    for (i = 0; i < 7; i++) if (!seen[i]) { mm_free(gt); return 0; }
+    for (i = 0; i < NG; i++) if (!seen[i]) { mm_free(gt); return 0; }
     for (k = 0; k < np; k++) {
         const char *p = path[k]; long pl = tx_len(p, 4096);
-        for (i = 0; i < 7; i++) {
+        for (i = 0; i < NG; i++) {
             if (i == 2 && !(del[k] || !old[k][0])) continue;   /* toolsreg gates A/D/R/T on tools/*.cx */
             if (co_specs_hit(p, pl, gt + sp_off[i], sp_len[i])) trig |= (1u << i);
         }
     }
     if (trig & (1u << 1)) trig |= (1u << 2);   /* precommit.cx: tables hit also runs toolsreg */
-    if (nreg > 0) trig |= (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3);
+    if (nreg > 0) trig |= (1u << 0) | (1u << 1) | (1u << 2) | (1u << 3) | (1u << AFFECTED_CANARY);
+    /* These gates consult more than their trigger pathspecs. Until their full
+       read sets are modeled here, rerun on CAS if either was triggered. */
+    if (trig & ((1u << ENV_SEMANTICS) | (1u << AFFECTED_CANARY))) { mm_free(gt); return 0; }
     if (co_diff_z(basec, new_head, 0, &dbuf, &dlen) != 0) { mm_free(gt); return 0; }
     while (at < dlen) {
         const char *d = dbuf + at; long dl = tx_len(d, dlen - at);
@@ -931,7 +935,7 @@ static int co_gates_disjoint(const char *basec, const char *new_head, const char
             co_is_dirpref(d, dl, "cx") || co_is_dirpref(d, dl, "ext") || co_is_dirpref(d, dl, "tools/cxlib")) {
             mm_free(dbuf); mm_free(gt); return 0;
         }
-        for (i = 0; i < 7; i++) {
+        for (i = 0; i < NG; i++) {
             if (!(trig & (1u << i))) continue;
             if (co_specs_hit(d, dl, gt + sp_off[i], sp_len[i])) { mm_free(dbuf); mm_free(gt); return 0; }
         }
