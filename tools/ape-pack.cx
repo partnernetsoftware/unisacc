@@ -191,18 +191,49 @@ static const char ape_clear_env[] = "unset UNISACC_APE_SELF\n";
 /* Pass the parent directory to ln: it attempts exactly one leaf, even if an
    existing leaf is a directory or symlink. Only the contender's stage is removed. */
 static const char ape_publish[] =
-    "extract() { tail -c +$1 \"$0\" | { head -c $2; cat >/dev/null; } | gzip -dc >\"$3\"; }\n"
+    "decode() {\n"
+    " if [ -z \"$1\" ]; then gzip -dc; else\n"
+    "  sh -c 'printf \"%s\\n\" \"$$\" >\"$1\" || exit 1; exec gzip -dc' sh \"$1\"\n"
+    " fi\n"
+    "}\n"
+    "extract() { tail -c +$1 \"$0\" | { head -c $2; cat >/dev/null; } | decode \"${4:-}\" >\"$3\"; }\n"
     "cache_file() { [ ! -L \"$1\" ] && [ -f \"$1\" ] && [ -O \"$1\" ]; }\n"
     "cache_exec() {\n"
     " cache_file \"$1\" && [ -x \"$1\" ] || return 1\n"
-    " case $u in Darwin*) bytes=$(stat -f %z \"$1\");; *) bytes=$(stat -c %s \"$1\");; esac\n"
+    " case $u in Darwin*) bytes=$(/usr/bin/stat -f %z \"$1\");; *) bytes=$(stat -c %s \"$1\");; esac\n"
     " [ \"$bytes\" = \"$2\" ]\n"
     "}\n"
+    /* Only complete private stage names are swept, after one day and when both owners are gone. */
+    "positive_pid() { case $1 in ''|0*|*[!0-9]*) return 1;; esac; }\n"
+    "sweep_stages() (\n"
+    " now=\n"
+    " for old in \"$1\"/.publish.*; do\n"
+    "  [ ! -L \"$old\" ] && [ -d \"$old\" ] && [ -O \"$old\" ] || continue\n"
+    "  id=${old##*/.publish.}; pid=${id%%.*}; token=${id#*.}\n"
+    "  [ \"$id\" != \"$token\" ] && positive_pid \"$pid\" || continue\n"
+    "  case $token in ????????) case $token in *[!a-zA-Z0-9]*) continue;; esac;; *) continue;; esac\n"
+    "  kill -0 \"$pid\" 2>/dev/null && continue\n"
+    "  if [ -z \"$now\" ]; then now=$(date +%s) || exit 0; fi\n"
+    "  case $u in Darwin*) then_ts=$(/usr/bin/stat -f %m \"$old\");; *) then_ts=$(stat -c %Y \"$old\");; esac\n"
+    "  case $then_ts in ''|*[!0-9]*) continue;; esac\n"
+    "  [ \"$((now-then_ts))\" -ge 86400 ] || continue\n"
+    "  for lease in \"$old/.user\" \"$old/.decoder\"; do\n"
+    "   if [ -e \"$lease\" ] || [ -L \"$lease\" ]; then\n"
+    "    cache_file \"$lease\" && IFS= read -r worker <\"$lease\" && positive_pid \"$worker\" || continue 2\n"
+    "    kill -0 \"$worker\" 2>/dev/null && continue 2\n"
+    "   fi\n"
+    "  done\n"
+    "  set -- \"$old\"/*\n"
+    "  if [ \"$#\" != 1 ]; then continue; fi\n"
+    "  if [ -e \"$1\" ] || [ -L \"$1\" ]; then cache_file \"$1\" || continue; rm -f \"$1\" || continue; fi\n"
+    "  rm -f \"$old/.user\" \"$old/.decoder\" && rmdir \"$old\" 2>/dev/null\n"
+    " done\n"
+    ")\n"
     "publish() (\n"
-    " p=$1; leaf=$2; stage=$(mktemp -d \"$p/.publish.XXXXXXXX\") || exit 2\n"
-    " trap 'rm -f \"$stage/$leaf\"; rmdir \"$stage\"' 0\n"
+    " p=$1; leaf=$2; stage=$(mktemp -d \"$p/.publish.$$.XXXXXXXX\") || exit 2\n"
+    " trap 'rm -f \"$stage/$leaf\" \"$stage/.decoder\"; rmdir \"$stage\"' 0\n"
     " trap 'exit 1' HUP INT TERM\n"
-    " extract \"$3\" \"$4\" \"$stage/$leaf\" && chmod 700 \"$stage/$leaf\" || exit 2\n"
+    " extract \"$3\" \"$4\" \"$stage/$leaf\" \"$stage/.decoder\" && rm -f \"$stage/.decoder\" && chmod 700 \"$stage/$leaf\" || exit 2\n"
     " cache_exec \"$stage/$leaf\" \"$5\" || exit 1\n"
     " if ln \"$stage/$leaf\" \"$p\" 2>/dev/null; then exit 0; fi\n"
     " if cache_exec \"$p/$leaf\" \"$5\"; then exit 3; fi\n"
@@ -210,19 +241,33 @@ static const char ape_publish[] =
     " printf '%s\\n' \"$stage\" || exit 1\n"
     " trap - 0; exit 4\n"
     ")\n"
+    "clean_private() { rm -f \"$t\" \"$d/.user\"; rmdir \"$d\" 2>/dev/null; }\n"
+    "stop_private() {\n"
+    " if [ -n \"$worker\" ]; then kill -TERM \"$worker\" 2>/dev/null; wait \"$worker\"; fi\n"
+    " exit \"$1\"\n"
+    "}\n"
+    "arm_private() {\n"
+    " worker=; trap clean_private 0; trap 'stop_private 129' HUP; trap 'stop_private 130' INT; trap 'stop_private 143' TERM\n"
+    "}\n"
+    "run_private() {\n"
+    " { UNISACC_APE_PRIVATE=1 sh -c 'printf \"%s\\n\" \"$$\" >\"$1/.user\" || exit 1; shift; exec \"$@\"' sh \"$d\" \"$t\" \"$@\" <&3 3<&- &\n"
+    "   worker=$!; wait \"$worker\"; } 3<&0\n"
+    "}\n"
     "private_payload() {\n"
     " if [ \"$isolated\" = 0 ]; then leaf=${t##*/}; d=$(mktemp -d \"${TMPDIR:-/tmp}/${leaf%-*}-run.XXXXXXXX\") || return 1; isolated=1; fi\n"
-    " t=\"$d/run\"; trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0\n"
+    " t=\"$d/run\"; arm_private\n"
     " extract \"$o\" \"$n\" \"$t\" && chmod 700 \"$t\" && cache_exec \"$t\" \"$raw\"\n"
     "}\n"
     "prepare_payload() {\n"
     " fresh=0\n"
     " if [ \"$isolated\" = 1 ]; then private_payload; return $?; fi\n"
+    " sweep_stages \"$d\"\n"
     " if cache_exec \"$t\" \"$raw\"; then return 0; fi\n"
     " [ ! -L \"$t\" ] && { [ ! -e \"$t\" ] || cache_file \"$t\"; } || return 1\n"
+    " if [ -e \"$t\" ]; then printf '%s\\n' 'APE: incomplete cache entry; using a private payload' >&2; fi\n"
     " leaf=${t##*/}; stage=$(publish \"$d\" \"$leaf\" \"$o\" \"$n\" \"$raw\" private)\n"
     " case $? in 0) fresh=1;; 2) private_payload; return $?;; 3) :;;\n"
-    "  4) d=$stage; t=\"$d/$leaf\"; isolated=1; trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0;; *) return 1;; esac\n"
+    "  4) d=$stage; t=\"$d/$leaf\"; isolated=1; arm_private;; *) return 1;; esac\n"
     "}\n";
 /* Opt-in native policy. The shell only extracts/dispatches; retention is CX. */
 static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
@@ -252,7 +297,7 @@ static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
       "  if [ ! -e \"$c\" ] && [ ! -L \"$c\" ]; then mkdir -m 700 \"$c\" 2>/dev/null; fi\n"
       "  [ ! -L \"$c\" ] && [ -d \"$c\" ] && [ -O \"$c\" ] || return 1\n"
       /* Existing owned manager dirs are privatized with root in one chmod. */
-      "  m=\"$c/$j\"\n"
+      "  sweep_stages \"$c\"; m=\"$c/$j\"\n"
       "  if cache_exec \"$m\" \"$mr\"; then return 0; fi\n"
       "  publish \"$c\" \"$j\" \"$h\" \"$z\" \"$mr\" manager; case $? in 0|3) return 0;; *) return 1;; esac\n"
       " }\n"
@@ -263,7 +308,7 @@ static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
       " fi\nfi\n",ape_tool,ape_tool,ape_tool,ape_tool,ape_publish,ape_tool,cache_keep,ape_tool,cache_keep);
     if(ape_need)at+=snprintf(b+at,sizeof b-at,"lim=$(ulimit -v 2>/dev/null || true)\ncase $lim in ''|unlimited) ;; *) [ \"$lim\" -lt %ld ] && { echo \"run: out of memory\" >&2; exit 2; };; esac\n",ape_need);
     at+=snprintf(b+at,sizeof b-at,"%s",embedded?ape_launch_env:ape_clear_env);
-    at+=snprintf(b+at,sizeof b-at,"if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; \"$t\" \"$@\"; exit $?; fi\nexec \"$t\" \"$@\"\n");
+    at+=snprintf(b+at,sizeof b-at,"if [ \"$isolated\" = 1 ]; then run_private \"$@\"; exit $?; fi\nunset UNISACC_APE_PRIVATE\nexec \"$t\" \"$@\"\n");
     if(at<0||at>=sizeof b){fputs("ape: manager script bound\n",stderr);exit(2);}s->n=0;put(s,b,at);
 }
 /* off/len/key carry up to five payload slices; the fifth is win/arm64. */
@@ -316,7 +361,7 @@ static void script(Buf *s, long off[5], long len[5], char key[5][17]) {
         }
         if (embedded) put(s, ape_launch_env, sizeof ape_launch_env - 1);
         else put(s, ape_clear_env, sizeof ape_clear_env - 1);
-        {   const char *tail = "if [ \"$isolated\" = 1 ]; then trap 'rm -f \"$t\"; rmdir \"$d\" 2>/dev/null' 0; \"$t\" \"$@\"; exit $?; fi\nexec \"$t\" \"$@\"\n";
+        {   const char *tail = "if [ \"$isolated\" = 1 ]; then run_private \"$@\"; exit $?; fi\nunset UNISACC_APE_PRIVATE\nexec \"$t\" \"$@\"\n";
             put(s, tail, (long)strlen(tail));
         }
     }
