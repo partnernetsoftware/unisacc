@@ -10,6 +10,7 @@
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use sys.posix
+#pragma cx use sys.proc
 #pragma cx use sys.time
 #pragma cx use mem.bytes
 #pragma cx use mem.heap
@@ -263,6 +264,63 @@ int main(int argc, char **argv) {
             if (cpid > 1 && kill(cpid, 0) == 0) child_dead = 0;
         }
         ck(frc4 == 0 && fp.rc == 0 && cl_ms < 12000 && has(fp.out, "status=TIMEOUT") && child_dead, "prewarm-clamp-total-kills-child: per_tool_s clamped to total_s and child process group ends");
+        np_free(&fp);
+
+        /* parent killed (SIGTERM) -> active tool child process group also ends */
+        char pidf2[PW], ppidf2[PW], lbody2[512];
+        cx_fmt(pidf2, sizeof pidf2, "%s/slow2.pid", work);
+        cx_fmt(ppidf2, sizeof ppidf2, "%s/slow2.ppid", work);
+        cx_fmt(lbody2, sizeof lbody2, "#!/bin/sh\necho $PPID > %s\nsleep 30 &\necho $! > %s\nwait\n", ppidf2, pidf2);
+        cx_write(slowl, lbody2, strlen(lbody2));
+        (void)chmod(slowl, 0755);
+        char *fav5[] = {"sh", launcher, tool, "--", "--root", root, "--plan", plan, "--launcher", slowl, "--home", hot, "--jobs", "1", "--per-tool-s", "70", "--total-s", "30", 0};
+        sy_spawn_t po; sy_child_t pc; sy_exit_t pst;
+        sy_spawn_init(&po); po.argv = fav5; po.cwd = cwd; po.in_fd = SY_STDIO_NULL; po.out_fd = SY_STDIO_NULL; po.err_fd = SY_STDIO_NULL; po.pgroup = -1;
+        int psp = sy_proc_spawn(&po, &pc);
+        int cpid2 = 0, ppid2 = 0;
+        for (int wi = 0; wi < 200 && psp == 0; wi++) {
+            unsigned char *pb2 = 0, *ppb2 = 0; int64_t pn2 = 0, ppn2 = 0;
+            if (!sy_read_file(pidf2, &pb2, &pn2, 64) && pb2) { cpid2 = atoi((const char *)pb2); mm_free(pb2); }
+            if (!sy_read_file(ppidf2, &ppb2, &ppn2, 64) && ppb2) { ppid2 = atoi((const char *)ppb2); mm_free(ppb2); }
+            if (cpid2 > 1 && ppid2 > 1) break;
+            sy_sleep_ms(50);
+        }
+        if (psp == 0) {
+            if (ppid2 > 1) (void)kill(ppid2, 15);
+            else (void)sy_proc_kill(&pc, 15);
+            (void)sy_proc_wait(&pc, &pst);
+            sy_proc_close(&pc);
+        }
+        for (int wi = 0; wi < 20 && cpid2 > 1 && kill(cpid2, 0) == 0; wi++) sy_sleep_ms(50);
+        ck(psp == 0 && cpid2 > 1 && kill(cpid2, 0) != 0, "prewarm-parent-killed-children-gone: SIGTERM to prewarm kills active tool child");
+
+        /* release-prep-runner --exec path restriction and UNISACC_PREP_CACHE / XDG_CACHE_HOME checks */
+        char rpr[PW], pcd[PW], xdgd[PW], esc[PW], okb[PW], envp[PW + 32], envx[PW + 32];
+        cx_fmt(rpr, sizeof rpr, "%s/tests/release-prep-runner.cx", cwd);
+        cx_fmt(pcd, sizeof pcd, "%s/rpr-pc", work); mkdir(pcd, 0700);
+        cx_fmt(xdgd, sizeof xdgd, "%s/rpr-xdg", work); mkdir(xdgd, 0700);
+        cx_fmt(esc, sizeof esc, "%s/escape", pcd);
+        cx_fmt(okb, sizeof okb, "%s/ok.sh", pcd);
+        (void)symlink("/bin/true", esc);
+        cx_write(okb, "#!/bin/sh\nexit 0\n", 17); (void)chmod(okb, 0755);
+        cx_fmt(envp, sizeof envp, "UNISACC_PREP_CACHE=%s", pcd);
+        cx_fmt(envx, sizeof envx, "XDG_CACHE_HOME=%s", xdgd);
+        char *env_pc[] = {envp, 0};
+        char *env_pc_xdg[] = {envp, envx, 0};
+        char *rav1[] = {"sh", launcher, rpr, "--", "--exec", "/bin/true", 0};
+        char *rav2[] = {"sh", launcher, rpr, "--", "--exec", esc, 0};
+        char *rav3[] = {"sh", launcher, rpr, "--", "--exec", okb, 0};
+        int rrc1 = np_run(rav1, cwd, env_pc, 30, &fp, why, sizeof why);
+        ck(rrc1 == 0 && fp.rc == 2, "rpr-exec-outside-refused: --exec /bin/true refused rc 2");
+        np_free(&fp);
+        int rrc2 = np_run(rav2, cwd, env_pc, 30, &fp, why, sizeof why);
+        ck(rrc2 == 0 && fp.rc == 2, "rpr-exec-symlink-escape-refused: in-cache symlink to outside refused rc 2");
+        np_free(&fp);
+        int rrc3 = np_run(rav3, cwd, env_pc, 30, &fp, why, sizeof why);
+        ck(rrc3 == 0 && fp.rc == 0, "rpr-exec-prep-cache-ok: UNISACC_PREP_CACHE binary runs rc 0");
+        np_free(&fp);
+        int rrc4 = np_run(rav3, cwd, env_pc_xdg, 30, &fp, why, sizeof why);
+        ck(rrc4 == 0 && fp.rc == 0, "rpr-exec-xdg-with-prep-cache-ok: UNISACC_PREP_CACHE + XDG_CACHE_HOME runs rc 0");
         np_free(&fp);
     }
     sy_remove_all(work);
