@@ -1,0 +1,101 @@
+/* tools/check-prefreeze-stop-audit.cx -- Fixtures for prefreeze-stop-audit gate.
+ * Marker: CHECK_PREFREEZE_STOP_AUDIT. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use cxlib.procrun
+
+static int n_pass, n_fail;
+static void ck(int ok, const char *name) {
+    if (ok) { n_pass++; sy_printf("PASS\t%s\n", name); }
+    else { n_fail++; sy_printf("FAIL\t%s\n", name); }
+}
+
+static int put_f(const char *p, const char *s) {
+    return sy_write_file(p, (const unsigned char *)s, (long)strlen(s), 0644);
+}
+
+static int run_audit(const char *root, const char *prev, const char *allow,
+                     const char *expf, const char *exm, char *out, long cap) {
+    char *av[16]; int ac = 0;
+    av[ac++] = "sh"; av[ac++] = "./unisacc.com"; av[ac++] = "tools/prefreeze-stop-audit.cx"; av[ac++] = "--";
+    av[ac++] = "--root"; av[ac++] = (char *)root;
+    av[ac++] = "--prev-strict"; av[ac++] = (char *)prev;
+    av[ac++] = "--allowlist"; av[ac++] = (char *)allow;
+    if (expf) { av[ac++] = "--expected-fail"; av[ac++] = (char *)expf; }
+    if (exm) { av[ac++] = "--exempt"; av[ac++] = (char *)exm; }
+    av[ac] = 0;
+    pr_result r;
+    int t = pr_run("pf-audit-ck", av, ".", 0, 45, &r);
+    long n = 0;
+    if (r.out && r.outn > 0) {
+        long m = (long)r.outn < cap - 1 ? (long)r.outn : cap - 1;
+        mm_copy(out, cap, r.out, m); n += m;
+    }
+    out[n] = 0;
+    int rc = t ? -1 : r.rc;
+    pr_free(&r);
+    return rc;
+}
+
+int main(void) {
+    char tmp[512], r[640], bd[700], td[700], p[760], prev[640], allow[640], expf[640], exm[640], out[8192];
+    if (sy_mkdtemp(sy_tmpdir(), "ck-pf-audit-", tmp, sizeof tmp) != 0) return 2;
+    cx_fmt(r, sizeof r, "%s/repo", tmp);
+    cx_fmt(bd, sizeof bd, "%s/build", r);
+    cx_fmt(td, sizeof td, "%s/tools", r);
+    cx_fmt(prev, sizeof prev, "%s/prev.tsv", tmp);
+    cx_fmt(allow, sizeof allow, "%s/allow.tsv", tmp);
+    cx_fmt(expf, sizeof expf, "%s/expfail.tsv", tmp);
+    cx_fmt(exm, sizeof exm, "%s/exempt.tsv", tmp);
+    if (sy_mkdir_all(bd, 0755) != 0 || sy_mkdir_all(td, 0755) != 0) return 2;
+    cx_fmt(p, sizeof p, "%s/ext-package-pins.tsv", bd);
+    (void)put_f(p, "package\trepo\trev\tup\tmirror\tsha\tscope\nnet\tcx-pkgs\taaa\tpkgs/net\text/net\tbbb\tchain\n");
+
+    /* F1: Flags W0420 (cx-core-run-diff) and W0176 (ext/net write) */
+    char prev_buf[256];
+    cx_fmt(prev_buf, sizeof prev_buf, "%s\t%s\tstate\tnote\ncx-core-run-diff\tproduct\tUNKNOWN\tMANUAL_RESUME\nnetregen-m\tproduct\tFAIL\t-\n", "batch", "domain");
+    (void)put_f(prev, prev_buf);
+    (void)put_f(allow, "batch\tclass\nother-batch\tprior\n");
+    cx_fmt(p, sizeof p, "%s/check-gen-all-check.cx", td);
+    (void)put_f(p, "const char *cmd = \"printf x > ext/net/cgac_dummy.cx\";\n");
+    int rc = run_audit(r, prev, allow, 0, 0, out, sizeof out);
+    ck(rc == 1 &&
+       strstr(out, "PREFREEZE_FINDING\tkind=prev-nonpass-no-policy\tbatch=cx-core-run-diff") != 0 &&
+       strstr(out, "PREFREEZE_FINDING\tkind=prev-nonpass-no-policy\tbatch=netregen-m") != 0 &&
+       strstr(out, "PREFREEZE_FINDING\tkind=fixture-writes-pinned-ext\tfile=tools/check-gen-all-check.cx\tline=1\tpin=ext/net") != 0,
+       "F1-flags-W0420-and-W0176");
+
+    /* F2: --expected-fail prints PREFREEZE_KNOWN (visible, not refused) + per-line exempt passes */
+    (void)put_f(allow, "batch\tclass\ncx-core-run-diff\tprior\n");
+    (void)put_f(expf, "batch\tclass\nnetregen-m\texpected-fail\n");
+    (void)put_f(exm, "file\tline\tpin\treason\ntools/check-gen-all-check.cx\t1\text/net\ttest-exempt\n");
+    rc = run_audit(r, prev, allow, expf, exm, out, sizeof out);
+    ck(rc == 0 &&
+       strstr(out, "PREFREEZE_KNOWN\tkind=prev-expected-fail\tbatch=netregen-m") != 0 &&
+       strstr(out, "PREFREEZE_STOP_AUDIT\tpins=1\tknown=1\tfindings=0\tstale=0\tOK") != 0,
+       "F2-expected-fail-KNOWN-and-per-line-exempt-pass");
+
+    /* F3: Moved line -> exempt becomes stale AND moved line becomes a finding (rc=1) */
+    (void)put_f(p, "/* shifted */\nconst char *cmd = \"printf x > ext/net/cgac_dummy.cx\";\n");
+    rc = run_audit(r, prev, allow, expf, exm, out, sizeof out);
+    ck(rc == 1 &&
+       strstr(out, "PREFREEZE_STALE\tfile=tools/check-gen-all-check.cx\tline=1\tpin=ext/net") != 0 &&
+       strstr(out, "PREFREEZE_FINDING\tkind=fixture-writes-pinned-ext\tfile=tools/check-gen-all-check.cx\tline=2\tpin=ext/net") != 0,
+       "F3-moved-line-triggers-stale-and-finding");
+
+    /* F4: Mutation -- adding a new write under pinned ext/net in an exempted file is still refused */
+    (void)put_f(p, "const char *cmd = \"printf x > ext/net/cgac_dummy.cx\";\nconst char *m = \"printf y > ext/net/new_mut.cx\";\n");
+    rc = run_audit(r, prev, allow, expf, exm, out, sizeof out);
+    ck(rc == 1 &&
+       strstr(out, "PREFREEZE_FINDING\tkind=fixture-writes-pinned-ext\tfile=tools/check-gen-all-check.cx\tline=2\tpin=ext/net") != 0 &&
+       strstr(out, "stale=0\tFAIL") != 0,
+       "F4-mutation-new-pinned-write-refused");
+
+    (void)sy_remove_all(tmp);
+    sy_printf("CHECK_PREFREEZE_STOP_AUDIT\tpass=%d\tfail=%d\n", n_pass, n_fail);
+    return n_fail ? 1 : 0;
+}
