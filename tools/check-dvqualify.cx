@@ -377,8 +377,9 @@ int main(int argc, char **argv) {
     int gate=argc==2 && !strcmp(argv[1],"--gate");
     int kit=argc==2 && !strcmp(argv[1],"--kit");
     int part=0;
-    const char *parts[]={"--evidence","--layout","--resume","--route"};
-    if(argc==2)for(int i=0;i<4;i++)if(!strcmp(argv[1],parts[i]))part=i+1;
+    const char *parts[]={"--evidence","--layout","--resume","--route","--planned-unmeasured"};
+    if(argc==2)for(int i=0;i<5;i++)if(!strcmp(argv[1],parts[i]))part=i+1;
+    if(argc==3 && !strcmp(argv[1],"--planned-unmeasured")) part=5;
     if(argc==2 && !strcmp(argv[1],"--limits")){
         /* --ids over the old fixed 8192 copy: 150 ids x 60 chars (~9150 bytes) must all list; an id over 95 chars is refused by name */
         static char idsarg[12000], longid[200]; long w=0;
@@ -392,7 +393,8 @@ int main(int argc, char **argv) {
         printf("CHECK_DVQUALIFY\tpassed=%d\tfailed=%d\n",passed,failed);
         char *del[]={"rm","-rf",tmp,0}; runv(del,0,10,&rc); return failed?1:0;
     }
-    if (!part && !gate && !kit && argc == 2) { if (sy_realpath(argv[1], bin, sizeof bin) < 0) return 2; }
+    if (part==5 && argc==3) { if (sy_realpath(argv[2], bin, sizeof bin) < 0) return 2; }
+    else if (!part && !gate && !kit && argc == 2) { if (sy_realpath(argv[1], bin, sizeof bin) < 0) return 2; }
     else if(kit) {
         const char *launcher=sy_env_or("UNISACC","./unisacc.com"); /* lint:allow R1-product repository launcher for the gate fixture compiler */
         if(cx_fmt(bin,sizeof bin,"%s/dvqualify",tmp))return 2;
@@ -419,6 +421,39 @@ int main(int argc, char **argv) {
     { char *v[] = {"git", "-C", repo, "-c", "user.name=f", "-c", "user.email=f@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture", 0};
       if (!runv(v, 0, 30, &rc) || rc) { fprintf(stderr, "fixture commit failed: %s\n", out); return 2; } }
     { unsigned char *b = 0; int64_t n = 0; if (sy_read_file(apep, &b, &n, 1 << 20) || sy_sha256_hex(b, (long)n, sha)) return 2; free(b); }
+    if(part==5){
+        static const char *const proof[]={
+            "printf 'PLAN_UNMEASURED\\talpha\\tno-producer=missing\\nDEFERRED\\talpha\\tprepare-failed=no-producer=missing\\n'",
+            "printf 'DEFERRED\\talpha\\tprepare-failed=no-producer=missing\\n'",
+            "printf 'PLAN_UNMEASURED\\talpha\\tno-producer=missing\\nDEFERRED\\talpha\\tprepare-failed=producer-refused=missing:rc=1\\n'"
+        };
+        static const char *const labels[]={"planned-unmeasured-counts-as-unknown-without-retry", "missing-plan-proof-stays-red", "producer-refusal-stays-red"};
+        for(int i=0;i<3;i++){
+            char script[1800], cand[4400], evidence[4400];
+            if(cx_fmt(script,sizeof script,"#!/bin/sh\nif [ \"$1\" = --version ]; then echo unisacc 9.9.9; exit 0; fi\n%s\nexit 3\n",proof[i]) ||
+               cx_fmt(cand,sizeof cand,"%s/plan-%d.com",tmp,i) ||
+               cx_fmt(evidence,sizeof evidence,"%s/plan-%d.tsv",tmp,i) ||
+               sy_write_file(cand,script,strlen(script),0755))return 2;
+            char *v[]={"env","DVQUALIFY_NATIVE_RUN_BATCH=0",bin,repo,"--candidate",cand,"--ids","alpha","--out",evidence,0};
+            int ran=runv(v,0,12,&rc);
+            char *bytes=cx_read(evidence,0);
+            check(labels[i],ran && rc==1 && bytes &&
+                  has(bytes,"\nSUMMARY\tbatches=1\tPASS=0\tFAIL=0\tUNKNOWN=1\tINVALID=0") &&
+                  !has(bytes,"\nRAW\tBATCH_RUN\t") &&
+                  (i ? !has(bytes,"plan-unmeasured=") && has(bytes,"no-BATCH_RUN rc=3") :
+                       has(bytes,"plan-unmeasured=no-producer=missing\n") && !has(out,"attempt=1\tpath=")));
+            free(bytes);
+            char *window[]={"env","DVQUALIFY_NATIVE_RUN_BATCH=0",bin,repo,"--candidate",cand,"--ids","alpha","--out",evidence,
+                "--allow-overwrite","--prerun-window",0};
+            ran=runv(window,0,12,&rc);
+            bytes=cx_read(evidence,0);
+            check(i==0 ? "prerun-window-code-is-nonzero-and-keeps-unknown" : i==1 ? "prerun-window-missing-proof-is-not-accounted" : "prerun-window-producer-refusal-is-not-accounted",
+                ran && rc==(i?1:4) && bytes && has(bytes,"\nSUMMARY\tbatches=1\tPASS=0\tFAIL=0\tUNKNOWN=1\tINVALID=0"));
+            free(bytes);
+        }
+        printf("CHECK_DVQUALIFY\tpassed=%d\tfailed=%d\n",passed,failed);
+        char *del[]={"rm","-rf",tmp,0};runv(del,0,10,&rc);return failed?1:0;
+    }
     if(kit){int r=kit_fixture();char *del[]={"rm","-rf",tmp,0};runv(del,0,20,&rc);return r;}
     if(gate){
         char script[4096];

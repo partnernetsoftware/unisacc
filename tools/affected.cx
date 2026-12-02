@@ -903,7 +903,8 @@ static int prep_verify(Prep *P) {
 }
 /* The source file a material name resolves to: tools/NAME.cx, or tests/cases/NAME.cx when the first is
    absent (fixtures: fake-gh, fake-s9, fake-release-prepare).  Shared with --materials-dump, so the reported
-   resolution and the one the build uses cannot drift.  0 with SRC set, -1 with WHY. */
+   resolution and the one the build uses cannot drift. Only PREP_NO_PRODUCER proves absence. */
+enum { PREP_NO_PRODUCER = 2 };
 enum { PK_CLASSIC_REF = 11, PK_OPTFRAME4 = 12, PK_BOOTER_RAW = 13, PK_CHECKER_SOURCE = 14 };
 static int prep_kind_of(const char *name, int kind) {
     long nl = tx_len(name, 256);
@@ -965,7 +966,7 @@ static int prep_source(const char *name, int kind, char *src, long cap, char *wh
         }
     } else if (tx_eqz(name, "streams")) { if (cx_fmt(src, cap, "tools/streams-material.cx")) return -1; }
     else if (tx_eqz(name, "identity-helper")) { if (cx_fmt(src, cap, "seed/ident.c")) return -1; }   /* compiled from source (C helper, cc), not a .cx tool */
-    else { cx_fmt(why, whycap, "no-producer=%s", name); return -1; }
+    else { cx_fmt(why, whycap, "no-producer=%s", name); return PREP_NO_PRODUCER; }
     if (cx_fmt(cand, sizeof cand, "%s/%s", root, src) || sy_exists(cand) != 1) { cx_fmt(why, whycap, "source-absent=%s", src); return -1; }
     return 0;
 }
@@ -2002,6 +2003,31 @@ static int prepare_materials(const Batch *B, const char **av, int *nav, char *wh
     if (rc < 0) { cx_fmt(why, cap, "materials-syntax"); return 1; }
     return 0;
 }
+static void report_prepare_failed(const char *id, const char *why) {
+    printf("DEFERRED\t%s\tprepare-failed=%s\n", id, why);
+}
+
+/* Compact the execution selection before kit construction, material execution, or batch deadlines. */
+static int plan_measurable(int *sel, int nsel) {
+    int count = 0;
+    for (int i = 0; i < nsel; i++) {
+        const Batch *b = &batch[sel[i]];
+        const char *at = b->materials;
+        tp_material_decl d;
+        char src[600], why[200];
+        int absent = 0;
+        while (tp_material_next(&at, &d) > 0) {
+            if (prep_source(d.name, d.kind, src, sizeof src, why, sizeof why) == PREP_NO_PRODUCER) {
+                absent = 1;
+                break;
+            }
+        }
+        if (!absent) { sel[count++] = sel[i]; continue; }
+        printf("PLAN_UNMEASURED\t%s\t%s\n", b->id, why);
+        report_prepare_failed(b->id, why);
+    }
+    return count;
+}
 /* tools/tlib.cx kit under a 40 s bound; its own PREPARED line (rebuilt=N) is forwarded, else a visible FAILED line. */
 static void kit_prepare(void) {
     char bound[4400], product[4400], lim[8] = "40"; Buf out = {0, 0, 0}; char *av[8]; int rc, shown = 0; long i, e;
@@ -2022,12 +2048,18 @@ static void kit_prepare(void) {
    要吃 40 秒那时代的数,kit 现在 <1 秒,留着只会把 45/55 秒预算的批白杀。总窗口仍是单命令 60 秒:
    窗口不够就如实 DEFERRED,注册预算本身不动。--hard-deadline-ms 是测试钩子,给了就按给的数。 */
 static long window_end;
-static int run(const int *sel, int nsel, int jobs) {
+static int run(int *sel, int nsel, int jobs) {
     refuse_expired_inherited_deadline();
     Child ch[MAXJOBS]; int nrun = 0, next = 0, pass = 0, fail = 0, deferred = 0, k, m;
     char runner[4400], candidate[4400];
     long t_start = sy_now_ms(), t0 = t_start, kit_ms = 0, prep_ms = 0; const char *cu = "unknown";
     window_end = t_start + (deadline_hook ? hard_deadline : 57000);   /* 60 秒总上限,留 3 秒收尾 */
+    if (prep_on && !prep_only) {
+        int measurable = plan_measurable(sel, nsel);
+        deferred = nsel - measurable;
+        nsel = measurable;
+        if (!nsel && deferred) goto summary;
+    }
     sy_child_subreaper();   /* orphans of a killed batch become our children, so the sweep can see them */
     if (cx_fmt(runner, sizeof runner, "%s/tests/run-batch.cx", root) || cx_fmt(candidate, sizeof candidate, "%s/unisacc.com", root)
         || cx_fmt(outparent, sizeof outparent, "%s/unisacc-affected-%d", sy_tmpdir(), sy_pid())) die("path too long");
@@ -2076,7 +2108,7 @@ static int run(const int *sel, int nsel, int jobs) {
             if (!tx_eqz(B->materials, "-")) {
                 char why[200];
                 if (!prep_on) { printf("DEFERRED\t%s\tneeds-materials=%s\n", B->id, B->materials); deferred++; next++; continue; }
-                if (prepare_materials(B, av, &nav, why, sizeof why)) { printf("DEFERRED\t%s\tprepare-failed=%s\n", B->id, why); deferred++; next++; continue; }
+                if (prepare_materials(B, av, &nav, why, sizeof why)) { report_prepare_failed(B->id, why); deferred++; next++; continue; }
                 av[nav] = 0;
             }
             C->bi = sel[next]; C->out.p = 0; C->out.n = C->out.cap = 0; C->err = C->out;
@@ -2137,6 +2169,7 @@ static int run(const int *sel, int nsel, int jobs) {
             ch[k] = ch[nrun - 1]; nrun--; k--;
         }
     }
+summary:
     /* kit_use: prepared = the tlib kit reported rebuilt=0 (its own content/identity check passed, nothing rebuilt);
        rebuilt = identity mismatched and the kit was rebuilt here; unknown = no PREPARED line.  Never a test result. */
     printf("AFFECTED_RUN\tpass=%d\tfail=%d\tdeferred=%d\tnot_applicable=%d\telapsed_ms=%ld\tkit_ms=%ld\tprep_ms=%ld\trun_ms=%ld\tkit_use=%s\tcompile_use=%s\n",

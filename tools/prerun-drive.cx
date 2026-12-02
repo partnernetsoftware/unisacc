@@ -83,6 +83,7 @@ typedef struct {
     int seen;
     int had_fail;
     int superseded;
+    int planned_unmeasured;
     char raw_line[1024];
 } PdState;
 
@@ -1071,6 +1072,24 @@ static int pd_state_find(const char *id) {
     return pd_nstates++;
 }
 
+/* A planned absence is complete for scheduling only, never a PASS in strict evidence. */
+static int pd_planned_unmeasured(const char *row, long len, const char *next, long remain) {
+    static const char prefix[] = "plan-unmeasured=no-producer=";
+    long off, n;
+    if (tx_fields(row, len, '\t') != 9 ||
+        tx_field(row, len, '\t', 2, &off, &n) || n != 7 || memcmp(row + off, "UNKNOWN", 7) ||
+        tx_field(row, len, '\t', 3, &off, &n) || n != 1 || row[off] != '3' ||
+        tx_field(row, len, '\t', 4, &off, &n) || n != 1 || row[off] != '-' ||
+        tx_field(row, len, '\t', 8, &off, &n) || n <= sizeof prefix - 1 ||
+        memcmp(row + off, prefix, sizeof prefix - 1) ||
+        (remain >= 4 && !memcmp(next, "RAW\t", 4))) return 0;
+    for (long i = sizeof prefix - 1; i < n; i++) {
+        char c = row[off + i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) return 0;
+    }
+    return 1;
+}
+
 static void pd_ingest_strict_buf(const char *b, int64_t n) {
     int64_t pos = 0;
     while (pos < n) {
@@ -1103,6 +1122,7 @@ static void pd_ingest_strict_buf(const char *b, int64_t n) {
         if (s->seen && tx_eqz(s->status, "FAIL") && tx_eqz(st, "PASS")) s->superseded = 1;
         if (tx_eqz(st, "FAIL")) s->had_fail = 1;
         s->seen++;
+        s->planned_unmeasured = pd_planned_unmeasured(b + ls, le - ls, b + pos, n - pos);
         cx_fmt(s->status, sizeof s->status, "%s", st);
         if (clens[1] > 0 && clens[1] < (int64_t)sizeof s->domain) {
             mm_copy(s->domain, sizeof s->domain, cols[1], (size_t)clens[1]);
@@ -1127,14 +1147,14 @@ static void pd_ingest_strict_buf(const char *b, int64_t n) {
     }
 }
 
-/* Harvest already-completed PASS rows (and their RAW lines) from an existing window evidence file
+/* Harvest already-completed PASS and planned UNMEASURED rows from existing window evidence
  * so an outer window timeout or resumed partial window never discards completed batches. */
-static void pd_harvest_passed(const char *outp, const char *full_ids,
-                              char *saved_hdr, size_t hdr_cap,
-                              char *saved_rows, size_t rows_cap, size_t *rows_len,
-                              int *passed_flags, char win_ids[][128], int nwin,
-                              char *rem_ids, size_t rem_cap) {
+static int pd_harvest_passed(const char *outp, char *saved_hdr, size_t hdr_cap,
+                             char *saved_rows, size_t rows_cap, size_t *rows_len,
+                             int *passed_flags, char win_ids[][128], int nwin,
+                             char *rem_ids, size_t rem_cap) {
     unsigned char *b = 0; int64_t n = 0;
+    int fresh_planned = 0;
     if (sy_read_file(outp, &b, &n, 4 << 20) == 0 && b && n > 0) {
         int64_t pos = 0;
         int last_pass_idx = -1;
@@ -1180,7 +1200,8 @@ static void pd_harvest_passed(const char *outp, const char *full_ids,
                 while (p < llen && line[p] != '\t') p++;
                 cols[nc] = line + cs; clens[nc] = p - cs; nc++; p++;
             }
-            if (nc >= 3 && clens[2] == 4 && memcmp(cols[2], "PASS", 4) == 0) {
+            int pass = nc >= 3 && clens[2] == 4 && memcmp(cols[2], "PASS", 4) == 0;
+            if (pass || pd_planned_unmeasured(line, llen, (const char *)b + pos, n - pos)) {
                 for (int wi = 0; wi < nwin; wi++) {
                     if (!passed_flags[wi] && strlen(win_ids[wi]) == (size_t)clens[0] &&
                         memcmp(win_ids[wi], cols[0], (size_t)clens[0]) == 0) {
@@ -1190,7 +1211,8 @@ static void pd_harvest_passed(const char *outp, const char *full_ids,
                             saved_rows[(*rows_len)++] = '\n';
                             saved_rows[*rows_len] = 0;
                             passed_flags[wi] = 1;
-                            last_pass_idx = wi;
+                            if (!pass) fresh_planned = 1;
+                            last_pass_idx = pass ? wi : -1;
                         }
                         break;
                     }
@@ -1212,7 +1234,7 @@ static void pd_harvest_passed(const char *outp, const char *full_ids,
             }
         }
     }
-    (void)full_ids;
+    return fresh_planned;
 }
 
 static void pd_prepend_saved(const char *outp, const char *saved_hdr, const char *saved_rows, size_t saved_len) {
@@ -1517,7 +1539,7 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
     if (cx_fmt(size, sizeof size, "%d", jobs) || cx_fmt(seq, sizeof seq, "%d", attempt)) return 2;
     char *real[] = {"sh", "./unisacc.com", "tools/dvqualify.cx", "--", ".",
                     "--candidate", (char *)cand, "--ids", (char *)ids, "--out", (char *)outp,
-                    "--jobs", size, "--segment-batches", size, 0};
+                    "--jobs", size, "--segment-batches", size, "--prerun-window", 0};
     char *mock[] = {"sh", (char *)mock_runner, "window", (char *)wid, size,
                     (char *)ids, (char *)outp, seq, 0};
     np_result r = {0};
@@ -1640,6 +1662,7 @@ static int pd_batch_receipt(const char *path, const char *id, int rc) {
     mm_free(buf);
     if (pd_nstates != 1 || !tx_eqz(pd_states[0].id, id)) return 0;
     if (tx_eqz(pd_states[0].status, "PASS")) return rc == 0 ? 1 : 0;
+    if (pd_states[0].planned_unmeasured && (rc == 4 || rc == 0)) return 1;
     return tx_eqz(pd_states[0].status, "FAIL") || tx_eqz(pd_states[0].status, "UNKNOWN") ? 2 : 0;
 }
 
@@ -1706,6 +1729,11 @@ static int pd_recover_serial(const char *root, const char *cand, const char *out
             if (pd_collect_reds && (rc == 2 || pd_collect_identity(outp))) return -1;
             matched = pd_batch_receipt(outp, ids[i], rc);
             if (matched == 1) break;
+        }
+        if (rc == 4 && matched != 1) {
+            printf("PRERUN_INCOMPLETE\tbatch=%s\twindow=%s\traw=planned-window-missing-evidence rc=4\n", ids[i], part);
+            incomplete++;
+            continue;
         }
         if (matched == 2 && tx_eqz(pd_states[0].domain, "product-qualification") && tx_eqz(pd_states[0].status, "FAIL")) {
             int expected = pd_expected_red(&pd_states[0]);
@@ -2949,7 +2977,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             if (pd_verify_window_source(outp, wid, 0, eff_root, frozen_rev)) {
                 mm_free(wb); return 1;
             }
-            pd_harvest_passed(outp, ids, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows, &saved_len,
+            pd_harvest_passed(outp, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows, &saved_len,
                               passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
             if (!rem_ids[0]) {
                 char dline[128];
@@ -3024,11 +3052,27 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             if (pd_collect_reds && pd_collect_identity(outp)) {
                 mm_free(wb); return pd_refuse("collect-reds-strict-identity");
             }
+            /* Harvest before merging history: an exit 4 must carry a newly accounted plan row. */
+            int fresh_planned = pd_harvest_passed(outp, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows,
+                                                 &saved_len, passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
+            if (rc == 4 && (!fresh_planned || rem_ids[0])) {
+                char rejected[PD_PW];
+                if (cx_fmt(rejected, sizeof rejected, "%s.rejected-rc4", outp)) {
+                    mm_free(wb); return pd_refuse("planned-window-quarantine-path");
+                }
+                int moved = sy_rename(outp, rejected);
+                if (moved && moved != -ENOENT) {
+                    mm_free(wb); return pd_refuse("planned-window-quarantine-evidence");
+                }
+                if (prev_saved_len) pd_prepend_saved(outp, saved_hdr, saved_rows, prev_saved_len);
+                printf("PRERUN_INCOMPLETE\twindow=%s\tids=%s\traw=planned-window-missing-evidence rc=4\n",
+                       wid, rem_ids[0] ? rem_ids : ids);
+                incomplete++;
+                break;
+            }
             if (prev_saved_len > 0) {
                 pd_prepend_saved(outp, saved_hdr, saved_rows, prev_saved_len);
             }
-            pd_harvest_passed(outp, ids, saved_hdr, sizeof saved_hdr, saved_rows, sizeof saved_rows, &saved_len,
-                              passed_flags, win_ids, nwin, rem_ids, sizeof rem_ids);
             if (timed && rc == 124 && jobs > 1 && rem_ids[0]) {
                 if (sy_write_atomic(serialp, "jobs=1\n", 7, 0644)) {
                     mm_free(wb); return pd_refuse("serial-recovery-marker-write");
@@ -3050,6 +3094,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
                     cx_fmt(bad_raw, sizeof bad_raw, "warmup-kit-window-not-ready");
                 }
                 for (int k = 0; k < pd_nstates; k++) {
+                    if (pd_states[k].planned_unmeasured) continue;
                     if (!tx_eqz(pd_states[k].status, "PASS")) {
                         int is_pf = (tx_eqz(pd_states[k].domain, "product-qualification") && tx_eqz(pd_states[k].status, "FAIL"));
                         if (!has_nonpass || (is_pf && !bad_prod_fail)) {
@@ -3069,7 +3114,8 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
                 cx_fmt(bad_raw, sizeof bad_raw, "no-output rc=%d", rc);
             }
 
-            if (!has_nonpass && !rem_ids[0] && rc == 0) {
+            /* Exit 4 is only a scheduling completion receipt, never a qualification pass. */
+            if (!has_nonpass && !rem_ids[0] && (rc == 0 || (rc == 4 && fresh_planned))) {
                 if (tx_eqz(phase, "warmup")) {
                     printf("PRERUN_WARMUP_READY\twindow=%s\tids=%s\tlayout=ready\tkit=ready\n", wid, ids);
                     fflush(stdout);
@@ -3115,7 +3161,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
                         int k = pd_state_find(win_ids[j]);
                         if (k < 0 || !pd_states[k].seen) { all_accounted = 0; continue; }
                         PdState *s = &pd_states[k];
-                        if (tx_eqz(s->status, "PASS")) continue;
+                        if (tx_eqz(s->status, "PASS") || s->planned_unmeasured) continue;
                         if (tx_eqz(s->status, "FAIL") && tx_eqz(s->domain, "product-qualification") && pd_expected_red(s))
                             printf("PRERUN_EXPECTED_RED\tbatch=%s\twindow=%s\traw=%s\n", s->id, wid, s->raw_line);
                         else {
@@ -3144,7 +3190,7 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
                     for (int j = 0; j < nwin; j++) {
                         int k = pd_state_find(win_ids[j]);
                         if (k >= 0 && pd_states[k].seen) {
-                            if (!tx_eqz(pd_states[k].status, "PASS"))
+                            if (!tx_eqz(pd_states[k].status, "PASS") && !pd_states[k].planned_unmeasured)
                                 printf("PRERUN_COLLECTED_RED\tbatch=%s\twindow=%s\tstatus=%s\n",
                                        win_ids[j], wid, pd_states[k].status);
                         } else if (rc == 124) {

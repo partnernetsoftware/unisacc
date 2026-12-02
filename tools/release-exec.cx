@@ -536,7 +536,7 @@ static int strict_window_evidence(const char *leaf,const char *raw,long size) {
         if(len==size&&!memcmp(line,raw,size))return 1;
     return 0;
 }
-static int producer_evidence(const char *id,const char *leaf) {
+static int producer_evidence(const char *id,const char *leaf,const char *material) {
     char path[4500],prefix[240],buf[16385];long at=0,len,used=0;const char *line;
     if(!leaf[0] || leaf[0]=='.' || strchr(leaf,'/') || cx_fmt(path,sizeof path,"%s/%s",evdir,leaf) ||
        cx_fmt(prefix,sizeof prefix,"DEFERRED\t%s\tprepare-failed=no-producer=",id))return 0;
@@ -554,6 +554,11 @@ static int producer_evidence(const char *id,const char *leaf) {
     long size=tlen(prefix);
     while(line_next(buf,used,&at,&line,&len)){
         if(len<=size||memcmp(line,prefix,size))continue;
+        if(material) {
+            long name_len=tlen(material);
+            if(len-size==name_len && !memcmp(line+size,material,name_len))return 1;
+            continue;
+        }
         int ok=1;
         for(long i=size;i<len;i++){char c=line[i];if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='-'||c=='_'))ok=0;}
         if(ok)return 1;
@@ -576,7 +581,8 @@ static void strict_exceptions(void) {
         if(tx_eqz(f[0],"batch") && tx_eqz(f[1],"reason") && (nf==2||tx_eqz(f[2],"evidence")))continue;
         strict_batch *b=strict_slot(f[0]);
         if(b->allowed || !(b->allowed=strict_reason(f[1])))refuse("STRICT_UNKNOWN","duplicate batch or unknown reason in expected-unmeasured.tsv");
-        if(b->allowed==1 && (nf!=3||!producer_evidence(b->id,f[2])))refuse("STRICT_UNKNOWN","no-producer needs matching affected evidence");
+        if(b->allowed==1 && (nf!=3||!producer_evidence(b->id,f[2],0)||
+           cx_fmt(b->window_leaf,sizeof b->window_leaf,"%s",f[2])))refuse("STRICT_UNKNOWN","no-producer needs matching affected evidence");
         if(b->allowed==4 && (nf!=3||!f[2][0]||f[2][0]=='.'||strchr(f[2],'/')||
            cx_fmt(b->window_leaf,sizeof b->window_leaf,"%s",f[2])))refuse("STRICT_UNKNOWN","window-timeout needs matching evidence file");
     }
@@ -670,6 +676,13 @@ static void strict_terminals(char *t,long n) {
            affected producer diagnostic is required by strict_exceptions. */
         if(tx_eqz(f[3],"3") && (tx_eqz(f[8],"no-BATCH_RUN rc=3") ||
            tx_eqz(f[8],"no-BATCH_RUN rc=3;load_wait>6") || tx_eqz(f[8],"no-BATCH_RUN rc=3;load_wait>3")))b->reason=1;
+        static const char planned[] = "plan-unmeasured=no-producer=";
+        if(tx_eqz(f[2],"UNKNOWN") && tx_eqz(f[3],"3") && tx_eqz(f[4],"-") &&
+           !strncmp(f[8],planned,sizeof planned-1)) {
+            const char *name=f[8]+sizeof planned-1;
+            if(*name && strspn(name,"abcdefghijklmnopqrstuvwxyz0123456789-_.")==strlen(name) &&
+               b->allowed==1 && producer_evidence(b->id,b->window_leaf,name)) b->reason=1;
+        }
         if(b->reason==4)b->reason=0; /* A literal strict note is not a timing witness. */
         b->window_raw=0;
         if(tx_eqz(f[2],"UNKNOWN") && tx_eqz(f[3],"0") && tx_eqz(f[4],cand.sha[0]) &&
