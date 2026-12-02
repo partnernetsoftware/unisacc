@@ -5,9 +5,18 @@ import subprocess
 import sys
 
 
-def batch(i, tier=None):
+def batch_budget_s(root=None):
+    base = pathlib.Path(root).resolve() if root else pathlib.Path(__file__).resolve().parent.parent
+    for line in (base / "build/limits.tsv").read_text().splitlines():
+        if line.startswith("batch.budget\t"):
+            return int(line.split("\t")[2])
+    raise SystemExit("build/limits.tsv 缺少 batch.budget")
+
+
+def batch(i, tier=None, budget_s=None):
+    b = batch_budget_s() if budget_s is None else int(budget_s)
     suffix = f"\t{tier}" if tier else ""
-    return (f"tools-compile-{i:03d}\tIMPLEMENTED\tcontract\ttests/tools-compile.cx\tSOURCE\tlnx/x86_64\t55\t-\ttests/tools-compile.cx\t{{root}};{{out}};{i}\ttools.compile-all\trc0:TOOLS_COMPILE\tproduct{suffix}\n")
+    return (f"tools-compile-{i:03d}\tIMPLEMENTED\tcontract\ttests/tools-compile.cx\tSOURCE\tlnx/x86_64\t{b}\t-\ttests/tools-compile.cx\t{{root}};{{out}};{i}\ttools.compile-all\trc0:TOOLS_COMPILE\tproduct{suffix}\n")
 
 
 def main():

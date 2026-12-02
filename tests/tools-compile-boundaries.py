@@ -50,7 +50,8 @@ def main():
             r = call("--register", root, manifest)
             assert r.returncode == 0, r.stderr
             size = len(manifest.read_bytes().splitlines())
-            batches.write_text("".join(registration.batch(i, "daily") for i in range((size + 7) // 8)))
+            b = registration.batch_budget_s(harness)
+            batches.write_text("".join(registration.batch(i, "daily", b) for i in range((size + 7) // 8)))
         def shard(index=0):
             nonlocal sequence
             sequence += 1
@@ -64,8 +65,15 @@ def main():
         approve()
         before = manifest.read_bytes()
         listing = call("--shards", root)
+        assert listing.returncode == 0, (listing.returncode, listing.stdout, listing.stderr)
         total = int(listing.stdout)
-        assert listing.returncode == 0 and total == (len(before.splitlines()) + 7) // 8
+        assert total == (len(before.splitlines()) + 7) // 8
+        # 负控：错误 budget 必须被合同门拒绝
+        saved_batches = batches.read_text()
+        batches.write_text("".join(registration.batch(i, "daily", registration.batch_budget_s(harness) - 30) for i in range(total)))
+        bad_budget = call("--shards", root)
+        assert bad_budget.returncode != 0 and b"REFUSE batch contract or duplicate" in bad_budget.stderr, (bad_budget.returncode, bad_budget.stderr)
+        batches.write_text(saved_batches)
         found = []
         for index in range(total):
             r, out = shard(index)
