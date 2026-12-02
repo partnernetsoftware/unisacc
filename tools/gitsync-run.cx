@@ -5,12 +5,94 @@
  * 重名修复(转 cdx)后 devsvc-core 可直接 use cxlib.gitsync,届时可删除本文件与 tools/check-gitsync-run.cx。
  * devsvc git merge/pull 经此进程(有 deadline)调用。调用方持锁,本工具不取锁。检查:tools/check-devsvc-git.cx --cases e。 */
 #pragma unisa use cxlib.gitsync
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.commandlimits
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+
+static int recovery_oid(const char *s) {
+    return strlen(s) == 40 && strspn(s, "0123456789abcdef") == 40;
+}
+
+static void clean_tail(char *s) {
+    size_t n = strlen(s);
+    while (n && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0;
+}
+
+static int recovery_capture(char **argv, char *out, size_t cap, long deadline) {
+    long left = deadline - sy_now_ms();
+    if (left <= 0) return -1;
+    np_result result = {0};
+    char why[160];
+    int rc = np_run(argv, 0, 0, (int)((left + 999) / 1000), &result, why, sizeof why);
+    if (!rc && !result.timed_out && !result.residue && !result.rc && result.outn < cap) {
+        if (result.outn) mm_copy(out, cap, result.out, result.outn);
+        out[result.outn] = 0;
+    } else rc = -1;
+    np_free(&result);
+    return rc;
+}
+
+static int recovery_tip_matches(const char *wd, const char *landed, long deadline) {
+    char tip[64];
+    char *head[] = {"git", "-C", (char *)wd, "rev-parse", "--verify", "HEAD", 0};
+    if (recovery_capture(head, tip, sizeof tip, deadline)) return 0;
+    clean_tail(tip);
+    return !strcmp(tip, landed);
+}
+
+static void recover_landed_index(const char *wd, const char *base, const char *landed, long deadline) {
+    static char dt[1 << 16];
+    if (!recovery_tip_matches(wd, landed, deadline)) return;
+    char *dv[] = {"git", "-C", (char *)wd, "diff-tree", "--no-commit-id", "-r", (char *)base, (char *)landed, 0};
+    if (recovery_capture(dv, dt, sizeof dt, deadline) != 0) return;
+    for (char *s = dt, *e; *s; s = e ? e + 1 : s + strlen(s)) {
+        e = strchr(s, '\n');
+        if (e) *e = 0;
+        if (s[0] != ':') continue;
+        char *tab = strchr(s, '\t');
+        if (!tab || !tab[1]) continue;
+        *tab = 0;
+        const char *path = tab + 1;
+        char o_mode[16] = "", n_mode[16] = "", o_sha[64] = "", n_sha[64] = "", st_ch[16] = "";
+        if (sscanf(s + 1, "%15s %15s %63s %63s %15s", o_mode, n_mode, o_sha, n_sha, st_ch) != 5) continue;
+        if (!strcmp(n_mode, "000000") || st_ch[0] == 'D') {
+            char fpath[1024], ubuf[256];
+            if (snprintf(fpath, sizeof fpath, "%s/%s", wd, path) < (int)sizeof fpath && sy_exists(fpath) == 0) {
+                char *uv[] = {"git", "-C", (char *)wd, "update-index", "--force-remove", "--", (char *)path, 0};
+                (void)recovery_capture(uv, ubuf, sizeof ubuf, deadline);
+            }
+            continue;
+        }
+        if (!recovery_oid(n_sha)) continue;
+        char ws[128] = "", cinfo[1024 + 80], ubuf[256];
+        char *hv[] = {"git", "-C", (char *)wd, "hash-object", "--no-filters", "--", (char *)path, 0};
+        if (recovery_capture(hv, ws, sizeof ws, deadline) != 0) continue;
+        clean_tail(ws);
+        if (strcmp(ws, n_sha) != 0) continue;
+        if (snprintf(cinfo, sizeof cinfo, "%s,%s,%s", n_mode, n_sha, path) >= (int)sizeof cinfo) continue;
+        char *uv[] = {"git", "-C", (char *)wd, "update-index", "--add", "--cacheinfo", cinfo, 0};
+        (void)recovery_capture(uv, ubuf, sizeof ubuf, deadline);
+    }
+}
 
 int main(int argc, char **argv) {
     gs_report r;
-    if (argc != 4) { fprintf(stderr, "usage: gitsync-run.cx -- REPO OLD NEW\n"); return 2; }
+    int recover = argc == 5 && !strcmp(argv[4], "--recover-index");
+    if ((argc != 4 && !recover) || (recover && (!recovery_oid(argv[2]) || !recovery_oid(argv[3])))) {
+        fprintf(stderr, "usage: gitsync-run.cx -- REPO OLD NEW [--recover-index]\n");
+        return 2;
+    }
+    long deadline = sy_now_ms() + cl_batch_budget_ms();
+    if (recover && !recovery_tip_matches(argv[1], argv[3], deadline)) {
+        printf("GITSYNC\trc=1\twhy=recovery-tip-mismatch\n");
+        return 1;
+    }
     memset(&r, 0, sizeof r);
-    if (gs_sync(argv[1], argv[2], argv[3], &r) != 0) { printf("GITSYNC\trc=1\twhy=%s\n", r.why); gs_report_free(&r); return 1; }
+    int rc = gs_sync(argv[1], argv[2], argv[3], &r);
+    if (recover) recover_landed_index(argv[1], argv[2], argv[3], deadline);
+    if (rc != 0) { printf("GITSYNC\trc=1\twhy=%s\n", r.why); gs_report_free(&r); return 1; }
     if (r.kept_text && r.kept_len) fwrite(r.kept_text, 1, r.kept_len, stdout);
     printf("GITSYNC\trc=0\tchanged=%d\tsynced=%d\tkept=%d\tms=%ld\n", r.changed, r.synced, r.kept, r.ms);
     gs_report_free(&r);
