@@ -1,13 +1,14 @@
 #!/usr/bin/env -S unisacc.com -run
 /* ujs APE packer (.cx, no #include). Layout = seed/ape.c / unisa ape:
  *   ape-pack OUT WIN_X86_64 LNX_X86_64 LNX_ARM64 OSX_X86_64 OSX_ARM64
- * Stored gzip slices; PE DOS stub holds shell polyglot. No .c/.py/zlib.
- * --deflate: compressed gzip slices instead (cx/text/deflate.cx); the default output is unchanged.
+ * PE DOS stub skips the native headers; the launcher lives before the first raw section.
+ * --deflate: compressed gzip payload slices instead (cx/text/deflate.cx).
  */
 #pragma unisa use text.text
 #pragma unisa use text.deflate
 #pragma unisa use cxlib.releaseversion
 #pragma unisa use cxlib.netpack
+#pragma cx use mem.bytes
 typedef struct { unsigned char *p; long n, cap; } Buf;
 static void put(Buf *b, const void *s, long n) {
     if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 64; b->p = realloc(b->p, b->cap); if (!b->p) { perror("ape"); exit(1); } }
@@ -428,21 +429,40 @@ static void resign_macho(Buf raw) {
 bad: fputs("ape: unsupported Mach-O ad-hoc signature\n",stderr);exit(2);
 }
 
-/* the PE with `stub` (= "qFpD='\n...'\n" + script) in its DOS header */
-static Buf pe_with_stub(Buf pe, Buf stub) {
-    Buf o = {0, 0, 0}; unsigned long peoff = rd32(pe.p + 0x3C), nsect, opt, hdr, i, delta;
+/* Install the DOS polyglot prefix; leave a raw gap outside mapped headers. */
+static Buf pe_with_stub(Buf pe, Buf stub, long gap) {
+    Buf o = {0, 0, 0}; unsigned long nsect, opt, hdr, i, delta, need, first, align;
     unsigned char dos[64];
-    if (pe.n < 1024 || pe.p[0] != 'M' || pe.p[1] != 'Z' || peoff != 64 || memcmp(pe.p + 64, "PE\0\0", 4)) { fprintf(stderr, "ape: win slice is not a plain unisacc PE\n"); exit(1); }
+    if (pe.n < 1024 || pe.p[0] != 'M' || pe.p[1] != 'Z' || rd32(pe.p + 0x3C) != 64 || memcmp(pe.p + 64, "PE\0\0", 4)) { fprintf(stderr, "ape: win slice is not a plain unisacc PE\n"); exit(1); }
     nsect = pe.p[64 + 6] | pe.p[64 + 7] << 8; opt = pe.p[64 + 20] | pe.p[64 + 21] << 8;
     hdr = 4 + 20 + opt + 40 * nsect;
-    if (rd32(pe.p + 64 + 24 + 60) != 1024) { fprintf(stderr, "ape: unexpected SizeOfHeaders\n"); exit(1); }
-    {   unsigned long want = 488 + (unsigned long)stub.n;
-        unsigned long hf = (want + 511) / 512 * 512; if (hf < 1024) hf = 1024; delta = hf - 1024; }
+    if (!nsect || opt < 68 || hdr > 1024 - 64 || rd32(pe.p + 64 + 24 + 60) != 1024) { fprintf(stderr, "ape: unexpected PE headers\n"); exit(1); }
+    align = rd32(pe.p + 64 + 24 + 32);
+    if (rd32(pe.p + 64 + 24 + 36) != 512 || align < 512 || (align & (align - 1))) { fprintf(stderr, "ape: unsupported alignment\n"); exit(1); }
+    first = rd32(pe.p + 64 + 24 + opt + 12);
+    for (i = 1; i < nsect; i++) {
+        unsigned long va = rd32(pe.p + 64 + 24 + opt + 40 * i + 12);
+        if (va < first) first = va;
+    }
+    /* Also reserve the section header for optional version resources. */
+    need = ((2 + (unsigned long)stub.n + hdr + 40 + 511) / 512) * 512;
+    if (need < 1024) need = 1024;
+    if (first % align || first < 1024) { fprintf(stderr, "ape: invalid section RVA\n"); exit(1); }
+    if (need > first) {
+        fprintf(stderr, "ape: DOS stub exceeds PE header room: need=%lu limit=%lu excess=%lu\n", need, first, need-first);
+        exit(1);
+    }
+    delta = need + (unsigned long)gap - 1024;
     memset(dos, 0, 64); dos[0] = 'M'; dos[1] = 'Z';
     { void *cx_kept = memcpy(dos + 2, stub.p, 62); (void)cx_kept; } wr32(dos + 0x3C, (unsigned long)stub.n + 2);
     put(&o, dos, 64); put(&o, stub.p + 62, stub.n - 62);
+    for (i=0; i<80 && i<(unsigned long)o.n && o.p[i] && o.p[i]!='\n'; i++) {}
+    if (i==80 || i==(unsigned long)o.n || o.p[i]!='\n') {
+        fprintf(stderr, "ape: DOS first line needs a newline before byte 80 and before any NUL\n"); exit(1);
+    }
     {   long ph = o.n; put(&o, pe.p + 64, (long)hdr);
-        wr32(o.p + ph + 24 + 60, 1024 + delta);
+        wr32(o.p + ph + 24 + 60, need);
+        wr32(o.p + ph + 24 + 64, 0); /* The original PE checksum no longer describes the file. */
         for (i = 0; i < nsect; i++) {
             unsigned char *s = o.p + ph + 24 + opt + 40 * i;
             if (rd32(s + 20)) wr32(s + 20, rd32(s + 20) + delta);
@@ -543,21 +563,40 @@ static Buf add_version_info(Buf src, const char *name, const char *ver) {
         wr32(h + 8, (unsigned long)res.n); wr32(h + 12, rva); wr32(h + 16, rawsize); wr32(h + 20, raw); wr32(h + 36, 0x40000040UL); }
     return out;
 }
-static void mkstub(Buf *st, Buf *sc, long want) {
+static void mkstub(Buf *st) {
     static const char dots[] = "...................................................";  /* 51 */
     st->n = 0; put(st, "qFpD='\n", 7); put(st, dots, 51); put(st, "....'\n", 6);
     if (upi1_pid[0]) {
         put(st, "# UPI1 pid=", 11); put(st, upi1_pid, 64); putc1(st, '\n');
     }
-    put(st, sc->p, sc->n);
-    if (want) {   /* pad the script back to a fixed length with a comment */
-        long room = want - sc->n; if (room < 2) { fprintf(stderr, "ape: script grew\n"); exit(1); }
-        putc1(st, '#'); while (room-- > 2) putc1(st, '.'); putc1(st, '\n');
+    /* Never execute the redirection: old shells may implement it with a
+       temporary file, before our launcher can validate TMPDIR. */
+    static const char start[] = "case '' in 1) : <<'UNISAPEHDR'\n";
+    long pad = (8 - (2 + st->n + (long)sizeof start - 1 + 2) % 8) % 8;
+    putc1(st, '#'); while (pad-- > 0) putc1(st, '.'); putc1(st, '\n');
+    put(st, start, sizeof start-1);
+}
+
+enum { launcher_limit = 8192 };
+static const char header_end[] = "\nUNISAPEHDR\n;; esac\n";
+static const char launcher_end[] = "exit $?\n";
+
+/* Some shells discard NULs in a heredoc. Refuse the delimiter even after
+ * stripping NUL and CR, and even when it is not a line on its own. */
+static int header_delimiter(const unsigned char *p, unsigned long n) {
+    static const char word[] = "UNISAPEHDR";
+    unsigned int at = 0;
+    for (unsigned long i=0; i<n; i++) {
+        if (!p[i] || p[i]=='\r') continue;
+        if (p[i]==word[at]) {
+            if (++at==sizeof word-1) return 1;
+        } else at=p[i]==word[0] ? 1 : 0;
     }
+    return 0;
 }
 int main(int argc, char **argv) {
     Buf win, img[5], sc = {0, 0, 0}, st = {0, 0, 0}, head, out = {0, 0, 0};
-    long off[5], len[5], want, base, at; char key[5][17]; int i, nposix; FILE *fp;
+    long off[5], len[5], body_at, gap, base, at; char key[5][17]; int i, nposix; FILE *fp;
     char release_ver[24];
     const char *payload = 0, *pname = 0, *pver = 0; Buf pkg = {0, 0, 0};
     while (argc > 1 && argv[1][0] == '-') {
@@ -635,19 +674,28 @@ int main(int argc, char **argv) {
         free(pidb.p);
     }
     script(&sc, off, len, key);
-    want = sc.n + 40;
-    { long n0 = 2 + 64 + (upi1_pid[0] ? 76 : 0); want += (8 - (n0 + want) % 8) % 8; }   /* PE signature 8-aligned */
-    mkstub(&st, &sc, want);
-    head = pe_with_stub(win, st);
+    const long shell_extra = sizeof header_end + sizeof launcher_end - 2;
+    if (sc.n + shell_extra > launcher_limit) { fprintf(stderr, "ape: launcher body exceeds limit: size=%ld limit=%d excess=%ld\n", sc.n+shell_extra, launcher_limit, sc.n+shell_extra-launcher_limit); return 1; }
+    gap = (sc.n + shell_extra + 511) / 512 * 512;
+    mkstub(&st);
+    head = pe_with_stub(win, st, gap);
     if (pname) { Buf v = add_version_info(head, pname, pver); free(head.p); head = v; }
+    unsigned long pe = rd32(head.p + 0x3C);
+    body_at = rd32(head.p + pe + 24 + 60);
+    if (pe % 8) { fprintf(stderr, "ape: PE offset not 8-aligned\n"); return 1; }
+    if (header_delimiter(head.p + pe, (unsigned long)body_at - pe)) { fprintf(stderr, "ape: shell delimiter in PE headers\n"); return 1; }
     base = (head.n + 15) / 16 * 16; at = base;
     for (i = 0; i < nposix; i++) { off[i] = at + 1;if(!manager_path[0])sha256hex(img[i].p,img[i].n,key[i]); at += (img[i].n + 15) / 16 * 16; }
     if(manager_path[0])for(i=0;i<2;i++){manager_off[i]=at+1;at+=(manager_img[i].n+15)/16*16;}
-    script(&sc, off, len, key); mkstub(&st, &sc, want);
-    free(head.p); head = pe_with_stub(win, st);
-    if (pname) { Buf v = add_version_info(head, pname, pver); free(head.p); head = v; }
-    if ((head.n + 15) / 16 * 16 != base) { fprintf(stderr, "ape: header length moved\n"); return 1; }
-    if (rd32(head.p + 0x3C) % 8) { fprintf(stderr, "ape: PE offset not 8-aligned\n"); return 1; }
+    script(&sc, off, len, key);
+    if (sc.n + shell_extra > gap) { fprintf(stderr, "ape: launcher exceeds raw gap: size=%ld limit=%ld excess=%ld\n", sc.n+shell_extra, gap, sc.n+shell_extra-gap); return 1; }
+    {   unsigned char *p = head.p + body_at;
+        if (mm_copy(p, gap, header_end, sizeof header_end-1) ||
+            mm_copy(p + sizeof header_end-1, gap-(sizeof header_end-1), sc.p, sc.n) ||
+            mm_copy(p + sizeof header_end-1 + sc.n, gap-(sizeof header_end-1)-sc.n, launcher_end, sizeof launcher_end-1)) {
+            fprintf(stderr, "ape: launcher copy exceeds raw gap\n"); return 1;
+        }
+    }
     put(&out, head.p, head.n); while (out.n < base) putc1(&out, 0);
     for (i = 0; i < nposix; i++) { put(&out, img[i].p, img[i].n); while (out.n % 16) putc1(&out, 0); }
     if(manager_path[0])for(i=0;i<2;i++){put(&out,manager_img[i].p,manager_img[i].n);while(out.n%16)putc1(&out,0);}

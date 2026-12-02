@@ -148,7 +148,7 @@ static const char *gunzip(const unsigned char *p,size_t n,unsigned char **out,si
  *out=s.out;*outn=s.outcnt;return 0;}
 
 /* APE container oracle. */
-typedef struct{unsigned long long off[4],len[4],pe_end,pkg_at,pkg_len,lfanew;unsigned char *raw[4];size_t rawn[4];} ape_t;
+typedef struct{unsigned long long off[4],len[4],pe_end,pkg_at,pkg_len,lfanew;size_t script_at,script_n;unsigned char *raw[4];size_t rawn[4];} ape_t;
 static const char *ape_case[4]={"  Linuxx86_64) o=","  Linuxaarch64|Linuxarm64) o=","  Darwinx86_64) o=","  Darwinarm64) o="};
 static void ape_free(ape_t *a){int i;for(i=0;i<4;i++){free(a->raw[i]);a->raw[i]=0;}}
 static int ape_dec(const unsigned char **c,const unsigned char *e,unsigned long long *v){const unsigned char *q=*c;unsigned long long x=0;int d=0;if(q<e&&*q=='0')return 0;while(q<e&&*q>='0'&&*q<='9'&&d<16){x=x*10+(unsigned long long)(*q-'0');q++;d++;}if(!d)return 0;*v=x;*c=q;return 1;}
@@ -162,14 +162,43 @@ static const char *ape_parse(const unsigned char *p,size_t n,ape_t *a){
  {const unsigned char *q=p+a->pkg_at,*e=q+(a->pkg_len<64?a->pkg_len:64);unsigned long long v;if(memcmp(q,"P 3 ",4))return "p3-header";q+=4;for(i=0;i<3;i++){if(q<e&&*q=='0'&&q+1<e&&(q[1]==' '||q[1]=='\n')){q++;}else if(!ape_dec(&q,e,&v))return "p3-header";if(q>=e||*q!=(i<2?' ':'\n'))return "p3-header";q++;}}
  if(memcmp(p,"MZqFpD='\n",9))return "shell-first-line";
  a->lfanew=get(p+0x3c,4);
- {size_t qend=9;while(qend<n&&qend<4096&&p[qend]!='\'')qend++;if(qend>=n||qend>=4096||qend+1>=n||p[qend+1]!='\n')return "shell-quote";
-  size_t sb=qend+2;if(a->lfanew%8||a->lfanew<=sb||!span(n,a->lfanew,24)||memcmp(p+a->lfanew,"PE\0\0",4))return "pe-header";
-  const unsigned char *sc=p+sb;size_t sn=(size_t)a->lfanew-sb,k;
-  for(k=0;k<sn;k++)if(!(sc[k]=='\n'||(sc[k]>=32&&sc[k]<127)))return "script-bytes";
+ size_t qend=9;while(qend<n&&qend<4096&&p[qend]!='\'')qend++;
+ if(qend>=n||qend>=4096||qend+1>=n||p[qend+1]!='\n')return "shell-quote";
+ size_t sb=qend+2;
+ if(a->lfanew%8||a->lfanew<=sb||!span(n,a->lfanew,24)||memcmp(p+a->lfanew,"PE\0\0",4))return "pe-header";
+ static const char open[]="case '' in 1) : <<'UNISAPEHDR'\n",close[]="\nUNISAPEHDR\n;; esac\n";
+ size_t before=(size_t)a->lfanew-sb;
+ int raw_gap=before>=sizeof open-1&&!memcmp(p+a->lfanew-(sizeof open-1),open,sizeof open-1);
+ size_t sn=before;
+ if(raw_gap){
+  unsigned long long opt=a->lfanew+24,optn=get(p+a->lfanew+20,2),ns=get(p+a->lfanew+6,2),first=0;
+  if(optn<112||!ns||ns>96||!span(n,opt,optn)||!span(n,opt+optn,ns*40))return "pe-sections";
+  unsigned long long hdr=get(p+opt+60,4),align=get(p+opt+32,4);
+  if(!align||(align&(align-1))||hdr<opt+optn+ns*40||!span(n,hdr,sizeof close-1)||get(p+opt+64,4))return "pe-sections";
+  for(size_t k=0;k<ns;k++){
+   const unsigned char *q=p+opt+optn+k*40;unsigned long long va=get(q+12,4),rs=get(q+16,4),ro=get(q+20,4);
+   if(va%align||va<hdr||(rs&&(ro<hdr||!span(n,ro,rs))))return "pe-sections";
+   if(rs&&(!first||ro<first))first=ro;
+  }
+  if(first<=hdr+sizeof close-1||memcmp(p+hdr,close,sizeof close-1))return "script-gap";
+  sb=(size_t)hdr+sizeof close-1;sn=0;
+  while(sb+sn<first&&p[sb+sn])sn++;
+  for(size_t k=sb+sn;k<first;k++)if(p[k])return "script-gap-padding";
+  if(sn<8||memcmp(p+sb+sn-8,"exit $?\n",8))return "script-gap";
+ }
+ a->script_at=sb;a->script_n=sn;
+ {const unsigned char *sc=p+sb;
+  for(size_t k=0;k<sn;k++)if(!(sc[k]=='\n'||(sc[k]>=32&&sc[k]<127)))return "script-bytes";
   for(i=0;i<4;i++){size_t l=strlen(ape_case[i]),at;int found=0;for(at=0;at+l<=sn;at++)if(!memcmp(sc+at,ape_case[i],l)&&(at==0||sc[at-1]=='\n')){if(found)return "script-offsets";found=1;
      const unsigned char *c=sc+at+l,*e=sc+sn;unsigned long long o,m;if(!ape_dec(&c,e,&o)||o<1)return "script-offsets";if(e-c<3||memcmp(c," n=",3))return "script-offsets";c+=3;if(!ape_dec(&c,e,&m)||!m)return "script-offsets";if(e-c<3+16+3||memcmp(c," k=",3))return "script-offsets";c+=3;int h;for(h=0;h<16;h++)if(!((c[h]>='0'&&c[h]<='9')||(c[h]>='a'&&c[h]<='f')))return "script-offsets";if(memcmp(c+16,";;\n",3))return "script-offsets";a->off[i]=o-1;a->len[i]=m;}
    if(!found)return "script-offsets";}
-  if(!ape_line(sc,sn,"\n  tail -c +$o \"$0\" | head -c $n | gzip -dc > \"$t.$$\"")||!ape_line(sc,sn,"\nUNISA_CONTAINER=\"$0\"; export UNISA_CONTAINER\n")||!ape_line(sc,sn,"\nexec \"$t\" \"$@\"\n"))return "script-launcher";}
+  if(!ape_line(sc,sn,"\nexec \"$t\" \"$@\"\n"))return "script-launcher";
+  if(raw_gap){
+   if(!ape_line(sc,sn,"extract() { tail -c +$1 \"$0\" | { head -c $2; cat >/dev/null; } | decode ")||
+      !ape_line(sc,sn,"UNISA_CONTAINER=\"$0\";")||!ape_line(sc,sn,"export UNISACC_CONTAINER UNISA_CONTAINER UNISACC_APE_SELF")||
+      !ape_line(sc,sn,"\nprepare_payload || exit 1\n"))return "script-launcher";
+  }else if(!ape_line(sc,sn,"\n  tail -c +$o \"$0\" | head -c $n | gzip -dc > \"$t.$$\"")||
+           !ape_line(sc,sn,"\nUNISA_CONTAINER=\"$0\"; export UNISA_CONTAINER\n"))return "script-launcher";}
  {unsigned long long pe=a->lfanew,opt=pe+24,optn,ns,sec,end;size_t k;
   if(get(p+pe+4,2)!=0x8664)return "pe-header";optn=get(p+pe+20,2);ns=get(p+pe+6,2);
   if(optn<112||!span(n,opt,optn)||get(p+opt,2)!=0x20b||!ns||ns>96)return "pe-header";
@@ -186,7 +215,7 @@ static const char *ape_parse(const unsigned char *p,size_t n,ape_t *a){
   if(i<2){if(rn<64||memcmp(r,"\177ELF\2\1\1",7)||get(r+16,2)!=2||get(r+18,2)!=(i?183ULL:62ULL))return "slice-content";}
   else if(macho_ids(r,rn,i==3)&&!tx_eqz(macho_ids(r,rn,i==3), "lc-uuid"))return "slice-content";
   cx_sha256_hex((char *)m,(size_t)a->len[i],hex);
-  {const unsigned char *sc=p+9;size_t l=strlen(ape_case[i]),at,sn=(size_t)a->lfanew-9;for(at=0;at+l<=sn;at++)if(!memcmp(sc+at,ape_case[i],l))break;if(at+l>sn)return "cache-key";const unsigned char *k=(const unsigned char *)memchr(sc+at+l,'k',sn-at-l);if(!k||(size_t)(sc+sn-k)<18||k[1]!='='||memcmp(k+2,hex,16))return "cache-key";}}
+  {const unsigned char *sc=p+a->script_at;size_t l=strlen(ape_case[i]),at,sn=a->script_n;for(at=0;at+l<=sn;at++)if(!memcmp(sc+at,ape_case[i],l)&&(at==0||sc[at-1]=='\n'))break;if(at+l>sn)return "cache-key";const unsigned char *k=(const unsigned char *)memchr(sc+at+l,'k',sn-at-l);if(!k||(size_t)(sc+sn-k)<18||k[1]!='='||memcmp(k+2,hex,16))return "cache-key";}}
  return 0;}
 
 static const char *data_src="static char msg[] = \"unisacc-data\";\nstatic long counter = 40;\nstatic int table[4096];\nint main(void){table[4095]=2;counter+=table[4095];return (int)counter+(msg[8]=='d'?0:100)-35;}\n";
@@ -210,11 +239,28 @@ static void ape_controls(const unsigned char *p,size_t n,const ape_t *base){
  int c;
  for(c=0;c<7;c++){unsigned char *m=malloc(n);size_t bi;if(!m)die("allocation");for(bi=0;bi<n;bi++)m[bi]=p[bi];int applied=1;
   if(c==0)m[n-16]='X';else if(c==1)put_le(m+n-8,8,n);else if(c==2)m[base->pkg_at+2]='9';else if(c==3)m[7]='"';
-  else if(c==4){size_t l=strlen(ape_case[0]),at;applied=0;for(at=9;at+l<(size_t)base->lfanew;at++)if(!memcmp(m+at,ape_case[0],l)){size_t e=at+l;while(m[e]>='0'&&m[e]<='9')e++;m[e-1]=(unsigned char)(m[e-1]=='9'?'8':m[e-1]+1);applied=1;break;}}
+  else if(c==4){size_t l=strlen(ape_case[0]),at;applied=0;for(at=base->script_at;at+l<base->script_at+base->script_n;at++)if(!memcmp(m+at,ape_case[0],l)){size_t e=at+l;while(m[e]>='0'&&m[e]<='9')e++;m[e-1]=(unsigned char)(m[e-1]=='9'?'8':m[e-1]+1);applied=1;break;}}
   else if(c==5)m[base->off[0]+base->len[0]-8]^=0x01;
   else{unsigned long long z=base->off[0]+base->len[0];if(z<base->off[1])m[z]=1;else applied=0;}
   if(!applied){printf("NOT_RUN\tcontrol.ape.%s\tno-site-in-this-container\n",name[c]);free(m);continue;}
   ape_t a;const char *got=ape_parse(m,n,&a);ape_free(&a);char l[96];{int z=snprintf(l,sizeof l,"%s.refuses-%s",name[c],want[c]);if(z<0||(size_t)z>=sizeof l)die("label");}ck(got&&tx_eqz(got, want[c]),"control.ape",l);if(!got||!tx_eqz(got, want[c]))fprintf(stderr,"control %s got %s\n",name[c],got?got:"accept");free(m);}}
+
+static void current_gap(const unsigned char *legacy,const ape_t *base,char images[6][4400]){
+ char pkg[4400],packed[4400],exe[4400],why[512];np_result r={0};
+ path(pkg,sizeof pkg,work,"legacy-package.p3");path(packed,sizeof packed,work,"ape-raw-gap.com");path(exe,sizeof exe,root,"unisacc.com");
+ saved(pkg,(const char*)legacy+base->pkg_at,base->pkg_len);
+ char *v[]={"sh",exe,"tools/ape-pack.cx","--","--deflate","--payload",pkg,packed,images[4],images[0],images[1],images[2],images[3],0};
+ if(np_run(v,root,0,20,&r,why,sizeof why))die(why);
+ int packed_ok=!r.rc&&!r.residue;
+ ck(packed_ok,"ape.container-structure","current-packer-raw-gap-container");
+ if(!packed_ok&&r.errn)fwrite(r.err,1,r.errn,stderr);
+ np_free(&r);if(!packed_ok)return;
+ size_t n;unsigned char *p=load(packed,&n);ape_t a;const char *bad=ape_parse(p,n,&a);
+ ck(!bad&&a.script_at>a.lfanew,"ape.container-structure","raw-gap-script-pe-sections-gzip-crc-key-content");
+ if(bad)fprintf(stderr,"current raw gap: %s\n",bad);
+ else ape_controls(p,n,&a);
+ ape_free(&a);free(p);remove(packed);remove(pkg);
+}
 
 int main(int argc,char **argv){
  char before[65],after[65],da[4400],db[4400],sa[4400],stamp[4400],img_a[6][4400],img_b[6][4400];
@@ -284,7 +330,8 @@ int main(int argc,char **argv){
    for(i=0;i<4;i++){char h[65];cx_sha256_hex((char *)a.raw[i],a.rawn[i],h);printf("EVIDENCE\tape.slice.%s\toffset=%llu\tgzip=%llu\tinflated=%lu\tsha256=%s\n",sn[i],a.off[i],a.len[i],(unsigned long)a.rawn[i],h);}
    {const char *w=elf_exec(a.raw[0],a.rawn[0],0,1);ck(!w,cell,"slice.lnx-x86_64.I12-segments");if(w)fprintf(stderr,"slice0: %s\n",w);}
    {const char *w=elf_exec(a.raw[1],a.rawn[1],1,1);ck(!w,cell,"slice.lnx-arm64.I12-segments");if(w)fprintf(stderr,"slice1: %s\n",w);}
-   ape_controls(p,n,&a);}
+   ape_controls(p,n,&a);
+   if(ok_a[0]&&ok_a[1]&&ok_a[2]&&ok_a[3]&&ok_a[4])current_gap(p,&a,img_a);}
   ape_free(&a);free(p);}
 
  sha_file(com,after);ck(tx_eqz(before, after),"candidate-unchanged",0);
