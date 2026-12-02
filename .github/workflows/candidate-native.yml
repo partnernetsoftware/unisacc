@@ -257,6 +257,105 @@ jobs:
             chmod +x "$tool" "cell-tools/stdio-crossunit-$s" "cell-tools/check-stream-pipe-$s"
             "$tool" cell "$TARGET" "$APE_SHA" "$COMMIT" "$EVIDENCE"
           fi
+      - name: Verify APE first-unpack (cold race, read-only/noexec fallback, staging)
+        if: matrix.os != 'win'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p evidence
+          OUT="evidence/ape-unpack-${{ matrix.os }}-${{ matrix.arch }}.tsv"
+          : > "$OUT"
+          T=$(mktemp -d "${TMPDIR:-/tmp}/ape-ci.XXXXXX")
+          trap 'chmod -R u+w "$T" 2>/dev/null || true; rm -rf "$T"' EXIT
+          mkdir -p "$T/h1" "$T/h2" "$T/h3" "$T/ro" "$T/tmp"
+          wait_pids_bounded() {
+            limit="$1"; shift
+            elapsed=0
+            while [ "$elapsed" -lt "$limit" ]; do
+              alive=0
+              for p in "$@"; do
+                if kill -0 "$p" 2>/dev/null; then alive=1; break; fi
+              done
+              if [ "$alive" -eq 0 ]; then break; fi
+              sleep 1
+              elapsed=$((elapsed + 1))
+            done
+            if [ "$elapsed" -ge "$limit" ]; then
+              for p in "$@"; do kill "$p" 2>/dev/null || true; done
+              sleep 1
+              for p in "$@"; do kill -9 "$p" 2>/dev/null || true; done
+              echo "::error::APE first-unpack wait exceeded ${limit}s"
+              return 124
+            fi
+            rc=0
+            for p in "$@"; do
+              wait "$p" || rc=$?
+            done
+            return "$rc"
+          }
+          # 1. Parallel cold first-unpack into shared empty cache (real first-start on osx too)
+          pids=""
+          for i in 1 2 3 4; do
+            HOME="$T/h1" XDG_CACHE_HOME="$T/h1/.cache" TMPDIR="$T/tmp" sh ./unisacc.com --version > "$T/v$i" &
+            pids="$pids $!"
+          done
+          wait_pids_bounded 60 $pids
+          [ -s "$T/v1" ]
+          for i in 2 3 4; do cmp -s "$T/v1" "$T/v$i"; done
+          # 2. Read-only cache -> private fallback + zero staging residue
+          chmod 500 "$T/ro"
+          HOME="$T/h2" XDG_CACHE_HOME="$T/ro" TMPDIR="$T/tmp" sh ./unisacc.com --version > "$T/vro" &
+          wait_pids_bounded 45 $!
+          cmp -s "$T/v1" "$T/vro"
+          [ -z "$(find "$T/tmp" -maxdepth 1 -name 'unisacc-*' 2>/dev/null)" ]
+          printf 'APE_UNPACK\ttarget=%s\tstatus=PASS\n' "$TARGET" | tee -a "$OUT"
+          # 3. Linux noexec cache fallback: probe /run/lock, else job-private tmpfs via sudo -n
+          if [ "${{ matrix.os }}" = lnx ]; then
+            NOEXEC_ROOT=""
+            NOEXEC_WHY=""
+            if [ -d /run/lock ] && [ -w /run/lock ]; then
+              pd=$(mktemp -d /run/lock/ape-noexec-probe.XXXXXX 2>/dev/null || true)
+              if [ -n "$pd" ]; then
+                printf '#!/bin/sh\nexit 0\n' > "$pd/p"
+                chmod 700 "$pd/p"
+                if [ ! -x "$pd/p" ]; then NOEXEC_ROOT="/run/lock"; fi
+                rm -rf "$pd"
+              fi
+            fi
+            if [ -z "$NOEXEC_ROOT" ]; then
+              MNT="${RUNNER_TEMP:-/tmp}/ape-noexec-mnt"
+              mkdir -p "$MNT"
+              if sudo -n mount -t tmpfs -o size=16m,noexec,mode=1777 tmpfs "$MNT" 2>/dev/null; then
+                NOEXEC_ROOT="$MNT"
+              else
+                NOEXEC_WHY="no-usable-noexec-mount"
+              fi
+            fi
+            if [ -n "$NOEXEC_ROOT" ]; then
+              nd=$(mktemp -d "$NOEXEC_ROOT/ape-ci.XXXXXX")
+              HOME="$T/h3" XDG_CACHE_HOME="$nd" TMPDIR="$T/tmp" sh ./unisacc.com --version > "$T/vnoexec" &
+              wait_pids_bounded 45 $!
+              cmp -s "$T/v1" "$T/vnoexec"
+              rm -rf "$nd"
+              [ -z "$(find "$T/tmp" -maxdepth 1 -name 'unisacc-*' 2>/dev/null)" ]
+              printf 'APE_NOEXEC\ttarget=%s\tstatus=MEASURED\troot=%s\treason=ok\n' "$TARGET" "$NOEXEC_ROOT" | tee -a "$OUT"
+            else
+              printf 'APE_NOEXEC\ttarget=%s\tstatus=UNMEASURED\troot=-\treason=%s\n' "$TARGET" "${NOEXEC_WHY:-no-usable-noexec-mount}" | tee -a "$OUT"
+            fi
+          fi
+      - name: Cleanup APE noexec tmpfs mount (Linux)
+        if: always() && matrix.os == 'lnx'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          MNT="${RUNNER_TEMP:-/tmp}/ape-noexec-mnt"
+          if [ -d "$MNT" ]; then
+            if mountpoint -q "$MNT" 2>/dev/null; then
+              sudo -n umount "$MNT" || true
+            fi
+            rmdir "$MNT" 2>/dev/null || true
+          fi
       - name: Run L0 SURF probe (POSIX)
         if: matrix.os != 'win'
         timeout-minutes: 2
@@ -745,8 +844,28 @@ jobs:
             cat evidence/surf-summary.tsv >> "$GITHUB_STEP_SUMMARY"
             printf '```\n' >> "$GITHUB_STEP_SUMMARY"
           fi
+          ape_rc=0
+          : > evidence/ape-noexec-summary.tsv
+          for t in lnx-x86_64 lnx-arm64; do
+            f="evidence/ape-unpack-${t}.tsv"
+            line=""
+            if [ -f "$f" ]; then
+              line=$(grep -E '^APE_NOEXEC	target=lnx/(x86_64|arm64)	status=(MEASURED|UNMEASURED)	root=[^	]+	reason=[^	]+$' "$f" | tail -n 1 || true)
+            fi
+            if [ -z "$line" ]; then
+              echo "::error::missing required APE_NOEXEC line for $t in $f"
+              printf 'APE_NOEXEC\ttarget=%s\tstatus=MISSING\troot=-\treason=missing-evidence-line\n' "$t" >> evidence/ape-noexec-summary.tsv
+              ape_rc=1
+            else
+              printf '%s\n' "$line" >> evidence/ape-noexec-summary.tsv
+            fi
+          done
+          printf '\n## APE First-Unpack / Linux noexec\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          cat evidence/ape-noexec-summary.tsv >> "$GITHUB_STEP_SUMMARY"
+          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ]; then exit "$rc"; fi
-          exit "$surf_rc"
+          if [ "$surf_rc" -ne 0 ]; then exit "$surf_rc"; fi
+          exit "$ape_rc"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
