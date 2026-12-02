@@ -7,6 +7,7 @@
  *   并发宽度 S9_WIDTH 是 s9-shards.cx 的运行期变量(环境变量 1..15,缺省 10;S9F-2 写域),是固定显式上限。
  * 退出码: 0 通过; 1 s9-nightly 失败; 2 拒绝/用法。(原 4 SKIPPED_LOAD 已移除)
  * index.tsv: 拒绝且无子进程摘要时，前六列不变，第七列为 stderr 首行。
+ * --already-synced only accepts the unit's shared boot deadline and verifies HEAD against origin/main.
  * DIR 必须是专用仓外克隆(拒绝共享检出),并自带 unisacc.com。--fake 只给检查用。 */
 #pragma unisa use sys.fs
 #pragma unisa use sys.env
@@ -17,14 +18,19 @@
 #pragma unisa use cxlib.netpack
 #pragma unisa use cxlib.die
 #pragma unisa use cxlib.limits
+#pragma cx use cxlib.s9sched
 
 static char why[512];
+static long nightly_deadline;
 static void die(const char *a, const char *b) { tool_die("s9-nightly-run", a, b, 2); }
 static int L_I(const char *id) { double v = lm_get(id, 0); if (v < 0) die("limit-unknown", id); return (int)v; }
 static int run(char **v, const char *cwd, int sec, char *out, int cap, char *first_err, size_t errcap) {
     np_result r = {0};
     int rc;
     if (first_err && errcap) first_err[0] = 0;
+    int left=nd_remaining(nightly_deadline)-5; /* Reserve evidence and shutdown outside child windows. */
+    if(left<=0)return 99;
+    if(sec>left)sec=left;
     if (np_run(v, cwd, 0, sec, &r, why, sizeof why)) { np_free(&r); return 99; }
     rc = r.rc;
     if (out && cap > 0) {
@@ -60,14 +66,14 @@ int main(int argc, char **argv) {
     int max_steps = 8, i;
     double load_max = 12.0, load = 0;
     char dir[4096], ev[4096], com[4400], tool[4400], runp[4400], sha[128], buf[8000], status[64] = "UNKNOWN";
-    char report[4400] = "-", copy[4400], idx[4400], date[32], steps[16], datebuf[32];
+    char report[4400] = "-", copy[4400], idx[4400], date[32], steps[16], boot_deadline[24];
     char first_err[512];
     const char *refusal = 0;
     char *v[24];
     long t0 = sy_now_ms(), ws;
     size_t n;
     char *la;
-    int rc, k = 0;
+    int rc, k = 0, synced = 0;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--clone") && i + 1 < argc) clone = argv[++i];
         else if (!strcmp(argv[i], "--evidence") && i + 1 < argc) evid = argv[++i];
@@ -75,11 +81,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--max-steps") && i + 1 < argc) max_steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--load-max") && i + 1 < argc) load_max = atof(argv[++i]);
         else if (!strcmp(argv[i], "--fake") && i + 1 < argc) fake = argv[++i];
+        else if (!strcmp(argv[i], "--already-synced")) synced=1;
         else die("unknown", argv[i]);
     }
     if (!clone || !evid || !tier) die("usage", "--clone DIR --evidence DIR --tier commit|daily");
     if (strcmp(tier, "commit") && strcmp(tier, "daily")) die("tier", tier);
     if (max_steps < 1 || max_steps > 64) die("max-steps", 0);
+    const char *boot=sy_env("UNISACC_S9_BOOT_DEADLINE");
+    if(synced&&!boot)die("REFUSE synced-without-deadline",0);
+    nightly_deadline=boot?nd_deadline_parse(boot):nd_default_deadline();
+    if(nd_remaining(nightly_deadline)<=5)die("REFUSE nightly-deadline",0);
     /* (1) 负载 */
     la = cx_read("/proc/loadavg", &n);
     if (!la || sscanf(la, "%lf", &load) != 1) die("loadavg", 0);
@@ -92,7 +103,7 @@ int main(int argc, char **argv) {
         /* 只在显式标记为夜跑专用的克隆里 fetch/reset;共享检出没有此标记 */
         char mark[4400];
         if (cx_fmt(mark, sizeof mark, "%s/.s9-nightly-clone", dir)) die("path", 0);
-        if (!sy_exists(mark)) die("REFUSED not-nightly-clone (missing .s9-nightly-clone)", dir);
+        if (sy_is_reg(mark)!=1) die("REFUSED not-nightly-clone (missing .s9-nightly-clone)", dir);
     }
     if (cx_fmt(com, sizeof com, "%s/unisacc" ".com", dir)) die("path", 0);
     if (!sy_exists(com)) { printf("S9_NIGHTLY_RUN status=REFUSED reason=no-root\n"); return 2; }
@@ -101,10 +112,18 @@ int main(int argc, char **argv) {
         char *f[] = {"git", "-C", dir, "fetch", "-q", "origin", 0};
         char *r[] = {"git", "-C", dir, "reset", "-q", "--hard", "origin/main", 0};
         char *h[] = {"git", "-C", dir, "rev-parse", "HEAD", 0};
-        if (run(f, dir, 120, buf, sizeof buf, 0, 0)) die("git-fetch", why);
-        if (run(r, dir, L_I("s9run.git"), buf, sizeof buf, 0, 0)) die("git-reset", buf);
+        if(!synced) {
+            if (run(f, dir, 120, buf, sizeof buf, 0, 0)) die("git-fetch", why);
+            if (run(r, dir, L_I("s9run.git"), buf, sizeof buf, 0, 0)) die("git-reset", buf);
+        }
         if (run(h, dir, 10, sha, sizeof sha, 0, 0)) die("git-rev-parse", 0);
         trim(sha);
+        if(synced) {
+            char *main[]={"git","-C",dir,"rev-parse","--verify","refs/remotes/origin/main",0};
+            if(run(main,dir,10,buf,sizeof buf,0,0))die("REFUSE synced-origin-main",why);
+            trim(buf);
+            if(strcmp(buf,sha))die("REFUSE synced-HEAD-mismatch",sha);
+        }
     }
     if (!sy_exists(tool)) { printf("S9_NIGHTLY_RUN status=REFUSED reason=no-tool commit=%s\n", sha); return 2; }
     /* (3) 调 s9-nightly */
@@ -120,12 +139,18 @@ int main(int argc, char **argv) {
         if (sy_mkdir(sd, 0700) < 0) die("mkdir-session", sd);
         if (cx_fmt(runp, sizeof runp, "%s/run", sd)) die("path", 0);
     }
-    (void)datebuf;
-    cx_fmt(steps, sizeof steps, "%d", max_steps);
+    if(cx_fmt(steps,sizeof steps,"%d",max_steps)||
+       cx_fmt(boot_deadline,sizeof boot_deadline,"%ld",nightly_deadline))die("deadline-format",0);
     v[k++] = "sh"; v[k++] = com; v[k++] = tool; v[k++] = "--"; v[k++] = dir; v[k++] = runp;
     v[k++] = "--tier"; v[k++] = (char *)tier; v[k++] = "--date"; v[k++] = date;
     v[k++] = "--max-steps"; v[k++] = steps;
+    v[k++] = "--boot-deadline"; v[k++] = boot_deadline;
     if (fake) { v[k++] = "--fake"; v[k++] = (char *)fake; }
+    else if (!strcmp(tier,"commit")) {
+        int mk=sy_mkdir(evid,0700);
+        if((mk<0&&mk!=-EEXIST)||sy_realpath(evid,ev,sizeof ev)<0)die("priority-evidence",evid);
+        v[k++]="--priority";v[k++]="--priority-state";v[k++]=ev;
+    }
     v[k] = 0;
     buf[0]=0;
     rc = run(v, dir, L_I("s9run.run"), buf, sizeof buf, first_err, sizeof first_err);
