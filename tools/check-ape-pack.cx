@@ -108,7 +108,25 @@ static void private_tmp_cases(const char *launch_ape) {
     if (sy_remove_all(home)) die("private tmp cleanup");
 }
 
-/* The opt-in base must be a writable noexec filesystem, not a chmod imitation. */
+/* Detect noexec by the kernel's access check on a private, mode-0700 file. */
+static const char *find_noexec_root(void) {
+    static const char *const roots[] = {"/run/lock", "/dev/shm"};
+    for (size_t i = 0; i < sizeof roots / sizeof roots[0]; i++) {
+        char dir[4400], probe[4400];
+        if (sy_access(roots[i], W_OK | X_OK)) continue;
+        if (sy_mkdtemp(roots[i], "ape-noexec-detect-", dir, sizeof dir)) die("noexec detect directory");
+        path(probe, sizeof probe, dir, "probe");
+        put(probe, "#!/bin/sh\nexit 0\n");
+        if (chmod(probe, 0700)) die("noexec detect mode");
+        int rc = sy_access(probe, X_OK);
+        if (sy_remove_all(dir)) die("noexec detect cleanup");
+        if (rc == -EACCES) return roots[i];
+        if (rc) die("noexec detect access");
+    }
+    return 0;
+}
+
+/* The selected root must be a writable noexec filesystem, not a chmod imitation. */
 static void noexec_cases(const char *launch_ape, const char *helper, const char *noexec_base) {
     char dir[4400], exe[4400], home[4400], cache[4400], h[4600], x[4600], t[2][4600];
     if (sy_mkdtemp(noexec_base, "ape-noexec-", dir, sizeof dir) ||
@@ -314,7 +332,13 @@ static int first_publish(const char *arg,const char *shim){
         image_key_cases(launch_ape,helper);
         private_tmp_cases(launch_ape);
         const char *noexec=sy_env("APE_TEST_NOEXEC_ROOT");
-        if(noexec&&*noexec)noexec_cases(launch_ape,helper,noexec);
+        if(!noexec||!*noexec)noexec=find_noexec_root();
+        if(noexec){
+            int before=checks, prior_fail=failed;
+            noexec_cases(launch_ape,helper,noexec);
+            printf("APE_NOEXEC\tstatus=MEASURED\tcases=%d\tfailed=%d\troot=%s\n",
+                   checks-before,failed-prior_fail,noexec);
+        } else puts("APE_NOEXEC\tstatus=UNMEASURED\tcases=3\treason=no-writable-noexec-fixture-root");
     }
     return failed?1:0;
 }
