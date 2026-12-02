@@ -688,6 +688,18 @@ static int co_freeze_tlib(const char *base, char *out, long cap) {
     return 1;
 }
 
+static int co_check_shared_git_operation(char *out, size_t cap) {
+    char dirs[8800];
+    const char *state = "git-dir";
+    char *v[] = {"git", "rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir", 0};
+    int rc = run(v, dirs, sizeof dirs) ? -1 : cp_shared_git_operation(dirs, &state);
+    if (rc) {
+        cx_fmt(out, cap, "COMMIT_OWN_REFUSE\treason=%s\tstate=%s",
+               rc < 0 ? "shared-checkout-git-op-unreadable" : "shared-checkout-git-op-in-progress", state);
+    }
+    return rc != 0;
+}
+
 static int co_land(const char *msg, const char *basec, char *newfull, char *out, long cap) {
     char tree[64], btree[64], spec[64];
     char *wv[] = {"git", "write-tree", 0}, *bv[] = {"git", "rev-parse", spec, 0};
@@ -703,6 +715,7 @@ static int co_land(const char *msg, const char *basec, char *newfull, char *out,
     {   char *cv[] = {"sh", "-c", "exec \"$@\" 2>&1", "sh", "git", "commit-tree", tree, "-p", (char *)basec, "-m", (char *)msg, 0};
         if (run(cv, out, cap) != 0 || tx_len(out, cap) != 40) return 1;
         tx_copy(newfull, 64, out, 40); newfull[40] = 0; }
+    if (co_check_shared_git_operation(out, (size_t)cap)) return 1;
     {   char *uv[] = {"sh", "-c", "exec \"$@\" 2>&1", "sh", "git", "update-ref", "-m", "commit (commit-own)", "HEAD", newfull, (char *)basec, 0};
         long begin=sy_now_ms();
         co_ref_rc=run(uv,out,cap);
@@ -1321,6 +1334,10 @@ static int co_mergecont(int mcont, const char *msg, int np, const char **paths, 
         fprintf(stderr, "COMMIT_OWN_FAIL\tclass=freeze-tlib\ncommit-own: REFUSE %s\n", out);
         return 2;
     }
+    if (co_check_shared_git_operation(out, sizeof out)) {
+        fprintf(stderr, "COMMIT_OWN_FAIL\tclass=git-operation\n%s\n", out);
+        return 2;
+    }
     if (dry) { sy_printf("COMMIT_OWN_DRY\trc=0\tmerge_head=%s\n", mh); return 0; }
     g_bound_s = 55;
     {   char *cv[] = {"sh", "-c", "exec \"$@\" 2>&1", "sh", "git", "commit", "-q", "-m", (char *)co_window_msg(msg), 0};
@@ -1742,6 +1759,10 @@ int main(int argc, char **argv) {
         }
     }
     if (mcont && !msg) co_die("usage", "--merge-continue needs -m MSG");
+    if (!emit_tree && msg && co_check_shared_git_operation(out, sizeof out)) {
+        fprintf(stderr, "COMMIT_OWN_FAIL\tclass=git-operation\n%s\n", out);
+        return 2;
+    }
     if (msg && (sr_write_space("commit-private-index", sy_tmpdir()) ||
                 sr_write_space("commit-git-write", "."))) return 2;
     if (!emit_tree && msg) { int mr = co_mergecont(mcont, msg, np, path, dry); if (mr >= 0) return mr; }
@@ -2143,6 +2164,7 @@ again:  /* Retry against the same HEAD whose paths were compared. */
             else if (tx_find(out, on, "cannot lock ref 'HEAD'", 22) >= 0) fcls = "head-moved";
             else if (tx_find(out, on, "index.lock", 10) >= 0) fcls = "index-lock";
             else if (tx_find(out, on, "COMMIT_OWN_FREEZE_TLIB", 22) >= 0) fcls = "freeze-tlib";
+            else if (tx_find(out, on, "COMMIT_OWN_REFUSE", 17) >= 0) fcls = "git-operation";
             else if (tx_find(out, on, "nothing to commit", 17) >= 0 || tx_find(out, on, "nothing added to commit", 23) >= 0) fcls = "nothing-to-commit";
             else if (tx_find(out, on, "precommit", 9) >= 0 || tx_find(out, on, "PRECOMMIT", 9) >= 0) fcls = "precommit";
             else fcls = "git-or-hook"; }

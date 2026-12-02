@@ -1092,8 +1092,28 @@ int main(int argc, char **argv) {
         cleanup();
         return 1;
     }
+    {
+        const char *states[] = {"REVERT_HEAD", "CHERRY_PICK_HEAD"};
+        char command[640], reason[160];
+        for (int i = 0; i < 2; i++) {
+            F(command, sizeof command, "git rev-parse HEAD > .git/%s", states[i]);
+            if (ovf || sh(command, fx)) { cleanup(); return 2; }
+            F(reason, sizeof reason, "reason=shared-checkout-git-op-in-progress\tstate=%s", states[i]);
+            rc = dv("git", "commit", "-m", "op guard", "--whole", "missing-op-guard.txt", "--dry-run", 0);
+            ck(rc != 0 && has(reason) && !has("COMMIT_PENDING\t"), "shared-git-operation-refused-before-job");
+            char *v[] = {"sh", "./unisacc.com", "tools/commit-own.cx", "--",
+                         "-m", "op guard", "--whole", "missing-op-guard.txt", "--dry-run", 0};
+            rc = run(v, fx, envv);
+            ck(rc == 2 && has(reason), "commit-own-refuses-shared-git-operation");
+            F(command, sizeof command,
+              "test \"$(cat .git/%s)\" = \"$(git rev-parse HEAD)\" && git diff --cached --quiet && rm .git/%s",
+              states[i], states[i]);
+            ck(!ovf && sh(command, fx) == 0, "refusal-preserves-shared-operation-head-and-index");
+        }
+    }
     /* (t8) 本地提交成功但 --push 失败: 作业 rc!=0, 前台与 --status 均报告 COMMIT_RESULT COMMITTED sha=... */
     {   char gid[48] = "", psha[64] = "", before[64] = "", older[64] = ""; const char *gp, *sp;
+        static char push_trace[sizeof out];
         ck(wfile("dvg-t3.txt", "t3\n") == 0, "push-fail-fixture");
         {
             char hook[400], script[1024];
@@ -1105,12 +1125,14 @@ int main(int argc, char **argv) {
              * existing early receipt while Git is waiting, then denies push. */
             int ready = !cx_fmt(hook, sizeof hook, "%s/.git/hooks/pre-push", fx) &&
                         !cx_fmt(script, sizeof script, "#!/bin/sh\n"
+                              "printf 'GIT_DIR=%%s\\nGIT_WORK_TREE=%%s\\n' \"${GIT_DIR-}\" \"${GIT_WORK_TREE-}\" > '%s/.git/push-hook-context'\n"
                               "cp '%s'/jobs/*/commit-landed.tsv '%s/.git/receipt-during-push'\n"
-                              "exit 1\n", inst, fx) &&
+                              "exit 1\n", fx, inst, fx) &&
                         !wfile(".git/hooks/pre-push", script) && !sy_chmod(hook, 0700);
             ck(ready, "push-fail-break-origin");
         }
         rc = dv("git", "commit", "-m", "PF", "--whole", "dvg-t3.txt", "--push", 0);
+        (void)cx_fmt(push_trace, sizeof push_trace, "%s", out);
         gp = strstr(out, "JOB\t");
         sp = strstr(out, "COMMIT_RESULT\tCOMMITTED\tsha=");
         ck(rc != 0 && has("reason=push-failed") && sp && last_line_starts("COMMIT_RESULT\tCOMMITTED\tsha=") &&
@@ -1137,6 +1159,11 @@ int main(int argc, char **argv) {
                 unsigned char *bytes = 0; int64_t count = 0;
                 int observed = names && !sy_read_file(proof, &bytes, &count, 2048) &&
                                bytes && strstr((const char *)bytes, psha);
+                char hook_context[400];
+                int called = !cx_fmt(hook_context, sizeof hook_context, "%s/.git/push-hook-context", fx) &&
+                             sy_is_reg(hook_context) == 1;
+                ck(called, "real-push-enters-pre-push-hook");
+                if (!called || !observed) fprintf(stderr, "PUSH_FIXTURE_TRACE\n%s\n", push_trace);
                 ck(observed, "local-receipt-exists-during-real-push");
                 free(bytes);
                 rc = dv("git", "commit", "--status", gid, 0, 0, 0, 0);
