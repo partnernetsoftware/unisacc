@@ -2029,6 +2029,59 @@ static int pd_next_window(const unsigned char *wb, int64_t wn, int64_t *offset,
     return 0;
 }
 
+static int pd_key_cmp(const void *a, const void *b) {
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static int pd_has_duplicate(char *keys, size_t width, int n) {
+    qsort(keys, n, width, pd_key_cmp);
+    for (int i = 1; i < n; i++)
+        if (tx_eqz(keys + (i - 1) * width, keys + i * width)) return 1;
+    return 0;
+}
+
+/* Preparation and qualification may name the same batch, but only one
+ * window may own a receipt path and each phase may schedule an ID once. */
+static const char *pd_validate_windows(const unsigned char *wb, int64_t wn, const char *dir) {
+    static char windows[PD_MAX_WINS][32], prep[PD_MAX_WINS][128], batches[PD_PREP_MAXB][128];
+    int nw = 0, np = 0, nb = 0, row;
+    int64_t pos = 0;
+    PdWindow w;
+    while ((row = pd_next_window(wb, wn, &pos, dir, &w)) > 0) {
+        if (nw == PD_MAX_WINS) return "window-count-over-limit";
+        if (cx_fmt(windows[nw++], sizeof windows[0], "%s", w.wid)) return "invalid-window-row";
+        int prebuild = tx_eqz(w.phase, "prebuild-self");
+        for (const char *id = w.ids;;) {
+            const char *end = strchr(id, ',');
+            size_t n = end ? (size_t)(end - id) : strlen(id);
+            if (!n || n >= sizeof batches[0]) return "invalid-window-batch-id";
+            char *key = 0;
+            if (prebuild) {
+                if (np == PD_MAX_WINS) return "prebuild-count-over-limit";
+                key = prep[np++];
+            } else {
+                if (nb < PD_PREP_MAXB) key = batches[nb];
+                nb++;
+            }
+            if (key) {
+                if (mm_copy(key, sizeof batches[0], id, n)) return "invalid-window-batch-id";
+                key[n] = 0;
+            }
+            if (!end) break;
+            id = end + 1;
+        }
+    }
+    if (row < 0) return row == -2 ? "invalid-window-jobs" : "invalid-window-row";
+    if (nb >= PD_PREP_MAXB) {
+        fprintf(stderr, "PRERUN_MAXB_EXCEEDED\tbatches=%d\tmaxb=%d\n", nb, PD_PREP_MAXB);
+        return "batch-count-reaches-release-prep-maxb-1024";
+    }
+    if (pd_has_duplicate(windows[0], sizeof windows[0], nw)) return "duplicate-window-id";
+    if (pd_has_duplicate(batches[0], sizeof batches[0], nb)) return "duplicate-batch-id";
+    if (pd_has_duplicate(prep[0], sizeof prep[0], np)) return "duplicate-prebuild-id";
+    return 0;
+}
+
 typedef struct {
     PdWindow window;
     const char *root, *cand, *mock;
@@ -3013,7 +3066,7 @@ typedef struct {
     long wall_ms, batch_ms;
 } PdRollingResult;
 
-static int pd_normal_ids(const char *ids, const char *other) {
+static int pd_rolling_ids(const char *ids) {
     for (const char *p = ids; *p;) {
         const char *end = strchr(p, ',');
         size_t n = end ? (size_t)(end - p) : strlen(p);
@@ -3022,12 +3075,6 @@ static int pd_normal_ids(const char *ids, const char *other) {
         mm_copy(id, sizeof id, p, n);
         id[n] = 0;
         if (strpbrk(id, "/\\") || pd_is_early_canary_id(id)) return 0;
-        for (const char *q = other; q && *q;) {
-            const char *stop = strchr(q, ',');
-            size_t m = stop ? (size_t)(stop - q) : strlen(q);
-            if (m == n && !memcmp(p, q, n)) return 0;
-            q += m + !!stop;
-        }
         p += n + !!end;
     }
     return *ids != 0;
@@ -3036,7 +3083,7 @@ static int pd_normal_ids(const char *ids, const char *other) {
 static int pd_rolling_eligible(const PdWindow *w, int resume, const char *dir) {
     char serial[PD_PW];
     return (tx_eqz(w->phase, "normal") || pd_can_share_window(w->phase, w->ids, w->jobs)) &&
-           pd_normal_ids(w->ids, 0) &&
+           pd_rolling_ids(w->ids) &&
            (!resume || (!cx_fmt(serial, sizeof serial, "%s/serial.%s", dir, w->wid) &&
                         sy_exists(serial) == 0 && sy_exists(w->strict) == 0 && sy_exists(w->done) == 0));
 }
@@ -3109,13 +3156,8 @@ static int pd_rolling_segment(PdRolling *r, PdWindow *pending, const unsigned ch
             if (pending->jobs > r->max_jobs) pending->jobs = r->max_jobs;
             if (pending->jobs > r->budget) pending->jobs = r->budget;
             if (!no_cap && jobs + pending->jobs > r->budget) break;
-            int slot = 0, conflict = 0;
-            for (int i = 0; i < r->slots; i++) {
-                if (!slots[i].pid) slot = i;
-                else if (tx_eqz(pending->wid, slots[i].window.wid) ||
-                         !pd_normal_ids(pending->ids, slots[i].window.ids)) conflict = 1;
-            }
-            if (conflict) break;
+            int slot = 0;
+            while (slots[slot].pid) slot++;
             PdRollingSlot *s = &slots[slot];
             if (pd_check_min_free(r->out_dir, pending->wid, r->min_free_bytes)) { rc = 2; break; }
             s->window = *pending;
@@ -3235,6 +3277,8 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         mm_free(wb); return pd_refuse("run-output-directory");
     }
     out_dir = canonical_dir;
+    const char *plan_error = pd_validate_windows(wb, wn, out_dir);
+    if (plan_error) { mm_free(wb); return pd_refuse(plan_error); }
     int marker = pd_scout_state(out_dir);
     if (marker < 0 || (marker && !pd_scout)) { mm_free(wb); return pd_refuse("scout-directory"); }
     if (pd_scout && !marker) {
@@ -3294,39 +3338,6 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             !pd_env_lookup(out_dir, "ape_sha256", plan_sha, sizeof plan_sha) ||
             !tx_eqz(plan_rev, pd_collect_rev) || !tx_eqz(plan_sha, pd_collect_sha)) {
             mm_free(wb); return pd_refuse("collect-reds-plan-identity");
-        }
-    }
-    {
-        int64_t cpos = 0;
-        int planned_batches = 0;
-        while (cpos < wn) {
-            int64_t ls = cpos;
-            while (cpos < wn && wb[cpos] != '\n') cpos++;
-            int64_t le = cpos;
-            if (cpos < wn) cpos++;
-            if (le > ls && wb[le - 1] == '\r') le--;
-            if (le <= ls || wb[ls] == '#' || (le - ls >= 7 && memcmp(wb + ls, "window\t", 7) == 0)) continue;
-            const char *cols[8]; int64_t clens[8]; int nc = 0; int64_t p = ls;
-            while (nc < 8) {
-                int64_t cs = p;
-                while (p < le && wb[p] != '\t') p++;
-                cols[nc] = (const char *)wb + cs; clens[nc] = p - cs; nc++;
-                if (p >= le) break;
-                p++;
-            }
-            if (nc < 5) continue;
-            if (clens[2] == 13 && memcmp(cols[2], "prebuild-self", 13) == 0) continue;
-            char cbuf[16];
-            if (clens[3] > 0 && clens[3] < 15 && !mm_copy(cbuf, sizeof cbuf, cols[3], (size_t)clens[3])) {
-                cbuf[clens[3]] = 0;
-                int cval = atoi(cbuf);
-                if (cval > 0) planned_batches += cval;
-            }
-        }
-        if (planned_batches >= PD_PREP_MAXB) {
-            fprintf(stderr, "PRERUN_MAXB_EXCEEDED\tbatches=%d\tmaxb=%d\n", planned_batches, PD_PREP_MAXB);
-            mm_free(wb);
-            return pd_refuse("batch-count-reaches-release-prep-maxb-1024");
         }
     }
     pd_prepare_opt_frame4(eff_root, cand, out_dir, mock_runner, resume, wb, wn);

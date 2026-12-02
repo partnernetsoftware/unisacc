@@ -472,6 +472,52 @@ static int check_rolling_resume(const char *work, char *out) {
     return 0;
 }
 
+static int check_plan_uniqueness(const char *work, char *out) {
+    static const char header[] = "# prerun-drive windows\n# timing=wave-v1 jobs=2 budget_ms=75000\n# window-lanes=3\n"
+                                 "window\tjobs\tphase\tcount\tids\n";
+    const char *rows[] = {
+        "W0000\t2\tnormal\t1\talpha\nW0001\t1\theavy\t1\tbarrier\nW0000\t2\tnormal\t1\tbeta\n",
+        "W0000\t2\tnormal\t1\talpha\nW0001\t1\theavy\t1\tbarrier\nW0002\t2\tnormal\t1\talpha\n",
+        "W0000\t1\tprebuild-self\t1\treal-commit\nW0001\t1\theavy\t1\tbarrier\nW0002\t1\tprebuild-self\t1\treal-commit\n",
+        "W0000\t1\tprebuild-self\t1\treal-commit\nW0001\t1\theavy\t1\treal-commit\n"
+    };
+    const char *reasons[] = {"duplicate-window-id", "duplicate-batch-id", "duplicate-prebuild-id"};
+    static const char script[] =
+        "if [ \"$1\" = prebuild-self ]; then echo launch >> \"${3%/*}/launched\"; exit 0; fi\n"
+        "echo launch >> \"${5%/*}/launched\"\n"
+        "printf '%s\\tproduct-qualification\\tPASS\\t0\\t-\\t1\\t0\\t0\\t-\\n' \"$4\" > \"$5\"\n";
+    char mock[CPD_PW], plan[CPD_PW], path[CPD_PW], strict[CPD_PW], done[CPD_PW], launched[CPD_PW];
+    char table[1024], cmd[8192], reason[120];
+    if (cx_fmt(mock, sizeof mock, "%s/plan-unique.sh", work) || cx_write(mock, script, sizeof script - 1)) return 2;
+    for (int i = 0; i < 4; i++) {
+        if (cx_fmt(plan, sizeof plan, "%s/plan-unique-%d", work, i) || sy_mkdir(plan, 0700) ||
+            sr_pin_no_purge(plan) || cx_fmt(path, sizeof path, "%s/windows.tsv", plan) ||
+            cx_fmt(table, sizeof table, "%s%s", header, rows[i]) || cx_write(path, table, strlen(table)) ||
+            cx_fmt(strict, sizeof strict, "%s/strict-W0000.tsv", plan) ||
+            cx_fmt(done, sizeof done, "%s/done.W0000", plan) ||
+            cx_fmt(launched, sizeof launched, "%s/launched", plan) ||
+            (i < 3 && (cx_write(strict, "original-strict\n", 16) || cx_write(done, "original-done\n", 14))) ||
+            cx_fmt(cmd, sizeof cmd, "'%s' run --root '%s' --out '%s' --mock-runner '%s' --max-jobs 2 --max-retries 1",
+                   cpd_pd_bin, work, plan, mock)) return 2;
+        int rc = ckk_sh("plan-uniqueness", cmd, out, CPD_OUT);
+        if (i == 3) {
+            char *runs = cx_read(launched, 0);
+            ck(rc == 0 && runs && !strcmp(runs, "launch\nlaunch\n") &&
+               ckk_has(out, CPD_OUT, "status=DONE\tran=2\t"), "prebuild-and-qualification-may-share-a-batch-id");
+            free(runs);
+        } else {
+            if (cx_fmt(reason, sizeof reason, "\treason=%s\n", reasons[i])) return 2;
+            char *s = cx_read(strict, 0), *d = cx_read(done, 0);
+            ck(rc == 2 && ckk_has(out, CPD_OUT, reason) && sy_exists(launched) == 0 &&
+               !ckk_has(out, CPD_OUT, "PRERUN_RUN_START\t") && s && d &&
+               !strcmp(s, "original-strict\n") && !strcmp(d, "original-done\n"), reasons[i]);
+            free(s);
+            free(d);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     long t0 = sy_now_ms();
     double window_s = lm_get("cmd.window", 0);
@@ -524,7 +570,8 @@ int main(int argc, char **argv) {
         if (cx_fmt(cpd_pd_pat, sizeof cpd_pd_pat, "sh '%s/unisacc.com' '%s' --", cwd, pd_src)) return 2;
     }
     if (rolling_only || lane_only || (!infra_only && !main_only && !rebase_only && !split_only && !collect_only && !planned_only)) {
-        if (check_rolling_lanes(work, out) || check_rolling_resume(work, out)) return 2;
+        if (check_rolling_lanes(work, out) || check_rolling_resume(work, out) ||
+            check_plan_uniqueness(work, out)) return 2;
         if (rolling_only) {
             char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv, out, sizeof out);
             printf("CHECK_PRERUN_ROLLING\tfailed=%d\n", ck_failures());
@@ -2708,7 +2755,10 @@ int main(int argc, char **argv) {
         ck(rc17 == 0 &&
            ckk_has(out, CPD_OUT, "PRERUN_PLAN\ttotal=12\twindows=9\twarmup=1\theavy=1\tnormal=1\t") &&
            ckk_has(out, CPD_OUT, "PRERUN_RUN_START\tplan_lanes=4\n") &&
-           ckk_has(out, CPD_OUT, "PRERUN_LANES\tfirst=W0002\twindows=4\tplan_lanes=4\tmembers=W0002,W0003,W0004,W0005\n") &&
+           ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0002\tjobs=1\tactive_jobs=1\t") &&
+           ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0003\tjobs=1\tactive_jobs=2\t") &&
+           ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0004\tjobs=1\tactive_jobs=3\t") &&
+           ckk_has(out, CPD_OUT, "PRERUN_ROLLING_START\twindow=W0005\tjobs=1\tactive_jobs=4\t") &&
            ckk_has(out, CPD_OUT, "PRERUN_RUN_END\trc=0\tplan_lanes=4\n") &&
            ckk_has(out, CPD_OUT, "ISOLATED_LONG_LANES_OK"),
            "slow-split-and-unit-frontcache-equiv-isolated-parallel-lanes: isolates slow-split and unit-frontcache-equiv0..4 into 1-batch long windows running on 4 parallel window lanes");
@@ -2752,10 +2802,10 @@ int main(int argc, char **argv) {
                        cwd, pd_path, work, mv_bad, m17)) return 2;
             int rcb = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
             ck(rcb == 2 &&
-               ckk_has(out, CPD_OUT, "PRERUN_RUN_START\tplan_lanes=3\n") &&
+               !ckk_has(out, CPD_OUT, "PRERUN_RUN_START\t") &&
                ckk_has(out, CPD_OUT, "PRERUN_DRIVE\tREFUSE\treason=invalid-window-row") &&
-               ckk_has(out, CPD_OUT, "PRERUN_RUN_END\trc=2\tplan_lanes=3\n"),
-               "members-evidence-comma-wid-refused: pinned dir rejects comma in wid with reason=invalid-window-row and paired END rc=2");
+               !ckk_has(out, CPD_OUT, "PRERUN_RUN_END\t"),
+               "members-evidence-comma-wid-refused: rejects the malformed plan before starting or writing window receipts");
             if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- run --root '%s' --out '%s' --mock-runner '%s' --max-retries 1",
                        cwd, pd_path, work, mv_pre, m17)) return 2;
             int rcp = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
