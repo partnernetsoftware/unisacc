@@ -2044,6 +2044,30 @@ static int prepare_materials(const Batch *B, const char **av, int *nav, char *wh
     if (rc < 0) { cx_fmt(why, cap, "materials-syntax"); return 1; }
     return 0;
 }
+
+/* Per-launch identity handoff, only for the live generator check. Nothing in
+ * this file is a test result. Each image below was verified by this prebuild. */
+static int gen_all_launch_proof(const Batch *b, char *env, size_t cap) {
+    char path[4400];
+    if (cx_fmt(path, sizeof path, "%s/.gen-all-prep.tsv", outparent) ||
+        cx_fmt(env, cap, "UNISACC_GEN_ALL_PREP_PROOF=%s", path) ||
+        strpbrk(root, "\t\r\n")) return -1;
+    int fd = sy_open_new(path, 0600);
+    if (fd < 0) return -1;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) { sy_close(fd); return -1; }
+    int bad = fprintf(fp, "GEN_ALL_PREP_V1\t%s\t%s\n", root, prod_sha) < 0;
+    const char *at = b->materials;
+    tp_material_decl d;
+    int rc = 0;
+    while (!bad && (rc = tp_material_next(&at, &d)) > 0) {
+        int k = prep_find(d.name);
+        bad = k < 0 || prep[k].kind != PK_TOOL || prep[k].state != PS_READY ||
+              strpbrk(prep[k].path, "\t\r\n") ||
+              fprintf(fp, "%s\t%s\t%s\n", d.name, prep[k].sha, prep[k].path) < 0;
+    }
+    return fclose(fp) || bad || rc < 0 ? -1 : 0;
+}
 static void report_prepare_failed(const char *id, const char *why) {
     printf("DEFERRED\t%s\tprepare-failed=%s\n", id, why);
 }
@@ -2144,7 +2168,8 @@ static int run(int *sel, int nsel, int jobs) {
             if (!deadline_hook && now + need_ms > window_end && (next > 0 || now >= window_end)) {
                 window_defer = 1; break;
             }
-            const char *av[4 + 2 + 3 + TP_BATCH_MATERIAL_CAP + 1] = {"sh", candidate, runner, "--"}; int nav = 4;
+            const char *av[2 + 4 + 2 + 3 + TP_BATCH_MATERIAL_CAP + 1] = {"sh", candidate, runner, "--"}; int nav = 4;
+            char proof_env[4496];
             if(native_ready){
                 if(!native_intact())die("NATIVE_RUNBATCH_IDENTITY_MISMATCH");
                 av[0]=native_runner;nav=1;
@@ -2156,6 +2181,13 @@ static int run(int *sel, int nsel, int jobs) {
                 if (!prep_on) { printf("DEFERRED\t%s\tneeds-materials=%s\n", B->id, B->materials); deferred++; next++; continue; }
                 if (prepare_materials(B, av, &nav, why, sizeof why)) { report_prepare_failed(B->id, why); deferred++; next++; continue; }
                 av[nav] = 0;
+            }
+            if (tx_eqz(B->id, "check-gen-all-ready") && !tx_eqz(B->materials, "-")) {
+                if (gen_all_launch_proof(B, proof_env, sizeof proof_env)) {
+                    report_prepare_failed(B->id, "gen-all-launch-proof"); deferred++; next++; continue;
+                }
+                memmove(av + 2, av, (size_t)(nav + 1) * sizeof av[0]);
+                av[0] = "env"; av[1] = proof_env;
             }
             C->bi = sel[next]; C->out.p = 0; C->out.n = C->out.cap = 0; C->err = C->out;
             C->deadline = sy_now_ms() + (B->budget > 0 ? B->budget : (int)lm_get("batch.budget", 0)) * 1000L + 2000;
