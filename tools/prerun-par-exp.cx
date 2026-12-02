@@ -1,0 +1,265 @@
+/* tools/prerun-par-exp.cx -- U18-PAR-EXP parallelism falsification experiment tool.
+ *
+ * Compares Arm A (serial jobs=1 windows, lanes=1) against Arm B (parallel jobs=1
+ * windows, lanes=3) on the same window slice and evaluates the four refutation
+ * rules from .work/v018/prerun-parallelism-falsification.md.
+ *
+ * Usage:
+ *   prerun-par-exp.cx --arm-a A.tsv --arm-b B.tsv [--mem-avail-mib N]
+ *   prerun-par-exp.cx --run --runner CMD --windows W.tsv --out-dir DIR
+ *                     [--lanes-b N] [--limit N] [--mem-avail-mib N]
+ *
+ * Marker: PRERUN_PAR_EXP. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+
+enum { MAX_WINS = 512 };
+
+typedef struct {
+    char id[64];
+    long wall_ms;
+    int rc;
+    int passed;
+    long rss_mib;
+    long load1_x100;
+} WinRow;
+
+typedef struct {
+    WinRow rows[MAX_WINS];
+    int n;
+    long total_wall_ms;
+    long sum_wall_ms;
+    long p50_ms;
+    long p95_ms;
+    long max_ms;
+    int rc124;
+    long peak_rss_mib;
+    long peak_load1_x100;
+} ArmStats;
+
+static long parse_i64(const char *s) {
+    if (!s || !*s) return -1;
+    long v = 0;
+    for (int i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        v = v * 10 + (long)(s[i] - '0');
+    }
+    return v;
+}
+
+static void sort_longs(long *a, int n) {
+    for (int i = 1; i < n; i++) {
+        long k = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > k) {
+            a[j + 1] = a[j];
+            j--;
+        }
+        a[j + 1] = k;
+    }
+}
+
+static long read_host_mem_avail_mib(void) {
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    if (sy_read_file("/proc/meminfo", &buf, &len, 65536) != 0 || !buf) {
+        if (buf) mm_free(buf);
+        return 0;
+    }
+    long kb = 0;
+    long pos = 0;
+    while (pos < (long)len) {
+        long e = pos;
+        while (e < (long)len && buf[e] != '\n') e++;
+        if (e - pos > 13 && memcmp(buf + pos, "MemAvailable:", 13) == 0) {
+            long p = pos + 13;
+            while (p < e && (buf[p] == ' ' || buf[p] == '\t')) p++;
+            while (p < e && buf[p] >= '0' && buf[p] <= '9') {
+                kb = kb * 10 + (long)(buf[p] - '0');
+                p++;
+            }
+            break;
+        }
+        pos = e < (long)len ? e + 1 : (long)len;
+    }
+    mm_free(buf);
+    return kb > 0 ? kb / 1024 : 0;
+}
+
+static int load_arm_tsv(const char *path, ArmStats *st) {
+    unsigned char *buf = 0;
+    int64_t len = 0;
+    mm_fill(st, (long)sizeof *st, 0, (long)sizeof *st);
+    if (sy_read_file(path, &buf, &len, 4 << 20) != 0 || !buf || len <= 0) {
+        if (buf) mm_free(buf);
+        return 1;
+    }
+    long pos = 0;
+    while (pos < (long)len) {
+        long e = pos;
+        char line[512];
+        while (e < (long)len && buf[e] != '\n') e++;
+        long l = e - pos;
+        while (l > 0 && buf[pos + l - 1] == '\r') l--;
+        if (l > 0 && l < (long)sizeof line) {
+            mm_copy(line, (long)sizeof line, buf + pos, l);
+            line[l] = 0;
+            if (strncmp(line, "#TOTAL_WALL_MS=", 15) == 0) {
+                long tw = parse_i64(line + 15);
+                if (tw > 0) st->total_wall_ms = tw;
+            } else if (line[0] != '#' && strncmp(line, "window_id\t", 10) != 0) {
+                if (st->n >= MAX_WINS) { mm_free(buf); return 1; }
+                char *f[6];
+                int nf = 0;
+                char *p = line;
+                while (nf < 6) {
+                    f[nf++] = p;
+                    char *t = strchr(p, '\t');
+                    if (!t) break;
+                    *t = 0;
+                    p = t + 1;
+                }
+                if (nf < 4) { mm_free(buf); return 1; }
+                WinRow *r = &st->rows[st->n];
+                if (cx_fmt(r->id, sizeof r->id, "%s", f[0])) { mm_free(buf); return 1; }
+                r->wall_ms = parse_i64(f[1]);
+                long rcv = parse_i64(f[2]);
+                if (r->wall_ms < 0 || rcv < 0) { mm_free(buf); return 1; }
+                r->rc = (int)rcv;
+                r->passed = (r->rc == 0 && tx_eqz(f[3], "PASS")) ? 1 : 0;
+                r->rss_mib = (nf >= 5 && parse_i64(f[4]) >= 0) ? parse_i64(f[4]) : 0;
+                r->load1_x100 = (nf >= 6 && parse_i64(f[5]) >= 0) ? parse_i64(f[5]) : 0;
+                st->sum_wall_ms += r->wall_ms;
+                if (r->rc == 124) st->rc124++;
+                if (r->rss_mib > st->peak_rss_mib) st->peak_rss_mib = r->rss_mib;
+                if (r->load1_x100 > st->peak_load1_x100) st->peak_load1_x100 = r->load1_x100;
+                st->n++;
+            }
+        }
+        pos = e < (long)len ? e + 1 : (long)len;
+    }
+    mm_free(buf);
+    if (st->n <= 0) return 1;
+    if (st->total_wall_ms <= 0) st->total_wall_ms = st->sum_wall_ms;
+    long ws[MAX_WINS];
+    for (int i = 0; i < st->n; i++) ws[i] = st->rows[i].wall_ms;
+    sort_longs(ws, st->n);
+    st->p50_ms = ws[(st->n - 1) / 2];
+    st->p95_ms = ws[((st->n - 1) * 95) / 100];
+    st->max_ms = ws[st->n - 1];
+    return 0;
+}
+
+static int run_arm_cmd(const char *runner, const char *windows, const char *out_tsv,
+                       const char *lanes, const char *limit) {
+    char *av[10];
+    int ac = 0;
+    av[ac++] = (char *)runner;
+    av[ac++] = "--windows"; av[ac++] = (char *)windows;
+    av[ac++] = "--lanes"; av[ac++] = (char *)lanes;
+    av[ac++] = "--limit"; av[ac++] = (char *)limit;
+    av[ac++] = "--out"; av[ac++] = (char *)out_tsv;
+    av[ac] = 0;
+    sy_spawn_t opt;
+    sy_exit_t st;
+    sy_spawn_init(&opt);
+    opt.argv = av;
+    opt.in_fd = SY_STDIO_NULL;
+    opt.deadline_ms = 55000;
+    if (sy_proc_run(&opt, &st) != 0) return 2;
+    return sy_exit_code(&st);
+}
+
+int main(int argc, char **argv) {
+    int mode_run = 0;
+    const char *arm_a = 0, *arm_b = 0;
+    const char *runner = 0, *windows = 0, *out_dir = 0;
+    const char *lanes_b = "8", *limit = "100";
+    long mem_avail_mib = 0;
+    long max_wall_ms = 0;
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--run")) mode_run = 1;
+        else if (tx_eqz(argv[i], "--arm-a") && i + 1 < argc) arm_a = argv[++i];
+        else if (tx_eqz(argv[i], "--arm-b") && i + 1 < argc) arm_b = argv[++i];
+        else if (tx_eqz(argv[i], "--runner") && i + 1 < argc) runner = argv[++i];
+        else if (tx_eqz(argv[i], "--windows") && i + 1 < argc) windows = argv[++i];
+        else if (tx_eqz(argv[i], "--out-dir") && i + 1 < argc) out_dir = argv[++i];
+        else if (tx_eqz(argv[i], "--lanes-b") && i + 1 < argc) lanes_b = argv[++i];
+        else if (tx_eqz(argv[i], "--limit") && i + 1 < argc) limit = argv[++i];
+        else if (tx_eqz(argv[i], "--mem-avail-mib") && i + 1 < argc) mem_avail_mib = parse_i64(argv[++i]);
+        else if (tx_eqz(argv[i], "--max-wall-ms") && i + 1 < argc) max_wall_ms = parse_i64(argv[++i]);
+        else { sy_eprintf("PRERUN_PAR_EXP REFUSE unknown-arg %s\n", argv[i]); return 2; }
+    }
+    char a_path[640], b_path[640];
+    if (mode_run) {
+        if (!runner || !windows || !out_dir) {
+            sy_eprintf("PRERUN_PAR_EXP REFUSE missing-run-args\n");
+            return 2;
+        }
+        if (sy_mkdir_all(out_dir, 0755) != 0 ||
+            cx_fmt(a_path, sizeof a_path, "%s/arm-a.tsv", out_dir) ||
+            cx_fmt(b_path, sizeof b_path, "%s/arm-b.tsv", out_dir)) return 2;
+        if (run_arm_cmd(runner, windows, a_path, "1", limit) != 0 ||
+            run_arm_cmd(runner, windows, b_path, lanes_b, limit) != 0) {
+            sy_eprintf("PRERUN_PAR_EXP REFUSE runner-failed\n");
+            return 2;
+        }
+        arm_a = a_path;
+        arm_b = b_path;
+    }
+    if (!arm_a || !arm_b) {
+        sy_eprintf("PRERUN_PAR_EXP REFUSE missing-arm-tsv\n");
+        return 2;
+    }
+    ArmStats sa, sb;
+    if (load_arm_tsv(arm_a, &sa) != 0 || load_arm_tsv(arm_b, &sb) != 0) {
+        sy_eprintf("PRERUN_PAR_EXP REFUSE invalid-arm-tsv\n");
+        return 2;
+    }
+    if (mem_avail_mib <= 0) mem_avail_mib = read_host_mem_avail_mib();
+
+    int pass_to_124 = 0;
+    for (int i = 0; i < sa.n; i++) {
+        if (!sa.rows[i].passed) continue;
+        for (int j = 0; j < sb.n; j++) {
+            if (tx_eqz(sa.rows[i].id, sb.rows[j].id) && sb.rows[j].rc == 124) {
+                pass_to_124++;
+                break;
+            }
+        }
+    }
+
+    long speedup_x100 = sb.total_wall_ms > 0 ? (sa.total_wall_ms * 100) / sb.total_wall_ms : 0;
+    long inflate_pct = sa.p95_ms > 0 ? ((sb.p95_ms - sa.p95_ms) * 100) / sa.p95_ms : 0;
+
+    int r1_refuted = (speedup_x100 < 150);
+    int r2_refuted = (sb.rc124 >= sa.rc124 + 2) || (pass_to_124 > 0);
+    int r3_refuted = (sa.p95_ms > 0 && (sb.p95_ms - sa.p95_ms) * 100 > sa.p95_ms * 35);
+    int r4_refuted = (mem_avail_mib > 0 && sb.peak_rss_mib * 100 > mem_avail_mib * 70);
+    int r5_refuted = (max_wall_ms > 0 && (sb.total_wall_ms > max_wall_ms || sb.rc124 > 0));
+    int n_refuted = r1_refuted + r2_refuted + r3_refuted + r4_refuted + r5_refuted;
+
+    sy_printf("ARM\tA\tn=%d\twall_ms_total=%ld\tp50_ms=%ld\tp95_ms=%ld\tmax_ms=%ld\trc124=%d\tpeak_rss_mib=%ld\tpeak_load1_x100=%ld\n",
+              sa.n, sa.total_wall_ms, sa.p50_ms, sa.p95_ms, sa.max_ms, sa.rc124, sa.peak_rss_mib, sa.peak_load1_x100);
+    sy_printf("ARM\tB\tn=%d\twall_ms_total=%ld\tp50_ms=%ld\tp95_ms=%ld\tmax_ms=%ld\trc124=%d\tpeak_rss_mib=%ld\tpeak_load1_x100=%ld\n",
+              sb.n, sb.total_wall_ms, sb.p50_ms, sb.p95_ms, sb.max_ms, sb.rc124, sb.peak_rss_mib, sb.peak_load1_x100);
+    sy_printf("RULE\tspeedup\t%s\tspeedup_x100=%ld\tmin_x100=150\n",
+              r1_refuted ? "REFUTED" : "PASS", speedup_x100);
+    sy_printf("RULE\ttimeout_regression\t%s\trc124_a=%d\trc124_b=%d\tpass_to_124=%d\n",
+              r2_refuted ? "REFUTED" : "PASS", sa.rc124, sb.rc124, pass_to_124);
+    sy_printf("RULE\ttail_inflation\t%s\tp95_a=%ld\tp95_b=%ld\tinflate_pct=%ld\tmax_pct=35\n",
+              r3_refuted ? "REFUTED" : "PASS", sa.p95_ms, sb.p95_ms, inflate_pct);
+    sy_printf("RULE\tmemory_breach\t%s\tpeak_rss_mib=%ld\tmem_avail_mib=%ld\tmax_pct=70\n",
+              r4_refuted ? "REFUTED" : "PASS", sb.peak_rss_mib, mem_avail_mib);
+    if (max_wall_ms > 0) {
+        sy_printf("GATE\texit_wall_rc124\t%s\twall_ms=%ld\tmax_wall_ms=%ld\trc124_b=%d\n",
+                  r5_refuted ? "REFUTED" : "PASS", sb.total_wall_ms, max_wall_ms, sb.rc124);
+    }
+    sy_printf("PRERUN_PAR_EXP\tverdict=%s\trefuted=%d\tspeedup_x100=%ld\tp95_a=%ld\tp95_b=%ld\trc124_a=%d\trc124_b=%d\tpeak_rss_mib=%ld\n",
+              n_refuted ? "REFUTED" : "PASS", n_refuted, speedup_x100, sa.p95_ms, sb.p95_ms, sa.rc124, sb.rc124, sb.peak_rss_mib);
+    return n_refuted ? 1 : 0;
+}

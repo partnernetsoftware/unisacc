@@ -107,6 +107,59 @@ int main(int argc, char **argv) {
     int rc1 = np_run(run_a, root, envh, 55, &r2, why, sizeof why);
     np_free(&r2);
     ck(rc1 == 0 && before_run > 0 && count_files(cache) == before_run, "first-window-run-warm: after prewarm the first run of a plan entry adds no cache files");
+
+    /* Unit E: prerun-prewarm-plan.cx margin ordering + --ids-file 3-col gen-compile-only + traversal/mutex refusal */
+    {
+        char eu[PW], ebt[PW], eids[PW], eext[PW], ewin[PW], ebat[PW], ptool[PW], etool[PW];
+        cx_fmt(eu, sizeof eu, "%s/unit-e", work);
+        sy_mkdir_all(eu, 0755);
+        cx_fmt(ebt, sizeof ebt, "%s/batch-times.tsv", eu);
+        cx_fmt(eids, sizeof eids, "%s/ids.txt", eu);
+        cx_fmt(eext, sizeof eext, "%s/extra.tsv", eu);
+        cx_fmt(ewin, sizeof ewin, "%s/w.tsv", eu);
+        cx_fmt(ebat, sizeof ebat, "%s/tests/batches.tsv", root);
+        cx_fmt(ptool, sizeof ptool, "%s/tools/prerun-prewarm-plan.cx", cwd);
+        cx_fmt(etool, sizeof etool, "%s/tools/prerun-par-exp.cx", cwd);
+        const char *win_s = "window\tjobs\tphase\tcount\tids\nW0001\t1\theavy\t1\tfx-b\nW0002\t1\tnear-bound-warm\t1\tfx-a\n";
+        const char *bt_s = "batch\tmax_ms\tmedian_ms\tp95_ms\tbudget_ms\nfx-a\t50000\t50000\t50000\t55000\nfx-b\t20000\t20000\t20000\t55000\n";
+        const char *ids_s = "fx-a\n";
+        const char *ext_s = "batch\tentry_cx\tform\nfx-a\ttools/gen_mut.cx\tgen-compile-only\n";
+        cx_write(ewin, win_s, strlen(win_s));
+        cx_write(ebt, bt_s, strlen(bt_s));
+        cx_write(eids, ids_s, strlen(ids_s));
+        cx_write(eext, ext_s, strlen(ext_s));
+        np_result ep = {0};
+        char *eav1[] = {"sh", launcher, ptool, "--", "--windows", ewin, "--batches", ebat, "--times", ebt, 0};
+        int erc1 = np_run(eav1, cwd, 0, 55, &ep, why, sizeof why);
+        ck(erc1 == 0 && ep.rc == 0 && has(ep.out, "PREWARM_ENTRY\ttools/fx-a.cx\t"), "unit-e-prewarm-plan-margin: margin-ordered plan succeeds");
+        np_free(&ep);
+        char *eav2[] = {"sh", launcher, ptool, "--", "--ids-file", eids, "--batches", ebat, "--times", ebt, "--extra", eext, 0};
+        int erc2 = np_run(eav2, cwd, 0, 55, &ep, why, sizeof why);
+        ck(erc2 == 0 && ep.rc == 0 && has(ep.out, "PREWARM_ENTRY\ttools/fx-a.cx\t") && has(ep.out, "form=gen-compile-only"), "unit-e-prewarm-plan-ids-file: 3-col ids-file with gen-compile-only succeeds");
+        np_free(&ep);
+        char *eav3[] = {"sh", launcher, ptool, "--", "--windows", ewin, "--ids-file", eids, "--batches", ebat, "--times", ebt, 0};
+        int erc3 = np_run(eav3, cwd, 0, 55, &ep, why, sizeof why);
+        ck(erc3 == 0 && ep.rc != 0, "unit-e-prewarm-plan-mutex: --windows and --ids-file together refused");
+        np_free(&ep);
+
+        /* Unit E: prerun-par-exp.cx pass + speedup/timeout/memory refutation */
+        char fa[PW], fb[PW], fb_bad[PW];
+        cx_fmt(fa, sizeof fa, "%s/a.tsv", eu);
+        cx_fmt(fb, sizeof fb, "%s/b.tsv", eu);
+        cx_fmt(fb_bad, sizeof fb_bad, "%s/b_bad.tsv", eu);
+        const char *sa = "#TOTAL_WALL_MS=40000\nwindow_id\twall_ms\trc\tstatus\trss_mib\tload1_x100\nW0001\t10000\t0\tPASS\t400\t120\nW0002\t10000\t0\tPASS\t420\t125\n";
+        const char *sb = "#TOTAL_WALL_MS=15000\nwindow_id\twall_ms\trc\tstatus\trss_mib\tload1_x100\nW0001\t10500\t0\tPASS\t600\t220\nW0002\t10500\t0\tPASS\t620\t230\n";
+        const char *sbb = "#TOTAL_WALL_MS=38000\nwindow_id\twall_ms\trc\tstatus\trss_mib\tload1_x100\nW0001\t10000\t124\tFAIL\t600\t220\nW0002\t10000\t0\tPASS\t620\t230\n";
+        cx_write(fa, sa, strlen(sa)); cx_write(fb, sb, strlen(sb)); cx_write(fb_bad, sbb, strlen(sbb));
+        char *eav4[] = {"sh", launcher, etool, "--", "--arm-a", fa, "--arm-b", fb, 0};
+        int erc4 = np_run(eav4, cwd, 0, 55, &ep, why, sizeof why);
+        ck(erc4 == 0 && ep.rc == 0 && has(ep.out, "PRERUN_PAR_EXP") && has(ep.out, "PASS"), "unit-e-par-exp-pass: 8-lane speedup passes");
+        np_free(&ep);
+        char *eav5[] = {"sh", launcher, etool, "--", "--arm-a", fa, "--arm-b", fb_bad, 0};
+        int erc5 = np_run(eav5, cwd, 0, 55, &ep, why, sizeof why);
+        ck(erc5 == 0 && ep.rc != 0 && has(ep.out, "REFUTE"), "unit-e-par-exp-refute: rc124/speedup regression refuted");
+        np_free(&ep);
+    }
     sy_remove_all(work);
     printf("CHECK_PRERUN_PREWARM\tok=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
     return ck_failures() ? 1 : 0;

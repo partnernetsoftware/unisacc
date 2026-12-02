@@ -1,0 +1,235 @@
+/* tools/prerun-prewarm-plan.cx -- U18-PREWARM margin-ordered prewarm selector + build/prewarm-entries.tsv reader.
+ *
+ *   sh ./unisacc.com tools/prerun-prewarm-plan.cx -- --windows W.tsv --batches tests/batches.tsv --times build/batch-times.tsv [--extra build/prewarm-entries.tsv] [--max-entries 60]
+ *
+ * Selects heavy/long/near-bound-warm batches sorted ascending by headroom_ms (budget_ms - p95_ms),
+ * expands each batch's top-level entry .cx and declared child entries from build/prewarm-entries.tsv,
+ * deduplicates by path, and prints 'PREWARM_ENTRY\t<entry>\theadroom_ms=<H>\tbatch=<B>' + summary. */
+#pragma cx use sys.fs
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+typedef struct { char id[128]; char entry[256]; long budget_ms; long p95_ms; int in_plan; } PwBatch;
+typedef struct { char batch[128]; char entry[256]; char form[32]; } PwExtra;
+
+static PwBatch g_b[2048];
+static int g_nb = 0;
+static PwExtra g_ex[1024];
+static int g_nex = 0;
+static char g_seen[2048][256];
+static int g_nseen = 0;
+
+static int find_b(const char *id) {
+    for (int i = 0; i < g_nb; i++) if (tx_eqz(g_b[i].id, id)) return i;
+    return -1;
+}
+
+static int seen_entry(const char *e) {
+    for (int i = 0; i < g_nseen; i++) if (tx_eqz(g_seen[i], e)) return 1;
+    if (g_nseen < 2048) { cx_fmt(g_seen[g_nseen], sizeof g_seen[0], "%s", e); g_nseen++; }
+    return 0;
+}
+
+static int valid_rel_cx(const char *p) {
+    long n = tx_len(p, 256);
+    if (n < 4 || p[0] == '/' || strstr(p, "..") != 0) return 0;
+    return memcmp(p + n - 3, ".cx", 3) == 0;
+}
+
+static int load_batches(const char *path) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 8 << 20) || !b) return -1;
+    int64_t pos = 0;
+    while (pos < n) {
+        int64_t ls = pos; while (pos < n && b[pos] != '\n') pos++;
+        int64_t le = pos; if (pos < n) pos++;
+        if (le > ls && b[le - 1] == '\r') le--;
+        if (le <= ls || b[ls] == '#') continue;
+        char cols[10][256]; int nc = 0; int64_t p = ls;
+        while (nc < 10 && p <= le) {
+            int64_t cs = p; while (p < le && b[p] != '\t') p++;
+            int64_t cl = p - cs; if (cl > 255) cl = 255;
+            if (cl > 0) mm_copy(cols[nc], 256, b + cs, cl);
+            cols[nc][cl] = 0; nc++;
+            if (p >= le) break;
+            p++;
+        }
+        if (nc < 9 || tx_eqz(cols[0], "id") || !tx_eqz(cols[1], "IMPLEMENTED")) continue;
+        if (g_nb < 2048) {
+            cx_fmt(g_b[g_nb].id, sizeof g_b[0].id, "%s", cols[0]);
+            cx_fmt(g_b[g_nb].entry, sizeof g_b[0].entry, "%s", cols[8]);
+            g_b[g_nb].budget_ms = atol(cols[6]) * 1000L;
+            g_b[g_nb].p95_ms = 0;
+            g_b[g_nb].in_plan = 0;
+            g_nb++;
+        }
+    }
+    mm_free(b);
+    return 0;
+}
+
+static int load_times(const char *path) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 8 << 20) || !b) return -1;
+    int64_t pos = 0;
+    while (pos < n) {
+        int64_t ls = pos; while (pos < n && b[pos] != '\n') pos++;
+        int64_t le = pos; if (pos < n) pos++;
+        if (le > ls && b[le - 1] == '\r') le--;
+        if (le <= ls || b[ls] == '#') continue;
+        char cols[5][128]; int nc = 0; int64_t p = ls;
+        while (nc < 5 && p <= le) {
+            int64_t cs = p; while (p < le && b[p] != '\t') p++;
+            int64_t cl = p - cs; if (cl > 127) cl = 127;
+            if (cl > 0) mm_copy(cols[nc], 256, b + cs, cl);
+            cols[nc][cl] = 0; nc++;
+            if (p >= le) break;
+            p++;
+        }
+        if (nc < 4 || tx_eqz(cols[0], "batch")) continue;
+        int idx = find_b(cols[0]);
+        if (idx >= 0 && !tx_eqz(cols[3], "UNMEASURED")) g_b[idx].p95_ms = atol(cols[3]);
+    }
+    mm_free(b);
+    return 0;
+}
+
+static int load_extra(const char *path) {
+    if (!path || !path[0] || sy_exists(path) != 1) return 0;
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 2 << 20) || !b) return -1;
+    int64_t pos = 0;
+    while (pos < n) {
+        int64_t ls = pos; while (pos < n && b[pos] != '\n') pos++;
+        int64_t le = pos; if (pos < n) pos++;
+        if (le > ls && b[le - 1] == '\r') le--;
+        if (le <= ls || b[ls] == '#') continue;
+        char cols[3][256]; int nc = 0; int64_t p = ls;
+        while (nc < 3 && p <= le) {
+            int64_t cs = p; while (p < le && b[p] != '\t') p++;
+            int64_t cl = p - cs; if (cl > 255) cl = 255;
+            if (cl > 0) mm_copy(cols[nc], 256, b + cs, cl);
+            cols[nc][cl] = 0; nc++;
+            if (p >= le) break;
+            p++;
+        }
+        if (nc < 2 || tx_eqz(cols[0], "batch")) continue;
+        if (!valid_rel_cx(cols[1])) {
+            mm_free(b);
+            fprintf(stderr, "PREWARM_PLAN\tREFUSE\treason=invalid-prewarm-entry\tpath=%s\n", cols[1]);
+            return -1;
+        }
+        const char *form = (nc >= 3 && cols[2][0]) ? cols[2] : "run-rel";
+        if (!tx_eqz(form, "run-rel") && !tx_eqz(form, "explicit-run-rel") && !tx_eqz(form, "gen-compile-only")) {
+            mm_free(b);
+            fprintf(stderr, "PREWARM_PLAN\tREFUSE\treason=invalid-form\tform=%s\n", form);
+            return -1;
+        }
+        if (g_nex < 1024) {
+            cx_fmt(g_ex[g_nex].batch, sizeof g_ex[0].batch, "%s", cols[0]);
+            cx_fmt(g_ex[g_nex].entry, sizeof g_ex[0].entry, "%s", cols[1]);
+            cx_fmt(g_ex[g_nex].form, sizeof g_ex[0].form, "%s", form);
+            g_nex++;
+        }
+    }
+    mm_free(b);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *wpath = 0, *ipath = 0, *bpath = "tests/batches.tsv", *tpath = "build/batch-times.tsv", *epath = 0;
+    int max_entries = 60;
+    for (int i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--windows") && i + 1 < argc) wpath = argv[++i];
+        else if (tx_eqz(argv[i], "--ids-file") && i + 1 < argc) ipath = argv[++i];
+        else if (tx_eqz(argv[i], "--batches") && i + 1 < argc) bpath = argv[++i];
+        else if (tx_eqz(argv[i], "--times") && i + 1 < argc) tpath = argv[++i];
+        else if (tx_eqz(argv[i], "--extra") && i + 1 < argc) epath = argv[++i];
+        else if (tx_eqz(argv[i], "--max-entries") && i + 1 < argc) max_entries = atoi(argv[++i]);
+        else return 2;
+    }
+    if ((wpath && ipath) || (!wpath && !ipath)) {
+        fprintf(stderr, "PREWARM_PLAN\tREFUSE\treason=windows-ids-file-mutex\n");
+        return 2;
+    }
+    if (load_batches(bpath) || load_times(tpath) || load_extra(epath)) return 2;
+
+    if (wpath) {
+    unsigned char *wb = 0; int64_t wn = 0;
+    if (sy_read_file(wpath, &wb, &wn, 4 << 20) || !wb) return 2;
+    int64_t pos = 0;
+    while (pos < wn) {
+        int64_t ls = pos; while (pos < wn && wb[pos] != '\n') pos++;
+        int64_t le = pos; if (pos < wn) pos++;
+        if (le > ls && wb[le - 1] == '\r') le--;
+        if (le <= ls || wb[ls] == '#') continue;
+        char phase[64], ids[2048]; int nc = 0; int64_t p = ls;
+        phase[0] = ids[0] = 0;
+        while (nc < 5 && p <= le) {
+            int64_t cs = p; while (p < le && wb[p] != '\t') p++;
+            int64_t cl = p - cs;
+            if (nc == 2 && cl < 63) { mm_copy(phase, sizeof phase, wb + cs, cl); phase[cl] = 0; }
+            else if (nc == 4 && cl < 2047) { mm_copy(ids, sizeof ids, wb + cs, cl); ids[cl] = 0; }
+            nc++; if (p >= le) break; p++;
+        }
+        if (nc < 5 || !(tx_eqz(phase, "heavy") || tx_eqz(phase, "long") || tx_eqz(phase, "near-bound-warm"))) continue;
+        char *cur = ids;
+        while (*cur) {
+            char *cm = strchr(cur, ','); if (cm) *cm = 0;
+            int idx = find_b(cur);
+            if (idx >= 0) g_b[idx].in_plan = 1;
+            if (!cm) break;
+            cur = cm + 1;
+        }
+    }
+    mm_free(wb);
+    } else {
+    unsigned char *ib = 0; int64_t in_n = 0;
+    if (sy_read_file(ipath, &ib, &in_n, 2 << 20) || !ib) return 2;
+    int64_t pos = 0;
+    while (pos < in_n) {
+        int64_t ls = pos; while (pos < in_n && ib[pos] != '\n') pos++;
+        int64_t le = pos; if (pos < in_n) pos++;
+        if (le > ls && ib[le - 1] == '\r') le--;
+        if (le <= ls || ib[ls] == '#') continue;
+        char id[128];
+        long cl = (long)(le - ls); if (cl > 127) cl = 127;
+        mm_copy(id, sizeof id, ib + ls, cl); id[cl] = 0;
+        int idx = find_b(id);
+        if (idx >= 0) g_b[idx].in_plan = 1;
+    }
+    mm_free(ib);
+    }
+
+    int order[2048], nord = 0;
+    for (int i = 0; i < g_nb; i++) if (g_b[i].in_plan) order[nord++] = i;
+    for (int i = 1; i < nord; i++) {
+        int v = order[i], j = i - 1;
+        long hv = g_b[v].budget_ms - g_b[v].p95_ms;
+        while (j >= 0 && (g_b[order[j]].budget_ms - g_b[order[j]].p95_ms) > hv) {
+            order[j + 1] = order[j]; j--;
+        }
+        order[j + 1] = v;
+    }
+
+    int emitted = 0;
+    for (int oi = 0; oi < nord && emitted < max_entries; oi++) {
+        PwBatch *b = &g_b[order[oi]];
+        long h = b->budget_ms - b->p95_ms;
+        if (valid_rel_cx(b->entry) && !seen_entry(b->entry)) {
+            printf("PREWARM_ENTRY\t%s\theadroom_ms=%ld\tbatch=%s\tform=source-abs\theaders=-\n", b->entry, h, b->id);
+            emitted++;
+        }
+        for (int ei = 0; ei < g_nex && emitted < max_entries; ei++) {
+            if (tx_eqz(g_ex[ei].batch, b->id) && !seen_entry(g_ex[ei].entry)) {
+                printf("PREWARM_ENTRY\t%s\theadroom_ms=%ld\tbatch=%s\tform=%s\theaders=-\n",
+                       g_ex[ei].entry, h, b->id, g_ex[ei].form);
+                emitted++;
+            }
+        }
+    }
+    printf("PREWARM_PLAN\temitted=%d\tcandidates=%d\tscope=run-cache-only-not-a-test-result\n", emitted, nord);
+    return 0;
+}
