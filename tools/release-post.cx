@@ -6,6 +6,7 @@
  *       [--chain-dir DIR] [--prerun-dir DIR] [--backup-dir DIR]
  *       [--state-file PATH] [--cleanup-doc PATH] [--gh-bin CMD] [--smoke-cmd CMD] [--pgrep-pat PAT]
  *       [--chain-bin CMD] [--metrics-bin CMD] [--day-bin CMD] [--install-bin CMD]
+ *       [--integrator OWNER] (or UNISACC_INTEGRATOR for the live freeze owner)
  *       [--install-root DIR] [--layout DIR | --ape PATH] [--ape-sha SHA] [--mutant-dry-write]
  *
  * Orchestrates only: mark-version-seq / backup-evidence live in release-chain.cx;
@@ -15,6 +16,7 @@
  * under tools/bound 55. Re-run skips DONE steps only after verifying live resources for side-effect steps.
  * Step 5 (root-upgrade) runs by default under --execute; skipping requires --no-root-upgrade REASON
  * (no control/tab/newline; writes SKIPPED state, never DONE, exits BLOCKED:root-upgrade).
+ * The current root must pass the read-only tool-index freshness check before installation.
  * Step 6 prints cleanup cmds only. Step 7 prints rearrange-patch apply cmds only.
  * Step 8 (thaw-freeze / `thaw`) verifies exact Y2 40-hex commit, version release SHA, and
  * `cx tools/root-current.cx -- --no-candidate-ahead` before atomically thawing build/freeze.tsv.
@@ -44,6 +46,7 @@ static char g_layout[900];
 static char g_install_root[900], g_ape[900], g_ape_sha[80], g_cleanup_doc[1100];
 static char g_no_root_up_reason[256], g_gh_bin[256], g_smoke_cmd[900], g_pgrep_pat[256];
 static int g_dry, g_exec, g_root_up, g_step_only, g_mutant_dry_write;
+static const char *g_integrator;
 static int g_done[RP_STEPS + 1], g_step_skipped[RP_STEPS + 1];
 static char g_step_state[RP_STEPS + 1][32], g_step_detail[RP_STEPS + 1][200];
 
@@ -375,15 +378,67 @@ static int step_index_seal(void) {
     return 0;
 }
 
+/* Match the active freeze before mark-version-seq writes, not after its commit fails. */
+static int rp_mark_owner(char owner[64]) {
+    char path[1200], key[64];
+    if (cx_fmt(path, sizeof path, "%s/build/freeze.tsv", g_repo) ||
+        cx_fmt(key, sizeof key, "%s-FREEZE", g_ver)) return -1;
+    int exists = sy_exists(path);
+    if (exists <= 0) return exists;
+    size_t n;
+    char *body = cx_read(path, &n);
+    if (!body) return -1;
+    int result = 0;
+    for (long at = 0; at < (long)n;) {
+        const char *row = body + at;
+        long len = tx_chr(row, (long)n - at, '\n');
+        if (len < 0) len = (long)n - at;
+        at += len + 1;
+        if (len && row[len-1] == '\r') len--;
+        if (!len || row[0] == '#') continue;
+        long o[5], l[5], extra, extra_len;
+        result = -1;
+        for (int j = 0; j < 5; j++)
+            if (tx_field(row, len, '\t', j, &o[j], &l[j]) || !l[j]) goto done;
+        if (!tx_field(row, len, '\t', 5, &extra, &extra_len) ||
+            l[2] >= 64 || l[3] > 18) break;
+        long deadline = 0;
+        for (long j = 0; j < l[3]; j++) {
+            char c = row[o[3] + j];
+            if (c < '0' || c > '9') goto done;
+            deadline = 10 * deadline + c - '0';
+        }
+        if (deadline <= sy_wall_s()) { result = 0; break; }
+        if (!tx_same(row + o[0], l[0], key, strlen(key))) break;
+        mm_copy(owner, 64, row + o[2], l[2]);
+        owner[l[2]] = 0;
+        if (strspn(owner, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != (size_t)l[2])
+            break;
+        result = g_integrator && tx_eqz(g_integrator, owner) ? 1 : -1;
+        break;
+    }
+done:
+    mm_free(body);
+    return result;
+}
+
 static int step_mark_version_seq(void) {
     char cmd[2000], out[1 << 15]; int rc;
+    char owner[64];
+    int auth = g_exec ? rp_mark_owner(owner) : 0;
+    if (auth < 0) {
+        post_step(2, "FAIL", "mark-version-seq-freeze-owner: set --integrator OWNER or UNISACC_INTEGRATOR to match build/freeze.tsv");
+        return 1;
+    }
     if (cx_fmt(cmd, sizeof cmd, "%s mark-version-seq --version %s --repo %s --dry",
                g_chain_bin, g_ver, g_repo)) return -1;
     rc = run_bound("rp-mark-dry", cmd, out, (int)sizeof out);
     if (rc != 0) { post_step(2, "FAIL", "mark-version-seq-dry"); return 1; }
     if (!g_exec) { post_step(2, "OK", "mark-version-seq-dry-only"); return 0; }
-    if (cx_fmt(cmd, sizeof cmd, "%s mark-version-seq --version %s --repo %s --commit",
-               g_chain_bin, g_ver, g_repo)) return -1;
+    char scope[180] = "";
+    if (auth && cx_fmt(scope, sizeof scope, "env UNISACC_INTEGRATOR=%s DEVSVC_OWNER=%s ", owner, owner)) return -1;
+    if (cx_fmt(cmd, sizeof cmd, "%s%s mark-version-seq --version %s --repo %s --commit",
+               scope, g_chain_bin, g_ver, g_repo)) return -1;
     rc = run_bound("rp-mark-commit", cmd, out, (int)sizeof out);
     if (rc != 0) { post_step(2, "FAIL", "mark-version-seq-commit"); return 1; }
     post_step(2, "OK", "mark-version-seq-commit-no-push");
@@ -503,6 +558,15 @@ static int step_root_upgrade(void) {
             post_step(5, "FAIL", "inflight-probe-failed");
             return 1;
         }
+    }
+
+    char tix[1100], index_check[3400];
+    if (strchr(root_com, '\'') || strchr(g_repo, '\'') ||
+        cx_fmt(tix, sizeof tix, "%s/tools/tool-index.cx", g_repo) || sy_exists(tix) != 1 ||
+        cx_fmt(index_check, sizeof index_check, "sh '%s' '%s' -- --check --root '%s'", root_com, tix, g_repo) ||
+        run_bound("rp-tool-index-preinstall", index_check, out, (int)sizeof out) != 0) {
+        post_step(5, "FAIL", "tool-index-not-fresh: run tool-index.cx -- --write before root-upgrade");
+        return 1;
     }
 
     char ape_use[1100], dl_dir[1024], got_sha[65];
@@ -652,13 +716,8 @@ static int step_root_upgrade(void) {
             qsmk[qi] = 0;
             if (cx_fmt(scmd, sizeof scmd, "sh -c '%s'", qsmk) ||
                 run_bound("rp-smoke", scmd, out, (int)sizeof out) != 0) v_ok = 0;
-        } else {
-            char tix[1100];
-            if (cx_fmt(tix, sizeof tix, "%s/tools/tool-index.cx", g_repo) || sy_exists(tix) != 1 ||
-                cx_fmt(cmd, sizeof cmd, "sh '%s' '%s' -- --check --root '%s'", root_com, tix, g_repo) ||
-                run_bound("rp-smoke", cmd, out, (int)sizeof out) != 0) {
-                v_ok = 0;
-            }
+        } else if (run_bound("rp-smoke", index_check, out, (int)sizeof out) != 0) {
+            v_ok = 0;
         }
     }
     if (!v_ok) {
@@ -1092,6 +1151,7 @@ int main(int argc, char **argv) {
     g_layout[0] = 0;
     g_install_root[0] = g_ape[0] = g_ape_sha[0] = g_cleanup_doc[0] = 0;
     g_no_root_up_reason[0] = g_smoke_cmd[0] = 0;
+    g_integrator = sy_env("UNISACC_INTEGRATOR");
     cx_fmt(g_gh_bin, sizeof g_gh_bin, "gh");
     cx_fmt(g_pgrep_pat, sizeof g_pgrep_pat, "tools/(candidate-chain|prerun-drive|release-build|kernel-build|selfhost)\\.cx");
     if (argc < 2) return die_usage("need plan|run|thaw");
@@ -1110,6 +1170,7 @@ int main(int argc, char **argv) {
             if (cx_fmt(g_no_root_up_reason, sizeof g_no_root_up_reason, "%s", argv[++a])) return 2;
         }
         else if (tx_eqz(argv[a], "--gh-bin") && a + 1 < argc) { if (cx_fmt(g_gh_bin, sizeof g_gh_bin, "%s", argv[++a])) return 2; }
+        else if (tx_eqz(argv[a], "--integrator") && a + 1 < argc) g_integrator = argv[++a];
         else if (tx_eqz(argv[a], "--smoke-cmd") && a + 1 < argc) { if (cx_fmt(g_smoke_cmd, sizeof g_smoke_cmd, "%s", argv[++a])) return 2; }
         else if (tx_eqz(argv[a], "--pgrep-pat") && a + 1 < argc) { if (cx_fmt(g_pgrep_pat, sizeof g_pgrep_pat, "%s", argv[++a])) return 2; }
         else if (tx_eqz(argv[a], "--mutant-dry-write")) g_mutant_dry_write = 1;

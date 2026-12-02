@@ -221,7 +221,9 @@ static int seed_chain(void) {
         sy_copy(tx_prefix(self, tx_len(self, sizeof self), "/memfd:", 7) ? "/proc/self/exe" : self, image, 0700) ||
         cx_fmt(script, sizeof script,
                "#!/bin/sh\ncase \"$1\" in\n backup-evidence) exec '%s' --fixture-backup \"$@\";;\n"
-               " mark-version-seq) exit 0;;\n *) exit 2;;\nesac\n", image) ||
+               " mark-version-seq) case \" $* \" in *' --commit '*)"
+               " printf '%s\\n' \"${UNISACC_INTEGRATOR-}/${DEVSVC_OWNER-}\" > \"${0%%/*}/mark-owner\";; esac;;\n"
+               " *) exit 2;;\nesac\n", image, "%s") ||
         sy_write_atomic(chain, script, tx_len(script, sizeof script), 0700) ||
         cx_fmt(dir, sizeof dir, "%s/ape-final", cdir) || sy_mkdir_all(dir, 0700)) return 2;
     for (int i = 0; i < 7; i++) {
@@ -259,6 +261,7 @@ static int seed_ok_bins(void) {
         "fi\n"
         "if [ \"$RB\" = \"1\" ]; then echo \"INSTALL_APE\\tROLLBACK_DRYRUN\\t$CUR\"; exit 0; fi\n"
         "if [ \"$WR\" = \"1\" ]; then\n"
+        "  printf called > \"$R/install-write-called\"\n"
         "  APE=\"$1\"; SHA=\"$2\"\n"
         "  [ -f \"$R/unisacc.com\" ] && cp \"$R/unisacc.com\" \"$R/unisacc.com.bak\"\n"
         "  [ -f \"$R/unisacc.com.ape.sha256\" ] && cp \"$R/unisacc.com.ape.sha256\" \"$R/unisacc.com.ape.sha256.bak\"\n"
@@ -333,7 +336,8 @@ int main(int argc, char **argv) {
 
     if (cx_fmt(cmd, sizeof cmd,
         "set -e; mkdir -p '%s/release' '%s/tools'; "
-        "printf '#!/bin/sh\\nif [ \"$1\" = \"--version\" ]; then echo \"unisacc 9.9.8\"; exit 0; fi\\n' > '%s'; chmod 700 '%s'; "
+        "printf '#!/bin/sh\\nif [ \"$1\" = \"--version\" ]; then echo \"unisacc 9.9.8\"; exit 0; fi\\n"
+        "if [ \"$2 $3\" = \"-- --check\" ] && [ -e \"$5/stale-tool-index\" ]; then exit 13; fi\\nexit 0\\n' > '%s'; chmod 700 '%s'; "
         "printf '#!/bin/sh\\nif [ \"$1\" = \"--version\" ]; then echo \"unisacc 9.9.9\"; exit 0; fi\\n"
         "if [ \"$1 $2 $3\" = \"tools/product-map-query.cx -- --refresh\" ]; then "
         "printf refreshed > build/product-map.tsv && echo \"PRODUCT_MAP_QUERY_REFRESH OK changed=1 sha=fixture\"; exit $?; fi\\nexit 0\\n' > '%s'; chmod 700 '%s'; "
@@ -383,7 +387,7 @@ int main(int argc, char **argv) {
         "GIT_AUTHOR_DATE='2026-11-26T10:00:00+0000' GIT_COMMITTER_DATE='2026-11-26T10:00:00+0000' "
         "git -C '%s' commit -q -m v999 && git -C '%s' tag v9.9.9 && "
         "git -C '%s' rev-parse HEAD > '%s/y2.txt' && "
-        "printf '# freeze\\n9.9.9-FREEZE\\t2026-11-26\\tfreeze-test\\n' > '%s/build/freeze.tsv'",
+        "printf '# freeze\\n' > '%s/build/freeze.tsv'",
         root, root, ev, root, ev, root, root, root, root, root, root, root, root, root, root, root, root, root, root, root)) return 2;
     ck(ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 20) == 0, "seed-git-freeze");
     {
@@ -396,6 +400,11 @@ int main(int argc, char **argv) {
     }
     if (cx_fmt(cmd, sizeof cmd, "printf 'exec-7-Y2-done\\tnow\\t-\\t%s\\tdone\\n' > '%s/INDEX.tsv'", real_y2, ev)) return 2;
     (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
+    char live_freeze_path[1100], live_freeze[256];
+    if (cx_fmt(live_freeze_path, sizeof live_freeze_path, "%s/build/freeze.tsv", root) ||
+        cx_fmt(live_freeze, sizeof live_freeze, "# freeze\n9.9.9-FREEZE\t%s\tfreeze-test\t%ld\tbuild/version-seq.tsv\n",
+               real_y2, sy_wall_s() + 3600) ||
+        cx_write(live_freeze_path, live_freeze, strlen(live_freeze))) return 2;
 
     if (!part_b) {
     rc = run_rp("plan --version 9.9.9");
@@ -418,6 +427,33 @@ int main(int argc, char **argv) {
     ck(rc != 0 && has("POST_ROOT_BACKUP_GATE\tFAIL") && has("POST_STEP\t5\troot-upgrade\tFAIL\tPOST_ROOT_BACKUP_GATE"),
        "stale-backup-gate-refused");
 
+    char marker[1100], stale_index[1100];
+    if (cx_fmt(marker, sizeof marker, "%s/mark-owner", root)) return 2;
+    rc = run_rp_raw("run --version 9.9.9 --execute --step 2 --integrator ''");
+    ck(rc != 0 && has("mark-version-seq-freeze-owner") && sy_exists(marker) == 0,
+       "missing-integrator-refuses-before-mark-commit");
+    rc = run_rp_raw("run --version 9.9.9 --execute --step 2 --integrator not-owner");
+    ck(rc != 0 && has("mark-version-seq-freeze-owner") && sy_exists(marker) == 0,
+       "wrong-integrator-refuses-before-mark-commit");
+    rc = run_rp_raw("run --version 9.9.9 --execute --step 2 --integrator freeze-test");
+    size_t mark_n = 0;
+    char *mark = cx_read(marker, &mark_n);
+    ck(rc == 0 && mark && tx_eqz(mark, "freeze-test/freeze-test\n"), "freeze-integrator-scoped-to-mark-commit");
+    mm_free(mark);
+    if (sy_exists(stf) == 1 && sy_unlink(stf)) return 2;
+
+    if (cx_fmt(marker, sizeof marker, "%s/install-write-called", root) ||
+        cx_fmt(stale_index, sizeof stale_index, "%s/stale-tool-index", root) ||
+        cx_write(stale_index, "stale\n", 6)) return 2;
+    rc = run_rp_raw("run --version 9.9.9 --execute --step 5 --smoke-cmd 'exit 0'");
+    ck(rc != 0 && has("tool-index-not-fresh") && sy_exists(marker) == 0 && !has("POST_ROOT_ROLLBACK"),
+       "stale-tool-index-refuses-before-install-even-with-custom-smoke");
+    if (sy_unlink(stale_index)) return 2;
+    if (argc == 2 && tx_eqz(argv[1], "--guards-only")) {
+        printf("CHECK_RELEASE_POST\tassertions=%d\tfailed=%d\n", ck_assertions(), ck_failures());
+        return ck_failures() ? 1 : 0;
+    }
+
     /* Execute default: auto-resolves + default tool-index smoke + upgrades + thaws */
     if (argc == 2 && tx_eqz(argv[1], "--product-map-only")) {
         char local_map[1100];
@@ -427,17 +463,16 @@ int main(int argc, char **argv) {
            sy_exists(local_map) == 1, "root-swap-refreshes-product-map-and-records-receipt");
         return ck_failures() ? 1 : 0;
     }
-    rc = run_rp_raw("run --version 9.9.9 --execute");
+    rc = run_rp_raw("run --version 9.9.9 --execute --integrator freeze-test");
     ck(rc == 0 && has("PRODUCT_MAP_QUERY_REFRESH OK changed=1 sha=fixture") &&
        has("POST_STEP\t5\troot-upgrade\tOK\troot-upgraded") && has("POST_STEP\t8\tthaw-freeze\tOK\tfreeze-row-thawed") && has("RELEASE_POST\tstatus=DONE"), "execute-default-upgrades");
 
     /* Forged 5<TAB>DONE when root is stale 9.9.8 MUST NOT skip Step 5 */
-    if (cx_fmt(cmd, sizeof cmd, "printf '# freeze\\n9.9.9-FREEZE\\t2026-11-26\\tfreeze-test\\n' > '%s/build/freeze.tsv'", root)) return 2;
-    (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
+    if (cx_write(live_freeze_path, live_freeze, strlen(live_freeze))) return 2;
     seed_root_files(ape998, "");
     if (cx_fmt(cmd, sizeof cmd, "printf '1\\tDONE\\tver=9.9.9\\n5\\tDONE\\tver=9.9.9\\n' > '%s'", stf)) return 2;
     (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
-    rc = run_rp_raw("run --version 9.9.9 --execute");
+    rc = run_rp_raw("run --version 9.9.9 --execute --integrator freeze-test");
     ck(rc == 0 && !has("POST_STEP\t5\troot-upgrade\tSKIP") && has("POST_STEP\t5\troot-upgrade\tOK\troot-upgraded"),
        "forged-state-5-done-does-not-skip-stale-root");
 
@@ -526,7 +561,7 @@ int main(int argc, char **argv) {
     if (cx_fmt(cmd, sizeof cmd, "mv '%s/tools/tool-index.cx' '%s/tools/tool-index.bak'", root, root)) return 2;
     (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
     rc = run_rp_raw("run --version 9.9.9 --execute --step 5");
-    ck(rc != 0 && has("POST_ROOT_ROLLBACK\t") && has("post-install-verify-rolled-back"), "missing-default-smoke-rolls-back");
+    ck(rc != 0 && has("tool-index-not-fresh") && !has("POST_ROOT_ROLLBACK"), "missing-tool-index-refuses-before-install");
     if (cx_fmt(cmd, sizeof cmd, "mv '%s/tools/tool-index.bak' '%s/tools/tool-index.cx'", root, root)) return 2;
     (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
 
@@ -758,11 +793,10 @@ int main(int argc, char **argv) {
     if (receipt_state < 0 || mirror_state < 0 ||
         (receipt_state == 1 && sy_unlink(backup_receipt)) ||
         (mirror_state == 1 && sy_unlink(backup_mirror))) return 2;
-    if (cx_fmt(cmd, sizeof cmd, "printf '# freeze\\n9.9.9-FREEZE\\t2026-11-26\\tfreeze-test\\n' > '%s/build/freeze.tsv'", root)) return 2;
-    (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
+    if (cx_write(live_freeze_path, live_freeze, strlen(live_freeze))) return 2;
     seed_root_files(ape998, "");
     sy_unlink(stf);
-    rc = run_rp_raw("run --version 9.9.9 --execute");
+    rc = run_rp_raw("run --version 9.9.9 --execute --integrator freeze-test");
     ck(rc == 0 && has("POST_STEP\t5\troot-upgrade\tOK\troot-upgraded") &&
        has("POST_STEP\t8\tthaw-freeze\tOK\tfreeze-row-thawed") &&
        has("RELEASE_POST\tstatus=DONE"), "full-e2e-upgrade-then-thaw");
@@ -778,12 +812,11 @@ int main(int argc, char **argv) {
         char mdir[1100];
 
         /* Mutant 1: disable default g_root_up */
-        if (cx_fmt(cmd, sizeof cmd, "printf '# freeze\\n9.9.9-FREEZE\\t2026-11-26\\tfreeze-test\\n' > '%s/build/freeze.tsv'", root)) return 2;
-        (void)ckk_sh_t("check-release-post", cmd, out, (int)sizeof out, 10);
+        if (cx_write(live_freeze_path, live_freeze, strlen(live_freeze))) return 2;
         seed_root_files(ape998, "");
         sy_unlink(stf);
         if (prepare_alt_rp_tree("disable-root-up", "g_dry = 0; g_exec = 0; g_root_up = 1;", "g_dry = 0; g_exec = 0; g_root_up = 0;", mdir, sizeof mdir) == 0) {
-            rc = run_rp_in(mdir, "run --version 9.9.9 --execute");
+            rc = run_rp_in(mdir, "run --version 9.9.9 --execute --integrator freeze-test");
             int rc_step5_blk = (rc != 0 && has("POST_STEP\t5\troot-upgrade\tSKIPPED") && has("BLOCKED:root-upgrade"));
             ck(rc_step5_blk && pred_thaw_stale_refused(cwd) && pred_thaw_stale_refused(mdir),
                "mutant-disable-default-root-up-blocks-thaw-e2e");
@@ -792,7 +825,7 @@ int main(int argc, char **argv) {
         /* Mutant 2: SKIPPED wrongly sets DONE on Step 5 */
         sy_unlink(stf);
         if (prepare_alt_rp_tree("skip-marks-done", "if (rc == 0 && !g_step_skipped[n] && g_exec) {", "if (rc >= 0 && g_exec) {", mdir, sizeof mdir) == 0) {
-            rc = run_rp_in(mdir, "run --version 9.9.9 --execute --no-root-upgrade defer-reason");
+            rc = run_rp_in(mdir, "run --version 9.9.9 --execute --no-root-upgrade defer-reason --integrator freeze-test");
             int rc_skip_blk = (rc != 0 && has("POST_STEP\t5\troot-upgrade\tSKIPPED") && has("BLOCKED:root-upgrade"));
             ck(rc_skip_blk && pred_thaw_stale_refused(cwd) && pred_thaw_stale_refused(mdir),
                "mutant-skip-marks-done-still-blocks-thaw");
