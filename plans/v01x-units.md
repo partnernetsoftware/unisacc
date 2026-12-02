@@ -149,3 +149,7 @@
 | V17-MIG-E | v0.1.17 | tiers、守卫说明、名册与迁移集成顺序 | cdx | w/cdx | DONE | - | 92dcefb19 |
 | V17-cc-integrator | v0.1.17 | cc takes over integration and the 0.1.17 plan dispatch (plan plans/v0.1.17.md) | cc | v/cc | DONE | - | bdd31ab20 |
 | V17-lane-manifest-shape-gate | v0.1.18 | lane staged-manifest shape gate shares field validation with the official registration (a bad row such as budget 0 slips through today); found by cdx-c work-not-shipped review | cdx-devsvc | w/cdx-devsvc | DEFERRED | cc 裁定延至 v0.1.18：cdx-devsvc QUEUED 未落地 | - |
+| V18-limits-90s | v0.1.18 | 时限读表、漏改检查工具 limit-family | agy-cage | w/agy-cage | DOING | - | - |
+| V18-prerun-step2 | v0.1.18 | 预跑域时限读表与公开前读回检查 | ompcdx1 | w/ompcdx1 | DOING | - | - |
+| V18-plan-unmeasured | v0.1.18 | 计划内缺材料批次单列与阈值对 | ompcdx2 | w/ompcdx2 | DOING | - | - |
+| V18-devsvc-split | v0.1.18 | devsvc 按程序拆分与解冻后合并修复 | cdx-devsvc | w/cdx-devsvc | DOING | - | - |
