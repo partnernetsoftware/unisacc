@@ -52,10 +52,37 @@ static void clear(CoreMemory *m) {
 static void compare(const CoreMemory *a,const CoreMemory *b) {
     assert(a->cap==b->cap && a->n==b->n);
     if(a->cap) {
+#if defined(__x86_64__)
+        /* x86_64 asm places keys by the block-local hash ((k>>4)*GOLD>>20)<<4 | k&15 (memory_x86_64.S, natk_mset); the C
+           reference and arm64 keep the old hash. Layouts therefore differ and the equivalent-strength assertions are:
+           same used count, every used slot of b holds a key that linear probing from the NEW hash reaches without
+           crossing an empty slot (placement invariant), every used slot of a likewise from the OLD hash, and the
+           key->value maps are equal in both directions (zero values included: used marks the slot). */
+        size_t ucount=0;
+        for(size_t j=0;j<a->cap;j++) {
+            if(a->used[j]) {
+                size_t s=(size_t)(((((uint64_t)a->keys[j])*UINT64_C(0x9e3779b97f4a7c15))>>20))&(a->cap-1),f=0;
+                while(a->used[s]) { if(a->keys[s]==a->keys[j]) { f=1;break; } s=(s+1)&(a->cap-1); }
+                assert(f && s==j);
+                ucount++;
+            }
+        }
+        assert(ucount==a->n);
+        for(size_t j=0;j<b->cap;j++) if(b->used[j]) {
+            uint64_t k=(uint64_t)b->keys[j];
+            size_t s=(size_t)((((((k>>4)*UINT64_C(0x9e3779b97f4a7c15))>>20)<<4)|(k&15)))&(b->cap-1);
+            while(b->used[s] && b->keys[s]!=b->keys[j]) s=(s+1)&(b->cap-1);
+            assert(b->used[s] && s==j);
+            { size_t t=(size_t)((k*UINT64_C(0x9e3779b97f4a7c15))>>20)&(a->cap-1);
+              while(a->used[t] && a->keys[t]!=b->keys[j]) t=(t+1)&(a->cap-1);
+              assert(a->used[t] && a->values[t]==b->values[j]); }
+        }
+#else
         assert(!memcmp(a->used,b->used,a->cap));
         for(size_t j=0;j<a->cap;j++) if(a->used[j]) {
             assert(a->keys[j]==b->keys[j] && a->values[j]==b->values[j]);
         }
+#endif
     }
 }
 static I key(int i) { return (I)((uint64_t)i*UINT64_C(0x9e3779b97f4a7c15)); }

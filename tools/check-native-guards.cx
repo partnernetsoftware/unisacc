@@ -1,0 +1,495 @@
+/* tools/check-native-guards.cx -- guard-path check of the x86_64 native translation and the asm engine fast paths.
+ *   cx tools/check-native-guards.cx           (cwd = tree root)
+ * Why: the shipped corpus never reaches several fast-path guards (OSEL test in natk_out, buffer-full tests of OUT/COPY/SPAN,
+ * the translated A64/A64I operations, jump-threaded empty edges, step accounting near a fast path, partly translated
+ * models). Mutants that drop such a guard stay EQUAL on the product corpus. This check builds tiny network models that
+ * reach them, translates them with tools/native-gen.cx, builds a private test kernel through tools/kernel-route.cx
+ * (--asm-dir; run_x86_64.S gets NATK_COUNT) and runs every case three ways:
+ *   native  the translated model through the test kernel (entry proved by the NATK_COUNT records)
+ *   interp  the same kernel with nrg+1 (translated-model lookup misses, so the model is interpreted)
+ *   ref     the pure CX reference engine (core.execute), independent of every assembly file
+ * and compares the complete result: rc, step count, refusal reason, output bytes, error bytes.
+ * Assertions (PASS/FAIL, exit 1 on a FAIL, 2 on a setup refusal): gen, kernel, native-entered, interp-not-entered,
+ * count-steps, native==ref, interp==ref, native==interp, corpus-size.
+ * Mutants: CHECK_NATIVE_GUARDS_ASM=DIR uses DIR (a private copy of exec/c/asm with one guard removed) instead of
+ * exec/c/asm; CHECK_NATIVE_GUARDS_GEN=FILE.cx uses a private mutant of tools/native-gen.cx (a path inside the tree, so its
+ * `use` lines resolve); CHECK_NATIVE_GUARDS_CONSTRUCTOR=ABS_LAUNCHER replaces ./unisacc.com. Nothing is written inside the tree.
+ * Not covered here, by construction: a SPAN/SPAN2 source that overlaps its destination and attribute arrays that
+ * overlap at an offset are unreachable through core_run: frame bytes are the caller input, a blob copy (core_blob_add
+ * mallocs) or the SWAP copy, and the out/err/scratch buffers are separate allocations (see the report in the commit). */
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.sessionroot
+#pragma cx use runtime.codec
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use cxlib.envcompat
+
+static int failed;
+static void ck(int ok, const char *name) { printf("%s\t%s\n", ok ? "PASS" : "FAIL", name); fflush(stdout); if (!ok) failed++; }
+static void die(const char *s) { fprintf(stderr, "check-native-guards: REFUSE %s\n", s); exit(2); }
+
+/* ---------------- opcodes (core.h enum order) and arities ---------------- */
+static const int AR[57] = {0,1,1,2,2,4,4,2,2,1,3,3,1,1,0,0,1,1,2,0,0,1,2,2,3,0,1,1,1,1,0,3,3,1,1,2,0,0,1,2,1,1,1,1,2,1,1,1,0,0,1,4,4,2,2,1,2};
+#define ADV "0 "
+#define MARK "1 "
+#define LDI "3 "
+#define ALU "5 "
+#define ALUI "6 "
+#define CMP "7 "
+#define CMPI "8 "
+#define LDX "10 "
+#define STX "11 "
+#define OUT "12 "
+#define OUTW "13 "
+#define COPY "14 "
+#define COPYT "15 "
+#define SPAN "16 "
+#define SPANT "17 "
+#define SPAN2 "18 "
+#define OLAST "19 "
+#define ODROP "20 "
+#define OLEN "21 "
+#define ORES "23 "
+#define OCLR "25 "
+#define OSEL "26 "
+#define SETOT "27 "
+#define XATTR "28 "
+#define PUSH "29 "
+#define POP "30 "
+#define INTERN "31 "
+#define BLOBSAVE "32 "
+#define INPUSH "33 "
+#define INPOP "36 "
+#define SBCLR "37 "
+#define SBOUT "38 "
+#define SBSPAN "39 "
+#define SBINTERN "41 "
+#define SBSAVE "42 "
+#define SWAP "48 "
+#define ACCEPT "49 "
+#define REJECT "50 "
+#define A64 "51 "
+#define A64I "52 "
+#define C64 "53 "
+#define C64U "54 "
+#define INC "55 "
+
+/* ---------------- model builder: network models in the text form cxmd_decode reads ---------------- */
+#define MS 12
+#define MQ 600
+typedef struct { int mode, np, base_n, base_q, k[300], n[300], q[300]; } St;
+typedef struct { char name[16]; int ns, nq, nrg, start; char *qt[MQ]; St st[MS]; } Mdl;
+static int qcount(const char *ops) {
+    int n = 0; const char *p = ops;
+    while (*p) { char *e; long op = strtol(p, &e, 10); long j; if (e == p) break; if (op < 0 || op > 56) die("opcode"); p = e; n++; for (j = 0; j < AR[op]; j++) { strtol(p, &e, 10); if (e == p) die("operand"); p = e; } }
+    return n;
+}
+static int Q(Mdl *m, const char *ops) {
+    char b[8192]; int n = qcount(ops);
+    if (m->nq >= MQ) die("sequence capacity");
+    cx_fmt(b, sizeof b, "Q %d %s\n", n, ops); m->qt[m->nq] = strdup(b);
+    return m->nq++;
+}
+static void base(Mdl *m, int s, int mode, int bn, int bq) { m->st[s].mode = mode; m->st[s].base_n = bn; m->st[s].base_q = bq; }
+/* edge for the key range [key,key+1) in ascending insertion order of keys (sorted insert) */
+static void pt(Mdl *m, int s, int key, int nx, int sq) {
+    St *t = &m->st[s]; int i = t->np;
+    if (i >= 300) die("edge capacity");
+    while (i > 0 && t->k[i - 1] > key) { t->k[i] = t->k[i - 1]; t->n[i] = t->n[i - 1]; t->q[i] = t->q[i - 1]; i--; }
+    if (i > 0 && t->k[i - 1] == key) die("duplicate key");
+    t->k[i] = key; t->n[i] = nx; t->q[i] = sq; t->np++;
+}
+static void emit_model(const Mdl *m, np_buf *b) {
+    int s, i; char t[256];
+    cx_fmt(t, sizeof t, "N %d %d %d 1 %d %d\nS 6f6b\n", m->ns, m->nq, m->nrg, m->start, m->ns - 1); np_puts(b, t);
+    for (i = 0; i < m->nq; i++) np_puts(b, m->qt[i]);
+    for (s = 0; s < m->ns; s++) {
+        const St *x = &m->st[s]; int rk[700], rn[700], rq[700], nr = 0, end = -1;
+        for (i = 0; i < x->np; i++) {
+            if (end >= 0 && end != x->k[i]) { rk[nr] = end; rn[nr] = x->base_n; rq[nr] = x->base_q; nr++; }
+            rk[nr] = x->k[i]; rn[nr] = x->n[i]; rq[nr] = x->q[i]; nr++; end = x->k[i] + 1;
+        }
+        if (end >= 0 && end <= 256) { rk[nr] = end; rn[nr] = x->base_n; rq[nr] = x->base_q; nr++; }
+        cx_fmt(t, sizeof t, "H %d 0 256 %d %d %d\n", x->mode, nr, x->base_n, x->base_q); np_puts(b, t);
+        { int pn = x->base_n, pq = x->base_q;
+          for (i = 0; i < nr; i++) { cx_fmt(t, sizeof t, " %d %d %d\n", rk[i], rn[i] - pn, rq[i] - pq); np_puts(b, t); pn = rn[i]; pq = rq[i]; } }
+    }
+}
+
+/* mixed model: s0 loop over letters, s1 second loop, s2/s3 empty-edge chain, s4 empty self loop.
+   Every letter consumes one input byte and one step. Output letters are themselves program letters, so SWAP replays them. */
+static int mix_variant;   /* 0: the registered model; 1, 2: same ns/nq/nrg/start, one packed element differs (hash-miss models, never registered) */
+static void build_mixed(Mdl *m, const char *name, int nrg, int extra) {
+    int qE, qacc, c;
+    memset(m, 0, sizeof *m); cx_fmt(m->name, sizeof m->name, "%s", name); m->ns = 5; m->nrg = nrg; m->start = 0;
+    qE = Q(m, ""); qacc = Q(m, ACCEPT);
+    base(m, 0, 0, -1, 0);
+#define LET(ch, ops) pt(m, 0, (ch), 0, Q(m, ops))
+    LET('o', mix_variant == 1 ? OUT "112 " ADV : OUT "111 " ADV);   /* variant 1: one action-sequence operand differs */
+    LET('p', OUT "111 " OUT "97 " ADV);
+    LET('w', LDI "3 111 " OUTW "3 " ADV);
+    LET('c', XATTR "3 " OSEL "1 " OUTW "3 " OSEL "0 " COPY ADV);
+    LET('t', COPYT ADV);
+    LET('a', ADV);
+    LET('m', MARK "1 " ADV);
+    LET('n', MARK "2 " ADV);
+    LET('s', SPAN "1 " ADV);
+    LET('S', SPAN2 "1 2 " ADV);
+    LET('T', SPANT "1 " ADV);
+    LET('0', OSEL "0 " ADV);
+    LET('1', OSEL "1 " ADV);
+    LET('2', OSEL "2 " ADV);
+    LET('3', OSEL "3 " ADV);
+    LET('q', LDI "3 777 " SETOT "3 " ADV);
+    LET('x', OUT "88 " ADV);
+    LET('X', XATTR "3 " OUTW "3 " ADV);
+    LET('W', SWAP);
+    LET('Z', XATTR "3 " OSEL "1 " OUTW "3 " OSEL "0 " ADV);
+    LET('r', LDI "3 1031 " SETOT "3 " ADV);
+    LET('5', OUT "90 " ADV);
+    LET('u', OUT "54 " ADV);
+    LET('v', OUT "87 " ADV);
+    LET('6', LDI "6 1 " SPAN "6 " ADV);
+    LET('i', INTERN "4 1 2 " OUTW "4 " ADV);
+    LET('b', BLOBSAVE "5 1 2 " INPUSH "5 " ADV LDI "6 0 " SPAN "6 " COPY INPOP OUTW "5 " ADV);
+    LET('k', SBCLR SBOUT "75 " SBOUT "76 " SBSPAN "1 2 " SBSAVE "6 " OUTW "6 " SBINTERN "7 " OUTW "7 " ADV);
+    LET('l', OLEN "3 " OUTW "3 " ADV);
+    LET('d', ODROP ADV);
+    LET('e', OCLR ADV);
+    LET('f', INC "3 " OUTW "3 " ADV);
+    LET('y', OLAST ADV);
+    LET('E', ORES "4 3 " ADV);
+    LET('P', PUSH "5 " PUSH "6 " POP PUSH "300 " ADV);
+    LET('M', MARK "8 " STX "8 0 8 " LDX "3 8 0 " OUTW "3 " ADV);
+    LET('N', MARK "8 " A64I "2 9 8 -7046029254386353131 " STX "9 0 8 " LDX "3 9 0 " OUTW "3 " ADV);
+    LET('g', LDI "3 5 " CMPI "3 5 " ADV);
+    LET('h', LDI "3 5 " CMPI "3 6 " ADV);
+    LET('G', LDI "3 9 " LDI "4 3 " CMP "3 4 " ADV);
+    LET('H', LDI "3 -1 " LDI "4 1 " C64 "3 4 " ADV);
+    LET('U', LDI "3 -1 " LDI "4 1 " C64U "3 4 " ADV);
+    LET('R', REJECT "0 ");
+    pt(m, 0, 'j', 2, qE);
+    pt(m, 0, 'z', 4, qE);
+    pt(m, 0, '|', mix_variant == 2 ? 0 : 1, Q(m, OUT "124 " ADV));   /* variant 2: one next state differs */
+    pt(m, 0, 256, 0, qacc);
+    base(m, 1, 0, -1, 0);
+    pt(m, 1, 'u', 1, Q(m, OUT "117 " ADV));
+    pt(m, 1, 'v', 1, Q(m, COPY ADV));
+    pt(m, 1, '/', 0, Q(m, OUT "47 " ADV));
+    pt(m, 1, 256, 0, qacc);
+    base(m, 2, 2, 3, Q(m, OUT "106 "));
+    pt(m, 2, 1, 3, qE);
+    base(m, 3, 2, 0, Q(m, OUT "74 " ADV));
+    pt(m, 3, 1, 0, Q(m, ADV));
+    base(m, 4, 2, 4, qE);
+    for (c = 0; c < extra; c++) Q(m, ACCEPT);
+}
+static const char *VAL[10] = {"0","1","2","31","63","64","-1","-9223372036854775808","9223372036854775807","-2147483648"};
+static const char *IMM[7] = {"0","1","31","63","64","-1","-9223372036854775808"};
+static const int A64S[14] = {0,1,2,5,6,7,8,9,10,11,12,13,14,15};
+static const int A64IN[10] = {0,1,2,5,6,7,8,9,14,15};
+static const int ALUS[10] = {0,1,2,3,4,5,6,7,8,9};
+#define TAIL ADV OUTW "3 " A64I "15 3 3 8 " OUTW "3 " A64I "15 3 3 8 " OUTW "3 " A64I "15 3 3 8 " OUTW "3 " A64I "15 3 3 8 " \
+             OUTW "3 " A64I "15 3 3 8 " OUTW "3 " A64I "15 3 3 8 " OUTW "3 " A64I "15 3 3 8 " OUTW "3 "
+/* alu model: letters pick two operands, an operation class and an operation; the result and the zero flag are printed */
+static void build_alu(Mdl *m) {
+    int i, j, qE, qa, qb, qz, qZ, qo;
+    char b[600];
+    memset(m, 0, sizeof *m); cx_fmt(m->name, sizeof m->name, "alu"); m->ns = 9; m->nrg = 21; m->start = 0;
+    qE = Q(m, ""); qa = Q(m, ACCEPT);
+    base(m, 0, 0, -1, 0); base(m, 1, 0, -1, 0); base(m, 2, 0, -1, 0); base(m, 3, 0, -1, 0); base(m, 4, 0, -1, 0); base(m, 5, 0, -1, 0); base(m, 6, 0, -1, 0); base(m, 7, 0, -1, 0);
+    for (i = 0; i < 10; i++) { cx_fmt(b, sizeof b, LDI "1 %s " ADV, VAL[i]); pt(m, 0, 'A' + i, 1, Q(m, b)); cx_fmt(b, sizeof b, LDI "2 %s " ADV, VAL[i]); pt(m, 1, 'A' + i, 2, Q(m, b)); }
+    pt(m, 0, 256, 0, qa);
+    for (i = 0; i < 5; i++) pt(m, 2, 'a' + i, 3 + i, Q(m, ADV));
+    (void)qE;
+    for (i = 0; i < 14; i++) { cx_fmt(b, sizeof b, A64 "%d 3 1 2 " TAIL, A64S[i]); pt(m, 3, 'A' + i, 8, Q(m, b)); }
+    for (i = 0; i < 14; i++) for (j = 0; j < 7; j++) { cx_fmt(b, sizeof b, A64I "%d 3 1 %s " TAIL, A64S[i], IMM[j]); pt(m, 4, 33 + i * 7 + j, 8, Q(m, b)); }
+    for (i = 0; i < 10; i++) { cx_fmt(b, sizeof b, ALU "%d 3 1 2 " TAIL, ALUS[i]); pt(m, 5, 'A' + i, 8, Q(m, b)); }
+    for (i = 0; i < 10; i++) for (j = 0; j < 7; j++) { cx_fmt(b, sizeof b, ALUI "%d 3 1 %s " TAIL, ALUS[i], j == 6 ? "4294967297" : IMM[j]); pt(m, 6, 33 + i * 7 + j, 8, Q(m, b)); }
+    for (i = 0; i < 10; i++) for (j = 0; j < 10; j++) { cx_fmt(b, sizeof b, A64 "%d 3 1 2 " A64 "%d 3 3 2 " TAIL, A64IN[i], A64IN[j]); pt(m, 7, 33 + i * 10 + j, 8, Q(m, b)); }
+    qz = Q(m, OUT "122 "); qZ = Q(m, OUT "90 "); qo = Q(m, OUT "63 ");
+    (void)qo; base(m, 8, 2, 0, qz); pt(m, 8, 1, 0, qZ);
+}
+
+/* ---------------- cases ---------------- */
+typedef struct { char name[64]; char model[16]; unsigned char *in; int inn; long steps; } Case;
+static Case *cases; static int ncase, capcase;
+static void add(const char *model, const char *name, const unsigned char *in, int n, long steps) {
+    Case *c;
+    if (ncase == capcase) { capcase = capcase ? capcase * 2 : 256; cases = realloc(cases, sizeof(Case) * (size_t)capcase); if (!cases) die("memory"); }
+    c = &cases[ncase++]; cx_fmt(c->name, sizeof c->name, "%s", name); cx_fmt(c->model, sizeof c->model, "%s", model);
+    c->in = malloc((size_t)n + 1); if (!c->in) die("memory"); if (mm_copy(c->in, (long)n + 1, in, (long)n)) die("memory"); c->inn = n; c->steps = steps;
+}
+static void adds(const char *model, const char *name, const char *s, long steps) { add(model, name, (const unsigned char *)s, (int)strlen(s), steps); }
+static char *rep(const char *pre, char ch, int k, const char *post) {
+    size_t a = strlen(pre), z = strlen(post); char *r = malloc(a + (size_t)k + z + 1);
+    if (!r) die("memory");
+    if (mm_copy(r, (long)(a + k + z + 1), pre, (long)a) || mm_copy(r + a + k, (long)(z + 1), post, (long)z)) die("memory"); memset(r + a, ch, (size_t)k); r[a + k + z] = 0; return r;
+}
+#define BIGSTEPS 5000000L
+static void corpus_mixed(const char *model, const char *tag) {
+    char nm[64]; int i, j, k;
+    static const int fills[] = {0, 1, 2, 254, 255, 256, 257, 258, 510, 511, 512, 513, 514};
+    static const char paths[] = {'o', 'c', 't', 'w', 'p'};
+    /* every append path crossing the first and second capacity (OUT, COPY, COPYT, OUTW, two appends per letter) */
+    for (j = 0; j < 5; j++) for (i = 0; i < (int)(sizeof fills / sizeof *fills); i++) {
+        int n = paths[j] == 'p' ? fills[i] / 2 : fills[i]; char *s = rep("", paths[j], n, "");
+        cx_fmt(nm, sizeof nm, "%s.fill.%c.%d", tag, paths[j], fills[i]); adds(model, nm, s, BIGSTEPS); free(s);
+    }
+    /* the same into the error buffer (OSEL 1 sends OUT, COPY and SPAN there) */
+    for (j = 0; j < 3; j++) for (i = 0; i < 6; i++) {
+        static const int f[] = {255, 256, 257, 511, 512, 513}; char *s = rep("1", paths[j], f[i], "");
+        cx_fmt(nm, sizeof nm, "%s.errfill.%c.%d", tag, paths[j], f[i]); adds(model, nm, s, BIGSTEPS); free(s);
+    }
+    /* SPAN / SPAN2 / SPANT copying cnt bytes when len+cnt is just below, at and just above a capacity (256, 512) */
+    { static const int cnts[] = {1, 2, 3, 7, 8, 9, 17, 40}; static const char kind[] = {'s', 'S', 'T'};
+      for (k = 0; k < 3; k++) for (j = 0; j < (int)(sizeof cnts / sizeof *cnts); j++) for (i = -1; i <= 1; i++) {
+          int cap; for (cap = 256; cap <= 512; cap += 256) {
+              int cnt = cnts[j], pre = cap - cnt + i; char *s, *p1, *p2, *p3;
+              if (pre < 0) continue;
+              p1 = rep("", 'o', pre, ""); p2 = rep("m", 'a', cnt - 1, kind[k] == 's' ? "s" : kind[k] == 'S' ? "nS" : "T");
+              s = malloc(strlen(p1) + strlen(p2) + 8); cx_fmt(s, strlen(p1) + strlen(p2) + 8, "%s%s", p1, p2);
+              p3 = s; cx_fmt(nm, sizeof nm, "%s.span.%c.cnt%d.cap%d.%+d", tag, kind[k], cnt, cap, i);
+              adds(model, nm, p3, BIGSTEPS); free(p1); free(p2); free(s);
+          } } }
+    /* SPAN into the error buffer, reversed SPAN2 (empty), SPAN2 with r2 beyond the end, SPAN after an empty output */
+    adds(model, "mx.span.err", "1mooasaa", BIGSTEPS); adds(model, "mx.span2.rev", "nmaaSa", BIGSTEPS); adds(model, "mx.span.empty", "mas", BIGSTEPS);
+    { char *s = rep("m", 'o', 300, "s"); cx_fmt(nm, sizeof nm, "%s.span.big300", tag); adds(model, nm, s, BIGSTEPS); free(s);
+      s = rep("1m", 'o', 300, "s"); cx_fmt(nm, sizeof nm, "%s.span.err300", tag); adds(model, nm, s, BIGSTEPS); free(s);
+      s = rep("m", 'o', 700, "T"); cx_fmt(nm, sizeof nm, "%s.spant.big700", tag); adds(model, nm, s, BIGSTEPS); free(s); }
+    /* OSEL values 0..3 for OUT, OUTW, COPY, COPYT, SPAN; selectors mid-stream */
+    adds(model, "osel.all", "o1o2o3ow0c1c2c3c0t1t2t3tmaaas1maaas2maaas3maaas", BIGSTEPS);
+    adds(model, "osel.err", "1ow2ow3ow0oww", BIGSTEPS);
+    /* attributes: SETOT, SWAP, XATTR, COPY attribute path, replay of the swapped output */
+    adds(model, "attr.swap", "qxxoxWX", BIGSTEPS); adds(model, "attr.swap2", "qooxxWWX", BIGSTEPS); adds(model, "attr.copy", "qxcXcoWcXX", BIGSTEPS);
+    /* attributes copied by SPAN/SPANT/SPAN2 (and across the capacity), read back after SWAP: Z writes the attribute byte under the cursor to the error buffer */
+    adds(model, "attr.bulk.spant", "qomZZaTW", BIGSTEPS); adds(model, "attr.bulk.span", "qomZZasW", BIGSTEPS); adds(model, "attr.bulk.span2", "qomZZanSW", BIGSTEPS); adds(model, "attr.copy2", "qoccW", BIGSTEPS);
+    /* varying attributes at a nonzero SPAN offset: out "oZZUZW" gets attributes 0,9,7,9,9; the replay spans [1,3) with a bulk copy and a second SWAP exposes them */
+    adds(model, "attr.offset", "oq5r5qu5vW", BIGSTEPS); adds(model, "attr.offset2", "oq5r5qu5qu5vW", BIGSTEPS);
+    adds(model, "attr.spant", "qmZZaTW", BIGSTEPS); adds(model, "attr.span", "qmZZasW", BIGSTEPS); adds(model, "attr.span2", "qmZZanSW", BIGSTEPS);
+    { char *p = rep("q", 'o', 250, "m"), *s; char *z = rep("", 'Z', 300, "aTW"); s = malloc(strlen(p) + strlen(z) + 1); cx_fmt(s, strlen(p) + strlen(z) + 1, "%s%s", p, z); cx_fmt(nm, sizeof nm, "%s.attr.big", tag); adds(model, nm, s, BIGSTEPS); free(p); free(z); free(s); }
+    /* blobs, interning, scratch, stack, memory, comparisons, empty-edge chains, reject */
+    adds(model, "slow.blob", "mooanbmaiiK", BIGSTEPS); adds(model, "slow.intern", "mooaniiimaaniK", BIGSTEPS); adds(model, "slow.scratch", "mookKKb", BIGSTEPS);
+    adds(model, "slow.stack", "PPPPlf", BIGSTEPS);
+    { char *s = rep("", 'M', 300, "l"); cx_fmt(nm, sizeof nm, "%s.mem300", tag); adds(model, nm, s, BIGSTEPS); free(s);
+      { static const int mc[] = {1, 127, 128, 129, 255, 256, 257, 600, 3000}; for (i = 0; i < 9; i++) { s = rep("", 'N', mc[i], ""); cx_fmt(nm, sizeof nm, "%s.memhash.%d", tag, mc[i]); adds(model, nm, s, BIGSTEPS); free(s); } } }
+    adds(model, "cmp.mix", "gjhjGjHjUj", BIGSTEPS); adds(model, "thread.a", "jjjojj", BIGSTEPS); adds(model, "thread.b", "gjjohjjo", BIGSTEPS);
+    adds(model, "reject", "ooR", BIGSTEPS); adds(model, "refuse.byte", "oo\x01", BIGSTEPS); adds(model, "second.loop", "o|uvuv/ouv|v", BIGSTEPS);
+    adds(model, "misc.out", "ooodlyeEflo", BIGSTEPS);
+    /* step limit hit at every step of short programs that touch the fast paths */
+    { static const char *prog[] = {"o1o2o3ooc", "maaasmaaSnT", "jgjhjoz", "qxxWXoc", "oEflydeo", "ooMlMl", "|uv/o", "gjHjUjw"};
+      for (i = 0; i < (int)(sizeof prog / sizeof *prog); i++) for (j = 0; j <= (int)strlen(prog[i]) + 6; j++) {
+          long lim = j; cx_fmt(nm, sizeof nm, "%s.lim.%d.%d", tag, i, j); adds(model, nm, prog[i], lim); } }
+    adds(model, "inf.z", "oz", 4000); adds(model, "inf.jz", "ojz", 4000);
+    { int lim; for (lim = 0; lim <= 9; lim++) { cx_fmt(nm, sizeof nm, "%s.infz.%d", tag, lim); adds(model, nm, "oz", lim); } }
+}
+static void corpus_alu(void) {
+    int a, b, c, d; size_t cap = 4 * 100 * 292 + 8, n = 0; unsigned char *s = malloc(cap);
+    if (!s) die("memory");
+    for (a = 0; a < 10; a++) for (b = 0; b < 10; b++) {
+        for (c = 0; c < 14; c++) { s[n++] = (unsigned char)('A' + a); s[n++] = (unsigned char)('A' + b); s[n++] = 'a'; s[n++] = (unsigned char)('A' + c); }
+        for (c = 0; c < 98; c++) { s[n++] = (unsigned char)('A' + a); s[n++] = (unsigned char)('A' + b); s[n++] = 'b'; s[n++] = (unsigned char)(33 + c); }
+        for (c = 0; c < 10; c++) { s[n++] = (unsigned char)('A' + a); s[n++] = (unsigned char)('A' + b); s[n++] = 'c'; s[n++] = (unsigned char)('A' + c); }
+        for (c = 0; c < 70; c++) { s[n++] = (unsigned char)('A' + a); s[n++] = (unsigned char)('A' + b); s[n++] = 'd'; s[n++] = (unsigned char)(33 + c); }
+        for (c = 0; c < 100; c++) { s[n++] = (unsigned char)('A' + a); s[n++] = (unsigned char)('A' + b); s[n++] = 'e'; s[n++] = (unsigned char)(33 + c); }
+    }
+    (void)d;
+    add("alu", "alu.all", s, (int)n, 20000000L);
+    /* the same program cut off at every step count near the start (limit hit inside a translated A64 sequence) */
+    for (a = 0; a <= 12; a++) { char nm[64]; cx_fmt(nm, sizeof nm, "alu.lim.%d", a); add("alu", nm, s, 40, a); }
+    free(s);
+}
+
+/* ---------------- files and processes ---------------- */
+static char root[4096], work[4400], constructor[4400];
+static void wfile(const char *p, const char *s, size_t n) { if (np_writefile(p, s, n)) { fprintf(stderr, "check-native-guards: cannot write %s\n", p); exit(2); } }
+static char *rfile(const char *p, size_t *n) { char *t = cx_read(p, n); if (!t) { fprintf(stderr, "check-native-guards: cannot read %s\n", p); exit(2); } return t; }
+static void P2(char *o, size_t cap, const char *a, const char *b) { if (cx_fmt(o, cap, "%s/%s", a, b)) die("path"); }
+static int spawn(char **argv, const char *log, long ms, sy_child_t *c) {
+    sy_spawn_t sp; int fd = sy_open_new(log, 0644);
+    if (fd < 0) die("log create");
+    sy_spawn_init(&sp); sp.argv = argv; sp.cwd = root; sp.in_fd = SY_STDIO_NULL; sp.out_fd = fd; sp.err_fd = fd; sp.pgroup = -1; sp.deadline_ms = ms;
+    if (sy_proc_spawn(&sp, c) < 0) { sy_close(fd); return 1; }
+    sy_close(fd); return 0;
+}
+static int await(sy_child_t *c) {
+    sy_exit_t st; int r = sy_proc_wait(c, &st);
+    if (r < 0) { sy_proc_kill(c, 9); return 98; }
+    if (st.timed_out) sy_proc_kill(c, 9);   /* the deadline already signalled the group; make sure nothing of it survives */
+    return sy_exit_code(&st);
+}
+static int runlog(char **argv, const char *log, long ms) { sy_child_t c; if (spawn(argv, log, ms, &c)) return 99; return await(&c); }
+static void copy_to(const char *src, const char *dst) { size_t n; char *t = rfile(src, &n); wfile(dst, t, n); free(t); }
+
+static int parse_res(const char *path, long *rc, long *steps, unsigned char **body, size_t *bn) {
+    size_t n; char *t = cx_read(path, &n); size_t k = 0;
+    if (!t) return 1;
+    while (k < n && t[k] != '\n') k++;
+    if (k >= n) { free(t); return 1; }
+    *rc = atol(t); { char *p = strchr(t, ' '); *steps = p ? atol(p + 1) : -1; }
+    *body = (unsigned char *)t; *bn = n; return 0;
+}
+static int cmp_arm(const char *da, const char *db, const char *an, const char *bn_, int report) {
+    int i, bad = 0;
+    for (i = 0; i < ncase; i++) {
+        char pa[4600], pb[4600], f[80]; size_t na, nb; char *ta, *tb; size_t k, lim;
+        cx_fmt(f, sizeof f, "c%05d.res", i); P2(pa, sizeof pa, da, f); P2(pb, sizeof pb, db, f);
+        ta = cx_read(pa, &na); tb = cx_read(pb, &nb);
+        if (!ta || !tb) { if (report && bad < 5) printf("DIFF\t%s vs %s\t%s\tmissing result (%s)\n", an, bn_, cases[i].name, !ta ? an : bn_); bad++; free(ta); free(tb); continue; }
+        if (na != nb || memcmp(ta, tb, na)) {
+            lim = na < nb ? na : nb; for (k = 0; k < lim && ta[k] == tb[k]; k++) ;
+            if (report && bad < 5) {
+                size_t h = 0, g = 0; while (h < na && ta[h] != '\n') h++; while (g < nb && tb[g] != '\n') g++;
+                printf("DIFF\t%s vs %s\tcase=%s\tmodel=%s\tinput_len=%d\tsteps=%ld\tfirst_diff_byte=%zu\t%s=[%.*s]\t%s=[%.*s]\n", an, bn_, cases[i].name, cases[i].model, cases[i].inn, cases[i].steps, k,
+                    an, (int)(h < 60 ? h : 60), ta, bn_, (int)(g < 60 ? g : 60), tb);
+                if (cases[i].inn <= 80) { int z; printf("DIFFINPUT\t%s\t", cases[i].name); for (z = 0; z < cases[i].inn; z++) printf("%02x", cases[i].in[z]); printf("\n"); }
+            }
+            bad++;
+        }
+        free(ta); free(tb);
+    }
+    return bad;
+}
+
+/* hash-miss cases: model B has A's ns/nq/nrg/start but one packed element differs; the kernel has A's translation only, so the
+   (ns,nq,nrg,start) lookup hits and the 128-bit content hash must reject it (entered = 0, output equal to the reference).
+   Controls run the same inputs on A (still entered). B models exist only in the runner directory, never in the exploded package. */
+static int nB;
+static void corpus_b(void) {
+    static const char *in1[] = {"ooo", "pwo", "oooooooo", "aoao"};   /* variant 1 changes the output byte of letter o */
+    static const char *in2[] = {"|o", "|oo|o", "a|ooo", "|o|o"};     /* variant 2 sends | to state 0 instead of state 1 */
+    char nm[64]; int i;
+    for (i = 0; i < 4; i++) {
+        cx_fmt(nm, sizeof nm, "hashmiss.ctl1.%d", i); adds("mixed", nm, in1[i], BIGSTEPS);
+        cx_fmt(nm, sizeof nm, "hashmiss.ctl2.%d", i); adds("mixed", nm, in2[i], BIGSTEPS);
+    }
+    for (i = 0; i < 4; i++) {
+        cx_fmt(nm, sizeof nm, "hashmiss.seq.%d", i); adds("mixedB1", nm, in1[i], BIGSTEPS); nB++;
+        cx_fmt(nm, sizeof nm, "hashmiss.next.%d", i); adds("mixedB2", nm, in2[i], BIGSTEPS); nB++;
+    }
+}
+static const char *shared_body(const char *p, const char *end) {
+    const char marker[] = "/* ---- shared body ---- */";
+    while (p < end) {
+        const char *nl = memchr(p, '\n', end - p);
+        if (!nl) break;
+        if (tx_same(p, nl - p, marker, sizeof marker - 1)) return p;
+        p = nl + 1;
+    }
+    return 0;
+}
+
+static const char *prep_gen, *prep_route;   /* prepared image paths, or null: compile the tool cold */
+int main(int argc, char **argv) {
+    char path[4600], cases_p[4600], mdir[4600], nat[4600], itp[4600], ref[4600], expl[4600], gen[4600], kdir[4600], kern[4600], asmd[4600], cnt[4600], sel[4600], hot[4600], lg[4600], runner[4600], refsrc[4600];
+    Mdl *m1, *m2, *m3; np_buf b = {0}; int i, rc; long t0 = sy_now_ms(); const char *alt, *cons; char tag[64];
+    if (argc == 4 && !strcmp(argv[1], "--prepared") && argv[2][0] == '/' && argv[3][0] == '/') { prep_gen = argv[2]; prep_route = argv[3]; }   /* registry materials native-gen-tool and kernel-route-tool: run, not compiled cold in the check */
+    else if (argc != 1) die("usage: check-native-guards.cx [--prepared ABS_NATIVE_GEN_IMAGE ABS_KERNEL_ROUTE_IMAGE]");
+    if (!realpath(".", root)) die("cwd");
+    cons = getenv("CHECK_NATIVE_GUARDS_CONSTRUCTOR");
+    if (cons && *cons) { if (!realpath(cons, constructor)) die("constructor"); } else P2(constructor, sizeof constructor, root, "unisacc.com");
+    alt = getenv("CHECK_NATIVE_GUARDS_ASM");
+    if (sr_default("native-guards", work, sizeof work) || sy_mkdir_all(work, 0700)) die("session root");
+    { static int counter; cx_fmt(tag, sizeof tag, "run-%ld-%d-%d", t0, sy_pid(), ++counter); } { char w2[4600]; P2(w2, sizeof w2, work, tag); if (sy_mkdir_all(w2, 0700)) die("run dir"); if (mm_copy(work, (long)sizeof work, w2, (long)strlen(w2) + 1)) die("run dir"); }
+    P2(cases_p, sizeof cases_p, work, "cases.tsv"); P2(mdir, sizeof mdir, work, "models"); P2(nat, sizeof nat, work, "res-native"); P2(itp, sizeof itp, work, "res-interp"); P2(ref, sizeof ref, work, "res-ref");
+    P2(expl, sizeof expl, work, "exploded"); P2(gen, sizeof gen, work, "gen"); P2(kdir, sizeof kdir, work, "kernel"); P2(asmd, sizeof asmd, work, "asm/exec/c/asm"); P2(cnt, sizeof cnt, work, "natk-count.bin");
+    { char d2[4600]; const char *ds[] = {"models", "res-native", "res-interp", "res-ref", "exploded", "exploded/models", "gen", "asm/exec/c/asm"}; for (i = 0; i < 8; i++) { P2(d2, sizeof d2, work, ds[i]); if (sy_mkdir_all(d2, 0700)) die("mkdir"); } }
+    /* models and cases */
+    m1 = calloc(1, sizeof(Mdl)); m2 = calloc(1, sizeof(Mdl)); m3 = calloc(1, sizeof(Mdl)); if (!m1 || !m2 || !m3) die("memory");
+    build_mixed(m1, "mixed", 31, 0); build_mixed(m2, "part", 32, 1); build_alu(m3);
+    { Mdl *ms[3] = {m1, m2, m3}; char mf[4600], nmf[4600], man[400]; np_buf mn = {0}; CxCodecCrc crc; if (cxcodec_crc_init(&crc)) die("crc");
+      for (i = 0; i < 3; i++) {
+          uint32_t a; b.n = 0; emit_model(ms[i], &b);
+          cx_fmt(mf, sizeof mf, "%s/%s.model", mdir, ms[i]->name); wfile(mf, b.p, b.n);
+          cx_fmt(nmf, sizeof nmf, "%s/models/model-%03d.bin", expl, i); wfile(nmf, b.p, b.n);
+          if (cxcodec_crc(&crc, b.p, (int)b.n, &a)) die("crc");
+          { char hex[65]; cx_sha256_hex(b.p, (size_t)b.n, hex);
+            cx_fmt(man, sizeof man, "model\tM %zu %zu 0 %u\tmodels/model-%03d.bin\t%s\n", (size_t)b.n, (size_t)b.n, (unsigned)a, i, hex); np_puts(&mn, man); }
+      }
+      cx_fmt(mf, sizeof mf, "%s/manifest.tsv", expl); wfile(mf, mn.p, mn.n); }
+    corpus_mixed("mixed", "m1"); corpus_mixed("part", "m2"); corpus_alu(); corpus_b();
+    {   Mdl *mb = calloc(1, sizeof(Mdl)); int v; char mf[4600]; if (!mb) die("memory");
+        for (v = 1; v <= 2; v++) { char nmv[16]; mix_variant = v; cx_fmt(nmv, sizeof nmv, "mixedB%d", v); build_mixed(mb, nmv, 31, 0); mix_variant = 0;
+            b.n = 0; emit_model(mb, &b); cx_fmt(mf, sizeof mf, "%s/%s.model", mdir, nmv); wfile(mf, b.p, b.n); }
+        free(mb); }
+    { np_buf cb = {0}; for (i = 0; i < ncase; i++) { char head[200]; int z; cx_fmt(head, sizeof head, "c%05d\t%s\t", i, cases[i].model); np_puts(&cb, head);
+          if (!cases[i].inn) np_puts(&cb, "-"); else for (z = 0; z < cases[i].inn; z++) { char h[4]; cx_fmt(h, sizeof h, "%02x", cases[i].in[z]); np_puts(&cb, h); }
+          cx_fmt(head, sizeof head, "\t%ld\n", cases[i].steps); np_puts(&cb, head); }
+      wfile(cases_p, cb.p, cb.n); }
+    printf("INFO\tcases=%d models=3 work=%s\n", ncase, work);
+    ck(ncase >= 400, "corpus-size");
+    /* select/hot tables: mixed and alu fully translated, part only its loop state (pct 20, state 0 hot) */
+    { char s[600]; cx_fmt(s, sizeof s, "%d %d 100 1000000\n%d %d 20 1000000\n%d %d 100 1000000\n", m1->ns, m1->nq, m2->ns, m2->nq, m3->ns, m3->nq); P2(sel, sizeof sel, work, "select.tsv"); wfile(sel, s, strlen(s));
+      cx_fmt(s, sizeof s, "%d %d 0 0 0 1000\n%d %d 0 0 1 1\n%d %d 0 0 2 1\n", m2->ns, m2->nq, m2->ns, m2->nq, m1->ns, m1->nq); P2(hot, sizeof hot, work, "hot.tsv"); wfile(hot, s, strlen(s)); }
+    /* runner copies: the kernel runner and the CX reference runner (engine module swapped) */
+    P2(runner, sizeof runner, root, "tools/native-guards-run.cx"); P2(refsrc, sizeof refsrc, root, "tools/native-guards-ref.cx");
+    { size_t n1, n2; char *t1 = rfile(runner, &n1), *t2 = rfile(refsrc, &n2);
+      const char *a1 = shared_body(t1, t1 + n1), *a2 = shared_body(t2, t2 + n2);
+      ck(a1 && a2 && t1 + n1 - a1 == t2 + n2 - a2 && !memcmp(a1, a2, t1 + n1 - a1), "runner-pair");
+      free(t1); free(t2); }
+    /* ref arm starts now, in parallel with generation and the kernel route */
+    sy_child_t cref, cwarm; char *av[24]; char lref[4600], lwarm[4600], lgen[4600], lroute[4600], e1[4600], e2[4600];
+    P2(lref, sizeof lref, work, "ref.log"); P2(lwarm, sizeof lwarm, work, "warm.log"); P2(lgen, sizeof lgen, work, "gen.log"); P2(lroute, sizeof lroute, work, "route.log");
+    av[0] = "sh"; av[1] = constructor; av[2] = refsrc; av[3] = "--"; av[4] = cases_p; av[5] = mdir; av[6] = ref; av[7] = "0"; av[8] = 0;
+    if (spawn(av, lref, 60000, &cref)) die("spawn ref");
+    /* warm the kernel runner's compile with an empty case file while the kernel is built */
+    P2(e1, sizeof e1, work, "empty.tsv"); wfile(e1, "", 0);
+    av[0] = "sh"; av[1] = constructor; av[2] = runner; av[3] = "--"; av[4] = e1; av[5] = mdir; av[6] = nat; av[7] = "0"; av[8] = 0;
+    if (spawn(av, lwarm, 80000, &cwarm)) die("spawn warm");
+    /* native-gen on the package */
+    { const char *g = getenv("CHECK_NATIVE_GUARDS_GEN"); if (g && *g) cx_fmt(e2, sizeof e2, "%s", g); else P2(e2, sizeof e2, root, "tools/native-gen.cx"); }
+    if (prep_gen && !(getenv("CHECK_NATIVE_GUARDS_GEN") && *getenv("CHECK_NATIVE_GUARDS_GEN"))) { av[0] = (char *)prep_gen; av[1] = expl; av[2] = sel; av[3] = hot; av[4] = gen; av[5] = 0; }   /* prepared image of tools/native-gen.cx */
+    else { av[0] = "sh"; av[1] = constructor; av[2] = e2; av[3] = "--"; av[4] = expl; av[5] = sel; av[6] = hot; av[7] = gen; av[8] = 0; }
+    rc = runlog(av, lgen, 30000); ck(rc == 0, "gen");
+    if (rc) { fprintf(stderr, "check-native-guards: native-gen rc=%d log=%s\n", rc, lgen); return 1; }
+    /* asm directory: repo or mutant copy, generated inc files, NATK_COUNT in run_x86_64.S */
+    { static const char *units[11] = {"transition","arith","buffer","memory","intern","bytes","format","stack","action","run","bridge"}; char srcd[4600], a[4700], d[4700];
+      if (alt && *alt) { if (!realpath(alt, srcd)) die("CHECK_NATIVE_GUARDS_ASM"); } else P2(srcd, sizeof srcd, root, "exec/c/asm");
+      for (i = 0; i < 11; i++) { char nm[80]; cx_fmt(nm, sizeof nm, "%s_x86_64.S", units[i]); P2(a, sizeof a, srcd, nm); P2(d, sizeof d, asmd, nm);
+          if (i == 9) { size_t n; char *t = rfile(a, &n); np_buf r = {0}; char hd[4800]; cx_fmt(hd, sizeof hd, "#define NATK_COUNT\n#define NATK_COUNT_PATH \"%s\"\n", cnt); np_puts(&r, hd); np_put(&r, t, n); wfile(d, r.p, r.n); free(t); free(r.p); }
+          else copy_to(a, d); }
+      { static const char *hs[2] = {"layout.h", "actions.h"}; for (i = 0; i < 2; i++) { P2(a, sizeof a, srcd, hs[i]); P2(d, sizeof d, asmd, hs[i]); copy_to(a, d); } }
+      { char ch[4600]; P2(ch, sizeof ch, srcd, "../core.h"); P2(d, sizeof d, work, "asm/exec/c/core.h"); copy_to(ch, d); }
+      for (i = 0; i < 10; i++) { char nm[80]; if (i) cx_fmt(nm, sizeof nm, "native_x86_64_c%d.inc", i - 1); else cx_fmt(nm, sizeof nm, "native_x86_64.inc"); P2(a, sizeof a, gen, nm); P2(d, sizeof d, asmd, nm); copy_to(a, d); } }
+    /* kernel through the registered route */
+    P2(e2, sizeof e2, root, "tools/kernel-route.cx");
+    if (prep_route) { av[0] = (char *)prep_route; av[1] = root; av[2] = kdir; av[3] = "--constructor"; av[4] = constructor; av[5] = "--isa"; av[6] = "x86_64"; av[7] = "--asm-dir"; av[8] = asmd; av[9] = 0; }   /* prepared image of tools/kernel-route.cx */
+    else { av[0] = "sh"; av[1] = constructor; av[2] = e2; av[3] = "--"; av[4] = root; av[5] = kdir; av[6] = "--constructor"; av[7] = constructor; av[8] = "--isa"; av[9] = "x86_64"; av[10] = "--asm-dir"; av[11] = asmd; av[12] = 0; }
+    rc = runlog(av, lroute, 85000); P2(kern, sizeof kern, kdir, "x86_64.kernel"); ck(rc == 0 && sy_exists(kern) == 1, "kernel");
+    if (rc) { fprintf(stderr, "check-native-guards: kernel-route rc=%d log=%s\n", rc, lroute); return 1; }
+    (void)lg;
+    await(&cwarm);
+    /* native arm then interpreted arm (sequential: both append to the one count file) */
+    { char l1[4600], l2[4600]; sy_child_t c1;
+      P2(l1, sizeof l1, work, "arm-native.log"); P2(l2, sizeof l2, work, "arm-interp.log");
+      av[0] = "sh"; av[1] = constructor; av[2] = runner; av[3] = "--"; av[4] = cases_p; av[5] = mdir; av[6] = nat; av[7] = "0"; av[8] = kern; av[9] = 0;
+      if (spawn(av, l1, 22000, &c1)) die("spawn native"); rc = await(&c1); ck(rc == 0, "native-run");
+      if (rc) fprintf(stderr, "check-native-guards: native arm rc=%d log=%s\n", rc, l1);
+      { size_t n1 = 0; char *c = 0; if (sy_exists(cnt) == 1) c = cx_read(cnt, &n1); free(c); }
+      av[6] = itp; av[7] = "1"; if (spawn(av, l2, 22000, &c1)) die("spawn interp"); rc = await(&c1); ck(rc == 0, "interp-run");
+      if (rc) fprintf(stderr, "check-native-guards: interp arm rc=%d log=%s\n", rc, l2); }
+    rc = await(&cref); ck(rc == 0, "ref-run");
+    if (rc) fprintf(stderr, "check-native-guards: ref arm rc=%d log=%s\n", rc, lref);
+    /* count records: first ncase from the native arm, next ncase from the interpreted arm */
+    { size_t n; unsigned char *c = sy_exists(cnt) == 1 ? (unsigned char *)cx_read(cnt, &n) : 0; int ent = 0, noent = 0, missent = 0, stepbad = 0, recs = 0;
+      if (c) { recs = (int)(n / 32);
+          for (i = 0; i < recs && i < 2 * ncase; i++) { long long v[2]; if (mm_copy(v, (long)sizeof v, c + 32 * (size_t)i + 16, 16)) die("record");
+              { char pr[4600], f[80]; long arc, st; unsigned char *body; size_t bn;
+                cx_fmt(f, sizeof f, "c%05d.res", i % ncase); P2(pr, sizeof pr, i < ncase ? nat : itp, f);
+                if (!parse_res(pr, &arc, &st, &body, &bn)) { if (st != v[1]) stepbad++; free(body); } else stepbad++; }
+              if (i < ncase - nB) { if (v[0] > 0) ent++; } else if (i < ncase) { if (v[0] == 0) missent++; } else if (v[0] == 0) noent++; } }
+      printf("INFO\tcount-records=%d native-entered=%d interp-not-entered=%d step-mismatch=%d\n", recs, ent, noent, stepbad);
+      ck(recs == 2 * ncase && ent == ncase - nB, "native-entered");
+      ck(recs == 2 * ncase && nB == 8 && missent == nB, "hash-miss-not-entered");
+      ck(recs == 2 * ncase && noent == ncase, "interp-not-entered");
+      ck(recs == 2 * ncase && stepbad == 0, "count-steps"); free(c); }
+    { int d1 = cmp_arm(nat, ref, "native", "ref", 1), d2 = cmp_arm(itp, ref, "interp", "ref", 1), d3 = cmp_arm(nat, itp, "native", "interp", 1);
+      ck(d1 == 0, "native==ref"); ck(d2 == 0, "interp==ref"); ck(d3 == 0, "native==interp"); }
+    printf("INFO\telapsed_ms=%ld\n", sy_now_ms() - t0);
+    printf("CHECK_NATIVE_GUARDS\t%s\n", failed ? "FAIL" : "PASS");
+    return failed ? 1 : 0;
+}

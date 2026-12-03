@@ -202,6 +202,81 @@ Lxaspanclamp:
     cmpq FRAME_END(%r15),%rax
     cmovg FRAME_END(%r15),%rax
     movq %rax,40(%rsp)
+    movq 40(%rsp),%rcx
+    subq %rbp,%rcx
+    jle Lxacontinue
+    movq 48(%rsp),%rdi
+    movslq BUF_LENGTH(%rdi),%r8
+    leaq (%r8,%rcx),%rax
+    movslq BUF_CAPACITY(%rdi),%rdx
+    cmpq %rdx,%rax
+    jg Lxaspanloop
+    movq FRAME_ATTR(%r15),%rax
+    cmpq BUF_ATTR(%rdi),%rax
+    je Lxaspanloop
+    movq BUF_BYTES(%rdi),%rsi
+    addq %r8,%rsi
+    movq FRAME_BYTES(%r15),%r9
+    addq %rbp,%r9
+    leaq (%rsi,%rcx),%r10
+    leaq (%r9,%rcx),%r11
+    cmpq %r11,%rsi
+    jae Lxasp_ok1
+    cmpq %r10,%r9
+    jb Lxaspanloop
+Lxasp_ok1:
+    movq %rcx,%rdx
+Lxasp_b8:
+    cmpq $8,%rdx
+    jb Lxasp_b1
+    movq (%r9),%rax
+    movq %rax,(%rsi)
+    addq $8,%r9
+    addq $8,%rsi
+    subq $8,%rdx
+    jmp Lxasp_b8
+Lxasp_b1:
+    testq %rdx,%rdx
+    je Lxasp_bd
+    movzbl (%r9),%eax
+    movb %al,(%rsi)
+    incq %r9
+    incq %rsi
+    decq %rdx
+    jmp Lxasp_b1
+Lxasp_bd:
+    movq BUF_ATTR(%rdi),%rsi
+    leaq (%rsi,%r8,8),%rsi
+    xorl %edx,%edx
+    leaq M_OUT(%r12),%rax
+    cmpq %rax,%rdi
+    jne Lxasp_fill
+    movq M_OT(%r12),%rdx
+    cmpl $OP_SPANT,%ebx
+    je Lxasp_fill
+    movq FRAME_ATTR(%r15),%rax
+    testq %rax,%rax
+    je Lxasp_fill
+    leaq (%rax,%rbp,8),%r9
+Lxasp_ac:
+    movq (%r9),%rax
+    movq %rax,(%rsi)
+    addq $8,%r9
+    addq $8,%rsi
+    decq %rcx
+    jne Lxasp_ac
+    jmp Lxasp_len
+Lxasp_fill:
+    movq %rdx,(%rsi)
+    addq $8,%rsi
+    decq %rcx
+    jne Lxasp_fill
+Lxasp_len:
+    movq 40(%rsp),%rax
+    subq %rbp,%rax
+    addq %r8,%rax
+    movl %eax,BUF_LENGTH(%rdi)
+    jmp Lxacontinue
 Lxaspanloop:
     cmpq 40(%rsp),%rbp
     jge Lxacontinue
@@ -614,4 +689,7 @@ Lxabadmsg: .asciz "bad action"
 Lxaoommsg: .asciz "out of memory"
 #ifndef __APPLE__
 .section .note.GNU-stack,"",@progbits
+#endif
+#ifndef NATK_NO_TRANSLATION
+#include "native_x86_64_c8.inc"
 #endif

@@ -1588,7 +1588,39 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
     }
     free(b);
 }
+/* The x86_64 translation is a function of the nets: every registered model of exec/facts/native-nets.tsv must be in the final
+ * package with the same raw sha256 (tools/native-inc.cx --verify, no rebuild, about 1 s). A stale translation would only fall back to
+ * the interpreter at run time, silently slower, so the formal route refuses it instead (the dev route prints DEV_NATIVE and goes on).
+ * Snapshots without the stamp (older versions) are not subject. The tool runs under the chain's own final product. */
+static void cc_verify_native(const char *root, const char *outdir) {
+    char stamp[4400], tool[4400], pkg[4400], ape[4400], cmd[14000];
+    if (cx_fmt(stamp, sizeof stamp, "%s/exec/facts/native-nets.tsv", root)) die("path", "native-verify");
+    if (fsize(stamp) <= 0) {   /* a tree that carries a translation must carry its stamp; only trees without any .inc predate the gate */
+        /* the skip needs that no native fact exists at all: no .inc, no select/hot rows, no derive registration */
+        static const char *facts[] = {"exec/c/asm/native_x86_64.inc", "exec/c/asm/native_x86_64_c0.inc", "exec/facts/native-select.tsv", "exec/facts/native-hot.tsv", "exec/facts/native-train.tsv", 0};
+        char fp[4400], *dv; size_t dn = 0; int k;
+        for (k = 0; facts[k]; k++) {
+            if (cx_fmt(fp, sizeof fp, "%s/%s", root, facts[k])) die("path", "native-verify");
+            if (fsize(fp) > 0) die("REFUSE native fact present but exec/facts/native-nets.tsv missing or empty (tools/native-inc.cx --write --pkg PKG)", fp);
+        }
+        if (cx_fmt(fp, sizeof fp, "%s/exec/facts/derive.tsv", root)) die("path", "native-verify");
+        dv = cx_read(fp, &dn);
+        if (dv) { int reg = 0; for (size_t q = 0; q + 10 < dn; q++) if (!memcmp(dv + q, "native-inc", 10) && (q == 0 || dv[q - 1] == '\n')) reg = 1; free(dv);
+            if (reg) die("REFUSE derive row native-inc is registered but exec/facts/native-nets.tsv is missing or empty", fp); }
+        return;
+    }
+    if (cx_fmt(tool, sizeof tool, "%s/tools/native-inc.cx", root) || cx_fmt(pkg, sizeof pkg, "%s/compiler.p4.pkg", outdir) ||
+        cx_fmt(ape, sizeof ape, "%s/ape-final/unisacc-next.com", outdir)) die("path", "native-verify");
+    if (fsize(tool) <= 0) die("REFUSE native-nets.tsv without tools/native-inc.cx", root);
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && NATIVE_INC_UC='sh %s' sh '%s' '%s' -- --check && NATIVE_INC_UC='sh %s' sh '%s' '%s' -- --verify '%s' && NATIVE_INC_UC='sh %s' sh '%s' '%s' -- --regen '%s'", root, ape, ape, tool, ape, ape, tool, pkg, ape, ape, tool, pkg)) die("path", "native-verify cmd");
+    {   char *v[] = {"sh", "-c", cmd, 0};
+        pr_result r;
+        int t = pr_run("native-inc-verify", v, 0, 0, cc_pb(), &r);
+        if (t != 0 || r.rc != 0) die("REFUSE stale native translation: a registered model of exec/facts/native-nets.tsv is not in the final package (regenerate: tools/native-inc.cx --write --pkg PKG)", pkg);
+    }
+}
 static void cc_verify_final_pack(const char *root, const char *snap, const char *outdir) {
+    cc_verify_native(root, outdir);
     if (!cc_snap_requires_tape(snap)) return;
     char release_pkg[4400], pbody[4400], final_ape[4400], c1[4400], e2_out[4400], e1_out[4400], cmd[14000];
     if (cx_fmt(release_pkg, sizeof release_pkg, "%s/compiler.p4.pkg", outdir) ||

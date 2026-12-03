@@ -31,8 +31,13 @@
  *           of its own steps to 55 s; whole stage capped at 240 s)
  *   entry   tools/entry-build.cx TREE cxdev/pkg.bin OUT/entry cxdev/base.bin   background (each compile runs
  *           under tools/bound; whole stage capped at 280 s); the constructor is the bare native slice
- *   hdr     p3-explode cxdev/pkg.bin, swap TREE/include/{cx-flat.h,stdio.h,stdlib.h} into the hdr resources
- *           (stored, method 0; F record, payload sha and packlen recomputed here), p3-implode -> pkg-hdr.bin
+ *   kern    tools/kernel-route.cx on TREE (foreground, bound 85 s, runs beside the background entry step): the
+ *           x86_64 kernel assembled from the tree's exec/c/asm, including the generated native translation .inc
+ *   hdr     p3-explode cxdev/pkg.bin, swap TREE/include/{cx-flat.h,stdio.h,stdlib.h} into the hdr resources and the kern
+ *           kernel into resource kernel/x86_64 (stored, method 0; F record, payload sha and packlen recomputed here),
+ *           p3-implode -> pkg-hdr.bin.  Then one read-only line  DEV_NATIVE registered=N matching=M stale=K  from
+ *           tools/native-inc.cx --verify on the nets package: stale models are translated from older nets and run
+ *           in the interpreter (correct, slower); regenerate with tools/native-inc.cx --write --pkg cxdev/pkg.bin
  *   seal    OUT/unisacc.com (sh launcher: candidate + pkg-hdr.bin), OUT/NOT_RELEASE, OUT/receipt.tsv
  * A background step still running when --wait runs out ends the call with
  *   DEV_PRODUCT_PENDING<TAB>step=..<TAB>pid=..<TAB>next=rerun the same command          exit 3
@@ -49,6 +54,7 @@
 #pragma unisa use sys.time
 #pragma unisa use sys.posix
 #pragma unisa use cxlib.netpack
+#pragma unisa use cxlib.kernelinputs
 #pragma unisa use mem.bytes
 
 #define PW 4400
@@ -235,9 +241,12 @@ static int bg(const char *step, const char *cmd, int cap_s, const char *id, int 
 }
 
 /* hdr step: explode PKG, swap the three headers as stored resources, recompute F/sha/packlen, implode */
-static int swap_headers(const char *pkg, const char *dst) {
+static int kernel_hit;   /* set by swap_headers: 1 when the kernel/x86_64 resource was replaced */
+static char pkgk[PW];    /* OUT/pkg-hk.bin: pkg-hdr.bin with the tree kernel; the product's side package when the tree has kernel sources */
+static const char *pkgf; /* the package the launcher and the seal use: pkgk, else pkgh */
+static int swap_headers(const char *pkg, const char *dst, const char *kernel) {
     static const char *H[3] = {"cx-flat.h", "stdio.h", "stdlib.h"};
-    char dir[PW], mf[PW], p[PW], ex[PW], im[PW], com[PW]; size_t n, i, a; char *m; np_buf o = {0}; int hit[3] = {0, 0, 0}, k; long long delta = 0, packlen = -1;
+    char dir[PW], mf[PW], p[PW], ex[PW], im[PW], com[PW]; size_t n, i, a; char *m; np_buf o = {0}; int hit[3] = {0, 0, 0}, khit = 0, k; long long delta = 0, packlen = -1;
     pj(dir, out, "p3x"); pj(com, tree, "unisacc.com"); pj(ex, tree, "tools/p3-explode.cx"); pj(im, tree, "tools/p3-implode.cx"); /* lint:allow R1-product the tree's launcher is the bootstrap compiler of this step */
     { char *av[] = {"rm", "-rf", "--", dir, 0}; if (fg("hdr-clean", av, out, 30)) return 1; }
     { char *av[] = {"sh", com, ex, "--", (char *)pkg, dir, 0}; if (fg("hdr-explode", av, tree, 55)) return 1; }
@@ -257,6 +266,18 @@ static int swap_headers(const char *pkg, const char *dst) {
             if (kn >= sizeof key) kn = sizeof key - 1;
             if (mm_copy(key, (long)sizeof key, kb, (long)kn)) die("copy-bound", 0); key[kn] = 0; free(kb);
             for (k = 0; k < 3; k++) { if (cx_fmt(want, sizeof want, "hdr/%s", H[k])) die("fmt", 0); if (kn == strlen(want) + 1 && !key[0] && !memcmp(key + 1, want, kn - 1)) break; }   /* key bytes: NUL, then the name */
+            if (k == 3 && kernel && kn == 14 && !key[0] && !memcmp(key + 1, "kernel/x86_64", 13)) {   /* the tree-built kernel replaces the installed one */
+                long long nlen, stored; char nf_line[200], h[65]; size_t hn; char *hb;
+                if (sscanf(f[1], "F %lld %lld", &nlen, &stored) != 2) die("manifest-F-record", f[1]);
+                if (!(hb = cx_read(kernel, &hn)) || hn < 8 || memcmp(hb, "UNIKERN1", 8)) die("kernel-unreadable-or-not-UNIKERN1", kernel);
+                pj(p, dir, f[4]); if (cx_write(p, hb, hn)) die("write", p);
+                cx_sha256_hex(hb, hn, h); free(hb);
+                if (cx_fmt(nf_line, sizeof nf_line, "F %lld %lld %lld 0 0", nlen, (long long)hn, (long long)hn)) die("fmt", 0);
+                delta += (long long)hn - stored + (long long)strlen(nf_line) - (long long)strlen(f[1]);
+                np_puts(&o, "resource\t"); np_puts(&o, nf_line); np_puts(&o, "\t"); np_puts(&o, f[2]); np_puts(&o, "\t"); np_puts(&o, f[3]);
+                np_puts(&o, "\t"); np_puts(&o, f[4]); np_puts(&o, "\t"); np_puts(&o, h); np_puts(&o, "\n");
+                khit++; continue;
+            }
             if (k < 3) {
                 long long nlen, stored; char src[PW], rel[80], nf_line[200], h[65]; size_t hn; char *hb;
                 if (sscanf(f[1], "F %lld %lld", &nlen, &stored) != 2) die("manifest-F-record", f[1]);
@@ -281,12 +302,43 @@ static int swap_headers(const char *pkg, const char *dst) {
     }
     free(m);
     for (k = 0; k < 3; k++) if (hit[k] != 1) die("hdr-resource-not-found-exactly-once", H[k]);
+    if (kernel && khit > 1) die("kernel-resource-found-twice", "kernel/x86_64");
+    kernel_hit = khit;
     if (packlen < 0) die("manifest-packlen-missing", 0);
     if (cx_write(mf, o.p, o.n)) die("write", mf);
     free(o.p);
     unlink(dst);
     { char *av[] = {"sh", com, im, "--", dir, (char *)dst, 0}; if (fg("hdr-implode", av, tree, 55)) return 1; }
     return !isfile(dst);
+}
+
+/* kernel identity: the kernel source files (22 .S, the ten generated native translation .inc, asmtext.c, internal_types.h; list in
+   cxlib.kernelinputs) plus the route tool; a model edit changes the .inc and so the kernel, a table edit alone does not */
+static int kernel_id(char *id, size_t cap) {   /* 1: the tree has no kernel sources at all (a fixture tree); a tree with some but not all is refused */
+    char fs[40][65], p[PW], sha[65], rt[65]; const char *ptrs[40]; int i;
+    pj(p, tree, "exec/c/asm/run_x86_64.S"); if (!isfile(p)) return 1;
+    if (ki_kernel_source_count() > 40) die("kernel-source-count", 0);
+    for (i = 0; i < ki_kernel_source_count(); i++) { pj(p, tree, ki_kernel_source(i)); if (file_sha(p, fs[i])) die("kernel-source-unreadable", p); ptrs[i] = fs[i]; }
+    ki_kernel_source_sha(ptrs, sha);
+    pj(p, tree, "tools/kernel-route.cx"); if (file_sha(p, rt)) die("kernel-route-unreadable", p);
+    if (cx_fmt(id, cap, "kern:%.16s:%.16s", sha, rt)) die("fmt", 0);
+    return 0;
+}
+/* one visible line: how many registered models of the translation match the nets just built (exact raw sha256, tools/native-inc.cx
+   --verify); a stale model still runs, in the interpreter (correct, slower).  Never fails the product: the formal route refuses. */
+static void native_line(const char *nets_pkg) {
+    char nat[PW], l[PW], com[PW]; size_t n; char *t, *e;
+    pj(nat, tree, "tools/native-inc.cx"); pj(com, tree, "unisacc.com");
+    if (!isfile(nat)) { printf("DEV_NATIVE\tregistered=0\tmatching=0\tstale=0\tno-native-inc-tool-in-tree\n"); return; }
+    {   char *av[] = {"sh", com, nat, "--", "--verify", (char *)nets_pkg, 0}; int rc = fg("native", av, tree, 55); (void)rc; }
+    lp(l, "native");
+    if (!(t = cx_read(l, &n))) { printf("DEV_NATIVE\tregistered=?\tmatching=?\tstale=?\tverify-log-unreadable\n"); return; }
+    for (e = t; e < t + n;) {
+        char *nl = e; while (nl < t + n && *nl != '\n') nl++;
+        if (nl - e > 11 && !memcmp(e, "DEV_NATIVE\t", 11)) { fwrite(e, 1, (size_t)(nl - e), stdout); fputc('\n', stdout); free(t); return; }
+        e = nl + 1;
+    }
+    printf("DEV_NATIVE\tregistered=?\tmatching=?\tstale=?\tverify-failed-see-log\n"); free(t);
 }
 
 static int pending(const char *step, const char *remaining) {
@@ -336,7 +388,7 @@ int main(int argc, char **argv) {
     } else if (!isdir(out)) die("out-missing", out);
     printf("NOT_RELEASE\tdev-product-v1\n");
     pj(cxdev, out, "cxdev"); pj(loader, cxdev, "cx-dev"); pj(pkg, cxdev, "pkg.bin"); pj(base, cxdev, "base.bin");
-    pj(entry, out, "entry"); pj(cand, entry, "candidate"); pj(pkgh, out, "pkg-hdr.bin"); pj(launch, out, "unisacc.com");
+    pj(entry, out, "entry"); pj(cand, entry, "candidate"); pj(pkgh, out, "pkg-hdr.bin"); pj(pkgk, out, "pkg-hk.bin"); pkgf = pkgh; pj(launch, out, "unisacc.com");
 
     /* --hdr-only PKG: just the header swap of PKG into OUT/pkg-hdr.bin (the light real path the check walks) */
     if (hdr_pkg[0]) {
@@ -349,7 +401,7 @@ int main(int argc, char **argv) {
         pj(p, tree, "include/stdlib.h"); if (file_sha(p, c)) die("header-unreadable", p);
         if (cx_fmt(hid, sizeof hid, "hdr:%.16s:%.16s:%.16s:%.16s", h1, a, b, c)) die("fmt", 0);
         if (done("hdr", hid, pkgh)) printf("DEV_STEP\thdr\tSKIP\n");
-        else { t0 = now_ms(); if (swap_headers(hdr_pkg, pkgh)) fail("hdr"); seal_step("hdr", hid, pkgh, now_ms() - t0); }
+        else { t0 = now_ms(); if (swap_headers(hdr_pkg, pkgh, 0)) fail("hdr"); seal_step("hdr", hid, pkgh, now_ms() - t0); }
         if (file_sha(pkgh, h3)) die("product-missing", pkgh);
         mark_scope("LOCAL");
         printf("DEV_HDR\tpath=%s\tsha=%s\tscope=LOCAL\n", pkgh, h3);
@@ -404,14 +456,48 @@ int main(int argc, char **argv) {
         pend = bg("entry", cmd, 280, id, &rc); wait_s = w;
         if (!pend && rc) fail("entry");
     }
-    {   char hid[400], a[65], b[65], c[65];
+    {   char hid[400], a[65], b[65], c[65], kid[400], kdir[PW], kfile[PW], kh[65], kd[65], krt[PW];
+        /* kern: the kernel assembled from the tree (kernel-route, the tree's launcher as constructor like every other step),
+           embedded into the side package by hdr below; without it the product would keep the installed kernel */
+        int have_kernel = !kernel_id(kid, sizeof kid);
+        kfile[0] = 0; kh[0] = '-'; kh[1] = 0;
+        if (!have_kernel) printf("DEV_STEP\tkern\tSKIP\treason=tree-has-no-kernel-sources\n");
+        else {
+        cx_sha256_hex(kid, strlen(kid), kd);
+        if (cx_fmt(kdir, sizeof kdir, "%s/kern-%.16s", out, kd) || cx_fmt(kfile, sizeof kfile, "%s/x86_64.kernel", kdir)) die("path-too-long", 0);
+        pj(krt, tree, "tools/kernel-route.cx");
+        if (done("kern", kid, kfile)) printf("DEV_STEP\tkern\tSKIP\n");
+        else if (status_only) { printf("DEV_STEP\tkern\tTODO\n"); return 3; }
+        else {
+            char rp[PW];   /* kernel-route refuses a symlink constructor: hand it the launcher the tree's link points at */
+            char *av[] = {"sh", com, krt, "--", tree, kdir, "--constructor", rp, "--isa", "x86_64", 0};
+            if (!realpath(com, rp)) die("launcher-unresolvable", com);
+            t0 = now_ms();
+            if (fg("kern", av, tree, 85) || !isfile(kfile)) fail("kern");
+            seal_step("kern", kid, kfile, now_ms() - t0);
+        }
+        if (file_sha(kfile, kh)) die("kernel-missing", kfile);
+        }
         pj(p, tree, "include/cx-flat.h"); if (file_sha(p, a)) die("header-unreadable", p);
         pj(p, tree, "include/stdio.h"); if (file_sha(p, b)) die("header-unreadable", p);
         pj(p, tree, "include/stdlib.h"); if (file_sha(p, c)) die("header-unreadable", p);
         if (cx_fmt(hid, sizeof hid, "hdr:%.16s:%.16s:%.16s:%.16s", h1, a, b, c)) die("fmt", 0);
         if (done("hdr", hid, pkgh)) printf("DEV_STEP\thdr\tSKIP\n");
         else if (status_only) { printf("DEV_STEP\thdr\tTODO\n"); return 3; }
-        else { t0 = now_ms(); if (swap_headers(pkg, pkgh)) fail("hdr"); seal_step("hdr", hid, pkgh, now_ms() - t0); }
+        else { t0 = now_ms(); if (swap_headers(pkg, pkgh, 0)) fail("hdr"); seal_step("hdr", hid, pkgh, now_ms() - t0); }
+        /* kemb: the tree kernel into a second package (headers already swapped); the product uses it, pkg-hdr.bin stays the header-only step */
+        if (kfile[0]) {
+            char kemb[400], hs[65];
+            if (file_sha(pkgh, hs)) die("product-missing", pkgh);
+            if (cx_fmt(kemb, sizeof kemb, "kemb:%.16s:%.16s", hs, kh)) die("fmt", 0);
+            if (done("kemb", kemb, pkgk)) printf("DEV_STEP\tkemb\tSKIP\n");
+            else if (status_only) { printf("DEV_STEP\tkemb\tTODO\n"); return 3; }
+            else { t0 = now_ms(); if (swap_headers(pkgh, pkgk, kfile)) fail("kemb"); seal_step("kemb", kemb, pkgk, now_ms() - t0); sp(p, "kemb", "hit"); put(p, kernel_hit ? "yes" : "no"); }
+            pkgf = pkgk;
+            {   char kv[16]; sp(p, "kemb", "hit"); get(p, kv, sizeof kv);   /* "no": the package had no kernel/x86_64 resource to replace (a fixture package) */
+                printf("DEV_KERNEL\tpath=%s\tsha=%s\tembedded=%s\tsource=tree\n", kfile, kh, strcmp(kv, "yes") ? "no" : "yes"); }
+        } else printf("DEV_KERNEL\tpath=-\tsha=-\tembedded=no\treason=tree-has-no-kernel-sources\n");
+        native_line(pkg);
     }
     if (!done("entry", id, cand)) {
         sp(p, "entry", "rc");
@@ -422,7 +508,7 @@ int main(int argc, char **argv) {
 
     /* seal */
     if (file_sha(pkg, fin) || strcmp(fin, h1)) die("package-changed-under-us", pkg);
-    if (file_sha(cand, h2) || file_sha(pkgh, h3)) die("product-missing", out);
+    if (file_sha(cand, h2) || file_sha(pkgf, h3)) die("product-missing", out);
     if (cx_fmt(buf, sizeof buf, "%s\n%s\n", h2, h3)) die("fmt", 0);
     cx_sha256_hex(buf, strlen(buf), fin);
     np_buf report = {0};
@@ -432,10 +518,10 @@ int main(int argc, char **argv) {
     np_puts(&report, buf);
     if (!status_only) {
         /* Split developer product: a real side package intentionally forces builtin NN. */
-        if (cx_fmt(buf, sizeof buf, "#!/bin/sh\n# NOT_RELEASE dev-product-v1 scope=%s (tools/dev-product.cx); lnx/x86_64 only\nexport UNISA_CONTAINER='%s' UNISACC_LOCAL=1\nif [ x${UNISACC_E3CACHE+x} = x ]; then export UNISACC_CACHE_DIR=\"${DEV_PRODUCT_CACHE:-%s/runcache}\"; else unset UNISACC_CACHE_DIR; fi\nexec '%s' \"$@\"\n", delta.scope, pkgh, out, cand)) die("path-too-long", 0);
+        if (cx_fmt(buf, sizeof buf, "#!/bin/sh\n# NOT_RELEASE dev-product-v1 scope=%s (tools/dev-product.cx); lnx/x86_64 only\nexport UNISA_CONTAINER='%s' UNISACC_CONTAINER='%s' UNISACC_LOCAL=1\nif [ x${UNISACC_E3CACHE+x} = x ]; then export UNISACC_CACHE_DIR=\"${DEV_PRODUCT_CACHE:-%s/runcache}\"; else unset UNISACC_CACHE_DIR; fi\nexec '%s' \"$@\"\n", delta.scope, pkgf, pkgf, out, cand)) die("path-too-long", 0);
         put(launch, buf); if (chmod(launch, 0755)) die("chmod", launch);
         pj(p, out, "runcache"); if (mkdir(p, 0700) && errno != EEXIST) die("mkdir", p);
-        if (cx_fmt(buf, sizeof buf, "NOT_RELEASE\tdev-product-v1\ntree\t%s\ntree_fp\t%s\nentry\t%s\t%s\npkg\t%s\t%s\nnets_pkg\t%s\t%s\nproduct\t%s\t%s\nscope\t%s\n", tree, treeid, cand, h2, pkgh, h3, pkg, h1, launch, fin, delta.scope)) die("path-too-long", 0);
+        if (cx_fmt(buf, sizeof buf, "NOT_RELEASE\tdev-product-v1\ntree\t%s\ntree_fp\t%s\nentry\t%s\t%s\npkg\t%s\t%s\nnets_pkg\t%s\t%s\nproduct\t%s\t%s\nscope\t%s\n", tree, treeid, cand, h2, pkgf, h3, pkg, h1, launch, fin, delta.scope)) die("path-too-long", 0);
         np_buf receipt = {0};
         np_puts(&receipt, buf); np_puts(&receipt, report.p);
         pj(p, out, "receipt.tsv"); put(p, receipt.p);
