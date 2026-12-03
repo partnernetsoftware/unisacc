@@ -1,0 +1,171 @@
+/* tools/check-dvmg.cx -- tools/dv/dvmg.cx 与 tools/dv/dvbase.cx 导出入口的守卫与失败路径。
+ *   sh ./unisacc.com tools/check-dvmg.cx -- [--quiet]
+ * 父进程逐案例以 `-- case NAME` 重入本文件起子进程(每例独立进程状态,捕获 stdout),按 stdout 与退出码判定;
+ * 每例对应一条修复,在未修复的代码上必须为红(见账本)。TMPDIR 指向私有临时目录。 */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use sysx.process
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.fmt
+#pragma cx use text.text
+#pragma cx use dv.dvbase
+#pragma cx use dv.dvmg
+
+static const char *g_self = "tools/check-dvmg.cx";
+static int g_pass, g_fail, g_quiet;
+static char g_tmp[512];
+
+static void ck(int ok, const char *name, const char *note) {
+    if (ok) { g_pass++; if (!g_quiet) printf("PASS\t%s\n", name); }
+    else { g_fail++; printf("FAIL\t%s\t%s\n", name, note ? note : ""); }
+}
+/* 子进程里:执行 argv(无输出捕获需要时 out 为 0),返回退出码 */
+static int sh(const char *cwd, char **v, char *out, int cap) {
+    np_result r; char why[200]; int rc;
+    if (np_run(v, cwd, 0, 60, &r, why, sizeof why)) return -1;
+    rc = r.rc;
+    if (out && cap > 0) { long n = (long)r.outn; if (n > cap - 1) n = cap - 1; if (n > 0) mm_copy(out, (size_t)cap, r.out, (size_t)n); out[n > 0 ? n : 0] = 0; }
+    np_free(&r); return rc;
+}
+static int count_prefix(const char *dir, const char *pfx) {
+    sy_dir_t d; int n = 0;
+    if (sy_dir_open(&d, dir) != 0) return 0;
+    while (sy_dir_next(&d) == 1) if (!strncmp(d.name, pfx, strlen(pfx))) n++;
+    sy_dir_close(&d); return n;
+}
+static void rm_prefix(const char *dir, const char *pfx) {
+    sy_dir_t d; char p[1100];
+    if (sy_dir_open(&d, dir) != 0) return;
+    while (sy_dir_next(&d) == 1) if (!strncmp(d.name, pfx, strlen(pfx))) { cx_fmt(p, sizeof p, "%s/%s", dir, d.name); (void)sy_remove_all(p); }
+    sy_dir_close(&d);
+}
+static int write_table(const char *path, int complete) {
+    char b[2048];
+    cx_fmt(b, sizeof b, "key\tvalue\nproduct\tunisacc.com\nself\ttools/x.cx\nonchange\ttools/o.cx\nonchange_tag\tT\nproc_pat\tp\n%sinst_env\tE\n"
+             "lib\ta\nlib\tb\nlib\tc\nlock\tl1\ttools/\nlock\tl2\t-\ndoc\td*.md\n", complete ? "cache_sub\tcs\n" : "");
+    return sy_write_atomic(path, b, strlen(b), 0644);
+}
+static int load_cfg(void) {
+    char t[600]; cx_fmt(t, sizeof t, "%s/repo.tsv", g_tmp);
+    if (write_table(t, 1)) return -1;
+    sy_setenv("DEVSVC_REPO_TABLE", t, 1);
+    return dvb_cfg_load(g_tmp);
+}
+/* ---- 子进程案例 ---- */
+static int c_noroot(void) { int s = 0, k = 0; char tail[64], why[64], tree[64];
+    mg_set_root(0);
+    mg_sync("rd", "a", "b", "P", &s, &k); mg_try("rd", "a", "b", tree, sizeof tree, &s, why, sizeof why);
+    mg_derive("r", "rd", "--check", "x", tail, sizeof tail);
+    printf("lane=%d\n", mg_lane_derive("m", "r", "rd", "a-b", "o", "t", tree, sizeof tree)); return 0; }
+static int c_emptyroot(void) { int s = 0, k = 0; mg_set_root(""); mg_sync("rd", "a", "b", "P", &s, &k); return 0; }
+static int c_longroot(void) { int s = 0, k = 0; static char big[4096]; memset(big, 'a', sizeof big - 1); big[0] = '/'; mg_set_root(big);
+    mg_sync("rd", "a", "b", "P", &s, &k); return 0; }
+static int c_nosetup(void) { int s = 0, k = 0; char tree[64], why[64]; if (load_cfg()) return 9; mg_set_root(g_tmp); mg_try("rd", "a", "b", tree, sizeof tree, &s, why, sizeof why); (void)k; return 0; }
+static int c_nocfg(void) { int s = 0, k = 0; mg_set_root(g_tmp); if (mg_setup()) return 9; mg_sync("rd", "a", "b", "P", &s, &k); mg_teardown(); return 0; }
+static int c_setup_twice(void) { char first[1024]; int r2; if (mg_setup()) return 9; cx_fmt(first, sizeof first, "%s", mg_tmpdir());
+    r2 = mg_setup(); printf("second=%d same=%d exists=%d\n", r2, !strcmp(first, mg_tmpdir()), sy_exists(first)); mg_teardown(); return 0; }
+static int c_setup_fail(void) { int b = count_prefix(g_tmp, "devsvc-merge-"), r; *dvb_ovf() = 1; r = mg_setup();
+    printf("rc=%d left=%d tmp=%d\n", r, count_prefix(g_tmp, "devsvc-merge-") - b, mg_tmpdir()[0] != 0); *dvb_ovf() = 0; return 0; }
+static int c_teardown_fail(void) { char base[600], first[1024];
+    if (mg_setup()) return 9; cx_fmt(first, sizeof first, "%s", mg_tmpdir()); cx_fmt(base, sizeof base, "%s", g_tmp);
+    sy_chmod(base, 0555); mg_teardown();
+    printf("kept=%d exists=%d\n", !strcmp(first, mg_tmpdir()), sy_exists(first));
+    sy_chmod(base, 0755); mg_teardown(); printf("after=%d\n", mg_tmpdir()[0] != 0); return 0; }
+static int c_cfg_reload(void) { char t[600]; int r1, r2, r3; RepoCfg *c = dvb_cfg();
+    r1 = load_cfg(); r2 = dvb_cfg_load(g_tmp); printf("nlock=%d ndoc=%d r=%d,%d\n", c->nlockname, c->ndoc, r1, r2);
+    cx_fmt(t, sizeof t, "%s/bad.tsv", g_tmp); write_table(t, 0); sy_setenv("DEVSVC_REPO_TABLE", t, 1);
+    r3 = dvb_cfg_load(g_tmp); printf("bad=%d product=%d nlock=%d\n", r3, c->product[0] != 0, c->nlockname); return 0; }
+static int c_lane_snapshot(void) { char w[1100], tree[64]; int rc;
+    if (load_cfg() || mg_setup()) return 9; mg_set_root(g_tmp);
+    cx_fmt(w, sizeof w, "%s/derived/x", mg_tmpdir()); sy_mkdir_all(w, 0700);
+    rc = mg_lane_derive("/nonexistent", "/nonexistent", "/nonexistent", "a-b", "o", "t", tree, sizeof tree);
+    cx_fmt(w, sizeof w, "%s/derived", mg_tmpdir()); printf("rc=%d snapshot=%d\n", rc != 0, sy_exists(w)); mg_teardown(); return 0; }
+/* 在 g_tmp/repo 造一个合并冲突:kind 0 双方改同一文件,1 对方删除(无第三阶段),2 登记表大文件 */
+static int mk_conflict(int kind, char *repo, int cap) {
+    char f[700], big[1 << 10]; char *v[8]; char o[256]; int i;
+    cx_fmt(repo, cap, "%s/repo", g_tmp); sy_remove_all(repo); sy_mkdir_all(repo, 0755);
+    cx_fmt(f, sizeof f, "%s/doc.txt", repo);
+#define G(...) do { char *a_[] = {"git", "-C", repo, __VA_ARGS__, 0}; sh(0, a_, o, sizeof o); } while (0)
+    G("init", "-q"); G("config", "user.email", "x@x"); G("config", "user.name", "x"); G("checkout", "-q", "-b", "main");
+    sy_write_atomic(f, "base\n", 5, 0644); G("add", "doc.txt"); G("commit", "-qm", "b");
+    G("checkout", "-q", "-b", "side");
+    if (kind == 1) { G("rm", "-q", "doc.txt"); } else if (kind == 0) { sy_write_atomic(f, "theirs\n", 7, 0644); G("add", "doc.txt"); }
+    else { char *p = malloc(1 << 20); long n = 0; for (i = 0; i < 33000; i++) n += snprintf(p + n, 40, "t%05d\n", i); sy_write_atomic(f, p, n, 0644); G("add", "doc.txt"); free(p); }
+    G("commit", "-qm", "t"); G("checkout", "-q", "main");
+    if (kind == 2) { char *p = malloc(1 << 20); long n = 0; for (i = 0; i < 100; i++) n += snprintf(p + n, 40, "o%05d\n", i); sy_write_atomic(f, p, n, 0644); G("add", "doc.txt"); }
+    else { sy_write_atomic(f, "ours\n", 5, 0644); G("add", "doc.txt"); }
+    G("commit", "-qm", "o"); G("merge", "-q", "side");
+    (void)v; (void)big; return 0;
+}
+static int c_union_doc(void) { char repo[600], t1[600]; int r, kind = 1; int b1 = count_prefix("/tmp", "devsvc-mdoc-"), b2 = count_prefix(g_tmp, "devsvc-mdoc-");
+    if (mk_conflict(kind, repo, sizeof repo)) return 9;
+    r = mg_union_doc(repo, "doc.txt"); cx_fmt(t1, sizeof t1, "%s", g_tmp);
+    printf("rc=%d leak=%d\n", r != 0, (count_prefix("/tmp", "devsvc-mdoc-") - b1) + (count_prefix(g_tmp, "devsvc-mdoc-") - b2));
+    rm_prefix("/tmp", "devsvc-mdoc-"); return 0; }
+/* 临时文件名唯一:先放三个序号 2 的诱饵文件,第一次调用(序号 1)不得碰它们,第二次调用(序号 2)才删 */
+static int c_union_names(void) { char repo[600], d[3][700]; int r1, r2, i, a1 = 0, a2 = 0; const char *k = "bot";
+    if (mk_conflict(1, repo, sizeof repo)) return 9;
+    for (i = 0; i < 3; i++) { cx_fmt(d[i], sizeof d[i], "%s/devsvc-mdoc-%c-%d-2", g_tmp, k[i], (int)sy_pid()); sy_write_atomic(d[i], "x", 1, 0644); }
+    r1 = mg_union_doc(repo, "doc.txt"); for (i = 0; i < 3; i++) a1 += sy_exists(d[i]) ? 1 : 0;
+    r2 = mg_union_doc(repo, "doc.txt"); for (i = 0; i < 3; i++) a2 += sy_exists(d[i]) ? 1 : 0;
+    printf("after1=%d after2=%d rc=%d,%d\n", a1, a2, r1 != 0, r2 != 0); return 0; }
+static int c_union_reg(void) { char repo[600]; int r; if (mk_conflict(2, repo, sizeof repo)) return 9;
+    r = mg_union_registry(repo, "doc.txt", "union-sort"); printf("rc=%d\n", r); return 0; }
+
+/* ---- 父进程 ---- */
+static int run_case(const char *name, char *out, int cap) {
+    char *v[] = {"sh", "./unisacc.com", (char *)g_self, "--", "case", (char *)name, 0};
+    return sh(0, v, out, cap);
+}
+static void expect(const char *name, const char *needle, const char *label) {
+    static char out[8192]; int rc = run_case(name, out, sizeof out);
+    char note[300]; cx_fmt(note, sizeof note, "rc=%d out=%.200s", rc, out);
+    ck(rc == 0 && strstr(out, needle) != 0, label, note);
+}
+int main(int argc, char **argv) {
+    int i;
+    if (argc >= 3 && !strcmp(argv[1], "case")) {
+        const char *n = argv[2]; cx_fmt(g_tmp, sizeof g_tmp, "%s", getenv("CHECK_DVMG_TMP") ? getenv("CHECK_DVMG_TMP") : "/tmp");
+        sy_setenv("TMPDIR", g_tmp, 1);
+        if (!strcmp(n, "noroot")) return c_noroot();
+        if (!strcmp(n, "emptyroot")) return c_emptyroot();
+        if (!strcmp(n, "longroot")) return c_longroot();
+        if (!strcmp(n, "nosetup")) return c_nosetup();
+        if (!strcmp(n, "nocfg")) return c_nocfg();
+        if (!strcmp(n, "setup_twice")) return c_setup_twice();
+        if (!strcmp(n, "setup_fail")) return c_setup_fail();
+        if (!strcmp(n, "teardown_fail")) return c_teardown_fail();
+        if (!strcmp(n, "cfg_reload")) return c_cfg_reload();
+        if (!strcmp(n, "lane_snapshot")) return c_lane_snapshot();
+        if (!strcmp(n, "union_doc")) return c_union_doc();
+        if (!strcmp(n, "union_reg")) return c_union_reg();
+        if (!strcmp(n, "union_names")) return c_union_names();
+        return 2;
+    }
+    for (i = 1; i < argc; i++) if (!strcmp(argv[i], "--quiet")) g_quiet = 1;
+    {   char base[256]; if (sy_mkdtemp(sy_tmpdir(), "check-dvmg-", g_tmp, sizeof g_tmp)) return 2; (void)base;
+        sy_setenv("CHECK_DVMG_TMP", g_tmp, 1); }
+    expect("noroot", "reason=no-root", "refuse-no-root-sync");
+    {   static char o[8192]; run_case("noroot", o, sizeof o);
+        ck(strstr(o, "fn=mg_try") && strstr(o, "fn=mg_derive") && strstr(o, "fn=mg_lane_derive") && strstr(o, "lane=1") && !strstr(o, "SYNC_FAIL\trc="), "refuse-no-root-all-entries", o); }
+    expect("emptyroot", "reason=empty-root", "refuse-empty-root");
+    expect("longroot", "reason=root-too-long", "set-root-bounded");
+    expect("nosetup", "reason=no-setup", "refuse-no-setup");
+    expect("nocfg", "reason=config-not-loaded", "refuse-config-not-loaded");
+    expect("setup_twice", "second=1 same=1 exists=1", "setup-twice-refuses");
+    expect("setup_fail", "left=0 tmp=0", "setup-failure-removes-dir");
+    expect("teardown_fail", "kept=1 exists=1", "teardown-keeps-path-on-failure"); expect("teardown_fail", "after=0", "teardown-retry-clears-path");
+    expect("cfg_reload", "nlock=2 ndoc=1 r=0,0\nbad=-2 product=0 nlock=0", "cfg-load-resets-and-clears-on-failure");
+    expect("lane_snapshot", "rc=1 snapshot=0", "lane-derive-removes-snapshot");
+    expect("union_doc", "leak=0", "union-doc-no-temp-leak");
+    expect("union_reg", "rc=-1", "union-registry-refuses-over-32768");
+    expect("union_names", "after1=3 after2=0 rc=1,1", "union-doc-unique-temp-names");
+    sy_remove_all(g_tmp);
+    printf("CHECK_DVMG\tpass=%d\tfail=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

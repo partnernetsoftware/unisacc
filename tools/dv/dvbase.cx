@@ -31,13 +31,15 @@ static RepoCfg cfg;
 static int ovf;
 RepoCfg *dvb_cfg(void) { return &cfg; }
 int *dvb_ovf(void) { return &ovf; }
+static int cfg_ok;   /* dvb_cfg_load 成功后为 1,失败清零 */
+int dvb_cfg_loaded(void) { return cfg_ok; }
 int dvb_cfg_set(char *dst, int cap, const char *v, long n) {
     if (n <= 0 || n >= cap) { ovf++; return 0; }
     if (mm_copy(dst, cap, v, n)) { ovf++; return 0; }
     dst[n] = 0; return 1;
 }
 /* 0 成功;-1 读不到表;-2 缺键、重复键或 lib 不是恰三行 */
-int dvb_cfg_load(const char *root) {
+static int cfg_load_in(const char *root) {
     unsigned char *b = 0; int64_t n = 0; char *s, *e, *end, *t, *t2; int nlib = 0, seen = 0, bad = 0; const char *ov = getenv("DEVSVC_REPO_TABLE");
     static const char *keys[] = {"product", "self", "onchange", "onchange_tag", "proc_pat", "cache_sub", "inst_env"};
     if (ov && *ov) { if (snprintf(cfg.table, sizeof cfg.table, "%s", ov) >= (int)sizeof cfg.table) return -1; }
@@ -47,9 +49,9 @@ int dvb_cfg_load(const char *root) {
        只有其中路径与实际所读的表一致才认作 pinned,继承来的过期标记不冒充。 */
     {   const char *pin = getenv("DEVSVC_REPO_TABLE_PIN"), *c = pin ? strchr(pin, ':') : 0;
         if (sy_sha256_hex(b, n, cfg.tabsha)) { free(b); return -1; }
-        if (cx_fmt(cfg.tabsrc, sizeof cfg.tabsrc, "%s", ov && *ov ? "env" : "worktree") || cx_fmt(cfg.tabrev, sizeof cfg.tabrev, "-")) return 3;
+        if (cx_fmt(cfg.tabsrc, sizeof cfg.tabsrc, "%s", ov && *ov ? "env" : "worktree") || cx_fmt(cfg.tabrev, sizeof cfg.tabrev, "-")) { free(b); return 3; }
         if (ov && *ov && c && c > pin && c - pin < (long)sizeof cfg.tabrev && !strcmp(c + 1, cfg.table)) {
-            if (cx_fmt(cfg.tabsrc, sizeof cfg.tabsrc, "pinned") || cx_fmt(cfg.tabrev, sizeof cfg.tabrev, "%.*s", (int)(c - pin), pin)) return 3; } }
+            if (cx_fmt(cfg.tabsrc, sizeof cfg.tabsrc, "pinned") || cx_fmt(cfg.tabrev, sizeof cfg.tabrev, "%.*s", (int)(c - pin), pin)) { free(b); return 3; } } }
     for (s = (char *)b, end = s + n; s < end; s = e + 1) {
         long kl, vl; int k; char *dst[] = {cfg.product, cfg.self, cfg.onchange, cfg.onchange_tag, cfg.proc_pat, cfg.cache_sub, cfg.inst_env};
         int cap[] = {sizeof cfg.product, sizeof cfg.self, sizeof cfg.onchange, sizeof cfg.onchange_tag, sizeof cfg.proc_pat, sizeof cfg.cache_sub, sizeof cfg.inst_env};
@@ -76,6 +78,15 @@ int dvb_cfg_load(const char *root) {
     }
     free(b);
     return (bad || seen != 127 || nlib != 3) ? -2 : 0;
+}
+/* 每次装载从零开始(计数器 nlockname/ndoc 不累加);失败时清空已填各项并保留 table 路径供报错,cfg_ok 清零 */
+int dvb_cfg_load(const char *root) {
+    char table[sizeof cfg.table]; int rc;
+    cfg_ok = 0; memset(&cfg, 0, sizeof cfg);
+    rc = cfg_load_in(root);
+    if (rc) { memcpy(table, cfg.table, sizeof table); memset(&cfg, 0, sizeof cfg); memcpy(cfg.table, table, sizeof table); return rc; }
+    cfg_ok = 1;
+    return 0;
 }
 void dvb_clean(char *s) { for (; *s; s++) if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' '; }
 int dvb_runcap_step(char **argv, char *out, int cap, const char *step) {
