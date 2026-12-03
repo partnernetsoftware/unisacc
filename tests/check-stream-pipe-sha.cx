@@ -1,0 +1,48 @@
+/* Compare the public receipt with independent software hashing of XSR1. */
+#pragma cx use stream.pipe
+#pragma cx use stream.item
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use sys.io
+
+static int identity(void *ctx, void *input, void *output, char *why, int cap) {
+    xs_item *in = input, *out = output;
+    (void)ctx; (void)why; (void)cap;
+    *out = *in;
+    xs_item_init(in);
+    return 0;
+}
+static int equals(long n) {
+    long capacity = n ? n : 1;
+    unsigned char *buf = mm_alloc(capacity);
+    if (!buf) return 0;
+    for (long i = 0; i < n; i++) buf[i] = (unsigned char)((i * 73L) ^ (i >> 4));
+    unsigned char record[96] = {'X', 'S', 'R', '1', 1, 0, 0, 0, 7};
+    for (int i = 0; i < 8; i++) record[16 + i] = record[56 + i] = (unsigned char)((unsigned long long)n >> (8 * i));
+    cx_sha256(buf, n, record + 24);
+    if (mm_copy(record + 64, 32, record + 24, 32)) { mm_free(buf); return 0; }
+    char want[65], got[65], why[64];
+    cx_sha256_hex(record, sizeof record, want);
+    int h;
+    if (xs_open(&h, 2L * 1024 * 1024)) { mm_free(buf); return 0; }
+    xs_item in, out;
+    xs_item_init(&in); xs_item_init(&out);
+    int adopted = xs_item_set(&in, 1, buf, n, capacity) == 0;
+    int ok = adopted && !xs_add(h, 7, 1, 1, identity, 0) && !xs_run(h, &in, &out, why, sizeof why) &&
+        !xs_receipt_id(h, got, sizeof got) && tx_eqz(got, want);
+    if (!adopted) mm_free(buf);
+    xs_item_drop(&in); xs_item_drop(&out); xs_close(h);
+    return ok;
+}
+int main(void) {
+    static const long sizes[] = {0, 1, 4095, 4096, 4097, 65536, 2097152};
+    int failed = 0;
+    for (int i = 0; i < (int)(sizeof sizes / sizeof sizes[0]); i++) {
+        int ok = equals(sizes[i]);
+        failed += !ok;
+        sy_printf("%s\treceipt-software-oracle n=%ld\n", ok ? "PASS" : "FAIL", sizes[i]);
+    }
+    sy_printf("CHECK_STREAM_PIPE_SHA\tchecks=7\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
