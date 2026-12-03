@@ -1,0 +1,81 @@
+/* tools/check-devfast-env.cx -- every environment variable name read by the product sources must be classified in
+ * tools/dv/dvfenv.cx (table between DVFENV-TABLE-BEGIN and DVFENV-TABLE-END). An unclassified name fails.
+ * Reads: a literal name right after sy_env( / sy_env_or( / getenv( / kn_env( , and any "UNISACC_*" or "UNISA_*" string literal
+ * (helpers such as syp_inject_match take the name as a literal too). Scans the roots given as arguments (default: cx src).
+ * For a product built from another tree (the plain-unit product), pass that tree's src too: cx tools/check-devfast-env.cx -- cx src DIR.
+ * Also fails when a table row has an unknown class letter. Read-only.
+ * usage: cx tools/check-devfast-env.cx -- [ROOT...]   prints CHECK_DEVFAST_ENV names=N unclassified=M */
+#pragma cx use sys.io
+#pragma cx use dv.dvffmt
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+
+static char *slurp(const char *p, int64_t *n) {
+    unsigned char *b = 0; *n = 0;
+    if (sy_read_file(p, &b, n, 1 << 26)) return 0;
+    char *t = malloc((size_t)*n + 1); dvf_copy(t, (long)*n + 1, b, (long)*n); t[*n] = 0; return t;
+}
+static char *seen[2000]; static int nseen; static char *where[2000];
+static int is_nm(int c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+static void note(const char *nm, const char *file) {
+    for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], nm)) return;
+    if (nseen < 2000) { seen[nseen] = strdup(nm); where[nseen] = strdup(file); nseen++; }
+}
+static void scan(const char *file) {
+    int64_t n; char *t = slurp(file, &n); if (!t) return;
+    for (char *p = t; (p = strchr(p, '"')); ) {
+        char *q = p + 1; while (is_nm(*q)) q++;
+        size_t len = (size_t)(q - p - 1);
+        if (*q == '"' && len >= 3) {
+            char nm[200]; if (len < sizeof nm) { dvf_copy(nm, (long)sizeof nm, p + 1, (long)len); nm[len] = 0;
+                int pref = !strncmp(nm, "UNISACC_", 8) || !strncmp(nm, "UNISA_", 6);
+                int call = 0; for (const char *k = p; k > t && k > p - 14; k--) if (k[-1] == '(' ) { const char *e = k - 1; const char *fns[] = { "sy_env", "sy_env_or", "getenv", "kn_env", 0 };
+                    for (int f = 0; fns[f]; f++) { size_t fl = strlen(fns[f]); if ((size_t)(e - t) >= fl && !memcmp(e - fl, fns[f], fl)) call = 1; } break; }
+                if (pref || call) note(nm, file); }
+            p = q + 1;
+        } else p++;
+    }
+    free(t);
+}
+/* every .cx/.c/.h file under DIR (depth <= 12), scanned; 0 on success. Directory reads use sys.posix, formatting is bounded. */
+static int walk(const char *dir, int depth) {
+    sy_dir_t d; char p[700];
+    if (depth > 12 || sy_dir_open(&d, dir) < 0) return 1;
+    int rc = 0;
+    for (;;) {
+        int r = sy_dir_next(&d);
+        if (r < 0) continue;
+        if (r == 0) break;
+        int w = dvf_fmt(p, sizeof p, "%s/%s", dir, d.name);
+        if (w < 0 || (size_t)w >= sizeof p) { rc = 1; break; }
+        if (d.kind == 'd') { if (walk(p, depth + 1)) rc = 1; }
+        else if (d.kind == 'f' && w > 2) {
+            const char *e = p + w;
+            if ((w > 3 && !strcmp(e - 3, ".cx")) || !strcmp(e - 2, ".c") || !strcmp(e - 2, ".h")) scan(p);
+        }
+    }
+    sy_dir_close(&d);
+    return rc;
+}
+int main(int argc, char **argv) {
+    int64_t tn; char *tab = slurp("tools/dv/dvfenv.cx", &tn);
+    if (!tab) { printf("FAIL\ttable\ttools/dv/dvfenv.cx unreadable\n"); return 1; }
+    char *b = strstr(tab, "DVFENV-TABLE-BEGIN"), *e = strstr(tab, "DVFENV-TABLE-END");
+    if (!b || !e) { printf("FAIL\ttable\tmarkers missing\n"); return 1; }
+    *e = 0; int bad = 0;
+    const char *roots[20]; int nr = 0;
+    if (argc > 1) for (int i = 1; i < argc && nr < 20; i++) roots[nr++] = argv[i]; else { roots[nr++] = "cx"; roots[nr++] = "src"; }
+    for (int r = 0; r < nr; r++) {
+        if (walk(roots[r], 0)) { printf("FAIL\tscan\t%s cannot be walked or a path is too long\n", roots[r]); bad++; }
+    }
+    int un = 0;
+    for (int i = 0; i < nseen; i++) {
+        char key[260]; dvf_fmt(key, sizeof key, "{ \"%s\", \"", seen[i]);
+        char *row = strstr(b, key);
+        if (!row) { printf("FAIL\tunclassified\t%s\t%s\n", seen[i], where[i]); un++; continue; }
+        char c = row[strlen(key)];
+        if (c != 'P' && c != 'A' && c != 'N' && c != 'T') { printf("FAIL\tbad-class\t%s\n", seen[i]); un++; }
+    }
+    printf("CHECK_DEVFAST_ENV\tnames=%d\tunclassified=%d\n", nseen, un + bad);
+    return (un + bad) ? 1 : 0;
+}
