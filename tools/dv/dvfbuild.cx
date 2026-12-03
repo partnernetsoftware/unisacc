@@ -1,11 +1,11 @@
 #pragma cx module dvfbuild
 #pragma cx use sys.io
-#pragma cx use dvffmt
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use sys.proc
 #pragma cx use sys.time
 #pragma cx use sys.sha
+#pragma cx use dvffmt
 #pragma cx use dvfplan
 /* dvfbuild: module (b) of devsvc fast: plain unit objects cached by content identity, up to 4 compiles in parallel,
  * one absolute deadline for the whole build. Caches objects only (each with a .sum), never a verdict.
@@ -20,13 +20,26 @@ static int file_sha(const char *p, char hex[65]) {
     sy_sha256_hex(b, (long)n, hex); free(b); return 0;
 }
 int dvfb_art_ok(const char *p) {
-    char sp[720], want[100], got[65]; unsigned char *b = 0; int64_t n = 0;
+    char sp[720], want[100], got[65], sg[300]; unsigned char *b = 0; int64_t n = 0; sy_stat_t st;
     dvf_fmt(sp, sizeof sp, "%s.sum", p);
-    if (sy_read_file(sp, &b, &n, 200)) return 0;
+    if (sy_read_file(sp, &b, &n, 400)) return 0;
     if (n < 64) { free(b); return 0; }
-    dvf_copy(want, (long)sizeof want, b, 64); want[64] = 0; free(b);
+    dvf_copy(want, (long)sizeof want, b, 64); want[64] = 0;
+    if (sy_stat(p, &st)) { free(b); return 0; }      /* the stat is taken before any byte is hashed */
+    int sl = dvf_fmt(sg, sizeof sg, "%lu %ld %ld %lld %lld", st.dev, st.size, st.ino, (long long)st.mtime_ns, (long long)st.ctime_ns);
+    /* .sum = 64 hex, then optionally "\n" + the stat signature of the object as it was when its hash was last verified: an equal stat
+     * (dev, size, inode, mtime_ns, ctime_ns) means the same bytes, so the object is not re-read and re-hashed on every run */
+    if (n == 65 + sl && b[64] == '\n' && !memcmp(b + 65, sg, (size_t)sl)) { free(b); return 1; }
+    free(b);
     if (file_sha(p, got)) return 0;
-    return memcmp(want, got, 64) == 0;
+    if (memcmp(want, got, 64)) return 0;
+    long long now = (long long)sy_wall_s() * 1000000000LL, m = st.mtime_ns > st.ctime_ns ? st.mtime_ns : st.ctime_ns;
+    if (m <= now - 2000000000LL) {                   /* not racy: remember the verified signature (best effort, atomic rename) */
+        char tmp[780], out[400]; dvf_fmt(tmp, sizeof tmp, "%s.%d", sp, (int)getpid());
+        int on = dvf_fmt(out, sizeof out, "%s\n%s", want, sg);
+        if (!sy_write_file(tmp, out, on, 0600)) { if (sy_rename(tmp, sp)) sy_unlink(tmp); }
+    }
+    return 1;
 }
 int dvfb_art_publish(const char *tmp, const char *dst) {
     char hx[65], sp[720], st[760];
@@ -99,7 +112,7 @@ int dvfb_build(void *plan, const char *cache, const char *prod, const char *flag
     char pk[65], pgh[65]; sy_sha256_hex(carrier, (long)strlen(carrier), pk);
     if (pgtxt) sy_sha256_hex(pgtxt, (long)pgn, pgh); else dvf_copy(pgh, (long)sizeof pgh, "none", 5);
     char idk[400]; dvf_fmt(idk, sizeof idk, "%s:%s:%s", dvfp_planhash(plan), pk, pgh);   /* carrier identity; unit keys already carry product identity */
-    char psha[65]; if (file_sha(prod, psha)) { dvf_fmt(why, (size_t)whycap, "product unreadable for carrier key"); return 1; }
+    char psha[65]; if (dvfp_sha_memo(cache, prod, psha)) { dvf_fmt(why, (size_t)whycap, "product unreadable for carrier key"); return 1; }
     { char all[1300]; dvf_fmt(all, sizeof all, "carrier3:%s:%s:%s:prod=%s", pk, pgh, flags, psha); sy_sha256_hex(all, (long)strlen(all), pk); }
     dvf_fmt(cobj, (size_t)pcap, "%s/o/carrier-%s.o", cache, pk);
     if (pgtxt) dvf_fmt(pobj, (size_t)pcap, "%s/o/pg-%s.o", cache, pk); else pobj[0] = 0;

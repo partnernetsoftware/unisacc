@@ -50,7 +50,10 @@ int main(int argc, char **argv) {
     if (dvfl_probe(prod, td, why, sizeof why)) { char w2[400]; dvf_fmt(w2, sizeof w2, "product has no plain unit support: %s", why); return fallback(com, w2, argc, argv, ai); }
     void *plan = dvfp_new();
     char h1[65], h2[65];
-    if (sha_of(prod, h1) || sha_of(com, h2)) return fallback(com, "product unreadable", argc, argv, ai);
+    char selfsha[65]; long tp0 = sy_now_ms();
+    if (dvfp_sha_memo(cache, prod, h1) || dvfp_sha_memo(cache, com, h2)) return fallback(com, "product unreadable", argc, argv, ai);
+    if (dvfp_sha_memo(cache, "/proc/self/exe", selfsha)) dvf_copy(selfsha, (long)sizeof selfsha, "unknown", 8);
+    long tp1 = sy_now_ms();
     /* Not part of the shared ident: a unit's compile depends only on the cxroot.tsv nearest to THAT unit (compiler rule), and
      * dvfp_load puts every unit's own nearest root (path and content) into its own key, the entry unit's included. Putting the
      * entry's root into every key too would only recompile unrelated units (equivalent for correctness, worse for speed).
@@ -61,18 +64,26 @@ int main(int argc, char **argv) {
     dvf_fmt(ident, sizeof ident, "prod=%s\ncom=%s\ntarget=lnx/x86_64\nplain=%s\ncenv=%s\n", h1, h2, sy_env_or("UNISACC_UNIT_PLAIN", "unset"), cenv_id);
     dvfp_set_ident(plan, ident, flags);
     int left = (int)((deadline - sy_now_ms()) / 1000);
-    if (dvfp_load(plan, com, argv[1], left, norm, why, sizeof why)) return fallback(com, why, argc, argv, ai);
+    long tp2 = sy_now_ms();
+    int lr = !strcmp(sy_env_or("DF_INC", "0"), "1") ? /* incremental plan/key is opt-in (DF_INC=1) until check-s0-inc is a registered batch */ dvfp_load_inc(plan, com, argv[1], left, norm, cache, selfsha, why, sizeof why)
+                                                   : dvfp_load(plan, com, argv[1], left, norm, why, sizeof why);
+    if (lr) return fallback(com, why, argc, argv, ai);
+    long tp3 = sy_now_ms();
+    if (sy_env("DF_VERBOSE")) fprintf(stderr, "DEVFAST_PHASE sha_ms=%ld plan_key_ms=%ld how=%d rekeyed=%d plan_ms=%ld key_ms=%ld\n", tp1 - tp0, tp3 - tp2, dvfp_how(plan), dvfp_nrekey(plan), dvfp_plan_ms(plan), dvfp_key_ms(plan));
     char cobj[640], pobj[640]; int nre = 0, nhit = 0;
     if (dvfb_build(plan, cache, prod, flags, norm, deadline, com, cobj, pobj, sizeof cobj, 0, 0, 0, why, sizeof why, &nre, &nhit)) return fallback(com, why, argc, argv, ai);
+    long tp4 = sy_now_ms();
     if (dvfp_unchanged(plan, norm)) return fallback(com, "input changed during build", argc, argv, ai);
+    long tp5 = sy_now_ms();
     int nu = dvfp_count(plan); const char *objs[410]; int no = 0; char op[400][640];
     objs[no++] = cobj; if (pobj[0]) objs[no++] = pobj;
-    char ik[65]; { char *ikb = malloc(1 << 16); char lk[65]; if (sha_of("/proc/self/exe", lk)) dvf_copy(lk, (long)sizeof lk, "unknown", 8);
+    char ik[65]; { char *ikb = malloc(1 << 16); char lk[65]; dvf_copy(lk, (long)sizeof lk, selfsha, (long)strlen(selfsha) + 1);
       int64_t in = dvf_fmt(ikb, 1 << 16, "img3\nlinker=%s\n%s\n%s\n", lk, cobj, pobj);
       for (int i = 0; i < nu && i < 400; i++) { dvfb_obj_path(plan, i, cache, op[i], sizeof op[i]); if (!dvfb_art_ok(op[i])) return fallback(com, "object failed verification", argc, argv, ai); objs[no++] = op[i]; in += dvf_fmt(ikb + in, 100, "%s\n", dvfp_key_of(plan, i)); }
       sy_sha256_hex(ikb, (long)in, ik); free(ikb); }
     char img[700]; dvf_fmt(img, sizeof img, "%s/img/%s.elf", cache, ik);
     long t1 = sy_now_ms();
+    if (sy_env("DF_VERBOSE")) fprintf(stderr, "DEVFAST_PHASE build_ms=%ld unchanged_ms=%ld objverify_img_key_ms=%ld\n", tp4 - tp3, tp5 - tp4, t1 - tp5);
     if (!dvfb_art_ok(img)) {
         char tmpimg[760]; dvf_fmt(tmpimg, sizeof tmpimg, "%s/tmp/%d.elf", cache, (int)getpid());
         if (dvfl_link(no, objs, tmpimg, why, sizeof why)) return fallback(com, why, argc, argv, ai);
