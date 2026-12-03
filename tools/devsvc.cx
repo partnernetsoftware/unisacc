@@ -443,11 +443,20 @@ static void pin_sweep(void) {
     }
     sy_dir_close(&d);
     for (i = 0; i < n; i++) {
-        long pid = 0, ms = 0; char pp[PW], proc[64];
+        long pid = 0, ms = 0; char pp[PW], lk[PW + 8], proc[64];
         (void)pin_name(names[i], &pid, &ms);
-        F(pp, sizeof pp, "%s/%s", t, names[i]); F(proc, sizeof proc, "/proc/%ld", pid);
-        if (pid == sy_pid() || sy_exists(proc) == 1 || ms > now - 3600000L) { kept++; continue; }
-        if (!sy_remove_all(pp)) swept++; else kept++;
+        F(pp, sizeof pp, "%s/%s", t, names[i]); F(lk, sizeof lk, "%s.lock", pp); F(proc, sizeof proc, "/proc/%ld", pid);
+        if (pid == sy_pid()) { kept++; continue; }
+        if (sy_exists(lk) == 1) {   /* 新版构造者全程持有目录旁的锁:拿得到非阻塞排他锁才算属主已死(跨 pid 命名空间与时钟跳变都不误清) */
+            int fd = sy_open(lk, O_RDWR | O_CLOEXEC, 0600), ok = 0;
+            if (fd >= 0 && !sy_flock(fd, 2 | 4)) { ok = !sy_remove_all(pp); if (ok) sy_unlink(lk); }
+            if (fd >= 0) sy_close(fd);
+            if (ok) swept++; else kept++;
+        } else {   /* 无锁文件的旧版目录:属主 pid 已不在且目录 mtime 早于 24 小时前才清 */
+            sy_stat_t st;
+            if (sy_exists(proc) == 1 || sy_stat(pp, &st) || st.mtime > now / 1000 - 86400L) { kept++; continue; }
+            if (!sy_remove_all(pp)) swept++; else kept++;
+        }
     }
     if (swept || kept) fprintf(stderr, "dv: swept %d stale dv-pin dir(s) under %s, kept %d (live owner, newer than 1 h, or not removable)\n", swept, t, kept);
 }
@@ -458,6 +467,12 @@ static int build(const char *root, const char *prod, const char *bin, const char
     /* 私有目录:在 TMPDIR 下按 pid 加毫秒时间命名,先清掉同名旧目录(被杀留下、pid 复用),避免旧树文件混进新构造 */
     F(tmp, sizeof tmp, "%s/dv-pin-%d-%ld", sy_tmpdir(), sy_pid(), sy_now_ms()); F(src, sizeof src, "%s/%s", tmp, c_self);
     if (ovf || (sy_exists(tmp) == 1 && sy_remove_all(tmp)) || sy_mkdir_all(tmp, 0700)) return -1;
+    /* 目录旁(目录外)的锁文件,全程持有排他 flock,O_CLOEXEC 不被子进程继承;清扫只在拿得到该锁时才清此目录 */
+    char pinlock[PW + 8]; int lockfd = -1;
+    if (cx_fmt(pinlock, sizeof pinlock, "%s.lock", tmp) || (lockfd = sy_open(pinlock, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) < 0 || sy_flock(lockfd, 2 | 4)) {
+        if (lockfd >= 0) sy_close(lockfd);
+        (void)sy_remove_all(tmp); return -1;
+    }
     {   char *v[24]; int k = 0, i;
         v[k++] = "sh"; v[k++] = "-c"; v[k++] = "d=$1; h=$2; shift 2; git archive \"$h\" -- cxroot.tsv \"$@\" | tar -x -C \"$d\""; v[k++] = "sh"; v[k++] = tmp; v[k++] = hd;
         v[k++] = c_self; v[k++] = c_lib[0]; v[k++] = c_lib[1]; v[k++] = c_lib[2];
@@ -478,6 +493,7 @@ static int build(const char *root, const char *prod, const char *bin, const char
         }
     }
     (void)sy_remove_all(tmp);
+    sy_unlink(pinlock); sy_close(lockfd);
     return rc;
 }
 
