@@ -1940,6 +1940,13 @@ int main(int argc, char **argv) {
             "case \"$*\" in\n"
             "  *\"tools/devsvc.cx -- prebuild-self\"*) exit 2 ;;\n"
             "  *\"tools/check-real-commit.cx\"*) exit 99 ;;\n"
+            "  *\"tools/dvqualify.cx\"*\"--prepare-prerun-kernels\"*)\n"
+            "    if [ \"$KPROBE\" != valid ]; then\n"
+            "      [ \"$8\" = --verify-kernels ] || { echo 'missing verify-only' >&2; exit 2; }\n"
+            "      echo 'constructor identity changed' >&2; exit 2\n"
+            "    fi\n"
+            "    [ -z \"$8\" ] || exit 2\n"
+            "    printf 'QUALIFY_LAYOUT_READY\\t%s\\n' \"$KLAYOUT\"; exit 0 ;;\n"
             "  *\"tools/dvqualify.cx\"*)\n"
             "    out=''; ids=''\n"
             "    while [ $# -gt 0 ]; do\n"
@@ -1949,6 +1956,10 @@ int main(int argc, char **argv) {
             "    done\n"
             "    root=$(dirname \"$0\"); sha=$(sha256sum \"$0\"); sha=${sha%% *}\n"
             "    rev=$(git -C \"$root\" rev-parse HEAD) || exit 2\n"
+            "    if [ \"$ids\" = cx-core-run-diff ]; then\n"
+            "      [ \"$UNISACC_PRERUN_QUALIFY_LAYOUT\" = \"$KLAYOUT\" ] &&\n"
+            "      [ \"$UNISACC_KERNELS_MATERIAL_DIR\" = \"$KDIR\" ] || exit 2\n"
+            "    fi\n"
             "    printf '# source=%s layout=fixture ape_sha256=%s\\n' \"$rev\" \"$sha\" > \"$out\"\n"
             "    printf 'batch\\tdomain\\tstatus\\trc\\tcandidate\\tms\\tload1\\tretries\\tnote\\n' >> \"$out\"\n"
             "    for id in $(printf '%s' \"$ids\" | tr ',' ' '); do\n"
@@ -1983,6 +1994,32 @@ int main(int argc, char **argv) {
            ckk_has(out, CPD_OUT, "PRERUN_RUN\tstatus=DONE\tran=2\tskipped=1\t") &&
            ckk_has(out2, CPD_OUT, "PRERUN_RUN\tstatus=DONE\tran=0\tskipped=3\t"),
            "prebuild-self-devsvc-and-keep-going: calls devsvc prebuild-self and under --keep-going writes done marker and continues past rc=2");
+        char kplan[CPD_PW], ktable[CPD_PW], kmat[CPD_PW], kdone[CPD_PW], kstrict[CPD_PW];
+        static const char kernel_plan[] = "window\tjobs\tphase\tcount\tids\nW0000\t1\tnormal\t1\tcx-core-run-diff\n";
+        if (cx_fmt(kplan, sizeof kplan, "%s/kplan", work) || sy_mkdir_all(kplan, 0700) ||
+            cx_fmt(ktable, sizeof ktable, "%s/windows.tsv", kplan) ||
+            sr_pin_no_purge(kplan) ||
+            cx_fmt(kmat, sizeof kmat, "%s/qualify-kernels-material", kplan) ||
+            cx_fmt(kdone, sizeof kdone, "%s/run.done", kplan) ||
+            cx_fmt(kstrict, sizeof kstrict, "%s/strict-W0000.tsv", kplan) ||
+            cx_write(ktable, kernel_plan, sizeof kernel_plan - 1)) return 2;
+        if (cx_fmt(cmd, sizeof cmd,
+            "KLAYOUT='%s' KDIR='%s' UNISACC_KERNELS_MATERIAL_DIR='%s' "
+            "'%s' run --root '%s' --candidate '%s' --out '%s'",
+            pbroot, kmat, pbroot, cpd_pd_bin, pbroot, pbcom, kplan)) return 2;
+        int bad_k = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
+        ck(bad_k == 2 && ckk_has(out, CPD_OUT, "kernels-prep-failed") &&
+           ckk_has(out, CPD_OUT, "constructor identity changed") &&
+           !ckk_has(out, CPD_OUT, "PRERUN_RUN_START") && sy_exists(kstrict) == 0 && sy_exists(kdone) == 0,
+           "kernels-prep-fail-stops-before-window-1");
+        if (cx_fmt(cmd, sizeof cmd,
+            "KPROBE=valid KLAYOUT='%s' KDIR='%s' UNISACC_KERNELS_MATERIAL_DIR= "
+            "'%s' run --root '%s' --candidate '%s' --out '%s'",
+            pbroot, kmat, cpd_pd_bin, pbroot, pbcom, kplan)) return 2;
+        int good_k = ckk_sh("check-prerun-drive", cmd, out, sizeof out);
+        ck(good_k == 0 && ckk_has(out, CPD_OUT, "PRERUN_KERNELS_LAYOUT\troot=") &&
+           sy_exists(kstrict) == 1 && sy_exists(kdone) == 1,
+           "kernels-prep-pins-layout-through-real-driver-window");
     }
 
     {

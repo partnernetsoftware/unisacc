@@ -60,10 +60,119 @@ static const char *ape_text =
     "git rev-parse --verify HEAD >/dev/null 2>&1 || { echo 'no git inventory'; exit 3; }\n"
     "[ -L ./unisacc.com ] && { echo 'unisacc.com is a link'; exit 4; }\n"
     "s=$(sha256sum ./unisacc.com | cut -c1-64)\n"
+    "if [ \"$1\" = \"$PWD/tools/prerun-kernels-prep.cx\" ]; then\n"
+    "  [ \"$3\" = --root ] && [ \"$4\" = \"$PWD\" ] && [ \"$5\" = --candidate ] &&\n"
+    "  [ \"$6\" = \"$PWD/unisacc.com\" ] && [ \"$UNISACC_CTOR\" = \"$6\" ] && [ \"$7\" = --out ] || exit 2\n"
+    "  if [ \"$9\" = --verify-only ]; then\n"
+    "    [ \"$(cat \"$8/root\")\" = \"$PWD\" ] || { echo 'constructor identity changed' >&2; exit 2; }\n"
+    "  else mkdir \"$8\" && printf '%s\\n' \"$PWD\" > \"$8/root\" &&\n"
+    "    printf 'unisacc-kernels-material-v1\\nroot\\t%s\\n' \"$PWD\" > \"$8/material.tsv\" || exit 2; fi\n"
+    "  exit 0\n"
+    "fi\n"
+    "if [ -n \"${Q_KSTART:-}\" ]; then\n"
+    "  [ \"$PWD\" = \"$(cat \"$UNISACC_KERNELS_MATERIAL_DIR/root\")\" ] &&\n"
+    "  [ \"$UNISACC_CTOR\" = \"$PWD/unisacc.com\" ] || exit 2\n"
+    "  printf '%s\\n' \"$PWD\" >> \"$Q_KSTART\"\n"
+    "fi\n"
     "if [ \"$4\" = reject ]; then printf 'BATCH_RUN\\tid=reject\\tstatus=FAIL\\trc=1\\tcandidate=%s\\n' \"$s\"; exit 1; fi\n"
     "[ \"$4\" = bad ] && s=0000000000000000000000000000000000000000000000000000000000000000\n"
     "if [ \"$4\" = lost ]; then printf 'BATCH_RUN\\tid=lost\\tstatus=UNKNOWN\\trc=0\\ttransport=-1\\tcandidate=%s\\n' \"$s\"; exit 0; fi\n"
     "printf 'BATCH_RUN\\tid=%s\\tstatus=PASS\\trc=0\\ttransport=0\\tmarker=FIXTURE\\tcandidate=%s\\theaders=product\\tscope=actual-one-batch-no-cached-result\\tassertions=2\\n' \"$4\" \"$s\"\n";
+
+/* Check the runtime receipt fields, not substrings anywhere in the artifact. */
+static int pinned_kernel_receipt(const char *strict, const char *pin) {
+    static const char source_key[] = "# source=";
+    static const char layout_key[] = " layout=";
+    char raw[380];
+    if (!strict || cx_fmt(raw, sizeof raw,
+        "RAW\tBATCH_RUN\tid=alpha\tstatus=PASS\trc=0\ttransport=0\tmarker=FIXTURE\tcandidate=%s"
+        "\theaders=product\tscope=actual-one-batch-no-cached-result\tassertions=2", sha)) return 0;
+    size_t raw_len = strlen(raw), pin_len = strlen(pin);
+    int layout_ok = 0, raw_ok = 0;
+    for (const char *p = strict; *p; ) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) return 0;
+        size_t len = (size_t)(nl - p);
+        if (len >= sizeof source_key - 1 && mm_same(p, source_key, sizeof source_key - 1)) {
+            const char *field = memchr(p + sizeof source_key - 1, ' ', len - (sizeof source_key - 1));
+            size_t n = sizeof layout_key - 1 + pin_len;
+            if (layout_ok || !field || (size_t)(nl - field) <= n ||
+                !mm_same(field, layout_key, sizeof layout_key - 1) ||
+                !mm_same(field + sizeof layout_key - 1, pin, pin_len) || field[n] != ' ') return 0;
+            layout_ok = 1;
+        }
+        if (len == raw_len && mm_same(p, raw, raw_len)) raw_ok++;
+        p = nl + 1;
+    }
+    return layout_ok && raw_ok == 1;
+}
+
+/* Same candidate and source, two canonical roots. The probe above models the
+ * constructor path identity only; the registered kernel batch exercises the real seal. */
+static int prerun_kernel_layout_fixture(void) {
+    char material[4400], other[4400], mark[4400], proof[4400], pin[4400];
+    int rc = 2;
+    if (cx_fmt(material, sizeof material, "%s/kernels", tmp) ||
+        cx_fmt(other, sizeof other, "%s/second-root", tmp) ||
+        cx_fmt(mark, sizeof mark, "%s/kernel-starts", tmp) ||
+        cx_fmt(proof, sizeof proof, "%s/root", material) || sy_mkdir(other, 0700) ||
+        sy_setenv("UNISACC_QUALIFY_LAYOUT_BASE", tmp, 1) ||
+        sy_setenv("Q_KSTART", mark, 1)) return 2;
+    char *prep[] = {bin, repo, "--candidate", apep, "--prepare-prerun-kernels", material, 0, 0};
+    char *verify_alone[] = {bin, repo, "--candidate", apep, "--verify-kernels", 0};
+    check("verify-kernels-requires-preparation-mode", runv(verify_alone, 0, 10, &rc) && rc == 2 &&
+        has(out, "invalid prerun kernel preparation arguments") && sy_exists(mark) == 0);
+    int ready = runv(prep, 0, 20, &rc) && !rc && has(out, "QUALIFY_LAYOUT_READY\t");
+    char *data = cx_read(proof, 0);
+    char *nl = data ? strchr(data, '\n') : 0;
+    if (nl) *nl = 0;
+    if (!data || cx_fmt(pin, sizeof pin, "%s", data)) pin[0] = 0;
+    free(data);
+    check("prerun-kernels-prepared-before-any-batch", ready && pin[0] && sy_exists(mark) == 0);
+    if (sy_setenv("UNISACC_QUALIFY_LAYOUT_BASE", other, 1)) return 2;
+    prep[6] = "--verify-kernels";
+    int refused = runv(prep, 0, 20, &rc) && rc == 2 &&
+        has(out, "prerun-kernels-wrong-root") &&
+        !has(out, "QUALIFY_LAYOUT_READY\t") && sy_exists(mark) == 0;
+    check("prerun-kernels-wrong-root-refused-before-any-batch", refused);
+    if (sy_setenv("UNISACC_QUALIFY_LAYOUT_BASE", tmp, 1) ||
+        sy_setenv("UNISACC_PRERUN_QUALIFY_LAYOUT", pin, 1) ||
+        sy_setenv("UNISACC_KERNELS_MATERIAL_DIR", material, 1)) return 2;
+    check("prerun-kernels-same-layout-verifies", runv(prep, 0, 20, &rc) && !rc && has(out, "QUALIFY_LAYOUT_READY\t"));
+    char *window[] = {bin, repo, "--candidate", apep, "--ids", "alpha", "--out", ev, "--prerun-window", 0};
+    (void)sy_unlink(ev);
+    int ok = runv(window, 0, 20, &rc) && !rc && has(out, "QUALIFY_BATCH\talpha\tPASS");
+    char *strict = cx_read(ev, 0);
+    check("prerun-kernels-window-uses-verified-layout",
+        ok && pinned_kernel_receipt(strict, pin) && sy_exists(mark) == 1);
+    free(strict);
+    if (sy_unlink(mark) || sy_unlink(ev)) return 2;
+    char readyfile[4400], sibling[4400], replacement[4400];
+    const char *slash = strrchr(pin, '/');
+    if (!slash || cx_fmt(readyfile, sizeof readyfile, "%.*s/ready", (int)(slash - pin), pin) ||
+        cx_fmt(sibling, sizeof sibling, "%.*s/tree-second-generation", (int)(slash - pin), pin)) return 2;
+    char *ready_data = cx_read(readyfile, 0);
+    const char *tab = ready_data ? strchr(ready_data, '\t') : 0;
+    char *copy[] = {"cp", "-a", pin, sibling, 0};
+    if (!tab || !runv(copy, 0, 10, &rc) || rc ||
+        cx_fmt(replacement, sizeof replacement, "tree-second-generation%s", tab) ||
+        sy_write_file(readyfile, replacement, strlen(replacement), 0600)) { free(ready_data); return 2; }
+    check("prerun-kernels-pin-rejects-valid-second-generation",
+        runv(window, 0, 20, &rc) && rc == 2 && has(out, "prerun-layout-changed") &&
+        sy_exists(mark) == 0 && !has(out, "QUALIFY_BATCH\t"));
+    int restored = !sy_write_file(readyfile, ready_data, strlen(ready_data), 0600);
+    free(ready_data);
+    if (!restored || sy_unlink(ev) || put(pin, "tests/batches.tsv", "dirtied after sealing\n", 0644)) return 2;
+    check("prerun-kernels-pin-rejects-dirty-generation",
+        runv(window, 0, 20, &rc) && rc == 2 && has(out, "prerun-layout-changed") &&
+        sy_exists(mark) == 0 && !has(out, "QUALIFY_BATCH\t"));
+    if (put(pin, "tests/batches.tsv", "alpha\tIMPLEMENTED\n", 0644)) return 2;
+    if (sy_unsetenv("UNISACC_QUALIFY_LAYOUT_BASE") ||
+        sy_unsetenv("UNISACC_PRERUN_QUALIFY_LAYOUT") ||
+        sy_unsetenv("UNISACC_KERNELS_MATERIAL_DIR") ||
+        sy_unsetenv("Q_KSTART")) return 2;
+    return 0;
+}
 
 /* The full queue and the abandoned bound pathname are real Linux sockets. */
 static int wire_has_field(const char *wire,const char *field) {
@@ -431,6 +540,7 @@ int main(int argc, char **argv) {
     const char *parts[]={"--evidence","--layout","--resume","--route","--planned-unmeasured"};
     if(argc==2)for(int i=0;i<5;i++)if(!strcmp(argv[1],parts[i]))part=i+1;
     if(argc==3 && !strcmp(argv[1],"--planned-unmeasured")) part=5;
+    if (argc == 3 && !strcmp(argv[1], "--layout")) part = 2;
     int limits=argc==2 && !strcmp(argv[1],"--limits");
     int evidence_limits=argc==4&&!strcmp(argv[1],"--evidence")&&!strcmp(argv[2],"--limits");
     int resume_plan=argc==4&&!strcmp(argv[1],"--resume")&&!strcmp(argv[2],"--planned-unmeasured");
@@ -438,7 +548,7 @@ int main(int argc, char **argv) {
     if(evidence_limits)part=1;
     if(resume_plan)part=3;
     if(prepared_route)part=4;
-    if (part==5 && argc==3) { if (sy_realpath(argv[2], bin, sizeof bin) < 0) return 2; }
+    if ((part == 2 || part == 5) && argc == 3) { if (sy_realpath(argv[2], bin, sizeof bin) < 0) return 2; }
     else if (!part && !gate && !kit && argc == 2) { if (sy_realpath(argv[1], bin, sizeof bin) < 0) return 2; }
     else if(prepared_fixture){
         if(argv[2][0]!='/'||sy_realpath(argv[2],bin,sizeof bin)<0)return 2;
@@ -646,6 +756,7 @@ int main(int argc, char **argv) {
         if (sy_unsetenv("UNISACC_QUALIFY_LAYOUT_BASE") ||
             cx_fmt(tmpenv,sizeof tmpenv,"TMPDIR=%s",tmp)) return 2;
     }
+    if (prerun_kernel_layout_fixture()) return 2;
     /* Q3 valid-only run exits 0 */
     { sy_unlink(ev); char *v[] = {bin, repo, "--candidate", apep, "--ids", "alpha,beta", "--out", ev, "--jobs", "1", 0};
       char *e = 0; int ok = runv(v, 0, 40, &rc); e = cx_read(ev, 0);

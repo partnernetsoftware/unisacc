@@ -35,6 +35,8 @@
  * Exit 0 when every batch has a valid PASS/FAIL result, 1 when any is UNKNOWN or INVALID,
  * 2 for usage or setup errors. --prerun-window distinguishes a finished scheduling window
  * whose only unresolved results were planned UNKNOWN (exit 4); it never changes qualification.
+ * Internal prerun preparation: --prepare-prerun-kernels ABS_DIR [--verify-kernels]
+ * publishes the qualified layout path only after kernel material verification; no batches run.
  * Check: tools/check-dvqualify.cx. */
 #pragma unisa use sys.fs
 #pragma unisa use sys.env
@@ -44,6 +46,7 @@
 #pragma unisa use sys.sha
 #pragma unisa use sys.net
 #pragma unisa use sys.netraw
+#pragma cx use text.text
 #pragma unisa use sysx.process
 #pragma unisa use mem.bytes
 #pragma unisa use cxlib.loadavg
@@ -532,7 +535,7 @@ static int layout_ok(const char *snapshot) {
            !run(identity,lay,10,tree,sizeof tree) && !strcmp(snapshot,tree) &&
            !run(clean,lay,30,0,0) && !run(others,lay,15,extra,sizeof extra) && !extra[0];
 }
-static int build_layout(const char *layout_base) {
+static int build_layout(const char *layout_base, const char *pinned) {
     const char *td=sy_env("TMPDIR"); if (!td || !*td) td="/tmp";
     if (!layout_base || !layout_base[0]) layout_base=td;
     char cache[4200], lock[4300], receipt[4300], tree[64], row[180]; sy_stat_t st;
@@ -556,6 +559,10 @@ static int build_layout(const char *layout_base) {
                !cx_fmt(lay,sizeof lay,"%s/%s",cache,record))reused=layout_ok(tab+1);}
     }
     free(record);
+    if (pinned && (!reused || strcmp(lay, pinned))) {
+        sy_close(fd);
+        return die("prerun-layout-changed: ", pinned);
+    }
     if(!reused){
         if(sy_mkdtemp(cache,"tree-",lay,sizeof lay) || populate_layout()) {sy_close(fd);return 2;}
         char *identity[]={"git","rev-parse","HEAD^{tree}",0};
@@ -565,6 +572,42 @@ static int build_layout(const char *layout_base) {
     }
     sy_close(fd);
     fprintf(stderr,"QUALIFY_LAYOUT_MATERIAL\t%s\tsource=%s\tcandidate=%s\n",reused?"reused":"prepared",head,sha);
+    return 0;
+}
+
+static int prepare_prerun_kernels(const char *layout_base, const char *dir, int verify) {
+    char tool[4400], why[300];
+    long deadline = sy_now_ms() + (long)lm_get("segment", 0) * 1000L;
+    if (build_layout(layout_base, 0)) return 2;
+    if (verify) {
+        char path[4400], expected[4400];
+        if (cx_fmt(path, sizeof path, "%s/material.tsv", dir) ||
+            cx_fmt(expected, sizeof expected, "\nroot\t%s\n", lay))
+            return die("prerun-kernels-material-path: ", dir);
+        unsigned char *seal = 0;
+        int64_t n = 0;
+        if (sy_read_file(path, &seal, &n, 1L << 20)) return die("prerun-kernels-material-unreadable: ", dir);
+        int match = tx_find((const char *)seal, n, expected, strlen(expected)) >= 0;
+        free(seal);
+        if (!match) return die("prerun-kernels-wrong-root: ", dir);
+    }
+    if (strpbrk(lay, "\t\r\n") ||
+        cx_fmt(tool, sizeof tool, "%s/tools/prerun-kernels-prep.cx", lay) ||
+        sy_setenv("UNISACC_CTOR", layout_product, 1)) return die("prerun-kernels-input ", lay);
+    char *v[] = {"sh", layout_product, tool, "--", "--root", lay,
+                 "--candidate", layout_product, "--out", (char *)dir,
+                 verify ? "--verify-only" : 0, 0};
+    np_result r = {0};
+    int seconds = (int)((deadline - sy_now_ms()) / 1000L);
+    if (seconds <= 0) return die("prerun-kernels-preparation-deadline: ", dir);
+    int rc = np_run(v, lay, 0, seconds, &r, why, sizeof why);
+    if (r.out) fputs(r.out, stderr);
+    if (r.err) fputs(r.err, stderr);
+    if (rc) fprintf(stderr, "QUALIFY_EXEC\t%s\t%s\n", tool, why);
+    int ok = !rc && !r.rc;
+    np_free(&r);
+    if (!ok) return die("prerun-kernels-material-refused: ", dir);
+    printf("QUALIFY_LAYOUT_READY\t%s\n", lay);
     return 0;
 }
 
@@ -670,6 +713,8 @@ int main(int argc, char **argv) {
     int jobs = 2, list = 0, segment = 0, include_split_parents = 0, allow_overwrite = 0;
     long seed = -1;
     int prerun_window = 0;
+    const char *kernels = 0;
+    int verify_kernels = 0;
     if (argc < 2 || sy_realpath(argv[1], root, sizeof root) < 0) return die("usage: devsvc qualify --candidate APE [--set sample|product-qualification] [--ids A,B] [--out FILE|--resume FILE] [--allow-overwrite] [--jobs N] [--segment-batches N] [--seed N] [--include-split-parents] [--list]", 0);
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--candidate") && i + 1 < argc) { if (sy_realpath(argv[++i], ape, sizeof ape) < 0) return die("candidate not found: ", argv[i]); }
@@ -687,11 +732,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--allow-overwrite")) allow_overwrite = 1;
         else if (!strcmp(argv[i], "--list")) list = 1;
         else if (!strcmp(argv[i], "--prerun-window")) prerun_window = 1;
+        else if (!strcmp(argv[i], "--prepare-prerun-kernels") && i + 1 < argc) kernels = argv[++i];
+        else if (!strcmp(argv[i], "--verify-kernels")) verify_kernels = 1;
         else return die("unknown argument ", argv[i]);
     }
     if (prerun_window && (!ids || !outp || resume || list)) return die("--prerun-window requires --ids and --out without --resume or --list", 0);
+    if ((verify_kernels && !kernels) ||
+        (kernels && (kernels[0] != '/' || ids || outp || resume || list || prerun_window)))
+        return die("invalid prerun kernel preparation arguments", 0);
     if (strcmp(set, "sample") && strcmp(set, "product-qualification")) return die("--set must be sample or product-qualification: ", set);
     if (seed < 0) seed = sy_wall_s() % 1000000;
+    if (!kernels) {
     if (!ids && !include_split_parents) { if (load_split_parents()) return 2; }
     /* (3) batch set */
     if (ids) {   /* --ids grows with the argument (was a fixed 8192 copy whose cx_fmt result went unchecked) */
@@ -719,6 +770,7 @@ int main(int argc, char **argv) {
     } else each_row("tests/batch-domain-index.tsv", take_domain, "product-qualification");
     if (!nb) return die("empty batch set", 0);
     each_row("tests/batch-domain-index.tsv", set_domain, 0);
+    }
     if (list) {
         for (int i = 0; i < nb; i++) printf("QUALIFY_LIST\t%s\t%s\twindow=%d\n", bs[i].id, bs[i].domain, i / jobs + 1);
         if (split_excluded > 0)
@@ -742,6 +794,9 @@ int main(int argc, char **argv) {
       long k = 0; while (o[k] && o[k] != '\n' && k < (long)sizeof version - 1) { version[k] = o[k]; k++; } version[k] = 0; if (!k) return die("candidate --version printed nothing", 0); }
     { char *v[] = {"git", "-C", root, "rev-parse", "HEAD", 0}; char o[64]; if (run(v, 0, 10, o, sizeof o)) return die("git rev-parse HEAD", 0); cx_fmt(head, sizeof head, "%.40s", o); }
     fprintf(stderr, "QUALIFY_PRECHECK\tsha256=%s\tversion=%s\tsource=%s\tbatches=%d\n", sha, version, head, nb);
+    const char *layout_base = (prerun_window || kernels) ? sy_env("UNISACC_QUALIFY_LAYOUT_BASE") : 0;
+    if (layout_base && sr_write_space("qualify-layout-cache", layout_base)) return 2;
+    if (kernels) return prepare_prerun_kernels(layout_base, kernels, verify_kernels);
     /* Open without truncation. Alias paths contend on the same inode;
        every read, truncate and append below uses this one descriptor. */
     FILE *f=stdout;
@@ -780,9 +835,12 @@ int main(int argc, char **argv) {
     long tl = sy_now_ms();
     /* Rolling windows keep their logs and batch scratch private but reuse the
      * frozen-source/candidate layout and its existing preparation lock. */
-    const char *layout_base = prerun_window ? sy_env("UNISACC_QUALIFY_LAYOUT_BASE") : 0;
-    if ((layout_base && sr_write_space("qualify-layout-cache", layout_base)) ||
-        build_layout(layout_base)) { if(outp) fclose(f); return 2; }
+    const char *pinned = prerun_window ? sy_env("UNISACC_PRERUN_QUALIFY_LAYOUT") : 0;
+    if (build_layout(layout_base, pinned) ||
+        (pinned && sy_setenv("UNISACC_CTOR", layout_product, 1))) {
+        if (outp) fclose(f);
+        return 2;
+    }
     long layout_ms = sy_now_ms() - tl;
     emit("layout", layout_ms, 0, "-");
     fprintf(stderr, "QUALIFY_LAYOUT\t%s\tms=%ld\n", lay, layout_ms);
