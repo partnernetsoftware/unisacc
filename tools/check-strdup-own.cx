@@ -253,6 +253,85 @@ static void two_units(const char *product) {
     sy_unlink(a); sy_unlink(b); sy_unlink(ao); sy_unlink(bo); sy_unlink(both);
 }
 
+static int multi_source(const char *product) {
+    static const char *const input[] = {
+        "#include <string.h>\n#include <stdlib.h>\n"
+        "int from_owned(void) { char *p = strdup(\"owned\");"
+        " if (!p || strcmp(p, \"owned\")) return 1; free(p); return 0; }\n",
+        "#include <string.h>\n#include <stdlib.h>\n#include <stdio.h>\n"
+        "int from_owned(void);\n"
+        "char *strdup(const char *s) { (void)s; return \"override\"; }\n"
+        "int main(void) { char *(*f)(const char *) = &strdup;"
+        " if (from_owned() || strcmp(f(\"input\"), \"override\")) return 1;"
+        " printf(\"%s\\n\", \"strdup-ok\"); return 0; }\n",
+        "static int data = 3;\n"
+        "static int localdup(int n) { return n ? localdup(n - 1) + 1 : data; }\n"
+        "int *owned_data(void) { return &data; }\n"
+        "int (*owned_fn(void))(int) { return &localdup; }\n"
+        "int owned_recursion(void) { return localdup(2); }\n",
+        "int data = 10;\nint localdup(int n) { return data + n; }\n"
+        "int *owned_data(void); int (*owned_fn(void))(int); int owned_recursion(void);\n"
+        "int from_third(void);\n"
+        "int main(void) { int *p = owned_data(); int (*f)(int) = owned_fn();"
+        " if (p == &data || f == &localdup || *p != 3 || data != 10 || owned_recursion() != 5) return 1;"
+        " *p = 7; return f(2) != 9 || localdup(2) != 12 || p != owned_data() || f != owned_fn() || from_third() != 21; }\n",
+        "extern int data; int localdup(int);\n"
+        "int from_third(void) { return data + localdup(1); }\n"
+    };
+    static const char *const env[] = {"UNISACC_RUN_SPLIT=0", "UNISACC_RUN_CACHE=0", "UNISACC_UNIT_CACHE=0", 0};
+    char path[5][4096], output[4096], name[128];
+    for (int i = 0; i < 5; i++)
+        if (cx_fmt(path[i], sizeof path[i], "%s/multi-%d.c", dir, i) ||
+            sy_write_file(path[i], input[i], strlen(input[i]), 0600)) return -1;
+    if (cx_fmt(output, sizeof output, "%s/multi.out", dir)) return -1;
+    for (int slot = 0; slot < 4; slot++) {
+        int reverse = slot & 1, general = slot >= 2, base = general ? 2 : 0;
+        for (int mode = 0; mode <= (general ? 2 : 1); mode++) {
+            const char *cmd[13] = {"sh", product};
+            if (cx_fmt(name, sizeof name, "%s %s: %s",
+                       general ? "three-unit static isolation" : "two-unit strdup override",
+                       reverse ? "global-first" : "local-first",
+                       mode == 2 ? "-c" : mode == 1 ? "-o" : "-run")) return -1;
+            int k = 2;
+            if (inc[0]) cmd[k++] = inc;
+            if (mode == 2) cmd[k++] = "-c";
+            cmd[k++] = path[base + reverse]; cmd[k++] = path[base + 1 - reverse];
+            if (general) cmd[k++] = path[4];
+            if (mode) { cmd[k++] = "-o"; cmd[k++] = output; }
+            cmd[k] = 0;
+            np_result r = {0};
+            int rc = invokes(cmd, env, &r);
+            if (!rc && mode) {
+                np_free(&r);
+                const char *image[] = {output, 0}, *symbols[] = {"nm", output, 0};
+                rc = invokes(mode == 2 ? symbols : image, 0, &r);
+            }
+            if (!general) owns(rc, &r, name);
+            else {
+                if (rc) sy_printf("STRDUP_DIAG\trc=%d\tstderr=%.250s\n", r.rc, r.err ? r.err : "");
+                ckk_ok(!rc && (mode != 2 || (strstr(r.out, " T localdup\n") &&
+                           strstr(r.out, reverse ? " t localdup__u1\n" : " t localdup__u0\n"))), name);
+            }
+            np_free(&r);
+            if (mode) sy_unlink(output);
+        }
+    }
+    {
+        const char broken[] = "int missing_user_function(int);\n"
+            "static int localdup(int n) { return missing_user_function(n); }\n"
+            "int main(void) { return localdup(3); }\n";
+        if (sy_write_file(path[0], broken, sizeof broken - 1, 0600)) return -1;
+        const char *cmd[] = {"sh", product, path[0], path[4], 0};
+        np_result r = {0};
+        int rc = invokes(cmd, env, &r);
+        ckk_ok(rc && r.err && strstr(r.err, "missing_user_function") &&
+               !strstr(r.err, "missing_user_function__u"), "multi-unit diagnostic retains the unresolved user name");
+        np_free(&r);
+    }
+    for (int i = 0; i < 5; i++) sy_unlink(path[i]);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     int bad = 0, unmeasured = 0, i;
     int64_t n = 0;
@@ -330,6 +409,7 @@ int main(int argc, char **argv) {
         sy_unlink(path); sy_unlink(bin);
     }
     two_units(product);
+    if (multi_source(product)) return 2;
     if (scan_controls(product)) return 2;
     {
         static const char n_proto[] = "\nchar *strdup(const char *__u_s);";
