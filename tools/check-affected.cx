@@ -131,7 +131,7 @@ static int prep_field(const char *out, const char *name, const char *key, char *
     return 0;
 }
 static int own(const char *line, long n) {
-    static const char *mine[] = {"affected-tool", "affected-tiers", "affected-list", "affected-list2", "affected-run", "affected-iface", "affected-iface2", "affected-assembler", "affected-roots", 0};
+    static const char *mine[] = {"affected-tool", "affected-tiers", "affected-list", "affected-list2", "affected-run", "affected-iface", "affected-iface2", "affected-assembler", "affected-roots", "prepared-admission", "prepared-consumers", 0};
     int k; char pre[64];
     for (k = 0; mine[k]; k++) {
         int pl = (int)strlen(mine[k]);
@@ -207,6 +207,32 @@ static int src_has_str_literal(const char *b, long n, const char *lit, long ln) 
     return 0;
 }
 
+/* literal-use (one hop): a root source names, in a string literal, another existing .cx tool whose own
+   string literals name lit. Documented in tools/affected.cx (via=literal-use). */
+static int src_names_tool_with_literal(const char *b, long n, const char *lit, long ln) {
+    long i = 0;
+    while (i < n) {
+        if (b[i] == '"') {
+            long s = ++i;
+            while (i < n && b[i] != '"' && b[i] != '\n') { if (b[i] == '\\' && i + 1 < n) i++; i++; }
+            if (i - s > 3 && i - s < 200 && tx_same(b + i - 3, 3, ".cx", 3) && b[s] != '%' && tx_prefix(b + s, i - s, "tools/", 6)) {
+                char path[256]; size_t tn = 0; char *tb;
+                mm_copy(path, sizeof path, b + s, i - s); path[i - s] = 0;
+                tb = cx_read(path, &tn);
+                if (tb) {
+                    int hit = src_has_str_literal(tb, (long)tn, lit, ln);
+                    free(tb);
+                    if (hit) return 1;
+                }
+            }
+            if (i < n) i++;
+        } else {
+            i++;
+        }
+    }
+    return 0;
+}
+
 static int csv_has_exact(const char *s, long n, const char *want, long wn) {
     long i = 0;
     while (i <= n) {
@@ -267,7 +293,8 @@ static int expected_tape_gap_others(void) {
                     mm_copy(src, sizeof src, bb + at + o3, l3); src[l3] = 0;
                     if (!tx_eqz(src, last_src)) {
                         size_t sn = 0; char *sb = cx_read(src, &sn);
-                        last_hit = (sb && src_has_str_literal(sb, (long)sn, "tools/tape-gap.cx", 17)) ? 1 : 0;
+                        last_hit = (sb && (src_has_str_literal(sb, (long)sn, "tools/tape-gap.cx", 17)
+                                           || src_names_tool_with_literal(sb, (long)sn, "tools/tape-gap.cx", 17))) ? 1 : 0;
                         free(sb);
                         mm_copy(last_src, sizeof last_src, src, l3 + 1);
                     }
@@ -951,6 +978,78 @@ int main(int argc, char **argv) {
         rc = tool(a, o, OUTCAP);
         ck(rc == 0 && has(o, "USER\ttools/check-cx-sys-spawn.cx\n") && !has(o, "USER\ttools/check-core-alu.cx\n") && num(o, "\tusers=") >= 1, "users-reverse");
     }
+    }
+    if (want("list")) {   /* per-file resolved node list (resolve_ftn): fixture root, tools/cx/ext linked, tests/ and fx/ real */
+        char fr[] = "/tmp/affected-ftn-XXXXXX", pth[4600], lnk[4600], tgt[4600]; int ok = mkdtemp(fr) != 0, k; const char *lk[] = {"tools", "cx", "ext", "exec", "cxroot.tsv", 0};
+        const char *rowh = "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n";
+#define PUTF(rel, s) (!cx_fmt(pth, sizeof pth, "%s/%s", fr, rel) && !sy_write_atomic(pth, s, strlen(s), 0600))
+        for (k = 0; ok && lk[k]; k++) ok = !cx_fmt(lnk, sizeof lnk, "%s/%s", fr, lk[k]) && !cx_fmt(tgt, sizeof tgt, "%s/%s", root_abs, lk[k]) && !sy_symlink(tgt, lnk);
+        ok = ok && !cx_fmt(pth, sizeof pth, "%s/tests", fr) && !sy_mkdir(pth, 0700) && !cx_fmt(pth, sizeof pth, "%s/fx", fr) && !sy_mkdir(pth, 0700);
+        ok = ok && PUTF("tests/run-batch.cx", "/* fixture stub: the root check needs a regular file here, a symlink is refused */\n");
+        ok = ok && !cx_fmt(lnk, sizeof lnk, "%s/fx/link.cx", fr) && !sy_symlink("real.cx", lnk);
+        { char rows[1200]; ok = ok && !cx_fmt(rows, sizeof rows, "%sa\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t10\t-\ttests/a.cx\t-\tfixture.a\trc0:A_OK\tproduct\tcommit\n", rowh) && PUTF("tests/batches.tsv", rows); }
+        ok = ok && PUTF("tests/coverage.tsv", "id\tlayer\timplementation\texpected_or_gap\tsource\nfixture.a\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttests/a.cx\n")
+            && PUTF("tests/a.cx", "const char *a = \"fx/mid.cx\", *b = \"fx/mid.cx\", *c = \"fx/link.cx\", *d = \"fx/nope.cx\", *e = \"fx/t.tsv\", *f = \"fx/hop.cx\";\nint main(void){return 0;}\n")
+            && PUTF("fx/mid.cx", "/* nothing yet */\n") && PUTF("fx/real.cx", "/* r */\n") && PUTF("fx/deep.cx", "/* d */\n") && PUTF("fx/t.tsv", "k\tv\n") && PUTF("fx/hop.cx", "const char *h = \"fx/dir.cx\";\n") && !cx_fmt(pth, sizeof pth, "%s/fx/dir.cx", fr) && !sy_mkdir(pth, 0700);
+        ck(ok, "ftn-fixture");
+        if (ok) {
+            char *a0[] = {"--root", fr, "--files", "fx/mid.cx", 0}, *a2[] = {"--root", fr, "--files", "fx/nope.cx", 0}, *a3[] = {"--root", fr, "--files", "fx/deep.cx", 0},
+                 *a4[] = {"--root", fr, "--files", "fx/link.cx", 0}, *a5[] = {"--root", fr, "--files", "fx/t.tsv", 0};
+            rc = tool(a0, o, OUTCAP);   /* duplicate tokens: one node, one AFFECTED line */
+            ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/mid.cx\tvia=literal\n") && lines(o, "AFFECTED\t", 9) == 1, "ftn-duplicate-tokens-one-node");
+            rc = tool(a4, o, OUTCAP);   /* a symlinked path token resolves to its target file (the node is the real path) */
+            ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/real.cx\tvia=literal\n"), "ftn-symlinked-token-node");
+            rc = tool(a2, o, OUTCAP);   /* missing file: no node kept */
+            ck(rc == 0 && has(o, "\tbatches=0\t") && !has(o, "AFFECTED\t"), "ftn-missing-token-no-node");
+            {   char *a7[] = {"--root", fr, "--files", "fx/dir.cx", 0};   /* two-hop token naming a directory called like a source: not a file, no node (the kind f check of resolve_ftn) */
+                rc = tool(a7, o, OUTCAP);
+                ck(rc == 0 && has(o, "\tbatches=0\t") && !has(o, "AFFECTED\t"), "ftn-directory-token-no-node");
+            }
+            rc = tool(a5, o, OUTCAP);   /* table token */
+            ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/t.tsv\tvia=literal\n"), "ftn-table-token-node");
+            {   /* the same relative tokens against a second root that lacks fx/t.tsv: resolved per root, not shared */
+                char f2[] = "/tmp/affected-ftn2-XXXXXX", p2[4600], l2[4600], t2[4600]; int ok2 = mkdtemp(f2) != 0, j;
+                for (j = 0; ok2 && lk[j]; j++) ok2 = !cx_fmt(l2, sizeof l2, "%s/%s", f2, lk[j]) && !cx_fmt(t2, sizeof t2, "%s/%s", root_abs, lk[j]) && !sy_symlink(t2, l2);
+                ok2 = ok2 && !cx_fmt(l2, sizeof l2, "%s/tests", f2) && !cx_fmt(t2, sizeof t2, "%s/tests", fr) && !sy_symlink(t2, l2)
+                    && !cx_fmt(p2, sizeof p2, "%s/fx", f2) && !sy_mkdir(p2, 0700) && !cx_fmt(p2, sizeof p2, "%s/fx/mid.cx", f2) && !sy_write_atomic(p2, "/* r2 */\n", 9, 0600);
+                ck(ok2, "ftn-second-root-fixture");
+                if (ok2) {
+                    char *b5[] = {"--root", f2, "--files", "fx/t.tsv", 0}, *b0[] = {"--root", f2, "--files", "fx/mid.cx", 0};
+                    rc = tool(b5, o, OUTCAP);
+                    ck(rc == 0 && has(o, "\tbatches=0\t") && !has(o, "AFFECTED\t"), "ftn-second-root-token-absent-no-node");
+                    rc = tool(b0, o, OUTCAP);
+                    ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/mid.cx\tvia=literal\n"), "ftn-second-root-token-present-node");
+                }
+            }
+            rc = tool(a3, o, OUTCAP);   /* before the edit deep.cx is not reachable */
+            ck(rc == 0 && has(o, "\tbatches=0\t") && !has(o, "AFFECTED\t"), "ftn-before-edit-not-reached");
+            ck(PUTF("fx/last.cx", "/* l */\n") && PUTF("fx/mid.cx", "const char *x = \"fx/deep.cx\", *y = \"fx/deep.cx\", *z = \"fx/nope.cx\", *w = \"fx/last.cx\";\n"), "ftn-edit-fixture");
+            rc = tool(a3, o, OUTCAP);   /* second run sees the edit: two-hop literal-use */
+            ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/deep.cx\tvia=literal-use\n"), "ftn-edit-between-runs-changes-result");
+            {   char *a6[] = {"--root", fr, "--files", "fx/last.cx", 0};   /* the last resolved token must be kept */
+                rc = tool(a6, o, OUTCAP);
+                ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/last.cx\tvia=literal-use\n"), "ftn-last-token-node-kept");
+                rc = tool(a2, o, OUTCAP);   /* a missing token in a two-hop file is not a node either */
+                ck(rc == 0 && has(o, "\tbatches=0\t") && !has(o, "AFFECTED\t"), "ftn-missing-two-hop-token-no-node");
+            }
+            ck(PUTF("fx/mid.cx", "/* nothing again */\n"), "ftn-unedit-fixture");
+            rc = tool(a3, o, OUTCAP);
+            ck(rc == 0 && has(o, "\tbatches=0\t") && !has(o, "AFFECTED\t"), "ftn-removed-token-drops-node");
+            {   /* three-hop literal chain a -> mid -> deep -> third: the third hop is followed only by the unbounded tiers (lit_unlimited gate);
+                   the commit tier stops after one extra hop. Fixture-based, so it runs in this part (the ape-pack depth asserts need part all). */
+                char *t0[] = {"--root", fr, "--files", "fx/third.cx", 0}, *t1[] = {"--root", fr, "--files", "fx/third.cx", "--tier", "commit", 0},
+                     *t2[] = {"--root", fr, "--files", "fx/third.cx", "--tier", "daily", 0}, *t3[] = {"--root", fr, "--files", "fx/deep.cx", "--tier", "commit", 0};
+                ck(PUTF("fx/mid.cx", "const char *x = \"fx/deep.cx\";\n") && PUTF("fx/deep.cx", "const char *y = \"fx/third.cx\";\n") && PUTF("fx/third.cx", "/* t */\n"), "ftn-three-hop-fixture");
+                rc = tool(t0, o, OUTCAP);
+                ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/third.cx\tvia=literal-use\n"), "ftn-three-hop-default-unbounded");
+                rc = tool(t2, o, OUTCAP);
+                ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/third.cx\tvia=literal-use\n"), "ftn-three-hop-daily-unbounded");
+                rc = tool(t1, o, OUTCAP);
+                ck(rc == 0 && has(o, "\tbatches=0\t") && !has(o, "AFFECTED\t"), "ftn-three-hop-commit-capped");
+                rc = tool(t3, o, OUTCAP);   /* the second hop is still followed in the commit tier */
+                ck(rc == 0 && has(o, "AFFECTED\ta\twhy=fx/deep.cx\tvia=literal-use\n"), "ftn-two-hop-commit-kept");
+            }
+        }
     }
     if (want("iface")) {   /* --iface-narrow: cx/sys/sha.cx is a unit of cx.sys; --iface-verdict is the probe test hook */
         long full, nsel, ndef;

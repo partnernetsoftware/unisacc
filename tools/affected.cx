@@ -153,6 +153,7 @@ typedef struct {
     int parsed, cx, isdir, mark, via;
     unsigned long models;
     int *use; int nuse;
+    int *ftn; int nftn, fres;       /* tok[] resolved once to file nodes (kind 'f'), in token order */
     char **tok; int ntok, tokcap;   /* path-like string-literal tokens (raw) */
 } Node;
 static Node node[MAXNODE];
@@ -388,13 +389,13 @@ static int child_via(int v) { return v == V_SOURCE ? V_USE : v == V_LIT ? V_LITU
 static void named(const char *tok, int via);
 static void named_file(const char *tok, int via);
 static long t_parse, t_walk;
+static void resolve_ftn(int ni);
 static void mark(int ni, int via) {
     Node *N = &node[ni]; int k;
     if (N->mark == epoch && N->via <= via) return;
     N->mark = epoch; N->via = via;
-    { long q = sy_now_ms(); if (!N->parsed) parse(ni); t_parse += sy_now_ms() - q; }
+    if (!N->parsed) parse(ni);
     N = &node[ni];
-    { long q = sy_now_ms();
     for (k = 0; k < N->nuse; k++) mark(N->use[k], child_via(via));
     /* 被字面量/arg 点到的文件本身也是「工具」:它自己再点名的文件同样算进来,否则 A -> tool.cx -> B
        这种两跳只跟一层(实测:改 tools/ape-pack.cx 只选中 chain-fresh-out 一批,check-release-ape 的
@@ -403,11 +404,17 @@ static void mark(int ni, int via) {
        无限传递会让改 ape-pack 选中 37 个 commit 档批次,每次提交都得跑整链。
        daily/release/--all/默认 无限传递:发布与日档要完整闭包,三跳以上也必须到。
        去环靠 mark 的 (epoch, via) 单调性:同一节点只在其 via 变强时重入,child_via 只会变弱。 */
-    if (via == V_LIT || via == V_ARG)
-        for (k = 0; k < N->ntok; k++) named_file(N->tok[k], via == V_ARG ? V_ARGUSE : V_LITUSE);
-    else if (lit_unlimited && (via == V_LITUSE || via == V_ARGUSE))
-        for (k = 0; k < N->ntok; k++) named_file(N->tok[k], via);
-    t_walk += sy_now_ms() - q; }
+    if (via == V_LIT || via == V_ARG || (lit_unlimited && (via == V_LITUSE || via == V_ARGUSE))) {
+        int cv = via == V_LIT ? V_LITUSE : via == V_ARG ? V_ARGUSE : via;
+        if (!N->fres) { resolve_ftn(ni); N = &node[ni]; }
+        for (k = 0; k < N->nftn; k++) {   /* node ids are created lazily here, in token order, as the unpatched walk did (dump order) */
+            int id = N->ftn[k];
+            if (id == -2) continue;
+            if (id < 0) { id = path_node(N->tok[k], 1); N = &node[ni]; N->ftn[k] = id; }
+            mark(id, cv);
+            N = &node[ni];
+        }
+    }
 }
 /* a path token TOK (repo-relative) named by a root, as VIA (V_LIT or V_ARG) */
 /* 同一 token 同一次运行只 stat 一次:结果(返回码与 kind)按 token 记忆;冻结输入下与逐次 stat 等价。 */
@@ -462,6 +469,18 @@ static void named_file(const char *tok, int via) {
     sy_stat_t st;
     if (tok_stat(tok, &st) < 0 || st.kind != 'f') return;
     mark(path_node(tok, 1), via);
+}
+static void resolve_ftn(int ni) {
+    int k, *a; sy_stat_t st;
+    node[ni].fres = 1;
+    if (node[ni].ntok < 1) return;
+    a = ar_alloc(arena, (long)node[ni].ntok * (long)sizeof *a);
+    if (!a) die("out of memory");
+    for (k = 0; k < node[ni].ntok; k++) {
+        const char *t = node[ni].tok[k];
+        a[k] = (tok_stat(t, &st) < 0 || st.kind != 'f') ? -2 : -1;   /* -2 not a file, -1 file whose node is not created yet */
+    }
+    node[ni].ftn = a; node[ni].nftn = node[ni].ntok;
 }
 static void mark_root(const char *rel) {
     int ni = path_node(rel, 1), k;
@@ -2958,7 +2977,8 @@ int main(int argc, char **argv) {
         t_sweep = sy_now_ms() - t_reg - t_mark - t_match;
         fprintf(stderr, "LIST_TIMING\tmark_ms=%ld\tmatch_ms=%ld\tsweep_ms=%ld\tbatches=%d\tnodes=%d\tchanged=%d\n",
                 t_mark, t_match, t_sweep < 0 ? 0 : t_sweep, nbatch, nnode, nch);
-        fprintf(stderr, "LIST_TIMING2\tparse_ms=%ld\twalk_ms=%ld\n", t_parse, t_walk);
+        /* the per-call timers were removed (two clock syscalls per visit dominated the walk): not measured */
+        fprintf(stderr, "LIST_TIMING2\tparse_ms=-\twalk_ms=-\n");
     }
     if (iface_narrow) printf("DEFERRED_BY_IFACE_SUMMARY\tdeferred=%d\tselected=%d\tfull=%d\trerun=--full\n", ndefer, nsel + nsymdefer, ndefer + nsel + nsymdefer);
     if (sym_on) printf("DEFERRED_BY_SYMBOL_SUMMARY\tdeferred=%d\tselected=%d\tfull=%d\trerun=--full\n", nsymdefer, nsel, ndefer + nsymdefer + nsel);
