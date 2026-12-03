@@ -259,19 +259,29 @@ static void load_models(void) {
 }
 static unsigned char len_hit[4096];   /* len_hit[n]: some model name has length n (n < 4096), built lazily */
 static int len_hit_ready;
+static unsigned char pair_hit[65536];   /* pair_hit[first byte * 256 + last byte]: some model name starts and ends so (affloor: 288k literals per run each paid 40 x 7 compares) */
 static unsigned long model_token(const char *s, long n) {
     int m, k; unsigned long bits = 0;
     if (!len_hit_ready) {
-        for (m = 0; m < model_count; m++) for (k = 0; k < 7; k++) if (model_lengths[m][k] > 0 && model_lengths[m][k] < 4096) len_hit[model_lengths[m][k]] = 1;
+        for (m = 0; m < model_count; m++) for (k = 0; k < 7; k++) if (model_lengths[m][k] > 0 && model_lengths[m][k] < 4096) {
+            len_hit[model_lengths[m][k]] = 1;
+            pair_hit[(unsigned)(unsigned char)model_names[m][k][0] * 256u + (unsigned char)model_names[m][k][model_lengths[m][k] - 1]] = 1;
+        }
         len_hit_ready = 1;
     }
     if (n >= 0 && n < 4096 && !len_hit[n]) return 0;
+    if (n > 0 && !pair_hit[(unsigned)(unsigned char)s[0] * 256u + (unsigned char)s[n - 1]]) return 0;
     for (m = 0; m < model_count; m++) for (k = 0; k < 7; k++)
         if (model_lengths[m][k] == n && tx_prefix(s, n, model_names[m][k], n)) bits |= 1UL << m;
     return bits;
 }
 
-static int is_pathc(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == '+'; }
+static int is_pathc_slow(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == '+'; }
+static unsigned char pathc_tab[256]; static int pathc_ready;   /* affloor: table lookup instead of eight compares per literal byte */
+static int is_pathc(int c) {
+    if (!pathc_ready) { int k; for (k = 0; k < 256; k++) pathc_tab[k] = (unsigned char)is_pathc_slow(k); pathc_ready = 1; }
+    return (unsigned)c < 256u ? pathc_tab[c] : 0;
+}
 static void add_tok(Node *N, const char *s, long n) {
     long i = 0; int dot = 0, slash = 0;
     if (n >= 2 && s[0] == '.' && s[1] == '/') { s += 2; n -= 2; dot = 1; }
@@ -396,7 +406,9 @@ static void mark(int ni, int via) {
     N->mark = epoch; N->via = via;
     if (!N->parsed) parse(ni);
     N = &node[ni];
-    for (k = 0; k < N->nuse; k++) mark(N->use[k], child_via(via));
+    {   int cv0 = child_via(via);   /* affloor: skip the call for a child this batch already holds at least as strongly */
+        for (k = 0; k < N->nuse; k++) { Node *C = &node[N->use[k]]; if (C->mark == epoch && C->via <= cv0) continue; mark(N->use[k], cv0); N = &node[ni]; }
+    }
     /* 被字面量/arg 点到的文件本身也是「工具」:它自己再点名的文件同样算进来,否则 A -> tool.cx -> B
        这种两跳只跟一层(实测:改 tools/ape-pack.cx 只选中 chain-fresh-out 一批,check-release-ape 的
        夹具陈旧红了数天没人发现)。
@@ -420,9 +432,38 @@ static void mark(int ni, int via) {
 /* 同一 token 同一次运行只 stat 一次:结果(返回码与 kind)按 token 记忆;冻结输入下与逐次 stat 等价。 */
 /* .git/ 前缀 token:工作树里 .git 是 gitdir 指针文件,经 git rev-parse --git-path 取真实路径(50 s 时限);
    成功返回 1 并写 abs,失败返回 0(调用方按原拼接,stat 错误照常报告)。 */
+/* affloor: one probe call proves whether "git rev-parse --git-path NAME" is the plain GITDIR/NAME here (gitdir == common dir and
+   five canary names, covering hooks / objects / index / HEAD / info, all map to GITDIR/NAME: no worktree, GIT_INDEX_FILE,
+   core.hooksPath, GIT_OBJECT_DIRECTORY or GIT_COMMON_DIR override).  When proven, every later .git/ token is answered without a
+   process (before: one git spawn per distinct token, 75 on this tree); otherwise each token still asks git, exactly as before. */
+static int gp_state; static char gp_dir[4096];   /* 0 unprobed, 1 plain repo, 2 ask git per token */
+static void gp_probe(void) {
+    static const char *canary[5] = {"hooks/pre-commit", "objects/info", "index", "HEAD", "info/exclude"};
+    char *v[16]; int ofd, pid, ex = 0, code = 0, sig = 0, k, nl = 0; long n, got = 0, ln[8], at = 0; char b[16384], *ls[8];
+    gp_state = 2;
+    v[0] = "git"; v[1] = "rev-parse"; v[2] = "--path-format=absolute"; v[3] = "--git-dir"; v[4] = "--git-common-dir";
+    for (k = 0; k < 5; k++) { v[5 + 2 * k] = "--git-path"; v[6 + 2 * k] = (char *)canary[k]; }
+    v[15] = 0;
+    pid = px_spawn_spool(v, root, 0, &ofd, 0);
+    if (pid < 0) return;
+    while (got < (long)sizeof b - 1 && (n = sy_read(ofd, b + got, (long)sizeof b - 1 - got)) > 0) got += n;
+    sy_close(ofd);
+    if (sy_wait_status(pid, 0, &ex, &code, &sig) < 0 || !ex || code != 0 || got <= 0 || got >= (long)sizeof b - 1) return;
+    b[got] = 0;
+    while (at < got && nl < 8) { ls[nl] = b + at; while (at < got && b[at] != '\n') at++; ln[nl] = (b + at) - ls[nl]; if (at < got) b[at] = 0; nl++; at++; }
+    if (nl != 7 || ln[0] < 1 || ln[0] >= (long)sizeof gp_dir || ln[0] != ln[1] || memcmp(ls[0], ls[1], (size_t)ln[0])) return;
+    for (k = 0; k < 5; k++) {
+        long cl = (long)tx_len(canary[k], 64);
+        if (ln[2 + k] != ln[0] + 1 + cl || memcmp(ls[2 + k], ls[0], (size_t)ln[0]) || ls[2 + k][ln[0]] != '/' || memcmp(ls[2 + k] + ln[0] + 1, canary[k], (size_t)cl)) return;
+    }
+    if (mm_copy(gp_dir, (long)sizeof gp_dir - 1, ls[0], ln[0])) return;
+    gp_dir[ln[0]] = 0; gp_state = 1;
+}
 static int git_path_abs(const char *tok, char *abs, int cap) {
     char *v[8]; int ofd, pid, ex = 0, code = 0, sig = 0; long n, got = 0; char b[4096];
     if (!(tok[0] == '.' && tok[1] == 'g' && tok[2] == 'i' && tok[3] == 't' && tok[4] == '/' && tok[5])) return 0;
+    if (!gp_state) gp_probe();
+    if (gp_state == 1) return !cx_fmt(abs, cap, "%s/%s", gp_dir, tok + 5);
     v[0] = "git"; v[1] = "rev-parse"; v[2] = "--path-format=absolute"; v[3] = "--git-path"; v[4] = (char *)tok + 5; v[5] = 0;
     pid = px_spawn_spool(v, root, 0, &ofd, 0);
     if (pid < 0) return 0;
