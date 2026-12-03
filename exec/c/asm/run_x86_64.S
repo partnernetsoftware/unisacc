@@ -173,7 +173,7 @@ Lnp_skip:
     movq %rdx,%r15
     movq %rdi,%rbp
     movq FRAME_CURSOR(%rdi),%rbx
-#ifdef NATK_COUNT
+#if defined(NATK_COUNT) && !defined(NATK_COUNT_INTERP)
     incq 368(%rsp)
 #endif
     jmp *%rax
@@ -181,6 +181,11 @@ Lxrstep:
     cmpq %r13,%r14
     jge Lxrtimeout
     incq %r14
+#if defined(NATK_COUNT) && defined(NATK_COUNT_INTERP)
+    /* NATK_COUNT_INTERP (measurement only, with NATK_COUNT): the record's entries field counts steps taken by the
+       interpreter instead of jumps into translated code; native steps of the run = steps - entries. */
+    incq 368(%rsp)
+#endif
 Lxr_afterbudget:
     movq CM_PACKED(%rbx),%rsi
     testq %rsi,%rsi

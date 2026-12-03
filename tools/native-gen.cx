@@ -1,6 +1,10 @@
 /* tools/native-gen.cx -- translate decoded network models to x86_64 assembler text.
  *   cx tools/native-gen.cx -- EXPLODED_DIR SELECT.tsv HOT.tsv > native_x86_64.inc
  *   cx tools/native-gen.cx -- --list EXPLODED_DIR
+ *   cx tools/native-gen.cx -- EXPLODED_DIR SELECT.tsv HOT.tsv OUTDIR --dry [TEST.tsv]
+ *     --dry writes nothing and reports per model the translated state count, the share of the training visits and the text
+ *     bytes; with TEST.tsv (an independent native-profile table, 6 columns, never the training table) it also reports the
+ *     share of the test visits that the chosen states cover. This is how the select table is sized against speed.
  * EXPLODED_DIR is what tools/p3-explode.cx writes. SELECT.tsv rows: ns nq pct (percent of states, hottest first,
  * by the visit counts of HOT.tsv rows: ns nq state visits; pct 100 translates every state).
  * The output is deterministic text for exec/c/asm/run_x86_64.S; the product's own assembler turns it into code.
@@ -307,7 +311,7 @@ static void shape(int q, int *nrp, int *nep) {
 typedef struct { int ns, nq, pct, cap; } Sel;
 static Sel sel[64]; static int nsel;
 typedef struct { int ns, nq, state; long long visits; } Hot;
-static Hot *hot; static long nhot;
+static Hot *hot, *thot; static long nhot, nthot;
 static int cmp_order(const void *x, const void *y) {
     int a = *(const int *)x, b = *(const int *)y;
     if (visits_of[a] != visits_of[b]) return visits_of[a] < visits_of[b] ? 1 : -1;
@@ -317,7 +321,7 @@ typedef struct { int ns, nq, nrg, start, mi; uint64_t a, b; int nstates, nseqs; 
 static Reg regs[64]; static int nreg;
 #define NCHUNK 9
 #define CHUNK_LIMIT 225000L
-static FILE *idx, *chunks[NCHUNK]; static int cur, dry; static long csz[NCHUNK], isz;
+static FILE *idx, *chunks[NCHUNK]; static int cur, dry; static long csz[NCHUNK], isz, mtext0;
 
 int main(int argc, char **argv) {
     int i, m;
@@ -350,7 +354,21 @@ int main(int argc, char **argv) {
     }
     if (argc == 6 && !strcmp(argv[5], "--prof")) prof = 1;
     else if (argc == 6 && !strcmp(argv[5], "--dry")) dry = 1;
-    else if (argc != 5) die("usage: EXPLODED_DIR SELECT.tsv HOT.tsv OUTDIR [--dry] | --list EXPLODED_DIR");
+    else if (argc == 7 && !strcmp(argv[5], "--dry")) {   /* dry run that also reports the share of an independent test table's visits the chosen states cover */
+        size_t n; char *t = cx_read(argv[6], &n), *c, *e; long cap = 0;
+        if (!t) die("test table");
+        dry = 1; e = t + n; c = t;
+        while (c < e) {
+            char *eol = c; int a, b, s, h2_, h3_; long long v;
+            while (eol < e && *eol != '\n') eol++;
+            if (*c != '#' && sscanf(c, "%d %d %d %d %d %lld", &a, &b, &h2_, &h3_, &s, &v) == 6) {
+                if (nthot == cap) { cap = cap ? cap * 2 : 1024; thot = realloc(thot, sizeof(Hot) * cap); if (!thot) die("memory"); }
+                thot[nthot].ns = a; thot[nthot].nq = b; thot[nthot].state = s; thot[nthot].visits = v; nthot++;
+            }
+            c = eol + 1;
+        }
+    }
+    else if (argc != 5) die("usage: EXPLODED_DIR SELECT.tsv HOT.tsv OUTDIR [--dry [TEST.tsv]] | --list EXPLODED_DIR");
     {
         size_t n; char *t = cx_read(argv[2], &n), *c, *e;
         if (!t) die("select table");
@@ -405,6 +423,11 @@ int main(int argc, char **argv) {
           { long skipped = 0, taken = 0; long long skipvis = 0, takenvis = 0, allvis = 0; int s2; for (s2 = 0; s2 < ns; s2++) allvis += visits_of[s2];
             for (j = 0; j < want; j++) { int s = order[j], nr0, ne0; if (!(sel[si].pct >= 100 || visits_of[s] > 0)) continue; shape(s, &nr0, &ne0); if (40L * nr0 + 90L * ne0 > sel[si].cap) { skipped++; skipvis += visits_of[s]; continue; } xlate[s] = 1; taken++; takenvis += visits_of[s]; }
             fprintf(stderr, "native-gen: model ns=%d nq=%d: translated %ld states (%.1f%% of training visits), left %ld over-size states (%.1f%%) to the interpreter\n", ns, nq, taken, allvis ? 100.0 * takenvis / allvis : 0.0, skipped, allvis ? 100.0 * skipvis / allvis : 0.0); } }
+        if (nthot) {
+            long long tall = 0, tin = 0;
+            for (j = 0; j < nthot; j++) if (thot[j].ns == ns && thot[j].nq == nq && thot[j].state >= 0 && thot[j].state < ns) { tall += thot[j].visits; if (xlate[thot[j].state]) tin += thot[j].visits; }
+            fprintf(stderr, "native-gen: test ns=%d nq=%d: translated states cover %lld of %lld test visits (%.1f%%)\n", ns, nq, tin, tall, tall ? 100.0 * tin / tall : 0.0);
+        }
         for (q = 0; q < ns; q++) if (xlate[q]) {
             int key;
             nsl++;
@@ -412,6 +435,7 @@ int main(int argc, char **argv) {
         }
         for (q = 0; q < nq; q++) sqn += seqused[q];
         hash_model();
+        mtext0 = isz; { int cj; for (cj = 0; cj < NCHUNK; cj++) mtext0 += csz[cj]; }
         mi = nreg;
         regs[nreg].ns = ns; regs[nreg].nq = nq; regs[nreg].nrg = M->nrg; regs[nreg].start = M->start; regs[nreg].mi = mi; regs[nreg].a = h1; regs[nreg].b = h2;
         regs[nreg].nstates = nsl; regs[nreg].nseqs = sqn; nreg++;
@@ -452,6 +476,7 @@ int main(int argc, char **argv) {
             wcount = &csz[cur];
             emit_state(s);
         } }
+        { long t1 = isz; int cj; for (cj = 0; cj < NCHUNK; cj++) t1 += csz[cj]; fprintf(stderr, "native-gen: model ns=%d nq=%d: %d states, text bytes %ld\n", ns, nq, nsl, t1 - mtext0); }
         free(xlate); free(seqused); free(visits_of); free(order);
         cxml_release(&d.model, mm_free);
     }

@@ -27,5 +27,11 @@ natk_find_models:
  call natk_d7
  testq %rax,%rax
  jne Nfm_out
+ call natk_d8
+ testq %rax,%rax
+ jne Nfm_out
+ call natk_d9
+ testq %rax,%rax
+ jne Nfm_out
 Nfm_out:
  ret
