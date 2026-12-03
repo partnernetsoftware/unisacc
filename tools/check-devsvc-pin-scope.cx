@@ -5,6 +5,7 @@
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
 #pragma unisa use sys.proc
+#pragma unisa use mem.bytes
 #pragma unisa use sys.sha
 #pragma unisa use sys.time
 #pragma unisa use sysx.process
@@ -208,6 +209,25 @@ int main(int argc, char **argv) {
         checkpoint(ran && sy_exists(d_dead) == 0, "sweep-removes-dead-old-dv-pin-dir");
         checkpoint(ran && sy_exists(d_live) == 1 && sy_exists(d_new) == 1, "sweep-keeps-live-owner-and-recent-dirs");
         checkpoint(ran && sy_exists(d_odd) == 1 && sy_exists(d_odd2) == 1, "sweep-keeps-inexact-names");
+    }
+    {   /* 快路径(.stat 封印且过 2 s racy 窗)也要核 .sha 内容与 .stat 里记的 hex 一致:.sha 被单独换成别的 64 位 hex、bin 与 .stat 原样时,
+           不得再被采信,而要走慢路径重算并重建/修复 .sha。先让封印落到 racy 窗外,再换 .sha,调用后 .sha 须回到原值。 */
+        char sealp[4096], good[65] = "", bad[65]; unsigned char *b = 0; int64_t n = 0;
+        int armed = !cx_fmt(sealp, sizeof sealp, "%s.sha", image);
+        armed = armed && invocation(left, "probe", "READY-LEFT", 0);
+        sy_sleep_ms(3000);
+        armed = armed && invocation(left, "probe", "READY-LEFT", 0);
+        armed = armed && !sy_read_file(sealp, &b, &n, 128) && b && n == 64 && !mm_copy(good, sizeof good, b, 64);
+        if (b) free(b);
+        good[64] = 0;
+        for (int i = 0; i < 64; i++) bad[i] = good[i] == '0' ? '1' : '0';
+        bad[64] = 0;
+        armed = armed && !sy_write_atomic(sealp, bad, 64, 0600);
+        int ran = armed && invocation(left, "probe", "READY-LEFT", 0);
+        b = 0; n = 0;
+        int healed = ran && !sy_read_file(sealp, &b, &n, 128) && b && n == 64 && !memcmp(b, good, 64);
+        if (b) free(b);
+        checkpoint(healed, "fast-path-rejects-sha-differing-from-stat-hex");
     }
     unsigned char *bytes = 0;
     int64_t size = 0;
