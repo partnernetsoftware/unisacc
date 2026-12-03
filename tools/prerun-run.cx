@@ -625,7 +625,7 @@ static int accept_git(char **argv, char *out, size_t cap, const sy_deadline_t *d
     if (left > 3) left = 3;
     np_result r = {0};
     char why[200];
-    int rc = np_run(argv, ".", 0, (int)left, &r, why, sizeof why);
+    int rc = np_run(argv, root, 0, (int)left, &r, why, sizeof why);
     int ok = !rc && !r.rc && !r.timed_out && !r.residue && r.out && r.outn > 0 &&
              r.outn < cap && !memchr(r.out, 0, r.outn) && r.out[r.outn - 1] == '\n' &&
              !mm_copy(out, cap, r.out, r.outn);
@@ -706,36 +706,35 @@ static int accept_reply_complete(const char *s) {
 
 static int (*accept_start_hook)(const char *socket, sy_deadline_t *d);
 static int accept_start_calls;
-static int accept_mut_drop_started;
-static int accept_mut_drop_socket_check;
 
-static int accept_start_once(const char *socket, sy_deadline_t *d) {
+static int accept_start_once(const char *socket, sy_deadline_t *d, int drop_cwd) {
     accept_start_calls++;
     if (accept_start_hook) return accept_start_hook(socket, d);
     long left_ms = sy_deadline_left(d);
-    int secs = left_ms > 0 ? (int)(left_ms / 1000) : 0;
+    /* Leave 1s margin for np_run kill/reap grace so the whole call finishes within deadline d. */
+    int secs = left_ms >= 2000 ? (int)((left_ms - 1000) / 1000) : 0;
     if (secs < 1) return -1;
     char launcher_p[4400], devsvc_p[4400], why[256];
     if (cx_fmt(launcher_p, sizeof launcher_p, "%s/unisacc.com", root) ||
         cx_fmt(devsvc_p, sizeof devsvc_p, "%s/tools/devsvc.cx", root)) return -1;
     char *av[] = {"sh", launcher_p, devsvc_p, "--", "start", 0};
     np_result r = {0};
-    int rc = np_run(av, root, 0, secs, &r, why, sizeof why);
+    int rc = np_run(av, drop_cwd ? 0 : root, 0, secs, &r, why, sizeof why);
     int ok = !rc && !r.rc;
     np_free(&r);
     return ok ? 0 : -1;
 }
 
-static int accept_resident(const char *socket, sy_deadline_t d, long lease_until) {
+static int accept_resident_ex(const char *socket, sy_deadline_t d, long lease_until, int mut) {
     if (sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-timeout");
     int fd, started = 0;
     for (;;) {
         fd = sy_unix_connect(socket, d);
         if (fd != -ENOENT && fd != -ECONNREFUSED) break;
-        if (!started || accept_mut_drop_started) {
+        if (!started || (mut & 1)) {
             started = 1;
-            if (accept_start_once(socket, &d) != 0) return refuse("accept-tree-instance-start-failed");
-            if (accept_mut_drop_socket_check) return 0;
+            if (accept_start_once(socket, &d, (mut & 4) != 0) != 0) return refuse("accept-tree-instance-start-failed");
+            if (mut & 2) return 0;
             if (sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-unavailable");
             continue;
         }
@@ -762,6 +761,10 @@ static int accept_resident(const char *socket, sy_deadline_t d, long lease_until
     reply[n] = 0;
     if (!accept_reply_complete(reply)) return refuse("accept-tree-instance-reply-invalid");
     return accept_lease(reply, lease_until) ? 0 : refuse("accept-tree-lease-shorter-than-remaining-run-or-unverified");
+}
+
+static int accept_resident(const char *socket, sy_deadline_t d, long lease_until) {
+    return accept_resident_ex(socket, d, lease_until, 0);
 }
 
 static int accept_resident_lease(long lease_until) {
@@ -1299,22 +1302,30 @@ static int accept_start_fixture(const char *reply, long until, int start_fails) 
     return accept_start_calls == 1 && rc == (start_fails ? 2 : 0) && waited == 0 && clean;
 }
 
-static int accept_real_stub_fixture(const char *rev, long until, int wrong_socket) {
-    char dir[100], socket[100], saved_root[4400], tools_dir[256], devsvc_f[256], stub_f[256], mark_f[256], body[1024], reply[1024];
+/* mode: 0=pass, 1=wrong-socket (live peer on other.sock), 2=hanging-stub (sleeps 30s, must end <=2500ms) */
+static int accept_real_stub_fixture(const char *rev, long until, int mode, int mut) {
+    char dir[100], socket[100], other_sock[100], saved_root[4400], tools_dir[256], devsvc_f[256], stub_f[256], mark_f[256], dvh[256], body[1024], reply[1024];
+    const char *old_dvh = sy_env("DEVSVC_HOME");
+    char saved_dvh[4400] = "";
+    int had_dvh = old_dvh && *old_dvh && !cx_fmt(saved_dvh, sizeof saved_dvh, "%s", old_dvh);
     if (sy_mkdtemp(sy_tmpdir(), "pr-rstub-", dir, sizeof dir)) return 0;
     if (cx_fmt(socket, sizeof socket, "%s/sock", dir) ||
+        cx_fmt(other_sock, sizeof other_sock, "%s/other.sock", dir) ||
         cx_fmt(tools_dir, sizeof tools_dir, "%s/tools", dir) ||
         cx_fmt(devsvc_f, sizeof devsvc_f, "%s/tools/devsvc.cx", dir) ||
         cx_fmt(stub_f, sizeof stub_f, "%s/unisacc.com", dir) ||
         cx_fmt(mark_f, sizeof mark_f, "%s/started.mark", dir) ||
+        cx_fmt(dvh, sizeof dvh, "%s/dvh", dir) ||
         cx_fmt(saved_root, sizeof saved_root, "%s", root) ||
         cx_fmt(reply, sizeof reply,
                "OK\taccept-trees\tn=1\nACCEPT_TREE\tid=fixture\towner=fixture\tcommit=%s\tworktree=%s"
                "\texpires_in_s=61\texpires_ts=%ld\treadonly=dac-guarded\tstate=active\n", rev, dir, until + 1) ||
         sy_mkdir(tools_dir, 0700) ||
         cx_fmt(body, sizeof body,
-               "#!/bin/sh\n[ \"$1\" = '%s' ] && [ \"$2\" = -- ] && [ \"$3\" = start ] || exit 9\n"
-               "printf 'ok\\n' > '%s'\nexit 0\n", devsvc_f, mark_f)) {
+               "#!/bin/sh\n[ \"$(pwd -P)\" = '%s' ] && [ \"${DEVSVC_HOME-}\" = '%s' ] && "
+               "[ \"$1\" = '%s' ] && [ \"$2\" = -- ] && [ \"$3\" = start ] || exit 9\n"
+               "printf 'ok\\n' > '%s'\n%s\n",
+               dir, dvh, devsvc_f, mark_f, mode == 2 ? "sleep 30" : "exit 0")) {
         (void)sy_remove_all(dir);
         return 0;
     }
@@ -1322,14 +1333,21 @@ static int accept_real_stub_fixture(const char *rev, long until, int wrong_socke
     if (!fp || fclose(fp)) { (void)sy_remove_all(dir); return 0; }
     fp = fopen(stub_f, "w");
     if (!fp || fputs(body, fp) < 0 || fclose(fp)) { (void)sy_remove_all(dir); return 0; }
-    AcceptPeer peer = {-1, reply, wrong_socket ? 0 : socket};
-    int pipes[2], pid = wrong_socket ? 0 : sy_fork_session(accept_peer, &peer, pipes);
-    if (!wrong_socket && pid <= 0) { (void)sy_remove_all(dir); return 0; }
+    int other_fd = mode == 1 ? sy_unix_listen(other_sock, 1) : -1;
+    if (mode == 1 && other_fd < 0) { (void)sy_remove_all(dir); return 0; }
+    AcceptPeer peer = {-1, reply, mode == 0 ? socket : 0};
+    int pipes[2], pid = mode == 0 ? sy_fork_session(accept_peer, &peer, pipes) : 0;
+    if (mode == 0 && pid <= 0) { if (other_fd >= 0) sy_close(other_fd); (void)sy_remove_all(dir); return 0; }
     (void)cx_fmt(root, sizeof root, "%s", dir);
+    (void)sy_setenv("DEVSVC_HOME", dvh, 1);
     accept_start_hook = 0;
     accept_start_calls = 0;
-    int rc = accept_resident(socket, sy_deadline_in(wrong_socket ? 1500 : 2500), until);
+    long t0 = sy_now_ms();
+    int rc = accept_resident_ex(socket, sy_deadline_in(2500), until, mut);
+    long t1 = sy_now_ms();
     (void)cx_fmt(root, sizeof root, "%s", saved_root);
+    if (had_dvh) (void)sy_setenv("DEVSVC_HOME", saved_dvh, 1); else sy_unsetenv("DEVSVC_HOME");
+    if (other_fd >= 0) { sy_close(other_fd); (void)sy_unlink(other_sock); }
     int waited = 0;
     if (pid > 0) {
         waited = sy_wait(pid, 0);
@@ -1339,7 +1357,8 @@ static int accept_real_stub_fixture(const char *rev, long until, int wrong_socke
     int ran = sy_exists(mark_f) == 1;
     int removed = sy_unlink(socket);
     int clean = (removed == 0 || removed == -ENOENT) && !sy_remove_all(dir);
-    return ran && accept_start_calls == 1 && rc == (wrong_socket ? 2 : 0) && waited == 0 && clean;
+    int bounded = mode != 2 || (t0 >= 0 && t1 >= t0 && t1 - t0 <= 2500);
+    return ran && accept_start_calls == 1 && rc == (mode == 0 ? 0 : 2) && waited == 0 && bounded && clean;
 }
 
 static int accept_exchange_fixture(const char *reply, long until, int want_rc, int delayed) {
@@ -1493,23 +1512,18 @@ static int self_test(void) {
         int sub1 = no_socket[0] && accept_resident(no_socket, sy_deadline_in(500), need) == 2 && accept_start_calls == 1;
         fixture_result("accept-tree-start-sub1s-refused", sub1, &failed);
     }
-    fixture_result("accept-tree-real-start-stub-passes", wire_ok && accept_real_stub_fixture(rev, need, 0), &failed);
-    fixture_result("accept-tree-wrong-socket-stub-refused", wire_ok && accept_real_stub_fixture(rev, need, 1), &failed);
+    fixture_result("accept-tree-real-start-stub-passes", wire_ok && accept_real_stub_fixture(rev, need, 0, 0), &failed);
+    fixture_result("accept-tree-wrong-socket-stub-refused", wire_ok && accept_real_stub_fixture(rev, need, 1, 0), &failed);
+    fixture_result("accept-tree-hanging-stub-bounded", wire_ok && accept_real_stub_fixture(rev, need, 2, 0), &failed);
     {
-        accept_mut_drop_started = 1;
         accept_start_calls = 0;
         accept_start_hook = accept_hook_noop;
-        int m1 = no_socket[0] && accept_resident(no_socket, sy_deadline_in(250), need) == 2 && accept_start_calls > 1;
+        int m1 = no_socket[0] && accept_resident_ex(no_socket, sy_deadline_in(250), need, 1) == 2 && accept_start_calls > 1;
         accept_start_hook = 0;
-        accept_mut_drop_started = 0;
         fixture_result("accept-tree-mutant-drop-started-caught", m1, &failed);
     }
-    {
-        accept_mut_drop_socket_check = 1;
-        int m2 = wire_ok && !accept_real_stub_fixture(rev, need, 1);
-        accept_mut_drop_socket_check = 0;
-        fixture_result("accept-tree-mutant-drop-socket-check-caught", m2, &failed);
-    }
+    fixture_result("accept-tree-mutant-drop-socket-check-caught", wire_ok && !accept_real_stub_fixture(rev, need, 1, 2), &failed);
+    fixture_result("accept-tree-mutant-drop-cwd-caught", wire_ok && !accept_real_stub_fixture(rev, need, 0, 4), &failed);
     fixture_result("accept-tree-real-socket-lease", wire_ok && accept_exchange_fixture(lease, need, 0, 0), &failed);
     fixture_result("accept-tree-delayed-instance-keeps-lease",
                    wire_ok && accept_exchange_fixture(lease, need, 0, 1), &failed);
