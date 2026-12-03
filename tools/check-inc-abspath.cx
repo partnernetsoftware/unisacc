@@ -1,6 +1,7 @@
 #pragma unisa use sys.io
 #pragma unisa use sys.fs
 #pragma unisa use text.text
+#pragma cx use cxlib.netpack
 /* Table + Linux oracle. Changing exec/pp must: seed-gen pp --shared-predefines
    (tokenpp/warnpp-shared) rc0, then -E against a *new* pkg.bin (INC_ABSPATH_PKG),
    then slice. Installed -E does not use the new net. Missing pkg → NOT_RUN. */
@@ -33,18 +34,14 @@ static int has(const char *h, const char *n) {
     return 0;
 }
 
-/* Drive-letter probe: real directory named "C:" holding dh.h, src/dc.c includes "C:/dh.h".
-   win must find it as an absolute path and expand DH; lnx must refuse it (relative lookup, no ./C: from src/).
+/* Linux host: a drive-letter include must resolve relative to the including
+   source for both targets, not to the identically named file under cwd.
    Package and entry come from INC_ABSPATH_PKG/INC_ABSPATH_ENTRY, else NOT_RUN. */
 static void drive_probe(void) {
-    static char cmd[4096], pkg[1024], ent[1024], dir[1024];
-    char *av[5], *o = 0;
-    size_t n = 0;
+    static char cmd[4096], dir[1024];
     const char *ep = getenv("INC_ABSPATH_PKG"), *ee = getenv("INC_ABSPATH_ENTRY");
     int k;
-    if (ep && ep[0] && ee && ee[0]) {
-        cx_fmt(pkg, sizeof pkg, "%s", ep); cx_fmt(ent, sizeof ent, "%s", ee);
-    } else {
+    if (!ep || !*ep || !ee || !*ee) {
         sy_printf("INC_ABSPATH_DRIVE\tNOT_RUN\tset INC_ABSPATH_PKG and INC_ABSPATH_ENTRY (chain pkg.bin and ctrl entry.elf)\n");
         return;
     }
@@ -53,18 +50,27 @@ static void drive_probe(void) {
     cx_fmt(cmd, sizeof cmd, "%s/C:", dir); sy_mkdir(cmd, 0755);
     cx_fmt(cmd, sizeof cmd, "%s/src", dir); sy_mkdir(cmd, 0755);
     cx_fmt(cmd, sizeof cmd, "%s/C:/dh.h", dir);
-    if (cx_write(cmd, "#define DH 7\n", slen("#define DH 7\n"))) { fail("probe-write"); return; }
+    if (cx_write(cmd, "#define DH include_from_cwd\n", slen("#define DH include_from_cwd\n"))) { fail("probe-write"); return; }
+    cx_fmt(cmd, sizeof cmd, "%s/src/C:", dir); sy_mkdir(cmd, 0755);
+    cx_fmt(cmd, sizeof cmd, "%s/src/C:/dh.h", dir);
+    if (cx_write(cmd, "#define DH include_from_source\n", slen("#define DH include_from_source\n"))) { fail("probe-write"); return; }
     cx_fmt(cmd, sizeof cmd, "%s/src/dc.c", dir);
     if (cx_write(cmd, "#include \"C:/dh.h\"\nint main(void){return DH;}\n", slen("#include \"C:/dh.h\"\nint main(void){return DH;}\n"))) { fail("probe-write"); return; }
     for (k = 0; k < 2; k++) {
         const char *t = k ? "lnx/x86_64" : "win/x86_64";
-        cx_fmt(cmd, sizeof cmd, "cd %s && UNISA_CONTAINER=%s %s -b %s -E src/dc.c 2>&1", dir, pkg, ent, t);
-        av[0] = "sh"; av[1] = "-c"; av[2] = cmd; av[3] = 0;
-        o = 0; n = 0;
-        cx_runv_timeout(av, 30, &o, &n);
-        if (k == 0 && !(has(o, "return") && has(o, "7"))) fail("win-drive-abs-not-found");
-        if (k == 1 && (has(o, "return") || !o || !o[0])) fail("lnx-drive-abs-accepted");
-        if (!bad) sy_printf("INC_ABSPATH_DRIVE\t%s\t%s\n", t, k ? "refused" : "expanded");
+        char container[4096], alias[4096], why[256];
+        if (cx_fmt(container, sizeof container, "UNISACC_CONTAINER=%s", ep) ||
+            cx_fmt(alias, sizeof alias, "UNISA_CONTAINER=%s", ep)) { fail("probe-container-bound"); break; }
+        const char *av[] = {ee, "-b", t, "-E", "src/dc.c", 0};
+        const char *env[] = {container, alias, 0};
+        np_result r = {0};
+        if (np_run(av, dir, env, 30, &r, why, sizeof why) || r.rc ||
+            !has(r.out, "include_from_source") || has(r.out, "include_from_cwd")) {
+            sy_eprintf("INC_ABSPATH_DRIVE\t%s\trc=%d\tstdout=%.240s\tstderr=%.240s\n",
+                       t, r.rc, r.out ? r.out : "", r.err ? r.err : "");
+            fail("host-relative-drive-include");
+        } else sy_printf("INC_ABSPATH_DRIVE\t%s\texpanded-relative\n", t);
+        np_free(&r);
     }
     cx_rmtree(dir);
 }
