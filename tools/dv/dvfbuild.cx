@@ -1,0 +1,165 @@
+#pragma cx module dvfbuild
+#pragma cx use sys.io
+#pragma cx use dvffmt
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sha
+#pragma cx use dvfplan
+/* dvfbuild: module (b) of devsvc fast: plain unit objects cached by content identity, up to 4 compiles in parallel,
+ * one absolute deadline for the whole build. Caches objects only (each with a .sum), never a verdict.
+ * Test seams are function parameters (on_spawn / after_compile), invoked at the event, never timers or env hooks. */
+
+typedef void (*dvfb_spawn_fn)(int job, int pid, void *ctx);
+typedef void (*dvfb_done_fn)(int job, void *ctx);
+
+static int file_sha(const char *p, char hex[65]) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(p, &b, &n, 1 << 28)) return 1;
+    sy_sha256_hex(b, (long)n, hex); free(b); return 0;
+}
+int dvfb_art_ok(const char *p) {
+    char sp[720], want[100], got[65]; unsigned char *b = 0; int64_t n = 0;
+    dvf_fmt(sp, sizeof sp, "%s.sum", p);
+    if (sy_read_file(sp, &b, &n, 200)) return 0;
+    if (n < 64) { free(b); return 0; }
+    dvf_copy(want, (long)sizeof want, b, 64); want[64] = 0; free(b);
+    if (file_sha(p, got)) return 0;
+    return memcmp(want, got, 64) == 0;
+}
+int dvfb_art_publish(const char *tmp, const char *dst) {
+    char hx[65], sp[720], st[760];
+    if (file_sha(tmp, hx)) return 1;
+    dvf_fmt(sp, sizeof sp, "%s.sum", dst); dvf_fmt(st, sizeof st, "%s.%d", sp, (int)getpid());
+    if (sy_write_file(st, hx, 64, 0600)) return 1;
+    /* no unlink of the old .sum: a reader between the two renames sees new object + old sum = mismatch = rebuild, never a bad hit */
+    if (sy_rename(tmp, dst)) { sy_unlink(st); return 1; }
+    return sy_rename(st, sp) ? 1 : 0;
+}
+
+/* Cache root: DVF_CACHE if given, else <session-or-tmp root>/dvfast-<uid>. Created 0700, must be owned by us and private. */
+int dvfb_cache_open(const char *root_or_null, char *cache, int cap, char *why, int whycap) {
+    if (root_or_null) dvf_fmt(cache, (size_t)cap, "%s", root_or_null);
+    else dvf_fmt(cache, (size_t)cap, "%s/dvfast-%ld", sy_tmpdir(), (long)getuid());
+    const char *sub[] = { "o", "img", "tmp", 0 };
+    for (int i = 0; sub[i]; i++) {
+        char d[640]; dvf_fmt(d, sizeof d, "%s/%s", cache, sub[i]);
+        if (sy_mkdir_all(d, 0700)) { dvf_fmt(why, whycap, "cache mkdir failed"); return 1; }
+    }
+    sy_stat_t cs;
+    if (sy_stat(cache, &cs) || cs.kind != 'd' || cs.uid != (long)getuid() || (cs.mode & 077)) { dvf_fmt(why, whycap, "cache dir not private or not owned"); return 1; }
+    return 0;
+}
+
+/* The carrier: libc header set the plain objects lean on, plus the product's process-group ABI module
+ * (cx/sys/lnx-x86_64.c under the launcher directory). Both are objects of their own, bytes in the identity. */
+const char *dvfb_carrier_text(void) {
+    return "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <ctype.h>\n#include <errno.h>\n#include <signal.h>\n#include <unistd.h>\n#include <time.h>\n#include <sys/stat.h>\n#include <sys/time.h>\n#include <dirent.h>\n#include <fcntl.h>\n#include <sys/wait.h>\n";
+}
+/* returns malloc'd text of the pg module (errno.h prepended) or 0; *n = length */
+char *dvfb_pg_text(const char *com, int64_t *n) {
+    char pgp[700]; dvf_fmt(pgp, sizeof pgp, "%s", com); char *sl = strrchr(pgp, '/'); if (sl) *sl = 0; else dvf_copy(pgp, (long)sizeof pgp, ".", 2);
+    dvf_fmt(pgp + strlen(pgp), (long)sizeof pgp - (long)strlen(pgp), "/cx/sys/lnx-x86_64.c");
+    unsigned char *b = 0; int64_t bn = 0;
+    if (sy_read_file(pgp, &b, &bn, 1 << 20)) return 0;
+    char *t = malloc((size_t)bn + 40); int k = dvf_fmt(t, 40, "#include <errno.h>\n"); dvf_copy(t + k, (long)bn + 40 - k, b, (long)bn); *n = k + bn; free(b);
+    return t;
+}
+
+void dvfb_obj_path(void *plan, int i, const char *cache, char *out, int cap) { dvf_fmt(out, (size_t)cap, "%s/o/%s.o", cache, dvfp_key_of(plan, i)); }
+
+/* first non-warning log line of a failed unit compile, kept for the printed fallback reason */
+static char g_failnote[400];
+static void fail_note(const char *logp, const char *unit) {
+    unsigned char *lb = 0; int64_t ln = 0; char line[240]; line[0] = 0;
+    if (g_failnote[0]) return;
+    if (!sy_read_file(logp, &lb, &ln, 1 << 16)) {
+        for (int64_t q = 0; q < ln; ) {
+            int64_t e = q; while (e < ln && lb[e] != '\n') e++;
+            int64_t m = e - q; if (m > 230) m = 230;
+            dvf_copy(line, (long)sizeof line, lb + q, (long)m); line[m] = 0;
+            if (m > 0 && !strstr(line, "warning")) break;
+            line[0] = 0; q = e + 1;
+        }
+        free(lb);
+    }
+    dvf_fmt(g_failnote, sizeof g_failnote, "unit compile failed: %s: %s", unit, line[0] ? line : "(no log line)");
+}
+
+/* Build every missing object. deadline_ms is an absolute sy_now_ms() value. Returns 0 or a reason in why:
+ * unit compile failed / build deadline / input changed during compile. cobj/pobj receive carrier object paths (pobj "" if no pg module). */
+int dvfb_build(void *plan, const char *cache, const char *prod, const char *flags, int norm, long deadline_ms,
+               const char *com, char *cobj, char *pobj, int pcap, dvfb_spawn_fn on_spawn, dvfb_done_fn after_compile, void *ctx,
+               char *why, int whycap, int *nrecomp, int *nhit) {
+    int nu = dvfp_count(plan);
+    g_failnote[0] = 0;
+    const char *carrier = dvfb_carrier_text();
+    int64_t pgn = 0; char *pgtxt = dvfb_pg_text(com, &pgn);
+    char pk[65], pgh[65]; sy_sha256_hex(carrier, (long)strlen(carrier), pk);
+    if (pgtxt) sy_sha256_hex(pgtxt, (long)pgn, pgh); else dvf_copy(pgh, (long)sizeof pgh, "none", 5);
+    char idk[400]; dvf_fmt(idk, sizeof idk, "%s:%s:%s", dvfp_planhash(plan), pk, pgh);   /* carrier identity; unit keys already carry product identity */
+    char psha[65]; if (file_sha(prod, psha)) { dvf_fmt(why, (size_t)whycap, "product unreadable for carrier key"); return 1; }
+    { char all[1300]; dvf_fmt(all, sizeof all, "carrier3:%s:%s:%s:prod=%s", pk, pgh, flags, psha); sy_sha256_hex(all, (long)strlen(all), pk); }
+    dvf_fmt(cobj, (size_t)pcap, "%s/o/carrier-%s.o", cache, pk);
+    if (pgtxt) dvf_fmt(pobj, (size_t)pcap, "%s/o/pg-%s.o", cache, pk); else pobj[0] = 0;
+    char csrc[640], psrc[640];
+    dvf_fmt(csrc, sizeof csrc, "%s/tmp/carrier-%ld.c", cache, (long)getpid());
+    dvf_fmt(psrc, sizeof psrc, "%s/tmp/pg-%ld.c", cache, (long)getpid());
+    int need[402], nneed = 0, hit = 0;
+    if (!dvfb_art_ok(cobj)) need[nneed++] = -1; else hit++;
+    if (pgtxt) { if (!dvfb_art_ok(pobj)) need[nneed++] = -2; else hit++; }
+    for (int i = 0; i < nu; i++) { char o[640]; dvfb_obj_path(plan, i, cache, o, sizeof o); if (dvfb_art_ok(o)) hit++; else need[nneed++] = i; }
+    int running[4] = {0, 0, 0, 0}, job[4], next = 0, done = 0, fail = 0;
+    char tmpo[4][700], logp[4][720];
+    while (done < nneed && !fail) {
+        for (int s = 0; s < 4 && next < nneed; s++) if (!running[s]) {
+            int j = need[next++]; job[s] = j;
+            const char *src = j >= 0 ? dvfp_path(plan, j) : (j == -1 ? csrc : psrc);
+            dvf_fmt(tmpo[s], sizeof tmpo[s], "%s/tmp/%d-%d.o", cache, (int)getpid(), s);
+            dvf_fmt(logp[s], sizeof logp[s], "%s/tmp/%d-%d.log", cache, (int)getpid(), s);
+            if (j == -1) sy_write_file(csrc, carrier, (int64_t)strlen(carrier), 0600);
+            if (j == -2) sy_write_file(psrc, pgtxt, pgn, 0600);
+            char cmd[2400], cenv[1200];
+            if (dvfp_cenv(cenv, sizeof cenv)) { fail = 1; break; }
+            dvf_fmt(cmd, sizeof cmd, "exec %s\"$0\" -c -b lnx/x86_64 -funit %s %s%s%s \"$1\" -o \"$2\" >\"$3\" 2>&1", cenv, j == -1 ? "-DRT_UNIT" : "-DRT_EXTERN",
+                     flags[0] ? "\"" : "", flags[0] ? flags : "", flags[0] ? "\"" : "");
+            char *av[12]; int k = 0;
+            av[k++] = "/bin/sh"; av[k++] = "-c"; av[k++] = cmd; av[k++] = (char *)prod; av[k++] = (char *)src; av[k++] = tmpo[s]; av[k++] = logp[s]; av[k] = 0;
+            int pid = sy_spawn(av);
+            if (pid <= 0) { fail = 1; break; }
+            running[s] = pid;
+            if (on_spawn) on_spawn(j, pid, ctx);
+        }
+        int any = 0;
+        for (int s = 0; s < 4; s++) if (running[s]) {
+            any = 1;
+            int ex = 0, code = 0, sg = 0;
+            int w = sy_wait_status(running[s], 1, &ex, &code, &sg);
+            if (w == running[s] || w < 0) {
+                running[s] = 0; done++;
+                if (w < 0 || !ex || code) { fail = 1; fail_note(logp[s], job[s] >= 0 ? dvfp_path(plan, job[s]) : "carrier"); continue; }
+                if (after_compile) after_compile(job[s], ctx);
+                if (job[s] >= 0) {
+                    /* re-key after the compile: changed bytes or stat signature -> discard the object */
+                    char *s2 = malloc(16);
+                    char o[640]; dvfb_obj_path(plan, job[s], cache, o, sizeof o);
+                    int bad = !s2 || dvfp_unchanged(plan, norm);
+                    free(s2);
+                    if (bad) { sy_unlink(tmpo[s]); fail = 3; continue; }
+                    if (dvfb_art_publish(tmpo[s], o)) fail = 1;
+                } else if (dvfb_art_publish(tmpo[s], job[s] == -1 ? cobj : pobj)) fail = 1;
+                sy_unlink(logp[s]);
+            }
+        }
+        if (sy_now_ms() > deadline_ms) fail = 2;
+        if (any) sy_sleep_ms(5);
+    }
+    for (int s = 0; s < 4; s++) if (running[s]) sy_kill(running[s]);
+    free(pgtxt);
+    if (nrecomp) *nrecomp = nneed;
+    if (nhit) *nhit = hit;
+    if (fail) { dvf_fmt(why, whycap, "%s", fail == 2 ? "build deadline" : fail == 3 ? "input changed during compile" : g_failnote[0] ? g_failnote : "unit compile failed"); return 1; }
+    (void)idk;
+    return 0;
+}

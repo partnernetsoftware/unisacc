@@ -1,0 +1,92 @@
+/* tools/devfast.cx -- thin front of devsvc fast: edit-to-run via cached plain unit objects and an in-process link.
+ * usage: devfast TOOL.cx [-- ARGS...]    (devsvc fast TOOL -- ARGS)   default OFF: runs only when the product proves plain
+ * support (probe compile) and the linker driver (cx/driver/objlink.cx, in process) is present; otherwise one full
+ * compile+run with the reason on stderr as DEVFAST_FALLBACK (never silent). Exit code and signal pass through.
+ * env: DF_PRODUCT (product entry), DF_COM (launcher, default ./unisacc.com), DF_CACHE (private 0700 root),
+ *      DF_FLAGS (one extra compile flag, part of the key), DF_SECS (one total deadline, default 80), DF_NORM=0, DF_VERBOSE. */
+#pragma cx use sys.io
+#pragma cx use dv.dvffmt
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sha
+#pragma cx use dv.dvfplan
+#pragma cx use dv.dvfenv
+#pragma cx use dv.dvfbuild
+#pragma cx use dv.dvflink
+
+static int fallback(const char *com, const char *why, int argc, char **argv, int ai) {
+    fprintf(stderr, "DEVFAST_FALLBACK %s\n", why);
+    char *av[200]; int k = 0;
+    av[k++] = "/usr/bin/env"; av[k++] = "timeout"; av[k++] = "-k"; av[k++] = "5"; av[k++] = (char *)sy_env_or("DF_RUN_SECS", "900");   /* deadline of the fallback run */
+    av[k++] = "/bin/sh"; av[k++] = (char *)com; av[k++] = argv[1]; av[k++] = "--";
+    for (int i = ai; i < argc && k < 198; i++) av[k++] = argv[i];
+    av[k] = 0;
+    int pid = sy_spawn_inherit(av, -1);
+    if (pid <= 0) return 2;
+    return sy_wait(pid, 0);
+}
+static int sha_of(const char *p, char hex[65]) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(p, &b, &n, 1 << 28)) return 1;
+    sy_sha256_hex(b, (long)n, hex); free(b); return 0;
+}
+
+int main(int argc, char **argv) {
+    int ai = 2; char why[300];
+    if (argc < 2) { fprintf(stderr, "usage: devfast TOOL.cx [-- ARGS]\n"); return 2; }
+    if (argc > 2 && !strcmp(argv[2], "--")) ai = 3;
+    long t0 = sy_now_ms();
+    setenv("UNISACC_RUN_CACHE", "0", 1); setenv("UNISACC_CACHE_DIR", "0", 1);
+    const char *com = sy_env_or("DF_COM", "./unisacc.com"), *prod = sy_env("DF_PRODUCT"), *flags = sy_env_or("DF_FLAGS", "");
+    int norm = strcmp(sy_env_or("DF_NORM", "1"), "0") != 0;
+    long deadline = t0 + atol(sy_env_or("DF_SECS", "80")) * 1000;
+    if (!prod) return fallback(com, "DF_PRODUCT unset (devsvc fast is off)", argc, argv, ai);
+    if (dvfe_refuse(why, sizeof why)) return fallback(com, why, argc, argv, ai);
+    char cache[500];
+    if (dvfb_cache_open(sy_env("DF_CACHE"), cache, sizeof cache, why, sizeof why)) return fallback(com, why, argc, argv, ai);
+    char td[640]; dvf_fmt(td, sizeof td, "%s/tmp", cache);
+    if (dvfl_probe(prod, td, why, sizeof why)) { char w2[400]; dvf_fmt(w2, sizeof w2, "product has no plain unit support: %s", why); return fallback(com, w2, argc, argv, ai); }
+    void *plan = dvfp_new();
+    char h1[65], h2[65];
+    if (sha_of(prod, h1) || sha_of(com, h2)) return fallback(com, "product unreadable", argc, argv, ai);
+    /* Not part of the shared ident: a unit's compile depends only on the cxroot.tsv nearest to THAT unit (compiler rule), and
+     * dvfp_load puts every unit's own nearest root (path and content) into its own key, the entry unit's included. Putting the
+     * entry's root into every key too would only recompile unrelated units (equivalent for correctness, worse for speed).
+     * A read error still refuses here, printed. */
+    { char rp[760], rh[65]; int rr = dvfp_nearest_root(argv[1], rp, sizeof rp, rh);
+      if (rr < 0) return fallback(com, "cxroot.tsv search failed (read error or path too long)", argc, argv, ai); }
+    char ident[2600], cenv_id[1200]; if (dvfp_cenv(cenv_id, sizeof cenv_id)) return fallback(com, "unsafe environment value", argc, argv, ai);
+    dvf_fmt(ident, sizeof ident, "prod=%s\ncom=%s\ntarget=lnx/x86_64\nplain=%s\ncenv=%s\n", h1, h2, sy_env_or("UNISACC_UNIT_PLAIN", "unset"), cenv_id);
+    dvfp_set_ident(plan, ident, flags);
+    int left = (int)((deadline - sy_now_ms()) / 1000);
+    if (dvfp_load(plan, com, argv[1], left, norm, why, sizeof why)) return fallback(com, why, argc, argv, ai);
+    char cobj[640], pobj[640]; int nre = 0, nhit = 0;
+    if (dvfb_build(plan, cache, prod, flags, norm, deadline, com, cobj, pobj, sizeof cobj, 0, 0, 0, why, sizeof why, &nre, &nhit)) return fallback(com, why, argc, argv, ai);
+    if (dvfp_unchanged(plan, norm)) return fallback(com, "input changed during build", argc, argv, ai);
+    int nu = dvfp_count(plan); const char *objs[410]; int no = 0; char op[400][640];
+    objs[no++] = cobj; if (pobj[0]) objs[no++] = pobj;
+    char ik[65]; { char *ikb = malloc(1 << 16); char lk[65]; if (sha_of("/proc/self/exe", lk)) dvf_copy(lk, (long)sizeof lk, "unknown", 8);
+      int64_t in = dvf_fmt(ikb, 300, "img3\nlinker=%s\n%s\n%s\n", lk, cobj, pobj);
+      for (int i = 0; i < nu && i < 400; i++) { dvfb_obj_path(plan, i, cache, op[i], sizeof op[i]); if (!dvfb_art_ok(op[i])) return fallback(com, "object failed verification", argc, argv, ai); objs[no++] = op[i]; in += dvf_fmt(ikb + in, 100, "%s\n", dvfp_key_of(plan, i)); }
+      sy_sha256_hex(ikb, (long)in, ik); free(ikb); }
+    char img[700]; dvf_fmt(img, sizeof img, "%s/img/%s.elf", cache, ik);
+    long t1 = sy_now_ms();
+    if (!dvfb_art_ok(img)) {
+        char tmpimg[760]; dvf_fmt(tmpimg, sizeof tmpimg, "%s/tmp/%d.elf", cache, (int)getpid());
+        if (dvfl_link(no, objs, tmpimg, why, sizeof why)) return fallback(com, why, argc, argv, ai);
+        if (dvfb_art_publish(tmpimg, img)) return fallback(com, "image publish failed", argc, argv, ai);
+    }
+    if (sy_env("DF_VERBOSE")) fprintf(stderr, "DEVFAST units=%d recompiled=%d hit=%d compile_ms=%ld link_ms=%ld\n", nu, nre, nhit, t1 - t0, sy_now_ms() - t1);
+    char *rv[200]; int rk = 0; rv[rk++] = img;
+    for (int i = ai; i < argc && rk < 198; i++) rv[rk++] = argv[i];
+    rv[rk] = 0;
+    int pid = sy_spawn_inherit(rv, -1);
+    if (pid <= 0) return fallback(com, "image exec failed", argc, argv, ai);
+    int ex = 0, code = 0, sg = 0;
+    if (sy_wait_status(pid, 0, &ex, &code, &sg) < 0) return 2;
+    if (ex) return code;
+    signal(sg, SIG_DFL); kill(getpid(), sg);
+    return 128 + sg;
+}
