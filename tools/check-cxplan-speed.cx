@@ -1,0 +1,105 @@
+/* tools/check-cxplan-speed.cx -- 行为级回归:编译规划的名字哈希链与规范路径记忆化不改结果。
+ * 不比时间。用产品自己的 -cx-plan 在临时夹具上断言:
+ *   (1) 三个单元导出同名函数: 只报第一对(a 最低、b 最低),文案不变;
+ *   (2) 62 字符长名: 末位不同不冲突;同名则报冲突;
+ *   (3) 同一模块经符号链接目录两种写法: 计划里只出现一次,无冲突;
+ *   (4) 文件在两次规划之间改动: 第二次规划随之变化。
+ * 用法: cx tools/check-cxplan-speed.cx -- [PRODUCT]   默认 ./unisacc.com
+ * 标记: CHECK_CXPLAN_SPEED */
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.io
+#pragma unisa use sys.posix
+#pragma unisa use sys.time
+#pragma unisa use text.text
+#pragma unisa use mem.bytes
+#pragma unisa use cxlib.procrun
+#pragma unisa use cxlib.ckassert
+
+static int g_pass, g_fail;
+
+static void put(const char *dir, const char *name, const char *body) {
+    char p[512];
+    cx_fmt(p, sizeof p, "%s/%s", dir, name);
+    (void)sy_write_file(p, body, (long)strlen(body), 0600);
+}
+
+static int plan(const char *prod, const char *dir, const char *roots, char *out, long cap) {
+    char cmd[1536]; char *av[] = {"sh", "-c", cmd, 0};
+    pr_result r; long n = 0; int rc;
+    cx_fmt(cmd, sizeof cmd, "sh '%s' -cx-plan %s 2>&1", prod, roots);
+    int t = pr_run("cxplan-speed", av, dir, 0, 80, &r);
+    out[0] = 0;
+    if (r.out && r.outn > 0) { n = (long)r.outn < cap - 1 ? (long)r.outn : cap - 1; mm_copy(out, cap, r.out, n); out[n] = 0; }
+    rc = t ? -1 : r.rc;
+    pr_free(&r);
+    return rc;
+}
+
+static int count(const char *hay, const char *needle) {
+    int c = 0; const char *p = hay;
+    while ((p = strstr(p, needle)) != 0) { c++; p += strlen(needle); }
+    return c;
+}
+
+int main(int argc, char **argv) {
+    char tmp[256], cwd[512], prod[768], d[320], out[16384], name[96], body[512];
+    int i;
+    ca_bind(&g_pass, &g_fail);
+    if (sy_cwd(cwd, sizeof cwd)) return 1;
+    {
+        const char *a = argc > 1 ? argv[1] : "./unisacc.com";
+        if (a[0] == '/') cx_fmt(prod, sizeof prod, "%s", a); else cx_fmt(prod, sizeof prod, "%s/%s", cwd, a);
+    }
+    cx_fmt(tmp, sizeof tmp, "/tmp/cxplan-speed-%lld", sy_now_ms());
+    if (sy_mkdir(tmp, 0700) != 0) { ck(0, "session-tmpdir"); return 1; }
+
+    /* (1) three-way collision: first pair only */
+    cx_fmt(d, sizeof d, "%s/c1", tmp); sy_mkdir(d, 0700);
+    put(d, "aa.cx", "#pragma cx module aa\nint dup(void) { return 1; }\n");
+    put(d, "bb.cx", "#pragma cx module bb\nint dup(void) { return 2; }\n");
+    put(d, "cc.cx", "#pragma cx module cc\nint dup(void) { return 3; }\n");
+    put(d, "m.cx", "#pragma cx use aa\n#pragma cx use bb\n#pragma cx use cc\nint main(void) { return dup(); }\n");
+    ck(plan(prod, d, "m.cx", out, sizeof out) != 0 && strstr(out, "dup exported by both aa (aa.cx:2) and bb (bb.cx:2)") != 0
+       && count(out, "exported by both") == 1 && strstr(out, "cc.cx") == 0, "collision-first-pair-only");
+
+    /* (2) long names: differ at the last char, then equal */
+    cx_fmt(d, sizeof d, "%s/c2", tmp); sy_mkdir(d, 0700);
+    for (i = 0; i < 62; i++) name[i] = 'n';
+    name[62] = 0;
+    cx_fmt(body, sizeof body, "#pragma cx module aa\nint %sx(void) { return 1; }\n", name);
+    put(d, "aa.cx", body);
+    cx_fmt(body, sizeof body, "#pragma cx module bb\nint %sy(void) { return 2; }\n", name);
+    put(d, "bb.cx", body);
+    cx_fmt(body, sizeof body, "#pragma cx use aa\n#pragma cx use bb\nint main(void) { return %sx(); }\n", name);
+    put(d, "m.cx", body);
+    ck(plan(prod, d, "m.cx", out, sizeof out) == 0 && count(out, "\n") >= 3, "long-names-differ-last-char-no-collision");
+    cx_fmt(body, sizeof body, "#pragma cx module bb\nint %sx(void) { return 2; }\n", name);
+    put(d, "bb.cx", body);
+    ck(plan(prod, d, "m.cx", out, sizeof out) != 0 && strstr(out, "exported by both aa (aa.cx:2) and bb (bb.cx:2)") != 0, "long-names-equal-collide");
+
+    /* (3) one module spelled two ways through a symlinked directory: planned once */
+    cx_fmt(d, sizeof d, "%s/c3", tmp); sy_mkdir(d, 0700);
+    {
+        char sub[400], lk[400];
+        cx_fmt(sub, sizeof sub, "%s/d1", d); sy_mkdir(sub, 0700);
+        put(sub, "aa.cx", "#pragma cx module aa\nint dup(void) { return 1; }\n");
+        put(sub, "m.cx", "#pragma cx use aa\nint main(void) { return dup(); }\n");
+        put(sub, "n.cx", "#pragma cx use aa\nint main(void) { return dup(); }\n");
+        cx_fmt(lk, sizeof lk, "%s/d2", d); (void)sy_symlink("d1", lk);
+    }
+    ck(plan(prod, d, "d1/m.cx d2/n.cx", out, sizeof out) == 0 && count(out, "aa.cx") == 1, "symlink-two-spellings-one-module");
+
+    /* (4) a file changed between two plans: the second plan sees it */
+    cx_fmt(d, sizeof d, "%s/c4", tmp); sy_mkdir(d, 0700);
+    put(d, "aa.cx", "#pragma cx module aa\nint dup(void) { return 1; }\n");
+    put(d, "bb.cx", "#pragma cx module bb\nint other(void) { return 2; }\n");
+    put(d, "m.cx", "#pragma cx use aa\n#pragma cx use bb\nint main(void) { return dup(); }\n");
+    ck(plan(prod, d, "m.cx", out, sizeof out) == 0, "between-plans-before-ok");
+    put(d, "bb.cx", "#pragma cx module bb\nint dup(void) { return 2; }\n");
+    ck(plan(prod, d, "m.cx", out, sizeof out) != 0 && strstr(out, "dup exported by both aa (aa.cx:2) and bb (bb.cx:2)") != 0, "between-plans-after-collides");
+
+    (void)sy_remove_all(tmp);
+    sy_printf("CHECK_CXPLAN_SPEED\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
