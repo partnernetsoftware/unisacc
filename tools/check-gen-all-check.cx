@@ -7,13 +7,13 @@
  *   --drift:
  *     - synthetic-header-drift-refused         editing include/stdlib.h -> facts-gen + cx-flatten DIFF + --write fix
  *     - precommit-derive-gate-blocks-drift     staging arity-gen + win-argv-gen without recompute -> BLOCKED without unisacc.com false DIFF
- *   --drift-lane-block:
+ *   --drift-lane-block --precommit-tool /absolute/same-source-precommit:
  *     - precommit-lane-inputs-add-ext-blocked  staging new ext/ file blocks on lane-inputs-gen DIFF
  *   --drift-lane-sync:
  *     - precommit-lane-inputs-add-ext-synced   staging new ext/ file + build/lane-inputs.tsv passes precommit blocked=0
  *   --unstaged:
  *     - precommit-recomputed-unstaged-blocked  worktree recompute not staged still caught on index snapshot
- *   --pass-gates:
+ *   --pass-gates --precommit-tool /absolute/same-source-precommit --facts-gen-tool /absolute/same-source-facts-gen:
  *     - precommit-recomputed-and-staged-passes staging include/stdlib.h + recomputed tables -> PASS blocked=0
  *   --chain-ready-live / --chain-ready-precommit:
  *     - chain-ready-15-gen-all                 live 15-gen-all PASS and --judge genall refuses DIFF
@@ -331,6 +331,34 @@ static int cgac_pass_summary(const char *out, int count) {
                    count, count) && ckk_has(out, CGAC_OUT, row);
 }
 
+#define CGAC_SH_PHASE \
+    "phase() { name=$1; shift; start=$(date +%%s%%3N); " \
+    "printf 'CGAC_PHASE name=%%s start_ms=%%s\\n' \"$name\" \"$start\" >&2; " \
+    "\"$@\"; rc=$?; stop=$(date +%%s%%3N); " \
+    "printf 'CGAC_PHASE name=%%s rc=%%d ms=%%s\\n' \"$name\" \"$rc\" \"$((stop-start))\" >&2; return \"$rc\"; }; "
+
+static void cgac_phase_rows(const char *out) {
+    for (const char *p = out; *p; ) {
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        if (nl - p >= 11 && !memcmp(p, "CGAC_PHASE ", 11))
+            fprintf(stderr, "%.*s\n", (int)(nl - p), p);
+        p = nl + 1;
+    }
+}
+
+static void cgac_ledger(const char *dir, const char *name) {
+    char path[CGAC_PW];
+    size_t n = 0;
+    if (cx_fmt(path, sizeof path, "%s/%s", dir, name)) cgac_abort("ledger-path");
+    char *s = cx_read(path, &n);
+    if (!s) fprintf(stderr, "CGAC_LEDGER\tfile=%s\tstatus=UNMEASURED\n", name);
+    else {
+        fprintf(stderr, "CGAC_LEDGER\tfile=%s\n", name);
+        fwrite(s, 1, n, stderr);
+        free(s);
+    }
+}
 int main(int argc, char **argv) {
     long t0 = sy_now_ms();
     char cwd[CGAC_PW], work[CGAC_PW], cmd[8192], out[CGAC_OUT];
@@ -359,8 +387,10 @@ int main(int argc, char **argv) {
             "check-gen-all-ready", "check-gen-all-ready-precommit", "check-gen-all-hang"
         };
         static const char *bargs[11] = {
-            "-", "--part2", "--synth", "--drift", "--drift-lane-block", "--drift-lane-sync",
-            "--unstaged", "--pass-gates", "--chain-ready-live", "--chain-ready-precommit", "--hang"
+            "-", "--part2", "--synth", "--drift", "--drift-lane-block;--precommit-tool;{precommit-tool}",
+            "--drift-lane-sync;--precommit-tool;{precommit-tool};--lane-inputs-gen-tool;{lane-inputs-gen-tool}",
+            "--unstaged", "--pass-gates;--precommit-tool;{precommit-tool};--facts-gen-tool;{facts-gen-tool}",
+            "--chain-ready-live", "--chain-ready-precommit", "--hang"
         };
         static const int bexp[11] = { 2, 1, 5, 2, 1, 1, 1, 1, 1, 1, 2 };
         int bfound[11] = { 0 };
@@ -395,10 +425,14 @@ int main(int argc, char **argv) {
                 size_t argl = strlen(bargs[i]);
                 int ready = tx_eqz(bids[i], "check-gen-all-ready");
                 const char *src_need = "tools/check-gen-all-check.cx";
+                const char *materials = i == 4 ? "precommit-tool:path" :
+                    i == 5 ? "precommit-tool:path,lane-inputs-gen-tool:path" :
+                    i == 7 ? "precommit-tool:path,facts-gen-tool:path" : 0;
                 size_t srcl = strlen(src_need);
                 if (clens[0] == idl && memcmp(cols[0], bids[i], idl) == 0 &&
                     clens[1] == 11 && memcmp(cols[1], "IMPLEMENTED", 11) == 0 &&
                     clens[3] == srcl && memcmp(cols[3], src_need, srcl) == 0 &&
+                    (!materials || (clens[7] == strlen(materials) && !memcmp(cols[7], materials, clens[7]))) &&
                     ((!ready && clens[9] == argl && !memcmp(cols[9], bargs[i], argl)) ||
                      (ready && clens[9] > argl + 12 && !memcmp(cols[9], bargs[i], argl) &&
                       !memcmp(cols[9] + argl, ";--prepared;", 12)))) {
@@ -458,23 +492,32 @@ int main(int argc, char **argv) {
     }
 
     if (drift_lane_block_mode) {
-        char rep[CGAC_PW];
+        char rep[CGAC_PW], precommit[CGAC_PW];
         int rc, blocked_ok;
+        long setup_start = sy_now_ms(), run_start, setup_ms;
+        if (argc != 4 || !tx_eqz(argv[2], "--precommit-tool") || argv[3][0] != '/' ||
+            ckk_shq(precommit, sizeof precommit, argv[3])) cgac_abort("drift-lane-block-needs-precommit-tool");
         if (cx_fmt(rep, sizeof rep, "%s/drift-lane-block-repo", work)) cgac_abort("dlbrep");
         cgac_prep_minirepo(cwd, rep, out);
+        setup_ms = sy_now_ms() - setup_start;
 
         /* Step 3a: staging a newly added ext/ file without updating build/lane-inputs.tsv is blocked by lane-inputs-gen DIFF */
         if (cx_fmt(cmd, sizeof cmd,
+            CGAC_SH_PHASE
             "unset UNISA_CONTAINER UNISACC_CONTAINER && cd '%s' && "
             "mkdir -p ext/workspace && "
             "printf '#pragma unisa module cgac_dummy\\nstatic int cgac_d(void) { return 0; }\\n' > ext/workspace/cgac_dummy.cx && "
-            "git add ext/workspace/cgac_dummy.cx && "
-            "UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", rep)) cgac_abort("d1c");
+            "phase stage git add ext/workspace/cgac_dummy.cx && "
+            "phase precommit env UNISACC_PRECOMMIT_SERIAL=1 %s", rep, precommit)) cgac_abort("d1c");
+        run_start = sy_now_ms();
         rc = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
         blocked_ok = (rc != 0 && ckk_has(out, CGAC_OUT, "BLOCKED product-table-drift") &&
                       ckk_has(out, CGAC_OUT, "GEN_CHECK\tlane-inputs-gen\tDIFF") &&
                       ckk_has(out, CGAC_OUT, "AFFECTED_CANARY skipped=1 reason=no-tools/affected.cx (fixture repo)"));
-        if (!blocked_ok) fprintf(stderr, "CGAC_PRECOMMIT\tphase=lane-added\trc=%d\n%s", rc, out);
+        fprintf(stderr, "CGAC_PRECOMMIT\tphase=lane-added\trc=%d\tsetup_ms=%ld\trun_ms=%ld\n",
+                rc, setup_ms, sy_now_ms() - run_start);
+        if (!blocked_ok) fprintf(stderr, "%s", out);
+        else cgac_phase_rows(out);
         ck(blocked_ok,
            "precommit-lane-inputs-add-ext-blocked: staging new ext/ file blocks on lane-inputs-gen DIFF until build/lane-inputs.tsv is staged");
 
@@ -484,25 +527,40 @@ int main(int argc, char **argv) {
     }
 
     if (drift_lane_sync_mode) {
-        char rep[CGAC_PW];
+        char rep[CGAC_PW], precommit[CGAC_PW], generator[CGAC_PW];
         int rc, pass_ok;
+        long start = sy_now_ms();
+        if (argc != 6 || !tx_eqz(argv[2], "--precommit-tool") || argv[3][0] != '/' ||
+            ckk_shq(precommit, sizeof precommit, argv[3]) || !tx_eqz(argv[4], "--lane-inputs-gen-tool") ||
+            argv[5][0] != '/' || ckk_shq(generator, sizeof generator, argv[5]))
+            cgac_abort("lane-sync-needs-prepared-tools");
         if (cx_fmt(rep, sizeof rep, "%s/drift-lane-sync-repo", work)) cgac_abort("dlsrep");
         cgac_prep_minirepo(cwd, rep, out);
+        long setup_ms = sy_now_ms() - start;
 
         /* Step 3b: staging a newly added ext/ file along with recomputed build/lane-inputs.tsv passes precommit */
         if (cx_fmt(cmd, sizeof cmd,
+            CGAC_SH_PHASE
             "unset UNISA_CONTAINER UNISACC_CONTAINER && cd '%s' && "
             "mkdir -p ext/workspace && "
             "printf '#pragma unisa module cgac_dummy\\nstatic int cgac_d(void) { return 0; }\\n' > ext/workspace/cgac_dummy.cx && "
-            "git add ext/workspace/cgac_dummy.cx && "
-            "sh ./unisacc.com tools/lane-inputs-gen.cx -- --write . >/dev/null && "
-            "git add build/lane-inputs.tsv && "
-            "UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", rep)) cgac_abort("d1d");
+            "phase stage-ext git add ext/workspace/cgac_dummy.cx && "
+            "phase lane-inputs-gen %s --write . >/dev/null && "
+            "phase stage-table git add build/lane-inputs.tsv && "
+            "phase precommit env UNISACC_PRECOMMIT_SERIAL=1 UNISACC_PRECOMMIT_TIMES='%s/precommit-times.tsv' "
+            "UNISACC_COMMIT_PHASE_LOG='%s/precommit-phases.log' %s",
+            rep, generator, work, work, precommit)) cgac_abort("d1d");
+        start = sy_now_ms();
         rc = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
         pass_ok = (rc == 0 && ckk_has(out, CGAC_OUT, "PRECOMMIT\t") && ckk_has(out, CGAC_OUT, "blocked=0") &&
                    ckk_has(out, CGAC_OUT, "AFFECTED_CANARY skipped=1 reason=no-tools/affected.cx (fixture repo)") &&
                    !ckk_has(out, CGAC_OUT, "GEN_ALL_GATE_UNAVAILABLE"));
-        if (!pass_ok) fprintf(stderr, "CGAC_PRECOMMIT\tphase=lane-synced\trc=%d\n%s", rc, out);
+        fprintf(stderr, "CGAC_PRECOMMIT\tphase=lane-synced\trc=%d\tsetup_ms=%ld\trun_ms=%ld\n",
+                rc, setup_ms, sy_now_ms() - start);
+        if (!pass_ok) fputs(out, stderr);
+        else cgac_phase_rows(out);
+        cgac_ledger(work, "precommit-times.tsv");
+        cgac_ledger(work, "precommit-phases.log");
         ck(pass_ok,
            "precommit-lane-inputs-add-ext-synced: staging new ext/ file with recomputed build/lane-inputs.tsv passes precommit");
 
@@ -533,23 +591,37 @@ int main(int argc, char **argv) {
     }
 
     if (pass_mode) {
-        char rep[CGAC_PW];
+        char rep[CGAC_PW], precommit[CGAC_PW], facts[CGAC_PW];
         int rc;
+        long setup_start = sy_now_ms(), run_start, setup_ms;
+        if (argc != 6 || !tx_eqz(argv[2], "--precommit-tool") || argv[3][0] != '/' ||
+            ckk_shq(precommit, sizeof precommit, argv[3]) || !tx_eqz(argv[4], "--facts-gen-tool") ||
+            argv[5][0] != '/' || ckk_shq(facts, sizeof facts, argv[5])) cgac_abort("pass-gates-needs-prepared-tools");
         if (cx_fmt(rep, sizeof rep, "%s/pass-repo", work)) cgac_abort("prep");
         cgac_prep_minirepo(cwd, rep, out);
+        setup_ms = sy_now_ms() - setup_start;
 
         /* P1 (Scene 4): staging include/stdlib.h + all recomputed downstream tables -> precommit PASS (rc=0, blocked=0) */
         if (cx_fmt(cmd, sizeof cmd,
+            CGAC_SH_PHASE
             "unset UNISA_CONTAINER UNISACC_CONTAINER && cd '%s' && printf '\\n/* cgac-recomputed-ok */\\n' >> include/stdlib.h && "
-            "(sh ./unisacc.com tools/facts-gen.cx -- --write . >/dev/null & p1=$!; "
-            "sh ./unisacc.com tools/cx-flatten.cx -- --write . >/dev/null & p2=$!; "
-            "sh ./unisacc.com tools/libc-decl-scan.cx -- --write >/dev/null & p3=$!; "
-            "wait $p1 && wait $p2 && wait $p3) && "
-            "git add include/stdlib.h include/cx-flat.h exec/facts/ build/libc-decls.tsv && "
-            "UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", rep)) cgac_abort("p1");
+            "(phase facts-gen %s --write . >/dev/null & p1=$!; "
+            "phase cx-flatten sh ./unisacc.com tools/cx-flatten.cx -- --write . >/dev/null & p2=$!; "
+            "phase libc-decl-scan sh ./unisacc.com tools/libc-decl-scan.cx -- --write >/dev/null & p3=$!; "
+            "wait \"$p1\"; r1=$?; wait \"$p2\"; r2=$?; wait \"$p3\"; r3=$?; "
+            "test \"$r1:$r2:$r3\" = 0:0:0) && "
+            "phase stage git add include/stdlib.h include/cx-flat.h exec/facts/ build/libc-decls.tsv && "
+            "phase precommit env UNISACC_PRECOMMIT_SERIAL=1 UNISACC_PRECOMMIT_TIMES='%s/precommit-times.tsv' "
+            "UNISACC_COMMIT_PHASE_LOG='%s/precommit-phases.log' %s", rep, facts, work, work, precommit)) cgac_abort("p1");
+        run_start = sy_now_ms();
         rc = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
         ck(rc == 0 && ckk_has(out, CGAC_OUT, "PRECOMMIT\t") && ckk_has(out, CGAC_OUT, "blocked=0"),
            "precommit-recomputed-and-staged-passes: staging include/stdlib.h + recomputed tables passes with unisacc.com linked");
+        if (ck_failures()) fprintf(stderr, "CGAC_PASS_CHILD rc=%d setup_ms=%ld run_ms=%ld\n%s\n",
+                                   rc, setup_ms, sy_now_ms() - run_start, out);
+        else cgac_phase_rows(out);
+        cgac_ledger(work, "precommit-times.tsv");
+        cgac_ledger(work, "precommit-phases.log");
 
         { char *rmv[] = {"rm", "-rf", work, 0}; (void)ck_run(rmv, out, sizeof out); }
         printf("CHECK_GEN_ALL_PASS\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
