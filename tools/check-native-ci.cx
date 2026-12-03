@@ -1,0 +1,144 @@
+/* tools/check-native-ci.cx -- contract of tools/native-ci.cx: a generated all-green lnx/x86_64 table passes (9 checks) and
+ * an arm64 table passes with its two NA_BY_DESIGN rows; each mutation (unit object differs, hello row missing, k0 kernel equal to
+ * native, native not faster, count record not entered, wrong-sha not refused, wrong host, reject unit compiled, unit list too
+ * small, only one host present in summary) is red with the named check; variant and extract produce what the workflow uses.
+ *   cx tools/check-native-ci.cx          (cwd = tree root) */
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+static char root[4096], tmp[4400], units[256][300]; static int nu;
+static const char *PX = "769862ff2f6191acfeb27200251bb7ada6b27951a35f30c42dad03ef56369221";
+static void sh64(char *d, int i) { if (cx_fmt(d, 80, "%064d", i)) exit(2); }
+static char *gen(int arm64, char *b, size_t cap) {
+    size_t n = 0; int i, a; char s[80]; const char *arms[3] = {"emb", "ext", "k0"}; int na = arm64 ? 2 : 3;
+#define P(...) do { int add = tx_fmt(b + n, cap - n, __VA_ARGS__); if (add < 0) exit(2); n += (size_t)add; } while (0)
+    if (arm64) { P("host\tlnx/arm64\t-\t0\t0\t-\tLinux arm64\n"); P("kernel\tarm64\t-\t0\t0\t85f78df98afcb3c627ebdae9a352d5f024093d1eb55a7c6826a163c17a7574a4\tsize=8840\n"); }
+    else { P("host\tlnx/x86_64\t-\t0\t0\t-\tLinux x86_64\n"); P("kernel\tk0\t-\t0\t0\t6f203b79d014f8e1e068454e057c1faa966d2ef07998d918d60c017aa6b5a024\tsize=11592\n"); P("kernel\tnative\t-\t0\t0\t%s\tsize=505080\n", PX); }
+    for (i = 0; i < nu; i++) for (a = 0; a < na; a++) {
+        int rej = strstr(units[i], "backslash-include") != 0; sh64(s, i + 1);
+        if (rej) P("obj\t%s\t%s\t1\t1000\t-\treject\n", units[i], arms[a]); else P("obj\t%s\t%s\t0\t1000\t%s\tok\n", units[i], arms[a], s);
+    }
+    for (a = 1; a < na; a++) P("neg\tbadsha\t%s\t1\t0\t-\tmismatch=yes\n", arms[a]);
+    for (a = 0; a < 2; a++) P("hello\trun\t%s\t0\t1000\t-\tnative-ci-hello\n", arms[a]);
+    for (i = 1; i <= 2; i++) for (a = 0; a < na; a++) P("big\ttools/devsvc-core.cx\t%s\t0\t%d\t%064d\trun%d\n", arms[a], a == 2 ? 14000 : 5000, 7, i);
+    if (!arm64) P("count\tnative-count\tcnt\t0\t0\t-\tNATIVE_COUNT models=8 selected=8 PASS\n");
+    return b;
+}
+static int repl(char *b, size_t cap, const char *from, const char *to) {
+    size_t fl = strlen(from), tl = strlen(to), len = strlen(b), rest;
+    char *p = b;
+    while (fl <= len - (size_t)(p - b) && memcmp(p, from, fl)) p++;
+    if (fl > len - (size_t)(p - b) || len - fl + tl >= cap) return -1;
+    rest = len - (size_t)(p - b) - fl + 1;
+    memmove(p + tl, p + fl, rest);
+    return mm_copy(p, cap - (size_t)(p - b), to, tl);
+}
+typedef struct { int xor_eax, translated, model0, empty; } AsmShape;
+static AsmShape asm_shape(const char *s) {
+    AsmShape r = {0};
+    for (const char *p = s; p && *p;) {
+        const char *e = strchr(p, '\n'), *q = p;
+        if (!e) e = p + strlen(p);
+        char op[64], operands[128];
+        if (sscanf(p, "%63s %127s", op, operands) == 2 &&
+            !strcmp(op, "xorl") && !strcmp(operands, "%eax,%eax")) r.xor_eax = 1;
+        for (; q < e; q++) {
+            if (e - q >= 5 && !memcmp(q, "natk_", 5)) r.translated = 1;
+            if (e - q >= 7 && !memcmp(q, "natk_d0", 7)) r.model0 = 1;
+            if (e - q >= 7 && !memcmp(q, "--empty", 7)) r.empty = 1;
+        }
+        p = *e ? e + 1 : e;
+    }
+    return r;
+}
+static int judge(const char *table, const char *target, const char *ref, const char *unitfile, char **out) {
+    char *v[12]; int n = 0; np_result r = {0}; char why[256], pins[4600];
+    cx_fmt(pins, sizeof pins, "%s/tests/asm-golden/kernels.tsv", root);
+    v[n++] = "sh"; v[n++] = "./unisacc.com"; { static char tool[4500]; cx_fmt(tool, sizeof tool, "%s/tools/native-ci.cx", root); v[n++] = tool; }
+    v[n++] = "--"; v[n++] = "judge"; v[n++] = (char *)target; v[n++] = (char *)table; v[n++] = (char *)ref; v[n++] = pins; v[n++] = (char *)unitfile; v[n++] = "80"; v[n] = 0;
+    if (np_run(v, root, 0, 80, &r, why, sizeof why)) return 99;
+    { static char o[40000]; if (cx_fmt(o, sizeof o, "%s", r.out ? r.out : "")) exit(2); *out = o; }
+    n = r.rc; np_free(&r); return n;
+}
+static void mut(const char *name, const char *base, const char *from, const char *to, const char *target, const char *unitfile, const char *needle) {
+    static char b[60000]; char f[4600], nm[120]; char *out = 0; int rc;
+    if (cx_fmt(b, sizeof b, "%s", base)) exit(2);
+    if (from) { int done = 0; while (done < 8 && !repl(b, sizeof b, from, to)) done++; if (!done) { ck(0, name); return; } }
+    cx_fmt(f, sizeof f, "%s/%s.tsv", tmp, name); np_writefile(f, b, strlen(b));
+    rc = judge(f, target, !strcmp(target, "lnx/x86_64") ? f : "-", unitfile, &out);
+    cx_fmt(nm, sizeof nm, "%s-rc1", name); ck(rc == 1, nm);
+    cx_fmt(nm, sizeof nm, "%s-names-%s", name, needle);
+    { char want[200]; ck(!cx_fmt(want, sizeof want, "\t%s\tFAIL\t", needle) && out && strstr(out, want) != 0, nm); }
+}
+int main(void) {
+    static char base[60000], a64[60000]; char f[4600], uf[4600], small[4600], *out = 0; int rc, i; size_t un; char *ub;
+    if (!realpath(".", root) || sr_default("check-native-ci", tmp, sizeof tmp) || sy_mkdir_all(tmp, 0700)) return 2;
+    { char mk[4600]; if (cx_fmt(mk, sizeof mk, "%s/run-%ld", tmp, sy_now_ms()) || sy_mkdir_all(mk, 0700) ||
+                          cx_fmt(tmp, sizeof tmp, "%s", mk)) return 2; }
+    cx_fmt(uf, sizeof uf, "%s/tests/native-ci-units.txt", root);
+    ub = (char *)cx_read(uf, &un); if (!ub) return 2;
+    { char *l = ub, *e; for (; *l; l = e) { char m[8]; e = strchr(l, '\n'); if (e) *e++ = 0; else e = l + strlen(l); if (*l == '#' || !*l) continue; if (nu < 256 && sscanf(l, "%7s %299s", m, units[nu]) == 2) nu++; } }
+    ck(nu >= 24, "units-floor-24");
+    gen(0, base, sizeof base); gen(1, a64, sizeof a64);
+    cx_fmt(f, sizeof f, "%s/base.tsv", tmp); np_writefile(f, base, strlen(base));
+    rc = judge(f, "lnx/x86_64", f, uf, &out); ck(rc == 0, "positive-x86-rc0"); ck(out && strstr(out, "pass=10\tfail=0\tna_by_design=0") != 0, "positive-x86-10-pass");
+    cx_fmt(f, sizeof f, "%s/a64.tsv", tmp); np_writefile(f, a64, strlen(a64));
+    { char bf[4600]; cx_fmt(bf, sizeof bf, "%s/base.tsv", tmp); rc = judge(f, "lnx/arm64", bf, uf, &out); }
+    ck(rc == 0, "positive-arm64-rc0"); ck(out && strstr(out, "fail=0\tna_by_design=2") != 0, "positive-arm64-2-na");
+    { char s[80], t[200], u[200]; sh64(s, 2);
+      if (cx_fmt(t, sizeof t, "obj\texamples/fact.c\text\t0\t1000\t%s", s)) return 2;
+      sh64(s, 999); if (cx_fmt(u, sizeof u, "obj\texamples/fact.c\text\t0\t1000\t%s", s)) return 2;
+      mut("unit-differs", base, t, u, "lnx/x86_64", uf, "units"); }
+    mut("row-dropped", base, "neg\tbadsha\tk0", "ngx\tbadsha\tk0", "lnx/x86_64", uf, "plan-complete");
+    mut("hello-missing", base, "hello\trun\text\t0", "hellx\trun\text\t0", "lnx/x86_64", uf, "hello");
+    mut("k0-equals-native", base, "kernel\tk0\t-\t0\t0\t6f203b79d014f8e1e068454e057c1faa966d2ef07998d918d60c017aa6b5a024\tsize=11592", "kernel\tk0\t-\t0\t0\t769862ff2f6191acfeb27200251bb7ada6b27951a35f30c42dad03ef56369221\tsize=505080", "lnx/x86_64", uf, "kernel-k0");
+    mut("native-slow", base, "emb\t0\t5000", "emb\t0\t14000", "lnx/x86_64", uf, "native-entered-timing");
+    mut("count-not-entered", base, "cnt\t0\t0\t-\tNATIVE_COUNT models=8 selected=8 PASS", "cnt\t1\t0\t-\tNOT-ENTERED", "lnx/x86_64", uf, "native-entered-count");
+    mut("badsha-accepted", base, "neg\tbadsha\text\t1\t0\t-\tmismatch=yes", "neg\tbadsha\text\t0\t0\t-\tmismatch=no", "lnx/x86_64", uf, "kernel-sha-refusal");
+    mut("wrong-host", base, NULL, NULL, "win/x86_64", uf, "host");
+    mut("reject-compiled", base, "backslash-include.c\tk0\t1\t1000\t-", "backslash-include.c\tk0\t0\t1000\t0000000000000000000000000000000000000000000000000000000000000001", "lnx/x86_64", uf, "units");
+    mut("kernel-pin-wrong", base, "kernel\tnative\t-\t0\t0\t769862ff", "kernel\tnative\t-\t0\t0\t769862fe", "lnx/x86_64", uf, "kernel-pin");
+    cx_fmt(small, sizeof small, "%s/small-units.txt", tmp); { const char *s = "ok examples/hello.c\nreject tests/pp-equiv-corners/backslash-include.c\n"; np_writefile(small, s, strlen(s)); }
+    mut("units-too-few", base, NULL, NULL, "lnx/x86_64", small, "units");
+    { char sd[4600], *v[12]; int n = 0; np_result r = {0}; char why[256], pins[4600], tool[4500];
+      cx_fmt(sd, sizeof sd, "%s/six", tmp); sy_mkdir_all(sd, 0700); cx_fmt(f, sizeof f, "%s/six/host-lnx-x86_64.tsv", tmp); np_writefile(f, base, strlen(base));
+      cx_fmt(pins, sizeof pins, "%s/tests/asm-golden/kernels.tsv", root); cx_fmt(tool, sizeof tool, "%s/tools/native-ci.cx", root);
+      v[n++] = "sh"; v[n++] = "./unisacc.com"; v[n++] = tool; v[n++] = "--"; v[n++] = "summary"; v[n++] = sd; v[n++] = pins; v[n++] = uf; v[n++] = "80"; v[n] = 0;
+      if (np_run(v, root, 0, 80, &r, why, sizeof why)) ck(0, "summary-runs");
+      else { ck(r.rc == 1, "summary-one-host-rc1"); ck(r.out && strstr(r.out, "hosts=1/6") && strstr(r.out, "NATIVE_CI_VERDICT\tFAIL") && strstr(r.out, "lnx/arm64\tevidence\tFAIL"), "summary-names-missing-hosts"); np_free(&r); } }
+    { char *v[12]; int n = 0, lines = 0; np_result r = {0}; char why[256], tool[4500]; const char *isas[2] = {"x86_64", "arm64"}; int want[2] = {82, 55}, q;
+      cx_fmt(tool, sizeof tool, "%s/tools/native-ci.cx", root);
+      for (q = 0; q < 2; q++) {
+        char nm[80]; n = 0; lines = 0; memset(&r, 0, sizeof r);
+        v[n++] = "sh"; v[n++] = "./unisacc.com"; v[n++] = tool; v[n++] = "--"; v[n++] = "plan"; v[n++] = (char *)isas[q]; v[n++] = uf; v[n] = 0;
+        if (np_run(v, root, 0, 80, &r, why, sizeof why)) { ck(0, "plan-runs"); continue; }
+        { const char *s; for (s = r.out; s && *s; s++) if (*s == '\n') lines++; }
+        cx_fmt(nm, sizeof nm, "plan-%s-rows-%d", isas[q], want[q]); ck(r.rc == 0 && lines == want[q], nm);
+        if (q == 0) ck(r.out && strstr(r.out, "hello\trun\tk0") == 0 && strstr(r.out, "neg\tbadsha\tk0\t-\t-c -b lnx/x86_64 examples/hello.c -o {o}") != 0, "plan-x86-neg-k0-no-hello-k0");
+        if (q == 1) ck(r.out && strstr(r.out, "\tk0\t") == 0, "plan-arm64-has-no-k0");
+        np_free(&r); } }
+    { char dv[4600], *v[12]; int n = 0; np_result r = {0}; char why[256], tool[4500], asmdir[4600];
+      cx_fmt(dv, sizeof dv, "%s/vk0", tmp); cx_fmt(tool, sizeof tool, "%s/tools/native-ci.cx", root); cx_fmt(asmdir, sizeof asmdir, "%s/exec/c/asm", root);
+      v[n++] = "sh"; v[n++] = "./unisacc.com"; v[n++] = tool; v[n++] = "--"; v[n++] = "variant"; v[n++] = asmdir; v[n++] = dv; v[n++] = "k0"; v[n] = 0;
+      if (np_run(v, root, 0, 80, &r, why, sizeof why)) ck(0, "variant-k0-runs");
+      else { char p[4700]; size_t k; char *t; ck(r.rc == 0, "variant-k0-rc0"); np_free(&r);
+        cx_fmt(p, sizeof p, "%s/asm/native_x86_64.inc", dv); t = (char *)cx_read(p, &k);
+        AsmShape index = asm_shape(t); ck(t && index.xor_eax && !index.model0, "variant-k0-empty-index"); free(t);
+        cx_fmt(p, sizeof p, "%s/asm/native_x86_64_c3.inc", dv); t = (char *)cx_read(p, &k);
+        AsmShape chunk = asm_shape(t); ck(t && !chunk.translated && chunk.empty, "variant-k0-empty-chunk"); free(t);
+        cx_fmt(p, sizeof p, "%s/asm/run_x86_64.S", dv); t = (char *)cx_read(p, &k); ck(t && strncmp(t, "#define NATK_COUNT", 18) != 0, "variant-k0-no-count-define");
+        cx_fmt(p, sizeof p, "%s/core.h", dv); t = (char *)cx_read(p, &k); ck(t != 0 && k > 100, "variant-core-h-copied"); }
+      cx_fmt(dv, sizeof dv, "%s/vcount", tmp); v[6] = dv; v[7] = "count"; memset(&r, 0, sizeof r);
+      if (np_run(v, root, 0, 80, &r, why, sizeof why)) ck(0, "variant-count-runs");
+      else { char p[4700]; size_t k; char *t; np_free(&r); cx_fmt(p, sizeof p, "%s/asm/run_x86_64.S", dv); t = (char *)cx_read(p, &k); ck(t && !strncmp(t, "#define NATK_COUNT\n", 19), "variant-count-define-first");
+        cx_fmt(p, sizeof p, "%s/asm/native_x86_64.inc", dv); t = (char *)cx_read(p, &k);
+        ck(t && asm_shape(t).translated, "variant-count-keeps-translation"); free(t); } }
+    (void)i;
+    printf("CHECK_NATIVE_CI\t%s\n", ck_failures() ? "FAIL" : "PASS");
+    return ck_failures() ? 1 : 0;
+}
