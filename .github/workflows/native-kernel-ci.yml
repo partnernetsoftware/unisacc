@@ -6,6 +6,11 @@
 # by tools/kernel-route.cx on lnx and loaded through UNISACC_KERNEL, k0 = interpreter-only kernel of the same tree,
 # x86_64 only), maps and runs them, times native against k0, and uploads raw rows. The shell only collects rows;
 # every verdict is tools/native-ci.cx (report job). A missing cell, row or upload is red. Exit 0 only when all six pass.
+# Every row carries the candidate sha and the commit (columns 8 and 9); the judge refuses rows of any other candidate or commit.
+# The kernels job writes its own table (natci-kernels/kernels.tsv): the collectors' kernel shas are judged against it, not against each other.
+# emb runs with every UNISACC_KERNEL*/UNISA_KERNEL* variable removed (env -u); the product exposes no observable naming the kernel it
+# loaded, so "embedded" is by elimination plus the timing/count checks, while ext/k0 are proven by the wrong-sha refusal rows.
+# ps-syntax parses every pwsh step with the PowerShell language parser first (one minute), so a syntax error does not cost a full run.
 name: native-kernel-ci
 on:
   workflow_dispatch:
@@ -47,7 +52,58 @@ env:
   APE_SHA: ${{ inputs.ape_sha256 }}
   COMMIT: ${{ inputs.commit }}
 jobs:
+  ps-syntax:
+    # pwsh is preinstalled on ubuntu-24.04. Parses the PowerShell blocks of this very workflow file (the one dispatched, not the
+    # tested commit) with the language parser; any parse error, or finding fewer blocks than expected, fails the run before any download.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: .github/workflows
+      - name: Parse every pwsh step of this workflow
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          $lines = [IO.File]::ReadAllLines((Join-Path $PWD '.github/workflows/native-kernel-ci.yml'))
+          $starts = [Collections.Generic.List[int]]::new()
+          for ($k = 0; $k -lt $lines.Length; $k++) { if ($lines[$k] -cmatch '^      - (name|uses|run):') { $starts.Add($k) } }
+          $starts.Add($lines.Length)
+          $found = 0; $bad = 0
+          for ($s = 0; $s -lt $starts.Count - 1; $s++) {
+            $from = $starts[$s]; $to = $starts[$s + 1]; $isps = $false; $runAt = -1
+            for ($k = $from; $k -lt $to; $k++) {
+              if ($lines[$k] -cmatch '^\s*shell:\s*pwsh\s*$') { $isps = $true }
+              if ($runAt -lt 0 -and $lines[$k] -cmatch '^\s*run:\s*\|\s*$') { $runAt = $k }
+            }
+            if (-not $isps) { continue }
+            if ($runAt -lt 0) { throw "pwsh step at line $($from + 1) has no run block" }
+            $ind = ([regex]::Match($lines[$runAt], '^ *')).Length
+            $bi = -1
+            $body = [Collections.Generic.List[string]]::new()
+            for ($k = $runAt + 1; $k -lt $to; $k++) {
+              $l = $lines[$k]
+              if ($l.Trim().Length -eq 0) { $body.Add(''); continue }
+              $cur = ([regex]::Match($l, '^ *')).Length
+              if ($cur -le $ind) { break }
+              if ($bi -lt 0) { $bi = $cur }
+              if ($cur -lt $bi) { break }
+              $body.Add($l.Substring($bi))
+            }
+            if ($body.Count -eq 0) { throw "pwsh step at line $($from + 1) has an empty run block" }
+            $tokens = $null; $errs = $null
+            [void][Management.Automation.Language.Parser]::ParseInput(($body -join "`n"), [ref]$tokens, [ref]$errs)
+            $found++
+            Write-Host "pwsh block at yml line $($runAt + 1): $($body.Count) lines, $($errs.Count) parse errors"
+            foreach ($e in $errs) { Write-Host "::error::yml line $($runAt + 1 + $e.Extent.StartLineNumber), column $($e.Extent.StartColumnNumber): $($e.Message)"; $bad++ }
+          }
+          if ($found -lt 3) { throw "expected at least 3 pwsh blocks (this one and the two windows steps), found $found: block extraction is broken" }
+          if ($bad -gt 0) { throw "$bad PowerShell parse errors" }
   fetch:
+    needs: ps-syntax
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -131,6 +187,15 @@ jobs:
           cp "$K-main/arm64.kernel" natci-kernels/arm64.kernel
           cp "$K-k0/x86_64.kernel" natci-kernels/k0.kernel
           cp "$K-count/x86_64.kernel" natci-kernels/count.kernel
+          # The kernels job's own evidence table: what each collector must reproduce, independent of any collector's own row.
+          # Columns as every evidence row: kind name arm rc ms sha note cand commit.
+          : > natci-kernels/kernels.tsv
+          for kn in native k0 arm64 count; do
+            kf=natci-kernels/$kn.kernel
+            [ -s "$kf" ] || { echo "::error::kernels job produced no $kn kernel"; exit 1; }
+            printf 'kernel\t%s\t-\t0\t0\t%s\tsize=%s\t%s\t%s\n' "$kn" "$(sha256sum "$kf" | cut -d' ' -f1)" "$(wc -c < "$kf" | tr -d ' ')" "$APE_SHA" "$COMMIT" >> natci-kernels/kernels.tsv
+          done
+          cat natci-kernels/kernels.tsv
           # the Windows collector's command lists (the posix collector runs the same commands; the judge's plan-complete check holds both to them)
           timeout 80 sh ./unisacc.com tools/native-ci.cx -- plan x86_64 tests/native-ci-units.txt > natci-kernels/plan-x86_64.tsv
           timeout 80 sh ./unisacc.com tools/native-ci.cx -- plan arm64 tests/native-ci-units.txt > natci-kernels/plan-arm64.tsv
@@ -182,14 +247,25 @@ jobs:
         if: matrix.os != 'win'
         shell: sh
         run: |
+          # Exit handling: no `set -e` (a failing product run is evidence, recorded as a row with its rc, never a step failure).
+          # The step itself fails (exit 1) only when the collector cannot do its job: wrong candidate or checkout, a missing
+          # kernel file or tool, an unwritable evidence file, or no rows. Every product command takes stdin from /dev/null so it
+          # cannot eat the units list read by the loops. A hash that cannot be computed is written as SHA-FAILED (never equal to anything).
+          # GitHub starts `shell: sh` as `sh -e {0}`: switch errexit off explicitly, or the first non-zero product run would end the step.
+          set +e
           set -u
+          die() { echo "::error::$*"; exit 1; }
           if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum candidate/unisacc.com | cut -d' ' -f1); else got=$(shasum -a 256 candidate/unisacc.com | cut -d' ' -f1); fi
-          if [ "$got" != "$APE_SHA" ]; then echo "::error::host hash $got, expected $APE_SHA"; exit 1; fi
-          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::checkout differs from commit"; exit 1; }
-          cp candidate/unisacc.com ./unisacc.com; chmod +x ./unisacc.com
+          if [ "$got" != "$APE_SHA" ]; then die "host hash $got, expected $APE_SHA"; fi
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || die "checkout differs from commit"
+          cp candidate/unisacc.com ./unisacc.com || die "cannot copy the candidate"
+          chmod +x ./unisacc.com || die "cannot make the candidate executable"
           KDIR=${KDIR:-$PWD/natci-kernels}
-          sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
-          size() { wc -c < "$1" | tr -d ' '; }
+          sha() {
+            if command -v sha256sum >/dev/null 2>&1; then s=$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1); else s=$(shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1); fi
+            if [ -n "$s" ]; then printf '%s' "$s"; else printf '%s' SHA-FAILED; fi
+          }
+          size() { wc -c < "$1" 2>/dev/null | tr -d ' '; }
           bounded() {
             lim=$(( $1 * 5 )); shift; "$@" & p=$!; i=0
             while kill -0 $p 2>/dev/null; do
@@ -198,20 +274,25 @@ jobs:
             done
             wait $p
           }
-          mkdir -p evidence work; W=$PWD/work
-          OUT=evidence/host-$(printf '%s' "$TARGET" | tr / -).tsv; : > "$OUT"
-          row() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" >> "$OUT"; }
+          mkdir -p evidence work || die "cannot create evidence and work directories"; W=$PWD/work
+          OUT=evidence/host-$(printf '%s' "$TARGET" | tr / -).tsv; : > "$OUT" || die "cannot create $OUT"
+          # kind name arm rc ms sha note, then the candidate sha and the commit (columns 8 and 9; the judge refuses any other)
+          row() { printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$APE_SHA" "$COMMIT" >> "$OUT" || die "cannot write row $1 $2"; }
+          # why LABEL LOG: LABEL, then the first 160 bytes of the product output (stderr+stdout) with tabs and line ends as spaces; for failed rows only
+          why() { printf '%s: %s' "$1" "$(head -c 160 "$2" 2>/dev/null | tr '\t\r\n' '   ')"; }
           case "$(uname -s)" in Linux) HOS=lnx;; Darwin) HOS=osx;; *) HOS=unknown;; esac
           case "$(uname -m)" in x86_64) HARCH=x86_64;; arm64|aarch64) HARCH=arm64;; *) HARCH=unknown;; esac
           row host "$HOS/$HARCH" - 0 0 - "$(uname -srm)"
           ISA=${TARGET#*/}; PROD="sh $PWD/unisacc.com"
           if [ "$ISA" = x86_64 ]; then
             ARMS="emb ext k0"; EXTK=$KDIR/native.kernel; K0=$KDIR/k0.kernel; KNAME=native
+            [ -s "$K0" ] && [ -s "$KDIR/count.kernel" ] || die "kernel file missing in $KDIR (k0 or count)"
             row kernel k0 - 0 0 "$(sha "$K0")" "size=$(size "$K0")"
             K0ENV="UNISACC_KERNEL=$K0 UNISACC_KERNEL_SHA=$(sha "$K0")"
           else
             ARMS="emb ext"; EXTK=$KDIR/arm64.kernel; KNAME=arm64; K0ENV=
           fi
+          [ -s "$EXTK" ] || die "kernel file missing: $EXTK"
           EXTSHA=$(sha "$EXTK")
           row kernel "$KNAME" - 0 0 "$EXTSHA" "size=$(size "$EXTK")"
           EXTENV="UNISACC_KERNEL=$EXTK UNISACC_KERNEL_SHA=$EXTSHA"
@@ -219,21 +300,27 @@ jobs:
           # cc1 ARM OUTLOG ARGS...: one product run with caches off and a fresh cache dir, kernel chosen by ARM; sets RC and MS.
           cc1() {
             arm=$1; lg=$2; shift 2; N=$((N + 1)); mkdir -p "$W/c$N"
-            case $arm in emb) ae="UNISACC_NATCI=1";; ext) ae=$EXTENV;; k0) ae=$K0ENV;; cnt) ae="UNISACC_KERNEL=$KDIR/count.kernel UNISACC_KERNEL_SHA=$(sha "$KDIR/count.kernel")";; esac
+            # emb: ae stays empty, the kernel embedded in the candidate is used (the env -u below removes every kernel variable
+            # the runner or a parent might carry; the product has no variable that selects the embedded kernel and none that names the loaded one)
+            case $arm in emb) ae=;; ext) ae=$EXTENV;; k0) ae=$K0ENV;; cnt) ae="UNISACC_KERNEL=$KDIR/count.kernel UNISACC_KERNEL_SHA=$(sha "$KDIR/count.kernel")";; *) die "unknown arm $arm";; esac
             t0=$(date +%s)
             bounded 280 env -u UNISACC_KERNEL -u UNISA_KERNEL -u UNISACC_KERNEL_SHA -u UNISA_KERNEL_SHA \
-              UNISACC_RUN_CACHE=0 UNISACC_UNIT_CACHE=0 UNISACC_PREP_CACHE=0 UNISACC_CACHE_DIR="$W/c$N" $ae $PROD "$@" > "$lg" 2>&1
+              UNISACC_RUN_CACHE=0 UNISACC_UNIT_CACHE=0 UNISACC_PREP_CACHE=0 UNISACC_CACHE_DIR="$W/c$N" $ae $PROD "$@" > "$lg" 2>&1 < /dev/null
             RC=$?; MS=$(( ($(date +%s) - t0) * 1000 ))
           }
           objsha() { if [ "$RC" -eq 0 ] && [ -s "$1" ]; then sha "$1"; else printf '%s' -; fi; }
           n=0
-          while read mode u; do
+          while read -r mode u xrc xdiag; do
             case "$mode" in '#'*|'') continue;; esac
             n=$((n + 1))
             for arm in $ARMS; do
               o="$W/o-$n-$arm.o"; rm -f "$o"
               cc1 "$arm" "$W/o-$n-$arm.log" -c -b lnx/x86_64 "$u" -o "$o"
-              row obj "$u" "$arm" "$RC" "$MS" "$(objsha "$o")" "$mode"
+              note=$mode
+              if [ "$mode" = ok ] && [ "$RC" -ne 0 ]; then note=$(why ok "$W/o-$n-$arm.log"); fi
+              # reject units: record whether the product output holds the expected diagnostic; the judge compares the rc exactly
+              if [ "$mode" = reject ]; then if [ -n "$xdiag" ] && grep -F -q -- "$xdiag" "$W/o-$n-$arm.log"; then note="reject diag=yes"; else note="reject diag=no"; fi; fi
+              row obj "$u" "$arm" "$RC" "$MS" "$(objsha "$o")" "$note"
             done
           done < tests/native-ci-units.txt
           for arm in $ARMS; do
@@ -243,7 +330,7 @@ jobs:
             bounded 120 env -u UNISACC_KERNEL -u UNISA_KERNEL -u UNISACC_KERNEL_SHA -u UNISA_KERNEL_SHA \
               UNISACC_RUN_CACHE=0 UNISACC_UNIT_CACHE=0 UNISACC_PREP_CACHE=0 UNISACC_CACHE_DIR="$W/c$N" \
               UNISACC_KERNEL="$kf" UNISACC_KERNEL_SHA=0000000000000000000000000000000000000000000000000000000000000000 \
-              $PROD -c -b lnx/x86_64 examples/hello.c -o "$W/neg.o" > "$W/neg-$arm.log" 2>&1
+              $PROD -c -b lnx/x86_64 examples/hello.c -o "$W/neg.o" > "$W/neg-$arm.log" 2>&1 < /dev/null
             rc=$?; if grep -q 'sha256 mismatch' "$W/neg-$arm.log"; then m=yes; else m=no; fi
             row neg badsha "$arm" "$rc" 0 - "mismatch=$m"
           done
@@ -253,28 +340,32 @@ jobs:
             if [ "$RC" -eq 0 ] && [ -x "$W/hello-$arm" ]; then
               "$W/hello-$arm" > "$W/hello-$arm.out" 2>&1; hrc=$?
               row hello run "$arm" "$hrc" "$MS" - "$(tr -d '\r' < "$W/hello-$arm.out")"
-            else row hello run "$arm" "$RC" "$MS" - compile-failed; fi
+            else row hello run "$arm" "$RC" "$MS" - "$(why compile-failed "$W/hello-$arm.log")"; fi
           done
           B=tools/devsvc-core.cx
           for r in 1 2; do
             for arm in $ARMS; do
               o="$W/big-$r-$arm.o"; rm -f "$o"; cc1 "$arm" "$W/big-$r-$arm.log" -c -b lnx/x86_64 "$B" -o "$o"
-              row big "$B" "$arm" "$RC" "$MS" "$(objsha "$o")" "run$r"
+              bn="run$r"; if [ "$RC" -ne 0 ]; then bn=$(why "run$r" "$W/big-$r-$arm.log"); fi
+              row big "$B" "$arm" "$RC" "$MS" "$(objsha "$o")" "$bn"
             done
           done
           if [ "$TARGET" = lnx/x86_64 ]; then
             rm -f natk-count.bin
-            while read mode u; do
+            while read -r mode u xrc xdiag; do
               case "$mode" in '#'*|'') continue;; esac
-              [ "$mode" = ok ] && cc1 cnt "$W/cnt.log" -c -b lnx/x86_64 "$u" -o "$W/cnt.o"
+              if [ "$mode" = ok ]; then cc1 cnt "$W/cnt.log" -c -b lnx/x86_64 "$u" -o "$W/cnt.o"; fi
             done < tests/native-ci-units.txt
             cc1 cnt "$W/cnt.log" -c -b lnx/x86_64 "$B" -o "$W/cnt.o"
-            sh ./unisacc.com tools/native-count.cx -- natk-count.bin exec/facts/native-select.tsv > "$W/count.out" 2> "$W/count.err"; crc=$?
+            sh ./unisacc.com tools/native-count.cx -- natk-count.bin exec/facts/native-select.tsv > "$W/count.out" 2> "$W/count.err" < /dev/null; crc=$?
             row count native-count cnt "$crc" 0 - "$( { grep '^NATIVE_COUNT' "$W/count.out" || echo no-NATIVE_COUNT-line; } | head -1 | tr '\t' ' ')"
             cat "$W/count.out"
             rm -f natk-count.bin
           fi
-          echo "rows: $(wc -l < "$OUT")"; cat "$OUT"
+          nrows=$(wc -l < "$OUT" | tr -d ' ')
+          echo "rows: $nrows"; cat "$OUT"
+          [ "$nrows" -gt 0 ] || die "no rows collected"
+          exit 0
       - name: Verify candidate identity (windows)
         if: matrix.os == 'win'
         shell: pwsh
@@ -307,7 +398,8 @@ jobs:
           function Sha([string]$p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
           function Row([string]$kind, [string]$name, [string]$arm, [int]$rc, [long]$ms, [string]$sha, [string]$note) {
             $clean = ($note -replace '[\t\r\n]', ' ')
-            [IO.File]::AppendAllText($out, ($kind, $name, $arm, $rc, $ms, $sha, $clean -join "`t") + "`n")
+            # columns 8 and 9: the candidate sha and the commit (the judge refuses any other)
+            [IO.File]::AppendAllText($out, ($kind, $name, $arm, $rc, $ms, $sha, $clean, $env:APE_SHA, $env:COMMIT -join "`t") + "`n")
           }
           $osarch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant().Replace('x64', 'x86_64')
           Row 'host' "win/$osarch" '-' 0 0 '-' ([Runtime.InteropServices.RuntimeInformation]::OSDescription)
@@ -316,7 +408,6 @@ jobs:
           else { $kname = 'arm64'; $extk = (Resolve-Path natci-kernels/arm64.kernel).Path; $k0 = '' }
           Row 'kernel' $kname '-' 0 0 (Sha $extk) ('size=' + (Get-Item $extk).Length)
           $ext = @{ UNISACC_KERNEL = $extk; UNISACC_KERNEL_SHA = (Sha $extk) }
-          $zero = @{ UNISACC_KERNEL = $extk; UNISACC_KERNEL_SHA = ('0' * 64) }
           $base = @{ UNISACC_RUN_CACHE = '0'; UNISACC_UNIT_CACHE = '0'; UNISACC_PREP_CACHE = '0' }
           if ($container) { $base['UNISACC_CONTAINER'] = $container; $base['UNISA_CONTAINER'] = $container }
           # The one place a product process starts. Never swallows an error: a spawn exception ends the step red.
@@ -349,8 +440,10 @@ jobs:
           [IO.File]::WriteAllText($hello, "#include <stdio.h>`nint main(void){puts(`"native-ci-hello`");return 0;}`n")
           $id = 0
           foreach ($line in $plan) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
             $id++
             $f = $line.Split("`t")
+            if ($f.Count -lt 5) { throw "malformed plan line $($id): $line" }
             $kind = $f[0]; $name = $f[1]; $arm = $f[2]; $note = $f[3]
             $o = Join-Path $W "o$id.o"; $exe = Join-Path $W "h$id.exe"
             $argv = $f[4].Split(' ') | ForEach-Object { $_.Replace('{o}', $o).Replace('{exe}', $exe).Replace('{hello}', $hello) }
@@ -365,10 +458,22 @@ jobs:
             } elseif ($kind -ceq 'hello') {
               $said = 'compile-failed'; $hrc = $r.rc
               if ($r.rc -eq 0) { $said = ((& $exe) -join ''); $hrc = $LASTEXITCODE }
+              if ($said -ceq 'compile-failed') { $head = $r.text; if ($head.Length -gt 160) { $head = $head.Substring(0, 160) }; $said = "compile-failed: $head" }
               Row 'hello' $name $arm $hrc $r.ms '-' $said
             } else {
               $s = '-'
               if ($r.rc -eq 0 -and (Test-Path -LiteralPath $o)) { $s = Sha $o }
+              # reject units: the plan's 6th column is the expected diagnostic; the judge compares the rc exactly
+              if ($note -ceq 'reject') {
+                $has = 'no'
+                if ($f.Count -gt 5 -and $f[5] -cne '-' -and $r.text.Contains($f[5])) { $has = 'yes' }
+                $note = "reject diag=$has"
+              }
+              # a failed ok-unit or big row carries the first 160 bytes of the product's output (the Row function turns tabs and line ends into spaces)
+              if ($r.rc -ne 0 -and $note -cne 'reject diag=yes' -and $note -cne 'reject diag=no') {
+                $head = $r.text; if ($head.Length -gt 160) { $head = $head.Substring(0, 160) }
+                $note = "$($note): $head"
+              }
               Row $kind $name $arm $r.rc $r.ms $s $note
             }
           }
@@ -381,7 +486,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
   report:
-    needs: [fetch, kernels, cell]
+    needs: [ps-syntax, fetch, kernels, cell]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -401,6 +506,11 @@ jobs:
           pattern: natci-host-*
           path: hosts
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: natci-kernels
+          path: natci-kernels
       - name: Judge all six hosts (tools/native-ci.cx; the exit code is the verdict)
         env:
           PCT: ${{ inputs.speed_pct }}
@@ -411,10 +521,10 @@ jobs:
           if [ "$got" != "$APE_SHA" ]; then echo "::error::host hash $got, expected $APE_SHA"; exit 1; fi
           cp candidate/unisacc.com ./unisacc.com; chmod +x ./unisacc.com
           mkdir -p hosts
-          timeout 80 sh ./unisacc.com tools/native-ci.cx -- summary hosts tests/asm-golden/kernels.tsv tests/native-ci-units.txt "$PCT" > natci-verdict.tsv
+          timeout 80 sh ./unisacc.com tools/native-ci.cx -- summary hosts tests/asm-golden/kernels.tsv tests/native-ci-units.txt "$PCT" "$APE_SHA" "$COMMIT" natci-kernels/kernels.tsv > natci-verdict.tsv
           rc=$?
           cat natci-verdict.tsv
-          [ "${{ needs.fetch.result }}" = success ] && [ "${{ needs.kernels.result }}" = success ] && [ "${{ needs.cell.result }}" = success ] || { echo "::error::a job did not succeed: fetch=${{ needs.fetch.result }} kernels=${{ needs.kernels.result }} cell=${{ needs.cell.result }}"; exit 1; }
+          [ "${{ needs.ps-syntax.result }}" = success ] && [ "${{ needs.fetch.result }}" = success ] && [ "${{ needs.kernels.result }}" = success ] && [ "${{ needs.cell.result }}" = success ] || { echo "::error::a job did not succeed: ps-syntax=${{ needs.ps-syntax.result }} fetch=${{ needs.fetch.result }} kernels=${{ needs.kernels.result }} cell=${{ needs.cell.result }}"; exit 1; }
           exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
