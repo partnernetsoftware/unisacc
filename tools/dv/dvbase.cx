@@ -1,0 +1,105 @@
+#pragma cx module dvbase
+/* devsvc-core 的配置层与带界子进程辅助:cfg/ovf 为模块私有静态,核心经 dvb_cfg()/dvb_ovf() 访问(见核心里的同名宏)。 */
+#pragma cx use sysx.process
+#pragma cx use cxlib.commandlimits
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use mem.bytes
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+#define CFG_TABLE "tools/devsvc-repo.tsv"
+enum { CFG_LOCKS = 16 };
+typedef struct {
+    char product[128];        /* 相对 ROOT 的产品入口:`sh ROOT/product SRC -o BIN` 构造,`sh ROOT/product SRC -- ARGS` 运行 */
+    char self[128];           /* 本工具源,拉起实例用 */
+    char lib[3][128];         /* 进原生缓存键的库源目录 */
+    char onchange[128];       /* 事件来源工具 */
+    char onchange_tag[64];    /* 其摘要行首词,后跟一个空格 */
+    char proc_pat[128];       /* status 在途进程匹配串 */
+    char cache_sub[128];      /* $HOME 下实例目录前缀 */
+    char inst_env[64];        /* 指定实例目录的环境变量名 */
+    char lockname[CFG_LOCKS][64]; int nlockname;   /* 约定锁名(协作约定,不强制) */
+    char lockpfx[CFG_LOCKS][512];                  /* lock 行第三列:逗号分隔的写域,以 / 结尾为目录前缀,否则精确路径;- 或空为无 */
+    char docpat[CFG_LOCKS][128]; int ndoc;         /* doc 行:devsvc doc 允许作用的文档(glob,* 不跨 /) */
+    char table[1024];
+    char tabsha[65];          /* 所读配置表全文的 sha256(config 输出的配置身份) */
+    char tabsrc[16];          /* pinned(入口从 git 提交取出并交来的表)、env($DEVSVC_REPO_TABLE 所指)、worktree(ROOT 下工作区表) */
+    char tabrev[48];          /* pinned 时为入口钉死的修订(提交号,读不出时为 HEAD);否则为 - */
+} RepoCfg;
+static RepoCfg cfg;
+static int ovf;
+RepoCfg *dvb_cfg(void) { return &cfg; }
+int *dvb_ovf(void) { return &ovf; }
+int dvb_cfg_set(char *dst, int cap, const char *v, long n) {
+    if (n <= 0 || n >= cap) { ovf++; return 0; }
+    if (mm_copy(dst, cap, v, n)) { ovf++; return 0; }
+    dst[n] = 0; return 1;
+}
+/* 0 成功;-1 读不到表;-2 缺键、重复键或 lib 不是恰三行 */
+int dvb_cfg_load(const char *root) {
+    unsigned char *b = 0; int64_t n = 0; char *s, *e, *end, *t, *t2; int nlib = 0, seen = 0, bad = 0; const char *ov = getenv("DEVSVC_REPO_TABLE");
+    static const char *keys[] = {"product", "self", "onchange", "onchange_tag", "proc_pat", "cache_sub", "inst_env"};
+    if (ov && *ov) { if (snprintf(cfg.table, sizeof cfg.table, "%s", ov) >= (int)sizeof cfg.table) return -1; }
+    else if (snprintf(cfg.table, sizeof cfg.table, "%s/%s", root, CFG_TABLE) >= (int)sizeof cfg.table) return -1;
+    if (sy_read_file(cfg.table, &b, &n, 1 << 16) || !b) return -1;
+    /* 配置身份:内容 sha256 加来源。入口(tools/devsvc.cx)从 git 提交取表时经 DEVSVC_REPO_TABLE_PIN=<修订>:<表路径> 说明;
+       只有其中路径与实际所读的表一致才认作 pinned,继承来的过期标记不冒充。 */
+    {   const char *pin = getenv("DEVSVC_REPO_TABLE_PIN"), *c = pin ? strchr(pin, ':') : 0;
+        if (sy_sha256_hex(b, n, cfg.tabsha)) { free(b); return -1; }
+        if (cx_fmt(cfg.tabsrc, sizeof cfg.tabsrc, "%s", ov && *ov ? "env" : "worktree") || cx_fmt(cfg.tabrev, sizeof cfg.tabrev, "-")) return 3;
+        if (ov && *ov && c && c > pin && c - pin < (long)sizeof cfg.tabrev && !strcmp(c + 1, cfg.table)) {
+            if (cx_fmt(cfg.tabsrc, sizeof cfg.tabsrc, "pinned") || cx_fmt(cfg.tabrev, sizeof cfg.tabrev, "%.*s", (int)(c - pin), pin)) return 3; } }
+    for (s = (char *)b, end = s + n; s < end; s = e + 1) {
+        long kl, vl; int k; char *dst[] = {cfg.product, cfg.self, cfg.onchange, cfg.onchange_tag, cfg.proc_pat, cfg.cache_sub, cfg.inst_env};
+        int cap[] = {sizeof cfg.product, sizeof cfg.self, sizeof cfg.onchange, sizeof cfg.onchange_tag, sizeof cfg.proc_pat, sizeof cfg.cache_sub, sizeof cfg.inst_env};
+        e = memchr(s, '\n', end - s); if (!e) { if (end > s) bad++; break; }   /* 末行必须以换行结束 */
+        if (e == s || *s == '#') continue;
+        t = memchr(s, '\t', e - s); if (!t) { bad++; continue; }
+        t2 = memchr(t + 1, '\t', e - t - 1); if (!t2) t2 = e;
+        kl = t - s; vl = t2 - t - 1;
+        if (kl == 3 && !memcmp(s, "key", 3)) continue;   /* 表头 */
+        if (kl == 3 && !memcmp(s, "lib", 3)) { if (nlib >= 3 || !dvb_cfg_set(cfg.lib[nlib], sizeof cfg.lib[0], t + 1, vl)) bad++; else nlib++; continue; }
+        if (kl == 3 && !memcmp(s, "doc", 3)) { if (cfg.ndoc >= CFG_LOCKS || !dvb_cfg_set(cfg.docpat[cfg.ndoc], sizeof cfg.docpat[0], t + 1, vl)) bad++; else cfg.ndoc++; continue; }
+        if (kl == 4 && !memcmp(s, "lock", 4)) {
+            char *t3 = t2 < e ? memchr(t2 + 1, '\t', e - t2 - 1) : 0; long pl = t2 < e ? (t3 ? t3 : e) - t2 - 1 : 0;
+            if (cfg.nlockname >= CFG_LOCKS || !dvb_cfg_set(cfg.lockname[cfg.nlockname], 64, t + 1, vl)) { bad++; continue; }
+            cfg.lockpfx[cfg.nlockname][0] = 0;
+            if (pl > 0 && !(pl == 1 && t2[1] == '-') && !dvb_cfg_set(cfg.lockpfx[cfg.nlockname], sizeof cfg.lockpfx[0], t2 + 1, pl)) bad++; else cfg.nlockname++;
+            continue;
+        }
+        if (kl > 6 && !memcmp(s, "admit_", 6)) continue;   /* admit_* rows belong to cxlib.flowadmit (load gate) */
+        for (k = 0; k < 7; k++) if ((long)strlen(keys[k]) == kl && !memcmp(s, keys[k], kl)) break;
+        if (k == 7) { static int warned; if (!warned++) fprintf(stderr, "devsvc: WARN repo table: unknown row kind %.*s ignored (newer table?)\n", (int)kl, s); continue; }
+        if ((seen & (1 << k)) || !dvb_cfg_set(dst[k], cap[k], t + 1, vl)) { bad++; continue; }
+        seen |= 1 << k;
+    }
+    free(b);
+    return (bad || seen != 127 || nlib != 3) ? -2 : 0;
+}
+void dvb_clean(char *s) { for (; *s; s++) if (*s == '\t' || *s == '\n' || *s == '\r') *s = ' '; }
+int dvb_runcap_step(char **argv, char *out, int cap, const char *step) {
+    np_result r; char why[200]; int rc; long n;
+    memset(out, 0, cap);
+    if (np_run(argv, 0, 0, (int)(cl_batch_budget_ms() / 1000), &r, why, sizeof why)) {
+        if (step) printf("MERGE_HINT\tgit-launch-failed\tstep=%s\tbound_s=%d\t%s\n", step, (int)(cl_batch_budget_ms() / 1000), why);
+        return -1;
+    }
+    n = (long)r.outn; rc = r.rc;
+    if (step && (rc || r.timed_out || r.residue)) {
+        printf("MERGE_HINT\tgit-step-failed\tstep=%s\tbound_s=%d\trc=%d\ttimeout=%d\tresidue=%d\n",
+               step, (int)(cl_batch_budget_ms() / 1000), rc, r.timed_out, r.residue);
+        if (r.errn) {
+            fflush(stdout);
+            fwrite(r.err, 1, r.errn, stderr);
+            fflush(stderr);
+        }
+    }
+    if (n > cap - 1) { np_free(&r); return -2; }
+    if (n > 0 && mm_copy(out, cap, r.out, n)) { np_free(&r); return -2; }
+    np_free(&r);
+    return rc;
+}
+int dvb_runcap(char **argv, char *out, int cap) { return dvb_runcap_step(argv, out, cap, 0); }
+int dvb_okname(const char *s) { long n = s ? (long)strlen(s) : 0; return n > 0 && n < 64 && !strchr(s, ' '); }
+void dvb_chomp(char *s) { long n = strlen(s); while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r')) s[--n] = 0; }
