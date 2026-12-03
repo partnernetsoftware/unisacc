@@ -2,7 +2,7 @@
  * Edits are event-triggered through function-parameter hooks (after_compile / on_spawn), no timers and no env hooks.
  * Fixture and cache live under a private directory below sy_tmpdir(). Needs DF_PRODUCT (a product that compiles -funit objects).
  * Full plain run-equality needs a product with plain units: UNMEASURED here, the tool must then fall back with the reason (case 9).
- * usage: cx tools/check-devfast.cx -- */
+ * usage: cx tools/check-devfast.cx -- [PRODUCT | --part plan|build|env|artifact|image] */
 #pragma cx use sys.io
 #pragma cx use dv.dvffmt
 #pragma cx use sys.fs
@@ -177,13 +177,27 @@ static void container_control(void) {
     dvf_say("container-edited-during-build", rc && mutation.edited && strstr(why, "container changed") && sy_is_reg(co) == -ENOENT, why, &npass, &nfail);
 }
 
+/* Bounded mutation shards. The normal check runs all sections in the original order. */
+enum { DP_PLAN = 1, DP_BUILD = 2, DP_ENV = 4, DP_ART = 8, DP_IMAGE = 16, DP_ALL = 31 };
+static int check_part(const char *id) {
+    if (!strcmp(id, "plan")) return DP_PLAN;
+    if (!strcmp(id, "build")) return DP_BUILD;
+    if (!strcmp(id, "env")) return DP_ENV;
+    if (!strcmp(id, "artifact")) return DP_ART;
+    if (!strcmp(id, "image")) return DP_IMAGE;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     char why[300];
     com = sy_env_or("DF_COM", "./unisacc.com"); prod = sy_env("DF_PRODUCT");
     int only_cache_env = argc == 2 && !strcmp(argv[1], "--cache-env-controls");
     int only_output = argc == 2 && !strcmp(argv[1], "--output-controls");
     int only_wrapper_env = argc == 3 && !strcmp(argv[1], "--wrapper-env-controls");
-    if (!only_cache_env && !only_wrapper_env && !only_output && argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
+    int sliced = argc == 3 && !strcmp(argv[1], "--part");
+    int part = sliced ? check_part(argv[2]) : DP_ALL;
+    if (!part) { sy_eprintf("check-devfast: unknown part %s\n", argv[2]); return 2; }
+    if (!sliced && !only_cache_env && !only_wrapper_env && !only_output && argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
     if (!prod && !only_wrapper_env) { printf("FAIL\tenv\tDF_PRODUCT unset\n"); return 2; }
     dvf_fmt(fx, sizeof fx, "%s/dvfchk-%ld-%d/fx", sy_tmpdir(), (long)getuid(), (int)getpid()); sy_mkdir_all(fx, 0700);
     dvf_fmt(cache, sizeof cache, "%s/dvfchk-%ld-%d/cache", sy_tmpdir(), (long)getuid(), (int)getpid());
@@ -203,6 +217,7 @@ int main(int argc, char **argv) {
         printf("CHECK_DEVFAST_CACHE_ENV\tpass=%d\tfail=%d\n", npass, nfail);
         return nfail ? 1 : 0;
     }
+    if (part & DP_PLAN) {
     dvf_say("cache-open-0700", 1, "private owned", &npass, &nfail);
     { sy_stat_t st; char bad[700]; dvf_fmt(bad, sizeof bad, "%s/pub", fx); sy_mkdir_all(bad, 0777); sy_chmod(bad, 0777);
       char c2[700]; dvf_fmt(c2, sizeof c2, "%s", bad); int r = dvfb_cache_open(c2, c2, sizeof c2, why, sizeof why); (void)st;
@@ -230,6 +245,8 @@ int main(int argc, char **argv) {
       nhash(x, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "#define CXIF_USER 1\nint f(void);\n"); nhash(y, "bbbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbbb", "", "#define CXIF_USER 2\nint f(void);\n");
       int c6 = strcmp(x, y) != 0;
       dvf_say("normalize-structure", c1 && c2 && c3 && c4 && c5 && c6, "same-hash-only; signature, inline body, constant, user macro must differ", &npass, &nfail); }
+    }
+    if (part & (DP_BUILD | DP_ENV | DP_ART | DP_IMAGE)) {
     /* The remaining cases build and run plain unit objects: a product without plain support (UNISACC_UNIT_PLAIN, DF_CONTAINER) cannot
        answer them. Say so and stop with a distinct exit code instead of failing on every later case; they are UNMEASURED then. */
     { int pr = dvfl_probe(prod, fx, why, sizeof why);
@@ -240,6 +257,8 @@ int main(int argc, char **argv) {
           return 3;
       }
       dvf_say("product-plain", 1, "probe compile yields a plain-marked object", &npass, &nfail); }
+    }
+    if (part & DP_BUILD) {
     /* build: edit during compile (event hook), killed builder, deadline */
     tree(20, 0); void *d = load(1, why); hk_t h = { 0, 1, 0 };
     int r = run_build(d, sy_now_ms() + 80000, &h, why); dvf_say("edit-during-build", r != 0 && strstr(why, "input changed during compile"), why, &npass, &nfail);
@@ -257,11 +276,16 @@ int main(int argc, char **argv) {
       const char *objs[1] = { o }; char dst[700]; dvf_fmt(dst, sizeof dst, "%s/img/x.elf", cache);
       r = dvfl_link(1, objs, dst, why, sizeof why); dvf_say("link-refuse-before-write", r != 0 && sy_access(dst, 0) != 0, why, &npass, &nfail);
       r = dvfl_probe(prod, fx, why, sizeof why); printf("INFO\tprobe\trc=%d %s\n", r, why); }
+    }
+    if (sliced && (part & (DP_ENV | DP_IMAGE))) tree(22, 0);
+    if (part & DP_ENV) {
     /* thin tool: not plain -> printed fallback and same output as a plain full run */
     { char cmd[1500];
       dvf_fmt(cmd, sizeof cmd, "cd \"$PWD\"; export DF_PRODUCT=/bin/false DF_CACHE=%s/c2 DF_COM=%s; sh -c 'exec sh %s tools/devfast.cx -- %s/root.cx -- q' 2>&1 | grep -c 'DEVFAST_FALLBACK product has no plain unit support'", fx, com, com, fx);
       char o[100]; char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
       dvf_say("tool-fallback-printed", atoi(o) == 1, "reason on stderr", &npass, &nfail); }
+    }
+    if (part & DP_PLAN) {
     /* cxroot per unit (compiler rule: nearest ancestor of the unit path), no-cxroot case, two roots; angle includes; time macros */
     { char rootf[700], ku0[65], kr0[65], ku1[65], kr1[65], ku2[65], kr2[65], ku3[65], kr3[65], w2[300];
       dvf_fmt(rootf, sizeof rootf, "%s/n1/root.cx", fx);
@@ -302,6 +326,8 @@ int main(int argc, char **argv) {
         dvf_say("signature-overflow-refused", k3 == 1, "1200 includes exceed the 60000-byte signature: refuse, never truncate", &npass, &nfail); }
       wrp("n2/root.cx", "#define DFX_H <dfx_angle.h>\n#include DFX_H\nint main(void) { return 0; }\n"); int l = key_for(rootf, "", "n2/root.cx", kb0, w2);
       dvf_say("macro-built-include-refused", l == 1 && strstr(w2, "computed include"), w2, &npass, &nfail); }
+    }
+    if (part & DP_ENV) {
     /* cxroot.tsv is part of the identity: same tree twice -> no recompile; edited cxroot.tsv -> recompile */
     { char cmd[3000], o[400];
       dvf_fmt(cmd, sizeof cmd, "R=$PWD; CM=%s; case $CM in /*) ;; *) CM=$R/$CM;; esac; cd %s && rm -rf c4 && printf 'a\\n' > cxroot.tsv && export DF_PRODUCT=%s DF_CACHE=%s/c4 DF_COM=$CM DF_VERBOSE=1; for i in 1 2 3; do [ $i = 3 ] && printf 'b\\n' > cxroot.tsv; sh $CM $R/tools/devfast.cx -- %s/root.cx -- q 2>&1 | grep -o 'recompiled=[0-9]*'; done", com, fx, prod, fx, fx);
@@ -318,6 +344,8 @@ int main(int argc, char **argv) {
       dvf_fmt(cmd, sizeof cmd, "export DF_PRODUCT=%s DF_CACHE=%s/c3 DF_COM=%s; N=UNISACC_$(printf 'X%%.0s' $(seq 1 300)); env \"$N=1\" sh -c 'exec sh %s tools/devfast.cx -- %s/root.cx -- q' 2>&1 | grep -c 'overlong UNISACC_'", prod, fx, com, com, fx);
       char o[100]; char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
       dvf_say("env-refuse-overlong-name", atoi(o) == 1, "300-byte UNISACC_ name refused", &npass, &nfail); }
+    }
+    if (part & DP_ART) {
     /* the container (pkg.bin, DF_CONTAINER) is a file apart from the product entry: its bytes are in the carrier key, and a swapped
        container at the same path must not reuse earlier objects or the earlier probe verdict (never recompiled=0 after the swap) */
     { const char *cv = sy_env("DF_CONTAINER"); if (!cv) cv = sy_env("UNISACC_CONTAINER");
@@ -354,19 +382,22 @@ int main(int argc, char **argv) {
       sy_write_file(s, "old", 3, 0600); sy_write_file(t, "new", 3, 0600);
       int pr = dvfb_art_publish(t, d); unsigned char *b = 0; int64_t bn = 0; int hs = sy_read_file(s, &b, &bn, 100) == 0 && bn == 3;
       dvf_say("publish-keeps-old-sum-on-failure", pr == 1 && hs, "rename onto a non-empty directory fails; the old .sum stays", &npass, &nfail); }
+    }
+    if (part & DP_IMAGE) {
     /* image key buffer must hold long carrier paths: a long cache directory made dvf_fmt refuse (exit 2) */
-    { char cmd[2600], o[600], lc[600]; dvf_fmt(lc, sizeof lc, "%s/lc", fx); size_t l0 = strlen(lc);
+    { char cmd[2600], o[600], lc[600], dst[700]; dvf_fmt(lc, sizeof lc, "%s/lc", fx); size_t l0 = strlen(lc);
       for (int i = 0; i < 230 && l0 + 1 < sizeof lc - 20; i++, l0++) { lc[l0] = (char)('a' + i % 20); lc[l0 + 1] = 0; }
-      dvf_fmt(cmd, sizeof cmd, "R=$PWD; CM=%s; case $CM in /*) ;; *) CM=$R/$CM;; esac; cd %s && export DF_PRODUCT=%s DF_CACHE=%s DF_COM=$CM; sh $CM $R/tools/devfast.cx -- %s/root.cx -- q 2>&1 | grep -c 'DEVFAST_REFUSED'", com, fx, prod, lc, fx);
-      char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
-      dvf_say("image-key-long-cache-path", atoi(o) == 0, "long DF_CACHE must not hit the image-key buffer limit", &npass, &nfail); }
+      dvf_fmt(dst, sizeof dst, "%s/long-image.elf", fx);
+      dvf_fmt(cmd, sizeof cmd, "R=$PWD; CM=%s; case $CM in /*) ;; *) CM=$R/$CM;; esac; cd %s && export DF_PRODUCT=%s DF_CACHE=%s DF_COM=$CM DF_OUTPUT=%s; sh $CM $R/tools/devfast.cx -- %s/root.cx 2>&1", com, fx, prod, lc, dst, fx);
+      char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; int rc = sy_run(av, o, sizeof o, &cut);
+      dvf_say("image-key-long-cache-path", rc == 0 && sy_is_reg(dst) == 1, o, &npass, &nfail); }
     /* a positive plain-unit probe is remembered per product content: two runs leave one mark, a different product binary a second one */
     { char cmd[2800], o[200];
       dvf_fmt(cmd, sizeof cmd, "R=$PWD; CM=%s; case $CM in /*) ;; *) CM=$R/$CM;; esac; cd %s && rm -rf pc && mkdir -m 700 pc && cp %s pc/prodX && printf x >> pc/prodX && export DF_CACHE=%s/pc/c DF_COM=$CM; for P in %s $PWD/pc/prodX %s; do DF_PRODUCT=$P sh $CM $R/tools/devfast.cx -- %s/root.cx -- q >/dev/null 2>&1; done; ls pc/c | grep -c '^probe-ok-'", com, fx, prod, fx, prod, prod, fx);
       char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
       dvf_say("probe-mark-per-product", atoi(o) == 2, "runs of two product binaries leave exactly two probe marks (a repeat run adds none)", &npass, &nfail); }
-    cache_env_controls();
-    output_controls(); container_control();
+    }
+    if (!sliced) { cache_env_controls(); output_controls(); container_control(); }
     printf("CHECK_DEVFAST\tpass=%d\tfail=%d\n", npass, nfail);
     return nfail ? 1 : 0;
 }
