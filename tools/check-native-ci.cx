@@ -12,12 +12,26 @@
 #pragma cx use text.text
 #pragma cx use text.fmt
 static char root[4096], tmp[4400], units[256][300]; static int nu;
-static const char *PX = "818038b2bd9df6114574cc383c93a5803efaa27d8b711ce263b2e93dabc62132";
+static char PX[65], PA[65];
+static long XL, AL;
+static const char K0[] = "6f203b79d014f8e1e068454e057c1faa966d2ef07998d918d60c017aa6b5a024\tsize=11592";
 static const char *CAND = "c0de000000000000000000000000000000000000000000000000000000000001";
 static const char *COMMIT = "1111111111111111111111111111111111111111";
 static const char *OTHERC = "c0de000000000000000000000000000000000000000000000000000000000002";
 static const char *OTHERM = "2222222222222222222222222222222222222222";
 static char kfile[4600];
+static int fixture_pins(void) {
+    FILE *f = fopen("tests/asm-golden/kernels.tsv", "r");
+    char row[512], isa[16], sha[65];
+    long len;
+    if (!f) return -1;
+    while (fgets(row, sizeof row, f)) {
+        if (sscanf(row, "%15s %64s %ld", isa, sha, &len) != 3 || strlen(sha) != 64 || len <= 0) continue;
+        if (!strcmp(isa, "x86_64")) { memcpy(PX, sha, sizeof PX); XL = len; }
+        if (!strcmp(isa, "arm64")) { memcpy(PA, sha, sizeof PA); AL = len; }
+    }
+    return fclose(f) || !XL || !AL ? -1 : 0;
+}
 static void sh64(char *d, int i) { if (cx_fmt(d, 80, "%064d", i)) exit(2); }
 static char *gen(int arm64, char *b, size_t cap) {
     size_t n = 0; int i, a; char s[80]; const char *arms[3] = {"emb", "ext", "k0"}; int na = arm64 ? 2 : 3;
@@ -25,8 +39,8 @@ static char *gen(int arm64, char *b, size_t cap) {
     int add = tx_fmt(b + n, cap - n, __VA_ARGS__); if (add < 0) exit(2); n += (size_t)add; \
     add = tx_fmt(b + n, cap - n, "\t%s\t%s\n", CAND, COMMIT); if (add < 0) exit(2); n += (size_t)add; \
 } while (0)
-    if (arm64) { P("host\tlnx/arm64\t-\t0\t0\t-\tLinux arm64"); P("kernel\tarm64\t-\t0\t0\t85f78df98afcb3c627ebdae9a352d5f024093d1eb55a7c6826a163c17a7574a4\tsize=8840"); }
-    else { P("host\tlnx/x86_64\t-\t0\t0\t-\tLinux x86_64"); P("kernel\tk0\t-\t0\t0\t6f203b79d014f8e1e068454e057c1faa966d2ef07998d918d60c017aa6b5a024\tsize=11592"); P("kernel\tnative\t-\t0\t0\t%s\tsize=585304", PX); }
+    if (arm64) { P("host\tlnx/arm64\t-\t0\t0\t-\tLinux arm64"); P("kernel\tarm64\t-\t0\t0\t%s\tsize=%ld", PA, AL); }
+    else { P("host\tlnx/x86_64\t-\t0\t0\t-\tLinux x86_64"); P("kernel\tk0\t-\t0\t0\t%s", K0); P("kernel\tnative\t-\t0\t0\t%s\tsize=%ld", PX, XL); }
     for (i = 0; i < nu; i++) for (a = 0; a < na; a++) {
         int rej = strstr(units[i], "backslash-include") != 0; sh64(s, i + 1);
         if (rej) P("obj\t%s\t%s\t1\t1000\t-\treject diag=yes", units[i], arms[a]); else P("obj\t%s\t%s\t0\t1000\t%s\tok", units[i], arms[a], s);
@@ -39,9 +53,9 @@ static char *gen(int arm64, char *b, size_t cap) {
 }
 static void genk(char *b, size_t cap) {
     size_t n = 0;
-    P("kernel\tnative\t-\t0\t0\t%s\tsize=585304", PX);
-    P("kernel\tk0\t-\t0\t0\t6f203b79d014f8e1e068454e057c1faa966d2ef07998d918d60c017aa6b5a024\tsize=11592");
-    P("kernel\tarm64\t-\t0\t0\t85f78df98afcb3c627ebdae9a352d5f024093d1eb55a7c6826a163c17a7574a4\tsize=8840");
+    P("kernel\tnative\t-\t0\t0\t%s\tsize=%ld", PX, XL);
+    P("kernel\tk0\t-\t0\t0\t%s", K0);
+    P("kernel\tarm64\t-\t0\t0\t%s\tsize=%ld", PA, AL);
     P("kernel\tcount\t-\t0\t0\t%064d\tsize=1", 3);
 }
 #undef P
@@ -103,7 +117,13 @@ static void mut_kernel(const char *name, const char *base, const char *uf, const
 }
 int main(void) {
     static char base[60000], a64[60000]; char f[4600], uf[4600], small[4600], *out = 0; int rc, i; size_t un; char *ub;
-    if (!realpath(".", root) || sr_default("check-native-ci", tmp, sizeof tmp) || sy_mkdir_all(tmp, 0700)) return 2;
+    char native_pin[100], wrong_x[65], wrong_a[65], k0_line[128], same_line[128];
+    if (!realpath(".", root) || fixture_pins() || sr_default("check-native-ci", tmp, sizeof tmp) || sy_mkdir_all(tmp, 0700)) return 2;
+    memcpy(wrong_x, PX, sizeof PX); wrong_x[0] = PX[0] == '0' ? '1' : '0';
+    memcpy(wrong_a, PA, sizeof PA); wrong_a[0] = PA[0] == '0' ? '1' : '0';
+    if (cx_fmt(native_pin, sizeof native_pin, "%s\tsize=%ld", PX, XL) ||
+        cx_fmt(k0_line, sizeof k0_line, "kernel\tk0\t-\t0\t0\t%s", K0) ||
+        cx_fmt(same_line, sizeof same_line, "kernel\tk0\t-\t0\t0\t%s", native_pin)) return 2;
     { char mk[4600]; if (cx_fmt(mk, sizeof mk, "%s/run-%ld", tmp, sy_now_ms()) || sy_mkdir_all(mk, 0700) ||
                           cx_fmt(tmp, sizeof tmp, "%s", mk)) return 2; }
     cx_fmt(uf, sizeof uf, "%s/tests/native-ci-units.txt", root);
@@ -124,13 +144,13 @@ int main(void) {
       mut("unit-differs", base, t, u, "lnx/x86_64", uf, "units"); }
     mut("row-dropped", base, "neg\tbadsha\tk0", "ngx\tbadsha\tk0", "lnx/x86_64", uf, "plan-complete");
     mut("hello-missing", base, "hello\trun\text\t0", "hellx\trun\text\t0", "lnx/x86_64", uf, "hello");
-    mut("k0-equals-native", base, "kernel\tk0\t-\t0\t0\t6f203b79d014f8e1e068454e057c1faa966d2ef07998d918d60c017aa6b5a024\tsize=11592", "kernel\tk0\t-\t0\t0\t818038b2bd9df6114574cc383c93a5803efaa27d8b711ce263b2e93dabc62132\tsize=585304", "lnx/x86_64", uf, "kernel-k0");
+    mut("k0-equals-native", base, k0_line, same_line, "lnx/x86_64", uf, "kernel-k0");
     mut("native-slow", base, "emb\t0\t5000", "emb\t0\t14000", "lnx/x86_64", uf, "native-entered-timing");
     mut("count-not-entered", base, "cnt\t0\t0\t-\tNATIVE_COUNT models=10 selected=10 PASS", "cnt\t1\t0\t-\tNOT-ENTERED", "lnx/x86_64", uf, "native-entered-count");
     mut("badsha-accepted", base, "neg\tbadsha\text\t1\t0\t-\tmismatch=yes", "neg\tbadsha\text\t0\t0\t-\tmismatch=no", "lnx/x86_64", uf, "kernel-sha-refusal");
     mut("wrong-host", base, NULL, NULL, "win/x86_64", uf, "host");
     mut("reject-compiled", base, "backslash-include.c\tk0\t1\t1000\t-", "backslash-include.c\tk0\t0\t1000\t0000000000000000000000000000000000000000000000000000000000000001", "lnx/x86_64", uf, "units");
-    mut("kernel-pin-wrong", base, "kernel\tnative\t-\t0\t0\t818038b2", "kernel\tnative\t-\t0\t0\t818038b3", "lnx/x86_64", uf, "kernel-pin");
+    mut("kernel-pin-wrong", base, PX, wrong_x, "lnx/x86_64", uf, "kernel-pin");
     { char stamp[160], foreign[160];
       if (cx_fmt(stamp, sizeof stamp, "native-ci-hello\t%s\t%s", CAND, COMMIT) ||
           cx_fmt(foreign, sizeof foreign, "native-ci-hello\t%s\t%s", OTHERC, COMMIT)) return 2;
@@ -145,12 +165,10 @@ int main(void) {
     mut("reject-no-diagnostic", base, "reject diag=yes", "reject nodiag=yes", "lnx/x86_64", uf, "units");
     mut("reject-file-missing", base, "backslash-include.c\temb", "backslash-includ.c\temb", "lnx/x86_64", uf, "units");
     mut_kernel("kernels-job-k0-differs", base, uf, "lnx/x86_64", "kernel-k0", "kernel\tk0\t-\t0\t0\t6f203b79", "kernel\tk0\t-\t0\t0\t6f203b78", 0);
-    mut_kernel("kernels-job-native-differs", base, uf, "lnx/x86_64", "kernel-pin", "kernel\tnative\t-\t0\t0\t818038b2", "kernel\tnative\t-\t0\t0\t818038b3", 0);
-    mut_kernel("kernels-job-arm64-differs", a64, uf, "lnx/arm64", "kernel-pin", "kernel\tarm64\t-\t0\t0\t85f78df9", "kernel\tarm64\t-\t0\t0\t85f78df8", 0);
+    mut_kernel("kernels-job-native-differs", base, uf, "lnx/x86_64", "kernel-pin", PX, wrong_x, 0);
+    mut_kernel("kernels-job-arm64-differs", a64, uf, "lnx/arm64", "kernel-pin", PA, wrong_a, 0);
     mut_kernel("kernels-job-row-other-candidate", base, uf, "lnx/x86_64", "kernel-pin", CAND, OTHERC, 0);
-    mut_kernel("kernels-job-k0-equals-native", base, uf, "lnx/x86_64", "kernel-k0",
-               "6f203b79d014f8e1e068454e057c1faa966d2ef07998d918d60c017aa6b5a024\tsize=11592",
-               "818038b2bd9df6114574cc383c93a5803efaa27d8b711ce263b2e93dabc62132\tsize=585304", 1);
+    mut_kernel("kernels-job-k0-equals-native", base, uf, "lnx/x86_64", "kernel-k0", K0, native_pin, 1);
     cx_fmt(small, sizeof small, "%s/small-units.txt", tmp);
     { const char *s = "ok examples/hello.c\nreject tests/pp-equiv-corners/backslash-include.c 1 unexpected character\n"; np_writefile(small, s, strlen(s)); }
     mut("units-too-few", base, NULL, NULL, "lnx/x86_64", small, "units");

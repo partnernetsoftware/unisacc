@@ -18,7 +18,7 @@
        drive paths whatever it compiles for).
    Unchanged: posix host + posix target (relative), Windows host + win target (absolute), "C:foo",
    UNC, plain relative and '/'-absolute names.
-   usage: cx tools/check-inc-hostabs.cx -- ROOT     exit 0 green, 1 red */
+   usage: cx tools/check-inc-hostabs.cx -- ROOT [CANDIDATE OUT] */
 static char *rd(const char *root, const char *rel, size_t *n) {
     char p[1024];
     if (cx_fmt(p, sizeof p, "%s/%s", root, rel)) return 0;
@@ -108,6 +108,59 @@ static int net_cases(int *bad) {
     }
     return 0;
 }
+/* Linux can emulate a host drive flag without a Windows filesystem: the
+   resource reader opens literal paths below the fixture's working directory. */
+static int trim_cases(const char *prod, const char *out) {
+    static const char *dirs[] = {"sub", "C:", "C:/pp", "c:", "c:/pp", "sub/C:", "sub/C:/pp"};
+    static const char *names[] = {"C:/pp/top.h", "c:/pp/top.h", "C:\\pp\\top.h", "C:top.h",
+                                  "C:/pp/top.h", "C:/pp/top.h", "C:/pp/missing.h"};
+    static const char *labels[] = {"upper-nested", "lower-nested", "backslash-nested", "drive-relative",
+                                   "posix-relative", "trim-disabled", "missing"};
+    static const char *tops[] = {"C:/pp/top.h", "c:/pp/top.h", "C:\\pp\\top.h", "sub/C:top.h", "sub/C:/pp/top.h"};
+    static const char *mids[] = {"C:/pp/mid.h", "c:/pp/mid.h", "C:\\pp\\mid.h", "sub/mid.h", "sub/C:/pp/mid.h"};
+    static const char *ends[] = {"C:/pp/end.h", "c:/pp/end.h", "C:\\pp\\end.h", "sub/end.h", "sub/C:/pp/end.h"};
+    static const char leaf[] = "#include <stdlib.h>\nint pp_trim_probe(const char *s) { return atoi(s); }\n";
+    char dir[4400], path[4500], src[256];
+    int bad = 0;
+    if (cx_fmt(dir, sizeof dir, "%s/inc-trim-XXXXXX", out) || sy_mkdir_all(out, 0700) || !mkdtemp(dir)) return -1;
+    for (int i = 0; i < sizeof dirs / sizeof dirs[0]; i++)
+        if (cx_fmt(path, sizeof path, "%s/%s", dir, dirs[i]) || mkdir(path, 0700)) return -1;
+    for (int i = 0; i < sizeof tops / sizeof tops[0]; i++) {
+        if (cx_fmt(path, sizeof path, "%s/%s", dir, tops[i]) || cx_write(path, "#include \"mid.h\"\n", 17) ||
+            cx_fmt(path, sizeof path, "%s/%s", dir, mids[i]) || cx_write(path, "#include \"end.h\"\n", 17) ||
+            cx_fmt(path, sizeof path, "%s/%s", dir, ends[i]) || cx_write(path, leaf, sizeof leaf - 1)) return -1;
+    }
+    if (cx_fmt(path, sizeof path, "%s/one", dir) || cx_write(path, "1", 1)) return -1;
+    for (int i = 0; i < sizeof names / sizeof names[0]; i++) {
+        char *v[18] = {"sh", "-c", "exec \"$@\" < sub/t.c", "sh", "sh", (char *)prod, "stream", "e2", "--source", "sub/t.c"};
+        char *env[] = {"UNISACC_RUN_CACHE=0", "UNISACC_UNIT_CACHE=0", 0};
+        char why[256] = {0};
+        np_result r = {0};
+        int k = 10, ok, tr;
+        if (cx_fmt(path, sizeof path, "%s/sub/t.c", dir) ||
+            cx_fmt(src, sizeof src, "#include \"%s\"\n", names[i]) ||
+            cx_write(path, src, strlen(src))) return -1;
+        if (i != 4) { v[k++] = "--res"; v[k++] = "drive-abs=one"; }
+        if (i == 5) { v[k++] = "--res"; v[k++] = "fno-trim-libc=one"; }
+        v[k] = 0;
+        tr = np_run(v, dir, env, 5, &r, why, sizeof why);
+        ok = !tr && !r.residue;
+        if (ok && i == 6)
+            ok = r.rc != 0 && r.err && has(r.err, r.errn, "no such file for #include");
+        else if (ok)
+            ok = r.rc == 0 && r.out && has(r.out, r.outn, "int pp_trim_probe") &&
+                has(r.out, r.outn, "static int atoi(") &&
+                has(r.out, r.outn, "static void qsort(") == (i == 5);
+        printf("%s\tinc-trim.%s\trc=%d\tbytes=%ld\n", ok ? "PASS" : "FAIL", labels[i], r.rc, (long)r.outn);
+        if (!ok) {
+            bad++;
+            sy_eprintf("RED\t%s\t%s\t%s\n", labels[i], why, r.err ? r.err : "");
+        }
+        np_free(&r);
+    }
+    printf("CHECK_INC_TRIM\t%s\tlayer=compiled-net\trows=7\tbad=%d\n", bad ? "FAIL" : "PASS", bad);
+    return bad;
+}
 int main(int argc, char **argv) {
     static const char *tg[6] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
     static const char *nm[6] = {"C:/Users/R~1/Temp/ua-cxif-1.h", "c:\\t\\a.h", "x:y", "/abs/a.h", "rel/a.h", "C:rel.h"};
@@ -115,7 +168,7 @@ int main(int argc, char **argv) {
     size_t a = 0, b = 0, c = 0, d = 0;
     char *pdb, *pdr, *bd, *br;
     int bad = 0, h, t, k, rows = 0;
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 4) return 2;
     pdb = rd(argv[1], "exec/pp/shared-predefine-byte.tsv", &a);
     pdr = rd(argv[1], "exec/pp/shared-predefine-result.tsv", &b);
     bd = rd(argv[1], "exec/pp/directive-body-byte.tsv", &c);
@@ -134,5 +187,10 @@ int main(int argc, char **argv) {
     }
     printf("CHECK_INC_HOSTABS\t%s\tlayer=table-semantics\trows=%d\tbad=%d\n", bad ? "FAIL" : "PASS", rows, bad);
     if (net_cases(&bad)) { sy_eprintf("check-inc-hostabs\tFAIL\tnet-cases-setup\n"); return 2; }
+    if (argc == 4) {
+        int failed = trim_cases(argv[2], argv[3]);
+        if (failed < 0) { sy_eprintf("check-inc-hostabs\tFAIL\ttrim-fixture-setup\n"); return 2; }
+        bad += failed;
+    } else printf("CHECK_INC_TRIM\tNOT_RUN\tlayer=compiled-net\treason=candidate-not-supplied\n");
     return bad ? 1 : 0;
 }
