@@ -82,3 +82,4 @@
 - `research/2026-11-22/v093-k3-fixtures` -> `archive/research-2026-11/research/2026-11-22/v093-k3-fixtures`
 - `release/notes-0.0.97.md` -> `archive/release-pre0100/notes-0.0.97.md`
 - `research/ccogweco/mempalace-decisions.patch` -> `archive/research-2026-11-25/ccogweco/mempalace-decisions.patch`
+- `research/agy-h/a34-v5.2-evidence.md` -> `archive/research-2026-12/agy-h/a34-v5.2-evidence.md`
