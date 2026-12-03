@@ -274,7 +274,11 @@ static int strcoll(const char *__u_a, const char *__u_b) {
    over malloc+memcpy: the result is freed by the runtime's own free, and the host
    libc's strdup allocates from the host heap (free(strdup()) corrupted or crashed
    on Linux/macOS). Windows UCRT exports _strdup, not strdup, as well. */
-#if !__UNISA_FTRIM_LIBC || __UN_strdup
+#if __UD_strdup
+#define __unisacc_pp_strdup_required 1
+char *strdup(const char *);
+#elif !__UNISA_FTRIM_LIBC || __UN_strdup
+#define __unisacc_pp_strdup_owned 1
 #include <stdlib.h>
 static char *strdup(const char *__u_s) {
     __u_word __u_n; char *__u_d;

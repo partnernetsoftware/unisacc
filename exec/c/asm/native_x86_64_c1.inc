@@ -22,8 +22,8 @@ Nk0_43e1:
 Nk0_43g:
  movl $43,%r15d
  jmp natk_gen
-.globl Nk0_3693
-Nk0_3693:
+.globl Nk0_3694
+Nk0_3694:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -32,61 +32,61 @@ Nk0_3693:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_3693t1
+ jg Nk0_3694t1
  cmpl $0,%edx
- jg Nk0_3693e1
- jmp Nk0_3621
-Nk0_3693t1:
+ jg Nk0_3694e1
+ jmp Nk0_3622
+Nk0_3694t1:
  cmpl $2,%edx
- jg Nk0_3693e2
+ jg Nk0_3694e2
+ jmp Nk0_3622
+Nk0_3694e0:
+ jmp Nk0_3622
+Nk0_3694e1:
  jmp Nk0_3621
-Nk0_3693e0:
- jmp Nk0_3621
-Nk0_3693e1:
- jmp Nk0_3620
-Nk0_3693e2:
+Nk0_3694e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3693g:
- movl $3693,%r15d
+Nk0_3694g:
+ movl $3694,%r15d
  jmp natk_gen
-.globl Nk0_3484
-Nk0_3484:
+.globl Nk0_3485
+Nk0_3485:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3484k
+ jge Nk0_3485k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3484k:
+Nk0_3485k:
  cmpl $94,%edx
- jg Nk0_3484t1
+ jg Nk0_3485t1
  cmpl $64,%edx
- jg Nk0_3484t2
- jmp Nk0_3484e0
-Nk0_3484t2:
+ jg Nk0_3485t2
+ jmp Nk0_3485e0
+Nk0_3485t2:
  cmpl $90,%edx
- jg Nk0_3484e0
- jmp Nk0_3484e1
-Nk0_3484t1:
+ jg Nk0_3485e0
+ jmp Nk0_3485e1
+Nk0_3485t1:
  cmpl $96,%edx
- jg Nk0_3484t4
+ jg Nk0_3485t4
  cmpl $95,%edx
- jg Nk0_3484e0
- jmp Nk0_3484e1
-Nk0_3484t4:
+ jg Nk0_3485e0
+ jmp Nk0_3485e1
+Nk0_3485t4:
  cmpl $122,%edx
- jg Nk0_3484e0
-Nk0_3484e1:
+ jg Nk0_3485e0
+Nk0_3485e1:
  incq %rbx
- jmp Nk0_3484
-Nk0_3484e0:
- movq %rbx,1024(%r15)
- movl $643808,%esi
+ jmp Nk0_3485
+Nk0_3485e0:
+ movq %rbx,1032(%r15)
+ movl $643856,%esi
  call natk_slow
  movq 0(%r15),%rcx
  movq 32(%r15),%rdx
@@ -97,70 +97,70 @@ Nk0_3484e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_3519
-Nk0_3484g:
- movl $3484,%r15d
+ jmp Nk0_3520
+Nk0_3485g:
+ movl $3485,%r15d
  jmp natk_gen
-.globl Nk0_3744
-Nk0_3744:
+.globl Nk0_3801
+Nk0_3801:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3744k
+ jge Nk0_3801k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3744k:
+Nk0_3801k:
  cmpl $38,%edx
- jg Nk0_3744t1
+ jg Nk0_3801t1
  cmpl $37,%edx
- jg Nk0_3744e1
- jmp Nk0_3722
-Nk0_3744t1:
+ jg Nk0_3801e1
+ jmp Nk0_3779
+Nk0_3801t1:
  cmpl $60,%edx
- jg Nk0_3744t3
- jmp Nk0_3722
-Nk0_3744t3:
+ jg Nk0_3801t3
+ jmp Nk0_3779
+Nk0_3801t3:
  cmpl $61,%edx
- jg Nk0_3744e0
-Nk0_3744e1:
+ jg Nk0_3801e0
+Nk0_3801e1:
  call natk_copyt
  incq %rbx
- jmp Nk0_3722
-Nk0_3744e0:
- jmp Nk0_3722
-Nk0_3744g:
- movl $3744,%r15d
+ jmp Nk0_3779
+Nk0_3801e0:
+ jmp Nk0_3779
+Nk0_3801g:
+ movl $3801,%r15d
  jmp natk_gen
-.globl Nk0_4204
-Nk0_4204:
+.globl Nk0_4261
+Nk0_4261:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4204k
+ jge Nk0_4261k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4204k:
+Nk0_4261k:
  cmpl $37,%edx
- jg Nk0_4204t1
- jmp Nk0_4204e0
-Nk0_4204t1:
+ jg Nk0_4261t1
+ jmp Nk0_4261e0
+Nk0_4261t1:
  cmpl $38,%edx
- jg Nk0_4204e0
-Nk0_4204e1:
+ jg Nk0_4261e0
+Nk0_4261e1:
  incq %rbx
- jmp Nk0_4211
-Nk0_4204e0:
- movl $4214,%r15d
+ jmp Nk0_4268
+Nk0_4261e0:
+ movl $4271,%r15d
  jmp natk_toint
-Nk0_4204g:
- movl $4204,%r15d
+Nk0_4261g:
+ movl $4261,%r15d
  jmp natk_gen
-.globl Nk0_4272
-Nk0_4272:
+.globl Nk0_4329
+Nk0_4329:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -169,20 +169,20 @@ Nk0_4272:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4272t1
+ jg Nk0_4329t1
  cmpl $0,%edx
- jg Nk0_4272e1
- jmp Nk0_4272e0
-Nk0_4272t1:
+ jg Nk0_4329e1
+ jmp Nk0_4329e0
+Nk0_4329t1:
  cmpl $2,%edx
- jg Nk0_4272e2
-Nk0_4272e0:
- movl 2496(%r15),%eax
- orl 2504(%r15),%eax
+ jg Nk0_4329e2
+Nk0_4329e0:
+ movl 2712(%r15),%eax
+ orl 2720(%r15),%eax
  cltq
- movq %rax,2384(%r15)
- movq 2512(%r15),%rcx
- movq 1112(%r15),%rdx
+ movq %rax,2600(%r15)
+ movq 2728(%r15),%rcx
+ movq 1120(%r15),%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -190,124 +190,124 @@ Nk0_4272e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_4281
-Nk0_4272e1:
- movq $0,2360(%r15)
- movq 2496(%r15),%rax
- movq %rax,2384(%r15)
- movl 2448(%r15),%eax
+ jmp Nk0_4338
+Nk0_4329e1:
+ movq $0,2576(%r15)
+ movq 2712(%r15),%rax
+ movq %rax,2600(%r15)
+ movl 2664(%r15),%eax
  addl $65000000,%eax
  cltq
- movq %rax,2440(%r15)
+ movq %rax,2656(%r15)
  movq %rax,%rsi
  addq $0,%rsi
- movq 2360(%r15),%rdx
+ movq 2576(%r15),%rdx
  call natk_mset
- movl 2448(%r15),%eax
+ movl 2664(%r15),%eax
  addl $66000000,%eax
  cltq
- movq %rax,2440(%r15)
+ movq %rax,2656(%r15)
  movq %rax,%rsi
  addq $0,%rsi
- movq 2384(%r15),%rdx
+ movq 2600(%r15),%rdx
  call natk_mset
- movq 2448(%r15),%rax
+ movq 2664(%r15),%rax
  movabsq $2199023255552,%rdx
  addq %rdx,%rax
- movq %rax,2440(%r15)
+ movq %rax,2656(%r15)
  movq $0,56(%r12)
  movq %rax,%rsi
  addq $0,%rsi
- movq 2392(%r15),%rdx
+ movq 2608(%r15),%rdx
  call natk_mset
- movl 2448(%r15),%eax
+ movl 2664(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,2448(%r15)
- movl $4390,%r15d
+ movq %rax,2664(%r15)
+ movl $4447,%r15d
  jmp natk_toint
-Nk0_4272e2:
+Nk0_4329e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4272g:
- movl $4272,%r15d
+Nk0_4329g:
+ movl $4329,%r15d
  jmp natk_gen
-.globl Nk0_94
-Nk0_94:
+.globl Nk0_95
+Nk0_95:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_94k
+ jge Nk0_95k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_94k:
+Nk0_95k:
  cmpl $31,%edx
- jg Nk0_94t1
+ jg Nk0_95t1
  cmpl $9,%edx
- jg Nk0_94t2
+ jg Nk0_95t2
  cmpl $8,%edx
- jg Nk0_94e1
- jmp Nk0_94e0
-Nk0_94t2:
+ jg Nk0_95e1
+ jmp Nk0_95e0
+Nk0_95t2:
  cmpl $10,%edx
- jg Nk0_94t4
- jmp Nk0_94e2
-Nk0_94t4:
+ jg Nk0_95t4
+ jmp Nk0_95e2
+Nk0_95t4:
  cmpl $13,%edx
- jg Nk0_94e0
- jmp Nk0_94e1
-Nk0_94t1:
+ jg Nk0_95e0
+ jmp Nk0_95e1
+Nk0_95t1:
  cmpl $104,%edx
- jg Nk0_94t6
+ jg Nk0_95t6
  cmpl $32,%edx
- jg Nk0_94e0
- jmp Nk0_94e1
-Nk0_94t6:
+ jg Nk0_95e0
+ jmp Nk0_95e1
+Nk0_95t6:
  cmpl $105,%edx
- jg Nk0_94t8
- jmp Nk0_94e3
-Nk0_94t8:
+ jg Nk0_95t8
+ jmp Nk0_95e3
+Nk0_95t8:
  cmpl $255,%edx
- jg Nk0_94e4
-Nk0_94e0:
+ jg Nk0_95e4
+Nk0_95e0:
  incq %rbx
- jmp Nk0_102
-Nk0_94e1:
- incq %rbx
- jmp Nk0_94
-Nk0_94e2:
- incq %rbx
- jmp Nk0_93
-Nk0_94e3:
+ jmp Nk0_103
+Nk0_95e1:
  incq %rbx
  jmp Nk0_95
-Nk0_94e4:
- movl $103,%r15d
+Nk0_95e2:
+ incq %rbx
+ jmp Nk0_94
+Nk0_95e3:
+ incq %rbx
+ jmp Nk0_96
+Nk0_95e4:
+ movl $104,%r15d
  jmp natk_toint
-Nk0_94g:
- movl $94,%r15d
+Nk0_95g:
+ movl $95,%r15d
  jmp natk_gen
-.globl Nk0_3496
-Nk0_3496:
+.globl Nk0_3497
+Nk0_3497:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3496e0:
- movq 896(%r15),%rax
+Nk0_3497e0:
+ movq 904(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_3599
-Nk0_3496g:
- movl $3496,%r15d
+ jmp Nk0_3600
+Nk0_3497g:
+ movl $3497,%r15d
  jmp natk_gen
-.globl Nk0_3599
-Nk0_3599:
+.globl Nk0_3600
+Nk0_3600:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -316,94 +316,94 @@ Nk0_3599:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_3599t1
- jmp Nk0_3599e0
-Nk0_3599t1:
+ jg Nk0_3600t1
+ jmp Nk0_3600e0
+Nk0_3600t1:
  cmpl $1,%edx
- jg Nk0_3599e2
-Nk0_3599e1:
- movq 936(%r15),%rbx
- jmp Nk0_3625
-Nk0_3599e0:
+ jg Nk0_3600e2
+Nk0_3600e1:
+ movq 944(%r15),%rbx
+ jmp Nk0_3626
+Nk0_3600e0:
  movq 440(%r15),%rbx
- jmp Nk0_3476
-Nk0_3599e2:
+ jmp Nk0_3477
+Nk0_3600e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3599g:
- movl $3599,%r15d
+Nk0_3600g:
+ movl $3600,%r15d
  jmp natk_gen
-.globl Nk0_3728
-Nk0_3728:
+.globl Nk0_3785
+Nk0_3785:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3728k
+ jge Nk0_3785k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3728k:
+Nk0_3785k:
  cmpl $91,%edx
- jg Nk0_3728t1
+ jg Nk0_3785t1
  cmpl $33,%edx
- jg Nk0_3728t2
- jmp Nk0_3728e0
-Nk0_3728t2:
+ jg Nk0_3785t2
+ jmp Nk0_3785e0
+Nk0_3785t2:
  cmpl $34,%edx
- jg Nk0_3728e0
- jmp Nk0_3728e1
-Nk0_3728t1:
+ jg Nk0_3785e0
+ jmp Nk0_3785e1
+Nk0_3785t1:
  cmpl $92,%edx
- jg Nk0_3728t4
- jmp Nk0_3728e2
-Nk0_3728t4:
+ jg Nk0_3785t4
+ jmp Nk0_3785e2
+Nk0_3785t4:
  cmpl $255,%edx
- jg Nk0_3728e3
-Nk0_3728e0:
+ jg Nk0_3785e3
+Nk0_3785e0:
  call natk_copyt
  incq %rbx
- jmp Nk0_3728
-Nk0_3728e1:
+ jmp Nk0_3785
+Nk0_3785e1:
  call natk_copyt
  incq %rbx
- jmp Nk0_3722
-Nk0_3728e2:
+ jmp Nk0_3779
+Nk0_3785e2:
  call natk_copyt
  incq %rbx
- movl $3729,%r15d
+ movl $3786,%r15d
  jmp natk_toint
-Nk0_3728e3:
- jmp Nk0_3722
-Nk0_3728g:
- movl $3728,%r15d
+Nk0_3785e3:
+ jmp Nk0_3779
+Nk0_3785g:
+ movl $3785,%r15d
  jmp natk_gen
-.globl Nk0_3702
-Nk0_3702:
+.globl Nk0_3759
+Nk0_3759:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3702k
+ jge Nk0_3759k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3702k:
+Nk0_3759k:
  cmpl $255,%edx
- jg Nk0_3702e1
-Nk0_3702e0:
+ jg Nk0_3759e1
+Nk0_3759e0:
  call natk_copyt
  incq %rbx
- jmp Nk0_3701
-Nk0_3702e1:
- jmp Nk0_3700
-Nk0_3702g:
- movl $3702,%r15d
+ jmp Nk0_3758
+Nk0_3759e1:
+ jmp Nk0_3757
+Nk0_3759g:
+ movl $3759,%r15d
  jmp natk_gen
-.globl Nk0_4346
-Nk0_4346:
+.globl Nk0_4403
+Nk0_4403:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -412,39 +412,39 @@ Nk0_4346:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4346t1
+ jg Nk0_4403t1
  cmpl $0,%edx
- jg Nk0_4346e1
- jmp Nk0_4346e0
-Nk0_4346t1:
+ jg Nk0_4403e1
+ jmp Nk0_4403e0
+Nk0_4403t1:
  cmpl $2,%edx
- jg Nk0_4346e3
-Nk0_4346e2:
- movl $735392,%esi
+ jg Nk0_4403e3
+Nk0_4403e2:
+ movl $738128,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4346e0:
- movq 2200(%r15),%rax
+Nk0_4403e0:
+ movq 2416(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_4347
-Nk0_4346e1:
- movq 2216(%r15),%rax
+ jmp Nk0_4404
+Nk0_4403e1:
+ movq 2432(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_4367
-Nk0_4346e3:
+ jmp Nk0_4424
+Nk0_4403e3:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4346g:
- movl $4346,%r15d
+Nk0_4403g:
+ movl $4403,%r15d
  jmp natk_gen
 .globl Nk0_52
 Nk0_52:
@@ -480,7 +480,7 @@ Nk0_52e2:
 Nk0_52e0:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_52e1:
  movl $9776,%esi
@@ -520,7 +520,7 @@ Nk0_53e2:
 Nk0_53e0:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_53e1:
  movl $9776,%esi
@@ -540,42 +540,9 @@ Nk0_79e0:
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_87
+ jmp Nk0_88
 Nk0_79g:
  movl $79,%r15d
- jmp natk_gen
-.globl Nk0_87
-Nk0_87:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $0,%edx
- jg Nk0_87t1
- jmp Nk0_87e0
-Nk0_87t1:
- cmpl $1,%edx
- jg Nk0_87e2
- jmp Nk0_3472
-Nk0_87e0:
- movq 104(%r15),%rax
- movl $256,%ecx
- cmpq %rcx,%rax
- cmova %rcx,%rax
- movq %rax,56(%r12)
- jmp Nk0_88
-Nk0_87e1:
- jmp Nk0_3472
-Nk0_87e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
-Nk0_87g:
- movl $87,%r15d
  jmp natk_gen
 .globl Nk0_88
 Nk0_88:
@@ -590,40 +557,30 @@ Nk0_88:
  jg Nk0_88t1
  jmp Nk0_88e0
 Nk0_88t1:
- cmpl $2,%edx
+ cmpl $1,%edx
  jg Nk0_88e2
- jmp Nk0_3472
-Nk0_88e0:
- movq $0,592(%r15)
- movl $92,%r15d
- jmp natk_toint
 Nk0_88e1:
- jmp Nk0_3472
-Nk0_88e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
+ movl $80,%esi
+ call natk_push
+ movl $3701,%r15d
  jmp natk_toint
-Nk0_88g:
- movl $88,%r15d
- jmp natk_gen
-.globl Nk0_3472
-Nk0_3472:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk0_3472e0:
+Nk0_88e0:
  movq 104(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_3503
-Nk0_3472g:
- movl $3472,%r15d
+ jmp Nk0_89
+Nk0_88e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_88g:
+ movl $88,%r15d
  jmp natk_gen
-.globl Nk0_3503
-Nk0_3503:
+.globl Nk0_89
+Nk0_89:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -632,34 +589,79 @@ Nk0_3503:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_3503t1
- jmp Nk0_3503e0
-Nk0_3503t1:
+ jg Nk0_89t1
+ jmp Nk0_89e0
+Nk0_89t1:
+ cmpl $2,%edx
+ jg Nk0_89e2
+ jmp Nk0_3473
+Nk0_89e0:
+ movq $0,600(%r15)
+ movl $93,%r15d
+ jmp natk_toint
+Nk0_89e1:
+ jmp Nk0_3473
+Nk0_89e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_89g:
+ movl $89,%r15d
+ jmp natk_gen
+.globl Nk0_3473
+Nk0_3473:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk0_3473e0:
+ movq 104(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_3504
+Nk0_3473g:
+ movl $3473,%r15d
+ jmp natk_gen
+.globl Nk0_3504
+Nk0_3504:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_3504t1
+ jmp Nk0_3504e0
+Nk0_3504t1:
  cmpl $1,%edx
- jg Nk0_3503e2
-Nk0_3503e1:
+ jg Nk0_3504e2
+Nk0_3504e1:
  movq $0,232(%r15)
- movl $644208,%esi
+ movl $644256,%esi
  call natk_slow
  movq 240(%r15),%rbx
- jmp Nk0_3473
-Nk0_3503e0:
+ jmp Nk0_3474
+Nk0_3504e0:
  movq $1,104(%r15)
  movq $0,360(%r15)
  movq 360(%r15),%rax
  movq %rax,64(%r12)
- movl $3562,%r15d
+ movl $3563,%r15d
  jmp natk_toint
-Nk0_3503e2:
+Nk0_3504e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3503g:
- movl $3503,%r15d
+Nk0_3504g:
+ movl $3504,%r15d
  jmp natk_gen
-.globl Nk0_4146
-Nk0_4146:
+.globl Nk0_4203
+Nk0_4203:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -668,16 +670,16 @@ Nk0_4146:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_4146t1
- jmp Nk0_4136
-Nk0_4146t1:
+ jg Nk0_4203t1
+ jmp Nk0_4193
+Nk0_4203t1:
  cmpl $2,%edx
- jg Nk0_4146e2
-Nk0_4146e1:
- movq $0,2328(%r15)
- movq $-1,2336(%r15)
- movq 2328(%r15),%rcx
- movq 1192(%r15),%rdx
+ jg Nk0_4203e2
+Nk0_4203e1:
+ movq $0,2544(%r15)
+ movq $-1,2552(%r15)
+ movq 2544(%r15),%rcx
+ movq 1200(%r15),%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -685,17 +687,17 @@ Nk0_4146e1:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- movl $4147,%r15d
+ movl $4204,%r15d
  jmp natk_toint
-Nk0_4146e0:
- jmp Nk0_4136
-Nk0_4146e2:
+Nk0_4203e0:
+ jmp Nk0_4193
+Nk0_4203e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4146g:
- movl $4146,%r15d
+Nk0_4203g:
+ movl $4203,%r15d
  jmp natk_gen
 .globl Nk0_45
 Nk0_45:
@@ -719,73 +721,73 @@ Nk0_45e1:
 Nk0_45g:
  movl $45,%r15d
  jmp natk_gen
-.globl Nk0_4321
-Nk0_4321:
+.globl Nk0_4378
+Nk0_4378:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4321k
+ jge Nk0_4378k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4321k:
+Nk0_4378k:
  cmpl $8,%edx
- jg Nk0_4321t1
+ jg Nk0_4378t1
  cmpl $1,%edx
- jg Nk0_4321t2
+ jg Nk0_4378t2
  cmpl $0,%edx
- jg Nk0_4321e1
- jmp Nk0_4321e0
-Nk0_4321t2:
+ jg Nk0_4378e1
+ jmp Nk0_4378e0
+Nk0_4378t2:
  cmpl $2,%edx
- jg Nk0_4321e0
- jmp Nk0_4321e2
-Nk0_4321t1:
+ jg Nk0_4378e0
+ jmp Nk0_4378e2
+Nk0_4378t1:
  cmpl $31,%edx
- jg Nk0_4321t5
+ jg Nk0_4378t5
  cmpl $13,%edx
- jg Nk0_4321e0
- jmp Nk0_4321e2
-Nk0_4321t5:
+ jg Nk0_4378e0
+ jmp Nk0_4378e2
+Nk0_4378t5:
  cmpl $32,%edx
- jg Nk0_4321t7
- jmp Nk0_4321e2
-Nk0_4321t7:
+ jg Nk0_4378t7
+ jmp Nk0_4378e2
+Nk0_4378t7:
  cmpl $255,%edx
- jg Nk0_4321e3
-Nk0_4321e0:
- movq 2192(%r15),%rax
+ jg Nk0_4378e3
+Nk0_4378e0:
+ movq 2408(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_4340
-Nk0_4321e1:
- movq 2192(%r15),%rax
+ jmp Nk0_4397
+Nk0_4378e1:
+ movq 2408(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- movl $4351,%r15d
+ movl $4408,%r15d
  jmp natk_toint
-Nk0_4321e2:
+Nk0_4378e2:
  incq %rbx
- jmp Nk0_4321
-Nk0_4321e3:
- movl $717000,%esi
+ jmp Nk0_4378
+Nk0_4378e3:
+ movl $719704,%esi
  call natk_slow
- movl 2200(%r15),%eax
+ movl 2416(%r15),%eax
  orl $2,%eax
  cltq
- movq %rax,2200(%r15)
- movq $0,2192(%r15)
- jmp Nk0_4316
-Nk0_4321g:
- movl $4321,%r15d
+ movq %rax,2416(%r15)
+ movq $0,2408(%r15)
+ jmp Nk0_4373
+Nk0_4378g:
+ movl $4378,%r15d
  jmp natk_gen
-.globl Nk0_4348
-Nk0_4348:
+.globl Nk0_4405
+Nk0_4405:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -794,39 +796,39 @@ Nk0_4348:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4348t1
+ jg Nk0_4405t1
  cmpl $0,%edx
- jg Nk0_4348e1
- jmp Nk0_4348e0
-Nk0_4348t1:
+ jg Nk0_4405e1
+ jmp Nk0_4405e0
+Nk0_4405t1:
  cmpl $2,%edx
- jg Nk0_4348e3
-Nk0_4348e2:
- movq 1216(%r15),%rsi
+ jg Nk0_4405e3
+Nk0_4405e2:
+ movq 1224(%r15),%rsi
  addq $22,%rsi
  call natk_mget
- movq %rax,2680(%r15)
+ movq %rax,2896(%r15)
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- movl $4349,%r15d
+ movl $4406,%r15d
  jmp natk_toint
-Nk0_4348e0:
- movq %rbx,2616(%r15)
- jmp Nk0_4319
-Nk0_4348e1:
- movq $1,2608(%r15)
- movl $718472,%esi
+Nk0_4405e0:
+ movq %rbx,2832(%r15)
+ jmp Nk0_4376
+Nk0_4405e1:
+ movq $1,2824(%r15)
+ movl $721176,%esi
  call natk_slow
- jmp Nk0_4321
-Nk0_4348e3:
+ jmp Nk0_4378
+Nk0_4405e3:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4348g:
- movl $4348,%r15d
+Nk0_4405g:
+ movl $4405,%r15d
  jmp natk_gen
 .globl Nk0_36
 Nk0_36:
@@ -859,49 +861,49 @@ Nk0_40e0:
 Nk0_40g:
  movl $40,%r15d
  jmp natk_gen
-.globl Nk0_3628
-Nk0_3628:
+.globl Nk0_3629
+Nk0_3629:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3628k
+ jge Nk0_3629k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3628k:
+Nk0_3629k:
  cmpl $64,%edx
- jg Nk0_3628t1
+ jg Nk0_3629t1
  cmpl $46,%edx
- jg Nk0_3628t2
- jmp Nk0_3628e0
-Nk0_3628t2:
+ jg Nk0_3629t2
+ jmp Nk0_3629e0
+Nk0_3629t2:
  cmpl $47,%edx
- jg Nk0_3628e0
- jmp Nk0_3628e1
-Nk0_3628t1:
+ jg Nk0_3629e0
+ jmp Nk0_3629e1
+Nk0_3629t1:
  cmpl $96,%edx
- jg Nk0_3628t4
+ jg Nk0_3629t4
  cmpl $90,%edx
- jg Nk0_3628e0
- jmp Nk0_3628e2
-Nk0_3628t4:
+ jg Nk0_3629e0
+ jmp Nk0_3629e2
+Nk0_3629t4:
  cmpl $122,%edx
- jg Nk0_3628e0
-Nk0_3628e2:
+ jg Nk0_3629e0
+Nk0_3629e2:
  incq %rbx
- jmp Nk0_3630
-Nk0_3628e0:
- movq 1384(%r15),%rax
+ jmp Nk0_3631
+Nk0_3629e0:
+ movq 1392(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_3659
-Nk0_3628e1:
- movq $1,1408(%r15)
+ jmp Nk0_3660
+Nk0_3629e1:
+ movq $1,1416(%r15)
  movl $0,144(%r12)
- movq 1384(%r15),%rcx
+ movq 1392(%r15),%rcx
  movq $34,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -910,23 +912,23 @@ Nk0_3628e1:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_3690
-Nk0_3628g:
- movl $3628,%r15d
+ jmp Nk0_3691
+Nk0_3629g:
+ movl $3629,%r15d
  jmp natk_gen
-.globl Nk0_3638
-Nk0_3638:
+.globl Nk0_3639
+Nk0_3639:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3638e0:
+Nk0_3639e0:
  movslq 96(%r12),%rax
  movq %rax,240(%r15)
  movl 264(%r15),%eax
  addl $120000000,%eax
  cltq
  movq %rax,8(%r15)
- movl 920(%r15),%eax
+ movl 928(%r15),%eax
  addl $1,%eax
  cltq
  movq %rax,0(%r15)
@@ -934,42 +936,42 @@ Nk0_3638e0:
  addq $0,%rsi
  movq 0(%r15),%rdx
  call natk_mset
- movq $1,1448(%r15)
- movl $655376,%esi
+ movq $1,1456(%r15)
+ movl $655424,%esi
  call natk_slow
- jmp Nk0_3639
-Nk0_3638g:
- movl $3638,%r15d
+ jmp Nk0_3640
+Nk0_3639g:
+ movl $3639,%r15d
  jmp natk_gen
-.globl Nk0_3639
-Nk0_3639:
+.globl Nk0_3640
+Nk0_3640:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3639k
+ jge Nk0_3640k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3639k:
+Nk0_3640k:
  cmpl $238,%edx
- jg Nk0_3639t1
- jmp Nk0_3642
-Nk0_3639t1:
+ jg Nk0_3640t1
+ jmp Nk0_3643
+Nk0_3640t1:
  cmpl $239,%edx
- jg Nk0_3639e0
-Nk0_3639e1:
- movq %rbx,1456(%r15)
+ jg Nk0_3640e0
+Nk0_3640e1:
+ movq %rbx,1464(%r15)
  incq %rbx
- movl $3640,%r15d
+ movl $3641,%r15d
  jmp natk_toint
-Nk0_3639e0:
- jmp Nk0_3642
-Nk0_3639g:
- movl $3639,%r15d
+Nk0_3640e0:
+ jmp Nk0_3643
+Nk0_3640g:
+ movl $3640,%r15d
  jmp natk_gen
-.globl Nk0_3658
-Nk0_3658:
+.globl Nk0_3659
+Nk0_3659:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -978,29 +980,29 @@ Nk0_3658:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_3658t1
- jmp Nk0_3658e0
-Nk0_3658t1:
+ jg Nk0_3659t1
+ jmp Nk0_3659e0
+Nk0_3659t1:
  cmpl $2,%edx
- jg Nk0_3658e2
-Nk0_3658e1:
- movl $720992,%esi
+ jg Nk0_3659e2
+Nk0_3659e1:
+ movl $723696,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3658e0:
- movq 1056(%r15),%rbx
- jmp Nk0_3628
-Nk0_3658e2:
+Nk0_3659e0:
+ movq 1064(%r15),%rbx
+ jmp Nk0_3629
+Nk0_3659e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3658g:
- movl $3658,%r15d
+Nk0_3659g:
+ movl $3659,%r15d
  jmp natk_gen
-.globl Nk0_3677
-Nk0_3677:
+.globl Nk0_3678
+Nk0_3678:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -1009,43 +1011,43 @@ Nk0_3677:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_3677t1
- jmp Nk0_3638
-Nk0_3677t1:
+ jg Nk0_3678t1
+ jmp Nk0_3639
+Nk0_3678t1:
  cmpl $1,%edx
- jg Nk0_3677e0
-Nk0_3677e1:
- movl $658008,%esi
+ jg Nk0_3678e0
+Nk0_3678e1:
+ movl $658056,%esi
  call natk_slow
  movq 264(%r15),%rsi
  movabsq $3298534883328,%rax
  addq %rax,%rsi
- movq 1568(%r15),%rdx
+ movq 1576(%r15),%rdx
  call natk_mset
- jmp Nk0_3638
-Nk0_3677e0:
- jmp Nk0_3638
-Nk0_3677g:
- movl $3677,%r15d
+ jmp Nk0_3639
+Nk0_3678e0:
+ jmp Nk0_3639
+Nk0_3678g:
+ movl $3678,%r15d
  jmp natk_gen
-.globl Nk0_3698
-Nk0_3698:
+.globl Nk0_3699
+Nk0_3699:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3698e0:
- movl $661776,%esi
+Nk0_3699e0:
+ movl $661824,%esi
  call natk_slow
  movq 264(%r15),%rax
  movabsq $4398046511104,%rdx
  addq %rdx,%rax
- movq %rax,1584(%r15)
+ movq %rax,1592(%r15)
  movq $0,56(%r12)
  movq %rax,%rsi
  addq $0,%rsi
- movq 1576(%r15),%rdx
+ movq 1584(%r15),%rdx
  call natk_mset
- movq 1408(%r15),%rcx
+ movq 1416(%r15),%rcx
  movq $1,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -1054,22 +1056,22 @@ Nk0_3698e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_3677
-Nk0_3698g:
- movl $3698,%r15d
+ jmp Nk0_3678
+Nk0_3699g:
+ movl $3699,%r15d
  jmp natk_gen
-.globl Nk0_4136
-Nk0_4136:
+.globl Nk0_4193
+Nk0_4193:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_4136e0:
- movq 2328(%r15),%rsi
+Nk0_4193e0:
+ movq 2544(%r15),%rsi
  addq $120000000,%rsi
  call natk_mget
- movq %rax,2344(%r15)
+ movq %rax,2560(%r15)
  movq %rax,%rcx
- movq 2336(%r15),%rdx
+ movq 2552(%r15),%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -1077,116 +1079,116 @@ Nk0_4136e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_4157
-Nk0_4136g:
- movl $4136,%r15d
+ jmp Nk0_4214
+Nk0_4193g:
+ movl $4193,%r15d
  jmp natk_gen
-.globl Nk0_4137
-Nk0_4137:
+.globl Nk0_4194
+Nk0_4194:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_4137e0:
- movq 2328(%r15),%rsi
+Nk0_4194e0:
+ movq 2544(%r15),%rsi
  addq $120000000,%rsi
  call natk_mget
- movq %rax,2344(%r15)
- movq 2344(%r15),%rax
- movq %rax,2336(%r15)
- movl 2344(%r15),%eax
+ movq %rax,2560(%r15)
+ movq 2560(%r15),%rax
+ movq %rax,2552(%r15)
+ movl 2560(%r15),%eax
  sarl $0,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $8,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $16,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $24,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movq 2328(%r15),%rsi
+ movq 2544(%r15),%rsi
  addq $121000000,%rsi
  call natk_mget
- movq %rax,2344(%r15)
+ movq %rax,2560(%r15)
  sarl $0,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $8,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $16,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $24,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movq 2328(%r15),%rax
+ movq 2544(%r15),%rax
  movabsq $4398046511104,%rdx
  addq %rdx,%rax
- movq %rax,1584(%r15)
+ movq %rax,1592(%r15)
  movq $0,56(%r12)
  movq %rax,%rsi
  addq $0,%rsi
  call natk_mget
- movq %rax,1576(%r15)
- movl $682320,%esi
+ movq %rax,1584(%r15)
+ movl $685024,%esi
  call natk_slow
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $0,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $8,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $16,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl 2344(%r15),%eax
+ movl 2560(%r15),%eax
  sarl $24,%eax
  cltq
- movq %rax,2320(%r15)
- movl 2320(%r15),%esi
+ movq %rax,2536(%r15)
+ movl 2536(%r15),%esi
  call natk_out
- movl $682568,%esi
+ movl $685272,%esi
  call natk_slow
- jmp Nk0_4138
-Nk0_4137g:
- movl $4137,%r15d
+ jmp Nk0_4195
+Nk0_4194g:
+ movl $4194,%r15d
  jmp natk_gen
-.globl Nk0_4157
-Nk0_4157:
+.globl Nk0_4214
+Nk0_4214:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -1195,95 +1197,95 @@ Nk0_4157:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_4157t1
- jmp Nk0_4157e0
-Nk0_4157t1:
+ jg Nk0_4214t1
+ jmp Nk0_4214e0
+Nk0_4214t1:
  cmpl $2,%edx
- jg Nk0_4157e0
- jmp Nk0_4137
-Nk0_4157e0:
- movl $734256,%esi
+ jg Nk0_4214e0
+ jmp Nk0_4194
+Nk0_4214e0:
+ movl $736992,%esi
  call natk_slow
- movl $4144,%r15d
+ movl $4201,%r15d
  jmp natk_toint
-Nk0_4157e1:
- jmp Nk0_4137
-Nk0_4157g:
- movl $4157,%r15d
+Nk0_4214e1:
+ jmp Nk0_4194
+Nk0_4214g:
+ movl $4214,%r15d
  jmp natk_gen
-.globl Nk0_3719
-Nk0_3719:
+.globl Nk0_3776
+Nk0_3776:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3719e0:
- movl 1768(%r15),%eax
+Nk0_3776e0:
+ movl 1984(%r15),%eax
  movl $40,%ecx
  imull %ecx,%eax
  cltq
- movq %rax,1760(%r15)
+ movq %rax,1976(%r15)
  addl $69000000,%eax
  cltq
- movq %rax,1760(%r15)
+ movq %rax,1976(%r15)
  movq %rax,%rsi
  addq $6,%rsi
  call natk_mget
- movq %rax,1776(%r15)
- movl $663552,%esi
+ movq %rax,1992(%r15)
+ movl $666256,%esi
  call natk_slow
- movq 1760(%r15),%rsi
+ movq 1976(%r15),%rsi
  addq $1,%rsi
  call natk_mget
- movq %rax,1792(%r15)
- movl 1760(%r15),%eax
- addl 1792(%r15),%eax
+ movq %rax,2008(%r15)
+ movl 1976(%r15),%eax
+ addl 2008(%r15),%eax
  cltq
  movq %rax,8(%r15)
  movq %rax,%rsi
  addq $21,%rsi
- movq 1784(%r15),%rdx
+ movq 2000(%r15),%rdx
  call natk_mset
- movq 1760(%r15),%rsi
+ movq 1976(%r15),%rsi
  addq $2,%rsi
  call natk_mget
- movq %rax,1664(%r15)
- movq 1760(%r15),%rsi
+ movq %rax,1880(%r15)
+ movq 1976(%r15),%rsi
  addq $3,%rsi
  call natk_mget
- movq %rax,1672(%r15)
- movq 1760(%r15),%rsi
+ movq %rax,1888(%r15)
+ movq 1976(%r15),%rsi
  addq $4,%rsi
  call natk_mget
- movq %rax,1680(%r15)
- movq 1760(%r15),%rsi
+ movq %rax,1896(%r15)
+ movq 1976(%r15),%rsi
  addq $5,%rsi
  call natk_mget
- movq %rax,1648(%r15)
- movq 1760(%r15),%rsi
+ movq %rax,1864(%r15)
+ movq 1976(%r15),%rsi
  addq $7,%rsi
  call natk_mget
- movq %rax,1688(%r15)
- movq 1760(%r15),%rsi
+ movq %rax,1904(%r15)
+ movq 1976(%r15),%rsi
  addq $8,%rsi
  call natk_mget
- movq %rax,1696(%r15)
- movl 1792(%r15),%eax
+ movq %rax,1912(%r15)
+ movl 2008(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,1792(%r15)
- movq 1760(%r15),%rsi
+ movq %rax,2008(%r15)
+ movq 1976(%r15),%rsi
  addq $1,%rsi
- movq 1792(%r15),%rdx
+ movq 2008(%r15),%rdx
  call natk_mset
- movq 1760(%r15),%rsi
+ movq 1976(%r15),%rsi
  addq $0,%rsi
  call natk_mget
- movq %rax,1216(%r15)
+ movq %rax,1224(%r15)
  movq %rax,%rsi
  addq $8,%rsi
  call natk_mget
- movq %rax,1728(%r15)
- movq 1792(%r15),%rcx
+ movq %rax,1944(%r15)
+ movq 2008(%r15),%rcx
  movq %rax,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -1292,119 +1294,119 @@ Nk0_3719e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_4020
-Nk0_3719g:
- movl $3719,%r15d
+ jmp Nk0_4077
+Nk0_3776g:
+ movl $3776,%r15d
  jmp natk_gen
-.globl Nk0_4332
-Nk0_4332:
+.globl Nk0_4389
+Nk0_4389:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4332k
+ jge Nk0_4389k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4332k:
+Nk0_4389k:
  cmpl $13,%edx
- jg Nk0_4332t1
+ jg Nk0_4389t1
  cmpl $2,%edx
- jg Nk0_4332t2
+ jg Nk0_4389t2
  cmpl $0,%edx
- jg Nk0_4332e1
- jmp Nk0_4332e0
-Nk0_4332t2:
+ jg Nk0_4389e1
+ jmp Nk0_4389e0
+Nk0_4389t2:
  cmpl $8,%edx
- jg Nk0_4332e2
- jmp Nk0_4332e0
-Nk0_4332t1:
+ jg Nk0_4389e2
+ jmp Nk0_4389e0
+Nk0_4389t1:
  cmpl $32,%edx
- jg Nk0_4332t5
+ jg Nk0_4389t5
  cmpl $31,%edx
- jg Nk0_4332e2
- jmp Nk0_4332e0
-Nk0_4332t5:
+ jg Nk0_4389e2
+ jmp Nk0_4389e0
+Nk0_4389t5:
  cmpl $255,%edx
- jg Nk0_4332e3
-Nk0_4332e0:
- movq 2648(%r15),%rax
+ jg Nk0_4389e3
+Nk0_4389e0:
+ movq 2864(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_4364
-Nk0_4332e1:
+ jmp Nk0_4421
+Nk0_4389e1:
  incq %rbx
- jmp Nk0_4332
-Nk0_4332e2:
+ jmp Nk0_4389
+Nk0_4389e2:
  incq %rbx
- movq $1,2648(%r15)
- jmp Nk0_4332
-Nk0_4332e3:
- movl $717488,%esi
+ movq $1,2864(%r15)
+ jmp Nk0_4389
+Nk0_4389e3:
+ movl $720192,%esi
  call natk_slow
  movl $34,%esi
  call natk_sbout
- movq $0,2216(%r15)
- movq $0,2200(%r15)
- jmp Nk0_4316
-Nk0_4332g:
- movl $4332,%r15d
+ movq $0,2432(%r15)
+ movq $0,2416(%r15)
+ jmp Nk0_4373
+Nk0_4389g:
+ movl $4389,%r15d
  jmp natk_gen
-.globl Nk0_4333
-Nk0_4333:
+.globl Nk0_4390
+Nk0_4390:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4333k
+ jge Nk0_4390k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4333k:
+Nk0_4390k:
  cmpl $34,%edx
- jg Nk0_4333t1
+ jg Nk0_4390t1
  cmpl $33,%edx
- jg Nk0_4333e1
- jmp Nk0_4333e0
-Nk0_4333t1:
+ jg Nk0_4390e1
+ jmp Nk0_4390e0
+Nk0_4390t1:
  cmpl $38,%edx
- jg Nk0_4333t3
- jmp Nk0_4333e0
-Nk0_4333t3:
+ jg Nk0_4390t3
+ jmp Nk0_4390e0
+Nk0_4390t3:
  cmpl $39,%edx
- jg Nk0_4333e0
-Nk0_4333e2:
- movq %rbx,2240(%r15)
+ jg Nk0_4390e0
+Nk0_4390e2:
+ movq %rbx,2456(%r15)
  incq %rbx
- movq %rbx,2208(%r15)
- movl $716216,%esi
+ movq %rbx,2424(%r15)
+ movl $718920,%esi
  call natk_slow
- movl $4336,%r15d
+ movl $4393,%r15d
  jmp natk_toint
-Nk0_4333e0:
- movq %rbx,2240(%r15)
+Nk0_4390e0:
+ movq %rbx,2456(%r15)
  incq %rbx
- movq %rbx,2208(%r15)
- movl $716216,%esi
+ movq %rbx,2424(%r15)
+ movl $718920,%esi
  call natk_slow
- jmp Nk0_4332
-Nk0_4333e1:
+ jmp Nk0_4389
+Nk0_4390e1:
  movl $92,%esi
  call natk_sbout
- movq %rbx,2240(%r15)
+ movq %rbx,2456(%r15)
  incq %rbx
- movq %rbx,2208(%r15)
- movl $717664,%esi
+ movq %rbx,2424(%r15)
+ movl $720368,%esi
  call natk_slow
- movl $4334,%r15d
+ movl $4391,%r15d
  jmp natk_toint
-Nk0_4333g:
- movl $4333,%r15d
+Nk0_4390g:
+ movl $4390,%r15d
  jmp natk_gen
-.globl Nk0_4364
-Nk0_4364:
+.globl Nk0_4421
+Nk0_4421:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -1413,82 +1415,82 @@ Nk0_4364:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_4364t1
- jmp Nk0_4333
-Nk0_4364t1:
+ jg Nk0_4421t1
+ jmp Nk0_4390
+Nk0_4421t1:
  cmpl $1,%edx
- jg Nk0_4364e2
-Nk0_4364e1:
+ jg Nk0_4421e2
+Nk0_4421e1:
  movl $32,%esi
  call natk_sbout
- movq $0,2648(%r15)
- jmp Nk0_4333
-Nk0_4364e0:
- jmp Nk0_4333
-Nk0_4364e2:
+ movq $0,2864(%r15)
+ jmp Nk0_4390
+Nk0_4421e0:
+ jmp Nk0_4390
+Nk0_4421e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4364g:
- movl $4364,%r15d
+Nk0_4421g:
+ movl $4421,%r15d
  jmp natk_gen
-.globl Nk0_4319
-Nk0_4319:
+.globl Nk0_4376
+Nk0_4376:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4319k
+ jge Nk0_4376k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4319k:
+Nk0_4376k:
  cmpl $31,%edx
- jg Nk0_4319t1
+ jg Nk0_4376t1
  cmpl $8,%edx
- jg Nk0_4319t2
- jmp Nk0_4319e0
-Nk0_4319t2:
+ jg Nk0_4376t2
+ jmp Nk0_4376e0
+Nk0_4376t2:
  cmpl $13,%edx
- jg Nk0_4319e0
- jmp Nk0_4319e1
-Nk0_4319t1:
+ jg Nk0_4376e0
+ jmp Nk0_4376e1
+Nk0_4376t1:
  cmpl $34,%edx
- jg Nk0_4319t4
+ jg Nk0_4376t4
  cmpl $32,%edx
- jg Nk0_4319e0
- jmp Nk0_4319e1
-Nk0_4319t4:
+ jg Nk0_4376e0
+ jmp Nk0_4376e1
+Nk0_4376t4:
  cmpl $35,%edx
- jg Nk0_4319e0
-Nk0_4319e2:
+ jg Nk0_4376e0
+Nk0_4376e2:
  incq %rbx
- movl $4320,%r15d
+ movl $4377,%r15d
  jmp natk_toint
-Nk0_4319e0:
- movq $0,2608(%r15)
- movq 2616(%r15),%rbx
- movq 2632(%r15),%rsi
+Nk0_4376e0:
+ movq $0,2824(%r15)
+ movq 2832(%r15),%rbx
+ movq 2848(%r15),%rsi
  addq $21,%rsi
  call natk_mget
- movq %rax,2624(%r15)
- movl 2200(%r15),%eax
+ movq %rax,2840(%r15)
+ movl 2416(%r15),%eax
  orl $2,%eax
  cltq
- movq %rax,2200(%r15)
- movq $2,2216(%r15)
- movl $716864,%esi
+ movq %rax,2416(%r15)
+ movq $2,2432(%r15)
+ movl $719568,%esi
  call natk_slow
- jmp Nk0_4321
-Nk0_4319e1:
+ jmp Nk0_4378
+Nk0_4376e1:
  incq %rbx
- jmp Nk0_4319
-Nk0_4319g:
- movl $4319,%r15d
+ jmp Nk0_4376
+Nk0_4376g:
+ movl $4376,%r15d
  jmp natk_gen
-.globl Nk0_4347
-Nk0_4347:
+.globl Nk0_4404
+Nk0_4404:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -1497,52 +1499,52 @@ Nk0_4347:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4347t1
+ jg Nk0_4404t1
  cmpl $0,%edx
- jg Nk0_4347e1
- jmp Nk0_4347e0
-Nk0_4347t1:
+ jg Nk0_4404e1
+ jmp Nk0_4404e0
+Nk0_4404t1:
  cmpl $2,%edx
- jg Nk0_4347t3
- jmp Nk0_4347e2
-Nk0_4347t3:
+ jg Nk0_4404t3
+ jmp Nk0_4404e2
+Nk0_4404t3:
  cmpl $3,%edx
- jg Nk0_4347e3
-Nk0_4347e1:
+ jg Nk0_4404e3
+Nk0_4404e1:
  movl $32,%esi
  call natk_sbout
- movq $0,2200(%r15)
- movl $718264,%esi
+ movq $0,2416(%r15)
+ movl $720968,%esi
  call natk_slow
- movq $1,2216(%r15)
- jmp Nk0_4316
-Nk0_4347e0:
- movl $718400,%esi
+ movq $1,2432(%r15)
+ jmp Nk0_4373
+Nk0_4404e0:
+ movl $721104,%esi
  call natk_slow
- movq $1,2216(%r15)
- jmp Nk0_4316
-Nk0_4347e2:
+ movq $1,2432(%r15)
+ jmp Nk0_4373
+Nk0_4404e2:
  movl $2,%esi
  call natk_sbout
- movq $0,2200(%r15)
- movl $718352,%esi
+ movq $0,2416(%r15)
+ movl $721056,%esi
  call natk_slow
- movq $1,2216(%r15)
- jmp Nk0_4316
-Nk0_4347e3:
+ movq $1,2432(%r15)
+ jmp Nk0_4373
+Nk0_4404e3:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4347g:
- movl $4347,%r15d
+Nk0_4404g:
+ movl $4404,%r15d
  jmp natk_gen
-.globl Nk0_3621
-Nk0_3621:
+.globl Nk0_3622
+Nk0_3622:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3621e0:
+Nk0_3622e0:
  movl $0,%esi
  call natk_sbout
  movl $104,%esi
@@ -1553,17 +1555,17 @@ Nk0_3621e0:
  call natk_sbout
  movl $47,%esi
  call natk_sbout
- movl $4390,%r15d
+ movl $4447,%r15d
  jmp natk_toint
-Nk0_3621g:
- movl $3621,%r15d
+Nk0_3622g:
+ movl $3622,%r15d
  jmp natk_gen
-.globl Nk0_3620
-Nk0_3620:
+.globl Nk0_3621
+Nk0_3621:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3620e0:
+Nk0_3621e0:
  movl $0,%esi
  call natk_sbout
  movl $105,%esi
@@ -1578,59 +1580,59 @@ Nk0_3620e0:
  call natk_sbout
  movl $47,%esi
  call natk_sbout
- movl $4390,%r15d
+ movl $4447,%r15d
  jmp natk_toint
-Nk0_3620g:
- movl $3620,%r15d
+Nk0_3621g:
+ movl $3621,%r15d
  jmp natk_gen
-.globl Nk0_3630
-Nk0_3630:
+.globl Nk0_3631
+Nk0_3631:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3630k
+ jge Nk0_3631k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3630k:
+Nk0_3631k:
  cmpl $57,%edx
- jg Nk0_3630t1
- jmp Nk0_3630e0
-Nk0_3630t1:
+ jg Nk0_3631t1
+ jmp Nk0_3631e0
+Nk0_3631t1:
  cmpl $58,%edx
- jg Nk0_3630e0
-Nk0_3630e1:
+ jg Nk0_3631e0
+Nk0_3631e1:
  incq %rbx
- movl $3631,%r15d
+ movl $3632,%r15d
  jmp natk_toint
-Nk0_3630e0:
- movq 1056(%r15),%rbx
- jmp Nk0_3632
-Nk0_3630g:
- movl $3630,%r15d
+Nk0_3631e0:
+ movq 1064(%r15),%rbx
+ jmp Nk0_3633
+Nk0_3631g:
+ movl $3631,%r15d
  jmp natk_gen
-.globl Nk0_3632
-Nk0_3632:
+.globl Nk0_3633
+Nk0_3633:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3632e0:
- movq 1384(%r15),%rax
+Nk0_3633e0:
+ movq 1392(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_3659
-Nk0_3632g:
- movl $3632,%r15d
+ jmp Nk0_3660
+Nk0_3633g:
+ movl $3633,%r15d
  jmp natk_gen
-.globl Nk0_3637
-Nk0_3637:
+.globl Nk0_3638
+Nk0_3638:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3637e0:
+Nk0_3638e0:
  movl $0,144(%r12)
  movl $0,%esi
  call natk_sbout
@@ -1664,11 +1666,11 @@ Nk0_3637e0:
  call natk_sbout
  movl $114,%esi
  call natk_sbout
- movl $655160,%esi
+ movl $655208,%esi
  call natk_slow
- movl $655176,%esi
+ movl $655224,%esi
  call natk_slow
- movq 1440(%r15),%rcx
+ movq 1448(%r15),%rcx
  movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -1677,12 +1679,12 @@ Nk0_3637e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_3661
-Nk0_3637g:
- movl $3637,%r15d
+ jmp Nk0_3662
+Nk0_3638g:
+ movl $3638,%r15d
  jmp natk_gen
-.globl Nk0_3659
-Nk0_3659:
+.globl Nk0_3660
+Nk0_3660:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -1691,41 +1693,41 @@ Nk0_3659:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $34,%edx
- jg Nk0_3659t1
+ jg Nk0_3660t1
  cmpl $33,%edx
- jg Nk0_3659e1
- jmp Nk0_3659e0
-Nk0_3659t1:
+ jg Nk0_3660e1
+ jmp Nk0_3660e0
+Nk0_3660t1:
  cmpl $59,%edx
- jg Nk0_3659t3
- jmp Nk0_3659e0
-Nk0_3659t3:
+ jg Nk0_3660t3
+ jmp Nk0_3660e0
+Nk0_3660t3:
  cmpl $60,%edx
- jg Nk0_3659e0
-Nk0_3659e2:
- movq $1,1408(%r15)
- jmp Nk0_3637
-Nk0_3659e0:
+ jg Nk0_3660e0
+Nk0_3660e2:
+ movq $1,1416(%r15)
+ jmp Nk0_3638
+Nk0_3660e0:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3659e1:
- movq $0,1424(%r15)
- movq $1,1512(%r15)
- movq $1,1408(%r15)
- movl 920(%r15),%eax
+Nk0_3660e1:
+ movq $0,1432(%r15)
+ movq $1,1520(%r15)
+ movq $1,1416(%r15)
+ movl 928(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,1520(%r15)
- movq 264(%r15),%rax
  movq %rax,1528(%r15)
- jmp Nk0_3671
-Nk0_3659g:
- movl $3659,%r15d
+ movq 264(%r15),%rax
+ movq %rax,1536(%r15)
+ jmp Nk0_3672
+Nk0_3660g:
+ movl $3660,%r15d
  jmp natk_gen
-.globl Nk0_3661
-Nk0_3661:
+.globl Nk0_3662
+Nk0_3662:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -1734,42 +1736,42 @@ Nk0_3661:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_3661t1
+ jg Nk0_3662t1
  cmpl $0,%edx
- jg Nk0_3661e1
- jmp Nk0_3661e0
-Nk0_3661t1:
+ jg Nk0_3662e1
+ jmp Nk0_3662e0
+Nk0_3662t1:
  cmpl $2,%edx
- jg Nk0_3661e2
-Nk0_3661e0:
+ jg Nk0_3662e2
+Nk0_3662e0:
  movl $0,144(%r12)
- movl $656912,%esi
+ movl $656960,%esi
  call natk_slow
- movl $656936,%esi
+ movl $656984,%esi
  call natk_slow
- movq $0,1480(%r15)
- movl $656976,%esi
+ movq $0,1488(%r15)
+ movl $657024,%esi
  call natk_slow
- movq %rbx,1488(%r15)
- movl $3645,%r15d
+ movq %rbx,1496(%r15)
+ movl $3646,%r15d
  jmp natk_toint
-Nk0_3661e1:
+Nk0_3662e1:
  movq 144(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_3666
-Nk0_3661e2:
+ jmp Nk0_3667
+Nk0_3662e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3661g:
- movl $3661,%r15d
+Nk0_3662g:
+ movl $3662,%r15d
  jmp natk_gen
-.globl Nk0_3666
-Nk0_3666:
+.globl Nk0_3667
+Nk0_3667:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -1778,14 +1780,14 @@ Nk0_3666:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_3666t1
- jmp Nk0_3666e0
-Nk0_3666t1:
+ jg Nk0_3667t1
+ jmp Nk0_3667e0
+Nk0_3667t1:
  cmpl $1,%edx
- jg Nk0_3666e2
-Nk0_3666e1:
- movq 920(%r15),%rcx
- movq 888(%r15),%rdx
+ jg Nk0_3667e2
+Nk0_3667e1:
+ movq 928(%r15),%rcx
+ movq 896(%r15),%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -1793,29 +1795,29 @@ Nk0_3666e1:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- movl $3678,%r15d
+ movl $3679,%r15d
  jmp natk_toint
-Nk0_3666e0:
- movq $0,1408(%r15)
+Nk0_3667e0:
+ movq $0,1416(%r15)
  movl $0,144(%r12)
- movq $2,720(%r15)
- movl $3667,%esi
+ movq $2,728(%r15)
+ movl $3668,%esi
  call natk_push
- jmp Nk0_3618
-Nk0_3666e2:
+ jmp Nk0_3619
+Nk0_3667e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3666g:
- movl $3666,%r15d
+Nk0_3667g:
+ movl $3667,%r15d
  jmp natk_gen
-.globl Nk0_3667
-Nk0_3667:
+.globl Nk0_3668
+Nk0_3668:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3667e0:
+Nk0_3668e0:
  movl $105,%esi
  call natk_sbout
  movl $110,%esi
@@ -1832,11 +1834,11 @@ Nk0_3667e0:
  call natk_sbout
  movl $47,%esi
  call natk_sbout
- movl $657424,%esi
+ movl $657472,%esi
  call natk_slow
- movl $657448,%esi
+ movl $657496,%esi
  call natk_slow
- movq 1416(%r15),%rcx
+ movq 1424(%r15),%rcx
  movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -1845,41 +1847,7 @@ Nk0_3667e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_3668
-Nk0_3667g:
- movl $3667,%r15d
- jmp natk_gen
-.globl Nk0_3668
-Nk0_3668:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $1,%edx
- jg Nk0_3668t1
- cmpl $0,%edx
- jg Nk0_3668e1
- jmp Nk0_3698
-Nk0_3668t1:
- cmpl $2,%edx
- jg Nk0_3668e2
- jmp Nk0_3698
-Nk0_3668e0:
- jmp Nk0_3698
-Nk0_3668e1:
- movl $0,144(%r12)
- movq $3,720(%r15)
- movl $3669,%esi
- call natk_push
- jmp Nk0_3618
-Nk0_3668e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
+ jmp Nk0_3669
 Nk0_3668g:
  movl $3668,%r15d
  jmp natk_gen
@@ -1888,21 +1856,32 @@ Nk0_3669:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $1,%edx
+ jg Nk0_3669t1
+ cmpl $0,%edx
+ jg Nk0_3669e1
+ jmp Nk0_3699
+Nk0_3669t1:
+ cmpl $2,%edx
+ jg Nk0_3669e2
+ jmp Nk0_3699
 Nk0_3669e0:
- movl $654480,%esi
+ jmp Nk0_3699
+Nk0_3669e1:
+ movl $0,144(%r12)
+ movq $3,728(%r15)
+ movl $3670,%esi
+ call natk_push
+ jmp Nk0_3619
+Nk0_3669e2:
+ movl $7744,%esi
  call natk_slow
- movl $654504,%esi
- call natk_slow
- movq 1416(%r15),%rcx
- movq $0,%rdx
- xorl %eax,%eax
- xorl %edi,%edi
- cmpq %rdx,%rcx
- setge %al
- setg %dil
- addq %rdi,%rax
- movq %rax,56(%r12)
- jmp Nk0_3670
+ movl $4448,%r15d
+ jmp natk_toint
 Nk0_3669g:
  movl $3669,%r15d
  jmp natk_gen
@@ -1911,24 +1890,13 @@ Nk0_3670:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $1,%edx
- jg Nk0_3670t1
- cmpl $0,%edx
- jg Nk0_3670e1
- jmp Nk0_3698
-Nk0_3670t1:
- cmpl $2,%edx
- jg Nk0_3670e2
- jmp Nk0_3698
 Nk0_3670e0:
- jmp Nk0_3698
-Nk0_3670e1:
- movq 920(%r15),%rcx
- movq 888(%r15),%rdx
+ movl $654528,%esi
+ call natk_slow
+ movl $654552,%esi
+ call natk_slow
+ movq 1424(%r15),%rcx
+ movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -1936,18 +1904,12 @@ Nk0_3670e1:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- movl $3678,%r15d
- jmp natk_toint
-Nk0_3670e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
+ jmp Nk0_3671
 Nk0_3670g:
  movl $3670,%r15d
  jmp natk_gen
-.globl Nk0_4012
-Nk0_4012:
+.globl Nk0_3671
+Nk0_3671:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -1956,44 +1918,84 @@ Nk0_4012:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4012t1
+ jg Nk0_3671t1
  cmpl $0,%edx
- jg Nk0_4012e1
- jmp Nk0_4012e0
-Nk0_4012t1:
+ jg Nk0_3671e1
+ jmp Nk0_3699
+Nk0_3671t1:
  cmpl $2,%edx
- jg Nk0_4012e2
-Nk0_4012e0:
+ jg Nk0_3671e2
+ jmp Nk0_3699
+Nk0_3671e0:
+ jmp Nk0_3699
+Nk0_3671e1:
+ movq 928(%r15),%rcx
+ movq 896(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $3679,%r15d
+ jmp natk_toint
+Nk0_3671e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_3671g:
+ movl $3671,%r15d
+ jmp natk_gen
+.globl Nk0_4069
+Nk0_4069:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $1,%edx
+ jg Nk0_4069t1
+ cmpl $0,%edx
+ jg Nk0_4069e1
+ jmp Nk0_4069e0
+Nk0_4069t1:
+ cmpl $2,%edx
+ jg Nk0_4069e2
+Nk0_4069e0:
  incq %rbx
- movl 1752(%r15),%eax
+ movl 1968(%r15),%eax
  subl $1,%eax
  cltq
- movq %rax,1752(%r15)
- jmp Nk0_3713
-Nk0_4012e1:
- movq %rbx,520(%r15)
- movl $668904,%esi
+ movq %rax,1968(%r15)
+ jmp Nk0_3770
+Nk0_4069e1:
+ movq %rbx,528(%r15)
+ movl $671608,%esi
  call natk_slow
- movl $668928,%esi
+ movl $671632,%esi
  call natk_slow
- movl 1760(%r15),%eax
- addl 1744(%r15),%eax
+ movl 1976(%r15),%eax
+ addl 1960(%r15),%eax
  cltq
  movq %rax,8(%r15)
  movq %rax,%rsi
  addq $9,%rsi
- movq 1984(%r15),%rdx
+ movq 2200(%r15),%rdx
  call natk_mset
- movl 1744(%r15),%eax
+ movl 1960(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,1744(%r15)
+ movq %rax,1960(%r15)
  incq %rbx
- movq 1216(%r15),%rsi
+ movq 1224(%r15),%rsi
  addq $8,%rsi
  call natk_mget
- movq %rax,1728(%r15)
- movq 1744(%r15),%rcx
+ movq %rax,1944(%r15)
+ movq 1960(%r15),%rcx
  movq %rax,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -2002,21 +2004,21 @@ Nk0_4012e1:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_4013
-Nk0_4012e2:
+ jmp Nk0_4070
+Nk0_4069e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4012g:
- movl $4012,%r15d
+Nk0_4069g:
+ movl $4069,%r15d
  jmp natk_gen
-.globl Nk0_3619
-Nk0_3619:
+.globl Nk0_3620
+Nk0_3620:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3619e0:
+Nk0_3620e0:
  movl $0,%esi
  call natk_sbout
  movl $105,%esi
@@ -2031,124 +2033,76 @@ Nk0_3619e0:
  call natk_sbout
  movl $47,%esi
  call natk_sbout
- movl $4390,%r15d
+ movl $4447,%r15d
  jmp natk_toint
-Nk0_3619g:
- movl $3619,%r15d
+Nk0_3620g:
+ movl $3620,%r15d
  jmp natk_gen
-.globl Nk0_123
-Nk0_123:
+.globl Nk0_124
+Nk0_124:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_123k
+ jge Nk0_124k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_123k:
+Nk0_124k:
  cmpl $31,%edx
- jg Nk0_123t1
+ jg Nk0_124t1
  cmpl $9,%edx
- jg Nk0_123t2
+ jg Nk0_124t2
  cmpl $8,%edx
- jg Nk0_123e1
- jmp Nk0_132
-Nk0_123t2:
+ jg Nk0_124e1
+ jmp Nk0_133
+Nk0_124t2:
  cmpl $10,%edx
- jg Nk0_123t4
- jmp Nk0_132
-Nk0_123t4:
+ jg Nk0_124t4
+ jmp Nk0_133
+Nk0_124t4:
  cmpl $13,%edx
- jg Nk0_123e0
- jmp Nk0_123e1
-Nk0_123t1:
+ jg Nk0_124e0
+ jmp Nk0_124e1
+Nk0_124t1:
  cmpl $104,%edx
- jg Nk0_123t6
+ jg Nk0_124t6
  cmpl $32,%edx
- jg Nk0_123e0
- jmp Nk0_123e1
-Nk0_123t6:
+ jg Nk0_124e0
+ jmp Nk0_124e1
+Nk0_124t6:
  cmpl $105,%edx
- jg Nk0_123t8
- jmp Nk0_123e2
-Nk0_123t8:
+ jg Nk0_124t8
+ jmp Nk0_124e2
+Nk0_124t8:
  cmpl $255,%edx
- jg Nk0_123e3
- jmp Nk0_132
-Nk0_123e0:
- jmp Nk0_132
-Nk0_123e1:
- incq %rbx
- jmp Nk0_123
-Nk0_123e2:
+ jg Nk0_124e3
+ jmp Nk0_133
+Nk0_124e0:
+ jmp Nk0_133
+Nk0_124e1:
  incq %rbx
  jmp Nk0_124
-Nk0_123e3:
- jmp Nk0_134
-Nk0_123g:
- movl $123,%r15d
- jmp natk_gen
-.globl Nk0_3671
-Nk0_3671:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk0_3671e0:
- movl 1528(%r15),%eax
- subl $1,%eax
- cltq
- movq %rax,1528(%r15)
- movq %rax,%rcx
- movq $0,%rdx
- xorl %eax,%eax
- xorl %edi,%edi
- cmpq %rdx,%rcx
- setge %al
- setg %dil
- addq %rdi,%rax
- movq %rax,56(%r12)
- jmp Nk0_3672
-Nk0_3671g:
- movl $3671,%r15d
+Nk0_124e2:
+ incq %rbx
+ jmp Nk0_125
+Nk0_124e3:
+ jmp Nk0_135
+Nk0_124g:
+ movl $124,%r15d
  jmp natk_gen
 .globl Nk0_3672
 Nk0_3672:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $0,%edx
- jg Nk0_3672e1
- jmp Nk0_3676
 Nk0_3672e0:
- jmp Nk0_3676
-Nk0_3672e1:
- movl 1528(%r15),%eax
- addl $120000000,%eax
+ movl 1536(%r15),%eax
+ subl $1,%eax
  cltq
- movq %rax,8(%r15)
- movq %rax,%rsi
- addq $0,%rsi
- call natk_mget
- movq %rax,1544(%r15)
- movl 1528(%r15),%eax
- addl $121000000,%eax
- cltq
- movq %rax,8(%r15)
- movq %rax,%rsi
- addq $0,%rsi
- call natk_mget
- movq %rax,1552(%r15)
- movl 1544(%r15),%eax
- addl 1552(%r15),%eax
- cltq
- movq %rax,1560(%r15)
- movq 1520(%r15),%rcx
- movq %rax,%rdx
+ movq %rax,1536(%r15)
+ movq %rax,%rcx
+ movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -2159,6 +2113,54 @@ Nk0_3672e1:
  jmp Nk0_3673
 Nk0_3672g:
  movl $3672,%r15d
+ jmp natk_gen
+.globl Nk0_3673
+Nk0_3673:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_3673e1
+ jmp Nk0_3677
+Nk0_3673e0:
+ jmp Nk0_3677
+Nk0_3673e1:
+ movl 1536(%r15),%eax
+ addl $120000000,%eax
+ cltq
+ movq %rax,8(%r15)
+ movq %rax,%rsi
+ addq $0,%rsi
+ call natk_mget
+ movq %rax,1552(%r15)
+ movl 1536(%r15),%eax
+ addl $121000000,%eax
+ cltq
+ movq %rax,8(%r15)
+ movq %rax,%rsi
+ addq $0,%rsi
+ call natk_mget
+ movq %rax,1560(%r15)
+ movl 1552(%r15),%eax
+ addl 1560(%r15),%eax
+ cltq
+ movq %rax,1568(%r15)
+ movq 1528(%r15),%rcx
+ movq %rax,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_3674
+Nk0_3673g:
+ movl $3673,%r15d
  jmp natk_gen
 .globl Nk0_9
 Nk0_9:
@@ -2207,82 +2209,82 @@ Nk0_9e0:
 Nk0_9g:
  movl $9,%r15d
  jmp natk_gen
-.globl Nk0_101
-Nk0_101:
+.globl Nk0_102
+Nk0_102:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_101k
+ jge Nk0_102k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_101k:
+Nk0_102k:
  cmpl $32,%edx
- jg Nk0_101t1
+ jg Nk0_102t1
  cmpl $10,%edx
- jg Nk0_101t2
+ jg Nk0_102t2
  cmpl $8,%edx
- jg Nk0_101t3
- jmp Nk0_101e0
-Nk0_101t3:
+ jg Nk0_102t3
+ jmp Nk0_102e0
+Nk0_102t3:
  cmpl $9,%edx
- jg Nk0_101e0
- jmp Nk0_101e1
-Nk0_101t2:
+ jg Nk0_102e0
+ jmp Nk0_102e1
+Nk0_102t2:
  cmpl $13,%edx
- jg Nk0_101t5
- jmp Nk0_101e1
-Nk0_101t5:
+ jg Nk0_102t5
+ jmp Nk0_102e1
+Nk0_102t5:
  cmpl $31,%edx
- jg Nk0_101e1
- jmp Nk0_101e0
-Nk0_101t1:
+ jg Nk0_102e1
+ jmp Nk0_102e0
+Nk0_102t1:
  cmpl $59,%edx
- jg Nk0_101t7
+ jg Nk0_102t7
  cmpl $33,%edx
- jg Nk0_101t8
- jmp Nk0_101e0
-Nk0_101t8:
+ jg Nk0_102t8
+ jmp Nk0_102e0
+Nk0_102t8:
  cmpl $34,%edx
- jg Nk0_101e0
- jmp Nk0_101e2
-Nk0_101t7:
+ jg Nk0_102e0
+ jmp Nk0_102e2
+Nk0_102t7:
  cmpl $60,%edx
- jg Nk0_101t10
- jmp Nk0_101e3
-Nk0_101t10:
+ jg Nk0_102t10
+ jmp Nk0_102e3
+Nk0_102t10:
  cmpl $255,%edx
- jg Nk0_101e4
-Nk0_101e0:
- movq $1,608(%r15)
- jmp Nk0_102
-Nk0_101e1:
- incq %rbx
- jmp Nk0_101
-Nk0_101e2:
- incq %rbx
- movq %rbx,656(%r15)
- jmp Nk0_106
-Nk0_101e3:
+ jg Nk0_102e4
+Nk0_102e0:
+ movq $1,616(%r15)
+ jmp Nk0_103
+Nk0_102e1:
  incq %rbx
  jmp Nk0_102
-Nk0_101e4:
- movl $103,%r15d
+Nk0_102e2:
+ incq %rbx
+ movq %rbx,664(%r15)
+ jmp Nk0_107
+Nk0_102e3:
+ incq %rbx
+ jmp Nk0_103
+Nk0_102e4:
+ movl $104,%r15d
  jmp natk_toint
-Nk0_101g:
- movl $101,%r15d
+Nk0_102g:
+ movl $102,%r15d
  jmp natk_gen
-.globl Nk0_3711
-Nk0_3711:
+.globl Nk0_3768
+Nk0_3768:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3711e0:
- movq 1216(%r15),%rsi
+Nk0_3768e0:
+ movq 1224(%r15),%rsi
  addq $8,%rsi
  call natk_mget
- movq %rax,1728(%r15)
+ movq %rax,1944(%r15)
  movq %rax,%rcx
  movq $0,%rdx
  xorl %eax,%eax
@@ -2292,56 +2294,56 @@ Nk0_3711e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_4007
-Nk0_3711g:
- movl $3711,%r15d
+ jmp Nk0_4064
+Nk0_3768g:
+ movl $3768,%r15d
  jmp natk_gen
-.globl Nk0_3720
-Nk0_3720:
+.globl Nk0_3777
+Nk0_3777:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3720e0:
- movq 1760(%r15),%rsi
+Nk0_3777e0:
+ movq 1976(%r15),%rsi
  addq $0,%rsi
  call natk_mget
- movq %rax,1216(%r15)
- movl 1768(%r15),%eax
+ movq %rax,1224(%r15)
+ movl 1984(%r15),%eax
  subl $1,%eax
  cltq
- movq %rax,1768(%r15)
+ movq %rax,1984(%r15)
  movl $40,%ecx
  imull %ecx,%eax
  cltq
- movq %rax,1760(%r15)
+ movq %rax,1976(%r15)
  addl $69000000,%eax
  cltq
- movq %rax,1760(%r15)
- movq $-1,1800(%r15)
- movq 1216(%r15),%rsi
+ movq %rax,1976(%r15)
+ movq $-1,2016(%r15)
+ movq 1224(%r15),%rsi
  addq $7,%rsi
- movq 1656(%r15),%rdx
+ movq 1872(%r15),%rdx
  call natk_mset
- movq 1216(%r15),%rax
- movq %rax,1656(%r15)
- movq $1,1328(%r15)
- movq 1216(%r15),%rsi
+ movq 1224(%r15),%rax
+ movq %rax,1872(%r15)
+ movq $1,1336(%r15)
+ movq 1224(%r15),%rsi
  addq $6,%rsi
- movq 1328(%r15),%rdx
+ movq 1336(%r15),%rdx
  call natk_mset
- movl 1640(%r15),%eax
+ movl 1856(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,1640(%r15)
- movl $664360,%esi
+ movq %rax,1856(%r15)
+ movl $667064,%esi
  call natk_slow
- movl $4390,%r15d
+ movl $4447,%r15d
  jmp natk_toint
-Nk0_3720g:
- movl $3720,%r15d
+Nk0_3777g:
+ movl $3777,%r15d
  jmp natk_gen
-.globl Nk0_4006
-Nk0_4006:
+.globl Nk0_4063
+Nk0_4063:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -2350,69 +2352,69 @@ Nk0_4006:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4006t1
+ jg Nk0_4063t1
  cmpl $0,%edx
- jg Nk0_4006e1
- jmp Nk0_4006e0
-Nk0_4006t1:
+ jg Nk0_4063e1
+ jmp Nk0_4063e0
+Nk0_4063t1:
  cmpl $2,%edx
- jg Nk0_4006e2
-Nk0_4006e0:
- movl 1768(%r15),%eax
+ jg Nk0_4063e2
+Nk0_4063e0:
+ movl 1984(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,1768(%r15)
+ movq %rax,1984(%r15)
  movl $40,%ecx
  imull %ecx,%eax
  cltq
- movq %rax,1760(%r15)
+ movq %rax,1976(%r15)
  addl $69000000,%eax
  cltq
- movq %rax,1760(%r15)
+ movq %rax,1976(%r15)
  movq %rax,%rsi
  addq $0,%rsi
- movq 1216(%r15),%rdx
+ movq 1224(%r15),%rdx
  call natk_mset
- movq $0,1744(%r15)
- movq $0,1752(%r15)
- movq $-1,1800(%r15)
- movq %rbx,1976(%r15)
+ movq $0,1960(%r15)
+ movq $0,1968(%r15)
+ movq $-1,2016(%r15)
+ movq %rbx,2192(%r15)
  movl $0,144(%r12)
- movq $0,1736(%r15)
- jmp Nk0_3711
-Nk0_4006e1:
- movl 1768(%r15),%eax
+ movq $0,1952(%r15)
+ jmp Nk0_3768
+Nk0_4063e1:
+ movl 1984(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,1768(%r15)
+ movq %rax,1984(%r15)
  movl $40,%ecx
  imull %ecx,%eax
  cltq
- movq %rax,1760(%r15)
+ movq %rax,1976(%r15)
  addl $69000000,%eax
  cltq
- movq %rax,1760(%r15)
+ movq %rax,1976(%r15)
  movq %rax,%rsi
  addq $0,%rsi
- movq 1216(%r15),%rdx
+ movq 1224(%r15),%rdx
  call natk_mset
- movq $0,1744(%r15)
- movq $0,1752(%r15)
- movq $-1,1800(%r15)
- movq %rbx,1976(%r15)
+ movq $0,1960(%r15)
+ movq $0,1968(%r15)
+ movq $-1,2016(%r15)
+ movq %rbx,2192(%r15)
  movl $0,144(%r12)
- movq $1,1736(%r15)
- jmp Nk0_3711
-Nk0_4006e2:
+ movq $1,1952(%r15)
+ jmp Nk0_3768
+Nk0_4063e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4006g:
- movl $4006,%r15d
+Nk0_4063g:
+ movl $4063,%r15d
  jmp natk_gen
-.globl Nk0_4007
-Nk0_4007:
+.globl Nk0_4064
+Nk0_4064:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -2421,29 +2423,29 @@ Nk0_4007:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4007t1
+ jg Nk0_4064t1
  cmpl $0,%edx
- jg Nk0_4007e1
- jmp Nk0_3713
-Nk0_4007t1:
+ jg Nk0_4064e1
+ jmp Nk0_3770
+Nk0_4064t1:
  cmpl $2,%edx
- jg Nk0_4007e2
- jmp Nk0_3713
-Nk0_4007e0:
- jmp Nk0_3713
-Nk0_4007e1:
- movl $3712,%r15d
+ jg Nk0_4064e2
+ jmp Nk0_3770
+Nk0_4064e0:
+ jmp Nk0_3770
+Nk0_4064e1:
+ movl $3769,%r15d
  jmp natk_toint
-Nk0_4007e2:
+Nk0_4064e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4007g:
- movl $4007,%r15d
+Nk0_4064g:
+ movl $4064,%r15d
  jmp natk_gen
-.globl Nk0_4013
-Nk0_4013:
+.globl Nk0_4070
+Nk0_4070:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -2452,36 +2454,36 @@ Nk0_4013:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4013t1
+ jg Nk0_4070t1
  cmpl $0,%edx
- jg Nk0_4013e1
- jmp Nk0_4013e0
-Nk0_4013t1:
+ jg Nk0_4070e1
+ jmp Nk0_4070e0
+Nk0_4070t1:
  cmpl $2,%edx
- jg Nk0_4013e2
-Nk0_4013e0:
- movq 1216(%r15),%rsi
+ jg Nk0_4070e2
+Nk0_4070e0:
+ movq 1224(%r15),%rsi
  addq $22,%rsi
  call natk_mget
- movq %rax,568(%r15)
+ movq %rax,576(%r15)
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- movl $4014,%r15d
+ movl $4071,%r15d
  jmp natk_toint
-Nk0_4013e1:
- jmp Nk0_4016
-Nk0_4013e2:
+Nk0_4070e1:
+ jmp Nk0_4073
+Nk0_4070e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4013g:
- movl $4013,%r15d
+Nk0_4070g:
+ movl $4070,%r15d
  jmp natk_gen
-.globl Nk0_4016
-Nk0_4016:
+.globl Nk0_4073
+Nk0_4073:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -2490,33 +2492,33 @@ Nk0_4016:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4016t1
+ jg Nk0_4073t1
  cmpl $0,%edx
- jg Nk0_4016e1
- jmp Nk0_4016e0
-Nk0_4016t1:
+ jg Nk0_4073e1
+ jmp Nk0_4073e0
+Nk0_4073t1:
  cmpl $2,%edx
- jg Nk0_4016e2
-Nk0_4016e0:
- movl $733872,%esi
+ jg Nk0_4073e2
+Nk0_4073e0:
+ movl $736608,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4016e1:
- movq $0,1792(%r15)
- movq 1760(%r15),%rsi
+Nk0_4073e1:
+ movq $0,2008(%r15)
+ movq 1976(%r15),%rsi
  addq $1,%rsi
- movq 1792(%r15),%rdx
+ movq 2008(%r15),%rdx
  call natk_mset
- movq 1760(%r15),%rsi
+ movq 1976(%r15),%rsi
  addq $0,%rsi
  call natk_mget
- movq %rax,1216(%r15)
+ movq %rax,1224(%r15)
  movq %rax,%rsi
  addq $8,%rsi
  call natk_mget
- movq %rax,1728(%r15)
- movq 1792(%r15),%rcx
+ movq %rax,1944(%r15)
+ movq 2008(%r15),%rcx
  movq %rax,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -2525,41 +2527,41 @@ Nk0_4016e1:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_4020
-Nk0_4016e2:
+ jmp Nk0_4077
+Nk0_4073e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4016g:
- movl $4016,%r15d
+Nk0_4073g:
+ movl $4073,%r15d
  jmp natk_gen
-.globl Nk0_4303
-Nk0_4303:
+.globl Nk0_4360
+Nk0_4360:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_4303e0:
+Nk0_4360e0:
  movl $0,144(%r12)
- movq $0,2192(%r15)
- movq $0,2200(%r15)
- movq $0,2216(%r15)
- movq 1216(%r15),%rsi
+ movq $0,2408(%r15)
+ movq $0,2416(%r15)
+ movq $0,2432(%r15)
+ movq 1224(%r15),%rsi
  addq $2,%rsi
  call natk_mget
- movq %rax,2280(%r15)
- movq 1216(%r15),%rsi
+ movq %rax,2496(%r15)
+ movq 1224(%r15),%rsi
  addq $1,%rsi
  call natk_mget
- movq %rax,2584(%r15)
- movl $715728,%esi
+ movq %rax,2800(%r15)
+ movl $718432,%esi
  call natk_slow
- jmp Nk0_4316
-Nk0_4303g:
- movl $4303,%r15d
+ jmp Nk0_4373
+Nk0_4360g:
+ movl $4360,%r15d
  jmp natk_gen
-.globl Nk0_4342
-Nk0_4342:
+.globl Nk0_4399
+Nk0_4399:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -2568,73 +2570,73 @@ Nk0_4342:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_4342e1
-Nk0_4342e0:
- movl $717816,%esi
+ jg Nk0_4399e1
+Nk0_4399e0:
+ movl $720520,%esi
  call natk_slow
- movl $717824,%esi
+ movl $720528,%esi
  call natk_slow
- movl $4390,%r15d
+ movl $4447,%r15d
  jmp natk_toint
-Nk0_4342e1:
- movl $735376,%esi
+Nk0_4399e1:
+ movl $738112,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4342g:
- movl $4342,%r15d
+Nk0_4399g:
+ movl $4399,%r15d
  jmp natk_gen
-.globl Nk0_3709
-Nk0_3709:
+.globl Nk0_3766
+Nk0_3766:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3709k
+ jge Nk0_3766k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3709k:
+Nk0_3766k:
  cmpl $13,%edx
- jg Nk0_3709t1
+ jg Nk0_3766t1
  cmpl $9,%edx
- jg Nk0_3709t2
+ jg Nk0_3766t2
  cmpl $8,%edx
- jg Nk0_3709e1
- jmp Nk0_3709e0
-Nk0_3709t2:
+ jg Nk0_3766e1
+ jmp Nk0_3766e0
+Nk0_3766t2:
  cmpl $10,%edx
- jg Nk0_3709e1
- jmp Nk0_3709e2
-Nk0_3709t1:
+ jg Nk0_3766e1
+ jmp Nk0_3766e2
+Nk0_3766t1:
  cmpl $32,%edx
- jg Nk0_3709t5
+ jg Nk0_3766t5
  cmpl $31,%edx
- jg Nk0_3709e1
- jmp Nk0_3709e0
-Nk0_3709t5:
+ jg Nk0_3766e1
+ jmp Nk0_3766e0
+Nk0_3766t5:
  cmpl $39,%edx
- jg Nk0_3709t7
- jmp Nk0_3709e0
-Nk0_3709t7:
+ jg Nk0_3766t7
+ jmp Nk0_3766e0
+Nk0_3766t7:
  cmpl $40,%edx
- jg Nk0_3709e0
-Nk0_3709e3:
+ jg Nk0_3766e0
+Nk0_3766e3:
  incq %rbx
  movl $32,%esi
  call natk_out
- movq $0,1640(%r15)
- movq $0,1648(%r15)
- movq $0,1656(%r15)
- movq $-1,1664(%r15)
- movq $0,1672(%r15)
- movq $0,1680(%r15)
- movq $32,1688(%r15)
- movq $32,1696(%r15)
+ movq $0,1856(%r15)
+ movq $0,1864(%r15)
+ movq $0,1872(%r15)
+ movq $-1,1880(%r15)
+ movq $0,1888(%r15)
+ movq $0,1896(%r15)
+ movq $32,1904(%r15)
+ movq $32,1912(%r15)
  movslq 96(%r12),%rax
- movq %rax,1704(%r15)
- movl 1640(%r15),%eax
- addl 1672(%r15),%eax
+ movq %rax,1920(%r15)
+ movl 1856(%r15),%eax
+ addl 1888(%r15),%eax
  cltq
  movq %rax,0(%r15)
  movq %rax,%rcx
@@ -2646,87 +2648,87 @@ Nk0_3709e3:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- movl $3710,%esi
+ movl $3767,%esi
  call natk_push
- jmp Nk0_4006
-Nk0_3709e0:
- movq 1624(%r15),%rbx
- movl $663160,%esi
+ jmp Nk0_4063
+Nk0_3766e0:
+ movq 1840(%r15),%rbx
+ movl $665864,%esi
  call natk_slow
- jmp Nk0_3700
-Nk0_3709e1:
+ jmp Nk0_3757
+Nk0_3766e1:
  incq %rbx
- jmp Nk0_3709
-Nk0_3709e2:
+ jmp Nk0_3766
+Nk0_3766e2:
  incq %rbx
- movl 1632(%r15),%eax
+ movl 1848(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,1632(%r15)
- jmp Nk0_3709
-Nk0_3709g:
- movl $3709,%r15d
+ movq %rax,1848(%r15)
+ jmp Nk0_3766
+Nk0_3766g:
+ movl $3766,%r15d
  jmp natk_gen
-.globl Nk0_3710
-Nk0_3710:
+.globl Nk0_3767
+Nk0_3767:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3710e0:
- jmp Nk0_3722
-Nk0_3710g:
- movl $3710,%r15d
+Nk0_3767e0:
+ jmp Nk0_3779
+Nk0_3767g:
+ movl $3767,%r15d
  jmp natk_gen
-.globl Nk0_3566
-Nk0_3566:
+.globl Nk0_3567
+Nk0_3567:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3566k
+ jge Nk0_3567k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3566k:
+Nk0_3567k:
  cmpl $95,%edx
- jg Nk0_3566t1
+ jg Nk0_3567t1
  cmpl $90,%edx
- jg Nk0_3566t2
+ jg Nk0_3567t2
  cmpl $64,%edx
- jg Nk0_3566e1
- jmp Nk0_3566e0
-Nk0_3566t2:
+ jg Nk0_3567e1
+ jmp Nk0_3567e0
+Nk0_3567t2:
  cmpl $94,%edx
- jg Nk0_3566e1
- jmp Nk0_3566e0
-Nk0_3566t1:
+ jg Nk0_3567e1
+ jmp Nk0_3567e0
+Nk0_3567t1:
  cmpl $122,%edx
- jg Nk0_3566t5
+ jg Nk0_3567t5
  cmpl $96,%edx
- jg Nk0_3566e1
- jmp Nk0_3566e0
-Nk0_3566t5:
+ jg Nk0_3567e1
+ jmp Nk0_3567e0
+Nk0_3567t5:
  cmpl $255,%edx
- jg Nk0_3566e2
-Nk0_3566e0:
- movl $720816,%esi
+ jg Nk0_3567e2
+Nk0_3567e0:
+ movl $723520,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3566e1:
- movq %rbx,1264(%r15)
+Nk0_3567e1:
+ movq %rbx,1272(%r15)
  incq %rbx
- jmp Nk0_3567
-Nk0_3566e2:
+ jmp Nk0_3568
+Nk0_3567e2:
  movl $6368,%esi
  call natk_slow
  movl $7,%r15d
  jmp natk_toint
-Nk0_3566g:
- movl $3566,%r15d
+Nk0_3567g:
+ movl $3567,%r15d
  jmp natk_gen
-.globl Nk0_3673
-Nk0_3673:
+.globl Nk0_3674
+Nk0_3674:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -2735,20 +2737,20 @@ Nk0_3673:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_3673t1
- jmp Nk0_3673e0
-Nk0_3673t1:
+ jg Nk0_3674t1
+ jmp Nk0_3674e0
+Nk0_3674t1:
  cmpl $2,%edx
- jg Nk0_3673e0
-Nk0_3673e1:
- movl 1520(%r15),%eax
- subl 1552(%r15),%eax
+ jg Nk0_3674e0
+Nk0_3674e1:
+ movl 1528(%r15),%eax
+ subl 1560(%r15),%eax
  cltq
- movq %rax,1520(%r15)
- jmp Nk0_3671
-Nk0_3673e0:
- movq 1520(%r15),%rcx
- movq 1544(%r15),%rdx
+ movq %rax,1528(%r15)
+ jmp Nk0_3672
+Nk0_3674e0:
+ movq 1528(%r15),%rcx
+ movq 1552(%r15),%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -2756,142 +2758,125 @@ Nk0_3673e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
+ movl $3675,%r15d
+ jmp natk_toint
+Nk0_3674g:
  movl $3674,%r15d
- jmp natk_toint
-Nk0_3673g:
- movl $3673,%r15d
  jmp natk_gen
-.globl Nk0_4327
-Nk0_4327:
+.globl Nk0_4384
+Nk0_4384:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4327k
+ jge Nk0_4384k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4327k:
+Nk0_4384k:
  cmpl $34,%edx
- jg Nk0_4327t1
- jmp Nk0_4327e0
-Nk0_4327t1:
+ jg Nk0_4384t1
+ jmp Nk0_4384e0
+Nk0_4384t1:
  cmpl $35,%edx
- jg Nk0_4327e0
-Nk0_4327e1:
+ jg Nk0_4384e0
+Nk0_4384e1:
  incq %rbx
- movq 2216(%r15),%rax
+ movq 2432(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_4355
-Nk0_4327e0:
- movq 2280(%r15),%rax
+ jmp Nk0_4412
+Nk0_4384e0:
+ movq 2496(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_4356
-Nk0_4327g:
- movl $4327,%r15d
+ jmp Nk0_4413
+Nk0_4384g:
+ movl $4384,%r15d
  jmp natk_gen
-.globl Nk0_95
-Nk0_95:
+.globl Nk0_96
+Nk0_96:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_95k
+ jge Nk0_96k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_95k:
+Nk0_96k:
  cmpl $109,%edx
- jg Nk0_95t1
+ jg Nk0_96t1
  cmpl $9,%edx
- jg Nk0_95t2
- jmp Nk0_95e0
-Nk0_95t2:
+ jg Nk0_96t2
+ jmp Nk0_96e0
+Nk0_96t2:
  cmpl $10,%edx
- jg Nk0_95e0
- jmp Nk0_95e1
-Nk0_95t1:
+ jg Nk0_96e0
+ jmp Nk0_96e1
+Nk0_96t1:
  cmpl $110,%edx
- jg Nk0_95t4
- jmp Nk0_95e2
-Nk0_95t4:
+ jg Nk0_96t4
+ jmp Nk0_96e2
+Nk0_96t4:
  cmpl $255,%edx
- jg Nk0_95e3
-Nk0_95e0:
+ jg Nk0_96e3
+Nk0_96e0:
  incq %rbx
- jmp Nk0_102
-Nk0_95e1:
+ jmp Nk0_103
+Nk0_96e1:
  incq %rbx
- jmp Nk0_93
-Nk0_95e2:
+ jmp Nk0_94
+Nk0_96e2:
  incq %rbx
- jmp Nk0_96
-Nk0_95e3:
- movl $103,%r15d
+ jmp Nk0_97
+Nk0_96e3:
+ movl $104,%r15d
  jmp natk_toint
-Nk0_95g:
- movl $95,%r15d
+Nk0_96g:
+ movl $96,%r15d
  jmp natk_gen
-.globl Nk0_3483
-Nk0_3483:
+.globl Nk0_3484
+Nk0_3484:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3483k
+ jge Nk0_3484k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3483k:
+Nk0_3484k:
  cmpl $10,%edx
- jg Nk0_3483t1
+ jg Nk0_3484t1
  cmpl $8,%edx
- jg Nk0_3483t2
- jmp Nk0_3483e0
-Nk0_3483t2:
+ jg Nk0_3484t2
+ jmp Nk0_3484e0
+Nk0_3484t2:
  cmpl $9,%edx
- jg Nk0_3483e0
- jmp Nk0_3483e1
-Nk0_3483t1:
+ jg Nk0_3484e0
+ jmp Nk0_3484e1
+Nk0_3484t1:
  cmpl $31,%edx
- jg Nk0_3483t4
+ jg Nk0_3484t4
  cmpl $13,%edx
- jg Nk0_3483e0
- jmp Nk0_3483e1
-Nk0_3483t4:
+ jg Nk0_3484e0
+ jmp Nk0_3484e1
+Nk0_3484t4:
  cmpl $32,%edx
- jg Nk0_3483e0
-Nk0_3483e1:
+ jg Nk0_3484e0
+Nk0_3484e1:
  incq %rbx
- jmp Nk0_3483
-Nk0_3483e0:
- movq %rbx,1016(%r15)
  jmp Nk0_3484
-Nk0_3483g:
- movl $3483,%r15d
- jmp natk_gen
-.globl Nk0_3568
-Nk0_3568:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk0_3568e0:
- movq $1,1296(%r15)
- movq 1280(%r15),%rsi
- addq $0,%rsi
- movq 1296(%r15),%rdx
- call natk_mset
- movl $3569,%esi
- call natk_push
- jmp Nk0_55
-Nk0_3568g:
- movl $3568,%r15d
+Nk0_3484e0:
+ movq %rbx,1024(%r15)
+ jmp Nk0_3485
+Nk0_3484g:
+ movl $3484,%r15d
  jmp natk_gen
 .globl Nk0_3569
 Nk0_3569:
@@ -2899,22 +2884,39 @@ Nk0_3569:
  jge Nk_to
  incq %r14
 Nk0_3569e0:
+ movq $1,1304(%r15)
+ movq 1288(%r15),%rsi
+ addq $0,%rsi
+ movq 1304(%r15),%rdx
+ call natk_mset
+ movl $3570,%esi
+ call natk_push
+ jmp Nk0_55
+Nk0_3569g:
+ movl $3569,%r15d
+ jmp natk_gen
+.globl Nk0_3570
+Nk0_3570:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk0_3570e0:
  movl $0,144(%r12)
  movl $49,%esi
  call natk_sbout
- movl $651328,%esi
+ movl $651376,%esi
  call natk_slow
  movq 200(%r15),%rsi
  addq $1,%rsi
  movq 0(%r15),%rdx
  call natk_mset
  incq %rbx
- jmp Nk0_3566
-Nk0_3569g:
- movl $3569,%r15d
+ jmp Nk0_3567
+Nk0_3570g:
+ movl $3570,%r15d
  jmp natk_gen
-.globl Nk0_3574
-Nk0_3574:
+.globl Nk0_3575
+Nk0_3575:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -2923,30 +2925,30 @@ Nk0_3574:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_3574t1
+ jg Nk0_3575t1
  cmpl $0,%edx
- jg Nk0_3574e1
- jmp Nk0_3574e0
-Nk0_3574t1:
+ jg Nk0_3575e1
+ jmp Nk0_3575e0
+Nk0_3575t1:
  cmpl $2,%edx
- jg Nk0_3574e2
-Nk0_3574e0:
- movl $720896,%esi
+ jg Nk0_3575e2
+Nk0_3575e0:
+ movl $723600,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3574e1:
- jmp Nk0_3568
-Nk0_3574e2:
+Nk0_3575e1:
+ jmp Nk0_3569
+Nk0_3575e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3574g:
- movl $3574,%r15d
+Nk0_3575g:
+ movl $3575,%r15d
  jmp natk_gen
-.globl Nk0_4355
-Nk0_4355:
+.globl Nk0_4412
+Nk0_4412:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -2955,26 +2957,26 @@ Nk0_4355:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $3,%edx
- jg Nk0_4355t1
- jmp Nk0_4355e0
-Nk0_4355t1:
+ jg Nk0_4412t1
+ jmp Nk0_4412e0
+Nk0_4412t1:
  cmpl $4,%edx
- jg Nk0_4355e2
-Nk0_4355e1:
- movq $2,2192(%r15)
- movq $0,2200(%r15)
- jmp Nk0_4316
-Nk0_4355e0:
- movq $1,2192(%r15)
- movq $0,2200(%r15)
- jmp Nk0_4316
-Nk0_4355e2:
+ jg Nk0_4412e2
+Nk0_4412e1:
+ movq $2,2408(%r15)
+ movq $0,2416(%r15)
+ jmp Nk0_4373
+Nk0_4412e0:
+ movq $1,2408(%r15)
+ movq $0,2416(%r15)
+ jmp Nk0_4373
+Nk0_4412e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4355g:
- movl $4355,%r15d
+Nk0_4412g:
+ movl $4412,%r15d
  jmp natk_gen
 .globl Nk0_1
 Nk0_1:
@@ -3019,8 +3021,8 @@ Nk0_1e1:
 Nk0_1g:
  movl $1,%r15d
  jmp natk_gen
-.globl Nk0_3660
-Nk0_3660:
+.globl Nk0_3661
+Nk0_3661:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -3029,67 +3031,25 @@ Nk0_3660:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_3660t1
+ jg Nk0_3661t1
  cmpl $0,%edx
- jg Nk0_3660e1
- jmp Nk0_3698
-Nk0_3660t1:
+ jg Nk0_3661e1
+ jmp Nk0_3699
+Nk0_3661t1:
  cmpl $2,%edx
- jg Nk0_3660e2
- jmp Nk0_3698
-Nk0_3660e0:
- jmp Nk0_3698
-Nk0_3660e1:
- jmp Nk0_3650
-Nk0_3660e2:
+ jg Nk0_3661e2
+ jmp Nk0_3699
+Nk0_3661e0:
+ jmp Nk0_3699
+Nk0_3661e1:
+ jmp Nk0_3651
+Nk0_3661e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3660g:
- movl $3660,%r15d
- jmp natk_gen
-.globl Nk0_96
-Nk0_96:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk0_96k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk0_96k:
- cmpl $98,%edx
- jg Nk0_96t1
- cmpl $9,%edx
- jg Nk0_96t2
- jmp Nk0_96e0
-Nk0_96t2:
- cmpl $10,%edx
- jg Nk0_96e0
- jmp Nk0_96e1
-Nk0_96t1:
- cmpl $99,%edx
- jg Nk0_96t4
- jmp Nk0_96e2
-Nk0_96t4:
- cmpl $255,%edx
- jg Nk0_96e3
-Nk0_96e0:
- incq %rbx
- jmp Nk0_102
-Nk0_96e1:
- incq %rbx
- jmp Nk0_93
-Nk0_96e2:
- incq %rbx
- jmp Nk0_97
-Nk0_96e3:
- movl $103,%r15d
- jmp natk_toint
-Nk0_96g:
- movl $96,%r15d
+Nk0_3661g:
+ movl $3661,%r15d
  jmp natk_gen
 .globl Nk0_97
 Nk0_97:
@@ -3102,7 +3062,7 @@ Nk0_97:
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
 Nk0_97k:
- cmpl $107,%edx
+ cmpl $98,%edx
  jg Nk0_97t1
  cmpl $9,%edx
  jg Nk0_97t2
@@ -3112,7 +3072,7 @@ Nk0_97t2:
  jg Nk0_97e0
  jmp Nk0_97e1
 Nk0_97t1:
- cmpl $108,%edx
+ cmpl $99,%edx
  jg Nk0_97t4
  jmp Nk0_97e2
 Nk0_97t4:
@@ -3120,15 +3080,15 @@ Nk0_97t4:
  jg Nk0_97e3
 Nk0_97e0:
  incq %rbx
- jmp Nk0_102
+ jmp Nk0_103
 Nk0_97e1:
  incq %rbx
- jmp Nk0_93
+ jmp Nk0_94
 Nk0_97e2:
  incq %rbx
  jmp Nk0_98
 Nk0_97e3:
- movl $103,%r15d
+ movl $104,%r15d
  jmp natk_toint
 Nk0_97g:
  movl $97,%r15d
@@ -3144,7 +3104,7 @@ Nk0_98:
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
 Nk0_98k:
- cmpl $116,%edx
+ cmpl $107,%edx
  jg Nk0_98t1
  cmpl $9,%edx
  jg Nk0_98t2
@@ -3154,7 +3114,7 @@ Nk0_98t2:
  jg Nk0_98e0
  jmp Nk0_98e1
 Nk0_98t1:
- cmpl $117,%edx
+ cmpl $108,%edx
  jg Nk0_98t4
  jmp Nk0_98e2
 Nk0_98t4:
@@ -3162,15 +3122,15 @@ Nk0_98t4:
  jg Nk0_98e3
 Nk0_98e0:
  incq %rbx
- jmp Nk0_102
+ jmp Nk0_103
 Nk0_98e1:
  incq %rbx
- jmp Nk0_93
+ jmp Nk0_94
 Nk0_98e2:
  incq %rbx
  jmp Nk0_99
 Nk0_98e3:
- movl $103,%r15d
+ movl $104,%r15d
  jmp natk_toint
 Nk0_98g:
  movl $98,%r15d
@@ -3186,7 +3146,7 @@ Nk0_99:
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
 Nk0_99k:
- cmpl $99,%edx
+ cmpl $116,%edx
  jg Nk0_99t1
  cmpl $9,%edx
  jg Nk0_99t2
@@ -3196,7 +3156,7 @@ Nk0_99t2:
  jg Nk0_99e0
  jmp Nk0_99e1
 Nk0_99t1:
- cmpl $100,%edx
+ cmpl $117,%edx
  jg Nk0_99t4
  jmp Nk0_99e2
 Nk0_99t4:
@@ -3204,15 +3164,15 @@ Nk0_99t4:
  jg Nk0_99e3
 Nk0_99e0:
  incq %rbx
- jmp Nk0_102
+ jmp Nk0_103
 Nk0_99e1:
  incq %rbx
- jmp Nk0_93
+ jmp Nk0_94
 Nk0_99e2:
  incq %rbx
  jmp Nk0_100
 Nk0_99e3:
- movl $103,%r15d
+ movl $104,%r15d
  jmp natk_toint
 Nk0_99g:
  movl $99,%r15d
@@ -3228,7 +3188,7 @@ Nk0_100:
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
 Nk0_100k:
- cmpl $100,%edx
+ cmpl $99,%edx
  jg Nk0_100t1
  cmpl $9,%edx
  jg Nk0_100t2
@@ -3238,7 +3198,7 @@ Nk0_100t2:
  jg Nk0_100e0
  jmp Nk0_100e1
 Nk0_100t1:
- cmpl $101,%edx
+ cmpl $100,%edx
  jg Nk0_100t4
  jmp Nk0_100e2
 Nk0_100t4:
@@ -3246,37 +3206,60 @@ Nk0_100t4:
  jg Nk0_100e3
 Nk0_100e0:
  incq %rbx
- jmp Nk0_102
+ jmp Nk0_103
 Nk0_100e1:
  incq %rbx
- jmp Nk0_93
+ jmp Nk0_94
 Nk0_100e2:
  incq %rbx
  jmp Nk0_101
 Nk0_100e3:
- movl $103,%r15d
+ movl $104,%r15d
  jmp natk_toint
 Nk0_100g:
  movl $100,%r15d
  jmp natk_gen
-.globl Nk0_107
-Nk0_107:
+.globl Nk0_101
+Nk0_101:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_107e0:
- movq 640(%r15),%rcx
- movq $0,%rdx
- xorl %eax,%eax
- xorl %edi,%edi
- cmpq %rdx,%rcx
- setge %al
- setg %dil
- addq %rdi,%rax
- movq %rax,56(%r12)
- jmp Nk0_141
-Nk0_107g:
- movl $107,%r15d
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk0_101k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk0_101k:
+ cmpl $100,%edx
+ jg Nk0_101t1
+ cmpl $9,%edx
+ jg Nk0_101t2
+ jmp Nk0_101e0
+Nk0_101t2:
+ cmpl $10,%edx
+ jg Nk0_101e0
+ jmp Nk0_101e1
+Nk0_101t1:
+ cmpl $101,%edx
+ jg Nk0_101t4
+ jmp Nk0_101e2
+Nk0_101t4:
+ cmpl $255,%edx
+ jg Nk0_101e3
+Nk0_101e0:
+ incq %rbx
+ jmp Nk0_103
+Nk0_101e1:
+ incq %rbx
+ jmp Nk0_94
+Nk0_101e2:
+ incq %rbx
+ jmp Nk0_102
+Nk0_101e3:
+ movl $104,%r15d
+ jmp natk_toint
+Nk0_101g:
+ movl $101,%r15d
  jmp natk_gen
 .globl Nk0_108
 Nk0_108:
@@ -3284,10 +3267,8 @@ Nk0_108:
  jge Nk_to
  incq %r14
 Nk0_108e0:
- movl $14288,%esi
- call natk_slow
- movq 688(%r15),%rcx
- movq $47,%rdx
+ movq 648(%r15),%rcx
+ movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -3299,44 +3280,26 @@ Nk0_108e0:
 Nk0_108g:
  movl $108,%r15d
  jmp natk_gen
-.globl Nk0_141
-Nk0_141:
+.globl Nk0_109
+Nk0_109:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $1,%edx
- jg Nk0_141t1
- cmpl $0,%edx
- jg Nk0_141e1
- jmp Nk0_141e0
-Nk0_141t1:
- cmpl $2,%edx
- jg Nk0_141e2
-Nk0_141e0:
- movl $16944,%esi
+Nk0_109e0:
+ movl $14336,%esi
  call natk_slow
+ movq 696(%r15),%rcx
+ movq $47,%rdx
  xorl %eax,%eax
- cmpq 24(%rbp),%rbx
- jge Nz0
- movq 0(%rbp),%rdx
- movzbl (%rdx,%rbx),%eax
-Nz0:
- movq %rax,688(%r15)
- jmp Nk0_108
-Nk0_141e1:
- movl $121,%r15d
- jmp natk_toint
-Nk0_141e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
-Nk0_141g:
- movl $141,%r15d
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_143
+Nk0_109g:
+ movl $109,%r15d
  jmp natk_gen
 .globl Nk0_142
 Nk0_142:
@@ -3356,27 +3319,29 @@ Nk0_142t1:
  cmpl $2,%edx
  jg Nk0_142e2
 Nk0_142e0:
- movq $0,712(%r15)
- movl $17048,%esi
+ movl $16992,%esi
  call natk_slow
- movl $110,%r15d
- jmp natk_toint
+ xorl %eax,%eax
+ cmpq 24(%rbp),%rbx
+ jge Nz0
+ movq 0(%rbp),%rdx
+ movzbl (%rdx,%rbx),%eax
+Nz0:
+ movq %rax,696(%r15)
+ jmp Nk0_109
 Nk0_142e1:
- movl $0,144(%r12)
- movq $1,720(%r15)
- movl $143,%esi
- call natk_push
- jmp Nk0_3618
+ movl $122,%r15d
+ jmp natk_toint
 Nk0_142e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_142g:
  movl $142,%r15d
  jmp natk_gen
-.globl Nk0_4008
-Nk0_4008:
+.globl Nk0_143
+Nk0_143:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -3385,36 +3350,73 @@ Nk0_4008:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4008t1
+ jg Nk0_143t1
  cmpl $0,%edx
- jg Nk0_4008e1
- jmp Nk0_4008e0
-Nk0_4008t1:
+ jg Nk0_143e1
+ jmp Nk0_143e0
+Nk0_143t1:
  cmpl $2,%edx
- jg Nk0_4008e2
-Nk0_4008e0:
+ jg Nk0_143e2
+Nk0_143e0:
+ movq $0,720(%r15)
+ movl $17096,%esi
+ call natk_slow
+ movl $111,%r15d
+ jmp natk_toint
+Nk0_143e1:
+ movl $0,144(%r12)
+ movq $1,728(%r15)
+ movl $144,%esi
+ call natk_push
+ jmp Nk0_3619
+Nk0_143e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_143g:
+ movl $143,%r15d
+ jmp natk_gen
+.globl Nk0_4065
+Nk0_4065:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $1,%edx
+ jg Nk0_4065t1
+ cmpl $0,%edx
+ jg Nk0_4065e1
+ jmp Nk0_4065e0
+Nk0_4065t1:
+ cmpl $2,%edx
+ jg Nk0_4065e2
+Nk0_4065e0:
  incq %rbx
- jmp Nk0_3713
-Nk0_4008e1:
- movq 1216(%r15),%rsi
+ jmp Nk0_3770
+Nk0_4065e1:
+ movq 1224(%r15),%rsi
  addq $22,%rsi
  call natk_mget
- movq %rax,568(%r15)
+ movq %rax,576(%r15)
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_4009
-Nk0_4008e2:
+ jmp Nk0_4066
+Nk0_4065e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4008g:
- movl $4008,%r15d
+Nk0_4065g:
+ movl $4065,%r15d
  jmp natk_gen
-.globl Nk0_4009
-Nk0_4009:
+.globl Nk0_4066
+Nk0_4066:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -3423,20 +3425,20 @@ Nk0_4009:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_4009t1
- jmp Nk0_4009e0
-Nk0_4009t1:
+ jg Nk0_4066t1
+ jmp Nk0_4066e0
+Nk0_4066t1:
  cmpl $1,%edx
- jg Nk0_4009e2
-Nk0_4009e1:
- movq 1216(%r15),%rsi
+ jg Nk0_4066e2
+Nk0_4066e1:
+ movq 1224(%r15),%rsi
  addq $8,%rsi
  call natk_mget
- movq %rax,1728(%r15)
+ movq %rax,1944(%r15)
  subl $1,%eax
  cltq
- movq %rax,1728(%r15)
- movq 1744(%r15),%rcx
+ movq %rax,1944(%r15)
+ movq 1960(%r15),%rcx
  movq %rax,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -3445,28 +3447,28 @@ Nk0_4009e1:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- movl $4010,%r15d
+ movl $4067,%r15d
  jmp natk_toint
-Nk0_4009e0:
- movq %rbx,520(%r15)
- movl $668584,%esi
+Nk0_4066e0:
+ movq %rbx,528(%r15)
+ movl $671288,%esi
  call natk_slow
- movl $668608,%esi
+ movl $671312,%esi
  call natk_slow
- movl 1760(%r15),%eax
- addl 1744(%r15),%eax
+ movl 1976(%r15),%eax
+ addl 1960(%r15),%eax
  cltq
  movq %rax,8(%r15)
  movq %rax,%rsi
  addq $9,%rsi
- movq 1984(%r15),%rdx
+ movq 2200(%r15),%rdx
  call natk_mset
- movl 1744(%r15),%eax
+ movl 1960(%r15),%eax
  addl $1,%eax
  cltq
- movq %rax,1744(%r15)
+ movq %rax,1960(%r15)
  incq %rbx
- movq 1744(%r15),%rcx
+ movq 1960(%r15),%rcx
  movq $12,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -3475,17 +3477,17 @@ Nk0_4009e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_4011
-Nk0_4009e2:
+ jmp Nk0_4068
+Nk0_4066e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4009g:
- movl $4009,%r15d
+Nk0_4066g:
+ movl $4066,%r15d
  jmp natk_gen
-.globl Nk0_4011
-Nk0_4011:
+.globl Nk0_4068
+Nk0_4068:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -3494,56 +3496,27 @@ Nk0_4011:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_4011t1
- jmp Nk0_4011e0
-Nk0_4011t1:
+ jg Nk0_4068t1
+ jmp Nk0_4068e0
+Nk0_4068t1:
  cmpl $2,%edx
- jg Nk0_4011e2
-Nk0_4011e1:
- movl $733824,%esi
+ jg Nk0_4068e2
+Nk0_4068e1:
+ movl $736560,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4011e0:
- movq %rbx,1976(%r15)
+Nk0_4068e0:
+ movq %rbx,2192(%r15)
  movl $0,144(%r12)
- jmp Nk0_3713
-Nk0_4011e2:
+ jmp Nk0_3770
+Nk0_4068e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4011g:
- movl $4011,%r15d
- jmp natk_gen
-.globl Nk0_3518
-Nk0_3518:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $0,%edx
- jg Nk0_3518t1
- jmp Nk0_3518e0
-Nk0_3518t1:
- cmpl $1,%edx
- jg Nk0_3518e2
-Nk0_3518e1:
- movq 936(%r15),%rbx
- jmp Nk0_3483
-Nk0_3518e0:
- movq 440(%r15),%rbx
- jmp Nk0_3476
-Nk0_3518e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
-Nk0_3518g:
- movl $3518,%r15d
+Nk0_4068g:
+ movl $4068,%r15d
  jmp natk_gen
 .globl Nk0_3519
 Nk0_3519:
@@ -3554,33 +3527,22 @@ Nk0_3519:
  movl $256,%eax
  cmpq %rax,%rdx
  cmova %rax,%rdx
- cmpl $1,%edx
- jg Nk0_3519t1
  cmpl $0,%edx
- jg Nk0_3519e1
+ jg Nk0_3519t1
  jmp Nk0_3519e0
 Nk0_3519t1:
- cmpl $2,%edx
+ cmpl $1,%edx
  jg Nk0_3519e2
-Nk0_3519e0:
- movq 0(%r15),%rcx
- movq 40(%r15),%rdx
- xorl %eax,%eax
- xorl %edi,%edi
- cmpq %rdx,%rcx
- setge %al
- setg %dil
- addq %rdi,%rax
- movq %rax,56(%r12)
- jmp Nk0_3520
 Nk0_3519e1:
- movq $0,416(%r15)
- movl $65,%r15d
- jmp natk_toint
+ movq 944(%r15),%rbx
+ jmp Nk0_3484
+Nk0_3519e0:
+ movq 440(%r15),%rbx
+ jmp Nk0_3477
 Nk0_3519e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_3519g:
  movl $3519,%r15d
@@ -3603,116 +3565,156 @@ Nk0_3520t1:
  cmpl $2,%edx
  jg Nk0_3520e2
 Nk0_3520e0:
- movq $0,1096(%r15)
- movq 440(%r15),%rbx
- jmp Nk0_3476
+ movq 0(%r15),%rcx
+ movq 40(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_3521
 Nk0_3520e1:
- movq $1,416(%r15)
+ movq $0,416(%r15)
  movl $65,%r15d
  jmp natk_toint
 Nk0_3520e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_3520g:
  movl $3520,%r15d
  jmp natk_gen
-.globl Nk0_3740
-Nk0_3740:
+.globl Nk0_3521
+Nk0_3521:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $1,%edx
+ jg Nk0_3521t1
+ cmpl $0,%edx
+ jg Nk0_3521e1
+ jmp Nk0_3521e0
+Nk0_3521t1:
+ cmpl $2,%edx
+ jg Nk0_3521e2
+Nk0_3521e0:
+ movq $0,1104(%r15)
+ movq 440(%r15),%rbx
+ jmp Nk0_3477
+Nk0_3521e1:
+ movq $1,416(%r15)
+ movl $65,%r15d
+ jmp natk_toint
+Nk0_3521e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_3521g:
+ movl $3521,%r15d
+ jmp natk_gen
+.globl Nk0_3797
+Nk0_3797:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3740k
+ jge Nk0_3797k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3740k:
+Nk0_3797k:
  cmpl $45,%edx
- jg Nk0_3740t1
+ jg Nk0_3797t1
  cmpl $44,%edx
- jg Nk0_3740e1
- jmp Nk0_3722
-Nk0_3740t1:
+ jg Nk0_3797e1
+ jmp Nk0_3779
+Nk0_3797t1:
  cmpl $60,%edx
- jg Nk0_3740t3
- jmp Nk0_3722
-Nk0_3740t3:
+ jg Nk0_3797t3
+ jmp Nk0_3779
+Nk0_3797t3:
  cmpl $62,%edx
- jg Nk0_3740e0
-Nk0_3740e1:
+ jg Nk0_3797e0
+Nk0_3797e1:
  call natk_copyt
  incq %rbx
- jmp Nk0_3722
-Nk0_3740e0:
- jmp Nk0_3722
-Nk0_3740g:
- movl $3740,%r15d
+ jmp Nk0_3779
+Nk0_3797e0:
+ jmp Nk0_3779
+Nk0_3797g:
+ movl $3797,%r15d
  jmp natk_gen
-.globl Nk0_4330
-Nk0_4330:
+.globl Nk0_4387
+Nk0_4387:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4330k
+ jge Nk0_4387k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4330k:
+Nk0_4387k:
  cmpl $91,%edx
- jg Nk0_4330t1
+ jg Nk0_4387t1
  cmpl $57,%edx
- jg Nk0_4330t2
+ jg Nk0_4387t2
  cmpl $47,%edx
- jg Nk0_4330e1
- jmp Nk0_4330e0
-Nk0_4330t2:
+ jg Nk0_4387e1
+ jmp Nk0_4387e0
+Nk0_4387t2:
  cmpl $64,%edx
- jg Nk0_4330t4
- jmp Nk0_4330e0
-Nk0_4330t4:
+ jg Nk0_4387t4
+ jmp Nk0_4387e0
+Nk0_4387t4:
  cmpl $90,%edx
- jg Nk0_4330e0
- jmp Nk0_4330e1
-Nk0_4330t1:
+ jg Nk0_4387e0
+ jmp Nk0_4387e1
+Nk0_4387t1:
  cmpl $95,%edx
- jg Nk0_4330t6
+ jg Nk0_4387t6
  cmpl $92,%edx
- jg Nk0_4330t7
- jmp Nk0_4330e2
-Nk0_4330t7:
+ jg Nk0_4387t7
+ jmp Nk0_4387e2
+Nk0_4387t7:
  cmpl $94,%edx
- jg Nk0_4330e1
- jmp Nk0_4330e0
-Nk0_4330t6:
+ jg Nk0_4387e1
+ jmp Nk0_4387e0
+Nk0_4387t6:
  cmpl $96,%edx
- jg Nk0_4330t9
- jmp Nk0_4330e0
-Nk0_4330t9:
+ jg Nk0_4387t9
+ jmp Nk0_4387e0
+Nk0_4387t9:
  cmpl $122,%edx
- jg Nk0_4330e0
-Nk0_4330e1:
+ jg Nk0_4387e0
+Nk0_4387e1:
  incq %rbx
- jmp Nk0_4330
-Nk0_4330e0:
- movq %rbx,2232(%r15)
- movq 992(%r15),%rax
+ jmp Nk0_4387
+Nk0_4387e0:
+ movq %rbx,2448(%r15)
+ movq 1000(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_4124
-Nk0_4330e2:
- movq %rbx,960(%r15)
- movq $21,968(%r15)
- movq $0,976(%r15)
+ jmp Nk0_4181
+Nk0_4387e2:
+ movq %rbx,968(%r15)
+ movq $21,976(%r15)
+ movq $0,984(%r15)
  incq %rbx
- movl $3770,%r15d
+ movl $3827,%r15d
  jmp natk_toint
-Nk0_4330g:
- movl $4330,%r15d
+Nk0_4387g:
+ movl $4387,%r15d
  jmp natk_gen
 .globl Nk0_64
 Nk0_64:
@@ -3740,107 +3742,107 @@ Nk0_64e0:
 Nk0_64e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_64g:
  movl $64,%r15d
  jmp natk_gen
-.globl Nk0_4001
-Nk0_4001:
+.globl Nk0_4058
+Nk0_4058:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4001k
+ jge Nk0_4058k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4001k:
+Nk0_4058k:
  cmpl $43,%edx
- jg Nk0_4001t1
+ jg Nk0_4058t1
  cmpl $42,%edx
- jg Nk0_4001e1
- jmp Nk0_4000
-Nk0_4001t1:
+ jg Nk0_4058e1
+ jmp Nk0_4057
+Nk0_4058t1:
  cmpl $44,%edx
- jg Nk0_4001t3
- jmp Nk0_4000
-Nk0_4001t3:
+ jg Nk0_4058t3
+ jmp Nk0_4057
+Nk0_4058t3:
  cmpl $45,%edx
- jg Nk0_4001e0
-Nk0_4001e1:
+ jg Nk0_4058e0
+Nk0_4058e1:
  call natk_copyt
  incq %rbx
- jmp Nk0_4000
-Nk0_4001e0:
- jmp Nk0_4000
-Nk0_4001g:
- movl $4001,%r15d
+ jmp Nk0_4057
+Nk0_4058e0:
+ jmp Nk0_4057
+Nk0_4058g:
+ movl $4058,%r15d
  jmp natk_gen
-.globl Nk0_4310
-Nk0_4310:
+.globl Nk0_4367
+Nk0_4367:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_4310k
+ jge Nk0_4367k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_4310k:
+Nk0_4367k:
  cmpl $91,%edx
- jg Nk0_4310t1
+ jg Nk0_4367t1
  cmpl $57,%edx
- jg Nk0_4310t2
+ jg Nk0_4367t2
  cmpl $47,%edx
- jg Nk0_4310e1
- jmp Nk0_4310e0
-Nk0_4310t2:
+ jg Nk0_4367e1
+ jmp Nk0_4367e0
+Nk0_4367t2:
  cmpl $64,%edx
- jg Nk0_4310t4
- jmp Nk0_4310e0
-Nk0_4310t4:
+ jg Nk0_4367t4
+ jmp Nk0_4367e0
+Nk0_4367t4:
  cmpl $90,%edx
- jg Nk0_4310e0
- jmp Nk0_4310e1
-Nk0_4310t1:
+ jg Nk0_4367e0
+ jmp Nk0_4367e1
+Nk0_4367t1:
  cmpl $95,%edx
- jg Nk0_4310t6
+ jg Nk0_4367t6
  cmpl $92,%edx
- jg Nk0_4310t7
- jmp Nk0_4310e2
-Nk0_4310t7:
+ jg Nk0_4367t7
+ jmp Nk0_4367e2
+Nk0_4367t7:
  cmpl $94,%edx
- jg Nk0_4310e1
- jmp Nk0_4310e0
-Nk0_4310t6:
+ jg Nk0_4367e1
+ jmp Nk0_4367e0
+Nk0_4367t6:
  cmpl $96,%edx
- jg Nk0_4310t9
- jmp Nk0_4310e0
-Nk0_4310t9:
+ jg Nk0_4367t9
+ jmp Nk0_4367e0
+Nk0_4367t9:
  cmpl $122,%edx
- jg Nk0_4310e0
-Nk0_4310e1:
- movq $0,2192(%r15)
- movq $0,2200(%r15)
- jmp Nk0_4311
-Nk0_4310e0:
- movl $735168,%esi
+ jg Nk0_4367e0
+Nk0_4367e1:
+ movq $0,2408(%r15)
+ movq $0,2416(%r15)
+ jmp Nk0_4368
+Nk0_4367e0:
+ movl $737904,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4310e2:
- movq %rbx,960(%r15)
- movq $23,968(%r15)
- movq $0,976(%r15)
+Nk0_4367e2:
+ movq %rbx,968(%r15)
+ movq $23,976(%r15)
+ movq $0,984(%r15)
  incq %rbx
- movl $3770,%r15d
+ movl $3827,%r15d
  jmp natk_toint
-Nk0_4310g:
- movl $4310,%r15d
+Nk0_4367g:
+ movl $4367,%r15d
  jmp natk_gen
-.globl Nk0_4366
-Nk0_4366:
+.globl Nk0_4423
+Nk0_4423:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -3849,29 +3851,29 @@ Nk0_4366:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4366t1
+ jg Nk0_4423t1
  cmpl $0,%edx
- jg Nk0_4366e1
- jmp Nk0_4366e0
-Nk0_4366t1:
+ jg Nk0_4423e1
+ jmp Nk0_4423e0
+Nk0_4423t1:
  cmpl $2,%edx
- jg Nk0_4366e0
-Nk0_4366e2:
- movq $0,2192(%r15)
- movq $0,2200(%r15)
- jmp Nk0_4311
-Nk0_4366e0:
- movl $735520,%esi
+ jg Nk0_4423e0
+Nk0_4423e2:
+ movq $0,2408(%r15)
+ movq $0,2416(%r15)
+ jmp Nk0_4368
+Nk0_4423e0:
+ movl $738256,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4366e1:
- jmp Nk0_4310
-Nk0_4366g:
- movl $4366,%r15d
+Nk0_4423e1:
+ jmp Nk0_4367
+Nk0_4423g:
+ movl $4423,%r15d
  jmp natk_gen
-.globl Nk0_4367
-Nk0_4367:
+.globl Nk0_4424
+Nk0_4424:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -3880,57 +3882,57 @@ Nk0_4367:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_4367t1
- jmp Nk0_4367e0
-Nk0_4367t1:
+ jg Nk0_4424t1
+ jmp Nk0_4424e0
+Nk0_4424t1:
  cmpl $2,%edx
- jg Nk0_4367e0
-Nk0_4367e1:
- movq $0,2192(%r15)
- movq $0,2200(%r15)
- movl $719224,%esi
+ jg Nk0_4424e0
+Nk0_4424e1:
+ movq $0,2408(%r15)
+ movq $0,2416(%r15)
+ movl $721928,%esi
  call natk_slow
- movq $1,2216(%r15)
- jmp Nk0_4316
-Nk0_4367e0:
- movl $735536,%esi
+ movq $1,2432(%r15)
+ jmp Nk0_4373
+Nk0_4424e0:
+ movl $738272,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4367g:
- movl $4367,%r15d
+Nk0_4424g:
+ movl $4424,%r15d
  jmp natk_gen
-.globl Nk0_109
-Nk0_109:
+.globl Nk0_110
+Nk0_110:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_109e0:
- movq 696(%r15),%rax
+Nk0_110e0:
+ movq 704(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- jmp Nk0_144
-Nk0_109g:
- movl $109,%r15d
+ jmp Nk0_145
+Nk0_110g:
+ movl $110,%r15d
  jmp natk_gen
-.globl Nk0_119
-Nk0_119:
+.globl Nk0_120
+Nk0_120:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_119e0:
- movl $15376,%esi
+Nk0_120e0:
+ movl $15424,%esi
  call natk_slow
- movl 768(%r15),%eax
+ movl 776(%r15),%eax
  addl $74000000,%eax
  cltq
- movq %rax,648(%r15)
+ movq %rax,656(%r15)
  movq %rax,%rsi
  addq $0,%rsi
  call natk_mget
- movq %rax,776(%r15)
+ movq %rax,784(%r15)
  movq %rax,%rcx
  movq $0,%rdx
  xorl %eax,%eax
@@ -3940,71 +3942,71 @@ Nk0_119e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_150
-Nk0_119g:
- movl $119,%r15d
- jmp natk_gen
-.globl Nk0_120
-Nk0_120:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk0_120e0:
- jmp Nk0_122
+ jmp Nk0_151
 Nk0_120g:
  movl $120,%r15d
  jmp natk_gen
-.globl Nk0_124
-Nk0_124:
+.globl Nk0_121
+Nk0_121:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk0_121e0:
+ jmp Nk0_123
+Nk0_121g:
+ movl $121,%r15d
+ jmp natk_gen
+.globl Nk0_125
+Nk0_125:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_124k
+ jge Nk0_125k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_124k:
+Nk0_125k:
  cmpl $110,%edx
- jg Nk0_124t1
+ jg Nk0_125t1
  cmpl $109,%edx
- jg Nk0_124e1
- jmp Nk0_132
-Nk0_124t1:
+ jg Nk0_125e1
+ jmp Nk0_133
+Nk0_125t1:
  cmpl $255,%edx
- jg Nk0_124e2
- jmp Nk0_132
-Nk0_124e0:
- jmp Nk0_132
-Nk0_124e1:
+ jg Nk0_125e2
+ jmp Nk0_133
+Nk0_125e0:
+ jmp Nk0_133
+Nk0_125e1:
  incq %rbx
- movl $125,%r15d
+ movl $126,%r15d
  jmp natk_toint
-Nk0_124e2:
- jmp Nk0_134
-Nk0_124g:
- movl $124,%r15d
+Nk0_125e2:
+ jmp Nk0_135
+Nk0_125g:
+ movl $125,%r15d
  jmp natk_gen
-.globl Nk0_134
-Nk0_134:
+.globl Nk0_135
+Nk0_135:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_134e0:
- movl $15776,%esi
+Nk0_135e0:
+ movl $15824,%esi
  call natk_slow
- movl 616(%r15),%eax
+ movl 624(%r15),%eax
  subl $1,%eax
  cltq
- movq %rax,616(%r15)
+ movq %rax,624(%r15)
  addl $75000000,%eax
  cltq
- movq %rax,648(%r15)
+ movq %rax,656(%r15)
  movq %rax,%rsi
  addq $0,%rsi
  call natk_mget
- movq %rax,640(%r15)
- movq 616(%r15),%rcx
+ movq %rax,648(%r15)
+ movq 624(%r15),%rcx
  movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -4013,80 +4015,22 @@ Nk0_134e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_155
-Nk0_134g:
- movl $134,%r15d
- jmp natk_gen
-.globl Nk0_143
-Nk0_143:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk0_143e0:
- movl $15320,%esi
- call natk_slow
- movl $15336,%esi
- call natk_slow
- movq 696(%r15),%rcx
- movq $0,%rdx
- xorl %eax,%eax
- xorl %edi,%edi
- cmpq %rdx,%rcx
- setge %al
- setg %dil
- addq %rdi,%rax
- movq %rax,56(%r12)
- jmp Nk0_109
-Nk0_143g:
- movl $143,%r15d
+ jmp Nk0_156
+Nk0_135g:
+ movl $135,%r15d
  jmp natk_gen
 .globl Nk0_144
 Nk0_144:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $0,%edx
- jg Nk0_144e1
 Nk0_144e0:
- movl $114,%r15d
- jmp natk_toint
-Nk0_144e1:
- jmp Nk0_119
-Nk0_144g:
- movl $144,%r15d
- jmp natk_gen
-.globl Nk0_150
-Nk0_150:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $1,%edx
- jg Nk0_150t1
- cmpl $0,%edx
- jg Nk0_150e1
- jmp Nk0_150e0
-Nk0_150t1:
- cmpl $2,%edx
- jg Nk0_150e2
-Nk0_150e0:
- movq 616(%r15),%rax
- movl $256,%ecx
- cmpq %rcx,%rax
- cmova %rcx,%rax
- movq %rax,56(%r12)
- movl $153,%r15d
- jmp natk_toint
-Nk0_150e1:
- movq 624(%r15),%rcx
- movq $64,%rdx
+ movl $15368,%esi
+ call natk_slow
+ movl $15384,%esi
+ call natk_slow
+ movq 704(%r15),%rcx
+ movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -4094,14 +4038,28 @@ Nk0_150e1:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_151
-Nk0_150e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
+ jmp Nk0_110
+Nk0_144g:
+ movl $144,%r15d
+ jmp natk_gen
+.globl Nk0_145
+Nk0_145:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_145e1
+Nk0_145e0:
+ movl $115,%r15d
  jmp natk_toint
-Nk0_150g:
- movl $150,%r15d
+Nk0_145e1:
+ jmp Nk0_120
+Nk0_145g:
+ movl $145,%r15d
  jmp natk_gen
 .globl Nk0_151
 Nk0_151:
@@ -4112,24 +4070,25 @@ Nk0_151:
  movl $256,%eax
  cmpq %rax,%rdx
  cmova %rax,%rdx
- cmpl $0,%edx
+ cmpl $1,%edx
  jg Nk0_151t1
+ cmpl $0,%edx
+ jg Nk0_151e1
  jmp Nk0_151e0
 Nk0_151t1:
  cmpl $2,%edx
  jg Nk0_151e2
-Nk0_151e1:
- movl $121,%r15d
- jmp natk_toint
 Nk0_151e0:
- movl $17176,%esi
- call natk_slow
- movl 632(%r15),%eax
- addl 808(%r15),%eax
- cltq
- movq %rax,632(%r15)
- movq %rax,%rcx
- movq $1048576,%rdx
+ movq 624(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ movl $154,%r15d
+ jmp natk_toint
+Nk0_151e1:
+ movq 632(%r15),%rcx
+ movq $64,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
  cmpq %rdx,%rcx
@@ -4141,7 +4100,7 @@ Nk0_151e0:
 Nk0_151e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_151g:
  movl $151,%r15d
@@ -4162,50 +4121,93 @@ Nk0_152t1:
  cmpl $2,%edx
  jg Nk0_152e2
 Nk0_152e1:
- movl $121,%r15d
+ movl $122,%r15d
  jmp natk_toint
 Nk0_152e0:
- movq $1,776(%r15)
- movq 648(%r15),%rsi
- addq $0,%rsi
- movq 776(%r15),%rdx
- call natk_mset
- movl 624(%r15),%eax
- addl $1,%eax
- cltq
- movq %rax,624(%r15)
- movl 632(%r15),%eax
- addl $1,%eax
- cltq
- movq %rax,632(%r15)
- movl $17400,%esi
+ movl $17224,%esi
  call natk_slow
- movl 616(%r15),%eax
- addl $1,%eax
+ movl 640(%r15),%eax
+ addl 816(%r15),%eax
  cltq
- movq %rax,616(%r15)
- addl $75000000,%eax
- cltq
- movq %rax,648(%r15)
- movq %rax,%rsi
- addq $0,%rsi
- movq 816(%r15),%rdx
- call natk_mset
- movq 816(%r15),%rax
  movq %rax,640(%r15)
- movl $17552,%esi
- call natk_slow
- jmp Nk0_120
+ movq %rax,%rcx
+ movq $1048576,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_153
 Nk0_152e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_152g:
  movl $152,%r15d
  jmp natk_gen
-.globl Nk0_155
-Nk0_155:
+.globl Nk0_153
+Nk0_153:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_153t1
+ jmp Nk0_153e0
+Nk0_153t1:
+ cmpl $2,%edx
+ jg Nk0_153e2
+Nk0_153e1:
+ movl $122,%r15d
+ jmp natk_toint
+Nk0_153e0:
+ movq $1,784(%r15)
+ movq 656(%r15),%rsi
+ addq $0,%rsi
+ movq 784(%r15),%rdx
+ call natk_mset
+ movl 632(%r15),%eax
+ addl $1,%eax
+ cltq
+ movq %rax,632(%r15)
+ movl 640(%r15),%eax
+ addl $1,%eax
+ cltq
+ movq %rax,640(%r15)
+ movl $17448,%esi
+ call natk_slow
+ movl 624(%r15),%eax
+ addl $1,%eax
+ cltq
+ movq %rax,624(%r15)
+ addl $75000000,%eax
+ cltq
+ movq %rax,656(%r15)
+ movq %rax,%rsi
+ addq $0,%rsi
+ movq 824(%r15),%rdx
+ call natk_mset
+ movq 824(%r15),%rax
+ movq %rax,648(%r15)
+ movl $17600,%esi
+ call natk_slow
+ jmp Nk0_121
+Nk0_153e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_153g:
+ movl $153,%r15d
+ jmp natk_gen
+.globl Nk0_156
+Nk0_156:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -4214,37 +4216,37 @@ Nk0_155:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_155t1
+ jg Nk0_156t1
  cmpl $0,%edx
- jg Nk0_155e1
- jmp Nk0_132
-Nk0_155t1:
+ jg Nk0_156e1
+ jmp Nk0_133
+Nk0_156t1:
  cmpl $2,%edx
- jg Nk0_155e2
- jmp Nk0_132
-Nk0_155e0:
- jmp Nk0_132
-Nk0_155e1:
- jmp Nk0_102
-Nk0_155e2:
+ jg Nk0_156e2
+ jmp Nk0_133
+Nk0_156e0:
+ jmp Nk0_133
+Nk0_156e1:
+ jmp Nk0_103
+Nk0_156e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_155g:
- movl $155,%r15d
+Nk0_156g:
+ movl $156,%r15d
  jmp natk_gen
-.globl Nk0_3629
-Nk0_3629:
+.globl Nk0_3630
+Nk0_3630:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3629e0:
- movl $654480,%esi
+Nk0_3630e0:
+ movl $654528,%esi
  call natk_slow
- movl $654504,%esi
+ movl $654552,%esi
  call natk_slow
- movq 1416(%r15),%rcx
+ movq 1424(%r15),%rcx
  movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -4253,12 +4255,12 @@ Nk0_3629e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_3660
-Nk0_3629g:
- movl $3629,%r15d
+ jmp Nk0_3661
+Nk0_3630g:
+ movl $3630,%r15d
  jmp natk_gen
-.globl Nk0_3690
-Nk0_3690:
+.globl Nk0_3691
+Nk0_3691:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -4267,151 +4269,151 @@ Nk0_3690:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_3690t1
+ jg Nk0_3691t1
  cmpl $0,%edx
- jg Nk0_3690e1
- jmp Nk0_3690e0
-Nk0_3690t1:
+ jg Nk0_3691e1
+ jmp Nk0_3691e0
+Nk0_3691t1:
  cmpl $2,%edx
- jg Nk0_3690e2
-Nk0_3690e0:
- movq $2,720(%r15)
- movl $3629,%esi
+ jg Nk0_3691e2
+Nk0_3691e0:
+ movq $2,728(%r15)
+ movl $3630,%esi
  call natk_push
- jmp Nk0_3618
-Nk0_3690e1:
- movq $1,720(%r15)
- movl $3629,%esi
+ jmp Nk0_3619
+Nk0_3691e1:
+ movq $1,728(%r15)
+ movl $3630,%esi
  call natk_push
- jmp Nk0_3618
-Nk0_3690e2:
+ jmp Nk0_3619
+Nk0_3691e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_3690g:
- movl $3690,%r15d
+Nk0_3691g:
+ movl $3691,%r15d
  jmp natk_gen
-.globl Nk0_3741
-Nk0_3741:
+.globl Nk0_3798
+Nk0_3798:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3741k
+ jge Nk0_3798k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3741k:
+Nk0_3798k:
  cmpl $43,%edx
- jg Nk0_3741t1
+ jg Nk0_3798t1
  cmpl $42,%edx
- jg Nk0_3741e1
- jmp Nk0_3722
-Nk0_3741t1:
+ jg Nk0_3798e1
+ jmp Nk0_3779
+Nk0_3798t1:
  cmpl $60,%edx
- jg Nk0_3741t3
- jmp Nk0_3722
-Nk0_3741t3:
+ jg Nk0_3798t3
+ jmp Nk0_3779
+Nk0_3798t3:
  cmpl $61,%edx
- jg Nk0_3741e0
-Nk0_3741e1:
+ jg Nk0_3798e0
+Nk0_3798e1:
  call natk_copyt
  incq %rbx
- jmp Nk0_3722
-Nk0_3741e0:
- jmp Nk0_3722
-Nk0_3741g:
- movl $3741,%r15d
+ jmp Nk0_3779
+Nk0_3798e0:
+ jmp Nk0_3779
+Nk0_3798g:
+ movl $3798,%r15d
  jmp natk_gen
-.globl Nk0_3746
-Nk0_3746:
+.globl Nk0_3803
+Nk0_3803:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3746k
+ jge Nk0_3803k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3746k:
+Nk0_3803k:
  cmpl $60,%edx
- jg Nk0_3746t1
- jmp Nk0_3722
-Nk0_3746t1:
+ jg Nk0_3803t1
+ jmp Nk0_3779
+Nk0_3803t1:
  cmpl $61,%edx
- jg Nk0_3746e0
-Nk0_3746e1:
+ jg Nk0_3803e0
+Nk0_3803e1:
  call natk_copyt
  incq %rbx
- jmp Nk0_3722
-Nk0_3746e0:
- jmp Nk0_3722
-Nk0_3746g:
- movl $3746,%r15d
+ jmp Nk0_3779
+Nk0_3803e0:
+ jmp Nk0_3779
+Nk0_3803g:
+ movl $3803,%r15d
  jmp natk_gen
-.globl Nk0_3704
-Nk0_3704:
+.globl Nk0_3761
+Nk0_3761:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
  movl $256,%edx
  cmpq 24(%rbp),%rbx
- jge Nk0_3704k
+ jge Nk0_3761k
  movq 0(%rbp),%rax
  movzbl (%rax,%rbx),%edx
-Nk0_3704k:
+Nk0_3761k:
  cmpl $255,%edx
- jg Nk0_3704e1
-Nk0_3704e0:
+ jg Nk0_3761e1
+Nk0_3761e0:
  call natk_copyt
  incq %rbx
- jmp Nk0_3703
-Nk0_3704e1:
- jmp Nk0_3700
-Nk0_3704g:
- movl $3704,%r15d
- jmp natk_gen
-.globl Nk0_3635
-Nk0_3635:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk0_3635k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk0_3635k:
- cmpl $0,%edx
- jg Nk0_3635e1
-Nk0_3635e0:
- addq $7,%rbx
- movq $7,232(%r15)
- movq $7,1424(%r15)
- jmp Nk0_3634
-Nk0_3635e1:
- movq $0,232(%r15)
- movq $0,1424(%r15)
- jmp Nk0_3634
-Nk0_3635g:
- movl $3635,%r15d
+ jmp Nk0_3760
+Nk0_3761e1:
+ jmp Nk0_3757
+Nk0_3761g:
+ movl $3761,%r15d
  jmp natk_gen
 .globl Nk0_3636
 Nk0_3636:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk0_3636k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk0_3636k:
+ cmpl $0,%edx
+ jg Nk0_3636e1
 Nk0_3636e0:
- movl $654800,%esi
+ addq $7,%rbx
+ movq $7,232(%r15)
+ movq $7,1432(%r15)
+ jmp Nk0_3635
+Nk0_3636e1:
+ movq $0,232(%r15)
+ movq $0,1432(%r15)
+ jmp Nk0_3635
+Nk0_3636g:
+ movl $3636,%r15d
+ jmp natk_gen
+.globl Nk0_3637
+Nk0_3637:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk0_3637e0:
+ movl $654848,%esi
  call natk_slow
- movl $654824,%esi
+ movl $654872,%esi
  call natk_slow
- movl $654832,%esi
+ movl $654880,%esi
  call natk_slow
- movl $654856,%esi
+ movl $654904,%esi
  call natk_slow
- movq 1416(%r15),%rcx
+ movq 1424(%r15),%rcx
  movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -4420,24 +4422,9 @@ Nk0_3636e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_3660
-Nk0_3636g:
- movl $3636,%r15d
- jmp natk_gen
-.globl Nk0_3650
-Nk0_3650:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
-Nk0_3650e0:
- movq 1384(%r15),%rax
- movl $256,%ecx
- cmpq %rcx,%rax
- cmova %rcx,%rax
- movq %rax,56(%r12)
- jmp Nk0_3684
-Nk0_3650g:
- movl $3650,%r15d
+ jmp Nk0_3661
+Nk0_3637g:
+ movl $3637,%r15d
  jmp natk_gen
 .globl Nk0_3651
 Nk0_3651:
@@ -4445,6 +4432,21 @@ Nk0_3651:
  jge Nk_to
  incq %r14
 Nk0_3651e0:
+ movq 1392(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_3685
+Nk0_3651g:
+ movl $3651,%r15d
+ jmp natk_gen
+.globl Nk0_3652
+Nk0_3652:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk0_3652e0:
  movl $0,144(%r12)
  movl $0,%esi
  call natk_sbout
@@ -4474,11 +4476,11 @@ Nk0_3651e0:
  call natk_sbout
  movl $114,%esi
  call natk_sbout
- movl $656184,%esi
+ movl $656232,%esi
  call natk_slow
- movl $656200,%esi
+ movl $656248,%esi
  call natk_slow
- movq 1440(%r15),%rcx
+ movq 1448(%r15),%rcx
  movq $0,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -4487,44 +4489,21 @@ Nk0_3651e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_3685
-Nk0_3651g:
- movl $3651,%r15d
+ jmp Nk0_3686
+Nk0_3652g:
+ movl $3652,%r15d
  jmp natk_gen
-.globl Nk0_3676
-Nk0_3676:
+.globl Nk0_3677
+Nk0_3677:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_3676e0:
- movl $657992,%esi
+Nk0_3677e0:
+ movl $658040,%esi
  call natk_slow
- jmp Nk0_3635
-Nk0_3676g:
- movl $3676,%r15d
- jmp natk_gen
-.globl Nk0_3684
-Nk0_3684:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $33,%edx
- jg Nk0_3684t1
- jmp Nk0_3637
-Nk0_3684t1:
- cmpl $34,%edx
- jg Nk0_3684e0
- jmp Nk0_3651
-Nk0_3684e0:
- jmp Nk0_3637
-Nk0_3684e1:
- jmp Nk0_3651
-Nk0_3684g:
- movl $3684,%r15d
+ jmp Nk0_3636
+Nk0_3677g:
+ movl $3677,%r15d
  jmp natk_gen
 .globl Nk0_3685
 Nk0_3685:
@@ -4535,53 +4514,76 @@ Nk0_3685:
  movl $256,%eax
  cmpq %rax,%rdx
  cmova %rax,%rdx
- cmpl $1,%edx
+ cmpl $33,%edx
  jg Nk0_3685t1
- cmpl $0,%edx
- jg Nk0_3685e1
- jmp Nk0_3685e0
+ jmp Nk0_3638
 Nk0_3685t1:
- cmpl $2,%edx
- jg Nk0_3685e2
+ cmpl $34,%edx
+ jg Nk0_3685e0
+ jmp Nk0_3652
 Nk0_3685e0:
- movl $0,144(%r12)
- movl $656912,%esi
- call natk_slow
- movl $656936,%esi
- call natk_slow
- movq $0,1480(%r15)
- movl $656976,%esi
- call natk_slow
- movq %rbx,1488(%r15)
- movl $3652,%r15d
- jmp natk_toint
+ jmp Nk0_3638
 Nk0_3685e1:
- jmp Nk0_3637
-Nk0_3685e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
+ jmp Nk0_3652
 Nk0_3685g:
  movl $3685,%r15d
  jmp natk_gen
-.globl Nk0_4230
-Nk0_4230:
+.globl Nk0_3686
+Nk0_3686:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
-Nk0_4230e0:
- movl 2464(%r15),%eax
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $1,%edx
+ jg Nk0_3686t1
+ cmpl $0,%edx
+ jg Nk0_3686e1
+ jmp Nk0_3686e0
+Nk0_3686t1:
+ cmpl $2,%edx
+ jg Nk0_3686e2
+Nk0_3686e0:
+ movl $0,144(%r12)
+ movl $656960,%esi
+ call natk_slow
+ movl $656984,%esi
+ call natk_slow
+ movq $0,1488(%r15)
+ movl $657024,%esi
+ call natk_slow
+ movq %rbx,1496(%r15)
+ movl $3653,%r15d
+ jmp natk_toint
+Nk0_3686e1:
+ jmp Nk0_3638
+Nk0_3686e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_3686g:
+ movl $3686,%r15d
+ jmp natk_gen
+.globl Nk0_4287
+Nk0_4287:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk0_4287e0:
+ movl 2680(%r15),%eax
  addl $63999999,%eax
  cltq
- movq %rax,2440(%r15)
+ movq %rax,2656(%r15)
  movq %rax,%rsi
  addq $0,%rsi
  call natk_mget
- movq %rax,2472(%r15)
+ movq %rax,2688(%r15)
  addl $67000000,%eax
  cltq
- movq %rax,2440(%r15)
+ movq %rax,2656(%r15)
  movq %rax,%rsi
  addq $0,%rsi
  call natk_mget
@@ -4595,12 +4597,12 @@ Nk0_4230e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- jmp Nk0_4262
-Nk0_4230g:
- movl $4230,%r15d
+ jmp Nk0_4319
+Nk0_4287g:
+ movl $4287,%r15d
  jmp natk_gen
-.globl Nk0_4262
-Nk0_4262:
+.globl Nk0_4319
+Nk0_4319:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
@@ -4609,17 +4611,17 @@ Nk0_4262:
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $0,%edx
- jg Nk0_4262t1
- jmp Nk0_4262e0
-Nk0_4262t1:
+ jg Nk0_4319t1
+ jmp Nk0_4319e0
+Nk0_4319t1:
  cmpl $2,%edx
- jg Nk0_4262e2
-Nk0_4262e1:
- movl $4230,%esi
+ jg Nk0_4319e2
+Nk0_4319e1:
+ movl $4287,%esi
  call natk_push
- jmp Nk0_4270
-Nk0_4262e0:
- movq 2472(%r15),%rcx
+ jmp Nk0_4327
+Nk0_4319e0:
+ movq 2688(%r15),%rcx
  movq $1,%rdx
  xorl %eax,%eax
  xorl %edi,%edi
@@ -4628,15 +4630,15 @@ Nk0_4262e0:
  setg %dil
  addq %rdi,%rax
  movq %rax,56(%r12)
- movl $4263,%r15d
+ movl $4320,%r15d
  jmp natk_toint
-Nk0_4262e2:
+Nk0_4319e2:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4262g:
- movl $4262,%r15d
+Nk0_4319g:
+ movl $4319,%r15d
  jmp natk_gen
 .globl Nk0_8
 Nk0_8:
@@ -4670,9 +4672,9 @@ Nk0_8t5:
  cmpl $255,%edx
  jg Nk0_8e2
 Nk0_8e0:
- movl $720592,%esi
+ movl $723296,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
 Nk0_8e1:
  movq %rbx,176(%r15)
@@ -4681,344 +4683,517 @@ Nk0_8e1:
 Nk0_8e2:
  movl $6368,%esi
  call natk_slow
- movl $3530,%r15d
+ movl $3531,%r15d
  jmp natk_toint
 Nk0_8g:
  movl $8,%r15d
- jmp natk_gen
-.globl Nk0_4299
-Nk0_4299:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk0_4299k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk0_4299k:
- cmpl $91,%edx
- jg Nk0_4299t1
- cmpl $33,%edx
- jg Nk0_4299t2
- jmp Nk0_4299e0
-Nk0_4299t2:
- cmpl $34,%edx
- jg Nk0_4299e0
- jmp Nk0_4299e1
-Nk0_4299t1:
- cmpl $92,%edx
- jg Nk0_4299t4
- jmp Nk0_4299e2
-Nk0_4299t4:
- cmpl $255,%edx
- jg Nk0_4299e3
-Nk0_4299e0:
- incq %rbx
- jmp Nk0_4299
-Nk0_4299e1:
- incq %rbx
- jmp Nk0_4294
-Nk0_4299e2:
- incq %rbx
- movl $4300,%r15d
- jmp natk_toint
-Nk0_4299e3:
- movl $6368,%esi
- call natk_slow
- movl $4390,%r15d
- jmp natk_toint
-Nk0_4299g:
- movl $4299,%r15d
- jmp natk_gen
-.globl Nk0_3727
-Nk0_3727:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk0_3727k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk0_3727k:
- cmpl $34,%edx
- jg Nk0_3727t1
- cmpl $33,%edx
- jg Nk0_3727e1
- jmp Nk0_3727e0
-Nk0_3727t1:
- cmpl $38,%edx
- jg Nk0_3727t3
- jmp Nk0_3727e0
-Nk0_3727t3:
- cmpl $39,%edx
- jg Nk0_3727e0
-Nk0_3727e2:
- call natk_copyt
- incq %rbx
- movl $3730,%r15d
- jmp natk_toint
-Nk0_3727e0:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
-Nk0_3727e1:
- call natk_copyt
- incq %rbx
- jmp Nk0_3728
-Nk0_3727g:
- movl $3727,%r15d
- jmp natk_gen
-.globl Nk0_4027
-Nk0_4027:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $0,%edx
- jg Nk0_4027t1
- jmp Nk0_4027e0
-Nk0_4027t1:
- cmpl $1,%edx
- jg Nk0_4027e2
-Nk0_4027e1:
- movl 1688(%r15),%esi
- call natk_out
- movq 1696(%r15),%rax
- movq %rax,1688(%r15)
- jmp Nk0_3727
-Nk0_4027e0:
- movq $1,1648(%r15)
- movq 1696(%r15),%rax
- movq %rax,1688(%r15)
- jmp Nk0_3727
-Nk0_4027e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
-Nk0_4027g:
- movl $4027,%r15d
- jmp natk_gen
-.globl Nk0_4124
-Nk0_4124:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movq 56(%r12),%rdx
- movl $256,%eax
- cmpq %rax,%rdx
- cmova %rax,%rdx
- cmpl $0,%edx
- jg Nk0_4124t1
- jmp Nk0_4124e0
-Nk0_4124t1:
- cmpl $1,%edx
- jg Nk0_4124e2
-Nk0_4124e1:
- movl $679056,%esi
- call natk_slow
- movl $0,144(%r12)
- movq 2184(%r15),%rbx
- movq %rbx,1936(%r15)
- movq $8,1944(%r15)
- movl $3985,%r15d
- jmp natk_toint
-Nk0_4124e0:
- movl $678984,%esi
- call natk_slow
- movq $1,1328(%r15)
- movq 1328(%r15),%rax
- movl $256,%ecx
- cmpq %rcx,%rax
- cmova %rcx,%rax
- movq %rax,56(%r12)
- movl $4360,%r15d
- jmp natk_toint
-Nk0_4124e2:
- movl $7744,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
-Nk0_4124g:
- movl $4124,%r15d
- jmp natk_gen
-.globl Nk0_4329
-Nk0_4329:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk0_4329k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk0_4329k:
- cmpl $64,%edx
- jg Nk0_4329t1
- cmpl $10,%edx
- jg Nk0_4329t2
- cmpl $8,%edx
- jg Nk0_4329t3
- jmp Nk0_4329e0
-Nk0_4329t3:
- cmpl $9,%edx
- jg Nk0_4329e0
- jmp Nk0_4329e1
-Nk0_4329t2:
- cmpl $31,%edx
- jg Nk0_4329t5
- cmpl $13,%edx
- jg Nk0_4329e0
- jmp Nk0_4329e1
-Nk0_4329t5:
- cmpl $32,%edx
- jg Nk0_4329e0
- jmp Nk0_4329e1
-Nk0_4329t1:
- cmpl $94,%edx
- jg Nk0_4329t8
- cmpl $91,%edx
- jg Nk0_4329t9
- cmpl $90,%edx
- jg Nk0_4329e0
- jmp Nk0_4329e2
-Nk0_4329t9:
- cmpl $92,%edx
- jg Nk0_4329e0
- jmp Nk0_4329e3
-Nk0_4329t8:
- cmpl $96,%edx
- jg Nk0_4329t12
- cmpl $95,%edx
- jg Nk0_4329e0
- jmp Nk0_4329e2
-Nk0_4329t12:
- cmpl $122,%edx
- jg Nk0_4329e0
-Nk0_4329e2:
- movq %rbx,2184(%r15)
- jmp Nk0_4330
-Nk0_4329e0:
- movl $735264,%esi
- call natk_slow
- movl $4391,%r15d
- jmp natk_toint
-Nk0_4329e1:
- incq %rbx
- jmp Nk0_4329
-Nk0_4329e3:
- movq %rbx,960(%r15)
- movq $20,968(%r15)
- movq $1,976(%r15)
- incq %rbx
- movl $3770,%r15d
- jmp natk_toint
-Nk0_4329g:
- movl $4329,%r15d
- jmp natk_gen
-.globl Nk0_4331
-Nk0_4331:
- cmpq %r13,%r14
- jge Nk_to
- incq %r14
- movl $256,%edx
- cmpq 24(%rbp),%rbx
- jge Nk0_4331k
- movq 0(%rbp),%rax
- movzbl (%rax,%rbx),%edx
-Nk0_4331k:
- cmpl $13,%edx
- jg Nk0_4331t1
- cmpl $2,%edx
- jg Nk0_4331t2
- cmpl $0,%edx
- jg Nk0_4331e1
- jmp Nk0_4331e0
-Nk0_4331t2:
- cmpl $8,%edx
- jg Nk0_4331e1
- jmp Nk0_4331e0
-Nk0_4331t1:
- cmpl $32,%edx
- jg Nk0_4331t5
- cmpl $31,%edx
- jg Nk0_4331e1
- jmp Nk0_4331e0
-Nk0_4331t5:
- cmpl $255,%edx
- jg Nk0_4331e2
-Nk0_4331e0:
- movq 2648(%r15),%rax
- movl $256,%ecx
- cmpq %rcx,%rax
- cmova %rcx,%rax
- movq %rax,56(%r12)
- jmp Nk0_4364
-Nk0_4331e1:
- incq %rbx
- jmp Nk0_4331
-Nk0_4331e2:
- movl $717488,%esi
- call natk_slow
- movl $34,%esi
- call natk_sbout
- movq $0,2216(%r15)
- movq $0,2200(%r15)
- jmp Nk0_4316
-Nk0_4331g:
- movl $4331,%r15d
  jmp natk_gen
 .globl Nk0_4356
 Nk0_4356:
  cmpq %r13,%r14
  jge Nk_to
  incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk0_4356k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk0_4356k:
+ cmpl $91,%edx
+ jg Nk0_4356t1
+ cmpl $33,%edx
+ jg Nk0_4356t2
+ jmp Nk0_4356e0
+Nk0_4356t2:
+ cmpl $34,%edx
+ jg Nk0_4356e0
+ jmp Nk0_4356e1
+Nk0_4356t1:
+ cmpl $92,%edx
+ jg Nk0_4356t4
+ jmp Nk0_4356e2
+Nk0_4356t4:
+ cmpl $255,%edx
+ jg Nk0_4356e3
+Nk0_4356e0:
+ incq %rbx
+ jmp Nk0_4356
+Nk0_4356e1:
+ incq %rbx
+ jmp Nk0_4351
+Nk0_4356e2:
+ incq %rbx
+ movl $4357,%r15d
+ jmp natk_toint
+Nk0_4356e3:
+ movl $6368,%esi
+ call natk_slow
+ movl $4447,%r15d
+ jmp natk_toint
+Nk0_4356g:
+ movl $4356,%r15d
+ jmp natk_gen
+.globl Nk0_3784
+Nk0_3784:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk0_3784k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk0_3784k:
+ cmpl $34,%edx
+ jg Nk0_3784t1
+ cmpl $33,%edx
+ jg Nk0_3784e1
+ jmp Nk0_3784e0
+Nk0_3784t1:
+ cmpl $38,%edx
+ jg Nk0_3784t3
+ jmp Nk0_3784e0
+Nk0_3784t3:
+ cmpl $39,%edx
+ jg Nk0_3784e0
+Nk0_3784e2:
+ call natk_copyt
+ incq %rbx
+ movl $3787,%r15d
+ jmp natk_toint
+Nk0_3784e0:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_3784e1:
+ call natk_copyt
+ incq %rbx
+ jmp Nk0_3785
+Nk0_3784g:
+ movl $3784,%r15d
+ jmp natk_gen
+.globl Nk0_4084
+Nk0_4084:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_4084t1
+ jmp Nk0_4084e0
+Nk0_4084t1:
+ cmpl $1,%edx
+ jg Nk0_4084e2
+Nk0_4084e1:
+ movl 1904(%r15),%esi
+ call natk_out
+ movq 1912(%r15),%rax
+ movq %rax,1904(%r15)
+ jmp Nk0_3784
+Nk0_4084e0:
+ movq $1,1864(%r15)
+ movq 1912(%r15),%rax
+ movq %rax,1904(%r15)
+ jmp Nk0_3784
+Nk0_4084e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4084g:
+ movl $4084,%r15d
+ jmp natk_gen
+.globl Nk0_4181
+Nk0_4181:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_4181t1
+ jmp Nk0_4181e0
+Nk0_4181t1:
+ cmpl $1,%edx
+ jg Nk0_4181e2
+Nk0_4181e1:
+ movl $681760,%esi
+ call natk_slow
+ movl $0,144(%r12)
+ movq 2400(%r15),%rbx
+ movq %rbx,2152(%r15)
+ movq $8,2160(%r15)
+ movl $4042,%r15d
+ jmp natk_toint
+Nk0_4181e0:
+ movl $681688,%esi
+ call natk_slow
+ movq $1,1336(%r15)
+ movq 1336(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_4417
+Nk0_4181e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4181g:
+ movl $4181,%r15d
+ jmp natk_gen
+.globl Nk0_4386
+Nk0_4386:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk0_4386k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk0_4386k:
+ cmpl $64,%edx
+ jg Nk0_4386t1
+ cmpl $10,%edx
+ jg Nk0_4386t2
+ cmpl $8,%edx
+ jg Nk0_4386t3
+ jmp Nk0_4386e0
+Nk0_4386t3:
+ cmpl $9,%edx
+ jg Nk0_4386e0
+ jmp Nk0_4386e1
+Nk0_4386t2:
+ cmpl $31,%edx
+ jg Nk0_4386t5
+ cmpl $13,%edx
+ jg Nk0_4386e0
+ jmp Nk0_4386e1
+Nk0_4386t5:
+ cmpl $32,%edx
+ jg Nk0_4386e0
+ jmp Nk0_4386e1
+Nk0_4386t1:
+ cmpl $94,%edx
+ jg Nk0_4386t8
+ cmpl $91,%edx
+ jg Nk0_4386t9
+ cmpl $90,%edx
+ jg Nk0_4386e0
+ jmp Nk0_4386e2
+Nk0_4386t9:
+ cmpl $92,%edx
+ jg Nk0_4386e0
+ jmp Nk0_4386e3
+Nk0_4386t8:
+ cmpl $96,%edx
+ jg Nk0_4386t12
+ cmpl $95,%edx
+ jg Nk0_4386e0
+ jmp Nk0_4386e2
+Nk0_4386t12:
+ cmpl $122,%edx
+ jg Nk0_4386e0
+Nk0_4386e2:
+ movq %rbx,2400(%r15)
+ jmp Nk0_4387
+Nk0_4386e0:
+ movl $738000,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4386e1:
+ incq %rbx
+ jmp Nk0_4386
+Nk0_4386e3:
+ movq %rbx,968(%r15)
+ movq $20,976(%r15)
+ movq $1,984(%r15)
+ incq %rbx
+ movl $3827,%r15d
+ jmp natk_toint
+Nk0_4386g:
+ movl $4386,%r15d
+ jmp natk_gen
+.globl Nk0_4388
+Nk0_4388:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk0_4388k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk0_4388k:
+ cmpl $13,%edx
+ jg Nk0_4388t1
+ cmpl $2,%edx
+ jg Nk0_4388t2
+ cmpl $0,%edx
+ jg Nk0_4388e1
+ jmp Nk0_4388e0
+Nk0_4388t2:
+ cmpl $8,%edx
+ jg Nk0_4388e1
+ jmp Nk0_4388e0
+Nk0_4388t1:
+ cmpl $32,%edx
+ jg Nk0_4388t5
+ cmpl $31,%edx
+ jg Nk0_4388e1
+ jmp Nk0_4388e0
+Nk0_4388t5:
+ cmpl $255,%edx
+ jg Nk0_4388e2
+Nk0_4388e0:
+ movq 2864(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_4421
+Nk0_4388e1:
+ incq %rbx
+ jmp Nk0_4388
+Nk0_4388e2:
+ movl $720192,%esi
+ call natk_slow
+ movl $34,%esi
+ call natk_sbout
+ movq $0,2432(%r15)
+ movq $0,2416(%r15)
+ jmp Nk0_4373
+Nk0_4388g:
+ movl $4388,%r15d
+ jmp natk_gen
+.globl Nk0_4413
+Nk0_4413:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
  movq 56(%r12),%rdx
  movl $256,%eax
  cmpq %rax,%rdx
  cmova %rax,%rdx
  cmpl $1,%edx
- jg Nk0_4356t1
+ jg Nk0_4413t1
  cmpl $0,%edx
- jg Nk0_4356e1
- jmp Nk0_4356e0
-Nk0_4356t1:
+ jg Nk0_4413e1
+ jmp Nk0_4413e0
+Nk0_4413t1:
  cmpl $2,%edx
- jg Nk0_4356e3
-Nk0_4356e2:
- movl $735440,%esi
+ jg Nk0_4413e3
+Nk0_4413e2:
+ movl $738176,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4356e0:
- movq 2192(%r15),%rax
+Nk0_4413e0:
+ movq 2408(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- movl $4357,%r15d
+ movl $4414,%r15d
  jmp natk_toint
-Nk0_4356e1:
- movq 2192(%r15),%rax
+Nk0_4413e1:
+ movq 2408(%r15),%rax
  movl $256,%ecx
  cmpq %rcx,%rax
  cmova %rcx,%rax
  movq %rax,56(%r12)
- movl $4359,%r15d
- jmp natk_toint
-Nk0_4356e3:
+ jmp Nk0_4416
+Nk0_4413e3:
  movl $7744,%esi
  call natk_slow
- movl $4391,%r15d
+ movl $4448,%r15d
  jmp natk_toint
-Nk0_4356g:
- movl $4356,%r15d
+Nk0_4413g:
+ movl $4413,%r15d
+ jmp natk_gen
+.globl Nk0_4416
+Nk0_4416:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_4416t1
+ jmp Nk0_4386
+Nk0_4416t1:
+ cmpl $1,%edx
+ jg Nk0_4416e2
+Nk0_4416e1:
+ movl $738192,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4416e0:
+ jmp Nk0_4386
+Nk0_4416e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4416g:
+ movl $4416,%r15d
+ jmp natk_gen
+.globl Nk0_4417
+Nk0_4417:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_4417t1
+ jmp Nk0_4417e0
+Nk0_4417t1:
+ cmpl $1,%edx
+ jg Nk0_4417e0
+Nk0_4417e1:
+ movq $0,2872(%r15)
+ movq 1224(%r15),%rsi
+ addq $8,%rsi
+ call natk_mget
+ movq %rax,2880(%r15)
+ movq 2872(%r15),%rcx
+ movq %rax,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_4418
+Nk0_4417e0:
+ movl $738208,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4417g:
+ movl $4417,%r15d
+ jmp natk_gen
+.globl Nk0_4418
+Nk0_4418:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk0_4418t1
+ jmp Nk0_4418e0
+Nk0_4418t1:
+ cmpl $2,%edx
+ jg Nk0_4418e2
+Nk0_4418e1:
+ movl $738224,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4418e0:
+ movl 1224(%r15),%eax
+ addl $9,%eax
+ cltq
+ movq %rax,2848(%r15)
+ addl 2872(%r15),%eax
+ cltq
+ movq %rax,2848(%r15)
+ movq %rax,%rsi
+ addq $0,%rsi
+ call natk_mget
+ movq %rax,2888(%r15)
+ movq %rax,%rcx
+ movq 2488(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_4419
+Nk0_4418e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4418g:
+ movl $4418,%r15d
+ jmp natk_gen
+.globl Nk0_4419
+Nk0_4419:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $1,%edx
+ jg Nk0_4419t1
+ cmpl $0,%edx
+ jg Nk0_4419e1
+ jmp Nk0_4419e0
+Nk0_4419t1:
+ cmpl $2,%edx
+ jg Nk0_4419e2
+Nk0_4419e0:
+ movl 2872(%r15),%eax
+ addl $1,%eax
+ cltq
+ movq %rax,2872(%r15)
+ movq %rax,%rcx
+ movq 2880(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk0_4418
+Nk0_4419e1:
+ movl 1976(%r15),%eax
+ addl 2872(%r15),%eax
+ cltq
+ movq %rax,2848(%r15)
+ movq %rax,%rsi
+ addq $9,%rsi
+ call natk_mget
+ movq %rax,2840(%r15)
+ movq 2416(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ movl $4420,%r15d
+ jmp natk_toint
+Nk0_4419e2:
+ movl $7744,%esi
+ call natk_slow
+ movl $4448,%r15d
+ jmp natk_toint
+Nk0_4419g:
+ movl $4419,%r15d
  jmp natk_gen
 
 /* model ns=896 nq=13896 nrg=52 start=615: 72 states translated */
