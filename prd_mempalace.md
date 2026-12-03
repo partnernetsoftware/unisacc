@@ -50,6 +50,8 @@ flowchart TD
     FAC["门面仓方向(v0.2.x):\npartnernetsoftware/cx 对外门面\n先完成 #pragma cx 全量置换再迁"]
     PUB17["v0.1.17 已公开并设为 Latest，Y2 cc448b9c8\nrelease/evidence/0.1.17/INDEX.tsv"]
     PUB --> PUB17
+    PUB18["v0.1.18 已公开,Y2 f3bd24db7,2026-12-03T07:09:53Z,真实 CI run 47053938716\n补跑 9 项见 release/evidence/0.1.18/known-reds-and-retries.txt\n预热门 45 秒首次超时,--from-step 5 续跑后 PASS,尚无工具修复\n本机根已升级 82e06751;release-post 默认下载路径沿用旧 build.json commit 8ba191775,root-current 报 commit-mismatch,须加 --layout 重装(待修)"]
+    PUB --> PUB18
     PUB --> HIST
     FAC --> HIST
   end

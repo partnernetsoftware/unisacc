@@ -302,6 +302,8 @@ static int fake_unisacc(int argc, char **argv) {
             cx_fmt(q, sizeof q, "%s/smoke-inner-miss-once", fdir);
             int miss = sy_exists(q) == 1;
             if (miss && sy_unlink(q)) return 2;
+            cx_fmt(q, sizeof q, "%s/smoke-hang", fdir);
+            if (sy_exists(q) == 1) (void)sy_sleep_ms(5000);
             cx_fmt(q, sizeof q, "%s/smoke-inner-miss", fdir);
             sy_eprintf("RR_TIME\tlookup_hit=2\tns=1\nRR_TIME\tlookup_hit=%d\tns=1\n", miss || sy_exists(q) == 1 ? 0 : 2);
             sy_printf("RELEASE_APE\tSMOKE\tok=5\tfailed=0\n");
@@ -635,9 +637,10 @@ static int chain_waive = 0;
 static int receipt_home;
 static int integrator_fixture_paths, integrator_fixture_bad_receipt;
 static const char *fixture_baseline = "/fixture-comm-control";
+static char *prewarm_env;
 static int rx(const char *a1, const char *a2, const char *a3, const char *tool) {
     char ex[4400], up[4400], tp[4400]; char *v[20]; int k = 0, rc; np_result r = {0}; char why[256];
-    char *env[] = {pathenv, fakeenv, "HOME=/custom-home/tester", "DEVSVC_REPO_TABLE=/bogus/pinned/devsvc-repo.tsv", "DEVSVC_REPO_TABLE_PIN=HEAD:/bogus/pinned/devsvc-repo.tsv", "RELEASE_EXEC_POLL_MS=10", "RELEASE_EXEC_POLL_MAX=3", 0};
+    char *env[] = {pathenv, fakeenv, "HOME=/custom-home/tester", "DEVSVC_REPO_TABLE=/bogus/pinned/devsvc-repo.tsv", "DEVSVC_REPO_TABLE_PIN=HEAD:/bogus/pinned/devsvc-repo.tsv", "RELEASE_EXEC_POLL_MS=10", "RELEASE_EXEC_POLL_MAX=3", prewarm_env, 0};
     char realenv[4200]; cx_fmt(realenv, sizeof realenv, "CHECK_RX_REAL=%s", root);
     char *env2[] = {pathenv, fakeenv, "HOME=/custom-home/tester", "DEVSVC_REPO_TABLE=/bogus/pinned/devsvc-repo.tsv", "DEVSVC_REPO_TABLE_PIN=HEAD:/bogus/pinned/devsvc-repo.tsv", "RELEASE_EXEC_POLL_MS=10", "RELEASE_EXEC_POLL_MAX=3", realenv, 0};
     char home[4400];
@@ -1106,6 +1109,22 @@ static void part_a(void) {
     fixture(99, 0, 0, 1); put(lay, "pkg.bin", "changed after the table\n");
     expect_gate("G2.asset-byte-change", rx("--dry", 0, 0, 0), "ASSETS");
     c = calls(); ck(c && !has(c, "gh "), "G.dry-negatives-zero-gh"); free(c);
+    {   /* strict-final.tsv under the version directory */
+        char a[4600], *bytes;
+        fixture(99, 0, 0, 1);
+        cx_fmt(a, sizeof a, "%s/release/evidence/v0.0.99-strict-2026-01-01.tsv", fx);
+        bytes = slurp(a);
+        if (!bytes || sy_unlink(a)) die("strict-final fixture");
+        put(fx, "release/evidence/0.0.99/strict-final.tsv", bytes);
+        rx("--dry", 0, 0, 0);
+        ck(has(out, "GATE\t1\tSTRICT\tPASS"), "G1.strict-final-tsv-accepted");
+        put(fx, "release/evidence/v0.0.99-strict-2026-01-01.tsv", "different\n");
+        expect_gate("G1.strict-final-and-vstrict-differ-refused", rx("--dry", 0, 0, 0), "STRICT");
+        sy_unlink(a);
+        cx_fmt(a, sizeof a, "%s/release/evidence/0.0.99/strict-final.tsv", fx); sy_unlink(a);
+        expect_gate("G1.no-strict-file-refused", rx("--dry", 0, 0, 0), "STRICT");
+        free(bytes);
+    }
 }
 /* F (R27 S2): X is created right on the chain rev (candidate commit column).  The fixture history gets a
  * "prior slot" commit so X must be created (as in E1); HEAD is then that commit, not 1111... */
@@ -1751,6 +1770,15 @@ static void part_g(void) {
     cx_fmt(p, sizeof p, "%s/smoke-inner-miss", td); rmrf(p);
 
     fixture(99, 0, 0, 1);
+    put(td, "smoke-hang", "1");
+    prewarm_env = "RELEASE_EXEC_PREWARM_SECS=1";
+    rc = rx(0, 0, 0, 0);
+    prewarm_env = 0;
+    ck(rc == 2 && strstr(out, "READBACK_PREWARM\tFAIL\tsmoke TIMEOUT after 1 s") && !strstr(out, "hits=0 misses=0"),
+       "G.prewarm-timeout-is-reported-as-timeout-not-zero-counters");
+    cx_fmt(p, sizeof p, "%s/smoke-hang", td); rmrf(p);
+
+    fixture(99, 0, 0, 1);
     put(td, "smoke-inner-miss-once", "1");
     rc = rx(0, 0, 0, 0);
     c = calls();
@@ -1758,6 +1786,14 @@ static void part_g(void) {
     ck(rc == 0 && c && count_lines(c, line) == 2, "G.first-miss-second-hit-allows-publish");
     free(c);
 
+    fixture(99, 0, 0, 1);
+    cx_fmt(p, sizeof p, "%s/release/tools", fx); sy_mkdir(p, 0700);
+    put(fx, "release/tools/c47-1-readback.cx", "readback fixture"); put(fx, "tools/chain-step.cx", "smoke fixture");
+    put(fx, "tools/release-ape.cx", "ape fixture"); put(fx, "tools/check-run-comm.cx", "comm fixture");
+    put(fx, "tools/release-layout.cx", "layout fixture");
+    rc = rx(0, 0, 0, 0);
+    ck(rc == 0 && strstr(out, "WARM\t5\tAUTO") && strstr(out, "WARM\tRESULT\tREADY") &&
+       has(out, "GATE\t5\tREADBACK_PREWARM\tPASS\t"), "G.cold-cache-runs-warm-step-before-smoke");
     fixture(99, 0, 0, 1);
     cx_fmt(p, sizeof p, "%s/release/tools", fx); sy_mkdir(p, 0700);
     put(fx, "release/tools/c47-1-readback.cx", "readback fixture"); put(fx, "tools/chain-step.cx", "smoke fixture");
