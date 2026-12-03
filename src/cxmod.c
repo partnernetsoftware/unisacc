@@ -80,6 +80,7 @@ static char cxf_rel[CXF_R][CXM_SYMW]; static int cxf_nrel;
    that is not public (no prototype in the interface; only names the owner of a refused call) */
 char cxm_sym[CXM_SYMS][CXM_SYMW]; int cxm_symu[CXM_SYMS]; int cxm_syml[CXM_SYMS]; int cxm_symk[CXM_SYMS];
 int cxm_symb[CXM_SYMS]; int cxm_syme[CXM_SYMS]; int cxm_nsym;
+int cxm_hd[512]; int cxm_hn[CXM_SYMS]; int cxm_cb[CXM_SYMS];   /* name hash chains over cxm_sym: head and next, both index+1, 0 = end */
 /* the file being scanned: its items and macros */
 int cxm_ib[CXM_ITEMS]; int cxm_ie[CXM_ITEMS]; int cxm_ibody[CXM_ITEMS]; int cxm_iline[CXM_ITEMS]; int cxm_icond[CXM_ITEMS];
 int cxm_ikind[CXM_ITEMS]; int cxm_nitem;
@@ -91,6 +92,8 @@ int cxm_funit; int cxm_rootn;
 /* function declarators this unit itself writes (a prototype or a definition). A call is visible when the
    name is here or exported by a module this unit directly uses. */
 #define CXM_LOCS 4096
+#define CXM_RCN 320
+char cxm_rk[CXM_RCN][CXM_PATHW]; char cxm_rv[CXM_RCN][CXM_PATHW]; int cxm_rok[CXM_RCN]; int cxm_rn;   /* canonical-path memo, one plan */
 char cxm_locn[CXM_LOCS][CXM_SYMW]; int cxm_locu[CXM_LOCS]; int cxm_nloc;
 int cxm_badcalls;
 int cxm_tokb; int cxm_tokl;
@@ -1426,10 +1429,14 @@ int cxm_scan(int u, int mode) {
     return 0;
 }
 
+int cxm_hv(char *s) { int h = 0; while (*s) { h = (h * 31 + (*s & 255)) & 65535; s = s + 1; } return h & 511; }
+static void cxm_symreset(void) { int i = 0; cxm_nsym = 0; cxm_rn = 0; while (i < 512) { cxm_hd[i] = 0; i = i + 1; } }
 int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
+    int h;
     if (cxm_nsym >= CXM_SYMS) { cxm_start(u, line); cxm_m("too many names for the module check"); return cxm_fail(); }
     cxm_cpyn(cxm_sym[cxm_nsym], t, l, CXM_SYMW);
     cxm_symu[cxm_nsym] = u; cxm_syml[cxm_nsym] = line; cxm_symk[cxm_nsym] = kind; cxm_symb[cxm_nsym] = b; cxm_syme[cxm_nsym] = e;
+    h = cxm_hv(cxm_sym[cxm_nsym]); cxm_hn[cxm_nsym] = cxm_hd[h]; cxm_hd[h] = cxm_nsym + 1;
     cxm_nsym = cxm_nsym + 1;
     return 0;
 }
@@ -1914,12 +1921,14 @@ int cxm_usechk(void) {
     return 0;
 }
 int cxm_collisions(void) {
-    int a; int b; int w; int seen;
+    int a; int b; int w; int seen; int nb; int i;
     a = 0;
     while (a < cxm_nsym) {
-        b = a + 1;
-        while (b < cxm_nsym) {
-            if (cxm_symu[a] != cxm_symu[b] && cxm_eq(cxm_sym[a], cxm_sym[b])) {
+        nb = 0; i = cxm_hd[cxm_hv(cxm_sym[a])];      /* the b > a with a's name, from the chain (highest index first), taken lowest first */
+        while (i && i - 1 != a) { if (cxm_eq(cxm_sym[i - 1], cxm_sym[a])) { cxm_cb[nb] = i - 1; nb = nb + 1; } i = cxm_hn[i - 1]; }
+        while (nb > 0) {
+            nb = nb - 1; b = cxm_cb[nb];
+            if (cxm_symu[a] != cxm_symu[b]) {
                 if (cxm_symk[a] == 0 && cxm_symk[b] == 0) {
                     w = 0; seen = 0;
                     while (w < cxm_n && !seen) {
@@ -1928,7 +1937,7 @@ int cxm_collisions(void) {
                         }
                         w = w + 1;
                     }
-                    if (!seen) { b = b + 1; continue; }
+                    if (!seen) continue;
                     cxm_start(0 - 1, 0); cxm_m(cxm_sym[a]); cxm_m(" exported by both ");
                     cxm_m(cxm_name[cxm_symu[a]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[a]]); cxm_m(":"); cxm_md(cxm_syml[a]); cxm_m(") and ");
                     cxm_m(cxm_name[cxm_symu[b]]); cxm_m(" ("); cxm_m(cxm_arg[cxm_symu[b]]); cxm_m(":"); cxm_md(cxm_syml[b]); cxm_m(")");
@@ -1952,7 +1961,6 @@ int cxm_collisions(void) {
                     }
                 }
             }
-            b = b + 1;
         }
         a = a + 1;
     }
@@ -1990,14 +1998,14 @@ int cxm_sees(int u, char *nm) {
     k = 0;
     while (k < cxm_nuse[u]) {
         v = cxm_use[u][k];
-        i = 0;
-        while (i < cxm_nsym) {
-            if (cxm_symk[i] == 0 && cxm_symu[i] == v) {
-                /* a symbol-level use shows only its symbol, under the alias when it has one */
-                if (!cxm_usym[u][k][0]) { if (cxm_eq(cxm_sym[i], nm)) return 1; }
-                else if (cxm_eq(cxm_sym[i], cxm_usym[u][k]) && cxm_eq(cxm_ualias[u][k][0] ? cxm_ualias[u][k] : cxm_usym[u][k], nm)) return 1;
-            }
-            i = i + 1;
+        /* a symbol-level use shows only its symbol, under the alias when it has one: walk that name's chain */
+        if (!cxm_usym[u][k][0]) i = cxm_hd[cxm_hv(nm)];
+        else if (cxm_eq(cxm_ualias[u][k][0] ? cxm_ualias[u][k] : cxm_usym[u][k], nm)) i = cxm_hd[cxm_hv(cxm_usym[u][k])];
+        else i = 0;
+        while (i) {
+            i = i - 1;
+            if (cxm_symk[i] == 0 && cxm_symu[i] == v && cxm_eq(cxm_sym[i], cxm_usym[u][k][0] ? cxm_usym[u][k] : nm)) return 1;
+            i = cxm_hn[i];
         }
         k = k + 1;
     }
@@ -2005,17 +2013,16 @@ int cxm_sees(int u, char *nm) {
 }
 /* kind 0 (module export) or kind 2 (a non-module unit's function). At most one: collisions already refused two. */
 int cxm_owner(char *nm, int *ou) {
-    int i;
-    i = 0;
-    while (i < cxm_nsym) {
-        if ((cxm_symk[i] == 0 || cxm_symk[i] == 2) && cxm_eq(cxm_sym[i], nm)) { *ou = cxm_symu[i]; return 1; }
-        i = i + 1;
+    int i; int a; int p;                             /* the chain runs from the highest index down: the lowest match wins, as a linear scan would */
+    a = 0 - 1; p = 0 - 1;
+    i = cxm_hd[cxm_hv(nm)];
+    while (i) {
+        i = i - 1;
+        if (cxm_eq(cxm_sym[i], nm)) { if (cxm_symk[i] == 0 || cxm_symk[i] == 2) a = i; else if (cxm_symk[i] == 3) p = i; }
+        i = cxm_hn[i];
     }
-    i = 0;
-    while (i < cxm_nsym) {                           /* kind 3: a module's function that is not public */
-        if (cxm_symk[i] == 3 && cxm_eq(cxm_sym[i], nm)) { *ou = cxm_symu[i]; return 2; }
-        i = i + 1;
-    }
+    if (a >= 0) { *ou = cxm_symu[a]; return 1; }
+    if (p >= 0) { *ou = cxm_symu[p]; return 2; }   /* kind 3: a module's function that is not public */
     return 0;
 }
 int cxm_base(char *p, char *out) {
@@ -2122,7 +2129,7 @@ int cxm_scanreg(int u, char *s, int b, int e, int line) {
                 if (pc >= b && (s[pc] == '.' || (s[pc] == '>' && pc > b && s[pc - 1] == '-'))) { i = cxm_tokb; from = after; continue; }
                 if (cxm_declprev(s, b, pc)) { if (cxm_addloc(u, nm, tl)) return 1; i = cxm_tokb; from = after; continue; }
                 if (cxm_unitinc) { i = cxm_tokb; from = after; continue; }
-                if (!cxm_sees(u, nm) && cxm_owner(nm, &owner) && owner != u) {
+                if (cxm_owner(nm, &owner) && owner != u && !cxm_sees(u, nm)) {
                     cxm_callerr(u, line_here, nm, owner); cxm_badcalls = 1;
                 }
             }
@@ -2158,7 +2165,7 @@ int cxm_checkcalls(void) {
    0 with cxm_n units (cxm_arg[u] is the path to compile, the given string for a command-line unit), 1 refused. */
 int cxm_plan_inner(char **paths, int n) {
     int u; int k; int t; int v; int r; int direct;
-    cxm_n = 0; cxm_on = 1; cxm_nsym = 0; cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0;
+    cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0;
     cxm_rootn = n;
     u = 0;
     while (u < n) {
@@ -2292,7 +2299,7 @@ int cxm_planprint(char **opt, int nopt) {
 /* -cx-interface M.cx: the CXIF of one module, printed */
 int cxm_interface_inner(char *path) {
     int r;
-    cxm_on = 0; cxm_n = 1; cxm_nsym = 0; cxm_nift = 0;
+    cxm_on = 0; cxm_n = 1; cxm_symreset(); cxm_nift = 0;
     cxm_arg[0] = path;
     if (cxm_norm(path, cxm_path[0])) cxm_cpy(cxm_path[0], path, CXM_PATHW);
     cxm_stemof(path, cxm_stem[0]); cxm_cpy(cxm_name[0], cxm_stem[0], CXM_NAMEW);
