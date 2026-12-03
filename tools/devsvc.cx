@@ -417,9 +417,40 @@ static int closure_publish(const char *src_bin, const char *cdir, const char *cb
     bin_seal(cbin);
     return bin_ok(cbin) ? 0 : -1;
 }
+/* 构造开头的有界清扫:被杀的构造会留下 TMPDIR/dv-pin-<pid>-<毫秒>。只清名字恰为该形态(数字 pid、减号、数字毫秒、无后缀)、
+ *   属主 pid 已不在(/proc/<pid> 不存在,且不是本进程)、名中毫秒早于 1 小时前的目录;存活属主、较新的、名字不精确匹配的一律不动。
+ *   每次最多处理 64 项,清扫失败不影响构造;结果行 "dv: swept N stale dv-pin dir(s) ... kept K" 写 stderr(有残留或有清扫才报)。 */
+static int pin_name(const char *nm, long *pid, long *ms) {
+    const char *q = nm + 7; char *e;
+    if (strncmp(nm, "dv-pin-", 7) || *q < '0' || *q > '9') return 0;
+    *pid = strtol(q, &e, 10);
+    if (*e != '-' || e[1] < '0' || e[1] > '9') return 0;
+    *ms = strtol(e + 1, &e, 10);
+    return *e == 0;
+}
+static void pin_sweep(void) {
+    const char *t = sy_tmpdir(); sy_dir_t d; char names[64][96]; int n = 0, i, kept = 0, swept = 0, r; long now = sy_now_ms();
+    if (ovf || !t || sy_dir_open(&d, t)) return;
+    while ((r = sy_dir_next(&d)) == 1 && n < 64) {
+        long pid, ms;
+        if (d.kind != 'd' || strlen(d.name) >= sizeof names[0] || !pin_name(d.name, &pid, &ms)) continue;
+        if (mm_copy(names[n], sizeof names[0], d.name, strlen(d.name) + 1)) continue;
+        n++;
+    }
+    sy_dir_close(&d);
+    for (i = 0; i < n; i++) {
+        long pid = 0, ms = 0; char pp[PW], proc[64];
+        (void)pin_name(names[i], &pid, &ms);
+        F(pp, sizeof pp, "%s/%s", t, names[i]); F(proc, sizeof proc, "/proc/%ld", pid);
+        if (pid == sy_pid() || sy_exists(proc) == 1 || ms > now - 3600000L) { kept++; continue; }
+        if (!sy_remove_all(pp)) swept++; else kept++;
+    }
+    if (swept || kept) fprintf(stderr, "dv: swept %d stale dv-pin dir(s) under %s, kept %d (live owner, newer than 1 h, or not removable)\n", swept, t, kept);
+}
 /* 从 HEAD 构造固定版本到 bin;0 成功。日志在 logp。 */
 static int build(const char *root, const char *prod, const char *bin, const char *logp) {
     char tmp[PW], src[PW], scratch[256]; int rc;
+    pin_sweep();
     /* 私有目录:在 TMPDIR 下按 pid 加毫秒时间命名,先清掉同名旧目录(被杀留下、pid 复用),避免旧树文件混进新构造 */
     F(tmp, sizeof tmp, "%s/dv-pin-%d-%ld", sy_tmpdir(), sy_pid(), sy_now_ms()); F(src, sizeof src, "%s/%s", tmp, c_self);
     if (ovf || (sy_exists(tmp) == 1 && sy_remove_all(tmp)) || sy_mkdir_all(tmp, 0700)) return -1;

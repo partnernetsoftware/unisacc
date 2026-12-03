@@ -4,6 +4,7 @@
 #pragma unisa use sys.env
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
+#pragma unisa use sys.proc
 #pragma unisa use sys.sha
 #pragma unisa use sys.time
 #pragma unisa use sysx.process
@@ -187,6 +188,26 @@ int main(int argc, char **argv) {
         int armed = !cx_fmt(sealp, sizeof sealp, "%s.sha", image) && !cx_fmt(statp, sizeof statp, "%s.stat", image);
         if (armed) { sy_unlink(sealp); sy_unlink(statp); armed = !sy_write_atomic(image, poison, sizeof poison - 1, 0700); }
         checkpoint(armed && invocation(left, "probe", "READY-LEFT", 0), "unsealed-poisoned-bin-is-rebuilt");
+    }
+    {   /* 构造开头的有界清扫:只清 TMPDIR 下名字恰为 dv-pin-<pid>-<毫秒>、属主 pid 已不在、且毫秒早于 1 小时前的目录;
+           存活属主(本进程 pid)、较新的死属主、名字不精确匹配的一律不动。构造要真的发生(删掉产物触发重建)。 */
+        char tdir[4096], oldt[4096], d_dead[4096], d_live[4096], d_new[4096], d_odd[4096], d_odd2[4096], nm[128], sealp[4096], statp[4096];
+        int armed = !cx_fmt(tdir, sizeof tdir, "%s/sweep-tmp", scratch) && !sy_mkdir_all(tdir, 0700);
+        long now = sy_now_ms();
+        armed = armed && !cx_fmt(nm, sizeof nm, "dv-pin-2147483000-1000") && !cx_fmt(d_dead, sizeof d_dead, "%s/%s", tdir, nm);
+        armed = armed && !cx_fmt(nm, sizeof nm, "dv-pin-%d-1000", sy_pid()) && !cx_fmt(d_live, sizeof d_live, "%s/%s", tdir, nm);
+        armed = armed && !cx_fmt(nm, sizeof nm, "dv-pin-2147483001-%ld", now) && !cx_fmt(d_new, sizeof d_new, "%s/%s", tdir, nm);
+        armed = armed && !cx_fmt(d_odd, sizeof d_odd, "%s/dv-pin-2147483002-1000-extra", tdir) && !cx_fmt(d_odd2, sizeof d_odd2, "%s/dv-pin-x-1000", tdir);
+        armed = armed && !sy_mkdir_all(d_dead, 0700) && !sy_mkdir_all(d_live, 0700) && !sy_mkdir_all(d_new, 0700) && !sy_mkdir_all(d_odd, 0700) && !sy_mkdir_all(d_odd2, 0700);
+        armed = armed && !cx_fmt(sealp, sizeof sealp, "%s.sha", image) && !cx_fmt(statp, sizeof statp, "%s.stat", image);
+        if (armed) { sy_unlink(sealp); sy_unlink(statp); sy_unlink(image); }
+        const char *prev = sy_env("TMPDIR"); armed = armed && prev && !cx_fmt(oldt, sizeof oldt, "%s", prev) && !sy_setenv("TMPDIR", tdir, 1);
+        int ran = armed && invocation(left, "probe", "READY-LEFT", 0);
+        if (armed) sy_setenv("TMPDIR", oldt, 1);
+        checkpoint(ran, "sweep-case-build-ran");
+        checkpoint(ran && sy_exists(d_dead) == 0, "sweep-removes-dead-old-dv-pin-dir");
+        checkpoint(ran && sy_exists(d_live) == 1 && sy_exists(d_new) == 1, "sweep-keeps-live-owner-and-recent-dirs");
+        checkpoint(ran && sy_exists(d_odd) == 1 && sy_exists(d_odd2) == 1, "sweep-keeps-inexact-names");
     }
     unsigned char *bytes = 0;
     int64_t size = 0;
