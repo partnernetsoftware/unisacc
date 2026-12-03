@@ -159,15 +159,22 @@ int main(int argc, char **argv) {
         "DV_PIN_DIR", "DEVSVC_DEV", "DEVSVC_REPO_TABLE", "DEVSVC_REPO_TABLE_PIN",
         "DEVSVC_SELF_BIN", "UNISACC_FLOW_ROOT", "UNISACC_FLOW_ROOT_JOB", 0
     };
-    if (sy_cwd(root, sizeof root) < 0 || argc > 2 ||
+    int prep = argc == 3 && !strcmp(argv[1], "--launcher");   /* 登记批次传入已备好的 devsvc-tool 材料(与内容身份绑定),不在检查内冷编 */
+    if (sy_cwd(root, sizeof root) < 0 || argc > 3 || (argc == 3 && !prep) ||
         sy_mkdtemp(sy_tmpdir(), "devsvc-pin-scope-", scratch, sizeof scratch)) return 2;
     path(product, sizeof product, root, "unisacc.com");
     path(launcher, sizeof launcher, scratch, "launcher");
-    if (argc == 2) {
-        if (sy_realpath(argv[1], source, sizeof source) < 0) return 2;
-    } else path(source, sizeof source, root, "tools/devsvc.cx");
-    char *compile[] = {"sh", product, "-o", launcher, source, 0};
-    need(root, compile);
+    if (prep) {
+        unsigned char *lb = 0; int64_t ln = 0;
+        if (sy_read_file(argv[2], &lb, &ln, 1LL << 28) || !lb || ln <= 0 || sy_write_atomic(launcher, (char *)lb, (long)ln, 0700)) return 2;
+        free(lb);
+    } else {
+        if (argc == 2) {
+            if (sy_realpath(argv[1], source, sizeof source) < 0) return 2;
+        } else path(source, sizeof source, root, "tools/devsvc.cx");
+        char *compile[] = {"sh", product, "-o", launcher, source, 0};
+        need(root, compile);
+    }
     for (int i = 0; envs[i]; i++) sy_unsetenv(envs[i]);
     path(home, sizeof home, scratch, "home");
     path(left, sizeof left, scratch, "left");
@@ -199,6 +206,23 @@ int main(int argc, char **argv) {
         armed = armed && !cx_fmt(nm, sizeof nm, "dv-pin-%d-1000", sy_pid()) && !cx_fmt(d_live, sizeof d_live, "%s/%s", tdir, nm);
         armed = armed && !cx_fmt(nm, sizeof nm, "dv-pin-2147483001-%ld", now) && !cx_fmt(d_new, sizeof d_new, "%s/%s", tdir, nm);
         armed = armed && !cx_fmt(d_odd, sizeof d_odd, "%s/dv-pin-2147483002-1000-extra", tdir) && !cx_fmt(d_odd2, sizeof d_odd2, "%s/dv-pin-x-1000", tdir);
+        /* 锁文件在目录旁(目录外,dv-pin-PID-MS.lock):d_dead 配一把无人持有的锁(构造者已死),d_held 配一把由本检查持有的锁
+           (名字里的 pid 不在 /proc,模拟另一 pid 命名空间里的存活构造者),d_leg_old 是无锁的旧版目录且目录 mtime 早于 24 小时前 */
+        char d_held[4096], d_leg_old[4096], lk_dead[4096], lk_held[4096]; int held_fd = -1;
+        armed = armed && !cx_fmt(d_held, sizeof d_held, "%s/dv-pin-2147483003-1000", tdir) && !cx_fmt(d_leg_old, sizeof d_leg_old, "%s/dv-pin-2147483004-1000", tdir);
+        armed = armed && !cx_fmt(lk_dead, sizeof lk_dead, "%s.lock", d_dead) && !cx_fmt(lk_held, sizeof lk_held, "%s.lock", d_held);
+        armed = armed && !sy_mkdir_all(d_held, 0700) && !sy_mkdir_all(d_leg_old, 0700) && !sy_write_atomic(lk_dead, "x", 1, 0600) && !sy_write_atomic(lk_held, "x", 1, 0600);
+        if (armed) { held_fd = sy_open(lk_held, O_RDWR, 0600); armed = held_fd >= 0 && sy_flock(held_fd, 2 | 4) == 0; }
+        armed = armed && !sy_utimes(d_leg_old, now / 1000 - 25 * 3600, 0, now / 1000 - 25 * 3600, 0);
+        /* 锁路径不指向所锁 inode:d_sym 的锁是符号链接,指向一个无人持有的文件,加锁成功也不得据此清目录。
+           孤儿锁文件(无目录):o_old 空闲且 2 小时前 -> 删;o_new 空闲但新 -> 留;o_held 老但被本检查持有 -> 留 */
+        char d_sym[4096], lk_sym[4096], tgt[4096], o_old[4096], o_new[4096], o_held[4096]; int oheld_fd = -1;
+        armed = armed && !cx_fmt(d_sym, sizeof d_sym, "%s/dv-pin-2147483005-1000", tdir) && !cx_fmt(lk_sym, sizeof lk_sym, "%s.lock", d_sym) && !cx_fmt(tgt, sizeof tgt, "%s/free-target", tdir);
+        armed = armed && !cx_fmt(o_old, sizeof o_old, "%s/dv-pin-2147483006-1000.lock", tdir) && !cx_fmt(o_new, sizeof o_new, "%s/dv-pin-2147483007-1000.lock", tdir) && !cx_fmt(o_held, sizeof o_held, "%s/dv-pin-2147483008-1000.lock", tdir);
+        armed = armed && !sy_mkdir_all(d_sym, 0700) && !sy_write_atomic(tgt, "x", 1, 0600) && !sy_symlink(tgt, lk_sym);
+        armed = armed && !sy_write_atomic(o_old, "x", 1, 0600) && !sy_write_atomic(o_new, "x", 1, 0600) && !sy_write_atomic(o_held, "x", 1, 0600);
+        armed = armed && !sy_utimes(o_old, now / 1000 - 7200, 0, now / 1000 - 7200, 0) && !sy_utimes(o_held, now / 1000 - 7200, 0, now / 1000 - 7200, 0);
+        if (armed) { oheld_fd = sy_open(o_held, O_RDWR, 0600); armed = oheld_fd >= 0 && sy_flock(oheld_fd, 2 | 4) == 0; }
         armed = armed && !sy_mkdir_all(d_dead, 0700) && !sy_mkdir_all(d_live, 0700) && !sy_mkdir_all(d_new, 0700) && !sy_mkdir_all(d_odd, 0700) && !sy_mkdir_all(d_odd2, 0700);
         armed = armed && !cx_fmt(sealp, sizeof sealp, "%s.sha", image) && !cx_fmt(statp, sizeof statp, "%s.stat", image);
         if (armed) { sy_unlink(sealp); sy_unlink(statp); sy_unlink(image); }
@@ -206,7 +230,14 @@ int main(int argc, char **argv) {
         int ran = armed && invocation(left, "probe", "READY-LEFT", 0);
         if (armed) sy_setenv("TMPDIR", oldt, 1);
         checkpoint(ran, "sweep-case-build-ran");
-        checkpoint(ran && sy_exists(d_dead) == 0, "sweep-removes-dead-old-dv-pin-dir");
+        checkpoint(ran && sy_exists(d_dead) == 0 && sy_exists(lk_dead) == 0, "sweep-removes-dead-old-dv-pin-dir-and-its-lock");
+        checkpoint(ran && sy_exists(d_held) == 1 && sy_exists(lk_held) == 1, "sweep-keeps-dir-whose-lock-is-held-though-pid-not-in-proc");
+        checkpoint(ran && sy_exists(d_leg_old) == 0, "sweep-removes-lockless-legacy-dir-older-than-24h");
+        checkpoint(ran && sy_exists(d_sym) == 1, "sweep-keeps-dir-whose-lock-is-a-symlink-not-the-locked-inode");
+        checkpoint(ran && sy_exists(o_old) == 0, "sweep-removes-free-orphan-lock-older-than-1h");
+        checkpoint(ran && sy_exists(o_new) == 1 && sy_exists(o_held) == 1, "sweep-keeps-fresh-or-held-orphan-locks");
+        if (held_fd >= 0) sy_close(held_fd);
+        if (oheld_fd >= 0) sy_close(oheld_fd);
         checkpoint(ran && sy_exists(d_live) == 1 && sy_exists(d_new) == 1, "sweep-keeps-live-owner-and-recent-dirs");
         checkpoint(ran && sy_exists(d_odd) == 1 && sy_exists(d_odd2) == 1, "sweep-keeps-inexact-names");
     }

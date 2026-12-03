@@ -1,0 +1,478 @@
+/* tools/check-v01x-exit.cx -- v0.1.x total exit gate (U19-3). Expected RED until U19-1 and U19-2 land.
+ *
+ *   sh ./unisacc.com tools/check-v01x-exit.cx -- --tape-sha HEX64 [--root DIR]
+ *   sh ./unisacc.com tools/check-v01x-exit.cx -- --self-test
+ *
+ * Reads, dynamically and relative to --root (default "."):
+ *   exec/facts/nn-migration-baseline/slice-units.tsv          unit list (9 cols, '#' lines are comments)
+ *   exec/facts/nn-migration-baseline/migration-admission.tsv  unit x six targets (21 cols), verdict ADMIT|VETO only
+ *   exec/facts/tape-units.tsv                                 tape units (15 cols), all six target states S2|S3
+ *   build/executor-measure.tsv                                exactly six targets, PASS, one tape_sha256, one source_commit
+ * No unit name list is hard-coded: the unit set comes from slice-units.tsv, and every tape-units root_key
+ * (including routespan) must be a slice-units key.
+ * Refusals (each prints GAP<TAB>code<TAB>detail, exact totals in GAPCODE lines): unreadable or empty table,
+ * bad column count, missing or duplicate or extra row, non-terminal state, wrong identity, incomplete target set.
+ * Candidate identity is mandatory: --tape-sha must equal the tape_sha256 of every executor-measure row; without it the
+ * gate is red (stale rows bound to an older candidate must never turn green).
+ * Not checked here (no column carries it yet): cxsa_valid=0, moved-out byte equality, fork root back to 1, the
+ * 16-step <=15x and 1.10x timing criteria. Green therefore means "tables complete and terminal", not release proof.
+ * Exit: 0 only when gaps=0; 1 red; 2 usage. Output ends with CHECK_V01X_EXIT<TAB>gaps=N<TAB>verdict=RED|GREEN.
+ * Self-test (registered batch): a green fixture plus one mutation per gap code; every mutation must be red with its code. */
+
+#pragma cx use text.fmt
+/* Bounded copy and append into a char array destination (sizeof of the array is the capacity). */
+/* Every formatted write is checked: a result of CAP or more (or negative) means truncation and is a gap. */
+static void gap(int code, const char *detail);
+static int snp(char *dst, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = tx_vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= cap) { gap(22, "formatted text truncated"); return 1; }
+    return 0;
+}
+#define cpyb(d, s) snp((d), sizeof(d), "%s", (s))
+#define catb(d, s) snp((d) + strlen(d), sizeof(d) - strlen(d), "%s", (s))
+static const char *TARGETS_ADM[6] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+static const char *TARGETS_MEAS[6] = {"lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"};
+static const char *TAPE_COLS[6] = {"lnx_x86_64", "lnx_arm64", "osx_x86_64", "osx_arm64", "win_x86_64", "win_arm64"};
+
+#define MAXU 512
+#define MAXF 40
+#define NCODE 24
+
+static const char *CODE_NAME[NCODE] = {
+    "table-unreadable", "table-empty", "bad-columns", "slice-dup", "slice-nonterminal",
+    "adm-missing", "adm-dup", "adm-extra", "adm-target", "adm-nonterminal", "adm-unmeasured",
+    "tape-dup", "tape-identity-root-key", "tape-identity-file", "tape-target-incomplete", "tape-nonterminal",
+    "measure-targets", "measure-verdict", "measure-identity", "identity-not-supplied", "slice-key", "tape-unit", "truncated", ""};
+static long g_code[NCODE];
+static long g_gaps;
+static int g_quiet;
+static long g_printed;
+
+static void gap(int code, const char *detail) {
+    g_code[code]++;
+    g_gaps++;
+    if (!g_quiet && g_code[code] <= 6) { printf("GAP\t%s\t%s\n", CODE_NAME[code], detail ? detail : "-"); g_printed++; }
+}
+
+static char *slurp(const char *path, long *outn) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
+    long sz = ftell(f);
+    if (sz < 0 || sz > 16777216L) { fclose(f); return 0; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return 0; }
+    char *b = malloc((size_t)sz + 2);
+    if (!b) { fclose(f); return 0; }
+    long n = (long)fread(b, 1, (size_t)sz, f);
+    if (n != sz) { fclose(f); free(b); return 0; }
+    fclose(f);
+    b[n] = '\n'; b[n + 1] = 0;
+    *outn = n;
+    return b;
+}
+
+/* Next data row of the buffer (in place, tab-split). Returns 0 at end. */
+static int next_row(char **cursor, char **fields, int *nf) {
+    char *p = *cursor;
+    for (;;) {
+        if (!*p) return 0;
+        char *e = strchr(p, '\n');
+        if (!e) return 0;
+        *e = 0;
+        char *line = p;
+        *cursor = e + 1;
+        p = e + 1;
+        if (line[0] == 0 || line[0] == '#') continue;
+        int n = 0;
+        fields[n++] = line;
+        for (char *q = line; *q && n < MAXF; q++) if (*q == '\t') { *q = 0; fields[n++] = q + 1; }
+        *nf = n;
+        return 1;
+    }
+}
+
+static int is_hex64(const char *s) {
+    int n = 0;
+    for (; s[n]; n++) if (!((s[n] >= '0' && s[n] <= '9') || (s[n] >= 'a' && s[n] <= 'f'))) return 0;
+    return n == 64;
+}
+
+static void joinp(char *out, long cap, const char *root, const char *rel) {
+    snp(out, (size_t)cap, "%s/%s", root, rel);
+}
+
+static char *open_table(const char *root, const char *rel) {
+    char p[1100]; long n = 0;
+    joinp(p, sizeof p, root, rel);
+    char *b = slurp(p, &n);
+    if (!b) { gap(0, rel); return 0; }
+    return b;
+}
+
+static char g_keys[MAXU][64];
+static int g_nkeys;
+static long g_slice_rows, g_adm_rows, g_adm_expect, g_tape_rows, g_meas_rows;
+
+static void check_slice(const char *root) {
+    char *buf = open_table(root, "exec/facts/nn-migration-baseline/slice-units.tsv");
+    g_nkeys = 0; g_slice_rows = 0;
+    if (!buf) return;
+    char *cur = buf, *f[MAXF]; int nf;
+    while (next_row(&cur, f, &nf)) {
+        g_slice_rows++;
+        if (nf != 9) { gap(2, "slice-units row"); continue; }
+        if (!f[0][0] || strlen(f[0]) >= 64) { gap(20, "slice key empty or too long"); continue; }
+        int dup = 0;
+        for (int i = 0; i < g_nkeys; i++) if (!strcmp(g_keys[i], f[0])) dup = 1;
+        if (dup) { gap(3, f[0]); continue; }
+        if (g_nkeys >= MAXU) { gap(2, "slice-units over 512 units"); continue; }
+        cpyb(g_keys[g_nkeys++], f[0]);
+        const char *o = f[7];
+        if (!(!strcmp(o, "-") || !strcmp(o, "留切片") || !strcmp(o, "迁表") || !strcmp(o, "迁VM字节码") || !strcmp(o, "按规则"))) {
+            char d[200]; snp(d, sizeof d, "%s override=%s", f[0], o); gap(4, d);
+        }
+    }
+    if (g_slice_rows == 0) gap(1, "slice-units.tsv");
+    free(buf);
+}
+
+static int key_index(const char *k) {
+    for (int i = 0; i < g_nkeys; i++) if (!strcmp(g_keys[i], k)) return i;
+    return -1;
+}
+
+static void check_adm(const char *root) {
+    char *buf = open_table(root, "exec/facts/nn-migration-baseline/migration-admission.tsv");
+    g_adm_rows = 0; g_adm_expect = (long)g_nkeys * 6;
+    if (!buf) return;
+    static unsigned char seen[MAXU][6];
+    memset(seen, 0, sizeof seen);
+    char *cur = buf, *f[MAXF]; int nf, first = 1;
+    while (next_row(&cur, f, &nf)) {
+        if (first) { first = 0; if (!strcmp(f[0], "unit")) continue; }
+        g_adm_rows++;
+        if (nf != 21) { gap(2, "admission row"); continue; }
+        int ui = key_index(f[0]);
+        if (ui < 0) { gap(7, f[0]); continue; }
+        int t = -1;
+        for (int i = 0; i < 6; i++) if (!strcmp(f[1], TARGETS_ADM[i])) t = i;
+        if (t < 0) { char d[200]; snp(d, sizeof d, "%s target=%s", f[0], f[1]); gap(8, d); continue; }
+        if (seen[ui][t]++) { char d[200]; snp(d, sizeof d, "%s %s", f[0], f[1]); gap(6, d); continue; }
+        const char *v = f[17];
+        char d[200]; snp(d, sizeof d, "%s %s verdict=%s", f[0], f[1], v);
+        if (strcmp(v, "ADMIT") && strcmp(v, "VETO")) { gap(9, d); continue; }
+        if (!strcmp(v, "ADMIT") && (!strcmp(f[5], "UNMEASURED") || !strcmp(f[9], "UNMEASURED") || !strcmp(f[3], "UNMEASURED"))) gap(10, d);
+    }
+    if (g_adm_rows == 0) gap(1, "migration-admission.tsv");
+    for (int u = 0; u < g_nkeys; u++)
+        for (int t = 0; t < 6; t++)
+            if (!seen[u][t]) { char d[200]; snp(d, sizeof d, "%s %s", g_keys[u], TARGETS_ADM[t]); gap(5, d); }
+    free(buf);
+}
+
+static int file_exists(const char *root, const char *rel) {
+    char p[1100]; joinp(p, sizeof p, root, rel);
+    FILE *f = fopen(p, "rb");
+    if (!f) return 0;
+    fclose(f); return 1;
+}
+
+static void check_tape(const char *root) {
+    char *buf = open_table(root, "exec/facts/tape-units.tsv");
+    g_tape_rows = 0;
+    if (!buf) return;
+    char *cur = buf, *f[MAXF]; int nf, first = 1;
+    char seen_u[64][64]; int ns = 0;
+    int col[6];
+    for (int i = 0; i < 6; i++) col[i] = -1;
+    while (next_row(&cur, f, &nf)) {
+        if (first) {
+            first = 0;
+            if (!strcmp(f[0], "unit")) {
+                for (int i = 0; i < nf; i++) for (int t = 0; t < 6; t++) if (!strcmp(f[i], TAPE_COLS[t])) col[t] = i;
+                int ok = 1; for (int t = 0; t < 6; t++) if (col[t] < 0) ok = 0;
+                if (!ok) gap(2, "tape-units header lacks a target column");
+                continue;
+            }
+            gap(2, "tape-units has no header");
+        }
+        g_tape_rows++;
+        if (nf != 15 || col[0] < 0) { gap(2, "tape-units row"); continue; }
+        char d[300];
+        int dup = 0;
+        for (int i = 0; i < ns; i++) if (!strcmp(seen_u[i], f[0])) dup = 1;
+        if (dup) { gap(11, f[0]); continue; }
+        if (ns < 64 && strlen(f[0]) < 64) cpyb(seen_u[ns++], f[0]);
+        if (!f[0][0]) gap(21, "empty unit");
+        if (key_index(f[1]) < 0) { snp(d, sizeof d, "%s root_key=%s not in slice-units", f[0], f[1]); gap(12, d); }
+        if (!file_exists(root, f[2])) { snp(d, sizeof d, "%s m1_source=%s", f[0], f[2]); gap(13, d); }
+        if (!file_exists(root, f[3])) { snp(d, sizeof d, "%s guest_source=%s", f[0], f[3]); gap(13, d); }
+        for (int t = 0; t < 6; t++) {
+            const char *s = f[col[t]];
+            snp(d, sizeof d, "%s %s state=%s", f[0], TAPE_COLS[t], s);
+            if (!strcmp(s, "S2") || !strcmp(s, "S3")) continue;
+            if (!strcmp(s, "not-wired") || !s[0] || !strcmp(s, "-")) gap(14, d); else gap(15, d);
+        }
+    }
+    if (g_tape_rows == 0) gap(1, "tape-units.tsv");
+    free(buf);
+}
+
+static void check_measure(const char *root, const char *want_sha) {
+    char *buf = open_table(root, "build/executor-measure.tsv");
+    g_meas_rows = 0;
+    if (!want_sha || !is_hex64(want_sha)) gap(19, want_sha ? "--tape-sha is not 64 lowercase hex" : "no --tape-sha");
+    if (!buf) return;
+    char *cur = buf, *f[MAXF]; int nf, first = 1;
+    unsigned char seen[6]; memset(seen, 0, sizeof seen);
+    char sha0[80] = "", commit0[80] = "";
+    while (next_row(&cur, f, &nf)) {
+        if (first) { first = 0; if (!strcmp(f[0], "target")) continue; }
+        g_meas_rows++;
+        char d[300];
+        if (nf < 10) { gap(2, "executor-measure row"); continue; }
+        int t = -1;
+        for (int i = 0; i < 6; i++) if (!strcmp(f[0], TARGETS_MEAS[i])) t = i;
+        if (t < 0) { snp(d, sizeof d, "target=%s", f[0]); gap(16, d); continue; }
+        if (seen[t]++) { snp(d, sizeof d, "duplicate target=%s", f[0]); gap(16, d); continue; }
+        if (strcmp(f[4], "PASS")) { snp(d, sizeof d, "%s verdict=%s", f[0], f[4]); gap(17, d); }
+        if (!is_hex64(f[1])) { snp(d, sizeof d, "%s tape_sha256 malformed", f[0]); gap(18, d); }
+        else if (want_sha && strcmp(f[1], want_sha)) { snp(d, sizeof d, "%s tape_sha256 != candidate", f[0]); gap(18, d); }
+        if (!sha0[0]) { snp(sha0, sizeof sha0, "%s", f[1]); snp(commit0, sizeof commit0, "%s", f[7]); }
+        else {
+            if (strcmp(sha0, f[1])) { snp(d, sizeof d, "%s tape_sha256 differs between rows", f[0]); gap(18, d); }
+            if (strcmp(commit0, f[7])) { snp(d, sizeof d, "%s source_commit differs between rows", f[0]); gap(18, d); }
+        }
+    }
+    for (int t = 0; t < 6; t++) if (!seen[t]) { char d[100]; snp(d, sizeof d, "missing target=%s", TARGETS_MEAS[t]); gap(16, d); }
+    free(buf);
+}
+
+static long run_gate(const char *root, const char *want_sha) {
+    memset(g_code, 0, sizeof g_code);
+    g_gaps = 0; g_printed = 0;
+    check_slice(root);
+    check_adm(root);
+    check_tape(root);
+    check_measure(root, want_sha);
+    return g_gaps;
+}
+
+static void report(void) {
+    printf("COUNT\tslice_units=%d\tslice_rows=%ld\tadmission_rows=%ld\tadmission_expected=%ld\ttape_units=%ld\tmeasure_rows=%ld\n",
+           g_nkeys, g_slice_rows, g_adm_rows, g_adm_expect, g_tape_rows, g_meas_rows);
+    for (int i = 0; i < NCODE; i++) if (g_code[i]) printf("GAPCODE\t%s\t%ld\n", CODE_NAME[i], g_code[i]);
+    if (g_gaps > g_printed) printf("GAP_LIST_TRUNCATED\tprinted=%ld\ttotal=%ld\n", g_printed, g_gaps);
+    printf("CHECK_V01X_EXIT\tgaps=%ld\tverdict=%s\n", g_gaps, g_gaps == 0 ? "GREEN" : "RED");
+}
+
+/* ---------------- self-test ---------------- */
+static const char *FSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const char *FSHA2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+static void mkd(const char *root, const char *rel) {
+    char p[1100]; joinp(p, sizeof p, root, rel);
+    (void)mkdir(p, 0700);
+}
+static void put(const char *root, const char *rel, const char *s) {
+    char p[1100]; joinp(p, sizeof p, root, rel);
+    FILE *f = fopen(p, "wb");
+    if (f) { fputs(s, f); fclose(f); }
+}
+static void rm(const char *root, const char *rel) {
+    char p[1100]; joinp(p, sizeof p, root, rel);
+    (void)unlink(p);
+}
+
+enum { M_NONE, M_NOSLICE, M_EMPTYSLICE, M_SLICEDUP, M_SLICENT, M_ADMDROP, M_ADMDUP, M_ADMPEND, M_ADMEXTRA, M_ADMUNMEAS,
+       M_ADMTARGET, M_ADMCOLS, M_TAPEDUP, M_TAPEROOT, M_TAPEFILE, M_TAPENW, M_TAPEBAD, M_MEAS5, M_MEASFAIL, M_MEASSHA,
+       M_MEASCOMMIT, M_NOMEAS, M_NOTAPE, M_NOADM, M_ADMT_ALL, M_TAPELONG };
+/* 200 'x': a root_key this long overflows the 200-byte detail buffer of the tape-units row check. */
+static const char LONGKEY[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+
+static const char *UNITS[3] = {"a.o", "b.o", "c.o"};
+
+static void build(const char *root, int mut) {
+    static char buf[16384];
+    char line[600];
+    mkd(root, "exec"); mkd(root, "exec/facts"); mkd(root, "exec/facts/nn-migration-baseline");
+    mkd(root, "build"); mkd(root, "src"); mkd(root, "g");
+    rm(root, "exec/facts/nn-migration-baseline/slice-units.tsv");
+    rm(root, "exec/facts/nn-migration-baseline/migration-admission.tsv");
+    rm(root, "exec/facts/tape-units.tsv");
+    rm(root, "build/executor-measure.tsv");
+    put(root, "src/m1.cx", "x\n"); put(root, "g/guest.cx", "x\n");
+    snp(buf, sizeof buf, "# key\tsource\tmodule\tuses\tlines\theap\trecursive\toverride\tnote\n");
+    for (int u = 0; u < 3; u++) {
+        const char *ov = u == 0 ? "-" : (u == 1 ? "留切片" : "迁表");
+        if (mut == M_SLICENT && u == 2) ov = "先拆分后迁";
+        snp(line, sizeof line, "%s\ts.cx\tmod\t-\t1\t0\t0\t%s\tn\n", UNITS[u], ov);
+        catb(buf, line);
+    }
+    if (mut == M_SLICEDUP) catb(buf, "a.o\ts.cx\tmod\t-\t1\t0\t0\t-\tn\n");
+    if (mut == M_EMPTYSLICE) snp(buf, sizeof buf, "# key\tsource\n");
+    if (mut != M_NOSLICE) put(root, "exec/facts/nn-migration-baseline/slice-units.tsv", buf);
+
+    snp(buf, sizeof buf, "unit\ttarget\tdest_class\tgolden_kind\tgolden_cases\tgolden_pass\tpath\tcalls_per_run\tsteps_per_call\tcost_us_per_run\tbudget_us\tbridge_shape\tblockers_n\tsource_kind\tlive_bytes\tobj_bytes\tsize_delta\tverdict\tveto_reason\tgen_friendly\tentries_n\n");
+    for (int u = 0; u < 3; u++) for (int t = 0; t < 6; t++) {
+        const char *verdict = (u == 1) ? "VETO" : "ADMIT";
+        const char *gp = "1";
+        const char *target = TARGETS_ADM[t];
+        if (mut == M_ADMDROP && u == 0 && t == 0) continue;
+        if (mut == M_ADMT_ALL && t == 5) continue;
+        if (mut == M_ADMPEND && u == 2 && t == 3) verdict = "PENDING";
+        if (mut == M_ADMUNMEAS && u == 0 && t == 1) gp = "UNMEASURED";
+        if (mut == M_ADMTARGET && u == 0 && t == 2) target = "lnx/riscv64";
+        snp(line, sizeof line, "%s\t%s\ttape VM\tg\t1\t%s\thot\t1\t1\t1\t1\tb\t0\ts\t1\t1\t0\t%s\t-\tno\t1\n", UNITS[u], target, gp, verdict);
+        if (mut == M_ADMCOLS && u == 1 && t == 1) snp(line, sizeof line, "b.o\t%s\tshort\n", target);
+        catb(buf, line);
+        if (mut == M_ADMDUP && u == 0 && t == 3) catb(buf, line);
+    }
+    if (mut == M_ADMEXTRA) catb(buf, "zz.o\tlnx/x86_64\ttape VM\tg\t1\t1\thot\t1\t1\t1\t1\tb\t0\ts\t1\t1\t0\tADMIT\t-\tno\t1\n");
+    if (mut != M_NOADM) put(root, "exec/facts/nn-migration-baseline/migration-admission.tsv", buf);
+
+    snp(buf, sizeof buf, "unit\troot_key\tm1_source\tguest_source\tabi_tag\tguest_sym\tmax_ret\tbudget\trefuse_tag\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\n");
+    snp(line, sizeof line, "ta\t%s\tsrc/m1.cx\t%s\tT\tmain\t1\t1\tR\tS3\tS3\tS2\tS2\tS2\t%s\n",
+             mut == M_TAPEROOT ? "nokey.o" : (mut == M_TAPELONG ? LONGKEY : "a.o"), mut == M_TAPEFILE ? "g/missing.cx" : "g/guest.cx",
+             mut == M_TAPENW ? "not-wired" : (mut == M_TAPEBAD ? "S9" : "S2"));
+    catb(buf, line);
+    snp(line, sizeof line, "tb\tc.o\tsrc/m1.cx\tg/guest.cx\tT\tmain\t1\t1\tR\tS2\tS2\tS2\tS2\tS2\tS2\n");
+    catb(buf, line);
+    if (mut == M_TAPEDUP) catb(buf, line);
+    if (mut != M_NOTAPE) put(root, "exec/facts/tape-units.tsv", buf);
+
+    snp(buf, sizeof buf, "target\ttape_sha256\tci_run_id\tworkflow\tverdict\tmeasured_at\tworkflow_head_sha\tsource_commit\tfreeze_base\ttools_commit\tnote\n");
+    for (int t = 0; t < 6; t++) {
+        if (mut == M_MEAS5 && t == 5) continue;
+        snp(line, sizeof line, "%s\t%s\t1\tw.yml\t%s\t2026-12-04T00:00:00Z\th\t%s\tf\ttc\tn\n", TARGETS_MEAS[t],
+                 (mut == M_MEASSHA && t == 2) ? FSHA2 : FSHA, (mut == M_MEASFAIL && t == 1) ? "FAIL" : "PASS",
+                 (mut == M_MEASCOMMIT && t == 3) ? "cc2" : "cc1");
+        catb(buf, line);
+    }
+    if (mut != M_NOMEAS) put(root, "build/executor-measure.tsv", buf);
+}
+
+static void cleanup(const char *root) {
+    rm(root, "exec/facts/nn-migration-baseline/slice-units.tsv");
+    rm(root, "exec/facts/nn-migration-baseline/migration-admission.tsv");
+    rm(root, "exec/facts/tape-units.tsv");
+    rm(root, "build/executor-measure.tsv");
+    rm(root, "src/m1.cx"); rm(root, "g/guest.cx");
+    char p[1100];
+    const char *dirs[] = {"g", "src", "build", "exec/facts/nn-migration-baseline", "exec/facts", "exec"};
+    for (int i = 0; i < 6; i++) { joinp(p, sizeof p, root, dirs[i]); (void)rmdir(p); }
+    (void)rmdir(root);
+}
+
+static int g_pass, g_fail;
+static void ck(int c, const char *name) {
+    if (c) { g_pass++; printf("PASS\t%s\n", name); } else { g_fail++; printf("FAIL\t%s\n", name); }
+}
+
+struct mcase { int m; const char *name; int code; };
+
+/* Policy guard: the gate proper is expected red, so the registry may name this tool only through exactly one
+ * row whose args are exactly "--self-test" (green fixture check). Any other row would run the red gate as a
+ * daily/commit/release batch. TEXT is a tests/batches.tsv image (modified in place). Returns 1 when sound. */
+static int policy_sound(char *text) {
+    int rows = 0, bad = 0;
+    char *cur = text, *f[MAXF]; int nf;
+    for (;;) {
+        char *e = strchr(cur, '\n');
+        if (!e) break;
+        *e = 0;
+        char *line = cur; cur = e + 1;
+        if (!line[0]) continue;
+        nf = 0; f[nf++] = line;
+        for (char *q = line; *q && nf < MAXF; q++) if (*q == '\t') { *q = 0; f[nf++] = q + 1; }
+        {   int names_tool = !strncmp(f[0], "check-v01x-exit", 15);
+            for (int k = 1; k < nf; k++) if (!strcmp(f[k], "tools/check-v01x-exit.cx")) names_tool = 1;
+            if (!names_tool) continue; }
+        if (nf < 14) { bad++; continue; }
+        if (strcmp(f[0], "check-v01x-exit-selftest") || strcmp(f[9], "--self-test")) bad++;
+        rows++;
+    }
+    return rows == 1 && bad == 0;
+}
+
+static int policy_text(const char *s) {
+    char *c = malloc(strlen(s) + 2);
+    if (!c) return 0;
+    snp(c, strlen(s) + 2, "%s", s);
+    int r = policy_sound(c);
+    free(c);
+    return r;
+}
+
+static int self_test(void) {
+    const char *tmp = getenv("TMPDIR");
+    char root[1000];
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    snp(root, sizeof root, "%s/v01x-exit-st-%ld", tmp, (long)getpid());
+    if (mkdir(root, 0700) != 0) { printf("FAIL\tfixture-root-unavailable\n"); return 2; }
+    g_quiet = 1;
+    static struct mcase cases[] = {
+        {M_NOSLICE, "missing-slice-table", 0}, {M_EMPTYSLICE, "empty-slice-table", 1}, {M_SLICEDUP, "duplicate-slice-key", 3},
+        {M_SLICENT, "slice-nonterminal-override", 4}, {M_ADMDROP, "admission-missing-row", 5}, {M_ADMT_ALL, "admission-target-set-incomplete", 5},
+        {M_ADMDUP, "admission-duplicate-row", 6}, {M_ADMEXTRA, "admission-extra-unit", 7}, {M_ADMTARGET, "admission-unknown-target", 8},
+        {M_ADMPEND, "admission-pending-verdict", 9}, {M_ADMUNMEAS, "admission-admit-unmeasured", 10}, {M_ADMCOLS, "admission-bad-columns", 2},
+        {M_TAPEDUP, "tape-duplicate-unit", 11}, {M_TAPEROOT, "tape-root-key-not-in-slice", 12}, {M_TAPEFILE, "tape-source-file-missing", 13},
+        {M_TAPENW, "tape-target-not-wired", 14}, {M_TAPEBAD, "tape-state-unknown", 15}, {M_MEAS5, "measure-five-targets", 16},
+        {M_MEASFAIL, "measure-verdict-fail", 17}, {M_MEASSHA, "measure-sha-differs", 18}, {M_MEASCOMMIT, "measure-commit-differs", 18},
+        {M_TAPELONG, "tape-detail-truncated", 22}, {M_NOMEAS, "missing-measure-table", 0}, {M_NOTAPE, "missing-tape-table", 0}, {M_NOADM, "missing-admission-table", 0},
+    };
+    build(root, M_NONE);
+    long g = run_gate(root, FSHA);
+    ck(g == 0 && g_nkeys == 3 && g_adm_rows == 18 && g_adm_expect == 18 && g_tape_rows == 2 && g_meas_rows == 6, "green-fixture-green-with-exact-counts");
+    ck(run_gate(root, 0) > 0 && g_code[19] == 1, "no-candidate-identity-is-red");
+    ck(run_gate(root, FSHA2) > 0 && g_code[18] == 6, "wrong-candidate-identity-is-red");
+    ck(run_gate(root, "AAAA") > 0 && g_code[19] == 1, "malformed-candidate-identity-is-red");
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        build(root, cases[i].m);
+        g = run_gate(root, FSHA);
+        char nm[160]; snp(nm, sizeof nm, "mutation-%s-red-with-%s", cases[i].name, CODE_NAME[cases[i].code]);
+        ck(g > 0 && g_code[cases[i].code] > 0, nm);
+    }
+    build(root, M_NONE);
+    ck(run_gate(root, FSHA) == 0, "green-fixture-green-again-after-mutations");
+    cleanup(root);
+    ck(run_gate("/nonexistent-v01x-root", FSHA) >= 4 && g_code[0] == 4, "absent-root-is-red-four-unreadable-tables");
+    {
+        const char *ok = "check-v01x-exit-selftest\tIMPLEMENTED\tinterfaces\ttools/check-v01x-exit.cx\tSOURCE\tlnx/x86_64\t85\t-\ttools/check-v01x-exit.cx\t--self-test\tx\trc0:X\tproduct\tcommit\n";
+        const char *red = "check-v01x-exit\tIMPLEMENTED\tinterfaces\ttools/check-v01x-exit.cx\tSOURCE\tlnx/x86_64\t85\t-\ttools/check-v01x-exit.cx\t--tape-sha;x\tx\trc0:X\tproduct\tdaily\n";
+        const char *dash = "check-v01x-exit-selftest\tIMPLEMENTED\tinterfaces\ttools/check-v01x-exit.cx\tSOURCE\tlnx/x86_64\t85\t-\ttools/check-v01x-exit.cx\t-\tx\trc0:X\tproduct\tcommit\n";
+        char two[1200]; snp(two, sizeof two, "%s%s", ok, red);
+        char twice[1200]; snp(twice, sizeof twice, "%s%s", ok, ok);
+        ck(policy_text(ok) == 1, "policy-guard-accepts-single-selftest-row");
+        ck(policy_text("") == 0, "policy-guard-rejects-no-row");
+        ck(policy_text(red) == 0 && policy_text(dash) == 0, "policy-guard-rejects-red-gate-or-argless-row");
+        ck(policy_text(two) == 0 && policy_text(twice) == 0, "policy-guard-rejects-extra-or-duplicate-row");
+        char *reg = 0; long rn = 0;
+        reg = slurp("tests/batches.tsv", &rn);
+        ck(reg != 0, "policy-registry-readable");
+        if (reg) {
+            int has = strstr(reg, "check-v01x-exit") != 0;
+            ck(!has || policy_sound(reg), "policy-registry-names-gate-only-via-selftest");
+            free(reg);
+        }
+    }
+    g_quiet = 0;
+    printf("CHECK_V01X_EXIT_SELFTEST\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
+
+int main(int argc, char **argv) {
+    const char *root = ".", *sha = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--self-test")) return self_test();
+        else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (!strcmp(argv[i], "--tape-sha") && i + 1 < argc) sha = argv[++i];
+        else { fprintf(stderr, "usage: check-v01x-exit.cx -- [--root DIR] --tape-sha HEX64 | --self-test\n"); return 2; }
+    }
+    run_gate(root, sha);
+    report();
+    return g_gaps == 0 ? 0 : 1;
+}
