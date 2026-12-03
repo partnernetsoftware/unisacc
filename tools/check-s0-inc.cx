@@ -1,0 +1,296 @@
+/* tools/check-s0-inc.cx -- equality of the incremental plan/key (dvfp_load_inc) and the full one (dvfp_load) over an edit matrix.
+ * Every case: fresh fixture (5 units, a cxroot.tsv row, a quoted header), one incremental load to create the state, one edit, then
+ * dvfp_load_inc (state reuse allowed) against dvfp_load (full, new instance): same unit set and same key per unit, or both refuse.
+ * The expected route (how) is asserted too: 1 nothing changed, 2 only bodies (skeleton equal) re-keyed, 0 full plan.
+ * usage: cx tools/check-s0-inc.cx -- [COM]     (run from the repo root; COM defaults to ./unisacc.com)  prints CHECK_S0_INC<TAB>pass=N<TAB>fail=N; a shard digit 0..3 runs every fourth case */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sha
+#pragma cx use dv.dvfplan
+#pragma cx use dv.dvffmt
+#pragma cx use dv.dvfsh
+#pragma cx use dv.dvfbuild
+
+static int npass, nfail, g_need_ok, g_pre, g_shard = -1, g_ci;   /* g_shard 0..3: run every fourth case (cold run of a registered shard stays under 33 s: the closure compile is ~16 s, the cases are the rest); skeleton digests ride on shard 2, the memo cases (3.3 s sleeps) on shard 3 */
+static char fx[500], st[560];
+static const char *com;
+static void say(const char *n, int ok, const char *d) { printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", n, d); if (ok) npass++; else nfail++; }
+static void wr(const char *name, const char *s) {
+    char p[700]; dvf_fmt(p, sizeof p, "%s/%s", fx, name);
+    char d[700]; dvf_fmt(d, sizeof d, "%s", p); char *sl = strrchr(d, '/'); if (sl) { *sl = 0; sy_mkdir_all(d, 0755); }
+    sy_write_file(p, s, (int64_t)strlen(s), 0644);
+}
+static int sh(const char *c) { char o[400]; return dvf_sh(c, o, sizeof o); }   /* 80 s deadline per command (dvfsh) */
+static void fixture(void) {
+    char c[700]; dvf_fmt(c, sizeof c, "rm -rf %s; mkdir -p %s; rm -rf %s; mkdir -p %s", fx, fx, st, st); sh(c);
+    wr("cxroot.tsv", "CXROOT1\nR\tlib\tlibs\n");
+    wr("h.h", "#define H_ONE 1\n");
+    wr("leaf.cx", "#pragma cx module leaf\n#include \"h.h\"\nint leaf_val(int x) { char c = '{'; return x + H_ONE + (c == '{'); }\n");
+    wr("leaf2.cx", "#pragma cx module leaf\n#include \"h.h\"\nint leaf_val(int x) { return x + 7; }\n");
+    wr("leaf3.cx", "#pragma cx module leaf\n#include \"h.h\"\nint leaf_val(int x) { return x + 7; }\nint leaf_more(void) { return 1; }\n");
+    wr("a.cx", "#pragma cx module a\n#pragma cx use leaf\ntypedef struct { int f; } a_t;\ntypedef enum { A_ONE, A_TWO } a_e;\ntypedef union { int ui; long ul; } a_u;\nstatic int *a_pp = (int[]){ 1, 2 };\nint a_val(int x) { return leaf_val(x) + 2; }\nint a_at(int x) __attribute__((noinline)) { return x; }\nstatic int a_kr(x) int x; { return x + 1; }\n");
+    wr("b.cx", "#pragma cx module b\n#pragma cx use leaf\nint b_val(int x) { return leaf_val(x) + 5; }\n");
+    wr("libs/c.cx", "#pragma cx module c\nint c_val(int x) { return x + 3; }\n");
+    wr("libs2/c.cx", "#pragma cx module c\nint c_val(int x) { return x + 4; }\n");
+    wr("lib/c.cx", "#pragma cx module c\nint c_val(int x) { return x + 5; }\n");
+    wr("sub/d.cx", "#pragma cx module d\nint d_val(int x) { return x + 6; }\nenum { D_L = __LINE__ };\n");
+    wr("root.cx", "#pragma cx use a\n#pragma cx use b\n#pragma cx use lib.c\n#pragma cx use sub.d\nint main(int argc, char **argv) { return a_val(1) + b_val(2) + c_val(3) + d_val(4); }\n");
+    if (g_pre == 1) wr("b.cx", "\xEF\xBB\xBF#pragma cx use lib.c\n#pragma cx module b\n#pragma cx use leaf\nint b_val(int x) { return leaf_val(x) + c_val(x) + 5; }\n");   /* BOM before the first use line */
+    if (g_pre == 2) wr("b.cx", "#pragma cx module b\r\n#pragma cx use leaf\r\n#pragma cx use lib.c\r\nint b_val(int x) {\r\n return leaf_val(x) + c_val(x) + 5;\r\n}\r\n");   /* CRLF */
+    if (g_pre == 3) wr("b.cx", "#pragma cx module b\n#pragma cx use leaf\nstatic inline int b_in(int x) { return x + 1; }\nint b_val(int x) { return leaf_val(x) + b_in(5); }\n");
+    if (g_pre == 4) wr("b.cx", "#pragma cx module b\n#pragma cx use leaf\n#define B_DEF(n) int n(int x) { return leaf_val(x) + 5; }\nB_DEF(b_val)\n");
+    if (g_pre == 5) wr("b.cx", "#pragma cx module b\n#pragma cx use leaf\nint b_val(int x) { return leaf_val(x) + 5; }\nint b_g(int x) { return _Generic(x, int: 1, default: 2); }\n");
+    sh("true");
+    { char c2[700]; dvf_fmt(c2, sizeof c2, "rm -rf %s/lib", fx); sh(c2); }   /* lib/ is only created by the shadow cases */
+}
+static int replace(const char *name, const char *oldt, const char *newt) {
+    char p[700]; dvf_fmt(p, sizeof p, "%s/%s", fx, name);
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(p, &b, &n, 1 << 20)) return 1;
+    char *s = malloc((size_t)n + 1); dvf_copy(s, (long)n + 1, b, (long)n); s[n] = 0; free(b);
+    char *q = strstr(s, oldt); if (!q) { free(s); return 2; }
+    char *o = malloc((size_t)n + strlen(newt) + 8); size_t pre = (size_t)(q - s);
+    dvf_copy(o, (long)n + (long)strlen(newt) + 8, s, (long)pre); size_t k = pre + (size_t)dvf_fmt(o + pre, strlen(newt) + 2, "%s", newt);
+    dvf_copy(o + k, (long)n + (long)strlen(newt) + 8 - (long)k, q + strlen(oldt), (long)(n - (int64_t)pre - (int64_t)strlen(oldt))); k += (size_t)n - pre - strlen(oldt);
+    int r = sy_write_file(p, o, (int64_t)k, 0644); free(s); free(o); return r;
+}
+typedef struct { const char *ident, *flags, *com, *salt; } cfg_t;
+static void *load(const cfg_t *c, int inc, int *rc, int *how, int *nre) {
+    void *p = dvfp_new(); char root[700], why[300]; dvf_fmt(root, sizeof root, "%s/root.cx", fx);
+    dvfp_set_ident(p, c->ident, c->flags);
+    *rc = inc ? dvfp_load_inc(p, c->com, root, 60, 1, st, c->salt, why, sizeof why) : dvfp_load(p, c->com, root, 60, 1, why, sizeof why);
+    if (how) *how = inc ? dvfp_how(p) : 0;
+    if (nre) *nre = inc ? dvfp_nrekey(p) : 0;
+    return p;
+}
+static int same(void *a, void *b, char *d, int dc) {
+    if (dvfp_count(a) != dvfp_count(b)) { dvf_fmt(d, (size_t)dc, "unit count %d vs %d", dvfp_count(a), dvfp_count(b)); return 0; }
+    for (int i = 0; i < dvfp_count(a); i++) {
+        if (strcmp(dvfp_path(a, i), dvfp_path(b, i))) { dvf_fmt(d, (size_t)dc, "unit %d path %s vs %s", i, dvfp_path(a, i), dvfp_path(b, i)); return 0; }
+        if (strcmp(dvfp_key_of(a, i), dvfp_key_of(b, i))) { dvf_fmt(d, (size_t)dc, "unit %d (%s) key differs: incremental is stale or wrong", i, dvfp_path(a, i)); return 0; }
+    }
+    return 1;
+}
+/* expect: 0 full plan, 1 unchanged, 2 bodies only; allow_diff: incremental may succeed where the full plan refuses (accepted: the unit compile reports it) */
+static void run_case(const char *name, int expect, int allow_diff, int (*edit)(void), const char *oldt, const char *newt, const char *file) {
+    if (g_shard >= 0 && (g_ci++ % 4) != g_shard) return;
+    cfg_t base = { "prod=p\ncom=c\n", "", com, "salt1" }, cur = base;
+    fixture();
+    int rc0, h0; void *p0 = load(&base, 1, &rc0, &h0, 0);
+    if (rc0) { say(name, 0, "base load failed"); return; }
+    if (file) { if (replace(file, oldt, newt)) { say(name, 0, "edit did not apply"); return; } }
+    if (edit && edit()) { say(name, 0, "edit hook failed"); return; }
+    if (!strcmp(name, "env-ident")) cur.ident = "prod=p\ncom=c\ncenv=other\n";
+    if (!strcmp(name, "flags")) cur.flags = "-DX=1";
+    if (!strcmp(name, "com-path")) { char c[700]; dvf_fmt(c, sizeof c, "cp %s %s/com2.com", com, fx); sh(c); static char cp[700]; dvf_fmt(cp, sizeof cp, "%s/com2.com", fx); cur.com = cp; }
+    if (!strcmp(name, "salt")) cur.salt = "salt2";
+    int rci, hi, nre, rcf; void *pi = load(&cur, 1, &rci, &hi, &nre), *pf = load(&cur, 0, &rcf, 0, 0);
+    char d[400]; d[0] = 0;
+    int ok = 1;
+    if (rci && rcf && g_need_ok) { ok = 0; dvf_fmt(d, sizeof d, "both refuse: the fixture edit must be accepted by the plan to prove anything"); }
+    else if (rci && rcf) { dvf_fmt(d, sizeof d, "both refuse (equal)"); }
+    else if (rci != 0 && rcf == 0) { ok = 0; dvf_fmt(d, sizeof d, "incremental refused but full plan works"); }
+    else if (rci == 0 && rcf != 0) { ok = allow_diff; dvf_fmt(d, sizeof d, "incremental accepted what the full plan refuses (route %d)", hi); }
+    else {
+        ok = same(pi, pf, d, sizeof d);
+        if (ok && expect >= 0 && hi != expect) { ok = 0; dvf_fmt(d, sizeof d, "route how=%d expected %d", hi, expect); }
+        if (ok) dvf_fmt(d, sizeof d, "how=%d rekeyed=%d units=%d", hi, nre, dvfp_count(pi));
+    }
+    say(name, ok, d);
+    dvfp_free(p0); dvfp_free(pi); dvfp_free(pf);
+}
+static int e_touch(void) { return replace("leaf.cx", "int leaf_val", "int leaf_val"); }
+static int e_revert(void) { if (replace("leaf.cx", "x + H_ONE", "x + H_ONE + 9")) return 1; return replace("leaf.cx", "x + H_ONE + 9", "x + H_ONE"); }
+static int e_shadow_create(void) { char c[700]; dvf_fmt(c, sizeof c, "mkdir -p %s/lib && cp %s/libs2/c.cx %s/lib/c.cx", fx, fx, fx); return sh(c); }
+static int e_subroot(void) { wr("sub/cxroot.tsv", "CXROOT1\nR\tzz\tq\n"); return 0; }
+static int e_cxpack(void) { wr("libs/cxpack.tsv", "libs/c.cx\tc_val\n"); return 0; }
+static int e_rmunit(void) { char c[700]; dvf_fmt(c, sizeof c, "rm %s/a.cx", fx); return sh(c); }
+static int e_symlink(void) { char c[900]; dvf_fmt(c, sizeof c, "rm %s/leaf.cx && ln -s %s/leaf2.cx %s/leaf.cx", fx, fx, fx); return sh(c); }
+static int e_symlink3(void) { char c[900]; dvf_fmt(c, sizeof c, "rm %s/leaf.cx && ln -s %s/leaf3.cx %s/leaf.cx", fx, fx, fx); return sh(c); }
+static int e_retarget(void) { wr("cxroot.tsv", "CXROOT1\nR\tlib\tlibs2\n"); return 0; }
+static int e_newfile_unused(void) { wr("unused.cx", "#pragma cx module unused\nint unused_val(void) { return 1; }\n"); return 0; }
+static int e_mkdir_probe(void) { char c[700]; dvf_fmt(c, sizeof c, "mkdir -p %s/sub/inner", fx); return sh(c); }
+/* file shortened while it is being read: the new size is cut inside a body / a comment */
+static int e_trunc_body(void) { wr("b.cx", "#pragma cx module b\n#pragma cx use leaf\nint b_val(int x) { return leaf_val(x) +"); return 0; }
+static int e_trunc_comment(void) { wr("b.cx", "#pragma cx module b\n#pragma cx use leaf\nint b_val(int x) { return leaf_val(x) + 5; }\n/* tail"); return 0; }
+
+/* skeleton digest, directly: pairs (before, after). DIFFER pairs are interface changes that must never be skipped as a body (the first
+ * rule, "a { after ) is a body", let each of these through); EQUAL pairs are edits inside a positively recognised function body. */
+static const char *sk_differ[][3] = {
+    { "packed-typedef", "typedef struct __attribute__((packed)) { int a; } T;\n", "typedef struct __attribute__((packed)) { int a; int b; } T;\n" },
+    { "aligned-typedef", "typedef struct __attribute__((aligned(8))) { int a; } T;\n", "typedef struct __attribute__((aligned(8))) { int a; char c; } T;\n" },
+    { "enum-attribute", "typedef enum __attribute__((packed)) { A, B } E;\n", "typedef enum __attribute__((packed)) { A, B, C } E;\n" },
+    { "union-attribute", "typedef union __attribute__((transparent_union)) { int i; long l; } U;\n", "typedef union __attribute__((transparent_union)) { int i; long l; char c; } U;\n" },
+    { "declspec", "typedef struct __declspec(align(8)) { int a; } T;\n", "typedef struct __declspec(align(8)) { int a; int b; } T;\n" },
+    { "alignas", "typedef struct _Alignas(8) { int a; } T;\n", "typedef struct _Alignas(8) { int a; int b; } T;\n" },
+    { "statement-macro", "#define DECL(n) struct n\nDECL(T) { int a; };\n", "#define DECL(n) struct n\nDECL(T) { int a; int b; };\n" },
+    { "compound-literal", "static int *p = (int[]){ 1, 2 };\n", "static int *p = (int[]){ 1, 2, 3 };\n" },
+    { "knr-parameters", "int f(a) int a; { return a; }\n", "int f(a) int a; { return a + 1; }\n" },
+    { "attribute-between", "int f(int x) __attribute__((noinline)) { return x; }\n", "int f(int x) __attribute__((noinline)) { return x + 1; }\n" },
+    { "line-shift-after-body", "int f(void) { return 1; }\nenum { L = __LINE__ };\n", "int f(void) {\n return 1; }\nenum { L = __LINE__ };\n" },
+    { "line-shift-before-body", "enum { L = __LINE__ };\nint f(void) { return 1; }\n", "enum { L = __LINE__ };\nint f(void) {\n return 1; }\n" },
+    { "function-pointer-return", "int (*getf(void))(int) { return 0; }\n", "int (*getf(void))(int) { return 1; }\n" },
+    { "struct-return-type", "static struct S *mk(void) { return 0; }\n", "static struct S *mk(void) { return 1; }\n" },
+    { "macro-between-paren-and-brace", "int f(int x) NOINLINE_MACRO { return x; }\n", "int f(int x) NOINLINE_MACRO { return x + 1; }\n" },
+    { "single-word-head", "FOO(x) { int a; }\n", "FOO(x) { int a; int b; }\n" },
+    /* adversarial edits found by the second review (s0b): each must change the digest (or be conservative) */
+    { "fnlike-macro-defines-function", "#define DEF(n) int n(void) { return 1; }\nDEF(foo)\n", "#define DEF(n) int n(void) { return 1; }\nDEF(bar)\n" },
+    { "fnlike-macro-body-edit", "#define DEF(n) int n(void) { return 1; }\nDEF(foo)\n", "#define DEF(n) int n(void) { return 2; }\nDEF(foo)\n" },
+    { "generic-file-scope", "static int t = _Generic(1, int: 1, default: 2);\n", "static int t = _Generic(1, int: 3, default: 2);\n" },
+    { "generic-in-enum", "enum { G = sizeof(_Generic(1, int: (char)0, default: (long)0)) };\n", "enum { G = sizeof(_Generic(1, int: (long)0, default: (long)0)) };\n" },
+    { "attribute-before-name", "__attribute__((noinline)) int f(void) { return 1; }\n", "__attribute__((noinline)) int f(void) { return 2; }\n" },
+    { "nested-fnptr-return", "int (*(*g(void))(void))(int) { return 0; }\n", "int (*(*g(void))(void))(int) { return 1; }\n" },
+    { "static-nested-fnptr-return", "static int (*g(void))(int) { return 0; }\n", "static int (*g(void))(int) { return 1; }\n" },
+    { "fnptr-return-with-pointer", "int *(*g(void))(void) { return 0; }\n", "int *(*g(void))(void) { return 1; }\n" },
+    { "pragma-inside-head", "int f(int x)\n#pragma foo\n{ return x; }\n", "int f(int x)\n#pragma foo\n{ return x + 1; }\n" },
+    { "ifdef-split-head", "#ifdef A\nint f(int x) {\n#else\nint f(int x, int y) {\n#endif\n return x; }\nint g(void) { return 1; }\n", "#ifdef A\nint f(int x) {\n#else\nint f(int x, long y) {\n#endif\n return x; }\nint g(void) { return 1; }\n" },
+    { "digraph-define-in-body", "int f(void) { %:define N 2\n return N; }\nint a[N];\n", "int f(void) { %:define N 3\n return N; }\nint a[N];\n" },
+    { "digraph-brace-struct", "struct S <% int a; %>;\n", "struct S <% int a; int b; %>;\n" },
+    { "formfeed-define-in-body", "int f(void) {\n\f#define N 2\n return N; }\nint a[N];\n", "int f(void) {\n\f#define N 3\n return N; }\nint a[N];\n" },
+    { "vtab-define-in-body", "int f(void) {\n\v#define N 2\n return N; }\nint a[N];\n", "int f(void) {\n\v#define N 3\n return N; }\nint a[N];\n" },
+    { "comment-before-hash-in-body", "int f(void) {\n/* c */ #define N 2\n return N; }\nint a[N];\n", "int f(void) {\n/* c */ #define N 3\n return N; }\nint a[N];\n" },
+    { "bom-first-line-use", "\xEF\xBB\xBF#pragma cx use x\nint f(void) { return 1; }\n", "\xEF\xBB\xBF#pragma cx use y\nint f(void) { return 1; }\n" },
+    { "bom-first-line-define-in-body", "\xEF\xBB\xBF#define N 1\nint a[N];\n", "\xEF\xBB\xBF#define N 2\nint a[N];\n" },
+    { "truncated-mid-body", "int f(int x) { return x; }\nint g(int x) { return x + 1; }\n", "int f(int x) { return x; }\nint g(int x) { return x +" },
+    { "truncated-mid-comment", "int f(int x) { return x; }\n/* tail */\n", "int f(int x) { return x; }\n/* tail" },
+    { "cr-only-line-end-define", "int f(void) { return 1; }\r#define N 3\rint a[N];\r", "int f(void) { return 1; }\r#define N 4\rint a[N];\r" },
+    { "plain-add-field", "struct S { int a; };\n", "struct S { int a; int b; };\n" },
+    { 0, 0, 0 }
+};
+static const char *sk_equal[][3] = {
+    { "plain-body", "int f(int x) { return x + 1; }\n", "int f(int x) { return x + 2; }\n" },
+    { "static-nested-braces", "static int g(void) { if (1) { return 1; } return 2; }\n", "static int g(void) { if (1) { return 3; } return 2; }\n" },
+    { "pointer-return", "char *h(const char *s) { return (char *)s; }\n", "char *h(const char *s) { return (char *)s + 0; }\n" },
+    { "comment-and-brace-text", "int f(int x) { /* } */ return x; }\n", "int f(int x) { /* { */ return x + 0; }\n" },
+    { "string-and-char-braces", "int f(int x) { char c = '{'; return x + (c == '{'); }\n", "int f(int x) { char c = '}'; const char *s = \"}{\"; return x + (c == '}') + (s[0] == 0); }\n" },
+    { "after-include", "#include \"x.h\"\nint f(int x) { return x; }\n", "#include \"x.h\"\nint f(int x) { return x * 2; }\n" },
+    { "inside-if-block", "#if 1\nint f(int x) { return x; }\n#endif\n", "#if 1\nint f(int x) { return x * 2; }\n#endif\n" },
+    { "function-pointer-param", "int run(int (*cb)(int), int x) { return cb(x); }\n", "int run(int (*cb)(int), int x) { return cb(x) + 1; }\n" },
+    { "crlf-body", "int f(int x) {\r\n return x;\r\n}\r\n", "int f(int x) {\r\n return x + 1;\r\n}\r\n" },
+    { "inline-body", "inline int f(int x) { return x; }\n", "inline int f(int x) { return x + 1; }\n" },
+    { "static-inline-body", "static inline int f(int x) { return x; }\n", "static inline int f(int x) { return x + 1; }\n" },
+    { "second-function", "int a(void) { return 1; }\nint b(void) { return 2; }\n", "int a(void) { return 1; }\nint b(void) { return 3; }\n" },
+    { 0, 0, 0 }
+};
+static void skel_cases(void) {
+    char h1[65], h2[65];
+    for (int i = 0; sk_differ[i][0]; i++) {
+        char nm[100]; dvf_fmt(nm, sizeof nm, "skel-differ-%s", sk_differ[i][0]);
+        dvfp_skel_test(sk_differ[i][1], h1); dvfp_skel_test(sk_differ[i][2], h2);
+        say(nm, strcmp(h1, h2) != 0, "interface-relevant edit changes the skeleton digest");
+    }
+    for (int i = 0; sk_equal[i][0]; i++) {
+        char nm[100]; dvf_fmt(nm, sizeof nm, "skel-equal-%s", sk_equal[i][0]);
+        dvfp_skel_test(sk_equal[i][1], h1); dvfp_skel_test(sk_equal[i][2], h2);
+        say(nm, strcmp(h1, h2) == 0, "edit inside a recognised function body keeps the digest");
+    }
+}
+/* sha memo and object-verification memo: a same-size rewrite after the memo was written must never be answered from the memo */
+static void memo_cases(void) {
+    char c[900], f[640], o[640], t[640], sm[700], a[4001], hx[65], hy[65], hz[65]; unsigned char *b = 0; int64_t n = 0;
+    dvf_fmt(c, sizeof c, "rm -rf %s; mkdir -p %s", st, st); sh(c);
+    dvf_fmt(f, sizeof f, "%s/memo.bin", st); dvf_fmt(o, sizeof o, "%s/obj.o", st); dvf_fmt(t, sizeof t, "%s/obj.tmp", st);
+    memset(a, 'a', 4000); a[4000] = 0;
+    sy_write_file(f, a, 4000, 0644); sy_write_file(t, a, 4000, 0644);
+    say("art-publish", dvfb_art_publish(t, o) == 0 && dvfb_art_ok(o), "published object verifies");
+    sy_sleep_ms(3300);                                   /* past the racy window (2 s, up to 3 s by second truncation): the memos are written from here on */
+    sy_sha256_hex(a, 4000, hz);
+    int r1 = dvfp_sha_memo(st, f, hx), r2 = dvfp_sha_memo(st, f, hy);
+    say("sha-memo-hit", !r1 && !r2 && !strcmp(hx, hz) && !strcmp(hy, hz), "first and memoised value equal the plain hash");
+    dvf_fmt(sm, sizeof sm, "%s/shamemo.tsv", st);
+    say("sha-memo-written", !sy_read_file(sm, &b, &n, 1 << 16) && n > 64, "memo row stored"); free(b); b = 0;
+    int ok1 = dvfb_art_ok(o), ok2 = dvfb_art_ok(o);
+    dvf_fmt(sm, sizeof sm, "%s.sum", o); n = 0;
+    say("art-sum-upgraded", ok1 && ok2 && !sy_read_file(sm, &b, &n, 1 << 16) && n > 65, "sum carries the verified stat signature"); free(b); b = 0;
+    a[3999] = 'b'; sy_write_file(f, a, 4000, 0644); sy_write_file(o, a, 4000, 0644);
+    sy_sha256_hex(a, 4000, hz);
+    int r3 = dvfp_sha_memo(st, f, hx);
+    say("sha-memo-same-size-rewrite", !r3 && !strcmp(hx, hz), "rewrite of equal size gives the new hash, not the memo");
+    say("art-same-size-rewrite", dvfb_art_ok(o) == 0, "rewritten object fails verification");
+    sy_sleep_ms(3300);                                   /* the rewritten file is no longer racy: only the stat comparison protects now */
+    int r4 = dvfp_sha_memo(st, f, hx);
+    say("sha-memo-stat-compare", !r4 && !strcmp(hx, hz), "memo row of the old file (other stat) is not served after the window");
+}
+int main(int argc, char **argv) {
+    com = "./unisacc.com";
+    for (int a = 1; a < argc; a++) { if (argv[a][0] >= '0' && argv[a][0] <= '3' && !argv[a][1]) g_shard = argv[a][0] - '0'; else com = argv[a]; }
+    dvf_fmt(fx, sizeof fx, "%s/s0fx-%d", sy_tmpdir(), (int)getpid());
+    dvf_fmt(st, sizeof st, "%s/state", fx);
+    /* the state dir lives beside the fixture but outside it: the fixture is rebuilt per case */
+    dvf_fmt(st, sizeof st, "%s/s0fxst-%d", sy_tmpdir(), (int)getpid());
+    { char c[700]; dvf_fmt(c, sizeof c, "rm -rf %s; mkdir -p %s", st, st); sh(c); }
+    /* each case gets a new state dir through the salt-independent key: the cwd/src differ per pid, and the state file name is the key, so cases share the dir safely */
+    dvfp_set_racy_ns(-1000000000LL);   /* no racy tails: the routes below are deterministic; the two racy cases at the end switch it back */
+    run_case("no-edit", 1, 0, 0, 0, 0, 0);
+    run_case("touch-same-bytes", 2, 0, e_touch, 0, 0, 0);
+    run_case("edit-and-revert", 2, 0, e_revert, 0, 0, 0);
+    run_case("body-expr", 2, 0, 0, "x + H_ONE", "x + H_ONE + 1", "leaf.cx");
+    run_case("body-same-size-racy", 2, 0, 0, "x + H_ONE", "x - H_ONE", "leaf.cx");
+    run_case("body-string-braces", 2, 0, 0, "{ return leaf_val(x) + 2; }", "{ const char *s = \"}{\"; return leaf_val(x) + 3 + (s[0] == 0); }", "a.cx");
+    run_case("body-comment-brace", 2, 0, 0, "{ return leaf_val(x) + 5; }", "{ /* hi } */ return leaf_val(x) + 5; }", "b.cx");
+    run_case("body-whitespace", 2, 0, 0, "{ return leaf_val(x) + 5; }", "{   return leaf_val(x) + 5; }", "b.cx");
+    run_case("body-char-brace", 2, 0, 0, "(c == '{')", "(c == '}' || c == '{')", "leaf.cx");
+    run_case("body-undefined-call", 2, 1, 0, "leaf_val(x) + 5", "leaf_val(x) + zz_undefined(5)", "b.cx");
+    run_case("add-function", 0, 0, 0, "int a_val(int x)", "int a_two(void) { return 2; }\nint a_val(int x)", "a.cx");
+    run_case("proto-change", 0, 0, 0, "int a_val(int x)", "long a_val(int x)", "a.cx");
+    run_case("add-use-line", 0, 0, 0, "#pragma cx use leaf", "#pragma cx use leaf\n#pragma cx use lib.c", "b.cx");
+    run_case("use-spelling", 0, 0, 0, "#pragma cx use leaf", "#pragma unisa use leaf", "a.cx");
+    run_case("remove-use-line", 0, 0, 0, "#pragma cx use sub.d\nint main(int argc, char **argv) { return a_val(1) + b_val(2) + c_val(3) + d_val(4); }", "int main(int argc, char **argv) { return a_val(1) + b_val(2) + c_val(3); }", "root.cx");
+    run_case("struct-field-add", 0, 0, 0, "int f; }", "int f; int g; }", "a.cx");
+    run_case("static-func-add", 0, 0, 0, "int a_val(int x)", "static int a_hidden(void) { return 2; }\nint a_val(int x)", "a.cx");
+    /* skeleton holes found by review: each of these once passed as "body only" (how=2) with a stale interface; the rule now skips only a positively recognised function body */
+    g_need_ok = 1;
+    run_case("enum-enumerator-add", 0, 0, 0, "A_TWO }", "A_TWO, A_THREE }", "a.cx");
+    run_case("union-member-add", 0, 0, 0, "long ul; }", "long ul; char uc; }", "a.cx");
+    run_case("compound-literal-init", 0, 0, 0, "{ 1, 2 }", "{ 1, 2, 3 }", "a.cx");
+    run_case("attribute-between-paren-and-brace", 0, 0, 0, "{ return x; }", "{ return x + 1; }", "a.cx");
+    run_case("knr-definition-body", 0, 0, 0, "{ return x + 1; }", "{ return x + 2; }", "a.cx");
+    run_case("line-macro-shift", 0, 0, 0, "return x + 6;", "\n return x + 6;", "sub/d.cx");
+    run_case("body-only-still-skipped", 2, 0, 0, "{ return leaf_val(x) + 2; }", "{ return leaf_val(x) + 3; }", "a.cx");
+    g_need_ok = 0;
+    run_case("module-rename", 0, 0, 0, "#pragma cx module a\n", "#pragma cx module a_x\n", "a.cx");
+    run_case("define-in-body", 0, 0, 0, "char c = '{';", "char c = '{';\n#define QQ 3\n", "leaf.cx");
+    run_case("splice-in-body", 0, 0, 0, "return x + H_ONE", "return x + \\\nH_ONE", "leaf.cx");
+    run_case("header-edit", 0, 0, 0, "#define H_ONE 1", "#define H_ONE 2", "h.h");
+    run_case("cxroot-add-row", 0, 0, 0, "R\tlib\tlibs\n", "R\tlib\tlibs\nR\tzz\tlibs\n", "cxroot.tsv");
+    run_case("cxroot-retarget", 0, 0, e_retarget, 0, 0, 0);
+    run_case("shadow-create", 0, 0, e_shadow_create, 0, 0, 0);
+    run_case("subdir-cxroot-new", 0, 0, e_subroot, 0, 0, 0);
+    run_case("cxpack-new", 0, 0, e_cxpack, 0, 0, 0);
+    run_case("delete-unit", 0, 0, e_rmunit, 0, 0, 0);
+    run_case("symlink-same-skeleton", 2, 0, e_symlink, 0, 0, 0);
+    run_case("symlink-other-skeleton", 0, 0, e_symlink3, 0, 0, 0);
+    run_case("unused-file-appears", 1, 0, e_newfile_unused, 0, 0, 0);
+    run_case("unrelated-dir-appears", 1, 0, e_mkdir_probe, 0, 0, 0);
+    run_case("env-ident", 0, 0, 0, 0, 0, 0);
+    run_case("flags", 0, 0, 0, 0, 0, 0);
+    run_case("com-path", 0, 0, 0, 0, 0, 0);
+    run_case("salt", 0, 0, 0, 0, 0, 0);
+    /* second review (s0b): states created with the odd file already in place, then one edit, against the full plan */
+    g_need_ok = 1;
+    g_pre = 1; run_case("bom-use-line-then-shadow", 0, 0, e_shadow_create, 0, 0, 0);
+    g_pre = 2; run_case("crlf-body-edit", -1, 0, 0, "return leaf_val(x) + c_val(x) + 5;", "return leaf_val(x) + c_val(x) + 6;", "b.cx");
+    g_pre = 2; run_case("crlf-shadow", 0, 0, e_shadow_create, 0, 0, 0);
+    g_pre = 3; run_case("static-inline-body-edit", -1, 0, 0, "return x + 1; }\nint b_val", "return x + 2; }\nint b_val", "b.cx");
+    g_pre = 4; run_case("fnlike-macro-body-edit", 0, 0, 0, "return leaf_val(x) + 5; }\nB_DEF", "return leaf_val(x) + 6; }\nB_DEF", "b.cx");
+    g_pre = 4; run_case("fnlike-macro-rename", 0, 0, 0, "B_DEF(b_val)", "B_DEF(b_val2)", "b.cx");
+    g_pre = 5; run_case("generic-body-edit", -1, 0, 0, "int: 1, default: 2", "int: 3, default: 2", "b.cx");
+    g_pre = 0; run_case("trunc-mid-body", 0, 0, e_trunc_body, 0, 0, 0);
+    g_pre = 0; run_case("trunc-mid-comment", 0, 0, e_trunc_comment, 0, 0, 0);
+    g_pre = 0; run_case("attribute-before-name-add", 0, 0, 0, "int b_val(int x)", "__attribute__((noinline)) int b_val(int x)", "b.cx");
+    g_pre = 0; run_case("digraph-define-body", 0, 0, 0, "{ return leaf_val(x) + 5; }", "{ %:define QQ 3\n return leaf_val(x) + 5; }", "b.cx");
+    g_pre = 0; run_case("formfeed-define-body", 0, 0, 0, "{ return leaf_val(x) + 5; }", "{\n\f#define QQ 3\n return leaf_val(x) + 5; }", "b.cx");
+    g_pre = 0; run_case("nested-fnptr-head-edit", 0, 0, 0, "int b_val(int x) { return leaf_val(x) + 5; }", "int (*(*b_g(void))(void))(int) { return 0; }\nint b_val(int x) { return leaf_val(x) + 5; }", "b.cx");
+    g_need_ok = 0;
+    dvfp_set_racy_ns(2000000000LL);
+    run_case("racy-no-edit", -1, 0, 0, 0, 0, 0);
+    run_case("racy-same-size-edit", -1, 0, 0, "x + H_ONE", "x - H_ONE", "leaf.cx");
+    if (g_shard < 0 || g_shard == 2) skel_cases();
+    if (g_shard < 0 || g_shard == 3) memo_cases();
+    { char c[900]; dvf_fmt(c, sizeof c, "rm -rf %s %s", fx, st); sh(c); }
+    printf("CHECK_S0_INC\tpass=%d\tfail=%d\n", npass, nfail);
+    return nfail ? 1 : 0;
+}

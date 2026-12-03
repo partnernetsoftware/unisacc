@@ -70,12 +70,18 @@ int dvfb_cache_open(const char *root_or_null, char *cache, int cap, char *why, i
 const char *dvfb_carrier_text(void) {
     return "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <ctype.h>\n#include <errno.h>\n#include <signal.h>\n#include <unistd.h>\n#include <time.h>\n#include <sys/stat.h>\n#include <sys/time.h>\n#include <dirent.h>\n#include <fcntl.h>\n#include <sys/wait.h>\n";
 }
+static char g_pgtried[1500];   /* both provider paths tried when none exists (named in a failed build's note) */
 /* returns malloc'd text of the pg module (errno.h prepended) or 0; *n = length */
 char *dvfb_pg_text(const char *com, int64_t *n) {
-    char pgp[700]; dvf_fmt(pgp, sizeof pgp, "%s", com); char *sl = strrchr(pgp, '/'); if (sl) *sl = 0; else dvf_copy(pgp, (long)sizeof pgp, ".", 2);
-    dvf_fmt(pgp + strlen(pgp), (long)sizeof pgp - (long)strlen(pgp), "/cx/sys/lnx-x86_64.c");
-    unsigned char *b = 0; int64_t bn = 0;
-    if (sy_read_file(pgp, &b, &bn, 1 << 20)) return 0;
+    /* The provider of the prelude's setpgid is searched next to the launcher: a source checkout keeps it at LAUNCHERDIR/cx/sys, a
+     * product directory (cx.sh beside entry.elf) at LAUNCHERDIR/src/cx/sys. Found nowhere -> no provider object, and a unit that calls
+     * setpgid is then refused by the link as a genuinely undefined symbol. */
+    static const char *const rel[2] = { "/cx/sys/lnx-x86_64.c", "/src/cx/sys/lnx-x86_64.c" };
+    char dir[700]; dvf_fmt(dir, sizeof dir, "%s", com); char *sl = strrchr(dir, '/'); if (sl) *sl = 0; else dvf_copy(dir, (long)sizeof dir, ".", 2);
+    unsigned char *b = 0; int64_t bn = 0; int found = 0;
+    for (int i = 0; i < 2 && !found; i++) { char pgp[760]; dvf_fmt(pgp, sizeof pgp, "%s%s", dir, rel[i]); if (!sy_read_file(pgp, &b, &bn, 1 << 20)) found = 1; }
+    if (!found) { dvf_fmt(g_pgtried, sizeof g_pgtried, "no setpgid provider found: tried %s%s and %s%s", dir, rel[0], dir, rel[1]); return 0; }
+    g_pgtried[0] = 0;
     char *t = malloc((size_t)bn + 40); int k = dvf_fmt(t, 40, "#include <errno.h>\n"); dvf_copy(t + k, (long)bn + 40 - k, b, (long)bn); *n = k + bn; free(b);
     return t;
 }
@@ -172,7 +178,9 @@ int dvfb_build(void *plan, const char *cache, const char *prod, const char *flag
     free(pgtxt);
     if (nrecomp) *nrecomp = nneed;
     if (nhit) *nhit = hit;
-    if (fail) { dvf_fmt(why, whycap, "%s", fail == 2 ? "build deadline" : fail == 3 ? "input changed during compile" : g_failnote[0] ? g_failnote : "unit compile failed"); return 1; }
+    if (fail) { dvf_fmt(why, whycap, "%s", fail == 2 ? "build deadline" : fail == 3 ? "input changed during compile" : g_failnote[0] ? g_failnote : "unit compile failed");
+        if (g_pgtried[0] && strlen(why) + strlen(g_pgtried) + 4 < (size_t)whycap) dvf_fmt(why + strlen(why), (long)whycap - (long)strlen(why), " (%s)", g_pgtried);
+        return 1; }
     (void)idk;
     return 0;
 }
