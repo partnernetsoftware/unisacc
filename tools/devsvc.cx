@@ -432,24 +432,43 @@ static int pin_name(const char *nm, long *pid, long *ms) {
     *ms = strtol(e + 1, &e, 10);
     return *e == 0;
 }
+/* 打开(create=1 时创建)锁文件并加非阻塞排他锁,且 fstat 与 lstat 同 inode(不跟随符号链接);成功返回 fd,否则 -1 */
+static int pin_lock_open(const char *lk, int create) {
+    sy_stat_t a, b; int fd = sy_open(lk, O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create ? O_CREAT : 0), 0600);
+    if (fd < 0) return -1;
+    if (sy_flock(fd, 2 | 4) || sy_fstat(fd, &a) || sy_lstat(lk, &b) || a.dev != b.dev || a.ino != b.ino) { sy_close(fd); return -1; }
+    return fd;
+}
 static void pin_sweep(void) {
     const char *t = sy_tmpdir(); sy_dir_t d; char names[64][96]; int n = 0, i, kept = 0, swept = 0, r; long now = sy_now_ms();
     if (ovf || !t || sy_dir_open(&d, t)) return;
     while ((r = sy_dir_next(&d)) == 1 && n < 64) {
-        long pid, ms;
-        if (d.kind != 'd' || strlen(d.name) >= sizeof names[0] || !pin_name(d.name, &pid, &ms)) continue;
+        long pid, ms; char base[96]; int nl = (int)strlen(d.name), islk = nl > 5 && !strcmp(d.name + nl - 5, ".lock");
+        if (nl >= (int)sizeof names[0] || (islk ? d.kind != 'f' : d.kind != 'd')) continue;
+        if (islk) { if (mm_copy(base, sizeof base, d.name, nl - 4)) continue; base[nl - 5] = 0; }
+        if (!pin_name(islk ? base : d.name, &pid, &ms)) continue;
         if (mm_copy(names[n], sizeof names[0], d.name, strlen(d.name) + 1)) continue;
         n++;
     }
     sy_dir_close(&d);
     for (i = 0; i < n; i++) {
-        long pid = 0, ms = 0; char pp[PW], lk[PW + 8], proc[64];
+        long pid = 0, ms = 0; char pp[PW], lk[PW + 8], proc[64], base[96]; int nl = (int)strlen(names[i]);
+        if (nl > 5 && !strcmp(names[i] + nl - 5, ".lock")) {   /* 没有目录的孤儿锁文件:同样规则,拿得到锁且 mtime 早于 1 小时前才删 */
+            sy_stat_t st; int fd;
+            (void)mm_copy(base, sizeof base, names[i], nl - 4); base[nl - 5] = 0; (void)pin_name(base, &pid, &ms);
+            F(pp, sizeof pp, "%s/%s", t, base); F(lk, sizeof lk, "%s/%s", t, names[i]);
+            if (pid == sy_pid() || sy_exists(pp) == 1) continue;
+            fd = pin_lock_open(lk, 0);
+            if (fd >= 0 && !sy_lstat(lk, &st) && st.mtime <= now / 1000 - 3600L) { sy_unlink(lk); swept++; } else kept++;
+            if (fd >= 0) sy_close(fd);
+            continue;
+        }
         (void)pin_name(names[i], &pid, &ms);
         F(pp, sizeof pp, "%s/%s", t, names[i]); F(lk, sizeof lk, "%s.lock", pp); F(proc, sizeof proc, "/proc/%ld", pid);
         if (pid == sy_pid()) { kept++; continue; }
         if (sy_exists(lk) == 1) {   /* 新版构造者全程持有目录旁的锁:拿得到非阻塞排他锁才算属主已死(跨 pid 命名空间与时钟跳变都不误清) */
-            int fd = sy_open(lk, O_RDWR | O_CLOEXEC, 0600), ok = 0;
-            if (fd >= 0 && !sy_flock(fd, 2 | 4)) { ok = !sy_remove_all(pp); if (ok) sy_unlink(lk); }
+            int fd = pin_lock_open(lk, 0), ok = 0;   /* 加锁后核对路径仍指向所锁 inode(符号链接、被换掉的锁都不算) */
+            if (fd >= 0) { ok = !sy_remove_all(pp); if (ok) sy_unlink(lk); }
             if (fd >= 0) sy_close(fd);
             if (ok) swept++; else kept++;
         } else {   /* 无锁文件的旧版目录:属主 pid 已不在且目录 mtime 早于 24 小时前才清 */
@@ -465,14 +484,17 @@ static int build(const char *root, const char *prod, const char *bin, const char
     char tmp[PW], src[PW], scratch[256]; int rc;
     pin_sweep();
     /* 私有目录:在 TMPDIR 下按 pid 加毫秒时间命名,先清掉同名旧目录(被杀留下、pid 复用),避免旧树文件混进新构造 */
-    F(tmp, sizeof tmp, "%s/dv-pin-%d-%ld", sy_tmpdir(), sy_pid(), sy_now_ms()); F(src, sizeof src, "%s/%s", tmp, c_self);
-    if (ovf || (sy_exists(tmp) == 1 && sy_remove_all(tmp)) || sy_mkdir_all(tmp, 0700)) return -1;
-    /* 目录旁(目录外)的锁文件,全程持有排他 flock,O_CLOEXEC 不被子进程继承;清扫只在拿得到该锁时才清此目录 */
-    char pinlock[PW + 8]; int lockfd = -1;
-    if (cx_fmt(pinlock, sizeof pinlock, "%s.lock", tmp) || (lockfd = sy_open(pinlock, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) < 0 || sy_flock(lockfd, 2 | 4)) {
-        if (lockfd >= 0) sy_close(lockfd);
-        (void)sy_remove_all(tmp); return -1;
+    /* 目录旁(目录外)的锁文件,全程持有排他 flock,O_CLOEXEC 不被子进程继承;清扫只在拿得到该锁时才清此目录。
+       先建锁并加锁、核对路径仍指向所锁的 inode(防清扫者先锁、删目录、unlink 锁的窗口),再 mkdir;核对不过换新名重试(至多 4 次) */
+    char pinlock[PW + 8]; int lockfd = -1, attempt;
+    for (attempt = 0; attempt < 4 && lockfd < 0; attempt++) {
+        F(tmp, sizeof tmp, "%s/dv-pin-%d-%ld", sy_tmpdir(), sy_pid(), sy_now_ms() + attempt);
+        if (ovf || cx_fmt(pinlock, sizeof pinlock, "%s.lock", tmp)) return -1;
+        lockfd = pin_lock_open(pinlock, 1);
     }
+    if (lockfd < 0) return -1;
+    F(src, sizeof src, "%s/%s", tmp, c_self);
+    if (ovf || (sy_exists(tmp) == 1 && sy_remove_all(tmp)) || sy_mkdir_all(tmp, 0700)) { sy_unlink(pinlock); sy_close(lockfd); return -1; }
     {   char *v[24]; int k = 0, i;
         v[k++] = "sh"; v[k++] = "-c"; v[k++] = "d=$1; h=$2; shift 2; git archive \"$h\" -- cxroot.tsv \"$@\" | tar -x -C \"$d\""; v[k++] = "sh"; v[k++] = tmp; v[k++] = hd;
         v[k++] = c_self; v[k++] = c_lib[0]; v[k++] = c_lib[1]; v[k++] = c_lib[2];

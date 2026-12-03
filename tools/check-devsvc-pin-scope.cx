@@ -214,6 +214,15 @@ int main(int argc, char **argv) {
         armed = armed && !sy_mkdir_all(d_held, 0700) && !sy_mkdir_all(d_leg_old, 0700) && !sy_write_atomic(lk_dead, "x", 1, 0600) && !sy_write_atomic(lk_held, "x", 1, 0600);
         if (armed) { held_fd = sy_open(lk_held, O_RDWR, 0600); armed = held_fd >= 0 && sy_flock(held_fd, 2 | 4) == 0; }
         armed = armed && !sy_utimes(d_leg_old, now / 1000 - 25 * 3600, 0, now / 1000 - 25 * 3600, 0);
+        /* 锁路径不指向所锁 inode:d_sym 的锁是符号链接,指向一个无人持有的文件,加锁成功也不得据此清目录。
+           孤儿锁文件(无目录):o_old 空闲且 2 小时前 -> 删;o_new 空闲但新 -> 留;o_held 老但被本检查持有 -> 留 */
+        char d_sym[4096], lk_sym[4096], tgt[4096], o_old[4096], o_new[4096], o_held[4096]; int oheld_fd = -1;
+        armed = armed && !cx_fmt(d_sym, sizeof d_sym, "%s/dv-pin-2147483005-1000", tdir) && !cx_fmt(lk_sym, sizeof lk_sym, "%s.lock", d_sym) && !cx_fmt(tgt, sizeof tgt, "%s/free-target", tdir);
+        armed = armed && !cx_fmt(o_old, sizeof o_old, "%s/dv-pin-2147483006-1000.lock", tdir) && !cx_fmt(o_new, sizeof o_new, "%s/dv-pin-2147483007-1000.lock", tdir) && !cx_fmt(o_held, sizeof o_held, "%s/dv-pin-2147483008-1000.lock", tdir);
+        armed = armed && !sy_mkdir_all(d_sym, 0700) && !sy_write_atomic(tgt, "x", 1, 0600) && !sy_symlink(tgt, lk_sym);
+        armed = armed && !sy_write_atomic(o_old, "x", 1, 0600) && !sy_write_atomic(o_new, "x", 1, 0600) && !sy_write_atomic(o_held, "x", 1, 0600);
+        armed = armed && !sy_utimes(o_old, now / 1000 - 7200, 0, now / 1000 - 7200, 0) && !sy_utimes(o_held, now / 1000 - 7200, 0, now / 1000 - 7200, 0);
+        if (armed) { oheld_fd = sy_open(o_held, O_RDWR, 0600); armed = oheld_fd >= 0 && sy_flock(oheld_fd, 2 | 4) == 0; }
         armed = armed && !sy_mkdir_all(d_dead, 0700) && !sy_mkdir_all(d_live, 0700) && !sy_mkdir_all(d_new, 0700) && !sy_mkdir_all(d_odd, 0700) && !sy_mkdir_all(d_odd2, 0700);
         armed = armed && !cx_fmt(sealp, sizeof sealp, "%s.sha", image) && !cx_fmt(statp, sizeof statp, "%s.stat", image);
         if (armed) { sy_unlink(sealp); sy_unlink(statp); sy_unlink(image); }
@@ -224,7 +233,11 @@ int main(int argc, char **argv) {
         checkpoint(ran && sy_exists(d_dead) == 0 && sy_exists(lk_dead) == 0, "sweep-removes-dead-old-dv-pin-dir-and-its-lock");
         checkpoint(ran && sy_exists(d_held) == 1 && sy_exists(lk_held) == 1, "sweep-keeps-dir-whose-lock-is-held-though-pid-not-in-proc");
         checkpoint(ran && sy_exists(d_leg_old) == 0, "sweep-removes-lockless-legacy-dir-older-than-24h");
+        checkpoint(ran && sy_exists(d_sym) == 1, "sweep-keeps-dir-whose-lock-is-a-symlink-not-the-locked-inode");
+        checkpoint(ran && sy_exists(o_old) == 0, "sweep-removes-free-orphan-lock-older-than-1h");
+        checkpoint(ran && sy_exists(o_new) == 1 && sy_exists(o_held) == 1, "sweep-keeps-fresh-or-held-orphan-locks");
         if (held_fd >= 0) sy_close(held_fd);
+        if (oheld_fd >= 0) sy_close(oheld_fd);
         checkpoint(ran && sy_exists(d_live) == 1 && sy_exists(d_new) == 1, "sweep-keeps-live-owner-and-recent-dirs");
         checkpoint(ran && sy_exists(d_odd) == 1 && sy_exists(d_odd2) == 1, "sweep-keeps-inexact-names");
     }
