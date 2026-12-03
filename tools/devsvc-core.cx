@@ -67,7 +67,8 @@
 #pragma unisa use net.unix
 #pragma unisa use net.tcp
 #pragma unisa use net.sock
-#pragma unisa use sys.ffi
+#pragma unisa use sys.netmsg
+#pragma unisa use sys.netpoll
 #pragma unisa use sys.netraw
 #pragma unisa use sys.time
 #pragma unisa use sys.fs
@@ -1300,16 +1301,13 @@ static int flowdir_gc(void);
 /* Linux LP64 recvmsg layout used by sys.netmsg. Its recvfrom wrapper does not
  * return ancillary data. Authenticate each datagram with kernel credentials. */
 static int s2_rx=-1;
-static void *s2_recvmsg,*s2_poll;
 static char s2_path[108];
 static void s2_listen(void) {
     unsigned char address[128];
     if(s2_rx>=0 || !sy_sock_have() || cx_fmt(s2_path,sizeof s2_path,"%s.s2",sockp))return;
     int len=sy_sa_unix(address,sizeof address,s2_path);
     if(len<=0)return;
-    if(!s2_recvmsg)s2_recvmsg=sy_ffi_dlsym(sy_ffi_default(),"recvmsg");
-    if(!s2_poll)s2_poll=sy_ffi_dlsym(sy_ffi_default(),"poll");
-    if(!s2_recvmsg || !s2_poll)return;
+    {long probe[7]={0}; if(sy_snm_recvmsg(-1,probe,0)==-ENOSYS)return;} /* refuse where the raw recvmsg is absent */
     int fd=sy_sock_open(sy_sock_num(SY_SN_AF_UNIX),sy_sock_num(SY_SN_SOCK_DGRAM)|O_NONBLOCK);
     if(fd<0)return;
     /* Only the owner of the live stream listener enters this function. */
@@ -1363,9 +1361,8 @@ static void s2_drain(void) {
         char wire[448];long control[4]={0},iov[2]={(long)wire,sizeof wire-1};
         long msg[7]={0,0,(long)iov,1,(long)control,sizeof control,0};
         int flags=0x40000000;void *mp=msg; /* Linux MSG_CMSG_CLOEXEC */
-        int types[]={SY_FFI_INT,SY_FFI_POINTER,SY_FFI_INT};
-        void *args[]={&s2_rx,&mp,&flags};long n=-1;
-        if(sy_ffi_call(s2_recvmsg,SY_FFI_LONG,types,args,3,3,&n) || n<0)return;
+        long n=sy_snm_recvmsg(s2_rx,mp,flags);
+        if(n<0)return;
         /* cmsghdr (16 bytes), ucred (pid,uid,gid). Also reject MSG_CTRUNC. */
         int *c=(int *)control;
         /* A sender may supply SCM_RIGHTS. Release any descriptors installed
@@ -1392,10 +1389,8 @@ static int s2_accept(int listener) {
     /* One poll replaces the ordinary stream wait. Linux pollfd is int/short/short. */
     struct s2_pollfd {int fd;short events,revents;};
     struct s2_pollfd ready[2]={{listener,1,0},{s2_rx,1,0}};
-    void *fds=ready;unsigned long count=2;int ms=200;long result=-1;
-    int kinds[]={SY_FFI_POINTER,SY_FFI_ULONG,SY_FFI_INT};
-    void *args[]={&fds,&count,&ms};
-    if(sy_ffi_call(s2_poll,SY_FFI_INT,kinds,args,3,3,&result) || (int)result<0 ||
+    long result=sy_sock_pollv((int *)ready,2,200);
+    if(result<0 ||
        (ready[1].revents & (8|16|32))){
         sy_close(s2_rx);s2_rx=-1;sy_unlink(s2_path);
         return -ETIMEDOUT;
