@@ -56,14 +56,48 @@ static int key_for(const char *rootf, const char *flags, const char *suffix, cha
 }
 static void wrp(const char *rel, const char *s) { char d[700]; dvf_fmt(d, sizeof d, "%s/%s", fx, rel); char *sl = strrchr(d, '/'); if (sl) { *sl = 0; sy_mkdir_all(d, 0700); } wr(rel, s); }
 
+static void cache_env_controls(void) {
+    char src[700], envprod[740], envcom[740], envcache[740], text[4096];
+    dvf_fmt(src, sizeof src, "%s/cache-env.cx", fx);
+    dvf_fmt(envprod, sizeof envprod, "DF_PRODUCT=%s", prod);
+    dvf_fmt(envcom, sizeof envcom, "DF_COM=%s", com);
+    dvf_fmt(envcache, sizeof envcache, "DF_CACHE=%s", cache);
+    wr("cache-env.cx", "int main(void) { const char *a = getenv(\"UNISACC_RUN_CACHE\"), *b = getenv(\"UNISACC_CACHE_DIR\"); printf(\"TOOL_CACHE [%s] [%s]\\n\", a ? a : \"unset\", b ? b : \"unset\"); return 0; }\n");
+    for (int fallback = 0; fallback <= 1; fallback++) {
+        for (int set = 0; set <= 1; set++) {
+            char *av[24]; int n = 0, cut = 0;
+            av[n++] = "timeout"; av[n++] = "-k"; av[n++] = "2"; av[n++] = "30";
+            av[n++] = "/usr/bin/env";
+            if (!set) { av[n++] = "-u"; av[n++] = "UNISACC_RUN_CACHE"; av[n++] = "-u"; av[n++] = "UNISACC_CACHE_DIR"; }
+            else { av[n++] = "UNISACC_RUN_CACHE="; av[n++] = "UNISACC_CACHE_DIR=caller-value"; }
+            av[n++] = fallback ? "DF_PRODUCT=" : envprod;
+            av[n++] = envcom; av[n++] = envcache; av[n++] = "DF_VERBOSE=1";
+            av[n++] = "sh"; av[n++] = (char *)com; av[n++] = "tools/devfast.cx"; av[n++] = "--"; av[n++] = src; av[n] = 0;
+            int rc = sy_run(av, text, sizeof text, &cut);
+            int correct_route = fallback ? strstr(text, "DEVFAST_FALLBACK") != 0 :
+                strstr(text, "DEVFAST units=") && !strstr(text, "DEVFAST_FALLBACK");
+            const char *expect = set ? "TOOL_CACHE [] [caller-value]\n" : "TOOL_CACHE [unset] [unset]\n";
+            const char *name = fallback ? (set ? "fallback-cache-set" : "fallback-cache-unset") :
+                (set ? "image-cache-set" : "image-cache-unset");
+            dvf_say(name, !rc && !cut && correct_route && strstr(text, expect), text, &npass, &nfail);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     char why[300];
     com = sy_env_or("DF_COM", "./unisacc.com"); prod = sy_env("DF_PRODUCT");
-    if (argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
+    int only_cache_env = argc == 2 && !strcmp(argv[1], "--cache-env-controls");
+    if (!only_cache_env && argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
     if (!prod) { printf("FAIL\tenv\tDF_PRODUCT unset\n"); return 2; }
     dvf_fmt(fx, sizeof fx, "%s/dvfchk-%ld-%d/fx", sy_tmpdir(), (long)getuid(), (int)getpid()); sy_mkdir_all(fx, 0700);
     dvf_fmt(cache, sizeof cache, "%s/dvfchk-%ld-%d/cache", sy_tmpdir(), (long)getuid(), (int)getpid());
     if (dvfb_cache_open(cache, cache, sizeof cache, why, sizeof why)) { dvf_say("cache-open-0700", 0, why, &npass, &nfail); return 1; }
+    if (only_cache_env) {
+        cache_env_controls();
+        printf("CHECK_DEVFAST_CACHE_ENV\tpass=%d\tfail=%d\n", npass, nfail);
+        return nfail ? 1 : 0;
+    }
     dvf_say("cache-open-0700", 1, "private owned", &npass, &nfail);
     { sy_stat_t st; char bad[700]; dvf_fmt(bad, sizeof bad, "%s/pub", fx); sy_mkdir_all(bad, 0777); sy_chmod(bad, 0777);
       char c2[700]; dvf_fmt(c2, sizeof c2, "%s", bad); int r = dvfb_cache_open(c2, c2, sizeof c2, why, sizeof why); (void)st;
@@ -226,6 +260,7 @@ int main(int argc, char **argv) {
       dvf_fmt(cmd, sizeof cmd, "R=$PWD; CM=%s; case $CM in /*) ;; *) CM=$R/$CM;; esac; cd %s && rm -rf pc && mkdir -m 700 pc && cp %s pc/prodX && printf x >> pc/prodX && export DF_CACHE=%s/pc/c DF_COM=$CM; for P in %s $PWD/pc/prodX %s; do DF_PRODUCT=$P sh $CM $R/tools/devfast.cx -- %s/root.cx -- q >/dev/null 2>&1; done; ls pc/c | grep -c '^probe-ok-'", com, fx, prod, fx, prod, prod, fx);
       char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
       dvf_say("probe-mark-per-product", atoi(o) == 2, "runs of two product binaries leave exactly two probe marks (a repeat run adds none)", &npass, &nfail); }
+    cache_env_controls();
     printf("CHECK_DEVFAST\tpass=%d\tfail=%d\n", npass, nfail);
     return nfail ? 1 : 0;
 }
