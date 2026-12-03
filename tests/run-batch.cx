@@ -5,6 +5,7 @@
 #pragma unisa use cxlib.ckreceipt
 #pragma unisa use cxlib.dirtywatch
 #pragma unisa use cxlib.testplan
+#pragma cx use cxlib.batchcontract
 #pragma unisa use cxlib.productpkg
 #pragma unisa use text.text
 #pragma unisa use cxlib.tlibpkg
@@ -81,20 +82,14 @@ static void parse_materials(void){const char *at=selected.materials;tp_material_
 static void supplied(int argc,char **argv){if(argc-4!=nmaterial)die("material argument count");for(int i=4;i<argc;i++){char *eq=strchr(argv[i],'=');if(!eq||eq==argv[i]||!eq[1]||strchr(eq+1,'='))die("material assignment");size_t n=(size_t)(eq-argv[i]);int found=-1;for(int j=0;j<nmaterial;j++)if(strlen(material[j].name)==n&&!memcmp(material[j].name,argv[i],n)){found=j;break;}if(found<0||material[found].supplied)die("unknown or duplicate material");Material *m=material+found;if(!tp_material_value(m->kind,eq+1))die("material typed value");if(m->kind==2)copy(m->path,sizeof m->path,eq+1);else{struct stat st;errno=0;if(lstat(eq+1,&st))die(errno==ENOENT?"material path absent":"material path stat");if(S_ISLNK(st.st_mode))link_material(m,eq+1);else{if(!S_ISREG(st.st_mode)&&!S_ISDIR(st.st_mode))die("material path kind");if(!realpath(eq+1,m->path)||!tx_eqz(eq+1, m->path))die("material canonical path");}}m->supplied=1;}for(int i=0;i<nmaterial;i++)if(!material[i].supplied)die("missing material");}
 /* {candidate-root}: the tested product root (ROOT/unisacc.com is the product under test): the --candidate directory
    when given, else the repo root.  {root} always stays the repo root.  tests/batch-product-inputs.tsv requires an id row. */
-static const char *binding(const char *s,size_t n){if(n==4&&!memcmp(s,"root",4))return root;if(n==3&&!memcmp(s,"out",3))return work;if(n==9&&!memcmp(s,"candidate",9))return candidate;if(n==14&&!memcmp(s,"candidate-root",14))return devdir[0]?devdir:root;for(int i=0;i<nmaterial;i++)if(strlen(material[i].name)==n&&!memcmp(s,material[i].name,n))return material[i].path;die("unbound placeholder");return 0;}
-static void expand(const char *token,char out[4400]){if(token[0]!='{'){copy(out,4400,token);return;}const char *end=strchr(token,'}');if(!end)die("placeholder end");size_t n=(size_t)(end-token-1);const char *base=binding(token+1,n);if(!end[1])copy(out,4400,base);else if(end[1]=='/'&&end[2]){if(tp_material_kind(selected.materials,token+1,n)==2)die("sha256 material has path suffix");path(out,4400,base,end+2);}else die("placeholder suffix");}
-static int marker(const char *p,size_t n,const char *want){size_t at=0,wn=strlen(want);int count=0;while(at<n){size_t end=at;while(end<n&&p[end]!='\n')end++;if(end-at>=wn&&!memcmp(p+at,want,wn)&&(end-at==wn||p[at+wn]=='\t'))count++;at=end<n?end+1:end;}return count;}
-/* Shadow telemetry for complete, forwarded stdout records. Child counters are not receipts. */
-static int pass_lines(const char *p,size_t n){
- static const char prefix[]="PASS\t";
- int count=0;size_t at=0;
- while(at<n){
-  const char *end=memchr(p+at,'\n',n-at);
-  if(!end)break;
-  if((size_t)(end-(p+at))>=sizeof prefix-1&&!memcmp(p+at,prefix,sizeof prefix-1))count++;
-  at=(size_t)(end-p)+1;
- }
- return count;
+static const char *binding(const char *s,size_t n,int *path_ok,void *ctx){
+ (void)ctx;
+ if(tx_same(s,n,"root",4))return root;
+ if(tx_same(s,n,"out",3))return work;
+ if(tx_same(s,n,"candidate",9))return candidate;
+ if(tx_same(s,n,"candidate-root",14))return devdir[0]?devdir:root;
+ for(int i=0;i<nmaterial;i++)if(tx_same(s,n,material[i].name,strlen(material[i].name))){*path_ok=material[i].kind!=2;return material[i].path;}
+ return 0;
 }
 /* Opt in per batch. Nothing is added to the sealed BATCH_RUN record. */
 static int source_receipt(const char *product, const char *entry_sha, char attempt[65], char dir[4096], char file[4096]) {
@@ -152,11 +147,10 @@ static int batch_platform_allowed(const char *p){
    the original way. Kit construction belongs to the separate preparation phase; no batch rebuilds it.
    A failed prep reports its actual transport, exit status and diagnostic. */
 static int tlib_listed(const char *rel){
- char p[4400];size_t n=0;long i,e,off,len;int hit=0;
+ char p[4400];size_t n=0;
  path(p,sizeof p,root,"build/tlib-prep.tsv");
  char *t=cx_read(p,&n);if(!t)return 0;
- for(i=0;i<(long)n&&!hit;i=e+1){e=i;while(e<(long)n&&t[e]!='\n')e++;if(e>i&&t[i]!='#'&&!tx_field(t+i,e-i,'\t',0,&off,&len)&&tx_same(t+i+off,len,rel,(long)strlen(rel)))hit=1;}
- free(t);return hit;
+ int hit=bc_kit_entry(t,n,rel);free(t);return hit;
 }
 static const char *tlib_why=0;   /* set only when a listed entry was attempted and fell back to source */
 static int tlib_rc=0;
@@ -236,14 +230,19 @@ int main(int argc,char **argv){
  copy(selected.id,sizeof selected.id,argv[3]);table_path(registry,sizeof registry,"batches.tsv");table_path(coverage_path,sizeof coverage_path,"coverage.tsv");size_t rn,cn;char *r=read_regular(registry,&rn),*c=read_regular(coverage_path,&cn);tp_summary summary;tp_observer observer={batch,coverage,0};int rc=tp_visit(root,r,rn,c,cn,&observer,&summary,why,sizeof why);free(r);free(c);if(rc)die(why);if(selected.found!=1||!tx_eqz(selected.implementation, "IMPLEMENTED")||!selected.source_present)die("batch not implemented or source missing");
  if(!batch_platform_allowed(selected.platform))die("batch requires another native host");if(!tx_eqz(selected.headers, "product")&&!tx_eqz(selected.headers, "tree"))die("batch headers source");int seconds=atoi(selected.budget);if(seconds<1||seconds>90)die("batch budget");parse_materials();supplied(argc,argv);
  if(devdir[0])path(candidate,sizeof candidate,devdir,"unisacc.com");else path(candidate,sizeof candidate,root,"unisacc.com");char before[65],after[65];product_digest(root,before);path(work,sizeof work,parent,selected.id);struct stat prior;errno=0;if(!lstat(work,&prior)||errno!=ENOENT)die("exclusive output path");   /* lint:allow R1-product candidate is the product this batch runs (args[na++]=candidate below); ROOT/unisacc.com is the entry contract, not a second name */
- char entry[4400],entry_sha[65]="";if(tx_eqz(selected.mode, "SOURCE"))path(entry,sizeof entry,root,selected.entry);else expand(selected.entry,entry);size_t en;char *source=read_regular(entry,&en);if(shadow)cx_sha256_hex(source,en,entry_sha);free(source);
+ char entry[4400],entry_sha[65]="";
+ if(tx_eqz(selected.mode,"SOURCE"))path(entry,sizeof entry,root,selected.entry);
+ else{const char *err=bc_expand(selected.entry,entry,sizeof entry,binding,0);if(err)die(err);}
+ size_t en;char *source=read_regular(entry,&en);if(shadow)cx_sha256_hex(source,en,entry_sha);free(source);
  char storage[64][4400],*args[74];int na=0;char incflag[4400];args[na++]="sh";args[na++]=candidate;
  /* product: the packaged candidate's own embedded headers, nothing from the checkout.
     tree: the include-layout/carried-header checks need the tree they inspect, so ROOT/include
     is passed explicitly and no longer found implicitly by looking under the cwd. */
  if(tx_eqz(selected.headers, "tree")){if(cx_fmt(incflag,sizeof incflag,"-I%s/include",root))die("path bound");args[na++]=incflag;}
  args[na++]=entry;args[na++]="--";int argbase=na;
- if(!tx_eqz(selected.args, "-")){const char *at=selected.args;while(*at){const char *end=strchr(at,';');size_t n=end?(size_t)(end-at):strlen(at);if(na>=69||!n||n>=sizeof storage[0])die("argument bound");char token[4400];memcpy(token,at,n);token[n]=0;expand(token,storage[na-argbase]);args[na]=storage[na-argbase];na++;if(!end)break;at=end+1;}}
+ int narg;const char *arg_err=bc_args(selected.args,args+na,69-na,&storage[0][0],sizeof storage[0],binding,0,&narg);
+ if(arg_err)die(arg_err);
+ na+=narg;
  if(np_subreaper()<0)fprintf(stderr,"run-batch: no child-subreaper\n");   /* orphans of a killed tree land here, not on init */
  args[na]=0;np_result result={0};char reason[1200];long t_prep=sy_now_ms(),t_link,t_run,t_hash;
  /* a listed entry runs as its tlib-linked image; the link time comes out of the batch's own budget */
@@ -278,11 +277,13 @@ int main(int argc,char **argv){
     batch's budget also gives back two seconds so the hash and the reap fit inside the window. */
  product_digest(root,after);link_materials_unchanged();
  if(result.outn)fwrite(result.out,1,result.outn,stdout);if(result.errn)fwrite(result.err,1,result.errn,stderr);
- int ok=!transport&&!result.rc&&tx_eqz(before, after)&&!strncmp(selected.expect,"rc0:",4)&&marker(result.out,result.outn,selected.expect+4)==1;
+ int markers=0,passes=0;
+ if(!transport)bc_observe(result.out,result.outn,selected.expect+4,&markers,&passes);
+ int ok=!transport&&!result.rc&&tx_eqz(before, after)&&!strncmp(selected.expect,"rc0:",4)&&markers==1;
  /* the batch's own bound expired: not a verdict, never PASS; the process group was killed and it must rerun */
  int timed_out=transport&&!strncmp(reason,"subprocess.TimeoutExpired",25)&&result.residue==0;   /* a survivor is a FAIL, not UNKNOWN */
  char assertions[24]="UNMEASURED";
- if(!transport&&cx_fmt(assertions,sizeof assertions,"%d",pass_lines(result.out,result.outn)))die("assertion count bound");
+ if(!transport&&cx_fmt(assertions,sizeof assertions,"%d",passes))die("assertion count bound");
  printf("BATCH_HEADERS\t%s\t%s\n",selected.id,selected.headers);
  printf("BATCH_RUN\tid=%s\tstatus=%s\trc=%d\ttransport=%d\tmarker=%s\tcandidate=%s\theaders=%s\tscope=actual-one-batch-no-cached-result\tassertions=%s\n",selected.id,ok?"PASS":timed_out?"UNKNOWN":"FAIL",result.rc,transport,selected.expect+4,before,selected.headers,assertions);
  if(shadow){

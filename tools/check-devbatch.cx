@@ -1,0 +1,145 @@
+/* End-to-end development check. Run with a plain-unit development product:
+   cx tools/check-devbatch.cx -- /absolute/development-product-directory */
+#pragma cx use cxlib.netpack
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use text.text
+
+static char root[4096], fx[4096], tool[4096], launcher[4096], child_pid[4096];
+static const char *prod;
+static int checks, failed;
+static void check(int ok, const char *name) {
+    checks++; if (!ok) failed++;
+    sy_printf("%s\tdevbatch.%s\n", ok ? "PASS" : "FAIL", name);
+}
+static int node(const char *rel, const char *contents, const char *link) {
+    char p[4096], target[4096];
+    if (cx_fmt(p, sizeof p, "%s/%s", fx, rel)) return -1;
+    if (contents) return sy_write_file(p, contents, strlen(contents), 0600);
+    if (!link) return sy_mkdir(p, 0700);
+    return cx_fmt(target, sizeof target, "%s/%s", root, link) || sy_symlink(target, p);
+}
+static const char source[] =
+    "#pragma cx use sys.env\n"
+    "#pragma cx use sys.fs\n"
+    "#pragma cx use sys.io\n"
+    "#pragma cx use sys.proc\n"
+    "#pragma cx use sys.time\n"
+    "static int idle(void *unused) { (void)unused; sy_sleep_ms(20000); return 0; }\n"
+    "int main(int argc, char **argv) {\n"
+    " if (argc < 2) return 8;\n"
+    " const char *case_name = argv[1];\n"
+    " if (!strcmp(case_name, \"pass\")) {\n"
+    "   const char *e = sy_env(\"DEVBATCH_FIXTURE\");\n"
+    "   sy_stat_t st;\n"
+    "   if (argc != 5 || strcmp(argv[4], \"key=value\") || sy_stat(argv[2], &st) || st.kind != 'd' ||\n"
+    "       sy_lstat(argv[3], &st) != -ENOENT || !e || strcmp(e, \"original\") || sy_env(\"DF_OUTPUT\") || sy_env(\"DF_FLAGS\")) return 9;\n"
+    " } else if (!strcmp(case_name, \"timeout\")) {\n"
+    "   int fds[2]; int pid = sy_fork_session(idle, 0, fds);\n"
+    "   if (pid <= 0) return 10;\n"
+    "   sy_close(fds[0]); sy_close(fds[1]);\n"
+    "   char path[4096], text[32];\n"
+    "   if (cx_fmt(path, sizeof path, \"%s/pid\", argv[2]) || cx_fmt(text, sizeof text, \"%d\", pid) ||\n"
+    "       sy_mkdir(argv[2], 0700) || sy_write_file(path, text, strlen(text), 0600)) return 11;\n"
+    "   sy_sleep_ms(20000); return 12;\n"
+    " } else if (!strcmp(case_name, \"crash\")) { sy_signal(sy_pid(), SIGSEGV); return 13; }\n"
+    " sy_puts(\"PASS\\tassertion\");\n"
+    " if (!strcmp(case_name, \"missing\")) { sy_puts(\"CHECK_FX_MORE\"); return 0; }\n"
+    " if (!strcmp(case_name, \"duplicate\")) sy_puts(\"CHECK_FX\");\n"
+    " sy_puts(\"CHECK_FX\");\n"
+    " return !strcmp(case_name, \"fail\") ? 7 : 0;\n"
+    "}\n";
+#define BROW(id, budget, args) "fx-" id "\tIMPLEMENTED\tinterfaces\ttests/fixture.cx\tSOURCE\tlnx/x86_64\t" budget "\t-\ttests/fixture.cx\t" args "\tinterfaces.fixture\trc0:CHECK_FX\tproduct\tcommit\n"
+static const char rows[] = "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
+    BROW("pass", "40", "pass;{root}/tests;{out};key=value")
+    BROW("fail", "40", "fail")
+    BROW("missing", "40", "missing")
+    BROW("duplicate", "40", "duplicate")
+    BROW("crash", "40", "crash")
+    BROW("timeout", "9", "timeout;{out}")
+    BROW("placeholder", "40", "pass;{candidate-root}");
+
+static int setup(void) {
+    return node("tests", 0, 0) || node("tools", 0, "tools") || node("cx", 0, "cx") || node("ext", 0, "ext") ||
+           node("include", 0, "include") || node("build", 0, "build") || node("cxroot.tsv", 0, "cxroot.tsv") ||
+           node("unisacc.com", 0, "unisacc.com") ||
+           node("tests/fixture.cx", source, 0) || node("tests/batches.tsv", rows, 0) ||
+           node("tests/coverage.tsv", "id\tlayer\timplementation\texpected_or_gap\tsource\ninterfaces.fixture\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttests/fixture.cx\n", 0);
+}
+static int run(char **ids, int n, int bound, np_result *r) {
+    char *argv[24]; int k = 0; char why[500], cache[4096];
+    if (cx_fmt(cache, sizeof cache, "DEVBATCH_CACHE=%s/objcache", fx)) return -1;
+    argv[k++] = "/usr/bin/env"; argv[k++] = "-u"; argv[k++] = "UNISACC_TABLES";
+    argv[k++] = "-u"; argv[k++] = "DF_OUTPUT"; argv[k++] = "-u"; argv[k++] = "DF_FLAGS";
+    argv[k++] = "DEVBATCH_FIXTURE=original"; argv[k++] = cache;
+    if (sy_env("CHECK_DEVBATCH_RUNNER")) argv[k++] = tool;
+    else { argv[k++] = "sh"; argv[k++] = launcher; argv[k++] = tool; argv[k++] = "--"; }
+    argv[k++] = "--product"; argv[k++] = (char *)prod;
+    for (int j = 0; j < n; j++) argv[k++] = ids[j];
+    argv[k] = 0;
+    int tr = np_run(argv, fx, 0, bound, r, why, sizeof why);
+    if (tr) sy_eprintf("devbatch fixture: %s\n", why);
+    if (r->outn) sy_write_all(2, r->out, r->outn);
+    if (r->errn) sy_write_all(2, r->err, r->errn);
+    return tr ? -1 : r->rc;
+}
+static int verdict(const np_result *r, const char *id, const char *status, const char *reason, const char *tail) {
+    if (!r->outn) return 0;
+    char key[500];
+    if (cx_fmt(key, sizeof key, "DEV_BATCH\tid=fx-%s\tstatus=%s\tscope=dev-devfast\treason=%s\t", id, status, reason)) return 0;
+    const char *line = strstr(r->out, key);
+    if (!line || (line != r->out && line[-1] != '\n')) return 0;
+    const char *end = strchr(line, '\n'), *match = strstr(line, tail);
+    return end && match && match < end;
+}
+static int descendant_reaped(const np_result *r) {
+    if (!r->outn) return 0;
+    const char *row = strstr(r->out, "DEV_BATCH\tid=fx-timeout\t");
+    if (!row) return 0;
+    const char *field = strstr(row, "\tlogs="), *nl = strchr(row, '\n');
+    if (!field || !nl || field > nl) return 0;
+    field += 6;
+    if (cx_fmt(child_pid, sizeof child_pid, "%.*s/out/pid", (int)(nl - field), field)) return 0;
+    unsigned char *text = 0; int64_t n = 0;
+    if (sy_read_file(child_pid, &text, &n, 31)) return 0;
+    int pid = atoi((char *)text); free(text);
+    return pid > 1 && sy_signal(pid, 0) == -ESRCH;
+}
+int main(int argc, char **argv) {
+    static char material[4096];
+    prod = argc == 2 ? argv[1] : sy_env("DEVBATCH_PRODUCT");
+    if (argc == 2 && sy_is_reg(argv[1]) == 1) {
+        if (sy_realpath(argv[1], material, sizeof material) < 0) return 2;
+        char *end = strrchr(material, '/');
+        if (!end || strcmp(end + 1, "devfast")) return 2;
+        *end = 0;
+        prod = material;
+    }
+    char tmp[4096];
+    if (!prod || prod[0] != '/' || !sy_env("TMPDIR") || sy_realpath(sy_tmpdir(), tmp, sizeof tmp) < 0 ||
+        sy_realpath(".", root, sizeof root) < 0 || cx_fmt(launcher, sizeof launcher, "%s/cx.sh", prod) ||
+        cx_fmt(tool, sizeof tool, "%s/tools/devbatch.cx", root) || sy_mkdtemp(tmp, "devbatch-controls-", fx, sizeof fx) || setup()) {
+        sy_eprintf("check-devbatch: need development product and private TMPDIR; fixture=%s\n", fx); return 2;
+    }
+    const char *override = sy_env("CHECK_DEVBATCH_RUNNER");
+    if (override && (override[0] != '/' || cx_fmt(tool, sizeof tool, "%s", override))) return 2;
+    np_result r = {0};
+    char *pass[] = {"fx-pass"};
+    int rc = run(pass, 1, 50, &r);
+    check(rc == 0 && verdict(&r, "pass", "PASS", "-", "\tassertions=1\t"), "pass-args-environment-count");
+    np_free(&r);
+    char *mix[] = {"fx-fail", "fx-missing", "fx-duplicate", "fx-crash", "fx-placeholder", "fx-timeout"};
+    rc = run(mix, 6, 28, &r);
+    check(rc == 1 && verdict(&r, "fail", "FAIL", "child-exit", "\trc=7\tassertions=1\t"), "nonzero-exit-with-marker");
+    check(verdict(&r, "missing", "FAIL", "missing-marker", "\tassertions=1\t"), "marker-prefix-not-marker");
+    check(verdict(&r, "duplicate", "FAIL", "duplicate-marker", "\tassertions=1\t"), "duplicate-marker");
+    check(verdict(&r, "placeholder", "SKIP", "unsupported-placeholder", "\tassertions=UNMEASURED\t"), "unsupported-placeholder");
+    check(verdict(&r, "crash", "FAIL", "child-signal", "\trc=-11\t"), "crashed-child");
+    check(verdict(&r, "timeout", "UNKNOWN", "check-timeout", "\tassertions=UNMEASURED\t") && descendant_reaped(&r), "timeout-reaps-detached-descendant");
+    np_free(&r);
+    if (failed) sy_eprintf("check-devbatch: fixture=%s\n", fx);
+    sy_printf("CHECK_DEVBATCH\tchecks=%d\tfailed=%d\n", checks, failed);
+    return failed ? 1 : 0;
+}
