@@ -1,0 +1,199 @@
+/* tools/check-devfast.cx -- checks devsvc fast modules (dvfplan, dvfbuild, dvflink) and the thin tool devfast.cx.
+ * Edits are event-triggered through function-parameter hooks (after_compile / on_spawn), no timers and no env hooks.
+ * Fixture and cache live under a private directory below sy_tmpdir(). Needs DF_PRODUCT (a product that compiles -funit objects).
+ * Full plain run-equality needs a product with plain units: UNMEASURED here, the tool must then fall back with the reason (case 9).
+ * usage: cx tools/check-devfast.cx -- */
+#pragma cx use sys.io
+#pragma cx use dv.dvffmt
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use dv.dvfplan
+#pragma cx use dv.dvfbuild
+#pragma cx use dv.dvflink
+
+static int npass, nfail;
+static char fx[500], cache[600];
+static const char *com, *prod;
+static void wr(const char *name, const char *s) { char p[700]; dvf_fmt(p, sizeof p, "%s/%s", fx, name); sy_write_file(p, s, (int64_t)strlen(s), 0644); }
+static void tree(int body, int extra) {
+    char b[400];
+    dvf_fmt(b, sizeof b, "#pragma cx module leaf\nint dfx_val(void) { long s = 0; for (int i = 0; i < 3; i++) s += 4; return (int)s + %d - 12; }\n", body);
+    wr("leaf.cx", b);
+    wr("mid.cx", "#pragma cx module mid\n#pragma cx use leaf\nint dfm_val(void) { return dfx_val() + 100; }\n");
+    wr("extra.cx", "#pragma cx module extra\nint dfe_val(void) { return 7; }\n");
+    dvf_fmt(b, sizeof b, "#pragma cx use mid\n#pragma cx use leaf\n%sint main(int argc, char **argv) { printf(\"v=%%d a=%%d\\n\", dfm_val() + dfx_val(), argc); return 3; }\n", extra ? "#pragma cx use extra\n" : "");
+    wr("root.cx", b);
+}
+static void *load(int norm, char *why) {
+    void *p = dvfp_new(); char root[700]; dvf_fmt(root, sizeof root, "%s/root.cx", fx);
+    dvfp_set_ident(p, "ident-test\n", "");
+    if (dvfp_load(p, com, root, 60, norm, why, 200)) { dvfp_free(p); return 0; }
+    return p;
+}
+/* hooks */
+typedef struct { int kill_first; int edit_after; int edits; } hk_t;
+static void on_spawn(int job, int pid, void *c) { hk_t *h = c; (void)job; if (h->kill_first) { h->kill_first = 0; sy_kill(pid); } }
+static void after_compile(int job, void *c) { hk_t *h = c; (void)job; if (h->edit_after && !h->edits) { h->edits = 1; tree(99, 0); } }
+static int run_build(void *p, long deadline, hk_t *h, char *why) {
+    char co[640], po[640]; int nr = 0, nh = 0;
+    return dvfb_build(p, cache, prod, "", 1, deadline, com, co, po, sizeof co, on_spawn, after_compile, h, why, 200, &nr, &nh);
+}
+static void nhash(char *out, const char *bh, const char *gh, const char *pre, const char *body) {
+    char p[700], t[800]; dvf_fmt(p, sizeof p, "%s/n.h", fx);
+    dvf_fmt(t, sizeof t, "%s/* CXIF v0 module m src-sha256 %s -- generated, do not edit */\n#ifndef CXIF_m_%s\n#define CXIF_m_%s\n%s", pre, bh, gh, gh, body);
+    sy_write_file(p, t, (int64_t)strlen(t), 0644); dvfp_iface_sha(p, 1, out);
+}
+
+/* key of the unit whose path ends with SUFFIX in the plan of ROOTF; 0 ok, 1 load refused (reason in why), 2 no such unit */
+static int key_for(const char *rootf, const char *flags, const char *suffix, char key[65], char *why) {
+    void *p = dvfp_new(); dvfp_set_ident(p, "ident-test\n", flags);
+    if (dvfp_load(p, com, rootf, 60, 1, why, 200)) { dvfp_free(p); return 1; }
+    int r = 2;
+    for (int i = 0; i < dvfp_count(p); i++) { const char *u = dvfp_path(p, i); size_t ul = strlen(u), sl = strlen(suffix); if (ul >= sl && !strcmp(u + ul - sl, suffix)) { dvf_copy(key, 65, dvfp_key_of(p, i), 65); r = 0; break; } }
+    dvfp_free(p); return r;
+}
+static void wrp(const char *rel, const char *s) { char d[700]; dvf_fmt(d, sizeof d, "%s/%s", fx, rel); char *sl = strrchr(d, '/'); if (sl) { *sl = 0; sy_mkdir_all(d, 0700); } wr(rel, s); }
+
+int main(int argc, char **argv) {
+    char why[300];
+    com = sy_env_or("DF_COM", "./unisacc.com"); prod = sy_env("DF_PRODUCT");
+    if (argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
+    if (!prod) { printf("FAIL\tenv\tDF_PRODUCT unset\n"); return 2; }
+    dvf_fmt(fx, sizeof fx, "%s/dvfchk-%ld-%d/fx", sy_tmpdir(), (long)getuid(), (int)getpid()); sy_mkdir_all(fx, 0700);
+    dvf_fmt(cache, sizeof cache, "%s/dvfchk-%ld-%d/cache", sy_tmpdir(), (long)getuid(), (int)getpid());
+    if (dvfb_cache_open(cache, cache, sizeof cache, why, sizeof why)) { dvf_say("cache-open-0700", 0, why, &npass, &nfail); return 1; }
+    dvf_say("cache-open-0700", 1, "private owned", &npass, &nfail);
+    { sy_stat_t st; char bad[700]; dvf_fmt(bad, sizeof bad, "%s/pub", fx); sy_mkdir_all(bad, 0777); sy_chmod(bad, 0777);
+      char c2[700]; dvf_fmt(c2, sizeof c2, "%s", bad); int r = dvfb_cache_open(c2, c2, sizeof c2, why, sizeof why); (void)st;
+      dvf_say("cache-refuse-shared", r != 0, why, &npass, &nfail); }
+    /* plan and change classes */
+    tree(12, 0); void *a = load(1, why); dvf_say("plan-load", a != 0 && dvfp_count(a) >= 3, a ? "units>=3" : why, &npass, &nfail);
+    if (!a) return 1;
+    int nc = 0; void *a2 = load(1, why); dvf_say("class-none", dvfp_classify(a, a2, &nc) == 0 && nc == 0, "same tree", &npass, &nfail);
+    tree(14, 0); void *b = load(1, why); dvf_say("class-body", dvfp_classify(a, b, &nc) == 1 && nc >= 1, "one edited unit", &npass, &nfail);
+    tree(14, 1); void *c = load(1, why); dvf_say("class-plan", c && dvfp_classify(b, c, &nc) == 2, "unit added", &npass, &nfail);
+    { void *bad = 0; wr("leaf.cx", "#pragma cx module leaf\n#define HH \"x.h\"\n#include HH\nint dfx_val(void) { return 1; }\n");
+      bad = load(1, why); dvf_say("computed-include-refused", bad == 0 && strstr(why, "computed include"), why, &npass, &nfail); }
+    /* interface normalization */
+    { char x[70], y[70];
+      nhash(x, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "int f(void);\n"); nhash(y, "bbbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbbb", "", "int f(void);\n");
+      int c1 = !strcmp(x, y);
+      nhash(x, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "int f(void);\n"); nhash(y, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "long f(void);\n");
+      int c2 = strcmp(x, y) != 0;
+      nhash(x, "aaaaaaaaaaaaaaaa", "cccccccccccccccc", "", "int f(void);\n"); nhash(y, "bbbbbbbbbbbbbbbb", "cccccccccccccccc", "", "int f(void);\n");
+      int c3 = strcmp(x, y) != 0;
+      nhash(x, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "static inline int g(void) { return 1; }\n"); nhash(y, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "static inline int g(void) { return 2; }\n");
+      int c4 = strcmp(x, y) != 0;
+      nhash(x, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "enum { K = 5 };\n"); nhash(y, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "enum { K = 6 };\n");
+      int c5 = strcmp(x, y) != 0;
+      nhash(x, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "", "#define CXIF_USER 1\nint f(void);\n"); nhash(y, "bbbbbbbbbbbbbbbb", "bbbbbbbbbbbbbbbb", "", "#define CXIF_USER 2\nint f(void);\n");
+      int c6 = strcmp(x, y) != 0;
+      dvf_say("normalize-structure", c1 && c2 && c3 && c4 && c5 && c6, "same-hash-only; signature, inline body, constant, user macro must differ", &npass, &nfail); }
+    /* The remaining cases build and run plain unit objects: a product without plain support (UNISACC_UNIT_PLAIN, DF_CONTAINER) cannot
+       answer them. Say so and stop with a distinct exit code instead of failing on every later case; they are UNMEASURED then. */
+    { int pr = dvfl_probe(prod, fx, why, sizeof why);
+      if (pr) {
+          dvf_say("product-plain", 0, why, &npass, &nfail);
+          printf("CHECK_DEVFAST_NEEDS_PLAIN_PRODUCT\tDF_PRODUCT=%s has no plain unit support (set UNISACC_UNIT_PLAIN=1 and DF_CONTAINER for a product built with the switch); build, link, thin-tool, env and cxroot cases UNMEASURED\n", prod);
+          printf("CHECK_DEVFAST\tpass=%d\tfail=%d\tunmeasured=build+tool cases\n", npass, nfail);
+          return 3;
+      }
+      dvf_say("product-plain", 1, "probe compile yields a plain-marked object", &npass, &nfail); }
+    /* build: edit during compile (event hook), killed builder, deadline */
+    tree(20, 0); void *d = load(1, why); hk_t h = { 0, 1, 0 };
+    int r = run_build(d, sy_now_ms() + 80000, &h, why); dvf_say("edit-during-build", r != 0 && strstr(why, "input changed during compile"), why, &npass, &nfail);
+    tree(21, 0); void *e = load(1, why); hk_t h2 = { 1, 0, 0 };
+    r = run_build(e, sy_now_ms() + 80000, &h2, why); dvf_say("killed-builder", r != 0 && strstr(why, "unit compile failed"), why, &npass, &nfail);
+    tree(22, 0); void *f = load(1, why); hk_t h3 = { 0, 0, 0 };
+    r = run_build(f, sy_now_ms() - 1, &h3, why); dvf_say("deadline", r != 0 && strstr(why, "build deadline"), why, &npass, &nfail);
+    r = run_build(f, sy_now_ms() + 80000, &h3, why); dvf_say("build-ok", r == 0, why, &npass, &nfail);
+    /* link refusals */
+    { char o[700]; dvf_fmt(o, sizeof o, "%s/o/%s.o", cache, dvfp_key_of(f, 0));
+      { unsigned char *ob = 0; int64_t on = 0; char to[700]; dvf_fmt(to, sizeof to, "%s/o/tape.o", cache);
+        if (sy_read_file(o, &ob, &on, 1 << 26) || on < 64) { dvf_say("link-refuse-tape-object", 0, "cannot read plain object", &npass, &nfail); return 1; }
+        ob[6] = 0; sy_write_file(to, (char *)ob, on, 0600); dvf_fmt(o, sizeof o, "%s", to); }
+      r = dvfl_check_plain(o, why, sizeof why); dvf_say("link-refuse-tape-object", r != 0 && strstr(why, "mixed or unmarked"), why, &npass, &nfail);
+      const char *objs[1] = { o }; char dst[700]; dvf_fmt(dst, sizeof dst, "%s/img/x.elf", cache);
+      r = dvfl_link(1, objs, dst, why, sizeof why); dvf_say("link-refuse-before-write", r != 0 && sy_access(dst, 0) != 0, why, &npass, &nfail);
+      r = dvfl_probe(prod, fx, why, sizeof why); printf("INFO\tprobe\trc=%d %s\n", r, why); }
+    /* thin tool: not plain -> printed fallback and same output as a plain full run */
+    { char cmd[1500];
+      dvf_fmt(cmd, sizeof cmd, "cd \"$PWD\"; export DF_PRODUCT=/bin/false DF_CACHE=%s/c2 DF_COM=%s; sh -c 'exec sh %s tools/devfast.cx -- %s/root.cx -- q' 2>&1 | grep -c 'DEVFAST_FALLBACK product has no plain unit support'", fx, com, com, fx);
+      char o[100]; char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
+      dvf_say("tool-fallback-printed", atoi(o) == 1, "reason on stderr", &npass, &nfail); }
+    /* cxroot per unit (compiler rule: nearest ancestor of the unit path), no-cxroot case, two roots; angle includes; time macros */
+    { char rootf[700], ku0[65], kr0[65], ku1[65], kr1[65], ku2[65], kr2[65], ku3[65], kr3[65], w2[300];
+      dvf_fmt(rootf, sizeof rootf, "%s/n1/root.cx", fx);
+      wrp("n1/root.cx", "#pragma cx use sub.u\nint main(void) { return du_v(); }\n");
+      wrp("n1/sub/u.cx", "#pragma cx module u\nint du_v(void) { return 1; }\n");
+      wrp("n1/cxroot.tsv", "CXROOT1\n"); wrp("n1/sub/cxroot.tsv", "CXROOT1\n");
+      int a = key_for(rootf, "", "sub/u.cx", ku0, w2) + key_for(rootf, "", "n1/root.cx", kr0, w2);
+      wrp("n1/sub/cxroot.tsv", "CXROOT1\n# changed nearest root of sub/u.cx\n");
+      int b = key_for(rootf, "", "sub/u.cx", ku1, w2) + key_for(rootf, "", "n1/root.cx", kr1, w2);
+      dvf_say("unit-nearest-root-changes-its-key", !a && !b && memcmp(ku0, ku1, 65) && !memcmp(kr0, kr1, 65), "sub/cxroot.tsv edit: sub/u.cx key changes, root.cx key does not", &npass, &nfail);
+      wrp("n1/cxroot.tsv", "CXROOT1\n# changed entry root\n");
+      int c = key_for(rootf, "", "sub/u.cx", ku2, w2) + key_for(rootf, "", "n1/root.cx", kr2, w2);
+      dvf_say("entry-root-changes-only-entry-key", !c && !memcmp(ku1, ku2, 65) && memcmp(kr1, kr2, 65), "n1/cxroot.tsv edit: root.cx key changes, sub/u.cx key does not", &npass, &nfail);
+      { char sp[700]; dvf_fmt(sp, sizeof sp, "%s/n1/sub/cxroot.tsv", fx); sy_unlink(sp); }
+      int d = key_for(rootf, "", "sub/u.cx", ku3, w2) + key_for(rootf, "", "n1/root.cx", kr3, w2);
+      dvf_say("unit-falls-back-to-ancestor-root", !d && memcmp(ku2, ku3, 65) && !memcmp(kr2, kr3, 65), "sub/cxroot.tsv removed: u uses n1/cxroot.tsv", &npass, &nfail);
+      { char np[700]; dvf_fmt(np, sizeof np, "%s/n1/cxroot.tsv", fx); sy_unlink(np); }
+      char ku4[65], kr4[65]; int e = key_for(rootf, "", "sub/u.cx", ku4, w2) + key_for(rootf, "", "n1/root.cx", kr4, w2);
+      dvf_say("no-cxroot-case-keys-and-differs", !e && memcmp(ku3, ku4, 65), "no cxroot.tsv in the unit's ancestors (tmp dir ancestors assumed empty)", &npass, &nfail);
+      /* angle include: embedded when no -I (identity is the product), hashed bytes with -I */
+      char ib[700], fl[800], ka0[65], ka1[65], kb0[65], kb1[65];
+      dvf_fmt(ib, sizeof ib, "%s/n2/inc", fx); dvf_fmt(fl, sizeof fl, "-I %s", ib);
+      wrp("n2/root.cx", "#include <dfx_angle.h>\nint main(void) { return DFX_A; }\n");
+      wrp("n2/inc/dfx_angle.h", "#define DFX_A 1\n");
+      dvf_fmt(rootf, sizeof rootf, "%s/n2/root.cx", fx);
+      int f = key_for(rootf, fl, "n2/root.cx", ka0, w2); wrp("n2/inc/dfx_angle.h", "#define DFX_A 2\n"); int g = key_for(rootf, fl, "n2/root.cx", ka1, w2);
+      dvf_say("angle-header-bytes-in-key-with-I", !f && !g && memcmp(ka0, ka1, 65), "changed header under the -I directory changes the unit key", &npass, &nfail);
+      int h2 = key_for(rootf, "", "n2/root.cx", kb0, w2); wrp("n2/inc/dfx_angle.h", "#define DFX_A 3\n"); int i2 = key_for(rootf, "", "n2/root.cx", kb1, w2);
+      dvf_say("angle-embedded-without-I-stable", !h2 && !i2 && !memcmp(kb0, kb1, 65), "no -I: header comes from the product (src/host.cx:263-271), key records embedded", &npass, &nfail);
+      int j = key_for(rootf, "-isystem /x", "n2/root.cx", kb0, w2);
+      dvf_say("angle-unsupported-flag-refused", j == 1 && strstr(w2, "include flag"), w2, &npass, &nfail);
+      wrp("n2/root.cx", "const char *dfx_d(void) { return __DATE__; }\nint main(void) { return 0; }\n"); int k = key_for(rootf, "", "n2/root.cx", kb0, w2);
+      dvf_say("time-macro-refused", k == 1 && strstr(w2, "time-dependent"), w2, &npass, &nfail);
+      wrp("n2/root.cx", "#define DFX_P(a, b) a##b\nconst char *dfx_d(void) { return DFX_P(__DA, TE__); }\nint main(void) { return 0; }\n"); int k2 = key_for(rootf, "", "n2/root.cx", kb0, w2);
+      dvf_say("pasted-date-refused", k2 == 1 && strstr(w2, "time-dependent"), w2, &npass, &nfail);
+      { char big[60000]; int bn = 0; for (int q = 0; q < 1200; q++) { char nm[80]; dvf_fmt(nm, sizeof nm, "n2/dfx_sig_%d.h", q); wrp(nm, "#define DFX_S 1\n"); bn += dvf_fmt(big + bn, 100, "#include \"dfx_sig_%d.h\"\n", q); }
+        dvf_fmt(big + bn, 100, "int main(void) { return 0; }\n"); wrp("n2/root.cx", big); int k3 = key_for(rootf, "", "n2/root.cx", kb0, w2);
+        dvf_say("signature-overflow-refused", k3 == 1, "1200 includes exceed the 60000-byte signature: refuse, never truncate", &npass, &nfail); }
+      wrp("n2/root.cx", "#define DFX_H <dfx_angle.h>\n#include DFX_H\nint main(void) { return 0; }\n"); int l = key_for(rootf, "", "n2/root.cx", kb0, w2);
+      dvf_say("macro-built-include-refused", l == 1 && strstr(w2, "computed include"), w2, &npass, &nfail); }
+    /* cxroot.tsv is part of the identity: same tree twice -> no recompile; edited cxroot.tsv -> recompile */
+    { char cmd[3000], o[400];
+      dvf_fmt(cmd, sizeof cmd, "R=$PWD; CM=%s; case $CM in /*) ;; *) CM=$R/$CM;; esac; cd %s && rm -rf c4 && printf 'a\\n' > cxroot.tsv && export DF_PRODUCT=%s DF_CACHE=%s/c4 DF_COM=$CM DF_VERBOSE=1; for i in 1 2 3; do [ $i = 3 ] && printf 'b\\n' > cxroot.tsv; sh $CM $R/tools/devfast.cx -- %s/root.cx -- q 2>&1 | grep -o 'recompiled=[0-9]*'; done", com, fx, prod, fx, fx);
+      char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
+      int r1 = 0, r2 = -1, r3 = 0; const char *p = strstr(o, "recompiled="); if (p) { r1 = atoi(p + 11); p = strstr(p + 1, "recompiled="); if (p) { r2 = atoi(p + 11); p = strstr(p + 1, "recompiled="); if (p) r3 = atoi(p + 11); } }
+      dvf_say("ident-cxroot", r1 > 0 && r2 == 0 && r3 > 0, o, &npass, &nfail); }
+    /* compile-affecting variable outside the allow-list: refuse with the reason, for each variable family */
+    { static const char *vs[] = { "UNISACC_JOBS", "UNISA_JOBS", "UNISACC_PP_COMPACT", "UNISACC_CTOR", "UNISACC_PHASE_IN", "UNISACC_M53_S1", "UNISACC_RF_CAPTURE", "UNISACC_NN_MODE", "UNISACC_NEW_UNCLASSIFIED_VAR", 0 };
+      for (int i = 0; vs[i]; i++) { char cmd[1500], nm[100];
+        dvf_fmt(cmd, sizeof cmd, "export DF_PRODUCT=%s DF_CACHE=%s/c3 DF_COM=%s %s=1; sh -c 'exec sh %s tools/devfast.cx -- %s/root.cx -- q' 2>&1 | grep -c -e 'DEVFAST_FALLBACK .*variable %s is set' -e '^DRIVEARGS_M1_REFUSE' -e 'INTERFACE_ERROR'", prod, fx, com, vs[i], com, fx, vs[i]);
+        char o[100]; char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
+        dvf_fmt(nm, sizeof nm, "env-refuse-%s", vs[i]); dvf_say(nm, atoi(o) == 1, "printed refusal", &npass, &nfail); } }
+    { char cmd[1500]; /* a 300-byte UNISACC_ name: env(1) cannot be used for it through sh, so the name goes through env -i style exec of a shell */
+      dvf_fmt(cmd, sizeof cmd, "export DF_PRODUCT=%s DF_CACHE=%s/c3 DF_COM=%s; N=UNISACC_$(printf 'X%%.0s' $(seq 1 300)); env \"$N=1\" sh -c 'exec sh %s tools/devfast.cx -- %s/root.cx -- q' 2>&1 | grep -c 'overlong UNISACC_'", prod, fx, com, com, fx);
+      char o[100]; char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
+      dvf_say("env-refuse-overlong-name", atoi(o) == 1, "300-byte UNISACC_ name refused", &npass, &nfail); }
+    { /* two products must not share carrier objects (key carries the product sha) */
+      char cmd[1800], pa[700], pb[700], co1[640], po1[640], co2[640], po2[640], w[300]; int nr = 0, nh = 0;
+      dvf_fmt(pa, sizeof pa, "%s/prodA", fx); dvf_fmt(pb, sizeof pb, "%s/prodB", fx);
+      dvf_fmt(cmd, sizeof cmd, "cp %s %s && cp %s %s && printf x >> %s", prod, pa, prod, pb, pb);
+      char o[100]; char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
+      tree(0, 0); void *p = load(1, w);
+      int r1 = p ? dvfb_build(p, cache, pa, "", 1, sy_now_ms() + 60000, com, co1, po1, sizeof co1, 0, 0, 0, w, 200, &nr, &nh) : 1;
+      int r2 = p ? dvfb_build(p, cache, pb, "", 1, sy_now_ms() + 60000, com, co2, po2, sizeof co2, 0, 0, 0, w, 200, &nr, &nh) : 1;
+      dvf_say("carrier-key-has-product", !r1 && !r2 && strcmp(co1, co2) != 0, co1, &npass, &nfail); }
+    { /* publish must not delete the old .sum before the new object is in place: a failed publish keeps it */
+      char d[700], s[760], t[700]; dvf_fmt(d, sizeof d, "%s/pub/dst", fx); dvf_fmt(s, sizeof s, "%s.sum", d); dvf_fmt(t, sizeof t, "%s/pub/tmpobj", fx);
+      char dd[760]; dvf_fmt(dd, sizeof dd, "%s/x", d); sy_mkdir_all(dd, 0700);
+      sy_write_file(s, "old", 3, 0600); sy_write_file(t, "new", 3, 0600);
+      int pr = dvfb_art_publish(t, d); unsigned char *b = 0; int64_t bn = 0; int hs = sy_read_file(s, &b, &bn, 100) == 0 && bn == 3;
+      dvf_say("publish-keeps-old-sum-on-failure", pr == 1 && hs, "rename onto a non-empty directory fails; the old .sum stays", &npass, &nfail); }
+    printf("CHECK_DEVFAST\tpass=%d\tfail=%d\n", npass, nfail);
+    return nfail ? 1 : 0;
+}
