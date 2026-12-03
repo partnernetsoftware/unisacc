@@ -22,10 +22,27 @@
 #pragma cx use text.iter
 #pragma cx use text.text
 #pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sys.io
 
 static const char *names[3]={"old-product","new-product","new-models"};
-static int refuse(const char *why){fprintf(stderr,"OLD_PRODUCT_MATERIAL\tREFUSE\treason=%s\n",why);return 2;}
-static int unknown(const char *why){printf("OLD_PRODUCT_MATERIAL\tUNKNOWN\t%s\n",why);return 3;}
+static char g_stage[4400],g_req[3][4096],g_line[512];
+static const char *req_name[3]={"old-version","mirror","models"};
+/* identity components: the receipt, the refusal record name and the READY check all use these */
+#define NCOMP 7
+static const char *comp_name[NCOMP]={"candidate-sha","root","release-table-sha","registry-sha","old-version","mirror","models"};
+static char g_comp[NCOMP][4096];
+static long g_deadline,g_t0;   /* absolute sy_now_ms() deadline of the whole tool run, inside the caller's 50 s bound */
+static int g_budget,g_legacy;
+#define OPM_TOTAL_MAX 45000
+/* seconds a child may still run: min(cap, time to the absolute deadline); 0 = budget exhausted */
+static int left_s(int cap){long ms=g_deadline-sy_now_ms();if(ms<1000){g_budget=1;return 0;}return ms/1000<cap?(int)(ms/1000):cap;}
+static int refuse(const char *why){cx_fmt(g_line,sizeof g_line,"OLD_PRODUCT_MATERIAL\tREFUSE\treason=%s",why);fprintf(stderr,"%s\n",g_line);return 2;}
+static int unknown(const char *why){cx_fmt(g_line,sizeof g_line,"OLD_PRODUCT_MATERIAL\tUNKNOWN\t%s",why);printf("%s\n",g_line);return 3;}
+static int refuse_e(const char *why,int err){char w[160];cx_fmt(w,sizeof w,"%s\terrno=%d",why,err);return refuse(w);}
 static int file_sha(const char *p,char h[65]){
     sy_stat_t st;unsigned char *b;int64_t n;
     if(sy_lstat(p,&st)||st.kind!='f'||st.size<=0||st.size>134217728)return -1;
@@ -34,7 +51,8 @@ static int file_sha(const char *p,char h[65]){
 }
 static int version_of(const char *ape,char *v,long cap){
     char *argv[]={"sh",(char *)ape,"--version",0};char why[256];np_result r={0};
-    int bad=np_run(argv,0,0,10,&r,why,sizeof why)||r.rc||r.residue||r.outn<10||r.outn>60||memcmp(r.out,"unisacc ",8)||r.out[r.outn-1]!='\n';
+    int lim=left_s(10);if(!lim)return -1;
+    int bad=np_run(argv,0,0,lim,&r,why,sizeof why)||r.rc||r.residue||r.outn<10||r.outn>60||memcmp(r.out,"unisacc ",8)||r.out[r.outn-1]!='\n';
     if(!bad)bad=tx_copy(v,cap,r.out+8,r.outn-9)!=0;
     np_free(&r);return bad?-1:0;
 }
@@ -111,7 +129,7 @@ static int predecessor(const char *root,const char *cand,char out[64],char sha[6
     int rc=previous_public(root,cand,out);
     return rc?rc:registered_predecessor(root,out,sha);
 }
-static int prepare(int argc,char **argv){
+static int prepare_work(int argc,char **argv){
     char root[4096],cand[4096],models[4096],cver[64],over[64]={0},csha[65],osha[65],expected_sha[65]={0},msha[65],out[4096],p[4096],why[256];
     const char *mirror=0,*mpath=0;
     if(argc<6||argv[4][0]!='/'||argv[5][0]!='/')return refuse("usage");
@@ -122,7 +140,7 @@ static int prepare(int argc,char **argv){
         else return refuse("usage");}
     if(sy_realpath(argv[2],root,sizeof root)<0||sy_realpath(argv[3],cand,sizeof cand)<0)return refuse("explicit-root-and-candidate");
     if(file_sha(cand,csha))return refuse("candidate-unreadable");
-    if(version_of(cand,cver,sizeof cver))return refuse("candidate-version");
+    if(version_of(cand,cver,sizeof cver))return refuse(g_budget?"budget-exhausted":"candidate-version");
     if(!over[0]){int rc=predecessor(root,cver,over,expected_sha);if(rc)return rc;}
     if(tx_eqz(over,cver))return refuse("old-version-equals-candidate-version");
     /* models bind to the same candidate */
@@ -137,7 +155,8 @@ static int prepare(int argc,char **argv){
     char launcher[4096];if(cx_path_join(launcher,sizeof launcher,root,"unisacc.com"))return refuse("path-bound"); /* lint:allow R1-product the trusted checkout launcher runs the registered fetcher tools/old-product.cx */
     char *fv[]={"sh",launcher,"tools/old-product.cx","--",over,argv[4],mirror?"--mirror":0,(char *)mirror,0};
     np_result r={0};
-    if(np_run(fv,root,0,50,&r,why,sizeof why)||r.residue){np_free(&r);return unknown("no-producer=old-product\treason=fetcher-transport");}
+    int flim=left_s(50);if(!flim)return refuse("budget-exhausted");
+    if(np_run(fv,root,0,flim,&r,why,sizeof why)||r.residue){np_free(&r);return unknown("no-producer=old-product\treason=fetcher-transport");}
     if(r.rc==3){np_free(&r);return unknown("no-producer=old-product\treason=old-product-unverified");}
     char *at=0;
     if(!r.rc&&r.out){long k=tx_find(r.out,(long)r.outn,"\tpath=",6);if(k>=0)at=r.out+k;}
@@ -148,18 +167,189 @@ static int prepare(int argc,char **argv){
     if(expected_sha[0]&&!tx_eqz(expected_sha,osha))return refuse("previous-public-asset-identity");
     if(tx_eqz(old,cand)||tx_eqz(osha,csha))return refuse("old-product-is-candidate-copy");
     if(tx_eqz(old,models)||tx_eqz(osha,msha))return refuse("old-product-is-candidate-models");
-    if(sy_mkdir(argv[5],0700))return refuse("new-material-directory-required");
-    if(sy_realpath(argv[5],out,sizeof out)<0||cx_path_join(p,sizeof p,out,"materials.tsv"))return refuse("path-bound");
+    /* write into the claimed private stage; the winner publishes it by one rename.
+     * Targets without flock (g_legacy) keep the old contract: mkdir ABS_OUT or refuse. */
+    const char *wd=g_legacy?argv[5]:g_stage;
+    if(g_legacy){if(sy_mkdir(argv[5],0700))return refuse("new-material-directory-required");}
+    else {int mr=sy_mkdir(g_stage,0700);if(mr)return refuse_e("stage-directory-unavailable",mr);}
+    if(cx_path_join(p,sizeof p,wd,"materials.tsv"))return refuse("path-bound");
     static char rec[20000];
     if(cx_fmt(rec,sizeof rec,"old-product-material-v1\nstatus\tPREPARED-no-test-result\ncandidate-version\t%s\nold-version\t%s\n"
         "old-product\t%s\t%s\nnew-product\t%s\t%s\nnew-models\t%s\t%s\n",cver,over,old,osha,cand,csha,models,msha))return refuse("receipt-bound");
-    if(sy_write_file(p,rec,tx_len(rec,20000),0400))return refuse("receipt-write");
+    for(int k=0;k<NCOMP;k++){char row[4300];
+        if(cx_fmt(row,sizeof row,"identity\t%s\t%s\n",comp_name[k],g_comp[k])||tx_len(rec,20000)+tx_len(row,4300)>=(long)sizeof rec)return refuse("receipt-bound");
+        tx_copy(rec+tx_len(rec,20000),(long)sizeof rec-tx_len(rec,20000),row,tx_len(row,4300));}
+    {int wr=sy_write_file(p,rec,tx_len(rec,20000),0400);if(wr)return refuse_e("receipt-write",wr);}
+    if(!g_legacy){int rr=sy_rename(g_stage,argv[5]);if(rr)return refuse_e("publish-rename",rr);}
+    if(sy_realpath(argv[5],out,sizeof out)<0||cx_path_join(p,sizeof p,out,"materials.tsv"))return refuse("path-bound");
     printf("OLD_PRODUCT_MATERIAL\tPREPARED\tno-test-result\tcandidate=%s\told=%s\treceipt=%s\n",cver,over,p);
     return 0;
 }
+static int gate(int argc,char **argv);
+/* --- single-winner publication of ABS_OUT ---------------------------------------------------
+ * OUT.lock is a persistent file (never unlinked by this tool) held with a non-blocking kernel
+ * flock, polled every 50 ms until the waiter deadline; the kernel frees it when the holder dies.
+ * The fd is close-on-exec, and after flock the lock's inode is re-checked (bounded retry).
+ * Identity = candidate sha, root, release-table sha, registry sha, resolved old version, mirror,
+ * models (g_comp); it is stored in the receipt and the READY check recomputes it, so a published
+ * directory only answers the identical request. Before waiting a caller snapshots the refusal
+ * record OUT.refused.<identity16>; under the lock it replays that record only if the record is
+ * present and its bytes (which carry a fresh nonce) differ from the snapshot, i.e. a winner of
+ * this identity refused while we waited. No clocks are compared across processes. A caller only
+ * deletes the record of its own identity. Stale stages "LEAF.stage.<pid>-<ms>" are removed only
+ * while holding the lock, only for that exact name pattern; every entry is lstat'ed, symlinks
+ * and regular files are unlinked (never followed), a stage holding a subdirectory or more than 16
+ * entries is left in place. Time: one absolute deadline (<= 45 s from start, lowerable by
+ * UNISACC_OPM_TOTAL_MS) covers wait, version_of, the fetch (min(50, remaining)) and validation;
+ * the lock wait is also capped at 28 s (UNISACC_OPM_WAIT_MS, lowering only). Without flock
+ * (-ENOSYS) the old mkdir-or-refuse path is used. */
+#define OPM_WAIT_MAX 28000
+static void req_parse(int argc,char **argv){
+    for(int k=0;k<3;k++)g_req[k][0]='-',g_req[k][1]=0;
+    for(int i=6;i+1<argc;i+=2){
+        int k=tx_eqz(argv[i],"--old-version")?0:tx_eqz(argv[i],"--mirror")?1:tx_eqz(argv[i],"--models")?2:-1;
+        if(k>=0)tx_copy(g_req[k],4096,argv[i+1],tx_len(argv[i+1],4095));
+    }
+}
+/* fill g_comp from g_req, the root and the candidate; 0 or the refusal rc */
+static int comp_fill(const char *rootarg,const char *candarg){
+    char root[4096],cand[4096],path[4400];
+    if(sy_realpath(rootarg,root,sizeof root)<0||sy_realpath(candarg,cand,sizeof cand)<0)return refuse("explicit-root-and-candidate");
+    if(file_sha(cand,g_comp[0]))return refuse("candidate-unreadable");
+    if(tx_copy(g_comp[1],4096,root,tx_len(root,4096)))return refuse("path-bound");
+    if(!(g_req[0][0]=='-'&&!g_req[0][1])){tx_copy(g_comp[2],4096,"-",1);}   /* explicit old version: the release table plays no part */
+    else if(cx_path_join(path,sizeof path,root,"build/version-seq.tsv")||file_sha(path,g_comp[2]))return refuse("release-table-unreadable");
+    if(cx_path_join(path,sizeof path,root,"tools/old-product-assets.tsv")||file_sha(path,g_comp[3]))return refuse("registry-unreadable");
+    if(!(g_req[0][0]=='-'&&!g_req[0][1])){tx_copy(g_comp[4],4096,g_req[0],tx_len(g_req[0],4096));}
+    else{char cver[64],over[64],esha[65];int rc;
+        if(version_of(cand,cver,sizeof cver))return refuse(g_budget?"budget-exhausted":"candidate-version");
+        if((rc=predecessor(root,cver,over,esha)))return rc;
+        tx_copy(g_comp[4],4096,over,tx_len(over,64));}
+    tx_copy(g_comp[5],4096,g_req[1],tx_len(g_req[1],4096));
+    tx_copy(g_comp[6],4096,g_req[2],tx_len(g_req[2],4096));
+    return 0;
+}
+static void comp_id16(char id[17]){
+    static char buf[NCOMP*4100];char h[65];long at=0;
+    for(int k=0;k<NCOMP;k++){long l=tx_len(g_comp[k],4096);mm_copy(buf+at,(long)sizeof buf-at,g_comp[k],l);at+=l;buf[at++]='\n';}
+    if(sy_sha256_any_hex((unsigned char *)buf,at,h)){id[0]=0;return;}
+    memcpy(id,h,16);id[16]=0;
+}
+static int lock_wait(const char *lockp,long wait_until,int *waited){
+    int fd=-1,rc,tries;sy_stat_t st,op;
+    for(tries=0;tries<4;tries++){
+        fd=sy_open_new(lockp,0600);if(fd==-EEXIST)fd=sy_open_read(lockp);
+        if(fd<0)return fd;
+        {int ce=sy_fd_cloexec(fd,1);if(ce&&ce!=-ENOSYS){sy_close(fd);return ce;}}
+        if(tries==0){const char *sw=sy_env("UNISACC_OPM_TEST_SWAP_LOCK");   /* test hook: replace the lock file between open and flock */
+            if(sw&&sw[0]=='1'){int nf;sy_unlink(lockp);nf=sy_open_new(lockp,0600);if(nf>=0)sy_close(nf);}}
+        for(;;){
+            do{rc=sy_flock(fd,6);}while(rc==-EINTR);   /* LOCK_EX|LOCK_NB */
+            if(rc==0)break;
+            if(rc!=-EAGAIN&&rc!=-EWOULDBLOCK){sy_close(fd);return rc;}
+            *waited=1;
+            if(sy_now_ms()>=wait_until){sy_close(fd);return -ETIMEDOUT;}
+            sy_sleep_ms(50);
+        }
+        /* the name must still be the inode we locked, else someone replaced the lock file */
+        if(sy_lstat(lockp,&st)==0&&st.kind=='f'&&sy_fstat(fd,&op)==0&&st.ino==op.ino&&st.dev==op.dev)return fd;
+        sy_close(fd);
+        if(sy_env("UNISACC_OPM_TEST_SWAP_LOCK"))fprintf(stderr,"OPM_DEBUG\tlock-replaced-retry\n");
+    }
+    return -EAGAIN;
+}
+static int validate_published(const char *out,const char *rootarg,const char *cand){
+    char *gv[]={"opm","gate",(char *)out,"--candidate",(char *)cand,"--root",(char *)rootarg,"--old-version",g_req[0],"--mirror",g_req[1],"--models",g_req[2],0};
+    int rc=gate(13,gv);
+    if(rc==0)return 0;
+    {char w[96];cx_fmt(w,sizeof w,"published-directory-invalid\tgate-rc=%d",rc);return refuse(w);}
+}
+/* remove one stage without following anything; 0 on success (see the block comment) */
+static int rm_stage(const char *path){
+    sy_stat_t st;sy_dir_t d;char names[16][256];int n=0,rc;
+    if(sy_lstat(path,&st))return 0;
+    if(st.kind=='l'||st.kind=='f'){return sy_unlink(path);}   /* the link/file itself, never its target */
+    if(st.kind!='d')return -ENOTDIR;
+    if(sy_dir_open(&d,path))return -EIO;
+    while((rc=sy_dir_next(&d))==1){if(n>=16){sy_dir_close(&d);return -ENOTEMPTY;}mm_copy(names[n++],256,d.name,d.name_n+1);}
+    sy_dir_close(&d);if(rc)return rc;
+    for(int i=0;i<n;i++){char f[4700];sy_stat_t s2;
+        if(cx_fmt(f,sizeof f,"%s/%s",path,names[i])||sy_lstat(f,&s2)||s2.kind=='d')return -ENOTEMPTY;
+        if(sy_unlink(f))return -EIO;}
+    return sy_rmdir(path);
+}
+static int stage_name_ok(const char *nm,const char *leaf,long ll){
+    const char *q;int digits=0,dash=0;
+    if(memcmp(nm,leaf,ll)||memcmp(nm+ll,".stage.",7))return 0;
+    for(q=nm+ll+7;*q;q++){if(*q>='0'&&*q<='9')digits++;else if(*q=='-'&&!dash&&digits)dash=1;else return 0;}
+    return dash&&digits>1;
+}
+static void clean_stages(const char *out){
+    char parent[4400];const char *leaf;sy_dir_t d;static char list[64][256];int n=0,rc;long ll;
+    if(tx_copy(parent,sizeof parent,out,tx_len(out,4095)))return;
+    {char *sl=strrchr(parent,'/');if(!sl||sl==parent)return;*sl=0;leaf=out+(sl-parent)+1;}
+    ll=tx_len(leaf,256);
+    if(sy_dir_open(&d,parent))return;
+    while((rc=sy_dir_next(&d))==1&&n<64)if(stage_name_ok(d.name,leaf,ll))mm_copy(list[n++],256,d.name,d.name_n+1);
+    sy_dir_close(&d);
+    for(int i=0;i<n;i++){char f[4700];if(cx_fmt(f,sizeof f,"%s/%s",parent,list[i])==0)rm_stage(f);}
+}
+static int read_rec(const char *p,unsigned char **d,int64_t *n){return sy_read_file(p,d,n,3000);}
+static int prepare(int argc,char **argv){
+    const char *out;char lock[4400],refp[4400],id[17];long t0=sy_now_ms(),wait_until,tot=OPM_TOTAL_MAX;
+    int rc,fd,waited=0,w;unsigned char *snap=0;int64_t snapn=0;static int ctr;
+    if(argc<6||argv[3][0]!='/'||argv[4][0]!='/'||argv[5][0]!='/')return prepare_work(argc,argv);
+    out=argv[5];req_parse(argc,argv);
+    {const char *e=sy_env("UNISACC_OPM_TOTAL_MS");if(e&&e[0]){long v=atol(e);if(v>=0&&v<tot)tot=v;}}
+    g_deadline=g_t0+tot;
+    {long wait=OPM_WAIT_MAX;const char *e=sy_env("UNISACC_OPM_WAIT_MS");if(e&&e[0]){long v=atol(e);if(v>=0&&v<wait)wait=v;}
+     wait_until=t0+wait;if(wait_until>g_deadline)wait_until=g_deadline;}
+    if((rc=comp_fill(argv[2],argv[3])))return rc;
+    comp_id16(id);if(!id[0])return refuse("identity-hash");
+    if(cx_fmt(lock,sizeof lock,"%s.lock",out)||cx_fmt(refp,sizeof refp,"%s.refused.%s",out,id))return refuse("path-bound");
+    if(read_rec(refp,&snap,&snapn))snap=0;   /* the record as it was before we wait */
+    fd=lock_wait(lock,wait_until,&waited);
+    if(fd==-ENOSYS){if(snap)mm_free(snap);g_legacy=1;return prepare_work(argc,argv);}
+    if(fd<0){if(snap)mm_free(snap);return fd==-ETIMEDOUT?refuse_e("waiter-deadline",fd):refuse_e("lock-claim",fd);}
+    if(sy_exists(out)==1){w=validate_published(out,argv[2],argv[3]);if(snap)mm_free(snap);sy_close(fd);return w;}
+    if(waited){   /* replay only a record that changed to a new nonce while we waited */
+        unsigned char *d;int64_t n;
+        if(read_rec(refp,&d,&n)==0){
+            int fresh=!snap||n!=snapn||memcmp(d,snap,n);
+            if(fresh&&n>20&&!memcmp(d,"opm-refused-v1\n",15)&&!memcmp(d+15,id,16)&&d[31]=='\n'){
+                char *s=(char *)d+32,*e1=memchr(s,'\n',n-32);   /* nonce line */
+                if(e1){char *s2=e1+1,*e2=memchr(s2,'\t',n-(s2-(char *)d));
+                    if(e2){int rcc=atoi(s2);long ml=n-(e2+1-(char *)d);if(ml>0&&d[n-1]=='\n')ml--;
+                        if((rcc==2||rcc==3)&&ml>0){
+                            if(rcc==3)printf("%.*s\n",(int)ml,e2+1);else fprintf(stderr,"%.*s\n",(int)ml,e2+1);
+                            mm_free(d);if(snap)mm_free(snap);sy_close(fd);return rcc;}}}
+            }
+            mm_free(d);
+        }
+    }
+    if(snap)mm_free(snap);
+    sy_unlink(refp);   /* our own identity's record only */
+    clean_stages(out);
+    if(cx_fmt(g_stage,sizeof g_stage,"%s.stage.%d-%ld",out,sy_pid(),sy_now_ms()))return refuse("path-bound");
+    g_line[0]=0;
+    w=prepare_work(argc,argv);
+    if(w){
+        sy_stat_t st;
+        if(sy_lstat(g_stage,&st)==0)rm_stage(g_stage);
+        if((w==2||w==3)&&g_line[0]){char rec[4096],tmp[4500];
+            if(cx_fmt(rec,sizeof rec,"opm-refused-v1\n%s\n%d-%ld-%d\n%d\t%s\n",id,sy_pid(),sy_now_ms(),ctr++,w,g_line)==0&&
+               cx_fmt(tmp,sizeof tmp,"%s.%d",refp,sy_pid())==0&&sy_write_file(tmp,rec,tx_len(rec,4096),0600)==0)
+                if(sy_rename(tmp,refp))sy_unlink(tmp);}
+    }
+    sy_close(fd);
+    return w;
+}
 static int gate(int argc,char **argv){
     char p[4096],paths[3][4096],shas[3][65],h[65];int have[3]={0,0,0};unsigned char *d;int64_t n;
-    if((argc!=3&&argc!=5)||argv[2][0]!='/'||(argc==5&&!tx_eqz(argv[3],"--candidate")))return refuse("usage");
+    const char *candarg=0,*rootarg=0,*want[3]={0,0,0};char got[NCOMP][4096];int gotf[NCOMP];
+    if(argc<3||argv[2][0]!='/'||(argc%2)==0)return refuse("usage");
+    for(int i=3;i<argc;i+=2){int k=tx_eqz(argv[i],"--old-version")?0:tx_eqz(argv[i],"--mirror")?1:tx_eqz(argv[i],"--models")?2:-1;
+        if(tx_eqz(argv[i],"--candidate"))candarg=argv[i+1];else if(tx_eqz(argv[i],"--root"))rootarg=argv[i+1];else if(k>=0)want[k]=argv[i+1];else return refuse("usage");}
     if(cx_path_join(p,sizeof p,argv[2],"materials.tsv"))return refuse("path-bound");
     int rc=sy_read_file(p,&d,&n,65536);
     if(rc==-ENOENT)return unknown("no-producer=old-product\treason=no-receipt");
@@ -171,16 +361,28 @@ static int gate(int argc,char **argv){
                 if(d[t]!='\t'||have[k]||tx_copy(paths[k],4096,(char *)d+a+l+1,t-a-l-1)||tx_copy(shas[k],65,(char *)d+t+1,64)){mm_free(d);return refuse("receipt-row");}
                 have[k]=1;}}
         a=e+1;}
+    for(int k=0;k<NCOMP;k++){char key[64];long kl;cx_fmt(key,sizeof key,"\nidentity\t%s\t",comp_name[k]);kl=tx_len(key,64);got[k][0]=0;gotf[k]=0;
+        long at=tx_find((char *)d,n,key,kl);if(at>=0){long rl=0;char *q=(char *)d+at+kl;while(q+rl<(char *)d+n&&q[rl]!='\n'&&rl<4095){got[k][rl]=q[rl];rl++;}got[k][rl]=0;gotf[k]=1;}}
     mm_free(d);
     for(int k=0;k<3;k++)if(!have[k]){char w[96];cx_fmt(w,sizeof w,"no-producer=%s",names[k]);return unknown(w);}
     for(int k=0;k<3;k++){if(file_sha(paths[k],h)){char w[96];cx_fmt(w,sizeof w,"no-producer=%s\treason=material-absent",names[k]);return unknown(w);}
         if(!tx_eqz(h,shas[k]))return refuse("material-identity-changed");}
     if(tx_eqz(shas[0],shas[1])||tx_eqz(paths[0],paths[1]))return refuse("old-product-is-candidate-copy");
-    if(argc==5){if(file_sha(argv[4],h))return refuse("candidate-unreadable");if(!tx_eqz(h,shas[1]))return refuse("candidate-mismatch");}
+    if(candarg){if(file_sha(candarg,h))return refuse("candidate-unreadable");if(!tx_eqz(h,shas[1]))return refuse("candidate-mismatch");}
+    if(rootarg){   /* the published directory must answer this very identity, not merely exist */
+        {char tmpw[3][4096];for(int k=0;k<3;k++){tmpw[k][0]=0;if(want[k])tx_copy(tmpw[k],4096,want[k],tx_len(want[k],4095));}
+         for(int k=0;k<3;k++){if(want[k])tx_copy(g_req[k],4096,tmpw[k],tx_len(tmpw[k],4096));else{g_req[k][0]=0x2d;g_req[k][1]=0;}}}
+        if(!candarg)return refuse("usage");
+        {int cr=comp_fill(rootarg,candarg);if(cr)return cr;}
+        for(int k=0;k<NCOMP;k++){char w[96];
+            if(!gotf[k]){cx_fmt(w,sizeof w,"identity-not-recorded\tfield=%s",comp_name[k]);return refuse(w);}
+            if(!tx_eqz(got[k],g_comp[k])){cx_fmt(w,sizeof w,"identity-mismatch\tfield=%s",comp_name[k]);return refuse(w);}}
+    }
     printf("OLD_PRODUCT_MATERIAL\tREADY\told-product=%s\tnew-product=%s\tnew-models=%s\n",paths[0],paths[1],paths[2]);
     return 0;
 }
 int main(int argc,char **argv){
+    g_t0=sy_now_ms();g_deadline=g_t0+OPM_TOTAL_MAX;
     if(argc==4&&tx_eqz(argv[1],"select")){
         char version[64],sha[65];
         int rc=predecessor(argv[2],argv[3],version,sha);

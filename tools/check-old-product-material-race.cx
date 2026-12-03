@@ -1,0 +1,171 @@
+/* check-old-product-material-race: concurrent prepare of one ABS_OUT (the netregen batches share it).
+ * Fixture material (fake old product behind a mirror, a layout copy of the checkout) is built once.
+ * Cases: single; 2 and 7 simultaneous (one PREPARED, rest validate, no stage residue); a flock holder
+ * SIGKILLed (kernel frees the lock) with stale stages around it (symlink stages are unlinked, never
+ * followed; odd names untouched); live holder -> bounded waiter-deadline; request mismatch
+ * (--mirror / --old-version) refused on a published directory; corrupted published directory not
+ * trusted; deterministic refusal with 7 callers replayed fast. OPM_TOOL=PATH runs a mutant of the
+ * tool (mutation self-proof). Ends CHECK_OLD_PRODUCT_MATERIAL_RACE. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sha
+#pragma cx use fsx.fs
+#pragma cx use sysx.process
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+static int pass,fail;
+static char root[4096],lay[4096],mir[4096],prep[4096],cand[4096],work[4096];
+static const char *dir,*tool="tools/old-product-material.cx";
+static int g_scratch;
+static void ck(int ok,const char *w){if(ok)pass++;else{fail++;printf("FAIL\t%s\n",w);}}
+static void die(const char *s){if(g_scratch>0)fsx_scratch_drop(g_scratch);printf("CHECK_OLD_PRODUCT_MATERIAL_RACE\tREFUSE\t%s\n",s);exit(2);}
+static int sh(const char *cmd,int secs,np_result *r){
+    char *v[]={"sh","-c",(char *)cmd,0},why[256];memset(r,0,sizeof *r);
+    if(np_run(v,root,0,secs,r,why,sizeof why)||r->residue)die("transport");return r->rc;
+}
+static int has(np_result *r,const char *s){long n=tx_len(s,256);return (r->out&&tx_find(r->out,(long)r->outn,s,n)>=0)||(r->err&&tx_find(r->err,(long)r->errn,s,n)>=0);}
+static int count(np_result *r,const char *s){long n=tx_len(s,256),c=0,i=0;while(r->out&&i<(long)r->outn){long k=tx_find(r->out+i,(long)r->outn-i,s,n);if(k<0)break;c++;i+=k+n;}return c;}
+/* run N prepares of OUT at once; each one's stdout+stderr+rc goes to OUT.rN; prints them back */
+static const char *tailargs;   /* the request arguments of many() */
+static void many(int n,const char *out,const char *envs,np_result *r){
+    char c[8192];
+    cx_fmt(c,sizeof c,
+        "i=0; while [ $i -lt %d ]; do ( %s timeout 80 sh '%s/unisacc.com' %s -- prepare '%s' '%s' '%s' '%s' %s >'%s.out'$i 2>&1; echo \"rc=$?\" >>'%s.out'$i ) & i=$((i+1)); done; wait; cat '%s'.out*; rm -f '%s'.out*",
+        n,envs,root,tool,lay,cand,prep,out,tailargs,out,out,out,out);
+    sh(c,85,r);
+}
+static void rm_out(const char *out){char c[4800];np_result r;cx_fmt(c,sizeof c,"rm -rf '%s' '%s'.lock '%s'.refused* '%s'.stage* '%s'.hold",out,out,out,out,out);sh(c,10,&r);np_free(&r);}
+static int residue(const char *out){char c[4400];np_result r;int k;cx_fmt(c,sizeof c,"ls -d '%s'.stage.* 2>/dev/null",out);sh(c,10,&r);k=r.outn>0;np_free(&r);return k;}
+/* hold OUT.lock with a flock in a separate process for SECS seconds; its pid goes to OUT.hold */
+static void hold(const char *out,int secs){char c[4800];np_result r;
+    cx_fmt(c,sizeof c,"( exec 9>'%s.lock'; flock 9; exec sleep %d ) >/dev/null 2>&1 & echo $! >'%s.hold'; sleep 0.4",out,secs,out);sh(c,10,&r);np_free(&r);}
+static void unhold(const char *out,int kill9){char c[4800];np_result r;
+    cx_fmt(c,sizeof c,"kill %s $(cat '%s.hold') 2>/dev/null; sleep 0.2",kill9?"-9":"-15",out);sh(c,10,&r);np_free(&r);}
+static int gate_ok(const char *out){char c[4800];np_result r;int k;cx_fmt(c,sizeof c,"sh '%s/unisacc.com' %s -- gate '%s' --candidate '%s' --root '%s' --old-version 0.0.1 --mirror '%s'",root,tool,out,cand,lay,mir);k=sh(c,30,&r)==0&&has(&r,"READY");np_free(&r);return k;}
+static void put(const char *p,const char *s){if(sy_write_file(p,s,tx_len(s,4096),0600))die("fixture write");}
+int main(void){
+    char out[4096],lock[4200],stage[4200],c[8192],f[4400],rec[96],st[32];np_result r;
+    const char *e=sy_env("OPM_TOOL");if(e&&e[0])tool=e;
+    if(sy_realpath(".",root,sizeof root)<0)die("root");
+    if(fsx_scratch(&g_scratch,"check-opm-race")||!(dir=fsx_scratch_dir(g_scratch)))die("private dir");
+    if(cx_path_join(lay,sizeof lay,dir,"layout")||cx_path_join(mir,sizeof mir,dir,"mirror")||cx_path_join(prep,sizeof prep,dir,"prep")||
+       cx_path_join(cand,sizeof cand,lay,"unisacc.com")||cx_path_join(work,sizeof work,dir,"work"))die("path");
+    sy_mkdir(mir,0700);sy_mkdir(prep,0700);sy_mkdir(work,0700);sy_mkdir(lay,0700);
+    {   const char *old_script="#!/bin/sh\necho \"unisacc 0.0.1\"\n";char fo[4096],h[65],as[512];unsigned char *b;int64_t n;
+        if(cx_path_join(fo,sizeof fo,mir,"unisacc.com")||sy_write_file(fo,old_script,tx_len(old_script,256),0700))die("fake old");
+        if(sy_read_file(fo,&b,&n,4096)||sy_sha256_any_hex(b,n,h))die("sha");mm_free(b);
+        cx_fmt(as,sizeof as,"version\trepo\ttag\tasset\tbytes\tsha256\n0.0.1\tpartnernetsoftware/unisacc\tv0.0.1\tunisacc.com\t%ld\t%s\n",tx_len(old_script,256),h);
+        cx_fmt(c,sizeof c,"for d in cx cxroot.tsv ext include tests exec build src apps seed weights iterate tools; do [ -e '%s/'\"$d\" ] && cp -a '%s/'\"$d\" '%s/'\"$d\"; done; cp '%s/unisacc.com' '%s/unisacc.com'",root,root,lay,root,lay);
+        if(sh(c,60,&r))die("layout");np_free(&r);
+        cx_fmt(f,sizeof f,"%s/tools/old-product-assets.tsv",lay);if(sy_write_file(f,as,tx_len(as,512),0600))die("assets");}
+    cx_fmt(c,sizeof c,"UNISACC_PREP_CACHE='%s' ",prep);
+    char envs[512];cx_fmt(envs,sizeof envs,"UNISACC_PREP_CACHE='%s' UNISACC_OLD_PRODUCT_MIRROR='%s'",prep,mir);
+    cx_path_join(out,sizeof out,work,"o1");cx_fmt(lock,sizeof lock,"%s.lock",out);cx_fmt(stage,sizeof stage,"%s.stage",out);
+
+    char tl[8192];cx_fmt(tl,sizeof tl,"--old-version 0.0.1 --mirror '%s'",mir);tailargs=tl;
+    (void)lock;(void)stage;(void)rec;(void)st;
+    long t=sy_now_ms();
+
+    /* warm: one prepare (also proves the fixture works) */
+    many(1,out,envs,&r);
+    ck(count(&r,"\tPREPARED\t")==1&&has(&r,"rc=0")&&gate_ok(out)&&!residue(out),"single-prepare-ok");
+    printf("INFO single=%ldms\n",sy_now_ms()-t);np_free(&r);rm_out(out);
+
+    /* two and seven simultaneous */
+    for(int k=0;k<2;k++){int n=k?7:2;t=sy_now_ms();many(n,out,envs,&r);
+        ck(count(&r,"rc=0")==n&&count(&r,"\tPREPARED\t")==1&&count(&r,"OLD_PRODUCT_MATERIAL\tREADY\t")==n-1&&!has(&r,"REFUSE")&&gate_ok(out)&&!residue(out),
+           k?"seven-simultaneous-one-winner-rest-validate":"two-simultaneous-one-winner-rest-validate");
+        printf("INFO n=%d %ldms\n",n,sy_now_ms()-t);np_free(&r);rm_out(out);}
+
+    /* SIGKILLed holder + stale stages: symlink stage never followed, odd name untouched, new caller succeeds */
+    {   char vic[4400],vf[4500],c2[9000];
+        cx_fmt(vic,sizeof vic,"%s/victim",work);cx_fmt(vf,sizeof vf,"%s/keep.txt",vic);sy_mkdir(vic,0700);put(vf,"must survive\n");
+        cx_fmt(c2,sizeof c2,"mkdir '%s.stage.1-2' && echo junk >'%s.stage.1-2/materials.tsv'; ln -s '%s' '%s.stage.3-4'; ln -s '%s' '%s.stage.5-6'; mkdir '%s.stage.notmine'",out,out,vic,out,vf,out,out);
+        sh(c2,10,&r);np_free(&r);
+        hold(out,30);unhold(out,1);
+        many(1,out,envs,&r);
+        ck(count(&r,"rc=0")==1&&count(&r,"\tPREPARED\t")==1&&gate_ok(out),"sigkilled-holder-new-caller-succeeds");np_free(&r);
+        ck(sy_exists(vf)==1&&sy_exists(vic)==1,"symlinked-stage-never-followed");
+        cx_fmt(c2,sizeof c2,"[ ! -e '%s.stage.1-2' ] && [ ! -L '%s.stage.3-4' ] && [ ! -L '%s.stage.5-6' ] && [ -d '%s.stage.notmine' ]",out,out,out,out);
+        ck(sh(c2,10,&r)==0,"stale-stages-removed-by-exact-pattern-only");np_free(&r);
+        rm_out(out);}
+
+    /* live holder: bounded waiter-deadline */
+    hold(out,30);t=sy_now_ms();
+    { char e2[600];cx_fmt(e2,sizeof e2,"%s UNISACC_OPM_WAIT_MS=1500",envs);many(1,out,e2,&r);}
+    ck(has(&r,"reason=waiter-deadline\terrno=")&&has(&r,"rc=2")&&sy_exists(out)!=1&&sy_now_ms()-t<20000,"live-holder-bounded-waiter-deadline");
+    printf("INFO deadline-case=%ldms\n",sy_now_ms()-t);np_free(&r);unhold(out,1);rm_out(out);
+
+    /* corrupted published directory: exists, but the gate refuses */
+    sy_mkdir(out,0700);cx_fmt(f,sizeof f,"%s/materials.tsv",out);put(f,"old-product-material-v1\nstatus\tPREPARED-no-test-result\n");
+    many(1,out,envs,&r);
+    ck(has(&r,"reason=published-directory-invalid\tgate-rc=")&&has(&r,"rc=2")&&!has(&r,"READY"),"corrupted-published-directory-not-trusted");np_free(&r);rm_out(out);
+
+    /* request mismatch: published for the fixture mirror, asked with another mirror / old version */
+    many(1,out,envs,&r);ck(count(&r,"\tPREPARED\t")==1,"mismatch-fixture-published");np_free(&r);
+    cx_fmt(tl,sizeof tl,"--old-version 0.0.1 --mirror '%s/other'",mir);
+    many(1,out,envs,&r);ck(has(&r,"reason=published-directory-invalid\tgate-rc=2")&&!has(&r,"READY"),"mirror-mismatch-refused");np_free(&r);
+    {char g[8800];cx_fmt(g,sizeof g,"sh '%s/unisacc.com' %s -- gate '%s' --candidate '%s' --root '%s' --old-version 0.0.1 --mirror '%s/other'",root,tool,out,cand,lay,mir);
+     sh(g,30,&r);ck(has(&r,"reason=identity-mismatch\tfield=mirror"),"gate-names-the-mismatching-field");np_free(&r);}
+    cx_fmt(tl,sizeof tl,"--old-version 0.0.2 --mirror '%s'",mir);
+    many(1,out,envs,&r);ck(has(&r,"reason=published-directory-invalid")&&!has(&r,"READY"),"old-version-mismatch-refused");np_free(&r);
+    {char g[8800];cx_fmt(g,sizeof g,"sh '%s/unisacc.com' %s -- gate '%s' --candidate '%s' --root '%s' --old-version 0.0.2 --mirror '%s'",root,tool,out,cand,lay,mir);
+     sh(g,30,&r);ck(has(&r,"reason=identity-mismatch\tfield=old-version"),"gate-names-old-version-mismatch");np_free(&r);}
+    {char ap[4800],c3[9000];cx_fmt(ap,sizeof ap,"%s/tools/old-product-assets.tsv",lay);
+     cx_fmt(c3,sizeof c3,"cp '%s' '%s.bak'; printf 'x\\n' >>'%s'",ap,ap,ap);sh(c3,10,&r);np_free(&r);
+     cx_fmt(c3,sizeof c3,"sh '%s/unisacc.com' %s -- gate '%s' --candidate '%s' --root '%s' --old-version 0.0.1 --mirror '%s'",root,tool,out,cand,lay,mir);
+     sh(c3,30,&r);ck(has(&r,"reason=identity-mismatch\tfield=registry-sha"),"gate-names-registry-change");np_free(&r);
+     cx_fmt(c3,sizeof c3,"mv '%s.bak' '%s'",ap,ap);sh(c3,10,&r);np_free(&r);}
+    rm_out(out);
+
+    /* identity mismatch on a published directory: candidate sha, root, release table, each names its field */
+    cx_fmt(tl,sizeof tl,"--old-version 0.0.1 --mirror '%s'",mir);
+    many(1,out,envs,&r);ck(count(&r,"\tPREPARED\t")==1,"idm-fixture-published");np_free(&r);
+    {char g[8800];
+     cx_fmt(g,sizeof g,"sh '%s/unisacc.com' %s -- gate '%s' --candidate '%s/unisacc.com' --root '%s' --old-version 0.0.1 --mirror '%s'",root,tool,out,mir,lay,mir);
+     sh(g,30,&r);ck(has(&r,"reason=candidate-mismatch")&&!has(&r,"READY"),"gate-candidate-sha-mismatch-refused");np_free(&r);
+     cx_fmt(g,sizeof g,"sh '%s/unisacc.com' %s -- gate '%s' --candidate '%s' --root '%s' --old-version 0.0.1 --mirror '%s'",root,tool,out,cand,root,mir);
+     sh(g,30,&r);ck(has(&r,"reason=identity-mismatch\tfield=root")&&!has(&r,"READY"),"gate-root-mismatch-refused");np_free(&r);}
+    rm_out(out);
+    {   char out2[4096],vs[4400],g[8800];
+        cx_path_join(out2,sizeof out2,work,"o2");cx_fmt(vs,sizeof vs,"%s/build/version-seq.tsv",lay);
+        put(vs,"slot\tversion\tclass\tstate\tnote\n1\t0.0.1\tx\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\tn1\n");
+        cx_fmt(tl,sizeof tl,"--mirror '%s'",mir);
+        many(1,out2,envs,&r);ck(count(&r,"\tPREPARED\t")==1&&has(&r,"rc=0"),"release-table-fixture-published");np_free(&r);
+        cx_fmt(g,sizeof g,"sh '%s/unisacc.com' %s -- gate '%s' --candidate '%s' --root '%s' --mirror '%s'",root,tool,out2,cand,lay,mir);
+        sh(g,30,&r);ck(has(&r,"READY"),"release-table-same-ready");np_free(&r);
+        put(vs,"slot\tversion\tclass\tstate\tnote\n1\t0.0.1\tx\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\tn1-changed\n");
+        sh(g,30,&r);ck(has(&r,"reason=identity-mismatch\tfield=release-table-sha")&&!has(&r,"READY"),"gate-release-table-mismatch-refused");np_free(&r);
+        rm_out(out2);}
+
+    /* the lock file is replaced between open and flock (debug hook): the inode re-check notices and retries */
+    cx_fmt(tl,sizeof tl,"--old-version 0.0.1 --mirror '%s'",mir);
+    { char e5[600];cx_fmt(e5,sizeof e5,"%s UNISACC_OPM_TEST_SWAP_LOCK=1",envs);many(1,out,e5,&r);}
+    ck(has(&r,"OPM_DEBUG\tlock-replaced-retry")&&count(&r,"\tPREPARED\t")==1&&has(&r,"rc=0"),"lock-inode-recheck-retries-after-replacement");np_free(&r);rm_out(out);
+
+    /* one absolute budget: a total of 300 ms leaves nothing for the version probe or the fetch */
+    { char e4[600];cx_fmt(e4,sizeof e4,"%s UNISACC_OPM_TOTAL_MS=300",envs);cx_fmt(tl,sizeof tl,"--old-version 0.0.1 --mirror '%s'",mir);many(1,out,e4,&r);}
+    ck(has(&r,"reason=budget-exhausted")&&has(&r,"rc=2")&&sy_exists(out)!=1,"absolute-budget-exhausted-refused");np_free(&r);rm_out(out);
+
+    /* deterministic refusal, 7 callers waiting behind one holder: all refuse alike, total time small */
+    cx_fmt(tl,sizeof tl,"--old-version 0.0.99 --mirror '%s'",mir);
+    hold(out,2);t=sy_now_ms();many(7,out,envs,&r);
+    ck(count(&r,"rc=2")==7&&count(&r,"REFUSE")>=7&&!has(&r,"PREPARED")&&sy_now_ms()-t<25000,"seven-callers-deterministic-refusal-bounded");
+    printf("INFO refusal-7=%ldms\n",sy_now_ms()-t);np_free(&r);
+    /* a record that did not change while we waited is never replayed (forged, same identity) */
+    cx_fmt(tl,sizeof tl,"--old-version 0.0.99 --mirror '%s'",mir);
+    many(1,out,envs,&r);np_free(&r);
+    {char c4[9000];
+     cx_fmt(c4,sizeof c4,"f=$(ls '%s'.refused.* | head -1); id=${f##*.}; printf 'opm-refused-v1\\n%%s\\nforged-nonce\\n2\\tFORGED-LINE\\n' \"$id\" >\"$f\"",out);sh(c4,10,&r);np_free(&r);}
+    hold(out,1);many(1,out,envs,&r);
+    ck(!has(&r,"FORGED-LINE")&&has(&r,"REFUSE")&&has(&r,"rc=2"),"unchanged-record-not-replayed");np_free(&r);
+    rm_out(out);
+
+    fsx_scratch_drop(g_scratch);g_scratch=0;
+    printf("CHECK_OLD_PRODUCT_MATERIAL_RACE\tpass=%d\tfail=%d\n",pass,fail);
+    return fail?1:0;
+}
