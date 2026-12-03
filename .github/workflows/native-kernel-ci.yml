@@ -357,10 +357,23 @@ jobs:
               if [ "$mode" = ok ]; then cc1 cnt "$W/cnt.log" -c -b lnx/x86_64 "$u" -o "$W/cnt.o"; fi
             done < tests/native-ci-units.txt
             cc1 cnt "$W/cnt.log" -c -b lnx/x86_64 "$B" -o "$W/cnt.o"
+            # image route: models 12 (elf) and 13 (lower) are entered only by a link (no -c); see tools/native-train.tsv header
+            cc1 cnt "$W/cnt-link.log" examples/hello.c -o "$W/cnt-hello"
             sh ./unisacc.com tools/native-count.cx -- natk-count.bin exec/facts/native-select.tsv > "$W/count.out" 2> "$W/count.err" < /dev/null; crc=$?
             row count native-count cnt "$crc" 0 - "$( { grep '^NATIVE_COUNT' "$W/count.out" || echo no-NATIVE_COUNT-line; } | head -1 | tr '\t' ' ')"
             cat "$W/count.out"
             rm -f natk-count.bin
+          fi
+          # Evidence only, after every row above is recorded: the emb objects and -cx-plan module lists of three .cx units, kept as the
+          # natci-objects artifact (never read by the report job). No row is written and nothing here can change the step result.
+          if [ "$TARGET" = lnx/x86_64 ]; then
+            mkdir -p objects
+            for u in tests/negative-hostile.cx tools/root-current.cx tools/devsvc-core.cx; do
+              s=$(basename "$u" .cx); oo="objects/$s.emb.o"; rm -f "$oo"
+              cc1 emb "objects/$s.emb.log" -c -b lnx/x86_64 "$u" -o "$oo"
+              echo "$(sha "$oo")  $s.emb.o rc=$RC" >> objects/SHA256SUMS
+              cc1 emb "objects/$s.plan.txt" -cx-plan "$u"
+            done
           fi
           nrows=$(wc -l < "$OUT" | tr -d ' ')
           echo "rows: $nrows"; cat "$OUT"
@@ -478,6 +491,25 @@ jobs:
             }
           }
           Get-Content $out
+          # Evidence only, after every row above is recorded: the emb objects and -cx-plan module lists of three .cx units, kept as
+          # the natci-objects artifact (never read by the report job). No row is written; an error here is printed, not fatal.
+          try {
+            $obj = Join-Path $PWD 'objects'
+            New-Item -ItemType Directory -Force -Path $obj | Out-Null
+            foreach ($u in 'tests/negative-hostile.cx', 'tools/root-current.cx', 'tools/devsvc-core.cx') {
+              $stem = [IO.Path]::GetFileNameWithoutExtension($u)
+              $oo = Join-Path $obj "${stem}.emb.o"
+              $r1 = Run @{} @('-c', '-b', 'lnx/x86_64', $u, '-o', $oo)
+              $sum = '-'
+              if (Test-Path -LiteralPath $oo) { $sum = Sha $oo }
+              [IO.File]::AppendAllText((Join-Path $obj 'SHA256SUMS'), "${sum}  ${stem}.emb.o rc=$($r1.rc)`n")
+              [IO.File]::WriteAllText((Join-Path $obj "${stem}.emb.log"), $r1.text)
+              $r2 = Run @{} @('-cx-plan', $u)
+              [IO.File]::WriteAllText((Join-Path $obj "${stem}.plan.txt"), $r2.text)
+            }
+          } catch {
+            Write-Host "objects evidence skipped, $($_.Exception.Message)"
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -485,6 +517,13 @@ jobs:
           path: evidence/
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && (matrix.os == 'win' || (matrix.os == 'lnx' && matrix.arch == 'x86_64'))
+        with:
+          name: natci-objects-${{ matrix.os }}-${{ matrix.arch }}
+          path: objects/
+          if-no-files-found: warn
+          retention-days: 1
   report:
     needs: [ps-syntax, fetch, kernels, cell]
     if: always()
