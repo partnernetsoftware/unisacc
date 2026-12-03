@@ -59,8 +59,15 @@ static int cap2(char **v, char *buf, int cap) {
     return rc;
 }
 /* x 与 flow 必须显式 --par:用例未给 --par/--jobs 时,x 在子命令后、flow 在末尾补 --par 8;dvraw 原样 */
+/* f 的相对路径在 UNISACC_FLOW_ROOT 指向夹具目录时会被 cmd_f 的 flow-root-other-worktree 守卫(96ae2aa1e)具名拒绝,
+   夹具用例因此一律把相对路径换成写根下的绝对路径;守卫本身由 check-devsvc 的 f-relative-write-refused-when-flow-root-is-another-tree 守。 */
+static char fabs_path[1200];
 static int dvraw(char **args) {
     char *v[28]; int n = devsvc_argv(v), i;
+    if (args[0] && !strcmp(args[0], "f") && args[1] && args[2] && args[2][0] != '/') {
+        F(fabs_path, sizeof fabs_path, "%s/%s", w, args[2]);
+        args[2] = fabs_path;
+    }
     for (i = 0; args[i] && n < 27; i++) v[n++] = args[i];
     v[n] = 0;
     return cap2(v, out, sizeof out);
@@ -290,7 +297,11 @@ int main(int argc, char **argv) {
         free(b);
         if (!okc) { printf("FAIL\tdevsvc-flow.config-table-keys\t%s\n", table); return 1; } }
     F(prod, sizeof prod, "%s/%s", root, c_product); F(self, sizeof self, "%s/%s", root, c_self);
-    F(inst, sizeof inst, "/tmp/devsvc-flowck-%d", sy_pid()); F(w, sizeof w, "/tmp/devsvc-flowck-%d-w", sy_pid());
+    /* 实例目录与写根在 TMPDIR 下(不写 /tmp);实例 sock 路径受 sun_path 108 字节限制,过长直接具名拒绝而不是静默连不上 */
+    F(inst, sizeof inst, "%s/devsvc-flowck-%d", sy_tmpdir(), sy_pid()); F(w, sizeof w, "%s/dvf%d", sy_tmpdir(), sy_pid());
+    if (strlen(inst) + 6 >= 104) { printf("FAIL\tdevsvc-flow.tmpdir-too-long-for-socket\t%s\n", inst); return 2; }
+    /* 写根下绝对路径作锁名,锁名上限 64 字节(含 /a.txt 与最长相对段),写根名因此取短 */
+    if (strlen(w) + 6 >= 62) { printf("FAIL\tdevsvc-flow.tmpdir-too-long-for-lock-names\t%s\n", w); return 2; }
     if (setenv(c_env, inst, 1) || setenv("UNISACC_FLOW_ROOT", w, 1) || sy_mkdir_all(w, 0755)) return 2;
     if ((argc == 3 || argc == 4) && !strcmp(argv[2], "request-descendants")) {
         if (argc == 4) {
@@ -344,7 +355,19 @@ p7:
        能拉起时无实例的 f write 自动拉起并持锁写,结果行 via=svc locks=1 */
     ck(put("p7src.txt", "p7\n") == 0, "fixture-p7");
     F(p, sizeof p, "%s/p7src.txt", w);
+    /* 隔离:p7 前不得有存活实例(同一 sock 上的存活服务会让 ping 成功,拉起失败的期望落空)。先 stop 再断言 ping 失败;
+       断言红时打出存活的 serve 进程。随后用一个故意存活的服务复现"拉起失败被存活实例掩盖":/bin/false 做执行体时 f write 照样走该实例写成功。 */
+    {   /* 先 ping 与取进程列表,再 stop:此处还活着的实例是前面某段泄漏的,单独记一项 FAIL(并打出进程),之后才 stop 让 p7 从干净起点开始 */
+        int down = dv1("ping", 0, 0, 0, 0, 0) != 0;
+        if (!down) { char *e[] = {"sh", "-c", "pgrep -af \"serve --ttl\" | head -5", 0}; (void)cap2(e, out, sizeof out); printf("INFO\tdevsvc-flow.p7-surviving\t%s\n", out); }
+        ck(down, "p7-no-leaked-instance-from-earlier-sections");
+        (void)dv1("stop", 0, 0, 0, 0, 0);
+        ck(dv1("ping", 0, 0, 0, 0, 0) != 0, "p7-no-instance-after-stop"); }
+    if (unsetenv("DEVSVC_SELF_BIN")) return 2;
+    ck(dv1("start", 0, 0, 0, 0, 0) == 0 && dv1("ping", 0, 0, 0, 0, 0) == 0, "p7-surviving-service-started");
     if (setenv("DEVSVC_SELF_BIN", "/bin/false", 1)) return 2;
+    ck(dv1("f", "write", "p7s.txt", "--from", p, 0) == 0 && is("p7s.txt", "p7\n"), "p7-surviving-service-masks-autostart-failure");
+    ck(dv1("stop", 0, 0, 0, 0, 0) == 0 && dv1("ping", 0, 0, 0, 0, 0) != 0, "p7-surviving-service-stopped");
     {   long t0 = sy_now_ms(); char q[300]; int64_t sz = 0; unsigned char *bb = 0; int absent;
         r = dv1("f", "write", "p7.txt", "--from", p, 0);
         F(q, sizeof q, "%s/p7.txt", w);
@@ -397,7 +420,7 @@ mrest:
 
     /* f edits:同一文件多组 old/new 一次调用、一次试编、一次原子落盘;任一组不匹配或多处匹配整批不落盘,试编失败整批不落盘 */
     {   char cmd[1800]; char *e[] = {"sh", "-c", cmd, 0};
-#define EDITS(target, groups) F(cmd, sizeof cmd, "printf '%%s' '%s' | sh '%s' '%s' -- f edits %s --stdin", groups, prod, self, target)
+#define EDITS(target, groups) F(cmd, sizeof cmd, "printf '%%s' '%s' | sh '%s' '%s' -- f edits %s/%s --stdin", groups, prod, self, w, target)
         EDITS("a.txt", "alpha\n@@DEVSVC-NEW@@\nALPHA\n@@DEVSVC-NEXT@@\ngamma\n@@DEVSVC-NEW@@\nGAMMA\n");
         ck(cap2(e, out, sizeof out) == 0 && has("F\tedits\tok\tsha=") && is("a.txt", "ALPHA\nbeta\nGAMMA\n"), "f-edits-two-groups-one-write");
         EDITS("a.txt", "beta\n@@DEVSVC-NEW@@\nBETA\n@@DEVSVC-NEXT@@\nzzz\n@@DEVSVC-NEW@@\nZ\n");
@@ -417,13 +440,18 @@ mrest:
     /* 路径锁:他人持有时写被拒,文件不变;放锁后通过,事后不留锁 */
     ck(put("src2.txt", "second\n") == 0 && put("wr.tsv", "w1\tfile.write\t-\tpath=a.txt;content=from-flow%0A\n") == 0, "fixture-lock");
     ck(dv1("lock", "acquire", "a.txt", "--owner", "other", 0) == 0, "lock-held-by-other");
+    /* f 的相对路径被 flow-root 守卫挡住,夹具改传绝对路径,锁名随之是绝对路径:同一文件另挂一把绝对名锁 */
+    char fabs_a[1200], f_lk[1300];
+    F(fabs_a, sizeof fabs_a, "%s/a.txt", w); F(f_lk, sizeof f_lk, "F\twrite\trefused\tlock=%s", fabs_a);
+    ck(dv1("lock", "acquire", fabs_a, "--owner", "other", 0) == 0, "lock-abs-held-by-other");
     F(p, sizeof p, "%s/src2.txt", w); F(p2, sizeof p2, "%s/wr.tsv", w);
-    ck(dv1("f", "write", "a.txt", "--from", p, 0) == 1 && has("F\twrite\trefused\tlock=a.txt") && has("owner=other") && is("a.txt", "alpha\nbeta\ngamma\n"), "f-write-refused-while-locked");
+    ck(dv1("f", "write", "a.txt", "--from", p, 0) == 1 && has(f_lk) && has("owner=other") && is("a.txt", "alpha\nbeta\ngamma\n"), "f-write-refused-while-locked");
     {   char *v[] = {"f", "write", "a.txt", "--from", p, "--lock-wait-ms", "300", 0}; long t0 = sy_now_ms();
         ck(dv(v) == 1 && has("refused") && sy_now_ms() - t0 >= 300 && is("a.txt", "alpha\nbeta\ngamma\n"), "f-write-lock-wait-then-refused"); }
     ck(dv1("flow", "run", p2, 0, 0, 0) == 1 && has("REFUSE lock a.txt for node w1") && is("a.txt", "alpha\nbeta\ngamma\n"), "flow-write-node-refused-while-locked");
     ck(dv1("f", "read", "a.txt", 0, 0, 0) == 0 && has("lines=3"), "f-read-not-blocked-by-lock");
     ck(dv1("lock", "release", "a.txt", "--owner", "other", 0) == 0, "lock-released");
+    ck(dv1("lock", "release", fabs_a, "--owner", "other", 0) == 0, "lock-abs-released");
     ck(dv1("flow", "run", p2, 0, 0, 0) == 0 && has("NODE\tw1\tok\trc=0\t") && has("\tsha=") && has("locks=1") && is("a.txt", "from-flow\n"), "flow-write-node-after-release");
     ck(dv1("f", "write", "a.txt", "--from", p, 0) == 0 && is("a.txt", "second\n"), "f-write-after-release");
     ck(dv1("lock", "list", 0, 0, 0, 0) == 0 && has("OK\tlocks\tn=0"), "no-lock-left-behind");
