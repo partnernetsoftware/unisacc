@@ -92,13 +92,18 @@ static void read_batch(const tp_batch_view *v, void *opaque) {
 }
 static void read_coverage(const tp_coverage_view *v, void *opaque) { (void)v; (void)opaque; }
 
-static int emit(const Batch *b, const char *status, const char *reason, int rc, int assertions,
-                long build, long run, const char *logs, int exit_code) {
+static int emit_record(const Batch *b, const char *status, const char *reason, int rc, int assertions,
+                       long build, long run, const char *logs, int exit_code, const char *symbol, int symbol_n) {
     char line[PATH_CAP + 700], count[24] = "UNMEASURED";
     if (assertions >= 0 && cx_fmt(count, sizeof count, "%d", assertions)) return 1;
-    if (cx_fmt(line, sizeof line, "DEV_BATCH\tid=%s\tstatus=%s\tscope=dev-devfast\treason=%s\trc=%d\tassertions=%s\tcompile_ms=%ld\trun_ms=%ld\tlogs=%s\n",
-               b->id, status, reason, rc, count, build, run, logs)) return 1;
+    if (cx_fmt(line, sizeof line, "DEV_BATCH\tid=%s\tstatus=%s\tscope=dev-devfast\treason=%s%s%.*s\trc=%d\tassertions=%s\tcompile_ms=%ld\trun_ms=%ld\tlogs=%s\n",
+               b->id, status, reason, symbol_n ? "\tsymbol=" : "", symbol_n, symbol,
+               rc, count, build, run, logs)) return 1;
     return sy_write_all(1, line, strlen(line)) ? 1 : exit_code;
+}
+static int emit(const Batch *b, const char *status, const char *reason, int rc, int assertions,
+                long build, long run, const char *logs, int exit_code) {
+    return emit_record(b, status, reason, rc, assertions, build, run, logs, exit_code, "", 0);
 }
 static int save(const char *dir, const char *phase, const np_result *r) {
     char p[PATH_CAP];
@@ -124,6 +129,47 @@ static int phase_run(char **argv, char **envadd, long end, np_result *r, int *ti
     }
     return transport;
 }
+typedef struct { const char *symbol; int symbol_n, unsupported; } DevRefusal;
+static DevRefusal devfast_refusal(const char *log, long n) {
+    static const char tag[] = "DEVFAST_REFUSED ";
+    static const char unresolved[] = "link refused rc=5: objlink: REFUSE undefined symbol ";
+    static const char *const unsupported[] = {
+        "unit has computed include",
+        "unit uses a time-dependent macro",
+        "unclassified variable ",
+        "compile-affecting variable ",
+        "overlong UNISACC_/UNISA_ variable name ",
+    };
+    while (n > 0) {
+        const char *nl = memchr(log, '\n', n);
+        long len = nl ? nl - log : n;
+        if (tx_prefix(log, len, tag, sizeof tag - 1)) {
+            const char *why = log + sizeof tag - 1;
+            long wn = len - (sizeof tag - 1);
+            if (tx_prefix(why, wn, unresolved, sizeof unresolved - 1)) {
+                const char *symbol = why + sizeof unresolved - 1;
+                long tail = wn - (sizeof unresolved - 1);
+                int sn = 0;
+                /* Only emit a single symbol token from this diagnostic line. */
+                for (; sn < tail; sn++) {
+                    int ch = symbol[sn];
+                    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                          (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '$' || ch == '@')) break;
+                }
+                if (sn && tx_prefix(symbol + sn, tail - sn, " in /", 5)) return (DevRefusal){symbol, sn, 0};
+            }
+            for (int i = 0; i < sizeof unsupported / sizeof unsupported[0]; i++)
+                if (tx_prefix(why, wn, unsupported[i], strlen(unsupported[i]))) return (DevRefusal){0, 0, 1};
+            if (tx_prefix(why, wn, "unit compile failed: ", 21) &&
+                tx_contains(why, wn, ": not covered:", 14)) return (DevRefusal){0, 0, 1};
+        }
+        if (!nl) break;
+        log = nl + 1;
+        n -= len + 1;
+    }
+    return (DevRefusal){0};
+}
+
 static int worker(void *opaque) {
     Slot *s = opaque; Batch *b = s->row;
     long start = sy_now_ms();
@@ -151,12 +197,16 @@ static int worker(void *opaque) {
     int transport = phase_run(compile, 0, s->stop, &r, &timed);
     long built = sy_now_ms();
     int rc = r.rc, saved = save(dir, "compile", &r);
-    int unsupported = !transport && rc && r.errn && strstr(r.err, "DEVFAST_REFUSED") &&
-        (strstr(r.err, "not covered:") || strstr(r.err, "unit has computed include") ||
-         strstr(r.err, "unit uses a time-dependent macro") || strstr(r.err, "variable ") ||
-         strstr(r.err, "overlong UNISACC_/UNISA_"));
+    DevRefusal refused = {0};
+    if (!saved && !transport && rc == 2) refused = devfast_refusal(r.err, r.errn);
+    if (refused.symbol_n) {
+        int result = emit_record(b, "FAIL", "dev-link-unresolved", rc, -1, built - start, 0, dir, 1,
+                                 refused.symbol, refused.symbol_n);
+        np_free(&r);
+        return result;
+    }
     np_free(&r);
-    if (unsupported && !saved) return emit(b, "SKIP", "devfast-unsupported", rc, -1, built - start, 0, dir, 4);
+    if (refused.unsupported) return emit(b, "SKIP", "devfast-unsupported", rc, -1, built - start, 0, dir, 4);
     if (saved || transport || rc || sy_is_reg(elf) != 1)
         return emit(b, saved || !timed ? "FAIL" : "UNKNOWN", saved ? "compile-log" : timed ? "compile-timeout" :
                     transport == -2 ? "compile-residue" : transport ? "compile-transport" : rc ? "compile-refused" : "compile-no-image",
