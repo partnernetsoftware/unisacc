@@ -59,8 +59,15 @@ static int cap2(char **v, char *buf, int cap) {
     return rc;
 }
 /* x 与 flow 必须显式 --par:用例未给 --par/--jobs 时,x 在子命令后、flow 在末尾补 --par 8;dvraw 原样 */
+/* f 的相对路径在 UNISACC_FLOW_ROOT 指向夹具目录时会被 cmd_f 的 flow-root-other-worktree 守卫(96ae2aa1e)具名拒绝,
+   夹具用例因此一律把相对路径换成写根下的绝对路径;守卫本身由 check-devsvc 的 f-relative-write-refused-when-flow-root-is-another-tree 守。 */
+static char fabs_path[1200];
 static int dvraw(char **args) {
     char *v[28]; int n = devsvc_argv(v), i;
+    if (args[0] && !strcmp(args[0], "f") && args[1] && args[2] && args[2][0] != '/') {
+        F(fabs_path, sizeof fabs_path, "%s/%s", w, args[2]);
+        args[2] = fabs_path;
+    }
     for (i = 0; args[i] && n < 27; i++) v[n++] = args[i];
     v[n] = 0;
     return cap2(v, out, sizeof out);
@@ -397,7 +404,7 @@ mrest:
 
     /* f edits:同一文件多组 old/new 一次调用、一次试编、一次原子落盘;任一组不匹配或多处匹配整批不落盘,试编失败整批不落盘 */
     {   char cmd[1800]; char *e[] = {"sh", "-c", cmd, 0};
-#define EDITS(target, groups) F(cmd, sizeof cmd, "printf '%%s' '%s' | sh '%s' '%s' -- f edits %s --stdin", groups, prod, self, target)
+#define EDITS(target, groups) F(cmd, sizeof cmd, "printf '%%s' '%s' | sh '%s' '%s' -- f edits %s/%s --stdin", groups, prod, self, w, target)
         EDITS("a.txt", "alpha\n@@DEVSVC-NEW@@\nALPHA\n@@DEVSVC-NEXT@@\ngamma\n@@DEVSVC-NEW@@\nGAMMA\n");
         ck(cap2(e, out, sizeof out) == 0 && has("F\tedits\tok\tsha=") && is("a.txt", "ALPHA\nbeta\nGAMMA\n"), "f-edits-two-groups-one-write");
         EDITS("a.txt", "beta\n@@DEVSVC-NEW@@\nBETA\n@@DEVSVC-NEXT@@\nzzz\n@@DEVSVC-NEW@@\nZ\n");
@@ -417,13 +424,18 @@ mrest:
     /* 路径锁:他人持有时写被拒,文件不变;放锁后通过,事后不留锁 */
     ck(put("src2.txt", "second\n") == 0 && put("wr.tsv", "w1\tfile.write\t-\tpath=a.txt;content=from-flow%0A\n") == 0, "fixture-lock");
     ck(dv1("lock", "acquire", "a.txt", "--owner", "other", 0) == 0, "lock-held-by-other");
+    /* f 的相对路径被 flow-root 守卫挡住,夹具改传绝对路径,锁名随之是绝对路径:同一文件另挂一把绝对名锁 */
+    char fabs_a[1200], f_lk[1300];
+    F(fabs_a, sizeof fabs_a, "%s/a.txt", w); F(f_lk, sizeof f_lk, "F\twrite\trefused\tlock=%s", fabs_a);
+    ck(dv1("lock", "acquire", fabs_a, "--owner", "other", 0) == 0, "lock-abs-held-by-other");
     F(p, sizeof p, "%s/src2.txt", w); F(p2, sizeof p2, "%s/wr.tsv", w);
-    ck(dv1("f", "write", "a.txt", "--from", p, 0) == 1 && has("F\twrite\trefused\tlock=a.txt") && has("owner=other") && is("a.txt", "alpha\nbeta\ngamma\n"), "f-write-refused-while-locked");
+    ck(dv1("f", "write", "a.txt", "--from", p, 0) == 1 && has(f_lk) && has("owner=other") && is("a.txt", "alpha\nbeta\ngamma\n"), "f-write-refused-while-locked");
     {   char *v[] = {"f", "write", "a.txt", "--from", p, "--lock-wait-ms", "300", 0}; long t0 = sy_now_ms();
         ck(dv(v) == 1 && has("refused") && sy_now_ms() - t0 >= 300 && is("a.txt", "alpha\nbeta\ngamma\n"), "f-write-lock-wait-then-refused"); }
     ck(dv1("flow", "run", p2, 0, 0, 0) == 1 && has("REFUSE lock a.txt for node w1") && is("a.txt", "alpha\nbeta\ngamma\n"), "flow-write-node-refused-while-locked");
     ck(dv1("f", "read", "a.txt", 0, 0, 0) == 0 && has("lines=3"), "f-read-not-blocked-by-lock");
     ck(dv1("lock", "release", "a.txt", "--owner", "other", 0) == 0, "lock-released");
+    ck(dv1("lock", "release", fabs_a, "--owner", "other", 0) == 0, "lock-abs-released");
     ck(dv1("flow", "run", p2, 0, 0, 0) == 0 && has("NODE\tw1\tok\trc=0\t") && has("\tsha=") && has("locks=1") && is("a.txt", "from-flow\n"), "flow-write-node-after-release");
     ck(dv1("f", "write", "a.txt", "--from", p, 0) == 0 && is("a.txt", "second\n"), "f-write-after-release");
     ck(dv1("lock", "list", 0, 0, 0, 0) == 0 && has("OK\tlocks\tn=0"), "no-lock-left-behind");
