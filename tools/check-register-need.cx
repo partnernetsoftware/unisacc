@@ -44,7 +44,10 @@ static int sh_in_fx(const char *script) {
 static int has(const char *s) { return tx_find(outb, tx_len(outb, sizeof outb), s, tx_len(s, 400)) >= 0; }
 
 /* the register call under test, output to need.out (+ its exit code line), then shown without cx warnings */
-#define NEED(args) "sh '%s/unisacc.com' '%s/tools/register.cx' -- --need " args " > need.out 2>&1; echo RC=$? >> need.out; "
+/* regbin is the command prefix "sh ROOT/unisacc.com SRC --": every call goes through the run-cache, so the one cold compile of
+ * register.cx (~13 s) is paid by the first call and the rest are warm (~55 ms). CHECK_REGISTER_NEED_SRC overrides SRC (private mutant runs) */
+static char regbin[9000];
+#define NEED(args) "%s --need " args " > need.out 2>&1; echo RC=$? >> need.out; "
 #define SHOW "grep -v '^cx:' need.out"
 
 int main(void) {
@@ -63,7 +66,11 @@ int main(void) {
     rc = sh_in_fx(script);
     ok(rc == 0 && has("FIXTURE_OK"), "fixture repo built");
 
-    (void)cx_fmt(script, sizeof script, NEED("tools/cxlib/foo.cx tools/check-foo.cx") SHOW, root, root);
+    {   const char *src = sy_env("CHECK_REGISTER_NEED_SRC");
+        (void)cx_fmt(regbin, sizeof regbin, "sh '%s/unisacc.com' '%s%s' --", root, src && src[0] ? src : root, src && src[0] ? "" : "/tools/register.cx");
+    }
+
+    (void)cx_fmt(script, sizeof script, NEED("tools/cxlib/foo.cx tools/check-foo.cx") SHOW, regbin);
     rc = sh_in_fx(script);
     ok(rc == 0 && has("NEED\tgit-add-n\ttools/cxlib/foo.cx") && has("NEED\tgit-add-n\ttools/check-foo.cx"), "one call: both git-add-n lines");
     ok(has("NEED\tsources\ttools/cxlib/foo.cx") && has("NEED\tsources\ttools/check-foo.cx"), "one call: both sources lines with the register --tool command");
@@ -77,20 +84,28 @@ int main(void) {
         "printf 'tools/cxlib/foo.cx\\tregular\\ntools/check-foo.cx\\tregular\\n' >> tests/tools-compile-sources.tsv && "
         "printf 'foo\\tIMPLEMENTED\\tinterfaces\\ttools/check-foo.cx\\tSOURCE\\n' >> tests/batches.tsv && "
         "printf 'x\\tsig\\tsha\\ttools/cxlib/foo.cx\\n' >> build/layer-api/tools.cxlib.tsv && git add -N tools && "
-        NEED("tools/cxlib/foo.cx tools/check-foo.cx") SHOW, root, root);
+        NEED("tools/cxlib/foo.cx tools/check-foo.cx") SHOW, regbin);
     rc = sh_in_fx(script);
     ok(has("NEED_SUMMARY\tmissing=0") && has("RC=0") && !has("NEED\t"), "all rows in place: missing=0, exit 0");
     ok(has("NEED_PATHS\t") && has("tests/batches.tsv") && has("build/layer-api/tools.cxlib.tsv"), "NEED_PATHS lists the changed registry and derived files for the commit");
 
     (void)cx_fmt(script, sizeof script,
         "git rm -q --cached -f tools/cxlib/foo.cx tools/check-foo.cx && "
-        "sh '%s/unisacc.com' '%s/tools/register.cx' -- --need --fix tools/cxlib/foo.cx tools/check-foo.cx > need.out 2>&1; echo RC=$? >> need.out; "
-        "sh '%s/unisacc.com' '%s/tools/register.cx' -- --need tools/cxlib/foo.cx tools/check-foo.cx >> need.out 2>&1; " SHOW, root, root, root, root);
+        "%s --need --fix tools/cxlib/foo.cx tools/check-foo.cx > need.out 2>&1; echo RC=$? >> need.out; "
+        "%s --need tools/cxlib/foo.cx tools/check-foo.cx >> need.out 2>&1; " SHOW, regbin, regbin);
     rc = sh_in_fx(script);
     ok(has("FIX\tgit-add-n\ttools/cxlib/foo.cx\trc=0") && has("FIX\tgit-add-n\ttools/check-foo.cx\trc=0"), "--fix added both paths with intent-to-add");
     ok(has("NEED_SUMMARY\tmissing=0\tfixable=0"), "second call after --fix: nothing left");
 
-    (void)cx_fmt(script, sizeof script, NEED("tools/nothere.cx") SHOW, root, root);
+    /* --fix must refuse before writing anything when a derived table it would rewrite has uncommitted changes */
+    (void)cx_fmt(script, sizeof script,
+        "git rm -q --cached -f tools/cxlib/foo.cx tools/check-foo.cx 2>/dev/null; printf '# layer-api v1 tools.cxlib\\n# dirty by hand\\n' > build/layer-api/tools.cxlib.tsv && "
+        "%s --need --fix tools/cxlib/foo.cx tools/check-foo.cx > need.out 2>&1; echo RC=$? >> need.out; echo \"LS=[$(git ls-files tools/cxlib/foo.cx)]\" >> need.out; " SHOW, regbin);
+    rc = sh_in_fx(script); (void)rc;
+    ok(has("REFUSE\tfix-dirty-derived") && has("RC=2"), "--fix refuses when a derived table has uncommitted changes");
+    ok(!has("FIX\t") && has("LS=[]"), "refused --fix wrote nothing (no FIX line, no git add -N)");
+
+    (void)cx_fmt(script, sizeof script, NEED("tools/nothere.cx") SHOW, regbin);
     rc = sh_in_fx(script); (void)rc;
     ok(has("NEED\tabsent\ttools/nothere.cx"), "absent path is reported, not passed");
 

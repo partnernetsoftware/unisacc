@@ -22,6 +22,7 @@
 
 static int nok, nfail, ovf;
 static const char *a_core, *a_launcher;
+static char seeded_prod[640];   /* adapter path when b/c seed the pin from a prepared core; empty otherwise */
 #define F(dst, cap, ...) do { int f_ = snprintf(dst, cap, __VA_ARGS__); if (f_ < 0 || f_ >= (int)(cap)) ovf++; } while (0)
 static char root[1024], dbase[500], fx[540], pin[540], inst[540], prod[1300], out[1 << 15];
 static void ck(int c, const char *name) {
@@ -103,9 +104,13 @@ static int group(int g) {
         F(lkp, sizeof lkp, "%s/.lock", dbase);
         if (ovf) return 2;
         {   char *mv[] = {"mkdir", "-p", dbase, pin, 0}; if (run(mv, 0, 0) != 0) return 2; }
-        lfd = open(lkp, O_RDWR | O_CREAT, 0600);
+        lfd = open(lkp, O_RDWR | O_CREAT | O_CLOEXEC, 0600);   /* 不让常驻的被测服务继承这把锁:检查被杀后服务还活着,会让下次整组 REFUSE locked */
         if (lfd < 0 || sy_flock(lfd, 2 | 4)) { printf("REFUSE\tcheck-devsvc-core\tlocked\t%s\n", lkp); return 2; }
         /* a 组与 d/f 组清空 pin 保证真冷构造; b/c 组直接共享 a 组 pin; e 组从共享 pin 拷入私有 pin 以免篡改二进制影响并行的 b/c */
+        {   /* 被杀的上一次留下的夹具克隆残局:index.lock 使 fixture-sync 失败,带锁的 fx-wt 登记使 worktree add 被拒(prune 不清带锁条目)。
+               本函数持有 dbase 的 flock,无并行使用者,故先清锁文件、解锁并强制摘掉 fx-wt(失败忽略) */
+            char *uv[] = {"sh", "-c", "rm -f \"$1/.git/index.lock\" \"$1/.git/HEAD.lock\" \"$1/.git/config.lock\"; git -C \"$1\" worktree unlock \"$1-wt\" 2>/dev/null; git -C \"$1\" worktree remove -f -f \"$1-wt\" 2>/dev/null; true", "check-devsvc-core", fx, 0};
+            (void)run(uv, 0, 0); }
         {   char c[1200]; char *sv[] = {"sh", "-c", c, 0};
             if (g == 'a' || g == 'p' || g == 'd' || g == 'f')
                 F(c, sizeof c, "rm -rf %s %s %s-wt %s-c2; git -C %s worktree prune 2>/dev/null; true", pin, inst, fx, fx, fx);
@@ -126,7 +131,7 @@ static int group(int g) {
     F(rel_product, sizeof rel_product, "./%s", product_name);
     F(e1, sizeof e1, "DV_PIN_DIR=%s", pin); F(e2, sizeof e2, "UNISACC_DEVSVC_DIR=%s", inst);
     envv[0] = e1; envv[1] = e2; envv[2] = 0;
-    if (a_core && g == 'p') {
+    if (a_core && (g == 'p' || g == 'b' || g == 'c')) {
         F(e3, sizeof e3, "DVCORE_PREPARED=%s", a_core);
         F(e4, sizeof e4, "DVCORE_PRODUCT=%s", prod);
         F(e5, sizeof e5, "DVCORE_TREE=%s", root);
@@ -166,7 +171,7 @@ static int group(int g) {
     {   char *v[] = {"git", "add", "tools/devsvc.cx", "tools/devsvc-core.cx", "tools/devsvc-repo.tsv", "tools/cxlib/flowexec.cx", "tools/cxlib/flowfile.cx", "tools/dv/timing.cx", "tools/dv/nativestat.cx", "tools/dv/relmem.cx", "tools/dv/procid.cx", "tools/dv/ownernorm.cx", 0}; if (run(v, fx, 0) != 0) { printf("FAIL\tdevsvc-core.fixture-add\n"); return 1; } }
     {   char *v[] = {"git", "-c", "user.name=dvcheck", "-c", "user.email=dvcheck@example.invalid", "commit", "-q", "--allow-empty", "-m", "fixture", 0}; if (run(v, fx, 0) != 0) { printf("FAIL\tdevsvc-core.fixture-commit\n"); return 1; } }
     {   char lk[620], adapter[620]; const char *product = prod;
-        if (a_core && g == 'p') {
+        if (a_core && (g == 'p' || g == 'b' || g == 'c')) {
             /* The launcher still requests a real cold pin from the archived HEAD.
                The compiler adapter may use the material only after checking the archive inputs. */
             static const char script[] =
@@ -177,6 +182,8 @@ static int group(int g) {
                 "      tree=${1%/tools/devsvc-core.cx}\n"
                 "      cmp -s \"$1\" \"$DVCORE_TREE/tools/devsvc-core.cx\" || exit 2\n"
                 "      cmp -s \"$tree/cxroot.tsv\" \"$DVCORE_TREE/cxroot.tsv\" || exit 2\n"
+                "      for f in $(cd \"$tree\" && find . -type f); do cmp -s \"$tree/$f\" \"$DVCORE_TREE/$f\" || exit 2; done\n"
+                "      [ -e \"$tree/tools/devsvc-repo.tsv\" ] && { cmp -s \"$tree/tools/devsvc-repo.tsv\" \"$DVCORE_TREE/tools/devsvc-repo.tsv\" || exit 2; }\n"
                 "      for d in cx ext tools/cxlib tools/dv; do\n"
                 "        diff -qr \"$tree/$d\" \"$DVCORE_TREE/$d\" >/dev/null || exit 2\n"
                 "      done\n"
@@ -188,7 +195,7 @@ static int group(int g) {
             if (ovf || sy_write_atomic(adapter, script, sizeof script - 1, 0700)) return 2;
             /* The product memo seals only after the file's two-second ctime window. */
             sy_sleep_ms(2000);
-            product = adapter;
+            product = adapter; F(seeded_prod, sizeof seeded_prod, "%s", adapter);
         }
         F(lk, sizeof lk, "%s/unisacc.com", fx);
         unlink(lk);
@@ -265,6 +272,20 @@ static int group(int g) {
         ck(has("WAIT_RC=0"), "wait-gets-rc");
         ck(has("EVENT_GOT"), "events-wait-job-done");
         ck(has("LOCK_HELD") && has("FLOW_RC=0") && has("LOCK_FREED"), "bg-lock-released"); }
+    if (a_core) {
+    /* (2c2) 慢启动桩(DEVSVC_SELF_BIN 先睡 3 s 再 exec 真核心):DEVSVC_START_WAIT_MS 钳到 1000 以上,
+       等不到时拒绝文案点出等了几秒并说明后台仍在启动;给足时限则同一命令成功写入 */
+    {   const char *sc = "CORE=$1; S=$PWD/slow-core.sh; printf '#!/bin/sh\\nsleep 3\\nexec \"'$CORE'\" \"$@\"\\n' > $S; chmod 700 $S;"
+            " A=$PWD/slowA; B=$PWD/slowB; rm -rf $A $B w1.txt w2.txt; mkdir -p $A $B;"
+            " printf hi | UNISACC_DEVSVC_DIR=$A DEVSVC_SELF_BIN=$S DEVSVC_START_WAIT_MS=1 \"$CORE\" f write w1.txt --stdin --mkdir 2>w1.err >/dev/null; echo W1_RC=$?;"
+            " [ -e w1.txt ] && echo W1_WROTE; cat w1.err;"
+            " printf hi | UNISACC_DEVSVC_DIR=$B DEVSVC_SELF_BIN=$S DEVSVC_START_WAIT_MS=20000 \"$CORE\" f write w2.txt --stdin --mkdir 2>w2.err >/dev/null; echo W2_RC=$?;"
+            " [ -e w2.txt ] && echo W2_WROTE; cat w2.err;"
+            " sleep 4; UNISACC_DEVSVC_DIR=$A \"$CORE\" stop >/dev/null 2>&1; UNISACC_DEVSVC_DIR=$B \"$CORE\" stop >/dev/null 2>&1; true";
+        char *v[] = {"sh", "-c", (char *)sc, "check-devsvc-core", (char *)a_core, 0}; rc = run(v, fx, envv);
+        ck(rc == 0 && has("W1_RC=1") && !has("W1_WROTE") && has("failed within 1 s") && has("keeps starting in the background"), "slow-start-refusal-names-wait-and-background");
+        ck(has("W2_RC=0") && has("W2_WROTE") && !has("failed within 20 s"), "slow-start-wait-knob-lets-write-succeed"); }
+    }
     }
     if (g == 'e') {
     /* (2d) <bin>.stat O(1) 缓存与篡改失败/重编负控(racy-2s 封存、坏 .stat 回退重写、修改二进制强制失效重建) */
@@ -323,7 +344,7 @@ static int group(int g) {
     /* (7) 版本工作树:git worktree 内只有指向产品的符号链接,普通调用可用(按工作树顶层取 HEAD 配置表) */
     {   char wt[200], lk[300]; F(wt, sizeof wt, "%s-wt", fx); F(lk, sizeof lk, "%s/unisacc.com", wt);
         {   char *v[] = {"git", "worktree", "add", "-q", "--detach", wt, 0}; rc = run(v, fx, 0); }
-        if (rc != 0 || ovf || symlink(prod, lk)) { printf("FAIL\tdevsvc-core.fixture-worktree\n"); return 1; }
+        if (rc != 0 || ovf || symlink(seeded_prod[0] ? seeded_prod : prod, lk)) { printf("FAIL\tdevsvc-core.fixture-worktree\n"); return 1; }
         {   char *v[] = {"sh", rel_product, "tools/devsvc.cx", "--", "x", "--par", "1", "--", "echo", "wt-ok", 0}; rc = run(v, wt, envv); }
         ck(rc == 0 && has("wt-ok") && !has("repo table") && !has("using the working copy"), "worktree-call-works");
         check_lock_budget(fx, rel_product, envv, 0);
@@ -345,7 +366,7 @@ static int group(int g) {
     /* (8) 内容相同的第二个克隆共享固定版本缓存:首次调用即命中(小于 3 s) */
     {   char fx2[200], lk[300]; long t1, ms2; F(fx2, sizeof fx2, "%s-c2", fx); F(lk, sizeof lk, "%s/unisacc.com", fx2);
         {   char *v[] = {"git", "clone", "-q", "--local", fx, fx2, 0}; rc = run(v, 0, 0); }
-        if (rc != 0 || ovf || symlink(prod, lk)) { printf("FAIL\tdevsvc-core.fixture-clone2\n"); return 1; }
+        if (rc != 0 || ovf || symlink(seeded_prod[0] ? seeded_prod : prod, lk)) { printf("FAIL\tdevsvc-core.fixture-clone2\n"); return 1; }
         {   /* 先在 fx2 暖启动器自身的 -run 编译缓存(按路径,属产品侧),再计时;另断言固定版本缓存目录没有新增键 */
             char *v[] = {"sh", rel_product, "tools/devsvc.cx", "--", "x", "--par", "1", "--", "echo", "c2-warm", 0}; char *ls[] = {"ls", "-1", pin, 0}; int n0 = -1, n1 = -1; char *q;
             if (run(ls, 0, 0) == 0) for (n0 = 0, q = out; *q; q++) n0 += *q == '\n';
@@ -545,6 +566,13 @@ int main(int argc, char **argv) {
             } else e++;
         } }
     if (argc >= 3 && !strcmp(argv[1], "--cases")) {
+        if ((!strcmp(argv[2], "b") || !strcmp(argv[2], "c")) && argc == 4 && argv[3][0] == '/' && !access(argv[3], X_OK)) {
+            /* b/c in a registry row of their own have no g-a pin to share; seed it from the prepared core like a-pin does */
+            a_core = argv[3];
+            rc = group(argv[2][0]);
+            printf("CHECK_DEVSVC_CORE\tok=%d\tfailed=%d\n", nok, nfail);
+            return nfail ? 1 : rc;
+        }
         int part = !strcmp(argv[2], "a-pin") ? 'p' : !strcmp(argv[2], "a-cancel") ? 'i' : !strcmp(argv[2], "a-jobs") ? 'j' : 0;
         if (part) {
             if (part == 'p' && argc == 5 && argv[3][0] == '/' && argv[4][0] == '/' &&

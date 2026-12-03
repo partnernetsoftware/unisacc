@@ -10,7 +10,7 @@
  * 身份:`git rev-parse HEAD:<self> HEAD:<lib0> HEAD:<lib1> HEAD:<lib2> HEAD:<同级模块目录>...`(配置表 tools/devsvc-repo.tsv 的 self 与三行 lib;
  *   同级模块目录是 self 以 `use X.*` 引到、且在 self 所在目录下已提交的 X,例如 tools/net)加模块映射 cxroot.tsv、配置表和产品字节摘要与大小,
  *   取 sha256 前 20 位为键;默认执行体按 Git 公共目录在 $HOME/<cache_sub>/pinned/repos/ 下分域。HEAD 里这些路径不变就不重建。
- * 构造:`git archive HEAD` 把 cxroot.tsv、self、三个库源目录与同级模块目录解到 /tmp/dv-pin-<pid>,在其中用产品编译(上限 55 s),原子改名入缓存,
+ * 构造:`git archive HEAD` 把 cxroot.tsv、self、三个库源目录与同级模块目录解到 $TMPDIR/dv-pin-<pid>-<毫秒>(先清同名旧目录),在其中用产品编译(上限 55 s),原子改名入缓存,
  *   清掉临时目录。只有执行体输入无未提交改动且 HEAD 未移动时才发布回退记录。记录含提交、构造键和产品与配置摘要,每个工作树独立。
  * 构造失败时,同一工作树中有身份相符且来自当前提交祖先的回退记录才使用旧执行体。其余情形退回工作副本并在 stderr 提示。
  * 所起实例:执行体经环境变量 DEVSVC_SELF_BIN 得知自己的路径,自动拉起的服务也是同一固定版本。
@@ -172,6 +172,15 @@ static void bin_seal_stat(const char *bin, const sy_stat_t *st, const char *hex)
     k = snprintf(line, sizeof line, "dvbin1\t%ld\t%lu\t%ld\t%ld\t%ld\t%s\tr%010ld", st->size, st->dev, st->ino, st->mtime, st->ctime, hex, now);
     if (k > 0 && k < (int)sizeof line) (void)sy_write_atomic(sp, line, k, 0600);
 }
+/* 发布前先把 <bin>.sha 写成待发布字节的 sha(再 rename):被杀在 rename 之前时旧 bin 与新 .sha 不符,查找按不符重建;
+   被杀在 rename 之后时 .sha 已在。无 .sha 的 bin 不再被采信。 */
+static int bin_presha(const char *bin, const char *staged) {
+    char hex[65], p[PW + 16], sp[PW + 16];
+    F(p, sizeof p, "%s.sha", bin); F(sp, sizeof sp, "%s.stat", bin);
+    if (ovf || bin_sha(staged, hex)) return -1;
+    sy_unlink(sp);
+    return sy_write_atomic(p, hex, 64, 0600) ? -1 : 0;
+}
 static void bin_seal(const char *bin) {
     char hex[65], p[PW + 16], sp[PW + 16]; sy_stat_t st;
     F(p, sizeof p, "%s.sha", bin); F(sp, sizeof sp, "%s.stat", bin);
@@ -182,7 +191,7 @@ static void bin_seal(const char *bin) {
 static int bin_ok(const char *bin) {
     char hex[65], p[PW + 16], sp[PW + 16], want[160], sline[256]; unsigned char *b = 0; int64_t n = 0;
     sy_stat_t st; int ok, wl;
-    if (ovf || sy_stat(bin, &st) || st.kind != 'f') return 0;
+    if (ovf || sy_stat(bin, &st) || st.kind != 'f' || st.size <= 0) return 0;
     F(p, sizeof p, "%s.sha", bin); F(sp, sizeof sp, "%s.stat", bin);
     if (ovf) return 0;
     wl = snprintf(want, sizeof want, "dvbin1\t%ld\t%lu\t%ld\t%ld\t%ld\t", st.size, st.dev, st.ino, st.mtime, st.ctime);
@@ -193,7 +202,11 @@ static int bin_ok(const char *bin) {
         }
     }
     if (bin_sha(bin, hex)) return 0;
-    if (sy_read_file(p, &b, &n, 128) || !b) { if (b) free(b); sy_write_atomic(p, hex, 64, 0600); bin_seal_stat(bin, &st, hex); return 1; }
+    if (sy_read_file(p, &b, &n, 128) || !b) {   /* 没有封印的条目可能是半发布:不采信,删掉重建 */
+        if (b) free(b);
+        fprintf(stderr, "dv: cached %s has no sha seal, rebuilding\n", bin); sy_unlink(bin); sy_unlink(sp);
+        return 0;
+    }
     ok = n == 64 && !memcmp(b, hex, 64);
     free(b);
     if (ok) bin_seal_stat(bin, &st, hex);
@@ -213,6 +226,7 @@ static int compile_to(const char *prod, const char *src, const char *cwd, const 
     rc = sy_proc_run(&o, &ex);
     if (lf >= 0) sy_close(lf);
     if (!rc && (sy_exit_code(&ex) != 0 || sy_exists(out) != 1)) rc = -4;
+    if (!rc && bin_presha(bin, out)) rc = -6;
     if (!rc && sy_rename(out, bin)) rc = -5;
     if (rc) sy_unlink(out); else bin_seal(bin);
     return rc;
@@ -398,15 +412,17 @@ static int closure_publish(const char *src_bin, const char *cdir, const char *cb
     if (sy_read_file(src_bin, &b, &n, 1LL << 28) || !b || n <= 0) { if (b) free(b); return -1; }
     if (sy_write_atomic(tmp, (char *)b, (long)n, 0700)) { free(b); sy_unlink(tmp); return -1; }
     free(b);
+    if (bin_presha(cbin, tmp)) { sy_unlink(tmp); return -1; }
     if (sy_rename(tmp, cbin)) { sy_unlink(tmp); return -1; }
     bin_seal(cbin);
     return bin_ok(cbin) ? 0 : -1;
 }
 /* 从 HEAD 构造固定版本到 bin;0 成功。日志在 logp。 */
 static int build(const char *root, const char *prod, const char *bin, const char *logp) {
-    char tmp[128], src[PW], scratch[256]; int rc;
-    F(tmp, sizeof tmp, "/tmp/dv-pin-%d", sy_pid()); F(src, sizeof src, "%s/%s", tmp, c_self);
-    if (ovf || sy_mkdir_all(tmp, 0700)) return -1;
+    char tmp[PW], src[PW], scratch[256]; int rc;
+    /* 私有目录:在 TMPDIR 下按 pid 加毫秒时间命名,先清掉同名旧目录(被杀留下、pid 复用),避免旧树文件混进新构造 */
+    F(tmp, sizeof tmp, "%s/dv-pin-%d-%ld", sy_tmpdir(), sy_pid(), sy_now_ms()); F(src, sizeof src, "%s/%s", tmp, c_self);
+    if (ovf || (sy_exists(tmp) == 1 && sy_remove_all(tmp)) || sy_mkdir_all(tmp, 0700)) return -1;
     {   char *v[24]; int k = 0, i;
         v[k++] = "sh"; v[k++] = "-c"; v[k++] = "d=$1; h=$2; shift 2; git archive \"$h\" -- cxroot.tsv \"$@\" | tar -x -C \"$d\""; v[k++] = "sh"; v[k++] = tmp; v[k++] = hd;
         v[k++] = c_self; v[k++] = c_lib[0]; v[k++] = c_lib[1]; v[k++] = c_lib[2];
