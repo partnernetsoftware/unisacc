@@ -104,6 +104,7 @@ static int pd_plan_lane_limit = PD_MAX_LANES;
 static unsigned long long pd_plan_memory_mib, pd_plan_lane_peak_mib;
 static int pd_keep_going = 1;
 static int pd_collect_reds, pd_mut_stop_on_fail;
+static int pd_prewarm_candidate;
 static char pd_collect_rev[64], pd_collect_sha[65];
 static char pd_kernel_layout[PD_PW];
 static int pd_env_lookup(const char *dir, const char *key, char *val, size_t vcap);
@@ -2199,23 +2200,23 @@ static const char *pd_validate_windows(const unsigned char *wb, int64_t wn, cons
 
 /* Preparation uses the same source checkout and base as every real window.
  * The run lock is held; external material is verify-only, never rewritten. */
-static int pd_prepare_kernels(const char *root, const char *cand, const char *dir, const char *base) {
+static int pd_prepare_layout(const char *root, const char *cand, const char *dir, const char *base, int kernels) {
     char material[PD_PW], candidate[PD_PW], pin[PD_PW], canonical[PD_PW], why[256];
     const char *external = sy_env("UNISACC_KERNELS_MATERIAL_DIR");
-    int verify = external && *external;
+    int verify = kernels && external && *external;
     if (sy_realpath(cand, candidate, sizeof candidate) <= 0 ||
-        (verify ? (external[0] != '/' || cx_fmt(material, sizeof material, "%s", external)) :
-                  cx_fmt(material, sizeof material, "%s/qualify-kernels-material", dir)) ||
+        (kernels && (verify ? (external[0] != '/' || cx_fmt(material, sizeof material, "%s", external)) :
+                    cx_fmt(material, sizeof material, "%s/qualify-kernels-material", dir))) ||
         sy_setenv("UNISACC_QUALIFY_LAYOUT_BASE", base, 1)) return -1;
     char *av[] = {"sh", "./unisacc.com", "tools/dvqualify.cx", "--", ".",
-                  "--candidate", candidate, "--prepare-prerun-kernels", material,
-                  verify ? "--verify-kernels" : 0, 0};
+                  "--candidate", candidate, kernels ? "--prepare-prerun-kernels" : "--prepare-prerun-layout",
+                  kernels ? material : 0, verify ? "--verify-kernels" : 0, 0};
     static const char marker[] = "QUALIFY_LAYOUT_READY\t";
     np_result r = {0};
-    int seconds = (int)(lm_get("segment", 0) + lm_get("segment.margin", 0));
+    int seconds = kernels ? (int)(lm_get("segment", 0) + lm_get("segment.margin", 0)) : (int)lm_get("cmd.window", 0);
     int tr = np_run(av, root, 0, seconds, &r, why, sizeof why);
     if (r.err) fputs(r.err, stderr);
-    if (tr) fprintf(stderr, "PRERUN_KERNELS_PREP\t%s\n", why);
+    if (tr) fprintf(stderr, "PRERUN_LAYOUT_PREP\t%s\n", why);
     long n = (long)r.outn - (long)(sizeof marker - 1);
     const char *path = r.out && n > 1 ? r.out + sizeof marker - 1 : 0;
     int ok = !tr && !r.rc && path && n <= sizeof pin &&
@@ -2227,9 +2228,30 @@ static int pd_prepare_kernels(const char *root, const char *cand, const char *di
     pin[n - 1] = 0;
     if (sy_realpath(pin, canonical, sizeof canonical) <= 0 || !tx_eqz(pin, canonical) ||
         cx_fmt(pd_kernel_layout, sizeof pd_kernel_layout, "%s", pin) ||
-        sy_setenv("UNISACC_KERNELS_MATERIAL_DIR", material, 1)) return -1;
-    printf("PRERUN_KERNELS_LAYOUT\troot=%s\tmaterial=%s\n", pin, material);
+        (kernels && sy_setenv("UNISACC_KERNELS_MATERIAL_DIR", material, 1))) return -1;
+    if (kernels) printf("PRERUN_KERNELS_LAYOUT\troot=%s\tmaterial=%s\n", pin, material);
     return 0;
+}
+
+static int pd_prewarm_layout(const char *root, const char *layout, const char *plan) {
+    char launcher[PD_PW], why[256];
+    if (cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", layout)) return -1;
+    /* The bootstrap still runs this coordinator and dvqualify in the frozen source.
+     * Cache population for batches uses the staged candidate in the window layout. */
+    char *av[] = {"sh", "./unisacc.com", "tools/prerun-prewarm.cx", "--", "--root", (char *)layout,
+                  "--plan", (char *)plan, "--launcher", launcher, "--max-tools", "60", "--total-s", "240", 0};
+    np_result r = {0};
+    printf("PRERUN_CANDIDATE_PREWARM\troot=%s\tlauncher=%s\n", layout, launcher);
+    fflush(stdout);
+    int rc = np_run(av, root, 0, 280, &r, why, sizeof why);
+    if (r.out) fputs(r.out, stdout);
+    if (r.err) fputs(r.err, stderr);
+    int refused = !rc && r.rc == 2;
+    if (!refused && (rc || r.rc))
+        fprintf(stderr, "PRERUN_CANDIDATE_PREWARM\tstatus=UNMEASURED\trc=%d\treason=%s\n",
+                rc ? rc : r.rc, rc ? why : "prewarm-nonzero");
+    np_free(&r);
+    return refused ? -1 : 0;
 }
 
 typedef struct {
@@ -3544,14 +3566,18 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         }
     }
     char layout_base[PD_PW] = "/tmp";
-    if (((timed && lanes > 1) || (kernels && !mock_runner)) &&
+    if (((timed && lanes > 1) || ((kernels || pd_prewarm_candidate) && !mock_runner)) &&
         sy_realpath(sy_tmpdir(), layout_base, sizeof layout_base) <= 0) {
         mm_free(wb);
         return pd_refuse("window-lane-layout-base");
     }
-    if (kernels && !mock_runner && pd_prepare_kernels(eff_root, cand, out_dir, layout_base)) {
+    if ((kernels || pd_prewarm_candidate) && !mock_runner && pd_prepare_layout(eff_root, cand, out_dir, layout_base, kernels)) {
         mm_free(wb);
-        return pd_refuse("kernels-prep-failed");
+        return pd_refuse(kernels ? "kernels-prep-failed" : "qualify-layout-prep-failed");
+    }
+    if (pd_prewarm_candidate && pd_prewarm_layout(eff_root, pd_kernel_layout, canonical_dir)) {
+        mm_free(wb);
+        return pd_refuse("candidate-prewarm-input");
     }
     pd_prepare_opt_frame4(eff_root, cand, out_dir, mock_runner, resume, wb, wn);
     if (pd_prepare_entry_link(eff_root, cand, out_dir, mock_runner, resume, wb, wn) != 0) {
@@ -5267,6 +5293,7 @@ int main(int argc, char **argv) {
             }
             else if (tx_eqz(argv[i], "--scout")) pd_scout = 1;
             else if (tx_eqz(argv[i], "--collect-reds")) { pd_collect_reds = 1; pd_keep_going = 2; has_kg = 1; }
+            else if (tx_eqz(argv[i], "--prewarm-candidate")) pd_prewarm_candidate = 1;
             else if (tx_eqz(argv[i], "--mutate-stop-on-fail")) pd_mut_stop_on_fail = 1;
             else if (tx_eqz(argv[i], "--keep-going")) { pd_keep_going = 2; has_kg = 1; }
             else if (tx_eqz(argv[i], "--no-keep-going") || tx_eqz(argv[i], "--fail-fast-unknown")) { pd_keep_going = 0; has_kg = 1; }
@@ -5274,6 +5301,7 @@ int main(int argc, char **argv) {
             else return pd_refuse("unknown-run-arg");
         }
         if (pd_mut_stop_on_fail && (!mock_r || !pd_collect_reds)) return pd_refuse("mutation-requires-collect-fixture");
+        if (pd_prewarm_candidate && mock_r) return pd_refuse("candidate-prewarm-requires-real-run");
         if (pd_collect_reds && (pd_scout || pd_keep_going != 2)) return pd_refuse("conflicting-collect-reds-mode");
         if (pd_mock_avail_mb >= -1 && !mock_r) return pd_refuse("mock-avail-mb-requires-mock-runner");
         if (out_d) {
