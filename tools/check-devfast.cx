@@ -170,7 +170,7 @@ int main(int argc, char **argv) {
       int r1 = 0, r2 = -1, r3 = 0; const char *p = strstr(o, "recompiled="); if (p) { r1 = atoi(p + 11); p = strstr(p + 1, "recompiled="); if (p) { r2 = atoi(p + 11); p = strstr(p + 1, "recompiled="); if (p) r3 = atoi(p + 11); } }
       dvf_say("ident-cxroot", r1 > 0 && r2 == 0 && r3 > 0, o, &npass, &nfail); }
     /* compile-affecting variable outside the allow-list: refuse with the reason, for each variable family */
-    { static const char *vs[] = { "UNISACC_JOBS", "UNISA_JOBS", "UNISACC_PP_COMPACT", "UNISACC_CTOR", "UNISACC_PHASE_IN", "UNISACC_M53_S1", "UNISACC_RF_CAPTURE", "UNISACC_NN_MODE", "UNISACC_NEW_UNCLASSIFIED_VAR", 0 };
+    { static const char *vs[] = { "UNISACC_JOBS", "UNISA_JOBS", "UNISACC_PP_COMPACT", "UNISACC_CTOR", "UNISACC_PHASE_IN", "UNISACC_M53_S1", "UNISACC_RF_CAPTURE", "UNISACC_NN_MODE", "UNISACC_KERNEL", "UNISACC_KERNEL_SHA", "UNISA_KERNEL", "UNISACC_NEW_UNCLASSIFIED_VAR", 0 };
       for (int i = 0; vs[i]; i++) { char cmd[1500], nm[100];
         dvf_fmt(cmd, sizeof cmd, "export DF_PRODUCT=%s DF_CACHE=%s/c3 DF_COM=%s %s=1; sh -c 'exec sh %s tools/devfast.cx -- %s/root.cx -- q' 2>&1 | grep -c -e 'DEVFAST_FALLBACK .*variable %s is set' -e '^DRIVEARGS_M1_REFUSE' -e 'INTERFACE_ERROR'", prod, fx, com, vs[i], com, fx, vs[i]);
         char o[100]; char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
@@ -179,6 +179,27 @@ int main(int argc, char **argv) {
       dvf_fmt(cmd, sizeof cmd, "export DF_PRODUCT=%s DF_CACHE=%s/c3 DF_COM=%s; N=UNISACC_$(printf 'X%%.0s' $(seq 1 300)); env \"$N=1\" sh -c 'exec sh %s tools/devfast.cx -- %s/root.cx -- q' 2>&1 | grep -c 'overlong UNISACC_'", prod, fx, com, com, fx);
       char o[100]; char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
       dvf_say("env-refuse-overlong-name", atoi(o) == 1, "300-byte UNISACC_ name refused", &npass, &nfail); }
+    /* the container (pkg.bin, DF_CONTAINER) is a file apart from the product entry: its bytes are in the carrier key, and a swapped
+       container at the same path must not reuse earlier objects or the earlier probe verdict (never recompiled=0 after the swap) */
+    { const char *cv = sy_env("DF_CONTAINER"); if (!cv) cv = sy_env("UNISACC_CONTAINER");
+      if (!cv) dvf_say("container-content-in-keys", 0, "no DF_CONTAINER/UNISACC_CONTAINER: UNMEASURED, set one", &npass, &nfail);
+      else {
+        char cmd[3600], o[800], ca[700], cb[700], co1[640], po1[640], co2[640], po2[640], w[300]; int nr = 0, nh = 0;
+        dvf_fmt(ca, sizeof ca, "%s/ctrA", fx); dvf_fmt(cb, sizeof cb, "%s/ctrB", fx);
+        dvf_fmt(cmd, sizeof cmd, "cp %s %s && cp %s %s && printf x >> %s && chmod 600 %s %s", cv, ca, cv, cb, cb, ca, cb);
+        char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
+        tree(0, 0); void *p = load(1, w);
+        sy_setenv("DF_CONTAINER", ca, 1); if (p) dvfb_build(p, cache, prod, "", 1, sy_now_ms() + 60000, com, co1, po1, sizeof co1, 0, 0, 0, w, 200, &nr, &nh);
+        sy_setenv("DF_CONTAINER", cb, 1); if (p) dvfb_build(p, cache, prod, "", 1, sy_now_ms() + 60000, com, co2, po2, sizeof co2, 0, 0, 0, w, 200, &nr, &nh);
+        sy_setenv("DF_CONTAINER", cv, 1);
+        dvf_say("carrier-key-has-container-content", p && strcmp(co1, co2) != 0, co1, &npass, &nfail);
+        dvf_fmt(cmd, sizeof cmd, "R=$PWD; CM=%s; case $CM in /*) ;; *) CM=$R/$CM;; esac; rm -rf %s/c5 %s/ctrS; cp %s %s/ctrS && chmod 600 %s/ctrS && export DF_PRODUCT=%s DF_CACHE=%s/c5 DF_COM=$CM DF_CONTAINER=%s/ctrS UNISACC_CONTAINER=%s/ctrS DF_VERBOSE=1; "
+                "for i in 1 2 3; do [ $i = 3 ] && { sleep 3; printf x >> %s/ctrS; }; sh $CM $R/tools/devfast.cx -- %s/root.cx -- q 2>&1 | grep -o -e 'recompiled=[0-9]*' -e 'DEVFAST_FALLBACK' | tr '\\n' ' '; echo; done",
+                com, fx, fx, cv, fx, fx, prod, fx, fx, fx, fx, fx);
+        char o2[600]; char *av2[] = { "/bin/sh", "-c", cmd, 0 }; cut = 0; sy_run(av2, o2, sizeof o2, &cut);
+        const char *l2 = strchr(o2, '\n'); const char *l3 = l2 ? strchr(l2 + 1, '\n') : 0;
+        int hit2 = l2 && !strncmp(l2 + 1, "recompiled=0", 12), reuse3 = l3 && !strncmp(l3 + 1, "recompiled=0", 12);
+        dvf_say("container-swap-no-reuse", hit2 && l3 && !reuse3, o2, &npass, &nfail); } }
     { /* two products must not share carrier objects (key carries the product sha) */
       char cmd[1800], pa[700], pb[700], co1[640], po1[640], co2[640], po2[640], w[300]; int nr = 0, nh = 0;
       dvf_fmt(pa, sizeof pa, "%s/prodA", fx); dvf_fmt(pb, sizeof pb, "%s/prodB", fx);
