@@ -2084,9 +2084,171 @@ static int rg_tool_mode(int argc, char **argv) {
     return 0;
 }
 
+/* ---- --need mode: every missing registration and derived update of a commit's file list, at once ----
+ *
+ *   sh ./unisacc.com tools/register.cx -- --need [--fix] PATH...
+ *
+ * Read-only by default (file reads, a few git plumbing calls, no gate runs, no generators): for each new
+ * tools/**.cx (not in HEAD) it prints one NEED line per missing item with the exact fix command:
+ *   NEED<TAB>git-add-n   (untracked path: intent-to-add so the private index sees it)
+ *   NEED<TAB>sources     (tests/tools-compile-sources.tsv row; also the tools-compile shard rows)
+ *   NEED<TAB>check       (a new non-check tool has no tools/check-NAME.cx on disk or in the list)
+ *   NEED<TAB>batch       (a new check-*.cx has no tests/batches.tsv row naming it; needs ID/MARKER/coverage by a human)
+ *   NEED<TAB>derive      (an added path under a layer-api input glob: layer-api then iface-hash, in order)
+ * then NEED_PATHS (registry and derived files that differ from HEAD: pass them to the commit with the list),
+ * and NEED_SUMMARY<TAB>missing=N<TAB>fixable=M.  Exit 0 when nothing is missing, 1 otherwise.
+ * --fix performs the fixable ones in order (git add -N, register --tool, derive --write --only layer-api,iface-hash),
+ * each only when still missing, so a second call changes nothing; the batch row is never invented.  It touches only the
+ * rows of the listed paths (register --tool keys by path; derive --write snapshots and restores its own outputs). */
+static int rg_need_cmd(char **av, char *out, long cap) {
+    int ofd, pid;
+    out[0] = 0;
+    /* git plumbing runs directly (inside the caller's command window): the bound wrapper is a checkout-relative
+       script and is not reachable from a fixture or a worktree root; the long register/derive fixes keep it */
+    if (av[0] && av[1] && av[2] && tx_eqz(av[0], "./tools/bound") && tx_eqz(av[2], "git")) { pid = sy_spawn_pipe(av + 2, 0, 0, &ofd, 0); return run_collect(pid, ofd, out, cap); }
+    pid = run_start(av, &ofd);
+    return run_collect(pid, ofd, out, cap);
+}
+static int rg_need_line_has(const char *buf, long bn, const char *key) {
+    long kl = (long)strlen(key), i;
+    for (i = 0; i + kl <= bn; i++) if (!memcmp(buf + i, key, (size_t)kl)) return 1;
+    return 0;
+}
+/* key is "PATH<TAB>"; true when a line of the table starts with it */
+static int rg_need_row(const char *t, long n, const char *key) {
+    long a, kl = (long)strlen(key);
+    for (a = 0; a + kl <= n; a++) if ((a == 0 || t[a - 1] == '\n') && !memcmp(t + a, key, (size_t)kl)) return 1;
+    return 0;
+}
+/* names (comma list) of the cheap derived tables whose --check is not OK right now; empty when none or no derive.cx here.
+   The set is fast (about 4 s together): tables-gen, tools-compile-inventory, batch-times, daily-compile-smoke, table-index. */
+static void rg_need_drift(char *names, long ncap, char *out, long ocap) {
+    char *dv[] = {"./tools/bound", "60", "sh", "./unisacc.com", "tools/derive.cx", "--", "--check", "--only",
+                  "tables-gen,tools-compile-inventory,batch-times,daily-compile-smoke,table-index", 0};
+    long a = 0, n;
+    names[0] = 0;
+    if (sy_exists("tools/derive.cx") != 1 || sy_exists("unisacc.com") != 1) return;
+    (void)rg_need_cmd(dv, out, ocap); n = (long)strlen(out);
+    while (a < n) {
+        long e = a, t1, t2; while (e < n && out[e] != '\n') e++;
+        if (e - a > 7 && !memcmp(out + a, "DERIVE\t", 7)) {
+            t1 = a + 7; t2 = t1; while (t2 < e && out[t2] != '\t') t2++;
+            if (t2 < e && !(e - t2 > 3 && !memcmp(out + t2 + 1, "OK", 2)) && !(e - t2 > 8 && !memcmp(out + t2 + 1, "SKIPPED", 7))) {
+                long cur = (long)strlen(names), nl = t2 - t1;
+                if (cur + nl + 2 < ncap) { if (cur) names[cur++] = ','; mm_copy(names + cur, (size_t)(ncap - cur), out + t1, (size_t)nl); names[cur + nl] = 0; }
+            }
+        }
+        a = e + 1;
+    }
+}
+static int rg_need(int argc, char **argv) {
+    static char out[1 << 15];
+    static char pending[8192];
+    size_t sn = 0, bn = 0, dn = 0;
+    char *src = cx_read(RG_SOURCES, &sn), *bat = cx_read("tests/batches.tsv", &bn), *drv = cx_read("exec/facts/derive.tsv", &dn);
+    int fix = 0, i, missing = 0, fixable = 0, want_derive = 0;
+    const char *paths[128]; int np = 0;
+    if (!src || !bat) { fprintf(stderr, "register: --need: cannot read tests tables (run in the repo root)\n"); return 2; }
+    for (i = 2; i < argc; i++) {
+        if (tx_eqz(argv[i], "--fix")) fix = 1;
+        else if (np < 128) paths[np++] = argv[i];
+    }
+    if (!np) { fprintf(stderr, "usage: register.cx -- --need [--fix] PATH...\n"); return 2; }
+    for (i = 0; i < np; i++) {
+        const char *p = paths[i]; long pl = (long)strlen(p), slash = 0, k; char key[600], base[256];
+        char *g1[] = {"./tools/bound", "20", "git", "cat-file", "-e", 0, 0};
+        char hp[600];
+        if (pl < 10 || pl > 240 || memcmp(p, "tools/", 6) || strcmp(p + pl - 3, ".cx") || strstr(p, "..")) continue;
+        (void)cx_fmt(hp, sizeof hp, "HEAD:%s", p);
+        g1[5] = hp;
+        if (rg_need_cmd(g1, out, sizeof out) == 0) continue;   /* in HEAD: not new */
+        if (sy_exists(p) != 1) { printf("NEED\tabsent\t%s\tfile is not in this working tree (wrong checkout or path)\n", p); missing++; continue; }
+        for (k = 0; k < pl; k++) if (p[k] == '/') slash = k + 1;
+        (void)cx_fmt(base, sizeof base, "%s", p + slash);
+        { char *g2[] = {"./tools/bound", "20", "git", "ls-files", "--error-unmatch", "--", (char *)p, 0};
+          if (rg_need_cmd(g2, out, sizeof out) != 0) {
+              printf("NEED\tgit-add-n\t%s\tgit add -N -- %s\n", p, p); missing++; fixable++; } }
+        (void)cx_fmt(key, sizeof key, "%s\t", p);
+        if (!rg_need_row(src, (long)sn, key)) { printf("NEED\tsources\t%s\tsh ./unisacc.com tools/register.cx -- --tool %s\n", p, p); missing++; fixable++; }
+        if (!memcmp(base, "check-", 6)) {
+            (void)cx_fmt(key, sizeof key, "\t%s\t", p);
+            if (!rg_need_line_has(bat, (long)bn, key)) {
+                printf("NEED\tbatch\t%s\tsh ./unisacc.com tools/register.cx -- ID %s MARKER \"COVERAGE TEXT\" \"FILES\" --no-run   (ID, MARKER, coverage text are yours to choose)\n", p, p);
+                missing++;
+            }
+        } else {
+            char c1[400], c2[400]; int have = 0, j;
+            (void)cx_fmt(c1, sizeof c1, "tools/check-%s", base);
+            (void)cx_fmt(c2, sizeof c2, "%.*scheck-%s", (int)slash, p, base);
+            if (sy_exists(c1) == 1 || sy_exists(c2) == 1) have = 1;
+            for (j = 0; j < np && !have; j++) if (!strcmp(paths[j], c1) || !strcmp(paths[j], c2)) have = 1;
+            if (!have) { printf("NEED\tcheck\t%s\twrite %s (check-NAME.cx beside it or under tools/) and register its batch\n", p, c1); missing++; }
+        }
+        if (drv && !memcmp(p, "tools/cxlib/", 12)) {   /* module listed in the package api table (or excluded there) = layer-api already ran */
+            size_t ln2 = 0; char *lt = cx_read("build/layer-api/tools.cxlib.tsv", &ln2);
+            if (!lt || !rg_need_line_has(lt, (long)ln2, p)) want_derive = 1;
+            free(lt);
+        }
+    }
+    if (want_derive) {
+        printf("NEED\tderive\tlayer-api,iface-hash\tsh ./unisacc.com tools/derive.cx -- --write --only layer-api,iface-hash   (new tools/cxlib module: tlib-packages and iface-hash move together, layer-api first)\n");
+        missing++; fixable++;
+    }
+    {   char dn[256];
+        rg_need_drift(dn, sizeof dn, out, sizeof out);
+        if (dn[0]) {
+            printf("NEED\tderive\t%s\tsh ./unisacc.com tools/derive.cx -- --write --only %s   (cheap derived tables that drift with the registry rows now in the worktree)\n", dn, dn);
+            missing++; fixable++;
+        }
+    }
+    if (fix && fixable) {
+        for (i = 0; i < np; i++) {
+            const char *p = paths[i]; long pl = (long)strlen(p);
+            char hp[600], key[600]; char *g1[] = {"./tools/bound", "20", "git", "cat-file", "-e", 0, 0};
+            if (pl < 10 || memcmp(p, "tools/", 6) || strcmp(p + pl - 3, ".cx")) continue;
+            (void)cx_fmt(hp, sizeof hp, "HEAD:%s", p); g1[5] = hp;
+            if (rg_need_cmd(g1, out, sizeof out) == 0) continue;
+            { char *g2[] = {"./tools/bound", "20", "git", "ls-files", "--error-unmatch", "--", (char *)p, 0};
+              if (rg_need_cmd(g2, out, sizeof out) != 0) {
+                  char *a[] = {"./tools/bound", "20", "git", "add", "-N", "--", (char *)p, 0};
+                  int r = rg_need_cmd(a, out, sizeof out); printf("FIX\tgit-add-n\t%s\trc=%d\n", p, r); } }
+            { char *f[] = {"./tools/bound", "88", "sh", "./unisacc.com", "tools/register.cx", "--", "--tool", (char *)p, 0};
+              size_t n2 = 0; char *s2 = cx_read(RG_SOURCES, &n2); int ok;
+              (void)cx_fmt(key, sizeof key, "%s\t", p);
+              ok = s2 && rg_need_row(s2, (long)n2, key);
+              free(s2);
+              if (!ok) { int r = rg_need_cmd(f, out, sizeof out); printf("FIX\tsources\t%s\trc=%d\n", p, r); if (r) fputs(out, stdout); } }
+        }
+        {   /* one derive write, after the rows exist: layer-api before iface-hash (derive orders by its own table), plus what drifts now */
+            char dn[256], names[600]; char *w[] = {"./tools/bound", "88", "sh", "./unisacc.com", "tools/derive.cx", "--", "--write", "--only", names, 0};
+            names[0] = 0;
+            if (want_derive) (void)cx_fmt(names, sizeof names, "layer-api,iface-hash");
+            rg_need_drift(dn, sizeof dn, out, sizeof out);
+            if (dn[0]) { size_t nl = strlen(names); (void)cx_fmt(names + nl, sizeof names - nl, "%s%s", nl ? "," : "", dn); }
+            if (names[0]) { int r = rg_need_cmd(w, out, sizeof out); printf("FIX\tderive\t%s\trc=%d\n", names, r); if (r) fputs(out, stdout); }
+        }
+    }
+    { char *st[] = {"./tools/bound", "20", "git", "status", "--porcelain", "--", RG_SOURCES, "tests/batches.tsv", "tests/coverage.tsv", "tests/manifests", "build/layer-api", "build/tlib-packages.tsv", "build/iface-hash.tsv", "build/table-index.tsv", "build/links.tsv", "build/batch-times.tsv", "build/batch-domains.tsv", "tests/daily-compile-smoke.tsv", 0};
+      long a = 0, n; pending[0] = 0;
+      (void)rg_need_cmd(st, out, sizeof out); n = (long)strlen(out);
+      while (a < n) { long e = a; while (e < n && out[e] != '\n') e++;
+          if (e - a > 3) { long cur = (long)strlen(pending); if (cur + (e - a) < (long)sizeof pending - 2) { if (cur) pending[cur++] = ' '; mm_copy(pending + cur, sizeof pending - (size_t)cur, out + a + 3, (size_t)(e - a - 3)); pending[cur + e - a - 3] = 0; } }
+          a = e + 1; }
+      printf("NEED_PATHS\t%s\n", pending); }
+    if (fix) {
+        /* after --fix, recount what is still missing: only the manual items remain */
+        printf("NEED_SUMMARY\tmissing=%d\tfixable=%d\tfix=done (re-run --need to see what is left)\n", missing, fixable);
+        return 0;
+    }
+    printf("NEED_SUMMARY\tmissing=%d\tfixable=%d\n", missing, fixable);
+    free(src); free(bat); free(drv);
+    return missing ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
     char identity_root[4096];
     char window_s[16];
+    if (argc >= 2 && tx_eqz(argv[1], "--need")) return rg_need(argc, argv);
     if (cx_fmt(window_s, sizeof window_s, "%ld", cl_cmd_window_ms() / 1000)) return 2;
     if (sy_realpath(".", identity_root, sizeof identity_root) >= 0)
         dw_identity_emit("register", identity_root, 0);

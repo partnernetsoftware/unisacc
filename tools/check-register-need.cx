@@ -1,0 +1,100 @@
+/* tools/check-register-need.cx -- register.cx --need on a PRIVATE git repo: one call reports every missing registration
+ * and derived update of "new module + new check" at once, the fixes are idempotent, and the commit set is listed.
+ *
+ *   cx tools/check-register-need.cx
+ *
+ * Scenario (the 2026-12-03 nphas case: ten commit attempts, each gate showing only part of the work):
+ *   1. fixture repo with an untracked tools/cxlib/foo.cx and tools/check-foo.cx and empty registries:
+ *      ONE --need call prints git-add-n x2, sources x2, batch x1, derive x1 and missing=6, exit 1, writes nothing;
+ *   2. the same repo with the rows in place (sources, batch, package api table) and the files added: missing=0, exit 0;
+ *   3. --fix on the untracked state performs git add -N, a second --need shows nothing left (idempotent);
+ *   4. a path that is not in the working tree is named NEED absent, never silently passed.
+ * Prints CHECK_REGISTER_NEED<TAB>checks=N<TAB>failed=F. */
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.proc
+#pragma unisa use sys.posix
+#pragma unisa use text.text
+#pragma unisa use text.fmt
+
+static int failed, checks;
+static char root[4096], fx[4400];
+static char outb[1 << 15];
+
+static void ok(int c, const char *what) {
+    checks++;
+    printf("%s\t%s\n", c ? "PASS" : "FAIL", what);
+    if (!c) failed++;
+}
+
+/* run sh -c SCRIPT inside the fixture under the bound; stdout+stderr into outb, exit code returned (-1: not run) */
+static int sh_in_fx(const char *script) {
+    static char full[8000];
+    int ofd, pid, ex = 0, code = 0, sig = 0; long n = 0, r;
+    char *av[] = {"./tools/bound", "80", "sh", "-c", full, 0};
+    if (cx_fmt(full, sizeof full, "cd '%s' && %s", fx, script)) return -1;
+    outb[0] = 0;
+    pid = sy_spawn_pipe(av, 0, 0, &ofd, 0);
+    if (pid < 0) return -1;
+    for (;;) { r = sy_read(ofd, outb + n, (long)sizeof outb - 1 - n); if (r <= 0) break; n += r; }
+    outb[n] = 0; sy_close(ofd);
+    if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return -1;
+    return code;
+}
+static int has(const char *s) { return tx_find(outb, tx_len(outb, sizeof outb), s, tx_len(s, 400)) >= 0; }
+
+/* the register call under test, output to need.out (+ its exit code line), then shown without cx warnings */
+#define NEED(args) "sh '%s/unisacc.com' '%s/tools/register.cx' -- --need " args " > need.out 2>&1; echo RC=$? >> need.out; "
+#define SHOW "grep -v '^cx:' need.out"
+
+int main(void) {
+    static char script[8000];
+    char tmp[4400]; int rc;
+    if (sy_realpath(".", root, sizeof root) < 0) { printf("CHECK_REGISTER_NEED\tchecks=0\tfailed=1\n"); return 2; }
+    if (sy_mkdtemp(sy_tmpdir(), "check-register-need-", tmp, sizeof tmp)) return 2;
+    (void)cx_fmt(fx, sizeof fx, "%s", tmp);
+    (void)cx_fmt(script, sizeof script,
+        "mkdir -p tools/cxlib tests exec/facts build/layer-api && ln -s '%s/tools/bound' tools/bound && "
+        "printf 'tools/bound\\tregular\\n' > tests/tools-compile-sources.tsv && printf 'id\\timplementation\\n' > tests/batches.tsv && "
+        "printf 'layer-api\\tx\\n' > exec/facts/derive.tsv && printf '# layer-api v1 tools.cxlib\\n' > build/layer-api/tools.cxlib.tsv && "
+        "git init -q . && git -c user.name=t -c user.email=t@t add -A && git -c user.name=t -c user.email=t@t commit -q -m base && "
+        "printf 'int foo(void){return 1;}\\n' > tools/cxlib/foo.cx && printf 'int main(void){return 0;}\\n' > tools/check-foo.cx && echo FIXTURE_OK",
+        root);
+    rc = sh_in_fx(script);
+    ok(rc == 0 && has("FIXTURE_OK"), "fixture repo built");
+
+    (void)cx_fmt(script, sizeof script, NEED("tools/cxlib/foo.cx tools/check-foo.cx") SHOW, root, root);
+    rc = sh_in_fx(script);
+    ok(rc == 0 && has("NEED\tgit-add-n\ttools/cxlib/foo.cx") && has("NEED\tgit-add-n\ttools/check-foo.cx"), "one call: both git-add-n lines");
+    ok(has("NEED\tsources\ttools/cxlib/foo.cx") && has("NEED\tsources\ttools/check-foo.cx"), "one call: both sources lines with the register --tool command");
+    ok(has("NEED\tbatch\ttools/check-foo.cx"), "one call: the check has no batch row");
+    ok(has("NEED\tderive\tlayer-api,iface-hash"), "one call: derive line for the new tools/cxlib module");
+    ok(has("NEED_SUMMARY\tmissing=6\tfixable=5") && has("RC=1"), "summary missing=6 fixable=5, exit 1");
+    rc = sh_in_fx("git status --porcelain tests build");
+    ok(rc == 0 && outb[0] == 0, "read-only: registries untouched");
+
+    (void)cx_fmt(script, sizeof script,
+        "printf 'tools/cxlib/foo.cx\\tregular\\ntools/check-foo.cx\\tregular\\n' >> tests/tools-compile-sources.tsv && "
+        "printf 'foo\\tIMPLEMENTED\\tinterfaces\\ttools/check-foo.cx\\tSOURCE\\n' >> tests/batches.tsv && "
+        "printf 'x\\tsig\\tsha\\ttools/cxlib/foo.cx\\n' >> build/layer-api/tools.cxlib.tsv && git add -N tools && "
+        NEED("tools/cxlib/foo.cx tools/check-foo.cx") SHOW, root, root);
+    rc = sh_in_fx(script);
+    ok(has("NEED_SUMMARY\tmissing=0") && has("RC=0") && !has("NEED\t"), "all rows in place: missing=0, exit 0");
+    ok(has("NEED_PATHS\t") && has("tests/batches.tsv") && has("build/layer-api/tools.cxlib.tsv"), "NEED_PATHS lists the changed registry and derived files for the commit");
+
+    (void)cx_fmt(script, sizeof script,
+        "git rm -q --cached -f tools/cxlib/foo.cx tools/check-foo.cx && "
+        "sh '%s/unisacc.com' '%s/tools/register.cx' -- --need --fix tools/cxlib/foo.cx tools/check-foo.cx > need.out 2>&1; echo RC=$? >> need.out; "
+        "sh '%s/unisacc.com' '%s/tools/register.cx' -- --need tools/cxlib/foo.cx tools/check-foo.cx >> need.out 2>&1; " SHOW, root, root, root, root);
+    rc = sh_in_fx(script);
+    ok(has("FIX\tgit-add-n\ttools/cxlib/foo.cx\trc=0") && has("FIX\tgit-add-n\ttools/check-foo.cx\trc=0"), "--fix added both paths with intent-to-add");
+    ok(has("NEED_SUMMARY\tmissing=0\tfixable=0"), "second call after --fix: nothing left");
+
+    (void)cx_fmt(script, sizeof script, NEED("tools/nothere.cx") SHOW, root, root);
+    rc = sh_in_fx(script); (void)rc;
+    ok(has("NEED\tabsent\ttools/nothere.cx"), "absent path is reported, not passed");
+
+    (void)sy_remove_all(fx);
+    printf("CHECK_REGISTER_NEED\tchecks=%d\tfailed=%d\n", checks, failed);
+    return failed ? 1 : 0;
+}
