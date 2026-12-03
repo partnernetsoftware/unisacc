@@ -704,15 +704,39 @@ static int accept_reply_complete(const char *s) {
     return !*s;
 }
 
+static int (*accept_start_hook)(const char *socket, sy_deadline_t *d);
+static int accept_start_calls;
+
+static int accept_start_once(const char *socket, sy_deadline_t *d) {
+    accept_start_calls++;
+    if (accept_start_hook) return accept_start_hook(socket, d);
+    long left_ms = sy_deadline_left(d);
+    if (left_ms <= 0) return -1;
+    int secs = (int)((left_ms + 999) / 1000);
+    if (secs < 1) secs = 1;
+    char *av[] = {"devsvc", "start", 0};
+    char why[256];
+    np_result r = {0};
+    int rc = np_run(av, 0, 0, secs, &r, why, sizeof why);
+    int ok = !rc && !r.rc;
+    np_free(&r);
+    return ok ? 0 : -1;
+}
+
 static int accept_resident(const char *socket, sy_deadline_t d, long lease_until) {
     if (sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-timeout");
-    int fd;
+    int fd, started = 0;
     for (;;) {
         fd = sy_unix_connect(socket, d);
         if (fd != -ENOENT && fd != -ECONNREFUSED) break;
+        if (!started) {
+            started = 1;
+            if (accept_start_once(socket, &d) != 0) return refuse("accept-tree-instance-unavailable");
+            if (sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-unavailable");
+            continue;
+        }
         long left = sy_deadline_left(&d);
         if (left <= 0) return refuse("accept-tree-instance-unavailable");
-        /* The orchestrator owns restart. Wait on the same socket and deadline. */
         sy_sleep_ms(left < 50 ? left : 50);
         if (sy_deadline_left(&d) <= 0) return refuse("accept-tree-instance-unavailable");
     }
@@ -1237,6 +1261,40 @@ static int accept_peer(void *opaque) {
     return ok ? 0 : 1;
 }
 
+static int accept_hook_noop(const char *socket, sy_deadline_t *d) { (void)socket; (void)d; return 0; }
+static int accept_hook_fail(const char *socket, sy_deadline_t *d) { (void)socket; (void)d; return -1; }
+static const char *accept_hook_reply;
+static int accept_hook_pid, accept_hook_pipes[2];
+static int accept_hook_spawn(const char *socket, sy_deadline_t *d) {
+    (void)d;
+    AcceptPeer peer = {sy_unix_listen(socket, 1), accept_hook_reply, 0};
+    if (peer.listener < 0) return -1;
+    accept_hook_pid = sy_fork_session(accept_peer, &peer, accept_hook_pipes);
+    sy_close(peer.listener);
+    return accept_hook_pid > 0 ? 0 : -1;
+}
+
+static int accept_start_fixture(const char *reply, long until, int start_fails) {
+    char dir[100], socket[100];
+    if (sy_mkdtemp(sy_tmpdir(), "pr-start-", dir, sizeof dir)) return 0;
+    if (cx_fmt(socket, sizeof socket, "%s/sock", dir)) { (void)sy_remove_all(dir); return 0; }
+    accept_hook_reply = reply;
+    accept_hook_pid = -1;
+    accept_start_calls = 0;
+    accept_start_hook = start_fails ? accept_hook_fail : accept_hook_spawn;
+    int rc = accept_resident(socket, sy_deadline_in(2500), until);
+    accept_start_hook = 0;
+    int waited = 0;
+    if (accept_hook_pid > 0) {
+        waited = sy_wait(accept_hook_pid, 0);
+        sy_close(accept_hook_pipes[0]);
+        sy_close(accept_hook_pipes[1]);
+    }
+    int removed = sy_unlink(socket);
+    int clean = (removed == 0 || removed == -ENOENT) && !sy_remove_all(dir);
+    return accept_start_calls == 1 && rc == (start_fails ? 2 : 0) && waited == 0 && clean;
+}
+
 static int accept_exchange_fixture(const char *reply, long until, int want_rc, int delayed) {
     char dir[100], socket[100];
     if (sy_mkdtemp(sy_tmpdir(), "pr-lease-", dir, sizeof dir)) return 0;
@@ -1246,7 +1304,9 @@ static int accept_exchange_fixture(const char *reply, long until, int want_rc, i
     if (peer.listener >= 0) sy_close(peer.listener);
     int rc = -1, waited = -1;
     if (pid > 0) {
+        accept_start_hook = delayed ? accept_hook_noop : 0;
         rc = accept_resident(socket, sy_deadline_in(2500), until);
+        accept_start_hook = 0;
         waited = sy_wait(pid, 0);
         sy_close(pipes[0]);
         sy_close(pipes[1]);
@@ -1365,9 +1425,12 @@ static int self_test(void) {
     int missing_instance = 0;
     if (!cx_fmt(no_socket, sizeof no_socket, "%s/missing.sock", out) && sy_exists(no_socket) == 0) {
         long t0 = sy_now_ms();
+        accept_start_calls = 0;
+        accept_start_hook = accept_hook_noop;
         int res = accept_resident(no_socket, sy_deadline_in(250), need);
+        accept_start_hook = 0;
         long t1 = sy_now_ms();
-        missing_instance = res == 2 && t0 >= 0 && t1 >= t0 && t1 - t0 < 2000 && sy_exists(no_socket) == 0;
+        missing_instance = res == 2 && accept_start_calls == 1 && t0 >= 0 && t1 >= t0 && t1 - t0 < 2000 && sy_exists(no_socket) == 0;
     }
     fixture_result("accept-tree-no-instance-under-2s", missing_instance, &failed);
     fixture_result("accept-tree-expired-transport-refused",
@@ -1375,6 +1438,8 @@ static int self_test(void) {
     int wire_ok = !cx_fmt(lease, sizeof lease,
         "OK\taccept-trees\tn=1\nACCEPT_TREE\tid=fixture\towner=fixture\tcommit=%s\tworktree=%s"
         "\texpires_in_s=61\texpires_ts=%ld\treadonly=dac-guarded\tstate=active\n", rev, root, need + 1);
+    fixture_result("accept-tree-absent-then-started-passes", wire_ok && accept_start_fixture(lease, need, 0), &failed);
+    fixture_result("accept-tree-start-fails-refused", wire_ok && accept_start_fixture(lease, need, 1), &failed);
     fixture_result("accept-tree-real-socket-lease", wire_ok && accept_exchange_fixture(lease, need, 0, 0), &failed);
     fixture_result("accept-tree-delayed-instance-keeps-lease",
                    wire_ok && accept_exchange_fixture(lease, need, 0, 1), &failed);
