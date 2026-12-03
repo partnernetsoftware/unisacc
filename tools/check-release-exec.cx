@@ -1,6 +1,6 @@
 /* tools/check-release-exec.cx -- contract check of tools/release-exec.cx (release-run --execute).
  *
- *   sh ./unisacc.com tools/check-release-exec.cx [-- --part a|b|c|r|f|p|q|pq]   (from the repo root)
+ *   sh ./unisacc.com tools/check-release-exec.cx [-- --part a|b|c|r|f|p|q|pq]   (from the repo root); part m runs only the N3 main-moved cases
  * part f (F_CHAIN_REV, R27 S2): HEAD != chain rev refused before X; --post-chain-merge REASON passes and writes
  *   INDEX exec-1-post-chain-merge once; HEAD == chain rev passes without that row; --dry reports DEFERRED.
  *   Regular execute fixtures run with no waiver (chain_waive = 0, candidate commit == fixture HEAD).
@@ -49,6 +49,9 @@ static char root[4096], td[4096], fx[4400], lay[4400], binp[4400], pathenv[8192]
 static char selfbin[4400],execbin[4400],hookbin[4400];
 #define tlen(s) tx_len((s), 1 << 24)
 /* record match: some line of b starts with s or ends with s (output and call logs are line records) */
+/* substring anywhere in b (has() below only matches line starts or ends) */
+static int hasin_(const char *b, const char *s) { long n = tlen(s); for (; b && *b; b++) if (!memcmp(b, s, (size_t)n)) return 1; return 0; }
+#define hasin(b, s) hasin_((b), (s))
 static int has(const char *b, const char *s) {
     long n = b ? tlen(b) : 0, at = 0, sn = tlen(s);
     while (b && at < n) {
@@ -110,13 +113,40 @@ static const char *leafs[6] = {"unisacc.com", "pkg.bin", "slice-win-arm64", "uni
 static void advance_main(const char *flag) {
     char p[4400], repo[4400], tree[128], head[128], c[128], spec[200];
     cx_fmt(p, sizeof p, "%s/%s", fdir, flag);
-    if (flag[0] && (sy_exists(p) != 1 || sy_unlink(p))) return;
     cx_fmt(repo, sizeof repo, "%s/repo", fdir);
+    if (flag[0] && sy_exists(p) == 1) {
+        /* marker content "PATH<TAB>CONTENT": a commit on the cand commit (target-commit) adding PATH, force-pushed as the remote main
+         * (it diverges from HEAD, so the run must merge it, or conflict when HEAD carries a different PATH) */
+        char *mk = slurp(p); char *tab = mk ? strchr(mk, '\t') : 0;
+        if (tab) {
+            char tc[4400], *par, cmd[1600]; *tab = 0;
+            cx_fmt(tc, sizeof tc, "%s/target-commit", fdir); par = slurp(tc);
+            if (par && tlen(par) >= 40) par[40] = 0; else par = 0;
+            cx_fmt(cmd, sizeof cmd, "export GIT_INDEX_FILE=\"$PWD/.git/adv-idx\" GIT_AUTHOR_NAME=f GIT_AUTHOR_EMAIL=f@x GIT_COMMITTER_NAME=f GIT_COMMITTER_EMAIL=f@x; rm -f \"$GIT_INDEX_FILE\"; "
+                   "git read-tree \"$3\"; b=$(printf '%%s' \"$2\" | git hash-object -w --stdin); git update-index --add --cacheinfo 100644,$b,$1; t=$(git write-tree); "
+                   "c=$(git commit-tree $t -p \"$3\" -m advance); rm -f \"$GIT_INDEX_FILE\"; git push -q -f \"$(git remote get-url origin)\" $c:refs/heads/main");
+            if (par) { char *v[] = {"sh", "-c", cmd, "sh", mk, tab + 1, par, 0}; sh(v, repo, 0, 0); }
+            sy_unlink(p); free(mk); free(par); return;
+        }
+        free(mk);
+    }
+    if (flag[0] && (sy_exists(p) != 1 || sy_unlink(p))) return;
     { char *v[] = {"git", "rev-parse", "HEAD^{tree}", 0}; if (sh(v, repo, tree, sizeof tree)) return; }
     { char *v[] = {"git", "rev-parse", "HEAD", 0}; if (sh(v, repo, head, sizeof head)) return; }
     { char *v[] = {"git", "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-p", head, "-m", "another window", 0}; if (sh(v, repo, c, sizeof c)) return; }
     cx_fmt(spec, sizeof spec, "%s:refs/heads/main", c);
     { char *v[] = {"git", "push", "-q", "origin", spec, 0}; sh(v, repo, 0, 0); }
+}
+/* nomain fixture: push a commit on top of HEAD that adds PATH=CONTENT to the remote main; orphan=1 pushes a parentless commit */
+static void main_add_file(const char *path, const char *content, int orphan, int local) {
+    char repo[4400], cmd[2000];
+    cx_fmt(repo, sizeof repo, "%s/repo", fdir);
+    cx_fmt(cmd, sizeof cmd, "export GIT_INDEX_FILE=\"$PWD/.git/nomain-idx\" GIT_AUTHOR_NAME=f GIT_AUTHOR_EMAIL=f@x GIT_COMMITTER_NAME=f GIT_COMMITTER_EMAIL=f@x; rm -f \"$GIT_INDEX_FILE\"; "
+           "git read-tree HEAD; b=$(printf '%s' | git hash-object -w --stdin); git update-index --add --cacheinfo 100644,$b,%s; t=$(git write-tree); "
+           "c=$(git commit-tree $t %s -m other); rm -f \"$GIT_INDEX_FILE\"; %s",
+           content, path, orphan ? "" : "-p HEAD",
+           local ? "git reset -q --hard $c" : "git push -q -f \"$(git remote get-url origin)\" $c:refs/heads/main");
+    { char *v[] = {"sh", "-c", cmd, 0}; sh(v, repo, 0, 0); }
 }
 static int fake_gh(int argc, char **argv) {
     char p[4400], q[4800]; char *t;
@@ -135,7 +165,7 @@ static int fake_gh(int argc, char **argv) {
         if (!t || tx_eqz(t, "none")) { free(t); return 1; }
         sy_printf("%s\n", t); free(t); return 0;
     }
-    if (argi(argc, argv, "create") > 0) return cx_write(p, "true", 4) ? 1 : 0;
+    if (argi(argc, argv, "create") > 0) { int ti = argi(argc, argv, "--target"); if (ti > 0 && ti + 1 < argc) put(fdir, "target-commit", argv[ti + 1]); return cx_write(p, "true", 4) ? 1 : 0; }
     if (argi(argc, argv, "upload") > 0) {
         int u = argi(argc, argv, "upload");
         for (int i = u + 2; i < argc; i++) if (strchr(argv[i], '/')) {
@@ -175,7 +205,7 @@ static int fake_gh(int argc, char **argv) {
             copy_file(argv[notes+1],q,0);
             if(sy_exists(q)!=1)return 2;
         }
-        if (argi(argc, argv, "--draft=false") > 0) cx_write(p, "false", 5);
+        if (argi(argc, argv, "--draft=false") > 0) { char tc[4400], rp[4400], *tt, spec[200]; cx_fmt(rp, sizeof rp, "%s/repo", fdir); cx_fmt(tc, sizeof tc, "%s/target-commit", fdir); tt = slurp(tc); cx_fmt(spec, sizeof spec, "%s/no-tag-push", fdir); if (tt && sy_exists(spec) != 1) { cx_fmt(spec, sizeof spec, "%.40s:refs/tags/%s", tt, argv[argi(argc, argv, "edit") + 1]); { char *tg[] = {"git", "push", "-q", "origin", spec, 0}; sh(tg, rp, 0, 0); } free(tt); } cx_write(p, "false", 5); } /* publish creates the tag on the release commit unless it already exists */
         if (argi(argc, argv, "--draft=true") > 0) cx_write(p, "true", 4);
         return 0;
     }
@@ -318,6 +348,10 @@ static int fake_unisacc(int argc, char **argv) {
             char *push[] = {"git", "push", "-q", "origin", spec, 0};
             return sh(push, ".", 0, 0);
         }
+        if (gi > 0 && gi + 1 < argc && tx_eqz(argv[gi+1], "merge")) {
+            char *mg[] = {"git", "-c", "user.name=fixture", "-c", "user.email=f@localhost", "-c", "commit.gpgsign=false", "merge", "--no-ff", "--no-edit", "-q", argv[gi+2], 0};
+            return sh(mg, ".", 0, 0);
+        }
         int mi=argi(argc,argv,"-m");
         if(mi>0 && mi+1<argc && has(argv[mi+1]," X: candidate table")){
             char *add[]={"git","add","--","release/candidate.tsv",0};
@@ -369,6 +403,11 @@ static int fake_unisacc(int argc, char **argv) {
         if (mi > 0 && mi + 1 < argc && strstr(argv[mi + 1], " Y2:") &&
             sy_env("CHECK_RX_INTEGRATOR"))
             return fake_commit_from(argc, argv, argv[mi + 1], 0);
+        if (mi > 0 && mi + 1 < argc && (has(argv[mi + 1], " Y1") || strstr(argv[mi + 1], " Y2:")) && cx_fmt(q, sizeof q, "%s/fake-push-head", fdir) == 0 && sy_exists(q) == 1) {
+            /* nomain fixture: the real devsvc commit --push pushes HEAD (a merge of main included); the plain fake only reports OK */
+            char *push[] = {"git", "push", "-q", "origin", "HEAD:main", 0};
+            if (sh(push, ".", 0, 0)) return 1;
+        }
         sy_printf("OK\tfake devsvc\n"); return 0;
     }
     if (tx_eqz(argv[3], "tools/release-decide.cx")) { cx_fmt(q, sizeof q, "%s/decision.txt", fdir); t = slurp(q); if (t) sy_printf("%s", t); free(t); return 0; }
@@ -555,7 +594,7 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     static const char *markers[] = {"corrupt-download", "readback-fail", "draft-final-fail", "draft-lost-at-y1", "y1-lost-after-push",
                                     "y1-pushed-without-reply", "y1-fail-before-commit", "push-real",
                                     "bare-push-seen", "advance-at-ci", "advance-at-readback",
-                                    "pin-env-leaked", "events-hang", "events-fail", 0};
+                                    "pin-env-leaked", "events-hang", "events-fail", "no-tag-push", "fake-push-head", 0};
     for (int i = 0; markers[i]; i++) {
         if (cx_fmt(p, sizeof p, "%s/%s", td, markers[i])) die("fixture marker path");
         rmrf(p);
@@ -587,7 +626,7 @@ static void fixture(int fixture_patch, int strict_variant, int ratchet_fail, int
     if (git("read-tree", commit, 0, 0, 0, 0, 0)) die("fixture index");
     { char bare[4400];cx_fmt(bare,sizeof bare,"%s/bare.git",td);rmrf(bare);
       if(git("init","--bare","-q",bare,0,0,0) || git("remote","add","origin",bare,0,0,0) ||
-         git("update-ref","refs/heads/v0.0.99",commit,0,0,0,0))die("private remote"); }
+         git("update-ref","refs/heads/v0.0.99",commit,0,0,0,0))die("private remote"); put(fdir, "target-commit", commit); }
 }
 static char out[262144];
 static char *candidate_input="release/candidate.tsv";
@@ -1505,31 +1544,72 @@ static void part_m(void) {
     fixture(99, 0, 0, 1);
     rc = rx(0, 0, 0, 0);
     ck(rc == 0 && has(out, "GATE\t1\tMAIN_ANCESTOR\tPASS") && has(out, "GATE\t4\tMAIN_ANCESTOR\tPASS") && has(out, "GATE\t7\tMAIN_ANCESTOR\tPASS"), "N3.ancestor-pass-x-y1-y2");
-    /* X: another window pushed main before the run */
-    fixture(99, 0, 0, 1); advance_main("");
+    /* nomain: main moved is merged by devsvc, never refused for moving; only the named release hazards refuse */
+    fixture(99, 0, 0, 1); main_add_file("research/other_window.txt", "x", 0, 0);
+    rc = rx(0, 0, 0, 0); c = calls();
+    ck(rc == 0 && has(out, "GATE\t1\tMAIN_MERGED\tPASS") && !has(out, "MAIN_ADVANCED") && !has(out, "GATE\t1\tMAIN_PRODUCT_NOT_IN_RELEASE\tPASS\tmain has product-input changes this release does not contain"), "N3.moved-nonproduct-merged-and-run-completes");
+    free(c);
+    fixture(99, 0, 0, 1); main_add_file("cx/core/pik1.cx", "int p=1;", 0, 0);
+    rc = rx(0, 0, 0, 0);
+    ck(rc == 0 && has(out, "GATE\t1\tMAIN_MERGED\tPASS") && has(out, "GATE\t1\tMAIN_PRODUCT_NOT_IN_RELEASE\tPASS\tmain has product-input changes this release does not contain") && tx_find(out, tlen(out), "paths=1 first=cx/core/pik1.cx", 29) >= 0, "N3.moved-product-path-passes-and-lists-product-commits");
+    fixture(99, 0, 0, 1); main_add_file("release/evidence.tsv", "main edit", 0, 0);
+    rc = rx(0, 0, 0, 0); c = calls();
+    expect_gate("N3.main-changed-release-file-refused", rc, "MAIN_RELEASE_PATH");
+    ck(c && !has(c, "gh -R example/fixture release create"), "N3.release-path-no-public-action"); free(c);
+    fixture(99, 0, 0, 1); main_add_file("conf.txt", "a", 0, 1); main_add_file("conf.txt", "b", 0, 0);
+    rc = rx(0, 0, 0, 0); c = calls();
+    expect_gate("N3.merge-conflict-refused", rc, "MERGE_CONFLICT");
+    ck(c && !has(c, "gh -R example/fixture release create"), "N3.conflict-no-public-action"); free(c);
+    fixture(99, 0, 0, 1); main_add_file("src/other_window.txt", "x", 0, 0);
+    { char *v[] = {"sh", "-c", "git rev-parse HEAD > \"$(git rev-parse --git-dir)/MERGE_HEAD\"", 0}; sh(v, fx, 0, 0); }
+    rc = rx(0, 0, 0, 0); c = calls();
+    expect_gate("N3.merge-in-progress-refused", rc, "MERGE_IN_PROGRESS");
+    { char mh[4500]; cx_fmt(mh, sizeof mh, "%s/.git/MERGE_HEAD", fx);
+      ck(sy_exists(mh) == 1 && c && !has(c, "git merge") && !has(c, "gh -R example/fixture release create"), "N3.merge-in-progress-never-aborted-no-public-action"); } free(c);
+    fixture(99, 0, 0, 1); main_add_file("src/other_window.txt", "x", 0, 0);
     { char *v[] = {"git", "fetch", "-q", "origin", 0}; sh(v, fx, 0, 0); }
-    cx_fmt(om, sizeof om, "%s", refsha("refs/remotes/origin/main")); cx_fmt(head, sizeof head, "%s", refsha("HEAD"));
-    put(td, "calls.log", "");
+    { char *v[] = {"git", "push", "-q", "origin", "refs/remotes/origin/main:refs/tags/v0.0.99", 0}; sh(v, fx, 0, 0); }
+    expect_gate("N3.tag-not-on-cand-commit-refused", rx(0, 0, 0, 0), "TAG_WRONG_COMMIT");
+    /* main NOT moved, wrong tag already on the remote: refused at step 5 before-publish, nothing public */
+    fixture(99, 0, 0, 1);
+    { char *v[] = {"sh", "-c", "w=$(GIT_AUTHOR_NAME=f GIT_AUTHOR_EMAIL=f@x GIT_COMMITTER_NAME=f GIT_COMMITTER_EMAIL=f@x git commit-tree 'HEAD^{tree}' -p HEAD -m wrongtag) && git push -q origin $w:refs/tags/v0.0.99", 0}; sh(v, fx, 0, 0); }
+    rc = rx(0, 0, 0, 0);
+    expect_gate("N3.wrong-tag-before-publish-refused", rc, "TAG_WRONG_COMMIT");
+    ck(hasin(out, "GATE\t5\tTAG_WRONG_COMMIT\tFAIL\tbefore-publish: tag v0.0.99 points to") && !hasin(out, "release edit v0.0.99 --draft=false") && !hasin(out, "--draft=true") && has(out, "ROLLBACK\t5\tNONE\tnot public yet"), "N3.wrong-tag-before-publish-nothing-public");
+    /* main changed a file under this version's evidence directory: refused with the path, nothing public */
+    fixture(99, 0, 0, 1); main_add_file("release/evidence/0.0.99/other.tsv", "main edit", 0, 0);
+    rc = rx(0, 0, 0, 0);
+    expect_gate("N3.main-changed-version-evidence-dir-refused", rc, "MAIN_RELEASE_PATH");
+    ck(hasin(out, "main changed this version's release file release/evidence/0.0.99/other.tsv") && !hasin(out, "release create") && !hasin(out, "GATE\t1\tMAIN_MERGED"), "N3.version-evidence-dir-no-merge-no-public");
+    /* second run: the tag already exists at cand.commit (a prior run published or created it): accepted before and after publish */
+    fixture(99, 0, 0, 1);
+    { char *v[] = {"sh", "-c", "git push -q origin HEAD^:refs/tags/v0.0.99", 0}; sh(v, fx, 0, 0); }
+    rc = rx(0, 0, 0, 0);
+    ck(rc == 0 && hasin(out, "GATE\t5\tTAG_COMMIT\tPASS\tbefore-publish: tag v0.0.99 on cand.commit") && hasin(out, "GATE\t5\tTAG_COMMIT\tPASS\tafter-publish: tag v0.0.99 on cand.commit") && hasin(out, "RELEASE_EXEC\tRESULT\tEXECUTED"), "N3.tag-already-at-cand-commit-second-run-passes");
+    fixture(99, 0, 0, 1); put(td, "no-tag-push", "1");
+    rc = rx(0, 0, 0, 0);
+    expect_gate("N3.tag-absent-after-publish-refused", rc, "TAG_ABSENT");
+    ck(rc == 2 && has(out, "ROLLBACK\t5\tRUN\trelease/rollback.txt (1): back to draft") && has(out, "ROLLBACK\t5\tRESULT\tdraft_rc=0\tlatest_rc=0"), "N3.tag-absent-after-publish-rolls-back");
+    fixture(99, 0, 0, 1); main_add_file("orphan.txt", "o", 1, 0);
+    expect_gate("N3.cand-commit-unreachable-refused", rx(0, 0, 0, 0), "CAND_UNREACHABLE");
+    fixture(99, 0, 0, 1); main_add_file("src/other_window.txt", "x", 0, 0); put(lay, "pkg.bin", "changed after the table\n");
+    rc = rx(0, 0, 0, 0);
+    ck(rc == 2 && hasin(out, "GATE\t2\tASSETS\tFAIL\tpackage: sha256sum output or digest mismatch") && hasin(out, "GATE\t1\tMAIN_MERGED\tPASS") && hasin(out, "REFUSE RELEASE_EXEC_GATE_ASSETS step=2"), "N3.moved-main-wrong-asset-hash-still-refused");
+    /* Y1 and Y2: main moves during CI / readback; clean merge continues, conflict refuses with stage-correct ROLLBACK text */
+    fixture(99, 0, 0, 1); put(td, "advance-at-ci", "research/y1_other.txt\tx"); put(td, "fake-push-head", "1");
     rc = rx(0, 0, 0, 0); c = calls();
-    expect_gate("N3.x-main-advanced", rc, "MAIN_ADVANCED");
-    cx_fmt(want, sizeof want, "origin/main=%s HEAD=%s", om, head);
-    ck(rc == 2 && tlen(om) == 40 && tx_find(out, tlen(out), want, tlen(want)) >= 0 && has(out, "--from-step 1") && has(out, "ROLLBACK\t1\tNONE\tmain moved; candidate and public state untouched") &&
-       c && !has(c, "unisacc tools/devsvc -- git commit") && !has(c, "gh -R example/fixture release create"), "N3.x-names-heads-no-commit-no-merge");
-    free(c);
-    /* Y1: main moves while CI runs */
-    fixture(99, 0, 0, 1); put(td, "advance-at-ci", "1");
+    ck(rc == 0 && hasin(out, "GATE\t4\tMAIN_MERGED\tPASS") && !hasin(out, "GATE\t4\tMERGE_CONFLICT") && hasin(out, "release edit v0.0.99 --draft=false") && !hasin(out, "release edit v0.0.99 --draft=true"), "N3.y1-clean-merge-completes"); free(c);
+    fixture(99, 0, 0, 1); put(td, "advance-at-readback", "research/y2_other.txt\tx"); put(td, "fake-push-head", "1");
     rc = rx(0, 0, 0, 0); c = calls();
-    expect_gate("N3.y1-main-advanced", rc, "MAIN_ADVANCED");
-    ck(rc == 2 && has(out, "GATE\t1\tMAIN_ANCESTOR\tPASS") && has(out, "--from-step 4") && c && !has(c, "unisacc tools/devsvc -- git commit -m v0.0.99 Y1") &&
-       !has(c, "gh -R example/fixture release edit v0.0.99 --draft=false"), "N3.y1-before-commit-not-published");
-    free(c);
-    /* Y2: main moves during the public readback; public state is not rolled back */
-    fixture(99, 0, 0, 1); put(td, "advance-at-readback", "1");
+    ck(rc == 0 && hasin(out, "GATE\t7\tMAIN_MERGED\tPASS") && !hasin(out, "MERGE_CONFLICT") && hasin(out, "release edit v0.0.99 --draft=false") && !hasin(out, "release edit v0.0.99 --draft=true"), "N3.y2-clean-merge-after-public-completes"); free(c);
+    fixture(99, 0, 0, 1); main_add_file("conf.txt", "a", 0, 1); put(td, "advance-at-ci", "conf.txt\tb");
     rc = rx(0, 0, 0, 0); c = calls();
-    expect_gate("N3.y2-main-advanced", rc, "MAIN_ADVANCED");
-    ck(rc == 2 && has(out, "GATE\t4\tMAIN_ANCESTOR\tPASS") && has(out, "--from-step 7") && c && has(c, "gh -R example/fixture release edit v0.0.99 --draft=false --latest") &&
-       !has(c, "gh -R example/fixture release edit v0.0.99 --draft=true") && !has(c, "unisacc tools/devsvc -- git commit -m v0.0.99 Y2"), "N3.y2-no-rollback-no-commit");
-    free(c);
+    expect_gate("N3.y1-merge-conflict-refused", rc, "MERGE_CONFLICT");
+    ck(hasin(out, "GATE\t4\tMERGE_CONFLICT\tFAIL") && hasin(out, "ROLLBACK\t4\tNONE\tnot public yet") && !hasin(out, "already public") && !hasin(out, "release edit v0.0.99 --draft=false"), "N3.y1-conflict-not-public-text-and-no-publish"); free(c);
+    fixture(99, 0, 0, 1); main_add_file("conf.txt", "a", 0, 1); put(td, "advance-at-readback", "conf.txt\tb");
+    rc = rx(0, 0, 0, 0); c = calls();
+    expect_gate("N3.y2-merge-conflict-after-public-refused", rc, "MERGE_CONFLICT");
+    ck(hasin(out, "GATE\t7\tMERGE_CONFLICT\tFAIL") && hasin(out, "ROLLBACK\t7\tNONE\trelease v0.0.99 is already public and stays public") && !hasin(out, "not public yet") && hasin(out, "release edit v0.0.99 --draft=false") && !hasin(out, "release edit v0.0.99 --draft=true"), "N3.y2-conflict-public-text-and-no-rollback"); free(c);
     /* no remote-tracking main (no history): named refusal, never a pass */
     fixture(99, 0, 0, 1);
     { char *v[] = {"git", "update-ref", "-d", "refs/remotes/origin/main", 0}; sh(v, fx, 0, 0); }
@@ -2559,6 +2639,7 @@ int main(int argc, char **argv) {
     if (strchr(part,'q')) part_public_notes();
     if (part[0] == 'z') part_y1(part[1] ? part + 1 : 0);
     else if (strchr(part, 'b')) { part_b(); part_y1(0); }
+    if (strchr(part, 'm')) part_m();
     if (strchr(part, 'c')) part_c();
     if (strchr(part, 'r')) part_r();
     if (strchr(part, 'f')) { part_f(); part_preflight(); }
@@ -2574,3 +2655,4 @@ int main(int argc, char **argv) {
     sy_printf("CHECK_RELEASE_EXEC\t%s\tpart=%s\tfailed=%d\n", failed ? "FAIL" : "PASS", part, failed);
     return failed ? 1 : 0;
 }
+

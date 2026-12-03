@@ -348,18 +348,104 @@ static int pushed(const char *sha) {
     char *v[] = {"git", "merge-base", "--is-ancestor", (char *)sha, "origin/main", 0};
     return is_hex(sha, 40) && run(v, 15, 0, 0) == 0;
 }
-/* N3: a step that commits and pushes (X, Y1, Y2) first proves origin/main is an ancestor of HEAD.
- * Main advanced is not a candidate defect: no automatic merge, no rollback of public state;
- * the operator merges, re-checks and resumes with --from-step. Missing refs or history refuse. */
+/* N3: a step that commits and pushes (X, Y1, Y2) first proves origin/main is an ancestor of HEAD; if main moved,
+ * origin/main is merged into HEAD by devsvc (see release_reachable). This refusal is for the named hazards only
+ * (conflict, release-file change, unknown refs). It never rolls back by itself: before publish nothing public exists;
+ * from step 6 on (or once published) the release stays public, and the operator resolves and resumes with --from-step. */
 static void refuse_main(const char *gate, const char *detail) {
+    int pub = published || cur_step >= 6;
     if (preflight) refuse(gate, detail);
     sy_printf("GATE\t%d\t%s\tFAIL\t%s\n", cur_step, gate, detail);
     sy_eprintf("release-exec: REFUSE RELEASE_EXEC_GATE_%s step=%d %s\n", gate, cur_step, detail);
-    sy_printf("NEXT\t%d\tmerge origin/main, verify SOURCES_SID unchanged, then resume --from-step %d with --post-chain-merge REASON; or return HEAD to chain_rev and --from-step %d\n",
+    sy_printf("NEXT\t%d\tresolve origin/main against HEAD (merge or conflict fix), verify SOURCES_SID unchanged, then resume --from-step %d with --post-chain-merge REASON; or return HEAD to chain_rev and --from-step %d\n",
               cur_step, cur_step, cur_step);
-    sy_printf("ROLLBACK\t%d\tNONE\tmain moved; candidate and public state untouched\n", cur_step);
+    if (pub) sy_printf("ROLLBACK\t%d\tNONE\trelease %s is already public and stays public: not rolled back by this refusal; candidate untouched, resolve main and resume\n", cur_step, cand.tag);
+    else sy_printf("ROLLBACK\t%d\tNONE\tnot public yet: no public state changed; candidate untouched\n", cur_step);
     emit_phase(2);
     sy_exit(2);
+}
+/* nomain: origin/main moved past HEAD.  This is not a candidate defect.  The run is bound to cand.commit
+ * (tag target, binary hashes), so only these refuse: cand.commit not reachable from origin/main, a wrong tag
+ * target, a change on main to this version's own release files, a merge conflict, or a failed merge.
+ * Otherwise origin/main is merged into HEAD by devsvc (never forced); the later plain push is fast-forward. */
+static int path_is_product(const char *p) {
+    static const char *pre[] = {"cx/", "seed/", "src/", "include/", "kernel/", "ext/", "unisa/", "m4/", 0};
+    for (int i = 0; pre[i]; i++) if (!strncmp(p, pre[i], strlen(pre[i]))) return !(tx_eqz(p, "seed/README.md") || tx_eqz(p, "include/README.md"));
+    return 0;
+}
+static int path_is_release_file(const char *p) {
+    char a[200];
+    if (!strncmp(p, "release/evidence/", 17)) { cx_fmt(a, sizeof a, "release/evidence/%s/", cand.version); if (!strncmp(p, a, strlen(a))) return 1; }
+    cx_fmt(a, sizeof a, "release/notes-%s.md", cand.version);
+    return tx_eqz(p, "release/candidate.tsv") || tx_eqz(p, "release/evidence.tsv") || tx_eqz(p, "release/decision.txt") ||
+           tx_eqz(p, "release/rollback.txt") || tx_eqz(p, a);
+}
+/* tag must be absent (a draft creates it lazily at publish, on --target cand.commit) or peel to cand.commit.
+ * Called when main moved and again right before and right after publish; a wrong commit refuses before publish.
+ * Why after-publish TAG_ABSENT / TAG_WRONG_COMMIT go through refuse() (which returns a public release to draft) while
+ * every refuse_main() failure after publish does not: a public release without its tag, or with the tag on another
+ * commit, is itself wrong (source archive and tag target do not match the verified assets), so the public state
+ * is withdrawn to draft (the tag is never deleted).  A refuse_main() failure after publish (Y2 merge conflict, main
+ * unreadable) leaves a verified, correct public release; only the follow-up bookkeeping is blocked, so rolling it back
+ * would hide a good release and the operator resolves main and resumes instead. */
+static void check_tag_commit(const char *when) {
+    char o[1024], d[600], tg[400], tg2[420], last[64]; const char *p;
+    char *lt[] = {"git", "ls-remote", "origin", tg, tg2, 0};
+    if (cx_fmt(tg, sizeof tg, "refs/tags/%s", cand.tag) || cx_fmt(tg2, sizeof tg2, "refs/tags/%s^{}", cand.tag)) die("tag ref");
+    o[0] = 0; last[0] = 0;
+    if (run(lt, 30, o, sizeof o)) refuse_main("MAIN_UNKNOWN", "cannot read remote tag state");
+    if (!o[0] && tx_eqz(when, "after-publish")) refuse("TAG_ABSENT", "published release has no tag on the remote");
+    if (!o[0]) { cx_fmt(d, sizeof d, "%s: tag %s absent; created at publish on cand.commit=%s, checked again after publish", when, cand.tag, cand.commit); gate_pass("TAG_ABSENT", d); return; }
+    p = strrchr(o, '\n'); if (p && !p[1]) { for (p--; p > o && *p != '\n'; p--); if (*p == '\n') p++; } else if (p) p++; else p = o;
+    if (strlen(p) < 40) refuse_main("MAIN_UNKNOWN", "unreadable remote tag line");
+    cx_fmt(last, sizeof last, "%.40s", p);
+    if (!is_hex(last, 40)) refuse_main("MAIN_UNKNOWN", "unreadable remote tag line");
+    if (!tx_eqz(last, cand.commit)) { cx_fmt(d, sizeof d, "%s: tag %s points to %s, not cand.commit=%s", when, cand.tag, last, cand.commit); if (tx_eqz(when, "after-publish")) refuse("TAG_WRONG_COMMIT", d); refuse_main("TAG_WRONG_COMMIT", d); }
+    cx_fmt(d, sizeof d, "%s: tag %s on cand.commit", when, cand.tag); gate_pass("TAG_COMMIT", d);
+}
+static void release_reachable(const char *om, const char *head) {
+    char d[600], tg[400], peeled[200], line[600], firstprod[300]; static char names[16384]; char o[512]; int nprod = 0; firstprod[0] = 0;
+    char *reach[] = {"git", "merge-base", "--is-ancestor", cand.commit, "refs/remotes/origin/main", 0};
+    char *diff[] = {"git", "diff", "--name-only", "HEAD...refs/remotes/origin/main", 0};
+    if (run(reach, 15, 0, 0)) { cx_fmt(d, sizeof d, "cand.commit=%s is not reachable from origin/main=%s", cand.commit, om); refuse_main("CAND_UNREACHABLE", d); }
+    check_tag_commit("main-moved");
+    names[0] = 0;
+    if (run(diff, 30, names, sizeof names)) refuse_main("MAIN_UNKNOWN", "cannot list the paths main changed");
+    for (const char *p = names; *p;) {
+        const char *nl = strchr(p, '\n'); size_t n = nl ? (size_t)(nl - p) : strlen(p);
+        if (n && n < sizeof line) { mm_copy(line, sizeof line, p, n); line[n] = 0;
+            if (path_is_release_file(line)) { cx_fmt(d, sizeof d, "main changed this version's release file %s", line); refuse_main("MAIN_RELEASE_PATH", d); }
+            if (path_is_product(line)) { if (!nprod) cx_fmt(firstprod, sizeof firstprod, "%s", line); nprod++; } }
+        if (!nl) break; p = nl + 1;
+    }
+    if (preflight) { gate_pending("MAIN_MERGE", "origin/main merged into HEAD on execute"); return; }
+    /* informational: product-input commits on main that this release does not contain (it ships cand.commit; they go to the next release).
+     * Coarse path-prefix classification, not the PIK1 closure (the closure needs seed/ident.c, absent from small trees). */
+    if (nprod > 0) {
+        char range[100], lg[600]; char *gl[] = {"git", "log", "--format=%h", "-n", "8", range, "--", firstprod, 0};
+        cx_fmt(range, sizeof range, "HEAD..refs/remotes/origin/main"); lg[0] = 0;
+        (void)run(gl, 15, lg, sizeof lg);
+        for (char *q = lg; *q; q++) if (*q == '\n') *q = ' ';
+        cx_fmt(d, sizeof d, "main has product-input changes this release does not contain: paths=%d first=%s commits=%s; they ship in the next release", nprod, firstprod, lg);
+        gate_pass("MAIN_PRODUCT_NOT_IN_RELEASE", d);
+    }
+    { char msg[200], here[4096]; char *mh[] = {"git", "rev-parse", "-q", "--verify", "MERGE_HEAD", 0};
+      char *ab[] = {"git", "merge", "--abort", 0};
+      /* a merge that was already running is somebody else's: never touch it */
+      if (!dry && !run(mh, 10, 0, 0)) refuse_main("MERGE_IN_PROGRESS", "a merge is already in progress in this checkout; not ours, not aborted");
+      if (sy_cwd(here, sizeof here)) die("cwd");
+      cx_fmt(msg, sizeof msg, "v%s: merge origin/main into the release line", cand.version);
+      { char *mg[] = {"sh", checkout_product, "tools/devsvc.cx", "--", "git", "merge", "refs/remotes/origin/main", "-m", msg, "--cwd", here, 0};
+        if (release_git_act(mg)) {
+            /* abort only the merge this step began: MERGE_HEAD exists now and did not exist before */
+            if (!dry && !run(mh, 10, 0, 0)) (void)run(ab, 15, 0, 0);
+            refuse_main("MERGE_CONFLICT", "devsvc git merge of origin/main failed");
+        } }
+      if (dry) { cx_fmt(d, sizeof d, "origin/main=%s would be merged into HEAD=%s", om, head); gate_pass("MAIN_MERGE", d); return; } }
+    { char *an2[] = {"git", "merge-base", "--is-ancestor", "origin/main", "HEAD", 0};
+      if (run(an2, 15, 0, 0)) refuse_main("MERGE_CONFLICT", "origin/main is still not an ancestor of HEAD after the merge"); }
+    cx_fmt(d, sizeof d, "origin/main=%s merged into HEAD; cand.commit %s reachable; tag and release files unchanged", om, cand.commit);
+    gate_pass("MAIN_MERGED", d);
 }
 static void gate_main(void) {
     char om[64], head[64], d[300], o[512]; int rc;
@@ -374,10 +460,9 @@ static void gate_main(void) {
     if (run(rm, 10, om, sizeof om) || !is_hex(om, 40)) refuse_main("MAIN_UNKNOWN", "no refs/remotes/origin/main");
     if (run(rh, 10, head, sizeof head) || !is_hex(head, 40)) refuse_main("MAIN_UNKNOWN", "no HEAD commit");
     rc = run(an, 15, 0, 0);
-    if (rc == 1) { cx_fmt(d, sizeof d, "origin/main=%s HEAD=%s", om, head); refuse_main("MAIN_ADVANCED", d); }
-    if (rc) { cx_fmt(d, sizeof d, "merge-base rc=%d origin/main=%s HEAD=%s (missing history)", rc, om, head); refuse_main("MAIN_UNKNOWN", d); }
-    cx_fmt(d, sizeof d, "origin/main=%s ancestor of HEAD=%s", om, head);
-    gate_pass("MAIN_ANCESTOR", d);
+    if (rc > 1) { cx_fmt(d, sizeof d, "merge-base rc=%d origin/main=%s HEAD=%s (missing history)", rc, om, head); refuse_main("MAIN_UNKNOWN", d); }
+    if (rc == 1) release_reachable(om, head);
+    else { cx_fmt(d, sizeof d, "origin/main=%s ancestor of HEAD=%s", om, head); gate_pass("MAIN_ANCESTOR", d); }
 }
 /* candidate tables equal ignoring row column 6 (ci_run_id), which Y1 fills */
 static int same_candidate_but_run(const char *a, const char *b) {
@@ -2376,8 +2461,9 @@ static void step_publish(void) {
         gate_draft_full_readback();
         publish_notes(notes_path);
         v[8]="--notes-file";v[9]=notes_path;
+        if (!dry) check_tag_commit("before-publish");
         if (act(v, 30, 0, 0)) refuse("PUBLIC_SHA", "gh release edit --draft=false failed");
-        if (!dry) { published = 1; if (release_state() != 2) refuse("PUBLIC_SHA", "release still draft after edit"); index_row("publish", "-", cand.tag, "isDraft=false, Latest"); }
+        if (!dry) { published = 1; if (release_state() != 2) refuse("PUBLIC_SHA", "release still draft after edit"); index_row("publish", "-", cand.tag, "isDraft=false, Latest"); check_tag_commit("after-publish"); }
     }
 }
 
