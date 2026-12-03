@@ -297,7 +297,9 @@ int main(int argc, char **argv) {
         free(b);
         if (!okc) { printf("FAIL\tdevsvc-flow.config-table-keys\t%s\n", table); return 1; } }
     F(prod, sizeof prod, "%s/%s", root, c_product); F(self, sizeof self, "%s/%s", root, c_self);
-    F(inst, sizeof inst, "/tmp/devsvc-flowck-%d", sy_pid()); F(w, sizeof w, "/tmp/devsvc-flowck-%d-w", sy_pid());
+    /* 实例目录与写根在 TMPDIR 下(不写 /tmp);实例 sock 路径受 sun_path 108 字节限制,过长直接具名拒绝而不是静默连不上 */
+    F(inst, sizeof inst, "%s/devsvc-flowck-%d", sy_tmpdir(), sy_pid()); F(w, sizeof w, "%s/devsvc-flowck-%d-w", sy_tmpdir(), sy_pid());
+    if (strlen(inst) + 6 >= 104) { printf("FAIL\tdevsvc-flow.tmpdir-too-long-for-socket\t%s\n", inst); return 2; }
     if (setenv(c_env, inst, 1) || setenv("UNISACC_FLOW_ROOT", w, 1) || sy_mkdir_all(w, 0755)) return 2;
     if ((argc == 3 || argc == 4) && !strcmp(argv[2], "request-descendants")) {
         if (argc == 4) {
@@ -351,7 +353,17 @@ p7:
        能拉起时无实例的 f write 自动拉起并持锁写,结果行 via=svc locks=1 */
     ck(put("p7src.txt", "p7\n") == 0, "fixture-p7");
     F(p, sizeof p, "%s/p7src.txt", w);
+    /* 隔离:p7 前不得有存活实例(同一 sock 上的存活服务会让 ping 成功,拉起失败的期望落空)。先 stop 再断言 ping 失败;
+       断言红时打出存活的 serve 进程。随后用一个故意存活的服务复现"拉起失败被存活实例掩盖":/bin/false 做执行体时 f write 照样走该实例写成功。 */
+    (void)dv1("stop", 0, 0, 0, 0, 0);
+    {   int down = dv1("ping", 0, 0, 0, 0, 0) != 0;
+        if (!down) { char *e[] = {"sh", "-c", "pgrep -af \"serve --ttl\" | head -5", 0}; (void)cap2(e, out, sizeof out); printf("INFO\tdevsvc-flow.p7-surviving\t%s\n", out); }
+        ck(down, "p7-no-instance-before-autostart-probe"); }
+    if (unsetenv("DEVSVC_SELF_BIN")) return 2;
+    ck(dv1("start", 0, 0, 0, 0, 0) == 0 && dv1("ping", 0, 0, 0, 0, 0) == 0, "p7-surviving-service-started");
     if (setenv("DEVSVC_SELF_BIN", "/bin/false", 1)) return 2;
+    ck(dv1("f", "write", "p7s.txt", "--from", p, 0) == 0 && is("p7s.txt", "p7\n"), "p7-surviving-service-masks-autostart-failure");
+    ck(dv1("stop", 0, 0, 0, 0, 0) == 0 && dv1("ping", 0, 0, 0, 0, 0) != 0, "p7-surviving-service-stopped");
     {   long t0 = sy_now_ms(); char q[300]; int64_t sz = 0; unsigned char *bb = 0; int absent;
         r = dv1("f", "write", "p7.txt", "--from", p, 0);
         F(q, sizeof q, "%s/p7.txt", w);
