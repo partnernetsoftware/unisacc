@@ -1,5 +1,7 @@
 /* Mutation harness for devfast. Each mutant edits only a private tree and runs one bounded check part.
  * usage: cx tools/mutate-devfast.cx -- [NAME...]  (environment: DF_PRODUCT, DF_COM, DF_CONTAINER)
+ * Compile once, run each name under its existing deadline, save stdout.
+ * --check-shards LOG... verifies the exact union of these executions.
  * Logs remain in TMPDIR; a missing summary, bad fixture, or timeout is not a kill. */
 #pragma cx use sys.io
 #pragma cx use dv.dvffmt
@@ -20,9 +22,9 @@ static const char *mut[][5] = {
     { "nomixed", "tools/dv/dvflink.cx", "else if (b[6] != 0x50) {", "else if (0) {", "build" },
     { "nocachepriv", "tools/dv/dvfbuild.cx", "(cs.mode & 077)", "0", "plan" },
     { "noclassplan", "tools/dv/dvfplan.cx", "if (a->nu != b->nu) return 2;", "", "plan" },
-    { "noenvrefuse", "tools/devfast.cx", "if (dvfe_refuse(why, sizeof why)) return fallback(com, why, argc, argv, ai);", "", "env" },
-    { "envclassholes", "tools/dv/dvfenv.cx", "{ \"UNISACC_JOBS\", \"A\",", "{ \"UNISACC_JOBS\", \"N\",", "env" },
-    { "envunclassifiedok", "tools/dv/dvfenv.cx", "if (!c) { dvf_fmt(why", "if (!c) { continue; dvf_fmt(why", "env" },
+    { "noenvrefuse", "tools/devfast.cx", "if (dvfe_refuse(why, sizeof why)) return fallback(com, why, argc, argv, ai);", "", "env-jobs" },
+    { "envclassholes", "tools/dv/dvfenv.cx", "{ \"UNISACC_JOBS\", \"A\",", "{ \"UNISACC_JOBS\", \"N\",", "env-jobs" },
+    { "envunclassifiedok", "tools/dv/dvfenv.cx", "if (!c) { dvf_fmt(why", "if (!c) { continue; dvf_fmt(why", "env-unclassified" },
     /* nocxrootident retired as equivalent: the entry's own unit key carries cxroot.tsv, not the shared ident. */
     { "launchnorows", "tools/devfast-launch.cx", "if (!sy_stat(d, &st) && st.kind == 'd') { if (walk(d, 0)) return 1; }", "", "launch" },
     { "launchnomode", "tools/devfast-launch.cx", "|| (st.mode & 077)) return g_fallback(com, \"DF_CACHE missing", ") return g_fallback(com, \"DF_CACHE missing", "launch" },
@@ -34,7 +36,7 @@ static const char *mut[][5] = {
     { "notimemacro", "tools/dv/dvfplan.cx", "(!memcmp(b + q + 2, \"DATE__\", 6) ||", "(0 ||", "plan" },
     { "nopastedate", "tools/dv/dvfplan.cx", "if (hp && hd) return 3;", "", "plan" },
     { "sigtruncate", "tools/dv/dvfplan.cx", "if (p->g_sn > DVFP_SIGCAP) { free(acc); return 1; }", "", "plan" },
-    { "overlongok", "tools/dv/dvfenv.cx", "{ dvf_fmt(why, (size_t)cap, \"overlong UNISACC_/UNISA_ variable name (%d bytes) is set\", (int)n); return 1; }", "{ }", "env" },
+    { "overlongok", "tools/dv/dvfenv.cx", "{ dvf_fmt(why, (size_t)cap, \"overlong UNISACC_/UNISA_ variable name (%d bytes) is set\", (int)n); return 1; }", "{ }", "env-long-name" },
     { "carriernoprod", "tools/dv/dvfbuild.cx", "carrier4:%s:%s:%s:prod=%s:ctr=%s\", pk, pgh, flags, psha, csha", "carrier4:%s:%s:%s:prod=%s:ctr=%s\", pk, pgh, flags, \"x\", csha", "artifact" },
     { "unlinksumfirst", "tools/dv/dvfbuild.cx", "    if (sy_rename(tmp, dst)) { sy_unlink(st); return 1; }", "    sy_unlink(sp);\n    if (sy_rename(tmp, dst)) { sy_unlink(st); return 1; }", "artifact" },
     { "angleflagok", "tools/dv/dvfplan.cx", "if (m < 0) return 3;", "if (m < 0) m = 0;", "plan" },
@@ -89,12 +91,66 @@ static int run_mutant(const char *const *m) {
     return strcmp(verdict, "RED") != 0;
 }
 
+enum { NMUT = sizeof mut / sizeof mut[0] - 1 };
+static const char *const shards[] = {
+    "plan", "build", "env-jobs", "env-unclassified", "env-long-name", "artifact", "image", "launch"
+};
+enum { NSHARD = sizeof shards / sizeof shards[0] };
+
+static int mutant_index(const char *name) {
+    for (int i = 0; i < NMUT; i++) if (!strcmp(mut[i][0], name)) return i;
+    return -1;
+}
+static int shard_index(const char *name) {
+    for (int i = 0; i < NSHARD; i++) if (!strcmp(shards[i], name)) return i;
+    return -1;
+}
+static int read_shard_log(const char *path, int *seen, int *counts) {
+    unsigned char *raw = 0; int64_t n = 0;
+    if (sy_read_file(path, &raw, &n, 65536)) return 1;
+    int rows = 0, summary = 0, bad = 0;
+    for (char *s = (char *)raw; *s && !bad;) {
+        char *e = strchr(s, '\n');
+        if (!e || summary) { bad = 1; break; }
+        *e = 0;
+        char name[128], verdict[64], part[32]; int off = 0;
+        if (sscanf(s, "MUTANT\t%127[^\t]\t%63[^\t]\tpart=%31[^\t]\tlog=%n", name, verdict, part, &off) == 3 && off && s[off] == '/') {
+            int i = mutant_index(name), j = shard_index(part);
+            if (i < 0 || j < 0 || seen[i] || strcmp(mut[i][4], part) || strcmp(verdict, "RED")) bad = 1;
+            else { seen[i] = 1; counts[j]++; rows++; }
+        } else {
+            int failed = -1, ran = -1; off = 0;
+            if (sscanf(s, "MUTATE_DEVFAST bad=%d ran=%d%n", &failed, &ran, &off) != 2 ||
+                !off || s[off] || failed || ran != rows || !ran) bad = 1;
+            else summary = 1;
+        }
+        s = e + 1;
+    }
+    free(raw);
+    return bad || !summary;
+}
+static int check_shards(int argc, char **argv) {
+    int seen[NMUT] = {0}, counts[NSHARD] = {0}, total = 0;
+    for (int i = 0; i < argc; i++) if (read_shard_log(argv[i], seen, counts)) {
+        sy_eprintf("mutate-devfast: invalid, duplicate or non-red execution: %s\n", argv[i]); return 1;
+    }
+    for (int i = 0; i < NMUT; i++) if (!seen[i]) {
+        sy_eprintf("mutate-devfast: missing mutant execution: %s\n", mut[i][0]); return 1;
+    }
+    for (int i = 0; i < NSHARD; i++) {
+        if (!counts[i]) { sy_eprintf("mutate-devfast: empty shard: %s\n", shards[i]); return 1; }
+        printf("MUTATION_SHARD\t%s\tran=%d\n", shards[i], counts[i]);
+        total += counts[i];
+    }
+    printf("MUTATE_DEVFAST_SHARDS\tshards=%d\tmutants=%d\n", NSHARD, total);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--check-shards")) return check_shards(argc - 2, argv + 2);
     int bad = 0, ran = 0;
     for (int a = 1; a < argc; a++) {
-        int i = 0;
-        while (mut[i][0] && strcmp(argv[a], mut[i][0])) i++;
-        if (!mut[i][0]) { sy_eprintf("mutate-devfast: unknown mutant %s\n", argv[a]); return 2; }
+        if (mutant_index(argv[a]) < 0) { sy_eprintf("mutate-devfast: unknown mutant %s\n", argv[a]); return 2; }
     }
     for (int i = 0; mut[i][0]; i++) {
         int want = argc == 1;
