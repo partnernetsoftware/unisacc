@@ -1,11 +1,12 @@
-/* tools/check-prerun-pack.cx -- product check (prerun-drive): window packing under the outer 58 s bound.
- *   sh ./unisacc.com tools/check-prerun-pack.cx [-- --mutate nopolicy|lowpct]
+/* tools/check-prerun-pack.cx -- product check (prerun-drive): window packing under cmd.window.
+ *   sh ./unisacc.com tools/check-prerun-pack.cx [-- --mutate nopolicy|lowpct|nocap|cutoff-minus-one]
  * Covers: near-bound batches run alone (policy table tests/prerun-pack-policy.tsv), lanes x jobs <= nproc,
  * missing policy key refused. Root cause: plans/prerun-timeout-root-cause.md.
  * Ends: CHECK_PRERUN_PACK<TAB>ok=N<TAB>failed=M */
 #pragma cx use cxlib.ckassert
 #pragma cx use cxlib.ckrun
 #pragma cx use cxlib.sessionroot
+#pragma cx use cxlib.limits
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use mem.bytes
@@ -50,7 +51,7 @@ static int cpp_refuse(const char *why, const char *detail) {
 
 int main(int argc, char **argv) {
     char cwd[CPP_PW], base[CPP_PW], work[CPP_PW], out[CPP_OUT], p[CPP_PW];
-    int mut_nopolicy = 0, mut_lowpct = 0, mut_nocap = 0;
+    int mut_nopolicy = 0, mut_lowpct = 0, mut_nocap = 0, mut_cutoff = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--")) continue;
         if (!strcmp(argv[i], "--mutate") && i + 1 < argc) {
@@ -58,6 +59,7 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[i], "nopolicy")) mut_nopolicy = 1;
             else if (!strcmp(argv[i], "lowpct")) mut_lowpct = 1;
             else if (!strcmp(argv[i], "nocap")) mut_nocap = 1;
+            else if (!strcmp(argv[i], "cutoff-minus-one")) mut_cutoff = 1;
             else return cpp_refuse("usage-unknown-mutation", argv[i]);
         } else printf("CHECK_PRERUN_PACK\tNOTE\tignored-argument=%s\n", argv[i]); /* harness-injected arguments must not exit silently or refuse */
     }
@@ -71,9 +73,18 @@ int main(int argc, char **argv) {
         if (cx_fmt(probe, sizeof probe, "%s/tools/prerun-drive.cx", cwd) || access(probe, R_OK) != 0) return cpp_refuse("cwd-lacks-tools-prerun-drive", cwd);
         if (cx_fmt(probe, sizeof probe, "%s/unisacc.com", cwd) || access(probe, R_OK) != 0) return cpp_refuse("cwd-lacks-unisacc-com", cwd);
     }
-    const char *ids = "w1\nw2\npragma-spelling\nh1\nb1\nb2\nb3\nb4\nb5\nb6\nb7\nb8\n";
-    const char *times = "w1\t3000\nw2\t3000\npragma-spelling\t37500\nh1\t30000\nb1\t3000\nb2\t3000\nb3\t3000\nb4\t3000\nb5\t3000\nb6\t3000\nb7\t3000\nb8\t3000\n";
-    const char *pol = mut_lowpct ? "near_bound_pct\t100\tmutated\n" : "near_bound_pct\t60\tx\n";
+    static const int pct = 60;
+    long window = (long)lm_get("cmd.window", 0);
+    if (window <= 0 || window != lm_get("cmd.window", 0)) return cpp_refuse("invalid-window", "cmd.window");
+    long cutoff = (window * 1000L * pct + 99) / 100;
+    const char *ids = "w1\nw2\npragma-spelling\nbelow-cutoff\nh1\nb1\nb2\nb3\nb4\nb5\nb6\nb7\nb8\n";
+    char times[256], pol[80];
+    if (cx_fmt(times, sizeof times,
+        "w1\t3000\nw2\t3000\npragma-spelling\t%ld\nbelow-cutoff\t%ld\nh1\t30000\n"
+        "b1\t3000\nb2\t3000\nb3\t3000\nb4\t3000\nb5\t3000\nb6\t3000\nb7\t3000\nb8\t3000\n",
+        cutoff - mut_cutoff, cutoff - 1) ||
+        cx_fmt(pol, sizeof pol, "near_bound_pct\t%d\tx\n", mut_lowpct ? 100 : pct))
+        return cpp_refuse("fixture-table-bound", "-");
     cx_fmt(p, sizeof p, "%s/ids", work); cx_write(p, ids, strlen(ids));
     cx_fmt(p, sizeof p, "%s/times", work); cx_write(p, times, strlen(times));
     cx_fmt(p, sizeof p, "%s/pol", work); cx_write(p, pol, strlen(pol));
@@ -85,11 +96,13 @@ int main(int argc, char **argv) {
     cx_fmt(pextra, sizeof pextra, "%s%s/pol", mut_nopolicy ? "" : "--pack-policy ", mut_nopolicy ? "" : work);
     if (mut_nopolicy) pextra[0] = 0;
     char *nw = cpp_plan(cwd, work, "new", pextra, &nn, out);
-    /* old packer (no policy): the 37.5 s batch is a lane-shareable long window beside another long window. */
+    /* The no-policy packer leaves the cutoff batch in a shareable long window. */
     ck(ow && HAS(ow, on, "\tlong\t1\tpragma-spelling\n") && HAS(ow, on, "\tlong\t1\th1\n"),
        "old-packer-shares-near-bound: pragma-spelling stays a lane-shareable long window beside heavy neighbour h1");
     ck(nw && HAS(nw, nn, "\tnear-bound-warm\t1\tpragma-spelling\n") && HAS(nw, nn, "\tlong\t1\th1\n"),
        "new-packer-isolates-near-bound: pragma-spelling gets an exclusive near-bound-warm window, h1 unchanged");
+    ck(nw && HAS(nw, nn, "\tlong\t1\tbelow-cutoff\n"),
+       "new-packer-cutoff-minus-one-remains-shareable");
     char need[64];
     long lanes = 2;
     setenv("UNISACC_PRERUN_NCPU", "2", 1);
