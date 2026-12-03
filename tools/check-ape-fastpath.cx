@@ -5,8 +5,8 @@
  * scenario under dash and bash (busybox sh: UNMEASURED unless /usr/bin/busybox exists, then skipped
  * and reported). Each scenario asserts the launcher never executes a cache entry that differs from the
  * bytes it published, whatever the timestamps, and that a cache dir that is not mode 700 is repaired.
- * Mutants: copies of the launcher with the mode-700 test or the size comparison made vacuous (same
- * byte length) must turn the matching scenarios red. Guard: the sixteen-character tool name with the
+ * Mutants: disabling the mode-700, size or boot-id comparison must turn its
+ * matching probe red. Guard: the sixteen-character tool name with the
  * largest accepted --need must still build, i.e. the launcher body stays within 8192 bytes.
  * Prints PASS/FAIL lines and APE_FASTPATH checks=N failed=M. */
 #pragma cx use sys.env
@@ -120,6 +120,25 @@ static void s_stale(void) {
     c = markers(m); int ok = 0; for (int i = 0; i < c; i++) { size_t n; char *b = cx_read(m[i], &n); if (b && n >= 36 && !memcmp(b, boot, 36)) ok = 1; }
     ck(ok, "stale marker is rewritten with the current boot id");
 }
+static int boot_marker_is(const char *path, const char *want) {
+    size_t n;
+    char *text = cx_read(path, &n);
+    int match = text && n == 37 && text[36] == '\n' && mm_same(text, want, 36);
+    free(text);
+    return match;
+}
+/* Leave every other fast-path predicate true; only the marker's boot id is stale. */
+static int stale_boot_only(int *launched) {
+    char m[4][4400], stale[38];
+    fresh("boot-only"); prime(apeA);
+    if (markers(m) != 1 || !boot_marker_is(m[0], boot)) die("current boot marker required");
+    if (cx_fmt(stale, sizeof stale, "%s\n", boot)) die("boot marker bound");
+    stale[0] = stale[0] == '0' ? '1' : '0';
+    if (cx_write(m[0], stale, 37)) die("stale boot marker");
+    *launched = says(apeA, "PAYLOAD-A\n");
+    return boot_marker_is(m[0], boot);
+}
+
 static void s_taken(void) {
     char m[4][4400]; fresh("taken"); prime(apeA);
     ck(markers(m) >= 1, "marker present before the probe");
@@ -210,6 +229,14 @@ int main(void) {
         cx_fmt(mn2, sizeof mn2, "M%d.com", ++mi); path(bm, sizeof bm, fx, mn2);
         if (mutate(ba, bm, "= \"$fz\" ]", "-ge 0   ]") != 0) die("size mutant");
         cx_fmt(apeA, sizeof apeA, "%s", bm); quiet = 1; qfailed = 0; s_trunc(); s_append(); quiet = 0; ck(qfailed > 0, "mutant without the size comparison turns the truncated/appended scenarios red");
+        cx_fmt(apeA, sizeof apeA, "%s", ba);
+        int launched, renewed = stale_boot_only(&launched);
+        ck(launched && renewed, "stale boot id alone forces the dispatcher to refresh the marker");
+        cx_fmt(mn2, sizeof mn2, "M%d.com", ++mi); path(bm, sizeof bm, fx, mn2);
+        if (mutate(ba, bm, "\"$fw\" = \"$fb\"", "\"$fw\" = \"$fw\"") != 0) die("boot id mutant");
+        cx_fmt(apeA, sizeof apeA, "%s", bm);
+        renewed = stale_boot_only(&launched);
+        ck(launched && !renewed, "boot-id mutant runs the payload but leaves the stale marker: probe turns red");
     }
     ck(ran_dash || ran_bash, "at least one shell was available");
     printf("INFO\tdash=%s bash=%s busybox=UNMEASURED\n", ran_dash ? "ran" : "UNMEASURED", ran_bash ? "ran" : "UNMEASURED");
