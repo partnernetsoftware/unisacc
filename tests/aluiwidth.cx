@@ -44,11 +44,22 @@ static long bind_get(const char *s, long n) {
     return WORST;
 }
 static int word(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; }
-/* RHS in one facts file: `=RHS\tint\tV` or `RHS\tV`; WORST when absent. */
+/* Read PATH once per process: every table of a DIR re-reads the same manifests and facts files (inputs are not
+   written during a run; the cache lives only as long as this process). */
+#define MAXRC 1024
+static char *rc_buf[MAXRC]; static size_t rc_len[MAXRC]; static char *rc_key[MAXRC]; static int nrc;
+static char *read_once(const char *path, size_t *n) {
+    int q; char *b;
+    for (q = 0; q < nrc; q++) if (tx_eqz(rc_key[q], path)) { *n = rc_len[q]; return rc_buf[q]; }
+    b = cx_read(path, n);
+    if (b && nrc < MAXRC) { long pl = (long)tx_len(path, 4096); char *k = malloc(pl + 1); if (k) { long z; for (z = 0; z <= pl; z++) k[z] = path[z]; rc_key[nrc] = k; rc_buf[nrc] = b; rc_len[nrc] = *n; nrc++; } }
+    return b;
+}
+/* RHS in one facts file:`=RHS\tint\tV` or `RHS\tV`; WORST when absent. */
 static long fact_value(const char *fact, long fn, const char *rhs, long rn) {
     char path[300]; size_t n, i = 0; char *b; long v = WORST;
     if (fn <= 0 || fn > 200 || cx_fmt(path, sizeof path, "exec/facts/%.*s.tsv", (int)fn, fact)) return WORST;
-    b = cx_read(path, &n); if (!b) return WORST;
+    b = read_once(path, &n); if (!b) return WORST;
     while (i < n && v == WORST) {
         size_t e = i, s = i; long at;
         while (e < n && b[e] != '\n') e++;
@@ -60,15 +71,22 @@ static long fact_value(const char *fact, long fn, const char *rhs, long rn) {
         }
         i = e + 1;
     }
-    free(b); return v;
+    return v;
 }
 /* Bindings of stem STEM from every exec/DIR/ *-manifest.tsv. */
 static void load_binds(const char *dir, long dn, const char *stem, long sn) {
     char pat[400], *list = 0, *rec, *end; size_t ln = 0;
+    static char *ml[64]; static size_t mln[64]; static char mdir[64][64]; static int nml;   /* the git listing per DIR, asked once per DIR (a listing is tree state, not a verdict) */
+    int mi;
     nbnd = 0;
-    if (cx_fmt(pat, sizeof pat, "git ls-files -z -- 'exec/%.*s/*-manifest.tsv'", (int)dn, dir) || cx_run_timeout(pat, 50, &list, &ln) != 0 || !list) return;
+    for (mi = 0; mi < nml; mi++) if ((long)tx_len(mdir[mi], 64) == dn && tx_prefix(mdir[mi], 64, dir, dn)) break;
+    if (mi < nml) { list = ml[mi]; ln = mln[mi]; }
+    else {
+        if (cx_fmt(pat, sizeof pat, "git ls-files -z -- 'exec/%.*s/*-manifest.tsv'", (int)dn, dir) || cx_run_timeout(pat, 50, &list, &ln) != 0 || !list) return;
+        if (nml < 64 && dn < 64) { long z; for (z = 0; z < dn; z++) mdir[nml][z] = dir[z]; mdir[nml][dn] = 0; ml[nml] = list; mln[nml] = ln; nml++; }
+    }
     for (rec = list, end = list + ln; rec < end; rec += strlen(rec) + 1) {
-        size_t n, i = 0; char *b = *rec ? cx_read(rec, &n) : 0;
+        size_t n, i = 0; char *b = *rec ? read_once(rec, &n) : 0;
         if (!b) continue;
         while (i < n) {
             size_t e = i, f[10], nf = 1, k; f[0] = i;
@@ -97,9 +115,7 @@ static void load_binds(const char *dir, long dn, const char *stem, long sn) {
             }
             k = e; i = k + 1;
         }
-        free(b);
     }
-    free(list);
 }
 
 /* Count ["ALUI","mul"|"shl",A,B,K] with a wide K in one result table. */

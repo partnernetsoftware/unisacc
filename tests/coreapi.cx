@@ -192,7 +192,7 @@ static int alias_callers(const char *sym, const char *defpath, const char *idx, 
     char *av[14]; int n = 0, callers = 0; char *txt, *line;
     char adx[P], ali[P];
     n = sym_command(av, ali, sizeof ali);
-    av[n++] = "--index"; av[n++] = abs_path(idx, adx, sizeof adx);
+    if (idx[0]) { av[n++] = "--index"; av[n++] = abs_path(idx, adx, sizeof adx); }
     if (inlist) { av[n++] = "--in"; av[n++] = (char *)inlist; }   /* a top-level option: only before the command */
     av[n++] = "calls"; av[n++] = (char *)sym;
     if (!inlist) { av[n++] = "--tracked"; }                       /* a calls-level option: only after NAME */
@@ -272,11 +272,6 @@ static void compare(const char *idx, const char *inlist) {
     }
 }
 
-static void dump_args(int mi, const char *idx, char **av, char *tool, char *mrel, char *adx) {
-    int n = sym_command(av, tool, P);
-    av[n++] = "--index"; av[n++] = abs_path(idx, adx, P); av[n++] = "dump";
-    av[n++] = join2(root, mods[mi], mrel, P); av[n] = 0;   /* repo-relative: the index key is the tracked path */
-}
 
 static void slurp_fd(int fd, char **buf) {
     long cap = 1 << 16, n = 0, r; char *b = mm_alloc(cap);
@@ -291,25 +286,29 @@ static void slurp_fd(int fd, char **buf) {
 
 /* The first dump runs alone (it may build the index); the remaining dumps are read-only and run concurrently. */
 static void scan(const char *idx) {
-    int k, pid[MAXMOD], fd[MAXMOD];
-    char *av[12], tool[P], mrel[P], adx[P], *txt;
+    int k, n, seg = -1; long at = 0, start = 0, tl;
+    char *av[MAXMOD + 12], tool[P], adx[P], *txt;
     if (nmods <= 0) return;
-    dump_args(0, idx, av, tool, mrel, adx);
-    txt = child(av, mods[0]);
-    parse_dump(0, txt);
-    for (k = 1; k < nmods; k++) {
-        char *v[14], t2[P], m2[P], a2[P];
-        dump_args(k, idx, v + 2, t2, m2, a2);
-        v[0] = "./tools/bound"; v[1] = "50";   /* each dump bounded at 50 s like child() */
-        pid[k] = sy_spawn_pipe(v, 0, 0, &fd[k], 0);
-        if (pid[k] < 0) die("dump spawn failed");
+    /* one symindex query dumps every frozen module (it builds or refreshes the index once); each module's block
+       starts with its own FILE line, in argument order, so block k belongs to mods[k]. */
+    n = sym_command(av, tool, P);
+    if (idx[0]) { av[n++] = "--index"; av[n++] = abs_path(idx, adx, P); }   /* "" = symindex's own content-keyed index */
+    av[n++] = "dump";
+    for (k = 0; k < nmods; k++) { char mrel[P]; av[n++] = dup0(join2(root, mods[k], mrel, P)); }   /* repo-relative: the index key is the tracked path */
+    av[n] = 0;
+    txt = child(av, "module dump");
+    tl = (long)tx_len(txt, 1L << 30);
+    while (at < tl) {
+        long e = tx_chr(txt + at, tl - at, '\n'), ll = e < 0 ? tl - at : e;
+        if (ll >= 5 && tx_prefix(txt + at, ll, "FILE\t", 5)) {
+            if (seg >= 0) { if (seg >= nmods) die("dump block count"); parse_dump(seg, dup_n(txt + start, at - start)); }
+            seg++; start = at;
+        }
+        at += ll + 1;
     }
-    for (k = 1; k < nmods; k++) {
-        int ex = 0, code = 0, sig = 0;
-        slurp_fd(fd[k], &txt); sy_close(fd[k]);
-        if (sy_wait_status(pid[k], 0, &ex, &code, &sig) != pid[k] || !ex || code != 0) { sy_eprintf("coreapi: dump %s failed\n", mods[k]); die(mods[k]); }
-        parse_dump(k, txt);
-    }
+    if (seg >= 0) { if (seg >= nmods) die("dump block count"); parse_dump(seg, dup_n(txt + start, tl - start)); }
+    if (seg + 1 != nmods) { sy_eprintf("coreapi: dump returned %d blocks for %d modules\n", seg + 1, nmods); die("module dump"); }
+    mm_free(txt);
 }
 
 static void summary(int mode_write) {
