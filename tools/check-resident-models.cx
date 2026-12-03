@@ -1,0 +1,64 @@
+/* Exercise the production cache with complete text models and invalid variants. */
+#pragma cx use runtime.resident_model
+#pragma cx use runtime.model_lifetime
+#pragma cx use runtime.model_number
+#pragma cx use mem.bytes
+
+static int checks, failed;
+static void check(int yes, const char *what) {
+    checks++;
+    printf("%s\t%s\n", yes ? "PASS" : "FAIL", what);
+    if (!yes) failed++;
+}
+
+static const unsigned char a[] = "T 1 1 0 0 0\nQ 1 29 5\nR 0 1 -1 0 7 0 0\n";
+static const unsigned char b[] = "T 1 1 0 0 0\nQ 1 29 6\nR 0 1 -1 0 7 0 0\n";
+static const unsigned char c[] = "T 1 1 0 0 0\nQ 1 29 8\nR 0 1 -1 0 7 0 0\n";
+
+static const CxModel *load(const unsigned char *raw, int n) {
+    const CxModel *model;
+    const char *why;
+    cxrm_unload();
+    if (cxrm_load(raw, n, &model, &why)) return 0;
+    return model;
+}
+
+static int bad_model(const unsigned char *raw, int n) {
+    const CxModel *model;
+    const char *why;
+    return cxrm_load(raw, n, &model, &why) == 1 && !model && why;
+}
+
+static int push_value(const CxModel *m, int v) {
+    return m && m->loaded == 1 && m->nqa == 2 && m->qa[0] == 29 && m->qa[1] == v;
+}
+
+int main(void) {
+    const int n = sizeof a - 1;
+    unsigned char input[sizeof a];
+    const CxModel *first = load(a, n);
+    check(push_value(first, 5), "cold decode retains push operand");
+    if (mm_copy(input, sizeof input, a, n)) return 2;
+    const CxModel *hit = load(input, n);
+    check(first && hit == first, "equal bytes in different storage reuse the model");
+    check(push_value(hit, 5), "resident hit does not corrupt decoded operands");
+    input[0] = 'X';
+    check(bad_model(input, n), "changed header cannot reuse the model");
+    input[0] = a[0];
+    input[n - 1] = 'X';
+    check(bad_model(input, n), "changed final byte cannot reuse the model");
+    check(bad_model(a, n - 7), "shorter common prefix is not a hit");
+    if (mm_copy(input, sizeof input, a, n)) return 2;
+    input[n] = 'X';
+    check(bad_model(input, n + 1), "longer common prefix is not a hit");
+    const CxModel *second = load(b, n);
+    check(push_value(second, 6) && second != first, "distinct valid bytes use the other slot");
+    hit = load(a, n);
+    const CxModel *third = load(c, n);
+    check(hit == first && push_value(third, 8) && third == second, "third model evicts the untouched slot");
+    hit = load(a, n);
+    check(hit == first && push_value(hit, 5), "eviction leaves the most recently touched model intact");
+    cxrm_unload();
+    printf("CHECK_RESIDENT_MODELS\tchecks=%d\tfailed=%d\n", checks, failed);
+    return failed ? 1 : 0;
+}
