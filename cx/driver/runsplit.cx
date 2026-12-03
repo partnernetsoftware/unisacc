@@ -5,6 +5,8 @@
 #pragma unisa use sys.sha
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
+#pragma unisa use text.text
+#pragma unisa use sys.time
 #pragma unisa use driver.unitobj
 #pragma unisa use driver.objlink
 #pragma unisa use driver.nnext
@@ -17,7 +19,7 @@
  * Direct libc stays out; uses L0 sy_, mm_, tx_ and driver.{unitobj,objlink}. */
 
 #define RSPL_MAX_UNITS 256
-#define RSPL_MAX_HDRS 256
+#define RSPL_MAX_HDRS 1024
 
 static const char rspl_clo_src[] =
     "#include <stdio.h>\n"
@@ -281,6 +283,381 @@ static int rspl_collect_hdrs(const unsigned char *ib, int il, const char clo_sha
     return nh;
 }
 
+/* Include closure of one unit. The product resolves a quoted include only in
+ * the directory of the including file (measured: not the working directory,
+ * not the first source's directory, and <...> never looks beside the source),
+ * and the split route runs only without -I, -D, forced includes, -nostdinc
+ * (src/drive.cx gate). So every dependency of a unit is: its own bytes, the
+ * quoted includes found by scanning (a superset: conditionals are ignored),
+ * recursively, each by name plus content, or by name plus "absent" when the
+ * file does not exist (an angle-bracket or absent quoted name resolves to the
+ * built-in headers, which the candidate identity covers). A computed include
+ * (#include MACRO) or an unreadable file cannot be analysed: refuse, which
+ * falls back to the whole-program route. */
+#define RSPL_SCAN_DEPTH 16
+#define RSPL_PATH_CAP 512
+
+typedef struct {
+    char (*pool)[80];
+    const char **ptrs;
+    int nh;
+    char *vis;
+    int nvis;
+} RsplSet;
+
+static int rspl_set_add(RsplSet *s, const char *tag, const unsigned char *a, long an,
+                        const unsigned char *b, long bn) {
+    unsigned char *buf;
+    char hex[65];
+    int at = 0, rc;
+    if (s->nh >= RSPL_MAX_HDRS) return 1;
+    buf = (unsigned char *)mm_alloc(an + bn + 2);
+    if (!buf) return 1;
+    if (an && mm_copy(buf, (size_t)(an + bn + 2), a, (size_t)an)) { mm_free(buf); return 1; }
+    buf[an] = 0;
+    if (bn && mm_copy(buf + an + 1, (size_t)(bn + 1), b, (size_t)bn)) { mm_free(buf); return 1; }
+    rc = sy_sha256_hex(buf, an + 1 + bn, hex);
+    mm_free(buf);
+    if (rc) return 1;
+    s->pool[s->nh][0] = 0;
+    if (rspl_cat(s->pool[s->nh], 80, &at, tag) || rspl_cat(s->pool[s->nh], 80, &at, hex)) return 1;
+    s->ptrs[s->nh] = s->pool[s->nh];
+    s->nh = s->nh + 1;
+    return 0;
+}
+
+static int rspl_set_has(RsplSet *s, const char *full) {
+    int i;
+    for (i = 0; i < s->nvis; i++) {
+        if (rspl_eqz(s->vis + (long)i * RSPL_PATH_CAP, full)) return 1;
+    }
+    return 0;
+}
+
+static int rspl_isbl(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
+}
+
+/* Logical view of a file for directive scanning: backslash-newline removed,
+ * comments replaced by one space (newlines inside a block comment go with it),
+ * string and char literals kept. Refuses (1) on forms not analysed: trigraphs,
+ * a backslash followed by blanks or CR before the newline. */
+static int rspl_logical(const unsigned char *b, long n, unsigned char **out, long *outn) {
+    unsigned char *o;
+    long i = 0, k = 0;
+    o = (unsigned char *)mm_alloc(n + 2);
+    if (!o) return 1;
+    while (i < n) {
+        unsigned char c = b[i];
+        if (c == '?' && i + 2 < n && b[i + 1] == '?') {
+            unsigned char t = b[i + 2];
+            if (t == '=' || t == '/' || t == '\'' || t == '(' || t == ')' || t == '!' || t == '<' || t == '>' || t == '-') { mm_free(o); return 1; }
+        }
+        if (c == '\\') {
+            long j = i + 1;
+            if (j < n && b[j] == '\n') { i = i + 2; continue; }
+            while (j < n && rspl_isbl(b[j])) j++;
+            if (j < n && b[j] == '\n') { mm_free(o); return 1; }
+        }
+        if (c == '/' && i + 1 < n && b[i + 1] == '*') {
+            i = i + 2;
+            while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++;
+            i = i + 2;
+            o[k++] = ' ';
+            continue;
+        }
+        if (c == '/' && i + 1 < n && b[i + 1] == '/') {
+            while (i < n && b[i] != '\n') {
+                if (b[i] == '\\' && i + 1 < n && b[i + 1] == '\n') i = i + 2; else i++;
+            }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            o[k++] = c;
+            i++;
+            while (i < n && b[i] != c && b[i] != '\n') {
+                if (b[i] == '\\' && i + 1 < n && b[i + 1] == '\n') { i = i + 2; continue; }
+                if (b[i] == '\\' && i + 1 < n) o[k++] = b[i++];
+                o[k++] = b[i++];
+            }
+            if (i < n && b[i] == c) o[k++] = b[i++];
+            continue;
+        }
+        o[k++] = c;
+        i++;
+    }
+    *out = o;
+    *outn = k;
+    return 0;
+}
+
+static int rspl_scan(RsplSet *s, const char *path, const unsigned char *b, long n, int depth);
+
+/* One file dependency: absent -> "ab:" record; present -> "in:" record, then recurse. */
+static int rspl_dep_file(RsplSet *s, const char *full, const unsigned char *nm, long nl, int depth, int *found) {
+    sy_stat_t st;
+    int sr = sy_stat(full, &st);
+    long fl = rspl_len(full, RSPL_PATH_CAP);
+    if (found) *found = 0;
+    if (fl < 0) return 1;
+    if (sr == -ENOENT) return rspl_set_add(s, "ab:", nm, nl, (const unsigned char *)"absent", 6);
+    if (sr || st.kind != 'f') return 1;
+    if (found) *found = 1;
+    if (!rspl_set_has(s, full)) {
+        unsigned char *hb = 0;
+        int64_t hn = 0;
+        char hex[65];
+        int rc;
+        if (s->nvis >= RSPL_MAX_HDRS) return 1;
+        if (mm_copy(s->vis + (long)s->nvis * RSPL_PATH_CAP, RSPL_PATH_CAP, full, (size_t)fl + 1)) return 1;
+        s->nvis = s->nvis + 1;
+        if (sy_read_file(full, &hb, &hn, 1L << 24) || (!hb && hn)) return 1;
+        if (sy_sha256_hex(hb ? hb : (const unsigned char *)"", (long)hn, hex)) { mm_free(hb); return 1; }
+        rc = rspl_set_add(s, "in:", nm, nl, (const unsigned char *)hex, 64) ||
+             rspl_scan(s, full, hb, (long)hn, depth + 1);
+        mm_free(hb);
+        return rc;
+    }
+    return 0;
+}
+
+/* Module NAME used from the file at PATH (directory length DL): beside the user,
+ * then the nearest cxroot.tsv above it (longest R prefix), as the product does. */
+static int rspl_mod(RsplSet *s, const char *path, long dl, const unsigned char *name, long nl, int depth) {
+    char rel[RSPL_PATH_CAP], full[RSPL_PATH_CAP], idn[RSPL_PATH_CAP];
+    long i, al, levels = 0;
+    int found = 0, at = 0;
+    if (nl <= 0 || nl > 200 || dl + nl + 4 >= RSPL_PATH_CAP) return 1;
+    for (i = 0; i < nl; i++) {
+        unsigned char c = name[i];
+        if (!rspl_idch(c) && c != '.') return 1;
+        rel[i] = c == '.' ? '/' : (char)c;
+    }
+    rel[nl] = 0;
+    idn[0] = 0;
+    if (rspl_cat(idn, (int)sizeof idn, &at, "use:") || mm_copy(idn + at, sizeof idn - (size_t)at, name, (size_t)nl)) return 1;
+    idn[at + nl] = 0;
+    if (mm_copy(full, sizeof full, path, (size_t)dl)) return 1;
+    full[dl] = 0;
+    {
+        int fa = (int)dl;
+        if (rspl_cat(full, (int)sizeof full, &fa, rel) || rspl_cat(full, (int)sizeof full, &fa, ".cx")) return 1;
+    }
+    if (rspl_dep_file(s, full, (const unsigned char *)idn, at + nl, depth, &found)) return 1;
+    if (found) return 0;
+    al = dl;
+    for (;;) {
+        char probe[RSPL_PATH_CAP], ln[16];
+        sy_stat_t st;
+        int pa, sr, lat = 0;
+        if (al <= 0) return 1;
+        if (mm_copy(probe, sizeof probe, path, (size_t)al)) return 1;
+        probe[al] = 0;
+        pa = (int)al;
+        if (rspl_cat(probe, (int)sizeof probe, &pa, "cxroot.tsv")) return 1;
+        sr = sy_stat(probe, &st);
+        ln[0] = 0;
+        rspl_cat(ln, (int)sizeof ln, &lat, "cxroot^");
+        rspl_cat_u(ln, (int)sizeof ln, &lat, (unsigned long long)levels);
+        if (sr == -ENOENT) {
+            if (rspl_set_add(s, "ab:", (const unsigned char *)ln, lat, (const unsigned char *)"absent", 6)) return 1;
+            al = al - 1;
+            while (al > 0 && path[al - 1] != '/') al--;
+            levels++;
+            continue;
+        }
+        if (sr || st.kind != 'f') return 1;
+        {
+            unsigned char *tb = 0;
+            int64_t tn = 0;
+            char hex[65];
+            long p = 0, bestp = -1, bestn = 0, bestd = 0, bestdn = 0;
+            if (sy_read_file(probe, &tb, &tn, 1L << 22) || !tb) return 1;
+            if (sy_sha256_hex(tb, (long)tn, hex) || rspl_set_add(s, "root:", (const unsigned char *)ln, lat, (const unsigned char *)hex, 64)) { mm_free(tb); return 1; }
+            while (p < tn) {
+                long le = p, f1, f2, e1, e2;
+                while (le < tn && tb[le] != '\n') le++;
+                if (le - p > 2 && tb[p] == 'R' && tb[p + 1] == '\t') {
+                    f1 = p + 2;
+                    e1 = f1;
+                    while (e1 < le && tb[e1] != '\t') e1++;
+                    f2 = e1 + 1;
+                    e2 = f2;
+                    while (e2 < le && tb[e2] != '\t' && tb[e2] != '\r') e2++;
+                    if (e1 < le && e2 > f2 && e1 > f1) {
+                        long pl = e1 - f1;
+                        if ((pl == nl || (pl < nl && name[pl] == '.')) && tx_prefix((const char *)name, nl, (const char *)tb + f1, pl) && pl > bestn) {
+                            bestp = f1; bestn = pl; bestd = f2; bestdn = e2 - f2;
+                        }
+                    }
+                }
+                p = le + 1;
+            }
+            if (bestp < 0 || bestn >= nl || bestdn <= 0 || bestdn + nl + al + 8 >= RSPL_PATH_CAP) { mm_free(tb); return 1; }
+            {
+                int fa = 0;
+                char rest[RSPL_PATH_CAP], dirs[RSPL_PATH_CAP];
+                long k2;
+                for (k2 = bestn + 1; k2 < nl; k2++) rest[k2 - bestn - 1] = rel[k2];
+                rest[nl - bestn - 1] = 0;
+                if (mm_copy(dirs, sizeof dirs, tb + bestd, (size_t)bestdn)) { mm_free(tb); return 1; }
+                dirs[bestdn] = 0;
+                mm_free(tb);
+                full[0] = 0;
+                if (dirs[0] != '/') {
+                    if (mm_copy(full, sizeof full, path, (size_t)al)) return 1;
+                    full[al] = 0;
+                    fa = (int)al;
+                }
+                if (rspl_cat(full, (int)sizeof full, &fa, dirs) || rspl_cat(full, (int)sizeof full, &fa, "/") ||
+                    rspl_cat(full, (int)sizeof full, &fa, rest) || rspl_cat(full, (int)sizeof full, &fa, ".cx")) return 1;
+                if (rspl_dep_file(s, full, (const unsigned char *)idn, at + nl, depth, &found)) return 1;
+                return found ? 0 : 1;
+            }
+        }
+    }
+}
+
+/* Scan one file for #include / #include_next / #import and, in .cx files,
+ * #pragma cx|unisa use NAME. Anything not analysable refuses. */
+static int rspl_scan(RsplSet *s, const char *path, const unsigned char *b0, long n0, int depth) {
+    unsigned char *b = 0;
+    long n = 0, i = 0, dl, k, pn;
+    int is_cx, rc = 0;
+    if (depth > RSPL_SCAN_DEPTH) return 1;
+    pn = rspl_len(path, RSPL_PATH_CAP);
+    if (pn < 0) return 1;
+    k = pn;
+    while (k > 0 && path[k - 1] != '/') k--;
+    dl = k;
+    is_cx = pn >= 3 && path[pn - 3] == '.' && path[pn - 2] == 'c' && path[pn - 1] == 'x';
+    if (rspl_logical(b0, n0, &b, &n)) return 1;
+    /* not analysed: _Pragma can carry a use, __has_include makes the include set conditional on existence */
+    if (tx_contains((const char *)b, n, "_Pragma", 7) || tx_contains((const char *)b, n, "__has_include", 13)) { mm_free(b); return 1; }
+    while (i < n && !rc) {
+        long le = i, w = i, ws, os, oe;
+        while (le < n && b[le] != '\n') le++;
+        i = le + 1;
+        while (w < le && rspl_isbl(b[w])) w++;
+        if (w + 1 < le && b[w] == '%' && b[w + 1] == ':') { rc = 1; break; }
+        if (w >= le || b[w] != '#') continue;
+        w++;
+        while (w < le && rspl_isbl(b[w])) w++;
+        ws = w;
+        while (w < le && rspl_idch(b[w])) w++;
+        if (w - ws == 6 && tx_prefix((const char *)b + ws, 6, "pragma", 6)) {
+            long a0, a1;
+            if (!is_cx) continue;
+            while (w < le && rspl_isbl(b[w])) w++;
+            a0 = w;
+            while (w < le && rspl_idch(b[w])) w++;
+            a1 = w;
+            if (!((a1 - a0 == 2 && tx_prefix((const char *)b + a0, 2, "cx", 2)) || (a1 - a0 == 5 && tx_prefix((const char *)b + a0, 5, "unisa", 5)))) continue;
+            while (w < le && rspl_isbl(b[w])) w++;
+            a0 = w;
+            while (w < le && rspl_idch(b[w])) w++;
+            if (!(w - a0 == 3 && tx_prefix((const char *)b + a0, 3, "use", 3))) continue;
+            while (w < le && rspl_isbl(b[w])) w++;
+            a0 = w;
+            while (w < le && (rspl_idch(b[w]) || b[w] == '.')) w++;
+            if (w == a0) { rc = 1; break; }
+            { long nb = w; while (nb < le && rspl_isbl(b[nb])) nb++; if (nb < le && b[nb] == 0x2c) { rc = 1; break; } }
+            if (rspl_mod(s, path, dl, b + a0, w - a0, depth)) rc = 1;
+            continue;
+        }
+        if (!((w - ws == 7 && tx_prefix((const char *)b + ws, 7, "include", 7)) ||
+              (w - ws == 12 && tx_prefix((const char *)b + ws, 12, "include_next", 12)) ||
+              (w - ws == 6 && tx_prefix((const char *)b + ws, 6, "import", 6)))) continue;
+        while (w < le && rspl_isbl(b[w])) w++;
+        if (w >= le) { rc = 1; break; }
+        if (b[w] == '<') continue;
+        if (b[w] != '"') { rc = 1; break; }
+        w++;
+        os = w;
+        while (w < le && b[w] != '"') w++;
+        if (w >= le) { rc = 1; break; }
+        oe = w;
+        w++;
+        while (w < le && rspl_isbl(b[w])) w++;
+        if (w < le) { rc = 1; break; }
+        {
+            char full[RSPL_PATH_CAP];
+            long nl = oe - os, q;
+            const unsigned char *nm = b + os;
+            if (nl <= 0 || nl >= RSPL_PATH_CAP - 8) { rc = 1; break; }
+            for (q = 0; q < nl; q++) if (nm[q] == '\\') rc = 1;
+            if (rc) break;
+            if (nm[0] == '/') {
+                if (mm_copy(full, sizeof full, nm, (size_t)nl)) { rc = 1; break; }
+                full[nl] = 0;
+            } else {
+                if (dl + nl + 1 > RSPL_PATH_CAP) { rc = 1; break; }
+                if (dl && mm_copy(full, sizeof full, path, (size_t)dl)) { rc = 1; break; }
+                if (mm_copy(full + dl, sizeof full - (size_t)dl, nm, (size_t)nl)) { rc = 1; break; }
+                full[dl + nl] = 0;
+            }
+            if (rspl_dep_file(s, full, nm, nl, depth, 0)) rc = 1;
+        }
+    }
+    mm_free(b);
+    return rc;
+}
+
+/* Environment that changes generated code or the route taken. Folded into the key. */
+static int rspl_env_ident(RsplSet *s) {
+    static const char *const names[] = {"UNISACC_UNIT_PLAIN", "UNISACC_NN_MODE", "UNISACC_CTOR", "UNISACC_NN_DIR", "UNISACC_PP_COMPACT"};
+    char buf[1024];
+    int at = 0, i;
+    buf[0] = 0;
+    for (i = 0; i < 5; i++) {
+        const char *v = sy_env(names[i]);
+        if (rspl_cat(buf, (int)sizeof buf, &at, names[i]) || rspl_cat(buf, (int)sizeof buf, &at, "=") ||
+            rspl_cat(buf, (int)sizeof buf, &at, v ? v : "") || rspl_cat(buf, (int)sizeof buf, &at, ";")) return 1;
+    }
+    return rspl_set_add(s, "env:", (const unsigned char *)buf, at, (const unsigned char *)"", 0);
+}
+
+/* Absolute spelling of PATH so the walk up to cxroot.tsv does not depend on the
+ * working directory string; included names stay relative to their includer. */
+static int rspl_abs(const char *path, char *out, int cap) {
+    int at = 0;
+    if (!path || !path[0]) return 1;
+    out[0] = 0;
+    if (path[0] == '/') return rspl_cat(out, cap, &at, path);
+    if (sy_cwd(out, cap)) return 1;
+    at = (int)rspl_len(out, cap);
+    if (at <= 0) return 1;
+    if (path[0] == '.' && path[1] == '/') path += 2;
+    return rspl_cat(out, cap, &at, "/") || rspl_cat(out, cap, &at, path);
+}
+
+/* Cache key of one unit object: source bytes, target, level, closure identity,
+ * forced interface headers, the quoted-include closure of the source and the
+ * code-affecting environment. Returns 0, or 1 when the unit cannot be keyed
+ * (caller falls back to the whole-program route). */
+int rspl_unit_key(char ukey[65], const char *cand_sha, const char *tgt, int level,
+                  const char *path, int cx, const unsigned char *sb, long sn,
+                  const unsigned char *ib, int il, const char clo_sha[65]) {
+    char hpool[RSPL_MAX_HDRS][80];
+    const char *hptrs[RSPL_MAX_HDRS];
+    RsplSet set;
+    char apath[RSPL_PATH_CAP];
+    int nh, rc;
+    nh = rspl_collect_hdrs(cx ? ib : 0, cx ? il : 0, clo_sha, hpool, hptrs);
+    if (nh < 0) return 1;
+    set.pool = hpool;
+    set.ptrs = hptrs;
+    set.nh = nh;
+    set.nvis = 0;
+    set.vis = (char *)mm_alloc((long)RSPL_MAX_HDRS * RSPL_PATH_CAP);
+    if (!set.vis) return 1;
+    rc = rspl_set_add(&set, "key:", (const unsigned char *)"splitkey-v2", 11, (const unsigned char *)"", 0) ||
+         rspl_env_ident(&set) || !path || rspl_abs(path, apath, (int)sizeof apath) || rspl_scan(&set, apath, sb, sn, 0);
+    mm_free(set.vis);
+    if (rc) return 1;
+    return uo_key(ukey, cand_sha, tgt, level, 102, sb, sn, hptrs, set.nh);
+}
+
 /* Try split-compile + objlink for a multi-unit lnx/x86_64 -run invocation.
  * Returns 0 on success (*img_out / *imgn_out filled, caller frees with mm_free);
  * returns 1 to silently fall back to the whole-program route (zero extra stderr). */
@@ -350,14 +727,10 @@ int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const c
         const unsigned char *ib = 0;
         int il = 0, cx = rspl_is_cx(srcv[j]);
         char ukey[65];
-        char hpool[RSPL_MAX_HDRS][80];
-        const char *hptrs[RSPL_MAX_HDRS];
-        int nh;
 
         if (sy_read_file(srcv[j], &sb, &sn, 1L << 26) || !sb) goto fail;
         if (cx && inc_fn(srcv[j], &ib, &il)) { mm_free(sb); goto fail; }
-        nh = rspl_collect_hdrs(cx ? ib : 0, cx ? il : 0, clo_sha, hpool, hptrs);
-        if (nh < 0 || uo_key(ukey, cand_sha, tgt, level, 102, sb, (long)sn, hptrs, nh)) {
+        if (rspl_unit_key(ukey, cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, cx ? ib : 0, cx ? il : 0, clo_sha)) {
             mm_free(sb);
             goto fail;
         }
@@ -452,6 +825,56 @@ static int rspl_drive_compile(const char *unit_src, int cx, const char *rt_macro
     return 0;
 }
 
+static void rspl_put64(unsigned char *p, unsigned long long v) {
+    int i;
+    for (i = 0; i < 8; i++) { p[i] = (unsigned char)(v & 255ull); v = v >> 8; }
+}
+
+/* The seal: every stat field that can tell two files apart. Exported so the
+ * check can prove each field is in it. */
+int rspl_seal(const sy_stat_t *st, char hex[65]) {
+    unsigned char seal[48];
+    rspl_put64(seal, 0x4c4145534cull);
+    rspl_put64(seal + 8, (unsigned long long)st->size);
+    rspl_put64(seal + 16, (unsigned long long)st->dev);
+    rspl_put64(seal + 24, (unsigned long long)st->ino);
+    rspl_put64(seal + 32, (unsigned long long)st->mtime_ns);
+    rspl_put64(seal + 40, (unsigned long long)st->ctime_ns);
+    return sy_sha256_hex(seal, 48, hex);
+}
+
+/* Identity of the candidate container. A file whose size, device, inode,
+ * mtime_ns and ctime_ns are all unchanged is the same file: ctime cannot be set
+ * by the owner, so an in-place rewrite that restores size and mtime still moves
+ * it. A timestamp inside the last RSPL_RACY_NS (or in the future, or no wall
+ * clock) may share a clock tick with a later rewrite, so that case hashes the
+ * bytes instead (the racy-timestamp rule of content trackers). Sealed and
+ * hashed identities are different strings; at worst they miss the cache. */
+#define RSPL_RACY_NS 2000000000LL
+int rspl_cand_id(const char *path, char hex[65]) {
+    sy_stat_t st;
+    sy_ts_t now;
+    int64_t nowns, latest;
+    if (!path || !path[0] || !hex) return 1;
+    if (sy_stat(path, &st) || st.kind != 'f' || st.size <= 0 || st.size > (1L << 29)) return 1;
+    latest = st.mtime_ns > st.ctime_ns ? st.mtime_ns : st.ctime_ns;
+    if (sy_wall(&now) == 0) {
+        nowns = (int64_t)now.sec * 1000000000LL + (int64_t)now.nsec;
+        if (nowns - latest >= RSPL_RACY_NS) {
+            return rspl_seal(&st, hex);
+        }
+    }
+    {
+        unsigned char *cb = 0;
+        int64_t cn = 0;
+        int rc;
+        if (sy_read_file(path, &cb, &cn, 1L << 29) || !cb || cn <= 0) return 1;
+        rc = sy_sha256_hex(cb, (long)cn, hex);
+        mm_free(cb);
+        return rc;
+    }
+}
+
 /* Entry point from src/drive.cx before dv_replay.
  * Returns: 0 = linked ELF in *img_out/*imgn_out ready to exec;
  *          1 = silent fallback to whole-program route (zero extra stderr);
@@ -459,15 +882,11 @@ static int rspl_drive_compile(const char *unit_src, int cx, const char *rt_macro
 int rspl_drive(const char *cont_path, const char *tgt, int level, int nsrc, const char *const *srcv,
                rspl_rst_fn rst, rspl_span_fn span, rspl_put_fn put, rspl_pop_fn pop, rspl_inc_fn inc, rspl_obj_fn obj,
                unsigned char **img_out, long *imgn_out) {
-    unsigned char *cb = 0;
-    int64_t cn = 0;
     char cand_sha[65];
     int at = 0, rc;
     const char *ol = level == 1 ? "/object/O1" : level == 2 ? "/object/O2" : "/object/O0";
     if (!cxn_cache_allowed() || !rspl_mode() || !cont_path || !cont_path[0] || !tgt || !rspl_eqz(tgt, "lnx/x86_64")) return 1;
-    if (sy_read_file(cont_path, &cb, &cn, 1L << 29) || !cb || cn <= 0) return 1;
-    if (sy_sha256_hex(cb, (long)cn, cand_sha)) { mm_free(cb); return 1; }
-    mm_free(cb);
+    if (rspl_cand_id(cont_path, cand_sha)) return 1;
     g_obj_route[0] = 0;
     if (rspl_cat(g_obj_route, (int)sizeof g_obj_route, &at, tgt) ||
         rspl_cat(g_obj_route, (int)sizeof g_obj_route, &at, ol)) return 1;
