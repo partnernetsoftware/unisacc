@@ -2360,12 +2360,27 @@ static int readback_prewarmed;
 /* Same outer argv and inherited environment as the public readback smoke.
  * release-ape keeps candidate probe diagnostics private on success, so only
  * the two checkout tool lookups are visible here. */
+static int warm_main(void);
+static int warm_identity(char *why, long cap);
+static int warm_receipt_state(void);
 static void readback_prewarm(void) {
     char launcher[4600], tool[4600], ape[4600], sha[65], why[256];
     char *v[] = {"sh", launcher, tool, "--", "smoke", ape, 0};
     char *env[] = {"UNISACC_RR_TIME=1", 0};
     np_result r = {0};
-    int hits = 0, misses = 0, ok;
+    int hits = 0, misses = 0, ok, timed_out = 0, secs = 45;
+    /* test hook: only a shorter limit is accepted; the real bound stays 45 s */
+    { const char *e = sy_env("RELEASE_EXEC_PREWARM_SECS");
+      if (e && e[0] >= '1' && e[0] <= '9' && !e[1]) secs = e[0] - '0'; }
+    /* A cold cache is warmed here with the existing --warm step before the smoke; an
+     * identity that cannot be computed is left to the smoke itself. */
+    { char wwhy[600];
+      if (!warm_identity(wwhy, sizeof wwhy) && warm_receipt_state() == 0) {
+          int saved = cur_step;
+          sy_printf("WARM\t5\tAUTO\tcold cache, running the warm step before the smoke\n");
+          if (warm_main()) die("RELEASE_EXEC_GATE_READBACK_PREWARM: automatic warm step failed");
+          cur_step = saved;
+      } }
     if (cx_fmt(launcher, sizeof launcher, "%s/%s", here, checkout_product + 2) ||
         cx_fmt(tool, sizeof tool, "%s/tools/chain-step.cx", here) ||
         cx_fmt(ape, sizeof ape, "%s/%s", layout, cand.name[0])) die("readback prewarm path");
@@ -2376,7 +2391,10 @@ static void readback_prewarm(void) {
     for (int attempt = 0; attempt < 2; attempt++) {
         hits = misses = 0;
         show(v, "PREWARM");
-        ok = !np_run(v, here, env, 45, &r, why, sizeof why) && !r.rc && !r.residue;
+        why[0] = 0;
+        timed_out = np_run(v, here, env, secs, &r, why, sizeof why) != 0;
+        ok = !timed_out && !r.rc && !r.residue;
+        if (timed_out) break;
         if (ok && r.err) {
             static const char prefix[] = "RR_TIME\tlookup_hit=";
             long at = 0, n; const char *line;
@@ -2393,7 +2411,8 @@ static void readback_prewarm(void) {
         if (!ok || (hits == 2 && !misses)) break;
     }
     if (!ok || hits != 2 || misses) {
-        sy_printf("GATE\t%d\tREADBACK_PREWARM\tFAIL\tsmoke_ok=%d hits=%d misses=%d\n", cur_step, ok, hits, misses);
+        if (timed_out) sy_printf("GATE\t%d\tREADBACK_PREWARM\tFAIL\tsmoke TIMEOUT after %d s (counters not read) %s\n", cur_step, secs, why);
+        else sy_printf("GATE\t%d\tREADBACK_PREWARM\tFAIL\tsmoke_ok=%d hits=%d misses=%d\n", cur_step, ok, hits, misses);
         emit_phase(2);
         /* This is a local readiness failure, not a reason to undo a public release on resume. */
         die("RELEASE_EXEC_GATE_READBACK_PREWARM: run release-exec --warm with the same checkout, --layout, --out and cache environment before resuming");
