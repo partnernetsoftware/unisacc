@@ -16,7 +16,7 @@
 #pragma unisa use sys.io
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
-typedef struct {char name[128],path[4096],given[4096],sha[65];int supplied,kind,linked;} Material;
+typedef struct {char name[128],path[4096],sha[65];int supplied,kind;} Material;
 typedef struct {char id[128],implementation[32],source[1024],mode[32],platform[32],budget[16],materials[4608],entry[2048],args[4096],expect[128],headers[16],max_procs[16];int found,source_present;} Selected;
 static Selected selected;
 static Material material[TP_BATCH_MATERIAL_CAP];static int nmaterial;
@@ -72,14 +72,61 @@ static void dev_digest(char h[65]){char rp[4400],lp[4400],ep[4096],es[80],pp[409
  free(r);if(bad[0]){fprintf(stderr,"run-batch: REFUSE candidate members %s (members: launcher entry pkg nets_pkg) errno=0\n",bad);exit(2);}
  if(cx_fmt(k,sizeof k,"%s","dev-product-v1"))die("fmt");{char text[400];if(cx_fmt(text,sizeof text,"%s\nlauncher\t%s\nentry\t%s\npkg\t%s\nnets_pkg\t%s\n",k,lg,eg,pg,ng))die("candidate digest bound");cx_sha256_hex(text,strlen(text),h);}}
 static void product_digest(const char *r,char h[65]){if(devdir[0]){dev_digest(h);return;}if(pp_product_digest(r,h))die("product identity");}
-/* A material given as a symbolic link is taken as its resolved target, which must be a regular file: a dangling
-   link, a loop (ELOOP, any number of hops) or a link to a directory or special file is a named refusal.  The
-   target's sha256 is recorded at intake and recomputed after the run; a change is a refusal, never a PASS.
-   A material given as a non-link keeps the original contract (regular file or directory, its own realpath). */
-static void link_material(Material *m,const char *given){struct stat st;copy(m->given,sizeof m->given,given);errno=0;if(!realpath(given,m->path)){if(errno==ELOOP)die("material link loop");if(errno==ENOENT)die("material link dangling");die("material link unresolved");}errno=0;if(lstat(m->path,&st))die("material link target stat");if(!S_ISREG(st.st_mode))die("material link target kind");digest(m->path,m->sha);m->linked=1;fprintf(stderr,"run-batch: material %s link=%s target=%s sha256=%s\n",m->name,given,m->path,m->sha);}
-static void link_materials_unchanged(void){for(int i=0;i<nmaterial;i++)if(material[i].linked){struct stat st;char h[65];errno=0;if(lstat(material[i].path,&st)||!S_ISREG(st.st_mode)){fprintf(stderr,"run-batch: material %s target=%s no longer a regular file\n",material[i].name,material[i].path);die("material identity changed");}digest(material[i].path,h);if(!tx_eqz(h,material[i].sha)){fprintf(stderr,"run-batch: material %s target=%s sha256 intake=%s now=%s\n",material[i].name,material[i].path,material[i].sha,h);die("material identity changed");}}}
+/* name@SHA256=/absolute/path binds a previously measured regular file.
+   The legacy name=path link form snapshots its resolved regular target. */
+static void material_matches(const Material *m,const char *reason){
+ struct stat st;char h[65];errno=0;
+ if(lstat(m->path,&st)||!S_ISREG(st.st_mode)){
+  fprintf(stderr,"run-batch: material %s target=%s no longer a regular file\n",m->name,m->path);die(reason);
+ }
+ digest(m->path,h);
+ if(!tx_eqz(h,m->sha)){
+  fprintf(stderr,"run-batch: material %s target=%s sha256 expected=%s now=%s\n",m->name,m->path,m->sha,h);die(reason);
+ }
+}
+static void link_material(Material *m,const char *given){
+ struct stat st;errno=0;
+ if(!realpath(given,m->path)){if(errno==ELOOP)die("material link loop");if(errno==ENOENT)die("material link dangling");die("material link unresolved");}
+ if(lstat(m->path,&st))die("material link target stat");
+ if(!S_ISREG(st.st_mode))die("material link target kind");
+ digest(m->path,m->sha);
+ fprintf(stderr,"run-batch: material %s link=%s target=%s sha256=%s\n",m->name,given,m->path,m->sha);
+}
+static void materials_unchanged(void){
+ for(int i=0;i<nmaterial;i++)if(material[i].sha[0])material_matches(&material[i],"material identity changed");
+}
 static void parse_materials(void){const char *at=selected.materials;tp_material_decl d;int rc;while((rc=tp_material_next(&at,&d))>0){if(nmaterial==TP_BATCH_MATERIAL_CAP)die("batch-material-capacity");Material *m=&material[nmaterial];copy(m->name,sizeof m->name,d.name);m->kind=d.kind;nmaterial++;}if(rc<0)die("material inventory");}
-static void supplied(int argc,char **argv){if(argc-4!=nmaterial)die("material argument count");for(int i=4;i<argc;i++){char *eq=strchr(argv[i],'=');if(!eq||eq==argv[i]||!eq[1]||strchr(eq+1,'='))die("material assignment");size_t n=(size_t)(eq-argv[i]);int found=-1;for(int j=0;j<nmaterial;j++)if(strlen(material[j].name)==n&&!memcmp(material[j].name,argv[i],n)){found=j;break;}if(found<0||material[found].supplied)die("unknown or duplicate material");Material *m=material+found;if(!tp_material_value(m->kind,eq+1))die("material typed value");if(m->kind==2)copy(m->path,sizeof m->path,eq+1);else{struct stat st;errno=0;if(lstat(eq+1,&st))die(errno==ENOENT?"material path absent":"material path stat");if(S_ISLNK(st.st_mode))link_material(m,eq+1);else{if(!S_ISREG(st.st_mode)&&!S_ISDIR(st.st_mode))die("material path kind");if(!realpath(eq+1,m->path)||!tx_eqz(eq+1, m->path))die("material canonical path");}}m->supplied=1;}for(int i=0;i<nmaterial;i++)if(!material[i].supplied)die("missing material");}
+static void supplied(int argc,char **argv){
+ if(argc-4!=nmaterial)die("material argument count");
+ for(int i=4;i<argc;i++){
+  const char *arg=argv[i],*eq=strchr(arg,'=');
+  if(!eq||eq==arg||!eq[1]||strchr(eq+1,'='))die("material assignment");
+  const char *pin=memchr(arg,'@',(size_t)(eq-arg));
+  size_t n=(size_t)((pin?pin:eq)-arg);
+  Material *m=0;
+  for(int j=0;j<nmaterial;j++)if(tx_same(arg,n,material[j].name,strlen(material[j].name))){m=&material[j];break;}
+  if(!m||m->supplied)die("unknown or duplicate material");
+  const char *value=eq+1;
+  if(!tp_material_value(m->kind,value))die("material typed value");
+  if(pin){
+   if(m->kind!=1||eq-pin!=65)die("material expected sha256");
+   memcpy(m->sha,pin+1,64);m->sha[64]=0;
+   if(!tp_material_value(2,m->sha))die("material expected sha256");
+  }
+  if(m->kind==2)copy(m->path,sizeof m->path,value);
+  else{
+   struct stat st;errno=0;
+   if(lstat(value,&st))die(errno==ENOENT?"material path absent":"material path stat");
+   if(!pin&&S_ISLNK(st.st_mode))link_material(m,value);
+   else{
+    if(!S_ISREG(st.st_mode)&&(pin||!S_ISDIR(st.st_mode)))die("material path kind");
+    if(!realpath(value,m->path)||!tx_eqz(value,m->path))die("material canonical path");
+    if(pin)material_matches(m,"material sha256 mismatch");
+   }
+  }
+  m->supplied=1;
+ }
+}
 /* {candidate-root}: the tested product root (ROOT/unisacc.com is the product under test): the --candidate directory
    when given, else the repo root.  {root} always stays the repo root.  tests/batch-product-inputs.tsv requires an id row. */
 static const char *binding(const char *s,size_t n,int *path_ok,void *ctx){
@@ -275,7 +322,7 @@ int main(int argc,char **argv){
  /* The after-hash waits for the reap: an orphan that outlived its tree could still be writing the
     product, and hashing before it is gone would read a half-written member as "unchanged". The
     batch's budget also gives back two seconds so the hash and the reap fit inside the window. */
- product_digest(root,after);link_materials_unchanged();
+ product_digest(root,after);materials_unchanged();
  if(result.outn)fwrite(result.out,1,result.outn,stdout);if(result.errn)fwrite(result.err,1,result.errn,stderr);
  int markers=0,passes=0;
  if(!transport)bc_observe(result.out,result.outn,selected.expect+4,&markers,&passes);
