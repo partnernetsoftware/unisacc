@@ -21,8 +21,18 @@
 
 #pragma cx use text.fmt
 /* Bounded copy and append into a char array destination (sizeof of the array is the capacity). */
-#define cpyb(d, s) tx_snprintf((d), sizeof(d), "%s", (s))
-#define catb(d, s) tx_snprintf((d) + strlen(d), sizeof(d) - strlen(d), "%s", (s))
+/* Every formatted write is checked: a result of CAP or more (or negative) means truncation and is a gap. */
+static void gap(int code, const char *detail);
+static int snp(char *dst, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = tx_vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= cap) { gap(22, "formatted text truncated"); return 1; }
+    return 0;
+}
+#define cpyb(d, s) snp((d), sizeof(d), "%s", (s))
+#define catb(d, s) snp((d) + strlen(d), sizeof(d) - strlen(d), "%s", (s))
 static const char *TARGETS_ADM[6] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
 static const char *TARGETS_MEAS[6] = {"lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"};
 static const char *TAPE_COLS[6] = {"lnx_x86_64", "lnx_arm64", "osx_x86_64", "osx_arm64", "win_x86_64", "win_arm64"};
@@ -35,7 +45,7 @@ static const char *CODE_NAME[NCODE] = {
     "table-unreadable", "table-empty", "bad-columns", "slice-dup", "slice-nonterminal",
     "adm-missing", "adm-dup", "adm-extra", "adm-target", "adm-nonterminal", "adm-unmeasured",
     "tape-dup", "tape-identity-root-key", "tape-identity-file", "tape-target-incomplete", "tape-nonterminal",
-    "measure-targets", "measure-verdict", "measure-identity", "identity-not-supplied", "slice-key", "tape-unit", "", ""};
+    "measure-targets", "measure-verdict", "measure-identity", "identity-not-supplied", "slice-key", "tape-unit", "truncated", ""};
 static long g_code[NCODE];
 static long g_gaps;
 static int g_quiet;
@@ -91,7 +101,7 @@ static int is_hex64(const char *s) {
 }
 
 static void joinp(char *out, long cap, const char *root, const char *rel) {
-    tx_snprintf(out, (size_t)cap, "%s/%s", root, rel);
+    snp(out, (size_t)cap, "%s/%s", root, rel);
 }
 
 static char *open_table(const char *root, const char *rel) {
@@ -122,7 +132,7 @@ static void check_slice(const char *root) {
         cpyb(g_keys[g_nkeys++], f[0]);
         const char *o = f[7];
         if (!(!strcmp(o, "-") || !strcmp(o, "留切片") || !strcmp(o, "迁表") || !strcmp(o, "迁VM字节码") || !strcmp(o, "按规则"))) {
-            char d[200]; tx_snprintf(d, sizeof d, "%s override=%s", f[0], o); gap(4, d);
+            char d[200]; snp(d, sizeof d, "%s override=%s", f[0], o); gap(4, d);
         }
     }
     if (g_slice_rows == 0) gap(1, "slice-units.tsv");
@@ -149,17 +159,17 @@ static void check_adm(const char *root) {
         if (ui < 0) { gap(7, f[0]); continue; }
         int t = -1;
         for (int i = 0; i < 6; i++) if (!strcmp(f[1], TARGETS_ADM[i])) t = i;
-        if (t < 0) { char d[200]; tx_snprintf(d, sizeof d, "%s target=%s", f[0], f[1]); gap(8, d); continue; }
-        if (seen[ui][t]++) { char d[200]; tx_snprintf(d, sizeof d, "%s %s", f[0], f[1]); gap(6, d); continue; }
+        if (t < 0) { char d[200]; snp(d, sizeof d, "%s target=%s", f[0], f[1]); gap(8, d); continue; }
+        if (seen[ui][t]++) { char d[200]; snp(d, sizeof d, "%s %s", f[0], f[1]); gap(6, d); continue; }
         const char *v = f[17];
-        char d[200]; tx_snprintf(d, sizeof d, "%s %s verdict=%s", f[0], f[1], v);
+        char d[200]; snp(d, sizeof d, "%s %s verdict=%s", f[0], f[1], v);
         if (strcmp(v, "ADMIT") && strcmp(v, "VETO")) { gap(9, d); continue; }
         if (!strcmp(v, "ADMIT") && (!strcmp(f[5], "UNMEASURED") || !strcmp(f[9], "UNMEASURED") || !strcmp(f[3], "UNMEASURED"))) gap(10, d);
     }
     if (g_adm_rows == 0) gap(1, "migration-admission.tsv");
     for (int u = 0; u < g_nkeys; u++)
         for (int t = 0; t < 6; t++)
-            if (!seen[u][t]) { char d[200]; tx_snprintf(d, sizeof d, "%s %s", g_keys[u], TARGETS_ADM[t]); gap(5, d); }
+            if (!seen[u][t]) { char d[200]; snp(d, sizeof d, "%s %s", g_keys[u], TARGETS_ADM[t]); gap(5, d); }
     free(buf);
 }
 
@@ -197,12 +207,12 @@ static void check_tape(const char *root) {
         if (dup) { gap(11, f[0]); continue; }
         if (ns < 64 && strlen(f[0]) < 64) cpyb(seen_u[ns++], f[0]);
         if (!f[0][0]) gap(21, "empty unit");
-        if (key_index(f[1]) < 0) { tx_snprintf(d, sizeof d, "%s root_key=%s not in slice-units", f[0], f[1]); gap(12, d); }
-        if (!file_exists(root, f[2])) { tx_snprintf(d, sizeof d, "%s m1_source=%s", f[0], f[2]); gap(13, d); }
-        if (!file_exists(root, f[3])) { tx_snprintf(d, sizeof d, "%s guest_source=%s", f[0], f[3]); gap(13, d); }
+        if (key_index(f[1]) < 0) { snp(d, sizeof d, "%s root_key=%s not in slice-units", f[0], f[1]); gap(12, d); }
+        if (!file_exists(root, f[2])) { snp(d, sizeof d, "%s m1_source=%s", f[0], f[2]); gap(13, d); }
+        if (!file_exists(root, f[3])) { snp(d, sizeof d, "%s guest_source=%s", f[0], f[3]); gap(13, d); }
         for (int t = 0; t < 6; t++) {
             const char *s = f[col[t]];
-            tx_snprintf(d, sizeof d, "%s %s state=%s", f[0], TAPE_COLS[t], s);
+            snp(d, sizeof d, "%s %s state=%s", f[0], TAPE_COLS[t], s);
             if (!strcmp(s, "S2") || !strcmp(s, "S3")) continue;
             if (!strcmp(s, "not-wired") || !s[0] || !strcmp(s, "-")) gap(14, d); else gap(15, d);
         }
@@ -226,18 +236,18 @@ static void check_measure(const char *root, const char *want_sha) {
         if (nf < 10) { gap(2, "executor-measure row"); continue; }
         int t = -1;
         for (int i = 0; i < 6; i++) if (!strcmp(f[0], TARGETS_MEAS[i])) t = i;
-        if (t < 0) { tx_snprintf(d, sizeof d, "target=%s", f[0]); gap(16, d); continue; }
-        if (seen[t]++) { tx_snprintf(d, sizeof d, "duplicate target=%s", f[0]); gap(16, d); continue; }
-        if (strcmp(f[4], "PASS")) { tx_snprintf(d, sizeof d, "%s verdict=%s", f[0], f[4]); gap(17, d); }
-        if (!is_hex64(f[1])) { tx_snprintf(d, sizeof d, "%s tape_sha256 malformed", f[0]); gap(18, d); }
-        else if (want_sha && strcmp(f[1], want_sha)) { tx_snprintf(d, sizeof d, "%s tape_sha256 != candidate", f[0]); gap(18, d); }
-        if (!sha0[0]) { tx_snprintf(sha0, sizeof sha0, "%s", f[1]); tx_snprintf(commit0, sizeof commit0, "%s", f[7]); }
+        if (t < 0) { snp(d, sizeof d, "target=%s", f[0]); gap(16, d); continue; }
+        if (seen[t]++) { snp(d, sizeof d, "duplicate target=%s", f[0]); gap(16, d); continue; }
+        if (strcmp(f[4], "PASS")) { snp(d, sizeof d, "%s verdict=%s", f[0], f[4]); gap(17, d); }
+        if (!is_hex64(f[1])) { snp(d, sizeof d, "%s tape_sha256 malformed", f[0]); gap(18, d); }
+        else if (want_sha && strcmp(f[1], want_sha)) { snp(d, sizeof d, "%s tape_sha256 != candidate", f[0]); gap(18, d); }
+        if (!sha0[0]) { snp(sha0, sizeof sha0, "%s", f[1]); snp(commit0, sizeof commit0, "%s", f[7]); }
         else {
-            if (strcmp(sha0, f[1])) { tx_snprintf(d, sizeof d, "%s tape_sha256 differs between rows", f[0]); gap(18, d); }
-            if (strcmp(commit0, f[7])) { tx_snprintf(d, sizeof d, "%s source_commit differs between rows", f[0]); gap(18, d); }
+            if (strcmp(sha0, f[1])) { snp(d, sizeof d, "%s tape_sha256 differs between rows", f[0]); gap(18, d); }
+            if (strcmp(commit0, f[7])) { snp(d, sizeof d, "%s source_commit differs between rows", f[0]); gap(18, d); }
         }
     }
-    for (int t = 0; t < 6; t++) if (!seen[t]) { char d[100]; tx_snprintf(d, sizeof d, "missing target=%s", TARGETS_MEAS[t]); gap(16, d); }
+    for (int t = 0; t < 6; t++) if (!seen[t]) { char d[100]; snp(d, sizeof d, "missing target=%s", TARGETS_MEAS[t]); gap(16, d); }
     free(buf);
 }
 
@@ -279,7 +289,9 @@ static void rm(const char *root, const char *rel) {
 
 enum { M_NONE, M_NOSLICE, M_EMPTYSLICE, M_SLICEDUP, M_SLICENT, M_ADMDROP, M_ADMDUP, M_ADMPEND, M_ADMEXTRA, M_ADMUNMEAS,
        M_ADMTARGET, M_ADMCOLS, M_TAPEDUP, M_TAPEROOT, M_TAPEFILE, M_TAPENW, M_TAPEBAD, M_MEAS5, M_MEASFAIL, M_MEASSHA,
-       M_MEASCOMMIT, M_NOMEAS, M_NOTAPE, M_NOADM, M_ADMT_ALL };
+       M_MEASCOMMIT, M_NOMEAS, M_NOTAPE, M_NOADM, M_ADMT_ALL, M_TAPELONG };
+/* 200 'x': a root_key this long overflows the 200-byte detail buffer of the tape-units row check. */
+static const char LONGKEY[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
 static const char *UNITS[3] = {"a.o", "b.o", "c.o"};
 
@@ -293,18 +305,18 @@ static void build(const char *root, int mut) {
     rm(root, "exec/facts/tape-units.tsv");
     rm(root, "build/executor-measure.tsv");
     put(root, "src/m1.cx", "x\n"); put(root, "g/guest.cx", "x\n");
-    tx_snprintf(buf, sizeof buf, "# key\tsource\tmodule\tuses\tlines\theap\trecursive\toverride\tnote\n");
+    snp(buf, sizeof buf, "# key\tsource\tmodule\tuses\tlines\theap\trecursive\toverride\tnote\n");
     for (int u = 0; u < 3; u++) {
         const char *ov = u == 0 ? "-" : (u == 1 ? "留切片" : "迁表");
         if (mut == M_SLICENT && u == 2) ov = "先拆分后迁";
-        tx_snprintf(line, sizeof line, "%s\ts.cx\tmod\t-\t1\t0\t0\t%s\tn\n", UNITS[u], ov);
+        snp(line, sizeof line, "%s\ts.cx\tmod\t-\t1\t0\t0\t%s\tn\n", UNITS[u], ov);
         catb(buf, line);
     }
     if (mut == M_SLICEDUP) catb(buf, "a.o\ts.cx\tmod\t-\t1\t0\t0\t-\tn\n");
-    if (mut == M_EMPTYSLICE) tx_snprintf(buf, sizeof buf, "# key\tsource\n");
+    if (mut == M_EMPTYSLICE) snp(buf, sizeof buf, "# key\tsource\n");
     if (mut != M_NOSLICE) put(root, "exec/facts/nn-migration-baseline/slice-units.tsv", buf);
 
-    tx_snprintf(buf, sizeof buf, "unit\ttarget\tdest_class\tgolden_kind\tgolden_cases\tgolden_pass\tpath\tcalls_per_run\tsteps_per_call\tcost_us_per_run\tbudget_us\tbridge_shape\tblockers_n\tsource_kind\tlive_bytes\tobj_bytes\tsize_delta\tverdict\tveto_reason\tgen_friendly\tentries_n\n");
+    snp(buf, sizeof buf, "unit\ttarget\tdest_class\tgolden_kind\tgolden_cases\tgolden_pass\tpath\tcalls_per_run\tsteps_per_call\tcost_us_per_run\tbudget_us\tbridge_shape\tblockers_n\tsource_kind\tlive_bytes\tobj_bytes\tsize_delta\tverdict\tveto_reason\tgen_friendly\tentries_n\n");
     for (int u = 0; u < 3; u++) for (int t = 0; t < 6; t++) {
         const char *verdict = (u == 1) ? "VETO" : "ADMIT";
         const char *gp = "1";
@@ -314,28 +326,28 @@ static void build(const char *root, int mut) {
         if (mut == M_ADMPEND && u == 2 && t == 3) verdict = "PENDING";
         if (mut == M_ADMUNMEAS && u == 0 && t == 1) gp = "UNMEASURED";
         if (mut == M_ADMTARGET && u == 0 && t == 2) target = "lnx/riscv64";
-        tx_snprintf(line, sizeof line, "%s\t%s\ttape VM\tg\t1\t%s\thot\t1\t1\t1\t1\tb\t0\ts\t1\t1\t0\t%s\t-\tno\t1\n", UNITS[u], target, gp, verdict);
-        if (mut == M_ADMCOLS && u == 1 && t == 1) tx_snprintf(line, sizeof line, "b.o\t%s\tshort\n", target);
+        snp(line, sizeof line, "%s\t%s\ttape VM\tg\t1\t%s\thot\t1\t1\t1\t1\tb\t0\ts\t1\t1\t0\t%s\t-\tno\t1\n", UNITS[u], target, gp, verdict);
+        if (mut == M_ADMCOLS && u == 1 && t == 1) snp(line, sizeof line, "b.o\t%s\tshort\n", target);
         catb(buf, line);
         if (mut == M_ADMDUP && u == 0 && t == 3) catb(buf, line);
     }
     if (mut == M_ADMEXTRA) catb(buf, "zz.o\tlnx/x86_64\ttape VM\tg\t1\t1\thot\t1\t1\t1\t1\tb\t0\ts\t1\t1\t0\tADMIT\t-\tno\t1\n");
     if (mut != M_NOADM) put(root, "exec/facts/nn-migration-baseline/migration-admission.tsv", buf);
 
-    tx_snprintf(buf, sizeof buf, "unit\troot_key\tm1_source\tguest_source\tabi_tag\tguest_sym\tmax_ret\tbudget\trefuse_tag\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\n");
-    tx_snprintf(line, sizeof line, "ta\t%s\tsrc/m1.cx\t%s\tT\tmain\t1\t1\tR\tS3\tS3\tS2\tS2\tS2\t%s\n",
-             mut == M_TAPEROOT ? "nokey.o" : "a.o", mut == M_TAPEFILE ? "g/missing.cx" : "g/guest.cx",
+    snp(buf, sizeof buf, "unit\troot_key\tm1_source\tguest_source\tabi_tag\tguest_sym\tmax_ret\tbudget\trefuse_tag\tlnx_x86_64\tlnx_arm64\tosx_x86_64\tosx_arm64\twin_x86_64\twin_arm64\n");
+    snp(line, sizeof line, "ta\t%s\tsrc/m1.cx\t%s\tT\tmain\t1\t1\tR\tS3\tS3\tS2\tS2\tS2\t%s\n",
+             mut == M_TAPEROOT ? "nokey.o" : (mut == M_TAPELONG ? LONGKEY : "a.o"), mut == M_TAPEFILE ? "g/missing.cx" : "g/guest.cx",
              mut == M_TAPENW ? "not-wired" : (mut == M_TAPEBAD ? "S9" : "S2"));
     catb(buf, line);
-    tx_snprintf(line, sizeof line, "tb\tc.o\tsrc/m1.cx\tg/guest.cx\tT\tmain\t1\t1\tR\tS2\tS2\tS2\tS2\tS2\tS2\n");
+    snp(line, sizeof line, "tb\tc.o\tsrc/m1.cx\tg/guest.cx\tT\tmain\t1\t1\tR\tS2\tS2\tS2\tS2\tS2\tS2\n");
     catb(buf, line);
     if (mut == M_TAPEDUP) catb(buf, line);
     if (mut != M_NOTAPE) put(root, "exec/facts/tape-units.tsv", buf);
 
-    tx_snprintf(buf, sizeof buf, "target\ttape_sha256\tci_run_id\tworkflow\tverdict\tmeasured_at\tworkflow_head_sha\tsource_commit\tfreeze_base\ttools_commit\tnote\n");
+    snp(buf, sizeof buf, "target\ttape_sha256\tci_run_id\tworkflow\tverdict\tmeasured_at\tworkflow_head_sha\tsource_commit\tfreeze_base\ttools_commit\tnote\n");
     for (int t = 0; t < 6; t++) {
         if (mut == M_MEAS5 && t == 5) continue;
-        tx_snprintf(line, sizeof line, "%s\t%s\t1\tw.yml\t%s\t2026-12-04T00:00:00Z\th\t%s\tf\ttc\tn\n", TARGETS_MEAS[t],
+        snp(line, sizeof line, "%s\t%s\t1\tw.yml\t%s\t2026-12-04T00:00:00Z\th\t%s\tf\ttc\tn\n", TARGETS_MEAS[t],
                  (mut == M_MEASSHA && t == 2) ? FSHA2 : FSHA, (mut == M_MEASFAIL && t == 1) ? "FAIL" : "PASS",
                  (mut == M_MEASCOMMIT && t == 3) ? "cc2" : "cc1");
         catb(buf, line);
@@ -389,7 +401,7 @@ static int policy_sound(char *text) {
 static int policy_text(const char *s) {
     char *c = malloc(strlen(s) + 2);
     if (!c) return 0;
-    tx_snprintf(c, strlen(s) + 2, "%s", s);
+    snp(c, strlen(s) + 2, "%s", s);
     int r = policy_sound(c);
     free(c);
     return r;
@@ -399,7 +411,7 @@ static int self_test(void) {
     const char *tmp = getenv("TMPDIR");
     char root[1000];
     if (!tmp || !tmp[0]) tmp = "/tmp";
-    tx_snprintf(root, sizeof root, "%s/v01x-exit-st-%ld", tmp, (long)getpid());
+    snp(root, sizeof root, "%s/v01x-exit-st-%ld", tmp, (long)getpid());
     if (mkdir(root, 0700) != 0) { printf("FAIL\tfixture-root-unavailable\n"); return 2; }
     g_quiet = 1;
     static struct mcase cases[] = {
@@ -410,7 +422,7 @@ static int self_test(void) {
         {M_TAPEDUP, "tape-duplicate-unit", 11}, {M_TAPEROOT, "tape-root-key-not-in-slice", 12}, {M_TAPEFILE, "tape-source-file-missing", 13},
         {M_TAPENW, "tape-target-not-wired", 14}, {M_TAPEBAD, "tape-state-unknown", 15}, {M_MEAS5, "measure-five-targets", 16},
         {M_MEASFAIL, "measure-verdict-fail", 17}, {M_MEASSHA, "measure-sha-differs", 18}, {M_MEASCOMMIT, "measure-commit-differs", 18},
-        {M_NOMEAS, "missing-measure-table", 0}, {M_NOTAPE, "missing-tape-table", 0}, {M_NOADM, "missing-admission-table", 0},
+        {M_TAPELONG, "tape-detail-truncated", 22}, {M_NOMEAS, "missing-measure-table", 0}, {M_NOTAPE, "missing-tape-table", 0}, {M_NOADM, "missing-admission-table", 0},
     };
     build(root, M_NONE);
     long g = run_gate(root, FSHA);
@@ -421,7 +433,7 @@ static int self_test(void) {
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
         build(root, cases[i].m);
         g = run_gate(root, FSHA);
-        char nm[160]; tx_snprintf(nm, sizeof nm, "mutation-%s-red-with-%s", cases[i].name, CODE_NAME[cases[i].code]);
+        char nm[160]; snp(nm, sizeof nm, "mutation-%s-red-with-%s", cases[i].name, CODE_NAME[cases[i].code]);
         ck(g > 0 && g_code[cases[i].code] > 0, nm);
     }
     build(root, M_NONE);
@@ -432,8 +444,8 @@ static int self_test(void) {
         const char *ok = "check-v01x-exit-selftest\tIMPLEMENTED\tinterfaces\ttools/check-v01x-exit.cx\tSOURCE\tlnx/x86_64\t85\t-\ttools/check-v01x-exit.cx\t--self-test\tx\trc0:X\tproduct\tcommit\n";
         const char *red = "check-v01x-exit\tIMPLEMENTED\tinterfaces\ttools/check-v01x-exit.cx\tSOURCE\tlnx/x86_64\t85\t-\ttools/check-v01x-exit.cx\t--tape-sha;x\tx\trc0:X\tproduct\tdaily\n";
         const char *dash = "check-v01x-exit-selftest\tIMPLEMENTED\tinterfaces\ttools/check-v01x-exit.cx\tSOURCE\tlnx/x86_64\t85\t-\ttools/check-v01x-exit.cx\t-\tx\trc0:X\tproduct\tcommit\n";
-        char two[1200]; tx_snprintf(two, sizeof two, "%s%s", ok, red);
-        char twice[1200]; tx_snprintf(twice, sizeof twice, "%s%s", ok, ok);
+        char two[1200]; snp(two, sizeof two, "%s%s", ok, red);
+        char twice[1200]; snp(twice, sizeof twice, "%s%s", ok, ok);
         ck(policy_text(ok) == 1, "policy-guard-accepts-single-selftest-row");
         ck(policy_text("") == 0, "policy-guard-rejects-no-row");
         ck(policy_text(red) == 0 && policy_text(dash) == 0, "policy-guard-rejects-red-gate-or-argless-row");
