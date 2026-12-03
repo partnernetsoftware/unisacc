@@ -33,7 +33,7 @@
  *           under tools/bound; whole stage capped at 280 s); the constructor is the bare native slice
  *   kern    tools/kernel-route.cx on TREE (foreground, bound 85 s, runs beside the background entry step): the
  *           x86_64 kernel assembled from the tree's exec/c/asm, including the generated native translation .inc
- *   hdr     p3-explode cxdev/pkg.bin, swap TREE/include/{cx-flat.h,stdio.h,stdlib.h} into the hdr resources and the kern
+ *   hdr     p3-explode cxdev/pkg.bin, swap the carried cx-flat.h, stdio.h, stdlib.h and string.h, and the kern
  *           kernel into resource kernel/x86_64 (stored, method 0; F record, payload sha and packlen recomputed here),
  *           p3-implode -> pkg-hdr.bin.  Then one read-only line  DEV_NATIVE registered=N matching=M stale=K  from
  *           tools/native-inc.cx --verify on the nets package: stale models are translated from older nets and run
@@ -240,13 +240,27 @@ static int bg(const char *step, const char *cmd, int cap_s, const char *id, int 
     }
 }
 
-/* hdr step: explode PKG, swap the three headers as stored resources, recompute F/sha/packlen, implode */
+static const char *const hdr_overlay[] = {"cx-flat.h", "stdio.h", "stdlib.h", "string.h"};
+enum { HDR_OVERLAY_N = sizeof hdr_overlay / sizeof hdr_overlay[0] };
+
+static void hdr_identity(const char *pkg_sha, char *id, size_t cap) {
+    if (cx_fmt(id, cap, "hdr:%.16s", pkg_sha)) die("fmt", 0);
+    for (int k = 0; k < HDR_OVERLAY_N; k++) {
+        char p[PW], rel[80], sha[65];
+        if (cx_fmt(rel, sizeof rel, "include/%s", hdr_overlay[k])) die("fmt", 0);
+        pj(p, tree, rel);
+        if (file_sha(p, sha)) die("header-unreadable", p);
+        size_t used = strlen(id);
+        if (cx_fmt(id + used, cap - used, ":%.16s", sha)) die("fmt", 0);
+    }
+}
+
+/* Replace carried resources and recompute F records, SHA and packlen. */
 static int kernel_hit;   /* set by swap_headers: 1 when the kernel/x86_64 resource was replaced */
 static char pkgk[PW];    /* OUT/pkg-hk.bin: pkg-hdr.bin with the tree kernel; the product's side package when the tree has kernel sources */
 static const char *pkgf; /* the package the launcher and the seal use: pkgk, else pkgh */
 static int swap_headers(const char *pkg, const char *dst, const char *kernel) {
-    static const char *H[3] = {"cx-flat.h", "stdio.h", "stdlib.h"};
-    char dir[PW], mf[PW], p[PW], ex[PW], im[PW], com[PW]; size_t n, i, a; char *m; np_buf o = {0}; int hit[3] = {0, 0, 0}, khit = 0, k; long long delta = 0, packlen = -1;
+    char dir[PW], mf[PW], p[PW], ex[PW], im[PW], com[PW]; size_t n, i, a; char *m; np_buf o = {0}; int hit[HDR_OVERLAY_N] = {0}, khit = 0, k; long long delta = 0, packlen = -1;
     pj(dir, out, "p3x"); pj(com, tree, "unisacc.com"); pj(ex, tree, "tools/p3-explode.cx"); pj(im, tree, "tools/p3-implode.cx"); /* lint:allow R1-product the tree's launcher is the bootstrap compiler of this step */
     { char *av[] = {"rm", "-rf", "--", dir, 0}; if (fg("hdr-clean", av, out, 30)) return 1; }
     { char *av[] = {"sh", com, ex, "--", (char *)pkg, dir, 0}; if (fg("hdr-explode", av, tree, 55)) return 1; }
@@ -265,8 +279,8 @@ static int swap_headers(const char *pkg, const char *dst, const char *kernel) {
             pj(p, dir, f[2]); if (!(kb = cx_read(p, &kn))) die("key-unreadable", f[2]);
             if (kn >= sizeof key) kn = sizeof key - 1;
             if (mm_copy(key, (long)sizeof key, kb, (long)kn)) die("copy-bound", 0); key[kn] = 0; free(kb);
-            for (k = 0; k < 3; k++) { if (cx_fmt(want, sizeof want, "hdr/%s", H[k])) die("fmt", 0); if (kn == strlen(want) + 1 && !key[0] && !memcmp(key + 1, want, kn - 1)) break; }   /* key bytes: NUL, then the name */
-            if (k == 3 && kernel && kn == 14 && !key[0] && !memcmp(key + 1, "kernel/x86_64", 13)) {   /* the tree-built kernel replaces the installed one */
+            for (k = 0; k < HDR_OVERLAY_N; k++) { if (cx_fmt(want, sizeof want, "hdr/%s", hdr_overlay[k])) die("fmt", 0); if (kn == strlen(want) + 1 && !key[0] && !memcmp(key + 1, want, kn - 1)) break; } /* key bytes: NUL, then the name */
+            if (k == HDR_OVERLAY_N && kernel && kn == 14 && !key[0] && !memcmp(key + 1, "kernel/x86_64", 13)) {
                 long long nlen, stored; char nf_line[200], h[65]; size_t hn; char *hb;
                 if (sscanf(f[1], "F %lld %lld", &nlen, &stored) != 2) die("manifest-F-record", f[1]);
                 if (!(hb = cx_read(kernel, &hn)) || hn < 8 || memcmp(hb, "UNIKERN1", 8)) die("kernel-unreadable-or-not-UNIKERN1", kernel);
@@ -278,10 +292,10 @@ static int swap_headers(const char *pkg, const char *dst, const char *kernel) {
                 np_puts(&o, "\t"); np_puts(&o, f[4]); np_puts(&o, "\t"); np_puts(&o, h); np_puts(&o, "\n");
                 khit++; continue;
             }
-            if (k < 3) {
+            if (k < HDR_OVERLAY_N) {
                 long long nlen, stored; char src[PW], rel[80], nf_line[200], h[65]; size_t hn; char *hb;
                 if (sscanf(f[1], "F %lld %lld", &nlen, &stored) != 2) die("manifest-F-record", f[1]);
-                if (cx_fmt(rel, sizeof rel, "include/%s", H[k])) die("fmt", 0);
+                if (cx_fmt(rel, sizeof rel, "include/%s", hdr_overlay[k])) die("fmt", 0);
                 pj(src, tree, rel); if (!(hb = cx_read(src, &hn))) die("header-unreadable", src);
                 pj(p, dir, f[4]); if (cx_write(p, hb, hn)) die("write", p);
                 cx_sha256_hex(hb, hn, h); free(hb);
@@ -301,7 +315,7 @@ static int swap_headers(const char *pkg, const char *dst, const char *kernel) {
         np_put(&o, m + a, e - a); if (i < n) np_put(&o, "\n", 1);
     }
     free(m);
-    for (k = 0; k < 3; k++) if (hit[k] != 1) die("hdr-resource-not-found-exactly-once", H[k]);
+    for (k = 0; k < HDR_OVERLAY_N; k++) if (hit[k] != 1) die("hdr-resource-not-found-exactly-once", hdr_overlay[k]);
     if (kernel && khit > 1) die("kernel-resource-found-twice", "kernel/x86_64");
     kernel_hit = khit;
     if (packlen < 0) die("manifest-packlen-missing", 0);
@@ -392,14 +406,11 @@ int main(int argc, char **argv) {
 
     /* --hdr-only PKG: just the header swap of PKG into OUT/pkg-hdr.bin (the light real path the check walks) */
     if (hdr_pkg[0]) {
-        char hid[400], a[65], b[65], c[65];
+        char hid[400];
         if (hdr_pkg[0] != '/' || status_only) die("--hdr-only ABS_PKG (not with --status)", 0);
         check_pending("reload", 0); check_pending("entry", 0);
         if (file_sha(hdr_pkg, h1)) die("package-unreadable", hdr_pkg);
-        pj(p, tree, "include/cx-flat.h"); if (file_sha(p, a)) die("header-unreadable", p);
-        pj(p, tree, "include/stdio.h"); if (file_sha(p, b)) die("header-unreadable", p);
-        pj(p, tree, "include/stdlib.h"); if (file_sha(p, c)) die("header-unreadable", p);
-        if (cx_fmt(hid, sizeof hid, "hdr:%.16s:%.16s:%.16s:%.16s", h1, a, b, c)) die("fmt", 0);
+        hdr_identity(h1, hid, sizeof hid);
         if (done("hdr", hid, pkgh)) printf("DEV_STEP\thdr\tSKIP\n");
         else { t0 = now_ms(); if (swap_headers(hdr_pkg, pkgh, 0)) fail("hdr"); seal_step("hdr", hid, pkgh, now_ms() - t0); }
         if (file_sha(pkgh, h3)) die("product-missing", pkgh);
@@ -456,7 +467,7 @@ int main(int argc, char **argv) {
         pend = bg("entry", cmd, 280, id, &rc); wait_s = w;
         if (!pend && rc) fail("entry");
     }
-    {   char hid[400], a[65], b[65], c[65], kid[400], kdir[PW], kfile[PW], kh[65], kd[65], krt[PW];
+    {   char hid[400], kid[400], kdir[PW], kfile[PW], kh[65], kd[65], krt[PW];
         /* kern: the kernel assembled from the tree (kernel-route, the tree's launcher as constructor like every other step),
            embedded into the side package by hdr below; without it the product would keep the installed kernel */
         int have_kernel = !kernel_id(kid, sizeof kid);
@@ -486,10 +497,7 @@ int main(int argc, char **argv) {
         }
         if (file_sha(kfile, kh)) die("kernel-missing", kfile);
         }
-        pj(p, tree, "include/cx-flat.h"); if (file_sha(p, a)) die("header-unreadable", p);
-        pj(p, tree, "include/stdio.h"); if (file_sha(p, b)) die("header-unreadable", p);
-        pj(p, tree, "include/stdlib.h"); if (file_sha(p, c)) die("header-unreadable", p);
-        if (cx_fmt(hid, sizeof hid, "hdr:%.16s:%.16s:%.16s:%.16s", h1, a, b, c)) die("fmt", 0);
+        hdr_identity(h1, hid, sizeof hid);
         if (done("hdr", hid, pkgh)) printf("DEV_STEP\thdr\tSKIP\n");
         else if (status_only) { printf("DEV_STEP\thdr\tTODO\n"); return 3; }
         else { t0 = now_ms(); if (swap_headers(pkg, pkgh, 0)) fail("hdr"); seal_step("hdr", hid, pkgh, now_ms() - t0); }

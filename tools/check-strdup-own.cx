@@ -1,0 +1,130 @@
+/* tools/check-strdup-own.cx -- strdup must allocate from the runtime's own heap on every host.
+ *
+ *   cx tools/check-strdup-own.cx -- [--product LAUNCHER] [--inc DIR]
+ * Defect (v0.1.19 crash2): on Linux/macOS include/string.h forwarded strdup to the host libc while free/realloc are the
+ * runtime's own allocator, so free(strdup(s)) and realloc(strdup(s), n) wrote out of bounds or crashed (132 call sites).
+ * The fix is the carried malloc+memcpy body for all hosts (exec/facts/libc99posix.tsv: strdup is cx-own).
+ * A fixture program duplicates strings of every length class 1..1 MiB (all powers of two and their +-1 neighbours), keeps
+ * guard allocations on both sides, then reallocs and frees the copy, and prints strdup-ok. It runs three ways:
+ *   (1) default -run, (2) -o OUT then OUT, (3) devfast plain (needs DF_PRODUCT/DF_CONTAINER: otherwise UNMEASURED, not PASS).
+ * Plus two source facts: string.h has no prototype-only strdup, and the facts row binds strdup as cx-own on all six cells.
+ * --inc DIR adds -I DIR to every compile (test a header tree before the product embedding it is rebuilt); the default
+ * tests the selected launcher's embedded headers. Prints CHECK_STRDUP_OWN<TAB>checks=N<TAB>failed=F<TAB>unmeasured=U. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use sysx.process
+#pragma cx use cxlib.ckrun
+
+static char dir[4096], src[4096], exe[4096], inc[4096];
+
+static const char fixture[] =
+    "int main(void) {\n"
+    "    long cases[64]; int nc = 0;\n"
+    "    for (long p = 1; p <= (1L << 20); p = p * 2) {\n"
+    "        if (p > 1) cases[nc++] = p - 1;\n"
+    "        cases[nc++] = p;\n"
+    "        if (p < (1L << 20)) cases[nc++] = p + 1;\n"
+    "    }\n"
+    "    cases[nc++] = 1000000;\n"
+    "    char *(*dup)(const char *) = strdup;\n"
+    "    for (int s = 0; s < nc; s++) {\n"
+    "        long n = cases[s];\n"
+    "        char *b = malloc(n + 1);\n"
+    "        char *g1 = malloc(24), *g2;\n"
+    "        for (long i = 0; i < n; i++) b[i] = 'a' + (i % 23);\n"
+    "        b[n] = 0;\n"
+    "        char *cp = s & 1 ? dup(b) : strdup(b);\n"
+    "        g2 = malloc(24);\n"
+    "        for (int i = 0; i < 24; i++) { g1[i] = 'G'; g2[i] = 'H'; }\n"
+    "        if (!cp || strlen(cp) != (size_t)n || strcmp(cp, b)) { printf(\"bad dup %ld\\n\", n); return 1; }\n"
+    "        for (long i = 0; i < n; i++) cp[i] = 'z';\n"
+    "        for (int i = 0; i < 24; i++) if (g1[i] != 'G' || g2[i] != 'H') { printf(\"guard overwritten %ld\\n\", n); return 1; }\n"
+    "        char *q = realloc(cp, n + 5000);\n"
+    "        if (!q || q[0] != 'z' || q[n - 1] != 'z' || q[n]) { printf(\"bad realloc %ld\\n\", n); return 1; }\n"
+    "        free(q); free(g1); free(g2); free(b);\n"
+    "        char *d = strdup(\"\"); if (!d || d[0]) { printf(\"bad empty\\n\"); return 1; } free(d);\n"
+    "    }\n"
+    "    printf(\"strdup-ok\\n\");\n"
+    "    return 0;\n"
+    "}\n";
+
+static int invokes(const char *const *argv, const char *const *env, np_result *r) {
+    char why[256];
+    return np_run(argv, 0, env, 20, r, why, sizeof why) || r->rc;
+}
+static int owns(int rc, np_result *r, const char *name) {
+    int ok = !rc && tx_contains(r->out, r->outn, "strdup-ok\n", 10);
+    if (!ok) sy_printf("STRDUP_DIAG\trc=%d\tstdout=%.200s\tstderr=%.200s\n", r->rc,
+                       r->out ? r->out : "", r->err ? r->err : "");
+    ckk_ok(ok, name);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    int bad = 0, unmeasured = 0, i;
+    int64_t n = 0;
+    unsigned char *tsv = 0, *hdr = 0;
+    const char *product = "./unisacc.com";
+    inc[0] = 0;
+    for (i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--inc") && i + 1 < argc) {
+            if (cx_fmt(inc, sizeof inc, "-I%s", argv[++i])) return 2;
+        } else if (tx_eqz(argv[i], "--product") && i + 1 < argc) {
+            product = argv[++i];
+        } else { sy_eprintf("usage: check-strdup-own [--product LAUNCHER] [--inc DIR]\n"); return 2; }
+    }
+    if (sy_mkdtemp(sy_tmpdir(), "strdup-own-", dir, sizeof dir)) return 2;
+    if (cx_fmt(src, sizeof src, "%s/fx.cx", dir) || cx_fmt(exe, sizeof exe, "%s/fx.out", dir)) return 2;
+    if (sy_write_file(src, fixture, (int64_t)sizeof fixture - 1, 0600)) return 2;
+
+    const char *run[8] = {"sh", product}, *build[8] = {"sh", product}, *image[] = {exe, 0};
+    int k = 2;
+    if (inc[0]) { run[k] = inc; build[k++] = inc; }
+    run[k] = src; run[k + 1] = "--";
+    build[k] = src; build[k + 1] = "-o"; build[k + 2] = exe;
+    np_result r = {0};
+    int rc = invokes(run, 0, &r);
+    owns(rc, &r, "embedded runtime owns strdup results during -run");
+    np_free(&r);
+    rc = invokes(build, 0, &r);
+    if (!rc) { np_free(&r); rc = invokes(image, 0, &r); }
+    owns(rc, &r, "written executable can realloc and free strdup results");
+    np_free(&r);
+
+    if (!sy_env("DF_PRODUCT") || !sy_env("DF_CONTAINER")) {
+        printf("UNMEASURED\tdevfast plain: DF_PRODUCT/DF_CONTAINER unset\n");
+        unmeasured++;
+    } else {
+        const char *fast[] = {"env", "-u", "UNISACC_BOUND_DEADLINE_MONO", "sh", product, "tools/devfast.cx", "--", src, 0};
+        char compiler[4140], flags[4140];
+        if (cx_fmt(compiler, sizeof compiler, "DF_COM=%s", product) ||
+            cx_fmt(flags, sizeof flags, "DF_FLAGS=%s", inc)) return 2;
+        const char *env[] = {"UNISACC_UNIT_PLAIN=1", compiler, flags, 0};
+        rc = invokes(fast, env, &r);
+        int ok = owns(rc, &r, "devfast plain: links and runs");
+        int plain = ok && !tx_contains(r.out, r.outn, "DEVFAST_FALLBACK", 16) &&
+                    !tx_contains(r.err, r.errn, "DEVFAST_FALLBACK", 16);
+        if (ok && !plain && r.errn) sy_write_all(2, r.err, r.errn);
+        ckk_ok(plain, "devfast plain: no fallback to a full compile");
+        np_free(&r);
+    }
+    {
+        static const char n_proto[] = "\nchar *strdup(const char *__u_s);";
+        static const char n_body[] = "static char *strdup(const char *__u_s) {";
+        static const char n_row[] = "\nstrdup\tchar *strdup(const char *)\tPOSIX strdup; body in include, not host export\tcx-own\t-\t-\t-\t-\t-\t-\n";
+        int rh = sy_read_file("include/string.h", &hdr, &n, 1 << 22);
+        ckk_ok(!rh && hdr && tx_find((const char *)hdr, (long)n, n_proto, tx_len(n_proto, 200)) < 0,
+               "string.h carries no prototype-only (host-forwarded) strdup");
+        ckk_ok(!rh && hdr && tx_find((const char *)hdr, (long)n, n_body, tx_len(n_body, 200)) >= 0, "string.h carries the strdup body");
+        rh = sy_read_file("exec/facts/libc99posix.tsv", &tsv, &n, 1 << 22);
+        ckk_ok(!rh && tsv && tx_find((const char *)tsv, (long)n, n_row, tx_len(n_row, 300)) >= 0,
+               "facts row: strdup is cx-own on all six cells");
+    }
+    free(hdr); free(tsv);
+    sy_unlink(src); sy_unlink(exe); sy_rmdir(dir);
+    ckk_okcount(&bad);
+    printf("CHECK_STRDUP_OWN\tchecks=%d\tfailed=%d\tunmeasured=%d\n", ckk_okcount(0), bad, unmeasured);
+    return bad ? 1 : 0;
+}
