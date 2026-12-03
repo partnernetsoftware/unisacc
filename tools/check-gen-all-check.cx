@@ -112,11 +112,21 @@ static int cgac_ready_image(char names[CGAC_READY_MATERIALS][128], const char *w
     return -1;
 }
 
+static char cgac_pass_log[CGAC_PW]; /* the shim keeps gen-all-check's real stdout here for the 47/47 assertion */
+/* pass: the precommit fixture's shim. gen-all-check may run on any --root (optionally --only NAME); every
+ * tool not in the sha-verified image list passes through to the real launcher unchanged. */
 static int cgac_ready_launcher(FILE *fp, const char *cwd, const char *gen, char **images,
-                               char names[CGAC_READY_MATERIALS][128], char *out) {
+                               char names[CGAC_READY_MATERIALS][128], char *out, int pass) {
     char cmd[CGAC_PW * 3];
     if (cx_fmt(cmd, sizeof cmd, "'%s' --root '%s' --list", gen, cwd) ||
         ckk_sh("check-gen-all-check", cmd, out, CGAC_OUT)) return -1;
+    if (pass)
+        fprintf(fp, "#!/bin/sh\ncase \"${1-}\" in\n"
+                    "tools/gen-all-check.cx) shift; [ \"${1-}\" = -- ] && [ \"${2-}\" = --root ] && [ -n \"${3-}\" ] && "
+                    "{ [ \"$#\" = 3 ] || { [ \"$#\" = 5 ] && [ \"$4\" = --only ]; }; } || exit 2; shift; "
+                    "'%s' \"$@\" >'%s'; r=$?; cat '%s'; exit \"$r\";;\n",
+                    gen, cgac_pass_log, cgac_pass_log);
+    else
     fprintf(fp, "#!/bin/sh\ncase \"${1-}\" in\n"
                 "tools/gen-all-check.cx) shift; [ \"$#\" = 3 ] && [ \"$1\" = -- ] && "
                 "[ \"$2\" = --root ] && [ \"$3\" = '%s' ] || exit 2; exec '%s' --root \"$3\";;\n",
@@ -134,7 +144,12 @@ static int cgac_ready_launcher(FILE *fp, const char *cwd, const char *gen, char 
                 cx_fmt(wanted, sizeof wanted, "%s-tool", id)) return -1;
             int i = cgac_ready_image(names, wanted);
             if (i < 0) return -1;
-            if (!strcmp(mode, "root"))
+            if (!strcmp(mode, "root") && pass)
+                /* precommit's facts node runs `facts-gen --check . pp-autoinc-gen`; no other extra argument is accepted */
+                fprintf(fp, "'%s') [ \"${2-}\" = -- ] && [ \"${3-}\" = --check ] && [ \"${4-}\" = . ] && "
+                            "{ [ \"$#\" = 4 ] || { [ \"$#\" = 5 ] && [ \"$5\" = pp-autoinc-gen ]; }; } || exit 2; shift 2; exec '%s' \"$@\";;\n",
+                        source, images[i]);
+            else if (!strcmp(mode, "root"))
                 fprintf(fp, "'%s') [ \"$#\" = 4 ] && [ \"$2\" = -- ] && [ \"$3\" = --check ] && [ \"$4\" = . ] || exit 2; exec '%s' --check .;;\n",
                         source, images[i]);
             else if (!strcmp(mode, "noarg"))
@@ -145,7 +160,8 @@ static int cgac_ready_launcher(FILE *fp, const char *cwd, const char *gen, char 
         }
         s = end+1;
     }
-    fputs("*) printf 'REFUSE prepared-generator-unlisted: %s\\n' \"${1-}\" >&2; exit 2;;\nesac\n", fp);
+    if (pass) fprintf(fp, "*) exec sh '%s/unisacc.com' \"$@\";;\nesac\n", cwd);
+    else fputs("*) printf 'REFUSE prepared-generator-unlisted: %s\\n' \"${1-}\" >&2; exit 2;;\nesac\n", fp);
     for (int i = 0; i < CGAC_READY_MATERIALS; i++) if (names[i][0]) return -1;
     return generators == CGAC_READY_MATERIALS-2 && !ferror(fp) ? 0 : -1;
 }
@@ -160,9 +176,35 @@ static int cgac_ready_prepared(const char *cwd, const char *work, const char *ca
         symlink(tools, dst)) return -1;
     FILE *fp = fopen(shim, "w");
     if (!fp) return -1;
-    int bad = cgac_ready_launcher(fp, cwd, images[gen], images, names, out);
+    int bad = cgac_ready_launcher(fp, cwd, images[gen], images, names, out, 0);
     if (fclose(fp) || bad) return -1;
     return cx_fmt(chain, cap, "cd '%s' && '%s' --repo '%s'", work, images[ch], cwd);
+}
+
+static int cgac_prepared_index(char names[CGAC_READY_MATERIALS][128], const char *want) {
+    for (int i = 0; i < CGAC_READY_MATERIALS; i++) if (!strcmp(names[i], want)) return i;
+    return -1;
+}
+
+/* --pass-gates with prepared images: the proof is verified (cgac_ready_paths), then the fixture's launcher is a
+ * shim: listed images run only their --check, gen-all-check runs only --root [--only], all else is the real launcher. */
+static int cgac_pass_prepared(const char *cwd, const char *work, const char *candidate, char **images,
+                              char *shim, size_t cap, int idx[4], char *out) {
+    char names[CGAC_READY_MATERIALS][128] = {{0}};
+    if (strchr(work, '\'') || cgac_ready_paths(cwd, candidate, images, names)) return -1;
+    idx[0] = cgac_prepared_index(names, "precommit-tool");
+    idx[1] = cgac_prepared_index(names, "facts-gen-tool");
+    idx[2] = cgac_prepared_index(names, "cx-flatten-tool");
+    idx[3] = cgac_prepared_index(names, "libc-decl-scan-tool");
+    int gen = cgac_ready_image(names, "gen-all-check-tool"), pre = idx[0];
+    if (gen < 0 || pre < 0 || idx[1] < 0 || idx[2] < 0 || idx[3] < 0) return -1;
+    names[pre][0] = 0;
+    if (cx_fmt(shim, cap, "%s/pass-shim-unisacc.com", work) ||
+        cx_fmt(cgac_pass_log, sizeof cgac_pass_log, "%s/pass-genall.out", work)) return -1;
+    FILE *fp = fopen(shim, "w");
+    if (!fp) return -1;
+    int bad = cgac_ready_launcher(fp, cwd, images[gen], images, names, out, 1);
+    return fclose(fp) || bad ? -1 : 0;
 }
 
 static int cgac_count_items(const char *list_out) {
@@ -278,15 +320,18 @@ static void cgac_neutralize_derive(const char *rep) {
     if (wrc != 0) cgac_abort("minirepo-derive-write");
 }
 
+static const char *cgac_launcher_override; /* --pass-gates prepared: the fixture's unisacc.com links to the shim */
 static void cgac_prep_minirepo(const char *cwd, const char *rep, char *out) {
-    char cmd[8192];
+    char cmd[8192], launcher[CGAC_PW];
+    if (cx_fmt(launcher, sizeof launcher, "%s", cgac_launcher_override ? cgac_launcher_override : cwd) ||
+        (!cgac_launcher_override && cx_fmt(launcher, sizeof launcher, "%s/unisacc.com", cwd))) cgac_abort("minirepo-launcher");
     cgac_mk(rep);
     if (cx_fmt(cmd, sizeof cmd,
         /* 必须在首个提交前省略 affected.cx；暂存删除会触发真实提交门的拒绝分支。 */
         "git -C '%s' archive HEAD -- include src cx ext seed exec build weights iterate kernel tools tests docs research plans release cxroot.tsv | tar -x -C '%s' && "
         "cp '%s/tools/gen-all-check.cx' '%s/tools/precommit.cx' '%s/tools/' && rm -f '%s/tools/ratchets.cx' '%s/tools/affected.cx' '%s/build/freeze.tsv' && "
-        "ln -s '%s/unisacc.com' '%s/unisacc.com'",
-        cwd, rep, cwd, cwd, rep, rep, rep, rep, cwd, rep)) cgac_abort("minirepo-fmt");
+        "ln -s '%s' '%s/unisacc.com'",
+        cwd, rep, cwd, cwd, rep, rep, rep, rep, launcher, rep)) cgac_abort("minirepo-fmt");
     if (ckk_sh("check-gen-all-check", cmd, out, CGAC_OUT) != 0) cgac_abort("minirepo-run");
     cgac_neutralize_derive(rep);
     if (cx_fmt(cmd, sizeof cmd,
@@ -389,7 +434,7 @@ int main(int argc, char **argv) {
         static const char *bargs[11] = {
             "-", "--part2", "--synth", "--drift", "--drift-lane-block;--precommit-tool;{precommit-tool}",
             "--drift-lane-sync;--precommit-tool;{precommit-tool};--lane-inputs-gen-tool;{lane-inputs-gen-tool}",
-            "--unstaged", "--pass-gates;--precommit-tool;{precommit-tool};--facts-gen-tool;{facts-gen-tool}",
+            "--unstaged", "--pass-gates",
             "--chain-ready-live", "--chain-ready-precommit", "--hang"
         };
         static const int bexp[11] = { 2, 1, 5, 2, 1, 1, 1, 1, 1, 1, 2 };
@@ -423,11 +468,10 @@ int main(int argc, char **argv) {
             for (int i = 0; i < 11; i++) {
                 size_t idl = strlen(bids[i]);
                 size_t argl = strlen(bargs[i]);
-                int ready = tx_eqz(bids[i], "check-gen-all-ready");
+                int ready = tx_eqz(bids[i], "check-gen-all-ready") || i == 7; /* ready and pass carry prepared images */
                 const char *src_need = "tools/check-gen-all-check.cx";
                 const char *materials = i == 4 ? "precommit-tool:path" :
-                    i == 5 ? "precommit-tool:path,lane-inputs-gen-tool:path" :
-                    i == 7 ? "precommit-tool:path,facts-gen-tool:path" : 0;
+                    i == 5 ? "precommit-tool:path,lane-inputs-gen-tool:path" : 0;
                 size_t srcl = strlen(src_need);
                 if (clens[0] == idl && memcmp(cols[0], bids[i], idl) == 0 &&
                     clens[1] == 11 && memcmp(cols[1], "IMPLEMENTED", 11) == 0 &&
@@ -591,13 +635,37 @@ int main(int argc, char **argv) {
     }
 
     if (pass_mode) {
-        char rep[CGAC_PW], precommit[CGAC_PW], facts[CGAC_PW];
-        int rc;
+        char rep[CGAC_PW], precommit[CGAC_PW], facts[CGAC_PW], flat[CGAC_PW], libc[CGAC_PW], shim[CGAC_PW];
+        int rc, idx[4];
         long setup_start = sy_now_ms(), run_start, setup_ms;
-        if (argc != 6 || !tx_eqz(argv[2], "--precommit-tool") || argv[3][0] != '/' ||
-            ckk_shq(precommit, sizeof precommit, argv[3]) || !tx_eqz(argv[4], "--facts-gen-tool") ||
-            argv[5][0] != '/' || ckk_shq(facts, sizeof facts, argv[5])) cgac_abort("pass-gates-needs-prepared-tools");
+        if (argc != 4 + CGAC_READY_MATERIALS || !tx_eqz(argv[2], "--prepared") || argv[3][0] != '/' ||
+            cgac_pass_prepared(cwd, work, argv[3], argv+4, shim, sizeof shim, idx, out) ||
+            ckk_shq(precommit, sizeof precommit, argv[4+idx[0]]) || ckk_shq(facts, sizeof facts, argv[4+idx[1]]) ||
+            ckk_shq(flat, sizeof flat, argv[4+idx[2]]) || ckk_shq(libc, sizeof libc, argv[4+idx[3]]))
+            cgac_abort("pass-gates-needs-prepared-tools");
+        { /* mutant: a proof whose first image sha is wrong must be refused, or the identity check is not real */
+            char mp[CGAC_PW], names[CGAC_READY_MATERIALS][128] = {{0}};
+            const char *proof = sy_env("UNISACC_GEN_ALL_PREP_PROOF");
+            size_t pn = 0;
+            char *pb = (char *)cx_read(proof, &pn);
+            char *row2 = pb ? memchr(pb, '\n', pn) : 0, *tab = row2 ? memchr(row2 + 1, '\t', pn - (size_t)(row2 + 1 - pb)) : 0;
+            int refused = 0;
+            if (tab && tab[1] && !cx_fmt(mp, sizeof mp, "%s/mutant-proof.tsv", work)) {
+                tab[1] = tab[1] == '0' ? '1' : '0';
+                int fd = sy_open_new(mp, 0600);
+                FILE *mf = fd >= 0 ? fdopen(fd, "w") : 0;
+                if (mf) {
+                    int w = fwrite(pb, 1, pn, mf) == pn;
+                    if (!fclose(mf) && w && !sy_setenv("UNISACC_GEN_ALL_PREP_PROOF", mp, 1)) {
+                        refused = cgac_ready_paths(cwd, argv[3], argv+4, names) != 0;
+                        sy_setenv("UNISACC_GEN_ALL_PREP_PROOF", proof, 1);
+                    }
+                }
+            }
+            ck(refused, "wrong-image-sha-refused: a proof with one corrupted image sha is refused before any image is used");
+        }
         if (cx_fmt(rep, sizeof rep, "%s/pass-repo", work)) cgac_abort("prep");
+        cgac_launcher_override = shim;
         cgac_prep_minirepo(cwd, rep, out);
         setup_ms = sy_now_ms() - setup_start;
 
@@ -606,17 +674,20 @@ int main(int argc, char **argv) {
             CGAC_SH_PHASE
             "unset UNISA_CONTAINER UNISACC_CONTAINER && cd '%s' && printf '\\n/* cgac-recomputed-ok */\\n' >> include/stdlib.h && "
             "(phase facts-gen %s --write . >/dev/null & p1=$!; "
-            "phase cx-flatten sh ./unisacc.com tools/cx-flatten.cx -- --write . >/dev/null & p2=$!; "
-            "phase libc-decl-scan sh ./unisacc.com tools/libc-decl-scan.cx -- --write >/dev/null & p3=$!; "
-            "wait \"$p1\"; r1=$?; wait \"$p2\"; r2=$?; wait \"$p3\"; r3=$?; "
+            /* libc-decl-scan reads the include/cx-flat.h that cx-flatten writes, so it runs after it */
+            "phase cx-flatten %s --write . >/dev/null; r2=$?; "
+            "phase libc-decl-scan %s --write >/dev/null; r3=$?; "
+            "wait \"$p1\"; r1=$?; "
             "test \"$r1:$r2:$r3\" = 0:0:0) && "
             "phase stage git add include/stdlib.h include/cx-flat.h exec/facts/ build/libc-decls.tsv && "
             "phase precommit env UNISACC_PRECOMMIT_SERIAL=1 UNISACC_PRECOMMIT_TIMES='%s/precommit-times.tsv' "
-            "UNISACC_COMMIT_PHASE_LOG='%s/precommit-phases.log' %s", rep, facts, work, work, precommit)) cgac_abort("p1");
+            "UNISACC_COMMIT_PHASE_LOG='%s/precommit-phases.log' %s; r=$?; cat '%s'; exit \"$r\"",
+            rep, facts, flat, libc, work, work, precommit, cgac_pass_log)) cgac_abort("p1");
         run_start = sy_now_ms();
         rc = ckk_sh("check-gen-all-check", cmd, out, sizeof out);
-        ck(rc == 0 && ckk_has(out, CGAC_OUT, "PRECOMMIT\t") && ckk_has(out, CGAC_OUT, "blocked=0"),
-           "precommit-recomputed-and-staged-passes: staging include/stdlib.h + recomputed tables passes with unisacc.com linked");
+        ck(rc == 0 && ckk_has(out, CGAC_OUT, "PRECOMMIT\t") && ckk_has(out, CGAC_OUT, "blocked=0") &&
+           ckk_has(out, CGAC_OUT, "GEN_ALL_SUMMARY\ttotal=47\tpass=47\t"),
+           "precommit-recomputed-and-staged-passes: staging include/stdlib.h + recomputed tables passes with unisacc.com linked, all 47 generators pass their --check");
         if (ck_failures()) fprintf(stderr, "CGAC_PASS_CHILD rc=%d setup_ms=%ld run_ms=%ld\n%s\n",
                                    rc, setup_ms, sy_now_ms() - run_start, out);
         else cgac_phase_rows(out);
