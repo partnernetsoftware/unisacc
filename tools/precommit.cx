@@ -3397,7 +3397,9 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
     size_t dn = 0;
     char *db = 0, *allz = 0, *adz = 0, *dout = 0;
     long alln = 0, adn = 0, don = 0, at = 0;
-    char names[16][64], outs[16][512], only[1024];
+    enum { DERIVE_SEL_MAX = 32, DERIVE_NAME_CAP = 64 };
+    char names[DERIVE_SEL_MAX][DERIVE_NAME_CAP], outs[DERIVE_SEL_MAX][512];
+    char only[DERIVE_SEL_MAX * DERIVE_NAME_CAP], nowr[DERIVE_SEL_MAX];
     char defer_only[340] = "";
     int nsel = 0, blocked = 0, is_w_branch = 0, lane = 0;
 
@@ -3578,16 +3580,17 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
         return 1;
     }
 
-    while (at < (long)dn && nsel < 16) {
+    while (at < (long)dn) {
         long e = tx_chr(db + at, (long)dn - at, '\n'), l = e < 0 ? (long)dn - at : e;
         long o0, l0, o3, l3, o4, l4, o5, l5;
         if (l > 0 && db[at] != '#' &&
-            !tx_field(db + at, l, '\t', 0, &o0, &l0) && l0 > 0 && l0 < 64 &&
+            !tx_field(db + at, l, '\t', 0, &o0, &l0) && l0 > 0 && l0 < DERIVE_NAME_CAP &&
             !tx_field(db + at, l, '\t', 3, &o3, &l3) &&
             !tx_field(db + at, l, '\t', 4, &o4, &l4) && l4 > 0 && l4 < 512 &&
             !tx_field(db + at, l, '\t', 5, &o5, &l5) && l5 > 0) {
-            char nm[64], outl[512];
-            int skip = (l3 == 1 && db[at + o3] == '-') || (l3 >= 11 && tx_same(db + at + o3, 11, "query-only ", 11));
+            char nm[DERIVE_NAME_CAP], outl[512];
+            int no_writer = l3 == 1 && db[at + o3] == '-';
+            int skip = l3 >= 11 && tx_same(db + at + o3, 11, "query-only ", 11);
             mm_copy(nm, sizeof nm, db + at + o0, (size_t)l0); nm[l0] = 0;
             mm_copy(outl, sizeof outl, db + at + o4, (size_t)l4); outl[l4] = 0;
             if (!skip && !dg_lane_has_name(defer_only, nm) && !tx_eqz(nm, "tables-gen") && !dg_waived(wt, nm)) {
@@ -3604,15 +3607,25 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
                         pa += pl + 1;
                         continue;
                     }
-                    if (!dg_in_list(outl, srcz + pa, pl) && dg_matches_globs(db + at + o5, l5, srcz + pa, pl)) {
+                    int output = dg_in_list(outl, srcz + pa, pl);
+                    /* Manually regenerated artifacts must validate even when
+                       they are the only staged changes. Writable rows retain
+                       their existing input-only selection. */
+                    if (output ? no_writer : dg_matches_globs(db + at + o5, l5, srcz + pa, pl)) {
                         hit = 1;
                         break;
                     }
                     pa += pl + 1;
                 }
                 if (hit) {
+                    if (nsel == DERIVE_SEL_MAX) {
+                        sy_eprintf("precommit: BLOCKED derive-selection-capacity max=%d next=%s\n", DERIVE_SEL_MAX, nm);
+                        mm_free(db); mm_free(allz); mm_free(adz);
+                        return 1;
+                    }
                     mm_copy(names[nsel], sizeof names[nsel], nm, (size_t)l0 + 1);
                     mm_copy(outs[nsel], sizeof outs[nsel], outl, (size_t)l4 + 1);
+                    nowr[nsel] = (char)no_writer;
                     nsel++;
                 }
             }
@@ -3627,15 +3640,15 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
         return blocked;
     }
 
-    only[0] = 0;
-    for (int i = 0; i < nsel; i++) {
-        long cur = tx_len(only, sizeof only);
-        long nl = tx_len(names[i], 64);
-        if (cur + nl + 2 < (long)sizeof only) {
-            if (cur) only[cur++] = ',';
-            mm_copy(only + cur, sizeof only - cur, names[i], (size_t)nl);
-            only[cur + nl] = 0;
+    {
+        size_t pos = 0;
+        for (int i = 0; i < nsel; i++) {
+            size_t nl = (size_t)tx_len(names[i], DERIVE_NAME_CAP);
+            if (i) only[pos++] = ',';
+            mm_copy(only + pos, sizeof only - pos, names[i], nl);
+            pos += nl;
         }
+        only[pos] = 0;
     }
 
     {
@@ -3724,6 +3737,9 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
             if (saw && tx_eqz(st, "DRIFT") && unstaged_wt) {
                 sy_eprintf("precommit: BLOCKED derived-table-unstaged name=%s output=%s (recomputed in worktree but not staged in this commit; stage it with this commit)\n",
                     names[i], unstaged_op);
+            } else if (saw && tx_eqz(st, "DRIFT") && nowr[i]) {
+                sy_eprintf("precommit: BLOCKED derived-table-drift name=%s outputs=%s (no automatic writer; run the check for its FIX line and stage the regenerated outputs)\n",
+                    names[i], outs[i]);
             } else if (saw && tx_eqz(st, "DRIFT")) {
                 sy_eprintf("precommit: BLOCKED derived-table-drift name=%s outputs=%s (%s; run: sh ./unisacc.com tools/derive.cx -- --write --only %s)\n",
                     names[i], outs[i], staged_any ? "staged output still drifts" : "missing from staged paths",

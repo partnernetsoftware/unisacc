@@ -745,7 +745,65 @@ static int cpd_lane_sync(const char *entry, int alias) {
     return ck_failures() ? 1 : 0;
 }
 
+/* A manually regenerated stamp is required in the staged snapshot, even
+   when selected after 16 other rows or when only its output was edited. */
+static int cpd_nowriter(void) {
+    long t0 = sy_now_ms();
+    char out[CPD_OUT], cwd[CPD_PW], work[CPD_PW], repo[CPD_PW], cmd[4096], p[CPD_PW];
+    static const char checked[] = "a # comment\n";
+    static const char hook[] = "UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx";
+    static const char *const dirs[] = {"exec", "exec/facts", "src", "build"};
+    const char *base = sy_tmpdir();
+    if (!base || base[0] != '/' || !getcwd(cwd, sizeof cwd) ||
+        cx_fmt(work, sizeof work, "%s/check-precommit-nowriter-%d", base, (int)getpid()) ||
+        cx_fmt(repo, sizeof repo, "%s/repo", work)) cpd_abort("nowriter-paths");
+    cpd_mk(work); cpd_mk(repo);
+    for (int i = 0; i < 4; i++) {
+        if (cx_fmt(p, sizeof p, "%s/%s", repo, dirs[i])) cpd_abort("nowriter-dir");
+        cpd_mk(p);
+    }
+    if (cx_fmt(cmd, sizeof cmd,
+        "ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -sn '%s/tools' '%s/tools' && ln -sn '%s/cx' '%s/cx' && ln -sn '%s/ext' '%s/ext' && ln -s '%s/cxroot.tsv' '%s/cxroot.tsv'",
+        cwd, repo, cwd, repo, cwd, repo, cwd, repo, cwd, repo)) cpd_abort("nowriter-link");
+    cpd_sh(cmd, out);
+    if (cx_fmt(p, sizeof p, "%s/exec/facts/derive.tsv", repo)) cpd_abort("nowriter-table");
+    FILE *table = fopen(p, "w");
+    if (!table) cpd_abort("nowriter-table-open");
+    for (int i = 0; i < 16; i++) {
+        if (fprintf(table, "base-%02d\ttools/base-gen.cx\tcmp -s src/base.txt build/base.stamp\tcp src/base.txt build/base.stamp\tbuild/base.stamp\tsrc/*\t5\t20\n", i) < 0)
+            cpd_abort("nowriter-table-row");
+    }
+    if (fputs("nat\ttools/nat-gen.cx\tcmp -s src/n.txt build/n.stamp\t-\tbuild/n.stamp\tsrc/*\t6\t20\n", table) == EOF ||
+        fclose(table)) cpd_abort("nowriter-table-close");
+    if (cx_fmt(cmd, sizeof cmd,
+        "cd '%s' && printf 'a\\n' > src/n.txt && cp src/n.txt build/n.stamp && printf 'base\\n' > src/base.txt && cp src/base.txt build/base.stamp && "
+        "git init -q -b main && git add exec src build && git -c user.name=t -c user.email=t@t commit -q -m init", repo)) cpd_abort("nowriter-init");
+    cpd_sh(cmd, out);
+    if (cx_fmt(p, sizeof p, "%s/src/n.txt", repo) || cx_write(p, checked, sizeof checked - 1)) cpd_abort("nowriter-input");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add src/n.txt && %s", repo, hook)) cpd_abort("nowriter-stage-input");
+    int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    ck(rc == 1 && ckk_has(out, CPD_OUT, "BLOCKED derived-table-drift name=nat") &&
+       ckk_has(out, CPD_OUT, "no automatic writer"), "late manually generated row rejects stale stamp");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && cp src/n.txt build/n.stamp && %s", repo, hook)) cpd_abort("nowriter-worktree");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    ck(rc == 1 && ckk_has(out, CPD_OUT, "BLOCKED derived-table-unstaged name=nat"),
+       "fresh unstaged stamp does not satisfy the staged check");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add build/n.stamp && %s", repo, hook)) cpd_abort("nowriter-stage-stamp");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    ck(!rc && ckk_has(out, CPD_OUT, "PRECOMMIT\tstaged_cx=0\tblocked=0"),
+       "staging the matching manual stamp clears the gate");
+    if (cx_fmt(cmd, sizeof cmd,
+        "cd '%s' && git -c user.name=t -c user.email=t@t commit -q -m sealed && "
+        "printf 'bad stamp\\n' > build/n.stamp && git add build/n.stamp && %s", repo, hook)) cpd_abort("nowriter-output-only");
+    rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+    ck(rc == 1 && ckk_has(out, CPD_OUT, "BLOCKED derived-table-drift name=nat"), "only staging a stale manual stamp is refused");
+    if (sy_remove_all(work)) cpd_abort("nowriter-cleanup");
+    printf("CHECK_PRECOMMIT_DERIVE\tok=%d\tfailed=%d\tms=%ld\n", ck_assertions() - ck_failures(), ck_failures(), sy_now_ms() - t0);
+    return ck_failures() ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && tx_eqz(argv[1], "--nowriter")) return cpd_nowriter();
     if (argc == 2 && tx_eqz(argv[1], "--verify-tip-ready")) {
         long t0 = sy_now_ms();
         cpd_verify_tip_ready();
