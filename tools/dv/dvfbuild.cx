@@ -108,9 +108,9 @@ static void fail_note(const char *logp, const char *unit) {
 
 /* Build every missing object. deadline_ms is an absolute sy_now_ms() value. Returns 0 or a reason in why:
  * unit compile failed / build deadline / input changed during compile. cobj/pobj receive carrier object paths (pobj "" if no pg module). */
-int dvfb_build(void *plan, const char *cache, const char *prod, const char *flags, int norm, long deadline_ms,
-               const char *com, char *cobj, char *pobj, int pcap, dvfb_spawn_fn on_spawn, dvfb_done_fn after_compile, void *ctx,
-               char *why, int whycap, int *nrecomp, int *nhit) {
+int dvfb_build_checked(void *plan, const char *cache, const char *prod, const char *flags, int norm, long deadline_ms,
+                       const char *com, char *cobj, char *pobj, int pcap, dvfb_spawn_fn on_spawn, dvfb_done_fn after_compile, void *ctx,
+                       char *why, int whycap, int *nrecomp, int *nhit, const char *expected_container) {
     int nu = dvfp_count(plan);
     g_failnote[0] = 0;
     const char *carrier = dvfb_carrier_text();
@@ -119,7 +119,12 @@ int dvfb_build(void *plan, const char *cache, const char *prod, const char *flag
     if (pgtxt) sy_sha256_hex(pgtxt, (long)pgn, pgh); else dvf_copy(pgh, (long)sizeof pgh, "none", 5);
     char idk[400]; dvf_fmt(idk, sizeof idk, "%s:%s:%s", dvfp_planhash(plan), pk, pgh);   /* carrier identity; unit keys already carry product identity */
     char psha[65]; if (dvfp_sha_memo(cache, prod, psha)) { dvf_fmt(why, (size_t)whycap, "product unreadable for carrier key"); return 1; }
-    char csha[65]; if (dvfp_container_sha(cache, csha)) { dvf_fmt(why, (size_t)whycap, "container unreadable for carrier key"); return 1; }
+    const char *container = dvfp_container_path(); sy_stat_t ctr_start;
+    char csha[65];
+    if ((container && sy_stat(container, &ctr_start)) || dvfp_container_sha(cache, csha) ||
+        (expected_container && strcmp(expected_container, csha)) || dvfp_container_changed(container, &ctr_start)) {
+        dvf_fmt(why, (size_t)whycap, "container changed or unreadable for carrier key"); free(pgtxt); return 1;
+    }
     { char all[1400]; dvf_fmt(all, sizeof all, "carrier4:%s:%s:%s:prod=%s:ctr=%s", pk, pgh, flags, psha, csha); sy_sha256_hex(all, (long)strlen(all), pk); }
     dvf_fmt(cobj, (size_t)pcap, "%s/o/carrier-%s.o", cache, pk);
     if (pgtxt) dvf_fmt(pobj, (size_t)pcap, "%s/o/pg-%s.o", cache, pk); else pobj[0] = 0;
@@ -160,6 +165,7 @@ int dvfb_build(void *plan, const char *cache, const char *prod, const char *flag
                 running[s] = 0; done++;
                 if (w < 0 || !ex || code) { fail = 1; fail_note(logp[s], job[s] >= 0 ? dvfp_path(plan, job[s]) : "carrier"); continue; }
                 if (after_compile) after_compile(job[s], ctx);
+                if (dvfp_container_changed(container, &ctr_start)) { sy_unlink(tmpo[s]); fail = 4; continue; }
                 if (job[s] >= 0) {
                     /* re-key after the compile: changed bytes or stat signature -> discard the object */
                     char *s2 = malloc(16);
@@ -179,9 +185,16 @@ int dvfb_build(void *plan, const char *cache, const char *prod, const char *flag
     free(pgtxt);
     if (nrecomp) *nrecomp = nneed;
     if (nhit) *nhit = hit;
-    if (fail) { dvf_fmt(why, whycap, "%s", fail == 2 ? "build deadline" : fail == 3 ? "input changed during compile" : g_failnote[0] ? g_failnote : "unit compile failed");
+    if (fail) { dvf_fmt(why, whycap, "%s", fail == 2 ? "build deadline" : fail == 3 ? "input changed during compile" :
+                        fail == 4 ? "container changed during object compile" : g_failnote[0] ? g_failnote : "unit compile failed");
         if (g_pgtried[0] && strlen(why) + strlen(g_pgtried) + 4 < (size_t)whycap) dvf_fmt(why + strlen(why), (long)whycap - (long)strlen(why), " (%s)", g_pgtried);
         return 1; }
     (void)idk;
     return 0;
+}
+int dvfb_build(void *plan, const char *cache, const char *prod, const char *flags, int norm, long deadline_ms,
+               const char *com, char *cobj, char *pobj, int pcap, dvfb_spawn_fn on_spawn, dvfb_done_fn after_compile, void *ctx,
+               char *why, int whycap, int *nrecomp, int *nhit) {
+    return dvfb_build_checked(plan, cache, prod, flags, norm, deadline_ms, com, cobj, pobj, pcap, on_spawn, after_compile, ctx,
+                              why, whycap, nrecomp, nhit, 0);
 }

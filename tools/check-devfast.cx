@@ -68,9 +68,10 @@ static void cache_env_controls(void) {
             char *av[24]; int n = 0, cut = 0;
             av[n++] = "timeout"; av[n++] = "-k"; av[n++] = "2"; av[n++] = "30";
             av[n++] = "/usr/bin/env";
+            if (fallback) { av[n++] = "-u"; av[n++] = "DF_PRODUCT"; }
             if (!set) { av[n++] = "-u"; av[n++] = "UNISACC_RUN_CACHE"; av[n++] = "-u"; av[n++] = "UNISACC_CACHE_DIR"; }
             else { av[n++] = "UNISACC_RUN_CACHE="; av[n++] = "UNISACC_CACHE_DIR=caller-value"; }
-            av[n++] = fallback ? "DF_PRODUCT=" : envprod;
+            if (!fallback) av[n++] = envprod;
             av[n++] = envcom; av[n++] = envcache; av[n++] = "DF_VERBOSE=1";
             av[n++] = "sh"; av[n++] = (char *)com; av[n++] = "tools/devfast.cx"; av[n++] = "--"; av[n++] = src; av[n] = 0;
             int rc = sy_run(av, text, sizeof text, &cut);
@@ -84,15 +85,119 @@ static void cache_env_controls(void) {
     }
 }
 
+static void wrapper_env_controls(const char *dir) {
+    char exe[700], src[700], envcache[740], envctr[740], text[8192];
+    dvf_fmt(exe, sizeof exe, "%s/devfast", dir); dvf_fmt(src, sizeof src, "%s/wrapper-env.cx", fx);
+    dvf_fmt(envcache, sizeof envcache, "DF_CACHE=%s", cache);
+    dvf_fmt(envctr, sizeof envctr, "UNISACC_CONTAINER=%s/pkg.bin", dir);
+    wr("wrapper-env.cx", "int main(void) { const char *names[] = {\"DF_PRODUCT\", \"DF_COM\", \"DF_CONTAINER\", \"DF_CACHE\", \"DF_RUN_COM\", \"UNISACC_UNIT_PLAIN\", \"UNISACC_CONTAINER\", \"UNISA_CONTAINER\", \"UNISACC_APE_SELF\", \"DF_WRAPPED\", \"DF_CALLER_DF_PRODUCT\", 0}; for (int i = 0; names[i]; i++) { const char *s = getenv(names[i]); printf(\"TOOL_ENV %s=[%s]\\n\", names[i], s ? s : \"unset\"); } puts(\"TOOL_ENV_END\"); return 0; }\n");
+    for (int fallback = 0; fallback <= 1; fallback++) {
+        for (int set = 0; set <= 1; set++) {
+            char *av[40]; int n = 0, cut = 0;
+            const char *names[] = {"DF_PRODUCT", "DF_COM", "DF_CONTAINER", "DF_CACHE", "DF_RUN_COM", "UNISACC_UNIT_PLAIN", "UNISACC_CONTAINER", "UNISA_CONTAINER", "UNISACC_APE_SELF", 0};
+            av[n++] = "timeout"; av[n++] = "-k"; av[n++] = "2"; av[n++] = "30"; av[n++] = "/usr/bin/env";
+            for (int i = 0; names[i]; i++) { av[n++] = "-u"; av[n++] = (char *)names[i]; }
+            if (set) {
+                av[n++] = "DF_PRODUCT=caller-product"; av[n++] = "DF_COM="; av[n++] = "DF_CONTAINER=caller-container";
+                av[n++] = envcache; av[n++] = "DF_RUN_COM=./unisacc.com"; av[n++] = "UNISACC_UNIT_PLAIN=0"; av[n++] = envctr; /* lint:allow R1-product the fixture compares a caller-pinned ordinary APE */
+            }
+            if (fallback) av[n++] = "UNISACC_DF_CONTROL_UNCLASSIFIED=1";
+            av[n++] = "DF_VERBOSE=1";
+            int command = n;
+            char plain[8192];
+            av[n++] = "sh"; av[n++] = "./unisacc.com"; av[n++] = src; av[n++] = "--"; av[n] = 0; /* lint:allow R1-product the reference is the ordinary repo APE, not the dev product */
+            int ref = sy_run(av, plain, sizeof plain, &cut);
+            int plain_ok = !ref && !cut;
+            av[command] = exe; av[command + 1] = src; av[command + 2] = 0;
+            int rc = sy_run(av, text, sizeof text, &cut);
+            int route = fallback ? strstr(text, "DEVFAST_FALLBACK") != 0 : strstr(text, "DEVFAST units=") && !strstr(text, "DEVFAST_FALLBACK");
+            const char *a = strstr(plain, "TOOL_ENV DF_PRODUCT="), *b = strstr(text, "TOOL_ENV DF_PRODUCT=");
+            const char *ae = a ? strstr(a, "TOOL_ENV_END\n") : 0, *be = b ? strstr(b, "TOOL_ENV_END\n") : 0;
+            int same = plain_ok && ae && be && ae - a == be - b && !memcmp(a, b, ae - a);
+            dvf_say(fallback ? (set ? "wrapper-fallback-set" : "wrapper-fallback-unset") :
+                (set ? "wrapper-image-set" : "wrapper-image-unset"), !rc && !cut && route && same, text, &npass, &nfail);
+        }
+    }
+}
+
+typedef struct { const char *path; int edited; } ContainerChange;
+static void change_container(int job, void *opaque) {
+    ContainerChange *c = opaque; (void)job;
+    if (!c->edited && !sy_append_file(c->path, "x", 1, 0600)) c->edited = 1;
+}
+static int copy_container(char *path, int cap, const char *prefix) {
+    const char *cv = dvfp_container_path(); unsigned char *bytes = 0; int64_t size = 0;
+    dvf_fmt(path, cap, "%s/ctr-live", fx);
+    /* The package starts at the offset specified by its footer; the leading
+       executable/padding bytes are outside the package extent. */
+    int ok = cv && !sy_read_file(cv, &bytes, &size, 1 << 28) &&
+        !sy_write_file(path, prefix, strlen(prefix), 0600) && !sy_append_file(path, bytes, size, 0600);
+    free(bytes); return ok;
+}
+static void output_controls(void) {
+    char src[700], dst[700], envout[740], envprod[740], envcom[740], envcache[740], envctr[740], text[4096];
+    char changed[700]; int copied = copy_container(changed, sizeof changed, "");
+    dvf_fmt(src, sizeof src, "%s/root.cx", fx); dvf_fmt(dst, sizeof dst, "%s/output.elf", fx);
+    dvf_fmt(envout, sizeof envout, "DF_OUTPUT=%s", dst); dvf_fmt(envprod, sizeof envprod, "DF_PRODUCT=%s", prod);
+    dvf_fmt(envcom, sizeof envcom, "DF_COM=%s", com); dvf_fmt(envcache, sizeof envcache, "DF_CACHE=%s", cache);
+    dvf_fmt(envctr, sizeof envctr, "DF_CONTAINER=%s", changed);
+    char *av[] = {"timeout", "-k", "2", "30", "/usr/bin/env", envout, envprod, envcom, envcache, envctr,
+        "DF_VERBOSE=1", "sh", (char *)com, "tools/devfast.cx", "--", src, 0};
+    tree(17, 0);
+    int cut = 0, rc = copied ? sy_run(av, text, sizeof text, &cut) : -1;
+    const char *key = !rc && !cut ? strstr(text, "image_key=") : 0;
+    char old_key[65] = "";
+    if (key && strlen(key + 10) >= 64) { dvf_copy(old_key, sizeof old_key, key + 10, 64); old_key[64] = 0; }
+    dvf_say("output-link-only", !rc && !cut && !strstr(text, "v=134") && sy_is_reg(dst) == 1, "link without running", &npass, &nfail);
+    int changed_ok = copied && copy_container(changed, sizeof changed, "x");
+    rc = changed_ok ? sy_run(av, text, sizeof text, &cut) : -1;
+    key = !rc && !cut ? strstr(text, "image_key=") : 0;
+    dvf_say("linked-image-key-has-container-content", old_key[0] && key && strlen(key + 10) >= 64 && memcmp(old_key, key + 10, 64), "same path and source; different container bytes", &npass, &nfail);
+    char *run[] = {"timeout", "-k", "2", "5", dst, "q", 0};
+    rc = sy_run(run, text, sizeof text, &cut);
+    dvf_say("output-is-executable", rc == 3 && !cut && !strcmp(text, "v=134 a=2\n"), text, &npass, &nfail);
+    char *refuse[] = {"timeout", "-k", "2", "30", "/usr/bin/env", envout, envprod, envcom, envcache, envctr,
+        "UNISACC_DF_CONTROL_UNCLASSIFIED=1", "sh", (char *)com, "tools/devfast.cx", "--", src, 0};
+    tree(19, 0);
+    rc = sy_run(refuse, text, sizeof text, &cut);
+    int refused = rc == 2 && !cut && strstr(text, "DEVFAST_REFUSED") && !strstr(text, "DEVFAST_FALLBACK") && !strstr(text, "v=138");
+    rc = sy_run(run, text, sizeof text, &cut);
+    dvf_say("output-refusal-keeps-old-image", refused && rc == 3 && !cut && !strcmp(text, "v=134 a=2\n"), text, &npass, &nfail);
+}
+static void container_control(void) {
+    const char *df = sy_env("DF_CONTAINER"); char *saved = df ? strdup(df) : 0;
+    char changed[700], co[640] = "", po[640], why[300] = "fixture setup failed";
+    int copied = copy_container(changed, sizeof changed, "live");
+    tree(57, 0); void *p = copied ? load(1, why) : 0;
+    ContainerChange mutation = {changed, 0}; int nr = 0, nh = 0, rc = 0;
+    if (p && !sy_setenv("DF_CONTAINER", changed, 1))
+        rc = dvfb_build(p, cache, prod, "", 1, sy_now_ms() + 60000, com, co, po, sizeof co, 0, change_container, &mutation, why, sizeof why, &nr, &nh);
+    if (saved) sy_setenv("DF_CONTAINER", saved, 1); else sy_unsetenv("DF_CONTAINER");
+    free(saved); if (p) dvfp_free(p);
+    dvf_say("container-edited-during-build", rc && mutation.edited && strstr(why, "container changed") && sy_is_reg(co) == -ENOENT, why, &npass, &nfail);
+}
+
 int main(int argc, char **argv) {
     char why[300];
     com = sy_env_or("DF_COM", "./unisacc.com"); prod = sy_env("DF_PRODUCT");
     int only_cache_env = argc == 2 && !strcmp(argv[1], "--cache-env-controls");
-    if (!only_cache_env && argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
-    if (!prod) { printf("FAIL\tenv\tDF_PRODUCT unset\n"); return 2; }
+    int only_output = argc == 2 && !strcmp(argv[1], "--output-controls");
+    int only_wrapper_env = argc == 3 && !strcmp(argv[1], "--wrapper-env-controls");
+    if (!only_cache_env && !only_wrapper_env && !only_output && argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
+    if (!prod && !only_wrapper_env) { printf("FAIL\tenv\tDF_PRODUCT unset\n"); return 2; }
     dvf_fmt(fx, sizeof fx, "%s/dvfchk-%ld-%d/fx", sy_tmpdir(), (long)getuid(), (int)getpid()); sy_mkdir_all(fx, 0700);
     dvf_fmt(cache, sizeof cache, "%s/dvfchk-%ld-%d/cache", sy_tmpdir(), (long)getuid(), (int)getpid());
     if (dvfb_cache_open(cache, cache, sizeof cache, why, sizeof why)) { dvf_say("cache-open-0700", 0, why, &npass, &nfail); return 1; }
+    if (only_output) {
+        output_controls(); container_control();
+        printf("CHECK_DEVFAST_OUTPUT\tpass=%d\tfail=%d\n", npass, nfail);
+        return nfail ? 1 : 0;
+    }
+    if (only_wrapper_env) {
+        wrapper_env_controls(argv[2]);
+        printf("CHECK_DEVFAST_WRAPPER_ENV\tpass=%d\tfail=%d\n", npass, nfail);
+        return nfail ? 1 : 0;
+    }
     if (only_cache_env) {
         cache_env_controls();
         printf("CHECK_DEVFAST_CACHE_ENV\tpass=%d\tfail=%d\n", npass, nfail);
@@ -261,6 +366,7 @@ int main(int argc, char **argv) {
       char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
       dvf_say("probe-mark-per-product", atoi(o) == 2, "runs of two product binaries leave exactly two probe marks (a repeat run adds none)", &npass, &nfail); }
     cache_env_controls();
+    output_controls(); container_control();
     printf("CHECK_DEVFAST\tpass=%d\tfail=%d\n", npass, nfail);
     return nfail ? 1 : 0;
 }
