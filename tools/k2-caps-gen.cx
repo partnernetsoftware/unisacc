@@ -63,28 +63,37 @@ static int parse_int64(const char *s, long long *out) {
     return 0;
 }
 
-static int read_nth_line(const char *path, int want_line, char *out, size_t cap) {
-    size_t n = 0, at = 0;
-    int ln = 0;
+/* Numeric sites keep their legacy contract. A net key must identify exactly one row. */
+static int read_source_line(const char *path, int want_line, const char *key,
+                            char *out, size_t cap) {
+    char prefix[160];
+    size_t prefix_len = 0, n = 0, at = 0;
+    int ln = 0, found = 0;
+    if (key) {
+        const char *sep = strchr(key, '/');
+        if (!sep || sep == key || !sep[1] || strchr(sep + 1, '/') ||
+            cx_fmt(prefix, sizeof prefix, "%.*s\t%s\t", (int)(sep - key), key, sep + 1)) return -1;
+        prefix_len = strlen(prefix);
+    }
     char *b = (char *)cx_read(path, &n);
     if (!b) return -1;
     while (at < n) {
         size_t e = at;
         while (e < n && b[e] != '\n') e++;
         ln++;
-        if (ln == want_line) {
-            size_t len = e - at;
+        size_t len = e - at;
+        if (key ? len >= prefix_len && !memcmp(b + at, prefix, prefix_len) : ln == want_line) {
             if (len > 0 && b[at + len - 1] == '\r') len--;
-            if (len >= cap) { mm_free(b); return -1; }
+            if (found || len >= cap) { mm_free(b); return -1; }
             for (size_t i = 0; i < len; i++) out[i] = b[at + i];
             out[len] = 0;
-            mm_free(b);
-            return 0;
+            found = 1;
+            if (!key) break;
         }
         at = e + 1;
     }
     mm_free(b);
-    return -1;
+    return found ? 0 : -1;
 }
 
 static int verify_one_source(const char *root, const kc_row_t *r, const kc_spec_t *sp,
@@ -92,19 +101,21 @@ static int verify_one_source(const char *root, const kc_row_t *r, const kc_spec_
     long colon = tx_chr(site, tx_len(site, 160), ':');
     char rel[160], full[4400], linebuf[4096], pat[96];
     long long lno = 0;
+    const char *key = 0;
     if (colon <= 0) {
         sy_eprintf("k2-caps-gen: FAIL malformed source '%s' for %s\n", site, r->name);
         return -1;
     }
     for (long i = 0; i < colon; i++) rel[i] = site[i];
     rel[colon] = 0;
-    if (parse_int64(site + colon + 1, &lno) != 0 || lno <= 0) {
+    if (site[colon + 1] == '@') key = site + colon + 2;
+    else if (parse_int64(site + colon + 1, &lno) != 0 || lno <= 0 || lno > 2147483647) {
         sy_eprintf("k2-caps-gen: FAIL invalid line number in '%s' for %s\n", site, r->name);
         return -1;
     }
     if (cx_fmt(full, sizeof full, "%s/%s", root, rel) ||
-        read_nth_line(full, (int)lno, linebuf, sizeof linebuf) != 0) {
-        sy_eprintf("k2-caps-gen: FAIL cannot read %s:%lld for %s\n", rel, lno, r->name);
+        read_source_line(full, (int)lno, key, linebuf, sizeof linebuf) != 0) {
+        sy_eprintf("k2-caps-gen: FAIL %s source %s missing, ambiguous or unreadable\n", r->name, site);
         return -1;
     }
     if (tx_eqz(r->name, "INT_CONST_BITS")) {
