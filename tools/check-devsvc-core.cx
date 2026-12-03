@@ -104,9 +104,13 @@ static int group(int g) {
         F(lkp, sizeof lkp, "%s/.lock", dbase);
         if (ovf) return 2;
         {   char *mv[] = {"mkdir", "-p", dbase, pin, 0}; if (run(mv, 0, 0) != 0) return 2; }
-        lfd = open(lkp, O_RDWR | O_CREAT, 0600);
+        lfd = open(lkp, O_RDWR | O_CREAT | O_CLOEXEC, 0600);   /* 不让常驻的被测服务继承这把锁:检查被杀后服务还活着,会让下次整组 REFUSE locked */
         if (lfd < 0 || sy_flock(lfd, 2 | 4)) { printf("REFUSE\tcheck-devsvc-core\tlocked\t%s\n", lkp); return 2; }
         /* a 组与 d/f 组清空 pin 保证真冷构造; b/c 组直接共享 a 组 pin; e 组从共享 pin 拷入私有 pin 以免篡改二进制影响并行的 b/c */
+        {   /* 被杀的上一次留下的夹具克隆残局:index.lock 使 fixture-sync 失败,带锁的 fx-wt 登记使 worktree add 被拒(prune 不清带锁条目)。
+               本函数持有 dbase 的 flock,无并行使用者,故先清锁文件、解锁并强制摘掉 fx-wt(失败忽略) */
+            char *uv[] = {"sh", "-c", "rm -f \"$1/.git/index.lock\" \"$1/.git/HEAD.lock\" \"$1/.git/config.lock\"; git -C \"$1\" worktree unlock \"$1-wt\" 2>/dev/null; git -C \"$1\" worktree remove -f -f \"$1-wt\" 2>/dev/null; true", "check-devsvc-core", fx, 0};
+            (void)run(uv, 0, 0); }
         {   char c[1200]; char *sv[] = {"sh", "-c", c, 0};
             if (g == 'a' || g == 'p' || g == 'd' || g == 'f')
                 F(c, sizeof c, "rm -rf %s %s %s-wt %s-c2; git -C %s worktree prune 2>/dev/null; true", pin, inst, fx, fx, fx);
@@ -268,6 +272,20 @@ static int group(int g) {
         ck(has("WAIT_RC=0"), "wait-gets-rc");
         ck(has("EVENT_GOT"), "events-wait-job-done");
         ck(has("LOCK_HELD") && has("FLOW_RC=0") && has("LOCK_FREED"), "bg-lock-released"); }
+    if (a_core) {
+    /* (2c2) 慢启动桩(DEVSVC_SELF_BIN 先睡 3 s 再 exec 真核心):DEVSVC_START_WAIT_MS 钳到 1000 以上,
+       等不到时拒绝文案点出等了几秒并说明后台仍在启动;给足时限则同一命令成功写入 */
+    {   const char *sc = "CORE=$1; S=$PWD/slow-core.sh; printf '#!/bin/sh\\nsleep 3\\nexec \"'$CORE'\" \"$@\"\\n' > $S; chmod 700 $S;"
+            " A=$PWD/slowA; B=$PWD/slowB; rm -rf $A $B w1.txt w2.txt; mkdir -p $A $B;"
+            " printf hi | UNISACC_DEVSVC_DIR=$A DEVSVC_SELF_BIN=$S DEVSVC_START_WAIT_MS=1 \"$CORE\" f write w1.txt --stdin --mkdir 2>w1.err >/dev/null; echo W1_RC=$?;"
+            " [ -e w1.txt ] && echo W1_WROTE; cat w1.err;"
+            " printf hi | UNISACC_DEVSVC_DIR=$B DEVSVC_SELF_BIN=$S DEVSVC_START_WAIT_MS=20000 \"$CORE\" f write w2.txt --stdin --mkdir 2>w2.err >/dev/null; echo W2_RC=$?;"
+            " [ -e w2.txt ] && echo W2_WROTE; cat w2.err;"
+            " sleep 4; UNISACC_DEVSVC_DIR=$A \"$CORE\" stop >/dev/null 2>&1; UNISACC_DEVSVC_DIR=$B \"$CORE\" stop >/dev/null 2>&1; true";
+        char *v[] = {"sh", "-c", (char *)sc, "check-devsvc-core", (char *)a_core, 0}; rc = run(v, fx, envv);
+        ck(rc == 0 && has("W1_RC=1") && !has("W1_WROTE") && has("failed within 1 s") && has("keeps starting in the background"), "slow-start-refusal-names-wait-and-background");
+        ck(has("W2_RC=0") && has("W2_WROTE") && !has("failed within 20 s"), "slow-start-wait-knob-lets-write-succeed"); }
+    }
     }
     if (g == 'e') {
     /* (2d) <bin>.stat O(1) 缓存与篡改失败/重编负控(racy-2s 封存、坏 .stat 回退重写、修改二进制强制失效重建) */
