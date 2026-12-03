@@ -619,13 +619,18 @@ static int accept_lease(const char *text, long deadline) {
 
 /* The caller is already running. Do not start devsvc-core, load its pinned
    executable, or substitute the accept-trees.tsv persistence file. */
+/* np_run's timeout path (ext/sysx/processcore.cx) runs rp_kill_tree(2000 ms) plus a 50 ms rescan and
+   np_reap_killed after the timeout fires, so a call must leave this much of the deadline unused. */
+#define ACCEPT_KILL_MARGIN_MS 3000
+static int accept_cwd_mut;   /* test seam: 1 = run git in "." instead of root */
+
 static int accept_git(char **argv, char *out, size_t cap, const sy_deadline_t *d) {
-    long left = sy_deadline_left(d) / 1000;
+    long left = (sy_deadline_left(d) - ACCEPT_KILL_MARGIN_MS) / 1000;
     if (left <= 0) return 0;
     if (left > 3) left = 3;
     np_result r = {0};
     char why[200];
-    int rc = np_run(argv, root, 0, (int)left, &r, why, sizeof why);
+    int rc = np_run(argv, accept_cwd_mut ? "." : root, 0, (int)left, &r, why, sizeof why);
     int ok = !rc && !r.rc && !r.timed_out && !r.residue && r.out && r.outn > 0 &&
              r.outn < cap && !memchr(r.out, 0, r.outn) && r.out[r.outn - 1] == '\n' &&
              !mm_copy(out, cap, r.out, r.outn);
@@ -711,8 +716,9 @@ static int accept_start_once(const char *socket, sy_deadline_t *d, int drop_cwd)
     accept_start_calls++;
     if (accept_start_hook) return accept_start_hook(socket, d);
     long left_ms = sy_deadline_left(d);
-    /* Leave 1s margin for np_run kill/reap grace so the whole call finishes within deadline d. */
-    int secs = left_ms >= 2000 ? (int)((left_ms - 1000) / 1000) : 0;
+    /* Leave ACCEPT_KILL_MARGIN_MS for np_run kill/reap so the whole call finishes within deadline d;
+       with less than margin + 1 s left, refuse to start. */
+    int secs = left_ms >= ACCEPT_KILL_MARGIN_MS + 1000 ? (int)((left_ms - ACCEPT_KILL_MARGIN_MS) / 1000) : 0;
     if (secs < 1) return -1;
     char launcher_p[4400], devsvc_p[4400], why[256];
     if (cx_fmt(launcher_p, sizeof launcher_p, "%s/unisacc.com", root) ||
@@ -1302,7 +1308,9 @@ static int accept_start_fixture(const char *reply, long until, int start_fails) 
     return accept_start_calls == 1 && rc == (start_fails ? 2 : 0) && waited == 0 && clean;
 }
 
-/* mode: 0=pass, 1=wrong-socket (live peer on other.sock), 2=hanging-stub (sleeps 30s, must end <=2500ms) */
+#define accept_fixture_ms 4500L
+/* mode: 0=pass, 1=wrong-socket (live peer on other.sock, must see no connection), 2=hanging-stub
+   (sleeps 30s, must end <= accept_fixture_ms). mut bit 8: connect to other.sock instead (peer sees it). */
 static int accept_real_stub_fixture(const char *rev, long until, int mode, int mut) {
     char dir[100], socket[100], other_sock[100], saved_root[4400], tools_dir[256], devsvc_f[256], stub_f[256], mark_f[256], dvh[256], body[1024], reply[1024];
     const char *old_dvh = sy_env("DEVSVC_HOME");
@@ -1343,8 +1351,11 @@ static int accept_real_stub_fixture(const char *rev, long until, int mode, int m
     accept_start_hook = 0;
     accept_start_calls = 0;
     long t0 = sy_now_ms();
-    int rc = accept_resident_ex(socket, sy_deadline_in(2500), until, mut);
+    /* fixture deadline (not a production bound): must contain ACCEPT_KILL_MARGIN_MS plus one start second */
+    int rc = accept_resident_ex((mut & 8) ? other_sock : socket, sy_deadline_in(mode == 3 ? 3500L : accept_fixture_ms), until, mut);
     long t1 = sy_now_ms();
+    /* wrong-socket peer must never have been connected to */
+    int peer_clean = other_fd < 0 || sy_tcp_accept_from(other_fd, sy_deadline_in(50), 0) < 0;
     (void)cx_fmt(root, sizeof root, "%s", saved_root);
     if (had_dvh) (void)sy_setenv("DEVSVC_HOME", saved_dvh, 1); else sy_unsetenv("DEVSVC_HOME");
     if (other_fd >= 0) { sy_close(other_fd); (void)sy_unlink(other_sock); }
@@ -1357,8 +1368,72 @@ static int accept_real_stub_fixture(const char *rev, long until, int mode, int m
     int ran = sy_exists(mark_f) == 1;
     int removed = sy_unlink(socket);
     int clean = (removed == 0 || removed == -ENOENT) && !sy_remove_all(dir);
-    int bounded = mode != 2 || (t0 >= 0 && t1 >= t0 && t1 - t0 <= 2500);
-    return ran && accept_start_calls == 1 && rc == (mode == 0 ? 0 : 2) && waited == 0 && bounded && clean;
+    int bounded = mode != 2 || (t0 >= 0 && t1 >= t0 && t1 - t0 <= accept_fixture_ms);
+    /* mode 3: 3500 ms is below margin + 1 s, so the stub must never be started */
+    return (mode == 3 ? !ran : ran) && accept_start_calls == 1 && rc == (mode == 0 ? 0 : 2) && waited == 0 &&
+           bounded && peer_clean && clean;
+}
+
+static int fixture_git(const char *cwd, char *a1, char *a2, char *a3, char *a4, char *a5, char *a6, char *a7) {
+    char *av[] = {"git", a1, a2, a3, a4, a5, a6, a7, 0};
+    np_result r = {0};
+    char why[200];
+    int rc = np_run(av, cwd, 0, 20, &r, why, sizeof why);
+    int ok = !rc && !r.rc;
+    np_free(&r);
+    return ok;
+}
+
+/* The process cwd is repository B while --root is repository A: the socket must be computed from A.
+   mut 1 runs accept_git in "." (B) and must therefore disagree with the expected A-derived socket. */
+static int accept_cwd_fixture(int mut) {
+    char dir[100], pa[256], pb[256], ra[256], rb[256], tsv[300], cwd0[4400], path[100], want[100], other[100], sha[65];
+    char saved_root[4400];
+    const char *old_dvh = sy_env("DEVSVC_HOME");
+    char saved_dvh[4400] = "";
+    int had_dvh = old_dvh && *old_dvh && !cx_fmt(saved_dvh, sizeof saved_dvh, "%s", old_dvh);
+    if (sy_mkdtemp(sy_tmpdir(), "pr-cwd-", dir, sizeof dir)) return 0;
+    int ok = !cx_fmt(pa, sizeof pa, "%s/a", dir) && !cx_fmt(pb, sizeof pb, "%s/b", dir) &&
+             !sy_mkdir(pa, 0700) && !sy_mkdir(pb, 0700) &&
+             sy_realpath(pa, ra, sizeof ra) >= 0 && sy_realpath(pb, rb, sizeof rb) >= 0 &&
+             sy_realpath(".", cwd0, sizeof cwd0) >= 0 && !cx_fmt(saved_root, sizeof saved_root, "%s", root);
+    char *roots[2] = {ra, rb};
+    for (int i = 0; ok && i < 2; i++) {
+        char tdir[300];
+        FILE *fp;
+        ok = !cx_fmt(tdir, sizeof tdir, "%s/tools", roots[i]) && !sy_mkdir(tdir, 0700) &&
+             !cx_fmt(tsv, sizeof tsv, "%s/devsvc-repo.tsv", tdir) &&
+             (fp = fopen(tsv, "w")) != 0 &&
+             fputs("cache_sub\t.cache/fixture\ninst_env\tPRERUN_FIXTURE_NO_SUCH_ENV\n", fp) >= 0 && !fclose(fp) &&
+             fixture_git(roots[i], "init", "-q", 0, 0, 0, 0, 0) &&
+             fixture_git(roots[i], "add", "tools/devsvc-repo.tsv", 0, 0, 0, 0, 0) &&
+             fixture_git(roots[i], "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x");
+    }
+    int got = 0;
+    if (ok && !sy_chdir(rb)) {
+        (void)cx_fmt(root, sizeof root, "%s", ra);
+        (void)sy_setenv("DEVSVC_HOME", dir, 1);
+        sy_unsetenv("PRERUN_FIXTURE_NO_SUCH_ENV");
+        accept_cwd_mut = mut;
+        sy_deadline_t d = sy_deadline_in(12000);
+        got = accept_socket(path, &d);
+        accept_cwd_mut = 0;
+        (void)sy_chdir(cwd0);
+        (void)cx_fmt(root, sizeof root, "%s", saved_root);
+    } else ok = 0;
+    if (had_dvh) (void)sy_setenv("DEVSVC_HOME", saved_dvh, 1); else sy_unsetenv("DEVSVC_HOME");
+    int match = 0;
+    if (ok && got && !sy_sha256_hex(ra, strlen(ra), sha)) {
+        sha[16] = 0;
+        char shb[65];
+        if (!cx_fmt(want, sizeof want, "%s/%s/sock", dir, sha) && !sy_sha256_hex(rb, strlen(rb), shb)) {
+            shb[16] = 0;
+            match = !cx_fmt(other, sizeof other, "%s/%s/sock", dir, shb) && strcmp(want, other) &&
+                    !strcmp(path, want);
+        }
+    }
+    (void)sy_remove_all(dir);
+    return ok && got && match;
 }
 
 static int accept_exchange_fixture(const char *reply, long until, int want_rc, int delayed) {
@@ -1511,6 +1586,8 @@ static int self_test(void) {
         accept_start_calls = 0;
         int sub1 = no_socket[0] && accept_resident(no_socket, sy_deadline_in(500), need) == 2 && accept_start_calls == 1;
         fixture_result("accept-tree-start-sub1s-refused", sub1, &failed);
+        fixture_result("accept-tree-start-under-kill-margin-refused",
+            wire_ok && accept_real_stub_fixture(rev, need, 3, 0), &failed);
     }
     fixture_result("accept-tree-real-start-stub-passes", wire_ok && accept_real_stub_fixture(rev, need, 0, 0), &failed);
     fixture_result("accept-tree-wrong-socket-stub-refused", wire_ok && accept_real_stub_fixture(rev, need, 1, 0), &failed);
@@ -1524,6 +1601,9 @@ static int self_test(void) {
     }
     fixture_result("accept-tree-mutant-drop-socket-check-caught", wire_ok && !accept_real_stub_fixture(rev, need, 1, 2), &failed);
     fixture_result("accept-tree-mutant-drop-cwd-caught", wire_ok && !accept_real_stub_fixture(rev, need, 0, 4), &failed);
+    fixture_result("accept-tree-mutant-connect-other-path-caught", wire_ok && !accept_real_stub_fixture(rev, need, 1, 8), &failed);
+    fixture_result("accept-git-cwd-is-root-socket-from-root", accept_cwd_fixture(0), &failed);
+    fixture_result("accept-git-mutant-cwd-dot-caught", !accept_cwd_fixture(1), &failed);
     fixture_result("accept-tree-real-socket-lease", wire_ok && accept_exchange_fixture(lease, need, 0, 0), &failed);
     fixture_result("accept-tree-delayed-instance-keeps-lease",
                    wire_ok && accept_exchange_fixture(lease, need, 0, 1), &failed);
