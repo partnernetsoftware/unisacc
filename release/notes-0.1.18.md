@@ -5,7 +5,7 @@ Note: Development measurements below are from earlier Linux x86_64 development e
 ## What Changed
 
 ### Faster Cross-Directory `-run` Caching
-- Equivalent eligible `.cx` invocations run by absolute path from another working directory, or from a second identical copy of the same source tree (with matching maps, dependencies, options, and inputs), now reuse the `-run` cache instead of recompiling from scratch.
+- Equivalent eligible `.cx` invocations without textual `#include` headers run by absolute path from another working directory, or from a second identical copy of the same source tree (with matching maps, `#pragma cx use` module dependencies, options, and inputs), now reuse the `-run` cache instead of recompiling from scratch.
 - Cache keys anchor relative paths to the nearest ancestor `cxroot.tsv` of the source file, disable tree anchoring when `..` normalization is needed or when sources span multiple roots, bind `cxroot.tsv` contents, and keep `__FILE__`-dependent units pinned to their exact paths.
 - The cache key format version was bumped to 16 so entries from earlier formats are invalidated rather than misread.
 
@@ -27,8 +27,9 @@ Note: Development measurements below are from earlier Linux x86_64 development e
 
 - Damaged package tail with warm cache: Known gap (observed on an earlier APE release in tested damaged-kernel variants; not yet re-measured on the frozen candidate). If a cached run already exists for a healthy APE, subsequent corruption of the appended kernel/package tail can return the cached artifact while cache-off refuses, because the fast product identity only reads the header prefix.
 - Malformed execution model files: Known gap (observed in earlier development testing with deliberately malformed execution models; no identified path from normal C/`.cx` inputs, though reachability from source is not proven impossible).
-- C99 `size_t` prototypes / cJSON: Known gap (earlier Linux observation: `malloc` prototype/signature mismatch when building cJSON; outside the v0.1.18 fix set).
+- cJSON compilation: Known gap (observed in Linux x86_64 `realprog` on the v0.1.18 development candidate: `cJSON.c:234:32: error: comparison of distinct pointer types`; outside the v0.1.18 fix set).
 - Undefined `extern` data in selected single-unit modes: Known gap (earlier Linux development observation: undefined external data symbols are not rejected in all single-unit compilation modes).
 - Multi-unit count boundary: Known gap (earlier development probes with 129, 255, and 256 sources refused with `malformed unit frame`, while the 128-source fixture passed).
 - `environ` symbol binding: Known gap (earlier Linux development probe: direct `extern char **environ` reference was not bound in the tested link mode).
 - Platform coverage and limits: Windows uses the PE entry point rather than the POSIX shell unpacker, macOS x86_64/ARM64 use system `/bin/bash`, and the `noexec` mount check is a Linux-only fixture. Release-candidate qualification results across `lnx/x86_64`, `lnx/arm64`, `osx/x86_64`, `osx/arm64`, `win/x86_64`, and `win/arm64` are in the published evidence files.
+- Textual `#include` headers in `-run` cache receipts: Known gap (observed in Linux x86_64 samples on v0.1.17 and an earlier v0.1.18 development candidate). In tested `.cx` invocations that include a textual header, running from another working directory recompiled rather than hitting the `-run` cache because textual header paths are recorded relative to the current working directory.

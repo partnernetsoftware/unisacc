@@ -105,6 +105,7 @@ static unsigned long long pd_plan_memory_mib, pd_plan_lane_peak_mib;
 static int pd_keep_going = 1;
 static int pd_collect_reds, pd_mut_stop_on_fail;
 static char pd_collect_rev[64], pd_collect_sha[65];
+static char pd_kernel_layout[PD_PW];
 static int pd_env_lookup(const char *dir, const char *key, char *val, size_t vcap);
 static int pd_scout;
 static int pd_rebase_run;
@@ -1609,6 +1610,17 @@ static void pd_peak_stop(int pid, const char *path, char *dst, size_t cap, const
     }
 }
 
+static int pd_needs_kernels(const char *ids) {
+    static const char id[] = "cx-core-run-diff";
+    for (const char *p = ids; p && *p;) {
+        const char *end = strchr(p, ',');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n == sizeof id - 1 && !memcmp(p, id, n)) return 1;
+        p = end ? end + 1 : 0;
+    }
+    return 0;
+}
+
 static int pd_call_window(const char *root, const char *cand, const char *mock_runner,
                           const char *wid, const char *ids, const char *outp,
                           int jobs, int attempt, char *temp_env) {
@@ -1620,7 +1632,14 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
     char *mock[] = {"sh", (char *)mock_runner, "window", (char *)wid, size,
                     (char *)ids, (char *)outp, seq, 0};
     np_result r = {0};
-    char *env[] = {temp_env, 0};
+    char pin_env[PD_PW + 40], *env[3];
+    int envn = 0;
+    if (temp_env) env[envn++] = temp_env;
+    if (!mock_runner && pd_kernel_layout[0] && pd_needs_kernels(ids)) {
+        if (cx_fmt(pin_env, sizeof pin_env, "UNISACC_PRERUN_QUALIFY_LAYOUT=%s", pd_kernel_layout)) return 2;
+        env[envn++] = pin_env;
+    }
+    env[envn] = 0;
     char ep[PD_PW];
     int have_ep = (outp && outp[0] && !cx_fmt(ep, sizeof ep, "%s.stderr", outp));
     /* A retry reuses the same <outp>.stderr path; drop any sidecar from the previous attempt first,
@@ -1632,7 +1651,7 @@ static int pd_call_window(const char *root, const char *cand, const char *mock_r
     int peak_pid = -1;
     pkp[0] = 0;
     if (outp && outp[0] && !cx_fmt(pkp, sizeof pkp, "%s.peak", outp)) peak_pid = pd_peak_start(pkp, pd_child_seconds + 5);
-    int tr = np_run_capped(mock_runner ? mock : real, root, temp_env ? env : 0, pd_child_seconds, s1mp, &r, why, sizeof why);
+    int tr = np_run_capped(mock_runner ? mock : real, root, envn ? env : 0, pd_child_seconds, s1mp, &r, why, sizeof why);
     const char *sampler_life = "none";
     pd_peak_stop(peak_pid, pkp[0] ? pkp : 0, ld_peak, sizeof ld_peak, &sampler_life);
     pd_load_sample(ld_end, sizeof ld_end);
@@ -1825,6 +1844,10 @@ static int pd_recover_serial(const char *root, const char *cand, const char *out
             rc = pd_window_attempt(root, cand, mock_runner, part, "serial-recovery",
                                    ids[i], outp, 1, attempt);
             if (pd_attempt_archive_failed) return -1;
+            if (rc == 2 && pd_kernel_layout[0] && pd_needs_kernels(ids[i])) {
+                pd_refuse("qualify-kernel-window-infrastructure");
+                return -1;
+            }
             if (pd_collect_reds && (rc == 2 || pd_collect_identity(outp))) return -1;
             matched = pd_batch_receipt(outp, ids[i], rc);
             if (matched == 1) break;
@@ -2133,7 +2156,7 @@ static int pd_has_duplicate(char *keys, size_t width, int n) {
 
 /* Preparation and qualification may name the same batch, but only one
  * window may own a receipt path and each phase may schedule an ID once. */
-static const char *pd_validate_windows(const unsigned char *wb, int64_t wn, const char *dir) {
+static const char *pd_validate_windows(const unsigned char *wb, int64_t wn, const char *dir, int *kernels) {
     static char windows[PD_MAX_WINS][32], prep[PD_MAX_WINS][128], batches[PD_PREP_MAXB][128];
     int nw = 0, np = 0, nb = 0, row;
     int64_t pos = 0;
@@ -2146,6 +2169,7 @@ static const char *pd_validate_windows(const unsigned char *wb, int64_t wn, cons
             const char *end = strchr(id, ',');
             size_t n = end ? (size_t)(end - id) : strlen(id);
             if (!n || n >= sizeof batches[0]) return "invalid-window-batch-id";
+            if (!prebuild && !*kernels && pd_needs_kernels(w.ids)) *kernels = 1;
             char *key = 0;
             if (prebuild) {
                 if (np == PD_MAX_WINS) return "prebuild-count-over-limit";
@@ -2170,6 +2194,41 @@ static const char *pd_validate_windows(const unsigned char *wb, int64_t wn, cons
     if (pd_has_duplicate(windows[0], sizeof windows[0], nw)) return "duplicate-window-id";
     if (pd_has_duplicate(batches[0], sizeof batches[0], nb)) return "duplicate-batch-id";
     if (pd_has_duplicate(prep[0], sizeof prep[0], np)) return "duplicate-prebuild-id";
+    return 0;
+}
+
+/* Preparation uses the same source checkout and base as every real window.
+ * The run lock is held; external material is verify-only, never rewritten. */
+static int pd_prepare_kernels(const char *root, const char *cand, const char *dir, const char *base) {
+    char material[PD_PW], candidate[PD_PW], pin[PD_PW], canonical[PD_PW], why[256];
+    const char *external = sy_env("UNISACC_KERNELS_MATERIAL_DIR");
+    int verify = external && *external;
+    if (sy_realpath(cand, candidate, sizeof candidate) <= 0 ||
+        (verify ? (external[0] != '/' || cx_fmt(material, sizeof material, "%s", external)) :
+                  cx_fmt(material, sizeof material, "%s/qualify-kernels-material", dir)) ||
+        sy_setenv("UNISACC_QUALIFY_LAYOUT_BASE", base, 1)) return -1;
+    char *av[] = {"sh", "./unisacc.com", "tools/dvqualify.cx", "--", ".",
+                  "--candidate", candidate, "--prepare-prerun-kernels", material,
+                  verify ? "--verify-kernels" : 0, 0};
+    static const char marker[] = "QUALIFY_LAYOUT_READY\t";
+    np_result r = {0};
+    int seconds = (int)(lm_get("segment", 0) + lm_get("segment.margin", 0));
+    int tr = np_run(av, root, 0, seconds, &r, why, sizeof why);
+    if (r.err) fputs(r.err, stderr);
+    if (tr) fprintf(stderr, "PRERUN_KERNELS_PREP\t%s\n", why);
+    long n = (long)r.outn - (long)(sizeof marker - 1);
+    const char *path = r.out && n > 1 ? r.out + sizeof marker - 1 : 0;
+    int ok = !tr && !r.rc && path && n <= sizeof pin &&
+        !memcmp(r.out, marker, sizeof marker - 1) && path[0] == '/' && path[n - 1] == '\n' &&
+        !memchr(path, '\n', n - 1) && !memchr(path, 0, n - 1) &&
+        !mm_copy(pin, sizeof pin, path, n - 1);
+    np_free(&r);
+    if (!ok) return -1;
+    pin[n - 1] = 0;
+    if (sy_realpath(pin, canonical, sizeof canonical) <= 0 || !tx_eqz(pin, canonical) ||
+        cx_fmt(pd_kernel_layout, sizeof pd_kernel_layout, "%s", pin) ||
+        sy_setenv("UNISACC_KERNELS_MATERIAL_DIR", material, 1)) return -1;
+    printf("PRERUN_KERNELS_LAYOUT\troot=%s\tmaterial=%s\n", pin, material);
     return 0;
 }
 
@@ -2971,6 +3030,8 @@ static int pd_run_one_window(PdWindowRun *run, const PdWindow *window, PdLane *p
                 }
             }
             if (pd_attempt_archive_failed) return pd_refuse("window-lane-diagnostics");
+            if (rc == 2 && pd_kernel_layout[0] && pd_needs_kernels(run_ids))
+                return pd_refuse("qualify-kernel-window-infrastructure");
             {
                 int enospc_hit = 0;
                 if (rc != 0) {
@@ -3378,6 +3439,8 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
     pd_run_wall_ms = 0;
     pd_run_batch_ms = 0;
     pd_run_measured_wins = 0;
+    pd_kernel_layout[0] = 0;
+    if (sy_unsetenv("UNISACC_PRERUN_QUALIFY_LAYOUT")) return pd_refuse("clear-qualify-layout-pin");
     if (!sr_no_purge_pinned(out_dir)) return pd_refuse("evidence-not-pinned");
     if (!root || !root[0]) root = ".";
     if (sy_realpath(root, real_root, sizeof real_root) > 0 && real_root[0]) root = real_root;
@@ -3414,7 +3477,8 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
         mm_free(wb); return pd_refuse("run-output-directory");
     }
     out_dir = canonical_dir;
-    const char *plan_error = pd_validate_windows(wb, wn, out_dir);
+    int kernels = 0;
+    const char *plan_error = pd_validate_windows(wb, wn, out_dir, &kernels);
     if (plan_error) { mm_free(wb); return pd_refuse(plan_error); }
     int marker = pd_scout_state(out_dir);
     if (marker < 0 || (marker && !pd_scout)) { mm_free(wb); return pd_refuse("scout-directory"); }
@@ -3479,6 +3543,16 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
             mm_free(wb); return pd_refuse(pd_collect_reds ? "collect-reds-plan-identity" : "resume-plan-identity");
         }
     }
+    char layout_base[PD_PW] = "/tmp";
+    if (((timed && lanes > 1) || (kernels && !mock_runner)) &&
+        sy_realpath(sy_tmpdir(), layout_base, sizeof layout_base) <= 0) {
+        mm_free(wb);
+        return pd_refuse("window-lane-layout-base");
+    }
+    if (kernels && !mock_runner && pd_prepare_kernels(eff_root, cand, out_dir, layout_base)) {
+        mm_free(wb);
+        return pd_refuse("kernels-prep-failed");
+    }
     pd_prepare_opt_frame4(eff_root, cand, out_dir, mock_runner, resume, wb, wn);
     if (pd_prepare_entry_link(eff_root, cand, out_dir, mock_runner, resume, wb, wn) != 0) {
         mm_free(wb);
@@ -3494,11 +3568,6 @@ static int pd_run_windows(const char *root, const char *cand, const char *out_di
     int infra_same = 0;
     static PdWindowRun progress;
     memset(&progress, 0, sizeof progress);
-    char layout_base[PD_PW] = "/tmp";
-    if (timed && lanes > 1 && sy_realpath(sy_tmpdir(), layout_base, sizeof layout_base) <= 0) {
-        mm_free(wb);
-        return pd_refuse("window-lane-layout-base");
-    }
     PdRolling rolling = {root, eff_root, cand, out_dir, canonical_dir, mock_runner, frozen_rev, layout_base,
                          max_jobs, max_retries, job_cap, lanes, -1, -1, min_free_bytes};
     static PdLane group[PD_MAX_LANES];
@@ -5274,6 +5343,12 @@ int main(int argc, char **argv) {
     }
     if (tx_eqz(sub, "self-test-lane-remove")) {
         if (argc != 4) return pd_refuse("self-test-lane-remove-args");
+        const char *td = sy_tmpdir();
+        long tdn = td ? (long)strlen(td) : 0;
+        while (tdn > 1 && td[tdn - 1] == '/') tdn--;
+        int in_tmp = (!strncmp(argv[3], "/tmp/", 5)) ||
+                     (tdn > 1 && !strncmp(argv[3], td, (size_t)tdn) && argv[3][tdn] == '/');
+        if (!in_tmp) return pd_refuse("self-test-lane-remove-outside-tmpdir");
         if (tx_copy(pd_lane_root, sizeof pd_lane_root, argv[2], (long)strlen(argv[2]))) return pd_refuse("self-test-lane-root-len");
         return pd_lane_remove(argv[3]) == 0 ? 0 : 2;
     }

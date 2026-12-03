@@ -569,6 +569,8 @@ static const char *module_units_inputs[] = {
 static const char checker_old[] = "tests/fixtures/tools-compile/default-regression-old.cx";
 static const char checker_new[] = "tests/tools-compile.cx";
 static const char checker_old_sha[] = "bcb069cc8f9fad535c7a79083c988219fb88040a4804518fb12e6c6f365bd18a";
+static const char checker_old_adapted[] = "tests/fixtures/tools-compile/default-regression-old-85.cx.txt";
+static const char checker_old_adapted_sha[] = "2a7693f5b1f8c9bea84c60ccca93afe2dc3d131bedc0130ebba9192d451cf4f3";
 
 /* --plan reason: per model, the first closure node (or -1 = an args token) that named it; -2 unset */
 static int model_src[64]; static unsigned long cur_models;
@@ -598,7 +600,10 @@ static void mark_batch(Batch *B) {
             if (*mp) mp++;
         }
     }
-    if (tx_eqz(B->id, "tools-default-regression")) mark_root(checker_old);
+    if (tx_eqz(B->id, "tools-default-regression")) {
+        mark_root(checker_old);
+        mark_root(checker_old_adapted);
+    }
     mark_guards(B->id);
     if (!tx_eqz(B->args, "-")) {   /* ';'-separated tokens; {placeholders} skipped */
         const char *at = B->args;
@@ -960,7 +965,7 @@ static int prep_kind_of(const char *name, int kind) {
     if (tx_eqz(name, "streams")) return PK_STREAMS;
     if (tx_eqz(name, "identity-helper")) return PK_IDENT;
     if (tx_eqz(name, "old-product") || tx_eqz(name, "new-product") || tx_eqz(name, "new-models")) return PK_OLDP;
-    if (tx_eqz(name, "old-checker-source") || tx_eqz(name, "new-checker-source")) return PK_CHECKER_SOURCE;
+    if (tx_eqz(name, "old-checker-source") || tx_eqz(name, "old-checker-original") || tx_eqz(name, "new-checker-source")) return PK_CHECKER_SOURCE;
     if (tx_eqz(name, "o1-run") || tx_eqz(name, "o1-net") || tx_eqz(name, "o1-table") ||
         tx_eqz(name, "o2-run") || tx_eqz(name, "o2-net") || tx_eqz(name, "o2-table")) return PK_OPTFRAME4;
     return PK_TOOL;
@@ -976,7 +981,8 @@ static int prep_source(const char *name, int kind, char *src, long cap, char *wh
     if (pk == PK_PROD) { cx_fmt(src, cap, "unisacc.com"); return 0; }
     if (pk == PK_HOSTC) { cx_fmt(src, cap, "tools/libneed-native-material.cx"); return 0; }
     const char *checker = 0;
-    if (tx_eqz(name, "old-checker") || tx_eqz(name, "old-checker-source")) checker = checker_old;
+    if (tx_eqz(name, "old-checker") || tx_eqz(name, "old-checker-original")) checker = checker_old;
+    if (tx_eqz(name, "old-checker-source")) checker = checker_old_adapted;
     if (tx_eqz(name, "new-checker") || tx_eqz(name, "new-checker-source")) checker = checker_new;
     if (checker && (pk == PK_TOOL || pk == PK_CHECKER_SOURCE)) return cx_fmt(src, cap, "%s", checker);
     if (pk == PK_OLDP) { cx_fmt(src, cap, "tools/old-product-material.cx"); return 0; }
@@ -1557,6 +1563,14 @@ static int prep_plan(const char *name, int kind, char *why, int cap) {
         if (tx_eqz(P->src, checker_old) && !tx_eqz(h, checker_old_sha)) {
             cx_fmt(why, cap, "checker-source-pin-mismatch=%s", P->src); return -1;
         }
+        if (tx_eqz(P->src, checker_old_adapted) && !tx_eqz(h, checker_old_adapted_sha)) {
+            cx_fmt(why, cap, "checker-source-pin-mismatch=%s", P->src); return -1;
+        }
+        if (tx_eqz(name, "old-checker") &&
+            (cx_fmt(path, sizeof path, "%s/%s", root, checker_old_adapted) ||
+             sy_lstat(path, &st) || st.kind != 'f' || file_sha(path, h) || !tx_eqz(h, checker_old_adapted_sha))) {
+            cx_fmt(why, cap, "checker-source-pin-mismatch=%s", checker_old_adapted); return -1;
+        }
         if (P->kind == PK_CHECKER_SOURCE) {
             if (cx_fmt(P->path, sizeof P->path, "%s", path)) return -1;
             memcpy(P->sha, h, 65); memcpy(P->closure, h, 65); memcpy(P->id, h, 16); P->id[16] = 0;
@@ -1757,6 +1771,11 @@ static int prep_plan(const char *name, int kind, char *why, int cap) {
         if (cx_fmt(inputs,sizeof inputs,"%s\tlnxci-sealed-elf-v1\t%s",P->closure,lnxci_target)) return -1;
         cx_sha256_hex(inputs,strlen(inputs),P->closure);
     }
+    if (tx_eqz(name, "old-checker")) {
+        char both[160];
+        if (cx_fmt(both, sizeof both, "%s\tdefault-regression-v2\t%s", P->closure, checker_old_adapted_sha)) return -1;
+        cx_sha256_hex(both, strlen(both), P->closure);
+    }
     /* the checkout root is part of the identity: builders such as tools/source-package.cx embed
        the real path of their source file, so one closure built under two roots yields different bytes and must not share a cache name */
     {   char idb[4400]; if (cx_fmt(idb, sizeof idb, "%s%s\troot=%s", P->closure, prod_sha, root)) { cx_fmt(why, cap, "identity=%s", name); return -1; }
@@ -1781,6 +1800,11 @@ static int prep_start(PJob *J, int k) {
     {
         static char s_all[16], s_kit[16];
         static const char *script = "[ -x \"$2\" ] && \"$1\" \"$8\" \"$2\" prep \"$3\" -o \"$4\" --root \"$5\" && exit 0; exec \"$1\" \"$7\" sh \"$6\" \"$3\" -o \"$4\"";
+        static const char *oldscript =
+            "set -eu; w=$(mktemp -d \"${TMPDIR:-/tmp}/unisacc-session-regression-old.XXXXXXXX\"); "
+            "trap 'rm -rf -- \"$w\"' EXIT; cp \"$3\" \"$w/old.cx\"; "
+            "for p in cxroot.tsv cx ext tools; do ln -s \"$5/$p\" \"$w/$p\"; done; "
+            "\"$1\" \"$7\" sh \"$6\" \"$w/old.cx\" -o \"$4\"";
         static const char *sscript = "exec \"$1\" \"$7\" sh \"$6\" \"$3\" -- \"$5\" \"$4\" >/dev/null";   /* streams-material.cx ROOT NEW_OUTDIR (absent) */
         static const char *cscript = "exec \"$1\" \"$7\" sh \"$6\" \"$3\" -- \"$5\" \"$4\" \"$6\" >/dev/null";   /* isolated-streams: explicit candidate compiler */
         static const char *elscript = "exec \"$1\" \"$7\" sh \"$6\" \"$3\" -- \"$5\" \"$4\" --step";   /* entry-link-material.cx ROOT WORKDIR --step */
@@ -1820,6 +1844,10 @@ static int prep_start(PJob *J, int k) {
             av[n++] = bound; av[n++] = s_all; av[n++] = "sh"; av[n++] = product; av[n++] = srcabs;
             for (int i = 0; module_units_inputs[i]; i++) av[n++] = (char *)module_units_inputs[i];
             av[n++] = "-o"; av[n++] = J->tmp;
+        } else if (tx_eqz(P->name, "old-checker")) {
+            if (cx_fmt(srcabs, sizeof srcabs, "%s/%s", root, checker_old_adapted)) return -1;
+            av[n++] = "sh"; av[n++] = "-c"; av[n++] = (char *)oldscript; av[n++] = "sh";
+            av[n++] = bound; av[n++] = image; av[n++] = srcabs; av[n++] = J->tmp; av[n++] = root; av[n++] = product; av[n++] = s_all;
         } else {
             av[n++] = "sh"; av[n++] = "-c"; av[n++] = (char *)(tx_eqz(P->name,"entry-link")?elscript:tx_eqz(P->name,"isolated-streams")?cscript:P->kind == PK_STREAMS || is_net ? sscript : P->kind == PK_MDIR || P->kind == PK_HOSTC ? pscript : P->kind == PK_IDENT ? iscript : script); av[n++] = "sh"; av[n++] = bound; av[n++] = image; av[n++] = srcabs; av[n++] = J->tmp; av[n++] = root; av[n++] = product; av[n++] = s_all; av[n++] = s_kit;
         }
