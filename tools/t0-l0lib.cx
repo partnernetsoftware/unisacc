@@ -1,0 +1,202 @@
+#pragma cx use tier0.l0bind
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.mem
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+typedef void (*initfn_t)(void);
+static long long ns(void) { return (long long)sy_mono_ns(); }
+/* tools/t0-l0lib.cx -- T0 probe: L0 (cx/sys, cx/mem, cx/text) as mappable relocatable objects called in-process.
+ * usage (cwd = source tree root, launcher ./unisacc.com):
+ *   cx tools/t0-l0lib.cx -- build DIR       compile carrier.o pg.o io.o bytes.o text.o into DIR (io/bytes/text with
+ *                                            UNISACC_UNIT_PLAIN=1 -c -funit -b lnx/x86_64 -DRT_EXTERN) and write DIR/l0.sym
+ *   cx tools/t0-l0lib.cx -- call DIR SYM    map the objects into this process (own ELF64 REL loader: PC32, PLT32, GOTPCREL,
+ *                                            64, 32S), run their .init_array, call SYM("hello\n") and flush the carrier stdout
+ * SYM is sy_printf or tx_printf; tx_printf does not exist in cx/ (it is an alias here and is said so on stderr).
+ * Prints MAP_BIND_MS=<read+map+relocate+init ms> on stderr and T0_CALL rc=N. lnx/x86_64 only. */
+
+#define PW 4096
+#define NOBJ 5
+static const char *onames[NOBJ] = { "carrier", "pg", "io", "bytes", "text" };
+static const char *osrc[NOBJ] = { 0, 0, "cx/sys/io.cx", "cx/mem/bytes.cx", "cx/text/text.cx" };
+
+typedef struct { unsigned char id[16]; unsigned short type, mach; unsigned ver; unsigned long entry, phoff, shoff; unsigned flags; unsigned short ehsz, phes, phn, shes, shn, shstr; } eh_t;
+typedef struct { unsigned name, type; unsigned long flags, addr, off, size; unsigned link, info; unsigned long align, ent; } sh_t;
+typedef struct { unsigned name; unsigned char info, other; unsigned short shndx; unsigned long value, size; } sm_t;
+typedef struct { unsigned long off, info; long add; } ra_t;
+
+typedef struct { unsigned char *b; long n; eh_t *eh; sh_t *sh; unsigned long *base; sm_t *sym; long nsym; const char *str; } obj_t;
+extern char **environ;
+static int g_argc; static char **g_argv;   /* handed to the mapped runtime as its process argv */
+static obj_t ob[NOBJ];
+
+static int run_sh(const char *cmd, const char *plain) {
+    char out[8192]; int cut = 0; char full[PW * 2];
+    tx_snprintf(full, sizeof full, "%s%s 2>&1", plain ? "UNISACC_UNIT_PLAIN=1 " : "", cmd);
+    char *av[] = { "/usr/bin/timeout", "80", "/bin/sh", "-c", full, 0 };   /* deadline for the child */
+    int rc = sy_run(av, out, sizeof out, &cut);
+    if (rc) fprintf(stderr, "t0-l0lib: rc %d: %s\n%s\n", rc, cmd, out);
+    return rc;
+}
+
+/* l0.sig: NAME<TAB>NPARAMS<TAB>VARIADIC for every global symbol whose declaration `NAME(...)` followed by
+ * `{` or `;` is found in the L0 sources (cx/sys/lnx-x86_64.c and osrc[]); VARIADIC is 1 iff the parameter
+ * list has `...`. cx/tier0/l0bind.cx reads it; emit never infers variadics from the name. */
+static char *srcs[NOBJ]; static long srcn[NOBJ];
+static int sig_of(const char *name, int *np, int *va) {
+    long nl = (long)strlen(name);
+    for (int i = 0; i < NOBJ; i++) {
+        const char *b = srcs[i]; long n = srcn[i];
+        if (!b) continue;
+        for (long p = 0; p + nl < n; p++) {
+            if (b[p + nl] != '(' || memcmp(b + p, name, (size_t)nl)) continue;
+            if (p > 0) { char c = b[p - 1]; if (c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue; }
+            long q = p + nl + 1, d = 1; int commas = 0, dots = 0, nonsp = 0, isvoid = 0;
+            long st = q;
+            while (q < n && d) { char c = b[q]; if (c == '(') d++; else if (c == ')') d--; else if (c == ',' && d == 1) commas++; else if (c == '.' && q + 2 < n && b[q + 1] == '.' && b[q + 2] == '.') dots = 1; if (d && c != ' ' && c != '\n' && c != '\t') nonsp++; q++; }
+            long r = q; while (r < n && (b[r] == ' ' || b[r] == '\n' || b[r] == '\t')) r++;
+            if (r >= n || (b[r] != '{' && b[r] != ';')) continue;
+            if (nonsp == 4 && !memcmp(b + st, "void", 4)) isvoid = 1;
+            *np = (nonsp == 0 || isvoid) ? 0 : commas + 1; *va = dots;
+            return 0;
+        }
+    }
+    return 1;
+}
+static int build(const char *dir) {
+    char p[PW], c[PW * 2];
+    if (sy_mkdir_all(dir, 0700)) { fprintf(stderr, "t0-l0lib: cannot create %s\n", dir); return 2; }
+    unsigned char *pg; int64_t pn = 0;
+    if (sy_read_file("cx/sys/lnx-x86_64.c", &pg, &pn, 1 << 24)) { fprintf(stderr, "t0-l0lib: run from the tree root\n"); return 2; }
+    /* l0_lib_fini: the library's formal teardown entry; the carrier owns the shared stream table (_u_st_*), so fflush(0) there flushes every unit */
+    /* tier0 prelude exports: cx-flat.h defines these static; the carrier renames the static definitions to
+     * l0f_NAME by macro before the includes, then emits a non-static NAME wrapper that forwards to them, so the
+     * library exports NAME with the cx-flat implementation (no new algorithm). snprintf forwards through
+     * vsnprintf with a va_list built by the same compiler, so its varargs convention is the -funit one. */
+    static const char *wn[] = { "free", "exit", "strncmp", "snprintf", "time", "fclose", "fwrite", "fopen", "getenv", "malloc", "fputs", "atoi", "strdup", "atol", "fflush", "strtol", "realloc", "calloc", "qsort", "fread", "fgets", "abort", "fputc", "vsnprintf", "putchar" };
+    static const char *ww =
+        "void free(void *p) { l0f_free(p); }\n"
+        "void exit(int c) { l0f_exit(c); }\n"
+        "int strncmp(const char *a, const char *b, size_t n) { return l0f_strncmp(a, b, n); }\n"
+        "int vsnprintf(char *b, size_t n, const char *f, va_list ap) { return l0f_vsnprintf(b, n, f, ap); }\n"
+        "int snprintf(char *b, size_t n, const char *f, ...) { va_list ap; va_start(ap, f); int r = l0f_vsnprintf(b, n, f, ap); va_end(ap); return r; }\n"
+        "time_t time(time_t *t) { return l0f_time(t); }\n"
+        "int fclose(FILE *f) { return l0f_fclose(f); }\n"
+        "size_t fwrite(const void *p, size_t s, size_t n, FILE *f) { return l0f_fwrite(p, s, n, f); }\n"
+        "FILE *fopen(const char *p, const char *m) { return l0f_fopen(p, m); }\n"
+        "char *getenv(const char *n) { return l0f_getenv(n); }\n"
+        "void *malloc(size_t n) { return l0f_malloc(n); }\n"
+        "int fputs(const char *s, FILE *f) { return l0f_fputs(s, f); }\n"
+        "int atoi(const char *s) { return l0f_atoi(s); }\n"
+        "char *strdup(const char *s) { return l0f_strdup(s); }\n"
+        "long atol(const char *s) { return l0f_atol(s); }\n"
+        "int fflush(FILE *f) { return l0f_fflush(f); }\n"
+        "long strtol(const char *s, char **e, int b) { return l0f_strtol(s, e, b); }\n"
+        "void *realloc(void *p, size_t n) { return l0f_realloc(p, n); }\n"
+        "void *calloc(size_t n, size_t s) { return l0f_calloc(n, s); }\n"
+        "void qsort(void *v, size_t n, size_t s, int (*c)(const void *, const void *)) { l0f_qsort(v, n, s, c); }\n"
+        "size_t fread(void *p, size_t s, size_t n, FILE *f) { return l0f_fread(p, s, n, f); }\n"
+        "char *fgets(char *s, int n, FILE *f) { return l0f_fgets(s, n, f); }\n"
+        "void abort(void) { l0f_abort(); }\n"
+        "int fputc(int c, FILE *f) { return l0f_fputc(c, f); }\n"
+        "int putchar(int c) { return l0f_putchar(c); }\n";
+    int nw = (int)(sizeof wn / sizeof wn[0]);
+    char *car = malloc(16384); long cl = 0;
+    for (int i = 0; i < nw; i++) cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "#undef __UD_%s\n#define __UD_%s 0\n#define %s l0f_%s\n", wn[i], wn[i], wn[i], wn[i]);
+    cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <errno.h>\n#include <unistd.h>\n#include <time.h>\n#include <stdarg.h>\nvoid l0_lib_fini(void) { l0f_fflush(0); }\n");
+    for (int i = 0; i < nw; i++) cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "#undef %s\n", wn[i]);
+    cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "%s", ww);
+    tx_snprintf(p, sizeof p, "%s/carrier.c", dir); if (sy_write_file(p, car, cl, 0600)) return 2;
+    free(car);
+    char *pgt = malloc((size_t)pn + 32); mm_copy(pgt, (long)pn + 32, "#include <errno.h>\n", 19); mm_copy(pgt + 19, (long)pn + 13, pg, (long)pn);
+    tx_snprintf(p, sizeof p, "%s/pg.c", dir); if (sy_write_file(p, pgt, 19 + (long)pn, 0600)) return 2;
+    free(pgt); free(pg);
+    int bad = 0;
+    tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -b lnx/x86_64 -funit -DRT_UNIT %s/carrier.c -o %s/carrier.o", dir, dir); bad += !!run_sh(c, "1");   /* plain: exports the -funit entries (no SysV shims), the convention io/bytes/text and the tier0 trampolines use */
+    tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -b lnx/x86_64 -funit -DRT_EXTERN %s/pg.c -o %s/pg.o", dir, dir); bad += !!run_sh(c, 0);
+    for (int i = 2; i < NOBJ; i++) {
+        tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -funit -b lnx/x86_64 -DRT_EXTERN %s -o %s/%s.o", osrc[i], dir, onames[i]);
+        bad += !!run_sh(c, "1");
+    }
+    if (bad) { printf("T0_BUILD_FAIL failed=%d\n", bad); return 1; }
+    /* symbol table: obj, symbol, kind, section value */
+    tx_snprintf(p, sizeof p, "%s/l0.sym", dir);
+    FILE *f = fopen(p, "w"); if (!f) return 2;
+    long ng = 0;
+    for (int i = 0; i < NOBJ; i++) {
+        tx_snprintf(c, sizeof c, "%s/%s.o", dir, onames[i]);
+        int64_t n = 0; unsigned char *b;
+        if (sy_read_file(c, &b, &n, 1 << 26)) return 2;
+        eh_t *eh = (eh_t *)b; sh_t *sh = (sh_t *)(b + eh->shoff);
+        for (int s = 0; s < eh->shn; s++) if (sh[s].type == 2) {
+            sm_t *sm = (sm_t *)(b + sh[s].off); long k = (long)(sh[s].size / sizeof(sm_t)); const char *st = (const char *)(b + sh[sh[s].link].off);
+            for (long j = 1; j < k; j++) if ((sm[j].info >> 4) == 1 && sm[j].shndx) { fprintf(f, "%s\t%s\t%u\t%lu\n", onames[i], st + sm[j].name, sm[j].shndx, sm[j].value); ng++; }
+        }
+        free(b);
+    }
+    fclose(f);
+    {
+        for (int i = 0; i < NOBJ; i++) {
+            char cp[PW]; tx_snprintf(cp, sizeof cp, "%s/carrier.c", dir);
+            const char *sp = i == 0 ? cp : i == 1 ? "cx/sys/lnx-x86_64.c" : osrc[i]; int64_t n = 0; unsigned char *b = 0;
+            if (sp && !sy_read_file(sp, &b, &n, 1 << 24)) { srcs[i] = (char *)b; srcn[i] = (long)n; }
+        }
+        tx_snprintf(p, sizeof p, "%s/l0.sig", dir);
+        FILE *g = fopen(p, "w"); if (!g) return 2;
+        long nsig = 0, nva = 0;
+        for (int i = 0; i < NOBJ; i++) {
+            tx_snprintf(c, sizeof c, "%s/%s.o", dir, onames[i]);
+            int64_t n = 0; unsigned char *b;
+            if (sy_read_file(c, &b, &n, 1 << 26)) return 2;
+            eh_t *eh = (eh_t *)b; sh_t *sh = (sh_t *)(b + eh->shoff);
+            for (int s = 0; s < eh->shn; s++) if (sh[s].type == 2) {
+                sm_t *sm = (sm_t *)(b + sh[s].off); long k = (long)(sh[s].size / sizeof(sm_t)); const char *st = (const char *)(b + sh[sh[s].link].off);
+                for (long j = 1; j < k; j++) if ((sm[j].info >> 4) == 1 && sm[j].shndx && (sm[j].info & 15) == 2) {
+                    int np = 0, va = 0;
+                    if (sig_of(st + sm[j].name, &np, &va)) continue;
+                    fprintf(g, "%s\t%d\t%d\n", st + sm[j].name, np, va); nsig++; nva += va;
+                }
+            }
+            free(b);
+        }
+        fclose(g);
+        printf("T0_SIG_OK sigs=%ld variadic=%ld\n", nsig, nva);
+    }
+    printf("T0_BUILD_OK objects=%d globals=%ld sym=%s/l0.sym sig=%s/l0.sig\n", NOBJ, ng, dir, dir);
+    return 0;
+}
+
+/* call: map and bind through cx/tier0/l0bind.cx (the same loader cx/tier0/emit.cx uses) */
+static int call(const char *dir, const char *symname) {
+    long long t0 = ns(); char why[512]; long textn = 0, datan = 0, ngot = 0; int ran = 0;
+    if (l0b_bind(dir, g_argc, g_argv, environ, why, sizeof why)) {
+        fprintf(stderr, "t0-l0lib: %s\n", why);
+        printf("T0_CALL_FAIL bind\n"); return strstr(why, "missing") ? 2 : 1;
+    }
+    l0b_stats(&textn, &datan, &ngot, &ran);
+    long long t1 = ns();
+    fprintf(stderr, "MAP_BIND_MS=%.3f text=%ld data=%ld got=%ld\n", (double)(t1 - t0) / 1e6, textn, datan, ngot);
+    const char *want = symname;
+    if (!strcmp(symname, "tx_printf")) { fprintf(stderr, "t0-l0lib: tx_printf is not defined in cx/; calling sy_printf\n"); want = "sy_printf"; }
+    int (*fn)(const char *, ...) = (int (*)(const char *, ...))l0b_global(want);
+    if (!fn) { printf("T0_CALL_FAIL nosym=%s\n", want); return 1; }
+    fflush(stdout);
+    int rc = fn("hello\n");
+    if (!l0b_global("l0_lib_fini")) { printf("T0_CALL_FAIL nofini\n"); return 1; }
+    l0b_fini();
+    printf("T0_INIT ran=%d\nT0_FINI api=l0_lib_fini\n", ran);
+    printf("T0_CALL rc=%d sym=%s\n", rc, want);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    g_argc = argc; g_argv = argv;
+    if (argc == 3 && !strcmp(argv[1], "build")) return build(argv[2]);
+    if (argc == 4 && !strcmp(argv[1], "call")) return call(argv[2], argv[3]);
+    fprintf(stderr, "usage: t0-l0lib.cx -- build DIR | call DIR SYM\n");
+    return 2;
+}

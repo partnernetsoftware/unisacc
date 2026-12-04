@@ -1,0 +1,48 @@
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.bytes
+/* tools/check-t0-l0lib.cx -- check of tools/t0-l0lib.cx (cwd = source tree root).
+ * usage: cx tools/check-t0-l0lib.cx -- [WORKDIR]   (absolute scratch directory; default a fresh mkdtemp under
+ *        $TMPDIR or /tmp; nothing else is written)
+ * Green: build prints T0_BUILD_OK; sig-variadic: DIR/l0.sig has `sy_printf<TAB>N<TAB>1` (variadic bit from the
+ * source declaration) and `tx_len<TAB>2<TAB>0`; call DIR tx_printf prints "hello" and T0_CALL rc=6 and
+ * MAP_BIND_MS <= 5; init-runs: every .init_array (carrier __init_u included) ran after argc/argv slots were set
+ * (T0_INIT ran>=5); flush-via-api: stdout flushed through the carrier global l0_lib_fini, not a local label;
+ * red: call on an empty directory is refused (nonzero, no hello). Every child runs under `timeout`.
+ * Prints CHECK_T0_L0LIB_OK checks=N or CHECK_T0_L0LIB_FAIL failed=K. */
+static int passes, fails;
+static void note(int ok, const char *name, const char *d) { printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, d ? d : ""); if (ok) passes++; else fails++; }
+static int sh(const char *cmd, char *out, int cap) { char *av[] = { "timeout", "85", "/bin/sh", "-c", (char *)cmd, 0 }; int cut = 0; out[0] = 0; return sy_run(av, out, cap, &cut); }
+int main(int argc, char **argv) {
+    static char c[8192], out[65536], wd[1024];
+    if (argc > 2) { fprintf(stderr, "usage: check-t0-l0lib.cx -- [WORKDIR]\n"); return 2; }
+    if (argc == 2) tx_snprintf(wd, sizeof wd, "%s", argv[1]);
+    else { const char *td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp"; if (sy_mkdtemp(td, "t0l0lib", wd, (int)sizeof wd)) { fprintf(stderr, "check-t0-l0lib: mkdtemp failed\n"); return 2; } }
+    tx_snprintf(c, sizeof c, "timeout 80 sh ./unisacc.com tools/t0-l0lib.cx -- build '%s/lib' 2>&1", wd);
+    int rc = sh(c, out, sizeof out); note(rc == 0 && strstr(out, "T0_BUILD_OK") != 0, "build", rc ? out : 0);
+    {
+        unsigned char *sg = 0; int64_t sn = 0; char p[1100]; int ok = 0;
+        tx_snprintf(p, sizeof p, "%s/lib/l0.sig", wd);
+        if (!sy_read_file(p, &sg, &sn, 1 << 24)) {
+            char *t = calloc((size_t)sn + 2, 1); mm_copy(t + 1, (long)sn + 1, sg, (long)sn); t[0] = '\n';
+            const char *v = strstr(t, "\nsy_printf\t"); const char *l = strstr(t, "\ntx_len\t2\t0\n");
+            if (v) { v = strchr(v + 11, '\t'); ok = v && v[1] == '1' && l; }
+        }
+        note(ok, "sig-variadic", ok ? 0 : "sy_printf variadic bit or tx_len row missing");
+    }
+    tx_snprintf(c, sizeof c, "timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- call '%s/lib' tx_printf 2>&1", wd);
+    rc = sh(c, out, sizeof out);
+    note(rc == 0 && strstr(out, "\nhello\n") != 0 && strstr(out, "T0_CALL rc=6") != 0, "call-hello", rc ? out : 0);
+    { const char *ir = strstr(out, "T0_INIT ran="); note(rc == 0 && ir && atoi(ir + 12) >= 5, "init-runs", ir ? 0 : "no T0_INIT line"); }
+    note(rc == 0 && strstr(out, "T0_FINI api=l0_lib_fini") != 0 && strstr(out, "_u_st_flushall") == 0, "flush-via-api", 0);
+    const char *m = strstr(out, "MAP_BIND_MS="); double ms = m ? atof(m + 12) : 1e9;
+    char d[64]; tx_snprintf(d, sizeof d, "ms=%.3f", ms); note(ms <= 5.0, "map-bind-le-5ms", d);
+    tx_snprintf(c, sizeof c, "mkdir -p '%s/empty' && timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- call '%s/empty' sy_printf 2>&1", wd, wd);
+    rc = sh(c, out, sizeof out); note(rc != 0 && strstr(out, "hello") == 0, "refuse-missing", 0);
+    if (fails) { printf("CHECK_T0_L0LIB_FAIL failed=%d\n", fails); return 1; }
+    printf("CHECK_T0_L0LIB_OK\tchecks=%d\n", passes); return 0;
+}
