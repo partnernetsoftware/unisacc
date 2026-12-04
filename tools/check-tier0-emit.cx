@@ -47,7 +47,7 @@ static int has(const char *hay, const char *needle) {
 
 static int has_at(const char *s, const char *p) { while (*p) if (*s++ != *p++) return 0; return 1; }
 static double ms_val(const char *s) { double v = 0, f = 0.1; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); if (*s == '.') { s++; while (*s >= '0' && *s <= '9') { v += f * (*s++ - '0'); f /= 10; } } return v; }
-#define NCASE 12
+#define NCASE 13
 static const char *cases[NCASE] = {
     /* S2 structs: enum constants, typedef'd self-referential struct with short / char[] members, anonymous typedef
        struct (np_result style), union, global struct array walked as a linked list via ->, block copy, sizeof */
@@ -121,8 +121,13 @@ static const char *cases[NCASE] = {
     "static int mode_of(struct stat *p) { return (int)(p->st_mode & 0777); }\n"
     "int main(void) { struct stat st; st.st_mode = 0100644; st.st_size = 5; st.st_nlink = 1;\n"
     "    return (int)(sizeof st) + (int)st.st_size + mode_of(&st) / 64 + (int)st.st_nlink;\n}\n",
+    /* char array initialised by a brace-wrapped string, global and local: bytes of the string then zeros (97 + 97 + 0 + 0 + 98) */
+    "char g[4] = {\"ab\"};\n"
+    "static const char *names[] = {\"x\", \"yz\"};\n"
+    "int main(void) { char s[4] = {\"ab\"};\n"
+    "    return g[0] + s[0] + s[2] + g[3] + names[1][0] - 'y' + 98 - 97 + 97 - 97; }\n",
 };
-#define NREJ 10
+#define NREJ 13
 static const char *rej[NREJ][3] = {
     { "struct s { int n;\n char d[]; };\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":2\t" },
     { "struct s { int n; } __attribute__((packed));\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":1\t" },
@@ -130,6 +135,9 @@ static const char *rej[NREJ][3] = {
     { "struct s { int n; };\nstatic struct s f(void) { struct s v; v.n = 1; return v; }\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":2\t" },
     { "struct s { int n; };\nstatic int f(long v) { return (int)v; }\nint main(void){ struct s a; a.n = 1;\n return f(a);}\n", "REJECT\tstruct\t", ":4\t" },
     { "struct s { int a : 3; };\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":1\t" }, /* structs run since S2; bitfields still reject */
+    { "int main(void){ int a = 0, b = 0;\n (a, b) = 9;\n return b; }\n", "REJECT\tsyntax\t", ":2\t" },   /* a comma expression is not an lvalue */
+    { "int main(void){ int a = 0, b = 0;\n (a, b)++;\n return b; }\n", "REJECT\tsyntax\t", ":2\t" },
+    { "int main(void){\n return 089; }\n", "REJECT\tsyntax\t", ":2\tinvalid octal literal" },        /* 8 and 9 are not octal digits */
     { "int main(void){\n double d = 1;\n return 0;}\n", "REJECT\tfloat\t", ":2\t" },
     { "int main(void){ int x = 1;\n switch (x) { case 1: return 2; }\n return 0;}\n", "REJECT\tswitch\t", ":2\t" },
     { "static int f(void){return 1;}\nint main(void){ int (*p[2])(void);\n return 0;}\n", "REJECT\tfunction-pointer\t", ":2\t" },
@@ -322,6 +330,10 @@ int main(int argc, char **argv) {
         if (put("libty5.cx", "#pragma cx use sysx.process\nint main(void) { np_result r; return (int)sizeof r; }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
         tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
         e2 = run(c); ok = ok && e2 == 0 && has(g_out, "T0_LTD_READS=") && !has(g_out, "T0_LTD_READS=0\n");
+        /* a prelude macro or variable before `*` (EINVAL*b, errno*b) is a value: no module source is read */
+        if (put("libty6.cx", "#pragma cx use sys.fs\nint main(void) { int b = 3; EINVAL*b; return (EINVAL*b) + (errno*b) > 0; }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
+        ok = ok && run(c) == 0 && has(g_out, "T0_LTD_READS=0\n");
         extra += ok;
         tx_snprintf(b, sizeof b, "CASE\tlib-typedef-lazy\trc=%d,%d\t%s\n", e, e2, ok ? "PASS" : "FAIL"); out(b);
     }

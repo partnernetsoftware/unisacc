@@ -355,8 +355,9 @@ static int is_var(const char *nm) {
 static int assign(void);
 static int expr(void) { /* comma operator: operands run left to right, the last one is the value */
     int t = assign();
+    if (!lex_is_p(&E, ",")) return t;
     while (lex_is_p(&E, ",")) { E.lv = 0; lex_nx(&E); t = assign(); }
-    return t;
+    return rval(t); /* the value of a comma expression is an rvalue: (a, b) = 9 and (a, b)++ are not lvalues */
 }
 static int unary(void);
 static long t_arrsz = -1; /* sizeof of the last array-typed primary or member (decayed to a pointer), -1 none */
@@ -752,6 +753,14 @@ static void decl_local(void) {
                 lex_nx(&E);
                 while (!lex_is_p(&E, "}")) {
                     if (i >= cnt) e_rej("unsupported-decl", "too many array initialisers");
+                    if (E.tk == 's' && es == 1 && i == 0 && !ty_isptr(t)) { /* char a[N] = {"..."}: the braces wrap a string initialiser */
+                        long len = E.dn - E.tv - 1, k;
+                        if (len > cnt) e_rej("unsupported-decl", "too many array initialisers");
+                        for (k = 0; k < cnt; k++) { b3(&E, 0x48, 0x8D, 0x85); d32(&E, -E.frame + k); mov_rcx_rax(&E); imm(&E, k < len ? (unsigned char)g_data[E.tv + k] : 0); assign_to(t); }
+                        i = cnt; lex_nx(&E); if (lex_is_p(&E, ",")) lex_nx(&E);
+                        break;
+                    }
+                    if (E.tk == 's' && !ty_isptr(t)) e_rej("unsupported-decl", "string element in a non-pointer array");
                     b3(&E, 0x48, 0x8D, 0x85); d32(&E, -E.frame + i * es); push(&E);
                     if (ty_isrec(rval(assign()))) e_rej("syntax", "struct initialiser type mismatch");
                     pop_rcx(&E); assign_to(t); i++;
@@ -871,7 +880,9 @@ static int is_known_name(const char *p, int n) {
     nm[n] = 0;
     for (i = E.nl - 1; i >= 0; i--) if (!e_cmp(g_l[i].name, nm)) return 1;
     for (i = 0; i < E.ng; i++) if (!e_cmp(g_g[i].name, nm)) return 1;
-    return en_find(nm) >= 0 || find_f(nm) >= 0;
+    if (en_find(nm) >= 0 || find_f(nm) >= 0) return 1;
+    { int k = t_prel(p, n); if (k >= 0 && t_prk[k] != 0) return 1; } /* a prelude macro, variable or function (EINVAL, errno) is a value, never a typedef */
+    return 0;
 }
 static int t_injdepth;
 static void td_inject_body(void *ud) {
@@ -974,6 +985,14 @@ static void glob_arr_init(long off, int t, long cnt) {
     while (!lex_is_p(&E, "}")) {
         long v; int b;
         if (i >= cnt) e_rej("unsupported-decl", "too many array initialisers");
+        if (E.tk == 's' && es == 1 && i == 0 && !ty_isptr(t)) { /* char a[N] = {"..."}: the braces wrap a string initialiser */
+            long len = E.dn - E.tv - 1, k;
+            if (len > cnt) e_rej("unsupported-decl", "too many array initialisers");
+            for (k = 0; k < len + 1 && k < cnt; k++) g_data[off + k] = g_data[E.tv + k];
+            lex_nx(&E); if (lex_is_p(&E, ",")) lex_nx(&E);
+            break;
+        }
+        if (E.tk == 's' && !ty_isptr(t)) e_rej("unsupported-decl", "string element in a non-pointer array");
         if (E.tk == 's') { v = (long)(g_data + E.tv); lex_nx(&E); }
         else v = cx_bin(0);
         for (b = 0; b < es; b++) g_data[off + i * es + b] = (char)((unsigned long)v >> (8 * b));
