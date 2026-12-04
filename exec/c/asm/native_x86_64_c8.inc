@@ -6354,7 +6354,7 @@ Nk8_4511g:
  movl $4511,%r15d
  jmp natk_gen
 
-/* model ns=2551 nq=1463 nrg=470 start=2548: 255 states translated */
+/* model ns=2554 nq=1465 nrg=470 start=2551: 255 states translated */
 .p2align 2
 Nk9_tab:
  .long 0,0,0,0,0,0,0,0
@@ -6675,7 +6675,8 @@ Nk9_tab:
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0
 Nk9_i62:
  jmp Nk9_62
 Nk9_i63:
@@ -7247,19 +7248,19 @@ Nk9_qlist:
  .long 1334,1375,1376
 .globl natk_d9
 natk_d9:
- cmpl $2551,0(%rbx)
+ cmpl $2554,0(%rbx)
  jne Nk9_no
- cmpl $1463,4(%rbx)
+ cmpl $1465,4(%rbx)
  jne Nk9_no
  cmpl $470,8(%rbx)
  jne Nk9_no
- cmpl $2548,12(%rbx)
+ cmpl $2551,12(%rbx)
  jne Nk9_no
  leaq Nk9_tab(%rip),%rsi
  leaq Nk9_slist(%rip),%rdi
  leaq Nk9_qlist(%rip),%rdx
- movabsq $8504409837420722253,%r10
- movabsq $-8151315796178040280,%r11
+ movabsq $-3138796543596428580,%r10
+ movabsq $-1576812860874410719,%r11
  jmp natk_check
 Nk9_no:
  xorl %eax,%eax
@@ -9336,7 +9337,7 @@ Nk9_167t1:
  jg Nk9_167e0
  jmp Nk9_168
 Nk9_167e0:
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_167e1:
  jmp Nk9_168
@@ -10468,7 +10469,7 @@ Nk9_1827:
 Nk9_1827e0:
  jmp Nk9_1828
 Nk9_1827e1:
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_1827g:
  movl $1827,%r15d
@@ -10540,7 +10541,7 @@ Nk9_1829e2:
  movl $1840,%r15d
  jmp natk_toint
 Nk9_1829e3:
- movl $2522,%r15d
+ movl $2525,%r15d
  jmp natk_toint
 Nk9_1829e4:
  movl $1433,%r15d
@@ -11340,7 +11341,7 @@ Nk9_161e0:
  movq %rax,320(%r15)
  movl 320(%r15),%esi
  call natk_out
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_161g:
  movl $161,%r15d
@@ -11379,7 +11380,7 @@ Nk9_160e0:
  movq %rax,320(%r15)
  movl 320(%r15),%esi
  call natk_out
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_160g:
  movl $160,%r15d
@@ -11706,7 +11707,7 @@ Nk9_240e0:
  addq $84000000,%rsi
  movq 992(%r15),%rdx
  call natk_mset
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_240g:
  movl $240,%r15d
@@ -11809,7 +11810,7 @@ Nk9_164:
  jge Nk_to
  incq %r14
 Nk9_164e0:
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_164g:
  movl $164,%r15d
@@ -12459,7 +12460,7 @@ Nk9_193e1:
  movl $194,%r15d
  jmp natk_toint
 Nk9_193e0:
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_193g:
  movl $193,%r15d
@@ -12779,7 +12780,7 @@ Nk9_1823e0:
  addq $81000000,%rsi
  call natk_mget
  movq %rax,2504(%r15)
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_1823g:
  movl $1823,%r15d
@@ -13540,7 +13541,7 @@ Nk9_395e1:
  movl $406,%r15d
  jmp natk_toint
 Nk9_395e0:
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_395g:
  movl $395,%r15d
@@ -13599,7 +13600,7 @@ Nk9_397e1:
  movl $398,%r15d
  jmp natk_toint
 Nk9_397e0:
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_397g:
  movl $397,%r15d
@@ -13753,7 +13754,7 @@ Nk9_187:
 Nk9_187e0:
  movl 504(%r15),%esi
  call natk_out
- movl $2549,%r15d
+ movl $2552,%r15d
  jmp natk_toint
 Nk9_187g:
  movl $187,%r15d
