@@ -433,10 +433,29 @@ static int verify_link(const char *repo, const char *rev, const char *root, cons
 static char g_std_cache[4096];
 
 /* 1 when REV tracks any entry under DIR, 0 when none, -1 on git failure. */
-static int mirror_tracked(const char *repo, const char *rev, const char *dir) {
+/* 1 when REV tracks a pinned leaf under the mirror dir, 0 when it tracks none (the package is
+ * materialized), -1 on a git failure.  Repo-owned leaves that live beside a pin (the retained core
+ * leaf, sysx local aliases) are not pinned leaves and do not count. */
+static int mirror_tracked(const char *repo, const char *rev, const Pin *pin) {
     np_result result = {0};
+    const char *dir = pin->mirror;
     if (git_ls_tree_mirror(repo, rev, dir, &result)) { np_free(&result); return -1; }
-    int any = result.outn > 0;
+    long root_n = strlen(dir);
+    int any = 0;
+    for (long pos = 0; pos < (long)result.outn && !any;) {
+        const char *row = result.out + pos;
+        long n = tx_chr(row, (long)result.outn - pos, 0);
+        pos += n + 1;
+        if (n <= 53 || row[52] != '\t') { any = 1; break; }
+        const char *path = row + 53;
+        long path_n = n - 53;
+        if (path_n > root_n && path[root_n] == '/' && tx_prefix(path, path_n, dir, root_n)) {
+            const char *leaf = path + root_n + 1;
+            long leaf_n = path_n - root_n - 1;
+            if (retained_leaf(pin, leaf, leaf_n) || sysx_alias_target(pin, leaf, leaf_n)) continue;
+        }
+        any = 1;
+    }
     np_free(&result);
     return any;
 }
@@ -518,9 +537,9 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
      * content-identity cache STD_CACHE/<oid>/<upstream> (tools/std-materialize.cx) and are checked
      * there against the same manifest; SNAP/<mirror_dir> may only be absent or a link to it. */
     {
-        int tr = mirror_tracked(repo, rev, mirror_dir);
+        int tr = mirror_tracked(repo, rev, pin);
         if (tr < 0) { mm_free(mb); return refuse("git-object-missing", pkg, mirror_dir, rev, "ls-tree-failed"); }
-        if (!tr && tx_eqz(pin->scope, "product")) {
+        if (!tr) {   /* every scope: std (product) and ext (chain, kernel) packages alike */
             char snapm[4400], tg[4400];
             sy_stat_t lst;
             if (!g_std_cache[0]) { mm_free(mb); return refuse("materialized-missing", pkg, mirror_dir, "std-cache", "unset"); }
@@ -530,10 +549,16 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
             if (lr == 0) {
                 long tn;
                 char want_tg[4400];
-                if (lst.kind != 'l') { mm_free(mb); return refuse("mirror-not-materialized", pkg, mirror_dir, "absent-or-link", "real-entry"); }
-                tn = sy_readlink(snapm, tg, sizeof tg - 1);
-                if (tn < 0 || cx_fmt(want_tg, sizeof want_tg, "%s/%s", cbase, pin->upstream) || !tx_same(tg, tn, want_tg, strlen(want_tg))) {
-                    mm_free(mb); return refuse("invalid-link-target", pkg, mirror_dir, "std-cache-dir", "snapshot-target");
+                if (lst.kind == 'd') {
+                    /* std-materialize --copy placed real files (beside any repo-owned leaves): verify the
+                     * snapshot's own bytes against the same manifest instead of the cache. */
+                    froot = root; fdir = mirror_dir;
+                } else if (lst.kind != 'l') { mm_free(mb); return refuse("mirror-not-materialized", pkg, mirror_dir, "absent-link-or-copy", "real-entry"); }
+                else {
+                    tn = sy_readlink(snapm, tg, sizeof tg - 1);
+                    if (tn < 0 || cx_fmt(want_tg, sizeof want_tg, "%s/%s", cbase, pin->upstream) || !tx_same(tg, tn, want_tg, strlen(want_tg))) {
+                        mm_free(mb); return refuse("invalid-link-target", pkg, mirror_dir, "std-cache-dir", "snapshot-target");
+                    }
                 }
             } else if (lr != -ENOENT) { mm_free(mb); return refuse("mirror-unreadable", pkg, mirror_dir, "absent-or-link", "lstat-error"); }
         }

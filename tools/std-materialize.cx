@@ -3,7 +3,8 @@
  *   cx tools/std-materialize.cx -- materialize [--root R] [--cxpkgs DIR] [--cache DIR] [--scope S]
  *                                  [--package P]... [--link]
  *
- * For every row of R/build/ext-package-pins.tsv (default scope product, i.e. the cx std packages)
+ * For every row of R/build/ext-package-pins.tsv (default scope all: the cx std packages under cx/
+ * and the ext packages under ext/; --scope product|chain|kernel narrows it)
  * the pinned commit's top-level tree (std/ or pkgs/) is extracted with `git archive` from the
  * cx-pkgs repository (no clone, no worktree) into CACHE/<commit>/, atomically (temp dir + rename).
  * Every row of build/ext-package-files/<pkg>.tsv is then re-hashed from the cache (no cached
@@ -25,8 +26,9 @@
 #pragma cx use text.text
 #pragma cx use text.fmt
 #pragma cx use mem.heap
+#pragma cx use mem.bytes
 
-static char g_root[2048] = ".", g_pkgs[2048], g_cache[2048], g_scope[32] = "product";
+static char g_root[2048] = ".", g_pkgs[2048], g_cache[2048], g_scope[32] = "all";
 static const char *g_only[32];
 static int g_nonly, g_link, g_snapshot, g_copy;
 
@@ -50,6 +52,12 @@ static int find_cxpkgs(void) {
         long n = tx_len(real, sizeof real);
         while (n > 0 && real[n - 1] != '/') n--;
         if (n > 0 && !cx_fmt(g_pkgs, sizeof g_pkgs, "%.*scx-pkgs", (int)n, real) && is_git_repo(g_pkgs)) return 0;
+    }
+    /* snapshot makers run from the checkout with --root pointing at a TMPDIR snapshot (and often an
+       isolated HOME): the checkout's sibling cx-pkgs is the next place to look */
+    if (sy_realpath(".", real, sizeof real) == 0) {
+        long n = tx_len(real, sizeof real);
+        if (!cx_fmt(g_pkgs, sizeof g_pkgs, "%.*s/../cx-pkgs", (int)n, real) && is_git_repo(g_pkgs)) return 0;
     }
     if (h && h[0] && !cx_fmt(g_pkgs, sizeof g_pkgs, "%s/repos/cx-pkgs", h) && is_git_repo(g_pkgs)) return 0;
     g_pkgs[0] = 0;
@@ -242,30 +250,78 @@ static long count_tree(const char *dir) {
     return rc < 0 ? rc : n;
 }
 
-/* --copy: real files instead of a symlink (seed/ident.c does not walk symlinked directories, so a
-   snapshot whose SID must include std content needs real files).  0, or -errno. */
-static int copy_tree(const char *src, const char *dst) {
-    sy_dir_t d;
-    int rc = sy_dir_open(&d, src);
-    if (rc) return rc;
-    while ((rc = sy_dir_next(&d)) == 1) {
-        char s[2600], t[2600], cur[2600];
-        sy_stat_t st;
-        if (cx_fmt(s, sizeof s, "%s/%s", src, d.name) || cx_fmt(t, sizeof t, "%s/%s", dst, d.name)) { rc = -36; break; }
-        if (d.kind == 'd') {
-            if ((rc = sy_mkdir_all(t, 0755)) || (rc = copy_tree(s, t))) break;
-        } else if (d.kind == 'l') {
-            long k = sy_readlink(s, cur, sizeof cur - 1);
-            if (k <= 0) { rc = -5; break; }
-            cur[k] = 0;
-            if ((rc = sy_symlink(cur, t))) break;
-        } else {
-            if ((rc = sy_lstat(s, &st)) || (rc = sy_copy(s, t, 0644))) break;
-            if ((rc = sy_chmod(t, (st.mode & 0111) ? 0755 : 0644))) break;
+/* --copy places real files (seed/ident.c does not walk symlinked directories, so a snapshot whose SID
+   must include the package content needs real files), one manifest row at a time (copy_row below).
+   Walk the data rows of R/build/ext-package-files/<pkg>.tsv: fn(mirror_relative, mode, ctx) for each;
+   stops at the first nonzero.  -1 when the manifest cannot be read. */
+typedef int (*row_fn)(const char *rel, const char *mode, void *ctx);
+static int each_row(const char *pkg, row_fn fn, void *ctx) {
+    char mf[2400];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (cx_fmt(mf, sizeof mf, "%s/build/ext-package-files/%s.tsv", g_root, pkg) || sy_read_file(mf, &b, &n, 1 << 22)) return -1;
+    long i = 0, ls = 0, lineno = 0;
+    int rc = 0;
+    while (!rc && i <= n) {
+        if (i == n || b[i] == '\n') {
+            long ln = i - ls;
+            if (ln > 0 && lineno++ > 0) {
+                char rel[512], mode[16];
+                if (field((const char *)b + ls, ln, 1, rel, sizeof rel) || field((const char *)b + ls, ln, 2, mode, sizeof mode)) rc = -1;
+                else rc = fn(rel, mode, ctx);
+            }
+            ls = i + 1;
         }
+        i++;
     }
-    sy_dir_close(&d);
-    return rc < 0 ? rc : 0;
+    mm_free(b);
+    return rc;
+}
+static int leaf_absent(const char *rel, const char *mode, void *ctx) {
+    char p[3000];
+    sy_stat_t st;
+    (void)mode;
+    if (cx_fmt(p, sizeof p, "%s/%s", (const char *)ctx, rel)) return 1;
+    return sy_lstat(p, &st) == 0 ? 0 : 1;
+}
+/* 1 when every manifest leaf exists under MP, 0 when one is missing, -1 on a manifest error. */
+static int manifest_leaves_present(const char *pkg, const char *mp) {
+    int rc = each_row(pkg, leaf_absent, (void *)mp);
+    return rc < 0 ? -1 : rc ? 0 : 1;
+}
+typedef struct { const char *src, *dst, *pkg; } CopyCtx;
+/* --copy: one manifest row, from the verified cache dir into the mirror dir.  An existing target must
+   already hold the same bytes (or link text); anything else is a conflict, never overwritten. */
+static int copy_row(const char *rel, const char *mode, void *ctx) {
+    CopyCtx *c = (CopyCtx *)ctx;
+    char s[3000], t[3000], a[1024], bt[1024];
+    sy_stat_t st;
+    if (cx_fmt(s, sizeof s, "%s/%s", c->src, rel) || cx_fmt(t, sizeof t, "%s/%s", c->dst, rel)) return refuse("path", c->pkg, rel);
+    int link = tx_eqz(mode, "120000");
+    int rc = sy_lstat(t, &st);
+    if (rc && rc != -2) return refuse("lstat", c->pkg, t);
+    if (link) {
+        long k = sy_readlink(s, a, sizeof a - 1);
+        if (k <= 0) return refuse("link-missing", c->pkg, s);
+        a[k] = 0;
+        if (rc == 0) {
+            long m = st.kind == 'l' ? sy_readlink(t, bt, sizeof bt - 1) : -1;
+            if (m != k || !mm_same(a, bt, k)) return refuse("copy-conflict", c->pkg, t);
+            return 0;
+        }
+        return sy_symlink(a, t) ? refuse("copy", c->pkg, t) : 0;
+    }
+    if (rc == 0) {
+        unsigned char *x = 0, *y = 0;
+        int64_t xn = 0, yn = 0;
+        int same = st.kind == 'f' && !sy_read_file(s, &x, &xn, 1 << 26) && !sy_read_file(t, &y, &yn, 1 << 26) &&
+                   xn == yn && (xn == 0 || mm_same(x, y, (long)xn));
+        if (x) mm_free(x);
+        if (y) mm_free(y);
+        return same ? 0 : refuse("copy-conflict", c->pkg, t);
+    }
+    if (sy_copy(s, t, 0644) || sy_chmod(t, tx_eqz(mode, "100755") ? 0755 : 0644)) return refuse("copy", c->pkg, t);
+    return 0;
 }
 
 static int place_link(const char *pkg, const char *mirror, const char *dir, char *lout, int lcap) {
@@ -274,21 +330,28 @@ static int place_link(const char *pkg, const char *mirror, const char *dir, char
     if (cx_fmt(lp, sizeof lp, "%s/%s", g_root, mirror)) return refuse("path", pkg, mirror);
     cx_fmt(lout, lcap, "%s", lp);
     int rc = sy_lstat(lp, &st);
+    if (g_copy) {
+        /* copy only the manifest rows, into a fresh or existing real dir (repo-owned leaves such as
+           ext/textx/deflate.cx or the sysx aliases stay); an old link to the cache is replaced */
+        if (rc == 0 && st.kind == 'l' && sy_unlink(lp)) return refuse("unlink", pkg, lp);
+        if (rc == 0 && st.kind != 'l' && st.kind != 'd') return refuse("mirror-is-real", pkg, lp);
+        if (rc && rc != -2) return refuse("lstat", pkg, lp);
+        if (sy_mkdir_all(lp, 0755)) return refuse("mkdir", pkg, lp);
+        CopyCtx c = {dir, lp, pkg};
+        int er = each_row(pkg, copy_row, &c);
+        return er < 0 ? refuse("manifest-row", pkg, mirror) : er ? 1 : 0;
+    }
     if (rc == 0 && st.kind != 'l') {
         /* --snapshot: a snapshot of a commit that still tracks the mirror keeps it (transition) */
         if (g_snapshot && st.kind == 'd') { printf("STD_MAT\tSKIP\tpackage=%s\treason=tracked-mirror\tpath=%s\n", pkg, lp); return -3; }
         return refuse("mirror-is-real", pkg, lp);
     }
     if (rc == 0) {
-        long k = g_copy ? 0 : sy_readlink(lp, cur, sizeof cur - 1);
+        long k = sy_readlink(lp, cur, sizeof cur - 1);
         if (k > 0) { cur[k] = 0; if (tx_eqz(cur, dir)) return 0; }
         if (sy_unlink(lp)) return refuse("unlink", pkg, lp);
     } else if (rc != -2) {
         return refuse("lstat", pkg, lp);   /* only ENOENT counts as absent */
-    }
-    if (g_copy) {
-        if (sy_mkdir_all(lp, 0755) || copy_tree(dir, lp)) return refuse("copy", pkg, lp);
-        return 0;
     }
     if (sy_symlink(dir, lp)) return refuse("symlink", pkg, lp);
     return 0;
@@ -319,17 +382,22 @@ static int materialize(void) {
                     field(line, ln, 5, man, sizeof man) || field(line, ln, 6, scope, sizeof scope)) {
                     mm_free(b); return refuse("pins-row", 0, pins);
                 }
-                if (tx_eqz(scope, g_scope) && wanted(pkg)) {
+                if ((tx_eqz(g_scope, "all") || tx_eqz(scope, g_scope)) && wanted(pkg)) {
                     long t = 0;
                     int files = 0;
                     seen++;
                     while (up[t] && up[t] != '/') { top[t] = up[t]; t++; }
                     top[t] = 0;
                     why[0] = 0;
-                    if (g_snapshot) {   /* tracked mirror in the snapshot: nothing to fetch */
+                    /* tracked mirror in a --snapshot (link mode): nothing to fetch.  --copy never skips: an
+                       existing copy is compared row by row against the verified cache (copy_row). */
+                    if (g_snapshot && !g_copy) {
                         char mp[2400];
                         sy_stat_t mst;
-                        if (!cx_fmt(mp, sizeof mp, "%s/%s", g_root, mirror) && sy_lstat(mp, &mst) == 0 && mst.kind == 'd') {
+                        /* tracked = every manifest leaf is present (a dir holding only repo-owned leaves
+                           beside a pin, e.g. ext/textx/deflate.cx, is not a tracked mirror) */
+                        if (!cx_fmt(mp, sizeof mp, "%s/%s", g_root, mirror) && sy_lstat(mp, &mst) == 0 && mst.kind == 'd' &&
+                            manifest_leaves_present(pkg, mp) == 1) {
                             printf("STD_MAT\tSKIP\tpackage=%s\treason=tracked-mirror\tpath=%s\n", pkg, mp);
                             ls = i + 1; i++;
                             continue;
