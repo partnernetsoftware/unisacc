@@ -78,14 +78,16 @@ static const char *g_hdrpath(void) { const char *e = sy_env("T0_L0_HEADER"); ret
 /* append the definition of the static function NAME found in header text H[0..N) to OUT (cap CAP, used *OL): the text of the definition
  * from after `static ` to its closing brace, with NAME( renamed t0_NAME( ; a prototype (`;` after the parameters) is skipped.
  * 0 found, 1 not found, 2 capacity or unterminated body */
-static int wrap_one(const unsigned char *h, long n, const char *name, char *out, long cap, long *ol) {
+static int wrap_one(const unsigned char *h, long n, const char *name, int helper, char *out, long cap, long *ol) {
     long nl = (long)strlen(name), i = 0;
     while (i < n) {
-        long ls = i, le = i, p = -1, q, e, dep = 0, k;
+        long ls = i, le = i, p = -1, q, e, dep = 0, k, pre = 0;
         while (le < n && h[le] != '\n') le++;
         i = le + 1;
-        if (le - ls < 8 || memcmp(h + ls, "static ", 7)) continue;
-        for (k = ls + 7; k + nl < le; k++) if (h[k + nl] == '(' && !memcmp(h + k, name, (size_t)nl) && !is_idc(h[k - 1])) { p = k; break; }
+        if (le - ls >= 8 && !memcmp(h + ls, "static ", 7)) pre = 7;
+        else if (helper && le - ls >= 22 && !memcmp(h + ls, "__UNISA_LIBC_LINKAGE ", 21)) pre = 21; /* a helper the library exports from its own carrier in -funit builds */
+        if (!pre) continue;
+        for (k = ls + pre; k + nl < le; k++) if (h[k + nl] == '(' && !memcmp(h + k, name, (size_t)nl) && !is_idc(h[k - 1])) { p = k; break; }
         if (p < 0) continue;
         q = p + nl + 1; { long d = 1; while (q < n && d) { if (h[q] == '(') d++; else if (h[q] == ')') d--; q++; } }
         while (q < n && (h[q] == ' ' || h[q] == '\n' || h[q] == '\t')) q++;
@@ -102,10 +104,11 @@ static int wrap_one(const unsigned char *h, long n, const char *name, char *out,
             else if (c == '}') { dep--; if (!dep) { e++; break; } }
             e++;
         }
-        { long a = ls + 7, need = (p - a) + 3 + nl + (e - (p + nl)) + 2;
+        { long a = ls + pre, need = (p - a) + 3 + nl + (e - (p + nl)) + 12;
           if (*ol + need >= cap) return 2;
+          if (helper) { mm_copy(out + *ol, cap - *ol, "static ", 7); *ol += 7; } /* the helper stays carrier-internal; wrap_all renames it t0h_NAME everywhere */
           mm_copy(out + *ol, cap - *ol, h + a, p - a); *ol += p - a;
-          mm_copy(out + *ol, cap - *ol, "t0_", 3); *ol += 3;
+          if (!helper) { mm_copy(out + *ol, cap - *ol, "t0_", 3); *ol += 3; }
           mm_copy(out + *ol, cap - *ol, h + p, e - p); *ol += e - p;
           out[(*ol)++] = '\n'; }
         return 0;
@@ -115,6 +118,7 @@ static int wrap_one(const unsigned char *h, long n, const char *name, char *out,
 /* every name of the table, in table order; *OUT is malloc'd (caller frees).  A listed name that the header does not define is an error. */
 static int wrap_all(const char *hdr, const char *table, char **out, long *on) {
     unsigned char *h = 0, *t = 0; int64_t hn = 0, tn = 0; long i = 0, ol = 0; char *o; int bad = 0;
+    char hn_[16][64]; int nh = 0; /* helper names: the table rows whose second column starts with "helper" */
     *out = 0; *on = 0;
     if (sy_read_file(hdr, &h, &hn, 1 << 26)) { fprintf(stderr, "t0-l0lib: cannot read %s\n", hdr); return 2; }
     if (sy_read_file(table, &t, &tn, 1 << 20)) { fprintf(stderr, "t0-l0lib: cannot read %s\n", table); free(h); return 2; }
@@ -125,13 +129,32 @@ static int wrap_all(const char *hdr, const char *table, char **out, long *on) {
         if (t[i] != '#' && e > i) {
             for (k = 0; i + k < e && t[i + k] != '\t' && k < 63; k++) nm[k] = (char)t[i + k];
             nm[k] = 0;
-            r = wrap_one(h, hn, nm, o, 1 << 17, &ol);
-            if (r) { fprintf(stderr, "t0-l0lib: wrap %s: %s\n", nm, r == 1 ? "no static definition in the header" : "capacity or unterminated body"); bad = 1; }
+            { int helper = i + k + 7 <= e && t[i + k] == '\t' && !memcmp(t + i + k + 1, "helper", 6);
+              r = wrap_one(h, hn, nm, helper, o, 1 << 17, &ol);
+              if (helper && nh < 16) { tx_snprintf(hn_[nh++], 64, "%s", nm); }
+              if (r) { fprintf(stderr, "t0-l0lib: wrap %s: %s\n", nm, r == 1 ? "no static definition in the header" : "capacity or unterminated body"); bad = 1; } }
         }
         i = e + 1;
     }
     free(h); free(t);
     if (bad) { free(o); return 2; }
+    if (nh) { /* rename each helper token (whole identifier) to t0h_NAME in every emitted text: the carrier's use scan marks header names by token, and a marked
+                 _unisa_fd or _u_st_slot makes the header drop the stream-flush function the carrier needs, so the copies carry their own names */
+        char *o2 = malloc(1 << 17); long q = 0, j = 0;
+        while (j < ol) {
+            int hit = -1, hh;
+            if (is_idc(o[j]) && (j == 0 || !is_idc(o[j - 1]))) {
+                long m = j; while (m < ol && is_idc(o[m])) m++;
+                for (hh = 0; hh < nh; hh++) if ((long)strlen(hn_[hh]) == m - j && !memcmp(o + j, hn_[hh], (size_t)(m - j))) hit = hh;
+                if (hit >= 0) { if (q + (m - j) + 8 >= (1 << 17)) { free(o); free(o2); return 2; } mm_copy(o2 + q, (1 << 17) - q, "t0h_", 4); q += 4; mm_copy(o2 + q, (1 << 17) - q, o + j, m - j); q += m - j; j = m; continue; }
+                if (q + (m - j) >= (1 << 17)) { free(o); free(o2); return 2; }
+                mm_copy(o2 + q, (1 << 17) - q, o + j, m - j); q += m - j; j = m; continue;
+            }
+            if (q + 1 >= (1 << 17)) { free(o); free(o2); return 2; }
+            o2[q++] = o[j++];
+        }
+        free(o); o = o2; ol = q;
+    }
     *out = o; *on = ol;
     return 0;
 }
@@ -180,7 +203,7 @@ static int build(const char *dir) {
     int nw = (int)(sizeof wn / sizeof wn[0]);
     char *car = malloc(1 << 18); long cl = 0;
     for (int i = 0; i < nw; i++) cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "#undef __UD_%s\n#define __UD_%s 0\n#define %s l0f_%s\n", wn[i], wn[i], wn[i], wn[i]);
-    cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <errno.h>\n#include <unistd.h>\n#include <time.h>\n#include <stdarg.h>\nvoid l0_lib_fini(void) { l0f_fflush(0); }\n");
+    cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <errno.h>\n#include <unistd.h>\n#include <time.h>\n#include <dirent.h>\n#include <stdarg.h>\nvoid l0_lib_fini(void) { l0f_fflush(0); }\n");
     for (int i = 0; i < nw; i++) cl += tx_snprintf(car + cl, (1 << 18) - (size_t)cl, "#undef %s\n", wn[i]);
     cl += tx_snprintf(car + cl, (1 << 18) - (size_t)cl, "%s", ww);
     if (wrapn > 0) { if (cl + wrapn + 1 >= (1 << 18)) return 2; mm_copy(car + cl, (1 << 18) - cl, wrapt, wrapn); cl += wrapn; }
