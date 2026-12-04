@@ -1,0 +1,89 @@
+/* Checks tools/affected.cx --run window admission and --resume: sh ./unisacc.com tools/check-affected-window.cx [-- --tool ABS_AFFECTED.cx]   (from the repo root)
+   Every case runs the real tool (the --tool variant is only for mutation self-proof) on short real batches.
+     parallel   8 short measured batches, -j 8: no start-deadline; at least 7 BATCH_RUN PASS (the 8th may need materials)
+     fallback   a batch with 1 or 2 timing samples keeps the registered-budget estimate: started second it is DEFERRED start-deadline
+     resume     --start-deadline-ms 0 --resume F: every selected id is written to F as one comma-joined line, usable as --ids
+     materials  a needs-materials deferral is not written to the resume file
+   Prints PASS/FAIL lines and CHECK_AFFECTED_WINDOW<TAB>failed=N. */
+#pragma unisa use sys.fs
+#pragma unisa use sys.proc
+#pragma unisa use text.text
+#pragma unisa use sys.posix
+#pragma unisa use sys.env
+#pragma unisa use sysx.run
+#pragma unisa use mem.bytes
+
+#define OUTCAP (1L << 18)
+static int failed;
+static char out[OUTCAP], rbuf[4096], resume_p[4400], tool_abs[4400], prod_abs[4400], root_abs[4096];
+static void ck(int ok, const char *name) { if (!ok) failed++; printf("%s\taffected-window.%s\n", ok ? "PASS" : "FAIL", name); }
+static int has(const char *s) { long n = tx_len(out, OUTCAP), m = tx_len(s, 512), i; for (i = 0; i + m <= n; i++) if (tx_prefix(out + i, n - i, s, m)) return 1; return 0; }
+static int count(const char *s) { long n = tx_len(out, OUTCAP), m = tx_len(s, 512), i; int c = 0; for (i = 0; i + m <= n; i++) if (tx_prefix(out + i, n - i, s, m)) c++; return c; }
+/* run affected with ARGS; stdout into out; the exit code or -1 */
+static int run(char **args) {
+    char *argv[24]; int i = 0, k, ofd, efd, pid, ex = 0, code = 0, sig = 0; long n = 0, r; char junk[4096];
+    argv[i++] = "sh"; argv[i++] = prod_abs; argv[i++] = tool_abs; argv[i++] = "--";
+    for (k = 0; args[k] && i < 23; k++) argv[i++] = args[k];
+    argv[i] = 0;
+    pid = px_spawn_spool(argv, 0, SY_SPAWN_STDERR_SPLIT, &ofd, &efd);
+    if (pid < 0) return -1;
+    while (n < OUTCAP - 1 && (r = sy_read(ofd, out + n, OUTCAP - 1 - n)) > 0) n += r;
+    out[n] = 0;
+    while (sy_read(ofd, junk, sizeof junk) > 0) {}
+    while (sy_read(efd, junk, sizeof junk) > 0) {}
+    sy_close(ofd); sy_close(efd);
+    if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return -1;
+    return code;
+}
+static int read_resume(void) { size_t n = 0; char *s = cx_read(resume_p, &n); long i; if (!s) { rbuf[0] = 0; return -1; } if (n > sizeof rbuf - 1) n = sizeof rbuf - 1; for (i = 0; i < (long)n; i++) rbuf[i] = s[i]; rbuf[n] = 0; free(s); return 0; }
+static int rhas(const char *id) { long n = tx_len(rbuf, 4096), m = tx_len(id, 128), i; for (i = 0; i + m <= n; i++) if (tx_prefix(rbuf + i, n - i, id, m) && (i == 0 || rbuf[i-1] == ',') && (rbuf[i+m] == ',' || rbuf[i+m] == '\n' || !rbuf[i+m])) return 1; return 0; }
+/* first batch id in build/batch-times.tsv with 1 or 2 samples and a numeric max_ms; "" when none */
+static const char *scarce(void) {
+    static char id[128]; size_t tn = 0; char *t = cx_read("build/batch-times.tsv", &tn); long at = 0, e, k, c[8], nc;
+    id[0] = 0; if (!t) return id;
+    while (at < (long)tn) {
+        e = at; while (e < (long)tn && t[e] != '\n') e++;
+        if (t[at] != '#') {
+            nc = 0; for (k = at; k <= e && nc < 8; k++) if (k == e || t[k] == '\t') c[nc++] = k;
+            if (nc >= 7 && c[6] - c[5] - 1 == 1 && (t[c[5] + 1] == '1' || t[c[5] + 1] == '2') && t[c[1] + 1] >= '0' && t[c[1] + 1] <= '9' && c[0] - at < 127 && t[c[3] + 1] == '8' && t[c[3] + 2] == '5' && t[c[3] + 3] == '0') {
+                long j; for (j = 0; j < c[0] - at; j++) id[j] = t[at + j]; id[j] = 0; return id; }
+        }
+        at = e + 1;
+    }
+    return id;
+}
+int main(int argc, char **argv) {
+    const char *sc; char ids[600];
+    if (sy_cwd(root_abs, sizeof root_abs) < 0 || cx_fmt(prod_abs, sizeof prod_abs, "%s/unisacc.com", root_abs)) return 2;
+    if (argc >= 3 && tx_eqz(argv[1], "--tool")) { if (cx_fmt(tool_abs, sizeof tool_abs, "%s", argv[2])) return 2; }
+    else if (cx_fmt(tool_abs, sizeof tool_abs, "%s/tools/affected.cx", root_abs)) return 2;
+    if (cx_fmt(resume_p, sizeof resume_p, "%s/affected-window-%d.resume", sy_tmpdir(), sy_pid())) return 2;
+    {   char *a[] = {"--ids", "loadavg-lib,cx-driver-path,owned,sys-reslive,cx-slice,afalg-crosscheck,as-limit,assembler", "--run", "-j", "8", "--resume", resume_p, 0};
+        int rc = run(a);
+        char br[64], dm[96];
+        if (cx_fmt(br, sizeof br, "%s\tid=", "BATCH_RUN") || cx_fmt(dm, sizeof dm, "%s\tassembler\tneeds-materials", "DEFERRED")) return 2;
+        ck(count(br) >= 7 && count("status=PASS") >= 7 && !has("\tstart-deadline") && rc != 1, "parallel");
+        ck(has(dm) && read_resume() == 0 && !rhas("assembler"), "materials");
+    }
+    sc = scarce();
+    if (!*sc) printf("UNMEASURED\taffected-window.fallback\tno batch with 1-2 samples in build/batch-times.tsv\n");
+    else {
+        char *a[] = {"--ids", ids, "--run", "-j", "8", 0};
+        if (cx_fmt(ids, sizeof ids, "loadavg-lib,%s", sc)) return 2;
+        run(a);
+        { char want[200]; ck(!cx_fmt(want, sizeof want, "%s\t%s\tstart-deadline", "DEFERRED", sc) && has(want), "fallback"); }
+    }
+    {   char *a[] = {"--ids", "loadavg-lib,cx-slice,owned", "--run", "--start-deadline-ms", "0", "--resume", resume_p, 0};
+        int rc = run(a);
+        ck(rc == 3 && read_resume() == 0 && rhas("loadavg-lib") && rhas("cx-slice") && rhas("owned"), "resume");
+        {   char arg[600]; char *b[] = {"--ids", arg, "--list-only", 0}; long n = tx_len(rbuf, 4096);
+            if (n > 0 && rbuf[n - 1] == '\n') n--;
+            if (n > 500 || cx_fmt(arg, sizeof arg, "%.*s", (int)n, rbuf)) return 2;
+            rc = run(b);
+            ck(rc == 0 && has("loadavg-lib") && has("cx-slice") && has("owned"), "resume-as-ids");
+        }
+    }
+    sy_unlink(resume_p);
+    printf("CHECK_AFFECTED_WINDOW\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
