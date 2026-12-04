@@ -29,6 +29,10 @@
 #define CPD_PW 4400
 #define CPD_OUT 16384
 
+/* --shard NAME runs one segment (tip, steps, tidx, freeze) so each fits the 85 s batch window; no flag runs all. */
+static char cpd_sel[16];
+static int cpd_on(const char *name) { return cpd_sel[0] == 0 || tx_eqz(cpd_sel, name); }
+
 static void cpd_abort(const char *why) {
     fprintf(stderr, "check-precommit-derive: REFUSE %s\n", why);
     exit(2);
@@ -829,10 +833,15 @@ int main(int argc, char **argv) {
     const char *base_td = (td && td[0] == '/') ? td : "/tmp";
     setvbuf(stdout, 0, _IONBF, 0);
 
-    cpd_verify_tip_ready();
+    if (argc == 3 && tx_eqz(argv[1], "--shard")) {
+        if (tx_copy(cpd_sel, sizeof cpd_sel, argv[2], tx_len(argv[2], 64)) || !(cpd_on("tip") || cpd_on("steps") || cpd_on("tidx") || cpd_on("freeze"))) cpd_abort("shard");
+    }
+    if (cpd_on("tip")) cpd_verify_tip_ready();
     if (!getcwd(cwd, sizeof cwd)) cpd_abort("cwd");
     if (cx_fmt(work, sizeof work, "%s/check-precommit-derive-%d", base_td, (int)getpid())) cpd_abort("work");
     cpd_mk(work);
+    if (cx_fmt(repo2, sizeof repo2, "%s/repo-broken", work)) cpd_abort("r2");
+    if (cpd_on("steps")) {
     if (cx_fmt(repo, sizeof repo, "%s/repo", work)) cpd_abort("repo");
     cpd_mk(repo);
 
@@ -983,6 +992,8 @@ int main(int argc, char **argv) {
             "real-commit-unrelated-zero-overhead: unrelated git commit succeeds cleanly");
     }
 
+    }
+    if (cpd_on("freeze")) {
     /* 9. Fail-safe: broken tools/derive.cx prints DERIVE_GATE_UNAVAILABLE and allows commit (rc 0) */
     if (cx_fmt(repo2, sizeof repo2, "%s/repo-broken", work)) cpd_abort("r2");
     cpd_mk(repo2);
@@ -1025,11 +1036,13 @@ int main(int argc, char **argv) {
             "fail-safe-unavailable-allows: broken derive.cx warns DERIVE_GATE_UNAVAILABLE and allows rc=0");
     }
 
+    }
+
     /* 10. Real git commit adding tools/*.cx with ignored build/product-map.tsv present vs absent:
      *     (a) ignored build/product-map.tsv is excluded from build/table-index.tsv;
      *     (b) adding tools/check-newdemo.cx does not change table-index -> real git commit passes rc=0;
      *     (c) adding tools/newreader.cx referencing build/links.tsv changes readers_count -> blocked until recomputed & staged. */
-    {
+    if (cpd_on("tidx")) {
         char repo3[CPD_PW], hp[CPD_PW];
         const char *der = "# name\tgenerator\tcheck_argv\twrite_argv\toutputs\tinputs_glob\torder\tbound_s\n"
                           "table-index\ttools/tool-index.cx\tsh ./unisacc.com tools/tool-index.cx -- --check-tables\tsh ./unisacc.com tools/tool-index.cx -- --tables\tbuild/table-index.tsv\ttools/* tests/batches.tsv build/*\t7\t30\n";
@@ -1129,11 +1142,12 @@ int main(int argc, char **argv) {
 
     /* 11. (a) Invoking precommit from a subdirectory and real git commit hook from a version worktree subdirectory (.claude/worktrees/v0.0.99/tests);
      *     (b) Staged deletion of derive.tsv / derive.cx / reg-manifest.cx / tables-gen.cx refused with named error instead of silent skip. */
-    {
+    if (cpd_on("freeze") || cpd_on("steps")) {
         char hp[CPD_PW], repo4[CPD_PW], wthook[1024];
         if (cx_fmt(wthook, sizeof wthook,
             "#!/bin/sh\nUNISACC_PRECOMMIT_SERIAL=1 exec sh '%s/unisacc.com' '%s/tools/precommit.cx'\n",
             cwd, cwd)) cpd_abort("wthook");
+        if (cpd_on("steps")) {
         if (cx_fmt(hp, sizeof hp, "%s/.git/hooks/pre-commit", repo)) cpd_abort("hp11");
         if (cx_write(hp, wthook, strlen(wthook))) cpd_abort("whp11");
         (void)chmod(hp, 0755);
@@ -1168,6 +1182,8 @@ int main(int argc, char **argv) {
         ck(wt_blk_ok && rc_wt_ok == 0,
             "version-worktree-subdir-hook-blocks-and-passes: real git commit in .claude/worktrees/v0.0.99/tests blocks drift and passes after recompute");
 
+        }
+        if (cpd_on("freeze")) {
         /* 11b: Staged deletion of all 6 core gate files (derive.tsv, derive.cx, reg-manifest.cx, tables-gen.cx, gen-all-check.cx, ledger-add.cx) refused with named error */
         if (cx_fmt(repo4, sizeof repo4, "%s/repo-del", work)) cpd_abort("r4");
         cpd_mk(repo4);
@@ -1710,6 +1726,7 @@ int main(int argc, char **argv) {
             if (!ok_del || !ok_forge) fprintf(stderr, "11n FAIL ok_del=%d ok_forge=%d out:\n%s\n", ok_del, ok_forge, out);
             ck(ok_del && ok_forge,
                 "deleted-deferred-cx-fallback-and-forged-verified-tree-mismatch-rejected: deleted deferred .cx passes lint verify via head -n 8 fallback, and forged VERIFIED row with mismatched verified_deferred_tree is rejected as orphan VERIFIED row");
+        }
         }
     }
 
