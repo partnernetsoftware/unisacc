@@ -62,7 +62,9 @@ static void one(const char *name, const char *files, long want, const char *row,
     sh(cmd, real, sizeof real);
     bp = blocked_of(pv, "PRECOMMIT_PREVIEW\t"); br = blocked_of(real, "PRECOMMIT\t");
     if (bp != br || bp != want) sy_printf("NOTE\t%s\tpreview=%d real=%d want=%d\n---preview\n%s---real\n%s", name, (int)bp, (int)br, (int)want, pv, real);
-    ck(bp >= 0 && bp == br, name, "preview-blocked-equals-real-gate");
+    /* a gate that ends in a hard error prints no PRECOMMIT line at all (br -1): the preview reports that as one BLOCK row
+       and blocked=1, i.e. the commit is refused either way; equality then means "real gate printed no verdict line, preview says hard error" */
+    ck(bp >= 0 && (bp == br || (br < 0 && bp == 1 && has(pv, "gate ended without a PRECOMMIT line"))), name, "preview-blocked-equals-real-gate");
     ck(bp == want, name, "blocked-count");
     ck(has(pv, row), name, "gate-row");
     ck(!fix[0] || has(pv, fix), name, "fix-command");
@@ -73,17 +75,23 @@ static void one(const char *name, const char *files, long want, const char *row,
 }
 
 /* stand-ins: each prints its red row(s) and then the sub-tool's own completion line, as the real tools do */
-#define RATCHETS_OK "#pragma unisa use sys.io\nint main(void) { sy_printf(\"  cxtrunc: lib/r.cx has 1 unbounded call\\n\"); sy_printf(\"RATCHETS\\tok=12\\tfail=1\\telapsed_ms=1\\n\"); return 1; }\n"
+#define RATCHETS_OK "#pragma unisa use sys.io\nint main(int argc, char **argv) { if (argc > 3) { char b[8192]; long n = 0, i; int hit = 0; FILE *f = fopen(argv[3], \"r\"); if (f) { n = (long)fread(b, 1, sizeof b, f); fclose(f); } for (i = 0; i + 8 <= n; i++) if (!memcmp(b + i, \"lib/r.cx\", 8)) hit = 1; if (hit) sy_printf(\"precommit: blocked: cxtrunc: lib/r.cx has 1 unbounded call\\n\"); sy_printf(\"RATCHETS_PRECOMMIT\\tblocked=%d\\n\", hit); return 0; } sy_printf(\"  cxtrunc: lib/r.cx has 1 unbounded call\\n\"); sy_printf(\"RATCHETS\\tok=12\\tfail=1\\telapsed_ms=1\\n\"); return 1; }\n"
 #define TLIB_OK "#pragma unisa use sys.io\nint main(void) { sy_printf(\"FROZEN\\tpkgx\\tMISMATCH\\n\"); sy_printf(\"TLIB_FAST\\tpkgs=1\\tbad=1\\n\"); return 1; }\n"
 /* negative control: a stand-in that does not compile -> rc 1, no completion line; the gate must block, not pass */
 #define BROKEN "#pragma unisa use sys.io\nint main(void) { this does not compile\n"
+
+/* re-commit the stand-ins as they are now: the gate's staged-tools snapshot reads the committed copies */
+static void standins(void) {
+    char cmd[1000];
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add -f tools/ratchets.cx tools/cx-lint.cx tools/check-tlib-frozen.cx build/tlib-packages.tsv && git commit -q --allow-empty -m standins", td) || sh(cmd, 0, 0)) ck(0, "setup", "standins-commit");
+}
 
 int main(void) {
     char cmd[1600];
     if (sy_cwd(root, sizeof root)) { ck(0, "setup", "cwd"); return 1; }
     if (cx_fmt(td, sizeof td, "%s/precommit-preview-fx-%d", sy_tmpdir(), sy_pid()) || sy_mkdir(td, 0700)) { ck(0, "setup", "tmpdir"); return 1; }
     if (cx_fmt(cmd, sizeof cmd,
-        "cd '%s' && git init -q . && git config user.email a@b && git config user.name t && git commit -q --allow-empty -m base && "
+        "cd '%s' && git init -q -b main . && git config user.email a@b && git config user.name t && git commit -q --allow-empty -m base && "
         "mkdir -p tools build && ln -s '%s/unisacc.com' unisacc.com && "
         "for m in sys text mem core; do ln -s '%s'/cx/$m tools/$m || exit 1; done", td, root, root) || sh(cmd, 0, 0)) { ck(0, "setup", "git-init"); return 1; }
     /* stand-ins the real gate runs from the fixture cwd (untracked, never staged) */
@@ -98,6 +106,15 @@ int main(void) {
         "  sy_printf(\"CX_LINT\\tfiles=1\\tfindings=%d\\n\", red); return red; }\n");
     put("tools/check-tlib-frozen.cx", TLIB_OK);
     put("build/tlib-packages.tsv", "pkgx\t1\t-\tlib\t-\t-\t-\t-\t0000000000000000000000000000000000000000000000000000000000000000\n");
+    /* the gate runs from a staged snapshot when tools/ paths are staged: stand-ins left untracked would vanish there
+       (lint=absent / ratchets=absent), so the base commit carries them, as a real repo's tools/ would */
+    /* freeze case: derive and gen-all fail closed under an active window when their inputs are absent from the snapshot */
+    if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/exec/facts'", td)) sh(cmd, 0, 0);
+    put("cxroot.tsv", "CXROOT1\n");
+    put("exec/facts/derive.tsv", "# name\tgenerator\tcheck_argv\twrite_argv\toutputs\tinputs_glob\torder\tbound_s\towner\n");
+    put("tools/gen-all-check.cx", "#pragma unisa use sys.io\nint main(void) { sy_printf(\"GEN_ALL_SUMMARY\\tchecked=0\\tdiff=0\\terror=0\\t\\n\"); return 0; }\n");
+    put("tools/derive.cx", "#pragma unisa use sys.io\nint main(void) { sy_printf(\"DERIVE_SUMMARY\\tchecked=0\\tfail=0\\t\\n\"); return 0; }\n");
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add -f tools/ratchets.cx tools/cx-lint.cx tools/check-tlib-frozen.cx build/tlib-packages.tsv cxroot.tsv exec/facts/derive.tsv tools/gen-all-check.cx tools/derive.cx && git commit -q -m standins", td) || sh(cmd, 0, 0)) { ck(0, "setup", "standins-commit"); return 1; }
 
     if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/okd' '%s/lib' '%s/exec'", td, td, td)) sh(cmd, 0, 0);
     put("okd/ok.cx", "int main(void) { return 0; }\n");
@@ -113,6 +130,13 @@ int main(void) {
     if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/okd' '%s/lib' '%s/exec'", td, td, td)) sh(cmd, 0, 0);
     put("build/freeze.tsv", "sid1\tbase1\tcdx\t4102444800\texec src seed\n");
     put("exec/a.tsv", "x\n");
+    /* an active freeze window makes the derive and gen-all gates fail closed when their inputs are missing: the fixture
+       carries empty stand-ins so that the freeze BLOCK is the only one (what is under test is the preview's agreement) */
+    if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/exec/facts'", td)) sh(cmd, 0, 0);
+    put("cxroot.tsv", "CXROOT1\n");
+    put("exec/facts/derive.tsv", "# name\tgenerator\tcheck_argv\twrite_argv\toutputs\tinputs_glob\torder\tbound_s\towner\n");
+    put("tools/gen-all-check.cx", "#pragma unisa use sys.io\nint main(void) { sy_printf(\"GEN_ALL_SUMMARY\\tchecked=0\\tdiff=0\\terror=0\\t\\n\"); return 0; }\n");
+    put("tools/derive.cx", "#pragma unisa use sys.io\nint main(void) { sy_printf(\"DERIVE_SUMMARY\\tchecked=0\\tfail=0\\t\\n\"); return 0; }\n");
     one("freeze", "exec/a.tsv", 1, "GATE\tfreeze\tBLOCK", "integrator", "");
 
     if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/okd' '%s/lib' '%s/exec'", td, td, td)) sh(cmd, 0, 0);
@@ -135,23 +159,24 @@ int main(void) {
 
     /* negative controls: compile-failing stand-ins (rc 1, no completion line) must be blocked by name */
     if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/okd' '%s/lib' '%s/exec'", td, td, td)) sh(cmd, 0, 0);
-    put("tools/ratchets.cx", BROKEN);
+    put("tools/ratchets.cx", BROKEN); standins();
     put("okd/ok.cx", "int main(void) { return 0; }\n");
     one("ratchets-compile-fail", "okd/ok.cx", 1, "GATE\tincomplete:ratchets\tBLOCK", "", "");
-    put("tools/ratchets.cx", RATCHETS_OK);
+    put("tools/ratchets.cx", RATCHETS_OK); standins();
 
     if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/okd' '%s/lib' '%s/exec'", td, td, td)) sh(cmd, 0, 0);
     if (!cx_fmt(cmd, sizeof cmd, "cp '%s/tools/cx-lint.cx' '%s/cx-lint.keep'", td, td)) sh(cmd, 0, 0);
-    put("tools/cx-lint.cx", BROKEN);
+    put("tools/cx-lint.cx", BROKEN); standins();
     put("okd/ok.cx", "int main(void) { return 0; }\n");
     one("cx-lint-compile-fail", "okd/ok.cx", 2, "GATE\tincomplete:cx-lint\tBLOCK", "", "");
     if (!cx_fmt(cmd, sizeof cmd, "mv '%s/cx-lint.keep' '%s/tools/cx-lint.cx'", td, td)) sh(cmd, 0, 0);
+    standins();
 
     if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/okd' '%s/lib' '%s/exec'", td, td, td)) sh(cmd, 0, 0);
-    put("tools/check-tlib-frozen.cx", BROKEN);
+    put("tools/check-tlib-frozen.cx", BROKEN); standins();
     put("lib/r.cx", "int main(void) { return 0; }\n");
     one("tlib-compile-fail", "lib/r.cx", 2, "GATE\tincomplete:check-tlib-frozen\tBLOCK", "", "GATE\tratchet:cxtrunc\tBLOCK");
-    put("tools/check-tlib-frozen.cx", TLIB_OK);
+    put("tools/check-tlib-frozen.cx", TLIB_OK); standins();
 
     /* positive control after restore: the clean case is unchanged */
     if (!cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/okd' '%s/lib' '%s/exec'", td, td, td)) sh(cmd, 0, 0);

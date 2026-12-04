@@ -1,0 +1,313 @@
+/* tools/std-materialize.cx -- materialize pinned cx-pkgs packages into a content-identity cache.
+ *
+ *   cx tools/std-materialize.cx -- materialize [--root R] [--cxpkgs DIR] [--cache DIR] [--scope S]
+ *                                  [--package P]... [--link]
+ *
+ * For every row of R/build/ext-package-pins.tsv (default scope product, i.e. the cx std packages)
+ * the pinned commit's top-level tree (std/ or pkgs/) is extracted with `git archive` from the
+ * cx-pkgs repository (no clone, no worktree) into CACHE/<commit>/, atomically (temp dir + rename).
+ * Every row of build/ext-package-files/<pkg>.tsv is then re-hashed from the cache (no cached
+ * verdict), and the manifest digest is compared with the pin row.  --link places R/<mirror_path>
+ * as a symlink to the cache directory; an existing real directory is refused, never replaced.
+ *
+ * cx-pkgs lookup: --cxpkgs, $UNISACC_CXPKGS, R/../cx-pkgs, $HOME/repos/cx-pkgs.
+ * cache: --cache, $UNISACC_STD_CACHE, $HOME/.cache/unisacc/std.
+ * Output: STD_MAT<TAB>OK<TAB>package=P<TAB>commit=C<TAB>files=N<TAB>dir=D[<TAB>link=L]
+ * Refusal (exit 1): STD_MAT<TAB>REFUSE<TAB>reason=R<TAB>package=P<TAB>detail=D
+ * Usage errors exit 2. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sha
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static char g_root[2048] = ".", g_pkgs[2048], g_cache[2048], g_scope[32] = "product";
+static const char *g_only[32];
+static int g_nonly, g_link;
+
+static int refuse(const char *reason, const char *pkg, const char *detail) {
+    printf("STD_MAT\tREFUSE\treason=%s\tpackage=%s\tdetail=%s\n", reason, pkg ? pkg : "-", detail ? detail : "-");
+    return 1;
+}
+
+static int is_git_repo(const char *dir) {
+    char p[2200];
+    if (cx_fmt(p, sizeof p, "%s/.git", dir)) return 0;
+    return sy_exists(p) == 1;
+}
+
+static int find_cxpkgs(void) {
+    const char *e = sy_env("UNISACC_CXPKGS"), *h = sy_env("HOME");
+    char real[2048];
+    if (g_pkgs[0]) return is_git_repo(g_pkgs) ? 0 : -1;
+    if (e && e[0]) { if (cx_fmt(g_pkgs, sizeof g_pkgs, "%s", e)) return -1; return is_git_repo(g_pkgs) ? 0 : -1; }
+    if (sy_realpath(g_root, real, sizeof real) == 0) {
+        long n = tx_len(real, sizeof real);
+        while (n > 0 && real[n - 1] != '/') n--;
+        if (n > 0 && !cx_fmt(g_pkgs, sizeof g_pkgs, "%.*scx-pkgs", (int)n, real) && is_git_repo(g_pkgs)) return 0;
+    }
+    if (h && h[0] && !cx_fmt(g_pkgs, sizeof g_pkgs, "%s/repos/cx-pkgs", h) && is_git_repo(g_pkgs)) return 0;
+    g_pkgs[0] = 0;
+    return -1;
+}
+
+static int pick_cache(void) {
+    const char *e = sy_env("UNISACC_STD_CACHE"), *h = sy_env("HOME");
+    if (g_cache[0]) return 0;
+    if (e && e[0]) return cx_fmt(g_cache, sizeof g_cache, "%s", e) ? -1 : 0;
+    if (h && h[0]) return cx_fmt(g_cache, sizeof g_cache, "%s/.cache/unisacc/std", h) ? -1 : 0;
+    return -1;
+}
+
+static int wanted(const char *pkg) {
+    if (!g_nonly) return 1;
+    for (int i = 0; i < g_nonly; i++) if (tx_eqz(g_only[i], pkg)) return 1;
+    return 0;
+}
+
+/* every caller's argv starts with `timeout 60` */
+static int run_quiet(char **timeout_argv) {
+    char out[4096];
+    int cut = 0;
+    out[0] = 0;
+    int rc = sy_run(timeout_argv, out, sizeof out, &cut);
+    if (rc) fprintf(stderr, "std-materialize: %s rc=%d %s\n", timeout_argv[2], rc, out);
+    return rc;
+}
+
+static int field(const char *line, long ln, int idx, char *out, int cap);
+
+/* CACHE/<commit>/<up> holds exactly the manifest-listed leaves after this, or returns nonzero.
+ * Only listed paths are archived so the cached package has the same inventory as the manifest. */
+static int ensure_tree(const char *commit, const char *pkg, const char *up, char *why, int wcap) {
+    char dst[2400], cdir[2300], parent[2400], tmp[2400], tar[2600], spec[128], mf[2400];
+    static char paths[128][300];
+    char *av[160];
+    int np = 0;
+    if (cx_fmt(cdir, sizeof cdir, "%s/%s", g_cache, commit) || cx_fmt(dst, sizeof dst, "%s/%s", cdir, up)) return -1;
+    if (sy_exists(dst) == 1) return 0;
+    if (cx_fmt(mf, sizeof mf, "%s/build/ext-package-files/%s.tsv", g_root, pkg)) return -1;
+    {
+        unsigned char *b = 0;
+        int64_t n = 0;
+        long i = 0, ls = 0, row = 0;
+        if (sy_read_file(mf, &b, &n, 1 << 22)) { cx_fmt(why, wcap, "manifest-missing:%s", mf); return -1; }
+        while (i <= n) {
+            if (i == n || b[i] == '\n') {
+                long ln = i - ls;
+                char rel[260];
+                if (ln > 0 && row++ > 0) {
+                    if (np >= 128 || field((const char *)b + ls, ln, 0, rel, sizeof rel) ||
+                        cx_fmt(paths[np], sizeof paths[np], "%s/%s", up, rel)) { mm_free(b); cx_fmt(why, wcap, "manifest-row:%s", mf); return -1; }
+                    np++;
+                }
+                ls = i + 1;
+            }
+            i++;
+        }
+        mm_free(b);
+    }
+    if (!np) { cx_fmt(why, wcap, "manifest-empty:%s", mf); return -1; }
+    if (cx_fmt(parent, sizeof parent, "%s", dst)) return -1;
+    { long k = tx_len(parent, sizeof parent); while (k > 0 && parent[k - 1] != '/') k--; if (k > 0) parent[k - 1] = 0; }
+    if (sy_mkdir_all(parent, 0755)) { cx_fmt(why, wcap, "mkdir:%s", parent); return -1; }
+    if (sy_mkdtemp(cdir, ".mat-", tmp, sizeof tmp)) { cx_fmt(why, wcap, "mkdtemp:%s", cdir); return -1; }
+    if (cx_fmt(tar, sizeof tar, "%s.tar", tmp) || cx_fmt(spec, sizeof spec, "%s", commit)) return -1;
+    {
+        int a = 0;
+        av[a++] = "timeout"; av[a++] = "60"; av[a++] = "git"; av[a++] = "--no-replace-objects";
+        av[a++] = "--literal-pathspecs"; av[a++] = "-C"; av[a++] = g_pkgs; av[a++] = "archive";
+        av[a++] = "--format=tar"; av[a++] = "-o"; av[a++] = tar; av[a++] = spec; av[a++] = "--";
+        for (int k = 0; k < np; k++) av[a++] = paths[k];
+        av[a] = 0;
+        if (run_quiet(av)) { sy_remove_all(tmp); cx_fmt(why, wcap, "git-archive:%s:%s", commit, up); return -1; }
+    }
+    {
+        char *av[] = {"timeout", "60", "tar", "-x", "-f", tar, "-C", tmp, 0};
+        int rc = run_quiet(av);
+        sy_unlink(tar);
+        if (rc) { sy_remove_all(tmp); cx_fmt(why, wcap, "tar-extract:%s", tar); return -1; }
+    }
+    {
+        char from[2600];
+        if (cx_fmt(from, sizeof from, "%s/%s", tmp, up)) return -1;
+        if (sy_rename(from, dst) && sy_exists(dst) != 1) { sy_remove_all(tmp); cx_fmt(why, wcap, "rename:%s", dst); return -1; }
+        sy_remove_all(tmp);
+    }
+    return 0;
+}
+
+static int field(const char *line, long ln, int idx, char *out, int cap) {
+    long k = 0, st = 0;
+    int c = 0;
+    while (k <= ln) {
+        if (k == ln || line[k] == '\t') {
+            if (c == idx) {
+                if (k - st >= cap) return -1;
+                for (long i = 0; i < k - st; i++) out[i] = line[st + i];
+                out[k - st] = 0;
+                return 0;
+            }
+            c++; st = k + 1;
+        }
+        k++;
+    }
+    return -1;
+}
+
+static int verify_pkg(const char *pkg, const char *dir, const char *want_manifest, int *files) {
+    char mf[2400], why[256];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    char hex[65];
+    *files = 0;
+    if (cx_fmt(mf, sizeof mf, "%s/build/ext-package-files/%s.tsv", g_root, pkg)) return refuse("path", pkg, "manifest");
+    if (sy_read_file(mf, &b, &n, 1 << 22)) return refuse("manifest-missing", pkg, mf);
+    if (sy_sha256_hex(b, (long)n, hex)) { mm_free(b); return refuse("sha", pkg, mf); }
+    if (!tx_eqz(hex, want_manifest)) { mm_free(b); cx_fmt(why, sizeof why, "want=%s,got=%s", want_manifest, hex); return refuse("manifest-digest", pkg, why); }
+    long i = 0, ls = 0, lineno = 0;
+    while (i <= n) {
+        if (i == n || b[i] == '\n') {
+            const char *line = (const char *)b + ls;
+            long ln = i - ls;
+            if (ln > 0 && lineno > 0) {
+                char up[512], sh[80], mode[16], fp[3000];
+                unsigned char *fb = 0;
+                int64_t fn = 0;
+                char fh[65];
+                int hr;
+                if (field(line, ln, 0, up, sizeof up) || field(line, ln, 2, mode, sizeof mode) ||
+                    field(line, ln, 3, sh, sizeof sh)) { mm_free(b); return refuse("manifest-row", pkg, mf); }
+                if (cx_fmt(fp, sizeof fp, "%s/%s", dir, up)) { mm_free(b); return refuse("path", pkg, up); }
+                if (tx_eqz(mode, "120000")) {   /* symlink row: digest of the link target text */
+                    char tg[1024];
+                    long k = sy_readlink(fp, tg, sizeof tg);
+                    if (k <= 0) { mm_free(b); return refuse("link-missing", pkg, fp); }
+                    hr = sy_sha256_hex(tg, k, fh);
+                } else {
+                    if (sy_read_file(fp, &fb, &fn, 1 << 26)) { mm_free(b); return refuse("file-missing", pkg, fp); }
+                    hr = sy_sha256_hex(fb, (long)fn, fh);
+                    mm_free(fb);
+                    /* tar applies the umask; the manifest mode is the contract */
+                    if (!hr && sy_chmod(fp, tx_eqz(mode, "100755") ? 0755 : 0644)) { mm_free(b); return refuse("chmod", pkg, fp); }
+                }
+                if (hr || !tx_eqz(fh, sh)) { mm_free(b); return refuse("file-digest", pkg, up); }
+                (*files)++;
+            }
+            if (ln > 0) lineno++;
+            ls = i + 1;
+        }
+        i++;
+    }
+    mm_free(b);
+    return 0;
+}
+
+/* 0 when the manifest bytes hash to the pin column; checked before anything is fetched. */
+static int manifest_digest_ok(const char *pkg, const char *want) {
+    char mf[2400], hex[65], why[256];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    if (cx_fmt(mf, sizeof mf, "%s/build/ext-package-files/%s.tsv", g_root, pkg)) return refuse("path", pkg, "manifest");
+    if (sy_read_file(mf, &b, &n, 1 << 22)) return refuse("manifest-missing", pkg, mf);
+    int hr = sy_sha256_hex(b, (long)n, hex);
+    mm_free(b);
+    if (hr) return refuse("sha", pkg, mf);
+    if (!tx_eqz(hex, want)) { cx_fmt(why, sizeof why, "want=%s,got=%s", want, hex); return refuse("manifest-digest", pkg, why); }
+    return 0;
+}
+
+static int place_link(const char *pkg, const char *mirror, const char *dir, char *lout, int lcap) {
+    char lp[2400], cur[2400];
+    sy_stat_t st;
+    if (cx_fmt(lp, sizeof lp, "%s/%s", g_root, mirror)) return refuse("path", pkg, mirror);
+    cx_fmt(lout, lcap, "%s", lp);
+    int rc = sy_lstat(lp, &st);
+    if (rc == 0 && st.kind != 'l') return refuse("mirror-is-real", pkg, lp);
+    if (rc == 0) {
+        long k = sy_readlink(lp, cur, sizeof cur - 1);
+        if (k > 0) { cur[k] = 0; if (tx_eqz(cur, dir)) return 0; }
+        if (sy_unlink(lp)) return refuse("unlink", pkg, lp);
+    } else if (rc != -2) {
+        return refuse("lstat", pkg, lp);   /* only ENOENT counts as absent */
+    }
+    if (sy_symlink(dir, lp)) return refuse("symlink", pkg, lp);
+    return 0;
+}
+
+static int materialize(void) {
+    char pins[2200], why[512];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    int bad = 0, seen = 0;
+    if (cx_fmt(pins, sizeof pins, "%s/build/ext-package-pins.tsv", g_root)) return 2;
+    if (sy_read_file(pins, &b, &n, 1 << 20)) return refuse("pins-missing", 0, pins);
+    if (find_cxpkgs()) {
+        mm_free(b);
+        return refuse("cx-pkgs-missing", 0, "set UNISACC_CXPKGS or --cxpkgs to a cx-pkgs git checkout (looked at ROOT/../cx-pkgs and $HOME/repos/cx-pkgs)");
+    }
+    if (pick_cache()) { mm_free(b); return refuse("cache-unset", 0, "set UNISACC_STD_CACHE or HOME"); }
+    long i = 0, ls = 0, row = 0;
+    while (i <= n) {
+        if (i == n || b[i] == '\n') {
+            const char *line = (const char *)b + ls;
+            long ln = i - ls;
+            if (ln > 0 && row++ > 0) {
+                char pkg[64], commit[48], up[256], mirror[256], man[80], scope[32], top[256], dir[2600];
+                if (field(line, ln, 0, pkg, sizeof pkg) || field(line, ln, 2, commit, sizeof commit) ||
+                    field(line, ln, 3, up, sizeof up) || field(line, ln, 4, mirror, sizeof mirror) ||
+                    field(line, ln, 5, man, sizeof man) || field(line, ln, 6, scope, sizeof scope)) {
+                    mm_free(b); return refuse("pins-row", 0, pins);
+                }
+                if (tx_eqz(scope, g_scope) && wanted(pkg)) {
+                    long t = 0;
+                    int files = 0;
+                    seen++;
+                    while (up[t] && up[t] != '/') { top[t] = up[t]; t++; }
+                    top[t] = 0;
+                    why[0] = 0;
+                    if (manifest_digest_ok(pkg, man)) bad++;
+                    else if (ensure_tree(commit, pkg, up, why, sizeof why)) { refuse("materialize", pkg, why); bad++; }
+                    else if (cx_fmt(dir, sizeof dir, "%s/%s/%s", g_cache, commit, up)) { refuse("path", pkg, up); bad++; }
+                    else if (verify_pkg(pkg, dir, man, &files)) bad++;
+                    else {
+                        char lp[2400];
+                        lp[0] = 0;
+                        if (g_link && place_link(pkg, mirror, dir, lp, sizeof lp)) { bad++; }
+                        else if (g_link) printf("STD_MAT\tOK\tpackage=%s\tcommit=%s\tfiles=%d\tdir=%s\tlink=%s\n", pkg, commit, files, dir, lp);
+                        else printf("STD_MAT\tOK\tpackage=%s\tcommit=%s\tfiles=%d\tdir=%s\n", pkg, commit, files, dir);
+                    }
+                }
+            }
+            ls = i + 1;
+        }
+        i++;
+    }
+    mm_free(b);
+    if (!seen) return refuse("no-package", 0, g_scope);
+    return bad ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2 || !tx_eqz(argv[1], "materialize")) {
+        fprintf(stderr, "usage: std-materialize.cx -- materialize [--root R] [--cxpkgs D] [--cache D] [--scope S] [--package P]... [--link]\n");
+        return 2;
+    }
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (tx_eqz(a, "--link")) { g_link = 1; continue; }
+        if (i + 1 >= argc) { fprintf(stderr, "std-materialize: %s needs a value\n", a); return 2; }
+        const char *v = argv[++i];
+        if (tx_eqz(a, "--root")) { if (cx_fmt(g_root, sizeof g_root, "%s", v)) return 2; }
+        else if (tx_eqz(a, "--cxpkgs")) { if (cx_fmt(g_pkgs, sizeof g_pkgs, "%s", v)) return 2; }
+        else if (tx_eqz(a, "--cache")) { if (cx_fmt(g_cache, sizeof g_cache, "%s", v)) return 2; }
+        else if (tx_eqz(a, "--scope")) { if (cx_fmt(g_scope, sizeof g_scope, "%s", v)) return 2; }
+        else if (tx_eqz(a, "--package")) { if (g_nonly >= 32) return 2; g_only[g_nonly++] = v; }
+        else { fprintf(stderr, "std-materialize: unknown %s\n", a); return 2; }
+    }
+    if (g_cache[0] != 0 && g_cache[0] != '/') { fprintf(stderr, "std-materialize: --cache must be absolute\n"); return 2; }
+    return materialize();
+}

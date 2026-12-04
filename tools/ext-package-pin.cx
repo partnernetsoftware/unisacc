@@ -34,6 +34,7 @@
 #pragma cx use sys.posix
 #pragma cx use sys.proc
 #pragma cx use sys.sha
+#pragma cx use sys.env
 #pragma cx use sysx.process
 #pragma cx use text.text
 #pragma cx use text.fmt
@@ -65,7 +66,7 @@ static const PinPolicy policy[] = {
 };
 
 typedef struct {
-    char pkg[64], mirror[256], scope[32], oid[41], manifest[65];
+    char pkg[64], mirror[256], upstream[256], scope[32], oid[41], manifest[65];
     const PinLink *link;
     const char *retained;
     const char *row;
@@ -429,6 +430,35 @@ static int verify_link(const char *repo, const char *rev, const char *root, cons
     return 0;
 }
 
+static char g_std_cache[4096];
+
+/* 1 when REV tracks any entry under DIR, 0 when none, -1 on git failure. */
+static int mirror_tracked(const char *repo, const char *rev, const char *dir) {
+    np_result result = {0};
+    if (git_ls_tree_mirror(repo, rev, dir, &result)) { np_free(&result); return -1; }
+    int any = result.outn > 0;
+    np_free(&result);
+    return any;
+}
+
+/* Materialized link leaf: same target and digest contract as verify_link, without committed blobs. */
+static int verify_link_materialized(const char *pkg, const char *rel, const char *full, const char *wanted,
+                                    const PinLink *rule) {
+    char target[32], sha[65];
+    sy_stat_t st;
+    int rc = sy_lstat(full, &st);
+    if (rc == -ENOENT) return refuse("mirror-file-missing", pkg, rel, "symlink", "missing");
+    if (rc) return refuse("mirror-unreadable", pkg, rel, "symlink", "lstat-error");
+    if (st.kind != 'l') return refuse("invalid-mirror-mode", pkg, rel, "120000", "not-symlink");
+    long n = sy_readlink(full, target, sizeof target);
+    if (n < 0) return refuse("mirror-unreadable", pkg, rel, "readlink", "readlink-error");
+    if (!tx_same(target, n, rule->target, strlen(rule->target)))
+        return refuse("invalid-link-target", pkg, rel, rule->target, "snapshot-target");
+    if (sy_sha256_hex((const unsigned char *)target, n, sha)) return 2;
+    if (!tx_eqz(wanted, sha)) return refuse("mirror-digest-mismatch", pkg, rel, wanted, sha);
+    return 0;
+}
+
 static int verify_manifest(const char *repo, const char *rev, const char *root, const Pin *pin) {
     const char *pkg = pin->pkg, *mirror_dir = pin->mirror, *want_mf_sha = pin->manifest;
     int kernel_asm = tx_eqz(pin->scope, "kernel") && tx_eqz(pkg, "kernel-asm");
@@ -437,7 +467,10 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
     int64_t mn = 0;
     char *git_mf = 0;
     long pos = 0;
-    int line_no = 0, nfiles = 0, hrc, rrc, saw_alias = 0;
+    int line_no = 0, nfiles = 0, hrc, rrc, saw_alias = 0, mat = 0;
+    const char *froot = root, *fdir = mirror_dir;
+    char cbase[4400];
+    cbase[0] = 0;
     MirrorLeaf listed[64];
     char prev_rel[260];
     prev_rel[0] = 0;
@@ -481,7 +514,33 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
     }
     mm_free(git_mf);
 
-    hrc = check_dir_hops(root, mirror_dir, 1);
+    /* Materialized package: REV tracks nothing under mirror_dir, so the bytes come from the
+     * content-identity cache STD_CACHE/<oid>/<upstream> (tools/std-materialize.cx) and are checked
+     * there against the same manifest; SNAP/<mirror_dir> may only be absent or a link to it. */
+    {
+        int tr = mirror_tracked(repo, rev, mirror_dir);
+        if (tr < 0) { mm_free(mb); return refuse("git-object-missing", pkg, mirror_dir, rev, "ls-tree-failed"); }
+        if (!tr && tx_eqz(pin->scope, "product")) {
+            char snapm[4400], tg[4400];
+            sy_stat_t lst;
+            if (!g_std_cache[0]) { mm_free(mb); return refuse("materialized-missing", pkg, mirror_dir, "std-cache", "unset"); }
+            if (cx_fmt(cbase, sizeof cbase, "%s/%s", g_std_cache, pin->oid) || cx_fmt(snapm, sizeof snapm, "%s/%s", root, mirror_dir)) { mm_free(mb); return 2; }
+            mat = 1; froot = cbase; fdir = pin->upstream;
+            int lr = sy_lstat(snapm, &lst);
+            if (lr == 0) {
+                long tn;
+                char want_tg[4400];
+                if (lst.kind != 'l') { mm_free(mb); return refuse("mirror-not-materialized", pkg, mirror_dir, "absent-or-link", "real-entry"); }
+                tn = sy_readlink(snapm, tg, sizeof tg - 1);
+                if (tn < 0 || cx_fmt(want_tg, sizeof want_tg, "%s/%s", cbase, pin->upstream) || !tx_same(tg, tn, want_tg, strlen(want_tg))) {
+                    mm_free(mb); return refuse("invalid-link-target", pkg, mirror_dir, "std-cache-dir", "snapshot-target");
+                }
+            } else if (lr != -ENOENT) { mm_free(mb); return refuse("mirror-unreadable", pkg, mirror_dir, "absent-or-link", "lstat-error"); }
+        }
+    }
+
+    hrc = check_dir_hops(froot, fdir, 1);
+    if (mat && hrc == -2) { mm_free(mb); return refuse("materialized-missing", pkg, mirror_dir, cbase, "run tools/std-materialize.cx -- materialize"); }
     if (hrc == -2) { mm_free(mb); return refuse("mirror-file-missing", pkg, mirror_dir, "dir", "missing"); }
     if (hrc == -99) { mm_free(mb); return refuse("invalid-mirror-mode", pkg, mirror_dir, "dir-no-symlink", "symlink-or-bad-mode"); }
     if (hrc < 0) { mm_free(mb); return refuse("mirror-unreadable", pkg, mirror_dir, "dir", "lstat-error"); }
@@ -546,7 +605,7 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
                 nfiles++;
 
                 if (cx_fmt(rel_disp, sizeof rel_disp, "%s/%s", mirror_dir, mrel) ||
-                    cx_fmt(full, sizeof full, "%s/%s", root, rel_disp)) {
+                    cx_fmt(full, sizeof full, "%s/%s/%s", froot, fdir, mrel)) {
                     mm_free(mb); return 2;
                 }
                 /* Single open + fstat + read from fd (no path reopen race) */
@@ -559,7 +618,8 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
                     return refuse("unauthorized-kernel-input", pkg, rel_disp, "kernelinputs-source", "unlisted");
                 }
                 if (link) {
-                    int lrc = verify_link(repo, rev, root, pkg, rel_disp, full, want_sha, pin->link);
+                    int lrc = mat ? verify_link_materialized(pkg, rel_disp, full, want_sha, pin->link)
+                                  : verify_link(repo, rev, root, pkg, rel_disp, full, want_sha, pin->link);
                     if (lrc) { mm_free(mb); return lrc; }
                     saw_alias = 1;
                     line_no++;
@@ -589,7 +649,7 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
                 }
 
                 /* Verify committed blob exact byte length (cat-file -s) + NUL-free + digest in REV */
-                {
+                if (!mat) {
                     int64_t rev_sz = -1;
                     long shown_len = 0;
                     if (git_blob_size(repo, rev, rel_disp, &rev_sz) != 0) {
@@ -630,7 +690,7 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
 
     /* Verify the declared mode and exact path set in REV. */
     int retained_in_rev = 0, retained_in_snapshot = 0;
-    {
+    if (!mat) {
         int trc = verify_committed_mirror_tree(repo, rev, pin, listed, nfiles, &retained_in_rev);
         if (trc != 0) return trc;
     }
@@ -640,7 +700,7 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
         char mdir_full[4400];
         sy_dir_t d;
         int drc;
-        if (cx_fmt(mdir_full, sizeof mdir_full, "%s/%s", root, mirror_dir)) return 2;
+        if (cx_fmt(mdir_full, sizeof mdir_full, "%s/%s", froot, fdir)) return 2;
         if (sy_dir_open(&d, mdir_full) != 0) return refuse("mirror-unreadable", pkg, mirror_dir, "readable-dir", "opendir-failed");
         while ((drc = sy_dir_next(&d)) == 1) {
             if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
@@ -743,6 +803,7 @@ static int parse_pins(const char *bytes, long size, Pin pins[64], int *count) {
         pin->length = n + 1;
         if (tx_copy(pin->pkg, sizeof pin->pkg, pkg, cl[0]) ||
             tx_copy(pin->mirror, sizeof pin->mirror, row + cs[4], cl[4]) ||
+            tx_copy(pin->upstream, sizeof pin->upstream, row + cs[3], cl[3]) ||
             tx_copy(pin->scope, sizeof pin->scope, scope, cl[6]) ||
             tx_copy(pin->oid, sizeof pin->oid, row + cs[2], 40) ||
             tx_copy(pin->manifest, sizeof pin->manifest, row + cs[5], 64)) return 2;
@@ -818,7 +879,13 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[i], "--package") && i + 1 < argc) only_pkg = argv[++i];
         else if (tx_eqz(argv[i], "--scope") && i + 1 < argc) scope = argv[++i];
         else if (tx_eqz(argv[i], "--inject-eacces") && i + 1 < argc) g_inject_eacces = argv[++i];
+        else if (tx_eqz(argv[i], "--std-cache") && i + 1 < argc) { if (cx_fmt(g_std_cache, sizeof g_std_cache, "%s", argv[++i])) return 2; }
         else return 2;
+    }
+    if (!g_std_cache[0]) {
+        const char *e = sy_env("UNISACC_STD_CACHE"), *h = sy_env("HOME");
+        if (e && e[0]) (void)cx_fmt(g_std_cache, sizeof g_std_cache, "%s", e);
+        else if (h && h[0]) (void)cx_fmt(g_std_cache, sizeof g_std_cache, "%s/.cache/unisacc/std", h);
     }
     if (!repo || !repo[0] || !rev || tx_len(rev, 64) != 40 || !is_lower_hex(rev, 40) ||
         is_all_zero_hex(rev, 40) || !root || !root[0] || (scope && !valid_scope(scope))) return 2;

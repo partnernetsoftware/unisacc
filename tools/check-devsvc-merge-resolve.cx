@@ -1,0 +1,162 @@
+/* tools/check-devsvc-merge-resolve.cx -- devsvc git merge 冲突解决(U34,tools/dv/dvmg.cx 的 mg_resolve)。
+ *   sh ./unisacc.com tools/check-devsvc-merge-resolve.cx -- [--quiet]
+ * 夹具仓两分支:各向 tests/batches.tsv 追加不同行(并有一行相同)、各改 build/tlib-packages.tsv 的版本行、各改 src.txt;
+ * 夹具自带登记表 build/merge-classes.tsv、derive 清单(bcount 以 tests/batches.tsv 为输入)与桩 tools/derive.cx、tools/precommit.cx。
+ * 父进程逐案例以 `-- case NAME` 重入本文件起子进程,按 stdout 判定:
+ *   (1) 无 --take 且有手工类冲突 -> rc=2 不适用(交回旧路径),什么都不动;
+ *   (2) --take 只覆盖无关路径 -> rc=1,MERGE_CONFLICT src.txt need=--take,MERGE_HINT take-required;
+ *   (3) --take theirs src.txt -> rc=0:batches 两侧并集去重排序、tlib 逐包取较高版本、src.txt 取对侧、bcount 生成器重算、
+ *       提交门已跑(MERGE_PRECOMMIT),共享索引/工作区/HEAD 不变;
+ *   (4) 对侧带 block.txt 使桩提交门 blocked=1 -> rc=1,MERGE_HINT merge-gate-blocked,HEAD 不变。
+ * 末行 CHECK_DEVSVC_MERGE_RESOLVE<TAB>pass=N<TAB>fail=M,有失败 rc 1。 */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sysx.process
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.fmt
+#pragma cx use text.text
+#pragma cx use dv.dvbase
+#pragma cx use dv.dvmg
+
+static const char *g_self = "tools/check-devsvc-merge-resolve.cx";
+static int g_pass, g_fail, g_quiet;
+static char g_tmp[512], g_root[1024];
+
+static void ck(int ok, const char *name, const char *note) {
+    if (ok) { g_pass++; if (!g_quiet) printf("PASS\t%s\n", name); }
+    else { g_fail++; printf("FAIL\t%s\t%.600s\n", name, note ? note : ""); }
+}
+static int sh(const char *cwd, char **v, char *out, int cap) {
+    np_result r; char why[200]; int rc;
+    if (np_run(v, cwd, 0, 80, &r, why, sizeof why)) return -1;
+    rc = r.rc;
+    if (out && cap > 0) { long n = (long)r.outn; if (n > cap - 1) n = cap - 1; if (n > 0) mm_copy(out, (size_t)cap, r.out, (size_t)n); out[n > 0 ? n : 0] = 0; }
+    np_free(&r); return rc;
+}
+static char g_repo[700];
+static void put(const char *rel, const char *s) {
+    char p[900], d[900]; cx_fmt(p, sizeof p, "%s/%s", g_repo, rel); cx_fmt(d, sizeof d, "%s", p);
+    char *sl = strrchr(d, '/'); if (sl) { *sl = 0; sy_mkdir_all(d, 0755); }
+    sy_write_atomic(p, s, strlen(s), 0644);
+}
+#define G(...) do { char *a_[] = {"git", "-C", g_repo, __VA_ARGS__, 0}; char o_[512]; sh(0, a_, o_, sizeof o_); } while (0)
+/* 桩只用隐式运行库(夹具仓无 cxroot.tsv,不能 use 模块) */
+static const char derive_stub[] =
+    "int main(int argc, char **argv) {\n"
+    "    FILE *f = fopen(\"tests/batches.tsv\", \"r\"); int k = 0, c; char o[32], g[32] = \"\";\n"
+    "    if (!f) return 1;\n"
+    "    while ((c = fgetc(f)) != EOF) if (c == '\\n') k++;\n"
+    "    fclose(f); snprintf(o, sizeof o, \"%d\\n\", k - 1);\n"
+    "    if (argc > 1 && !strcmp(argv[1], \"--check\")) {\n"
+    "        f = fopen(\"build/bcount.tsv\", \"r\"); if (f) { if (!fgets(g, sizeof g, f)) g[0] = 0; fclose(f); }\n"
+    "        if (strcmp(g, o)) { printf(\"DERIVE\\tbcount\\tDRIFT\\n\"); return 1; }\n"
+    "    } else { f = fopen(\"build/bcount.tsv\", \"w\"); if (!f) return 1; fputs(o, f); fclose(f); }\n"
+    "    printf(\"DERIVE\\tbcount\\tOK\\n\"); return 0;\n}\n";
+static const char gate_stub[] =
+    "int main(void) { int b = access(\"block.txt\", 0) == 0; printf(\"PRECOMMIT\\tverdict\\tblocked=%d\\n\", b); return b; }\n";
+/* variant 1:对侧另加 block.txt(桩提交门拦) */
+static int mk_fixture(int variant) {
+    cx_fmt(g_repo, sizeof g_repo, "%s/repo", g_tmp); sy_remove_all(g_repo); sy_mkdir_all(g_repo, 0755);
+    G("init", "-q", "-b", "main"); G("config", "user.email", "x@x"); G("config", "user.name", "x");
+    put("build/merge-classes.tsv", "# pattern\tclass\thandler\tnote\nbuild/tlib-packages.tsv\tgenerated\ttlib-max+derive\tmax\n"
+        "build/bcount.tsv\tgenerated\tderive\tgen\ntests/batches.tsv\tregistry\tunion-sort\treg\n*\tmanual\tmanual\tmanual\n");
+    put("exec/facts/derive.tsv", "# name\tc1\tc2\tc3\toutputs\tinputs\tc6\tc7\towner\n"
+        "bcount\t-\t-\t-\tbuild/bcount.tsv\ttests/batches.tsv\t-\t-\tintegrator\n");
+    put("tools/derive.cx", derive_stub); put("tools/precommit.cx", gate_stub);
+    put("tests/batches.tsv", "batch\tstatus\nb-base\tOK\n"); put("build/bcount.tsv", "1\n");
+    put("build/tlib-packages.tsv", "pkg\tversion\tsha\na\t1.0.0\ta0\nb\t1.0.0\tb0\nc\t1.0.0\tc0\n");
+    put("src.txt", "base\n");
+    G("add", "-A"); G("commit", "-qm", "base");
+    G("checkout", "-q", "-b", "side");
+    put("tests/batches.tsv", "batch\tstatus\nb-base\tOK\nb-theirs\tOK\nb-same\tOK\n"); put("build/bcount.tsv", "3\n");
+    put("build/tlib-packages.tsv", "pkg\tversion\tsha\na\t1.1.0\ta2\nb\t2.0.0\tb2\nc\t1.0.0\tc0\n");
+    put("src.txt", "theirs\n");
+    if (variant == 1) put("block.txt", "x\n");
+    G("add", "-A"); G("commit", "-qm", "side");
+    G("checkout", "-q", "main");
+    put("tests/batches.tsv", "batch\tstatus\nb-base\tOK\nb-same\tOK\nb-ours\tOK\n"); put("build/bcount.tsv", "3\n");
+    put("build/tlib-packages.tsv", "pkg\tversion\tsha\na\t1.2.0\ta1\nb\t1.0.0\tb0\nc\t1.0.0\tc0\n");
+    put("src.txt", "ours\n");
+    G("add", "-A"); G("commit", "-qm", "ours");
+    return 0;
+}
+static int load_cfg(void) {
+    char t[600], b[512], l[900], tgt[1200];
+    cx_fmt(t, sizeof t, "%s/repo.tsv", g_tmp);
+    cx_fmt(b, sizeof b, "key\tvalue\nproduct\tunisacc.com\nself\ttools/x.cx\nonchange\ttools/o.cx\nonchange_tag\tT\nproc_pat\tp\ncache_sub\tcs\ninst_env\tE\n"
+             "lib\ta\nlib\tb\nlib\tc\nlock\tl1\ttools/\nlock\tl2\t-\ndoc\td*.md\n");
+    if (sy_write_atomic(t, b, strlen(b), 0644)) return -1;
+    cx_fmt(l, sizeof l, "%s/unisacc.com", g_tmp); cx_fmt(tgt, sizeof tgt, "%s/unisacc.com", g_root);
+    if (sy_exists(l) != 1) sy_symlink(tgt, l);
+    sy_setenv("DEVSVC_REPO_TABLE", t, 1);
+    return dvb_cfg_load(g_tmp);
+}
+static int c_run(int variant, const char *takes) {
+    char ours[128], theirs[128], tree[128] = "", why[200], o[4096]; int nu = 0, rc;
+    if (load_cfg() || mk_fixture(variant)) return 9;
+    mg_set_root(g_tmp);
+    if (mg_setup()) return 9;
+    if (mg_rev(g_repo, "main", ours, sizeof ours) || mg_rev(g_repo, "side", theirs, sizeof theirs)) return 9;
+    rc = mg_try(g_repo, ours, theirs, tree, sizeof tree, &nu, why, sizeof why);
+    printf("TRY\trc=%d\tnu=%d\n", rc, nu);
+    rc = mg_resolve(g_tmp, g_repo, ours, nu, takes, tree, sizeof tree);
+    printf("RESOLVE\trc=%d\n", rc);
+    if (rc == 0) {
+        const char *f[] = {"tests/batches.tsv", "build/tlib-packages.tsv", "src.txt", "build/bcount.tsv"};
+        for (int i = 0; i < 4; i++) {
+            char spec[300]; cx_fmt(spec, sizeof spec, "%s:%s", tree, f[i]);
+            char *v[] = {"git", "-C", g_repo, "show", spec, 0};
+            sh(0, v, o, sizeof o); printf("FILE\t%s\n%sEND\n", f[i], o);
+        }
+    }
+    {   char h[128]; char *v[] = {"git", "-C", g_repo, "status", "--porcelain", 0};
+        sh(0, v, o, sizeof o); mg_rev(g_repo, "HEAD", h, sizeof h);
+        printf("SHARED\tdirty=%d\thead_same=%d\n", o[0] != 0, !strcmp(h, ours)); }
+    mg_teardown();
+    return 0;
+}
+static int run_case(const char *name, char *out, int cap) {
+    char *v[] = {"sh", "./unisacc.com", (char *)g_self, "--", "case", (char *)name, 0};
+    return sh(0, v, out, cap);
+}
+int main(int argc, char **argv) {
+    int i; static char o[1 << 16];
+    if (argc >= 3 && !strcmp(argv[1], "case")) {
+        const char *n = argv[2];
+        cx_fmt(g_tmp, sizeof g_tmp, "%s", getenv("CHECK_MR_TMP") ? getenv("CHECK_MR_TMP") : "/tmp");
+        cx_fmt(g_root, sizeof g_root, "%s", getenv("CHECK_MR_ROOT") ? getenv("CHECK_MR_ROOT") : ".");
+        sy_setenv("TMPDIR", g_tmp, 1);
+        if (!strcmp(n, "notake")) return c_run(0, "");
+        if (!strcmp(n, "partial")) return c_run(0, "ours\tunrelated.txt\n");
+        if (!strcmp(n, "take")) return c_run(0, "theirs\tsrc.txt\n");
+        if (!strcmp(n, "gate")) return c_run(1, "theirs\tsrc.txt\n");
+        return 2;
+    }
+    for (i = 1; i < argc; i++) if (!strcmp(argv[i], "--quiet")) g_quiet = 1;
+    if (sy_mkdtemp(sy_tmpdir(), "check-mr-", g_tmp, sizeof g_tmp)) return 2;
+    if (sy_realpath(".", g_root, sizeof g_root) < 0) return 2;
+    sy_setenv("CHECK_MR_TMP", g_tmp, 1); sy_setenv("CHECK_MR_ROOT", g_root, 1);
+    run_case("notake", o, sizeof o);
+    ck(strstr(o, "TRY\trc=1") && strstr(o, "RESOLVE\trc=2") && strstr(o, "SHARED\tdirty=0\thead_same=1"), "no-take-manual-not-applicable", o);
+    run_case("partial", o, sizeof o);
+    ck(strstr(o, "RESOLVE\trc=1") && strstr(o, "MERGE_CONFLICT\tsrc.txt\tclass=manual\tneed=--take ours|theirs src.txt") &&
+       strstr(o, "MERGE_HINT\ttake-required") && !strstr(o, "MERGE_CONFLICT\ttests/batches.tsv") && strstr(o, "SHARED\tdirty=0\thead_same=1"),
+       "take-required-lists-manual-only", o);
+    run_case("take", o, sizeof o);
+    ck(strstr(o, "RESOLVE\trc=0") != 0, "take-resolves-rc0", o);
+    ck(strstr(o, "FILE\ttests/batches.tsv\nbatch\tstatus\nb-base\tOK\nb-ours\tOK\nb-same\tOK\nb-theirs\tOK\nEND") != 0, "registry-union-dedup-sorted", o);
+    ck(strstr(o, "FILE\tbuild/tlib-packages.tsv\npkg\tversion\tsha\na\t1.2.0\ta1\nb\t2.0.0\tb0\nc\t1.0.0\tc0\nEND") != 0, "tlib-row-max-version-ours-other-cols", o);
+    ck(strstr(o, "FILE\tsrc.txt\ntheirs\nEND") != 0, "take-theirs-applied", o);
+    ck(strstr(o, "FILE\tbuild/bcount.tsv\n4\nEND") && strstr(o, "MERGE_REGEN\tonly=bcount"), "generator-recomputed", o);
+    ck(strstr(o, "MERGE_PRECOMMIT\tstatus=checked") != 0, "precommit-gate-ran", o);
+    ck(strstr(o, "SHARED\tdirty=0\thead_same=1") != 0, "shared-index-untouched", o);
+    run_case("gate", o, sizeof o);
+    ck(strstr(o, "RESOLVE\trc=1") && strstr(o, "MERGE_HINT\tmerge-gate-blocked") && strstr(o, "SHARED\tdirty=0\thead_same=1"), "gate-blocks-merge", o);
+    sy_remove_all(g_tmp);
+    printf("CHECK_DEVSVC_MERGE_RESOLVE\tpass=%d\tfail=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

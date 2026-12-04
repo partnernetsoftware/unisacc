@@ -38,6 +38,9 @@
  *           p3-implode -> pkg-hdr.bin.  Then one read-only line  DEV_NATIVE registered=N matching=M stale=K  from
  *           tools/native-inc.cx --verify on the nets package: stale models are translated from older nets and run
  *           in the interpreter (correct, slower); regenerate with tools/native-inc.cx --write --pkg cxdev/pkg.bin
+ *           and DEV_NATIVE_SHIP (same verify on the package the launcher exports, which keeps the installed model of a
+ *           NOT_DEPLOYED recipe); a shipped model that is not translated prints DEV_PRODUCT_TIMING_UNFIT reason=.. and
+ *           marks NOT_RELEASE and DEV_PRODUCT with timing=UNFIT: do not time that product.
  *   seal    OUT/unisacc.com (sh launcher: candidate + pkg-hdr.bin), OUT/NOT_RELEASE, OUT/receipt.tsv
  * A background step still running when --wait runs out ends the call with
  *   DEV_PRODUCT_PENDING<TAB>step=..<TAB>pid=..<TAB>next=rerun the same command          exit 3
@@ -169,10 +172,12 @@ static void delta_read(dp_delta *d, const char *cxdev, const char *pkg, char sha
         cx_fmt(d->scope, sizeof d->scope, "LOCAL-PARTIAL")) die("fmt", 0);
 }
 
+static int timing_unfit;   /* set by ship_native: the shipped package runs a registered model in the interpreter, or could not be checked */
+
 static void mark_scope(const char *scope) {
-    char p[PW], line[200];
+    char p[PW], line[240];
     pj(p, out, "NOT_RELEASE");
-    if (cx_fmt(line, sizeof line, "NOT_RELEASE\tdev-product-v1\tscope=%s\tlnx/x86_64 only; not installed; not candidate evidence\n", scope)) die("fmt", 0);
+    if (cx_fmt(line, sizeof line, "NOT_RELEASE\tdev-product-v1\tscope=%s\t%slnx/x86_64 only; not installed; not candidate evidence\n", scope, timing_unfit ? "timing=UNFIT\t" : "")) die("fmt", 0);
     put(p, line);
 }
 
@@ -387,6 +392,33 @@ static void native_line(const char *nets_pkg) {
     printf("DEV_NATIVE\tregistered=?\tmatching=?\tstale=?\tverify-failed-see-log\n"); free(t);
 }
 
+/* The product runs SHIPPED (the package the launcher exports), not the nets package native_line checks: a recipe the reload
+   could not deploy (NOT_DEPLOYED) keeps the installed model there.  Verify the shipped package against the tree's translation
+   and say out loud when its models would run in the interpreter: such a product must not be timed. */
+static void ship_native(const char *shipped) {
+    char nat[PW], l[PW], com[PW], why[96]; size_t n; char *t, *e; int reg = -1, mat = -1, stale = -1;
+    pj(nat, tree, "tools/native-inc.cx"); pj(com, tree, "unisacc.com");
+    if (!isfile(nat)) { printf("DEV_NATIVE_SHIP\tUNMEASURED\tno-native-inc-tool-in-tree\n"); return; }
+    {   char *av[] = {"sh", com, nat, "--", "--verify", (char *)shipped, 0}; (void)fg("native-ship", av, tree, 55); }
+    lp(l, "native-ship");
+    t = cx_read(l, &n);
+    for (e = t; t && e < t + n;) {
+        char *nl = e; while (nl < t + n && *nl != '\n') nl++;
+        if (nl - e > 11 && !memcmp(e, "DEV_NATIVE\t", 11)) {
+            *nl = 0; printf("DEV_NATIVE_SHIP\t%s\n", e + 11);
+            if (sscanf(e, "DEV_NATIVE\tregistered=%d\tmatching=%d\tstale=%d", &reg, &mat, &stale) != 3) reg = -1;
+            break;
+        }
+        e = nl + 1;
+    }
+    free(t);
+    if (reg < 0) printf("DEV_NATIVE_SHIP\tregistered=?\tmatching=?\tstale=?\tverify-failed-see-log\n");
+    if (reg > 0 && mat == reg && stale == 0) return;
+    if (cx_fmt(why, sizeof why, "%s", reg < 0 ? "native-verify-failed" : "shipped-package-models-not-translated")) die("fmt", 0);
+    printf("DEV_PRODUCT_TIMING_UNFIT\treason=%s\tregistered=%d\tmatching=%d\tstale=%d\tlog=%s\n", why, reg, mat, stale, l);
+    timing_unfit = 1;
+}
+
 static int pending(const char *step, const char *remaining) {
     char p[PW], v[64];
     sp(p, step, "pid"); get(p, v, sizeof v);
@@ -446,6 +478,7 @@ int main(int argc, char **argv) {
         if (done("hdr", hid, pkgh)) printf("DEV_STEP\thdr\tSKIP\n");
         else { t0 = now_ms(); if (swap_headers(hdr_pkg, pkgh, 0)) fail("hdr"); seal_step("hdr", hid, pkgh, now_ms() - t0); }
         if (file_sha(pkgh, h3)) die("product-missing", pkgh);
+        ship_native(pkgh);
         mark_scope("LOCAL");
         printf("DEV_HDR\tpath=%s\tsha=%s\tscope=LOCAL\n", pkgh, h3);
         return 0;
@@ -546,6 +579,7 @@ int main(int argc, char **argv) {
                 printf("DEV_KERNEL\tpath=%s\tsha=%s\tembedded=%s\tsource=tree\n", kfile, kh, strcmp(kv, "yes") ? "no" : "yes"); }
         } else printf("DEV_KERNEL\tpath=-\tsha=-\tembedded=no\treason=tree-has-no-kernel-sources\n");
         native_line(pkg);
+        ship_native(pkgf);
     }
     if (!done("entry", id, cand)) {
         sp(p, "entry", "rc");
@@ -578,7 +612,7 @@ int main(int argc, char **argv) {
     } else if (!isfile(launch)) { printf("DEV_STEP\tseal\tTODO\n"); return 3; }
     printf("DEV_PRODUCT_PARTS\tentry=%.16s\tpkg=%.16s\tnets_pkg=%.16s\twall_ms=%lld\n", h2, h3, h1, now_ms() - t_start);
     fputs(report.p, stdout);
-    printf("DEV_PRODUCT\tpath=%s\tsha=%s\tscope=%s\n", launch, fin, delta.scope);
+    printf("DEV_PRODUCT\tpath=%s\tsha=%s\tscope=%s%s\n", launch, fin, delta.scope, timing_unfit ? "\ttiming=UNFIT" : "");
     free(report.p); free(delta.built.p); free(delta.missing.p);
     return 0;
 }

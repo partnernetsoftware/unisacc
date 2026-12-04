@@ -1,0 +1,90 @@
+/* tools/check-branch-tag-ambiguity.cx -- a tag with the same name as the branch (v0.1.19 tag + v0.1.19 branch
+ * rolled the 0.1.19 release back at step 7) must not change how tools read the branch name.
+ *   cx tools/check-branch-tag-ambiguity.cx -- [--root DIR]
+ * (1) fixture repo with branch and tag both named v0.1.20: `rev-parse --abbrev-ref HEAD` and
+ *     `for-each-ref refname:short` answer heads/v0.1.20 (the defect reproduced), while `branch --show-current`
+ *     and `refname:lstrip=2` answer v0.1.20 (the forms the tools now use).
+ * (2) static guard over git-tracked non-check tools in DIR (default .): no --abbrev-ref, and no refname:short
+ *     over refs/heads (refs/tags listings are exempt).  Run with --root on a git-archive of an older commit
+ *     to see it red.
+ * Ends with BRANCH_TAG_AMBIGUITY<TAB>passed=N<TAB>failed=M; exit 0 only when failed=0. */
+#pragma unisa use sys.proc
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.io
+#pragma unisa use mem.heap
+#pragma unisa use mem.bytes
+#pragma unisa use text.text
+#pragma unisa use text.fmt
+
+static int passed, failed;
+static void ck(int ok, const char *name) { if (ok) passed++; else failed++; printf("%s\t%s\n", ok ? "PASS" : "FAIL", name); }
+static int git_out(const char *repo, char **av, char *out, long cap) {
+    char *o = 0; size_t n = 0; long k;
+    out[0] = 0;
+    if (cx_runv_timeout(av, 20, &o, &n) != 0 || !o) return -1;
+    k = (long)n < cap - 1 ? (long)n : cap - 1;
+    mm_copy(out, (size_t)cap, o, (size_t)k); out[k] = 0;
+    while (k > 0 && (out[k - 1] == '\n' || out[k - 1] == '\r')) out[--k] = 0;
+    mm_free(o);
+    (void)repo;
+    return 0;
+}
+static int eq(const char *a, const char *b) { return tx_eqz(a, b); }
+int main(int argc, char **argv) {
+    const char *root = ".";
+    char d[300], o[512], c[600];
+    int i;
+    for (i = 1; i < argc; i++) if (eq(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+    if (sy_mkdtemp(sy_tmpdir(), "check-bta-", d, sizeof d) != 0) { printf("FAIL\tmktemp\n"); return 2; }
+    {
+        char *a1[] = {"git", "init", "-q", "-b", "v0.1.20", d, 0};
+        char *a2[] = {"git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c", 0};
+        char *a3[] = {"git", "-C", d, "tag", "v0.1.20", 0};
+        char *a4[] = {"git", "-C", d, "rev-parse", "--abbrev-ref", "HEAD", 0};
+        char *a5[] = {"git", "-C", d, "branch", "--show-current", 0};
+        char *a6[] = {"git", "-C", d, "for-each-ref", "--format=%(refname:short)", "refs/heads/v*", 0};
+        char *a7[] = {"git", "-C", d, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/v*", 0};
+        ck(git_out(d, a1, o, sizeof o) == 0, "fixture-init");
+        ck(git_out(d, a2, o, sizeof o) == 0, "fixture-commit");
+        ck(git_out(d, a3, o, sizeof o) == 0, "fixture-tag-same-name");
+        git_out(d, a4, o, sizeof o); ck(eq(o, "heads/v0.1.20"), "defect-reproduced-abbrev-ref-ambiguous");
+        git_out(d, a5, o, sizeof o); ck(eq(o, "v0.1.20"), "show-current-plain-name");
+        git_out(d, a6, o, sizeof o); ck(eq(o, "heads/v0.1.20"), "defect-reproduced-refname-short-ambiguous");
+        git_out(d, a7, o, sizeof o); ck(eq(o, "v0.1.20"), "lstrip2-plain-name");
+    }
+    {
+        char *ls[] = {"git", "-C", (char *)root, "ls-files", "tools", "tests", 0};
+        char *lo = 0; size_t ln = 0; long at = 0, bad = 0, scanned = 0;
+        if (cx_runv_timeout(ls, 20, &lo, &ln) != 0 || !lo) { ck(0, "static-list-files"); }
+        else {
+            while (at < (long)ln) {
+                long e = tx_chr(lo + at, (long)ln - at, '\n'), l = e < 0 ? (long)ln - at : e;
+                char rel[300], path[700]; unsigned char *b = 0; int64_t bl = 0;
+                if (l > 3 && l < (long)sizeof rel && tx_eqz(lo + at + l - 3, ".cx") == 0 && lo[at + l - 3] == '.') {
+                    mm_copy(rel, sizeof rel, lo + at, (size_t)l); rel[l] = 0;
+                    const char *base = rel;
+                    { long sl = -1, j; for (j = 0; j < l; j++) if (rel[j] == '/') sl = j; base = rel + sl + 1; }
+                    if (!eq(rel, "tools/root-current.cx") && !eq(rel, "tools/check-branch-tag-ambiguity.cx") && !eq(rel, "tools/check-guard-hook.cx")) {
+                        cx_fmt(path, sizeof path, "%s/%s", root, rel);
+                        if (sy_read_file(path, &b, &bl, 1 << 24) == 0) {
+                            scanned++;
+                            if (tx_find((char *)b, (long)bl, "--abbrev-ref", 12) >= 0 && tx_find((char *)b, (long)bl, "rev-parse", 9) >= 0 &&
+                                (tx_find((char *)b, (long)bl, "\"--abbrev-ref\"", 14) >= 0 ||
+                                 tx_find((char *)b, (long)bl, "rev-parse --abbrev-ref", 22) >= 0)) { bad++; printf("OFFENDER\t%s\tabbrev-ref\n", rel); }
+                            else if (tx_find((char *)b, (long)bl, "\"--format=%(refname:short)", 26) >= 0) { bad++; printf("OFFENDER\t%s\trefname:short\n", rel); }
+                            mm_free(b);
+                        }
+                    }
+                }
+                at += l + 1;
+            }
+            mm_free(lo);
+            ck(scanned > 50, "static-scanned-tools");
+            ck(bad == 0, "static-no-ambiguous-branch-name-forms");
+        }
+    }
+    (void)c;
+    printf("BRANCH_TAG_AMBIGUITY\tpassed=%d\tfailed=%d\n", passed, failed);
+    return failed ? 1 : 0;
+}

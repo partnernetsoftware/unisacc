@@ -3,6 +3,34 @@
 #pragma unisa use sys.posix
 #pragma unisa use sys.time
 #pragma unisa use sys.env
+#ifndef __UNISA__
+/* L0 host-build shim (gcc_cx/clang_cx): the one normalization entry lives in
+   sys.syscall (sy_host_syscall6), which maps libc's -1/errno back to -errno.
+   The number handed in is already class-encoded by _UNISA_SC, so it is passed
+   through as-is and Darwin numbers are not encoded twice. */
+#if defined(__APPLE__)
+#define _UNISA_SC(nr) ((nr) | 0x2000000L)
+#else
+#define _UNISA_SC(nr) (nr)
+#endif
+#if !defined(_WIN32)
+static long syproc_host_sc6(long nr, long a0, long a1, long a2, long a3, long a4) {
+    long r;
+    errno = 0;
+    r = syscall(nr, a0, a1, a2, a3, a4);
+    if (r == -1 && errno) return -(long)errno;
+    return r;
+}
+#define __syscall6(nr, a, b, c, d, e) syproc_host_sc6((long)(nr), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e))
+#endif
+#ifndef _UNISA_NR_wait4
+#if defined(__linux__) && defined(__aarch64__)
+#define _UNISA_NR_wait4 260
+#else
+#define _UNISA_NR_wait4 61
+#endif
+#endif
+#endif
 /* L0 sys/proc: child processes (plans/cx-layers.md). Windows does not provide
    the fork/exec or process-group contracts below; those operations return -ENOSYS.
    Exit status as one int:
@@ -196,6 +224,9 @@ enum {
 static int syp_pipe_os(int fds[2]) {
     if (!fds) return -EINVAL;
     errno = 0;
+#if defined(_WIN32) && !defined(__UNISA__)
+    if (_pipe(fds, 4096, _O_BINARY | _O_NOINHERIT) != 0) return -errno;
+#else
     if (pipe(fds) != 0) return -errno;
 #if !defined(_WIN32)
     if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
@@ -204,7 +235,7 @@ static int syp_pipe_os(int fds[2]) {
         return -e;
     }
 #endif
-    /* The Windows pipe provider creates non-inheritable handles. */
+#endif
     return 0;
 }
 int sy_pipe(int fds[2]) { return syp_pipe_os(fds); }
