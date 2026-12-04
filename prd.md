@@ -101,6 +101,7 @@ G2预算夹具的成功行遵循 `tests/run-batch.cx` 标记合同：`CHECK_G2_B
 完整工具索引按内容身份现查:`sh ./unisacc.com tools/devsvc.cx -- tool-index`(与源树一致,热命中约 0.2 秒;本地文件副本不进版本控制,需要时 `derive.cx -- --write --only tool-index`),表索引见 build/table-index.tsv(生成物,`sh ./unisacc.com tools/tool-index.cx -- --write` 重算)。
 
 单工具入口(只留路径与一句话;参数全集看各工具文件头注释,2026-11-24 前的逐工具长说明已逐字迁入 [prd_hist.md](prd_hist.md)「prd.md 第 2 节开头单工具说明」):
+- `tools/check-e3-linear.cx --`:e3 推理步数随顶层定义数线性(已消费的构造/析构属性记录不再逐定义重扫);800 对 3200 个单行函数,.cx 与 .c 两种输入,按确定的步数比判定,不看计时。
 - `tools/check-prelude-scan-cond.cx --`:隐式序言按需扫描(`exec/pp/autoinc-byte.tsv` 与 `ftrim-libc-byte.tsv`)跳过 `#if 0` 死块,根源码、嵌套与引入用户头中死块里的库函数名不再拉入库体,活代码仍拉入;按输出字节对比。
 - `tools/check-span-compile.cx -- ROOT APE NEW_OUT TARGET PART`:整链跨目标预编,按目标与四个分片实编正式整链根列表闭包的每个单元,四片覆盖完整闭包。
 - `tools/check-diag-contract.cx`(`--selftest`、`--live`、`--table P`、`--mutate ...`):按 `tests/diag-contract.tsv` 与 `tests/diagfx/` 夹具用已装产品真编,状态 PASS 或带到期版本的 KNOWN-GAP。

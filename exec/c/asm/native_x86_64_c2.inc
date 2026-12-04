@@ -4048,8 +4048,8 @@ natk_d2:
  leaq Nk2_tab(%rip),%rsi
  leaq Nk2_slist(%rip),%rdi
  leaq Nk2_qlist(%rip),%rdx
- movabsq $6918500225278054504,%r10
- movabsq $-165018192854275357,%r11
+ movabsq $1787557719824352474,%r10
+ movabsq $8991058835808130593,%r11
  jmp natk_check
 Nk2_no:
  xorl %eax,%eax
@@ -4342,7 +4342,7 @@ Nk2_11417t1:
 Nk2_11417e0:
  jmp Nk2_11392
 Nk2_11417e1:
- movl $11395,%r15d
+ movl $11396,%r15d
  jmp natk_toint
 Nk2_11417e2:
  jmp Nk2_11399
