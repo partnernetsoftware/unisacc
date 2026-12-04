@@ -1,0 +1,95 @@
+/* tools/check-std-materialize.cx -- offline tests for tools/std-materialize.cx.
+ * Fixture under a fresh $TMPDIR dir: a tiny git repo standing in for cx-pkgs (std/foo/a.cx plus
+ * a symlink row) and a root with build/ext-package-pins.tsv and build/ext-package-files/foo.tsv.
+ *   (1) materialize --link: OK, files=2, cx/foo is a symlink into CACHE/<commit>/std/foo
+ *   (2) rerun: OK again (content re-hashed, link kept)
+ *   (3) no cx-pkgs: REFUSE reason=cx-pkgs-missing, rc 1
+ *   (4) manifest digest of a file wrong: REFUSE reason=file-digest, rc 1
+ *   (5) real directory at the mirror path: REFUSE reason=mirror-is-real, rc 1 (never replaced)
+ *   (6) pin manifest digest wrong: REFUSE reason=manifest-digest, rc 1
+ *   (7) cached file mode follows the manifest (644) regardless of umask */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static int g_fail, g_pass;
+
+static int has_str(const char *out, const char *needle) {
+    long ol = tx_len(out, 16383), nl = tx_len(needle, 256), i;
+    if (nl <= 0 || ol < nl) return 0;
+    for (i = 0; i <= ol - nl; i++) if (mm_same(out + i, needle, nl)) return 1;
+    return 0;
+}
+
+static int run_sh(const char *cmd, char *out, int cap) {
+    char *av[] = {"timeout", "60", "sh", "-c", (char *)cmd, 0};
+    int cut = 0;
+    out[0] = 0;
+    return sy_run(av, out, cap, &cut);
+}
+
+static void expect(const char *name, int ok, const char *out) {
+    if (ok) { g_pass++; printf("PASS\tstd-materialize.%s\n", name); }
+    else { g_fail++; printf("FAIL\tstd-materialize.%s\n", name); fprintf(stderr, "%s\n", out); }
+}
+
+int main(void) {
+    char d[1024], cmd[8192], out[16384];
+    const char *tmp = sy_env("TMPDIR");
+    if (sy_mkdtemp(tmp && tmp[0] ? tmp : "/tmp", "std-mat-check-", d, sizeof d)) { printf("FAIL setup mkdtemp\n"); return 1; }
+    cx_fmt(cmd, sizeof cmd,
+        "set -e; D=%s; mkdir -p $D/pk/std/foo $D/root/build/ext-package-files $D/root/cx $D/c; cd $D/pk; "
+        "git init -q .; printf 'int foo;\\n' > std/foo/a.cx; ln -s ../bar std/foo/l; "
+        "git add -A; git -c user.name=t -c user.email=t@t commit -qm init; C=$(git rev-parse HEAD); "
+        "A=$(sha256sum < std/foo/a.cx | cut -c1-64); L=$(printf '../bar' | sha256sum | cut -c1-64); "
+        "M=$D/root/build/ext-package-files/foo.tsv; "
+        "printf 'upstream_relative\\tmirror_relative\\tmode\\tsha256\\na.cx\\ta.cx\\t100644\\t%%s\\nl\\tl\\t120000\\t%%s\\n' $A $L > $M; "
+        "MS=$(sha256sum < $M | cut -c1-64); "
+        "printf 'package\\trepo\\tcommit\\tupstream_path\\tmirror_path\\tmanifest_sha256\\tscope\\nfoo\\tcx-pkgs\\t%%s\\tstd/foo\\tcx/foo\\t%%s\\tproduct\\n' $C $MS > $D/root/build/ext-package-pins.tsv; "
+        "echo $C", d);
+    if (run_sh(cmd, out, sizeof out)) { printf("FAIL setup\n%s\n", out); return 1; }
+    char commit[48];
+    for (int i = 0; i < 40; i++) commit[i] = out[i];
+    commit[40] = 0;
+
+    const char *tool = "sh ./unisacc.com tools/std-materialize.cx -- materialize";
+    char want[512];
+    /* (1) */
+    cx_fmt(cmd, sizeof cmd, "%s --root %s/root --cxpkgs %s/pk --cache %s/c --link 2>&1; echo rc=$?; readlink %s/root/cx/foo", tool, d, d, d, d);
+    run_sh(cmd, out, sizeof out);
+    cx_fmt(want, sizeof want, "%s/c/%s/std/foo", d, commit);
+    expect("materialize-link", has_str(out, "STD_MAT\tOK\tpackage=foo") && has_str(out, "files=2") && has_str(out, "rc=0") && has_str(out, want), out);
+    /* (1b) manifest mode 100644 -> cached file mode 644 whatever the umask */
+    cx_fmt(cmd, sizeof cmd, "stat -c MODE=%%a %s/c/%s/std/foo/a.cx", d, commit);
+    run_sh(cmd, out, sizeof out);
+    expect("mode-644", has_str(out, "MODE=644"), out);
+    /* (2) */
+    cx_fmt(cmd, sizeof cmd, "%s --root %s/root --cxpkgs %s/pk --cache %s/c --link 2>&1; echo rc=$?", tool, d, d, d);
+    run_sh(cmd, out, sizeof out);
+    expect("rerun-idempotent", has_str(out, "STD_MAT\tOK\tpackage=foo") && has_str(out, "rc=0"), out);
+    /* (3) */
+    cx_fmt(cmd, sizeof cmd, "HOME=%s/none UNISACC_CXPKGS=%s/none %s --root %s/root --cache %s/c 2>&1; echo rc=$?", d, d, tool, d, d);
+    run_sh(cmd, out, sizeof out);
+    expect("cx-pkgs-missing", has_str(out, "reason=cx-pkgs-missing") && has_str(out, "rc=1"), out);
+    /* (5) */
+    cx_fmt(cmd, sizeof cmd, "mkdir -p %s/root2/cx/foo && cp -r %s/root/build %s/root2/ && %s --root %s/root2 --cxpkgs %s/pk --cache %s/c --link 2>&1; echo rc=$?; test -d %s/root2/cx/foo && ! test -L %s/root2/cx/foo && echo kept", d, d, d, tool, d, d, d, d, d);
+    run_sh(cmd, out, sizeof out);
+    expect("mirror-is-real", has_str(out, "reason=mirror-is-real") && has_str(out, "rc=1") && has_str(out, "kept"), out);
+    /* (4) tamper the cached file */
+    cx_fmt(cmd, sizeof cmd, "chmod u+w %s/c/%s/std/foo/a.cx; printf 'int bar;\\n' > %s/c/%s/std/foo/a.cx; %s --root %s/root --cxpkgs %s/pk --cache %s/c 2>&1; echo rc=$?", d, commit, d, commit, tool, d, d, d);
+    run_sh(cmd, out, sizeof out);
+    expect("file-digest", has_str(out, "reason=file-digest") && has_str(out, "rc=1"), out);
+    /* (6) */
+    cx_fmt(cmd, sizeof cmd, "printf 'x\\n' >> %s/root/build/ext-package-files/foo.tsv; %s --root %s/root --cxpkgs %s/pk --cache %s/c2 2>&1; echo rc=$?", d, tool, d, d, d);
+    run_sh(cmd, out, sizeof out);
+    expect("manifest-digest", has_str(out, "reason=manifest-digest") && has_str(out, "rc=1"), out);
+
+    cx_fmt(cmd, sizeof cmd, "chmod -R u+w %s; rm -rf %s", d, d);
+    run_sh(cmd, out, sizeof out);
+    printf("CHECK_STD_MATERIALIZE\tpass=%d\tfail=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
