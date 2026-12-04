@@ -1,0 +1,136 @@
+/* tools/check-rcident-fresh.cx -- the plan memo of a file saved just now.
+ * usage: sh ./unisacc.com tools/check-rcident-fresh.cx -- CANDIDATE_APE
+ *    or: ... -- ENTRY_BINARY CONTAINER   (dev product: UNISA_CONTAINER names a private copy of CONTAINER)
+ * A program run right after it is written (mtime and ctime within two seconds)
+ * must still leave a <key>.plan memo: the fresh file is bound by the full
+ * digest of the bytes the plan read (a C line), not by stat identity. Then:
+ * rewriting the same bytes keeps the memo valid; one byte changed at the same
+ * size with the mtime second put back must be a miss (the new bytes run);
+ * restoring the bytes runs the old program again. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.ckassert
+
+static char ape[700], prog[700], entry[700], cache[700];
+static int split;
+static char home0[700];
+static char memo[1 << 16]; /* the text of the last *.plan memo scan() read */
+static void scan(const char *dir, int depth, int *plans, int *clines);
+
+static void memo_now(char *out, long cap) {
+    int p = 0, c = 0;
+    memo[0] = 0;
+    scan(cache, 0, &p, &c);
+    cx_fmt(out, cap, "%s", memo);
+}
+
+static int run_once(void) {
+    char *v[] = {"sh", ape, prog, "--", 0};
+    char *w[] = {entry, prog, "--", 0};
+    np_result r = {0};
+    char why[256] = {0};
+    int rc = -1;
+    if (!np_run(split ? w : v, 0, 0, 40, &r, why, sizeof why) && !r.residue) rc = r.rc;
+    np_free(&r);
+    printf("RUN\trc=%d\n", rc);
+    return rc;
+}
+
+/* count *.plan memos under DIR (two levels) and how many of them carry a C line */
+static void scan(const char *dir, int depth, int *plans, int *clines) {
+    sy_dir_t d;
+    char p[1400];
+    if (depth > 2 || sy_dir_open(&d, dir)) return;
+    while (sy_dir_next(&d) == 1) {
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, d.name)) continue;
+        if (d.kind == 'd') scan(p, depth + 1, plans, clines);
+        else if (d.kind == 'f' && d.name_n > 5 && tx_same(d.name + d.name_n - 5, 5, ".plan", 5)) {
+            size_t n = 0;
+            char *b = cx_read(p, &n);
+            *plans = *plans + 1;
+            { size_t k; int c = 0; for (k = 0; b && !c && k + 2 < n; k++) c = b[k] == '\n' && b[k + 1] == 'C' && b[k + 2] == ' '; *clines = *clines + c; }
+            if (b && n < sizeof memo) { mm_copy(memo, (long)sizeof memo, b, (long)n); memo[n] = 0; }
+            mm_free(b);
+        }
+    }
+    sy_dir_close(&d);
+}
+
+static int put(const char *text) { return cx_write(prog, text, tx_len(text, 100)); }
+
+int main(int argc, char **argv) {
+    char base[512], home[600];
+    size_t n = 0;
+    char *b;
+    int plans = 0, clines = 0;
+    sy_stat_t st;
+    long mt;
+    static char m1[1 << 16], m2[1 << 16], m3[1 << 16];
+    const char *s7 = "int main(void){return 7;}\n";
+    const char *s8 = "int main(void){return 8;}\n";
+    if (argc != 2 && argc != 3) { printf("usage: check-rcident-fresh CANDIDATE_APE | ENTRY CONTAINER\n"); return 2; }
+    split = argc == 3;
+    if (split) cx_fmt(entry, sizeof entry, "%s", argv[1]);
+    b = cx_read(argv[argc - 1], &n);
+    cx_fmt(base, sizeof base, "%s/check-rcident-fresh-%d", sy_tmpdir(), (int)sy_pid());
+    cx_fmt(home, sizeof home, "%s/home", base);
+    cx_fmt(cache, sizeof cache, "%s/cache", base);
+    cx_fmt(ape, sizeof ape, "%s/a.com", base);
+    cx_fmt(prog, sizeof prog, "%s/p.cx", base);
+    if (!b || n < 65536 || sy_mkdir(base, 0700) || sy_mkdir(home, 0700) || sy_mkdir(cache, 0700) ||
+        cx_write(ape, b, (long)n)) { printf("FAIL\tsetup\n"); return 2; }
+    mm_free(b);
+    { const char *h = sy_env("HOME"); if (h) cx_fmt(home0, sizeof home0, "%s", h); }
+    sy_setenv("HOME", home, 1);
+    sy_setenv("XDG_CACHE_HOME", home, 1);
+    sy_setenv("UNISACC_CACHE_DIR", cache, 1);
+    sy_unsetenv("UNISACC_E3CACHE");
+    sy_unsetenv("UNISACC_RUN_CACHE");
+    sy_unsetenv("UNISA_CONTAINER");
+    sy_unsetenv("UNISACC_CONTAINER");
+    if (split) { sy_setenv("UNISA_CONTAINER", ape, 1); sy_setenv("UNISACC_CONTAINER", ape, 1); sy_setenv("UNISACC_LOCAL", "1", 1); }
+    ck(!put(s7), "write");
+    ck(run_once() == 7, "fresh-run");
+    scan(cache, 0, &plans, &clines);
+    printf("MEMO\tplans=%d\tclines=%d\n", plans, clines);
+    ck(plans >= 1 && clines >= 1, "fresh-file-memo-written");
+    ck(!put(s7), "rewrite-same-bytes");
+    memo_now(m1, sizeof m1);
+    ck(run_once() == 7, "same-bytes-run");
+    memo_now(m2, sizeof m2);
+    ck(m1[0] && tx_eqz(m1, m2), "same-bytes-memo-kept");
+    ck(!sy_stat(prog, &st), "stat");
+    mt = (long)st.mtime;
+    ck(!put(s8), "change-one-byte");
+    ck(!sy_utimes(prog, mt, 0, mt, 0), "restore-mtime");
+    ck(!sy_stat(prog, &st) && (long)st.size == tx_len(s7, 100) && (long)st.mtime == mt, "same-size-same-mtime");
+    ck(run_once() == 8, "changed-byte-miss");
+    memo_now(m3, sizeof m3);
+    /* the miss re-plans and re-stores: the memo now binds the new bytes */
+    ck(m3[0] && !tx_eqz(m2, m3), "changed-byte-memo-rebound");
+    ck(!put(s7), "restore-bytes");
+    ck(run_once() == 7, "restored-bytes-run");
+    /* A-B-A between plan and store: the product test hook changes the file before the source digest
+       is taken and changes it back afterwards. The digest saw bytes the plan never read, so no memo
+       may be stored: the previous memo stays. A plain run afterwards stores the new one. */
+    memo_now(m1, sizeof m1);
+    ck(!put(s8), "aba-write");
+    sy_setenv("UNISACC_RCIDENT_TEST_ABA", prog, 1);
+    ck(run_once() == 8, "aba-run");
+    sy_unsetenv("UNISACC_RCIDENT_TEST_ABA");
+    memo_now(m2, sizeof m2);
+    ck(m1[0] && tx_eqz(m1, m2), "aba-memo-not-stored");
+    ck(run_once() == 8, "after-aba-run");
+    memo_now(m3, sizeof m3);
+    ck(m3[0] && !tx_eqz(m2, m3), "after-aba-memo-stored");
+    if (home0[0]) sy_setenv("HOME", home0, 1);
+    cx_rmtree(base);
+    printf("CHECK_RCIDENT_FRESH\tpassed=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

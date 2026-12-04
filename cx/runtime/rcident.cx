@@ -391,6 +391,7 @@ int rk_pinned(char **have, int n, int seed) {
    each path is tagged R (made relative) or A (verbatim). RAW: the pinned digest
    (current directory, raw arguments, raw paths, then HEX, which already binds the
    bytes). *PIN is the combined path-dependence mask. rk_open must have succeeded. */
+static void rm_srcbody(const char *path, const sy_stat_t *st, const char *body, long bn);
 int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[65], char raw[65], int *pin) {
     unsigned char *acc;
     unsigned char *leg;
@@ -472,6 +473,7 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
             goto bad;
         }
         *pin = *pin | pin_scan_text(body, (long)bn);
+        rm_srcbody(sources[j], &st, body, (long)bn);
         if (ri_app(&acc, &n, &cap, body, (long)bn)) {
             mm_free(body);
             goto bad;
@@ -502,6 +504,9 @@ bad:
    A memo is written only when every listed file has mtime and ctime at least
    two seconds before the wall clock read taken before the plan started: a later
    rewrite then always carries a different ctime, whatever the clock granularity.
+   A file newer than that (just saved) is listed as C with the full SHA-256 of the very bytes the plan read
+   (hashed in rk_rd, re-read and compared when stored) and is validated by rehashing it on a hit, so a run
+   right after a save does not replan; a same-size edit that keeps the mtime second is a content miss.
    Exception: a content-addressed interface header ua-cxif-<sha16>.h is listed as H with the full SHA-256 of its
    bytes (checked against its own name when stored) and is validated by that digest, whatever its age; its stat
    identity is not used.
@@ -575,7 +580,63 @@ int rk_rd(char *path, char *buf, int cap) {
     if (n == -3) {
         if (rm_state == 1) rm_state = 0;
     } else rm_note(n == -1 ? 'A' : 'P', 0, path);
+    if (n >= 0 && rm_state == 1) {
+        /* a file changed within two seconds of the plan cannot be bound by stat identity:
+           keep the digest of the very bytes the plan read (C), validated by content on a hit */
+        sy_stat_t st;
+        char hex[65];
+        if (sy_stat(path, &st) || st.kind != 'f') rm_state = 0;
+        else if ((long)st.ctime + 2 > rm_t0 || (long)st.mtime + 2 > rm_t0) {
+            cx_sha256_hex(buf, (size_t)n, hex);
+            rm_note('C', hex, path);
+        }
+    }
     return n;
+}
+
+static int rm_chash(const char *path, char hex[65]);
+
+/* the read-time digest of PATH noted as a C line in the plan log; 0 when found */
+static int rm_cfind(const char *path, char hex[65]) {
+    long at = 0;
+    long e;
+    long k = tx_len(path, 4096);
+    while (at < rm_logn) {
+        e = at;
+        while (e < rm_logn && rm_log[e] != '\n' && rm_log[e] != 0) e = e + 1;
+        if (rm_log[at] == 'C' && e - at == 2 + 65 + k && tx_same((char *)rm_log + at + 67, k, path, k)) {
+            if (tx_copy(hex, 65, (char *)rm_log + at + 2, 64)) return 1;
+            return 0;
+        }
+        at = e + 1;
+    }
+    return 1;
+}
+
+/* While recording: a source rk_sources hashes into S that is newer than two seconds must carry
+   exactly the bytes the plan read (its C line). Otherwise S could bind content that was changed
+   and changed back between plan and store; the memo is then not written. */
+static void rm_srcbody(const char *path, const sy_stat_t *st, const char *body, long bn) {
+    char want[65];
+    char got[65];
+    sy_stat_t now;
+    if (rm_state != 1) return;
+    /* stat again after the read: a write that raced the read always leaves a fresh ctime */
+    if (sy_stat(path, &now)) { rm_state = 0; return; }
+    if ((long)st->ctime + 2 <= rm_t0 && (long)st->mtime + 2 <= rm_t0 &&
+        (long)now.ctime + 2 <= rm_t0 && (long)now.mtime + 2 <= rm_t0) return;
+    cx_sha256_hex(body, (size_t)bn, got);
+    if (rm_cfind(path, want) || !tx_same(want, 64, got, 64)) rm_state = 0;
+}
+
+/* bind PATH by stat identity, or by content when it is fresh and its bytes still equal those the plan read */
+static int rm_bind(const char *path, char hex[65], int *tag) {
+    char now[65];
+    *tag = 'P';
+    if (!rm_ident(path, hex, rm_t0)) return 0;
+    if (rm_cfind(path, hex) || rm_chash(path, now) || !tx_same(now, 64, hex, 64)) return 1;
+    *tag = 'C';
+    return 0;
 }
 
 static void rm_canon(const char *path, char hex[65]) {
@@ -684,6 +745,10 @@ static int rm_check(char *b, long n) {
             /* a content-addressed interface header: bound by its full digest, not by stat identity */
             if (e - at < 2 + 66 || p[64] != ' ' || !rm_cxif(p + 65) || rm_chash(p + 65, hex)) return 1;
             if (!tx_same(hex, 64, p, 64)) return 1;
+        } else if (tag == 'C') {
+            /* a file fresh at store time: bound by the full digest of the bytes the plan read */
+            if (e - at < 2 + 66 || p[64] != ' ' || rm_chash(p + 65, hex) || !tx_same(hex, 64, p, 64)) return 1;
+            if (map[0] && tx_eq(map, p + 65, 4096)) base_ok = 1;
         } else if (tag == 'P' || tag == 'R') {
             if (e - at < 2 + 66 || p[64] != ' ') return 1;
             if (tag == 'P') {
@@ -824,7 +889,7 @@ static void rm_store(const char *ah, const char *prod, const char *hex, const ch
     i = 0;
     while (i < n) {
         p = rm_unitf(i);
-        if (rm_ident(p, id, rm_t0) || rm_line(&o, &on, &oc, 'U', 0, p) || rm_line(&o, &on, &oc, 'P', id, p)) goto out;
+        if (rm_bind(p, id, &tag) || rm_line(&o, &on, &oc, 'U', 0, p) || rm_line(&o, &on, &oc, tag, id, p)) goto out;
         i = i + 1;
     }
     at = 0;
@@ -840,7 +905,9 @@ static void rm_store(const char *ah, const char *prod, const char *hex, const ch
             const char *nm = p + tx_len(p, 4096) - 18;
             if (rm_chash(p, id) || !tx_same(id, 16, nm, 16) || rm_line(&o, &on, &oc, 'H', id, p)) goto out;
         } else if (tag == 'P') {
-            if (rm_ident(p, id, rm_t0) || rm_line(&o, &on, &oc, 'P', id, p)) goto out;
+            if (rm_bind(p, id, &tag) || rm_line(&o, &on, &oc, tag, id, p)) goto out;
+        } else if (tag == 'C') {
+            /* consumed through rm_cfind by the P line it follows */
         } else if (tag == 'A') {
             if (sy_stat(p, &st) != -ENOENT || rm_line(&o, &on, &oc, 'A', 0, p)) goto out;
         } else if (rm_line(&o, &on, &oc, 'R', 0, p)) goto out;
@@ -891,7 +958,24 @@ int rk_sources2(int argc, char **argv, const char **sources, int nsrc, const cha
         *pin = rm_sline[260] - '0';
         return 0;
     }
-    if (rk_sources(argc, argv, sources, nsrc, hex, raw, pin)) return 1;
+    {
+        /* test hook (tools/check-rcident-fresh.cx): change the named file before rk_sources reads it
+           and change it back afterwards, the A-B-A race between plan and store */
+        const char *t = sy_env("UNISACC_RCIDENT_TEST_ABA");
+        size_t tn = 0;
+        char *tb = t && t[0] ? cx_read(t, &tn) : 0;
+        int r;
+        if (tb && tn >= 2) {
+            tb[tn - 2] = (char)(tb[tn - 2] ^ 1);
+            r = cx_write(t, tb, (long)tn);
+            tb[tn - 2] = (char)(tb[tn - 2] ^ 1);
+            if (r) tn = 0;
+        } else tn = 0;
+        r = rk_sources(argc, argv, sources, nsrc, hex, raw, pin);
+        if (tb && tn > 0) cx_write(t, tb, (long)tn);
+        mm_free(tb);
+        if (r) return 1;
+    }
     if (rm_state == 1) {
         rm_state = 0;
         rm_store(ah, prod, hex, raw, *pin);
