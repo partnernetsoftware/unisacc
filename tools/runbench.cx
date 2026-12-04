@@ -23,7 +23,13 @@
  *   needs a separate prime call; claim requires a prime row per arm), so a program whose one run takes most of a minute fits; rows are appended to an existing RAWFILE only when its header (program,
  *   args, N, arms with product and container hashes, edit) is byte-identical, else exit 2. --deadline-s bounds the
  *   whole call (default 80), --run-cap-s one run (default 80); on expiry the run's whole process group is killed.
- *   The optional --ext command line is a reference arm for cold and warm only (edit is UNMEASURED for it).
+ *   The optional --ext command line is a reference arm for cold and warm only (edit is UNMEASURED for it); a second --ext
+ *   is arm "ext2" (same rules), so bun and python can sit in one table.
+ *   --t0arm NAME,LAUNCHER,CONTAINER,L0DIR adds a tier0 execution arm: `sh LAUNCHER ROOT/cx/tier0/emit.cx -- COPY ARGS` with
+ *   T0_L0DIR=L0DIR (ROOT = dirname LAUNCHER; cold = run cache off + fresh cache, i.e. emit.cx itself uncached; warm = emit.cx
+ *   cached). --t0-build-l0 rebuilds each tier0 arm's L0DIR once with tools/t0-l0lib.cx (timed, row scen l0build); the
+ *   summary then reports cold without the build and cold_incl_build. A run where emit.cx answers exit 3 with a REJECT line
+ *   is recorded with wall -1 and shown as REJECT, never timed, never counted in a median.
  *   Raw rows are TSV: RAW arm scen i wall_ms cpu_ms rc load1 product_sha container_sha source_sha out_sha err_sha.
  *   cpu_ms = user+sys of the wrapper, which wait4 accumulates over the whole process tree it reaped.
  * Also at run time (all recorded in the raw header, so a later claim cannot choose them): --max-cold-ms/--max-edit-ms/
@@ -53,10 +59,11 @@
 #define MAXROW 2048
 #define OUTCAP (1 << 20)
 
-typedef struct { char name[64], prod[512], cont[512], psha[65], csha[65]; } arm_t;
+typedef struct { char name[64], prod[512], cont[512], psha[65], csha[65]; int t0; char l0[512]; } arm_t;
 static arm_t g_arm[MAXARM];
 static int g_narm;
-static char g_ext[1024];
+static char g_ext[1024], g_ext2[1024];
+static int g_t0build;   /* --t0-build-l0: (re)build the L0 dir of each tier0 arm once, timed, row scen l0build */
 static char g_prog[512], g_args[512], g_work[512], g_raw[512], g_priv[700], g_from[256], g_to[256];
 static char g_progsha[65];
 static int g_n, g_codeedit;
@@ -112,7 +119,7 @@ typedef struct { long wall, cpu; int rc; double load; char osha[65], esha[65]; }
 static int run_one(int ai, const char *cachedir, int cold, res_t *r) {
     static char obuf[OUTCAP], ebuf[OUTCAP];
     char e_path[600], e_home[600], e_tmp[600], e_cont[600], e_cache[600], rcf[600];
-    char *env[10]; char *av[40]; int na = 0, ne = 0;
+    char *env[12]; char *av[40]; int na = 0, ne = 0; char e_l0[600], emitp[700]; const char *ecmd = ai == -2 ? g_ext2 : g_ext;
     char argcopy[512]; sy_spawn_t o; sy_child_t c; sy_rusage_t ru;
     long on = 0, en = 0, t0, cap; int oeof = 0, eeof = 0, killed = 0, k;
     unsigned char *rb = 0; int64_t rn = 0;
@@ -127,12 +134,19 @@ static int run_one(int ai, const char *cachedir, int cold, res_t *r) {
     rb_fm(rcf, sizeof rcf, "%s/rc.%d", g_work, (int)sy_pid());
     env[ne++] = e_path; env[ne++] = e_home; env[ne++] = e_tmp; env[ne++] = e_cont; env[ne++] = e_cache;
     if (cold) env[ne++] = "UNISACC_RUN_CACHE=0";
+    if (ai >= 0 && g_arm[ai].t0) { rb_fm(e_l0, sizeof e_l0, "T0_L0DIR=%s", g_arm[ai].l0); env[ne++] = e_l0; }
     env[ne] = 0;
     sy_write_file(rcf, "", 0, 0644);
     av[na++] = "sh"; av[na++] = "-c"; av[na++] = "rc=$1; shift; \"$@\"; echo $? >\"$rc\""; av[na++] = "sh"; av[na++] = rcf;
     if (ai >= 0) {
         char *p;
-        av[na++] = "sh"; av[na++] = g_arm[ai].prod; av[na++] = g_priv; av[na++] = "--";
+        av[na++] = "sh"; av[na++] = g_arm[ai].prod;
+        if (g_arm[ai].t0) {   /* tier0 execution arm: sh LAUNCHER ROOT/cx/tier0/emit.cx -- COPY ARGS (PRODUCT is ROOT/unisacc.com) */
+            const char *sl2 = strrchr(g_arm[ai].prod, '/');
+            rb_fm(emitp, sizeof emitp, "%.*s/cx/tier0/emit.cx", sl2 ? (int)(sl2 - g_arm[ai].prod) : 1, sl2 ? g_arm[ai].prod : ".");
+            av[na++] = emitp; av[na++] = "--";
+        }
+        av[na++] = g_priv; if (!g_arm[ai].t0) av[na++] = "--";
         cpy(argcopy, sizeof argcopy, g_args);
         p = argcopy;
         while (*p && na < 38) {
@@ -141,7 +155,7 @@ static int run_one(int ai, const char *cachedir, int cold, res_t *r) {
             av[na++] = p;
             while (*p && *p != ' ') p++;
         }
-    } else { av[na++] = "sh"; av[na++] = "-c"; av[na++] = g_ext; }
+    } else { av[na++] = "sh"; av[na++] = "-c"; av[na++] = (char *)ecmd; }
     av[na] = 0;
     sy_spawn_init(&o); o.argv = av; o.env = env; o.pgroup = -1;
     o.in_fd = SY_STDIO_NULL; o.out_fd = SY_STDIO_PIPE; o.err_fd = SY_STDIO_PIPE;
@@ -168,17 +182,19 @@ static int run_one(int ai, const char *cachedir, int cold, res_t *r) {
     if (sy_read_file(rcf, &rb, &rn, 64) == 0 && rb) { if (rn > 0) r->rc = atoi((char *)rb); mm_free(rb); }
     if (killed || k <= 0) r->rc = 255;
     if (sha_buf(obuf, on, r->osha) || sha_buf(ebuf, en, r->esha)) return -1;
+    /* a tier0 arm that refuses the program (exit 3 with a REJECT line) was not executed: no timing is kept */
+    if (ai >= 0 && g_arm[ai].t0 && r->rc == 3 && en < OUTCAP) { ebuf[en] = 0; if (strstr(ebuf, "REJECT\t")) { r->wall = -1; r->cpu = -1; } }
     return 0;
 }
 
 static int g_bad;
 static void emit(FILE *f, int ai, const char *scen, int i, const res_t *r, const char *srcsha) {
     const char *psha = ai >= 0 ? g_arm[ai].psha : "-", *csha = ai >= 0 ? g_arm[ai].csha : "-";
-    const char *nm = ai >= 0 ? g_arm[ai].name : "ext";
+    const char *nm = ai >= 0 ? g_arm[ai].name : ai == -2 ? "ext2" : "ext";
     fprintf(f, "RAW\t%s\t%s\t%d\t%ld\t%ld\t%d\t%.2f\t%s\t%s\t%s\t%s\t%s\n", nm, scen, i, r->wall, r->cpu, r->rc, r->load,
             psha, csha, srcsha, r->osha, r->esha);
     fflush(f);
-    if (r->rc < 0 || r->rc >= 124) g_bad++;
+    if ((r->rc < 0 || r->rc >= 124) && r->wall >= 0) g_bad++;
 }
 
 static void mkcache(char *dst, int cap, const char *tag, int ai, int i) {
@@ -193,7 +209,9 @@ static int build_hdr(char *h, int cap) {
     w += snprintf(h + w, (size_t)(cap - w), "RBHDR\tprog=%s\tprog_sha=%s\targs=%s\tn=%d\n", g_prog, g_progsha, g_args, g_n);
     for (ai = 0; ai < g_narm; ai++)
         w += snprintf(h + w, (size_t)(cap - w), "RBARM\t%s\t%s\t%s\t%s\t%s\n", g_arm[ai].name, g_arm[ai].prod, g_arm[ai].psha, g_arm[ai].cont, g_arm[ai].csha);
+    for (ai = 0; ai < g_narm; ai++) if (g_arm[ai].t0) w += snprintf(h + w, (size_t)(cap - w), "RBT0\t%s\t%s\n", g_arm[ai].name, g_arm[ai].l0);
     if (g_ext[0]) w += snprintf(h + w, (size_t)(cap - w), "RBEXT\t%s\n", g_ext);
+    if (g_ext2[0]) w += snprintf(h + w, (size_t)(cap - w), "RBEXT2\t%s\n", g_ext2);
     w += snprintf(h + w, (size_t)(cap - w), "RBTHR\t%ld\t%ld\t%ld\nRBRC\t%d\nRBMODE\t%s\n", g_thr[0], g_thr[1], g_thr[2], g_expect_rc,
                   g_mode == 1 ? "baseline" : g_mode == 2 ? "candidate" : "none");
     if (g_codeedit) w += snprintf(h + w, (size_t)(cap - w), "RBEDIT\tcode\t%s\t%s\n", g_from, g_to);
@@ -286,6 +304,23 @@ static int cmd_run(int sc) {
         fputs(hdr, f);
     }
     if (write_priv(orig, on)) return 2;
+    if (g_t0build) {   /* one-time L0 directory construction per tier0 arm, timed (its own row; not part of any scenario) */
+        for (ai = 0; ai < g_narm && !g_stop; ai++) {
+            char cmd[3000], root[600], out[4096]; char *av[6]; int cut = 0; long t0; const char *sl3;
+            if (!g_arm[ai].t0) continue;
+            sl3 = strrchr(g_arm[ai].prod, '/');
+            rb_fm(root, sizeof root, "%.*s", sl3 ? (int)(sl3 - g_arm[ai].prod) : 1, sl3 ? g_arm[ai].prod : ".");
+            rb_fm(cmd, sizeof cmd, "cd %s && env -i PATH=/usr/bin:/bin HOME=%s TMPDIR=%s/tmp UNISACC_CONTAINER=%s UNISACC_CACHE_DIR=%s/cache-l0build sh %s tools/t0-l0lib.cx -- build %s 2>&1",
+                  root, g_work, g_work, g_arm[ai].cont, g_work, g_arm[ai].prod, g_arm[ai].l0);
+            av[0] = "timeout"; av[1] = "80"; av[2] = "sh"; av[3] = "-c"; av[4] = cmd; av[5] = 0;
+            out[0] = 0;
+            t0 = sy_now_ms();
+            r.rc = sy_run(av, out, sizeof out, &cut);
+            r.wall = sy_now_ms() - t0; r.cpu = 0; r.load = load1();
+            rb_fm(r.osha, sizeof r.osha, "-"); rb_fm(r.esha, sizeof r.esha, "-");
+            emit(f, ai, "l0build", 0, &r, g_progsha);
+        }
+    }
     if (sc & 1) {
         for (i = 0; i < g_n && !g_stop; i++) {
             for (ai = 0; ai < g_narm && !g_stop; ai++) {
@@ -295,6 +330,7 @@ static int cmd_run(int sc) {
                 fsx_rmtree(cd);   /* the cold cache dir is this tool's own and is not needed again */
             }
             if (g_ext[0] && !g_stop) { mkcache(cd, sizeof cd, "cold", 9, i); if (!run_one(-1, cd, 1, &r)) emit(f, -1, "cold", i, &r, "-"); fsx_rmtree(cd); }
+            if (g_ext2[0] && !g_stop) { mkcache(cd, sizeof cd, "cold", 8, i); if (!run_one(-2, cd, 1, &r)) emit(f, -2, "cold", i, &r, "-"); fsx_rmtree(cd); }
         }
     }
     if ((sc & 8) || ((sc & 6) && !g_noprime)) {
@@ -334,6 +370,7 @@ static int cmd_run(int sc) {
                 emit(f, ai, "warm", i, &r, g_progsha);
             }
             if (g_ext[0] && !g_stop) { mkcache(cd, sizeof cd, "keep", 9, -1); if (!run_one(-1, cd, 0, &r)) emit(f, -1, "warm", i, &r, "-"); }
+            if (g_ext2[0] && !g_stop) { mkcache(cd, sizeof cd, "keep", 8, -1); if (!run_one(-2, cd, 0, &r)) emit(f, -2, "warm", i, &r, "-"); }
         }
     }
     fclose(f);
@@ -407,7 +444,7 @@ static long stat_of(const char *arm, const char *scen, int kind, int *cnt, doubl
     long v[MAXROW]; int i, n = 0;
     *maxload = 0;
     for (i = 0; i < g_nrow; i++)
-        if (!strcmp(g_row[i].arm, arm) && !strcmp(g_row[i].scen, scen)) {
+        if (!strcmp(g_row[i].arm, arm) && !strcmp(g_row[i].scen, scen) && g_row[i].wall >= 0) {   /* wall -1: tier0 REJECT, not timed */
             v[n++] = kind ? g_row[i].cpu : g_row[i].wall;
             if (g_row[i].load > *maxload) *maxload = g_row[i].load;
         }
@@ -423,14 +460,25 @@ static void summary(int extmode) {   /* extmode 0 plain, 1 external arm checked,
     for (ai = 0; ai < g_nharm; ai++)
         for (s = 0; s < 3; s++) {
             long w = stat_of(g_harm[ai].name, g_scen[s], 0, &c, &ml), u = stat_of(g_harm[ai].name, g_scen[s], 1, &c, &ml);
+            int k, rej = 0;
+            for (k = 0; k < g_nrow; k++) if (!strcmp(g_row[k].arm, g_harm[ai].name) && !strcmp(g_row[k].scen, g_scen[s]) && g_row[k].wall < 0) rej++;
+            if (rej) { printf("SUM\t%s\t%s\tn=%d\tREJECT\trejected_runs=%d\tnot timed\n", g_harm[ai].name, g_scen[s], c, rej); continue; }
             printf("SUM\t%s\t%s\tn=%d\twall_med_ms=%ld\tcpu_med_ms=%ld\tmax_load1=%.2f\tproduct=%s\tcontainer=%s\t%s\n", g_harm[ai].name, g_scen[s], c, w, u,
                    ml, g_harm[ai].psha, g_harm[ai].csha, c ? "MEASURED" : "UNMEASURED");
+            if (s == 0 && c) {   /* cold with the one-time L0 construction (tier0 arms only): excluded above, included here */
+                int k2; for (k2 = 0; k2 < g_nrow; k2++) if (!strcmp(g_row[k2].arm, g_harm[ai].name) && !strcmp(g_row[k2].scen, "l0build"))
+                    printf("SUM\t%s\tl0build\tn=1\twall_ms=%ld\tcold_incl_build_med_ms=%ld\trc=%d\n", g_harm[ai].name, g_row[k2].wall, w + g_row[k2].wall, g_row[k2].rc);
+            }
         }
     if (extmode == 1) printf("EXT_CHECKED the external arm's rc and stdout equal the ref arm's\n");
     for (s = 0; s < 3 && extmode != 2; s++) {
         long w = stat_of("ext", g_scen[s], 0, &c, &ml), u = stat_of("ext", g_scen[s], 1, &c, &ml);
         if (c) printf("SUM\text\t%s\tn=%d\twall_med_ms=%ld\tcpu_med_ms=%ld\tmax_load1=%.2f\tMEASURED\n", g_scen[s], c, w, u, ml);
         else printf("SUM\text\t%s\tn=0\tUNMEASURED\n", g_scen[s]);
+    }
+    for (s = 0; s < 3 && extmode != 2; s++) {   /* the optional second reference arm (--ext twice) is listed only when it has rows */
+        long w = stat_of("ext2", g_scen[s], 0, &c, &ml), u = stat_of("ext2", g_scen[s], 1, &c, &ml);
+        if (c) printf("SUM\text2\t%s\tn=%d\twall_med_ms=%ld\tcpu_med_ms=%ld\tmax_load1=%.2f\tMEASURED\n", g_scen[s], c, w, u, ml);
     }
 }
 
@@ -554,7 +602,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--n") && more) g_n = atoi(argv[++i]);
         else if (!strcmp(a, "--work") && more) cpy(g_work, sizeof g_work, argv[++i]);
         else if (!strcmp(a, "--raw") && more) cpy(g_raw, sizeof g_raw, argv[++i]);
-        else if (!strcmp(a, "--ext") && more) cpy(g_ext, sizeof g_ext, argv[++i]);
+        else if (!strcmp(a, "--ext") && more) { if (g_ext[0]) cpy(g_ext2, sizeof g_ext2, argv[++i]); else cpy(g_ext, sizeof g_ext, argv[++i]); }
+        else if (!strcmp(a, "--t0-build-l0")) g_t0build = 1;
+        else if (!strcmp(a, "--t0arm") && more && g_narm < MAXARM) {   /* NAME,LAUNCHER(ROOT/unisacc.com),CONTAINER,L0DIR */
+            char t[2200], *f[5]; int nf; arm_t *ar = &g_arm[g_narm];
+            cpy(t, sizeof t, argv[++i]);
+            nf = 1; f[0] = t;
+            { char *p = t; while (*p && nf < 5) { if (*p == ',') { *p = 0; f[nf++] = p + 1; } p++; } }
+            if (nf != 4 || !f[0][0] || !f[1][0] || !f[2][0] || !f[3][0]) { fprintf(stderr, "runbench: --t0arm needs NAME,LAUNCHER,CONTAINER,L0DIR\n"); return 2; }
+            cpy(ar->name, sizeof ar->name, f[0]); cpy(ar->prod, sizeof ar->prod, f[1]); cpy(ar->cont, sizeof ar->cont, f[2]); cpy(ar->l0, sizeof ar->l0, f[3]);
+            ar->t0 = 1; g_narm++;
+        }
         else if (!strcmp(a, "--edit-from") && more) { cpy(g_from, sizeof g_from, argv[++i]); g_codeedit = 1; }
         else if (!strcmp(a, "--edit-to") && more) cpy(g_to, sizeof g_to, argv[++i]);
         else if (!strcmp(a, "--deadline-s") && more) dl = atol(argv[++i]);
@@ -597,7 +655,7 @@ int main(int argc, char **argv) {
     }
     if (!g_prog[0] || !g_work[0] || g_narm < 1 || g_n < 1 || g_n > 50 || dl < 1 || g_runcap < 1000) { fprintf(stderr, "runbench: run needs --prog --work --raw --arm (N 1..50)\n"); return 2; }
     if (g_codeedit && (!g_to[0] || !g_from[0] || bad_text(g_from) || bad_text(g_to))) { fprintf(stderr, "runbench: --edit-from and --edit-to must both be given, without tab or newline\n"); return 2; }
-    if (bad_text(g_args) || bad_text(g_ext)) { fprintf(stderr, "runbench: tab or newline in --args or --ext\n"); return 2; }
+    if (bad_text(g_args) || bad_text(g_ext) || bad_text(g_ext2)) { fprintf(stderr, "runbench: tab or newline in --args or --ext\n"); return 2; }
     g_t_end = sy_now_ms() + dl * 1000;
     sy_sig_handle(15, on_term); sy_sig_handle(2, on_term); sy_sig_handle(1, on_term);   /* an outer timeout kills the child group, not just us */
     {
