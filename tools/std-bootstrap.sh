@@ -1,0 +1,26 @@
+#!/bin/sh
+# tools/std-bootstrap.sh -- thin entry: materialize the pinned std packages (cx/core mem stream sys text)
+# into the content cache and link them, for a checkout that has no cx/<pkg> yet.
+#
+#   sh tools/std-bootstrap.sh [--cache DIR]
+#
+# tools/std-materialize.cx needs std itself, so it is compiled once against a throwaway export of the
+# cx-pkgs checkout (git archive of its HEAD, no clone or worktree). That export only builds the tool;
+# what lands in cx/<pkg> is the pinned commit, re-hashed against build/ext-package-files/<pkg>.tsv.
+# cx-pkgs lookup order matches std-materialize: $UNISACC_CXPKGS, ROOT/../cx-pkgs, $HOME/repos/cx-pkgs.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+pk=${UNISACC_CXPKGS:-}
+if [ -z "$pk" ]; then
+    pk="$root/../cx-pkgs"
+    [ -d "$pk/.git" ] || pk="${HOME:-/nonexistent}/repos/cx-pkgs"
+fi
+if [ ! -d "$pk/.git" ]; then
+    printf 'STD_MAT\tREFUSE\treason=cx-pkgs-missing\tpackage=-\tdetail=set UNISACC_CXPKGS to a cx-pkgs git checkout (looked at ROOT/../cx-pkgs and $HOME/repos/cx-pkgs)\n'
+    exit 1
+fi
+boot=$(mktemp -d "${TMPDIR:-/tmp}/std-boot.XXXXXX")
+trap 'rm -rf "$boot"' EXIT
+timeout 60 git --no-replace-objects -C "$pk" archive HEAD std cxroot.tsv | tar -x -C "$boot"
+cp "$root/tools/std-materialize.cx" "$boot/std-materialize.cx"
+timeout 85 sh "$root/unisacc.com" "$boot/std-materialize.cx" -- materialize --root "$root" --cxpkgs "$pk" --link "$@"
