@@ -4274,6 +4274,7 @@ land_back:
     }
 }
 
+static int git_branch_name(const char *work, char *br, size_t cap);
 static int git_merge(const char *root, int argc, char **argv) {
     const char *br = 0, *d = root, *msg = 0; char rd[PW], top[PW], cur[200], buf[1 << 15], theirs[128], old[128], nw[128], tree[128], dm[600], why[PW + 32];
     int i, rc, att, nu = 0, ff = 0, sy = 0, kp = 0, cont = 0, use_wt = 0, no_ff = 1;
@@ -4297,9 +4298,7 @@ static int git_merge(const char *root, int argc, char **argv) {
     if (d != root && d[0] != '/') { F(top, sizeof top, "%s/%s", root, d); d = top; }
     if (!realpath(d, rd)) { fprintf(stderr, "devsvc: REFUSE git merge --cwd %s: no such directory\n", d); return 2; }
     if (freeze_refuse_policy(rd, argc, argv, 1)) { printf("GIT_MERGE\trc=1\treason=lock-held\tlock=freeze\n"); return 1; }
-    {   char *bv[] = {"git", "-C", rd, "symbolic-ref", "--short", "-q", "HEAD", 0};
-        if (dvb_runcap(bv, cur, sizeof cur) != 0) { fprintf(stderr, "devsvc: REFUSE git merge: %s is not on a branch\n", rd); return 2; }
-        dvb_chomp(cur); }
+    if (git_branch_name(rd, cur, sizeof cur) != 0) { fprintf(stderr, "devsvc: REFUSE git merge: %s is not on a branch\n", rd); return 2; }
     if (cont) {
         char mpath[PW], mmsg[2048];
         char target_path[PW], target_file[PW], target_dir[PW] = "", target_branch[200], target_old[128];
@@ -4475,9 +4474,7 @@ static int git_pull(const char *root, int argc, char **argv) {
     if (d != root && d[0] != '/') { F(top, sizeof top, "%s/%s", root, d); d = top; }
     if (!realpath(d, rd)) { fprintf(stderr, "devsvc: REFUSE git pull --cwd %s: no such directory\n", d); return 2; }
     if (freeze_refuse_if_held(rd, argc, argv)) { printf("GIT_PULL\trc=1\treason=lock-held\tlock=freeze\n"); return 1; }
-    {   char *bv[] = {"git", "-C", rd, "symbolic-ref", "--short", "-q", "HEAD", 0};
-        if (dvb_runcap(bv, cur, sizeof cur) != 0) { fprintf(stderr, "devsvc: REFUSE git pull: %s is not on a branch\n", rd); return 2; }
-        dvb_chomp(cur); }
+    if (git_branch_name(rd, cur, sizeof cur) != 0) { fprintf(stderr, "devsvc: REFUSE git pull: %s is not on a branch\n", rd); return 2; }
     {   np_result r; char w[200]; char *v[] = {"git", "-C", rd, "fetch", "-q", "origin", 0}; int frc;
         if (np_run(v, 0, 0, 50, &r, w, sizeof w)) { printf("GIT_PULL\trc=1\treason=fetch-start\t%s\n", w); return 1; }
         frc = r.rc; np_free(&r);
@@ -4728,12 +4725,15 @@ static char cv_sha[64], cv_local_sha[64], cv_published_sha[64], cv_ref_hint[200]
 static int cv_is_git_commit, cv_skip_verdict;
 static int bg_defer_job_line, bg_receipt_written, in_bg;
 static char bg_job_dir[PW], bg_job_id[48];
+/* Read the full ref and strip refs/heads/: `symbolic-ref --short` answers heads/NAME when a tag NAME exists. */
 static int git_branch_name(const char *work, char *br, size_t cap) {
-    char *bv[] = {"git", "-C", (char *)work, "symbolic-ref", "--short", "-q", "HEAD", 0};
+    char ref[512];
+    char *bv[] = {"git", "-C", (char *)work, "symbolic-ref", "-q", "HEAD", 0};
     if (!br || cap < 2) return -1;
     br[0] = 0;
-    if (dvb_runcap(bv, br, cap) != 0) { br[0] = 0; return -1; }
-    dvb_chomp(br);
+    if (dvb_runcap(bv, ref, sizeof ref) != 0) return -1;
+    dvb_chomp(ref);
+    if (strncmp(ref, "refs/heads/", 11) || cx_fmt(br, cap, "%s", ref + 11)) { br[0] = 0; return -1; }
     return br[0] ? 0 : -1;
 }
 static int version_write_refused(const char *ref, const char *owner, const char *verb) {
@@ -5611,17 +5611,17 @@ static int cmd_git(const char *root, int argc, char **argv) {
             (void)cx_fmt(vref, sizeof vref, "%s", cur);
         } else {
             char refs[4096];
-            char *pv[] = {"git", "-C", (char *)work, "for-each-ref", "--format=%(refname:short)", "--points-at", (char *)sha_arg, "refs/heads", 0};
+            char *pv[] = {"git", "-C", (char *)work, "for-each-ref", "--format=%(refname:lstrip=2)", "--points-at", (char *)sha_arg, "refs/heads", 0};
             if (dvb_runcap(pv, refs, sizeof refs) == 0) {
                 dvb_chomp(refs);
                 char *nl = strchr(refs, '\n'); if (nl) *nl = 0;
                 if (refs[0]) (void)cx_fmt(vref, sizeof vref, "%s", refs);
             }
-            if (!vref[0] && cur[0] && mg_anc(work, sha_arg, cur)) {
+            if (!vref[0] && cur[0] && !cx_fmt(spec, sizeof spec, "refs/heads/%s", cur) && mg_anc(work, sha_arg, spec)) {
                 (void)cx_fmt(vref, sizeof vref, "%s", cur);
             }
             if (!vref[0]) {
-                char *cv2[] = {"git", "-C", (char *)work, "for-each-ref", "--format=%(refname:short)", "--contains", (char *)sha_arg, "refs/heads", 0};
+                char *cv2[] = {"git", "-C", (char *)work, "for-each-ref", "--format=%(refname:lstrip=2)", "--contains", (char *)sha_arg, "refs/heads", 0};
                 if (dvb_runcap(cv2, refs, sizeof refs) == 0) {
                     dvb_chomp(refs);
                     char *nl = strchr(refs, '\n'); if (nl) *nl = 0;
@@ -5652,9 +5652,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
             if (dvb_runcap(tv, top, sizeof top) != 0) { fprintf(stderr, "devsvc: REFUSE git commit --cwd %s: not a git work tree (nothing committed)\n", d); return 2; }
             dvb_chomp(top);
             if (!realpath(top, rt) || strcmp(rt, rd)) { fprintf(stderr, "devsvc: REFUSE git commit --cwd %s: not the top of its work tree (top is %s; nothing committed)\n", d, top); return 2; } }
-        {   char *bv[] = {"git", "-C", rd, "symbolic-ref", "--short", "-q", "HEAD", 0};
-            if (dvb_runcap(bv, wbr, sizeof wbr) != 0) { fprintf(stderr, "devsvc: REFUSE git commit --cwd %s: detached HEAD, need a branch (nothing committed)\n", d); return 2; }
-            dvb_chomp(wbr); }
+        if (git_branch_name(rd, wbr, sizeof wbr) != 0) { fprintf(stderr, "devsvc: REFUSE git commit --cwd %s: detached HEAD, need a branch (nothing committed)\n", d); return 2; }
         F(pp, sizeof pp, "%s/unisacc.com", rd);
         if (access(pp, R_OK) != 0) { fprintf(stderr, "devsvc: REFUSE git commit --cwd %s: no unisacc.com at the work tree top (ln -s %s/unisacc.com there; nothing committed)\n", d, root); return 2; }
         F(wcwd, sizeof wcwd, "%s", rd); cwd = wcwd;
