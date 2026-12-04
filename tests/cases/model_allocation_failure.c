@@ -20,7 +20,27 @@ static void injected_free(void *p) {
 #define UNISA_PACKAGE_FREE injected_free
 #define UNISA_RUNTIME_PANIC(message) longjmp(trap,1)
 #define UNISA_RUNTIME_LIBRARY
+#ifdef UNISA_CX_MODEL_LIFETIME
+/* The reference Model ends at retok; the cx CxModel also has packed. Calling cx cxml_release on a
+   bare reference Model read packed past the object. Route the call through a widened copy whose
+   packed is null, so the cx release sees a complete CxModel. Product code is unaffected. */
+#define cxml_release fixture_model_release
+#endif
 #include "../../archive/reference-c/exec/c/run.c"   /* reference C; its headers stay in exec/c (-I) */
+#ifdef UNISA_CX_MODEL_LIFETIME
+#undef cxml_release
+#include <stddef.h>
+typedef struct FixtureModel { Model base; void *packed; } FixtureModel;
+_Static_assert(offsetof(FixtureModel, packed) == sizeof(Model), "packed follows the reference fields");
+void cxml_release(void *, void (*)(void *));
+void fixture_model_release(Model *m, void (*release)(void *)) {
+    FixtureModel w;
+    if (!m) { cxml_release(0, release); return; }
+    w.base = *m; w.packed = 0;
+    cxml_release(&w, release);
+    *m = w.base;
+}
+#endif
 int main(void) {
     unsigned char data[]={'U','N','I','N','E','T','B','1','N',2,2,0,2,0,0,'S',0,'Q',0,'H',0,0,128,4,0,0,0};
     const char keyed[]="N 1 1 0 1 0 0\nS 41\nQ 1 1 7\nH 3 -1 0 1 0 0 0 1 0 0 0 0\n";
