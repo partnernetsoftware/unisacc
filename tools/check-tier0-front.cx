@@ -1,0 +1,146 @@
+/* tools/check-tier0-front.cx - acceptance for cx/tier0/front.cx (tier0 logic-arm C front skeleton).
+ *
+ * Usage: cx tools/check-tier0-front.cx -- [--launcher PATH]   (default launcher ./unisacc.com)
+ * (1) fixture: main -> a -> s (static), b unreachable, one #include, one body #if, one undefined callee;
+ *     asserts defs=4 reachable=3 parsed=3 reparse=0 and the three reject kinds.
+ * (2) symlink alias: the same physical file via two use paths enters the closure once.
+ * (3) real closure: tools/devsvc-core.cx; prints defs, reachable and the reject tally by kind; asserts
+ *     0 < reachable <= defs, parsed == reachable, reparse == 0, k_dup == 0, files < 118.
+ * Front output is parsed structurally: lines split on '\n', the T0FRONT_SUMMARY line split into
+ * space-separated key=value tokens matched by exact key, REJECT lines split into tab fields
+ * (REJECT, kind, file:line, detail) with exact kind match; no substring search over output.
+ * Runs the front as a child (cx/tier0 has no cxroot.tsv prefix yet, so it cannot be `use`d).
+ * The temp directory and its files are removed on every exit path.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use sysx.run
+#pragma cx use sysx.process
+#pragma cx use sys.env
+
+static int failed, passed;
+static void ck(int ok, const char *name) { if (ok) passed++; else failed++; printf("%s\ttier0-front.%s\n", ok ? "PASS" : "FAIL", name); }
+
+static const char *keys[] = { "files", "defs", "reachable", "parsed", "reparse", "rejects", "alias", "k_dup", 0 };
+enum { K_FILES, K_DEFS, K_REACH, K_PARSED, K_REPARSE, K_REJECTS, K_ALIAS, K_DUP, K_N };
+static const char *kinds[] = { "include", "unresolved-use", "body-pp", "inline-asm", "dup-def", "undef-callee", "no-main", "capacity-defs", "capacity-files", 0 };
+#define NKIND 9
+typedef struct { int have; long v[K_N]; int kc[NKIND]; int undef_ext_missing; } front_out;
+
+/* exact byte compare of [s, s+n) against NUL-terminated z */
+static int span_is(const char *s, long n, const char *z) { long i; for (i = 0; i < n; i++) if (!z[i] || z[i] != s[i]) return 0; return z[n] == 0; }
+
+static void parse_summary(front_out *f, const char *s, long n) {
+    long i = 0, j;
+    for (j = 0; j < K_N; j++) f->v[j] = -1;
+    f->have = 1;
+    while (i < n) {
+        long t = i, eq = -1, e;
+        while (i < n && s[i] != ' ') { if (s[i] == '=' && eq < 0) eq = i; i++; }
+        e = i; i++;
+        if (eq < 0) continue;
+        for (j = 0; keys[j]; j++) if (span_is(s + t, eq - t, keys[j])) {
+            long q = eq + 1, v = 0;
+            if (q >= e) break;
+            while (q < e && s[q] >= '0' && s[q] <= '9') v = v * 10 + (s[q++] - '0');
+            if (q == e) f->v[j] = v;
+            break;
+        }
+    }
+}
+static void parse_reject(front_out *f, const char *s, long n) {
+    long fb[4], fe[4], i = 0; int nf = 0, j;
+    while (nf < 4) { fb[nf] = i; if (nf < 3) while (i < n && s[i] != '\t') i++; else i = n; fe[nf++] = i; if (i >= n) break; i++; }
+    if (nf < 4) return;
+    for (j = 0; kinds[j]; j++) if (span_is(s + fb[1], fe[1] - fb[1], kinds[j])) {
+        f->kc[j]++;
+        if (j == 5) { long d = fb[3], w = d; while (w < fe[3] && s[w] != ' ') w++; if (span_is(s + d, w - d, "ext_missing")) f->undef_ext_missing = 1; }
+        break;
+    }
+}
+static void parse_front(front_out *f, const char *o, long n) {
+    long i = 0; int j;
+    f->have = 0; f->undef_ext_missing = 0;
+    for (j = 0; j < K_N; j++) f->v[j] = -1;
+    for (j = 0; j < NKIND; j++) f->kc[j] = 0;
+    while (i < n) {
+        long b = i, e;
+        while (i < n && o[i] != '\n') i++;
+        e = i; i++;
+        if (e - b > 16 && span_is(o + b, 16, "T0FRONT_SUMMARY ")) parse_summary(f, o + b + 16, e - b - 16);
+        else if (e - b > 7 && span_is(o + b, 7, "REJECT\t")) parse_reject(f, o + b, e - b);
+    }
+}
+
+static int run_front(const char *launcher, const char *root, px_result *r) {
+    px_opts o; char *av[] = { "sh", (char *)launcher, "cx/tier0/front.cx", "--", (char *)root, "--repo", ".", 0 };
+    px_opts_init(&o); o.argv = av; o.deadline_ms = 80000; o.out_cap = 1 << 24;
+    return px_run(&o, r);
+}
+
+static char g_td[4096]; static int g_have_td;
+static void cleanup(void) {
+    static const char *names[] = { "fx.cx", "real.cx", "alias.cx", 0 };
+    char p[4400]; int i;
+    if (!g_have_td) return;
+    for (i = 0; names[i]; i++) if (!cx_fmt(p, sizeof p, "%s/%s", g_td, names[i])) (void)sy_unlink(p);
+    (void)sy_rmdir(g_td); g_have_td = 0;
+}
+/* every exit goes through here: frees the child result (px_run reaps the child) and removes the temp dir */
+static int finish(int rc, px_result *r) { if (r) px_result_free(r); cleanup(); return rc; }
+
+int main(int argc, char **argv) {
+    const char *launcher = "./unisacc.com"; char fx[4200]; px_result r; front_out f; int i;
+    for (i = 1; i < argc; i++) if (tx_eqz(argv[i], "--launcher") && i + 1 < argc) launcher = argv[++i];
+    if (sy_mkdtemp(sy_tmpdir(), "check-tier0-front-", g_td, (int)sizeof g_td) < 0) return 2;
+    g_have_td = 1;
+    if (cx_fmt(fx, sizeof fx, "%s/fx.cx", g_td)) return finish(2, 0);
+    {   const char *src =
+            "#include <stdio.h>\n"
+            "static int s(int x) { return x + 1; }\n"
+            "int a(int x) {\n#if 1\n return s(x);\n#endif\n}\n"
+            "int b(void) { return a(2); }\n"
+            "int main(void) { ext_missing(); return a(1); }\n";
+        if (cx_write(fx, src, tx_len(src, 4096))) return finish(2, 0);
+        if (run_front(launcher, fx, &r) != 0 || r.code != 0) { printf("FAIL\ttier0-front.fixture-run rc=%d\n", r.code); return finish(1, &r); }
+        parse_front(&f, r.out, r.outn);
+        ck(f.have, "fixture-summary-present");
+        ck(f.v[K_DEFS] == 4, "fixture-defs-4");
+        ck(f.v[K_REACH] == 3, "fixture-reachable-3-b-skipped");
+        ck(f.v[K_PARSED] == 3 && f.v[K_REPARSE] == 0, "fixture-parsed-once");
+        ck(f.kc[0] == 1, "fixture-reject-include");
+        ck(f.kc[2] == 2, "fixture-reject-body-pp");
+        ck(f.kc[5] == 1 && f.undef_ext_missing, "fixture-reject-undef");
+        px_result_free(&r);
+    }
+    {   /* symlink alias: same physical file via two paths enters closure once */
+        char a1[4400], r2[4400];
+        const char *u1 = "#pragma cx use real\n#pragma cx use alias\nint main(void) { return rv(); }\n";
+        const char *u2 = "int rv(void) { return 1; }\n";
+        if (cx_fmt(a1, sizeof a1, "%s/real.cx", g_td) || cx_fmt(r2, sizeof r2, "%s/alias.cx", g_td)) return finish(2, 0);
+        if (cx_write(fx, u1, tx_len(u1, 4096)) || cx_write(a1, u2, tx_len(u2, 4096))) return finish(2, 0);
+        if (symlink("real.cx", r2) != 0) return finish(2, 0);
+        if (run_front(launcher, fx, &r) != 0 || r.code != 0) { printf("FAIL\ttier0-front.alias-run rc=%d\n", r.code); return finish(1, &r); }
+        parse_front(&f, r.out, r.outn);
+        ck(f.v[K_FILES] == 2, "alias-files-2");
+        ck(f.v[K_ALIAS] == 1, "alias-counted");
+        ck(f.kc[4] == 0, "alias-no-dup-def");
+        px_result_free(&r);
+    }
+    {   if (run_front(launcher, "tools/devsvc-core.cx", &r) != 0 || r.code != 0) { printf("FAIL\ttier0-front.devsvc-run rc=%d\n", r.code); return finish(1, &r); }
+        parse_front(&f, r.out, r.outn);
+        printf("TIER0_FRONT closure=tools/devsvc-core.cx files=%ld defs=%ld reachable=%ld parsed=%ld rejects=%ld k_dup=%ld\n",
+            f.v[K_FILES], f.v[K_DEFS], f.v[K_REACH], f.v[K_PARSED], f.v[K_REJECTS], f.v[K_DUP]);
+        for (i = 0; kinds[i]; i++) printf("TIER0_REJECT_KIND\t%s\t%d\n", kinds[i], f.kc[i]);
+        ck(f.have, "devsvc-summary-present");
+        ck(f.v[K_DEFS] > 0 && f.v[K_REACH] > 0 && f.v[K_REACH] <= f.v[K_DEFS], "devsvc-reach-bounded");
+        ck(f.v[K_PARSED] == f.v[K_REACH] && f.v[K_REPARSE] == 0, "devsvc-parsed-once");
+        ck(f.v[K_DUP] == 0 && f.kc[4] == 0, "devsvc-no-dup-def");
+        ck(f.v[K_FILES] > 0 && f.v[K_FILES] < 118, "devsvc-files-lt-118");
+        px_result_free(&r);
+    }
+    printf("TIER0_FRONT_SUMMARY\tpass=%d\tfail=%d\n", passed, failed);
+    return finish(failed ? 1 : 0, 0);
+}
