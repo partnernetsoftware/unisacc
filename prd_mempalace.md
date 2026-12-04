@@ -85,6 +85,13 @@ flowchart TD
 - 发布后备份。release-post 第 3 步只校验清单，须先用 release-chain backup-evidence 写模式实备七件，经工具脱敏为 `~/` 后再校验。Step 8 用完整 Y2 和 root-current 校验后解冻，公开旧根备份为 v0.1.14。证据见 `backup-evidence.tsv`、`release-post-state.tsv` 和 `ape-receipt.txt`。回滚是保留备份和冻结状态，校验失败先补证据，根回退按回滚文件实测。
 - 推送与索引。冻结期推送显式设 `DEVSVC_OWNER=cc` 与 `UNISACC_INTEGRATOR=cc`，由 prepush 校验所有者，使用 devsvc 按完整 SHA 的第一父顺序发布并远端读回。M 的 `tests/batch-domain-index.tsv` 提交树 blob 为 `d06db0eb4ea48ae0c922e488b7639a90f3417e3a`，路径被忽略导致共享索引保留暂存删除。用提交树或私有索引验 SID 与 blob，X 只提交候选表。证据见 M `5269497d8`、X `0d59a3084` 和 `INDEX.tsv`。回滚是停止推送并比对真实远端、第一父和树对象，保留他人暂存。
 
-## v0.1.20 已知缺陷: 启动代码复制 argv 越界 (未修)
+## v0.1.20 argv 越界: 启动代码已改为拒绝 (待自举代与六目标验证)
+
+- 修复 (cc 2026-12-04)。三张事实表的 HEADER 在 argc>=4096 时以 rc 2 退出 (无文案, 数组未放大); tests/stages 夹具已用本地开发产品重生成; 批 `argv-bound` (tests/cases/argv_bound/check.cx, 原 check.c 改名) 已登记, 已装产品下为红。
+- 已验证。仅 lnx/x86_64 本地开发产品 (scope LOCAL-PARTIAL): -run 与落盘 ELF 在 argc 4095 成功、4096 拒绝; ELF 在 9999 拒绝。其余五目标未实跑 (启动序列为目标无关 tape)。
+- 未过。开发产品自身由旧启动代码编出, argc 约 8500 以上仍在编译器进程段错误, 故红灯 9998 一项未绿; 自举代起才可复核。第二代 dev-product 尝试失败 (kern: unknown constructor format; entry: drive.o rc 1)。
+- 待办。native-inc 已按新模型 (ns 13439, nq 11186) 重生成, 10/10 匹配; 但 exec/facts/native-hot.tsv 仅改键 (状态号沿用旧剖析, 只影响速度), 冻结前须用剖析内核重测。
+
+## v0.1.20 argv 越界原缺陷记录 (历史)
 
 - 缺陷。启动代码 `_start` 把 argv 指针无上界复制进 `.bss __argvv 32768` (4096 槽)。argc 达到 4096 起覆盖其后的全局数据, argv[argc] 的 NULL 也不再保证; 约 6300 到 7600 起段错误, 阈值随运行浮动 (-run 实测 6340/6341 与 7535/7536, 落盘 ELF 6858/6859)。公开 0.1.18 与 0.1.19 同样崩溃。源头 `exec/facts/parse-constants.tsv` 的 HEADER (经 k2-gen2, k2-libraryenv 的 lm_header_text 进网)。红灯 `tests/cases/argv_bound/check.c -- PRODUCT SCRATCH`, 现为 ARGV_BOUND_FAIL, 未登记批次, 修复时登记。修法方向: 启动时 argc>=4096 明确拒绝, 不放大数组; 需重生成事实表与网并重建产品, 本次未做。
