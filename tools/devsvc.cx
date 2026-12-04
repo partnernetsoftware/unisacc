@@ -40,6 +40,8 @@
 static int ovf, preparing, pin_ok;
 #define F(dst, cap, ...) do { int f_ = snprintf(dst, cap, __VA_ARGS__); if (f_ < 0 || f_ >= (int)(cap)) ovf++; } while (0)
 static char c_product[128], c_self[128], c_lib[3][128], c_cache[128], c_instenv[64];
+/* optional: pinned packages kept outside the repo (pins table, its manifests dir, the materializer tool) */
+static char c_pins[128], c_pinfiles[128], c_mat[128];
 #define MAXSIB 8
 static char sib[MAXSIB][192]; static int nsib;   /* self 所在目录下、被 self 以 `use X.*` 引到的同级模块目录(相对仓根) */
 
@@ -55,7 +57,7 @@ static char hd[48] = "HEAD";
 /* 解析配置表文本(只读 b[0,n));0 成功 */
 static int cfg_parse(const char *b, long n) {
     const char *s, *e, *end, *t, *t2; int nlib = 0, seen = 0;
-    c_instenv[0] = 0;
+    c_instenv[0] = 0; c_pins[0] = 0; c_pinfiles[0] = 0; c_mat[0] = 0;
     for (s = b, end = s + n; s < end; s = e + 1) {
         long kl, vl;
         e = memchr(s, '\n', end - s); if (!e) break;
@@ -67,7 +69,12 @@ static int cfg_parse(const char *b, long n) {
         else if (kl == 9 && !memcmp(s, "cache_sub", 9)) seen |= cfg_take(c_cache, sizeof c_cache, t + 1, vl) ? 4 : 0;
         else if (kl == 3 && !memcmp(s, "lib", 3) && nlib < 3 && cfg_take(c_lib[nlib], sizeof c_lib[0], t + 1, vl)) nlib++;
         else if (kl == 8 && !memcmp(s, "inst_env", 8)) (void)cfg_take(c_instenv, sizeof c_instenv, t + 1, vl);
+        else if (kl == 4 && !memcmp(s, "pins", 4)) (void)cfg_take(c_pins, sizeof c_pins, t + 1, vl);
+        else if (kl == 9 && !memcmp(s, "pin_files", 9)) (void)cfg_take(c_pinfiles, sizeof c_pinfiles, t + 1, vl);
+        else if (kl == 11 && !memcmp(s, "materialize", 11)) (void)cfg_take(c_mat, sizeof c_mat, t + 1, vl);
     }
+    /* the three pinned-package keys come together or not at all */
+    if ((c_pins[0] != 0) != (c_pinfiles[0] != 0) || (c_pins[0] != 0) != (c_mat[0] != 0)) return -1;
     return seen == 7 && nlib == 3 ? 0 : -1;
 }
 /* 配置来源:$DEVSVC_REPO_TABLE 优先;--dev 读工作区表;否则只读 git HEAD 里的表,工作区改表不影响普通调用 */
@@ -499,8 +506,15 @@ static int build(const char *root, const char *prod, const char *bin, const char
         v[k++] = "sh"; v[k++] = "-c"; v[k++] = "d=$1; h=$2; shift 2; git archive \"$h\" -- cxroot.tsv \"$@\" | tar -x -C \"$d\""; v[k++] = "sh"; v[k++] = tmp; v[k++] = hd;
         v[k++] = c_self; v[k++] = c_lib[0]; v[k++] = c_lib[1]; v[k++] = c_lib[2];
         for (i = 0; i < nsib; i++) v[k++] = sib[i];
+        if (c_pins[0]) { v[k++] = c_pins; v[k++] = c_pinfiles; }
         v[k] = 0;
         rc = runcap(v, root, scratch, sizeof scratch); }
+    if (rc == 0 && c_pins[0]) {   /* pinned packages are not in HEAD: copy them in as real, re-hashed files */
+        char tool[PW + 160], mout[8192];
+        char *mv[] = {"sh", (char *)prod, tool, "--", "materialize", "--root", tmp, "--copy", 0};
+        rc = cx_fmt(tool, sizeof tool, "%s/%s", root, c_mat) ? -1 : runcap(mv, root, mout, sizeof mout);
+        if (rc) rc = -5;
+    }
     if (rc == 0 && sy_exists(src) != 1) rc = -3;
     if (rc == 0) rc = compile_to(prod, src, tmp, bin, logp);
     if (rc == 0) {
@@ -941,7 +955,10 @@ int main(int argc, char **argv) {
                         F(hh[0], sizeof hh[0], "%s:%s", hd, c_self); gv[gk++] = hh[0];
                         for (i = 0; i < 3; i++) { F(hh[i + 1], sizeof hh[0], "%s:%s", hd, c_lib[i]); gv[gk++] = hh[i + 1]; }
                         for (i = 0; i < nsib; i++) { F(hh[i + 4], sizeof hh[0], "%s:%s", hd, sib[i]); gv[gk++] = hh[i + 4]; }
-                        gv[gk++] = htab_spec; gv[gk] = 0;
+                        gv[gk++] = htab_spec;
+                        static char pspec[200];   /* pinned packages: the pin table (it carries each manifest digest) */
+                        if (c_pins[0]) { F(pspec, sizeof pspec, "%s:%s", hd, c_pins); gv[gk++] = pspec; }
+                        gv[gk] = 0;
                         if (runcap(gv, root, htrees, sizeof htrees) == 0) {
                             char *ls[] = {"git", "ls-tree", hd, "--", "cxroot.tsv", 0};
                             int used = (int)strlen(htrees), left = (int)sizeof htrees - used;
@@ -975,6 +992,7 @@ int main(int argc, char **argv) {
             for (i = 0; i < 3; i++) { F(h[i + 1], sizeof h[0], "%s:%s", hd, c_lib[i]); g[k++] = h[i + 1]; }
             for (i = 0; i < nsib; i++) { F(h[i + 4], sizeof h[0], "%s:%s", hd, sib[i]); g[k++] = h[i + 4]; }
             {   static char ht[200]; F(ht, sizeof ht, "%s:%s", hd, CFG_TABLE); g[k++] = ht; }   /* 配置表进身份 */
+            {   static char pt[200]; if (c_pins[0]) { F(pt, sizeof pt, "%s:%s", hd, c_pins); g[k++] = pt; } }   /* 钉表进身份 */
             g[k] = 0;
             got = !ovf && runcap(g, root, trees, sizeof trees) == 0;
             if (got) {   /* build archives cxroot.tsv too. An empty listing identifies an absent map. */

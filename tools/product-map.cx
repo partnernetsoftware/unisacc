@@ -37,6 +37,10 @@ static PmTracked *pm_tr = 0;
 static int pm_ntr = 0;
 static char *pm_tr_buf = 0;
 
+static int pm_cmp_path(const void *a, const void *b) {
+    return strcmp(((const PmTracked *)a)->path, ((const PmTracked *)b)->path);
+}
+
 static void pm_load_tracked(void) {
     char *v[] = {
         "git", "ls-files", "-z", "--",
@@ -46,17 +50,28 @@ static void pm_load_tracked(void) {
         "exec/pipeline/image-stages.tsv", "weights/gold", "tools/source-package.cx",
         0
     };
-    np_result r = {0};
+    /* The std packages (cx/sys mem text core) are no longer tracked: tools/std-materialize.cx copies the
+       pinned, re-hashed files in (ignored by .gitignore).  List those too, so layer rows keep the same
+       inputs, and merge both lists in byte order, the order git ls-files gives. */
+    char *vi[] = {"git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
+                  "cx/sys", "cx/mem", "cx/text", "cx/core", 0};
+    np_result r = {0}, ri = {0};
     if (np_run(v, root, 0, 20, &r, why, sizeof why) || r.rc) { np_free(&r); die("git-ls-files"); }
+    if (np_run(vi, root, 0, 20, &ri, why, sizeof why) || ri.rc) { np_free(&r); np_free(&ri); die("git-ls-files-std"); }
+    pm_tr_buf = (char *)malloc(r.outn + ri.outn + 1);
+    if (!pm_tr_buf) die("tracked-oom");
+    if ((r.outn && mm_copy(pm_tr_buf, (long)(r.outn + ri.outn + 1), r.out, (long)r.outn)) ||
+        (ri.outn && mm_copy(pm_tr_buf + r.outn, (long)(ri.outn + 1), ri.out, (long)ri.outn))) die("tracked-copy");
+    size_t total = r.outn + ri.outn;
+    pm_tr_buf[total] = 0;
+    np_free(&r);
+    np_free(&ri);
     int cnt = 0;
-    for (size_t at = 0; at < r.outn;) {
-        size_t z = strlen(r.out + at);
+    for (size_t at = 0; at < total;) {
+        size_t z = strlen(pm_tr_buf + at);
         cnt++;
         at += z + 1;
     }
-    pm_tr_buf = r.out;
-    r.out = 0;
-    np_free(&r);
     pm_tr = (PmTracked *)calloc((size_t)(cnt + 1), sizeof(PmTracked));
     if (!pm_tr) die("tracked-oom");
     pm_ntr = 0;
@@ -79,6 +94,7 @@ static void pm_load_tracked(void) {
         pm_ntr++;
         at += z + 1;
     }
+    qsort(pm_tr, (size_t)pm_ntr, sizeof(PmTracked), pm_cmp_path);
 }
 
 static int pm_match_prefix(const char *s, const char *p) {
