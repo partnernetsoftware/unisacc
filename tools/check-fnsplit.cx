@@ -1,0 +1,360 @@
+#pragma cx use mem.bytes
+/* check-fnsplit.cx -- unit tests of tools/fnsplit.cx (v0.1.20 grouping unit prototype).
+   usage: cx check-fnsplit.cx -- PRODUCT TREE OUT [TOOL]
+     PRODUCT: launcher of the product under test; TREE: tree holding cxroot.tsv and tools/ (never written);
+     OUT: scratch directory (created); TOOL: fnsplit.cx to test (default the TREE one; point it at a mutant to prove the checks go red).
+   Each case builds a tiny source, runs the splitter as a child and asserts on the generated units, keys, table and plan.
+   Exit 0 only when every case passes. */
+#pragma cx use sys.proc
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use sys.time
+
+/* every bounded format is checked: a truncated result is refused, never used */
+#pragma cx use cxlib.fnkit
+#define CPY fk_copy
+#define SNF(d, c, ...) fk_fit(snprintf((d), (c), __VA_ARGS__), (long)(c))
+#define rd fk_read
+#define wr fk_write
+static char ENTRY[400], PKG[400], TREE[400], T[400], TOOL[400], RC[400];
+static int fails, passes;
+static char *genv[10]; static char envbuf[10][500];
+
+static void ck(const char *name, int ok) { printf("%s %s\n", ok ? "PASS" : "FAIL", name); if (ok) passes++; else fails++; }
+static void setenvs(void) {
+    const char *hmv = getenv("HOME"); if (!hmv || !hmv[0]) { fprintf(stderr, "REFUSED HOME unset: set HOME to the real home directory\n"); exit(2); }
+    const char *kv[5][2] = { {"PATH", "/usr/bin:/bin"}, {"HOME", hmv}, {"TMPDIR", T}, {"UNISACC_CACHE_DIR", RC}, {"UNISACC_CONTAINER", PKG} };
+    for (int i = 0; i < 5; i++) { SNF(envbuf[i], 500, "%s=%s", kv[i][0], kv[i][1]); genv[i] = envbuf[i]; } genv[5] = 0;
+}
+static int runq(char **av, const char *outf) {
+    remove(outf); sy_spawn_t o; sy_child_t c; int fo = sy_open_new(outf, 0644); sy_spawn_init(&o); o.argv = av; o.env = genv; o.cwd = T; o.out_fd = fo; o.err_fd = fo; o.flags = SY_SPAWN_NO_PATH;
+    if (sy_proc_spawn(&o, &c) < 0) return 127; if (fo >= 0) sy_close(fo);
+    sy_exit_t st; sy_proc_wait(&c, &st); sy_proc_close(&c); return sy_exit_code(&st);
+}
+static char tbuf[400];
+static const char *tp(const char *name) { SNF(tbuf, 400, "%s/%s", T, name); return tbuf; }
+static char P1[400], P2[400], P3[400], P4[400], P5[400], P6[400];
+static const char *CACHEF, *CMODE; static char SRCDX[400], TOOLID[400];
+static void join(char *o, const char *n) { SNF(o, 400, "%s/%s", T, n); }
+/* split SRC (file name relative to T). returns rc; log in LOGF */
+static int split(const char *src, const char *tab, const char *resv, const char *outd, const char *keys, const char *logf) {
+    char tools[400], outp[400]; SNF(tools, 400, "%s/tools", TREE); join(outp, outd); sy_mkdir_all(outp, 0755);
+    char tabp[400], keysp[400], resp[400], srcdir[400]; join(tabp, tab); join(keysp, keys); if (resv) join(resp, resv); else SNF(resp, 400, "-");
+    if (SRCDX[0]) SNF(srcdir, 400, "%s", SRCDX); else SNF(srcdir, 400, "%s/tools", TREE);
+    char cachep[400]; if (CACHEF) join(cachep, CACHEF);
+    char *av[18] = { ENTRY, TOOL, "--", "split", (char *)src, outp, tabp, srcdir, TREE, resp, "8", "4", keysp, 0, 0, 0, 0, 0 };
+    if (CACHEF) { av[13] = cachep; av[14] = TOOLID[0] ? TOOLID : TOOL; if (CMODE) av[15] = (char *)CMODE; }
+    char lp[400]; join(lp, logf); return runq(av, lp);
+}
+static char *SRCV(int limit, const char *field, int one, int has2, int has3) {
+    static char b[4000]; SNF(b, sizeof b,
+        "#pragma cx use sys.time\n#define LIMIT %d\ntypedef struct { int a; int %s; } Pair;\nstatic int counter = 5;\nstatic int helper(int x) { return x + LIMIT; }\nstatic int twice(int x) { return helper(x) * 2; }\nint api_one(int x) { counter++; return twice(x) + %d; }\n%s%sint main(int argc, char **argv) { (void)argv; return api_one(argc); }\n",
+        limit, field, one, has2 ? "int api_two(int x) { return helper(x) + counter; }\n" : "", has3 ? "int api_three(int x) { return x - LIMIT; }\n" : "");
+    return b;
+}
+static int count_in(const char *hay, const char *needle) { int n = 0; const char *p = hay; while ((p = strstr(p, needle))) { n++; p += strlen(needle); } return n; }
+/* keys file helpers: row format kind name file key bytes nfunc lo hi */
+typedef struct { char kind; char name[16]; char key[65]; int nfunc; } KRow;
+static int loadkeys(const char *name, KRow *rows) {
+    long n; char *b = rd(tp(name), &n); if (!b) return 0; int k = 0; char *p = b;
+    while (*p) { char *e = strchr(p, '\n'); if (e) *e = 0; char *f[8]; int nf = 0; char *q = p; f[nf++] = q; while (*q && nf < 8) { if (*q == '\t') { *q = 0; f[nf++] = q + 1; } q++; }
+        if (nf == 8) { rows[k].kind = f[0][0]; SNF(rows[k].name, 16, "%s", f[1]); SNF(rows[k].key, 65, "%s", f[3]); rows[k].nfunc = atoi(f[5]); k++; }
+        if (!e) break; p = e + 1; }
+    return k;
+}
+static KRow KA[200], KB[200];
+/* number of rows of KIND (nfunc>0 or D) whose key differs between A and B */
+static int ndiff(int na, int nb, char kind) {
+    int d = 0; for (int i = 0; i < na; i++) { if (KA[i].kind != kind) continue; for (int j = 0; j < nb; j++) if (!strcmp(KB[j].name, KA[i].name)) { if ((kind == 'D' || KA[i].nfunc || KB[j].nfunc) && strcmp(KB[j].key, KA[i].key)) d++; } } return d;
+}
+static int nactive(int na, char kind) { int c = 0; for (int i = 0; i < na; i++) if (KA[i].kind == kind && (kind == 'D' || KA[i].nfunc)) c++; return c; }
+static char bigc[400000], bigs[400000], bigd[400000];
+static char *alltext(const char *prefix_kind) { /* concatenated text of the generated units fz_<prefix>*.cx */
+    char *big = !strcmp(prefix_kind, "c") ? bigc : !strcmp(prefix_kind, "s") ? bigs : bigd; big[0] = 0; long used = 0;
+    for (int i = 0; i < 8 + 4 + 1; i++) {
+        char nm[64]; if (!strcmp(prefix_kind, "c")) SNF(nm, 64, "gen/fz_c%02d.cx", i); else if (!strcmp(prefix_kind, "s")) SNF(nm, 64, "gen/fz_s%d.cx", i); else SNF(nm, 64, "gen/fz_d.cx");
+        long n; char *b = rd(tp(nm), &n); if (b && used + n < 399000) { CPY(big + used, 399000 - used, b, n); used += n; big[used] = 0; }
+        if (!strcmp(prefix_kind, "d")) break;
+    }
+    return big;
+}
+static void cleanout(void) { for (int i = 0; i < 8; i++) { char nm[400]; SNF(nm, 400, "%s/gen/fz_c%02d.cx", T, i); remove(nm); } for (int i = 0; i < 4; i++) { char nm[400]; SNF(nm, 400, "%s/gen/fz_s%d.cx", T, i); remove(nm); } char nm[400]; SNF(nm, 400, "%s/gen/fz_d.cx", T); remove(nm); }
+static int tablerows(const char *name) { long n; char *b = rd(tp(name), &n); if (!b) return -1; int c = 0; for (long i = 0; i < n; i++) if (b[i] == '\n') c++; return c; }
+static int cellof(const char *name, const char *fn) { long n; char *b = rd(tp(name), &n); if (!b) return -1; char key[100]; SNF(key, 100, "\n%s\t", fn); char *p = strstr(b, key); if (!p && !strncmp(b, fn, strlen(fn)) && b[strlen(fn)] == '\t') p = b - 1; if (!p) return -2; return atoi(strchr(p + 1, '\t') + 1); }
+
+/* ---- builder plan cases ---- */
+static void mkcfg(const char *name, const char *src, const char *state) {
+    char c[2000]; char outp[400], st[400], keysp[400], tabp[400], unitsp[400]; join(outp, "gen"); join(st, state); join(keysp, "plan.keys.tsv"); join(tabp, "plan.tab.tsv"); join(unitsp, "plan.units"); wr(unitsp, "x.cx\n");
+    SNF(c, sizeof c, "tree\t%s\ninput\t%s\ntable\t%s\noutdir\t%s\nkeys\t%s\nstate\t%s\nunits\t%s\nsrcdir\t%s/tools\nrootdir\t%s\ncells\t8\nsupers\t4\nfloor_mb\t100\nplan_only\t1\ntag\tplan\n", TREE, src, tabp, outp, keysp, st, unitsp, TREE, TREE);
+    wr(tp(name), c);
+}
+static int planrun(const char *cfgname, const char *logf) { char cp[400], lp[400]; join(cp, cfgname); join(lp, logf); char *av[8] = { ENTRY, TOOL, "--", "build", cp, 0 }; return runq(av, lp); }
+static int ncompile; static char ckeys[200][65]; static char clabels[200][40];
+static void parseplan(const char *logf) {
+    ncompile = 0; long n; char *b = rd(tp(logf), &n); if (!b) return; char *p = b;
+    while (*p) { char *e = strchr(p, '\n'); if (e) *e = 0; if (!strncmp(p, "PLAN COMPILE ", 13)) { char lab[40], key[80]; if (sscanf(p + 13, "%39s %79s", lab, key) == 2 && ncompile < 200) { SNF(clabels[ncompile], 40, "%s", lab); SNF(ckeys[ncompile], 65, "%s", key); ncompile++; } } if (!e) break; p = e + 1; }
+}
+static void fakeobj(const char *key, const char *content) {
+    char op[400], sp2[400], hx[65]; SNF(op, 400, "%s/st/store/%s.o", T, key); SNF(sp2, 400, "%s/st/store/%s.sha", T, key);
+    wr(op, content); sy_sha256_hex(content, strlen(content), hx); wr(sp2, hx);
+}
+
+static void base(void) { wr(tp("mini.cx"), SRCV(10, "b", 0, 1, 0)); }
+static int file_exists_t(const char *p) { FILE *f = fopen(p, "rb"); if (f) { fclose(f); return 1; } return 0; }
+static int keyseq(const char *a, const char *b) { long n1, n2; static char sv1[60000]; char *x1 = rd(tp(a), &n1); if (!x1 || n1 >= (long)sizeof sv1) return 0; CPY(sv1, sizeof sv1, x1, n1 + 1); char *x2 = rd(tp(b), &n2); return x2 && n1 == n2 && !strcmp(sv1, x2); }
+int main(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "usage: check-fnsplit.cx -- PRODUCT TREE OUT [TOOL]\n"); return 2; }
+    fk_scratch(argv[1], argv[2], argv[3], ENTRY, PKG, TREE); SNF(T, 400, "%s/../t", TREE); sy_mkdir_all(T, 0755); { char rt[400]; if (sy_realpath(T, rt, 400) >= 0) SNF(T, 400, "%s", rt); }
+    if (argc > 4) SNF(TOOL, 400, "%s", argv[4]); else SNF(TOOL, 400, "%s/tools/fnsplit.cx", TREE);
+    SNF(RC, 400, "%s/rc", T); sy_mkdir_all(RC, 0755); sy_mkdir_all(T, 0755); setenvs(); (void)P1; (void)P2; (void)P3; (void)P4; (void)P5; (void)P6;
+    char *s0 = SRCV(10, "b", 0, 1, 0); wr(tp("mini.cx"), s0);
+    /* 1 baseline split */
+    remove(tp("base.tab")); int rc = split("mini.cx", "base.tab", 0, "gen", "base.keys", "base.log");
+    ck("split-ok-rc0", rc == 0);
+    ck("table-has-5-functions", tablerows("base.tab") == 5);
+    int na = loadkeys("base.keys", KA);
+    ck("units-D-8cells-4supers-listed", na == 1 + 8 + 4);
+    char *tc = alltext("c"), *ts = alltext("s"), *td = alltext("d");
+    ck("static-promoted-no-static-token", count_in(tc, "static ") == 0 && count_in(ts, "static ") == 0 && count_in(td, "static ") == 0);
+    ck("line-map-exact-original-line-and-column", strstr(tc, "#line 5 \"mini.cx\"\n       int helper(int x) { return x + LIMIT; }") != 0);
+    ck("each-function-defined-once-in-cells", count_in(tc, "int helper(int x) { return") == 1 && count_in(tc, "int api_one(int x) {") == 1 && count_in(tc, "int main(int argc, char **argv) {") == 1);
+    ck("each-function-defined-once-in-supers", count_in(ts, "int helper(int x) { return") == 1 && count_in(ts, "int api_two(int x) {") == 1);
+    ck("data-defined-only-in-data-unit", count_in(td, "int counter = 5;") == 1 && count_in(tc, "int counter = 5;") == 0 && count_in(tc, "counter") >= 1);
+    ck("macro-and-type-in-preamble", count_in(tc, "#define LIMIT 10") >= 1 && count_in(tc, "Pair;") >= 1);
+    /* 2 determinism */
+    rc = split("mini.cx", "base.tab", 0, "gen", "base2.keys", "base2.log");
+    { long n1, n2; char *a = rd(tp("base.keys"), &n1), *b = rd(tp("base2.keys"), &n2); ck("deterministic-same-table-same-keys", rc == 0 && n1 == n2 && a && b && !memcmp(a, b, n1)); }
+    /* 3 persistence: add a function, old functions do not move */
+    int c_helper = cellof("base.tab", "helper"), c_twice = cellof("base.tab", "twice"), c_one = cellof("base.tab", "api_one"), c_two = cellof("base.tab", "api_two"), c_main = cellof("base.tab", "main");
+    wr(tp("mini.cx"), SRCV(10, "b", 0, 1, 1)); rc = split("mini.cx", "base.tab", 0, "gen", "add.keys", "add.log");
+    ck("add-function-existing-cells-unchanged", rc == 0 && cellof("base.tab", "helper") == c_helper && cellof("base.tab", "twice") == c_twice && cellof("base.tab", "api_one") == c_one && cellof("base.tab", "api_two") == c_two && cellof("base.tab", "main") == c_main && cellof("base.tab", "api_three") >= 0);
+    int nb = loadkeys("add.keys", KB);
+    ck("add-function-changes-only-its-cell-key", ndiff(na, nb, 'C') == 1 && ndiff(na, nb, 'D') == 0);
+    /* restore baseline table (the add case wrote a row); rebuild baseline outputs */
+    base(); remove(tp("base.tab")); split("mini.cx", "base.tab", 0, "gen", "base.keys", "base.log"); na = loadkeys("base.keys", KA);
+    /* 4 edit one body: exactly one cell and one super change */
+    wr(tp("mini.cx"), SRCV(10, "b", 7, 1, 0)); rc = split("mini.cx", "base.tab", 0, "gen", "edit.keys", "edit.log"); nb = loadkeys("edit.keys", KB);
+    ck("edit-body-changes-exactly-one-cell-and-one-super", rc == 0 && ndiff(na, nb, 'C') == 1 && ndiff(na, nb, 'S') == 1 && ndiff(na, nb, 'D') == 0);
+    /* line shift: keys must not depend on #line numbers (object bytes measured identical), but must when the unit uses __LINE__ */
+    { static char sh[5000]; SNF(sh, sizeof sh, "\n\n%s", SRCV(10, "b", 0, 1, 0)); wr(tp("mini.cx"), sh); rc = split("mini.cx", "base.tab", 0, "gen", "shift.keys", "shift.log"); nb = loadkeys("shift.keys", KB);
+      ck("key-independent-of-line-shift", rc == 0 && ndiff(na, nb, 'C') == 0 && ndiff(na, nb, 'S') == 0 && ndiff(na, nb, 'D') == 0);
+      long n2; char *tx = rd(tp("gen/fz_d.cx"), &n2); ck("line-numbers-still-shifted-in-text-for-diagnostics", tx && strstr(tx, "#line 6 \"mini.cx\"") != 0);
+      static char l1[5000], l2[5000]; SNF(l1, sizeof l1, "%sint api_line(void) { return __LINE__; }\n", SRCV(10, "b", 0, 1, 0)); SNF(l2, sizeof l2, "\n%s", l1);
+      base(); remove(tp("lt.tab")); wr(tp("mini.cx"), l1); split("mini.cx", "lt.tab", 0, "gen", "lt1.keys", "lt1.log"); int n1k = loadkeys("lt1.keys", KA);
+      wr(tp("mini.cx"), l2); split("mini.cx", "lt.tab", 0, "gen", "lt2.keys", "lt2.log"); int n2k = loadkeys("lt2.keys", KB);
+      ck("red-line-macro-unit-key-depends-on-line", ndiff(n1k, n2k, 'C') >= 1 && ndiff(n1k, n2k, 'C') <= 2 && ndiff(n1k, n2k, 'D') == 0); }
+    base(); na = loadkeys("base.keys", KA);
+    /* static locals and inline asm stay inside the function body (only the header word static is blanked) */
+    { static char sl[5000]; SNF(sl, sizeof sl, "%sstatic int api_n(int x) { static int calls; calls++; __asm__ volatile(\"\"); return calls + x; }\n", SRCV(10, "b", 0, 1, 0)); wr(tp("mini.cx"), sl); remove(tp("sl.tab")); rc = split("mini.cx", "sl.tab", 0, "gen", "sl.keys", "sl.log");
+      char *tc3 = alltext("c"); ck("static-local-and-inline-asm-kept-in-body", rc == 0 && count_in(tc3, "static int calls;") == 1 && count_in(tc3, "__asm__ volatile(\"\");") == 1 && count_in(tc3, "static int api_n") == 0); }
+    base();
+    /* RED 1: promoted name clash */
+    base(); wr(tp("resv.txt"), "helper\nsome_other_global\n"); rc = split("mini.cx", "base.tab", "resv.txt", "gen", "clash.keys", "clash.log");
+    { long n; char *l = rd(tp("clash.log"), &n); ck("red-promoted-name-clash-refused-rc3", rc == 3 && l && strstr(l, "REFUSE promoted-name-clash helper") != 0); }
+    wr(tp("resv2.txt"), "unrelated_global\n"); rc = split("mini.cx", "base.tab", "resv2.txt", "gen", "clash2.keys", "clash2.log");
+    ck("green-no-clash-passes", rc == 0);
+    /* RED 2: changed macro -> every active unit key changes (macros are in every preamble) */
+    wr(tp("mini.cx"), SRCV(11, "b", 0, 1, 0)); rc = split("mini.cx", "base.tab", 0, "gen", "macro.keys", "macro.log"); nb = loadkeys("macro.keys", KB);
+    ck("red-changed-macro-changes-all-active-units", rc == 0 && ndiff(na, nb, 'C') == nactive(na, 'C') && ndiff(na, nb, 'S') == nactive(na, 'S') && ndiff(na, nb, 'D') == 1);
+    /* RED 3: changed type */
+    wr(tp("mini.cx"), SRCV(10, "c", 0, 1, 0)); rc = split("mini.cx", "base.tab", 0, "gen", "type.keys", "type.log"); nb = loadkeys("type.keys", KB);
+    ck("red-changed-type-changes-all-active-units", rc == 0 && ndiff(na, nb, 'C') == nactive(na, 'C') && ndiff(na, nb, 'D') == 1);
+    /* RED 4: deleted function */
+    wr(tp("mini.cx"), SRCV(10, "b", 0, 0, 0)); rc = split("mini.cx", "base.tab", 0, "gen", "del.keys", "del.log"); nb = loadkeys("del.keys", KB);
+    { char *tc2 = alltext("c"), *ts2 = alltext("s"); ck("red-deleted-function-gone-from-units-and-table", rc == 0 && count_in(tc2, "api_two(int x) {") == 0 && count_in(ts2, "api_two(int x) {") == 0 && tablerows("base.tab") == 4 && cellof("base.tab", "api_two") == -2); }
+    ck("red-deleted-function-changes-only-its-cell", ndiff(na, nb, 'C') == 1 && ndiff(na, nb, 'D') == 0);
+    base(); remove(tp("base.tab")); split("mini.cx", "base.tab", 0, "gen", "base.keys", "base.log"); na = loadkeys("base.keys", KA);
+    /* refusals (fall back to the whole compile by name) */
+    wr(tp("r1.cx"), "#pragma cx use sys.time\n#ifdef X\nint f(void) { return 1; }\n#endif\nint main(int argc, char **argv) { return 0; }\n"); remove(tp("r.tab"));
+    rc = split("r1.cx", "r.tab", 0, "gen", "r.keys", "r.log"); { long n; char *l = rd(tp("r.log"), &n); ck("refuse-conditional-pp-spanning-definition", rc == 3 && l && strstr(l, "REFUSE conditional-pp-spans-definition f") != 0); }
+    wr(tp("r2.cx"), "#pragma cx use sys.time\nstatic const int N = 4;\nint main(int argc, char **argv) { return N; }\n");
+    rc = split("r2.cx", "r.tab", 0, "gen", "r.keys", "r.log"); { long n; char *l = rd(tp("r.log"), &n); ck("refuse-const-scalar-constant-expression", rc == 3 && l && strstr(l, "REFUSE const-scalar-constant-expression N") != 0); }
+    wr(tp("r3.cx"), "#pragma cx use sys.time\n#pragma cx module foo\nint main(int argc, char **argv) { return 0; }\n");
+    rc = split("r3.cx", "r.tab", 0, "gen", "r.keys", "r.log"); { long n; char *l = rd(tp("r.log"), &n); ck("refuse-module-pragma", rc == 3 && l && strstr(l, "REFUSE module-pragma") != 0); }
+    wr(tp("r4.cx"), "#pragma cx use sys.time\nint f(void) { return 1; }\nint f(void) { return 2; }\nint main(int argc, char **argv) { return 0; }\n");
+    rc = split("r4.cx", "r.tab", 0, "gen", "r.keys", "r.log"); { long n; char *l = rd(tp("r.log"), &n); ck("refuse-duplicate-definition", rc == 3 && l && strstr(l, "REFUSE duplicate-definition f") != 0); }
+    wr(tp("r5.cx"), "#pragma cx use no.such.module\nint main(int argc, char **argv) { return 0; }\n");
+    rc = split("r5.cx", "r.tab", 0, "gen", "r.keys", "r.log"); { long n; char *l = rd(tp("r.log"), &n); ck("refuse-unresolved-use", rc == 3 && l && strstr(l, "REFUSE unresolved-use no.such.module") != 0); }
+    /* builder plan: stale and corrupt objects */
+    char stp[400]; join(stp, "st/store"); sy_mkdir_all(stp, 0755);
+    mkcfg("plan.cfg", "mini.cx", "st"); remove(tp("plan.tab.tsv"));
+    rc = planrun("plan.cfg", "plan1.log"); parseplan("plan1.log"); int n1 = ncompile;
+    ck("plan-cold-compiles-D-and-active-supers", rc == 0 && n1 == 1 + nactive(na, 'S'));
+    for (int i = 0; i < ncompile; i++) { char content[100]; SNF(content, 100, "obj-%s", ckeys[i]); fakeobj(ckeys[i], content); }
+    rc = planrun("plan.cfg", "plan2.log"); parseplan("plan2.log");
+    ck("plan-all-present-reuses-everything", rc == 0 && ncompile == 0);
+    { char op[400]; SNF(op, 400, "%s/st/store/%s.o", T, ckeys[0]); char content[100]; SNF(content, 100, "obj-%s-TAMPERED", ckeys[0]); wr(op, content); }
+    rc = planrun("plan.cfg", "plan3.log"); parseplan("plan3.log"); { long n; char *l = rd(tp("plan3.log"), &n); ck("red-corrupt-object-not-reused", rc == 0 && ncompile == 1 && l && strstr(l, "reason=corrupt-object") != 0); }
+    { char content[100]; SNF(content, 100, "obj-%s", ckeys[0]); fakeobj(ckeys[0], content); }
+    wr(tp("mini.cx"), SRCV(10, "b", 7, 1, 0));
+    rc = planrun("plan.cfg", "plan4.log"); parseplan("plan4.log"); ck("red-stale-object-after-edit-not-reused", rc == 0 && ncompile == 1 && clabels[0][0] == 's');
+    wr(tp("mini.cx"), SRCV(10, "b", 0, 1, 0));
+    /* incremental split: memoised keys must equal the full split; stale caches must not change the answer */
+    {
+        static char cp0[400], tp2[400]; (void)cp0; char *full; char *inc;
+        remove(tp("sc.t")); remove(tp("inc.tab"));
+        CACHEF = 0; wr(tp("mini.cx"), SRCV(10, "b", 7, 1, 0)); rc = split("mini.cx", "inc.tab", 0, "gen", "i0.keys", "i0.log"); (void)full; (void)inc;
+        CACHEF = "sc.t"; CMODE = "trust"; rc = split("mini.cx", "inc.tab", 0, "gen", "i1.keys", "i1.log"); { long n; char *l = rd(tp("i1.log"), &n); ck("inc-cold-cache-equals-full", rc == 0 && keyseq("i0.keys", "i1.keys") && l && strstr(l, "memo_hit=0") != 0); }
+        rc = split("mini.cx", "inc.tab", 0, "gen", "i2.keys", "i2.log"); { long n; char *l = rd(tp("i2.log"), &n); ck("inc-warm-cache-equals-full-and-hits", rc == 0 && keyseq("i0.keys", "i2.keys") && l && strstr(l, "memo_hit=0") == 0); }
+        CACHEF = 0; wr(tp("mini.cx"), SRCV(10, "b", 9, 1, 0)); rc = split("mini.cx", "inc.tab", 0, "gen", "i3.keys", "i3.log");
+        CACHEF = "sc.t"; rc = split("mini.cx", "inc.tab", 0, "gen", "i4.keys", "i4.log"); { long n; char *l = rd(tp("i4.log"), &n); ck("inc-after-body-edit-equals-full", rc == 0 && keyseq("i3.keys", "i4.keys") && l && strstr(l, "memo_hit=0") == 0 && strstr(l, "dirty=0") == 0); }
+        /* red: tampered payload of a cache entry is dropped, answer unchanged */
+        { long n; char *cb = rd(tp("sc.t"), &n); static char cw[200000]; if (cb && n < 199000) { CPY(cw, sizeof cw, cb, n + 1); char *u = strstr(cw, "\nU\t"); if (u) { char *t1 = strchr(u + 3, '\t'); if (t1) { char *t2 = strchr(t1 + 1, '\t'); if (t2) { t2[1] = (t2[1] == 'f') ? '0' : 'f'; wr(tp("sc.t"), cw); } } } } }
+        rc = split("mini.cx", "inc.tab", 0, "gen", "i5.keys", "i5.log"); ck("red-tampered-cache-entry-not-trusted", rc == 0 && keyseq("i3.keys", "i5.keys"));
+        /* red: another tool identity invalidates the whole cache */
+        { SNF(tp2, 400, "%s/mini.cx", T); SNF(TOOLID, 400, "%s", tp2); rc = split("mini.cx", "inc.tab", 0, "gen", "i6.keys", "i6.log"); long n; char *l = rd(tp("i6.log"), &n); ck("red-other-tool-identity-drops-cache", rc == 0 && keyseq("i3.keys", "i6.keys") && l && strstr(l, "memo_hit=0") != 0); TOOLID[0] = 0; }
+        /* red: changed macro changes the keys even with a warm cache (preamble signature) */
+        wr(tp("mini.cx"), SRCV(10, "b", 9, 1, 0)); rc = split("mini.cx", "inc.tab", 0, "gen", "i7.keys", "i7.log");
+        wr(tp("mini.cx"), SRCV(11, "b", 9, 1, 0)); rc = split("mini.cx", "inc.tab", 0, "gen", "i8.keys", "i8.log"); ck("red-changed-macro-with-warm-cache-changes-keys", rc == 0 && !keyseq("i7.keys", "i8.keys"));
+        CACHEF = 0; rc = split("mini.cx", "inc.tab", 0, "gen", "i9.keys", "i9.log"); ck("inc-macro-edit-equals-full", rc == 0 && keyseq("i8.keys", "i9.keys"));
+        /* verify mode reports no mismatch on a warm cache */
+        CACHEF = "sc.t"; CMODE = 0; rc = split("mini.cx", "inc.tab", 0, "gen", "i10.keys", "i10.log"); { long n; char *l = rd(tp("i10.log"), &n); ck("inc-verify-mode-no-mismatch", rc == 0 && l && strstr(l, "mismatch=0") != 0); }
+        CACHEF = 0;
+    }
+    /* reserved names read from object symbol tables */
+    { char opath[400]; SNF(opath, 400, "%s/fakeobj.o", T); wr(opath, "not an elf"); char *av[10] = { ENTRY, TOOL, "--", "syms", opath, 0 }; char lp[400]; join(lp, "syms.log"); int r2 = runq(av, lp); ck("red-reserved-object-unreadable-refused", r2 == 3); }
+    wr(tp("mini.cx"), SRCV(10, "b", 0, 1, 0));
+    /* shared content-addressed store: pull, corrupt entry refused, empty shared dir compiles */
+    {
+        char shd[400]; join(shd, "sh"); sy_mkdir_all(shd, 0755); char stq[400]; join(stq, "st2/store"); sy_mkdir_all(stq, 0755);
+        mkcfg("plan2.cfg", "mini.cx", "st2"); wr(tp("plan.units"), "header\nx.cx\n"); { long n; char *c0 = rd(tp("plan2.cfg"), &n); static char c1[3000]; SNF(c1, sizeof c1, "%sshared\t%s\n", c0 ? c0 : "", shd); wr(tp("plan2.cfg"), c1); }
+        remove(tp("plan2.tab.tsv")); rc = planrun("plan2.cfg", "sh1.log"); parseplan("sh1.log"); char xkey[65] = ""; for (int i = 0; i < ncompile; i++) if (!strcmp(clabels[i], "x.cx")) SNF(xkey, 65, "%s", ckeys[i]);
+        ck("shared-empty-store-compiles-unit", rc == 0 && xkey[0]);
+        { char op[400], sp2[400], hx[65], content[100]; SNF(content, 100, "shared-obj-%s", xkey); SNF(op, 400, "%s/%s.o", shd, xkey); SNF(sp2, 400, "%s/%s.sha", shd, xkey); wr(op, content); sy_sha256_hex(content, strlen(content), hx); wr(sp2, hx); }
+        rc = planrun("plan2.cfg", "sh2.log"); parseplan("sh2.log"); { long n; char *l = rd(tp("sh2.log"), &n); int xc = 0; for (int i = 0; i < ncompile; i++) if (!strcmp(clabels[i], "x.cx")) xc = 1; ck("shared-entry-pulled-not-recompiled", rc == 0 && !xc && l && strstr(l, "SHARED pulled=1") != 0); }
+        { char op[400]; SNF(op, 400, "%s/%s.o", shd, xkey); wr(op, "tampered"); char sop[400]; SNF(sop, 400, "%s/st2/store/%s.o", T, xkey); char sos[400]; SNF(sos, 400, "%s/st2/store/%s.sha", T, xkey); remove(sop); remove(sos); }
+        rc = planrun("plan2.cfg", "sh3.log"); parseplan("sh3.log"); { long n; char *l = rd(tp("sh3.log"), &n); int xc = 0; for (int i = 0; i < ncompile; i++) if (!strcmp(clabels[i], "x.cx")) xc = 1; ck("red-corrupt-shared-entry-refused-and-recompiled", rc == 0 && xc && l && strstr(l, "SHARED-REFUSED corrupt-entry") != 0); }
+    }
+    /* product identity (entry and container) is part of the key of the non-split units */
+    {
+        wr(tp("ent1"), "entry one"); wr(tp("ent2"), "entry two"); wr(tp("pkg1"), "pkg one"); wr(tp("pkg2"), "pkg two"); char xk[4][65]; const char *ee[4] = { "ent1", "ent2", "ent1", "ent1" }, *pp[4] = { "pkg1", "pkg1", "pkg2", "pkg1" };
+        for (int i = 0; i < 4; i++) { char nm[40], st[40], lg[40]; SNF(nm, 40, "prod%d.cfg", i); SNF(st, 40, "stp%d", i); SNF(lg, 40, "prod%d.log", i); mkcfg(nm, "mini.cx", st); wr(tp("plan.units"), "header\nx.cx\n");
+            { long n; char *c0 = rd(tp(nm), &n); static char c1[3000]; char e1[400], p1[400]; join(e1, ee[i]); join(p1, pp[i]); SNF(c1, sizeof c1, "%sentry\t%s\npkg\t%s\n", c0 ? c0 : "", e1, p1); wr(tp(nm), c1); }
+            planrun(nm, lg); parseplan(lg); xk[i][0] = 0; for (int q = 0; q < ncompile; q++) if (!strcmp(clabels[q], "x.cx")) SNF(xk[i], 65, "%s", ckeys[q]); }
+        ck("red-other-entry-product-changes-unit-key", xk[0][0] && xk[1][0] && strcmp(xk[0], xk[1]) != 0);
+        ck("red-other-container-changes-unit-key", xk[2][0] && strcmp(xk[0], xk[2]) != 0);
+        ck("same-product-same-unit-key", xk[3][0] && !strcmp(xk[0], xk[3]));
+    }
+    /* declared-before-use: whatever the whole compile would reject because of source order must be refused, the valid order accepted */
+    {
+        struct { const char *nm; const char *src; int want; const char *what; } oc[] = {
+            { "o1.cx", "#pragma cx use sys.time\nint main(int argc, char **argv) { (void)argv; return later(argc); }\nint later(int x) { return x + 1; }\n", 3, "declared-after-use later" },
+            { "o2.cx", "#pragma cx use sys.time\nint later(int x);\nint main(int argc, char **argv) { (void)argv; return later(argc); }\nint later(int x) { return x + 1; }\n", 0, "" },
+            { "o3.cx", "#pragma cx use sys.time\nint main(int argc, char **argv) { (void)argv; return counter + argc; }\nstatic int counter = 3;\n", 3, "declared-after-use counter" },
+            { "o4.cx", "#pragma cx use sys.time\nint f(void) { return LIM; }\n#define LIM 3\nint main(int argc, char **argv) { (void)argv; return f() + argc; }\n", 3, "declared-after-use LIM" },
+            { "o5.cx", "#pragma cx use sys.time\nstatic Pair g;\ntypedef struct { int a; } Pair;\nint main(int argc, char **argv) { (void)argv; return g.a + argc; }\n", 3, "declared-after-use Pair" },
+            { "o6.cx", "#pragma cx use sys.time\nint f(void) { return RED; }\nenum { RED = 1, BLUE = 2 };\nint main(int argc, char **argv) { (void)argv; return f() + BLUE + argc; }\n", 3, "declared-after-use RED" },
+            { "o7.cx", "#pragma cx use sys.time\nenum { RED = 1, BLUE = 2 };\n#define LIM 3\ntypedef struct { int a; } Pair;\nstatic Pair g;\nint f(void) { return RED + LIM + g.a; }\nint main(int argc, char **argv) { (void)argv; return f() + argc; }\n", 0, "" },
+        };
+        for (int i = 0; i < 7; i++) { char nm[40], lg[40], kk[40]; SNF(lg, 40, "ord%d.log", i); SNF(kk, 40, "ord%d.keys", i); SNF(nm, 40, "ord.tab"); remove(tp(nm)); wr(tp(oc[i].nm), oc[i].src);
+            int r = split(oc[i].nm, nm, 0, "gen", kk, lg); long n; char *l = rd(tp(lg), &n); char name[80]; SNF(name, 80, "order-%s-%s", oc[i].want ? "refused" : "accepted", oc[i].nm);
+            int okm = oc[i].want ? (r == 3 && l && strstr(l, "REFUSE declared-after-use") != 0 && strstr(l, oc[i].what + 19) != 0) : (r == 0); ck(name, okm); }
+    }
+    /* state directory lock and failed-build hygiene */
+    {
+        char lk[400]; join(lk, "stl/lock"); char stq2[400]; join(stq2, "stl"); sy_mkdir_all(stq2, 0755); wr(tp("mini.cx"), SRCV(10, "b", 0, 1, 0));
+        mkcfg("lock.cfg", "mini.cx", "stl"); { long n; char *c0 = rd(tp("lock.cfg"), &n); static char c1[3000]; SNF(c1, sizeof c1, "%slock_wait_ms\t300\n", c0 ? c0 : ""); wr(tp("lock.cfg"), c1); }
+        { char b[32]; SNF(b, 32, "%d\n", (int)sy_pid()); wr(lk, b); }
+        int r = planrun("lock.cfg", "lk1.log"); { long n; char *l = rd(tp("lk1.log"), &n); ck("lock-held-by-live-owner-refuses-after-bounded-wait", r == 7 && l && strstr(l, "STATE-LOCKED") != 0); }
+        wr(lk, "2999999\n"); r = planrun("lock.cfg", "lk2.log"); { long n; char *l = rd(tp("lk2.log"), &n); ck("red-stale-lock-of-dead-owner-is-broken", r == 0 && l && strstr(l, "STATE-LOCK stale") != 0 && !file_exists_t(lk)); }
+        r = planrun("lock.cfg", "lk3.log"); ck("lock-released-after-build", r == 0 && !file_exists_t(lk));
+        /* a refused (failed) build must not leave the previous out.nat in place */
+        mkcfg("fail.cfg", "o1.cx", "stf"); { long n; char *c0 = rd(tp("fail.cfg"), &n); static char c1[3000]; const char *k = strstr(c0 ? c0 : "", "plan_only\t1\n"); if (k) { long pre = k - c0; CPY(c1, sizeof c1, c0, pre); fk_str(c1 + pre, (long)sizeof c1 - pre, k + 12); } else SNF(c1, sizeof c1, "%s", c0 ? c0 : ""); wr(tp("fail.cfg"), c1); }
+        char stf[400]; join(stf, "stf"); sy_mkdir_all(stf, 0755); char on[400]; join(on, "stf/out.nat"); wr(on, "OLD PROGRAM"); wr(tp("o1.cx"), "#pragma cx use sys.time\nint main(int argc, char **argv) { (void)argv; return later(argc); }\nint later(int x) { return x + 1; }\n");
+        r = planrun("fail.cfg", "fl1.log"); ck("red-failed-build-removes-previous-out-nat-and-rc-nonzero", r != 0 && !file_exists_t(on));
+    }
+    /* paths with spaces in the hash memo (meta.tsv): the second run must hit, not miss */
+    {
+        char sp1[400]; join(sp1, "ent sp"); sy_mkdir_all(sp1, 0755); char e1[400], p1[400]; SNF(e1, 400, "%s/entry file", sp1); SNF(p1, 400, "%s/pkg file", sp1); wr(e1, "entry spaced"); wr(p1, "pkg spaced");
+        mkcfg("meta.cfg", "mini.cx", "stm"); wr(tp("plan.units"), "header\nx.cx\n"); { long n; char *c0 = rd(tp("meta.cfg"), &n); static char c1[3000]; SNF(c1, sizeof c1, "%sentry\t%s\npkg\t%s\n", c0 ? c0 : "", e1, p1); wr(tp("meta.cfg"), c1); }
+        planrun("meta.cfg", "meta1.log"); planrun("meta.cfg", "meta2.log"); long n; char *l = rd(tp("meta2.log"), &n); int hit = 0, miss = -1, ent = 0; const char *m = l ? strstr(l, "META entries=") : 0; if (m) sscanf(m, "META entries=%d hit=%d miss=%d", &ent, &hit, &miss);
+        ck("red-meta-memo-with-spaces-in-path-hits-on-second-run", m && ent >= 2 && hit >= 2 && miss == 0);
+    }
+    /* round 6: closure completeness (A), line sensitivity (B), publish-time re-check (C), semantic programs.  Scratch units live in TREE/tools (fzr_*). */
+    {
+        char tl[400]; SNF(tl, 400, "%s/tools", TREE); char pm[400], pi[400], pm2[400];
+        /* the splitter runs in T and names these units tools/fzr_*: T/tools points at TREE/tools */
+        { char link[400]; join(link, "tools"); ck("scratch-tools-link", sy_symlink(tl, link) == 0); }
+        SNF(pm, 400, "%s/fzr_mod.cx", tl); SNF(pi, 400, "%s/fzr_inc.h", tl); SNF(pm2, 400, "%s/fzr_main.cx", tl);
+        const char *MAIN = "#pragma cx use sys.time\n#pragma cx use fzr_mod\nint api(int x) { return modv(x) + 1; }\nint main(int argc, char **argv) { (void)argv; printf(\"%d\\n\", api(argc)); return 0; }\n";
+        /* A1 nested unresolved use */
+        wr(pm, "#pragma cx use fzr_does_not_exist\nint modv(int x) { return x; }\n"); wr(pm2, MAIN); remove(tp("a1.tab"));
+        int r = split("tools/fzr_main.cx", "a1.tab", 0, "gen", "a1.keys", "a1.log"); { long n; char *l = rd(tp("a1.log"), &n); ck("red-A1-nested-unresolved-use-refused-rc3", r == 3 && l && strstr(l, "REFUSE unresolved-closure-dependency") != 0); }
+        /* A2 quoted include: header content change must change the unit keys */
+        wr(pm, "#include \"fzr_inc.h\"\nint modv(int x) { return x + INC_V; }\n"); wr(pi, "#define INC_V 1\n"); remove(tp("a2a.tab"));
+        r = split("tools/fzr_main.cx", "a2a.tab", 0, "gen", "a2a.keys", "a2a.log"); int r1 = r; wr(pi, "#define INC_V 2\n"); remove(tp("a2b.tab"));
+        r = split("tools/fzr_main.cx", "a2b.tab", 0, "gen", "a2b.keys", "a2b.log"); ck("red-A2-quoted-include-change-changes-keys", r1 == 0 && r == 0 && !keyseq("a2a.keys", "a2b.keys"));
+        /* A3 quoted include that cannot be found */
+        wr(pm, "#include \"fzr_missing.h\"\nint modv(int x) { return x; }\n"); remove(tp("a3.tab"));
+        r = split("tools/fzr_main.cx", "a3.tab", 0, "gen", "a3.keys", "a3.log"); { long n; char *l = rd(tp("a3.log"), &n); ck("red-A3-missing-quoted-include-refused-rc3", r == 3 && l && strstr(l, "REFUSE unresolved-closure-dependency") != 0); }
+        /* A4 angle include (system header, not hashed) */
+        wr(pm, "#include <fzr_sys.h>\nint modv(int x) { return x; }\n"); remove(tp("a4.tab"));
+        r = split("tools/fzr_main.cx", "a4.tab", 0, "gen", "a4.keys", "a4.log"); { long n; char *l = rd(tp("a4.log"), &n); ck("red-A4-angle-include-refused-rc3", r == 3 && l && strstr(l, "REFUSE unresolved-closure-dependency") != 0); }
+        /* B1 module macro that expands to __LINE__: moving the use line must change the keys */
+        wr(pm, "#define WHERE() __LINE__\nint modv(int x) { return x; }\n");
+        wr(pm2, "#pragma cx use sys.time\n#pragma cx use fzr_mod\nint api(int x) { return x + WHERE(); }\nint main(int argc, char **argv) { (void)argv; printf(\"%d\\n\", api(argc)); return 0; }\n"); remove(tp("b1a.tab"));
+        r1 = split("tools/fzr_main.cx", "b1a.tab", 0, "gen", "b1a.keys", "b1a.log");
+        wr(pm2, "#pragma cx use sys.time\n#pragma cx use fzr_mod\n\n\nint api(int x) { return x + WHERE(); }\nint main(int argc, char **argv) { (void)argv; printf(\"%d\\n\", api(argc)); return 0; }\n"); remove(tp("b1b.tab"));
+        r = split("tools/fzr_main.cx", "b1b.tab", 0, "gen", "b1b.keys", "b1b.log"); ck("red-B1-module-macro-line-shift-changes-keys", r1 == 0 && r == 0 && !keyseq("b1a.keys", "b1b.keys"));
+        /* B2 #line in the source: shifting the text must change the keys (not reused) */
+        wr(pm, "int modv(int x) { return x; }\n");
+        wr(pm2, "#pragma cx use sys.time\n#pragma cx use fzr_mod\n#line 100\nint api(int x) { return modv(x) + 1; }\nint main(int argc, char **argv) { (void)argv; printf(\"%d\\n\", api(argc)); return 0; }\n"); remove(tp("b2a.tab"));
+        r1 = split("tools/fzr_main.cx", "b2a.tab", 0, "gen", "b2a.keys", "b2a.log");
+        wr(pm2, "#pragma cx use sys.time\n#pragma cx use fzr_mod\n\n#line 100\nint api(int x) { return modv(x) + 1; }\nint main(int argc, char **argv) { (void)argv; printf(\"%d\\n\", api(argc)); return 0; }\n"); remove(tp("b2b.tab"));
+        r = split("tools/fzr_main.cx", "b2b.tab", 0, "gen", "b2b.keys", "b2b.log"); ck("red-B2-source-line-directive-shift-changes-keys", r1 == 0 && r == 0 && !keyseq("b2a.keys", "b2b.keys"));
+        /* B3 transcribed global initialiser keeps a source position (anonymous struct global with an initialiser) */
+        wr(pm2, "#pragma cx use sys.time\n#pragma cx use fzr_mod\nstatic struct { int a; int b; } gg = { 1, 2 };\nint api(int x) { return modv(x) + gg.a + gg.b; }\nint main(int argc, char **argv) { (void)argv; printf(\"%d\\n\", api(argc)); return 0; }\n"); remove(tp("b3.tab"));
+        r = split("tools/fzr_main.cx", "b3.tab", 0, "gen", "b3.keys", "b3.log"); { char *d = alltext("d"); int ok = 0; for (char *p = d; (p = strstr(p, "struct fnsa_gg")) != 0; p += 14) { if (p - d >= 7 && !strncmp(p - 7, "extern ", 7)) continue; char *eq = strchr(p, 61), *nl = strchr(p, 10); if (!eq || (nl && eq > nl)) continue; /* only the initialised definition counts, not the struct type */ if (p - d >= 2 && p[-1] == 10 && p[-2] == 34) ok = 1; } ck("red-B3-transcribed-global-initialiser-has-line-directive", r == 0 && ok); }
+        /* semantic programs (static address, persistent static locals, recursion, extern inline): accepted or refused by design, never an error; behaviour is compared by fnfuzz with FNFUZZ_BASE */
+        { const char *sn[4] = { "sem_static_addr", "sem_static_local", "sem_recursion", "sem_extern_inline" };
+          for (int i = 0; i < 4; i++) { char src[400], rel[100], nm[500], tb[60], kk[60], lg[60]; SNF(src, 400, "%s/tools/fnsplit-cases/%s.src", TREE, sn[i]); long n; char *b = rd(src, &n); if (!b) { ck(sn[i], 0); continue; } SNF(rel, 100, "tools/fzr_%s.cx", sn[i]); SNF(nm, 500, "%s/%s", TREE, rel); wr(nm, b);
+            SNF(tb, 60, "%s.tab", sn[i]); SNF(kk, 60, "%s.keys", sn[i]); SNF(lg, 60, "%s.log", sn[i]); remove(tp(tb)); r = split(rel, tb, 0, "gen", kk, lg); char nn2[140]; SNF(nn2, 140, "semantic-%s-accepted-or-refused", sn[i]); ck(nn2, r == 0 || r == 3); remove(nm); } }
+        /* use order: two orders of the same use pragmas must give different keys */
+        { long n; char src[400]; SNF(src, 400, "%s/tools/fnsplit-cases/sem_use_order_a.src", TREE); char *ba = rd(src, &n); char *ca = ba ? strdup(ba) : 0; SNF(src, 400, "%s/tools/fnsplit-cases/sem_use_order_b.src", TREE); char *bb = rd(src, &n);
+          if (ca && bb) { wr(pm2, ca); remove(tp("uoa.tab")); int ra = split("tools/fzr_main.cx", "uoa.tab", 0, "gen", "uoa.keys", "uoa.log"); wr(pm2, bb); remove(tp("uob.tab")); int rb = split("tools/fzr_main.cx", "uob.tab", 0, "gen", "uob.keys", "uob.log"); ck("red-use-order-change-changes-keys", ra == 0 && rb == 0 && !keyseq("uoa.keys", "uob.keys")); } else ck("red-use-order-change-changes-keys", 0); }
+        /* constructor order: split objects are linked in unit order, so two constructors cannot keep their use order */
+        { char pm3[400]; SNF(pm3, 400, "%s/fzr_mod2.cx", tl);
+          const char *M2 = "#pragma cx use sys.time\n#pragma cx use fzr_mod\n#pragma cx use fzr_mod2\nint api(int x) { return modv(x) + mod2v(x); }\nint main(int argc, char **argv) { (void)argv; printf(\"%d\\n\", api(argc)); return 0; }\n";
+          wr(pm, "__attribute__((constructor)) static void ia(void) { }\nint modv(int x) { return x; }\n"); wr(pm3, "__attribute__((constructor)) static void ib(void) { }\nint mod2v(int x) { return x; }\n"); wr(pm2, M2); remove(tp("co2.tab"));
+          r = split("tools/fzr_main.cx", "co2.tab", 0, "gen", "co2.keys", "co2.log"); { long n; char *l = rd(tp("co2.log"), &n); ck("red-two-constructors-refused-rc3", r == 3 && l && strstr(l, "REFUSE constructor-order") != 0); }
+          wr(pm3, "int mod2v(int x) { return x; } /* __attribute__((constructor)) */\n"); remove(tp("co1.tab"));
+          r = split("tools/fzr_main.cx", "co1.tab", 0, "gen", "co1.keys", "co1.log"); ck("green-one-constructor-accepted", r == 0);
+          remove(pm3); }
+        /* a source #line together with __LINE__ cannot be reproduced by the split units */
+        wr(pm, "int modv(int x) { return x; }\n"); wr(pm2, "#pragma cx use sys.time\n#pragma cx use fzr_mod\n#line 100\nint api(int x) { return modv(x) + __LINE__; }\nint main(int argc, char **argv) { (void)argv; printf(\"%d\\n\", api(argc)); return 0; }\n"); remove(tp("ld.tab"));
+        r = split("tools/fzr_main.cx", "ld.tab", 0, "gen", "ld.keys", "ld.log"); { long n; char *l = rd(tp("ld.log"), &n); ck("red-line-directive-with-LINE-refused-rc3", r == 3 && l && strstr(l, "REFUSE line-directive-with-line-macro") != 0); }
+        /* C: real builds with fault injection.  ol = /usr/bin/touch (creates out.nat), entry = a private copy so that it can be edited. */
+        {
+            char ec[400]; SNF(ec, 400, "%s/entry.copy", T); { long n; char *eb = rd(ENTRY, &n); if (eb) { FILE *f = fopen(ec, "wb"); if (f) { fwrite(eb, 1, n, f); fclose(f); } } }
+            const char *vn[4] = { "mod", "entry", "late", "none" };
+            /* unit files must sit next to the input (the compiler resolves modules and the units from TREE/tools) */
+            wr(tp("c.units"), "header\n");
+            for (int v = 0; v < 4; v++) {
+                char st[400], sn2[60], cf[60], lg[60]; SNF(sn2, 60, "stc%d", v); SNF(cf, 60, "c%d.cfg", v); SNF(lg, 60, "c%d.log", v); join(st, sn2); sy_mkdir_all(st, 0755);
+                wr(pm, "int modv(int x) { return x; }\n"); wr(pm2, MAIN);
+                mkcfg(cf, "tools/fzr_main.cx", sn2); long n; char *c0 = rd(tp(cf), &n); static char c1[4000]; const char *k = strstr(c0 ? c0 : "", "plan_only\t1\n"); long pre = k ? k - c0 : 0; if (k) { CPY(c1, sizeof c1, c0, pre); fk_str(c1 + pre, (long)sizeof c1 - pre, k + 12); } else SNF(c1, sizeof c1, "%s", c0 ? c0 : "");
+                char ex[1200]; SNF(ex, 1200, "entry\t%s\npkg\t%s\nol\t/usr/bin/touch\njobs\t2\nfloor_mb\t100\n%s\t%s\n", v == 1 ? ec : ENTRY, PKG, v == 2 ? "fault_edit_after_link" : "fault_edit_file", v == 1 ? ec : pm); fk_append(c1, sizeof c1, ex);
+                { static char c4[4000]; long w = 0; for (char *p = c1; *p;) { char *e = strchr(p, '\n'); long ll = e ? e - p + 1 : (long)strlen(p);
+                      if (!strncmp(p, "outdir\t", 7)) w += SNF(c4 + w, sizeof c4 - w, "outdir\t%s\n", tl);
+                      else if (!strncmp(p, "units\t", 6)) w += SNF(c4 + w, sizeof c4 - w, "units\t%s\n", tp("c.units"));
+                      else { CPY(c4 + w, (long)sizeof c4 - 1 - w, p, ll); w += ll; c4[w] = 0; }
+                      p += ll; }
+                  if (v == 3) { char *fk = strstr(c4, "fault_edit"); if (fk) { char *e = strchr(fk, '\n'); memmove(fk, e + 1, strlen(e + 1) + 1); } }
+                  fk_str(c1, sizeof c1, c4); }
+                wr(tp(cf), c1);
+
+                int rcb = planrun(cf, lg); long ln; char *l = rd(tp(lg), &ln); char on[400]; SNF(on, 400, "%s/out.nat", st);
+                char nm[100]; if (v == 3) { ck("green-C-no-fault-build-links", rcb == 0 && file_exists_t(on)); continue; }
+                SNF(nm, 100, "red-C-%s-edit-rc6-no-out-nat", vn[v]); ck(nm, rcb == 6 && l && strstr(l, "EDITED-DURING-BUILD") != 0 && !file_exists_t(on));
+                if (v < 2) { /* nothing published: a plan-only run of the same state must find every object absent */
+                    wr(pm, "int modv(int x) { return x; }\n"); if (v == 1) { long nq; char *eq = rd(ENTRY, &nq); if (eq) { FILE *ff = fopen(ec, "wb"); if (ff) { fwrite(eq, 1, nq, ff); fclose(ff); } } }
+                    char cp2[60]; SNF(cp2, 60, "c%dp.cfg", v); long n2; char *c2 = rd(tp(cf), &n2); static char c3[4000]; const char *fe = strstr(c2 ? c2 : "", "fault_edit_file"); SNF(c3, sizeof c3, "%s", c2 ? c2 : ""); if (fe) c3[fe - c2] = 0; fk_append(c3, sizeof c3, "plan_only\t1\n"); wr(tp(cp2), c3); char lp[60]; SNF(lp, 60, "c%dp.log", v); planrun(cp2, lp); char *l2 = rd(tp(lp), &n2);
+                    SNF(nm, 100, "red-C-%s-edit-publishes-nothing-to-cache", vn[v]); ck(nm, l2 && strstr(l2, "reuse=0 ") != 0 && strstr(l2, "compile=0 ") == 0); }
+            }
+        }
+        remove(pm); remove(pi); remove(pm2);
+        { const char *un[3] = { "d", "s", "c" }; for (int g = 0; g < 3; g++) for (int i = -1; i < 16; i++) { char f[420]; if (i < 0) SNF(f, 420, "%s/fz_%s.cx", tl, un[g]); else SNF(f, 420, "%s/fz_%s%d.cx", tl, un[g], i); remove(f); } }
+    }
+    printf("SUMMARY pass=%d fail=%d\n", passes, fails); if (!fails && passes) printf("CHECK_FNSPLIT_OK\n");
+    return fails ? 1 : 0;
+}

@@ -1,0 +1,74 @@
+#pragma cx use mem.bytes
+/* fnobjcmp.cx -- per-function machine code comparison of two objdump -dr listings (whole compile vs split objects).
+   usage: cx fnobjcmp.cx -- WHOLE.dump SPLIT.dump
+   Each function block is normalised: addresses dropped; calls reduced to "call CALLEE" (callee from the relocation, or from the symbolised target when
+   the call is local); instructions carrying a data relocation keep the mnemonic and operand shape and drop displacement and symbol; jump targets keep only
+   the offset inside the function.  A function is EQUAL when the normalised instruction sequences are identical (sha256 compared).
+   Prints counts and the first differing names.  Limits: data symbols are not distinguished (any data reloc is DATA); instruction bytes are not compared
+   directly because displacements differ with the layout. */
+#pragma cx use sys.sha
+/* every bounded format is checked: a truncated result is refused, never used */
+#pragma cx use cxlib.fnkit
+#define CPY fk_copy
+#define SNF(d, c, ...) fk_fit(snprintf((d), (c), __VA_ARGS__), (long)(c))
+typedef struct { char name[120]; char hex[65]; long ninsn; } Fn;
+static Fn *ws, *ss; static int nw, ns;
+static char *slurp2(const char *p, long *n) { FILE *f = fopen(p, "rb"); if (!f) return 0; fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET); char *b = malloc(*n + 1); if (fread(b, 1, *n, f) != (size_t)*n) return 0; b[*n] = 0; fclose(f); return b; }
+static int isreloc(const char *l) { return strstr(l, ": R_X86_64_") != 0 && l[0] == ' ' && strchr(l, '\t') && !strchr(l + 1, '\t') ? 0 : (strstr(l, ": R_X86_64_") != 0); }
+static void relocsym(const char *l, char *out, int cap) { /* symbol part after the tab; section symbols -> DATA, plus/minus addend dropped */
+    const char *t = strrchr(l, '\t'); if (!t) { fk_str(out, cap, "?"); return; } t++; int k = 0;
+    if (t[0] == '.') { fk_str(out, cap, "DATA"); return; }
+    while (t[k] && t[k] != '+' && t[k] != '-' && k < cap - 1) { out[k] = t[k]; k++; } out[k] = 0;
+}
+static void parse(char *buf, Fn **arr, int *n) {
+    int cap = 4096; *arr = malloc(cap * sizeof(Fn)); *n = 0;
+    char *cur = 0; static char acc[4000000]; long al = 0; long nin = 0; char *p = buf; char *lines[8]; (void)lines;
+    /* collect lines */
+    long nl = 0; for (char *q = buf; *q; q++) if (*q == '\n') nl++;
+    char **L = malloc((nl + 2) * sizeof(char *)); long k = 0; for (char *q = buf; *q;) { L[k++] = q; char *e = strchr(q, '\n'); if (!e) break; *e = 0; q = e + 1; } nl = k; (void)p;
+    for (long i = 0; i < nl; i++) {
+        char *l = L[i];
+        if (l[0] != ' ' && l[0] != '\t' && l[0] && isxdigit((unsigned char)l[0]) && strstr(l, " <") && l[strlen(l) - 1] == ':') { /* function header */
+            if (cur) { if (*n == cap) { cap *= 2; *arr = realloc(*arr, cap * sizeof(Fn)); } Fn *f = &(*arr)[(*n)++]; SNF(f->name, 120, "%s", cur); sy_sha256_hex(acc, al, f->hex); f->ninsn = nin; }
+            char *lt = strchr(l, '<'); char *gt = strrchr(l, '>'); static char nm[200]; long nlen = gt - lt - 1; if (nlen > 199) nlen = 199; CPY(nm, sizeof nm, lt + 1, nlen); nm[nlen] = 0; cur = nm; al = 0; nin = 0; acc[0] = 0; continue;
+        }
+        if (!cur) continue;
+        /* instruction line: "  addr:\tbytes\tinsn" */
+        char *t1 = strchr(l, '\t'); if (!t1) continue; char *t2 = strchr(t1 + 1, '\t'); if (!t2) continue; char *ins = t2 + 1;
+        if (strstr(l, ": R_X86_64_")) continue; /* reloc lines are consumed with their instruction */
+        char norm[400]; long nn = 0; char *hash = strchr(ins, '#'); long il = hash ? hash - ins : (long)strlen(ins); while (il > 0 && (ins[il - 1] == ' ' || ins[il - 1] == '\t')) il--;
+        char tmp[400]; if (il > 380) il = 380; CPY(tmp, sizeof tmp, ins, il); tmp[il] = 0;
+        char *nextl = (i + 1 < nl) ? L[i + 1] : 0; int hasrel = nextl && strstr(nextl, ": R_X86_64_") && (nextl[0] == ' ' || nextl[0] == '\t');
+        char rs[160]; rs[0] = 0; if (hasrel) relocsym(nextl, rs, 160);
+        if (!strncmp(tmp, "call", 4) || !strncmp(tmp, "jmp ", 4) || (tmp[0] == 'j' && strchr(tmp, ' '))) {
+            char *lt = strchr(tmp, '<'); char tg[160]; tg[0] = 0;
+            if (hasrel && strcmp(rs, "DATA") && strncmp(tmp, "j", 1) == 0 && !strncmp(tmp, "jmp ", 4) == 0) { SNF(tg, 160, "%s", rs); }
+            else if (hasrel && strcmp(rs, "DATA")) SNF(tg, 160, "%s", rs);
+            else if (lt) { char *gt = strchr(lt, '>'); if (gt) { long tl = gt - lt - 1; if (tl > 150) tl = 150; CPY(tg, sizeof tg, lt + 1, tl); tg[tl] = 0; } }
+            if (!strncmp(tmp, "call", 4)) { char *pl = strchr(tg, '+'); if (pl) *pl = 0; nn = SNF(norm, 400, "call %s\n", tg); }
+            else { nn = SNF(norm, 400, "%.*s TARGET %s\n", 4, tmp, tg); } /* inside-function jumps: keep mnemonic and offset-in-function text */
+            if (!hasrel && lt && tmp[0] == 'j') { char *gt = strchr(lt, '>'); long tl = gt ? gt - lt - 1 : 0; if (tl > 150) tl = 150; nn = SNF(norm, 400, "%.*s TARGET ", (int)(strchr(tmp, ' ') - tmp), tmp); CPY(norm + nn, 400 - nn, lt + 1, tl); nn += tl; norm[nn++] = '\n'; norm[nn] = 0; }
+        } else {
+            long o = 0; for (long q = 0; tmp[q] && o < 390;) { /* drop hex numbers (displacements, immediates keep decimal and small) when the instruction carries a reloc or is rip-relative */
+                if (tmp[q] == '0' && tmp[q + 1] == 'x' && (hasrel || strstr(tmp, "(%rip)"))) { q += 2; while (isxdigit((unsigned char)tmp[q])) q++; norm[o++] = 'X'; continue; }
+                norm[o++] = tmp[q++]; } norm[o] = 0; nn = o; if (hasrel && strstr(nextl, "GOTPCREL") && !strncmp(norm, "mov ", 4)) memcpy(norm, "lea", 3); /* extern data is reached through the GOT slot (load) where the whole compile has a direct lea: same address */ if (hasrel) { nn += SNF(norm + nn, 400 - nn, " @DATA"); } norm[nn++] = '\n'; norm[nn] = 0;
+        }
+        if (al + nn < (long)sizeof acc - 1) { CPY(acc + al, (long)sizeof acc - al, norm, nn); al += nn; acc[al] = 0; } nin++;
+    }
+    if (cur) { if (*n == cap) { cap *= 2; *arr = realloc(*arr, cap * sizeof(Fn)); } Fn *f = &(*arr)[(*n)++]; SNF(f->name, 120, "%s", cur); sy_sha256_hex(acc, al, f->hex); f->ninsn = nin; }
+}
+static int cmpf(const void *a, const void *b) { return strcmp(((const Fn *)a)->name, ((const Fn *)b)->name); }
+int main(int argc, char **argv) {
+    if (argc < 3) { fprintf(stderr, "usage: fnobjcmp.cx -- WHOLE.dump SPLIT.dump\n"); return 2; }
+    long n1, n2; char *a = slurp2(argv[1], &n1), *b = slurp2(argv[2], &n2); if (!a || !b) { fprintf(stderr, "cannot read\n"); return 2; }
+    parse(a, &ws, &nw); parse(b, &ss, &ns); qsort(ss, ns, sizeof(Fn), cmpf);
+    int eq = 0, df = 0, miss = 0; long insn_eq = 0, insn_df = 0; int shown = 0;
+    for (int i = 0; i < nw; i++) {
+        if (!strncmp(ws[i].name, "__", 2) || ws[i].name[0] == '.') continue;
+        Fn k; SNF(k.name, 120, "%s", ws[i].name); Fn *r = bsearch(&k, ss, ns, sizeof(Fn), cmpf);
+        if (!r) { miss++; continue; }
+        if (!strcmp(r->hex, ws[i].hex)) { eq++; insn_eq += ws[i].ninsn; } else { df++; insn_df += ws[i].ninsn; if (shown < 25) { printf("DIFF %s insns whole=%ld split=%ld\n", ws[i].name, ws[i].ninsn, r->ninsn); shown++; } }
+    }
+    printf("FNCMP whole_functions=%d split_functions=%d equal=%d different=%d missing_in_split=%d insns_equal=%ld insns_different=%ld\n", nw, ns, eq, df, miss, insn_eq, insn_df);
+    return df || miss ? 1 : 0;
+}

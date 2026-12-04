@@ -1,0 +1,30 @@
+#pragma cx module fnkit
+#pragma cx use mem.bytes
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+/* tools/cxlib/fnkit.cx -- shared helpers of the fnsplit tool group (fnsplit, fnfuzz, fnobjcmp and their checks).
+ * Every bounded operation refuses (exit 2) instead of truncating. */
+int fk_fit(int r, long cap) { if (r < 0 || r >= cap) { fprintf(stderr, "REFUSED truncated-format r=%d cap=%ld\n", r, cap); exit(2); } return r; }
+void fk_copy(void *d, long cap, const void *s, long n) { if (mm_copy(d, cap, s, n)) { fprintf(stderr, "REFUSED copy-over-capacity n=%ld cap=%ld\n", n, cap); exit(2); } }
+/* copy the string S with its terminator into D of CAP bytes; the append form starts at the end of D */
+void fk_str(char *d, long cap, const char *s) { fk_copy(d, cap, s, (long)strlen(s) + 1); }
+void fk_append(char *d, long cap, const char *s) { long n = (long)strlen(d); fk_str(d + n, cap - n, s); }
+/* whole file, NUL terminated; 0 and *N=0 when it cannot be read */
+char *fk_read(const char *p, long *n) {
+    FILE *f = fopen(p, "rb"); if (!f) { *n = 0; return 0; } fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = malloc(*n + 1); if (fread(b, 1, *n, f) != (size_t)*n) { fclose(f); *n = 0; return 0; } b[*n] = 0; fclose(f); return b;
+}
+void fk_write(const char *p, const char *s) { FILE *f = fopen(p, "wb"); if (f) { fwrite(s, 1, strlen(s), f); fclose(f); } }
+int fk_strcmp_p(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+/* No file is written into the checkout: OUT/tree links every top entry of TREE and every entry of TREE/tools, so the units
+   a check creates live only under OUT.  ENTRY is a two-line wrapper of PRODUCT, PKG is PRODUCT itself.  Buffers: 400 bytes. */
+void fk_scratch(const char *product, const char *tree, const char *out, char *entry, char *pkg, char *stree) {
+    char rp[400], rt[400], ro[400]; sy_mkdir_all(out, 0755);
+    if (sy_realpath(product, rp, 400) < 0 || sy_realpath(tree, rt, 400) < 0 || sy_realpath(out, ro, 400) < 0) { fprintf(stderr, "REFUSED PRODUCT, TREE or OUT missing\n"); exit(2); }
+    fk_fit(snprintf(stree, 400, "%s/tree", ro), 400); fk_fit(snprintf(entry, 400, "%s/entry.sh", ro), 400); fk_str(pkg, 400, rp);
+    static char sh[] = "set -e; mkdir -p \"$1/tools\"; for e in \"$0\"/*; do [ \"${e##*/}\" = tools ] || ln -sfn \"$e\" \"$1/${e##*/}\"; done; for e in \"$0\"/tools/*; do ln -sfn \"$e\" \"$1/tools/${e##*/}\"; done; printf '#!/bin/sh\\nexec /bin/sh \"%s\" \"$@\"\\n' \"$2\" > \"$3\"; chmod 755 \"$3\"";
+    char *av[8] = { "/bin/sh", "-c", sh, rt, stree, rp, entry, 0 };
+    sy_spawn_t o; sy_child_t c; sy_spawn_init(&o); o.argv = av; char *ev[2] = { "PATH=/usr/bin:/bin", 0 }; o.env = ev; o.flags = SY_SPAWN_NO_PATH;
+    if (sy_proc_spawn(&o, &c) < 0) { fprintf(stderr, "REFUSED scratch spawn\n"); exit(2); }
+    sy_exit_t st; sy_proc_wait(&c, &st); sy_proc_close(&c); if (sy_exit_code(&st)) { fprintf(stderr, "REFUSED scratch tree setup\n"); exit(2); }
+}
