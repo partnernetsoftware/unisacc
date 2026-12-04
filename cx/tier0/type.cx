@@ -1,0 +1,66 @@
+#pragma cx module type
+/* cx/tier0/type.cx - tier0 type table.  A type is an index into one process-wide table; rows are interned,
+ * so equal types have equal indices.  Fixed rows: TY_LONG (0, the 8-byte scalar every untyped value has),
+ * TY_CHAR, TY_INT (32-bit signed), TY_UINT (32-bit zero-extended).  Pointer rows are made on demand by
+ * ty_ptr and cached on their pointee; array and record rows are laid out with the lnx-x86_64 rules of
+ * cx/tier0/layout.tsv (char 1/1, short 2/2, int 4/4, long/ptr 8/8; records align fields and round up).
+ * Scalars still live in 8-byte slots, so ty_elem (pointer stride) stays 1 for char and 8 otherwise.
+ * Functions that add rows return -1 when the table is full; callers reject as capacity. */
+enum { TY_LONG = 0, TY_CHAR = 1, TY_INT = 2, TY_UINT = 3 };
+enum { TK_LONG = 0, TK_CHAR = 1, TK_INT = 2, TK_UINT = 3, TK_PTR = 4, TK_ARR = 5, TK_REC = 6 };
+enum { TY_MAX = 4096, TY_MAXF = 8192 };
+
+typedef struct { int kind, size, align, base, ptr, n, f0, nf; } ty_row; /* ptr: index of pointer-to + 1 (0 none) */
+typedef struct { char name[64]; int ty; long off; } ty_fld;
+static ty_row g_t[TY_MAX] = {
+    { TK_LONG, 8, 8, 0, 0, 0, 0, 0 }, { TK_CHAR, 1, 1, 0, 0, 0, 0, 0 },
+    { TK_INT, 4, 4, 0, 0, 0, 0, 0 }, { TK_UINT, 4, 4, 0, 0, 0, 0, 0 } };
+static int g_nt = 4;
+static ty_fld g_tf[TY_MAXF];
+static int g_ntf;
+
+static int ty_new(int kind, int size, int align, int base, int n) {
+    ty_row *r;
+    if (g_nt >= TY_MAX) return -1;
+    r = &g_t[g_nt]; r->kind = kind; r->size = size; r->align = align; r->base = base; r->ptr = 0; r->n = n; r->f0 = 0; r->nf = 0;
+    return g_nt++;
+}
+int ty_kind(int t) { return g_t[t].kind; }
+int ty_size(int t) { return g_t[t].size; }
+int ty_align(int t) { return g_t[t].align; }
+int ty_isptr(int t) { return g_t[t].kind == TK_PTR; }
+int ty_deref(int t) { return g_t[t].kind == TK_PTR ? g_t[t].base : t; }
+int ty_elem(int t) { return (g_t[t].kind == TK_PTR && g_t[g_t[t].base].kind == TK_CHAR) ? 1 : 8; }
+int ty_ptr(int t) {
+    int p;
+    if (g_t[t].ptr) return g_t[t].ptr - 1;
+    if ((p = ty_new(TK_PTR, 8, 8, t, 0)) < 0) return -1;
+    g_t[t].ptr = p + 1;
+    return p;
+}
+int ty_array(int elem, int n) {
+    int i;
+    for (i = 4; i < g_nt; i++) if (g_t[i].kind == TK_ARR && g_t[i].base == elem && g_t[i].n == n) return i;
+    return ty_new(TK_ARR, g_t[elem].size * n, g_t[elem].align, elem, n);
+}
+/* records: ty_rec_begin, then ty_rec_field per member in order, then ty_rec_end (rounds the size) */
+int ty_rec_begin(void) { int r = ty_new(TK_REC, 0, 1, 0, 0); if (r >= 0) g_t[r].f0 = g_ntf; return r; }
+long ty_rec_field(int rec, const char *name, int t) {
+    ty_row *r = &g_t[rec]; int a = g_t[t].align, k; long off;
+    if (g_ntf >= TY_MAXF) return -1;
+    off = ((long)r->size + a - 1) / a * a;
+    for (k = 0; k < 63 && name[k]; k++) g_tf[g_ntf].name[k] = name[k];
+    g_tf[g_ntf].name[k] = 0; g_tf[g_ntf].ty = t; g_tf[g_ntf].off = off; g_ntf++; r->nf++;
+    r->size = (int)(off + g_t[t].size); if (a > r->align) r->align = a;
+    return off;
+}
+void ty_rec_end(int rec) { ty_row *r = &g_t[rec]; r->size = (r->size + r->align - 1) / r->align * r->align; }
+/* field lookup: returns the field's type and stores its offset, or -1 when rec has no such member */
+int ty_field(int rec, const char *name, long *off) {
+    int i, k;
+    for (i = g_t[rec].f0; i < g_t[rec].f0 + g_t[rec].nf; i++) {
+        for (k = 0; name[k] && name[k] == g_tf[i].name[k]; k++) ;
+        if (!name[k] && !g_tf[i].name[k]) { if (off) *off = g_tf[i].off; return g_tf[i].ty; }
+    }
+    return -1;
+}
