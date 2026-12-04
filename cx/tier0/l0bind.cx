@@ -1,0 +1,183 @@
+#pragma cx module l0bind
+#pragma cx use sys.fs
+#pragma cx use sys.mem
+#pragma cx use mem.heap
+#pragma cx use text.fmt
+/* cx/tier0/l0bind.cx - map the L0 relocatable objects built by `tools/t0-l0lib.cx -- build DIR` into the
+ * current process (own ELF64 REL loader: R_X86_64_64, PC32, PLT32, GOTPCREL, 32S), seed the runtime's
+ * _unisa_proc_argc/_argv common slots with a kernel-shaped block (argv..., 0, envp..., 0), run every
+ * .init_array, and resolve symbols by name. Shared by cx/tier0/emit.cx and tools/t0-l0lib.cx.
+ *
+ * Call signatures come from DIR/l0.sig (written by the build step from the L0 source declarations):
+ * rows NAME<TAB>NPARAMS<TAB>VARIADIC(0|1). l0b_sig never guesses from the symbol name.
+ *
+ * API: l0b_bind(dir, argc, argv, envp, why, whycap) -> 0 bound | 1 unavailable/failed (why filled);
+ *      l0b_global(name) global defined symbol; l0b_in(obj, name) any symbol of object OBJ;
+ *      l0b_sigload(dir) reads l0.sig only (no mapping, no init) so callers can resolve before binding;
+ *      l0b_sig(name, &np, &va) -> 0 found; l0b_fini() calls l0_lib_fini (or the io unit's flush);
+ *      l0b_stats(&text, &data, &got, &inits). lnx/x86_64 only; one binding per process. */
+#define L0B_NOBJ 5
+#define L0B_MAXSIG 4096
+static const char *l0b_on[L0B_NOBJ] = { "carrier", "pg", "io", "bytes", "text" };
+typedef struct { unsigned char id[16]; unsigned short type, mach; unsigned ver; unsigned long entry, phoff, shoff; unsigned flags; unsigned short ehsz, phes, phn, shes, shn, shstr; } l0b_eh;
+typedef struct { unsigned name, type; unsigned long flags, addr, off, size; unsigned link, info; unsigned long align, ent; } l0b_sh;
+typedef struct { unsigned name; unsigned char info, other; unsigned short shndx; unsigned long value, size; } l0b_sm;
+typedef struct { unsigned long off, info; long add; } l0b_ra;
+typedef struct { unsigned char *b; l0b_eh *eh; l0b_sh *sh; unsigned long base[512]; l0b_sm *sym; long nsym; const char *str; } l0b_obj;
+typedef struct { char name[64]; int np, va; } l0b_sg;
+typedef void (*l0b_fn)(void);
+static l0b_obj l0b_ob[L0B_NOBJ];
+static l0b_sg l0b_sgt[L0B_MAXSIG];
+static int l0b_nsg;
+static int l0b_state; /* 0 not tried, 1 bound, -1 failed */
+static unsigned long *l0b_got; static long l0b_ngot, l0b_gotcap, l0b_textn, l0b_datan; static int l0b_inits;
+static const char *l0b_cn[16]; static unsigned long l0b_ca[16]; static int l0b_ncom; static unsigned char *l0b_cpool;
+static char *l0b_blk[1024];
+
+static int l0b_cmp(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a != *b; }
+static long l0b_al(long v, long a) { if (a < 1) a = 1; return (v + a - 1) / a * a; }
+static int l0b_fail(char *why, long cap, const char *m, const char *d) { if (why && cap > 0) tx_snprintf(why, cap, "%s%s%s", m, d ? " " : "", d ? d : ""); return 1; }
+
+void *l0b_global(const char *name) {
+    int i; long j;
+    if (l0b_state <= 0) return 0;
+    for (i = 0; i < L0B_NOBJ; i++) for (j = 1; j < l0b_ob[i].nsym; j++) {
+        l0b_sm *s = &l0b_ob[i].sym[j];
+        if ((s->info >> 4) == 1 && s->shndx && s->shndx < 0xff00 && !l0b_cmp(l0b_ob[i].str + s->name, name)) return (void *)(l0b_ob[i].base[s->shndx] + s->value);
+    }
+    return 0;
+}
+static void *l0b_glob0(const char *name) { int st = l0b_state; void *r; l0b_state = 1; r = l0b_global(name); l0b_state = st; return r; }
+void *l0b_in(int i, const char *name) {
+    long j;
+    if (l0b_state <= 0 || i < 0 || i >= L0B_NOBJ) return 0;
+    for (j = 1; j < l0b_ob[i].nsym; j++) { l0b_sm *s = &l0b_ob[i].sym[j]; if (s->shndx && s->shndx < 0xff00 && !l0b_cmp(l0b_ob[i].str + s->name, name)) return (void *)(l0b_ob[i].base[s->shndx] + s->value); }
+    return 0;
+}
+int l0b_sig(const char *name, int *np, int *va) {
+    int k;
+    for (k = 0; k < l0b_nsg; k++) if (!l0b_cmp(l0b_sgt[k].name, name)) { if (np) *np = l0b_sgt[k].np; if (va) *va = l0b_sgt[k].va; return 0; }
+    return 1;
+}
+void l0b_stats(long *text, long *data, long *got, int *inits) { if (text) *text = l0b_textn; if (data) *data = l0b_datan; if (got) *got = l0b_ngot; if (inits) *inits = l0b_inits; }
+static unsigned long l0b_com(const char *name, unsigned long size, int *bad) {
+    int k;
+    for (k = 0; k < l0b_ncom; k++) if (!l0b_cmp(l0b_cn[k], name)) return l0b_ca[k];
+    if (l0b_ncom >= 16 || size > 64) { (*bad)++; return 0; }
+    l0b_cn[l0b_ncom] = name; l0b_ca[l0b_ncom] = (unsigned long)(l0b_cpool + l0b_ncom * 64); return l0b_ca[l0b_ncom++];
+}
+static unsigned long l0b_symaddr(int i, long j, int *bad, const char **miss) {
+    l0b_sm *s = &l0b_ob[i].sym[j]; void *g;
+    if (s->shndx == 0xfff2) return l0b_com(l0b_ob[i].str + s->name, s->size, bad);
+    if (s->shndx == 0xfff1) return s->value;
+    if (s->shndx && s->shndx < 0xff00) return l0b_ob[i].base[s->shndx] + s->value;
+    g = l0b_glob0(l0b_ob[i].str + s->name);
+    if (!g && (s->info >> 4) == 2) return 0; /* weak undefined: absent in a library mapping */
+    if (!g) { (*bad)++; *miss = l0b_ob[i].str + s->name; }
+    return (unsigned long)g;
+}
+/* load DIR/l0.sig without mapping anything (no library code runs); returns the row count, -1 when unreadable */
+int l0b_sigload(const char *dir) {
+    char p[1024]; unsigned char *b = 0; int64_t n = 0; long i = 0;
+    l0b_nsg = 0;
+    if (!dir || !dir[0]) return -1;
+    tx_snprintf(p, sizeof p, "%s/l0.sig", dir);
+    if (sy_read_file(p, &b, &n, 1 << 24)) return -1;
+    while (i < n && l0b_nsg < L0B_MAXSIG) {
+        long k = 0; int np = 0, va = 0;
+        while (i < n && b[i] != '\t' && b[i] != '\n') { if (k < 63) l0b_sgt[l0b_nsg].name[k++] = (char)b[i]; i++; }
+        l0b_sgt[l0b_nsg].name[k] = 0;
+        if (i < n && b[i] == '\t') { i++; while (i < n && b[i] >= '0' && b[i] <= '9') np = np * 10 + (b[i++] - '0'); }
+        if (i < n && b[i] == '\t') { i++; va = i < n && b[i] == '1'; }
+        while (i < n && b[i] != '\n') i++;
+        i++;
+        if (k) { l0b_sgt[l0b_nsg].np = np; l0b_sgt[l0b_nsg].va = va; l0b_nsg++; }
+    }
+    mm_free(b);
+    return l0b_nsg;
+}
+int l0b_bind(const char *dir, int argc, char **argv, char **envp, char *why, long whycap) {
+    char p[1024]; long textn = 0, datan = 0, ngp = 0, rcap, rt, rd; int i, s, bad = 0; void *m = 0; unsigned char *rg; const char *miss = 0;
+    if (l0b_state) return l0b_state > 0 ? 0 : l0b_fail(why, whycap, "l0bind: earlier bind failed", 0);
+    l0b_state = -1;
+    if (!dir || !dir[0]) return l0b_fail(why, whycap, "l0bind: no directory", 0);
+    for (i = 0; i < L0B_NOBJ; i++) {
+        int64_t n = 0;
+        tx_snprintf(p, sizeof p, "%s/%s.o", dir, l0b_on[i]);
+        if (sy_read_file(p, &l0b_ob[i].b, &n, 1 << 26)) return l0b_fail(why, whycap, "l0bind: missing", p);
+        l0b_ob[i].eh = (l0b_eh *)l0b_ob[i].b;
+        if (n < 64 || l0b_ob[i].b[0] != 0x7f || l0b_ob[i].eh->type != 1 || l0b_ob[i].eh->mach != 62 || l0b_ob[i].eh->shn > 512) return l0b_fail(why, whycap, "l0bind: not an x86_64 REL object", p);
+        l0b_ob[i].sh = (l0b_sh *)(l0b_ob[i].b + l0b_ob[i].eh->shoff);
+        for (s = 0; s < l0b_ob[i].eh->shn; s++) {
+            l0b_sh *h = &l0b_ob[i].sh[s]; unsigned long k;
+            l0b_ob[i].base[s] = 0;
+            if (h->type == 2) { l0b_ob[i].sym = (l0b_sm *)(l0b_ob[i].b + h->off); l0b_ob[i].nsym = (long)(h->size / sizeof(l0b_sm)); l0b_ob[i].str = (const char *)(l0b_ob[i].b + l0b_ob[i].sh[h->link].off); }
+            if (h->type == 4) for (k = 0; k < h->size / sizeof(l0b_ra); k++) if ((((l0b_ra *)(l0b_ob[i].b + h->off))[k].info & 0xffffffff) == 9) ngp++;
+            if (!(h->flags & 2)) continue;
+            if (h->flags & 4) textn = l0b_al(textn, (long)h->align) + (long)h->size; else datan = l0b_al(datan, (long)h->align) + (long)h->size;
+        }
+    }
+    textn = l0b_al(textn, 4096); rcap = textn + l0b_al(datan + 64 + ngp * 8 + 16 * 64, 4096);
+    /* invariant for PC32/PLT32/GOTPCREL: text, data, GOT and common pool share one mapping, so every
+       displacement between them is below rcap; rcap < 2^31 keeps those in int32 (checked per relocation too) */
+    if (rcap >= 2147483647L) return l0b_fail(why, whycap, "l0bind: mapping too large for 32-bit displacements", 0);
+    if (sy_map_none(&m, rcap) || sy_protect_rw(m, rcap)) return l0b_fail(why, whycap, "l0bind: map failed", 0);
+    rg = m; rt = 0; rd = textn;
+    for (i = 0; i < L0B_NOBJ; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
+        l0b_sh *h = &l0b_ob[i].sh[s]; long *cur; unsigned long k;
+        if (!(h->flags & 2)) continue;
+        cur = (h->flags & 4) ? &rt : &rd; *cur = l0b_al(*cur, (long)h->align);
+        l0b_ob[i].base[s] = (unsigned long)(rg + *cur);
+        if (h->type != 8) for (k = 0; k < h->size; k++) rg[*cur + (long)k] = l0b_ob[i].b[h->off + k];
+        *cur += (long)h->size;
+    }
+    rd = l0b_al(rd, 8); l0b_got = (unsigned long *)(rg + rd); l0b_gotcap = ngp; l0b_ngot = 0; l0b_cpool = rg + rd + ngp * 8; l0b_cpool += (64 - ((unsigned long)l0b_cpool & 63)) & 63;
+    for (i = 0; i < L0B_NOBJ; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
+        l0b_sh *h = &l0b_ob[i].sh[s]; l0b_ra *r; unsigned long k;
+        if (h->type != 4 || h->info >= 512 || !l0b_ob[i].base[h->info]) continue;
+        r = (l0b_ra *)(l0b_ob[i].b + h->off);
+        for (k = 0; k < h->size / sizeof(l0b_ra); k++) {
+            unsigned long Pp = l0b_ob[i].base[h->info] + r[k].off; unsigned type = (unsigned)(r[k].info & 0xffffffff); long j = (long)(r[k].info >> 32);
+            unsigned long Sv = l0b_symaddr(i, j, &bad, &miss); long A = r[k].add; long v;
+            if (type == 1) *(unsigned long *)Pp = Sv + (unsigned long)A;
+            else if (type == 2 || type == 4) { v = (long)(Sv + (unsigned long)A - Pp); if (v != (int)v) bad++; else *(int *)Pp = (int)v; }
+            /* 32S: reachable only for absolute references, which -funit objects do not emit today (they address
+               through PC32/GOTPCREL); the mapping is above 2^31, so a real 32S would hit the overflow branch and
+               fail the bind (bad++) rather than write a truncated address. No fixture: no L0 object carries one. */
+            else if (type == 11) { v = (long)(Sv + (unsigned long)A); if (v != (int)v) bad++; else *(int *)Pp = (int)v; }
+            else if (type == 9) { if (l0b_ngot >= l0b_gotcap) { bad++; continue; } l0b_got[l0b_ngot] = Sv; v = (long)((unsigned long)&l0b_got[l0b_ngot] + (unsigned long)A - Pp); l0b_ngot++; if (v != (int)v) bad++; else *(int *)Pp = (int)v; }
+            else bad++;
+        }
+    }
+    if (bad) return l0b_fail(why, whycap, "l0bind: relocation failed", miss);
+    if (sy_protect_rx(rg, textn)) return l0b_fail(why, whycap, "l0bind: protect failed", 0);
+    /* what _start would do: argv..., 0, envp..., 0 in the common _unisa_proc_argc/_argv slots before any .init_array */
+    {
+        int k, c = argc < 256 ? argc : 256, ne = 0; unsigned long *pa, *pv;
+        for (k = 0; k < c; k++) l0b_blk[k] = argv[k];
+        l0b_blk[c] = 0;
+        while (envp && envp[ne] && c + 2 + ne < 1023) { l0b_blk[c + 1 + ne] = envp[ne]; ne++; }
+        l0b_blk[c + 1 + ne] = 0;
+        pa = (unsigned long *)l0b_com("_unisa_proc_argc", 8, &bad); pv = (unsigned long *)l0b_com("_unisa_proc_argv", 8, &bad);
+        if (bad) return l0b_fail(why, whycap, "l0bind: proc slots", 0);
+        *pa = (unsigned long)c; *pv = (unsigned long)l0b_blk;
+    }
+    l0b_state = 1; l0b_textn = textn; l0b_datan = datan; l0b_inits = 0;
+    l0b_sigload(dir);
+    for (i = 0; i < L0B_NOBJ; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
+        l0b_sh *h = &l0b_ob[i].sh[s]; unsigned long k;
+        if (h->type != 14 || !l0b_ob[i].base[s]) continue;
+        for (k = 0; k < h->size / 8; k++) { l0b_fn fp = ((l0b_fn *)l0b_ob[i].base[s])[k]; if (fp) { fp(); l0b_inits++; } }
+    }
+    return 0;
+}
+/* 0 flushed through l0_lib_fini, 1 through the io unit's local flush, -1 nothing bound */
+int l0b_fini(void) {
+    l0b_fn f;
+    if (l0b_state <= 0) return -1;
+    f = (l0b_fn)l0b_global("l0_lib_fini");
+    if (f) { f(); return 0; }
+    f = (l0b_fn)l0b_in(2, "_u_st_flushall");
+    if (f) { f(); return 1; }
+    return -1;
+}
