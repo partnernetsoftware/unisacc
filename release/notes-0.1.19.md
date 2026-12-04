@@ -1,6 +1,6 @@
 # unisacc v0.1.19 release notes
 
-Final strict fold of the frozen candidate: 958 batches, of which 937 have a recorded run (932 PASS, 5 known failures) and 21 have no producer and were never run. Two batches passed only on a retry. Candidate cross-platform CI (candidate-native) had not run when this text was written.
+Final strict fold of the frozen candidate: 965 batches, of which 944 have a recorded run (942 PASS, 2 known failures) and 21 have no producer and were never run. Two batches passed only on a retry. Candidate cross-platform CI (candidate-native) had not run when this text was written.
 
 This release is about build speed and the development fast path and adds no new capability. Product output bytes are intended to stay unchanged, with one stated exception (strdup, below). No speed claim is made about the frozen candidate: no timing comparison was measured on it.
 
@@ -10,21 +10,23 @@ This release is about build speed and the development fast path and adds no new 
 | --- | --- |
 | Version | 0.1.19 (tag v0.1.19) |
 | Previous public release | 0.1.18, APE SHA256 `82e067514b9d16cba7798c78b15e37af07bd23fae559b25670f7c74ef05f18d9` |
-| Freeze commit F | `a268a61e90c8979e7dde0ddb09002cdd36d0742b` |
+| Freeze commit F | `b21343498fae98b6824fc6775c1b161f5a04480f` |
 | Candidate APE SHA256 (unisacc.com) | `29b46f6a80d8f3accba928227e8f29486182952d109496125fc845e18cfd1eb5` |
 | Candidate APE size (bytes) | 10482820 |
 | Package SHA256 | `7f35514b36a67c416243bb4e98509218d06fba410ebe0a4d3dfba6b5513b7bfb` |
 
 ## Strict results
 
-- 958 batches: 932 PASS, 5 FAIL, 21 UNKNOWN with no producer. Failures and unknowns are not counted as passes.
-- Failures, with counts as recorded by the batch runner: `unit-boundary` 7/2, `realprog` 3/0, `devfast` 44/13, `devfast-pg` 3/2, `devbatch` 0/0 (the runner parsed no count; the batch log shows 8 of 9 checks failed).
+- 965 batches: 942 PASS, 2 FAIL, 21 UNKNOWN with no producer. Failures and unknowns are not counted as passes.
+- Failures, with counts as recorded by the batch runner: `unit-boundary` 7/2 and `realprog` 3/0, the same counts as in 0.1.18.
 - The 21 batches without a producer are the same ids as in 0.1.18: `cx0-e2`, `ri-capture`, `ri-consumers`, `ri-standalone`, `ri-flow-e3-empty`, `ri-flow-e3-absent`, `ri-flow-e3-missing`, `ri-flow-e3-to-lower`, `p3-library-members`, `p3-library-members-cxcodec`, `p3-library-api`, `stream-e4-io-cc`, `stream-prune-io-cc`, `stream-e4-o1`, `stream-prune-library`, `p3-library-members-cxruntime`, `cx-model-decode`, `illegal-action`, `run-comm`, `link-sourceless-tu`, `unipp2-reference`.
 - `check-gen-all-pass` and `check-gen-all-ready` returned no result on the first attempt (UNKNOWN, rc 3) and passed on a retry; the first attempts remain in the strict evidence.
+- The developer-tool batches `devfast` (all shards), `devfast-pg`, `devbatch`, `devbatch-launcher-material` and `bad-package` (18 batches) each passed a separate qualification run on this candidate before the strict run.
+- An earlier freeze point of this version failed `devfast`, `devfast-pg` and `devbatch`; the fixes changed developer tools and tests only, and the candidate APE bytes are identical.
 
 ## Candidate QA
 
-`as-limit` (7 assertions), `runcache-root` (44), `install-ape` (111) and `install-ape-split2` (48) passed on the candidate APE. `cx-resolver` ran three times: the first run FAILED the assertion `run-hot-dir-within-1.2x` (ratio 1.222, loaded host), the second passed (ratio 1.000) and the third passed. All three results are kept.
+`as-limit`, `runcache-root`, `cx-resolver`, `install-ape` and `install-ape-split2` passed on the candidate APE, one run each. At the earlier freeze point, on the same APE bytes, `cx-resolver` failed once on the timing assertion `run-hot-dir-within-1.2x` (ratio 1.222, loaded host) and then passed twice.
 
 ## What changed
 
@@ -36,7 +38,6 @@ This release is about build speed and the development fast path and adds no new 
 
 ## Known gaps
 
-- `devfast`, `devfast-pg` and `devbatch` are new developer-tool checks that failed under the release harness environment. They did not pass. A later fix, not part of this release, was run by hand in a simulated environment (not the release harness) with devfast 57/0, devfast-pg 5/0 and devbatch 9/0. These three checks exercise developer tooling; the released compiler binary is not affected by that later fix.
 - `unit-boundary` 7/2: builds with 255 and 256 sources are refused with `malformed unit frame`. The failing assertions are the same as in 0.1.18.
 - cJSON compilation (`realprog` 3/0): `cJSON.c:234:32: error: comparison of distinct pointer types`, the same message as in 0.1.18.
 - 21 batches have no producer, were never run and are not counted as passes.
@@ -51,7 +52,7 @@ This release is about build speed and the development fast path and adds no new 
 
 ## Platform checks
 
-The `native-kernel-ci` workflow, run 47250256712, succeeded on all six host cells (lnx, osx and win, each x86_64 and arm64). This covers the native-kernel evidence only and is not a substitute for the candidate CI recorded in the evidence files, nor `.cx` compile evidence for Windows.
+The `native-kernel-ci` workflow, run 47263892748, run against the candidate APE and commit F, succeeded on all six host cells (lnx, osx and win, each x86_64 and arm64). This covers the native-kernel evidence only and is not a substitute for the candidate CI recorded in the evidence files, nor `.cx` compile evidence for Windows.
 
 ## Recovery
 
