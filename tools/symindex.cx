@@ -516,6 +516,38 @@ static void load_shard(int e) {
 }
 
 /* ---------- the file set ---------- */
+/* "\nMIRROR_PATH/MIRROR_RELATIVE\n" for every manifest row of build/ext-package-files/PACKAGE.tsv (packages and
+   their mirror_path from build/ext-package-pins.tsv): only these ignored copies are package files */
+static long tsv_field(const char *s, long n, int idx, long *len) {
+    long i = 0, st = 0; int f = 0;
+    for (; i <= n; i++) if (i == n || s[i] == '\t') { if (f == idx) { *len = i - st; return st; } f++; st = i + 1; }
+    return -1;
+}
+static void manifest_keys(Buf *k) {
+    size_t pn = 0, fn; char *pins = cx_read("build/ext-package-pins.tsv", &pn); long i = 0; int first = 1;
+    if (!pins) die2("cannot read", "build/ext-package-pins.tsv");
+    put(k, "\n", 1);
+    while (i < (long)pn) {
+        long ln = tx_chr(pins + i, (long)pn - i, '\n'), pl, ml, ps, ms; char path[4200], *mf; long j = 0, fl, rs, rl; int hdr = first;
+        if (ln < 0) ln = (long)pn - i;
+        first = 0;
+        ps = tsv_field(pins + i, ln, 0, &pl); ms = tsv_field(pins + i, ln, 4, &ml);
+        if (!hdr && ln > 0 && ps >= 0 && ms >= 0) {
+            if (cx_fmt(path, sizeof path, "build/ext-package-files/%.*s.tsv", (int)pl, pins + i + ps)) die("package manifest path");
+            mf = cx_read(path, &fn);
+            if (!mf) die2("cannot read", path);
+            while (j < (long)fn) {
+                long mln = tx_chr(mf + j, (long)fn - j, '\n'); if (mln < 0) mln = (long)fn - j;
+                rs = tsv_field(mf + j, mln, 1, &rl);
+                if (j > 0 && rs >= 0 && rl > 0) { put(k, pins + i + ms, ml); put(k, "/", 1); put(k, mf + j + rs, rl); put(k, "\n", 1); }
+                j += mln + 1; (void)fl;
+            }
+            mm_free(mf);
+        }
+        i += ln + 1;
+    }
+    mm_free(pins);
+}
 static void set_tracked(void) {
     char *gv[] = {"git", "ls-files", "-s", "-z", "--", "*.cx", 0}, chunk[65536]; int ofd, pid; long r, at = 0;
     Buf list = {0, 0, 0};
@@ -536,14 +568,18 @@ static void set_tracked(void) {
     mm_free(list.p);
     /* std and ext packages are materialized ignored copies (not tracked): their definitions are part of the repo's
        .cx universe, so L0 calls are not misread as host calls */
-    {   char *gi[] = {"git", "ls-files", "-o", "-i", "--exclude-standard", "-z", "--", "cx/*.cx", "ext/*.cx", 0}; Buf ig = {0, 0, 0}; long ia = 0;
+    {   char *gi[] = {"git", "ls-files", "-o", "-i", "--exclude-standard", "-z", "--", "cx/*.cx", "ext/*.cx", 0}; Buf ig = {0, 0, 0}, mk = {0, 0, 0}; long ia = 0;
         int ipid = px_spawn_spool(gi, 0, 0, &ofd, 0);
-        if (ipid >= 0) {
-            while ((r = sy_read(ofd, chunk, sizeof chunk)) > 0) put(&ig, chunk, r);
-            sy_close(ofd); sy_wait_status(ipid, 0, 0, 0, 0);
-            while (ia < ig.n) { char *e = ig.p + ia; long ln = tx_len(e, ig.n - ia); if (ln > 0) add_entry(e, 1); ia += ln + 1; }
+        if (ipid < 0) die("cannot run git ls-files for the materialized packages");
+        while ((r = sy_read(ofd, chunk, sizeof chunk)) > 0) put(&ig, chunk, r);
+        sy_close(ofd); sy_wait_status(ipid, 0, 0, 0, 0);
+        manifest_keys(&mk);
+        while (ia < ig.n) {
+            char *e = ig.p + ia, nd[4200]; long ln = tx_len(e, ig.n - ia);
+            if (ln > 0 && !cx_fmt(nd, sizeof nd, "\n%s\n", e) && tx_find(mk.p, mk.n, nd, tx_len(nd, sizeof nd)) >= 0) add_entry(e, 1);
+            ia += ln + 1;
         }
-        mm_free(ig.p);
+        mm_free(ig.p); mm_free(mk.p);
     }
 }
 static void set_list(const char *lp) {
