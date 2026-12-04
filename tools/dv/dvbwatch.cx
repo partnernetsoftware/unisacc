@@ -1,0 +1,371 @@
+#pragma cx module dvbwatch
+#pragma cx use sysx.processcore
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.inotify
+#pragma cx use sys.netpoll
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.sigwatch
+#pragma cx use sys.time
+#pragma cx use sysx.reaper
+#pragma cx use text.text
+
+/* One foreground coordinator. A generation (including selection) has its own
+   session; a later edit keeps the union of the unfinished paths. */
+enum { WB_PATHS = 256, WB_TICK = 20, WB_REFRESH = 1200, WB_INO_REFRESH = 4000, WB_CHUNK = 256, WB_LINE = 8192 };
+typedef struct { char *path; sy_stat_t st; } WbFile;
+typedef struct { np_result list; WbFile *v; int n; } WbTree;
+typedef struct { int fd, cap; char **dirs; } WbNotify;
+typedef struct {
+    int (*run)(char **, int, long);
+    char *paths[WB_PATHS]; int n;
+    long hard;
+} WbWork;
+typedef struct { int pid, fd; int n; char line[WB_LINE]; } WbJob;
+
+static int wb_record(const char *status, int generation, const char *detail, long ms) {
+    char line[WB_LINE];
+    if (cx_fmt(line, sizeof line, "DEV_WATCH\tscope=dev-devfast\tstatus=%s\tgeneration=%d\t%s\tat_ms=%ld\n",
+               status, generation, detail, ms)) return -1;
+    return sy_write_all(1, line, strlen(line));
+}
+static int wb_cmp(const void *a, const void *b) {
+    return strcmp(((const WbFile *)a)->path, ((const WbFile *)b)->path);
+}
+static void wb_free(WbTree *t) { pc_free(&t->list); mm_free(t->v); }
+static int wb_list(WbTree *t, long end) {
+    char *args[] = {"git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", 0};
+    char why[256]; int count = 0, secs = (int)((end - sy_now_ms()) / 1000);
+    if (secs < 1 || pc_run(args, 0, 0, secs > 2 ? 2 : secs, &t->list, why, sizeof why, 0) || t->list.rc) return -1;
+    for (long i = 0; i < t->list.outn; i++) if (!t->list.out[i]) count++;
+    if (!count || t->list.out[t->list.outn - 1] || !(t->v = mm_zalloc(count * sizeof *t->v))) return -1;
+    for (long i = 0; i < t->list.outn;) {
+        char *p = t->list.out + i;
+        long n = strlen(p);
+        if (!n || strchr(p, '\t') || strchr(p, '\n') || strchr(p, '\r')) return -1;
+        t->v[t->n++].path = p; i += n + 1;
+    }
+    qsort(t->v, t->n, sizeof *t->v, wb_cmp);
+    int next = 0;
+    for (int i = 0; i < t->n; i++)
+        if (!next || strcmp(t->v[next - 1].path, t->v[i].path)) t->v[next++] = t->v[i];
+    t->n = next;
+    return 0;
+}
+static void wb_clear(WbWork *w) {
+    for (int i = 0; i < w->n; i++) mm_free(w->paths[i]);
+    w->n = 0;
+}
+static int wb_queue(WbWork *w, const char *path, int *changes) {
+    (*changes)++;
+    for (int i = 0; i < w->n; i++) if (tx_eqz(w->paths[i], path)) return 0;
+    if (w->n == WB_PATHS || !(w->paths[w->n] = strdup(path))) return -1;
+    w->n++;
+    if (sy_env("DEVBATCH_TRACE_WATCH")) {
+        sy_printf("DEV_WATCH_CHANGE\tscope=dev-devfast\tpath=%s\n", path);
+        fflush(stdout);
+    }
+    return 0;
+}
+static int wb_same(const sy_stat_t *a, const sy_stat_t *b) {
+    return a->kind == b->kind && (!a->kind || (a->dev == b->dev && a->ino == b->ino &&
+           a->mtime_ns == b->mtime_ns && a->ctime_ns == b->ctime_ns && a->size == b->size));
+}
+static int wb_same_paths(const WbTree *a, const WbTree *b) {
+    if (a->n != b->n) return 0;
+    for (int i = 0; i < a->n; i++) if (!tx_eqz(a->v[i].path, b->v[i].path)) return 0;
+    return 1;
+}
+static int wb_output(WbJob *j, int generation, int finished);
+static int wb_scan(WbTree *tree, const WbTree *old, WbWork *w, int *changes,
+                   WbJob *job, int generation) {
+    int prev = 0;
+    for (int i = 0; i < tree->n; i++) {
+        /* Preserve a complete scan for change coalescing, but do not hold
+           ready verdicts behind thousands of unrelated stat calls. */
+        if (job && job->pid && !*changes && i % WB_CHUNK == WB_CHUNK - 1 &&
+            wb_output(job, generation, 0)) return -1;
+        WbFile *f = tree->v + i;
+        sy_stat_t st = {0}, absent = {0};
+        const sy_stat_t *before = &f->st;
+        if (old) {
+            while (prev < old->n && strcmp(old->v[prev].path, f->path) < 0) {
+                WbFile *gone = old->v + prev++;
+                if (gone->st.kind && w && wb_queue(w, gone->path, changes)) return -1;
+            }
+            before = prev < old->n && tx_eqz(old->v[prev].path, f->path) ? &old->v[prev++].st : &absent;
+        }
+        int rc = sy_lstat(f->path, &st);
+        if (rc && rc != -ENOENT) return -1;
+        if (w && !wb_same(before, &st) && wb_queue(w, f->path, changes)) return -1;
+        f->st = st;
+    }
+    if (old && w) for (; prev < old->n; prev++)
+        if (old->v[prev].st.kind && wb_queue(w, old->v[prev].path, changes)) return -1;
+    return 0;
+}
+static void wb_notify_close(WbNotify *ev) {
+    if (ev->fd >= 0) sy_close(ev->fd);
+    for (int i = 0; i < ev->cap; i++) mm_free(ev->dirs[i]);
+    mm_free(ev->dirs); ev->fd = -1; ev->cap = 0; ev->dirs = 0;
+}
+static int wb_notify_dir(WbNotify *ev, const char *dir) {
+    int wd = sy_ino_add_dir(ev->fd, *dir ? dir : ".");
+    if (wd < 0 || wd >= 65536) return -1;
+    if (wd >= ev->cap) {
+        int cap = ev->cap ? ev->cap : 64;
+        while (cap <= wd) cap *= 2;
+        char **next = mm_grow(ev->dirs, cap * sizeof *next);
+        if (!next) return -1;
+        for (int i = ev->cap; i < cap; i++) next[i] = 0;
+        ev->dirs = next; ev->cap = cap;
+    }
+    if (ev->dirs[wd]) return tx_eqz(ev->dirs[wd], dir) ? 0 : -1;
+    ev->dirs[wd] = strdup(dir);
+    return ev->dirs[wd] ? 0 : -1;
+}
+static int wb_notify_open(WbNotify *ev, const WbTree *tree) {
+    WbNotify fresh = {sy_ino_open(), 0, 0};
+    if (fresh.fd < 0) return -1;
+    if (wb_notify_dir(&fresh, "")) goto fail;
+    char previous[4096] = {0};
+    for (int i = 0; i < tree->n; i++) {
+        const char *path = tree->v[i].path, *slash = strrchr(path, '/');
+        if (!slash) continue;
+        long n = slash - path;
+        if (n >= sizeof previous) goto fail;
+        if (tx_same(path, n, previous, strlen(previous))) continue;
+        char dir[4096];
+        if (tx_copy(dir, sizeof dir, path, n)) goto fail;
+        /* The lexicographic path list groups common parent prefixes. Install
+           all ancestors so that a new directory is discovered at its parent. */
+        char *p = dir;
+        for (;;) {
+            char *end = strchr(p, '/');
+            if (end) *end = 0;
+            sy_stat_t st;
+            int rc = sy_lstat(dir, &st);
+            if (rc == -ENOENT || (!rc && st.kind != 'd')) break;
+            if (rc || wb_notify_dir(&fresh, dir)) goto fail;
+            if (!end) break;
+            *end = '/'; p = end + 1;
+        }
+        if (tx_copy(previous, sizeof previous, path, n)) goto fail;
+    }
+    wb_notify_close(ev); *ev = fresh;
+    return 0;
+fail:
+    wb_notify_close(&fresh);
+    return -1;
+}
+static WbFile *wb_find(WbTree *tree, const char *path) {
+    WbFile key = {(char *)path, {0}};
+    return bsearch(&key, tree->v, tree->n, sizeof *tree->v, wb_cmp);
+}
+enum { WB_RELIST = 1, WB_REARM = 2, WB_OVERFLOW = 4 };
+static int wb_events(WbNotify *ev, WbTree *tree, WbWork *work, int *changes, int *refresh) {
+    char bytes[16384];
+    for (int reads = 0; reads < 8; reads++) {
+        long len = sy_read(ev->fd, bytes, sizeof bytes);
+        if (len == -EINTR) continue;
+        if (len == -EAGAIN) return 0;
+        if (len <= 0) return -1;
+        for (long pos = 0; pos < len;) {
+            sy_ino_event e;
+            if (len - pos < sizeof e) return -1;
+            memcpy(&e, bytes + pos, sizeof e); pos += sizeof e;
+            if (e.length > len - pos) return -1;
+            const char *name = bytes + pos; pos += e.length;
+            if (e.mask & SY_IN_OVERFLOW) { *refresh |= WB_OVERFLOW | WB_REARM | WB_RELIST; continue; }
+            if (e.mask & (SY_IN_IGNORED | SY_IN_MOVE_SELF | SY_IN_DELETE_SELF)) {
+                *refresh |= WB_REARM | WB_RELIST; continue;
+            }
+            if (!e.length || !memchr(name, 0, e.length) || e.wd < 0 || e.wd >= ev->cap || !ev->dirs[e.wd]) return -1;
+            const char *dir = ev->dirs[e.wd];
+            if (!*dir && tx_eqz(name, ".git")) continue;
+            char path[4096];
+            if (cx_fmt(path, sizeof path, "%s%s%s", dir, *dir ? "/" : "", name)) return -1;
+            if (e.mask & SY_IN_ISDIR) { *refresh |= WB_REARM | WB_RELIST; continue; }
+            WbFile *f = wb_find(tree, path);
+            sy_stat_t st = {0};
+            int rc = sy_lstat(path, &st);
+            if (rc && rc != -ENOENT) return -1;
+            if (!f) {
+                if (!rc) *refresh |= WB_RELIST;
+            } else if (!wb_same(&f->st, &st)) {
+                if (wb_queue(work, f->path, changes)) return -1;
+                f->st = st;
+            }
+        }
+    }
+    return 0;
+}
+
+static int wb_child(void *arg) {
+    WbWork *w = arg;
+    return w->run(w->paths, w->n, w->hard);
+}
+static void wb_residue_names(const char *report) {
+    while (*report) {
+        const char *key = report;
+        while (*report && *report != ' ') report++;
+        const char *start = strchr(key, '(');
+        if (start && start < report) {
+            char path[64];
+            unsigned char *name = 0;
+            int64_t n = 0;
+            if (!cx_fmt(path, sizeof path, "/proc/%.*s/comm", (int)(start - key), key)) {
+                int rc = sy_read_file(path, &name, &n, 256);
+                while (n > 0 && name[n - 1] == '\n') n--;
+                sy_printf("DEV_WATCH_RESIDUE\tscope=dev-devfast\tidentity=%.*s\tcomm=%.*s\trc=%d\n",
+                          (int)(report - key), key, (int)n, name ? (char *)name : "", rc);
+                mm_free(name);
+            }
+        }
+        if (*report) report++;
+    }
+}
+static int wb_cancel(WbJob *j) {
+    char report[512] = {0};
+    int rc = rp_kill_tree(j->pid, 1000, 0, 0, report, sizeof report);
+    if (rc) {
+        sy_printf("DEV_WATCH_REAP\tscope=dev-devfast\tpid=%d\trc=%d\tlive=%s\n", j->pid, rc, report);
+        if (rc > 0) wb_residue_names(report);
+        fflush(stdout);
+    }
+    if (rc < 0) {
+        sy_kill(-j->pid); sy_kill(j->pid);
+        (void)sy_wait_status(j->pid, 0, 0, 0, 0);
+    }
+    while (sy_wait_any(1, 0, 0, 0) > 0);
+    sy_close(j->fd); j->pid = 0;
+    return rc ? -1 : 0;
+}
+static int wb_output(WbJob *j, int generation, int finished) {
+    for (int reads = 0; finished || reads < 8; reads++) {
+        long n = sy_read(j->fd, j->line + j->n, sizeof j->line - j->n);
+        if (n == -EINTR) continue;
+        if (n == -EAGAIN) return 0;
+        if (n <= 0) return n || j->n ? -1 : 0;
+        j->n += (int)n;
+        int at = 0;
+        for (int i = 0; i < j->n; i++) if (j->line[i] == '\n') {
+            char tail[128]; long now = sy_now_ms();
+            if (cx_fmt(tail, sizeof tail, "\tgeneration=%d\tprint_at_ms=%ld\n", generation, now) ||
+                sy_write_all(1, j->line + at, i - at) || sy_write_all(1, tail, strlen(tail))) return -1;
+            at = i + 1;
+        }
+        if (at) { j->n -= at; memmove(j->line, j->line + at, j->n); }
+        if (j->n == sizeof j->line) return -1;
+    }
+    return 0;
+}
+static int wb_lock(void) {
+    char *args[] = {"git", "rev-parse", "--absolute-git-dir", 0};
+    char path[4096], why[256]; np_result r = {0};
+    int tr = pc_run(args, 0, 0, 2, &r, why, sizeof why, 0);
+    int fd = -1;
+    if (!tr && !r.rc && r.outn > 1 && r.out[0] == '/' && r.out[r.outn - 1] == '\n' &&
+        !cx_fmt(path, sizeof path, "%.*s/devbatch-watch.lock", (int)r.outn - 1, r.out))
+        fd = sy_open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    pc_free(&r);
+    if (fd < 0) return -1;
+    int lk = sy_flock(fd, 2 | 4);
+    if (lk) { sy_close(fd); return lk == -EAGAIN ? -2 : -1; }
+    return fd;
+}
+
+int dvbw_run(void (*prepare)(long), int (*run)(char **, int, long), long hard, int idle) {
+    int lock = wb_lock(), generation = 0, rc = 2;
+    if (lock < 0) {
+        wb_record("REFUSE", 0, lock == -2 ? "reason=already-watching" : "reason=watch-lock", sy_now_ms());
+        return 2;
+    }
+    WbTree tree = {0}; WbWork work = {0}; WbJob job = {0};
+    WbNotify events = {-1, 0, 0};
+    const char *why = "reason=watch-setup";
+    if (rp_subreaper() || sy_sig_watch(SIGTERM) || sy_sig_watch(SIGINT) || sy_sig_watch(SIGPIPE) ||
+        wb_list(&tree, hard)) goto done;
+    (void)wb_notify_open(&events, &tree);
+    if (wb_scan(&tree, 0, 0, 0, 0, 0)) goto done;
+    if (prepare) prepare(hard - 4000);
+    work.run = run; work.hard = hard - 1500;
+    long last = sy_now_ms(), refresh = last + (events.fd >= 0 ? WB_INO_REFRESH : WB_REFRESH);
+    if (wb_record("READY", 0, events.fd >= 0 ? "method=inotify" : "method=stat", last)) goto done;
+    rc = 0;
+    for (;;) {
+        long now = sy_now_ms(); int changes = 0;
+        if (now >= hard - 2500 || sy_sig_taken(SIGTERM) || sy_sig_taken(SIGINT) || (!job.pid && now - last >= idle)) {
+            why = now >= hard - 2500 ? "reason=deadline" : !job.pid && now - last >= idle ? "reason=idle" : "reason=signal";
+            break;
+        }
+        int refresh_events = 0;
+        if (events.fd >= 0 && wb_events(&events, &tree, &work, &changes, &refresh_events)) {
+            wb_notify_close(&events);
+            refresh_events = WB_RELIST;
+            if (wb_record("BACKEND", generation, "method=stat\treason=inotify-read", sy_now_ms())) { rc = 2; break; }
+        }
+        if (now >= refresh || refresh_events) {
+            if ((refresh_events & WB_OVERFLOW) && wb_record("RESCAN", generation, "reason=inotify-overflow", sy_now_ms())) {
+                rc = 2; break;
+            }
+            WbTree next = {0};
+            int err = wb_list(&next, hard);
+            int rearm = !err && ((refresh_events & WB_REARM) || !wb_same_paths(&tree, &next));
+            if (rearm && events.fd >= 0 && wb_notify_open(&events, &next)) {
+                wb_notify_close(&events);
+                if (wb_record("BACKEND", generation, "method=stat\treason=inotify-rearm", sy_now_ms())) err = 1;
+            }
+            if (!err) err = wb_scan(&next, &tree, &work, &changes, &job, generation);
+            if (err) { wb_free(&next); why = "reason=tree-refresh"; rc = 2; break; }
+            wb_free(&tree); tree = next;
+            refresh = sy_now_ms() + (events.fd >= 0 ? WB_INO_REFRESH : WB_REFRESH);
+        } else if (events.fd < 0 && wb_scan(&tree, 0, &work, &changes, &job, generation)) {
+            why = "reason=tree-scan"; rc = 2; break;
+        }
+        if (changes) {
+            last = sy_now_ms();
+            if (job.pid) {
+                if (wb_cancel(&job)) { why = "reason=cancel-residue"; rc = 2; break; }
+                if (wb_record("CANCELLED", generation, "reason=newer-edit", sy_now_ms())) { rc = 2; break; }
+            }
+            char detail[64];
+            cx_fmt(detail, sizeof detail, "paths=%d\tscan_ms=%ld", work.n, last - now);
+            if (wb_record("EDIT", ++generation, detail, last)) { rc = 2; break; }
+            int fds[2];
+            job.pid = sy_fork_session(wb_child, &work, fds); job.n = 0;
+            if (job.pid <= 0) { why = "reason=generation-spawn"; rc = 2; break; }
+            job.fd = fds[0]; sy_close(fds[1]);
+            if (sy_fd_nonblock(job.fd, 1)) { why = "reason=generation-pipe"; rc = 2; break; }
+        }
+        if (job.pid) {
+            int ex = 0, code = 0;
+            int waited = sy_wait_status(job.pid, 1, &ex, &code, 0);
+            if (wb_output(&job, generation, waited > 0) || waited < 0) {
+                if (waited) { sy_close(job.fd); job.pid = 0; }
+                why = "reason=generation-output"; rc = 2; break;
+            }
+            if (waited) {
+                sy_close(job.fd); job.pid = 0; wb_clear(&work);
+                if (wb_record("FINISHED", generation, !ex ? "reason=signal" : code == 2 ? "reason=selection-or-setup" :
+                              code == 3 ? "reason=unknown" : code ? "reason=batch-failed" : "reason=done", sy_now_ms())) {
+                    rc = 2; break;
+                }
+                last = sy_now_ms();
+            }
+        }
+        if (events.fd >= 0) {
+            int fds[] = {events.fd, SY_POLLIN, job.pid ? job.fd : -1, SY_POLLIN};
+            if (sy_sock_pollv(fds, 2, WB_TICK) < 0) sy_sleep_ms(WB_TICK);
+        } else sy_sleep_ms(WB_TICK);
+    }
+done:
+    if (job.pid > 0 && wb_cancel(&job)) { why = "reason=cancel-residue"; rc = 2; }
+    wb_notify_close(&events);
+    wb_record(rc ? "FAIL" : "STOP", generation, why, sy_now_ms());
+    wb_clear(&work); wb_free(&tree); sy_close(lock);
+    return rc;
+}

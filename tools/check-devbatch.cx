@@ -5,6 +5,7 @@
 #pragma cx use sys.fs
 #pragma cx use sys.io
 #pragma cx use sys.proc
+#pragma cx use sys.time
 #pragma cx use text.text
 
 static char root[4096], fx[4096], tool[4096], launcher[4096], child_pid[4096];
@@ -61,7 +62,16 @@ static const char rows[] = "id\timplementation\tlayer\tsource\tmode\tplatform\tb
     BROW("timeout", "fixture", "9", "timeout;{out}")
     BROW("placeholder", "fixture", "40", "pass;{candidate-root}")
     BROW("undefined", "undefined", "40", "-")
-    BROW("syntax", "syntax", "40", "-");
+    BROW("syntax", "syntax", "40", "-")
+    BROW("watch", "watch", "35", "-");
+
+static const char watch_pass[] = "int main(void) { puts(\"CHECK_FX\"); return 0; }\n";
+static const char watch_slow[] =
+    "#pragma cx use sys.env\n#pragma cx use sys.fs\n#pragma cx use sys.proc\n#pragma cx use sys.time\n"
+    "static int idle(void *p) { (void)p; sy_sleep_ms(20000); return 0; }\n"
+    "int main(void) { int fds[2]; char b[32]; int p = sy_fork_session(idle, 0, fds);\n"
+    " if (p < 1 || cx_fmt(b, sizeof b, \"%d\", p) || sy_write_file(sy_env(\"WATCH_FIXTURE_PID\"), b, strlen(b), 0600)) return 1;\n"
+    " sy_close(fds[0]); sy_close(fds[1]); sy_sleep_ms(20000); return 2; }\n";
 
 static int setup(void) {
     return node("tests", 0, 0) || node("tools", 0, "tools") || node("cx", 0, "cx") || node("ext", 0, "ext") ||
@@ -69,6 +79,7 @@ static int setup(void) {
            node("unisacc.com", 0, "unisacc.com") ||
            node("tests/undefined.cx", "extern int missing_devbatch_symbol(void);\nint main(void) { return missing_devbatch_symbol(); }\n", 0) ||
            node("tests/syntax.cx", "int main(void) { return 0 }\n", 0) ||
+           node("tests/watch.cx", watch_pass, 0) ||
            node("tests/fixture.cx", source, 0) || node("tests/batches.tsv", rows, 0) ||
            node("tests/coverage.tsv", "id\tlayer\timplementation\texpected_or_gap\tsource\ninterfaces.fixture\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttests/fixture.cx\n", 0);
 }
@@ -111,6 +122,130 @@ static int descendant_reaped(const np_result *r) {
     int pid = atoi((char *)text); free(text);
     return pid > 1 && sy_signal(pid, 0) == -ESRCH;
 }
+static char capture[32768];
+static int captured;
+static int wait_text(int fd, const char *needle, long end) {
+    while (sy_now_ms() < end) {
+        if (strstr(capture, needle)) return 1;
+        if (captured + 1 == sizeof capture) return 0;
+        long n = sy_read(fd, capture + captured, sizeof capture - 1 - captured);
+        if (n > 0) { captured += (int)n; capture[captured] = 0; }
+        else if (!n) return 0;
+        else if (n == -EAGAIN) sy_sleep_ms(10);
+        else if (n != -EINTR) return 0;
+    }
+    return 0;
+}
+static int exec_watch(void *p) { execvp(((char **)p)[0], p); return 127; }
+static int copy_runner(void) {
+    unsigned char *b = 0; int64_t n = 0;
+    int rc = sy_read_file("tests/run-batch.cx", &b, &n, 1 << 20);
+    if (!rc) { char dst[4096];
+        rc = cx_fmt(dst, sizeof dst, "%s/tests/run-batch.cx", fx) || sy_write_file(dst, b, n, 0600);
+    }
+    free(b); return rc;
+}
+static int fake_compile_gate(void) {
+    if (node(".git/watch-product", 0, 0) ||
+        node(".git/watch-product/cx.sh", "#!/bin/sh\nexec sh \"$WATCH_REAL_PRODUCT/cx.sh\" \"$@\"\n", 0) ||
+        node(".git/watch-product/devfast", "#!/bin/sh\n"
+             "if [ -e .git/hold-compile ]; then printf '%s' \"$$\" >.git/compile-pid; exec sleep 20; fi\n"
+             "exec \"$WATCH_REAL_PRODUCT/devfast\" \"$@\"\n", 0)) return -1;
+    return sy_chmod(".git/watch-product/devfast", 0700);
+}
+static int queue_overflow(int p) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file("/proc/sys/fs/inotify/max_queued_events", &b, &n, 32)) return -1;
+    int limit = atoi((char *)b); free(b);
+    if (limit < 1 || limit > 65536 || sy_signal(p, SIGSTOP)) return -1;
+    int rc = node("tests/.swap-a", "noise", 0);
+    for (int i = 0; !rc && i <= limit; i++)
+        rc = sy_rename(i % 2 ? "tests/.swap-b" : "tests/.swap-a", i % 2 ? "tests/.swap-a" : "tests/.swap-b");
+    (void)sy_unlink("tests/.swap-a"); (void)sy_unlink("tests/.swap-b");
+    if (!rc) rc = node("tests/watch.cx", "int main(void) { puts(\"CHECK_FX\"); return 0; } /* overflow */\n", 0);
+    int resumed = sy_signal(p, SIGCONT);
+    return rc || resumed ? -1 : 0;
+}
+
+static void watch_checks(void) {
+    char cache[4096], pidpath[4096], watchpath[4096], why[256], real_product[4096], watch_product[4096];
+    char *git[] = {"git", "init", "-q", 0};
+    np_result r = {0};
+    if (copy_runner() || node("exec", 0, "exec") ||
+        node(".gitignore", ".swap-*\n", 0) ||
+        cx_fmt(cache, sizeof cache, "DEVBATCH_CACHE=%s/.git/objcache", fx) ||
+        cx_fmt(pidpath, sizeof pidpath, "WATCH_FIXTURE_PID=%s/.git/descendant", fx) ||
+        cx_fmt(watchpath, sizeof watchpath, "%s/tests/watch.cx", fx) ||
+        cx_fmt(real_product, sizeof real_product, "WATCH_REAL_PRODUCT=%s", prod) ||
+        cx_fmt(watch_product, sizeof watch_product, "%s/.git/watch-product", fx) ||
+        np_run(git, fx, 0, 2, &r, why, sizeof why) || r.rc || chdir(fx) || fake_compile_gate()) {
+        check(0, "watch-fixture-setup"); np_free(&r); return;
+    }
+    np_free(&r);
+    char *a[24]; int k = 0;
+    a[k++] = "/usr/bin/env"; a[k++] = "-u"; a[k++] = "UNISACC_TABLES"; a[k++] = cache; a[k++] = pidpath;
+    a[k++] = real_product;
+    if (sy_env("CHECK_DEVBATCH_RUNNER")) a[k++] = tool;
+    else { a[k++] = "sh"; a[k++] = launcher; a[k++] = tool; a[k++] = "--"; }
+    a[k++] = "--product"; a[k++] = watch_product; a[k++] = "--watch";
+    a[k++] = "--idle"; a[k++] = "15"; a[k++] = "--ttl"; a[k++] = "43"; a[k] = 0;
+    int fds[2], p = sy_fork_session(exec_watch, a, fds);
+    if (p <= 0) { check(0, "watch-spawn"); return; }
+    sy_close(fds[1]);
+    long end = sy_now_ms() + 39000;
+    if (sy_fd_nonblock(fds[0], 1) || !wait_text(fds[0], "method=inotify", end)) {
+        check(0, "watch-ready"); goto stop;
+    }
+    int tt = np_run(a, fx, 0, 5, &r, why, sizeof why);
+    check(!tt && r.rc == 2 && r.out && strstr(r.out, "reason=already-watching"), "watch-single-instance");
+    np_free(&r);
+    int unmapped = !node("unmapped.fixture", "after\n", 0) && wait_text(fds[0], "status=UNSELECTED", end) &&
+                   wait_text(fds[0], "status=FINISHED\tgeneration=1", end);
+    check(unmapped, "watch-new-untracked-unmapped");
+    if (!unmapped) goto stop;
+    int slow = !node("tests/watch.cx", watch_slow, 0) &&
+               wait_text(fds[0], "status=EDIT\tgeneration=2", end);
+    unsigned char *b = 0; int64_t n = 0;
+    if (slow) while (sy_now_ms() < end && sy_read_file(strchr(pidpath, '=') + 1, &b, &n, 31)) sy_sleep_ms(15);
+    int child = b ? atoi((char *)b) : 0; free(b);
+    int renamed = !node("tests/.swap-save", watch_pass, 0) && !sy_rename("tests/.swap-save", watchpath);
+    int cancelled = child > 1 && renamed &&
+                    wait_text(fds[0], "status=CANCELLED\tgeneration=2", end) && sy_signal(child, 0) == -ESRCH &&
+                    wait_text(fds[0], "status=FINISHED\tgeneration=3", end);
+    const char *pass = strstr(capture, "id=fx-watch\tstatus=PASS"), *cancel = strstr(capture, "status=CANCELLED\tgeneration=2");
+    check(cancelled && pass && pass > cancel, "watch-new-edit-reaps-and-reruns");
+    check(renamed && cancelled && !strstr(capture, ".swap-save"), "watch-editor-temp-rename-over");
+    if (!cancelled) goto stop;
+    int syntax = !node("tests/watch.cx", "int main(void) { return 0 }\n", 0) &&
+                 wait_text(fds[0], "status=FINISHED\tgeneration=4", end);
+    check(syntax && strstr(capture, "DEV_WATCH_DIAG") && strstr(capture, "watch.cx:"), "watch-shows-compiler-diagnostic");
+    if (!syntax) goto stop;
+    int deleted = !sy_unlink(watchpath) && wait_text(fds[0], "status=FINISHED\tgeneration=5", end);
+    const char *gen = strstr(capture, "status=EDIT\tgeneration=5");
+    check(deleted && gen && strstr(gen, "DEV_WATCH_MISSING\tscope=dev-devfast\tpath=tests/watch.cx") &&
+          !strstr(gen, "\tstatus=PASS\t"), "watch-deletion");
+    if (!deleted) goto stop;
+    int begun = !node(".git/hold-compile", "1\n", 0) && !node("tests/watch.cx", watch_pass, 0) &&
+                wait_text(fds[0], "status=EDIT\tgeneration=6", end);
+    b = 0;
+    if (begun) while (sy_now_ms() < end && sy_read_file(".git/compile-pid", &b, &n, 31)) sy_sleep_ms(10);
+    int compiler = b ? atoi((char *)b) : 0; free(b);
+    int replaced = compiler > 1 && !sy_unlink(".git/hold-compile") &&
+        !node("tests/watch.cx", "int main(void) { puts(\"CHECK_FX\"); return 0; } /* updated */\n", 0) &&
+        wait_text(fds[0], "status=CANCELLED\tgeneration=6", end) && sy_signal(compiler, 0) == -ESRCH &&
+        wait_text(fds[0], "status=FINISHED\tgeneration=7\treason=done", end);
+    check(replaced, "watch-edit-during-compile-reaps");
+    if (!replaced) goto stop;
+    int overflow = !queue_overflow(p) && wait_text(fds[0], "reason=inotify-overflow", end) &&
+                   wait_text(fds[0], "status=FINISHED\tgeneration=8\treason=done", end);
+    check(overflow, "watch-overflow-full-rescan");
+stop:
+    sy_signal(p, SIGTERM);
+    (void)wait_text(fds[0], "status=STOP", sy_now_ms() + 2000);
+    sy_close(fds[0]);
+    (void)sy_wait_status(p, 0, 0, 0, 0);
+    if (captured) sy_write_all(2, capture, captured);
+}
 int main(int argc, char **argv) {
     static char material[4096];
     prod = argc == 2 ? argv[1] : sy_env("DEVBATCH_PRODUCT");
@@ -152,6 +287,7 @@ int main(int argc, char **argv) {
     rc = run(syntax, 1, 50, &r);
     check(rc == 1 && verdict(&r, "syntax", "FAIL", "compile-refused", "\trc=2\tassertions=UNMEASURED\t"), "syntax-error-fails");
     np_free(&r);
+    watch_checks();
     if (failed) sy_eprintf("check-devbatch: fixture=%s\n", fx);
     sy_printf("CHECK_DEVBATCH\tchecks=%d\tfailed=%d\n", checks, failed);
     return failed ? 1 : 0;

@@ -78,6 +78,14 @@
   --no-product-inputs, a missing table or a header-only table give the old output bytes.
   --plan: list only; each AFFECTED row gains reason= (declared prefixes, model<-naming node, or via:file).
   Checked by tools/check-affected-product-inputs.cx. */
+
+/* --resident-select [--tier commit|daily|release] is list-only. Stdin frames
+   are select<NUL>PATH<NUL>...<NUL>, with an empty field closing the frame.
+   Use cold instead of select to bypass reuse. UNISACC_AFFECTED_REVERSE=1
+   opts in to validated reverse closure facts. Each reply ends with a
+   flushed AFFECTED_RESIDENT row. cold-required has no selection rows; the
+   caller must run ordinary --files selection. As with the CLI, a request
+   assumes its filesystem inputs are stable during selection. */
 #pragma cx use sys.fs
 #pragma cx use cxlib.limits
 #pragma cx use sys.proc
@@ -110,6 +118,7 @@
 #define MAXJOBS 8
 
 static int arena;
+static int resident_mode;
 static char root[4096];
 static const char *candidate_dir;
 static int native_requested, native_ready;
@@ -160,6 +169,188 @@ static Node node[MAXNODE];
 static int nnode, hslot[HASHN], epoch;
 
 static unsigned long hash(const char *s) { unsigned long h = 1469598103934665603UL; while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211UL; } return h; }
+
+/* Only reuse absence/presence of an edge, never an AFFECTED verdict. The
+ * ordinary mark/match loop still judges candidates and declaration rows. */
+#define RI_SLOTS 32768
+#ifndef RI_POST_LIMIT
+#define RI_POST_LIMIT (4L << 20)
+#endif
+#define RI_BUDGET (64L << 20)
+enum { RI_PATH, RI_STAT, RI_EXISTS, RI_SOURCE, RI_MANIFEST, RI_MODELS, RI_DECL };
+typedef struct {
+    const char *name, *value;
+    long size;
+    int kind, result;
+} RiWitness;
+typedef struct RiPost {
+    struct RiPost *next;
+    int owner;
+} RiPost;
+typedef struct {
+    const char *key, *given;
+    RiPost *file, *dir;
+} RiKey;
+static RiWitness *ri_witness[RI_SLOTS], *ri_check[RI_SLOTS];
+static RiKey *ri_key[RI_SLOTS];
+static int ri_owners[MAXBATCH], ri_slots[BKEY_CAP];
+static unsigned char ri_hits[MAXBATCH];
+static int ri_skipped;
+static int ri_enabled, ri_arena, ri_ready, ri_build, ri_watching, ri_use, ri_ncheck;
+static long ri_bytes, ri_posts;
+static const char *ri_reason;
+
+static void ri_discard(void) {
+    if (ri_arena) ar_drop(ri_arena);
+    memset(ri_witness, 0, sizeof ri_witness);
+    memset(ri_key, 0, sizeof ri_key);
+    ri_arena = ri_ready = ri_ncheck = 0;
+    ri_posts = ri_bytes = 0;
+}
+static void ri_fail(const char *reason) {
+    if (ri_build) { ri_reason = reason; ri_build = ri_watching = 0; }
+}
+static void *ri_alloc(long bytes) {
+    if (!ri_build) return 0;
+    if (bytes > RI_BUDGET - ri_bytes) { ri_fail("reverse-byte-capacity"); return 0; }
+    if (!ri_arena) ri_arena = ar_new(2 * RI_BUDGET);
+    void *p = ri_arena ? ar_alloc(ri_arena, bytes) : 0;
+    if (!p) { ri_fail("reverse-allocation"); return 0; }
+    ri_bytes += bytes;
+    return p;
+}
+static const char *ri_copy(const char *s, long n) {
+    char *p = ri_alloc(n + 1);
+    if (p) { if (mm_copy(p, n + 1, s, n)) return 0; p[n] = 0; }
+    return p;
+}
+static int ri_equal(const RiWitness *w, int result, const char *value, long size) {
+    return w->result == result && w->size == size && (!size || !memcmp(w->value, value, (size_t)size));
+}
+static void ri_note(int kind, const char *name, int result, const char *value, long size) {
+    if (!ri_watching) return;
+    if (result < 0 && result != -ENOENT) { ri_fail("reverse-probe-error"); return; }
+    unsigned long h = hash(name) ^ (unsigned long)kind;
+    for (int k = 0; k < RI_SLOTS; k++) {
+        RiWitness **slot = &ri_witness[(h + k) & (RI_SLOTS - 1)], *w = *slot;
+        if (w) {
+            if (w->kind != kind || !tx_eqz(w->name, name)) continue;
+            if (!ri_equal(w, result, value, size)) ri_fail("reverse-unstable-input");
+            return;
+        }
+        if (!(w = ri_alloc(sizeof *w))) return;
+        w->kind = kind; w->result = result; w->size = size;
+        w->name = ri_copy(name, strlen(name));
+        w->value = size ? ri_copy(value, size) : 0;
+        if (ri_build) { *slot = w; ri_check[ri_ncheck++] = w; }
+        return;
+    }
+    ri_fail("reverse-witness-capacity");
+}
+static void ri_use_probe(void *ctx, const char *path, int manifest, int exists, const char *body, long n) {
+    (void)ctx;
+    ri_note(manifest ? RI_MANIFEST : RI_EXISTS, path, exists, body, n);
+}
+static int ri_inside(const char *path) {
+    return tx_prefix(path, strlen(path), root, root_n) && path[root_n] == '/';
+}
+static const char *ri_validate(void) {
+    for (int i = 0; i < ri_ncheck; i++) {
+        RiWitness *w = ri_check[i];
+        if (w->kind == RI_PATH) {
+            char real[4096];
+            int rc = sy_realpath(w->name, real, sizeof real);
+            if (!ri_equal(w, rc < 0 ? rc : 0, real, rc < 0 ? 0 : (long)strlen(real))) return "reverse-path-changed";
+        } else if (w->kind == RI_STAT) {
+            sy_stat_t st;
+            int rc = sy_stat(w->name, &st);
+            if (w->result != (rc ? rc : st.kind)) return "reverse-kind-changed";
+        } else if (w->kind == RI_EXISTS) {
+            if (w->result != sy_exists(w->name)) return "reverse-existence-changed";
+        } else {
+            const char *reason = w->kind == RI_SOURCE ? "reverse-source-changed" :
+                w->kind == RI_MODELS ? "reverse-models-changed" :
+                w->kind == RI_DECL ? "reverse-declarations-changed" : "reverse-manifest-changed";
+            if ((w->kind == RI_MANIFEST || w->kind == RI_DECL) && w->result == 0) {
+                if (sy_exists(w->name) != 0) return reason;
+                continue;
+            }
+            if (sy_is_reg(w->name) != 1) return reason;
+            unsigned char *bytes = 0; int64_t n = 0;
+            int rc = sy_read_file(w->name, &bytes, &n, w->size ? w->size : 1);
+            int same = !rc && ri_equal(w, w->result, (const char *)bytes, n);
+            mm_free(bytes);
+            if (!same) return reason;
+        }
+    }
+    return 0;
+}
+static void ri_start(int force) {
+    ri_skipped = 0;
+    ri_use = ri_build = ri_watching = 0;
+    ri_reason = ri_enabled ? "reverse-forced-cold" : "reverse-disabled";
+    if (!ri_enabled) return;
+    if (force) { ri_discard(); return; }
+    ri_reason = ri_ready ? ri_validate() : "reverse-unprimed";
+    if (!ri_reason) { ri_use = 1; return; }
+    ri_discard();
+    ri_build = ri_watching = 1;
+}
+static RiKey *ri_find(const char *key, int create) {
+    unsigned long h = hash(key);
+    for (int k = 0; k < RI_SLOTS; k++) {
+        RiKey **slot = &ri_key[(h + k) & (RI_SLOTS - 1)], *r = *slot;
+        if (r) { if (tx_eqz(key, r->key)) return r; continue; }
+        if (!create || !(r = ri_alloc(sizeof *r))) return 0;
+        *r = (RiKey){0};
+        r->key = ri_copy(key, strlen(key));
+        if (!r->key) return 0;
+        return *slot = r;
+    }
+    if (create) ri_fail("reverse-key-capacity");
+    return 0;
+}
+static void ri_post(int ni, int owner, int dir) {
+    if (!ri_build) return;
+    if (ri_posts == RI_POST_LIMIT) { ri_fail("reverse-post-capacity"); return; }
+    RiKey *k = ri_find(node[ni].key, 1);
+    if (!k) return;
+    if (!k->given) k->given = ri_copy(node[ni].given, strlen(node[ni].given));
+    RiPost *p = ri_alloc(sizeof *p);
+    if (!p) return;
+    RiPost **head = dir ? &k->dir : &k->file;
+    *p = (RiPost){*head, owner}; *head = p;
+    ri_posts++;
+}
+static void ri_query(const int *changed, int nch) {
+    if (!ri_use) return;
+    memset(ri_hits, 0, sizeof ri_hits);
+    for (int i = 0; i < nch; i++) {
+        const Node *n = &node[changed[i]];
+        if (!ri_inside(n->key)) { ri_use = 0; ri_reason = "reverse-query-outside"; return; }
+        RiKey *r = ri_find(n->key, 0);
+        if (r && !tx_eqz(n->given, r->given)) { ri_use = 0; ri_reason = "reverse-query-spelling"; return; }
+        if (r) for (RiPost *p = r->file; p; p = p->next) ri_hits[p->owner] = 1;
+        char prefix[4096];
+        unsigned long h = 1469598103934665603UL;
+        for (int k = 0; n->key[k]; k++) {
+            if (k >= sizeof prefix - 1) { ri_use = 0; ri_reason = "reverse-query-path-bound"; return; }
+            if (n->key[k] == '/' && k >= root_n) {
+                prefix[k] = 0;
+                for (int j = 0; j < RI_SLOTS; j++) {
+                    r = ri_key[(h + j) & (RI_SLOTS - 1)];
+                    if (!r) break;
+                    if (tx_eqz(prefix, r->key)) {
+                        for (RiPost *p = r->dir; p; p = p->next) ri_hits[p->owner] = 1;
+                        break;
+                    }
+                }
+            }
+            prefix[k] = n->key[k];
+            h = (h ^ (unsigned char)prefix[k]) * 1099511628211UL;
+        }
+    }
+}
 static int lookup(const char *key, const char *given, int create) {
     unsigned long h = hash(key) & (HASHN - 1);
     long kl = tx_len(key, 8192);
@@ -204,8 +395,13 @@ static int path_node(const char *rel, int create) {
     else if (cx_fmt(abs, sizeof abs, "%s/%s", root, rel)) die("path too long");
     if (rel[0] == '/' && tx_prefix(rel, tx_len(rel, 8192), root, root_n) && rel[root_n] == '/') given = rel + root_n + 1;
     r = sy_realpath(abs, real, sizeof real);
+    if (ri_watching) {
+        if (!ri_inside(abs) || (r >= 0 && !ri_inside(real))) ri_fail("reverse-closure-outside");
+        else ri_note(RI_PATH, abs, r < 0 ? r : 0, real, r < 0 ? 0 : (long)strlen(real));
+    }
     if (r < 0 && r != -ENOENT && r != -ENOTDIR) fprintf(stderr, "NOTE\trealpath\t%s\terr=%d\n", rel, r);
     {   int ni = lookup(r >= 0 ? real : abs, given, create);
+        if (ri_watching && ni >= 0 && !tx_eqz(node[ni].given, given)) ri_fail("reverse-alias-order");
         if (create && rel[0] != '/') spell_put(rel, ni);
         return ni;
     }
@@ -223,6 +419,7 @@ static int model_count, *input_node, *input_model, input_count;
 static void load_models(void) {
     size_t n; char *s = cx_read("exec/pipeline/table-deps.tsv", &n); long at = 0;
     if (!s) die("cannot read table dependency projection");
+    ri_note(RI_MODELS, "exec/pipeline/table-deps.tsv", 0, s, (long)n);
     { long i, rows = 0;
       for (i = 0; i < (long)n; i++) if (s[i] == '\n') rows++;
       input_node = ar_alloc(arena, (rows + 1) * (long)sizeof *input_node);
@@ -282,7 +479,7 @@ static int is_pathc(int c) {
     if (!pathc_ready) { int k; for (k = 0; k < 256; k++) pathc_tab[k] = (unsigned char)is_pathc_slow(k); pathc_ready = 1; }
     return (unsigned)c < 256u ? pathc_tab[c] : 0;
 }
-static void add_tok(Node *N, const char *s, long n) {
+static void add_tok(Node *N, const char *s, long n, int mem) {
     long i = 0; int dot = 0, slash = 0;
     if (n >= 2 && s[0] == '.' && s[1] == '/') { s += 2; n -= 2; dot = 1; }
     while (n > 0 && s[0] == '/') { s++; n--; }
@@ -294,28 +491,32 @@ static void add_tok(Node *N, const char *s, long n) {
     }
     if (!slash && !dot) return;
     if (N->ntok == N->tokcap) {
-        int c = N->tokcap ? N->tokcap * 2 : 16; char **t = ar_alloc(arena, (long)c * (long)sizeof *t);
+        int c = N->tokcap ? N->tokcap * 2 : 16; char **t = ar_alloc(mem, (long)c * (long)sizeof *t);
         if (!t) die("out of memory");
         if (N->ntok && mm_copy(t, (long)c * (long)sizeof *t, N->tok, (long)N->ntok * (long)sizeof *t)) die("copy");
         N->tok = t; N->tokcap = c;
     }
-    N->tok[N->ntok++] = keep(s, n);
+    char *tok = ar_dup(mem, s, n);
+    if (!tok) die("out of memory");
+    N->tok[N->ntok++] = tok;
 }
-static void add_literal(Node *N, const char *s, long n) {
+static void add_literal(Node *N, const char *s, long n, int mem) {
     N->models |= model_token(s, n);
     long i = 0, a;
     while (i < n) {
         while (i < n && !is_pathc((unsigned char)s[i])) i++;
         a = i;
         while (i < n && is_pathc((unsigned char)s[i])) i++;
-        if (i > a) add_tok(N, s + a, i - a);
+        if (i > a) add_tok(N, s + a, i - a, mem);
     }
 }
 static void add_dep(int ni, const char *rel) {
     Node *N; int d, k;
     d = path_node(rel, 1);
     N = &node[ni];
-    if (sy_exists(node[d].key) != 1) { fprintf(stderr, "NOTE\tunresolved\t%s\tin=%s\n", rel, N->given); return; }
+    int exists = sy_exists(node[d].key);
+    ri_note(RI_EXISTS, node[d].key, exists, 0, 0);
+    if (exists != 1) { fprintf(stderr, "NOTE\tunresolved\t%s\tin=%s\n", rel, N->given); return; }
     for (k = 0; k < N->nuse; k++) if (N->use[k] == d) return;
     if (N->nuse == 64) die("more than 64 uses in one file");
     N->use[N->nuse++] = d;
@@ -326,6 +527,164 @@ static long word(const char *b, long i, long n, const char *w) {
     if (i + wl <= n && tx_prefix(b + i, n - i, w, wl) && (i + wl == n || b[i + wl] == ' ' || b[i + wl] == '\t' || b[i + wl] == '"')) return i + wl;
     return -1;
 }
+/* A resolved use is independent of query node IDs. Cache only the path
+ * spelling returned by cxroot, and let add_dep replay target realpath and
+ * existence checks. Each probe is checked once per selection request. */
+#ifndef USE_CACHE_SLOTS
+#define USE_CACHE_SLOTS 16384
+#endif
+#define USE_CACHE_BYTES (8L << 20)
+typedef struct UseResolve UseResolve;
+typedef struct UseDependent {
+    UseResolve *edge;
+    unsigned long generation;
+    struct UseDependent *next;
+} UseDependent;
+typedef struct {
+    const char *path, *body;
+    long size, checked;
+    int manifest, exists;
+    UseDependent *users;
+} UseProbe;
+struct UseResolve {
+    const char *key, *path;
+    UseProbe **probes;
+    int nprobes;
+    unsigned long generation;
+};
+typedef struct {
+    UseProbe *probes[65]; /* one beside probe plus up to 64 manifests */
+    int n, refused;
+} UseCapture;
+static UseResolve *use_edges[USE_CACHE_SLOTS];
+static UseProbe *use_probes[USE_CACHE_SLOTS];
+static int use_arena, use_enabled, use_full, use_reused;
+static long use_size, use_request;
+static const char *use_saturation;
+static int use_cleared;
+
+static void use_begin(int enabled) {
+    use_enabled = enabled;
+    use_reused = 0;
+    use_saturation = 0;
+    use_cleared = use_full;
+    if (use_full) {
+        if (use_arena) ar_drop(use_arena);
+        memset(use_edges, 0, sizeof use_edges);
+        memset(use_probes, 0, sizeof use_probes);
+        use_arena = use_full = 0; use_size = 0;
+    }
+    use_request++;
+}
+static void *use_storage(long n) {
+    if (use_full || n > USE_CACHE_BYTES - use_size) { use_full = 1; return 0; }
+    if (!use_arena) use_arena = ar_new(USE_CACHE_BYTES * 2);
+    void *p = use_arena ? ar_alloc(use_arena, n) : 0;
+    if (!p) { use_full = 1; return 0; }
+    use_size += n;
+    return p;
+}
+static const char *use_bytes(const char *s, long n) {
+    char *p = use_storage(n + 1);
+    if (p) { if (mm_copy(p, n + 1, s, n)) return 0; p[n] = 0; }
+    return p;
+}
+static int use_probe_update(UseProbe *p, int exists, const char *body, long n) {
+    if (p->checked && p->exists == exists && p->size == n &&
+        (!n || (p->body && body && mm_same(p->body, body, n)))) {
+        p->checked = use_request; return 0;
+    }
+    for (UseDependent *d = p->users; d; d = d->next)
+        if (d->edge->generation == d->generation) d->edge->path = 0;
+    p->exists = exists; p->size = n; p->checked = use_request;
+    p->body = n ? use_bytes(body, n) : 0;
+    if (n && !p->body) return -1;
+    return exists < 0 ? -1 : 0;
+}
+static int use_probe_check(UseProbe *p) {
+    if (p->checked == use_request) return p->exists < 0 ? -1 : 0;
+    int exists = sy_exists(p->path);
+    char *body = 0; size_t n = 0;
+    if (exists == 1 && p->manifest) {
+        body = cx_read(p->path, &n);
+        if (!body || n > 128L << 10) { free(body); body = 0; n = 0; exists = -1; }
+    }
+    int rc = use_probe_update(p, exists, body, (long)n);
+    free(body);
+    return rc;
+}
+static void use_observe(void *opaque, const char *path, int manifest, int exists, const char *body, long n) {
+    UseCapture *c = opaque;
+    if (c->refused || use_full) return;
+    if (exists < 0 || n > 128L << 10 || c->n == 65) { c->refused = 1; return; }
+    unsigned long h = hash(path) ^ (unsigned long)manifest;
+    for (int k = 0; k < USE_CACHE_SLOTS; k++) {
+        UseProbe **slot = &use_probes[(h + k) & (USE_CACHE_SLOTS - 1)];
+        UseProbe *p = *slot;
+        if (p && (p->manifest != manifest || !tx_eqz(p->path, path))) continue;
+        if (!p) {
+            p = use_storage(sizeof *p);
+            if (!p) break;
+            *p = (UseProbe){0};
+            p->path = use_bytes(path, strlen(path));
+            if (!p->path) break;
+            p->manifest = manifest;
+            *slot = p;
+        }
+        if (use_probe_update(p, exists, body, n)) break;
+        c->probes[c->n++] = p;
+        return;
+    }
+    if (!use_full) {
+        use_full = 1;
+        use_saturation = "probe-full";
+    }
+    c->refused = 1;
+}
+static UseResolve *use_slot(const char *key) {
+    unsigned long h = hash(key);
+    for (int k = 0; k < USE_CACHE_SLOTS; k++) {
+        UseResolve **slot = &use_edges[(h + k) & (USE_CACHE_SLOTS - 1)];
+        if (*slot) { if (tx_eqz((*slot)->key, key)) return *slot; continue; }
+        UseResolve *e = use_storage(sizeof *e);
+        if (!e) return 0;
+        *e = (UseResolve){0};
+        e->key = use_bytes(key, strlen(key));
+        if (!e->key) return 0;
+        *slot = e;
+        return e;
+    }
+    use_full = 1;
+    use_saturation = "edge-full";
+    return 0;
+}
+static int use_resolve(const char *given, const char *name, long n, char *out, long cap) {
+    char key[8192];
+    UseResolve *e = 0;
+    if (ri_watching) return cxr_path_observed(given, name, n, out, cap, ri_use_probe, 0);
+    if (use_enabled && !use_full && !cx_fmt(key, sizeof key, "%s\t%.*s", given, (int)n, name)) e = use_slot(key);
+    if (!e) return cxr_path(given, name, n, out, cap);
+    for (int k = 0; e->path && k < e->nprobes; k++) if (use_probe_check(e->probes[k])) e->path = 0;
+    if (e->path) { use_reused++; return tx_copy(out, cap, e->path, strlen(e->path)); }
+    UseCapture c = {0};
+    int rc = cxr_path_observed(given, name, n, out, cap, use_observe, &c);
+    if (rc || c.refused || !c.n || use_full) return rc;
+    UseProbe **seen = use_storage(c.n * (long)sizeof *seen);
+    UseDependent *links = use_storage(c.n * (long)sizeof *links);
+    const char *path = use_bytes(out, strlen(out));
+    if (seen && links && path) {
+        e->generation++;
+        e->nprobes = c.n; e->probes = seen;
+        for (int k = 0; k < c.n; k++) {
+            seen[k] = c.probes[k];
+            links[k] = (UseDependent){e, e->generation, seen[k]->users};
+            seen[k]->users = links + k;
+        }
+        e->path = path;
+    }
+    return rc;
+}
+
 /* "#pragma unisa use NAME" or "#include \"FILE\"" at B[i] (the '#') */
 static void directive(int ni, const char *b, long i, long n) {
     char dir[4096], rel[8192]; long dl = tx_len(node[ni].given, 4095), j, a;
@@ -342,7 +701,7 @@ static void directive(int ni, const char *b, long i, long n) {
         while (i < n && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || (b[i] >= '0' && b[i] <= '9') || b[i] == '_' || b[i] == '.')) i++;
         if (i == a || i - a > 200) return;
         if ((i - a == 3 && tx_prefix(b + a, 3, "std", 3)) || (i - a == 6 && tx_prefix(b + a, 6, "std.cx", 6)) || tx_prefix(b + a, i - a, "std.", 4)) return;
-        if (cxr_path(node[ni].given, b + a, i - a, rel, sizeof rel)) die("cxroot: cannot resolve use");
+        if (use_resolve(node[ni].given, b + a, i - a, rel, sizeof rel)) die("cxroot: cannot resolve use");
         add_dep(ni, rel);
     } else if ((j = word(b, i, n, "include")) >= 0) {
         i = skip_blank(b, j, n);
@@ -354,15 +713,49 @@ static void directive(int ni, const char *b, long i, long n) {
         add_dep(ni, rel);
     }
 }
-static void parse(int ni) {
-    size_t n0; long n, i = 0; int ls = 1; char *b;
-    node[ni].parsed = 1;
-    if (!node[ni].cx) return;
-    b = cx_read(node[ni].key, &n0);
-    if (!b) { fprintf(stderr, "NOTE\tunreadable\t%s\n", node[ni].given); return; }
-    n = (long)n0;
-    node[ni].use = ar_alloc(arena, 64 * (long)sizeof(int));
-    if (!node[ni].use) die("out of memory");
+/* Literals remain lexical facts. Only a separately witnessed module
+ * resolution may cross requests, never node IDs or selection results. */
+typedef struct {
+    char *key, *body;
+    size_t size;
+    long *directive_at;
+    int ndirective, dircap, ntok;
+    char **tok;
+    unsigned long models;
+} LexEntry;
+#define LEX_BUDGET (16L << 20)
+static LexEntry lex[HASHN];
+static int lex_arena, lex_enabled, lex_reused, lex_full;
+static long lex_bytes;
+
+static void lex_clear(void) {
+    if (!lex_arena) return;
+    for (int k = 0; k < HASHN; k++) free(lex[k].body);
+    memset(lex, 0, sizeof lex);
+    ar_drop(lex_arena);
+    lex_arena = lex_full = 0;
+    lex_bytes = 0;
+}
+static LexEntry *lex_slot(const char *key) {
+    unsigned long h = hash(key) & (HASHN - 1);
+    for (int k = 0; k < HASHN; k++) {
+        LexEntry *e = &lex[(h + (unsigned long)k) & (HASHN - 1)];
+        if (!e->key || tx_eqz(e->key, key)) return e;
+    }
+    return 0;
+}
+static void lex_directive(LexEntry *e, long pos) {
+    if (e->ndirective == e->dircap) {
+        int c = e->dircap ? e->dircap * 2 : 16;
+        long *p = ar_alloc(lex_arena, (long)c * (long)sizeof *p);
+        if (!p) die("out of memory");
+        if (e->ndirective && mm_copy(p, (long)c * (long)sizeof *p, e->directive_at, (long)e->ndirective * (long)sizeof *p)) die("copy");
+        e->directive_at = p; e->dircap = c;
+    }
+    e->directive_at[e->ndirective++] = pos;
+}
+static void scan_source(int ni, const char *b, long n, LexEntry *e) {
+    long i = 0; int ls = 1, mem = e ? lex_arena : arena;
     while (i < n) {
         char c = b[i];
         if (c == '\n') { ls = 1; i++; continue; }
@@ -373,12 +766,15 @@ static void parse(int ni) {
             continue;
         }
         if (c == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
-        if (c == '#' && ls) { directive(ni, b, i, n); ls = 0; i++; continue; }
+        if (c == '#' && ls) {
+            if (e) lex_directive(e, i);
+            directive(ni, b, i, n); ls = 0; i++; continue;
+        }
         ls = 0;
         if (c == '"') {
             long s = ++i;
             while (i < n && b[i] != '"' && b[i] != '\n') { if (b[i] == '\\' && i + 1 < n) i++; i++; }
-            add_literal(&node[ni], b + s, i - s);
+            add_literal(&node[ni], b + s, i - s, mem);
             i++; continue;
         }
         if (c == '\'') {
@@ -388,6 +784,60 @@ static void parse(int ni) {
         }
         i++;
     }
+}
+static void parse(int ni) {
+    Node *N = &node[ni];
+    size_t n; char *b; LexEntry *e = 0;
+    N->parsed = 1;
+    if (!N->cx) return;
+    b = cx_read(N->key, &n);
+    if (ri_watching) {
+        if (!b) ri_fail("reverse-source-unreadable");
+        else ri_note(RI_SOURCE, N->key, 0, b, (long)n);
+    }
+    if (!b) { fprintf(stderr, "NOTE\tunreadable\t%s\n", N->given); return; }
+    N->use = ar_alloc(arena, 64 * (long)sizeof(int));
+    if (!N->use) die("out of memory");
+    if (lex_enabled && n <= (128L << 10)) {
+        e = lex_slot(N->key);
+        if (e && e->key && e->size == n && mm_same(e->body, b, n)) {
+            free(b);
+            N->tok = e->tok; N->ntok = e->ntok; N->models = e->models;
+            for (int j = 0; j < e->ndirective; j++) directive(ni, e->body, e->directive_at[j], (long)n);
+            lex_reused++;
+            return;
+        }
+        long key_n = tx_len(N->key, 8192);
+        long cost = (long)n + key_n + 256;
+        if (e && lex_bytes + cost > LEX_BUDGET) {
+            if (e->key) lex_full = 1;   /* a stale entry could not be replaced */
+            e = 0;
+        }
+        if (e) {
+            if (!lex_arena) lex_arena = ar_new(1L << 29);
+            if (!lex_arena) die("cannot create lexical arena");
+            if (!e->key) e->key = ar_dup(lex_arena, N->key, key_n);
+            if (!e->key) die("out of memory");
+            free(e->body);
+            e->body = b; e->size = n; e->ndirective = 0;
+            lex_bytes += cost;
+        }
+    }
+    scan_source(ni, b, (long)n, e);
+    if (e) { e->tok = N->tok; e->ntok = N->ntok; e->models = N->models; }
+    else free(b);
+}
+
+/* Same model IDs in the same order imply the same lexical model bit numbers.
+ * The table paths themselves are rebuilt by load_models on every request. */
+static void lex_models(void) {
+    static char names[64][256]; static int count;
+    int i = 0;
+    if (count == model_count) while (i < count && tx_eqz(names[i], model_id[i])) i++;
+    if (count == model_count && i == count) return;
+    lex_clear();
+    count = model_count;
+    for (i = 0; i < count; i++) if (tx_copy(names[i], sizeof names[i], model_id[i], tx_len(model_id[i], sizeof names[i]))) die("model id bound");
 }
 
 /* ---------- closure of one batch (or one file) ---------- */
@@ -444,11 +894,21 @@ static void gp_probe(void) {
     v[0] = "git"; v[1] = "rev-parse"; v[2] = "--path-format=absolute"; v[3] = "--git-dir"; v[4] = "--git-common-dir";
     for (k = 0; k < 5; k++) { v[5 + 2 * k] = "--git-path"; v[6 + 2 * k] = (char *)canary[k]; }
     v[15] = 0;
-    pid = px_spawn_spool(v, root, 0, &ofd, 0);
-    if (pid < 0) return;
-    while (got < (long)sizeof b - 1 && (n = sy_read(ofd, b + got, (long)sizeof b - 1 - got)) > 0) got += n;
-    sy_close(ofd);
-    if (sy_wait_status(pid, 0, &ex, &code, &sig) < 0 || !ex || code != 0 || got <= 0 || got >= (long)sizeof b - 1) return;
+    if (resident_mode) {
+        char *out = 0; size_t nout = 0;
+        int rc = cx_runv_timeout(v, 5, &out, &nout);
+        if (rc || !out || nout == 0 || nout >= sizeof b - 1) { free(out); return; }
+        got = (long)nout;
+        if (mm_copy(b, sizeof b, out, got)) die("git path probe copy");
+        free(out);
+    } else {
+        pid = px_spawn_spool(v, root, 0, &ofd, 0);
+        if (pid < 0) return;
+        while (got < (long)sizeof b - 1 && (n = sy_read(ofd, b + got, (long)sizeof b - 1 - got)) > 0) got += n;
+        sy_close(ofd);
+        if (sy_wait_status(pid, 0, &ex, &code, &sig) < 0 || !ex || code != 0) return;
+    }
+    if (got <= 0 || got >= (long)sizeof b - 1) return;
     b[got] = 0;
     while (at < got && nl < 8) { ls[nl] = b + at; while (at < got && b[at] != '\n') at++; ln[nl] = (b + at) - ls[nl]; if (at < got) b[at] = 0; nl++; at++; }
     if (nl != 7 || ln[0] < 1 || ln[0] >= (long)sizeof gp_dir || ln[0] != ln[1] || memcmp(ls[0], ls[1], (size_t)ln[0])) return;
@@ -484,11 +944,13 @@ static int tok_stat(const char *tok, sy_stat_t *st) {
             int r;
             if (!git_path_abs(tok, abs, sizeof abs) && cx_fmt(abs, sizeof abs, "%s/%s", root, tok)) return -ENAMETOOLONG;
             r = sy_stat(abs, st);
+            ri_note(RI_STAT, abs, r ? r : st->kind, 0, 0);
             ts_key[s] = zkeep(tok); ts_r[s] = r; ts_kind[s] = r < 0 ? 0 : st->kind;
             return r;
         }
         if (tx_eqz(ts_key[s], tok)) { st->kind = ts_kind[s]; return ts_r[s]; }
     }
+    ri_fail("reverse-token-capacity");
     return sy_stat("/nonexistent-affected-memo-full", st);
 }
 static void named(const char *tok, int via) {
@@ -596,8 +1058,19 @@ static void domain_emit(const int*sel,int nsel){if(!domain_on)return;int eligibl
     for(int k=0;k<6;k++){total+=domain_registered[k];printf("DOMAIN_SUMMARY\tdomain=%s\tregistered=%d\teligible=%d\tselected=%d\n",bdom_name(k),domain_registered[k],eligible[k],chosen[k]);}
     printf("DOMAIN_TOTAL\tregistered=%d\tselected=%d\tselection-only\tno-test-result\n",total,nsel);
 }
+/* tp_visit validates the lstat result for every primary source, even rows
+ * not selected by affected. Save that proof only for identical TSV bytes. */
+static int reg_arena, reg_sources;
+static char *reg_source[MAXBATCH], *reg_text[2];
+static int reg_present[MAXBATCH];
+static size_t reg_size[2];
+static const char *reg_path[] = {"tests/batches.tsv", "tests/coverage.tsv"};
 static void on_batch(const tp_batch_view *v, void *ctx) {
-    (void)ctx;
+    if (ctx) {
+        if (reg_sources == MAXBATCH) die("too many registry sources");
+        reg_source[reg_sources] = zkeep(v->source);
+        reg_present[reg_sources++] = v->source_present;
+    }
     if (!tp_affected_batch(v->implementation,v->mode,v->id,v->materials)) return;
     if (nbatch == MAXBATCH) die("too many batches");
     batch[nbatch].id = zkeep(v->id); batch[nbatch].source = zkeep(v->source); batch[nbatch].entry = zkeep(v->entry);
@@ -607,17 +1080,48 @@ static void on_batch(const tp_batch_view *v, void *ctx) {
     nbatch++;
 }
 static void on_cov(const tp_coverage_view *v, void *ctx) { (void)v; (void)ctx; }
-static void visit_registry(const tp_observer *ob) {
-    size_t rn, cn; char why[1200]; tp_summary sum;
-    char *r = cx_read("tests/batches.tsv", &rn), *c = cx_read("tests/coverage.tsv", &cn);
-    if (!r || !c) die("cannot read tests/batches.tsv or tests/coverage.tsv");
+static void validate_registry(const tp_observer *ob, char *r, size_t rn, char *c, size_t cn) {
+    char why[1200]; tp_summary sum;
     if (tp_visit(root, r, rn, c, cn, ob, &sum, why, sizeof why)) { fprintf(stderr, "affected: REFUSE metadata %s\n", why); exit(2); }
+}
+static void visit_registry(const tp_observer *ob) {
+    size_t rn, cn;
+    char *r = cx_read(reg_path[0], &rn), *c = cx_read(reg_path[1], &cn);
+    if (!r || !c) die("cannot read tests/batches.tsv or tests/coverage.tsv");
+    validate_registry(ob, r, rn, c, cn);
     free(r); free(c);
 }
 static void load_registry(void) {
     tp_observer ob = {on_batch, on_cov, 0};
     visit_registry(&ob);
     if(domain_on)domain_load();
+}
+static int resident_registry(int force) {
+    size_t size[2];
+    char *text[2] = {cx_read(reg_path[0], &size[0]), cx_read(reg_path[1], &size[1])};
+    if (!text[0] || !text[1]) die("cannot read tests/batches.tsv or tests/coverage.tsv");
+    int same = reg_arena && !force;
+    for (int k = 0; same && k < 2; k++) same = size[k] == reg_size[k] && mm_same(text[k], reg_text[k], size[k]);
+    for (int k = 0; same && k < reg_sources; k++) {
+        sy_stat_t st;
+        int rc = sy_lstat(reg_source[k], &st);
+        same = reg_present[k] ? !rc && st.kind == 'f' : rc == -ENOENT;
+    }
+    if (same) { free(text[0]); free(text[1]); return 1; }
+    if (reg_arena) {
+        ar_drop(reg_arena);
+        free(reg_text[0]); free(reg_text[1]);
+    }
+    reg_arena = ar_new(1L << 26);
+    if (!reg_arena) die("cannot create registry arena");
+    nbatch = reg_sources = 0;
+    int request_arena = arena;
+    arena = reg_arena;
+    tp_observer ob = {on_batch, on_cov, &reg_sources};
+    validate_registry(&ob, text[0], size[0], text[1], size[1]);
+    arena = request_arena;
+    for (int k = 0; k < 2; k++) { reg_text[k] = text[k]; reg_size[k] = size[k]; }
+    return 0;
 }
 /* These are additional compiler inputs, not files read by the finished probe. */
 static const char *module_units_inputs[] = {
@@ -653,8 +1157,11 @@ static void mark_batch(Batch *B) {
             while (mp[mn] && mp[mn] != ',') mn++;
             if (mn > 10 && mm_same(mp + mn - 10, "-tool:path", 10) && mn - 10 < 200) {
                 char tp[256];
-                if (!cx_fmt(tp, sizeof tp, "tools/%.*s.cx", (int)(mn - 10), mp) && sy_exists(tp) == 1)
-                    mark_root(tp);
+                if (!cx_fmt(tp, sizeof tp, "tools/%.*s.cx", (int)(mn - 10), mp)) {
+                    int present = sy_exists(tp);
+                    ri_note(RI_EXISTS, tp, present, 0, 0);
+                    if (present == 1) mark_root(tp);
+                }
             }
             mp += mn;
             if (*mp) mp++;
@@ -2597,7 +3104,11 @@ static void pi_load(void) {
     char *idk[MAXBATCH], *idv[MAXBATCH]; int nid = 0;
     if (pi_off) return;
     s = cx_read(pi_path, &n);
-    if (!s) { if (errno == ENOENT) return; fprintf(stderr, "affected: REFUSE product-inputs read %s errno=%d\n", pi_path, errno); exit(2); }
+    if (!s) {
+        if (errno == ENOENT) { ri_note(RI_DECL, pi_path, 0, 0, 0); return; }
+        fprintf(stderr, "affected: REFUSE product-inputs read %s errno=%d\n", pi_path, errno); exit(2);
+    }
+    ri_note(RI_DECL, pi_path, 1, s, (long)n);
     while (at < (long)n) {
         long end = at; char *f[4]; int nf = 1;
         while (end < (long)n && s[end] != '\n') end++;
@@ -2618,13 +3129,13 @@ static void pi_load(void) {
         }
         at = end + 1;
     }
-    if (!pi_rows) return;
+    if (!pi_rows) { free(s); return; }
     { int k; for (k = 0; k < nid; k++) { for (b = 0; b < nbatch && !tx_eqz(batch[b].id, idk[k]); b++) {}
         if (b == nbatch) { fprintf(stderr, "BATCH_PRODUCT_INPUT_UNKNOWN\tid=%s\n", idk[k]); bad = 1; } } }
     for (b = 0; b < nbatch; b++) {
         const char *a = batch[b].args; int k, need = -1, other = 0;
         for (k = 0; k < nid; k++) if (tx_eqz(idk[k], batch[b].id)) break;
-        if (k < nid) { pi_kind[b] = 2; pi_inputs[b] = idv[k]; pi_ndecl++; continue; }
+        if (k < nid) { pi_kind[b] = 2; pi_inputs[b] = zkeep(idv[k]); pi_ndecl++; continue; }
         if (!tx_eqz(a, "-")) while (*a) {
             long m = 0; int r; while (a[m] && a[m] != ';') m++;
             if (m > 1 && a[0] == '{' && a[m - 1] == '}') {
@@ -2637,6 +3148,7 @@ static void pi_load(void) {
         if (nearl && !other && tx_eqz(batch[b].materials, "-")) { pi_kind[b] = 1; pi_nnear++; }
     }
     if (bad) exit(2);
+    free(s);
 }
 static int pi_declared_hit(int b, const int *changed, int nch, int *why) {   /* first changed file under a declared prefix */
     int k;
@@ -2692,6 +3204,117 @@ static void usage(void) {
     fprintf(stderr, "usage: affected.cx -- (--since REV | --files F... | --ids ID... | --layer NAME) [--list-only | --run [-j N]] [--iface-narrow] [--full] | --users FILE | --closure-dump\n");
     exit(2);
 }
+
+static int select_files(const int *changed, int nch, int *sel);
+
+static void resident_reset(void) {
+    if (nnode) memset(node, 0, (size_t)nnode * sizeof *node);
+    nnode = epoch = model_count = input_count = len_hit_ready = gp_state = 0;
+    memset(hslot, 0, sizeof hslot);
+    memset(spell, 0, sizeof spell);
+    memset(ts_key, 0, sizeof ts_key);
+    memset(bkey, 0, sizeof bkey);
+    memset(len_hit, 0, sizeof len_hit);
+    memset(pair_hit, 0, sizeof pair_hit);
+    memset(pi_kind, 0, sizeof pi_kind);
+    pi_rows = pi_ndecl = pi_nnear = pi_narrowed = pi_dhits = 0;
+}
+
+/* Return one frame, clean EOF, or a malformed/oversized frame. File paths
+ * are not split on whitespace, and request storage is bounded. */
+static int resident_frame(char *wire, int cap, char **files, int *nfiles, int *force) {
+    int p = 0, start = 0, c, field = 0;
+    *nfiles = 0;
+    while ((c = fgetc(stdin)) != EOF) {
+        if (p == cap) return -1;
+        wire[p++] = (char)c;
+        if (c) continue;
+        if (!field) {
+            *force = tx_eqz(wire, "cold");
+            if (!*force && !tx_eqz(wire, "select")) return -1;
+        } else if (p == start + 1) return 1;
+        else {
+            if (*nfiles == MAXNODE || p - start > 4096) return -1;
+            files[(*nfiles)++] = wire + start;
+        }
+        start = p; field++;
+    }
+    return p || ferror(stdin) ? -1 : 0;
+}
+
+static int resident_select(int argc, char **argv) {
+    static char wire[1L << 20];
+    static char *files[MAXNODE];
+    static int changed[MAXNODE], sel[MAXBATCH];
+    int rc, nfiles, force;
+    static char reverse_gitdir[4096];
+    const char *reverse_env = sy_env("UNISACC_AFFECTED_REVERSE");
+    /* This protocol only accepts --tier, never a mutable domain filter. */
+    ri_enabled = reverse_env && tx_eqz(reverse_env, "1");
+    if (argc) {
+        if (argc != 2 || !tx_eqz(argv[0], "--tier")) usage();
+        selected_tier = argv[1];
+        if (!tx_eqz(selected_tier, "commit") && !tx_eqz(selected_tier, "daily") && !tx_eqz(selected_tier, "release")) usage();
+        lit_unlimited = !tx_eqz(selected_tier, "commit");
+    }
+    resident_mode = 1;
+    while ((rc = resident_frame(wire, sizeof wire, files, &nfiles, &force)) > 0) {
+        char cwd[4096]; long began = sy_now_ms();
+        sy_stat_t here, there;
+        resident_reset();
+        const char *reason = 0;
+        if (sy_realpath(".", cwd, sizeof cwd) < 0 || !tx_eqz(cwd, root) ||
+            sy_stat(".", &here) || sy_stat(root, &there) || !here.ino ||
+            here.dev != there.dev || here.ino != there.ino) reason = "root-changed";
+        else { gp_probe(); if (gp_state != 1) reason = "git-route-unproven"; }
+        if (reason) {
+            printf("AFFECTED_RESIDENT\tmode=cold-required\treason=%s\telapsed_ms=%ld\n", reason, sy_now_ms() - began);
+            fflush(stdout);
+            continue;
+        }
+        int git_changed = ri_ready && !tx_eqz(reverse_gitdir, gp_dir);
+        if (git_changed) ri_discard();
+        ri_start(force);
+        if (git_changed && !force) ri_reason = "reverse-git-route-changed";
+        load_models();
+        int warm = resident_registry(force);
+        if (!warm && ri_ready) {
+            /* The reverse owner numbers belong to the previous registry. */
+            ri_use = 0; ri_reason = "reverse-registry-changed"; ri_discard();
+        }
+        if (!warm || lex_full) lex_clear();
+        lex_models();
+        lex_enabled = !force; lex_reused = 0;
+        use_begin(!force);
+        for (int k = 0; k < nfiles; k++) {
+            changed[k] = path_node(files[k], 1);
+            if (strpbrk(display(changed[k]), "\t\r\n")) reason = "wire-path";
+        }
+        if (reason) printf("AFFECTED_RESIDENT\tmode=cold-required\treason=%s\telapsed_ms=%ld\n", reason, sy_now_ms() - began);
+        else {
+            pi_load();
+            ri_query(changed, nfiles);
+            /* The cold bslot owner may precede a declaration batch sharing
+             * its source/entry/args. Keep its live match even without a hit. */
+            if (ri_use) for (int b = 0; b < nbatch; b++) if (pi_kind[b]) ri_hits[ri_owners[b]] = 1;
+            (void)select_files(changed, nfiles, sel);
+            if (ri_build) {
+                if (tx_copy(reverse_gitdir, sizeof reverse_gitdir, gp_dir, strlen(gp_dir))) ri_fail("reverse-git-route-bound");
+                else ri_ready = 1;
+            }
+            printf("AFFECTED_RESIDENT\tmode=%s\telapsed_ms=%ld\tlex_reused=%d\tresolved_use_reused=%d\tuse_cache=%s\tuse_cache_cleared=%d\treverse=%s\treverse_reason=%s\treverse_skipped=%d\n",
+                   warm ? "warm" : "cold", sy_now_ms() - began, lex_reused, use_reused,
+                   use_saturation ? use_saturation : use_full ? "storage-full" : "ok", use_cleared,
+                   ri_use ? "hit" : "cold", ri_reason ? ri_reason : "-", ri_skipped);
+        }
+        fflush(stdout);
+        ar_drop(arena);
+        arena = ar_new(1L << 34);
+        if (!arena) die("cannot create the arena");
+    }
+    if (rc < 0) die("invalid resident selection frame");
+    return 0;
+}
 int main(int argc, char **argv) {
     int a = 1, mode_run = 0, jobs = 0, nch = 0, nsel = 0, k, b, src = 0;
     static int changed[MAXNODE], sel[MAXBATCH];
@@ -2707,6 +3330,7 @@ int main(int argc, char **argv) {
     if (sy_is_reg("tests/batches.tsv") != 1 || sy_is_reg("tests/run-batch.cx") != 1) die("run from the repo root (tests/batches.tsv not found)");
     if (sy_realpath(".", root, sizeof root) < 0) die("cannot resolve the root");
     root_n = tx_len(root, sizeof root);
+    if (a < argc && tx_eqz(argv[a], "--resident-select")) return resident_select(argc - a - 1, argv + a + 1);
     if (a + 1 == argc && tx_eqz(argv[a], "--registry-closure")) return registry_closure();
     if (a + 1 == argc && tx_eqz(argv[a], "--registry-plan-list")) return registry_plan_list();
     if (a + 6 == argc && tx_eqz(argv[a], "--registry-plan-wave"))
@@ -2971,25 +3595,44 @@ int main(int argc, char **argv) {
         }
     }
     pi_load();
-    int ndefer = 0, nsymdefer = 0;
+    nsel = select_files(changed, nch, sel);
+    domain_emit(sel,nsel);
+    return mode_run ? run(sel, nsel, jobs) : 0;
+}
+
+static int select_files(const int *changed, int nch, int *sel) {
+    int nsel = 0, b, ndefer = 0, nsymdefer = 0;
+    nna = 0;
     {   long t_reg = sy_now_ms(), t_mark = 0, t_sweep = 0, t_match = 0, t0b, t1b; t_parse = 0; t_walk = 0;
         /* 分段耗时只写 stderr,给人与 tools/list-profile 用,不参与任何判定。 */
         for (b = 0; b < nbatch; b++) {
             if(!domain_accept(b))continue;
             if(selected_tier && !tp_tier_includes(selected_tier,batch[b].tier))continue;
+            if (ri_use && !pi_kind[b] && !ri_hits[ri_owners[b]]) { ri_skipped++; continue; }
+            if (ri_build) ri_owners[b] = b;
             int why = -1, v, tsrc = -2, tmod = -1;
             char key[8400]; int slot = -1;
             if (cx_fmt(key, sizeof key, "%s\t%s\t%s", batch[b].source, batch[b].entry, batch[b].args)) die("key bound");
             t0b = sy_now_ms();
             if (!batch_has_guard(batch[b].id)) slot = bslot(key, 0);
-            if (slot >= 0) { v = bv[slot]; why = bwhy[slot]; tsrc = bsrc[slot]; tmod = bmod[slot]; t1b = sy_now_ms(); t_mark += t1b - t0b; t0b = t1b; }
+            if (slot >= 0) {
+                if (ri_build) ri_owners[b] = ri_slots[slot];
+                v = bv[slot]; why = bwhy[slot]; tsrc = bsrc[slot]; tmod = bmod[slot]; t1b = sy_now_ms(); t_mark += t1b - t0b; t0b = t1b;
+            }
             else {
                 mark_batch(&batch[b]);
+                if (ri_build) {
+                    for (int ni = 0; ri_build && ni < nnode; ni++) if (node[ni].mark == epoch) ri_post(ni, b, 0);
+                    for (int d = 0; ri_build && d < ndirs; d++) ri_post(dirs[d], b, 1);
+                }
                 t1b = sy_now_ms(); t_mark += t1b - t0b; t0b = t1b;
                 v = match(changed, nch, &why);
                 t_match += sy_now_ms() - t0b;
                 if (v == V_TABLE) tsrc = table_reason(why, &tmod);
-                if (!batch_has_guard(batch[b].id) && (slot = bslot(key, 1)) >= 0) { bv[slot] = v; bwhy[slot] = why; bsrc[slot] = tsrc; bmod[slot] = tmod; }
+                if (!batch_has_guard(batch[b].id) && (slot = bslot(key, 1)) >= 0) {
+                    if (ri_build) ri_slots[slot] = b;
+                    bv[slot] = v; bwhy[slot] = why; bsrc[slot] = tsrc; bmod[slot] = tmod;
+                }
             }
             if (pi_kind[b]) {   /* product-input narrowing: only table edges change; every other via keeps full depth */
                 int deep = 0, deep_why = why, deep_src = tsrc, deep_mod = tmod;
@@ -3038,6 +3681,5 @@ int main(int argc, char **argv) {
     if (sym_on) printf("DEFERRED_BY_SYMBOL_SUMMARY\tdeferred=%d\tselected=%d\tfull=%d\trerun=--full\n", nsymdefer, nsel, ndefer + nsymdefer + nsel);
     printf("AFFECTED_SUMMARY\tchanged=%d\tbatches=%d\tscanned=%d\tnot_applicable=%d\n", nch, nsel, nbatch, nna);
     if (pi_rows) printf("PRODUCT_INPUTS_SUMMARY\tdeclared=%d\tnear=%d\tnarrowed=%d\tdeclared_hits=%d\ttable=%s\n", pi_ndecl, pi_nnear, pi_narrowed, pi_dhits, pi_path);
-    domain_emit(sel,nsel);
-    return mode_run ? run(sel, nsel, jobs) : 0;
+    return nsel;
 }

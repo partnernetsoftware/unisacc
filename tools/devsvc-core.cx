@@ -9,6 +9,7 @@
  *   cx tools/devsvc.cx -- lock list
  *   cx tools/devsvc.cx -- lock status NAME   (read-only snapshot of one named lease)
  *   cx tools/devsvc.cx -- run [--local] TOOL.cx [ARGS...]   用缓存的原生执行体跑已有工具;stdout/rc 即工具自己的
+ *   cx tools/devsvc.cx -- watch --product DIR [-j N] [--idle S] [--ttl S]  前台监听；只跑开发批次，不写发布证据
  *   cx tools/devsvc.cx -- events [--since N]             事件环(容量 256);N 为上次见到的 seq
  *   cx tools/devsvc.cx -- events emit KIND TEXT
  *   事件同时追加到实例目录 events.tsv(EV seq ts kind text;超 $DEVSVC_EV_ROTATE 字节,缺省 4 MB,轮转为 events.tsv.1);
@@ -72,6 +73,7 @@
 #pragma unisa use sys.netraw
 #pragma unisa use sys.time
 #pragma unisa use sys.fs
+#pragma cx use sys.sysinfo
 #pragma unisa use sys.posix
 #pragma unisa use sys.fd
 #pragma unisa use sys.io
@@ -1331,10 +1333,177 @@ static int resident_declare(int pid) {
     return -1;
 }
 
-static int serve(long ttl, long idle) {
+static sy_child_t affected_worker;
+static char affected_bin[PW];
+static int affected_stop(void) {
+    if (affected_worker.pid <= 0) return 0;
+    if (affected_worker.in_fd >= 0) sy_close(affected_worker.in_fd);
+    if (affected_worker.out_fd >= 0) sy_close(affected_worker.out_fd);
+    affected_worker.in_fd = affected_worker.out_fd = -1;
+    (void)sy_proc_kill(&affected_worker, SIGKILL);
+    for (int i = 0; i < 50; i++) {
+        sy_exit_t st;
+        int rc = sy_proc_try_wait(&affected_worker, &st);
+        if (rc) return rc < 0 ? -1 : 0;
+        sy_sleep_ms(2);
+    }
+    return -1;
+}
+static int affected_ready(int fd, int mask, long end) {
+    long left = end - sy_now_ms();
+    int ready = left > 0 ? sy_sock_poll(fd, mask, left) : 0;
+    return ready > 0 && (ready & mask);
+}
+static int affected_query(int client, int listener, const char *service_root, char *line) {
+    char *root = line, *verb = strchr(line, '\t');
+    if (!verb) return -1;
+    *verb++ = 0;
+    char *first = strchr(verb, '\t');
+    if (!first || first == verb || first[1] == 0 || strcmp(root, service_root)) return -1;
+    *first++ = 0;
+    if (strcmp(verb, "select") && strcmp(verb, "cold")) return -1;
+    long n = (long)strlen(verb) + 1 + (long)strlen(first) + 2;
+    if (sy_fd_cloexec(listener, 1) || sy_fd_cloexec(client, 1)) return -1;
+    if (n >= 8192) return -1;
+    for (char *p = first; *p; p++) if (*p == '\t' && (!p[1] || p[1] == '\t')) return -1;
+    for (char *p = first; *p; p++) if (*p == '\t') *p = 0;
+    verb[n - 1] = 0;
+    long end = sy_now_ms() + 12000;
+    sy_deadline_t deadline = sy_deadline_in(12000);
+    char bin[PW];
+    long prepared = 0;
+    if (native_try_fast(root, "tools/affected.cx", bin, sizeof bin, &prepared)) {
+        if (affected_stop()) return -1;
+        const char *cache;
+        int64_t previous = push_prep_deadline;
+        int64_t now = sy_mono_ns();
+        if (now < 0) return -1;
+        push_prep_deadline = now + 10000000000LL;
+        int rc = native_get(root, "tools/affected.cx", bin, sizeof bin, &cache, &prepared);
+        push_prep_deadline = previous;
+        if (rc) {
+            char detail[128];
+            if (!cx_fmt(detail, sizeof detail, "AFFECTED_RESIDENT\tmode=cold-required\treason=native-prepare\trc=%d\n", rc))
+                (void)sy_send_all_until(client, detail, strlen(detail), sy_deadline_in(100));
+            return 0;
+        }
+    }
+    if (affected_worker.pid <= 0 || affected_worker.in_fd < 0 || strcmp(affected_bin, bin)) {
+        if (affected_stop() ||
+            cx_fmt(affected_bin, sizeof affected_bin, "%s", bin)) return -1;
+        char *v[] = {bin, "--resident-select", 0};
+        sy_spawn_t o;
+        sy_spawn_init(&o); o.argv = v; o.cwd = root; o.pgroup = -1;
+        o.in_fd = o.out_fd = SY_STDIO_PIPE;
+        o.err_fd = SY_STDIO_NULL;
+        if (sy_proc_spawn(&o, &affected_worker)) return -1;
+        if (sy_fd_nonblock(affected_worker.in_fd, 1) || sy_fd_nonblock(affected_worker.out_fd, 1)) goto invalid;
+    }
+    for (long at = 0; at < n;) {
+        if (!affected_ready(affected_worker.in_fd, 4, end)) goto invalid;
+        long k = sy_write(affected_worker.in_fd, verb + at, n - at);
+        if (k == -EAGAIN || k == -EINTR) continue;
+        if (k <= 0) goto invalid;
+        at += k;
+    }
+    /* A worker never has two outstanding frames; keep its stdout separate
+       from stderr and recognize completion only at a whole response row. */
+    char row[8192];
+    int used = 0, connected = 1;
+    long total = 0;
+    while (total < (1 << 21) && affected_ready(affected_worker.out_fd, 1, end)) {
+        long k = sy_read(affected_worker.out_fd, row + used, sizeof row - used);
+        if (k == -EAGAIN || k == -EINTR) continue;
+        if (k <= 0) break;
+        total += k; used += (int)k;
+        int cursor = 0;
+        while (cursor < used) {
+            char *e = memchr(row + cursor, '\n', used - cursor);
+            if (!e) break;
+            int len = (int)(e - (row + cursor)) + 1;
+            if (connected && sy_send_all_until(client, row + cursor, len, deadline)) connected = 0;
+            if (len > 18 && !memcmp(row + cursor, "AFFECTED_RESIDENT\t", 18))
+                return cursor + len == used ? 0 : -1;
+            cursor += len;
+        }
+        if (cursor) { used -= cursor; memmove(row, row + cursor, used); }
+        if (used == sizeof row) break;
+    }
+invalid:
+    if (affected_stop()) fprintf(stderr, "devsvc: affected worker did not reap by its deadline\n");
+    return -1;
+}
+
+/* The main service only starts this listener. Slow frames, cold tool
+ * construction and selection must not occupy its request loop. */
+static int affected_companion(int listener, const char *root, int owner) {
+    if (sy_sig_watch(SIGTERM)) return 3;
+    while (sy_ppid() == owner && !sy_sig_taken(SIGTERM)) {
+        int fd = sy_tcp_accept(listener, 200);
+        if (fd < 0) continue;
+        char line[8193]; /* one byte beyond the wire limit for the worker's double NUL */
+        size_t n = 0;
+        char *nl = 0;
+        sy_deadline_t d = sy_deadline_in(2000);
+        while (n < sizeof line - 2) {
+            long rc = sy_recv_until(fd, line + n, sizeof line - 2 - n, d);
+            if (rc <= 0) break;
+            n += (size_t)rc;
+            nl = memchr(line, '\n', n);
+            if (nl) break;
+        }
+        if (nl && nl + 1 == line + n && !memchr(line, 0, n) &&
+            n > 15 && !memcmp(line, "affected-exact\t", 15)) {
+            *nl = 0;
+            if (!affected_query(fd, listener, root, line + 15)) { sy_close(fd); continue; }
+        }
+        static const char refused[] = "AFFECTED_RESIDENT\tmode=cold-required\treason=service-transport\n";
+        (void)sy_send_all_until(fd, refused, sizeof refused - 1, sy_deadline_in(100));
+        sy_close(fd);
+    }
+    sy_close(listener);
+    return affected_stop() ? 3 : 0;
+}
+
+static int affected_listen(const char *root, const char *path, int main_ls, int control) {
+    (void)sy_unlink(path);
+    int ls = sy_unix_listen(path, 8);
+    if (ls < 0) return -1;
+    int me = sy_pid(), pid = fork();
+    if (!pid) {
+        sy_close(main_ls);
+        sy_close(control);
+        if (s2_rx >= 0) sy_close(s2_rx);
+        _exit(affected_companion(ls, root, me));
+    }
+    sy_close(ls);
+    if (pid < 0) (void)sy_unlink(path);
+    return pid;
+}
+
+static int affected_end(int pid) {
+    if (pid <= 0) return 0;
+    (void)sy_signal(pid, SIGTERM);
+    for (int i = 0; i < 140; i++) {
+        int done = sy_wait_status(pid, 1, 0, 0, 0);
+        if (done) return done < 0 ? -1 : 0;
+        sy_sleep_ms(100);
+    }
+    (void)sy_signal(pid, SIGKILL);
+    for (int i = 0; i < 50; i++) {
+        int done = sy_wait_status(pid, 1, 0, 0, 0);
+        if (done) return -1;
+        sy_sleep_ms(10);
+    }
+    return -1;
+}
+
+
+static int serve(const char *root, long ttl, long idle) {
     int ls, c, stop = 0; long t0 = sy_now_ms(), last = t0, gc_at = 0; char p[PW], info[PW + 96]; static char line[8192];
     if (ttl <= 0 || ttl > TTL_MAX || idle <= 0) { fprintf(stderr, "devsvc: ttl 1..%d, idle >= 1\n", TTL_MAX); return 2; }
     if (resident_declare(sy_pid()) || unsetenv(REQUEST_RESIDENTS)) return 3;
+    if (sy_sig_watch(SIGPIPE)) return 3;
     ls = sy_unix_listen(sockp, 16);
     if (ls == -EADDRINUSE) {
         c = try_connect(1000);
@@ -1342,6 +1511,9 @@ static int serve(long ttl, long idle) {
         sy_unlink(sockp); ls = sy_unix_listen(sockp, 16);   /* 陈旧 sock:无人接听 */
     }
     if (ls < 0) { fprintf(stderr, "devsvc: listen %s rc=%d\n", sockp, ls); return 3; }
+    char selector[PW];
+    int selector_pid = -1;
+    if (cx_fmt(selector, sizeof selector, "%s.exact", sockp)) { sy_close(ls); sy_unlink(sockp); return 3; }
     F(p, sizeof p, "%s/pid", dir);
     F(info, sizeof info, "%d\t%ld\tttl=%ld\tidle=%ld\n", sy_pid(), sy_wall_s(), ttl, idle);
     sy_write_atomic(p, info, strlen(info), 0600);
@@ -1381,9 +1553,18 @@ static int serve(long ttl, long idle) {
                 k += r; line[k] = 0;
                 if (memchr(line, '\n', k)) break;
             }
+            if (k > 0 && !memchr(line, '\n', k)) { sy_close(c); continue; }
             line[k] = 0; dvb_chomp(line); if (strchr(line, '\n')) *strchr(line, '\n') = 0;
             rn = 0; resp[0] = 0;
             ovf = 0;
+            if (k > 0 && !strcmp(line, "affected-start")) {
+                if (selector_pid > 0 && sy_wait_status(selector_pid, 1, 0, 0, 0)) selector_pid = -1;
+                if (selector_pid <= 0) selector_pid = affected_listen(root, selector, ls, c);
+                if (selector_pid > 0) radd("OK\taffected\t%s\n", selector);
+                else radd("ERR\taffected\tunavailable\n");
+                sy_send_all_until(c, resp, rn, sy_deadline_in(250));
+                sy_close(c); last = sy_now_ms(); continue;
+            }
             if (k > 0 && !strncmp(line, "rel-", 4)) {
                 char *rb = 0; long rbl = 0;
                 if (rm_handle(line, dir, &rb, &rbl) == 0 && rb) {
@@ -1434,6 +1615,8 @@ static int serve(long ttl, long idle) {
         int wpid = nat_pids[--n_nat];
         (void)sy_kill(wpid);
     }
+    if (affected_end(selector_pid)) ev_add("affected.worker-residue", "service stop");
+    if (selector_pid > 0) (void)sy_unlink(selector);
     accept_trees_gc();
     if(s2_rx>=0){sy_close(s2_rx);sy_unlink(s2_path);}
     sy_close(ls); sy_unlink(sockp); sy_unlink(p);
@@ -5908,6 +6091,7 @@ static int usage(void) {
     fprintf(stderr, "usage: devsvc start|serve [--ttl S] [--idle S] | ping | stop | status [--paths] | config\n"
                     "       devsvc lock acquire NAME --owner O [--ttl S] | lock release NAME --owner O | lock list | lock status NAME\n"
                     "       devsvc run [--local] TOOL.cx [ARGS...] | events [--since N] | events emit KIND TEXT | events on-change PATH...\n"
+                    "       devsvc watch --product DIR [-j N] [--idle S] [--ttl S]: foreground development verdicts for edits\n"
                     "       devsvc git commit -m MSG (--whole PATH... | --whole-from FILE | --keyed PATH KEYS | --registered ID...) [--push] [--bg] [--cwd WORKTREE]: strict args, unknown option or --help -> rc 2, no commit;\n"
                     "         --whole-from FILE snapshots one repo-relative path per line before launch; paths are relative to the target worktree.\n"
                     "         last line: COMMIT_RESULT<TAB>COMMITTED<TAB>sha=<40><TAB>ref=<branch><TAB>job=<id><TAB>tip_contains=<yes|no> | NOT_COMMITTED<TAB>reason=<timeout|refused|blocked|ref-mismatch|unbound|running><TAB>job=<id>\n"
@@ -6643,7 +6827,7 @@ static int main2(int argc, char **argv) {
     }
     if (!strcmp(cmd, "wait")) return cmd_wait(argc, argv);
     if (!strcmp(cmd, "jobs")) return cmd_jobs();
-    if (!strcmp(cmd, "serve")) return serve(atol(opt(argc, argv, "--ttl", "1800")), atol(opt(argc, argv, "--idle", "300")));
+    if (!strcmp(cmd, "serve")) return serve(root, atol(opt(argc, argv, "--ttl", "1800")), atol(opt(argc, argv, "--idle", "300")));
     if (!strcmp(cmd, "start")) {
         int c = try_connect(1000);
         if (c >= 0) { sy_close(c); printf("OK\talready\t%s\n", sockp); return 0; }
@@ -6656,6 +6840,19 @@ static int main2(int argc, char **argv) {
     if (!strcmp(cmd, "ping") || !strcmp(cmd, "stop")) return say(request(root, cmd, 0));
     if (!strcmp(cmd, "status")) return cmd_status(root, argc > 0 && !strcmp(argv[0], "--paths"));
     if (!strcmp(cmd, "rel")) return cmd_rel(root, argc, argv);
+    if (!strcmp(cmd, "watch")) {
+        char *v[64] = {"--local", "--quiet", "tools/devbatch.cx", "--watch"};
+        if (argc > 59) return 2;
+        int selector_rc = request_until(root, "affected-start", 0, sy_now_ms() + 250);
+        if (selector_rc == 0 && !strncmp(resp, "OK\taffected\t/", 13)) {
+            dvb_chomp(resp);
+            if (sy_setenv("DEVSVC_AFFECTED_SOCKET", resp + 12, 1)) return 3;
+        } else fprintf(stderr, "DEV_WATCH\tscope=dev-devfast\tstatus=STANDALONE\treason=%s\n",
+                       selector_rc == 3 ? "no-devsvc-instance" : "selector-unavailable");
+        for (int i = 0; i < argc; i++) v[i + 4] = argv[i];
+        v[argc + 4] = 0;
+        return cmd_run(root, argc + 4, v);
+    }
     if (!strcmp(cmd, "run")) { for(int k=0;k<argc && argv[k][0]!='\0';k++){
         if(argv[k][0]=='-')continue;
         if(report_tool(argv[k])){report_kind="run";report_window=cl_cmd_outer_ms();}break;

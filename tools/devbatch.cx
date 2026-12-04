@@ -3,11 +3,16 @@
    Prepare DIR with tools/devfast-launch.cx -- --install DIR, or set DEVBATCH_PRODUCT.
    Use an explicit absolute TMPDIR outside the checkout. Logs stay there and
    are never read to decide a later test. DEVBATCH_CACHE holds build artifacts. */
+#pragma cx use dv.dvbwatch
 #pragma cx use cxlib.testplan
 #pragma cx use cxlib.batchcontract
 #pragma cx use dv.dvfenv
-#pragma cx use cxlib.netpack
+#pragma cx use sysx.processcore
 #pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use net.sock
+#pragma cx use net.tcp
+#pragma cx use net.unix
 #pragma cx use sys.env
 #pragma cx use sys.fs
 #pragma cx use sys.io
@@ -19,17 +24,28 @@
 enum { WIDTH_MAX = 32, PATH_CAP = 4096 };
 typedef struct {
     const char *id, *skip;
-    char *entry, *args, *marker;
-    int budget, found;
+    char *entry, *args, *marker, *coverage;
+    int budget, found, watch_priority;
 } Batch;
-typedef struct { Batch *rows; int n; const char *kit; long kit_n; } Selection;
+typedef struct { Batch *rows; int n; const char *kit; long kit_n; int capacity; } Selection;
+typedef struct { char *id, *sources; } WatchCover;
 typedef struct { int pid, fd, err; Batch *row; long stop; } Slot;
 static char root[PATH_CAP], session[PATH_CAP], launcher[PATH_CAP], fast[PATH_CAP], envcache[PATH_CAP];
 static long cutoff;
 static char *check_env[4], ape_values[3][PATH_CAP + 32];
+static char tmp_root[PATH_CAP];
+static int watch_width, watch_inner, watch_window, watching;
+static long watch_link;
+static Batch *watch_rows;
+static int watch_count;
+static WatchCover *watch_covers;
+static int watch_cover_n, watch_cover_cap;
+static const char *const watch_inputs[] = {"tests/batches.tsv", "tests/coverage.tsv", "build/tlib-prep.tsv", "build/limits.tsv"};
+static sy_stat_t watch_inputs_stat[4];
 
 static int refusal(const char *why) {
-    sy_eprintf("DEVBATCH_REFUSED\tscope=dev-devfast\treason=%s\n", why);
+    if (watching) { sy_printf("DEVBATCH_REFUSED\tscope=dev-devfast\treason=%s\n", why); fflush(stdout); }
+    else sy_eprintf("DEVBATCH_REFUSED\tscope=dev-devfast\treason=%s\n", why);
     return 2;
 }
 static int beneath(const char *p, const char *base) {
@@ -69,36 +85,51 @@ static int limit(const char *tab, long n, const char *id) {
     return value;
 }
 
+static void batch_fill(Batch *b, const tp_batch_view *v, const Selection *s) {
+    b->found = 1;
+    if (!tx_eqz(v->implementation, "IMPLEMENTED")) b->skip = "not-implemented";
+    else if (!tx_eqz(v->materials, "-")) b->skip = "requires-material";
+    else if (!tx_eqz(v->mode, "SOURCE")) b->skip = "prepared-entry";
+    else if (!tx_eqz(v->platform, "lnx/x86_64")) b->skip = "platform";
+    else if (!tx_eqz(v->headers, "product")) b->skip = "tree-headers";
+    else if (!tx_eqz(v->max_procs, "-")) b->skip = "registered-process-cap";
+    else if (bc_kit_entry(s->kit, s->kit_n, v->entry)) b->skip = "kit-entry";
+    else if (bc_has_arg(v->args, "kit") || bc_has_arg(v->args, "--kit")) b->skip = "kit-argument";
+    else {
+        b->entry = strdup(v->entry); b->args = strdup(v->args); b->marker = strdup(v->expect + 4);
+        b->budget = decimal(v->budget, 90);
+    }
+}
 static void read_batch(const tp_batch_view *v, void *opaque) {
     Selection *s = opaque;
-    for (int i = 0; i < s->n; i++) {
-        Batch *b = s->rows + i;
-        if (!tx_eqz(b->id, v->id)) continue;
-        b->found = 1;
-        if (!tx_eqz(v->implementation, "IMPLEMENTED")) b->skip = "not-implemented";
-        else if (!tx_eqz(v->materials, "-")) b->skip = "requires-material";
-        else if (!tx_eqz(v->mode, "SOURCE")) b->skip = "prepared-entry";
-        else if (!tx_eqz(v->platform, "lnx/x86_64")) b->skip = "platform";
-        else if (!tx_eqz(v->headers, "product")) b->skip = "tree-headers";
-        else if (!tx_eqz(v->max_procs, "-")) b->skip = "registered-process-cap";
-        else if (bc_kit_entry(s->kit, s->kit_n, v->entry)) b->skip = "kit-entry";
-        else if (bc_has_arg(v->args, "kit") || bc_has_arg(v->args, "--kit")) b->skip = "kit-argument";
-        else {
-            b->entry = strdup(v->entry); b->args = strdup(v->args); b->marker = strdup(v->expect + 4);
-            b->budget = decimal(v->budget, 90);
-        }
+    if (s->capacity) {
+        if (s->n >= s->capacity) return;
+        Batch *b = s->rows + s->n++;
+        b->id = strdup(v->id);
+        b->coverage = strdup(v->coverage);
+        batch_fill(b, v, s);
+    } else for (int i = 0; i < s->n; i++) if (tx_eqz(s->rows[i].id, v->id)) {
+        batch_fill(s->rows + i, v, s);
         return;
     }
 }
-static void read_coverage(const tp_coverage_view *v, void *opaque) { (void)v; (void)opaque; }
+static void read_coverage(const tp_coverage_view *v, void *opaque) {
+    Selection *s = opaque;
+    if (!s->capacity || !v->implemented_batch || !watch_covers) return;
+    WatchCover *c = watch_covers + watch_cover_n;
+    if (watch_cover_n == watch_cover_cap) return;
+    c->id = strdup(v->id); c->sources = strdup(v->source);
+    if (c->id && c->sources) watch_cover_n++;
+    else { mm_free(c->id); mm_free(c->sources); }
+}
 
 static int emit_record(const Batch *b, const char *status, const char *reason, int rc, int assertions,
                        long build, long run, const char *logs, int exit_code, const char *symbol, int symbol_n) {
     char line[PATH_CAP + 700], count[24] = "UNMEASURED";
     if (assertions >= 0 && cx_fmt(count, sizeof count, "%d", assertions)) return 1;
-    if (cx_fmt(line, sizeof line, "DEV_BATCH\tid=%s\tstatus=%s\tscope=dev-devfast\treason=%s%s%.*s\trc=%d\tassertions=%s\tcompile_ms=%ld\trun_ms=%ld\tlogs=%s\n",
+    if (cx_fmt(line, sizeof line, "DEV_BATCH\tid=%s\tstatus=%s\tscope=dev-devfast\treason=%s%s%.*s\trc=%d\tassertions=%s\tcompile_ms=%ld\tlink_ms=%ld\trun_ms=%ld\tdone_at_ms=%ld\tlogs=%s\n",
                b->id, status, reason, symbol_n ? "\tsymbol=" : "", symbol_n, symbol,
-               rc, count, build, run, logs)) return 1;
+               rc, count, build > watch_link ? build - watch_link : 0, watch_link, run, sy_now_ms(), logs)) return 1;
     return sy_write_all(1, line, strlen(line)) ? 1 : exit_code;
 }
 static int emit(const Batch *b, const char *status, const char *reason, int rc, int assertions,
@@ -121,7 +152,7 @@ static int phase_run(char **argv, char **envadd, long end, np_result *r, int *ti
     char why[400];
     int secs = (int)((end - sy_now_ms()) / 1000);
     if (secs < 1) { *timed = 1; return -1; }
-    int transport = np_run(argv, root, envadd, secs, r, why, sizeof why);
+    int transport = pc_run(argv, root, envadd, secs, r, why, sizeof why, 1);
     if (transport) {
         *timed = r->residue == 0 && !strncmp(why, "subprocess.TimeoutExpired", 25);
         while (sy_wait_any(1, 0, 0, 0) > 0);
@@ -170,6 +201,28 @@ static DevRefusal devfast_refusal(const char *log, long n) {
     return (DevRefusal){0};
 }
 
+/* Timing and diagnostics belong to this execution, not a cached verdict. */
+static void compile_note(const Batch *b, const np_result *r, int rc) {
+    const char *p = r->err;
+    if (!p) return;
+    for (long at = 0; at < r->errn;) {
+        const char *e = memchr(p + at, '\n', r->errn - at);
+        if (!e) e = p + r->errn;
+        long n = e - (p + at);
+        if (tx_prefix(p + at, n, "DEVFAST units=", 14)) {
+            long field = tx_find(p + at, n, " link_ms=", 9);
+            if (field >= 0) watch_link = atol(p + at + field + 9);
+        }
+        if (watching && rc && tx_prefix(p + at, n, "DEVFAST_REFUSED ", 16)) {
+            char line[1000];
+            int len = n > 750 ? 750 : (int)n;
+            if (!cx_fmt(line, sizeof line, "DEV_WATCH_DIAG\tscope=dev-devfast\tid=%s\t%.*s\n", b->id, len, p + at))
+                (void)sy_write_all(1, line, strlen(line));
+        }
+        at = e - p + 1;
+    }
+}
+
 static int worker(void *opaque) {
     Slot *s = opaque; Batch *b = s->row;
     long start = sy_now_ms();
@@ -186,26 +239,28 @@ static int worker(void *opaque) {
         return emit(b, "FAIL", arg_err, 2, -1, 0, 0, "-", 1);
     }
     run[narg + 1] = 0;
-    if (sy_mkdir(dir, 0700) || np_subreaper() < 0)
+    if (sy_mkdir(dir, 0700) || rp_subreaper() < 0)
         return emit(b, "FAIL", "worker-setup", 2, -1, 0, 0, dir, 1);
     /* The native check inherits the caller and the normal APE handoff, never
        these private overrides for the compiler. */
     char *compile[] = {"/usr/bin/env", "-u", "UNISACC_TABLES", "-u", "UNISACC_BATCH_TIMES",
         "-u", "UNISACC_TLIB_CACHE", "-u", "UNISACC_PREP_CACHE", "-u", "UNISACC_APE_SELF", "-u", "UNISA_CONTAINER",
+        "-u", "UNISACC_BOUND_DEADLINE_MONO",
         envcache, "DF_FLAGS=", "DF_VERBOSE=1", output, secs, fast, b->entry, 0};
     np_result r = {0}; int timed = 0;
     int transport = phase_run(compile, 0, s->stop, &r, &timed);
     long built = sy_now_ms();
     int rc = r.rc, saved = save(dir, "compile", &r);
+    compile_note(b, &r, rc);
     DevRefusal refused = {0};
     if (!saved && !transport && rc == 2) refused = devfast_refusal(r.err, r.errn);
     if (refused.symbol_n) {
         int result = emit_record(b, "FAIL", "dev-link-unresolved", rc, -1, built - start, 0, dir, 1,
                                  refused.symbol, refused.symbol_n);
-        np_free(&r);
+        pc_free(&r);
         return result;
     }
-    np_free(&r);
+    pc_free(&r);
     if (refused.unsupported) return emit(b, "SKIP", "devfast-unsupported", rc, -1, built - start, 0, dir, 4);
     if (saved || transport || rc || sy_is_reg(elf) != 1)
         return emit(b, saved || !timed ? "FAIL" : "UNKNOWN", saved ? "compile-log" : timed ? "compile-timeout" :
@@ -217,7 +272,7 @@ static int worker(void *opaque) {
     int marker = 0, assertions = 0;
     if (!transport) bc_observe(r.out, r.outn, b->marker, &marker, &assertions);
     rc = r.rc; saved = save(dir, "check", &r);
-    np_free(&r);
+    pc_free(&r);
     const char *why = saved ? "check-log" : timed ? "check-timeout" : transport == -2 ? "check-residue" :
                       transport ? "check-transport" : rc < 0 ? "child-signal" : rc ? "child-exit" :
                       !marker ? "missing-marker" : marker != 1 ? "duplicate-marker" : 0;
@@ -225,7 +280,59 @@ static int worker(void *opaque) {
                 transport ? -1 : assertions, built - start, ended - built, dir, !why ? 0 : timed && !saved ? 3 : 1);
 }
 
-static int affected(char **files, int n, Batch *rows, int cap, np_result *r) {
+static int affected_resident(char **paths, int n, np_result *r) {
+    const char *socket = sy_env("DEVSVC_AFFECTED_SOCKET");
+    if (!socket || socket[0] != '/' || sy_env("GIT_DIR") || sy_env("GIT_WORK_TREE") ||
+        sy_env("GIT_COMMON_DIR") || sy_env("GIT_INDEX_FILE") || sy_env("GIT_CONFIG_COUNT") ||
+        strpbrk(root, "\t\r\n")) return -1;
+    char req[8192];
+    if (cx_fmt(req, sizeof req, "affected-exact\t%s\tselect", root)) return -1;
+    int at = strlen(req);
+    for (int i = 0; i < n; i++) {
+        const char *p = paths[i];
+        if (!*p || strpbrk(p, "\t\r\n") || cx_fmt(req + at, sizeof req - at, "\t%s", p)) return -1;
+        at += strlen(req + at);
+    }
+    if (at + 1 >= sizeof req) return -1;
+    req[at++] = '\n';
+    int fd = sy_unix_connect(socket, sy_deadline_in(50));
+    if (fd < 0) return -1;
+    long left = cutoff - sy_now_ms();
+    sy_deadline_t deadline = sy_deadline_in(left > 12000 ? 12000 : left);
+    int tr = left <= 0 || sy_send_all_until(fd, req, at, deadline);
+    char *out = 0;
+    long size = 0, cap = 0;
+    char buf[8192];
+    while (!tr) {
+        long got = sy_recv_until(fd, buf, sizeof buf, deadline);
+        if (got <= 0) { tr = got < 0; break; }
+        if (size + got >= (1 << 21)) { tr = 1; break; }
+        if (size + got + 1 > cap) {
+            cap = (size + got + 1) * 2;
+            char *next = out ? mm_grow(out, cap) : mm_alloc(cap);
+            if (!next) { tr = 1; break; }
+            out = next;
+        }
+        if (mm_copy(out + size, cap - size, buf, got)) { tr = 1; break; } size += got;
+    }
+    sy_close(fd);
+    if (!tr && size && out[size - 1] == '\n') {
+        static const char warm[] = "AFFECTED_RESIDENT\tmode=warm\telapsed_ms=";
+        static const char cold[] = "AFFECTED_RESIDENT\tmode=cold\telapsed_ms=";
+        char *final = out + size - 1;
+        out[size] = 0;
+        while (final > out && final[-1] != '\n') final--;
+        if ((!strncmp(final, warm, sizeof warm - 1) || !strncmp(final, cold, sizeof cold - 1)) &&
+            strstr(final, "\tlex_reused=")) {
+            r->out = out; r->outn = size; r->rc = 0;
+            return 0;
+        }
+    }
+    mm_free(out);
+    return -1;
+}
+
+static int affected_exec(char **files, int n, np_result *r) {
     char **args = mm_alloc((n + 8) * sizeof *args);
     if (!args) return -1;
     int k = 0;
@@ -235,9 +342,11 @@ static int affected(char **files, int n, Batch *rows, int cap, np_result *r) {
     args[k] = 0;
     int timed = 0, tr = phase_run(args, 0, cutoff, r, &timed);
     mm_free(args);
-    if (save(session, "affected", r) || tr || r->rc) return -1;
+    return save(session, "affected", r) || tr || r->rc ? -1 : 0;
+}
+static int affected_ids(char *at, long size, Batch *rows, int cap) {
     int count = 0, summary = 0;
-    char *at = r->out, *limit = at + r->outn;
+    const char *limit = at + size;
     while (at < limit) {
         char *end = memchr(at, '\n', limit - at);
         if (!end) return -1;
@@ -251,7 +360,7 @@ static int affected(char **files, int n, Batch *rows, int cap, np_result *r) {
     return summary == 1 ? count : -1;
 }
 static int transfer(int fd) {
-    char line[PATH_CAP + 700];
+    char line[8192];
     int n = 0;
     while (n < sizeof line) {
         long r = sy_read(fd, line + n, sizeof line - n);
@@ -262,7 +371,7 @@ static int transfer(int fd) {
     }
     return n && line[n - 1] == '\n' && !sy_write_all(1, line, n) ? 0 : -1;
 }
-static int supervise(Batch *rows, int n, int width, int inner) {
+static int supervise(Batch *rows, int n, int width, int inner, int protect) {
     Slot slots[WIDTH_MAX] = {0};
     int next = 0, active = 0, pass = 0, skipped = 0, failed = 0, unknown = 0;
     while (next < n || active) {
@@ -291,6 +400,7 @@ static int supervise(Batch *rows, int n, int width, int inner) {
                 char report[300];
                 timed = 1;
                 int keep[WIDTH_MAX], nk = 0;
+                if (protect) keep[nk++] = protect;
                 for (int j = 0; j < width; j++) if (j != i && slots[j].pid) keep[nk++] = slots[j].pid;
                 int residue = rp_kill_tree(s->pid, 1000, keep, nk, report, sizeof report);
                 if (residue < 0) w = sy_kill(s->pid);
@@ -315,62 +425,252 @@ static int supervise(Batch *rows, int n, int width, int inner) {
               pass, failed, unknown, skipped, session);
     return failed ? 1 : unknown ? 3 : 0;
 }
+static int run_batches(char **args, int n, int files, int width, int inner, const char *reg);
+static int load_rows(const char *reg, Selection *s);
+static int batch_compare(const void *l, const void *r) {
+    return strcmp(((const Batch *)l)->id, ((const Batch *)r)->id);
+}
+static void batch_clear(Batch *b) {
+    mm_free(b->entry); mm_free(b->args); mm_free(b->marker); mm_free(b->coverage);
+}
+static int cover_compare(const void *l, const void *r) {
+    return strcmp(((const WatchCover *)l)->id, ((const WatchCover *)r)->id);
+}
+static void watch_covers_free(void) {
+    for (int i = 0; i < watch_cover_n; i++) {
+        mm_free(watch_covers[i].id); mm_free(watch_covers[i].sources);
+    }
+    mm_free(watch_covers); watch_covers = 0; watch_cover_n = 0;
+}
+static Batch *watch_row(const char *id) {
+    Batch key = {0}; key.id = id;
+    return bsearch(&key, watch_rows, watch_count, sizeof key, batch_compare);
+}
+static int watch_facts(int capture) {
+    for (int i = 0; i < 4; i++) {
+        sy_stat_t a, *b = watch_inputs_stat + i;
+        if (sy_stat(watch_inputs[i], &a) || a.kind != 'f') return -1;
+        if (capture) *b = a;
+        else if (a.dev != b->dev || a.ino != b->ino || a.size != b->size ||
+                 a.mtime_ns != b->mtime_ns || a.ctime_ns != b->ctime_ns) return -1;
+    }
+    return 0;
+}
+static void watch_prepare(long end) {
+    int cap = tp_batch_cap();
+    Batch *rows = mm_zalloc(cap * sizeof *rows);
+    if (!rows) return;
+    Selection s = {rows, 0, 0, 0, cap};
+    if (!load_rows("tests", &s) && !watch_facts(0) && sy_now_ms() < end) {
+        qsort(rows, s.n, sizeof *rows, batch_compare);
+        if (watch_cover_n) qsort(watch_covers, watch_cover_n, sizeof *watch_covers, cover_compare);
+        watch_rows = rows; watch_count = s.n;
+    } else {
+        for (int i = 0; i < s.n; i++) { mm_free((void *)rows[i].id); batch_clear(rows + i); }
+        mm_free(rows); watch_covers_free();
+    }
+    sy_printf("DEV_WATCH_PREP\tscope=dev-devfast\tbatch_index=%s\n", watch_rows ? "ready" : "unavailable");
+    fflush(stdout);
+}
+/* Prefer the closest explicitly declared coverage, but only order rows from
+   this generation's affected invocation. */
+static int covered_sources(const Batch *b, char **paths, int n) {
+    int best = 0;
+    if (!b->coverage) return 0;
+    for (const char *p = b->coverage; *p;) {
+        const char *end = strchr(p, ',');
+        long len = end ? end - p : strlen(p);
+        char key[128];
+        if (!tx_copy(key, sizeof key, p, len) && watch_cover_n) {
+            WatchCover query = {key, 0};
+            WatchCover *c = bsearch(&query, watch_covers, watch_cover_n, sizeof *watch_covers, cover_compare);
+            if (c) {
+                const char *x = c->sources;
+                int count = 0, match = 0;
+                while (*x) {
+                    if (*x == ' ' || *x == '\t' || *x == ',' || *x == '+') { x++; continue; }
+                    const char *y = x;
+                    while (*y && *y != ' ' && *y != '\t' && *y != ',' && *y != '+') y++;
+                    if (*x != '/' || y - x != 1) {
+                        count++;
+                        for (int i = 0; !match && i < n; i++) match = tx_same(x, y - x, paths[i], strlen(paths[i]));
+                    }
+                    x = y;
+                }
+                if (match && (!best || count < best)) best = count;
+            }
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    return best;
+}
+static int watch_compare(const void *l, const void *r) {
+    const Batch *a = l, *b = r;
+    if (a->watch_priority != b->watch_priority) return a->watch_priority - b->watch_priority;
+    return batch_compare(l, r);
+}
+static void watch_select(const char *plan, int n, long ms) {
+    sy_printf("DEV_WATCH_SELECT\tscope=dev-devfast\tstatus=%s\tbatches=%d\tselect_ms=%ld\tplan=%s\tlogs=%s\n",
+              n < 0 ? "FAIL" : n ? "SELECTED" : "UNSELECTED", n, ms, plan, session);
+    fflush(stdout);
+}
+static int watch_generation(char **paths, int n, long hard) {
+    watching = 1;
+    cutoff = sy_now_ms() + (watch_window - 4) * 1000L;
+    if (cutoff > hard) cutoff = hard;
+    if (watch_facts(0)) return refusal("watch-input-tables-changed-restart");
+    for (int i = 0; i < n; i++) {
+        sy_stat_t s;
+        int e = sy_lstat(paths[i], &s);
+        if (e == -ENOENT) sy_printf("DEV_WATCH_MISSING\tscope=dev-devfast\tpath=%s\n", paths[i]);
+        else if (e) return refusal("watch-path-stat");
+    }
+    fflush(stdout);
+    if (rp_subreaper()) return refusal("generation-reaper");
+    if (!watch_rows) return run_batches(paths, n, 1, watch_width, watch_inner, "tests");
+    if (sy_mkdtemp(tmp_root, "devbatch-", session, sizeof session)) return refusal("cannot-create-private-session");
+    np_result selection = {0};
+    long start = sy_now_ms();
+    int cap = tp_batch_cap();
+    Batch *rows = mm_zalloc(cap * sizeof *rows);
+    if (!rows) return refusal("batch-allocation");
+    int resident = !affected_resident(paths, n, &selection);
+    int saved = resident && save(session, "affected-resident", &selection);
+    int total = resident && !saved ? affected_ids(selection.out, selection.outn, rows, cap) : -1;
+    if (total < 0) {
+        resident = 0;
+        pc_free(&selection);
+        total = affected_exec(paths, n, &selection) ? -1 : affected_ids(selection.out, selection.outn, rows, cap);
+    }
+    int rc = 0, direct = 0;
+    for (int i = 0; i < total; i++) {
+        Batch *b = watch_row(rows[i].id);
+        if (b) rows[i] = *b;
+        int priority = rows[i].found && !rows[i].skip ? covered_sources(rows + i, paths, n) : 0;
+        rows[i].watch_priority = priority ? priority : 0x7fffffff;
+        if (priority) direct++;
+    }
+    if (total > 1 && direct) qsort(rows, total, sizeof *rows, watch_compare);
+    watch_select(resident ? "exact-resident" : "exact", total, sy_now_ms() - start);
+    if (total < 0) rc = 2;
+    else {
+        if (direct) rc = supervise(rows, direct, watch_width, watch_inner, 0);
+        if (total > direct) {
+            int later = supervise(rows + direct, total - direct, watch_width, watch_inner, 0);
+            if (later == 1 || !rc) rc = later;
+        }
+    }
+    pc_free(&selection);
+    mm_free(rows);
+    fflush(stdout);
+    return rc;
+}
 int main(int argc, char **argv) {
     long started = sy_now_ms();
-    int i = 1, width = 4, files = 0;
+    int i = 1, width = 4, files = 0, watch = 0, idle = 15, ttl = 0;
     const char *product = sy_env("DEVBATCH_PRODUCT");
     for (; i < argc; i++) {
         if (tx_eqz(argv[i], "--product") && i + 1 < argc) product = argv[++i];
         else if (tx_eqz(argv[i], "-j") && i + 1 < argc) width = decimal(argv[++i], WIDTH_MAX);
+        else if (tx_eqz(argv[i], "--watch")) watch = 1;
+        else if (tx_eqz(argv[i], "--idle") && i + 1 < argc) idle = decimal(argv[++i], 90);
+        else if (tx_eqz(argv[i], "--ttl") && i + 1 < argc) {
+            if (!(ttl = decimal(argv[++i], 90))) return refusal("invalid-watch-ttl");
+        }
         else if (tx_eqz(argv[i], "--files")) { files = 1; i++; break; }
         else break;
     }
     int n = argc - i, cap = tp_batch_cap();
-    if (!n || !width || !product || n > cap) return refusal("usage: --product DIR [-j N] (ID... | --files PATH...)");
+    if ((!watch && (!n || ttl || idle != 15)) || (watch && (n || files || !idle)) || !width || !product || n > cap)
+        return refusal("usage: --product DIR [-j N] (ID... | --files PATH... | --watch [--idle S] [--ttl S])");
     for (int k = i; k < argc; k++) if (!argv[k][0] || argv[k][0] == '-') return refusal("unexpected-option");
-    char tmp[PATH_CAP], prod[PATH_CAP], cache[PATH_CAP], tables[PATH_CAP], cov[PATH_CAP], ape[PATH_CAP];
+    char prod[PATH_CAP], cache[PATH_CAP], ape[PATH_CAP];
     const char *t = sy_env("TMPDIR"), *c = sy_env("DEVBATCH_CACHE"), *reg = sy_env_or("UNISACC_TABLES", "tests");
-    if (sy_realpath(".", root, sizeof root) < 0 || !t || t[0] != '/' || sy_realpath(t, tmp, sizeof tmp) < 0 || beneath(tmp, root))
+    if (sy_realpath(".", root, sizeof root) < 0 || !t || t[0] != '/' || sy_realpath(t, tmp_root, sizeof tmp_root) < 0 || beneath(tmp_root, root))
         return refusal("need-absolute-TMPDIR-outside-checkout");
     if (cx_fmt(ape, sizeof ape, "%s/unisacc.com", root) || !dvfe_ape_env(ape, check_env, &ape_values[0][0], sizeof ape_values[0]))
         return refusal("ordinary-launcher-environment-unrecognized");
     if (sy_realpath(product, prod, sizeof prod) < 0 || cx_fmt(launcher, sizeof launcher, "%s/cx.sh", prod) || sy_is_reg(launcher) != 1 ||
         cx_fmt(fast, sizeof fast, "%s/devfast", prod) || sy_is_reg(fast) != 1) return refusal("invalid-development-product");
-    if (c ? c[0] != '/' || cx_fmt(cache, sizeof cache, "%s", c) : cx_fmt(cache, sizeof cache, "%s/devbatch-cache", tmp))
+    if (c ? c[0] != '/' || cx_fmt(cache, sizeof cache, "%s", c) : cx_fmt(cache, sizeof cache, "%s/devbatch-cache", tmp_root))
         return refusal("invalid-build-cache-path");
-    if (cx_fmt(envcache, sizeof envcache, "DF_CACHE=%s", cache) || sy_mkdtemp(tmp, "devbatch-", session, sizeof session))
-        return refusal("cannot-create-private-session");
-    unsigned char *lim = 0, *r = 0, *v = 0, *kit = 0;
-    int64_t ln = 0, rn = 0, cn = 0, kn = 0;
+    if (cx_fmt(envcache, sizeof envcache, "DF_CACHE=%s", cache)) return refusal("invalid-build-cache-path");
+    unsigned char *lim = 0;
+    int64_t ln = 0;
     if (sy_read_file("build/limits.tsv", &lim, &ln, 1 << 16)) return refusal("cannot-read-limits");
     int inner = limit((char *)lim, ln, "cmd.inner"), window = limit((char *)lim, ln, "cmd.window");
     mm_free(lim);
     if (!inner || window <= 5 || inner > window - 5) return refusal("invalid-limit-table");
     cutoff = started + (window - 4) * 1000L;
+    if (watch) {
+        if (!tx_eqz(reg, "tests") || ttl > window - 4) return refusal("watch-registry-or-deadline");
+        if (watch_facts(1)) return refusal("cannot-stat-watch-input-tables");
+        watch_width = width; watch_inner = inner; watch_window = window;
+        int rc = dvbw_run(watch_prepare, watch_generation, ttl ? started + ttl * 1000L : cutoff, idle * 1000);
+        for (int i = 0; i < watch_count; i++) {
+            mm_free((void *)watch_rows[i].id);
+            batch_clear(watch_rows + i);
+        }
+        mm_free(watch_rows);
+        watch_covers_free();
+        return rc;
+    }
+    return run_batches(argv + i, n, files, width, inner, reg);
+}
+static int load_rows(const char *reg, Selection *s) {
+    char tables[PATH_CAP], cov[PATH_CAP], why[1200];
+    unsigned char *r = 0, *v = 0, *kit = 0;
+    int64_t rn = 0, cn = 0, kn = 0;
+    int err = cx_fmt(tables, sizeof tables, "%s/batches.tsv", reg) || cx_fmt(cov, sizeof cov, "%s/coverage.tsv", reg) ||
+        sy_read_file(tables, &r, &rn, 1 << 22) || sy_read_file(cov, &v, &cn, 1 << 22) ||
+        sy_read_file("build/tlib-prep.tsv", &kit, &kn, 1 << 20);
+    int rc = 2;
+    if (err) refusal("cannot-read-registry-or-kit-list");
+    else {
+        s->kit = (char *)kit; s->kit_n = kn;
+        if (s->capacity) {
+            watch_cover_cap = 1;
+            for (long i = 0; i < cn; i++) watch_cover_cap += v[i] == '\n';
+            watch_covers = mm_zalloc(watch_cover_cap * sizeof *watch_covers);
+        }
+        tp_observer observer = {read_batch, read_coverage, s}; tp_summary summary;
+        if (tp_visit(root, (char *)r, rn, (char *)v, cn, &observer, &summary, why, sizeof why)) refusal(why);
+        else {
+            rc = 0;
+            for (int i = 0; i < s->n; i++) {
+                Batch *b = s->rows + i;
+                if (!b->id || (b->found && !b->skip && (!b->entry || !b->args || !b->marker || !b->budget))) {
+                    rc = refusal("batch-allocation-or-budget"); break;
+                }
+            }
+        }
+    }
+    mm_free(r); mm_free(v); mm_free(kit);
+    return rc;
+}
+static int run_batches(char **args, int n, int files, int width, int inner, const char *reg) {
+    int cap = tp_batch_cap(), rc = 0;
+    if (files && !tx_eqz(reg, "tests")) return refusal("affected-requires-default-tables");
+    if (sy_mkdtemp(tmp_root, "devbatch-", session, sizeof session)) return refusal("cannot-create-private-session");
     Batch *rows = mm_zalloc((files ? cap : n) * sizeof *rows);
     if (!rows) return refusal("batch-allocation");
     np_result selection = {0};
     if (files) {
-        if (!tx_eqz(reg, "tests")) return refusal("affected-requires-default-tables");
-        n = affected(argv + i, n, rows, cap, &selection);
-        if (n < 0) { sy_eprintf("logs=%s\n", session); return refusal("affected-selection"); }
-    } else for (int k = 0; k < n; k++) rows[k].id = argv[i + k];
+        long selecting = sy_now_ms();
+        n = affected_exec(args, n, &selection) ? -1 : affected_ids(selection.out, selection.outn, rows, cap);
+        if (watching) watch_select("exact", n, sy_now_ms() - selecting);
+        if (n < 0) { sy_eprintf("logs=%s\n", session); rc = refusal("affected-selection"); goto done; }
+    } else for (int k = 0; k < n; k++) rows[k].id = args[k];
     for (int a = 0; a < n; a++) {
-        if (!batch_id(rows[a].id)) return refusal("invalid-batch-id");
-        for (int b = 0; b < a; b++) if (tx_eqz(rows[a].id, rows[b].id)) return refusal("duplicate-batch-id");
+        if (!batch_id(rows[a].id)) { rc = refusal("invalid-batch-id"); goto done; }
+        for (int b = 0; b < a; b++) if (tx_eqz(rows[a].id, rows[b].id)) { rc = refusal("duplicate-batch-id"); goto done; }
     }
-    if (cx_fmt(tables, sizeof tables, "%s/batches.tsv", reg) || cx_fmt(cov, sizeof cov, "%s/coverage.tsv", reg) ||
-        sy_read_file(tables, &r, &rn, 1 << 22) || sy_read_file(cov, &v, &cn, 1 << 22) ||
-        sy_read_file("build/tlib-prep.tsv", &kit, &kn, 1 << 20)) return refusal("cannot-read-registry-or-kit-list");
-    Selection s = {rows, n, (char *)kit, kn};
-    tp_observer observer = {read_batch, read_coverage, &s}; tp_summary summary; char why[1200];
-    int rc = tp_visit(root, (char *)r, rn, (char *)v, cn, &observer, &summary, why, sizeof why);
-    mm_free(r); mm_free(v); mm_free(kit);
-    if (rc) return refusal(why);
-    for (int k = 0; k < n; k++) if (rows[k].found && !rows[k].skip && (!rows[k].entry || !rows[k].args || !rows[k].marker || !rows[k].budget))
-        return refusal("batch-allocation-or-budget");
-    rc = supervise(rows, n, width, inner);
-    for (int k = 0; k < n; k++) { mm_free(rows[k].entry); mm_free(rows[k].args); mm_free(rows[k].marker); }
-    np_free(&selection); mm_free(rows);
+    Selection s = {rows, n, 0, 0, 0};
+    rc = load_rows(reg, &s);
+    if (!rc) rc = supervise(rows, n, width, inner, 0);
+done:
+    for (int k = 0; k < n; k++) batch_clear(rows + k);
+    pc_free(&selection); mm_free(rows);
     return rc;
 }
