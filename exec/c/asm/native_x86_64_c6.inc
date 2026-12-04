@@ -8928,7 +8928,7 @@ Nk5_930g:
  movl $930,%r15d
  jmp natk_gen
 
-/* model ns=2208 nq=1252 nrg=365 start=2205: 111 states translated */
+/* model ns=2208 nq=1252 nrg=365 start=2205: 177 states translated */
 .p2align 2
 .globl Nk6_tab
 Nk6_tab:
@@ -8940,7 +8940,7 @@ Nk6_tab:
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,Nk6_i62-Nk6_tab,Nk6_i63-Nk6_tab
- .long 0,0,0,0,0,0,0,0
+ .long Nk6_i64-Nk6_tab,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,Nk6_i89-Nk6_tab,0,0,0,0,0,0
@@ -8953,48 +8953,48 @@ Nk6_tab:
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long Nk6_i160-Nk6_tab,Nk6_i161-Nk6_tab,Nk6_i162-Nk6_tab,Nk6_i163-Nk6_tab,Nk6_i164-Nk6_tab,Nk6_i165-Nk6_tab,Nk6_i166-Nk6_tab,Nk6_i167-Nk6_tab
- .long Nk6_i168-Nk6_tab,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,Nk6_i196-Nk6_tab,0,0,0
- .long 0,0,0,0,0,0,0,0
- .long Nk6_i208-Nk6_tab,0,0,0,0,0,0,0
+ .long Nk6_i168-Nk6_tab,Nk6_i169-Nk6_tab,Nk6_i170-Nk6_tab,0,Nk6_i172-Nk6_tab,Nk6_i173-Nk6_tab,Nk6_i174-Nk6_tab,0
+ .long Nk6_i176-Nk6_tab,Nk6_i177-Nk6_tab,Nk6_i178-Nk6_tab,Nk6_i179-Nk6_tab,Nk6_i180-Nk6_tab,Nk6_i181-Nk6_tab,Nk6_i182-Nk6_tab,Nk6_i183-Nk6_tab
+ .long Nk6_i184-Nk6_tab,Nk6_i185-Nk6_tab,Nk6_i186-Nk6_tab,Nk6_i187-Nk6_tab,0,0,0,Nk6_i191-Nk6_tab
+ .long Nk6_i192-Nk6_tab,Nk6_i193-Nk6_tab,0,0,Nk6_i196-Nk6_tab,Nk6_i197-Nk6_tab,0,0
+ .long 0,0,0,0,0,0,0,Nk6_i207-Nk6_tab
+ .long Nk6_i208-Nk6_tab,0,0,0,0,0,Nk6_i214-Nk6_tab,Nk6_i215-Nk6_tab
  .long Nk6_i216-Nk6_tab,Nk6_i217-Nk6_tab,Nk6_i218-Nk6_tab,Nk6_i219-Nk6_tab,Nk6_i220-Nk6_tab,Nk6_i221-Nk6_tab,0,0
  .long 0,0,Nk6_i226-Nk6_tab,Nk6_i227-Nk6_tab,Nk6_i228-Nk6_tab,Nk6_i229-Nk6_tab,Nk6_i230-Nk6_tab,Nk6_i231-Nk6_tab
- .long 0,0,0,0,0,0,0,Nk6_i239-Nk6_tab
- .long Nk6_i240-Nk6_tab,Nk6_i241-Nk6_tab,0,0,0,0,0,0
- .long 0,0,Nk6_i250-Nk6_tab,Nk6_i251-Nk6_tab,Nk6_i252-Nk6_tab,Nk6_i253-Nk6_tab,Nk6_i254-Nk6_tab,Nk6_i255-Nk6_tab
+ .long 0,0,0,0,Nk6_i236-Nk6_tab,Nk6_i237-Nk6_tab,Nk6_i238-Nk6_tab,Nk6_i239-Nk6_tab
+ .long Nk6_i240-Nk6_tab,Nk6_i241-Nk6_tab,0,Nk6_i243-Nk6_tab,Nk6_i244-Nk6_tab,0,0,0
+ .long 0,Nk6_i249-Nk6_tab,Nk6_i250-Nk6_tab,Nk6_i251-Nk6_tab,Nk6_i252-Nk6_tab,Nk6_i253-Nk6_tab,Nk6_i254-Nk6_tab,Nk6_i255-Nk6_tab
  .long Nk6_i256-Nk6_tab,Nk6_i257-Nk6_tab,Nk6_i258-Nk6_tab,0,0,Nk6_i261-Nk6_tab,Nk6_i262-Nk6_tab,0
- .long 0,Nk6_i265-Nk6_tab,Nk6_i266-Nk6_tab,0,Nk6_i268-Nk6_tab,Nk6_i269-Nk6_tab,Nk6_i270-Nk6_tab,Nk6_i271-Nk6_tab
+ .long 0,Nk6_i265-Nk6_tab,Nk6_i266-Nk6_tab,Nk6_i267-Nk6_tab,Nk6_i268-Nk6_tab,Nk6_i269-Nk6_tab,Nk6_i270-Nk6_tab,Nk6_i271-Nk6_tab
  .long Nk6_i272-Nk6_tab,Nk6_i273-Nk6_tab,Nk6_i274-Nk6_tab,Nk6_i275-Nk6_tab,Nk6_i276-Nk6_tab,Nk6_i277-Nk6_tab,Nk6_i278-Nk6_tab,Nk6_i279-Nk6_tab
  .long 0,0,0,0,0,0,0,0
  .long 0,0,Nk6_i290-Nk6_tab,Nk6_i291-Nk6_tab,0,Nk6_i293-Nk6_tab,Nk6_i294-Nk6_tab,Nk6_i295-Nk6_tab
- .long Nk6_i296-Nk6_tab,Nk6_i297-Nk6_tab,Nk6_i298-Nk6_tab,Nk6_i299-Nk6_tab,Nk6_i300-Nk6_tab,Nk6_i301-Nk6_tab,Nk6_i302-Nk6_tab,0
- .long 0,0,Nk6_i306-Nk6_tab,0,Nk6_i308-Nk6_tab,Nk6_i309-Nk6_tab,Nk6_i310-Nk6_tab,Nk6_i311-Nk6_tab
- .long Nk6_i312-Nk6_tab,0,0,0,0,0,0,0
+ .long Nk6_i296-Nk6_tab,Nk6_i297-Nk6_tab,Nk6_i298-Nk6_tab,Nk6_i299-Nk6_tab,Nk6_i300-Nk6_tab,Nk6_i301-Nk6_tab,Nk6_i302-Nk6_tab,Nk6_i303-Nk6_tab
+ .long Nk6_i304-Nk6_tab,Nk6_i305-Nk6_tab,Nk6_i306-Nk6_tab,0,Nk6_i308-Nk6_tab,Nk6_i309-Nk6_tab,Nk6_i310-Nk6_tab,Nk6_i311-Nk6_tab
+ .long Nk6_i312-Nk6_tab,0,0,0,0,0,Nk6_i318-Nk6_tab,Nk6_i319-Nk6_tab
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,Nk6_i355-Nk6_tab,Nk6_i356-Nk6_tab,0,Nk6_i358-Nk6_tab,0
+ .long 0,0,0,0,0,0,Nk6_i366-Nk6_tab,Nk6_i367-Nk6_tab
+ .long 0,0,Nk6_i370-Nk6_tab,Nk6_i371-Nk6_tab,Nk6_i372-Nk6_tab,Nk6_i373-Nk6_tab,Nk6_i374-Nk6_tab,0
  .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,Nk6_i372-Nk6_tab,Nk6_i373-Nk6_tab,0,0
  .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,Nk6_i395-Nk6_tab,Nk6_i396-Nk6_tab,Nk6_i397-Nk6_tab,Nk6_i398-Nk6_tab,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,Nk6_i412-Nk6_tab,Nk6_i413-Nk6_tab,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,Nk6_i430-Nk6_tab,Nk6_i431-Nk6_tab
  .long Nk6_i432-Nk6_tab,Nk6_i433-Nk6_tab,0,Nk6_i435-Nk6_tab,Nk6_i436-Nk6_tab,0,0,0
+ .long Nk6_i440-Nk6_tab,Nk6_i441-Nk6_tab,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,Nk6_i458-Nk6_tab,Nk6_i459-Nk6_tab,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
+ .long 0,0,Nk6_i498-Nk6_tab,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
@@ -9062,7 +9062,7 @@ Nk6_tab:
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
+ .long 0,0,Nk6_i1042-Nk6_tab,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,0,0
@@ -9156,11 +9156,11 @@ Nk6_tab:
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,Nk6_i1782-Nk6_tab,0
  .long 0,Nk6_i1785-Nk6_tab,Nk6_i1786-Nk6_tab,Nk6_i1787-Nk6_tab,0,Nk6_i1789-Nk6_tab,Nk6_i1790-Nk6_tab,Nk6_i1791-Nk6_tab
- .long Nk6_i1792-Nk6_tab,Nk6_i1793-Nk6_tab,Nk6_i1794-Nk6_tab,0,0,0,0,0
- .long 0,0,0,0,0,0,0,0
+ .long Nk6_i1792-Nk6_tab,Nk6_i1793-Nk6_tab,Nk6_i1794-Nk6_tab,Nk6_i1795-Nk6_tab,Nk6_i1796-Nk6_tab,Nk6_i1797-Nk6_tab,Nk6_i1798-Nk6_tab,Nk6_i1799-Nk6_tab
+ .long Nk6_i1800-Nk6_tab,0,Nk6_i1802-Nk6_tab,Nk6_i1803-Nk6_tab,Nk6_i1804-Nk6_tab,0,0,0
  .long Nk6_i1808-Nk6_tab,0,0,0,Nk6_i1812-Nk6_tab,Nk6_i1813-Nk6_tab,Nk6_i1814-Nk6_tab,Nk6_i1815-Nk6_tab
- .long 0,0,0,0,Nk6_i1820-Nk6_tab,0,0,0
- .long 0,0,0,0,0,0,0,Nk6_i1831-Nk6_tab
+ .long 0,0,0,0,Nk6_i1820-Nk6_tab,Nk6_i1821-Nk6_tab,Nk6_i1822-Nk6_tab,0
+ .long 0,0,Nk6_i1826-Nk6_tab,Nk6_i1827-Nk6_tab,Nk6_i1828-Nk6_tab,0,0,Nk6_i1831-Nk6_tab
  .long Nk6_i1832-Nk6_tab,Nk6_i1833-Nk6_tab,Nk6_i1834-Nk6_tab,0,0,0,Nk6_i1838-Nk6_tab,Nk6_i1839-Nk6_tab
  .long 0,0,0,0,0,0,0,0
  .long 0,0,0,0,0,0,Nk6_i1854-Nk6_tab,0
@@ -9212,6 +9212,8 @@ Nk6_i62:
  jmp Nk6_62
 Nk6_i63:
  jmp Nk6_63
+Nk6_i64:
+ jmp Nk6_64
 Nk6_i89:
  jmp Nk6_89
 Nk6_i160:
@@ -9232,10 +9234,58 @@ Nk6_i167:
  jmp Nk6_167
 Nk6_i168:
  jmp Nk6_168
+Nk6_i169:
+ jmp Nk6_169
+Nk6_i170:
+ jmp Nk6_170
+Nk6_i172:
+ jmp Nk6_172
+Nk6_i173:
+ jmp Nk6_173
+Nk6_i174:
+ jmp Nk6_174
+Nk6_i176:
+ jmp Nk6_176
+Nk6_i177:
+ jmp Nk6_177
+Nk6_i178:
+ jmp Nk6_178
+Nk6_i179:
+ jmp Nk6_179
+Nk6_i180:
+ jmp Nk6_180
+Nk6_i181:
+ jmp Nk6_181
+Nk6_i182:
+ jmp Nk6_182
+Nk6_i183:
+ jmp Nk6_183
+Nk6_i184:
+ jmp Nk6_184
+Nk6_i185:
+ jmp Nk6_185
+Nk6_i186:
+ jmp Nk6_186
+Nk6_i187:
+ jmp Nk6_187
+Nk6_i191:
+ jmp Nk6_191
+Nk6_i192:
+ jmp Nk6_192
+Nk6_i193:
+ jmp Nk6_193
 Nk6_i196:
  jmp Nk6_196
+Nk6_i197:
+ jmp Nk6_197
+Nk6_i207:
+ jmp Nk6_207
 Nk6_i208:
  jmp Nk6_208
+Nk6_i214:
+ jmp Nk6_214
+Nk6_i215:
+ jmp Nk6_215
 Nk6_i216:
  jmp Nk6_216
 Nk6_i217:
@@ -9260,12 +9310,24 @@ Nk6_i230:
  jmp Nk6_230
 Nk6_i231:
  jmp Nk6_231
+Nk6_i236:
+ jmp Nk6_236
+Nk6_i237:
+ jmp Nk6_237
+Nk6_i238:
+ jmp Nk6_238
 Nk6_i239:
  jmp Nk6_239
 Nk6_i240:
  jmp Nk6_240
 Nk6_i241:
  jmp Nk6_241
+Nk6_i243:
+ jmp Nk6_243
+Nk6_i244:
+ jmp Nk6_244
+Nk6_i249:
+ jmp Nk6_249
 Nk6_i250:
  jmp Nk6_250
 Nk6_i251:
@@ -9292,6 +9354,8 @@ Nk6_i265:
  jmp Nk6_265
 Nk6_i266:
  jmp Nk6_266
+Nk6_i267:
+ jmp Nk6_267
 Nk6_i268:
  jmp Nk6_268
 Nk6_i269:
@@ -9340,6 +9404,12 @@ Nk6_i301:
  jmp Nk6_301
 Nk6_i302:
  jmp Nk6_302
+Nk6_i303:
+ jmp Nk6_303
+Nk6_i304:
+ jmp Nk6_304
+Nk6_i305:
+ jmp Nk6_305
 Nk6_i306:
  jmp Nk6_306
 Nk6_i308:
@@ -9352,16 +9422,38 @@ Nk6_i311:
  jmp Nk6_311
 Nk6_i312:
  jmp Nk6_312
+Nk6_i318:
+ jmp Nk6_318
+Nk6_i319:
+ jmp Nk6_319
 Nk6_i355:
  jmp Nk6_355
 Nk6_i356:
  jmp Nk6_356
 Nk6_i358:
  jmp Nk6_358
+Nk6_i366:
+ jmp Nk6_366
+Nk6_i367:
+ jmp Nk6_367
+Nk6_i370:
+ jmp Nk6_370
+Nk6_i371:
+ jmp Nk6_371
 Nk6_i372:
  jmp Nk6_372
 Nk6_i373:
  jmp Nk6_373
+Nk6_i374:
+ jmp Nk6_374
+Nk6_i395:
+ jmp Nk6_395
+Nk6_i396:
+ jmp Nk6_396
+Nk6_i397:
+ jmp Nk6_397
+Nk6_i398:
+ jmp Nk6_398
 Nk6_i412:
  jmp Nk6_412
 Nk6_i413:
@@ -9378,8 +9470,20 @@ Nk6_i435:
  jmp Nk6_435
 Nk6_i436:
  jmp Nk6_436
+Nk6_i440:
+ jmp Nk6_440
+Nk6_i441:
+ jmp Nk6_441
+Nk6_i458:
+ jmp Nk6_458
+Nk6_i459:
+ jmp Nk6_459
+Nk6_i498:
+ jmp Nk6_498
 Nk6_i732:
  jmp Nk6_732
+Nk6_i1042:
+ jmp Nk6_1042
 Nk6_i1782:
  jmp Nk6_1782
 Nk6_i1785:
@@ -9400,6 +9504,24 @@ Nk6_i1793:
  jmp Nk6_1793
 Nk6_i1794:
  jmp Nk6_1794
+Nk6_i1795:
+ jmp Nk6_1795
+Nk6_i1796:
+ jmp Nk6_1796
+Nk6_i1797:
+ jmp Nk6_1797
+Nk6_i1798:
+ jmp Nk6_1798
+Nk6_i1799:
+ jmp Nk6_1799
+Nk6_i1800:
+ jmp Nk6_1800
+Nk6_i1802:
+ jmp Nk6_1802
+Nk6_i1803:
+ jmp Nk6_1803
+Nk6_i1804:
+ jmp Nk6_1804
 Nk6_i1808:
  jmp Nk6_1808
 Nk6_i1812:
@@ -9412,6 +9534,16 @@ Nk6_i1815:
  jmp Nk6_1815
 Nk6_i1820:
  jmp Nk6_1820
+Nk6_i1821:
+ jmp Nk6_1821
+Nk6_i1822:
+ jmp Nk6_1822
+Nk6_i1826:
+ jmp Nk6_1826
+Nk6_i1827:
+ jmp Nk6_1827
+Nk6_i1828:
+ jmp Nk6_1828
 Nk6_i1831:
  jmp Nk6_1831
 Nk6_i1832:
@@ -9432,32 +9564,45 @@ Nk6_i2206:
  jmp Nk6_2206
 .p2align 2
 Nk6_slist:
- .long 111
- .long 62,63,89,160,161,162,163,164
- .long 165,166,167,168,196,208,216,217
- .long 218,219,220,221,226,227,228,229
- .long 230,231,239,240,241,250,251,252
- .long 253,254,255,256,257,258,261,262
- .long 265,266,268,269,270,271,272,273
+ .long 177
+ .long 62,63,64,89,160,161,162,163
+ .long 164,165,166,167,168,169,170,172
+ .long 173,174,176,177,178,179,180,181
+ .long 182,183,184,185,186,187,191,192
+ .long 193,196,197,207,208,214,215,216
+ .long 217,218,219,220,221,226,227,228
+ .long 229,230,231,236,237,238,239,240
+ .long 241,243,244,249,250,251,252,253
+ .long 254,255,256,257,258,261,262,265
+ .long 266,267,268,269,270,271,272,273
  .long 274,275,276,277,278,279,290,291
  .long 293,294,295,296,297,298,299,300
- .long 301,302,306,308,309,310,311,312
- .long 355,356,358,372,373,412,413,430
- .long 431,432,433,435,436,732,1782,1785
- .long 1786,1787,1789,1790,1791,1792,1793,1794
- .long 1808,1812,1813,1814,1815,1820,1831,1832
- .long 1833,1834,1838,1839,1854,2121,2206
+ .long 301,302,303,304,305,306,308,309
+ .long 310,311,312,318,319,355,356,358
+ .long 366,367,370,371,372,373,374,395
+ .long 396,397,398,412,413,430,431,432
+ .long 433,435,436,440,441,458,459,498
+ .long 732,1042,1782,1785,1786,1787,1789,1790
+ .long 1791,1792,1793,1794,1795,1796,1797,1798
+ .long 1799,1800,1802,1803,1804,1808,1812,1813
+ .long 1814,1815,1820,1821,1822,1826,1827,1828
+ .long 1831,1832,1833,1834,1838,1839,1854,2121
+ .long 2206
 Nk6_qlist:
- .long 67
+ .long 98
  .long 2,21,22,83,84,85,86,87
- .long 88,107,108,109,111,112,115,117
- .long 118,119,123,124,125,130,131,132
- .long 134,137,138,139,140,141,142,143
- .long 144,147,149,150,151,152,153,154
- .long 159,162,164,165,166,167,168,169
- .long 172,192,201,214,230,231,232,364
- .long 365,366,885,886,888,889,898,901
- .long 911,914,1237
+ .long 88,89,91,92,94,95,96,97
+ .long 98,99,100,103,104,107,108,109
+ .long 110,111,112,115,117,118,119,123
+ .long 124,125,129,130,131,132,134,137
+ .long 138,139,140,141,142,143,144,147
+ .long 148,149,150,151,152,153,154,159
+ .long 162,164,165,166,167,168,169,170
+ .long 171,172,174,192,197,200,201,202
+ .long 214,230,231,232,261,364,365,366
+ .long 476,669,885,886,888,889,890,891
+ .long 892,894,895,898,901,905,909,911
+ .long 914,1237
 .globl natk_d6
 natk_d6:
  cmpl $2208,0(%rbx)
@@ -9471,8 +9616,8 @@ natk_d6:
  leaq Nk6_tab(%rip),%rsi
  leaq Nk6_slist(%rip),%rdi
  leaq Nk6_qlist(%rip),%rdx
- movabsq $8280185350553358437,%r10
- movabsq $-8663485388603209509,%r11
+ movabsq $3771306083273130239,%r10
+ movabsq $-2036052696287863034,%r11
  jmp natk_check
 Nk6_no:
  xorl %eax,%eax
@@ -10787,8 +10932,7 @@ Nk6_62e3:
  movq %rbx,48(%r15)
  movq $0,56(%r15)
  incq %rbx
- movl $64,%r15d
- jmp natk_toint
+ jmp Nk6_64
 Nk6_62e4:
  movl $92,%r15d
  jmp natk_toint
@@ -10836,8 +10980,7 @@ Nk6_196e1:
 Nk6_196e2:
  movq %rbx,1000(%r15)
  incq %rbx
- movl $197,%r15d
- jmp natk_toint
+ jmp Nk6_197
 Nk6_196e3:
  movq %rbx,1008(%r15)
  incq %rbx
@@ -11274,13 +11417,13 @@ Nk6_358:
 Nk6_358t5:
  cmpl $1,%edx
  jg Nk6_358e2
- jmp Nk6_358e1
+ jmp Nk6_366
 Nk6_358t4:
  cmpl $4,%edx
  jg Nk6_358t7
  cmpl $3,%edx
  jg Nk6_358e4
- jmp Nk6_358e3
+ jmp Nk6_440
 Nk6_358t7:
  cmpl $5,%edx
  jg Nk6_358e6
@@ -11449,13 +11592,11 @@ Nk6_358e0:
  movl $357,%r15d
  jmp natk_toint
 Nk6_358e1:
- movl $366,%r15d
- jmp natk_toint
+ jmp Nk6_366
 Nk6_358e2:
  jmp Nk6_372
 Nk6_358e3:
- movl $440,%r15d
- jmp natk_toint
+ jmp Nk6_440
 Nk6_358e4:
  movl $512,%r15d
  jmp natk_toint
@@ -11772,8 +11913,7 @@ Nk6_218e1:
 Nk6_218e2:
  movq %rbx,1048(%r15)
  incq %rbx
- movl $249,%r15d
- jmp natk_toint
+ jmp Nk6_249
 Nk6_218g:
  movl $218,%r15d
  jmp natk_gen
@@ -11827,8 +11967,7 @@ Nk6_250e0:
  jmp Nk6_250
 Nk6_250e1:
  movq %rbx,1240(%r15)
- movl $236,%r15d
- jmp natk_toint
+ jmp Nk6_236
 Nk6_250g:
  movl $250,%r15d
  jmp natk_gen
@@ -12007,11 +12146,11 @@ Nk6_266:
 Nk6_266t1:
  cmpl $1,%edx
  jg Nk6_266e0
-Nk6_266e1:
- movl $267,%r15d
- jmp natk_toint
+ jmp Nk6_267
 Nk6_266e0:
  jmp Nk6_294
+Nk6_266e1:
+ jmp Nk6_267
 Nk6_266g:
  movl $266,%r15d
  jmp natk_gen
@@ -12045,14 +12184,13 @@ Nk6_301:
  cmova %rax,%rdx
  cmpl $0,%edx
  jg Nk6_301t1
- jmp Nk6_301e0
+ jmp Nk6_303
 Nk6_301t1:
  cmpl $1,%edx
  jg Nk6_301e0
  jmp Nk6_302
 Nk6_301e0:
- movl $303,%r15d
- jmp natk_toint
+ jmp Nk6_303
 Nk6_301e1:
  jmp Nk6_302
 Nk6_301g:
@@ -12260,14 +12398,13 @@ Nk6_1794:
  cmova %rax,%rdx
  cmpl $0,%edx
  jg Nk6_1794t1
- jmp Nk6_1794e0
+ jmp Nk6_1795
 Nk6_1794t1:
  cmpl $2,%edx
  jg Nk6_1794e0
  jmp Nk6_1808
 Nk6_1794e0:
- movl $1795,%r15d
- jmp natk_toint
+ jmp Nk6_1795
 Nk6_1794e1:
  jmp Nk6_1808
 Nk6_1794g:
@@ -12410,12 +12547,12 @@ Nk6_312:
 Nk6_312t1:
  cmpl $1,%edx
  jg Nk6_312e0
-Nk6_312e1:
- movl $318,%r15d
- jmp natk_toint
+ jmp Nk6_318
 Nk6_312e0:
  movl $313,%r15d
  jmp natk_toint
+Nk6_312e1:
+ jmp Nk6_318
 Nk6_312g:
  movl $312,%r15d
  jmp natk_gen
@@ -12460,12 +12597,12 @@ Nk6_373:
 Nk6_373t1:
  cmpl $1,%edx
  jg Nk6_373e0
-Nk6_373e1:
- movl $374,%r15d
- jmp natk_toint
+ jmp Nk6_374
 Nk6_373e0:
  movl $375,%r15d
  jmp natk_toint
+Nk6_373e1:
+ jmp Nk6_374
 Nk6_373g:
  movl $373,%r15d
  jmp natk_gen
@@ -12594,6 +12731,1399 @@ Nk6_436e0:
  jmp Nk6_732
 Nk6_436g:
  movl $436,%r15d
+ jmp natk_gen
+.globl Nk6_318
+Nk6_318:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_318e0:
+ movq 1152(%r15),%rcx
+ movq $24,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_319
+Nk6_318g:
+ movl $318,%r15d
+ jmp natk_gen
+.globl Nk6_319
+Nk6_319:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_319t1
+ jmp Nk6_355
+Nk6_319t1:
+ cmpl $1,%edx
+ jg Nk6_319e0
+Nk6_319e1:
+ movl $321,%r15d
+ jmp natk_toint
+Nk6_319e0:
+ jmp Nk6_355
+Nk6_319g:
+ movl $319,%r15d
+ jmp natk_gen
+.globl Nk6_1795
+Nk6_1795:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_1795e0:
+ movq 16(%r15),%rcx
+ movq $3,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_1796
+Nk6_1795g:
+ movl $1795,%r15d
+ jmp natk_gen
+.globl Nk6_1796
+Nk6_1796:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_1796t1
+ jmp Nk6_1797
+Nk6_1796t1:
+ cmpl $1,%edx
+ jg Nk6_1796e0
+ jmp Nk6_1808
+Nk6_1796e0:
+ jmp Nk6_1797
+Nk6_1796e1:
+ jmp Nk6_1808
+Nk6_1796g:
+ movl $1796,%r15d
+ jmp natk_gen
+.globl Nk6_169
+Nk6_169:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_169e0:
+ movq 424(%r15),%rcx
+ movq $1,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_170
+Nk6_169g:
+ movl $169,%r15d
+ jmp natk_gen
+.globl Nk6_170
+Nk6_170:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_170t1
+ jmp Nk6_172
+Nk6_170t1:
+ cmpl $1,%edx
+ jg Nk6_170e0
+Nk6_170e1:
+ movl $171,%r15d
+ jmp natk_toint
+Nk6_170e0:
+ jmp Nk6_172
+Nk6_170g:
+ movl $170,%r15d
+ jmp natk_gen
+.globl Nk6_172
+Nk6_172:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_172e0:
+ movq 440(%r15),%rax
+ movq %rax,328(%r15)
+ movq 448(%r15),%rax
+ movq %rax,344(%r15)
+ movq 456(%r15),%rax
+ movq %rax,352(%r15)
+ movl $173,%esi
+ call natk_push
+ jmp Nk6_160
+Nk6_172g:
+ movl $172,%r15d
+ jmp natk_gen
+.globl Nk6_173
+Nk6_173:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_173e0:
+ movl 464(%r15),%esi
+ call natk_out
+ movq 472(%r15),%rcx
+ movq $1,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_174
+Nk6_173g:
+ movl $173,%r15d
+ jmp natk_gen
+.globl Nk6_174
+Nk6_174:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_174t1
+ jmp Nk6_176
+Nk6_174t1:
+ cmpl $1,%edx
+ jg Nk6_174e0
+Nk6_174e1:
+ movl $175,%r15d
+ jmp natk_toint
+Nk6_174e0:
+ jmp Nk6_176
+Nk6_174g:
+ movl $174,%r15d
+ jmp natk_gen
+.globl Nk6_176
+Nk6_176:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_176e0:
+ movl 456(%r15),%eax
+ andl $7,%eax
+ cltq
+ movq %rax,488(%r15)
+ movq $0,496(%r15)
+ movq 504(%r15),%rcx
+ movq 496(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_177
+Nk6_176g:
+ movl $176,%r15d
+ jmp natk_gen
+.globl Nk6_177
+Nk6_177:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_177t1
+ jmp Nk6_182
+Nk6_177t1:
+ cmpl $1,%edx
+ jg Nk6_177e0
+ jmp Nk6_178
+Nk6_177e0:
+ jmp Nk6_182
+Nk6_177e1:
+ jmp Nk6_178
+Nk6_177g:
+ movl $177,%r15d
+ jmp natk_gen
+.globl Nk6_191
+Nk6_191:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_191e0:
+ movq 448(%r15),%rax
+ movq %rax,368(%r15)
+ movq 456(%r15),%rax
+ movq %rax,376(%r15)
+ movl $192,%esi
+ call natk_push
+ jmp Nk6_161
+Nk6_191g:
+ movl $191,%r15d
+ jmp natk_gen
+.globl Nk6_192
+Nk6_192:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_192e0:
+ movq 488(%r15),%rcx
+ movq $4,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_193
+Nk6_192g:
+ movl $192,%r15d
+ jmp natk_gen
+.globl Nk6_193
+Nk6_193:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_193t1
+ jmp Nk6_2206
+Nk6_193t1:
+ cmpl $1,%edx
+ jg Nk6_193e0
+Nk6_193e1:
+ movl $194,%r15d
+ jmp natk_toint
+Nk6_193e0:
+ jmp Nk6_2206
+Nk6_193g:
+ movl $193,%r15d
+ jmp natk_gen
+.globl Nk6_1042
+Nk6_1042:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk6_1042k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk6_1042k:
+ cmpl $10,%edx
+ jg Nk6_1042t1
+ cmpl $9,%edx
+ jg Nk6_1042e1
+ jmp Nk6_1042e0
+Nk6_1042t1:
+ cmpl $255,%edx
+ jg Nk6_1042e1
+Nk6_1042e0:
+ incq %rbx
+ jmp Nk6_1042
+Nk6_1042e1:
+ movq %rbx,1600(%r15)
+ movl $1047,%r15d
+ jmp natk_toint
+Nk6_1042g:
+ movl $1042,%r15d
+ jmp natk_gen
+.globl Nk6_374
+Nk6_374:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_374e0:
+ movq 1304(%r15),%rax
+ movq %rax,1360(%r15)
+ movq 1320(%r15),%rax
+ movq %rax,1368(%r15)
+ movl 992(%r15),%eax
+ addl $1,%eax
+ cltq
+ movq %rax,1064(%r15)
+ movq $0,1072(%r15)
+ jmp Nk6_430
+Nk6_374g:
+ movl $374,%r15d
+ jmp natk_gen
+.globl Nk6_1797
+Nk6_1797:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_1797e0:
+ movq 2248(%r15),%rsi
+ addq $80000000,%rsi
+ call natk_mget
+ movq %rax,24(%r15)
+ movq %rax,%rcx
+ movq $0,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_1798
+Nk6_1797g:
+ movl $1797,%r15d
+ jmp natk_gen
+.globl Nk6_1798
+Nk6_1798:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_1798t1
+ jmp Nk6_1808
+Nk6_1798t1:
+ cmpl $1,%edx
+ jg Nk6_1798e0
+ jmp Nk6_1799
+Nk6_1798e0:
+ jmp Nk6_1808
+Nk6_1798e1:
+ jmp Nk6_1799
+Nk6_1798g:
+ movl $1798,%r15d
+ jmp natk_gen
+.globl Nk6_1821
+Nk6_1821:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_1821e0:
+ movq 2248(%r15),%rsi
+ addq $78000000,%rsi
+ call natk_mget
+ movq %rax,24(%r15)
+ movq %rax,%rsi
+ addq $74000000,%rsi
+ call natk_mget
+ movq %rax,24(%r15)
+ movq %rax,%rcx
+ movq $0,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_1822
+Nk6_1821g:
+ movl $1821,%r15d
+ jmp natk_gen
+.globl Nk6_1822
+Nk6_1822:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_1822t1
+ jmp Nk6_1826
+Nk6_1822t1:
+ cmpl $1,%edx
+ jg Nk6_1822e0
+Nk6_1822e1:
+ movl $1823,%r15d
+ jmp natk_toint
+Nk6_1822e0:
+ jmp Nk6_1826
+Nk6_1822g:
+ movl $1822,%r15d
+ jmp natk_gen
+.globl Nk6_1826
+Nk6_1826:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_1826e0:
+ movl 24(%r15),%eax
+ subl $1,%eax
+ cltq
+ movq %rax,24(%r15)
+ movq %rax,%rcx
+ movq 984(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_1827
+Nk6_1826g:
+ movl $1826,%r15d
+ jmp natk_gen
+.globl Nk6_1827
+Nk6_1827:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_1827e1
+ jmp Nk6_1828
+Nk6_1827e0:
+ jmp Nk6_1828
+Nk6_1827e1:
+ movl $1829,%r15d
+ jmp natk_toint
+Nk6_1827g:
+ movl $1827,%r15d
+ jmp natk_gen
+.globl Nk6_1828
+Nk6_1828:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_1828e0:
+ movq 24(%r15),%rsi
+ addq $81000000,%rsi
+ call natk_mget
+ movq %rax,2504(%r15)
+ jmp Nk6_2206
+Nk6_1828g:
+ movl $1828,%r15d
+ jmp natk_gen
+.globl Nk6_64
+Nk6_64:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk6_64k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk6_64k:
+ cmpl $101,%edx
+ jg Nk6_64t1
+ cmpl $100,%edx
+ jg Nk6_64e1
+ jmp Nk6_63
+Nk6_64t1:
+ cmpl $116,%edx
+ jg Nk6_64t3
+ jmp Nk6_63
+Nk6_64t3:
+ cmpl $117,%edx
+ jg Nk6_64e0
+Nk6_64e2:
+ incq %rbx
+ movl $68,%r15d
+ jmp natk_toint
+Nk6_64e0:
+ jmp Nk6_63
+Nk6_64e1:
+ incq %rbx
+ movl $65,%r15d
+ jmp natk_toint
+Nk6_64g:
+ movl $64,%r15d
+ jmp natk_gen
+.globl Nk6_197
+Nk6_197:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk6_197k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk6_197k:
+ cmpl $101,%edx
+ jg Nk6_197t1
+ cmpl $100,%edx
+ jg Nk6_197e1
+ jmp Nk6_207
+Nk6_197t1:
+ cmpl $116,%edx
+ jg Nk6_197t3
+ jmp Nk6_207
+Nk6_197t3:
+ cmpl $117,%edx
+ jg Nk6_197e0
+Nk6_197e2:
+ incq %rbx
+ movl $198,%r15d
+ jmp natk_toint
+Nk6_197e0:
+ jmp Nk6_207
+Nk6_197e1:
+ incq %rbx
+ movl $203,%r15d
+ jmp natk_toint
+Nk6_197g:
+ movl $197,%r15d
+ jmp natk_gen
+.globl Nk6_207
+Nk6_207:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_207e0:
+ movq 1000(%r15),%rbx
+ movq %rbx,1008(%r15)
+ movq $0,1016(%r15)
+ jmp Nk6_208
+Nk6_207g:
+ movl $207,%r15d
+ jmp natk_gen
+.globl Nk6_236
+Nk6_236:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_236e0:
+ movl $35016,%esi
+ call natk_slow
+ movl $237,%esi
+ call natk_push
+ jmp Nk6_239
+Nk6_236g:
+ movl $236,%r15d
+ jmp natk_gen
+.globl Nk6_237
+Nk6_237:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_237e0:
+ movq 1216(%r15),%rcx
+ movq 672(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_238
+Nk6_237g:
+ movl $237,%r15d
+ jmp natk_gen
+.globl Nk6_238
+Nk6_238:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_238t1
+ jmp Nk6_243
+Nk6_238t1:
+ cmpl $1,%edx
+ jg Nk6_238e0
+ jmp Nk6_217
+Nk6_238e0:
+ jmp Nk6_243
+Nk6_238e1:
+ jmp Nk6_217
+Nk6_238g:
+ movl $238,%r15d
+ jmp natk_gen
+.globl Nk6_243
+Nk6_243:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_243e0:
+ movq 1216(%r15),%rcx
+ movq 680(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_244
+Nk6_243g:
+ movl $243,%r15d
+ jmp natk_gen
+.globl Nk6_244
+Nk6_244:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_244t1
+ jmp Nk6_244e0
+Nk6_244t1:
+ cmpl $1,%edx
+ jg Nk6_244e0
+ jmp Nk6_217
+Nk6_244e0:
+ movl $245,%r15d
+ jmp natk_toint
+Nk6_244e1:
+ jmp Nk6_217
+Nk6_244g:
+ movl $244,%r15d
+ jmp natk_gen
+.globl Nk6_249
+Nk6_249:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk6_249k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk6_249k:
+ cmpl $31,%edx
+ jg Nk6_249t1
+ cmpl $9,%edx
+ jg Nk6_249t2
+ jmp Nk6_249e0
+Nk6_249t2:
+ cmpl $10,%edx
+ jg Nk6_249e0
+ jmp Nk6_249e1
+Nk6_249t1:
+ cmpl $32,%edx
+ jg Nk6_249t4
+ jmp Nk6_249e1
+Nk6_249t4:
+ cmpl $255,%edx
+ jg Nk6_249e1
+Nk6_249e0:
+ movq %rbx,1232(%r15)
+ jmp Nk6_250
+Nk6_249e1:
+ movq %rbx,1232(%r15)
+ movq %rbx,1240(%r15)
+ jmp Nk6_236
+Nk6_249g:
+ movl $249,%r15d
+ jmp natk_gen
+.globl Nk6_395
+Nk6_395:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_395e0:
+ movq 1392(%r15),%rcx
+ movq $1,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_396
+Nk6_395g:
+ movl $395,%r15d
+ jmp natk_gen
+.globl Nk6_396
+Nk6_396:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_396t1
+ jmp Nk6_2206
+Nk6_396t1:
+ cmpl $1,%edx
+ jg Nk6_396e0
+Nk6_396e1:
+ movl $407,%r15d
+ jmp natk_toint
+Nk6_396e0:
+ jmp Nk6_2206
+Nk6_396g:
+ movl $396,%r15d
+ jmp natk_gen
+.globl Nk6_214
+Nk6_214:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk6_214k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk6_214k:
+ cmpl $32,%edx
+ jg Nk6_214t1
+ cmpl $10,%edx
+ jg Nk6_214t2
+ cmpl $9,%edx
+ jg Nk6_214e1
+ jmp Nk6_214e0
+Nk6_214t2:
+ cmpl $31,%edx
+ jg Nk6_214e1
+ jmp Nk6_214e0
+Nk6_214t1:
+ cmpl $44,%edx
+ jg Nk6_214t5
+ cmpl $43,%edx
+ jg Nk6_214e1
+ jmp Nk6_214e0
+Nk6_214t5:
+ cmpl $255,%edx
+ jg Nk6_214e1
+Nk6_214e0:
+ incq %rbx
+ jmp Nk6_214
+Nk6_214e1:
+ movq %rbx,1040(%r15)
+ movl $232,%r15d
+ jmp natk_toint
+Nk6_214g:
+ movl $214,%r15d
+ jmp natk_gen
+.globl Nk6_182
+Nk6_182:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_182e0:
+ movq $-128,496(%r15)
+ movq 504(%r15),%rcx
+ movq 496(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_183
+Nk6_182g:
+ movl $182,%r15d
+ jmp natk_gen
+.globl Nk6_183
+Nk6_183:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_183e1
+Nk6_183e0:
+ movl $188,%r15d
+ jmp natk_toint
+Nk6_183e1:
+ jmp Nk6_184
+Nk6_183g:
+ movl $183,%r15d
+ jmp natk_gen
+.globl Nk6_267
+Nk6_267:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_267e0:
+ movq $0,1296(%r15)
+ movq 1256(%r15),%rdx
+ movq 1296(%r15),%rax
+ subq %rdx,%rax
+ movq %rax,1256(%r15)
+ movq $0,56(%r12)
+ jmp Nk6_294
+Nk6_267g:
+ movl $267,%r15d
+ jmp natk_gen
+.globl Nk6_366
+Nk6_366:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_366e0:
+ movq 1064(%r15),%rcx
+ movq 992(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_367
+Nk6_366g:
+ movl $366,%r15d
+ jmp natk_gen
+.globl Nk6_367
+Nk6_367:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_367t1
+ jmp Nk6_370
+Nk6_367t1:
+ cmpl $1,%edx
+ jg Nk6_367e0
+Nk6_367e1:
+ movl $368,%r15d
+ jmp natk_toint
+Nk6_367e0:
+ jmp Nk6_370
+Nk6_367g:
+ movl $367,%r15d
+ jmp natk_gen
+.globl Nk6_370
+Nk6_370:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_370e0:
+ movq $137,400(%r15)
+ movq 1304(%r15),%rax
+ movq %rax,392(%r15)
+ movq 1320(%r15),%rax
+ movq %rax,384(%r15)
+ movl $371,%esi
+ call natk_push
+ jmp Nk6_162
+Nk6_370g:
+ movl $370,%r15d
+ jmp natk_gen
+.globl Nk6_371
+Nk6_371:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_371e0:
+ jmp Nk6_732
+Nk6_371g:
+ movl $371,%r15d
+ jmp natk_gen
+.globl Nk6_184
+Nk6_184:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_184e0:
+ movq $127,496(%r15)
+ movq 504(%r15),%rcx
+ movq 496(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_185
+Nk6_184g:
+ movl $184,%r15d
+ jmp natk_gen
+.globl Nk6_185
+Nk6_185:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $1,%edx
+ jg Nk6_185t1
+ jmp Nk6_186
+Nk6_185t1:
+ cmpl $2,%edx
+ jg Nk6_185e0
+Nk6_185e1:
+ movl $188,%r15d
+ jmp natk_toint
+Nk6_185e0:
+ jmp Nk6_186
+Nk6_185g:
+ movl $185,%r15d
+ jmp natk_gen
+.globl Nk6_186
+Nk6_186:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_186e0:
+ movq $1,360(%r15)
+ movl $187,%esi
+ call natk_push
+ jmp Nk6_191
+Nk6_186g:
+ movl $186,%r15d
+ jmp natk_gen
+.globl Nk6_187
+Nk6_187:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_187e0:
+ movl 504(%r15),%esi
+ call natk_out
+ jmp Nk6_2206
+Nk6_187g:
+ movl $187,%r15d
+ jmp natk_gen
+.globl Nk6_397
+Nk6_397:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_397e0:
+ movq 1392(%r15),%rcx
+ movq $1,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_398
+Nk6_397g:
+ movl $397,%r15d
+ jmp natk_gen
+.globl Nk6_398
+Nk6_398:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_398t1
+ jmp Nk6_2206
+Nk6_398t1:
+ cmpl $1,%edx
+ jg Nk6_398e0
+Nk6_398e1:
+ movl $399,%r15d
+ jmp natk_toint
+Nk6_398e0:
+ jmp Nk6_2206
+Nk6_398g:
+ movl $398,%r15d
+ jmp natk_gen
+.globl Nk6_303
+Nk6_303:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_303e0:
+ movq 1160(%r15),%rcx
+ movq $3,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_304
+Nk6_303g:
+ movl $303,%r15d
+ jmp natk_gen
+.globl Nk6_304
+Nk6_304:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_304t1
+ jmp Nk6_304e0
+Nk6_304t1:
+ cmpl $1,%edx
+ jg Nk6_304e0
+ jmp Nk6_305
+Nk6_304e0:
+ movl $307,%r15d
+ jmp natk_toint
+Nk6_304e1:
+ jmp Nk6_305
+Nk6_304g:
+ movl $304,%r15d
+ jmp natk_gen
+.globl Nk6_305
+Nk6_305:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_305e0:
+ movq 1256(%r15),%rax
+ movq %rax,1344(%r15)
+ movq 1264(%r15),%rax
+ movq %rax,1352(%r15)
+ movl 1160(%r15),%eax
+ addl $1,%eax
+ cltq
+ movq %rax,1160(%r15)
+ jmp Nk6_306
+Nk6_305g:
+ movl $305,%r15d
+ jmp natk_gen
+.globl Nk6_1799
+Nk6_1799:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_1799e0:
+ movq $2,2488(%r15)
+ movq 16(%r15),%rcx
+ movq $1,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_1800
+Nk6_1799g:
+ movl $1799,%r15d
+ jmp natk_gen
+.globl Nk6_1800
+Nk6_1800:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_1800t1
+ jmp Nk6_1800e0
+Nk6_1800t1:
+ cmpl $1,%edx
+ jg Nk6_1800e0
+ jmp Nk6_1802
+Nk6_1800e0:
+ movl $1801,%r15d
+ jmp natk_toint
+Nk6_1800e1:
+ jmp Nk6_1802
+Nk6_1800g:
+ movl $1800,%r15d
+ jmp natk_gen
+.globl Nk6_1802
+Nk6_1802:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_1802e0:
+ movl $1803,%esi
+ call natk_push
+ jmp Nk6_1821
+Nk6_1802g:
+ movl $1802,%r15d
+ jmp natk_gen
+.globl Nk6_1803
+Nk6_1803:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_1803e0:
+ movq 2248(%r15),%rsi
+ addq $81000000,%rsi
+ call natk_mget
+ movq %rax,24(%r15)
+ addl 2488(%r15),%eax
+ cltq
+ movq %rax,24(%r15)
+ movl 2504(%r15),%eax
+ subl 24(%r15),%eax
+ cltq
+ movq %rax,2496(%r15)
+ movq %rax,%rcx
+ movq $-128,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_1804
+Nk6_1803g:
+ movl $1803,%r15d
+ jmp natk_gen
+.globl Nk6_1804
+Nk6_1804:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_1804e1
+ jmp Nk6_1808
+Nk6_1804e0:
+ jmp Nk6_1808
+Nk6_1804e1:
+ movl $1805,%r15d
+ jmp natk_toint
+Nk6_1804g:
+ movl $1804,%r15d
+ jmp natk_gen
+.globl Nk6_215
+Nk6_215:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk6_215k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk6_215k:
+ cmpl $32,%edx
+ jg Nk6_215t1
+ cmpl $31,%edx
+ jg Nk6_215e1
+ jmp Nk6_215e0
+Nk6_215t1:
+ cmpl $43,%edx
+ jg Nk6_215t3
+ jmp Nk6_215e0
+Nk6_215t3:
+ cmpl $44,%edx
+ jg Nk6_215e0
+Nk6_215e1:
+ incq %rbx
+ jmp Nk6_215
+Nk6_215e0:
+ movq %rbx,1032(%r15)
+ jmp Nk6_216
+Nk6_215g:
+ movl $215,%r15d
+ jmp natk_gen
+.globl Nk6_440
+Nk6_440:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_440e0:
+ movq 1064(%r15),%rcx
+ movq 992(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_441
+Nk6_440g:
+ movl $440,%r15d
+ jmp natk_gen
+.globl Nk6_441
+Nk6_441:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_441t1
+ jmp Nk6_458
+Nk6_441t1:
+ cmpl $1,%edx
+ jg Nk6_441e0
+Nk6_441e1:
+ movl $442,%r15d
+ jmp natk_toint
+Nk6_441e0:
+ jmp Nk6_458
+Nk6_441g:
+ movl $441,%r15d
+ jmp natk_gen
+.globl Nk6_458
+Nk6_458:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_458e0:
+ movq 1392(%r15),%rcx
+ movq $1,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_459
+Nk6_458g:
+ movl $458,%r15d
+ jmp natk_gen
+.globl Nk6_459
+Nk6_459:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_459t1
+ jmp Nk6_459e0
+Nk6_459t1:
+ cmpl $1,%edx
+ jg Nk6_459e0
+Nk6_459e1:
+ movl $460,%r15d
+ jmp natk_toint
+Nk6_459e0:
+ movl $474,%r15d
+ jmp natk_toint
+Nk6_459g:
+ movl $459,%r15d
+ jmp natk_gen
+.globl Nk6_178
+Nk6_178:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_178e0:
+ movq 488(%r15),%rcx
+ movq $5,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk6_179
+Nk6_178g:
+ movl $178,%r15d
+ jmp natk_gen
+.globl Nk6_179
+Nk6_179:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk6_179t1
+ jmp Nk6_180
+Nk6_179t1:
+ cmpl $1,%edx
+ jg Nk6_179e0
+ jmp Nk6_182
+Nk6_179e0:
+ jmp Nk6_180
+Nk6_179e1:
+ jmp Nk6_182
+Nk6_179g:
+ movl $179,%r15d
+ jmp natk_gen
+.globl Nk6_180
+Nk6_180:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_180e0:
+ movq $0,360(%r15)
+ movl $181,%esi
+ call natk_push
+ jmp Nk6_191
+Nk6_180g:
+ movl $180,%r15d
+ jmp natk_gen
+.globl Nk6_181
+Nk6_181:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_181e0:
+ jmp Nk6_2206
+Nk6_181g:
+ movl $181,%r15d
+ jmp natk_gen
+.globl Nk6_498
+Nk6_498:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk6_498e0:
+ movl $499,%esi
+ call natk_push
+ jmp Nk6_397
+Nk6_498g:
+ movl $498,%r15d
  jmp natk_gen
 Nk_to:
  jmp natk_timeout

@@ -11279,5 +11279,3114 @@ Nk9_187e0:
 Nk9_187g:
  movl $187,%r15d
  jmp natk_gen
+
+/* model ns=1404 nq=1044 nrg=159 start=692: 57 states translated */
+.p2align 2
+.globl Nk10_tab
+Nk10_tab:
+ .long Nk10_i0-Nk10_tab,0,0,0,0,0,0,0
+ .long Nk10_i8-Nk10_tab,Nk10_i9-Nk10_tab,0,0,0,0,0,Nk10_i15-Nk10_tab
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,Nk10_i26-Nk10_tab,0,0,0,0,Nk10_i31-Nk10_tab
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,Nk10_i89-Nk10_tab,Nk10_i90-Nk10_tab,Nk10_i91-Nk10_tab,0,Nk10_i93-Nk10_tab,Nk10_i94-Nk10_tab,Nk10_i95-Nk10_tab
+ .long Nk10_i96-Nk10_tab,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long Nk10_i120-Nk10_tab,Nk10_i121-Nk10_tab,Nk10_i122-Nk10_tab,Nk10_i123-Nk10_tab,Nk10_i124-Nk10_tab,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,Nk10_i221-Nk10_tab,0,Nk10_i223-Nk10_tab
+ .long 0,0,0,0,0,0,0,0
+ .long Nk10_i232-Nk10_tab,Nk10_i233-Nk10_tab,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,Nk10_i268-Nk10_tab,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,Nk10_i372-Nk10_tab,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,Nk10_i393-Nk10_tab,Nk10_i394-Nk10_tab,0,0,0,0,Nk10_i399-Nk10_tab
+ .long Nk10_i400-Nk10_tab,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,Nk10_i437-Nk10_tab,Nk10_i438-Nk10_tab,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long Nk10_i464-Nk10_tab,Nk10_i465-Nk10_tab,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long Nk10_i480-Nk10_tab,Nk10_i481-Nk10_tab,Nk10_i482-Nk10_tab,Nk10_i483-Nk10_tab,Nk10_i484-Nk10_tab,0,0,0
+ .long 0,0,0,0,0,0,Nk10_i494-Nk10_tab,Nk10_i495-Nk10_tab
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,Nk10_i514-Nk10_tab,Nk10_i515-Nk10_tab,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,Nk10_i540-Nk10_tab,Nk10_i541-Nk10_tab,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,Nk10_i614-Nk10_tab,Nk10_i615-Nk10_tab
+ .long Nk10_i616-Nk10_tab,Nk10_i617-Nk10_tab,Nk10_i618-Nk10_tab,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,Nk10_i636-Nk10_tab,Nk10_i637-Nk10_tab,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,Nk10_i681-Nk10_tab,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,Nk10_i1281-Nk10_tab,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,Nk10_i1340-Nk10_tab,Nk10_i1341-Nk10_tab,Nk10_i1342-Nk10_tab,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,Nk10_i1361-Nk10_tab,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,0,0,0,0,0,0
+ .long 0,0,Nk10_i1402-Nk10_tab,0
+Nk10_i0:
+ jmp Nk10_0
+Nk10_i8:
+ jmp Nk10_8
+Nk10_i9:
+ jmp Nk10_9
+Nk10_i15:
+ jmp Nk10_15
+Nk10_i26:
+ jmp Nk10_26
+Nk10_i31:
+ jmp Nk10_31
+Nk10_i89:
+ jmp Nk10_89
+Nk10_i90:
+ jmp Nk10_90
+Nk10_i91:
+ jmp Nk10_91
+Nk10_i93:
+ jmp Nk10_93
+Nk10_i94:
+ jmp Nk10_94
+Nk10_i95:
+ jmp Nk10_95
+Nk10_i96:
+ jmp Nk10_96
+Nk10_i120:
+ jmp Nk10_120
+Nk10_i121:
+ jmp Nk10_121
+Nk10_i122:
+ jmp Nk10_122
+Nk10_i123:
+ jmp Nk10_123
+Nk10_i124:
+ jmp Nk10_124
+Nk10_i221:
+ jmp Nk10_221
+Nk10_i223:
+ jmp Nk10_223
+Nk10_i232:
+ jmp Nk10_232
+Nk10_i233:
+ jmp Nk10_233
+Nk10_i268:
+ jmp Nk10_268
+Nk10_i372:
+ jmp Nk10_372
+Nk10_i393:
+ jmp Nk10_393
+Nk10_i394:
+ jmp Nk10_394
+Nk10_i399:
+ jmp Nk10_399
+Nk10_i400:
+ jmp Nk10_400
+Nk10_i437:
+ jmp Nk10_437
+Nk10_i438:
+ jmp Nk10_438
+Nk10_i464:
+ jmp Nk10_464
+Nk10_i465:
+ jmp Nk10_465
+Nk10_i480:
+ jmp Nk10_480
+Nk10_i481:
+ jmp Nk10_481
+Nk10_i482:
+ jmp Nk10_482
+Nk10_i483:
+ jmp Nk10_483
+Nk10_i484:
+ jmp Nk10_484
+Nk10_i494:
+ jmp Nk10_494
+Nk10_i495:
+ jmp Nk10_495
+Nk10_i514:
+ jmp Nk10_514
+Nk10_i515:
+ jmp Nk10_515
+Nk10_i540:
+ jmp Nk10_540
+Nk10_i541:
+ jmp Nk10_541
+Nk10_i614:
+ jmp Nk10_614
+Nk10_i615:
+ jmp Nk10_615
+Nk10_i616:
+ jmp Nk10_616
+Nk10_i617:
+ jmp Nk10_617
+Nk10_i618:
+ jmp Nk10_618
+Nk10_i636:
+ jmp Nk10_636
+Nk10_i637:
+ jmp Nk10_637
+Nk10_i681:
+ jmp Nk10_681
+Nk10_i1281:
+ jmp Nk10_1281
+Nk10_i1340:
+ jmp Nk10_1340
+Nk10_i1341:
+ jmp Nk10_1341
+Nk10_i1342:
+ jmp Nk10_1342
+Nk10_i1361:
+ jmp Nk10_1361
+Nk10_i1402:
+ jmp Nk10_1402
+.p2align 2
+Nk10_slist:
+ .long 57
+ .long 0,8,9,15,26,31,89,90
+ .long 91,93,94,95,96,120,121,122
+ .long 123,124,221,223,232,233,268,372
+ .long 393,394,399,400,437,438,464,465
+ .long 480,481,482,483,484,494,495,514
+ .long 515,540,541,614,615,616,617,618
+ .long 636,637,681,1281,1340,1341,1342,1361
+ .long 1402
+Nk10_qlist:
+ .long 80
+ .long 1,3,11,12,18,28,33,44
+ .long 60,82,85,86,87,88,89,90
+ .long 91,92,93,94,95,96,387,388
+ .long 389,390,391,392,393,394,395,396
+ .long 397,398,399,400,401,402,455,456
+ .long 457,500,515,519,551,557,558,566
+ .long 576,596,662,663,664,665,666,669
+ .long 703,742,792,793,794,808,809,817
+ .long 818,824,835,840,897,898,900,901
+ .long 902,925,926,927,928,929,1026,1029
+.globl natk_d10
+natk_d10:
+ cmpl $1404,0(%rbx)
+ jne Nk10_no
+ cmpl $1044,4(%rbx)
+ jne Nk10_no
+ cmpl $159,8(%rbx)
+ jne Nk10_no
+ cmpl $692,12(%rbx)
+ jne Nk10_no
+ leaq Nk10_tab(%rip),%rsi
+ leaq Nk10_slist(%rip),%rdi
+ leaq Nk10_qlist(%rip),%rdx
+ movabsq $2246965749731453268,%r10
+ movabsq $-1564164247673204975,%r11
+ jmp natk_check
+Nk10_no:
+ xorl %eax,%eax
+ ret
+.globl Nk10_221
+Nk10_221:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_221k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_221k:
+ cmpl $10,%edx
+ jg Nk10_221t1
+ cmpl $9,%edx
+ jg Nk10_221e1
+ jmp Nk10_221e0
+Nk10_221t1:
+ cmpl $255,%edx
+ jg Nk10_221e2
+Nk10_221e0:
+ incq %rbx
+ jmp Nk10_221
+Nk10_221e1:
+ movq %rbx,24(%r15)
+ incq %rbx
+ movq $100,8(%r15)
+ jmp Nk10_1402
+Nk10_221e2:
+ movl $55440,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_221g:
+ movl $221,%r15d
+ jmp natk_gen
+.globl Nk10_1402
+Nk10_1402:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl 160(%r12),%eax
+ testl %eax,%eax
+ je Nk10_1402g
+ decl %eax
+ movq 152(%r12),%rcx
+ movl (%rcx,%rax,4),%edx
+ cmpl $1403,%edx
+ ja Nk10_1402g
+ cmpl $436,%edx
+ jg Nk10_1402t1
+ cmpl $415,%edx
+ jg Nk10_1402t2
+ cmpl $404,%edx
+ jg Nk10_1402t3
+ cmpl $399,%edx
+ jg Nk10_1402t4
+ cmpl $391,%edx
+ jg Nk10_1402t5
+ jmp Nk10_1402e0
+Nk10_1402t5:
+ cmpl $392,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e1
+Nk10_1402t4:
+ cmpl $400,%edx
+ jg Nk10_1402t7
+ jmp Nk10_1402e2
+Nk10_1402t7:
+ cmpl $403,%edx
+ jg Nk10_1402e3
+ jmp Nk10_1402e0
+Nk10_1402t3:
+ cmpl $411,%edx
+ jg Nk10_1402t9
+ cmpl $408,%edx
+ jg Nk10_1402t10
+ jmp Nk10_1402e0
+Nk10_1402t10:
+ cmpl $409,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e4
+Nk10_1402t9:
+ cmpl $413,%edx
+ jg Nk10_1402t12
+ cmpl $412,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e5
+Nk10_1402t12:
+ cmpl $414,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e6
+Nk10_1402t2:
+ cmpl $423,%edx
+ jg Nk10_1402t15
+ cmpl $419,%edx
+ jg Nk10_1402t16
+ cmpl $416,%edx
+ jg Nk10_1402t17
+ jmp Nk10_1402e7
+Nk10_1402t17:
+ cmpl $418,%edx
+ jg Nk10_1402e8
+ jmp Nk10_1402e0
+Nk10_1402t16:
+ cmpl $420,%edx
+ jg Nk10_1402t19
+ jmp Nk10_1402e9
+Nk10_1402t19:
+ cmpl $422,%edx
+ jg Nk10_1402e10
+ jmp Nk10_1402e0
+Nk10_1402t15:
+ cmpl $432,%edx
+ jg Nk10_1402t21
+ cmpl $430,%edx
+ jg Nk10_1402t22
+ jmp Nk10_1402e0
+Nk10_1402t22:
+ cmpl $431,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e11
+Nk10_1402t21:
+ cmpl $434,%edx
+ jg Nk10_1402t24
+ cmpl $433,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e12
+Nk10_1402t24:
+ cmpl $435,%edx
+ jg Nk10_1402e14
+ jmp Nk10_1402e13
+Nk10_1402t1:
+ cmpl $504,%edx
+ jg Nk10_1402t27
+ cmpl $479,%edx
+ jg Nk10_1402t28
+ cmpl $464,%edx
+ jg Nk10_1402t29
+ cmpl $462,%edx
+ jg Nk10_1402t30
+ jmp Nk10_1402e0
+Nk10_1402t30:
+ cmpl $463,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e15
+Nk10_1402t29:
+ cmpl $465,%edx
+ jg Nk10_1402t32
+ jmp Nk10_1402e16
+Nk10_1402t32:
+ cmpl $478,%edx
+ jg Nk10_1402e17
+ jmp Nk10_1402e0
+Nk10_1402t28:
+ cmpl $492,%edx
+ jg Nk10_1402t34
+ cmpl $482,%edx
+ jg Nk10_1402t35
+ jmp Nk10_1402e0
+Nk10_1402t35:
+ cmpl $483,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e18
+Nk10_1402t34:
+ cmpl $494,%edx
+ jg Nk10_1402t37
+ cmpl $493,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e19
+Nk10_1402t37:
+ cmpl $495,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e20
+Nk10_1402t27:
+ cmpl $678,%edx
+ jg Nk10_1402t40
+ cmpl $541,%edx
+ jg Nk10_1402t41
+ cmpl $505,%edx
+ jg Nk10_1402t42
+ jmp Nk10_1402e21
+Nk10_1402t42:
+ cmpl $540,%edx
+ jg Nk10_1402e22
+ jmp Nk10_1402e0
+Nk10_1402t41:
+ cmpl $674,%edx
+ jg Nk10_1402t44
+ cmpl $673,%edx
+ jg Nk10_1402e23
+ jmp Nk10_1402e0
+Nk10_1402t44:
+ cmpl $677,%edx
+ jg Nk10_1402e24
+ jmp Nk10_1402e0
+Nk10_1402t40:
+ cmpl $692,%edx
+ jg Nk10_1402t47
+ cmpl $679,%edx
+ jg Nk10_1402t48
+ jmp Nk10_1402e0
+Nk10_1402t48:
+ cmpl $680,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e25
+Nk10_1402t47:
+ cmpl $1398,%edx
+ jg Nk10_1402t50
+ cmpl $693,%edx
+ jg Nk10_1402e0
+ jmp Nk10_1402e26
+Nk10_1402t50:
+ cmpl $1399,%edx
+ jg Nk10_1402e0
+Nk10_1402e27:
+ call natk_pop
+ movl $1399,%r15d
+ jmp natk_toint
+Nk10_1402e0:
+ jmp Nk10_1402g
+Nk10_1402e1:
+ call natk_pop
+ movl $392,%r15d
+ jmp natk_toint
+Nk10_1402e2:
+ call natk_pop
+ jmp Nk10_400
+Nk10_1402e3:
+ call natk_pop
+ movl $404,%r15d
+ jmp natk_toint
+Nk10_1402e4:
+ call natk_pop
+ movl $409,%r15d
+ jmp natk_toint
+Nk10_1402e5:
+ call natk_pop
+ movl $412,%r15d
+ jmp natk_toint
+Nk10_1402e6:
+ call natk_pop
+ movl $414,%r15d
+ jmp natk_toint
+Nk10_1402e7:
+ call natk_pop
+ movl $416,%r15d
+ jmp natk_toint
+Nk10_1402e8:
+ call natk_pop
+ movl $419,%r15d
+ jmp natk_toint
+Nk10_1402e9:
+ call natk_pop
+ movl $420,%r15d
+ jmp natk_toint
+Nk10_1402e10:
+ call natk_pop
+ movl $423,%r15d
+ jmp natk_toint
+Nk10_1402e11:
+ call natk_pop
+ movl $431,%r15d
+ jmp natk_toint
+Nk10_1402e12:
+ call natk_pop
+ movl $433,%r15d
+ jmp natk_toint
+Nk10_1402e13:
+ call natk_pop
+ movl $435,%r15d
+ jmp natk_toint
+Nk10_1402e14:
+ call natk_pop
+ movl $436,%r15d
+ jmp natk_toint
+Nk10_1402e15:
+ call natk_pop
+ movl $463,%r15d
+ jmp natk_toint
+Nk10_1402e16:
+ call natk_pop
+ jmp Nk10_465
+Nk10_1402e17:
+ call natk_pop
+ movl $479,%r15d
+ jmp natk_toint
+Nk10_1402e18:
+ call natk_pop
+ jmp Nk10_483
+Nk10_1402e19:
+ call natk_pop
+ movl $493,%r15d
+ jmp natk_toint
+Nk10_1402e20:
+ call natk_pop
+ jmp Nk10_495
+Nk10_1402e21:
+ call natk_pop
+ movl $505,%r15d
+ jmp natk_toint
+Nk10_1402e22:
+ call natk_pop
+ jmp Nk10_541
+Nk10_1402e23:
+ call natk_pop
+ movl $674,%r15d
+ jmp natk_toint
+Nk10_1402e24:
+ call natk_pop
+ movl $678,%r15d
+ jmp natk_toint
+Nk10_1402e25:
+ call natk_pop
+ movl $680,%r15d
+ jmp natk_toint
+Nk10_1402e26:
+ call natk_pop
+ movl $693,%r15d
+ jmp natk_toint
+Nk10_1402g:
+ movl $1402,%r15d
+ jmp natk_gen
+.globl Nk10_1341
+Nk10_1341:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_1341e0:
+ movq %rbx,1152(%r15)
+ movq 1152(%r15),%rcx
+ movq 280(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk10_1342
+Nk10_1341g:
+ movl $1341,%r15d
+ jmp natk_gen
+.globl Nk10_1342
+Nk10_1342:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk10_1342t1
+ jmp Nk10_1281
+Nk10_1342t1:
+ cmpl $1,%edx
+ jg Nk10_1342e2
+ jmp Nk10_1361
+Nk10_1342e0:
+ jmp Nk10_1281
+Nk10_1342e1:
+ jmp Nk10_1361
+Nk10_1342e2:
+ movl $1401,%r15d
+ jmp natk_toint
+Nk10_1342g:
+ movl $1342,%r15d
+ jmp natk_gen
+.globl Nk10_1281
+Nk10_1281:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_1281k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_1281k:
+ cmpl $92,%edx
+ jg Nk10_1281t1
+ cmpl $91,%edx
+ jg Nk10_1281e1
+ jmp Nk10_1281e0
+Nk10_1281t1:
+ cmpl $255,%edx
+ jg Nk10_1281e2
+Nk10_1281e0:
+ incq %rbx
+ movq %rbx,1144(%r15)
+ movl $49472,%esi
+ call natk_slow
+ jmp Nk10_1341
+Nk10_1281e1:
+ incq %rbx
+ movl $1343,%r15d
+ jmp natk_toint
+Nk10_1281e2:
+ movl $1401,%r15d
+ jmp natk_toint
+Nk10_1281g:
+ movl $1281,%r15d
+ jmp natk_gen
+.globl Nk10_0
+Nk10_0:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_0k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_0k:
+ cmpl $94,%edx
+ jg Nk10_0t1
+ cmpl $46,%edx
+ jg Nk10_0t2
+ cmpl $39,%edx
+ jg Nk10_0t3
+ cmpl $36,%edx
+ jg Nk10_0t4
+ cmpl $32,%edx
+ jg Nk10_0t5
+ jmp Nk10_0e0
+Nk10_0t5:
+ cmpl $33,%edx
+ jg Nk10_0e0
+ jmp Nk10_0e1
+Nk10_0t4:
+ cmpl $37,%edx
+ jg Nk10_0t7
+ jmp Nk10_0e2
+Nk10_0t7:
+ cmpl $38,%edx
+ jg Nk10_0e0
+ jmp Nk10_0e3
+Nk10_0t3:
+ cmpl $42,%edx
+ jg Nk10_0t9
+ cmpl $40,%edx
+ jg Nk10_0t10
+ jmp Nk10_0e4
+Nk10_0t10:
+ cmpl $41,%edx
+ jg Nk10_0e6
+ jmp Nk10_0e5
+Nk10_0t9:
+ cmpl $44,%edx
+ jg Nk10_0t12
+ cmpl $43,%edx
+ jg Nk10_0e8
+ jmp Nk10_0e7
+Nk10_0t12:
+ cmpl $45,%edx
+ jg Nk10_0e10
+ jmp Nk10_0e9
+Nk10_0t2:
+ cmpl $61,%edx
+ jg Nk10_0t15
+ cmpl $58,%edx
+ jg Nk10_0t16
+ cmpl $47,%edx
+ jg Nk10_0t17
+ jmp Nk10_0e11
+Nk10_0t17:
+ cmpl $57,%edx
+ jg Nk10_0e12
+ jmp Nk10_0e0
+Nk10_0t16:
+ cmpl $59,%edx
+ jg Nk10_0t19
+ jmp Nk10_0e13
+Nk10_0t19:
+ cmpl $60,%edx
+ jg Nk10_0e15
+ jmp Nk10_0e14
+Nk10_0t15:
+ cmpl $90,%edx
+ jg Nk10_0t21
+ cmpl $62,%edx
+ jg Nk10_0t22
+ jmp Nk10_0e16
+Nk10_0t22:
+ cmpl $63,%edx
+ jg Nk10_0e0
+ jmp Nk10_0e17
+Nk10_0t21:
+ cmpl $92,%edx
+ jg Nk10_0t24
+ cmpl $91,%edx
+ jg Nk10_0e0
+ jmp Nk10_0e18
+Nk10_0t24:
+ cmpl $93,%edx
+ jg Nk10_0e20
+ jmp Nk10_0e19
+Nk10_0t1:
+ cmpl $113,%edx
+ jg Nk10_0t27
+ cmpl $101,%edx
+ jg Nk10_0t28
+ cmpl $98,%edx
+ jg Nk10_0t29
+ cmpl $95,%edx
+ jg Nk10_0t30
+ jmp Nk10_0e21
+Nk10_0t30:
+ cmpl $97,%edx
+ jg Nk10_0e22
+ jmp Nk10_0e0
+Nk10_0t29:
+ cmpl $99,%edx
+ jg Nk10_0t32
+ jmp Nk10_0e23
+Nk10_0t32:
+ cmpl $100,%edx
+ jg Nk10_0e25
+ jmp Nk10_0e24
+Nk10_0t28:
+ cmpl $104,%edx
+ jg Nk10_0t34
+ cmpl $102,%edx
+ jg Nk10_0t35
+ jmp Nk10_0e26
+Nk10_0t35:
+ cmpl $103,%edx
+ jg Nk10_0e0
+ jmp Nk10_0e27
+Nk10_0t34:
+ cmpl $109,%edx
+ jg Nk10_0t37
+ cmpl $105,%edx
+ jg Nk10_0e0
+ jmp Nk10_0e28
+Nk10_0t37:
+ cmpl $110,%edx
+ jg Nk10_0e0
+ jmp Nk10_0e29
+Nk10_0t27:
+ cmpl $119,%edx
+ jg Nk10_0t40
+ cmpl $116,%edx
+ jg Nk10_0t41
+ cmpl $114,%edx
+ jg Nk10_0t42
+ jmp Nk10_0e30
+Nk10_0t42:
+ cmpl $115,%edx
+ jg Nk10_0e32
+ jmp Nk10_0e31
+Nk10_0t41:
+ cmpl $117,%edx
+ jg Nk10_0t44
+ jmp Nk10_0e33
+Nk10_0t44:
+ cmpl $118,%edx
+ jg Nk10_0e34
+ jmp Nk10_0e0
+Nk10_0t40:
+ cmpl $124,%edx
+ jg Nk10_0t46
+ cmpl $122,%edx
+ jg Nk10_0t47
+ jmp Nk10_0e0
+Nk10_0t47:
+ cmpl $123,%edx
+ jg Nk10_0e36
+ jmp Nk10_0e35
+Nk10_0t46:
+ cmpl $126,%edx
+ jg Nk10_0t49
+ cmpl $125,%edx
+ jg Nk10_0e38
+ jmp Nk10_0e37
+Nk10_0t49:
+ cmpl $255,%edx
+ jg Nk10_0e39
+Nk10_0e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_0e1:
+ incq %rbx
+ movl $1,%r15d
+ jmp natk_toint
+Nk10_0e2:
+ incq %rbx
+ movl $3,%r15d
+ jmp natk_toint
+Nk10_0e3:
+ incq %rbx
+ movl $5,%r15d
+ jmp natk_toint
+Nk10_0e4:
+ incq %rbx
+ jmp Nk10_8
+Nk10_0e5:
+ incq %rbx
+ jmp Nk10_9
+Nk10_0e6:
+ incq %rbx
+ movl $10,%r15d
+ jmp natk_toint
+Nk10_0e7:
+ incq %rbx
+ movl $12,%r15d
+ jmp natk_toint
+Nk10_0e8:
+ incq %rbx
+ jmp Nk10_15
+Nk10_0e9:
+ incq %rbx
+ movl $16,%r15d
+ jmp natk_toint
+Nk10_0e10:
+ incq %rbx
+ movl $20,%r15d
+ jmp natk_toint
+Nk10_0e11:
+ incq %rbx
+ movl $23,%r15d
+ jmp natk_toint
+Nk10_0e12:
+ incq %rbx
+ movl $25,%r15d
+ jmp natk_toint
+Nk10_0e13:
+ incq %rbx
+ jmp Nk10_26
+Nk10_0e14:
+ incq %rbx
+ movl $27,%r15d
+ jmp natk_toint
+Nk10_0e15:
+ incq %rbx
+ jmp Nk10_31
+Nk10_0e16:
+ incq %rbx
+ movl $33,%r15d
+ jmp natk_toint
+Nk10_0e17:
+ incq %rbx
+ movl $37,%r15d
+ jmp natk_toint
+Nk10_0e18:
+ incq %rbx
+ movl $38,%r15d
+ jmp natk_toint
+Nk10_0e19:
+ incq %rbx
+ movl $39,%r15d
+ jmp natk_toint
+Nk10_0e20:
+ incq %rbx
+ movl $40,%r15d
+ jmp natk_toint
+Nk10_0e21:
+ incq %rbx
+ movl $42,%r15d
+ jmp natk_toint
+Nk10_0e22:
+ incq %rbx
+ movl $49,%r15d
+ jmp natk_toint
+Nk10_0e23:
+ incq %rbx
+ movl $54,%r15d
+ jmp natk_toint
+Nk10_0e24:
+ incq %rbx
+ movl $65,%r15d
+ jmp natk_toint
+Nk10_0e25:
+ incq %rbx
+ movl $73,%r15d
+ jmp natk_toint
+Nk10_0e26:
+ incq %rbx
+ movl $82,%r15d
+ jmp natk_toint
+Nk10_0e27:
+ incq %rbx
+ movl $85,%r15d
+ jmp natk_toint
+Nk10_0e28:
+ incq %rbx
+ jmp Nk10_89
+Nk10_0e29:
+ incq %rbx
+ jmp Nk10_93
+Nk10_0e30:
+ incq %rbx
+ movl $97,%r15d
+ jmp natk_toint
+Nk10_0e31:
+ incq %rbx
+ movl $103,%r15d
+ jmp natk_toint
+Nk10_0e32:
+ incq %rbx
+ jmp Nk10_120
+Nk10_0e33:
+ incq %rbx
+ movl $204,%r15d
+ jmp natk_toint
+Nk10_0e34:
+ incq %rbx
+ movl $209,%r15d
+ jmp natk_toint
+Nk10_0e35:
+ incq %rbx
+ movl $214,%r15d
+ jmp natk_toint
+Nk10_0e36:
+ incq %rbx
+ movl $215,%r15d
+ jmp natk_toint
+Nk10_0e37:
+ incq %rbx
+ movl $218,%r15d
+ jmp natk_toint
+Nk10_0e38:
+ incq %rbx
+ movl $219,%r15d
+ jmp natk_toint
+Nk10_0e39:
+ movl $51968,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_0g:
+ movl $0,%r15d
+ jmp natk_gen
+.globl Nk10_514
+Nk10_514:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_514k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_514k:
+ cmpl $63,%edx
+ jg Nk10_514t1
+ jmp Nk10_514e0
+Nk10_514t1:
+ cmpl $64,%edx
+ jg Nk10_514e0
+Nk10_514e1:
+ incq %rbx
+ jmp Nk10_618
+Nk10_514e0:
+ movl $516,%r15d
+ jmp natk_toint
+Nk10_514g:
+ movl $514,%r15d
+ jmp natk_gen
+.globl Nk10_515
+Nk10_515:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_515k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_515k:
+ cmpl $9,%edx
+ jg Nk10_515t1
+ jmp Nk10_515e0
+Nk10_515t1:
+ cmpl $10,%edx
+ jg Nk10_515e0
+Nk10_515e1:
+ incq %rbx
+ movq 0(%r15),%rsi
+ movabsq $37383395344384,%rax
+ addq %rax,%rsi
+ movq 448(%r15),%rdx
+ call natk_mset
+ jmp Nk10_1402
+Nk10_515e0:
+ movl $516,%r15d
+ jmp natk_toint
+Nk10_515g:
+ movl $515,%r15d
+ jmp natk_gen
+.globl Nk10_540
+Nk10_540:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_540e0:
+ movq %rbx,0(%r15)
+ movl $541,%esi
+ call natk_push
+ jmp Nk10_514
+Nk10_540g:
+ movl $540,%r15d
+ jmp natk_gen
+.globl Nk10_541
+Nk10_541:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_541e0:
+ jmp Nk10_0
+Nk10_541g:
+ movl $541,%r15d
+ jmp natk_gen
+.globl Nk10_614
+Nk10_614:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_614k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_614k:
+ cmpl $255,%edx
+ jg Nk10_614e1
+Nk10_614e0:
+ xorl %eax,%eax
+ cmpq 24(%rbp),%rbx
+ jge Nz107
+ movq 0(%rbp),%rdx
+ movzbl (%rdx,%rbx),%eax
+Nz107:
+ movq %rax,720(%r15)
+ incq %rbx
+ movl 720(%r15),%eax
+ shll $0,%eax
+ cltq
+ movq %rax,720(%r15)
+ movl 448(%r15),%eax
+ addl 720(%r15),%eax
+ cltq
+ movq %rax,448(%r15)
+ jmp Nk10_615
+Nk10_614e1:
+ movl $516,%r15d
+ jmp natk_toint
+Nk10_614g:
+ movl $614,%r15d
+ jmp natk_gen
+.globl Nk10_615
+Nk10_615:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_615k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_615k:
+ cmpl $255,%edx
+ jg Nk10_615e1
+Nk10_615e0:
+ xorl %eax,%eax
+ cmpq 24(%rbp),%rbx
+ jge Nz108
+ movq 0(%rbp),%rdx
+ movzbl (%rdx,%rbx),%eax
+Nz108:
+ movq %rax,720(%r15)
+ incq %rbx
+ movl 720(%r15),%eax
+ shll $8,%eax
+ cltq
+ movq %rax,720(%r15)
+ movl 448(%r15),%eax
+ addl 720(%r15),%eax
+ cltq
+ movq %rax,448(%r15)
+ jmp Nk10_616
+Nk10_615e1:
+ movl $516,%r15d
+ jmp natk_toint
+Nk10_615g:
+ movl $615,%r15d
+ jmp natk_gen
+.globl Nk10_616
+Nk10_616:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_616k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_616k:
+ cmpl $255,%edx
+ jg Nk10_616e1
+Nk10_616e0:
+ xorl %eax,%eax
+ cmpq 24(%rbp),%rbx
+ jge Nz109
+ movq 0(%rbp),%rdx
+ movzbl (%rdx,%rbx),%eax
+Nz109:
+ movq %rax,720(%r15)
+ incq %rbx
+ movl 720(%r15),%eax
+ shll $16,%eax
+ cltq
+ movq %rax,720(%r15)
+ movl 448(%r15),%eax
+ addl 720(%r15),%eax
+ cltq
+ movq %rax,448(%r15)
+ jmp Nk10_617
+Nk10_616e1:
+ movl $516,%r15d
+ jmp natk_toint
+Nk10_616g:
+ movl $616,%r15d
+ jmp natk_gen
+.globl Nk10_617
+Nk10_617:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_617k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_617k:
+ cmpl $127,%edx
+ jg Nk10_617e1
+Nk10_617e0:
+ xorl %eax,%eax
+ cmpq 24(%rbp),%rbx
+ jge Nz110
+ movq 0(%rbp),%rdx
+ movzbl (%rdx,%rbx),%eax
+Nz110:
+ movq %rax,720(%r15)
+ incq %rbx
+ movl 720(%r15),%eax
+ shll $24,%eax
+ cltq
+ movq %rax,720(%r15)
+ movl 448(%r15),%eax
+ addl 720(%r15),%eax
+ cltq
+ movq %rax,448(%r15)
+ jmp Nk10_636
+Nk10_617e1:
+ movl $516,%r15d
+ jmp natk_toint
+Nk10_617g:
+ movl $617,%r15d
+ jmp natk_gen
+.globl Nk10_618
+Nk10_618:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_618e0:
+ movq $0,448(%r15)
+ jmp Nk10_614
+Nk10_618g:
+ movl $618,%r15d
+ jmp natk_gen
+.globl Nk10_636
+Nk10_636:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_636e0:
+ movq 448(%r15),%rcx
+ movq 648(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk10_637
+Nk10_636g:
+ movl $636,%r15d
+ jmp natk_gen
+.globl Nk10_637
+Nk10_637:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $1,%edx
+ jg Nk10_637e1
+ jmp Nk10_515
+Nk10_637e0:
+ jmp Nk10_515
+Nk10_637e1:
+ movl $516,%r15d
+ jmp natk_toint
+Nk10_637g:
+ movl $637,%r15d
+ jmp natk_gen
+.globl Nk10_480
+Nk10_480:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_480e0:
+ movq 8(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ jmp Nk10_481
+Nk10_480g:
+ movl $480,%r15d
+ jmp natk_gen
+.globl Nk10_481
+Nk10_481:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $21,%edx
+ jg Nk10_481t1
+ cmpl $9,%edx
+ jg Nk10_481t2
+ cmpl $8,%edx
+ jg Nk10_481e1
+ jmp Nk10_681
+Nk10_481t2:
+ cmpl $20,%edx
+ jg Nk10_481e2
+ jmp Nk10_681
+Nk10_481t1:
+ cmpl $99,%edx
+ jg Nk10_481t5
+ cmpl $22,%edx
+ jg Nk10_481e0
+ jmp Nk10_481e3
+Nk10_481t5:
+ cmpl $100,%edx
+ jg Nk10_481e0
+ jmp Nk10_482
+Nk10_481e0:
+ jmp Nk10_681
+Nk10_481e1:
+ movl $507,%r15d
+ jmp natk_toint
+Nk10_481e2:
+ movl $496,%r15d
+ jmp natk_toint
+Nk10_481e3:
+ movl $497,%r15d
+ jmp natk_toint
+Nk10_481e4:
+ jmp Nk10_482
+Nk10_481g:
+ movl $481,%r15d
+ jmp natk_gen
+.globl Nk10_494
+Nk10_494:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_494e0:
+ movq 8(%r15),%rax
+ movq %rax,352(%r15)
+ movq %rbx,368(%r15)
+ movl $495,%esi
+ call natk_push
+ jmp Nk10_540
+Nk10_494g:
+ movl $494,%r15d
+ jmp natk_gen
+.globl Nk10_495
+Nk10_495:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_495e0:
+ jmp Nk10_480
+Nk10_495g:
+ movl $495,%r15d
+ jmp natk_gen
+.globl Nk10_681
+Nk10_681:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_681e0:
+ movl $64,%esi
+ call natk_out
+ movl 184(%r15),%eax
+ sarl $0,%eax
+ cltq
+ movq %rax,808(%r15)
+ movl 808(%r15),%esi
+ call natk_out
+ movl 184(%r15),%eax
+ sarl $8,%eax
+ cltq
+ movq %rax,808(%r15)
+ movl 808(%r15),%esi
+ call natk_out
+ movl 184(%r15),%eax
+ sarl $16,%eax
+ cltq
+ movq %rax,808(%r15)
+ movl 808(%r15),%esi
+ call natk_out
+ movl 184(%r15),%eax
+ sarl $24,%eax
+ cltq
+ movq %rax,808(%r15)
+ movl 808(%r15),%esi
+ call natk_out
+ movq %rbx,400(%r15)
+ movl 368(%r15),%eax
+ addl $1,%eax
+ cltq
+ movq %rax,832(%r15)
+ movl $41616,%esi
+ call natk_slow
+ jmp Nk10_494
+Nk10_681g:
+ movl $681,%r15d
+ jmp natk_gen
+.globl Nk10_393
+Nk10_393:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_393e0:
+ movq 8(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ jmp Nk10_394
+Nk10_393g:
+ movl $393,%r15d
+ jmp natk_gen
+.globl Nk10_394
+Nk10_394:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $9,%edx
+ jg Nk10_394t1
+ cmpl $3,%edx
+ jg Nk10_394t2
+ cmpl $2,%edx
+ jg Nk10_394e1
+ jmp Nk10_399
+Nk10_394t2:
+ cmpl $8,%edx
+ jg Nk10_394e2
+ jmp Nk10_399
+Nk10_394t1:
+ cmpl $12,%edx
+ jg Nk10_394t5
+ cmpl $11,%edx
+ jg Nk10_394e3
+ jmp Nk10_399
+Nk10_394t5:
+ cmpl $13,%edx
+ jg Nk10_394e0
+Nk10_394e4:
+ movl $396,%r15d
+ jmp natk_toint
+Nk10_394e0:
+ jmp Nk10_399
+Nk10_394e1:
+ movl $401,%r15d
+ jmp natk_toint
+Nk10_394e2:
+ movl $466,%r15d
+ jmp natk_toint
+Nk10_394e3:
+ movl $395,%r15d
+ jmp natk_toint
+Nk10_394g:
+ movl $394,%r15d
+ jmp natk_gen
+.globl Nk10_399
+Nk10_399:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_399e0:
+ movl $400,%esi
+ call natk_push
+ jmp Nk10_540
+Nk10_399g:
+ movl $399,%r15d
+ jmp natk_gen
+.globl Nk10_400
+Nk10_400:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_400e0:
+ jmp Nk10_393
+Nk10_400g:
+ movl $400,%r15d
+ jmp natk_gen
+.globl Nk10_89
+Nk10_89:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_89k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_89k:
+ cmpl $101,%edx
+ jg Nk10_89t1
+ cmpl $99,%edx
+ jg Nk10_89t2
+ jmp Nk10_89e0
+Nk10_89t2:
+ cmpl $100,%edx
+ jg Nk10_89e0
+ jmp Nk10_89e1
+Nk10_89t1:
+ cmpl $102,%edx
+ jg Nk10_89t4
+ jmp Nk10_89e2
+Nk10_89t4:
+ cmpl $255,%edx
+ jg Nk10_89e3
+Nk10_89e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_89e1:
+ incq %rbx
+ jmp Nk10_90
+Nk10_89e2:
+ incq %rbx
+ movl $92,%r15d
+ jmp natk_toint
+Nk10_89e3:
+ movl $53376,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_89g:
+ movl $89,%r15d
+ jmp natk_gen
+.globl Nk10_90
+Nk10_90:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_90k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_90k:
+ cmpl $61,%edx
+ jg Nk10_90t1
+ cmpl $60,%edx
+ jg Nk10_90e1
+ jmp Nk10_90e0
+Nk10_90t1:
+ cmpl $255,%edx
+ jg Nk10_90e2
+Nk10_90e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_90e1:
+ incq %rbx
+ jmp Nk10_91
+Nk10_90e2:
+ movl $53392,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_90g:
+ movl $90,%r15d
+ jmp natk_gen
+.globl Nk10_91
+Nk10_91:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_91e0:
+ movq %rbx,16(%r15)
+ jmp Nk10_221
+Nk10_91g:
+ movl $91,%r15d
+ jmp natk_gen
+.globl Nk10_1340
+Nk10_1340:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_1340e0:
+ movq %rbx,1224(%r15)
+ movq 272(%r15),%rbx
+ movl $0,144(%r12)
+ jmp Nk10_1341
+Nk10_1340g:
+ movl $1340,%r15d
+ jmp natk_gen
+.globl Nk10_1361
+Nk10_1361:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_1361e0:
+ movl $51408,%esi
+ call natk_slow
+ movq 1224(%r15),%rbx
+ jmp Nk10_1402
+Nk10_1361g:
+ movl $1361,%r15d
+ jmp natk_gen
+.globl Nk10_482
+Nk10_482:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_482e0:
+ movq 16(%r15),%rax
+ movq %rax,272(%r15)
+ movq 24(%r15),%rax
+ movq %rax,280(%r15)
+ movl $483,%esi
+ call natk_push
+ jmp Nk10_1340
+Nk10_482g:
+ movl $482,%r15d
+ jmp natk_gen
+.globl Nk10_483
+Nk10_483:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_483e0:
+ movq 296(%r15),%rax
+ movq %rax,288(%r15)
+ movq %rax,%rsi
+ movabsq $1099511627776,%rax
+ addq %rax,%rsi
+ call natk_mget
+ movq %rax,376(%r15)
+ movl 184(%r15),%eax
+ addl $1,%eax
+ cltq
+ movq %rax,304(%r15)
+ movq 376(%r15),%rcx
+ movq %rax,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk10_484
+Nk10_483g:
+ movl $483,%r15d
+ jmp natk_gen
+.globl Nk10_484
+Nk10_484:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk10_484t1
+ jmp Nk10_681
+Nk10_484t1:
+ cmpl $1,%edx
+ jg Nk10_484e0
+Nk10_484e1:
+ movl $485,%r15d
+ jmp natk_toint
+Nk10_484e0:
+ jmp Nk10_681
+Nk10_484g:
+ movl $484,%r15d
+ jmp natk_gen
+.globl Nk10_233
+Nk10_233:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_233k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_233k:
+ cmpl $54,%edx
+ jg Nk10_233t1
+ cmpl $48,%edx
+ jg Nk10_233t2
+ cmpl $45,%edx
+ jg Nk10_233t3
+ cmpl $9,%edx
+ jg Nk10_233t4
+ jmp Nk10_233e0
+Nk10_233t4:
+ cmpl $10,%edx
+ jg Nk10_233e0
+ jmp Nk10_233e1
+Nk10_233t3:
+ cmpl $46,%edx
+ jg Nk10_233t6
+ jmp Nk10_233e2
+Nk10_233t6:
+ cmpl $47,%edx
+ jg Nk10_233e3
+ jmp Nk10_233e0
+Nk10_233t2:
+ cmpl $51,%edx
+ jg Nk10_233t8
+ cmpl $49,%edx
+ jg Nk10_233t9
+ jmp Nk10_233e4
+Nk10_233t9:
+ cmpl $50,%edx
+ jg Nk10_233e6
+ jmp Nk10_233e5
+Nk10_233t8:
+ cmpl $52,%edx
+ jg Nk10_233t11
+ jmp Nk10_233e7
+Nk10_233t11:
+ cmpl $53,%edx
+ jg Nk10_233e9
+ jmp Nk10_233e8
+Nk10_233t1:
+ cmpl $84,%edx
+ jg Nk10_233t13
+ cmpl $57,%edx
+ jg Nk10_233t14
+ cmpl $55,%edx
+ jg Nk10_233t15
+ jmp Nk10_233e10
+Nk10_233t15:
+ cmpl $56,%edx
+ jg Nk10_233e12
+ jmp Nk10_233e11
+Nk10_233t14:
+ cmpl $75,%edx
+ jg Nk10_233t17
+ jmp Nk10_233e0
+Nk10_233t17:
+ cmpl $76,%edx
+ jg Nk10_233e0
+ jmp Nk10_233e13
+Nk10_233t13:
+ cmpl $108,%edx
+ jg Nk10_233t19
+ cmpl $85,%edx
+ jg Nk10_233t20
+ jmp Nk10_233e13
+Nk10_233t20:
+ cmpl $107,%edx
+ jg Nk10_233e13
+ jmp Nk10_233e0
+Nk10_233t19:
+ cmpl $116,%edx
+ jg Nk10_233t22
+ jmp Nk10_233e0
+Nk10_233t22:
+ cmpl $117,%edx
+ jg Nk10_233e0
+Nk10_233e13:
+ movq %rbx,24(%r15)
+ movl 24(%r15),%eax
+ subl 16(%r15),%eax
+ cltq
+ movq %rax,80(%r15)
+ movq %rax,%rcx
+ movq $21,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $269,%r15d
+ jmp natk_toint
+Nk10_233e0:
+ movq $102,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_233e1:
+ movq %rbx,24(%r15)
+ incq %rbx
+ movl 24(%r15),%eax
+ subl 16(%r15),%eax
+ cltq
+ movq %rax,80(%r15)
+ movq %rax,%rcx
+ movq $21,%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setge %al
+ setg %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ jmp Nk10_268
+Nk10_233e2:
+ incq %rbx
+ movq $0,64(%r15)
+ movl $234,%r15d
+ jmp natk_toint
+Nk10_233e3:
+ movabsq $1844674407370955161,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $258,%r15d
+ jmp natk_toint
+Nk10_233e4:
+ movabsq $1844674407370955161,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $259,%r15d
+ jmp natk_toint
+Nk10_233e5:
+ movabsq $1844674407370955161,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $260,%r15d
+ jmp natk_toint
+Nk10_233e6:
+ movabsq $1844674407370955161,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $261,%r15d
+ jmp natk_toint
+Nk10_233e7:
+ movabsq $1844674407370955161,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $262,%r15d
+ jmp natk_toint
+Nk10_233e8:
+ movabsq $1844674407370955161,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $263,%r15d
+ jmp natk_toint
+Nk10_233e9:
+ movabsq $1844674407370955160,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $264,%r15d
+ jmp natk_toint
+Nk10_233e10:
+ movabsq $1844674407370955160,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $265,%r15d
+ jmp natk_toint
+Nk10_233e11:
+ movabsq $1844674407370955160,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $266,%r15d
+ jmp natk_toint
+Nk10_233e12:
+ movabsq $1844674407370955160,%rax
+ movq %rax,72(%r15)
+ movq 40(%r15),%rcx
+ movq 72(%r15),%rdx
+ xorl %eax,%eax
+ xorl %edi,%edi
+ cmpq %rdx,%rcx
+ setae %al
+ seta %dil
+ addq %rdi,%rax
+ movq %rax,56(%r12)
+ movl $267,%r15d
+ jmp natk_toint
+Nk10_233g:
+ movl $233,%r15d
+ jmp natk_gen
+.globl Nk10_93
+Nk10_93:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_93k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_93k:
+ cmpl $117,%edx
+ jg Nk10_93t1
+ cmpl $116,%edx
+ jg Nk10_93e1
+ jmp Nk10_93e0
+Nk10_93t1:
+ cmpl $255,%edx
+ jg Nk10_93e2
+Nk10_93e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_93e1:
+ incq %rbx
+ jmp Nk10_94
+Nk10_93e2:
+ movl $53424,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_93g:
+ movl $93,%r15d
+ jmp natk_gen
+.globl Nk10_94
+Nk10_94:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_94k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_94k:
+ cmpl $109,%edx
+ jg Nk10_94t1
+ cmpl $108,%edx
+ jg Nk10_94e1
+ jmp Nk10_94e0
+Nk10_94t1:
+ cmpl $255,%edx
+ jg Nk10_94e2
+Nk10_94e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_94e1:
+ incq %rbx
+ jmp Nk10_95
+Nk10_94e2:
+ movl $53440,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_94g:
+ movl $94,%r15d
+ jmp natk_gen
+.globl Nk10_95
+Nk10_95:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_95k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_95k:
+ cmpl $61,%edx
+ jg Nk10_95t1
+ cmpl $60,%edx
+ jg Nk10_95e1
+ jmp Nk10_95e0
+Nk10_95t1:
+ cmpl $255,%edx
+ jg Nk10_95e2
+Nk10_95e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_95e1:
+ incq %rbx
+ jmp Nk10_96
+Nk10_95e2:
+ movl $53456,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_95g:
+ movl $95,%r15d
+ jmp natk_gen
+.globl Nk10_96
+Nk10_96:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_96e0:
+ movq %rbx,16(%r15)
+ jmp Nk10_223
+Nk10_96g:
+ movl $96,%r15d
+ jmp natk_gen
+.globl Nk10_223
+Nk10_223:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_223k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_223k:
+ cmpl $54,%edx
+ jg Nk10_223t1
+ cmpl $49,%edx
+ jg Nk10_223t2
+ cmpl $39,%edx
+ jg Nk10_223t3
+ cmpl $38,%edx
+ jg Nk10_223e1
+ jmp Nk10_223e0
+Nk10_223t3:
+ cmpl $47,%edx
+ jg Nk10_223t5
+ jmp Nk10_223e0
+Nk10_223t5:
+ cmpl $48,%edx
+ jg Nk10_223e3
+ jmp Nk10_223e2
+Nk10_223t2:
+ cmpl $51,%edx
+ jg Nk10_223t7
+ cmpl $50,%edx
+ jg Nk10_223e5
+ jmp Nk10_223e4
+Nk10_223t7:
+ cmpl $52,%edx
+ jg Nk10_223t9
+ jmp Nk10_223e6
+Nk10_223t9:
+ cmpl $53,%edx
+ jg Nk10_223e8
+ jmp Nk10_223e7
+Nk10_223t1:
+ cmpl $76,%edx
+ jg Nk10_223t11
+ cmpl $56,%edx
+ jg Nk10_223t12
+ cmpl $55,%edx
+ jg Nk10_223e10
+ jmp Nk10_223e9
+Nk10_223t12:
+ cmpl $57,%edx
+ jg Nk10_223t14
+ jmp Nk10_223e11
+Nk10_223t14:
+ cmpl $75,%edx
+ jg Nk10_223e12
+ jmp Nk10_223e0
+Nk10_223t11:
+ cmpl $85,%edx
+ jg Nk10_223t16
+ cmpl $84,%edx
+ jg Nk10_223e12
+ jmp Nk10_223e0
+Nk10_223t16:
+ cmpl $116,%edx
+ jg Nk10_223t18
+ jmp Nk10_223e0
+Nk10_223t18:
+ cmpl $117,%edx
+ jg Nk10_223e0
+Nk10_223e13:
+ incq %rbx
+ movl $224,%r15d
+ jmp natk_toint
+Nk10_223e0:
+ movq $102,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_223e1:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $0,40(%r15)
+ movq $0,48(%r15)
+ movl $226,%r15d
+ jmp natk_toint
+Nk10_223e2:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $0,40(%r15)
+ movq $0,48(%r15)
+ jmp Nk10_232
+Nk10_223e3:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $1,40(%r15)
+ jmp Nk10_233
+Nk10_223e4:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $2,40(%r15)
+ jmp Nk10_233
+Nk10_223e5:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $3,40(%r15)
+ jmp Nk10_233
+Nk10_223e6:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $4,40(%r15)
+ jmp Nk10_233
+Nk10_223e7:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $5,40(%r15)
+ jmp Nk10_233
+Nk10_223e8:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $6,40(%r15)
+ jmp Nk10_233
+Nk10_223e9:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $7,40(%r15)
+ jmp Nk10_233
+Nk10_223e10:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $8,40(%r15)
+ jmp Nk10_233
+Nk10_223e11:
+ incq %rbx
+ movq $0,32(%r15)
+ movq $9,40(%r15)
+ jmp Nk10_233
+Nk10_223e12:
+ incq %rbx
+ movl $225,%r15d
+ jmp natk_toint
+Nk10_223g:
+ movl $223,%r15d
+ jmp natk_gen
+.globl Nk10_120
+Nk10_120:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_120k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_120k:
+ cmpl $121,%edx
+ jg Nk10_120t1
+ cmpl $120,%edx
+ jg Nk10_120e1
+ jmp Nk10_120e0
+Nk10_120t1:
+ cmpl $255,%edx
+ jg Nk10_120e2
+Nk10_120e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_120e1:
+ incq %rbx
+ jmp Nk10_121
+Nk10_120e2:
+ movl $53824,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_120g:
+ movl $120,%r15d
+ jmp natk_gen
+.globl Nk10_121
+Nk10_121:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_121k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_121k:
+ cmpl $112,%edx
+ jg Nk10_121t1
+ cmpl $111,%edx
+ jg Nk10_121e1
+ jmp Nk10_121e0
+Nk10_121t1:
+ cmpl $255,%edx
+ jg Nk10_121e2
+Nk10_121e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_121e1:
+ incq %rbx
+ jmp Nk10_122
+Nk10_121e2:
+ movl $53840,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_121g:
+ movl $121,%r15d
+ jmp natk_gen
+.globl Nk10_122
+Nk10_122:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_122k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_122k:
+ cmpl $101,%edx
+ jg Nk10_122t1
+ cmpl $100,%edx
+ jg Nk10_122e1
+ jmp Nk10_122e0
+Nk10_122t1:
+ cmpl $255,%edx
+ jg Nk10_122e2
+Nk10_122e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_122e1:
+ incq %rbx
+ jmp Nk10_123
+Nk10_122e2:
+ movl $53856,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_122g:
+ movl $122,%r15d
+ jmp natk_gen
+.globl Nk10_123
+Nk10_123:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_123k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_123k:
+ cmpl $61,%edx
+ jg Nk10_123t1
+ cmpl $10,%edx
+ jg Nk10_123t2
+ cmpl $9,%edx
+ jg Nk10_123e1
+ jmp Nk10_123e0
+Nk10_123t2:
+ cmpl $60,%edx
+ jg Nk10_123e2
+ jmp Nk10_123e0
+Nk10_123t1:
+ cmpl $100,%edx
+ jg Nk10_123t5
+ cmpl $99,%edx
+ jg Nk10_123e3
+ jmp Nk10_123e0
+Nk10_123t5:
+ cmpl $255,%edx
+ jg Nk10_123e4
+Nk10_123e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_123e1:
+ incq %rbx
+ movq $1,8(%r15)
+ jmp Nk10_1402
+Nk10_123e2:
+ incq %rbx
+ jmp Nk10_124
+Nk10_123e3:
+ incq %rbx
+ movl $201,%r15d
+ jmp natk_toint
+Nk10_123e4:
+ movl $53872,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_123g:
+ movl $123,%r15d
+ jmp natk_gen
+.globl Nk10_124
+Nk10_124:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_124k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_124k:
+ cmpl $105,%edx
+ jg Nk10_124t1
+ cmpl $99,%edx
+ jg Nk10_124t2
+ cmpl $95,%edx
+ jg Nk10_124t3
+ cmpl $94,%edx
+ jg Nk10_124e1
+ jmp Nk10_124e0
+Nk10_124t3:
+ cmpl $98,%edx
+ jg Nk10_124e2
+ jmp Nk10_124e0
+Nk10_124t2:
+ cmpl $101,%edx
+ jg Nk10_124t6
+ cmpl $100,%edx
+ jg Nk10_124e0
+ jmp Nk10_124e3
+Nk10_124t6:
+ cmpl $102,%edx
+ jg Nk10_124t8
+ jmp Nk10_124e4
+Nk10_124t8:
+ cmpl $104,%edx
+ jg Nk10_124e5
+ jmp Nk10_124e0
+Nk10_124t1:
+ cmpl $115,%edx
+ jg Nk10_124t10
+ cmpl $108,%edx
+ jg Nk10_124t11
+ cmpl $107,%edx
+ jg Nk10_124e6
+ jmp Nk10_124e0
+Nk10_124t11:
+ cmpl $113,%edx
+ jg Nk10_124t13
+ jmp Nk10_124e0
+Nk10_124t13:
+ cmpl $114,%edx
+ jg Nk10_124e8
+ jmp Nk10_124e7
+Nk10_124t10:
+ cmpl $117,%edx
+ jg Nk10_124t15
+ cmpl $116,%edx
+ jg Nk10_124e9
+ jmp Nk10_124e0
+Nk10_124t15:
+ cmpl $118,%edx
+ jg Nk10_124t17
+ jmp Nk10_124e10
+Nk10_124t17:
+ cmpl $255,%edx
+ jg Nk10_124e11
+Nk10_124e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_124e1:
+ incq %rbx
+ movl $125,%r15d
+ jmp natk_toint
+Nk10_124e2:
+ incq %rbx
+ movl $130,%r15d
+ jmp natk_toint
+Nk10_124e3:
+ incq %rbx
+ movl $138,%r15d
+ jmp natk_toint
+Nk10_124e4:
+ incq %rbx
+ movl $144,%r15d
+ jmp natk_toint
+Nk10_124e5:
+ incq %rbx
+ movl $149,%r15d
+ jmp natk_toint
+Nk10_124e6:
+ incq %rbx
+ movl $156,%r15d
+ jmp natk_toint
+Nk10_124e7:
+ incq %rbx
+ movl $160,%r15d
+ jmp natk_toint
+Nk10_124e8:
+ incq %rbx
+ movl $168,%r15d
+ jmp natk_toint
+Nk10_124e9:
+ incq %rbx
+ movl $183,%r15d
+ jmp natk_toint
+Nk10_124e10:
+ incq %rbx
+ movl $191,%r15d
+ jmp natk_toint
+Nk10_124e11:
+ movl $53888,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_124g:
+ movl $124,%r15d
+ jmp natk_gen
+.globl Nk10_26
+Nk10_26:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_26k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_26k:
+ cmpl $10,%edx
+ jg Nk10_26t1
+ cmpl $9,%edx
+ jg Nk10_26e1
+ jmp Nk10_26e0
+Nk10_26t1:
+ cmpl $255,%edx
+ jg Nk10_26e2
+Nk10_26e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_26e1:
+ incq %rbx
+ movq $14,8(%r15)
+ jmp Nk10_1402
+Nk10_26e2:
+ movl $52384,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_26g:
+ movl $26,%r15d
+ jmp natk_gen
+.globl Nk10_31
+Nk10_31:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_31k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_31k:
+ cmpl $60,%edx
+ jg Nk10_31t1
+ cmpl $9,%edx
+ jg Nk10_31t2
+ jmp Nk10_31e0
+Nk10_31t2:
+ cmpl $10,%edx
+ jg Nk10_31e0
+ jmp Nk10_31e1
+Nk10_31t1:
+ cmpl $61,%edx
+ jg Nk10_31t4
+ jmp Nk10_31e2
+Nk10_31t4:
+ cmpl $255,%edx
+ jg Nk10_31e3
+Nk10_31e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_31e1:
+ incq %rbx
+ movq $16,8(%r15)
+ jmp Nk10_1402
+Nk10_31e2:
+ incq %rbx
+ movl $32,%r15d
+ jmp natk_toint
+Nk10_31e3:
+ movl $52464,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_31g:
+ movl $31,%r15d
+ jmp natk_gen
+.globl Nk10_15
+Nk10_15:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_15k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_15k:
+ cmpl $10,%edx
+ jg Nk10_15t1
+ cmpl $9,%edx
+ jg Nk10_15e1
+ jmp Nk10_15e0
+Nk10_15t1:
+ cmpl $255,%edx
+ jg Nk10_15e2
+Nk10_15e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_15e1:
+ incq %rbx
+ movq $15,8(%r15)
+ jmp Nk10_1402
+Nk10_15e2:
+ movl $52208,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_15g:
+ movl $15,%r15d
+ jmp natk_gen
+.globl Nk10_8
+Nk10_8:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_8k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_8k:
+ cmpl $10,%edx
+ jg Nk10_8t1
+ cmpl $9,%edx
+ jg Nk10_8e1
+ jmp Nk10_8e0
+Nk10_8t1:
+ cmpl $255,%edx
+ jg Nk10_8e2
+Nk10_8e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_8e1:
+ incq %rbx
+ movq $10,8(%r15)
+ jmp Nk10_1402
+Nk10_8e2:
+ movl $52096,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_8g:
+ movl $8,%r15d
+ jmp natk_gen
+.globl Nk10_9
+Nk10_9:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_9k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_9k:
+ cmpl $10,%edx
+ jg Nk10_9t1
+ cmpl $9,%edx
+ jg Nk10_9e1
+ jmp Nk10_9e0
+Nk10_9t1:
+ cmpl $255,%edx
+ jg Nk10_9e2
+Nk10_9e0:
+ movq $103,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_9e1:
+ incq %rbx
+ movq $11,8(%r15)
+ jmp Nk10_1402
+Nk10_9e2:
+ movl $52112,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_9g:
+ movl $9,%r15d
+ jmp natk_gen
+.globl Nk10_232
+Nk10_232:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_232k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_232k:
+ cmpl $55,%edx
+ jg Nk10_232t1
+ cmpl $48,%edx
+ jg Nk10_232t2
+ cmpl $45,%edx
+ jg Nk10_232t3
+ cmpl $9,%edx
+ jg Nk10_232t4
+ jmp Nk10_232e0
+Nk10_232t4:
+ cmpl $10,%edx
+ jg Nk10_232e0
+ jmp Nk10_232e1
+Nk10_232t3:
+ cmpl $46,%edx
+ jg Nk10_232t6
+ jmp Nk10_232e2
+Nk10_232t6:
+ cmpl $47,%edx
+ jg Nk10_232e3
+ jmp Nk10_232e0
+Nk10_232t2:
+ cmpl $51,%edx
+ jg Nk10_232t8
+ cmpl $49,%edx
+ jg Nk10_232t9
+ jmp Nk10_232e4
+Nk10_232t9:
+ cmpl $50,%edx
+ jg Nk10_232e6
+ jmp Nk10_232e5
+Nk10_232t8:
+ cmpl $53,%edx
+ jg Nk10_232t11
+ cmpl $52,%edx
+ jg Nk10_232e8
+ jmp Nk10_232e7
+Nk10_232t11:
+ cmpl $54,%edx
+ jg Nk10_232e10
+ jmp Nk10_232e9
+Nk10_232t1:
+ cmpl $88,%edx
+ jg Nk10_232t14
+ cmpl $84,%edx
+ jg Nk10_232t15
+ cmpl $75,%edx
+ jg Nk10_232t16
+ jmp Nk10_232e0
+Nk10_232t16:
+ cmpl $76,%edx
+ jg Nk10_232e0
+ jmp Nk10_232e11
+Nk10_232t15:
+ cmpl $85,%edx
+ jg Nk10_232t18
+ jmp Nk10_232e11
+Nk10_232t18:
+ cmpl $87,%edx
+ jg Nk10_232e12
+ jmp Nk10_232e0
+Nk10_232t14:
+ cmpl $116,%edx
+ jg Nk10_232t20
+ cmpl $107,%edx
+ jg Nk10_232t21
+ jmp Nk10_232e0
+Nk10_232t21:
+ cmpl $108,%edx
+ jg Nk10_232e0
+ jmp Nk10_232e11
+Nk10_232t20:
+ cmpl $119,%edx
+ jg Nk10_232t23
+ cmpl $117,%edx
+ jg Nk10_232e0
+ jmp Nk10_232e11
+Nk10_232t23:
+ cmpl $120,%edx
+ jg Nk10_232e0
+Nk10_232e12:
+ incq %rbx
+ movq $1,32(%r15)
+ movl $255,%r15d
+ jmp natk_toint
+Nk10_232e0:
+ movq $102,8(%r15)
+ movl $220,%r15d
+ jmp natk_toint
+Nk10_232e1:
+ movq %rbx,24(%r15)
+ incq %rbx
+ movq $101,8(%r15)
+ jmp Nk10_1402
+Nk10_232e2:
+ incq %rbx
+ movq $0,64(%r15)
+ movl $234,%r15d
+ jmp natk_toint
+Nk10_232e3:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $0,40(%r15)
+ movq $1,48(%r15)
+ movl $246,%r15d
+ jmp natk_toint
+Nk10_232e4:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $1,40(%r15)
+ movq $1,48(%r15)
+ movl $246,%r15d
+ jmp natk_toint
+Nk10_232e5:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $2,40(%r15)
+ movq $1,48(%r15)
+ movl $246,%r15d
+ jmp natk_toint
+Nk10_232e6:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $3,40(%r15)
+ movq $1,48(%r15)
+ movl $246,%r15d
+ jmp natk_toint
+Nk10_232e7:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $4,40(%r15)
+ movq $1,48(%r15)
+ movl $246,%r15d
+ jmp natk_toint
+Nk10_232e8:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $5,40(%r15)
+ movq $1,48(%r15)
+ movl $246,%r15d
+ jmp natk_toint
+Nk10_232e9:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $6,40(%r15)
+ movq $1,48(%r15)
+ movl $246,%r15d
+ jmp natk_toint
+Nk10_232e10:
+ incq %rbx
+ movq $1,32(%r15)
+ movq $7,40(%r15)
+ movq $1,48(%r15)
+ movl $246,%r15d
+ jmp natk_toint
+Nk10_232e11:
+ movq %rbx,24(%r15)
+ incq %rbx
+ movq $1,56(%r15)
+ movl $245,%r15d
+ jmp natk_toint
+Nk10_232g:
+ movl $232,%r15d
+ jmp natk_gen
+.globl Nk10_372
+Nk10_372:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movl $256,%edx
+ cmpq 24(%rbp),%rbx
+ jge Nk10_372k
+ movq 0(%rbp),%rax
+ movzbl (%rax,%rbx),%edx
+Nk10_372k:
+ cmpl $91,%edx
+ jg Nk10_372t1
+ cmpl $33,%edx
+ jg Nk10_372t2
+ jmp Nk10_372e0
+Nk10_372t2:
+ cmpl $34,%edx
+ jg Nk10_372e0
+ jmp Nk10_372e1
+Nk10_372t1:
+ cmpl $92,%edx
+ jg Nk10_372t4
+ jmp Nk10_372e2
+Nk10_372t4:
+ cmpl $255,%edx
+ jg Nk10_372e3
+Nk10_372e0:
+ incq %rbx
+ jmp Nk10_372
+Nk10_372e1:
+ incq %rbx
+ movq %rbx,24(%r15)
+ movl $374,%r15d
+ jmp natk_toint
+Nk10_372e2:
+ incq %rbx
+ movl $373,%r15d
+ jmp natk_toint
+Nk10_372e3:
+ movl $55488,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_372g:
+ movl $372,%r15d
+ jmp natk_gen
+.globl Nk10_268
+Nk10_268:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $0,%edx
+ jg Nk10_268t1
+ jmp Nk10_268e0
+Nk10_268t1:
+ cmpl $2,%edx
+ jg Nk10_268e2
+Nk10_268e1:
+ movq $102,8(%r15)
+ jmp Nk10_1402
+Nk10_268e0:
+ movq $101,8(%r15)
+ jmp Nk10_1402
+Nk10_268e2:
+ movl $21944,%esi
+ call natk_slow
+ movl $1403,%r15d
+ jmp natk_toint
+Nk10_268g:
+ movl $268,%r15d
+ jmp natk_gen
+.globl Nk10_437
+Nk10_437:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_437e0:
+ movq 8(%r15),%rax
+ movl $256,%ecx
+ cmpq %rcx,%rax
+ cmova %rcx,%rax
+ movq %rax,56(%r12)
+ jmp Nk10_438
+Nk10_437g:
+ movl $437,%r15d
+ jmp natk_gen
+.globl Nk10_438
+Nk10_438:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+ movq 56(%r12),%rdx
+ movl $256,%eax
+ cmpq %rax,%rdx
+ cmova %rax,%rdx
+ cmpl $13,%edx
+ jg Nk10_438t1
+ cmpl $10,%edx
+ jg Nk10_438t2
+ cmpl $8,%edx
+ jg Nk10_438t3
+ jmp Nk10_464
+Nk10_438t3:
+ cmpl $9,%edx
+ jg Nk10_438e2
+ jmp Nk10_438e1
+Nk10_438t2:
+ cmpl $11,%edx
+ jg Nk10_438t5
+ jmp Nk10_438e3
+Nk10_438t5:
+ cmpl $12,%edx
+ jg Nk10_438e5
+ jmp Nk10_438e4
+Nk10_438t1:
+ cmpl $16,%edx
+ jg Nk10_438t7
+ cmpl $14,%edx
+ jg Nk10_438t8
+ jmp Nk10_438e6
+Nk10_438t8:
+ cmpl $15,%edx
+ jg Nk10_438e8
+ jmp Nk10_438e7
+Nk10_438t7:
+ cmpl $61,%edx
+ jg Nk10_438t10
+ cmpl $60,%edx
+ jg Nk10_438e9
+ jmp Nk10_464
+Nk10_438t10:
+ cmpl $62,%edx
+ jg Nk10_438e0
+Nk10_438e10:
+ movl $444,%r15d
+ jmp natk_toint
+Nk10_438e0:
+ jmp Nk10_464
+Nk10_438e1:
+ movl $468,%r15d
+ jmp natk_toint
+Nk10_438e2:
+ movl $439,%r15d
+ jmp natk_toint
+Nk10_438e3:
+ movl $440,%r15d
+ jmp natk_toint
+Nk10_438e4:
+ movl $452,%r15d
+ jmp natk_toint
+Nk10_438e5:
+ movl $447,%r15d
+ jmp natk_toint
+Nk10_438e6:
+ movl $458,%r15d
+ jmp natk_toint
+Nk10_438e7:
+ movl $456,%r15d
+ jmp natk_toint
+Nk10_438e8:
+ movl $450,%r15d
+ jmp natk_toint
+Nk10_438e9:
+ movl $443,%r15d
+ jmp natk_toint
+Nk10_438g:
+ movl $438,%r15d
+ jmp natk_gen
+.globl Nk10_464
+Nk10_464:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_464e0:
+ movl $465,%esi
+ call natk_push
+ jmp Nk10_540
+Nk10_464g:
+ movl $464,%r15d
+ jmp natk_gen
+.globl Nk10_465
+Nk10_465:
+ cmpq %r13,%r14
+ jge Nk_to
+ incq %r14
+Nk10_465e0:
+ jmp Nk10_437
+Nk10_465g:
+ movl $465,%r15d
+ jmp natk_gen
 Nk_to:
  jmp natk_timeout
