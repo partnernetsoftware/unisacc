@@ -127,6 +127,10 @@ static void t_prel_load(void) {
     }
 }
 static int t_prel(const char *s, long n) { int i; t_prel_load(); for (i = 0; i < t_npr; i++) if (e_eq(s, n, t_prn[i])) return i; return -1; }
+/* prelude var rows (kind var, int only: errno): the use emits `mov rax, imm64` with a placeholder; after the L0
+ * objects are bound the imm64 becomes the L0 data symbol's address, or a host int cell when no object defines it */
+#define T_MAXVR 256
+static int t_nvar, t_vark[T_MAXVR], t_varcell; static long t_varat[T_MAXVR];
 static int is_tyw(void) {
     static const char *tw[] = { "int", "long", "short", "char", "unsigned", "signed", "void", "const", "static", "extern", "volatile", "register",
                                 "struct", "union", "enum", "typedef", "inline", 0 };
@@ -322,6 +326,14 @@ static int primary(void) {
                 E.lv = !g_g[gi].arr; return g_g[gi].arr ? tptr(g_g[gi].ty) : g_g[gi].ty;
             }
             { int k = en_find(nm); if (k >= 0) { imm(&E, t_env[k]); E.lv = 0; return TY_INT; } }
+            {
+                int k = t_prel(nm, tx_len(nm, 64));
+                if (k >= 0 && t_prk[k] == 1 && t_prl[k][0] && !e_cmp(nm, "errno")) {
+                    if (t_nvar >= T_MAXVR) e_rej("capacity", "l0 vars");
+                    imm(&E, 0x7fff000000000000L); t_varat[t_nvar] = E.cn - 8; t_vark[t_nvar++] = k;
+                    E.lv = 1; return TY_INT;
+                }
+            }
             if (find_f(nm) >= 0) e_rej("function-pointer", nm);
             if (!e_cmp(nm, "stderr") || !e_cmp(nm, "stdout")) e_rej("unsupported-expr", "stdio stream outside fprintf(stream, ...)");
             e_rej("undeclared", nm);
@@ -583,9 +595,11 @@ static void stmt(void) {
     rval(expr()); E.lv = 0; lex_need(&E, ";");
 }
 
+static int t_once; /* collect mode: top() parses one declaration then returns */
 static void top(void) {
     static const int pr[6][3] = { { 0x48, 0x89, 0xBD }, { 0x48, 0x89, 0xB5 }, { 0x48, 0x89, 0x95 }, { 0x48, 0x89, 0x8D }, { 0x4C, 0x89, 0x85 }, { 0x4C, 0x89, 0x8D } };
     while (E.tk) {
+        if (t_once && t_once++ > 1) return;
         int sz, base, t; char nm[64];
         if (!is_tyw()) e_rej("syntax", "expected declaration");
         t_istd = 0; base = base_ty(&sz);
@@ -808,12 +822,43 @@ static int t_nstub; static int t_stubf[E_MAXF]; static long t_stubat[E_MAXF];
 static long t_exitcode; static long t_mainoff;
 static void t_exit(long code) { t_exitcode = code; sy_guard_fail(); }
 static void t_runmain(void *ud) { long (*fp)(void) = (long (*)(void))(void *)(E.c + t_mainoff); (void)ud; t_exitcode = fp(); }
+/* T0_COLLECT_REJECTS=1: every top-level declaration is parsed under its own guard; a reject is recorded
+ * (at most T_MAXCR lines) and parsing resumes after that declaration (next `;` or closing `}` at brace
+ * depth 0).  t0_try_run then prints every REJECT line and returns 1 without running anything. */
+enum { T_MAXCR = 256 };
+static int t_collect, t_ncr; static char t_cr[T_MAXCR][400];
+static void cr_add(void) {
+    if (t_ncr < T_MAXCR) tx_snprintf(t_cr[t_ncr], sizeof t_cr[0], "REJECT\t%s\t%s:%d\t%s\n", E.rkind, E.fn, E.tline, E.rdet);
+    t_ncr++; E.rej = 0;
+}
+static void top1(void *ud) { (void)ud; t_once = 1; top(); }
+static void skip1(void *ud) { /* advance to just past the current declaration */
+    int depth = 0; (void)ud;
+    while (E.tk) {
+        if (lex_is_p(&E, "{")) depth++;
+        else if (lex_is_p(&E, "}")) { if (--depth <= 0) { lex_nx(&E); if (lex_is_p(&E, ";")) lex_nx(&E); return; } }
+        else if (lex_is_p(&E, ";") && depth <= 0) { lex_nx(&E); return; }
+        lex_nx(&E);
+    }
+}
+static void lex1(void *ud) { (void)ud; lex_nx(&E); }
+static void top_collect(void) {
+    while (E.tk) {
+        long st = E.ts; int sl = E.tline;
+        if (!sy_guard(top1, 0)) { t_once = 0; continue; }
+        t_once = 0; cr_add();
+        E.p = st; E.line = sl;
+        while (sy_guard(lex1, 0)) cr_add(); /* a rejected preprocessor line: the lexer already moved past it */
+        while (sy_guard(skip1, 0)) cr_add();
+    }
+}
 static void t_parse(void *ud) {
     int i;
     (void)ud;
     { int u; for (u = t_nu - 1; u >= 0; u--) { /* users load first, deps after: parse deps first */
         E.fn = t_upath[u]; E.s = t_pp + t_uoff[u]; E.n = t_ulen[u]; E.p = 0; E.line = 1; E.tline = 1;
-        lex_nx(&E); top(); } }
+        if (t_collect) { while (sy_guard(lex1, 0)) cr_add(); top_collect(); } else { lex_nx(&E); top(); } } }
+    if (t_collect && t_ncr) return;
     for (i = 0; i < E.np; i++) {
         int f = g_p[i].fn;
         if (g_f[f].off < 0) {
@@ -855,7 +900,7 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     { unsigned char *z = (unsigned char *)&E; long k; for (k = 0; k < (long)sizeof E; k++) z[k] = 0; }
     E.data = g_data;
     E.fn = path ? path : "<input>"; E.s = (char *)src; E.n = n; E.line = 1; E.tline = 1;
-    t_argv = argv; t_argc = 0; t_l0tried = 0; t_l0ok = 0; t_nstub = 0; while (argv && argv[t_argc]) t_argc++;
+    t_argv = argv; t_argc = 0; t_l0tried = 0; t_l0ok = 0; t_nstub = 0; t_nvar = 0; while (argv && argv[t_argc]) t_argc++;
     if (sy_map_none(&mem, E_CODE) != 0 || sy_protect_rw(mem, E_CODE) != 0) { if (why) tx_snprintf(why, whycap, "internal:map"); return 2; }
     E.c = (unsigned char *)mem;
     t_nu = 0; t_ppn = 0; t_rkind[0] = 0; t_rfile[0] = 0; t_rdet[0] = 0;
@@ -866,8 +911,17 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
                if (r == 1) { E.rej = 1; tx_snprintf(E.rkind, sizeof E.rkind, "%s", t_rkind[0] ? t_rkind : "capacity"); tx_snprintf(E.rdet, sizeof E.rdet, "%s", t_rdet[0] ? t_rdet : w);
                              if (t_rfile[0]) E.fn = t_rfile; E.tline = t_rline ? t_rline : 1; }
                if (why) tx_snprintf(why, whycap, "%s", w); return r; } }
+    st = sy_env("T0_COLLECT_REJECTS"); t_collect = st && st[0] == '1' && !st[1]; t_ncr = 0; t_once = 0;
     t0 = sy_mono_ns();
     g = sy_guard(t_parse, 0);
+    if (!g && t_collect && t_ncr) {
+        int k; char b[64];
+        sy_unmap(mem, E_CODE);
+        for (k = 0; k < t_ncr && k < T_MAXCR; k++) e_out(2, t_cr[k]);
+        if (t_ncr > T_MAXCR) { tx_snprintf(b, sizeof b, "REJECT_TRUNCATED\t%d\n", t_ncr); e_out(2, b); }
+        if (why) tx_snprintf(why, whycap, "collected:%d", t_ncr);
+        E.rej = 1; return 1;
+    }
     if (g || E.rej) {
         sy_unmap(mem, E_CODE);
         if (why) tx_snprintf(why, whycap, "%s:%s:%d", E.rej ? E.rkind : "internal", E.fn, E.tline);
@@ -884,6 +938,8 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     }
     st = sy_env("T0_COMPILE_ONLY");
     if (st && st[0] == '1' && !st[1]) { sy_unmap(mem, E_CODE); if (exit_code) *exit_code = 0; return 0; } /* parse+emit only */
+    if (t_nvar && !t_nstub) { int k, q; unsigned long a = (unsigned long)(void *)&t_varcell; /* no L0 objects: host cell */
+        for (k = 0; k < t_nvar; k++) for (q = 0; q < 8; q++) E.c[t_varat[k] + q] = (unsigned char)((a >> (8 * q)) & 255); }
     if (t_nstub) { /* no REJECT is possible past this point: only now map the L0 objects and run their init */
         char w[256]; int k;
         if (l0b_bind(sy_env("T0_L0DIR"), t_argc, t_argv, 0, w, sizeof w)) { sy_unmap(mem, E_CODE); if (why) tx_snprintf(why, whycap, "internal:%s", w); return 2; }
@@ -892,6 +948,13 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
             unsigned long a = (unsigned long)l0b_global(g_f[t_stubf[k]].name); int q;
             if (!a) { sy_unmap(mem, E_CODE); if (why) tx_snprintf(why, whycap, "internal:l0-missing:%s", g_f[t_stubf[k]].name); return 2; }
             for (q = 0; q < 8; q++) E.c[t_stubat[k] + q] = (unsigned char)((a >> (8 * q)) & 255);
+        }
+        for (k = 0; k < t_nvar; k++) {
+            unsigned long a = (unsigned long)l0b_global(t_prl[t_vark[k]]); int q;
+            /* the L0 carrier object defines errno and every L0 object's undefined errno binds to it, so program and
+               library share one cell; a missing definition is an internal error, never a second private cell */
+            if (!a) { sy_unmap(mem, E_CODE); if (why) tx_snprintf(why, whycap, "internal:l0-missing:%s", t_prl[t_vark[k]]); return 2; }
+            for (q = 0; q < 8; q++) E.c[t_varat[k] + q] = (unsigned char)((a >> (8 * q)) & 255);
         }
     }
     if (sy_protect_rx(mem, E_CODE) != 0) { sy_unmap(mem, E_CODE); if (why) tx_snprintf(why, whycap, "internal:protect"); return 2; }
@@ -941,6 +1004,7 @@ int main(int argc, char **argv) {
     } else if (sy_read_file(argv[1], &buf, &n, 1L << 26) != 0) { e_out(2, "emit: cannot read input\n"); return 2; }
     rc = t0_try_run(argv[1], buf, (long)n, argv + 1, &ec, why, sizeof why);
     if (rc == 0) return ec;
+    if (rc == 1 && t_collect && t_ncr) return 3; /* every REJECT line already printed */
     if (rc == 1) {
         char b[900];
         tx_snprintf(b, sizeof b, "REJECT\t%s\t%s:%d\t%s\n", E.rkind, E.fn, E.tline, E.rdet);
