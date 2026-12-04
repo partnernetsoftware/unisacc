@@ -154,6 +154,52 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* old tree with more than the 1000-entry safedel ceiling must be deletable (explicit force count) */
+    {
+        char bd[512], od[600], fp[700];
+        int i, made = 0;
+        if (cx_fmt(bd, sizeof bd, "/tmp/check-out-gc-del-XXXXXX") != 0 || !mkdtemp(bd) ||
+            cx_fmt(od, sizeof od, "%s/oldbig", bd) != 0 || sy_mkdir(od, 0700) != 0) {
+            ok(0, "ceiling scratch");
+        } else {
+            for (i = 0; i < 1200; i++) {
+                if (cx_fmt(fp, sizeof fp, "%s/f%05d", od, i) != 0) break;
+                if (touch(fp) == 0) made++;
+            }
+            ok(made == 1200, "ceiling scratch has 1200 files");
+            {
+                char *av[] = { "find", od, "-exec", "touch", "-d", "3 days ago", "{}", "+", 0 };
+                ok(gc(av) == 0, "ceiling scratch is aged");
+            }
+            {
+                char *av[] = { "sh", "./unisacc.com", (char *)g_tool, "--", "--root", bd, "--older-than", "1", "--delete", 0 };
+                ok(gc(av) == 0, "an aged tree over 1000 entries is deleted (rc 0)");
+            }
+            ok(sy_exists(od) == 0, "the aged big tree is gone");
+            { char *rm[] = { "rm", "-rf", bd, 0 }; (void)gc(rm); }   /* scratch cleanup must survive a failed deletion above */
+        }
+    }
+
+    {
+        char *av[] = { "sh", "./unisacc.com", (char *)g_tool, "--", "--root", "/usr", "--mut-in-use-false", 0 };
+        ok(gc(av) == 2, "the in_use mutation flag is refused on a root outside /tmp");
+    }
+    /* process protection (argv, cwd, environ references) and the in_use-always-false mutation */
+    {
+        char *av[] = { "sh", "-c",
+            "D=$(mktemp -d /tmp/check-out-gc-use-XXXXXX); for x in a b c d; do mkdir $D/$x; : > $D/$x/f; done; "
+            "touch -d '3 days ago' $D/*/f $D/a $D/b $D/c $D/d; "
+            "sh -c 'sleep 60' _ $D/a >/dev/null 2>&1 & P1=$!; "
+            "(cd $D/b && exec sleep 60) >/dev/null 2>&1 & P2=$!; "
+            "REFV=$D/c sleep 60 >/dev/null 2>&1 & P3=$!; sleep 1; "
+            "k() { for x in a b c d; do [ -e $D/$x ] && printf 1 || printf 0; done; }; "
+            "sh ./unisacc.com \"$1\" -- --root $D --older-than 1 --delete >/dev/null 2>&1; K1=$(k); "
+            "sh ./unisacc.com \"$1\" -- --root $D --older-than 1 --delete --mut-in-use-false >/dev/null 2>&1; K2=$(k); "
+            "kill $P1 $P2 $P3 2>/dev/null; rm -rf $D; [ \"$K1\" = 1110 ] && [ \"$K2\" = 0000 ]",
+            "_", (char *)g_tool, 0 };
+        ok(gc(av) == 0, "argv/cwd/environ-referenced entries survive, the idle one goes; in_use-false mutation deletes all");
+    }
+
     /* CANDIDATE line shape: no protected= */
     {
         char *av[] = { "sh", "./unisacc.com", (char *)g_tool, "--", "--root", root, "--older-than", "30", 0 };
