@@ -149,6 +149,60 @@ int main(int argc, char **argv) {
     if (fixture("shortcircuit", "#if 0 && 1/0\nint sc_bad;\n#else\nint sc_ok;\n#endif\n#if 1 || 1/0\nint sc2_ok;\n#endif\n#if 1 ? 2 : 1/0\nint t_ok;\n#endif\n", "") != 0) fx = 0;
     if (fixture("argexp", "#define LP (\n#define G(y) [y]\n#define F(x) G x 1)\nint a = F(LP);\n", "") != 0) fx = 0;
     if (fixture("prelude", "int *p = NULL; int w = WEXITSTATUS(3);\n", "") != 0) fx = 0;
+    /* #include: an allow-listed expand header (product include/poll.h, nested <errno.h> is a prelude row) and a
+       prelude row alone must equal -E; a header with no row (include/dlfcn.h exists) must REJECT kind include */
+    if (fixture("incexpand", "#include <poll.h>\nstatic int inc_f(void) { struct pollfd p; p.fd = 0; p.events = POLLIN; return poll(&p, 1, 0); }\n", "") != 0) fx = 0;
+    if (fixture("incprelude", "#include <errno.h>\n#include <stdio.h>\nint inc_e = ENOENT;\n", "") != 0) fx = 0;
+    /* "NAME": a header next to the including file is expanded without a table row; one that is not there falls
+       back to the <NAME> rules (poll.h has an expand row); both must equal -E */
+    { char hp[700]; tx_snprintf(hp, sizeof hp, "%s/fx_inc_local.h", g_dir);
+      tx_snprintf(c, sizeof c, "#ifndef FX_INC_LOCAL_H\n#define FX_INC_LOCAL_H\n#define LOCAL_V(x) ((x) + 7)\nstruct fx_local { int a; };\n#endif\n");
+      if (sy_write_file(hp, c, tx_len(c, 2048), 0644) != 0) { out("cannot write local header\n"); return 2; } }
+    if (fixture("incquoted", "#include \"fx_inc_local.h\"\n#include \"fx_inc_local.h\"\nstruct fx_local inc_q; int inc_v = LOCAL_V(1);\n", "") != 0) fx = 0;
+    if (fixture("incquotedsys", "#include \"poll.h\"\nint inc_qs = POLLOUT;\n", "") != 0) fx = 0;
+    /* partial mirror: a copy of the allow table under DIR/mirror/cx/tier0/ with no include/ above it must not
+       be taken for the repo: an expand row then REJECTs include-root (a prelude row needs no repo, stays same) */
+    { char kd[48], msg[256], p[700], d[700]; char *b = 0; int64_t n = 0; int r, r2;
+      tx_snprintf(d, sizeof d, "%s/mirror/cx/tier0", g_dir); sy_mkdir_all(d, 0755);
+      tx_snprintf(d, sizeof d, "%s/mirror/sub", g_dir); sy_mkdir_all(d, 0755);
+      tx_snprintf(p, sizeof p, "%s/cx/tier0/include-allow.tsv", g_repo);
+      if (sy_read_file(p, (unsigned char **)&b, &n, 1 << 20) != 0 || !b) { out("cannot read include allow table\n"); return 2; }
+      tx_snprintf(p, sizeof p, "%s/mirror/cx/tier0/include-allow.tsv", g_dir);
+      if (sy_write_file(p, b, (long)n, 0644) != 0) { out("cannot write mirror table\n"); return 2; }
+      tx_snprintf(p, sizeof p, "%s/mirror/sub/fx_mirror.c", g_dir);
+      tx_snprintf(c, sizeof c, "int t0pp_sentinel_begin;\n#include <poll.h>\nint inc_m = POLLIN;\n");
+      sy_write_file(p, c, tx_len(c, 2048), 0644); kd[0] = 0;
+      r = cmp_one(p, "", 0, 0, kd, msg, sizeof msg);
+      r = r == 3 && tx_len(kd, 48) == 12 && !tx_cmp(kd, 12, "include-root", 12);
+      tx_snprintf(c, sizeof c, "FIXTURE\tincmirror\t%s\t%s\n", r ? "rejected" : "not-rejected", kd); out(c); if (!r) fx = 0;
+      tx_snprintf(p, sizeof p, "%s/mirror/sub/fx_mirrorpre.c", g_dir);
+      tx_snprintf(c, sizeof c, "int t0pp_sentinel_begin;\n#include <errno.h>\nint inc_mp = ENOENT;\n");
+      sy_write_file(p, c, tx_len(c, 2048), 0644); msg[0] = 0;
+      r2 = cmp_one(p, "", 0, 0, kd, msg, sizeof msg);
+      tx_snprintf(c, sizeof c, "FIXTURE\tincmirrorpre\t%s\t%s\n", r2 == 0 ? "same" : "not-same", msg); out(c); if (r2 != 0) fx = 0; }
+    { char kd[48], msg[256], p[700], mt[700], e[900]; int r, r2, r3; char *b = 0; int64_t n = 0; static char o[1 << 20]; long k = 0, q = 0; char tp[700]; int dropped = 0;
+      tx_snprintf(p, sizeof p, "%s/fx_incdeny.c", g_dir);
+      tx_snprintf(c, sizeof c, "int t0pp_sentinel_begin;\n#include <dlfcn.h>\nint inc_d;\n");
+      sy_write_file(p, c, tx_len(c, 2048), 0644); kd[0] = 0;
+      r = cmp_one(p, "", 0, 0, kd, msg, sizeof msg);
+      r = r == 3 && tx_len(kd, 48) == 7 && !tx_cmp(kd, 7, "include", 7);
+      tx_snprintf(c, sizeof c, "FIXTURE\tincdeny\t%s\t%s\n", r ? "rejected" : "not-rejected", kd); out(c); if (!r) fx = 0;
+      /* mutation: a table copy with a dlfcn.h expand row must make the unlisted-header reject disappear */
+      tx_snprintf(tp, sizeof tp, "%s/cx/tier0/include-allow.tsv", g_repo);
+      if (sy_read_file(tp, (unsigned char **)&b, &n, 1 << 20) != 0 || !b) { out("cannot read include allow table\n"); return 2; }
+      for (q = 0; q < n; q++) o[k++] = b[q];
+      tx_snprintf(o + k, sizeof o - k, "dlfcn.h\texpand\tmutation\n"); k += tx_len(o + k, 64);
+      tx_snprintf(mt, sizeof mt, "%s/mut-allow-add.tsv", g_dir); sy_write_file(mt, o, k, 0644);
+      tx_snprintf(e, sizeof e, "T0PP_INCLUDE_ALLOW=%s", mt); kd[0] = 0;
+      r2 = cmp_one(p, e, 0, 0, kd, msg, sizeof msg);
+      tx_snprintf(c, sizeof c, "MUTATION\tallow\tadd-dlfcn-row\t%s\n", r2 != 3 ? "red" : "green"); out(c); if (r2 == 3) mut = 0;
+      /* mutation: a table copy without the poll.h row must turn the expand fixture into a reject */
+      k = 0; q = 0;
+      while (q < n) { long e2 = q; while (e2 < n && b[e2] != '\n') e2++; if (e2 - q > 7 && !tx_cmp(b + q, 7, "poll.h\t", 7)) dropped = 1; else { while (q < e2) o[k++] = b[q++]; o[k++] = '\n'; } q = e2 + 1; }
+      tx_snprintf(mt, sizeof mt, "%s/mut-allow-drop.tsv", g_dir); sy_write_file(mt, o, k, 0644);
+      tx_snprintf(e, sizeof e, "T0PP_INCLUDE_ALLOW=%s", mt); tx_snprintf(p, sizeof p, "%s/fx_incexpand.c", g_dir);
+      r3 = cmp_one(p, e, 0, 0, kd, msg, sizeof msg);
+      tx_snprintf(c, sizeof c, "MUTATION\tallow\tdrop-poll-row\tfound=%d\t%s\n", dropped, r3 == 3 && dropped ? "red" : "green"); out(c); if (!(r3 == 3 && dropped)) mut = 0; }
     /* mutations on fixtures: each must turn red */
     { char kd[48], msg[256], p[700], mt[700], e[900]; int r;
       tx_snprintf(p, sizeof p, "%s/fx_argexp.c", g_dir);
