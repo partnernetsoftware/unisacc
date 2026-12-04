@@ -1275,13 +1275,17 @@ static int mg_lane_derive_in(const char *main_root, const char *root, const char
     step_rc = sy_symlink(product_path, product_link);
     if (step_rc) fprintf(stderr, "MERGE_WRITE_ERROR step=link-product errno=%d path=%s\n", -step_rc, product_link);
     if (step_rc) return mg_lane_step_failed("link-product", step_rc);
-    {   /* std packages may be materialized (untracked): link the pinned cache into the merge snapshot */
-        char smtool[PW + 64];
-        char *sm[] = {"sh", product_path, smtool, "--", "materialize", "--root", wt, "--snapshot", 0};
-        char smpins[PW + 64];
+    {   /* std packages may be materialized (untracked): copy the pinned, re-hashed cache into the merge
+           snapshot as real files.  Only a missing pin table (ENOENT) means nothing is pinned; any other
+           lstat error stops the merge. */
+        char smtool[PW + 64], smpins[PW + 64];
+        sy_stat_t smst;
+        char *sm[] = {"sh", product_path, smtool, "--", "materialize", "--root", wt, "--copy", 0};
         if (cx_fmt(smtool, sizeof smtool, "%s/tools/std-materialize.cx", root) ||
             cx_fmt(smpins, sizeof smpins, "%s/build/ext-package-pins.tsv", wt)) return mg_lane_step_failed("std-materialize", -1);
-        if (sy_exists(smpins) == 1) {   /* trees without a pin table (fixtures) have nothing to link */
+        int smrc = sy_lstat(smpins, &smst);
+        if (smrc && smrc != -ENOENT) return mg_lane_step_failed("std-materialize-pins", smrc);
+        if (!smrc) {
             step_rc = dvb_runcap_step(sm, buf, sizeof buf, "std-materialize");
             if (step_rc) return mg_lane_step_failed("std-materialize", step_rc);
         }
@@ -1770,12 +1774,14 @@ int mg_resolve(const char *root, const char *rd, const char *old, int nu, const 
     {   char *ex[] = {"checkout-index", "--force", "--all", prefix, 0};
         if (mg_git(rd, ex, buf, sizeof buf)) { mg_remove_scratch(wt); return mg_lane_step_failed("resolve-snapshot", -1) ? -1 : -1; } }
     (void)sy_symlink(pp, pl);
-    {   /* std packages may be materialized (untracked): link the pinned cache into the resolve snapshot */
-        char smtool[PW + 64];
-        char *sm[] = {"sh", pp, smtool, "--", "materialize", "--root", wt, "--snapshot", 0};
-        char smpins[PW + 64];
-        if (cx_fmt(smtool, sizeof smtool, "%s/tools/std-materialize.cx", root) || cx_fmt(smpins, sizeof smpins, "%s/build/ext-package-pins.tsv", wt) ||
-            (sy_exists(smpins) == 1 && dvb_runcap_step(sm, buf, sizeof buf, "std-materialize"))) {
+    {   /* std packages may be materialized (untracked): copy the pinned, re-hashed cache into the resolve
+           snapshot as real files.  Only a missing pin table (ENOENT) means nothing is pinned. */
+        char smtool[PW + 64], smpins[PW + 64];
+        sy_stat_t smst;
+        char *sm[] = {"sh", pp, smtool, "--", "materialize", "--root", wt, "--copy", 0};
+        int smrc = cx_fmt(smtool, sizeof smtool, "%s/tools/std-materialize.cx", root) ||
+                   cx_fmt(smpins, sizeof smpins, "%s/build/ext-package-pins.tsv", wt) ? -36 : sy_lstat(smpins, &smst);
+        if ((smrc && smrc != -ENOENT) || (!smrc && dvb_runcap_step(sm, buf, sizeof buf, "std-materialize"))) {
             mg_remove_scratch(wt); return mg_lane_step_failed("resolve-std-materialize", -1) ? -1 : -1;
         }
     }

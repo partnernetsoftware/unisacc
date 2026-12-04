@@ -724,6 +724,10 @@ static void rb_ctor(char ctor[RB_FULL]) {
    ONLY is 0 for both ISAs in one route call (the unsplit path), or names the one ISA a
    split phase assembles and compares. */
 static int rb_pipe(const char *label, char **argv, const char *cwd, char *out, int cap);
+/* The launcher of ROOT, resolved once: the same file rb_freeze_product copies into snapshots. */
+static int rb_root_launcher(const char *root, char *out, int cap) {
+    return cx_fmt(out, cap, "%s/%s", root, "unisacc.com");
+}
 static long rb_pipe_deadline(void);
 static void rb_base_check(const char *root, const unsigned char *body, const CxPackage *pkg, const char *only) {
     const char **isa = rb_isa;
@@ -1453,6 +1457,38 @@ static int rb_verify_tape_manifest(const char *so_p, const char *mf_p) {
     return found ? 0 : -1;
 }
 
+/* Before any snapshot stage exists: a dry run of the snapshot's std materialization in a small TMPDIR
+   tree (the rev's pin table and manifests, plus one empty directory per cx/ entry the rev tracks, so a
+   still-tracked mirror is kept), so a missing cx-pkgs checkout refuses here and no .partial is left. */
+static void rb_std_precheck(const char *root, const char *rev) {
+    char tmp[RB_FULL], tar[RB_FULL], names[8192], launcher[RB_FULL];
+    char *has[] = {"git", "ls-tree", "--name-only", (char *)rev, "--", "build/ext-package-pins.tsv", 0};
+    if (rb_pipe("std precheck pin table", has, root, names, sizeof names)) rb_die("std precheck: ls-tree");
+    if (!names[0]) return;   /* rev has no pin table: nothing is pinned */
+    if (sy_mkdtemp(sy_tmpdir(), "rb-stdpre-", tmp, sizeof tmp) || cx_fmt(tar, sizeof tar, "%s.tar", tmp) ||
+        rb_root_launcher(root, launcher, sizeof launcher)) rb_die("std precheck: tmp");
+    char *pack[] = {"git", "archive", "--format=tar", "-o", tar, (char *)rev, "--", "build/ext-package-pins.tsv", "build/ext-package-files", 0};
+    char *unpack[] = {"tar", "-xf", tar, "-C", tmp, 0};
+    char *cxls[] = {"git", "ls-tree", "--name-only", (char *)rev, "--", "cx/", 0};
+    int bad = rb_pipe("std precheck archive", pack, root, 0, 0) || rb_pipe("std precheck extract", unpack, root, 0, 0) ||
+              rb_pipe("std precheck cx entries", cxls, root, names, sizeof names);
+    (void)sy_unlink(tar);
+    for (long i = 0, s = 0; !bad && i < (long)sizeof names; i++) {
+        char c = names[i];
+        if (c != '\n' && c != 0) continue;
+        char d[RB_FULL];
+        if (i > s && (cx_fmt(d, sizeof d, "%s/%.*s", tmp, (int)(i - s), names + s) || sy_mkdir_all(d, 0700))) bad = 1;
+        s = i + 1;
+        if (!c) break;
+    }
+    char *mat[] = {"sh", launcher, "tools/std-materialize.cx", "--", "materialize", "--root", tmp, "--copy", 0};
+    if (!bad && rb_pipe("std precheck materialize", mat, root, 0, 0)) bad = 2;
+    int rm = cx_rmtree(tmp);
+    if (bad == 2) rb_die("snapshot std precheck: std-materialize refused (set UNISACC_CXPKGS to a cx-pkgs checkout); no stage was built");
+    if (bad) rb_die("snapshot std precheck failed; no stage was built");
+    if (rm) rb_die("snapshot std precheck: tmp cleanup refused");
+}
+
 static void rb_freeze_tape(const char *root, const char *dir) {
     static const char *names[2] = {"tape/tapemode.so", "tape/manifest.tsv"};
     char std[RB_FULL], dtd[RB_FULL], s0[RB_FULL], s1[RB_FULL], s[RB_FULL], d[RB_FULL], t[RB_FULL];
@@ -1610,6 +1646,7 @@ static void rb_freeze(const char *rev, char **root_slot) {
             int present = sy_lstat(dir, &st);
             if (present == -ENOENT) {
                 char stage[RB_FULL], archive[RB_FULL], owner[RB_FULL], src_receipt[RB_FULL], dst_receipt[RB_FULL];
+                rb_std_precheck(root, rb_rev_full);   /* refuses before any .partial exists */
                 if (cx_fmt(stage, sizeof stage, "%s.partial", dir) ||
                     cx_fmt(owner, sizeof owner, "%s.owner", stage) ||
                     cx_fmt(archive, sizeof archive, "%s.archive", stage) ||
@@ -1618,10 +1655,16 @@ static void rb_freeze(const char *rev, char **root_slot) {
                     cx_write(owner, identity, strlen(identity))) rb_die("snapshot partial requires recovery");
                 char *pack[] = {"git", "archive", "--format=tar", "-o", archive, rb_rev_full, 0};
                 char *unpack[] = {"tar", "-xf", archive, "-C", stage, 0};
-                /* std packages may be materialized (untracked): link the pinned cache into the snapshot */
-                char *stdmat[] = {"sh", "unisacc.com", "tools/std-materialize.cx", "--", "materialize", "--root", stage, "--snapshot", 0};
-                if (rb_pipe("git archive", pack, root, 0, 0) || rb_pipe("extract", unpack, root, 0, 0) ||
-                    sy_unlink(archive) || rb_pipe("std-materialize", stdmat, root, 0, 0) || cx_fmt(mark, sizeof mark, "%s/.release-rev", stage) ||
+                /* std packages may be materialized (untracked): copy the pinned, re-hashed cache into the
+                   snapshot as real files (seed/ident.c does not follow symlinked directories) */
+                char launcher[RB_FULL];
+                if (rb_root_launcher(root, launcher, sizeof launcher)) rb_die("snapshot launcher path");
+                char *stdmat[] = {"sh", launcher, "tools/std-materialize.cx", "--", "materialize", "--root", stage, "--copy", 0};
+                if (rb_pipe("git archive", pack, root, 0, 0) || rb_pipe("extract", unpack, root, 0, 0) || sy_unlink(archive))
+                    rb_die("snapshot archive");
+                /* rb_std_precheck already ran this materialization before the stage existed */
+                if (rb_pipe("std-materialize", stdmat, root, 0, 0)) rb_die("snapshot std-materialize failed after a passing precheck");
+                if (cx_fmt(mark, sizeof mark, "%s/.release-rev", stage) ||
                     cx_fmt(record, sizeof record, "%s/.chain-snap", stage) ||
                     cx_fmt(src_receipt, sizeof src_receipt, "%s/ape-receipt.txt", root) ||
                     cx_fmt(dst_receipt, sizeof dst_receipt, "%s/ape-receipt.txt", stage))
