@@ -1,0 +1,53 @@
+/* tools/word-sub.cx - whole-identifier substitution for C/.cx sources, outside comments and literals.
+ *
+ * Usage: cx tools/word-sub.cx -- IN OLD NEW [OLD NEW ...] > OUT
+ *   Writes IN to stdout with every identifier token equal to an OLD replaced by its NEW (NEW is copied
+ *   verbatim, so `S E.s` is allowed).  Text inside comments, string and char literals, and preprocessor
+ *   lines that #define an OLD name, is left untouched.  Per-pair counts go to stderr as
+ *   `WORDSUB<TAB>OLD<TAB>count`.  Exit 0, 2 on usage or read error.  Never edits IN in place: publish the
+ *   output through devsvc f write so the write lock and freeze scope apply.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use text.fmt
+
+static int idc(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+static int eqn(const char *s, long n, const char *w) { long i; for (i = 0; i < n; i++) if (s[i] != w[i] || !w[i]) return 0; return w[n] == 0; }
+static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
+
+int main(int argc, char **argv) {
+    unsigned char *b = 0; long n = 0, i = 0, cnt[64]; int np, k;
+    if (argc < 4 || (argc - 2) % 2 || (argc - 2) / 2 > 64) { sy_eprintf("usage: word-sub.cx -- IN OLD NEW [OLD NEW ...] > OUT\n"); return 2; }
+    np = (argc - 2) / 2;
+    for (k = 0; k < np; k++) cnt[k] = 0;
+    if (sy_read_file(argv[1], &b, &n, 1L << 26) != 0 || !b) { sy_eprintf("word-sub: cannot read %s\n", argv[1]); return 2; }
+    {
+        const char *s = (const char *)b; long o = 0;
+        while (i < n) {
+            long st = i; int c = s[i];
+            if (c == '/' && i + 1 < n && s[i + 1] == '*') { i += 2; while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++; i = i + 2 > n ? n : i + 2; }
+            else if (c == '/' && i + 1 < n && s[i + 1] == '/') { while (i < n && s[i] != '\n') i++; }
+            else if (c == '"' || c == '\'') { i++; while (i < n && s[i] != c) { if (s[i] == '\\') i++; i++; } if (i < n) i++; }
+            else if (c == '#' && (i == 0 || s[i - 1] == '\n')) {
+                long j = i + 1, e; int def = 0, skip = 0;
+                while (j < n && (s[j] == ' ' || s[j] == '\t')) j++;
+                if (j + 6 <= n && eqn(s + j, 6, "define")) { def = 1; j += 6; while (j < n && (s[j] == ' ' || s[j] == '\t')) j++; }
+                e = j; while (e < n && idc(s[e])) e++;
+                if (def) for (k = 0; k < np; k++) if (eqn(s + j, e - j, argv[2 + 2 * k])) skip = 1;
+                if (skip) { while (i < n && s[i] != '\n') i++; }
+                else i++;
+            }
+            else if (idc(c) && !(c >= '0' && c <= '9')) {
+                while (i < n && idc(s[i])) i++;
+                for (k = 0; k < np; k++) if (eqn(s + st, i - st, argv[2 + 2 * k])) break;
+                if (k < np) { const char *w = argv[3 + 2 * k]; sy_write_all(1, w, slen(w)); cnt[k]++; continue; }
+            }
+            else if (c >= '0' && c <= '9') { while (i < n && idc(s[i])) i++; }
+            else i++;
+            sy_write_all(1, s + st, i - st);
+        }
+        (void)o;
+    }
+    for (k = 0; k < np; k++) sy_eprintf("WORDSUB\t%s\t%ld\n", argv[2 + 2 * k], cnt[k]);
+    return 0;
+}

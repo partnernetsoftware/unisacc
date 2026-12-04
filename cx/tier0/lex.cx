@@ -1,0 +1,89 @@
+#pragma cx module lex
+#pragma cx use ctx
+#pragma cx use text.fmt
+/* cx/tier0/lex.cx - tier0 token stream over e->s[0..e->n): one token of lookahead in e->tk/tv/ts/tl/tp/tpc,
+ * line numbers in e->line (cursor) and e->tline (current token).  Comments are skipped; any preprocessor
+ * line other than `#pragma cx|unisa` rejects.  String bytes go to e->data (E_DATA bytes, caller-owned);
+ * char literals become 'n' tokens.  Tokens: 'i' ident, 'n' number, 's' string, 'p' punct, 0 eof. */
+int e_eq(const char *s, long n, const char *w) { long i; for (i = 0; i < n; i++) if (s[i] != w[i] || !w[i]) return 0; return w[n] == 0; }
+int e_id0(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+int e_dig(int c) { return c >= '0' && c <= '9'; }
+int lex_is_id(e_ctx *e, const char *w) { return e->tk == 'i' && e_eq(e->s + e->ts, e->tl, w); }
+int lex_is_p(e_ctx *e, const char *w) {
+    int v = (unsigned char)w[0];
+    if (e->tk != 'p') return 0;
+    if (w[1]) { v |= (unsigned char)w[1] << 8; if (w[2]) v |= (unsigned char)w[2] << 16; }
+    return v == e->tpc;
+}
+void lex_nx(e_ctx *e) {
+    const char *s = e->s; long n = e->n, p = e->p;
+    for (;;) {
+        while (p < n && (s[p] == ' ' || s[p] == '\t' || s[p] == '\r' || s[p] == '\n')) { if (s[p] == '\n') e->line++; p++; }
+        if (p + 1 < n && s[p] == '/' && s[p + 1] == '/') { while (p < n && s[p] != '\n') p++; continue; }
+        if (p + 1 < n && s[p] == '/' && s[p + 1] == '*') {
+            p += 2;
+            while (p + 1 < n && !(s[p] == '*' && s[p + 1] == '/')) { if (s[p] == '\n') e->line++; p++; }
+            p += 2; continue;
+        }
+        if (p < n && s[p] == '#') {
+            long q = p; e->tline = e->line;
+            while (p < n && s[p] != '\n') p++;
+            if (!(p - q >= 10 && e_eq(s + q, 10, "#pragma cx")) && !(p - q >= 13 && e_eq(s + q, 13, "#pragma unisa"))) {
+                e->p = p;
+                ctx_rej(e, p - q >= 8 && e_eq(s + q, 8, "#include") ? "include" : "preprocessor", "only #pragma cx|unisa lines are accepted");
+            }
+            continue;
+        }
+        break;
+    }
+    e->tline = e->line; e->ts = p; e->tp[0] = 0;
+    if (p >= n) { e->p = p; e->tk = 0; return; }
+    {
+        int c = s[p];
+        if (e_id0(c)) { while (p < n && (e_id0(s[p]) || e_dig(s[p]))) p++; e->p = p; e->tk = 'i'; e->tl = p - e->ts; return; }
+        if (e_dig(c)) {
+            long v = 0;
+            if (c == '0' && p + 1 < n && (s[p + 1] == 'x' || s[p + 1] == 'X')) {
+                p += 2;
+                for (;;) { int d = s[p]; if (e_dig(d)) v = v * 16 + d - '0'; else if (d >= 'a' && d <= 'f') v = v * 16 + d - 'a' + 10; else if (d >= 'A' && d <= 'F') v = v * 16 + d - 'A' + 10; else break; p++; }
+            } else while (p < n && e_dig(s[p])) v = v * 10 + s[p++] - '0';
+            e->p = p;
+            if (p < n && (s[p] == '.' || s[p] == 'e' || s[p] == 'E' || s[p] == 'f')) ctx_rej(e, "float", "floating literal");
+            while (p < n && (s[p] == 'u' || s[p] == 'U' || s[p] == 'l' || s[p] == 'L')) p++;
+            e->p = p; e->tk = 'n'; e->tv = v; return;
+        }
+        e->p = p;
+        if (c == '.' && p + 1 < n && e_dig(s[p + 1])) ctx_rej(e, "float", "floating literal");
+        if (c == '\'' || c == '"') {
+            char q = (char)c; long st = e->dn; char *data = e->data; p++;
+            while (p < n && s[p] != q) {
+                int ch = s[p++];
+                if (ch == '\\') {
+                    ch = s[p++];
+                    if (ch == 'n') ch = 10; else if (ch == 't') ch = 9; else if (ch == 'r') ch = 13; else if (ch == '0') ch = 0;
+                }
+                if (e->dn >= E_DATA - 2) { e->p = p; ctx_rej(e, "capacity", "data"); }
+                data[e->dn++] = (char)ch;
+            }
+            p++; e->p = p;
+            if (q == '\'') { e->tk = 'n'; e->tv = e->dn > st ? (long)data[st] : 0; e->dn = st; return; }
+            data[e->dn++] = 0; e->tk = 's'; e->tv = st; return;
+        }
+        {
+            static const char *ops[] = { "<<=", ">>=", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "->", 0 };
+            int i;
+            for (i = 0; ops[i]; i++) {
+                long k;
+                if (ops[i][0] != c) continue;
+                k = ops[i][2] ? 3 : 2;
+                if (p + k <= n && s[p + 1] == ops[i][1] && (k == 2 || s[p + 2] == ops[i][2])) {
+                    e->tp[0] = ops[i][0]; e->tp[1] = ops[i][1]; e->tp[2] = ops[i][2]; e->tp[3] = 0; e->p = p + k; e->tk = 'p';
+                    e->tpc = (unsigned char)e->tp[0] | ((unsigned char)e->tp[1] << 8) | ((unsigned char)e->tp[2] << 16);
+                    return;
+                }
+            }
+            e->tp[0] = (char)c; e->tp[1] = 0; e->p = p + 1; e->tk = 'p'; e->tpc = (unsigned char)c;
+        }
+    }
+}
+void lex_need(e_ctx *e, const char *w) { if (!lex_is_p(e, w)) { char b[64]; tx_snprintf(b, sizeof b, "expected '%s'", w); ctx_rej(e, "syntax", b); } lex_nx(e); }

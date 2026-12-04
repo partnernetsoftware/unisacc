@@ -1,0 +1,61 @@
+/* tools/check-word-sub.cx - check for tools/word-sub.cx.
+ *
+ * Usage: cx tools/check-word-sub.cx -- [--repo DIR]
+ * Writes one input into a session temp dir and runs word-sub on it with pairs S -> E.s and N -> E.n.
+ * Cases: (1) comment text kept, (2) string and char literals kept, (3) the #define line of an OLD name
+ * kept, (4) identifiers replaced by a member access, (5) longer identifiers containing S (SS, S_x) kept,
+ * (6) the WORDSUB count line on stderr.  Prints PASS/FAIL per case and WORDSUB_CHECK pass=A fail=B;
+ * exit 0 only when all pass.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static char g_out[65536];
+static int g_pass, g_fail;
+
+static void out(const char *s) { sy_write_all(1, s, tx_len(s, 1L << 20)); }
+static int run(const char *cmd) {
+    char *av[6]; int cut = 0;
+    av[0] = "timeout"; av[1] = "40"; av[2] = "sh"; av[3] = "-c"; av[4] = (char *)cmd; av[5] = 0;
+    g_out[0] = 0;
+    return sy_run(av, g_out, sizeof g_out, &cut);
+}
+static int has(const char *hay, const char *needle) {
+    long i, j, n = tx_len(needle, 4096);
+    for (i = 0; hay[i]; i++) { for (j = 0; j < n && hay[i + j] == needle[j]; j++) ; if (j == n) return 1; }
+    return 0;
+}
+static void expect(const char *name, int ok) {
+    char b[256]; tx_snprintf(b, sizeof b, "%s\tword-sub.%s\n", ok ? "PASS" : "FAIL", name); out(b);
+    if (ok) g_pass++; else g_fail++;
+}
+
+int main(int argc, char **argv) {
+    const char *repo = "."; char dir[512], in[600], cmd[2048], b[128]; int rc;
+    const char *src =
+        "#define S (x.s)\n"
+        "/* S stays N stays */\n"
+        "int f(void) { return S + N; } // S here too\n"
+        "const char *m = \"S N\"; int c = 'S';\n"
+        "int SS, S_x; int g(void) { return SS + S_x + S; }\n";
+    if (argc >= 3 && has(argv[1], "--repo")) repo = argv[2];
+    { const char *t = sy_env("CLAUDE_JOB_DIR"); tx_snprintf(dir, sizeof dir, "%s/tmp/check-word-sub-%d", t ? t : "/tmp", (int)sy_pid()); }
+    tx_snprintf(cmd, sizeof cmd, "mkdir -p %s", dir); run(cmd);
+    tx_snprintf(in, sizeof in, "%s/in.cx", dir);
+    if (sy_write_file(in, src, tx_len(src, 4096), 0644) != 0) { out("check-word-sub: cannot write input\n"); return 2; }
+    tx_snprintf(cmd, sizeof cmd, "cd %s && sh ./unisacc.com tools/word-sub.cx -- %s S E.s N E.n 2>%s/err; cat %s/err", repo, in, dir, dir);
+    rc = run(cmd);
+    expect("rc0", rc == 0);
+    expect("comment-kept", has(g_out, "/* S stays N stays */") && has(g_out, "// S here too"));
+    expect("literals-kept", has(g_out, "\"S N\"") && has(g_out, "'S'"));
+    expect("define-kept", has(g_out, "#define S (x.s)"));
+    expect("member-access", has(g_out, "return E.s + E.n;"));
+    expect("longer-ident-kept", has(g_out, "return SS + S_x + E.s;"));
+    expect("count-line", has(g_out, "WORDSUB\tS\t2") && has(g_out, "WORDSUB\tN\t1"));
+    tx_snprintf(cmd, sizeof cmd, "rm -rf %s", dir); run(cmd);
+    tx_snprintf(b, sizeof b, "WORDSUB_CHECK\tpass=%d\tfail=%d\n", g_pass, g_fail); out(b);
+    return g_fail ? 1 : 0;
+}
