@@ -1,0 +1,219 @@
+/* 显式生成审阅候选，不安装、不隐式批准库存。
+ * 用法: cx tests/update-tools-compile.cx -- ROOT NEW_DIR
+ * 取代 tests/update-tools-compile.py。 */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use cxlib.commandlimits
+#pragma cx use cxlib.netpack
+#pragma cx use mem.bytes
+
+static void die(const char *s) {
+    fprintf(stderr, "%s\n", s);
+    exit(2);
+}
+
+static int batch_budget_s(const char *root) {
+    char p[4400];
+    if (cx_fmt(p, sizeof p, "%s/build/limits.tsv", root)) die("path");
+    size_t n;
+    char *s = cx_read(p, &n);
+    if (!s) die("build/limits.tsv 缺少 batch.budget");
+    long budget = -1;
+    char *line = s;
+    while (line < s + n) {
+        char *nl = memchr(line, '\n', (size_t)(s + n - line));
+        size_t len = nl ? (size_t)(nl - line) : (size_t)(s + n - line);
+        if (len > 13 && !strncmp(line, "batch.budget\t", 13)) {
+            const char *rest = line + 13;
+            const char *tab = memchr(rest, '\t', len - 13);
+            if (tab) {
+                char *end = 0;
+                budget = strtol(tab + 1, &end, 10);
+            }
+            break;
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    free(s);
+    if (budget < 0) die("build/limits.tsv 缺少 batch.budget");
+    return (int)budget;
+}
+
+static void emit_batch(char **buf, size_t *len, size_t *cap, int i, const char *tier, int budget) {
+    char row[512];
+    int n;
+    if (tier && tier[0])
+        n = tx_snprintf(row, sizeof row,
+            "tools-compile-%03d\tIMPLEMENTED\tcontract\ttests/tools-compile.cx\tSOURCE\tlnx/x86_64\t%d\t-\ttests/tools-compile.cx\t{root};{out};%d\ttools.compile-all\trc0:TOOLS_COMPILE\tproduct\t%s\n",
+            i, budget, i, tier);
+    else
+        n = tx_snprintf(row, sizeof row,
+            "tools-compile-%03d\tIMPLEMENTED\tcontract\ttests/tools-compile.cx\tSOURCE\tlnx/x86_64\t%d\t-\ttests/tools-compile.cx\t{root};{out};%d\ttools.compile-all\trc0:TOOLS_COMPILE\tproduct\n",
+            i, budget, i);
+    if (n < 0 || (size_t)n >= sizeof row) die("batch row overflow");
+    if (*len + (size_t)n + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 65536;
+        while (nc < *len + (size_t)n + 1) nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) die("alloc");
+        *buf = nb;
+        *cap = nc;
+    }
+    if (mm_copy(*buf + *len, (long)((size_t)n), row, (long)((size_t)n))) die("copy");
+    *len += (size_t)n;
+    (*buf)[*len] = 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) die("用法: cx tests/update-tools-compile.cx -- ROOT NEW_DIR");
+    char root[4400], out[4400], product[4400], script[4400], manifest[4400], batches_src[4400], coverage_src[4400], batches_dst[4400], coverage_dst[4400];
+    if (!realpath(argv[1], root) || !realpath(argv[0], script)) {
+        /* argv[0] may be the .cx path via -run; resolve root only */
+        if (!realpath(argv[1], root)) die("ROOT");
+    }
+    /* Prefer caller-provided root; NEW_DIR must not yet exist as a non-empty install target. */
+    if (cx_fmt(out, sizeof out, "%s", argv[2])) die("NEW_DIR path");
+    if (sy_mkdir(out, 0700)) die("mkdir NEW_DIR");
+    if (cx_fmt(product, sizeof product, "%s/unisacc.com", root) ||
+        cx_fmt(script, sizeof script, "%s/tests/tools-compile.cx", root) ||
+        cx_fmt(manifest, sizeof manifest, "%s/tools-compile-sources.tsv", out) ||
+        cx_fmt(batches_src, sizeof batches_src, "%s/tests/batches.tsv", root) ||
+        cx_fmt(coverage_src, sizeof coverage_src, "%s/tests/coverage.tsv", root) ||
+        cx_fmt(batches_dst, sizeof batches_dst, "%s/batches.tsv", out) ||
+        cx_fmt(coverage_dst, sizeof coverage_dst, "%s/coverage.tsv", out))
+        die("path");
+
+    char *av[] = {"sh", product, script, "--", "--register", root, manifest, 0};
+    sy_spawn_t o;
+    sy_exit_t st;
+    sy_spawn_init(&o);
+    o.argv = av;
+    o.cwd = root;
+    o.deadline_ms = 55000;
+    if (sy_proc_run(&o, &st) || st.timed_out || sy_exit_code(&st) != 0)
+        die("tools-compile --register failed");
+
+    size_t mn = 0;
+    char *ms = cx_read(manifest, &mn);
+    if (!ms) die("manifest read");
+    int count = 0;
+    for (size_t i = 0; i < mn; i++) if (ms[i] == '\n') count++;
+    free(ms);
+    int shards = (count + 7) / 8;
+
+    size_t bn = 0;
+    char *bs = cx_read(batches_src, &bn);
+    if (!bs) die("batches.tsv read");
+
+    /* Detect tier column on header. */
+    char *hdr_end = memchr(bs, '\n', bn);
+    int has_tier = 0;
+    char tier[32] = {0};
+    if (hdr_end) {
+        size_t hlen = (size_t)(hdr_end - bs);
+        if (hlen >= 5 && !memcmp(bs + hlen - 5, "\ttier", 5)) has_tier = 1;
+        /* also accept ending with "tier" without leading tab already counted — header ends with \ttier */
+        if (hlen >= 4) {
+            char tmp[256];
+            if (hlen < sizeof tmp) {
+                if (mm_copy(tmp, (long)(hlen), bs, (long)(hlen))) die("copy");
+                tmp[hlen] = 0;
+                size_t tlen = strlen(tmp);
+                if (tlen >= 4 && !strcmp(tmp + tlen - 4, "tier")) has_tier = 1;
+            }
+        }
+    }
+
+    if (has_tier) {
+        int seen = 0;
+        char *p = bs;
+        while (p < bs + bn) {
+            char *nl = memchr(p, '\n', (size_t)(bs + bn - p));
+            size_t len = nl ? (size_t)(nl - p) : (size_t)(bs + bn - p);
+            if (len > 14 && !strncmp(p, "tools-compile-", 14)) {
+                /* last field */
+                const char *last = p;
+                const char *q = p;
+                while (q < p + len) {
+                    if (*q == '\t') last = q + 1;
+                    q++;
+                }
+                size_t fl = (size_t)(p + len - last);
+                if (fl >= sizeof tier) die("工具编译片档位不一致，拒绝隐式重分档");
+                char cur[32];
+                if (mm_copy(cur, (long)(fl), last, (long)(fl))) die("copy");
+                cur[fl] = 0;
+                if (strcmp(cur, "commit") && strcmp(cur, "daily") && strcmp(cur, "release"))
+                    die("工具编译片档位不一致，拒绝隐式重分档");
+                if (!seen) {
+                    if (mm_copy(tier, (long)(fl + 1), cur, (long)(fl + 1))) die("copy");
+                    seen = 1;
+                } else if (strcmp(tier, cur)) {
+                    die("工具编译片档位不一致，拒绝隐式重分档");
+                }
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        if (!seen) die("工具编译片档位不一致，拒绝隐式重分档");
+    }
+
+    int budget = batch_budget_s(root);
+    /* Prefer commandlimits when available (same as tools-compile.cx contract). */
+    long cms = cl_batch_budget_ms();
+    if (cms > 0) budget = (int)(cms / 1000);
+
+    char *outb = 0;
+    size_t outn = 0, outc = 0;
+    char *p = bs;
+    int inserted = 0;
+    int first_pos_passed = 0;
+    while (p < bs + bn) {
+        char *nl = memchr(p, '\n', (size_t)(bs + bn - p));
+        size_t len = nl ? (size_t)(nl - p) : (size_t)(bs + bn - p);
+        int is_tc = len > 14 && !strncmp(p, "tools-compile-", 14);
+        if (is_tc) {
+            if (!inserted) {
+                for (int i = 0; i < shards; i++)
+                    emit_batch(&outb, &outn, &outc, i, has_tier ? tier : 0, budget);
+                inserted = 1;
+            }
+            /* skip old tools-compile-* lines */
+        } else {
+            /* keep line including newline if present */
+            size_t take = nl ? len + 1 : len;
+            if (outn + take + 1 > outc) {
+                size_t nc = outc ? outc * 2 : 65536;
+                while (nc < outn + take + 1) nc *= 2;
+                char *nb = realloc(outb, nc);
+                if (!nb) die("alloc");
+                outb = nb;
+                outc = nc;
+            }
+            if (mm_copy(outb + outn, (long)(take), p, (long)(take))) die("copy");
+            outn += take;
+            outb[outn] = 0;
+            first_pos_passed = 1;
+            (void)first_pos_passed;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    if (!inserted) die("batches.tsv 无 tools-compile- 行可替换");
+    if (sy_write_atomic(batches_dst, outb, (long)outn, 0644)) die("write batches.tsv");
+    free(outb);
+    free(bs);
+
+    size_t cn = 0;
+    char *cs = cx_read(coverage_src, &cn);
+    if (!cs) die("coverage.tsv read");
+    if (sy_write_atomic(coverage_dst, cs, (long)cn, 0644)) die("write coverage.tsv");
+    free(cs);
+
+    printf("待人工审阅：%s；%d源/%d片。普通检查不会安装候选。\n", out, count, shards);
+    return 0;
+}

@@ -1,0 +1,503 @@
+/* Project source-package gen read records without running any generator.
+ *
+ * Usage: cx tools/affected-model-inputs.cx -- CONTEXT_OR_TAR [--check] [--root-prefix PATH]
+ * A relocated context may override its recorded root with --root-prefix PATH.
+ * Only metadata and small read-list members are read; archives are not extracted to disk.
+ * Tar members are read natively (ustar / POSIX tar), not via Python tarfile.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.netpack
+
+#define LIMIT (128LL * 1024 * 1024)
+#define MAX_MEMBERS 8192
+#define MAX_MODELS 128
+#define MAX_ROWS 65536
+
+static void die2(const char *msg) {
+    fprintf(stderr, "affected-model-inputs: %s\n", msg);
+    exit(2);
+}
+
+static const char *HEADERS =
+    "# Observed source-package gen reads; MODEL\\trepository-relative exec input.\n"
+    "# Regenerate: cx tools/affected-model-inputs.cx -- CONTEXT_OR_TAR [--check]\n"
+    "# Optional --root-prefix overrides the root recorded in context.tsv.\n"
+    "# Names/count follow cxlib.sourcepackage recipes; inputs are sorted and deduplicated.\n";
+
+typedef struct {
+    char name[256];
+    long long offset; /* data start */
+    long long size;
+    int is_file;
+} TarMember;
+
+typedef struct {
+    int is_tar;
+    char base_dir[4400]; /* directory context */
+    char tar_prefix[4400]; /* archive path prefix ending before relative */
+    int fd;
+    TarMember *members;
+    int nmem;
+    char **names; /* gen-* job names */
+    int nnames;
+} Context;
+
+static long long octal(const char *s, size_t n) {
+    long long v = 0;
+    size_t i = 0;
+    while (i < n && (s[i] == ' ' || s[i] == '\0')) i++;
+    for (; i < n && s[i] >= '0' && s[i] <= '7'; i++) {
+        if (v > (0x7fffffffffffffffLL - (s[i] - '0')) / 8) return -1;
+        v = v * 8 + (s[i] - '0');
+    }
+    return v;
+}
+
+static int tar_checksum_ok(const unsigned char hdr[512]) {
+    long sum = 0, stored;
+    for (int i = 0; i < 512; i++) sum += (i >= 148 && i < 156) ? (long)' ' : hdr[i];
+    stored = octal((const char *)hdr + 148, 8);
+    return stored >= 0 && stored == sum;
+}
+
+static void ctx_add_name(Context *c, const char *name) {
+    for (int i = 0; i < c->nnames; i++) if (!strcmp(c->names[i], name)) return;
+    if (c->nnames >= 4096) die2("too many gen names");
+    c->names = realloc(c->names, (size_t)(c->nnames + 1) * sizeof *c->names);
+    c->names[c->nnames] = strdup(name);
+    if (!c->names[c->nnames]) die2("alloc");
+    c->nnames++;
+}
+
+static void open_dir_context(Context *c, const char *path) {
+    c->is_tar = 0;
+    c->fd = -1;
+    if (cx_fmt(c->base_dir, sizeof c->base_dir, "%s", path)) die2("path");
+    char jobs[4400];
+    if (cx_fmt(jobs, sizeof jobs, "%s/jobs", path)) die2("jobs");
+    DIR *d = opendir(jobs);
+    if (!d) die2("jobs dir");
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strncmp(e->d_name, "gen-", 4)) ctx_add_name(c, e->d_name);
+    }
+    closedir(d);
+}
+
+static void open_tar_context(Context *c, const char *path) {
+    c->is_tar = 1;
+    c->fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (c->fd < 0) die2("open tar");
+    c->members = 0;
+    c->nmem = 0;
+    long long pos = 0;
+    unsigned char hdr[512];
+    char prefix_guess[4400] = {0};
+    int prefix_set = 0;
+    for (;;) {
+        ssize_t n = pread(c->fd, hdr, 512, pos);
+        if (n == 0) break;
+        if (n != 512) die2("short tar header");
+        int zero = 1;
+        for (int i = 0; i < 512; i++) if (hdr[i]) { zero = 0; break; }
+        if (zero) break;
+        if (!tar_checksum_ok(hdr)) die2("bad tar checksum");
+        char name[256];
+        if (mm_copy(name, 100, hdr, 100)) die2("copy"); name[100] = 0;
+        /* ustar prefix */
+        if (!memcmp(hdr + 257, "ustar", 5) && hdr[345]) {
+            char pref[156];
+            if (mm_copy(pref, 155, hdr + 345, 155)) die2("copy"); pref[155] = 0;
+            char full[256];
+            if (tx_snprintf(full, sizeof full, "%s/%s", pref, name) < 0) die2("tar name");
+            if (mm_copy(name, (long)(sizeof name), full, (long)(sizeof name))) die2("copy");
+            name[sizeof name - 1] = 0;
+        }
+        if (name[0] == '/' || strstr(name, "/../") || !strncmp(name, "../", 3))
+            die2("unsafe archive member");
+        long long size = octal((const char *)hdr + 124, 12);
+        if (size < 0) die2("bad size");
+        char type = (char)hdr[156];
+        int is_file = (type == '0' || type == '\0');
+        long long data = pos + 512;
+        /* dedupe names */
+        for (int i = 0; i < c->nmem; i++)
+            if (!strcmp(c->members[i].name, name)) die2("duplicate archive member");
+        if (c->nmem >= MAX_MEMBERS) die2("too many members");
+        c->members = realloc(c->members, (size_t)(c->nmem + 1) * sizeof *c->members);
+        if (!c->members) die2("alloc");
+        TarMember *m = &c->members[c->nmem++];
+        if (tx_snprintf(m->name, sizeof m->name, "%s", name) < 0) die2("name");
+        m->offset = data;
+        m->size = size;
+        m->is_file = is_file;
+        if (!strcmp(name, "context.tsv") || (strlen(name) > 11 && !strcmp(name + strlen(name) - 11, "context.tsv"))) {
+            if (prefix_set) die2("archive must contain exactly one context.tsv");
+            size_t nl = strlen(name);
+            if (nl < 11) die2("context name");
+            size_t pref_len = nl - 11; /* strip context.tsv */
+            if (pref_len >= sizeof prefix_guess) die2("prefix");
+            if (mm_copy(prefix_guess, (long)(pref_len), name, (long)(pref_len))) die2("copy");
+            prefix_guess[pref_len] = 0;
+            prefix_set = 1;
+        }
+        long long blocks = (size + 511) / 512;
+        pos = data + blocks * 512;
+    }
+    if (!prefix_set) die2("archive must contain exactly one context.tsv");
+    if (cx_fmt(c->tar_prefix, sizeof c->tar_prefix, "%s", prefix_guess)) die2("prefix");
+    /* collect gen-* names under prefix/jobs/ */
+    char jobs[4400];
+    if (tx_snprintf(jobs, sizeof jobs, "%sjobs/", c->tar_prefix) < 0) die2("jobs");
+    size_t jlen = strlen(jobs);
+    for (int i = 0; i < c->nmem; i++) {
+        if (strncmp(c->members[i].name, jobs, jlen)) continue;
+        const char *rest = c->members[i].name + jlen;
+        if (strncmp(rest, "gen-", 4)) continue;
+        char job[256];
+        size_t k = 0;
+        while (rest[k] && rest[k] != '/' && k + 1 < sizeof job) { job[k] = rest[k]; k++; }
+        job[k] = 0;
+        if (k) ctx_add_name(c, job);
+    }
+}
+
+static void ctx_close(Context *c) {
+    if (c->fd >= 0) close(c->fd);
+    free(c->members);
+    for (int i = 0; i < c->nnames; i++) free(c->names[i]);
+    free(c->names);
+}
+
+static unsigned char *ctx_read(Context *c, const char *relative, long long *out_n) {
+    if (!c->is_tar) {
+        char p[4400];
+        if (cx_fmt(p, sizeof p, "%s/%s", c->base_dir, relative)) die2("path");
+        sy_stat_t st;
+        if (sy_lstat(p, &st)) {
+            if (access(p, F_OK)) return 0; /* missing */
+            die2("not a bounded regular record");
+        }
+        if (st.kind != 'f' || st.size > LIMIT) die2("not a bounded regular record");
+        size_t n;
+        char *s = cx_read(p, &n);
+        if (!s) die2("read");
+        *out_n = (long long)n;
+        return (unsigned char *)s;
+    }
+    char full[4400];
+    if (tx_snprintf(full, sizeof full, "%s%s", c->tar_prefix, relative) < 0) die2("member");
+    TarMember *m = 0;
+    for (int i = 0; i < c->nmem; i++) if (!strcmp(c->members[i].name, full)) { m = &c->members[i]; break; }
+    if (!m) return 0;
+    if (!m->is_file || m->size > LIMIT) die2("not a bounded regular record");
+    unsigned char *buf = malloc((size_t)m->size + 1);
+    if (!buf) die2("alloc");
+    long long got = 0;
+    while (got < m->size) {
+        ssize_t n = pread(c->fd, buf + got, (size_t)(m->size - got), m->offset + got);
+        if (n <= 0) { free(buf); die2("tar read"); }
+        got += n;
+    }
+    buf[m->size] = 0;
+    *out_n = m->size;
+    return buf;
+}
+
+static char **wire_lines(unsigned char *data, long long n, const char *label, int *out_count) {
+    if (!data || n <= 0 || data[n - 1] != '\n') {
+        char msg[256];
+        tx_snprintf(msg, sizeof msg, "%s: empty or malformed LF record", label);
+        die2(msg);
+    }
+    for (long long i = 0; i < n; i++) if (data[i] == 0 || data[i] == '\r') {
+        char msg[256];
+        tx_snprintf(msg, sizeof msg, "%s: empty or malformed LF record", label);
+        die2(msg);
+    }
+    int lines = 0;
+    for (long long i = 0; i < n; i++) if (data[i] == '\n') lines++;
+    char **rows = malloc((size_t)lines * sizeof *rows);
+    if (!rows) die2("alloc");
+    int k = 0;
+    long long at = 0;
+    while (at < n) {
+        long long end = at;
+        while (end < n && data[end] != '\n') end++;
+        size_t len = (size_t)(end - at);
+        rows[k] = malloc(len + 1);
+        if (mm_copy(rows[k], (long)(len), data + at, (long)(len))) die2("copy");
+        rows[k][len] = 0;
+        k++;
+        at = end + 1;
+    }
+    *out_count = lines;
+    return rows;
+}
+
+static void absolute_check(const char *path) {
+    if (path[0] != '/' || !path[1]) die2("expected a non-root absolute path");
+    if (strstr(path, "/./") || strstr(path, "/../") || !strcmp(path + strlen(path) - 2, "/.") ||
+        !strcmp(path + strlen(path) - 3, "/.."))
+        die2("noncanonical absolute path");
+    /* empty segments */
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' && (p[1] == '/' || p[1] == 0)) die2("noncanonical absolute path");
+        if ((unsigned char)*p < 32 || (unsigned char)*p == 127) die2("control character in path");
+    }
+}
+
+static int cmp_str(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static int cmp_pair(const void *a, const void *b) {
+    const char *const *pa = a, *const *pb = b;
+    int c = strcmp(pa[0], pb[0]);
+    if (c) return c;
+    return strcmp(pa[1], pb[1]);
+}
+
+static void load_recipes(const char *repo, char ***models, int *nmodels) {
+    char p[4400];
+    if (cx_fmt(p, sizeof p, "%s/tools/cxlib/sourcepackage.cx", repo)) die2("path");
+    size_t n; char *s = cx_read(p, &n);
+    if (!s) die2("expected one sourcepackage recipes definition");
+    char *a = strstr(s, "recipes[]={");
+    if (!a) { free(s); die2("expected one sourcepackage recipes definition"); }
+    a += 11;
+    char *mark = a;
+    /* ensure only one definition: crude — look for second recipes[]={ after */
+    if (strstr(a, "recipes[]={")) { free(s); die2("expected one sourcepackage recipes definition"); }
+    char **m = 0; int nm = 0;
+    for (;;) {
+        while (*a == ' ' || *a == ',' || *a == '\n' || *a == '\t' || *a == '\r') a++;
+        if (*a != '{') break;
+        a++;
+        /* first quoted string is model id */
+        while (*a && *a != '"' && *a != '}') a++;
+        if (*a != '"') { free(s); die2("unsupported sourcepackage recipe shape"); }
+        char *e = strchr(a + 1, '"');
+        if (!e) { free(s); die2("unsupported sourcepackage recipe shape"); }
+        size_t l = (size_t)(e - a - 1);
+        /* validate [a-zA-Z0-9_-]+ */
+        for (size_t i = 0; i < l; i++) {
+            char c = a[1 + i];
+            int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) { free(s); die2("unsupported sourcepackage recipe shape"); }
+        }
+        char *id = malloc(l + 1);
+        if (mm_copy(id, (long)l, a + 1, (long)l)) die2("copy"); id[l] = 0;
+        m = realloc(m, (size_t)(nm + 1) * sizeof *m);
+        m[nm++] = id;
+        a = e + 1;
+        /* skip to closing } of this entry (brace depth for nested flags {}) */
+        int depth = 1;
+        while (*a && depth) {
+            if (*a == '{') depth++;
+            else if (*a == '}') depth--;
+            if (depth) a++;
+        }
+        if (*a == '}') a++;
+        if (nm > MAX_MODELS) { free(s); die2("too many recipes"); }
+    }
+    free(s);
+    if (!nm) die2("empty or duplicate sourcepackage recipes");
+    qsort(m, (size_t)nm, sizeof *m, cmp_str);
+    for (int i = 1; i < nm; i++) if (!strcmp(m[i], m[i - 1])) die2("empty or duplicate sourcepackage recipes");
+    *models = m;
+    *nmodels = nm;
+    (void)mark;
+}
+
+static int project(Context *c, char **models, int nmodels, const char *override,
+                   unsigned char **out_data, long long *out_n, int *out_rows) {
+    long long cn;
+    unsigned char *cdata = ctx_read(c, "context.tsv", &cn);
+    if (!cdata) die2("context.tsv");
+    int nmeta = 0;
+    char **meta = wire_lines(cdata, cn, "context.tsv", &nmeta);
+    free(cdata);
+    const char *root = 0;
+    int roots = 0;
+    for (int i = 0; i < nmeta; i++) {
+        if (!strncmp(meta[i], "root\t", 5)) { root = meta[i] + 5; roots++; }
+    }
+    if (roots != 1) die2("context.tsv must declare exactly one root");
+    char rootbuf[4400];
+    if (override) {
+        if (cx_fmt(rootbuf, sizeof rootbuf, "%s", override)) die2("root");
+        root = rootbuf;
+    }
+    absolute_check(root);
+    size_t root_len = strlen(root);
+
+    /* coverage check */
+    if (c->nnames != nmodels) {
+        /* build message */
+        die2("gen model coverage mismatch");
+    }
+    for (int i = 0; i < nmodels; i++) {
+        char expect[256];
+        if (tx_snprintf(expect, sizeof expect, "gen-%s", models[i]) < 0) die2("name");
+        int found = 0;
+        for (int j = 0; j < c->nnames; j++) if (!strcmp(c->names[j], expect)) found = 1;
+        if (!found) die2("gen model coverage mismatch");
+    }
+
+    char **pair_model = 0, **pair_path = 0;
+    int npairs = 0;
+
+    for (int mi = 0; mi < nmodels; mi++) {
+        char rel1[4400], rel2[4400];
+        if (tx_snprintf(rel1, sizeof rel1, "jobs/gen-%s/job-reads.before.tsv", models[mi]) < 0 ||
+            tx_snprintf(rel2, sizeof rel2, "jobs/gen-%s/command.reads.tsv", models[mi]) < 0)
+            die2("path");
+        long long dn;
+        unsigned char *data = ctx_read(c, rel1, &dn);
+        if (!data) data = ctx_read(c, rel2, &dn);
+        if (!data) die2("gen reads missing");
+        char label[128];
+        tx_snprintf(label, sizeof label, "gen-%s", models[mi]);
+        int nlines = 0;
+        char **lines = wire_lines(data, dn, label, &nlines);
+        free(data);
+        int inputs = 0;
+        for (int li = 0; li < nlines; li++) {
+            absolute_check(lines[li]);
+            if (strcmp(lines[li], root) && strncmp(lines[li], root, root_len) ||
+                (strncmp(lines[li], root, root_len) == 0 && lines[li][root_len] && lines[li][root_len] != '/')) {
+                /* outside — careful with strncmp */
+            }
+            if (strcmp(lines[li], root) != 0) {
+                if (strncmp(lines[li], root, root_len) != 0 || lines[li][root_len] != '/') {
+                    char msg[256];
+                    tx_snprintf(msg, sizeof msg, "gen-%s: read outside root prefix", models[mi]);
+                    die2(msg);
+                }
+            }
+            const char *relative = lines[li] + root_len;
+            while (*relative == '/') relative++;
+            if (!strncmp(relative, "exec/", 5) && relative[5]) {
+                /* dedupe later via sort unique */
+                pair_model = realloc(pair_model, (size_t)(npairs + 1) * sizeof *pair_model);
+                pair_path = realloc(pair_path, (size_t)(npairs + 1) * sizeof *pair_path);
+                pair_model[npairs] = strdup(models[mi]);
+                pair_path[npairs] = strdup(relative);
+                if (!pair_model[npairs] || !pair_path[npairs]) die2("alloc");
+                npairs++;
+                inputs++;
+            }
+        }
+        for (int li = 0; li < nlines; li++) free(lines[li]);
+        free(lines);
+        if (!inputs) {
+            char msg[256];
+            tx_snprintf(msg, sizeof msg, "gen-%s: no observed exec inputs", models[mi]);
+            die2(msg);
+        }
+    }
+    for (int i = 0; i < nmeta; i++) free(meta[i]);
+    free(meta);
+
+    /* sort unique pairs */
+    int *order = malloc((size_t)npairs * sizeof *order);
+    for (int i = 0; i < npairs; i++) order[i] = i;
+    /* simple selection sort by (model, path) */
+    for (int i = 0; i < npairs; i++) {
+        int best = i;
+        for (int j = i + 1; j < npairs; j++) {
+            int c1 = strcmp(pair_model[order[j]], pair_model[order[best]]);
+            if (c1 < 0 || (c1 == 0 && strcmp(pair_path[order[j]], pair_path[order[best]]) < 0))
+                best = j;
+        }
+        int t = order[i]; order[i] = order[best]; order[best] = t;
+    }
+    size_t cap = strlen(HEADERS) + 1;
+    for (int i = 0; i < npairs; i++)
+        cap += strlen(pair_model[order[i]]) + 1 + strlen(pair_path[order[i]]) + 1;
+    char *out = malloc(cap);
+    size_t at = 0;
+    size_t hl = strlen(HEADERS);
+    if (mm_copy(out, (long)hl, HEADERS, (long)hl)) die2("copy"); at = hl;
+    int unique = 0;
+    for (int i = 0; i < npairs; i++) {
+        if (i && !strcmp(pair_model[order[i]], pair_model[order[i - 1]]) &&
+            !strcmp(pair_path[order[i]], pair_path[order[i - 1]]))
+            continue;
+        int w = tx_snprintf(out + at, cap - at, "%s\t%s\n", pair_model[order[i]], pair_path[order[i]]);
+        if (w < 0 || (size_t)w >= cap - at) die2("out");
+        at += (size_t)w;
+        unique++;
+    }
+    for (int i = 0; i < npairs; i++) { free(pair_model[i]); free(pair_path[i]); }
+    free(pair_model); free(pair_path); free(order);
+    *out_data = (unsigned char *)out;
+    *out_n = (long long)at;
+    *out_rows = unique;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *context_path = 0, *root_prefix = 0;
+    int check = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--check")) check = 1;
+        else if (!strcmp(argv[i], "--root-prefix")) {
+            if (i + 1 >= argc) die2("usage");
+            root_prefix = argv[++i];
+        } else if (argv[i][0] == '-') {
+            die2("usage: CONTEXT_OR_TAR [--check] [--root-prefix PATH]");
+        } else if (!context_path) context_path = argv[i];
+        else die2("usage");
+    }
+    if (!context_path) die2("usage: CONTEXT_OR_TAR [--check] [--root-prefix PATH]");
+
+    char self[4400], repo[4400];
+    /* repo = cwd when run as tools/affected-model-inputs.cx from repo root */
+    if (!realpath(".", repo)) die2("repo");
+
+    char **models = 0; int nmodels = 0;
+    load_recipes(repo, &models, &nmodels);
+
+    Context ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.fd = -1;
+    sy_stat_t st;
+    if (sy_lstat(context_path, &st)) die2("context path");
+    if (st.kind == 'd') open_dir_context(&ctx, context_path);
+    else open_tar_context(&ctx, context_path);
+
+    unsigned char *data = 0; long long dn = 0; int rows = 0;
+    project(&ctx, models, nmodels, root_prefix, &data, &dn, &rows);
+
+    char dest[4400];
+    if (cx_fmt(dest, sizeof dest, "%s/tools/affected-model-inputs.tsv", repo)) die2("dest");
+    if (check) {
+        size_t en; char *existing = cx_read(dest, &en);
+        if (!existing || (long long)en != dn || memcmp(existing, data, (size_t)dn)) {
+            free(existing);
+            fprintf(stderr, "affected-model-inputs: projection differs\n");
+            free(data);
+            for (int i = 0; i < nmodels; i++) free(models[i]);
+            free(models);
+            ctx_close(&ctx);
+            return 1;
+        }
+        free(existing);
+        printf("affected-model-inputs: %d models, %d inputs, unchanged\n", nmodels, rows);
+    } else {
+        if (sy_write_atomic(dest, data, dn, 0644)) die2("write");
+        printf("affected-model-inputs: %d models, %d inputs, written\n", nmodels, rows);
+    }
+    free(data);
+    for (int i = 0; i < nmodels; i++) free(models[i]);
+    free(models);
+    ctx_close(&ctx);
+    return 0;
+}

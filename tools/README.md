@@ -25,7 +25,7 @@ sh ./unisacc.com tools/check-edit-span.cx -- [EDIT_SPAN_BINARY]
 新增源库存只通过既有显式候选入口生成；下列命令由父统一运行，输出目录必须尚不存在，生成后仍须人工审阅，不自动安装。本次未生成、未运行库存：
 
 ```sh
-python3 tests/update-tools-compile.py /tmp/omp-cdx2-editspan-text-20261109 /tmp/omp-cdx2-editspan-text-20261109-tools-compile-review
+cx tests/update-tools-compile.cx -- /tmp/omp-cdx2-editspan-text-20261109 /tmp/omp-cdx2-editspan-text-20261109-tools-compile-review
 ```
 
 `build/pkg-gaps.tsv`当前缺cc13–15记录，本次不补造、不改动；登记不等于库存或包缺口已闭合。
@@ -1084,7 +1084,7 @@ mkdir -p out && sh tools/dev-run --check-seed-gen out/t1-seed-delta
 sh ./unisacc.com tools/affected.cx -- --files exec/parse2/control-result.tsv --list-only
 sh ./unisacc.com tools/net-deps.cx -- --table-deps
 sh ./unisacc.com tools/net-deps.cx -- --check-table-deps
-python3 tools/affected-model-inputs.py CONTEXT_OR_TAR --check
+cx tools/affected-model-inputs.cx -- CONTEXT_OR_TAR --check
 ```
 
 两份映射语义独立，旧观测投影及遗留Python投影器原字节保留，只作独立oracle，不与静态映射互相冒名。原生导出先核缺引用；只在rc0时安装新文件，失败不能覆盖现有映射。静态图按MODEL/路径排序去重，`--check-table-deps` 对漂移、漏边、多边、重复边及改边返回1，IO/用法返回2。
@@ -1092,7 +1092,7 @@ python3 tools/affected-model-inputs.py CONTEXT_OR_TAR --check
 | 映射 | 当前边数 | 来源与用途 |
 |---|---:|---|
 | `exec/pipeline/table-deps.tsv` | 5210 | 原生net-deps的42配方静态保守闭包；含manifest/facts，排除共享生成器，仅exec下TSV；供affected及漂移检查 |
-| `tools/affected-model-inputs.tsv` | 3970 | 历史source-package实际读取记录；仍由原投影器复算并供独立oracle，不能宣称当前完整运行读集 |
+| `tools/affected-model-inputs.tsv` | 3970 | 历史source-package实际读取记录；由 tools/affected-model-inputs.cx 复算并供独立oracle，不能宣称当前完整运行读集 |
 
 模型消费者只通过精确模型/job/artifact 字面量及现有 use/literal 工具闭包关联；不是整个 `exec/` 的粗 guard。包含通用配方模块的批次会保守扩散，计算所得的动态模型选择仍未完整建模；本映射不证明生成字节等价，也不改变发布资格。
 
@@ -1100,7 +1100,7 @@ python3 tools/affected-model-inputs.py CONTEXT_OR_TAR --check
 
 第十四列 `tier` 为 commit/daily/release。提交档是实测选择子集，daily累计commit与daily，release及默认无过滤仍覆盖全部登记；旧十二/十三列兼容，不减少原断言、40/45/55秒预算或发布条件。子集PASS不是全量发布资格。
 
-两算法原生 `.cx`，不调用宿主算法。本轮误增的两份Python算法已撤回并从开发树删除，当前补丁不新增`.py`。现有`tests/update-tools-compile.py`仅作为明确登记的遗留库存入口保留，本轮适配十四列，不据此允许新增Python算法。
+两算法原生 `.cx`，不调用宿主算法。本轮误增的两份Python算法已撤回并从开发树删除，当前补丁不新增`.py`。原 tests/update-tools-compile.py 已迁为 tests/update-tools-compile.cx；不新增 Python 算法。
 
 ```sh
 sh ./unisacc.com tools/select-commit-tier.cx -- "$ROOT"
@@ -1119,7 +1119,7 @@ sh ./unisacc.com tools/forecast-tier-runtime.cx -- "$ROOT"
 
 完整库存626源/79片，含18 symlink，与608普通文件指标分开。全部三补丁的有界拷贝、CLI选择查询均已合入；上层检查不再include工具源码。支持性行为原日志附各自基点，不冒充4102提交档全绿。WT原八断言保留在daily问题`M8-WT-NEG-CONSTRUCT`，不扩大缓存框架；T2.c十INFRA和T2.a材料另循真实证据交付，不回填历史s9资格。
 
-既有遗留`tests/update-tools-compile.py`本轮只改十四列兼容：`batch(i,tier=None)`无tier仍输出原十三列、有tier才追加；仅当表头末列为tier才读取既有编译片档位；要求档位唯一且合法，混合档位真实拒绝；再生编译片沿用该既有档位，不隐式改档。原索引regular/symlink发现、每8源向上取整、独立候选输出及coverage字节复制流程均未改，具体diff随包列明。
+库存审阅入口为 cx tests/update-tools-compile.cx -- ROOT NEW_DIR：有 tier 列时沿用唯一合法档位，无则输出十三列；档位混杂拒绝；每 8 源向上取整片；coverage 按字节复制。边界合同由 tests/tools-compile-boundaries.cx（tools-compile.cx --boundaries）覆盖。
 
 ## 0.0.48 T5.3：有限事实证明与未解析单调门
 

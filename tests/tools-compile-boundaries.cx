@@ -1,0 +1,739 @@
+/* 真实 Git 索引、真实消费者及真实编译器的库存边界；不得在产品工作树中变异。
+ * 用法: cx tests/tools-compile-boundaries.cx -- HARNESS_ROOT PRODUCT
+ * 亦由 tests/tools-compile.cx --boundaries 转发。取代 tests/tools-compile-boundaries.py。 */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.commandlimits
+#pragma cx use mem.bytes
+
+static void die(const char *s) {
+    fprintf(stderr, "%s\n", s);
+    exit(2);
+}
+static void fail(const char *label, const char *detail) {
+    fprintf(stderr, "boundaries FAIL %s: %s\n", label, detail ? detail : "");
+    exit(1);
+}
+
+static int budget_s(void) {
+    long ms = cl_batch_budget_ms();
+    return ms > 0 ? (int)(ms / 1000) : 55;
+}
+
+static void emit_batch_row(char **buf, size_t *n, size_t *cap, int i, int b) {
+    char row[512];
+    int w = tx_snprintf(row, sizeof row,
+        "tools-compile-%03d\tIMPLEMENTED\tcontract\ttests/tools-compile.cx\tSOURCE\tlnx/x86_64\t%d\t-\ttests/tools-compile.cx\t{root};{out};%d\ttools.compile-all\trc0:TOOLS_COMPILE\tproduct\tdaily\n",
+        i, b, i);
+    if (w < 0 || (size_t)w >= sizeof row) die("batch row");
+    if (*n + (size_t)w + 1 > *cap) {
+        size_t nc = *cap ? *cap * 2 : 4096;
+        while (nc < *n + (size_t)w + 1) nc *= 2;
+        char *nb = realloc(*buf, nc);
+        if (!nb) die("alloc");
+        *buf = nb; *cap = nc;
+    }
+    if (mm_copy(*buf + *n, (long)((size_t)w), row, (long)((size_t)w))) die("copy");
+    *n += (size_t)w;
+    (*buf)[*n] = 0;
+}
+
+static void write_batches(const char *path, int shards) {
+    char *buf = 0; size_t n = 0, cap = 0;
+    int b = budget_s();
+    for (int i = 0; i < shards; i++) emit_batch_row(&buf, &n, &cap, i, b);
+    if (sy_write_atomic(path, buf, (int64_t)n, 0644)) die("write batches");
+    free(buf);
+}
+
+static int run_capture(char **argv, const char *cwd, int timeout_s, np_result *r, char *why, size_t whysz) {
+    return np_run(argv, cwd, 0, timeout_s, r, why, whysz);
+}
+
+static void git_check(const char *root, char **av) {
+    np_result r = {0}; char why[256];
+    if (run_capture(av, root, 20, &r, why, sizeof why) || r.rc)
+        fail("git", r.err ? r.err : why);
+    np_free(&r);
+}
+
+static char *git_out(const char *root, char **av, size_t *out_n) {
+    np_result r = {0}; char why[256];
+    if (run_capture(av, root, 30, &r, why, sizeof why) || r.rc)
+        fail("git-out", r.err ? r.err : why);
+    size_t n = r.out ? strlen(r.out) : 0;
+    char *s = malloc(n + 1);
+    if (!s) die("alloc");
+    if (n && mm_copy(s, (long)n, r.out, (long)n)) die("copy");
+    s[n] = 0;
+    if (out_n) *out_n = n;
+    np_free(&r);
+    return s;
+}
+
+static void write_text(const char *path, const char *text) {
+    if (sy_write_atomic(path, text, (int64_t)strlen(text), 0644)) die(path);
+}
+
+static int call_consumer(char **cmd_base, int base_n, char **extra, int extra_n, const char *cwd, np_result *r) {
+    char *av[32];
+    if (base_n + extra_n + 1 > 32) die("argv");
+    for (int i = 0; i < base_n; i++) av[i] = cmd_base[i];
+    for (int i = 0; i < extra_n; i++) av[base_n + i] = extra[i];
+    av[base_n + extra_n] = 0;
+    char why[256];
+    return run_capture(av, cwd, 55, r, why, sizeof why);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) die("用法: cx tests/tools-compile-boundaries.cx -- HARNESS_ROOT PRODUCT");
+    char harness[4400], product[4400];
+    if (!realpath(argv[1], harness) || !realpath(argv[2], product)) die("resolve HARNESS_ROOT/PRODUCT");
+
+    char tmp_template[4400];
+    const char *td = sy_tmpdir();
+    if (cx_fmt(tmp_template, sizeof tmp_template, "%s/tools-inventory-boundaries-XXXXXX", td && td[0] ? td : "/tmp"))
+        die("tmpdir");
+    char *root = mkdtemp(tmp_template);
+    if (!root) die("mkdtemp");
+
+    char consumer[4400], tools_dir[4400], tests_dir[4400], uni[4400], script[4400];
+    if (cx_fmt(consumer, sizeof consumer, "%s/inventory-consumer", root) ||
+        cx_fmt(tools_dir, sizeof tools_dir, "%s/tools", root) ||
+        cx_fmt(tests_dir, sizeof tests_dir, "%s/tests", root) ||
+        cx_fmt(uni, sizeof uni, "%s/unisacc.com", root) ||
+        cx_fmt(script, sizeof script, "%s/tests/tools-compile.cx", harness))
+        die("path");
+
+    {
+        char *bav[] = {"sh", product, "-b", "lnx/x86_64", script, "-o", consumer, 0};
+        np_result r = {0}; char why[256];
+        if (run_capture(bav, harness, 40, &r, why, sizeof why) || r.rc || access(consumer, X_OK) != 0)
+            fail("build-consumer", r.err ? r.err : why);
+        np_free(&r);
+    }
+
+    if (sy_mkdir(tools_dir, 0700) || sy_mkdir(tests_dir, 0700)) die("mkdir tools/tests");
+    if (symlink(product, uni)) die("symlink product");
+    {
+        char devsrc[4400], devdst[4400];
+        char *slash = strrchr(product, '/');
+        if (slash) {
+            size_t n = (size_t)(slash - product);
+            if (n + 1 < sizeof devsrc) {
+                if (mm_copy(devsrc, (long)n, product, (long)n)) die("copy"); devsrc[n] = 0;
+                if (cx_fmt(devsrc, sizeof devsrc, "%.*s/unisacc.com.dev", (int)n, product) == 0) {
+                    /* rewrite properly */
+                }
+            }
+        }
+        if (cx_fmt(devsrc, sizeof devsrc, "%s.dev", product) == 0) {
+            /* product is .../unisacc.com → sibling unisacc.com.dev */
+        }
+        /* product.parent / unisacc.com.dev */
+        {
+            char parent[4400];
+            const char *slash2 = strrchr(product, '/');
+            if (!slash2) die("product parent");
+            size_t pn = (size_t)(slash2 - product);
+            if (pn >= sizeof parent) die("parent");
+            if (mm_copy(parent, (long)pn, product, (long)pn)) die("copy"); parent[pn] = 0;
+            if (cx_fmt(devsrc, sizeof devsrc, "%s/unisacc.com.dev", parent)) die("dev path");
+            sy_stat_t st;
+            if (!sy_lstat(devsrc, &st) && st.kind == 'd') {
+                if (cx_fmt(devdst, sizeof devdst, "%s/unisacc.com.dev", root)) die("devdst");
+                if (symlink(devsrc, devdst)) die("symlink dev");
+            }
+        }
+    }
+
+    {
+        char *gav[] = {"git", "init", "-q", 0};
+        git_check(root, gav);
+    }
+
+    char expected[4400], manifest[4400], batches[4400];
+    if (cx_fmt(expected, sizeof expected, "%s/tests/tools-compile-expected.tsv", root) ||
+        cx_fmt(manifest, sizeof manifest, "%s/tests/tools-compile-sources.tsv", root) ||
+        cx_fmt(batches, sizeof batches, "%s/tests/batches.tsv", root))
+        die("path");
+    write_text(expected, "");
+
+    for (int i = 0; i < 17; i++) {
+        char p[4400], body[128];
+        if (cx_fmt(p, sizeof p, "%s/tools/source-%03d.cx", root, i)) die("path");
+        if (tx_snprintf(body, sizeof body, "int inventory_%d(void) { return %d; }\n", i, i) < 0) die("body");
+        write_text(p, body);
+    }
+    {
+        char alias[4400], target[4400];
+        if (cx_fmt(alias, sizeof alias, "%s/tools/alias.cx", root) ||
+            cx_fmt(target, sizeof target, "source-000.cx")) die("alias");
+        if (symlink(target, alias)) die("symlink alias");
+    }
+    {
+        char ign[4400];
+        if (cx_fmt(ign, sizeof ign, "%s/tools/ignored.txt", root)) die("ign");
+        write_text(ign, "不是源\n");
+    }
+    {
+        char *gav[] = {"git", "add", "tools", 0};
+        git_check(root, gav);
+    }
+
+    char *cmd_base[1];
+    cmd_base[0] = consumer;
+    int sequence = 0;
+
+    /* approve */
+    #define APPROVE() do { \
+        unlink(manifest); \
+        { char *ex[] = {"--register", root, manifest}; np_result r = {0}; \
+          if (call_consumer(cmd_base, 1, ex, 3, harness, &r) || r.rc) fail("register", r.err ? r.err : ""); \
+          np_free(&r); } \
+        { size_t mn; char *ms = cx_read(manifest, &mn); if (!ms) die("manifest"); \
+          int size = 0; for (size_t i = 0; i < mn; i++) if (ms[i] == '\n') size++; \
+          free(ms); write_batches(batches, (size + 7) / 8); } \
+    } while (0)
+
+    APPROVE();
+
+    size_t before_n = 0;
+    char *before = cx_read(manifest, &before_n);
+    if (!before) die("before");
+
+    int total = 0;
+    {
+        char *ex[] = {"--shards", root};
+        np_result r = {0};
+        if (call_consumer(cmd_base, 1, ex, 2, harness, &r) || r.rc) fail("shards", r.err ? r.err : "");
+        total = atoi(r.out ? r.out : "0");
+        np_free(&r);
+    }
+    {
+        int lines = 0;
+        for (size_t i = 0; i < before_n; i++) if (before[i] == '\n') lines++;
+        if (total != (lines + 7) / 8) fail("shard-count", "mismatch");
+    }
+
+    /* bad budget */
+    {
+        size_t bn; char *saved = cx_read(batches, &bn);
+        if (!saved) die("saved batches");
+        char *buf = 0; size_t n = 0, cap = 0;
+        int badb = budget_s() - 30;
+        for (int i = 0; i < total; i++) {
+            char row[512];
+            int w = tx_snprintf(row, sizeof row,
+                "tools-compile-%03d\tIMPLEMENTED\tcontract\ttests/tools-compile.cx\tSOURCE\tlnx/x86_64\t%d\t-\ttests/tools-compile.cx\t{root};{out};%d\ttools.compile-all\trc0:TOOLS_COMPILE\tproduct\tdaily\n",
+                i, badb, i);
+            if (w < 0) die("row");
+            if (n + (size_t)w + 1 > cap) { size_t nc = cap ? cap * 2 : 4096; while (nc < n + (size_t)w + 1) nc *= 2; char *nb = realloc(buf, nc); if (!nb) die("alloc"); buf = nb; cap = nc; }
+            if (mm_copy(buf + n, (long)(size_t)w, row, (long)(size_t)w)) die("copy"); n += (size_t)w; buf[n] = 0;
+        }
+        if (sy_write_atomic(batches, buf, (int64_t)n, 0644)) die("bad budget write");
+        free(buf);
+        char *ex[] = {"--shards", root};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 2, harness, &r);
+        if (!err && !r.rc) fail("bad-budget", "expected refuse");
+        if (!r.err || !strstr(r.err, "REFUSE batch contract or duplicate"))
+            fail("bad-budget-msg", r.err ? r.err : "");
+        np_free(&r);
+        if (sy_write_atomic(batches, saved, (int64_t)bn, 0644)) die("restore batches");
+        free(saved);
+    }
+
+    /* run each shard */
+    char **found = 0; int found_n = 0, found_cap = 0;
+    for (int index = 0; index < total; index++) {
+        sequence++;
+        char outp[4400], idxbuf[16];
+        if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence) ||
+            tx_snprintf(idxbuf, sizeof idxbuf, "%d", index) < 0) die("out");
+        char *ex[] = {root, outp, idxbuf};
+        np_result r = {0};
+        if (call_consumer(cmd_base, 1, ex, 3, harness, &r) || r.rc)
+            fail("shard", r.err ? r.err : r.out);
+        np_free(&r);
+        char res[4400];
+        if (cx_fmt(res, sizeof res, "%s/results.tsv", outp)) die("res");
+        size_t rn; char *rs = cx_read(res, &rn);
+        if (!rs) die("results");
+        int rows = 0;
+        char *line = rs;
+        while (line < rs + rn) {
+            char *nl = memchr(line, '\n', (size_t)(rs + rn - line));
+            size_t len = nl ? (size_t)(nl - line) : (size_t)(rs + rn - line);
+            if (len) {
+                if (strncmp(line, "PASS\t", 5)) fail("pass", "row");
+                rows++;
+                /* extract path field */
+                const char *p0 = line + 5;
+                const char *tab = memchr(p0, '\t', len - 5);
+                size_t pl = tab ? (size_t)(tab - p0) : len - 5;
+                if (found_n + 1 > found_cap) {
+                    found_cap = found_cap ? found_cap * 2 : 32;
+                    found = realloc(found, (size_t)found_cap * sizeof *found);
+                    if (!found) die("alloc");
+                }
+                found[found_n] = malloc(pl + 1);
+                if (mm_copy(found[found_n], (long)(pl), p0, (long)(pl))) die("copy");
+                found[found_n][pl] = 0;
+                found_n++;
+                if (index == 0) {
+                    char tmp[512];
+                    if (len < sizeof tmp) {
+                        if (mm_copy(tmp, (long)len, line, (long)len)) die("copy"); tmp[len] = 0;
+                        if (strstr(tmp, "tools/alias.cx\tmode=symlink-follow\t")) { /* ok */ }
+                    }
+                }
+            }
+            if (!nl) break;
+            line = nl + 1;
+        }
+        free(rs);
+        if (rows < 1 || rows > 8) fail("row-count", "");
+        if (index == 0) {
+            /* alias symlink-follow must appear — re-read */
+            size_t rn2; char *rs2 = cx_read(res, &rn2);
+            if (!rs2 || !strstr(rs2, "tools/alias.cx\tmode=symlink-follow\t"))
+                fail("alias-symlink", "");
+            free(rs2);
+        }
+    }
+    /* compare found to before paths */
+    {
+        int bi = 0;
+        char *line = before;
+        while (line < before + before_n) {
+            char *nl = memchr(line, '\n', (size_t)(before + before_n - line));
+            size_t len = nl ? (size_t)(nl - line) : (size_t)(before + before_n - line);
+            if (len) {
+                const char *tab = memchr(line, '\t', len);
+                size_t pl = tab ? (size_t)(tab - line) : len;
+                if (bi >= found_n || strlen(found[bi]) != pl || memcmp(found[bi], line, pl))
+                    fail("order", "inventory order");
+                bi++;
+            }
+            if (!nl) break;
+            line = nl + 1;
+        }
+        if (bi != found_n) fail("order-count", "");
+    }
+    for (int i = 0; i < found_n; i++) free(found[i]);
+    free(found);
+
+    /* shard outside */
+    {
+        sequence++;
+        char outp[4400], idxbuf[16];
+        if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence) ||
+            tx_snprintf(idxbuf, sizeof idxbuf, "%d", total) < 0) die("out");
+        char *ex[] = {root, outp, idxbuf};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("outside", "expected fail");
+        if (!r.err || !strstr(r.err, "shard outside inventory")) fail("outside-msg", r.err);
+        if (!access(outp, F_OK)) fail("outside-out", "must not exist");
+        np_free(&r);
+    }
+
+    /* add new.cx */
+    {
+        char p[4400];
+        if (cx_fmt(p, sizeof p, "%s/tools/new.cx", root)) die("path");
+        write_text(p, "int added(void) { return 0; }\n");
+        char *gav[] = {"git", "add", "tools/new.cx", 0};
+        git_check(root, gav);
+    }
+    {
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("added", "expected refuse");
+        if (!r.err || !strstr(r.err, "REFUSE added\ttools/new.cx\tregular")) fail("added-msg", r.err);
+        if (!access(outp, F_OK)) fail("added-out", "");
+        np_free(&r);
+    }
+    APPROVE();
+    {
+        size_t mn; char *ms = cx_read(manifest, &mn); if (!ms) die("m");
+        int idx = -1, i = 0;
+        char *line = ms;
+        while (line < ms + mn) {
+            char *nl = memchr(line, '\n', (size_t)(ms + mn - line));
+            size_t len = nl ? (size_t)(nl - line) : (size_t)(ms + mn - line);
+            if (len >= 12 && !strncmp(line, "tools/new.cx", 12)) { idx = i / 8; break; }
+            if (len) i++;
+            if (!nl) break;
+            line = nl + 1;
+        }
+        free(ms);
+        if (idx < 0) fail("new-index", "");
+        sequence++;
+        char outp[4400], idxbuf[16];
+        if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence) ||
+            tx_snprintf(idxbuf, sizeof idxbuf, "%d", idx) < 0) die("out");
+        char *ex[] = {root, outp, idxbuf};
+        np_result r = {0};
+        if (call_consumer(cmd_base, 1, ex, 3, harness, &r) || r.rc) fail("new-shard", r.err);
+        np_free(&r);
+        char res[4400]; if (cx_fmt(res, sizeof res, "%s/results.tsv", outp)) die("res");
+        size_t rn; char *rs = cx_read(res, &rn);
+        if (!rs || !strstr(rs, "PASS\ttools/new.cx\t")) fail("new-pass", "");
+        free(rs);
+    }
+    {
+        char *gav[] = {"git", "rm", "-q", "-f", "tools/new.cx", 0};
+        git_check(root, gav);
+    }
+    {
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("removed", "");
+        if (!r.err || !strstr(r.err, "REFUSE removed\ttools/new.cx\tregular")) fail("removed-msg", r.err);
+        np_free(&r);
+    }
+    APPROVE();
+
+    {
+        char *gav[] = {"git", "update-index", "--chmod=+x", "tools/source-000.cx", 0};
+        git_check(root, gav);
+        char *ex[] = {"--shards", root};
+        np_result r = {0};
+        if (call_consumer(cmd_base, 1, ex, 2, harness, &r) || r.rc) fail("chmod-shards", r.err);
+        if (atoi(r.out ? r.out : "0") != total) fail("chmod-total", r.out);
+        np_free(&r);
+    }
+
+    /* alias regular replace */
+    {
+        char alias[4400];
+        if (cx_fmt(alias, sizeof alias, "%s/tools/alias.cx", root)) die("alias");
+        unlink(alias);
+        write_text(alias, "int alias_regular(void) { return 0; }\n");
+        char *gav[] = {"git", "add", "tools/alias.cx", 0};
+        git_check(root, gav);
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("alias-kind", "");
+        if (!r.err || !strstr(r.err, "REFUSE added\ttools/alias.cx\tregular") ||
+            !strstr(r.err, "REFUSE removed\ttools/alias.cx\tsymlink"))
+            fail("alias-kind-msg", r.err);
+        if (!access(outp, F_OK)) fail("alias-out", "");
+        np_free(&r);
+    }
+    APPROVE();
+
+    size_t good_n; char *good = cx_read(manifest, &good_n);
+    if (!good) die("good");
+    /* malformed manifests */
+    {
+        /* duplicate first line */
+        char *nl = memchr(good, '\n', good_n);
+        if (!nl) die("good lines");
+        size_t fl = (size_t)(nl - good) + 1;
+        char *bad = malloc(good_n + fl);
+        if (mm_copy(bad, (long)(good_n), good, (long)(good_n))) die("copy");
+        if (mm_copy(bad + good_n, (long)(fl), good, (long)(fl))) die("copy");
+        if (sy_write_atomic(manifest, bad, (int64_t)(good_n + fl), 0644)) die("bad m");
+        free(bad);
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("dup-manifest", "");
+        if (!r.err || !strstr(r.err, "REFUSE")) fail("dup-msg", r.err);
+        np_free(&r);
+
+        write_text(manifest, "tools/alias.cx\tinvalid\n");
+        sequence++;
+        if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("invalid-kind", "");
+        np_free(&r);
+
+        /* missing trailing newline */
+        if (sy_write_atomic(manifest, good, (int64_t)(good_n ? good_n - 1 : 0), 0644)) die("rstrip");
+        /* only if good ends with newline */
+        sequence++;
+        if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("no-nl", "");
+        np_free(&r);
+
+        if (sy_write_atomic(manifest, good, (int64_t)good_n, 0644)) die("restore m");
+    }
+
+    size_t goodb_n; char *good_batches = cx_read(batches, &goodb_n);
+    if (!good_batches) die("goodb");
+    {
+        /* drop first line */
+        char *nl = memchr(good_batches, '\n', goodb_n);
+        if (!nl) die("gb");
+        if (sy_write_atomic(batches, nl + 1, (int64_t)(good_batches + goodb_n - nl - 1), 0644)) die("gb1");
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("batches-drop", "");
+        np_free(&r);
+
+        /* append duplicate batch 0 */
+        char *buf = 0; size_t n = 0, cap = 0;
+        emit_batch_row(&buf, &n, &cap, 0, budget_s());
+        char *combined = malloc(goodb_n + n);
+        if (mm_copy(combined, (long)(goodb_n), good_batches, (long)(goodb_n))) die("copy");
+        if (mm_copy(combined + goodb_n, (long)(n), buf, (long)(n))) die("copy");
+        if (sy_write_atomic(batches, combined, (int64_t)(goodb_n + n), 0644)) die("gb2");
+        free(combined); free(buf);
+        sequence++;
+        if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("batches-dup", "");
+        np_free(&r);
+
+        /* append out-of-range shard */
+        buf = 0; n = 0; cap = 0;
+        emit_batch_row(&buf, &n, &cap, total, budget_s());
+        combined = malloc(goodb_n + n);
+        if (mm_copy(combined, (long)(goodb_n), good_batches, (long)(goodb_n))) die("copy");
+        if (mm_copy(combined + goodb_n, (long)(n), buf, (long)(n))) die("copy");
+        if (sy_write_atomic(batches, combined, (int64_t)(goodb_n + n), 0644)) die("gb3");
+        free(combined); free(buf);
+        sequence++;
+        if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("batches-oor", "");
+        np_free(&r);
+
+        if (sy_write_atomic(batches, good_batches, (int64_t)goodb_n, 0644)) die("restore b");
+    }
+
+    /* expected / XPASS / XFAIL / FAIL paths */
+    write_text(expected, "tools/alias.cx\tknown-debt\tinventory-negative\t边界负例\n");
+    {
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("xpass", "expected nonzero");
+        char res[4400]; if (cx_fmt(res, sizeof res, "%s/results.tsv", outp)) die("res");
+        size_t rn; char *rs = cx_read(res, &rn);
+        if (!rs || !strstr(rs, "XPASS\ttools/alias.cx\t")) fail("xpass-row", rs);
+        free(rs); np_free(&r);
+    }
+    {
+        char alias[4400];
+        if (cx_fmt(alias, sizeof alias, "%s/tools/alias.cx", root)) die("a");
+        write_text(alias, "#error inventory-negative\n");
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        if (call_consumer(cmd_base, 1, ex, 3, harness, &r) || r.rc) fail("xfail", r.err);
+        char res[4400]; if (cx_fmt(res, sizeof res, "%s/results.tsv", outp)) die("res");
+        size_t rn; char *rs = cx_read(res, &rn);
+        if (!rs || !strstr(rs, "XFAIL\ttools/alias.cx\t")) fail("xfail-row", rs);
+        free(rs); np_free(&r);
+    }
+    write_text(expected, "tools/alias.cx\tknown-debt\tdiagnostic-does-not-match\t诊断漂移\n");
+    {
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("fail-diag", "");
+        char res[4400]; if (cx_fmt(res, sizeof res, "%s/results.tsv", outp)) die("res");
+        size_t rn; char *rs = cx_read(res, &rn);
+        if (!rs || !strstr(rs, "FAIL\ttools/alias.cx\t")) fail("fail-row", rs);
+        free(rs); np_free(&r);
+    }
+    write_text(expected, "");
+    {
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("fail-empty-exp", "");
+        char res[4400]; if (cx_fmt(res, sizeof res, "%s/results.tsv", outp)) die("res");
+        size_t rn; char *rs = cx_read(res, &rn);
+        if (!rs || !strstr(rs, "FAIL\ttools/alias.cx\t")) fail("fail-empty-row", rs);
+        free(rs); np_free(&r);
+    }
+    write_text(expected, "tools/alias.cx\tunknown-category\tx\t类别漂移\n");
+    {
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("bad-cat", "");
+        if (!access(outp, F_OK)) fail("bad-cat-out", "");
+        np_free(&r);
+    }
+    write_text(expected, "");
+    {
+        char alias[4400];
+        if (cx_fmt(alias, sizeof alias, "%s/tools/alias.cx", root)) die("a");
+        write_text(alias, "int restored(void) { return 0; }\n");
+    }
+
+    /* growth beyond old capacity */
+    for (int i = 0; i < 8 * 73 + 1; i++) {
+        char p[4400];
+        if (cx_fmt(p, sizeof p, "%s/tools/growth-%04d.cx", root, i)) die("g");
+        write_text(p, "int growth(void) { return 0; }\n");
+    }
+    {
+        char *gav[] = {"git", "add", "tools", 0};
+        git_check(root, gav);
+    }
+    APPROVE();
+    int grown = 0;
+    {
+        char *ex[] = {"--shards", root};
+        np_result r = {0};
+        if (call_consumer(cmd_base, 1, ex, 2, harness, &r) || r.rc) fail("grown", r.err);
+        grown = atoi(r.out ? r.out : "0");
+        np_free(&r);
+    }
+    {
+        /* Avoid -z: np_run stdout is C-string and truncates at NUL. Paths here are TSV-safe. */
+        char *gav[] = {"git", "ls-files", "-s", "--", "tools", 0};
+        size_t on; char *o = git_out(root, gav, &on);
+        int indexed = 0;
+        char *line = o;
+        while (line < o + on) {
+            char *nl = memchr(line, '\n', (size_t)(o + on - line));
+            size_t len = nl ? (size_t)(nl - line) : (size_t)(o + on - line);
+            if (len) {
+                char *tab = memchr(line, '\t', len);
+                if (tab) {
+                    const char *path = tab + 1;
+                    size_t pl = (size_t)(line + len - path);
+                    if (pl >= 3 && !memcmp(path + pl - 3, ".cx", 3)) indexed++;
+                }
+            }
+            if (!nl) break;
+            line = nl + 1;
+        }
+        free(o);
+        if (grown != (indexed + 7) / 8) {
+            char msg[64];
+            if (tx_snprintf(msg, sizeof msg, "grown=%d", grown) < 0) die("fmt");
+            fail("grown-count", msg);
+        }
+    }
+    /* drop last batch line */
+    {
+        size_t bn; char *bs = cx_read(batches, &bn);
+        if (!bs || !bn) die("b");
+        size_t cut = bn;
+        if (bs[bn - 1] == '\n') {
+            size_t i = bn - 1;
+            while (i > 0 && bs[i - 1] != '\n') i--;
+            cut = i;
+        }
+        if (sy_write_atomic(batches, bs, (int64_t)cut, 0644)) die("cut");
+        free(bs);
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("missing-shard", "");
+        if (!r.err || !strstr(r.err, "REFUSE missing registered shard")) fail("missing-msg", r.err);
+        np_free(&r);
+    }
+
+    /* unsupported / unmerged index modes */
+    {
+        char *gav[] = {"git", "rev-parse", ":tools/source-000.cx", 0};
+        size_t on; char *blob = git_out(root, gav, &on);
+        while (on && (blob[on - 1] == '\n' || blob[on - 1] == '\r')) blob[--on] = 0;
+        char info[256];
+        if (tx_snprintf(info, sizeof info, "160000,%s,tools/unsupported.cx", blob) < 0) die("info");
+        char *uav[] = {"git", "update-index", "--add", "--cacheinfo", info, 0};
+        git_check(root, uav);
+        sequence++;
+        char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        char *ex[] = {root, outp, "0"};
+        np_result r = {0};
+        int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("unsupported", "");
+        if (!r.err || !strstr(r.err, "unsupported source index mode")) fail("unsupported-msg", r.err);
+        np_free(&r);
+        char *rav[] = {"git", "update-index", "--force-remove", "tools/unsupported.cx", 0};
+        git_check(root, rav);
+
+        /* unmerged via index-info */
+        char line[256];
+        if (tx_snprintf(line, sizeof line, "100644 %s 1\ttools/unmerged.cx\n", blob) < 0) die("u");
+        /* feed via temp file + git update-index --index-info */
+        char idxin[4400];
+        if (cx_fmt(idxin, sizeof idxin, "%s/index-info.txt", root)) die("idxin");
+        write_text(idxin, line);
+        char *cmd[] = {"/bin/sh", "-c", "git update-index --index-info < index-info.txt", 0};
+        git_check(root, cmd);
+        sequence++;
+        if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+        err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+        if (!err && !r.rc) fail("unmerged", "");
+        if (!r.err || !strstr(r.err, "unmerged source index")) fail("unmerged-msg", r.err);
+        np_free(&r);
+        git_check(root, rav);
+        /* fix force-remove path */
+        char *rav2[] = {"git", "update-index", "--force-remove", "tools/unmerged.cx", 0};
+        git_check(root, rav2);
+        free(blob);
+    }
+
+    /* TSV-illegal names */
+    {
+        const char *names[] = {"tools/tab\t.cx", "tools/line\n.cx"};
+        for (int i = 0; i < 2; i++) {
+            char p[4400];
+            if (cx_fmt(p, sizeof p, "%s/%s", root, names[i])) die("n");
+            write_text(p, "int invalid_name(void) { return 0; }\n");
+            char *gav[] = {"git", "add", (char *)names[i], 0};
+            git_check(root, gav);
+            sequence++;
+            char outp[4400]; if (cx_fmt(outp, sizeof outp, "%s/result-%d", root, sequence)) die("out");
+            char *ex[] = {root, outp, "0"};
+            np_result r = {0};
+            int err = call_consumer(cmd_base, 1, ex, 3, harness, &r);
+            if (!err && !r.rc) fail("badname", "");
+            if (!r.err || !strstr(r.err, "source name cannot be represented in TSV"))
+                fail("badname-msg", r.err);
+            np_free(&r);
+            char *rav[] = {"git", "rm", "-q", "-f", (char *)names[i], 0};
+            git_check(root, rav);
+        }
+    }
+
+    free(before);
+    free(good);
+    free(good_batches);
+    printf("TOOLS_COMPILE_BOUNDARIES\tPASS\n");
+    return 0;
+}
