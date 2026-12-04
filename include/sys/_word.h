@@ -16,4 +16,13 @@ _Static_assert(sizeof(__u_word) == 8 && sizeof(__u_word) == sizeof(void *), "__u
 #define __u_word long
 #define __u_uword unsigned long
 #endif
+/* RT-FN: linkage of a carried runtime function that the split -run route keeps once per program.
+ * Only a unit object of that route defines RT_FN (cx/driver/runsplit.cx): its RT_UNIT unit supplies the
+ * definition, its RT_EXTERN units only declare it. Everywhere else, the multi-source -o route with its
+ * RT_UNIT/RT_EXTERN data switch included, the function stays static and the bytes are unchanged. */
+#if defined(RT_FN) && defined(RT_UNIT)
+#define __UNISA_LIBC_LINKAGE
+#else
+#define __UNISA_LIBC_LINKAGE static
+#endif
 #endif

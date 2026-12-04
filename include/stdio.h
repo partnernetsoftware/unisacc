@@ -41,12 +41,16 @@ typedef struct { __u_word __u_pos; int __u_count; unsigned int __u_wch; } fpos_t
 static __u_word _u_digits();
 
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_fd
-static int _unisa_fd(FILE *__u_f) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int _unisa_fd(FILE *__u_f);
+#else
+__UNISA_LIBC_LINKAGE int _unisa_fd(FILE *__u_f) {
     __u_word __u_v;
     __u_v = (__u_word)__u_f;
     if (__u_v >= _UNISA_STDIO_BASE) return (int)(__u_v - _UNISA_STDIO_BASE);
     return (int)__u_v;
 }
+#endif
 #endif
 
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_len
@@ -73,7 +77,10 @@ static char _unisa_ch;
    [R13-0 #06 / N15] */
 #include <sys/_exit.h>
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_slot
-static int _u_st_slot(FILE *__u_f) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int _u_st_slot(FILE *__u_f);
+#else
+__UNISA_LIBC_LINKAGE int _u_st_slot(FILE *__u_f) {
     int __u_fd; int __u_i;
     __u_fd = _unisa_fd(__u_f);
     __u_i = 0;
@@ -88,6 +95,7 @@ static int _u_st_slot(FILE *__u_f) {
     _u_st_bpos[__u_i] = 0; _u_st_blen[__u_i] = 0; _u_st_wlen[__u_i] = 0; _u_st_ro[__u_i] = 0;
     return __u_i;
 }
+#endif
 #endif
 /* SPEED-17: stdout is buffered through its slot (fd 1 is a slot like any fopen stream).  Mode, once
    probed: 1 = full (stdout not a terminal), 2 = line (a terminal: flushed at each newline and
@@ -247,7 +255,10 @@ static int feof(FILE *__u_f) {
 }
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_ferror
-static int ferror(FILE *__u_f) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int ferror(FILE *__u_f);
+#else
+__UNISA_LIBC_LINKAGE int ferror(FILE *__u_f) {
     int __u_i; int __u_fd;
     __u_fd = _unisa_fd(__u_f);
     if (__u_fd >= 0 && __u_fd <= 2) return _u_st_serr[__u_fd];
@@ -255,6 +266,7 @@ static int ferror(FILE *__u_f) {
     if (__u_i < 0) return 0;
     return _u_st_err[__u_i];
 }
+#endif
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_clearerr
 static void clearerr(FILE *__u_f) {

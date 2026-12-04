@@ -15,7 +15,10 @@ char **environ;
 #endif
 static char *_unisa_envv[4096];
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_environ_init
-__attribute__((constructor)) static void _unisa_environ_init(void) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _unisa_environ_init(void);   /* RT-FN: the RT_UNIT unit's constructor fills environ once */
+#else
+__attribute__((constructor)) __UNISA_LIBC_LINKAGE void _unisa_environ_init(void) {
     int __u_k; int __u_n;
     if (_unisa_env) return;                 /* another unit's constructor already filled it */
 #if defined(_WIN32) && !defined(_UNISA_NO_HOSTCALL)
@@ -40,5 +43,6 @@ __attribute__((constructor)) static void _unisa_environ_init(void) {
     _unisa_envv[__u_n] = 0;
     _unisa_env = _unisa_envv;
 }
+#endif
 #endif
 #endif

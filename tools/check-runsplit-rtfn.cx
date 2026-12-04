@@ -1,0 +1,132 @@
+/* tools/check-runsplit-rtfn.cx -- the split -run route keeps one copy of the carried runtime functions (RT-FN).
+ *   sh ./unisacc.com tools/check-runsplit-rtfn.cx --          (product: $UNISACC_COM, default ./unisacc.com)
+ * Fixture: a root and a local module up.a; the module registers an atexit handler and reads the environment,
+ * the root leaves unflushed stdout bytes and returns 7.
+ *   run         UNISACC_RUN_SPLIT=1: rc 7, stdout "env=yes\ntailbye\n" (handler, flush and environ are shared)
+ *   plain-eq    UNISACC_RUN_SPLIT=0 gives the same exit code, stdout and stderr
+ *   no-fallback the same run with UNISACC_RUN_SPLIT_WHY=1 prints no RUN_SPLIT_WHY line (the units did link)
+ *   one-def     over the unit objects of the cache: each of exit, atexit, write, ferror, _unisa_environ_init,
+ *               _unisa_fd, _u_st_slot, _u_st_raw, _u_st_wflush, _u_st_flushall is defined in at most one
+ *               object, exit in exactly one, and there are at least 3 objects
+ * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_RUNSPLIT_RTFN<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use cxlib.netpack
+
+static char rq_root[4096], rq_work[4096], rq_prod[4200], rq_src[4300];
+static int rq_elf, rq_pass, rq_fail;
+static const char *rq_names[10] = { "exit", "atexit", "write", "ferror", "_unisa_environ_init", "_unisa_fd", "_u_st_slot", "_u_st_raw", "_u_st_wflush", "_u_st_flushall" };
+static int rq_defs[10];
+
+static void rq_note(int ok, const char *name, const char *detail) {
+    printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? detail : "-");
+    if (ok) rq_pass++; else rq_fail++;
+}
+static void rq_die(const char *m) { fprintf(stderr, "check-runsplit-rtfn: REFUSE %s\n", m); exit(2); }
+static void rq_put(const char *rel, const char *s) {
+    char p[4400];
+    tx_snprintf(p, sizeof p, "%s/%s", rq_work, rel);
+    if (sy_write_file(p, s, tx_len(s, 1L << 20), 0644)) rq_die(p);
+}
+static int rq_run(const char *tag, const char *split, int why_on, np_result *r) {
+    char *av[5]; const char *env[8]; char why[512]; static char c1[4400], c2[4400]; int k = 0, ek = 0;
+    if (!rq_elf) av[k++] = "sh";
+    av[k++] = rq_prod; av[k++] = rq_src; av[k++] = "--"; av[k] = 0;
+    tx_snprintf(c1, sizeof c1, "UNISACC_CACHE_DIR=%s/%s", rq_work, tag);
+    tx_snprintf(c2, sizeof c2, "DEV_PRODUCT_CACHE=%s/%s", rq_work, tag);
+    env[ek++] = c1; env[ek++] = c2; env[ek++] = "UNISA_CONTAINER="; env[ek++] = split; env[ek++] = "RTFN_X=yes";
+    if (why_on) env[ek++] = "UNISACC_RUN_SPLIT_WHY=1";
+    env[ek] = 0;
+    return np_run(av, rq_work, (char *const *)env, 50, r, why, sizeof why);
+}
+static unsigned long rq_le(const unsigned char *p, int n) { unsigned long v = 0; int i; for (i = n - 1; i >= 0; i--) v = (v << 8) | p[i]; return v; }
+/* add to rq_defs the names this ELF64 relocatable defines; 0 when it is one */
+static int rq_scan(const unsigned char *b, long n) {
+    unsigned long shoff, shent, shnum, i;
+    if (n < 64 || b[0] != 127 || b[1] != 'E' || b[4] != 2) return 1;
+    shoff = rq_le(b + 40, 8); shent = rq_le(b + 58, 2); shnum = rq_le(b + 60, 2);
+    if (shent < 64 || shoff + shent * shnum > (unsigned long)n) return 1;
+    for (i = 0; i < shnum; i++) {
+        const unsigned char *sh = b + shoff + i * shent, *st; unsigned long off, sz, link, soff, ssz, k;
+        if (rq_le(sh + 4, 4) != 2) continue;
+        off = rq_le(sh + 24, 8); sz = rq_le(sh + 32, 8); link = rq_le(sh + 40, 4);
+        if (link >= shnum || off + sz > (unsigned long)n) return 1;
+        st = b + shoff + link * shent; soff = rq_le(st + 24, 8); ssz = rq_le(st + 32, 8);
+        if (soff + ssz > (unsigned long)n) return 1;
+        for (k = 0; k + 24 <= sz; k += 24) {
+            const unsigned char *sy = b + off + k; unsigned long nm = rq_le(sy, 4); int j;
+            if (rq_le(sy + 6, 2) == 0 || nm >= ssz) continue;
+            for (j = 0; j < 10; j++) {
+                long l = tx_len(rq_names[j], 64);
+                if (nm + l < ssz && !memcmp(b + soff + nm, rq_names[j], (size_t)l) && b[soff + nm + l] == 0) rq_defs[j]++;
+            }
+        }
+    }
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    char p[4300], l1[4300], l2[4300], det[256], d[4400]; const char *e, *td; np_result a = {0}, b = {0}; int t, j, objs = 0, bad = 0, many = 0;
+    const char *want = "env=yes\ntailbye\n"; DIR *dp; struct dirent *de;
+    (void)argv;
+    if (argc != 1) rq_die("usage: check-runsplit-rtfn.cx --");
+    if (!getcwd(rq_root, sizeof rq_root)) rq_die("getcwd");
+    e = sy_env("UNISACC_COM");
+    tx_snprintf(p, sizeof p, "%s/unisacc.com", rq_root);
+    if (!realpath(e && e[0] ? e : p, rq_prod)) rq_die("product path");
+    { unsigned char *mg = 0; int64_t n = 0;
+      if (sy_read_file(rq_prod, &mg, &n, 1L << 26) || !mg) rq_die("read product");
+      rq_elf = n > 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F';
+      mm_free(mg); }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "check-runsplit-rtfn-", rq_work, (int)sizeof rq_work)) rq_die("mkdtemp");
+    tx_snprintf(p, sizeof p, "%s/up", rq_work);
+    if (sy_mkdir_all(p, 0700)) rq_die("mkdir");
+    tx_snprintf(l1, sizeof l1, "%s/cx", rq_root); tx_snprintf(l2, sizeof l2, "%s/cx", rq_work);
+    if (symlink(l1, l2)) rq_die("symlink cx");
+    rq_put("cxroot.tsv", "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\n");
+    tx_snprintf(rq_src, sizeof rq_src, "%s/r.cx", rq_work);
+    rq_put("r.cx", "#pragma cx use sys.io\n#pragma cx use up.a\n"
+                   "int main(void) { const char *v; if (pa_reg()) return 3; v = pa_env(\"RTFN_X\"); printf(\"env=%s\\n\", v ? v : \"(null)\"); printf(\"tail\"); return 7; }\n");
+    rq_put("up/a.cx", "#pragma cx module a\nstatic void pa_bye(void) { printf(\"bye\\n\"); }\n"
+                      "int pa_reg(void) { return atexit(pa_bye); }\nconst char *pa_env(const char *k) { return getenv(k); }\n");
+
+    t = rq_run("cs", "UNISACC_RUN_SPLIT=1", 0, &a);
+    tx_snprintf(det, sizeof det, "rc=%d(want 7) out=%ld(want %ld) err=%ld", a.rc, (long)a.outn, tx_len(want, 64), (long)a.errn);
+    rq_note(!t && a.rc == 7 && a.outn == tx_len(want, 64) && !memcmp(a.out, want, (size_t)a.outn), "run", det);
+    t = rq_run("cn", "UNISACC_RUN_SPLIT=0", 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d out=%ld/%ld err=%ld/%ld", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn);
+    rq_note(!t && a.rc == b.rc && a.outn == b.outn && (!a.outn || !memcmp(a.out, b.out, (size_t)a.outn)) && a.errn == b.errn && (!a.errn || !memcmp(a.err, b.err, (size_t)a.errn)), "plain-eq", det);
+    np_free(&a); np_free(&b);
+    /* the split route reports why it gave up (UNISACC_RUN_SPLIT_WHY=1); a fallback to the whole build passes "run" too */
+    t = rq_run("cs", "UNISACC_RUN_SPLIT=1", 1, &a);
+    { long i, hit = 0; for (i = 0; i + 13 <= (long)a.errn; i++) if (!memcmp(a.err + i, "RUN_SPLIT_WHY", 13)) hit++;
+      tx_snprintf(det, sizeof det, "rc=%d why-lines=%ld", a.rc, hit);
+      rq_note(!t && a.rc == 7 && !hit, "no-fallback", det); }
+    np_free(&a);
+
+    tx_snprintf(d, sizeof d, "%s/cs/unitobj", rq_work);
+    dp = opendir(d);
+    while (dp && (de = readdir(dp)) != 0) {
+        long l = tx_len(de->d_name, 256); unsigned char *ob = 0; int64_t on = 0;
+        if (l <= 3 || tx_cmp(de->d_name + l - 3, 3, ".uo", 3)) continue;
+        tx_snprintf(p, sizeof p, "%s/%s", d, de->d_name);
+        long eo = 0;   /* the cache record (cx/driver/unitobj.cx) carries a short header before the ELF image */
+        if (sy_read_file(p, &ob, &on, 1L << 26) || !ob) { bad++; objs++; continue; }
+        while (eo + 4 < on && eo < 512 && !(ob[eo] == 127 && ob[eo + 1] == 69 && ob[eo + 2] == 76 && ob[eo + 3] == 70)) eo++;
+        if (rq_scan(ob + eo, (long)on - eo)) bad++;
+        objs++;
+        mm_free(ob);
+    }
+    if (dp) closedir(dp);
+    for (j = 0; j < 10; j++) if (rq_defs[j] > 1) many++;
+    tx_snprintf(det, sizeof det, "objects=%d unreadable=%d exit-defs=%d names-defined-twice=%d", objs, bad, rq_defs[0], many);
+    rq_note(objs >= 3 && !bad && rq_defs[0] == 1 && !many, "one-def", det);
+    printf("CHECK_RUNSPLIT_RTFN\tpass=%d\tfail=%d\n", rq_pass, rq_fail);
+    return rq_fail ? 1 : 0;
+}

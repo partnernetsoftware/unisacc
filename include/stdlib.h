@@ -987,12 +987,16 @@ static void *bsearch(const void *__u_key, const void *__u_v, __u_word __u_n, __u
    also where a return from main ends up, since the entry stub calls `exit`
    whenever this header defined one.  Thirty-two is C's minimum (7.20.4.2). */
 #if !__UNISA_FTRIM_LIBC || __UN_atexit
-static int atexit(void (*__u_fn)(void)) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int atexit(void (*__u_fn)(void));
+#else
+__UNISA_LIBC_LINKAGE int atexit(void (*__u_fn)(void)) {
     if (_unisa_natexit >= 32) return 0 - 1;
     _unisa_atexit[_unisa_natexit] = __u_fn;
     _unisa_natexit = _unisa_natexit + 1;
     return 0;
 }
+#endif
 #endif
 
 /* The environment is where a Unix kernel leaves it: after argv's NULL.
