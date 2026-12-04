@@ -2859,6 +2859,29 @@ static char *pc_zbuf_concat(char *a, long *an, char *b, long bn) {
     return nb;
 }
 
+/* First rejecting derived table or generator of this run, carried to the PRECOMMIT_GATE_FAIL line
+   (table=, generator=, detail=) so the integrator need not rerun the gates blind. */
+static char pc_dg_table[96], pc_dg_gen[96], pc_dg_detail[200];
+static void pc_dg_note(const char *table, long tl, const char *gen, long gl, const char *detail, long dl) {
+    if (pc_dg_gen[0] || gl <= 0) return;
+    if (tl > 95) tl = 95;
+    if (gl > 95) gl = 95;
+    if (dl > 199) dl = 199;
+    mm_copy(pc_dg_table, sizeof pc_dg_table, table, (size_t)tl); pc_dg_table[tl] = 0;
+    mm_copy(pc_dg_gen, sizeof pc_dg_gen, gen, (size_t)gl); pc_dg_gen[gl] = 0;
+    mm_copy(pc_dg_detail, sizeof pc_dg_detail, detail, (size_t)dl); pc_dg_detail[dl] = 0;
+    for (long i = 0; i < dl; i++) if (pc_dg_detail[i] == '\t' || pc_dg_detail[i] == '\n' || pc_dg_detail[i] == '\r') pc_dg_detail[i] = ' ';
+    for (long i = 0; i < tl; i++) if (pc_dg_table[i] == '\t' || pc_dg_table[i] == ' ') pc_dg_table[i] = ',';
+}
+
+/* GEN_CHECK<TAB>name<TAB>DIFF|ERROR<TAB>ms<TAB>detail: generator=name, table=- (gen-all does not know the table), detail=field 4. */
+static void pc_dg_note_genall(const char *row, long rl) {
+    long no, nl, do_, dl;
+    if (tx_field(row, rl, '\t', 1, &no, &nl) || nl <= 0) return;
+    if (tx_field(row, rl, '\t', 4, &do_, &dl)) { do_ = 0; dl = 0; }
+    pc_dg_note("-", 1, row + no, nl, row + do_, dl);
+}
+
 static int dg_genall_gate(const char *wt, const char *allz, long alln, const char *adz, long adn, int lane) {
     char gp[1200], only_list[512], scmd[2048];
     long pa = 0, gon = 0;
@@ -3011,6 +3034,7 @@ static int dg_genall_gate(const char *wt, const char *allz, long alln, const cha
                     long cp = l < 399 ? l : 399;
                     mm_copy(line, sizeof line, gout + ga, (size_t)cp);
                     line[cp] = 0;
+                    pc_dg_note_genall(gout + ga, l);
                     sy_eprintf("precommit: BLOCKED product-table-drift %s\n", line);
                     blocked++;
                 } else if (tx_find(gout + ga, l, "\tERROR\t", 7) >= 0) {
@@ -3020,6 +3044,7 @@ static int dg_genall_gate(const char *wt, const char *allz, long alln, const cha
                     const char *base_td = (td && td[0] == '/') ? td : "/tmp";
                     mm_copy(line, sizeof line, gout + ga, (size_t)cp);
                     line[cp] = 0;
+                    pc_dg_note_genall(gout + ga, l);
                     sy_eprintf("precommit: GEN_ALL_GATE_ERROR %s\n", line);
                     if (!cx_fmt(lp, sizeof lp, "%s/gen-all-gate-errors.log", base_td) &&
                         !cx_fmt(lrec, sizeof lrec, "GEN_ALL_GATE_ERROR\t%s\n", line)) {
@@ -3408,7 +3433,7 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
     char *db = 0, *allz = 0, *adz = 0, *dout = 0;
     long alln = 0, adn = 0, don = 0, at = 0;
     enum { DERIVE_SEL_MAX = 32, DERIVE_NAME_CAP = 64 };
-    char names[DERIVE_SEL_MAX][DERIVE_NAME_CAP], outs[DERIVE_SEL_MAX][512];
+    char names[DERIVE_SEL_MAX][DERIVE_NAME_CAP], outs[DERIVE_SEL_MAX][512], gens[DERIVE_SEL_MAX][128];
     char only[DERIVE_SEL_MAX * DERIVE_NAME_CAP], nowr[DERIVE_SEL_MAX];
     char defer_only[340] = "";
     int nsel = 0, blocked = 0, is_w_branch = 0, lane = 0;
@@ -3639,6 +3664,14 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
                     }
                     mm_copy(names[nsel], sizeof names[nsel], nm, (size_t)l0 + 1);
                     mm_copy(outs[nsel], sizeof outs[nsel], outl, (size_t)l4 + 1);
+                    {
+                        long og, lg;
+                        gens[nsel][0] = 0;
+                        if (!tx_field(db + at, l, '\t', 1, &og, &lg) && lg > 0 && lg < (long)sizeof gens[nsel]) {
+                            mm_copy(gens[nsel], sizeof gens[nsel], db + at + og, (size_t)lg);
+                            gens[nsel][lg] = 0;
+                        }
+                    }
                     nowr[nsel] = (char)no_writer;
                     nsel++;
                 }
@@ -3761,6 +3794,11 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
             } else {
                 sy_eprintf("precommit: BLOCKED derived-table-check-failed name=%s status=%s (run: sh ./unisacc.com tools/derive.cx -- --write --only %s)\n",
                     names[i], saw ? st : "MISSING", names[i]);
+            }
+            {
+                char dd[200];
+                (void)cx_fmt(dd, sizeof dd, "status=%s outputs=%s", saw ? st : "MISSING", outs[i]);
+                pc_dg_note(names[i], tx_len(names[i], DERIVE_NAME_CAP), gens[i][0] ? gens[i] : "-", gens[i][0] ? tx_len(gens[i], 128) : 1, dd, tx_len(dd, sizeof dd));
             }
             blocked++;
         } else {
@@ -3991,7 +4029,10 @@ static void pc_mark_block(const char *gate, const char *reason) {
 static void pc_emit_gate_fail(void) {
     const char *g = pc_blk_gate[0] ? pc_blk_gate : "precommit";
     const char *r = pc_blk_reason[0] ? pc_blk_reason : "blocked";
-    sy_eprintf("PRECOMMIT_GATE_FAIL\tgate=%s\treason=%s\n", g, r);
+    if (pc_dg_gen[0] && tx_eqz(g, "derive"))
+        sy_eprintf("PRECOMMIT_GATE_FAIL\tgate=%s\treason=%s\ttable=%s\tgenerator=%s\tdetail=%s\n", g, r, pc_dg_table, pc_dg_gen, pc_dg_detail);
+    else
+        sy_eprintf("PRECOMMIT_GATE_FAIL\tgate=%s\treason=%s\n", g, r);
     if (tx_eqz(g, "ratchets") || tx_eqz(g, "lint")) {
         sy_eprintf("precommit: this commit takes cx files over a ratchet (traditional C back in). Use cx/sys, cx/mem, cx/text\n"
                    "  (sy_*/mm_*/tx_*), put platform differences in L0 or tables, and see prd.md 能力速查; run tools/ratchets.cx.\n");
