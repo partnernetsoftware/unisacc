@@ -1,11 +1,12 @@
-#pragma unisa module tls13
-#pragma unisa use sha256
-#pragma unisa use hkdf
-#pragma unisa use ct
-#pragma unisa use x25519
-#pragma unisa use x509
-#pragma unisa use p256
-#pragma unisa use rsa
+#pragma cx module tls13
+#pragma cx use sha256
+#pragma cx use hkdf
+#pragma cx use ct
+#pragma cx use x25519
+#pragma cx use x509
+#pragma cx use p256
+#pragma cx use bn
+#pragma cx use rsa
 /* crypto/tls13 -- the TLS 1.3 (RFC 8446) client handshake above the record layer: the key schedule,
    the transcript hash, the handshake messages a client builds or checks, and the client state machine.
 
@@ -30,7 +31,8 @@
 // ENOSYS: refusal contract documented in this comment
      cs_tls13_keylen(suite)                   the AEAD key length, or -ENOSYS for a suite not implemented
 
-     cs_tls13_client_hello(out, cap, random32, keyshare32, sni, snilen)
+     cs_tls13_client_hello(out, cap, random32, keyshare32, sni, snilen)      x25519 key share
+     cs_tls13_client_hello_ks(out, cap, random32, group, ks, kslen, sni, snilen)
                                               the ClientHello this module's client sends, or a negative
                                               error; returns the message length including the 4-byte header
      cs_tls13_parse_server_hello(body, n, sh) / cs_tls13_parse_ee(body, n, &alpn, &alpnlen)
@@ -51,7 +53,7 @@
      cs_tls13_client_finished(c, out32)       the client's Finished verify_data, once CONNECTED
 
    What this is not: no PSK or 0-RTT resumption, no client certificates, no HelloRetryRequest second round
-   beyond x25519, no P-256/P-384 key exchange (the reader would need a matching ECDH) and no SHA-384
+   x25519 and secp256r1 key exchange; no P-384/P-521 key exchange and no SHA-384
    suites, because the key schedule here is SHA-256 throughout.  A suite this module cannot protect data
    with is refused at ServerHello time instead of being negotiated and then failing to encrypt. */
 
@@ -222,7 +224,7 @@ long cs_tls13_message(const unsigned char *p, long avail) {
 
      server_name          the SNI, host_name type
      supported_groups     x25519, secp256r1, secp384r1, secp521r1, the ffdhe groups
-     key_share            x25519 only: this module has no other group's key exchange
+     key_share            x25519 on the first flight; secp256r1 when a HelloRetryRequest asks for it
      supported_versions   0x0304 only
      signature_algorithms ecdsa_secp256r1_sha256, the RSA PSS and PKCS#1 schemes, then the older ones
 
@@ -254,15 +256,19 @@ static long cs_tls13_ext(unsigned char *p, long type, long len) {
     return 2 + cs_tls13_put16(p + 2, len);
 }
 
-long cs_tls13_client_hello(unsigned char *out, long cap, const unsigned char random[32],
-                           const unsigned char keyshare[32], const char *sni, long snilen) {
+/* The ClientHello with one key share.  group is 0x001d (x25519, 32-byte key) or 0x0017 (secp256r1,
+   65-byte uncompressed point); kslen must match.  The supported_groups extension already lists both,
+   so only the share changes between the first flight and a retry. */
+long cs_tls13_client_hello_ks(unsigned char *out, long cap, const unsigned char random[32], int group,
+                              const unsigned char *keyshare, long kslen, const char *sni, long snilen) {
     static const unsigned char suites[4] = {0x13, 0x01, 0x13, 0x03};
     long extlen, body, n, i;
     if (!out || !random || !keyshare || !sni) return -EINVAL;
+    if (!((group == 0x001d && kslen == 32) || (group == 0x0017 && kslen == 65))) return -EINVAL;
     if (snilen <= 0 || snilen > 255) return -EINVAL;       /* a host name, not an empty string */
     extlen = 4 + 2 + 3 + snilen                            /* server_name */
            + 4 + 2 + 18                                    /* supported_groups */
-           + 4 + 2 + 4 + 32                                /* key_share */
+           + 4 + 2 + 2 + 2 + kslen                          /* key_share */
            + 4 + 3                                         /* supported_versions */
            + 4 + 2 + 30;                                   /* signature_algorithms */
     body = 2 + 32 + 1 + 2 + 4 + 1 + 1 + 2 + extlen;
@@ -291,11 +297,11 @@ long cs_tls13_client_hello(unsigned char *out, long cap, const unsigned char ran
     n += cs_tls13_put16(out + n, 18);
     for (i = 0; i < 18; i++) out[n++] = cs_tls13_groups[i];
 
-    n += cs_tls13_ext(out + n, 0x0033, 2 + 4 + 32);        /* key_share */
-    n += cs_tls13_put16(out + n, 4 + 32);                  /* the list length */
-    n += cs_tls13_put16(out + n, 0x001d);                  /* x25519 */
-    n += cs_tls13_put16(out + n, 32);
-    for (i = 0; i < 32; i++) out[n++] = keyshare[i];
+    n += cs_tls13_ext(out + n, 0x0033, 2 + 2 + 2 + kslen); /* key_share */
+    n += cs_tls13_put16(out + n, 2 + 2 + kslen);           /* the list length */
+    n += cs_tls13_put16(out + n, group);
+    n += cs_tls13_put16(out + n, kslen);
+    for (i = 0; i < kslen; i++) out[n++] = keyshare[i];
 
     n += cs_tls13_ext(out + n, 0x002b, 3);                 /* supported_versions */
     out[n++] = 2;
@@ -307,9 +313,15 @@ long cs_tls13_client_hello(unsigned char *out, long cap, const unsigned char ran
     return n;
 }
 
+/* The x25519-only form kept for callers and fixtures that predate the secp256r1 retry. */
+long cs_tls13_client_hello(unsigned char *out, long cap, const unsigned char random[32],
+                           const unsigned char keyshare[32], const char *sni, long snilen) {
+    return cs_tls13_client_hello_ks(out, cap, random, 0x001d, keyshare, 32, sni, snilen);
+}
+
 /* ---- ServerHello, EncryptedExtensions, Certificate, CertificateVerify ----------------------- */
 
-/* The HelloRetryRequest is a ServerHello whose random is this constant (RFC 8446 §4.1.3). */
+/* The HelloRetryRequest is a ServerHello whose random is this constant (RFC 8446 sec.4.1.3). */
 static const unsigned char cs_tls13_hrr_random[32] = {
     0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c};
@@ -488,7 +500,7 @@ int cs_tls13_parse_cert_verify(const unsigned char *body, long n, cs_tls13_cv *c
     return 0;
 }
 
-/* The signed content of a CertificateVerify (RFC 8446 §4.4.3):
+/* The signed content of a CertificateVerify (RFC 8446 sec.4.4.3):
         64 * 0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || Transcript-Hash
    hashed once more with the signature's hash, which for all three algorithms here is SHA-256. */
 static const char cs_tls13_cv_context[33] = {
@@ -554,7 +566,11 @@ typedef struct {
     long now;                              /* seconds since the epoch, for the certificate dates */
     const char *sni;                       /* NUL-terminated, owned by the caller */
     long snilen;
+    int group;                             /* group of the key share in flight */
+    int retry_group;                       /* the group a HelloRetryRequest asked for */
     unsigned char priv[32], pub[32], shared[32], random[32];
+    unsigned char ppriv[32], ppub[65];     /* secp256r1 scalar and SEC1 uncompressed point */
+    cs_p256_t p256;
     cs_tls13_transcript tr;
     unsigned char hs_secret[32], master[32];
     unsigned char c_hs[32], s_hs[32], c_ap[32], s_ap[32];
@@ -572,6 +588,60 @@ static int cs_tls13_failed(cs_tls13_client *c, int rc) {
 
 static const unsigned char cs_tls13_zero[32] = {0};
 
+/* secp256r1 base point, SEC1 uncompressed: 0x04 || Gx || Gy. */
+static const unsigned char cs_tls13_p256_g[65] = {
+    0x04,
+    0x6b,0x17,0xd1,0xf2,0xe1,0x2c,0x42,0x47,0xf8,0xbc,0xe6,0xe5,0x63,0xa4,0x40,0xf2,
+    0x77,0x03,0x7d,0x81,0x2d,0xeb,0x33,0xa0,0xf4,0xa1,0x39,0x45,0xd8,0x98,0xc2,0x96,
+    0x4f,0xe3,0x42,0xe2,0xfe,0x1a,0x7f,0x9b,0x8e,0xe7,0xeb,0x4a,0x7c,0x0f,0x9e,0x16,
+    0x2b,0xce,0x33,0x57,0x6b,0x31,0x5e,0xce,0xcb,0xb6,0x40,0x68,0x37,0xbf,0x51,0xf5};
+
+/* Reduce a 32-byte seed to a scalar in [1, n-1].  A single conditional subtraction is enough because
+   the input is below 2^256 and n > 2^255. */
+static int cs_tls13_scalar(const cs_p256_t *ctx, const unsigned char seed[32], cs_bn *k) {
+    if (cs_bn_from_bytes(k, seed, 32)) return -EINVAL;
+    if (cs_bn_cmp(k, &ctx->n) >= 0) cs_bn_sub(k, k, &ctx->n);
+    if (cs_bn_is_zero(k)) {
+        int i;
+        for (i = 0; i < BN_LIMBS; i++) k->v[i] = 0;
+        k->v[0] = 1;
+        k->n = 1;
+    }
+    return 0;
+}
+
+/* Ephemeral secp256r1 key from the caller's 32-byte seed: the scalar stays in ppriv, the public point
+   in ppub.  The ladder in crypto.p256 is not constant time (its other caller is ECDSA verification,
+   where the scalar is public), so this path is correct before a real peer but not side-channel
+   hardened; a constant-time ladder is the follow-up. */
+static int cs_tls13_p256_key(cs_tls13_client *c, const unsigned char seed[32]) {
+    cs_bn k;
+    cs_p256_pt g, q;
+    int r;
+    if ((r = cs_p256_init(&c->p256))) return r;
+    if ((r = cs_tls13_scalar(&c->p256, seed, &k))) return r;
+    if ((r = cs_p256_point_parse(&c->p256, cs_tls13_p256_g, 65, &g))) return r;
+    if ((r = cs_p256_point_mul(&c->p256, &k, &g, &q))) return r;
+    c->ppub[0] = 0x04;                              /* SEC1 uncompressed */
+    if ((r = cs_p256_point_xy(&c->p256, c->ppub + 1, &q))) return r;
+    if (cs_bn_to_bytes(&k, c->ppriv, 32)) return -EINVAL;
+    return 0;
+}
+
+/* ECDH: x-coordinate of scalar * peer_point, the TLS 1.3 shared secret for this group. */
+static int cs_tls13_p256_shared(cs_tls13_client *c, const unsigned char *peer, long peerlen,
+                                unsigned char out[32]) {
+    cs_bn k;
+    cs_p256_pt q, s;
+    int r;
+    if (!peer || (peerlen != 65 && peerlen != 33)) return -EINVAL;
+    if ((r = cs_p256_init(&c->p256))) return r;
+    if (cs_bn_from_bytes(&k, c->ppriv, 32)) return -EINVAL;
+    if ((r = cs_p256_point_parse(&c->p256, peer, peerlen, &q))) return r;
+    if ((r = cs_p256_point_mul(&c->p256, &k, &q, &s))) return r;
+    return cs_p256_point_x(&c->p256, out, &s);
+}
+
 int cs_tls13_client_start(cs_tls13_client *c, const unsigned char priv[32],
                           const unsigned char random[32], const char *sni, long snilen, long now,
                           unsigned char *out, long cap, long *outlen) {
@@ -584,6 +654,8 @@ int cs_tls13_client_start(cs_tls13_client *c, const unsigned char priv[32],
     c->suite = 0;
     c->hrr_count = 0;
     c->retry_pending = 0;
+    c->group = 0x001d;
+    c->retry_group = 0;
     c->now = now;
     c->leaflen = 0;
     for (i = 0; i < 32; i++) {
@@ -594,7 +666,7 @@ int cs_tls13_client_start(cs_tls13_client *c, const unsigned char priv[32],
     c->snilen = snilen;
     if ((r = cs_x25519_base(c->priv, c->pub))) return cs_tls13_failed(c, r);
     cs_tls13_transcript_init(&c->tr);
-    n = cs_tls13_client_hello(out, cap, c->random, c->pub, sni, snilen);
+    n = cs_tls13_client_hello_ks(out, cap, c->random, 0x001d, c->pub, 32, sni, snilen);
     if (n < 0) return cs_tls13_failed(c, (int)n);
     if ((r = cs_tls13_transcript_add(&c->tr, out, n))) return cs_tls13_failed(c, r);
     c->state = CS_TLS13_WAIT_SERVER_HELLO;
@@ -603,7 +675,8 @@ int cs_tls13_client_start(cs_tls13_client *c, const unsigned char priv[32],
 }
 
 /* The second ClientHello of a HelloRetryRequest: same random, same SNI, the key share the server asked
-   for.  Only x25519 is retried, so the caller passes a new x25519 private key. */
+   for.  The caller passes a fresh 32-byte seed; it becomes the x25519 private key or, for
+   secp256r1, the reduced scalar of the ephemeral key. */
 int cs_tls13_client_retry(cs_tls13_client *c, const unsigned char priv[32],
                           unsigned char *out, long cap, long *outlen) {
     long n, i;
@@ -611,9 +684,16 @@ int cs_tls13_client_retry(cs_tls13_client *c, const unsigned char priv[32],
     if (outlen) *outlen = 0;
     if (!c || !priv || !out) return -EINVAL;
     if (c->state != CS_TLS13_WAIT_SERVER_HELLO || !c->retry_pending) return -EINVAL;
-    for (i = 0; i < 32; i++) c->priv[i] = priv[i];
-    if ((r = cs_x25519_base(c->priv, c->pub))) return cs_tls13_failed(c, r);
-    n = cs_tls13_client_hello(out, cap, c->random, c->pub, c->sni, c->snilen);
+    if (c->retry_group == 0x0017) {
+        if ((r = cs_tls13_p256_key(c, priv))) return cs_tls13_failed(c, r);
+        n = cs_tls13_client_hello_ks(out, cap, c->random, 0x0017, c->ppub, 65, c->sni, c->snilen);
+        c->group = 0x0017;
+    } else {
+        for (i = 0; i < 32; i++) c->priv[i] = priv[i];
+        if ((r = cs_x25519_base(c->priv, c->pub))) return cs_tls13_failed(c, r);
+        n = cs_tls13_client_hello_ks(out, cap, c->random, 0x001d, c->pub, 32, c->sni, c->snilen);
+        c->group = 0x001d;
+    }
     if (n < 0) return cs_tls13_failed(c, (int)n);
     if ((r = cs_tls13_transcript_add(&c->tr, out, n))) return cs_tls13_failed(c, r);
     c->retry_pending = 0;
@@ -630,8 +710,9 @@ static int cs_tls13_on_server_hello(cs_tls13_client *c, const unsigned char *msg
         if (c->hrr_count) return cs_tls13_failed(c, -EPROTO);        /* a second HelloRetryRequest */
         if (cs_tls13_keylen(sh.suite) < 0) return cs_tls13_failed(c, -ENOSYS);
         if (c->suite && c->suite != sh.suite) return cs_tls13_failed(c, -EPROTO);
-        if (sh.ks_group != 0x001d) return cs_tls13_failed(c, -ENOSYS);  /* only x25519 is retried */
-        /* CH1 is replaced by message_hash(CH1), a synthetic 0xfe message (RFC 8446 §4.4.1). */
+        if (sh.ks_group != 0x001d && sh.ks_group != 0x0017)
+            return cs_tls13_failed(c, -ENOSYS);  /* only x25519 and secp256r1 are retried */
+        /* CH1 is replaced by message_hash(CH1), a synthetic 0xfe message (RFC 8446 sec.4.4.1). */
         if ((r = cs_tls13_transcript_hash(&c->tr, h))) return cs_tls13_failed(c, r);
         mh[0] = CS_TLS13_HS_MESSAGE_HASH;
         mh[1] = 0;
@@ -643,6 +724,7 @@ static int cs_tls13_on_server_hello(cs_tls13_client *c, const unsigned char *msg
         if ((r = cs_tls13_transcript_add(&c->tr, msg, n))) return cs_tls13_failed(c, r);
         c->hrr_count = 1;
         c->retry_pending = 1;
+        c->retry_group = sh.ks_group;
         c->suite = sh.suite;
         return 1;                                                    /* the caller sends ClientHello2 */
     }
@@ -650,8 +732,14 @@ static int cs_tls13_on_server_hello(cs_tls13_client *c, const unsigned char *msg
     if (sh.session_id_len != 0) return cs_tls13_failed(c, -EPROTO);   /* we sent an empty session id */
     if (c->suite && c->suite != sh.suite) return cs_tls13_failed(c, -EPROTO);
     if (cs_tls13_keylen(sh.suite) < 0) return cs_tls13_failed(c, -ENOSYS); /* ENOSYS: refuse, TLS 1.3 suite or key-share group not implemented */
-    if (sh.ks_group != 0x001d || sh.ks_key_len != 32) return cs_tls13_failed(c, -ENOSYS); /* ENOSYS: refuse, TLS 1.3 suite or key-share group not implemented */
-    if ((r = cs_x25519(c->priv, sh.ks_key, c->shared))) return cs_tls13_failed(c, r);
+    if (sh.ks_group != c->group) return cs_tls13_failed(c, -EPROTO);   /* a group we did not offer */
+    if (c->group == 0x001d) {
+        if (sh.ks_key_len != 32) return cs_tls13_failed(c, -ENOSYS);
+        if ((r = cs_x25519(c->priv, sh.ks_key, c->shared))) return cs_tls13_failed(c, r);
+    } else {
+        if ((r = cs_tls13_p256_shared(c, sh.ks_key, sh.ks_key_len, c->shared)))
+            return cs_tls13_failed(c, r);
+    }
     if ((r = cs_tls13_transcript_add(&c->tr, msg, n))) return cs_tls13_failed(c, r);
     c->suite = sh.suite;
     {
