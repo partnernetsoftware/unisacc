@@ -155,6 +155,11 @@ static int stub_rspl_span(const char *a, const char *b, const char *c, int d, un
 static int stub_rspl_put(const char *a, int b, const unsigned char *c, int d) { (void)a; (void)b; (void)c; (void)d; return 0; }
 static int stub_rspl_pop(void) { return 0; }
 static int stub_rspl_inc(const char *src, const unsigned char **ib, int *il) { (void)src; *ib = 0; *il = 0; return 0; }
+/* forward-text hook stand-in (src/drive.cx registers dv_fwd_text in the product): refuses, as a probe without
+   a usable side-car would */
+static int stub_rspl_fwd_text(const unsigned char *e3, long e3n, const char *tgt, const char **txt, long *tn) {
+    (void)e3; (void)e3n; (void)tgt; *txt = 0; *tn = 0; return 1;
+}
 static int stub_rspl_obj(unsigned char *a, long b, const char *c, unsigned char **d, long *e, char *f, int g) {
     (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return 1;
 }
@@ -171,6 +176,17 @@ static int stub_rspl_compile_clo(const char *a, int b, const char *c, unsigned c
         return 0;
     }
     return 1;
+}
+
+/* unit and closure compiles both succeed: rspl_try compiles the units before the closure, so a positive control
+   needs readable units whose objects are stored in unitobj */
+static int stub_rspl_compile_units(const char *a, int b, const char *c, unsigned char *d, long e, unsigned char **f, long *g) {
+    unsigned char *buf = (unsigned char *)malloc(8);
+    (void)a; (void)b; (void)d; (void)e;
+    if (!buf) return 1;
+    mm_copy(buf, 8, tx_eqz(c, "RT_UNIT") ? "RTUNIT0" : "RTEXTN0", 8);
+    *f = buf; *g = 8;
+    return 0;
 }
 
 static int is_launch_ape(const char *path) {
@@ -1231,21 +1247,27 @@ int main(int argc, char **argv) {
         /* Direct unit coverage of B2 runsplit.cx:308 and runsplit.cx:467 guards */
         {
             char uo_base[4300], uo_sub[4400], sha64[65];
-            const char *srcs[2] = {"a.cx", "b.cx"};
+            char ua[4300], ub[4300];
+            const char *srcs[2] = {ua, ub};
             unsigned char *img = 0;
             long imgn = 0;
             cx_fmt(uo_base, sizeof uo_base, "%s/unit_rspl_cache", base_dir);
             cx_fmt(uo_sub, sizeof uo_sub, "%s/unitobj", uo_base);
             mm_fill(sha64, 64, 'a', 64); sha64[64] = 0;
+            cx_fmt(ua, sizeof ua, "%s/rspl_a.cx", base_dir);
+            cx_fmt(ub, sizeof ub, "%s/rspl_b.cx", base_dir);
+            if (sy_write_file(ua, "int a(void) { return 1; }\n", 26, 0600) || sy_write_file(ub, "int main(void) { return 0; }\n", 29, 0600))
+                ck_nn(0, "unit-rspl-units-written");
             setenv("UNISACC_CACHE_DIR", uo_base, 1);
             setenv("UNISACC_RUN_SPLIT", "1", 1);
 
             ck_nn(cxn_boot(dir, 0, 0, why, sizeof why) == 0 && cxn_probe_stage("e2", why, sizeof why) == 0 &&
                   cxn_seal() == 0 && cxn_cache_allowed() == 0, "unit-rspl-arm-ext");
+            rspl_set_fwd_text(stub_rspl_fwd_text); /* else every call returns at the hook guard and ext-writes-0 is vacuous */
             ck_nn(rspl_drive("./unisacc.com", "lnx/x86_64", 1, 2, srcs, stub_rspl_reset, stub_rspl_span,
                              stub_rspl_put, stub_rspl_pop, stub_rspl_inc, stub_rspl_obj, &img, &imgn) == 1,
                   "unit-rspl-drive-ext-returns-1");
-            (void)rspl_try(sha64, "lnx/x86_64", 1, 2, srcs, stub_rspl_inc, stub_rspl_compile_clo, &img, &imgn);
+            (void)rspl_try(sha64, "lnx/x86_64", 1, 2, srcs, stub_rspl_inc, stub_rspl_compile_units, &img, &imgn);
             cx_fmt(cmd, sizeof cmd, "[ -z \"$(find '%s' -type f 2>/dev/null)\" ]", uo_sub);
             run_sh(".", cmd, 10, &r);
             ck_nn(r.rc == 0, "unit-rspl-try-ext-writes-0-unitobj");
@@ -1253,7 +1275,17 @@ int main(int argc, char **argv) {
 
             /* Positive control: when ABSENT & sealed (cxn_cache_allowed()==1), rspl_try DOES write closure unitobj and rspl_drive reaches compile! */
             ck_nn(cxn_boot(dir, 1, 0, why, sizeof why) == 0 && cxn_cache_allowed() == 1, "unit-rspl-arm-builtin");
-            (void)rspl_try(sha64, "lnx/x86_64", 1, 2, srcs, stub_rspl_inc, stub_rspl_compile_clo, &img, &imgn);
+            /* No forward-text hook registered: the whole run falls back (returns 1) before any unit object is written */
+            rspl_set_fwd_text(0);
+            {
+                int nh = rspl_try(sha64, "lnx/x86_64", 1, 2, srcs, stub_rspl_inc, stub_rspl_compile_units, &img, &imgn);
+                cx_fmt(cmd, sizeof cmd, "[ -z \"$(find '%s' -type f 2>/dev/null)\" ]", uo_sub);
+                run_sh(".", cmd, 10, &r);
+                ck_nn(nh == 1 && r.rc == 0, "unit-rspl-try-nohook-returns-1-writes-0-unitobj");
+                np_free(&r);
+            }
+            rspl_set_fwd_text(stub_rspl_fwd_text);
+            (void)rspl_try(sha64, "lnx/x86_64", 1, 2, srcs, stub_rspl_inc, stub_rspl_compile_units, &img, &imgn);
             cx_fmt(cmd, sizeof cmd, "[ \"$(find '%s' -type f 2>/dev/null | wc -l)\" -ge 1 ]", uo_sub);
             run_sh(".", cmd, 10, &r);
             ck_nn(r.rc == 0, "unit-rspl-try-builtin-writes-unitobj");
@@ -1263,7 +1295,7 @@ int main(int argc, char **argv) {
                   "unit-rspl-drive-builtin-reaches-compile");
             unsetenv("UNISACC_CACHE_DIR");
             unsetenv("UNISACC_RUN_SPLIT");
-            (void)stub_rspl_compile_fail;
+            (void)stub_rspl_compile_fail; (void)stub_rspl_compile_clo;
         }
 
         /* Sticky bits MUST survive cxn_close() (drive.cx pm_close before dv_finish rc_store_elf!) */
