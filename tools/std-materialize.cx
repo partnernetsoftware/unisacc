@@ -9,6 +9,8 @@
  * Every row of build/ext-package-files/<pkg>.tsv is then re-hashed from the cache (no cached
  * verdict), and the manifest digest is compared with the pin row.  --link places R/<mirror_path>
  * as a symlink to the cache directory; an existing real directory is refused, never replaced.
+ * --snapshot (implies --link) is for snapshot makers after `git archive`: a real mirror directory
+ * (the commit still tracks it) is kept and reported as STD_MAT SKIP reason=tracked-mirror, rc 0.
  *
  * cx-pkgs lookup: --cxpkgs, $UNISACC_CXPKGS, R/../cx-pkgs, $HOME/repos/cx-pkgs.
  * cache: --cache, $UNISACC_STD_CACHE, $HOME/.cache/unisacc/std.
@@ -26,7 +28,7 @@
 
 static char g_root[2048] = ".", g_pkgs[2048], g_cache[2048], g_scope[32] = "product";
 static const char *g_only[32];
-static int g_nonly, g_link;
+static int g_nonly, g_link, g_snapshot;
 
 static int refuse(const char *reason, const char *pkg, const char *detail) {
     printf("STD_MAT\tREFUSE\treason=%s\tpackage=%s\tdetail=%s\n", reason, pkg ? pkg : "-", detail ? detail : "-");
@@ -226,7 +228,11 @@ static int place_link(const char *pkg, const char *mirror, const char *dir, char
     if (cx_fmt(lp, sizeof lp, "%s/%s", g_root, mirror)) return refuse("path", pkg, mirror);
     cx_fmt(lout, lcap, "%s", lp);
     int rc = sy_lstat(lp, &st);
-    if (rc == 0 && st.kind != 'l') return refuse("mirror-is-real", pkg, lp);
+    if (rc == 0 && st.kind != 'l') {
+        /* --snapshot: a snapshot of a commit that still tracks the mirror keeps it (transition) */
+        if (g_snapshot && st.kind == 'd') { printf("STD_MAT\tSKIP\tpackage=%s\treason=tracked-mirror\tpath=%s\n", pkg, lp); return -3; }
+        return refuse("mirror-is-real", pkg, lp);
+    }
     if (rc == 0) {
         long k = sy_readlink(lp, cur, sizeof cur - 1);
         if (k > 0) { cur[k] = 0; if (tx_eqz(cur, dir)) return 0; }
@@ -276,7 +282,9 @@ static int materialize(void) {
                     else {
                         char lp[2400];
                         lp[0] = 0;
-                        if (g_link && place_link(pkg, mirror, dir, lp, sizeof lp)) { bad++; }
+                        int pl = g_link ? place_link(pkg, mirror, dir, lp, sizeof lp) : 0;
+                        if (pl == -3) { /* skipped: tracked mirror kept */ }
+                        else if (pl) { bad++; }
                         else if (g_link) printf("STD_MAT\tOK\tpackage=%s\tcommit=%s\tfiles=%d\tdir=%s\tlink=%s\n", pkg, commit, files, dir, lp);
                         else printf("STD_MAT\tOK\tpackage=%s\tcommit=%s\tfiles=%d\tdir=%s\n", pkg, commit, files, dir);
                     }
@@ -299,6 +307,7 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         if (tx_eqz(a, "--link")) { g_link = 1; continue; }
+        if (tx_eqz(a, "--snapshot")) { g_link = 1; g_snapshot = 1; continue; }
         if (i + 1 >= argc) { fprintf(stderr, "std-materialize: %s needs a value\n", a); return 2; }
         const char *v = argv[++i];
         if (tx_eqz(a, "--root")) { if (cx_fmt(g_root, sizeof g_root, "%s", v)) return 2; }
