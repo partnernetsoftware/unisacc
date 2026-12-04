@@ -403,7 +403,17 @@ static int primary(void) {
                 tx_snprintf(nm, 64, "%s", lex_is_id(&E, "stderr") ? "sy_eprintf" : "sy_printf"); lex_nx(&E); lex_need(&E, ",");
             }
             b2(&E, 0x41, 0x51); /* push r9: the -funit host keeps its frame pointer in r9 and a 6th argument overwrites it */
-            while (!lex_is_p(&E, ")")) { if (ty_isrec(rval(assign()))) e_rej("struct", "struct argument by value"); push(&E); k++; if (lex_is_p(&E, ",")) lex_nx(&E); else break; }
+            while (!lex_is_p(&E, ")")) {
+                int at_ = rval(assign());
+                if (ty_isrec(at_)) { /* a record of at most 16 bytes travels as one or two 8-byte slots (SysV INTEGER class: no floats here) */
+                    long sz = ty_size(at_);
+                    if (sz < 1 || sz > 16) e_rej("struct", "struct argument by value larger than 16 bytes");
+                    b3(&E, 0x48, 0x89, 0xC1);                        /* mov rcx, rax (record address) */
+                    b3(&E, 0x48, 0x8B, 0x01); push(&E); k++;         /* slot 0 */
+                    if (sz > 8) { b4(&E, 0x48, 0x8B, 0x41, 0x08); push(&E); k++; } /* slot 1 */
+                } else { push(&E); k++; }
+                if (lex_is_p(&E, ",")) lex_nx(&E); else break;
+            }
             lex_need(&E, ")");
             if (k > 16) e_rej("unsupported-call", "more than 16 arguments");
             if (k <= 6) for (i = k - 1; i >= 0; i--) { if (i >= 4) b1(&E, 0x41); b1(&E, regs[i]); }
@@ -1030,16 +1040,17 @@ static void top(void) {
                 int pt;
                 if (lex_is_p(&E, ".")) e_rej("unsupported-decl", "varargs");
                 pt = base_ty(0);
-                if (ty_isrec(pt) && !lex_is_p(&E, "*")) e_rej("struct", "struct parameter by value");
+                if (ty_isrec(pt) && !lex_is_p(&E, "*") && (ty_size(pt) < 1 || ty_size(pt) > 16)) e_rej("struct", "struct parameter by value larger than 16 bytes");
                 while (lex_is_p(&E, "*")) { pt = tptr(pt); lex_nx(&E); }
-                if (np >= 16) e_rej("unsupported-decl", "more than 16 parameters");
+                if (np >= 16 || (ty_isrec(pt) && np >= 15)) e_rej("unsupported-decl", "more than 16 parameters");
                 if (lex_is_p(&E, "(")) { pt = fnptr_decl(g_l[E.nl].name); if (!g_l[E.nl].name[0]) e_rej("syntax", "expected parameter name"); }
                 else {
                 if (E.tk != 'i') e_rej("syntax", "expected parameter name");
                 name_of(g_l[E.nl].name); lex_nx(&E);
                 }
                 if (lex_is_p(&E, "[")) { lex_nx(&E); if (E.tk == 'n') lex_nx(&E); lex_need(&E, "]"); pt = tptr(dim2(pt)); }
-                E.frame += 8; g_l[E.nl].off = -E.frame; g_l[E.nl].ty = pt; g_l[E.nl].arr = 0; E.nl++; np++;
+                { int ns = ty_isrec(pt) ? (int)((ty_size(pt) + 7) / 8) : 1; /* an aggregate takes ns consecutive 8-byte slots, stored contiguously */
+                  E.frame += 8 * ns; g_l[E.nl].off = -E.frame; g_l[E.nl].ty = pt; g_l[E.nl].arr = 0; E.nl++; np += ns; }
                 if (lex_is_p(&E, ",")) lex_nx(&E); else break;
             }
             lex_need(&E, ")");
@@ -1048,9 +1059,13 @@ static void top(void) {
             if (g_f[f].off >= 0) e_rej("dup-def", nm);
             g_f[f].off = E.cn; g_f[f].line = E.tline;
             b1(&E, 0x55); b3(&E, 0x48, 0x89, 0xE5); b3(&E, 0x48, 0x81, 0xEC); fs = E.cn; d32(&E, 0);
-            { int i; for (i = 0; i < np; i++) {
-                if (i < 6) { b3(&E, pr[i][0], pr[i][1], pr[i][2]); d32(&E, g_l[i].off); continue; }
-                b3(&E, 0x48, 0x8B, 0x85); d32(&E, 16L + 8L * (i - 6)); b3(&E, 0x48, 0x89, 0x85); d32(&E, g_l[i].off); /* SysV stack arg */
+            { int j, s = 0; for (j = 0; j < E.nl; j++) {
+                int q, ns = ty_isrec(g_l[j].ty) ? (int)((ty_size(g_l[j].ty) + 7) / 8) : 1;
+                for (q = 0; q < ns; q++, s++) {
+                    long o = g_l[j].off + 8L * q;
+                    if (s < 6) { b3(&E, pr[s][0], pr[s][1], pr[s][2]); d32(&E, o); continue; }
+                    b3(&E, 0x48, 0x8B, 0x85); d32(&E, 16L + 8L * (s - 6)); b3(&E, 0x48, 0x89, 0x85); d32(&E, o); /* SysV stack arg */
+                }
             } }
             if (!lex_is_p(&E, "{")) e_rej("syntax", "expected function body");
             stmt();
