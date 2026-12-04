@@ -6,15 +6,17 @@
 
 边界: 不下场操作, 不提交, 不改文件, 不重建 APE, 不删标记, 不替它做实现决定。催办只给大方向, 给的是建议不是命令, 由它自己决定怎么做、一次一件。
 
-主线: cx 仓与 cx-pkgs 的 gcc_cx.com 与 clang_cx.com 对标 unisacc.com, 继续补齐行为与性能缺口。
+主线: cx 仓与 cx-pkgs 的 gcc_cx.com 与 clang_cx.com 对标 unisacc.com, 补齐功能、行为与性能缺口。
+
+分工要求: cccdx1 主代理只做编排——定方向、拆任务、派 subagent、验收与提交决策; 所有细节工作(改文件、跑编译与基准、写用例、查源码细节)必须由它的 subagent 完成。主代理自己动手做细节即视为漂移。
 
 ## 每轮步骤
 
-1. 观察: `tmux capture-pane -p -t 2:0 | tail -25`。空提示符且没有 spinner、没有工具调用, 视为主代理空闲; 在跑工具、刚派子代理或它自己的定时任务在跑, 视为忙。
+1. 观察: `tmux capture-pane -p -t 2:0 | tail -25`。空提示符且没有 spinner、没有工具调用, 视为主代理空闲; 在跑工具、刚派子代理或它自己的定时任务在跑, 视为忙。同时看它是否在自行 Edit/Write/长时间跑基准, 而不是派 Agent。
 2. 事实核对(轻量): `git -C ~/repos/cx log -1 --oneline`, `git -C ~/repos/cx status --porcelain`, `sha256sum ~/repos/cx/gcc_cx.com ~/repos/cx/clang_cx.com`, `git -C ~/repos/cx branch --list 'w/*'`, `git -C ~/repos/cx worktree list`, `test -e ~/.cache/unisacc/devsvc/native-fallback`。
-3. 空闲时用 `mux envelope 2:cccdx1 "<标题>" "<正文>"` 催办, 正文只写两三行: 一句主线, 一个建议方向(建议口吻, 例如"可以考虑先收口在途改动再继续下一项"), 让它继续。不写文件、函数、命令、验收步骤等实现细节。
+3. 空闲时用 `mux envelope 2:cccdx1 "<标题>" "<正文>"` 催办, 正文只写两三行: 一句主线, 一个建议方向(建议口吻), 让它继续。若发现它一直在做细节, 建议它改为派 subagent。不写文件、函数、命令、验收步骤等实现细节。
 4. 忙且不漂移: 不发消息。
-5. 漂移判定: 改无关文件; 开分支或工作树; APE 变成 143/145 字节的 dev 启动器; 推 unisacc 产品提交 aa91274ac/d4fe0f0f2; 长时间空转无解释; 声称完成但无证据。漂移时发一两句, 只指出偏在哪、应回到主线。
+5. 漂移判定: 主代理自行做细节而不派工; 改无关文件; 开分支或工作树; APE 变成 143/145 字节的 dev 启动器; 推 unisacc 产品提交 aa91274ac/d4fe0f0f2; 长时间空转无解释; 声称完成但无证据。漂移时发一两句, 只指出偏在哪、应回到编排与主线。
 6. 它被自身工具挡住(例如提交策略要求先建分支): 不代做, 建议它向所有者说明阻塞或把 ready 状态留档, 并把阻塞一行写进本轮回复。
 7. 回复只写一行: `OK` 或 `已催办` 或 `漂移类型 + 已提醒` 或 `阻塞: 一句`。
 
