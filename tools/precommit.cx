@@ -408,14 +408,24 @@ static char *gate_reuse(const char *gate, char **argv, long *n) {
     return o;
 }
 
-static int registered(const char *b, long n, const char *check) {
-    long at = 0, cl = tx_len(check, 4600);
+/* want: "IMPLEMENTED" for a runnable batch; "PLANNED" for a new check registered before the installed
+   product can run it (registered, never counted as PASS; tests/run.cx --all stays non-zero for it). */
+static int registered_as(const char *b, long n, const char *check, const char *want);
+static int registered(const char *b, long n, const char *check) { return registered_as(b, n, check, "IMPLEMENTED"); }
+/* A new check whose batch row is PLANNED: allowed in, with one PRECOMMIT_PLANNED_CHECK line. */
+static int planned_check(const char *b, long n, const char *check) {
+    if (!registered_as(b, n, check, "PLANNED")) return 0;
+    sy_eprintf("PRECOMMIT_PLANNED_CHECK\tname=%s\tstatus=PLANNED (registered, not run, not PASS)\n", check);
+    return 1;
+}
+static int registered_as(const char *b, long n, const char *check, const char *want) {
+    long at = 0, cl = tx_len(check, 4600), wl = tx_len(want, 32);
     while (b && at < n) {
         long e = tx_chr(b + at, n - at, '\n'), l = e < 0 ? n - at : e, pos = 0, field = 0;
         int implemented = 0, found = 0;
         if (l > 0 && b[at] != '#') while (pos <= l) {
             long t = tx_chr(b + at + pos, l - pos, '\t'), len = t < 0 ? l - pos : t;
-            if (field == 1) implemented = tx_same(b + at + pos, len, "IMPLEMENTED", 11);
+            if (field == 1) implemented = tx_same(b + at + pos, len, want, wl);
             if (field == 3 || field == 8) found |= tx_same(b + at + pos, len, check, cl);
             field++; if (t < 0) break; pos += len + 1;
         }
@@ -684,7 +694,7 @@ static int new_tools(int defer_compile) {
         if (!tx_suffix(p, l, ".cx", 3)) continue;
         for (j = 0; j < l; j++) if (p[j] == '/') slash = j + 1;
         if (tx_prefix(p + slash, l - slash, "check-", 6)) {
-            if (!registered(batches, bn, p) && !registered_in_staged_manifests(p, 0)) {
+            if (!registered(batches, bn, p) && !registered_in_staged_manifests(p, 0) && !planned_check(batches, bn, p)) {
                 sy_eprintf("precommit: new check missing batch registration: %s (use: sh ./unisacc.com tools/devsvc.cx -- git commit -m MSG --new-tool %s --batch ID)\n", p, p);
                 blocked++;
             } else if (!defer_compile && !new_tool_compile_ok(p)) {
@@ -709,7 +719,7 @@ static int new_tools(int defer_compile) {
                 blocked++;
             }
         }
-        else if (!registered(batches, bn, check) && !registered_in_staged_manifests(check, 0)) {
+        else if (!registered(batches, bn, check) && !registered_in_staged_manifests(check, 0) && !planned_check(batches, bn, check)) {
             sy_eprintf("precommit: new tool %s check missing batch registration: %s (use: sh ./unisacc.com tools/devsvc.cx -- git commit -m MSG --new-tool %s --batch ID --whole %s)\n", p, check, check, p); blocked++;
         } else if (!defer_compile && !new_tool_compile_ok(p)) {
             blocked++;
