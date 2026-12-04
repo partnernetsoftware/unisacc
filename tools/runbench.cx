@@ -15,7 +15,10 @@
  *   (PATH HOME TMPDIR UNISACC_CONTAINER UNISACC_CACHE_DIR, plus UNISACC_RUN_CACHE=0 when cold); the caller's
  *   environment is never inherited and the container is a required field of every arm.
  *   cold = run cache off and a fresh empty cache dir; prime = a warming run (row kept, not in medians);
- *   edit = after the prime the copy is edited and run; warm = default caches, primed. Rows interleave arm by arm.
+ *   edit = after the prime the copy is edited and run; warm = default caches, primed, run on a private copy aged past 2 s
+ *   (--warm-age-ms, default 2200) so the plan memo (rcident.cx 2 s rule) is written and used; touch = the copy is rewritten
+ *   right before each run (fresh mtime, memo skipped, replans). The cache dir is passed as UNISACC_CACHE_DIR and as
+ *   DEV_PRODUCT_CACHE (the dev-product launcher reads only the latter). Rows interleave arm by arm.
  *   The edit is the replacement of the one occurrence of --edit-from by --edit-to ("%I" in it becomes the run index,
  *   required when N > 1 so that no run hits an earlier run's cache), a real code edit whose output changes; without
  *   --edit-from the edit is a comment line and the output must stay the old one.
@@ -67,7 +70,7 @@ static int g_t0build;   /* --t0-build-l0: (re)build the L0 dir of each tier0 arm
 static char g_prog[512], g_args[512], g_work[512], g_raw[512], g_priv[700], g_from[256], g_to[256];
 static char g_progsha[65];
 static int g_n, g_codeedit;
-static long g_runcap = 80000, g_t_end;
+static long g_runcap = 80000, g_t_end, g_warmage = 2200;
 static int g_stop, g_noprime, g_mode, g_expect_rc, g_owned;   /* g_mode 0 none, 1 baseline, 2 candidate */
 static long g_thr[3] = {-1, -1, -1};
 static volatile int g_term;
@@ -118,7 +121,7 @@ static char *apply_edit(const unsigned char *src, int64_t n, const char *from, c
 typedef struct { long wall, cpu; int rc; double load; char osha[65], esha[65]; } res_t;
 static int run_one(int ai, const char *cachedir, int cold, res_t *r) {
     static char obuf[OUTCAP], ebuf[OUTCAP];
-    char e_path[600], e_home[600], e_tmp[600], e_cont[600], e_cache[600], rcf[600];
+    char e_path[600], e_home[600], e_tmp[600], e_cont[600], e_cache[600], e_dpc[600], rcf[600];
     char *env[12]; char *av[40]; int na = 0, ne = 0; char e_l0[600], emitp[700]; const char *ecmd = ai == -2 ? g_ext2 : g_ext;
     char argcopy[512]; sy_spawn_t o; sy_child_t c; sy_rusage_t ru;
     long on = 0, en = 0, t0, cap; int oeof = 0, eeof = 0, killed = 0, k;
@@ -131,8 +134,9 @@ static int run_one(int ai, const char *cachedir, int cold, res_t *r) {
     rb_fm(e_tmp, sizeof e_tmp, "TMPDIR=%s/tmp", g_work);
     rb_fm(e_cont, sizeof e_cont, "UNISACC_CONTAINER=%s", ai >= 0 ? g_arm[ai].cont : "");
     rb_fm(e_cache, sizeof e_cache, "UNISACC_CACHE_DIR=%s", cachedir);
+    rb_fm(e_dpc, sizeof e_dpc, "DEV_PRODUCT_CACHE=%s", cachedir);   /* the dev-product launcher ignores UNISACC_CACHE_DIR and reads this one */
     rb_fm(rcf, sizeof rcf, "%s/rc.%d", g_work, (int)sy_pid());
-    env[ne++] = e_path; env[ne++] = e_home; env[ne++] = e_tmp; env[ne++] = e_cont; env[ne++] = e_cache;
+    env[ne++] = e_dpc; env[ne++] = e_path; env[ne++] = e_home; env[ne++] = e_tmp; env[ne++] = e_cont; env[ne++] = e_cache;
     if (cold) env[ne++] = "UNISACC_RUN_CACHE=0";
     if (ai >= 0 && g_arm[ai].t0) { rb_fm(e_l0, sizeof e_l0, "T0_L0DIR=%s", g_arm[ai].l0); env[ne++] = e_l0; }
     env[ne] = 0;
@@ -362,7 +366,19 @@ static int cmd_run(int sc) {
             }
         }
     }
+    if (sc & 16) {   /* touch: the private copy was just rewritten, so its mtime is newer than 2 s and the plan memo is skipped (rcident.cx); the old, replanning "warm" reading */
+        for (i = 0; i < g_n && !g_stop; i++) {
+            for (ai = 0; ai < g_narm && !g_stop; ai++) {
+                mkcache(cd, sizeof cd, "keep", ai, -1);
+                if (write_priv(orig, on)) { fprintf(stderr, "runbench: touch rewrite of the private copy failed\n"); return 2; }
+                if (run_one(ai, cd, 0, &r)) { g_bad++; continue; }
+                emit(f, ai, "touch", i, &r, g_progsha);
+            }
+        }
+    }
     if (sc & 4) {
+        /* warm is the steady state: let the private copy age past the 2 s plan-memo rule first (rcident.cx), else every run replans */
+        if (!g_stop && g_warmage > 0) sy_sleep_ms(g_warmage);
         for (i = 0; i < g_n && !g_stop; i++) {
             for (ai = 0; ai < g_narm && !g_stop; ai++) {
                 mkcache(cd, sizeof cd, "keep", ai, -1);
@@ -470,6 +486,10 @@ static void summary(int extmode) {   /* extmode 0 plain, 1 external arm checked,
                     printf("SUM\t%s\tl0build\tn=1\twall_ms=%ld\tcold_incl_build_med_ms=%ld\trc=%d\n", g_harm[ai].name, g_row[k2].wall, w + g_row[k2].wall, g_row[k2].rc);
             }
         }
+    for (ai = 0; ai < g_nharm; ai++) {   /* touch rows (optional): the fresh-mtime run that skips the plan memo */
+        long w = stat_of(g_harm[ai].name, "touch", 0, &c, &ml), u = stat_of(g_harm[ai].name, "touch", 1, &c, &ml);
+        if (c) printf("SUM\t%s\ttouch\tn=%d\twall_med_ms=%ld\tcpu_med_ms=%ld\tmax_load1=%.2f\tproduct=%s\tcontainer=%s\tMEASURED\n", g_harm[ai].name, c, w, u, ml, g_harm[ai].psha, g_harm[ai].csha);
+    }
     if (extmode == 1) printf("EXT_CHECKED the external arm's rc and stdout equal the ref arm's\n");
     for (s = 0; s < 3 && extmode != 2; s++) {
         long w = stat_of("ext", g_scen[s], 0, &c, &ml), u = stat_of("ext", g_scen[s], 1, &c, &ml);
@@ -590,7 +610,7 @@ static int cmd_claim(const char *ref, const char *cand, long mc, long me, long m
 static int bad_text(const char *s) { for (; *s; s++) if (*s == '\t' || *s == '\n') return 1; return 0; }
 
 int main(int argc, char **argv) {
-    int i, isrun, sc = 7;
+    int i, isrun, sc = 23;
     const char *ref = 0, *cand = 0; long mc = -1, me = -1, mw = -1, dl = 80;
     if (argc < 2 || (strcmp(argv[1], "run") && strcmp(argv[1], "claim"))) { fprintf(stderr, "usage: runbench run|claim ...\n"); return 2; }
     isrun = !strcmp(argv[1], "run");
@@ -619,11 +639,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--run-cap-s") && more) g_runcap = atol(argv[++i]) * 1000;
         else if (!strcmp(a, "--scenario") && more) {
             const char *v = argv[++i];
-            if (!strcmp(v, "cold")) sc = 1; else if (!strcmp(v, "edit")) sc = 2; else if (!strcmp(v, "warm")) sc = 4; else if (!strcmp(v, "all")) sc = 7;
+            if (!strcmp(v, "cold")) sc = 1; else if (!strcmp(v, "edit")) sc = 2; else if (!strcmp(v, "warm")) sc = 4; else if (!strcmp(v, "all")) sc = 23; else if (!strcmp(v, "touch")) sc = 16;
             else if (!strcmp(v, "prime")) sc = 8;
-            else { fprintf(stderr, "runbench: --scenario cold|prime|edit|warm|all\n"); return 2; }
+            else { fprintf(stderr, "runbench: --scenario cold|prime|edit|warm|touch|all\n"); return 2; }
         }
         else if (!strcmp(a, "--no-prime")) g_noprime = 1;
+        else if (!strcmp(a, "--warm-age-ms") && more) g_warmage = atol(argv[++i]);   /* default 2200: age the private copy past the 2 s plan-memo rule; 0 only for fast fixtures */
         else if (!strcmp(a, "--baseline")) g_mode = 1;
         else if (!strcmp(a, "--undeclared")) g_mode = 0;
         else if (!strcmp(a, "--candidate")) g_mode = 2;

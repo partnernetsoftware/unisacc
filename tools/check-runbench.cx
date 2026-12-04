@@ -39,7 +39,8 @@ static void reseal_file(const char *path) {
 static int sh(const char *cmd, char *out, int cap) {
     char full[3400]; char *av[4]; unsigned char *b = 0; int64_t n = 0; sy_spawn_t o; sy_exit_t st;
     int isrun = rb_has(cmd, "-- run ");
-    cx_fmt(full, sizeof full, "%s%s%s </dev/null >%s 2>&1", cmd,
+    int fast = isrun && !rb_has(cmd, "page.sh");   /* fixtures skip the 2.2 s warm aging except the age case */
+    cx_fmt(full, sizeof full, "%s%s%s%s </dev/null >%s 2>&1", cmd, fast ? " --warm-age-ms 0" : "",
            isrun && !rb_has(cmd, "--max-cold-ms") ? " --max-cold-ms 5000 --max-edit-ms 5000 --max-warm-ms 5000" : "",
            isrun && !rb_has(cmd, "--candidate") && !rb_has(cmd, "--baseline") && !rb_has(cmd, "--undeclared") ? " --baseline" : "", g_spool);
     av[0] = "sh"; av[1] = "-c"; av[2] = full; av[3] = 0;
@@ -348,6 +349,30 @@ int main(void) {
     rb_ok(rc == 0 && rb_has(o, "SUM\tt0\tcold\tn=0\tREJECT\trejected_runs=2") && rb_has(o, "SUM\tt0\twarm\tn=0\tREJECT"), "red: a tier0 REJECT is shown as REJECT");
     rb_ok(!rb_has(o, "SUM\tt0\tcold\tn=2"), "red: rejected runs are not counted as timed runs");
     rb_ok(!rb_has(o, "SUM\tt0\twarm\tn=0\twall_med_ms"), "red: a rejected arm has no median line");
+    /* measurement validity: warm runs on an aged private copy (plan memo allowed), touch runs on a fresh one; the cache dir reaches the dev-product launcher as DEV_PRODUCT_CACHE */
+    put("page.sh", "age=$(( $(date +%s) - $(stat -c %Y \"$1\") ))\necho \"age=$age dpc=$DEV_PRODUCT_CACHE ucd=$UNISACC_CACHE_DIR\" >> \"$TMPDIR/agelog\"\nsleep 0.02\necho hello\necho err >&2\n");
+    {
+        static const char *sn[2] = {"warm", "touch"}; int k;
+        for (k = 0; k < 2; k++) {
+            char p[700]; unsigned char *b = 0; int64_t n = 0;
+            cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-age%d --raw %s/age%d.raw --scenario %s --arm ref,%s/page.sh,%s/c1",
+                   g_dir, g_dir, k, g_dir, k, sn[k], g_dir, g_dir);
+            rc = sh(t, o, sizeof o);
+            rb_ok(rc == 0, "age scenario call ok");
+            cx_fmt(p, sizeof p, "%s/w-age%d/tmp/agelog", g_dir, k);
+            rb_ok(sy_read_file(p, &b, &n, 1 << 20) == 0 && b, "age log written");
+            if (b) {
+                if (k == 0) rb_ok(rb_has((char *)b, "age=2") || rb_has((char *)b, "age=3") || rb_has((char *)b, "age=4"), "warm runs see a private copy older than 2 s");
+                else rb_ok(rb_has((char *)b, "age=0") && !rb_has((char *)b, "age=2"), "touch runs see a freshly rewritten private copy");
+                rb_ok(rb_has((char *)b, "dpc=") && rb_has((char *)b, "/w-age") && !rb_has((char *)b, "dpc= "), "DEV_PRODUCT_CACHE is a cache dir under the work dir");
+                rb_ok(rb_has((char *)b, "ucd=") && rb_has((char *)b, "/cache-"), "UNISACC_CACHE_DIR is still set");
+                mm_free(b);
+            }
+        }
+    }
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- claim --raw %s/age1.raw --ref ref --cand ref", g_dir);
+    rc = sh(t, o2, sizeof o2);
+    rb_ok(rb_has(o2, "SUM\tref\ttouch\tn=2"), "claim summary shows the touch row as its own scenario");
     printf("check-runbench total=%d failed=%d\n", ck_assertions(), ck_failures());
     if (!ck_failures()) printf("CHECK_RUNBENCH\n");
     return ck_failures() ? 1 : 0;
