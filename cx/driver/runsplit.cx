@@ -843,15 +843,28 @@ static int rspl_jobs(void) {
     const char *e = sy_env("UNISACC_RUN_SPLIT_JOBS");
     int n = 0;
     if (!e || !e[0]) return 8;
-    while (*e >= 48 && *e <= 57 && n < 1000) { n = n * 10 + (*e - 48); e++; }
+    while (*e >= 48 && *e <= 57) { if (n < 1000) n = n * 10 + (*e - 48); e++; }   /* keep reading: huge values clamp to the cap */
     if (*e || n < 1) return 1;
     return n > RSPL_JOBS_MAX ? RSPL_JOBS_MAX : n;
+}
+
+/* Longest the whole compile pool may run: the runsplit.pool row of build/limits.tsv (seconds). A test may lower it
+   with UNISACC_RUN_SPLIT_POOL_DEADLINE_S=N (1..83), never raise it. */
+#define RSPL_POOL_DEADLINE_S 83   /* generated from build/limits.tsv runsplit.pool by tools/limits-gen.cx --write */
+static long rspl_pool_deadline_ms(void) {
+    const char *e = sy_env("UNISACC_RUN_SPLIT_POOL_DEADLINE_S");
+    long n = 0;
+    if (e && e[0]) { while (*e >= 48 && *e <= 57) { if (n < 1000) n = n * 10 + (*e - 48); e++; } if (*e) n = 0; }
+    if (n < 1 || n > RSPL_POOL_DEADLINE_S) n = RSPL_POOL_DEADLINE_S;
+    return n * 1000;
 }
 
 static int rspl_job_child(void *ud) {
     RsplJob *jb = (RsplJob *)ud;
     unsigned char *ob = 0;
     long on = 0;
+    const char *hg = sy_env("UNISACC_RUN_SPLIT_TEST_HANG");
+    if (hg && hg[0] == '1' && !hg[1]) for (;;) sy_sleep_ms(1000);   /* test only: a hung compile child */
     if (jb->compile_fn(jb->src, jb->cx, "RT_EXTERN", jb->sb, jb->sn, &ob, &on) || !ob || on <= 0) return 1;
     return uo_store(jb->cdir, jb->ukey, ob, on) ? 1 : 0;
 }
@@ -884,7 +897,8 @@ static void rspl_pool(RsplJob *jobs, int njobs, int cap) {
     int *ord = (int *)mm_alloc((long)(njobs + 1) * (long)sizeof *ord);
     unsigned char **web = (unsigned char **)mm_alloc((long)(njobs + 1) * (long)sizeof *web);
     long *wen = (long *)mm_alloc((long)(njobs + 1) * (long)sizeof *wen);
-    int next = 0, active = 0, peak = 0, s, x, y;
+    int next = 0, active = 0, peak = 0, killed = 0, s, x, y;
+    long t0 = sy_now_ms(), dl = rspl_pool_deadline_ms();
     if (!ord || !web || !wen) { if (ord) mm_free(ord); if (web) mm_free(web); if (wen) mm_free(wen); return; }
     if (cap < 1) cap = 1;
     if (cap > RSPL_JOBS_MAX) cap = RSPL_JOBS_MAX;
@@ -903,6 +917,11 @@ static void rspl_pool(RsplJob *jobs, int njobs, int cap) {
         if (!active) continue;
         if (active > peak) peak = active;
         for (s = 0; s < cap; s++) { pf[s].fd = sl[s].pid ? sl[s].fd : -1; pf[s].events = SY_POLLIN; pf[s].revents = 0; }
+        if (sy_now_ms() - t0 >= dl) {   /* deadline: kill every running session and its group; those units compile in the unit loop */
+            for (s = 0; s < cap; s++) if (sl[s].pid) { (void)sy_kill(sl[s].pid); sy_close(sl[s].fd); if (sl[s].b) mm_free(sl[s].b); sl[s].b = 0; sl[s].pid = 0; active--; killed++; }
+            next = njobs;
+            break;
+        }
         r = sy_poll(pf, cap, 1000);
         for (s = 0; s < cap && !one; s++) {
             RsplSlot *t = &sl[s];
@@ -922,6 +941,7 @@ static void rspl_pool(RsplJob *jobs, int njobs, int cap) {
     mm_free(ord); mm_free(web); mm_free(wen);
     rspl_trace("pool-jobs", 0, njobs);
     rspl_trace("pool-peak", 0, peak);
+    if (killed) rspl_trace("pool-timeout", 0, killed);
 }
 
 static void rspl_prefetch(const char *cand_sha, const char *tgt, int level, int nsrc, const char *const *srcv,

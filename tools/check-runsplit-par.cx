@@ -11,6 +11,9 @@
  *               of the serial run
  *   pool-cap-default  no job variable: the peak is at least 3 (sessions do overlap) and at most the default 8
  *   pool-serial UNISACC_RUN_SPLIT_JOBS=1: no pool line at all (every unit compiles in the unit loop)
+ *   pool-jobs-huge  UNISACC_RUN_SPLIT_JOBS=100000: clamped to 16, not serial: `pool-peak` > 1, output of the serial run
+ *   pool-timeout    UNISACC_RUN_SPLIT_TEST_HANG=1 (every compile child hangs) with UNISACC_RUN_SPLIT_POOL_DEADLINE_S=2: the pool
+ *               kills the sessions (`pool-timeout` >= 1) and the unit loop still gives rc and stdout of the serial run
  * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_RUNSPLIT_PAR<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0.
  * The pool cases prove that sessions ran side by side and within the cap; a product without the pool trace
  * is red on pool-cap-2 and pool-cap-default. Timing is not asserted here. */
@@ -18,6 +21,7 @@
 #pragma cx use sys.fs
 #pragma cx use sys.env
 #pragma cx use sys.proc
+#pragma cx use sys.time
 #pragma cx use mem.heap
 #pragma cx use text.text
 #pragma cx use text.fmt
@@ -49,14 +53,15 @@ static int rq_run(const char *tag, int serial, np_result *r) {
     return np_run(av, rq_work, (char *const *)env, 50, r, why, sizeof why);
 }
 /* a cold run on cache TAG with one more environment entry (0 none) and the route trace on */
-static int rq_run_traced(const char *tag, const char *extra, np_result *r) {
-    char *av[5]; const char *env[8]; char why[512]; static char c1[4400], c2[4400]; int k = 0, ek = 0;
+static int rq_run_traced(const char *tag, const char *extra, const char *extra2, np_result *r) {
+    char *av[5]; const char *env[9]; char why[512]; static char c1[4400], c2[4400]; int k = 0, ek = 0;
     if (!rq_elf) av[k++] = "sh";
     av[k++] = rq_prod; av[k++] = rq_src; av[k++] = "--"; av[k] = 0;
     tx_snprintf(c1, sizeof c1, "UNISACC_CACHE_DIR=%s/%s", rq_work, tag);
     tx_snprintf(c2, sizeof c2, "DEV_PRODUCT_CACHE=%s/%s", rq_work, tag);
     env[ek++] = c1; env[ek++] = c2; env[ek++] = "UNISA_CONTAINER="; env[ek++] = "UNISACC_RUN_SPLIT=1"; env[ek++] = "UNISACC_RUN_SPLIT_TRACE=1";
     if (extra) env[ek++] = extra;
+    if (extra2) env[ek++] = extra2;
     env[ek] = 0;
     return np_run(av, rq_work, (char *const *)env, 50, r, why, sizeof why);
 }
@@ -68,6 +73,7 @@ static long rq_trace(const np_result *r, const char *what) {
     for (i = 0; r->err && i + nl <= (long)r->errn; i++) if (!tx_cmp(r->err + i, nl, nd, nl)) { i += nl; while (i < (long)r->errn && r->err[i] >= '0' && r->err[i] <= '9') v = v * 10 + (r->err[i++] - '0'); return v; }
     return -1;
 }
+static long rq_now_ms(void) { return sy_now_ms(); }
 static int rq_same(const np_result *a, const np_result *b) {
     return a->rc == b->rc && a->outn == b->outn && (!a->outn || !memcmp(a->out, b->out, a->outn)) &&
            a->errn == b->errn && (!a->errn || !memcmp(a->err, b->err, a->errn));
@@ -128,7 +134,7 @@ int main(int argc, char **argv) {
 
     /* the compile pool: its size is the job cap, whatever the number of cache misses */
     { np_result s1 = {0}, p2 = {0}, p8 = {0}, p1 = {0}; int t2;
-      t2 = rq_run("ps", 1, &s1) | rq_run_traced("p2", "UNISACC_RUN_SPLIT_JOBS=2", &p2) | rq_run_traced("p8", 0, &p8) | rq_run_traced("p1", "UNISACC_RUN_SPLIT_JOBS=1", &p1);
+      t2 = rq_run("ps", 1, &s1) | rq_run_traced("p2", "UNISACC_RUN_SPLIT_JOBS=2", 0, &p2) | rq_run_traced("p8", 0, 0, &p8) | rq_run_traced("p1", "UNISACC_RUN_SPLIT_JOBS=1", 0, &p1);
       tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want 2) rc=%d out=%ld/%ld", rq_trace(&p2, "pool-jobs"), rq_trace(&p2, "pool-peak"), p2.rc, (long)p2.outn, (long)s1.outn);
       rq_note(!t2 && p2.rc == 46 && p2.outn == s1.outn && !memcmp(p2.out, s1.out, s1.outn) && rq_trace(&p2, "pool-jobs") >= 5 && rq_trace(&p2, "pool-peak") == 2, "pool-cap-2", det);
       tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want 3..8) rc=%d", rq_trace(&p8, "pool-jobs"), rq_trace(&p8, "pool-peak"), p8.rc);
@@ -136,6 +142,18 @@ int main(int argc, char **argv) {
       tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want none) rc=%d", rq_trace(&p1, "pool-jobs"), rq_trace(&p1, "pool-peak"), p1.rc);
       rq_note(!t2 && p1.rc == 46 && p1.outn == s1.outn && !memcmp(p1.out, s1.out, s1.outn) && rq_trace(&p1, "pool-jobs") == -1 && rq_trace(&p1, "pool-peak") == -1, "pool-serial", det);
       np_free(&s1); np_free(&p2); np_free(&p8); np_free(&p1); }
+
+    /* a job count far above 16 is the cap 16, not serial; a hung child is killed at the pool deadline and its units compile in the unit loop */
+    { np_result s1 = {0}, ph = {0}, pt = {0}; int t3; long t0, el;
+      t3 = rq_run("pgs", 1, &s1) | rq_run_traced("ph", "UNISACC_RUN_SPLIT_JOBS=100000", 0, &ph);
+      tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want >1) rc=%d", rq_trace(&ph, "pool-jobs"), rq_trace(&ph, "pool-peak"), ph.rc);
+      rq_note(!t3 && ph.rc == 46 && ph.outn == s1.outn && !memcmp(ph.out, s1.out, s1.outn) && rq_trace(&ph, "pool-peak") > 1, "pool-jobs-huge", det);
+      t0 = rq_now_ms();
+      t3 = rq_run_traced("pt", "UNISACC_RUN_SPLIT_TEST_HANG=1", "UNISACC_RUN_SPLIT_POOL_DEADLINE_S=2", &pt);
+      el = rq_now_ms() - t0;
+      tx_snprintf(det, sizeof det, "pool_timeout=%ld(want >=1) rc=%d out=%ld/%ld elapsed_ms=%ld", rq_trace(&pt, "pool-timeout"), pt.rc, (long)pt.outn, (long)s1.outn, el);
+      rq_note(!t3 && pt.rc == 46 && pt.outn == s1.outn && !memcmp(pt.out, s1.out, s1.outn) && rq_trace(&pt, "pool-timeout") >= 1, "pool-timeout", det);
+      np_free(&s1); np_free(&ph); np_free(&pt); }
 
     rq_put("up/c.cx", "#pragma cx module c\nint pc_val(int x) { return x * ; }\n");
     t = rq_run("bs", 1, &a) | rq_run("bp", 0, &b);
