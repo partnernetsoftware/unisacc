@@ -1,0 +1,38 @@
+#pragma cx use sys.proc
+#pragma cx use mem.bytes
+#pragma cx use text.fmt
+/* tools/check-gen-tier0-prelude.cx -- check for tools/gen-tier0-prelude.cx: (1) --check on the committed table is zero drift,
+ * (2) a mutated copy of the table (one signature changed) must drift (rc 1), (3) a malformed row must be refused (rc 2).
+ * usage: cx tools/check-gen-tier0-prelude.cx -- [TMPDIR]   (scratch files go to TMPDIR, default $TMPDIR or /tmp) */
+static int run(const char *args) {
+    char cmd[2048], o[4096]; int cut = 0;
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/gen-tier0-prelude.cx -- %s 2>&1", args)) return 2;
+    char *av[] = { "./tools/bound", "40", "/bin/sh", "-c", cmd, 0 };
+    int rc = sy_run(av, o, sizeof o, &cut);
+    printf("  [%s] rc=%d %s", args, rc, o[0] ? o : "\n");
+    return rc;
+}
+static int put(const char *p, const char *b, long n) { FILE *f = fopen(p, "wb"); if (!f) return 1; long w = (long)fwrite(b, 1, n, f); return fclose(f) || w != n; }
+int main(int argc, char **argv) {
+    const char *d = argc > 1 ? argv[1] : getenv("TMPDIR"); if (!d || !d[0]) d = "/tmp";
+    int bad = 0; char a[1024], m[512], x[512];
+    if (cx_fmt(m, sizeof m, "%s/t0prelude-mut-%d.tsv", d, (int)getpid())) return 2;
+    if (cx_fmt(x, sizeof x, "%s/t0prelude-bad-%d.tsv", d, (int)getpid())) return 2;
+    if (run("--check") != 0) { printf("FAIL zero-drift\n"); bad++; }
+    size_t n = 0; char *t = cx_read("exec/facts/tier0-prelude.tsv", &n);
+    if (!t) { printf("FAIL read table\n"); return 2; }
+    char *p = strstr(t, "int strcmp(const char *a");
+    if (!p) { printf("FAIL mutation anchor\n"); return 2; }
+    p[0] = 'I';
+    if (put(m, t, (long)n)) return 2;
+    if (cx_fmt(a, sizeof a, "--check --table %s", m)) return 2;
+    if (run(a) != 1) { printf("FAIL mutated table not red\n"); bad++; }
+    p[0] = 'i';
+    char *q = strstr(t, "\tfunc\t"); if (!q) return 2; if (mm_copy(q + 1, 4, "fanc", 4)) return 2;
+    if (put(x, t, (long)n)) return 2;
+    if (cx_fmt(a, sizeof a, "--check --table %s", x)) return 2;
+    if (run(a) != 2) { printf("FAIL bad row not refused\n"); bad++; }
+    unlink(m); unlink(x);
+    printf("CHECK_GEN_TIER0_PRELUDE\t%s\n", bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+}

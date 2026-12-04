@@ -1,0 +1,431 @@
+#pragma cx module pp
+/* cx/tier0/pp.cx - tier0 lexical-level C preprocessor for the tier0 executor (does not reuse product e2).
+ *
+ * Module tier0.pp (#pragma cx use tier0.pp); command line: cx tools/t0-pp.cx -- FILE   prints the expanded token stream (one chunk per line, tokens
+ *                                           separated by one space); exit 0, REJECT exit 3, IO error exit 2.
+ * Library entry: int t0_pp(path, src, n, out, cap, &outn, why, whycap) returns 0 ok, 1 REJECT
+ * (why = "kind:line"), 2 internal capacity error. Designed for cx/tier0/emit.cx to call before parsing.
+ *
+ * Supported: object-like and function-like macros, variadic macros (... and __VA_ARGS__, empty variadic part), #undef, #if/#ifdef/#ifndef/#elif/#else/#endif,
+ * defined X / defined(X), integer constant expressions (64-bit signed, u/l suffixes, hex/octal, char).
+ * #pragma cx / #pragma unisa lines are kept verbatim. Explicit rejects: #include, # and ## in macro
+ * bodies, #error, unknown directives, unbalanced conditionals, unterminated macro calls.
+ * Predefined macros: the product -E takes them from exec/pp/predefines.tsv (generated into
+ * cx/compiler/predefname.cx by tools/predef-gen.cx). This unit uses an explicit lnx/x86_64 list
+ * copied from that table (all bodies 1); wiring to the fact table is a TODO.
+ * Prelude: the macro environment of include/cx-flat.h (what product -E reads via include/cx.h) is loaded
+ * from its directives only; macros there that use # ## or ... are registered but reject when used.
+ * Env: T0PP_PRELUDE=PATH|none, T0PP_TABLE=PATH, T0PP_STATS=1 (prints T0PP_PRELUDE_US on stderr), T0PP_MUTATE=noargexp.
+ * T0PP_MUTATE stays in the module on purpose: it flips an internal step (argument pre-expansion) that no
+ * caller-side input can reach; only tools/check-tier0-pp.cx sets it, product callers (emit.cx) never do.
+ * Known gaps: no rescan of a function-like name produced by an expansion against tokens that follow
+ * the expansion's argument list across nesting levels beyond the current chunk; __FILE__/__LINE__ unsupported.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use sys.mem
+#pragma cx use mem.heap
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+#define PP_MAXTOK (1 << 21)
+#define PP_MAXMAC 8192
+#define PP_STK (1 << 22)
+#define PP_R (1 << 16)
+
+typedef struct { const char *s; int n; int line; } PTok;
+typedef struct { const char *name; int nn; int fn; int np; int b0; int bn; int live; } PMac;
+
+static PTok g_t[PP_MAXTOK]; static int g_nt;
+static PMac g_m[PP_MAXMAC]; static int g_nm;
+static int g_stk[PP_STK]; static int g_sp;
+static char *g_why; static int g_whycap; static int g_rej;
+static char *g_out; static long g_cap, g_on;
+static int g_dis[PP_MAXMAC], g_bad[PP_MAXMAC], g_va[PP_MAXMAC]; /* g_va: last parameter is ... (__VA_ARGS__) */
+static int g_mut_noargexp, g_objonly;
+static const char *g_path = ""; /* __FILE__ spelling: the path given to t0_pp */ /* T0PP_MUTATE=noargexp: self-mutation for the checker, args substituted unexpanded */
+
+static int pp_isid(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9'); }
+static int pp_eq(const PTok *t, const char *s) { int i; for (i = 0; i < t->n; i++) if (s[i] != t->s[i]) return 0; return s[t->n] == 0; }
+static int pp_teq(const PTok *a, const char *s, int n) { int i; if (a->n != n) return 0; for (i = 0; i < n; i++) if (a->s[i] != s[i]) return 0; return 1; }
+static void pp_reject(const char *kind, int line) { if (!g_rej) { tx_snprintf(g_why, g_whycap, "%s:%d", kind, line); g_rej = 1; } }
+
+static int pp_add(const char *s, int n, int line) { if (g_nt >= PP_MAXTOK) { pp_reject("capacity", line); return -1; } g_t[g_nt].s = s; g_t[g_nt].n = n; g_t[g_nt].line = line; return g_nt++; }
+
+/* lex one logical line [p,e) (continuations already spliced) into tokens appended to g_t */
+static const char *P3[] = { "<<=", ">>=", "...", 0 };
+static const char *P2[] = { "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", 0 };
+static void pp_lex(const char *p, const char *e, int line) {
+    while (p < e && !g_rej) {
+        const char *q = p; int k;
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\f' || *p == '\v') { p++; continue; }
+        if (pp_isid(*p) && !(*p >= '0' && *p <= '9')) { while (q < e && pp_isid(*q)) q++; }
+        else if ((*p >= '0' && *p <= '9') || (*p == '.' && p + 1 < e && p[1] >= '0' && p[1] <= '9')) {
+            q++; while (q < e && (pp_isid(*q) || *q == '.' || ((*q == '+' || *q == '-') && (q[-1] == 'e' || q[-1] == 'E' || q[-1] == 'p' || q[-1] == 'P')))) q++;
+        } else if (*p == '"' || *p == '\'') {
+            char d = *p; q++; while (q < e && *q != d) { if (*q == '\\' && q + 1 < e) q++; q++; }
+            if (q >= e) { pp_reject("unterminated-literal", line); return; } q++;
+        } else {
+            for (k = 0; P3[k]; k++) if (e - p >= 3 && p[0] == P3[k][0] && p[1] == P3[k][1] && p[2] == P3[k][2]) break;
+            if (P3[k]) q = p + 3;
+            else { for (k = 0; P2[k]; k++) if (e - p >= 2 && p[0] == P2[k][0] && p[1] == P2[k][1]) break; q = P2[k] ? p + 2 : p + 1; }
+        }
+        pp_add(p, (int)(q - p), line); p = q;
+    }
+}
+
+static int pp_find(const PTok *t) { int i; for (i = g_nm - 1; i >= 0; i--) if (g_m[i].live && g_m[i].nn == t->n && !tx_cmp(g_m[i].name, t->n, t->s, t->n)) return i; return -1; }
+
+static void pp_emit(const char *s, long n) { if (g_on + n + 2 > g_cap) { pp_reject("capacity", 0); return; } while (n-- > 0) g_out[g_on++] = *s++; }
+
+/* expand tokens in[0..n) into out (on g_stk); returns count */
+static int pp_expand(const int *in, int n, int *out, int cap);
+static int pp_push(int *out, int *k, int cap, int t) { if (*k >= cap) { pp_reject("capacity", g_t[t].line); return 0; } out[(*k)++] = t; return 1; }
+static int pp_expand(const int *in, int n, int *out, int cap) {
+    int i = 0, k = 0;
+    while (i < n && !g_rej) {
+        PTok *t = &g_t[in[i]]; int m = pp_isid(t->s[0]) && !(t->s[0] >= '0' && t->s[0] <= '9') ? pp_find(t) : -1;
+        if (m < 0 && t->n == 8 && t->s[0] == '_' && (pp_eq(t, "__FILE__") || pp_eq(t, "__LINE__"))) {
+            static char lit[1 << 16]; static long ln_; int z; long st = ln_;
+            if (ln_ + 600 >= (long)sizeof lit) ln_ = 0, st = 0;
+            if (t->s[2] == 'F') { long pl = tx_len(g_path, 500); lit[ln_++] = '"'; for (z = 0; z < pl; z++) lit[ln_++] = g_path[z]; lit[ln_++] = '"'; }
+            else ln_ += tx_snprintf(lit + ln_, 24, "%d", t->line);
+            pp_push(out, &k, cap, pp_add(lit + st, (int)(ln_ - st), t->line)); i++; continue;
+        }
+        if (m < 0 || g_dis[m]) { pp_push(out, &k, cap, in[i]); i++; continue; }
+        if (g_objonly && g_m[m].fn) { pp_push(out, &k, cap, in[i]); i++; continue; }
+        if (g_bad[m]) { pp_reject("prelude-macro", t->line); return k; }
+        if (!g_m[m].fn) {
+            int r; g_dis[m] = 1; r = pp_expand(&g_stk[g_m[m].b0], g_m[m].bn, out + k, cap - k); g_dis[m] = 0; k += r; i++; continue;
+        } else {
+            int j = i + 1, depth = 0, na = 0, as[64], ae[64], s0, *sub, sn = 0, b, r, save = g_sp;
+            if (j >= n || !pp_eq(&g_t[in[j]], "(")) { pp_push(out, &k, cap, in[i]); i++; continue; }
+            j++; as[0] = j;
+            for (; j < n; j++) {
+                PTok *u = &g_t[in[j]];
+                if (pp_eq(u, "(")) depth++;
+                else if (pp_eq(u, ")")) { if (depth == 0) break; depth--; }
+                else if (pp_eq(u, ",") && depth == 0 && !(g_va[m] && na >= g_m[m].np - 1)) { if (na >= 62) { pp_reject("too-many-args", u->line); return k; } ae[na++] = j; as[na] = j + 1; }
+            }
+            if (j >= n) { pp_reject("unterminated-call", t->line); return k; }
+            ae[na] = j; na++;
+            if (g_m[m].np == 0 && na == 1 && as[0] == ae[0]) na = 0;
+            if (g_va[m] && na == g_m[m].np - 1) { as[na] = j; ae[na] = j; na++; } /* empty variadic part */
+            if (na != g_m[m].np) { pp_reject("arg-count", t->line); return k; }
+            /* pre-expand args */
+            {
+                int ex0[64], exn[64], a;
+                for (a = 0; a < na; a++) { ex0[a] = g_sp; g_sp += PP_R; exn[a] = g_mut_noargexp ? 0 : pp_expand(in + as[a], ae[a] - as[a], &g_stk[ex0[a]], PP_R);
+                    if (g_mut_noargexp) { int q; for (q = as[a]; q < ae[a]; q++) g_stk[ex0[a] + exn[a]++] = in[q]; } g_sp = ex0[a] + exn[a]; }
+                s0 = g_sp; sub = &g_stk[s0];
+                for (b = 0; b < g_m[m].bn; b++) {
+                    int bt = g_stk[g_m[m].b0 + b], p, hit = -1;
+                    for (p = 0; p < g_m[m].np; p++) if (g_t[bt].n == g_t[g_m[m].b0 > 0 ? 0 : 0].n * 0 + g_t[bt].n && pp_teq(&g_t[bt], g_t[g_stk[g_m[m].b0 - g_m[m].np + p]].s, g_t[g_stk[g_m[m].b0 - g_m[m].np + p]].n)) { hit = p; break; }
+                    if (hit < 0) { sub[sn++] = bt; }
+                    else { int q; for (q = 0; q < exn[hit]; q++) sub[sn++] = g_stk[ex0[hit] + q]; }
+                    if (s0 + sn + 1024 >= PP_STK) { pp_reject("capacity", t->line); return k; }
+                }
+                g_sp = s0 + sn;
+                g_dis[m] = 1; r = pp_expand(sub, sn, out + k, cap - k); g_dis[m] = 0; k += r;
+            }
+            g_sp = save; i = j + 1;
+        }
+    }
+    return k;
+}
+
+/* ---- #if expression ---- */
+static int *g_e; static int g_en, g_ep, g_eline;
+static long pp_cond(void);
+/* ---- #if expression ----
+   g_u: unsignedness of the value just returned (C usual arithmetic conversions on intmax/uintmax);
+   g_dead > 0 while evaluating an operand that short-circuit (&& || ?:) leaves unevaluated: no div-zero reject there. */
+static int g_u, g_dead;
+static int pp_at(const char *s) { return g_ep < g_en && pp_eq(&g_t[g_e[g_ep]], s); }
+static long pp_num(PTok *t) {
+    const char *s = t->s; int n = t->n, i = 0; long v = 0; unsigned long uv = 0; int hex = 0;
+    g_u = 0;
+    if (s[0] == '\'') { if (s[1] == '\\') { char c = s[2]; return c == 'n' ? 10 : c == 't' ? 9 : c == '0' ? 0 : c == 'r' ? 13 : c; } return (unsigned char)s[1]; }
+    if (n > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { hex = 1; for (i = 2; i < n; i++) { char c = s[i]; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; if (d < 0) break; uv = uv * 16 + (unsigned long)d; } }
+    else if (s[0] == '0') { hex = 1; for (i = 1; i < n && s[i] >= '0' && s[i] <= '7'; i++) uv = uv * 8 + (unsigned long)(s[i] - '0'); }
+    else { for (i = 0; i < n && s[i] >= '0' && s[i] <= '9'; i++) uv = uv * 10 + (unsigned long)(s[i] - '0'); }
+    for (; i < n; i++) { if (s[i] == 'u' || s[i] == 'U') g_u = 1; else if (s[i] != 'l' && s[i] != 'L') { pp_reject("bad-number", g_eline); return 0; } }
+    if (hex && uv > 0x7fffffffffffffffUL) g_u = 1; /* hex/octal beyond intmax is uintmax */
+    v = (long)uv; return v;
+}
+static long pp_unary(void) {
+    PTok *t; if (g_ep >= g_en) { pp_reject("expr", g_eline); return 0; }
+    t = &g_t[g_e[g_ep]];
+    if (pp_eq(t, "(")) { long v; int u; g_ep++; v = pp_cond(); u = g_u; if (!pp_at(")")) { pp_reject("expr-paren", g_eline); return 0; } g_ep++; g_u = u; return v; }
+    if (pp_eq(t, "-")) { long v; g_ep++; v = pp_unary(); return (long)(0UL - (unsigned long)v); }
+    if (pp_eq(t, "+")) { g_ep++; return pp_unary(); }
+    if (pp_eq(t, "~")) { g_ep++; return ~pp_unary(); }
+    if (pp_eq(t, "!")) { long v; g_ep++; v = pp_unary(); g_u = 0; return !v; }
+    g_ep++;
+    if ((t->s[0] >= '0' && t->s[0] <= '9') || t->s[0] == '\'') return pp_num(t);
+    g_u = 0;
+    if (pp_isid(t->s[0])) return 0;
+    pp_reject("expr", g_eline); return 0;
+}
+static int pp_prec(PTok *t) {
+    static const char *ops[] = { "*", "/", "%", "+", "-", "<<", ">>", "<", ">", "<=", ">=", "==", "!=", "&", "^", "|", "&&", "||", 0 };
+    static const int pr[] = { 10, 10, 10, 9, 9, 8, 8, 7, 7, 7, 7, 6, 6, 5, 4, 3, 2, 1 };
+    int i; for (i = 0; ops[i]; i++) if (pp_eq(t, ops[i])) return pr[i]; return 0;
+}
+static long pp_bin(int minp) {
+    long l = pp_unary(); int lu = g_u;
+    while (g_ep < g_en && !g_rej) {
+        PTok *t = &g_t[g_e[g_ep]]; int p = pp_prec(t), u, ru, sc; long r; unsigned long a, b;
+        if (!p || p < minp) break;
+        g_ep++;
+        sc = t->n == 2 && ((t->s[0] == '&' && t->s[1] == '&' && !l) || (t->s[0] == '|' && t->s[1] == '|' && l));
+        if (sc) g_dead++;
+        r = pp_bin(p + 1); ru = g_u;
+        if (sc) g_dead--;
+        u = lu || ru; a = (unsigned long)l; b = (unsigned long)r;
+        switch (t->s[0]) {
+        case '*': l = (long)(a * b); break;
+        case '/': if (!r) { if (!g_dead) { pp_reject("div-zero", g_eline); return 0; } l = 0; break; } l = u ? (long)(a / b) : l / r; break;
+        case '%': if (!r) { if (!g_dead) { pp_reject("div-zero", g_eline); return 0; } l = 0; break; } l = u ? (long)(a % b) : l % r; break;
+        case '+': l = (long)(a + b); break;
+        case '-': l = (long)(a - b); break;
+        case '<': if (t->n == 1) { l = u ? a < b : l < r; u = 0; } else if (t->s[1] == '<') { l = (long)(a << (r & 63)); u = lu; } else { l = u ? a <= b : l <= r; u = 0; } break;
+        case '>': if (t->n == 1) { l = u ? a > b : l > r; u = 0; } else if (t->s[1] == '>') { l = lu ? (long)(a >> (r & 63)) : l >> (r & 63); u = lu; } else { l = u ? a >= b : l >= r; u = 0; } break;
+        case '=': l = l == r; u = 0; break;
+        case '!': l = l != r; u = 0; break;
+        case '&': if (t->n == 1) l = l & r; else { l = l && r; u = 0; } break;
+        case '^': l = l ^ r; break;
+        case '|': if (t->n == 1) l = l | r; else { l = l || r; u = 0; } break;
+        }
+        lu = u;
+    }
+    g_u = lu; return l;
+}
+static long pp_cond(void) {
+    long c = pp_bin(1);
+    if (pp_at("?")) { long a, b; int au, bu; g_ep++; if (!c) g_dead++; a = pp_cond(); au = g_u; if (!c) g_dead--; if (!pp_at(":")) { pp_reject("expr-ternary", g_eline); return 0; } g_ep++; if (c) g_dead++; b = pp_cond(); bu = g_u; if (c) g_dead--; g_u = au || bu; return c ? a : b; }
+    return c;
+}
+static long pp_ifexpr(int t0, int t1, int line) {
+    int save = g_sp, n = 0, i, *pre = &g_stk[g_sp], k; long v;
+    for (i = t0; i < t1; i++) {
+        if (pp_eq(&g_t[i], "defined")) {
+            int par = 0, id; i++;
+            if (i < t1 && pp_eq(&g_t[i], "(")) { par = 1; i++; }
+            if (i >= t1) { pp_reject("defined", line); return 0; }
+            id = i; if (par) { i++; if (i >= t1 || !pp_eq(&g_t[i], ")")) { pp_reject("defined", line); return 0; } }
+            pre[n++] = pp_add(pp_find(&g_t[id]) >= 0 ? "1" : "0", 1, line);
+        } else pre[n++] = i;
+    }
+    g_sp += n;
+    { int r0 = g_sp; g_sp += PP_R; k = pp_expand(pre, n, &g_stk[r0], PP_R); g_e = &g_stk[r0]; }
+    g_en = k; g_ep = 0; g_eline = line;
+    v = pp_cond();
+    if (g_ep != g_en) pp_reject("expr-trailing", line);
+    g_sp = save; return v;
+}
+
+static void pp_define_pre(const char *name) { static char one[] = "1"; int b; g_m[g_nm].name = name; g_m[g_nm].nn = (int)tx_len(name, 256); g_m[g_nm].fn = 0; g_m[g_nm].np = 0; b = pp_add(one, 1, 0); g_m[g_nm].b0 = g_sp; g_stk[g_sp++] = b; g_m[g_nm].bn = 1; g_m[g_nm].live = 1; g_nm++; }
+
+static void pp_flush(int c0) {
+    int n = g_nt - c0, *in = &g_stk[g_sp], k, i, save = g_sp;
+    if (n <= 0) return;
+    for (i = 0; i < n; i++) in[i] = c0 + i;
+    g_sp += n;
+    { int r0 = g_sp, rc_ = (PP_STK - g_sp) / 2; g_sp += rc_; k = pp_expand(in, n, &g_stk[r0], rc_); g_sp = r0; }
+    for (i = 0; i < k && !g_rej; i++) { PTok *t = &g_t[g_stk[g_sp + i]]; if (i) pp_emit(" ", 1); pp_emit(t->s, t->n); }
+    pp_emit("\n", 1);
+    g_sp = save;
+}
+
+/* prel=1: prelude mode (macro environment only): text lines and output are dropped, pragmas/#error/
+   unknown directives are ignored, macros using # ## or ... are registered as bad (using one rejects). */
+static int pp_proc(const char *src, long n, char *spl, long splcap, int prel) {
+    int cs[256], csdone[256], csel[256], depth = 0, line = 1, c0;
+    long i = 0;
+    {
+        long o = 0; int instr = 0; char q = 0;
+        if (n + 2 > splcap) { pp_reject("capacity", 0); return 2; }
+        for (i = 0; i < n; i++) {
+            char c = src[i];
+            if (c == '\\' && i + 1 < n && src[i + 1] == '\n') { i++; spl[o++] = '\v'; continue; } /* \v marks a spliced newline (whitespace) */
+            if (instr) { spl[o++] = c; if (c == '\\' && i + 1 < n) { spl[o++] = src[++i]; } else if (c == q || c == '\n') instr = 0; continue; }
+            if (c == '"' || c == '\'') { instr = 1; q = c; spl[o++] = c; continue; }
+            if (c == '/' && i + 1 < n && src[i + 1] == '*') { i += 2; spl[o++] = ' '; while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/')) { if (src[i] == '\n') spl[o++] = '\n'; i++; } i++; continue; }
+            if (c == '/' && i + 1 < n && src[i + 1] == '/') { while (i < n && src[i] != '\n') i++; i--; continue; }
+            spl[o++] = c;
+        }
+        spl[o] = 0; n = o;
+    }
+    c0 = g_nt; i = 0;
+    while (i < n && !g_rej) {
+        long e = i, p; int active = 1, d;
+        while (e < n && spl[e] != '\n') e++;
+        for (d = 0; d < depth; d++) if (!cs[d]) active = 0;
+        p = i; while (p < e && (spl[p] == ' ' || spl[p] == '\t' || spl[p] == '\v')) p++;
+        if (line == 1 && !prel && e - i >= 2 && spl[i] == '#' && spl[i + 1] == '!') { /* shebang line, skipped like product -E */ }
+        else if (p < e && spl[p] == '#') {
+            int t0, t1; PTok *dir;
+            pp_flush(c0);
+            t0 = g_nt; pp_lex(spl + p + 1, spl + e, line); t1 = g_nt;
+            if (g_rej) break;
+            if (t0 == t1) { /* null directive */ }
+            else {
+                dir = &g_t[t0];
+                if (pp_eq(dir, "ifdef") || pp_eq(dir, "ifndef") || pp_eq(dir, "if")) {
+                    long v = 0;
+                    if (depth >= 255) { pp_reject("if-depth", line); break; }
+                    if (active) {
+                        if (pp_eq(dir, "if")) v = pp_ifexpr(t0 + 1, t1, line);
+                        else { if (t1 - t0 < 2) { pp_reject("ifdef-name", line); break; } v = pp_find(&g_t[t0 + 1]) >= 0; if (dir->n == 6) v = !v; }
+                    }
+                    cs[depth] = active && v; csdone[depth] = !active || v; csel[depth] = 0; depth++;
+                } else if (pp_eq(dir, "elif")) {
+                    int pa = 1; if (!depth || csel[depth - 1]) { pp_reject("elif", line); break; }
+                    for (d = 0; d < depth - 1; d++) if (!cs[d]) pa = 0;
+                    if (csdone[depth - 1] || !pa) cs[depth - 1] = 0;
+                    else { long v = pp_ifexpr(t0 + 1, t1, line); cs[depth - 1] = v != 0; csdone[depth - 1] = v != 0; }
+                } else if (pp_eq(dir, "else")) {
+                    if (!depth || csel[depth - 1]) { pp_reject("else", line); break; }
+                    cs[depth - 1] = !csdone[depth - 1]; csdone[depth - 1] = 1; csel[depth - 1] = 1;
+                    { int pa = 1; for (d = 0; d < depth - 1; d++) if (!cs[d]) pa = 0; if (!pa) cs[depth - 1] = 0; }
+                } else if (pp_eq(dir, "endif")) {
+                    if (!depth) { pp_reject("endif", line); break; } depth--;
+                } else if (!active) {
+                } else if (pp_eq(dir, "define")) {
+                    PTok *nm; int j = t0 + 2, np = 0, b, pstart, bad = 0, va = 0;
+                    if (t1 - t0 < 2) { pp_reject("define", line); break; }
+                    nm = &g_t[t0 + 1];
+                    if (g_nm >= PP_MAXMAC - 1) { pp_reject("capacity", line); break; }
+                    { int old = pp_find(nm); if (old >= 0) g_m[old].live = 0; }
+                    g_m[g_nm].name = nm->s; g_m[g_nm].nn = nm->n; g_m[g_nm].fn = 0;
+                    pstart = g_sp;
+                    if (j < t1 && pp_eq(&g_t[j], "(") && g_t[j].s == nm->s + nm->n) {
+                        g_m[g_nm].fn = 1; j++;
+                        while (j < t1 && !pp_eq(&g_t[j], ")")) {
+                            if (pp_eq(&g_t[j], "...")) { if (prel) { bad = 1; j++; continue; } g_stk[g_sp++] = pp_add("__VA_ARGS__", 11, line); np++; va = 1; j++; continue; }
+                            if (!pp_eq(&g_t[j], ",")) { g_stk[g_sp++] = j; np++; }
+                            j++;
+                        }
+                        if (g_rej) break;
+                        if (j >= t1) { pp_reject("define-params", line); break; }
+                        j++;
+                    }
+                    g_m[g_nm].np = np; g_m[g_nm].b0 = g_sp;
+                    for (b = j; b < t1; b++) { if (g_t[b].s[0] == '#') { if (prel) { bad = 1; continue; } pp_reject(g_t[b].n == 2 ? "paste" : "stringize", line); break; } g_stk[g_sp++] = b; }
+                    if (g_rej) break;
+                    g_m[g_nm].bn = g_sp - g_m[g_nm].b0; g_m[g_nm].live = 1; g_bad[g_nm] = bad; g_va[g_nm] = va; g_nm++;
+                    (void)pstart;
+                } else if (pp_eq(dir, "undef")) {
+                    int old; if (t1 - t0 < 2) { pp_reject("undef", line); break; } old = pp_find(&g_t[t0 + 1]); if (old >= 0) g_m[old].live = 0;
+                } else if (prel) {
+                } else if (pp_eq(dir, "pragma")) {
+                    if (t1 - t0 >= 2 && (pp_eq(&g_t[t0 + 1], "cx") || pp_eq(&g_t[t0 + 1], "unisa"))) { pp_emit(spl + p, e - p); pp_emit("\n", 1); }
+                } else if (pp_eq(dir, "include")) { pp_reject("include", line); break; }
+                else { pp_reject("directive", line); break; }
+            }
+            c0 = g_nt;
+        } else if (active && !prel) {
+            pp_lex(spl + i, spl + e, line);
+        }
+        line++; i = e + 1;
+    }
+    if (!g_rej && !prel) pp_flush(c0);
+    if (!g_rej && depth) pp_reject("unterminated-if", line);
+    return g_rej ? 1 : 0;
+}
+
+/* Implicit prelude macro environment: product -E reads include/cx.h -> include/cx-flat.h for every .cx unit.
+   Default source is the pre-extracted table cx/tier0/prelude-macros.tsv (generated by tools/t0-prelude-gen.cx
+   from include/cx-flat.h, untrimmed: __UNISA_FTRIM_LIBC undefined, so every libc gate is open; the executor
+   needs semantic equivalence only, not the product's per-unit libc trim). Table row:
+   name<TAB>fn<TAB>bad<TAB>params (space separated)<TAB>body tokens (space separated).
+   T0PP_PRELUDE=PATH(.h) processes that header's directives instead; T0PP_PRELUDE=none disables. */
+static long g_prelude_us;
+/* g_objonly (T0PP_OBJONLY=1): function-like macros are not expanded (checker equivalence pass) */
+/* Table location (not fixed to the cwd): T0PP_TABLE=PATH, else cx/tier0/prelude-macros.tsv searched in the
+   input file's directory and its parents, then in the cwd and its parents (up to 12 levels each). Only ENOENT
+   moves the search on; any other read error, or no table found at all, is a REJECT that names the errno. */
+static int pp_find_table(char *b, long cap, int *err) {
+    const char *tt = sy_env("T0PP_TABLE"); char dir[1024]; long dn = 0, i; int lv, pass;
+    if (tt && tt[0]) { tx_snprintf(b, cap, "%s", tt); return 1; }
+    for (pass = 0; pass < 2; pass++) {
+        if (pass == 0) { dn = 0; for (i = 0; g_path[i] && i < (long)sizeof dir - 1; i++) dir[i] = g_path[i]; dir[i] = 0; dn = i; while (dn > 0 && dir[dn - 1] != '/') dn--; dir[dn] = 0; if (!dn) continue; }
+        else { dir[0] = 0; dn = 0; }
+        for (lv = 0; lv < 12; lv++) {
+            unsigned char *t = 0; int64_t tn = 0; int rc; long k = 0, z;
+            for (z = 0; z < dn && k < cap - 64; z++) b[k++] = dir[z];
+            for (z = 0; z < lv && k < cap - 64; z++) { b[k++] = '.'; b[k++] = '.'; b[k++] = '/'; }
+            tx_snprintf(b + k, cap - k, "cx/tier0/prelude-macros.tsv");
+            rc = sy_read_file(b, &t, &tn, 1 << 21);
+            if (t) mm_free(t);
+            if (rc == 0) return 1;
+            if (rc != -ENOENT && rc != -ENOTDIR) { *err = -rc; return 0; }
+        }
+    }
+    *err = ENOENT; return 0;
+}
+static void pp_prelude(void) {
+    static char pbuf[1 << 21]; char *b = 0; int64_t n = 0; const char *path = sy_env("T0PP_PRELUDE"); long t0 = (long)(sy_mono_ns() / 1000); int rc;
+    if (path && path[0] == 'n' && path[1] == 'o') return;
+    if (path && path[0]) {
+        if ((rc = sy_read_file(path, (unsigned char **)&b, &n, 1 << 21)) != 0 || !b) { char w[64]; tx_snprintf(w, sizeof w, "prelude-read-errno%d", -rc); pp_reject(w, 0); return; }
+        pp_proc(b, (long)n, pbuf, sizeof pbuf, 1);
+    } else {
+        long i = 0; static char tp[1400]; int err = 0;
+        if (!pp_find_table(tp, sizeof tp, &err)) { char w[64]; tx_snprintf(w, sizeof w, "prelude-table-errno%d", err); pp_reject(w, 0); return; }
+        if ((rc = sy_read_file(tp, (unsigned char **)&b, &n, 1 << 21)) != 0 || !b) { char w[64]; tx_snprintf(w, sizeof w, "prelude-table-errno%d", -rc); pp_reject(w, 0); return; }
+        while (i < n && !g_rej) {
+            long f[5], fe[5]; int c = 0, k;
+            f[0] = i;
+            while (i < n && b[i] != '\n') { if (b[i] == '\t' && c < 4) { fe[c] = i; f[++c] = i + 1; } i++; }
+            fe[c] = i; i++;
+            if (b[f[0]] == '#' || c != 4) continue;
+            if (g_nm >= PP_MAXMAC - 1) { pp_reject("capacity", 0); break; }
+            { PTok t; int old; t.s = b + f[0]; t.n = (int)(fe[0] - f[0]); t.line = 0; old = pp_find(&t); if (old >= 0) g_m[old].live = 0; }
+            g_m[g_nm].name = b + f[0]; g_m[g_nm].nn = (int)(fe[0] - f[0]); g_m[g_nm].fn = b[f[1]] == '1'; g_bad[g_nm] = b[f[2]] == '1';
+            k = g_nt; pp_lex(b + f[3], b + fe[3], 0);
+            g_m[g_nm].np = g_nt - k; { int q; for (q = k; q < g_nt; q++) g_stk[g_sp++] = q; }
+            g_m[g_nm].b0 = g_sp; k = g_nt; pp_lex(b + f[4], b + fe[4], 0); { int q; for (q = k; q < g_nt; q++) g_stk[g_sp++] = q; }
+            g_m[g_nm].bn = g_sp - g_m[g_nm].b0; g_m[g_nm].live = 1; g_nm++;
+        }
+    }
+    if (g_rej) { char w[200]; tx_snprintf(w, sizeof w, "prelude-%s", g_why); g_rej = 0; pp_reject(w, 0); }
+    g_prelude_us = (long)(sy_mono_ns() / 1000) - t0;
+}
+
+static int g_npre;
+int t0_pp(const char *path, const char *src, long n, char *out, long cap, long *outn, char *why, int whycap) {
+    static char sbuf[1 << 24]; long i;
+    g_path = path ? path : "";
+    g_nt = 0; g_nm = 0; g_sp = 0; g_rej = 0; g_dead = 0; g_why = why; g_whycap = whycap; g_out = out; g_cap = cap; g_on = 0; why[0] = 0;
+    for (i = 0; i < PP_MAXMAC; i++) { g_dis[i] = 0; g_bad[i] = 0; g_va[i] = 0; }
+    /* predefined: copy of exec/pp/predefines.tsv rows for lnx x86_64 (TODO: read the fact table) */
+    pp_define_pre("__linux__"); pp_define_pre("__unix__"); pp_define_pre("__ELF__"); pp_define_pre("__x86_64__"); pp_define_pre("__LP64__"); pp_define_pre("__UNISA__");
+    g_npre = g_nm;
+    { const char *mu = sy_env("T0PP_MUTATE"); g_mut_noargexp = mu && mu[0] == 'n'; }
+    { const char *oo = sy_env("T0PP_OBJONLY"); g_objonly = oo && oo[0] == '1'; }
+    pp_prelude();
+    if (!g_rej) pp_proc(src, n, sbuf, sizeof sbuf, 0);
+    *outn = g_on;
+    if (g_rej) return tx_cmp(why, 8, "capacity", 8) ? 1 : 2;
+    return 0;
+}
+
+/* t0_pp_dump: print the macro table rows defined after the predefined ones (tools/t0-prelude-gen.cx) */
+void t0_pp_dump(void) {
+    static char o[1 << 21]; long k = 0; int m, q;
+    for (m = g_npre; m < g_nm; m++) {
+        if (!g_m[m].live || k + 4096 > (long)sizeof o) continue;
+        for (q = 0; q < g_m[m].nn; q++) o[k++] = g_m[m].name[q];
+        o[k++] = '\t'; o[k++] = g_m[m].fn ? '1' : '0'; o[k++] = '\t'; o[k++] = g_bad[m] ? '1' : '0'; o[k++] = '\t';
+        for (q = 0; q < g_m[m].np; q++) { PTok *t = &g_t[g_stk[g_m[m].b0 - g_m[m].np + q]]; int z; if (q) o[k++] = ' '; for (z = 0; z < t->n; z++) o[k++] = t->s[z]; }
+        o[k++] = '\t';
+        for (q = 0; q < g_m[m].bn; q++) { PTok *t = &g_t[g_stk[g_m[m].b0 + q]]; int z; if (q) o[k++] = ' '; for (z = 0; z < t->n; z++) o[k++] = t->s[z]; }
+        o[k++] = '\n';
+    }
+    sy_write_all(1, o, k);
+}
+long t0_pp_prelude_us(void) { return g_prelude_us; }
+int t0_pp_nmacros(void) { return g_nm; }
