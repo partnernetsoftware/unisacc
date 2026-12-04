@@ -84,9 +84,69 @@ int ri_cont_id(const char *path, char hex[65]) {
    (so copying an APE or appending cache/ entries keeps the same identity),
    falling back to stat identity otherwise. */
 int rk_file(const char *path, char hex[65], int *names);
+static int rm_ident(const char *path, char hex[65], long limit);
+int rk_hex(const void *b, long n, char hex[65]);
+
+/* SHA-256 of the container bytes as they are now. The UPI1 pid in the head is a
+   declaration made at pack time and is not trusted here. The whole file is
+   digested, cache/ entries included: that can only cause a miss, never a stale hit.
+   Hot path: the digest is remembered under the stat identity (size, dev, ino,
+   mtime, ctime). It is remembered only for a file whose mtime and ctime are at
+   least two seconds old before the read and unchanged after it, so a later
+   rewrite (same size included) carries a different ctime, which the owner cannot
+   set back. Without dev numbers (Windows) the bytes are read every time. */
+static int ri_pkg_sha(const char *path, char hex[65]) {
+    sy_stat_t st;
+    char id[65];
+    char after[65];
+    char memo[560];
+    char dir[400];
+    char *b;
+    size_t n;
+    long ln;
+    long now;
+    int keep;
+    int i;
+    if (!path || !path[0]) return 1;
+    if (sy_stat(path, &st) || st.kind != 'f' || st.size < 0 || st.size > (1L << 28)) return 1;
+    now = sy_wall_s();
+    keep = st.dev != 0 && !rm_ident(path, id, 0) && !mc_cache_dir(dir, 400);
+    if (keep) {
+        ln = tx_len(dir, 400);
+        keep = ln > 0 && !tx_copy(memo, 560, dir, ln) && !tx_copy(memo + ln, 560 - ln, "/", 1) &&
+               !tx_copy(memo + ln + 1, 560 - ln - 1, id, 64) && !tx_copy(memo + ln + 65, 560 - ln - 65, ".prod", 5);
+    }
+    if (keep) {
+        n = 0;
+        b = cx_read(memo, &n);
+        if (b && n == 64) {
+            i = 0;
+            while (i < 64 && ri_hex_lo(b[i])) {
+                hex[i] = b[i];
+                i = i + 1;
+            }
+            if (i == 64) {
+                hex[64] = 0;
+                mm_free(b);
+                return 0;
+            }
+        }
+        mm_free(b);
+    }
+    n = 0;
+    b = cx_read(path, &n);
+    if (!b || n != (size_t)st.size || rk_hex(b, (long)n, hex)) {
+        mm_free(b);
+        return 1;
+    }
+    mm_free(b);
+    if (keep && !rm_ident(path, after, now) && tx_same(after, 64, id, 64) && cx_write(memo, hex, 64)) sy_unlink(memo);
+    return 0;
+}
+
 int rk_prod(const char *path, char hex[65]) {
     char two[130];
-    if (ri_cont_id(path, two)) return 1;
+    if (ri_pkg_sha(path, two)) return 1;
     /* The marker only chooses how to measure the actual running image. It
        never supplies an identity: a replacement image hashes differently. */
     const char *private_image=sy_env("UNISACC_APE_PRIVATE");
