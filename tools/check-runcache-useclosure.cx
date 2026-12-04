@@ -1,0 +1,98 @@
+/* tools/check-runcache-useclosure.cx -- -run 运行缓存键必须覆盖 use 模块闭包(键构造见 cx/runtime/rcident.cx rk_sources)。
+ * 临时目录造 A 根(cxroot.tsv 映射 pk -> lib,a.cx use pk.m,m 返回 1);各情形共用同一缓存目录(UNISACC_RUN_CACHE)。
+ * 因根内 sys.io 不可解析,脚本以退出码 100+v 表达 v。
+ *   cx tools/check-runcache-useclosure.cx -- [--mutate]
+ * --mutate 令一处期望值取错,必须出现 FAIL。输出 PASS<TAB>名 与 CHECK_RUNCACHE_USECLOSURE<TAB>failed=N。 */
+#pragma unisa use sys.io
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.proc
+#pragma unisa use sys.posix
+#pragma unisa use text.text
+#pragma unisa use text.fmt
+#pragma unisa use mem.heap
+#pragma unisa use mem.bytes
+
+static int failed;
+static int mutate;
+static char W[320];
+static char REPO[400];
+static char CACHE[400];
+
+static void put(const char *dir, const char *name, const char *body) {
+    char p[800];
+    cx_fmt(p, sizeof p, "%s/%s", dir, name);
+    if (cx_write(p, body, tx_len(body, 100000))) { failed++; sy_printf("FAIL\twrite %s\n", p); }
+}
+static void mk(const char *name) { char p[800]; cx_fmt(p, sizeof p, "%s/%s", W, name); mkdir(p, 0700); }
+static void mkroot(const char *name, const char *modbody) {
+    char d[400], l[400];
+    cx_fmt(d, sizeof d, "%s/%s", W, name);
+    mkdir(d, 0700);
+    cx_fmt(l, sizeof l, "%s/lib", d);
+    mkdir(l, 0700);
+    put(d, "cxroot.tsv", "CXROOT1\nR\tpk\tlib\n");
+    put(d, "a.cx", "#pragma cx use pk.m\nint main(void){ return 100 + pk_one(); }\n");
+    put(l, "m.cx", modbody);
+}
+/* 在 dir 内运行脚本(abs=1 用绝对路径,否则相对),返回 rc,输出入 *o */
+static int run(const char *dir, const char *script, int abs, char **o) {
+    char cmd[2000]; size_t n = 0; int rc;
+    *o = 0;
+    if (abs) cx_fmt(cmd, sizeof cmd, "cd %s && UNISACC_RUN_CACHE=%s sh %s/unisacc.com %s/%s/%s -- 2>&1", REPO, CACHE, REPO, W, dir, script);
+    else cx_fmt(cmd, sizeof cmd, "cd %s/%s && UNISACC_RUN_CACHE=%s sh %s/unisacc.com %s -- 2>&1", W, dir, CACHE, REPO, script);
+    char *v[] = {"sh", "-c", cmd, 0};
+    rc = cx_runv_timeout(v, 80, o, &n);
+    return rc;
+}
+static int has(const char *s, const char *needle) {
+    long n = tx_len(needle, 200), L, i;
+    if (!s) return 0;
+    L = tx_len(s, 100000);
+    for (i = 0; i + n <= L; i++) if (tx_same(s + i, n, needle, n)) return 1;
+    return 0;
+}
+static void expect_rc(const char *name, const char *dir, const char *script, int abs, int want) {
+    char *o; int rc = run(dir, script, abs, &o);
+    if (rc == want) sy_printf("PASS\t%s\trc=%d\n", name, rc);
+    else { failed++; sy_printf("FAIL\t%s\twant rc=%d got %d\n%s\n", name, want, rc, o ? o : ""); }
+    mm_free(o);
+}
+static void expect_undeclared(const char *name, const char *dir, int abs) {
+    char *o; int rc = run(dir, "a.cx", abs, &o);
+    if (rc != 0 && has(o, "undeclared")) sy_printf("PASS\t%s\trc=%d\n", name, rc);
+    else { failed++; sy_printf("FAIL\t%s\twant rc!=0 and undeclared, got rc=%d\n%s\n", name, rc, o ? o : ""); }
+    mm_free(o);
+}
+
+int main(int argc, char **argv) {
+    int i;
+    for (i = 1; i < argc; i++) if (tx_eq(argv[i], "--mutate", 16)) mutate = 1;
+    if (sy_cwd(REPO, sizeof REPO) < 0) { sy_printf("FAIL\tcwd\n"); return 1; }
+    if (cx_fmt(W, sizeof W, "%s/rcuc-XXXXXX", sy_tmpdir()) || !mkdtemp(W)) { sy_printf("FAIL\ttmpdir\n"); return 1; }
+    cx_fmt(CACHE, sizeof CACHE, "%s/cache", W);
+    mkdir(CACHE, 0700);
+    int w1 = mutate ? 111 : 101;   /* --mutate: 此处故意写错 */
+    mkroot("A", "int pk_one(void){ return 1; }\n");
+    expect_rc("A.rel.v=1", "A", "a.cx", 0, w1);
+    expect_rc("A.rel.v=1.warm", "A", "a.cx", 0, 101);
+    mkroot("B", "int pk_two(void){ return 1; }\n");
+    expect_undeclared("B.rel.removed-fn", "B", 0);
+    put(W, "B/lib/m.cx", "int pk_one(void){ return 7; }\n");
+    expect_rc("B.rel.v=7", "B", "a.cx", 0, 107);
+    mkroot("A2", "int pk_one(void){ return 1; }\n");
+    expect_rc("A2.abs.v=1", "A2", "a.cx", 1, 101);
+    mkroot("B2", "int pk_two(void){ return 1; }\n");
+    expect_undeclared("B2.abs.removed-fn", "B2", 1);
+    put(W, "B2/lib/m.cx", "int pk_one(void){ return 7; }\n");
+    expect_rc("B2.abs.v=7", "B2", "a.cx", 1, 107);
+    mk("C");
+    put(W, "C/a.cx", "#pragma cx use m\nint main(void){ return 100 + pk_one(); }\n");
+    put(W, "C/m.cx", "int pk_one(void){ return 1; }\n");
+    expect_rc("C.samedir.v=1", "C", "a.cx", 0, 101);
+    put(W, "C/m.cx", "int pk_one(void){ return 5; }\n");
+    expect_rc("C.samedir.v=5", "C", "a.cx", 0, 105);
+    expect_rc("C.samedir.v=5.abs", "C", "a.cx", 1, 105);
+    sy_printf("CHECK_RUNCACHE_USECLOSURE\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
