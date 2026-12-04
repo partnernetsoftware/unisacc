@@ -10,6 +10,9 @@
  * (UNISACC_PROFILE=1, line PROFILE<TAB>e3<TAB>steps<TAB>ns; steps do not depend on load, no timing is judged):
  *   cx-ratio   .cx input (flat header constructor record)        steps(3200) * 10 <= steps(800) * 42
  *   c-ratio    .c input opening with one constructor function      steps(3200) * 10 <= steps(800) * 42
+ *   inc-ratio  800 functions behind 64 one-line headers vs none     steps(64) * 100 <= steps(0) * 115
+ *              (exec/parse2/diagnostics-result.tsv DP.regions0: positions after every include region take the
+ *              precomputed all-after shortcut instead of one walk over the regions per source query)
  *   ctor-order -run of a unit with constructor, destructor and a barrier-separated attribute: exact stdout
  * A product whose attribute walk rescans (0.1.19 and the v0.1.20 tree before the fix) gives about 9.3 and fails.
  *
@@ -94,6 +97,44 @@ static void ratio(const char *name, int ctor, const char *ext) {
     note(a > 0 && b >= a * 2, name, "steps grow with the input (the reading is not a constant)");
 }
 
+/* 800 one-line functions behind NINC one-line headers; returns the e3 steps of the unit, -1 on failure */
+static long long inc_steps(int ninc) {
+    np_buf b = {0}; char line[200], src[4400], obj[4400], hdr[4400]; np_result r = {0}; long long s; int i;
+    char *tail[6];
+    if (cx_fmt(src, sizeof src, "%s/inc%d.c", work, ninc) || cx_fmt(obj, sizeof obj, "%s/inc%d.o", work, ninc)) die("path");
+    for (i = 0; i < ninc; i++) {
+        if (cx_fmt(hdr, sizeof hdr, "%s/zzh%d.h", work, i) || cx_fmt(line, sizeof line, "typedef int zzt%d;\n", i)) die("fmt");
+        if (cx_write(hdr, line, strlen(line))) die("write header");
+        if (cx_fmt(line, sizeof line, "#include \"zzh%d.h\"\n", i)) die("fmt");
+        np_puts(&b, line);
+    }
+    for (i = 0; i < 800; i++) {
+        if (cx_fmt(line, sizeof line, "static int zzq%d(int a) { return a + %d; }\n", i, i)) die("fmt");
+        np_puts(&b, line);
+    }
+    np_puts(&b, "int main(void) { return 0; }\n");
+    if (cx_write(src, b.p, b.n)) die("write input");
+    free(b.p);
+    tail[0] = "-c"; tail[1] = src; tail[2] = "-o"; tail[3] = obj; tail[4] = 0;
+    if (run(tail, &r) || r.rc) { printf("E3_LINEAR\tinc-ratio\tninc=%d\tcompile-failed rc=%d timed_out=%d\n", ninc, r.rc, r.timed_out); np_free(&r); return -1; }
+    s = e3_steps(r.err, r.errn);
+    np_free(&r);
+    unlink(src); unlink(obj);
+    for (i = 0; i < ninc; i++) if (!cx_fmt(hdr, sizeof hdr, "%s/zzh%d.h", work, i)) unlink(hdr);
+    return s;
+}
+
+/* a source position after every include region must not pay for each region: the same 800 functions behind 64
+   headers may cost at most 15% more e3 steps than behind none (the per-query region walk gave +86%) */
+static void inc_ratio(void) {
+    long long a = inc_steps(0), b = inc_steps(64);
+    char det[200];
+    if (cx_fmt(det, sizeof det, "steps_inc0=%lld steps_inc64=%lld permille=%lld limit=1150", a, b, a > 0 ? b * 1000 / a : -1)) die("fmt");
+    printf("E3_LINEAR\tinc-ratio\t%s\n", det);
+    note(a > 0 && b > 0 && b * 100 <= a * 115, "inc-ratio", det);
+    note(a > 0 && b > a, "inc-ratio", "64 headers cost more than none (the reading is a real measurement)");
+}
+
 int main(int argc, char **argv) {
     const char *envp = sy_env("UNISACC_COM");
     (void)argv;
@@ -111,6 +152,7 @@ int main(int argc, char **argv) {
 
     ratio("cx-ratio", 0, "cx");
     ratio("c-ratio", 1, "c");
+    inc_ratio();
 
     /* the attribute walk still binds each attribute to its function, once, and a barrier still unbinds */
     {
