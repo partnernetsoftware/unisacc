@@ -6,9 +6,14 @@
  *   uo-same     the two caches hold the same unit object names with the same bytes, at least 6 of them
  *   bad-unit    one module does not compile: both runs give the same exit code, stdout and stderr (the
  *               failing unit is compiled again by the serial loop, which prints the diagnostics)
+ *   pool-cap-2  UNISACC_RUN_SPLIT_JOBS=2 with UNISACC_RUN_SPLIT_TRACE=1 on a fresh cache: the pool compiled at
+ *               least 5 units and never ran more than 2 sessions at a time (`pool-peak` = 2); rc and stdout
+ *               of the serial run
+ *   pool-cap-default  no job variable: the peak is at least 3 (sessions do overlap) and at most the default 8
+ *   pool-serial UNISACC_RUN_SPLIT_JOBS=1: no pool line at all (every unit compiles in the unit loop)
  * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_RUNSPLIT_PAR<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0.
- * It does not prove that children ran: a product without the switch passes too (both runs serial). Timing is
- * not asserted here. */
+ * The pool cases prove that sessions ran side by side and within the cap; a product without the pool trace
+ * is red on pool-cap-2 and pool-cap-default. Timing is not asserted here. */
 #pragma cx use sys.io
 #pragma cx use sys.fs
 #pragma cx use sys.env
@@ -42,6 +47,26 @@ static int rq_run(const char *tag, int serial, np_result *r) {
     if (serial) env[ek++] = "UNISACC_RUN_SPLIT_JOBS=1";
     env[ek] = 0;
     return np_run(av, rq_work, (char *const *)env, 50, r, why, sizeof why);
+}
+/* a cold run on cache TAG with one more environment entry (0 none) and the route trace on */
+static int rq_run_traced(const char *tag, const char *extra, np_result *r) {
+    char *av[5]; const char *env[8]; char why[512]; static char c1[4400], c2[4400]; int k = 0, ek = 0;
+    if (!rq_elf) av[k++] = "sh";
+    av[k++] = rq_prod; av[k++] = rq_src; av[k++] = "--"; av[k] = 0;
+    tx_snprintf(c1, sizeof c1, "UNISACC_CACHE_DIR=%s/%s", rq_work, tag);
+    tx_snprintf(c2, sizeof c2, "DEV_PRODUCT_CACHE=%s/%s", rq_work, tag);
+    env[ek++] = c1; env[ek++] = c2; env[ek++] = "UNISA_CONTAINER="; env[ek++] = "UNISACC_RUN_SPLIT=1"; env[ek++] = "UNISACC_RUN_SPLIT_TRACE=1";
+    if (extra) env[ek++] = extra;
+    env[ek] = 0;
+    return np_run(av, rq_work, (char *const *)env, 50, r, why, sizeof why);
+}
+/* the value of the trace line RUN_SPLIT_TRACE<TAB>WHAT<TAB>-<TAB>value in the run's stderr; -1 when there is none */
+static long rq_trace(const np_result *r, const char *what) {
+    char nd[96]; long nl, i, v = 0;
+    tx_snprintf(nd, sizeof nd, "RUN_SPLIT_TRACE\t%s\t-\t", what);
+    nl = tx_len(nd, sizeof nd);
+    for (i = 0; r->err && i + nl <= (long)r->errn; i++) if (!tx_cmp(r->err + i, nl, nd, nl)) { i += nl; while (i < (long)r->errn && r->err[i] >= '0' && r->err[i] <= '9') v = v * 10 + (r->err[i++] - '0'); return v; }
+    return -1;
 }
 static int rq_same(const np_result *a, const np_result *b) {
     return a->rc == b->rc && a->outn == b->outn && (!a->outn || !memcmp(a->out, b->out, a->outn)) &&
@@ -100,6 +125,17 @@ int main(int argc, char **argv) {
     rq_uo_cmp("cs", "cp", &n1, &bad1); rq_uo_cmp("cp", "cs", &n2, &bad2);
     tx_snprintf(det, sizeof det, "serial=%d parallel=%d differ=%d/%d", n1, n2, bad1, bad2);
     rq_note(n1 >= 6 && n1 == n2 && !bad1 && !bad2, "uo-same", det);
+
+    /* the compile pool: its size is the job cap, whatever the number of cache misses */
+    { np_result s1 = {0}, p2 = {0}, p8 = {0}, p1 = {0}; int t2;
+      t2 = rq_run("ps", 1, &s1) | rq_run_traced("p2", "UNISACC_RUN_SPLIT_JOBS=2", &p2) | rq_run_traced("p8", 0, &p8) | rq_run_traced("p1", "UNISACC_RUN_SPLIT_JOBS=1", &p1);
+      tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want 2) rc=%d out=%ld/%ld", rq_trace(&p2, "pool-jobs"), rq_trace(&p2, "pool-peak"), p2.rc, (long)p2.outn, (long)s1.outn);
+      rq_note(!t2 && p2.rc == 46 && p2.outn == s1.outn && !memcmp(p2.out, s1.out, s1.outn) && rq_trace(&p2, "pool-jobs") >= 5 && rq_trace(&p2, "pool-peak") == 2, "pool-cap-2", det);
+      tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want 3..8) rc=%d", rq_trace(&p8, "pool-jobs"), rq_trace(&p8, "pool-peak"), p8.rc);
+      rq_note(!t2 && p8.rc == 46 && p8.outn == s1.outn && !memcmp(p8.out, s1.out, s1.outn) && rq_trace(&p8, "pool-jobs") >= 5 && rq_trace(&p8, "pool-peak") >= 3 && rq_trace(&p8, "pool-peak") <= 8, "pool-cap-default", det);
+      tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want none) rc=%d", rq_trace(&p1, "pool-jobs"), rq_trace(&p1, "pool-peak"), p1.rc);
+      rq_note(!t2 && p1.rc == 46 && p1.outn == s1.outn && !memcmp(p1.out, s1.out, s1.outn) && rq_trace(&p1, "pool-jobs") == -1 && rq_trace(&p1, "pool-peak") == -1, "pool-serial", det);
+      np_free(&s1); np_free(&p2); np_free(&p8); np_free(&p1); }
 
     rq_put("up/c.cx", "#pragma cx module c\nint pc_val(int x) { return x * ; }\n");
     t = rq_run("bs", 1, &a) | rq_run("bp", 0, &b);

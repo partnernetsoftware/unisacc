@@ -8,6 +8,7 @@
 #pragma unisa use mem.bytes
 #pragma unisa use text.text
 #pragma unisa use sys.time
+#pragma unisa use sys.poll
 #pragma unisa use driver.unitobj
 #pragma unisa use driver.objlink
 #pragma unisa use driver.nnext
@@ -120,6 +121,23 @@ static void rspl_why_detail(const char *t) {
     (void)sy_write_all(2, "\n", 1);
 }
 
+/* UNISACC_RUN_SPLIT_TRACE=1: one stderr line RUN_SPLIT_TRACE<TAB>what<TAB>value per route decision that is not
+   a fallback (the compile pool). The line carries the file name of the
+   source unit before the value (RUN_SPLIT_TRACE, what, unit, value; unit is - for a decision of the whole
+   run). Off: no bytes. */
+static void rspl_trace(const char *what, const char *unit, long v) {
+    long ul = unit ? rspl_len(unit, 1000) : 0, us = ul;
+    char tab[2];
+    const char *e = sy_env("UNISACC_RUN_SPLIT_TRACE");
+    char m[160]; int at = 0;
+    if (!e || e[0] != '1' || e[1]) return;
+    tab[0] = 9; tab[1] = 0;
+    while (us > 0 && unit[us - 1] != 47) us--;
+    if (rspl_cat(m, (int)sizeof m, &at, "RUN_SPLIT_TRACE\t") || rspl_cat(m, (int)sizeof m, &at, what) || rspl_cat(m, (int)sizeof m, &at, "\t") ||
+        rspl_cat(m, (int)sizeof m, &at, ul > 0 && ul - us < 40 ? unit + us : "-") || rspl_cat(m, (int)sizeof m, &at, tab) ||
+        rspl_cat_u(m, (int)sizeof m, &at, (unsigned long long)v) || rspl_cat(m, (int)sizeof m, &at, "\n")) return;
+    (void)sy_write_all(2, m, at);
+}
 /* 1 while the units of this split run are compiled as plain unit objects (see rspl_try). */
 static int g_plain;
 /* g_retry_plain: this run needs host forwarding but was not plain; rspl_drive then sets g_force_plain and
@@ -838,24 +856,72 @@ static int rspl_job_child(void *ud) {
     return uo_store(jb->cdir, jb->ukey, ob, on) ? 1 : 0;
 }
 
-/* read FD to end of file into a fresh buffer (0 bytes -> *out 0); closes FD */
-static void rspl_drain(int fd, unsigned char **out, long *outn) {
-    long cap = 4096, n = 0;
-    unsigned char *b = (unsigned char *)mm_alloc(cap);
-    *out = 0; *outn = 0;
-    while (b) {
-        long r = sy_read(fd, b + n, cap - n);
-        if (r <= 0) break;
-        n += r;
-        if (n == cap) {
-            unsigned char *nb = (unsigned char *)mm_alloc(cap * 2);
-            if (!nb) break;
-            mm_copy(nb, (size_t)(cap * 2), b, (size_t)n);
-            mm_free(b); b = nb; cap = cap * 2;
+
+/* Compile jobs[0..njobs) in parallel sessions into the cache: at most CAP sessions at any time, a new one
+   started as soon as one ends (largest source first, so the longest compile runs beside all the others),
+   their stderr pipes read through sy_poll. The stderr of a job that compiled is printed in job order once
+   every job is done; a failed job prints nothing: the unit loop compiles that unit again and that compile
+   reports. Where sy_poll is not available the sessions are read one after the other. */
+typedef struct { int pid, fd, job; unsigned char *b; long n, cap; } RsplSlot;
+/* one read of the slot's pipe into its buffer; 1 at end of stream or on an error */
+static int rspl_slot_read(RsplSlot *s) {
+    long r;
+    if (!s->b || s->cap - s->n < 4096) {
+        long nc = s->cap ? s->cap * 2 : 8192;
+        unsigned char *nb = (unsigned char *)mm_alloc(nc);
+        if (!nb) return 1;
+        if (s->b) { mm_copy(nb, (size_t)nc, s->b, (size_t)s->n); mm_free(s->b); }
+        s->b = nb; s->cap = nc;
+    }
+    r = sy_read(s->fd, s->b + s->n, s->cap - s->n);
+    if (r <= 0) return 1;
+    s->n += r;
+    return 0;
+}
+static void rspl_pool(RsplJob *jobs, int njobs, int cap) {
+    RsplSlot sl[RSPL_JOBS_MAX];
+    sy_pollfd_t pf[RSPL_JOBS_MAX];
+    int *ord = (int *)mm_alloc((long)(njobs + 1) * (long)sizeof *ord);
+    unsigned char **web = (unsigned char **)mm_alloc((long)(njobs + 1) * (long)sizeof *web);
+    long *wen = (long *)mm_alloc((long)(njobs + 1) * (long)sizeof *wen);
+    int next = 0, active = 0, peak = 0, s, x, y;
+    if (!ord || !web || !wen) { if (ord) mm_free(ord); if (web) mm_free(web); if (wen) mm_free(wen); return; }
+    if (cap < 1) cap = 1;
+    if (cap > RSPL_JOBS_MAX) cap = RSPL_JOBS_MAX;
+    for (x = 0; x < njobs; x++) { web[x] = 0; wen[x] = 0; }
+    for (x = 0; x < njobs; x++) { for (y = x; y > 0 && jobs[ord[y - 1]].sn < jobs[x].sn; y--) ord[y] = ord[y - 1]; ord[y] = x; }
+    for (s = 0; s < cap; s++) sl[s].pid = 0;
+    while (next < njobs || active > 0) {
+        int r, one = 0;
+        for (s = 0; s < cap && next < njobs; s++) {
+            int fds[2], pid;
+            if (sl[s].pid) continue;
+            pid = sy_fork_session(rspl_job_child, &jobs[ord[next]], fds);
+            if (pid > 0) { sy_close(fds[0]); sl[s].pid = pid; sl[s].fd = fds[1]; sl[s].job = ord[next]; sl[s].b = 0; sl[s].n = 0; sl[s].cap = 0; active++; }
+            next++;
+        }
+        if (!active) continue;
+        if (active > peak) peak = active;
+        for (s = 0; s < cap; s++) { pf[s].fd = sl[s].pid ? sl[s].fd : -1; pf[s].events = SY_POLLIN; pf[s].revents = 0; }
+        r = sy_poll(pf, cap, 1000);
+        for (s = 0; s < cap && !one; s++) {
+            RsplSlot *t = &sl[s];
+            int exited = 0, code = 1, end;
+            if (!t->pid) continue;
+            if (r >= 0 && !(pf[s].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR | SY_POLLNVAL))) continue;
+            end = rspl_slot_read(t);
+            if (r < 0) { while (!end) end = rspl_slot_read(t); one = 1; }   /* no poll: this session to its end */
+            if (!end) continue;
+            sy_close(t->fd);
+            if (sy_wait_status(t->pid, 0, &exited, &code, 0) > 0 && exited && code == 0 && t->b && t->n > 0) { web[t->job] = t->b; wen[t->job] = t->n; t->b = 0; }
+            if (t->b) mm_free(t->b);
+            t->b = 0; t->pid = 0; active--;
         }
     }
-    sy_close(fd);
-    if (b && n > 0) { *out = b; *outn = n; } else if (b) mm_free(b);
+    for (x = 0; x < njobs; x++) if (web[x]) { (void)sy_write_all(2, web[x], wen[x]); mm_free(web[x]); }
+    mm_free(ord); mm_free(web); mm_free(wen);
+    rspl_trace("pool-jobs", 0, njobs);
+    rspl_trace("pool-peak", 0, peak);
 }
 
 static void rspl_prefetch(const char *cand_sha, const char *tgt, int level, int nsrc, const char *const *srcv,
@@ -883,26 +949,7 @@ static void rspl_prefetch(const char *cand_sha, const char *tgt, int level, int 
         jb->src = srcv[j]; jb->cx = cx; jb->sb = sb; jb->sn = (long)sn; jb->cdir = cdir; jb->compile_fn = compile_fn;
         njobs++;
     }
-    if (njobs >= 2) {
-        for (at = 0; at < njobs; at += cap) {
-            int pids[RSPL_JOBS_MAX], efd[RSPL_JOBS_MAX], k, wn = njobs - at < cap ? njobs - at : cap;
-            for (k = 0; k < wn; k++) {
-                int fds[2];
-                pids[k] = sy_fork_session(rspl_job_child, &jobs[at + k], fds);
-                efd[k] = -1;
-                if (pids[k] > 0) { sy_close(fds[0]); efd[k] = fds[1]; }
-            }
-            for (k = 0; k < wn; k++) {
-                unsigned char *eb = 0;
-                long en = 0;
-                int exited = 0, code = 1;
-                if (pids[k] <= 0) continue;
-                rspl_drain(efd[k], &eb, &en);
-                if (sy_wait_status(pids[k], 0, &exited, &code, 0) > 0 && exited && code == 0 && eb) (void)sy_write_all(2, eb, en);
-                if (eb) mm_free(eb);
-            }
-        }
-    }
+    if (njobs >= 2) rspl_pool(jobs, njobs, cap);
     for (j = 0; j < njobs; j++) mm_free(jobs[j].sb);
     mm_free(jobs);
 }
