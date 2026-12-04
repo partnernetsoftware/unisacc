@@ -135,6 +135,8 @@ static int t_prel(const char *s, long n) { int i; t_prel_load(); for (i = 0; i <
  * objects are bound the imm64 becomes the L0 data symbol's address, or a host int cell when no object defines it */
 #define T_MAXVR 256
 static int t_nvar, t_vark[T_MAXVR], t_varcell; static long t_varat[T_MAXVR];
+static int td_inject(const char *nm, int n);
+static int is_known_name(const char *p, int n);
 static int is_tyw(void) {
     static const char *tw[] = { "int", "long", "short", "char", "unsigned", "signed", "void", "const", "static", "extern", "volatile", "register",
                                 "struct", "union", "enum", "typedef", "inline", 0 };
@@ -144,6 +146,7 @@ static int is_tyw(void) {
     for (i = 0; tw[i]; i++) if (e_eq(E.s + E.ts, E.tl, tw[i])) return 1;
     if (td_find() >= 0) return 3;
     if (E.tl >= 4 && (E.s[E.ts + E.tl - 2] == '_' && E.s[E.ts + E.tl - 1] == 't' || e_eq(E.s + E.ts, E.tl, "FILE"))) { int k = t_prel(E.s + E.ts, E.tl); if (k >= 0 && t_prk[k] == 0) return 2; }
+    if (!is_known_name(E.s + E.ts, E.tl) && td_inject(E.s + E.ts, E.tl)) return 3; /* typedef exported by a used library module */
     return 0;
 }
 static int base_ty(int *sz);
@@ -789,6 +792,70 @@ static void stmt(void) {
 }
 
 static int t_once; /* collect mode: top() parses one declaration then returns */
+/* ---- typedef names of library modules.  The emitter does not compile base-library units (sys., sysx., mem., text.),
+ * so a type such as sy_stat_t or np_buf would be an unknown name.  For every such module a unit `use`s, t_ltd_add
+ * reads the module's own source and keeps its top-level typedef declarations as rows `name TAB declaration`; an
+ * unknown identifier with a row is then declared by parsing that declaration in a nested guard (a failing row
+ * leaves the name unknown).  Acceptance depends only on the program's use list and the module sources, never on a
+ * derived table. */
+static char t_ltd[1 << 17]; static long t_ltdn;
+static unsigned t_ltd_h(const char *p, int n) { unsigned h = 5381; int i; for (i = 0; i < n; i++) h = h * 33 + (unsigned char)p[i]; return h; }
+static int t_ltdx[4096]; static int t_ltdxd; /* open-addressing index: row start + 1; rebuilt lazily after rows are added */
+static const char *t_ltd_find(const char *nm, int n, long *len) {
+    unsigned h;
+    if (!t_ltdxd) {
+        long i = 0; int k; t_ltdxd = 1;
+        for (k = 0; k < 4096; k++) t_ltdx[k] = 0;
+        while (i < t_ltdn) {
+            long e = i, t1; while (t_ltd[e] != '\n') e++;
+            t1 = i; while (t1 < e && t_ltd[t1] != '\t') t1++;
+            h = t_ltd_h(t_ltd + i, (int)(t1 - i)) & 4095;
+            while (t_ltdx[h]) h = (h + 1) & 4095;
+            t_ltdx[h] = (int)i + 1;
+            i = e + 1;
+        }
+    }
+    h = t_ltd_h(nm, n) & 4095;
+    while (t_ltdx[h]) {
+        long i = t_ltdx[h] - 1, e = i, t1; while (t_ltd[e] != '\n') e++;
+        t1 = i; while (t1 < e && t_ltd[t1] != '\t') t1++;
+        if (t1 - i == n && !tx_cmp(t_ltd + i, n, nm, n)) { *len = e - t1 - 1; return t_ltd + t1 + 1; }
+        h = (h + 1) & 4095;
+    }
+    return 0;
+}
+static int is_known_name(const char *p, int n) {
+    char nm[64]; int i;
+    if (n >= 64) return 1;
+    for (i = 0; i < n; i++) nm[i] = p[i];
+    nm[n] = 0;
+    for (i = E.nl - 1; i >= 0; i--) if (!e_cmp(g_l[i].name, nm)) return 1;
+    for (i = 0; i < E.ng; i++) if (!e_cmp(g_g[i].name, nm)) return 1;
+    return en_find(nm) >= 0 || find_f(nm) >= 0;
+}
+static int t_injdepth;
+static void td_inject_body(void *ud) {
+    int sz, base; (void)ud;
+    lex_nx(&E);
+    t_istd = 0; base = base_ty(&sz);
+    td_decl(base);
+}
+static int td_inject(const char *nm, int n) {
+    const char *txt; long tl; int ok;
+    const char *sfn = E.fn; char *ss = E.s; long sn = E.n, sp = E.p, sts = E.ts, stl = E.tl, stv = E.tv; int sline = E.line, stline = E.tline, stk = E.tk, stpc = E.tpc, sistd = t_istd; char stp[4];
+    if (t_injdepth >= 4 || !t_ltdn) return 0;
+    txt = t_ltd_find(nm, n, &tl);
+    if (!txt) return 0;
+    { int i; for (i = 0; i < 4; i++) stp[i] = E.tp[i]; }
+    E.fn = "<module typedef>"; E.s = (char *)txt; E.n = tl; E.p = 0; E.line = 1; E.tline = 1;
+    t_injdepth++;
+    ok = sy_guard(td_inject_body, 0) == 0 && !E.rej;
+    t_injdepth--;
+    E.fn = sfn; E.s = ss; E.n = sn; E.p = sp; E.ts = sts; E.tl = stl; E.tv = stv; E.line = sline; E.tline = stline; E.tk = stk; E.tpc = stpc; t_istd = sistd;
+    { int i; for (i = 0; i < 4; i++) E.tp[i] = stp[i]; }
+    if (!ok) { E.rej = 0; return 0; }
+    return td_find() >= 0;
+}
 static void top(void) {
     static const int pr[6][3] = { { 0x48, 0x89, 0xBD }, { 0x48, 0x89, 0xB5 }, { 0x48, 0x89, 0x95 }, { 0x48, 0x89, 0x8D }, { 0x4C, 0x89, 0x85 }, { 0x4C, 0x89, 0x8D } };
     while (E.tk) {
@@ -969,6 +1036,58 @@ static int t_tryload(const char *p, const char *user, int line, char *why, long 
     if (rc != 0) { tx_snprintf(d, sizeof d, "%s: errno %d", p, -rc); return t_rejset("use-read", user, line, d, why, whycap); }
     return t_load(p, (const char *)buf, (long)fn, why, whycap);
 }
+/* read the top-level typedef declarations (a `typedef` at the start of a line, up to its `;` at brace depth 0, comments
+ * stripped, one line) of library module NM's source (REPO/<root dir>/<rest>.cx, same prefix rule as the non-base
+ * resolution below) into t_ltd; a module is read once, a missing or unreadable source adds nothing */
+static char t_ltm[96][64]; static int t_nltm;
+static void t_ltd_add(const char *nm) {
+    char p[1200]; int j, best = -1, bl = -1; long q; unsigned char *b = 0; int64_t n = 0, i = 0; int bol = 1;
+    for (j = 0; j < t_nltm; j++) if (!e_cmp(t_ltm[j], nm)) return;
+    if (t_nltm >= 96 || tx_len(nm, 64) >= 64) return;
+    tx_snprintf(t_ltm[t_nltm++], 64, "%s", nm);
+    t_roots_load();
+    for (j = 0; j < t_nr; j++) { int L = (int)tx_len(t_rpre[j], 128); if (L > bl && L < (int)tx_len(nm, 64) && e_eq(nm, L, t_rpre[j]) && nm[L] == '.') { best = j; bl = L; } }
+    if (best < 0) return;
+    tx_snprintf(p, sizeof p, "%s/%s/", t_repo(), t_rdir[best]);
+    for (q = bl + 1; nm[q]; q++) { long L = tx_len(p, sizeof p); if (L < (long)sizeof p - 1) { p[L] = nm[q] == '.' ? '/' : nm[q]; p[L + 1] = 0; } }
+    tx_snprintf(p + tx_len(p, sizeof p), sizeof p - tx_len(p, sizeof p), ".cx");
+    if (sy_read_file(p, &b, &n, 1 << 21) != 0 || !b) return;
+    while (i < n) {
+        unsigned char c = b[i];
+        if (c == '/' && i + 1 < n && b[i + 1] == '*') { i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++; i += 2; bol = 0; continue; }
+        if (c == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != '\n') i++; continue; }
+        if (c == '"' || c == '\'') { i++; while (i < n && b[i] != c && b[i] != '\n') { if (b[i] == '\\') i++; i++; } i++; bol = 0; continue; }
+        if (bol && n - i > 8 && !tx_cmp((const char *)b + i, 8, "typedef ", 8)) {
+            char tx[2048]; int tn = 0, depth = 0, bad = 0; int64_t k = i;
+            while (k < n && tn < 2040) {
+                unsigned char d = b[k];
+                if (d == '/' && k + 1 < n && b[k + 1] == '*') { k += 2; while (k + 1 < n && !(b[k] == '*' && b[k + 1] == '/')) k++; k += 2; tx[tn++] = ' '; continue; }
+                if (d == '/' && k + 1 < n && b[k + 1] == '/') { while (k < n && b[k] != '\n') k++; continue; }
+                if (d == '#' && (k == 0 || b[k - 1] == '\n')) { bad = 1; break; }
+                if (d == '{') depth++; else if (d == '}') depth--;
+                tx[tn++] = (char)(d == '\n' || d == '\t' || d == '\r' ? ' ' : d); k++;
+                if (d == ';' && depth <= 0) break;
+            }
+            i = k; bol = 0;
+            if (!bad && tn > 0 && tx[tn - 1] == ';' && tn < 2040) {
+                int e = tn - 2, s; char name[64]; int nl;
+                while (e >= 0 && tx[e] == ' ') e--;
+                s = e; while (s >= 0 && (tx[s] == '_' || (tx[s] >= 'a' && tx[s] <= 'z') || (tx[s] >= 'A' && tx[s] <= 'Z') || (tx[s] >= '0' && tx[s] <= '9'))) s--;
+                nl = e - s;
+                if (nl > 0 && nl < 64 && t_ltdn + nl + tn + 3 < (long)sizeof t_ltd) { /* skips function-pointer and array typedefs: no name before the `;` */
+                    int z; for (z = 0; z < nl; z++) name[z] = tx[s + 1 + z];
+                    for (z = 0; z < nl; z++) t_ltd[t_ltdn++] = name[z];
+                    t_ltd[t_ltdn++] = '\t';
+                    for (z = 0; z < tn; z++) t_ltd[t_ltdn++] = tx[z];
+                    t_ltd[t_ltdn++] = '\n'; t_ltdxd = 0;
+                }
+            }
+            continue;
+        }
+        bol = c == '\n'; i++;
+    }
+    mm_free(b);
+}
 static int t_uses(int u, char *why, long whycap) {
     const char *s = t_pp + t_uoff[u]; long n = t_ulen[u], i = 0;
     while (i < n) {
@@ -983,6 +1102,7 @@ static int t_uses(int u, char *why, long whycap) {
         if (e - k < 4 || !e_eq(s + k, 3, "use")) continue;
         k += 3; while (k < e && s[k] == ' ') k++;
         b = k; while (b < e && s[b] != ' ' && s[b] != ':' && s[b] != '\r') b++;
+        if (b > k && b - k < 64 && t_isbase(s + k, b - k)) { char bn[64]; int z; for (z = 0; z < b - k; z++) bn[z] = s[k + z]; bn[z] = 0; t_ltd_add(bn); }
         if (b > k && !t_isbase(s + k, b - k)) {
             /* same order as cx/tier0/front.cx t0_resolve: beside the user, else longest prefix in REPO/cxroot.tsv */
             char p[1200], nm[256]; int dl = 0, j, r, ln = 1, best = -1, bl = -1; const char *fp = t_upath[u]; long q;
@@ -1197,7 +1317,7 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     t_argv = argv; t_argc = 0; t_l0tried = 0; t_l0ok = 0; t_nstub = 0; t_nvar = 0; while (argv && argv[t_argc]) t_argc++;
     if (sy_map_none(&mem, E_CODE) != 0 || sy_protect_rw(mem, E_CODE) != 0) { if (why) tx_snprintf(why, whycap, "internal:map"); return 2; }
     E.c = (unsigned char *)mem;
-    t_nu = 0; t_ppn = 0; t_nm = 0; t_fpn = 0; t_cu = 0; t_rkind[0] = 0; t_rfile[0] = 0; t_rdet[0] = 0;
+    t_ltdn = 0; t_nltm = 0; t_ltdxd = 0; t_nu = 0; t_ppn = 0; t_nm = 0; t_fpn = 0; t_cu = 0; t_rkind[0] = 0; t_rfile[0] = 0; t_rdet[0] = 0;
     t_ntag = 0; t_ntd = 0; t_nen = 0; t_istd = 0; t_gen = 0; ty_reset();
     { int k; for (k = 0; k < 8192; k++) g_fh[k] = 0; } /* function hash lives outside E: stale slots made a second run dup-def */ t_rline = 0;
     { char w[512]; int r = t_load(E.fn, (const char *)src, n, w, sizeof w);

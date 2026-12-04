@@ -9,7 +9,10 @@
  *   --offset/--limit pick the shard (lines OFFSET .. OFFSET+LIMIT-1 of the list); size shards so one fits in
  *   `tools/bound 88` (about 330 roots at --jobs 16, the default).  Roots run --jobs at a time, spawned from
  *   cx itself (no xargs), each as `CMDPREFIX ROOT >TMPFILE 2>&1 </dev/null` under sh.
- *   Default CMDPREFIX is `T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx --`;
+ *   --l0dir DIR / --no-l0: the default driver also sets T0_L0DIR (DIR, else $T0_L0DIR, else the cache entry printed by
+ *   `tools/t0-l0lib.cx -- find`, built by `home` on a miss) so library callees resolve instead of rejecting as
+ *   undef-callee; the chosen dir is printed as CENSUS_L0DIR, UNMEASURED when none could be found (or --no-l0).
+ *   Default CMDPREFIX is `[T0_L0DIR=DIR] T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx --`;
  *   emit.cx supports T0_COMPILE_ONLY=1 (parse and check only, nothing executed, REJECT exits 3) and
  *   T0_COLLECT_REJECTS=1 (with it, every REJECT<TAB>kind<TAB>file:line<TAB>detail line goes to stderr, exit 3;
  *   a clean root may still report one later-stage reject).  The default driver is therefore non-executing,
@@ -223,13 +226,15 @@ static void collect(const char *root, const char *outp, int code) {
 }
 
 int main(int argc, char **argv) {
-    const char *roots = 0, *driver = 0, *td, *save = 0; int allow = 0, a, i, cut = 0, merge = 0; long tmo = 5, offset = 0, limit = 1L << 30, jobs = 16;
+    const char *roots = 0, *driver = 0, *td, *save = 0, *l0dir = 0; int nol0 = 0, allow = 0, a, i, cut = 0, merge = 0; long tmo = 5, offset = 0, limit = 1L << 30, jobs = 16;
     char dir[400], listp[500], cmd[2400]; char *av[4];
     for (a = 1; a < argc; a++) {
         if (streq(argv[a], "--merge")) { merge = a + 1; break; }
         else if (streq(argv[a], "--roots") && a + 1 < argc) roots = argv[++a];
         else if (streq(argv[a], "--driver") && a + 1 < argc) driver = argv[++a];
         else if (streq(argv[a], "--allow-exec")) allow = 1;
+        else if (streq(argv[a], "--l0dir") && a + 1 < argc) l0dir = argv[++a];
+        else if (streq(argv[a], "--no-l0")) nol0 = 1;
         else if (streq(argv[a], "--offset") && a + 1 < argc) offset = atoi_(argv[++a]);
         else if (streq(argv[a], "--limit") && a + 1 < argc) limit = atoi_(argv[++a]);
         else if (streq(argv[a], "--jobs") && a + 1 < argc) jobs = atoi_(argv[++a]);
@@ -253,7 +258,25 @@ int main(int argc, char **argv) {
     if (jobs > 32) jobs = 32;
     if (!driver) {
         if (!allow) { out("tier0-census: default driver needs --allow-exec (explicit acknowledgement); or pass --driver\n"); return 2; }
-        driver = "T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx --";
+        static char drv[2000], hb[4096];
+        /* L0 objects (T0_L0DIR): without them every library callee is an undef-callee reject and hides what lies behind it.
+         * Explicit --l0dir, else the content-keyed cache entry (`t0-l0lib find`, built by `home` on a miss); --no-l0 skips. */
+        if (!l0dir && !nol0) {
+            const char *eh = sy_env("T0_L0DIR");
+            if (eh && eh[0]) l0dir = eh;
+            else {
+                int pass;
+                for (pass = 0; pass < 2 && !l0dir; pass++) {
+                    char *hv[8]; int hcut = 0; long hn; char *h, *q;
+                    hv[0] = "sh"; hv[1] = "./unisacc.com"; hv[2] = "tools/t0-l0lib.cx"; hv[3] = "--"; hv[4] = pass ? "home" : "find"; hv[5] = 0;
+                    hb[0] = 0; sy_run(hv, hb, sizeof hb - 1, &hcut); hn = tx_len(hb, sizeof hb);
+                    for (h = hb; h < hb + hn; h++) if (h[0] == 'T' && !tx_cmp(h, 14, "T0_L0HOME hit ", 14)) { q = h + 14; while (*q && *q != '\n' && *q != ' ') q++; *q = 0; l0dir = h + 14; break; }
+                }
+            }
+        }
+        if (l0dir) { tx_snprintf(drv, sizeof drv, "T0_L0DIR=%s T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx --", l0dir); driver = drv; }
+        else driver = "T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx --";
+        { char lb[1200]; tx_snprintf(lb, sizeof lb, "CENSUS_L0DIR\t%s\n", l0dir ? l0dir : "UNMEASURED (none: library callees reject as undef-callee)"); out(lb); }
     }
     for (i = 0; driver[i]; i++) if (driver[i] == '\'') { out("tier0-census: driver must not contain a single quote\n"); return 2; }
     td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
