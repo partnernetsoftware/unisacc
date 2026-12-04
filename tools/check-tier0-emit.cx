@@ -47,7 +47,7 @@ static int has(const char *hay, const char *needle) {
 
 static int has_at(const char *s, const char *p) { while (*p) if (*s++ != *p++) return 0; return 1; }
 static double ms_val(const char *s) { double v = 0, f = 0.1; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); if (*s == '.') { s++; while (*s >= '0' && *s <= '9') { v += f * (*s++ - '0'); f /= 10; } } return v; }
-#define NCASE 21
+#define NCASE 23
 static const char *cases[NCASE] = {
     /* S2 structs: enum constants, typedef'd self-referential struct with short / char[] members, anonymous typedef
        struct (np_result style), union, global struct array walked as a linked list via ->, block copy, sizeof */
@@ -211,8 +211,43 @@ static const char *cases[NCASE] = {
     "    v.m = 7; d.acc[1][3] = 9; d.nacc = 2;\n"
     "    s = v.name[2][5] + (int)v.grid[1][4] + v.m + d.acc[1][3] + d.nacc + (int)sizeof(T) + (int)sizeof(DwTask);\n"
     "    return s & 255;\n}\n",
+    /* double, step 1: loads and stores, + - * / with int operands converted, unary minus, int <-> double casts and
+       assignment conversions, double parameters and results between functions of the unit, arrays and pointers of double,
+       compound assignment into an int; no literals or comparisons (step 2) */
+    "static double half(double x) { return x / 2; }\n"
+    "static double scale(double x, int k, double y) { return x * k + y; }\n"
+    "static int trunc_d(double x) { return (int)x; }\n"
+    "static double fromint(int n) { return n; }\n"
+    "int main(void) {\n"
+    "    double a, b, c; int i = 7; long l = 100; double arr[3]; double *p = &a;\n"
+    "    a = i;\n"
+    "    b = a * 3 + l;\n"
+    "    c = b - a / 2;\n"
+    "    arr[0] = c; arr[1] = -a; arr[2] = half(c);\n"
+    "    *p = arr[0] + arr[1] + arr[2];\n"
+    "    i = (int)(*p) + trunc_d(scale(a, 2, 1)) + (int)fromint(5);\n"
+    "    i += a;\n"
+    "    return (i + (int)(c * 2)) & 255;\n}\n",
+    /* double in boolean context: -0.0 is false (equal to zero), NaN is true; if, while, for, do-while, ?:, !, && and ||
+       (z = 0, nz = -0.0, nan = 0/0; expected 111, equal to the reference) */
+    "int main(void) {\n"
+    "    double z = 0, nz, nan, one = 1; int s = 0, i = 0;\n"
+    "    nz = -z; nan = z / z;\n"
+    "    if (z) s |= 1;\n"
+    "    if (nz) s |= 2;\n"
+    "    if (nan) s |= 4;\n"
+    "    if (one) s |= 8;\n"
+    "    s |= (!nz) << 4;\n"
+    "    s |= (!nan) << 5;\n"
+    "    s |= (z || nz) << 6;\n"
+    "    s |= (nan && one) << 7;\n"
+    "    while (nz) { s |= 256; break; }\n"
+    "    for (; nan; ) { i++; break; }\n"
+    "    do { i += 2; } while (nz);\n"
+    "    s += (nz ? 1000 : 0) + (nan ? 2000 : 0);\n"
+    "    return (s + i) & 255;\n}\n",
 };
-#define NREJ 15
+#define NREJ 20
 static const char *rej[NREJ][3] = {
     { "struct s { int n;\n char d[]; };\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":2\t" },
     { "struct s { int n; } __attribute__((packed));\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":1\t" },
@@ -225,7 +260,12 @@ static const char *rej[NREJ][3] = {
     { "int main(void){\n goto nowhere;\n return 0; }\n", "REJECT\tsyntax\t", "goto to an undefined label" },
     { "int main(void){\n a: ;\n a: ;\n return 0; }\n", "REJECT\tsyntax\t", ":3\tduplicate label" },
     { "int main(void){\n return 089; }\n", "REJECT\tsyntax\t", ":2\tinvalid octal literal" },        /* 8 and 9 are not octal digits */
-    { "int main(void){\n double d = 1;\n return 0;}\n", "REJECT\tfloat\t", ":2\t" },
+    { "int main(void){\n float d = 1;\n return 0;}\n", "REJECT\tfloat\t", ":2\t" }, /* double runs since c22 (step 1); float, literals and comparisons still reject */
+    { "int main(void){ double a = 3;\n if (a < 2) return 1;\n return 0; }\n", "REJECT\tfloat\t", ":2\t" },
+    { "int main(void){ double a = 3;\n a = 1.5;\n return 0; }\n", "REJECT\tfloat\t", ":2\tfloating literal" },
+    { "int main(void){ double a = 3;\n a++;\n return 0; }\n", "REJECT\tfloat\t", ":2\t++ or -- on a double" },
+    { "int main(void){ double a = 3; int v[4];\n return v[a];\n }\n", "REJECT\tfloat\t", ":2\tdouble array subscript" },
+    { "int main(void){ double a = 3;\n char *p = (char *)a;\n return p == 0; }\n", "REJECT\tfloat\t", ":2\tcast between double and a pointer" },
     { "int main(void){ int x = 1;\n switch (x) { case 1: return 2; }\n return 0;}\n", "REJECT\tswitch\t", ":2\t" },
     { "static int f(void){return 1;}\nint main(void){ int (*p[2])(void);\n return 0;}\n", "REJECT\tfunction-pointer\t", ":2\t" },
     { "int main(void){\n return g(1);}\n", "REJECT\tundef-callee\t", ":2\t" },
@@ -354,6 +394,7 @@ int main(int argc, char **argv) {
         ok = e == 0 && has(g_out, "RC 11 11\n") && has(g_out, "SAME_OUT\n") && has(g_out, "SAME_ERR\n") && has(g_out, "out 41\n");
         extra += ok;
         tx_snprintf(b, sizeof b, "CASE\tuse-module-stdio\t%s\n", ok ? "PASS" : "FAIL"); out(b);
+        if (!ok) { char dg[2400]; tx_snprintf(dg, sizeof dg, "DIAG e=%d out=[%s]\n", e, g_out); out(dg); }
     }
     /* use-unreadable: a used module that exists but cannot be read (mode 000) is a REJECT use-read, not skipped */
     {
@@ -462,8 +503,8 @@ int main(int argc, char **argv) {
        not at a line of the preprocessed text; the non-collect path reports the first one the same way */
     {
         char c[2048], hp[600], want1[700], want2[700]; int e, e2, ok;
-        if (put("lm.h", "#define H 1\nstatic int ok(void) { return H; }\nstatic double bad(void) { return 1; }\n", hp) != 0 ||
-            put("lm.cx", "#define K 3\n#include \"lm.h\"\n/* two comment\n   lines */\nint main(void) {\n    double d = 1;\n    return K;\n}\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        if (put("lm.h", "#define H 1\nstatic int ok(void) { return H; }\nstatic float bad(void) { return 1; }\n", hp) != 0 ||
+            put("lm.cx", "#define K 3\n#include \"lm.h\"\n/* two comment\n   lines */\nint main(void) {\n    float d = 1;\n    return K;\n}\n", path) != 0) { out("cannot write fixture\n"); return 2; }
         tx_snprintf(want1, sizeof want1, "REJECT\tfloat\t%s:3\t", hp); tx_snprintf(want2, sizeof want2, "REJECT\tfloat\t%s:6\t", path);
         tx_snprintf(c, sizeof c, "cd %s && T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 timeout 20 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
         e = run(c); ok = e == 3 && has(g_out, want1) && has(g_out, want2);
