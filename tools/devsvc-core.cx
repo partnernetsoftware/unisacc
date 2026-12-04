@@ -36,7 +36,7 @@
  *   cx tools/devsvc.cx -- x --par N [--timeout-ms N] [--cwd D] -- ARGV...   单条命令:stdout/stderr 原样转出,结果行 X 到 stderr,退出码即命令的
  *   x|flow|wait 输出控制:--tail N、--head N、--grep S(固定串,可多次,行级或)、--summary(每节点一行 SUM id rc ms lines first);
  *     任一给出即合并 stdout/stderr 过滤,全量落 run 目录 full.out(wait 为作业 out),略去行时打 DEVSVC_TRIMMED shown=N total=M,末行 OUT=路径;不给时行为不变
- *   x|flow|git commit|register|derive 加 --bg:立即打印 JOB id run=DIR(实例目录 jobs/<id>/),作业在独立会话跑,deadline 与锁照旧,结束记 job.done
+ *   x|flow|git commit|register|derive 加 --bg:立即打印 JOB id run=DIR(实例目录 jobs/<id>/),作业在独立会话跑,deadline 与锁照旧,结束记 job.done;--bg 在 tools/bound 内须在同一 bound 内 wait 到终态(bound 结束杀光后代,否则 JOB_LOST,wait 会提示)
  *   cx tools/devsvc.cx -- wait JOB [--timeout-ms N]      等作业(默认 50000,上限 batch.budget):结束打输出尾部(至多 8 KB)与 JOB_DONE,rc 即作业的;超时 WAIT_TIMEOUT rc 124,不杀作业
  *   cx tools/devsvc.cx -- jobs                           列在途与最近 30 个作业
  *   cx tools/devsvc.cx -- events --wait KIND [--since SEQ] [--timeout-ms N]   阻塞等某类事件(缺省只等新事件),超时 rc 124
@@ -5915,7 +5915,7 @@ static int usage(void) {
                     "       devsvc git push FULL_SHA... [--cwd WORKTREE]: publish only the listed commits to the current branch on origin\n"
                     "       devsvc git push --exact-parent REF OLD NEW [--cwd WORKTREE] [--owner OWNER]: publish one exact-parent commit to a local bare endpoint\n"
                     "       devsvc git verify SHA [--cwd WORKTREE]: prints VERIFIED<TAB>sha=..<TAB>ref=.. (rc 0) or NOT_FOUND (rc 1)\n"
-                    "       long commands (over %d s): devsvc x --bg --par 1 [--timeout-ms N] -- ARGV... -> JOB<TAB>id (returns at once; job runs in its own session, deadline kills its process group);\n"
+                    "       long commands (over %d s): devsvc x --bg --par 1 [--timeout-ms N] -- ARGV... -> JOB<TAB>id (returns at once; job runs in its own session, deadline kills its process group; under tools/bound the job dies when bound exits, so wait inside the same bound: wait prints a JOB_LOST hint);\n"
                     "         devsvc wait JOB [--timeout-ms N<=%ld] [--tail N|--grep S|--summary] -> JOB_DONE id rc=N (rc is the job's) or WAIT_TIMEOUT rc 124 (job keeps running; wait again); devsvc jobs lists\n"
                     "       devsvc git commit --status [JOB]: receipts of recent commit jobs + live COMMIT_RESULT with tip_contains=yes|no (foreground commit runs as a job and prints JOB id first)\n"
                     "       devsvc git merge BRANCH [-m MSG] [--cwd WORKTREE]: private-index merge, others staged/dirty kept; conflicts -> MERGE_CONFLICT lines, rc 1 | git pull [--cwd WORKTREE]: fetch + fast-forward only | git add PATH...: sync index (out/, .., absolute, ignored refused) | git unstage PATH... [--owner O]: restore index entry to HEAD, worktree bytes unchanged\n"
@@ -6033,6 +6033,11 @@ static int bg_launch_inner(const char *root, const char *cmd, int oargc, char **
 }
 static int bg_launch(const char *root, const char *cmd, int oargc, char **oargv, char **bgarg) {
     if (!main_root[0]) return bg_launch_inner(root, cmd, oargc, oargv, bgarg);
+    {   /* 分离式 git 目录布局(顶层无 .git,如 register 私有布局的 shallow-git)没有生命周期锁位置,不会有 worktree 生命周期事务 */
+        char gp[PW]; sy_stat_t gst;
+        if (!cx_fmt(gp, sizeof gp, "%s/.git", main_root) && sy_lstat(gp, &gst) == -ENOENT)
+            return bg_launch_inner(root, cmd, oargc, oargv, bgarg);
+    }
     int fd = worktree_lifecycle_lock(main_root, 0, 1);
     if (fd < 0) {
         puts("JOB_REFUSE\treason=worktree-lifecycle-active");
@@ -6115,7 +6120,7 @@ static int cmd_wait(int argc, char **argv) {
     if (ovf || job_read(jd, "meta", (char *)big, 4096)) { fprintf(stderr, "devsvc: no such job %s\n", argv[0]); return 2; }
     for (;;) {
         if (!job_read(jd, "rc", t, sizeof t)) break;
-        if (!job_alive(jd) && job_read(jd, "rc", t, sizeof t)) { printf("JOB_LOST\t%s\n", argv[0]); return 125; }
+        if (!job_alive(jd) && job_read(jd, "rc", t, sizeof t)) { fprintf(stderr, "devsvc: JOB_LOST: the job process is gone without an rc; typical cause: it was started with --bg inside tools/bound, which kills every descendant (including setsid jobs) when it ends. Start --bg jobs without the bound wrapper, or wait inside the same bound\n"); printf("JOB_LOST\t%s\n", argv[0]); return 125; }
         if (sy_now_ms() - t0 >= tm) { printf("WAIT_TIMEOUT\t%s\tms=%ld\n", argv[0], sy_now_ms() - t0); return 124; }
         sy_sleep_ms(100);
     }
@@ -6634,6 +6639,7 @@ static int main2(int argc, char **argv) {
     }
     {   int bp;
         if (bg_strip(cmd, argc, argv, &bp)) {
+
             int r = bg_launch(root, cmd, argc + a + 1, argv - (a + 1), argv + bp);
             if (r == 0 && cv_is_git_commit) {
                 printf("COMMIT_PENDING\tjob=%s\tNOT_COMMITTED_YET\n", last_job);

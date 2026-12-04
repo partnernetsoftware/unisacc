@@ -35,6 +35,8 @@ description: 编排者向执行者窗口或子代理派工、并把交付落库�
 
 ## (4) 提交与推送组合
 
+版本树内提交须用 `cd 树 && DEVSVC_OWNER=cc UNISACC_INTEGRATOR=cc sh ./unisacc.com tools/devsvc.cx -- ...`,不要用 `~/.local/bin/devsvc`(它固定 cd 到共享检出并写死 DEVSVC_OWNER=cdx)。`--bg` 在 `tools/bound` 内起的作业,bound 结束会被杀光(JOB_LOST):须在同一 bound 内 `wait` 到终态,或不包 bound 起作业(wait 报 JOB_LOST 时会提示)。
+
 ```
 sh ./unisacc.com tools/devsvc.cx -- git commit --bg -m "中文说明" --whole 路径1 路径2
 sh ./unisacc.com tools/devsvc.cx -- wait --timeout-ms 52000   # 取 GIT_COMMIT 行
