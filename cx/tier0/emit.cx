@@ -308,12 +308,13 @@ static void parse_enum(void) {
     }
     lex_need(&E, "}");
 }
+static int t_lastdbl;
 /* parses base type words; returns a type index (scalars, records, typedef names); *sz gets its C sizeof */
-static int base_ty(int *sz) {
+static int base_ty0(int *sz) {
     int ch = 0, s = 4, lng = 0, uns = 0, vd = 0, rt = -1, dbl = 0;
     int w;
     while ((w = is_tyw()) != 0) {
-        if (w == 2) { lng = 1; s = 8; lex_nx(&E); continue; } /* prelude type: 8-byte scalar slot (gap: uint32_t width) */
+        if (w == 2) { lng = 1; s = 8; if (e_eq(E.s + E.ts, E.tl, "size_t") || e_eq(E.s + E.ts, E.tl, "uint64_t") || e_eq(E.s + E.ts, E.tl, "uintptr_t")) uns = 1; lex_nx(&E); continue; } /* prelude type: 8-byte scalar slot (gap: uint32_t width) */
         if (w == 3) { if (rt >= 0) break; rt = t_tdt[td_find()]; lex_nx(&E); continue; }
         if (lex_is_id(&E, "struct") || lex_is_id(&E, "union")) { rt = parse_rec(lex_is_id(&E, "union")); continue; }
         if (lex_is_id(&E, "enum")) { parse_enum(); rt = TY_INT; continue; }
@@ -328,8 +329,10 @@ static int base_ty(int *sz) {
     if (rt >= 0) { if (sz) *sz = ty_size(rt); return rt; }
     if (vd) { if (sz) *sz = 0; return TY_VOID; }
     if (sz) *sz = s;
-    return ch ? (uns ? TY_UCHAR : TY_CHAR) : s == 2 ? (uns ? TY_USHORT : TY_SHORT) : s == 4 ? (uns ? TY_UINT : TY_INT) : TY_LONG;
+    return ch ? (uns ? TY_UCHAR : TY_CHAR) : s == 2 ? (uns ? TY_USHORT : TY_SHORT) : s == 4 ? (uns ? TY_UINT : TY_INT) : (uns && s == 8 ? TY_ULONG : TY_LONG);
 }
+/* t_lastdbl: whether the base type just parsed is double (a typedef name included); fnptr_decl reads it as the return type of a function pointer */
+static int base_ty(int *sz) { int r = base_ty0(sz); t_lastdbl = ty_isdbl(r); return r; }
 static void name_of(char *dst) { long n = E.tl < 63 ? E.tl : 63; long i; for (i = 0; i < n; i++) dst[i] = E.s[E.ts + i]; dst[n] = 0; }
 /* function-pointer declarator at `(`: `(*name)(params)` or abstract `(*)(params)`; every function pointer is an
  * 8-byte TY_LONG scalar. NAME (may be 0) gets the declared name or "". The parameter list is skipped balanced. */
@@ -343,8 +346,10 @@ static int fnptr_decl(char *name) {
     if (lex_is_p(&E, "[")) e_rej("function-pointer", "array of function pointers");
     lex_need(&E, ")");
     if (!lex_is_p(&E, "(")) e_rej("function-pointer", "declarator");
+    if (t_lastdbl) e_rej("float", "function pointer returning double");
     do {
         if (!E.tk) e_rej("syntax", "eof in function pointer parameters");
+        if (lex_is_id(&E, "double") || lex_is_id(&E, "float")) e_rej("float", "function pointer with a double parameter");
         if (lex_is_p(&E, "(")) depth++; else if (lex_is_p(&E, ")")) depth--;
         lex_nx(&E);
     } while (depth > 0);
@@ -568,11 +573,11 @@ static int unary_(void) {
     if (lex_is_p(&E, "-")) {
         int ut; lex_nx(&E); ut = rval(unary());
         if (ty_isdbl(ut)) { b2(&E, 0x48, 0xB9); d32(&E, 0); d32(&E, 0x80000000L); b3(&E, 0x48, 0x31, 0xC8); return TY_DOUBLE; } /* flip the sign bit */
-        b3(&E, 0x48, 0xF7, 0xD8); return 0;
+        b3(&E, 0x48, 0xF7, 0xD8); return ut == TY_ULONG ? TY_ULONG : 0;
     }
     if (lex_is_p(&E, "+")) { lex_nx(&E); return rval(unary()); }
-    if (lex_is_p(&E, "~")) { lex_nx(&E); if (ty_isdbl(rval(unary()))) e_rej("float", "~ on a double"); b3(&E, 0x48, 0xF7, 0xD0); return 0; }
-    if (lex_is_p(&E, "!")) { lex_nx(&E); truth(rval(unary())); b3(&E, 0x48, 0x85, 0xC0); b3(&E, 0x0F, 0x94, 0xC0); b4(&E, 0x48, 0x0F, 0xB6, 0xC0); return 0; }
+    if (lex_is_p(&E, "~")) { int ut; lex_nx(&E); ut = rval(unary()); if (ty_isdbl(ut)) e_rej("float", "~ on a double"); b3(&E, 0x48, 0xF7, 0xD0); return ut == TY_ULONG ? TY_ULONG : 0; }
+    if (lex_is_p(&E, "!")) { lex_nx(&E); truth(rval(unary())); b3(&E, 0x48, 0x85, 0xC0); b3(&E, 0x0F, 0x94, 0xC0); b4(&E, 0x48, 0x0F, 0xB6, 0xC0); return TY_INT; }
     if (lex_is_p(&E, "*")) {
         int t; lex_nx(&E); t = rval(unary());
         if (t == TY_LONG && lex_is_p(&E, ")")) { E.lv = 0; return TY_LONG; } /* (*fp)(...): deref of a function pointer is a no-op */
@@ -613,12 +618,16 @@ static int unary_(void) {
  * comparisons and the SysV xmm convention toward native callees are not here (step 2). */
 static int t_curret; /* declared return type of the function being compiled (conversions at `return`) */
 static void bn(const unsigned char *p, int n) { int i; for (i = 0; i < n; i++) b1(&E, p[i]); }
+/* unsigned long and double never mix: cvtsi2sd and cvttsd2si are signed, so a value of 2^63 or more would convert wrongly */
+static void no_ulong_dbl(int t) { if (t == TY_ULONG) e_rej("float", "unsigned long converted to or from double"); }
 static void d_from_rax(int t) { /* xmm0 = the value in rax of type t (an integer converts) */
     static const unsigned char mv[] = { 0x66, 0x48, 0x0F, 0x6E, 0xC0 }, cv[] = { 0xF2, 0x48, 0x0F, 0x2A, 0xC0 };
+    no_ulong_dbl(t);
     bn(ty_isdbl(t) ? mv : cv, 5);
 }
 static void d_from_rcx(int t) { /* xmm1 = the value in rcx */
     static const unsigned char mv[] = { 0x66, 0x48, 0x0F, 0x6E, 0xC9 }, cv[] = { 0xF2, 0x48, 0x0F, 0x2A, 0xC9 };
+    no_ulong_dbl(t);
     bn(ty_isdbl(t) ? mv : cv, 5);
 }
 /* truth value of the value in rax of type T for a following `test rax, rax`: an integer or pointer is left alone; a double
@@ -634,6 +643,7 @@ static void d_to_int(void) { /* rax (a double) -> truncated integer in rax; movq
 }
 /* convert the value in rax from type FROM to type TO where exactly one of them is double; other pairs leave rax alone */
 static void conv_rax(int from, int to) {
+    if (ty_isdbl(to) != ty_isdbl(from) && !ty_isrec(to) && !ty_isrec(from)) { no_ulong_dbl(from); no_ulong_dbl(to); }
     if (ty_isdbl(to) && !ty_isdbl(from) && !ty_isrec(from)) { d_from_rax(from); d_to_rax(); }
     else if (!ty_isdbl(to) && ty_isdbl(from) && !ty_isrec(to)) d_to_int();
 }
@@ -655,7 +665,7 @@ static void binop(const char *op, int lt, int rt, int *res) {
             else if (eq_) { b3(&E, 0x0F, 0x94, 0xC0); b3(&E, 0x0F, 0x9B, 0xC1); b2(&E, 0x20, 0xC8); } /* sete al; setnp cl; and al, cl */
             else { b3(&E, 0x0F, 0x95, 0xC0); b3(&E, 0x0F, 0x9A, 0xC1); b2(&E, 0x08, 0xC8); }     /* setne al; setp cl; or al, cl */
             b3(&E, 0x0F, 0xB6, 0xC0);                                                            /* movzx eax, al */
-            *res = 0; return;
+            *res = TY_INT; return;
         }
         d_from_rax(lt); d_from_rcx(rt);
         b4(&E, 0xF2, 0x0F, opc[k], 0xC1); d_to_rax();
@@ -685,6 +695,7 @@ static void binop(const char *op, int lt, int rt, int *res) {
         if (!e_cmp(op, "==")) cc = 0x94; else if (!e_cmp(op, "!=")) cc = 0x95; else if (!e_cmp(op, "<")) cc = 0x9C;
         else if (!e_cmp(op, ">=")) cc = 0x9D; else if (!e_cmp(op, "<=")) cc = 0x9E; else if (!e_cmp(op, ">")) cc = 0x9F;
         b3(&E, 0x48, 0x39, 0xC8); b3(&E, 0x0F, cc, 0xC0); b4(&E, 0x48, 0x0F, 0xB6, 0xC0);
+        *res = TY_INT; /* a comparison yields int */
     }
 }
 static int prec(void) {
@@ -720,11 +731,12 @@ static int binary(int minp) {
             truth(t); j = (p == 2) ? jz_f(&E) : jnz_f(&E);
             truth(rval(binary(p + 1)));
             b3(&E, 0x48, 0x85, 0xC0); b3(&E, 0x0F, 0x95, 0xC0); b4(&E, 0x48, 0x0F, 0xB6, 0xC0);
-            e = jmp_f(&E); fix(&E, j); imm(&E, p == 2 ? 0 : 1); fix(&E, e); t = 0;
+            e = jmp_f(&E); fix(&E, j); imm(&E, p == 2 ? 0 : 1); fix(&E, e); t = TY_INT;
         } else {
             int rt, res;
             push(&E); rt = rval(binary(p + 1)); mov_rcx_rax(&E); pop_rax(&E);
             binop(op, t, rt, &res);
+            if (res == TY_LONG && (t == TY_ULONG || rt == TY_ULONG)) res = TY_ULONG; /* unsigned long arithmetic stays unsigned long */
             /* unsigned int arithmetic wraps at 32 bits before any widening: both operands at most 4 bytes, one of
                them a 4-byte unsigned (int-range literals count as int) -> zero-extend eax, result unsigned int */
             if (!ty_isptr(t) && !ty_isptr(rt) && ty_size(t) <= 4 && ty_size(rt) <= 4 &&
@@ -1001,7 +1013,8 @@ static void stmt(void) {
     }
     if (lex_is_id(&E, "continue")) { lex_nx(&E); lex_need(&E, ";"); if (!E.loop) e_rej("syntax", "continue outside loop"); jmp_to(&E, g_cont[E.loop]); return; }
     if (lex_is_id(&E, "return")) {
-        lex_nx(&E); if (!lex_is_p(&E, ";")) { int rt_ = rval(expr()); conv_rax(rt_, t_curret); } else b3(&E, 0x48, 0x31, 0xC0);
+        lex_nx(&E); if (!lex_is_p(&E, ";")) { int rt_ = rval(expr()); conv_rax(rt_, t_curret);
+            if (!ty_isdbl(t_curret) && !ty_isptr(t_curret) && !ty_isrec(t_curret) && ty_size(t_curret) > 0 && ty_size(t_curret) < 8) ext_w(&E, ty_size(t_curret), !ty_unsigned(t_curret)); /* the value narrows to the return type */ } else b3(&E, 0x48, 0x31, 0xC0);
         lex_need(&E, ";"); b2(&E, 0xC9, 0xC3); return;
     }
     rval(expr()); E.lv = 0; lex_need(&E, ";");
@@ -1235,7 +1248,10 @@ static void top(void) {
             }
             lex_need(&E, ")");
             f = fn_get(nm);
-            if (g_f[f].np < 0) { int j; g_f[f].rty = ty_isdbl(t) ? TY_DOUBLE : 0; g_f[f].np = E.nl; for (j = 0; j < 16 && j < E.nl; j++) g_f[f].pty[j] = g_l[j].ty; }
+            if (g_f[f].np < 0) { int j, anyd2 = ty_isdbl(t); /* first declaration: calls emitted before it treated the callee as an implicit int function */
+                for (j = 0; j < E.nl; j++) if (ty_isdbl(g_l[j].ty)) anyd2 = 1;
+                if (anyd2) for (j = 0; j < E.np; j++) if (g_p[j].fn == f) { E.tline = g_p[j].line; t_cu = g_p[j].u; e_rej("float", "call of a function with double in its signature before its declaration"); }
+                g_f[f].rty = ty_isdbl(t) ? TY_DOUBLE : 0; g_f[f].np = E.nl; for (j = 0; j < 16 && j < E.nl; j++) g_f[f].pty[j] = g_l[j].ty; }
             t_curret = t;
             if (lex_is_p(&E, ";")) { lex_nx(&E); continue; }
             if (g_f[f].off >= 0) e_rej("dup-def", nm);
