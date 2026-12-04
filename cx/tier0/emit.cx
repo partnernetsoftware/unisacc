@@ -136,6 +136,7 @@ static int t_prel(const char *s, long n) { int i; t_prel_load(); for (i = 0; i <
 #define T_MAXVR 256
 static int t_nvar, t_vark[T_MAXVR], t_varcell; static long t_varat[T_MAXVR];
 static int td_inject(const char *nm, int n);
+static int t_prelstruct(const char *tag);
 static void t_ltd_flush(void);
 static int is_known_name(const char *p, int n);
 static int is_tyw(void) {
@@ -214,6 +215,10 @@ static int parse_rec(int uni) {
     if (!lex_is_p(&E, "{")) {
         if (row >= 0) return row;
         if (!tag[0]) e_rej("syntax", "struct without tag or body");
+        if (t_prelstruct(tag)) { /* a libc struct (struct stat, ...) declared by the prelude header: now registered and complete */
+            ti = nm_find(t_tagn, t_ntag, tag, tx_len(tag, 64));
+            if (ti >= 0) return t_tagt[ti];
+        }
         row = ty_rec_begin(uni);
     } else {
         if (row >= 0 && !ty_rec_done(row)) ty_rec_open(row);
@@ -503,12 +508,13 @@ static int postfix(void) {
 }
 static int unary_(void);
 static int unary(void) {
-    int pre = lex_is_p(&E, "-") || lex_is_p(&E, "+") || lex_is_p(&E, "~") || lex_is_p(&E, "!") || lex_is_p(&E, "*") || lex_is_p(&E, "&") || lex_is_p(&E, "++") || lex_is_p(&E, "--");
+    int pre = E.tk == 'p' && (lex_is_p(&E, "-") || lex_is_p(&E, "+") || lex_is_p(&E, "~") || lex_is_p(&E, "!") || lex_is_p(&E, "*") || lex_is_p(&E, "&") || lex_is_p(&E, "++") || lex_is_p(&E, "--"));
     int t = unary_();
     if (pre) t_arrsz = -1; /* a prefix operator's result is never an array */
     return t;
 }
 static int unary_(void) {
+    if (E.tk != 'p') return postfix(); /* every prefix form and the cast start with punctuation */
     if (lex_is_p(&E, "-")) { lex_nx(&E); rval(unary()); b3(&E, 0x48, 0xF7, 0xD8); return 0; }
     if (lex_is_p(&E, "+")) { lex_nx(&E); return rval(unary()); }
     if (lex_is_p(&E, "~")) { lex_nx(&E); rval(unary()); b3(&E, 0x48, 0xF7, 0xD0); return 0; }
@@ -574,17 +580,24 @@ static void binop(const char *op, int lt, int rt, int *res) {
     }
 }
 static int prec(void) {
+    int c, c2;
     if (E.tk != 'p') return -1;
-    if (lex_is_p(&E, "*") || lex_is_p(&E, "/") || lex_is_p(&E, "%")) return 10;
-    if (lex_is_p(&E, "+") || lex_is_p(&E, "-")) return 9;
-    if (lex_is_p(&E, "<<") || lex_is_p(&E, ">>")) return 8;
-    if (lex_is_p(&E, "<") || lex_is_p(&E, ">") || lex_is_p(&E, "<=") || lex_is_p(&E, ">=")) return 7;
-    if (lex_is_p(&E, "==") || lex_is_p(&E, "!=")) return 6;
-    if (lex_is_p(&E, "&")) return 5;
-    if (lex_is_p(&E, "^")) return 4;
-    if (lex_is_p(&E, "|")) return 3;
-    if (lex_is_p(&E, "&&")) return 2;
-    if (lex_is_p(&E, "||")) return 1;
+    c = E.tp[0]; c2 = E.tp[1]; /* tp holds the token's 1 to 3 bytes, NUL padded */
+    if (!c2) {
+        if (c == '*' || c == '/' || c == '%') return 10;
+        if (c == '+' || c == '-') return 9;
+        if (c == '<' || c == '>') return 7;
+        if (c == '&') return 5;
+        if (c == '^') return 4;
+        if (c == '|') return 3;
+        return -1;
+    }
+    if (E.tp[2]) return -1; /* <<= and >>= are assignments */
+    if ((c == '<' && c2 == '<') || (c == '>' && c2 == '>')) return 8;
+    if ((c == '<' || c == '>') && c2 == '=') return 7;
+    if ((c == '=' || c == '!') && c2 == '=') return 6;
+    if (c == '&' && c2 == '&') return 2;
+    if (c == '|' && c2 == '|') return 1;
     return -1;
 }
 static int binary(int minp) {
@@ -884,6 +897,64 @@ static int td_inject(const char *nm, int n) {
     { int i; for (i = 0; i < 4; i++) E.tp[i] = stp[i]; }
     if (!ok) { E.rej = 0; return 0; }
     return td_find() >= 0;
+}
+/* ---- libc structs from the prelude header.  `struct stat` and friends are declared in include/cx-flat.h (what the
+ * product gives every .cx), under per-target #if branches.  On the first reference to a struct tag that no unit
+ * declares, the header text of the group holding `struct TAG {` (from the line after its include-guard #define up
+ * to the next `#if !__UNISA_FTRIM_LIBC` gate) is preprocessed by t0_pp (this target's branch, prelude macros such
+ * as __u_word expanded) and its declarations are parsed in a nested guard, so the layout is the header's own, never a
+ * table kept in the compiler.  Header read once per process; each tag is tried once. */
+static const char *t_repo(void);
+static unsigned char *t_flat; static int64_t t_flatn; static int t_flattried;
+static char t_pst[16][64]; static int t_npst;
+static char t_psout[1 << 16];
+static void t_ps_body(void *ud) {
+    (void)ud; lex_nx(&E);
+    while (E.tk) {
+        int sz, base;
+        t_istd = 0;
+        if (!is_tyw()) e_rej("syntax", "expected declaration");
+        base = base_ty(&sz);
+        if (!td_decl(base)) e_rej("syntax", "prelude declaration");
+    }
+}
+static int t_prelstruct(const char *tag) {
+    char needle[80], p[700], why[200]; long nl, o = -1, i, st, en, on = 0; int64_t k;
+    const char *sfn = E.fn; char *ss = E.s; long sn = E.n, sp = E.p, sts = E.ts, stl = E.tl, stv = E.tv; int sline = E.line, stline = E.tline, stk = E.tk, stpc = E.tpc, sistd = t_istd, ok, z; char stp[4];
+    for (z = 0; z < t_npst; z++) if (!e_cmp(t_pst[z], tag)) return 0;
+    if (t_npst < 16) tx_snprintf(t_pst[t_npst++], 64, "%s", tag);
+    if (!t_flattried) { t_flattried = 1; tx_snprintf(p, sizeof p, "%s/include/cx-flat.h", t_repo()); if (sy_read_file(p, &t_flat, &t_flatn, 1 << 21) != 0) t_flat = 0; }
+    if (!t_flat || tx_len(tag, 64) > 60) return 0;
+    tx_snprintf(needle, sizeof needle, "\nstruct %s {", tag); nl = tx_len(needle, sizeof needle);
+    for (k = 0; k + nl < t_flatn; k++) if (t_flat[k] == '\n' && !tx_cmp((const char *)t_flat + k, nl, needle, nl)) { o = k; break; }
+    if (o < 0) return 0;
+    st = o + 1; /* start: the line after the #define that follows the nearest preceding `#ifndef _UNISA_` guard line */
+    for (i = o; i > 0 && o - i < 6000; i--) if (t_flat[i] == '\n' && !tx_cmp((const char *)t_flat + i + 1, 15, "#ifndef _UNISA_", 15)) {
+        long e2 = i + 1; while (e2 < t_flatn && t_flat[e2] != '\n') e2++;       /* end of the #ifndef line */
+        e2++; if (e2 + 8 < t_flatn && !tx_cmp((const char *)t_flat + e2, 8, "#define ", 8)) { while (e2 < t_flatn && t_flat[e2] != '\n') e2++; e2++; }
+        else continue;
+        { /* usable only when the text from here to the struct never closes a conditional it did not open (a nested
+             guard such as _UNISA_TIMESPEC between the outer guard and the struct is skipped) */
+          long m; int depth = 0, bad = 0;
+          for (m = e2; m < o && !bad; m++) if (t_flat[m] == '\n' || m == e2) {
+              long l = m == e2 ? m : m + 1;
+              if (l + 3 < o && t_flat[l] == '#') { if (!tx_cmp((const char *)t_flat + l, 3, "#if", 3)) depth++; else if (l + 6 < o && !tx_cmp((const char *)t_flat + l, 6, "#endif", 6)) { if (--depth < 0) bad = 1; } }
+          }
+          if (!bad) { st = e2; break; }
+        }
+    }
+    en = -1;
+    for (k = o; k + 24 < t_flatn; k++) if (t_flat[k] == '\n' && !tx_cmp((const char *)t_flat + k + 1, 23, "#if !__UNISA_FTRIM_LIBC", 23)) { en = k + 1; break; }
+    if (en < 0 || en <= st || en - st > 60000) return 0;
+    if (t0_pp("include/cx-flat.h", (const char *)t_flat + st, en - st, t_psout, sizeof t_psout - 1, &on, why, sizeof why) != 0) return 0;
+    t_psout[on] = 0;
+    { int q; for (q = 0; q < 4; q++) stp[q] = E.tp[q]; }
+    E.fn = "include/cx-flat.h"; E.s = t_psout; E.n = on; E.p = 0; E.line = 1; E.tline = 1;
+    ok = sy_guard(t_ps_body, 0) == 0 && !E.rej;
+    E.fn = sfn; E.s = ss; E.n = sn; E.p = sp; E.ts = sts; E.tl = stl; E.tv = stv; E.line = sline; E.tline = stline; E.tk = stk; E.tpc = stpc; t_istd = sistd;
+    { int q; for (q = 0; q < 4; q++) E.tp[q] = stp[q]; }
+    if (!ok) { E.rej = 0; return 0; }
+    return nm_find(t_tagn, t_ntag, tag, tx_len(tag, 64)) >= 0;
 }
 /* global array initialiser after the `=`: a string for a char array, or a brace list of constant elements (integer
  * constant expressions or string literals, which become pointers into the data area); the rest of the object is
@@ -1445,7 +1516,7 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
         char b[200];
         tx_snprintf(b, sizeof b, "EMIT_MS=%ld.%03ld funcs=%d bytes=%ld\n", (long)((t1 - t0) / 1000000), (long)(((t1 - t0) / 1000) % 1000), E.nf, E.cn);
         e_out(2, b);
-        tx_snprintf(b, sizeof b, "T0_LTD_READS=%ld\n", t_ltd_reads); e_out(2, b);
+        tx_snprintf(b, sizeof b, "T0_LTD_READS=%ld\n", t_ltd_reads); e_out(2, b); e_out(2, b);
     }
     st = sy_env("T0_COMPILE_ONLY");
     if (st && st[0] == '1' && !st[1]) { sy_unmap(mem, E_CODE); if (exit_code) *exit_code = 0; return 0; } /* parse+emit only */
