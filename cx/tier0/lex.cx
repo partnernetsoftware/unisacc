@@ -22,6 +22,28 @@ static long lex_fskip(const char *s, long n, long p) {
                      ((s[p] == '+' || s[p] == '-') && (s[p - 1] == 'e' || s[p - 1] == 'E' || s[p - 1] == 'p' || s[p - 1] == 'P')))) p++;
     return p;
 }
+/* decimal floating literal starting at s[start] (digits [. digits] [e[+-]digits], or . digits ...): token 'f' whose tv is the
+ * IEEE-754 double bit pattern.  Only the exactly-rounded fast path is accepted: at most 15 significant digits and a decimal
+ * exponent within +-22 (the mantissa is below 2^53 and 10^k is exact, so one division or multiplication rounds correctly);
+ * everything else (more digits, a bigger exponent, a suffix such as f or l, hex floats) rejects instead of guessing. */
+static void lex_dbl(e_ctx *e, const char *s, long n, long start) {
+    long p = start, ex = 0, m = 0; int nd = 0, edig = 0, many = 0, neg = 0;
+    double d, pw = 1.0; long bits; int k;
+    while (p < n && e_dig(s[p])) { if (m || s[p] != '0') { if (nd >= 15) many = 1; else { m = m * 10 + (s[p] - '0'); nd++; } } p++; }
+    if (p < n && s[p] == '.') { p++; while (p < n && e_dig(s[p])) { if (m || s[p] != '0') { if (nd >= 15) many = 1; else { m = m * 10 + (s[p] - '0'); nd++; } } ex--; p++; } }
+    if (p < n && (s[p] == 'e' || s[p] == 'E')) {
+        long q = p + 1, x = 0;
+        if (q < n && (s[q] == '+' || s[q] == '-')) { neg = s[q] == '-'; q++; }
+        while (q < n && e_dig(s[q])) { if (edig < 5) x = x * 10 + (s[q] - '0'); edig++; q++; }
+        if (!edig) many = 1; else { ex += neg ? -x : x; p = q; }
+    }
+    if (p < n && (e_id0(s[p]) || e_dig(s[p]) || s[p] == '.')) many = 1; /* a suffix (f, l), a second point or trailing letters */
+    if (many || edig > 5 || (m && (ex < -22 || ex > 22))) { e->p = lex_fskip(s, n, start); ctx_rej(e, "float", "floating literal"); }
+    d = (double)m;
+    if (m) { for (k = 0; k < (ex < 0 ? -ex : ex); k++) pw *= 10.0; d = ex < 0 ? d / pw : d * pw; }
+    bits = *(long *)&d;
+    e->p = p; e->tk = 'f'; e->tv = bits;
+}
 void lex_nx(e_ctx *e) {
     const char *s = e->s; long n = e->n, p = e->p;
     for (;;) {
@@ -52,21 +74,25 @@ void lex_nx(e_ctx *e) {
             e->p = p; e->tk = 'i'; e->tl = p - e->ts; return;
         }
         if (e_dig(c)) {
-            long v = 0;
+            long v = 0; int bad = 0, hex = 0;
             if (c == '0' && p + 1 < n && (s[p + 1] == 'x' || s[p + 1] == 'X')) {
                 p += 2;
                 for (;;) { int d = s[p]; if (e_dig(d)) v = v * 16 + d - '0'; else if (d >= 'a' && d <= 'f') v = v * 16 + d - 'a' + 10; else if (d >= 'A' && d <= 'F') v = v * 16 + d - 'A' + 10; else break; p++; }
+                hex = 1;
             } else { int base = (c == '0' && p + 1 < n && e_dig(s[p + 1])) ? 8 : 10; /* a leading 0 followed by digits is octal */
-                int bad = 0;
                 while (p < n && e_dig(s[p])) { if (base == 8 && s[p] >= '8') bad = 1; v = v * base + s[p++] - '0'; }
-                if (bad) { e->p = p; ctx_rej(e, "syntax", "invalid octal literal"); } }
+            }
             e->p = p;
-            if (p < n && (s[p] == '.' || s[p] == 'e' || s[p] == 'E' || s[p] == 'f')) { e->p = lex_fskip(s, n, p); ctx_rej(e, "float", "floating literal"); }
+            if (p < n && (s[p] == '.' || s[p] == 'e' || s[p] == 'E' || s[p] == 'f' || (hex && (s[p] == 'p' || s[p] == 'P')))) {
+                if (!hex && s[p] != 'f') { lex_dbl(e, s, n, e->ts); return; } /* decimal floating literal (07.5 is 7.5: the octal check does not apply) */
+                e->p = lex_fskip(s, n, p); ctx_rej(e, "float", "floating literal");
+            }
+            if (bad) { e->p = p; ctx_rej(e, "syntax", "invalid octal literal"); }
             while (p < n && (s[p] == 'u' || s[p] == 'U' || s[p] == 'l' || s[p] == 'L')) p++;
             e->p = p; e->tk = 'n'; e->tv = v; return;
         }
         e->p = p;
-        if (c == '.' && p + 1 < n && e_dig(s[p + 1])) { e->p = lex_fskip(s, n, p); ctx_rej(e, "float", "floating literal"); }
+        if (c == '.' && p + 1 < n && e_dig(s[p + 1])) { lex_dbl(e, s, n, p); return; }
         if (c == '\'' || c == '"') {
             char q = (char)c; long st = e->dn; char *data = e->data; p++;
             while (p < n && s[p] != q) {

@@ -391,6 +391,7 @@ static long t_nprim; /* primaries parsed so far (a parenthesised lone primary ke
 
 static int primary(void) {
     E.lv = 0; t_nprim++; t_arrsz = -1;
+    if (E.tk == 'f') { imm(&E, E.tv); lex_nx(&E); E.lv = 0; return TY_DOUBLE; } /* double literal: its bit pattern */
     if (E.tk == 'n') { long v = E.tv; imm(&E, v); lex_nx(&E); return v >= -2147483647L - 1 && v <= 2147483647L ? TY_INT : 0; } /* int-range literal: int */
     if (E.tk == 's') { long st = E.tv; lex_nx(&E); while (E.tk == 's') { long k; for (k = E.tv; k < E.dn; k++) g_data[k - 1] = g_data[k]; E.dn--; lex_nx(&E); } imm(&E, (long)(g_data + st)); return tptr(TY_CHAR); }
     if (lex_is_p(&E, "(")) { int t; long p0 = t_nprim; lex_nx(&E); t = expr(); lex_need(&E, ")"); if (t_nprim - p0 != 1) t_arrsz = -1; return t; }
@@ -643,7 +644,19 @@ static void binop(const char *op, int lt, int rt, int *res) {
         static const unsigned char opc[4] = { 0x58, 0x5C, 0x59, 0x5E }; /* addsd subsd mulsd divsd */
         int k = !e_cmp(op, "+") ? 0 : !e_cmp(op, "-") ? 1 : !e_cmp(op, "*") ? 2 : !e_cmp(op, "/") ? 3 : -1;
         if (ty_isptr(lt) || ty_isptr(rt)) e_rej("unsupported-expr", "pointer and double");
-        if (k < 0) e_rej("float", "double operator other than + - * /");
+        if (k < 0) { /* comparisons: ucomisd sets ZF PF CF, all three on unordered, so every ordered test below is false for NaN except != */
+            int c = op[0], c2 = op[1];
+            int lt_ = c == '<' && !c2, gt_ = c == '>' && !c2, le_ = c == '<' && c2 == '=', ge_ = c == '>' && c2 == '=', eq_ = c == '=' && c2 == '=', ne_ = c == '!' && c2 == '=';
+            if (!(lt_ || gt_ || le_ || ge_ || eq_ || ne_)) e_rej("float", "double operator other than + - * / and comparisons");
+            d_from_rax(lt); d_from_rcx(rt);
+            if (lt_ || le_) b4(&E, 0x66, 0x0F, 0x2E, 0xC8); else b4(&E, 0x66, 0x0F, 0x2E, 0xC1); /* ucomisd xmm1, xmm0 (b vs a) for < <=, xmm0, xmm1 otherwise */
+            if (lt_ || gt_) b3(&E, 0x0F, 0x97, 0xC0);                                            /* seta  al */
+            else if (le_ || ge_) b3(&E, 0x0F, 0x93, 0xC0);                                       /* setae al */
+            else if (eq_) { b3(&E, 0x0F, 0x94, 0xC0); b3(&E, 0x0F, 0x9B, 0xC1); b2(&E, 0x20, 0xC8); } /* sete al; setnp cl; and al, cl */
+            else { b3(&E, 0x0F, 0x95, 0xC0); b3(&E, 0x0F, 0x9A, 0xC1); b2(&E, 0x08, 0xC8); }     /* setne al; setp cl; or al, cl */
+            b3(&E, 0x0F, 0xB6, 0xC0);                                                            /* movzx eax, al */
+            *res = 0; return;
+        }
         d_from_rax(lt); d_from_rcx(rt);
         b4(&E, 0xF2, 0x0F, opc[k], 0xC1); d_to_rax();
         *res = TY_DOUBLE; return;
