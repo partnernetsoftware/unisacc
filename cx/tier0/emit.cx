@@ -397,7 +397,7 @@ static long t_nprim; /* primaries parsed so far (a parenthesised lone primary ke
 static int primary(void) {
     E.lv = 0; t_nprim++; t_arrsz = -1;
     if (E.tk == 'f') { imm(&E, E.tv); lex_nx(&E); E.lv = 0; return TY_DOUBLE; } /* double literal: its bit pattern */
-    if (E.tk == 'n') { long v = E.tv; imm(&E, v); lex_nx(&E); return v >= -2147483647L - 1 && v <= 2147483647L ? TY_INT : 0; } /* int-range literal: int */
+    if (E.tk == 'n') { long v = E.tv; int ul = E.tu; imm(&E, v); lex_nx(&E); if (ul) return TY_ULONG; return v >= -2147483647L - 1 && v <= 2147483647L ? TY_INT : 0; } /* int-range literal: int */
     if (E.tk == 's') { long st = E.tv; lex_nx(&E); while (E.tk == 's') { long k; for (k = E.tv; k < E.dn; k++) g_data[k - 1] = g_data[k]; E.dn--; lex_nx(&E); } imm(&E, (long)(g_data + st)); return tptr(TY_CHAR); }
     if (lex_is_p(&E, "(")) { int t; long p0 = t_nprim; lex_nx(&E); t = expr(); lex_need(&E, ")"); if (t_nprim - p0 != 1) t_arrsz = -1; return t; }
     if (E.tk == 'i') {
@@ -684,16 +684,22 @@ static void binop(const char *op, int lt, int rt, int *res) {
         return;
     }
     if (!e_cmp(op, "*")) { b4(&E, 0x48, 0x0F, 0xAF, 0xC1); return; }
-    if (!e_cmp(op, "/") || !e_cmp(op, "%")) { b2(&E, 0x48, 0x99); b3(&E, 0x48, 0xF7, 0xF9); if (op[0] == '%') b3(&E, 0x48, 0x89, 0xD0); return; }
+    /* an unsigned long operand makes / % >> and the ordered compares unsigned (div, shr, setb/seta...): the usual arithmetic conversions */
+    if (!e_cmp(op, "/") || !e_cmp(op, "%")) {
+        if (lt == TY_ULONG || rt == TY_ULONG) { b2(&E, 0x31, 0xD2); b3(&E, 0x48, 0xF7, 0xF1); } /* xor edx, edx; div rcx */
+        else { b2(&E, 0x48, 0x99); b3(&E, 0x48, 0xF7, 0xF9); }
+        if (op[0] == '%') b3(&E, 0x48, 0x89, 0xD0);
+        return;
+    }
     if (!e_cmp(op, "&")) { b3(&E, 0x48, 0x21, 0xC8); return; }
     if (!e_cmp(op, "|")) { b3(&E, 0x48, 0x09, 0xC8); return; }
     if (!e_cmp(op, "^")) { b3(&E, 0x48, 0x31, 0xC8); return; }
     if (!e_cmp(op, "<<")) { b3(&E, 0x48, 0xD3, 0xE0); return; }
-    if (!e_cmp(op, ">>")) { b3(&E, 0x48, 0xD3, 0xF8); return; }
+    if (!e_cmp(op, ">>")) { if (lt == TY_ULONG) b3(&E, 0x48, 0xD3, 0xE8); else b3(&E, 0x48, 0xD3, 0xF8); return; } /* shr rax, cl for an unsigned long left operand */
     {
-        int cc = 0;
-        if (!e_cmp(op, "==")) cc = 0x94; else if (!e_cmp(op, "!=")) cc = 0x95; else if (!e_cmp(op, "<")) cc = 0x9C;
-        else if (!e_cmp(op, ">=")) cc = 0x9D; else if (!e_cmp(op, "<=")) cc = 0x9E; else if (!e_cmp(op, ">")) cc = 0x9F;
+        int cc = 0, uu = lt == TY_ULONG || rt == TY_ULONG;
+        if (!e_cmp(op, "==")) cc = 0x94; else if (!e_cmp(op, "!=")) cc = 0x95; else if (!e_cmp(op, "<")) cc = uu ? 0x92 : 0x9C;
+        else if (!e_cmp(op, ">=")) cc = uu ? 0x93 : 0x9D; else if (!e_cmp(op, "<=")) cc = uu ? 0x96 : 0x9E; else if (!e_cmp(op, ">")) cc = uu ? 0x97 : 0x9F;
         b3(&E, 0x48, 0x39, 0xC8); b3(&E, 0x0F, cc, 0xC0); b4(&E, 0x48, 0x0F, 0xB6, 0xC0);
         *res = TY_INT; /* a comparison yields int */
     }
@@ -737,6 +743,7 @@ static int binary(int minp) {
             push(&E); rt = rval(binary(p + 1)); mov_rcx_rax(&E); pop_rax(&E);
             binop(op, t, rt, &res);
             if (res == TY_LONG && (t == TY_ULONG || rt == TY_ULONG)) res = TY_ULONG; /* unsigned long arithmetic stays unsigned long */
+            if ((op[0] == '<' && op[1] == '<') || (op[0] == '>' && op[1] == '>')) res = t == TY_ULONG ? TY_ULONG : TY_LONG; /* a shift has the type of its left operand alone (the count has no effect) */
             /* unsigned int arithmetic wraps at 32 bits before any widening: both operands at most 4 bytes, one of
                them a 4-byte unsigned (int-range literals count as int) -> zero-extend eax, result unsigned int */
             if (!ty_isptr(t) && !ty_isptr(rt) && ty_size(t) <= 4 && ty_size(rt) <= 4 &&
