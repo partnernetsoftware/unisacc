@@ -80,7 +80,20 @@ static void pp_lex(const char *p, const char *e, int line) {
 
 static int pp_find(const PTok *t) { int i; for (i = g_nm - 1; i >= 0; i--) if (g_m[i].live && g_m[i].nn == t->n && !tx_cmp(g_m[i].name, t->n, t->s, t->n)) return i; return -1; }
 
-static void pp_emit(const char *s, long n) { if (g_on + n + 2 > g_cap) { pp_reject("capacity", 0); return; } while (n-- > 0) g_out[g_on++] = *s++; }
+/* output line map: output line k (1-based) came from source line g_ml[k-1] of the file with pool offset g_mf[k-1].
+ * Cleared by each t0_pp call; lines past PP_MAXL are unmapped (callers fall back to the output line number). */
+#define PP_MAXL (1 << 20)
+static int g_ml[PP_MAXL], g_mf[PP_MAXL], g_nml, g_bol, g_curfid;
+static char g_fpool[1 << 16]; static long g_fpn;
+static int pp_intern(const char *p) {
+    long i = 1, n = tx_len(p, 2000);
+    while (i < g_fpn) { long l = tx_len(g_fpool + i, 2000); if (l == n && !tx_cmp(g_fpool + i, n, p, n)) return (int)i; i += l + 1; }
+    if (g_fpn + n + 2 > (long)sizeof g_fpool) return 0;
+    if (g_fpn == 0) { g_fpool[0] = 0; g_fpn = 1; }
+    i = g_fpn; { long k; for (k = 0; k < n; k++) g_fpool[i + k] = p[k]; } g_fpool[i + n] = 0; g_fpn = i + n + 1; return (int)i;
+}
+static void pp_mark(int line) { if (g_bol && g_nml < PP_MAXL) { g_ml[g_nml] = line; g_mf[g_nml] = g_curfid; g_nml++; } g_bol = 0; }
+static void pp_emit(const char *s, long n) { if (g_on + n + 2 > g_cap) { pp_reject("capacity", 0); return; } if (n == 1 && s[0] == '\n') g_bol = 1; while (n-- > 0) g_out[g_on++] = *s++; }
 
 /* expand tokens in[0..n) into out (on g_stk); returns count */
 static int pp_expand(const int *in, int n, int *out, int cap);
@@ -237,7 +250,13 @@ static void pp_flush(int c0) {
     for (i = 0; i < n; i++) in[i] = c0 + i;
     g_sp += n;
     { int r0 = g_sp, rc_ = (PP_STK - g_sp) / 2; g_sp += rc_; k = pp_expand(in, n, &g_stk[r0], rc_); g_sp = r0; }
-    for (i = 0; i < k && !g_rej; i++) { PTok *t = &g_t[g_stk[g_sp + i]]; if (i) pp_emit(" ", 1); pp_emit(t->s, t->n); }
+    { int pl = -1; /* a token from a later source line starts a new output line, so output lines map to source lines */
+      for (i = 0; i < k && !g_rej; i++) {
+        PTok *t = &g_t[g_stk[g_sp + i]];
+        if (i && t->line > pl && pl >= 0) pp_emit("\n", 1); else if (i) pp_emit(" ", 1);
+        if (i == 0 || t->line > pl) { pp_mark(t->line); pl = t->line; }
+        pp_emit(t->s, t->n);
+      } }
     pp_emit("\n", 1);
     g_sp = save;
 }
@@ -353,8 +372,9 @@ static void pp_include(const char *s, const char *e, int line) {
     }
     if (g_incn + n + 2 > PP_INCCAP) { mm_free(b); pp_reject("capacity", line); return; }
     { char *spl = g_inc + g_incn; g_incn += (long)n + 2; /* tokens and macro bodies keep pointing here until the next t0_pp */
-      save = g_cur; g_cur = full; g_incdepth++;
+      save = g_cur; g_cur = full; g_incdepth++; { int sfid = g_curfid; g_curfid = pp_intern(full);
       pp_proc(b, (long)n, spl, (long)n + 2, 0);
+      g_curfid = sfid; }
       g_incdepth--; g_cur = save; }
     mm_free(b);
 }
@@ -441,7 +461,7 @@ static int pp_proc(const char *src, long n, char *spl, long splcap, int prel) {
                     int old; if (t1 - t0 < 2) { pp_reject("undef", line); break; } old = pp_find(&g_t[t0 + 1]); if (old >= 0) g_m[old].live = 0;
                 } else if (prel) {
                 } else if (pp_eq(dir, "pragma")) {
-                    if (t1 - t0 >= 2 && (pp_eq(&g_t[t0 + 1], "cx") || pp_eq(&g_t[t0 + 1], "unisa"))) { pp_emit(spl + p, e - p); pp_emit("\n", 1); }
+                    if (t1 - t0 >= 2 && (pp_eq(&g_t[t0 + 1], "cx") || pp_eq(&g_t[t0 + 1], "unisa"))) { pp_mark(line); pp_emit(spl + p, e - p); pp_emit("\n", 1); }
                 } else if (pp_eq(dir, "include")) { pp_include(dir->s + dir->n, spl + e, line); if (g_rej) break; }
                 else { pp_reject("directive", line); break; }
             }
@@ -505,6 +525,7 @@ static int g_npre;
 int t0_pp(const char *path, const char *src, long n, char *out, long cap, long *outn, char *why, int whycap) {
     static char sbuf[1 << 24]; long i;
     g_path = path ? path : ""; g_cur = g_path; g_incn = 0; g_incdepth = 0;
+    g_nml = 0; g_bol = 1; g_fpn = 0; g_curfid = pp_intern(g_path);
     if (g_allowst) { if (g_allow) mm_free(g_allow); g_allow = 0; g_allown = 0; g_allowst = 0; }
     g_nt = 0; g_nm = 0; g_sp = 0; g_rej = 0; g_dead = 0; g_why = why; g_whycap = whycap; g_out = out; g_cap = cap; g_on = 0; why[0] = 0;
     for (i = 0; i < PP_MAXMAC; i++) { g_dis[i] = 0; g_bad[i] = 0; g_va[i] = 0; }
@@ -536,3 +557,8 @@ void t0_pp_dump(void) {
 }
 long t0_pp_prelude_us(void) { return g_prelude_us; }
 int t0_pp_nmacros(void) { return g_nm; }
+/* line map of the last t0_pp call: number of mapped output lines, and for output line K (1-based) the source line
+ * and the file path (valid until the next t0_pp call) */
+int t0_pp_mapn(void) { return g_nml; }
+int t0_pp_mapline(int k) { return k >= 1 && k <= g_nml ? g_ml[k - 1] : 0; }
+const char *t0_pp_mapfile(int k) { return k >= 1 && k <= g_nml ? g_fpool + g_mf[k - 1] : ""; }

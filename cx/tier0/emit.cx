@@ -55,6 +55,7 @@ static e_var g_l[E_MAXL];
 static e_var g_g[E_MAXG];
 static e_fn g_f[E_MAXF];
 static e_patch g_p[E_MAXP];
+static int t_cu; /* index of the unit being parsed (maps preprocessed-text lines back to source lines) */
 static long g_brk[E_MAXB][64];
 static long g_cont[E_MAXB];
 
@@ -390,7 +391,7 @@ static int primary(void) {
             if (k > 6) { b3(&E, 0x48, 0x81, 0xC4); d32(&E, 8L * (k + k - 6)); }
             b2(&E, 0x41, 0x59); /* pop r9 */
             if (E.np >= E_MAXP) e_rej("capacity", "call patches");
-            g_p[E.np].pos = at; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].na = k; E.np++;
+            g_p[E.np].pos = at; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].u = t_cu; g_p[E.np].na = k; E.np++;
             E.lv = 0; return 0;
         }
         E.ts -= 0;
@@ -425,7 +426,7 @@ static int primary(void) {
                 int f = find_f(nm);
                 b2(&E, 0x48, 0xB8); d32(&E, 0); d32(&E, 0);
                 if (E.np >= E_MAXP) e_rej("capacity", "call patches");
-                g_p[E.np].pos = E.cn - 8; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].na = -1; E.np++;
+                g_p[E.np].pos = E.cn - 8; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].u = t_cu; g_p[E.np].na = -1; E.np++;
                 E.lv = 0; return TY_LONG;
             }
             if (!e_cmp(nm, "stderr") || !e_cmp(nm, "stdout")) e_rej("unsupported-expr", "stdio stream outside fprintf(stream, ...)");
@@ -896,6 +897,22 @@ static char **t_argv; static int t_argc; static int t_l0tried, t_l0ok;
 #define T_MAXU 256
 #define T_PPCAP (16L << 20)
 static char t_pp[T_PPCAP]; static long t_ppn;
+/* line maps from t0_pp: preprocessed-text line L of unit U is source line t_mline[t_umapoff[U] + L - 1] of the file
+ * whose path is t_fp + t_mfid[...] (an included header or the unit itself); t_umapn[U] == 0: no map, lines are exact */
+#define T_MAXML (1 << 20)
+static int t_umapoff[T_MAXU], t_umapn[T_MAXU], t_mline[T_MAXML], t_mfid[T_MAXML], t_nm; static char t_fp[1 << 16]; static long t_fpn;
+static int t_fintern(const char *p) {
+    long n = tx_len(p, 1000), i = 0;
+    while (i < t_fpn) { long l = tx_len(t_fp + i, 1000); if (l == n && !tx_cmp(t_fp + i, n, p, n)) return (int)i; i += l + 1; }
+    if (t_fpn + n + 1 > (long)sizeof t_fp) return -1;
+    i = t_fpn; { long k; for (k = 0; k < n; k++) t_fp[i + k] = p[k]; } t_fp[i + n] = 0; t_fpn = i + n + 1; return (int)i;
+}
+static void t_loc(int u, const char **fn, int *line) {
+    if (u >= 0 && u < T_MAXU && t_umapn[u] > 0 && *line >= 1 && *line <= t_umapn[u]) {
+        int k = t_umapoff[u] + *line - 1;
+        if (t_mfid[k] >= 0) { *fn = t_fp + t_mfid[k]; *line = t_mline[k]; }
+    }
+}
 static char t_upath[T_MAXU][512]; static long t_uoff[T_MAXU], t_ulen[T_MAXU]; static int t_nu;
 static int t_isbase(const char *nm, long n) {
     return (n > 4 && e_eq(nm, 4, "sys.")) || (n > 5 && e_eq(nm, 5, "sysx.")) || (n > 4 && e_eq(nm, 4, "mem.")) || (n > 5 && e_eq(nm, 5, "text."));
@@ -1005,7 +1022,19 @@ static int t_load(const char *path, const char *src, long n, char *why, long why
         long k; if (n >= T_PPCAP - t_ppn - 1) { tx_snprintf(why, whycap, "capacity:%s", path); return 1; }
         for (k = 0; k < n; k++) t_pp[t_ppn + k] = src[k];
         on = n; j = 0;
-    } else j = t0_pp(path, src, n, t_pp + t_ppn, T_PPCAP - t_ppn - 1, &on, w, sizeof w);
+        t_umapn[u] = 0;
+    } else {
+        j = t0_pp(path, src, n, t_pp + t_ppn, T_PPCAP - t_ppn - 1, &on, w, sizeof w);
+        t_umapn[u] = 0;
+        if (!j) { /* copy the line map (empty on overflow: lines of this unit then stay as preprocessed-text lines) */
+            int mn = t0_pp_mapn(), k;
+            if (t_nm + mn <= T_MAXML) {
+                t_umapoff[u] = t_nm;
+                for (k = 1; k <= mn; k++) { t_mline[t_nm + k - 1] = t0_pp_mapline(k); t_mfid[t_nm + k - 1] = t_fintern(t0_pp_mapfile(k)); }
+                t_nm += mn; t_umapn[u] = mn;
+            }
+        }
+    }
     if (j) { /* t0_pp why is kind:line (line of the original source) */
         int q = 0; while (w[q] && w[q] != ':') q++;
         t_rline = 1; if (w[q] == ':') { int r = 0; const char *d = w + q + 1; while (*d >= '0' && *d <= '9') r = r * 10 + *d++ - '0'; if (r) t_rline = r; }
@@ -1045,7 +1074,9 @@ static void t_runmain(void *ud) { /* SysV main(argc, argv): argv[0] is the progr
 enum { T_MAXCR = 256 };
 static int t_collect, t_ncr; static char t_cr[T_MAXCR][400];
 static void cr_add(void) {
-    if (t_ncr < T_MAXCR) tx_snprintf(t_cr[t_ncr], sizeof t_cr[0], "REJECT\t%s\t%s:%d\t%s\n", E.rkind, E.fn, E.tline, E.rdet);
+    const char *fn = E.fn; int ln = E.tline;
+    t_loc(t_cu, &fn, &ln);
+    if (t_ncr < T_MAXCR) tx_snprintf(t_cr[t_ncr], sizeof t_cr[0], "REJECT\t%s\t%s:%d\t%s\n", E.rkind, fn, ln, E.rdet);
     t_ncr++; E.rej = 0;
 }
 static void top1(void *ud) { (void)ud; t_once = 1; top(); }
@@ -1111,7 +1142,7 @@ static void t_parse(void *ud) {
     int i;
     (void)ud;
     { int u; for (u = t_nu - 1; u >= 0; u--) { /* users load first, deps after: parse deps first */
-        E.fn = t_upath[u]; E.s = t_pp + t_uoff[u]; E.n = t_ulen[u]; E.p = 0; E.line = 1; E.tline = 1;
+        t_cu = u; E.fn = t_upath[u]; E.s = t_pp + t_uoff[u]; E.n = t_ulen[u]; E.p = 0; E.line = 1; E.tline = 1;
         if (t_collect) { while (sy_guard(lex1, 0)) cr_add(); top_collect(); } else { lex_nx(&E); top(); } } }
     if (t_collect && t_ncr) return;
     for (i = 0; i < E.np; i++) {
@@ -1126,7 +1157,7 @@ static void t_parse(void *ud) {
                      * main. sy_guard_fail unwinds to the innermost guard, so a program that itself calls sy_guard
                      * could catch it: such a program is rejected. atexit handlers are not supported (exit does not
                      * run them); L0 finalisers still run through l0b_fini after main's guard returns. */
-                    if (find_f("sy_guard") >= 0) { E.tline = g_p[i].line; e_rej("unsupported-call", "exit in a program that calls sy_guard"); }
+                    if (find_f("sy_guard") >= 0) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("unsupported-call", "exit in a program that calls sy_guard"); }
                     g_f[f].off = l_stub((unsigned long)(void *)t_exit, 0);
                     put32(&E, g_p[i].pos, g_f[f].off - (g_p[i].pos + 4)); continue;
                 }
@@ -1143,12 +1174,12 @@ static void t_parse(void *ud) {
             if (g_f[f].off >= 0) { t_patch(i); continue; }
             if (t_l0ok && !l0b_sig(g_f[f].name, &np, &va)) {
                 /* the L0 stub moves only six registers: stack arguments do not reach a -funit callee yet */
-                if (g_p[i].na > 6) { E.tline = g_p[i].line; e_rej("unsupported-call", "more than 6 arguments to an L0 callee"); }
+                if (g_p[i].na > 6) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("unsupported-call", "more than 6 arguments to an L0 callee"); }
                 if (t_nstub >= E_MAXF) e_rej("capacity", "l0 stubs");
                 g_f[f].off = l_stub(0, va); t_stubf[t_nstub] = f; t_stubat[t_nstub] = l_imm; t_nstub++;
             }
         }
-        if (g_f[f].off < 0) { E.tline = g_p[i].line; e_rej("undef-callee", g_f[f].name); }
+        if (g_f[f].off < 0) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("undef-callee", g_f[f].name); }
         t_patch(i);
     }
     i = find_f("main");
@@ -1166,7 +1197,7 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     t_argv = argv; t_argc = 0; t_l0tried = 0; t_l0ok = 0; t_nstub = 0; t_nvar = 0; while (argv && argv[t_argc]) t_argc++;
     if (sy_map_none(&mem, E_CODE) != 0 || sy_protect_rw(mem, E_CODE) != 0) { if (why) tx_snprintf(why, whycap, "internal:map"); return 2; }
     E.c = (unsigned char *)mem;
-    t_nu = 0; t_ppn = 0; t_rkind[0] = 0; t_rfile[0] = 0; t_rdet[0] = 0;
+    t_nu = 0; t_ppn = 0; t_nm = 0; t_fpn = 0; t_cu = 0; t_rkind[0] = 0; t_rfile[0] = 0; t_rdet[0] = 0;
     t_ntag = 0; t_ntd = 0; t_nen = 0; t_istd = 0; t_gen = 0; ty_reset();
     { int k; for (k = 0; k < 8192; k++) g_fh[k] = 0; } /* function hash lives outside E: stale slots made a second run dup-def */ t_rline = 0;
     { char w[512]; int r = t_load(E.fn, (const char *)src, n, w, sizeof w);
@@ -1187,6 +1218,7 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     }
     if (g || E.rej) {
         sy_unmap(mem, E_CODE);
+        { const char *fn = E.fn; int ln = E.tline; t_loc(t_cu, &fn, &ln); E.fn = fn; E.tline = ln; } /* report the source file and line */
         if (why) tx_snprintf(why, whycap, "%s:%s:%d", E.rej ? E.rkind : "internal", E.fn, E.tline);
         return E.rej ? 1 : 2;
     }
