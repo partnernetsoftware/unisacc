@@ -1,0 +1,131 @@
+/* tools/check-tier0-product.cx - two-arm byte check: tier0 execution arm vs the original -run path.
+ *
+ * Usage: cx tools/check-tier0-product.cx -- [--repo DIR] [--mode direct|product] [--mutate byte|rc] [--l0 DIR]
+ *
+ * Writes programs into a fresh $TMPDIR/t0prod dir (never the repo): compute cases (from check-tier0-emit and
+ * check-tier0-diff templates) and stdio cases (int overflow, unsigned wrap, errno, exit from nested calls,
+ * stdout/stderr interleave, argv, large output). Every program runs in both arms, all pairs in parallel:
+ *   direct  (before the arm is in the product): arm = `T0_L0DIR=L0 sh ./unisacc.com cx/tier0/emit.cx -- P ARGS`,
+ *           ref = `sh ./unisacc.com P -- ARGS`; L0 is built once with tools/t0-l0lib.cx build (or --l0 DIR).
+ *   product (after the arm is wired in): arm = `CX_TIER0=1 sh ./unisacc.com P -- ARGS`, ref = same with CX_TIER0=0.
+ * Each arm runs twice: stdout and stderr to separate files, and 2>&1 into one file (interleave order).
+ * Compared byte for byte: stdout, stderr, combined stream, exit code. In direct mode an arm answer of exit 3 with a
+ * REJECT line is a reject: the arm must have written nothing to stdout and only REJECT lines to stderr, and the
+ * fallback (the ref run, which is what the product falls back to) must exit like a plain run; listed as REJECT.
+ * In direct mode launcher compile warnings of emit.cx itself (lines `cx: ...warning...`) are dropped from the arm
+ * stderr first: they come from building the arm, not from the program.
+ * --mutate byte appends one byte to every arm stdout before comparing; --mutate rc adds 1 to every arm exit code;
+ * both must turn the check red (exit 1).
+ * Prints CASE/DIFF/REJECT lines and T0PROD_SUMMARY cases= same= diff= reject=; exit 0 iff diff=0 and
+ * reject cases were quiet. A DIFF row is a semantic gap of the execution arm.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static char g_dir[512], g_repo[512], g_l0[600];
+static char g_out[1 << 20];
+static char g_sh[1 << 19];
+
+static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static void out(const char *s) { sy_write_all(1, s, tx_len(s, 1L << 20)); }
+static int run(const char *cmd, const char *lim) {
+    char *av[6]; int cut = 0;
+    av[0] = "timeout"; av[1] = (char *)lim; av[2] = "sh"; av[3] = "-c"; av[4] = (char *)cmd; av[5] = 0;
+    g_out[0] = 0;
+    return sy_run(av, g_out, sizeof g_out, &cut);
+}
+
+typedef struct { const char *name; const char *args; const char *src; } Prog;
+static const Prog P[] = {
+    /* compute (check-tier0-emit / check-tier0-diff style) */
+    { "arith", "", "int main(void) { int a = 3; return (a * 37 + 11 * a - 5) & 255; }\n" },
+    { "divmod", "", "int main(void) { int a = -9; int b = -4; return (a / b) * 10 + (a % b + 9); }\n" },
+    { "fib", "", "static int fib(int n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }\nint main(void) { return fib(15) & 255; }\n" },
+    { "arrays", "", "int g[32];\nint main(void) { int i; int s = 0; for (i = 0; i < 32; i++) g[i] = i * 3; for (i = 0; i < 32; i += 3) s += g[i]; return s & 255; }\n" },
+    { "pointers", "", "static void sw(int *a, int *b) { int t = *a; *a = *b; *b = t; }\nint main(void) { int x = 2; int y = 40; sw(&x, &y); return x * 2 + y; }\n" },
+    { "strings", "", "int main(void) { const char *s = \"Hello, World\"; int h = 1; while (*s) h = (h * 5 + *s++) & 0xffff; return h & 255; }\n" },
+    { "shortcirc", "", "int c;\nstatic int t(int v) { c++; return v; }\nint main(void) { int r = (t(0) && t(1)) + (t(1) || t(1)) * 2 + (t(1) && t(0)) * 4; return r * 10 + c; }\n" },
+    { "compound", "", "int main(void) { int a = 101; a += 5; a -= 3; a *= 3; a /= 2; a %= 97; a <<= 2; a >>= 1; a &= 0xff; a |= 3; a ^= 0x55; return a; }\n" },
+    /* reject cases: the arm must stay silent and the fallback must equal the plain run */
+    { "reject-struct", "", "struct S { int a; };\nint main(void) { struct S s; s.a = 9; printf(\"s=%d\\n\", s.a); return s.a; }\n" },
+    { "reject-float", "", "int main(void) { double d = 2.5; printf(\"%d\\n\", (int)(d * 2)); return 4; }\n" },
+    /* stdio cases */
+    { "int-overflow", "", "int main(void) { int x = 2147483647; int h = 0; int i; x = x + 1; for (i = 0; i < 40; i++) h = h * 31 + i; printf(\"%d %d\\n\", x, h); return x < 0 ? 1 : 2; }\n" },
+    { "unsigned-wrap", "", "int main(void) { unsigned u = 0; unsigned v = 4294967290; u = u - 1; v = v + 9; printf(\"%u %u\\n\", u, v); return u > 100 ? 7 : 8; }\n" },
+    { "errno", "", "int main(void) { errno = 0; printf(\"e0=%d\\n\", errno); errno = 34; printf(\"e1=%d\\n\", errno); return errno & 255; }\n" },
+    { "exit-nested", "", "static int d(int n) { if (n == 0) { printf(\"bottom\\n\"); exit(42); } return d(n - 1) + 1; }\nint main(void) { printf(\"start\\n\"); d(60); printf(\"unreached\\n\"); return 1; }\n" },
+    { "interleave", "", "int main(void) { int i; for (i = 0; i < 5; i++) { printf(\"out %d\\n\", i); fprintf(stderr, \"err %d\\n\", i); } return 5; }\n" },
+    { "argv", "alpha beta", "int main(int argc, char **argv) { int i; for (i = 0; i < argc; i++) if (i > 0) printf(\"%s\\n\", argv[i]); return argc; }\n" },
+    { "big-output", "", "int main(void) { int i; for (i = 0; i < 20000; i++) printf(\"line %d abcdefghijklmnopqrstuvwxyz\\n\", i); return 3; }\n" },
+};
+#define NP ((int)(sizeof P / sizeof P[0]))
+
+int main(int argc, char **argv) {
+    int i, cases = 0, same = 0, diff = 0, rej = 0, loud = 0, prod = 0; const char *mut = ""; char path[700], b[2048], arm[1400], ref[1400];
+    const char *td; long sn = 0, j;
+    tx_snprintf(g_repo, sizeof g_repo, "."); g_l0[0] = 0;
+    for (i = 1; i < argc; i++) {
+        if (streq(argv[i], "--repo") && i + 1 < argc) tx_snprintf(g_repo, sizeof g_repo, "%s", argv[++i]);
+        else if (streq(argv[i], "--mode") && i + 1 < argc) { i++; if (streq(argv[i], "product")) prod = 1; else if (!streq(argv[i], "direct")) { out("bad --mode\n"); return 2; } }
+        else if (streq(argv[i], "--mutate") && i + 1 < argc) { mut = argv[++i]; if (!streq(mut, "byte") && !streq(mut, "rc")) { out("bad --mutate\n"); return 2; } }
+        else if (streq(argv[i], "--l0") && i + 1 < argc) tx_snprintf(g_l0, sizeof g_l0, "%s", argv[++i]);
+        else { out("usage: check-tier0-product.cx -- [--repo DIR] [--mode direct|product] [--mutate byte|rc] [--l0 DIR]\n"); return 2; }
+    }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "t0prod", g_dir, (int)sizeof g_dir) != 0) { out("cannot create fixture dir\n"); return 2; }
+    if (!prod && !g_l0[0]) {
+        tx_snprintf(g_l0, sizeof g_l0, "%s/l0", g_dir);
+        tx_snprintf(b, sizeof b, "cd %s && sh ./unisacc.com tools/t0-l0lib.cx -- build %s 2>&1", g_repo, g_l0);
+        if (run(b, "60") != 0) { out("L0 build failed:\n"); out(g_out); return 2; }
+    }
+    sn += tx_snprintf(g_sh + sn, sizeof g_sh - sn, "cd %s || exit 9\n", g_repo);
+    for (i = 0; i < NP; i++) {
+        tx_snprintf(path, sizeof path, "%s/%s.cx", g_dir, P[i].name);
+        if (sy_write_file(path, P[i].src, tx_len(P[i].src, 1 << 20), 0644) != 0) { out("cannot write fixture\n"); return 2; }
+        if (prod) {
+            tx_snprintf(arm, sizeof arm, "CX_TIER0=1 sh ./unisacc.com %s -- %s", path, P[i].args);
+            tx_snprintf(ref, sizeof ref, "CX_TIER0=0 sh ./unisacc.com %s -- %s", path, P[i].args);
+        } else {
+            tx_snprintf(arm, sizeof arm, "T0_L0DIR=%s sh ./unisacc.com cx/tier0/emit.cx -- %s %s", g_l0, path, P[i].args);
+            tx_snprintf(ref, sizeof ref, "sh ./unisacc.com %s -- %s", path, P[i].args);
+        }
+        /* R name refrc armrc rej sameout sameerr samecomb quiet */
+        sn += tx_snprintf(g_sh + sn, sizeof g_sh - sn,
+            "( f=%s; %s >$f.ro 2>$f.re; r=$?; %s >$f.rc 2>&1; %s >$f.ao 2>$f.ae; e=$?; %s >$f.ac 2>&1; "
+            "%s%s%s"
+            "j=0; [ $e = 3 ] && grep -q '^REJECT' $f.ae && j=1; "
+            "q=1; if [ $j = 1 ]; then [ -s $f.ao ] && q=0; grep -qv '^REJECT' $f.ae && q=0; fi; "
+            "o=0; cmp -s $f.ro $f.ao && o=1; s=0; cmp -s $f.re $f.ae && s=1; c=0; cmp -s $f.rc $f.ac && c=1; "
+            "echo \"R %s $r $e $j $o $s $c $q\" ) &\n",
+            path, ref, ref, arm, arm,
+            prod ? "" : "grep -v '^cx: .*warning' $f.ae >$f.ax; mv $f.ax $f.ae; grep -v '^cx: .*warning' $f.ac >$f.ax; mv $f.ax $f.ac; ",
+            streq(mut, "byte") ? "printf x >>$f.ao; printf x >>$f.ac; " : "",
+            streq(mut, "rc") ? "e=$((e+1)); " : "",
+            P[i].name);
+        cases++;
+    }
+    sn += tx_snprintf(g_sh + sn, sizeof g_sh - sn, "wait\n");
+    run(g_sh, "83"); /* deadline: build/limits.tsv inner 83 s */
+    for (j = 0; g_out[j]; j++) {
+        if ((j == 0 || g_out[j - 1] == '\n') && g_out[j] == 'R' && g_out[j + 1] == ' ') {
+            char nm[64]; int v[7], q = 0, k; long p = j + 2;
+            while (g_out[p] && g_out[p] != ' ' && q < 63) nm[q++] = g_out[p++]; nm[q] = 0;
+            for (k = 0; k < 7; k++) { v[k] = 0; p++; while (g_out[p] >= '0' && g_out[p] <= '9') v[k] = v[k] * 10 + g_out[p++] - '0'; }
+            if (v[2]) {
+                rej++; if (!v[6]) loud++;
+                tx_snprintf(b, sizeof b, "REJECT\t%s\tref=%d\tarm_quiet=%s\tfallback=ref-path\n", nm, v[0], v[6] ? "yes" : "NO");
+            } else if (v[0] == v[1] && v[3] && v[4] && v[5]) { same++; tx_snprintf(b, sizeof b, "CASE\t%s\trc=%d\tSAME\n", nm, v[0]); }
+            else { diff++; tx_snprintf(b, sizeof b, "DIFF\t%s\tref=%d\tarm=%d\tstdout=%s\tstderr=%s\tcombined=%s\n", nm, v[0], v[1],
+                       v[3] ? "same" : "DIFF", v[4] ? "same" : "DIFF", v[5] ? "same" : "DIFF"); }
+            out(b);
+        }
+    }
+    if (same + diff + rej != cases) { tx_snprintf(b, sizeof b, "MISSING results=%d cases=%d\n", same + diff + rej, cases); out(b); diff += cases - (same + diff + rej); }
+    tx_snprintf(b, sizeof b, "T0PROD_SUMMARY\tmode=%s mutate=%s cases=%d same=%d diff=%d reject=%d reject_loud=%d fixtures=%s\n",
+                prod ? "product" : "direct", mut[0] ? mut : "none", cases, same, diff, rej, loud, g_dir);
+    out(b);
+    return diff == 0 && loud == 0 ? 0 : 1;
+}

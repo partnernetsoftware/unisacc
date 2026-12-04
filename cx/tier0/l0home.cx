@@ -1,0 +1,135 @@
+#pragma cx module l0home
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use sys.proc
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use sys.mem
+#pragma cx use text.fmt
+/* cx/tier0/l0home.cx - locate the L0 object directory (built by `tools/t0-l0lib.cx -- build DIR`) in the
+ * run cache by content identity, so callers need not carry T0_L0DIR.
+ *
+ * Key: SHA-256 over (product identity = bytes of ROOT/unisacc.com) and the bytes of every L0 build input
+ * (l0h_src[]: the L0 sources and the builder tools/t0-l0lib.cx, whose carrier text is the library's).
+ * Cache root, first set wins: $T0_L0CACHE, $XDG_CACHE_HOME/unisacc/l0home, $HOME/.cache/unisacc/l0home
+ * (absolute only; created 0700). Entry: ROOT_CACHE/KEY/ holding l0h_file[] plus l0.ok, whose rows
+ * NAME<TAB>SIZE<TAB>SHA256 are rechecked on every hit; a missing or mismatching file rejects the entry.
+ *
+ * API: l0h_key(root, hex) -> 0 | 1;  l0h_cache(out, cap) -> 0 | 1;
+ *      l0h_find(root, out, cap) -> 0 hit (out = entry dir) | 1 not ready (absent, or damaged: the damaged
+ *        entry is renamed aside to KEY.bad-PID so the next build replaces it) | -errno (only ENOENT means absent);
+ *      l0h_build(root, fn, out, cap) -> 0 ready | 1 failed: fn(tmpdir) builds into a fresh mkdtemp sibling,
+ *        l0.ok is written, then the directory is renamed onto KEY. If another process got there first, its
+ *        entry is verified and ours is removed, so concurrent builders leave one entry. */
+#define L0H_NF 7
+static const char *l0h_file[L0H_NF] = { "carrier.o", "pg.o", "io.o", "bytes.o", "text.o", "l0.sig", "l0.sym" };
+#define L0H_NS 6
+static const char *l0h_src[L0H_NS] = { "unisacc.com", "cx/sys/lnx-x86_64.c", "cx/sys/io.cx", "cx/mem/bytes.cx", "cx/text/text.cx", "tools/t0-l0lib.cx" };
+
+static int l0h_fhex(const char *path, char hex[65], long *size) {
+    unsigned char *b = 0; int64_t n = 0;
+    int rc = sy_read_file(path, &b, &n, 1 << 26);
+    if (rc) return rc < 0 ? rc : -5;
+    rc = sy_sha256_any_hex(b, (long)n, hex);
+    mm_free(b);
+    if (size) *size = (long)n;
+    return rc ? -5 : 0;
+}
+
+int l0h_key(const char *root, char hex[65]) {
+    char acc[L0H_NS * 160], p[4096], h[65]; long at = 0;
+    for (int i = 0; i < L0H_NS; i++) {
+        if (cx_fmt(p, sizeof p, "%s/%s", root, l0h_src[i])) return 1;
+        if (l0h_fhex(p, h, 0)) return 1;
+        at += tx_snprintf(acc + at, sizeof acc - (size_t)at, "%s\t%s\n", l0h_src[i], h);
+    }
+    return sy_sha256_any_hex(acc, at, hex) ? 1 : 0;
+}
+
+static int l0h_mk(const char *d) { int r = sy_mkdir(d, 0700); return (r == 0 || r == -EEXIST) ? 0 : r; }
+
+int l0h_cache(char *out, int cap) {
+    const char *e = sy_env("T0_L0CACHE");
+    if (e && e[0]) { if (e[0] != '/') return 1; if (cx_fmt(out, cap, "%s", e)) return 1; }
+    else if ((e = sy_env("XDG_CACHE_HOME")) && e[0] == '/') { if (cx_fmt(out, cap, "%s/unisacc/l0home", e)) return 1; }
+    else if ((e = sy_env("HOME")) && e[0] == '/') { if (cx_fmt(out, cap, "%s/.cache/unisacc/l0home", e)) return 1; }
+    else return 1;
+    return sy_mkdir_all(out, 0700) ? 1 : 0;
+}
+
+/* 0 valid, 1 damaged or absent, -errno other */
+static int l0h_valid(const char *dir) {
+    char p[4096]; unsigned char *b = 0; int64_t n = 0;
+    if (cx_fmt(p, sizeof p, "%s/l0.ok", dir)) return 1;
+    int rc = sy_read_file(p, &b, &n, 1 << 16);
+    if (rc == -ENOENT) return 1;
+    if (rc) return rc < 0 ? rc : 1;
+    char *t = mm_zalloc((size_t)n + 1); mm_copy(t, (long)n + 1, b, (long)n); mm_free(b);
+    int bad = 0;
+    for (int i = 0; i < L0H_NF && !bad; i++) {
+        char want[512], h[65]; long sz = 0;
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, l0h_file[i])) { bad = 1; break; }
+        rc = l0h_fhex(p, h, &sz);
+        if (rc == -ENOENT) { bad = 1; break; }
+        if (rc) { mm_free(t); return rc; }
+        long wn = tx_snprintf(want, sizeof want, "%s\t%ld\t%s\n", l0h_file[i], sz, h);
+        if (!tx_contains(t, (long)n, want, wn)) bad = 1;
+    }
+    mm_free(t);
+    return bad;
+}
+
+static int l0h_entry(const char *root, char *out, int cap, char *cache, int ccap) {
+    char k[65];
+    if (l0h_key(root, k)) return 1;
+    if (l0h_cache(cache, ccap)) return 1;
+    return cx_fmt(out, cap, "%s/%s", cache, k) ? 1 : 0;
+}
+
+static void l0h_rmtree(const char *dir) {
+    sy_dir_t d; char p[4096];
+    if (sy_dir_open(&d, dir)) return;
+    while (sy_dir_next(&d) == 1) if (!cx_fmt(p, sizeof p, "%s/%s", dir, d.name)) sy_unlink(p);
+    sy_dir_close(&d);
+    sy_rmdir(dir);
+}
+
+int l0h_find(const char *root, char *out, int cap) {
+    char cache[4096];
+    if (l0h_entry(root, out, cap, cache, sizeof cache)) return 1;
+    int ex = sy_exists(out);
+    if (ex == 0) return 1;
+    if (ex < 0) return ex;
+    int v = l0h_valid(out);
+    if (v < 0) return v;
+    if (v == 0) return 0;
+    char aside[4200];
+    tx_snprintf(aside, sizeof aside, "%s.bad-%ld", out, (long)sy_pid());
+    if (sy_rename(out, aside) == 0) l0h_rmtree(aside);
+    return 1;
+}
+
+int l0h_build(const char *root, int (*fn)(const char *), char *out, int cap) {
+    char cache[4096], tmp[4200], p[4300], ok[4096];
+    int f = l0h_find(root, out, cap);
+    if (f == 0) return 0;
+    if (f < 0) return 1;
+    if (l0h_entry(root, out, cap, cache, sizeof cache)) return 1;
+    if (sy_mkdtemp(cache, "tmp.", tmp, (int)sizeof tmp)) return 1;
+    if (fn(tmp)) { l0h_rmtree(tmp); return 1; }
+    long at = 0;
+    for (int i = 0; i < L0H_NF; i++) {
+        char h[65]; long sz = 0;
+        tx_snprintf(p, sizeof p, "%s/%s", tmp, l0h_file[i]);
+        if (l0h_fhex(p, h, &sz)) { l0h_rmtree(tmp); return 1; }
+        at += tx_snprintf(ok + at, sizeof ok - (size_t)at, "%s\t%ld\t%s\n", l0h_file[i], sz, h);
+    }
+    tx_snprintf(p, sizeof p, "%s/l0.ok", tmp);
+    if (sy_write_file(p, ok, at, 0600)) { l0h_rmtree(tmp); return 1; }
+    if (sy_rename(tmp, out) == 0) return 0;
+    l0h_rmtree(tmp);   /* lost the race (ENOTEMPTY/EEXIST): keep the winner if it verifies */
+    return l0h_valid(out) == 0 ? 0 : 1;
+}
