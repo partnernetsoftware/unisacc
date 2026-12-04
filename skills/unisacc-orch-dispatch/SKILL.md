@@ -36,7 +36,7 @@ description: 编排者向执行者窗口或子代理派工、并把交付落库�
 ## (4) 提交与推送组合
 
 ```
-sh ./unisacc.com tools/devsvc.cx -- git commit --bg --whole -m "中文说明" 路径1 路径2
+sh ./unisacc.com tools/devsvc.cx -- git commit --bg -m "中文说明" --whole 路径1 路径2
 sh ./unisacc.com tools/devsvc.cx -- wait --timeout-ms 52000   # 取 GIT_COMMIT 行
 git push origin HEAD:main
 ```
