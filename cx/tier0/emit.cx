@@ -39,6 +39,7 @@
 #pragma cx use text.fmt
 #pragma cx use text.text
 #pragma cx use l0bind
+#pragma cx use pp
 #define tx_cmp e_cmp
 static int e_cmp(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a != *b; }
 
@@ -220,18 +221,49 @@ static void bad_kw(void) {
         e_rej(k, rk[i]);
     }
 }
+/* ---- prelude: implicit declarations from exec/facts/tier0-prelude.tsv (T0_PRELUDE overrides the path; read once,
+ * lazily). cx/tier0/prelude_gen.cx is the generated twin but has no `#pragma cx module`, so it cannot be used yet.
+ * kind type -> 8-byte scalar type word; func with an l0 column -> callee renamed to that L0 symbol. */
+#define T_MAXPR 512
+static char t_prn[T_MAXPR][48], t_prl[T_MAXPR][48]; static int t_prk[T_MAXPR], t_npr, t_prtried;
+static void t_prel_load(void) {
+    unsigned char *b = 0; int64_t n = 0; long i = 0; const char *p = sy_env("T0_PRELUDE");
+    if (t_prtried) return;
+    t_prtried = 1;
+    if (sy_read_file(p && p[0] ? p : "exec/facts/tier0-prelude.tsv", &b, &n, 1L << 22) != 0) return;
+    while (i < n && t_npr < T_MAXPR) {
+        long e = i, f[8]; int c = 0; while (e < n && b[e] != '\n') e++;
+        f[0] = i; { long k; for (k = i; k < e && c < 7; k++) if (b[k] == '\t') f[++c] = k + 1; }
+        if (b[i] != '#' && c >= 5) {
+            long k, L = f[1] - 1 - f[0];
+            if (L > 0 && L < 47) {
+                for (k = 0; k < L; k++) t_prn[t_npr][k] = (char)b[f[0] + k]; t_prn[t_npr][L] = 0;
+                t_prk[t_npr] = b[f[1]] == 't' ? 0 : (b[f[1]] == 'v' ? 1 : (b[f[1]] == 'f' ? 2 : 3));
+                L = f[6] - 1 - f[5]; if (L < 0 || L > 47) L = 0;
+                for (k = 0; k < L; k++) t_prl[t_npr][k] = (char)b[f[5] + k]; t_prl[t_npr][L] = 0;
+                if (t_prl[t_npr][0] == '-' && !t_prl[t_npr][1]) t_prl[t_npr][0] = 0;
+                t_npr++;
+            }
+        }
+        i = e + 1;
+    }
+}
+static int t_prel(const char *s, long n) { int i; t_prel_load(); for (i = 0; i < t_npr; i++) if (e_eq(s, n, t_prn[i])) return i; return -1; }
 static int is_tyw(void) {
     static const char *tw[] = { "int", "long", "short", "char", "unsigned", "signed", "void", "const", "static", "extern", "volatile", "register", 0 };
     int i;
     bad_kw();
     if (TK != 'i') return 0;
     for (i = 0; tw[i]; i++) if (e_eq(S + TS, TL, tw[i])) return 1;
+    if (TL >= 4 && (S[TS + TL - 2] == '_' && S[TS + TL - 1] == 't' || e_eq(S + TS, TL, "FILE"))) { int k = t_prel(S + TS, TL); if (k >= 0 && t_prk[k] == 0) return 2; }
     return 0;
 }
 /* parses base type words; returns 0x100 for char base, 0 otherwise; *sz gets C sizeof of the base */
 static int base_ty(int *sz) {
     int ch = 0, s = 4, lng = 0, uns = 0;
-    while (is_tyw()) {
+    int w;
+    while ((w = is_tyw()) != 0) {
+        if (w == 2) { lng = 1; s = 8; nx(); continue; } /* prelude type: 8-byte scalar slot (gap: uint32_t width) */
         if (is_id("unsigned")) uns = 1;
         if (is_id("char")) { ch = 1; s = 1; } else if (is_id("long")) { lng = 1; s = 8; } else if (is_id("short")) s = 2;
         nx();
@@ -288,6 +320,9 @@ static int primary(void) {
             int k = 0, f; long at;
             static const int regs[6] = { 0x5F, 0x5E, 0x5A, 0x59, 0x58, 0x59 };
             nx();
+            if (!tx_cmp(nm, "fprintf") && (is_id("stderr") || is_id("stdout"))) { /* builtin stream: dispatch to the L0 printer */
+                tx_snprintf(nm, 64, "%s", is_id("stderr") ? "sy_eprintf" : "sy_printf"); nx(); need(",");
+            }
             b2(0x41, 0x51); /* push r9: the -funit host keeps its frame pointer in r9 and a 6th argument overwrites it */
             while (!is_p(")")) { rval(assign()); push(); k++; if (is_p(",")) nx(); else break; }
             need(")");
@@ -317,6 +352,7 @@ static int primary(void) {
                 LV = !g_g[gi].arr; return g_g[gi].arr ? g_g[gi].ty + 1 : g_g[gi].ty;
             }
             if (find_f(nm) >= 0) e_rej("function-pointer", nm);
+            if (!tx_cmp(nm, "stderr") || !tx_cmp(nm, "stdout")) e_rej("unsupported-expr", "stdio stream outside fprintf(stream, ...)");
             e_rej("undeclared", nm);
         }
     }
@@ -628,16 +664,165 @@ static long l_stub(unsigned long addr, int va) {
 /* L0 callees are resolved against DIR/l0.sig only; the objects are mapped and their .init_array run by
  * t0_bind_l0 after the whole program parsed without a REJECT, then each stub's imm64 is patched */
 static char **t_argv; static int t_argc; static int t_l0tried, t_l0ok;
+/* ---- closure: every file is preprocessed by t0_pp; `#pragma cx use NAME` of a non-base module is
+ * resolved beside the using file (NAME with '.' as '/' + .cx) and loaded; deps are parsed before users.
+ * Base library modules (sys.*, mem.*, text.*) are not recompiled: their callees bind through l0.sig/l0bind.
+ * Known gap: statics are not yet per-file namespaces (a clash rejects dup-def); no cxroot prefix lookup. */
+#define T_MAXU 256
+#define T_PPCAP (16L << 20)
+static char t_pp[T_PPCAP]; static long t_ppn;
+static char t_upath[T_MAXU][512]; static long t_uoff[T_MAXU], t_ulen[T_MAXU]; static int t_nu;
+static int t_isbase(const char *nm, long n) {
+    return (n > 4 && e_eq(nm, 4, "sys.")) || (n > 4 && e_eq(nm, 4, "mem.")) || (n > 5 && e_eq(nm, 5, "text."));
+}
+static int t_load(const char *path, const char *src, long n, char *why, long whycap);
+static char t_rkind[32], t_rfile[4096], t_rdet[256]; static int t_rline;
+/* a unit needs t0_pp only when it has a directive other than #pragma; t0_pp output has no line markers yet
+ * (one chunk per line), so REJECT lines in preprocessed units are approximate (gap reported to pp owner) */
+static int t_needpp(const char *s, long n) {
+    long i = 0;
+    while (i < n) {
+        long a = i; while (a < n && (s[a] == ' ' || s[a] == '\t')) a++;
+        if (a < n && s[a] == '#') { long k = a + 1; while (k < n && (s[k] == ' ' || s[k] == '\t')) k++; if (!(n - k >= 6 && e_eq(s + k, 6, "pragma"))) return 1; }
+        while (i < n && s[i] != '\n') i++;
+        i++;
+    }
+    return 0;
+}
+static unsigned long t_udev[T_MAXU]; static long t_uino[T_MAXU];
+#define T_MAXR 64
+static char t_rpre[T_MAXR][128], t_rdir[T_MAXR][256]; static int t_nr, t_rtried;
+static int t_rejset(const char *kind, const char *file, int line, const char *det, char *why, long whycap) {
+    tx_snprintf(t_rkind, sizeof t_rkind, "%s", kind); tx_snprintf(t_rfile, sizeof t_rfile, "%s", file); t_rline = line;
+    tx_snprintf(t_rdet, sizeof t_rdet, "%s", det);
+    tx_snprintf(why, whycap, "%s:%s:%d", kind, file, line);
+    return 1;
+}
+static const char *t_repo(void) { const char *r = sy_env("T0_REPO"); return r && r[0] ? r : "."; }
+/* REPO/cxroot.tsv rows `R<TAB>prefix<TAB>dir`, read once per run (same table and format as front.cx) */
+static void t_roots_load(void) {
+    char p[600]; unsigned char *buf = 0; int64_t n = 0; long i = 0;
+    if (t_rtried) return;
+    t_rtried = 1;
+    tx_snprintf(p, sizeof p, "%s/cxroot.tsv", t_repo());
+    if (sy_read_file(p, &buf, &n, 1L << 20) != 0) return;
+    while (i < n) {
+        long e = i; while (e < n && buf[e] != '\n') e++;
+        if (e - i > 2 && buf[i] == 'R' && buf[i + 1] == '\t' && t_nr < T_MAXR) {
+            long a = i + 2, b = a, k; while (b < e && buf[b] != '\t') b++;
+            if (b < e && b - a < 127 && e - b - 1 < 255) {
+                for (k = a; k < b; k++) t_rpre[t_nr][k - a] = (char)buf[k]; t_rpre[t_nr][b - a] = 0;
+                for (k = b + 1; k < e; k++) t_rdir[t_nr][k - b - 1] = (char)buf[k]; t_rdir[t_nr][e - b - 1] = 0;
+                t_nr++;
+            }
+        }
+        i = e + 1;
+    }
+}
+/* -1 absent (ENOENT only), 0 loaded or already loaded, 1 REJECT (unreadable: any other errno), 2 internal */
+static int t_tryload(const char *p, const char *user, int line, char *why, long whycap) {
+    sy_stat_t st; unsigned char *buf = 0; int64_t fn = 0; int rc = sy_stat(p, &st); char d[600];
+    if (rc == -ENOENT) return -1;
+    if (rc == 0) rc = sy_read_file(p, &buf, &fn, 1L << 26);
+    if (rc != 0) { tx_snprintf(d, sizeof d, "%s: errno %d", p, -rc); return t_rejset("use-read", user, line, d, why, whycap); }
+    return t_load(p, (const char *)buf, (long)fn, why, whycap);
+}
+static int t_uses(int u, char *why, long whycap) {
+    const char *s = t_pp + t_uoff[u]; long n = t_ulen[u], i = 0;
+    while (i < n) {
+        long e = i, a, k, b; while (e < n && s[e] != '\n') e++;
+        a = i; while (a < e && (s[a] == ' ' || s[a] == '\t')) a++;
+        i = e + 1;
+        if (e - a < 8 || s[a] != '#') continue;
+        k = a + 1; while (k < e && s[k] == ' ') k++;
+        if (e - k < 7 || !e_eq(s + k, 6, "pragma")) continue;
+        k += 6; while (k < e && s[k] == ' ') k++;
+        while (k < e && s[k] != ' ') k++; while (k < e && s[k] == ' ') k++; /* cx | unisa */
+        if (e - k < 4 || !e_eq(s + k, 3, "use")) continue;
+        k += 3; while (k < e && s[k] == ' ') k++;
+        b = k; while (b < e && s[b] != ' ' && s[b] != ':' && s[b] != '\r') b++;
+        if (b > k && !t_isbase(s + k, b - k)) {
+            /* same order as cx/tier0/front.cx t0_resolve: beside the user, else longest prefix in REPO/cxroot.tsv */
+            char p[1200], nm[256]; int dl = 0, j, r, ln = 1, best = -1, bl = -1; const char *fp = t_upath[u]; long q;
+            if (b - k > 250) return t_rejset("capacity", fp, 1, "use name too long", why, whycap);
+            for (q = a; q > 0; q--) if (s[q - 1] == '\n') ln++; /* exact for raw units; approximate after t0_pp */
+            for (q = 0; q < b - k; q++) nm[q] = s[k + q]; nm[q] = 0;
+            for (j = 0; fp[j]; j++) if (fp[j] == '/') dl = j + 1;
+            tx_snprintf(p, sizeof p, "%.*s", dl, fp);
+            for (q = 0; nm[q]; q++) { long L = tx_len(p, sizeof p); if (L < (long)sizeof p - 1) { p[L] = nm[q] == '.' ? '/' : nm[q]; p[L + 1] = 0; } }
+            tx_snprintf(p + tx_len(p, sizeof p), sizeof p - tx_len(p, sizeof p), ".cx");
+            r = t_tryload(p, fp, ln, why, whycap);
+            if (r >= 0) { if (r) return r; continue; }
+            t_roots_load();
+            for (j = 0; j < t_nr; j++) { int L = (int)tx_len(t_rpre[j], 128); if (L > bl && L < b - k && e_eq(nm, L, t_rpre[j]) && nm[L] == '.') { best = j; bl = L; } }
+            if (best >= 0) {
+                tx_snprintf(p, sizeof p, "%s/%s/", t_repo(), t_rdir[best]);
+                for (q = bl + 1; nm[q]; q++) { long L = tx_len(p, sizeof p); if (L < (long)sizeof p - 1) { p[L] = nm[q] == '.' ? '/' : nm[q]; p[L + 1] = 0; } }
+                tx_snprintf(p + tx_len(p, sizeof p), sizeof p - tx_len(p, sizeof p), ".cx");
+                r = t_tryload(p, fp, ln, why, whycap);
+                if (r >= 0) { if (r) return r; continue; }
+            }
+            return t_rejset("use-unresolved", fp, ln, nm, why, whycap);
+        }
+    }
+    return 0;
+}
+/* 0 ok, 1 REJECT (why kind:file), 2 internal */
+static int t_load(const char *path, const char *src, long n, char *why, long whycap) {
+    int u, j; long on = 0; char w[256];
+    sy_stat_t st; int have = sy_stat(path, &st) == 0;
+    for (j = 0; j < t_nu; j++) if (!e_cmp(t_upath[j], path) || (have && t_uino[j] && t_uino[j] == st.ino && t_udev[j] == st.dev)) return 0; /* dev+ino dedup */
+    if (t_nu >= T_MAXU) return t_rejset("capacity", path, 1, "units", why, whycap);
+    if (tx_len(path, 4096) >= (long)sizeof t_upath[0]) return t_rejset("capacity", path, 1, "unit path too long", why, whycap); /* never truncate */
+    u = t_nu++; tx_snprintf(t_upath[u], sizeof t_upath[0], "%s", path);
+    t_udev[u] = have ? st.dev : 0; t_uino[u] = have ? st.ino : 0;
+    if (!t_needpp(src, n)) { /* no directive but #pragma: keep the raw text so REJECT lines stay exact */
+        long k; if (n >= T_PPCAP - t_ppn - 1) { tx_snprintf(why, whycap, "capacity:%s", path); return 1; }
+        for (k = 0; k < n; k++) t_pp[t_ppn + k] = src[k];
+        on = n; j = 0;
+    } else j = t0_pp(path, src, n, t_pp + t_ppn, T_PPCAP - t_ppn - 1, &on, w, sizeof w);
+    if (j) { /* t0_pp why is kind:line (line of the original source) */
+        int q = 0; while (w[q] && w[q] != ':') q++;
+        t_rline = 1; if (w[q] == ':') { int r = 0; const char *d = w + q + 1; while (*d >= '0' && *d <= '9') r = r * 10 + *d++ - '0'; if (r) t_rline = r; }
+        w[q] = 0;
+        tx_snprintf(t_rkind, sizeof t_rkind, "%s", e_eq(w, 7, "include") ? "include" : "preprocessor");
+        tx_snprintf(why, whycap, "%s:%s:%d", t_rkind, path, t_rline); tx_snprintf(t_rfile, sizeof t_rfile, "%s", path);
+        return j == 1 ? 1 : 2;
+    }
+    t_uoff[u] = t_ppn; t_ulen[u] = on; t_ppn += on; t_pp[t_ppn++] = 0;
+    return t_uses(u, why, whycap);
+}
 static int t_nstub; static int t_stubf[E_MAXF]; static long t_stubat[E_MAXF];
+static long t_exitcode; static long t_mainoff;
+static void t_exit(long code) { t_exitcode = code; sy_guard_fail(); }
+static void t_runmain(void *ud) { long (*fp)(void) = (long (*)(void))(void *)(C + t_mainoff); (void)ud; t_exitcode = fp(); }
 static void t_parse(void *ud) {
     int i;
     (void)ud;
-    nx(); top();
+    { int u; for (u = t_nu - 1; u >= 0; u--) { /* users load first, deps after: parse deps first */
+        E.fn = t_upath[u]; E.s = t_pp + t_uoff[u]; E.n = t_ulen[u]; E.p = 0; E.line = 1; E.tline = 1;
+        nx(); top(); } }
     for (i = 0; i < g_np; i++) {
         int f = g_p[i].fn;
         if (g_f[f].off < 0) {
             int np = 0, va = 0;
             if (!t_l0tried) { t_l0tried = 1; t_l0ok = l0b_sigload(sy_env("T0_L0DIR")) > 0; }
+            { /* prelude name (printf, strlen, ...) -> its L0 symbol; exit is a builtin (fact row has l0 '-') */
+                const char *nm0 = g_f[f].name; int k = t_prel(nm0, tx_len(nm0, 64)); const char *to = 0; int g2;
+                if (!tx_cmp(nm0, "exit")) {
+                    /* builtin: host t_exit records the code and sy_guard_fail()s to the guard t0_try_run puts around
+                     * main. sy_guard_fail unwinds to the innermost guard, so a program that itself calls sy_guard
+                     * could catch it: such a program is rejected. atexit handlers are not supported (exit does not
+                     * run them); L0 finalisers still run through l0b_fini after main's guard returns. */
+                    if (find_f("sy_guard") >= 0) { TLINE = g_p[i].line; e_rej("unsupported-call", "exit in a program that calls sy_guard"); }
+                    g_f[f].off = l_stub((unsigned long)(void *)t_exit, 0);
+                    put32(g_p[i].pos, g_f[f].off - (g_p[i].pos + 4)); continue;
+                }
+                if (k >= 0 && t_prk[k] == 2 && t_prl[k][0]) to = t_prl[k];
+                if (to && (g2 = find_f(to)) >= 0 && g_f[g2].off >= 0) { g_f[f].off = g_f[g2].off; }
+                else if (to) tx_snprintf(g_f[f].name, 64, "%s", to); /* entry renamed after parsing: only the L0 lookup below reads it */
+            }
+            if (g_f[f].off >= 0) { put32(g_p[i].pos, g_f[f].off - (g_p[i].pos + 4)); continue; }
             if (t_l0ok && !l0b_sig(g_f[f].name, &np, &va)) {
                 if (t_nstub >= E_MAXF) e_rej("capacity", "l0 stubs");
                 g_f[f].off = l_stub(0, va); t_stubf[t_nstub] = f; t_stubat[t_nstub] = l_imm; t_nstub++;
@@ -659,6 +844,13 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     t_argv = argv; t_argc = 0; t_l0tried = 0; t_l0ok = 0; t_nstub = 0; while (argv && argv[t_argc]) t_argc++;
     if (sy_map_none(&mem, E_CODE) != 0 || sy_protect_rw(mem, E_CODE) != 0) { if (why) tx_snprintf(why, whycap, "internal:map"); return 2; }
     C = (unsigned char *)mem;
+    t_nu = 0; t_ppn = 0; t_rkind[0] = 0; t_rfile[0] = 0; t_rdet[0] = 0;
+    { int k; for (k = 0; k < 8192; k++) g_fh[k] = 0; } /* function hash lives outside E: stale slots made a second run dup-def */ t_rline = 0;
+    { char w[512]; int r = t_load(E.fn, (const char *)src, n, w, sizeof w);
+      if (r) { sy_unmap(mem, E_CODE);
+               if (r == 1) { E.rej = 1; tx_snprintf(E.rkind, sizeof E.rkind, "%s", t_rkind[0] ? t_rkind : "capacity"); tx_snprintf(E.rdet, sizeof E.rdet, "%s", t_rdet[0] ? t_rdet : w);
+                             if (t_rfile[0]) E.fn = t_rfile; E.tline = t_rline ? t_rline : 1; }
+               if (why) tx_snprintf(why, whycap, "%s", w); return r; } }
     t0 = sy_mono_ns();
     g = sy_guard(t_parse, 0);
     if (g || E.rej) {
@@ -688,8 +880,10 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     if (sy_protect_rx(mem, E_CODE) != 0) { sy_unmap(mem, E_CODE); if (why) tx_snprintf(why, whycap, "internal:protect"); return 2; }
     mf = find_f("main");
     {
-        long (*fp)(void) = (long (*)(void))(void *)(C + g_f[mf].off);
-        long r = fp();
+        long r;
+        t_mainoff = g_f[mf].off; t_exitcode = 0;
+        sy_guard(t_runmain, 0); /* returns 1 only through t_exit (exit called from the program) */
+        r = t_exitcode;
         l0b_fini();
         sy_unmap(mem, E_CODE);
         if (exit_code) *exit_code = (int)(r & 255);

@@ -1,0 +1,185 @@
+/* tools/check-tier0-fallback.cx - fallback/safety gates for the tier0 executor (cx/tier0/emit.cx).
+ *
+ * Usage: cx tools/check-tier0-fallback.cx -- [--repo DIR] [--emit PATH] [--mode emit|run] [--mutate G3]
+ *
+ * Gates (each prints GATE <n> <name> PASS|FAIL|PENDING <detail>):
+ *   1 reject-before-exec: main prints first, a reject construct sits after main; emit must exit 3 with
+ *     a REJECT line and zero stdout bytes.
+ *   2 argv-bound: program argc 4096; tier0 rc must equal the reference path rc (measured
+ *     2026-12-04: the reference path does NOT reject at 4096, it runs and returns main's value 7). The argc-4096 rc 2
+ *     reject exists only in products built from v0.1.20; the installed 0.1.19 lacks it, so the gate
+ *     aligns with the measured reference rc instead of hard-coding 2.
+ *   3 missing-source: nonexistent CASE path -> rc 2.
+ *   4 wx-exclusive: while the emitted code runs (bounded busy loop), /proc/PID/maps of the process has
+ *     no mapping that is both writable and executable.
+ *   5 kill-switch: CX_TIER0=0 must take the reference path. Not wired yet (drive.cx hook pending):
+ *     always PENDING, never counted as PASS.
+ * --mode emit (default) drives `sh ./unisacc.com EMIT -- CASE ARGS`; --mode run drives
+ * `CX_TIER0=1 sh ./unisacc.com CASE -- ARGS` once the drive.cx hook lands.
+ * --mutate G3 writes a private emit.cx copy where a missing source returns 0 (into $TMPDIR/t0fb) and
+ * uses it, to prove gate 3 goes red.
+ * Scratch files go to $TMPDIR/t0fb, never the repo. Prints T0FB_SUMMARY pass= fail= pending=;
+ * exit 0 iff fail=0.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static char g_dir[512], g_repo[512], g_emit[600];
+static int g_run;
+static char g_out[1 << 16];
+static char g_cmd[1 << 16];
+static int g_pass, g_fail, g_pend;
+
+static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static int fb_starts(const char *s, const char *p) { while (*p && *s == *p) { s++; p++; } return *p == 0; }
+static long fb_atoi(const char *s) { long v = 0; int ng = 0; while (*s == ' ') s++; if (*s == '-') { ng = 1; s++; } while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); return ng ? -v : v; }
+static void out(const char *s) { sy_write_all(1, s, tx_len(s, 1L << 20)); }
+static int run(const char *cmd) {
+    char *av[6]; int cut = 0;
+    av[0] = "timeout"; av[1] = "80"; av[2] = "sh"; av[3] = "-c"; av[4] = (char *)cmd; av[5] = 0;
+    g_out[0] = 0;
+    return sy_run(av, g_out, sizeof g_out, &cut);
+}
+static void gate(int n, const char *name, int st, const char *det) {
+    char b[1024];
+    const char *w = st == 1 ? "PASS" : st == 0 ? "FAIL" : "PENDING";
+    if (st == 1) g_pass++; else if (st == 0) g_fail++; else g_pend++;
+    tx_snprintf(b, sizeof b, "GATE %d %s %s %s\n", n, name, w, det);
+    out(b);
+}
+static long fsize(const char *p) { unsigned char *b = 0; int64_t n = 0; if (sy_read_file(p, &b, &n, 1 << 24) != 0) return -1; return (long)n; }
+static int has(const char *p, const char *pat) {
+    unsigned char *b = 0; int64_t n = 0; long i, m, pn = tx_len(pat, 4096);
+    if (sy_read_file(p, &b, &n, 1 << 24) != 0 || !b) return 0;
+    for (i = 0; i + pn <= n; i++) { for (m = 0; m < pn && b[i + m] == (unsigned char)pat[m]; m++) ; if (m == pn) return 1; }
+    return 0;
+}
+/* tier0 invocation prefix for CASE */
+static void t0cmd(char *d, long cap, const char *cs) {
+    if (g_run) tx_snprintf(d, cap, "CX_TIER0=1 sh ./unisacc.com %s --", cs);
+    else tx_snprintf(d, cap, "sh ./unisacc.com %s -- %s", g_emit, cs);
+}
+static int mutate(void) {
+    char src[600]; unsigned char *b = 0; int64_t n = 0; long i, m; static char o[1 << 24]; long on = 0;
+    const char *pat = "e_out(2, \"emit: cannot read input\\n\"); return 2;";
+    const char *rep = "e_out(2, \"emit: cannot read input\\n\"); return 0;";
+    long pn = tx_len(pat, 4096), rn = tx_len(rep, 4096);
+    tx_snprintf(src, sizeof src, "%s/cx/tier0/emit.cx", g_repo);
+    if (sy_read_file(src, &b, &n, 1 << 24) != 0 || !b) { out("MUTATE cannot read emit.cx\n"); return 2; }
+    for (i = 0; i + pn <= n; i++) { for (m = 0; m < pn && b[i + m] == (unsigned char)pat[m]; m++) ; if (m == pn) break; }
+    if (i + pn > n) { out("MUTATE pattern not found\n"); return 2; }
+    for (m = 0; m < i; m++) o[on++] = b[m];
+    for (m = 0; m < rn; m++) o[on++] = rep[m];
+    for (m = i + pn; m < n; m++) o[on++] = b[m];
+    tx_snprintf(g_emit, sizeof g_emit, "%s/emit-mut.cx", g_dir);
+    if (sy_write_file(g_emit, o, on, 0644) != 0) { out("MUTATE cannot write copy\n"); return 2; }
+    /* the copy lives outside the repo: give it a cxroot.tsv whose R rows point at the repo (absolute) */
+    {
+        static char cr[1 << 16]; long cn = 0, j; int64_t rn2 = 0; unsigned char *rb = 0; char abs[600], ln[1024]; long a, li;
+        tx_snprintf(g_cmd, sizeof g_cmd, "cd %s && pwd", g_repo);
+        run(g_cmd); for (j = 0; g_out[j] && g_out[j] != '\n'; j++) abs[j] = g_out[j]; abs[j] = 0;
+        tx_snprintf(src, sizeof src, "%s/cxroot.tsv", g_repo);
+        if (sy_read_file(src, &rb, &rn2, 1 << 20) != 0 || !rb) { out("MUTATE cannot read cxroot.tsv\n"); return 2; }
+        /* DIR must be a plain relative path: link each top-level DIR of the repo into g_dir (scratch only) */
+        cn += tx_snprintf(cr + cn, sizeof cr - cn, "CXROOT1\n");
+        for (a = 0; a < rn2; ) {
+            li = 0; while (a < rn2 && rb[a] != '\n') { if (li < 1000) ln[li++] = (char)rb[a]; a++; } a++; ln[li] = 0;
+            if (ln[0] == 'R' && ln[1] == '\t') {
+                long t = 2; while (ln[t] && ln[t] != '\t') t++;
+                if (ln[t] == '\t') {
+                    char top[256]; long z = 0; const char *dd = ln + t + 1;
+                    while (dd[z] && dd[z] != '/' && z < 255) { top[z] = dd[z]; z++; } top[z] = 0;
+                    tx_snprintf(g_cmd, sizeof g_cmd, "[ -e %s/%s ] || ln -s %s/%s %s/%s", g_dir, top, abs, top, g_dir, top);
+                    run(g_cmd);
+                    ln[t] = 0; cn += tx_snprintf(cr + cn, sizeof cr - cn, "%s\t%s\n", ln, dd);
+                }
+            }
+        }
+        /* sibling modules of emit.cx (e.g. l0bind) resolve beside the unit: link them too */
+        tx_snprintf(g_cmd, sizeof g_cmd, "for f in %s/cx/tier0/*.cx; do b=${f##*/}; [ \"$b\" = emit.cx ] || [ -e %s/$b ] || ln -s $f %s/$b; done", abs, g_dir, g_dir);
+        run(g_cmd);
+        tx_snprintf(src, sizeof src, "%s/cxroot.tsv", g_dir);
+        if (sy_write_file(src, cr, cn, 0644) != 0) { out("MUTATE cannot write cxroot\n"); return 2; }
+    }
+    out("MUTATE G3 missing-source rc 2->0 in private copy "); out(g_emit); out("\n");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int i, rc, rr; const char *td; char p[700], q[700], o1[700], e1[700], pre[1200], d[512]; long sn, k;
+    tx_snprintf(g_repo, sizeof g_repo, ".");
+    tx_snprintf(g_emit, sizeof g_emit, "cx/tier0/emit.cx");
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    tx_snprintf(g_dir, sizeof g_dir, "%s/t0fb", td);
+    sy_mkdir_all(g_dir, 0755);
+    for (i = 1; i < argc; i++) {
+        if (streq(argv[i], "--repo") && i + 1 < argc) tx_snprintf(g_repo, sizeof g_repo, "%s", argv[++i]);
+        else if (streq(argv[i], "--emit") && i + 1 < argc) tx_snprintf(g_emit, sizeof g_emit, "%s", argv[++i]);
+        else if (streq(argv[i], "--mode") && i + 1 < argc) g_run = streq(argv[++i], "run");
+        else if (streq(argv[i], "--mutate") && i + 1 < argc) { if (streq(argv[++i], "G3") && mutate() != 0) return 2; }
+    }
+    out(g_run ? "MODE run (CX_TIER0=1)\n" : "MODE emit\n");
+
+    /* gate 1 */
+    tx_snprintf(p, sizeof p, "%s/g1.cx", g_dir);
+    {
+        const char *s = "#pragma cx use sys.fs\nint main(void) { sy_write_all(1, \"HELLO\\n\", 6); return 0; }\nstruct late { int a; };\n";
+        sy_write_file(p, s, tx_len(s, 4096), 0644);
+    }
+    tx_snprintf(o1, sizeof o1, "%s/g1.out", g_dir); tx_snprintf(e1, sizeof e1, "%s/g1.err", g_dir);
+    t0cmd(pre, sizeof pre, p);
+    tx_snprintf(g_cmd, sizeof g_cmd, "cd %s || exit 9; %s >%s 2>%s; echo rc=$?", g_repo, pre, o1, e1);
+    run(g_cmd);
+    rc = fb_starts(g_out, "rc=3") ? 3 : -1;
+    { long os = fsize(o1); int rj = has(e1, "REJECT\t");
+      tx_snprintf(d, sizeof d, "%s stdout_bytes=%ld reject_line=%d", g_out[0] ? g_out : "rc=?\n", os, rj);
+      for (k = 0; d[k]; k++) if (d[k] == '\n') d[k] = ' ';
+      gate(1, "reject-before-exec", rc == 3 && os == 0 && rj, d); }
+
+    /* gate 2: 4096 argv; reference path vs tier0 */
+    tx_snprintf(p, sizeof p, "%s/g2.cx", g_dir);
+    { const char *s = "int main(void) { return 7; }\n"; sy_write_file(p, s, tx_len(s, 4096), 0644); }
+    tx_snprintf(q, sizeof q, "%s/args", g_dir);
+    { static char a[4096 * 2 + 8]; for (k = 0; k < 4095; k++) { a[2 * k] = 'a'; a[2 * k + 1] = ' '; } a[2 * k] = '\n'; sy_write_file(q, a, 2 * k + 1, 0644); }
+    tx_snprintf(g_cmd, sizeof g_cmd, "cd %s || exit 9; sh ./unisacc.com %s -- $(cat %s) >/dev/null 2>&1; echo $?", g_repo, p, q);
+    run(g_cmd); rr = fb_atoi(g_out);
+    t0cmd(pre, sizeof pre, p);
+    tx_snprintf(g_cmd, sizeof g_cmd, "cd %s || exit 9; %s $(cat %s) >/dev/null 2>&1; echo $?", g_repo, pre, q);
+    run(g_cmd); rc = fb_atoi(g_out);
+    tx_snprintf(d, sizeof d, "argc=4096 ref_rc=%d tier0_rc=%d", rr, rc);
+    gate(2, "argv-bound", rr >= 0 && rc == rr, d);
+
+    /* gate 3 */
+    tx_snprintf(p, sizeof p, "%s/no-such-source.cx", g_dir);
+    t0cmd(pre, sizeof pre, p);
+    tx_snprintf(g_cmd, sizeof g_cmd, "cd %s || exit 9; %s >/dev/null 2>&1; echo $?", g_repo, pre);
+    run(g_cmd); rc = fb_atoi(g_out);
+    tx_snprintf(d, sizeof d, "rc=%d", rc);
+    gate(3, "missing-source", rc == 2, d);
+
+    /* gate 4: sample /proc/PID/maps during a bounded busy loop */
+    tx_snprintf(p, sizeof p, "%s/g4.cx", g_dir);
+    { const char *s = "int main(void) { long i; long s = 0; for (i = 0; i < 3000000000; i++) s += i ^ 3; return (int)(s & 1); }\n"; sy_write_file(p, s, tx_len(s, 4096), 0644); }
+    t0cmd(pre, sizeof pre, p);
+    sn = tx_snprintf(g_cmd, sizeof g_cmd,
+        "cd %s || exit 9; %s >/dev/null 2>&1 & bp=$!; n=0; wx=0; t=0; "
+        "while [ $t -lt 30 ] && kill -0 $bp 2>/dev/null; do t=$((t+1)); sleep 0.1; "
+        "ps=$bp; for l in 1 2 3 4; do for x in $ps; do ps=\"$ps $(pgrep -P $x 2>/dev/null)\"; done; done; "
+        "for x in $(echo $ps | tr ' ' '\\n' | sort -u); do [ -r /proc/$x/maps ] || continue; "
+        "b=$(grep -c ' rwxp ' /proc/$x/maps); n=$((n+1)); wx=$((wx+b)); "
+        "[ $b -gt 0 ] && grep ' rwxp ' /proc/$x/maps | head -2 | tr '\\n' ' '; done; done; "
+        "pkill -P $bp 2>/dev/null; kill $bp 2>/dev/null; wait $bp 2>/dev/null; echo samples=$n rwx=$wx", g_repo, pre);
+    (void)sn;
+    run(g_cmd);
+    { long ns = 0, nw = -1; const char *s = g_out; for (k = 0; s[k]; k++) { if (fb_starts(s + k, "samples=")) ns = fb_atoi(s + k + 8); if (fb_starts(s + k, "rwx=")) nw = fb_atoi(s + k + 4); }
+      for (k = 0; g_out[k]; k++) if (g_out[k] == '\n') g_out[k] = ' ';
+      gate(4, "wx-exclusive", ns > 0 && nw == 0, g_out); }
+
+    gate(5, "kill-switch", 2, "CX_TIER0=0 reference path: drive.cx hook not wired; not counted");
+
+    { char b[200]; tx_snprintf(b, sizeof b, "T0FB_SUMMARY\tpass=%d fail=%d pending=%d\n", g_pass, g_fail, g_pend); out(b); }
+    return g_fail ? 1 : 0;
+}

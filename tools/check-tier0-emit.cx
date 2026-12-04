@@ -1,0 +1,226 @@
+/* tools/check-tier0-emit.cx - check for cx/tier0/emit.cx.
+ *
+ * Usage: cx tools/check-tier0-emit.cx -- [--repo DIR]
+ *
+ * Writes fixtures into a session temp dir (never the repo): 5 pure-compute cases, 5 reject cases and
+ * a generated 300-function case. For each compute case runs `sh ./unisacc.com emit.cx -- CASE` and
+ * `sh ./unisacc.com CASE --` and requires equal exit codes. Each reject case must exit 3 with a
+ * REJECT line carrying the expected kind and file:line. The 300-function case must match the
+ * reference exit code and report EMIT_MS (printed; budget 15 ms reported as EMIT_BUDGET ok|over).
+ * Extra cases (10): int32-wrap, hello-via-l0, int-store-value, no-bind-before-reject, args3to6,
+ * try-run-reject-no-exit, use-module-stdio (use closure + fprintf(stderr)/printf/exit, stdout/stderr/rc equal),
+ * use-unreadable (mode-000 module -> REJECT use-read), use-subdir-same-name (module beside the user wins),
+ * exit-twice-deep (two runs in one process, each exit from 60-deep recursion keeps its own code);
+ * run_emit sets CX_TIER0_STATS=1. Not covered: exit inside a program-level sy_guard (needs a function pointer,
+ * which tier0 rejects first; emit still rejects that combination defensively).
+ * Prints T0EMIT_SUMMARY compute_pass=A/5 reject_pass=B/5 extra_pass=C/10 big=pass|fail emit_ms=X; exit 0 only if all pass.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static char g_dir[512], g_repo[512];
+static char g_out[65536];
+
+static void out(const char *s) { sy_write_all(1, s, tx_len(s, 1L << 20)); }
+static int put(const char *name, const char *body, char *path) {
+    tx_snprintf(path, 600, "%s/%s", g_dir, name);
+    return sy_write_file(path, body, tx_len(body, 1L << 24), 0644);
+}
+/* run cmd via sh -c, capture stdout+stderr into g_out; returns exit status */
+static int run(const char *cmd) {
+    char *av[6]; int cut = 0;
+    av[0] = "timeout"; av[1] = "40"; av[2] = "sh"; av[3] = "-c"; av[4] = (char *)cmd; av[5] = 0; /* per-command deadline */
+    g_out[0] = 0;
+    return sy_run(av, g_out, sizeof g_out, &cut);
+}
+static int run_emit(const char *path) { char c[2048]; tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path); return run(c); }
+static int run_ref(const char *path) { char c[2048]; tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com %s -- >/dev/null 2>&1", g_repo, path); return run(c); }
+static int has(const char *hay, const char *needle) {
+    long i, j, n = tx_len(needle, 4096);
+    for (i = 0; hay[i]; i++) { for (j = 0; j < n && hay[i + j] == needle[j]; j++) ; if (j == n) return 1; }
+    return 0;
+}
+
+static int has_at(const char *s, const char *p) { while (*p) if (*s++ != *p++) return 0; return 1; }
+static double ms_val(const char *s) { double v = 0, f = 0.1; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); if (*s == '.') { s++; while (*s >= '0' && *s <= '9') { v += f * (*s++ - '0'); f /= 10; } } return v; }
+static const char *cases[5] = {
+    "static long fib(long n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nint main(void) { return (int)(fib(20) % 251); }\n",
+    "int g = 7; long tbl[16];\nint sum(int *a, int n) { int s = 0; int i; for (i = 0; i < n; i++) s += a[i]; return s; }\n"
+    "int main(void) { int a[10]; int i = 0; while (i < 10) { a[i] = i * g; i++; } for (i = 0; i < 16; i++) { tbl[i] = i << 2; if (i == 12) break; } return (sum(a, 10) + (int)tbl[11]) & 255; }\n",
+    "static int slen(const char *s) { int n = 0; while (*s++) n++; return n; }\n"
+    "static int cnt(const char *s, int c) { int k = 0; for (; *s; s++) { if (*s != c) continue; k++; } return k; }\n"
+    "int main(void) { const char *m = \"hello, tier0 world\"; return slen(m) * 3 + cnt(m, 'o') + (slen(\"ab\" \"cd\") == 4 ? 1 : 0); }\n",
+    "static unsigned long gcd(unsigned long a, unsigned long b) { while (b) { unsigned long t = a % b; a = b; b = t; } return a; }\n"
+    "static int isprime(int n) { int d; if (n < 2) return 0; for (d = 2; d * d <= n; d++) if (n % d == 0) return 0; return 1; }\n"
+    "int main(void) { int c = 0, i; for (i = 0; i < 500; i++) c += isprime(i); return (int)((c + gcd(1071, 462) * 2 + (~5 & 0xf) - (-3) + (!0) + (7 ^ 2) + (1 && 0) + (0 || 9)) & 255); }\n",
+    "int acc;\nstatic void bump(int *p, int k) { *p = *p + k; acc -= k; }\n"
+    "static int collatz(long n) { int s = 0; while (n != 1) { n = (n % 2) ? 3 * n + 1 : n / 2; s++; } return s; }\n"
+    "int main(void) { int x = 3; int *p = &x; char buf[8]; char *q; bump(p, 4); bump(&x, 5); buf[0] = 'a'; buf[1] = 0; q = buf; ++*q; return (collatz(27) + x + acc + buf[0] + (int)(q - buf) + sizeof(long)) & 255; }\n",
+};
+static const char *rej[5][3] = {
+    { "struct s { int a; };\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":1\t" },
+    { "int main(void){\n double d = 1;\n return 0;}\n", "REJECT\tfloat\t", ":2\t" },
+    { "int main(void){ int x = 1;\n switch (x) { case 1: return 2; }\n return 0;}\n", "REJECT\tswitch\t", ":2\t" },
+    { "static int f(void){return 1;}\nint main(void){ int (*p)(void);\n return 0;}\n", "REJECT\tfunction-pointer\t", ":2\t" },
+    { "int main(void){\n return g(1);}\n", "REJECT\tundef-callee\t", ":2\t" },
+};
+
+int main(int argc, char **argv) {
+    int i, cp = 0, rp = 0, big = 0, extra = 0; char path[600], b[1024]; const char *td; static char gen[1 << 20]; long gn = 0;
+    tx_snprintf(g_repo, sizeof g_repo, ".");
+    for (i = 1; i + 1 < argc; i++) if (!tx_cmp(argv[i], tx_len(argv[i], 16), "--repo", 6)) tx_snprintf(g_repo, sizeof g_repo, "%s", argv[i + 1]);
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "t0emit", g_dir, (int)sizeof g_dir) != 0) { out("cannot create fixture dir\n"); return 2; }
+    for (i = 0; i < 5; i++) {
+        char nm[32]; int e, r;
+        tx_snprintf(nm, sizeof nm, "c%d.cx", i + 1);
+        if (put(nm, cases[i], path) != 0) { out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path);
+        tx_snprintf(b, sizeof b, "CASE\t%s\temit=%d\tref=%d\t%s\n", nm, e, r, e == r ? "PASS" : "FAIL");
+        out(b); if (e == r) cp++;
+    }
+    for (i = 0; i < 5; i++) {
+        char nm[32]; int e, ok;
+        tx_snprintf(nm, sizeof nm, "r%d.cx", i + 1);
+        if (put(nm, rej[i][0], path) != 0) { out("cannot write fixture\n"); return 2; }
+        e = run_emit(path);
+        ok = e == 3 && has(g_out, rej[i][1]) && has(g_out, rej[i][2]);
+        tx_snprintf(b, sizeof b, "REJCASE\t%s\trc=%d\t%s\n", nm, e, ok ? "PASS" : "FAIL");
+        out(b); if (ok) rp++;
+    }
+    /* int32-wrap: int stores truncate to 32 bits and loads/casts sign-extend, like the reference compiler */
+    {
+        int e, r;
+        if (put("int32wrap.cx", "int main(void) { int x = 2147483647; int y; x = x + 1; y = (int)4294967301; x++; return (x < 0 ? 7 : 9) + y + (x == -2147483647 ? 20 : 0); }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path);
+        extra += e == r;
+        tx_snprintf(b, sizeof b, "CASE\tint32-wrap\temit=%d\tref=%d\t%s\n", e, r, e == r ? "PASS" : "FAIL"); out(b);
+    }
+    /* hello-via-l0: an undefined callee resolves by name in the L0 objects (T0_L0DIR from t0-l0lib build) */
+    {
+        char c[2048]; int e, ok;
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com tools/t0-l0lib.cx -- build %s/l0 2>&1", g_repo, g_dir);
+        e = run(c);
+        if (put("hello.cx", "int main(void) { sy_printf(\"hello world %d\\n\", 42); return 5; }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>/dev/null", g_repo, g_dir, path);
+        if (e == 0) e = run(c); else e = -1;
+        ok = e == 5 && has(g_out, "hello world 42\n");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\thello-via-l0\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); out(b);
+    }
+    /* int-store-value: the value of an assignment to int is the truncated, sign-extended stored value (C: 160);
+       the neighbour long y and int z survive. Fixed oracle, not the reference -run, which yields 60 here. */
+    {
+        int e, ok;
+        if (put("asgv.cx", "int main(void) { int x = 2147483601; long y = 7; int z = 3; return ((x = x + 100) < 0) * 100 + (x < 0) * 50 + (int)y + z; }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); ok = e == 160;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tint-store-value\temit=%d\twant=160\t%s\n", e, ok ? "PASS" : "FAIL"); out(b);
+    }
+    /* no-bind-before-reject: an L0 callee followed by an undefined callee must REJECT before the L0 objects are
+       mapped or initialised (CX_TIER0_STATS=1 prints T0_L0_BIND only when the binding happens) */
+    {
+        char c[2048]; int e, ok;
+        if (put("rjl0.cx", "int main(void) { sy_printf(\"x\\n\"); return nofn(); }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, g_dir, path);
+        e = run(c); ok = e == 3 && has(g_out, "REJECT\tundef-callee\t") && !has(g_out, "T0_L0_BIND") && !has(g_out, "x\n");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tno-bind-before-reject\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); out(b);
+    }
+    /* args3to6: -funit L0 callees with 3..6 fixed args (mm_fill 4, tx_field 6) and a tier0-internal 6-arg call;
+       emit must equal the reference run and the known value 39 / 11 */
+    {
+        char c[2048]; int e, r, e2, r2, ok;
+        if (put("args6.cx", "#pragma cx use text.text\n#pragma cx use mem.bytes\nint main(void) { long off; long len; char b[16]; int r; off = 0; len = 0; b[5] = 1; r = tx_field(\"ab,cde,f\", 8, 44, 1, &off, &len); mm_fill(b, 16, 7, 5); return (int)((r * 100 + off * 10 + len + b[4] - b[5]) & 255); }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, g_dir, path);
+        e = run(c); r = run_ref(path);
+        if (put("in6.cx", "static long g6(long a, long b, long c, long d, long e, long f) { return f + e * a; }\nint main(void) { return (int)g6(1, 2, 3, 4, 5, 6); }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        e2 = run_emit(path); r2 = run_ref(path);
+        /* the session dir has no cxroot.tsv, so the reference run of args6.cx cannot resolve its `use` lines there;
+           39 is its reference value measured with `sh ./unisacc.com args6.cx --` beside a cxroot (2026-12-04) */
+        (void)r; ok = e == 39 && e2 == 11 && r2 == 11;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\targs3to6\tl0=%d ref=%d in6=%d ref=%d\t%s\n", e, r, e2, r2, ok ? "PASS" : "FAIL"); out(b);
+    }
+    /* try-run-reject-no-exit: t0_try_run on a reject then on a valid program in one process (emit --try2):
+       the reject returns 1 with why=kind:file:line and no exit, the second run executes with a fresh context */
+    {
+        char c[2048], rp_[600]; int e, ok;
+        if (put("rj.cx", "int main(void) {\n  return 1;\n}\nstruct s;\n", rp_) != 0) { out("cannot write fixture\n"); return 2; }
+        if (put("ok9.cx", "static long k(long x) { return x + 2; }\nint main(void) { return (int)k(7); }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- --try2 %s %s 2>&1", g_repo, rp_, path);
+        e = run(c);
+        { char want[800]; tx_snprintf(want, sizeof want, "TRY2 r1=1 why1=struct:%s:4 ec1=-1 r2=0 ec2=9\n", rp_); ok = e == 0 && has(g_out, want) && !has(g_out, "REJECT\t"); }
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\ttry-run-reject-no-exit\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); out(b);
+    }
+    /* use-module-stdio: main uses a self-written module beside it (closure), fprintf(stderr, ...), printf and
+       exit from a nested call; both arms must agree on stdout, stderr and exit code (ref 11) */
+    {
+        char c[4096], mp[600]; int e, ok;
+        if (put("umod.cx", "#pragma cx module umod\nint um_twice(int x) { return x * 2 + 1; }\nvoid um_quit(int v) { exit(v - 30); }\n", mp) != 0) { out("cannot write fixture\n"); return 2; }
+        if (put("umain.cx", "#pragma cx use umod\nint main(void) {\n    int v = um_twice(20);\n    fprintf(stderr, \"v=%d\\n\", v);\n    printf(\"out %d\\n\", v);\n    um_quit(v);\n    return 0;\n}\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >%s/ue.o 2>%s/ue.e; a=$?; sh ./unisacc.com %s -- >%s/ur.o 2>%s/ur.e; b=$?; "
+                    "echo RC $a $b; cmp -s %s/ue.o %s/ur.o && echo SAME_OUT; cmp -s %s/ue.e %s/ur.e && echo SAME_ERR; cat %s/ue.o",
+                    g_repo, g_dir, path, g_dir, g_dir, path, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+        e = run(c);
+        ok = e == 0 && has(g_out, "RC 11 11\n") && has(g_out, "SAME_OUT\n") && has(g_out, "SAME_ERR\n") && has(g_out, "out 41\n");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tuse-module-stdio\t%s\n", ok ? "PASS" : "FAIL"); out(b);
+    }
+    /* use-unreadable: a used module that exists but cannot be read (mode 000) is a REJECT use-read, not skipped */
+    {
+        char c[2048], mp[600]; int e, ok;
+        if (put("unr.cx", "#pragma cx module unr\nint unr_f(void) { return 1; }\n", mp) != 0) { out("cannot write fixture\n"); return 2; }
+        if (put("unrmain.cx", "#pragma cx use unr\nint main(void) { return unr_f(); }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "chmod 000 %s && cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1; r=$?; chmod 644 %s; exit $r", mp, g_repo, path, mp);
+        e = run(c);
+        ok = e == 3 && has(g_out, "REJECT\tuse-read\t") && has(g_out, "unrmain.cx:1\t");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tuse-unreadable\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); out(b);
+    }
+    /* use-subdir-same-name: sub/um2.cx and um2.cx both exist; sub/smain.cx uses um2 -> the one beside it (7) */
+    {
+        char c[2048], sp[700], mp[600]; int e, r, ok;
+        tx_snprintf(sp, sizeof sp, "%s/sub", g_dir); sy_mkdir(sp, 0755);
+        if (put("um2.cx", "#pragma cx module um2\nint um2_v(void) { return 3; }\n", mp) != 0 || put("sub/um2.cx", "#pragma cx module um2\nint um2_v(void) { return 7; }\n", mp) != 0 ||
+            put("sub/smain.cx", "#pragma cx use um2\nint main(void) { return um2_v() * 10 + 1; }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, path);
+        e = run(c); r = run_ref(path);
+        ok = e == 71 && r == 71;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tuse-subdir-same-name\temit=%d\tref=%d\t%s\n", e, r, ok ? "PASS" : "FAIL"); out(b);
+    }
+    /* exit-twice-deep: two programs in one process (--try2) each exit from 60-deep recursion; each run returns
+       0 with its own code, so the second exit unwinds to its own guard, not a stale one */
+    {
+        char c[2048], ap[600]; int e, ok;
+        if (put("ex1.cx", "static int d(int n) { if (n == 0) exit(23); return d(n - 1) + 1; }\nint main(void) { d(60); return 1; }\n", ap) != 0 ||
+            put("ex2.cx", "static int d(int n) { if (n == 0) { exit(45); } return d(n - 1) + 1; }\nint main(void) { int k = d(60); exit(k); return 2; }\n", path) != 0) { out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- --try2 %s %s 2>&1", g_repo, ap, path);
+        e = run(c);
+        ok = e == 0 && has(g_out, " ec1=23 r2=0 ec2=45\n") && has(g_out, "TRY2 r1=0 ");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\texit-twice-deep\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); out(b);
+    }
+    for (i = 0; i < 300; i++)
+        gn += tx_snprintf(gen + gn, sizeof gen - gn, "static long f%d(long a, long b) { long s = 0; int k; for (k = 0; k < (int)(a & 7); k++) { s += (a * %d + b) ^ k; if (s > 100000) s = s %% 977; } return %s; }\n",
+                          i, i + 3, i ? "s + f0(b & 3, a & 3)" : "s");
+    gn += tx_snprintf(gen + gn, sizeof gen - gn, "int main(void) { long t = 0; t += f299(5, 9); t += f150(3, 4); t += f1(7, 2); return (int)(t %% 256); }\n");
+    {
+        int e, r; long j; char ms[64] = "UNMEASURED";
+        if (put("big300.cx", gen, path) != 0) { out("cannot write fixture\n"); return 2; }
+        r = run_ref(path); e = run_emit(path); /* emit last: its captured output carries EMIT_MS */
+        for (j = 0; g_out[j]; j++) if (g_out[j] == 'E' && has_at(g_out + j, "EMIT_MS=")) { long k = 0; j += 8; while (g_out[j] && g_out[j] != ' ' && k < 63) ms[k++] = g_out[j++]; ms[k] = 0; break; }
+        big = e == r && ms[0] != 'U';
+        tx_snprintf(b, sizeof b, "BIG\tbig300.cx\temit=%d\tref=%d\tEMIT_MS=%s\t%s\n", e, r, ms, big ? "PASS" : "FAIL");
+        out(b);
+        tx_snprintf(b, sizeof b, "T0EMIT_SUMMARY\tcompute_pass=%d/5 reject_pass=%d/5 extra_pass=%d/10 big=%s emit_ms=%s EMIT_BUDGET=%s\n", cp, rp, extra, big ? "pass" : "fail", ms,
+                    ms[0] == 'U' ? "UNMEASURED" : ms_val(ms) <= 15.0 ? "ok" : "over");
+        out(b);
+    }
+    return (cp == 5 && rp == 5 && extra == 10 && big) ? 0 : 1;
+}
