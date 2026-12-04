@@ -860,6 +860,32 @@ static int td_inject(const char *nm, int n) {
     if (!ok) { E.rej = 0; return 0; }
     return td_find() >= 0;
 }
+/* global array initialiser after the `=`: a string for a char array, or a brace list of constant elements (integer
+ * constant expressions or string literals, which become pointers into the data area); the rest of the object is
+ * already zero.  OFF is the array's data offset, T its element type, CNT its length. */
+static void glob_arr_init(long off, int t, long cnt) {
+    long es = ty_size(t), i = 0;
+    if (ty_isrec(t) || ty_kind(t) == TK_ARR || es <= 0) e_rej("unsupported-decl", "array initialiser");
+    if (E.tk == 's') {
+        long len;
+        if (es != 1) e_rej("unsupported-decl", "array initialiser");
+        len = E.dn - E.tv - 1; if (len > cnt) e_rej("unsupported-decl", "too many array initialisers");
+        { long k; for (k = 0; k < len + 1 && k < cnt; k++) g_data[off + k] = g_data[E.tv + k]; }
+        lex_nx(&E); return;
+    }
+    if (!lex_is_p(&E, "{")) e_rej("unsupported-decl", "array initialiser");
+    lex_nx(&E);
+    while (!lex_is_p(&E, "}")) {
+        long v; int b;
+        if (i >= cnt) e_rej("unsupported-decl", "too many array initialisers");
+        if (E.tk == 's') { v = (long)(g_data + E.tv); lex_nx(&E); }
+        else v = cx_bin(0);
+        for (b = 0; b < es; b++) g_data[off + i * es + b] = (char)((unsigned long)v >> (8 * b));
+        i++;
+        if (lex_is_p(&E, ",")) lex_nx(&E); else break;
+    }
+    lex_need(&E, "}");
+}
 static void top(void) {
     static const int pr[6][3] = { { 0x48, 0x89, 0xBD }, { 0x48, 0x89, 0xB5 }, { 0x48, 0x89, 0x95 }, { 0x48, 0x89, 0x8D }, { 0x4C, 0x89, 0x85 }, { 0x4C, 0x89, 0x8D } };
     while (E.tk) {
@@ -916,7 +942,20 @@ static void top(void) {
         for (;;) {
             int arr = 0; long cnt = 1, init = 0, isz;
             if (E.ng >= E_MAXG) e_rej("capacity", "globals");
-            if (lex_is_p(&E, "[")) { lex_nx(&E); cnt = cx_bin(0); lex_need(&E, "]"); arr = 1; t = dim2(t); }
+            if (lex_is_p(&E, "[")) {
+                lex_nx(&E); if (lex_is_p(&E, "]")) cnt = -1; else cnt = cx_bin(0);
+                lex_need(&E, "]"); arr = 1; if (cnt >= 0) t = dim2(t); else if (lex_is_p(&E, "[")) e_rej("unsupported-decl", "multi-dimensional array");
+                if (cnt < 0) { /* unsized: the element count comes from the brace list or the string */
+                    long sp = E.ts; int sl = E.line;
+                    if (!lex_is_p(&E, "=")) e_rej("unsupported-decl", "array of unknown size");
+                    lex_nx(&E);
+                    if (lex_is_p(&E, "{")) cnt = init_count();
+                    else if (E.tk == 's' && ty_size(t) == 1) cnt = E.dn - E.tv; /* string bytes plus the NUL */
+                    else e_rej("unsupported-decl", "array initialiser");
+                    if (cnt <= 0) e_rej("unsupported-decl", "array of unknown size");
+                    E.p = sp; E.ts = sp; E.line = sl; lex_nx(&E);
+                }
+            }
             isz = obj_size(t, arr, cnt);
             E.dn = (E.dn + 7) & ~7L;
             if (E.dn + isz >= E_DATA) e_rej("capacity", "data");
@@ -925,12 +964,14 @@ static void top(void) {
             E.dn += isz; E.ng++;
             if (lex_is_p(&E, "=")) {
                 int neg = 0; lex_nx(&E);
-                if (arr) e_rej("unsupported-decl", "array initialiser");
+                if (arr) glob_arr_init(g_g[E.ng - 1].off, t, cnt);
+                else {
                 if (lex_is_p(&E, "-")) { neg = 1; lex_nx(&E); }
                 if (E.tk == 'n') { init = neg ? -E.tv : E.tv; lex_nx(&E); }
                 else if (E.tk == 's') { long st = E.tv; lex_nx(&E); init = (long)(g_data + st); }
                 else e_rej("unsupported-decl", "non-constant global initialiser");
                 { long o = g_g[E.ng - 1].off; int i; for (i = 0; i < 8; i++) g_data[o + i] = (char)((unsigned long)init >> (8 * i)); }
+                }
             }
             if (lex_is_p(&E, ",")) { lex_nx(&E); t = base; while (lex_is_p(&E, "*")) { t = tptr(t); lex_nx(&E); } if (E.tk != 'i') e_rej("syntax", "expected name"); name_of(nm); lex_nx(&E); continue; }
             lex_need(&E, ";"); break;
