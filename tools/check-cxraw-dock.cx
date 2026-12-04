@@ -14,10 +14,15 @@
  *   R2 tools/ 与 tests/ 下的任何 module 都不进变红集合(AGENTS.md 永久豁免)
  *   R3 集合内每个文件都在 subject 前缀下(subject 的定义与文档一致)
  *   R4 同一输入两次算出同一集合(确定性)
+ *   R5/R6 临时 git 仓里 cxraw 的层豁免精确匹配(尾斜杠才是前缀,其余为整文件):
+ *        check-x.cx.extra.cx 不被 check-x.cx 行豁免,--check 必须计入,--write 必须拒绝且基线不变
+ *   R7/R8 cxplatform 同类规则与 --write 拒绝(本就存在,固化)
  *
  * 末行 CXRAW_DOCK_CHECK<TAB>assertions=N<TAB>failed=M;任何 FAIL 退出 1。
  */
 #pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.proc
 #pragma unisa use sysx.process
 #pragma unisa use text.text
 
@@ -110,6 +115,73 @@ static int rd_has(const char *path) {
     return 0;
 }
 
+/* --write refusal and exact-layer gates for cxraw, matched against cxplatform.
+   A scratch git repo (tests/cxraw-layers.tsv, baseline headers, one bottom row) makes
+   check-x.cx exact bottom and check-x.cx.extra.cx upper layer; a prefix match would
+   wrongly exempt the latter.  Also asserts --write refuses and leaves the baseline. */
+static int rd_put(const char *path, const char *body) {
+    int fd = sy_open_new(path, 0644);
+    if (fd < 0) return -1;
+    if (sy_write_all(fd, body, (long)strlen(body))) { sy_close(fd); return -1; }
+    return sy_close(fd);
+}
+static int rd_gates(void) {
+    char dir[4200], tests[4300], p[4400], com[4400], tool[4400];
+    char *v[6]; np_result r; char why[512];
+    long bn; char *before; int ok = 1;
+    if (cx_fmt(dir, sizeof dir, "%s/cxratchet-gates-%d", sy_tmpdir(), sy_pid()) ||
+        cx_fmt(tests, sizeof tests, "%s/tests", dir) ||
+        cx_fmt(com, sizeof com, "%s/unisacc.com", rd_root) ||
+        sy_mkdir(dir, 0700) || sy_mkdir(tests, 0700))
+        rd_die("cannot create scratch repo");
+    if (cx_fmt(p, sizeof p, "%s/tests/cxraw-layers.tsv", dir) || rd_put(p, "check-x.cx\n") ||
+        cx_fmt(p, sizeof p, "%s/tests/cxraw.tsv", dir) || rd_put(p, "# path\tcalls\n") ||
+        cx_fmt(p, sizeof p, "%s/tests/cxraw-anchors.tsv", dir) || rd_put(p, "unit-suffix\t.cx\n") ||
+        cx_fmt(p, sizeof p, "%s/tests/cxplatform.tsv", dir) || rd_put(p, "# path\tcount\n") ||
+        cx_fmt(p, sizeof p, "%s/check-x.cx", dir) ||
+        rd_put(p, "int f(void){ char *q = malloc(4); return (int)strlen(q); }\n#ifdef __linux__\nint g(void);\n#endif\n") ||
+        cx_fmt(p, sizeof p, "%s/check-x.cx.extra.cx", dir) ||
+        rd_put(p, "int f(void){ char *q = malloc(4); return (int)strlen(q); }\n#ifdef __linux__\nint g(void);\n#endif\n"))
+        rd_die("cannot write scratch repo");
+    /* git init + add; the tool reads tracked paths via git ls-files. */
+    v[0] = "git"; v[1] = "init"; v[2] = "-q"; v[3] = 0;
+    if (np_run(v, dir, 0, 30, &r, why, sizeof why) || r.rc) rd_die("git init failed");
+    np_free(&r);
+    v[0] = "git"; v[1] = "add"; v[2] = "-A"; v[3] = 0;
+    if (np_run(v, dir, 0, 30, &r, why, sizeof why) || r.rc) rd_die("git add failed");
+    np_free(&r);
+    /* cxraw --check: the extra file must be counted (exact-layer), rc 1. */
+    if (cx_fmt(tool, sizeof tool, "%s/tests/cxraw.cx", rd_root)) rd_die("path");
+    v[0] = "sh"; v[1] = com; v[2] = tool; v[3] = "--"; v[4] = "--check"; v[5] = 0;
+    if (np_run(v, dir, 0, 60, &r, why, sizeof why)) rd_die(why);
+    rd_ck(r.rc == 1 && r.out && strstr(r.out, "check-x.cx.extra.cx"), "R5-cxraw-exact-layer-counts-extra");
+    np_free(&r);
+    /* cxraw --write with the extra above baseline: refused, rc 1, baseline unchanged. */
+    if (cx_fmt(p, sizeof p, "%s/tests/cxraw.tsv", dir) || !(before = cx_read(p, &bn))) rd_die("read baseline");
+    v[4] = "--write";
+    if (np_run(v, dir, 0, 60, &r, why, sizeof why)) rd_die(why);
+    {   long an; char *after = cx_read(p, &an);
+        ok = r.rc == 1 && r.err && strstr(r.err, "--write refused") && after && an == bn && !memcmp(after, before, (size_t)bn);
+        free(after); }
+    rd_ck(ok, "R6-cxraw-write-refused-baseline-unchanged");
+    np_free(&r); free(before);
+    /* cxplatform already had the exact-layer rule and the write gate: lock both. */
+    if (cx_fmt(tool, sizeof tool, "%s/tests/cxplatform.cx", rd_root)) rd_die("path");
+    v[2] = tool; v[4] = "--check";
+    if (np_run(v, dir, 0, 60, &r, why, sizeof why)) rd_die(why);
+    rd_ck(r.rc == 1 && r.out && strstr(r.out, "check-x.cx.extra.cx"), "R7-cxplatform-exact-layer-counts-extra");
+    np_free(&r);
+    if (cx_fmt(p, sizeof p, "%s/tests/cxplatform.tsv", dir) || !(before = cx_read(p, &bn))) rd_die("read baseline");
+    v[4] = "--write";
+    if (np_run(v, dir, 0, 60, &r, why, sizeof why)) rd_die(why);
+    {   long an; char *after = cx_read(p, &an);
+        ok = r.rc == 1 && r.err && strstr(r.err, "--write refused") && after && an == bn && !memcmp(after, before, (size_t)bn);
+        free(after); }
+    rd_ck(ok, "R8-cxplatform-write-refused-baseline-unchanged");
+    np_free(&r); free(before);
+    return ok;
+}
+
 int main(void) {
     char *out;
     long on;
@@ -163,6 +235,7 @@ int main(void) {
         rd_ck(n1 == n2, "R4-deterministic");
         free(out2);
     }
+    rd_gates();
 
     printf("CXRAW_DOCK_CHECK\tassertions=%d\tfailed=%d\n", rd_n, rd_failed);
     free(out);
