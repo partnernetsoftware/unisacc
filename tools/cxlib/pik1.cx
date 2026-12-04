@@ -708,6 +708,55 @@ int pik1_list_extra_paths(const char *tree, char **rows, long *len, char *why, s
     return 0;
 }
 
+/* std packages are not tracked once materialized: when the rev has no cx/core mirror but pins the std
+   packages, link the pinned cache into the snapshot (pin files are extracted only for the call). */
+static int pk_std_materialize(const char *repo, const char *rev, const char *snap, char *why, size_t wcap) {
+    char probe[4400], tarp[4400], spec[200];
+    sy_stat_t st;
+    if (cx_fmt(probe, sizeof probe, "%s/cx/core", snap) || cx_fmt(tarp, sizeof tarp, "%s.pins.tar", snap) ||
+        cx_fmt(spec, sizeof spec, "%s:build/ext-package-pins.tsv", rev)) {
+        cx_fmt(why, wcap, "std probe path");
+        return -1;
+    }
+    if (sy_lstat(probe, &st) == 0) return 0;
+    {
+        char *has[] = {"git", "cat-file", "-e", spec, 0};
+        px_result r = {0};
+        char quiet[256];
+        int absent = pk_run_cmd(has, repo, 10, 0, &r, quiet, sizeof quiet) != 0;
+        px_result_free(&r);
+        if (absent) return 0;
+    }
+    {
+        char *pack[] = {"git", "archive", "--format=tar", "--output", tarp, (char *)rev, "--",
+                        "build/ext-package-pins.tsv", "build/ext-package-files", 0};
+        px_result r = {0};
+        if (pk_run_cmd(pack, repo, 25, 0, &r, why, wcap) != 0) { px_result_free(&r); return -1; }
+        px_result_free(&r);
+    }
+    {
+        char *tv[] = {"tar", "-xf", tarp, "-C", (char *)snap, 0};
+        px_result r = {0};
+        int bad = pk_run_cmd(tv, snap, 25, 0, &r, why, wcap) != 0;
+        px_result_free(&r);
+        (void)sy_unlink(tarp);
+        if (bad) return -1;
+    }
+    {
+        char *mv[] = {"sh", "./unisacc.com", "tools/std-materialize.cx", "--", "materialize", "--root", (char *)snap, "--snapshot", 0};
+        px_result r = {0};
+        if (pk_run_cmd(mv, repo, 40, 0, &r, why, wcap) != 0) { px_result_free(&r); return -1; }
+        px_result_free(&r);
+    }
+    {
+        char pins[4400], files[4400];
+        if (cx_fmt(pins, sizeof pins, "%s/build/ext-package-pins.tsv", snap) ||
+            cx_fmt(files, sizeof files, "%s/build/ext-package-files", snap)) return -1;
+        (void)sy_unlink(pins);
+        sy_remove_all(files);
+    }
+    return 0;
+}
 static int pk_run_ident_dir(const char *ident_bin, const char *dir, PkClosure *out, char *why, size_t wcap) {
     mm_fill(out, sizeof *out, 0, sizeof *out);
     if (sy_realpath(dir, out->root_real, sizeof out->root_real) < 0) {
@@ -830,6 +879,7 @@ static int pk_closure_for_rev(const char *repo, const char *rev, PkClosure *out,
             return -1;
         }
     }
+    if (pk_std_materialize(repo, rev, snap, why, wcap)) { sy_remove_all(snap); return -1; }
     int rc = pk_run_ident_dir(ident_bin, snap, out, why, wcap);
     sy_remove_all(snap);
     return rc;

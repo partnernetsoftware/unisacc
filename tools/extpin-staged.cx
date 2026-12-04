@@ -111,7 +111,8 @@ static int staged_verify(const char *repo, const char *rev, const char *snap,
 }
 
 static int staged_snapshot(const char *rev, const char *snap,
-                           const char *archive, long deadline, const char **reason) {
+                           const char *archive, const char *launcher, const char *root,
+                           long deadline, const char **reason) {
     char *out;
     size_t size;
     char *pack[] = {"/usr/bin/git", "archive", "--format=tar", "--output",
@@ -124,6 +125,16 @@ static int staged_snapshot(const char *rev, const char *snap,
     if (rc != 0) return rc;
     *reason = "extract-failed";
     rc = staged_run(unpack, deadline, &out, &size);
+    if (out) mm_free(out);
+    if (rc != 0) return rc;
+    /* std packages are not tracked once materialized: link the pinned cache into the snapshot.
+       The private git binding (GIT_DIR/GIT_INDEX_FILE) must not reach the cx-pkgs archive. */
+    char mtool[4400];
+    if (cx_fmt(mtool, sizeof mtool, "%s/tools/std-materialize.cx", root)) { *reason = "std-materialize-path"; return 2; }
+    char *mat[] = {"/usr/bin/env", "-u", "GIT_DIR", "-u", "GIT_INDEX_FILE", "/bin/sh", (char *)launcher, mtool, "--",
+                   "materialize", "--root", (char *)snap, "--snapshot", 0};
+    *reason = "std-materialize-failed";
+    rc = staged_run(mat, deadline, &out, &size);
     if (out) mm_free(out);
     return rc;
 }
@@ -178,7 +189,7 @@ int main(int argc, char **argv) {
         rc = 2;
         reason = "scratch-create-failed";
     } else {
-        rc = staged_snapshot(rev, snap, archive, deadline, &reason);
+        rc = staged_snapshot(rev, snap, archive, launcher, root, deadline, &reason);
         if (rc == 0) rc = staged_verify(repo, rev, snap, launcher, tool, deadline, &reason, digest);
     }
     if (sy_remove_all(dir) != 0) return staged_refuse("cleanup-failed", 2);
