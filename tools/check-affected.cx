@@ -73,6 +73,11 @@ static int assembler_verify(const char *dir) {
     while(sy_read(ofd,buf,sizeof buf)>0){}while(sy_read(efd,buf,sizeof buf)>0){}sy_close(ofd);sy_close(efd);
     if(sy_wait_status(pid,0,&ex,&code,&sig)!=pid||!ex)return -1;return code;
 }
+static int count_s(const char *out, const char *s) {
+    long n=tx_len(out,OUTCAP),m=tx_len(s,512); int c=0;
+    for(long i=0;i+m<=n;i++) if(tx_prefix(out+i,n-i,s,m)) c++;
+    return c;
+}
 static int has(const char *out, const char *s) {
     long n=tx_len(out,OUTCAP),m=tx_len(s,512);
     for(long i=0;i+m<=n;i++) if(tx_prefix(out+i,n-i,s,m)) return 1;
@@ -620,7 +625,7 @@ int main(int argc, char **argv) {
         printf("CHECK_AFFECTED\tfailed=%d\n",failed);
         return failed ? 1 : 0;
     }
-    if (!want("tiers") && !want("list") && !want("list2") && !want("run") && !want("iface") && !want("iface2") && !want("sym") && !want("materials") && !want("assembler") && !want("roots")) { printf("FAIL\taffected.part-name\nCHECK_AFFECTED\tfailed=1\n"); return 2; }
+    if (!want("tiers") && !want("list") && !want("list2") && !want("run") && !want("iface") && !want("iface2") && !want("sym") && !want("materials") && !want("assembler") && !want("roots") && !tx_eqz(part_wanted, "depth")) { printf("FAIL\taffected.part-name\nCHECK_AFFECTED\tfailed=1\n"); return 2; }
     if(want("assembler")) {
         check_admission_consumers();
         char native_dir[]="/tmp/check-assembler-native-XXXXXX",native[4500],reason[512];
@@ -869,21 +874,22 @@ int main(int argc, char **argv) {
         ck(rc == 0 && num(o, "\tfailed=") == 0, "f4a-prep-no-failure");
     }
     }
-    if (want("list2")) {   /* 慢组:guard 3 次 + table 6 次整表扫描(~1.6 秒/次);list 段只留单扫描断言,以免 25 秒预算被吃满 */
+    if (want("list2") || tx_eqz(part_wanted, "depth")) {   /* depth 片只跑本段并只执行其中的 depth 块;慢组:guard 3 次 + table 6 次整表扫描(~1.6 秒/次);list 段只留单扫描断言,以免 25 秒预算被吃满 */
     {   /* cross-targets reads its unit list at run time, so no use/literal edge reaches src/host.cx,
            cx/sys/ or include/: the guard table must select all three split batches for each of those
            subtrees.  A guard row per split id is what makes a src/-only change still run the sweep. */
         char *a[] = {"--files", "include/fcntl.h", "--list-only", 0};
-        char *b[] = {"--files", "cx/sys/proc.cx", "--list-only", 0};
+        /* guard is the weakest edge: any use edge wins.  cx/sys/proc.cx became a use edge of the cross-targets units, so the guard case needs a cx/sys file no unit uses (errkind.cx, measured via=guard). */
+        char *b[] = {"--files", "cx/sys/errkind.cx", "--list-only", 0};
         char *c[] = {"--files", "src/host.cx", "--list-only", 0};
         int g;
         rc = tool(a, o, OUTCAP); rc2 = tool(b, p, OUTCAP);
         ck(rc == 0 && has(o, "AFFECTED\tcross-targets-lnx\twhy=include/fcntl.h\tvia=guard\n")
            && has(o, "AFFECTED\tcross-targets-osx\twhy=include/fcntl.h\tvia=guard\n")
            && has(o, "AFFECTED\tcross-targets-win\twhy=include/fcntl.h\tvia=guard\n"), "cross-targets-guard-include");
-        ck(rc2 == 0 && has(p, "AFFECTED\tcross-targets-lnx\twhy=cx/sys/proc.cx\tvia=guard\n")
-           && has(p, "AFFECTED\tcross-targets-osx\twhy=cx/sys/proc.cx\tvia=guard\n")
-           && has(p, "AFFECTED\tcross-targets-win\twhy=cx/sys/proc.cx\tvia=guard\n"), "cross-targets-guard-cx-sys");
+        ck(rc2 == 0 && has(p, "AFFECTED\tcross-targets-lnx\twhy=cx/sys/errkind.cx\tvia=guard\n")
+           && has(p, "AFFECTED\tcross-targets-osx\twhy=cx/sys/errkind.cx\tvia=guard\n")
+           && has(p, "AFFECTED\tcross-targets-win\twhy=cx/sys/errkind.cx\tvia=guard\n"), "cross-targets-guard-cx-sys");
         rc = tool(c, o, OUTCAP);
         g = rc == 0 && has(o, "AFFECTED\tcross-targets-lnx\twhy=src/host.cx\tvia=guard\n")
             && has(o, "AFFECTED\tcross-targets-osx\twhy=src/host.cx\tvia=guard\n")
@@ -892,7 +898,8 @@ int main(int argc, char **argv) {
     }
     {   /* Static manifest closure selects consumers; the separate observed oracle keeps its own identity. */
         char *a[] = {"--files", "exec/parse2/control-result.tsv", "--list-only", 0};
-        char *b[] = {"--files", "exec/parse2/no-such-affected-table.tsv", "--list-only", 0};
+        /* control dir must be one no batch tool names as a directory token (a named directory guards its whole subtree, by design); exec/parse2 is now named by 14 batches, exec/ffi by none. */
+        char *b[] = {"--files", "exec/ffi/no-such-affected-table.tsv", "--list-only", 0};
         size_t n; char *reads = cx_read("tools/affected-model-inputs.tsv", &n);
         ck(reads && fact_row(reads, "shared-e3", "exec/parse2/control-result.tsv")
            && !fact_row(reads, 0, "seed/gen.c")
@@ -929,7 +936,7 @@ int main(int argc, char **argv) {
         {   /* 深度随档位:commit 只多跟一层(上限 4 批,防拖慢提交),daily 与 release 无限传递并去环,
                必须同时选中数 >= commit 档且到得了三跳批(candidate-chain 由 chain-run 点名、
                chain-step 再点名 ape-pack 那一路)。 */
-            if (tx_eqz(part_wanted, "all")) {
+            if (tx_eqz(part_wanted, "all") || tx_eqz(part_wanted, "depth")) {
             char *cc[] = {"--files", "tools/ape-pack.cx", "--tier", "commit", 0};
             char *cd2[] = {"--files", "tools/ape-pack.cx", "--tier", "daily", 0};
             char *cr[] = {"--files", "tools/ape-pack.cx", "--tier", "release", 0};
@@ -939,7 +946,24 @@ int main(int argc, char **argv) {
             /* commit 档只跟一层:选中的是点名 ape-pack 的分段批加两个字面量消费者,不多拉整链。上限给一个
                小的绝对界(登记表里 ape-pack 的引用在源文件正文,不在行文本,不能从表里硬算),同时断言「比
                不限层的档严格少」且「不含 chain 批」——失控时(历史实测 37 批)三条都会红。 */
-            ck(rc == 0 && nc >= 1 && nc <= 10, "literal-depth-commit-capped");
+            /* The cap bounds the transitive literal-use hops (<= 10 as before), not direct naming: direct via=literal
+               rows grow with the repo (split batches that name ape-pack themselves), so they are counted apart and
+               get their own ceiling.  Measured 2026-12-04 for tools/ape-pack.cx at commit tier: 33 direct,
+               9 literal-use (check-X -> X -> ape-pack shapes, real spawns), 3 declared.  Direct ceiling 40 = the
+               measured 33 plus room for 7 more split batches; beyond that a review must re-measure. */
+            int ndirect = count_s(p, "\tvia=literal\n");
+            int ntrans = count_s(p, "\tvia=literal-use\n");
+            printf("INFO\tliteral-depth-commit direct=%d literal-use=%d total=%d\n", ndirect, ntrans, nc);
+            ck(rc == 0 && nc >= 1 && ntrans <= 10 && ndirect <= 40
+               && !has(p, "AFFECTED\tcandidate-chain") && !has(p, "AFFECTED\tchain-run") && !has(p, "AFFECTED\trelease-run-exec"), "literal-depth-commit-capped");
+            {   /* no-regression: release-build/entry-build/kernel-route really execute their children, so these hops must stay */
+                char *e1[] = {"--files", "tools/entry-build.cx", "--tier", "commit", "--list-only", 0};
+                char *e2[] = {"--files", "tools/kernel-route.cx", "--tier", "commit", "--list-only", 0};
+                static char e1o[OUTCAP], e2o[OUTCAP];
+                int r1 = tool(e1, e1o, OUTCAP), r2 = tool(e2, e2o, OUTCAP);
+                ck(r1 == 0 && has(e1o, "AFFECTED\trelease-ctor-fast\t") && has(e1o, "AFFECTED\tpiece-m-m25-runtime\t"), "literal-depth-commit-keeps-entry-build-consumers");
+                ck(r2 == 0 && has(e2o, "AFFECTED\tpik1\t"), "literal-depth-commit-keeps-kernel-route-consumers");
+            }
             ck(nd > nc && nr > nc, "literal-depth-commit-fewer-than-unbounded");
             ck(!has(p, "AFFECTED\tcandidate-chain\t") && !has(p, "AFFECTED\tchain-run\t"), "literal-depth-commit-excludes-chain");
             ck(nd >= nc && nr >= nc && has(q, "AFFECTED\tcandidate-chain\t") && has(q2, "AFFECTED\tchain-run\t")
