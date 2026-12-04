@@ -41,6 +41,79 @@ static int pm_cmp_path(const void *a, const void *b) {
     return strcmp(((const PmTracked *)a)->path, ((const PmTracked *)b)->path);
 }
 
+/* 1 when the NUL-separated list L (n bytes) holds a path under DIR/. */
+static int pm_list_has_dir(const char *l, size_t n, const char *dir) {
+    size_t dl = strlen(dir);
+    for (size_t at = 0; at < n;) {
+        size_t z = strlen(l + at);
+        if (z > dl && !strncmp(l + at, dir, dl) && l[at + dl] == '/') return 1;
+        at += z + 1;
+    }
+    return 0;
+}
+/* Field IDX of a tab-separated line [s, s+n) into OUT; 0 or -1. */
+static int pm_field(const char *s, long n, int idx, char *out, int cap) {
+    long st = 0; int c = 0;
+    for (long k = 0; k <= n; k++) {
+        if (k == n || s[k] == '\t') {
+            if (c == idx) { if (k - st >= cap) return -1; mm_copy(out, cap, s + st, k - st); out[k - st] = 0; return 0; }
+            c++; st = k + 1;
+        }
+    }
+    return -1;
+}
+/* Materialized pinned packages: exactly the leaves build/ext-package-files/<pkg>.tsv lists, for every pin
+   whose mirror the tracked list T (tn bytes) does not hold, and only those present on disk.  Stray files
+   in a mirror dir (an object file, an editor backup) are no input.  NUL-separated into *out. */
+static size_t pm_pinned_list(const char *t, size_t tn, char **out) {
+    char p[4400];
+    size_t cap = 1 << 16, n = 0;
+    char *b = (char *)malloc(cap);
+    if (!b) die("pinned-oom");
+    join(p, sizeof p, root, "build/ext-package-pins.tsv");
+    size_t pn = 0;
+    char *pins = cx_read(p, &pn);
+    if (!pins) { *out = b; return 0; }   /* no pin table: nothing is pinned */
+    long ls = 0, row = 0;
+    for (long i = 0; i <= (long)pn; i++) {
+        if (i < (long)pn && pins[i] != '\n') continue;
+        long ln = i - ls;
+        if (ln > 0 && row++ > 0) {
+            char pkg[64], mirror[256], mf[4400];
+            if (pm_field(pins + ls, ln, 0, pkg, sizeof pkg) || pm_field(pins + ls, ln, 4, mirror, sizeof mirror)) die("pins-row");
+            if (!pm_list_has_dir(t, tn, mirror)) {
+                if (cx_fmt(mf, sizeof mf, "%s/build/ext-package-files/%s.tsv", root, pkg)) die("path");
+                size_t mn = 0;
+                char *m = cx_read(mf, &mn);
+                if (!m) die("pinned-manifest");
+                long ms = 0, mrow = 0;
+                for (long j = 0; j <= (long)mn; j++) {
+                    if (j < (long)mn && m[j] != '\n') continue;
+                    long ml = j - ms;
+                    if (ml > 0 && mrow++ > 0) {
+                        char rel[512], rp[800], full[4400];
+                        struct stat st;
+                        if (pm_field(m + ms, ml, 1, rel, sizeof rel) || cx_fmt(rp, sizeof rp, "%s/%s", mirror, rel)) die("pinned-row");
+                        join(full, sizeof full, root, rp);
+                        if (!lstat(full, &st)) {
+                            size_t z = strlen(rp);
+                            while (n + z + 2 > cap) { cap *= 2; b = (char *)realloc(b, cap); if (!b) die("pinned-oom"); }
+                            if (mm_copy(b + n, (long)(cap - n), rp, (long)z + 1)) die("pinned-copy");
+                            n += z + 1;
+                        }
+                    }
+                    ms = j + 1;
+                }
+                free(m);
+            }
+        }
+        ls = i + 1;
+    }
+    free(pins);
+    *out = b;
+    return n;
+}
+
 static void pm_load_tracked(void) {
     char *v[] = {
         "git", "ls-files", "-z", "--",
@@ -51,21 +124,20 @@ static void pm_load_tracked(void) {
         0
     };
     /* The std packages (cx/sys mem text core) are no longer tracked: tools/std-materialize.cx copies the
-       pinned, re-hashed files in (ignored by .gitignore).  List those too, so layer rows keep the same
-       inputs, and merge both lists in byte order, the order git ls-files gives. */
-    char *vi[] = {"git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--",
-                  "cx/sys", "cx/mem", "cx/text", "cx/core", 0};
-    np_result r = {0}, ri = {0};
+       pinned, re-hashed files in (ignored by .gitignore).  List exactly their manifest leaves too
+       (pm_pinned_list), so layer rows keep the same inputs, and merge both lists in byte order. */
+    np_result r = {0};
     if (np_run(v, root, 0, 20, &r, why, sizeof why) || r.rc) { np_free(&r); die("git-ls-files"); }
-    if (np_run(vi, root, 0, 20, &ri, why, sizeof why) || ri.rc) { np_free(&r); np_free(&ri); die("git-ls-files-std"); }
-    pm_tr_buf = (char *)malloc(r.outn + ri.outn + 1);
+    char *pl = 0;
+    size_t pn = pm_pinned_list(r.out ? r.out : "", r.outn, &pl);
+    pm_tr_buf = (char *)malloc(r.outn + pn + 1);
     if (!pm_tr_buf) die("tracked-oom");
-    if ((r.outn && mm_copy(pm_tr_buf, (long)(r.outn + ri.outn + 1), r.out, (long)r.outn)) ||
-        (ri.outn && mm_copy(pm_tr_buf + r.outn, (long)(ri.outn + 1), ri.out, (long)ri.outn))) die("tracked-copy");
-    size_t total = r.outn + ri.outn;
+    if ((r.outn && mm_copy(pm_tr_buf, (long)(r.outn + pn + 1), r.out, (long)r.outn)) ||
+        (pn && mm_copy(pm_tr_buf + r.outn, (long)(pn + 1), pl, (long)pn))) die("tracked-copy");
+    size_t total = r.outn + pn;
     pm_tr_buf[total] = 0;
     np_free(&r);
-    np_free(&ri);
+    free(pl);
     int cnt = 0;
     for (size_t at = 0; at < total;) {
         size_t z = strlen(pm_tr_buf + at);
