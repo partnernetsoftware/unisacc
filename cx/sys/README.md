@@ -43,6 +43,13 @@
 - 平台差异收在本层：`sy_*_os` 这类 static 助手里写 `#ifdef`（如 fs.cx 的 `sy_symlink_os`/`sy_exists_os`），公开接口无平台分支，上层不看 `_WIN32`/`__linux__`（主人范式「优雅简约」：平台差异进 L0 或表）。
 - 这是 L0（`cx/sys/` 在 cxraw 白名单），可直接用 libc；上层经 use 消费。
 
+`sys.ffi` 的 Linux GCC/Clang 路径需要目标平台的 libffi 开发包，包括编译时 `<ffi.h>` 与运行时同一套安装提供的 `libffi.so`。缺少动态库或所需符号时返回 `-2`，不猜测其他主版本的 ABI。`unisacc.com` 仍走自身原生桥；macOS 和 Windows 的 GCC/Clang 路径暂不提供 FFI。直接合同见 `std/sys/tests/check-ffi.cx`。
+
 ## 检查
 
 `tools/check-cx-sys.cx`（CHECK_CX_SYS PASS ok=108）、`tools/check-cx-sys-spawn.cx`、`tools/check-cx-sys-net.cx`、`tools/check-cx-sys-guard.cx`、`tools/check-cx-sys-ffi.cx`、`tools/check-cx-sys-fd.cx`。
+
+## 已知缺口:宿主构建与原生字节一致
+
+- 原生 unisacc 构建要求 std/sys 编出与 unisacc `cx/sys` 镜像相同的字节。当前编译器有三条限制:导出函数体内不能有 `#if`、导出函数体不能用本模块宏、隐式 prelude 扫描会读入被跳过的 `#if` 块里的 libc 名字。因此宿主专用代码只放在 static 助手层,跳过块里避免直接写 prelude 认识的 libc 名字(fs.cx 的 rename 用 token 拼接,env.cx 的 Windows 快照手写 NUL 跳过)。
+- time.cx:导出的 `sy_now_ms`、`sy_wall_s`、`sy_ts_ms`、`sy_sleep_ms` 保持镜像原样,用 `long` 运算。Windows 宿主(gcc_cx/clang_cx,32 位 long)上有两处溢出:`sy_ts_ms` 在两次读数相差约 2.1 秒以上时溢出;`sy_now_ms` 的宿主单调时钟从本进程首次读取起算,约 24.8 天进程运行后溢出。等 unisacc 编译器放宽上述限制后,恢复 int64 导出实现。

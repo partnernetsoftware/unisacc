@@ -1,6 +1,27 @@
 #pragma unisa module time
 #pragma unisa dock
 #pragma unisa use sys.env
+#ifndef __UNISA__
+/* L0 host-build shim (gcc_cx/clang_cx): the one normalization entry lives in
+   sys.syscall (sy_host_syscall6), which maps libc's -1/errno back to -errno.
+   The number handed in is already class-encoded by _UNISA_SC, so it is passed
+   through as-is and Darwin numbers are not encoded twice. */
+#if defined(__APPLE__)
+#define _UNISA_SC(nr) ((nr) | 0x2000000L)
+#else
+#define _UNISA_SC(nr) (nr)
+#endif
+#if !defined(_WIN32)
+static long sytime_host_sc6(long nr, long a0, long a1, long a2, long a3, long a4) {
+    long r;
+    errno = 0;
+    r = syscall(nr, a0, a1, a2, a3, a4);
+    if (r == -1 && errno) return -(long)errno;
+    return r;
+}
+#define __syscall6(nr, a, b, c, d, e) sytime_host_sc6((long)(nr), (long)(a), (long)(b), (long)(c), (long)(d), (long)(e))
+#endif
+#endif
 /* L0 sys/time: clocks, local-time text, sleeping and file times (plans/cx-layers.md).
    L0 exception (agreed for cx/sys/ only): <time.h>, <poll.h> and <sys/time.h>
    are not in the implicit prelude, and the carried headers already hold the
@@ -9,9 +30,47 @@
    of copying that code or adding them to every unit's prelude. Upper layers
    see only the sy_* below.
    Other time and file-time operations retain their carried-header paths. */
+#if !defined(_WIN32) || defined(__UNISA__)
 #include <poll.h>
+#endif
 #include <sys/time.h>
 #include <time.h>
+
+#if defined(_WIN32) && !defined(__UNISA__)
+/* Native Windows host build (gcc_cx/clang_cx): no carried clock_gettime or
+   localtime_r. The exported bodies below stay the mirror's, so these static
+   adapters take those names. CLOCK_MONOTONIC counts from the first reading
+   in this process, which keeps sy_now_ms in a 32-bit long for about 24.8
+   days of process run time (known gap, see README). */
+static int syt_clock_get(int id, struct timespec *t) {
+    static LONGLONG origin;
+    static int have_origin;
+    if (id == CLOCK_MONOTONIC) {
+        LARGE_INTEGER count, freq;
+        if (!QueryPerformanceCounter(&count) || !QueryPerformanceFrequency(&freq)) {
+            errno = EIO;
+            return -1;
+        }
+        if (!have_origin) { origin = count.QuadPart; have_origin = 1; }
+        LONGLONG c = count.QuadPart - origin;
+        t->tv_sec = c / freq.QuadPart;
+        t->tv_nsec = (long)((c % freq.QuadPart) * 1000000000LL / freq.QuadPart);
+    } else {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        int64_t ticks = (int64_t)(((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000LL;
+        t->tv_sec = ticks / 10000000LL;
+        t->tv_nsec = (long)((ticks % 10000000LL) * 100);
+        if (t->tv_nsec < 0) { t->tv_sec--; t->tv_nsec += 1000000000L; }
+    }
+    return 0;
+}
+static struct tm *syt_local_win(const time_t *t, struct tm *tm) {
+    return localtime_s(tm, t) == 0 ? tm : 0;
+}
+#define clock_gettime(id, t) syt_clock_get((id), (t))
+#define localtime_r(t, tm) syt_local_win((t), (tm))
+#endif
 
 /* Monotonic milliseconds from an arbitrary origin. On macOS the carried
    CLOCK_MONOTONIC uses libSystem clock_gettime, not the wall clock.
@@ -82,6 +141,7 @@ int sy_local_fmt(char *out, int cap, const char *fmt, long sec) {
    over-long digit string cannot wrap into a valid pid; omitted/foreign pid or
    a pid with extra characters = off).  Armed: every poll below naps 5 ms (or
    the requested time when shorter) and returns EINTR. */
+#if !defined(_WIN32) || defined(__UNISA__)
 static int syt_inject_eintr(void) {
 #ifdef _WIN32
     return 0;
@@ -115,12 +175,16 @@ static int syt_poll(struct pollfd *fds, unsigned long n, int ms) {
     return poll(fds, n, ms);
 #endif
 }
+#endif
 
 /* Windows has no poll: a nap is the carried nanosleep (Sleep), and there is no
    readiness wait for an fd. Elsewhere both are poll. The exported functions have
    no #if. */
 static int syt_nap(int ms) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__UNISA__)
+    Sleep((DWORD)ms);
+    return 0;
+#elif defined(_WIN32)
     struct timespec q;
     q.tv_sec = ms / 1000; q.tv_nsec = (long)(ms % 1000) * 1000000L;
     return nanosleep(&q, NULL);
@@ -213,11 +277,22 @@ static int syt_utimes_os(const char *path, long sec) {
 #endif
 }
 
-/* Windows has no utimes. Query the path with GetFileAttributesExA so a missing
-   path still returns -ENOENT, then set both times with SetFileTime. The
-   exported function has no #if. */
+/* Windows sets access and modification times through the same file handle. */
 static int syt_set_mtime(const char *path, long sec) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__UNISA__)
+    HANDLE file = CreateFileA(path, FILE_WRITE_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if (file == INVALID_HANDLE_VALUE) return -_ux_errno();
+    uint64_t ticks = (uint64_t)((int64_t)sec * 10000000LL + 116444736000000000LL);
+    FILETIME ft = {(DWORD)ticks, (DWORD)(ticks >> 32)};
+    if (!SetFileTime(file, 0, &ft, &ft)) {
+        int err = _ux_errno();
+        CloseHandle(file);
+        return -err;
+    }
+    return CloseHandle(file) ? 0 : -_ux_errno();
+#elif defined(_WIN32)
     static __u_word attr_fn, create_fn, set_fn, close_fn;
     unsigned int attr[9], ft[2];
     __u_word ticks, handle, a[10];
