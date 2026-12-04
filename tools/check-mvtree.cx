@@ -1,0 +1,114 @@
+/* tools/check-mvtree.cx -- cxlib.mvtree (devsvc mvtree) contracts on a private git fixture.
+ *   sh ./unisacc.com tools/check-mvtree.cx --     (last line CHECK_MVTREE<TAB>failed=N)
+ * Fixture $TMPDIR/check-mvtree-<pid>: map with cx/lib -> src/lib; references in a handwritten file, a generated
+ * output (derive manifest and merge-classes), release/evidence (historical), alias spellings, a binary file
+ * (unclassified), archive/ (excluded), a boundary non-match (ucx/lib, cx/libx) and a src/lib -> ../cx/lib symlink.
+ * Object equivalence: app/main.cx using `lib.foo` is compiled with the installed product (UNISACC_COM or the
+ * repo unisacc.com) before and after moving cx/lib to src/lib with only the cxroot row changed; sha256 must match. */
+#pragma cx use cxlib.mvtree
+#pragma cx use sys.fs
+#pragma cx use sys.fd
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sys.sha
+
+static int failed;
+static char root[512], outp[600];
+static char got[1 << 16];
+
+static void ck(int ok, const char *n) {
+    printf("%s\tcheck-mvtree.%s\n", ok ? "PASS" : "FAIL", n);
+    if (!ok) failed++;
+}
+static int sh(const char *cmd) {
+    char *v[4]; sy_spawn_t sp; sy_exit_t xs;
+    v[0] = "sh"; v[1] = "-c"; v[2] = (char *)cmd; v[3] = 0;
+    sy_spawn_init(&sp); sp.argv = v; sp.deadline_ms = 60000; sp.out_fd = SY_STDIO_NULL; sp.err_fd = SY_STDIO_NULL;
+    if (sy_proc_run(&sp, &xs) || xs.timed_out) return -1;
+    return sy_exit_code(&xs);
+}
+static int has(const char *s) { return strstr(got, s) != 0; }
+static int run(char **argv) {
+    int argc = 0, rc, saved; int64_t n = 0; unsigned char *b = 0;
+    while (argv[argc]) argc++;
+    fflush(stdout); saved = sy_dup(1); sy_unlink(outp);
+    { int fd = sy_open_new(outp, 0600); sy_dup2(fd, 1); sy_close(fd); }
+    rc = mt_main(root, argc, argv);
+    fflush(stdout); sy_dup2(saved, 1); sy_close(saved);
+    got[0] = 0;
+    if (sy_read_file(outp, &b, &n, sizeof got - 1) == 0 && b) { int64_t q; for (q = 0; q < n; q++) got[q] = (char)b[q]; got[n] = 0; free(b); }
+    return rc;
+}
+#define R(...) run((char *[]){ __VA_ARGS__, 0 })
+static int sha_of(const char *p, char *hex) {
+    unsigned char *b = 0; int64_t n = 0; int r;
+    if (sy_read_file(p, &b, &n, 64L << 20) || !b) return -1;
+    r = sy_sha256_hex(b, (long)n, hex); free(b); return r;
+}
+
+int main(void) {
+    const char *t = sy_env("TMPDIR"), *prod = sy_env("UNISACC_COM"); char cmd[3000], cwd[1024], pp[1100], h1[65], h2[65], o1[700], o2[700];
+    int rc;
+    h1[0] = 0; h2[0] = 0;
+    if (!t || !t[0]) t = "/tmp";
+    if (sy_cwd(cwd, sizeof cwd) < 0) return 2;
+    if (!prod || !prod[0]) { (void)cx_fmt(pp, sizeof pp, "%s/unisacc.com", cwd); prod = pp; }
+    (void)cx_fmt(root, sizeof root, "%s/check-mvtree-%d-%ld", t, (int)sy_pid(), (long)sy_now_ms());
+    (void)cx_fmt(outp, sizeof outp, "%s.out", root);
+    (void)cx_fmt(cmd, sizeof cmd,
+        "mkdir -p '%s/cx/lib' '%s/src' '%s/build' '%s/exec/facts' '%s/release/evidence/v1' '%s/archive' '%s/app' '%s/tools' && cd '%s' && git init -q . && "
+        "printf '# m\\nM\\tcx/lib\\tsrc/lib\\n' > build/mvtree-map.tsv && "
+        "printf 'CXROOT1\\nR\\tlib\\tcx/lib\\n' > cxroot.tsv && "
+        "printf '#pragma cx module foo\\nint foo_add(int a, int b) { return a + b; }\\n' > cx/lib/foo.cx && "
+        "printf '#pragma cx use lib.foo\\nint main(void) { return foo_add(1, 2) == 3 ? 0 : 1; }\\n' > app/main.cx && "
+        "printf 'see cx/lib/foo.cx and ../cx/lib\\nnot ucx/lib nor cx/libx\\n' > tools/hand.cx && "
+        "printf '# h\\nname\\tgen\\tc\\tw\\tbuild/gen.tsv build/gdir/\\ti\\t1\\t30\\tintegrator\\n' > exec/facts/derive.tsv && "
+        "printf 'build/mc.tsv\\tgenerated\\tderive\\tn\\n' > build/merge-classes.tsv && "
+        "printf 'cx/lib/foo.cx\\ncx/lib\\n' > build/gen.tsv && mkdir -p build/gdir && printf 'cx/lib\\n' > build/gdir/a.tsv && printf 'x cx/lib\\n' > build/mc.tsv && "
+        "printf 'cx/lib src/compiler/x.cx\\n' > release/evidence/v1/e.tsv && "
+        "printf 'a src/driver/drive.cx b src/sys/fs.cx c src/compilerx\\n' > tools/al.txt && "
+        "printf 'cx/lib\\000\\n' > tools/bin.dat && printf 'cx/lib\\n' > archive/old.cx && "
+        "ln -s ../cx/lib src/lib && git add -A",
+        root, root, root, root, root, root, root, root, root);
+    rc = sh(cmd);
+    ck(rc == 0, "fixture");
+    rc = R("--plan", "--list");
+    ck(has("MVTREE_MAP\tcx/lib\tsrc/lib\n"), "map-row");
+    ck(has("MVTREE_REF\thandwritten\ttools/hand.cx\t2\n"), "handwritten-boundary");
+    ck(has("MVTREE_REF\tgenerated\tbuild/gen.tsv\t2\n") && has("MVTREE_REF\tgenerated\tbuild/gdir/a.tsv\t1\n") && has("MVTREE_REF\tgenerated\tbuild/mc.tsv\t1\n"), "generated");
+    ck(has("MVTREE_REF\thistorical\trelease/evidence/v1/e.tsv\t2\n"), "historical-wins-over-alias");
+    ck(has("MVTREE_REF\talias\ttools/al.txt\t2\n"), "alias");
+    ck(has("MVTREE_REF\tunclassified\ttools/bin.dat\t1\n"), "binary-unclassified");
+    ck(!has("archive/old.cx"), "archive-excluded");
+    ck(has("MVTREE_SYMLINK\tsrc/lib\t../cx/lib\n"), "symlink");
+    ck(has("MVTREE_CLASS\tgenerated\trefs=4\tfiles=3\n") && has("MVTREE_CLASS\thandwritten\trefs=4\tfiles=3\n") /* hand.cx 2 + cxroot.tsv 1 + mvtree-map.tsv 1 */ &&
+       has("MVTREE_CLASS\thistorical\trefs=2\tfiles=1\n") && has("MVTREE_CLASS\talias\trefs=2\tfiles=1\n") &&
+       has("MVTREE_CLASS\tunclassified\trefs=1\tfiles=1\n"), "class-counts");
+    ck(rc == 1 && has("unclassified=1\tsymlinks=1\t"), "unclassified-rc1");
+    (void)cx_fmt(cmd, sizeof cmd, "cd '%s' && printf 'clean\\n' > tools/bin.dat", root);
+    ck(sh(cmd) == 0, "drop-binary");
+    rc = R("--plan");
+    ck(rc == 0 && has("unclassified=0\t") && !has("MVTREE_REF\t"), "clean-rc0");
+    rc = R("--apply");
+    ck(rc == 2 && has("MVTREE_REFUSE\treason=apply-not-implemented"), "apply-refused");
+    rc = R("--plan", "--map", "/nonexistent/map.tsv");
+    ck(rc == 2 && has("reason=map-unreadable"), "map-missing-rc2");
+    rc = R("--bogus");
+    ck(rc == 2, "bad-arg-rc2");
+    /* pure relocation object equivalence with the installed product */
+    (void)cx_fmt(o1, sizeof o1, "%s/before.o", root); (void)cx_fmt(o2, sizeof o2, "%s/after.o", root);
+    (void)cx_fmt(cmd, sizeof cmd, "cd '%s' && sh '%s' app/main.cx -c -o '%s'", root, prod, o1);
+    rc = sh(cmd);
+    ck(rc == 0 && sha_of(o1, h1) == 0, "compile-before");
+    (void)cx_fmt(cmd, sizeof cmd, "cd '%s' && unlink src/lib && mv cx/lib src/lib && printf 'CXROOT1\\nR\\tlib\\tsrc/lib\\n' > cxroot.tsv && sh '%s' app/main.cx -c -o '%s'", root, prod, o2);
+    rc = sh(cmd);
+    ck(rc == 0 && sha_of(o2, h2) == 0, "compile-after");
+    ck(h1[0] && !strcmp(h1, h2), "object-sha-equal");
+    printf("MVTREE_OBJ\tbefore=%.16s\tafter=%.16s\n", h1, h2);
+    (void)cx_fmt(cmd, sizeof cmd, "find '%s' -delete; find '%s' -delete", root, outp);
+    sh(cmd);
+    printf("CHECK_MVTREE\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}

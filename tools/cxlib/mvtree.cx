@@ -1,0 +1,166 @@
+/* tools/cxlib/mvtree.cx -- devsvc mvtree: plan (and later apply) the v0.1.21 pure relocation of cx/* trees into src/.
+ *   mt_main(root, argc, argv)   argv = --plan [--map FILE] [--list] | --apply ...
+ *   map: build/mvtree-map.tsv rows M<TAB>src<TAB>dst (src/dst relative to root).
+ *   --plan: read only. Scans git ls-files (cached + others, not ignored) minus archive/, and classifies every
+ *     path reference into four classes:
+ *       historical  -- any reference inside release/evidence/ (frozen, never rewritten)
+ *       alias       -- `src/(compiler|driver|runtime|core|sys|text)/` spellings outside historical files
+ *       generated   -- map-src references in derived outputs (exec/facts/derive.tsv outputs column,
+ *                      build/merge-classes.tsv rows of class generated, and kernel/)
+ *       handwritten -- map-src references in any other text file
+ *     References in binary (NUL in the first 8 KiB) or unreadable files are unclassified.
+ *     Symlinks under src/ whose target is ../<map src> are listed as MVTREE_SYMLINK (to delete at apply).
+ *     A reference is SRC preceded by a byte outside [A-Za-z0-9_.-] (or line start) and followed by `/` or a byte
+ *     outside [A-Za-z0-9_.-].
+ *   output: MVTREE_MAP, MVTREE_CLASS class refs= files=, optional MVTREE_REF lines (--list), last line
+ *     MVTREE_PLAN files= refs= historical= alias= generated= handwritten= unclassified= symlinks= ms=
+ *   rc: 0 plan complete with unclassified=0; 1 unclassified>0; 2 usage, map or git error; --apply is refused rc 2
+ *     (MVTREE_REFUSE reason=apply-not-implemented) until the next unit implements it. */
+#pragma cx module mvtree
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.env
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+
+#define MT_MAXM 16
+#define MT_MAXG 256
+typedef struct { char src[256], dst[256]; } mt_row;
+static mt_row mt_map[MT_MAXM];
+static int mt_nm;
+static char mt_gen[MT_MAXG][256];
+static int mt_ng;
+
+static int mt_wb(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'; }
+static int mt_pre(const char *s, const char *p) { long n = (long)strlen(p); return !strncmp(s, p, n); }
+
+static int mt_read(const char *root, const char *rel, unsigned char **b, int64_t *n) {
+    char p[4400]; if (cx_fmt(p, sizeof p, "%s/%s", root, rel)) return -1;
+    return sy_read_file(p, b, n, 64L << 20);
+}
+/* split a TSV line in place into up to cap fields */
+static int mt_fields(char *s, char **f, int cap) {
+    int k = 0; f[k++] = s;
+    for (; *s; s++) if (*s == '\t') { *s = 0; if (k < cap) f[k++] = s + 1; }
+    return k;
+}
+static void mt_gen_add(const char *p) {
+    if (mt_ng < MT_MAXG && p[0] && strlen(p) < 255) { cx_fmt(mt_gen[mt_ng], 256, "%s", p); mt_ng++; }
+}
+static int mt_load(const char *root, const char *mapp) {
+    unsigned char *b = 0; int64_t n = 0; long i, ls; char line[4096], *f[12];
+    mt_nm = 0; mt_ng = 0;
+    if (sy_read_file(mapp, &b, &n, 1 << 20) || !b) { printf("MVTREE_REFUSE\treason=map-unreadable\tpath=%s\n", mapp); return 2; }
+    for (i = 0, ls = 0; i <= n; i++) if (i == n || b[i] == '\n') {
+        long ln = i - ls; if (ln > 0 && ln < 4000) { (void)mm_copy(line, sizeof line, b + ls, ln); line[ln] = 0;
+            if (line[0] == 'M' && line[1] == '\t' && mt_fields(line, f, 12) == 3 && mt_nm < MT_MAXM && f[1][0] && f[2][0]) {
+                cx_fmt(mt_map[mt_nm].src, 256, "%s", f[1]); cx_fmt(mt_map[mt_nm].dst, 256, "%s", f[2]); mt_nm++; }
+            else if (line[0] && line[0] != '#') { mm_free(b); printf("MVTREE_REFUSE\treason=map-bad-row\tline=%s\n", line); return 2; } }
+        ls = i + 1; }
+    mm_free(b);
+    if (!mt_nm) { printf("MVTREE_REFUSE\treason=map-empty\n"); return 2; }
+    /* generated outputs: derive manifest outputs column, merge-classes generated rows; both optional */
+    if (!mt_read(root, "exec/facts/derive.tsv", &b, &n) && b) {
+        for (i = 0, ls = 0; i <= n; i++) if (i == n || b[i] == '\n') {
+            long ln = i - ls; if (ln > 0 && ln < 4000 && b[ls] != '#') { int k; (void)mm_copy(line, sizeof line, b + ls, ln); line[ln] = 0; k = mt_fields(line, f, 12);
+                if (k >= 5) { char *s = f[4], *t; while (*s) { t = s; while (*t && *t != ' ') t++; { char c = *t; *t = 0; mt_gen_add(s); *t = c; } s = *t ? t + 1 : t; } } }
+            ls = i + 1; }
+        mm_free(b); b = 0; }
+    if (!mt_read(root, "build/merge-classes.tsv", &b, &n) && b) {
+        for (i = 0, ls = 0; i <= n; i++) if (i == n || b[i] == '\n') {
+            long ln = i - ls; if (ln > 0 && ln < 4000 && b[ls] != '#') { (void)mm_copy(line, sizeof line, b + ls, ln); line[ln] = 0;
+                if (mt_fields(line, f, 12) >= 2 && !strcmp(f[1], "generated")) mt_gen_add(f[0]); }
+            ls = i + 1; }
+        mm_free(b); b = 0; }
+    mt_gen_add("kernel/");
+    return 0;
+}
+static int mt_is_gen(const char *p) {
+    int i; for (i = 0; i < mt_ng; i++) { long l = (long)strlen(mt_gen[i]);
+        if (mt_gen[i][l - 1] == '/' ? !strncmp(p, mt_gen[i], l) : !strcmp(p, mt_gen[i])) return 1; }
+    return 0;
+}
+static const char *mt_alias[] = {"src/compiler/", "src/driver/", "src/runtime/", "src/core/", "src/sys/", "src/text/", 0};
+/* count references in b[0..n): *al alias hits, *mr map-src hits */
+static void mt_count(const unsigned char *b, long n, long *al, long *mr) {
+    long i; int k;
+    *al = 0; *mr = 0;
+    for (i = 0; i < n; i++) {
+        if (i > 0 && mt_wb(b[i - 1])) continue;
+        if (b[i] == 's') for (k = 0; mt_alias[k]; k++) { long l = (long)strlen(mt_alias[k]); if (i + l <= n && !memcmp(b + i, mt_alias[k], l)) { (*al)++; break; } }
+        for (k = 0; k < mt_nm; k++) { long l = (long)strlen(mt_map[k].src);
+            if (b[i] == (unsigned char)mt_map[k].src[0] && i + l <= n && !memcmp(b + i, mt_map[k].src, l) && (i + l == n || b[i + l] == '/' || !mt_wb(b[i + l]))) { (*mr)++; break; } }
+    }
+}
+
+static int mt_plan(const char *root, const char *mapp, int list) {
+    long t0 = sy_now_ms(), pos, files = 0, c_hist = 0, c_al = 0, c_gen = 0, c_hand = 0, c_unc = 0, c_sym = 0;
+    long f_hist = 0, f_al = 0, f_gen = 0, f_hand = 0, f_unc = 0;
+    char lst[600], rootarg[4096]; int lfd, r, i; sy_spawn_t sp; sy_exit_t xs; char *v[10]; unsigned char *o = 0; int64_t on = 0;
+    if ((r = mt_load(root, mapp))) return r;
+    for (i = 0; i < mt_nm; i++) printf("MVTREE_MAP\t%s\t%s\n", mt_map[i].src, mt_map[i].dst);
+    { const char *t = sy_env("TMPDIR"); if (!t || !t[0]) t = "/tmp"; if (cx_fmt(lst, sizeof lst, "%s/mvtree-ls-%ld", t, (long)sy_pid())) return 2; }
+    sy_unlink(lst); lfd = sy_open_new(lst, 0600);
+    if (lfd < 0 || cx_fmt(rootarg, sizeof rootarg, "%s", root)) { printf("MVTREE_REFUSE\treason=tmp-unwritable\n"); return 2; }
+    v[0] = "git"; v[1] = "-C"; v[2] = rootarg; v[3] = "ls-files"; v[4] = "-z"; v[5] = "--cached"; v[6] = "--others"; v[7] = "--exclude-standard"; v[8] = 0;
+    sy_spawn_init(&sp); sp.argv = v; sp.deadline_ms = 30000; sp.out_fd = lfd;
+    r = sy_proc_run(&sp, &xs); sy_close(lfd);
+    if (r || xs.timed_out || sy_exit_code(&xs) != 0 || sy_read_file(lst, &o, &on, 64L << 20) || !o) { sy_unlink(lst); printf("MVTREE_REFUSE\treason=git-ls-files\n"); return 2; }
+    sy_unlink(lst);
+    for (pos = 0; pos < on; ) {
+        long ps = pos, pe = pos, al = 0, mr = 0, lim8; char path[4096], full[4400]; unsigned char *b = 0; int64_t bn = 0; int bin = 0; sy_stat_t st;
+        while (pe < on && o[pe]) pe++;
+        pos = pe + 1;
+        if (pe - ps <= 0 || pe - ps >= 4000) continue;
+        (void)mm_copy(path, sizeof path, o + ps, pe - ps); path[pe - ps] = 0;
+        if (mt_pre(path, "archive/")) continue;
+        if (cx_fmt(full, sizeof full, "%s/%s", root, path)) continue;
+        if (sy_lstat(full, &st) == 0 && st.kind == 'l') {
+            char tg[4096]; long tl = sy_readlink(full, tg, sizeof tg - 1);
+            if (tl > 0) { tg[tl] = 0;
+                if (mt_pre(path, "src/")) for (i = 0; i < mt_nm; i++) { char want[300]; cx_fmt(want, sizeof want, "../%s", mt_map[i].src);
+                    if (!strcmp(tg, want)) { c_sym++; printf("MVTREE_SYMLINK\t%s\t%s\n", path, tg); break; } } }
+            continue;
+        }
+        if (sy_lstat(full, &st) == 0 && st.kind != 'f') continue;   /* gitlinks / dirs */
+        files++;
+        if (sy_read_file(full, &b, &bn, 64L << 20) || !b) {
+            if (sy_exists(full) == 0) continue;   /* deleted in the worktree: no text to classify */
+            c_unc++; f_unc++; printf("MVTREE_REF\tunclassified\t%s\tunreadable\n", path); continue; }
+        mt_count(b, (long)bn, &al, &mr);
+        lim8 = bn < 8192 ? (long)bn : 8192;
+        for (i = 0; i < lim8; i++) if (!b[i]) { bin = 1; break; }
+        mm_free(b);
+        if (!al && !mr) continue;
+        if (bin) { c_unc += al + mr; f_unc++; printf("MVTREE_REF\tunclassified\t%s\t%ld\n", path, al + mr); continue; }
+        if (mt_pre(path, "release/evidence/")) { c_hist += al + mr; f_hist++; if (list) printf("MVTREE_REF\thistorical\t%s\t%ld\n", path, al + mr); continue; }
+        if (al) { c_al += al; f_al++; if (list) printf("MVTREE_REF\talias\t%s\t%ld\n", path, al); }
+        if (mr) { if (mt_is_gen(path)) { c_gen += mr; f_gen++; if (list) printf("MVTREE_REF\tgenerated\t%s\t%ld\n", path, mr); }
+                  else { c_hand += mr; f_hand++; if (list) printf("MVTREE_REF\thandwritten\t%s\t%ld\n", path, mr); } }
+    }
+    mm_free(o);
+    printf("MVTREE_CLASS\tgenerated\trefs=%ld\tfiles=%ld\n", c_gen, f_gen);
+    printf("MVTREE_CLASS\thandwritten\trefs=%ld\tfiles=%ld\n", c_hand, f_hand);
+    printf("MVTREE_CLASS\thistorical\trefs=%ld\tfiles=%ld\n", c_hist, f_hist);
+    printf("MVTREE_CLASS\talias\trefs=%ld\tfiles=%ld\n", c_al, f_al);
+    printf("MVTREE_CLASS\tunclassified\trefs=%ld\tfiles=%ld\n", c_unc, f_unc);
+    printf("MVTREE_PLAN\tfiles=%ld\trefs=%ld\thistorical=%ld\talias=%ld\tgenerated=%ld\thandwritten=%ld\tunclassified=%ld\tsymlinks=%ld\tms=%ld\n",
+           files, c_hist + c_al + c_gen + c_hand + c_unc, c_hist, c_al, c_gen, c_hand, c_unc, c_sym, sy_now_ms() - t0);
+    return c_unc ? 1 : 0;
+}
+
+int mt_main(const char *root, int argc, char **argv) {
+    const char *mapp = 0; char md[4400]; int plan = 0, apply = 0, list = 0, i;
+    for (i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--plan")) plan = 1;
+        else if (!strcmp(argv[i], "--apply")) apply = 1;
+        else if (!strcmp(argv[i], "--list")) list = 1;
+        else if (!strcmp(argv[i], "--map") && i + 1 < argc) mapp = argv[++i];
+        else { printf("MVTREE_REFUSE\treason=bad-argument\targ=%s\nusage: devsvc mvtree --plan [--map FILE] [--list] | --apply\n", argv[i]); return 2; }
+    }
+    if (plan + apply != 1) { printf("usage: devsvc mvtree --plan [--map FILE] [--list] | --apply\n"); return 2; }
+    if (apply) { printf("MVTREE_REFUSE\treason=apply-not-implemented\tnext=U-MV1\n"); return 2; }
+    if (!mapp) { if (cx_fmt(md, sizeof md, "%s/build/mvtree-map.tsv", root)) return 2; mapp = md; }
+    return mt_plan(root, mapp, list);
+}
