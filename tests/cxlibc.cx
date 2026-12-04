@@ -187,11 +187,57 @@ static int at_repo_root(void) {
     return ok;
 }
 
+/* the unisacc checkout that owns bound/unisacc.com/symindex: UNISACC_ROOT, else the script's own
+   checkout (tests/cxlibc.cx -> two levels up), else the cwd, else ~/repos/unisacc.  A cross-repo
+   run passes UNISACC_ROOT or an absolute script path; neither bound nor unisacc.com need be in cwd. */
+static char uni_root[4096];
+static void strip_comp(char *p) {
+    long n = tx_len(p, 4095);
+    while (n > 0 && p[n - 1] == '/') n--;
+    while (n > 0 && p[n - 1] != '/') n--;
+    if (n > 0) n--;
+    p[n] = 0;
+}
+static const char *uni_root_dir(const char *argv0) {
+    const char *env = sy_env_or("UNISACC_ROOT", ""), *home = sy_env_or("HOME", ".");
+    char cand[4096], probe[4400];
+    if (*env) { if (cx_fmt(uni_root, sizeof uni_root, "%s", env)) uni_root[0] = 0; return uni_root; }
+    if (argv0 && *argv0 && cx_fmt(cand, sizeof cand, "%s", argv0) == 0) {
+        strip_comp(cand); strip_comp(cand);
+        if (*cand && !cx_fmt(probe, sizeof probe, "%s/unisacc.com", cand) && sy_exists(probe) == 1) {
+            cx_fmt(uni_root, sizeof uni_root, "%s", cand); return uni_root;
+        }
+    }
+    if (sy_exists("./unisacc.com") == 1) { cx_fmt(uni_root, sizeof uni_root, "."); return uni_root; }
+    if (!cx_fmt(cand, sizeof cand, "%s/repos/unisacc", home) &&
+        !cx_fmt(probe, sizeof probe, "%s/unisacc.com", cand) && sy_exists(probe) == 1) {
+        cx_fmt(uni_root, sizeof uni_root, "%s", cand); return uni_root;
+    }
+    cx_fmt(uni_root, sizeof uni_root, "%s", *env ? env : ".");
+    return uni_root;
+}
+
 /* the EXTERNAL rows of tools/symindex.cx external --tracked: path -> libc + host */
 static int load_external(void) {
-    char *v[] = {"./tools/bound", "50", "sh", "./unisacc.com", "tools/symindex.cx", "--", "external", "--tracked", 0};
-    long n, i = 0; int rc, summary = 0; char *o = run(v, &n, &rc);
-    if (!o || rc != 0) { sy_eprintf("cxlibc: ERROR: symindex external rc %d\n%s", rc, o ? o : ""); return -1; }
+    char bnd[4200], com[4200], sym[4200];
+    char *v[] = {bnd, "50", "sh", com, sym, "--", "external", "--tracked", 0};
+    long n, i = 0; int rc, summary = 0; char *o;
+    if (cx_fmt(bnd, sizeof bnd, "%s/tools/bound", uni_root) ||
+        cx_fmt(com, sizeof com, "%s/unisacc.com", uni_root) ||
+        cx_fmt(sym, sizeof sym, "%s/tools/symindex.cx", uni_root)) {
+        sy_eprintf("cxlibc: ERROR: unisacc path too long under %s\n", uni_root); return -1;
+    }
+    if (sy_exists("include/cx-flat.h") != 1) {
+        sy_eprintf("cxlibc: ERROR: cwd repo has no include/cx-flat.h; symindex classifies against the local prelude,"
+                   " so run this check from the unisacc repo root (UNISACC_ROOT=%s only supplies its tools)\n", uni_root);
+        return -1;
+    }
+    o = run(v, &n, &rc);
+    if (!o || rc != 0) {
+        if (sy_exists(bnd) != 1)
+            sy_eprintf("cxlibc: ERROR: %s is not built under UNISACC_ROOT=%s (build the unisacc tools first)\n", bnd, uni_root);
+        sy_eprintf("cxlibc: ERROR: symindex external rc %d\n%s", rc, o ? o : ""); return -1;
+    }
     while (i < n) {
         long e = tx_chr(o + i, n - i, '\n'), ln = e < 0 ? n - i : e; char *l = o + i, *f[6]; int k = 0; long q;
         l[ln] = 0;
@@ -213,11 +259,15 @@ static int load_external(void) {
 }
 
 static int check_stdio_copies_gate(void) {
-    char *v[] = {"./tools/bound", "50", "sh", "./unisacc.com", "tools/check-stdio-copies.cx", "--", 0};
+    char bnd[4200], com[4200], chk[4200], probe[4400];
+    char *v[] = {bnd, "50", "sh", com, chk, "--", 0};
     int rc = -1, ok = 0;
     long n = 0, i = 0;
     char *o;
-    if (sy_exists("tools/check-stdio-copies.cx") != 1) return 0;
+    if (cx_fmt(bnd, sizeof bnd, "%s/tools/bound", uni_root) ||
+        cx_fmt(com, sizeof com, "%s/unisacc.com", uni_root) ||
+        cx_fmt(chk, sizeof chk, "%s/tools/check-stdio-copies.cx", uni_root)) return 0;
+    if (cx_fmt(probe, sizeof probe, "%s/tools/check-stdio-copies.cx", uni_root) || sy_exists(probe) != 1) return 0;
     o = run(v, &n, &rc);
     while (o && i < n) {
         long e = tx_chr(o + i, n - i, '\n'), ln = e < 0 ? n - i : e;
@@ -249,6 +299,7 @@ int main(int argc, char **argv) {
     char *list; Buf out = {0, 0, 0};
     char *gv[] = {"git", "ls-files", "-s", "-z", "--", "*.cx", ":(exclude)archive/", ":(exclude)ujs/", 0};
     int scoped = argc >= 4 && tx_eqz(argv[1], "--check") && tx_eqz(argv[2], "--files");
+    uni_root_dir(argv[0]);
     if (!scoped && (argc != 2 || (!tx_eqz(argv[1], "--check") && !tx_eqz(argv[1], "--write") && !tx_eqz(argv[1], "--init")))) {
         sy_eprintf("usage: cxlibc.cx --check [--files PATH...] | --write | --init\n"); return 2;
     }
