@@ -446,6 +446,7 @@ static int postfix(void) {
             mov_rcx_rax(&E); if (e != 1) imul_rcx_imm(&E, e);
             pop_rax(&E); b3(&E, 0x48, 0x01, 0xC8);
             t = ty_deref(t); E.lv = 1; t_arrsz = -1;
+            if (ty_kind(t) == TK_ARR) { t_arrsz = ty_size(t); t = tptr(ty_base(t)); E.lv = 0; } /* a row decays to its first element's address */
         } else if (lex_is_p(&E, "++") || lex_is_p(&E, "--")) {
             int up = lex_is_p(&E, "++"); long d;
             if (!E.lv) e_rej("syntax", "postfix on non-lvalue");
@@ -661,6 +662,17 @@ static long init_count(void) {
     E.p = st; E.ts = st; E.line = sl; lex_nx(&E);
     return n;
 }
+/* after the first dimension's `]`: an optional second `[N]` makes the element a row type of N elements
+ * (a[M][N] is M rows); a third dimension is still rejected */
+static int dim2(int t) {
+    if (lex_is_p(&E, "[")) {
+        long d; lex_nx(&E); d = cx_bin(0); lex_need(&E, "]");
+        if (d <= 0) e_rej("unsupported-decl", "array of unknown size");
+        t = ty_array(t, (int)d); if (t < 0) e_rej("capacity", "type table");
+        if (lex_is_p(&E, "[")) e_rej("unsupported-decl", "multi-dimensional array");
+    }
+    return t;
+}
 static void decl_local(void) {
     int sz, base;
     t_istd = 0; base = base_ty(&sz);
@@ -678,7 +690,7 @@ static void decl_local(void) {
             lex_nx(&E);
             if (lex_is_p(&E, "]")) cnt = -1; else cnt = cx_bin(0);
             lex_need(&E, "]"); arr = 1;
-            if (lex_is_p(&E, "[")) e_rej("unsupported-decl", "multi-dimensional array");
+            if (cnt >= 0) t = dim2(t); else if (lex_is_p(&E, "[")) e_rej("unsupported-decl", "multi-dimensional array");
             if (cnt < 0) { /* unsized: the element count comes from the brace list */
                 if (!lex_is_p(&E, "=")) e_rej("unsupported-decl", "array of unknown size");
                 { long sp = E.ts; int sl = E.line; lex_nx(&E); if (!lex_is_p(&E, "{")) e_rej("unsupported-decl", "array initialiser"); cnt = init_count(); E.p = sp; E.ts = sp; E.line = sl; lex_nx(&E); }
@@ -690,7 +702,7 @@ static void decl_local(void) {
         if (lex_is_p(&E, "=")) {
             if (arr) { /* brace list of scalars/pointers: element i at base + i * size; the rest is zero */
                 long i = 0, es = ty_size(t);
-                if (ty_isrec(t)) e_rej("unsupported-decl", "array initialiser");
+                if (ty_isrec(t) || ty_kind(t) == TK_ARR) e_rej("unsupported-decl", "array initialiser");
                 lex_nx(&E);
                 if (!lex_is_p(&E, "{")) e_rej("unsupported-decl", "array initialiser");
                 lex_nx(&E);
@@ -808,7 +820,7 @@ static void top(void) {
                 if (E.tk != 'i') e_rej("syntax", "expected parameter name");
                 name_of(g_l[E.nl].name); lex_nx(&E);
                 }
-                if (lex_is_p(&E, "[")) { lex_nx(&E); if (E.tk == 'n') lex_nx(&E); lex_need(&E, "]"); pt = tptr(pt); }
+                if (lex_is_p(&E, "[")) { lex_nx(&E); if (E.tk == 'n') lex_nx(&E); lex_need(&E, "]"); pt = tptr(dim2(pt)); }
                 E.frame += 8; g_l[E.nl].off = -E.frame; g_l[E.nl].ty = pt; g_l[E.nl].arr = 0; E.nl++; np++;
                 if (lex_is_p(&E, ",")) lex_nx(&E); else break;
             }
@@ -832,7 +844,7 @@ static void top(void) {
         for (;;) {
             int arr = 0; long cnt = 1, init = 0, isz;
             if (E.ng >= E_MAXG) e_rej("capacity", "globals");
-            if (lex_is_p(&E, "[")) { lex_nx(&E); cnt = cx_bin(0); lex_need(&E, "]"); arr = 1; }
+            if (lex_is_p(&E, "[")) { lex_nx(&E); cnt = cx_bin(0); lex_need(&E, "]"); arr = 1; t = dim2(t); }
             isz = obj_size(t, arr, cnt);
             E.dn = (E.dn + 7) & ~7L;
             if (E.dn + isz >= E_DATA) e_rej("capacity", "data");
