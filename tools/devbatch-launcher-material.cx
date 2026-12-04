@@ -1,0 +1,65 @@
+/* tools/devbatch-launcher-material.cx -- material producer for the devbatch-launcher directory of tools/check-devbatch.cx.
+ *
+ * usage: sh ROOT/unisacc.com tools/devbatch-launcher-material.cx -- prepare ROOT NEW_DIR
+ *   NEW_DIR (fresh) becomes a development product directory built from the candidate itself, ROOT/unisacc.com:
+ *     cx.sh       launcher that forwards every call to the candidate
+ *     entry.elf   private copy of the candidate (regular file; the install step refuses links)
+ *     pkg.bin     private copy of the candidate (an APE carries its own container)
+ *     devfast.elf, devfast   written by tools/devfast-launch.cx --install NEW_DIR (one compile of tools/devfast.cx by the candidate)
+ *     material.tsv   identity rows (candidate sha and the sha of every file above); the affected.cx material receipt hashes it
+ *   Needs cwd == ROOT (the install step compiles tools/devfast.cx relative to it). The candidate is only read and executed
+ *   through the launcher; PREPARED is material evidence, never a test verdict. Bounded by the caller (tools/bound, PREP_SECS). */
+#pragma cx use cxlib.netpack
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.sha
+#pragma cx use text.text
+
+static void die(const char *why, const char *detail) {
+    sy_eprintf("devbatch-launcher-material: REFUSE %s %s\n", why, detail ? detail : "");
+    exit(2);
+}
+static void sha_of(const char *path, char h[65]) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 1 << 28)) die("unreadable", path);
+    sy_sha256_hex((const char *)b, (long)n, h);
+    free(b);
+}
+static void copy_file(const char *from, const char *to) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(from, &b, &n, 1 << 28)) die("unreadable", from);
+    if (sy_write_file(to, (const char *)b, n, 0700)) die("write-failed", to);
+    free(b);
+}
+int main(int argc, char **argv) {
+    char root[4096], cwd[4096], cand[4400], p[4400], launcher[9000], out[4096], h[65];
+    if (argc != 4 || strcmp(argv[1], "prepare") || argv[3][0] != '/') die("usage", "prepare ROOT NEW_ABS_DIR");
+    if (sy_realpath(argv[2], root, sizeof root) < 0 || sy_realpath(".", cwd, sizeof cwd) < 0 || strcmp(root, cwd)) die("cwd-must-be-root", argv[2]);
+    if (cx_fmt(out, sizeof out, "%s", argv[3]) || cx_fmt(p, sizeof p, "%s/unisacc.com", root) || sy_realpath(p, cand, sizeof cand) < 0) die("candidate-path", p);   /* lint:allow R1 the material is built from the candidate in ROOT by definition */
+    if (sy_is_reg(cand) != 1) die("candidate-not-regular", cand);
+    if (sy_mkdir(out, 0700)) die("fresh-directory-required", out);
+    if (cx_fmt(launcher, sizeof launcher, "#!/bin/sh\nexec sh '%s' \"$@\"\n", cand) || cx_fmt(p, sizeof p, "%s/cx.sh", out) ||
+        sy_write_file(p, launcher, (int64_t)strlen(launcher), 0755)) die("launcher-write", p);
+    if (cx_fmt(p, sizeof p, "%s/entry.elf", out)) die("path", out);
+    copy_file(cand, p);
+    if (cx_fmt(p, sizeof p, "%s/pkg.bin", out)) die("path", out);
+    copy_file(cand, p);
+    {   char *av[] = {"sh", cand, "tools/devfast-launch.cx", "--", "--install", out, 0}; char why[600]; np_result r = {0};
+        if (np_run(av, ".", 0, 80, &r, why, sizeof why)) die("install-failed", why);   /* bounded: 80 s */
+        int rc = r.rc; np_free(&r);
+        if (rc) die("install-failed", "devfast-launch --install returned nonzero");
+    }
+    np_buf m = {0};
+    np_puts(&m, "devbatch-launcher-material-v1\n");
+    sha_of(cand, h); np_puts(&m, "candidate\t"); np_puts(&m, h); np_puts(&m, "\n");
+    const char *files[] = {"cx.sh", "entry.elf", "pkg.bin", "devfast.elf", "devfast", 0};
+    for (int i = 0; files[i]; i++) {
+        if (cx_fmt(p, sizeof p, "%s/%s", out, files[i]) || sy_is_reg(p) != 1) die("missing-output", files[i]);
+        sha_of(p, h); np_puts(&m, files[i]); np_puts(&m, "\t"); np_puts(&m, h); np_puts(&m, "\n");
+    }
+    if (cx_fmt(p, sizeof p, "%s/material.tsv", out) || sy_write_file(p, m.p, (int64_t)m.n, 0600)) die("material-write", p);
+    sy_printf("PREPARED\tdevbatch-launcher\tpath=%s\tno-test-result\n", out);
+    return 0;
+}
