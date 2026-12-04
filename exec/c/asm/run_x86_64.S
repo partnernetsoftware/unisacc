@@ -5,6 +5,9 @@
 #ifdef _WIN32
 #error Windows_x64_binding_not_implemented
 #endif
+#if defined(NATK_TIME) && !defined(NATK_PROFILE)
+#error NATK_TIME_requires_NATK_PROFILE
+#endif
 #ifdef __APPLE__
 #define CSYM1(x) _##x
 #define CSYM(x) CSYM1(x)
@@ -72,7 +75,11 @@ CSYM(core_run):
     pushq %r14
     pushq %r15
 #if defined(NATK_PROFILE) || defined(NATK_COUNT)
+#ifdef NATK_TIME
+#define NATK_FRAME 392
+#else
 #define NATK_FRAME 376
+#endif
 #else
 #define NATK_FRAME 360
 #endif
@@ -141,10 +148,17 @@ CSYM(core_run):
     movslq CM_NS(%rbx),%rdi
     cmpq $100,%rdi
     jl Lnp_none
+#ifdef NATK_TIME
+    movl $56,%esi
+#else
     movl $8,%esi
+#endif
     call CSYM(calloc)
     movq %rax,360(%rsp)
 Lnp_none:
+#ifdef NATK_TIME
+    movq $0,376(%rsp)
+#endif
 #endif
     xorl %r14d,%r14d
     movl CM_START(%rbx),%r15d
@@ -165,6 +179,9 @@ Lnp_skip:
     testl %ecx,%ecx
     je Lxrstep
     addq %rcx,%rax
+#ifdef NATK_TIME
+    call Lnt_h1
+#endif
     movq M_REGS(%r12),%rdx
     movl M_FRAMES+STACK_COUNT(%r12),%edi
     decl %edi
@@ -178,6 +195,9 @@ Lnp_skip:
 #endif
     jmp *%rax
 Lxrstep:
+#ifdef NATK_TIME
+    call Lnt_h0
+#endif
     cmpq %r13,%r14
     jge Lxrtimeout
     incq %r14
@@ -597,7 +617,14 @@ Lnc_done:
     movl $16,%edx
     .byte 0x0f,0x05
     movslq CM_NS(%rbx),%rdx
+#ifdef NATK_TIME
+    movq %rdx,%rax
+    shlq $6,%rdx
+    shlq $3,%rax
+    subq %rax,%rdx
+#else
     shlq $3,%rdx
+#endif
     movl $1,%eax
     movq %r9,%rdi
     movq %r8,%rsi
@@ -729,12 +756,74 @@ natk_gen:
     movq %rbx,FRAME_CURSOR(%rbp)
     movq M_RESULT(%r12),%rbp
     movq M_MODEL(%r12),%rbx
+#ifdef NATK_TIME
+    call Lnt_h2
+#endif
     jmp Lxr_afterbudget
 natk_toint:
     movq %rbx,FRAME_CURSOR(%rbp)
     movq M_RESULT(%r12),%rbp
     movq M_MODEL(%r12),%rbx
     jmp Lxrloop
+#ifdef NATK_TIME
+/* time build (measurement only, with NATK_PROFILE): the record gains, after the ns visit counters, three tables of
+   ns (count, tsc ticks) pairs: 0 = steps the interpreter took in a state, 1 = native runs entered at a state (the run
+   lasts until translated code comes back), 2 = steps a translated state handed to the generic engine (natk_gen).
+   A segment ends where the next one starts; 376(%rsp) = its pair, 384(%rsp) = its starting tsc. */
+Lnt_h0:
+    pushq %rcx
+    xorl %ecx,%ecx
+    jmp Lnt_h
+Lnt_h1:
+    pushq %rcx
+    movl $1,%ecx
+    jmp Lnt_h
+Lnt_h2:
+    pushq %rcx
+    movl $2,%ecx
+Lnt_h:
+    pushq %rax
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    movq 408(%rsp),%rsi
+    testq %rsi,%rsi
+    je Lnt_x
+    .byte 0x0f,0x31
+    shlq $32,%rdx
+    orq %rdx,%rax
+    movq 424(%rsp),%rdi
+    testq %rdi,%rdi
+    je Lnt_new
+    subq 432(%rsp),%rax
+    addq %rax,8(%rdi)
+    incq (%rdi)
+Lnt_new:
+    movslq CM_NS(%rbx),%rdi
+    leaq (%rsi,%rdi,8),%rsi
+    movl %r15d,%eax
+Lnt_kind:
+    testl %ecx,%ecx
+    je Lnt_slot
+    addq %rdi,%rax
+    decl %ecx
+    jmp Lnt_kind
+Lnt_slot:
+    shlq $4,%rax
+    addq %rax,%rsi
+    movq %rsi,424(%rsp)
+    .byte 0x0f,0x31
+    shlq $32,%rdx
+    orq %rdx,%rax
+    movq %rax,432(%rsp)
+Lnt_x:
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rax
+    popq %rcx
+    ret
+#endif
 Lnat_finished:
     movq M_RESULT(%r12),%rbp
     movq M_MODEL(%r12),%rbx
