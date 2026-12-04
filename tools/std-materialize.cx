@@ -28,7 +28,7 @@
 
 static char g_root[2048] = ".", g_pkgs[2048], g_cache[2048], g_scope[32] = "product";
 static const char *g_only[32];
-static int g_nonly, g_link, g_snapshot;
+static int g_nonly, g_link, g_snapshot, g_copy;
 
 static int refuse(const char *reason, const char *pkg, const char *detail) {
     printf("STD_MAT\tREFUSE\treason=%s\tpackage=%s\tdetail=%s\n", reason, pkg ? pkg : "-", detail ? detail : "-");
@@ -222,6 +222,32 @@ static int manifest_digest_ok(const char *pkg, const char *want) {
     return 0;
 }
 
+/* --copy: real files instead of a symlink (seed/ident.c does not walk symlinked directories, so a
+   snapshot whose SID must include std content needs real files).  0, or -errno. */
+static int copy_tree(const char *src, const char *dst) {
+    sy_dir_t d;
+    int rc = sy_dir_open(&d, src);
+    if (rc) return rc;
+    while ((rc = sy_dir_next(&d)) == 1) {
+        char s[2600], t[2600], cur[2600];
+        sy_stat_t st;
+        if (cx_fmt(s, sizeof s, "%s/%s", src, d.name) || cx_fmt(t, sizeof t, "%s/%s", dst, d.name)) { rc = -36; break; }
+        if (d.kind == 'd') {
+            if ((rc = sy_mkdir_all(t, 0755)) || (rc = copy_tree(s, t))) break;
+        } else if (d.kind == 'l') {
+            long k = sy_readlink(s, cur, sizeof cur - 1);
+            if (k <= 0) { rc = -5; break; }
+            cur[k] = 0;
+            if ((rc = sy_symlink(cur, t))) break;
+        } else {
+            if ((rc = sy_lstat(s, &st)) || (rc = sy_copy(s, t, 0644))) break;
+            if ((rc = sy_chmod(t, (st.mode & 0111) ? 0755 : 0644))) break;
+        }
+    }
+    sy_dir_close(&d);
+    return rc < 0 ? rc : 0;
+}
+
 static int place_link(const char *pkg, const char *mirror, const char *dir, char *lout, int lcap) {
     char lp[2400], cur[2400];
     sy_stat_t st;
@@ -234,11 +260,15 @@ static int place_link(const char *pkg, const char *mirror, const char *dir, char
         return refuse("mirror-is-real", pkg, lp);
     }
     if (rc == 0) {
-        long k = sy_readlink(lp, cur, sizeof cur - 1);
+        long k = g_copy ? 0 : sy_readlink(lp, cur, sizeof cur - 1);
         if (k > 0) { cur[k] = 0; if (tx_eqz(cur, dir)) return 0; }
         if (sy_unlink(lp)) return refuse("unlink", pkg, lp);
     } else if (rc != -2) {
         return refuse("lstat", pkg, lp);   /* only ENOENT counts as absent */
+    }
+    if (g_copy) {
+        if (sy_mkdir_all(lp, 0755) || copy_tree(dir, lp)) return refuse("copy", pkg, lp);
+        return 0;
     }
     if (sy_symlink(dir, lp)) return refuse("symlink", pkg, lp);
     return 0;
@@ -321,6 +351,7 @@ int main(int argc, char **argv) {
         const char *a = argv[i];
         if (tx_eqz(a, "--link")) { g_link = 1; continue; }
         if (tx_eqz(a, "--snapshot")) { g_link = 1; g_snapshot = 1; continue; }
+        if (tx_eqz(a, "--copy")) { g_link = 1; g_snapshot = 1; g_copy = 1; continue; }
         if (i + 1 >= argc) { fprintf(stderr, "std-materialize: %s needs a value\n", a); return 2; }
         const char *v = argv[++i];
         if (tx_eqz(a, "--root")) { if (cx_fmt(g_root, sizeof g_root, "%s", v)) return 2; }

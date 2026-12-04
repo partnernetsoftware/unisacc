@@ -23,4 +23,4 @@ boot=$(mktemp -d "${TMPDIR:-/tmp}/std-boot.XXXXXX")
 trap 'rm -rf "$boot"' EXIT
 timeout 60 git --no-replace-objects -C "$pk" archive HEAD std cxroot.tsv | tar -x -C "$boot"
 cp "$root/tools/std-materialize.cx" "$boot/std-materialize.cx"
-timeout 85 sh "$root/unisacc.com" "$boot/std-materialize.cx" -- materialize --root "$root" --cxpkgs "$pk" --link "$@"
+timeout 85 sh "${UNISACC_LAUNCHER:-$root/unisacc.com}" "$boot/std-materialize.cx" -- materialize --root "$root" --cxpkgs "$pk" --link "$@"

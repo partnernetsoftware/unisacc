@@ -1,0 +1,77 @@
+/* tools/check-std-nomirror.cx -- snapshot consumers on a HEAD without the std mirror dirs.
+ * Fixture: an unreferenced commit made from HEAD with cx/core cx/mem cx/stream cx/sys cx/text removed
+ * (temp index, git commit-tree; HEAD and the worktree are untouched).
+ *   (1) pik1 closure rows of the fixture equal those of HEAD (std materialized as real files; a symlink
+ *       made ident die with "source escapes ROOT")
+ *   (2) handoff-check --vs FIXTURE sees cx/core/alu.cx in the archive of the fixture
+ *   (3) the same with no reachable cx-pkgs is refused at the std-materialize step (the step really runs)
+ * Ends with CHECK_STD_NOMIRROR passed=N failed=M. */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.pik1
+
+static int g_pass, g_fail;
+
+static int run_out(char **av, char *out, int cap) {
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, 85, &o, &n);
+    long k = o ? (long)n : 0;
+    if (k >= cap) k = cap - 1;
+    if (o) { mm_copy(out, cap, o, k); mm_free(o); }
+    out[k > 0 ? k : 0] = 0;
+    return rc;
+}
+static int has(const char *h, const char *w) { return tx_find(h, tx_len(h, 1 << 20), w, tx_len(w, 4096)) >= 0; } /* lint:allow R4-source-anchor fixture: searches tool output for a literal marker */
+static void expect(const char *name, int ok, const char *detail) {
+    printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) { fprintf(stderr, "%s\n", detail); g_fail++; } else g_pass++;
+}
+
+int main(void) {
+    char t[4096], idx[4200], tree[128], rev[128], out[16384];
+    char root[4096];
+    if (sy_realpath(".", root, sizeof root) < 0) return 2;
+    if (sy_mkdtemp(sy_tmpdir(), "std-nomirror-", t, sizeof t)) return 2;
+    cx_fmt(idx, sizeof idx, "%s/idx", t);
+    sy_setenv("GIT_INDEX_FILE", idx, 1);
+    char *rt[] = {"git", "read-tree", "HEAD", 0};
+    if (run_out(rt, out, sizeof out)) return 2;
+    char *rm[] = {"sh", "-c", "git ls-files -z cx/core cx/mem cx/stream cx/sys cx/text | git update-index --force-remove -z --stdin", 0};
+    if (run_out(rm, out, sizeof out)) return 2;
+    char *wt[] = {"git", "write-tree", 0};
+    if (run_out(wt, tree, sizeof tree)) return 2;
+    tree[tx_len(tree, 100)] = 0;
+    { long k = tx_len(tree, 100); while (k > 0 && (tree[k - 1] == '\n')) tree[--k] = 0; }
+    char *ct[] = {"git", "commit-tree", tree, "-m", "std-nomirror fixture", 0};
+    if (run_out(ct, rev, sizeof rev)) return 2;
+    { long k = tx_len(rev, 100); while (k > 0 && (rev[k - 1] == '\n')) rev[--k] = 0; }
+    sy_unsetenv("GIT_INDEX_FILE");
+
+    long a[3], b[3];
+    char why[512];
+    int ra = pik1_count_closure_rows(root, "HEAD", a, why, sizeof why);
+    int rb = pik1_count_closure_rows(root, rev, b, why, sizeof why);
+    cx_fmt(out, sizeof out, "head=%ld/%ld/%ld rc=%d fixture=%ld/%ld/%ld rc=%d why=%s", a[0], a[1], a[2], ra, b[0], b[1], b[2], rb, why);
+    expect("pik1-rows-equal-head", !ra && !rb && a[0] == b[0] && a[1] == b[1] && a[2] == b[2], out);
+
+    char *hc[] = {"sh", "./unisacc.com", "tools/handoff-check.cx", "--", "--item", "vs-base", "--vs", rev, "--cmd", "ls cx/core/alu.cx", 0}; /* lint:allow R1-product fixture runs handoff-check under the installed product */
+    int rc = run_out(hc, out, sizeof out);
+    expect("handoff-vs-sees-std", rc == 0 && has(out, "ITEM\tvs-base\tPASS") && has(out, "rev ") && has(out, "[rc=0]: cx/core/alu.cx"), out);
+
+    sy_setenv("UNISACC_CXPKGS", "/nonexistent", 1);
+    sy_setenv("HOME", "/nonexistent", 1);
+    rc = run_out(hc, out, sizeof out);
+    expect("handoff-vs-refused-without-cx-pkgs", rc != 0 && has(out, "ITEM\tvs-base\tFAIL") && has(out, "std-materialize"), out);
+
+    char *cl[] = {"sh", "-c", "chmod -R u+w \"$1\"", "x", t, 0};
+    run_out(cl, out, sizeof out);
+    sy_remove_all(t);
+    printf("CHECK_STD_NOMIRROR\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
