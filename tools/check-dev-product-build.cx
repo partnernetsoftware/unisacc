@@ -41,7 +41,7 @@
 #pragma unisa use mem.bytes
 
 #define PW 4400
-#define FIXED_LEN ((long long)(sizeof "P 4 1 1 5" + sizeof "D 0 0" + sizeof "M 5" + 5))   /* three lines with their newlines, model payload */
+#define FIXED_LEN ((long long)(sizeof "P 4 1 1 7" + sizeof "D 0 0" + sizeof "M 5" + 5))   /* three lines with their newlines, model payload */
 static const char COM[] = "./unisacc.com"; /* lint:allow R1-product the check contract is to run the tool through the installed product */
 static const char TOOL[] = "tools/dev-product.cx";
 static int nas, nfail;
@@ -263,21 +263,23 @@ static void until(const char *cwd, const char *w, const char *pkg) {
     }
 }
 
-static const char *H[] = {"cx-flat.h", "stdio.h", "stdlib.h", "string.h"};
+/* sys/_word.h stands for every header that was not on the old fixed list of four: the set is the package manifest */
+static const char *H[] = {"cx-flat.h", "stdio.h", "stdlib.h", "string.h", "sys/_word.h"};
+static const char ABSENT[] = "zz-not-in-tree.h";               /* carried by the fixture package, absent from the tree: kept */
 enum { FX_HEADERS = sizeof H / sizeof H[0] };
 static const char OTHER_KEY[] = "\0other/blob";                 /* 11 bytes */
 static const char OTHER_BIN[] = "opaque-method-1-payload";      /* 23 bytes, kept verbatim: never inflated here */
 
 static void light(void) {
-    char cwd[PW], w[PW], fx[PW], p[PW], pkg[PW], outd[PW], ver[PW], other_line[600], sha1[65], sha2[65], h[65]; np_buf mf = {0}; np_result r; int k, bad = 0;
-    long long packlen, want_len; size_t n; char *b;
+    char cwd[PW], w[PW], fx[PW], p[PW], pkg[PW], outd[PW], ver[PW], other_line[600], absent_line[600], sha1[65], sha2[65], h[65]; np_buf mf = {0}; np_result r; int k, bad = 0;
+    long long packlen, want_len, absent_len = 0; size_t n; char *b;
     if (!getcwd(cwd, sizeof cwd) || sy_mkdtemp(sy_tmpdir(), "check-dev-product-build-", w, sizeof w)) { ok(0, "light-setup"); return; }
     bad |= cx_fmt(fx, PW, "%s/fx", w) || cx_fmt(pkg, PW, "%s/fixture.pkg", w) || cx_fmt(outd, PW, "%s/out", w) || cx_fmt(ver, PW, "%s/verify", w);
     bad |= mkdir(fx, 0700) || (cx_fmt(p, PW, "%s/resources", fx) || mkdir(p, 0700)) || (cx_fmt(p, PW, "%s/models", fx) || mkdir(p, 0700));
     /* fixture manifest: four carried headers and one unchanged resource */
     { char mh[65], ml[300]; cx_sha256_hex("model", 5, mh);   /* explode wants at least one route and one model */
       bad |= cx_fmt(p, PW, "%s/models/model-000.bin", fx) || cx_write(p, "model", 5);
-      bad |= cx_fmt(ml, sizeof ml, "p3-roundtrip-v1\nheader\tP 4 1 1 5\nroute\tD 0 0\nmodel\tM 5\tmodels/model-000.bin\t%s\n", mh); np_puts(&mf, ml); }
+      bad |= cx_fmt(ml, sizeof ml, "p3-roundtrip-v1\nheader\tP 4 1 1 7\nroute\tD 0 0\nmodel\tM 5\tmodels/model-000.bin\t%s\n", mh); np_puts(&mf, ml); }
     packlen = FIXED_LEN;
     for (k = 0; k <= FX_HEADERS && !bad; k++) {
         char key[80], bin[80], fl[120], line[600], kh[65], bh[65]; size_t kn, bn;
@@ -290,6 +292,14 @@ static void light(void) {
         np_puts(&mf, line); if (k == FX_HEADERS) bad |= cx_fmt(other_line, sizeof other_line, "%s", line);
         packlen += (long long)strlen(fl) + 1 + (long long)kn + (long long)bn;
     }
+    { char key[80], bin[80], fl[120], kh[65], bh[65]; size_t kn, bn; int ix = FX_HEADERS + 1;
+      key[0] = 0; bad |= cx_fmt(key + 1, sizeof key - 1, "hdr/%s", ABSENT); kn = strlen(key + 1) + 1; bad |= cx_fmt(bin, sizeof bin, "old %s\n", ABSENT); bn = strlen(bin);
+      bad |= cx_fmt(fl, sizeof fl, "F %d %d %d 0 0", (int)kn, (int)bn, (int)bn);
+      cx_sha256_hex(key, kn, kh); cx_sha256_hex(bin, bn, bh);
+      bad |= cx_fmt(p, PW, "%s/resources/res-%03d.key", fx, ix) || cx_write(p, key, kn);
+      bad |= cx_fmt(p, PW, "%s/resources/res-%03d.bin", fx, ix) || cx_write(p, bin, bn);
+      bad |= cx_fmt(absent_line, sizeof absent_line, "resource\t%s\tresources/res-%03d.key\t%s\tresources/res-%03d.bin\t%s\n", fl, ix, kh, ix, bh);
+      np_puts(&mf, absent_line); absent_len = (long long)strlen(fl) + 1 + (long long)kn + (long long)bn; packlen += absent_len; }
     { char pl[64]; bad |= cx_fmt(pl, sizeof pl, "packlen\t%lld\n", packlen); np_puts(&mf, pl); }
     bad |= cx_fmt(p, PW, "%s/manifest.tsv", fx) || cx_write(p, mf.p, mf.n); free(mf.p);
     ok(!bad, "fixture-written");
@@ -299,12 +309,13 @@ static void light(void) {
       ok(!run(av, &r) && r.rc == 0, "hdr-only-exit-0");
       if (r.rc) { if (r.out) fwrite(r.out, 1, r.outn, stderr); if (r.err) fwrite(r.err, 1, r.errn, stderr); }
       ok(last_has(&r, "DEV_HDR\tpath=") && last_has(&r, "\tscope=LOCAL"), "hdr-only-last-line-DEV_HDR-scope-LOCAL");
+      ok(has(r.out, r.outn, "DEV_HDR_OVERLAY\tswapped=5\tkept=1\n"), "hdr-set-from-manifest-swapped-5-kept-1");
       ok(has(r.out, r.outn, "DEV_STEP\thdr\tDONE"), "hdr-step-done"); hdr_sha(&r, sha1); np_free(&r); }
     bad = cx_fmt(p, PW, "%s/pkg-hdr.bin", outd);
-    { char *av[] = {"sh", (char *)COM, "tools/p3-explode.cx", "--", p, ver, 0}; ok(!bad && !run(av, &r) && r.rc == 0 && has(r.out, r.outn, "resources=5"), "result-explodes-body-length-consistent"); np_free(&r); }
+    { char *av[] = {"sh", (char *)COM, "tools/p3-explode.cx", "--", p, ver, 0}; ok(!bad && !run(av, &r) && r.rc == 0 && has(r.out, r.outn, "resources=7"), "result-explodes-body-length-consistent"); np_free(&r); }
     b = cx_fmt(p, PW, "%s/manifest.tsv", ver) ? 0 : cx_read(p, &n);
     ok(b != 0, "result-manifest-readable");
-    want_len = FIXED_LEN + (long long)strlen("F 11 23 99 1 12345") + 1 + 11 + 23;
+    want_len = FIXED_LEN + (long long)strlen("F 11 23 99 1 12345") + 1 + 11 + 23 + absent_len;
     for (k = 0; k < FX_HEADERS; k++) {
         char src[PW], want[200], name[120]; size_t hn = 0; char *hb = cx_fmt(src, PW, "%s/include/%s", cwd, H[k]) ? 0 : cx_read(src, &hn);
         int nlen = (int)strlen(H[k]) + 5, e = 1;
@@ -316,6 +327,7 @@ static void light(void) {
         if (!e) want_len += (long long)strlen(want) - (long long)strlen("resource\t") - (long long)strlen("\tresources/res-000.key\t") + 1 + nlen + (long long)hn;
     }
     ok(b && has(b, n, other_line), "unrelated-record-unchanged");
+    ok(b && has(b, n, absent_line), "header-absent-from-tree-kept-unchanged");
     { char pl[64]; ok(!cx_fmt(pl, sizeof pl, "\npacklen\t%lld\n", want_len) && b && has(b, n, pl), "packlen-equals-independent-sum"); }
     free(b);
     /* idempotence */
