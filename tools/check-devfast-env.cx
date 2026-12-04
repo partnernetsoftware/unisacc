@@ -26,6 +26,11 @@ static void scan(const char *file) {
     for (char *p = t; (p = strchr(p, '"')); ) {
         char *q = p + 1; while (is_nm(*q)) q++;
         size_t len = (size_t)(q - p - 1);
+        /* also "NAME=%s" style: a variable name followed by '=' inside a format or argv literal (UNISACC_* / UNISA_* only) */
+        if (*q == '=' && len >= 8 && (!strncmp(p + 1, "UNISACC_", 8) || !strncmp(p + 1, "UNISA_", 6))) {
+            char nm2[200]; if (len < sizeof nm2) { dvf_copy(nm2, (long)sizeof nm2, p + 1, (long)len); nm2[len] = 0; note(nm2, file); }
+            p = q; continue;
+        }
         if (*q == '"' && len >= 3) {
             char nm[200]; if (len < sizeof nm) { dvf_copy(nm, (long)sizeof nm, p + 1, (long)len); nm[len] = 0;
                 int pref = !strncmp(nm, "UNISACC_", 8) || !strncmp(nm, "UNISA_", 6);
@@ -57,6 +62,27 @@ static int walk(const char *dir, int depth) {
     sy_dir_close(&d);
     return rc;
 }
+/* The harness that runs a batch (qualify layout, prerun, run-batch, affected, q* libraries) sets variables of its own in the batch
+ * environment; each literal name in its sources must be classified, or devfast refuses (DEVFAST_FALLBACK unclassified variable ...)
+ * under the real qualify path. Scans the named files and every FILE_PREFIX*.cx directly under DIR. */
+static void scan_prefixed(const char *dir, const char *prefix) {
+    sy_dir_t d; char p[700]; size_t pl = strlen(prefix);
+    if (sy_dir_open(&d, dir) < 0) return;
+    for (;;) {
+        int r = sy_dir_next(&d);
+        if (r < 0) continue;
+        if (r == 0) break;
+        size_t nl = strlen(d.name);
+        if (d.kind == 'f' && nl > 3 && !strncmp(d.name, prefix, pl) && !strcmp(d.name + nl - 3, ".cx") && dvf_fmt(p, sizeof p, "%s/%s", dir, d.name) > 0) scan(p);
+    }
+    sy_dir_close(&d);
+}
+static void scan_harness(void) {
+    static const char *const files[] = { "tools/dvqualify.cx", "tests/run-batch.cx", "tools/affected.cx", "tools/devbatch.cx", "tools/dv/nativestat.cx", 0 };
+    for (int i = 0; files[i]; i++) scan(files[i]);
+    scan_prefixed("tools", "prerun-");
+    scan_prefixed("tools/cxlib", "q");
+}
 int main(int argc, char **argv) {
     int64_t tn; char *tab = slurp("tools/dv/dvfenv.cx", &tn);
     if (!tab) { printf("FAIL\ttable\ttools/dv/dvfenv.cx unreadable\n"); return 1; }
@@ -68,6 +94,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < nr; r++) {
         if (walk(roots[r], 0)) { printf("FAIL\tscan\t%s cannot be walked or a path is too long\n", roots[r]); bad++; }
     }
+    if (argc <= 1) scan_harness();   /* default run (the registered batch); an explicit root list scans only those roots */
     int un = 0;
     for (int i = 0; i < nseen; i++) {
         char key[260]; dvf_fmt(key, sizeof key, "{ \"%s\", \"", seen[i]);
