@@ -132,6 +132,52 @@ int main(int argc, char **argv) {
     tx_snprintf(det, sizeof det, "serial=%d parallel=%d differ=%d/%d", n1, n2, bad1, bad2);
     rq_note(n1 >= 6 && n1 == n2 && !bad1 && !bad2, "uo-same", det);
 
+    /* a corrupt unit object: cache "cs" holds a valid object set; one object has its body bytes overwritten
+       with garbage (same size), and a second one is truncated. The next run on that cache must give the
+       output and exit code of the untouched warm run, and both objects must be valid again afterwards
+       (byte equal to the same-named object of the independent cache "cp"). */
+    { np_result w0 = {0}, w1 = {0}; char d[4400], pa[4600], pb[4600], names[2][300]; DIR *dp; struct dirent *de; int nn = 0, t3, k, okobj = 1, dmg = 0, errok;
+      t3 = rq_run("cs", 1, &w0);
+      tx_snprintf(d, sizeof d, "%s/cs/unitobj", rq_work);
+      /* the run-cache records of cache cs (image plan, host and product files) go, so the next run replans and loads every unit object */
+      tx_snprintf(pa, sizeof pa, "%s/cs", rq_work);
+      dp = opendir(pa);
+      while (dp && (de = readdir(dp)) != 0) {
+          long l = tx_len(de->d_name, 256);
+          if (l > 5 && (!tx_cmp(de->d_name + l - 5, 5, ".plan", 5) || !tx_cmp(de->d_name + l - 5, 5, ".host", 5) || !tx_cmp(de->d_name + l - 5, 5, ".prod", 5))) {
+              tx_snprintf(pb, sizeof pb, "%s/cs/%s", rq_work, de->d_name);
+              if (unlink(pb)) okobj = 0;
+          }
+      }
+      if (dp) closedir(dp);
+      dp = opendir(d);
+      while (dp && (de = readdir(dp)) != 0 && nn < 2) {
+          long l = tx_len(de->d_name, 256);
+          if (l > 3 && !tx_cmp(de->d_name + l - 3, 3, ".uo", 3)) { tx_snprintf(names[nn], sizeof names[nn], "%s", de->d_name); nn++; }
+      }
+      if (dp) closedir(dp);
+      for (k = 0; k < nn; k++) {
+          unsigned char *o = 0; int64_t on = 0;
+          tx_snprintf(pa, sizeof pa, "%s/%s", d, names[k]);
+          if (sy_read_file(pa, &o, &on, 1L << 26) || !o || on < 200) { okobj = 0; mm_free(o); continue; }
+          if (k == 0) { int64_t i; for (i = 150; i < on; i += 7) o[i] = (unsigned char)(o[i] ^ 0x5a); dmg += !sy_write_file(pa, o, on, 0644); }
+          else dmg += !sy_write_file(pa, o, on / 2, 0644);
+          mm_free(o);
+      }
+      t3 = t3 | rq_run("cs", 1, &w1);
+      for (k = 0; k < nn; k++) {
+          unsigned char *a = 0, *b = 0; int64_t an = 0, bn = 0;
+          tx_snprintf(pa, sizeof pa, "%s/%s", d, names[k]);
+          tx_snprintf(pb, sizeof pb, "%s/cp/unitobj/%s", rq_work, names[k]);
+          if (sy_read_file(pa, &a, &an, 1L << 26) || sy_read_file(pb, &b, &bn, 1L << 26) || !a || !b || an != bn || memcmp(a, b, (size_t)an)) okobj = 0;
+          mm_free(a); mm_free(b);
+      }
+      /* the replacing compile may add its own diagnostics (deprecation warnings of a cold compile) before the program's stderr: the stderr of the untouched run is its tail and no error line is added */
+      errok = w1.errn >= w0.errn && !memcmp(w1.err + (w1.errn - w0.errn), w0.err, w0.errn) && !tx_contains(w1.err, (long)w1.errn, "error:", 6);
+      tx_snprintf(det, sizeof det, "damaged=%d/2 rc=%d/%d(want 46) out=%ld/%ld stderr_tail_ok=%d objects_valid_again=%d", dmg, w0.rc, w1.rc, (long)w0.outn, (long)w1.outn, errok, okobj);
+      rq_note(!t3 && nn == 2 && dmg == 2 && w0.rc == 46 && w1.rc == 46 && w0.outn == w1.outn && !memcmp(w0.out, w1.out, w0.outn) && errok && okobj, "corrupt-unit-object", det);
+      np_free(&w0); np_free(&w1); }
+
     /* the compile pool: its size is the job cap, whatever the number of cache misses */
     { np_result s1 = {0}, p2 = {0}, p8 = {0}, p1 = {0}; int t2;
       t2 = rq_run("ps", 1, &s1) | rq_run_traced("p2", "UNISACC_RUN_SPLIT_JOBS=2", 0, &p2) | rq_run_traced("p8", 0, 0, &p8) | rq_run_traced("p1", "UNISACC_RUN_SPLIT_JOBS=1", 0, &p1);

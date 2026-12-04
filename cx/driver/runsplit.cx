@@ -296,6 +296,31 @@ static int rspl_hdr_needs_fallback(const unsigned char *hb, int64_t hn) {
     return 0;
 }
 
+/* Per-run memo of the forced interface headers, by path: the pre-flight verdict (one per skip mode) and the
+   interface identity (rspl_if_hash). Every unit forces the headers of the modules it uses, so without it each
+   header is read, scanned and hashed once per user and per pass. Reset at the start of every rspl_try; a path
+   that does not fit, or a full table, is simply not remembered. */
+#define RSPL_HMEMO 512
+#define RSPL_HM_PATH 512
+static char g_hm_path[RSPL_HMEMO][RSPL_HM_PATH];
+static char g_hm_hex[RSPL_HMEMO][65];
+static int g_hm_bad[RSPL_HMEMO][2];
+static int g_hm_n;
+/* 1 only while rspl_try runs (its wrapper sets and clears it on every exit): outside a run the memo is not
+   consulted, so a caller of the exported rspl_unit_key never reads a result left by an earlier run. */
+static int g_hm_live;
+static int rspl_hm_slot(const char *path) {
+    long pl = rspl_len(path, RSPL_HM_PATH);
+    int i;
+    if (!g_hm_live) return -1;
+    if (pl <= 0 || pl >= RSPL_HM_PATH - 1) return -1;
+    for (i = 0; i < g_hm_n; i++) if (rspl_eqz(g_hm_path[i], path)) return i;
+    if (g_hm_n >= RSPL_HMEMO) return -1;
+    if (mm_copy(g_hm_path[g_hm_n], RSPL_HM_PATH, path, (size_t)pl + 1)) return -1;
+    g_hm_hex[g_hm_n][0] = 0; g_hm_bad[g_hm_n][0] = -1; g_hm_bad[g_hm_n][1] = -1;
+    g_hm_n = g_hm_n + 1;
+    return g_hm_n - 1;
+}
 /* Pre-flight ABI check across all .cx units' forced interface headers.
  * Returns 0 if all interfaces are split-safe, non-zero to fall back cleanly. */
 static int rspl_preflight_abi(int nsrc, const char *const *srcv,
@@ -314,10 +339,14 @@ static int rspl_preflight_abi(int nsrc, const char *const *srcv,
                 if (!rspl_eqz(hp, "cx.h")) {
                     unsigned char *hb = 0;
                     int64_t hn = 0;
-                    int bad;
-                    if (sy_read_file(hp, &hb, &hn, 1L << 24) || !hb) return 1;
-                    bad = rspl_hdr_needs_fallback(hb, hn);
-                    mm_free(hb);
+                    int bad, hs = rspl_hm_slot(hp), hm = g_skip_variadic ? 1 : 0;
+                    if (hs >= 0 && g_hm_bad[hs][hm] >= 0) bad = g_hm_bad[hs][hm];
+                    else {
+                        if (sy_read_file(hp, &hb, &hn, 1L << 24) || !hb) return 1;
+                        bad = rspl_hdr_needs_fallback(hb, hn);
+                        mm_free(hb);
+                        if (hs >= 0 && bad >= 0) g_hm_bad[hs][hm] = bad;
+                    }
                     if (bad) return bad;
                 }
             }
@@ -377,11 +406,17 @@ static int rspl_collect_hdrs(const unsigned char *ib, int il, const char clo_sha
                 unsigned char *hb = 0;
                 int64_t hn = 0;
                 char hex[65];
+                int hs = rspl_hm_slot(hp);
                 rspl_note(hp, 1);
-                if (sy_read_file(hp, &hb, &hn, 1L << 24) || !hb) return -1;
-                if (rspl_if_hash(hb, (long)hn, hex)) { mm_free(hb); return -1; }
-                mm_free(hb);
-                if (rspl_cat(pool[nh], 80, &at, "if:") || rspl_cat(pool[nh], 80, &at, hex)) return -1;
+                if (hs >= 0 && g_hm_hex[hs][0]) {
+                    if (rspl_cat(pool[nh], 80, &at, "if:") || rspl_cat(pool[nh], 80, &at, g_hm_hex[hs])) return -1;
+                } else {
+                    if (sy_read_file(hp, &hb, &hn, 1L << 24) || !hb) return -1;
+                    if (rspl_if_hash(hb, (long)hn, hex)) { mm_free(hb); return -1; }
+                    mm_free(hb);
+                    if (hs >= 0) (void)mm_copy(g_hm_hex[hs], 65, hex, 65);
+                    if (rspl_cat(pool[nh], 80, &at, "if:") || rspl_cat(pool[nh], 80, &at, hex)) return -1;
+                }
             }
             ptrs[nh] = pool[nh];
             nh++;
@@ -963,7 +998,9 @@ static void rspl_prefetch(const char *cand_sha, const char *tgt, int level, int 
         if (sy_read_file(srcv[j], &sb, &sn, 1L << 26) || !sb) continue;
         if ((cx && inc_fn(srcv[j], &ib, &il)) ||
             rspl_unit_key(jb->ukey, cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, cx ? ib : 0, cx ? il : 0, clo_sha)) { mm_free(sb); continue; }
-        if (uo_load(cdir, jb->ukey, &ob, &on) == 0) { uo_free(ob); mm_free(sb); continue; }
+        /* in the cache already (the unit loop loads and verifies it; a file that fails there is compiled there) */
+        { char up[1100]; sy_stat_t ust; (void)ob; (void)on;
+          if (!uo_path(up, (int)sizeof up, cdir, jb->ukey) && sy_stat(up, &ust) == 0 && ust.kind == 'f') { mm_free(sb); continue; } }
         for (at = 0; at < njobs; at++) if (rspl_eqz(jobs[at].ukey, jb->ukey)) break;
         if (at < njobs) { mm_free(sb); continue; }
         jb->src = srcv[j]; jb->cx = cx; jb->sb = sb; jb->sn = (long)sn; jb->cdir = cdir; jb->compile_fn = compile_fn;
@@ -1081,7 +1118,24 @@ static int rspl_clo_gen(const char *undef, long un, long sn, unsigned char **out
     return 0;
 }
 
+static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc, const char *const *srcv,
+             int (*inc_fn)(const char *, const unsigned char **, int *),
+             int (*compile_fn)(const char *, int, const char *, unsigned char *, long, unsigned char **, long *),
+             unsigned char **img_out, long *imgn_out);
+
 int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const char *const *srcv,
+             int (*inc_fn)(const char *, const unsigned char **, int *),
+             int (*compile_fn)(const char *, int, const char *, unsigned char *, long, unsigned char **, long *),
+             unsigned char **img_out, long *imgn_out) {
+    int rc;
+    g_hm_live = 1;
+    rc = rspl_try0(cand_sha, tgt, level, nsrc, srcv, inc_fn, compile_fn, img_out, imgn_out);
+    g_hm_live = 0;
+    g_hm_n = 0;
+    return rc;
+}
+
+static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc, const char *const *srcv,
              int (*inc_fn)(const char *, const unsigned char **, int *),
              int (*compile_fn)(const char *, int, const char *, unsigned char *, long, unsigned char **, long *),
              unsigned char **img_out, long *imgn_out) {
@@ -1113,6 +1167,7 @@ int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const c
        shape as reason 2 and takes the same route. */
     g_plain = g_force_plain; g_skip_variadic = 0; g_closure_fail = 0; g_why_said = 0; g_retry_plain = 0;
     g_skip_variadic = g_plain; /* a forced plain run skips reasons 1 to 4 from the start */
+    g_hm_n = 0;
     j = rspl_preflight_abi(nsrc, srcv, inc_fn);
     g_skip_variadic = 0;
     if (j >= 1 && j <= 4 && rspl_plain_allowed() && !g_plain) { g_skip_variadic = 1; j = rspl_preflight_abi(nsrc, srcv, inc_fn); g_skip_variadic = 0; if (!j) g_plain = 1; }
