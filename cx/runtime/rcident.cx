@@ -502,6 +502,9 @@ bad:
    A memo is written only when every listed file has mtime and ctime at least
    two seconds before the wall clock read taken before the plan started: a later
    rewrite then always carries a different ctime, whatever the clock granularity.
+   Exception: a content-addressed interface header ua-cxif-<sha16>.h is listed as H with the full SHA-256 of its
+   bytes (checked against its own name when stored) and is validated by that digest, whatever its age; its stat
+   identity is not used.
    A hit skips the plan and rk_sources. The plan itself is deferred, not dropped:
    the first reader of the plan state (cxm_on_now) runs it, and a result that
    differs from the memo stops the process after removing the memo. */
@@ -586,6 +589,38 @@ static void rm_canon(const char *path, char hex[65]) {
     cx_sha256_hex(c, (size_t)(n > 0 ? n : 0), hex);
 }
 
+
+/* ua-cxif-<16 lower hex>.h, as a whole name or the last path component */
+static int rm_cxif(const char *p) {
+    long n = tx_len(p, 4096);
+    long b;
+    long i;
+    if (n < 26) return 0;
+    b = n;
+    while (b > 0 && p[b - 1] != '/') b = b - 1;
+    if (n - b != 26 || !tx_same(p + b, 8, "ua-cxif-", 8) || !tx_same(p + n - 2, 2, ".h", 2)) return 0;
+    i = 0;
+    while (i < 16) {
+        char c = p[b + 8 + i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+        i = i + 1;
+    }
+    return 1;
+}
+
+/* full SHA-256 of the whole file; 0 when read */
+static int rm_chash(const char *path, char hex[65]) {
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b || n > (size_t)(1 << 24)) {
+        mm_free(b);
+        return 1;
+    }
+    cx_sha256_hex(b, n, hex);
+    mm_free(b);
+    return 0;
+}
+
 int rk_real(const char *path, char *dst, int cap) {
     char hex[65];
     if (rm_state == 1 && path && path[0]) {
@@ -645,6 +680,10 @@ static int rm_check(char *b, long n) {
         } else if (tag == 'S') {
             if (e - at != 2 + 261 || p[260] < '0' || p[260] > '7') return 1;
             rm_sline = p;
+        } else if (tag == 'H') {
+            /* a content-addressed interface header: bound by its full digest, not by stat identity */
+            if (e - at < 2 + 66 || p[64] != ' ' || !rm_cxif(p + 65) || rm_chash(p + 65, hex)) return 1;
+            if (!tx_same(hex, 64, p, 64)) return 1;
         } else if (tag == 'P' || tag == 'R') {
             if (e - at < 2 + 66 || p[64] != ' ') return 1;
             if (tag == 'P') {
@@ -795,7 +834,12 @@ static void rm_store(const char *ah, const char *prod, const char *hex, const ch
         rm_log[e] = 0;
         tag = rm_log[at];
         p = (char *)rm_log + at + 2;
-        if (tag == 'P') {
+        if ((tag == 'P' || (tag == 'A' && sy_stat(p, &st) != -ENOENT)) && rm_cxif(p)) {
+            /* a header the plan probed as absent and then wrote itself is bound the same way as one it read.
+               the name is the first 16 hex of the digest of the bytes: both must agree, and the full digest is kept */
+            const char *nm = p + tx_len(p, 4096) - 18;
+            if (rm_chash(p, id) || !tx_same(id, 16, nm, 16) || rm_line(&o, &on, &oc, 'H', id, p)) goto out;
+        } else if (tag == 'P') {
             if (rm_ident(p, id, rm_t0) || rm_line(&o, &on, &oc, 'P', id, p)) goto out;
         } else if (tag == 'A') {
             if (sy_stat(p, &st) != -ENOENT || rm_line(&o, &on, &oc, 'A', 0, p)) goto out;
