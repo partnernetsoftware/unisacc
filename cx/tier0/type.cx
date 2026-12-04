@@ -6,16 +6,17 @@
  * cx/tier0/layout.tsv (char 1/1, short 2/2, int 4/4, long/ptr 8/8; records align fields and round up).
  * Scalars still live in 8-byte slots, so ty_elem (pointer stride) stays 1 for char and 8 otherwise.
  * Functions that add rows return -1 when the table is full; callers reject as capacity. */
-enum { TY_LONG = 0, TY_CHAR = 1, TY_INT = 2, TY_UINT = 3 };
-enum { TK_LONG = 0, TK_CHAR = 1, TK_INT = 2, TK_UINT = 3, TK_PTR = 4, TK_ARR = 5, TK_REC = 6 };
+enum { TY_LONG = 0, TY_CHAR = 1, TY_INT = 2, TY_UINT = 3, TY_SHORT = 4, TY_VOID = 5, TY_UCHAR = 6, TY_USHORT = 7 };
+enum { TK_LONG = 0, TK_CHAR = 1, TK_INT = 2, TK_UINT = 3, TK_PTR = 4, TK_ARR = 5, TK_REC = 6, TK_UNION = 7, TK_SHORT = 8, TK_VOID = 9, TK_UCHAR = 10, TK_USHORT = 11 };
 enum { TY_MAX = 4096, TY_MAXF = 8192 };
 
 typedef struct { int kind, size, align, base, ptr, n, f0, nf; } ty_row; /* ptr: index of pointer-to + 1 (0 none) */
 typedef struct { char name[64]; int ty; long off; } ty_fld;
 static ty_row g_t[TY_MAX] = {
     { TK_LONG, 8, 8, 0, 0, 0, 0, 0 }, { TK_CHAR, 1, 1, 0, 0, 0, 0, 0 },
-    { TK_INT, 4, 4, 0, 0, 0, 0, 0 }, { TK_UINT, 4, 4, 0, 0, 0, 0, 0 } };
-static int g_nt = 4;
+    { TK_INT, 4, 4, 0, 0, 0, 0, 0 }, { TK_UINT, 4, 4, 0, 0, 0, 0, 0 }, { TK_SHORT, 2, 2, 0, 0, 0, 0, 0 }, { TK_VOID, 0, 1, 0, 0, 0, 0, 0 },
+    { TK_UCHAR, 1, 1, 0, 0, 0, 0, 0 }, { TK_USHORT, 2, 2, 0, 0, 0, 0, 0 } };
+static int g_nt = 8;
 static ty_fld g_tf[TY_MAXF];
 static int g_ntf;
 
@@ -30,7 +31,12 @@ int ty_size(int t) { return g_t[t].size; }
 int ty_align(int t) { return g_t[t].align; }
 int ty_isptr(int t) { return g_t[t].kind == TK_PTR; }
 int ty_deref(int t) { return g_t[t].kind == TK_PTR ? g_t[t].base : t; }
-int ty_elem(int t) { return (g_t[t].kind == TK_PTR && g_t[g_t[t].base].kind == TK_CHAR) ? 1 : 8; }
+int ty_unsigned(int t) { int k = g_t[t].kind; return k == TK_UINT || k == TK_UCHAR || k == TK_USHORT; }
+int ty_base(int t) { return g_t[t].base; }
+int ty_isrec(int t) { return g_t[t].kind == TK_REC || g_t[t].kind == TK_UNION; }
+/* pointer stride = the pointee's real C size (char 1, short 2, int 4, long/pointer 8, record its size);
+ * 0 for void and incomplete records (callers reject arithmetic on those); 8 for a non-pointer */
+int ty_elem(int t) { return g_t[t].kind == TK_PTR ? g_t[g_t[t].base].size : 8; }
 int ty_ptr(int t) {
     int p;
     if (g_t[t].ptr) return g_t[t].ptr - 1;
@@ -44,17 +50,22 @@ int ty_array(int elem, int n) {
     return ty_new(TK_ARR, g_t[elem].size * n, g_t[elem].align, elem, n);
 }
 /* records: ty_rec_begin, then ty_rec_field per member in order, then ty_rec_end (rounds the size) */
-int ty_rec_begin(void) { int r = ty_new(TK_REC, 0, 1, 0, 0); if (r >= 0) g_t[r].f0 = g_ntf; return r; }
+int ty_rec_begin(int is_union) { int r = ty_new(is_union ? TK_UNION : TK_REC, 0, 1, 0, 0); if (r >= 0) g_t[r].f0 = g_ntf; return r; }
+/* (re)open an incomplete record row (made by a forward `struct tag` reference) for its definition */
+void ty_rec_open(int rec) { ty_row *r = &g_t[rec]; r->f0 = g_ntf; r->nf = 0; r->size = 0; r->align = 1; r->n = 0; }
+int ty_rec_done(int rec) { return g_t[rec].n; }
 long ty_rec_field(int rec, const char *name, int t) {
     ty_row *r = &g_t[rec]; int a = g_t[t].align, k; long off;
     if (g_ntf >= TY_MAXF) return -1;
-    off = ((long)r->size + a - 1) / a * a;
+    off = r->kind == TK_UNION ? 0 : ((long)r->size + a - 1) / a * a;
     for (k = 0; k < 63 && name[k]; k++) g_tf[g_ntf].name[k] = name[k];
     g_tf[g_ntf].name[k] = 0; g_tf[g_ntf].ty = t; g_tf[g_ntf].off = off; g_ntf++; r->nf++;
-    r->size = (int)(off + g_t[t].size); if (a > r->align) r->align = a;
+    if (off + g_t[t].size > r->size) r->size = (int)(off + g_t[t].size);
+    if (a > r->align) r->align = a;
     return off;
 }
-void ty_rec_end(int rec) { ty_row *r = &g_t[rec]; r->size = (r->size + r->align - 1) / r->align * r->align; }
+/* close a record: round the size up to its alignment and mark it complete (n = 1) */
+void ty_rec_end(int rec) { ty_row *r = &g_t[rec]; r->size = (r->size + r->align - 1) / r->align * r->align; r->n = 1; }
 /* field lookup: returns the field's type and stores its offset, or -1 when rec has no such member */
 int ty_field(int rec, const char *name, long *off) {
     int i, k;
@@ -64,3 +75,6 @@ int ty_field(int rec, const char *name, long *off) {
     }
     return -1;
 }
+/* drop every row past the fixed scalars (and their cached pointer rows): t0_try_run calls this so
+ * repeated runs in one process start from the same table */
+void ty_reset(void) { int i; for (i = 0; i < 8; i++) g_t[i].ptr = 0; g_nt = 8; g_ntf = 0; }
