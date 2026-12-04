@@ -1,0 +1,125 @@
+/* tools/check-runsplit-ifkey.cx -- a unit object is keyed by the INTERFACE of the modules it uses, not their source.
+ *   sh ./unisacc.com tools/check-runsplit-ifkey.cx --          (product: $UNISACC_COM, default ./unisacc.com)
+ * Fixture, written into a private directory: module um/m.cx (um_val) and a root r.cx that uses it and sys.io.
+ * Each step runs the root with UNISACC_RUN_SPLIT=1 on one cache directory and counts the new *.uo files, and
+ * runs it again with UNISACC_RUN_SPLIT=0 on another cache directory as the whole-program reference:
+ *   cold        first run: rc 5, split equals whole
+ *   impl-edit   the body of um_val changes (x + 1 -> x + 2), the interface does not: rc 6 on both routes (the
+ *               cached root object is linked with the new module object), and exactly ONE new unit object
+ *               (the module); a product that keys users by module source stores two
+ *   impl-shadow a second body change run with UNISACC_RUN_SPLIT=shadow: rc 7, equal to whole
+ *   iface-edit  the module gains an exported function: the root is recompiled, exactly TWO new unit objects
+ *   iface-type  um_val's parameter type changes (int -> long): again exactly two new unit objects, rc equal
+ * Nested fixture: root n.cx uses un.outer, un.outer uses un.inner; only un/inner.cx is edited:
+ *   nested.inner-impl         body change: rc 24 on both routes and exactly ONE new unit object (inner)
+ *   nested.inner-impl-shadow  rc 26 under shadow, equal to whole
+ *   nested.inner-iface        parameter type int -> long: rc 28 on both routes (count reported, not asserted:
+ *                             whether the root sees the inner interface depends on the forced header list)
+ * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_RUNSPLIT_IFKEY<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use cxlib.netpack
+
+static char ri_root[4096], ri_work[4096], ri_prod[4200], ri_cs[4200], ri_c0[4200], ri_envs[4300], ri_env0[4300], ri_dps[4300], ri_dp0[4300];
+static char ri_src[4300], ri_mod[4300];
+static int ri_elf, ri_pass, ri_fail;
+
+static void ri_note(int ok, const char *name, const char *detail) {
+    printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? detail : "-");
+    if (ok) ri_pass++; else ri_fail++;
+}
+static void ri_die(const char *m) { fprintf(stderr, "check-runsplit-ifkey: REFUSE %s\n", m); exit(2); }
+static void ri_put(const char *path, const char *s) { if (sy_write_file(path, s, tx_len(s, 1L << 20), 0644)) ri_die(path); }
+
+static int ri_run(const char *split, np_result *r) {
+    char *av[5]; const char *env[6]; char why[512], sv[64]; int k = 0, ek = 0;
+    if (!ri_elf) av[k++] = "sh";
+    av[k++] = ri_prod; av[k++] = ri_src; av[k++] = "--"; av[k] = 0;
+    tx_snprintf(sv, sizeof sv, "UNISACC_RUN_SPLIT=%s", split);
+    env[ek++] = split[0] == '0' ? ri_env0 : ri_envs;
+    env[ek++] = "UNISA_CONTAINER=";
+    env[ek++] = split[0] == '0' ? ri_dp0 : ri_dps;   /* a dev-product launcher takes its cache dir from DEV_PRODUCT_CACHE */
+    env[ek++] = sv;
+    env[ek] = 0;
+    return np_run(av, ri_work, (char *const *)env, 50, r, why, sizeof why);
+}
+static int ri_uo_count(void) {
+    char d[4400]; DIR *dp; struct dirent *e; int n = 0;
+    tx_snprintf(d, sizeof d, "%s/unitobj", ri_cs);
+    dp = opendir(d);
+    if (!dp) return 0;
+    while ((e = readdir(dp)) != 0) { long l = tx_len(e->d_name, 256); if (l > 3 && !tx_cmp(e->d_name + l - 3, 3, ".uo", 3)) n++; }
+    closedir(dp);
+    return n;
+}
+static int ri_same(const np_result *a, const np_result *b) {
+    return a->rc == b->rc && a->outn == b->outn && (!a->outn || !memcmp(a->out, b->out, a->outn));
+}
+/* write the module, run MODE and the whole-program reference; WANT rc, NEW unit objects expected (-1: not asserted) */
+static void ri_step(const char *name, const char *mod, const char *mode, int want, int want_new) {
+    np_result a = {0}, b = {0}; char det[256]; int t, u0, u1;
+    ri_put(ri_mod, mod);
+    u0 = ri_uo_count();
+    t = ri_run(mode, &a);
+    u1 = ri_uo_count();
+    t |= ri_run("0", &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d(want %d) out=%ld/%ld uo_new=%d(want %d)", a.rc, b.rc, want, (long)a.outn, (long)b.outn, u1 - u0, want_new);
+    ri_note(!t && a.rc == want && ri_same(&a, &b) && (want_new < 0 || u1 - u0 == want_new), name, det);
+    np_free(&a); np_free(&b);
+}
+
+int main(int argc, char **argv) {
+    char p[4300], l1[4300], l2[4300], det[128]; const char *e, *td; int u;
+    (void)argv;
+    if (argc != 1) ri_die("usage: check-runsplit-ifkey.cx --");
+    if (!getcwd(ri_root, sizeof ri_root)) ri_die("getcwd");
+    e = sy_env("UNISACC_COM");
+    tx_snprintf(p, sizeof p, "%s/unisacc.com", ri_root);
+    if (!realpath(e && e[0] ? e : p, ri_prod)) ri_die("product path");
+    { unsigned char *mg = 0; int64_t n = 0;
+      if (sy_read_file(ri_prod, &mg, &n, 1L << 26) || !mg) ri_die("read product");
+      ri_elf = n > 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F';
+      mm_free(mg); }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "check-runsplit-ifkey-", ri_work, (int)sizeof ri_work)) ri_die("mkdtemp");
+    tx_snprintf(ri_cs, sizeof ri_cs, "%s/cache-split", ri_work); tx_snprintf(ri_c0, sizeof ri_c0, "%s/cache-whole", ri_work);
+    tx_snprintf(ri_envs, sizeof ri_envs, "UNISACC_CACHE_DIR=%s", ri_cs); tx_snprintf(ri_env0, sizeof ri_env0, "UNISACC_CACHE_DIR=%s", ri_c0);
+    tx_snprintf(ri_dps, sizeof ri_dps, "DEV_PRODUCT_CACHE=%s", ri_cs); tx_snprintf(ri_dp0, sizeof ri_dp0, "DEV_PRODUCT_CACHE=%s", ri_c0);
+    tx_snprintf(p, sizeof p, "%s/um", ri_work);
+    if (sy_mkdir_all(ri_cs, 0700) || sy_mkdir_all(ri_c0, 0700) || sy_mkdir_all(p, 0700)) ri_die("mkdir");
+    tx_snprintf(l1, sizeof l1, "%s/cx", ri_root); tx_snprintf(l2, sizeof l2, "%s/cx", ri_work);
+    if (symlink(l1, l2)) ri_die("symlink cx");
+    tx_snprintf(p, sizeof p, "%s/cxroot.tsv", ri_work);
+    ri_put(p, "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\nR\tun\tun\n");
+    tx_snprintf(ri_src, sizeof ri_src, "%s/r.cx", ri_work);
+    tx_snprintf(ri_mod, sizeof ri_mod, "%s/um/m.cx", ri_work);
+    ri_put(ri_src, "#pragma cx use sys.io\n#pragma cx use um.m\nint main(void) { int v = (int)um_val(4); sy_printf(\"v=%d\\n\", v); return v; }\n");
+
+    ri_step("cold", "#pragma cx module m\nint um_val(int x) { return x + 1; }\n", "1", 5, -1);
+    u = ri_uo_count();
+    tx_snprintf(det, sizeof det, "uo=%d", u);
+    ri_note(u >= 3, "cold.split-active", det);
+    ri_step("impl-edit", "#pragma cx module m\nint um_val(int x) { return x + 2; }\n", "1", 6, 1);
+    ri_step("impl-shadow", "#pragma cx module m\nint um_val(int x) { return x + 3; }\n", "shadow", 7, -1);
+    ri_step("iface-edit", "#pragma cx module m\nint um_val(int x) { return x + 3; }\nint um_two(void) { return 2; }\n", "1", 7, 2);
+    ri_step("iface-type", "#pragma cx module m\nlong um_val(long x) { return x + 4; }\nint um_two(void) { return 2; }\n", "1", 8, 2);
+    /* nested: root n.cx uses un.outer only, un.outer uses un.inner; the edited file is always un/inner.cx */
+    tx_snprintf(p, sizeof p, "%s/un", ri_work);
+    if (sy_mkdir_all(p, 0700)) ri_die("mkdir un");
+    tx_snprintf(ri_src, sizeof ri_src, "%s/n.cx", ri_work);
+    ri_put(ri_src, "#pragma cx use sys.io\n#pragma cx use un.outer\nint main(void) { int v = uo_val(10); sy_printf(\"n=%d\\n\", v); return v; }\n");
+    tx_snprintf(p, sizeof p, "%s/un/outer.cx", ri_work);
+    ri_put(p, "#pragma cx module outer\n#pragma cx use un.inner\nint uo_val(int x) { return (int)ui_val(x) * 2; }\n");
+    tx_snprintf(ri_mod, sizeof ri_mod, "%s/un/inner.cx", ri_work);
+    ri_step("nested.cold", "#pragma cx module inner\nint ui_val(int x) { return x + 1; }\n", "1", 22, -1);
+    ri_step("nested.inner-impl", "#pragma cx module inner\nint ui_val(int x) { return x + 2; }\n", "1", 24, 1);
+    ri_step("nested.inner-impl-shadow", "#pragma cx module inner\nint ui_val(int x) { return x + 3; }\n", "shadow", 26, -1);
+    ri_step("nested.inner-iface", "#pragma cx module inner\nlong ui_val(long x) { return x + 4; }\n", "1", 28, -1);
+    printf("CHECK_RUNSPLIT_IFKEY\tpass=%d\tfail=%d\n", ri_pass, ri_fail);
+    return ri_fail ? 1 : 0;
+}

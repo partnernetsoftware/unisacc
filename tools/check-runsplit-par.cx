@@ -1,0 +1,111 @@
+/* tools/check-runsplit-par.cx -- parallel unit compile of the split -run route equals the serial one.
+ *   sh ./unisacc.com tools/check-runsplit-par.cx --          (product: $UNISACC_COM, default ./unisacc.com)
+ * Fixture: a root using sys.io and four local modules up.a .. up.d. The same cold run twice, each on its own
+ * cache directory: UNISACC_RUN_SPLIT_JOBS=1 (serial) and unset (parallel):
+ *   eq          exit code, stdout and stderr equal (rc 46)
+ *   uo-same     the two caches hold the same unit object names with the same bytes, at least 6 of them
+ *   bad-unit    one module does not compile: both runs give the same exit code, stdout and stderr (the
+ *               failing unit is compiled again by the serial loop, which prints the diagnostics)
+ * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_RUNSPLIT_PAR<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0.
+ * It does not prove that children ran: a product without the switch passes too (both runs serial). Timing is
+ * not asserted here. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use cxlib.netpack
+
+static char rq_root[4096], rq_work[4096], rq_prod[4200], rq_src[4300];
+static int rq_elf, rq_pass, rq_fail;
+
+static void rq_note(int ok, const char *name, const char *detail) {
+    printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? detail : "-");
+    if (ok) rq_pass++; else rq_fail++;
+}
+static void rq_die(const char *m) { fprintf(stderr, "check-runsplit-par: REFUSE %s\n", m); exit(2); }
+static void rq_put(const char *rel, const char *s) {
+    char p[4400];
+    tx_snprintf(p, sizeof p, "%s/%s", rq_work, rel);
+    if (sy_write_file(p, s, tx_len(s, 1L << 20), 0644)) rq_die(p);
+}
+/* one cold run on cache directory rq_work/TAG; serial: UNISACC_RUN_SPLIT_JOBS=1 */
+static int rq_run(const char *tag, int serial, np_result *r) {
+    char *av[5]; const char *env[7]; char why[512]; static char c1[4400], c2[4400]; int k = 0, ek = 0;
+    if (!rq_elf) av[k++] = "sh";
+    av[k++] = rq_prod; av[k++] = rq_src; av[k++] = "--"; av[k] = 0;
+    tx_snprintf(c1, sizeof c1, "UNISACC_CACHE_DIR=%s/%s", rq_work, tag);
+    tx_snprintf(c2, sizeof c2, "DEV_PRODUCT_CACHE=%s/%s", rq_work, tag);
+    env[ek++] = c1; env[ek++] = c2; env[ek++] = "UNISA_CONTAINER="; env[ek++] = "UNISACC_RUN_SPLIT=1";
+    if (serial) env[ek++] = "UNISACC_RUN_SPLIT_JOBS=1";
+    env[ek] = 0;
+    return np_run(av, rq_work, (char *const *)env, 50, r, why, sizeof why);
+}
+static int rq_same(const np_result *a, const np_result *b) {
+    return a->rc == b->rc && a->outn == b->outn && (!a->outn || !memcmp(a->out, b->out, a->outn)) &&
+           a->errn == b->errn && (!a->errn || !memcmp(a->err, b->err, a->errn));
+}
+/* unit objects of cache A: count, and how many are missing or different in cache B */
+static void rq_uo_cmp(const char *ta, const char *tb, int *count, int *bad) {
+    char d[4400], pa[4600], pb[4600]; DIR *dp; struct dirent *e;
+    *count = 0; *bad = 0;
+    tx_snprintf(d, sizeof d, "%s/%s/unitobj", rq_work, ta);
+    dp = opendir(d);
+    if (!dp) return;
+    while ((e = readdir(dp)) != 0) {
+        long l = tx_len(e->d_name, 256); unsigned char *a = 0, *b = 0; int64_t an = 0, bn = 0;
+        if (l <= 3 || tx_cmp(e->d_name + l - 3, 3, ".uo", 3)) continue;
+        *count = *count + 1;
+        tx_snprintf(pa, sizeof pa, "%s/%s", d, e->d_name);
+        tx_snprintf(pb, sizeof pb, "%s/%s/unitobj/%s", rq_work, tb, e->d_name);
+        if (sy_read_file(pa, &a, &an, 1L << 26) || sy_read_file(pb, &b, &bn, 1L << 26) || !a || !b || an != bn || memcmp(a, b, (size_t)an)) *bad = *bad + 1;
+        mm_free(a); mm_free(b);
+    }
+    closedir(dp);
+}
+
+int main(int argc, char **argv) {
+    char p[4300], l1[4300], l2[4300], det[256]; const char *e, *td; np_result a = {0}, b = {0}; int t, n1, bad1, n2, bad2;
+    (void)argv;
+    if (argc != 1) rq_die("usage: check-runsplit-par.cx --");
+    if (!getcwd(rq_root, sizeof rq_root)) rq_die("getcwd");
+    e = sy_env("UNISACC_COM");
+    tx_snprintf(p, sizeof p, "%s/unisacc.com", rq_root);
+    if (!realpath(e && e[0] ? e : p, rq_prod)) rq_die("product path");
+    { unsigned char *mg = 0; int64_t n = 0;
+      if (sy_read_file(rq_prod, &mg, &n, 1L << 26) || !mg) rq_die("read product");
+      rq_elf = n > 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F';
+      mm_free(mg); }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "check-runsplit-par-", rq_work, (int)sizeof rq_work)) rq_die("mkdtemp");
+    tx_snprintf(p, sizeof p, "%s/up", rq_work);
+    if (sy_mkdir_all(p, 0700)) rq_die("mkdir");
+    tx_snprintf(l1, sizeof l1, "%s/cx", rq_root); tx_snprintf(l2, sizeof l2, "%s/cx", rq_work);
+    if (symlink(l1, l2)) rq_die("symlink cx");
+    rq_put("cxroot.tsv", "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\n");
+    tx_snprintf(rq_src, sizeof rq_src, "%s/r.cx", rq_work);
+    rq_put("r.cx", "#pragma cx use sys.io\n#pragma cx use up.a\n#pragma cx use up.b\n#pragma cx use up.c\n#pragma cx use up.d\n"
+                   "int main(void) { int v = pa_val(1) + pb_val(2) + pc_val(3) + pd_val(4); sy_printf(\"v=%d\\n\", v); sy_eprintf(\"e=%d\\n\", v); return v; }\n");
+    rq_put("up/a.cx", "#pragma cx module a\nint pa_val(int x) { return x + 1; }\n");
+    rq_put("up/b.cx", "#pragma cx module b\nint pb_val(int x) { int i, s = 0; for (i = 0; i < x; i++) s += 3; return s; }\n");
+    rq_put("up/c.cx", "#pragma cx module c\nint pc_val(int x) { return x * 4; }\n");
+    rq_put("up/d.cx", "#pragma cx module d\nint pd_val(int x) { return x * 5 + 6; }\n");
+
+    t = rq_run("cs", 1, &a) | rq_run("cp", 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d(want 46) out=%ld/%ld err=%ld/%ld", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn);
+    rq_note(!t && a.rc == 46 && rq_same(&a, &b), "eq", det);
+    np_free(&a); np_free(&b);
+    rq_uo_cmp("cs", "cp", &n1, &bad1); rq_uo_cmp("cp", "cs", &n2, &bad2);
+    tx_snprintf(det, sizeof det, "serial=%d parallel=%d differ=%d/%d", n1, n2, bad1, bad2);
+    rq_note(n1 >= 6 && n1 == n2 && !bad1 && !bad2, "uo-same", det);
+
+    rq_put("up/c.cx", "#pragma cx module c\nint pc_val(int x) { return x * ; }\n");
+    t = rq_run("bs", 1, &a) | rq_run("bp", 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d out=%ld/%ld err=%ld/%ld", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn);
+    rq_note(!t && a.rc != 0 && a.rc != 46 && rq_same(&a, &b), "bad-unit", det);
+    np_free(&a); np_free(&b);
+    printf("CHECK_RUNSPLIT_PAR\tpass=%d\tfail=%d\n", rq_pass, rq_fail);
+    return rq_fail ? 1 : 0;
+}

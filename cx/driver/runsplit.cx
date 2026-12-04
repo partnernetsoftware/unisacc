@@ -74,6 +74,33 @@ static int rspl_cat_u(char *dst, int cap, int *at, unsigned long long v) {
 }
 
 /* Resolve <cache-base>/unitobj directory. Returns 0 on success, 1 if disabled/unavailable. */
+/* UNISACC_RUN_SPLIT_WHY=1: one stderr line `RUN_SPLIT_WHY<TAB>stage<TAB>code` per fallback or refusal of the
+ * split route. Unset (the default) nothing is written, so the silent-fallback contract is unchanged.
+ * Stages: args (code = unit count), abi (code = rspl_hdr_needs_fallback reason; 1 is also an unreadable
+ * interface header), closure, unit-compile (code = unit index), link (code = ol_link rc), shadow (code 1 =
+ * plain objects), drive (cache, mode, container or target not usable). */
+static void rspl_why(const char *stage, int code) {
+    const char *v = sy_env("UNISACC_RUN_SPLIT_WHY");
+    char m[96];
+    int at = 0;
+    if (!v || v[0] != '1' || v[1]) return;
+    if (rspl_cat(m, (int)sizeof m, &at, "RUN_SPLIT_WHY\t") || rspl_cat(m, (int)sizeof m, &at, stage) ||
+        rspl_cat(m, (int)sizeof m, &at, "\t") || rspl_cat_u(m, (int)sizeof m, &at, (unsigned long long)(code < 0 ? 0 : code)) ||
+        rspl_cat(m, (int)sizeof m, &at, "\n")) return;
+    (void)sy_write_all(2, m, at);
+}
+
+/* 1 while the units of this split run are compiled as plain unit objects (see rspl_try). */
+static int g_plain;
+/* 1 when the runtime closure could not be compiled: not a fault of the user program, so rspl_drive falls
+   back to the whole-program route instead of reporting a unit compile error. */
+static int g_closure_fail;
+/* UNISACC_RUN_SPLIT_PLAIN=0 keeps the old behaviour: a variadic interface falls back (abi reason 2). */
+static int rspl_plain_allowed(void) {
+    const char *v = sy_env("UNISACC_RUN_SPLIT_PLAIN");
+    return !(v && v[0] == 48 && !v[1]);
+}
+
 static int rspl_cache_dir(char *out, int cap) {
     const char *rc = sy_env("UNISACC_RUN_CACHE");
     const char *uc = sy_env("UNISACC_UNIT_CACHE");
@@ -144,6 +171,7 @@ static int rspl_idch(unsigned char c) {
  *   3 = function pointer '(*' (indirect call internal ABI vs exported SysV shim)
  *   4 = float/double parameter or return (integer-only SysV bridge)
  * Returns 0 when split-safe, or non-zero reason code to fall back cleanly. */
+static int g_skip_variadic; /* 1: reason 2 is not reported (plain unit objects keep the variadic convention) */
 static int rspl_hdr_needs_fallback(const unsigned char *hb, int64_t hn) {
     int64_t i = 0;
     int bdepth = 0, pdepth = 0, commas = 0;
@@ -174,7 +202,7 @@ static int rspl_hdr_needs_fallback(const unsigned char *hb, int64_t hn) {
             if (i < hn) i++;
             continue;
         }
-        if (c == '.' && i + 2 < hn && hb[i + 1] == '.' && hb[i + 2] == '.') return 2;
+        if (c == '.' && i + 2 < hn && hb[i + 1] == '.' && hb[i + 2] == '.') { if (!g_skip_variadic) return 2; i += 3; continue; }
         if (c == '{') { bdepth++; i++; continue; }
         if (c == '}') { if (bdepth > 0) bdepth--; i++; continue; }
         if (c == '(') {
@@ -247,6 +275,32 @@ static int rspl_preflight_abi(int nsrc, const char *const *srcv,
     return 0;
 }
 
+/* Identity of one forced interface header. A generated module interface (first line
+ * "/* CXIF v0 module NAME src-sha256 HHHHHHHHHHHHHHHH ...", guard CXIF_NAME_HHHHHHHHHHHHHHHH) names the
+ * sha256 prefix of the module SOURCE: with it in the key every user of a module was recompiled when only
+ * the module body changed. The 16 characters are masked wherever they occur, so the identity is the
+ * interface text alone (declarations and types); any other header is hashed as it is. */
+static int rspl_if_hash(const unsigned char *hb, long hn, char hex[65]) {
+    static const char tag[] = "src-sha256 ";
+    long i, t = -1, k;
+    unsigned char *nb;
+    int rc;
+    if (hn < 9 || !tx_prefix((const char *)hb, hn, "/* CXIF v", 9)) return sy_sha256_hex(hb, hn, hex);
+    for (i = 0; i + 11 + 16 <= hn && hb[i] != 10; i++) if (!tx_cmp((const char *)hb + i, 11, tag, 11)) { t = i + 11; break; }
+    if (t < 0) return sy_sha256_hex(hb, hn, hex);
+    for (k = 0; k < 16; k++) {
+        unsigned char c = hb[t + k];
+        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return sy_sha256_hex(hb, hn, hex);
+    }
+    nb = (unsigned char *)mm_alloc(hn + 1);
+    if (!nb) return 1;
+    for (i = 0; i < hn; i++) nb[i] = hb[i];
+    for (i = 0; i + 16 <= hn; i++) if (!tx_cmp((const char *)hb + i, 16, (const char *)hb + t, 16)) { for (k = 0; k < 16; k++) nb[i + k] = 120; i += 15; }
+    rc = sy_sha256_hex(nb, hn, hex);
+    mm_free(nb);
+    return rc;
+}
+
 /* Build header identity list for one unit from NUL-delimited forced-include list.
  * Always includes "rt:RT_EXTERN" and "closure:<clo_sha>". Returns count or -1 on error. */
 static int rspl_collect_hdrs(const unsigned char *ib, int il, const char clo_sha[65],
@@ -271,7 +325,7 @@ static int rspl_collect_hdrs(const unsigned char *ib, int il, const char clo_sha
                 int64_t hn = 0;
                 char hex[65];
                 if (sy_read_file(hp, &hb, &hn, 1L << 24) || !hb) return -1;
-                if (sy_sha256_hex(hb, (long)hn, hex)) { mm_free(hb); return -1; }
+                if (rspl_if_hash(hb, (long)hn, hex)) { mm_free(hb); return -1; }
                 mm_free(hb);
                 if (rspl_cat(pool[nh], 80, &at, "if:") || rspl_cat(pool[nh], 80, &at, hex)) return -1;
             }
@@ -421,6 +475,21 @@ static int rspl_dep_file(RsplSet *s, const char *full, const unsigned char *nm, 
     return 0;
 }
 
+/* A used module enters the key of its user by name and resolved path only: what the user compiles
+ * against is the forced interface header (rspl_collect_hdrs, "if:"), never the module source, which is the
+ * input of the module's own unit. Absent -> "ab:" record as for any file. */
+static int rspl_dep_use(RsplSet *s, const char *full, const unsigned char *nm, long nl, int *found) {
+    sy_stat_t st;
+    int sr = sy_stat(full, &st);
+    long fl = rspl_len(full, RSPL_PATH_CAP);
+    if (found) *found = 0;
+    if (fl < 0) return 1;
+    if (sr == -ENOENT) return rspl_set_add(s, "ab:", nm, nl, (const unsigned char *)"absent", 6);
+    if (sr || st.kind != 'f') return 1;
+    if (found) *found = 1;
+    return rspl_set_add(s, "us:", nm, nl, (const unsigned char *)full, fl);
+}
+
 /* Module NAME used from the file at PATH (directory length DL): beside the user,
  * then the nearest cxroot.tsv above it (longest R prefix), as the product does. */
 static int rspl_mod(RsplSet *s, const char *path, long dl, const unsigned char *name, long nl, int depth) {
@@ -443,7 +512,8 @@ static int rspl_mod(RsplSet *s, const char *path, long dl, const unsigned char *
         int fa = (int)dl;
         if (rspl_cat(full, (int)sizeof full, &fa, rel) || rspl_cat(full, (int)sizeof full, &fa, ".cx")) return 1;
     }
-    if (rspl_dep_file(s, full, (const unsigned char *)idn, at + nl, depth, &found)) return 1;
+    (void)depth;
+    if (rspl_dep_use(s, full, (const unsigned char *)idn, at + nl, &found)) return 1;
     if (found) return 0;
     al = dl;
     for (;;) {
@@ -511,7 +581,7 @@ static int rspl_mod(RsplSet *s, const char *path, long dl, const unsigned char *
                 }
                 if (rspl_cat(full, (int)sizeof full, &fa, dirs) || rspl_cat(full, (int)sizeof full, &fa, "/") ||
                     rspl_cat(full, (int)sizeof full, &fa, rest) || rspl_cat(full, (int)sizeof full, &fa, ".cx")) return 1;
-                if (rspl_dep_file(s, full, (const unsigned char *)idn, at + nl, depth, &found)) return 1;
+                if (rspl_dep_use(s, full, (const unsigned char *)idn, at + nl, &found)) return 1;
                 return found ? 0 : 1;
             }
         }
@@ -651,11 +721,117 @@ int rspl_unit_key(char ukey[65], const char *cand_sha, const char *tgt, int leve
     set.nvis = 0;
     set.vis = (char *)mm_alloc((long)RSPL_MAX_HDRS * RSPL_PATH_CAP);
     if (!set.vis) return 1;
-    rc = rspl_set_add(&set, "key:", (const unsigned char *)"splitkey-v2", 11, (const unsigned char *)"", 0) ||
+    rc = rspl_set_add(&set, "key:", (const unsigned char *)"splitkey-v3", 11, (const unsigned char *)"", 0) ||
          rspl_env_ident(&set) || !path || rspl_abs(path, apath, (int)sizeof apath) || rspl_scan(&set, apath, sb, sn, 0);
     mm_free(set.vis);
     if (rc) return 1;
     return uo_key(ukey, cand_sha, tgt, level, 102, sb, sn, hptrs, set.nh);
+}
+
+/* ---- parallel unit compile (cold start) ----
+ * The units that miss the cache are compiled by forked children, at most rspl_jobs() at a time; a child
+ * compiles one unit exactly as the serial loop does and stores the object in the cache (uo_store is an
+ * atomic rename), nothing else. The parent then runs the unchanged serial loop, which finds the objects
+ * by key; the linked image is therefore built from the same bytes in the same order as a serial run.
+ * A child that fails or dies stores nothing: the serial loop compiles that unit itself and prints its
+ * diagnostics as before. The stderr of a child that succeeded is replayed in unit order (RR_TIME and
+ * PROFILE rows, warnings); a child that writes to stdout loses its pipe and counts as failed.
+ * UNISACC_RUN_SPLIT_JOBS: 1 keeps the serial route, unset means 8, at most 16. Needs the cache. */
+#define RSPL_JOBS_MAX 16
+typedef struct {
+    const char *src;
+    int cx;
+    unsigned char *sb;
+    long sn;
+    const char *cdir;
+    char ukey[65];
+    int (*compile_fn)(const char *, int, const char *, unsigned char *, long, unsigned char **, long *);
+} RsplJob;
+
+static int rspl_jobs(void) {
+    const char *e = sy_env("UNISACC_RUN_SPLIT_JOBS");
+    int n = 0;
+    if (!e || !e[0]) return 8;
+    while (*e >= 48 && *e <= 57 && n < 1000) { n = n * 10 + (*e - 48); e++; }
+    if (*e || n < 1) return 1;
+    return n > RSPL_JOBS_MAX ? RSPL_JOBS_MAX : n;
+}
+
+static int rspl_job_child(void *ud) {
+    RsplJob *jb = (RsplJob *)ud;
+    unsigned char *ob = 0;
+    long on = 0;
+    if (jb->compile_fn(jb->src, jb->cx, "RT_EXTERN", jb->sb, jb->sn, &ob, &on) || !ob || on <= 0) return 1;
+    return uo_store(jb->cdir, jb->ukey, ob, on) ? 1 : 0;
+}
+
+/* read FD to end of file into a fresh buffer (0 bytes -> *out 0); closes FD */
+static void rspl_drain(int fd, unsigned char **out, long *outn) {
+    long cap = 4096, n = 0;
+    unsigned char *b = (unsigned char *)mm_alloc(cap);
+    *out = 0; *outn = 0;
+    while (b) {
+        long r = sy_read(fd, b + n, cap - n);
+        if (r <= 0) break;
+        n += r;
+        if (n == cap) {
+            unsigned char *nb = (unsigned char *)mm_alloc(cap * 2);
+            if (!nb) break;
+            mm_copy(nb, (size_t)(cap * 2), b, (size_t)n);
+            mm_free(b); b = nb; cap = cap * 2;
+        }
+    }
+    sy_close(fd);
+    if (b && n > 0) { *out = b; *outn = n; } else if (b) mm_free(b);
+}
+
+static void rspl_prefetch(const char *cand_sha, const char *tgt, int level, int nsrc, const char *const *srcv,
+                          int (*inc_fn)(const char *, const unsigned char **, int *),
+                          int (*compile_fn)(const char *, int, const char *, unsigned char *, long, unsigned char **, long *),
+                          const char *cdir, const char clo_sha[65]) {
+    RsplJob *jobs;
+    int njobs = 0, j, at, cap = rspl_jobs();
+    if (cap < 2 || nsrc < 2) return;
+    jobs = (RsplJob *)mm_alloc((long)nsrc * (long)sizeof *jobs);
+    if (!jobs) return;
+    for (j = 0; j < nsrc; j++) {
+        unsigned char *sb = 0, *ob = 0;
+        int64_t sn = 0;
+        long on = 0;
+        const unsigned char *ib = 0;
+        int il = 0, cx = rspl_is_cx(srcv[j]);
+        RsplJob *jb = &jobs[njobs];
+        if (sy_read_file(srcv[j], &sb, &sn, 1L << 26) || !sb) continue;
+        if ((cx && inc_fn(srcv[j], &ib, &il)) ||
+            rspl_unit_key(jb->ukey, cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, cx ? ib : 0, cx ? il : 0, clo_sha)) { mm_free(sb); continue; }
+        if (uo_load(cdir, jb->ukey, &ob, &on) == 0) { uo_free(ob); mm_free(sb); continue; }
+        for (at = 0; at < njobs; at++) if (rspl_eqz(jobs[at].ukey, jb->ukey)) break;
+        if (at < njobs) { mm_free(sb); continue; }
+        jb->src = srcv[j]; jb->cx = cx; jb->sb = sb; jb->sn = (long)sn; jb->cdir = cdir; jb->compile_fn = compile_fn;
+        njobs++;
+    }
+    if (njobs >= 2) {
+        for (at = 0; at < njobs; at += cap) {
+            int pids[RSPL_JOBS_MAX], efd[RSPL_JOBS_MAX], k, wn = njobs - at < cap ? njobs - at : cap;
+            for (k = 0; k < wn; k++) {
+                int fds[2];
+                pids[k] = sy_fork_session(rspl_job_child, &jobs[at + k], fds);
+                efd[k] = -1;
+                if (pids[k] > 0) { sy_close(fds[0]); efd[k] = fds[1]; }
+            }
+            for (k = 0; k < wn; k++) {
+                unsigned char *eb = 0;
+                long en = 0;
+                int exited = 0, code = 1;
+                if (pids[k] <= 0) continue;
+                rspl_drain(efd[k], &eb, &en);
+                if (sy_wait_status(pids[k], 0, &exited, &code, 0) > 0 && exited && code == 0 && eb) (void)sy_write_all(2, eb, en);
+                if (eb) mm_free(eb);
+            }
+        }
+    }
+    for (j = 0; j < njobs; j++) mm_free(jobs[j].sb);
+    mm_free(jobs);
 }
 
 /* Try split-compile + objlink for a multi-unit lnx/x86_64 -run invocation.
@@ -678,16 +854,26 @@ int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const c
     if (img_out) *img_out = 0;
     if (imgn_out) *imgn_out = 0;
     if (!mode || !cand_sha || !cand_sha[0] || !tgt || !rspl_eqz(tgt, "lnx/x86_64") ||
-        nsrc < 2 || nsrc >= RSPL_MAX_UNITS || !srcv || !inc_fn || !compile_fn || !img_out || !imgn_out)
+        nsrc < 2 || nsrc >= RSPL_MAX_UNITS || !srcv || !inc_fn || !compile_fn || !img_out || !imgn_out) {
+        if (mode) rspl_why("args", nsrc);
         return 1;
+    }
     if (pid < 0) pid = 0;
-    if (rspl_preflight_abi(nsrc, srcv, inc_fn)) return 1;
+    /* A variadic cross-unit interface (reason 2) is the only shape the System V bridge loses that plain unit
+       objects keep: the whole split run then uses plain objects (closure and every unit, ol_link takes all
+       marked or none). The other reasons (more than 6 parameters, function pointer, float) still fall back. */
+    g_plain = 0; g_skip_variadic = 0; g_closure_fail = 0;
+    j = rspl_preflight_abi(nsrc, srcv, inc_fn);
+    if (j == 2 && rspl_plain_allowed()) { g_skip_variadic = 1; j = rspl_preflight_abi(nsrc, srcv, inc_fn); g_skip_variadic = 0; if (!j) g_plain = 1; }
+    if (j) { rspl_why("abi", j); return 1; }
     if (cxn_cache_allowed() && rspl_cache_dir(cdir, (int)sizeof cdir) == 0) use_cache = 1;
+    /* UNISACC_RUN_SPLIT_INJECT=closure (checks only): take the closure as not compilable, cached or not */
+    { const char *inj = sy_env("UNISACC_RUN_SPLIT_INJECT"); if (inj && rspl_eqz(inj, "closure")) { g_closure_fail = 1; rspl_why("closure", 1); return 1; } }
 
     /* 1. Load or compile the W2 runtime closure (-DRT_UNIT). */
     {
         const char *chdr[1];
-        chdr[0] = "rt:RT_UNIT:v2";
+        chdr[0] = g_plain ? "rt:RT_UNIT:v2:plain" : "rt:RT_UNIT:v2"; /* unit keys carry clo_sha, so they split by mode too */
         if (uo_key(clo_key, cand_sha, tgt, 0, 101,
                    (const unsigned char *)rspl_clo_src, (long)(sizeof rspl_clo_src - 1), chdr, 1))
             return 1;
@@ -696,7 +882,9 @@ int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const c
             if (!csrc) return 1;
             mm_copy(csrc, sizeof rspl_clo_src, rspl_clo_src, sizeof rspl_clo_src);
             if (compile_fn("rtclosure-root.c", 0, "RT_UNIT", csrc, (long)(sizeof rspl_clo_src - 1), &clo_b, &clo_n) || !clo_b || clo_n <= 0) {
+                g_closure_fail = 1;
                 if (clo_b) mm_free(clo_b);
+                rspl_why("closure", 0);
                 return 1;
             }
             if (use_cache) (void)uo_store(cdir, clo_key, clo_b, clo_n);
@@ -719,6 +907,9 @@ int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const c
     clo_b = 0;
     npaths = 1;
 
+    /* 1b. Cold start: compile the cache misses in parallel into the cache; the loop below then loads them. */
+    if (use_cache) rspl_prefetch(cand_sha, tgt, level, nsrc, srcv, inc_fn, compile_fn, cdir, clo_sha);
+
     /* 2. For each unit srcv[0..nsrc-1], lookup/compile USE35 object (-DRT_EXTERN). */
     for (j = 0; j < nsrc; j++) {
         unsigned char *sb = 0, *ob = 0;
@@ -737,6 +928,7 @@ int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const c
         if (!use_cache || uo_load(cdir, ukey, &ob, &on) != 0) {
             if (compile_fn(srcv[j], cx, "RT_EXTERN", sb, (long)sn, &ob, &on) || !ob || on <= 0) {
                 if (ob) mm_free(ob);
+                rspl_why("unit-compile", j);
                 goto fail;
             }
             if (use_cache) (void)uo_store(cdir, ukey, ob, on);
@@ -765,11 +957,13 @@ int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const c
         paths = 0;
         if (lrc || !img || imgn <= 0) {
             if (img) mm_free(img);
+            rspl_why("link", lrc);
             return 1;
         }
         if (mode == 2) {
             /* shadow mode: validated link without executing user program twice */
             mm_free(img);
+            rspl_why("shadow", g_plain);
             return 1;
         }
         *img_out = img;
@@ -806,13 +1000,15 @@ static int g_compile_err;
 static int rspl_drive_compile(const char *unit_src, int cx, const char *rt_macro,
                               unsigned char *sb, long sn, unsigned char **ob, long *on) {
     unsigned char one = 1;
+    unsigned char two[2];
     char why[128];
     long ml = rspl_len(rt_macro, 32);
     int pr;
+    two[0] = 1; two[1] = 1; /* \0cli/funit of 2 bytes selects plain unit calls (src/driver/unitplain.cx up_funit) */
     if (ml <= 0) { mm_free(sb); return 1; }
     if (g_rst) g_rst();
     if (g_put("\0cli/object", 11, &one, 1)) { mm_free(sb); return 1; }
-    if (g_put("\0cli/funit", 10, &one, 1)) { g_pop(); mm_free(sb); return 1; }
+    if (g_put("\0cli/funit", 10, g_plain ? two : &one, g_plain ? 2 : 1)) { g_pop(); mm_free(sb); return 1; }
     if (g_put("\0cli/defines", 12, (const unsigned char *)rt_macro, (int)ml + 1)) { g_pop(); g_pop(); mm_free(sb); return 1; }
     why[0] = 0;
     pr = g_obj(g_span, g_put, g_pop, g_obj_route, g_tgt, unit_src, cx, sb, sn, ob, on, why, 128);
@@ -822,6 +1018,8 @@ static int rspl_drive_compile(const char *unit_src, int cx, const char *rt_macro
         if (pr == 1) g_compile_err = 1;
         return pr;
     }
+    /* the same mark up_mark puts on a plain unit object: ol_link takes all marked objects or none */
+    if (g_plain && ob && *ob && on && *on > 16 && (*ob)[0] == 127 && (*ob)[4] == 2) (*ob)[6] = 0x50;
     return 0;
 }
 
@@ -885,13 +1083,15 @@ int rspl_drive(const char *cont_path, const char *tgt, int level, int nsrc, cons
     char cand_sha[65];
     int at = 0, rc;
     const char *ol = level == 1 ? "/object/O1" : level == 2 ? "/object/O2" : "/object/O0";
-    if (!cxn_cache_allowed() || !rspl_mode() || !cont_path || !cont_path[0] || !tgt || !rspl_eqz(tgt, "lnx/x86_64")) return 1;
-    if (rspl_cand_id(cont_path, cand_sha)) return 1;
+    if (!rspl_mode()) return 1;
+    if (!cxn_cache_allowed() || !cont_path || !cont_path[0] || !tgt || !rspl_eqz(tgt, "lnx/x86_64")) { rspl_why("drive", 1); return 1; }
+    if (rspl_cand_id(cont_path, cand_sha)) { rspl_why("drive", 2); return 1; }
     g_obj_route[0] = 0;
     if (rspl_cat(g_obj_route, (int)sizeof g_obj_route, &at, tgt) ||
         rspl_cat(g_obj_route, (int)sizeof g_obj_route, &at, ol)) return 1;
     g_rst = rst; g_span = span; g_put = put; g_pop = pop; g_obj = obj; g_tgt = tgt; g_compile_err = 0;
     rc = rspl_try(cand_sha, tgt, level, nsrc, srcv, inc, rspl_drive_compile, img_out, imgn_out);
     if (rc == 0) return 0;
+    if (g_closure_fail) return 1; /* closure trouble never fails the user program: whole-program route */
     return g_compile_err ? 2 : 1;
 }
