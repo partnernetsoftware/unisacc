@@ -94,13 +94,23 @@ static int td_find(void) { return E.tk == 'i' ? nm_find(t_tdn, t_ntd, E.s + E.ts
 static int en_find(const char *nm) { int i; for (i = t_nen - 1; i >= 0; i--) if (!e_cmp(t_enn[i], nm)) return i; return -1; }
 
 static void bad_kw(void) {
-    static const char *rk[] = { "float", "double", "switch", "case", "goto", "default", 0 };
+    static const char *rk[] = { "float", "double", "switch", "case", "default", 0 };
     int i;
     if (E.tk != 'i') return;
-    for (i = 0; rk[i]; i++) if (e_eq(E.s + E.ts, E.tl, rk[i])) {
-        const char *k = (i < 2) ? "float" : (i == 2 || i == 3 || i == 6) ? "switch" : "unsupported-stmt";
-        e_rej(k, rk[i]);
-    }
+    for (i = 0; rk[i]; i++) if (e_eq(E.s + E.ts, E.tl, rk[i])) e_rej(i < 2 ? "float" : "switch", rk[i]);
+}
+/* labels of the function being compiled: a goto to a defined label is a backward jump, to a pending one a forward jump
+ * patched when the label appears; a label still undefined at the function's end rejects.  The frame is fixed
+ * (sub rsp once), so a jump from anywhere in the body, out of any loop, leaves the stack as it is. */
+#define T_MAXLB 128
+#define T_MAXGF 256
+static char t_lbn[T_MAXLB][64]; static long t_lba[T_MAXLB]; static int t_nlb;
+static long t_gfp[T_MAXGF]; static int t_gfl[T_MAXGF], t_ngf;
+static int lb_get(const char *nm) {
+    int i;
+    for (i = 0; i < t_nlb; i++) if (!e_cmp(t_lbn[i], nm)) return i;
+    if (t_nlb >= T_MAXLB) e_rej("capacity", "labels");
+    tx_snprintf(t_lbn[t_nlb], 64, "%s", nm); t_lba[t_nlb] = -1; return t_nlb++;
 }
 /* ---- prelude: implicit declarations from exec/facts/tier0-prelude.tsv (T0_PRELUDE overrides the path; read once,
  * lazily). cx/tier0/prelude_gen.cx is the generated twin but has no `#pragma cx module`, so it cannot be used yet.
@@ -842,6 +852,26 @@ static void stmt(void) {
     bad_kw();
     if (lex_is_p(&E, "{")) { int sv = E.nl; lex_nx(&E); while (!lex_is_p(&E, "}")) { if (!E.tk) e_rej("syntax", "eof in block"); stmt(); } lex_nx(&E); E.nl = sv; return; }
     if (lex_is_p(&E, ";")) { lex_nx(&E); return; }
+    if (E.tk == 'i') { /* `name :` at the start of a statement is a label (a keyword never reaches here: they are caught above or below) */
+        long q = E.ts + E.tl;
+        while (q < E.n && (E.s[q] == ' ' || E.s[q] == '\t' || E.s[q] == '\n' || E.s[q] == '\r')) q++;
+        if (q < E.n && E.s[q] == ':' && (q + 1 >= E.n || E.s[q + 1] != ':') && !lex_is_id(&E, "default") && !lex_is_id(&E, "case")) {
+            char nm[64]; int li; name_of(nm); lex_nx(&E); lex_nx(&E);
+            li = lb_get(nm);
+            if (t_lba[li] >= 0) e_rej("syntax", "duplicate label");
+            t_lba[li] = E.cn;
+            if (lex_is_p(&E, "}")) return; /* a label before the closing brace labels an empty statement */
+            stmt(); return;
+        }
+    }
+    if (lex_is_id(&E, "goto")) {
+        char nm[64]; int li;
+        lex_nx(&E); if (E.tk != 'i') e_rej("syntax", "goto needs a label"); name_of(nm); lex_nx(&E); lex_need(&E, ";");
+        li = lb_get(nm);
+        if (t_lba[li] >= 0) { jmp_to(&E, t_lba[li]); return; }
+        if (t_ngf >= T_MAXGF) e_rej("capacity", "gotos");
+        t_gfp[t_ngf] = jmp_f(&E); t_gfl[t_ngf++] = li; return;
+    }
     if (is_tyw()) { decl_local(); return; }
     if (lex_is_id(&E, "if")) {
         long j;
@@ -1142,8 +1172,10 @@ static void top(void) {
                 }
             } }
             if (!lex_is_p(&E, "{")) e_rej("syntax", "expected function body");
+            t_nlb = 0; t_ngf = 0;
             stmt();
             b3(&E, 0x48, 0x31, 0xC0); b2(&E, 0xC9, 0xC3);
+            { int gi; for (gi = 0; gi < t_ngf; gi++) { if (t_lba[t_gfl[gi]] < 0) e_rej("syntax", "goto to an undefined label"); put32(&E, t_gfp[gi], t_lba[t_gfl[gi]] - (t_gfp[gi] + 4)); } }
             put32(&E, fs, (E.frame + 15) & ~15L);
             continue;
         }
