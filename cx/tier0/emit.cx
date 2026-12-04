@@ -931,7 +931,7 @@ static int td_inject(const char *nm, int n) {
 static const char *t_repo(void);
 static unsigned char *t_flat; static int64_t t_flatn; static int t_flattried;
 static char t_pst[16][64]; static int t_npst;
-static char t_psout[1 << 16];
+static char t_psout[1 << 16], t_psin[1 << 16];
 static void t_ps_body(void *ud) {
     (void)ud; lex_nx(&E);
     while (E.tk) {
@@ -943,7 +943,7 @@ static void t_ps_body(void *ud) {
     }
 }
 static int t_prelsym(const char *tag, int isdef) {
-    char needle[80], p[700], why[200]; long nl, o = -1, i, st, en, on = 0; int64_t k;
+    char needle[80], p[700], why[200]; long nl, o = -1, i, st, en, en2 = -1, on = 0; int64_t k;
     const char *sfn = E.fn; char *ss = E.s; long sn = E.n, sp = E.p, sts = E.ts, stl = E.tl, stv = E.tv; int sline = E.line, stline = E.tline, stk = E.tk, stpc = E.tpc, sistd = t_istd, ok, z; char stp[4];
     for (z = 0; z < t_npst; z++) if (!e_cmp(t_pst[z], tag)) return 0;
     if (t_npst < 16) tx_snprintf(t_pst[t_npst++], 64, "%s", tag);
@@ -962,15 +962,41 @@ static int t_prelsym(const char *tag, int isdef) {
           long m; int depth = 0, bad = 0;
           for (m = e2; m < o && !bad; m++) if (t_flat[m] == '\n' || m == e2) {
               long l = m == e2 ? m : m + 1;
+              if (l + 24 < o && !tx_cmp((const char *)t_flat + l, 23, "#if !__UNISA_FTRIM_LIBC", 23)) bad = 1; /* a gate: that group's body ended before the struct */
               if (l + 3 < o && t_flat[l] == '#') { if (!tx_cmp((const char *)t_flat + l, 3, "#if", 3)) depth++; else if (l + 6 < o && !tx_cmp((const char *)t_flat + l, 6, "#endif", 6)) { if (--depth < 0) bad = 1; } }
           }
           if (!bad) { st = e2; break; }
         }
     }
-    en = -1;
-    for (k = o; k + 24 < t_flatn; k++) if (t_flat[k] == '\n' && !tx_cmp((const char *)t_flat + k + 1, 23, "#if !__UNISA_FTRIM_LIBC", 23)) { en = k + 1; break; }
+    if (st == o + 1) { /* no include-guard group: start at the outermost conditional that encloses the struct (within 3000 bytes), so
+                          every #ifdef / #else branch of the declaration is taken whole, whichever branch the first match sits in */
+        long l; int d = 0;
+        for (l = o; l > 0 && o - l < 3000; l--) if (t_flat[l] == '#' && t_flat[l - 1] == '\n') {
+            if (!tx_cmp((const char *)t_flat + l, 6, "#endif", 6)) d++;
+            else if (!tx_cmp((const char *)t_flat + l, 3, "#if", 3)) { if (d > 0) d--; else { st = l; break; } }
+        }
+        if (st != o + 1) { /* end: the line of the #endif that closes that conditional chain */
+            d = 0;
+            for (l = st; l < t_flatn && l - st < 20000; l++) if (t_flat[l] == '#' && (l == st || t_flat[l - 1] == '\n')) {
+                if (!tx_cmp((const char *)t_flat + l, 6, "#endif", 6)) { if (--d == 0) { while (l < t_flatn && t_flat[l] != '\n') l++; en2 = l + 1; break; } }
+                else if (!tx_cmp((const char *)t_flat + l, 3, "#if", 3)) d++;
+            }
+        }
+    }
+    en = en2;
+    if (en < 0) for (k = o; k + 24 < t_flatn; k++) if (t_flat[k] == '\n' && !tx_cmp((const char *)t_flat + k + 1, 23, "#if !__UNISA_FTRIM_LIBC", 23)) { en = k + 1; break; }
     if (en < 0 || en <= st || en - st > 60000) return 0;
-    if (t0_pp("include/cx-flat.h", (const char *)t_flat + st, en - st, t_psout, sizeof t_psout - 1, &on, why, sizeof why) != 0) return 0;
+    {   /* close the conditionals the text opened and the gate did not let it finish */
+        long l, len = en - st; int d = 0, q;
+        if (len > (long)sizeof t_psin - 64) return 0;
+        for (l = 0; l < len; l++) t_psin[l] = (char)t_flat[st + l];
+        for (l = st; l < en; l++) if (t_flat[l] == '#' && (l == st || t_flat[l - 1] == '\n')) {
+            if (!tx_cmp((const char *)t_flat + l, 6, "#endif", 6)) d--; else if (!tx_cmp((const char *)t_flat + l, 3, "#if", 3)) d++;
+        }
+        if (d < 0) return 0;
+        for (q = 0; q < d; q++) { tx_snprintf(t_psin + len, 8, "#endif\n"); len += 7; }
+        if (t0_pp("include/cx-flat.h", t_psin, len, t_psout, sizeof t_psout - 1, &on, why, sizeof why) != 0) return 0;
+    }
     t_psout[on] = 0;
     { int q; for (q = 0; q < 4; q++) stp[q] = E.tp[q]; }
     E.fn = "include/cx-flat.h"; E.s = t_psout; E.n = on; E.p = 0; E.line = 1; E.tline = 1;
