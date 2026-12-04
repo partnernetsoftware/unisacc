@@ -1,0 +1,205 @@
+/* Exercise the production resident cache and its handoff to the packaged kernel. */
+#pragma cx use runtime.resident_model
+#pragma cx use runtime.model_lifetime
+#pragma cx use runtime.model_number
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.kernel
+#pragma cx use runtime.packagefooter
+#pragma cx use runtime.package_decode
+#pragma cx use runtime.package_lifetime
+#pragma cx use runtime.rescache
+#pragma cx use compiler.bindstage
+
+static int checks, failed;
+static void check(int yes, const char *what) {
+    checks++;
+    printf("%s\t%s\n", yes ? "PASS" : "FAIL", what);
+    if (!yes) failed++;
+}
+
+static const unsigned char a[] = "T 1 1 0 0 0\nQ 1 29 5\nR 0 1 -1 0 7 0 0\n";
+static const unsigned char b[] = "T 1 1 0 0 0\nQ 1 29 6\nR 0 1 -1 0 7 0 0\n";
+static const unsigned char c[] = "T 1 1 0 0 0\nQ 1 29 8\nR 0 1 -1 0 7 0 0\n";
+
+/* Input 'k' selects the sparse row, runs OUT 'K'; ACCEPT. State 1 also
+   supplies a nonempty return bitmap to cover that part of the decode. */
+static const unsigned char network[] =
+    "N 2 2 1 1 0 1\nS 410042\nQ 0\nQ 2 12 75 49\n"
+    "H 0 0 256 1 -1 0 107 2 1\nH 3 -1 1 0 -1 0 0 1 0\n";
+
+static CxPackageDecode carrier;
+static int fetched_kernel;
+
+const CxPackage *pm_package(void) { return &carrier.package; }
+
+int core_host_fetch(const unsigned char *key, int n, unsigned char **out, int *len) {
+    int found = rescache_fetch(key, n, out, len);
+    if (found && *len >= 8 && mm_same(*out, "UNIKERN1", 8)) fetched_kernel = 1;
+    return found;
+}
+
+void core_host_panic(const char *why) {
+    fprintf(stderr, "resident kernel: %s\n", why);
+    exit(1);
+}
+
+static void *carrier_alloc(void *p, size_t n) { return mm_grow(p, n); }
+
+static int open_carrier(unsigned char **file) {
+    PackageFooter footer;
+    int64_t n;
+    char self[4096];
+    const char *path = sy_env_or("UNISACC_APE_SELF", sy_env("UNISACC_CONTAINER"));
+    if (!path || !*path) {
+        if (sy_self_path(self, sizeof self) <= 0) return 0;
+        path = self;
+    }
+    if (sy_read_file(path, file, &n, 134217728) ||
+        !packagefooter_locate_bytes(*file, n, &footer)) return 0;
+    carrier.allocate = carrier_alloc;
+    carrier.release = mm_free;
+    return cxpk_decode(&carrier, *file + footer.package_offset, footer.package_length) == 0;
+}
+
+static const CxModel *load(const unsigned char *raw, int n) {
+    const CxModel *model;
+    const char *why;
+    cxrm_unload();
+    if (cxrm_load(raw, n, &model, &why)) return 0;
+    return model;
+}
+
+static int bad_model(const unsigned char *raw, int n) {
+    const CxModel *model;
+    const char *why;
+    return cxrm_load(raw, n, &model, &why) == 1 && !model && why;
+}
+
+static int push_value(const CxModel *m, int v) {
+    return m && m->loaded == 1 && m->nqa == 2 && m->qa[0] == 29 && m->qa[1] == v;
+}
+
+typedef struct {
+    const void *p;
+    long n;
+} ModelSpan;
+
+#define SPAN(p, count) {p, (long)sizeof *(p) * (count)}
+#define PACKED_STATE_BYTES 64 /* sys.kernel CoreModel.packed ABI */
+
+static void check_kernel(void) {
+    const int n = sizeof network - 1;
+    const CxModel *cold = load(network, n);
+    if (!cold || !cold->loaded || !cold->isnet || cold->ns != 2 || cold->nq != 2 ||
+        cold->nstr != 1 || cold->nqa != 3 || cold->rowc[0] != 1 ||
+        cold->rowc[1] != 0 || !cold->retok[1] || cold->strl[0] != 3) {
+        check(0, "network fixture decodes with nonempty actions and sparse rows");
+        return;
+    }
+
+    /* Snapshot the whole object and all logically populated bytes, including
+       pointer tables, the string terminator and sentinel, and packed states.
+       Do not read unused action capacity or zero-length row allocations. */
+    const ModelSpan spans[] = {
+        SPAN(cold, 1), SPAN(cold->str, cold->nstr + 1), SPAN(cold->strl, cold->nstr + 1),
+        SPAN(cold->qoff, cold->nq), SPAN(cold->qlen, cold->nq), SPAN(cold->qa, cold->nqa),
+        SPAN(cold->smode, cold->ns), SPAN(cold->rowc, cold->ns), SPAN(cold->rowk, cold->ns),
+        SPAN(cold->rown, cold->ns), SPAN(cold->rowq, cold->ns), SPAN(cold->nlo, cold->ns),
+        SPAN(cold->nhi, cold->ns), SPAN(cold->bn, cold->ns), SPAN(cold->bq, cold->ns),
+        SPAN(cold->rets, cold->ns), SPAN(cold->retok, cold->ns),
+        {cold->packed, PACKED_STATE_BYTES * cold->ns},
+        SPAN(cold->str[0], cold->strl[0] + 1), SPAN(cold->rowk[0], cold->rowc[0]),
+        SPAN(cold->rown[0], cold->rowc[0]), SPAN(cold->rowq[0], cold->rowc[0]),
+        SPAN(cold->retok[1], cold->ns)
+    };
+    unsigned char before[1024];
+    const int span_count = sizeof spans / sizeof spans[0];
+    long at = 0;
+    for (int i = 0; i < span_count; i++) {
+        if (mm_copy(before + at, sizeof before - at, spans[i].p, spans[i].n)) {
+            check(0, "capture the complete decoded network");
+            return;
+        }
+        at += spans[i].n;
+    }
+
+    const CxModel *hit = load(network, n);
+    check(hit == cold, "network execution uses a resident hit");
+    if (hit != cold) return;
+    unsigned char *file = 0;
+    int have_carrier = open_carrier(&file);
+    check(have_carrier, "installed product exposes its package");
+    if (have_carrier) {
+        const char *override = sy_env("UNISACC_KERNEL");
+        if (override && *override) {
+            check(0, "packaged kernel required; external kernel is set");
+        } else {
+            CoreModel model = {0};
+            model.ns = hit->ns; model.nq = hit->nq; model.nrg = hit->nrg;
+            model.start = hit->start; model.isnet = hit->isnet;
+            model.str = hit->str; model.strl = hit->strl;
+            model.qoff = hit->qoff; model.qlen = hit->qlen; model.qa = hit->qa;
+            model.mode = hit->smode; model.count = hit->rowc; model.keys = hit->rowk;
+            model.next = hit->rown; model.seq = hit->rowq;
+            model.lo = hit->nlo; model.hi = hit->nhi;
+            model.base_next = hit->bn; model.base_seq = hit->bq;
+            model.ret_seq = hit->rets; model.ret_ok = hit->retok; model.packed = hit->packed;
+            unsigned char input[] = "k";
+            CoreResult result = {0};
+            int rc = core_run(&model, input, 1, "resident-models", 8, &result);
+            check(fetched_kernel && !rc && result.out.n == 1 &&
+                  result.out.b[0] == 'K' && !result.err.n,
+                  "installed UNIKERN1 executes the hit's sparse row and actions");
+            mm_free(result.out.b);
+            mm_free(result.err.b);
+            at = 0;
+            int same = 1;
+            for (int i = 0; i < span_count; i++) {
+                if (!mm_same(before + at, spans[i].p, spans[i].n)) { same = 0; break; }
+                at += spans[i].n;
+            }
+            check(same, "resident hit and UNIKERN1 leave the complete decode byte-identical");
+        }
+    }
+    rescache_release();
+    cxpl_release(&carrier.package, mm_free);
+    mm_free(file);
+}
+
+int main(void) {
+    const int n = sizeof a - 1;
+    unsigned char input[sizeof a];
+    const CxModel *first = load(a, n);
+    check(push_value(first, 5), "cold decode retains push operand");
+    if (mm_copy(input, sizeof input, a, n)) return 2;
+    const CxModel *hit = load(input, n);
+    check(first && hit == first, "equal bytes in different storage reuse the model");
+    check(push_value(hit, 5), "resident hit does not corrupt decoded operands");
+    input[0] = 'X';
+    check(bad_model(input, n), "changed header cannot reuse the model");
+    input[0] = a[0];
+    input[n - 1] = 'X';
+    check(bad_model(input, n), "changed final byte cannot reuse the model");
+    check(bad_model(a, n - 7), "shorter common prefix is not a hit");
+    if (mm_copy(input, sizeof input, a, n)) return 2;
+    input[n] = 'X';
+    check(bad_model(input, n + 1), "longer common prefix is not a hit");
+    const CxModel *second = load(b, n);
+    check(push_value(second, 6) && second != first,
+          "same-length valid text with a changed operand is not a hit");
+    hit = load(a, n);
+    const CxModel *third = load(c, n);
+    check(hit == first && push_value(third, 8) && third == second, "third model evicts the untouched slot");
+    hit = load(a, n);
+    check(hit == first && push_value(hit, 5), "eviction leaves the most recently touched model intact");
+    const CxModel *shorter = load(a, n - 1);
+    check(push_value(shorter, 5) && shorter != first,
+          "valid text without its final newline is not a hit");
+    check_kernel();
+    cxrm_unload();
+    printf("CHECK_RESIDENT_MODELS\tchecks=%d\tfailed=%d\n", checks, failed);
+    return failed ? 1 : 0;
+}

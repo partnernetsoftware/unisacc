@@ -11,6 +11,7 @@
 #pragma unisa use sys.fs
 #pragma unisa use sys.time
 #pragma unisa use mem.heap
+#pragma unisa use sys.sha
 #pragma unisa use mem.bytes
 /* Shared per-process embedded-carrier tape runtime for lnx/x86_64 (m53, packmodel, batch 1+):
  * - Zero dependency on runtime.stream_attributes (no native cxsa_valid, no fallback).
@@ -244,14 +245,24 @@ static int m53_m1_bytes_eq(const unsigned char *a, const unsigned char *b, long 
 }
 
 /* IEEE CRC32 (poly 0xedb88320, bit-identical to runtime.codec cxcodec_crc). */
+/* One table lookup per byte (the table is the bit-by-bit step run once for each byte value), so the
+ * result is bit-identical to the eight-step loop it replaces; measured 8 steps/byte = ~95 ns/byte
+ * for the 20 KB of tape unit payload every run verifies. */
+static unsigned m53_m1_crc_tab[256];
+static int m53_m1_crc_ready;
 static unsigned m53_m1_crc32(const unsigned char *p, long n) {
     unsigned c = 4294967295U;
     long i;
     int j;
-    for (i = 0; i < n; i++) {
-        c ^= (unsigned)p[i];
-        for (j = 0; j < 8; j++) c = (c & 1U) ? ((c >> 1) ^ 3988292384U) : (c >> 1);
+    if (!m53_m1_crc_ready) {
+        for (i = 0; i < 256; i++) {
+            unsigned t = (unsigned)i;
+            for (j = 0; j < 8; j++) t = (t & 1U) ? ((t >> 1) ^ 3988292384U) : (t >> 1);
+            m53_m1_crc_tab[i] = t;
+        }
+        m53_m1_crc_ready = 1;
     }
+    for (i = 0; i < n; i++) c = m53_m1_crc_tab[(c ^ (unsigned)p[i]) & 255U] ^ (c >> 8);
     return c ^ 4294967295U;
 }
 
@@ -262,6 +273,23 @@ static void *m53_m1_pk_alloc(void *prev, size_t n) {
 
 static void m53_m1_pk_free(void *p) {
     if (p) mm_free(p);
+}
+
+/* SHA-256 of a verified block. Blocks of 4 KiB or more go to the kernel (sy_sha256_any_hex, AF_ALG,
+ * measured 86 us for 13744 bytes against 1056 us for the software cx_sha256); shorter blocks and any
+ * kernel failure use cx_sha256. The digest is identical on both paths, so no check changes meaning. */
+static void tape_sha32(const void *p, long n, unsigned char dig[32]) {
+    char hex[65];
+    int i;
+    if (n >= 4096 && sy_sha256_any_hex(p, n, hex) == 0) {
+        for (i = 0; i < 32; i++) {
+            int a = hex[2 * i] <= '9' ? hex[2 * i] - '0' : hex[2 * i] - 'a' + 10;
+            int b = hex[2 * i + 1] <= '9' ? hex[2 * i + 1] - '0' : hex[2 * i + 1] - 'a' + 10;
+            dig[i] = (unsigned char)((a << 4) | b);
+        }
+        return;
+    }
+    cx_sha256(p, (size_t)n, dig);
 }
 
 static void m53_m1_hex(const unsigned char h[32], char out[65]) {
@@ -518,7 +546,7 @@ static int tape_unit_validate_slice(const unsigned char *b, long len,
     if (!tmp) return -1;
     if (mm_copy(tmp, len, b, len)) { mm_free(tmp); return -1; }
     for (i = 0; i < 32; i++) tmp[28 + i] = 0;
-    cx_sha256(tmp, (size_t)len, dig);
+    tape_sha32(tmp, (long)len, dig);
     mm_free(tmp);
     if (!m53_m1_bytes_eq(b + 28, dig, 32)) return -1;
     if (data_len >= (unsigned long long)abi_len) {
@@ -745,6 +773,30 @@ static long m53_fd_line(M53FdScan *sc, char *line, long cap) {
     }
 }
 
+/* Consume one index line that must be a D record: same accept/reject set as m53_fd_line followed by the
+ * "first byte above 32 is 'D'" test (empty line, whitespace-only line, line of CAP or more bytes -> -1),
+ * but the bytes are not copied and the buffer is walked in a tight loop (1823 D lines per run). */
+static int m53_fd_dline(M53FdScan *sc, long cap) {
+    long n = 0;
+    int tag = 0;
+    int c = m53_fd_getc(sc);
+    for (;;) {
+        if (c < 0) return -1;
+        if (c == '\n') return (n > 0 && tag == 'D') ? 0 : -1;
+        if (n + 1 >= cap) return -1;
+        n++;
+        if (!tag && c > 32) tag = c;
+        while (sc->bpos < sc->blen) {
+            c = sc->buf[sc->bpos++];
+            if (c == '\n') return (n > 0 && tag == 'D') ? 0 : -1;
+            if (n + 1 >= cap) return -1;
+            n++;
+            if (!tag && c > 32) tag = c;
+        }
+        c = m53_fd_getc(sc);
+    }
+}
+
 static int m53_tok_u64(const char *s, long *at, long len, unsigned long long *out) {
     unsigned long long v = 0;
     long i = *at;
@@ -789,11 +841,7 @@ static int tape_rt_scan_p4_fd(int fd, long pkg_off, long pkglen,
         m53_tok_u64(line, &at, ln, &nr) != 0 || nr > (unsigned long long)(pkglen / 5)) return -1;
 
     for (i = 0; i < (long)ps; i++) {
-        ln = m53_fd_line(&sc, line, (long)sizeof line);
-        if (ln <= 0) return -1;
-        at = 0;
-        while (at < ln && (unsigned char)line[at] <= 32) at++;
-        if (at >= ln || line[at] != 'D') return -1;
+        if (m53_fd_dline(&sc, (long)sizeof line) != 0) return -1;
     }
 
     for (i = 0; i < (long)pm; i++) {
@@ -1116,7 +1164,7 @@ static int tape_rt_ensure(TapeUnitState *u, const TapeUnitSpec *sp, const char *
             return tape_unit_fail(u, sp, er ? er : "embed-pkg-decode-failed", ed);
         }
 
-        cx_sha256(so_buf, (size_t)so_len, so_h);
+        tape_sha32(so_buf, (long)so_len, so_h);
         m53_m1_hex(so_h, so_sha);
         if (m53_m1_check_mf_line((const char *)mf_buf, mf_len, sp->so_leaf, so_sha, so_len) != 0) {
             mm_free(so_buf); mm_free(mf_buf);
@@ -1200,7 +1248,7 @@ static int tape_unit_ensure_slice(TapeUnitState *u, const TapeUnitSpec *sp,
         tape_unit_drop_slice(u);
         return tape_unit_fail(u, sp, er ? er : "embed-pkg-decode-failed", ed);
     }
-    cx_sha256(sl_buf, (size_t)sl_len, sl_h);
+    tape_sha32(sl_buf, (long)sl_len, sl_h);
     m53_m1_hex(sl_h, sl_sha);
     if (m53_m1_check_mf_line((const char *)rt->mf, rt->mf_len, sp->sl_leaf, sl_sha, sl_len) != 0) {
         mm_free(sl_buf);
@@ -1413,7 +1461,7 @@ static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
     guest_argv[3] = 0ULL;
 
     if (!tape_unit_sha_lookup(rt, (const void *)u, u->slice, u->slice_len, rt->gen, cur_sha)) {
-        cx_sha256(u->slice, (size_t)u->slice_len, cur_sha);
+        tape_sha32(u->slice, (long)u->slice_len, cur_sha);
     }
 
     TapeIbmSlot *slot = 0;

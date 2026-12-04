@@ -1,0 +1,41 @@
+/* tools/check-devfast-pg.cx -- the setpgid provider object of devsvc fast: found next to the launcher (source checkout
+ * LAUNCHERDIR/cx/sys, product directory LAUNCHERDIR/src/cx/sys), absent otherwise; a unit that calls setpgid links through the
+ * product-directory layout, and a genuinely undefined symbol is still refused by the link.
+ * Needs DF_PRODUCT with plain unit support (UNISACC_UNIT_PLAIN=1, DF_CONTAINER) and DF_COM (a launcher of that product).
+ * usage: cx tools/check-devfast-pg.cx -- [CANDIDATE_PRODUCT]   (or env DF_PRODUCT) */
+#pragma cx use sys.io
+#pragma cx use dv.dvffmt
+#pragma cx use dv.dvfsh
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use dv.dvfbuild
+
+static int npass, nfail;
+static char fx[500];
+#define wr(name, s) do { char p_[700]; dvf_fmt(p_, sizeof p_, "%s/%s", fx, (name)); sy_write_file(p_, (s), (int64_t)strlen(s), 0644); } while (0)
+static int has_pg(const char *launcher) { int64_t n = 0; char *t = dvfb_pg_text(launcher, &n); int ok = t && n > 20 && strstr(t, "setpgid") != 0; free(t); return ok; }
+
+int main(int argc, char **argv) {
+    const char *com = sy_env_or("DF_COM", "./unisacc.com"), *prod = sy_env("DF_PRODUCT"); char cmd[3000], o[200], p[760];
+    if (argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
+    if (!prod) { printf("FAIL\tenv\tDF_PRODUCT unset\n"); return 2; }
+    dvf_fmt(fx, sizeof fx, "%s/dvfpg-%ld-%d", sy_tmpdir(), (long)getuid(), (int)getpid()); sy_mkdir_all(fx, 0700);
+    wr("a/x", ""); wr("b/x", ""); wr("c/x", "");
+    dvf_fmt(cmd, sizeof cmd, "cd %s && mkdir -p a/cx/sys b/src/cx/sys c && cp \"$OLDPWD/cx/sys/lnx-x86_64.c\" a/cx/sys/ && cp \"$OLDPWD/cx/sys/lnx-x86_64.c\" b/src/cx/sys/ && : > a/cx.sh && : > b/cx.sh && : > c/cx.sh", fx);
+    dvf_sh(cmd, o, sizeof o);
+    dvf_fmt(p, sizeof p, "%s/a/cx.sh", fx); dvf_say("pg-found-source-layout", has_pg(p), "LAUNCHERDIR/cx/sys/lnx-x86_64.c", &npass, &nfail);
+    dvf_fmt(p, sizeof p, "%s/b/cx.sh", fx); dvf_say("pg-found-product-layout", has_pg(p), "LAUNCHERDIR/src/cx/sys/lnx-x86_64.c", &npass, &nfail);
+    dvf_fmt(p, sizeof p, "%s/c/cx.sh", fx); dvf_say("pg-absent-without-provider", !has_pg(p), "no provider file: no pg object", &npass, &nfail);
+    wr("pgroot.cx", "int main(void) { setpgid(0, 0); printf(\"pg=ok\\n\"); return 0; }\n");
+    wr("nsroot.cx", "int nosuch_fn_xyz(void);\nint main(void) { return nosuch_fn_xyz(); }\n");
+    for (int k = 0; k < 2; k++) {   /* end to end through the product-directory layout (b/): launcher forwards to the real one */
+        dvf_fmt(cmd, sizeof cmd, "R=$PWD; CM=%s; case $CM in /*) ;; *) CM=$R/$CM;; esac; unset UNISACC_APE_SELF UNISACC_CONTAINER UNISA_CONTAINER; cd %s && printf 'exec sh %%s \"$@\"\\n' \"$CM\" > b/cx.sh && export DF_CACHE=%s/cache DF_COM=$PWD/b/cx.sh && mkdir -m 700 -p cache; sh $CM $R/tools/devfast.cx -- %s/%s -- q 2>&1 | grep -c '%s'",
+                com, fx, fx, fx, k ? "nsroot.cx" : "pgroot.cx", k ? "undefined symbol nosuch_fn_xyz" : "DEVFAST_FALLBACK");
+        dvf_sh(cmd, o, sizeof o);
+        if (k) dvf_say("undefined-symbol-still-refused", atoi(o) >= 1, "a genuinely undefined symbol is still refused by the link", &npass, &nfail);
+        else dvf_say("setpgid-unit-links-in-product-layout", atoi(o) == 0, "no fallback at all: the setpgid unit builds and links", &npass, &nfail);
+    }
+    printf("CHECK_DEVFAST_PG\tpass=%d\tfail=%d\n", npass, nfail);
+    return nfail ? 1 : 0;
+}

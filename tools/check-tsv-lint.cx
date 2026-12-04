@@ -23,6 +23,18 @@ static void sample(const char *name,const char *manifest,const char *a,const cha
  if(b){path(p,dir,"b.tsv");put(p,b);}if(policy){path(p,dir,"policy.tsv");put(p,policy);}
  ck(invoke(dir,expected,rule,state),name);
 }
+static void raw_bytes_sample(const char *name,const char *acts,int rc,const char *s1,const char *s2){
+ char dir[4400],base[4400],d[4400],p[4400],row[512];path(dir,scratch,name);if(mkdir(dir,0700))die("raw fixture mkdir");
+ path(base,dir,"exec");if(mkdir(base,0700))die("raw exec mkdir");path(d,base,"pp");if(mkdir(d,0700))die("raw stage mkdir");
+ path(p,d,"gen-manifest.tsv");put(p,"table\ta-byte.tsv\t-\t-\t-\t-\t-\t-\t{\"mode\":\"b\"}\n");
+ path(p,d,"a-byte.tsv");if(cx_fmt(row,sizeof row,"Q\t*\tHALT\t%s\n",acts))die("raw fixture row bound");put(p,row);
+ path(d,base,"parse2");if(mkdir(d,0700))die("raw stage2 mkdir");
+ path(p,d,"gen-manifest.tsv");put(p,"table\ta-byte.tsv\t-\t-\t-\t-\t-\t-\t{\"mode\":\"b\"}\n");
+ path(p,d,"a-byte.tsv");put(p,"R\t*\tHALT\t[]\n");
+ char *v[]={exe,"--root",dir,"--limit","10",0};np_result r={0};char why[512]={0};int tr=np_run(v,root,0,15,&r,why,sizeof why);
+ int ok=!tr&&r.rc==rc&&!r.residue&&r.out&&strstr(r.out,s1)&&strstr(r.out,s2);
+ ck(ok,name);if(!ok){if(r.outn)fwrite(r.out,1,r.outn,stderr);if(r.errn)fwrite(r.err,1,r.errn,stderr);}np_free(&r);
+}
 static void root_policy_sample(void){
  char dir[4400],base[4400],d[4400],p[4400];path(dir,scratch,"root-policy");if(mkdir(dir,0700))die("root fixture mkdir");
  path(base,dir,"exec");if(mkdir(base,0700))die("exec fixture mkdir");
@@ -194,7 +206,8 @@ static void root_twoscope_sample(void){
  if(!yes){if(r.outn)fwrite(r.out,1,r.outn,stderr);if(r.errn)fwrite(r.err,1,r.errn,stderr);if(tr)fprintf(stderr,"%s\n",why);}np_free(&r);
 }
 int main(int argc,char **argv){
- char tmp[]="/tmp/tsv-lint-check-XXXXXX",p[4400],com[4400],tool[4400];
+ char tmp[4400],p[4400],com[4400],tool[4400];
+ const char *tdir=getenv("TMPDIR");
  const char *tool_path=0,*mode=0;
  for(int i=1;i<argc;i++){
   if(tx_eqz(argv[i],"--tool")&&i+1<argc){tool_path=argv[++i];continue;}
@@ -202,7 +215,7 @@ int main(int argc,char **argv){
  }
  if(mode&&!tx_eqz(mode,"fixtures")&&!tx_eqz(mode,"root")){fprintf(stderr,"check-tsv-lint: unknown --mode %s\n",mode);return 2;}
  int do_fix=!mode||tx_eqz(mode,"fixtures"),do_root=!mode||tx_eqz(mode,"root");
- if(!realpath(".",root)||!mkdtemp(tmp))die("temporary root");
+ if(!realpath(".",root)||cx_fmt(tmp,sizeof tmp,"%s/tsv-lint-check-XXXXXX",tdir&&*tdir?tdir:"/tmp")||!mkdtemp(tmp))die("temporary root");
  if(cx_fmt(scratch,sizeof scratch,"%s",tmp))die("scratch bound");
  if(tool_path&&tool_path[0]){if(cx_fmt(exe,sizeof exe,"%s",tool_path))die("tool bound");}
  else{path(exe,scratch,"tsv-lint");path(com,root,"unisacc.com");path(tool,root,"tools/tsv-lint.cx");
@@ -219,9 +232,16 @@ int main(int argc,char **argv){
  sample("declared-external-state","one\tr\ta.tsv\n","S\t*\tLEAF\t[]\n",0,"one\tLEAF\texternal\tLinked by the enclosing manifest\n",0,0,0);
  sample("buffer-write-after-clear-refused","one\tr\ta.tsv\n","S\t*\tLEAF\t[[\"SBCLR\"],[\"SBOUT\",65]]\n",0,"one\tLEAF\texternal\tLinked key-output entry\none\tS\tsb-entry\tLEAF|Requires empty string buffer at dispatch\n",1,"sbclear","S");
  sample("buffer-clear-after-write-accepted","one\tr\ta.tsv\n","S\t*\tLEAF\t[[\"SBOUT\",65],[\"SBCLR\"]]\n",0,"one\tLEAF\texternal\tLinked key-output entry\none\tS\tsb-entry\tLEAF|Requires empty string buffer at dispatch\n",0,0,0);
+ sample("bytes-literal-refused-in-fixture-table","one\tb\ta.tsv\n","S\t*\tHALT\t[[\"SBCLR\"],[\"@bytes\",\"\\u0000cli/x\"]]\n",0,0,2,0,0);
+ sample("bytes-nonliteral-still-refused","one\tb\ta.tsv\n","S\t*\tHALT\t[[\"@bytes\",[\"x\"]]]\n",0,0,2,0,0);
+ sample("bytes-extra-arg-still-refused","one\tb\ta.tsv\n","S\t*\tHALT\t[[\"@bytes\",\"a\",\"b\"]]\n",0,0,2,0,0);
+ sample("other-macro-literal-still-refused","one\tb\ta.tsv\n","S\t*\tHALT\t[[\"@rej\",\"text\"]]\n",0,0,2,0,0);
+ sample("bytes-literal-refused-in-r-mode-fixture","one\tr\ta.tsv\n","S\t*\tLEAF\t[[\"SBCLR\"],[\"@bytes\",\"a\"]]\n",0,"one\tLEAF\texternal\tLinked key-output entry\none\tS\tsb-entry\tLEAF|Requires empty string buffer at dispatch\n",2,0,0);
  sample("malformed-action-refused","one\tr\ta.tsv\n","S\t*\tHALT\t[[\"PUSH\",\"BROKEN\"]\n",0,0,2,0,0);
  {const char *names[]={"state-mode-c2g","missing-edge-c2h","sbclear-c2f"};const char *rules[]={"mode-conflict","undefined-state","sbclear"};const char *states[]={"PD.drive","INC2.c","INC2.drv"};for(int i=0;i<3;i++){path(p,root,"tools/tsv-lint-cases");char dir[4400];path(dir,p,names[i]);ck(invoke(dir,1,rules[i],states[i]),names[i]);}}
  {path(p,root,"tools/tsv-lint-cases");char dir[4400];path(dir,p,"sbclear-current");ck(invoke(dir,0,0,0),"current-sbclear-contract-negative");}
+ raw_bytes_sample("bytes-literal-resolved-in-raw-table","[[\"SBCLR\"],[\"@bytes\",\"\\u0000cli/x\"]]",0,"errors=0","unresolved=0");
+ raw_bytes_sample("bytes-empty-literal-unresolved-in-raw-table","[[\"SBCLR\"],[\"@bytes\",\"\"]]",0,"errors=0","unresolved=1");
  root_policy_sample();
  root_semantics_sample();
  root_environment_sample();

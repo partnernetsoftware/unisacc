@@ -21,9 +21,15 @@ CSYM(core_memory_get):
     testq %rdx,%rdx
     je Lxmgzero
     decq %rdx
+    movq %rsi,%rcx
+    shrq $4,%rcx
     movabsq $0x9e3779b97f4a7c15,%rax
-    imulq %rsi,%rax
+    imulq %rcx,%rax
     shrq $20,%rax
+    shlq $4,%rax
+    movq %rsi,%rcx
+    andq $15,%rcx
+    orq %rcx,%rax
     andq %rdx,%rax
     movq MEM_USED(%rdi),%r8
     movq MEM_KEYS(%rdi),%r9
@@ -109,11 +115,35 @@ Lxmsrehash:
     movq 8(%rsp),%rax
     cmpb $0,(%rax,%rbx)
     je Lxmsnext
-    movq %r12,%rdi
     movq (%rbp,%rbx,8),%rsi
-    movq 0(%rsp),%rax
-    movq (%rax,%rbx,8),%rdx
-    call CSYM(core_memory_set)
+    movq MEM_CAP(%r12),%rcx
+    decq %rcx
+    movq %rsi,%rdi
+    shrq $4,%rdi
+    movabsq $0x9e3779b97f4a7c15,%rax
+    imulq %rdi,%rax
+    shrq $20,%rax
+    shlq $4,%rax
+    movq %rsi,%rdi
+    andq $15,%rdi
+    orq %rdi,%rax
+    andq %rcx,%rax
+    movq MEM_USED(%r12),%rdx
+    movq MEM_KEYS(%r12),%r8
+Lxmsrp:
+    cmpb $0,(%rdx,%rax)
+    je Lxmsrn
+    incq %rax
+    andq %rcx,%rax
+    jmp Lxmsrp
+Lxmsrn:
+    movb $1,(%rdx,%rax)
+    movq %rsi,(%r8,%rax,8)
+    movq 0(%rsp),%rdx
+    movq (%rdx,%rbx,8),%rdx
+    movq MEM_VALUES(%r12),%r8
+    movq %rdx,(%r8,%rax,8)
+    incq MEM_COUNT(%r12)
 Lxmsnext:
     incq %rbx
     jmp Lxmsrehash
@@ -129,9 +159,15 @@ Lxmsfree:
 Lxmsinsert:
     movq MEM_CAP(%r12),%rcx
     decq %rcx
+    movq %r13,%rdi
+    shrq $4,%rdi
     movabsq $0x9e3779b97f4a7c15,%rax
-    imulq %r13,%rax
+    imulq %rdi,%rax
     shrq $20,%rax
+    shlq $4,%rax
+    movq %r13,%rdi
+    andq $15,%rdi
+    orq %rdi,%rax
     andq %rcx,%rax
     movq MEM_USED(%r12),%rdx
     movq MEM_KEYS(%r12),%rsi
@@ -181,4 +217,7 @@ Lxmsoom_text: .asciz "out of memory"
 Lxmsoverflow_text: .asciz "memory capacity overflow"
 #ifndef __APPLE__
 .section .note.GNU-stack,"",@progbits
+#endif
+#ifndef NATK_NO_TRANSLATION
+#include "native_x86_64_c2.inc"
 #endif

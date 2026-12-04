@@ -431,3 +431,14 @@ v0.1.11 按 `plans/version-roadmap.md:125` 的重排交付六切片推进，不�
 `V17-lane-manifest-shape-gate` 归 cdx-devsvc，车道 `w/cdx-devsvc`，状态 `QUEUED`。名册的 `waits_on` 为 `v0.1.16 published`，沿用 `1a1619872` 已登记的单元。旧 derive 键 `9e1405e1309c` 和 genall 键 `56ecaf7261dd` 共用这一个单元。
 
 接口为 `tools/tables-gen.cx --shape --index` 使用 `tools/cxlib/testplan.cx` 的正式登记字段约束。验收在 `tools/check-precommit-derive.cx` 增加暂存清单回归，要求字段数与枚举都正确但预算为 `0` 的行在生成投影前被具名拒绝，并核对材料、入口和预期标记约束及合法行在两条入口的判定一致。
+
+## v0.1.19 工作单元(cc 2026-12-03)
+
+| id | 版 | 目标 | 窗口 | 现在可开 |
+|---|---|---|---|---|
+| U19-P1 | 19 | 纯单元开发模式加标记(依赖:接口,单元边界与标记字节约定;证据 ~/.cache/unisacc/helpers-try/plainproof/verdict_multi_nocache.txt,mixlink-out/) | 待派 | 是 |
+| U19-P2 | 19 | devsvc 快构建,8 命令关缓存各 20 次逐字节一致(依赖:接口,devsvc 命令面;证据 plainproof/verdict_devsvc_nocache.txt) | 待派 | 是 |
+| U19-P3 | 19 | affected 提速,叶体 0.33-0.37 s、接口 8.6 s(依赖:数据,单元依赖与身份表;证据 plainproof/timing_nocache.log) | 待派 | 是 |
+| U19-P4 | 19 | 普通 -c 目标文件的 7 参数以上与可变参数修复(依赖:接口,调用约定;证据 ~/.cache/unisacc/helpers-try/arg6/) | 待派 | 是 |
+| U19-P5 | 19 | kit 阶段目录清理(依赖:数据,阶段产物清单;证据 待补,UNMEASURED) | 待派 | 否,证据未测,先测后开 |
+| U19-P6 | 19 | 根编译耗时,实测 4.5-4.75 s(依赖:数据,根单元身份;证据 plainproof/timing_nocache.log) | 待派 | 是 |

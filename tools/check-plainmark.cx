@@ -1,0 +1,198 @@
+/* tools/check-plainmark.cx -- plain unit object marker (e_ident[EI_VERSION] = 0x50) check.
+ * usage: sh ./unisacc.com tools/check-plainmark.cx -- PRODUCT OL_EXE WORKDIR [CONTAINER]
+ *   PRODUCT: a product built with the plain switch and the marker (entry.elf, UNISACC_CONTAINER set by the caller)
+ *   OL_EXE : a driver around ol_link: OL_EXE OUT OBJ... prints "LINKED n" or "REFUSED rc reason"
+ *   WORKDIR: scratch directory holding m.c b.c c.c (written here)
+ * Compiles real objects with and without UNISACC_UNIT_PLAIN=1, then asserts: marker only in plain objects;
+ * all-plain links and runs (8 arguments, variadic); mixed refused in both orders and with a carrier of the other kind;
+ * -o refuses a plain object and an archive with a plain member by name; nm refuses a marked object. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use sys.time
+#pragma cx use cxlib.netpack
+
+static int npass, nfail;
+static char prod[1024], ol[1024], wd[1024];
+static const char *ctn; /* argv[4]: container for the product under test */
+static char cdir[1024];   /* non-empty: run the product with this cache directory instead of caches off */
+
+static void check(int ok, const char *name) {
+    printf("%s\t%s\n", ok ? "PASS" : "FAIL", name);
+    if (ok) npass++; else nfail++;
+}
+
+static void cat2(char *d, const char *a, const char *b) {
+    long n = tx_len(a, 1024);
+    tx_copy(d, 1024, a, n);
+    tx_copy(d + n, 1024 - n, b, tx_len(b, 1024));
+    d[n + tx_len(b, 1024)] = 0;
+}
+
+/* run argv in wd; rc into *rc, merged stdout+stderr into out */
+static void run(char **av, const char *plain, int *rc, char *out, long cap) {
+    np_result r = {0};
+    char why[256];
+    char *env[6]; static char cont[1100]; static char cdv[1100]; const char *c = ctn; int k = 0;
+    long n = 0;
+    if (c) { cat2(cont, "UNISACC_CONTAINER=", c); env[k++] = cont; }
+    if (cdir[0]) { cat2(cdv, "UNISACC_CACHE_DIR=", cdir); env[k++] = cdv; } else { env[k++] = "UNISACC_RUN_CACHE=0"; env[k++] = "UNISACC_CACHE_DIR=0"; }
+    if (plain) env[k++] = (char *)plain;
+    env[k] = 0;
+    { char *sv[16]; int q = 0, w = 0; long pl = tx_len(prod, 1024);
+      if (av[0] == prod && pl > 4 && tx_eqz(prod + pl - 4, ".com")) sv[w++] = "sh"; /* a .com candidate is a shell-launched APE */
+      while (av[q] && w < 15) sv[w++] = av[q++];
+      sv[w] = 0;
+      *rc = np_run(sv, wd, env, 80, &r, why, sizeof why) ? -1 : r.rc; }
+    if (r.out) { while (n < r.outn && n < cap - 1) { out[n] = r.out[n]; n++; } }
+    if (r.err) { long i = 0; while (i < r.errn && n < cap - 1) { out[n++] = r.err[i]; i++; } }
+    out[n] = 0;
+    np_free(&r);
+}
+
+static void wtxt(const char *p, const char *s) { if (cx_write(p, s, (size_t)tx_len(s, 1L << 16))) printf("write %s failed\n", p); }
+
+static int b6(const char *name) {
+    char p[1024]; size_t n = 0; unsigned char *b;
+    cat2(p, wd, "/"); cat2(p, p, name);
+    b = (unsigned char *)cx_read(p, &n);
+    if (!b || n < 16) return -1;
+    int v = b[6];
+    mm_free(b);
+    return v;
+}
+
+/* 1 when the object file names a .unisa.tape section (the name sits in .shstrtab), 0 when it does not, -1 on read failure.
+   Plain objects are linked by ol_link only, which never reads the tape, so the network leaves the section out. */
+static int has_tape(const char *name) {
+    char p[1024]; size_t n = 0, i; unsigned char *b;
+    static const char key[] = ".unisa.tape";
+    int found = 0;
+    cat2(p, wd, "/"); cat2(p, p, name);
+    b = (unsigned char *)cx_read(p, &n);
+    if (!b || n < 16) return -1;
+    for (i = 0; !found && i + sizeof key <= n; i++) {
+        size_t j = 0;
+        while (j < sizeof key - 1 && b[i + j] == (unsigned char)key[j]) j++;
+        if (j == sizeof key - 1) found = 1;
+    }
+    mm_free(b);
+    return found;
+}
+
+static void mkobj(const char *src, const char *obj, int plain) {
+    char so[1024], oo[1024], out[4096]; int rc;
+    char *av[10];
+    cat2(so, wd, "/"); cat2(so, so, src);
+    cat2(oo, wd, "/"); cat2(oo, oo, obj);
+    av[0] = prod; av[1] = "-c"; av[2] = "-funit"; av[3] = "-DRT_EXTERN"; av[4] = so; av[5] = "-o"; av[6] = oo; av[7] = 0;
+    run(av, plain ? "UNISACC_UNIT_PLAIN=1" : 0, &rc, out, sizeof out);
+    if (rc) printf("compile %s rc=%d %.300s\n", src, rc, out);
+}
+
+static int link_(const char *o1, const char *o2, const char *o3, char *out, long cap) {
+    char *av[8]; int rc, k = 0;
+    av[k++] = ol; av[k++] = "x_out"; av[k++] = (char *)o1; av[k++] = (char *)o2;
+    if (o3) av[k++] = (char *)o3;
+    av[k] = 0;
+    run(av, 0, &rc, out, cap);
+    return rc;
+}
+
+#define has(s, lit) (tx_find((s), tx_len((s), 1 << 20), (lit), (long)sizeof(lit) - 1) >= 0)
+
+int main(int argc, char **argv) {
+    char out[4096]; int rc; char *av[12]; char xp[1024];
+    if (argc < 4) { fprintf(stderr, "usage: PRODUCT OL_EXE WORKDIR\n"); return 2; }
+    tx_copy(prod, 1024, argv[1], tx_len(argv[1], 1024));
+    tx_copy(ol, 1024, argv[2], tx_len(argv[2], 1024));
+    tx_copy(wd, 1024, argv[3], tx_len(argv[3], 1024));
+    ctn = argc > 4 ? argv[4] : 0;
+    (void)sy_mkdir(wd, 0700);
+    {
+        char p[1024];
+        cat2(p, wd, "/b.c");
+        wtxt(p, "#include <stdarg.h>\nlong f8(long a,long b,long c,long d,long e,long f,long g,long h){ return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h; }\nint vsum(int n, ...){ va_list ap; va_start(ap,n); int s=0; for(int i=0;i<n;i++) s+=va_arg(ap,int); va_end(ap); return s; }\n");
+        cat2(p, wd, "/m.c");
+        wtxt(p, "long f8(long,long,long,long,long,long,long,long);\nint vsum(int n, ...);\nint main(void){ long r=f8(1,2,3,4,5,6,7,8); int v=vsum(3,10,20,30); return (r==204?0:1)|(v==60?0:2); }\n");
+        cat2(p, wd, "/c.c");
+        wtxt(p, "int cx_carrier(int x){ return x+1; }\n");
+    }
+    if (ol[0] == '-' && !ol[1]) { /* OL_EXE "-": build the ol_link driver here from cx/driver/objlink.cx of the current tree (cwd = root) */
+        char rt[2048], osrc[2100], dsrc[1100]; char *bv[8];
+        cat2(dsrc, wd, "/drv.c");
+        wtxt(dsrc, "int printf(const char *, ...);\nint sy_write_file(const char *, const void *, long long, int);\nint ol_link(int n, const char **objs, unsigned char **exe, long *exen);\nconst char *ol_error(void);\n"
+                   "int main(int argc, char **argv) {\n    unsigned char *exe; long n; int rc;\n    if (argc < 3) return 2;\n    rc = ol_link(argc - 2, (const char **)(argv + 2), &exe, &n);\n"
+                   "    if (rc) { printf(\"REFUSED\\t%d\\t%s\\n\", rc, ol_error()); return rc; }\n    if (sy_write_file(argv[1], exe, (long long)n, 0755)) return 1;\n    printf(\"LINKED\\t%ld\\n\", n);\n    return 0;\n}\n");
+        if (sy_cwd(rt, sizeof rt)) { printf("FAIL\tcwd\n"); return 2; }
+        cat2(osrc, rt, "/cx/driver/objlink.cx");
+        cat2(ol, wd, "/ol.exe");
+        bv[0] = prod; bv[1] = osrc; bv[2] = dsrc; bv[3] = "-o"; bv[4] = ol; bv[5] = 0;
+        run(bv, 0, &rc, out, sizeof out);
+        if (rc) { printf("FAIL\tbuild ol_link driver rc=%d %.300s\n", rc, out); return 1; }
+    }
+    mkobj("b.c", "b_n.o", 0); mkobj("b.c", "b_p.o", 1); mkobj("m.c", "m_n.o", 0); mkobj("m.c", "m_p.o", 1);
+    mkobj("c.c", "c_n.o", 0); mkobj("c.c", "c_p.o", 1);
+    check(b6("b_n.o") == 1 && b6("m_n.o") == 1 && b6("c_n.o") == 1, "marker absent in default objects");
+    check(b6("b_p.o") == 0x50 && b6("m_p.o") == 0x50 && b6("c_p.o") == 0x50, "marker present in plain objects");
+    check(has_tape("b_n.o") == 1 && has_tape("m_n.o") == 1 && has_tape("c_n.o") == 1, "default objects carry .unisa.tape");
+    check(has_tape("b_p.o") == 0 && has_tape("m_p.o") == 0 && has_tape("c_p.o") == 0, "plain objects carry no .unisa.tape");
+    rc = link_("m_p.o", "b_p.o", 0, out, sizeof out);
+    check(rc == 0 && has(out, "LINKED"), "all-plain links");
+    cat2(xp, wd, "/x_out");
+    av[0] = xp; av[1] = 0;
+    run(av, 0, &rc, out, sizeof out);
+    check(rc == 0, "all-plain runs right (8 arguments, variadic)");
+    rc = link_("m_p.o", "b_n.o", 0, out, sizeof out);
+    check(rc == 2 && has(out, "mixed-plain-objects in b_n.o"), "mixed refused, plain first");
+    rc = link_("b_n.o", "m_p.o", 0, out, sizeof out);
+    check(rc == 2 && has(out, "mixed-plain-objects in m_p.o"), "mixed refused, normal first");
+    rc = link_("m_p.o", "b_p.o", "c_n.o", out, sizeof out);
+    check(rc == 2 && has(out, "mixed-plain-objects in c_n.o"), "plain pair + normal carrier refused");
+    rc = link_("m_n.o", "b_n.o", "c_p.o", out, sizeof out);
+    check(rc == 2 && has(out, "mixed-plain-objects in c_p.o"), "normal pair + plain carrier refused");
+    av[0] = prod; av[1] = "-b"; av[2] = "lnx/x86_64"; av[3] = "m_p.o"; av[4] = "b_p.o"; av[5] = "-o"; av[6] = "x_o2"; av[7] = 0;
+    run(av, 0, &rc, out, sizeof out);
+    check(rc != 0 && has(out, "plain-unit-object m_p.o"), "-o refuses a plain object by name");
+    av[0] = prod; av[1] = "ar"; av[2] = "rc"; av[3] = "lib.a"; av[4] = "b_p.o"; av[5] = 0;
+    run(av, 0, &rc, out, sizeof out);
+    check(rc == 0, "ar rc lib.a with a plain member succeeds (return code checked)");
+    av[0] = prod; av[1] = "-b"; av[2] = "lnx/x86_64"; av[3] = "m_n.o"; av[4] = "lib.a"; av[5] = "-o"; av[6] = "x_o3"; av[7] = 0;
+    run(av, 0, &rc, out, sizeof out);
+    check(rc != 0 && has(out, "plain-unit-object b_p.o"), "-o refuses an archive with a plain member by name");
+    av[0] = prod; av[1] = "nm"; av[2] = "b_p.o"; av[3] = 0;
+    run(av, 0, &rc, out, sizeof out);
+    check(rc != 0, "built-in nm refuses a marked object");
+    /* cache on: plain then default, default then plain on one cache directory; the funit key part keeps them apart */
+    /* two fresh cache directories (unique per run, so a stale entry cannot decide the result): one per order */
+    { int a, b, c, d, e, f, g, h; char sfx[40], dn[1024]; long t = (long)sy_now_ms(); int i = 0, j; char tmp[24];
+      for (j = 0; t > 0 || j == 0; j++) { tmp[j] = (char)('0' + t % 10); t /= 10; }
+      while (j > 0) sfx[i++] = tmp[--j];
+      sfx[i] = 0;
+      cat2(dn, wd, "/cache_pd_"); cat2(cdir, dn, sfx);
+      (void)sy_mkdir(cdir, 0700);
+      mkobj("b.c", "k.o", 1); a = b6("k.o"); mkobj("b.c", "k.o", 0); b = b6("k.o"); mkobj("b.c", "k.o", 1); c = b6("k.o"); mkobj("b.c", "k.o", 0); d = b6("k.o");
+      check(a == 0x50 && b == 1 && c == 0x50 && d == 1, "cache on, plain first: plain/default objects stay apart (funit key part)");
+      cat2(dn, wd, "/cache_dp_"); cat2(cdir, dn, sfx);
+      (void)sy_mkdir(cdir, 0700);
+      mkobj("b.c", "k.o", 0); e = b6("k.o"); mkobj("b.c", "k.o", 1); f = b6("k.o"); mkobj("b.c", "k.o", 0); g = b6("k.o"); mkobj("b.c", "k.o", 1); h = b6("k.o");
+      check(e == 1 && f == 0x50 && g == 1 && h == 0x50, "cache on, default first: plain/default objects stay apart (funit key part)"); }
+    cdir[0] = 0;
+    av[0] = prod; av[1] = "-c"; av[2] = "-funit"; av[3] = "-DRT_EXTERN"; av[4] = "b.c"; av[5] = "c.c"; av[6] = "-o"; av[7] = "mm.o"; av[8] = 0;
+    run(av, "UNISACC_UNIT_PLAIN=1", &rc, out, sizeof out);
+    check(rc != 0 && has(out, "plain-unit-mode"), "plain mode refuses a multi-source -c -funit by name");
+    av[0] = prod; av[1] = "-c"; av[2] = "-funit"; av[3] = "-DRT_EXTERN"; av[4] = "-b"; av[5] = "lnx/arm64"; av[6] = "b.c"; av[7] = "-o"; av[8] = "ba.o"; av[9] = 0;
+    run(av, "UNISACC_UNIT_PLAIN=1", &rc, out, sizeof out);
+    check(rc != 0 && has(out, "plain-unit-mode"), "plain mode refuses lnx/arm64 by name");
+    /* no -b on purpose: the default target is the native one (cx/driver/cli.cx:804 st->target = native), so the gate must accept it on this host */
+    av[0] = prod; av[1] = "-c"; av[2] = "-funit"; av[3] = "-DRT_EXTERN"; av[4] = "b.c"; av[5] = "-o"; av[6] = "nb.o"; av[7] = 0;
+    run(av, "UNISACC_UNIT_PLAIN=1", &rc, out, sizeof out);
+    check(rc == 0 && b6("nb.o") == 0x50, "plain mode without -b accepts the native default target and marks the object");
+    printf("check-plainmark: pass=%d fail=%d\n", npass, nfail);
+    if (!nfail) printf("CHECK_PLAINMARK_OK\n");
+    return nfail ? 1 : 0;
+}

@@ -1,0 +1,697 @@
+#pragma cx module dvfplan
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sha
+#pragma cx use dvffmt
+/* dvfplan: module (a) of devsvc fast: unit graph from `unisacc.com -cx-plan`, per-unit content key, change classes.
+ * Opaque instance (dvfp_new/dvfp_free): no module globals. Anything not understood returns a reason string, never a guess. */
+
+enum { DVFP_MAXU = 400, DVFP_MAXI = 40, DVFP_SIGCAP = 60000 };
+typedef struct {
+    int nu;
+    char *path[DVFP_MAXU];
+    char *ifs[DVFP_MAXU][DVFP_MAXI];
+    int nif[DVFP_MAXU];
+    char key[DVFP_MAXU][65];
+    char *sig[DVFP_MAXU];
+    char planhash[65];
+    char ident[2700];       /* everything that shapes an object: product, launcher, linker, env */
+    char flags[200];
+    char *g_sig; long g_sn;
+    char skel[DVFP_MAXU][65];   /* skeleton digest of each unit source (see skel_digest) */
+    char cur_skel[65];          /* skeleton of the unit last keyed by dvfp_unit_key */
+    long plan_ms, key_ms;       /* last dvfp_load: the -cx-plan subprocess, and the keying of every unit */
+    int how, nrekey;          /* dvfp_load_inc: 0 full plan, 1 state reused as is, 2 state reused, nrekey units re-keyed */
+} dvfp_t;
+
+/* Explicit environment for compile children: a fixed allow-list, never the parent's whole environment.
+ * Container: DF_CONTAINER, else UNISACC_CONTAINER, else none. Fills prefix ("env -i K='V' ... ") and returns 0, or 1 if a value is unsafe. */
+int dvfp_cenv(char *out, int cap) {
+    static const char *keys[] = { "PATH", "HOME", "TMPDIR", "LANG", "UNISACC_UNIT_PLAIN", "UNISACC_RUN_CACHE", "UNISACC_CACHE_DIR", 0 };
+    int n = dvf_fmt(out, (size_t)cap, "env -i");
+    const char *c = sy_env("DF_CONTAINER"); if (!c) c = sy_env("UNISACC_CONTAINER");
+    if (c) { if (strchr(c, '\'')) return 1; n += dvf_fmt(out + n, (size_t)(cap - n), " UNISACC_CONTAINER='%s'", c); }
+    for (int i = 0; keys[i]; i++) { const char *v = sy_env(keys[i]); if (!v) continue; if (strchr(v, '\'')) return 1; n += dvf_fmt(out + n, (size_t)(cap - n), " %s='%s'", keys[i], v); }
+    if (n >= cap - 2) return 1;
+    out[n++] = ' '; out[n] = 0; return 0;
+}
+/* Content identity of the container the compile children are handed (same choice as dvfp_cenv: DF_CONTAINER, else UNISACC_CONTAINER).
+ * The container (pkg.bin) holds the compiler model, the embedded headers and the kernel and is a file apart from the product entry,
+ * so its bytes are part of every identity. 0 = ok (hex = sha-256, or "none" when no container is set), 1 = unreadable. */
+int dvfp_sha_memo(const char *dir, const char *path, char hex[65]);
+const char *dvfp_container_path(void) {
+    const char *c = sy_env("DF_CONTAINER");
+    return c ? c : sy_env("UNISACC_CONTAINER");
+}
+int dvfp_container_changed(const char *path, const sy_stat_t *before) {
+    sy_stat_t now;
+    return path && (sy_stat(path, &now) || now.kind != 'f' || now.dev != before->dev || now.ino != before->ino ||
+                    now.size != before->size || now.mtime_ns != before->mtime_ns || now.ctime_ns != before->ctime_ns);
+}
+int dvfp_container_sha(const char *cache, char hex[65]) {
+    const char *c = dvfp_container_path();
+    if (!c) { dvf_copy(hex, 65, "none", 5); return 0; }
+    if (cache) return dvfp_sha_memo(cache, c, hex);
+    unsigned char *bytes = 0; int64_t n = 0;
+    if (sy_read_file(c, &bytes, &n, 1 << 28)) return 1;
+    int rc = sy_sha256_hex(bytes, (long)n, hex);
+    free(bytes); return rc != 0;
+}
+void *dvfp_new(void) { return calloc(1, sizeof(dvfp_t)); }
+void dvfp_free(void *h) {
+    dvfp_t *p = h; if (!p) return;
+    for (int i = 0; i < p->nu; i++) { free(p->path[i]); free(p->sig[i]); for (int j = 0; j < p->nif[i]; j++) free(p->ifs[i][j]); }
+    free(p);
+}
+int dvfp_count(void *h) { return ((dvfp_t *)h)->nu; }
+const char *dvfp_path(void *h, int i) { return ((dvfp_t *)h)->path[i]; }
+const char *dvfp_key_of(void *h, int i) { return ((dvfp_t *)h)->key[i]; }
+const char *dvfp_planhash(void *h) { return ((dvfp_t *)h)->planhash; }
+void dvfp_set_ident(void *h, const char *ident, const char *flags) {
+    dvfp_t *p = h; dvf_fmt(p->ident, sizeof p->ident, "%s", ident); dvf_fmt(p->flags, sizeof p->flags, "%s", flags);
+}
+
+static int is_hex16(const unsigned char *s) { for (int i = 0; i < 16; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0; return 1; }
+
+/* Interface bytes with the generated source hash blanked, by structure only (banner line + two guard lines);
+ * any deviation hashes the bytes unchanged. norm=0 disables. */
+int dvfp_iface_sha(const char *path, int norm, char hex[65]) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 1 << 24)) return 1;
+    if (norm && n > 100) {
+        int64_t e1 = 0; while (e1 < n && b[e1] != '\n') e1++;
+        int64_t e2 = e1 + 1; while (e2 < n && b[e2] != '\n') e2++;
+        int64_t e3 = e2 + 1; while (e3 < n && b[e3] != '\n') e3++;
+        static const char bn[] = "/* CXIF v0 module ", sa[] = " src-sha256 ", tl[] = " -- generated, do not edit */", gi[] = "#ifndef CXIF_", gd[] = "#define CXIF_";
+        if (e3 < n && !memcmp(b, bn, sizeof bn - 1) && e1 >= (int64_t)(sizeof bn + sizeof sa + sizeof tl + 13)
+            && !memcmp(b + e1 - (sizeof tl - 1), tl, sizeof tl - 1)) {
+            int64_t hp = e1 - (int64_t)(sizeof tl - 1) - 16;
+            if (hp >= (int64_t)sizeof sa - 1 && !memcmp(b + hp - (sizeof sa - 1), sa, sizeof sa - 1) && is_hex16(b + hp)) {
+                int64_t l2 = e2 - (e1 + 1), l3 = e3 - (e2 + 1);
+                const unsigned char *s2 = b + e1 + 1, *s3 = b + e2 + 1;
+                if (l2 == l3 && l2 > 13 + 17 && !memcmp(s2, gi, 13) && !memcmp(s3, gd, 13) && !memcmp(s2 + 8, s3 + 8, (size_t)l2 - 8)) {
+                    int64_t q = -1;
+                    for (int64_t i = 13; i + 17 <= l2; i++) if (s2[i] == '_' && !memcmp(s2 + i + 1, b + hp, 16) && (i + 17 == l2 || s2[i + 17] == '_')) { q = i + 1; break; }
+                    if (q > 0) { memset(b + hp, '0', 16); memset(b + e1 + 1 + q, '0', 16); memset(b + e2 + 1 + q, '0', 16); }
+                }
+            }
+        }
+    }
+    sy_sha256_hex(b, (long)n, hex); free(b);
+    return 0;
+}
+
+/* stat signature (dev, size, inode, mtime_ns, ctime_ns): catches an edit-and-revert that bytes alone cannot, and a repointed symlink.
+ * store=1 (a signature that will be compared LATER): when the file was changed within 2 s of now, or is dated in the future, the
+ * line gets a ":R" tail (racy: a same-size rewrite inside one kernel clock tick would keep the same stat), so it never compares equal
+ * to a fresh line and the file is re-read once more. store=0 formats the fresh line to compare with. */
+static long long g_racy_ns = 2000000000LL;      /* test seam only (check-s0-inc.cx): the racy window of signatures stored by this process */
+void dvfp_set_racy_ns(long long ns) { g_racy_ns = ns; }
+static int sig_fmt(const char *path, char *out, int cap, int store) {
+    sy_stat_t st;
+    if (sy_stat(path, &st)) return dvf_fmt(out, (size_t)cap, "%s:absent\n", path);
+    int racy = 0;
+    if (store) { long long now = (long long)sy_wall_s() * 1000000000LL, m = st.mtime_ns > st.ctime_ns ? st.mtime_ns : st.ctime_ns; racy = (m > now - g_racy_ns); }
+    return dvf_fmt(out, (size_t)cap, "%s:%lu:%ld:%ld:%lld:%lld%s\n", path, st.dev, st.size, st.ino, (long long)st.mtime_ns, (long long)st.ctime_ns, racy ? ":R" : "");
+}
+static void sigadd(dvfp_t *p, const char *path) {
+    if (p->g_sn > DVFP_SIGCAP) return;
+    if (strlen(path) >= 500) { p->g_sn = DVFP_SIGCAP + 1; return; }   /* dvf_fmt would end the run: refuse through the caller instead */
+    int w = sig_fmt(path, p->g_sig + p->g_sn, 600, 1);
+    if (w < 0 || w >= 600) { p->g_sn = DVFP_SIGCAP + 1; return; }   /* an entry that would be cut: the caller refuses */
+    p->g_sn += w;
+}
+/* path of one stored signature line (len excludes the newline); 0 ok */
+static int sig_path_of(const char *s, int len, char *path, int cap) {
+    int k = len;
+    if (k > 2 && s[k - 2] == ':' && s[k - 1] == 'R') k -= 2;
+    if (k > 7 && !memcmp(s + k - 7, ":absent", 7)) k -= 7;
+    else { int c = 0; while (k > 0 && c < 5) { k--; if (s[k] == ':') c++; } if (c < 5) return 1; }
+    if (k <= 0 || k >= cap) return 1;
+    dvf_copy(path, (long)cap, s, (long)k); path[k] = 0; return 0;
+}
+
+/* Nearest cxroot.tsv of UNIT, found the way the compiler finds it (cx/compiler/cxmod.cx cxm_rootfind, 527-548): start at the
+ * unit's directory, probe DIR/cxroot.tsv, on a miss go to the parent; a relative path that runs out of components walks up with
+ * "../"; stop after "/" or 64 steps. The rcident.cx helper (ri_find_root / rk_root_map) is static state for the entry of one
+ * process and cannot answer per unit, so this mirrors cxm_rootfind. 0 = found (root = path of the file, hex = its sha-256),
+ * 1 = none found, -1 = read error or path too long (caller must refuse). */
+static int nearest_root_p(dvfp_t *probe, const char *unit, char *root, int cap, char hex[65]);
+int dvfp_nearest_root(const char *unit, char *root, int cap, char hex[65]) { return nearest_root_p(0, unit, root, cap, hex); }
+/* probe != 0: every cxroot.tsv path the walk tries (absent ones too) goes into the unit's stat signature, so a root file that
+ * appears nearer, or vanishes, changes the signature */
+static int nearest_root_p(dvfp_t *probe, const char *unit, char *root, int cap, char hex[65]) {
+    char dir[700]; int dl = (int)strlen(unit);
+    if (dl >= (int)sizeof dir - 16) return -1;
+    dvf_copy(dir, (long)sizeof dir, unit, (long)dl + 1);
+    while (dl > 0 && dir[dl - 1] != '/') dl--;
+    dir[dl] = 0;
+    for (int depth = 0; depth < 64; depth++) {
+        if (dl + 11 >= (int)sizeof dir || dl + 11 >= cap) return -1;
+        char file[760]; dvf_copy(file, (long)sizeof file, dir, (long)dl); dvf_copy(file + dl, (long)sizeof file - dl, "cxroot.tsv", 11);
+        unsigned char *b = 0; int64_t n = 0;
+        if (probe) sigadd(probe, file);
+        int r = sy_read_file(file, &b, &n, 1 << 22);
+        if (r == 0) { sy_sha256_hex(b, (long)n, hex); free(b); dvf_copy(root, (long)cap, file, (long)strlen(file) + 1); return 0; }
+        if (r != -2 /* only ENOENT means absent; ENOTDIR, EACCES, too large are reported */) return -1;
+        if (dl == 1 && dir[0] == '/') return 1;
+        if (dir[0] != '/' && (dl == 0 || (dl >= 3 && dir[dl - 3] == '.' && dir[dl - 2] == '.' && (dl == 3 || dir[dl - 4] == '/')))) {
+            if (dl + 3 >= (int)sizeof dir - 1) return -1;
+            dir[dl] = '.'; dir[dl + 1] = '.'; dir[dl + 2] = '/'; dl += 3;
+        } else { dl--; while (dl > 0 && dir[dl - 1] != '/') dl--; }
+        dir[dl] = 0;
+    }
+    return 1;
+}
+/* -I directory of the one extra compile flag: 0 none, 1 dir in out, -1 a flag the key cannot cover (-isystem, -iquote, -include, -idirafter) */
+static int flag_incdir(const char *flags, char *out, int cap) {
+    if (!strncmp(flags, "-isystem", 8) || !strncmp(flags, "-iquote", 7) || !strncmp(flags, "-include", 8) || !strncmp(flags, "-idirafter", 10)) return -1;
+    if (strncmp(flags, "-I", 2)) return 0;
+    const char *d = flags + 2; while (*d == ' ') d++;
+    if (!*d || (int)strlen(d) >= cap) return -1;
+    dvf_copy(out, (long)cap, d, (long)strlen(d) + 1); return 1;
+}
+
+/* #include recursion. Quoted: resolved beside the file, bytes hashed. Angle (src/host.cx:263-271): a bare include/ spelling is served from
+ * the headers embedded in the product, whose identity is in ident (product and container hashes), so the key records "embedded";
+ * with an explicit -I flag the header is read from that directory and its bytes are hashed like a quoted one. Return 2: computed
+ * include, __has_include, depth or size limit (caller falls back); 3: time- or counter-dependent macro (__DATE__ __TIME__
+ * __TIMESTAMP__ __COUNTER__) or an include flag the key cannot cover. __FILE__ needs no extra handling: the unit path and every
+ * resolved header path are part of the key. A __DATE__ spelled by token paste is NOT detected (known gap). */
+static int hdr_walk(dvfp_t *p, const char *file, const unsigned char *b, int64_t n, char *acc, int64_t *an, int depth) {
+    if (depth > 16 || *an > (1 << 20) - 4000) return 2;
+    for (int64_t q = 0; q + 13 <= n; q++) if (!memcmp(b + q, "__has_include", 13)) return 2;
+    for (int64_t q = 0; q + 8 <= n; q++) if (b[q] == '_' && b[q + 1] == '_' && (!memcmp(b + q + 2, "DATE__", 6) || !memcmp(b + q + 2, "TIME__", 6) || (q + 13 <= n && !memcmp(b + q + 2, "TIMESTAMP__", 11)) || (q + 11 <= n && !memcmp(b + q + 2, "COUNTER__", 9)))) return 3;
+    /* pasted DATE/TIME/TIMESTAMP/COUNTER fragments: any line holding "##" and one of those words is refused (conservative, line-local) */
+    { int hp = 0, hd = 0;
+      for (int64_t k = 0; k + 1 < n; k++) {
+          if (b[k] == '#' && b[k + 1] == '#') hp = 1;
+          if (k + 4 <= n && b[k] == '_' && b[k + 1] == '_' && ((b[k + 2] == 'D' && b[k + 3] == 'A') || (b[k + 2] == 'T' && b[k + 3] == 'I') || (b[k + 2] == 'C' && b[k + 3] == 'O' && k + 5 <= n && b[k + 4] == 'U'))) hd = 1;
+      }
+      if (hp && hd) return 3; }
+    for (int64_t q = 0; q < n; ) {
+        int64_t e = q; while (e < n && b[e] != '\n') e++;
+        int64_t s = q; while (s < e && (b[s] == ' ' || b[s] == '\t')) s++;
+        if (s < e && b[s] == '#') {
+            s++; while (s < e && (b[s] == ' ' || b[s] == '\t')) s++;
+            if (e - s >= 7 && !memcmp(b + s, "include", 7)) {
+                s += 7; while (s < e && (b[s] == ' ' || b[s] == '\t')) s++;
+                if (s < e && b[s] == '"') {
+                    char nm[300]; int k = 0; s++;
+                    while (s < e && b[s] != '"' && k < 290) nm[k++] = (char)b[s++];
+                    nm[k] = 0;
+                    char dir[500], full[800]; dvf_fmt(dir, sizeof dir, "%s", file);
+                    char *sl = strrchr(dir, '/'); if (sl) *sl = 0; else dvf_copy(dir, (long)sizeof dir, ".", 2);
+                    dvf_fmt(full, sizeof full, "%s/%s", dir, nm);
+                    sigadd(p, full);
+                    unsigned char *hb = 0; int64_t hn = 0;
+                    if (sy_read_file(full, &hb, &hn, 1 << 24) == 0) {
+                        char hx[65]; sy_sha256_hex(hb, (long)hn, hx);
+                        *an += dvf_fmt(acc + *an, 900, "inc:%s:present:%s\n", full, hx);
+                        int r = hdr_walk(p, full, hb, hn, acc, an, depth + 1); free(hb);
+                        if (r) return r;
+                    } else *an += dvf_fmt(acc + *an, 900, "inc:%s:absent\n", full);
+                } else if (s < e && b[s] == '<') {
+                    char nm[300]; int k = 0; s++;
+                    while (s < e && b[s] != '>' && k < 290) nm[k++] = (char)b[s++];
+                    if (s >= e) return 2;
+                    nm[k] = 0;
+                    char idir[500]; int m = flag_incdir(p->flags, idir, sizeof idir);
+                    if (m < 0) return 3;
+                    if (m == 0) { *an += dvf_fmt(acc + *an, 400, "inc:<%s>:embedded\n", nm); }
+                    else {
+                        char full[800]; int w = dvf_fmt(full, sizeof full, "%s/%s", idir, nm);
+                        if (w < 0 || w >= (int)sizeof full) return 2;
+                        sigadd(p, full);
+                        unsigned char *hb = 0; int64_t hn = 0;
+                        if (sy_read_file(full, &hb, &hn, 1 << 24) == 0) {
+                            char hx[65]; sy_sha256_hex(hb, (long)hn, hx);
+                            *an += dvf_fmt(acc + *an, 900, "inc:<%s>:present:%s\n", full, hx);
+                            int r = hdr_walk(p, full, hb, hn, acc, an, depth + 1); free(hb);
+                            if (r) return r;
+                        } else *an += dvf_fmt(acc + *an, 900, "inc:<%s>:absent-embedded\n", full);
+                    }
+                } else if (s < e) return 2;
+            }
+        }
+        q = e + 1;
+    }
+    return 0;
+}
+
+/* Resolution probes of one unit (cx/compiler/cxmod.cx cxm_adduse): `#pragma cx use NAME` / `#pragma unisa use NAME` is looked up beside the
+ * unit first (DIR/NAME with '.' as '/' plus ".cx"); only when that is ENOENT does the package root decide. So the beside-candidate of every
+ * use line, present or absent, and the unit directory's cxpack.tsv (export list) go into the signature: a module that appears or disappears
+ * there, or a symlink that is repointed, changes the signature. Any line shape that is not understood is probed by its raw first word
+ * as well; an over-long candidate poisons the signature (refuse). */
+static void use_probe(dvfp_t *p, const char *unit, const unsigned char *b, int64_t n) {
+    char dir[500], cand[900];
+    if (strlen(unit) >= 480) { p->g_sn = DVFP_SIGCAP + 1; return; }
+    dvf_fmt(dir, sizeof dir, "%s", unit);
+    char *sl = strrchr(dir, '/'); if (sl) sl[1] = 0; else dir[0] = 0;
+    dvf_fmt(cand, sizeof cand, "%scxpack.tsv", dir); sigadd(p, cand);
+    for (int64_t q = 0; q < n; ) {
+        int64_t e = q; while (e < n && b[e] != '\n') e++;
+        int64_t s = q; while (s < e && (b[s] == ' ' || b[s] == '\t')) s++;
+        if (s < e && b[s] == '#') {
+            s++; while (s < e && (b[s] == ' ' || b[s] == '\t')) s++;
+            if (e - s >= 6 && !memcmp(b + s, "pragma", 6)) {
+                s += 6; while (s < e && (b[s] == ' ' || b[s] == '\t')) s++;
+                int kc = e - s >= 2 && !memcmp(b + s, "cx", 2) ? 2 : (e - s >= 5 && !memcmp(b + s, "unisa", 5) ? 5 : 0);
+                if (kc) {
+                    s += kc; while (s < e && (b[s] == ' ' || b[s] == '\t')) s++;
+                    if (e - s >= 3 && !memcmp(b + s, "use", 3) && (s + 3 == e || b[s + 3] == ' ' || b[s + 3] == '\t')) {
+                        s += 3; while (s < e && (b[s] == ' ' || b[s] == '\t')) s++;
+                        char nm[300]; int k = 0;
+                        while (s < e && b[s] != ' ' && b[s] != '\t' && b[s] != '\r' && b[s] != ':' && k < 290) { nm[k] = b[s] == '.' ? '/' : (char)b[s]; k++; s++; }
+                        nm[k] = 0;
+                        if (k > 0 && k < 290 && strlen(dir) + (size_t)k + 4 < sizeof cand) { dvf_fmt(cand, sizeof cand, "%s%s.cx", dir, nm); sigadd(p, cand); }
+                        else p->g_sn = DVFP_SIGCAP + 1;
+                    }
+                }
+            }
+        }
+        q = e + 1;
+    }
+}
+
+/* Skeleton digest of a unit source (forward declaration; the test seam dvfp_skel_test below exposes it to check-s0-inc.cx): what can change the plan or any module interface (CXIF v0: file-scope prototypes, typedefs and
+ * struct/union/enum definitions, use lines, directives), with function bodies and comments removed. Text at file scope is kept byte for
+ * byte (strings and char literals included); a `{` whose previous significant byte is ')' opens a function body, which is skipped by brace
+ * matching (strings, chars, comments honoured) and recorded as "{}"; every directive line (first non-blank byte '#', continuation lines
+ * joined) is hashed wherever it sits, also inside a body. A backslash-newline outside a directive, a "??" trigraph, an unterminated
+ * comment/string/body, or a NUL byte makes the whole digest the digest of the full bytes, so any edit then differs. Equal skeleton digests
+ * mean: same use lines, same module name, same interface bytes. They do NOT mean the body still compiles (the unit compile reports that). */
+static int skel_directive(const unsigned char *b, int64_t n, int64_t *pi, char *dl, int64_t *dn) {
+    int64_t i = *pi;
+    for (;;) {
+        while (i < n && b[i] != '\n') {
+            if (b[i] == '/' && i + 1 < n && b[i + 1] == '*') { dl[(*dn)++] = ' '; i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) { if (b[i] == '\n') return 1; i++; } if (i + 1 >= n) return 1; i += 2; continue; }
+            dl[(*dn)++] = (char)b[i]; i++;
+        }
+        if (*dn > 0 && dl[*dn - 1] == '\\' && i < n) { dl[(*dn)++] = '\n'; i++; continue; }
+        break;
+    }
+    dl[(*dn)++] = '\n'; *pi = i; return 0;
+}
+/* skip one body starting at b[*pi] == '{'; 0 ok, 1 doubt */
+static int skel_body(const unsigned char *b, int64_t n, int64_t *pi, char *dl, int64_t *dn) {
+    int64_t i = *pi; int depth = 0, bol = 0;
+    for (; i < n; ) {
+        unsigned char c = b[i];
+        if (c == 0) return 1;
+        if (c == '\n') { bol = 1; i++; continue; }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { i++; continue; }   /* form feed / vertical tab are blanks before a '#' too */
+        if (c == '/' && i + 1 < n && b[i + 1] == '*') { i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++; if (i + 1 >= n) return 1; i += 2; continue; }
+        if (c == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != '\n') { if (b[i] == '\\' && i + 1 < n && b[i + 1] == '\n') return 1; i++; } continue; }
+        if (c == '#' && bol) { if (skel_directive(b, n, &i, dl, dn)) return 1; continue; }
+        bol = 0;
+        if (c == '\\') return 1;
+        if (c == '?' && i + 1 < n && b[i + 1] == '?') return 1;
+        if (c == '"' || c == '\'') { i++; while (i < n && b[i] != c) { if (b[i] == '\n') return 1; if (b[i] == '\\') i++; i++; } if (i >= n) return 1; i++; continue; }
+        if (c == '{') depth++;
+        else if (c == '}') { depth--; if (depth == 0) { *pi = i + 1; return 0; } }
+        i++;
+    }
+    return 1;
+}
+static int idch(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+/* Positive recognition of a function definition head: the item text (comments already blanked) holds no keyword that can introduce a
+ * type, attribute or alignment (typedef struct union enum __attribute__ __declspec _Alignas alignas _Static_assert asm), no '=', at
+ * least two identifier words before the first '(' (type and name; a lone macro name is not enough), the byte before that '(' is an
+ * identifier byte, and the balanced group opened there is the last thing in the item (nothing between ')' and '{', no K&R list). */
+static int item_fndef(const char *s, int64_t n) {
+    static const char *bad[] = { "typedef", "struct", "union", "enum", "__attribute__", "__attribute", "__declspec", "_Alignas", "alignas", "_Static_assert", "static_assert", "asm", "__asm__", "__asm", "_Pragma", 0 };
+    int64_t p = -1; int words = 0;
+    for (int64_t k = 0; k < n; ) {
+        if (idch((unsigned char)s[k])) {
+            int64_t e = k; while (e < n && idch((unsigned char)s[e])) e++;
+            for (int j = 0; bad[j]; j++) if ((int64_t)strlen(bad[j]) == e - k && !memcmp(s + k, bad[j], (size_t)(e - k))) return 0;
+            if (p < 0) words++;
+            k = e; continue;
+        }
+        if (s[k] == '=' || s[k] == '"' || s[k] == '\'' || s[k] == '{' || s[k] == '}' || s[k] == ';') return 0;
+        if (s[k] == '(' && p < 0) p = k;
+        k++;
+    }
+    if (p < 0 || words < 2) return 0;
+    { int64_t q = p - 1; while (q >= 0 && (s[q] == ' ' || s[q] == '\t' || s[q] == '\n' || s[q] == '\r')) q--; if (q < 0 || !idch((unsigned char)s[q])) return 0; }
+    int d = 0; int64_t m = -1;
+    for (int64_t k = p; k < n; k++) { if (s[k] == '(') d++; else if (s[k] == ')') { d--; if (d == 0) { m = k; break; } } }
+    if (m < 0) return 0;
+    for (int64_t k = m + 1; k < n; k++) if (!(s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r')) return 0;
+    return 1;
+}
+static int blank_run(const char *s, int64_t a, int64_t e) { for (int64_t k = a; k < e; k++) if (!(s[k] == ' ' || s[k] == '\t' || s[k] == '\n' || s[k] == '\r')) return 0; return 1; }
+static void skel_digest(const unsigned char *b, int64_t n, char hex[65]) {
+    char *out = malloc((size_t)n * 3 + 64), *dl = malloc((size_t)n * 2 + 64);
+    int64_t on = 0, dn = 0, i = 0, istart = 0; int weird = 0, bol = 1, bd = 0, taint = 0; unsigned char last = 0;
+    if (!out || !dl) { free(out); free(dl); sy_sha256_hex("oom", 3, hex); hex[0] = 'W'; return; }
+    /* a line count that can reach the interface (enum { X = __LINE__ }): any __LINE__ in the file makes every byte significant */
+    /* the digraph "%:" is '#': a directive the byte-level directive scan cannot see; doubt, so every byte stays significant */
+    for (int64_t k = 0; k + 2 <= n; k++) if (b[k] == '%' && b[k + 1] == ':') { weird = 1; break; }
+    for (int64_t k = 0; k + 8 <= n; k++) if (b[k] == '_' && !memcmp(b + k, "__LINE__", 8)) { weird = 1; break; }
+    while (i < n && !weird) {
+        unsigned char c = b[i];
+        if (c == 0 || c == '\\') { weird = 1; break; }
+        if (c == '?' && i + 1 < n && b[i + 1] == '?') { weird = 1; break; }
+        if (c == '\n') { out[on++] = '\n'; bol = 1; i++; continue; }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v') { out[on++] = (char)c; i++; continue; }
+        if (c == '/' && i + 1 < n && b[i + 1] == '*') { i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++; if (i + 1 >= n) { weird = 1; break; } i += 2; out[on++] = ' '; continue; }
+        if (c == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != '\n') { if (b[i] == '\\' && i + 1 < n && b[i + 1] == '\n') weird = 1; i++; } if (weird) break; out[on++] = ' '; continue; }
+        if (c == '#' && bol) {
+            int blank = blank_run(out, istart, on);          /* a directive inside a half-written item taints it (never a body); between items it just moves the item start */
+            int64_t s0 = dn; if (skel_directive(b, n, &i, dl, &dn)) { weird = 1; break; }
+            dvf_copy(out + on, (long)n * 3 + 64 - on, dl + s0, (long)(dn - s0)); on += dn - s0;
+            if (blank && bd == 0) istart = on; else taint = 1;
+            continue;
+        }
+        bol = 0;
+        if (c == '"' || c == '\'') { out[on++] = (char)c; i++; while (i < n && b[i] != c) { if (b[i] == '\n') { weird = 1; break; } if (b[i] == '\\') { out[on++] = (char)b[i]; i++; } out[on++] = (char)b[i]; i++; } if (weird || i >= n) { weird = 1; break; } out[on++] = (char)c; i++; last = c; continue; }
+        if (c == '{') {
+            if (bd == 0 && !taint && last == ')' && item_fndef(out + istart, on - istart)) {
+                if (skel_body(b, n, &i, dl, &dn)) { weird = 1; break; }
+                out[on++] = '{'; out[on++] = '}'; last = '}'; istart = on; continue;
+            }
+            bd++; taint = 1; out[on++] = '{'; last = '{'; i++; continue;     /* anything not positively a function body stays in the digest */
+        }
+        if (c == '}') { bd--; if (bd < 0) { weird = 1; break; } out[on++] = '}'; last = '}'; i++; continue; }
+        if (c == ';' && bd == 0) { out[on++] = ';'; last = ';'; istart = on; taint = 0; i++; continue; }
+        out[on++] = (char)c; last = c; i++;
+    }
+    if (weird) { char *w = malloc((size_t)n + 2); if (w) { w[0] = 'W'; dvf_copy(w + 1, (long)n + 1, b, (long)n); sy_sha256_hex(w, (long)n + 1, hex); free(w); } else { sy_sha256_hex("oom", 3, hex); } }
+    else { dvf_copy(out + on, (long)n * 3 + 64 - on, "\x01", 1); on++; dvf_copy(out + on, (long)n * 3 + 64 - on, dl, (long)dn); on += dn; sy_sha256_hex(out, (long)on, hex); }
+    free(out); free(dl);
+}
+
+/* key of unit i (content of unit, quoted includes, normalized interfaces, identity); sig = stat signature. Returns 0, 1 unreadable, 2 computed include. */
+int dvfp_unit_key(void *h, int i, int norm, char key[65], char *sig /* DVFP_SIGCAP+700 bytes */) {
+    dvfp_t *p = h;
+    char *acc = malloc(1 << 20); int64_t an = 0;
+    if (!acc) return 1;
+    p->g_sig = sig; p->g_sn = 0; sig[0] = 0;
+    an += dvf_fmt(acc + an, 1500, "devfast2\n%s\n%s\n%s\n", p->ident, p->flags, p->path[i]);
+    unsigned char *b = 0; int64_t n = 0;
+    sigadd(p, p->path[i]);
+    { char rp[760], rh[65]; int rr = nearest_root_p(p, p->path[i], rp, sizeof rp, rh);   /* nearest cxroot.tsv of THIS unit, as the compiler finds it; every probed path is in the signature */
+      if (rr < 0) { free(acc); return 1; }
+      if (rr == 0) { an += dvf_fmt(acc + an, 900, "root:%s:%s\n", rp, rh); } else an += dvf_fmt(acc + an, 100, "root:none\n"); }
+    if (sy_read_file(p->path[i], &b, &n, 1 << 24)) { free(acc); return 1; }
+    use_probe(p, p->path[i], b, n);
+    skel_digest(b, n, p->cur_skel);
+    { int w = hdr_walk(p, p->path[i], b, n, acc, &an, 0); if (w) { free(b); free(acc); return w; } }
+    char hx[65]; sy_sha256_hex(b, (long)n, hx); free(b);
+    an += dvf_fmt(acc + an, 100, "%s\n", hx);
+    for (int j = 0; j < p->nif[i]; j++) {
+        unsigned char *hb = 0; int64_t hn = 0;
+        sigadd(p, p->ifs[i][j]);
+        if (sy_read_file(p->ifs[i][j], &hb, &hn, 1 << 24)) { free(acc); return 1; }
+        int r = hdr_walk(p, p->ifs[i][j], hb, hn, acc, &an, 0); free(hb);
+        if (r) { free(acc); return r; }
+        if (dvfp_iface_sha(p->ifs[i][j], norm, hx)) { free(acc); return 1; }
+        an += dvf_fmt(acc + an, 700, "%s\n", hx);
+    }
+    if (p->g_sn > DVFP_SIGCAP) { free(acc); return 1; }   /* signature would be truncated: refuse, never truncate */
+    sy_sha256_hex(acc, (long)an, key);
+    free(acc);
+    return 0;
+}
+
+/* equal signatures, ignoring the ":R" racy tails (a racy tail only says "compare again later"; two keyings of the same stat are equal) */
+static int sig_same_noR(const char *a, const char *b) {
+    while (*a && *b) {
+        const char *ea = strchr(a, '\n'), *eb = strchr(b, '\n'); if (!ea || !eb) return 0;
+        int la = (int)(ea - a), lb = (int)(eb - b);
+        if (la > 2 && a[la - 2] == ':' && a[la - 1] == 'R') la -= 2;
+        if (lb > 2 && b[lb - 2] == ':' && b[lb - 1] == 'R') lb -= 2;
+        if (la != lb || memcmp(a, b, (size_t)la)) return 0;
+        a = ea + 1; b = eb + 1;
+    }
+    return !*a && !*b;
+}
+/* Compare the stored signature SIG of a unit with the files now: 0 = every line equal; 1 = lines differ, and every differing path is the
+ * source of some unit (mark[u] set for each such unit); 2 = any other difference (an interface, include, root, probe or ":R" line of
+ * a non-unit file), a line that cannot be parsed, or a unit source that is now absent (the caller recomputes everything). */
+static int sig_diff(dvfp_t *p, const char *sig, char *mark) {
+    int res = 0;
+    for (const char *l = sig; *l; ) {
+        const char *e = strchr(l, '\n'); if (!e) return 2;
+        int len = (int)(e - l); char path[500], fresh[800];
+        if (sig_path_of(l, len, path, sizeof path)) return 2;
+        int w = sig_fmt(path, fresh, sizeof fresh, 0);
+        if (w < 0 || w >= (int)sizeof fresh) return 2;
+        if (w != len + 1 || memcmp(fresh, l, (size_t)len)) {
+            int u = -1; for (int k = 0; k < p->nu; k++) if (!strcmp(p->path[k], path)) { u = k; break; }
+            if (u < 0 || (len > 7 && !memcmp(l + len - 7, ":absent", 7)) || !memcmp(fresh + (w - 8 > 0 ? w - 8 : 0), ":absent", 7)) return 2;
+            mark[u] = 1; res = 1;
+        }
+        l = e + 1;
+    }
+    return res;
+}
+/* Is every unit as it was when keyed? Stat signatures first (equal stat = same bytes, the racy-tail rule above covers same-tick rewrites);
+ * a unit whose signature differs is re-keyed in full and compared. 0 = unchanged. */
+int dvfp_unchanged(void *h, int norm) {
+    dvfp_t *p = h; char k2[65]; char *s2 = 0; char mark[DVFP_MAXU];
+    for (int i = 0; i < p->nu; i++) {
+        memset(mark, 0, sizeof mark);
+        if (sig_diff(p, p->sig[i], mark) == 0) continue;
+        if (!s2) { s2 = malloc(DVFP_SIGCAP + 700); if (!s2) return 1; }
+        if (dvfp_unit_key(h, i, norm, k2, s2) || memcmp(k2, p->key[i], 65) || !sig_same_noR(s2, p->sig[i])) { free(s2); return 1; }
+    }
+    free(s2); return 0;
+}
+
+/* Run `sh COM -cx-plan SRC` under the deadline and parse rows. why = reason on failure (rc != 0). */
+int dvfp_load(void *h, const char *com, const char *src, int secs_left, int norm, char *why, int whycap) {
+    dvfp_t *p = h;
+    char sb[32]; dvf_fmt(sb, sizeof sb, "%d", secs_left < 1 ? 1 : secs_left);
+    char *pav[] = { "timeout", "-k", "2", sb, "sh", (char *)com, "-cx-plan", (char *)src, 0 };
+    char *pb = malloc(4 << 20); int cut = 0;
+    if (!pb) { dvf_fmt(why, whycap, "oom"); return 1; }
+    long tpl0 = sy_now_ms();
+    if (sy_run(pav, pb, 4 << 20, &cut) || cut) { free(pb); dvf_fmt(why, whycap, "cx-plan failed"); return 1; }
+    p->plan_ms = sy_now_ms() - tpl0;
+    sy_sha256_hex(pb, (long)strlen(pb), p->planhash);
+    for (char *l = pb; l && *l; ) {
+        char *e = strchr(l, '\n'); if (e) *e = 0;
+        if (*l >= '0' && *l <= '9') {
+            char *f[DVFP_MAXI + 4]; int nf = 0;
+            for (char *q = l; nf < DVFP_MAXI + 3; ) { f[nf++] = q; char *t = strchr(q, '\t'); if (!t) break; *t = 0; q = t + 1; }
+            if (nf < 2 || p->nu >= DVFP_MAXU) { free(pb); dvf_fmt(why, whycap, "bad plan line"); return 1; }
+            p->path[p->nu] = strdup(f[1]);
+            for (int j = 2; j < nf; j++) {
+                if (!strcmp(f[j], "cx.h")) continue;
+                if (p->nif[p->nu] >= DVFP_MAXI) { free(pb); dvf_fmt(why, whycap, "too many interfaces"); return 1; }
+                if (!strstr(f[j], ".h")) { free(pb); dvf_fmt(why, whycap, "unknown plan input kind"); return 1; }
+                p->ifs[p->nu][p->nif[p->nu]++] = strdup(f[j]);
+            }
+            p->nu++;
+        } else if (!strncmp(l, "cx: ", 4) && strstr(l, "warning:")) {
+        } else if (*l) { free(pb); dvf_fmt(why, whycap, "unknown plan line"); return 1; }
+        l = e ? e + 1 : 0;
+    }
+    free(pb);
+    if (p->nu == 0) { dvf_fmt(why, whycap, "empty plan"); return 1; }
+    long tky0 = sy_now_ms();
+    for (int i = 0; i < p->nu; i++) {
+        p->sig[i] = malloc(DVFP_SIGCAP + 700);
+        int kr = p->sig[i] ? dvfp_unit_key(h, i, norm, p->key[i], p->sig[i]) : 1;
+        if (!kr) dvf_copy(p->skel[i], (long)sizeof p->skel[i], p->cur_skel, 65);
+        if (kr == 2) { dvf_fmt(why, whycap, "unit has computed include"); return 1; }
+        if (kr == 3) { dvf_fmt(why, whycap, "unit uses a time-dependent macro or an include flag the key cannot cover"); return 1; }
+        if (kr) { dvf_fmt(why, whycap, "unit/interface unreadable"); return 1; }
+    }
+    p->key_ms = sy_now_ms() - tky0;
+    return 0;
+}
+
+/* Change classes between two keyings (old = earlier instance): 0 none, 1 body/edit (same unit set, some keys differ),
+ * 2 plan (unit set or order differs). counts: *nchanged = units whose key differs (same set only). */
+int dvfp_classify(void *old_h, void *new_h, int *nchanged) {
+    dvfp_t *a = old_h, *b = new_h; int nc = 0;
+    if (nchanged) *nchanged = 0;
+    if (a->nu != b->nu) return 2;
+    for (int i = 0; i < a->nu; i++) if (strcmp(a->path[i], b->path[i])) return 2;
+    for (int i = 0; i < a->nu; i++) if (memcmp(a->key[i], b->key[i], 65)) nc++;
+    if (nchanged) *nchanged = nc;
+    return nc ? 1 : 0;
+}
+
+/* ---- S0: sha memo and incremental plan state ------------------------------------------------------------------------------------------
+ * dvfp_sha_memo: sha-256 of a big file (product, launcher, linker image) memoised by stat signature in DIR/shamemo.tsv, the same trust as
+ * the unit signatures (dev, size, inode, mtime_ns, ctime_ns, racy-tail rule: a file changed within the last 2 s is always re-hashed).
+ * dvfp_load_inc: the plan (`-cx-plan`) and the per-unit keys from a state file, when nothing that can change them changed. */
+int dvfp_sha_memo(const char *dir, const char *path, char hex[65]) {
+    sy_stat_t st; char mp[760], want[900]; unsigned char *mb = 0; int64_t mn = 0;
+    int have = !sy_stat(path, &st);
+    long long now = (long long)sy_wall_s() * 1000000000LL, m = have ? (st.mtime_ns > st.ctime_ns ? st.mtime_ns : st.ctime_ns) : 0;
+    int racy = !have || m > now - 2000000000LL;
+    dvf_fmt(mp, sizeof mp, "%s/shamemo.tsv", dir);
+    int wl = have ? dvf_fmt(want, sizeof want, "%s\t%lu\t%ld\t%ld\t%lld\t%lld\t", path, st.dev, st.size, st.ino, (long long)st.mtime_ns, (long long)st.ctime_ns) : 0;
+    if (have && !racy && wl > 0 && wl < (int)sizeof want && !sy_read_file(mp, &mb, &mn, 1 << 20)) {
+        for (int64_t q = 0; q < mn; ) {
+            int64_t e = q; while (e < mn && mb[e] != '\n') e++;
+            if (e - q == wl + 64 && !memcmp(mb + q, want, (size_t)wl)) {
+                int ok = 1; for (int k = 0; k < 64; k++) { unsigned char c = mb[q + wl + k]; if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) ok = 0; }
+                if (ok) { dvf_copy(hex, 65, mb + q + wl, 64); hex[64] = 0; free(mb); return 0; }
+            }
+            q = e + 1;
+        }
+    }
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 1 << 28)) { free(mb); return 1; }
+    sy_sha256_hex(b, (long)n, hex); free(b);
+    if (have && !racy && wl > 0 && wl < (int)sizeof want) {      /* rewrite the memo: other rows for other paths kept, at most 40 rows */
+        char *o = malloc((size_t)(mn > 0 ? mn : 0) + 1200); int64_t on = 0, rows = 0;
+        if (o) {
+            for (int64_t q = 0; q < mn; ) {
+                int64_t e = q; while (e < mn && mb[e] != '\n') e++;
+                int64_t pl = 0; while (q + pl < e && mb[q + pl] != '\t') pl++;
+                if (!(pl == (int64_t)strlen(path) && !memcmp(mb + q, path, (size_t)pl)) && rows < 40 && e < mn) { dvf_copy(o + on, (long)(mn > 0 ? mn : 0) + 1200 - on, mb + q, (long)(e - q + 1)); on += e - q + 1; rows++; }
+                q = e + 1;
+            }
+            on += dvf_fmt(o + on, 1100, "%s%s\n", want, hex);
+            char tmp[800]; dvf_fmt(tmp, sizeof tmp, "%s.%d", mp, (int)getpid());
+            if (!sy_write_file(tmp, o, on, 0600)) { if (sy_rename(tmp, mp)) sy_unlink(tmp); }
+            free(o);
+        }
+    }
+    free(mb); return 0;
+}
+
+static void dvfp_clear(dvfp_t *p) {
+    for (int i = 0; i < p->nu; i++) { free(p->path[i]); p->path[i] = 0; free(p->sig[i]); p->sig[i] = 0; for (int j = 0; j < p->nif[i]; j++) { free(p->ifs[i][j]); p->ifs[i][j] = 0; } p->nif[i] = 0; }
+    p->nu = 0;
+}
+static int state_save(dvfp_t *p, const char *sp) {
+    int64_t cap = 4096;
+    for (int i = 0; i < p->nu; i++) {
+        if (strpbrk(p->path[i], "\n\t")) return 1;
+        cap += (int64_t)strlen(p->path[i]) + (int64_t)strlen(p->sig[i]) + 400;
+        for (int j = 0; j < p->nif[i]; j++) { if (strpbrk(p->ifs[i][j], "\n\t")) return 1; cap += (int64_t)strlen(p->ifs[i][j]) + 8; }
+    }
+    char *b = malloc((size_t)cap); if (!b) return 1;
+    int64_t n = dvf_fmt(b, 200, "DVFSTATE1\n%s\n%d\n", p->planhash, p->nu);
+    for (int i = 0; i < p->nu; i++) {
+        n += dvf_fmt(b + n, 4000, "P\t%s\nI\t%d\n", p->path[i], p->nif[i]);
+        for (int j = 0; j < p->nif[i]; j++) n += dvf_fmt(b + n, 4000, "F\t%s\n", p->ifs[i][j]);
+        int sl = (int)strlen(p->sig[i]);
+        n += dvf_fmt(b + n, 400, "K\t%s\nS\t%s\nG\t%d\n", p->key[i], p->skel[i], sl);
+        dvf_copy(b + n, cap - n, p->sig[i], (long)sl); n += sl; b[n++] = '\n';
+    }
+    char tmp[800]; dvf_fmt(tmp, sizeof tmp, "%s.%d", sp, (int)getpid());
+    int r = sy_write_file(tmp, b, n, 0600); free(b);
+    if (r) return 1;
+    if (sy_rename(tmp, sp)) { sy_unlink(tmp); return 1; }
+    return 0;
+}
+static char *st_line(char **cur, char *end) {
+    if (*cur >= end) return 0;
+    char *e = memchr(*cur, '\n', (size_t)(end - *cur)); if (!e) return 0;
+    char *l = *cur; *e = 0; *cur = e + 1; return l;
+}
+static int state_load(dvfp_t *p, const char *sp) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(sp, &b, &n, 1 << 26)) return 1;
+    char *cur = (char *)b, *end = (char *)b + n, *l; int nu = 0;
+    if (!(l = st_line(&cur, end)) || strcmp(l, "DVFSTATE1")) goto bad;
+    if (!(l = st_line(&cur, end)) || strlen(l) != 64) goto bad;
+    dvf_copy(p->planhash, (long)sizeof p->planhash, l, 65);
+    if (!(l = st_line(&cur, end)) || (nu = atoi(l)) < 1 || nu > DVFP_MAXU) goto bad;
+    for (int i = 0; i < nu; i++) {
+        int ni; long sl;
+        if (!(l = st_line(&cur, end)) || strncmp(l, "P\t", 2)) goto bad;
+        p->path[i] = strdup(l + 2); p->nu = i + 1;
+        if (!(l = st_line(&cur, end)) || strncmp(l, "I\t", 2) || (ni = atoi(l + 2)) < 0 || ni > DVFP_MAXI) goto bad;
+        for (int j = 0; j < ni; j++) { if (!(l = st_line(&cur, end)) || strncmp(l, "F\t", 2)) goto bad; p->ifs[i][j] = strdup(l + 2); p->nif[i] = j + 1; }
+        if (!(l = st_line(&cur, end)) || strncmp(l, "K\t", 2) || strlen(l) != 2 + 64) goto bad;
+        dvf_copy(p->key[i], (long)sizeof p->key[i], l + 2, 65);
+        if (!(l = st_line(&cur, end)) || strncmp(l, "S\t", 2) || strlen(l) != 2 + 64) goto bad;
+        dvf_copy(p->skel[i], (long)sizeof p->skel[i], l + 2, 65);
+        if (!(l = st_line(&cur, end)) || strncmp(l, "G\t", 2) || (sl = atol(l + 2)) < 1 || sl > DVFP_SIGCAP + 700 || cur + sl + 1 > end) goto bad;
+        if (cur[sl] != '\n' || cur[sl - 1] != '\n') goto bad;
+        p->sig[i] = malloc(DVFP_SIGCAP + 700); if (!p->sig[i]) goto bad;
+        dvf_copy(p->sig[i], DVFP_SIGCAP + 700, cur, (long)sl); p->sig[i][sl] = 0; cur += sl + 1;
+    }
+    if (cur != end) goto bad;
+    free(b); return 0;
+bad:
+    free(b); dvfp_clear(p); return 1;
+}
+/* statekey: everything that shapes the plan and the keys besides the files themselves: identity string (product, launcher, env), flags,
+ * launcher path, entry source, cwd (unit paths are relative to it), norm, and SALT (the identity of this tool's own code, so a new
+ * devfast never reads state written by older key logic). */
+static void state_key(dvfp_t *p, const char *com, const char *src, int norm, const char *salt, char hex[65]) {
+    char cwd[600]; if (sy_cwd(cwd, sizeof cwd)) dvf_copy(cwd, (long)sizeof cwd, "?", 2);
+    char *b = malloc(8000); int n = dvf_fmt(b, 7900, "dvfstate1\n%s\n%s\n%s\n%s\n%s\n%d\n%s\n", p->ident, p->flags, com, src, cwd, norm, salt);
+    if (n >= 7900) n = 7899;
+    sy_sha256_hex(b, n, hex); free(b);
+}
+/* how: 0 full plan, 1 nothing changed, 2 only unit sources with unchanged skeleton changed (p->nrekey re-keyed). Any doubt = full plan. */
+int dvfp_load_inc(void *h, const char *com, const char *src, int secs_left, int norm, const char *statedir, const char *salt, char *why, int whycap) {
+    dvfp_t *p = h; char sk[65], sp[800], dir[760];
+    dvf_fmt(dir, sizeof dir, "%s/plan", statedir);
+    state_key(p, com, src, norm, salt, sk);
+    dvf_fmt(sp, sizeof sp, "%s/%s.st", dir, sk);
+    p->how = 0; p->nrekey = 0;
+    if (!state_load(p, sp)) {
+        char mark[DVFP_MAXU], umark[DVFP_MAXU]; int doubt = 0, any = 0; char dm[DVFP_MAXU]; memset(umark, 0, sizeof umark);
+        for (int i = 0; i < p->nu && !doubt; i++) {
+            memset(mark, 0, sizeof mark);
+            int r = sig_diff(p, p->sig[i], mark);
+            if (r == 2) doubt = 1;
+            else if (r == 1) { any = 1; dm[i] = 1; for (int k = 0; k < p->nu; k++) if (mark[k]) umark[k] = 1; }
+            else dm[i] = 0;
+        }
+        if (!doubt && !any) { p->how = 1; return 0; }
+        if (!doubt) {
+            char nk[DVFP_MAXU][65], ns[DVFP_MAXU][65]; char *nsig[DVFP_MAXU];
+            memset(nsig, 0, sizeof nsig);
+            for (int u = 0; u < p->nu && !doubt; u++) if (umark[u]) {
+                unsigned char *b = 0; int64_t n = 0; char sh[65];
+                if (sy_read_file(p->path[u], &b, &n, 1 << 24)) { doubt = 1; break; }
+                skel_digest(b, n, sh); free(b);
+                if (memcmp(sh, p->skel[u], 65)) { doubt = 1; break; }
+                nsig[u] = malloc(DVFP_SIGCAP + 700);
+                if (!nsig[u] || dvfp_unit_key(h, u, norm, nk[u], nsig[u]) || memcmp(p->cur_skel, p->skel[u], 65)) { doubt = 1; break; }
+                dvf_copy(ns[u], (long)sizeof ns[u], p->cur_skel, 65);
+            }
+            if (!doubt) {
+                for (int u = 0; u < p->nu; u++) if (umark[u]) {
+                    dvf_copy(p->key[u], (long)sizeof p->key[u], nk[u], 65); dvf_copy(p->skel[u], (long)sizeof p->skel[u], ns[u], 65);
+                    free(p->sig[u]); p->sig[u] = nsig[u]; nsig[u] = 0; p->nrekey++;
+                }
+                /* units that only mention a changed unit file in their signature (a use-line probe): same key, signature refreshed */
+                for (int i = 0; i < p->nu; i++) if (dm[i] && !umark[i]) {
+                    char *o = malloc(DVFP_SIGCAP + 700); int64_t on = 0; int bad = !o;
+                    for (const char *l = p->sig[i]; !bad && *l; ) {
+                        const char *e = strchr(l, '\n'); char path[500];
+                        if (!e || sig_path_of(l, (int)(e - l), path, sizeof path)) { bad = 1; break; }
+                        int w = sig_fmt(path, o + on, 700, 1);
+                        if (w < 0 || w >= 700 || on + w > DVFP_SIGCAP + 600) { bad = 1; break; }
+                        on += w; l = e + 1;
+                    }
+                    if (bad) { free(o); doubt = 1; break; }
+                    o[on] = 0; free(p->sig[i]); p->sig[i] = o;
+                }
+            }
+            for (int u = 0; u < p->nu; u++) free(nsig[u]);
+            if (!doubt) { state_save(p, sp); p->how = 2; return 0; }
+        }
+        dvfp_clear(p);
+    }
+    if (sy_mkdir_all(dir, 0700)) { dvf_fmt(why, (size_t)whycap, "plan state dir"); return 1; }
+    int r = dvfp_load(h, com, src, secs_left, norm, why, whycap);
+    if (!r) state_save(p, sp);
+    return r;
+}
+int dvfp_how(void *h) { return ((dvfp_t *)h)->how; }
+int dvfp_nrekey(void *h) { return ((dvfp_t *)h)->nrekey; }
+long dvfp_plan_ms(void *h) { return ((dvfp_t *)h)->plan_ms; }
+long dvfp_key_ms(void *h) { return ((dvfp_t *)h)->key_ms; }
+/* test seam: skeleton digest of a text (check-s0-inc.cx compares digests of before/after sources directly) */
+void dvfp_skel_test(const char *text, char hex[65]) { skel_digest((const unsigned char *)text, (int64_t)strlen(text), hex); }

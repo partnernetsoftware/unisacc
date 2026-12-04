@@ -1,0 +1,381 @@
+/* tools/devfast-launch.cx -- prebuilt launcher for devfast. NOT RUN, NOT COMPILED (written under a build freeze): all behavior UNMEASURED.
+ *
+ * Problem: `cx tools/devfast.cx` is a run-cache entry keyed by the launcher image, cwd, TMPDIR and the module file identities
+ * (cx/runtime/rcident.cx rm_keypath), so editing any module devfast uses (dv.*, driver.objlink, sys.*) costs a full compile of
+ * devfast itself before any unit is looked at. This launcher uses only sys.* modules; the devfast image it runs is a binary
+ * built once and kept under a key made from the CONTENT of its sources and the product identity:
+ *
+ *   key = sha256( product sha, launcher com sha, the cxroot.tsv probe record of every unit (nearest ancestor of the unit, as the
+ *                 compiler finds it, not the cwd's) and the content sha of each cxroot.tsv found,
+ *                 path and content sha of every file in the REAL module closure of tools/devfast.cx, sorted,
+ *                 path and content sha of every file under include/ (system headers named by #include <...>) )
+ *
+ * The closure is recomputed at every launch from the use-lines (`#pragma cx use NAME` and `#pragma unisa use NAME`) starting at
+ * tools/devfast.cx: NAME resolves first beside the using unit (dots become directories, suffix .cx), then through the longest
+ * matching PREFIX row of cxroot.tsv (CX-U-7). A new use-line is therefore followed at once. A name that does not resolve, or a
+ * quoted #include in a closure file, means no key and the launcher falls back (printed). Closure of the current tree (read by
+ * grep, evidence/closure.txt): tools/devfast.cx, tools/dv/{dvfplan,dvfenv,dvfbuild,dvflink}.cx, cx/driver/objlink.cx,
+ * cx/sys/{io,fs,env,proc,time,sha,posix,sysnums}.cx, cx/mem/{heap,bytes}.cx. No tools/cxlib and no src/ file is in it.
+ *
+ * Build: one winner takes the lock directory DF_CACHE/bin/KEY.lock (mkdir is atomic), compiles to a private temp name with a
+ * deadline, checks the ELF header, and publishes with rename (atomic). Others wait, polling at most 170 times of 500 ms and never
+ * past the total deadline; on timeout, stale lock (older than 200 s) or build failure the launcher runs the plain
+ * `unisacc.com tools/devfast.cx` path and prints DEVFAST_LAUNCH_FALLBACK with the reason (never silent). Exit code and signal pass through.
+ * No external command is spawned except the compile itself; directories are read with sys.posix (sy_dir_open/next/close).
+ *
+ * usage: cx tools/devfast-launch.cx -- TOOL.cx [-- ARGS...]      env: as devfast, plus DF_BUILD_SECS (default 80, max 85) */
+#pragma cx use sys.io
+#pragma cx use dv.dvffmt
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.sha
+#pragma cx use sys.posix
+#pragma cx use dv.dvfenv
+
+static int g_fallback(const char *com, const char *why, int argc, char **argv) {
+    fprintf(stderr, "DEVFAST_LAUNCH_FALLBACK %s\n", why);
+    char *av[200]; int k = 0;
+    av[k++] = "/usr/bin/env"; av[k++] = "timeout"; av[k++] = "-k"; av[k++] = "5"; av[k++] = (char *)sy_env_or("DF_RUN_SECS", "900");   /* deadline of the fallback run */
+    av[k++] = "/bin/sh"; av[k++] = (char *)com; av[k++] = "tools/devfast.cx"; av[k++] = "--";
+    for (int i = 1; i < argc && k < 198; i++) av[k++] = argv[i];
+    av[k] = 0;
+    int pid = sy_spawn_inherit(av, -1);
+    if (pid <= 0) return 2;
+    return sy_wait(pid, 0);
+}
+static int sha_file(const char *p, char hex[65]) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(p, &b, &n, 1 << 28)) return 1;
+    sy_sha256_hex(b, (long)n, hex); free(b); return 0;
+}
+/* Per-file hash cache under DF_CACHE/bin/hashcache.tsv, keyed by stat identity (path, size, inode, device, mtime_ns, ctime_ns), the same
+ * identity the plan memo uses (tools/dv/dvfplan.cx sigadd). A file whose mtime or ctime lies within 2 s of now is NOT trusted and
+ * not stored (recency refusal: a same-tick edit cannot be told apart by stat), so it is always re-hashed. The cache only skips
+ * re-reading bytes; a missing, truncated, malformed or unwritable cache costs time, never correctness; a forged complete row written by the same user (every field matching) is not detected, and same-user write access to the 0700 owned cache directory is outside the threat model. Residual risk, shared with the plan
+ * memo: an edit that restores size, inode, mtime_ns and ctime_ns (ctime cannot be set from user space). */
+#define KMAXC 4100
+static int ishex64(const char *s) { for (int i = 0; i < 64; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0; return s[64] == 0; }
+typedef struct { char *path; long size, ino, dev; long long mt, ct; char sha[65]; } hce;
+static hce hc_in[KMAXC], hc_out[KMAXC]; static int nhc_in, nhc_out, hc_dirty, hc_hint; static char g_hc[800];
+static void hc_load(void) {
+    unsigned char *b = 0; int64_t n = 0; nhc_in = 0;
+    if (!g_hc[0] || sy_read_file(g_hc, &b, &n, 1 << 22)) return;
+    char *t = malloc((size_t)n + 1); dvf_copy(t, (long)n + 1, b, (long)n); t[n] = 0; free(b);
+    for (char *l = t; l && *l && nhc_in < KMAXC; ) {
+        char *nl = strchr(l, '\n'); if (nl) *nl = 0;
+        char *f[7]; int k = 0; char *q = l;
+        while (k < 7) { f[k++] = q; char *tb = strchr(q, '\t'); if (!tb) break; *tb = 0; q = tb + 1; }
+        if (k == 7 && strlen(f[6]) == 64 && ishex64(f[6])) {
+            hce *e = &hc_in[nhc_in++]; e->path = strdup(f[0]); e->size = atol(f[1]); e->ino = atol(f[2]); e->mt = atoll(f[3]); e->ct = atoll(f[4]); e->dev = atol(f[5]); dvf_copy(e->sha, (long)sizeof e->sha, f[6], 65);
+        }
+        l = nl ? nl + 1 : 0;
+    }
+    free(t);
+}
+static void hc_save(void) {
+    if (!g_hc[0] || (!hc_dirty && nhc_out == nhc_in)) return;
+    size_t cap = (size_t)nhc_out * 900 + 16; char *o = malloc(cap); size_t an = 0; char tmp[830];
+    for (int i = 0; i < nhc_out; i++) { int w = dvf_fmt(o + an, 900, "%s\t%ld\t%ld\t%lld\t%lld\t%ld\t%s\n", hc_out[i].path, hc_out[i].size, hc_out[i].ino, hc_out[i].mt, hc_out[i].ct, hc_out[i].dev, hc_out[i].sha); if (w > 0 && w < 900) an += (size_t)w; }
+    dvf_fmt(tmp, sizeof tmp, "%s.%d", g_hc, (int)getpid());
+    if (!sy_write_file(tmp, o, (int64_t)an, 0600)) { if (sy_rename(tmp, g_hc)) sy_unlink(tmp); } else sy_unlink(tmp);
+    free(o);
+}
+static int sha_file(const char *p, char hex[65]);
+static int cached_sha(const char *p, char hex[65]) {
+    sy_stat_t st; if (sy_stat(p, &st) || st.kind != 'f' || !g_hc[0] || nhc_out >= KMAXC) return sha_file(p, hex);
+    long long now = (long long)sy_wall_s() * 1000000000LL;   /* seconds truncated: never later than the real time, so the refusal window can only widen */
+    if (st.mtime_ns > now - 2000000000LL || st.ctime_ns > now - 2000000000LL) return sha_file(p, hex);   /* recency refusal */
+    for (int j = 0; j < nhc_in; j++) {
+        hce *e = &hc_in[(hc_hint + j) % nhc_in];
+        if (!strcmp(e->path, p) && e->size == (long)st.size && e->ino == (long)st.ino && e->dev == (long)st.dev && e->mt == (long long)st.mtime_ns && e->ct == (long long)st.ctime_ns) {
+            dvf_copy(hex, 65, e->sha, 65); hc_hint = (int)((e - hc_in) + 1) % nhc_in; hc_out[nhc_out++] = *e; return 0;
+        }
+    }
+    if (sha_file(p, hex)) return 1;
+    hce *o = &hc_out[nhc_out++]; o->path = strdup(p); o->size = (long)st.size; o->ino = (long)st.ino; o->dev = (long)st.dev; o->mt = (long long)st.mtime_ns; o->ct = (long long)st.ctime_ns; dvf_copy(o->sha, (long)sizeof o->sha, hex, 65);
+    hc_dirty = 1; return 0;
+}
+static int is_elf(const char *p) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(p, &b, &n, 1 << 28)) return 0;
+    int ok = n > 64 && !memcmp(b, "\x7f" "ELF", 4); free(b); return ok;
+}
+/* bounded formatting: 0 when the result fits in cap, 1 when it would be cut */
+static int fmt3(char *o, size_t cap, const char *a, const char *b, const char *c) {
+    int n = dvf_fmt(o, cap, "%s%s%s", a, b, c);
+    return n < 0 || (size_t)n >= cap;
+}
+
+#define KMAX 4000
+#define KACC (1 << 20)
+static char *kp[KMAX]; static int knp;
+static char kpf[KMAX];   /* 1 = parse this file for use-lines (a real closure member); 0 = hashed only (whole-directory part of the key) */
+static int kadd2(const char *p, int parse) {
+    for (int i = 0; i < knp; i++) if (!strcmp(kp[i], p)) { if (parse) kpf[i] = 1; return 0; }
+    if (knp >= KMAX) return 1;
+    kpf[knp] = (char)parse; kp[knp++] = strdup(p); return 0;
+}
+static int kadd(const char *p) { return kadd2(p, 1); }
+static int kcmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+/* every regular file under DIR (depth <= 8), added to the key set */
+static int walk(const char *dir, int depth) {
+    sy_dir_t d; char p[700];
+    if (depth > 8) return 1;
+    if (sy_dir_open(&d, dir) < 0) return 1;
+    int rc = 0;
+    for (;;) {
+        int r = sy_dir_next(&d);
+        if (r < 0) continue;            /* entry skipped (name too long): the key then lacks it only if it is not a header */
+        if (r == 0) break;
+        if (fmt3(p, sizeof p, dir, "/", d.name)) { rc = 1; break; }
+        if (d.kind == 'd') { if (walk(p, depth + 1)) { rc = 1; break; } }
+        else if (d.kind == 'f') { if (kadd2(p, 0)) { rc = 1; break; } }
+        else if (d.kind == 'l') { sy_stat_t ls; if (!sy_stat(p, &ls) && ls.kind == 'f' && kadd2(p, 0)) { rc = 1; break; } }   /* link to a file: its target bytes are a key member; links to directories are not followed */
+    }
+    sy_dir_close(&d);
+    return rc;
+}
+/* Probe record: which cxroot.tsv each unit resolved against (or none). It enters the key, so a new nearer cxroot.tsv changes it. */
+static char g_probe[1 << 15]; static size_t g_proben;
+static void probe_note(const char *unit, const char *root) {
+    int w = dvf_fmt(g_probe + g_proben, sizeof g_probe - g_proben, "root:%s:%s\n", unit, root);
+    if (w > 0 && g_proben + (size_t)w < sizeof g_probe) g_proben += (size_t)w;
+}
+/* nearest cxroot.tsv of UNIT, mirror of cxm_rootfind: probe DIR/cxroot.tsv from the unit's directory upward; a relative path that
+ * runs out of components goes up with "../"; stop after "/" or 64 steps. 0 = found (file path in root, text malloc'ed in *text),
+ * 1 = none, -1 = error (only ENOENT counts as absent; other read errors and over-long paths are errors). */
+static int nearest_root(const char *unit, char *root, int cap, char **text) {
+    char dir[700]; int dl = (int)strlen(unit);
+    if (dl >= (int)sizeof dir - 16) return -1;
+    dvf_copy(dir, (long)sizeof dir, unit, (long)dl + 1);
+    while (dl > 0 && dir[dl - 1] != '/') dl--;
+    dir[dl] = 0;
+    for (int depth = 0; depth < 64; depth++) {
+        if (dl + 11 >= (int)sizeof dir || dl + 11 >= cap) return -1;
+        char file[760]; dvf_copy(file, (long)sizeof file, dir, (long)dl); dvf_copy(file + dl, (long)sizeof file - dl, "cxroot.tsv", 11);
+        unsigned char *b = 0; int64_t n = 0; int r = sy_read_file(file, &b, &n, 1 << 22);
+        if (r == 0) { char *t = malloc((size_t)n + 1); dvf_copy(t, (long)n + 1, b, (long)n); t[n] = 0; free(b); *text = t; dvf_copy(root, (long)cap, file, (long)strlen(file) + 1); return 0; }
+        if (r != -2) return -1;
+        if (dl == 1 && dir[0] == '/') return 1;
+        if (dir[0] != '/' && (dl == 0 || (dl >= 3 && dir[dl - 3] == '.' && dir[dl - 2] == '.' && (dl == 3 || dir[dl - 4] == '/')))) {
+            if (dl + 3 >= (int)sizeof dir - 1) return -1;
+            dir[dl] = '.'; dir[dl + 1] = '.'; dir[dl + 2] = '/'; dl += 3;
+        } else { dl--; while (dl > 0 && dir[dl - 1] != '/') dl--; }
+        dir[dl] = 0;
+    }
+    return 1;
+}
+/* Conservative key part: do not trust the name-to-path mirror alone. Every directory named by a row of a cxroot.tsv that was
+ * found is hashed WHOLE (all files under it), so whichever file in those directories the compiler picks for a use-name is in
+ * the key. A file the compiler could pick beside the using unit is covered by the whole-directory hash of tools/dv and by the
+ * probe record (the resolve outcome of every use-name enters the key). 0 = ok, 1 = too large / unreadable. */
+static int add_rows(const char *rfile, const char *text) {
+    char rdir[760]; { const char *rs = strrchr(rfile, '/'); size_t rl = rs ? (size_t)(rs - rfile) : 0; if (rl >= sizeof rdir) return 1; dvf_copy(rdir, (long)sizeof rdir, rfile, (long)rl); rdir[rl] = 0; }
+    for (const char *l = text; l && *l; ) {
+        const char *nl = strchr(l, '\n'); size_t ll = nl ? (size_t)(nl - l) : strlen(l);
+        if (ll > 4 && l[0] == 'R' && l[1] == '\t') {
+            const char *t = memchr(l + 2, '\t', ll - 2);
+            if (t) {
+                size_t dn = ll - 2 - (size_t)(t - (l + 2)) - 1; char d[760], dd[400];
+                if (dn >= sizeof dd) return 1;
+                dvf_copy(dd, (long)sizeof dd, t + 1, (long)dn); dd[dn] = 0;
+                if (dn && dd[dn - 1] == '\r') dd[dn - 1] = 0;
+                if (fmt3(d, sizeof d, rdir, rdir[0] ? "/" : "", dd)) return 1;
+                sy_stat_t st;
+                if (!sy_stat(d, &st) && st.kind == 'd') { if (walk(d, 0)) return 1; }   /* an absent row directory adds nothing; its later appearance changes the key */
+            }
+        }
+        l = nl ? nl + 1 : 0;
+    }
+    return 0;
+}
+/* resolve use-name NAME of unit UNIT to a path in out; 0 on success */
+static int resolve(const char *unit, const char *name, char *out, size_t cap) {
+    char rel[300], dir[700]; size_t n = strlen(name);
+    if (n == 0 || n >= sizeof rel) return 1;
+    for (size_t i = 0; i <= n; i++) rel[i] = name[i] == '.' ? '/' : name[i];
+    const char *sl = strrchr(unit, '/');
+    size_t dl = sl ? (size_t)(sl - unit) : 0;
+    if (dl >= sizeof dir) return 1;
+    if (dl) { dvf_copy(dir, (long)sizeof dir, unit, (long)dl); dir[dl] = 0; } else dvf_copy(dir, (long)sizeof dir, ".", 2);
+    char cand[760], sx[4] = ".cx";
+    { int w = dvf_fmt(cand, sizeof cand, "%s/%s%s", dir, rel, sx); if (w < 0 || (size_t)w >= sizeof cand) return 1; }
+    sy_stat_t st;
+    if (!sy_stat(cand, &st) && st.kind == 'f') { if (strlen(cand) >= cap) return 1; dvf_copy(out, (long)cap, cand, (long)strlen(cand) + 1); return 0; }
+    /* cxroot.tsv nearest to THIS unit (compiler rule, cx/compiler/cxmod.cx cxm_rootfind 527-548), not the cwd's:
+       rows "R<TAB>PREFIX<TAB>DIR" (DIR relative to the cxroot.tsv file), longest PREFIX equal to NAME's leading segments */
+    char rfile[760], *g_root = 0; int rr = nearest_root(unit, rfile, sizeof rfile, &g_root);
+    if (rr < 0) return 1;
+    probe_note(unit, rr == 0 ? rfile : "none");
+    if (rr > 0) return 1;
+    if (kadd(rfile)) return 1;
+    if (add_rows(rfile, g_root)) return 1;
+    char rdir[760]; { const char *rs = strrchr(rfile, '/'); size_t rl = rs ? (size_t)(rs - rfile) : 0; dvf_copy(rdir, (long)sizeof rdir, rfile, (long)rl); rdir[rl] = 0; if (!rl) dvf_copy(rdir, (long)sizeof rdir, ".", 2); }
+    size_t best = 0; char bdir[400]; bdir[0] = 0;
+    for (char *l = g_root; l && *l; ) {
+        char *nl = strchr(l, '\n'); size_t ll = nl ? (size_t)(nl - l) : strlen(l);
+        if (ll > 4 && l[0] == 'R' && l[1] == '\t') {
+            char *t = memchr(l + 2, '\t', ll - 2);
+            if (t) {
+                size_t pl = (size_t)(t - (l + 2)), dn = ll - 2 - pl - 1;
+                if (pl < n && !memcmp(l + 2, name, pl) && name[pl] == '.' && pl > best && dn < sizeof bdir) { best = pl; dvf_copy(bdir, (long)sizeof bdir, t + 1, (long)dn); bdir[dn] = 0; }
+            }
+        }
+        l = nl ? nl + 1 : 0;
+    }
+    if (!best) return 1;
+    { int w = dvf_fmt(cand, sizeof cand, "%s/%s/%s%s", rdir, bdir, rel + best + 1, sx); if (w < 0 || (size_t)w >= sizeof cand) return 1; }
+    if (sy_stat(cand, &st) || st.kind != 'f' || strlen(cand) >= cap) return 1;
+    dvf_copy(out, (long)cap, cand, (long)strlen(cand) + 1); return 0;
+}
+static char reg_n[80][200], reg_p[80][760]; static int nreg;
+/* closure of ROOT_UNIT by use-lines; 0 on success, else reason in why */
+static int closure(const char *root_unit, char *why, int wc) {
+    if (kadd(root_unit)) return 1;
+    for (int qi = 0; qi < knp; qi++) {
+        const char *unit = kp[qi]; int64_t n = 0; unsigned char *b = 0;
+        if (!kpf[qi] || strlen(unit) < 3 || strcmp(unit + strlen(unit) - 3, ".cx")) continue;   /* headers: content only */
+        if (sy_read_file(unit, &b, &n, 1 << 24)) { dvf_fmt(why, (size_t)wc, "cannot read %s", unit); return 1; }
+        char *t = malloc((size_t)n + 1); dvf_copy(t, (long)n + 1, b, (long)n); t[n] = 0; free(b);
+        for (char *l = t; l && *l; ) {
+            char *nl = strchr(l, '\n'); if (nl) *nl = 0;
+            const char *u = 0;
+            if (!strncmp(l, "#pragma cx use ", 15)) u = l + 15; else if (!strncmp(l, "#pragma unisa use ", 18)) u = l + 18;
+            if (!strncmp(l, "#include \"", 10)) { dvf_fmt(why, (size_t)wc, "quoted include in %s", unit); free(t); return 1; }
+            if (u) {
+                char nm[200]; size_t k = 0; while (u[k] && u[k] != ' ' && u[k] != '\r' && u[k] != '\t' && k < sizeof nm - 1) { nm[k] = u[k]; k++; } nm[k] = 0;
+                char path[760];
+                if (resolve(unit, nm, path, sizeof path)) {
+                    /* the compiler merges a module name it already loaded (cx/compiler/cxmod.cx, equal resolved targets): same here */
+                    int hit = -1; for (int r = 0; r < nreg; r++) if (!strcmp(reg_n[r], nm)) { hit = r; break; }
+                    if (hit < 0) { dvf_fmt(why, (size_t)wc, "unresolved use %s in %s", nm, unit); free(t); return 1; }
+                    dvf_copy(path, (long)sizeof path, reg_p[hit], (long)strlen(reg_p[hit]) + 1);
+                } else if (nreg < 80 && strlen(nm) < 200 && strlen(path) < 760) { int dup = 0; for (int r = 0; r < nreg; r++) if (!strcmp(reg_n[r], nm)) dup = 1; if (!dup) { dvf_copy(reg_n[nreg], (long)sizeof reg_n[nreg], nm, (long)strlen(nm) + 1); dvf_copy(reg_p[nreg], (long)sizeof reg_p[nreg], path, (long)strlen(path) + 1); nreg++; } }
+                probe_note(unit, path);   /* resolve outcome of every use-name: a changed resolution changes the key */
+                if (kadd(path)) { dvf_fmt(why, (size_t)wc, "closure too large"); free(t); return 1; }
+            }
+            l = nl ? nl + 1 : 0;
+        }
+        free(t);
+    }
+    return 0;
+}
+/* key over product and launcher identity, cxroot.tsv, the real closure and include/; 0 on success */
+static int make_key(const char *prod, const char *com, char key[65], char *why, int wc) {
+    char h[65];
+    knp = 0; g_proben = 0; g_probe[0] = 0;
+    {   /* the root of the entry unit and every row directory of it are hashed whole even when no use-name needed the table */
+        char rf[760], *rt = 0; int rr = nearest_root("tools/devfast.cx", rf, sizeof rf, &rt);
+        if (rr < 0) { dvf_fmt(why, (size_t)wc, "cxroot.tsv search failed"); return 1; }
+        probe_note("tools/devfast.cx", rr == 0 ? rf : "none");
+        if (rr == 0 && (kadd(rf) || add_rows(rf, rt))) { dvf_fmt(why, (size_t)wc, "cannot hash cxroot row directories"); return 1; }
+    }
+    if (walk("tools/dv", 0)) { dvf_fmt(why, (size_t)wc, "cannot walk tools/dv"); return 1; }
+    if (closure("tools/devfast.cx", why, wc)) return 1;
+    if (walk("include", 0)) { dvf_fmt(why, (size_t)wc, "cannot walk include/"); return 1; }
+    qsort(kp, (size_t)knp, sizeof kp[0], kcmp);
+    char *acc = malloc(KACC); size_t an = 0; char ph[65], ch[65];
+    if (cached_sha(prod, ph) || cached_sha(com, ch)) { dvf_fmt(why, (size_t)wc, "product or launcher unreadable"); return 1; }
+    an += (size_t)dvf_fmt(acc + an, 400, "prod=%s\ncom=%s\n", ph, ch);
+    if (an + g_proben + 900 > KACC) { dvf_fmt(why, (size_t)wc, "key buffer full"); free(acc); return 1; }
+    dvf_copy(acc + an, (long)(KACC - an), g_probe, (long)g_proben); an += g_proben;   /* every cxroot.tsv probe result; the found files are hashed below as closure members */
+    for (int i = 0; i < knp; i++) {
+        if (cached_sha(kp[i], h)) { dvf_fmt(why, (size_t)wc, "cannot hash %s", kp[i]); free(acc); return 1; }
+        if (an + 900 > KACC) { dvf_fmt(why, (size_t)wc, "key buffer full"); free(acc); return 1; }
+        int w = dvf_fmt(acc + an, 800, "%s %s\n", kp[i], h); if (w < 0 || w >= 800) { free(acc); return 1; } an += (size_t)w;
+    }
+    sy_sha256_hex(acc, (long)an, key); free(acc); return 0;
+}
+
+/* Install an entry beside an existing private development product. The shell
+   only resolves the directory and conveys the caller's original environment. */
+static int install(const char *dir) {
+    char root[500], com[600], image[600], wrapper[600], entry[600], pkg[600], tmp[600], built[700];
+    if (sy_realpath(dir, root, sizeof root) < 0 || cx_fmt(com, sizeof com, "%s/cx.sh", root) ||
+        cx_fmt(entry, sizeof entry, "%s/entry.elf", root) || cx_fmt(pkg, sizeof pkg, "%s/pkg.bin", root) ||
+        cx_fmt(image, sizeof image, "%s/devfast.elf", root) || cx_fmt(wrapper, sizeof wrapper, "%s/devfast", root) ||
+        sy_is_reg(com) != 1 || sy_is_reg(entry) != 1 || sy_is_reg(pkg) != 1 ||
+        sy_mkdtemp(root, ".devfast-install-", tmp, sizeof tmp) || cx_fmt(built, sizeof built, "%s/devfast.elf", tmp)) {
+        sy_eprintf("DEVFAST_INSTALL_REFUSED invalid product directory\n"); return 2;
+    }
+    char body[4096], sink[4096];
+    int n = dvf_fmt(body, sizeof body,
+        "#!/bin/sh\n# Generated by tools/devfast-launch.cx --install.\n"
+        "d=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd -P) || exit 2\n"
+        "if [ \"${DF_WRAPPED+x}\" = x ]; then echo 'DEVFAST_REFUSED reserved DF_WRAPPED' >&2; exit 2; fi\n");
+    for (int i = 0; dvfe_wrapper_name(i); i++) {
+        const char *name = dvfe_wrapper_name(i); char key[80]; dvfe_wrapper_key(i, key, sizeof key);
+        n += dvf_fmt(body + n, sizeof body - n,
+            "if [ \"${%s+x}\" = x ]; then echo 'DEVFAST_REFUSED reserved %s' >&2; exit 2; fi\n"
+            "if [ \"${%s+x}\" = x ]; then %s=$%s; export %s; fi\n", key, key, name, key, name, key);
+    }
+    n += dvf_fmt(body + n, sizeof body - n,
+        "DF_PRODUCT=$d/entry.elf DF_COM=$d/cx.sh DF_CONTAINER=$d/pkg.bin DF_CACHE=${DF_CACHE:-$d/dfcache} "
+        "DF_RUN_COM=${DF_RUN_COM:-./unisacc.com} UNISACC_UNIT_PLAIN=1 DF_WRAPPED=1 exec \"$d/devfast.elf\" \"$@\"\n");
+    char *av[] = {"timeout", "-k", "2", "75", "sh", com, "-o", built, "tools/devfast.cx", 0};
+    int cut = 0, rc = sy_run(av, sink, sizeof sink, &cut);
+    if (rc || cut || !is_elf(built) || sy_chmod(built, 0700) || sy_rename(built, image) || sy_write_atomic(wrapper, body, n, 0700)) {
+        sy_eprintf("DEVFAST_INSTALL_REFUSED build or publish rc=%d\n%s", rc, sink);
+        sy_unlink(built); sy_rmdir(tmp); return 2;
+    }
+    sy_rmdir(tmp);
+    sy_printf("DEVFAST_INSTALL\tlauncher=%s\n", wrapper);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--install")) return install(argv[2]);
+    if (argc < 2) { fprintf(stderr, "usage: devfast-launch TOOL.cx [-- ARGS] | --install PRODUCT_DIR\n"); return 2; }
+    long t0 = sy_now_ms();
+    const char *com = sy_env_or("DF_COM", "./unisacc.com"), *prod = sy_env("DF_PRODUCT"), *dfc = sy_env("DF_CACHE"); /* lint:allow R1-product caller-selected compiler, defaulting to the checkout product */
+    long bs = atol(sy_env_or("DF_BUILD_SECS", "80")); if (bs < 5 || bs > 85) bs = 80;
+    long deadline = t0 + bs * 1000;
+    if (!prod || !dfc || dfc[0] != '/') return g_fallback(com, "DF_PRODUCT unset or DF_CACHE not an absolute path", argc, argv);
+    char bin[700], key[65], img[800], lock[800], tmp[800], why[300];
+    sy_stat_t st;
+    if (dvfe_refuse(why, sizeof why)) { char w2[400]; dvf_fmt(w2, sizeof w2, "%s (the image would be built under it)", why); return g_fallback(com, w2, argc, argv); }
+    if (sy_stat(dfc, &st) || st.kind != 'd' || st.uid != (long)getuid() || (st.mode & 077)) return g_fallback(com, "DF_CACHE missing, not a directory, not owned by us, or not private 0700", argc, argv);
+    if (fmt3(bin, sizeof bin, dfc, "/bin", "") || sy_mkdir_all(bin, 0700)) return g_fallback(com, "cannot create bin directory", argc, argv);
+    if (sy_stat(bin, &st) || st.kind != 'd' || st.uid != (long)getuid() || (st.mode & 077)) return g_fallback(com, "DF_CACHE/bin not owned by us or not private 0700", argc, argv);
+    dvf_fmt(g_hc, sizeof g_hc, "%s/hashcache.tsv", bin); hc_load();
+    if (make_key(prod, com, key, why, sizeof why)) { char w2[400]; dvf_fmt(w2, sizeof w2, "cannot compute source key: %s", why); return g_fallback(com, w2, argc, argv); }
+    { int a = dvf_fmt(img, sizeof img, "%s/devfast-%s.elf", bin, key), b = dvf_fmt(lock, sizeof lock, "%s/%s.lock", bin, key), c = dvf_fmt(tmp, sizeof tmp, "%s/%s.%d.tmp", bin, key, (int)getpid());
+      if (a < 0 || b < 0 || c < 0 || (size_t)a >= sizeof img || (size_t)b >= sizeof lock || (size_t)c >= sizeof tmp) return g_fallback(com, "cache path too long", argc, argv); }
+    hc_save();
+    if (sy_env("DF_KEYONLY")) { printf("DEVFAST_LAUNCH_KEY %s\n", key); return 0; }   /* explicit probe mode for tools/check-devfast-launch.cx; builds nothing */
+    int built = 0;
+    for (int poll = 0; !is_elf(img); poll++) {
+        if (poll >= 170 || sy_now_ms() > deadline) return g_fallback(com, "timed out waiting for the devfast image", argc, argv);
+        if (sy_mkdir(lock, 0700) == 0) {
+            /* winner: build once. The compile runs with caches off so the image is a function of the sources only. */
+            char cmd[400]; int cut = 0; char sink[300]; long left = (deadline - sy_now_ms()) / 1000; if (left < 5) left = 5;
+            dvf_fmt(cmd, sizeof cmd, "exec env UNISACC_RUN_CACHE=0 UNISACC_CACHE_DIR=0 timeout -k 2 %ld sh \"$0\" -o \"$1\" tools/devfast.cx >/dev/null 2>&1", left);
+            char *av[] = { "/bin/sh", "-c", cmd, (char *)com, tmp, 0 };
+            int rc = sy_run(av, sink, sizeof sink, &cut);
+            int ok = !rc && !cut && is_elf(tmp);
+            if (ok) { sy_chmod(tmp, 0700); ok = sy_rename(tmp, img) == 0; }
+            sy_unlink(tmp);
+            sy_rmdir(lock);
+            if (!ok) return g_fallback(com, "devfast image build failed", argc, argv);
+            built = 1; break;
+        }
+        /* waiter: a lock older than 200 s belongs to a dead builder; remove it and retry (the build itself is bounded by 85 s) */
+        sy_stat_t ls;
+        if (!sy_stat(lock, &ls) && ls.kind == 'd' && sy_wall_s() - (long)ls.mtime > 200) sy_rmdir(lock);
+        sy_sleep_ms(500);
+    }
+    if (sy_env("DF_VERBOSE")) fprintf(stderr, "DEVFAST_LAUNCH key=%.12s built=%d prep_ms=%ld\n", key, built, sy_now_ms() - t0);
+    char *rv[200]; int rk = 0; rv[rk++] = img;
+    for (int i = 1; i < argc && rk < 198; i++) rv[rk++] = argv[i];
+    rv[rk] = 0;
+    int pid = sy_spawn_inherit(rv, -1);
+    if (pid <= 0) return g_fallback(com, "image exec failed", argc, argv);
+    int ex = 0, code = 0, sg = 0;
+    if (sy_wait_status(pid, 0, &ex, &code, &sg) < 0) { fprintf(stderr, "DEVFAST_LAUNCH_FAIL wait on the devfast image failed\n"); return 2; }
+    if (ex) return code;
+    signal(sg, SIG_DFL); kill(getpid(), sg);
+    return 128 + sg;
+}

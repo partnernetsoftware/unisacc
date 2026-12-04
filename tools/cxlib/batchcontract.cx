@@ -1,0 +1,67 @@
+#pragma cx module batchcontract
+#pragma cx use text.text
+
+/* Shared by the sealed source runner and the development runner. The caller
+   defines which placeholder names it can bind, and owns all output storage. */
+typedef const char *(*bc_binding)(const char *, size_t, int *, void *);
+
+const char *bc_expand(const char *token, char *out, size_t cap, bc_binding binding, void *ctx) {
+    if (token[0] != '{') return tx_copy(out, cap, token, strlen(token)) < 0 ? "field bound" : 0;
+    const char *end = strchr(token, '}');
+    if (!end) return "placeholder end";
+    int path_ok = 1;
+    const char *base = binding(token + 1, end - token - 1, &path_ok, ctx);
+    if (!base) return "unbound placeholder";
+    if (!end[1]) return tx_copy(out, cap, base, strlen(base)) < 0 ? "field bound" : 0;
+    if (end[1] != '/' || !end[2]) return "placeholder suffix";
+    if (!path_ok) return "sha256 material has path suffix";
+    return cx_fmt(out, cap, "%s%s", base, end + 1) ? "path bound" : 0;
+}
+const char *bc_args(const char *spec, char **argv, int cap, char *storage, size_t stride,
+                    bc_binding binding, void *ctx, int *argc) {
+    *argc = 0;
+    if (tx_eqz(spec, "-")) return 0;
+    for (const char *at = spec; *at;) {
+        const char *end = strchr(at, ';');
+        size_t len = end ? (size_t)(end - at) : strlen(at);
+        char token[4400];
+        if (*argc >= cap || !len || tx_copy(token, sizeof token, at, len) < 0) return "argument bound";
+        char *value = storage + *argc * stride;
+        const char *why = bc_expand(token, value, stride, binding, ctx);
+        if (why) return why;
+        argv[(*argc)++] = value;
+        if (!end) break;
+        at = end + 1;
+    }
+    return 0;
+}
+int bc_has_arg(const char *spec, const char *want) {
+    size_t wn = strlen(want);
+    for (const char *at = spec; *at;) {
+        const char *end = strchr(at, ';');
+        if ((end ? (size_t)(end - at) : strlen(at)) == wn && !memcmp(at, want, wn)) return 1;
+        if (!end) break;
+        at = end + 1;
+    }
+    return 0;
+}
+int bc_kit_entry(const char *s, size_t n, const char *entry) {
+    size_t len = strlen(entry);
+    for (size_t i = 0, end; i < n; i = end + 1) {
+        for (end = i; end < n && s[end] != '\n'; end++);
+        if (end - i > len && s[i + len] == '\t' && !memcmp(s + i, entry, len)) return 1;
+    }
+    return 0;
+}
+/* Markers can be the terminal line without a newline. The assertion count
+   includes only complete PASS-tab records (shadow telemetry, not a verdict). */
+void bc_observe(const char *p, size_t n, const char *want, int *markers, int *assertions) {
+    size_t wn = strlen(want);
+    *markers = *assertions = 0;
+    for (size_t at = 0, end; at < n; at = end + 1) {
+        for (end = at; end < n && p[end] != '\n'; end++);
+        size_t len = end - at;
+        if (len >= wn && !memcmp(p + at, want, wn) && (len == wn || p[at + wn] == '\t')) (*markers)++;
+        if (end < n && len >= 5 && !memcmp(p + at, "PASS\t", 5)) (*assertions)++;
+    }
+}

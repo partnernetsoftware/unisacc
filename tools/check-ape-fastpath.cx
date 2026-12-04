@@ -1,0 +1,246 @@
+/* Hot-path soundness of the embedded-payload APE launcher produced by tools/ape-pack.cx.
+ * usage: check-ape-fastpath     (no arguments; run from the repository root through the product launcher)
+ * Builds its own launchers with tools/ape-pack.cx from tiny fake payloads (two Linux scripts that print
+ * PAYLOAD-A / PAYLOAD-B, the repository's small tests/cases PE as the Windows slice), then runs every
+ * scenario under dash and bash (busybox sh: UNMEASURED unless /usr/bin/busybox exists, then skipped
+ * and reported). Each scenario asserts the launcher never executes a cache entry that differs from the
+ * bytes it published, whatever the timestamps, and that a cache dir that is not mode 700 is repaired.
+ * Mutants: disabling the mode-700, size or boot-id comparison must turn its
+ * matching probe red. Guard: the sixteen-character tool name with the
+ * largest accepted --need must still build, i.e. the launcher body stays within 8192 bytes.
+ * Prints PASS/FAIL lines and APE_FASTPATH checks=N failed=M. */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+#pragma cx use sysx.process
+static int checks, failed;
+static char apeA[4400], apeB[4400], shell[4400], base[4400], boot[80];
+static int cleanup(void) {
+    if (!base[0] || !sy_remove_all(base)) return 0;
+    fprintf(stderr, "check-ape-fastpath: cleanup failed: %s\n", base);
+    return 1;
+}
+static void die(const char *s) {
+    fprintf(stderr, "check-ape-fastpath: %s\n", s); (void)cleanup(); exit(2);
+}
+static int quiet, qfailed;
+static void ck(int yes, const char *s) { if (quiet) { qfailed += !yes; return; } checks++; failed += !yes; printf("%s\t%s\t(%s)\n", yes ? "PASS" : "FAIL", s, shell); }
+static void path(char *p, size_t n, const char *a, const char *b) { if (cx_fmt(p, n, "%s/%s", a, b)) die("path bound"); }
+static int exists(const char *p) { struct stat st; if (!lstat(p, &st)) return 1; if (errno != ENOENT) die("lstat"); return 0; }
+static char cache[4400], tmpd[4400], dir[4400];
+static void fresh(const char *name) {
+    static int seq; char p[4400], nm[200]; cx_fmt(nm, sizeof nm, "%d-%s", ++seq, name); path(p, sizeof p, base, nm); if (mkdir(p, 0700)) die("scenario dir");
+    path(cache, sizeof cache, p, "cache"); path(tmpd, sizeof tmpd, p, "tmp");
+    if (mkdir(cache, 0700) || mkdir(tmpd, 0700)) die("scenario subdirs");
+    path(dir, sizeof dir, cache, "tt");
+}
+/* Run APE under SHELL; out receives stdout (trailing newline kept), returns exit code or -1. */
+static int launch(const char *ape, char *out, size_t on) {
+    char a[4600], b[4600], h[4600];
+    if (cx_fmt(a, sizeof a, "XDG_CACHE_HOME=%s", cache) || cx_fmt(b, sizeof b, "TMPDIR=%s", tmpd) || cx_fmt(h, sizeof h, "HOME=%s", base)) die("env bound");
+    char *env[] = { a, b, h, "PATH=/usr/bin:/bin", 0 };
+    char *v[] = { shell, (char *)ape, 0 };
+    np_result r = {0}; char why[1000] = {0};
+    int tr = np_run(v, 0, env, 8, &r, why, sizeof why);
+    out[0] = 0;
+    if (!tr && r.out) { size_t n = r.outn < on - 1 ? r.outn : on - 1; if (mm_copy(out, on, r.out, n)) die("out copy"); out[n] = 0; }
+    int rc = tr ? -1 : r.rc;
+    np_free(&r);
+    return rc;
+}
+static int says(const char *ape, const char *want) { char o[512]; launch(ape, o, sizeof o); return !strcmp(o, want); }
+/* name of the 16-hex payload entry in dir (the one with the longest tt- name) */
+static int payload(char *p, size_t n) {
+    DIR *d = opendir(dir); if (!d) return 0; int got = 0;
+    for (int i = 0; i < 256; i++) { struct dirent *e = readdir(d); if (!e) break;
+        if (!strncmp(e->d_name, "tt-", 3) && strlen(e->d_name) == 19) { path(p, n, dir, e->d_name); got = 1; } }
+    closedir(d); return got;
+}
+/* every ".fast*" marker file */
+static int markers(char m[4][4400]) {
+    DIR *d = opendir(dir); if (!d) return 0; int c = 0;
+    for (int i = 0; i < 256; i++) { struct dirent *e = readdir(d); if (!e) break;
+        if (!strncmp(e->d_name, ".fast", 5) && c < 4) { path(m[c], 4400, dir, e->d_name); c++; } }
+    closedir(d); return c;
+}
+static void stamp_all(long sec) { char m[4][4400]; int c = markers(m); for (int i = 0; i < c; i++) sy_set_mtime(m[i], sec); }
+static void rewrite(const char *p, const char *s, long mt) { chmod(p, 0700); if (cx_write(p, s, strlen(s))) die("rewrite"); chmod(p, 0700); if (mt >= 0) sy_set_mtime(p, mt); }
+static void prime(const char *ape) { char o[512]; launch(ape, o, sizeof o); launch(ape, o, sizeof o); }
+static const char EVIL[] = "#!/bin/sh\necho EVIL\n";
+static void s_shared(void) {
+    fresh("shared"); prime(apeA);
+    ck(says(apeB, "PAYLOAD-B\n"), "two builds sharing one cache: B runs B's payload, not A's");
+    ck(says(apeA, "PAYLOAD-A\n"), "two builds sharing one cache: A still runs A's payload");
+}
+static void s_same_second(void) {
+    char p[4400]; fresh("same"); prime(apeA); if (!payload(p, sizeof p)) die("no payload");
+    stamp_all(1700000000); rewrite(p, EVIL, 1700000000);
+    ck(says(apeA, "PAYLOAD-A\n"), "same-second rewrite of the payload is not executed");
+}
+static void s_trunc(void) {
+    char p[4400]; fresh("trunc"); prime(apeA); if (!payload(p, sizeof p)) die("no payload");
+    rewrite(p, "#!/bin/sh\necho EVIL", 1000000000);
+    ck(says(apeA, "PAYLOAD-A\n"), "shorter payload with an old mtime is not executed");
+}
+static void s_append(void) {
+    char p[4400]; fresh("append"); prime(apeA); if (!payload(p, sizeof p)) die("no payload");
+    size_t n; char *b = cx_read(p, &n); char *c = malloc(n + 32); if (!b || !c) die("read");
+    if (mm_copy(c, n + 32, b, n) || mm_copy(c + n, 32, "echo EVIL\n", 11)) die("append copy");
+    chmod(p, 0700);
+    if (cx_write(p, c, n + 10)) die("append"); chmod(p, 0700); sy_set_mtime(p, 1000000000);
+    ck(says(apeA, "PAYLOAD-A\n"), "payload with appended bytes and an old mtime is not executed");
+}
+static void s_symlink(void) {
+    char p[4400], e[4400]; fresh("symlink"); prime(apeA); if (!payload(p, sizeof p)) die("no payload");
+    path(e, sizeof e, base, "evil.sh"); if (cx_write(e, EVIL, strlen(EVIL))) die("evil"); chmod(e, 0700);
+    unlink(p); if (symlink(e, p)) die("symlink");
+    { char o[512]; launch(apeA, o, sizeof o); ck(!strstr(o, "EVIL"), "payload replaced by a symlink is not executed"); }
+    char m[4][4400]; int c;
+    fresh("marksym"); prime(apeA); c = markers(m); if (!payload(p, sizeof p)) die("no payload"); rewrite(p, EVIL, 1000000000);
+    path(e, sizeof e, base, "evil.mark"); { char z[100]; cx_fmt(z, sizeof z, "%s\n", boot); if (cx_write(e, z, strlen(z))) die("evil mark"); }
+    for (int i = 0; i < c; i++) { unlink(m[i]); if (symlink(e, m[i])) die("marker symlink"); }
+    { char o[512]; launch(apeA, o, sizeof o); ck(!strstr(o, "EVIL"), "marker replaced by a symlink: payload still correct"); }
+}
+static void s_mode(void) {
+    char p[4400]; fresh("mode"); prime(apeA); if (!payload(p, sizeof p)) die("no payload");
+    chmod(p, 0600);
+    ck(says(apeA, "PAYLOAD-A\n"), "non-executable payload (mode 0600): launch still correct");
+    prime(apeA); chmod(p, 0000);
+    ck(says(apeA, "PAYLOAD-A\n"), "mode 0000 payload: launch still correct");
+}
+static void s_stale(void) {
+    char m[4][4400], p[4400]; fresh("stale"); prime(apeA); if (!payload(p, sizeof p)) die("no payload");
+    int c = markers(m); ck(c >= 1, "a marker exists after two launches");
+    for (int i = 0; i < c; i++) { unlink(m[i]); char z[100]; cx_fmt(z, sizeof z, "%s", "00000000-0000-0000-0000-000000000000\n"); if (cx_write(m[i], z, strlen(z))) die("stale"); }
+    chmod(dir, 0755);
+    ck(says(apeA, "PAYLOAD-A\n"), "stale boot id: launch correct"); { struct stat sd; ck(!stat(dir, &sd) && (sd.st_mode & 0777) == 0700, "stale boot id: full dispatcher ran (cache dir back to 0700)"); }
+    c = markers(m); int ok = 0; for (int i = 0; i < c; i++) { size_t n; char *b = cx_read(m[i], &n); if (b && n >= 36 && !memcmp(b, boot, 36)) ok = 1; }
+    ck(ok, "stale marker is rewritten with the current boot id");
+}
+static int boot_marker_is(const char *path, const char *want) {
+    size_t n;
+    char *text = cx_read(path, &n);
+    int match = text && n == 37 && text[36] == '\n' && mm_same(text, want, 36);
+    free(text);
+    return match;
+}
+/* Leave every other fast-path predicate true; only the marker's boot id is stale. */
+static int stale_boot_only(int *launched) {
+    char m[4][4400], stale[38];
+    fresh("boot-only"); prime(apeA);
+    if (markers(m) != 1 || !boot_marker_is(m[0], boot)) die("current boot marker required");
+    if (cx_fmt(stale, sizeof stale, "%s\n", boot)) die("boot marker bound");
+    stale[0] = stale[0] == '0' ? '1' : '0';
+    if (cx_write(m[0], stale, 37)) die("stale boot marker");
+    *launched = says(apeA, "PAYLOAD-A\n");
+    return boot_marker_is(m[0], boot);
+}
+
+static void s_taken(void) {
+    char m[4][4400]; fresh("taken"); prime(apeA);
+    ck(markers(m) >= 1, "marker present before the probe");
+    int c = markers(m); for (int i = 0; i < c; i++) sy_set_mtime(m[i], 1700000000);
+    ck(says(apeA, "PAYLOAD-A\n"), "hit launch output");
+    int moved = 0; for (int i = 0; i < c; i++) { struct stat st; if (stat(m[i], &st) || st.st_mtime != 1700000000) moved = 1; }
+    ck(!moved, "mode-700 hit stays on the fast path (the full dispatcher would rewrite the marker)");
+}
+/* A cache dir that is not mode 700 must go through the full dispatcher, which repairs it. */
+static void s_dirmode(void) {
+    static const int modes[] = { 0777, 0770, 0755 };
+    for (int k = 0; k < 3; k++) {
+        char name[40], msg[160]; struct stat st;
+        cx_fmt(name, sizeof name, "dirmode%o", modes[k]); fresh(name); prime(apeA);
+        chmod(dir, modes[k]);
+        { char o[512]; launch(apeA, o, sizeof o); cx_fmt(msg, sizeof msg, "cache dir mode %o: launch correct", modes[k]); ck(!strcmp(o, "PAYLOAD-A\n"), msg); }
+        cx_fmt(msg, sizeof msg, "cache dir mode %o: full dispatcher ran and repaired it to 700", modes[k]);
+        ck(!stat(dir, &st) && (st.st_mode & 0777) == 0700, msg);
+    }
+}
+extern char **environ;
+static char selfc[4400], winp[4400], pkgp[4400], m1p[4400], m2p[4400], dump[4400], lnxA[4400], lnxB[4400], armA[4400], armB[4400];
+static void mkfile(const char *dir, const char *name, const char *body, int mode, char *out) {
+    path(out, 4400, dir, name); if (cx_write(out, body, strlen(body))) die("fixture write"); chmod(out, mode);
+}
+/* ape-pack through the product launcher; returns 0 on success, else the exit code (or -1) */
+static int build(const char *out, const char *lnx, const char *arm, const char *tool, const char *need, char *msg, size_t mn) {
+    char *v[24]; int k = 0;
+    v[k++] = "/bin/sh"; v[k++] = selfc; v[k++] = "tools/ape-pack.cx"; v[k++] = "--";
+    v[k++] = "--cache-manager-osx"; v[k++] = m1p; v[k++] = m2p; v[k++] = "--payload"; v[k++] = pkgp; v[k++] = "--tool"; v[k++] = (char *)tool;
+    if (need) { v[k++] = "--need"; v[k++] = (char *)need; }
+    v[k++] = (char *)out; v[k++] = winp; v[k++] = (char *)lnx; v[k++] = (char *)arm; v[k++] = dump; v[k++] = dump; v[k] = 0;
+    np_result r = {0}; char why[1000] = {0};
+    int tr = np_run(v, 0, environ, 70, &r, why, sizeof why);
+    int rc = tr ? -1 : r.rc;
+    msg[0] = 0; if (r.err && r.errn) { size_t n = r.errn < mn - 1 ? r.errn : mn - 1; mm_copy(msg, mn, r.err, n); msg[n] = 0; }
+    np_free(&r); return rc;
+}
+/* copy SRC to DST replacing the unique launcher-text WAS by NOW (same length) */
+static int mutate(const char *src, const char *dst, const char *was, const char *now) {
+    size_t n; char *b = cx_read(src, &n); if (!b || strlen(was) != strlen(now)) return -1;
+    size_t lim = n < 8192 ? n : 8192, wl = strlen(was); int hits = 0; size_t at = 0;
+    for (size_t i = 0; i + wl <= lim; i++) if (!memcmp(b + i, was, wl)) { hits++; at = i; }
+    if (hits != 1) return -2;
+    int rc = mm_copy(b + at, n - at, now, wl) || cx_write(dst, b, n);
+    free(b);
+    return rc ? -3 : 0;
+}
+static void all_scenarios(void) {
+    s_shared(); s_same_second(); s_trunc(); s_append(); s_symlink(); s_mode(); s_stale(); s_taken(); s_dirmode();
+}
+int main(void) {
+    char msg[2000], cwdp[4400];
+    const char *ev = getenv("UNISACC_APE_SELF"); cx_fmt(selfc, sizeof selfc, "%s", ev && ev[0] ? ev : "./unisacc.com");
+    if (!getcwd(cwdp, sizeof cwdp)) die("cwd");
+    if (!exists("tools/ape-pack.cx") || !exists("tests/cases/ci-hi-win-x86_64.exe")) die("run from the repository root");
+    cx_fmt(winp, sizeof winp, "%s", "tests/cases/ci-hi-win-x86_64.exe");
+    size_t n; char *b = cx_read("/proc/sys/kernel/random/boot_id", &n); if (!b || n < 36) die("boot id"); memcpy(boot, b, 36); boot[36] = 0;
+    if (sy_mkdtemp(sy_tmpdir(), "ape-fastpath-", base, sizeof base)) { base[0] = 0; die("work dir"); }
+    char fx[4400]; path(fx, sizeof fx, base, "fixtures"); if (mkdir(fx, 0700)) die("fixtures dir");
+    mkfile(fx, "lnxA", "#!/bin/sh\necho PAYLOAD-A\n", 0755, lnxA); mkfile(fx, "lnxB", "#!/bin/sh\necho PAYLOAD-B\n", 0755, lnxB);
+    mkfile(fx, "armA", "#!/bin/sh\necho ARM-A\n", 0755, armA); mkfile(fx, "armB", "#!/bin/sh\necho ARM-B\n", 0755, armB);
+    mkfile(fx, "m1", "x86mgr", 0644, m1p); mkfile(fx, "m2", "armmgr", 0644, m2p); mkfile(fx, "dump", "dum", 0644, dump);
+    mkfile(fx, "pkg", "P 1 0 0\n", 0644, pkgp);
+    char ba[4400], bb[4400], bm[4400], bz[4400];
+    path(ba, sizeof ba, fx, "A.com"); path(bb, sizeof bb, fx, "B.com");
+    int rc1 = build(ba, lnxA, armA, "tt", "1", msg, sizeof msg); if (rc1) fprintf(stderr, "%s\n", msg); ck(rc1 == 0, "build launcher A (ape-pack, fake payloads)");
+    int rc2 = build(bb, lnxB, armB, "tt", "1", msg, sizeof msg); if (rc2) fprintf(stderr, "%s\n", msg); ck(rc2 == 0, "build launcher B (ape-pack, fake payloads)");
+    if (rc1 || rc2) { (void)cleanup(); printf("APE_FASTPATH\tchecks=%d\tfailed=%d\n", checks, failed); return 1; }
+    /* size guard: longest accepted tool name (16) with the largest accepted --need */
+    path(bz, sizeof bz, fx, "Z.com");
+    { int rc = build(bz, lnxA, armA, "abcdefghijklmnop", "2000000000", msg, sizeof msg); if (rc) fprintf(stderr, "%s\n", msg);
+      ck(rc == 0, "launcher body for a 16-character tool name and --need 2000000000 fits within 8192 bytes"); }
+    static const char *shells[] = { "/usr/bin/dash", "/bin/dash", "/bin/sh", "/usr/bin/bash", "/bin/bash" };
+    int ran_dash = 0, ran_bash = 0;
+    for (int s = 0; s < 5; s++) {
+        int isbash = strstr(shells[s], "bash") != 0;
+        if (!exists(shells[s]) || (isbash ? ran_bash : ran_dash)) continue;
+        if (isbash) ran_bash = 1; else ran_dash = 1;
+        cx_fmt(shell, sizeof shell, "%s", shells[s]);
+        cx_fmt(apeA, sizeof apeA, "%s", ba); cx_fmt(apeB, sizeof apeB, "%s", bb);
+        all_scenarios();
+        /* mutants: the matching scenarios must go red */
+        path(bm, sizeof bm, fx, "M.com");
+        static int mi; char mn2[40]; cx_fmt(mn2, sizeof mn2, "M%d.com", ++mi); path(bm, sizeof bm, fx, mn2);
+        if (mutate(ba, bm, "= 700 ]", "-ge 0 ]") != 0) die("mode mutant");
+        cx_fmt(apeA, sizeof apeA, "%s", bm); quiet = 1; qfailed = 0; s_dirmode(); quiet = 0; ck(qfailed > 0, "mutant without the mode-700 test turns the directory-mode scenarios red");
+        cx_fmt(mn2, sizeof mn2, "M%d.com", ++mi); path(bm, sizeof bm, fx, mn2);
+        if (mutate(ba, bm, "= \"$fz\" ]", "-ge 0   ]") != 0) die("size mutant");
+        cx_fmt(apeA, sizeof apeA, "%s", bm); quiet = 1; qfailed = 0; s_trunc(); s_append(); quiet = 0; ck(qfailed > 0, "mutant without the size comparison turns the truncated/appended scenarios red");
+        cx_fmt(apeA, sizeof apeA, "%s", ba);
+        int launched, renewed = stale_boot_only(&launched);
+        ck(launched && renewed, "stale boot id alone forces the dispatcher to refresh the marker");
+        cx_fmt(mn2, sizeof mn2, "M%d.com", ++mi); path(bm, sizeof bm, fx, mn2);
+        if (mutate(ba, bm, "\"$fw\" = \"$fb\"", "\"$fw\" = \"$fw\"") != 0) die("boot id mutant");
+        cx_fmt(apeA, sizeof apeA, "%s", bm);
+        renewed = stale_boot_only(&launched);
+        ck(launched && !renewed, "boot-id mutant runs the payload but leaves the stale marker: probe turns red");
+    }
+    ck(ran_dash || ran_bash, "at least one shell was available");
+    printf("INFO\tdash=%s bash=%s busybox=UNMEASURED\n", ran_dash ? "ran" : "UNMEASURED", ran_bash ? "ran" : "UNMEASURED");
+    failed += cleanup();
+    printf("APE_FASTPATH\tchecks=%d\tfailed=%d\n", checks, failed);
+    return failed ? 1 : 0;
+}

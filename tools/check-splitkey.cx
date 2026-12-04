@@ -1,0 +1,312 @@
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use sys.io
+#pragma cx use sys.sha
+#pragma cx use sys.proc
+#pragma cx use sysx.process
+#pragma cx use sys.time
+#pragma cx use driver.runsplit
+/* check-splitkey: mutation proof for the split-run unit key (rspl_unit_key) and
+ * the container identity (rspl_cand_id). Usage: check-splitkey.cx -- WORKDIR PRODUCT
+ * Every case builds a fixture under WORKDIR, takes a key, mutates one input and
+ * expects the key to change (or to stay for the stability cases). Output lines
+ * SPLITKEY<TAB>PASS|FAIL<TAB>name; last line SPLITKEY_SUMMARY pass=N fail=M. */
+
+static int sk_pass, sk_fail;
+
+static int sk_cat(char *dst, const char *a, const char *b, const char *c, const char *e) {
+    long at = 0, n, i;
+    const char *parts[4];
+    parts[0] = a; parts[1] = b; parts[2] = c; parts[3] = e;
+    for (i = 0; i < 4; i++) {
+        n = tx_len(parts[i], 1024);
+        if (n < 0 || at + n + 1 > 1024 || tx_copy(dst + at, 1024 - at, parts[i], n)) return 1;
+        at = at + n;
+    }
+    dst[at] = 0;
+    return 0;
+}
+
+static void sk_say(int ok, const char *name) {
+    if (ok) sk_pass = sk_pass + 1; else sk_fail = sk_fail + 1;
+    sy_printf("SPLITKEY\t%s\t%s\n", ok ? "PASS" : "FAIL", name);
+}
+
+static int sk_w0(const char *dir, const char *rel, const char *body);
+static int sk_w(const char *dir, const char *rel, const char *body) {
+    int rc = sk_w0(dir, rel, body);
+    if (rc) sk_say(0, "fixture-write-failed");
+    return rc;
+}
+
+static int sk_w0(const char *dir, const char *rel, const char *body) {
+    char p[1024];
+    long n = tx_len(body, 1 << 20);
+    if (sk_cat(p, dir, "/", rel, "")) return 1;
+    {
+        long i = tx_len(p, 1024);
+        while (i > 0 && p[i] != '/') i = i - 1;
+        if (i > 0) { p[i] = 0; if (sy_mkdir_all(p, 0755)) return 1; }
+    }
+    if (sk_cat(p, dir, "/", rel, "")) return 1;
+    return sy_write_file(p, (const unsigned char *)body, n, 0644) ? 1 : 0;
+}
+
+static const char sk_cand[] = "0000000000000000000000000000000000000000000000000000000000000001";
+static const char sk_clo[] = "0000000000000000000000000000000000000000000000000000000000000002";
+
+/* key of unit REL under DIR; returns 0 and fills key, 1 when the unit key refuses. */
+static int sk_key(const char *dir, const char *rel, int cx, char key[65]) {
+    char p[1024];
+    unsigned char *sb = 0;
+    int64_t sn = 0;
+    int rc;
+    if (sk_cat(p, dir, "/", rel, "")) return 1;
+    if (sy_read_file(p, &sb, &sn, 1L << 24) || !sb) return 1;
+    rc = rspl_unit_key(key, sk_cand, "lnx/x86_64", 0, p, cx, sb, (long)sn, 0, 0, sk_clo);
+    mm_free(sb);
+    return rc;
+}
+
+static int sk_diff(const char *a, const char *b) { return !tx_same(a, 64, b, 64); }
+
+/* Unit BODY includes h.h (value 1); mutate h.h; the key must move or be refused. */
+static void sk_dep(const char *d, const char *name, const char *body, int must_see) {
+    char rel[200], k0[65], k1[65], label[260];
+    int rc0, rc1, at = 0;
+    long i = 0;
+    rel[0] = 0;
+    sk_cat(rel, "dep_", name, ".c", "");
+    sk_w(d, "h.h", "#define V 1\n");
+    sk_w(d, rel, body);
+    rc0 = sk_key(d, rel, 0, k0);
+    sk_w(d, "h.h", "#define V 2\n");
+    rc1 = sk_key(d, rel, 0, k1);
+    sk_w(d, "h.h", "#define V 1\n");
+    sk_cat(label, must_see ? "must-see-" : "must-refuse-", name, "", "");
+    (void)at; (void)i;
+    sk_say(must_see ? (rc0 == 0 && rc1 == 0 && sk_diff(k0, k1)) : (rc0 != 0), label);
+}
+
+int main(int argc, char **argv) {
+    char k0[65], k1[65], k2[65];
+    char d[1024], d2[1024];
+    if (argc < 2) { sy_printf("usage: check-splitkey WORKDIR\n"); return 2; }
+    {
+        char tag[32];
+        unsigned long v = (unsigned long)sy_pid() * 1000003ul + (unsigned long)sy_wall_s();
+        int ti = 0, r = 0;
+        char rev[24];
+        tag[ti++] = 0x2f; tag[ti++] = 0x66; tag[ti++] = 0x78;
+        while (v) { rev[r++] = (char)(48 + (int)(v % 10)); v = v / 10; }
+        while (r) tag[ti++] = rev[--r];
+        tag[ti] = 0;
+        if (sk_cat(d, argv[1], tag, "", "") || sk_cat(d2, argv[1], tag, "b", "")) return 2;
+    }
+
+    /* 1. nested C header: main.c -> sub/a.h -> b.h (b.h beside a.h) */
+    sk_w(d, "main.c", "#include <stdio.h>\n#include \"sub/a.h\"\nint main(void){return A;}\n");
+    sk_w(d, "sub/a.h", "#include \"b.h\"\n#define A B\n");
+    sk_w(d, "sub/b.h", "#define B 1\n");
+    sk_say(sk_key(d, "main.c", 0, k0) == 0, "key-builds");
+    sk_w(d, "sub/b.h", "#define B 1\n");
+    sk_say(sk_key(d, "main.c", 0, k1) == 0 && !sk_diff(k0, k1), "stable-same-bytes");
+    sk_w(d, "sub/b.h", "#define B 2\n");
+    sk_say(sk_key(d, "main.c", 0, k1) == 0 && sk_diff(k0, k1), "c-nested-header-content");
+    sk_w(d, "sub/b.h", "#define B 1\n");
+    sk_w(d, "sub/a.h", "#include \"b.h\"\n#define A (B+1)\n");
+    sk_say(sk_key(d, "main.c", 0, k1) == 0 && sk_diff(k0, k1), "c-direct-header-content");
+    sk_w(d, "sub/a.h", "#include \"b.h\"\n#define A B\n");
+
+    /* 2. path independence: same tree elsewhere gives the same key */
+    sk_w(d2, "main.c", "#include <stdio.h>\n#include \"sub/a.h\"\nint main(void){return A;}\n");
+    sk_w(d2, "sub/a.h", "#include \"b.h\"\n#define A B\n");
+    sk_w(d2, "sub/b.h", "#define B 1\n");
+    sk_say(sk_key(d2, "main.c", 0, k1) == 0 && !sk_diff(k0, k1), "path-independent");
+
+    /* 3. absent quote include that falls back to the builtin header, then appears beside the source */
+    sk_w(d, "shadow.c", "#include <stdio.h>\n#include \"stdlib.h\"\nint f(void){return 0;}\n");
+    sk_say(sk_key(d, "shadow.c", 0, k0) == 0, "shadow-absent-builds");
+    sk_w(d, "stdlib.h", "#define SHADOW 6\n");
+    sk_say(sk_key(d, "shadow.c", 0, k1) == 0 && sk_diff(k0, k1), "c-absent-then-present");
+
+    /* 4. include cycle terminates */
+    sk_w(d, "cyc.c", "#include \"c1.h\"\nint f(void){return 0;}\n");
+    sk_w(d, "c1.h", "#include \"c2.h\"\n");
+    sk_w(d, "c2.h", "#include \"c1.h\"\nint g;\n");
+    sk_say(sk_key(d, "cyc.c", 0, k0) == 0, "cycle-terminates");
+    sk_w(d, "c2.h", "#include \"c1.h\"\nint g2;\n");
+    sk_say(sk_key(d, "cyc.c", 0, k1) == 0 && sk_diff(k0, k1), "cycle-content");
+
+    /* 5. a .cx unit that includes a header */
+    sk_w(d, "u.cx", "#include <stdio.h>\n#include \"k.h\"\nint f(void){return K;}\n");
+    sk_w(d, "k.h", "#define K 10\n");
+    sk_say(sk_key(d, "u.cx", 1, k0) == 0, "cx-builds");
+    sk_w(d, "k.h", "#define K 20\n");
+    sk_say(sk_key(d, "u.cx", 1, k1) == 0 && sk_diff(k0, k1), "cx-include-content");
+
+    /* 6. computed include is not analysable: refuse (silent fallback upstream) */
+    sk_w(d, "mac.c", "#define H \"k.h\"\n#include H\nint f(void){return 0;}\n");
+    sk_say(sk_key(d, "mac.c", 0, k0) != 0, "computed-include-refused");
+
+    /* 7. environment that changes code generation */
+    sk_w(d, "e.c", "int f(void){return 0;}\n");
+    sk_say(sk_key(d, "e.c", 0, k0) == 0, "env-base");
+    sy_setenv("UNISACC_UNIT_PLAIN", "1", 1);
+    sk_say(sk_key(d, "e.c", 0, k1) == 0 && sk_diff(k0, k1), "env-unit-plain");
+    sy_unsetenv("UNISACC_UNIT_PLAIN");
+    sk_say(sk_key(d, "e.c", 0, k2) == 0 && !sk_diff(k0, k2), "env-restored-same");
+
+    /* 8. other key inputs: level and candidate identity */
+    {
+        unsigned char *sb = 0;
+        int64_t sn = 0;
+        char p[1024];
+        sk_cat(p, d, "/e.c", "", "");
+        sy_read_file(p, &sb, &sn, 1L << 20);
+        rspl_unit_key(k0, sk_cand, "lnx/x86_64", 0, p, 0, sb, (long)sn, 0, 0, sk_clo);
+        rspl_unit_key(k1, sk_cand, "lnx/x86_64", 2, p, 0, sb, (long)sn, 0, 0, sk_clo);
+        sk_say(sk_diff(k0, k1), "level-in-key");
+        rspl_unit_key(k1, sk_clo, "lnx/x86_64", 0, p, 0, sb, (long)sn, 0, 0, sk_clo);
+        sk_say(sk_diff(k0, k1), "candidate-in-key");
+        rspl_unit_key(k1, sk_cand, "lnx/arm64", 0, p, 0, sb, (long)sn, 0, 0, sk_clo);
+        sk_say(sk_diff(k0, k1), "target-in-key");
+        mm_free(sb);
+    }
+    /* 9. container identity: sealed by stat, racy window hashes, mutation with same size and mtime moves it */
+    {
+        char id1[65], id2[65], id3[65], id4[65], ids[65];
+        char cp[1024];
+        sy_stat_t s0;
+        int rcs;
+        sk_cat(cp, d, "/container.bin", "", "");
+        sk_w(d, "container.bin", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n");
+        sy_set_mtime(cp, 1700000000L);
+        sy_stat(cp, &s0);
+        sk_say(rspl_cand_id(cp, id1) == 0, "cand-racy-builds");
+        sy_sleep_ms(2300);
+        rcs = rspl_cand_id(cp, id1);
+        sk_say(rcs == 0 && !rspl_cand_id(cp, id2) && !sk_diff(id1, id2), "cand-sealed-stable");
+        {
+            unsigned char *cb = 0; int64_t cn = 0;
+            sy_read_file(cp, &cb, &cn, 1L << 20);
+            sy_sha256_hex(cb, (long)cn, ids);
+            mm_free(cb);
+        }
+        sk_say(sk_diff(id1, ids), "cand-sealed-is-not-content-hash");
+        /* in-place rewrite, same size, same inode, mtime restored to the old second */
+        sk_w(d, "container.bin", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\n");
+        sy_set_mtime(cp, s0.mtime);
+        sk_say(rspl_cand_id(cp, id3) == 0 && sk_diff(id1, id3), "cand-mutation-racy-window");
+        sy_sleep_ms(2300);
+        sk_say(rspl_cand_id(cp, id4) == 0 && sk_diff(id1, id4) && sk_diff(id3, id4), "cand-mutation-same-size-mtime-sealed");
+        {
+            sy_stat_t s1;
+            sy_stat(cp, &s1);
+            sk_say(s1.size == s0.size && s1.mtime == s0.mtime, "cand-mutation-premise-size-mtime-equal");
+        }
+    }
+    /* 11. directive spellings the product honours or not: each must be seen (key moves) or refused (no key) */
+    sk_w(d, "h.h", "#define V 1\n");
+    sk_w(d, "h2.h", "#define W 1\n");
+    sk_dep(d, "splice-in-directive-name", "#inc\\\nlude \"h.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "comment-after-hash", "#/**/include \"h.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "comment-before-hash", "/**/ #include \"h.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "comment-before-hash-multiline", "/* a\n b */ #include \"h.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "comment-between-word-and-operand", "#include/**/\"h.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "digraph", "%:include \"h.h\"\nint f(void){return V;}\n", 0);
+    sk_dep(d, "trigraph", "??=include \"h.h\"\nint f(void){return V;}\n", 0);
+    sk_dep(d, "splice-in-file-name", "#include \"h\\\n.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "crlf", "#include \"h.h\"\r\nint f(void){return V;}\r\n", 1);
+    sk_dep(d, "backslash-blanks-newline", "#include \"h.h\" \\ \nint f(void){return V;}\n", 0);
+    sk_dep(d, "backslash-cr-newline", "#include \"h.h\" \\\r\nint f(void){return V;}\n", 0);
+    sk_dep(d, "include-next", "#include_next \"h.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "import", "#import \"h.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "spaces-around-hash", "  #   include   \"h.h\"  \nint f(void){return V;}\n", 1);
+    sk_dep(d, "line-comment-after", "#include \"h.h\" // note\nint f(void){return V;}\n", 1);
+    sk_dep(d, "two-includes-one-line", "#include \"h2.h\" #include \"h.h\"\nint f(void){return V;}\n", 0);
+    sk_dep(d, "include-in-block-comment-then-real", "/* #include \"h2.h\" */\n#include \"h.h\"\nint f(void){return V;}\n", 1);
+    sk_dep(d, "pragma-operator", "_Pragma(\"cx use m\")\n#include \"h.h\"\nint f(void){return V;}\n", 0);
+    sk_dep(d, "has-include-operator", "#if __has_include(\"h.h\")\n#include \"h.h\"\n#endif\nint f(void){return V;}\n", 0);
+    sk_w(d, "mm/main2.cx", "#pragma cx use m, m\nint f(void){return 0;}\n");
+    sk_say(sk_key(d, "mm/main2.cx", 1, k0) != 0, "must-refuse-multi-name-use");
+    /* 12. used .cx modules: includes and bodies of modules beside the unit and through cxroot.tsv */
+    sk_w(d, "mm/main.cx", "#pragma cx use m\nint f(void){return mval();}\n");
+    sk_w(d, "mm/m.cx", "#pragma cx module m\n#include \"mk.h\"\nint mval(void){return MK;}\n");
+    sk_w(d, "mm/mk.h", "#define MK 1\n");
+    sk_say(sk_key(d, "mm/main.cx", 1, k0) == 0, "module-builds");
+    sk_w(d, "mm/mk.h", "#define MK 2\n");
+    sk_say(sk_key(d, "mm/main.cx", 1, k1) == 0 && sk_diff(k0, k1), "module-include-content");
+    sk_w(d, "mm/mk.h", "#define MK 1\n");
+    sk_w(d, "mm/m.cx", "#pragma cx module m\n#include \"mk.h\"\nint mval(void){return MK+1;}\n");
+    sk_say(sk_key(d, "mm/main.cx", 1, k1) == 0 && sk_diff(k0, k1), "module-body-content");
+    sk_w(d, "cr/cxroot.tsv", "CXROOT1\nR\tlibx\tlib\n");
+    sk_w(d, "cr/lib/q.cx", "#pragma cx module q\nint qv(void){return 1;}\n");
+    sk_w(d, "cr/app/main.cx", "#pragma cx use libx.q\nint f(void){return qv();}\n");
+    sk_say(sk_key(d, "cr/app/main.cx", 1, k0) == 0, "cxroot-module-builds");
+    sk_w(d, "cr/lib/q.cx", "#pragma cx module q\nint qv(void){return 2;}\n");
+    sk_say(sk_key(d, "cr/app/main.cx", 1, k1) == 0 && sk_diff(k0, k1), "cxroot-module-body-content");
+    sk_w(d, "cr/lib2/q.cx", "#pragma cx module q\nint qv(void){return 7;}\n");
+    sk_w(d, "cr/cxroot.tsv", "CXROOT1\nR\tlibx\tlib2\n");
+    sk_say(sk_key(d, "cr/app/main.cx", 1, k2) == 0 && sk_diff(k1, k2), "cxroot-map-content");
+    sk_w(d, "ab/main.cx", "#pragma cx use nomod\nint f(void){return 0;}\n");
+    sk_say(sk_key(d, "ab/main.cx", 1, k0) != 0, "unresolvable-module-refused");
+    /* 13. absent record: the same unit with an empty header created later still moves the key */
+    sk_w(d, "ea.c", "#include \"empty_later.h\"\nint f(void){return 0;}\n");
+    sk_say(sk_key(d, "ea.c", 0, k0) == 0, "absent-builds");
+    sk_w(d, "empty_later.h", "");
+    sk_say(sk_key(d, "ea.c", 0, k1) == 0 && sk_diff(k0, k1), "absent-then-empty-present");
+    /* 14. seal fields: each stat field alone moves the seal */
+    {
+        sy_stat_t a, b;
+        unsigned char *pa = (unsigned char *)&a;
+        long zi;
+        char s0[65], s1[65];
+        for (zi = 0; zi < (long)sizeof a; zi++) pa[zi] = 0;
+        a.size = 10; a.dev = 1; a.ino = 2; a.mtime_ns = 3; a.ctime_ns = 4; a.kind = 'f';
+        rspl_seal(&a, s0);
+        b = a; b.ino = 99; rspl_seal(&b, s1); sk_say(sk_diff(s0, s1), "seal-has-inode");
+        b = a; b.dev = 99; rspl_seal(&b, s1); sk_say(sk_diff(s0, s1), "seal-has-device");
+        b = a; b.size = 99; rspl_seal(&b, s1); sk_say(sk_diff(s0, s1), "seal-has-size");
+        b = a; b.mtime_ns = 99; rspl_seal(&b, s1); sk_say(sk_diff(s0, s1), "seal-has-mtime-ns");
+        b = a; b.ctime_ns = 99; rspl_seal(&b, s1); sk_say(sk_diff(s0, s1), "seal-has-ctime-ns");
+        b = a; rspl_seal(&b, s1); sk_say(!sk_diff(s0, s1), "seal-stable");
+    }
+    /* 10. static guards (run from the repo root): the split route stays gated to the shapes the key analysis assumes */
+    {
+        unsigned char *g = 0, *r = 0;
+        int64_t gn = 0, rn = 0;
+        int ok = 1;
+        /* behaviour: with the split route on and one unit cache, -D values must not be served stale */
+        if (argc >= 3) {
+            char m[1024], v[1024], cdir[1024], cache_env[1100], why[128];
+            int ready = !sk_w(d, "gm.c", "#include <stdio.h>\nint val(void);\nint main(void){printf(\"%d\\n\",val());return 0;}\n") &&
+                        !sk_w(d, "gv.c", "#ifndef V\n#define V 0\n#endif\nint val(void){return V;}\n") &&
+                        !sk_cat(m, d, "/gm.c", "", "") && !sk_cat(v, d, "/gv.c", "", "") &&
+                        !sk_cat(cdir, d, "/gcache", "", "") && sy_mkdir_all(cdir, 0700) == 0 &&
+                        cx_fmt(cache_env, sizeof cache_env, "UNISACC_CACHE_DIR=%s", cdir) == 0;
+            char *av[] = {"sh", argv[2], "-run", "-DV=3", m, v, 0};
+            char *env[] = {"UNISACC_RUN_SPLIT=1", "UNISACC_RUN_CACHE=1", cache_env, 0};
+            ok = ready;
+            for (int i = 0; ready && i < 3; i++) {
+                np_result r = {0};
+                av[3] = i == 1 ? "-DV=4" : "-DV=3";
+                if (np_run(av, 0, env, 8, &r, why, sizeof why) || r.rc || r.outn != 2 ||
+                    !tx_same(r.out, 2, i == 1 ? "4\n" : "3\n", 2)) ok = 0;
+                np_free(&r);
+            }
+        } else ok = 0;
+        sk_say(ok, "behaviour-define-not-served-stale-split-on");
+        ok = 1;
+        mm_free(g);
+        ok = !sy_read_file("cx/driver/runsplit.cx", &r, &rn, 1L << 24) && r;
+        ok = ok && !tx_contains((const char *)r, (long)rn, "\n#if", 4) && !tx_contains((const char *)r, (long)rn, "printf(\"", 8) && !tx_contains((const char *)r, (long)rn, "malloc(", 7) && !tx_contains((const char *)r, (long)rn, "fopen(", 6);
+        sk_say(ok, "layering-runsplit-no-libc-no-platform-if");
+        mm_free(r);
+    }
+    sy_printf("SPLITKEY_SUMMARY\tpass=%d\tfail=%d\n", sk_pass, sk_fail);
+    if (!sk_fail) sy_printf("CHECK_SPLITKEY\n");
+    return sk_fail ? 1 : 0;
+}

@@ -111,3 +111,6 @@ Lxfmessage: .asciz "fill past the reservation"
 #ifndef __APPLE__
 .section .note.GNU-stack,"",@progbits
 #endif
+#ifndef NATK_NO_TRANSLATION
+#include "native_x86_64_c5.inc"
+#endif

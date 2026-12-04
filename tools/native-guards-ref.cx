@@ -1,0 +1,68 @@
+/* tools/native-guards-ref.cx -- the body of tools/native-guards-run.cx linked against the pure CX reference engine
+ * (core.execute and its helper modules), which shares no assembly with the kernel. Same arguments; the KERNEL argument is
+ * accepted and ignored. The body below the marker must stay identical to native-guards-run.cx (check-native-guards.cx compares). */
+#pragma cx use core.execute
+#pragma cx use core.transition
+#pragma cx use core.alu
+#pragma cx use core.sparse
+#pragma cx use core.bytes
+#pragma cx use core.stack
+#pragma cx use core.output
+#pragma cx use core.memory
+/* ---- shared body ---- */
+#pragma cx use runtime.model_decode
+#pragma cx use runtime.model_lifetime
+#pragma cx use runtime.model_number
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use sys.io
+#pragma cx use cxlib.envcompat
+#pragma cx use cxlib.nativeshared
+void core_host_panic(const char *reason) { fprintf(stderr, "native-guards-run: panic: %s\n", reason ? reason : "?"); fflush(stdout); exit(97); }
+int core_host_fetch(const unsigned char *key, int keyn, unsigned char **out, int *n) { (void)key; (void)keyn; (void)out; (void)n; return 0; }
+int main(int argc, char **argv) {
+    size_t n, at = 0; char *t; int bump = 0;
+    if (argc < 4 || argc > 6) { fprintf(stderr, "usage: native-guards-run.cx CASES.tsv MODELDIR OUTDIR [NRG_BUMP [KERNEL]]\n"); return 2; }
+    if (argc >= 5) bump = atoi(argv[4]);
+    if (argc == 6 && argv[5][0] == '/' && ec_setenv("UNISA_KERNEL", argv[5], 1)) { fprintf(stderr, "native-guards-run: cannot set UNISA_KERNEL\n"); return 2; }
+    t = cx_read(argv[1], &n); if (!t) { fprintf(stderr, "native-guards-run: cannot read cases\n"); return 2; }
+    while (at < n) {
+        char id[64], mn[64], path[4600]; size_t e = at, a, b, c; long steps; unsigned char *in = 0; int inn = 0, k;
+        CxDecode d; CoreModel m; CoreResult r; FILE *f; char *mt; size_t ml;
+        while (e < n && t[e] != '\n') e++;
+        a = at; while (a < e && t[a] != '\t') a++; b = a + 1; while (b < e && t[b] != '\t') b++; c = b + 1; while (c < e && t[c] != '\t') c++;
+        if (a >= e || b >= e || c >= e || a - at >= sizeof id || b - a - 1 >= sizeof mn) { fprintf(stderr, "native-guards-run: bad row\n"); return 2; }
+        if (mm_copy(id, (long)sizeof id, t + at, (long)(a - at)) || mm_copy(mn, (long)sizeof mn, t + a + 1, (long)(b - a - 1))) return 2; id[a - at] = 0; mn[b - a - 1] = 0;
+        steps = atol(t + c + 1);
+        { size_t hl = c - (b + 1); if (hl == 1 && t[b + 1] == '-') hl = 0; inn = (int)(hl / 2); in = malloc((size_t)inn + 1); if (!in) return 2;
+          for (k = 0; k < inn; k++) { int h1 = ns_hexv(t[b + 1 + 2 * k]), h2 = ns_hexv(t[b + 2 + 2 * k]); if (h1 < 0 || h2 < 0) { fprintf(stderr, "native-guards-run: bad hex\n"); return 2; } in[k] = (unsigned char)(h1 * 16 + h2); } }
+        if (cx_fmt(path, sizeof path, "%s/%s.model", argv[2], mn)) return 2;
+        mt = cx_read(path, &ml); if (!mt) { fprintf(stderr, "native-guards-run: cannot read model %s\n", mn); return 2; }
+        memset(&d, 0, sizeof d); d.allocate = ns_heap; d.release = mm_free;
+        if (cxmd_decode(&d, (const unsigned char *)mt, (long)ml)) { fprintf(stderr, "native-guards-run: decode %s: %s\n", mn, d.why ? d.why : "?"); return 2; }
+        memset(&m, 0, sizeof m);
+        m.ns = d.model.ns; m.nq = d.model.nq; m.nrg = d.model.nrg + bump; m.start = d.model.start; m.isnet = d.model.isnet;
+        m.str = d.model.str; m.strl = d.model.strl; m.qoff = d.model.qoff; m.qlen = d.model.qlen; m.qa = d.model.qa;
+        m.mode = d.model.smode; m.count = d.model.rowc; m.keys = d.model.rowk; m.next = d.model.rown; m.seq = d.model.rowq;
+        m.lo = d.model.nlo; m.hi = d.model.nhi; m.base_next = d.model.bn; m.base_seq = d.model.bq;
+        m.ret_seq = d.model.rets; m.ret_ok = d.model.retok; m.packed = d.model.packed;
+        printf("CASE %s\n", id); fflush(stdout);
+        memset(&r, 0, sizeof r);
+        { int rc = core_run(&m, in ? in : (unsigned char *)"", inn, "guards", (long long)steps, &r);
+          char hd[160]; int hn;
+          if (cx_fmt(path, sizeof path, "%s/%s.res", argv[3], id)) return 2;
+          f = fopen(path, "wb"); if (!f) { fprintf(stderr, "native-guards-run: cannot write result\n"); return 2; }
+          hn = snprintf(hd, sizeof hd, "%d %lld %d %d %d\n", rc, (long long)r.steps, r.reason ? (int)strlen(r.reason) : 0, r.out.b ? r.out.n : 0, r.err.b ? r.err.n : 0);
+          fwrite(hd, 1, (size_t)hn, f);
+          if (r.reason) fwrite(r.reason, 1, strlen(r.reason), f);
+          if (r.out.b && r.out.n) fwrite(r.out.b, 1, (size_t)r.out.n, f);
+          if (r.err.b && r.err.n) fwrite(r.err.b, 1, (size_t)r.err.n, f);
+          fclose(f);
+          free(r.out.b); free(r.err.b); }
+        cxml_release(&d.model, mm_free); free(mt); free(in);
+        at = e + 1;
+    }
+    free(t);
+    return 0;
+}

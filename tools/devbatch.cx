@@ -1,0 +1,376 @@
+/* Development only; no sealed BATCH_RUN records. Run from the repository root.
+   devbatch --product DIR [-j N] ID... | --files PATH...
+   Prepare DIR with tools/devfast-launch.cx -- --install DIR, or set DEVBATCH_PRODUCT.
+   Use an explicit absolute TMPDIR outside the checkout. Logs stay there and
+   are never read to decide a later test. DEVBATCH_CACHE holds build artifacts. */
+#pragma cx use cxlib.testplan
+#pragma cx use cxlib.batchcontract
+#pragma cx use dv.dvfenv
+#pragma cx use cxlib.netpack
+#pragma cx use mem.heap
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sysx.reaper
+#pragma cx use sys.time
+#pragma cx use text.text
+
+enum { WIDTH_MAX = 32, PATH_CAP = 4096 };
+typedef struct {
+    const char *id, *skip;
+    char *entry, *args, *marker;
+    int budget, found;
+} Batch;
+typedef struct { Batch *rows; int n; const char *kit; long kit_n; } Selection;
+typedef struct { int pid, fd, err; Batch *row; long stop; } Slot;
+static char root[PATH_CAP], session[PATH_CAP], launcher[PATH_CAP], fast[PATH_CAP], envcache[PATH_CAP];
+static long cutoff;
+static char *check_env[4], ape_values[3][PATH_CAP + 32];
+
+static int refusal(const char *why) {
+    sy_eprintf("DEVBATCH_REFUSED\tscope=dev-devfast\treason=%s\n", why);
+    return 2;
+}
+static int beneath(const char *p, const char *base) {
+    size_t n = strlen(base);
+    return !strncmp(p, base, n) && (!p[n] || p[n] == '/');
+}
+static int decimal(const char *s, int cap) {
+    int v = 0;
+    for (; *s; s++) {
+        int d = *s - '0';
+        if (d < 0 || d > 9 || v > (cap - d) / 10) return 0;
+        v = v * 10 + d;
+    }
+    return v <= cap ? v : 0;
+}
+static int batch_id(const char *id) {
+    if (*id < 'a' || *id > 'z') return 0;
+    for (int i = 1; id[i]; i++) {
+        int c = id[i];
+        if (i >= 127 || !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) return 0;
+    }
+    return 1;
+}
+static int limit(const char *tab, long n, const char *id) {
+    int value = 0;
+    for (long at = 0, end; at < n; at = end + 1) {
+        long off, len; char num[16];
+        for (end = at; end < n && tab[end] != '\n'; end++);
+        const char *line = tab + at; long size = end - at;
+        if (tx_field(line, size, '\t', 0, &off, &len) || !tx_same(line + off, len, id, strlen(id))) continue;
+        if (tx_field(line, size, '\t', 4, &off, &len) || !tx_same(line + off, len, "*", 1)) continue;
+        if (value || tx_field(line, size, '\t', 1, &off, &len) || !tx_same(line + off, len, "s", 1) ||
+            tx_field(line, size, '\t', 2, &off, &len) || tx_copy(num, sizeof num, line + off, len)) return 0;
+        value = decimal(num, 90);
+        if (!value) return 0;
+    }
+    return value;
+}
+
+static void read_batch(const tp_batch_view *v, void *opaque) {
+    Selection *s = opaque;
+    for (int i = 0; i < s->n; i++) {
+        Batch *b = s->rows + i;
+        if (!tx_eqz(b->id, v->id)) continue;
+        b->found = 1;
+        if (!tx_eqz(v->implementation, "IMPLEMENTED")) b->skip = "not-implemented";
+        else if (!tx_eqz(v->materials, "-")) b->skip = "requires-material";
+        else if (!tx_eqz(v->mode, "SOURCE")) b->skip = "prepared-entry";
+        else if (!tx_eqz(v->platform, "lnx/x86_64")) b->skip = "platform";
+        else if (!tx_eqz(v->headers, "product")) b->skip = "tree-headers";
+        else if (!tx_eqz(v->max_procs, "-")) b->skip = "registered-process-cap";
+        else if (bc_kit_entry(s->kit, s->kit_n, v->entry)) b->skip = "kit-entry";
+        else if (bc_has_arg(v->args, "kit") || bc_has_arg(v->args, "--kit")) b->skip = "kit-argument";
+        else {
+            b->entry = strdup(v->entry); b->args = strdup(v->args); b->marker = strdup(v->expect + 4);
+            b->budget = decimal(v->budget, 90);
+        }
+        return;
+    }
+}
+static void read_coverage(const tp_coverage_view *v, void *opaque) { (void)v; (void)opaque; }
+
+static int emit_record(const Batch *b, const char *status, const char *reason, int rc, int assertions,
+                       long build, long run, const char *logs, int exit_code, const char *symbol, int symbol_n) {
+    char line[PATH_CAP + 700], count[24] = "UNMEASURED";
+    if (assertions >= 0 && cx_fmt(count, sizeof count, "%d", assertions)) return 1;
+    if (cx_fmt(line, sizeof line, "DEV_BATCH\tid=%s\tstatus=%s\tscope=dev-devfast\treason=%s%s%.*s\trc=%d\tassertions=%s\tcompile_ms=%ld\trun_ms=%ld\tlogs=%s\n",
+               b->id, status, reason, symbol_n ? "\tsymbol=" : "", symbol_n, symbol,
+               rc, count, build, run, logs)) return 1;
+    return sy_write_all(1, line, strlen(line)) ? 1 : exit_code;
+}
+static int emit(const Batch *b, const char *status, const char *reason, int rc, int assertions,
+                long build, long run, const char *logs, int exit_code) {
+    return emit_record(b, status, reason, rc, assertions, build, run, logs, exit_code, "", 0);
+}
+static int save(const char *dir, const char *phase, const np_result *r) {
+    char p[PATH_CAP];
+    if (cx_fmt(p, sizeof p, "%s/%s.stdout", dir, phase) || sy_write_file(p, r->out, r->outn, 0600)) return -1;
+    if (cx_fmt(p, sizeof p, "%s/%s.stderr", dir, phase) || sy_write_file(p, r->err, r->errn, 0600)) return -1;
+    return 0;
+}
+static const char *binding(const char *name, size_t n, int *path_ok, void *out) {
+    (void)path_ok;
+    if (tx_same(name, n, "root", 4)) return root;
+    if (tx_same(name, n, "out", 3)) return out;
+    return 0;
+}
+static int phase_run(char **argv, char **envadd, long end, np_result *r, int *timed) {
+    char why[400];
+    int secs = (int)((end - sy_now_ms()) / 1000);
+    if (secs < 1) { *timed = 1; return -1; }
+    int transport = np_run(argv, root, envadd, secs, r, why, sizeof why);
+    if (transport) {
+        *timed = r->residue == 0 && !strncmp(why, "subprocess.TimeoutExpired", 25);
+        while (sy_wait_any(1, 0, 0, 0) > 0);
+        if (r->residue) return -2;
+    }
+    return transport;
+}
+typedef struct { const char *symbol; int symbol_n, unsupported; } DevRefusal;
+static DevRefusal devfast_refusal(const char *log, long n) {
+    static const char tag[] = "DEVFAST_REFUSED ";
+    static const char unresolved[] = "link refused rc=5: objlink: REFUSE undefined symbol ";
+    static const char *const unsupported[] = {
+        "unit has computed include",
+        "unit uses a time-dependent macro",
+        "unclassified variable ",
+        "compile-affecting variable ",
+        "overlong UNISACC_/UNISA_ variable name ",
+    };
+    while (n > 0) {
+        const char *nl = memchr(log, '\n', n);
+        long len = nl ? nl - log : n;
+        if (tx_prefix(log, len, tag, sizeof tag - 1)) {
+            const char *why = log + sizeof tag - 1;
+            long wn = len - (sizeof tag - 1);
+            if (tx_prefix(why, wn, unresolved, sizeof unresolved - 1)) {
+                const char *symbol = why + sizeof unresolved - 1;
+                long tail = wn - (sizeof unresolved - 1);
+                int sn = 0;
+                /* Only emit a single symbol token from this diagnostic line. */
+                for (; sn < tail; sn++) {
+                    int ch = symbol[sn];
+                    if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                          (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '$' || ch == '@')) break;
+                }
+                if (sn && tx_prefix(symbol + sn, tail - sn, " in /", 5)) return (DevRefusal){symbol, sn, 0};
+            }
+            for (int i = 0; i < sizeof unsupported / sizeof unsupported[0]; i++)
+                if (tx_prefix(why, wn, unsupported[i], strlen(unsupported[i]))) return (DevRefusal){0, 0, 1};
+            if (tx_prefix(why, wn, "unit compile failed: ", 21) &&
+                tx_contains(why, wn, ": not covered:", 14)) return (DevRefusal){0, 0, 1};
+        }
+        if (!nl) break;
+        log = nl + 1;
+        n -= len + 1;
+    }
+    return (DevRefusal){0};
+}
+
+static int worker(void *opaque) {
+    Slot *s = opaque; Batch *b = s->row;
+    long start = sy_now_ms();
+    char dir[PATH_CAP], out[PATH_CAP], elf[PATH_CAP], output[PATH_CAP], secs[32];
+    if (cx_fmt(dir, sizeof dir, "%s/%s", session, b->id) || cx_fmt(out, sizeof out, "%s/out", dir) ||
+        cx_fmt(elf, sizeof elf, "%s/check.elf", dir) || cx_fmt(output, sizeof output, "DF_OUTPUT=%s", elf) ||
+        cx_fmt(secs, sizeof secs, "DF_SECS=%ld", (s->stop - start) / 1000))
+        return emit(b, "FAIL", "output-path-bound", 2, -1, 0, 0, "-", 1);
+    char *run[66] = {elf, 0}, storage[64][PATH_CAP];
+    int narg;
+    const char *arg_err = bc_args(b->args, run + 1, 64, &storage[0][0], sizeof storage[0], binding, out, &narg);
+    if (arg_err) {
+        if (tx_eqz(arg_err, "unbound placeholder")) return emit(b, "SKIP", "unsupported-placeholder", 0, -1, 0, 0, "-", 4);
+        return emit(b, "FAIL", arg_err, 2, -1, 0, 0, "-", 1);
+    }
+    run[narg + 1] = 0;
+    if (sy_mkdir(dir, 0700) || np_subreaper() < 0)
+        return emit(b, "FAIL", "worker-setup", 2, -1, 0, 0, dir, 1);
+    /* The native check inherits the caller and the normal APE handoff, never
+       these private overrides for the compiler. */
+    char *compile[] = {"/usr/bin/env", "-u", "UNISACC_TABLES", "-u", "UNISACC_BATCH_TIMES",
+        "-u", "UNISACC_TLIB_CACHE", "-u", "UNISACC_PREP_CACHE", "-u", "UNISACC_APE_SELF", "-u", "UNISA_CONTAINER",
+        envcache, "DF_FLAGS=", "DF_VERBOSE=1", output, secs, fast, b->entry, 0};
+    np_result r = {0}; int timed = 0;
+    int transport = phase_run(compile, 0, s->stop, &r, &timed);
+    long built = sy_now_ms();
+    int rc = r.rc, saved = save(dir, "compile", &r);
+    DevRefusal refused = {0};
+    if (!saved && !transport && rc == 2) refused = devfast_refusal(r.err, r.errn);
+    if (refused.symbol_n) {
+        int result = emit_record(b, "FAIL", "dev-link-unresolved", rc, -1, built - start, 0, dir, 1,
+                                 refused.symbol, refused.symbol_n);
+        np_free(&r);
+        return result;
+    }
+    np_free(&r);
+    if (refused.unsupported) return emit(b, "SKIP", "devfast-unsupported", rc, -1, built - start, 0, dir, 4);
+    if (saved || transport || rc || sy_is_reg(elf) != 1)
+        return emit(b, saved || !timed ? "FAIL" : "UNKNOWN", saved ? "compile-log" : timed ? "compile-timeout" :
+                    transport == -2 ? "compile-residue" : transport ? "compile-transport" : rc ? "compile-refused" : "compile-no-image",
+                    rc, -1, built - start, 0, dir, timed && !saved ? 3 : 1);
+    timed = 0;
+    transport = phase_run(run, check_env, s->stop, &r, &timed);
+    long ended = sy_now_ms();
+    int marker = 0, assertions = 0;
+    if (!transport) bc_observe(r.out, r.outn, b->marker, &marker, &assertions);
+    rc = r.rc; saved = save(dir, "check", &r);
+    np_free(&r);
+    const char *why = saved ? "check-log" : timed ? "check-timeout" : transport == -2 ? "check-residue" :
+                      transport ? "check-transport" : rc < 0 ? "child-signal" : rc ? "child-exit" :
+                      !marker ? "missing-marker" : marker != 1 ? "duplicate-marker" : 0;
+    return emit(b, !why ? "PASS" : timed && !saved ? "UNKNOWN" : "FAIL", why ? why : "-", rc,
+                transport ? -1 : assertions, built - start, ended - built, dir, !why ? 0 : timed && !saved ? 3 : 1);
+}
+
+static int affected(char **files, int n, Batch *rows, int cap, np_result *r) {
+    char **args = mm_alloc((n + 8) * sizeof *args);
+    if (!args) return -1;
+    int k = 0;
+    args[k++] = "sh"; args[k++] = launcher; args[k++] = "tools/affected.cx";
+    args[k++] = "--"; args[k++] = "--list-only"; args[k++] = "--files";
+    for (int i = 0; i < n; i++) args[k++] = files[i];
+    args[k] = 0;
+    int timed = 0, tr = phase_run(args, 0, cutoff, r, &timed);
+    mm_free(args);
+    if (save(session, "affected", r) || tr || r->rc) return -1;
+    int count = 0, summary = 0;
+    char *at = r->out, *limit = at + r->outn;
+    while (at < limit) {
+        char *end = memchr(at, '\n', limit - at);
+        if (!end) return -1;
+        if (end - at > 9 && !memcmp(at, "AFFECTED\t", 9)) {
+            char *tab = memchr(at + 9, '\t', end - at - 9);
+            if (!tab || count == cap) return -1;
+            *tab = 0; rows[count++].id = at + 9;
+        } else if (end - at > 17 && !memcmp(at, "AFFECTED_SUMMARY\t", 17)) summary++;
+        at = end + 1;
+    }
+    return summary == 1 ? count : -1;
+}
+static int transfer(int fd) {
+    char line[PATH_CAP + 700];
+    int n = 0;
+    while (n < sizeof line) {
+        long r = sy_read(fd, line + n, sizeof line - n);
+        if (r == -EINTR) continue;
+        if (r < 0) return -1;
+        if (!r) break;
+        n += r;
+    }
+    return n && line[n - 1] == '\n' && !sy_write_all(1, line, n) ? 0 : -1;
+}
+static int supervise(Batch *rows, int n, int width, int inner) {
+    Slot slots[WIDTH_MAX] = {0};
+    int next = 0, active = 0, pass = 0, skipped = 0, failed = 0, unknown = 0;
+    while (next < n || active) {
+        for (int i = 0; i < width && next < n; i++) {
+            if (slots[i].pid) continue;
+            Batch *b = rows + next++;
+            if (!b->found) { emit(b, "FAIL", "unknown-batch", 2, -1, 0, 0, "-", 1); failed++; continue; }
+            if (b->skip) { emit(b, "SKIP", b->skip, 0, -1, 0, 0, "-", 4); skipped++; continue; }
+            long now = sy_now_ms();
+            int seconds = b->budget > 3 ? b->budget - 2 : b->budget;
+            if (seconds > inner) seconds = inner;
+            long stop = now + seconds * 1000L;
+            if (stop > cutoff) stop = cutoff;
+            if (stop - now < 1000) { emit(b, "UNKNOWN", "command-deadline", 0, -1, 0, 0, "-", 3); unknown++; continue; }
+            slots[i].row = b; slots[i].stop = stop;
+            int fds[2], pid = sy_fork_session(worker, slots + i, fds);
+            if (pid < 0) { emit(b, "FAIL", "worker-spawn", pid, -1, 0, 0, "-", 1); failed++; continue; }
+            slots[i].pid = pid; slots[i].fd = fds[0]; slots[i].err = fds[1]; active++;
+        }
+        for (int i = 0; i < width; i++) {
+            Slot *s = slots + i;
+            if (!s->pid) continue;
+            int exited = 0, code = 0, sig = 0, timed = 0;
+            int w = sy_wait_status(s->pid, 1, &exited, &code, &sig);
+            if (!w && sy_now_ms() >= s->stop + 2500) {
+                char report[300];
+                timed = 1;
+                int keep[WIDTH_MAX], nk = 0;
+                for (int j = 0; j < width; j++) if (j != i && slots[j].pid) keep[nk++] = slots[j].pid;
+                int residue = rp_kill_tree(s->pid, 1000, keep, nk, report, sizeof report);
+                if (residue < 0) w = sy_kill(s->pid);
+                else w = sy_wait_status(s->pid, 0, &exited, &code, &sig);
+                if (residue > 0) timed = 2;
+            }
+            if (!w) continue;
+            if (timed) {
+                emit(s->row, timed == 1 ? "UNKNOWN" : "FAIL", timed == 1 ? "worker-timeout" : "worker-residue", 0, -1, 0, 0, session, 3);
+                if (timed == 1) unknown++; else failed++;
+            } else if (w < 0 || !exited || transfer(s->fd)) {
+                emit(s->row, "FAIL", "worker-lost", sig ? -sig : w, -1, 0, 0, session, 1); failed++;
+            } else if (code == 0) pass++;
+            else if (code == 3) unknown++;
+            else if (code == 4) skipped++;
+            else failed++;
+            sy_close(s->fd); sy_close(s->err); s->pid = 0; active--;
+        }
+        if (active) sy_sleep_ms(10);
+    }
+    sy_printf("DEV_BATCH_SUMMARY\tscope=dev-devfast\tpass=%d\tfail=%d\tunknown=%d\tskip=%d\tlogs=%s\n",
+              pass, failed, unknown, skipped, session);
+    return failed ? 1 : unknown ? 3 : 0;
+}
+int main(int argc, char **argv) {
+    long started = sy_now_ms();
+    int i = 1, width = 4, files = 0;
+    const char *product = sy_env("DEVBATCH_PRODUCT");
+    for (; i < argc; i++) {
+        if (tx_eqz(argv[i], "--product") && i + 1 < argc) product = argv[++i];
+        else if (tx_eqz(argv[i], "-j") && i + 1 < argc) width = decimal(argv[++i], WIDTH_MAX);
+        else if (tx_eqz(argv[i], "--files")) { files = 1; i++; break; }
+        else break;
+    }
+    int n = argc - i, cap = tp_batch_cap();
+    if (!n || !width || !product || n > cap) return refusal("usage: --product DIR [-j N] (ID... | --files PATH...)");
+    for (int k = i; k < argc; k++) if (!argv[k][0] || argv[k][0] == '-') return refusal("unexpected-option");
+    char tmp[PATH_CAP], prod[PATH_CAP], cache[PATH_CAP], tables[PATH_CAP], cov[PATH_CAP], ape[PATH_CAP];
+    const char *t = sy_env("TMPDIR"), *c = sy_env("DEVBATCH_CACHE"), *reg = sy_env_or("UNISACC_TABLES", "tests");
+    if (sy_realpath(".", root, sizeof root) < 0 || !t || t[0] != '/' || sy_realpath(t, tmp, sizeof tmp) < 0 || beneath(tmp, root))
+        return refusal("need-absolute-TMPDIR-outside-checkout");
+    if (cx_fmt(ape, sizeof ape, "%s/unisacc.com", root) || !dvfe_ape_env(ape, check_env, &ape_values[0][0], sizeof ape_values[0]))
+        return refusal("ordinary-launcher-environment-unrecognized");
+    if (sy_realpath(product, prod, sizeof prod) < 0 || cx_fmt(launcher, sizeof launcher, "%s/cx.sh", prod) || sy_is_reg(launcher) != 1 ||
+        cx_fmt(fast, sizeof fast, "%s/devfast", prod) || sy_is_reg(fast) != 1) return refusal("invalid-development-product");
+    if (c ? c[0] != '/' || cx_fmt(cache, sizeof cache, "%s", c) : cx_fmt(cache, sizeof cache, "%s/devbatch-cache", tmp))
+        return refusal("invalid-build-cache-path");
+    if (cx_fmt(envcache, sizeof envcache, "DF_CACHE=%s", cache) || sy_mkdtemp(tmp, "devbatch-", session, sizeof session))
+        return refusal("cannot-create-private-session");
+    unsigned char *lim = 0, *r = 0, *v = 0, *kit = 0;
+    int64_t ln = 0, rn = 0, cn = 0, kn = 0;
+    if (sy_read_file("build/limits.tsv", &lim, &ln, 1 << 16)) return refusal("cannot-read-limits");
+    int inner = limit((char *)lim, ln, "cmd.inner"), window = limit((char *)lim, ln, "cmd.window");
+    mm_free(lim);
+    if (!inner || window <= 5 || inner > window - 5) return refusal("invalid-limit-table");
+    cutoff = started + (window - 4) * 1000L;
+    Batch *rows = mm_zalloc((files ? cap : n) * sizeof *rows);
+    if (!rows) return refusal("batch-allocation");
+    np_result selection = {0};
+    if (files) {
+        if (!tx_eqz(reg, "tests")) return refusal("affected-requires-default-tables");
+        n = affected(argv + i, n, rows, cap, &selection);
+        if (n < 0) { sy_eprintf("logs=%s\n", session); return refusal("affected-selection"); }
+    } else for (int k = 0; k < n; k++) rows[k].id = argv[i + k];
+    for (int a = 0; a < n; a++) {
+        if (!batch_id(rows[a].id)) return refusal("invalid-batch-id");
+        for (int b = 0; b < a; b++) if (tx_eqz(rows[a].id, rows[b].id)) return refusal("duplicate-batch-id");
+    }
+    if (cx_fmt(tables, sizeof tables, "%s/batches.tsv", reg) || cx_fmt(cov, sizeof cov, "%s/coverage.tsv", reg) ||
+        sy_read_file(tables, &r, &rn, 1 << 22) || sy_read_file(cov, &v, &cn, 1 << 22) ||
+        sy_read_file("build/tlib-prep.tsv", &kit, &kn, 1 << 20)) return refusal("cannot-read-registry-or-kit-list");
+    Selection s = {rows, n, (char *)kit, kn};
+    tp_observer observer = {read_batch, read_coverage, &s}; tp_summary summary; char why[1200];
+    int rc = tp_visit(root, (char *)r, rn, (char *)v, cn, &observer, &summary, why, sizeof why);
+    mm_free(r); mm_free(v); mm_free(kit);
+    if (rc) return refusal(why);
+    for (int k = 0; k < n; k++) if (rows[k].found && !rows[k].skip && (!rows[k].entry || !rows[k].args || !rows[k].marker || !rows[k].budget))
+        return refusal("batch-allocation-or-budget");
+    rc = supervise(rows, n, width, inner);
+    for (int k = 0; k < n; k++) { mm_free(rows[k].entry); mm_free(rows[k].args); mm_free(rows[k].marker); }
+    np_free(&selection); mm_free(rows);
+    return rc;
+}

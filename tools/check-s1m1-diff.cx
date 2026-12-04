@@ -1,0 +1,292 @@
+/* Differential test for the two hand-optimised helpers in cx/driver/stream_s1_m1.cx:
+ *   (1) m53_m1_crc32: eight-step bit loop (v0.1.19) against the 256-entry table form, including length 0
+ *       and table-edge lengths;
+ *   (2) the P4 index "D row" scan: m53_fd_line plus first-byte-above-32-is-'D' (v0.1.19) against
+ *       m53_fd_dline, over random and edge index texts read through the same 4096-byte window code.
+ * Each pair is also run with a mutant of the new form (CRC polynomial one bit off, D tag test accepting
+ * 'E'); a mutant that does not produce a mismatch is itself a FAIL, so the test can see the bug class.
+ * The reference/new bodies are verbatim copies (names suffixed _old/_new); --src FILE additionally checks
+ * that the repository source holds the same two new bodies as this file (whitespace-insensitive FNV-1a).
+ * usage: check-s1m1-diff [--src cx/driver/stream_s1_m1.cx --self tools/check-s1m1-diff.cx]
+ * Output: PASS/FAIL lines and S1M1_DIFF checks=N failed=M. */
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+#pragma cx use sys.sha
+static int checks, failed;
+static void ck(int yes, const char *s) { checks++; failed += !yes; printf("%s\t%s\n", yes ? "PASS" : "FAIL", s); }
+static unsigned long rs = 88172645463325252UL;
+static unsigned rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (unsigned)(rs >> 11); }
+
+/* ---- CRC32 ---- */
+static unsigned crc_old(const unsigned char *p, long n) {
+    unsigned c = 4294967295U; long i; int j;
+    for (i = 0; i < n; i++) { c ^= (unsigned)p[i]; for (j = 0; j < 8; j++) c = (c & 1U) ? ((c >> 1) ^ 3988292384U) : (c >> 1); }
+    return c ^ 4294967295U;
+}
+static unsigned m53_m1_crc_tab[256]; static int m53_m1_crc_ready;
+static unsigned m53_m1_crc32(const unsigned char *p, long n) {
+    unsigned c = 4294967295U; long i; int j;
+    if (!m53_m1_crc_ready) {
+        for (i = 0; i < 256; i++) { unsigned t = (unsigned)i; for (j = 0; j < 8; j++) t = (t & 1U) ? ((t >> 1) ^ 3988292384U) : (t >> 1); m53_m1_crc_tab[i] = t; }
+        m53_m1_crc_ready = 1;
+    }
+    for (i = 0; i < n; i++) c = m53_m1_crc_tab[(c ^ (unsigned)p[i]) & 255U] ^ (c >> 8);
+    return c ^ 4294967295U;
+}
+static unsigned crc_mut(const unsigned char *p, long n) {
+    unsigned tab[256]; unsigned c = 4294967295U; long i; int j;
+    for (i = 0; i < 256; i++) { unsigned t = (unsigned)i; for (j = 0; j < 8; j++) t = (t & 1U) ? ((t >> 1) ^ 3988292385U) : (t >> 1); tab[i] = t; }
+    for (i = 0; i < n; i++) c = tab[(c ^ (unsigned)p[i]) & 255U] ^ (c >> 8);
+    return c ^ 4294967295U;
+}
+static unsigned char big[70001];
+static int crc_cases(unsigned (*f)(const unsigned char *, long), int *bad) {
+    static const long edge[] = { 0, 1, 2, 3, 4, 7, 8, 9, 255, 256, 257, 4095, 4096, 4097, 65535, 65536, 70000 };
+    int cases = 0; long i; int t;
+    for (t = 0; t < 3; t++) {   /* 0 = zeros, 1 = 0xFF, 2 = random */
+        for (i = 0; i < 70001; i++) big[i] = t == 0 ? 0 : t == 1 ? 255 : (unsigned char)rnd();
+        for (int e = 0; e < (int)(sizeof edge / sizeof edge[0]); e++) { cases++; if (crc_old(big, edge[e]) != f(big, edge[e])) (*bad)++; }
+    }
+    for (t = 0; t < 600; t++) {
+        long n = t < 200 ? t : (long)(rnd() % 70001), off = (long)(rnd() % 8);
+        for (i = 0; i < n + off; i++) big[i] = (unsigned char)rnd();
+        cases++; if (crc_old(big + off, n) != f(big + off, n)) (*bad)++;   /* unaligned starts too */
+    }
+    return cases;
+}
+
+/* ---- D-row scan: scanner window, verbatim from stream_s1_m1.cx ---- */
+typedef struct { int fd; long pos; long end; long bpos; long blen; unsigned char buf[4096]; } M53FdScan;
+static void m53_fd_init(M53FdScan *sc, int fd, long start, long end) { sc->fd = fd; sc->pos = start; sc->end = end; sc->bpos = 0; sc->blen = 0; }
+static long m53_fd_tell(const M53FdScan *sc) { return sc->pos - (sc->blen - sc->bpos); }
+static int m53_fd_getc(M53FdScan *sc) {
+    if (sc->bpos >= sc->blen) {
+        long rem = sc->end - sc->pos;
+        long want = rem > (long)sizeof sc->buf ? (long)sizeof sc->buf : rem;
+        long got;
+        if (want <= 0) return -1;
+        got = sy_read(sc->fd, sc->buf, want);
+        if (got <= 0) return -1;
+        sc->pos += got; sc->bpos = 0; sc->blen = got;
+    }
+    return (int)sc->buf[sc->bpos++];
+}
+static long m53_fd_line(M53FdScan *sc, char *line, long cap) {
+    long n = 0; int c;
+    for (;;) {
+        c = m53_fd_getc(sc);
+        if (c < 0) return -1;
+        if (c == '\n') { line[n] = 0; return n; }
+        if (n + 1 >= cap) return -1;
+        line[n++] = (char)c;
+    }
+}
+/* v0.1.19 loop body of tape_rt_scan_p4_fd for one D row */
+static int dline_old(M53FdScan *sc, long cap) {
+    char line[512]; long ln, at;
+    ln = m53_fd_line(sc, line, (long)sizeof line);
+    if (ln <= 0) return -1;
+    at = 0;
+    while (at < ln && (unsigned char)line[at] <= 32) at++;
+    if (at >= ln || line[at] != 'D') return -1;
+    (void)cap;
+    return 0;
+}
+static int m53_fd_dline(M53FdScan *sc, long cap) {
+    long n = 0;
+    int tag = 0;
+    int c = m53_fd_getc(sc);
+    for (;;) {
+        if (c < 0) return -1;
+        if (c == '\n') return (n > 0 && tag == 'D') ? 0 : -1;
+        if (n + 1 >= cap) return -1;
+        n++;
+        if (!tag && c > 32) tag = c;
+        while (sc->bpos < sc->blen) {
+            c = sc->buf[sc->bpos++];
+            if (c == '\n') return (n > 0 && tag == 'D') ? 0 : -1;
+            if (n + 1 >= cap) return -1;
+            n++;
+            if (!tag && c > 32) tag = c;
+        }
+        c = m53_fd_getc(sc);
+    }
+}
+static int dline_mut(M53FdScan *sc, long cap) {   /* accepts 'E' as a D tag */
+    long n = 0; int tag = 0; int c = m53_fd_getc(sc);
+    for (;;) {
+        if (c < 0) return -1;
+        if (c == '\n') return (n > 0 && (tag == 'D' || tag == 'E')) ? 0 : -1;
+        if (n + 1 >= cap) return -1;
+        n++;
+        if (!tag && c > 32) tag = c;
+        while (sc->bpos < sc->blen) {
+            c = sc->buf[sc->bpos++];
+            if (c == '\n') return (n > 0 && (tag == 'D' || tag == 'E')) ? 0 : -1;
+            if (n + 1 >= cap) return -1;
+            n++;
+            if (!tag && c > 32) tag = c;
+        }
+        c = m53_fd_getc(sc);
+    }
+}
+static char tmpf[4400];
+static unsigned char txt[400000];
+/* One index text of up to `rows` lines drawn from edge classes; returns length. */
+static long make_text(int rows) {
+    long at = 0;
+    for (int r = 0; r < rows && at < 390000; r++) {
+        int k = (rnd() % 25 == 0) ? (int)(rnd() % 12) : 99; long len;
+        switch (k) {
+        case 0: len = 0; break;                          /* empty line */
+        case 1: len = 1 + (long)(rnd() % 6); break;     /* tiny */
+        case 2: len = 505 + (long)(rnd() % 12); break;  /* around cap 512 */
+        case 3: len = 1 + (long)(rnd() % 600); break;
+        default: len = (rnd() % 30 == 0) ? 505 + (long)(rnd() % 12) : 1 + (long)(rnd() % 80); break;
+        }
+        long start = at;
+        for (long i = 0; i < len; i++) txt[at++] = (unsigned char)(33 + rnd() % 90);
+        if (len > 0) {
+            int lead = k == 99 ? 9 : (int)(rnd() % 6), tagk = k == 99 ? 0 : (int)(rnd() % 10);
+            if (lead == 0) for (long i = 0; i < len && i < 3; i++) txt[start + i] = (unsigned char)(rnd() % 2 ? ' ' : (rnd() % 2 ? '\t' : (rnd() % 3 ? 1 : 32)));
+            if (lead == 1) for (long i = 0; i < len; i++) txt[start + i] = (unsigned char)(rnd() % 33);   /* whitespace/control only */
+            if (lead == 2 && len > 0) txt[start] = 255;
+            long q = start; while (q < at && txt[q] <= 32) q++;
+            if (q < at && tagk < 7) txt[q] = 'D'; else if (q < at && tagk == 7) txt[q] = 'E'; else if (q < at && tagk == 8) txt[q] = 'd';
+            if (k != 99 && rnd() % 17 == 0 && at > start) txt[at - 1] = '\r';
+            if (k != 99 && rnd() % 40 == 0 && at > start) txt[start + (long)(rnd() % (unsigned)(at - start))] = 0;
+        }
+        txt[at++] = '\n';
+    }
+    if (rnd() % 5 == 0 && at > 0) at--;   /* unterminated last line */
+    return at;
+}
+/* Scan the same text with old and f; both must agree on every row's verdict and on the position after each success. */
+static int dscan_cases(int (*f)(M53FdScan *, long), int *bad) {
+    int cases = 0;
+    for (int t = 0; t < 400; t++) {
+        long n = make_text(t < 100 ? 1 + t % 8 : 20 + (int)(rnd() % 900));
+        long pad = (long)(rnd() % 3) * (long)(rnd() % 5000);   /* nonzero start offsets */
+        if (cx_write(tmpf, "", 0)) return -1;
+        static unsigned char file[400000 + 12000];
+        for (long i = 0; i < pad; i++) file[i] = 'x';
+        for (long i = 0; i < n; i++) file[pad + i] = txt[i];
+        if (cx_write(tmpf, file, (size_t)(pad + n))) return -1;
+        int fa = sy_open(tmpf, O_RDONLY, 0), fb = sy_open(tmpf, O_RDONLY, 0);
+        if (fa < 0 || fb < 0) return -1;
+        sy_lseek(fa, pad, 0); sy_lseek(fb, pad, 0);
+        M53FdScan a, b; m53_fd_init(&a, fa, pad, pad + n); m53_fd_init(&b, fb, pad, pad + n);
+        int ok = 1;
+        for (int row = 0; row < 1000; row++) {
+            int ra = dline_old(&a, 512), rb = f(&b, 512);
+            cases++;
+            if (ra != rb) { ok = 0; break; }
+            if (ra != 0) break;
+            if (m53_fd_tell(&a) != m53_fd_tell(&b)) { ok = 0; break; }
+        }
+        if (!ok) (*bad)++;
+        sy_close(fa); sy_close(fb);
+    }
+    return cases;
+}
+/* ---- SHA-256: tape_sha32 (kernel path for blocks of 4096 bytes or more, cx_sha256 below and on failure) ---- */
+static void tape_sha32(const void *p, long n, unsigned char dig[32]) {
+    char hex[65];
+    int i;
+    if (n >= 4096 && sy_sha256_any_hex(p, n, hex) == 0) {
+        for (i = 0; i < 32; i++) {
+            int a = hex[2 * i] <= '9' ? hex[2 * i] - '0' : hex[2 * i] - 'a' + 10;
+            int b = hex[2 * i + 1] <= '9' ? hex[2 * i + 1] - '0' : hex[2 * i + 1] - 'a' + 10;
+            dig[i] = (unsigned char)((a << 4) | b);
+        }
+        return;
+    }
+    cx_sha256(p, (size_t)n, dig);
+}
+static void tape_sha32_mut(const void *p, long n, unsigned char dig[32]) {   /* low nibble decode off by one for letters */
+    char hex[65]; int i;
+    if (n >= 4096 && sy_sha256_any_hex(p, n, hex) == 0) {
+        for (i = 0; i < 32; i++) {
+            int a = hex[2 * i] <= '9' ? hex[2 * i] - '0' : hex[2 * i] - 'a' + 10;
+            int b = hex[2 * i + 1] <= '9' ? hex[2 * i + 1] - '0' : hex[2 * i + 1] - 'a' + 9;
+            dig[i] = (unsigned char)((a << 4) | b);
+        }
+        return;
+    }
+    cx_sha256(p, (size_t)n, dig);
+}
+static int sha_cases(void (*f)(const void *, long, unsigned char[32]), int *bad, int *kernel) {
+    static const long len[] = { 0, 1, 55, 56, 63, 64, 65, 4095, 4096, 4097, 8192, 13744, 65536, 70000 };
+    int cases = 0; long i; char hx[65];
+    for (int t = 0; t < 40; t++) {
+        long n = t < 14 ? len[t] : (long)(rnd() % 70001);
+        for (i = 0; i < n; i++) big[i] = (unsigned char)(t % 3 == 0 ? 0 : rnd());
+        unsigned char a[32], b[32]; cx_sha256(big, (size_t)n, a); f(big, n, b); cases++;
+        if (memcmp(a, b, 32)) (*bad)++;
+        if (n >= 4096 && sy_sha256_any_hex(big, n, hx) == 0) (*kernel)++;
+    }
+    return cases;
+}
+/* whitespace-insensitive occurrence count of NEEDLE in BUF (call-site guards) */
+static long count_stripped(const char *buf, long n, const char *needle) {
+    char *h = malloc((size_t)n + 1), *nd = malloc(strlen(needle) + 1); long hn = 0, nn = 0, cnt = 0;
+    if (!h || !nd) return -1;
+    for (long i = 0; i < n; i++) if (buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\n' && buf[i] != '\r') h[hn++] = buf[i];
+    for (const char *q = needle; *q; q++) if (*q != ' ') nd[nn++] = *q;
+    for (long i = 0; i + nn <= hn; i++) if (!memcmp(h + i, nd, (size_t)nn)) cnt++;
+    free(h); free(nd); return cnt;
+}
+static unsigned long fnv_stripped(const char *s, long n) {
+    unsigned long h = 1469598103934665603UL;
+    for (long i = 0; i < n; i++) if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') { h ^= (unsigned char)s[i]; h *= 1099511628211UL; }
+    return h;
+}
+/* text of the first function whose definition starts with HEAD in SRC: from HEAD to the first "\n}\n" */
+static int fn_hash(const char *src, long n, const char *head, unsigned long *h) {
+    const char *p = src; long hl = (long)strlen(head);
+    for (long i = 0; i + hl < n; i++) if (!memcmp(src + i, head, (size_t)hl)) {
+        p = src + i;
+        for (long j = i; j + 3 < n; j++) if (src[j] == '\n' && src[j + 1] == '}' && src[j + 2] == '\n') { *h = fnv_stripped(p, j + 2 - i); return 0; }
+    }
+    return -1;
+}
+int main(int argc, char **argv) {
+    const char *src = 0, *self = 0;
+    for (int i = 1; i < argc; i++) { if (!strcmp(argv[i], "--src") && i + 1 < argc) src = argv[++i]; else if (!strcmp(argv[i], "--self") && i + 1 < argc) self = argv[++i]; }
+    const char *td = getenv("TMPDIR"); if (!td) td = "/tmp";
+    if (cx_fmt(tmpf, sizeof tmpf, "%s/s1m1diff.%ld", td, (long)getpid())) return 2;
+    int bad, cases;
+    bad = 0; cases = crc_cases(crc_old, &bad); ck(cases > 600 && bad == 0, "crc: reference matches itself (harness sanity)");
+    bad = 0; cases = crc_cases(m53_m1_crc32, &bad); printf("INFO\tcrc cases=%d mismatches=%d\n", cases, bad); ck(bad == 0, "crc: table form equals bit loop (lengths 0..70000, edges, unaligned)");
+    ck(crc_old(big, 0) == 0 && m53_m1_crc32(big, 0) == 0, "crc: length 0 is 0 in both forms");
+    bad = 0; cases = crc_cases(crc_mut, &bad); ck(bad > 0, "crc mutant (polynomial one bit off) is detected");
+    bad = 0; cases = dscan_cases(dline_old, &bad); ck(cases > 0 && bad == 0, "dscan: reference matches itself (harness sanity)");
+    bad = 0; cases = dscan_cases(m53_fd_dline, &bad); printf("INFO\tdscan row-cases=%d mismatching-files=%d\n", cases, bad); ck(cases > 1000 && bad == 0, "dscan: m53_fd_dline equals line+first-byte scan (verdict and position)");
+    bad = 0; cases = dscan_cases(dline_mut, &bad); ck(bad > 0, "dscan mutant (E accepted as D) is detected");
+    unlink(tmpf);
+    { int k = 0; bad = 0; cases = sha_cases(tape_sha32, &bad, &k); printf("INFO\tsha cases=%d kernel-path-cases=%d mismatches=%d\n", cases, k, bad); ck(bad == 0, "sha: tape_sha32 digest equals cx_sha256 (lengths 0..70000, 4096 edge)");
+      if (k == 0) printf("INFO\tkernel SHA unavailable here: only the fallback arm ran (kernel arm UNMEASURED)\n");
+      bad = 0; k = 0; sha_cases(tape_sha32_mut, &bad, &k); ck(k > 0 && bad > 0, "sha mutant (nibble decode off by one) is detected (needs the kernel arm)"); }
+    if (src && self) {
+        size_t n1, n2; char *b1 = cx_read(src, &n1), *b2 = cx_read(self, &n2); unsigned long a1 = 0, a2 = 0, c1 = 0, c2 = 0, s1 = 0, s2 = 0;
+        int o1 = b1 && b2 && fn_hash(b1, (long)n1, "static unsigned m53_m1_crc32(", &a1) == 0 && fn_hash(b2, (long)n2, "static unsigned m53_m1_crc32(", &a2) == 0;
+        int o2 = b1 && b2 && fn_hash(b1, (long)n1, "static int m53_fd_dline(", &c1) == 0 && fn_hash(b2, (long)n2, "static int m53_fd_dline(", &c2) == 0;
+        ck(o1 && a1 == a2, "source: m53_m1_crc32 in the repository equals the tested copy");
+        ck(o2 && c1 == c2, "source: m53_fd_dline in the repository equals the tested copy");
+        ck(b1 && b2 && fn_hash(b1, (long)n1, "static void tape_sha32(", &s1) == 0 && fn_hash(b2, (long)n2, "static void tape_sha32(", &s2) == 0 && s1 == s2, "source: tape_sha32 in the repository equals the tested copy");
+        if (b1) {
+            long N = (long)n1;
+            ck(count_stripped(b1, N, "tape_sha32(tmp, (long)len, dig);") == 1, "call site: manifest hash uses tape_sha32 exactly once");
+            ck(count_stripped(b1, N, "tape_sha32(so_buf, (long)so_len, so_h);") == 1, "call site: so hash uses tape_sha32 exactly once");
+            ck(count_stripped(b1, N, "tape_sha32(sl_buf, (long)sl_len, sl_h);") == 1, "call site: slice hash uses tape_sha32 exactly once");
+            ck(count_stripped(b1, N, "tape_sha32(u->slice, (long)u->slice_len, cur_sha);") == 1, "call site: unit slice hash uses tape_sha32 exactly once");
+            ck(count_stripped(b1, N, "cx_sha256(") == 1, "call site: no direct cx_sha256 call remains outside tape_sha32");
+            ck(count_stripped(b1, N, "tape_sha32(") == 5, "call site: tape_sha32 is defined once and called four times");
+            ck(count_stripped(b1, N, "if (m53_fd_dline(&sc, (long)sizeof line) != 0) return -1;") == 1, "call site: P4 scan calls m53_fd_dline exactly once");
+            ck(count_stripped(b1, N, "m53_fd_dline(") == 2, "call site: m53_fd_dline is defined once and called once");
+        }
+    }
+    printf("S1M1_DIFF\tchecks=%d\tfailed=%d\n", checks, failed);
+    return failed ? 1 : 0;
+}

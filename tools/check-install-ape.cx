@@ -1,6 +1,8 @@
 /* tools/check-install-ape.cx -- tools/install-ape.cx puts an APE at ROOT/unisacc.com safely.
  *
  *   sh ./unisacc.com tools/check-install-ape.cx [-- ROOT [APE]]
+ * Registered basic batch: --tool INSTALL --release-tools PACK EXEC BUILD READY --mode basic.
+ * The prepared tools run the same commands without compiling under the assertion deadline.
  *
  * APE defaults to ROOT/unisacc.com when that file already carries a UNIPKG1 footer; with the launcher script in
  * place and no APE argument the positive cases are NOT_RUN (never PASS).  Every case works in a mkdtemp scratch
@@ -38,16 +40,82 @@
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 
-#pragma unisa use cxlib.procrun
+#pragma cx use sys.time
+#pragma cx use sysx.run
+#pragma cx use sysx.reaper
 
-static int failed, notrun;
-static char g_root[4096], g_tool[4400];
-static const char *g_tool_bin;
+static int failed, notrun, process_failed;
+static char g_root[4096], g_tool[4400], g_product[4400];
+static const char *g_tool_bin, *g_pack, *g_exec, *g_build, *g_ready;
 
 static void say(const char *v, const char *name, const char *why) { sy_printf("%s\tinstall-ape.%s\t%s\n", v, name, why ? why : ""); }
 static void ck(int ok, const char *name, const char *why) { if (!ok) failed++; say(ok ? "PASS" : "FAIL", name, ok ? "" : why); }
 
 static int sha_of(const char *p, char h[65]) { size_t n = 0; char *b = cx_read(p, &n); if (!b) { h[0] = 0; return -1; } cx_sha256_hex(b, n, h); mm_free(b); return 0; }
+
+/* This check owns all its children and is their nearest subreaper. A tool can
+ * change session or fork again; reap adopted children before the next case. */
+static int run_checked(char **argv, const char *cwd, char **env, int secs,
+                       char *out, int cap, int *cut, const char *step, int expect_timeout) {
+    px_opts opts = {0};
+    px_result r = {0};
+    opts.argv = argv; opts.cwd = cwd; opts.env_add = env;
+    opts.deadline_ms = (long)secs * 1000;
+    opts.out_cap = cap - 1; opts.merge_err = 1; opts.kill_tree = 1;
+    out[0] = 0;
+    if (cut) *cut = 0;
+    int rc = px_run(&opts, &r);
+    if (!rc) {
+        rc = r.code;
+        if (r.outn > 0 && mm_copy(out, cap, r.out, r.outn)) rc = -1;
+        else out[r.outn] = 0;
+        if (cut) *cut = !!(r.truncated & PX_TRUNC_OUT);
+    }
+    int child = sy_wait_any(1, 0, 0, 0);
+    if (r.timed_out || r.residue || child >= 0) {
+        /* A killed child may not have completed its exit at the first sweep. */
+        for (int i = 0; child >= 0 && i < 100; i++) {
+            if (!child) sy_sleep_ms(2);
+            child = sy_wait_any(1, 0, 0, 0);
+        }
+        sy_eprintf("install-ape: child %s rc=%d timeout=%d residue=%d wait=%d\n",
+                   step ? step : argv[0], rc, r.timed_out, r.residue, child);
+    }
+    if (step) sy_printf("INSTALL_APE_STEP\tname=%s\tms=%ld\trc=%d\tresidue=%d\n", step, r.wall_ms, rc, r.residue);
+    if (r.residue || child != -ECHILD) rc = -1;
+    if (rc < 0 || (r.timed_out && !expect_timeout)) process_failed++;
+    px_result_free(&r);
+    return rc;
+}
+
+static int run_merged(char **argv, int secs, char *out, int cap, int *cut) {
+    return run_checked(argv, 0, 0, secs, out, cap, cut, 0, 0);
+}
+
+static int run_release(const char *step, const char *bin, const char *src, const char *cwd,
+                       char **env, char **args, int secs, char *out, int cap) {
+    char *argv[12];
+    int k = 0;
+    if (bin) argv[k++] = (char *)bin;
+    else {
+        argv[k++] = "sh"; argv[k++] = g_product; argv[k++] = (char *)src; argv[k++] = "--";
+    }
+    for (int i = 0; args[i]; i++) argv[k++] = args[i];
+    argv[k] = 0;
+    return run_checked(argv, cwd, env, secs, out, cap, 0, step, 0);
+}
+
+static int check_timeout_cleanup(void) {
+    char out[128], proc[48];
+    /* This child must outlive the entire batch unless the supervisor stops it. */
+    char *v[] = {"sh", "-c", "setsid -f sh -c 'echo $$; exec sleep 300' & wait", 0};
+    int rc = run_checked(v, 0, 0, 1, out, sizeof out, 0, "timeout-cleanup", 1);
+    int pid = atoi(out);
+    sy_stat_t st;
+    ck(rc == 124 && pid > 1 && !cx_fmt(proc, sizeof proc, "/proc/%d", pid) &&
+       sy_lstat(proc, &st) == -ENOENT, "timeout-reaps-detached-child", out);
+    return failed ? 1 : 0;
+}
 
 /* run the tool with ARGS (already a vector tail); output into OUT; the exit code or -1 */
 static int tool(const char *root, const char *ape, const char *sha, int write, char *out, int cap) {
@@ -57,7 +125,7 @@ static int tool(const char *root, const char *ape, const char *sha, int write, c
     v[k++] = (char *)root; v[k++] = (char *)ape; v[k++] = (char *)sha;
     if (write) v[k++] = "--write";
     v[k] = 0;
-    return pr_run_merged(v, 50, out, cap, &cut);
+    return run_merged(v, 50, out, cap, &cut);
 }
 /* Command assertions consume INSTALL_APE TSV facts, never arbitrary substrings
    of file contents or diagnostic prose. A required fact must occur once. */
@@ -118,7 +186,7 @@ static int record_fixture(const char *path, long bytes, const char *kind, const 
 static int run_sh(const char *cmd, char *out, int cap) {
     char *v[4]; int cut = 0;
     v[0] = "sh"; v[1] = "-c"; v[2] = (char *)cmd; v[3] = 0;
-    return pr_run_merged(v, 55, out, cap, &cut);
+    return run_merged(v, 55, out, cap, &cut);
 }
 static int tool_args(char **args, char *out, int cap) {
     char *v[16]; int k = 0, cut = 0, i;
@@ -126,7 +194,7 @@ static int tool_args(char **args, char *out, int cap) {
     else { v[k++] = "sh"; v[k++] = "./unisacc.com"; v[k++] = g_tool; v[k++] = "--"; }
     for (i = 0; args[i] && k < 15; i++) v[k++] = args[i];
     v[k] = 0;
-    return pr_run_merged(v, 55, out, cap, &cut);
+    return run_merged(v, 55, out, cap, &cut);
 }
 static int cand_tool(const char *root, const char *dir, int write, char *out, int cap) {
     char *a[5]; int k = 0;
@@ -187,7 +255,7 @@ static void cand_cases(const char *work, const char *cwork, const char *ape, con
         sy_copy(ape, capef, 0755)) { ck(0, "cand-setup", "fixture"); return; }
     {   char *v[4]; char vo[256]; int cut = 0; long i = 0;
         v[0] = "sh"; v[1] = (char *)ape; v[2] = "--version"; v[3] = 0;
-        if (pr_run_merged(v, 20, vo, (int)sizeof vo, &cut) != 0 || !tx_same(vo, 8, "unisacc ", 8)) { ck(0, "cand-setup", "ape --version"); return; }
+        if (run_merged(v, 20, vo, (int)sizeof vo, &cut) != 0 || !tx_same(vo, 8, "unisacc ", 8)) { ck(0, "cand-setup", "ape --version"); return; }
         while (vo[8 + i] && vo[8 + i] != '\n' && vo[8 + i] != ' ' && i < 60) { ver[i] = vo[8 + i]; i++; }
         ver[i] = 0; }
     if (write_file(com, "#!/bin/sh\necho cand-launcher-0\n", 0755) || sha_of(com, h0)) { ck(0, "cand-setup", "launcher"); return; }
@@ -238,16 +306,16 @@ static void cand_cases(const char *work, const char *cwork, const char *ape, con
     /* release gates */
     ga[0] = root; ga[1] = "--release-gate"; ga[2] = 0;
     ck(tool_args(ga, out, (int)sizeof out) == 1 && has(out, "root-candidate"), "cand-release-gate-refuses", out);
-    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/release-run.cx -- --pack '%s' '%s' '%s' '%s' --chain-out '%s'", root, ctsv, work, work, work)) return;
-    {   int rc = run_sh(cmd, out, (int)sizeof out);
+    char *pack[] = {"--pack", root, ctsv, (char *)work, (char *)work, "--chain-out", (char *)work, 0};
+    {   int rc = run_release("release-pack", g_pack, "tools/release-run.cx", 0, 0, pack, 55, out, sizeof out);
         ck(rc == 2 && out_starts(out, "release-run: REFUSE RELEASE_PACK_ROOT_CANDIDATE "), "cand-release-pack-refuses", out); }
     if (cx_fmt(cmd, sizeof cmd, "cp -rP '%s/tools' '%s/tools' && cp -rP '%s/cx' '%s/cx' && rm -f '%s/cx/cx' && cp -rP '%s/ext' '%s/ext' && cp '%s/cxroot.tsv' '%s/'",
                g_root, root, g_root, root, root, g_root, root, g_root, root) || run_sh(cmd, out, (int)sizeof out) != 0) { ck(0, "cand-copy-tools", out); return; }
-    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && sh '%s/unisacc.com' tools/release-exec.cx -- --execute '%s' --layout '%s' --dry", root, g_root, ctsv, work)) return;
-    {   int rc = run_sh(cmd, out, (int)sizeof out);
+    char *execute[] = {"--execute", ctsv, "--layout", (char *)work, "--dry", 0};
+    {   int rc = run_release("release-exec-candidate", g_exec, "tools/release-exec.cx", root, 0, execute, 55, out, sizeof out);
         ck(rc == 2 && out_starts(out, "release-exec: REFUSE RELEASE_EXEC_GATE_ROOT_CANDIDATE "), "cand-release-exec-baseline-refuses", out); }
-    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/chain-ready.cx -- --repo '%s' --only 17-root-public", root)) return;
-    {   int rc = run_sh(cmd, out, (int)sizeof out); char want[200];
+    char *ready[] = {"--repo", root, "--only", "17-root-public", 0};
+    {   int rc = run_release("chain-ready", g_ready, "tools/chain-ready.cx", 0, 0, ready, 55, out, sizeof out); char want[200];
         cx_fmt(want, sizeof want, "17-root-public\tPASS\tWARN root-candidate rev=%s chain=allowed RELEASE_BLOCKED", rev);
         ck(rc == 0 && out_starts(out, want) && out_starts(out, "READY\tyes\t"), "cand-chain-ready-lists-not-blocks", out); }
     /* rollback restores the previous Root and drops the marker */
@@ -274,9 +342,8 @@ static void cand_cases(const char *work, const char *cwork, const char *ape, con
         ck(tx_eqz(h, h0) && sy_exists(mk) != 1, "cand-rollback-empty-index-left-root-alone", h); }
     ga[1] = "--release-gate"; ga[2] = 0;
     ck(tool_args(ga, out, (int)sizeof out) == 0 && has(out, "PUBLIC_ROOT"), "cand-release-gate-public-after-rollback", out);
-    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && sh '%s/unisacc.com' tools/release-exec.cx -- --execute '%s' --layout '%s' --dry", root, g_root, ctsv, work)) return;
-    {   run_sh(cmd, out, (int)sizeof out);
-        ck(!out_starts(out, "release-exec: REFUSE RELEASE_EXEC_GATE_ROOT_CANDIDATE") && out_starts(out, "release-exec: REFUSE "), "cand-release-exec-public-root-passes-gate", out); }
+    run_release("release-exec-public", g_exec, "tools/release-exec.cx", root, 0, execute, 55, out, sizeof out);
+    ck(!out_starts(out, "release-exec: REFUSE RELEASE_EXEC_GATE_ROOT_CANDIDATE") && out_starts(out, "release-exec: REFUSE "), "cand-release-exec-public-root-passes-gate", out);
     /* capacity: four candidate installs over four different Roots keep three backups, the oldest removed */
     {   char hs[4][65], txt[80], d0[4400]; int i, rc = 0, pruned = 0;
         for (i = 0; i < 4; i++) {
@@ -580,6 +647,7 @@ static void tape_sidecar_cases(const char *work, const char *ape, const char *re
     {
         char fzr[4400], fzc[4400], fztd[4400], fzso[4400], fzmf[4400], fzcom[4400], fzbj[4400];
         char cmd[9000], fzout[4096], snap_dir[4400], snap_so[4400], snap_mf[4400], snap_td[4400];
+        char fzsrc[4400], home[4405];
         char *shv[4]; int cut = 0, frc; long fzl, si;
         if (cx_fmt(fzr, sizeof fzr, "%s/fzroot", work) || cx_fmt(fzc, sizeof fzc, "%s/fzhome", work) ||
             cx_fmt(fztd, sizeof fztd, "%s/tape", fzr) || cx_fmt(fzso, sizeof fzso, "%s/tapemode.so", fztd) ||
@@ -594,13 +662,13 @@ static void tape_sidecar_cases(const char *work, const char *ape, const char *re
                    "cd '%s' && git init -q && git config user.email t@t && git config user.name t && "
                    "printf 'x\\n' > a && git add a && git commit -q -m init", fzr)) return;
         shv[0] = "sh"; shv[1] = "-c"; shv[2] = cmd; shv[3] = 0;
-        frc = pr_run_merged(shv, 30, fzout, (int)sizeof fzout, &cut);
+        frc = run_merged(shv, 30, fzout, (int)sizeof fzout, &cut);
         if (frc != 0) { ck(0, "rb-freeze-tape-git-init", fzout); return; }
         /* 9a. freeze copies paired tape/* into isolated HOME snapshot */
-        if (cx_fmt(cmd, sizeof cmd, "HOME='%s' sh '%s/unisacc.com' '%s/tools/release-build.cx' -- freeze '%s'",
-                   fzc, g_root, g_root, fzr)) return;
-        shv[2] = cmd;
-        frc = pr_run_merged(shv, 45, fzout, (int)sizeof fzout, &cut);
+        if (cx_fmt(home, sizeof home, "HOME=%s", fzc) ||
+            cx_fmt(fzsrc, sizeof fzsrc, "%s/tools/release-build.cx", g_root)) return;
+        char *env[] = {home, 0}, *freeze[] = {"freeze", fzr, 0};
+        frc = run_release("freeze-copy", g_build, fzsrc, 0, env, freeze, 45, fzout, sizeof fzout);
         fzl = tx_len(fzout, (long)sizeof fzout);
         snap_dir[0] = 0;
         for (si = 0; si + 5 < fzl; si++) {
@@ -625,7 +693,7 @@ static void tape_sidecar_cases(const char *work, const char *ape, const char *re
                "rb-freeze-tape-copies-pair", fzout);
             /* 9b. removing source tape/* and re-freezing clears stale snapshot tape/* */
             (void)sy_unlink(fzso); (void)sy_unlink(fzmf); (void)sy_rmdir(fztd);
-            frc = pr_run_merged(shv, 45, fzout, (int)sizeof fzout, &cut);
+            frc = run_release("freeze-clear", g_build, fzsrc, 0, env, freeze, 45, fzout, sizeof fzout);
             ck(frc == 0 && sy_lstat(snap_td, &st) == -ENOENT, "rb-freeze-tape-clears-stale", fzout);
         }
         /* 9c. bad manifest sha is rejected by real release-build freeze */
@@ -633,11 +701,11 @@ static void tape_sidecar_cases(const char *work, const char *ape, const char *re
             write_file(fzmf, "tapemode.so\t0000000000000000000000000000000000000000000000000000000000000000\t11\n", 0644)) {
             ck(0, "rb-freeze-tape-bad-setup", "setup"); return;
         }
-        frc = pr_run_merged(shv, 45, fzout, (int)sizeof fzout, &cut);
+        frc = run_release("freeze-reject", g_build, fzsrc, 0, env, freeze, 45, fzout, sizeof fzout);
         fzl = tx_len(fzout, (long)sizeof fzout);
         ck(frc != 0 && json_has(fzout, fzl, "manifest sha mismatch", 21), "rb-freeze-tape-rejects-bad-sha", fzout);
         /* Remove fixture .git so unisa_safedel can clean work cleanly at exit */
-        if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s/.git'", fzr)) { shv[2] = cmd; (void)pr_run_merged(shv, 15, fzout, (int)sizeof fzout, &cut); }
+        if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s/.git'", fzr)) { shv[2] = cmd; (void)run_merged(shv, 15, fzout, sizeof fzout, &cut); }
     }
 }
 
@@ -674,12 +742,23 @@ static int check_split_refresh(const char *work) {
 }
 
 int main(int argc, char **argv) {
+    if (rp_subreaper()) { sy_eprintf("check-install-ape: cannot become child subreaper\n"); return 2; }
+    if (argc == 2 && tx_eqz(argv[1], "--check-timeout-cleanup")) return check_timeout_cleanup();
     char work[4400], ape[4400], root[4400], com[4400], dev[4400], rec[4400], junk[4400], fake[4400];
     char want[65], h0[65], h1[65], out[2048], launcher[4400], cwork[4400];
     const char *td = getenv("TMPDIR"), *mode = 0;
     int w = 1;
     for (int i = 1; i < argc; i++) {
         if (tx_eqz(argv[i], "--tool") && i + 1 < argc) { g_tool_bin = argv[++i]; continue; }
+        if (tx_eqz(argv[i], "--release-tools")) {
+            if (argc - i < 5) { sy_eprintf("check-install-ape: --release-tools needs PACK EXEC BUILD READY\n"); return 2; }
+            for (int k = 1; k <= 4; k++)
+                if (argv[i + k][0] != '/' || access(argv[i + k], X_OK)) {
+                    sy_eprintf("check-install-ape: invalid prepared tool: %s\n", argv[i + k]); return 2;
+                }
+            g_pack = argv[++i]; g_exec = argv[++i]; g_build = argv[++i]; g_ready = argv[++i];
+            continue;
+        }
         if (tx_eqz(argv[i], "--mode") && i + 1 < argc) { mode = argv[++i]; continue; }
         argv[w++] = argv[i];
     }
@@ -690,7 +769,8 @@ int main(int argc, char **argv) {
     int a = argc >= 2 && tx_eqz(argv[1], "--") ? 2 : 1;
     int have_ape = 0;
     if (sy_realpath(argc > a ? argv[a] : ".", g_root, (int)sizeof g_root) < 0) { sy_eprintf("check-install-ape: root\n"); return 2; }
-    if (cx_fmt(g_tool, sizeof g_tool, "%s/tools/install-ape.cx", g_root)) return 2;
+    if (cx_fmt(g_tool, sizeof g_tool, "%s/tools/install-ape.cx", g_root) ||
+        cx_fmt(g_product, sizeof g_product, "%s/unisacc.com", g_root)) return 2;
     if (argc > a + 1) { if (sy_realpath(argv[a + 1], ape, (int)sizeof ape) < 0) { sy_eprintf("check-install-ape: ape\n"); return 2; } have_ape = 1; }
     else {
         if (cx_fmt(ape, sizeof ape, "%s/unisacc.com", g_root)) return 2;
@@ -705,6 +785,7 @@ int main(int argc, char **argv) {
     if (do_split2 && check_split_refresh(work) == 2) return 2;
 
     if (do_basic) {
+    check_timeout_cleanup();
     sha_of(com, h0);
     /* neg: no footer, right sha */
     if (write_file(launcher, "#!/bin/sh\necho unisacc 0.0.0\n", 0755)) return 2;
@@ -882,7 +963,7 @@ int main(int argc, char **argv) {
             if (g_tool_bin && g_tool_bin[0]) { v[k++] = (char *)g_tool_bin; }
             else { v[k++] = "sh"; v[k++] = "./unisacc.com"; v[k++] = g_tool; v[k++] = "--"; }
             v[k++] = root; v[k++] = "--rollback-split"; v[k++] = "--write"; v[k] = 0;
-            rrc = pr_run_merged(v, 50, out, (int)sizeof out, &cut);
+            rrc = run_merged(v, 50, out, (int)sizeof out, &cut);
             ck(rrc == 0 && has(out, "ROLLED_BACK"), "rollback", out);
             sha_of(com, back);
             ck(tx_eqz(back, h0), "rollback-restores-launcher-bytes", back);
@@ -899,7 +980,7 @@ int main(int argc, char **argv) {
                 if (write_file(idoc, "x\n<!-- identity-begin -->\nproduct_kind\tsplit2\nold\n<!-- identity-end -->\n", 0644)) return 2;
                 if (write_file(rcp, "NOT_RELEASE\tdev-lnx-only\nunisacc.com\ta\tsha=00\tbytes=1\nentry.elf\tb\tsha=11\tbytes=2\n", 0644)) return 2;
                 cv[0] = "sh"; cv[1] = "-c"; cv[2] = cmd; cv[3] = 0;
-                if (pr_run_merged(cv, 30, out, (int)sizeof out, &cc) != 0) return 2;
+                if (run_merged(cv, 30, out, (int)sizeof out, &cc) != 0) return 2;
                 if (write_file(com, "#!/bin/sh\necho fourth-launcher\n", 0755)) return 2;
                 ck(tool(root, ape, real, 1, out, (int)sizeof out) == 0 && has(out, "INSTALLED") && has(out, "IDENTITY_EMITTED"), "receipt-identity-install", out);
                 rt = cx_read(rcp, &rtn);
@@ -948,6 +1029,7 @@ int main(int argc, char **argv) {
     }
     {   char why[200]; /* two copied tools/cx/ext trees exceed cx_rmtree's default ceiling of 1000 entries */
         if (unisa_safedel(work, SAFEDEL_PURGE | SAFEDEL_RECURSIVE, 200000, why, (int)sizeof why)) sy_eprintf("check-install-ape: scratch %s kept: %s\n", work, why); }
+    if (process_failed) ck(0, "process-transport", "a check command failed to run or its tree did not finish cleanly");
     sy_printf("CHECK_INSTALL_APE\tfailed=%d\tnot_run=%d\n", failed, notrun);
     return failed ? 1 : 0;
 }

@@ -1,0 +1,55 @@
+#pragma cx module dvflink
+#pragma cx use sys.io
+#pragma cx use dvffmt
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.sha
+#pragma cx use driver.objlink
+#pragma cx use dvfplan
+/* dvflink: module (c) of devsvc fast: in-process link of plain unit objects with cx/driver/objlink.cx (no external ol.exe).
+ * Refuses unmarked or mixed objects (a tape-carrying object is not a plain unit) with a printed reason; the caller then
+ * falls back to a full compile. Also the plain-support probe of the product. */
+
+static int has_bytes(const unsigned char *b, int64_t n, const char *s) {
+    int64_t m = (int64_t)strlen(s);
+    for (int64_t i = 0; i + m <= n; i++) if (!memcmp(b + i, s, (size_t)m)) return 1;
+    return 0;
+}
+/* 0 = plain ELF64 REL x86_64 object (no .unisa.tape payload); else reason in why */
+int dvfl_check_plain(const char *path, char *why, int whycap) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 1 << 26)) { dvf_fmt(why, whycap, "object unreadable"); return 1; }
+    int bad = 0;
+    if (n < 64 || memcmp(b, "\x7f" "ELF\x02\x01", 6) || b[16] != 1 || b[18] != 0x3e) { dvf_fmt(why, whycap, "not an ELF64 REL x86_64 object: %s", path); bad = 1; }
+    else if (b[6] != 0x50) { dvf_fmt(why, whycap, "mixed or unmarked object (e_ident[6] != 0x50, not a plain unit): %s", path); bad = 1; }
+    free(b); return bad;
+}
+/* Probe: compile one tiny unit with the product and require a plain object. 0 = plain supported. */
+int dvfl_probe(const char *prod, const char *tmpdir, char *why, int whycap) {
+    char src[700], obj[700], cmd[1500];
+    char pd[700]; dvf_fmt(pd, sizeof pd, "%s/probe-%d", tmpdir, (int)getpid()); sy_mkdir_all(pd, 0700); dvf_fmt(src, sizeof src, "%s/dvfprobe.cx", pd); dvf_fmt(obj, sizeof obj, "%s/probe-%d.o", tmpdir, (int)getpid());
+    const char *t = "#pragma cx module dvfprobe\nint dvfprobe_v(void) { return 3; }\n";
+    if (sy_write_file(src, t, (int64_t)strlen(t), 0600)) { dvf_fmt(why, whycap, "probe write failed"); return 1; }
+    char cenv[1200]; if (dvfp_cenv(cenv, sizeof cenv)) { dvf_fmt(why, whycap, "unsafe environment value"); return 1; }
+    dvf_fmt(cmd, sizeof cmd, "exec %stimeout -k 2 60 \"$0\" -c -b lnx/x86_64 -funit -DRT_EXTERN \"$1\" -o \"$2\" >%s/err.txt 2>&1", cenv, pd);
+    char *av[] = { "/bin/sh", "-c", cmd, (char *)prod, src, obj, 0 }; char sink[200]; int cut = 0;
+    int rc = sy_run(av, sink, sizeof sink, &cut);
+    int r = 1;
+    if (rc || cut) dvf_fmt(why, whycap, "probe compile failed");
+    else r = dvfl_check_plain(obj, why, whycap);
+    sy_unlink(src); sy_unlink(obj);
+    return r;
+}
+/* Link objs[0..n) in process; write the image atomically (tmp then rename) at dst, mode 0700. 0 or reason. */
+int dvfl_link(int n, const char **objs, const char *dst, char *why, int whycap) {
+    for (int i = 0; i < n; i++) if (dvfl_check_plain(objs[i], why, whycap)) return 1;
+    unsigned char *exe = 0; long exen = 0;
+    int rc = ol_link(n, objs, &exe, &exen);
+    if (rc) { dvf_fmt(why, whycap, "link refused rc=%d: %s", rc, ol_error()); return 1; }
+    char tmp[800]; dvf_fmt(tmp, sizeof tmp, "%s.%d", dst, (int)getpid());
+    if (sy_write_file(tmp, (char *)exe, exen, 0700)) { dvf_fmt(why, whycap, "image write failed"); return 1; }
+    sy_chmod(tmp, 0700);
+    if (sy_rename(tmp, dst)) { dvf_fmt(why, whycap, "image publish failed"); return 1; }
+    return 0;
+}

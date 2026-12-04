@@ -116,14 +116,15 @@ char *as_read(const char *p,int follow,size_t *n,char *why,size_t cap){
 int as_sha_file(const char *p,int follow,char hex[65],long long *bytes,char *why,size_t cap){size_t n;char *s=as_read(p,follow,&n,why,cap);if(!s)return -1;if(n<65536||ks_sha256_hex(s,n,hex)!=0)cx_sha256_hex(s,n,hex);if(bytes)*bytes=(long long)n;free(s);return 0;}
 
 /* ---- tree digests: content (sha of every regular file) or stat fingerprint ---------------------- */
-typedef struct {np_buf rec;long entries;int content;char *why;size_t cap;} as_walker;
+typedef struct {np_buf rec;long entries;int content;char *why;size_t cap;char *root_file_sha;} as_walker;
 static int as_cmpname(const void *a,const void *b){return strcmp(*(char *const *)a,*(char *const *)b);}
 static int as_walk(as_walker *w,const char *abs,const char *rel,int depth){
  struct stat st;errno=0;if(lstat(abs,&st))return as_bad(w->why,w->cap,errno==ENOENT?"tree-entry-absent":"tree-entry-stat",abs,errno);
  if(++w->entries>200000||depth>64)return as_bad(w->why,w->cap,"tree-bound",abs,0);
+ if(!depth&&w->root_file_sha&&!S_ISREG(st.st_mode))return as_bad(w->why,w->cap,"material-tool-not-regular",abs,0);
  if(S_ISLNK(st.st_mode)){char t[4096];long k=readlink(abs,t,sizeof t-1);if(k<0||k>=(long)sizeof t-1)return as_bad(w->why,w->cap,"tree-readlink",abs,errno);t[k]=0;np_puts(&w->rec,"L\t");np_puts(&w->rec,rel);np_puts(&w->rec,"\t");np_puts(&w->rec,t);np_puts(&w->rec,"\n");return 0;}
  if(S_ISREG(st.st_mode)){np_puts(&w->rec,"F\t");np_puts(&w->rec,rel);np_puts(&w->rec,"\t");np_putll(&w->rec,(long long)st.st_size);
-  if(w->content){char h[65];if(as_sha_file(abs,0,h,0,w->why,w->cap))return -1;np_puts(&w->rec,"\t");np_puts(&w->rec,h);}
+  if(w->content){char h[65];if(as_sha_file(abs,0,h,0,w->why,w->cap))return -1;np_puts(&w->rec,"\t");np_puts(&w->rec,h);if(!depth&&w->root_file_sha)memcpy(w->root_file_sha,h,65);}
   else{np_puts(&w->rec,"\t");np_putll(&w->rec,(long long)st.st_dev);np_puts(&w->rec,"\t");np_putll(&w->rec,(long long)st.st_ino);np_puts(&w->rec,"\t");np_putll(&w->rec,(long long)st.st_mtime);np_puts(&w->rec,"\t");np_putll(&w->rec,(long long)st.st_ctime);np_puts(&w->rec,"\t");np_putll(&w->rec,(long long)st.st_mode);}
   np_puts(&w->rec,"\n");return 0;}
  if(!S_ISDIR(st.st_mode))return as_bad(w->why,w->cap,"tree-special-file",abs,0);
@@ -134,7 +135,8 @@ static int as_walk(as_walker *w,const char *abs,const char *rel,int depth){
  for(i=0;i<n;i++){char ca[4400],cr[4400];if(!rc){if(as_join(ca,sizeof ca,abs,v[i])||(strcmp(rel,".")?as_join(cr,sizeof cr,rel,v[i]):as_copy(cr,sizeof cr,v[i])))rc=as_bad(w->why,w->cap,"tree-path-bound",abs,0);else rc=as_walk(w,ca,cr,depth+1);}free(v[i]);}
  free(v);return rc;
 }
-int as_tree(const char *path,int content,char hex[65],long *entries,char *why,size_t cap){as_walker w;memset(&w,0,sizeof w);w.content=content;w.why=why;w.cap=cap;np_puts(&w.rec,content?"ALLTREE\tcontent\tv1\n":"ALLTREE\tstat\tv1\n");int rc=as_walk(&w,path,".",0);if(!rc){cx_sha256_hex(w.rec.p,w.rec.n,hex);if(entries)*entries=w.entries;}free(w.rec.p);return rc;}
+static int as_tree_walk(const char *path,int content,char hex[65],long *entries,char *why,size_t cap,char *root_file_sha){as_walker w;memset(&w,0,sizeof w);w.content=content;w.why=why;w.cap=cap;w.root_file_sha=root_file_sha;np_puts(&w.rec,content?"ALLTREE\tcontent\tv1\n":"ALLTREE\tstat\tv1\n");int rc=as_walk(&w,path,".",0);if(!rc){cx_sha256_hex(w.rec.p,w.rec.n,hex);if(entries)*entries=w.entries;}free(w.rec.p);return rc;}
+int as_tree(const char *path,int content,char hex[65],long *entries,char *why,size_t cap){return as_tree_walk(path,content,hex,entries,why,cap,0);}
 /* Literal hashes are values, never filesystem names.  Their identity has its own domain. */
 int as_material_path(const char *value,char *why,size_t cap){struct stat st;char canonical[4096];errno=0;if(lstat(value,&st))return as_bad(why,cap,errno==ENOENT?"material-path-absent":"material-path-stat",value,errno);if(!S_ISREG(st.st_mode)&&!S_ISDIR(st.st_mode))return as_bad(why,cap,"material-path-kind",value,0);if(!realpath(value,canonical))return as_bad(why,cap,"material-path-realpath",value,errno);if(strcmp(value,canonical))return as_bad(why,cap,"material-path-canonical",value,0);return 0;}
 int as_material_measure(int kind,const char *value,int content,char hex[65],long *entries,char *why,size_t cap){
@@ -143,6 +145,12 @@ int as_material_measure(int kind,const char *value,int content,char hex[65],long
  np_buf b={0,0,0};np_puts(&b,"ALLMATERIAL\tsha256\tv1\n");np_puts(&b,value);np_puts(&b,"\n");cx_sha256_hex(b.p,b.n,hex);free(b.p);if(entries)*entries=0;return 0;
 }
 int as_material_fp(const as_material *m,char hex[65],char *why,size_t cap){return as_material_measure(m->kind,m->path,0,hex,0,why,cap);}
+/* Return the file pin only if the same read matches the session commitment. */
+int as_material_tool_sha(const as_material *m,char hex[65],char *why,size_t cap){
+ char content[65];
+ if(as_tree_walk(m->path,1,content,0,why,cap,hex))return -1;
+ return strcmp(content,m->content)?as_bad(why,cap,"material-tool-content-changed",m->path,0):0;
+}
 void as_material_tag(np_buf *b,int kind){if(kind==2)np_puts(b,"\ttype=sha256");}
 int as_harness(const char *root,char hex[65],char *why,size_t cap){
  static const char *trees[3]={"tests","tools","cx"};as_walker w;memset(&w,0,sizeof w);w.content=1;w.why=why;w.cap=cap;np_puts(&w.rec,"ALLHARNESS\tv1\n");

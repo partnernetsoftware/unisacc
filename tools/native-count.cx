@@ -1,0 +1,48 @@
+/* tools/native-count.cx -- judge the run records of a NATK_COUNT test kernel (see run_x86_64.S).
+ *   cx tools/native-count.cx -- COUNT.bin SELECT.tsv
+ * COUNT.bin: 32-byte records {ns,nq,nrg,start: int32; entries,steps: int64}, one per core_run of a network model.
+ * SELECT.tsv: exec/facts/native-select.tsv (rows ns nq pct cap). Output: one row per distinct model:
+ *   model ns nq nrg start runs entries steps registered(yes/no) verdict
+ * Verdict ENTERED when a registered model had entries > 0, NOT-ENTERED when it had none (translation silently inactive).
+ * Exit 0 only when every SELECT row was seen in the records AND entered; 1 otherwise; 2 on malformed input.
+ * A model that is registered but never run by the chosen workload is reported MISSING (exit 1): the workload must cover it. */
+#pragma unisa use text.text
+
+typedef struct { int ns, nq, nrg, start; long long runs, entries, steps; } Rec;
+static Rec rec[256];
+static int nrec;
+
+int main(int argc, char **argv) {
+    size_t n, at = 0; unsigned char *t; char *s, *e, *c; int i, bad = 0;
+    int sel[64][2], nsel = 0;
+    if (argc != 3) { fprintf(stderr, "usage: native-count.cx COUNT.bin SELECT.tsv\n"); return 2; }
+    t = (unsigned char *)cx_read(argv[1], &n);
+    if (!t || n % 32) { fprintf(stderr, "native-count: unreadable or truncated %s\n", argv[1]); return 2; }
+    for (; at < n; at += 32) {
+        int h[4]; long long v[2]; int k;
+        memcpy(h, t + at, 16); memcpy(v, t + at + 16, 16);
+        for (k = 0; k < nrec; k++) if (rec[k].ns == h[0] && rec[k].nq == h[1] && rec[k].nrg == h[2] && rec[k].start == h[3]) break;
+        if (k == nrec) { if (nrec == 256) { fprintf(stderr, "native-count: too many models\n"); return 2; } rec[k].ns = h[0]; rec[k].nq = h[1]; rec[k].nrg = h[2]; rec[k].start = h[3]; nrec++; }
+        rec[k].runs++; rec[k].entries += v[0]; rec[k].steps += v[1];
+    }
+    s = cx_read(argv[2], &n);
+    if (!s) { fprintf(stderr, "native-count: cannot read %s\n", argv[2]); return 2; }
+    e = s + n; c = s;
+    while (c < e) {
+        char *eol = c; int a, b, pc;
+        while (eol < e && *eol != '\n') eol++;
+        if (*c != '#' && sscanf(c, "%d %d %d", &a, &b, &pc) >= 3) { if (nsel == 64) return 2; sel[nsel][0] = a; sel[nsel][1] = b; nsel++; }
+        c = eol + 1;
+    }
+    for (i = 0; i < nrec; i++) {
+        int j, reg = 0; for (j = 0; j < nsel; j++) if (sel[j][0] == rec[i].ns && sel[j][1] == rec[i].nq) reg = 1;
+        printf("model\t%d\t%d\t%d\t%d\truns=%lld\tentries=%lld\tsteps=%lld\tregistered=%s\t%s\n", rec[i].ns, rec[i].nq, rec[i].nrg, rec[i].start, rec[i].runs, rec[i].entries, rec[i].steps, reg ? "yes" : "no", !reg ? "n/a" : rec[i].entries > 0 ? "ENTERED" : "NOT-ENTERED");
+        if (reg && rec[i].entries <= 0) bad++;
+    }
+    for (i = 0; i < nsel; i++) {
+        int j, seen = 0; for (j = 0; j < nrec; j++) if (rec[j].ns == sel[i][0] && rec[j].nq == sel[i][1]) seen = 1;
+        if (!seen) { printf("model\t%d\t%d\tMISSING\n", sel[i][0], sel[i][1]); bad++; }
+    }
+    printf("NATIVE_COUNT\tmodels=%d\tselected=%d\t%s\n", nrec, nsel, bad ? "FAIL" : "PASS");
+    return bad ? 1 : 0;
+}

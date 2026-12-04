@@ -8,8 +8,8 @@
  *       and 5 preserved legacy aliases (MAXISPL, ENUM_LIMIT, SBB, POSSPAN, STRUCT_LIMIT);
  *   (3) mutating a value in k2-caps.tsv (ERR_TEXT_MAX 283 -> 280) is caught by --check (rc=1);
  *   (4) mutating k2-caps-consts.tsv is caught by --check (DIFF, rc=1);
- *   (5) mutating secondary audited consumer sites (exec/pp/directive-body-byte.tsv:46 and
- *       exec/enc/armobject-result.tsv:35) in a scratch root is caught by --check (rc=1).
+ *   (5) mutating secondary audited consumer sites is caught by --check (rc=1);
+ *   (6) moving a keyed row is allowed, but missing or duplicate keys are refused.
  */
 #pragma unisa use sys.fs
 #pragma unisa use sys.io
@@ -17,6 +17,7 @@
 #pragma unisa use sys.proc
 #pragma unisa use text.text
 #pragma unisa use mem.heap
+#pragma cx use mem.bytes
 #pragma unisa use cxlib.procrun
 
 static int assertions, failed;
@@ -117,7 +118,7 @@ int main(void) {
         ck(rc == 1 && has(out, "DIFF"), "drifted k2-caps-consts.tsv is rejected by --check");
     }
 
-    /* (5) mutating secondary consumer sites (directive-body-byte.tsv:46 and armobject-result.tsv:35) must fail --check */
+    /* (5) Secondary consumer sites and keyed front-end rows. */
     {
         static const char *dirs[] = {
             "exec/pp", "exec/parse2", "exec/enc", "exec", "exec/facts"
@@ -172,13 +173,46 @@ int main(void) {
             ck(h2 >= 0, "IN62 4000 guard line present in scratch directive-body-byte.tsv");
             if (sb && h2 >= 0) {
                 long voff = h2 + tx_find(sb + h2, 64, "4000]", 5);
-                sb[voff + 3] = '1'; /* 4000 -> 4001 on secondary site line 46 */
+                sb[voff + 3] = '1'; /* 4000 -> 4001 on the secondary site */
                 cx_write(p_pp, sb, sn);
                 rc = pr_run_merged(vr, 30, out, (int)sizeof out, &cut);
-                ck(rc == 1 && has(out, "INCLUDE_SPLICE_MAX=4000 drift vs exec/pp/directive-body-byte.tsv:46"),
-                   "mutating secondary INCLUDE_SPLICE_MAX site (directive-body-byte.tsv:46) fails --check");
+                ck(rc == 1 && has(out, "INCLUDE_SPLICE_MAX=4000 drift vs exec/pp/directive-body-byte.tsv:@IN62/62"),
+                   "mutating secondary INCLUDE_SPLICE_MAX site (IN62/62) fails --check");
                 mm_free(sb);
             }
+            copy_file("exec/pp/directive-body-byte.tsv", p_pp);
+
+            static const char moved[] = "# unrelated row insertion\n";
+            static const char duplicate[] = "\nINCH.bs\t10\tINCH.splice\t[]\n";
+            static const char key[] = "INCH.bs\t10\t";
+            static const char refusal[] = "CONTINUATION_MAX source exec/pp/directive-body-byte.tsv:@INCH.bs/10 missing, ambiguous or unreadable";
+            sb = (char *)cx_read(p_pp, &sn);
+            long space = (long)sn + sizeof moved + sizeof duplicate;
+            char *variant = sb ? (char *)mm_alloc(space) : 0;
+            long key_at = sb ? tx_find(sb, (long)sn, key, sizeof key - 1) : -1;
+            int variants_ready = variant && key_at >= 0;
+            ck(variants_ready, "continuation row is available for key probes");
+            if (variants_ready) {
+                long prefix = sizeof moved - 1;
+                int wrote = !mm_copy(variant, space, moved, prefix) &&
+                            !mm_copy(variant + prefix, space - prefix, sb, sn) &&
+                            !cx_write(p_pp, variant, sn + prefix);
+                rc = wrote ? pr_run_merged(vr, 30, out, (int)sizeof out, &cut) : -1;
+                ck(rc == 0 && has(out, "K2_CAPS_GEN\tSAME\tcaps=17\taliases=5\tsites=19"),
+                   "inserting a row before keyed guards preserves the checks");
+                long tail = sizeof duplicate - 1;
+                wrote = !mm_copy(variant, space, sb, sn) &&
+                        !mm_copy(variant + sn, space - sn, duplicate, tail) &&
+                        !cx_write(p_pp, variant, sn + tail);
+                rc = wrote ? pr_run_merged(vr, 30, out, (int)sizeof out, &cut) : -1;
+                ck(rc == 1 && has(out, refusal), "duplicate continuation key is refused");
+                variant[key_at] = 'X';
+                wrote = !cx_write(p_pp, variant, sn);
+                rc = wrote ? pr_run_merged(vr, 30, out, (int)sizeof out, &cut) : -1;
+                ck(rc == 1 && has(out, refusal), "missing continuation key is refused");
+            }
+            mm_free(variant);
+            mm_free(sb);
             copy_file("exec/pp/directive-body-byte.tsv", p_pp);
 
             cx_fmt(p_arm, sizeof p_arm, "%s/exec/enc/armobject-result.tsv", sroot);

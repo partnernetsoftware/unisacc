@@ -1,12 +1,15 @@
 /* tests/run-batch-identity.cx -- tests/run-batch.cx takes a linked material and a dev-product candidate only with
  * a checked identity, and refuses every weaker form by name.
  *
- *   cx tests/run-batch-identity.cx -- WORK [RUN_BATCH_CX]
+ *   cx tests/run-batch-identity.cx -- WORK [--affected-tool ELF | RUN_BATCH_CX]
  *
  * A private root (a copy of the installed product, a three-row tests/batches.tsv, fixture programs) is run through
  * the real tests/run-batch.cx (or RUN_BATCH_CX, used to show the controls fail on the runner before the change):
  *   link-to-file      material given as a link to a regular file         -> PASS, target sha recorded
  *   plain-file        material given as a regular file (old contract)    -> PASS
+ *   pinned-file       regular file matching its preparation sha         -> PASS
+ *   pinned-stale      changed bytes before intake                      -> rc 2 REFUSE material sha256 mismatch
+ *   pinned-tamper     the batch rewrites the pinned regular file        -> rc 2 REFUSE material identity changed
  *   dangling          link to nothing                                    -> rc 2 REFUSE material link dangling
  *   link-to-dir       link to a directory                                -> rc 2 REFUSE material link target kind
  *   link-to-fifo      link to a special file                             -> rc 2 REFUSE material link target kind
@@ -28,6 +31,7 @@
 #pragma unisa use mem.heap
 
 static char root[4096], work[4400], rr[4600], com[4400], bound[4400], runb[4400], dev[4800], tbase[4400];
+static const char *affected_tool;
 static int assertions, failures;
 
 static void die(const char *s) { sy_eprintf("run-batch-identity: REFUSE %s\n", s); sy_exit(2); }
@@ -77,9 +81,15 @@ static void launcher(const char *extra) {
 static void affected_refuses_changed_member(void) {
     const char *ids[]={"globspan","ckassert"}; char why[512];
     for(int i=0;i<2;i++){
-        char *v[]={"sh",com,"tools/affected.cx","--","--ids",(char *)ids[i],"--run","-j","1","--candidate",dev,0};
+        char *v[15]; int ac = 0;
+        if (affected_tool) v[ac++] = (char *)affected_tool;
+        else { v[ac++] = "sh"; v[ac++] = com; v[ac++] = "tools/affected.cx"; v[ac++] = "--"; }
+        v[ac++] = "--ids"; v[ac++] = (char *)ids[i]; v[ac++] = "--run";
+        v[ac++] = "-j"; v[ac++] = "1"; v[ac++] = "--candidate"; v[ac++] = dev; v[ac] = 0;
+        /* A malformed candidate must be refused without building a kit. */
+        char *env[] = {"UNISACC_TLIB_PREP=0",0};
         np_result r={0};
-        if(np_run(v,root,0,40,&r,why,sizeof why))die(why);
+        if(np_run(v,root,env,40,&r,why,sizeof why))die(why);
         char prefix[128],reason[5200],label[128];
         if(cx_fmt(prefix,sizeof prefix,"RUN_REFUSED\t%s\trc=2\t",ids[i]) ||
            cx_fmt(reason,sizeof reason,"reason=run-batch: REFUSE candidate members pkg=%s/pkg-hdr.bin:sha-mismatch",dev) ||
@@ -87,7 +97,7 @@ static void affected_refuses_changed_member(void) {
         long n=r.outn, at=r.out?tx_find(r.out,n,prefix,strlen(prefix)):-1;
         long len=at<0?0:tx_chr(r.out+at,n-at,'\n');
         int ok = (r.rc==1 && len>0 && tx_find(r.out+at,len,reason,strlen(reason))>=0 &&
-                  !has(r.out,r.outn,"status=PASS"));
+                  has(r.out,r.outn,"kit_use=skipped") && !has(r.out,r.outn,"status=PASS"));
         if(!ok && r.out && r.outn>0) fwrite(r.out,1,r.outn,stderr);
         ck(ok,label);
         np_free(&r);
@@ -146,7 +156,12 @@ static void material_capacity_cases(void) {
 int main(int argc, char **argv) {
     char p[4800], q[4800], m[4900]; np_result r;
     if (sy_cwd(root, sizeof root) < 0) die("cwd");
-    if (argc < 2 || argv[1][0] != '/') die("usage: run-batch-identity.cx ABS_WORK [RUN_BATCH_CX]");
+    if (argc < 2 || argv[1][0] != '/') die("usage: run-batch-identity.cx ABS_WORK [--affected-tool ELF | RUN_BATCH_CX]");
+    if (argc == 4 && tx_eqz(argv[2], "--affected-tool")) {
+        affected_tool = argv[3];
+        if (affected_tool[0] != '/' || access(affected_tool,X_OK)) die("prepared affected tool");
+        argc = 2;
+    }
     if (cx_fmt(work, sizeof work, "%s", argv[1]) || cx_fmt(com, sizeof com, "%s/unisacc.com", root) || cx_fmt(bound, sizeof bound, "%s/tools/bound", root)) die("paths");
     if (cx_fmt(runb, sizeof runb, "%s", argc > 2 ? argv[2] : "")) die("runner");
     if (!runb[0] && cx_fmt(runb, sizeof runb, "%s/tests/run-batch.cx", root)) die("runner");
@@ -190,6 +205,16 @@ int main(int argc, char **argv) {
         if (cx_fmt(m, sizeof m, "m=%s", a)) die("m"); refused(batch(0, "readm", m), "REFUSE material link loop", "two-hop-loop-refused"); }
     at(p, sizeof p, "fx/victim"); put(p, "victim\n"); at(q, sizeof q, "fx/linkvictim"); if (symlink(p, q)) die("linkvictim");
     if (cx_fmt(m, sizeof m, "m=%s", q)) die("m"); refused(batch(0, "tamper", m), "REFUSE material identity changed", "link-target-tampered-refused");
+    {   char h[65];
+        at(p, sizeof p, "fx/prepared-tool"); put(p, "prepared\n"); if (chmod(p, 0700)) die("prepared tool");
+        file_sha(p, h);
+        if (cx_fmt(m, sizeof m, "m@%s=%s", h, p)) die("m pin");
+        passed(batch(0, "readm", m), "pinned-regular-file-passes");
+        put(p, "replaced\n");
+        refused(batch(0, "readm", m), "REFUSE material sha256 mismatch", "stale-regular-file-refused");
+        put(p, "prepared\n");
+        refused(batch(0, "tamper", m), "REFUSE material identity changed", "pinned-file-tampered-refused");
+    }
 
     /* dev-product candidate */
     if (cx_fmt(dev, sizeof dev, "%s/dev", work) || mkdir(dev, 0700)) die("dev");

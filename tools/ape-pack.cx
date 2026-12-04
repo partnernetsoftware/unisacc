@@ -297,10 +297,50 @@ static const char ape_publish[] =
     " case $? in 0) fresh=1;; 2) private_payload; return $?;; 3) :;;\n"
     "  4) d=$stage; t=\"$d/$leaf\"; isolated=1; arm_private;; *) return 1;; esac\n"
     "}\n";
+/* Linux hot path with at most one fork (stat) and no exec of the shell before the cached payload.
+   The slow path below writes $d/.fast-KEY = "BOOT_ID" (KEY is one of the two Linux keys compiled into
+   THIS launcher) after prepare_payload proved the entry, on a non-isolated run on Linux. The hot path
+   considers only the markers named with this launcher's own keys, so two builds sharing a cache dir
+   never read each other's marker; it declines unless exactly one such marker is an owned regular
+   non-symlink file holding this boot's id (a stale boot id or two matching keys goes to the full
+   dispatcher), and the payload is an owned, non-symlink, regular, executable file whose byte size
+   (stat -c "%a %s" on the cache dir and the payload: the dir must be mode 700, the size the same fact the slow path's cache_extent checks) equals the size compiled in for
+   that key. Truncation, appended bytes and old-mtime rewrites change the size and so are refused
+   exactly as before, whatever the timestamps. A cache dir that is not mode 700 goes to the slow path, which repairs it. Not repeated here: the
+   stage sweep, and detection of a same-size in-place content swap (the slow path does not detect
+   that either). Any doubt falls through to the full dispatcher unchanged. */
+static const char ape_fast_a[] =
+    "if [ -n \"$d\" ] && [ ! -L \"$d\" ] && [ -d \"$d\" ] && [ -O \"$d\" ]; then\n"
+    " IFS= read -r fb </proc/sys/kernel/random/boot_id 2>/dev/null; fq=; fc=0\n"
+    " if [ -n \"$fb\" ]; then for fe in %s:%ld %s:%ld; do\n"
+    "  fk=${fe%%:*}; fm=\"$d/.fast-$fk\"; fw=\n"
+    "  if [ ! -L \"$fm\" ] && [ -f \"$fm\" ] && [ -O \"$fm\" ]; then IFS= read -r fw <\"$fm\" 2>/dev/null; if [ \"$fw\" = \"$fb\" ]; then fq=$fk; fz=${fe#*:}; fc=$((fc+1)); fi; fi\n"
+    " done; fi\n"
+    " if [ \"$fc\" = 1 ]; then\n"
+    "  t=\"$d/%s-$fq\"\n"
+    "  if [ ! -L \"$t\" ] && [ -f \"$t\" ] && [ -O \"$t\" ] && [ -x \"$t\" ] && fs=$(stat -c '%%a %%s' \"$d\" \"$t\" 2>/dev/null) && [ \"${fs%%%% *}\" = 700 ] && [ \"${fs##* }\" = \"$fz\" ]; then\n"
+    "   fok=1\n";
+static const char ape_fast_lim[] =
+    "   fok=0; while IFS= read -r fl; do case $fl in \"Max address space\"*)\n"
+    "    fl=${fl#\"Max address space\"}; fl=${fl#\"${fl%%%%[! ]*}\"}; fl=${fl%%%% *}\n"
+    "    case $fl in unlimited) fok=1;; *[!0-9]*) ;; *) [ \"$fl\" -ge %ld ] && fok=1;; esac; break;; esac; done </proc/self/limits 2>/dev/null\n";
+static const char ape_fast_z[] =
+    "   if [ \"$fok\" = 1 ]; then %s%sexec \"$t\" \"$@\"; fi\n"
+    "  fi\n"
+    " fi\n"
+    "fi\n";
+static const char ape_fast_mark[] =
+    "if [ \"$isolated\" = 0 ]; then case $u in Linux*) IFS= read -r fb </proc/sys/kernel/random/boot_id 2>/dev/null && printf '%s\\n' \"$fb\" >\"$d/.fast-$k\" 2>/dev/null;; esac; fi\n";
 /* Opt-in native policy. The shell only extracts/dispatches; retention is CX. */
 static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
     char b[8192];int at=0;
-    at+=snprintf(b+at,sizeof b-at,"umask 077\nu=$(eval 'printf \"%%s\" \"${BASH_VERSINFO[5]}\"' 2>/dev/null) || u=\ncase \"$u\" in arm64-apple-darwin*) u=Darwinarm64;; x86_64-apple-darwin*) u=Darwinx86_64;; *) u=$(uname -sm); u=${u%% *}${u#* };; esac\nh=0\ncase \"$u\" in\n");
+    at+=snprintf(b+at,sizeof b-at,"umask 077\ncase \"$XDG_CACHE_HOME\" in /*) d=\"$XDG_CACHE_HOME/%s\";; *) case \"$HOME\" in /*) d=\"$HOME/.cache/%s\";; *) d=;; esac;; esac\n",ape_tool,ape_tool);
+    if(embedded){
+        at+=snprintf(b+at,sizeof b-at,ape_fast_a,key[0],payload_size[0],key[1],payload_size[1],ape_tool);
+        if(ape_need)at+=snprintf(b+at,sizeof b-at,ape_fast_lim,ape_need*1024L);
+        at+=snprintf(b+at,sizeof b-at,ape_fast_z,ape_launch_env,"unset UNISACC_APE_PRIVATE; ");
+    }
+    at+=snprintf(b+at,sizeof b-at,"u=$(eval 'printf \"%%s\" \"${BASH_VERSINFO[5]}\"' 2>/dev/null) || u=\ncase \"$u\" in arm64-apple-darwin*) u=Darwinarm64;; x86_64-apple-darwin*) u=Darwinx86_64;; *) u=$(uname -sm); u=${u%% *}${u#* };; esac\nh=0\ncase \"$u\" in\n");
     const char *names[4]={"Linuxx86_64","Linuxaarch64|Linuxarm64","Darwinx86_64","Darwinarm64"};
     for(int i=0;i<4;i++){
         at+=snprintf(b+at,sizeof b-at,"%s) o=%ld n=%ld k=%s",names[i],off[i],len[i],key[i]);
@@ -313,12 +353,11 @@ static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
     for(int i=0;i<2;i++)at+=snprintf(b+at,sizeof b-at,"%s) mr=%ld;;\n",manager_key[i],manager_size[i]);
     at+=snprintf(b+at,sizeof b-at,
       "esac\nisolated=0\n"
-      "case \"$XDG_CACHE_HOME\" in /*) d=\"$XDG_CACHE_HOME/%s\";; *) case \"$HOME\" in /*) d=\"$HOME/.cache/%s\";; *) d=;; esac;; esac\n"
       "if [ -n \"$d\" ] && [ ! -d \"$d\" ]; then mkdir -m 700 -p \"$d\" 2>/dev/null; fi\n"
       "if [ -z \"$d\" ] || [ -L \"$d\" ] || [ ! -d \"$d\" ] || [ ! -O \"$d\" ] || [ ! -w \"$d\" ]; then isolated=1\n"
       "elif [ \"$h\" != 0 ] && [ ! -L \"$d/.managers\" ] && [ -d \"$d/.managers\" ] && [ -O \"$d/.managers\" ]; then chmod 700 \"$d\" \"$d/.managers\" || exit 1; else chmod 700 \"$d\" || exit 1; fi\n"
       "t=\"$d/%s-$k\"\n%s"
-      "prepare_payload || exit 1\n"
+      "prepare_payload || exit 1\n%s"
       "if [ \"$h\" != 0 ] && [ \"$isolated\" = 0 ]; then\n"
       " manager_ready() {\n"
       "  c=\"$d/.managers\"\n"
@@ -333,7 +372,7 @@ static void managed_script(Buf *s,long off[5],long len[5],char key[5][17]) {
       " hot() { [ \"$fresh\" = 0 ] && manager_ready && \"$m\" --touch \"$s\" \"$d\" %s \"$k\" %ld \"$$\" >/dev/null 2>&1; }\n"
       " if hot || manager; then :; else\n"
       "  private_payload || exit 1\n"
-      " fi\nfi\n",ape_tool,ape_tool,ape_tool,ape_publish,ape_tool,cache_keep,ape_tool,cache_keep);
+      " fi\nfi\n",ape_tool,ape_publish,embedded?ape_fast_mark:"",ape_tool,cache_keep,ape_tool,cache_keep);
     if(ape_need)at+=snprintf(b+at,sizeof b-at,"lim=$(ulimit -v 2>/dev/null || true)\ncase $lim in ''|unlimited) ;; *) [ \"$lim\" -lt %ld ] && { echo \"run: out of memory\" >&2; exit 2; };; esac\n",ape_need);
     at+=snprintf(b+at,sizeof b-at,"%s",embedded?ape_launch_env:ape_clear_env);
     at+=snprintf(b+at,sizeof b-at,"if [ \"$isolated\" = 1 ]; then run_private \"$@\"; exit $?; fi\nunset UNISACC_APE_PRIVATE\nexec \"$t\" \"$@\"\n");

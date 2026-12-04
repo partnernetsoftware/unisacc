@@ -1,0 +1,61 @@
+#pragma cx module resident_model
+#pragma cx use model_decode
+#pragma cx use model_lifetime
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+/* One active borrow at a time. After unload, the two most recently used
+   decodes stay resident for the next unit's e1/e2 loads. */
+#define RESIDENT_MAX_RAW 300000
+static struct ResidentSlot {
+    unsigned char *raw;
+    int length;
+    CxModel model;
+} slots[2];
+static int newest;
+static CxDecode transient;
+
+static void *allocate(void *p, size_t n) { return p ? mm_grow(p, n) : mm_alloc(n); }
+
+void cxrm_unload(void) {
+    if (transient.model.loaded) cxml_release(&transient.model, mm_free);
+}
+
+/* The model is borrowed until unload or the next load. The raw input remains caller-owned. */
+int cxrm_load(const unsigned char *raw, int length, const CxModel **out, const char **why) {
+    int k;
+    cxrm_unload();
+    *out = 0;
+    *why = 0;
+    for (k = 0; k < 2; k++) {
+        struct ResidentSlot *s = &slots[k];
+        if (s->raw && s->length == length && mm_same(s->raw, raw, length)) {
+            newest = k;
+            *out = &s->model;
+            return 0;
+        }
+    }
+    transient.allocate = allocate;
+    transient.release = mm_free;
+    if (cxmd_decode(&transient, raw, length)) {
+        *why = transient.why;
+        return 1;
+    }
+    *out = &transient.model;
+    if (length <= RESIDENT_MAX_RAW) {
+        unsigned char *copy = mm_alloc(length);
+        if (copy && !mm_copy(copy, length, raw, length)) {
+            struct ResidentSlot *victim = &slots[1 - newest];
+            if (victim->raw) {
+                cxml_release(&victim->model, mm_free);
+                mm_free(victim->raw);
+            }
+            victim->raw = copy;
+            victim->length = length;
+            cxmd_take(&transient, &victim->model);
+            newest = 1 - newest;
+            *out = &victim->model;
+        } else mm_free(copy);
+    }
+    return 0;
+}

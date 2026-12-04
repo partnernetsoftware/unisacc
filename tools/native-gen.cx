@@ -1,0 +1,496 @@
+/* tools/native-gen.cx -- translate decoded network models to x86_64 assembler text.
+ *   cx tools/native-gen.cx -- EXPLODED_DIR SELECT.tsv HOT.tsv > native_x86_64.inc
+ *   cx tools/native-gen.cx -- --list EXPLODED_DIR
+ *   cx tools/native-gen.cx -- EXPLODED_DIR SELECT.tsv HOT.tsv OUTDIR --dry [TEST.tsv]
+ *     --dry writes nothing and reports per model the translated state count, the share of the training visits and the text
+ *     bytes; with TEST.tsv (an independent native-profile table, 6 columns, never the training table) it also reports the
+ *     share of the test visits that the chosen states cover. This is how the select table is sized against speed.
+ * EXPLODED_DIR is what tools/p3-explode.cx writes. SELECT.tsv rows: ns nq pct (percent of states, hottest first,
+ * by the visit counts of HOT.tsv rows: ns nq state visits; pct 100 translates every state).
+ * The output is deterministic text for exec/c/asm/run_x86_64.S; the product's own assembler turns it into code.
+ * A translated model is selected at run time by (ns,nq,nrg,start) and a 128-bit hash of exactly the data the
+ * translated states read (nat_hash below and Lnat_find in run_x86_64.S). */
+#pragma unisa use runtime.model_decode
+#pragma unisa use runtime.model_lifetime
+#pragma unisa use runtime.codec
+#pragma unisa use text.text
+#pragma unisa use mem.bytes
+#pragma cx use mem.heap
+#pragma unisa use runtime.model_number
+#pragma cx use cxlib.nativeshared
+
+static void die(const char *s) { fprintf(stderr, "native-gen: %s\n", s); exit(2); }
+static CxCodecCrc crc;
+
+static char raw_sha[65];   /* sha256 of the raw (decoded-from-member) bytes of the model load_model returned last */
+static int load_model(const char *dir, int want, CxDecode *d) {
+    char man[4400], line[9000], path[4400];
+    int count = 0;
+    FILE *f;
+    if (cx_fmt(man, sizeof man, "%s/manifest.tsv", dir)) die("path");
+    f = fopen(man, "rb"); if (!f) die("manifest");
+    while (fgets(line, sizeof line, f)) {
+        long raw = 0, stored = 0; int codec; unsigned sum; char rel[512];
+        if (strncmp(line, "model\tM ", 8)) continue;
+        if (count++ != want) continue;
+        if (sscanf(line + 8, "%ld %ld %d %u\t%511[^\t]", &stored, &raw, &codec, &sum, rel) != 5 || raw <= 0 || stored <= 0) die("manifest model row");
+        if (cx_fmt(path, sizeof path, "%s/%s", dir, rel)) die("path");
+        {   size_t n; unsigned char *z = (unsigned char *)cx_read(path, &n), *u;
+            if (!z || n != (size_t)stored) die("member read");
+            u = malloc((size_t)raw); if (!u) die("out of memory");
+            if (!codec) { uint32_t a; if (cxcodec_crc(&crc, (const char *)z, raw, &a) || a != sum) die("raw model crc"); if (mm_copy(u, raw, z, (long)n)) die("model copy"); }
+            else if (cxcodec_inflate(u, (unsigned long)raw, z, (unsigned long)n)) die("inflate");
+            free(z);
+            cx_sha256_hex(u, (size_t)raw, raw_sha);
+            d->allocate = ns_heap; d->release = mm_free;
+            if (cxmd_decode(d, u, raw)) die("decode");
+            free(u);
+        }
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
+/* ---- the 128-bit hash shared with Lnat_find: two lanes over 32-bit values ---- */
+static uint64_t h1, h2;
+#define K1 0x9E3779B97F4A7C15ULL
+#define K2 0xD6E8FEB86659FD93ULL
+#define S1 0x243F6A8885A308D3ULL
+#define S2 0x13198A2E03707344ULL
+static void mix(uint32_t v) {
+    h1 = (h1 ^ v) * K1; h1 ^= h1 >> 32;
+    h2 = (h2 + v) * K2; h2 ^= h2 >> 29;
+}
+static const int ARITY[57] = {0,1,1,2,2,4,4,2,2,1,3,3,1,1,0,0,1,1,2,0,0,1,2,2,3,0,1,1,1,1,0,3,3,1,1,2,0,0,1,2,1,1,1,1,2,1,1,1,0,0,1,4,4,2,2,1,2};
+
+static const CxModel *M;
+static int ns, nq;
+static int *xlate;          /* per state: 1 when translated */
+static int *seqused;        /* per sequence: 1 when an edge of a translated state runs it */
+
+/* core_transition for one (state,key) in the asm engine's order; 1 for a plain valid edge, else 0 (interpreter decides). */
+static int resolve(int q, int key, int *nx, int *sq) {
+    if (M->retok[q] && key >= 0 && key < ns && M->retok[q][key]) {
+        if (M->rets[q] < 0 || M->rets[q] >= nq) return 0;
+        *nx = key; *sq = M->rets[q]; return 1;
+    }
+    if (key < M->nlo[q] || key > M->nhi[q]) return 0;
+    {   long long n = M->bn[q], s = M->bq[q]; int cut = 0, end = M->rowc[q], j; const int *k = M->rowk[q];
+        while (cut < end) { int mid = (cut + end) >> 1; if (key >= k[mid]) cut = mid + 1; else end = mid; }
+        for (j = 0; j < cut; j++) { n += M->rown[q][j]; s += M->rowq[q][j]; }
+        if (n < 0 || n >= ns || s < 0 || s >= nq) return 0;
+        *nx = (int)n; *sq = (int)s;
+    }
+    return 1;
+}
+static int kmax_of(int q) { return M->smode[q] == 1 ? (ns - 1 > 256 ? ns - 1 : 256) : 256; }
+
+static void hash_model(void) {
+    int q, j, sq, k;
+    h1 = S1; h2 = S2;
+    mix((uint32_t)ns); mix((uint32_t)nq); mix((uint32_t)M->nrg); mix((uint32_t)M->start); mix((uint32_t)M->isnet);
+    for (q = 0; q < ns; q++) if (xlate[q]) {
+        mix((uint32_t)q);
+        mix((uint32_t)M->smode[q]); mix((uint32_t)M->rowc[q]); mix((uint32_t)M->nlo[q]); mix((uint32_t)M->nhi[q]);
+        mix((uint32_t)M->bn[q]); mix((uint32_t)M->bq[q]); mix((uint32_t)M->rets[q]);
+        if (!M->retok[q]) mix(0);
+        else { mix(1); for (j = 0; j < ns; j++) if (M->retok[q][j]) mix((uint32_t)(j + 1)); mix(0xFFFFFFFFu); }
+        for (j = 0; j < M->rowc[q]; j++) mix((uint32_t)M->rowk[q][j]);
+        for (j = 0; j < M->rowc[q]; j++) mix((uint32_t)M->rown[q][j]);
+        for (j = 0; j < M->rowc[q]; j++) mix((uint32_t)M->rowq[q][j]);
+    }
+    for (sq = 0; sq < nq; sq++) if (seqused[sq]) {
+        const int64_t *p = M->qa + M->qoff[sq];
+        mix((uint32_t)sq); mix((uint32_t)M->qoff[sq]); mix((uint32_t)M->qlen[sq]);
+        for (k = 0; k < M->qlen[sq]; k++) {
+            int op = (int)p[0], w;
+            for (w = 0; w <= ARITY[op]; w++) { mix((uint32_t)(uint64_t)p[w]); mix((uint32_t)((uint64_t)p[w] >> 32)); }
+            p += 1 + ARITY[op];
+        }
+    }
+}
+
+/* ---- emission ---- */
+static int mi;              /* model ordinal in this output */
+static long n_inline, n_call, n_states, n_edges, n_slow;
+static long opcount[64], opslow[64];
+static FILE *out;
+static long *wcount;
+#define P(...) (wcount[0] += fprintf(out, __VA_ARGS__))
+static void lab(int q) { P("Nk%d_%d", mi, q); }
+static int fits32(int64_t v) { return v >= -2147483648LL && v <= 2147483647LL; }
+static int uid; static int prof, eglob;
+static void addimm(long long v) { if (fits32(v)) P(" addq $%lld,%%rsi\n", v); else P(" movabsq $%lld,%%rax\n addq %%rax,%%rsi\n", v); }
+
+static long long ldst = -1, ldin = -1;
+static void ld(const char *reg, long long slot) { if (ldin == slot && slot >= 0) P(" movq %%rax,%%%s\n", reg); else P(" movq %lld(%%r15),%%%s\n", 8 * slot, reg); }
+static void emit_seq(int sq) {
+    const int64_t *a = M->qa + M->qoff[sq];
+    int k = 0, n = M->qlen[sq];
+    ldst = -1;
+    while (k < n) {
+        int op = (int)a[0];
+        long long A1 = (long long)a[1], A2 = (long long)a[2], A3 = (long long)a[3], A4 = (long long)a[4];
+        opcount[op]++; ldin = ldst; ldst = -1;
+        switch (op) {
+        case 0: { int c = 0; while (k < n && (int)a[0] == 0) { c++; k++; a += 1; } n_inline += c; opcount[0] += c - 1;
+                  if (c == 1) P(" incq %%rbx\n"); else P(" addq $%d,%%rbx\n", c); continue; }
+        case 1: P(" movq %%rbx,%lld(%%r15)\n", 8 * A1); n_inline++; break;
+        case 2: ld("rbx", A1); n_inline++; break;
+        case 3: if (fits32(a[2])) P(" movq $%lld,%lld(%%r15)\n", A2, 8 * A1);
+                else P(" movabsq $%lld,%%rax\n movq %%rax,%lld(%%r15)\n", A2, 8 * A1);
+                n_inline++; break;
+        case 4: P(" movq %lld(%%r15),%%rax\n movq %%rax,%lld(%%r15)\n", 8 * A2, 8 * A1); ldst = A1; n_inline++; break;
+        case 9: if (ldin != A1) P(" movq %lld(%%r15),%%rax\n", 8 * A1); P(" movl $256,%%ecx\n cmpq %%rcx,%%rax\n cmova %%rcx,%%rax\n movq %%rax,56(%%r12)\n"); n_inline++; break;
+        case 55: if (ldin != A1) P(" movl %lld(%%r15),%%eax\n", 8 * A1); P(" incl %%eax\n movq %%rax,%lld(%%r15)\n", 8 * A1); ldst = A1; n_inline++; break;
+        case 45: { int u = uid++; P(" xorl %%eax,%%eax\n cmpq 24(%%rbp),%%rbx\n jge Nz%d\n movq 0(%%rbp),%%rdx\n movzbl (%%rdx,%%rbx),%%eax\nNz%d:\n movq %%rax,%lld(%%r15)\n", u, u, 8 * A1); ldst = A1; n_inline++; break; }
+        case 7: case 53: case 54: {
+            const char *g = op == 54 ? "ae" : "ge", *gt = op == 54 ? "a" : "g";
+            ld("rcx", A1); ld("rdx", A2);
+            P(" xorl %%eax,%%eax\n xorl %%edi,%%edi\n cmpq %%rdx,%%rcx\n set%s %%al\n set%s %%dil\n addq %%rdi,%%rax\n movq %%rax,56(%%r12)\n", g, gt); n_inline++; break; }
+        case 8:
+            ld("rcx", A1);
+            if (fits32(a[2])) P(" movq $%lld,%%rdx\n", A2); else P(" movabsq $%lld,%%rdx\n", A2);
+            P(" xorl %%eax,%%eax\n xorl %%edi,%%edi\n cmpq %%rdx,%%rcx\n setge %%al\n setg %%dil\n addq %%rdi,%%rax\n movq %%rax,56(%%r12)\n"); n_inline++; break;
+        case 5: case 6: {
+            int aop = (int)A1; long long dst = 8 * A2, sa = 8 * A3;
+            if (aop >= 0 && aop <= 9 && aop != 3 && aop != 4) {
+                static const char *m3[8] = {"addl","subl","imull",0,0,"andl","orl","xorl"};
+                if (ldin != A3) P(" movl %lld(%%r15),%%eax\n", sa);
+                if (op == 5) {
+                    if (aop == 8 || aop == 9) P(" movl %lld(%%r15),%%ecx\n %s %%cl,%%eax\n", 8 * A4, aop == 8 ? "shll" : "sarl");
+                    else P(" %s %lld(%%r15),%%eax\n", m3[aop], 8 * A4);
+                } else {
+                    int32_t imm = (int32_t)(uint32_t)(uint64_t)a[4];
+                    if (aop == 8) P(" shll $%d,%%eax\n", imm & 31);
+                    else if (aop == 9) P(" sarl $%d,%%eax\n", imm & 31);
+                    else if (aop == 2) P(" movl $%d,%%ecx\n imull %%ecx,%%eax\n", (int)imm);
+                    else P(" %s $%d,%%eax\n", m3[aop], (int)imm);
+                }
+                P(" cltq\n movq %%rax,%lld(%%r15)\n", dst); ldst = A2; n_inline++; break;
+            }
+            P(" movl $%d,%%edi\n movq %lld(%%r15),%%rsi\n", aop, sa);
+            if (op == 5) P(" movq %lld(%%r15),%%rdx\n", 8 * A4);
+            else if (fits32(a[4])) P(" movq $%lld,%%rdx\n", A4); else P(" movabsq $%lld,%%rdx\n", A4);
+            P(" call natk_alu\n movq %%rax,%lld(%%r15)\n", dst); ldst = A2; n_call++; break; }
+        case 10: ld("rsi", A2); addimm(A3); P(" call natk_mget\n movq %%rax,%lld(%%r15)\n", 8 * A1); ldst = A1; n_inline++; break;
+        case 11: ld("rsi", A1); addimm(A2); P(" movq %lld(%%r15),%%rdx\n call natk_mset\n", 8 * A3); n_inline++; break;
+        case 12: P(" movl $%d,%%esi\n call natk_out\n", (int)A1); n_inline++; break;
+        case 13: P(" movl %lld(%%r15),%%esi\n call natk_out\n", 8 * A1); n_inline++; break;
+        case 14: P(" call natk_copy\n"); n_inline++; break;
+        case 15: P(" call natk_copyt\n"); n_inline++; break;
+        case 19: { int u = uid++; P(" movl $256,%%eax\n movl 96(%%r12),%%ecx\n testl %%ecx,%%ecx\n je Nz%d\n decl %%ecx\n movq 80(%%r12),%%rdx\n movzbl (%%rdx,%%rcx),%%eax\nNz%d:\n movq %%rax,56(%%r12)\n", u, u); n_inline++; break; }
+        case 20: { int u = uid++; P(" cmpl $0,96(%%r12)\n je Nz%d\n decl 96(%%r12)\nNz%d:\n", u, u); n_inline++; break; }
+        case 21: P(" movslq 96(%%r12),%%rax\n movq %%rax,%lld(%%r15)\n", 8 * A1); n_inline++; break;
+        case 25: P(" movl $0,96(%%r12)\n"); n_inline++; break;
+        case 26: P(" movl $%d,72(%%r12)\n", (int)A1); n_inline++; break;
+        case 27: P(" movq %lld(%%r15),%%rax\n movq %%rax,64(%%r12)\n", 8 * A1); n_inline++; break;
+        case 29: P(" movl $%d,%%esi\n call natk_push\n", (int)A1); n_inline++; break;
+        case 30: P(" call natk_pop\n"); n_inline++; break;
+        case 37: P(" movl $0,144(%%r12)\n"); n_inline++; break;
+        case 38: P(" movl $%d,%%esi\n call natk_sbout\n", (int)A1); n_inline++; break;
+        case 51: case 52: {
+            int aop = (int)A1;
+            if (aop == 0 || aop == 1 || aop == 2 || aop == 5 || aop == 6 || aop == 7 || aop == 8 || aop == 9 || aop == 14 || aop == 15) {
+                if (aop != 14 && op == 51) ld("rdx", A4);
+                if (ldin != A3) P(" movq %lld(%%r15),%%rax\n", 8 * A3);
+                if (aop == 14) P(" notq %%rax\n");
+                else {
+                    if (op == 52) { if (fits32(a[4])) P(" movq $%lld,%%rdx\n", A4); else P(" movabsq $%lld,%%rdx\n", A4); }
+                    switch (aop) {
+                    case 0: P(" addq %%rdx,%%rax\n"); break;
+                    case 1: P(" subq %%rdx,%%rax\n"); break;
+                    case 2: P(" imulq %%rdx,%%rax\n"); break;
+                    case 5: P(" andq %%rdx,%%rax\n"); break;
+                    case 6: P(" orq %%rdx,%%rax\n"); break;
+                    case 7: P(" xorq %%rdx,%%rax\n"); break;
+                    case 8: P(" movl %%edx,%%ecx\n shlq %%cl,%%rax\n"); break;
+                    case 9: P(" movl %%edx,%%ecx\n sarq %%cl,%%rax\n"); break;
+                    default: P(" movl %%edx,%%ecx\n shrq %%cl,%%rax\n"); break;
+                    }
+                }
+                P(" movq %%rax,%lld(%%r15)\n movq $0,56(%%r12)\n", 8 * A2); ldst = A2; n_inline++; break;
+            }
+            P(" movl $%lld,%%esi\n call natk_slow\n", 8LL * (long long)(a - M->qa));
+            n_slow++; opslow[op]++; break; }
+        default:
+            /* every other action runs in the existing assembly action engine, with the same operand words */
+            P(" movl $%lld,%%esi\n call natk_slow\n", 8LL * (long long)(a - M->qa));
+            n_slow++; opslow[op]++; break;
+        }
+        a += 1 + ARITY[op]; k++;
+    }
+}
+
+static long long *visits_of; static long long stat_w[16]; static long stat_n[8], stat_bytes[8];
+static int edge_direct(int e, const int *en, const int *eq) { return en[e] >= 0 && xlate[en[e]] && M->qlen[eq[e]] == 0; }
+static void jl(const char *ins, int q, int e, const int *en, const int *eq) {
+    if (ins[1] == 'm' && edge_direct(e, en, eq)) { P(" %s ", ins); lab(en[e]); P("\n"); }
+    else P(" %s Nk%d_%de%d\n", ins, mi, q, e);
+}
+static void emit_state(int q) {
+    int mode = M->smode[q], kmax = kmax_of(q), nr = 0, key, i;
+    int *re = malloc(sizeof(int) * (kmax + 2)), *rn = malloc(sizeof(int) * (kmax + 2)), *rq = malloc(sizeof(int) * (kmax + 2));
+    int *eid, ne = 0, *en, *eq, single;
+    n_states++;
+    for (key = 0; key <= kmax; key++) {
+        int nx = -1, sq = -1;
+        if (!resolve(q, key, &nx, &sq)) { nx = -1; sq = -1; }
+        if (nr && rn[nr - 1] == nx && rq[nr - 1] == sq) re[nr - 1] = key;
+        else { re[nr] = key; rn[nr] = nx; rq[nr] = sq; nr++; }
+    }
+    P(".globl "); lab(q); P("\n"); lab(q); P(":\n");
+    if (prof) { P(" NS %d\n", mi * 16384 + q); fprintf(stderr, "natp-state\t%d\t%d\t%d\t%d\n", mi, q, mode, kmax); }
+    P(" cmpq %%r13,%%r14\n jge Nk_to\n incq %%r14\n");
+    eid = malloc(sizeof(int) * (nr + 1)); en = malloc(sizeof(int) * (nr + 1)); eq = malloc(sizeof(int) * (nr + 1));
+    for (i = 0; i < nr; i++) {
+        int j; for (j = 0; j < ne; j++) if (en[j] == rn[i] && eq[j] == rq[i]) break;
+        if (j == ne) { en[ne] = rn[i]; eq[ne] = rq[i]; ne++; }
+        eid[i] = j;
+    }
+    { long long w = visits_of[q]; int dep = 0, k; for (k = 0; k < ne; k++) if (en[k] >= 0 && eq[k] >= 0) dep++; stat_w[0] += w; stat_w[mode == 0 ? 1 : mode == 1 ? 2 : 3] += w; if (ne == 1) stat_w[4] += w; if (ne == 2) stat_w[5] += w; if (ne >= 3 && ne <= 4) stat_w[6] += w; if (ne > 4) stat_w[7] += w; stat_w[8] += w * nr; stat_w[9] += w * ne; { int b = nr <= 4 ? 0 : nr <= 8 ? 1 : nr <= 16 ? 2 : nr <= 32 ? 3 : nr <= 64 ? 4 : 5; stat_w[10 + b] += w; stat_n[b]++; stat_bytes[b] += 40L * nr + 90L * ne; } (void)dep; }
+    single = (mode != 1 && ne == 1 && en[0] >= 0);
+    int lastj = -1, ii;
+    if (!single) {
+    if (mode == 0) P(" movl $256,%%edx\n cmpq 24(%%rbp),%%rbx\n jge Nk%d_%dk\n movq 0(%%rbp),%%rax\n movzbl (%%rax,%%rbx),%%edx\nNk%d_%dk:\n", mi, q, mi, q);
+    else if (mode == 1) P(" movl 160(%%r12),%%eax\n testl %%eax,%%eax\n je Nk%d_%dg\n decl %%eax\n movq 152(%%r12),%%rcx\n movl (%%rcx,%%rax,4),%%edx\n cmpl $%d,%%edx\n ja Nk%d_%dg\n", mi, q, kmax, mi, q);
+    else P(" movq 56(%%r12),%%rdx\n movl $256,%%eax\n cmpq %%rax,%%rdx\n cmova %%rax,%%rdx\n");
+    {   /* decision tree over ranges, emitted with an explicit stack; leaves jump to edge labels (empty edges jump straight to their target; the last leaf falls into its edge) */
+        int pass, lc, lastlc = -1;
+        for (pass = 0; pass < 2; pass++) { lc = 0;
+        int *sa = malloc(sizeof(int) * 3 * (2 * nr + 4)), sp = 0, lb = 0;
+        sa[sp++] = 0; sa[sp++] = nr; sa[sp++] = -1;
+        while (sp) {
+            int l = sa[--sp], b = sa[--sp], a = sa[--sp];
+            if (l >= 0 && b - a == 1) continue;   /* a single right leaf is reached by its edge label directly */
+            if (pass && l >= 0) P("Nk%d_%dt%d:\n", mi, q, l);
+            if (b - a == 1) { lc++; if (!pass) { lastj = eid[a]; lastlc = lc; } else if (lc != lastlc || edge_direct(eid[a], en, eq)) jl("jmp", q, eid[a], en, eq); continue; }
+            {   int mid = (a + b) / 2, rl = ++lb;
+                if (pass) {
+                    if (b - mid == 1) { P(" cmpl $%d,%%edx\n", re[mid - 1]); jl("jg", q, eid[mid], en, eq); }
+                    else P(" cmpl $%d,%%edx\n jg Nk%d_%dt%d\n", re[mid - 1], mi, q, rl);
+                }
+                sa[sp++] = mid; sa[sp++] = b; sa[sp++] = rl;
+                sa[sp++] = a; sa[sp++] = mid; sa[sp++] = -1;
+            }
+        }
+        free(sa);
+        }
+    }
+    }
+    for (ii = 0; ii < ne; ii++) {
+        i = (lastj >= 0 && !edge_direct(lastj, en, eq)) ? (ii == 0 ? lastj : (ii - 1 < lastj ? ii - 1 : ii)) : ii;
+        P("Nk%d_%de%d:\n", mi, q, i);
+        if (prof && en[i] >= 0) { P(" NS %d\n", 131072 + eglob); fprintf(stderr, "natp-edge\t%d\t%d\t%d\t%d\t", eglob, mi, q, en[i]); { int kk; const int64_t *aa = M->qa + M->qoff[eq[i]]; int nn = M->qlen[eq[i]]; for (kk = 0; kk < nn; kk++) { fprintf(stderr, "%d,", (int)aa[0]); aa += 1 + ARITY[(int)aa[0]]; } } fprintf(stderr, "\n"); eglob++; }
+        if (en[i] < 0) { P(" jmp Nk%d_%dg\n", mi, q); continue; }
+        n_edges++;
+        emit_seq(eq[i]);
+        if (xlate[en[i]]) { P(" jmp "); lab(en[i]); P("\n"); }
+        else P(" movl $%d,%%r15d\n jmp natk_toint\n", en[i]);
+    }
+    P("Nk%d_%dg:\n movl $%d,%%r15d\n jmp natk_gen\n", mi, q, q);
+    free(re); free(rn); free(rq); free(eid); free(en); free(eq);
+}
+
+/* Number of ranges and distinct edges of state q (the same merging emit_state does). */
+static void shape(int q, int *nrp, int *nep) {
+    int kmax = kmax_of(q), key, nr = 0, ne = 0, i, j;
+    int *rn = malloc(sizeof(int) * (kmax + 2)), *rq = malloc(sizeof(int) * (kmax + 2)), *en = malloc(sizeof(int) * (kmax + 2)), *eq = malloc(sizeof(int) * (kmax + 2));
+    for (key = 0; key <= kmax; key++) {
+        int nx = -1, sq = -1;
+        if (!resolve(q, key, &nx, &sq)) { nx = -1; sq = -1; }
+        if (nr && rn[nr - 1] == nx && rq[nr - 1] == sq) continue;
+        rn[nr] = nx; rq[nr] = sq; nr++;
+    }
+    for (i = 0; i < nr; i++) { for (j = 0; j < ne; j++) if (en[j] == rn[i] && eq[j] == rq[i]) break; if (j == ne) { en[ne] = rn[i]; eq[ne] = rq[i]; ne++; } }
+    *nrp = nr; *nep = ne;
+    free(rn); free(rq); free(en); free(eq);
+}
+typedef struct { int ns, nq, pct, cap; } Sel;
+static Sel sel[64]; static int nsel;
+typedef struct { int ns, nq, state; long long visits; } Hot;
+static Hot *hot, *thot; static long nhot, nthot;
+static int cmp_order(const void *x, const void *y) {
+    int a = *(const int *)x, b = *(const int *)y;
+    if (visits_of[a] != visits_of[b]) return visits_of[a] < visits_of[b] ? 1 : -1;
+    return a < b ? -1 : a > b;
+}
+typedef struct { int ns, nq, nrg, start, mi; uint64_t a, b; int nstates, nseqs; } Reg;
+static Reg regs[64]; static int nreg;
+#define NCHUNK 9
+#define CHUNK_LIMIT 225000L
+static FILE *idx, *chunks[NCHUNK]; static int cur, dry; static long csz[NCHUNK], isz, mtext0;
+
+int main(int argc, char **argv) {
+    int i, m;
+    if (cxcodec_crc_init(&crc)) die("crc");
+    if (argc == 3 && !strcmp(argv[1], "--list")) {
+        for (i = 0;; i++) {
+            CxDecode d = {0};
+            if (load_model(argv[2], i, &d)) break;
+            printf("model %d ns=%d nq=%d nrg=%d nqa=%d start=%d isnet=%d\n", i, d.model.ns, d.model.nq, d.model.nrg, d.model.nqa, d.model.start, d.model.isnet);
+            cxml_release(&d.model, mm_free);
+        }
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "--ids")) {   /* net identities for tools/native-inc.cx: index, shape, sha256 of the raw model bytes */
+        for (i = 0;; i++) {
+            CxDecode d = {0};
+            if (load_model(argv[2], i, &d)) break;
+            printf("id\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", i, d.model.ns, d.model.nq, d.model.nrg, d.model.start, d.model.isnet, raw_sha);
+            cxml_release(&d.model, mm_free);
+        }
+        return 0;
+    }
+    if (argc == 6 && !strcmp(argv[5], "--empty")) {   /* profile build: no translated model, interpreter only */
+        char path[4400]; int ci; FILE *g;
+        if (cx_fmt(path, sizeof path, "%s/native_x86_64.inc", argv[4])) die("path");
+        g = fopen(path, "wb"); if (!g) die("cannot create the index file");
+        fprintf(g, "/* generated by tools/native-gen.cx --empty */\n.text\nnatk_find_models:\n xorl %%eax,%%eax\n ret\n"); fclose(g);
+        for (ci = 0; ci < NCHUNK; ci++) { if (cx_fmt(path, sizeof path, "%s/native_x86_64_c%d.inc", argv[4], ci)) die("path"); g = fopen(path, "wb"); if (!g) die("cannot create a chunk file"); fprintf(g, "/* generated by tools/native-gen.cx --empty */\n.text\n"); fclose(g); }
+        return 0;
+    }
+    if (argc == 6 && !strcmp(argv[5], "--prof")) prof = 1;
+    else if (argc == 6 && !strcmp(argv[5], "--dry")) dry = 1;
+    else if (argc == 7 && !strcmp(argv[5], "--dry")) {   /* dry run that also reports the share of an independent test table's visits the chosen states cover */
+        size_t n; char *t = cx_read(argv[6], &n), *c, *e; long cap = 0;
+        if (!t) die("test table");
+        dry = 1; e = t + n; c = t;
+        while (c < e) {
+            char *eol = c; int a, b, s, h2_, h3_; long long v;
+            while (eol < e && *eol != '\n') eol++;
+            if (*c != '#' && sscanf(c, "%d %d %d %d %d %lld", &a, &b, &h2_, &h3_, &s, &v) == 6) {
+                if (nthot == cap) { cap = cap ? cap * 2 : 1024; thot = realloc(thot, sizeof(Hot) * cap); if (!thot) die("memory"); }
+                thot[nthot].ns = a; thot[nthot].nq = b; thot[nthot].state = s; thot[nthot].visits = v; nthot++;
+            }
+            c = eol + 1;
+        }
+    }
+    else if (argc != 5) die("usage: EXPLODED_DIR SELECT.tsv HOT.tsv OUTDIR [--dry [TEST.tsv]] | --list EXPLODED_DIR");
+    {
+        size_t n; char *t = cx_read(argv[2], &n), *c, *e;
+        if (!t) die("select table");
+        e = t + n; c = t;
+        while (c < e) {
+            char *eol = c; int a, b, pc;
+            while (eol < e && *eol != '\n') eol++;
+            if (*c != '#') { int cp = 16384, got = sscanf(c, "%d %d %d %d", &a, &b, &pc, &cp); if (got >= 3) { if (nsel == 64) die("select capacity"); sel[nsel].ns = a; sel[nsel].nq = b; sel[nsel].pct = pc; sel[nsel].cap = cp; nsel++; } }
+            c = eol + 1;
+        }
+        t = cx_read(argv[3], &n); if (!t) die("hot table");
+        e = t + n; c = t;
+        { long cap = 0;
+          while (c < e) {
+            char *eol = c; int a, b, s; long long v;
+            while (eol < e && *eol != '\n') eol++;
+            int g, h2_, h3_; if (*c != '#' && ((g = sscanf(c, "%d %d %d %d %d %lld", &a, &b, &h2_, &h3_, &s, &v)) == 6 || (g = sscanf(c, "%d %d %d %lld", &a, &b, &s, &v)) == 4)) {
+                if (nhot == cap) { cap = cap ? cap * 2 : 1024; hot = realloc(hot, sizeof(Hot) * cap); if (!hot) die("memory"); }
+                hot[nhot].ns = a; hot[nhot].nq = b; hot[nhot].state = s; hot[nhot].visits = v; nhot++;
+            }
+            c = eol + 1;
+          }
+        }
+    }
+    {
+        char path[4400]; int ci;
+        if (cx_fmt(path, sizeof path, "%s/native_x86_64.inc", argv[4])) die("path");
+        idx = fopen(dry ? "/dev/null" : path, "wb"); if (!idx) die("cannot create the index file");
+        for (ci = 0; ci < NCHUNK; ci++) {
+            if (cx_fmt(path, sizeof path, "%s/native_x86_64_c%d.inc", argv[4], ci)) die("path");
+            chunks[ci] = fopen(dry ? "/dev/null" : path, "wb"); if (!chunks[ci]) die("cannot create a chunk file");
+            fprintf(chunks[ci], "/* generated by tools/native-gen.cx; do not edit. Translated network states, part %d. */\n.text\n", ci);
+            if (prof) fprintf(chunks[ci], ".macro NS s\n movl $\\s,%%edi\n call natp_stamp\n.endm\n");
+        }
+    }
+    out = idx; wcount = &isz;
+    P("/* generated by tools/native-gen.cx; do not edit. Index of the x86_64 translation of decoded network models: registry, state tables and entry islands. */\n.text\n");
+    for (m = 0;; m++) {
+        CxDecode d = {0};
+        int si, q, j, *order, nsl = 0, sqn = 0;
+        if (load_model(argv[1], m, &d)) break;
+        M = &d.model; ns = M->ns; nq = M->nq;
+        for (si = 0; si < nsel; si++) if (sel[si].ns == ns && sel[si].nq == nq) break;
+        if (si == nsel || !M->isnet) { cxml_release(&d.model, mm_free); continue; }
+        for (i = 0; i < nreg; i++) if (regs[i].ns == ns && regs[i].nq == nq && regs[i].nrg == M->nrg && regs[i].start == M->start) die("duplicate model identity in package");
+        xlate = calloc(ns, sizeof(int)); seqused = calloc(nq, sizeof(int));
+        visits_of = calloc(ns, sizeof(long long));
+        for (j = 0; j < nhot; j++) if (hot[j].ns == ns && hot[j].nq == nq && hot[j].state >= 0 && hot[j].state < ns) visits_of[hot[j].state] += hot[j].visits;
+        order = malloc(sizeof(int) * ns); for (q = 0; q < ns; q++) order[q] = q;
+        qsort(order, ns, sizeof(int), cmp_order);
+        { long want = ((long)ns * sel[si].pct + 99) / 100; if (want > ns) want = ns;
+          { long skipped = 0, taken = 0; long long skipvis = 0, takenvis = 0, allvis = 0; int s2; for (s2 = 0; s2 < ns; s2++) allvis += visits_of[s2];
+            for (j = 0; j < want; j++) { int s = order[j], nr0, ne0; if (!(sel[si].pct >= 100 || visits_of[s] > 0)) continue; shape(s, &nr0, &ne0); if (40L * nr0 + 90L * ne0 > sel[si].cap) { skipped++; skipvis += visits_of[s]; continue; } xlate[s] = 1; taken++; takenvis += visits_of[s]; }
+            fprintf(stderr, "native-gen: model ns=%d nq=%d: translated %ld states (%.1f%% of training visits), left %ld over-size states (%.1f%%) to the interpreter\n", ns, nq, taken, allvis ? 100.0 * takenvis / allvis : 0.0, skipped, allvis ? 100.0 * skipvis / allvis : 0.0); } }
+        if (nthot) {
+            long long tall = 0, tin = 0;
+            for (j = 0; j < nthot; j++) if (thot[j].ns == ns && thot[j].nq == nq && thot[j].state >= 0 && thot[j].state < ns) { tall += thot[j].visits; if (xlate[thot[j].state]) tin += thot[j].visits; }
+            fprintf(stderr, "native-gen: test ns=%d nq=%d: translated states cover %lld of %lld test visits (%.1f%%)\n", ns, nq, tin, tall, tall ? 100.0 * tin / tall : 0.0);
+        }
+        for (q = 0; q < ns; q++) if (xlate[q]) {
+            int key;
+            nsl++;
+            for (key = 0; key <= kmax_of(q); key++) { int a, b; if (resolve(q, key, &a, &b)) seqused[b] = 1; }
+        }
+        for (q = 0; q < nq; q++) sqn += seqused[q];
+        hash_model();
+        mtext0 = isz; { int cj; for (cj = 0; cj < NCHUNK; cj++) mtext0 += csz[cj]; }
+        mi = nreg;
+        regs[nreg].ns = ns; regs[nreg].nq = nq; regs[nreg].nrg = M->nrg; regs[nreg].start = M->start; regs[nreg].mi = mi; regs[nreg].a = h1; regs[nreg].b = h2;
+        regs[nreg].nstates = nsl; regs[nreg].nseqs = sqn; nreg++;
+        /* the model's data block (state table, entry islands, hash lists, descriptor) goes into one chunk unit: the
+           table holds island offsets, so table and islands must share a unit */
+        {   long est = 3L * ns + 40L * nsl + 8L * sqn + 3000;
+            if (csz[cur] > 0 && csz[cur] + est > CHUNK_LIMIT) { cur++; if (cur >= NCHUNK && !dry) die("translated text exceeds the chunk capacity"); if (cur >= NCHUNK) cur = NCHUNK - 1; }
+            out = chunks[cur]; wcount = &csz[cur];
+        }
+        P("\n/* model ns=%d nq=%d nrg=%d start=%d: %d states translated */\n.p2align 2\nNk%d_tab:\n", ns, nq, M->nrg, M->start, nsl, mi);
+        { int col = 0;
+          for (q = 0; q < ns; q++) {
+              if (col == 0) P(" .long "); else P(",");
+              if (xlate[q]) P("Nk%d_i%d-Nk%d_tab", mi, q, mi); else P("0");
+              if (++col == 8) { P("\n"); col = 0; }
+          }
+          if (col) P("\n");
+        }
+        for (q = 0; q < ns; q++) if (xlate[q]) P("Nk%d_i%d:\n jmp Nk%d_%d\n", mi, q, mi, q);
+        { int col = 0;
+          P(".p2align 2\nNk%d_slist:\n .long %d\n", mi, nsl);
+          for (q = 0; q < ns; q++) if (xlate[q]) { if (col == 0) P(" .long "); else P(","); P("%d", q); if (++col == 8) { P("\n"); col = 0; } }
+          if (col) P("\n");
+          col = 0;
+          P("Nk%d_qlist:\n .long %d\n", mi, sqn);
+          for (q = 0; q < nq; q++) if (seqused[q]) { if (col == 0) P(" .long "); else P(","); P("%d", q); if (++col == 8) { P("\n"); col = 0; } }
+          if (col) P("\n");
+        }
+        /* descriptor: cheap structural match, then the content hash in natk_check */
+        P(".globl natk_d%d\nnatk_d%d:\n cmpl $%d,0(%%rbx)\n jne Nk%d_no\n cmpl $%d,4(%%rbx)\n jne Nk%d_no\n cmpl $%d,8(%%rbx)\n jne Nk%d_no\n cmpl $%d,12(%%rbx)\n jne Nk%d_no\n",
+          mi, mi, ns, mi, nq, mi, M->nrg, mi, M->start, mi);
+        P(" leaq Nk%d_tab(%%rip),%%rsi\n leaq Nk%d_slist(%%rip),%%rdi\n leaq Nk%d_qlist(%%rip),%%rdx\n movabsq $%lld,%%r10\n movabsq $%lld,%%r11\n jmp natk_check\nNk%d_no:\n xorl %%eax,%%eax\n ret\n",
+          mi, mi, mi, (long long)h1, (long long)h2, mi);
+        /* hot-first layout; ties by state number */
+        for (j = 0; j < ns; j++) { int s = order[j]; if (xlate[s]) {
+            out = chunks[cur];
+            if (csz[cur] > CHUNK_LIMIT) { cur++; if (cur >= NCHUNK && !dry) die("translated text exceeds the chunk capacity"); if (cur >= NCHUNK) cur = NCHUNK - 1; out = chunks[cur]; }
+            wcount = &csz[cur];
+            emit_state(s);
+        } }
+        { long t1 = isz; int cj; for (cj = 0; cj < NCHUNK; cj++) t1 += csz[cj]; fprintf(stderr, "native-gen: model ns=%d nq=%d: %d states, text bytes %ld\n", ns, nq, nsl, t1 - mtext0); }
+        free(xlate); free(seqused); free(visits_of); free(order);
+        cxml_release(&d.model, mm_free);
+    }
+    if (!nreg) die("no selected model found in the package");
+    out = idx; wcount = &isz;
+    P("\n.p2align 2\nnatk_find_models:\n");
+    for (i = 0; i < nreg; i++) P(" call natk_d%d\n testq %%rax,%%rax\n jne Nfm_out\n", regs[i].mi);
+    P("Nfm_out:\n ret\n");
+    { long tot = isz; int ci; for (ci = 0; ci < NCHUNK; ci++) tot += csz[ci]; fprintf(stderr, "native-gen: text bytes total=%ld index=%ld chunk-last=%d\n", tot, isz, cur); }
+    fclose(idx);
+    { int ci; for (ci = 0; ci < NCHUNK; ci++) { fprintf(chunks[ci], "Nk_to:\n jmp natk_timeout\n"); fclose(chunks[ci]); } }
+    fprintf(stderr, "native-gen: models=%d states=%ld edges=%ld inline-ops=%ld alu-calls=%ld slow-ops=%ld\n", nreg, n_states, n_edges, n_inline, n_call, n_slow);
+    if (stat_w[0]) fprintf(stderr, "native-gen: weighted steps=%lld mode0=%.3f mode1=%.3f mode2=%.3f edges1=%.3f edges2=%.3f edges3-4=%.3f edges5+=%.3f avg-ranges=%.2f avg-edges=%.2f\n", stat_w[0], (double)stat_w[1]/stat_w[0], (double)stat_w[2]/stat_w[0], (double)stat_w[3]/stat_w[0], (double)stat_w[4]/stat_w[0], (double)stat_w[5]/stat_w[0], (double)stat_w[6]/stat_w[0], (double)stat_w[7]/stat_w[0], (double)stat_w[8]/stat_w[0], (double)stat_w[9]/stat_w[0]);
+    for (i = 0; i < 6; i++) if (stat_n[i]) fprintf(stderr, "native-gen: ranges-bucket %d (<=4,8,16,32,64,more): states=%ld est-bytes=%ld weighted=%.3f\n", i, stat_n[i], stat_bytes[i], stat_w[0] ? (double)stat_w[10 + i] / stat_w[0] : 0.0);
+    for (i = 0; i < 57; i++) if (opslow[i]) fprintf(stderr, "native-gen: slow op %d x%ld\n", i, opslow[i]);
+    return 0;
+}

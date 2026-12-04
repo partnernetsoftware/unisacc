@@ -270,12 +270,16 @@ static int strcoll(const char *__u_a, const char *__u_b) {
 }
 #endif
 
-/* 0.0.28 H4 (SQLite's shell): POSIX strdup. Linux/macOS forward to the host C
-   library. Windows UCRT exports _strdup, not strdup, so the Windows path is a
-   carried body over malloc+memcpy (same pattern as win pread/pwrite). */
-#ifdef _WIN32
+/* 0.0.28 H4 (SQLite's shell): POSIX strdup. Every host takes the carried body
+   over malloc+memcpy: the result is freed by the runtime's own free, and the host
+   libc's strdup allocates from the host heap (free(strdup()) corrupted or crashed
+   on Linux/macOS). Windows UCRT exports _strdup, not strdup, as well. */
+#if __UD_strdup
+#define __unisacc_pp_strdup_required 1
+char *strdup(const char *);
+#elif !__UNISA_FTRIM_LIBC || __UN_strdup
+#define __unisacc_pp_strdup_owned 1
 #include <stdlib.h>
-#if !__UNISA_FTRIM_LIBC || __UN_strdup
 static char *strdup(const char *__u_s) {
     __u_word __u_n; char *__u_d;
     if (!__u_s) return 0;
@@ -285,9 +289,9 @@ static char *strdup(const char *__u_s) {
     { __u_word __u_i = 0; while (__u_i < __u_n) { __u_d[__u_i] = __u_s[__u_i]; __u_i = __u_i + 1; } __u_d[__u_n] = 0; }
     return __u_d;
 }
-#endif
 #else
-char *strdup(const char *__u_s);
+/* Keep the private signature when the body is trimmed; this declares no host symbol. */
+static char *strdup(const char *);
 #endif
 /* C99 7.21.4.5 strxfrm: prototype-only, forwarded to the host's C library on Linux and macOS
  * (the bundled locale is C, whose transformation is the identity). */

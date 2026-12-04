@@ -1,0 +1,105 @@
+/* tools/check-devfast-launch.cx -- checks of tools/devfast-launch.cx that need no plain product: the source key (DF_KEYONLY=1 prints
+ * the key and builds nothing), the per-file hash cache, the DF_CACHE mode refusal, the A/T environment refusal before any build, and
+ * the printed fallback. Runs the launcher from this tree in a private fixture copy (cx, ext, include, tools/dv, tools/devfast.cx,
+ * cxroot.tsv) under sy_tmpdir(). DF_PRODUCT is only hashed (default: the launcher com). Run from the repo root.
+ * usage: cx tools/check-devfast-launch.cx --        prints CHECK_DEVFAST_LAUNCH pass=N fail=M */
+#pragma cx use sys.io
+#pragma cx use dv.dvffmt
+#pragma cx use dv.dvfsh
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.posix
+
+static int npass, nfail;
+static char fx[500], root[500], com[600], prod[600], stub[700], cache[700];
+static char out[6000];
+/* run the launcher in the fixture: EXTRA = env assignments, CACHE = DF_CACHE value, COMV = DF_COM value */
+static void launch(const char *extra, const char *cachev, const char *comv) {
+    char c[2400];
+    dvf_fmt(c, sizeof c, "cd %s && env -i PATH=%s HOME=%s TMPDIR=%s %s DF_KEYONLY=1 DF_PRODUCT=%s DF_COM=%s DF_CACHE=%s timeout 80 sh %s %s/tools/devfast-launch.cx -- h.cx 2>&1", fx, sy_env_or("PATH", "/usr/bin:/bin"), sy_env_or("HOME", "/"), sy_tmpdir(), extra, prod, comv, cachev, com, root);   /* private environment: a runner's own UNISACC_* variables must not reach the launcher */
+    dvf_sh(c, out, (long)sizeof out);
+}
+/* rewrite every cache row: device field 1 and an all-zero sha, so only the device differs from the true identity */
+static int tamper_dev(const char *path) {
+    unsigned char *b = 0; int64_t n = 0;
+    if (sy_read_file(path, &b, &n, 1 << 22)) return 1;
+    char *o = malloc((size_t)n * 2 + 16); size_t on = 0; int rows = 0;
+    for (int64_t i = 0; i < n; ) {
+        int64_t e = i; while (e < n && b[e] != '\n') e++;
+        int tabs = 0; int64_t t5 = -1;
+        for (int64_t j = i; j < e; j++) if (b[j] == '\t') { tabs++; if (tabs == 5) t5 = j; }
+        if (tabs == 6) { dvf_copy(o + on, (long)(n * 2 + 16) - (long)on, b + i, (long)(t5 + 1 - i)); on += (size_t)(t5 + 1 - i); on += (size_t)dvf_fmt(o + on, 100, "1\t0000000000000000000000000000000000000000000000000000000000000000\n"); rows++; }
+        i = e + 1;
+    }
+    int r = sy_write_file(path, o, (int64_t)on, 0600);
+    return r || rows < 100;
+}
+static int getkey(char key[65]) { const char *p = strstr(out, "DEVFAST_LAUNCH_KEY "); if (!p) { key[0] = 0; return 1; } dvf_copy(key, 65, p + 19, 64); key[64] = 0; return 0; }
+
+int main(void) {
+    char c[2400], k1[65], k2[65], k3[65], k4[65];
+    dvf_fmt(root, sizeof root, "%s", sy_env_or("PWD", "."));
+    dvf_fmt(com, sizeof com, "%s/unisacc.com", root);
+    dvf_fmt(prod, sizeof prod, "%s", sy_env_or("DF_PRODUCT", com));
+    dvf_fmt(fx, sizeof fx, "%s/dvflchk-%ld-%d", sy_tmpdir(), (long)getuid(), (int)getpid());
+    dvf_fmt(cache, sizeof cache, "%s/cache", fx);
+    dvf_fmt(stub, sizeof stub, "%s/stub.sh", fx);
+    dvf_fmt(c, sizeof c, "mkdir -p %s && cd %s && cp -R %s/cx cx && (cp -R %s/ext ext 2>/dev/null; cp -R %s/include include 2>/dev/null; true) && mkdir tools && cp -R %s/tools/dv tools/dv && cp %s/tools/devfast.cx tools/ && cp %s/cxroot.tsv . && printf 'int main(void){return 0;}\\n' > h.cx && printf 'echo STUB-RAN\\nexit 7\\n' > stub.sh && mkdir -m 700 cache && mkdir -m 755 cachebad", fx, fx, root, root, root, root, root, root);
+    if (dvf_sh(c, out, (long)sizeof out)) { dvf_say("fixture", 0, out, &npass, &nfail); return 1; }
+    sy_sleep_ms(3000);   /* fixture files must be older than the 2 s recency refusal */
+    launch("", cache, com);
+    int a = getkey(k1); dvf_say("key-printed", !a, a ? out : k1, &npass, &nfail);
+    if (a) { dvf_fmt(c, sizeof c, "rm -rf %s", fx); dvf_sh(c, out, (long)sizeof out); return 1; }
+    launch("", cache, com); getkey(k2); dvf_say("key-stable", !strcmp(k1, k2), "same tree, same key", &npass, &nfail);
+    dvf_fmt(c, sizeof c, "wc -l < %s/bin/hashcache.tsv", cache); dvf_sh(c, out, (long)sizeof out);
+    dvf_say("hash-cache-written", atoi(out) > 400, out, &npass, &nfail);
+    /* edit a module file under a cxroot directory that no use-line of devfast reaches: the whole directory is in the key */
+    dvf_fmt(c, sizeof c, "cd %s && printf '/* edit */\\n' >> cx/text/text.cx && ls cx/text/text.cx", fx); dvf_sh(c, out, (long)sizeof out);
+    launch("", cache, com); getkey(k2); dvf_say("edit-under-cxroot-dir-invalidates", strcmp(k1, k2) != 0, "unreached module under cx/text", &npass, &nfail);
+    /* an edit of a closure file */
+    dvf_fmt(c, sizeof c, "cd %s && printf '/* edit */\\n' >> cx/sys/io.cx", fx); dvf_sh(c, out, (long)sizeof out);
+    launch("", cache, com); getkey(k3); dvf_say("edit-closure-file-invalidates", strcmp(k2, k3) != 0, "cx/sys/io.cx", &npass, &nfail);
+    /* same-size edit after the files are old enough to be cached: stat identity (mtime, ctime) must catch it */
+    sy_sleep_ms(3000); launch("", cache, com); getkey(k3);
+    dvf_fmt(c, sizeof c, "cd %s && printf 'Z' | dd of=cx/sys/io.cx bs=1 seek=1 count=1 conv=notrunc 2>/dev/null; wc -c < cx/sys/io.cx", fx); dvf_sh(c, out, (long)sizeof out);
+    sy_sleep_ms(3000); launch("", cache, com); getkey(k4);
+    dvf_say("same-size-edit-invalidates", strcmp(k3, k4) != 0, "stat identity of the cached hash", &npass, &nfail);
+    /* cache removed: the key is the same (the cache only skips reading) */
+    dvf_fmt(c, sizeof c, "rm -f %s/bin/hashcache.tsv", cache); dvf_sh(c, out, (long)sizeof out);
+    launch("", cache, com); getkey(k3); dvf_say("key-independent-of-hash-cache", !strcmp(k3, k4), "cold hash equals cached hash", &npass, &nfail);
+    /* review of the hash cache: a row whose device differs is not trusted, so the key is recomputed from the bytes */
+    launch("", cache, com); getkey(k3);
+    { char hp[800]; dvf_fmt(hp, sizeof hp, "%s/bin/hashcache.tsv", cache); dvf_say("device-field-tamper-written", !tamper_dev(hp), hp, &npass, &nfail); }
+    launch("", cache, com); getkey(k4); dvf_say("device-mismatch-row-not-trusted", !strcmp(k3, k4), "rows with another device and a wrong sha must be re-hashed", &npass, &nfail);
+    /* a symbolic link inside tools/dv is a key member: its target's content changes the key */
+    dvf_fmt(c, sizeof c, "cd %s && printf a > symtgt.txt && ln -s ../../symtgt.txt tools/dv/zz-symlink.txt", fx); dvf_sh(c, out, (long)sizeof out);
+    sy_sleep_ms(3000); launch("", cache, com); getkey(k3); dvf_say("symlink-adds-key-member", strcmp(k3, k4) != 0, "link in tools/dv", &npass, &nfail);
+    dvf_fmt(c, sizeof c, "cd %s && printf b >> symtgt.txt", fx); dvf_sh(c, out, (long)sizeof out);
+    launch("", cache, com); getkey(k4); dvf_say("symlink-target-edit-invalidates", strcmp(k3, k4) != 0, "target of a link in tools/dv", &npass, &nfail);
+    /* DF_CACHE not private: refused with the reason, the fallback ran, no key, no build */
+    { char bad[700]; dvf_fmt(bad, sizeof bad, "%s/cachebad", fx); launch("", bad, stub); }
+    dvf_say("cache-mode-refused", strstr(out, "DEVFAST_LAUNCH_FALLBACK DF_CACHE") && strstr(out, "STUB-RAN") && !strstr(out, "DEVFAST_LAUNCH_KEY"), out, &npass, &nfail);
+    dvf_fmt(c, sizeof c, "cd %s && ls cachebad | wc -l", fx); dvf_sh(c, out, (long)sizeof out);
+    dvf_say("cache-mode-no-write", atoi(out) == 0, "nothing created in a shared cache", &npass, &nfail);
+    /* A and T class variables: refused before any build, printed */
+    { static const char *vs[] = { "UNISACC_JOBS", "UNISACC_PROC_INJECT_PID", "UNISACC_NN_MODE", 0 };
+      for (int i = 0; vs[i]; i++) {
+          char e[200], nm[100]; dvf_fmt(e, sizeof e, "%s=1", vs[i]);
+          dvf_fmt(c, sizeof c, "rm -rf %s/cache2 && mkdir -m 700 %s/cache2", fx, fx); dvf_sh(c, out, (long)sizeof out);
+          char cc[700]; dvf_fmt(cc, sizeof cc, "%s/cache2", fx);
+          launch(e, cc, stub);
+          char want[200]; dvf_fmt(want, sizeof want, "variable %s is set", vs[i]);
+          int ok = strstr(out, "DEVFAST_LAUNCH_FALLBACK") && strstr(out, want) && strstr(out, "STUB-RAN") && !strstr(out, "DEVFAST_LAUNCH_KEY");
+          dvf_fmt(c, sizeof c, "ls %s/cache2/bin 2>/dev/null | wc -l", fx); dvf_sh(c, out, (long)sizeof out);
+          dvf_fmt(nm, sizeof nm, "env-refused-before-build-%s", vs[i]);
+          dvf_say(nm, ok && atoi(out) == 0, "printed, fallback ran, no bin entries", &npass, &nfail);
+      } }
+    /* DF_PRODUCT unset: printed fallback */
+    dvf_fmt(c, sizeof c, "cd %s && env -i PATH=%s HOME=%s TMPDIR=%s DF_COM=%s DF_CACHE=%s timeout 80 sh %s %s/tools/devfast-launch.cx -- h.cx 2>&1", fx, sy_env_or("PATH", "/usr/bin:/bin"), sy_env_or("HOME", "/"), sy_tmpdir(), stub, cache, com, root); dvf_sh(c, out, (long)sizeof out);
+    dvf_say("no-product-printed", strstr(out, "DEVFAST_LAUNCH_FALLBACK DF_PRODUCT") && strstr(out, "STUB-RAN"), out, &npass, &nfail);
+    dvf_fmt(c, sizeof c, "rm -rf %s", fx); dvf_sh(c, out, (long)sizeof out);
+    printf("CHECK_DEVFAST_LAUNCH\tpass=%d\tfail=%d\n", npass, nfail);
+    return nfail ? 1 : 0;
+}

@@ -1,0 +1,175 @@
+/* Checks the raw wrappers sy_snm_recvmsg / sy_sock_pollv against the old libc path
+   (sy_ffi_dlsym recvmsg/poll through sy_ffi_call) on real AF_UNIX sockets; Linux.
+     sh ./unisacc.com tools/check-cx-sys-noffi.cx
+   Prints PASS/FAIL lines and CX_SYS_NOFFI<TAB>ok=N<TAB>failed=N; exit 1 on any FAIL.
+   Mutants: NOFFI_MUT=field (msghdr controllen field wrong), =timeout (no timeout) are
+   exercised by passing the word as first argument; they must make the check red. */
+#pragma unisa use sys.netraw
+#pragma unisa use sys.netmsg
+#pragma unisa use sys.netpoll
+#pragma unisa use sys.ffi
+#pragma unisa use sys.fs
+#pragma unisa use sys.proc
+#pragma unisa use sys.sig
+#pragma unisa use sys.time
+static int nok, nfail, mut; /* mut: 1 field, 2 timeout */
+static void *f_recv, *f_poll;
+static void ck(int c, const char *name) {
+    printf("%s\tnoffi.%s\n", c ? "PASS" : "FAIL", name);
+    if (c) nok++; else nfail++;
+}
+static void ckv(long got, long want, const char *name) {
+    if (got != want) printf("NOTE\tnoffi.%s\tgot=%ld\twant=%ld\n", name, got, want);
+    ck(got == want, name);
+}
+/* old path: libc recvmsg through the FFI; returns n or -1 (libc convention) */
+static long old_recv(int fd, long *msg, int flags) {
+    int types[] = {SY_FFI_INT, SY_FFI_POINTER, SY_FFI_INT};
+    void *mp = msg, *args[] = {&fd, &mp, &flags};
+    long n = -1;
+    if (sy_ffi_call(f_recv, SY_FFI_LONG, types, args, 3, 3, &n)) return -1000;
+    return n;
+}
+static long new_recv(int fd, long *msg, int flags) {
+    if (mut == 1) msg[5] = 8; /* mutant: wrong controllen */
+    return sy_snm_recvmsg(fd, msg, flags);
+}
+static long old_poll(void *fds, int n, int ms) {
+    int kinds[] = {SY_FFI_POINTER, SY_FFI_ULONG, SY_FFI_INT};
+    unsigned long count = n; void *p = fds, *args[] = {&p, &count, &ms};
+    long r = -1;
+    if (sy_ffi_call(f_poll, SY_FFI_INT, kinds, args, 3, 3, &r)) return -1000;
+    return (int)r;
+}
+static long new_poll(void *fds, int n, int ms) {
+    return sy_sock_pollv((int *)fds, n, mut == 2 ? 0 : ms);
+}
+struct pf { int fd; short ev, rev; };
+static int mk(int *a, int *b, int type, const char *pa) {
+    unsigned char sa[128];
+    int n;
+    *a = sy_sock_open((int)sy_sock_num(SY_SN_AF_UNIX), type);
+    *b = sy_sock_open((int)sy_sock_num(SY_SN_AF_UNIX), type);
+    sy_unlink(pa);
+    n = sy_sa_unix(sa, sizeof sa, pa);
+    if (sy_sock_bind(*a, sa, n) < 0) return -1;
+    if (type == (int)sy_sock_num(SY_SN_SOCK_STREAM) && sy_sock_listen(*a, 4) < 0) return -1;
+    return sy_sock_connect(*b, sa, n) < 0 ? -1 : 0;
+}
+/* one scenario run with either path; out[] = n, flags, controllen, cmsg level/type, pid, uid */
+static void rx(int which, int rfd, int sfd, long cap, long ccap, int cred, long *out) {
+    char buf[64], wire[8] = "abcdefgh"; long control[4] = {0}, iov[2], msg[7]; int i;
+    iov[0] = (long)buf; iov[1] = cap;
+    for (i = 0; i < 7; i++) msg[i] = 0;
+    msg[2] = (long)iov; msg[3] = 1; msg[4] = (long)control; msg[5] = ccap;
+    (void)cred;
+    sy_sock_send(sfd, wire, 8);
+    out[0] = which ? new_recv(rfd, msg, 0x40000000) : old_recv(rfd, msg, 0x40000000);
+    out[1] = msg[6]; out[2] = msg[5];
+    out[3] = ((int *)control)[2] * 10 + ((int *)control)[3];
+    out[4] = ((int *)control)[4]; out[5] = ((int *)control)[5];
+}
+static void same(const char *name, int cred, long cap, long ccap) {
+    int a, b, w; long o[2][6]; char p[64]; int i;
+    for (w = 0; w < 2; w++) {
+        cx_fmt(p, sizeof p, "/tmp/noffi-chk-%d.sock", sy_pid());
+        if (mk(&a, &b, (int)sy_sock_num(SY_SN_SOCK_DGRAM), p)) { ck(0, "mk"); return; }
+        if (cred) sy_sock_setopt(a, (int)sy_sock_num(SY_SN_SOL_SOCKET), 16, 1); /* SO_PASSCRED */
+        rx(w, a, b, cap, ccap, cred, o[w]);
+        sy_close(a); sy_close(b); sy_unlink(p);
+    }
+    for (i = 0; i < 6; i++) {
+        char nm[96]; cx_fmt(nm, sizeof nm, "%s.field%d", name, i);
+        ckv(o[1][i], o[0][i], nm);
+    }
+    printf("INFO\tnoffi.%s\tn=%ld\tflags=%ld\tctl=%ld\tcm=%ld\tpid=%ld\n", name, o[0][0], o[0][1], o[0][2], o[0][3], o[0][4]);
+}
+static int kid(void *u) { sy_sleep_ms(150); sy_signal(*(int *)u, 10); return 0; }
+static int hits;
+static void onsig(int s) { (void)s; hits++; }
+/* errors: old returns -1 with errno, new returns -errno; compare the codes. */
+static void errs(void) {
+    int a, b, w; char p[64], buf[8]; long c[4] = {0}, iov[2], msg[7], r[2];
+    for (w = 0; w < 2; w++) {
+        cx_fmt(p, sizeof p, "/tmp/noffi-chk-%d.sock", sy_pid());
+        mk(&a, &b, (int)sy_sock_num(SY_SN_SOCK_DGRAM) | O_NONBLOCK, p);
+        iov[0] = (long)buf; iov[1] = 8;
+        for (int i = 0; i < 7; i++) msg[i] = 0;
+        msg[2] = (long)iov; msg[3] = 1; msg[4] = (long)c; msg[5] = 32;
+        errno = 0;
+        r[w] = w ? new_recv(a, msg, 0) : old_recv(a, msg, 0);
+        if (!w) r[w] = r[w] == -1 ? -1000 : r[w]; /* libc errno is not visible from cx: old is only "-1" */
+        sy_close(a); sy_close(b); sy_unlink(p);
+    }
+    ckv(r[0], -1000, "eagain.old"); ckv(r[1], -EAGAIN, "eagain.new");
+    for (w = 0; w < 2; w++) {
+        errno = 0;
+        msg[5] = 0;
+        r[w] = w ? new_recv(-1, msg, 0) : old_recv(-1, msg, 0);
+        if (!w) r[w] = r[w] == -1 ? -1000 : r[w]; /* libc errno is not visible from cx: old is only "-1" */
+    }
+    ckv(r[0], -1000, "ebadf.old"); ckv(r[1], -EBADF, "ebadf.new");
+}
+static void polls(void) {
+    int a, b, w, l, c; char p[64], buf[4]; long t0, el[2], r[2], rv[2]; struct pf pf;
+    for (w = 0; w < 2; w++) {
+        cx_fmt(p, sizeof p, "/tmp/noffi-chk-%d.sock", sy_pid());
+        mk(&l, &c, (int)sy_sock_num(SY_SN_SOCK_STREAM), p);
+        a = sy_sock_accept(l, 0, 0);
+        pf.fd = a; pf.ev = 1; pf.rev = 0;
+        t0 = sy_now_ms();
+        r[w] = w ? new_poll(&pf, 1, 80) : old_poll(&pf, 1, 80);
+        el[w] = sy_now_ms() - t0;
+        ckv(r[w], 0, w ? "timeout.new.ret" : "timeout.old.ret");
+        ck(el[w] >= 60, w ? "timeout.new.waited" : "timeout.old.waited");
+        sy_sock_send(c, "x", 1);
+        pf.rev = 0;
+        r[w] = w ? new_poll(&pf, 1, 500) : old_poll(&pf, 1, 500);
+        rv[w] = pf.rev;
+        ckv(r[w], 1, w ? "ready.new.ret" : "ready.old.ret");
+        ckv(rv[w], 1, w ? "ready.new.revents" : "ready.old.revents");
+        sy_sock_recv(a, buf, 4);
+        sy_close(c);
+        pf.rev = 0;
+        r[w] = w ? new_poll(&pf, 1, 500) : old_poll(&pf, 1, 500);
+        rv[w] = pf.rev;
+        ck(r[w] == 1 && (rv[w] & 1) && (rv[w] & 16), w ? "closed.new.in+hup" : "closed.old.in+hup");
+        {
+            long iov[2], msg[7] = {0}; iov[0] = (long)buf; iov[1] = 4; msg[2] = (long)iov; msg[3] = 1;
+            ckv(w ? new_recv(a, msg, 0) : old_recv(a, msg, 0), 0, w ? "eof.new" : "eof.old");
+        }
+        sy_close(a); sy_close(l); sy_unlink(p);
+    }
+    ckv(rv[1], rv[0], "closed.revents.new==old");
+}
+static void eintr(void) {
+    int a, b, w, fds[2], ppid = sy_pid(); char p[64]; struct pf pf; long r[2];
+    sy_sig_handle(10, onsig);
+    for (w = 0; w < 2; w++) {
+        cx_fmt(p, sizeof p, "/tmp/noffi-chk-%d.sock", sy_pid());
+        mk(&a, &b, (int)sy_sock_num(SY_SN_SOCK_DGRAM), p);
+        pf.fd = a; pf.ev = 1; pf.rev = 0;
+        if (sy_fork_session(kid, &ppid, fds) < 0) { ck(0, "eintr.fork"); return; }
+        r[w] = w ? new_poll(&pf, 1, 3000) : old_poll(&pf, 1, 3000);
+        sy_close(a); sy_close(b); sy_unlink(p);
+        sy_sleep_ms(100);
+    }
+    printf("INFO\tnoffi.eintr\told=%ld\tnew=%ld\thits=%d\n", r[0], r[1], hits);
+    ck(r[0] < 0 && r[1] < 0, "eintr.both-negative");
+    ckv(r[1], -EINTR, "eintr.new==-EINTR");
+}
+int main(int argc, char **argv) {
+    if (argc > 1) mut = argv[1][0] == 'f' ? 1 : argv[1][0] == 't' ? 2 : 0;
+    f_recv = sy_ffi_dlsym(sy_ffi_default(), "recvmsg");
+    f_poll = sy_ffi_dlsym(sy_ffi_default(), "poll");
+    ck(f_recv && f_poll, "dlsym-old");
+    same("data", 0, 64, 0);
+    same("trunc", 0, 3, 0);
+    same("creds", 1, 64, 32);
+    same("ctrunc", 1, 64, 8);
+    errs();
+    polls();
+    eintr();
+    printf("CX_SYS_NOFFI\tok=%d\tfailed=%d\n", nok, nfail);
+    return nfail ? 1 : 0;
+}

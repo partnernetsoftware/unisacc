@@ -1,0 +1,93 @@
+/* tools/check-native-inc.cx -- red/green fixtures for tools/native-inc.cx --check (the derive row native-inc).
+ *   cx tools/check-native-inc.cx            (cwd = tree root)
+ * Builds a private copy of exactly the files --check reads (stamp, select/hot/train, generator, table-deps and every file it
+ * names, the shared generator sources, the ten .inc) under the session root and runs the real tool there:
+ *   green          the tree's own files give rc 0 (the committed translation is current)
+ *   net-source     one byte appended to a table of the net source closure -> rc 1, DRIFT netsrc
+ *   inc-edit       one byte changed in an .inc -> rc 1, DRIFT inc
+ *   select         one select row changed -> rc 1, DRIFT select
+ *   hot            hot table changed -> rc 1, DRIFT hot
+ *   generator      native-gen.cx changed -> rc 1, DRIFT gen
+ *   stamp-emptied  stamp replaced by a comment-only file -> rc 1, DRIFT gen and inc-not-stamped
+ *   verify-refuse  --verify of a missing package -> rc 2 (setup problem, not a verdict)
+ * Cost is one check run per case on small data (about 0.2 s each); the copy is about 950 files. The exact-net authority
+ * (--verify against a real package, STALE rows) is covered by the dev-product DEV_NATIVE line, not here. */
+#pragma cx use text.text
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.sessionroot
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+
+static char root[4096], fx[4400];
+static int failed;
+static void ni_ck(int ok, const char *name) { printf("%s\t%s\n", ok ? "PASS" : "FAIL", name); if (!ok) failed++; }
+static int mkparent(const char *p) { char d[4600]; char *s; if (cx_fmt(d, sizeof d, "%s", p)) return 1; s = strrchr(d, '/'); if (!s) return 0; *s = 0; return sy_mkdir_all(d, 0700); }
+static int copy1(const char *rel) {
+    char a[4600], b[4600]; size_t n; char *d;
+    if (cx_fmt(a, sizeof a, "%s/%s", root, rel) || cx_fmt(b, sizeof b, "%s/%s", fx, rel) || !(d = cx_read(a, &n))) return 1;
+    if (mkparent(b)) { free(d); return 1; }
+    { FILE *f = fopen(b, "wb"); int bad = !f || fwrite(d, 1, n, f) != n || fclose(f); free(d); return bad; }
+}
+static int appendb(const char *rel, const char *s) { char p[4600]; FILE *f; if (cx_fmt(p, sizeof p, "%s/%s", fx, rel) || !(f = fopen(p, "ab"))) return 1; fputs(s, f); return fclose(f); }
+static int run(char *out, size_t cap, const char *a1, const char *a2) {
+    char tp[4400]; char *v[8]; int n = 0, rc; np_result r = {0}; char why[256];
+    if (cx_fmt(tp, sizeof tp, "%s/tools/native-inc.cx", root)) return 99;
+    { char lp[4400]; if (cx_fmt(lp, sizeof lp, "%s/unisacc.com", root)) return 99; v[n++] = "sh"; v[n++] = strdup(lp); }
+    v[n++] = tp; v[n++] = "--"; v[n++] = (char *)a1; if (a2) v[n++] = (char *)a2; v[n] = 0;
+    if (np_run(v, fx, 0, 60, &r, why, sizeof why)) return 98;
+    rc = r.rc; { size_t k = r.outn < cap - 1 ? r.outn : cap - 1; if (mm_copy(out, (long)cap, r.out, (long)k)) return 98; out[k] = 0; }
+    np_free(&r); return rc;
+}
+static int ni_has(const char *p, const char *fields) {
+    size_t n = strlen(fields);
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t row = e ? (size_t)(e - p) : strlen(p);
+        if (row >= n && !memcmp(p, fields, n) && (row == n || p[n] == '\t')) return 1;
+        if (!e) break;
+        p = e + 1;
+    }
+    return 0;
+}
+int main(void) {
+    char out[16384], *tdeps; size_t n, i; char first[4400]; int rc;
+    if (!realpath(".", root)) return 2;
+    if (sr_default("check-native-inc", fx, sizeof fx) || sy_mkdir_all(fx, 0700)) { fprintf(stderr, "check-native-inc: REFUSE session root\n"); return 2; }
+    { char mk[4600]; long id = sy_now_ms(); if (cx_fmt(mk, sizeof mk, "%s/run-%ld", fx, id) || sy_mkdir_all(mk, 0700)) return 2; if (cx_fmt(fx, sizeof fx, "%s", mk)) return 2; }
+    {   static const char *fixed[] = {"exec/facts/native-select.tsv", "exec/facts/native-hot.tsv", "exec/facts/native-train.tsv", "exec/facts/native-nets.tsv", "tools/native-gen.cx", "cx/runtime/model_decode.cx", "cx/runtime/model_lifetime.cx", "cx/runtime/codec.cx", "cx/runtime/model_number.cx", "cx/text/text.cx", "cx/mem/bytes.cx", "cx/mem/heap.cx", "tools/cxlib/nativeshared.cx", "exec/pipeline/table-deps.tsv",
+            "seed/gen.c", "seed/json.h", "seed/facts.h", "seed/tbl.c", "seed/net.c", "exec/c/core.h", "seed/compilerpack.c", "seed/sha256.h", "include/unisa_safedel.h", "seed/pack.c",
+            "exec/c/asm/native_x86_64.inc", "exec/c/asm/native_x86_64_c0.inc", "exec/c/asm/native_x86_64_c1.inc", "exec/c/asm/native_x86_64_c2.inc", "exec/c/asm/native_x86_64_c3.inc",
+            "exec/c/asm/native_x86_64_c4.inc", "exec/c/asm/native_x86_64_c5.inc", "exec/c/asm/native_x86_64_c6.inc", "exec/c/asm/native_x86_64_c7.inc", "exec/c/asm/native_x86_64_c8.inc", 0};
+        for (i = 0; fixed[i]; i++) if (copy1(fixed[i])) { fprintf(stderr, "check-native-inc: REFUSE cannot copy %s\n", fixed[i]); return 2; }
+        { char p[4400]; if (cx_fmt(p, sizeof p, "%s/exec/pipeline/table-deps.tsv", root) || !(tdeps = cx_read(p, &n))) return 2; }
+        first[0] = 0;
+        for (char *c = tdeps; c < tdeps + n;) {
+            char *e = c; while (e < tdeps + n && *e != '\n') e++;
+            if (*c != '#' && e > c) { char *tab = c; while (tab < e && *tab != '\t') tab++; if (tab < e) { char rel[4400]; size_t l = (size_t)(e - tab - 1); if (l < sizeof rel) { if (mm_copy(rel, (long)sizeof rel, tab + 1, (long)l)) return 2; rel[l] = 0; if (copy1(rel)) { fprintf(stderr, "check-native-inc: REFUSE cannot copy %s\n", rel); return 2; } if (!first[0] && mm_copy(first, (long)sizeof first, rel, (long)l + 1)) return 2; } } }
+            c = e + 1;
+        }
+    }
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 0 && ni_has(out, "NATIVE_INC_CHECK\tOK"), "green");
+    if (appendb(first, "\n")) return 2;
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\tnetsrc"), "net-source");
+    if (copy1(first)) return 2;
+    { char p[4600]; FILE *f; if (cx_fmt(p, sizeof p, "%s/exec/c/asm/native_x86_64_c3.inc", fx) || !(f = fopen(p, "ab"))) return 2; fputc(' ', f); fclose(f); }
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\tinc\tnative_x86_64_c3.inc"), "inc-edit");
+    if (copy1("exec/c/asm/native_x86_64_c3.inc")) return 2;
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 0, "green-again");
+    if (appendb("exec/facts/native-select.tsv", "7\t7\t7\t7\n")) return 2;
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\tselect"), "select");
+    if (copy1("exec/facts/native-select.tsv") || appendb("exec/facts/native-hot.tsv", "1\t1\t1\t1\t1\t1\n")) return 2;
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\thot"), "hot");
+    if (copy1("exec/facts/native-hot.tsv") || appendb("tools/native-gen.cx", "\n")) return 2;
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\tgen"), "generator");
+    if (copy1("tools/native-gen.cx") || appendb("tools/cxlib/nativeshared.cx", "\n")) return 2;
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\tgen"), "generator-library");   /* a library the generator is built from */
+    if (copy1("tools/cxlib/nativeshared.cx")) return 2;
+    { char p[4600]; if (cx_fmt(p, sizeof p, "%s/exec/facts/native-nets.tsv", fx)) return 2; if (cx_write(p, "# empty\n", 8)) return 2; }
+    rc = run(out, sizeof out, "--check", 0); ni_ck(rc == 1 && ni_has(out, "DRIFT\tgen") && ni_has(out, "DRIFT\tinc-not-stamped"), "stamp-emptied");
+    rc = run(out, sizeof out, "--verify", "/nonexistent/package"); ni_ck(rc == 2, "verify-refuse");
+    printf("CHECK_NATIVE_INC\t%s\n", failed ? "FAIL" : "PASS");
+    return failed ? 1 : 0;
+}

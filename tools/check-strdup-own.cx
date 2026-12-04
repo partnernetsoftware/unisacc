@@ -1,0 +1,431 @@
+/* tools/check-strdup-own.cx -- strdup must allocate from the runtime's own heap on every host.
+ *
+ *   cx tools/check-strdup-own.cx -- [--product LAUNCHER] [--inc DIR]
+ * Defect (v0.1.19 crash2): on Linux/macOS include/string.h forwarded strdup to the host libc while free/realloc are the
+ * runtime's own allocator, so free(strdup(s)) and realloc(strdup(s), n) wrote out of bounds or crashed (132 call sites).
+ * Calls without a user implementation must use the runtime's allocator.
+ * A fixture program duplicates strings of every length class 1..1 MiB (all powers of two and their +-1 neighbours), keeps
+ * guard allocations on both sides, then reallocs and frees the copy, and prints strdup-ok. It runs three ways:
+ *   (1) default -run, (2) -o OUT then OUT, (3) devfast plain (needs DF_PRODUCT/DF_CONTAINER: otherwise UNMEASURED, not PASS).
+ * Users may define the public name or redeclare it extern. The fixture checks direct and indirect calls,
+ * stringizing, and independently emitted objects whose two source units use the name in a linked program.
+ * --inc DIR adds -I DIR to every compile (test a header tree before the product embedding it is rebuilt); the default
+ * tests the selected launcher's embedded headers. Prints CHECK_STRDUP_OWN<TAB>checks=N<TAB>failed=F<TAB>unmeasured=U. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use sysx.process
+#pragma cx use cxlib.ckrun
+
+static char dir[4096], src[4096], exe[4096], inc[4096];
+
+static const char fixture[] =
+    "int main(void) {\n"
+    "    long cases[64]; int nc = 0;\n"
+    "    for (long p = 1; p <= (1L << 20); p = p * 2) {\n"
+    "        if (p > 1) cases[nc++] = p - 1;\n"
+    "        cases[nc++] = p;\n"
+    "        if (p < (1L << 20)) cases[nc++] = p + 1;\n"
+    "    }\n"
+    "    cases[nc++] = 1000000;\n"
+    "    char *(*dup)(const char *) = strdup;\n"
+    "    for (int s = 0; s < nc; s++) {\n"
+    "        long n = cases[s];\n"
+    "        char *b = malloc(n + 1);\n"
+    "        char *g1 = malloc(24), *g2;\n"
+    "        for (long i = 0; i < n; i++) b[i] = 'a' + (i % 23);\n"
+    "        b[n] = 0;\n"
+    "        char *cp = s & 1 ? dup(b) : strdup(b);\n"
+    "        g2 = malloc(24);\n"
+    "        for (int i = 0; i < 24; i++) { g1[i] = 'G'; g2[i] = 'H'; }\n"
+    "        if (!cp || strlen(cp) != (size_t)n || strcmp(cp, b)) { printf(\"bad dup %ld\\n\", n); return 1; }\n"
+    "        for (long i = 0; i < n; i++) cp[i] = 'z';\n"
+    "        for (int i = 0; i < 24; i++) if (g1[i] != 'G' || g2[i] != 'H') { printf(\"guard overwritten %ld\\n\", n); return 1; }\n"
+    "        char *q = realloc(cp, n + 5000);\n"
+    "        if (!q || q[0] != 'z' || q[n - 1] != 'z' || q[n]) { printf(\"bad realloc %ld\\n\", n); return 1; }\n"
+    "        free(q); free(g1); free(g2); free(b);\n"
+    "        char *d = strdup(\"\"); if (!d || d[0]) { printf(\"bad empty\\n\"); return 1; } free(d);\n"
+    "    }\n"
+    "    printf(\"strdup-ok\\n\");\n"
+    "    return 0;\n"
+    "}\n";
+
+static const char *const declarations[] = {
+    "char *strdup(const char *s) { (void)s; return \"override\"; }\n",
+    "extern char *strdup(const char *);\n",
+    "static char *strdup(const char *s) { (void)s; return \"override\"; }\n"
+};
+static const char *const variants[] = {"global", "extern", "static"};
+
+static int override_source(const char *path, int kind) {
+    char text[2048];
+    const char *test = kind == 1 ?
+        "char *p = fn(\"copy\"); if (!p) return 3; char *q = realloc(p, 80);"
+        " if (!q || strcmp(q, \"copy\")) return 4; free(q);" :
+        "if (strcmp(fn(\"copy\"), \"override\") || strcmp(strdup(\"copy\"), \"override\")) return 4;";
+    if (cx_fmt(text, sizeof text, "#include <string.h>\n#include <stdlib.h>\n%s"
+            "#define TEXT_I(x) #x\n#define TEXT(x) TEXT_I(x)\n"
+            "int main(void) { char *(*fn)(const char *) = &strdup;"
+            " if (strcmp(TEXT(strdup), \"strdup\")) return 5; %s puts(\"strdup-ok\"); return 0; }\n",
+            declarations[kind], test)) return -1;
+    return sy_write_file(path, text, strlen(text), 0600);
+}
+
+static void variant_name(char *out, size_t cap, const char *mode, int kind) {
+    (void)cx_fmt(out, cap, "%s: user %s strdup declaration", mode, variants[kind]);
+}
+
+static int invokes(const char *const *argv, const char *const *env, np_result *r) {
+    char why[256];
+    return np_run(argv, 0, env, 20, r, why, sizeof why) || r->rc;
+}
+static int owns(int rc, np_result *r, const char *name) {
+    int ok = !rc && tx_contains(r->out, r->outn, "strdup-ok\n", 10);
+    if (!ok) sy_printf("STRDUP_DIAG\trc=%d\tstdout=%.200s\tstderr=%.200s\n", r->rc,
+                       r->out ? r->out : "", r->err ? r->err : "");
+    ckk_ok(ok, name);
+    return ok;
+}
+
+static void override_result(int rc, np_result *r, const char *name, int kind) {
+    if (kind != 2) { owns(rc, r, name); return; }
+    int ok = rc && r->rc == 1 && r->err &&
+        strstr(r->err, "static declaration follows a non-static declaration of this name") &&
+        !tx_contains(r->out, r->outn, "strdup-ok\n", 10);
+    if (!ok) sy_printf("STRDUP_DIAG\trc=%d\tstderr=%.250s\n", r->rc, r->err ? r->err : "");
+    ckk_ok(ok, name);
+}
+
+typedef struct {
+    const char *name, *source, *body, *refusal;
+    int flags;
+} ScanCase;
+
+enum { SC_USER_BODY = 1, SC_FORCE_FLAG = 2, SC_PREINCLUDE = 4, SC_C = 8, SC_NOSTD = 16, SC_SYMBOL = 32 };
+static const ScanCase scan_cases[] = {
+    {"dereference", "", "int c = *strdup(\"ok\"); if (c != 'o') return 4;", 0},
+    {"return-dereference", "static int head(const char *s) { return *strdup(s); }\n",
+        "if (head(\"ok\") != 'o') return 4;", 0},
+    {"declaration-only", "char *strdup(const char *);\n", "", 0},
+    {"old-style-definition", "char *strdup(s)\n const char *s;\n{ return (char *)s; }\n",
+        "", "not covered: parameter"},
+    {"attribute-and-comment", "char *strdup(const char *s) __attribute__((unused))\n/* gap */\n"
+        "{ (void)s; return \"override\"; }\n", "if (strcmp(strdup(\"ok\"), \"override\")) return 4;", 0, SC_USER_BODY},
+    {"pointer-name", "static char *same(const char *s) { return (char *)s; }\n",
+        "{ char *(*strdup)(const char *) = &same; if (*strdup(\"ok\") != 'o') return 4; }", 0},
+    {"member-name", "struct named { char *(*strdup)(const char *); };\n",
+        "struct named n; n.strdup = strdup; if (*n.strdup(\"ok\") != 'o') return 4;", 0},
+    {"inactive-definition", "#if 0\nchar *strdup(const char *s) { return (char *)s; }\n#endif\n",
+        "", 0},
+    {"comment-and-string", "/* char *strdup(const char *s) { } */\n"
+        "static const char *text = \"char *strdup(const char *s) { }\";\n",
+        "if (!text[0]) return 4;", 0},
+    {"macro-definition", "#define USER_DUP(name) char *name(const char *s) { return (char *)s; }\n"
+        "USER_DUP(strdup)\n", "", "strdup override"},
+    {"included-definition", "#include \"strdup-user.h\"\n", "", "strdup override"},
+    {"unbacked-override-flag", "", "", "strdup override", SC_FORCE_FLAG},
+    {"undef-after-marker", "#undef __unisacc_pp_strdup_required\n#undef __UD_strdup\n", "", "strdup override", SC_FORCE_FLAG},
+    {"preincluded-definition", "", "", "strdup override", SC_PREINCLUDE},
+    {"no-string-header", "extern void free(void *);\nextern char *strdup(const char *);\n",
+        "char *p = strdup(\"test\"); if (!p || p[0] != 't') return 4; free(p);",
+        0, SC_C | SC_USER_BODY | SC_SYMBOL},
+    {"no-automatic-headers", "extern void free(void *);\nextern char *strdup(const char *);\n",
+        "char *p = strdup(\"test\"); if (!p || p[0] != 't') return 4; free(p);",
+        "strdup override requires <string.h>", SC_C | SC_USER_BODY | SC_NOSTD},
+    {"no-automatic-headers-user-definition", "char *strdup(const char *s) { return (char *)s; }\n",
+        "if (*strdup(\"ok\") != 'o') return 4;", 0, SC_C | SC_USER_BODY | SC_NOSTD},
+    {"no-automatic-headers-no-use", "", "", 0, SC_C | SC_USER_BODY | SC_NOSTD},
+    {"stdlib-only", "#include <stdlib.h>\n", "char *p = malloc(16); if (!p) return 4; free(p);",
+        0, SC_C | SC_USER_BODY},
+    {"flag-with-definition", "char *strdup(const char *s) { (void)s; return \"override\"; }\n",
+        "if (strcmp(strdup(\"ok\"), \"override\")) return 4;", 0, SC_USER_BODY | SC_FORCE_FLAG},
+    {"active-definition", "#if 1 /* active */\nchar *strdup(const char *s) { (void)s; return \"override\"; }\n#endif\n",
+        "if (strcmp(strdup(\"ok\"), \"override\")) return 4;", 0, SC_USER_BODY},
+    {"pasted-definition", "#define P(a,b) a ## b\nchar *P(str,dup)(const char *s) { return (char *)s; }\n",
+        "if (*P(str,dup)(\"ok\") != 'o') return 4;", "strdup override", SC_USER_BODY},
+    {"pasted-call", "#define P(a,b) a ## b\n",
+        "char *p = P(str,dup)(\"ok\"); if (!p) return 4; char *q = realloc(p,80);"
+        " if (!q || q[0] != 'o') return 4; free(q);", 0, SC_USER_BODY}
+};
+
+static int own_symbol(const char *product, const char *source, const char *object, int unit) {
+    const char *build[10] = {"sh", product, "-c"};
+    int k = 3;
+    if (unit) build[k++] = "-funit";
+    if (inc[0]) build[k++] = inc;
+    build[k++] = source; build[k++] = "-o"; build[k] = object;
+    np_result r = {0};
+    int rc = invokes(build, 0, &r);
+    np_free(&r);
+    const char *symbols[] = {"nm", object, 0};
+    if (!rc) rc = invokes(symbols, 0, &r);
+    int ok = !rc && !tx_contains(r.out, r.outn, " U strdup\n", 10) &&
+        (tx_contains(r.out, r.outn, " t strdup\n", 10) ||
+         tx_contains(r.out, r.outn, " T strdup\n", 10) ||
+         tx_contains(r.out, r.outn, " W strdup\n", 10));
+    np_free(&r);
+    return ok;
+}
+
+static int scan_controls(const char *product) {
+    char header[4096];
+    const char def[] = "char *strdup(const char *s) { return (char *)s; }\n";
+    if (cx_fmt(header, sizeof header, "%s/strdup-user.h", dir) ||
+        sy_write_file(header, def, sizeof def - 1, 0600)) return -1;
+    for (unsigned i = 0; i < sizeof scan_cases / sizeof scan_cases[0]; ++i) {
+        const ScanCase *c = scan_cases + i;
+        char path[4096], text[2048], title[100];
+        int own = !(c->flags & SC_USER_BODY);
+        int nostd = c->flags & SC_NOSTD;
+        const char *headers = nostd ? "" :
+            (c->flags & SC_C ? "extern int puts(const char *);\n" : "#include <string.h>\n#include <stdlib.h>\n");
+        if (cx_fmt(path, sizeof path, "%s/%s.%s", dir, c->name, c->flags & SC_C ? "c" : "cx") ||
+            cx_fmt(text, sizeof text, "%s%s"
+                "int main(void) { %s %s %s }\n", headers, c->source, c->body,
+                own ? "char *p = strdup(\"test\"); if (!p) return 2;"
+                "char *q = realloc(p, 90); if (!q || strcmp(q, \"test\")) return 3; free(q);" : "",
+                nostd ? "return 17;" : "puts(\"strdup-ok\"); return 0;") ||
+            cx_fmt(title, sizeof title, "strdup scanner: %s", c->name) ||
+            sy_write_file(path, text, strlen(text), 0600)) return -1;
+        const char *v[12] = {"sh", product};
+        int k = 2;
+        if (inc[0]) v[k++] = inc;
+        /* A command-line predefine also covers the header inserted before explicit source. */
+        if (c->flags & SC_FORCE_FLAG) v[k++] = "-D__UD_strdup=1";
+        if (c->flags & SC_PREINCLUDE) { v[k++] = "-include"; v[k++] = header; }
+        if (nostd) v[k++] = "-nostdinc";
+        v[k++] = path; v[k] = "--";
+        np_result r = {0};
+        int rc = invokes(v, 0, &r);
+        if (c->refusal) {
+            int ok = rc && r.rc && r.err && strstr(r.err, c->refusal) &&
+                     !tx_contains(r.out, r.outn, "strdup-ok\n", 10);
+            if (!ok) sy_printf("STRDUP_DIAG\trc=%d\tstderr=%.250s\n", r.rc, r.err ? r.err : "");
+            ckk_ok(ok, title);
+        } else if (nostd) {
+            if (r.rc != 17) sy_printf("STRDUP_DIAG\trc=%d\tstderr=%.250s\n", r.rc, r.err ? r.err : "");
+            ckk_ok(r.rc == 17, title);
+        } else owns(rc, &r, title);
+        np_free(&r);
+        if (c->flags & SC_SYMBOL) {
+            char object[4096];
+            if (cx_fmt(object, sizeof object, "%s/%s.o", dir, c->name)) return -1;
+            ckk_ok(own_symbol(product, path, object, 0), "no explicit string.h still defines owned strdup");
+            sy_unlink(object);
+        }
+        sy_unlink(path);
+    }
+    return sy_unlink(header);
+}
+
+static void two_units(const char *product) {
+    static const char first[] =
+        "#include <string.h>\n#include <stdlib.h>\n"
+        "char *from_other(const char *);\n"
+        "int main(void) { char *a = strdup(\"first\"), *b = from_other(\"second\");"
+        " if (!a || !b) return 2; char *p = realloc(a, 80), *q = realloc(b, 80);"
+        " if (!p || !q || strcmp(p, \"first\") || strcmp(q, \"second\")) return 3;"
+        " free(p); free(q); puts(\"strdup-ok\"); return 0; }\n";
+    static const char second[] =
+        "#include <string.h>\nchar *from_other(const char *s) {"
+        " char *(*p)(const char *) = &strdup; return p(s); }\n";
+    char a[4096], b[4096], ao[4096], bo[4096], both[4096];
+    if (cx_fmt(a, sizeof a, "%s/first.cx", dir) || cx_fmt(b, sizeof b, "%s/second.cx", dir) ||
+        cx_fmt(ao, sizeof ao, "%s/first.o", dir) || cx_fmt(bo, sizeof bo, "%s/second.o", dir) ||
+        cx_fmt(both, sizeof both, "%s/both.out", dir) ||
+        sy_write_file(a, first, sizeof first - 1, 0600) || sy_write_file(b, second, sizeof second - 1, 0600)) {
+        ckk_ok(0, "two-unit sources"); return;
+    }
+    np_result r = {0};
+    const char *const files[] = {a, b}, *const objs[] = {ao, bo};
+    for (int i = 0; i < 2; ++i)
+        ckk_ok(own_symbol(product, files[i], objs[i], 1),
+               i ? "second unit defines owned strdup" : "first unit defines owned strdup");
+    const char *link[9] = {"sh", product}, *image[] = {both, 0};
+    int k = 2;
+    if (inc[0]) link[k++] = inc;
+    link[k++] = a; link[k++] = b; link[k++] = "-o"; link[k] = both;
+    int rc = invokes(link, 0, &r);
+    if (!rc) { np_free(&r); rc = invokes(image, 0, &r); }
+    owns(rc, &r, "two linked units use strdup on the runtime heap");
+    np_free(&r);
+    sy_unlink(a); sy_unlink(b); sy_unlink(ao); sy_unlink(bo); sy_unlink(both);
+}
+
+static int multi_source(const char *product) {
+    static const char *const input[] = {
+        "#include <string.h>\n#include <stdlib.h>\n"
+        "int from_owned(void) { char *p = strdup(\"owned\");"
+        " if (!p || strcmp(p, \"owned\")) return 1; free(p); return 0; }\n",
+        "#include <string.h>\n#include <stdlib.h>\n#include <stdio.h>\n"
+        "int from_owned(void);\n"
+        "char *strdup(const char *s) { (void)s; return \"override\"; }\n"
+        "int main(void) { char *(*f)(const char *) = &strdup;"
+        " if (from_owned() || strcmp(f(\"input\"), \"override\")) return 1;"
+        " printf(\"%s\\n\", \"strdup-ok\"); return 0; }\n",
+        "static int data = 3;\n"
+        "static int localdup(int n) { return n ? localdup(n - 1) + 1 : data; }\n"
+        "int *owned_data(void) { return &data; }\n"
+        "int (*owned_fn(void))(int) { return &localdup; }\n"
+        "int owned_recursion(void) { return localdup(2); }\n",
+        "int data = 10;\nint localdup(int n) { return data + n; }\n"
+        "int *owned_data(void); int (*owned_fn(void))(int); int owned_recursion(void);\n"
+        "int from_third(void);\n"
+        "int main(void) { int *p = owned_data(); int (*f)(int) = owned_fn();"
+        " if (p == &data || f == &localdup || *p != 3 || data != 10 || owned_recursion() != 5) return 1;"
+        " *p = 7; return f(2) != 9 || localdup(2) != 12 || p != owned_data() || f != owned_fn() || from_third() != 21; }\n",
+        "extern int data; int localdup(int);\n"
+        "int from_third(void) { return data + localdup(1); }\n"
+    };
+    static const char *const env[] = {"UNISACC_RUN_SPLIT=0", "UNISACC_RUN_CACHE=0", "UNISACC_UNIT_CACHE=0", 0};
+    char path[5][4096], output[4096], name[128];
+    for (int i = 0; i < 5; i++)
+        if (cx_fmt(path[i], sizeof path[i], "%s/multi-%d.c", dir, i) ||
+            sy_write_file(path[i], input[i], strlen(input[i]), 0600)) return -1;
+    if (cx_fmt(output, sizeof output, "%s/multi.out", dir)) return -1;
+    for (int slot = 0; slot < 4; slot++) {
+        int reverse = slot & 1, general = slot >= 2, base = general ? 2 : 0;
+        for (int mode = 0; mode <= (general ? 2 : 1); mode++) {
+            const char *cmd[13] = {"sh", product};
+            if (cx_fmt(name, sizeof name, "%s %s: %s",
+                       general ? "three-unit static isolation" : "two-unit strdup override",
+                       reverse ? "global-first" : "local-first",
+                       mode == 2 ? "-c" : mode == 1 ? "-o" : "-run")) return -1;
+            int k = 2;
+            if (inc[0]) cmd[k++] = inc;
+            if (mode == 2) cmd[k++] = "-c";
+            cmd[k++] = path[base + reverse]; cmd[k++] = path[base + 1 - reverse];
+            if (general) cmd[k++] = path[4];
+            if (mode) { cmd[k++] = "-o"; cmd[k++] = output; }
+            cmd[k] = 0;
+            np_result r = {0};
+            int rc = invokes(cmd, env, &r);
+            if (!rc && mode) {
+                np_free(&r);
+                const char *image[] = {output, 0}, *symbols[] = {"nm", output, 0};
+                rc = invokes(mode == 2 ? symbols : image, 0, &r);
+            }
+            if (!general) owns(rc, &r, name);
+            else {
+                if (rc) sy_printf("STRDUP_DIAG\trc=%d\tstderr=%.250s\n", r.rc, r.err ? r.err : "");
+                ckk_ok(!rc && (mode != 2 || (strstr(r.out, " T localdup\n") &&
+                           strstr(r.out, reverse ? " t localdup__u1\n" : " t localdup__u0\n"))), name);
+            }
+            np_free(&r);
+            if (mode) sy_unlink(output);
+        }
+    }
+    {
+        const char broken[] = "int missing_user_function(int);\n"
+            "static int localdup(int n) { return missing_user_function(n); }\n"
+            "int main(void) { return localdup(3); }\n";
+        if (sy_write_file(path[0], broken, sizeof broken - 1, 0600)) return -1;
+        const char *cmd[] = {"sh", product, path[0], path[4], 0};
+        np_result r = {0};
+        int rc = invokes(cmd, env, &r);
+        ckk_ok(rc && r.err && strstr(r.err, "missing_user_function") &&
+               !strstr(r.err, "missing_user_function__u"), "multi-unit diagnostic retains the unresolved user name");
+        np_free(&r);
+    }
+    for (int i = 0; i < 5; i++) sy_unlink(path[i]);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int bad = 0, unmeasured = 0, i;
+    int64_t n = 0;
+    unsigned char *tsv = 0, *hdr = 0;
+    const char *product = "./unisacc.com";
+    inc[0] = 0;
+    for (i = 1; i < argc; i++) {
+        if (tx_eqz(argv[i], "--inc") && i + 1 < argc) {
+            if (cx_fmt(inc, sizeof inc, "-I%s", argv[++i])) return 2;
+        } else if (tx_eqz(argv[i], "--product") && i + 1 < argc) {
+            product = argv[++i];
+        } else { sy_eprintf("usage: check-strdup-own [--product LAUNCHER] [--inc DIR]\n"); return 2; }
+    }
+    if (sy_mkdtemp(sy_tmpdir(), "strdup-own-", dir, sizeof dir)) return 2;
+    if (cx_fmt(src, sizeof src, "%s/fx.cx", dir) || cx_fmt(exe, sizeof exe, "%s/fx.out", dir)) return 2;
+    if (sy_write_file(src, fixture, (int64_t)sizeof fixture - 1, 0600)) return 2;
+
+    const char *run[8] = {"sh", product}, *build[8] = {"sh", product}, *image[] = {exe, 0};
+    int k = 2;
+    if (inc[0]) { run[k] = inc; build[k++] = inc; }
+    run[k] = src; run[k + 1] = "--";
+    build[k] = src; build[k + 1] = "-o"; build[k + 2] = exe;
+    np_result r = {0};
+    int rc = invokes(run, 0, &r);
+    owns(rc, &r, "embedded runtime owns strdup results during -run");
+    np_free(&r);
+    rc = invokes(build, 0, &r);
+    if (!rc) { np_free(&r); rc = invokes(image, 0, &r); }
+    owns(rc, &r, "written executable can realloc and free strdup results");
+    np_free(&r);
+
+    if (!sy_env("DF_PRODUCT") || !sy_env("DF_CONTAINER")) {
+        printf("UNMEASURED\tdevfast plain: DF_PRODUCT/DF_CONTAINER unset\n");
+        unmeasured++;
+    } else {
+        const char *fast[] = {"sh", product, "tools/devfast.cx", "--", src, 0};
+        char compiler[4140], flags[4140];
+        if (cx_fmt(compiler, sizeof compiler, "DF_COM=%s", product) ||
+            cx_fmt(flags, sizeof flags, "DF_FLAGS=%s", inc)) return 2;
+        const char *env[] = {"UNISACC_UNIT_PLAIN=1", compiler, flags, 0};
+        rc = invokes(fast, env, &r);
+        int ok = owns(rc, &r, "devfast plain: links and runs");
+        int plain = ok && !tx_contains(r.out, r.outn, "DEVFAST_FALLBACK", 16) &&
+                    !tx_contains(r.err, r.errn, "DEVFAST_FALLBACK", 16);
+        if (ok && !plain && r.errn) sy_write_all(2, r.err, r.errn);
+        ckk_ok(plain, "devfast plain: no fallback to a full compile");
+        np_free(&r);
+    }
+    for (int kind = 0; kind < 3; ++kind) {
+        char path[4096], bin[4096], name[100];
+        if (cx_fmt(path, sizeof path, "%s/%s.cx", dir, variants[kind]) ||
+            cx_fmt(bin, sizeof bin, "%s/%s.out", dir, variants[kind]) || override_source(path, kind)) return 2;
+        run[k] = build[k] = path; build[k + 2] = image[0] = bin;
+        variant_name(name, sizeof name, "-run", kind);
+        override_result(invokes(run, 0, &r), &r, name, kind);
+        np_free(&r);
+        rc = invokes(build, 0, &r);
+        if (!rc) { np_free(&r); rc = invokes(image, 0, &r); }
+        variant_name(name, sizeof name, "-o", kind);
+        override_result(rc, &r, name, kind);
+        np_free(&r);
+        if (sy_env("DF_PRODUCT") && sy_env("DF_CONTAINER")) {
+            const char *fast[] = {"sh", product, "tools/devfast.cx", "--", path, 0};
+            char compiler[4140], flags[4140];
+            if (cx_fmt(compiler, sizeof compiler, "DF_COM=%s", product) ||
+                cx_fmt(flags, sizeof flags, "DF_FLAGS=%s", inc)) return 2;
+            const char *env[] = {"UNISACC_UNIT_PLAIN=1", compiler, flags, 0};
+            rc = invokes(fast, env, &r);
+            int fallback = tx_contains(r.err, r.errn, "DEVFAST_FALLBACK", 16);
+            variant_name(name, sizeof name, "devfast plain", kind);
+            if (fallback && kind != 2) ckk_ok(0, name);
+            else override_result(rc, &r, name, kind);
+            np_free(&r);
+        }
+        sy_unlink(path); sy_unlink(bin);
+    }
+    two_units(product);
+    if (multi_source(product)) return 2;
+    if (scan_controls(product)) return 2;
+    {
+        static const char n_proto[] = "\nchar *strdup(const char *__u_s);";
+        static const char n_body[] = "static char *strdup(const char *__u_s) {";
+        static const char n_row[] = "\nstrdup\tchar *strdup(const char *)\tPOSIX strdup; body in include, not host export\tcx-own\t-\t-\t-\t-\t-\t-\n";
+        int rh = sy_read_file("include/string.h", &hdr, &n, 1 << 22);
+        ckk_ok(!rh && hdr && tx_find((const char *)hdr, (long)n, n_proto, tx_len(n_proto, 200)) < 0,
+               "string.h does not expose the old host-forwarded strdup branch");
+        ckk_ok(!rh && hdr && tx_find((const char *)hdr, (long)n, n_body, tx_len(n_body, 200)) >= 0, "string.h carries the strdup body");
+        rh = sy_read_file("exec/facts/libc99posix.tsv", &tsv, &n, 1 << 22);
+        ckk_ok(!rh && tsv && tx_find((const char *)tsv, (long)n, n_row, tx_len(n_row, 300)) >= 0,
+               "facts row: strdup is cx-own on all six cells");
+    }
+    free(hdr); free(tsv);
+    sy_unlink(src); sy_unlink(exe); sy_rmdir(dir);
+    ckk_okcount(&bad);
+    printf("CHECK_STRDUP_OWN\tchecks=%d\tfailed=%d\tunmeasured=%d\n", ckk_okcount(0), bad, unmeasured);
+    return bad ? 1 : 0;
+}

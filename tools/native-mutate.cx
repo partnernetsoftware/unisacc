@@ -1,0 +1,46 @@
+/* tools/native-mutate.cx -- make one mutated raw model in an exploded package (test helper for the native translation).
+ *   cx tools/native-mutate.cx -- EXPLODED MUT_DIR MODEL_INDEX OFFSET XOR
+ * MUT_DIR must hold manifest.tsv (copied) and models/ resources/ as symlinks, except models/model-NNN.bin which this tool writes.
+ * The model must be stored raw (codec 0). One byte at OFFSET is xor-ed with XOR (1..255); the manifest row gets the new crc and sha256.
+ * Prints MUTATED idx offset decode=OK|FAIL; decode=FAIL means the mutant is not a loadable model (pick another offset). */
+#pragma unisa use runtime.model_decode
+#pragma unisa use runtime.model_lifetime
+#pragma unisa use runtime.codec
+#pragma unisa use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use cxlib.nativeshared
+int main(int argc, char **argv) {
+    char path[4400], man[4400], line[9000]; size_t n, mn; char *mt, *o; int idx, count = 0; long off, x; CxCodecCrc crc; uint32_t a; char hex[65];
+    if (argc != 6) { fprintf(stderr, "usage: native-mutate.cx EXPLODED MUT_DIR IDX OFFSET XOR\n"); return 2; }
+    idx = atoi(argv[3]); off = atol(argv[4]); x = atol(argv[5]);
+    if (x < 1 || x > 255 || cxcodec_crc_init(&crc)) return 2;
+    if (cx_fmt(man, sizeof man, "%s/manifest.tsv", argv[1])) return 2;
+    mt = cx_read(man, &mn); if (!mt) { fprintf(stderr, "manifest\n"); return 2; }
+    o = malloc(mn + 256); if (!o) return 2;
+    { size_t at = 0, w = 0;
+      while (at < mn) {
+        size_t e = at; while (e < mn && mt[e] != '\n') e++;
+        size_t len = e - at;
+        if (len < sizeof line && !strncmp(mt + at, "model\tM ", 8) && count++ == idx) {
+            long stored, raw; int codec; unsigned sum; char rel[512], sha[80]; unsigned char *b; size_t bn;
+            if (mm_copy(line, (long)sizeof line, mt + at, (long)len)) return 2;
+            line[len] = 0;
+            if (sscanf(line + 8, "%ld %ld %d %u\t%511[^\t]\t%79s", &stored, &raw, &codec, &sum, rel, sha) != 6 || codec != 0 || off < 0 || off >= raw) { fprintf(stderr, "not a raw model row or bad offset\n"); return 2; }
+            if (cx_fmt(path, sizeof path, "%s/%s", argv[1], rel)) return 2;
+            b = (unsigned char *)cx_read(path, &bn); if (!b || (long)bn != raw) { fprintf(stderr, "member\n"); return 2; }
+            b[off] ^= (unsigned char)x;
+            { CxDecode d = {0}; int rc; d.allocate = ns_heap; d.release = mm_free; rc = cxmd_decode(&d, b, raw); printf("MUTATED\t%d\t%ld\tdecode=%s\n", idx, off, rc ? "FAIL" : "OK"); if (!rc) cxml_release(&d.model, mm_free); }
+            if (cxcodec_crc(&crc, (const char *)b, (int)raw, &a)) return 2;
+            cx_sha256_hex((const char *)b, bn, hex);
+            if (cx_fmt(path, sizeof path, "%s/%s", argv[2], rel)) return 2;
+            { FILE *f = fopen(path, "wb"); if (!f || fwrite(b, 1, bn, f) != bn || fclose(f)) { fprintf(stderr, "write\n"); return 2; } }
+            { int z = snprintf(o + w, mn + 256 - w, "model\tM %ld %ld %d %u\t%s\t%s\n", stored, raw, codec, (unsigned)a, rel, hex); if (z < 0 || (size_t)z >= mn + 256 - w) return 2; w += (size_t)z; }
+        } else { if (mm_copy(o + w, (long)(mn + 256 - w), mt + at, (long)len)) return 2; w += len; if (e < mn) o[w++] = '\n'; }
+        at = e + 1;
+      }
+      if (cx_fmt(path, sizeof path, "%s/manifest.tsv", argv[2])) return 2;
+      { FILE *f = fopen(path, "wb"); if (!f || fwrite(o, 1, w, f) != w || fclose(f)) { fprintf(stderr, "manifest write\n"); return 2; } }
+    }
+    return 0;
+}

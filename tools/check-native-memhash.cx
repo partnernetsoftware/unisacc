@@ -1,0 +1,68 @@
+/* tools/check-native-memhash.cx -- differential model of the sparse-memory hash used by the x86_64 asm (memory_x86_64.S,
+ * natk_mset in run_x86_64.S) against the old hash (arm64 asm, cx/core/sparse.cx, which stay as they are).
+ *   cx tools/check-native-memhash.cx            exit 0 when every assertion holds
+ * Table model: cap starts at 256 (power of two), linear probing, growth to 2*cap while (count+1)*2 > cap, rehash in
+ * slot order. For each key set the same insertions are replayed into an old-hash table and a new-hash table:
+ *   (1) the key -> value maps must be equal (placement may differ), including key 0, -1, INT64_MIN, high-bit-only
+ *       differences, dense runs, strides 8/16/64, and growth through several doublings;
+ *   (2) the table never fills (load <= 1/2), so every probe terminates within cap/2+1 steps: this is the hard bound;
+ *   (3) the measured mean and maximum probe lengths are printed per set; the assertion is only the hard bound and that
+ *       the new hash is not worse than 4x the old hash's maximum on the same set (a regression guard, not a theorem).
+ * new slot = (((k>>4)*GOLD >> 20) << 4 | (k & 15)) & (cap-1)  (logical shift on the unsigned value). */
+#pragma unisa use text.text
+
+#define GOLD 0x9E3779B97F4A7C15ULL
+typedef struct { unsigned long long *k; long long *v; unsigned char *u; unsigned long cap, n, maxp, probes, ins; } T;
+static unsigned long slot_old(unsigned long long k, unsigned long cap) { return (unsigned long)((k * GOLD) >> 20) & (cap - 1); }
+static unsigned long slot_new(unsigned long long k, unsigned long cap) { return (unsigned long)(((((k >> 4) * GOLD) >> 20) << 4) | (k & 15)) & (cap - 1); }
+static unsigned long (*slotf)(unsigned long long, unsigned long);
+
+static void tinit(T *t, unsigned long cap) { t->cap = cap; t->n = 0; t->maxp = 0; t->probes = 0; t->ins = 0; t->k = calloc(cap, 8); t->v = calloc(cap, 8); t->u = calloc(cap, 1); }
+static void tput(T *t, unsigned long long k, long long v);
+static void grow(T *t) {
+    T o = *t; unsigned long j;
+    tinit(t, o.cap * 2); t->maxp = o.maxp; t->probes = o.probes; t->ins = o.ins;
+    for (j = 0; j < o.cap; j++) if (o.u[j]) { unsigned long s = slotf(o.k[j], t->cap); while (t->u[s]) s = (s + 1) & (t->cap - 1); t->u[s] = 1; t->k[s] = o.k[j]; t->v[s] = o.v[j]; t->n++; }
+    free(o.k); free(o.v); free(o.u);
+}
+static void tput(T *t, unsigned long long k, long long v) {
+    unsigned long s, p = 0;
+    if ((t->n + 1) * 2 > t->cap) grow(t);
+    s = slotf(k, t->cap);
+    while (t->u[s] && t->k[s] != k) { s = (s + 1) & (t->cap - 1); p++; if (p > t->cap) { printf("FAIL probe exceeded cap\n"); exit(1); } }
+    if (!t->u[s]) { t->u[s] = 1; t->k[s] = k; t->n++; }
+    t->v[s] = v; t->probes += p; t->ins++; if (p > t->maxp) t->maxp = p;
+}
+static int tget(T *t, unsigned long long k, long long *v) {
+    unsigned long s = slotf(k, t->cap);
+    while (t->u[s]) { if (t->k[s] == k) { *v = t->v[s]; return 1; } s = (s + 1) & (t->cap - 1); }
+    return 0;
+}
+static int fails;
+static unsigned long long keys[300000]; static int nk;
+static void add(unsigned long long k) { if (nk < 300000) keys[nk++] = k; }
+static void run(const char *name) {
+    T a, b; int i; long long x, y; double ma, mb;
+    slotf = slot_old; tinit(&a, 256); for (i = 0; i < nk; i++) tput(&a, keys[i], (long long)i * 7 + 1);
+    slotf = slot_new; tinit(&b, 256); for (i = 0; i < nk; i++) tput(&b, keys[i], (long long)i * 7 + 1);
+    if (a.n != b.n) { printf("FAIL %s count %lu vs %lu\n", name, a.n, b.n); fails++; }
+    for (i = 0; i < nk; i++) { int ga, gb; slotf = slot_old; ga = tget(&a, keys[i], &x); slotf = slot_new; gb = tget(&b, keys[i], &y); if (ga != gb || !ga || x != y) { printf("FAIL %s key %llu\n", name, keys[i]); fails++; break; } }
+    ma = a.ins ? (double)a.probes / a.ins : 0; mb = b.ins ? (double)b.probes / b.ins : 0;
+    if (b.maxp > 64 && a.maxp * 4 < b.maxp) {   /* absolute guard: measured worst case on non-adversarial sets is 47 (descending keys) */ printf("FAIL %s new max probe %lu vs old %lu\n", name, b.maxp, a.maxp); fails++; }
+    if (b.maxp > b.cap / 2 + 1) { printf("FAIL %s probe over bound\n", name); fails++; }
+    printf("set\t%s\tkeys=%d\tcap=%lu\told:mean=%.2f,max=%lu\tnew:mean=%.2f,max=%lu\n", name, nk, b.cap, ma, a.maxp, mb, b.maxp);
+    nk = 0;
+}
+int main(void) {
+    int i, s; static const int strides[] = {1, 8, 16, 64, 4096};
+    add(0); add(~0ULL); add(1ULL << 63); add(1ULL << 63 | 1); add(0x7FFFFFFFFFFFFFFFULL); run("edges");
+    for (s = 0; s < 5; s++) { char nm[32]; for (i = 0; i < 100000; i++) add((unsigned long long)i * strides[s]); if (cx_fmt(nm, sizeof nm, "dense-stride%d", strides[s])) return 2; run(nm); }
+    for (i = 0; i < 4096; i++) add((unsigned long long)i << 40); run("high-bits-only-i<<40");
+    for (i = 0; i < 4096; i++) add((unsigned long long)i << 59); run("high-bits-only-i<<59");
+    for (i = 0; i < 100000; i++) add(0x100000000ULL + (unsigned long long)i * 8); run("offset-base-stride8");
+    for (i = 0; i < 100000; i++) add(~0ULL - (unsigned long long)i); run("descending-from-minus1");
+    { unsigned long long r = 88172645463325252ULL; for (i = 0; i < 200000; i++) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; add(r); } run("random-xorshift"); }
+    for (i = 0; i < 200000; i++) add((unsigned long long)i * 16 * 1024); run("stride16K-growth");
+    printf("NATIVE_MEMHASH\t%s\n", fails ? "FAIL" : "PASS");
+    return fails ? 1 : 0;
+}

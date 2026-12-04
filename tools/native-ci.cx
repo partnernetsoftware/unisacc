@@ -1,0 +1,357 @@
+/* tools/native-ci.cx -- judge of the native-kernel CI evidence (.github/workflows/native-kernel-ci.yml).
+ * The workflow shell only collects raw rows on each host; every verdict is made here.  Portable: reads text files only.
+ *   native-ci.cx variant SRC_ASM_DIR DST_ROOT k0|count   copy exec/c/asm to DST_ROOT/asm (+ core.h to DST_ROOT),
+ *                                                        k0: native_x86_64*.inc replaced by their native-gen --empty text (interpreter only);
+ *                                                        count: run_x86_64.S prefixed with #define NATK_COUNT
+ *   native-ci.cx plan x86_64|arm64 UNITS                 command rows, with the reject diagnostic as the sixth obj field
+ *   native-ci.cx extract WORKFLOW.yml STEP_NAME         print the `run: |` block of that step (dry-runs use the exact CI text)
+ *   native-ci.cx summary DIR PINS UNITS PCT CAND COMMIT KERNELS
+ *   native-ci.cx judge TARGET HOST.tsv REF.tsv|- PINS UNITS PCT CAND COMMIT KERNELS
+ * Evidence rows: kind name arm rc ms sha note candidate_sha commit_sha.
+ * KERNELS is the independent kernel build table. UNITS accepts ok PATH or reject PATH RC DIAGNOSTIC.
+ * arms: emb = kernel embedded in the candidate, ext = UNISACC_KERNEL=<kernel built by kernel-route from the tree>,
+ *       k0 = interpreter-only kernel of the same tree (x86_64 only; NATK_NO_TRANSLATION).
+ * Verdict rows: TARGET check PASS|FAIL|NA_BY_DESIGN detail.  A missing row is FAIL; NA_BY_DESIGN exists only for the
+ * rows listed in judge() with their reason.  Exit 0 only with fail=0 over all six hosts. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use text.fmt
+
+typedef struct { char kind[24], name[256], arm[16], sha[80], note[256]; int rc; long ms; } Row;
+typedef struct { Row *r; int n, foreign; } Tab;
+typedef struct { char path[300], mode[8], diag[120]; int rc; } Unit;
+static const char *want_cand, *want_commit;
+static Unit units[256]; static int nunits;
+static char pin_x[80], pin_a[80]; static long pin_xlen, pin_alen;
+static int pass_n, fail_n, na_n;
+static const char *tgt;
+
+static void die(const char *s, const char *t) { fprintf(stderr, "native-ci: %s %s\n", s, t ? t : ""); exit(2); }
+static int hex_identity(const char *s, size_t n) {
+    return strlen(s) == n && strspn(s, "0123456789abcdef") == n;
+}
+static void evidence_identity(const char *cand, const char *commit) {
+    if (!hex_identity(cand, 64) || !hex_identity(commit, 40)) die("invalid candidate or commit SHA", "");
+    want_cand = cand; want_commit = commit;
+}
+static char *slurp(const char *p, size_t *n) {
+    unsigned char *b = 0; int64_t sz = 0;
+    int rc = sy_read_file(p, &b, &sz, 16 << 20);
+    if (rc == -ENOENT) return 0;
+    if (rc) die("read", p);
+    if (n) *n = (size_t)sz;
+    return (char *)b;
+}
+static void emit(const char *st, const char *check, const char *fmt, ...) {
+    char d[700]; va_list ap; va_start(ap, fmt);
+    int k = tx_vfmt(d, sizeof d, fmt, ap); va_end(ap);
+    if (k < 0) die("verdict detail", check);
+    if (!strcmp(st, "PASS")) pass_n++; else if (!strcmp(st, "FAIL")) fail_n++; else na_n++;
+    printf("%s\t%s\t%s\t%s\n", tgt, check, st, d);
+}
+static int load(const char *path, Tab *t) {
+    char *b = slurp(path, 0), *p, *e; int cap = 0;
+    *t = (Tab){0};
+    if (!b) return -1;
+    for (p = b; *p; p = e) {
+        char *f[9]; int k = 0; Row *r;
+        e = strchr(p, '\n'); if (e) *e++ = 0; else e = p + strlen(p);
+        if (!*p || *p == '#') continue;
+        f[k++] = p;
+        for (char *x = p; *x && k < 9; x++) if (*x == '\t') { *x = 0; f[k++] = x + 1; }
+        if (k != 9 || strchr(f[8], '\t') || strcmp(f[7], want_cand) || strcmp(f[8], want_commit)) {
+            t->foreign++;
+            continue;
+        }
+        if (t->n == cap) {
+            cap = cap ? cap * 2 : 256;
+            Row *next = realloc(t->r, (size_t)cap * sizeof *next);
+            if (!next) die("allocating evidence", path);
+            t->r = next;
+        }
+        r = &t->r[t->n++];
+        if (cx_fmt(r->kind, sizeof r->kind, "%s", f[0]) || cx_fmt(r->name, sizeof r->name, "%s", f[1]) ||
+            cx_fmt(r->arm, sizeof r->arm, "%s", f[2]) || cx_fmt(r->sha, sizeof r->sha, "%s", f[5]) ||
+            cx_fmt(r->note, sizeof r->note, "%s", f[6])) die("overlong evidence field", path);
+        r->rc = atoi(f[3]); r->ms = atol(f[4]);
+    }
+    free(b);
+    return 0;
+}
+static Row *find(Tab *t, const char *kind, const char *name, const char *arm, int nth) {
+    int i; if (!t || !t->r) return 0;
+    for (i = 0; i < t->n; i++) { Row *r = &t->r[i]; if (!strcmp(r->kind, kind) && !strcmp(r->name, name) && !strcmp(r->arm, arm) && nth-- == 0) return r; }
+    return 0;
+}
+static void load_units(const char *p) {
+    char *b = slurp(p, 0), *l, *e;
+    if (!b) die("cannot read units", p);
+    for (l = b; *l; l = e) {
+        e = strchr(l, '\n'); if (e) *e++ = 0; else e = l + strlen(l);
+        if (!*l || *l == '#') continue;
+        if (nunits == 256 || sscanf(l, "%7s %299s", units[nunits].mode, units[nunits].path) != 2) die("bad unit line", l);
+        if (strcmp(units[nunits].mode, "ok") && strcmp(units[nunits].mode, "reject")) die("unit mode", l);
+        Unit *u = units + nunits;
+        if (!strcmp(u->mode, "reject")) {
+            int end;
+            if (sscanf(l, "%*s %*s %d %119[^\n]%n", &u->rc, u->diag, &end) != 2 ||
+                l[end] || u->rc < 1 || u->rc > 100 || strchr(u->diag, '\t'))
+                die("reject unit needs reject PATH RC DIAGNOSTIC with 1 <= RC <= 100", l);
+        }
+        nunits++;
+    }
+    free(b);
+}
+static void load_pins(const char *p) {
+    char *b = slurp(p, 0), *l, *e;
+    if (!b) die("cannot read pins", p);
+    for (l = b; *l; l = e) {
+        char isa[16], sha[80]; long len;
+        e = strchr(l, '\n'); if (e) *e++ = 0; else e = l + strlen(l);
+        if (*l == '#' || sscanf(l, "%15s %79s %ld", isa, sha, &len) != 3) continue;
+        if (!strcmp(isa, "x86_64")) { if (cx_fmt(pin_x, sizeof pin_x, "%s", sha)) die("x86 pin", p); pin_xlen = len; }
+        if (!strcmp(isa, "arm64")) { if (cx_fmt(pin_a, sizeof pin_a, "%s", sha)) die("arm pin", p); pin_alen = len; }
+    }
+    free(b);
+    if (!pin_x[0] || !pin_a[0]) die("pins file lacks x86_64 or arm64", p);
+}
+static int addbad(char *bad, int nb, const char *fmt, ...) {
+    va_list ap; int k;
+    if (nb > 600) return nb;
+    va_start(ap, fmt); k = tx_vfmt(bad + nb, 100, fmt, ap); va_end(ap);
+    return nb + (k == -EMSGSIZE ? 99 : k > 0 ? k : 0);
+}
+static const char *basename_of(const char *p) { const char *s = strrchr(p, '/'); return s ? s + 1 : p; }
+static long minms(Tab *h, const char *name, const char *arm, int *runs, int *bad, char *sha) {
+    long m = -1; int i = 0; Row *r; *runs = 0; *bad = 0; sha[0] = 0;
+    while ((r = find(h, "big", name, arm, i++))) {
+        (*runs)++; if (r->rc != 0 || !strcmp(r->sha, "-")) (*bad)++;
+        else {
+            if (sha[0] && strcmp(sha, r->sha)) (*bad)++;
+            if (cx_fmt(sha, sizeof r->sha, "%s", r->sha)) die("timing SHA", name);
+        }
+        if (m < 0 || r->ms < m) m = r->ms;
+    }
+    return m;
+}
+static void judge(const char *target, Tab *h, Tab *ref, Tab *kt, int pct) {
+    int x86 = strstr(target, "/x86_64") != 0, na = 0, i, a; Row *r;
+    const char *arms[3] = {"emb", "ext", "k0"}; int narm = x86 ? 3 : 2;
+    char bad[700]; int nb;
+    tgt = target;
+    /* host identity */
+    r = find(h, "host", target, "-", 0);
+    if (h->foreign) emit("FAIL", "host", "%d rows carry another candidate or commit than cand %.12s commit %.12s: refused", h->foreign, want_cand, want_commit);
+    else if (ref && ref->foreign) emit("FAIL", "host", "%d reference rows carry another candidate or commit: refused", ref->foreign);
+    else if (r) emit("PASS", "host", "%s", r->note);
+    else emit("FAIL", "host", "no host row for %s (driver ran on another target or did not run)", target);
+    /* Kernels must match both the pinned identity and independent build evidence. */
+    r = find(h, "kernel", x86 ? "native" : "arm64", "-", 0);
+    if (!r) emit("FAIL", "kernel-pin", "no kernel row for the %s kernel", x86 ? "native x86_64" : "arm64");
+    else {
+        const char *pin = x86 ? pin_x : pin_a; long plen = x86 ? pin_xlen : pin_alen; long sz = 0;
+        const char *s = strstr(r->note, "size="); if (s) sz = atol(s + 5);
+        if (strcmp(r->sha, pin) || sz != plen) emit("FAIL", "kernel-pin", "sha %.16s size %ld, pin %.16s size %ld", r->sha, sz, pin, plen);
+        else {
+            Row *kr = find(kt, "kernel", r->name, "-", 0);
+            if (!kr || kt->foreign) emit("FAIL", "kernel-pin", "kernels job missing matching evidence for %s (%d foreign rows)", r->name, kt->foreign);
+            else if (kr->rc || strcmp(kr->sha, r->sha)) emit("FAIL", "kernel-pin", "collector kernel sha %.16s differs from kernels job %.16s (rc=%d)", r->sha, kr->sha, kr->rc);
+            else emit("PASS", "kernel-pin", "%s kernel sha %.16s size %ld equals pin and kernels job row", r->name, r->sha, sz);
+        }
+    }
+    if (x86) {
+        Row *k = find(h, "kernel", "k0", "-", 0), *kk = find(kt, "kernel", "k0", "-", 0);
+        Row *kn = find(kt, "kernel", "native", "-", 0);
+        if (!k) emit("FAIL", "kernel-k0", "no k0 kernel row");
+        else if (!kk || !kn || kk->rc || kn->rc || kt->foreign)
+            emit("FAIL", "kernel-k0", "kernels job lacks valid k0/native evidence (%d foreign rows)", kt->foreign);
+        else if (!hex_identity(k->sha, 64) || strcmp(k->sha, kk->sha))
+            emit("FAIL", "kernel-k0", "collector k0 sha %.16s differs from kernels job %.16s", k->sha, kk->sha);
+        else if (!strcmp(kk->sha, kn->sha)) emit("FAIL", "kernel-k0", "k0 kernel is byte-identical to the native kernel");
+        else emit("PASS", "kernel-k0", "k0 sha %.16s equals the kernels job's row", k->sha);
+    }
+    /* units: every arm, cross-arm and cross-host equal */
+    { int nok = 0, nrej = 0, wrong = 0; nb = 0; bad[0] = 0;
+      for (i = 0; i < nunits; i++) {
+        const char *u = units[i].path; int ok = !strcmp(units[i].mode, "ok"); char first[80] = "";
+        if (ok) nok++; else nrej++;
+        for (a = 0; a < narm; a++) {
+            r = find(h, "obj", u, arms[a], 0);
+            if (!r) { wrong++; nb = addbad(bad, nb,"%s:%s:missing ", basename_of(u), arms[a]); continue; }
+            if (ok) {
+                if (r->rc != 0 || !strcmp(r->sha, "-")) { wrong++; nb = addbad(bad, nb,"%s:%s:rc=%d ", basename_of(u), arms[a], r->rc); }
+                else if (first[0] && strcmp(first, r->sha)) { wrong++; nb = addbad(bad, nb,"%s:%s:differs-from-%s ", basename_of(u), arms[a], arms[0]); }
+                else if (!first[0] && cx_fmt(first, sizeof first, "%s", r->sha)) die("object SHA", u);
+            } else {
+                if (r->rc != units[i].rc || strcmp(r->sha, "-") || strcmp(r->note, "reject diag=yes")) {
+                    wrong++; nb = addbad(bad, nb, "%s:%s:not-refused-rc%d-want-rc%d-and-diag ", basename_of(u), arms[a], r->rc, units[i].rc);
+                }
+            }
+        }
+        if (ok && ref) {
+            Row *rr = find(ref, "obj", u, "k0", 0);
+            if (!rr || rr->rc != 0 || strcmp(rr->sha, first)) { wrong++; nb = addbad(bad, nb,"%s:differs-from-lnx-x86_64-k0 ", basename_of(u)); }
+        }
+      }
+      if (nunits < 24 || nok < 23 || nrej < 1) emit("FAIL", "units", "unit list too small: %d ok + %d reject (floor 23 ok + 1 reject)", nok, nrej);
+      else if (wrong) emit("FAIL", "units", "%d mismatches: %.500s", wrong, bad);
+      else emit("PASS", "units", "%d ok units byte-equal across %d arms%s, %d reject units refused with exact rc and diagnostic", nok, narm, ref ? " and equal to lnx/x86_64 k0" : "", nrej);
+    }
+    /* negative: a wrong UNISACC_KERNEL_SHA must stop the product (proves the external kernel path is the one in use) */
+    { int fl = 0; nb = 0; bad[0] = 0;
+      for (a = 1; a < narm; a++) { r = find(h, "neg", "badsha", arms[a], 0);
+        if (!r || r->rc == 0 || !strstr(r->note, "mismatch=yes")) { fl++; nb = addbad(bad, nb,"%s:%s ", arms[a], r ? r->note : "missing"); } }
+      if (fl) emit("FAIL", "kernel-sha-refusal", "wrong kernel sha not refused: %s", bad); else emit("PASS", "kernel-sha-refusal", "wrong UNISACC_KERNEL_SHA refused on every external arm"); }
+    /* plan-complete: exactly the rows plan() prints for this ISA, so a collector that skipped or dropped a command is red */
+    { int cnt[4] = {0, 0, 0, 0}, want[4], j; static const char *kinds[4] = {"obj", "neg", "hello", "big"};
+      want[0] = nunits * narm; want[1] = narm - 1; want[2] = 2; want[3] = 2 * narm;
+      for (j = 0; j < h->n; j++) for (a = 0; a < 4; a++) if (!strcmp(h->r[j].kind, kinds[a])) cnt[a]++;
+      if (cnt[0] != want[0] || cnt[1] != want[1] || cnt[2] != want[2] || cnt[3] != want[3])
+        emit("FAIL", "plan-complete", "rows obj/neg/hello/big = %d/%d/%d/%d, plan has %d/%d/%d/%d", cnt[0], cnt[1], cnt[2], cnt[3], want[0], want[1], want[2], want[3]);
+      else emit("PASS", "plan-complete", "%d planned collector rows all present (obj/neg/hello/big = %d/%d/%d/%d)", cnt[0] + cnt[1] + cnt[2] + cnt[3], cnt[0], cnt[1], cnt[2], cnt[3]); }
+    /* hello */
+    { int fl = 0; for (a = 0; a < 2; a++) { r = find(h, "hello", "run", arms[a], 0); if (!r || r->rc != 0 || strcmp(r->note, "native-ci-hello")) fl++; }
+      if (fl) emit("FAIL", "hello", "hello compile+run wrong or missing on %d of 2 arms", fl); else emit("PASS", "hello", "hello compiled with emb and ext kernels, ran, exact output"); }
+    /* the big tool: equal object, and timing */
+    { char s0[80], s1[80], s2[80]; int r0, r1, r2, b0, b1, b2; const char *big = "big"; Row *any = 0; long m0, m1, m2 = -1; int j;
+      for (j = 0; j < h->n; j++) if (!strcmp(h->r[j].kind, "big")) { any = &h->r[j]; break; }
+      if (!any) { emit("FAIL", "big-equal", "no big-tool rows"); emit("FAIL", "native-entered", "no big-tool rows"); }
+      else {
+        big = any->name;
+        m0 = minms(h, big, "emb", &r0, &b0, s0); m1 = minms(h, big, "ext", &r1, &b1, s1);
+        if (x86) m2 = minms(h, big, "k0", &r2, &b2, s2); else { r2 = 2; b2 = 0; s2[0] = 0; }
+        if (r0 < 2 || r1 < 2 || r2 < 2 || b0 || b1 || b2 || strcmp(s0, s1) || (x86 && strcmp(s0, s2))) emit("FAIL", "big-equal", "%s runs emb/ext/k0 = %d/%d/%d bad=%d/%d/%d sha %.12s %.12s %.12s", big, r0, r1, r2, b0, b1, b2, s0, s1, s2);
+        else {
+            Row *rr = ref ? find(ref, "big", big, "k0", 0) : 0;
+            if (ref && (!rr || strcmp(rr->sha, s0))) emit("FAIL", "big-equal", "%s object %.12s differs from lnx/x86_64 k0 %.12s", big, s0, rr ? rr->sha : "-");
+            else emit("PASS", "big-equal", "%s object %.12s equal across arms%s", big, s0, ref ? " and hosts" : "");
+        }
+        if (!x86) { emit("NA_BY_DESIGN", "native-entered-timing", "arm64: the kernel has no translation (emb and ext are the same 8840 byte kernel); ms emb %ld ext %ld", m0, m1); na = 1; }
+        else if (m2 <= 0 || m0 < 0 || m1 < 0) emit("FAIL", "native-entered-timing", "no timing");
+        else if (m0 * 100 > (long)pct * m2 || m1 * 100 > (long)pct * m2) emit("FAIL", "native-entered-timing", "native not at least %d%% of k0: min ms emb %ld ext %ld k0 %ld (native code probably not entered)", pct, m0, m1, m2);
+        else emit("PASS", "native-entered-timing", "min ms emb %ld ext %ld k0 %ld (limit %d%% of k0)", m0, m1, m2, pct);
+      }
+    }
+    /* entered counts: only the Linux x86_64 count kernel can write its records */
+    if (!strcmp(target, "lnx/x86_64")) {
+        r = find(h, "count", "native-count", "cnt", 0);
+        if (!r) emit("FAIL", "native-entered-count", "no count row (count kernel or tools/native-count.cx did not run)");
+        else if (r->rc != 0 || !strstr(r->note, "PASS")) emit("FAIL", "native-entered-count", "rc %d: %s", r->rc, r->note);
+        else emit("PASS", "native-entered-count", "%s", r->note);
+    } else emit("NA_BY_DESIGN", "native-entered-count", "the NATK_COUNT kernel writes its records with Linux syscall numbers (run_x86_64.S, Lxrfinished): not runnable on %s; entry is proven by native-entered-timing%s", target, x86 ? "" : " n/a (arm64 has no translation)");
+    (void)na;
+}
+static int variant(const char *src, const char *dst, const char *name) {
+    char p[4096], q[4096]; sy_dir_t d; const char *def;
+    /* k0 uses the interpreter-only index and empty assembly chunks. */
+    int k0 = !strcmp(name, "k0");
+    if (k0) def = ""; else if (!strcmp(name, "count")) def = "#define NATK_COUNT\n"; else die("variant name", name);
+    if (cx_fmt(p, sizeof p, "%s/asm", dst)) die("variant path", dst);
+    int mk = sy_mkdir(dst, 0700);
+    if ((mk && mk != -EEXIST) || sy_mkdir(p, 0700)) die("cannot create (must not exist)", p);
+    if (sy_dir_open(&d, src)) die("cannot open", src);
+    int entry;
+    while ((entry = sy_dir_next(&d)) > 0) {
+        size_t n; const char *file = d.name;
+        if (cx_fmt(p, sizeof p, "%s/%s", src, file) || cx_fmt(q, sizeof q, "%s/asm/%s", dst, file)) die("variant path", file);
+        sy_stat_t st;
+        if (sy_stat(p, &st)) die("variant stat", p);
+        if (st.kind != 'f') continue;
+        const char *empty = 0;
+        if (k0 && !strcmp(file, "native_x86_64.inc")) empty = "/* generated by tools/native-gen.cx --empty */\n.text\nnatk_find_models:\n xorl %eax,%eax\n ret\n";
+        else if (k0 && !strncmp(file, "native_x86_64_c", 15) && strstr(file, ".inc")) empty = "/* generated by tools/native-gen.cx --empty */\n.text\n";
+        if (empty) {
+            if (sy_write_file(q, empty, strlen(empty), 0600)) die("write variant", q);
+            continue;
+        }
+        char *b = slurp(p, &n);
+        if (!b) die("copy", p);
+        if (*def && !strcmp(file, "run_x86_64.S")) {
+            if (sy_write_file(q, def, strlen(def), 0600) || sy_append_file(q, b, n, 0600)) die("write counted variant", q);
+        } else if (sy_write_file(q, b, n, 0600)) die("write variant", q);
+        free(b);
+    }
+    if (sy_dir_close(&d) || entry < 0) die("read directory", src);
+    size_t n;
+    if (cx_fmt(p, sizeof p, "%s/../core.h", src) || cx_fmt(q, sizeof q, "%s/core.h", dst)) die("core.h path", src);
+    char *b = slurp(p, &n);
+    if (!b || sy_write_file(q, b, n, 0600)) die("core.h", p);
+    free(b);
+    printf("NATIVE_CI_VARIANT\t%s\t%s/asm\n", name, dst);
+    return 0;
+}
+static int extract(const char *yml, const char *step) {
+    char *b = slurp(yml, 0), *l, *e, want[400]; int in = 0, started = 0, ind = 0, n = 0;
+    if (!b) die("cannot read", yml);
+    if (cx_fmt(want, sizeof want, "- name: %s", step)) die("step name too long", step);
+    for (l = b; *l; l = e) {
+        int sp = 0; e = strchr(l, '\n'); if (e) *e++ = 0; else e = l + strlen(l);
+        while (l[sp] == ' ') sp++;
+        if (!in) { if (!strcmp(l + sp, want)) in = 1; continue; }
+        if (!started) { if (!strncmp(l + sp, "run: |", 6)) started = 1; else if (!strncmp(l + sp, "- name:", 7)) die("step has no run block", step); continue; }
+        if (!ind) { ind = sp; if (!ind) die("empty run block", step); }
+        if (*(l + sp) && sp < ind) break;
+        puts(*(l + sp) ? l + ind : ""); n++;
+    }
+    if (!n) die("step not found or empty", step);
+    free(b);
+    return 0;
+}
+static int summary(const char *dir, Tab *kt, int pct) {
+    static const char *hosts[6] = {"lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"};
+    Tab t[6], *ref = 0; int i, have = 0; char p[600];
+    for (i = 0; i < 6; i++) {
+        char f[40]; if (cx_fmt(f, sizeof f, "host-%s.tsv", hosts[i])) die("host name", hosts[i]);
+        for (char *s = f; *s; s++) if (*s == '/') *s = '-';
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, f)) die("host evidence path", dir);
+        if (load(p, &t[i]) || (!t[i].n && !t[i].foreign)) { tgt = hosts[i]; emit("FAIL", "evidence", "%s missing or empty: the cell did not run or did not upload", f); t[i].n = -1; continue; }
+        have++; if (i == 0) ref = &t[0];
+    }
+    if (!ref) printf("lnx/x86_64\tref\tFAIL\tno lnx/x86_64 table: no cross-host reference\n"), fail_n++;
+    for (i = 0; i < 6; i++) if (t[i].n >= 0) { judge(hosts[i], &t[i], ref, kt, pct); }
+    for (i = 0; i < 6; i++) free(t[i].r);
+    printf("NATIVE_CI\thosts=%d/6\tpass=%d\tfail=%d\tna_by_design=%d\n", have, pass_n, fail_n, na_n);
+    printf("NATIVE_CI_VERDICT\t%s\n", have == 6 && fail_n == 0 ? "PASS" : "FAIL");
+    return have == 6 && fail_n == 0 ? 0 : 1;
+}
+/* plan ISA UNITS: the collector's command list, one row per product run, in the order the posix collector runs them.
+ * kind name arm note args; {o} {exe} {hello} are replaced by the Windows collector with files under its work dir. */
+static int plan(const char *isa, const char *unitsfile) {
+    int x86 = !strcmp(isa, "x86_64"), narm = x86 ? 3 : 2, a, i, r; const char *arms[3] = {"emb", "ext", "k0"};
+    if (!x86 && strcmp(isa, "arm64")) die("ISA is x86_64 or arm64", isa);
+    load_units(unitsfile);
+    for (i = 0; i < nunits; i++) for (a = 0; a < narm; a++)
+        printf("obj\t%s\t%s\t%s\t-c -b lnx/x86_64 %s -o {o}\t%s\n", units[i].path, arms[a], units[i].mode, units[i].path, units[i].diag[0] ? units[i].diag : "-");
+    for (a = 1; a < narm; a++) printf("neg\tbadsha\t%s\t-\t-c -b lnx/x86_64 examples/hello.c -o {o}\n", arms[a]);
+    for (a = 0; a < 2; a++) printf("hello\trun\t%s\t-\t-o {exe} {hello}\n", arms[a]);
+    for (r = 1; r <= 2; r++) for (a = 0; a < narm; a++) printf("big\ttools/devsvc-core.cx\t%s\trun%d\t-c -b lnx/x86_64 tools/devsvc-core.cx -o {o}\n", arms[a], r);
+    return 0;
+}
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "plan")) return plan(argv[2], argv[3]);
+    if (argc >= 5 && !strcmp(argv[1], "variant")) return variant(argv[2], argv[3], argv[4]);
+    if (argc == 4 && !strcmp(argv[1], "extract")) return extract(argv[2], argv[3]);
+    if (argc == 9 && !strcmp(argv[1], "summary")) {
+        Tab kt;
+        evidence_identity(argv[6], argv[7]);
+        load_pins(argv[3]); load_units(argv[4]);
+        if (load(argv[8], &kt) || (!kt.n && !kt.foreign)) die("cannot read kernels table", argv[8]);
+        int rc = summary(argv[2], &kt, atoi(argv[5]));
+        free(kt.r);
+        return rc;
+    }
+    if (argc == 11 && !strcmp(argv[1], "judge")) {
+        Tab h, ref = {0}, kt;
+        evidence_identity(argv[8], argv[9]);
+        load_pins(argv[5]); load_units(argv[6]);
+        if (load(argv[3], &h) || (!h.n && !h.foreign)) die("cannot read host table", argv[3]);
+        if (strcmp(argv[4], "-") && load(argv[4], &ref)) die("cannot read ref table", argv[4]);
+        if (load(argv[10], &kt) || (!kt.n && !kt.foreign)) die("cannot read kernels table", argv[10]);
+        judge(argv[2], &h, strcmp(argv[4], "-") ? &ref : 0, &kt, atoi(argv[7]));
+        free(h.r); free(ref.r); free(kt.r);
+        printf("NATIVE_CI\t%s\tpass=%d\tfail=%d\tna_by_design=%d\n", argv[2], pass_n, fail_n, na_n);
+        return fail_n ? 1 : 0;
+    }
+    fprintf(stderr, "usage: native-ci.cx variant SRC DST k0|count | extract YML STEP | summary DIR PINS UNITS PCT CAND COMMIT KERNELS | judge TARGET HOST REF|- PINS UNITS PCT CAND COMMIT KERNELS | plan ISA UNITS\n");
+    return 2;
+}
