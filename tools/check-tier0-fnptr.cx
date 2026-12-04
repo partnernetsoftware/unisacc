@@ -1,0 +1,106 @@
+/* tools/check-tier0-fnptr.cx - function pointers, brace-list local arrays and integer macro constants in cx/tier0/emit.cx.
+ *
+ * Usage: cx tools/check-tier0-fnptr.cx -- [--repo DIR]
+ *
+ * Each fixture is written to a session temp dir, run through `emit.cx -- CASE` and through the reference arm
+ * (`sh ./unisacc.com CASE --`); the exit codes must be equal and nonzero-informative (the programs return a
+ * value computed from every feature). Remaining function-pointer rejects (array of function pointers) must still
+ * REJECT with kind function-pointer. Prints T0FNPTR_SUMMARY pass=A/N; exit 0 only when all pass. */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static char g_dir[512], g_repo[512];
+static char g_out[65536];
+static void out(const char *s) { sy_write_all(1, s, tx_len(s, 1L << 20)); }
+static int put(const char *name, const char *body, char *path) {
+    tx_snprintf(path, 600, "%s/%s", g_dir, name);
+    return sy_write_file(path, body, tx_len(body, 1L << 24), 0644);
+}
+static int run(const char *cmd) {
+    char *av[6]; int cut = 0;
+    av[0] = "timeout"; av[1] = "40"; av[2] = "sh"; av[3] = "-c"; av[4] = (char *)cmd; av[5] = 0;
+    g_out[0] = 0;
+    return sy_run(av, g_out, sizeof g_out, &cut);
+}
+static int run_emit(const char *path) { char c[2048]; tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path); return run(c); }
+static int run_ref(const char *path) { char c[2048]; tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com %s -- >/dev/null 2>&1", g_repo, path); return run(c); }
+static int has(const char *hay, const char *needle) {
+    long i, j, n = tx_len(needle, 4096);
+    for (i = 0; hay[i]; i++) { for (j = 0; j < n && hay[i + j] == needle[j]; j++) ; if (j == n) return 1; }
+    return 0;
+}
+#define NCASE 5
+static const char *cases[NCASE][2] = {
+    { "fn-local-global-call",
+      "static int add(int a, int b) { return a + b; }\n"
+      "static int mul(int a, int b) { return a * b; }\n"
+      "int (*g_op)(int, int);\n"
+      "int main(void) {\n"
+      "    int (*p)(int, int) = add;\n"
+      "    g_op = mul;\n"
+      "    return p(3, 4) + g_op(5, 6) + (*p)(1, 1);\n"
+      "}\n" },
+    { "fn-typedef-param-member-cast",
+      "typedef int (*binop)(int, int);\n"
+      "struct ops { binop f; void (*h)(void *); int tag; };\n"
+      "static int sub(int a, int b) { return a - b; }\n"
+      "static int hits;\n"
+      "static void hook(void *ud) { hits += *(int *)ud; }\n"
+      "static int apply(binop f, int a, int b) { return f(a, b); }\n"
+      "static int run2(int (*f)(int, int), void (*h)(void *), int *ud) { h(ud); return f(9, 2); }\n"
+      "int main(void) {\n"
+      "    struct ops o; int v = 7; long raw;\n"
+      "    o.f = sub; o.h = hook; o.tag = 3;\n"
+      "    raw = (long)(void (*)(void *))hook;\n"
+      "    ((void (*)(void *))raw)(&v);\n"
+      "    return apply(o.f, 20, 5) + o.f(8, 1) + run2(o.f, o.h, &v) + hits + o.tag;\n"
+      "}\n" },
+    { "fn-six-args-nested-call",
+      "static int six(int a, int b, int c, int d, int e, int f) { return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f; }\n"
+      "static int id(int x) { return x; }\n"
+      "int main(void) {\n"
+      "    int (*s)(int, int, int, int, int, int) = six; int (*i)(int) = id;\n"
+      "    return s(i(1), 2, i(3), 4, 5, i(6)) & 127;\n"
+      "}\n" },
+    { "local-array-brace-init",
+      "int main(void) {\n"
+      "    char *v[] = { \"sh\", \"unisacc\", 0 };\n"
+      "    int n[5] = { 4, 3 };\n"
+      "    long w[] = { 10, 20, 30, };\n"
+      "    int i, t = 0;\n"
+      "    for (i = 0; v[i]; i++) t += v[i][0];\n"
+      "    for (i = 0; i < 5; i++) t += n[i];\n"
+      "    return (t + w[0] + w[1] + w[2]) & 127;\n"
+      "}\n" },
+    { "macro-constants-no-directive",
+      "int main(void) { int x = -EINVAL; return (x == -22 ? 5 : 1) + ENOENT + EEXIST; }\n" },
+};
+static const char *rej_body = "int main(void) {\n int (*p[2])(void);\n return 0;\n}\n";
+
+int main(int argc, char **argv) {
+    int i, pass = 0, total = NCASE + 1; char path[600], b[1024]; const char *td;
+    tx_snprintf(g_repo, sizeof g_repo, ".");
+    for (i = 1; i + 1 < argc; i++) if (!tx_cmp(argv[i], tx_len(argv[i], 16), "--repo", 6)) tx_snprintf(g_repo, sizeof g_repo, "%s", argv[i + 1]);
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "t0fnptr", g_dir, (int)sizeof g_dir) != 0) { out("cannot create fixture dir\n"); return 2; }
+    for (i = 0; i < NCASE; i++) {
+        char nm[64]; int e, r;
+        tx_snprintf(nm, sizeof nm, "f%d.cx", i + 1);
+        if (put(nm, cases[i][1], path) != 0) { out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path);
+        tx_snprintf(b, sizeof b, "%s\tCASE\t%s\temit=%d\tref=%d\n", (e == r && r != 0 && r < 126) ? "PASS" : "FAIL", cases[i][0], e, r);
+        out(b); if (e == r && r != 0 && r < 126) pass++;
+    }
+    {
+        int e, ok;
+        if (put("rj.cx", rej_body, path) != 0) { out("cannot write fixture\n"); return 2; }
+        e = run_emit(path);
+        ok = e == 3 && has(g_out, "REJECT\tfunction-pointer\t") && has(g_out, ":2\t");
+        tx_snprintf(b, sizeof b, "%s\tREJCASE\tarray-of-function-pointers\trc=%d\n", ok ? "PASS" : "FAIL", e); out(b); if (ok) pass++;
+    }
+    tx_snprintf(b, sizeof b, "T0FNPTR_SUMMARY\tpass=%d/%d\n", pass, total); out(b);
+    return pass == total ? 0 : 1;
+}
