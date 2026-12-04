@@ -728,6 +728,37 @@ static int dim2(int t) {
     }
     return t;
 }
+/* brace initialiser of the (already zeroed) object of type T at rbp + OFF: members in declaration order, nested braces
+ * for a struct or array member, a string for a char array, any expression for a scalar; the unlisted tail stays zero.
+ * Designated initialisers and a union's second member reject. */
+static void init_obj(long off, int t) {
+    int k = ty_kind(t), i = 0, n;
+    lex_need(&E, "{");
+    n = (k == TK_ARR) ? ty_alen(t) : (k == TK_UNION ? (ty_nfld(t) ? 1 : 0) : ty_isrec(t) ? ty_nfld(t) : 1);
+    while (!lex_is_p(&E, "}")) {
+        long foff = 0; int ft;
+        if (lex_is_p(&E, ".") || lex_is_p(&E, "[")) e_rej("unsupported-decl", "designated initialiser");
+        if (i >= n) e_rej("unsupported-decl", "too many initialisers");
+        if (k == TK_ARR) { ft = ty_base(t); foff = (long)i * ty_size(ft); }
+        else if (ty_isrec(t)) ft = ty_fld_at(t, i, &foff);
+        else ft = t;
+        if (lex_is_p(&E, "{") && (ty_isrec(ft) || ty_kind(ft) == TK_ARR)) init_obj(off + foff, ft);
+        else if (E.tk == 's' && ty_kind(ft) == TK_ARR && ty_size(ty_base(ft)) == 1) { /* char member from a string */
+            long len = E.dn - E.tv - 1, kk, cnt = ty_alen(ft);
+            if (len > cnt) e_rej("unsupported-decl", "too many array initialisers");
+            for (kk = 0; kk < len; kk++) { b3(&E, 0x48, 0x8D, 0x85); d32(&E, off + foff + kk); mov_rcx_rax(&E); imm(&E, (unsigned char)g_data[E.tv + kk]); assign_to(ty_base(ft)); }
+            lex_nx(&E);
+        } else {
+            if (ty_isrec(ft) || ty_kind(ft) == TK_ARR) e_rej("unsupported-decl", "aggregate member initialised without braces");
+            b3(&E, 0x48, 0x8D, 0x85); d32(&E, off + foff); push(&E);
+            if (ty_isrec(rval(assign()))) e_rej("syntax", "struct initialiser type mismatch");
+            pop_rcx(&E); assign_to(ft);
+        }
+        i++;
+        if (lex_is_p(&E, ",")) lex_nx(&E); else break;
+    }
+    lex_need(&E, "}");
+}
 static void decl_local(void) {
     int sz, base;
     t_istd = 0; base = base_ty(&sz);
@@ -793,7 +824,15 @@ static void decl_local(void) {
                 if (lex_is_p(&E, ",")) { lex_nx(&E); continue; }
                 lex_need(&E, ";"); return;
             }
-            lex_nx(&E); b3(&E, 0x48, 0x8D, 0x85); d32(&E, -E.frame); push(&E); { int rt = rval(assign()); if (ty_isrec(t) != ty_isrec(rt)) e_rej("syntax", "struct initialiser type mismatch"); } pop_rcx(&E); assign_to(t);
+            lex_nx(&E);
+            if (lex_is_p(&E, "{") && ty_isrec(t)) { /* struct x = { ... }: zero the object, then store the listed members */
+                long sz = ty_size(t);
+                b3(&E, 0x48, 0x8D, 0xBD); d32(&E, -E.frame); b1(&E, 0xB9); d32(&E, sz); b2(&E, 0x31, 0xC0); b2(&E, 0xF3, 0xAA); /* lea rdi; mov ecx, size; xor eax,eax; rep stosb */
+                init_obj(-E.frame, t);
+                if (lex_is_p(&E, ",")) { lex_nx(&E); continue; }
+                lex_need(&E, ";"); return;
+            }
+            b3(&E, 0x48, 0x8D, 0x85); d32(&E, -E.frame); push(&E); { int rt = rval(assign()); if (ty_isrec(t) != ty_isrec(rt)) e_rej("syntax", "struct initialiser type mismatch"); } pop_rcx(&E); assign_to(t);
         }
         if (lex_is_p(&E, ",")) { lex_nx(&E); continue; }
         lex_need(&E, ";"); return;
