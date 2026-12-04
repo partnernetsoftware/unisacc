@@ -1,0 +1,144 @@
+/* tools/check-t0-l0wrap.cx - check for the generated L0 wrappers (tools/t0-l0lib.cx wrapgen/build, exec/facts/tier0-l0wrap.tsv).
+ *
+ * Usage: cx tools/check-t0-l0wrap.cx -- [--repo DIR]
+ *
+ * (1) wrapgen over the real header yields, for every name of the table, a t0_NAME( definition without a leading static and with the
+ *     header's own body (no hand-kept copy); a name the header does not define makes wrapgen fail instead of being skipped.
+ * (2) every table name has a row in exec/facts/tier0-prelude.tsv whose l0 column is t0_NAME.
+ * (3) drift: wrapgen over a header copy in which strcspn's body is changed (`__u_i = 0;` -> `__u_i = 1;`) must produce different wrapper text,
+ *     carrying the change inside t0_strcspn and nowhere else; the stale text (from the unmutated header) compared against it must be reported
+ *     as drift (that is the mutation that goes red: MUTATION drift=red); the same text compared with itself must be reported as same.
+ * (4) tools/t0-l0lib.cx holds no hand-written t0_ function bodies.
+ * (5) build puts every t0_NAME into l0.sig.
+ * Prints CHECK_T0_L0WRAP<TAB>failed=N and one PASS/FAIL line per assertion; exit 0 only when failed=0. */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use text.text
+#pragma cx use mem.bytes
+
+static char g_dir[512], g_repo[512];
+static char g_out[65536];
+static int g_fail;
+
+static void out(const char *s) { sy_write_all(1, s, tx_len(s, 1L << 20)); }
+static int run(const char *cmd) {
+    char *av[6]; int cut = 0;
+    av[0] = "timeout"; av[1] = "80"; av[2] = "sh"; av[3] = "-c"; av[4] = (char *)cmd; av[5] = 0;
+    g_out[0] = 0;
+    return sy_run(av, g_out, sizeof g_out, &cut);
+}
+static void verdict(const char *name, int ok) { char b[300]; if (!ok) g_fail++; tx_snprintf(b, sizeof b, "%s\t%s\n", ok ? "PASS" : "FAIL", name); out(b); }
+static int has(const char *hay, const char *needle) {
+    long i, j, n = tx_len(needle, 4096);
+    for (i = 0; hay[i]; i++) { for (j = 0; j < n && hay[i + j] == needle[j]; j++) ; if (j == n) return 1; }
+    return 0;
+}
+/* index of the first occurrence of NEEDLE in HAY[from..), or -1 */
+static long find_from(const char *hay, long hn, long from, const char *needle) {
+    long i, j, n = tx_len(needle, 4096);
+    for (i = from; i + n <= hn; i++) { for (j = 0; j < n && hay[i + j] == needle[j]; j++) ; if (j == n) return i; }
+    return -1;
+}
+/* drift verdict: 1 when the stale text differs from the text the header gives now */
+static int drift(const char *stale, long sn, const char *fresh, long fn) { long i; if (sn != fn) return 1; for (i = 0; i < sn; i++) if (stale[i] != fresh[i]) return 1; return 0; }
+
+int main(int argc, char **argv) {
+    int i; const char *td; char cmd[2048], p[700]; unsigned char *w0 = 0, *w1 = 0, *hd = 0, *tb = 0, *pt = 0, *lib = 0; int64_t n0 = 0, n1 = 0, hn = 0, tn = 0, pn = 0, ln = 0;
+    tx_snprintf(g_repo, sizeof g_repo, ".");
+    for (i = 1; i + 1 < argc; i++) if (!tx_cmp(argv[i], tx_len(argv[i], 16), "--repo", 6)) tx_snprintf(g_repo, sizeof g_repo, "%s", argv[i + 1]);
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "t0wrap", g_dir, (int)sizeof g_dir) != 0) { out("cannot create dir\n"); return 2; }
+
+    /* (1) wrapgen on the real header */
+    tx_snprintf(cmd, sizeof cmd, "cd %s && sh ./unisacc.com tools/t0-l0lib.cx -- wrapgen exec/facts/tier0-l0wrap.tsv > %s/w0.txt 2>/dev/null", g_repo, g_dir);
+    verdict("wrapgen-real-header-rc0", run(cmd) == 0);
+    tx_snprintf(p, sizeof p, "%s/w0.txt", g_dir);
+    if (sy_read_file(p, &w0, &n0, 1 << 22) || n0 == 0) { verdict("wrapgen-output-nonempty", 0); n0 = 0; } else verdict("wrapgen-output-nonempty", 1);
+    tx_snprintf(p, sizeof p, "%s/exec/facts/tier0-l0wrap.tsv", g_repo);
+    if (sy_read_file(p, &tb, &tn, 1 << 20)) { out("cannot read the table\n"); return 2; }
+    tx_snprintf(p, sizeof p, "%s/exec/facts/tier0-prelude.tsv", g_repo);
+    if (sy_read_file(p, &pt, &pn, 1 << 22)) { out("cannot read the prelude table\n"); return 2; }
+    {
+        long k = 0; int nnames = 0, defs = 0, pre = 0;
+        while (k < tn) {
+            long e = k, q; char nm[64], pat[96], row[96];
+            while (e < tn && tb[e] != '\n') e++;
+            if (tb[k] != '#' && e > k) {
+                for (q = 0; k + q < e && tb[k + q] != '\t' && q < 63; q++) nm[q] = (char)tb[k + q];
+                nm[q] = 0; nnames++;
+                tx_snprintf(pat, sizeof pat, " t0_%s(", nm);
+                tx_snprintf(row, sizeof row, "\n%s\tfunc\t", nm);
+                { char look[96]; long at; tx_snprintf(look, sizeof look, "t0_%s(", nm);
+                  at = find_from((const char *)w0, n0, 0, look);
+                  if (at >= 0 && (at == 0 || w0[at - 1] == ' ' || w0[at - 1] == '*' || w0[at - 1] == '\n')) defs++; }
+                { char tw[96]; tx_snprintf(tw, sizeof tw, "\tt0_%s\t", nm);
+                  if (find_from((const char *)pt, pn, 0, row) >= 0 && find_from((const char *)pt, pn, 0, tw) >= 0) pre++; }
+            }
+            k = e + 1;
+        }
+        verdict("every-table-name-has-a-generated-definition", nnames > 0 && defs == nnames);
+        verdict("every-table-name-has-a-prelude-row-with-l0-t0_NAME", nnames > 0 && pre == nnames);
+    }
+    verdict("no-static-in-generated-text", !has((const char *)w0, "static int t0_") && !has((const char *)w0, "\nstatic "));
+    /* a name the header does not define fails the generator instead of being skipped */
+    { char bad[700]; tx_snprintf(bad, sizeof bad, "%s/bad.tsv", g_dir); sy_write_file(bad, "no_such_header_function_xyz\tx\n", 30, 0644);
+      tx_snprintf(cmd, sizeof cmd, "cd %s && sh ./unisacc.com tools/t0-l0lib.cx -- wrapgen %s >/dev/null 2>&1", g_repo, bad);
+      verdict("unknown-name-fails-the-generator", run(cmd) != 0); }
+
+    /* (3) drift mutation: change strcspn's body in a header copy */
+    tx_snprintf(p, sizeof p, "%s/include/cx-flat.h", g_repo);
+    if (sy_read_file(p, &hd, &hn, 1 << 26)) { out("cannot read the header\n"); return 2; }
+    {
+        long s0 = find_from((const char *)hd, hn, 0, "static __u_word strcspn("), z = s0 < 0 ? -1 : find_from((const char *)hd, hn, s0, "__u_i = 0;");
+        int ok = z > 0;
+        if (ok) {
+            char *mut = malloc((size_t)hn + 8);
+            mm_copy(mut, hn + 8, hd, hn); mut[z + 8] = '1'; /* "__u_i = 0;" -> "__u_i = 1;" : the digit is the 9th byte */
+            tx_snprintf(p, sizeof p, "%s/hdr-mut.h", g_dir);
+            ok = sy_write_file(p, mut, hn, 0644) == 0; free(mut);
+            tx_snprintf(cmd, sizeof cmd, "cd %s && T0_L0_HEADER=%s/hdr-mut.h sh ./unisacc.com tools/t0-l0lib.cx -- wrapgen exec/facts/tier0-l0wrap.tsv > %s/w1.txt 2>/dev/null", g_repo, g_dir, g_dir);
+            ok = ok && run(cmd) == 0;
+            tx_snprintf(p, sizeof p, "%s/w1.txt", g_dir);
+            ok = ok && sy_read_file(p, &w1, &n1, 1 << 22) == 0;
+        }
+        verdict("drift-mutation-wrapgen-ran", ok);
+        if (ok) {
+            long a = find_from((const char *)w1, n1, 0, "t0_strcspn("), b = find_from((const char *)w1, n1, a, "__u_i = 1;"), c = find_from((const char *)w1, n1, a, "\n}\n"), d = -1, k, diffs = 0;
+            verdict("drift-reaches-the-wrapper", n0 == n1 && drift((const char *)w0, n0, (const char *)w1, n1));
+            verdict("drift-sits-inside-t0_strcspn", a >= 0 && b > a && c > b);
+            for (k = 0; k < n0 && k < n1; k++) if (w0[k] != w1[k]) { diffs++; d = k; }
+            verdict("drift-changes-exactly-one-byte", diffs == 1 && d > a && d < c);
+            /* the mutation that goes red: stale text against the fresh text is drift; text against itself is not */
+            verdict("MUTATION drift=red", drift((const char *)w0, n0, (const char *)w1, n1) == 1);
+            verdict("same-text-is-not-drift", drift((const char *)w0, n0, (const char *)w0, n0) == 0);
+        }
+    }
+    /* (4) no hand-written t0_ bodies in the builder */
+    tx_snprintf(p, sizeof p, "%s/tools/t0-l0lib.cx", g_repo);
+    if (sy_read_file(p, &lib, &ln, 1 << 22)) { out("cannot read t0-l0lib.cx\n"); return 2; }
+    verdict("no-hand-written-t0-bodies-in-builder", !has((const char *)lib, "\"int t0_") && !has((const char *)lib, "\"void *t0_") && !has((const char *)lib, "\"long t0_"));
+    /* (5) build puts every t0_NAME into l0.sig */
+    tx_snprintf(cmd, sizeof cmd, "cd %s && sh ./unisacc.com tools/t0-l0lib.cx -- build %s/l0 2>&1 | tail -1", g_repo, g_dir);
+    verdict("build-ok", run(cmd) == 0 && has(g_out, "T0_BUILD_OK"));
+    {
+        unsigned char *sg = 0; int64_t sn = 0; long k = 0; int nnames = 0, got = 0;
+        tx_snprintf(p, sizeof p, "%s/l0/l0.sig", g_dir);
+        if (sy_read_file(p, &sg, &sn, 1 << 22)) sn = 0;
+        while (k < tn) {
+            long e = k, q; char nm[64], row[96];
+            while (e < tn && tb[e] != '\n') e++;
+            if (tb[k] != '#' && e > k) {
+                for (q = 0; k + q < e && tb[k + q] != '\t' && q < 63; q++) nm[q] = (char)tb[k + q];
+                nm[q] = 0; nnames++;
+                tx_snprintf(row, sizeof row, "\nt0_%s\t", nm);
+                if (sn > 0 && (find_from((const char *)sg, sn, 0, row + 1) == 0 || find_from((const char *)sg, sn, 0, row) >= 0)) got++;
+            }
+            k = e + 1;
+        }
+        verdict("l0-sig-has-every-t0-name", nnames > 0 && got == nnames);
+    }
+    { char b[100]; tx_snprintf(b, sizeof b, "CHECK_T0_L0WRAP\tfailed=%d\n", g_fail); out(b); }
+    return g_fail ? 1 : 0;
+}
