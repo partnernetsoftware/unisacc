@@ -1034,6 +1034,30 @@ static void top_collect(void) {
         while (sy_guard(skip1, 0)) cr_add();
     }
 }
+/* program-level guard family: a stack of records in the guest. sy_guard(fn, ud) pushes rbp rbx r12-r15 r9 and the previous top, records rsp in
+ * a data cell, calls fn through the unit-convention function value (arg0 in rax) and returns 0; sy_guard_fail reloads rsp from the cell and
+ * returns 1 from the innermost sy_guard (aborting with ud2 when no guard is active); sy_guard_active is top != 0. */
+static long t_goff[3], t_gcell; static int t_gen;
+static void t_cell(void) { b2(&E, 0x49, 0xBB); { int k; for (k = 0; k < 8; k++) b1(&E, (int)(((unsigned long)(g_data + t_gcell) >> (8 * k)) & 255)); } }
+static void t_guard_emit(void) {
+    long lexit, i;
+    if (t_gen) return;
+    t_gen = 1;
+    E.dn = (E.dn + 7) & ~7L; t_gcell = E.dn; for (i = 0; i < 8; i++) g_data[E.dn + i] = 0; E.dn += 8;
+    t_goff[0] = E.cn;
+    b3(&E, 0x48, 0x85, 0xFF); b2(&E, 0x75, 0x08); b3(&E, 0x48, 0xC7, 0xC0); d32(&E, -22); b1(&E, 0xC3);
+    b1(&E, 0x55); b1(&E, 0x53); b2(&E, 0x41, 0x54); b2(&E, 0x41, 0x55); b2(&E, 0x41, 0x56); b2(&E, 0x41, 0x57); b2(&E, 0x41, 0x51);
+    t_cell(); b3(&E, 0x49, 0x8B, 0x03); b1(&E, 0x50); b3(&E, 0x49, 0x89, 0x23); b4(&E, 0x48, 0x83, 0xEC, 0x08);
+    b3(&E, 0x49, 0x89, 0xFA); b3(&E, 0x48, 0x89, 0xF0); b3(&E, 0x41, 0xFF, 0xD2); b2(&E, 0x31, 0xC0); b4(&E, 0x48, 0x83, 0xC4, 0x08);
+    lexit = E.cn;
+    b1(&E, 0x59); t_cell(); b3(&E, 0x49, 0x89, 0x0B);
+    b2(&E, 0x41, 0x59); b2(&E, 0x41, 0x5F); b2(&E, 0x41, 0x5E); b2(&E, 0x41, 0x5D); b2(&E, 0x41, 0x5C); b1(&E, 0x5B); b1(&E, 0x5D); b1(&E, 0xC3);
+    t_goff[1] = E.cn;
+    t_cell(); b3(&E, 0x49, 0x8B, 0x03); b3(&E, 0x48, 0x85, 0xC0); b2(&E, 0x75, 0x02); b2(&E, 0x0F, 0x0B);
+    b3(&E, 0x48, 0x89, 0xC4); b1(&E, 0xB8); d32(&E, 1); jmp_to(&E, lexit);
+    t_goff[2] = E.cn;
+    t_cell(); b3(&E, 0x49, 0x8B, 0x03); b3(&E, 0x48, 0x85, 0xC0); b3(&E, 0x0F, 0x95, 0xC0); b4(&E, 0x48, 0x0F, 0xB6, 0xC0); b1(&E, 0xC3);
+}
 /* resolve patch i once its callee has an offset: rel32 for calls, absolute imm64 for a function name used as a value */
 static void t_patch(int i) {
     long off = g_f[g_p[i].fn].off;
@@ -1071,11 +1095,11 @@ static void t_parse(void *ud) {
                     g_f[f].off = l_stub((unsigned long)(void *)t_exit, 0);
                     put32(&E, g_p[i].pos, g_f[f].off - (g_p[i].pos + 4)); continue;
                 }
-                { /* guard family: the host's own sy_guard (setjmp cannot be tier0 code); a program-level guard nests under the one around main */
-                    unsigned long ha = !e_cmp(nm0, "sy_guard") ? (unsigned long)(void *)sy_guard : !e_cmp(nm0, "sy_guard_fail") ? (unsigned long)(void *)sy_guard_fail
-                                     : !e_cmp(nm0, "sy_guard_active") ? (unsigned long)(void *)sy_guard_active
-                                     : !e_cmp(nm0, "cx_runv_timeout") ? (unsigned long)(void *)t_runv_timeout : 0;
-                    if (ha) { g_f[f].off = l_stub(ha, 0); t_patch(i); continue; }
+                { /* guard family: emitted here as machine code (setjmp is not tier0 code and host guards cannot call back into SysV code
+                     safely); cx_runv_timeout: host body behind an l0 stub */
+                    int gi = !e_cmp(nm0, "sy_guard") ? 0 : !e_cmp(nm0, "sy_guard_fail") ? 1 : !e_cmp(nm0, "sy_guard_active") ? 2 : -1;
+                    if (gi >= 0) { t_guard_emit(); g_f[f].off = t_goff[gi]; t_patch(i); continue; }
+                    if (!e_cmp(nm0, "cx_runv_timeout")) { g_f[f].off = l_stub((unsigned long)(void *)t_runv_timeout, 0); t_patch(i); continue; }
                 }
                 if (k >= 0 && t_prk[k] == 2 && t_prl[k][0]) to = t_prl[k];
                 if (to && (g2 = find_f(to)) >= 0 && g_f[g2].off >= 0) { g_f[f].off = g_f[g2].off; }
@@ -1108,7 +1132,7 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     if (sy_map_none(&mem, E_CODE) != 0 || sy_protect_rw(mem, E_CODE) != 0) { if (why) tx_snprintf(why, whycap, "internal:map"); return 2; }
     E.c = (unsigned char *)mem;
     t_nu = 0; t_ppn = 0; t_rkind[0] = 0; t_rfile[0] = 0; t_rdet[0] = 0;
-    t_ntag = 0; t_ntd = 0; t_nen = 0; t_istd = 0; ty_reset();
+    t_ntag = 0; t_ntd = 0; t_nen = 0; t_istd = 0; t_gen = 0; ty_reset();
     { int k; for (k = 0; k < 8192; k++) g_fh[k] = 0; } /* function hash lives outside E: stale slots made a second run dup-def */ t_rline = 0;
     { char w[512]; int r = t_load(E.fn, (const char *)src, n, w, sizeof w);
       if (r) { sy_unmap(mem, E_CODE);
