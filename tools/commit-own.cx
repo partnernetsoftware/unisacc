@@ -150,7 +150,15 @@ static const char *co_slotdir(void) {
     if (dir[0]) return dir;
     char gdir[4096], h[65];
     char *gv[] = {"git", "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
-    if (run(gv, gdir, sizeof gdir) == 0 && gdir[0] && !sy_sha256_hex(gdir, strlen(gdir), h) &&
+    /* A push replay runs under a fresh scratch GIT_DIR with GIT_OBJECT_DIRECTORY=<real common dir>/objects.
+       Key the slot by that real common dir, so the replay reuses the repository's slot roots and their warm
+       -run cache instead of compiling every derive and gate tool cold under a new slot path. */
+    const char *od = sy_env("GIT_OBJECT_DIRECTORY");
+    long odn = od ? tx_len(od, (long)sizeof gdir + 8) : 0;
+    int from_od = od && od[0] == '/' && odn > 8 && odn - 8 < (long)sizeof gdir && tx_eqz(od + odn - 8, "/objects") &&
+                  !mm_copy(gdir, sizeof gdir, od, (size_t)(odn - 8));
+    if (from_od) gdir[odn - 8] = 0;
+    if ((from_od || run(gv, gdir, sizeof gdir) == 0) && gdir[0] && !sy_sha256_hex(gdir, strlen(gdir), h) &&
         tx_snprintf(dir, sizeof dir, "%s/commit-own-%.16s", td, h) < (int)sizeof dir &&
         (sy_mkdir(dir, 0700) == 0 || sy_exists(dir) == 1)) return dir;
     dir[0] = 0;
@@ -346,7 +354,11 @@ static int co_replay_wait(int64_t deadline, int attempt) {
     "GIT_DIR=\"$_g\" GIT_WORK_TREE=\"$_r\" GIT_INDEX_FILE=\"$_si\" git -C \"$_r\" update-index -q --refresh && " \
     "printf '%s\\n%s\\n%s\\n' \"$_g\" \"$_pw\" \"$_nt\" >\"$_m\" || { rm -rf \"$_r\" \"$_m\" \"$_si\"; return 1; }; " \
     "fi; " \
+    "if [ -d \"$_r/archive\" ] && [ ! -L \"$_r/archive\" ]; then rm -rf \"$_r/archive\"; fi; " \
     "for _e in * .[!.]*; do [ \"$_e\" = .devsvc ] || [ -e \"$_r/$_e\" ] || [ -L \"$_r/$_e\" ] || [ ! -e \"$_e\" ] || ln -s \"$_pw/$_e\" \"$_r/$_e\"; done; " \
+    /* archive/ is left out of the slot and normally reached through the work-tree symlink above; a push replay's \
+       work tree is an empty scratch, so check archive/ out of the slot index or doc-links sees every archive link broken. */ \
+    "if [ ! -e \"$_r/archive\" ] && [ ! -L \"$_r/archive\" ]; then GIT_INDEX_FILE=\"$_si\" git ls-files -z -- archive | GIT_INDEX_FILE=\"$_si\" git checkout-index -f -z --stdin --prefix=\"$_r/\" || return 1; fi; " \
     "mkdir -p \"$_r/.devsvc\"; for _t in table-index tool-index links iface-hash product-map libc-decls; do [ ! -f \"$_r/build/$_t.tsv\" ] || cp -p \"$_r/build/$_t.tsv\" \"$_r/.devsvc/$_t.tsv\" 2>/dev/null || true; done; " \
     "return 0; }; "
 #define CO_GATE_SH \
