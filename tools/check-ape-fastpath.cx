@@ -160,6 +160,28 @@ static void s_dirmode(void) {
     }
 }
 extern char **environ;
+/* A host without the Linux /proc boot id (macOS) must get no shell diagnostic from the launcher: the product's
+   stderr is part of its contract. The absent file is simulated by renaming the path inside a copy of A. */
+static void s_no_proc(const char *src, const char *dst) {
+    size_t n; char *b = cx_read(src, &n); const char *was = "random/boot_id", *now = "random/absent_"; int hits = 0;
+    if (!b) die("read launcher");
+    for (size_t i = 0; i + 14 <= n && i < 8192; i++) if (!memcmp(b + i, was, 14)) { if (mm_copy(b + i, n - i, now, 14)) die("no-proc copy"); hits++; }
+    if (!hits || cx_write(dst, b, n)) die("no-proc launcher");
+    free(b);
+    fresh("noproc");
+    char a[4600], c[4600], h[4600];
+    if (cx_fmt(a, sizeof a, "XDG_CACHE_HOME=%s", cache) || cx_fmt(c, sizeof c, "TMPDIR=%s", tmpd) || cx_fmt(h, sizeof h, "HOME=%s", base)) die("env bound");
+    char *env[] = { a, c, h, "PATH=/usr/bin:/bin", 0 };
+    char *v[] = { shell, (char *)dst, 0 };
+    for (int k = 0; k < 2; k++) {
+        np_result r = {0}; char why[1000] = {0};
+        int tr = np_run(v, 0, env, 8, &r, why, sizeof why);
+        ck(!tr && r.rc == 0 && r.outn == 10 && !memcmp(r.out, "PAYLOAD-A\n", 10) && r.errn == 0,
+           k ? "no boot id file, warm cache: payload runs and stderr is empty" : "no boot id file, cold cache: payload runs and stderr is empty");
+        np_free(&r);
+    }
+}
+
 static char selfc[4400], winp[4400], pkgp[4400], m1p[4400], m2p[4400], dump[4400], lnxA[4400], lnxB[4400], armA[4400], armB[4400];
 static void mkfile(const char *dir, const char *name, const char *body, int mode, char *out) {
     path(out, 4400, dir, name); if (cx_write(out, body, strlen(body))) die("fixture write"); chmod(out, mode);
@@ -237,6 +259,8 @@ int main(void) {
         cx_fmt(apeA, sizeof apeA, "%s", bm);
         renewed = stale_boot_only(&launched);
         ck(launched && !renewed, "boot-id mutant runs the payload but leaves the stale marker: probe turns red");
+        cx_fmt(mn2, sizeof mn2, "M%d.com", ++mi); path(bm, sizeof bm, fx, mn2);
+        s_no_proc(ba, bm);
     }
     ck(ran_dash || ran_bash, "at least one shell was available");
     printf("INFO\tdash=%s bash=%s busybox=UNMEASURED\n", ran_dash ? "ran" : "UNMEASURED", ran_bash ? "ran" : "UNMEASURED");

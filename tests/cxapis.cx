@@ -136,6 +136,38 @@ static int selected(int argc, char **argv, const char *path) {
     }
     return 0;
 }
+/* This scanner checks its own source for zero calls.  That source must be found when the
+   tool is run from another repo root (cx, cx-pkgs): UNISACC_ROOT wins, then the script path
+   carried in argv[0], then the cwd-relative name, then the default checkout under $HOME.
+   The first readable candidate wins; none readable leaves the cwd-relative name so the
+   self-check fails loudly with the path it tried. */
+static char self_path[4096];
+static int self_readable(const char *p) {
+    size_t n; char *b = cx_read(p, &n);
+    if (!b) return 0;
+    free(b);
+    return 1;
+}
+static const char *self_source(const char *argv0) {
+    const char *root = getenv("UNISACC_ROOT"), *home = getenv("HOME");
+    size_t k;
+    if (root && *root && !cx_fmt(self_path, sizeof self_path, "%s/tests/cxapis.cx", root) && self_readable(self_path))
+        return self_path;
+    if (argv0) {
+        size_t n = strlen(argv0);
+        k = n; while (k > 0 && argv0[k - 1] != '/') k--;
+        if (k > 0 && k + 10 < sizeof self_path &&
+            !tx_copy(self_path, sizeof self_path, argv0, (long)k) &&
+            !tx_copy(self_path + k, sizeof self_path - k, "cxapis.cx", 9) && self_readable(self_path))
+            return self_path;
+    }
+    if (!tx_copy(self_path, sizeof self_path, "tests/cxapis.cx", 15) && self_readable(self_path)) return self_path;
+    if (home && *home && !cx_fmt(self_path, sizeof self_path, "%s/repos/unisacc/tests/cxapis.cx", home) && self_readable(self_path))
+        return self_path;
+    tx_copy(self_path, sizeof self_path, "tests/cxapis.cx", 15);
+    return self_path;
+}
+
 int main(int argc, char **argv) {
     char *list = 0, *cdup = 0, *rec, *p, *end, *out = 0, line[4200]; size_t ln = 0, cl = 0, olen = 0, ocap = 0, selfn = 0;
     int check, files = 0, total = 0, over = 0, under = 0, base_total = 0, k, rc;
@@ -143,8 +175,9 @@ int main(int argc, char **argv) {
     /* Legacy zero-debt probe: unlike --check --files, it reads arbitrary files. */
     if (argc >= 3 && !strcmp(argv[1], "--file")) {
         int i;
-        self = cx_read("tests/cxapis.cx", &selfn);
-        if (!self || count_calls(self, selfn) != 0) { fprintf(stderr, "cxapis: scanner self-check failed\n"); free(self); return 2; }
+        self = cx_read(self_source(argv[0]), &selfn);
+        if (!self) { fprintf(stderr, "cxapis: cannot read scanner source %s (set UNISACC_ROOT or pass the absolute script path)\n", self_path); return 2; }
+        if (count_calls(self, selfn) != 0) { fprintf(stderr, "cxapis: scanner self-check failed\n"); free(self); return 2; }
         free(self);
         for (i = 2; i < argc; i++) {
             size_t n; char *src = cx_read(argv[i], &n); int c;
@@ -163,8 +196,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cxapis: --files expands to full scan for rule/baseline/configuration change\n");
         argc = 2;
     }
-    self = cx_read("tests/cxapis.cx", &selfn);
-    if (!self || count_calls(self, selfn) != 0) {
+    self = cx_read(self_source(argv[0]), &selfn);
+    if (!self) {
+        fprintf(stderr, "cxapis: cannot read scanner source %s (set UNISACC_ROOT or pass the absolute script path)\n", self_path);
+        return 2;
+    }
+    if (count_calls(self, selfn) != 0) {
         fprintf(stderr, "cxapis: scanner self-check failed\n");
         free(self);
         return 2;
