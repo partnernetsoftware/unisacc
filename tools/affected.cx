@@ -46,6 +46,9 @@
    <TAB>elapsed_ms=..  No batch is started after 45 s; batches still running at 54 s are killed with their
    process groups (Linux: descendants found with pgrep -P) -- both are reported DEFERRED<TAB>id, to be run
    again with --ids.  A batch that declares materials is DEFERRED (run-batch needs them supplied).
+   Window admission uses the measured max_ms of build/batch-times.tsv (3+ samples; +50% +2 s) instead of the 85 s budget, so one 88 s command
+   starts many short batches at once; kill lines stay the registered budget.  --resume FILE writes the ids deferred by window or killed at the
+   deadline as one comma-joined line for the next --ids (needs-materials and prepare-failed are not listed).  Checked by tools/check-affected-window.cx.
    AFFECTED_RUN also carries kit_ms=, prep_ms= and run_ms=: kit is the tlib kit pre-build, prep is the
    material pre-build, run is start-to-finish of the batches; the three add up to elapsed_ms.  They exist
    for tools/batch-cost.cx to attribute cold builds and link time, and change no decision.
@@ -850,6 +853,24 @@ static void named(const char *tok, int via);
 static void named_file(const char *tok, int via);
 static long t_parse, t_walk;
 static void resolve_ftn(int ni);
+static int key_is(const char *key, const char *rel) {   /* key is a realpath or a repo-relative spelling: compare the repo-relative tail so the answer does not depend on which spelling reached the node first */
+    long n = tx_len(key, 4096), m = tx_len(rel, 512);
+    if (n < m || !tx_prefix(key + n - m, m, rel, m)) return 0;
+    return n == m || key[n - m - 1] == '/';
+}
+/* Hop exemptions at the commit tier (daily/release/default keep the full closure).  Only cases where the
+   naming tool does NOT execute the named one:
+   - tools/release-ape.cx: candidate-chain and friends list it only in an output-directory identity pin
+     (candidate-chain.cx names[] near line 412), so a hop through it dragged the chain family into every
+     ape-pack edit.
+   - a tools/check-*.cx that has its own commit-tier batch: it is selected by its own direct edges, so an outer
+     tool that merely spawns it gains nothing from the hop.  A check without a commit batch is still followed.
+   release-build, whole-front, chain-step really execute their children (entry-build, kernel-route ...) and are
+   NOT exempt. */
+static int release_chain_tool(const char *key) {
+    if (!key) return 0;
+    return key_is(key, "tools/release-ape.cx");   /* a tools/check-*.cx exemption was tried and dropped: check-piece-m-m25-runtime spawns check-piece-m-m25, which really runs entry-build, so that hop must be followed */
+}
 static void mark(int ni, int via) {
     Node *N = &node[ni]; int k;
     if (N->mark == epoch && N->via <= via) return;
@@ -866,7 +887,7 @@ static void mark(int ni, int via) {
        无限传递会让改 ape-pack 选中 37 个 commit 档批次,每次提交都得跑整链。
        daily/release/--all/默认 无限传递:发布与日档要完整闭包,三跳以上也必须到。
        去环靠 mark 的 (epoch, via) 单调性:同一节点只在其 via 变强时重入,child_via 只会变弱。 */
-    if (via == V_LIT || via == V_ARG || (lit_unlimited && (via == V_LITUSE || via == V_ARGUSE))) {
+    if ((via == V_LIT && (lit_unlimited || !release_chain_tool(N->key))) || via == V_ARG || (lit_unlimited && (via == V_LITUSE || via == V_ARGUSE))) {
         int cv = via == V_LIT ? V_LITUSE : via == V_ARG ? V_ARGUSE : via;
         if (!N->fres) { resolve_ftn(ni); N = &node[ni]; }
         for (k = 0; k < N->nftn; k++) {   /* node ids are created lazily here, in token order, as the unpatched walk did (dump order) */
@@ -2777,6 +2798,37 @@ static void kit_prepare(void) {
    要吃 40 秒那时代的数,kit 现在 <1 秒,留着只会把 45/55 秒预算的批白杀。总窗口仍是单命令 60 秒:
    窗口不够就如实 DEFERRED,注册预算本身不动。--hard-deadline-ms 是测试钩子,给了就按给的数。 */
 static long window_end;
+static const char *resume_path;
+static Buf resume_buf;
+/* 续跑清单:被推迟(窗口放不下或截止被杀)的批 id,逗号分隔一行,可直接给下一条命令的 --ids */
+static void resume_note(const char *id) {
+    if (!resume_path) return;
+    if (resume_buf.n) put(&resume_buf, ",", 1);
+    put(&resume_buf, id, tx_len(id, 512));
+}
+/* 按 build/batch-times.tsv 的实测最大耗时估启动所需窗口(样本至少 3 个,留 50% 余量加 2 秒);无数据或估值不低于注册预算时返回 fallback。
+   只用于决定要不要现在启动;硬杀线仍是注册预算,不放宽。 */
+static long est_need_ms(const char *id, long fallback) {
+    static char *tbl; static size_t tn; static int loaded; long at = 0, il = tx_len(id, 512);
+    if (!loaded) { loaded = 1; tbl = cx_read("build/batch-times.tsv", &tn); }
+    if (!tbl) return fallback;
+    while (at < (long)tn) {
+        long e = at, c[8], nc = 0, k, f0 = at; long v[8] = {0}; int ok = 1;
+        while (e < (long)tn && tbl[e] != '\n') e++;
+        if (tbl[at] != '#') {
+            for (k = at; k <= e && nc < 8; k++) if (k == e || tbl[k] == '\t') { c[nc++] = k; }
+            if (nc >= 7 && c[0] - f0 == il && tx_prefix(tbl + f0, il, id, il)) {
+                long b = c[1] + 1, mx; long s0 = c[5] + 1;
+                mx = parse_long(tbl + b, c[2] - b); (void)v; (void)ok;
+                { long sm = parse_long(tbl + s0, c[6] - s0);
+                  if (mx > 0 && sm >= 3) { long need = mx + mx / 2 + 2000; return need < fallback ? need : fallback; } }
+                return fallback;
+            }
+        }
+        at = e + 1;
+    }
+    return fallback;
+}
 static int run(int *sel, int nsel, int jobs) {
     refuse_expired_inherited_deadline();
     Child ch[MAXJOBS]; int nrun = 0, next = 0, pass = 0, fail = 0, deferred = 0, k, m;
@@ -2829,7 +2881,7 @@ static int run(int *sel, int nsel, int jobs) {
         int window_defer = 0;
         while (nrun < jobs && next < nsel && now - t_main < start_deadline) {
             Batch *B = &batch[sel[next]]; Child *C = &ch[nrun];
-            long need_ms = (B->budget > 0 ? B->budget : (int)lm_get("batch.budget", 0)) * 1000L + 2000L;
+            long need_ms = est_need_ms(B->id, (B->budget > 0 ? B->budget : (int)lm_get("batch.budget", 0)) * 1000L + 2000L);
             if (!deadline_hook && now + need_ms > window_end && (next > 0 || now >= window_end)) {
                 window_defer = 1; break;
             }
@@ -2864,7 +2916,7 @@ static int run(int *sel, int nsel, int jobs) {
             nrun++;
         }
         if (next < nsel && (now - t_main >= start_deadline || window_defer)) {
-            for (; next < nsel; next++) { printf("DEFERRED\t%s\tstart-deadline\n", batch[sel[next]].id); deferred++; }
+            for (; next < nsel; next++) { printf("DEFERRED\t%s\tstart-deadline\n", batch[sel[next]].id); resume_note(batch[sel[next]].id); deferred++; }
         }
         if (!nrun) continue;
         {   int any = 0;
@@ -2879,7 +2931,7 @@ static int run(int *sel, int nsel, int jobs) {
                         if (ch[k].efd >= 0) sy_close(ch[k].efd);
                         if (sv > 0) printf("DEFERRED\t%s\tkilled-at-deadline\tresidue=%d\tsurvived=%s\n", batch[ch[k].bi].id, sv, rep);
                         else printf("DEFERRED\t%s\tkilled-at-deadline\n", batch[ch[k].bi].id);
-                        bt_killed(batch[ch[k].bi].id, sy_now_ms() - ch[k].t_spawn);
+                        bt_killed(batch[ch[k].bi].id, sy_now_ms() - ch[k].t_spawn); resume_note(batch[ch[k].bi].id);
                         deferred++;
                     }
                     ch[k] = ch[nrun - 1]; nrun--; k--;
@@ -2888,7 +2940,7 @@ static int run(int *sel, int nsel, int jobs) {
             }
         }
         if (now >= window_end) {   /* 单命令窗口用尽:剩的不再启动,如实 DEFERRED */
-            for (; next < nsel; next++) { printf("DEFERRED\t%s\tstart-deadline\n", batch[sel[next]].id); deferred++; }
+            for (; next < nsel; next++) { printf("DEFERRED\t%s\tstart-deadline\n", batch[sel[next]].id); resume_note(batch[sel[next]].id); deferred++; }
         }
         for (k = 0; k < nrun; k++) {
             if (ch[k].ofd >= 0) { fds[nf].fd = ch[k].ofd; fds[nf].events = SY_POLLIN; fds[nf].revents = 0; who[nf] = k; isout[nf++] = 1; }
@@ -2914,6 +2966,11 @@ static int run(int *sel, int nsel, int jobs) {
     }
 summary:
     if (gen_all_proof_dispose()) fail++;
+    if (resume_path) {
+        if (resume_buf.n) put(&resume_buf, "\n", 1);
+        if (cx_write(resume_path, resume_buf.p ? resume_buf.p : "", (size_t)resume_buf.n)) fprintf(stderr, "NOTE\tresume\tcannot write %s\n", resume_path);
+        else printf("RESUME\t%s\tids=%s\n", resume_path, resume_buf.n > 1 ? "see-file" : "none");
+    }
     /* kit_use: prepared = the tlib kit reported rebuilt=0 (its own content/identity check passed, nothing rebuilt);
        rebuilt = kit rebuilt here; skipped = preparation disabled; unknown = no PREPARED line. Never a test result. */
     printf("AFFECTED_RUN\tpass=%d\tfail=%d\tdeferred=%d\tnot_applicable=%d\telapsed_ms=%ld\tkit_ms=%ld\tprep_ms=%ld\trun_ms=%ld\tkit_use=%s\tcompile_use=%s\n",
@@ -3407,6 +3464,7 @@ int main(int argc, char **argv) {
             iface_verdict = argv[a + 1]; a += 2;
             if (!tx_eqz(iface_verdict, "same") && !tx_eqz(iface_verdict, "changed")) usage();
         }
+        else if (tx_eqz(argv[a], "--resume") && a + 1 < argc) { resume_path = argv[a + 1]; a += 2; }   /* 写出被推迟批的 id 清单,给下一条命令的 --ids */
         else if (tx_eqz(argv[a], "--prepare-materials")) { prep_on = 1; a++; }
         else if (tx_eqz(argv[a], "--native-run-batch")) { native_requested=1; a++; }
         else if (tx_eqz(argv[a], "-j") && a + 1 < argc) { jobs = (int)parse_long(argv[a + 1], tx_len(argv[a + 1], 8)); if (jobs < 1 || jobs > MAXJOBS) die("-j N: 1..8"); a += 2; }

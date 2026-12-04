@@ -35,6 +35,9 @@ static const Package packages[] = {
     {"pkgs/argx", "ext/argx", "check-args.cx", 0, 0},
     {"pkgs/sqlite", "ext/sqlite", "check-db.cx", 0, 0},
     {"pkgs/tsvx", "ext/tsvx", 0, 0, 0},
+    {"pkgs/crypto", "ext/crypto", "check-crypto-*,fixtures/", 0, 0},
+    {"pkgs/stream", "ext/stream", 0, 0, 0},
+    {"pkgs/workspace", "ext/workspace", "cxrootwalk.cx", 0, 0},
     {"std/core", "cx/core", 0, 1, 0},
     {"std/mem", "cx/mem", 0, 0, 0},
     {"std/stream", "cx/stream", 0, 0, 0},
@@ -141,6 +144,31 @@ static const char *parse_leaf(const char *row, long n, const char *root, Leaf *l
     return 0;
 }
 
+/* patterns: comma-separated; "NAME" exact flat leaf, "PRE*" flat leaf prefix, "DIR/" whole subtree. */
+static int excluded_path(const char *row, long n, const char *root, const char *patterns) {
+    long tab = tx_chr(row, n, '\t'), root_n = strlen(root);
+    if (tab < 0) return 0;
+    const char *path = row + tab + 1;
+    long path_n = n - tab - 1;
+    if (path_n <= root_n + 1 || !tx_prefix(path, path_n, root, root_n) || path[root_n] != '/') return 0;
+    const char *rel = path + root_n + 1;
+    long rel_n = path_n - root_n - 1, slash = tx_chr(rel, rel_n, '/');
+    for (const char *p = patterns; *p;) {
+        const char *end = strchr(p, ',');
+        long len = end ? (long)(end - p) : (long)strlen(p);
+        if (len > 0 && p[len - 1] == '/') {
+            if (rel_n > len && tx_prefix(rel, rel_n, p, len)) return 1;
+        } else if (len > 0 && p[len - 1] == '*') {
+            if (slash < 0 && tx_prefix(rel, rel_n, p, len - 1)) return 1;
+        } else if (slash < 0 && tx_same(rel, rel_n, p, len)) {
+            return 1;
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+
 static int listed_kernel_source(const char *path, long n) {
     for (int i = 0; i < ki_kernel_source_count(); i++) {
         const char *source = ki_kernel_source(i);
@@ -186,6 +214,9 @@ static int read_inventory(const Source *src, const Package *pkg, int upstream, I
             if (tab < 0) { reason = "tree-entry"; break; }
             if (!listed_kernel_source(row + tab + 1, n - tab - 1)) continue;
         }
+        /* Upstream-only leaves (checks, fixtures) named by the package's exclusion patterns. */
+        if (upstream && pkg->upstream_check && excluded_path(row, n, root, pkg->upstream_check))
+            continue;
         reason = parse_leaf(row, n, root, &leaf);
         if (reason) break;
         const char *alias = sysx ? epl_sysx_alias_target(leaf.name, strlen(leaf.name)) : 0;
@@ -197,8 +228,6 @@ static int read_inventory(const Source *src, const Package *pkg, int upstream, I
             continue;
         }
         if (leaf.link != (pkg->mem_alias && tx_eqz(leaf.name, "mem"))) { reason = "tree-link"; break; }
-        /* The existing chain pins exclude precisely these two upstream checks. */
-        if (upstream && pkg->upstream_check && tx_eqz(leaf.name, pkg->upstream_check)) continue;
         if (inventory->count == MANIFEST_ROWS) { reason = "tree-count"; break; }
         inventory->leaf[inventory->count++] = leaf;
     }

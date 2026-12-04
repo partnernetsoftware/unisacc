@@ -1820,6 +1820,35 @@ static int rg_verify_merge_shard(const char *id) {
     return rc;
 }
 
+/* --tool adds tools-compile-NNN rows to batches.tsv; the sibling tests/manifests/tools-compile-NNN.tsv
+   (batch + coverage + packages rows, format of tools-compile-230.tsv) is written with it so that
+   commit-own --registered finds the manifest. Skipped (printed) when the manifest directory or the
+   tools.compile-all coverage row is not there; an existing manifest is never overwritten. */
+static int rg_made_manifest[256], rg_made_n;
+static void rg_tool_manifest(int shard) {
+    char dir[4400], path[4600], batch[512], *out; size_t cn = 0, at = 0, n; char *cov;
+    if (shard < 0 || shard >= 100000 || rg_made_n >= 256) return;
+    if (!rg_manifest_dir(dir, sizeof dir)) { printf("REGISTER_TOOL\tMANIFEST_SKIPPED\tshard=%d\treason=no-manifest-directory\n", shard); return; }
+    rg_manifest_path(shard, path, sizeof path);
+    if (sy_exists(path) == 1) return;
+    cov = cx_read(rg_cpath(), &cn);
+    if (cov) while (at < cn) {
+        size_t e = at; while (e < cn && cov[e] != '\n') e++;
+        if (e - at > 18 && !memcmp(cov + at, "tools.compile-all\t", 18)) break;
+        at = e + 1;
+    }
+    if (!cov || at >= cn) { free(cov); printf("REGISTER_TOOL\tMANIFEST_SKIPPED\tshard=%d\treason=no-coverage-row\n", shard); return; }
+    { size_t e = at; while (e < cn && cov[e] != '\n') e++; n = e - at; }
+    out = malloc(n + 1024);
+    if (!out) rg_die("allocation", 0);
+    if (cx_fmt(batch, sizeof batch, "tools-compile-%03d\tIMPLEMENTED\tcontract\ttests/tools-compile.cx\tSOURCE\tlnx/x86_64\t%d\t-\ttests/tools-compile.cx\t{root};{out};%d\ttools.compile-all\trc0:TOOLS_COMPILE\tproduct\tdaily", shard, (int)(cl_batch_budget_ms() / 1000), shard) ||
+        cx_fmt(out, n + 1024, "batch\t%s\ncoverage\t%.*s\npackages\tbatch\ttools-compile-%03d\tall\t-\t-\t-\t-\t-\t-\n", batch, (int)n, cov + at, shard))
+        rg_die("manifest-format", path);
+    if (sy_write_atomic(path, out, strlen(out), 0644)) rg_die("manifest-write", path);
+    rg_made_manifest[rg_made_n++] = shard;
+    printf("REGISTER_TOOL\tMANIFEST_WRITTEN\t%s\n", path);
+    free(out); free(cov);
+}
 static int rg_tool_mode(int argc, char **argv) {
     static char buf[1 << 15];
     const char *tools[RG_TOOLS_MAX], *kinds[RG_TOOLS_MAX], *owner = 0; int staged[RG_TOOLS_MAX], have[RG_TOOLS_MAX], nt = 0, i, j, rc, lk;
@@ -2041,7 +2070,10 @@ static int rg_tool_mode(int argc, char **argv) {
             if(!step && changes[w]){
                 int t=targets[w];
                 if(sy_sha256_hex(values[w],sizes[w],versions[t]) || sy_write_atomic(tables[t],values[w],sizes[w],0644))step=tables[t];
-                else dirty|=1<<w;
+                else {
+                    dirty|=1<<w;
+                    if(w==1 && added_sh)for(j=0;j<shards;j++)if(!seen[j])rg_tool_manifest(j);
+                }
             }
         }
         if (!step) {
@@ -2064,6 +2096,7 @@ static int rg_tool_mode(int argc, char **argv) {
         if (index_dirty) step = "shared-index-changed";
         if (step) {
             int bad = index_dirty;
+            for (j = 0; j < rg_made_n; j++) { char mp[4600]; rg_manifest_path(rg_made_manifest[j], mp, sizeof mp); if (sy_unlink(mp)) bad = 1; }
             bad |= rg_tool_restore(RG_PINS,pb,pn,np,npn,dirty & 4);
             bad |= rg_tool_restore(rg_bpath(),bb,bn,nb,nbn,dirty & 2);
             bad |= rg_tool_restore(RG_SOURCES,sb,sn,ns,nsn,dirty & 1);
@@ -2080,6 +2113,7 @@ static int rg_tool_mode(int argc, char **argv) {
     if (ch_s || ch_b || ch_p) {
         for (i = 0; i < nt; i++) rg_dup_hint(tools[i]);
         printf("REGISTER_NEXT\tderive --write --only links,batch-domains\n");
+        if (added_src || added_sh) printf("REGISTER_NEXT\t--tool only registers the tools-compile shards; the commit gate new-tools also needs an own batch row per check: register ID CHECK.cx MARKER (sh ./unisacc.com tools/register.cx -- ID tools/check-NAME.cx MARKER)\n");
     }
     return 0;
 }

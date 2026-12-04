@@ -12,6 +12,7 @@
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
 #pragma unisa use sys.time
+#pragma unisa use sys.proc
 #pragma unisa use sys.env
 #pragma unisa use text.text
 #pragma unisa use text.num
@@ -104,6 +105,85 @@ static int bucket_of(long age_days) {
 }
 
 static int path_eq(const char *a, const char *b) { return tx_eqz(a, b); }
+
+/* Purge PATH through the deletion guard and print the guard's own reason on refusal.  Deletion is straight through the
+ * guard: the listed cache subdirectories of $HOME/.cache/unisacc are whitelisted there with their own entry ceilings
+ * (include/unisa_safedel.h SAFEDEL_CACHE_DIRS); every other root (TMPDIR, repo out/) gets GC_FORCE_FILES, an
+ * UNMEASURED upper bound for one out/ entry, instead of the guard's 1000 default. */
+#define GC_FORCE_FILES 200000L
+static int g_mut_inuse_false;   /* fixture-only mutation: in_use always says idle */
+static int gc_purge(const char *path) {
+    char why[600];
+    int rc;
+    why[0] = 0;
+    rc = unisa_safedel(path, SAFEDEL_PURGE | SAFEDEL_RECURSIVE, GC_FORCE_FILES, why, (int)sizeof why);
+    if (rc != 0) sy_eprintf("out-gc: guard refused %s: %s\n", path, why);
+    return rc;
+}
+
+/* 1 when process PID may be ignored although its cwd/environ are unreadable: a zombie (empty cmdline) or a
+ * systemd-managed helper such as "(sd-pam)" (cmdline starts with '(').  Any other unreadable own-user process stays busy. */
+static int skip_unreadable(const char *pid) {
+    char p[64];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    int ok;
+    tx_snprintf(p, sizeof p, "/proc/%s/cmdline", pid);
+    if (sy_read_file(p, &b, &n, 4096) != 0) return 0;
+    ok = (n == 0 || (b && b[0] == '(') );
+    if (b) mm_free(b);
+    return ok;
+}
+
+static int mentions(const char *b, long n, const char *s, long sl) {
+    long i;
+    if (sl <= 0) return 0;
+    for (i = 0; i + sl <= n; i++) if (b[i] == s[0] && mm_same(b + i, s, sl)) return 1;
+    return 0;
+}
+
+/* 1 = busy or unknown (refuse to delete).  Idle only when pgrep -f finds nothing (exit 1) and no process of this user
+ * has its cwd at/under PATH or PATH in its environment; an own-user process whose cwd or environ cannot be read
+ * (except because it just exited) counts as busy. */
+static int in_use(const char *path) {
+    char pat[GC_MAX_PATH + 8], out[64], p[64], lk[GC_MAX_PATH];
+    char *av[6];
+    int cut = 0, me = sy_uid();
+    long pl = (long)tx_len(path, GC_MAX_PATH);
+    sy_dir_t d;
+    if (g_mut_inuse_false) return 0;
+    if (!path[0]) return 1;
+    tx_snprintf(pat, sizeof pat, "[%c]%s", path[0], path + 1);
+    av[0] = "timeout"; av[1] = "5"; av[2] = "pgrep"; av[3] = "-f"; av[4] = pat; av[5] = 0;
+    if (sy_run(av, out, (int)sizeof out - 1, &cut) != 1) return 1;
+    if (sy_dir_open(&d, "/proc") < 0) return 1;
+    while (sy_dir_next(&d) == 1) {
+        long k = 0, ll;
+        sy_stat_t st;
+        unsigned char *b = 0;
+        int64_t n = 0;
+        int rc;
+        while (d.name[k] >= '0' && d.name[k] <= '9') k++;
+        if (k == 0 || d.name[k]) continue;
+        tx_snprintf(p, sizeof p, "/proc/%s", d.name);
+        if (sy_stat(p, &st) < 0 || st.uid != me) continue;
+        tx_snprintf(p, sizeof p, "/proc/%s/cwd", d.name);
+        ll = sy_readlink(p, lk, sizeof lk - 1);
+        if (ll >= 0) {
+            lk[ll] = 0;
+            if (ll >= pl && mm_same(lk, path, pl) && (ll == pl || lk[pl] == '/')) { sy_dir_close(&d); return 1; }
+        } else if (ll != -ENOENT && ll != -ESRCH && !skip_unreadable(d.name)) { sy_dir_close(&d); return 1; }
+        tx_snprintf(p, sizeof p, "/proc/%s/environ", d.name);
+        rc = sy_read_file(p, &b, &n, 64L << 20);
+        if (rc == 0 && b) {
+            int hit = mentions((const char *)b, (long)n, path, pl);
+            mm_free(b);
+            if (hit) { sy_dir_close(&d); return 1; }
+        } else if (rc != -ENOENT && rc != -ESRCH && !skip_unreadable(d.name)) { sy_dir_close(&d); return 1; }
+    }
+    sy_dir_close(&d);
+    return 0;
+}
 
 static int is_forbidden_root(const char *abs) {
     char home[GC_MAX_PATH], p[GC_MAX_PATH];
@@ -230,6 +310,7 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[i], "--delete")) del = 1;
         else if (tx_eqz(argv[i], "--dir-names-cap") && i + 1 < argc) g_dir_hard = tx_atol(argv[++i]);
         else if (tx_eqz(argv[i], "--no-protect")) g_protect = 0;
+        else if (tx_eqz(argv[i], "--mut-in-use-false")) g_mut_inuse_false = 1;
         else { sy_eprintf("usage: out-gc --root ABSDIR [--older-than DAYS --delete]\n"); return 2; }
     }
     if (del && older <= 0) { sy_eprintf("out-gc: --delete needs --older-than DAYS>0 as a second key\n"); return 2; }
@@ -245,6 +326,10 @@ int main(int argc, char **argv) {
     }
     if (is_forbidden_root(root_abs)) {
         sy_eprintf("out-gc: refused root %s (parent/system path)\n", root_abs);
+        return 2;
+    }
+    if (g_mut_inuse_false && !(tx_len(root_abs, GC_MAX_PATH) > 5 && mm_same(root_abs, "/tmp/", 5))) {
+        sy_eprintf("out-gc: --mut-in-use-false is for fixtures only: --root must resolve under /tmp/\n");
         return 2;
     }
     if (sy_stat(root_abs, &dir) != 0 || dir.kind != 'd') { sy_eprintf("out-gc: no %s directory\n", root_abs); return 1; }
@@ -283,9 +368,10 @@ int main(int argc, char **argv) {
         if (older > 0 && age >= older) {
             doomed_bytes += bytes; doomed_entries++;
             if (del) {
-                if (is_protected(path)) { g_refused++; sy_eprintf("REFUSED\t%s\n", path); }
-                else if (cx_rmtree(path) == 0) { deleted++; sy_printf("DELETED\t%s\n", path); }
-                else { g_refused++; sy_eprintf("REFUSED\t%s\n", path); }
+                if (is_protected(path)) { g_refused++; sy_eprintf("REFUSED\tprotected\t%s\n", path); }
+                else if (in_use(path)) { g_refused++; sy_eprintf("REFUSED\tin-use\t%s\n", path); }
+                else if (gc_purge(path) == 0) { deleted++; sy_printf("DELETED\t%s\n", path); }
+                else { g_refused++; sy_eprintf("REFUSED\tguard\t%s\n", path); }
             }
         }
     }
