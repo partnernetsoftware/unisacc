@@ -14,7 +14,7 @@ flowchart TD
     OWN["所有者需求只降不升:\nbuild/owner-reqs.tsv\n不得静默砍掉或顺延"]
     STRAT["战略层两表:\nbuild/north-star.tsv\nbuild/portfolio.tsv(上限7条)"]
     REL["发布规则: 一候选一类大改\n起链即内容截止,发布期main冻结\n不删tag,回滚见 release/evidence/VER/rollback.txt\nG1 只读 release/evidence/VER/expected-fail.tsv;预跑 allowlist 只管续跑\nprior 证据须为上一版公开 APE 在本版冻结源上实跑 (tools/release-exec.cx prior_compare)\nV17 修复前 release-exec 的 X/Y1/Y2 需集成者手补 (release/evidence/0.1.16/manual-y2.txt)"]
-    CUR["当前开发版本: v0.1.18\nplans/v0.1.18.md"]
+    CUR["当前开发版本: v0.1.20(v0.1.19 已公开)\n版本序见 build/version-seq.tsv"]
     VSEQ --> CUR
     VSEQ --> REL
     UNV --> REL
@@ -52,6 +52,8 @@ flowchart TD
     PUB --> PUB17
     PUB18["v0.1.18 已公开,Y2 f3bd24db7,2026-12-03T07:09:53Z,真实 CI run 47053938716\n补跑 9 项见 release/evidence/0.1.18/known-reds-and-retries.txt\n预热门 45 秒首次超时,--from-step 5 续跑后 PASS,尚无工具修复\n本机根已升级 82e06751;release-post 默认下载路径沿用旧 build.json commit 8ba191775,root-current 报 commit-mismatch,须加 --layout 重装(待修)"]
     PUB --> PUB18
+    PUB19["v0.1.19 已公开并设为 Latest,Y2 8dafa1dbc,2026-12-04T07:44:37Z,候选 F=42ad7b0f0 APE 9182485735a8,CI run 47288299636\n已知红 unit-boundary 7/2 与 realprog 3/0,21 批无产出者未跑,5 批重试后过: release/evidence/0.1.19/known-reds-and-retries.txt\n已知缺口全文: release/notes-0.1.19.md\n事故: 步骤 7 取回标签 v0.1.19 与分支同名,symbolic-ref --short 给 heads/v0.1.19,devsvc 报 unbound,自动回滚为草稿;\n修复 d531640ee 读全引用(先红后绿 check-devsvc-git --cases a2)后重跑 release-exec 通过\n同类未改(不在本路径): tools/freeze-gate.cx 与 freeze-cut.cx 的 rev-parse --abbrev-ref,devsvc-train.cx 的 refname:short\n本机根已升级 91824857;回滚: release/rollback.txt"]
+    PUB --> PUB19
     PUB --> HIST
     FAC --> HIST
   end
