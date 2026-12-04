@@ -2,7 +2,7 @@
  * Edits are event-triggered through function-parameter hooks (after_compile / on_spawn), no timers and no env hooks.
  * Fixture and cache live under a private directory below sy_tmpdir(). Needs DF_PRODUCT (a product that compiles -funit objects).
  * Full plain run-equality needs a product with plain units: UNMEASURED here, the tool must then fall back with the reason (case 9).
- * usage: cx tools/check-devfast.cx -- [PRODUCT | --part plan|build|env|artifact|image] */
+ * usage: cx tools/check-devfast.cx -- [PRODUCT | --part plan|build|env|artifact|image|cache-env|cache-env-fallback|output [PRODUCT]] */
 #pragma cx use sys.io
 #pragma cx use dv.dvffmt
 #pragma cx use sys.fs
@@ -14,6 +14,13 @@
 #pragma cx use dv.dvflink
 
 static int npass, nfail;
+/* every assertion name that was said, in order: compared with the expected-name table below (see verify_names) */
+static char *said[200]; static int nsaid;
+static void say_rec(const char *n, int ok, const char *d, int *pass, int *fail) {
+    if (nsaid < 200) said[nsaid++] = strdup(n);
+    (dvf_say)(n, ok, d, pass, fail);
+}
+#define dvf_say(n, ok, d, p, f) say_rec((n), (ok), (d), (p), (f))
 /* Shell function v SRC DST: DST is a copy of SRC with a different content identity that still runs. A plain ELF product gets one
  * byte appended. An APE launcher verifies an embed footer at the end of the file and refuses an appended byte on purpose
  * (DRIVEARGS_M1_REFUSE reason=embed-footer-invalid); there one byte of the "UPI1 pid=" header comment line is changed in place
@@ -61,6 +68,8 @@ static int key_for(const char *rootf, const char *flags, const char *suffix, cha
 }
 static void wrp(const char *rel, const char *s) { char d[700]; dvf_fmt(d, sizeof d, "%s/%s", fx, rel); char *sl = strrchr(d, '/'); if (sl) { *sl = 0; sy_mkdir_all(d, 0700); } wr(rel, s); }
 
+/* the cache-env controls in two halves (bit 0: image route, bit 1: fallback route), so that each batch part stays short */
+static int dvf_cache_halves = 3;
 static void cache_env_controls(void) {
     char src[700], envprod[740], envcom[740], envcache[740], text[4096];
     dvf_fmt(src, sizeof src, "%s/cache-env.cx", fx);
@@ -69,6 +78,7 @@ static void cache_env_controls(void) {
     dvf_fmt(envcache, sizeof envcache, "DF_CACHE=%s", cache);
     wr("cache-env.cx", "int main(void) { const char *a = getenv(\"UNISACC_RUN_CACHE\"), *b = getenv(\"UNISACC_CACHE_DIR\"); printf(\"TOOL_CACHE [%s] [%s]\\n\", a ? a : \"unset\", b ? b : \"unset\"); return 0; }\n");
     for (int fallback = 0; fallback <= 1; fallback++) {
+        if (!(dvf_cache_halves & (1 << fallback))) continue;
         for (int set = 0; set <= 1; set++) {
             char *av[24]; int n = 0, cut = 0;
             av[n++] = "timeout"; av[n++] = "-k"; av[n++] = "2"; av[n++] = "30";
@@ -205,7 +215,7 @@ static void container_control(void) {
 /* Bounded mutation shards. The normal check runs all sections in the original order. */
 enum {
     DP_PLAN = 1, DP_BUILD = 2, DP_ENV = 4, DP_ART = 8, DP_IMAGE = 16, DP_ALL = 31,
-    DP_ENV_JOBS = 32, DP_ENV_UNCLASSIFIED = 64, DP_ENV_LONG = 128,
+    DP_ENV_JOBS = 32, DP_ENV_UNCLASSIFIED = 64, DP_ENV_LONG = 128, DP_CTRL_CACHE = 256, DP_CTRL_OUT = 512, DP_CTRL_CACHE_FB = 1024,
     DP_ENV_SLICES = DP_ENV_JOBS | DP_ENV_UNCLASSIFIED | DP_ENV_LONG
 };
 static int check_part(const char *id) {
@@ -217,19 +227,107 @@ static int check_part(const char *id) {
     if (!strcmp(id, "env-long-name")) return DP_ENV_LONG;
     if (!strcmp(id, "artifact")) return DP_ART;
     if (!strcmp(id, "image")) return DP_IMAGE;
+    if (!strcmp(id, "cache-env")) return DP_CTRL_CACHE;
+    if (!strcmp(id, "cache-env-fallback")) return DP_CTRL_CACHE_FB;
+    if (!strcmp(id, "output")) return DP_CTRL_OUT;
     return 0;
 }
 
+/* Expected assertion names per part. A part run must say exactly the names of its rows (no extra, none missing); the full form
+ * says the union. The parts therefore together run every assertion of the full form: dropping or renaming one in any part is red.
+ * product-plain is said again by every part that builds a tree (rows repeated per part). */
+static const struct { const char *name; int part; } dvf_expect[] = {
+    {"cache-open-0700", DP_PLAN},
+    {"cache-refuse-shared", DP_PLAN},
+    {"plan-load", DP_PLAN},
+    {"class-none", DP_PLAN},
+    {"class-body", DP_PLAN},
+    {"class-plan", DP_PLAN},
+    {"computed-include-refused", DP_PLAN},
+    {"normalize-structure", DP_PLAN},
+    {"unit-nearest-root-changes-its-key", DP_PLAN},
+    {"entry-root-changes-only-entry-key", DP_PLAN},
+    {"unit-falls-back-to-ancestor-root", DP_PLAN},
+    {"no-cxroot-case-keys-and-differs", DP_PLAN},
+    {"angle-header-bytes-in-key-with-I", DP_PLAN},
+    {"angle-embedded-without-I-stable", DP_PLAN},
+    {"angle-unsupported-flag-refused", DP_PLAN},
+    {"time-macro-refused", DP_PLAN},
+    {"pasted-date-refused", DP_PLAN},
+    {"signature-overflow-refused", DP_PLAN},
+    {"macro-built-include-refused", DP_PLAN},
+    {"product-plain", DP_BUILD},
+    {"edit-during-build", DP_BUILD},
+    {"killed-builder", DP_BUILD},
+    {"deadline", DP_BUILD},
+    {"build-ok", DP_BUILD},
+    {"link-refuse-tape-object", DP_BUILD},
+    {"link-refuse-before-write", DP_BUILD},
+    {"product-plain", DP_ENV},
+    {"tool-fallback-printed", DP_ENV},
+    {"bound-deadline-keeps-tool-env-and-object-key", DP_ENV},
+    {"ident-cxroot", DP_ENV},
+    {"env-refuse-UNISACC_JOBS", DP_ENV},
+    {"env-refuse-UNISA_JOBS", DP_ENV},
+    {"env-refuse-UNISACC_PP_COMPACT", DP_ENV},
+    {"env-refuse-UNISACC_CTOR", DP_ENV},
+    {"env-refuse-UNISACC_PHASE_IN", DP_ENV},
+    {"env-refuse-UNISACC_M53_S1", DP_ENV},
+    {"env-refuse-UNISACC_RF_CAPTURE", DP_ENV},
+    {"env-refuse-UNISACC_NN_MODE", DP_ENV},
+    {"env-refuse-UNISACC_KERNEL", DP_ENV},
+    {"env-refuse-UNISACC_KERNEL_SHA", DP_ENV},
+    {"env-refuse-UNISA_KERNEL", DP_ENV},
+    {"env-refuse-UNISACC_NEW_UNCLASSIFIED_VAR", DP_ENV},
+    {"env-refuse-overlong-name", DP_ENV},
+    {"product-plain", DP_ART},
+    {"carrier-key-has-container-content", DP_ART},
+    {"container-swap-no-reuse", DP_ART},
+    {"carrier-key-has-product", DP_ART},
+    {"publish-keeps-old-sum-on-failure", DP_ART},
+    {"product-plain", DP_IMAGE},
+    {"image-key-long-cache-path", DP_IMAGE},
+    {"probe-mark-per-product", DP_IMAGE},
+    {"image-cache-unset", DP_CTRL_CACHE},
+    {"image-cache-set", DP_CTRL_CACHE},
+    {"fallback-cache-unset", DP_CTRL_CACHE_FB},
+    {"fallback-cache-set", DP_CTRL_CACHE_FB},
+    {"output-link-only", DP_CTRL_OUT},
+    {"linked-image-key-has-container-content", DP_CTRL_OUT},
+    {"output-is-executable", DP_CTRL_OUT},
+    {"output-refusal-keeps-old-image", DP_CTRL_OUT},
+    {"container-edited-during-build", DP_CTRL_OUT},
+    {0, 0}
+};
+static void verify_names(int mask) {
+    static const int whole = DP_PLAN | DP_BUILD | DP_ENV | DP_ART | DP_IMAGE | DP_CTRL_CACHE | DP_CTRL_CACHE_FB | DP_CTRL_OUT;
+    if (!(mask & whole) || (mask & ~whole)) return;   /* env-jobs, env-unclassified, env-long-name: hand slices of env */
+    char bad[600]; int nb = 0; bad[0] = 0;
+    for (int i = 0; i < nsaid; i++) {   /* said but not expected in this selection */
+        int ok = 0;
+        for (int k = 0; dvf_expect[k].name; k++) if ((dvf_expect[k].part & mask) && !strcmp(dvf_expect[k].name, said[i])) ok = 1;
+        if (!ok && nb < 400) nb += dvf_fmt(bad + nb, sizeof bad - nb, " +%s", said[i]);
+    }
+    for (int k = 0; dvf_expect[k].name; k++) {   /* expected but not said */
+        if (!(dvf_expect[k].part & mask)) continue;
+        int ok = 0;
+        for (int i = 0; i < nsaid; i++) if (!strcmp(dvf_expect[k].name, said[i])) ok = 1;
+        if (!ok && nb < 400) nb += dvf_fmt(bad + nb, sizeof bad - nb, " -%s", dvf_expect[k].name);
+    }
+    dvf_say("assertion-set-complete", nb == 0, nb ? bad : "every expected assertion of the selected part(s) was run", &npass, &nfail);
+}
 int main(int argc, char **argv) {
     char why[300];
     com = sy_env_or("DF_COM", "./unisacc.com"); prod = sy_env("DF_PRODUCT");
-    int only_cache_env = argc == 2 && !strcmp(argv[1], "--cache-env-controls");
-    int only_output = argc == 2 && !strcmp(argv[1], "--output-controls");
+    int only_cache_env = (argc == 2 || argc == 3) && !strcmp(argv[1], "--cache-env-controls");
+    int only_output = (argc == 2 || argc == 3) && !strcmp(argv[1], "--output-controls");
     int only_wrapper_env = argc == 3 && !strcmp(argv[1], "--wrapper-env-controls");
-    int sliced = argc == 3 && !strcmp(argv[1], "--part");
+    int sliced = (argc == 3 || argc == 4) && !strcmp(argv[1], "--part");
+    const char *cand = sliced ? (argc == 4 ? argv[3] : 0) : (only_cache_env || only_output) && argc == 3 ? argv[2] : 0;   /* optional candidate product (batch form {candidate}) */
     int part = sliced ? check_part(argv[2]) : DP_ALL;
     if (!part) { sy_eprintf("check-devfast: unknown part %s\n", argv[2]); return 2; }
     if (!sliced && !only_cache_env && !only_wrapper_env && !only_output && argc > 1 && strcmp(argv[1], "-")) { prod = argv[1]; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }   /* batch form: the candidate built with the plain-unit switch is the product */
+    if (cand && strcmp(cand, "-")) { prod = cand; sy_setenv("UNISACC_UNIT_PLAIN", "1", 1); }
     if (!prod && !only_wrapper_env) { printf("FAIL\tenv\tDF_PRODUCT unset\n"); return 2; }
     dvf_fmt(fx, sizeof fx, "%s/dvfchk-%ld-%d/fx", sy_tmpdir(), (long)getuid(), (int)getpid()); sy_mkdir_all(fx, 0700);
     dvf_fmt(cache, sizeof cache, "%s/dvfchk-%ld-%d/cache", sy_tmpdir(), (long)getuid(), (int)getpid());
@@ -437,7 +535,10 @@ int main(int argc, char **argv) {
       char *av[] = { "/bin/sh", "-c", cmd, 0 }; int cut = 0; sy_run(av, o, sizeof o, &cut);
       dvf_say("probe-mark-per-product", atoi(o) == 2, "runs of two product binaries leave exactly two probe marks (a repeat run adds none)", &npass, &nfail); }
     }
-    if (!sliced) { cache_env_controls(); output_controls(); container_control(); }
+    if (sliced) dvf_cache_halves = (part & DP_CTRL_CACHE ? 1 : 0) | (part & DP_CTRL_CACHE_FB ? 2 : 0);
+    if (!sliced || (part & (DP_CTRL_CACHE | DP_CTRL_CACHE_FB))) cache_env_controls();
+    if (!sliced || (part & DP_CTRL_OUT)) { output_controls(); container_control(); }
+    verify_names(sliced ? part : DP_ALL | DP_CTRL_CACHE | DP_CTRL_CACHE_FB | DP_CTRL_OUT);
     printf("CHECK_DEVFAST\tpass=%d\tfail=%d\n", npass, nfail);
     return nfail ? 1 : 0;
 }
