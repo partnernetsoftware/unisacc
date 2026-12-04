@@ -335,22 +335,36 @@ static int is_var(const char *nm) {
 static int assign(void);
 static int expr(void) { return assign(); }
 static int unary(void);
+static long t_arrsz = -1; /* sizeof of the last array-typed primary or member (decayed to a pointer), -1 none */
+static long t_nprim; /* primaries parsed so far (a parenthesised lone primary keeps t_arrsz) */
 
 static int primary(void) {
-    E.lv = 0;
+    E.lv = 0; t_nprim++; t_arrsz = -1;
     if (E.tk == 'n') { long v = E.tv; imm(&E, v); lex_nx(&E); return v >= -2147483647L - 1 && v <= 2147483647L ? TY_INT : 0; } /* int-range literal: int */
     if (E.tk == 's') { long st = E.tv; lex_nx(&E); while (E.tk == 's') { long k; for (k = E.tv; k < E.dn; k++) g_data[k - 1] = g_data[k]; E.dn--; lex_nx(&E); } imm(&E, (long)(g_data + st)); return tptr(TY_CHAR); }
-    if (lex_is_p(&E, "(")) { int t; lex_nx(&E); t = expr(); lex_need(&E, ")"); return t; }
+    if (lex_is_p(&E, "(")) { int t; long p0 = t_nprim; lex_nx(&E); t = expr(); lex_need(&E, ")"); if (t_nprim - p0 != 1) t_arrsz = -1; return t; }
     if (E.tk == 'i') {
         char nm[64]; int i;
         bad_kw();
         if (lex_is_id(&E, "sizeof")) {
             int sz, t;
-            lex_nx(&E); lex_need(&E, "(");
-            if (!is_tyw()) e_rej("unsupported-expr", "sizeof of an expression");
-            t = base_ty(&sz);
-            while (lex_is_p(&E, "*")) { sz = 8; lex_nx(&E); }
-            (void)t; lex_need(&E, ")"); imm(&E, sz); return 0;
+            lex_nx(&E);
+            if (lex_is_p(&E, "(")) { /* sizeof(type) or sizeof(expression): peek past the parenthesis */
+                long sp = E.p, st = E.ts; int sl = E.line;
+                lex_nx(&E);
+                if (is_tyw()) {
+                    t = base_ty(&sz);
+                    while (lex_is_p(&E, "*")) { sz = 8; lex_nx(&E); }
+                    (void)t; lex_need(&E, ")"); imm(&E, sz); return 0;
+                }
+                E.p = sp; E.ts = st; E.line = sl; E.p = E.ts; lex_nx(&E);
+            }
+            { /* sizeof expression: parse for the type, then drop the emitted code and data (never evaluated) */
+                long scn = E.cn, sdn = E.dn; int snp = E.np, snv = t_nvar;
+                t_arrsz = -1; t = unary(); sz = t_arrsz >= 0 ? (int)t_arrsz : ty_size(t);
+                E.cn = scn; E.dn = sdn; E.np = snp; t_nvar = snv; E.lv = 0;
+            }
+            imm(&E, sz); return 0;
         }
         name_of(nm); lex_nx(&E);
         if (lex_is_p(&E, "(") && !is_var(nm)) {
@@ -388,12 +402,14 @@ static int primary(void) {
             for (li = E.nl - 1; li >= 0; li--) if (!e_cmp(g_l[li].name, nm)) break;
             if (li >= 0) {
                 b3(&E, 0x48, 0x8D, 0x85); d32(&E, g_l[li].off);
-                E.lv = !g_l[li].arr; return g_l[li].arr ? tptr(g_l[li].ty) : g_l[li].ty;
+                E.lv = !g_l[li].arr; if (g_l[li].arr) t_arrsz = g_l[li].n * ty_size(g_l[li].ty);
+                return g_l[li].arr ? tptr(g_l[li].ty) : g_l[li].ty;
             }
             for (gi = 0; gi < E.ng; gi++) if (!e_cmp(g_g[gi].name, nm)) break;
             if (gi < E.ng) {
                 imm(&E, (long)(g_data + g_g[gi].off));
-                E.lv = !g_g[gi].arr; return g_g[gi].arr ? tptr(g_g[gi].ty) : g_g[gi].ty;
+                E.lv = !g_g[gi].arr; if (g_g[gi].arr) t_arrsz = g_g[gi].n * ty_size(g_g[gi].ty);
+                return g_g[gi].arr ? tptr(g_g[gi].ty) : g_g[gi].ty;
             }
             { int k = en_find(nm); if (k >= 0) { imm(&E, t_env[k]); E.lv = 0; return TY_INT; } }
             {
@@ -429,7 +445,7 @@ static int postfix(void) {
             e = pstride(t);
             mov_rcx_rax(&E); if (e != 1) imul_rcx_imm(&E, e);
             pop_rax(&E); b3(&E, 0x48, 0x01, 0xC8);
-            t = ty_deref(t); E.lv = 1;
+            t = ty_deref(t); E.lv = 1; t_arrsz = -1;
         } else if (lex_is_p(&E, "++") || lex_is_p(&E, "--")) {
             int up = lex_is_p(&E, "++"); long d;
             if (!E.lv) e_rej("syntax", "postfix on non-lvalue");
@@ -448,7 +464,7 @@ static int postfix(void) {
             for (i = k - 1; i >= 0; i--) { if (i == 5) b1(&E, 0x41); b1(&E, regs[i]); }
             b4(&E, 0x4C, 0x8B, 0x5C, 0x24); b1(&E, 8); b3(&E, 0x41, 0xFF, 0xD3);
             b2(&E, 0x41, 0x59); b4(&E, 0x48, 0x83, 0xC4, 0x10);
-            t = TY_LONG; E.lv = 0;
+            t = TY_LONG; E.lv = 0; t_arrsz = -1;
         }
         else if (lex_is_p(&E, ".") || lex_is_p(&E, "->")) {
             int arrow = lex_is_p(&E, "->"), ft; long off = 0; char mn[64];
@@ -459,13 +475,20 @@ static int postfix(void) {
             name_of(mn); lex_nx(&E);
             ft = ty_field(t, mn, &off);
             if (ft < 0) e_rej("syntax", "no such member");
-            add_rax_imm(&E, off);
-            if (ty_kind(ft) == TK_ARR) { t = tptr(ty_base(ft)); E.lv = 0; } else { t = ft; E.lv = 1; }
+            add_rax_imm(&E, off); t_arrsz = -1;
+            if (ty_kind(ft) == TK_ARR) { t = tptr(ty_base(ft)); E.lv = 0; t_arrsz = ty_size(ft); } else { t = ft; E.lv = 1; }
         }
         else return t;
     }
 }
+static int unary_(void);
 static int unary(void) {
+    int pre = lex_is_p(&E, "-") || lex_is_p(&E, "+") || lex_is_p(&E, "~") || lex_is_p(&E, "!") || lex_is_p(&E, "*") || lex_is_p(&E, "&") || lex_is_p(&E, "++") || lex_is_p(&E, "--");
+    int t = unary_();
+    if (pre) t_arrsz = -1; /* a prefix operator's result is never an array */
+    return t;
+}
+static int unary_(void) {
     if (lex_is_p(&E, "-")) { lex_nx(&E); rval(unary()); b3(&E, 0x48, 0xF7, 0xD8); return 0; }
     if (lex_is_p(&E, "+")) { lex_nx(&E); return rval(unary()); }
     if (lex_is_p(&E, "~")) { lex_nx(&E); rval(unary()); b3(&E, 0x48, 0xF7, 0xD0); return 0; }
@@ -494,7 +517,7 @@ static int unary(void) {
             if (lex_is_p(&E, "(")) t = fnptr_decl(0);
             lex_need(&E, ")");
             rval(unary());
-            ext_w(&E, ty_size(t), !ty_unsigned(t));
+            ext_w(&E, ty_size(t), !ty_unsigned(t)); t_arrsz = -1;
             return t;
         }
         E.p = sp; E.ts = st; E.line = sl; E.p = E.ts; lex_nx(&E);
@@ -663,7 +686,7 @@ static void decl_local(void) {
             }
         }
         E.frame += obj_size(t, arr, cnt);
-        g_l[E.nl].off = -E.frame; g_l[E.nl].ty = t; g_l[E.nl].arr = arr; E.nl++;
+        g_l[E.nl].off = -E.frame; g_l[E.nl].ty = t; g_l[E.nl].arr = arr; g_l[E.nl].n = cnt; E.nl++;
         if (lex_is_p(&E, "=")) {
             if (arr) { /* brace list of scalars/pointers: element i at base + i * size; the rest is zero */
                 long i = 0, es = ty_size(t);
@@ -813,7 +836,7 @@ static void top(void) {
             isz = obj_size(t, arr, cnt);
             E.dn = (E.dn + 7) & ~7L;
             if (E.dn + isz >= E_DATA) e_rej("capacity", "data");
-            tx_snprintf(g_g[E.ng].name, 64, "%s", nm); g_g[E.ng].off = E.dn; g_g[E.ng].ty = t; g_g[E.ng].arr = arr;
+            tx_snprintf(g_g[E.ng].name, 64, "%s", nm); g_g[E.ng].off = E.dn; g_g[E.ng].ty = t; g_g[E.ng].arr = arr; g_g[E.ng].n = cnt;
             { long i; for (i = 0; i < isz; i++) g_data[E.dn + i] = 0; }
             E.dn += isz; E.ng++;
             if (lex_is_p(&E, "=")) {
