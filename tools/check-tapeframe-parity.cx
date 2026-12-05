@@ -1,0 +1,583 @@
+/* tools/check-tapeframe-parity.cx -- Parity gate for tape_frame tape guest:
+ * compiles exec/tape/guests/tapeframe_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/runtime/tape_frame.cx
+ * (tb2_source_frame, tb2_tape_frame) across valid .unit 2 / .unit <id> <len>:<hex>
+ * / .end\n, leading-zero / id>=128 / NUL hex 00 / uppercase hex / length mismatch
+ * / missing trailing .end\n / control bytes (11,12,13,28,29,30,133) & leading space
+ * (9,32,160) boundaries / null pointer & negative length rc=4, and bad requests.
+ *
+ * Marker: CHECK_TAPEFRAME_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use runtime.tape_frame
+#pragma cx use runtime.tape_exec
+
+static int g_tfp_pass = 0;
+static int g_tfp_fail = 0;
+static int g_tfp_cases = 0;
+
+static void *g_tfp_asm_run = 0;
+static void *g_tfp_asm_bind = 0;
+static void *g_tfp_asm_disp = 0;
+
+static char g_tfp_tmp_dir[512];
+static char g_tfp_so_path[600];
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} TfpEnv;
+
+static void tfp_ck(int ok, const char *name) {
+    if (ok) {
+        g_tfp_pass++;
+        sy_printf("PASS\tcheck-tapeframe-parity.%s\n", name);
+    } else {
+        g_tfp_fail++;
+        sy_printf("FAIL\tcheck-tapeframe-parity.%s\n", name);
+    }
+}
+
+static void tfp_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long args[2];
+    int kinds[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *vals[2];
+    args[0] = (unsigned long)mem;
+    args[1] = (unsigned long)limit;
+    vals[0] = &args[0];
+    vals[1] = &args[1];
+    (void)sy_ffi_call(g_tfp_asm_bind, SY_FFI_VOID, kinds, vals, 2, 2, 0);
+}
+
+static long long tfp_asm_run(const unsigned long long *args) {
+    unsigned long p = (unsigned long)args;
+    int kinds[1] = {SY_FFI_ULONG};
+    void *vals[1] = {&p};
+    long out = -999;
+    if (sy_ffi_call(g_tfp_asm_run, SY_FFI_LONG, kinds, vals, 1, 1, &out) != 0) return -999LL;
+    return (long long)out;
+}
+
+static long long tfp_asm_disp(unsigned long long slot,
+                              unsigned long long a0, unsigned long long a1,
+                              unsigned long long a2, unsigned long long a3,
+                              unsigned long long a4, unsigned long long a5) {
+    unsigned long xs[7];
+    int kinds[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                    SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *vals[7];
+    long out = -38;
+    int i;
+    xs[0] = (unsigned long)slot;
+    xs[1] = (unsigned long)a0; xs[2] = (unsigned long)a1; xs[3] = (unsigned long)a2;
+    xs[4] = (unsigned long)a3; xs[5] = (unsigned long)a4; xs[6] = (unsigned long)a5;
+    for (i = 0; i < 7; i++) vals[i] = &xs[i];
+    if (sy_ffi_call(g_tfp_asm_disp, SY_FFI_LONG, kinds, vals, 7, 7, &out) != 0) return -38LL;
+    return (long long)out;
+}
+
+static int tfp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_tfp_tmp_dir, sizeof g_tfp_tmp_dir, "%s/unisacc-tapeframe-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_tfp_tmp_dir, 0700);
+    if (cx_fmt(g_tfp_so_path, sizeof g_tfp_so_path, "%s/tapemode.so", g_tfp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-tapeframe-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_tfp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-tapeframe-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_tfp_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-tapeframe-parity: dlopen failed\n");
+            return 1;
+        }
+        g_tfp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_tfp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_tfp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_tfp_asm_run || !g_tfp_asm_bind || !g_tfp_asm_disp) {
+            sy_eprintf("check-tapeframe-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int tfp_mem_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i = 0ULL;
+    while (i < n) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static unsigned long long tfp_rd_u(const unsigned char *p, int n) {
+    unsigned long long v = 0ULL;
+    int i;
+    for (i = 0; i < n; i++) v |= ((unsigned long long)p[i]) << (i * 8);
+    return v;
+}
+
+static int tfp_env_init(TfpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off;
+    unsigned long long bss_size;
+    unsigned long long data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = tfp_rd_u(slice + 64 + 12, 8);
+    e->data_off = tfp_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = tfp_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = tfp_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = tfp_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + 32768ULL + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void tfp_env_free(TfpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void tfp_prep_mem(TfpEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static int tfp_exec_both(TfpEnv *e, const unsigned char *init_mem, int argc_val, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    g_tfp_cases++;
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    /* Arm A (asm) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 4000000ULL; aa[4] = (unsigned long long)argc_val; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_tfp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    tfp_asm_bind(e->ma, e->memlimit);
+    rca = tfp_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* Arm B (portable) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)tfp_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    tfp_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !tfp_mem_eq(e->ia, e->ic, e->ibm_cap) || !tfp_mem_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("TF_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static int tfp_test_source(TfpEnv *e, unsigned char *init_mem,
+                           const char *tag,
+                           const unsigned char *buf, int buf_len,
+                           int p, int end,
+                           int null_unit, int null_bytes, int null_hex,
+                           int expect_rc) {
+    unsigned long long *ga, *ba;
+    unsigned long long out_off = e->work_off;
+    unsigned long long data_off = out_off + 64ULL;
+    int h_unit = -1, h_bytes = -1, h_hex = -1;
+    int *g_unit, *g_bytes, *g_hex;
+    int h_rc;
+
+    h_rc = tb2_source_frame(buf, p, end,
+                            null_unit ? 0 : &h_unit,
+                            null_bytes ? 0 : &h_bytes,
+                            null_hex ? 0 : &h_hex);
+    if (h_rc != expect_rc) {
+        sy_eprintf("TF_SRC_HOST_RC\ttag=%s\th_rc=%d\texp=%d\n", tag, h_rc, expect_rc);
+        return 0;
+    }
+
+    tfp_prep_mem(e);
+    g_unit = (int *)(e->ma + out_off + 0ULL);
+    g_bytes = (int *)(e->ma + out_off + 8ULL);
+    g_hex = (int *)(e->ma + out_off + 16ULL);
+    *g_unit = -1; *g_bytes = -1; *g_hex = -1;
+
+    if (buf && buf_len > 0) {
+        mm_copy(e->ma + data_off, buf_len, buf, buf_len);
+    }
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 0ULL;
+    ba[1] = buf ? (unsigned long long)(e->ma + data_off) : 0ULL;
+    ba[2] = (unsigned long long)(long long)p;
+    ba[3] = (unsigned long long)(long long)end;
+    ba[4] = null_unit ? 0ULL : (unsigned long long)g_unit;
+    ba[5] = null_bytes ? 0ULL : (unsigned long long)g_bytes;
+    ba[6] = null_hex ? 0ULL : (unsigned long long)g_hex;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!tfp_exec_both(e, init_mem, 2, h_rc)) return 0;
+
+    if ((!null_unit && *g_unit != h_unit) ||
+        (!null_bytes && *g_bytes != h_bytes) ||
+        (!null_hex && *g_hex != h_hex)) {
+        sy_eprintf("TF_SRC_OUT_DIFF\ttag=%s\th=(%d,%d,%d)\tg=(%d,%d,%d)\n",
+                   tag, h_unit, h_bytes, h_hex, *g_unit, *g_bytes, *g_hex);
+        return 0;
+    }
+    return 1;
+}
+
+static int tfp_slen(const char *s) {
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int tfp_test_source_str(TfpEnv *e, unsigned char *init_mem,
+                               const char *tag, const char *s, int expect_rc) {
+    int n = tfp_slen(s);
+    return tfp_test_source(e, init_mem, tag, (const unsigned char *)s, n, 0, n, 0, 0, 0, expect_rc);
+}
+
+static int tfp_test_frame(TfpEnv *e, unsigned char *init_mem,
+                          const char *tag,
+                          const unsigned char *buf, int n,
+                          int expect_rc) {
+    unsigned long long *ga, *ba;
+    unsigned long long data_off = e->work_off + 64ULL;
+    int h_rc;
+
+    h_rc = tb2_tape_frame(buf, n);
+    if (h_rc != expect_rc) {
+        sy_eprintf("TF_FRM_HOST_RC\ttag=%s\th_rc=%d\texp=%d\n", tag, h_rc, expect_rc);
+        return 0;
+    }
+
+    tfp_prep_mem(e);
+    if (buf && n > 0) {
+        mm_copy(e->ma + data_off, n, buf, n);
+    }
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 1ULL;
+    ba[1] = buf ? (unsigned long long)(e->ma + data_off) : 0ULL;
+    ba[2] = (unsigned long long)(long long)n;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    return tfp_exec_both(e, init_mem, 2, h_rc);
+}
+
+static int tfp_test_frame_str(TfpEnv *e, unsigned char *init_mem,
+                              const char *tag, const char *s, int expect_rc) {
+    int n = tfp_slen(s);
+    return tfp_test_frame(e, init_mem, tag, (const unsigned char *)s, n, expect_rc);
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600];
+    unsigned char *slice = 0;
+    unsigned char *init_mem = 0;
+    unsigned char *buf = 0;
+    int64_t slen = 0;
+    int built = 0;
+    TfpEnv env;
+
+    if (tfp_setup_asm_so() != 0) {
+        sy_printf("CHECK_TAPEFRAME_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/tapeframe_guest.tape", g_tfp_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/tapeframe_guest.tapeslice", g_tfp_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/tapeframe_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) {
+                built = 1;
+            }
+        }
+    }
+    tfp_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_TAPEFRAME_PARITY\tpassed=%d\tfailed=%d\n", g_tfp_pass, g_tfp_fail);
+        return 1;
+    }
+
+    if (!tfp_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_TAPEFRAME_PARITY\tpassed=%d\tfailed=%d\n", g_tfp_pass, g_tfp_fail + 1);
+        return 1;
+    }
+    init_mem = (unsigned char *)mm_alloc((size_t)env.memlimit);
+    buf = (unsigned char *)mm_alloc(1024);
+    if (!init_mem || !buf) {
+        if (init_mem) mm_free(init_mem);
+        if (buf) mm_free(buf);
+        tfp_env_free(&env);
+        mm_free(slice);
+        sy_printf("CHECK_TAPEFRAME_PARITY\tpassed=%d\tfailed=%d\n", g_tfp_pass, g_tfp_fail + 1);
+        return 1;
+    }
+
+    /* 1. tb2_source_frame valid cases */
+    {
+        int ok = 1;
+        const char *sub = "PREFIX 5 2:a1b2 SUFFIX";
+        if (!tfp_test_source_str(&env, init_mem, "src-0-0", "0 0:", 0)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-0-1", "0 1:01", 0)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-127-3", "127 3:deadbe", 0)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-42-allhex", "42 8:0123456789abcdef", 0)) ok = 0;
+        if (!tfp_test_source(&env, init_mem, "src-subspan",
+                             (const unsigned char *)sub, tfp_slen(sub), 7, 15, 0, 0, 0, 0)) ok = 0;
+        tfp_ck(ok, "source-frame-valid");
+    }
+
+    /* 2. tb2_source_frame rejections (rc=2) */
+    {
+        int ok = 1;
+        if (!tfp_test_source_str(&env, init_mem, "src-lead0-id-00", "00 1:41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-lead0-id-01", "01 1:41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-id-128", "128 1:41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-id-999", "999 1:41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-empty-id", " 1:41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-no-space", "1:41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-lead0-cnt-00", "1 00:", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-lead0-cnt-01", "1 01:41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-empty-cnt", "1 :41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-no-colon", "1 1 41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-len-short", "1 2:41", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-len-long", "1 1:4142", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-len-odd", "1 1:414", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-nul-hex-1", "1 1:00", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-nul-hex-2", "1 2:4100", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-upper-hex-hi", "1 1:A1", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-upper-hex-lo", "1 1:4F", 2)) ok = 0;
+        if (!tfp_test_source_str(&env, init_mem, "src-bad-hex-g", "1 1:4g", 2)) ok = 0;
+        tfp_ck(ok, "source-frame-reject");
+    }
+
+    /* 3. tb2_source_frame bad args (rc=4) */
+    {
+        int ok = 1;
+        const unsigned char *s = (const unsigned char *)"0 0:";
+        if (!tfp_test_source(&env, init_mem, "src-null-text", 0, 0, 0, 0, 0, 0, 0, 4)) ok = 0;
+        if (!tfp_test_source(&env, init_mem, "src-null-unit", s, 4, 0, 4, 1, 0, 0, 4)) ok = 0;
+        if (!tfp_test_source(&env, init_mem, "src-null-bytes", s, 4, 0, 4, 0, 1, 0, 4)) ok = 0;
+        if (!tfp_test_source(&env, init_mem, "src-null-hex", s, 4, 0, 4, 0, 0, 1, 4)) ok = 0;
+        if (!tfp_test_source(&env, init_mem, "src-neg-p", s, 4, -1, 4, 0, 0, 0, 4)) ok = 0;
+        if (!tfp_test_source(&env, init_mem, "src-end-lt-p", s, 4, 3, 2, 0, 0, 0, 4)) ok = 0;
+        tfp_ck(ok, "source-frame-bad-args");
+    }
+
+    /* 4. tb2_tape_frame valid cases (rc=0) */
+    {
+        int ok = 1;
+        int k;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-min-end", ".end\n", 0)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit2", ".unit 2\n.end\n", 0)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit2-src",
+                                ".unit 2\n.unit 0 2:6162\n  ; comment\n\tnop\n.end\n", 0)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-multi-unit",
+                                ".unit 2\n.unit 0 1:41\n.unit 127 0:\nret\n.end\n", 0)) ok = 0;
+
+        /* Leading whitespace 9, 32, 160 before ordinary/comment line */
+        k = 0;
+        buf[k++] = 9; buf[k++] = 32; buf[k++] = 160;
+        buf[k++] = ';'; buf[k++] = 'o'; buf[k++] = 'k'; buf[k++] = '\n';
+        buf[k++] = '.'; buf[k++] = 'e'; buf[k++] = 'n'; buf[k++] = 'd'; buf[k++] = '\n';
+        if (!tfp_test_frame(&env, init_mem, "frm-lead-ws-9-32-160", buf, k, 0)) ok = 0;
+
+        /* Control bytes 11,12,13,28,29,30,133 inside ordinary line (followed by non-meta) */
+        {
+            static const unsigned char ctrls[7] = {11, 12, 13, 28, 29, 30, 133};
+            int ci;
+            for (ci = 0; ci < 7; ci++) {
+                k = 0;
+                buf[k++] = 'n'; buf[k++] = 'o'; buf[k++] = 'p';
+                buf[k++] = ctrls[ci];
+                buf[k++] = 'r'; buf[k++] = 'e'; buf[k++] = 't'; buf[k++] = '\n';
+                buf[k++] = '.'; buf[k++] = 'e'; buf[k++] = 'n'; buf[k++] = 'd'; buf[k++] = '\n';
+                if (!tfp_test_frame(&env, init_mem, "frm-ctrl-ordinary", buf, k, 0)) ok = 0;
+            }
+        }
+        tfp_ck(ok, "tape-frame-valid");
+    }
+
+    /* 5. tb2_tape_frame rejections (rc=2) including control & whitespace boundaries */
+    {
+        int ok = 1;
+        int k;
+        static const unsigned char ctrls[7] = {11, 12, 13, 28, 29, 30, 133};
+        int ci;
+
+        if (!tfp_test_frame_str(&env, init_mem, "frm-empty", "", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-no-nl", ".end", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-no-end", ".unit 2\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-end-trail-sp", ".end \n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-early-end", ".end\n.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-end-lead-sp", " .end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-end-lead-tab", "\t.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-end-comment", ".end ;c\n.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit2-not-line0", "nop\n.unit 2\n.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit-lead-sp", " .unit 2\n.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit-no-arg", ".unit\n.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit-tab-sep", ".unit\t2\n.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit-bad-id128", ".unit 2\n.unit 128 1:41\n.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit-bad-nul", ".unit 2\n.unit 0 1:00\n.end\n", 2)) ok = 0;
+        if (!tfp_test_frame_str(&env, init_mem, "frm-unit-bad-upper", ".unit 2\n.unit 0 1:4A\n.end\n", 2)) ok = 0;
+
+        /* Leading 0xa0 before .end or .unit must reject */
+        k = 0;
+        buf[k++] = 160;
+        buf[k++] = '.'; buf[k++] = 'e'; buf[k++] = 'n'; buf[k++] = 'd'; buf[k++] = '\n';
+        if (!tfp_test_frame(&env, init_mem, "frm-end-lead-160", buf, k, 2)) ok = 0;
+
+        k = 0;
+        buf[k++] = 160;
+        buf[k++] = '.'; buf[k++] = 'u'; buf[k++] = 'n'; buf[k++] = 'i'; buf[k++] = 't';
+        buf[k++] = ' '; buf[k++] = '2'; buf[k++] = '\n';
+        buf[k++] = '.'; buf[k++] = 'e'; buf[k++] = 'n'; buf[k++] = 'd'; buf[k++] = '\n';
+        if (!tfp_test_frame(&env, init_mem, "frm-unit-lead-160", buf, k, 2)) ok = 0;
+
+        /* Control byte followed by .end or .unit on same physical line must reject */
+        for (ci = 0; ci < 7; ci++) {
+            k = 0;
+            buf[k++] = 'n'; buf[k++] = 'o'; buf[k++] = 'p';
+            buf[k++] = ctrls[ci];
+            buf[k++] = '.'; buf[k++] = 'e'; buf[k++] = 'n'; buf[k++] = 'd'; buf[k++] = '\n';
+            buf[k++] = '.'; buf[k++] = 'e'; buf[k++] = 'n'; buf[k++] = 'd'; buf[k++] = '\n';
+            if (!tfp_test_frame(&env, init_mem, "frm-ctrl-then-end", buf, k, 2)) ok = 0;
+
+            k = 0;
+            buf[k++] = 'n'; buf[k++] = 'o'; buf[k++] = 'p';
+            buf[k++] = ctrls[ci];
+            buf[k++] = '.'; buf[k++] = 'u'; buf[k++] = 'n'; buf[k++] = 'i'; buf[k++] = 't';
+            buf[k++] = ' '; buf[k++] = '0'; buf[k++] = ' '; buf[k++] = '0'; buf[k++] = ':'; buf[k++] = '\n';
+            buf[k++] = '.'; buf[k++] = 'e'; buf[k++] = 'n'; buf[k++] = 'd'; buf[k++] = '\n';
+            if (!tfp_test_frame(&env, init_mem, "frm-ctrl-then-unit", buf, k, 2)) ok = 0;
+        }
+        tfp_ck(ok, "tape-frame-reject");
+    }
+
+    /* 6. tb2_tape_frame bad args (rc=4) */
+    {
+        int ok = 1;
+        const unsigned char *s = (const unsigned char *)".end\n";
+        if (!tfp_test_frame(&env, init_mem, "frm-null-text", 0, 5, 4)) ok = 0;
+        if (!tfp_test_frame(&env, init_mem, "frm-neg-len", s, -1, 4)) ok = 0;
+        tfp_ck(ok, "tape-frame-bad-args");
+    }
+
+    /* 7. Bad request rejection (unknown op, argc < 2, null argv[1]) */
+    {
+        unsigned long long *ga, *ba;
+        int ok = 1;
+        tfp_prep_mem(&env);
+        ga = (unsigned long long *)(env.ma + env.argv_at);
+        ba = (unsigned long long *)(env.ma + env.argbuf_off);
+        ba[0] = 2ULL;
+        ga[0] = (unsigned long long)(env.ma + env.argbuf_off + 200ULL);
+        ga[1] = (unsigned long long)ba;
+        ga[2] = 0ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!tfp_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        if (!tfp_exec_both(&env, init_mem, 1, 16)) ok = 0;
+
+        ga[1] = 0ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!tfp_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        tfp_ck(ok, "bad-request-rejection");
+    }
+
+    mm_free(buf);
+    mm_free(init_mem);
+    tfp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_TAPEFRAME_PARITY\tpassed=%d\tfailed=%d\tcases=%d\n",
+              g_tfp_pass, g_tfp_fail, g_tfp_cases);
+    return g_tfp_fail ? 1 : 0;
+}
