@@ -22,8 +22,9 @@ if [ ! -d "$pk/.git" ]; then
 fi
 boot=$(mktemp -d "${TMPDIR:-/tmp}/std-boot.XXXXXX")
 trap 'rm -rf "$boot"' EXIT
-timeout 60 git --no-replace-objects -C "$pk" archive HEAD std cxroot.tsv | tar -x -C "$boot"
+run_t() { s=$1; shift; if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$s" "$@"; else "$@"; fi; }
+run_t 60 git --no-replace-objects -C "$pk" archive HEAD std cxroot.tsv | tar -x -C "$boot"
 cp "$root/tools/std-materialize.cx" "$boot/std-materialize.cx"
 mode=--copy
 for a in "$@"; do [ "$a" = --link ] && mode=--link; done
-timeout 85 sh "${UNISACC_LAUNCHER:-$root/unisacc.com}" "$boot/std-materialize.cx" -- materialize --root "$root" --cxpkgs "$pk" "$mode" "$@"
+run_t 85 sh "${UNISACC_LAUNCHER:-$root/unisacc.com}" "$boot/std-materialize.cx" -- materialize --root "$root" --cxpkgs "$pk" "$mode" "$@"
