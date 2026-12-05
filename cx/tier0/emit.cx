@@ -134,6 +134,7 @@ static void t_prel_load(void) {
                 for (k = 0; k < L; k++) t_prn[t_npr][k] = (char)b[f[0] + k]; t_prn[t_npr][L] = 0;
                 t_prk[t_npr] = b[f[1]] == 't' ? 0 : (b[f[1]] == 'v' ? 1 : (b[f[1]] == 'f' ? 2 : 3));
                 { long v = 0, q = f[2]; while (q < e && b[q] >= '0' && b[q] <= '9') v = v * 10 + (b[q++] - '0'); t_prv[t_npr] = (q > f[2] && (q == e || b[q] == '\t')) ? v : -1; } /* macro rows: decimal integer value */
+                if (t_prk[t_npr] == 2) { long q = f[2]; while (q < e && b[q] != '\t' && b[q] != '(') { if (b[q] == '*') { t_prv[t_npr] = 1; break; } q++; } } /* func rows: 1 if returns pointer */
                 L = f[6] - 1 - f[5]; if (L < 0 || L > 47) L = 0;
                 for (k = 0; k < L; k++) t_prl[t_npr][k] = (char)b[f[5] + k]; t_prl[t_npr][L] = 0;
                 if (t_prl[t_npr][0] == '-' && !t_prl[t_npr][1]) t_prl[t_npr][0] = 0;
@@ -184,6 +185,8 @@ static void name_of(char *dst);
 static int fnptr_decl(char *name);
 /* integer constant expression (array sizes): literals, enumerators, sizeof(type), parentheses, unary - ~ !,
  * binary * / % + - << >> & ^ | by C precedence; anything else rejects "array size must be a constant" */
+static int unary(void);
+static long t_arrsz;
 static long cx_bin(int lv);
 static long cx_un(void) {
     long v;
@@ -194,10 +197,19 @@ static long cx_un(void) {
     if (lex_is_p(&E, "(")) { lex_nx(&E); v = cx_bin(0); lex_need(&E, ")"); return v; }
     if (E.tk == 'n') { v = E.tv; lex_nx(&E); return v; }
     if (lex_is_id(&E, "sizeof")) {
-        int sz = 0; lex_nx(&E); lex_need(&E, "(");
-        if (!is_tyw()) e_rej("unsupported-decl", "array size must be a constant");
-        base_ty(&sz); while (lex_is_p(&E, "*")) { sz = 8; star_nx(); }
-        lex_need(&E, ")"); return sz;
+        int sz = 0; lex_nx(&E);
+        if (lex_is_p(&E, "(")) {
+            long sp = E.p, st = E.ts; int sl = E.line;
+            lex_nx(&E);
+            if (is_tyw()) {
+                base_ty(&sz); while (lex_is_p(&E, "*")) { sz = 8; star_nx(); }
+                lex_need(&E, ")"); return sz;
+            }
+            E.p = sp; E.ts = st; E.line = sl; E.p = E.ts; lex_nx(&E);
+        }
+        { long scn = E.cn, sdn = E.dn; int snp = E.np, snv = t_nvar, t;
+          t_arrsz = -1; t = unary(); sz = t_arrsz >= 0 ? (int)t_arrsz : ty_size(t);
+          E.cn = scn; E.dn = sdn; E.np = snp; t_nvar = snv; E.lv = 0; return sz; }
     }
     if (E.tk == 'i') { char rn[64]; int k; name_of(rn); k = en_find(rn); if (k < 0) { (void)td_inject(rn, (int)tx_len(rn, 64)); k = en_find(rn); } /* a used module's enumerator */ if (k < 0) { int pk = t_prel(rn, tx_len(rn, 64)); if (pk >= 0 && t_prk[pk] == 3 && t_prv[pk] >= 0) { lex_nx(&E); return t_prv[pk]; } e_rej("unsupported-decl", "array size must be a constant"); } lex_nx(&E); return t_env[k]; }
     e_rej("unsupported-decl", "array size must be a constant");
@@ -393,6 +405,7 @@ static int expr(void) { /* comma operator: operands run left to right, the last 
     return rval(t); /* the value of a comma expression is an rvalue: (a, b) = 9 and (a, b)++ are not lvalues */
 }
 static int unary(void);
+static void init_obj(long off, int t);
 static long t_va_save; static int t_va_fix;
 static long t_arrsz = -1; /* sizeof of the last array-typed primary or member (decayed to a pointer), -1 none */
 static long t_nprim; /* primaries parsed so far (a parenthesised lone primary keeps t_arrsz) */
@@ -495,7 +508,9 @@ static int primary(void) {
             if (E.np >= E_MAXP) e_rej("capacity", "call patches");
             g_p[E.np].pos = at; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].u = t_cu; g_p[E.np].na = k; g_p[E.np].nargs = ai - (pf >= 0 && g_f[pf].rrec > 0 ? 1 : 0); g_p[E.np].dbl = anyd || (g_f[f].rty == TY_DOUBLE); E.np++;
             t_srvc = pf >= 0 && g_f[pf].rrec > 0; E.lv = t_srvc; /* a struct result is an address (the caller's slot): member access and copies work on it like on a variable */
-            return g_f[f].rty == TY_DOUBLE ? TY_DOUBLE : (pf >= 0 && g_f[pf].rrec > 0 ? g_f[pf].rrec : g_f[f].rty);
+            { int rr = g_f[f].rty == TY_DOUBLE ? TY_DOUBLE : (pf >= 0 && g_f[pf].rrec > 0 ? g_f[pf].rrec : g_f[f].rty);
+              if (!rr) { int pk = t_prel(nm, tx_len(nm, 64)); if (pk >= 0 && t_prk[pk] == 2 && t_prv[pk] == 1) rr = tptr(TY_CHAR); }
+              return rr; }
         }
         E.ts -= 0;
         {
@@ -638,6 +653,14 @@ static int unary_(void) {
             while (lex_is_p(&E, "*")) { t = tptr(t); star_nx(); }
             if (lex_is_p(&E, "(")) t = fnptr_decl(0);
             lex_need(&E, ")");
+            if (lex_is_p(&E, "{") && ty_isrec(t)) {
+                long sz = ty_size(t), coff;
+                E.frame += (sz + 7) & ~7L; coff = -E.frame;
+                b3(&E, 0x48, 0x8D, 0xBD); d32(&E, coff); b1(&E, 0xB9); d32(&E, sz); b2(&E, 0x31, 0xC0); b2(&E, 0xF3, 0xAA);
+                init_obj(coff, t);
+                b3(&E, 0x48, 0x8D, 0x85); d32(&E, coff);
+                E.lv = 1; t_arrsz = -1; return t;
+            }
             { int st_ = rval(unary());
               if ((ty_isdbl(t) && (ty_isptr(st_) || ty_isrec(st_))) || (ty_isdbl(st_) && (ty_isptr(t) || ty_isrec(t)))) e_rej("float", "cast between double and a pointer or struct");
               conv_rax(st_, t);                                  /* int <-> double */
@@ -811,7 +834,7 @@ static int assign(void) {
             int rt, res;
             if (ty_isrec(t)) e_rej("unsupported-expr", "compound assignment to a struct");
             load(t); push(&E); rt = rval(assign()); if (ty_isrec(rt)) e_rej("syntax", "struct operand of a compound assignment"); mov_rcx_rax(&E); pop_rax(&E); binop(op, t, rt, &res); conv_rax(res, t);
-        } else { int rt = rval(assign()); if (ty_isrec(t) != ty_isrec(rt) || (ty_isrec(t) && ty_size(t) != ty_size(rt))) e_rej("syntax", "struct assignment type mismatch"); conv_rax(rt, t); }
+        } else { int rt = rval(assign()); if (ty_isrec(t) && !ty_isrec(rt) && rt == 0 && ty_size(t) <= 8) { pop_rcx(&E); store(TY_LONG); E.lv = 0; return t; } if (ty_isrec(t) != ty_isrec(rt) || (ty_isrec(t) && ty_size(t) != ty_size(rt))) e_rej("syntax", "struct assignment type mismatch"); conv_rax(rt, t); }
         pop_rcx(&E); assign_to(t); E.lv = 0;
     }
     return t;
@@ -892,7 +915,10 @@ static void init_obj(long off, int t) {
             for (kk = 0; kk < len; kk++) { b3(&E, 0x48, 0x8D, 0x85); d32(&E, off + foff + kk); mov_rcx_rax(&E); imm(&E, (unsigned char)g_data[E.tv + kk]); assign_to(ty_base(ft)); }
             lex_nx(&E);
         } else {
-            if (ty_isrec(ft) || ty_kind(ft) == TK_ARR) e_rej("unsupported-decl", "aggregate member initialised without braces");
+            if (ty_isrec(ft) || ty_kind(ft) == TK_ARR) {
+                if (i == 0 && E.tk == 'n' && E.tv == 0) { lex_nx(&E); if (lex_is_p(&E, "}")) break; }
+                e_rej("unsupported-decl", "aggregate member initialised without braces");
+            }
             b3(&E, 0x48, 0x8D, 0x85); d32(&E, off + foff); push(&E);
             { int vt = rval(assign()); if (ty_isrec(vt)) e_rej("syntax", "struct initialiser type mismatch"); conv_rax(vt, ft); }
             pop_rcx(&E); assign_to(ft);
@@ -960,7 +986,24 @@ static void decl_local(void) {
         if (lex_is_p(&E, "=")) {
             if (arr) { /* brace list of scalars/pointers: element i at base + i * size; the rest is zero */
                 long i = 0, es = ty_size(t);
-                if (ty_isrec(t) || ty_kind(t) == TK_ARR) e_rej("unsupported-decl", "array initialiser");
+                if (ty_isrec(t) || ty_kind(t) == TK_ARR) {
+                    long sz = cnt * es;
+                    lex_nx(&E);
+                    if (!lex_is_p(&E, "{")) e_rej("unsupported-decl", "array initialiser");
+                    b3(&E, 0x48, 0x8D, 0xBD); d32(&E, -E.frame); b1(&E, 0xB9); d32(&E, sz); b2(&E, 0x31, 0xC0); b2(&E, 0xF3, 0xAA);
+                    lex_nx(&E);
+                    while (!lex_is_p(&E, "}")) {
+                        if (i >= cnt) e_rej("unsupported-decl", "too many array initialisers");
+                        if (lex_is_p(&E, "{")) init_obj(-E.frame + i * es, t);
+                        else if (i == 0 && E.tk == 'n' && E.tv == 0) { lex_nx(&E); if (lex_is_p(&E, "}")) break; e_rej("unsupported-decl", "array initialiser"); }
+                        else e_rej("unsupported-decl", "array initialiser");
+                        i++;
+                        if (lex_is_p(&E, ",")) lex_nx(&E); else break;
+                    }
+                    lex_need(&E, "}");
+                    if (lex_is_p(&E, ",")) { lex_nx(&E); continue; }
+                    lex_need(&E, ";"); return;
+                }
                 lex_nx(&E);
                 if (E.tk == 's') { /* char array from a string: bytes, then zeros up to the array length */
                     long len = E.dn - E.tv - 1, k;
@@ -1001,7 +1044,7 @@ static void decl_local(void) {
                 if (lex_is_p(&E, ",")) { lex_nx(&E); continue; }
                 lex_need(&E, ";"); return;
             }
-            b3(&E, 0x48, 0x8D, 0x85); d32(&E, -E.frame); push(&E); { int rt = rval(assign()); if (ty_isrec(t) != ty_isrec(rt)) e_rej("syntax", "struct initialiser type mismatch"); conv_rax(rt, t); } pop_rcx(&E); assign_to(t);
+            b3(&E, 0x48, 0x8D, 0x85); d32(&E, -E.frame); push(&E); { int rt = rval(assign()); if (ty_isrec(t) && !ty_isrec(rt) && rt == 0 && ty_size(t) <= 8) { pop_rcx(&E); store(TY_LONG); } else { if (ty_isrec(t) != ty_isrec(rt)) e_rej("syntax", "struct initialiser type mismatch"); conv_rax(rt, t); pop_rcx(&E); assign_to(t); } }
         }
         if (lex_is_p(&E, ",")) { lex_nx(&E); continue; }
         lex_need(&E, ";"); return;
@@ -1335,7 +1378,10 @@ static void glob_obj_init(long off, int t) {
             lex_nx(&E);
         } else {
             long es = ty_size(ft);
-            if (ty_isrec(ft) || ty_kind(ft) == TK_ARR) e_rej("unsupported-decl", "aggregate member initialised without braces");
+            if (ty_isrec(ft) || ty_kind(ft) == TK_ARR) {
+                if (i == 0 && E.tk == 'n' && E.tv == 0) { lex_nx(&E); if (lex_is_p(&E, "}")) break; }
+                e_rej("unsupported-decl", "aggregate member initialised without braces");
+            }
             if (E.tk == 's' && !ty_isptr(ft)) e_rej("unsupported-decl", "string element in a non-pointer member");
             if (E.tk == 's') { v = (long)(g_data + E.tv); lex_nx(&E); }
             else if (ty_isdbl(ft)) v = dbl_const();
@@ -1563,6 +1609,7 @@ static void t_loc(int u, const char **fn, int *line) {
 }
 static char t_upath[T_MAXU][512]; static long t_uoff[T_MAXU], t_ulen[T_MAXU]; static int t_nu;
 static int t_isbase(const char *nm, long n) {
+    if ((n == 10 && e_eq(nm, 10, "text.build")) || (n == 12 && e_eq(nm, 12, "text.deflate")) || (n == 9 && e_eq(nm, 9, "text.json"))) return 0;
     return (n > 4 && e_eq(nm, 4, "sys.")) || (n > 5 && e_eq(nm, 5, "sysx.")) || (n > 4 && e_eq(nm, 4, "mem.")) || (n > 5 && e_eq(nm, 5, "text."));
 }
 static int t_load(const char *path, const char *src, long n, char *why, long whycap);
@@ -1747,11 +1794,15 @@ static int t_uses(int u, char *why, long whycap) {
             r = t_tryload(p, fp, ln, why, whycap);
             if (r >= 0) { if (r) return r; continue; }
             t_roots_load();
-            for (j = 0; j < t_nr; j++) { int L = (int)tx_len(t_rpre[j], 128); if (L > bl && L < b - k && e_eq(nm, L, t_rpre[j]) && nm[L] == '.') { best = j; bl = L; } }
+            for (j = 0; j < t_nr; j++) { int L = (int)tx_len(t_rpre[j], 128); if (L > bl && ((L == b - k && e_eq(nm, L, t_rpre[j])) || (L < b - k && e_eq(nm, L, t_rpre[j]) && nm[L] == '.'))) { best = j; bl = L; } }
             if (best >= 0) {
-                tx_snprintf(p, sizeof p, "%s/%s/", t_repo(), t_rdir[best]);
-                for (q = bl + 1; nm[q]; q++) { long L = tx_len(p, sizeof p); if (L < (long)sizeof p - 1) { p[L] = nm[q] == '.' ? '/' : nm[q]; p[L + 1] = 0; } }
-                tx_snprintf(p + tx_len(p, sizeof p), sizeof p - tx_len(p, sizeof p), ".cx");
+                if (bl == b - k) {
+                    tx_snprintf(p, sizeof p, "%s/%s.cx", t_repo(), t_rdir[best]);
+                } else {
+                    tx_snprintf(p, sizeof p, "%s/%s/", t_repo(), t_rdir[best]);
+                    for (q = bl + 1; nm[q]; q++) { long L = tx_len(p, sizeof p); if (L < (long)sizeof p - 1) { p[L] = nm[q] == '.' ? '/' : nm[q]; p[L + 1] = 0; } }
+                    tx_snprintf(p + tx_len(p, sizeof p), sizeof p - tx_len(p, sizeof p), ".cx");
+                }
                 r = t_tryload(p, fp, ln, why, whycap);
                 if (r >= 0) { if (r) return r; continue; }
             }
