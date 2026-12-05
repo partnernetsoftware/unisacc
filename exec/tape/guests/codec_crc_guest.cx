@@ -1,0 +1,98 @@
+/* Zero-syscall pure CRC32 tape guest for codec (codec.o, cx/runtime/codec.cx).
+ * ABI tag in DATA: "CRC1".
+ * Mode 4 binary argv[1]: unsigned long long block[8].
+ *   op = 0 (cxcodec_crc_init):
+ *     block[1] = ctx (CcrcCtx *, 4*256*4 = 4096 bytes).
+ *     returns 0 on success, 1 on null ctx.
+ *   op = 1 (cxcodec_crc):
+ *     block[1] = ctx (CcrcCtx *),
+ *     block[2] = p (const char *),
+ *     block[3] = n (int),
+ *     block[4] = out (unsigned int *).
+ *     returns 0 on success, 1 on invalid arguments without modifying *out.
+ *   op = 2 (cxcodec_crc_init + cxcodec_crc):
+ *     block[1] = ctx (CcrcCtx *),
+ *     block[2] = p (const char *),
+ *     block[3] = n (int),
+ *     block[4] = out (unsigned int *).
+ *     initializes ctx then computes CRC32; returns 0 on success, 1 on invalid args.
+ *   bad request (argc < 2, null argv[1], unknown op) -> returns 16.
+ */
+enum { CCRC_BAD_REQUEST = 16 };
+
+typedef struct {
+    unsigned int table[4][256];
+} CcrcCtx;
+
+static int ccrc_init(CcrcCtx *ctx) {
+    int i;
+    int j;
+    unsigned int c;
+    if (!ctx) return 1;
+    for (i = 0; i < 256; i++) {
+        c = (unsigned int)i;
+        for (j = 0; j < 8; j++) {
+            if (c & 1U) c = (c >> 1) ^ 3988292384U;
+            else c = c >> 1;
+        }
+        ctx->table[0][i] = c;
+    }
+    for (i = 0; i < 256; i++) {
+        c = ctx->table[0][i];
+        for (j = 1; j < 4; j++) {
+            c = (c >> 8) ^ ctx->table[0][c & 255U];
+            ctx->table[j][i] = c;
+        }
+    }
+    return 0;
+}
+
+static int ccrc_run(CcrcCtx *ctx, const char *p, int n, unsigned int *out) {
+    unsigned int c;
+    unsigned int x;
+    int i;
+    if (!ctx || !out || n < 0 || (!p && n)) return 1;
+    c = 4294967295U;
+    i = 0;
+    while (n - i >= 4) {
+        x = c ^ ((unsigned int)(p[i] & 255)
+            | ((unsigned int)(p[i + 1] & 255) << 8)
+            | ((unsigned int)(p[i + 2] & 255) << 16)
+            | ((unsigned int)(p[i + 3] & 255) << 24));
+        c = ctx->table[3][x & 255U]
+            ^ ctx->table[2][(x >> 8) & 255U]
+            ^ ctx->table[1][(x >> 16) & 255U]
+            ^ ctx->table[0][(x >> 24) & 255U];
+        i += 4;
+    }
+    while (i < n) {
+        c = (c >> 8) ^ ctx->table[0][(c ^ (unsigned int)(p[i] & 255)) & 255U];
+        i++;
+    }
+    *out = c ^ 4294967295U;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *abi = "CRC1";
+    const unsigned long long *block;
+    unsigned long long op;
+
+    if (abi[0] != 'C' || argc < 2 || !argv[1]) return CCRC_BAD_REQUEST;
+    block = (const unsigned long long *)argv[1];
+    op = block[0];
+    if (op == 0ULL) {
+        return ccrc_init((CcrcCtx *)block[1]);
+    }
+    if (op == 1ULL) {
+        return ccrc_run((CcrcCtx *)block[1], (const char *)block[2],
+                        (int)(long long)block[3], (unsigned int *)block[4]);
+    }
+    if (op == 2ULL) {
+        int rc = ccrc_init((CcrcCtx *)block[1]);
+        if (rc != 0) return rc;
+        return ccrc_run((CcrcCtx *)block[1], (const char *)block[2],
+                        (int)(long long)block[3], (unsigned int *)block[4]);
+    }
+    return CCRC_BAD_REQUEST;
+}
