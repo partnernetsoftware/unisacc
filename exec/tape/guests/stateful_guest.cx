@@ -1,0 +1,214 @@
+/* Stateful zero-syscall tape guest prototype (U21-1).
+ * Zero unisa-use imports. ABI tag in DATA: "STFGABI1".
+ * Binary argument block at argv[1]: [data_ptr, length].
+ *
+ * Request wire format:
+ *   data[0]     = op:
+ *                   1 = BEGIN   (reset symbols/emitted, gen++, phase = LIVE)
+ *                   2 = DEFINE  (define symbol name in data[5..len-1])
+ *                   3 = LOOKUP  (return 1 if defined, 0 otherwise)
+ *                   4 = EMIT    (check span [off, len, cap] in data[5..16], cap <= 4096)
+ *                   5 = RESOLVE (require symbol defined; else FAULT + ERR_UNDEFINED_SYMBOL)
+ *                   6 = FINISH  (phase = DONE)
+ *                   7 = DESTROY (clear symbols, phase = DEAD)
+ *                   8 = STATUS  (return (phase << 16) | (sym_count << 8) | (gen & 0xFF))
+ *   data[1..4]  = little-endian u32 req_gen (checked on ops 2..7)
+ *   data[5..]   = op payload
+ *
+ * Return codes:
+ *   0   = OK / lookup miss
+ *   1   = lookup hit
+ *   100 = ERR_BAD_ARG
+ *   101 = ERR_STALE_INSTANCE
+ *   102 = ERR_FAULTED_INSTANCE
+ *   103 = ERR_SPAN_BOUNDS
+ *   104 = ERR_SPAN_CAP
+ *   105 = ERR_UNDEFINED_SYMBOL
+ *   106 = ERR_TABLE_FULL
+ *   107 = ERR_DONE_INSTANCE
+ */
+enum {
+    STFG_PHASE_DEAD  = 0,
+    STFG_PHASE_LIVE  = 1,
+    STFG_PHASE_DONE  = 2,
+    STFG_PHASE_FAULT = 3,
+
+    STFG_OP_BEGIN   = 1,
+    STFG_OP_DEFINE  = 2,
+    STFG_OP_LOOKUP  = 3,
+    STFG_OP_EMIT    = 4,
+    STFG_OP_RESOLVE = 5,
+    STFG_OP_FINISH  = 6,
+    STFG_OP_DESTROY = 7,
+    STFG_OP_STATUS  = 8,
+
+    STFG_ERR_BAD_ARG          = 100,
+    STFG_ERR_STALE_INSTANCE   = 101,
+    STFG_ERR_FAULTED_INSTANCE = 102,
+    STFG_ERR_SPAN_BOUNDS      = 103,
+    STFG_ERR_SPAN_CAP         = 104,
+    STFG_ERR_UNDEFINED_SYMBOL = 105,
+    STFG_ERR_TABLE_FULL       = 106,
+    STFG_ERR_DONE_INSTANCE    = 107,
+
+    STFG_MAX_SYMS    = 16,
+    STFG_MAX_SYMLEN  = 32,
+    STFG_SPAN_MAX    = 4096
+};
+
+static int g_phase;
+static unsigned int g_gen;
+static int g_sym_count;
+static unsigned int g_emitted;
+static unsigned char g_syms[STFG_MAX_SYMS][STFG_MAX_SYMLEN];
+static unsigned char g_symlen[STFG_MAX_SYMS];
+
+static unsigned int rd_u32(const unsigned char *p) {
+    return (unsigned int)p[0] |
+           ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) |
+           ((unsigned int)p[3] << 24);
+}
+
+static void clear_syms(void) {
+    int i, j;
+    for (i = 0; i < STFG_MAX_SYMS; i++) {
+        g_symlen[i] = 0;
+        for (j = 0; j < STFG_MAX_SYMLEN; j++) g_syms[i][j] = 0;
+    }
+    g_sym_count = 0;
+    g_emitted = 0;
+}
+
+static int sym_eq(int idx, const unsigned char *s, long n) {
+    long i;
+    if ((long)g_symlen[idx] != n) return 0;
+    for (i = 0; i < n; i++) {
+        if (g_syms[idx][i] != s[i]) return 0;
+    }
+    return 1;
+}
+
+static int sym_find(const unsigned char *s, long n) {
+    int i;
+    if (n <= 0 || n >= STFG_MAX_SYMLEN) return -1;
+    for (i = 0; i < g_sym_count; i++) {
+        if (sym_eq(i, s, n)) return i;
+    }
+    return -1;
+}
+
+static int sym_add(const unsigned char *s, long n) {
+    long i;
+    int idx;
+    if (n <= 0 || n >= STFG_MAX_SYMLEN) return STFG_ERR_BAD_ARG;
+    if (sym_find(s, n) >= 0) return 0;
+    if (g_sym_count >= STFG_MAX_SYMS) {
+        g_phase = STFG_PHASE_FAULT;
+        return STFG_ERR_TABLE_FULL;
+    }
+    idx = g_sym_count;
+    for (i = 0; i < n; i++) g_syms[idx][i] = s[i];
+    g_syms[idx][n] = 0;
+    g_symlen[idx] = (unsigned char)n;
+    g_sym_count++;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *abi = "STFGABI1";
+    const unsigned long long *ba;
+    const unsigned char *data, *pay;
+    long length, plen;
+    int op;
+    unsigned int req_gen;
+
+    if (abi[0] != 'S' || argc < 2) return STFG_ERR_BAD_ARG;
+    ba = (const unsigned long long *)argv[1];
+    data = (const unsigned char *)ba[0];
+    length = (long)ba[1];
+    if (!data || length < 5) return STFG_ERR_BAD_ARG;
+
+    op = (int)data[0];
+    req_gen = rd_u32(data + 1);
+    pay = data + 5;
+    plen = length - 5;
+
+    if (op == STFG_OP_STATUS) {
+        return (g_phase << 16) | (g_sym_count << 8) | (int)(g_gen & 0xFFU);
+    }
+
+    if (op == STFG_OP_BEGIN) {
+        clear_syms();
+        g_gen++;
+        g_phase = STFG_PHASE_LIVE;
+        return 0;
+    }
+
+    if (g_phase == STFG_PHASE_DEAD || req_gen != g_gen) {
+        return STFG_ERR_STALE_INSTANCE;
+    }
+
+    if (op == STFG_OP_DESTROY) {
+        clear_syms();
+        g_phase = STFG_PHASE_DEAD;
+        return 0;
+    }
+
+    if (g_phase == STFG_PHASE_FAULT) {
+        return STFG_ERR_FAULTED_INSTANCE;
+    }
+
+    if (op == STFG_OP_LOOKUP) {
+        if (plen <= 0 || plen >= STFG_MAX_SYMLEN) return STFG_ERR_BAD_ARG;
+        return sym_find(pay, plen) >= 0 ? 1 : 0;
+    }
+
+    if (g_phase == STFG_PHASE_DONE) {
+        return STFG_ERR_DONE_INSTANCE;
+    }
+
+    if (op == STFG_OP_DEFINE) {
+        return sym_add(pay, plen);
+    }
+
+    if (op == STFG_OP_EMIT) {
+        unsigned int off, len, cap;
+        if (plen < 12) {
+            g_phase = STFG_PHASE_FAULT;
+            return STFG_ERR_BAD_ARG;
+        }
+        off = rd_u32(pay);
+        len = rd_u32(pay + 4);
+        cap = rd_u32(pay + 8);
+        if (len > STFG_SPAN_MAX) {
+            g_phase = STFG_PHASE_FAULT;
+            return STFG_ERR_SPAN_CAP;
+        }
+        if (off > cap || len > cap - off) {
+            g_phase = STFG_PHASE_FAULT;
+            return STFG_ERR_SPAN_BOUNDS;
+        }
+        g_emitted += len;
+        return 0;
+    }
+
+    if (op == STFG_OP_RESOLVE) {
+        if (plen <= 0 || plen >= STFG_MAX_SYMLEN) {
+            g_phase = STFG_PHASE_FAULT;
+            return STFG_ERR_BAD_ARG;
+        }
+        if (sym_find(pay, plen) < 0) {
+            g_phase = STFG_PHASE_FAULT;
+            return STFG_ERR_UNDEFINED_SYMBOL;
+        }
+        return 0;
+    }
+
+    if (op == STFG_OP_FINISH) {
+        g_phase = STFG_PHASE_DONE;
+        return 0;
+    }
+
+    return STFG_ERR_BAD_ARG;
+}
