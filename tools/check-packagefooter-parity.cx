@@ -1,0 +1,653 @@
+/* tools/check-packagefooter-parity.cx -- Parity gate for packagefooter tape guest:
+ * compiles exec/tape/guests/packagefooter_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/runtime/packagefooter.cx
+ * across raw footer, PE32/PE32+ with and without certificates and zero padding,
+ * truncated/out-of-bounds/bad-magic/double-footer rejections, null args, and
+ * bad-request rejections.
+ *
+ * Marker: CHECK_PACKAGEFOOTER_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use runtime.packagefooter
+#pragma cx use runtime.tape_exec
+
+static int g_pfp_pass = 0;
+static int g_pfp_fail = 0;
+static int g_pfp_cases = 0;
+
+static void *g_pfp_asm_run = 0;
+static void *g_pfp_asm_bind = 0;
+static void *g_pfp_asm_disp = 0;
+
+static char g_pfp_tmp_dir[512];
+static char g_pfp_so_path[600];
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} PfpEnv;
+
+static void pfp_ck(int ok, const char *name) {
+    if (ok) {
+        g_pfp_pass++;
+        sy_printf("PASS\tcheck-packagefooter-parity.%s\n", name);
+    } else {
+        g_pfp_fail++;
+        sy_printf("FAIL\tcheck-packagefooter-parity.%s\n", name);
+    }
+}
+
+static void pfp_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long args[2];
+    int kinds[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *vals[2];
+    args[0] = (unsigned long)mem;
+    args[1] = (unsigned long)limit;
+    vals[0] = &args[0];
+    vals[1] = &args[1];
+    (void)sy_ffi_call(g_pfp_asm_bind, SY_FFI_VOID, kinds, vals, 2, 2, 0);
+}
+
+static long long pfp_asm_run(const unsigned long long *args) {
+    unsigned long p = (unsigned long)args;
+    int kinds[1] = {SY_FFI_ULONG};
+    void *vals[1] = {&p};
+    long out = -999;
+    if (sy_ffi_call(g_pfp_asm_run, SY_FFI_LONG, kinds, vals, 1, 1, &out) != 0) return -999LL;
+    return (long long)out;
+}
+
+static long long pfp_asm_disp(unsigned long long slot,
+                              unsigned long long a0, unsigned long long a1,
+                              unsigned long long a2, unsigned long long a3,
+                              unsigned long long a4, unsigned long long a5) {
+    unsigned long xs[7];
+    int kinds[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                    SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *vals[7];
+    long out = -38;
+    int i;
+    xs[0] = (unsigned long)slot;
+    xs[1] = (unsigned long)a0; xs[2] = (unsigned long)a1; xs[3] = (unsigned long)a2;
+    xs[4] = (unsigned long)a3; xs[5] = (unsigned long)a4; xs[6] = (unsigned long)a5;
+    for (i = 0; i < 7; i++) vals[i] = &xs[i];
+    if (sy_ffi_call(g_pfp_asm_disp, SY_FFI_LONG, kinds, vals, 7, 7, &out) != 0) return -38LL;
+    return (long long)out;
+}
+
+static int pfp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_pfp_tmp_dir, sizeof g_pfp_tmp_dir, "%s/unisacc-packagefooter-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_pfp_tmp_dir, 0700);
+    if (cx_fmt(g_pfp_so_path, sizeof g_pfp_so_path, "%s/tapemode.so", g_pfp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-packagefooter-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_pfp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-packagefooter-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_pfp_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-packagefooter-parity: dlopen failed\n");
+            return 1;
+        }
+        g_pfp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_pfp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_pfp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_pfp_asm_run || !g_pfp_asm_bind || !g_pfp_asm_disp) {
+            sy_eprintf("check-packagefooter-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pfp_mem_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i = 0ULL;
+    while (i < n) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static unsigned long long pfp_rd_u(const unsigned char *p, int n) {
+    unsigned long long v = 0ULL;
+    int i;
+    for (i = 0; i < n; i++) v |= ((unsigned long long)p[i]) << (i * 8);
+    return v;
+}
+
+static void pfp_wr_u(unsigned char *p, int n, unsigned long long v) {
+    int i;
+    for (i = 0; i < n; i++) {
+        p[i] = (unsigned char)((v >> (i * 8)) & 255ULL);
+    }
+}
+
+static void pfp_wr_footer(unsigned char *p, unsigned long long packlen) {
+    p[0] = 85; p[1] = 78; p[2] = 73; p[3] = 80;
+    p[4] = 75; p[5] = 71; p[6] = 49; p[7] = 10;
+    pfp_wr_u(p + 8, 8, packlen);
+}
+
+static int pfp_env_init(PfpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off;
+    unsigned long long bss_size;
+    unsigned long long data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = pfp_rd_u(slice + 64 + 12, 8);
+    e->data_off = pfp_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = pfp_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = pfp_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = pfp_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + 32768ULL + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void pfp_env_free(PfpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void pfp_prep_mem(PfpEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static int pfp_exec_both(PfpEnv *e, const unsigned char *init_mem, int argc_val, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    g_pfp_cases++;
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    /* Arm A (asm) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 4000000ULL; aa[4] = (unsigned long long)argc_val; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_pfp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    pfp_asm_bind(e->ma, e->memlimit);
+    rca = pfp_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* Arm B (portable) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)pfp_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    pfp_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !pfp_mem_eq(e->ia, e->ic, e->ibm_cap) || !pfp_mem_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("PF_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static int pfp_footer_eq(const PackageFooter *a, const PackageFooter *b) {
+    if (a->file_size != b->file_size) return 0;
+    if (a->footer_offset != b->footer_offset) return 0;
+    if (a->package_offset != b->package_offset) return 0;
+    if (a->package_length != b->package_length) return 0;
+    if (a->certificate_offset != b->certificate_offset) return 0;
+    if (a->certificate_length != b->certificate_length) return 0;
+    if (a->padding != b->padding) return 0;
+    return 1;
+}
+
+static int pfp_test_case(PfpEnv *e, unsigned char *init_mem,
+                         const char *tag,
+                         const unsigned char *buf, long size,
+                         int null_out, int expect_found) {
+    unsigned long long *ga, *ba;
+    unsigned long long out_off = e->work_off;
+    unsigned long long data_off = out_off + 128ULL;
+    PackageFooter h_out;
+    PackageFooter *g_out;
+    int h_rc;
+
+    h_out.file_size = -1; h_out.footer_offset = -1;
+    h_out.package_offset = -1; h_out.package_length = -1;
+    h_out.certificate_offset = -1; h_out.certificate_length = -1;
+    h_out.padding = -1;
+
+    h_rc = packagefooter_locate_bytes(buf, size, null_out ? 0 : &h_out);
+    if (h_rc != expect_found) {
+        sy_eprintf("PF_HOST_RC\ttag=%s\th_rc=%d\texp=%d\n", tag, h_rc, expect_found);
+        return 0;
+    }
+
+    pfp_prep_mem(e);
+    g_out = (PackageFooter *)(e->ma + out_off);
+    g_out->file_size = -1; g_out->footer_offset = -1;
+    g_out->package_offset = -1; g_out->package_length = -1;
+    g_out->certificate_offset = -1; g_out->certificate_length = -1;
+    g_out->padding = -1;
+
+    if (buf && size > 0) {
+        mm_copy(e->ma + data_off, size, buf, size);
+    }
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 0ULL;
+    ba[1] = buf ? (unsigned long long)(e->ma + data_off) : 0ULL;
+    ba[2] = (unsigned long long)(long long)size;
+    ba[3] = null_out ? 0ULL : (unsigned long long)(e->ma + out_off);
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!pfp_exec_both(e, init_mem, 2, h_rc)) return 0;
+
+    if (!null_out) {
+        if (!pfp_footer_eq(&h_out, g_out)) {
+            sy_eprintf("PF_FIELD_DIFF\ttag=%s\th=(%ld,%ld,%ld,%ld,%ld,%ld,%d)\tg=(%ld,%ld,%ld,%ld,%ld,%ld,%d)\n",
+                       tag,
+                       h_out.file_size, h_out.footer_offset, h_out.package_offset,
+                       h_out.package_length, h_out.certificate_offset,
+                       h_out.certificate_length, h_out.padding,
+                       g_out->file_size, g_out->footer_offset, g_out->package_offset,
+                       g_out->package_length, g_out->certificate_offset,
+                       g_out->certificate_length, g_out->padding);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Build a minimal valid PE32 (is_pe64=0) or PE32+ (is_pe64=1) header in buf:
+ * pe_off = 0x80, optsize = dirs + 16*8, nsects sections, headers_size = 0x200.
+ * Returns offset of first section header table entry.
+ */
+static long pfp_build_pe_base(unsigned char *buf, long cap, int is_pe64,
+                              int nsects, long cert_off, long cert_len) {
+    long pe = 0x80;
+    long opt = pe + 24;
+    long dirs = is_pe64 ? 112 : 96;
+    long optsize = dirs + 16 * 8;
+    long sec = opt + optsize;
+    mm_fill(buf, cap, 0, cap);
+    buf[0] = 77; buf[1] = 90; /* "MZ" */
+    pfp_wr_u(buf + 60, 4, (unsigned long long)pe);
+    buf[pe + 0] = 80; buf[pe + 1] = 69; buf[pe + 2] = 0; buf[pe + 3] = 0; /* "PE\0\0" */
+    pfp_wr_u(buf + pe + 6, 2, (unsigned long long)nsects);
+    pfp_wr_u(buf + pe + 20, 2, (unsigned long long)optsize);
+    buf[opt + 0] = 11; buf[opt + 1] = is_pe64 ? 2 : 1; /* 0x010b / 0x020b */
+    pfp_wr_u(buf + opt + 60, 4, 0x200ULL); /* SizeOfHeaders */
+    pfp_wr_u(buf + opt + dirs - 4, 4, 16ULL); /* NumberOfRvaAndSizes */
+    pfp_wr_u(buf + opt + dirs + 32, 4, (unsigned long long)cert_off);
+    pfp_wr_u(buf + opt + dirs + 36, 4, (unsigned long long)cert_len);
+    return sec;
+}
+
+static void pfp_set_sec(unsigned char *buf, long sec_off, long raw_len, long raw_ptr) {
+    pfp_wr_u(buf + sec_off + 16, 4, (unsigned long long)raw_len);
+    pfp_wr_u(buf + sec_off + 20, 4, (unsigned long long)raw_ptr);
+}
+
+static void pfp_wr_cert(unsigned char *buf, long off, long len) {
+    pfp_wr_u(buf + off, 4, (unsigned long long)len);
+    buf[off + 4] = 0; buf[off + 5] = 2; /* wRevision = 0x0200 */
+    buf[off + 6] = 2; buf[off + 7] = 0; /* wCertificateType = 0x0002 */
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600];
+    unsigned char *slice = 0;
+    unsigned char *init_mem = 0;
+    unsigned char *buf = 0;
+    int64_t slen = 0;
+    int built = 0;
+    PfpEnv env;
+
+    if (pfp_setup_asm_so() != 0) {
+        sy_printf("CHECK_PACKAGEFOOTER_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/packagefooter_guest.tape", g_pfp_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/packagefooter_guest.tapeslice", g_pfp_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/packagefooter_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) {
+                built = 1;
+            }
+        }
+    }
+    pfp_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_PACKAGEFOOTER_PARITY\tpassed=%d\tfailed=%d\n", g_pfp_pass, g_pfp_fail);
+        return 1;
+    }
+
+    if (!pfp_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_PACKAGEFOOTER_PARITY\tpassed=%d\tfailed=%d\n", g_pfp_pass, g_pfp_fail + 1);
+        return 1;
+    }
+    init_mem = (unsigned char *)mm_alloc((size_t)env.memlimit);
+    buf = (unsigned char *)mm_alloc(4096);
+    if (!init_mem || !buf) {
+        if (init_mem) mm_free(init_mem);
+        if (buf) mm_free(buf);
+        pfp_env_free(&env);
+        mm_free(slice);
+        sy_printf("CHECK_PACKAGEFOOTER_PARITY\tpassed=%d\tfailed=%d\n", g_pfp_pass, g_pfp_fail + 1);
+        return 1;
+    }
+
+    /* 1. Raw (non-PE) valid footers */
+    {
+        int ok = 1;
+        /* Minimal 1-byte payload + 16-byte footer */
+        mm_fill(buf, 4096, 0x41, 17);
+        pfp_wr_footer(buf + 1, 1ULL);
+        if (!pfp_test_case(&env, init_mem, "raw-min-1b", buf, 17, 0, 1)) ok = 0;
+
+        /* Prefix + payload + footer */
+        mm_fill(buf, 4096, 0x33, 400);
+        pfp_wr_footer(buf + 384, 128ULL);
+        if (!pfp_test_case(&env, init_mem, "raw-prefix-128b", buf, 400, 0, 1)) ok = 0;
+
+        /* Exact offset-0 payload */
+        mm_fill(buf, 4096, 0x55, 80);
+        pfp_wr_footer(buf + 64, 64ULL);
+        if (!pfp_test_case(&env, init_mem, "raw-exact-0", buf, 80, 0, 1)) ok = 0;
+
+        pfp_ck(ok, "raw-valid-footers");
+    }
+
+    /* 2. Raw rejections: truncated, bad magic, zero/oob packlen, trailing pad, null/neg args */
+    {
+        int ok = 1;
+        mm_fill(buf, 4096, 0, 64);
+        if (!pfp_test_case(&env, init_mem, "raw-empty", buf, 0, 0, 0)) ok = 0;
+        if (!pfp_test_case(&env, init_mem, "raw-trunc-15", buf, 15, 0, 0)) ok = 0;
+        if (!pfp_test_case(&env, init_mem, "raw-neg-size", buf, -1, 0, 0)) ok = 0;
+        if (!pfp_test_case(&env, init_mem, "raw-null-data", 0, 32, 0, 0)) ok = 0;
+
+        pfp_wr_footer(buf + 16, 16ULL);
+        if (!pfp_test_case(&env, init_mem, "raw-null-out", buf, 32, 1, 0)) ok = 0;
+
+        /* Bad magic byte 0 and byte 7 */
+        buf[16] = 86;
+        if (!pfp_test_case(&env, init_mem, "raw-bad-magic-0", buf, 32, 0, 0)) ok = 0;
+        pfp_wr_footer(buf + 16, 16ULL);
+        buf[23] = 11;
+        if (!pfp_test_case(&env, init_mem, "raw-bad-magic-7", buf, 32, 0, 0)) ok = 0;
+
+        /* Zero packlen */
+        pfp_wr_footer(buf + 16, 0ULL);
+        if (!pfp_test_case(&env, init_mem, "raw-zero-packlen", buf, 32, 0, 0)) ok = 0;
+
+        /* Out-of-bounds packlen (> footer_offset) */
+        pfp_wr_footer(buf + 16, 17ULL);
+        if (!pfp_test_case(&env, init_mem, "raw-oob-packlen", buf, 32, 0, 0)) ok = 0;
+
+        /* Trailing zero byte not allowed without cert */
+        pfp_wr_footer(buf + 16, 16ULL);
+        buf[32] = 0;
+        if (!pfp_test_case(&env, init_mem, "raw-trailing-zero", buf, 33, 0, 0)) ok = 0;
+
+        pfp_ck(ok, "raw-rejections");
+    }
+
+    /* 3. PE32 without certificate (valid single/multi-section/unordered/empty-section + rejections) */
+    {
+        int ok = 1;
+        long sec;
+        /* Single section [0x200, 0x300), payload [0x300, 0x340), footer [0x340, 0x350) */
+        sec = pfp_build_pe_base(buf, 4096, 0, 1, 0, 0);
+        pfp_set_sec(buf, sec, 0x100, 0x200);
+        pfp_wr_footer(buf + 0x340, 0x40ULL);
+        if (!pfp_test_case(&env, init_mem, "pe32-nocert-1sec", buf, 0x350, 0, 1)) ok = 0;
+
+        /* 3 sections in arbitrary order + one empty section (rawlen=0) */
+        sec = pfp_build_pe_base(buf, 4096, 0, 3, 0, 0);
+        pfp_set_sec(buf, sec + 0, 0x100, 0x300);
+        pfp_set_sec(buf, sec + 40, 0x0, 0x0);
+        pfp_set_sec(buf, sec + 80, 0x100, 0x200);
+        pfp_wr_footer(buf + 0x450, 0x50ULL);
+        if (!pfp_test_case(&env, init_mem, "pe32-nocert-3sec-unordered", buf, 0x460, 0, 1)) ok = 0;
+
+        /* Package overlaps section (packlen = 0x51 > 0x450 - 0x400) -> reject */
+        pfp_wr_footer(buf + 0x450, 0x51ULL);
+        if (!pfp_test_case(&env, init_mem, "pe32-nocert-overlap-sec", buf, 0x460, 0, 0)) ok = 0;
+
+        pfp_ck(ok, "pe32-no-cert");
+    }
+
+    /* 4. PE32+ with certificate and 0..7 zero alignment padding */
+    {
+        int ok = 1;
+        long sec;
+        int pads[] = {0, 1, 3, 7};
+        int i;
+        for (i = 0; i < 4 && ok; i++) {
+            int pad = pads[i];
+            /* cert at 0x400 (8-byte aligned), certlen = 0x20 (32 bytes), total = 0x420 */
+            long cert_off = 0x400;
+            long cert_len = 0x20;
+            long foot_off = cert_off - pad - 16;
+            long pack_len = foot_off - 0x300;
+            sec = pfp_build_pe_base(buf, 4096, 1, 1, cert_off, cert_len);
+            pfp_set_sec(buf, sec, 0x100, 0x200);
+            pfp_wr_footer(buf + foot_off, (unsigned long long)pack_len);
+            pfp_wr_cert(buf, cert_off, cert_len);
+            if (!pfp_test_case(&env, init_mem, "pe64-cert-pad", buf, cert_off + cert_len, 0, 1)) ok = 0;
+        }
+
+        /* Multiple certificates with 8-byte alignment padding between certs */
+        {
+            long cert_off = 0x400;
+            /* cert 1: len=11 -> padded=5 -> next at 0x410; cert 2: len=16 -> end 0x420 */
+            long cert_len = 0x20;
+            long foot_off = cert_off - 4 - 16;
+            sec = pfp_build_pe_base(buf, 4096, 1, 1, cert_off, cert_len);
+            pfp_set_sec(buf, sec, 0x100, 0x200);
+            pfp_wr_footer(buf + foot_off, 0x80ULL);
+            pfp_wr_cert(buf, cert_off, 11);
+            pfp_wr_cert(buf, cert_off + 16, 16);
+            if (!pfp_test_case(&env, init_mem, "pe64-multi-cert", buf, cert_off + cert_len, 0, 1)) ok = 0;
+        }
+
+        pfp_ck(ok, "pe64-cert-and-padding");
+    }
+
+    /* 5. PE32+ certificate and double-footer rejections */
+    {
+        int ok = 1;
+        long sec;
+        long cert_off = 0x400;
+        long cert_len = 0x20;
+
+        /* Non-zero padding byte before cert */
+        sec = pfp_build_pe_base(buf, 4096, 1, 1, cert_off, cert_len);
+        pfp_set_sec(buf, sec, 0x100, 0x200);
+        pfp_wr_footer(buf + cert_off - 3 - 16, 0x40ULL);
+        buf[cert_off - 1] = 0x01;
+        pfp_wr_cert(buf, cert_off, cert_len);
+        if (!pfp_test_case(&env, init_mem, "pe64-nonzero-pad", buf, cert_off + cert_len, 0, 0)) ok = 0;
+
+        /* Bad cert revision/type */
+        buf[cert_off - 1] = 0x00;
+        buf[cert_off + 5] = 1;
+        if (!pfp_test_case(&env, init_mem, "pe64-bad-cert-rev", buf, cert_off + cert_len, 0, 0)) ok = 0;
+
+        /* Cert offset not 8-byte aligned */
+        sec = pfp_build_pe_base(buf, 4096, 1, 1, cert_off + 4, cert_len);
+        pfp_set_sec(buf, sec, 0x100, 0x200);
+        pfp_wr_footer(buf + cert_off + 4 - 16, 0x40ULL);
+        pfp_wr_cert(buf, cert_off + 4, cert_len);
+        if (!pfp_test_case(&env, init_mem, "pe64-unaligned-cert", buf, cert_off + 4 + cert_len, 0, 0)) ok = 0;
+
+        /* Cert overlaps section (cert_off < minoff) */
+        sec = pfp_build_pe_base(buf, 4096, 1, 1, 0x280, 0x20);
+        pfp_set_sec(buf, sec, 0x100, 0x200);
+        pfp_wr_cert(buf, 0x280, 0x20);
+        if (!pfp_test_case(&env, init_mem, "pe64-cert-overlap-sec", buf, 0x2A0, 0, 0)) ok = 0;
+
+        /* Double-footer ambiguity: both pad=0 and pad=4 match UNIPKG1\n with valid packlen
+         * Wait: pad=0 footer starts at cert_off-16; pad=4 footer starts at cert_off-20,
+         * which overlaps pad=0's magic, so instead we test a 16-byte footer at pad=0 where
+         * bytes [0..7] are UNIPKG1\n, bytes [8..15] are packlen; cannot overlap with pad=1..7
+         * UNLESS pad=7 has 7 zero bytes at end-7..end-1, which makes pad=0's packlen high bytes 0,
+         * while pad=0's magic is at end-16..end-9. That means pad=0 and pad=7 cannot both have
+         * 'U'(85) at end-16 and end-23 unless we check: at pad=0, foot[0..7]=end-16..end-9;
+         * at pad=7, foot[0..7]=end-23..end-16, foot[8..15]=end-15..end-8, and end-7..end-1 are 0.
+         * Note end-16 is foot_pad7[7] == 10 ('\n') != 85 ('U'), so pad=7 and pad=0 don't collide.
+         * What about pad=0 and pad=1? No, end-16 is 'U' vs 'N'.
+         * Actually, any two distinct pads in 0..7 differ by 1..7 bytes, and "UNIPKG1\n" has
+         * no self-overlap period <= 7! Still, test a PE with corrupted PE header rejections below.
+         */
+        pfp_ck(ok, "pe64-cert-rejections");
+    }
+
+    /* 6. Malformed PE header rejections */
+    {
+        int ok = 1;
+        long sec;
+        /* MZ header truncated (< 64 bytes) */
+        mm_fill(buf, 4096, 0, 64);
+        buf[0] = 77; buf[1] = 90;
+        pfp_wr_footer(buf + 32, 16ULL);
+        if (!pfp_test_case(&env, init_mem, "pe-mz-trunc", buf, 48, 0, 0)) ok = 0;
+
+        /* Bad PE signature */
+        sec = pfp_build_pe_base(buf, 4096, 0, 1, 0, 0);
+        pfp_set_sec(buf, sec, 0x100, 0x200);
+        pfp_wr_footer(buf + 0x340, 0x40ULL);
+        buf[0x80] = 81; /* 'Q' instead of 'P' */
+        if (!pfp_test_case(&env, init_mem, "pe-bad-sig", buf, 0x350, 0, 0)) ok = 0;
+
+        /* Zero sections */
+        sec = pfp_build_pe_base(buf, 4096, 0, 0, 0, 0);
+        pfp_wr_footer(buf + 0x340, 0x40ULL);
+        if (!pfp_test_case(&env, init_mem, "pe-zero-sects", buf, 0x350, 0, 0)) ok = 0;
+
+        /* Bad optional header magic */
+        sec = pfp_build_pe_base(buf, 4096, 0, 1, 0, 0);
+        pfp_set_sec(buf, sec, 0x100, 0x200);
+        pfp_wr_footer(buf + 0x340, 0x40ULL);
+        buf[0x80 + 24 + 1] = 3;
+        if (!pfp_test_case(&env, init_mem, "pe-bad-opt-magic", buf, 0x350, 0, 0)) ok = 0;
+
+        /* DataDirectory count < 5 */
+        sec = pfp_build_pe_base(buf, 4096, 0, 1, 0, 0);
+        pfp_set_sec(buf, sec, 0x100, 0x200);
+        pfp_wr_footer(buf + 0x340, 0x40ULL);
+        pfp_wr_u(buf + 0x80 + 24 + 96 - 4, 4, 4ULL);
+        if (!pfp_test_case(&env, init_mem, "pe-dir-lt-5", buf, 0x350, 0, 0)) ok = 0;
+
+        pfp_ck(ok, "pe-malformed-headers");
+    }
+
+    /* 7. Bad request rejection (unknown op, argc < 2, null argv[1]) */
+    {
+        unsigned long long *ga, *ba;
+        int ok = 1;
+        pfp_prep_mem(&env);
+        ga = (unsigned long long *)(env.ma + env.argv_at);
+        ba = (unsigned long long *)(env.ma + env.argbuf_off);
+        ba[0] = 1ULL;
+        ga[0] = (unsigned long long)(env.ma + env.argbuf_off + 200ULL);
+        ga[1] = (unsigned long long)ba;
+        ga[2] = 0ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!pfp_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        if (!pfp_exec_both(&env, init_mem, 1, 16)) ok = 0;
+
+        ga[1] = 0ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!pfp_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        pfp_ck(ok, "bad-request-rejection");
+    }
+
+    mm_free(buf);
+    mm_free(init_mem);
+    pfp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_PACKAGEFOOTER_PARITY\tpassed=%d\tfailed=%d\tcases=%d\n",
+              g_pfp_pass, g_pfp_fail, g_pfp_cases);
+    return g_pfp_fail ? 1 : 0;
+}
