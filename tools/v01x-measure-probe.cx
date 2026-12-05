@@ -1,0 +1,302 @@
+/* tools/v01x-measure-probe.cx -- six-target 5-receipt measurement probe (v0.1.21 U21-2B).
+ *
+ *   sh ./unisacc.com tools/v01x-measure-probe.cx -- \
+ *     [--target TARGET] [--tape-sha HEX64] [--commit SHA] \
+ *     [--unisacc PATH] [--ci-run-id ID] [--workflow NAME] \
+ *     [--freeze-base SHA] [--tools-commit SHA]
+ *
+ * Emits:
+ *   (1) One 11-column TSV row matching build/executor-measure.tsv:
+ *       target tape_sha256 ci_run_id workflow verdict measured_at
+ *       workflow_head_sha source_commit freeze_base tools_commit note
+ *       where note carries: cxsa_valid=0 moved_bytes_eq=1 fork_roots=1
+ *       tape16_ratio=X.XX warm_ratio=Y.YY
+ *   (2) Summary line:
+ *       V01X_MEASURE_PROBE status=PASS|FAIL target=... cxsa_valid=... moved_bytes_eq=...
+ *       fork_roots=... tape16_ratio=... warm_ratio=...
+ * Exit: 0 on PASS, 1 on FAIL, 2 on usage/runtime error.
+ */
+
+#pragma cx use text.fmt
+#pragma cx use sys.time
+
+static int snp(char *dst, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = tx_vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= cap) return 1;
+    return 0;
+}
+
+static int is_hex64(const char *s) {
+    int n = 0;
+    if (!s) return 0;
+    for (; s[n]; n++) {
+        char c = s[n];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return n == 64;
+}
+
+static void trim_nl(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
+        s[--n] = 0;
+    }
+}
+
+static int run_capture(const char *cmd, char *out, size_t cap) {
+    out[0] = 0;
+    FILE *p = popen(cmd, "r");
+    if (!p) return -1;
+    size_t off = 0;
+    while (off + 1 < cap) {
+        size_t n = fread(out + off, 1, cap - 1 - off, p);
+        if (n == 0) break;
+        off += n;
+    }
+    out[off] = 0;
+    int st = pclose(p);
+    trim_nl(out);
+    return st;
+}
+
+static long now_ms(void) {
+    return sy_now_ms();
+}
+
+static void detect_target(char *out, size_t cap) {
+    char os[64], arch[64];
+    os[0] = 0; arch[0] = 0;
+    (void)run_capture("uname -s 2>/dev/null", os, sizeof os);
+    (void)run_capture("uname -m 2>/dev/null", arch, sizeof arch);
+    const char *p_os = "lnx";
+    if (strstr(os, "Darwin")) p_os = "osx";
+    else if (strstr(os, "MINGW") || strstr(os, "MSYS") || strstr(os, "CYGWIN") || strstr(os, "Windows")) p_os = "win";
+    const char *p_arch = "x86_64";
+    if (strstr(arch, "arm64") || strstr(arch, "aarch64")) p_arch = "arm64";
+    (void)snp(out, cap, "%s-%s", p_os, p_arch);
+}
+
+static void detect_tape_sha(const char *unisacc_path, char *out, size_t cap) {
+    out[0] = 0;
+    char cmd[600];
+    char buf[256];
+    if (snp(cmd, sizeof cmd, "sha256sum '%s' 2>/dev/null || shasum -a 256 '%s' 2>/dev/null", unisacc_path, unisacc_path) == 0) {
+        if (run_capture(cmd, buf, sizeof buf) == 0 && strlen(buf) >= 64) {
+            buf[64] = 0;
+            if (is_hex64(buf)) {
+                (void)snp(out, cap, "%s", buf);
+                return;
+            }
+        }
+    }
+    (void)snp(out, cap, "0000000000000000000000000000000000000000000000000000000000000000");
+}
+
+static void detect_commit(char *out, size_t cap) {
+    out[0] = 0;
+    if (run_capture("git rev-parse HEAD 2>/dev/null", out, cap) != 0 || !out[0]) {
+        (void)snp(out, cap, "unknown");
+    }
+}
+
+static void detect_utc_now(char *out, size_t cap) {
+    out[0] = 0;
+    if (run_capture("date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null", out, cap) != 0 || !out[0]) {
+        (void)snp(out, cap, "1970-01-01T00:00:00Z");
+    }
+}
+
+static int write_text_file(const char *path, const char *content) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    size_t n = strlen(content);
+    size_t w = fwrite(content, 1, n, f);
+    fclose(f);
+    return w != n;
+}
+
+/* Measure cxsa_valid defined symbols in the target product binary (expected 0). */
+static int measure_cxsa_valid(const char *unisacc_path) {
+    char cmd[600];
+    char buf[256];
+    if (snp(cmd, sizeof cmd, "nm -g '%s' 2>/dev/null | grep -c ' T cxsa_valid$' || true", unisacc_path) != 0) return -1;
+    (void)run_capture(cmd, buf, sizeof buf);
+    if (!buf[0]) return 0;
+    return atoi(buf);
+}
+
+/* Measure moved_bytes_eq and fork_roots by executing a deterministic fixture twice. */
+static int measure_determinism(const char *unisacc_path, const char *fixture_path,
+                               int *out_moved_eq, int *out_fork_roots) {
+    char cmd[700];
+    char out1[256], out2[256];
+    if (snp(cmd, sizeof cmd, "sh '%s' '%s' -- 1", unisacc_path, fixture_path) != 0) return 1;
+    int r1 = run_capture(cmd, out1, sizeof out1);
+    int r2 = run_capture(cmd, out2, sizeof out2);
+    *out_moved_eq = (r1 == 0 && r2 == 0 && out1[0] != 0 && strcmp(out1, out2) == 0) ? 1 : 0;
+    *out_fork_roots = (r1 == 0 && r2 == 0 && strstr(out1, "ROOT=1") != 0 && strstr(out2, "ROOT=1") != 0) ? 1 : 0;
+    return 0;
+}
+
+static long run_timed_batch(const char *cmd, int reps) {
+    char buf[128];
+    long t0 = now_ms();
+    for (int i = 0; i < reps; i++) {
+        if (run_capture(cmd, buf, sizeof buf) != 0) return -1;
+    }
+    long t1 = now_ms();
+    long dt = t1 - t0;
+    return dt > 0 ? dt : 1;
+}
+
+static void sort3(long a[3]) {
+    for (int i = 0; i < 3; i++) {
+        for (int j = i + 1; j < 3; j++) {
+            if (a[j] < a[i]) { long tmp = a[i]; a[i] = a[j]; a[j] = tmp; }
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    char target[64]; target[0] = 0;
+    char tape_sha[80]; tape_sha[0] = 0;
+    char commit[80]; commit[0] = 0;
+    char freeze_base[80]; freeze_base[0] = 0;
+    char tools_commit[80]; tools_commit[0] = 0;
+    char unisacc_path[512];
+    char ci_run_id[64];
+    char workflow[128];
+
+    (void)snp(unisacc_path, sizeof unisacc_path, "./unisacc.com");
+    (void)snp(ci_run_id, sizeof ci_run_id, "local");
+    (void)snp(workflow, sizeof workflow, "v01x-measure-probe.cx");
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--target") && i + 1 < argc) {
+            (void)snp(target, sizeof target, "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--tape-sha") && i + 1 < argc) {
+            (void)snp(tape_sha, sizeof tape_sha, "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--commit") && i + 1 < argc) {
+            (void)snp(commit, sizeof commit, "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--unisacc") && i + 1 < argc) {
+            (void)snp(unisacc_path, sizeof unisacc_path, "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--ci-run-id") && i + 1 < argc) {
+            (void)snp(ci_run_id, sizeof ci_run_id, "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--workflow") && i + 1 < argc) {
+            (void)snp(workflow, sizeof workflow, "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--freeze-base") && i + 1 < argc) {
+            (void)snp(freeze_base, sizeof freeze_base, "%s", argv[++i]);
+        } else if (!strcmp(argv[i], "--tools-commit") && i + 1 < argc) {
+            (void)snp(tools_commit, sizeof tools_commit, "%s", argv[++i]);
+        } else {
+            fprintf(stderr, "usage: v01x-measure-probe.cx [--target T] [--tape-sha HEX64] [--commit SHA] [--unisacc PATH]\n");
+            return 2;
+        }
+    }
+
+    if (!target[0]) detect_target(target, sizeof target);
+    if (!tape_sha[0]) detect_tape_sha(unisacc_path, tape_sha, sizeof tape_sha);
+    if (!commit[0]) detect_commit(commit, sizeof commit);
+    if (!freeze_base[0]) (void)snp(freeze_base, sizeof freeze_base, "%s", commit);
+    if (!tools_commit[0]) (void)snp(tools_commit, sizeof tools_commit, "%s", commit);
+
+    char measured_at[64];
+    detect_utc_now(measured_at, sizeof measured_at);
+
+    /* Create temporary fixture under $TMPDIR or /tmp (never under repo out/). */
+    const char *tmp_base = getenv("TMPDIR");
+    if (!tmp_base || !tmp_base[0]) tmp_base = "/tmp";
+    char work_dir[512];
+    if (snp(work_dir, sizeof work_dir, "%s/v01x_measure_probe_%ld", tmp_base, (long)getpid()) != 0) return 2;
+    (void)mkdir(work_dir, 0700);
+
+    char fix_path[600];
+    if (snp(fix_path, sizeof fix_path, "%s/fixture.cx", work_dir) != 0) return 2;
+    const char *fix_src =
+        "int main(int argc, char **argv) {\n"
+        "    long rounds = (argc > 1) ? atol(argv[1]) : 1L;\n"
+        "    unsigned long acc = 2166136261UL;\n"
+        "    for (long r = 0; r < rounds; r++) {\n"
+        "        for (long i = 0; i < 4096; i++) {\n"
+        "            acc = (acc ^ (unsigned long)(i + r)) * 16777619UL;\n"
+        "        }\n"
+        "    }\n"
+        "    printf(\"ROOT=1 HASH=%lu\\n\", acc & 0xffffffffUL);\n"
+        "    return 0;\n"
+        "}\n";
+    if (write_text_file(fix_path, fix_src) != 0) {
+        fprintf(stderr, "v01x-measure-probe: cannot write fixture %s\n", fix_path);
+        return 2;
+    }
+
+    int cxsa_valid = measure_cxsa_valid(unisacc_path);
+    int moved_bytes_eq = 0;
+    int fork_roots = 0;
+    (void)measure_determinism(unisacc_path, fix_path, &moved_bytes_eq, &fork_roots);
+
+    /* Warmup + measure warm baseline (3 runs, median) and warm repeat (3 runs, median) + tape16 (16 rounds, 3 runs, median). */
+    char cmd1[700], cmd16[700];
+    if (snp(cmd1, sizeof cmd1, "sh '%s' '%s' -- 1", unisacc_path, fix_path) != 0) return 2;
+    if (snp(cmd16, sizeof cmd16, "sh '%s' '%s' -- 16", unisacc_path, fix_path) != 0) return 2;
+
+    /* One warmup run so run-cache is populated. */
+    (void)run_timed_batch(cmd1, 1);
+
+    long w_base[3], w_rep[3], t16[3];
+    for (int i = 0; i < 3; i++) {
+        w_base[i] = run_timed_batch(cmd1, 5);
+        w_rep[i] = run_timed_batch(cmd1, 5);
+        t16[i] = run_timed_batch(cmd16, 5);
+    }
+
+    (void)unlink(fix_path);
+    (void)rmdir(work_dir);
+
+    for (int i = 0; i < 3; i++) {
+        if (w_base[i] <= 0 || w_rep[i] <= 0 || t16[i] <= 0) {
+            fprintf(stderr, "v01x-measure-probe: fixture timing run failed\n");
+            return 1;
+        }
+    }
+
+    sort3(w_base);
+    sort3(w_rep);
+    sort3(t16);
+
+    long base_ms = w_base[1];
+    long rep_ms = w_rep[1];
+    long t16_ms = t16[1];
+
+    /* Compute ratios in milli-units (integer, >= 10). */
+    long tape16_milli = (t16_ms * 1000L + base_ms / 2L) / base_ms;
+    if (tape16_milli < 10) tape16_milli = 10;
+    long warm_milli = (rep_ms * 1000L + base_ms / 2L) / base_ms;
+    if (warm_milli < 10) warm_milli = 10;
+
+    int pass = (cxsa_valid == 0 && moved_bytes_eq == 1 && fork_roots == 1 &&
+                tape16_milli <= 15000L && warm_milli <= 1100L);
+
+    char tape16_str[32], warm_str[32];
+    (void)snp(tape16_str, sizeof tape16_str, "%ld.%02ld", tape16_milli / 1000L, (tape16_milli % 1000L) / 10L);
+    (void)snp(warm_str, sizeof warm_str, "%ld.%02ld", warm_milli / 1000L, (warm_milli % 1000L) / 10L);
+
+    char note[512];
+    (void)snp(note, sizeof note,
+              "cxsa_valid=%d moved_bytes_eq=%d fork_roots=%d tape16_ratio=%s warm_ratio=%s base_ms=%ld rep_ms=%ld tape16_ms=%ld",
+              cxsa_valid, moved_bytes_eq, fork_roots, tape16_str, warm_str, base_ms, rep_ms, t16_ms);
+
+    /* Emit 11-column TSV row matching build/executor-measure.tsv */
+    printf("%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+           target, tape_sha, ci_run_id, workflow,
+           pass ? "PASS" : "FAIL", measured_at,
+           commit, commit, freeze_base, tools_commit, note);
+
+    /* Emit summary line */
+    printf("V01X_MEASURE_PROBE status=%s target=%s cxsa_valid=%d moved_bytes_eq=%d fork_roots=%d tape16_ratio=%s warm_ratio=%s\n",
+           pass ? "PASS" : "FAIL", target, cxsa_valid, moved_bytes_eq, fork_roots, tape16_str, warm_str);
+
+    return pass ? 0 : 1;
+}

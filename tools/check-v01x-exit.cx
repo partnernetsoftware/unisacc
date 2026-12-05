@@ -1,4 +1,4 @@
-/* tools/check-v01x-exit.cx -- v0.1.x total exit gate (U19-3). Expected RED until U19-1 and U19-2 land.
+/* tools/check-v01x-exit.cx -- v0.1.x total exit gate (U19-3, updated U21-3). Expected RED until U19-1 and U19-2 land.
  *
  *   sh ./unisacc.com tools/check-v01x-exit.cx -- --tape-sha HEX64 [--root DIR]
  *   sh ./unisacc.com tools/check-v01x-exit.cx -- --self-test
@@ -7,15 +7,17 @@
  *   exec/facts/nn-migration-baseline/slice-units.tsv          unit list (9 cols, '#' lines are comments)
  *   exec/facts/nn-migration-baseline/migration-admission.tsv  unit x six targets (21 cols), verdict ADMIT|VETO only
  *   exec/facts/tape-units.tsv                                 tape units (15 cols), all six target states S2|S3
- *   build/executor-measure.tsv                                exactly six targets, PASS, one tape_sha256, one source_commit
+ *   build/executor-measure.tsv                                exactly six targets, PASS, one tape_sha256, one source_commit,
+ *                                                             and per-target note receipts: cxsa_valid=0, moved_bytes_eq=1,
+ *                                                             fork_roots=1, tape16_ratio<=15.0, warm_ratio<=1.10
  * No unit name list is hard-coded: the unit set comes from slice-units.tsv, and every tape-units root_key
  * (including routespan) must be a slice-units key.
  * Refusals (each prints GAP<TAB>code<TAB>detail, exact totals in GAPCODE lines): unreadable or empty table,
- * bad column count, missing or duplicate or extra row, non-terminal state, wrong identity, incomplete target set.
+ * bad column count, missing or duplicate or extra row, non-terminal state, wrong identity, incomplete target set,
+ * missing or out-of-bound per-target receipts (cxsa_valid, moved_bytes_eq, fork_roots, tape16_ratio, warm_ratio).
  * Candidate identity is mandatory: --tape-sha must equal the tape_sha256 of every executor-measure row; without it the
  * gate is red (stale rows bound to an older candidate must never turn green).
- * Not checked here (no column carries it yet): cxsa_valid=0, moved-out byte equality, fork root back to 1, the
- * 16-step <=15x and 1.10x timing criteria. Green therefore means "tables complete and terminal", not release proof.
+ * Green means the four tables are complete, terminal, blocker-free on ADMIT, identity-bound, and carry passing U21-2 receipts.
  * Exit: 0 only when gaps=0; 1 red; 2 usage. Output ends with CHECK_V01X_EXIT<TAB>gaps=N<TAB>verdict=RED|GREEN.
  * Self-test (registered batch): a green fixture plus one mutation per gap code; every mutation must be red with its code. */
 
@@ -39,13 +41,14 @@ static const char *TAPE_COLS[6] = {"lnx_x86_64", "lnx_arm64", "osx_x86_64", "osx
 
 #define MAXU 512
 #define MAXF 40
-#define NCODE 24
+#define NCODE 29
 
 static const char *CODE_NAME[NCODE] = {
     "table-unreadable", "table-empty", "bad-columns", "slice-dup", "slice-nonterminal",
     "adm-missing", "adm-dup", "adm-extra", "adm-target", "adm-nonterminal", "adm-unmeasured",
     "tape-dup", "tape-identity-root-key", "tape-identity-file", "tape-target-incomplete", "tape-nonterminal",
-    "measure-targets", "measure-verdict", "measure-identity", "identity-not-supplied", "slice-key", "tape-unit", "truncated", ""};
+    "measure-targets", "measure-verdict", "measure-identity", "identity-not-supplied", "slice-key", "tape-unit", "truncated", "adm-admit-blockers",
+    "measure-cxsa", "measure-moved-bytes", "measure-fork-root", "measure-tape16-ratio", "measure-warm-ratio"};
 static long g_code[NCODE];
 static long g_gaps;
 static int g_quiet;
@@ -165,6 +168,7 @@ static void check_adm(const char *root) {
         char d[200]; snp(d, sizeof d, "%s %s verdict=%s", f[0], f[1], v);
         if (strcmp(v, "ADMIT") && strcmp(v, "VETO")) { gap(9, d); continue; }
         if (!strcmp(v, "ADMIT") && (!strcmp(f[5], "UNMEASURED") || !strcmp(f[9], "UNMEASURED") || !strcmp(f[3], "UNMEASURED"))) gap(10, d);
+        if (!strcmp(v, "ADMIT") && strcmp(f[12], "0")) { snp(d, sizeof d, "%s %s blockers_n=%s", f[0], f[1], f[12]); gap(23, d); }
     }
     if (g_adm_rows == 0) gap(1, "migration-admission.tsv");
     for (int u = 0; u < g_nkeys; u++)
@@ -221,6 +225,56 @@ static void check_tape(const char *root) {
     free(buf);
 }
 
+static int note_kv(const char *note, const char *key, char *out, size_t cap) {
+    size_t klen = strlen(key);
+    const char *p = note;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ';') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != ' ' && *q != '\t' && *q != ';') q++;
+        size_t tlen = (size_t)(q - p);
+        if (tlen > klen + 1 && !strncmp(p, key, klen) && p[klen] == '=') {
+            size_t vlen = tlen - klen - 1;
+            if (vlen + 1 > cap) return 0;
+            for (size_t i = 0; i < vlen; i++) out[i] = p[klen + 1 + i];
+            out[vlen] = 0;
+            return 1;
+        }
+        p = q;
+    }
+    return 0;
+}
+
+static int parse_ratio_milli(const char *s, long *out) {
+    if (!s || !*s) return 0;
+    long whole = 0, frac = 0;
+    int digits = 0, frac_digits = 0, extra_nz = 0;
+    const char *p = s;
+    while (*p >= '0' && *p <= '9') {
+        if (whole > 1000000L) return 0;
+        whole = whole * 10 + (*p - '0');
+        digits++;
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            if (frac_digits < 3) { frac = frac * 10 + (*p - '0'); frac_digits++; }
+            else if (*p != '0') extra_nz = 1;
+            digits++;
+            p++;
+        }
+    }
+    if (*p == 'x' || *p == 'X') p++;
+    if (*p != 0 || digits == 0) return 0;
+    while (frac_digits < 3) { frac *= 10; frac_digits++; }
+    long v = whole * 1000 + frac + (extra_nz ? 1 : 0);
+    if (v <= 0) return 0;
+    *out = v;
+    return 1;
+}
+
 static void check_measure(const char *root, const char *want_sha) {
     char *buf = open_table(root, "build/executor-measure.tsv");
     g_meas_rows = 0;
@@ -245,6 +299,29 @@ static void check_measure(const char *root, const char *want_sha) {
         else {
             if (strcmp(sha0, f[1])) { snp(d, sizeof d, "%s tape_sha256 differs between rows", f[0]); gap(18, d); }
             if (strcmp(commit0, f[7])) { snp(d, sizeof d, "%s source_commit differs between rows", f[0]); gap(18, d); }
+        }
+        const char *note = (nf >= 11) ? f[10] : "";
+        char val[64];
+        long ratio = 0;
+        if (!note_kv(note, "cxsa_valid", val, sizeof val) || strcmp(val, "0")) {
+            snp(d, sizeof d, "%s cxsa_valid=%s", f[0], note_kv(note, "cxsa_valid", val, sizeof val) ? val : "MISSING");
+            gap(24, d);
+        }
+        if (!note_kv(note, "moved_bytes_eq", val, sizeof val) || strcmp(val, "1")) {
+            snp(d, sizeof d, "%s moved_bytes_eq=%s", f[0], note_kv(note, "moved_bytes_eq", val, sizeof val) ? val : "MISSING");
+            gap(25, d);
+        }
+        if (!note_kv(note, "fork_roots", val, sizeof val) || strcmp(val, "1")) {
+            snp(d, sizeof d, "%s fork_roots=%s", f[0], note_kv(note, "fork_roots", val, sizeof val) ? val : "MISSING");
+            gap(26, d);
+        }
+        if (!note_kv(note, "tape16_ratio", val, sizeof val) || !parse_ratio_milli(val, &ratio) || ratio > 15000) {
+            snp(d, sizeof d, "%s tape16_ratio=%s", f[0], note_kv(note, "tape16_ratio", val, sizeof val) ? val : "MISSING");
+            gap(27, d);
+        }
+        if (!note_kv(note, "warm_ratio", val, sizeof val) || !parse_ratio_milli(val, &ratio) || ratio > 1100) {
+            snp(d, sizeof d, "%s warm_ratio=%s", f[0], note_kv(note, "warm_ratio", val, sizeof val) ? val : "MISSING");
+            gap(28, d);
         }
     }
     for (int t = 0; t < 6; t++) if (!seen[t]) { char d[100]; snp(d, sizeof d, "missing target=%s", TARGETS_MEAS[t]); gap(16, d); }
@@ -289,7 +366,9 @@ static void rm(const char *root, const char *rel) {
 
 enum { M_NONE, M_NOSLICE, M_EMPTYSLICE, M_SLICEDUP, M_SLICENT, M_ADMDROP, M_ADMDUP, M_ADMPEND, M_ADMEXTRA, M_ADMUNMEAS,
        M_ADMTARGET, M_ADMCOLS, M_TAPEDUP, M_TAPEROOT, M_TAPEFILE, M_TAPENW, M_TAPEBAD, M_MEAS5, M_MEASFAIL, M_MEASSHA,
-       M_MEASCOMMIT, M_NOMEAS, M_NOTAPE, M_NOADM, M_ADMT_ALL, M_TAPELONG };
+       M_MEASCOMMIT, M_NOMEAS, M_NOTAPE, M_NOADM, M_ADMT_ALL, M_TAPELONG, M_ADMBLOCK,
+       M_MEASCXSA_MISS, M_MEASCXSA_BAD, M_MEASMOVED_MISS, M_MEASMOVED_BAD, M_MEASFORK_MISS, M_MEASFORK_BAD,
+       M_MEASTAPE16_MISS, M_MEASTAPE16_OVER, M_MEASWARM_MISS, M_MEASWARM_OVER };
 /* 200 'x': a root_key this long overflows the 200-byte detail buffer of the tape-units row check. */
 static const char LONGKEY[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
 
@@ -326,7 +405,8 @@ static void build(const char *root, int mut) {
         if (mut == M_ADMPEND && u == 2 && t == 3) verdict = "PENDING";
         if (mut == M_ADMUNMEAS && u == 0 && t == 1) gp = "UNMEASURED";
         if (mut == M_ADMTARGET && u == 0 && t == 2) target = "lnx/riscv64";
-        snp(line, sizeof line, "%s\t%s\ttape VM\tg\t1\t%s\thot\t1\t1\t1\t1\tb\t0\ts\t1\t1\t0\t%s\t-\tno\t1\n", UNITS[u], target, gp, verdict);
+        const char *blk = (mut == M_ADMBLOCK && u == 0 && t == 0) ? "1" : "0";
+        snp(line, sizeof line, "%s\t%s\ttape VM\tg\t1\t%s\thot\t1\t1\t1\t1\tb\t%s\ts\t1\t1\t0\t%s\t-\tno\t1\n", UNITS[u], target, gp, blk, verdict);
         if (mut == M_ADMCOLS && u == 1 && t == 1) snp(line, sizeof line, "b.o\t%s\tshort\n", target);
         catb(buf, line);
         if (mut == M_ADMDUP && u == 0 && t == 3) catb(buf, line);
@@ -347,9 +427,14 @@ static void build(const char *root, int mut) {
     snp(buf, sizeof buf, "target\ttape_sha256\tci_run_id\tworkflow\tverdict\tmeasured_at\tworkflow_head_sha\tsource_commit\tfreeze_base\ttools_commit\tnote\n");
     for (int t = 0; t < 6; t++) {
         if (mut == M_MEAS5 && t == 5) continue;
-        snp(line, sizeof line, "%s\t%s\t1\tw.yml\t%s\t2026-12-04T00:00:00Z\th\t%s\tf\ttc\tn\n", TARGETS_MEAS[t],
+        const char *cxsa = (mut == M_MEASCXSA_MISS && t == 0) ? "" : ((mut == M_MEASCXSA_BAD && t == 0) ? "cxsa_valid=1" : "cxsa_valid=0");
+        const char *moved = (mut == M_MEASMOVED_MISS && t == 1) ? "" : ((mut == M_MEASMOVED_BAD && t == 1) ? "moved_bytes_eq=0" : "moved_bytes_eq=1");
+        const char *forkr = (mut == M_MEASFORK_MISS && t == 2) ? "" : ((mut == M_MEASFORK_BAD && t == 2) ? "fork_roots=2" : "fork_roots=1");
+        const char *t16 = (mut == M_MEASTAPE16_MISS && t == 3) ? "" : ((mut == M_MEASTAPE16_OVER && t == 3) ? "tape16_ratio=15.01" : "tape16_ratio=14.90");
+        const char *warm = (mut == M_MEASWARM_MISS && t == 4) ? "" : ((mut == M_MEASWARM_OVER && t == 4) ? "warm_ratio=1.11" : "warm_ratio=1.08");
+        snp(line, sizeof line, "%s\t%s\t1\tw.yml\t%s\t2026-12-04T00:00:00Z\th\t%s\tf\ttc\t%s %s %s %s %s\n", TARGETS_MEAS[t],
                  (mut == M_MEASSHA && t == 2) ? FSHA2 : FSHA, (mut == M_MEASFAIL && t == 1) ? "FAIL" : "PASS",
-                 (mut == M_MEASCOMMIT && t == 3) ? "cc2" : "cc1");
+                 (mut == M_MEASCOMMIT && t == 3) ? "cc2" : "cc1", cxsa, moved, forkr, t16, warm);
         catb(buf, line);
     }
     if (mut != M_NOMEAS) put(root, "build/executor-measure.tsv", buf);
@@ -422,7 +507,12 @@ static int self_test(void) {
         {M_TAPEDUP, "tape-duplicate-unit", 11}, {M_TAPEROOT, "tape-root-key-not-in-slice", 12}, {M_TAPEFILE, "tape-source-file-missing", 13},
         {M_TAPENW, "tape-target-not-wired", 14}, {M_TAPEBAD, "tape-state-unknown", 15}, {M_MEAS5, "measure-five-targets", 16},
         {M_MEASFAIL, "measure-verdict-fail", 17}, {M_MEASSHA, "measure-sha-differs", 18}, {M_MEASCOMMIT, "measure-commit-differs", 18},
-        {M_TAPELONG, "tape-detail-truncated", 22}, {M_NOMEAS, "missing-measure-table", 0}, {M_NOTAPE, "missing-tape-table", 0}, {M_NOADM, "missing-admission-table", 0},
+        {M_TAPELONG, "tape-detail-truncated", 22}, {M_ADMBLOCK, "admission-admit-blockers", 23}, {M_NOMEAS, "missing-measure-table", 0}, {M_NOTAPE, "missing-tape-table", 0}, {M_NOADM, "missing-admission-table", 0},
+        {M_MEASCXSA_MISS, "measure-cxsa-missing", 24}, {M_MEASCXSA_BAD, "measure-cxsa-nonzero", 24},
+        {M_MEASMOVED_MISS, "measure-moved-bytes-missing", 25}, {M_MEASMOVED_BAD, "measure-moved-bytes-mismatch", 25},
+        {M_MEASFORK_MISS, "measure-fork-root-missing", 26}, {M_MEASFORK_BAD, "measure-fork-root-not-one", 26},
+        {M_MEASTAPE16_MISS, "measure-tape16-ratio-missing", 27}, {M_MEASTAPE16_OVER, "measure-tape16-ratio-over-15x", 27},
+        {M_MEASWARM_MISS, "measure-warm-ratio-missing", 28}, {M_MEASWARM_OVER, "measure-warm-ratio-over-1.10x", 28},
     };
     build(root, M_NONE);
     long g = run_gate(root, FSHA);
@@ -467,10 +557,10 @@ static int self_test(void) {
 int main(int argc, char **argv) {
     const char *root = ".", *sha = 0;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--self-test")) return self_test();
+        if (!strcmp(argv[i], "--self-test") || !strcmp(argv[i], "--selftest")) return self_test();
         else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
         else if (!strcmp(argv[i], "--tape-sha") && i + 1 < argc) sha = argv[++i];
-        else { fprintf(stderr, "usage: check-v01x-exit.cx -- [--root DIR] --tape-sha HEX64 | --self-test\n"); return 2; }
+        else { fprintf(stderr, "usage: check-v01x-exit.cx -- [--root DIR] --tape-sha HEX64 | --self-test | --selftest\n"); return 2; }
     }
     run_gate(root, sha);
     report();

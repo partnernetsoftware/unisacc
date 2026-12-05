@@ -1,0 +1,207 @@
+/* tools/check-v01x-measure-merge.cx -- self-test for tools/v01x-measure-merge.cx (v0.1.21 U21-2D).
+ *
+ *   sh ./unisacc.com tools/check-v01x-measure-merge.cx --
+ *
+ * Verifies:
+ *   (1) Positive: 6 targets complete with uniform tape_sha256/source_commit and valid receipts -> exits 0, writes 7-line TSV.
+ *   (2) Positive without --tape-sha: exits 0 and writes valid TSV.
+ *   (3) Negative: missing target -> non-zero + REFUSE.
+ *   (4) Negative: tape_sha256 mismatch across targets -> non-zero + REFUSE.
+ *   (5) Negative: --tape-sha mismatch -> non-zero + REFUSE.
+ *   (6) Negative: cxsa_valid=1 -> non-zero + REFUSE.
+ *   (7) Negative: tape16_ratio=15.01 (>15.0) -> non-zero + REFUSE.
+ *   (8) Negative: warm_ratio=1.11 (>1.10) -> non-zero + REFUSE.
+ *   (9) Negative: source_commit mismatch -> non-zero + REFUSE.
+ * Summary line: CHECK_V01X_MEASURE_MERGE<TAB>passed=N<TAB>failed=0
+ */
+
+#pragma cx use text.fmt
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+static const char *TARGETS[6] = {
+    "lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"
+};
+
+static const char *SHA_A = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+static const char *SHA_B = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+static const char *COMMIT_A = "1111111111111111111111111111111111111111";
+static const char *COMMIT_B = "2222222222222222222222222222222222222222";
+
+static void check(int cond, const char *name) {
+    if (cond) {
+        g_passed++;
+        printf("PASS\t%s\n", name);
+    } else {
+        g_failed++;
+        printf("FAIL\t%s\n", name);
+    }
+}
+
+static int snp(char *dst, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = tx_vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= cap) return 1;
+    return 0;
+}
+
+static int write_target_row(const char *dir, const char *target, const char *sha,
+                            const char *commit, const char *note) {
+    char path[1024];
+    if (snp(path, sizeof path, "%s/v01x-measure-%s.tsv", dir, target)) return 0;
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    fprintf(f, "%s\t%s\t99999\tcandidate-native.yml\tPASS\t2026-12-05T00:00:00Z\t%s\t%s\t%s\t%s\t%s\n",
+            target, sha, commit, commit, commit, commit, note);
+    fprintf(f, "V01X_MEASURE_PROBE\ttarget=%s\tstatus=OK\n", target);
+    return fclose(f) == 0;
+}
+
+static int populate_good(const char *dir) {
+    const char *good_note = "cxsa_valid=0 moved_bytes_eq=1 fork_roots=1 tape16_ratio=12.50 warm_ratio=1.02";
+    for (int i = 0; i < 6; i++) {
+        if (!write_target_row(dir, TARGETS[i], SHA_A, COMMIT_A, good_note)) return 0;
+    }
+    return 1;
+}
+
+static void clean_dir(const char *dir, const char *out_path, const char *log_path) {
+    char path[1024];
+    for (int i = 0; i < 6; i++) {
+        if (!snp(path, sizeof path, "%s/v01x-measure-%s.tsv", dir, TARGETS[i])) (void)unlink(path);
+    }
+    if (out_path) (void)unlink(out_path);
+    if (log_path) (void)unlink(log_path);
+}
+
+static int run_merge(const char *in_dir, const char *out_path, const char *tape_sha,
+                     const char *log_path, char *out_buf, size_t out_cap) {
+    char cmd[2048];
+    if (tape_sha) {
+        if (snp(cmd, sizeof cmd,
+                "sh ./unisacc.com tools/v01x-measure-merge.cx -- --in-dir '%s' --out '%s' --tape-sha '%s' > '%s' 2>&1",
+                in_dir, out_path, tape_sha, log_path)) return -1;
+    } else {
+        if (snp(cmd, sizeof cmd,
+                "sh ./unisacc.com tools/v01x-measure-merge.cx -- --in-dir '%s' --out '%s' > '%s' 2>&1",
+                in_dir, out_path, log_path)) return -1;
+    }
+    int rc = system(cmd);
+    out_buf[0] = 0;
+    FILE *f = fopen(log_path, "rb");
+    if (f) {
+        size_t n = fread(out_buf, 1, out_cap - 1, f);
+        out_buf[n] = 0;
+        fclose(f);
+    }
+    return rc;
+}
+
+static int count_lines(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    int lines = 0, ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if (ch == '\n') lines++;
+    }
+    fclose(f);
+    return lines;
+}
+
+int main(void) {
+    const char *tmp = getenv("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    char workdir[512];
+    char out_path[640];
+    char log_path[640];
+    char buf[4096];
+    long pid = (long)getpid();
+
+    if (snp(workdir, sizeof workdir, "%s/check-v01x-measure-merge-%ld", tmp, pid) ||
+        snp(out_path, sizeof out_path, "%s/merged.tsv", workdir) ||
+        snp(log_path, sizeof log_path, "%s/run.log", workdir)) {
+        printf("FAIL\tpath_setup\nCHECK_V01X_MEASURE_MERGE\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+    (void)mkdir(workdir, 0700);
+
+    /* (1) Positive with --tape-sha */
+    clean_dir(workdir, out_path, log_path);
+    check(populate_good(workdir), "fixture_good");
+    int rc = run_merge(workdir, out_path, SHA_A, log_path, buf, sizeof buf);
+    check(rc == 0, "pos_with_sha_rc0");
+    check(strstr(buf, "V01X_MEASURE_MERGE\tstatus=OK\trows=6\ttape_sha=") != 0, "pos_with_sha_summary");
+    check(count_lines(out_path) == 7, "pos_with_sha_7lines");
+
+    /* (2) Positive without --tape-sha */
+    (void)unlink(out_path);
+    rc = run_merge(workdir, out_path, 0, log_path, buf, sizeof buf);
+    check(rc == 0, "pos_no_sha_rc0");
+    check(count_lines(out_path) == 7, "pos_no_sha_7lines");
+
+    /* (3) Negative: missing target */
+    clean_dir(workdir, out_path, log_path);
+    populate_good(workdir);
+    {
+        char drop[1024];
+        snp(drop, sizeof drop, "%s/v01x-measure-win-arm64.tsv", workdir);
+        (void)unlink(drop);
+    }
+    rc = run_merge(workdir, out_path, SHA_A, log_path, buf, sizeof buf);
+    check(rc != 0 && strstr(buf, "REFUSE") != 0, "neg_missing_target");
+
+    /* (4) Negative: tape_sha256 mismatch across targets */
+    clean_dir(workdir, out_path, log_path);
+    populate_good(workdir);
+    write_target_row(workdir, "osx-arm64", SHA_B, COMMIT_A,
+                     "cxsa_valid=0 moved_bytes_eq=1 fork_roots=1 tape16_ratio=12.50 warm_ratio=1.02");
+    rc = run_merge(workdir, out_path, 0, log_path, buf, sizeof buf);
+    check(rc != 0 && strstr(buf, "REFUSE") != 0, "neg_sha_mismatch_between_targets");
+
+    /* (5) Negative: --tape-sha mismatch */
+    clean_dir(workdir, out_path, log_path);
+    populate_good(workdir);
+    rc = run_merge(workdir, out_path, SHA_B, log_path, buf, sizeof buf);
+    check(rc != 0 && strstr(buf, "REFUSE") != 0, "neg_cli_sha_mismatch");
+
+    /* (6) Negative: cxsa_valid=1 */
+    clean_dir(workdir, out_path, log_path);
+    populate_good(workdir);
+    write_target_row(workdir, "lnx-arm64", SHA_A, COMMIT_A,
+                     "cxsa_valid=1 moved_bytes_eq=1 fork_roots=1 tape16_ratio=12.50 warm_ratio=1.02");
+    rc = run_merge(workdir, out_path, SHA_A, log_path, buf, sizeof buf);
+    check(rc != 0 && strstr(buf, "REFUSE") != 0, "neg_cxsa_valid_1");
+
+    /* (7) Negative: tape16_ratio > 15.0 */
+    clean_dir(workdir, out_path, log_path);
+    populate_good(workdir);
+    write_target_row(workdir, "win-x86_64", SHA_A, COMMIT_A,
+                     "cxsa_valid=0 moved_bytes_eq=1 fork_roots=1 tape16_ratio=15.01 warm_ratio=1.02");
+    rc = run_merge(workdir, out_path, SHA_A, log_path, buf, sizeof buf);
+    check(rc != 0 && strstr(buf, "REFUSE") != 0, "neg_tape16_ratio_over");
+
+    /* (8) Negative: warm_ratio > 1.10 */
+    clean_dir(workdir, out_path, log_path);
+    populate_good(workdir);
+    write_target_row(workdir, "osx-x86_64", SHA_A, COMMIT_A,
+                     "cxsa_valid=0 moved_bytes_eq=1 fork_roots=1 tape16_ratio=12.50 warm_ratio=1.11");
+    rc = run_merge(workdir, out_path, SHA_A, log_path, buf, sizeof buf);
+    check(rc != 0 && strstr(buf, "REFUSE") != 0, "neg_warm_ratio_over");
+
+    /* (9) Negative: source_commit mismatch */
+    clean_dir(workdir, out_path, log_path);
+    populate_good(workdir);
+    write_target_row(workdir, "lnx-x86_64", SHA_A, COMMIT_B,
+                     "cxsa_valid=0 moved_bytes_eq=1 fork_roots=1 tape16_ratio=12.50 warm_ratio=1.02");
+    rc = run_merge(workdir, out_path, SHA_A, log_path, buf, sizeof buf);
+    check(rc != 0 && strstr(buf, "REFUSE") != 0, "neg_commit_mismatch");
+
+    clean_dir(workdir, out_path, log_path);
+    (void)rmdir(workdir);
+
+    printf("CHECK_V01X_MEASURE_MERGE\tpassed=%d\tfailed=%d\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

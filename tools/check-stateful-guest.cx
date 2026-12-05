@@ -1,0 +1,828 @@
+/* tools/check-stateful-guest.cx -- U21-1 stateful guest contract & runtime prototype check.
+ *
+ * Builds exec/tape/guests/stateful_guest.cx into stateful.tapeslice, exercises the
+ * stateful guest runtime skeleton (persistent per-instance arena across calls,
+ * dual-instance isolation, generation/stale handle rejection, fault rejection,
+ * snapshot/rollback recovery, and portable vs asm parity).
+ *
+ * Run: sh ./unisacc.com tools/check-stateful-guest.cx --
+ * Marker: CHECK_STATEFUL_GUEST.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use runtime.tape_exec
+#pragma cx use compiler.tapelink
+#pragma cx use cxlib.genkit
+
+enum {
+    SG_PHASE_DEAD  = 0,
+    SG_PHASE_LIVE  = 1,
+    SG_PHASE_DONE  = 2,
+    SG_PHASE_FAULT = 3,
+
+    SG_OP_BEGIN   = 1,
+    SG_OP_DEFINE  = 2,
+    SG_OP_LOOKUP  = 3,
+    SG_OP_EMIT    = 4,
+    SG_OP_RESOLVE = 5,
+    SG_OP_FINISH  = 6,
+    SG_OP_DESTROY = 7,
+    SG_OP_STATUS  = 8,
+    SG_OP_FAULT   = 9,
+
+    SG_CB_NONE       = 0,
+    SG_CB_EMIT_SPAN  = 1,
+    SG_CB_DIAGNOSTIC = 2,
+
+    SG_ERR_BAD_ARG            = 100,
+    SG_ERR_STALE_INSTANCE     = 101,
+    SG_ERR_FAULTED_INSTANCE   = 102,
+    SG_ERR_SPAN_BOUNDS        = 103,
+    SG_ERR_SPAN_CAP           = 104,
+    SG_ERR_UNDEFINED_SYMBOL   = 105,
+    SG_ERR_TABLE_FULL         = 106,
+    SG_ERR_DONE_INSTANCE      = 107,
+    SG_ERR_EMIT_FAILED        = 108,
+    SG_ERR_REENTRANT_INSTANCE = 109,
+
+    SG_IN_CAP  = 4608,
+    SG_OUT_CAP = 4608
+};
+
+typedef struct {
+    const unsigned char *slice;
+    long slice_len;
+    unsigned char *mem;
+    unsigned char *ibm;
+    unsigned long long dlen;
+    unsigned long long bsz;
+    unsigned long long inoff;
+    unsigned long long outoff;
+    unsigned long long argat;
+    unsigned long long argoff;
+    unsigned long long lim;
+    unsigned long long ibcap;
+    unsigned long long budget;
+    int asm_mode;
+    int (*emit_span)(void *ctx, const char *buf, int len);
+    int (*diagnostic)(void *ctx, char *msg);
+    void *cb_ctx;
+    int in_callback;
+    int reentered;
+} SgInst;
+
+typedef struct {
+    unsigned char *state_bytes;
+    unsigned long long state_len;
+} SgSnap;
+
+static int g_pass, g_fail;
+static void *g_asm_run, *g_asm_bind, *g_asm_disp;
+static int g_has_asm;
+static char g_tmp[512], g_so[600];
+static const char *g_guest = "exec/tape/guests/stateful_guest.cx";
+
+#define rd gk_rd_le
+#define has_bytes gk_has_bytes
+
+static void ck(int ok, const char *name) {
+    if (ok) { g_pass++; sy_printf("PASS\tstateful-guest.%s\n", name); }
+    else { g_fail++; sy_eprintf("FAIL\tstateful-guest.%s\n", name); }
+}
+
+static void wr_u32(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v & 0xFFU);
+    p[1] = (unsigned char)((v >> 8) & 0xFFU);
+    p[2] = (unsigned char)((v >> 16) & 0xFFU);
+    p[3] = (unsigned char)((v >> 24) & 0xFFU);
+}
+
+static int run_tool(char **av, int secs) {
+    char *o = 0;
+    size_t on = 0;
+    int rc = cx_runv_timeout(av, secs, &o, &on);
+    if (rc != 0 && o && on) sy_eprintf("%.*s\n", (int)(on > 4000 ? 4000 : on), o);
+    if (o) mm_free(o);
+    return rc;
+}
+
+static int build_slice(char *sl_out, long cap, long *len_out) {
+    char asm_p[700];
+    char *av1[8], *av2[8];
+    if (cx_fmt(asm_p, sizeof asm_p, "%s/stateful_guest.s", g_tmp) ||
+        cx_fmt(sl_out, cap, "%s/stateful_guest.tapeslice", g_tmp)) return -1;
+    av1[0] = "sh"; av1[1] = "./unisacc.com"; av1[2] = "-O2"; av1[3] = "-S";
+    av1[4] = (char *)g_guest; av1[5] = "-o"; av1[6] = asm_p; av1[7] = 0;
+    if (run_tool(av1, 40) != 0) return -1;
+    av2[0] = "sh"; av2[1] = "./unisacc.com"; av2[2] = "tools/tapepack.cx"; av2[3] = "--";
+    av2[4] = asm_p; av2[5] = "-o"; av2[6] = sl_out; av2[7] = 0;
+    if (run_tool(av2, 40) != 0) return -1;
+    if (sy_exists(sl_out) != 1) return -1;
+    {
+        size_t n = 0;
+        char *b = cx_read(sl_out, &n);
+        if (!b || n < 216) { if (b) mm_free(b); return -1; }
+        if (!has_bytes((const unsigned char *)b, (long)n, "STFGABI1", 8)) {
+            mm_free(b);
+            return -1;
+        }
+        *len_out = (long)n;
+        mm_free(b);
+    }
+    return 0;
+}
+
+static int setup_env(void) {
+    char *av[9];
+    if (cx_fmt(g_tmp, sizeof g_tmp, "%s/unisacc-stfg-%d",
+               sy_tmpdir() ? sy_tmpdir() : "/tmp", sy_pid()) ||
+        sy_mkdir(g_tmp, 0700) != 0) return -1;
+    if (cx_fmt(g_so, sizeof g_so, "%s/tapemode.so", g_tmp)) return -1;
+    av[0] = "cc"; av[1] = "-shared"; av[2] = "-fPIC"; av[3] = "-O2";
+    av[4] = "-o"; av[5] = g_so;
+    av[6] = "tools/tape/asm/tape_x86_64.S";
+    av[7] = "tools/tape/asm/hoststub_lnx_x86_64.S";
+    av[8] = 0;
+    if (run_tool(av, 30) == 0) {
+        void *h = sy_ffi_dlopen(g_so, sy_ffi_now_global());
+        if (h) {
+            g_asm_run = sy_ffi_dlsym(h, "tape_run_x86_64");
+            g_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+            g_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+            if (g_asm_run && g_asm_bind && g_asm_disp) g_has_asm = 1;
+        }
+    }
+    return 0;
+}
+
+static void call_asm_bind(unsigned char *mem, unsigned long long lim) {
+    unsigned long a0 = (unsigned long)mem, a1 = (unsigned long)lim;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999;
+    return ret;
+}
+
+/* --- Stateful Guest Runtime Skeleton --- */
+
+static int sg_inst_init(SgInst *inst, const unsigned char *slice, long sl, int asm_mode) {
+    unsigned long long doff, dlen, boff, bsz, daln, inoff, outoff, outend, argat, argoff, lim, ibcap;
+    doff = rd(slice + 64 + 24 + 4, 8);
+    dlen = rd(slice + 64 + 24 + 12, 8);
+    boff = rd(slice + 64 + 48 + 4, 8);
+    if (boff > (unsigned long long)sl - 8) return -1;
+    bsz = rd(slice + boff, 8);
+    daln = (dlen + 7ULL) & ~7ULL;
+    if (bsz > 0x1000000ULL - daln - 131072ULL) return -1;
+    inoff = daln + bsz;
+    outoff = (inoff + (unsigned long long)SG_IN_CAP + 7ULL) & ~7ULL;
+    outend = (outoff + (unsigned long long)SG_OUT_CAP + 7ULL) & ~7ULL;
+    argat = outend + 65536ULL;
+    argoff = argat + 64ULL;
+    lim = argoff + 128ULL;
+    if (lim > 0x4000000ULL) return -1;
+    ibcap = (rd(slice + 76, 8) >> 3) + 1ULL;
+
+    inst->slice = slice;
+    inst->slice_len = sl;
+    inst->dlen = dlen;
+    inst->bsz = bsz;
+    inst->inoff = inoff;
+    inst->outoff = outoff;
+    inst->argat = argat;
+    inst->argoff = argoff;
+    inst->lim = lim;
+    inst->ibcap = ibcap;
+    inst->budget = 2000000ULL;
+    inst->asm_mode = asm_mode;
+    inst->emit_span = 0;
+    inst->diagnostic = 0;
+    inst->cb_ctx = 0;
+    inst->in_callback = 0;
+    inst->reentered = 0;
+    inst->mem = (unsigned char *)mm_alloc((long)lim);
+    inst->ibm = (unsigned char *)mm_alloc((long)ibcap);
+    if (!inst->mem || !inst->ibm) {
+        if (inst->mem) mm_free(inst->mem);
+        if (inst->ibm) mm_free(inst->ibm);
+        inst->mem = 0;
+        inst->ibm = 0;
+        return -1;
+    }
+    mm_fill(inst->mem, (long)lim, 0, (long)lim);
+    mm_fill(inst->ibm, (long)ibcap, 0, (long)ibcap);
+    if (dlen && mm_copy(inst->mem, (long)lim, slice + doff, (long)dlen)) {
+        mm_free(inst->mem);
+        mm_free(inst->ibm);
+        inst->mem = 0;
+        inst->ibm = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static void sg_inst_free(SgInst *inst) {
+    if (inst->mem) mm_free(inst->mem);
+    if (inst->ibm) mm_free(inst->ibm);
+    inst->mem = 0;
+    inst->ibm = 0;
+}
+
+static void sg_inst_bind_cb(SgInst *inst,
+                            int (*emit_span)(void *, const char *, int),
+                            int (*diagnostic)(void *, char *),
+                            void *cb_ctx) {
+    inst->emit_span = emit_span;
+    inst->diagnostic = diagnostic;
+    inst->cb_ctx = cb_ctx;
+    inst->in_callback = 0;
+    inst->reentered = 0;
+}
+
+static int sg_inst_raw_call(SgInst *inst, const unsigned char *req, long req_len, unsigned long long result[5]) {
+    unsigned long long args[12];
+    unsigned long long *ga, *blk;
+    long rc;
+    int i;
+    if (!inst->mem || !inst->ibm || req_len < 0 || req_len > SG_IN_CAP) return -1;
+    /* Keep DATA+BSS [0..inoff) intact across calls; refresh only input/output window, stack, argv, ibm. */
+    mm_fill(inst->mem + inst->inoff, (long)(inst->lim - inst->inoff), 0, (long)(inst->lim - inst->inoff));
+    mm_fill(inst->ibm, (long)inst->ibcap, 0, (long)inst->ibcap);
+    if (req && req_len > 0 && mm_copy(inst->mem + inst->inoff, SG_IN_CAP, req, req_len)) return -1;
+
+    ga = (unsigned long long *)(inst->mem + inst->argat);
+    blk = (unsigned long long *)(inst->mem + inst->argoff);
+    blk[0] = (unsigned long long)(inst->mem + inst->inoff);
+    blk[1] = (unsigned long long)req_len;
+    blk[2] = (unsigned long long)(inst->mem + inst->outoff);
+    blk[3] = (unsigned long long)SG_OUT_CAP;
+    ga[0] = (unsigned long long)(inst->mem + inst->argoff + 32ULL);
+    ga[1] = (unsigned long long)blk;
+    ga[2] = 0ULL;
+    ga[3] = 0ULL;
+
+    for (i = 0; i < 12; i++) args[i] = 0;
+    for (i = 0; i < 5; i++) result[i] = ~0ULL;
+    args[0] = 4ULL;
+    args[1] = (unsigned long long)inst->slice;
+    args[2] = inst->lim;
+    args[3] = inst->budget;
+    args[4] = 2ULL;
+    args[5] = (unsigned long long)ga;
+    args[6] = (unsigned long long)result;
+    args[7] = (unsigned long long)inst->slice_len;
+    args[8] = inst->asm_mode ? (unsigned long long)g_asm_disp : 0ULL;
+    args[9] = (unsigned long long)inst->mem;
+    args[10] = (unsigned long long)inst->ibm;
+    args[11] = inst->ibcap;
+
+    if (inst->asm_mode) {
+        call_asm_bind(inst->mem, inst->lim);
+        rc = call_asm_run(args);
+    } else {
+        rc = (long)tape_run_cx(args);
+    }
+    if (result[0] != 0) {
+        sy_eprintf("sg_inst_call fail: asm=%d rc=%ld res0=%llu res1=%llu res2=%llu res4=%llu\n",
+                   inst->asm_mode, rc, result[0], result[1], result[2], result[4]);
+    }
+    return (int)rc;
+}
+
+static unsigned int rd_u32_le(const unsigned char *p) {
+    return (unsigned int)p[0] |
+           ((unsigned int)p[1] << 8) |
+           ((unsigned int)p[2] << 16) |
+           ((unsigned int)p[3] << 24);
+}
+
+static int sg_inst_call(SgInst *inst, const unsigned char *req, long req_len, unsigned long long result[5]) {
+    int rc;
+    unsigned char *out;
+    unsigned int cb_kind, cb_len, req_gen;
+
+    if (inst->in_callback) {
+        inst->reentered = 1;
+        result[0] = 0;
+        result[2] = 0;
+        return SG_ERR_REENTRANT_INSTANCE;
+    }
+
+    rc = sg_inst_raw_call(inst, req, req_len, result);
+    if (result[0] != 0) return rc;
+
+    out = inst->mem + inst->outoff;
+    cb_kind = rd_u32_le(out);
+    cb_len = rd_u32_le(out + 4);
+    req_gen = (req && req_len >= 5) ? rd_u32_le(req + 1) : 0U;
+
+    if (cb_kind == (unsigned int)SG_CB_EMIT_SPAN && inst->emit_span) {
+        int cb_rc;
+        if (cb_len > (unsigned int)(SG_OUT_CAP - 8)) return SG_ERR_SPAN_CAP;
+        inst->in_callback = 1;
+        inst->reentered = 0;
+        cb_rc = inst->emit_span(inst->cb_ctx, (const char *)(out + 8), (int)cb_len);
+        inst->in_callback = 0;
+        if (inst->reentered) {
+            unsigned char freq[5];
+            unsigned long long fres[5];
+            inst->reentered = 0;
+            freq[0] = (unsigned char)SG_OP_FAULT;
+            wr_u32(freq + 1, req_gen);
+            (void)sg_inst_raw_call(inst, freq, 5, fres);
+            return SG_ERR_REENTRANT_INSTANCE;
+        }
+        if (cb_rc != 0) {
+            unsigned char freq[5];
+            unsigned long long fres[5];
+            freq[0] = (unsigned char)SG_OP_FAULT;
+            wr_u32(freq + 1, req_gen);
+            (void)sg_inst_raw_call(inst, freq, 5, fres);
+            return SG_ERR_EMIT_FAILED;
+        }
+    } else if (cb_kind == (unsigned int)SG_CB_DIAGNOSTIC && inst->diagnostic) {
+        if (cb_len < (unsigned int)(SG_OUT_CAP - 8)) {
+            out[8 + cb_len] = 0;
+            inst->in_callback = 1;
+            (void)inst->diagnostic(inst->cb_ctx, (char *)(out + 8));
+            inst->in_callback = 0;
+        }
+    }
+    return rc;
+}
+
+static int sg_inst_snapshot(const SgInst *inst, SgSnap *snap) {
+    snap->state_len = inst->inoff;
+    snap->state_bytes = (unsigned char *)mm_alloc((long)inst->inoff);
+    if (!snap->state_bytes) return -1;
+    if (mm_copy(snap->state_bytes, (long)inst->inoff, inst->mem, (long)inst->inoff)) {
+        mm_free(snap->state_bytes);
+        snap->state_bytes = 0;
+        return -1;
+    }
+    return 0;
+}
+
+static int sg_inst_rollback(SgInst *inst, const SgSnap *snap) {
+    if (!snap->state_bytes || snap->state_len != inst->inoff) return -1;
+    return mm_copy(inst->mem, (long)inst->inoff, snap->state_bytes, (long)snap->state_len);
+}
+
+static void sg_snap_free(SgSnap *snap) {
+    if (snap->state_bytes) mm_free(snap->state_bytes);
+    snap->state_bytes = 0;
+    snap->state_len = 0;
+}
+
+/* --- Wire Helpers --- */
+
+static int call_simple(SgInst *inst, int op, unsigned int gen, unsigned long long *steps_out) {
+    unsigned char req[5];
+    unsigned long long res[5];
+    int rc;
+    req[0] = (unsigned char)op;
+    wr_u32(req + 1, gen);
+    rc = sg_inst_call(inst, req, 5, res);
+    if (steps_out) *steps_out = res[2];
+    if (res[0] != 0) return -1000;
+    return rc;
+}
+
+static int call_sym(SgInst *inst, int op, unsigned int gen, const char *sym, unsigned long long *steps_out) {
+    unsigned char req[64];
+    unsigned long long res[5];
+    long n = gk_strlen(sym);
+    int rc;
+    if (n < 0 || n > 50) return -1001;
+    req[0] = (unsigned char)op;
+    wr_u32(req + 1, gen);
+    if (n > 0 && mm_copy(req + 5, 59, sym, n)) return -1001;
+    rc = sg_inst_call(inst, req, 5 + n, res);
+    if (steps_out) *steps_out = res[2];
+    if (res[0] != 0) return -1000;
+    return rc;
+}
+
+static int call_emit(SgInst *inst, unsigned int gen, unsigned int off, unsigned int len, unsigned int cap,
+                     unsigned long long *steps_out) {
+    unsigned char req[17];
+    unsigned long long res[5];
+    int rc;
+    req[0] = (unsigned char)SG_OP_EMIT;
+    wr_u32(req + 1, gen);
+    wr_u32(req + 5, off);
+    wr_u32(req + 9, len);
+    wr_u32(req + 13, cap);
+    rc = sg_inst_call(inst, req, 17, res);
+    if (steps_out) *steps_out = res[2];
+    if (res[0] != 0) return -1000;
+    return rc;
+}
+
+static int call_emit_bytes(SgInst *inst, unsigned int gen, unsigned int off, unsigned int len, unsigned int cap,
+                           const unsigned char *bytes, unsigned long long *steps_out) {
+    unsigned char req[256];
+    unsigned long long res[5];
+    int rc;
+    if (len > 200U) return -1001;
+    req[0] = (unsigned char)SG_OP_EMIT;
+    wr_u32(req + 1, gen);
+    wr_u32(req + 5, off);
+    wr_u32(req + 9, len);
+    wr_u32(req + 13, cap);
+    if (len > 0 && bytes && mm_copy(req + 17, 239, bytes, (long)len)) return -1001;
+    rc = sg_inst_call(inst, req, 17L + (long)len, res);
+    if (steps_out) *steps_out = res[2];
+    if (res[0] != 0) return -1000;
+    return rc;
+}
+
+/* --- Real Callback Sinks & Tapelink Parity Helpers --- */
+
+typedef struct {
+    unsigned char emit_buf[512];
+    int emit_len;
+    int emit_calls;
+    int emit_rc;
+    char diag_buf[256];
+    int diag_len;
+    int diag_calls;
+    int diag_rc;
+    SgInst *reenter_inst;
+    unsigned int reenter_gen;
+    int reenter_rc;
+} CbSink;
+
+static void cb_sink_reset(CbSink *s) {
+    mm_fill(s, (long)sizeof(*s), 0, (long)sizeof(*s));
+}
+
+static int cb_sink_emit(void *ctx, const char *buf, int len) {
+    CbSink *s = (CbSink *)ctx;
+    s->emit_calls++;
+    if (len > 0 && s->emit_len + len <= 512) {
+        (void)mm_copy(s->emit_buf + s->emit_len, 512 - s->emit_len, buf, (long)len);
+        s->emit_len += len;
+    }
+    if (s->reenter_inst) {
+        SgInst *ri = s->reenter_inst;
+        s->reenter_inst = 0;
+        s->reenter_rc = call_sym(ri, SG_OP_DEFINE, s->reenter_gen, "gamma", 0);
+    }
+    return s->emit_rc;
+}
+
+static int cb_sink_diag(void *ctx, char *msg) {
+    CbSink *s = (CbSink *)ctx;
+    long n = gk_strlen(msg);
+    s->diag_calls++;
+    if (n > 0 && n < 255) {
+        (void)mm_copy(s->diag_buf, 255, msg, n);
+        s->diag_buf[n] = 0;
+        s->diag_len = (int)n;
+    }
+    return s->diag_rc;
+}
+
+static CbSink g_tl_sink;
+
+static int tl_native_emit_span(const char *buf, int len) {
+    return cb_sink_emit(&g_tl_sink, buf, len);
+}
+
+static int tl_native_die(char *msg) {
+    return cb_sink_diag(&g_tl_sink, msg);
+}
+
+int main(void) {
+    char sl_path[700];
+    long sl_len = 0;
+    unsigned char *slice = 0;
+    size_t read_n = 0;
+    SgInst a, b;
+
+    if (setup_env() != 0) {
+        sy_eprintf("STATEFUL_GUEST_ERROR\tsetup-env\n");
+        return 2;
+    }
+
+    ck(build_slice(sl_path, sizeof sl_path, &sl_len) == 0, "build-slice");
+    if (g_fail) {
+        sy_printf("CHECK_STATEFUL_GUEST\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+        return 1;
+    }
+
+    slice = (unsigned char *)cx_read(sl_path, &read_n);
+    if (!slice || (long)read_n != sl_len) {
+        if (slice) mm_free(slice);
+        sy_eprintf("STATEFUL_GUEST_ERROR\tread-slice\n");
+        return 2;
+    }
+
+    if (sg_inst_init(&a, slice, sl_len, 0) != 0 || sg_inst_init(&b, slice, sl_len, 0) != 0) {
+        sg_inst_free(&a);
+        sg_inst_free(&b);
+        mm_free(slice);
+        sy_eprintf("STATEFUL_GUEST_ERROR\tinst-init\n");
+        return 2;
+    }
+
+    /* 1. Cross-call state retention on instance A (gen 1). */
+    {
+        int ok = 1;
+        if (call_simple(&a, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+        if (call_simple(&a, SG_OP_STATUS, 0, 0) != ((SG_PHASE_LIVE << 16) | 1)) ok = 0;
+        if (call_sym(&a, SG_OP_DEFINE, 1, "alpha", 0) != 0) ok = 0;
+        if (call_sym(&a, SG_OP_DEFINE, 1, "beta", 0) != 0) ok = 0;
+        if (call_sym(&a, SG_OP_LOOKUP, 1, "alpha", 0) != 1) ok = 0;
+        if (call_sym(&a, SG_OP_LOOKUP, 1, "beta", 0) != 1) ok = 0;
+        if (call_sym(&a, SG_OP_LOOKUP, 1, "gamma", 0) != 0) ok = 0;
+        if (call_emit(&a, 1, 0, 16, 64, 0) != 0) ok = 0;
+        if (call_simple(&a, SG_OP_FINISH, 1, 0) != 0) ok = 0;
+        if (call_sym(&a, SG_OP_LOOKUP, 1, "alpha", 0) != 1) ok = 0;
+        if (call_sym(&a, SG_OP_DEFINE, 1, "late", 0) != SG_ERR_DONE_INSTANCE) ok = 0;
+        ck(ok, "cross-call-retain");
+    }
+
+    /* 2. Dual-instance isolation: A and B have independent arenas and symbol sets. */
+    {
+        int ok = 1;
+        if (call_simple(&b, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+        if (call_sym(&b, SG_OP_DEFINE, 1, "only_b", 0) != 0) ok = 0;
+        if (call_sym(&a, SG_OP_LOOKUP, 1, "only_b", 0) != 0) ok = 0;
+        if (call_sym(&b, SG_OP_LOOKUP, 1, "alpha", 0) != 0) ok = 0;
+        if (call_sym(&b, SG_OP_LOOKUP, 1, "only_b", 0) != 1) ok = 0;
+        ck(ok, "dual-instance-isolation");
+    }
+
+    /* 3. Destroy + new generation (A1 -> A2): stale A1 rejected, A2 clean, B1 unaffected. */
+    {
+        int ok = 1;
+        if (call_simple(&a, SG_OP_DESTROY, 1, 0) != 0) ok = 0;
+        if (call_sym(&a, SG_OP_LOOKUP, 1, "alpha", 0) != SG_ERR_STALE_INSTANCE) ok = 0;
+        if (call_simple(&a, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+        if (call_sym(&a, SG_OP_LOOKUP, 1, "alpha", 0) != SG_ERR_STALE_INSTANCE) ok = 0;
+        if (call_emit(&a, 1, 0, 1, 64, 0) != SG_ERR_STALE_INSTANCE) ok = 0;
+        if (call_sym(&a, SG_OP_LOOKUP, 2, "alpha", 0) != 0) ok = 0;
+        if (call_sym(&b, SG_OP_LOOKUP, 1, "only_b", 0) != 1) ok = 0;
+        ck(ok, "generation-stale-reject");
+    }
+
+    /* 4. Fault on undefined symbol + sticky FAULTED_INSTANCE rejection + B1 unaffected. */
+    {
+        int ok = 1;
+        if (call_sym(&a, SG_OP_DEFINE, 2, "a2sym", 0) != 0) ok = 0;
+        if (call_sym(&a, SG_OP_RESOLVE, 2, "missing", 0) != SG_ERR_UNDEFINED_SYMBOL) ok = 0;
+        if (call_emit(&a, 2, 0, 4, 64, 0) != SG_ERR_FAULTED_INSTANCE) ok = 0;
+        if (call_sym(&a, SG_OP_DEFINE, 2, "after_fault", 0) != SG_ERR_FAULTED_INSTANCE) ok = 0;
+        if (call_sym(&b, SG_OP_LOOKUP, 1, "only_b", 0) != 1) ok = 0;
+        if (call_emit(&b, 1, 0, 8, 64, 0) != 0) ok = 0;
+        ck(ok, "fault-undef-reject");
+    }
+
+    /* 5. Span bounds and cap rejection both transition instance into FAULT. */
+    {
+        int ok = 1;
+        if (call_simple(&a, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+        if (call_emit(&a, 3, 63, 2, 64, 0) != SG_ERR_SPAN_BOUNDS) ok = 0;
+        if (call_emit(&a, 3, 0, 1, 64, 0) != SG_ERR_FAULTED_INSTANCE) ok = 0;
+        if (call_simple(&a, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+        if (call_emit(&a, 4, 0, 4097, 8192, 0) != SG_ERR_SPAN_CAP) ok = 0;
+        if (call_emit(&a, 4, 0, 1, 64, 0) != SG_ERR_FAULTED_INSTANCE) ok = 0;
+        ck(ok, "fault-span-bounds-cap");
+    }
+
+    /* 6. Snapshot and rollback recovery after fault on B1. */
+    {
+        int ok = 1;
+        SgSnap snap;
+        snap.state_bytes = 0;
+        snap.state_len = 0;
+        if (sg_inst_snapshot(&b, &snap) != 0) ok = 0;
+        if (ok && call_sym(&b, SG_OP_RESOLVE, 1, "missing", 0) != SG_ERR_UNDEFINED_SYMBOL) ok = 0;
+        if (ok && call_emit(&b, 1, 0, 4, 64, 0) != SG_ERR_FAULTED_INSTANCE) ok = 0;
+        if (ok && sg_inst_rollback(&b, &snap) != 0) ok = 0;
+        if (ok && call_sym(&b, SG_OP_LOOKUP, 1, "only_b", 0) != 1) ok = 0;
+        if (ok && call_emit(&b, 1, 0, 4, 64, 0) != 0) ok = 0;
+        if (ok && call_sym(&b, SG_OP_DEFINE, 1, "gamma", 0) != 0) ok = 0;
+        if (ok && call_sym(&b, SG_OP_LOOKUP, 1, "gamma", 0) != 1) ok = 0;
+        sg_snap_free(&snap);
+        ck(ok, "fault-rollback");
+    }
+
+    /* 7. Portable vs asm executor parity across stateful call sequence. */
+    {
+        int ok = 1;
+        if (g_has_asm) {
+            SgInst p, x;
+            unsigned long long sp1 = 0, sx1 = 0, sp2 = 0, sx2 = 0, sp3 = 0, sx3 = 0;
+            if (sg_inst_init(&p, slice, sl_len, 0) != 0 || sg_inst_init(&x, slice, sl_len, 1) != 0) {
+                ok = 0;
+            } else {
+                if (call_simple(&p, SG_OP_BEGIN, 0, &sp1) != call_simple(&x, SG_OP_BEGIN, 0, &sx1) ||
+                    sp1 != sx1 || sp1 == 0) ok = 0;
+                if (call_sym(&p, SG_OP_DEFINE, 1, "parity", &sp2) !=
+                    call_sym(&x, SG_OP_DEFINE, 1, "parity", &sx2) ||
+                    sp2 != sx2 || sp2 == 0) ok = 0;
+                if (call_sym(&p, SG_OP_LOOKUP, 1, "parity", &sp3) != 1 ||
+                    call_sym(&x, SG_OP_LOOKUP, 1, "parity", &sx3) != 1 ||
+                    sp3 != sx3 || sp3 == 0) ok = 0;
+                if (!mm_same(p.mem, x.mem, (long)p.dlen)) ok = 0;
+            }
+            sg_inst_free(&p);
+            sg_inst_free(&x);
+        }
+        ck(ok, "asm-portable-parity");
+    }
+
+    /* 8. Real emit_span / finish callback isolation, binary bytes (i3-13), zero-len edge (i3-14). */
+    {
+        int ok = 1;
+        SgInst ca, cb;
+        CbSink sa, sb;
+        const unsigned char b41[1] = { 0x41 };
+        const unsigned char b42[1] = { 0x42 };
+        const unsigned char bbin[4] = { 0x00, 0x0a, 0x80, 0xff };
+        const unsigned char exp_a[10] = { 0x41, 0x00, 0x0a, 0x80, 0xff, 0x2e, 0x65, 0x6e, 0x64, 0x0a };
+        cb_sink_reset(&sa);
+        cb_sink_reset(&sb);
+        if (sg_inst_init(&ca, slice, sl_len, 0) != 0 || sg_inst_init(&cb, slice, sl_len, 0) != 0) {
+            ok = 0;
+        } else {
+            sg_inst_bind_cb(&ca, cb_sink_emit, cb_sink_diag, &sa);
+            sg_inst_bind_cb(&cb, cb_sink_emit, cb_sink_diag, &sb);
+            if (call_simple(&ca, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_simple(&cb, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_sym(&ca, SG_OP_DEFINE, 1, "alpha", 0) != 0) ok = 0;
+            if (call_sym(&cb, SG_OP_DEFINE, 1, "beta", 0) != 0) ok = 0;
+            if (call_emit_bytes(&ca, 1, 0, 1, 64, b41, 0) != 0) ok = 0;
+            if (call_emit_bytes(&cb, 1, 0, 1, 64, b42, 0) != 0) ok = 0;
+            if (call_emit_bytes(&ca, 1, 60, 4, 64, bbin, 0) != 0) ok = 0;
+            if (call_emit_bytes(&ca, 1, 64, 0, 64, 0, 0) != 0) ok = 0;
+            if (sa.emit_calls != 2) ok = 0;
+            if (call_simple(&ca, SG_OP_FINISH, 1, 0) != 0) ok = 0;
+            if (sa.emit_calls != 3 || sa.emit_len != 10 || !mm_same(sa.emit_buf, exp_a, 10)) ok = 0;
+            if (sb.emit_calls != 1 || sb.emit_len != 1 || sb.emit_buf[0] != 0x42) ok = 0;
+            if (call_sym(&cb, SG_OP_LOOKUP, 1, "beta", 0) != 1) ok = 0;
+        }
+        sg_inst_free(&ca);
+        sg_inst_free(&cb);
+        ck(ok, "cb-emit-finish-isolation");
+    }
+
+    /* 9. Sticky emit_span callback failure -> EMIT_FAILED + FAULTED_INSTANCE, B unaffected (i3-10). */
+    {
+        int ok = 1;
+        SgInst ca, cb;
+        CbSink sa, sb;
+        const unsigned char b41[1] = { 0x41 };
+        const unsigned char b42[1] = { 0x42 };
+        const unsigned char b43[1] = { 0x43 };
+        cb_sink_reset(&sa);
+        cb_sink_reset(&sb);
+        sa.emit_rc = 7;
+        if (sg_inst_init(&ca, slice, sl_len, 0) != 0 || sg_inst_init(&cb, slice, sl_len, 0) != 0) {
+            ok = 0;
+        } else {
+            sg_inst_bind_cb(&ca, cb_sink_emit, cb_sink_diag, &sa);
+            sg_inst_bind_cb(&cb, cb_sink_emit, cb_sink_diag, &sb);
+            if (call_simple(&ca, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_simple(&cb, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_emit_bytes(&ca, 1, 0, 1, 64, b41, 0) != SG_ERR_EMIT_FAILED) ok = 0;
+            if (call_emit_bytes(&ca, 1, 0, 1, 64, b43, 0) != SG_ERR_FAULTED_INSTANCE) ok = 0;
+            if (call_emit_bytes(&cb, 1, 0, 1, 64, b42, 0) != 0) ok = 0;
+            if (sa.emit_calls != 1 || sa.emit_len != 1 || sa.emit_buf[0] != 0x41) ok = 0;
+            if (sb.emit_calls != 1 || sb.emit_len != 1 || sb.emit_buf[0] != 0x42) ok = 0;
+        }
+        sg_inst_free(&ca);
+        sg_inst_free(&cb);
+        ck(ok, "cb-emit-fail-sticky");
+    }
+
+    /* 10. Diagnostic callback returning 0 still rejects undefined symbol and faults instance (i3-11). */
+    {
+        int ok = 1;
+        SgInst ca, cb;
+        CbSink sa, sb;
+        const char *exp_diag = "link: undefined reference to missing\n";
+        long exp_len = gk_strlen(exp_diag);
+        cb_sink_reset(&sa);
+        cb_sink_reset(&sb);
+        sa.diag_rc = 0;
+        if (sg_inst_init(&ca, slice, sl_len, 0) != 0 || sg_inst_init(&cb, slice, sl_len, 0) != 0) {
+            ok = 0;
+        } else {
+            sg_inst_bind_cb(&ca, cb_sink_emit, cb_sink_diag, &sa);
+            sg_inst_bind_cb(&cb, cb_sink_emit, cb_sink_diag, &sb);
+            if (call_simple(&ca, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_simple(&cb, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_sym(&cb, SG_OP_DEFINE, 1, "beta", 0) != 0) ok = 0;
+            if (call_sym(&ca, SG_OP_RESOLVE, 1, "missing", 0) != SG_ERR_UNDEFINED_SYMBOL) ok = 0;
+            if (sa.diag_calls != 1 || sa.diag_len != (int)exp_len ||
+                !mm_same(sa.diag_buf, exp_diag, exp_len)) ok = 0;
+            if (call_sym(&ca, SG_OP_DEFINE, 1, "after_diag", 0) != SG_ERR_FAULTED_INSTANCE) ok = 0;
+            if (call_sym(&cb, SG_OP_LOOKUP, 1, "beta", 0) != 1) ok = 0;
+        }
+        sg_inst_free(&ca);
+        sg_inst_free(&cb);
+        ck(ok, "cb-diagnostic-undef");
+    }
+
+    /* 11. Reentrant call on same instance inside emit_span rejected + faults instance (i3-12). */
+    {
+        int ok = 1;
+        SgInst ca, cb;
+        CbSink sa, sb;
+        const unsigned char b41[1] = { 0x41 };
+        cb_sink_reset(&sa);
+        cb_sink_reset(&sb);
+        if (sg_inst_init(&ca, slice, sl_len, 0) != 0 || sg_inst_init(&cb, slice, sl_len, 0) != 0) {
+            ok = 0;
+        } else {
+            sa.reenter_inst = &ca;
+            sa.reenter_gen = 1;
+            sg_inst_bind_cb(&ca, cb_sink_emit, cb_sink_diag, &sa);
+            sg_inst_bind_cb(&cb, cb_sink_emit, cb_sink_diag, &sb);
+            if (call_simple(&ca, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_simple(&cb, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_sym(&cb, SG_OP_DEFINE, 1, "beta", 0) != 0) ok = 0;
+            if (call_emit_bytes(&ca, 1, 0, 1, 64, b41, 0) != SG_ERR_REENTRANT_INSTANCE) ok = 0;
+            if (sa.reenter_rc != SG_ERR_REENTRANT_INSTANCE) ok = 0;
+            if (sa.emit_calls != 1 || sa.emit_len != 1 || sa.emit_buf[0] != 0x41) ok = 0;
+            if (call_sym(&ca, SG_OP_LOOKUP, 1, "gamma", 0) != SG_ERR_FAULTED_INSTANCE) ok = 0;
+            if (call_sym(&cb, SG_OP_LOOKUP, 1, "beta", 0) != 1) ok = 0;
+        }
+        sg_inst_free(&ca);
+        sg_inst_free(&cb);
+        ck(ok, "cb-reentrant-reject");
+    }
+
+    /* 12. Real compiler.tapelink tl_bind_span callback parity + portable/asm callback parity. */
+    {
+        int ok = 1;
+        SgInst gp, gx;
+        CbSink sp, sx;
+        const unsigned char bbin[4] = { 0x00, 0x0a, 0x80, 0xff };
+        cb_sink_reset(&g_tl_sink);
+        if (tl_bind_span(tl_native_emit_span, tl_native_die) != 0) ok = 0;
+        if (ok && tl_begin() != 0) ok = 0;
+        if (ok && tl_finish(0) != 0) ok = 0;
+        if (ok && (g_tl_sink.emit_len < 5 ||
+                   !mm_same(g_tl_sink.emit_buf + (g_tl_sink.emit_len - 5), ".end\n", 5))) ok = 0;
+
+        /* Native tapelink sticky emit_span error propagation */
+        cb_sink_reset(&g_tl_sink);
+        g_tl_sink.emit_rc = 7;
+        if (ok && tl_bind_span(tl_native_emit_span, tl_native_die) != 0) ok = 0;
+        if (ok && tl_begin() != 0) ok = 0;
+        if (ok && tl_finish(0) != 7) ok = 0;
+
+        /* Guest finish suffix matches real tapelink ".end\n" byte-for-byte, and portable == asm */
+        cb_sink_reset(&sp);
+        cb_sink_reset(&sx);
+        if (sg_inst_init(&gp, slice, sl_len, 0) != 0) ok = 0;
+        if (ok) {
+            sg_inst_bind_cb(&gp, cb_sink_emit, cb_sink_diag, &sp);
+            if (call_simple(&gp, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+            if (call_emit_bytes(&gp, 1, 60, 4, 64, bbin, 0) != 0) ok = 0;
+            if (call_simple(&gp, SG_OP_FINISH, 1, 0) != 0) ok = 0;
+            if (sp.emit_len != 9 || !mm_same(sp.emit_buf + 4, ".end\n", 5)) ok = 0;
+            if (g_has_asm) {
+                if (sg_inst_init(&gx, slice, sl_len, 1) != 0) {
+                    ok = 0;
+                } else {
+                    sg_inst_bind_cb(&gx, cb_sink_emit, cb_sink_diag, &sx);
+                    if (call_simple(&gx, SG_OP_BEGIN, 0, 0) != 0) ok = 0;
+                    if (call_emit_bytes(&gx, 1, 60, 4, 64, bbin, 0) != 0) ok = 0;
+                    if (call_simple(&gx, SG_OP_FINISH, 1, 0) != 0) ok = 0;
+                    if (sx.emit_len != sp.emit_len || !mm_same(sx.emit_buf, sp.emit_buf, sp.emit_len)) ok = 0;
+                    if (!mm_same(gp.mem, gx.mem, (long)gp.dlen)) ok = 0;
+                    sg_inst_free(&gx);
+                }
+            }
+            sg_inst_free(&gp);
+        }
+        ck(ok, "tapelink-callback-parity");
+    }
+
+    sg_inst_free(&a);
+    sg_inst_free(&b);
+    mm_free(slice);
+    sy_printf("CHECK_STATEFUL_GUEST\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}
