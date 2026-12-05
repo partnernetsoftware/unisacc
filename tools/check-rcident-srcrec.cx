@@ -69,15 +69,24 @@ static int records(const char *dir, int depth) {
 
 static int put(const char *path, const char *text) { return cx_write(path, text, tx_len(text, 4000)); }
 
-/* rewrite PATH in place (same inode), so that only size, mtime and ctime tell the writes apart */
-static int rewrite(const char *path, const char *text) {
-    long k = tx_len(text, 4000);
-    int fd = sy_open(path, O_WRONLY | O_TRUNC, 0);
-    int rc;
-    if (fd < 0) return 1;
-    rc = sy_write_all(fd, text, k);
-    sy_close(fd);
-    return rc != 0;
+/* count the *.srcrec files under DIR (two levels) whose text holds NEEDLE */
+static int rec_count(const char *dir, int depth, const char *needle) {
+    sy_dir_t d;
+    char p[1400];
+    int c = 0;
+    if (depth > 2 || sy_dir_open(&d, dir)) return 0;
+    while (sy_dir_next(&d) == 1) {
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, d.name)) continue;
+        if (d.kind == 'd') c += rec_count(p, depth + 1, needle);
+        else if (d.kind == 'f' && d.name_n > 7 && tx_same(d.name + d.name_n - 7, 7, ".srcrec", 7)) {
+            size_t n = 0;
+            char *b = cx_read(p, &n);
+            if (b && run_has(b, (long)n, needle)) c++;
+            mm_free(b);
+        }
+    }
+    sy_dir_close(&d);
+    return c;
 }
 
 static char stash[700];
@@ -105,13 +114,6 @@ static int unplan(void) {
     return t;
 }
 
-/* wait for the start of the next wall-clock second */
-static void next_second(void) {
-    long t = sy_wall_s();
-    int i = 0;
-    while (sy_wall_s() == t && i++ < 400) sy_sleep_ms(5);
-}
-
 int main(int argc, char **argv) {
     char home[600], mpath[700], rpath[700], home0[700] = {0};
     size_t n = 0;
@@ -122,8 +124,6 @@ int main(int argc, char **argv) {
     const char *m4 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 4; }\n";
     const char *m5 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 5; }\n";
     const char *m6 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 6; }\n";
-    const char *m31 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 31; }\n";
-    const char *m32 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 32; }\n";
     const char *p7 ="#pragma cx use m\nint main(void) { return m_val() + 4; }\n";
     const char *p8 = "#pragma cx use m\nint main(void) { return m_val() + 5; }\n";
     const char *p9 = "#pragma cx use m\nint main(void) { return m_val() + 6; }\n";
@@ -206,28 +206,38 @@ int main(int argc, char **argv) {
         sy_setenv("UNISACC_RUN_SRCREC", "0", 1);
         ck(run_once() == 12 && hit == 1, "aged-module-key-equals-full-recomputation");
         sy_unsetenv("UNISACC_RUN_SRCREC");
-        /* the freshness rule: a file saved less than two seconds ago gets no record line, because a second
-           write in the same second with the same size leaves size, inode, mtime and ctime as they were. Both
-           contents have run once (their keys are cached), so the runs inside the second are cheap. */
-        ck(!put(mpath, m31) && run_once() == 37, "fresh-prime-a");
-        ck(!put(mpath, m32) && run_once() == 38, "fresh-prime-b");
+        /* the freshness rule: a source saved less than two seconds ago gets no record line (a second write in
+           that second with the same size would leave its identity unchanged, and ctime cannot be set). No clock
+           race: the root qK.cx is aged, so a record file exists and holds its line; the module nK.cx is written
+           just before the run. When the run ends while nK.cx is still younger than two seconds, it was fresh
+           when the run read it, and its line must be absent. A slow run (an aged read) uses a new pair. */
         {
-            int reached = 0, attempt = 0;
-            while (attempt++ < 8 && !reached) {
-                sy_stat_t s1, s2;
-                int same;
-                next_second();
-                unplan();
-                if (put(mpath, m31) || sy_stat(mpath, &s1)) break;
-                if (run_once() != 37) break;
-                if (rewrite(mpath, m32) || sy_stat(mpath, &s2)) break;
-                same = s1.ino == s2.ino && s1.size == s2.size && s1.mtime == s2.mtime && s1.ctime == s2.ctime;
-                if (!same) continue;   /* the run took longer than the second: again */
-                reached = 1;
-                unplan();
-                ck(run_once() == 38 && hit == 1, "same-second-rewrite-key-follows-content");
+            int proved = 0, attempt = 0;
+            while (attempt++ < 8 && !proved) {
+                char q[700], nm[700], qt[300], nt[300], qn[40], nn[40], qs[60], ns[60];
+                sy_stat_t s;
+                long now;
+                cx_fmt(qn, sizeof qn, "q%d.cx", attempt);
+                cx_fmt(nn, sizeof nn, "n%d.cx", attempt);
+                cx_fmt(q, sizeof q, "%s/%s", base, qn);
+                cx_fmt(nm, sizeof nm, "%s/%s", base, nn);
+                cx_fmt(qt, sizeof qt, "#pragma cx use n%d\nint main(void) { return n%d_val() + 1; }\n", attempt, attempt);
+                cx_fmt(nt, sizeof nt, "#pragma cx module n%d\n#pragma cx export n%d_val\nint n%d_val(void) { return 20; }\n", attempt, attempt, attempt);
+                if (put(q, qt) || put(nm, nt)) break;
+                sy_sleep_ms(3100);
+                if (put(nm, nt)) break;     /* the module is saved again: fresh; the root stays aged */
+                cx_fmt(prog, sizeof prog, "%s", qn);
+                ck(run_once() == 21, "fresh-run");
+                now = sy_wall_s();
+                if (sy_stat(nm, &s) || now >= (long)s.ctime + 2 || now >= (long)s.mtime + 2) continue;
+                proved = 1;
+                cx_fmt(qs, sizeof qs, " %s\n", qn);
+                cx_fmt(ns, sizeof ns, "%s\n", nn);
+                ck(rec_count(cache, 0, qs) == 1, "aged-root-has-record-line");
+                ck(rec_count(cache, 0, ns) == 0, "fresh-module-has-no-record-line");
             }
-            ck(reached, "same-second-window-reached");
+            cx_fmt(prog, sizeof prog, "%s", "p.cx");
+            ck(proved, "fresh-window-reached");
         }
     }
     if (home0[0]) sy_setenv("HOME", home0, 1);
