@@ -1221,9 +1221,54 @@ static long dbl_const(void) {
     else { e_rej("unsupported-decl", "non-constant global initialiser"); return 0; }
     return neg ? bits ^ (long)0x8000000000000000UL : bits;
 }
+/* constant brace initialiser of the (zeroed) static object of type T at data offset OFF: struct members in order, nested braces for a struct or
+ * array member, a string for a char array member or a pointer to it for a pointer member, a constant expression (or double constant) for a scalar;
+ * the unlisted tail stays zero.  Designated initialisers, brace elision and a union's second member reject. */
+static void glob_obj_init(long off, int t) {
+    int k = ty_kind(t), i = 0, n;
+    lex_need(&E, "{");
+    n = (k == TK_ARR) ? ty_alen(t) : (k == TK_UNION ? (ty_nfld(t) ? 1 : 0) : ty_isrec(t) ? ty_nfld(t) : 1);
+    while (!lex_is_p(&E, "}")) {
+        long foff = 0, v; int ft, b;
+        if (lex_is_p(&E, ".") || lex_is_p(&E, "[")) e_rej("unsupported-decl", "designated initialiser");
+        if (i >= n) e_rej("unsupported-decl", "too many initialisers");
+        if (k == TK_ARR) { ft = ty_base(t); foff = (long)i * ty_size(ft); }
+        else if (ty_isrec(t)) ft = ty_fld_at(t, i, &foff);
+        else ft = t;
+        if (lex_is_p(&E, "{") && (ty_isrec(ft) || ty_kind(ft) == TK_ARR)) glob_obj_init(off + foff, ft);
+        else if (E.tk == 's' && ty_kind(ft) == TK_ARR && ty_size(ty_base(ft)) == 1) { /* char member from a string */
+            long len = E.dn - E.tv - 1, kk;
+            if (len > ty_alen(ft)) e_rej("unsupported-decl", "too many array initialisers");
+            for (kk = 0; kk < len; kk++) g_data[off + foff + kk] = g_data[E.tv + kk];
+            lex_nx(&E);
+        } else {
+            long es = ty_size(ft);
+            if (ty_isrec(ft) || ty_kind(ft) == TK_ARR) e_rej("unsupported-decl", "aggregate member initialised without braces");
+            if (E.tk == 's' && !ty_isptr(ft)) e_rej("unsupported-decl", "string element in a non-pointer member");
+            if (E.tk == 's') { v = (long)(g_data + E.tv); lex_nx(&E); }
+            else if (ty_isdbl(ft)) v = dbl_const();
+            else v = cx_bin(0);
+            for (b = 0; b < es; b++) g_data[off + foff + b] = (char)((unsigned long)v >> (8 * b));
+        }
+        i++;
+        if (lex_is_p(&E, ",")) lex_nx(&E); else break;
+    }
+    lex_need(&E, "}");
+}
 static void glob_arr_init(long off, int t, long cnt) {
     long es = ty_size(t), i = 0;
-    if (ty_isrec(t) || ty_kind(t) == TK_ARR || es <= 0) e_rej("unsupported-decl", "array initialiser");
+    if (ty_isrec(t) || ty_kind(t) == TK_ARR) { /* an array of structs or rows: every element is a braced aggregate */
+        if (!lex_is_p(&E, "{")) e_rej("unsupported-decl", "array initialiser");
+        lex_nx(&E);
+        while (!lex_is_p(&E, "}")) {
+            if (i >= cnt) e_rej("unsupported-decl", "too many array initialisers");
+            if (!lex_is_p(&E, "{")) e_rej("unsupported-decl", "array initialiser");
+            glob_obj_init(off + i * es, t); i++;
+            if (lex_is_p(&E, ",")) lex_nx(&E); else break;
+        }
+        lex_need(&E, "}"); return;
+    }
+    if (es <= 0) e_rej("unsupported-decl", "array initialiser");
     if (E.tk == 's') {
         long len;
         if (es != 1) e_rej("unsupported-decl", "array initialiser");
