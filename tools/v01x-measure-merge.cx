@@ -1,0 +1,255 @@
+/* tools/v01x-measure-merge.cx -- merge 6-target v0.1.x measure artifacts into executor-measure.tsv (v0.1.21 U21-2D).
+ *
+ *   sh ./unisacc.com tools/v01x-measure-merge.cx -- --in-dir <DIR> --out <PATH> [--tape-sha <HEX64>]
+ *
+ * Reads six fixed files from <DIR>:
+ *   v01x-measure-{lnx-x86_64,lnx-arm64,osx-x86_64,osx-arm64,win-x86_64,win-arm64}.tsv
+ * Takes the first line (11-column TSV) of each file, validates completeness, target match, verdict=PASS,
+ * uniform tape_sha256 (matching --tape-sha if supplied), uniform source_commit, and all 5 U21-2 receipts
+ * in note (cxsa_valid=0, moved_bytes_eq=1, fork_roots=1, tape16_ratio<=15.0, warm_ratio<=1.10).
+ * On any violation: prints REFUSE<TAB><reason> and exits non-zero without writing <PATH>.
+ * On success: writes <PATH> with standard build/executor-measure.tsv header and prints:
+ *   V01X_MEASURE_MERGE<TAB>status=OK<TAB>rows=6<TAB>tape_sha=<HEX64>
+ */
+
+#pragma cx use text.fmt
+
+static const char *TARGETS[6] = {
+    "lnx-x86_64", "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"
+};
+
+static const char *HEADER =
+    "target\ttape_sha256\tci_run_id\tworkflow\tverdict\tmeasured_at\t"
+    "workflow_head_sha\tsource_commit\tfreeze_base\ttools_commit\tnote\n";
+
+static int snp(char *dst, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = tx_vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= cap) return 1;
+    return 0;
+}
+
+static int refuse(const char *reason) {
+    printf("REFUSE\t%s\n", reason ? reason : "unknown");
+    return 1;
+}
+
+static int is_hex64(const char *s) {
+    if (!s) return 0;
+    int n = 0;
+    for (; s[n]; n++) {
+        char c = s[n];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return n == 64;
+}
+
+static int note_kv(const char *note, const char *key, char *out, size_t cap) {
+    size_t klen = strlen(key);
+    const char *p = note;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ';') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != ' ' && *q != '\t' && *q != ';') q++;
+        size_t tlen = (size_t)(q - p);
+        if (tlen > klen + 1 && !strncmp(p, key, klen) && p[klen] == '=') {
+            size_t vlen = tlen - klen - 1;
+            if (vlen + 1 > cap) return 0;
+            for (size_t i = 0; i < vlen; i++) out[i] = p[klen + 1 + i];
+            out[vlen] = 0;
+            return 1;
+        }
+        p = q;
+    }
+    return 0;
+}
+
+static int parse_ratio_milli(const char *s, long *out) {
+    if (!s || !*s) return 0;
+    long whole = 0, frac = 0;
+    int digits = 0, frac_digits = 0, extra_nz = 0;
+    const char *p = s;
+    while (*p >= '0' && *p <= '9') {
+        if (whole > 1000000L) return 0;
+        whole = whole * 10 + (*p - '0');
+        digits++;
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            if (frac_digits < 3) { frac = frac * 10 + (*p - '0'); frac_digits++; }
+            else if (*p != '0') extra_nz = 1;
+            digits++;
+            p++;
+        }
+    }
+    if (*p == 'x' || *p == 'X') p++;
+    if (*p != 0 || digits == 0) return 0;
+    while (frac_digits < 3) { frac *= 10; frac_digits++; }
+    long v = whole * 1000 + frac + (extra_nz ? 1 : 0);
+    if (v <= 0) return 0;
+    *out = v;
+    return 1;
+}
+
+static int read_first_line(const char *path, char *out, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = 0;
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if (ch == '\n') break;
+        if (n + 1 >= cap) { fclose(f); return -1; }
+        out[n++] = (char)ch;
+    }
+    fclose(f);
+    while (n > 0 && out[n - 1] == '\r') n--;
+    out[n] = 0;
+    return n > 0 ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    const char *in_dir = 0;
+    const char *out_path = 0;
+    const char *want_sha = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--in-dir") && i + 1 < argc) {
+            in_dir = argv[++i];
+        } else if (!strcmp(argv[i], "--out") && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (!strcmp(argv[i], "--tape-sha") && i + 1 < argc) {
+            want_sha = argv[++i];
+        } else {
+            printf("REFUSE\tusage: --in-dir <DIR> --out <PATH> [--tape-sha <HEX64>]\n");
+            return 2;
+        }
+    }
+
+    if (!in_dir || !in_dir[0] || !out_path || !out_path[0]) {
+        printf("REFUSE\tmissing --in-dir or --out\n");
+        return 2;
+    }
+    if (want_sha && !is_hex64(want_sha)) {
+        printf("REFUSE\t--tape-sha is not 64 lowercase hex\n");
+        return 2;
+    }
+
+    static char raw_rows[6][4096];
+    static char work_rows[6][4096];
+    char sha0[80];
+    char commit0[128];
+    sha0[0] = 0;
+    commit0[0] = 0;
+
+    for (int t = 0; t < 6; t++) {
+        char path[1024];
+        char msg[256];
+        if (snp(path, sizeof path, "%s/v01x-measure-%s.tsv", in_dir, TARGETS[t])) {
+            return refuse("input path too long");
+        }
+        int rr = read_first_line(path, raw_rows[t], sizeof raw_rows[t]);
+        if (rr < 0) {
+            snp(msg, sizeof msg, "%s line too long", TARGETS[t]);
+            return refuse(msg);
+        }
+        if (rr == 0) {
+            snp(msg, sizeof msg, "missing or empty file for %s", TARGETS[t]);
+            return refuse(msg);
+        }
+        if (snp(work_rows[t], sizeof work_rows[t], "%s", raw_rows[t])) {
+            return refuse("row copy truncated");
+        }
+
+        char *fields[16];
+        int nf = 0;
+        fields[nf++] = work_rows[t];
+        for (char *p = work_rows[t]; *p; p++) {
+            if (*p == '\t') {
+                *p = 0;
+                if (nf < 16) fields[nf++] = p + 1;
+                else nf++;
+            }
+        }
+        if (nf != 11) {
+            snp(msg, sizeof msg, "%s expected 11 columns got %d", TARGETS[t], nf);
+            return refuse(msg);
+        }
+        if (strcmp(fields[0], TARGETS[t]) != 0) {
+            snp(msg, sizeof msg, "%s target column mismatch: %s", TARGETS[t], fields[0]);
+            return refuse(msg);
+        }
+        if (!is_hex64(fields[1])) {
+            snp(msg, sizeof msg, "%s tape_sha256 malformed", TARGETS[t]);
+            return refuse(msg);
+        }
+        if (want_sha && strcmp(fields[1], want_sha) != 0) {
+            snp(msg, sizeof msg, "%s tape_sha256 != --tape-sha", TARGETS[t]);
+            return refuse(msg);
+        }
+        if (strcmp(fields[4], "PASS") != 0) {
+            snp(msg, sizeof msg, "%s verdict=%s", TARGETS[t], fields[4]);
+            return refuse(msg);
+        }
+        if (!fields[7][0]) {
+            snp(msg, sizeof msg, "%s empty source_commit", TARGETS[t]);
+            return refuse(msg);
+        }
+
+        if (!sha0[0]) {
+            if (snp(sha0, sizeof sha0, "%s", fields[1])) return refuse("sha copy truncated");
+            if (snp(commit0, sizeof commit0, "%s", fields[7])) return refuse("commit copy truncated");
+        } else {
+            if (strcmp(sha0, fields[1]) != 0) {
+                snp(msg, sizeof msg, "%s tape_sha256 differs between targets", TARGETS[t]);
+                return refuse(msg);
+            }
+            if (strcmp(commit0, fields[7]) != 0) {
+                snp(msg, sizeof msg, "%s source_commit differs between targets", TARGETS[t]);
+                return refuse(msg);
+            }
+        }
+
+        const char *note = fields[10];
+        char val[64];
+        long ratio = 0;
+        if (!note_kv(note, "cxsa_valid", val, sizeof val) || strcmp(val, "0") != 0) {
+            snp(msg, sizeof msg, "%s cxsa_valid invalid or missing", TARGETS[t]);
+            return refuse(msg);
+        }
+        if (!note_kv(note, "moved_bytes_eq", val, sizeof val) || strcmp(val, "1") != 0) {
+            snp(msg, sizeof msg, "%s moved_bytes_eq invalid or missing", TARGETS[t]);
+            return refuse(msg);
+        }
+        if (!note_kv(note, "fork_roots", val, sizeof val) || strcmp(val, "1") != 0) {
+            snp(msg, sizeof msg, "%s fork_roots invalid or missing", TARGETS[t]);
+            return refuse(msg);
+        }
+        if (!note_kv(note, "tape16_ratio", val, sizeof val) || !parse_ratio_milli(val, &ratio) || ratio > 15000) {
+            snp(msg, sizeof msg, "%s tape16_ratio out of bound or missing", TARGETS[t]);
+            return refuse(msg);
+        }
+        if (!note_kv(note, "warm_ratio", val, sizeof val) || !parse_ratio_milli(val, &ratio) || ratio > 1100) {
+            snp(msg, sizeof msg, "%s warm_ratio out of bound or missing", TARGETS[t]);
+            return refuse(msg);
+        }
+    }
+
+    FILE *out = fopen(out_path, "wb");
+    if (!out) return refuse("cannot open --out for writing");
+    if (fputs(HEADER, out) == EOF) { fclose(out); return refuse("write header failed"); }
+    for (int t = 0; t < 6; t++) {
+        if (fputs(raw_rows[t], out) == EOF || fputc('\n', out) == EOF) {
+            fclose(out);
+            return refuse("write row failed");
+        }
+    }
+    if (fclose(out) != 0) return refuse("close --out failed");
+
+    printf("V01X_MEASURE_MERGE\tstatus=OK\trows=6\ttape_sha=%s\n", sha0);
+    return 0;
+}
