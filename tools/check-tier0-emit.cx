@@ -290,7 +290,7 @@ static const char *cases[NCASE] = {
     "    z = (tab[4] == 0) + (1 / tab[4] < 0 ? 0 : 0);\n"
     "    return ((int)(s * 4) + z) & 255;\n}\n",
 };
-#define NREJ 29
+#define NREJ 39
 static const char *rej[NREJ][3] = {
     { "struct s { int n;\n char d[]; };\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":2\t" },
     { "struct s { int n; } __attribute__((packed));\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":1\t" },
@@ -321,6 +321,16 @@ static const char *rej[NREJ][3] = {
     { "int main(void){\n return g(1);}\n", "REJECT\tundef-callee\t", ":2\t" },
     { "typedef struct { int x; } A; typedef struct { long y; long z; } B;\nstatic A f(void) { B b; b.y = 1; b.z = 2; return b; }\nint main(void) { return f().x; }\n", "REJECT\tstruct\t", ":2\treturned value is not the declared struct type" },
     { "int main(void) {\n    unsigned long f(void);\n    return f() > 0;\n}\nunsigned long f(void) { return 1UL << 63; }\n", "REJECT\tunsupported-decl\t", ":2\tblock-scope prototype return type" }, /* the skipped prototype used to give a signed compare: wrong-accept */
+    { "int two(int a, int b) { return a + b; }\nint main(void) {\n return two(1);\n}\n", "REJECT\targ-count\t", ":3\ttwo takes 2 arguments, called with 1" }, /* argument counts were never checked: two(1) ran with a garbage second argument */
+    { "int two(int a, int b) { return a + b; }\nint main(void) {\n return two(1, 2, 3);\n}\n", "REJECT\targ-count\t", ":3\ttwo takes 2 arguments, called with 3" },
+    { "int later(int a);\nint main(void) {\n return later(1, 2);\n}\nint later(int a) { return a; }\n", "REJECT\targ-count\t", ":3\tlater takes 1 arguments, called with 2" },
+    { "struct P { int x; int y; };\nint main(void) { struct P a; a.x = 1; a.y = 2;\n return a + 1;\n}\n", "REJECT\tsyntax\t", ":3\tstruct operand of a binary operator" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint g(void) {\n return mk(1);\n}\nint main(void) { return g(); }\n", "REJECT\tstruct\t", ":4\treturn of a struct value" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint main(void) {\n struct P *q = &mk(1);\n return q->x;\n}\n", "REJECT\tunsupported-expr\t", ":4\taddress of non-lvalue" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint main(void) {\n return mk(1) == mk(1);\n}\n", "REJECT\tsyntax\t", ":4\tstruct operand of a binary operator" },
+    { "struct P { int x; int y; };\nstruct P mk(int v) { struct P p; p.x = v; p.y = v; return p; }\nint main(void) {\n int *q = &mk(1).y;\n return *q;\n}\n", "REJECT\tunsupported-expr\t", ":4\taddress of non-lvalue" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint main(void) {\n mk(1).x = 5;\n return 0;\n}\n", "REJECT\tsyntax\t", ":4\tassignment to non-lvalue" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint main(void) { struct P p = mk(3);\n p += 1;\n return 0;\n}\n", "REJECT\tunsupported-expr\t", ":4\tcompound assignment to a struct" },
 };
 
 int main(int argc, char **argv) {
@@ -544,6 +554,59 @@ int main(int argc, char **argv) {
         e = te_run(c); ok = te_has(g_out, "RC 139 139");
         extra += ok;
         tx_snprintf(b, sizeof b, "CASE\tstruct-return-recursive\t%s\twant=RC 139 139\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-sha256: cx_sha256_hex through the generated wrapper, whose helpers (unisa_rotr, unisa_sha256_block, unisa_sha256, unisa_sha256_hex) the
+       carrier copies from the header under their own names: the standard vectors for "abc" and "" and a 200-byte block run: 1 + 2 + 4 = 7, equal to
+       the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("sha.cx", "int main(void) {\n    char h[65], m[200]; int r = 0, i;\n    cx_sha256_hex(\"abc\", 3, h);\n    if (strcmp(h, \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") == 0) r += 1;\n    cx_sha256_hex(\"\", 0, h);\n    if (strcmp(h, \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\") == 0) r += 2;\n    for (i = 0; i < 200; i++) m[i] = (char)(97 + i % 26);\n    cx_sha256_hex(m, 200, h);\n    if (h[64] == 0 && strlen(h) == 64) r += 4;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 7 7");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-sha256\t%s\twant=RC 7 7\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-libc-arity: strlen, strcmp, strstr, strchr, strrchr, strcpy, memcpy and memset used to bind straight to L0 functions of another arity
+       (tx_len(s, n), tx_cmp(a, an, b, bn), mm_copy(dst, dcap, src, n), ...): the missing arguments were whatever the registers held, so results were
+       wrong or the process crashed (v0.1.20 HEAD: strlen/memcpy program returned 0 instead of 15, strcmp segfaulted).  They now go through the
+       generated header wrappers; two programs, 15 and 15 + the strcmp one 15, each equal to the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("arity1.cx", "int main(void) {\n    char a[16], b[16]; int r = 0;\n    memset(a, 65, 8); a[8] = 0;\n    memcpy(b, a, 9);\n    if (strlen(b) == 8) r += 1;\n    if (b[3] == 65) r += 2;\n    if (strchr(b, 66) == 0) r += 4;\n    if (strstr(\"hello world\", \"wor\") != 0) r += 8;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 15 15");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-libc-arity\t%s\twant=RC 15 15\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+        if (put("arity2.cx", "int main(void) {\n    int a = strcmp(\"abc\", \"abc\"), b = strcmp(\"ab\", \"abc\"), c = strcmp(\"b\", \"a\"), d = strcmp(\"abcdefgh\", \"abcdefgh\");\n    char *p = strrchr(\"a/b/c\", 47); char s[8];\n    strcpy(s, \"xyz\");\n    return (a == 0) + 2 * (b < 0) + 4 * (c > 0) + 8 * (d == 0) + 16 * (p != 0 && p[1] == 99) * 0 + (s[2] == 122) * 16;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 31 31");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-libc-arity-strcmp\t%s\twant=RC 31 31\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* arg-count-l0: a call to an L0 function with the wrong number of arguments is refused (np of l0.sig; getpid takes none, the call passes one) */
+    {
+        char c[4096]; int e, ok;
+        if (put("argl0.cx", "int main(void) {\n int p = getpid(5);\n return p != 0;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1; echo RC $?", g_repo, g_dir, path);
+        e = te_run(c); ok = te_has(g_out, "REJECT\targ-count\t") && te_has(g_out, "t0_getpid takes 0 arguments, called with 1") && te_has(g_out, "RC 3");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\targ-count-l0\t%s\twant=REJECT arg-count RC 3\t%s\n", e == 0 ? "seen" : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* char-escapes: octal escapes of 1 to 3 digits and \x hex escapes in character constants and strings ('\101' is 65, '\377' is -1, "\0431" is '#' '1'; the
+       lexer used to read only the first digit); 1+2+4+8+16 = 31, equal to the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("esc.cx", "int main(void) {\n    int r = 0;\n    if ('\\101' == 65) r += 1;\n    if (\"\\101\\x42\\0431\"[0] == 65 && \"\\101\\x42\\0431\"[1] == 66 && \"\\101\\x42\\0431\"[2] == 35 && \"\\101\\x42\\0431\"[3] == 49) r += 4;\n    if ('\\x41' == 65 && '\\7' == 7 && '\\0' == 0 && '\\12' == 10) r += 8;\n    if (\"a\\tb\"[1] == 9 && '\\\\' == 92 && '\\a' == 7) r += 16;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 29 29");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tchar-escapes\t%s\twant=RC 29 29\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+        /* '\377' is -1 where char is signed (emit only: the reference compiler reads 255, a separate bug) */
+        if (put("esc2.cx", "int main(void) {\n    return '\\377' == -1 ? 2 : 3;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; echo RC $?", g_repo, g_dir, path);
+        e = te_run(c); ok = te_has(g_out, "RC 2");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tchar-escape-signed\t%s\twant=RC 2\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
     }
     /* lib-lstat: lstat through the generated wrapper (struct stat shared with the header); directory ok, missing path -1: 1+2+4 = 7 */
     {
@@ -867,9 +930,9 @@ int main(int argc, char **argv) {
         big = e == r && ms[0] != 'U';
         tx_snprintf(b, sizeof b, "BIG\tbig300.cx\temit=%d\tref=%d\tEMIT_MS=%s\t%s\n", e, r, ms, big ? "PASS" : "FAIL");
         te_out(b);
-        tx_snprintf(b, sizeof b, "T0EMIT_SUMMARY\tcompute_pass=%d/%d reject_pass=%d/%d extra_pass=%d/43 big=%s emit_ms=%s emit_ms_max=%s emit_ms_runs=%s EMIT_BUDGET=%s\n", cp, NCASE, rp, NREJ, extra, big ? "pass" : "fail", ms, mxs, runs,
+        tx_snprintf(b, sizeof b, "T0EMIT_SUMMARY\tcompute_pass=%d/%d reject_pass=%d/%d extra_pass=%d/49 big=%s emit_ms=%s emit_ms_max=%s emit_ms_runs=%s EMIT_BUDGET=%s\n", cp, NCASE, rp, NREJ, extra, big ? "pass" : "fail", ms, mxs, runs,
                     ms[0] == 'U' ? "UNMEASURED" : ms_val(ms) <= 12.0 ? "ok" : "over");
         te_out(b);
     }
-    return (cp == NCASE && rp == NREJ && extra == 43 && big) ? 0 : 1;
+    return (cp == NCASE && rp == NREJ && extra == 49 && big) ? 0 : 1;
 }

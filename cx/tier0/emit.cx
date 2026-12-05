@@ -378,6 +378,7 @@ static int fn_get(const char *nm) {
 }
 
 /* ---- expressions ---- */
+static int t_srvc; /* the value just parsed is a struct call result or a member of one: a temporary in the caller's slot, not an lvalue that & or an assignment may name */
 static int is_var(const char *nm) {
     int i;
     for (i = E.nl - 1; i >= 0; i--) if (!e_cmp(g_l[i].name, nm)) return 1;
@@ -466,8 +467,8 @@ static int primary(void) {
             if (k > 6) { b3(&E, 0x48, 0x81, 0xC4); d32(&E, 8L * (k + k - 6)); }
             b2(&E, 0x41, 0x59); /* pop r9 */
             if (E.np >= E_MAXP) e_rej("capacity", "call patches");
-            g_p[E.np].pos = at; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].u = t_cu; g_p[E.np].na = k; g_p[E.np].dbl = anyd || (g_f[f].rty == TY_DOUBLE); E.np++;
-            E.lv = pf >= 0 && g_f[pf].rrec > 0; /* a struct result is an address (the caller's slot): member access and copies work on it like on a variable */
+            g_p[E.np].pos = at; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].u = t_cu; g_p[E.np].na = k; g_p[E.np].nargs = ai - (pf >= 0 && g_f[pf].rrec > 0 ? 1 : 0); g_p[E.np].dbl = anyd || (g_f[f].rty == TY_DOUBLE); E.np++;
+            t_srvc = pf >= 0 && g_f[pf].rrec > 0; E.lv = t_srvc; /* a struct result is an address (the caller's slot): member access and copies work on it like on a variable */
             return g_f[f].rty == TY_DOUBLE ? TY_DOUBLE : (pf >= 0 && g_f[pf].rrec > 0 ? g_f[pf].rrec : 0);
         }
         E.ts -= 0;
@@ -502,7 +503,7 @@ static int primary(void) {
                 int f = find_f(nm);
                 b2(&E, 0x48, 0xB8); d32(&E, 0); d32(&E, 0);
                 if (E.np >= E_MAXP) e_rej("capacity", "call patches");
-                g_p[E.np].pos = E.cn - 8; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].u = t_cu; g_p[E.np].na = -1; g_p[E.np].dbl = 0; E.np++;
+                g_p[E.np].pos = E.cn - 8; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].u = t_cu; g_p[E.np].na = -1; g_p[E.np].nargs = 0; g_p[E.np].dbl = 0; E.np++;
                 E.lv = 0; return TY_LONG;
             }
             if (!e_cmp(nm, "stdin") || !e_cmp(nm, "stdout") || !e_cmp(nm, "stderr")) { /* the prelude's stream pointers: (FILE *)((1 << 62) + 0|1|2), the value the L0 stdio functions test */
@@ -518,12 +519,15 @@ static int primary(void) {
     e_rej("syntax", "expected expression");
     return 0;
 }
+/* t_srvc: the value just parsed is a struct call result or a member of one: a temporary in the caller's slot, not an lvalue that & or an assignment may name */
+
 static int postfix(void) {
-    int t = primary();
+    int t, srv;
+    t_srvc = 0; t = primary(); srv = t_srvc; t_srvc = 0;
     for (;;) {
         if (lex_is_p(&E, "[")) {
             int e;
-            t = rval(t); push(&E); lex_nx(&E); { int it = rval(expr()); if (ty_isdbl(it)) e_rej("float", "double array subscript"); } lex_need(&E, "]");
+            t = rval(t); push(&E); lex_nx(&E); { int it = rval(expr()); if (ty_isdbl(it)) e_rej("float", "double array subscript"); if (ty_isrec(it)) e_rej("syntax", "struct as an array subscript"); } lex_need(&E, "]"); srv = 0;
             if (!ty_isptr(t)) e_rej("unsupported-expr", "subscript of non-pointer");
             e = pstride(t);
             mov_rcx_rax(&E); if (e != 1) imul_rcx_imm(&E, e);
@@ -532,7 +536,7 @@ static int postfix(void) {
             if (ty_kind(t) == TK_ARR) { t_arrsz = ty_size(t); t = tptr(ty_base(t)); E.lv = 0; } /* a row decays to its first element's address */
         } else if (lex_is_p(&E, "++") || lex_is_p(&E, "--")) {
             int up = lex_is_p(&E, "++"); long d;
-            if (!E.lv) e_rej("syntax", "postfix on non-lvalue");
+            if (!E.lv || srv || ty_isrec(t)) e_rej("syntax", "postfix on non-lvalue");
             if (ty_isdbl(t)) e_rej("float", "++ or -- on a double");
             lex_nx(&E); d = ty_isptr(t) ? pstride(t) : 1;
             mov_rcx_rax(&E);
@@ -553,7 +557,7 @@ static int postfix(void) {
         }
         else if (lex_is_p(&E, ".") || lex_is_p(&E, "->")) {
             int arrow = lex_is_p(&E, "->"), ft; long off = 0; char mn[64];
-            if (arrow) { t = rval(t); if (!ty_isptr(t) || !ty_isrec(ty_deref(t))) e_rej("syntax", "-> on a non-struct pointer"); t = ty_deref(t); }
+            if (arrow) { t = rval(t); srv = 0; if (!ty_isptr(t) || !ty_isrec(ty_deref(t))) e_rej("syntax", "-> on a non-struct pointer"); t = ty_deref(t); }
             else if (!ty_isrec(t) || !E.lv) e_rej("syntax", ". on a non-struct");
             lex_nx(&E);
             if (E.tk != 'i') e_rej("syntax", "expected member name");
@@ -563,7 +567,7 @@ static int postfix(void) {
             add_rax_imm(&E, off); t_arrsz = -1;
             if (ty_kind(ft) == TK_ARR) { t = tptr(ty_base(ft)); E.lv = 0; t_arrsz = ty_size(ft); } else { t = ft; E.lv = 1; }
         }
-        else return t;
+        else { t_srvc = srv; return t; }
     }
 }
 static int unary_(void);
@@ -577,11 +581,12 @@ static int unary_(void) {
     if (E.tk != 'p') return postfix(); /* every prefix form and the cast start with punctuation */
     if (lex_is_p(&E, "-")) {
         int ut; lex_nx(&E); ut = rval(unary());
+        if (ty_isrec(ut)) e_rej("syntax", "unary minus on a struct");
         if (ty_isdbl(ut)) { b2(&E, 0x48, 0xB9); d32(&E, 0); d32(&E, 0x80000000L); b3(&E, 0x48, 0x31, 0xC8); return TY_DOUBLE; } /* flip the sign bit */
         b3(&E, 0x48, 0xF7, 0xD8); return ut == TY_ULONG ? TY_ULONG : 0;
     }
     if (lex_is_p(&E, "+")) { lex_nx(&E); return rval(unary()); }
-    if (lex_is_p(&E, "~")) { int ut; lex_nx(&E); ut = rval(unary()); if (ty_isdbl(ut)) e_rej("float", "~ on a double"); b3(&E, 0x48, 0xF7, 0xD0); return ut == TY_ULONG ? TY_ULONG : 0; }
+    if (lex_is_p(&E, "~")) { int ut; lex_nx(&E); ut = rval(unary()); if (ty_isrec(ut)) e_rej("syntax", "~ on a struct"); if (ty_isdbl(ut)) e_rej("float", "~ on a double"); b3(&E, 0x48, 0xF7, 0xD0); return ut == TY_ULONG ? TY_ULONG : 0; }
     if (lex_is_p(&E, "!")) { lex_nx(&E); truth(rval(unary())); b3(&E, 0x48, 0x85, 0xC0); b3(&E, 0x0F, 0x94, 0xC0); b4(&E, 0x48, 0x0F, 0xB6, 0xC0); return TY_INT; }
     if (lex_is_p(&E, "*")) {
         int t; lex_nx(&E); t = rval(unary());
@@ -589,10 +594,10 @@ static int unary_(void) {
         if (!ty_isptr(t)) e_rej("syntax", "deref of non-pointer");
         E.lv = 1; return ty_deref(t);
     }
-    if (lex_is_p(&E, "&")) { int t; lex_nx(&E); t = unary(); if (!E.lv) e_rej("unsupported-expr", "address of non-lvalue"); E.lv = 0; return tptr(t); }
+    if (lex_is_p(&E, "&")) { int t; lex_nx(&E); t = unary(); if (!E.lv || t_srvc) e_rej("unsupported-expr", "address of non-lvalue"); E.lv = 0; return tptr(t); }
     if (lex_is_p(&E, "++") || lex_is_p(&E, "--")) {
         int up = lex_is_p(&E, "++"), t; long d;
-        lex_nx(&E); t = unary(); if (!E.lv) e_rej("syntax", "prefix on non-lvalue");
+        lex_nx(&E); t = unary(); if (!E.lv || t_srvc || ty_isrec(t)) e_rej("syntax", "prefix on non-lvalue");
         if (ty_isdbl(t)) e_rej("float", "++ or -- on a double");
         d = ty_isptr(t) ? pstride(t) : 1;
         mov_rcx_rax(&E);
@@ -639,6 +644,7 @@ static void d_from_rcx(int t) { /* xmm1 = the value in rcx */
  * becomes 0 only when it equals zero (+0.0 and -0.0), so -0.0 is false and NaN is true:
  * movq xmm0, rax; xorpd xmm1, xmm1; ucomisd xmm0, xmm1; setne al; setp cl; or al, cl; movzx eax, al */
 static void truth(int t) {
+    if (ty_isrec(t)) e_rej("syntax", "struct used as a condition");
     static const unsigned char x[] = { 0x66, 0x48, 0x0F, 0x6E, 0xC0, 0x66, 0x0F, 0x57, 0xC9, 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x95, 0xC0, 0x0F, 0x9A, 0xC1, 0x08, 0xC8, 0x0F, 0xB6, 0xC0 };
     if (ty_isdbl(t)) bn(x, 24);
 }
@@ -746,6 +752,7 @@ static int binary(int minp) {
         } else {
             int rt, res;
             push(&E); rt = rval(binary(p + 1)); mov_rcx_rax(&E); pop_rax(&E);
+            if (ty_isrec(t) || ty_isrec(rt)) e_rej("syntax", "struct operand of a binary operator");
             binop(op, t, rt, &res);
             if (res == TY_LONG && (t == TY_ULONG || rt == TY_ULONG)) res = TY_ULONG; /* unsigned long arithmetic stays unsigned long */
             if ((op[0] == '<' && op[1] == '<') || (op[0] == '>' && op[1] == '>')) res = t == TY_ULONG ? TY_ULONG : TY_LONG; /* a shift has the type of its left operand alone (the count has no effect) */
@@ -770,14 +777,14 @@ static int assign(void) {
     int t = cond();
     if (E.tk == 'p' && E.tp[tx_len(E.tp, 4) - 1] == '=' && !lex_is_p(&E, "==") && !lex_is_p(&E, "!=") && !lex_is_p(&E, "<=") && !lex_is_p(&E, ">=")) {
         char op[4]; int n = (int)tx_len(E.tp, 4);
-        if (!E.lv) e_rej("syntax", "assignment to non-lvalue");
+        if (!E.lv || t_srvc) e_rej("syntax", "assignment to non-lvalue");
         tx_snprintf(op, 4, "%s", E.tp); op[n - 1] = 0;
         lex_nx(&E);
         push(&E);
         if (op[0]) {
             int rt, res;
             if (ty_isrec(t)) e_rej("unsupported-expr", "compound assignment to a struct");
-            load(t); push(&E); rt = rval(assign()); mov_rcx_rax(&E); pop_rax(&E); binop(op, t, rt, &res); conv_rax(res, t);
+            load(t); push(&E); rt = rval(assign()); if (ty_isrec(rt)) e_rej("syntax", "struct operand of a compound assignment"); mov_rcx_rax(&E); pop_rax(&E); binop(op, t, rt, &res); conv_rax(res, t);
         } else { int rt = rval(assign()); if (ty_isrec(t) != ty_isrec(rt) || (ty_isrec(t) && ty_size(t) != ty_size(rt))) e_rej("syntax", "struct assignment type mismatch"); conv_rax(rt, t); }
         pop_rcx(&E); assign_to(t); E.lv = 0;
     }
@@ -1058,7 +1065,7 @@ static void stmt(void) {
             b3(&E, 0x48, 0x8B, 0x8D); d32(&E, -8); copy_blk(&E, ty_size(t_curret));
             lex_need(&E, ";"); b2(&E, 0xC9, 0xC3); return;
         }
-        if (!lex_is_p(&E, ";")) { int rt_ = rval(expr()); conv_rax(rt_, t_curret);
+        if (!lex_is_p(&E, ";")) { int rt_ = rval(expr()); if (ty_isrec(rt_)) e_rej("struct", "return of a struct value from a function that does not return a struct"); conv_rax(rt_, t_curret);
             if (!ty_isdbl(t_curret) && !ty_isptr(t_curret) && !ty_isrec(t_curret) && ty_size(t_curret) > 0 && ty_size(t_curret) < 8) ext_w(&E, ty_size(t_curret), !ty_unsigned(t_curret)); /* the value narrows to the return type */ } else b3(&E, 0x48, 0x31, 0xC0);
         lex_need(&E, ";"); b2(&E, 0xC9, 0xC3); return;
     }
@@ -1805,9 +1812,10 @@ static void t_patch(int i) {
     }
 }
 /* patch call site I to its callee; a call with more than 6 arguments to an L0 callee goes through a stub of its own that copies arguments 7.. */
-static char t_isl0[E_MAXF]; static unsigned char t_l0va[E_MAXF];
+static char t_isl0[E_MAXF]; static unsigned char t_l0va[E_MAXF], t_l0np[E_MAXF];
 static int t_nbig, t_bigf[256], t_bigk[256]; static long t_bigoff[256];
 static void t_site(int i) {
+    if (g_p[i].na >= 0 && ((t_isl0[g_p[i].fn] && !t_l0va[g_p[i].fn] && g_p[i].nargs != t_l0np[g_p[i].fn]) || (g_f[g_p[i].fn].np >= 0 && g_p[i].nargs != g_f[g_p[i].fn].np - (g_f[g_p[i].fn].rrec > 0 ? 1 : 0)))) { char w[96]; E.tline = g_p[i].line; t_cu = g_p[i].u; tx_snprintf(w, sizeof w, "%s takes %d arguments, called with %d", g_f[g_p[i].fn].name, t_isl0[g_p[i].fn] ? (int)t_l0np[g_p[i].fn] : g_f[g_p[i].fn].np - (g_f[g_p[i].fn].rrec > 0 ? 1 : 0), g_p[i].nargs); e_rej("arg-count", w); }
     int f = g_p[i].fn, k = g_p[i].na, j;
     if (k > 6 && t_isl0[f]) {
         for (j = 0; j < t_nbig; j++) if (t_bigf[j] == f && t_bigk[j] == k) break;
@@ -1862,7 +1870,7 @@ static void t_parse(void *ud) {
                 if (g_p[i].dbl) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("float", "double argument or result of a native callee (SysV xmm not implemented)"); }
                 if (g_f[f].rrec > 0) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("struct", "struct return by value from a native callee"); }
                 if (t_nstub >= E_MAXF) e_rej("capacity", "l0 stubs");
-                g_f[f].off = l_stub(0, va, 0); t_isl0[f] = 1; t_l0va[f] = (unsigned char)va; t_stubf[t_nstub] = f; t_stubat[t_nstub] = l_imm; t_nstub++;
+                g_f[f].off = l_stub(0, va, 0); t_isl0[f] = 1; t_l0va[f] = (unsigned char)va; t_l0np[f] = (unsigned char)(np > 255 ? 255 : np); t_stubf[t_nstub] = f; t_stubat[t_nstub] = l_imm; t_nstub++;
             }
         }
         if (g_f[f].off < 0) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("undef-callee", g_f[f].name); }
