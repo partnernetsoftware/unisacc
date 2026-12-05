@@ -163,7 +163,7 @@ static int is_tyw(void) {
     if (E.tk != 'i') return 0;
     for (i = 0; tw[i]; i++) if (e_eq(E.s + E.ts, E.tl, tw[i])) return 1;
     if (td_find() >= 0) return 3;
-    if (E.tl >= 4 && (E.s[E.ts + E.tl - 2] == '_' && E.s[E.ts + E.tl - 1] == 't' || e_eq(E.s + E.ts, E.tl, "FILE"))) { int k = t_prel(E.s + E.ts, E.tl); if (k >= 0 && t_prk[k] == 0) return 2; }
+    if (E.tl >= 4 && (E.s[E.ts + E.tl - 2] == '_' && E.s[E.ts + E.tl - 1] == 't' || e_eq(E.s + E.ts, E.tl, "FILE") || e_eq(E.s + E.ts, E.tl, "va_list"))) { int k = t_prel(E.s + E.ts, E.tl); if (k >= 0 && t_prk[k] == 0) return 2; }
     { /* a name that can start a declaration (followed by `*`, `)` or another name) may be a typedef of a used library module;
          `f(`, `x =`, `p.m` and the like cannot, so they never trigger reading module sources */
         long q = E.ts + E.tl; char nc;
@@ -370,7 +370,7 @@ static int fn_get(const char *nm) {
     int i = find_f(nm); unsigned h;
     if (i >= 0) return i;
     if (E.nf >= E_MAXF) e_rej("capacity", "functions");
-    tx_snprintf(g_f[E.nf].name, 64, "%s", nm); g_f[E.nf].off = -1; g_f[E.nf].line = E.tline; g_f[E.nf].rty = 0; g_f[E.nf].rrec = 0; g_f[E.nf].np = -1;
+    tx_snprintf(g_f[E.nf].name, 64, "%s", nm); g_f[E.nf].off = -1; g_f[E.nf].line = E.tline; g_f[E.nf].rty = 0; g_f[E.nf].rrec = 0; g_f[E.nf].np = -1; g_f[E.nf].va = 0;
     h = e_hash(nm) & 8191;
     while (g_fh[h]) h = (h + 1) & 8191;
     g_fh[h] = E.nf + 1;
@@ -393,6 +393,7 @@ static int expr(void) { /* comma operator: operands run left to right, the last 
     return rval(t); /* the value of a comma expression is an rvalue: (a, b) = 9 and (a, b)++ are not lvalues */
 }
 static int unary(void);
+static long t_va_save; static int t_va_fix;
 static long t_arrsz = -1; /* sizeof of the last array-typed primary or member (decayed to a pointer), -1 none */
 static long t_nprim; /* primaries parsed so far (a parenthesised lone primary keeps t_arrsz) */
 
@@ -405,6 +406,31 @@ static int primary(void) {
     if (E.tk == 'i') {
         char nm[64]; int i;
         bad_kw();
+        if (lex_is_id(&E, "va_start")) {
+            long voff; int at;
+            if (!t_va_save) e_rej("syntax", "va_start outside variadic function");
+            lex_nx(&E); lex_need(&E, "(");
+            at = unary(); if (!E.lv) e_rej("syntax", "va_start target must be lvalue");
+            push(&E); lex_need(&E, ",");
+            if (E.tk != 'i') e_rej("syntax", "va_start expects parameter name");
+            lex_nx(&E); lex_need(&E, ")");
+            E.frame += 24; voff = -E.frame;
+            /* struct __va_list_tag { u32 gp_offset, fp_offset; void *overflow_arg_area, *reg_save_area; } */
+            b2(&E, 0x48, 0xB8); d32(&E, (long)(t_va_fix < 6 ? t_va_fix * 8 : 48)); d32(&E, 48);
+            b3(&E, 0x48, 0x89, 0x85); d32(&E, voff);
+            b3(&E, 0x48, 0x8D, 0x85); d32(&E, 16L + (t_va_fix > 6 ? 8L * (t_va_fix - 6) : 0));
+            b3(&E, 0x48, 0x89, 0x85); d32(&E, voff + 8);
+            b3(&E, 0x48, 0x8D, 0x85); d32(&E, t_va_save);
+            b3(&E, 0x48, 0x89, 0x85); d32(&E, voff + 16);
+            b3(&E, 0x48, 0x8D, 0x85); d32(&E, voff);
+            pop_rcx(&E); assign_to(at);
+            E.lv = 0; return 0;
+        }
+        if (lex_is_id(&E, "va_end")) {
+            lex_nx(&E); lex_need(&E, "(");
+            (void)rval(assign()); lex_need(&E, ")");
+            E.lv = 0; return 0;
+        }
         if (lex_is_id(&E, "sizeof")) {
             int sz, t;
             lex_nx(&E);
@@ -1382,14 +1408,15 @@ static void top(void) {
         if (!fpd && lex_is_p(&E, "(")) {
             int np = 0, f; long fs;
             if (ty_isrec(t) && (ty_size(t) < 1 || ty_size(t) > 4096)) e_rej("struct", "struct return by value of an unsupported size");
-            lex_nx(&E); E.nl = 0; E.frame = 0;
+            int is_va = 0;
+            lex_nx(&E); E.nl = 0; E.frame = 0; t_va_save = 0; t_va_fix = 0;
             if (ty_isrec(t)) { /* hidden first parameter: the address of the caller's result slot (SysV hidden-pointer convention, for every size) */
                 E.frame = 8; g_l[0].name[0] = 0; g_l[0].off = -8; g_l[0].ty = 0; g_l[0].arr = 0; E.nl = 1; np = 1;
             }
             if (lex_is_id(&E, "void")) { long st = E.ts; int sl = E.tline; lex_nx(&E); if (!lex_is_p(&E, ")")) { E.p = st; E.line = sl; lex_nx(&E); } }
             while (!lex_is_p(&E, ")")) {
                 int pt;
-                if (lex_is_p(&E, ".")) e_rej("unsupported-decl", "varargs");
+                if (lex_is_p(&E, ".")) { lex_nx(&E); lex_need(&E, "."); lex_need(&E, "."); is_va = 1; break; }
                 pt = base_ty(0);
                 if (ty_isrec(pt) && !lex_is_p(&E, "*") && (ty_size(pt) < 1 || ty_size(pt) > 16)) e_rej("struct", "struct parameter by value larger than 16 bytes");
                 while (lex_is_p(&E, "*")) { pt = tptr(pt); star_nx(); }
@@ -1411,7 +1438,7 @@ static void top(void) {
                 if (anyd2) for (j = 0; j < E.np; j++) if (g_p[j].fn == f) { E.tline = g_p[j].line; t_cu = g_p[j].u; e_rej("float", "call of a function with double in its signature before its declaration"); }
                 if (ty_isrec(t)) for (j = 0; j < E.np; j++) if (g_p[j].fn == f) { E.tline = g_p[j].line; t_cu = g_p[j].u; e_rej("struct", "call of a struct-returning function before its declaration"); }
                 g_f[f].rrec = ty_isrec(t) ? t : 0;
-                g_f[f].rty = ty_isdbl(t) ? TY_DOUBLE : t; g_f[f].np = E.nl; for (j = 0; j < 32 && j < E.nl; j++) g_f[f].pty[j] = g_l[j].ty; }
+                g_f[f].rty = ty_isdbl(t) ? TY_DOUBLE : t; g_f[f].np = E.nl; g_f[f].va = is_va; for (j = 0; j < 32 && j < E.nl; j++) g_f[f].pty[j] = g_l[j].ty; }
             t_curret = t;
             if (lex_is_p(&E, ";")) { lex_nx(&E); continue; }
             if (g_f[f].off >= 0) e_rej("dup-def", nm);
@@ -1424,6 +1451,10 @@ static void top(void) {
                     if (s < 6) { b3(&E, pr[s][0], pr[s][1], pr[s][2]); d32(&E, o); continue; }
                     b3(&E, 0x48, 0x8B, 0x85); d32(&E, 16L + 8L * (s - 6)); b3(&E, 0x48, 0x89, 0x85); d32(&E, o); /* SysV stack arg */
                 }
+            }
+            if (is_va) {
+                E.frame += 48; t_va_save = -E.frame; t_va_fix = s;
+                for (j = 0; j < 6; j++) { b3(&E, pr[j][0], pr[j][1], pr[j][2]); d32(&E, t_va_save + 8L * j); }
             } }
             if (!lex_is_p(&E, "{")) e_rej("syntax", "expected function body");
             t_nlb = 0; t_ngf = 0;
@@ -1863,7 +1894,7 @@ static void t_patch(int i) {
 static char t_isl0[E_MAXF]; static unsigned char t_l0va[E_MAXF], t_l0np[E_MAXF];
 static int t_nbig, t_bigf[256], t_bigk[256]; static long t_bigoff[256];
 static void t_site(int i) {
-    if (g_p[i].na >= 0 && ((t_isl0[g_p[i].fn] && !t_l0va[g_p[i].fn] && g_p[i].nargs != t_l0np[g_p[i].fn]) || (g_f[g_p[i].fn].np >= 0 && g_p[i].nargs != g_f[g_p[i].fn].np - (g_f[g_p[i].fn].rrec > 0 ? 1 : 0)))) { char w[96]; E.tline = g_p[i].line; t_cu = g_p[i].u; tx_snprintf(w, sizeof w, "%s takes %d arguments, called with %d", g_f[g_p[i].fn].name, t_isl0[g_p[i].fn] ? (int)t_l0np[g_p[i].fn] : g_f[g_p[i].fn].np - (g_f[g_p[i].fn].rrec > 0 ? 1 : 0), g_p[i].nargs); e_rej("arg-count", w); }
+    if (g_p[i].na >= 0 && ((t_isl0[g_p[i].fn] && !t_l0va[g_p[i].fn] && g_p[i].nargs != t_l0np[g_p[i].fn]) || (g_f[g_p[i].fn].np >= 0 && (g_f[g_p[i].fn].va ? g_p[i].nargs < g_f[g_p[i].fn].np - (g_f[g_p[i].fn].rrec > 0 ? 1 : 0) : g_p[i].nargs != g_f[g_p[i].fn].np - (g_f[g_p[i].fn].rrec > 0 ? 1 : 0))))) { char w[96]; E.tline = g_p[i].line; t_cu = g_p[i].u; tx_snprintf(w, sizeof w, "%s takes %d arguments, called with %d", g_f[g_p[i].fn].name, t_isl0[g_p[i].fn] ? (int)t_l0np[g_p[i].fn] : g_f[g_p[i].fn].np - (g_f[g_p[i].fn].rrec > 0 ? 1 : 0), g_p[i].nargs); e_rej("arg-count", w); }
     int f = g_p[i].fn, k = g_p[i].na, j;
     if (k > 6 && t_isl0[f]) {
         for (j = 0; j < t_nbig; j++) if (t_bigf[j] == f && t_bigk[j] == k) break;
