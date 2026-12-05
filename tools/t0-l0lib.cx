@@ -115,6 +115,85 @@ static int wrap_one(const unsigned char *h, long n, const char *name, int helper
     }
     return 1;
 }
+/* ---- target conditionals: the carrier is lnx/x86_64 only, and the compiler's use scan marks header names by token even inside an inactive
+ * #ifdef branch (a Windows branch that mentions _cx_slurp or ferror marks them), so the copies drop the branches the target never takes.
+ * Known: _WIN32 = 0, __APPLE__ = 0, __x86_64__ = 1.  A condition with any other name stays in the text untouched. */
+static int cnd_name(const char *s, long n) {
+    if (n == 6 && !memcmp(s, "_WIN32", 6)) return 0;
+    if (n == 9 && !memcmp(s, "__APPLE__", 9)) return 0;
+    if (n == 10 && !memcmp(s, "__x86_64__", 10)) return 1;
+    return -1;
+}
+/* value of the condition text s[0..n) of #if/#elif (terms `defined(X)`, `defined X`, `!defined(X)` joined by ||) or of the name for #ifdef/#ifndef (isdef);
+ * 0 false, 1 true, -1 unknown */
+static int cnd_eval(const char *s, long n, int isdef) {
+    long i = 0; int anyunk = 0, anytrue = 0;
+    while (i < n) {
+        long a, b; int neg = 0, v;
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '|')) i++;
+        if (i >= n) break;
+        if (s[i] == '!') { neg = 1; i++; }
+        if (!isdef) {
+            if (i + 7 > n || memcmp(s + i, "defined", 7)) return -1;
+            i += 7; while (i < n && (s[i] == ' ' || s[i] == '(')) i++;
+        }
+        a = i; while (i < n && is_idc(s[i])) i++; b = i;
+        while (i < n && (s[i] == ' ' || s[i] == ')' || s[i] == '\t')) i++;
+        if (b == a) return -1;
+        v = cnd_name(s + a, b - a); if (v < 0) { anyunk = 1; continue; }
+        if (neg) v = !v;
+        if (v) anytrue = 1;
+    }
+    if (anytrue) return 1;
+    return anyunk ? -1 : 0;
+}
+/* in-place: IN[0..*N) -> same buffer with the known branches resolved; 0 ok, 2 unbalanced or an unresolvable #elif */
+static int strip_conds(char *o, long *n) {
+    long i = 0, q = 0, len = *n; int sp = 0, on = 1;
+    struct { int known, taken, on, parent; } st[16];
+    char *w = malloc((size_t)len + 1);
+    while (i < len) {
+        long ls = i, le = i, k; int emit = 1;
+        while (le < len && o[le] != '\n') le++;
+        i = le < len ? le + 1 : le;
+        k = ls; while (k < le && (o[k] == ' ' || o[k] == '\t')) k++;
+        if (k < le && o[k] == '#') {
+            long wd; int isif = 0, isifdef = 0, isifndef = 0, iselif = 0, iselse = 0, isend = 0;
+            k++; while (k < le && (o[k] == ' ' || o[k] == '\t')) k++;
+            wd = k; while (k < le && is_idc(o[k])) k++;
+            if (k - wd == 2 && !memcmp(o + wd, "if", 2)) isif = 1;
+            else if (k - wd == 5 && !memcmp(o + wd, "ifdef", 5)) isifdef = 1;
+            else if (k - wd == 6 && !memcmp(o + wd, "ifndef", 6)) isifndef = 1;
+            else if (k - wd == 4 && !memcmp(o + wd, "elif", 4)) iselif = 1;
+            else if (k - wd == 4 && !memcmp(o + wd, "else", 4)) iselse = 1;
+            else if (k - wd == 5 && !memcmp(o + wd, "endif", 5)) isend = 1;
+            if (isif || isifdef || isifndef) {
+                int v = cnd_eval(o + k, le - k, !isif);
+                if (sp >= 16) { free(w); return 2; }
+                st[sp].parent = on;
+                if (v < 0) { st[sp].known = 0; st[sp].taken = 0; st[sp].on = 1; emit = on; }
+                else { if (isifndef) v = !v; st[sp].known = 1; st[sp].taken = v; st[sp].on = v; on = on && v; emit = 0; }
+                sp++;
+            } else if (iselif || iselse) {
+                if (sp == 0) { free(w); return 2; }
+                if (!st[sp - 1].known) emit = on;
+                else {
+                    int v = iselse ? 1 : cnd_eval(o + k, le - k, 0);
+                    if (v < 0) { free(w); return 2; }
+                    v = st[sp - 1].taken ? 0 : v; st[sp - 1].taken = st[sp - 1].taken || v; st[sp - 1].on = v;
+                    on = st[sp - 1].parent && v; emit = 0;
+                }
+            } else if (isend) {
+                if (sp == 0) { free(w); return 2; }
+                emit = !st[sp - 1].known ? on : 0; on = st[sp - 1].parent; sp--;
+            } else emit = on;
+        } else emit = on;
+        if (emit) { mm_copy(w + q, len + 1 - q, o + ls, i - ls); q += i - ls; }
+    }
+    if (sp) { free(w); return 2; }
+    mm_copy(o, len, w, q); *n = q; free(w);
+    return 0;
+}
 /* every name of the table, in table order; *OUT is malloc'd (caller frees).  A listed name that the header does not define is an error. */
 static int wrap_all(const char *hdr, const char *table, char **out, long *on) {
     unsigned char *h = 0, *t = 0; int64_t hn = 0, tn = 0; long i = 0, ol = 0; char *o; int bad = 0;
@@ -138,6 +217,7 @@ static int wrap_all(const char *hdr, const char *table, char **out, long *on) {
     }
     free(h); free(t);
     if (bad) { free(o); return 2; }
+    if (strip_conds(o, &ol)) { fprintf(stderr, "t0-l0lib: wrapper text has an unbalanced or unresolvable conditional\n"); free(o); return 2; }
     if (nh) { /* rename each helper token (whole identifier) to t0h_NAME in every emitted text: the carrier's use scan marks header names by token, and a marked
                  _unisa_fd or _u_st_slot makes the header drop the stream-flush function the carrier needs, so the copies carry their own names */
         char *o2 = malloc(1 << 17); long q = 0, j = 0;
