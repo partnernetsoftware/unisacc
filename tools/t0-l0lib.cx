@@ -24,9 +24,12 @@ static long long ns(void) { return (long long)sy_mono_ns(); }
  * Prints MAP_BIND_MS=<read+map+relocate+init ms> on stderr and T0_CALL rc=N. lnx/x86_64 only. */
 
 #define PW 4096
-#define NOBJ 5
+#define NBASE 5
+#define NOBJ 21 /* base objects plus up to 16 on-demand module objects (exec/facts/tier0-l0mods.tsv) */
+static int g_nobj = NBASE;
 static const char *onames[NOBJ] = { "carrier", "pg", "io", "bytes", "text" };
 static const char *osrc[NOBJ] = { 0, 0, "cx/sys/io.cx", "cx/mem/bytes.cx", "cx/text/text.cx" };
+static char *omod[NOBJ]; /* the module name of an on-demand object (the l0.mods key) */
 
 typedef struct { unsigned char id[16]; unsigned short type, mach; unsigned ver; unsigned long entry, phoff, shoff; unsigned flags; unsigned short ehsz, phes, phn, shes, shn, shstr; } eh_t;
 typedef struct { unsigned name, type; unsigned long flags, addr, off, size; unsigned link, info; unsigned long align, ent; } sh_t;
@@ -53,7 +56,7 @@ static int run_sh(const char *cmd, const char *plain) {
 static char *srcs[NOBJ]; static long srcn[NOBJ];
 static int sig_of(const char *name, int *np, int *va) {
     long nl = (long)strlen(name);
-    for (int i = 0; i < NOBJ; i++) {
+    for (int i = 0; i < g_nobj; i++) {
         const char *b = srcs[i]; long n = srcn[i];
         if (!b) continue;
         for (long p = 0; p + nl < n; p++) {
@@ -296,7 +299,31 @@ static int build(const char *dir) {
     int bad = 0;
     tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -b lnx/x86_64 -funit -DRT_UNIT %s/carrier.c -o %s/carrier.o", dir, dir); bad += !!run_sh(c, "1");   /* plain: exports the -funit entries (no SysV shims), the convention io/bytes/text and the tier0 trampolines use */
     tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -b lnx/x86_64 -funit -DRT_EXTERN %s/pg.c -o %s/pg.o", dir, dir); bad += !!run_sh(c, 0);
-    for (int i = 2; i < NOBJ; i++) {
+    /* on-demand library modules (exec/facts/tier0-l0mods.tsv: MODULE TAB PATH): each is compiled to its own object m_MODULE.o; cx/tier0/l0bind.cx loads
+     * only the ones a program uses (plus the closure written to l0.mods below), so the base objects and the bind cost of other programs are unchanged */
+    {
+        const char *tp = sy_env("T0_L0_MODS") && sy_env("T0_L0_MODS")[0] ? sy_env("T0_L0_MODS") : "exec/facts/tier0-l0mods.tsv";
+        unsigned char *tb = 0; int64_t tn = 0;
+        if (!sy_read_file(tp, &tb, &tn, 1 << 20)) {
+            long ti = 0;
+            while (ti < tn) {
+                long e = ti; while (e < tn && tb[e] != '\n') e++;
+                if (tb[ti] != '#' && e > ti) {
+                    long tab = ti; while (tab < e && tb[tab] != '\t') tab++;
+                    if (tab < e && g_nobj < NOBJ && tab - ti < 40 && e - tab - 1 < 200) {
+                        char *nm = malloc(64), *sp = malloc(256); long k;
+                        mm_copy(nm, 64, "m_", 2); mm_copy(nm + 2, 62, tb + ti, tab - ti); nm[2 + tab - ti] = 0;
+                        for (k = 0; nm[k]; k++) if (nm[k] == '.') nm[k] = '_'; /* the object file name keeps the module name; '.' would clash with the extension */
+                        mm_copy(sp, 256, tb + tab + 1, e - tab - 1); sp[e - tab - 1] = 0;
+                        { char *mn = malloc(48); mm_copy(mn, 48, tb + ti, tab - ti); mn[tab - ti] = 0; omod[g_nobj] = mn; } onames[g_nobj] = nm; osrc[g_nobj] = sp; g_nobj++;
+                    }
+                }
+                ti = e + 1;
+            }
+            free(tb);
+        }
+    }
+    for (int i = 2; i < g_nobj; i++) {
         tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -funit -b lnx/x86_64 -DRT_EXTERN %s -o %s/%s.o", osrc[i], dir, onames[i]);
         bad += !!run_sh(c, "1");
     }
@@ -305,7 +332,7 @@ static int build(const char *dir) {
     tx_snprintf(p, sizeof p, "%s/l0.sym", dir);
     FILE *f = fopen(p, "w"); if (!f) return 2;
     long ng = 0;
-    for (int i = 0; i < NOBJ; i++) {
+    for (int i = 0; i < g_nobj; i++) {
         tx_snprintf(c, sizeof c, "%s/%s.o", dir, onames[i]);
         int64_t n = 0; unsigned char *b;
         if (sy_read_file(c, &b, &n, 1 << 26)) return 2;
@@ -318,7 +345,7 @@ static int build(const char *dir) {
     }
     fclose(f);
     {
-        for (int i = 0; i < NOBJ; i++) {
+        for (int i = 0; i < g_nobj; i++) {
             char cp[PW]; tx_snprintf(cp, sizeof cp, "%s/carrier.c", dir);
             const char *sp = i == 0 ? cp : i == 1 ? "cx/sys/lnx-x86_64.c" : osrc[i]; int64_t n = 0; unsigned char *b = 0;
             if (sp && !sy_read_file(sp, &b, &n, 1 << 24)) { srcs[i] = (char *)b; srcn[i] = (long)n; }
@@ -326,7 +353,7 @@ static int build(const char *dir) {
         tx_snprintf(p, sizeof p, "%s/l0.sig", dir);
         FILE *g = fopen(p, "w"); if (!g) return 2;
         long nsig = 0, nva = 0;
-        for (int i = 0; i < NOBJ; i++) {
+        for (int i = 0; i < g_nobj; i++) {
             tx_snprintf(c, sizeof c, "%s/%s.o", dir, onames[i]);
             int64_t n = 0; unsigned char *b;
             if (sy_read_file(c, &b, &n, 1 << 26)) return 2;
@@ -336,7 +363,7 @@ static int build(const char *dir) {
                 for (long j = 1; j < k; j++) if ((sm[j].info >> 4) == 1 && sm[j].shndx && (sm[j].info & 15) == 2) {
                     int np = 0, va = 0;
                     if (sig_of(st + sm[j].name, &np, &va)) continue;
-                    fprintf(g, "%s\t%d\t%d\n", st + sm[j].name, np, va); nsig++; nva += va;
+                    fprintf(g, "%s\t%d\t%d%s%s\n", st + sm[j].name, np, va, i >= NBASE ? "\t" : "", i >= NBASE ? onames[i] : ""); nsig++; nva += va;
                 }
             }
             free(b);
@@ -344,7 +371,51 @@ static int build(const char *dir) {
         fclose(g);
         printf("T0_SIG_OK sigs=%ld variadic=%ld\n", nsig, nva);
     }
-    printf("T0_BUILD_OK objects=%d globals=%ld sym=%s/l0.sym sig=%s/l0.sig\n", NOBJ, ng, dir, dir);
+    /* l0.mods: for each on-demand module the closure of module objects it needs, computed from the objects' own symbols (an undefined symbol is
+     * resolved by the first object that defines it; base objects are always loaded, module objects join the closure).  A module with a symbol
+     * that nothing defines is left out (T0_MODS_UNAVAILABLE) so a program that uses it still rejects at the callee instead of failing at bind time. */
+    if (g_nobj > NBASE) {
+        static char dnm[16384][48]; static unsigned char dob[16384]; static char unm[16384][48]; static unsigned char uob[16384];
+        long nd = 0, nu = 0, nok = 0, nbad = 0, ndup = 0;
+        for (int i = 0; i < g_nobj; i++) {
+            tx_snprintf(c, sizeof c, "%s/%s.o", dir, onames[i]);
+            int64_t n = 0; unsigned char *b;
+            if (sy_read_file(c, &b, &n, 1 << 26)) return 2;
+            eh_t *eh = (eh_t *)b; sh_t *sh = (sh_t *)(b + eh->shoff);
+            for (int s = 0; s < eh->shn; s++) if (sh[s].type == 2) {
+                sm_t *sm = (sm_t *)(b + sh[s].off); long k = (long)(sh[s].size / sizeof(sm_t)); const char *st = (const char *)(b + sh[sh[s].link].off);
+                for (long j = 1; j < k; j++) {
+                    const char *sn = st + sm[j].name; int bind = sm[j].info >> 4;
+                    if (!sn[0] || strlen(sn) >= 48) continue;
+                    if (bind == 1 && sm[j].shndx) { if (nd < 16384) { if (snprintf(dnm[nd], 48, "%s", sn) < 48) dob[nd++] = (unsigned char)i; } }
+                    else if (bind == 1 && !sm[j].shndx) { if (nu < 16384) { if (snprintf(unm[nu], 48, "%s", sn) < 48) uob[nu++] = (unsigned char)i; } }
+                }
+            }
+            free(b);
+        }
+        for (long a = 0; a < nd; a++) for (long z = a + 1; z < nd; z++) if (dob[a] != dob[z] && !strcmp(dnm[a], dnm[z])) { if (ndup < 5) fprintf(stderr, "t0-l0lib: T0_MODS_DUP %s in %s and %s\n", dnm[a], onames[dob[a]], onames[dob[z]]); ndup++; break; }
+        if (snprintf(p, sizeof p, "%s/l0.mods", dir) >= (int)sizeof p) return 2;
+        FILE *mf = fopen(p, "w"); if (!mf) return 2;
+        for (int m = NBASE; m < g_nobj; m++) {
+            unsigned char in[NOBJ]; memset(in, 0, sizeof in); in[m] = 1; const char *miss = 0; int ch = 1;
+            while (ch) {
+                ch = 0;
+                for (long u = 0; u < nu; u++) {
+                    if (!in[uob[u]]) continue;
+                    long d = -1; for (long a = 0; a < nd; a++) if (!strcmp(dnm[a], unm[u])) { d = a; break; }
+                    if (d < 0) { miss = unm[u]; continue; }
+                    if (dob[d] >= NBASE && !in[dob[d]]) { in[dob[d]] = 1; ch = 1; }
+                }
+            }
+            if (miss) { fprintf(stderr, "t0-l0lib: T0_MODS_UNAVAILABLE %s (undefined %s)\n", omod[m], miss); nbad++; continue; }
+            fprintf(mf, "%s\t", omod[m]); int first = 1;
+            for (int o = NBASE; o < g_nobj; o++) if (in[o]) { fprintf(mf, "%s%s", first ? "" : ",", onames[o]); first = 0; }
+            fprintf(mf, "\n"); nok++;
+        }
+        fclose(mf);
+        printf("T0_MODS ok=%ld unavailable=%ld dup=%ld\n", nok, nbad, ndup);
+    }
+    printf("T0_BUILD_OK objects=%d globals=%ld sym=%s/l0.sym sig=%s/l0.sig\n", g_nobj, ng, dir, dir);
     return 0;
 }
 

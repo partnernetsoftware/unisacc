@@ -16,17 +16,22 @@
  *      l0b_sigload(dir) reads l0.sig only (no mapping, no init) so callers can resolve before binding;
  *      l0b_sig(name, &np, &va) -> 0 found; l0b_fini() calls l0_lib_fini (or the io unit's flush);
  *      l0b_stats(&text, &data, &got, &inits). lnx/x86_64 only; one binding per process. */
-#define L0B_NOBJ 5
+#define L0B_NOBJ 5 /* base objects */
+#define L0B_MAXOBJ 24 /* base + on-demand module objects */
 #define L0B_MAXSIG 4096
-static const char *l0b_on[L0B_NOBJ] = { "carrier", "pg", "io", "bytes", "text" };
+static char l0b_on[L0B_MAXOBJ][64] = { "carrier", "pg", "io", "bytes", "text" };
+static int l0b_nobj = L0B_NOBJ; /* base objects, then one per module object the program needs (l0b_need) */
 typedef struct { unsigned char id[16]; unsigned short type, mach; unsigned ver; unsigned long entry, phoff, shoff; unsigned flags; unsigned short ehsz, phes, phn, shes, shn, shstr; } l0b_eh;
 typedef struct { unsigned name, type; unsigned long flags, addr, off, size; unsigned link, info; unsigned long align, ent; } l0b_sh;
 typedef struct { unsigned name; unsigned char info, other; unsigned short shndx; unsigned long value, size; } l0b_sm;
 typedef struct { unsigned long off, info; long add; } l0b_ra;
 typedef struct { unsigned char *b; l0b_eh *eh; l0b_sh *sh; unsigned long base[512]; l0b_sm *sym; long nsym; const char *str; } l0b_obj;
-typedef struct { char name[64]; int np, va; } l0b_sg;
+typedef struct { char name[64]; int np, va; char obj[48]; } l0b_sg; /* obj: the module object that defines it (a 4th l0.sig column), empty for a base object */
+#define L0B_MAXMOD 32
+typedef struct { char mod[64]; char objs[240]; } l0b_md; /* l0.mods row: module name, its object closure (names separated by ',') */
+static l0b_md l0b_mdt[L0B_MAXMOD]; static int l0b_nmd;
 typedef void (*l0b_fn)(void);
-static l0b_obj l0b_ob[L0B_NOBJ];
+static l0b_obj l0b_ob[L0B_MAXOBJ];
 static l0b_sg l0b_sgt[L0B_MAXSIG];
 static int l0b_nsg;
 static int l0b_state; /* 0 not tried, 1 bound, -1 failed */
@@ -41,7 +46,7 @@ static int l0b_fail(char *why, long cap, const char *m, const char *d) { if (why
 void *l0b_global(const char *name) {
     int i; long j;
     if (l0b_state <= 0) return 0;
-    for (i = 0; i < L0B_NOBJ; i++) for (j = 1; j < l0b_ob[i].nsym; j++) {
+    for (i = 0; i < l0b_nobj; i++) for (j = 1; j < l0b_ob[i].nsym; j++) {
         l0b_sm *s = &l0b_ob[i].sym[j];
         if ((s->info >> 4) == 1 && s->shndx && s->shndx < 0xff00 && !l0b_cmp(l0b_ob[i].str + s->name, name)) return (void *)(l0b_ob[i].base[s->shndx] + s->value);
     }
@@ -50,13 +55,37 @@ void *l0b_global(const char *name) {
 static void *l0b_glob0(const char *name) { int st = l0b_state; void *r; l0b_state = 1; r = l0b_global(name); l0b_state = st; return r; }
 void *l0b_in(int i, const char *name) {
     long j;
-    if (l0b_state <= 0 || i < 0 || i >= L0B_NOBJ) return 0;
+    if (l0b_state <= 0 || i < 0 || i >= l0b_nobj) return 0;
     for (j = 1; j < l0b_ob[i].nsym; j++) { l0b_sm *s = &l0b_ob[i].sym[j]; if (s->shndx && s->shndx < 0xff00 && !l0b_cmp(l0b_ob[i].str + s->name, name)) return (void *)(l0b_ob[i].base[s->shndx] + s->value); }
     return 0;
 }
+/* is the module object NM (a l0.sig 4th column) among the objects this program loads */
+static int l0b_active(const char *nm) {
+    int i;
+    for (i = L0B_NOBJ; i < l0b_nobj; i++) if (!l0b_cmp(l0b_on[i], nm)) return 1;
+    return 0;
+}
+/* the program uses library module MOD: its object closure (l0.mods) joins the objects that l0b_bind loads and l0b_sig answers for;
+ * 0 added or already present, 1 not an on-demand module (a base module or unknown: nothing to load), 2 more objects than the table holds.
+ * Call after l0b_sigload and before l0b_sig/l0b_bind; a program that needs no module keeps exactly the base objects. */
+int l0b_need(const char *mod) {
+    int k;
+    for (k = 0; k < l0b_nmd; k++) if (!l0b_cmp(l0b_mdt[k].mod, mod)) {
+        const char *p = l0b_mdt[k].objs;
+        while (*p) {
+            char nm[64]; int n = 0;
+            while (*p && *p != ',') { if (n < 63) nm[n++] = *p; p++; }
+            nm[n] = 0; if (*p == ',') p++;
+            if (n && !l0b_active(nm)) { if (l0b_nobj >= L0B_MAXOBJ) return 2; tx_snprintf(l0b_on[l0b_nobj++], 64, "%s", nm); }
+        }
+        return 0;
+    }
+    return 1;
+}
+int l0b_nobjects(void) { return l0b_nobj; }
 int l0b_sig(const char *name, int *np, int *va) {
     int k;
-    for (k = 0; k < l0b_nsg; k++) if (!l0b_cmp(l0b_sgt[k].name, name)) { if (np) *np = l0b_sgt[k].np; if (va) *va = l0b_sgt[k].va; return 0; }
+    for (k = 0; k < l0b_nsg; k++) if (!l0b_cmp(l0b_sgt[k].name, name) && (!l0b_sgt[k].obj[0] || l0b_active(l0b_sgt[k].obj))) { if (np) *np = l0b_sgt[k].np; if (va) *va = l0b_sgt[k].va; return 0; }
     return 1;
 }
 void l0b_stats(long *text, long *data, long *got, int *inits) { if (text) *text = l0b_textn; if (data) *data = l0b_datan; if (got) *got = l0b_ngot; if (inits) *inits = l0b_inits; }
@@ -76,19 +105,34 @@ static unsigned long l0b_symaddr(int i, long j, int *bad, const char **miss) {
     if (!g) { (*bad)++; *miss = l0b_ob[i].str + s->name; }
     return (unsigned long)g;
 }
-/* load DIR/l0.sig without mapping anything (no library code runs); returns the row count, -1 when unreadable */
+/* load DIR/l0.sig (and DIR/l0.mods, when present) without mapping anything (no library code runs); returns the sig row count, -1 when
+ * unreadable.  A sig row is NAME TAB NPARAMS TAB VARIADIC [TAB OBJ]; a mods row is MODULE TAB OBJ,OBJ,... (the module's object closure) */
 int l0b_sigload(const char *dir) {
     char p[1024]; unsigned char *b = 0; int64_t n = 0; long i = 0;
-    l0b_nsg = 0;
+    l0b_nsg = 0; l0b_nmd = 0;
     if (!dir || !dir[0]) return -1;
+    tx_snprintf(p, sizeof p, "%s/l0.mods", dir);
+    if (!sy_read_file(p, &b, &n, 1 << 20)) {
+        while (i < n && l0b_nmd < L0B_MAXMOD) {
+            long k = 0, q = 0;
+            while (i < n && b[i] != '\t' && b[i] != '\n') { if (k < 63) l0b_mdt[l0b_nmd].mod[k++] = (char)b[i]; i++; }
+            l0b_mdt[l0b_nmd].mod[k] = 0;
+            if (i < n && b[i] == '\t') { i++; while (i < n && b[i] != '\n') { if (q < 239) l0b_mdt[l0b_nmd].objs[q++] = (char)b[i]; i++; } }
+            l0b_mdt[l0b_nmd].objs[q] = 0; i++;
+            if (k) l0b_nmd++;
+        }
+        mm_free(b); b = 0; n = 0; i = 0;
+    }
     tx_snprintf(p, sizeof p, "%s/l0.sig", dir);
     if (sy_read_file(p, &b, &n, 1 << 24)) return -1;
     while (i < n && l0b_nsg < L0B_MAXSIG) {
-        long k = 0; int np = 0, va = 0;
+        long k = 0, q = 0; int np = 0, va = 0;
         while (i < n && b[i] != '\t' && b[i] != '\n') { if (k < 63) l0b_sgt[l0b_nsg].name[k++] = (char)b[i]; i++; }
-        l0b_sgt[l0b_nsg].name[k] = 0;
+        l0b_sgt[l0b_nsg].name[k] = 0; l0b_sgt[l0b_nsg].obj[0] = 0;
         if (i < n && b[i] == '\t') { i++; while (i < n && b[i] >= '0' && b[i] <= '9') np = np * 10 + (b[i++] - '0'); }
-        if (i < n && b[i] == '\t') { i++; va = i < n && b[i] == '1'; }
+        if (i < n && b[i] == '\t') { i++; va = i < n && b[i] == '1'; i++; }
+        if (i < n && b[i] == '\t') { i++; while (i < n && b[i] != '\n') { if (q < 47) l0b_sgt[l0b_nsg].obj[q++] = (char)b[i]; i++; } }
+        l0b_sgt[l0b_nsg].obj[q] = 0;
         while (i < n && b[i] != '\n') i++;
         i++;
         if (k) { l0b_sgt[l0b_nsg].np = np; l0b_sgt[l0b_nsg].va = va; l0b_nsg++; }
@@ -101,7 +145,7 @@ int l0b_bind(const char *dir, int argc, char **argv, char **envp, char *why, lon
     if (l0b_state) return l0b_state > 0 ? 0 : l0b_fail(why, whycap, "l0bind: earlier bind failed", 0);
     l0b_state = -1;
     if (!dir || !dir[0]) return l0b_fail(why, whycap, "l0bind: no directory", 0);
-    for (i = 0; i < L0B_NOBJ; i++) {
+    for (i = 0; i < l0b_nobj; i++) {
         int64_t n = 0;
         tx_snprintf(p, sizeof p, "%s/%s.o", dir, l0b_on[i]);
         if (sy_read_file(p, &l0b_ob[i].b, &n, 1 << 26)) return l0b_fail(why, whycap, "l0bind: missing", p);
@@ -123,7 +167,7 @@ int l0b_bind(const char *dir, int argc, char **argv, char **envp, char *why, lon
     if (rcap >= 2147483647L) return l0b_fail(why, whycap, "l0bind: mapping too large for 32-bit displacements", 0);
     if (sy_map_none(&m, rcap) || sy_protect_rw(m, rcap)) return l0b_fail(why, whycap, "l0bind: map failed", 0);
     rg = m; rt = 0; rd = textn;
-    for (i = 0; i < L0B_NOBJ; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
+    for (i = 0; i < l0b_nobj; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
         l0b_sh *h = &l0b_ob[i].sh[s]; long *cur; unsigned long k;
         if (!(h->flags & 2)) continue;
         cur = (h->flags & 4) ? &rt : &rd; *cur = l0b_al(*cur, (long)h->align);
@@ -132,7 +176,7 @@ int l0b_bind(const char *dir, int argc, char **argv, char **envp, char *why, lon
         *cur += (long)h->size;
     }
     rd = l0b_al(rd, 8); l0b_got = (unsigned long *)(rg + rd); l0b_gotcap = ngp; l0b_ngot = 0; l0b_cpool = rg + rd + ngp * 8; l0b_cpool += (64 - ((unsigned long)l0b_cpool & 63)) & 63;
-    for (i = 0; i < L0B_NOBJ; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
+    for (i = 0; i < l0b_nobj; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
         l0b_sh *h = &l0b_ob[i].sh[s]; l0b_ra *r; unsigned long k;
         if (h->type != 4 || h->info >= 512 || !l0b_ob[i].base[h->info]) continue;
         r = (l0b_ra *)(l0b_ob[i].b + h->off);
@@ -164,7 +208,7 @@ int l0b_bind(const char *dir, int argc, char **argv, char **envp, char *why, lon
     }
     l0b_state = 1; l0b_textn = textn; l0b_datan = datan; l0b_inits = 0;
     l0b_sigload(dir);
-    for (i = 0; i < L0B_NOBJ; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
+    for (i = 0; i < l0b_nobj; i++) for (s = 0; s < l0b_ob[i].eh->shn; s++) {
         l0b_sh *h = &l0b_ob[i].sh[s]; unsigned long k;
         if (h->type != 14 || !l0b_ob[i].base[s]) continue;
         for (k = 0; k < h->size / 8; k++) { l0b_fn fp = ((l0b_fn *)l0b_ob[i].base[s])[k]; if (fp) { fp(); l0b_inits++; } }
