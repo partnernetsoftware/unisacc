@@ -1409,20 +1409,27 @@ static void top(void) {
 
 /* ---- L0 calls. The L0 objects are -funit code, not SysV: fixed-arity args go in rax, rdi, rsi, rdx, rcx, r8
  * (arg1 rax, arg2 rdi measured from tx_len's prologue; args 3..6 checked by check-tier0-emit args3to6);
- * variadic functions take every argument on the stack, first argument at the lowest address, caller pops
+ * variadic functions, and fixed-arity functions with more than six parameters (probed per argument position on a test module), take every
+ * argument on the stack, first argument at the lowest address, caller pops
  * (measured from sy_printf: fmt at [r9+16]). Whether a callee is variadic comes from DIR/l0.sig, which the
  * t0-l0lib build derives from the L0 source declarations (a `...` parameter), never from the name.
  * Stub at CN: align rsp to 16, move SysV rdi..r9 into the -funit order (or push them for variadics), call
  * ADDR through r11, restore rsp, ret. */
 static long l_imm; /* code offset of the last stub's imm64 target */
-static long l_stub(unsigned long addr, int va) {
-    long at = E.cn; int k;
+static long l_stub(unsigned long addr, int va, int na) {
+    long at = E.cn; int k, n = na > 6 ? na - 6 : 0, j;
     b3(&E, 0x49, 0x89, 0xE2); b4(&E, 0x48, 0x83, 0xE4, 0xF0); b2(&E, 0x41, 0x52); b2(&E, 0x41, 0x52);
-    if (va) { b2(&E, 0x41, 0x51); b2(&E, 0x41, 0x50); b1(&E, 0x51); b1(&E, 0x52); b1(&E, 0x56); b1(&E, 0x57); b2(&E, 0x31, 0xC0); }
+    /* arguments 7.. (SysV: on the caller's stack, the 7th at the lowest address, above the return address that r10 points at): copied below the
+     * saved pair in the same order, so a -funit callee finds them right above its own frame (the variadic six-register block, or the register
+     * arguments of a fixed-arity callee); an odd count gets one padding slot to keep rsp 16-aligned at the call */
+    if (n & 1) b4(&E, 0x48, 0x83, 0xEC, 0x08);
+    for (j = n - 1; j >= 0; j--) { b3(&E, 0x41, 0xFF, 0xB2); d32(&E, 8L + 8L * j); } /* push qword [r10 + 8 + 8*j] */
+    if (va || n) { b2(&E, 0x41, 0x51); b2(&E, 0x41, 0x50); b1(&E, 0x51); b1(&E, 0x52); b1(&E, 0x56); b1(&E, 0x57); b2(&E, 0x31, 0xC0); }
     else { b3(&E, 0x48, 0x89, 0xF8); b3(&E, 0x48, 0x89, 0xF7); b3(&E, 0x48, 0x89, 0xD6); b3(&E, 0x48, 0x89, 0xCA); b3(&E, 0x4C, 0x89, 0xC1); b3(&E, 0x4D, 0x89, 0xC8); }
     b2(&E, 0x49, 0xBB); l_imm = E.cn; for (k = 0; k < 8; k++) b1(&E, (int)((addr >> (8 * k)) & 255));
     b3(&E, 0x41, 0xFF, 0xD3);
-    if (va) b4(&E, 0x48, 0x83, 0xC4, 0x30);
+    if (va || n) b4(&E, 0x48, 0x83, 0xC4, 0x30);
+    if (n) { b3(&E, 0x48, 0x81, 0xC4); d32(&E, 8L * (n + (n & 1))); } /* drop the copied arguments and the padding */
     b1(&E, 0x5C); b1(&E, 0xC3);
     return at;
 }
@@ -1781,6 +1788,22 @@ static void t_patch(int i) {
         for (k = 0; k < 8; k++) E.c[g_p[i].pos + k] = (unsigned char)(a >> (8 * k));
     }
 }
+/* patch call site I to its callee; a call with more than 6 arguments to an L0 callee goes through a stub of its own that copies arguments 7.. */
+static char t_isl0[E_MAXF]; static unsigned char t_l0va[E_MAXF];
+static int t_nbig, t_bigf[256], t_bigk[256]; static long t_bigoff[256];
+static void t_site(int i) {
+    int f = g_p[i].fn, k = g_p[i].na, j;
+    if (k > 6 && t_isl0[f]) {
+        for (j = 0; j < t_nbig; j++) if (t_bigf[j] == f && t_bigk[j] == k) break;
+        if (j == t_nbig) {
+            if (t_nbig >= 256 || t_nstub >= E_MAXF) e_rej("capacity", "l0 stubs");
+            t_bigf[j] = f; t_bigk[j] = k; t_bigoff[j] = l_stub(0, t_l0va[f], k);
+            t_stubf[t_nstub] = f; t_stubat[t_nstub] = l_imm; t_nstub++; t_nbig++;
+        }
+        put32(&E, g_p[i].pos, t_bigoff[j] - (g_p[i].pos + 4)); return;
+    }
+    t_patch(i);
+}
 static void t_parse(void *ud) {
     int i;
     (void)ud;
@@ -1804,30 +1827,29 @@ static void t_parse(void *ud) {
                      * could catch it: such a program is rejected. atexit handlers are not supported (exit does not
                      * run them); L0 finalisers still run through l0b_fini after main's guard returns. */
                     if (find_f("sy_guard") >= 0) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("unsupported-call", "exit in a program that calls sy_guard"); }
-                    g_f[f].off = l_stub((unsigned long)(void *)t_exit, 0);
+                    g_f[f].off = l_stub((unsigned long)(void *)t_exit, 0, 0);
                     put32(&E, g_p[i].pos, g_f[f].off - (g_p[i].pos + 4)); continue;
                 }
                 { /* guard family: emitted here as machine code (setjmp is not tier0 code and host guards cannot call back into SysV code
                      safely); cx_runv_timeout: host body behind an l0 stub */
                     int gi = !e_cmp(nm0, "sy_guard") ? 0 : !e_cmp(nm0, "sy_guard_fail") ? 1 : !e_cmp(nm0, "sy_guard_active") ? 2 : -1;
                     if (gi >= 0) { t_guard_emit(); g_f[f].off = t_goff[gi]; t_patch(i); continue; }
-                    if (!e_cmp(nm0, "cx_runv_timeout")) { g_f[f].off = l_stub((unsigned long)(void *)t_runv_timeout, 0); t_patch(i); continue; }
+                    if (!e_cmp(nm0, "cx_runv_timeout")) { g_f[f].off = l_stub((unsigned long)(void *)t_runv_timeout, 0, 0); t_patch(i); continue; }
                 }
                 if (k >= 0 && t_prk[k] == 2 && t_prl[k][0]) to = t_prl[k];
                 if (to && (g2 = find_f(to)) >= 0 && g_f[g2].off >= 0) { g_f[f].off = g_f[g2].off; }
                 else if (to) tx_snprintf(g_f[f].name, 64, "%s", to); /* entry renamed after parsing: only the L0 lookup below reads it */
             }
-            if (g_f[f].off >= 0) { t_patch(i); continue; }
+            if (g_f[f].off >= 0) { t_site(i); continue; }
             if (t_l0ok && !l0b_sig(g_f[f].name, &np, &va)) {
                 /* the L0 stub moves only six registers: stack arguments do not reach a -funit callee yet */
                 if (g_p[i].dbl) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("float", "double argument or result of a native callee (SysV xmm not implemented)"); }
-                if (g_p[i].na > 6) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("unsupported-call", "more than 6 arguments to an L0 callee"); }
                 if (t_nstub >= E_MAXF) e_rej("capacity", "l0 stubs");
-                g_f[f].off = l_stub(0, va); t_stubf[t_nstub] = f; t_stubat[t_nstub] = l_imm; t_nstub++;
+                g_f[f].off = l_stub(0, va, 0); t_isl0[f] = 1; t_l0va[f] = (unsigned char)va; t_stubf[t_nstub] = f; t_stubat[t_nstub] = l_imm; t_nstub++;
             }
         }
         if (g_f[f].off < 0) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("undef-callee", g_f[f].name); }
-        t_patch(i);
+        t_site(i);
     }
     i = find_f("main");
     if (i < 0 || g_f[i].off < 0) { E.tline = 1; e_rej("no-main", "main"); }
@@ -1841,7 +1863,7 @@ int t0_try_run(const char *path, const unsigned char *src, long n, char **argv, 
     { unsigned char *z = (unsigned char *)&E; long k; for (k = 0; k < (long)sizeof E; k++) z[k] = 0; }
     E.data = g_data;
     E.fn = path ? path : "<input>"; E.s = (char *)src; E.n = n; E.line = 1; E.tline = 1;
-    t_argv = argv; t_argc = 0; t_l0tried = 0; t_l0ok = 0; t_nstub = 0; t_nvar = 0; while (argv && argv[t_argc]) t_argc++;
+    t_argv = argv; t_argc = 0; t_l0tried = 0; t_l0ok = 0; t_nstub = 0; t_nbig = 0; { int z; for (z = 0; z < E_MAXF; z++) t_isl0[z] = 0; } t_nvar = 0; while (argv && argv[t_argc]) t_argc++;
     if (sy_map_none(&mem, E_CODE) != 0 || sy_protect_rw(mem, E_CODE) != 0) { if (why) tx_snprintf(why, whycap, "internal:map"); return 2; }
     E.c = (unsigned char *)mem;
     t_ltdn = 0; t_nltm = 0; t_ltdxd = 0; t_nltq = 0; t_ltqd = 0; t_ltd_reads = 0; t_nu = 0; t_ppn = 0; t_nm = 0; t_fpn = 0; t_cu = 0; t_rkind[0] = 0; t_rfile[0] = 0; t_rdet[0] = 0;
