@@ -1,0 +1,442 @@
+/* Zero-syscall pure deflate inflate tape guest for codec (codec.o, cx/runtime/codec.cx).
+ * ABI tag in DATA: "INF1".
+ * Mode 4 binary argv[1]: unsigned long long block[8].
+ *   op = 0 (cxcodec_inflate):
+ *     block[1] = out (unsigned char *),
+ *     block[2] = outlen (unsigned long),
+ *     block[3] = in (const unsigned char *),
+ *     block[4] = inlen (unsigned long),
+ *     block[5] = rc_out (int *, optional; if non-null receives cxcodec_inflate return code).
+ *     returns cxcodec_inflate return code (0 on exact match, -12..-1 or 1..3 on error).
+ *   bad request (argc < 2, null argv[1], unknown op) -> returns 16.
+ */
+enum {
+    CINF_BAD_REQUEST = 16,
+    CINF_MAXBITS = 15,
+    CINF_MAXLCODES = 286,
+    CINF_MAXDCODES = 30,
+    CINF_MAXCODES = 316,
+    CINF_FIXLCODES = 288
+};
+
+struct cinf_state {
+    unsigned char *out;
+    unsigned long outlen;
+    unsigned long outcnt;
+    const unsigned char *in;
+    unsigned long inlen;
+    unsigned long incnt;
+    int bitbuf;
+    int bitcnt;
+    int error;
+};
+
+struct cinf_huffman {
+    short *count;
+    short *symbol;
+};
+
+static int cinf_bits(struct cinf_state *s, int need) {
+    long val = s->bitbuf;
+    while (s->bitcnt < need) {
+        if (s->incnt == s->inlen) {
+            s->error = 2;
+            return 0;
+        }
+        val |= (long)(s->in[s->incnt++]) << s->bitcnt;
+        s->bitcnt += 8;
+    }
+    s->bitbuf = (int)(val >> need);
+    s->bitcnt -= need;
+    return (int)(val & ((1L << need) - 1));
+}
+
+static int cinf_stored(struct cinf_state *s) {
+    unsigned len;
+    s->bitbuf = 0;
+    s->bitcnt = 0;
+    if (s->incnt + 4 > s->inlen) return 2;
+    len = s->in[s->incnt++];
+    len |= s->in[s->incnt++] << 8;
+    if (s->in[s->incnt++] != (~len & 0xff) ||
+        s->in[s->incnt++] != ((~len >> 8) & 0xff)) {
+        return -2;
+    }
+    if (s->incnt + len > s->inlen) return 2;
+    if (s->out != 0) {
+        if (s->outcnt + len > s->outlen) return 1;
+        while (len--) {
+            s->out[s->outcnt++] = s->in[s->incnt++];
+        }
+    } else {
+        s->outcnt += len;
+        s->incnt += len;
+    }
+    return 0;
+}
+
+static int cinf_decode(struct cinf_state *s, const struct cinf_huffman *h) {
+    int len;
+    int code;
+    int first;
+    int count;
+    int index;
+    int bitbuf;
+    int left;
+    short *next;
+
+    bitbuf = s->bitbuf;
+    left = s->bitcnt;
+    code = first = index = 0;
+    len = 1;
+    next = h->count + 1;
+    while (1) {
+        while (left--) {
+            code |= bitbuf & 1;
+            bitbuf >>= 1;
+            count = *next++;
+            if (code - count < first) {
+                s->bitbuf = bitbuf;
+                s->bitcnt = (s->bitcnt - len) & 7;
+                return h->symbol[index + (code - first)];
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+            len++;
+        }
+        left = (CINF_MAXBITS + 1) - len;
+        if (left == 0) break;
+        if (s->incnt == s->inlen) {
+            s->error = 2;
+            return -10;
+        }
+        bitbuf = s->in[s->incnt++];
+        if (left > 8) left = 8;
+    }
+    return -10;
+}
+
+static int cinf_construct(struct cinf_huffman *h, const short *length, int n) {
+    int symbol;
+    int len;
+    int left;
+    short offs[CINF_MAXBITS + 1];
+
+    for (len = 0; len <= CINF_MAXBITS; len++) h->count[len] = 0;
+    for (symbol = 0; symbol < n; symbol++) (h->count[length[symbol]])++;
+    if (h->count[0] == n) return 0;
+
+    left = 1;
+    for (len = 1; len <= CINF_MAXBITS; len++) {
+        left <<= 1;
+        left -= h->count[len];
+        if (left < 0) return left;
+    }
+
+    offs[1] = 0;
+    for (len = 1; len < CINF_MAXBITS; len++) {
+        offs[len + 1] = offs[len] + h->count[len];
+    }
+
+    for (symbol = 0; symbol < n; symbol++) {
+        if (length[symbol] != 0) {
+            h->symbol[offs[length[symbol]]++] = symbol;
+        }
+    }
+    return left;
+}
+
+static void cinf_fasttable(const struct cinf_huffman *h, int *tab) {
+    int len, i, k, rev, v, j, first, index;
+    for (i = 0; i < 512; i++) tab[i] = -1;
+    first = 0;
+    index = 0;
+    for (len = 1; len <= CINF_MAXBITS; len++) {
+        if (len <= 9) {
+            for (i = 0; i < h->count[len]; i++) {
+                v = first + i;
+                rev = 0;
+                for (j = 0; j < len; j++) {
+                    rev = (rev << 1) | (v & 1);
+                    v = v >> 1;
+                }
+                for (k = rev; k < 512; k += 1 << len) {
+                    tab[k] = (h->symbol[index + i] << 4) | len;
+                }
+            }
+        }
+        index += h->count[len];
+        first = (first + h->count[len]) << 1;
+    }
+}
+
+static int cinf_fastdecode(struct cinf_state *s, const struct cinf_huffman *h, int *tab) {
+    int val, avail, entry, n;
+    val = s->bitbuf;
+    avail = s->bitcnt;
+    if (s->incnt < s->inlen) {
+        val |= ((int)s->in[s->incnt]) << avail;
+        avail += 8;
+    }
+    entry = tab[val & 511];
+    if (entry >= 0) {
+        n = entry & 15;
+        if (n <= avail) {
+            if (n > s->bitcnt) {
+                s->incnt++;
+                s->bitcnt += 8;
+            } else {
+                val = s->bitbuf;
+            }
+            s->bitbuf = val >> n;
+            s->bitcnt -= n;
+            return entry >> 4;
+        }
+    }
+    return cinf_decode(s, h);
+}
+
+static int cinf_codes(struct cinf_state *s,
+                      const struct cinf_huffman *lencode,
+                      const struct cinf_huffman *distcode) {
+    int lfast[512];
+    int dfast[512];
+    int symbol;
+    int len;
+    unsigned dist;
+    static const short lens[29] = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+    };
+    static const short lext[29] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
+    };
+    static const short dists[30] = {
+        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+        8193, 12289, 16385, 24577
+    };
+    static const short dext[30] = {
+        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+        7, 7, 8, 8, 9, 9, 10, 10, 11, 11,
+        12, 12, 13, 13
+    };
+
+    cinf_fasttable(lencode, lfast);
+    cinf_fasttable(distcode, dfast);
+
+    do {
+        symbol = cinf_fastdecode(s, lencode, lfast);
+        if (symbol < 0) return symbol;
+        if (symbol < 256) {
+            if (s->out != 0) {
+                if (s->outcnt == s->outlen) return 1;
+                s->out[s->outcnt] = (unsigned char)symbol;
+            }
+            s->outcnt++;
+        } else if (symbol > 256) {
+            symbol -= 257;
+            if (symbol >= 29) return -10;
+            len = lens[symbol] + cinf_bits(s, lext[symbol]);
+
+            symbol = cinf_fastdecode(s, distcode, dfast);
+            if (symbol < 0 || symbol >= 30) return -10;
+            dist = dists[symbol] + cinf_bits(s, dext[symbol]);
+            if (s->error) return 2;
+            if (dist > s->outcnt) return -11;
+
+            if (s->out != 0) {
+                unsigned char *to;
+                unsigned char *from;
+                if (s->outcnt + len > s->outlen) return 1;
+                to = s->out + s->outcnt;
+                from = to - dist;
+                s->outcnt += len;
+                while (len--) {
+                    *to = *from;
+                    to++;
+                    from++;
+                }
+            } else {
+                s->outcnt += len;
+            }
+        }
+    } while (symbol != 256);
+
+    return 0;
+}
+
+static int cinf_fixed(struct cinf_state *s) {
+    static int virgin = 1;
+    static short lencnt[CINF_MAXBITS + 1], lensym[CINF_FIXLCODES];
+    static short distcnt[CINF_MAXBITS + 1], distsym[CINF_MAXDCODES];
+    static struct cinf_huffman lencode, distcode;
+
+    if (virgin) {
+        int symbol;
+        short lengths[CINF_FIXLCODES];
+
+        lencode.count = lencnt;
+        lencode.symbol = lensym;
+        distcode.count = distcnt;
+        distcode.symbol = distsym;
+
+        for (symbol = 0; symbol < 144; symbol++) lengths[symbol] = 8;
+        for (; symbol < 256; symbol++) lengths[symbol] = 9;
+        for (; symbol < 280; symbol++) lengths[symbol] = 7;
+        for (; symbol < CINF_FIXLCODES; symbol++) lengths[symbol] = 8;
+        cinf_construct(&lencode, lengths, CINF_FIXLCODES);
+
+        for (symbol = 0; symbol < CINF_MAXDCODES; symbol++) lengths[symbol] = 5;
+        cinf_construct(&distcode, lengths, CINF_MAXDCODES);
+
+        virgin = 0;
+    }
+
+    return cinf_codes(s, &lencode, &distcode);
+}
+
+static int cinf_dynamic(struct cinf_state *s) {
+    int nlen, ndist, ncode;
+    int index;
+    int err;
+    short lengths[CINF_MAXCODES];
+    short lencnt[CINF_MAXBITS + 1], lensym[CINF_MAXLCODES];
+    short distcnt[CINF_MAXBITS + 1], distsym[CINF_MAXDCODES];
+    struct cinf_huffman lencode, distcode;
+    static const short order[19] = {
+        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+    };
+
+    lencode.count = lencnt;
+    lencode.symbol = lensym;
+    distcode.count = distcnt;
+    distcode.symbol = distsym;
+
+    nlen = cinf_bits(s, 5) + 257;
+    ndist = cinf_bits(s, 5) + 1;
+    ncode = cinf_bits(s, 4) + 4;
+    if (s->error) return 2;
+    if (nlen > CINF_MAXLCODES || ndist > CINF_MAXDCODES) return -3;
+
+    for (index = 0; index < ncode; index++) lengths[order[index]] = (short)cinf_bits(s, 3);
+    for (; index < 19; index++) lengths[order[index]] = 0;
+
+    if (s->error) return 2;
+    err = cinf_construct(&lencode, lengths, 19);
+    if (err != 0) return -4;
+
+    index = 0;
+    while (index < nlen + ndist) {
+        int symbol;
+        int len;
+
+        symbol = cinf_decode(s, &lencode);
+        if (symbol < 0) return symbol;
+        if (symbol < 16) {
+            lengths[index++] = (short)symbol;
+        } else {
+            len = 0;
+            if (symbol == 16) {
+                if (index == 0) return -5;
+                len = lengths[index - 1];
+                symbol = 3 + cinf_bits(s, 2);
+            } else if (symbol == 17) {
+                symbol = 3 + cinf_bits(s, 3);
+            } else {
+                symbol = 11 + cinf_bits(s, 7);
+            }
+            if (s->error) return 2;
+            if (index + symbol > nlen + ndist) return -6;
+            while (symbol--) lengths[index++] = (short)len;
+        }
+    }
+
+    if (lengths[256] == 0) return -9;
+
+    err = cinf_construct(&lencode, lengths, nlen);
+    if (err && (err < 0 || nlen != lencode.count[0] + lencode.count[1])) return -7;
+
+    err = cinf_construct(&distcode, lengths + nlen, ndist);
+    if (err && (err < 0 || ndist != distcode.count[0] + distcode.count[1])) return -8;
+
+    return cinf_codes(s, &lencode, &distcode);
+}
+
+static int cinf_puff(unsigned char *dest, unsigned long *destlen,
+                     const unsigned char *source, unsigned long *sourcelen) {
+    struct cinf_state s;
+    int last, type;
+    int err;
+
+    s.out = dest;
+    s.outlen = *destlen;
+    s.outcnt = 0;
+    s.in = source;
+    s.inlen = *sourcelen;
+    s.incnt = 0;
+    s.bitbuf = 0;
+    s.bitcnt = 0;
+    s.error = 0;
+
+    do {
+        last = cinf_bits(&s, 1);
+        type = cinf_bits(&s, 2);
+        if (s.error) {
+            err = 2;
+            break;
+        }
+        err = type == 0 ?
+                cinf_stored(&s) :
+                (type == 1 ?
+                    cinf_fixed(&s) :
+                    (type == 2 ?
+                        cinf_dynamic(&s) :
+                        -1));
+        if (err != 0) break;
+    } while (!last);
+
+    if (err <= 0) {
+        *destlen = s.outcnt;
+        *sourcelen = s.incnt;
+    }
+    return err;
+}
+
+static int cinf_inflate(unsigned char *out, unsigned long outlen,
+                        const unsigned char *in, unsigned long inlen) {
+    unsigned long n, m;
+    int rc;
+    if (!out || !in) return -12;
+    n = outlen;
+    m = inlen;
+    rc = cinf_puff(out, &n, in, &m);
+    if (rc) return rc;
+    if (n != outlen || m != inlen) return 3;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *abi = "INF1";
+    const unsigned long long *block;
+    unsigned long long op;
+
+    if (abi[0] != 'I' || argc < 2 || !argv[1]) return CINF_BAD_REQUEST;
+    block = (const unsigned long long *)argv[1];
+    op = block[0];
+    if (op == 0ULL) {
+        int rc = cinf_inflate((unsigned char *)block[1],
+                              (unsigned long)block[2],
+                              (const unsigned char *)block[3],
+                              (unsigned long)block[4]);
+        if (block[5] != 0ULL) {
+            int *rc_out = (int *)block[5];
+            *rc_out = rc;
+        }
+        return rc;
+    }
+    return CINF_BAD_REQUEST;
+}

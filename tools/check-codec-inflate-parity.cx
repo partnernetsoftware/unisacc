@@ -1,0 +1,744 @@
+/* tools/check-codec-inflate-parity.cx -- Parity gate for codec inflate tape guest (codec.o):
+ * compiles exec/tape/guests/codec_inflate_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/runtime/codec.cx
+ * across cxcodec_inflate boundary cases:
+ * stored blocks (empty, single, multi-block, binary),
+ * fixed Huffman (empty, literals <144 & >=144, LZ77 back-reference & overlapping copy, multi-block),
+ * dynamic Huffman (literals, RLE code-length 16/17/18, overlapping LZ77 back-reference, multi-block),
+ * empty input, null pointers, invalid block/header/distance/length/truncation/exact-extent rejection,
+ * and bad request rejection.
+ *
+ * Marker: CHECK_CODEC_INFLATE_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use runtime.codec
+#pragma cx use runtime.tape_exec
+
+static int g_cip_pass = 0;
+static int g_cip_fail = 0;
+static int g_cip_cases = 0;
+
+static void *g_cip_asm_run = 0;
+static void *g_cip_asm_bind = 0;
+static void *g_cip_asm_disp = 0;
+
+static char g_cip_tmp_dir[512];
+static char g_cip_so_path[600];
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} CipEnv;
+
+typedef struct {
+    unsigned char buf[4096];
+    int len;
+    unsigned int bitbuf;
+    int bitcnt;
+} CipBitWriter;
+
+static void bw_init(CipBitWriter *w) {
+    w->len = 0;
+    w->bitbuf = 0U;
+    w->bitcnt = 0;
+}
+
+static void bw_put(CipBitWriter *w, unsigned int val, int nbits) {
+    w->bitbuf |= (val << w->bitcnt);
+    w->bitcnt += nbits;
+    while (w->bitcnt >= 8) {
+        w->buf[w->len++] = (unsigned char)(w->bitbuf & 0xFFU);
+        w->bitbuf >>= 8;
+        w->bitcnt -= 8;
+    }
+}
+
+static void bw_put_rev(CipBitWriter *w, unsigned int code, int nbits) {
+    int i;
+    for (i = nbits - 1; i >= 0; i--) {
+        bw_put(w, (code >> i) & 1U, 1);
+    }
+}
+
+static void bw_align(CipBitWriter *w) {
+    if (w->bitcnt > 0) {
+        w->buf[w->len++] = (unsigned char)(w->bitbuf & 0xFFU);
+        w->bitbuf = 0U;
+        w->bitcnt = 0;
+    }
+}
+
+static void bw_put_byte_raw(CipBitWriter *w, unsigned char b) {
+    w->buf[w->len++] = b;
+}
+
+static void bw_fixed_lit(CipBitWriter *w, int sym) {
+    if (sym < 144) {
+        bw_put_rev(w, (unsigned int)(0x30 + sym), 8);
+    } else if (sym < 256) {
+        bw_put_rev(w, (unsigned int)(0x190 + (sym - 144)), 9);
+    } else if (sym < 280) {
+        bw_put_rev(w, (unsigned int)(sym - 256), 7);
+    } else {
+        bw_put_rev(w, (unsigned int)(0xC0 + (sym - 280)), 8);
+    }
+}
+
+static void bw_stored_block(CipBitWriter *w, int is_last, const unsigned char *data, int n) {
+    int i;
+    unsigned int un = (unsigned int)n;
+    unsigned int nlen = (~un) & 0xFFFFU;
+    bw_put(w, is_last ? 1U : 0U, 1);
+    bw_put(w, 0U, 2);
+    bw_align(w);
+    bw_put_byte_raw(w, (unsigned char)(un & 0xFFU));
+    bw_put_byte_raw(w, (unsigned char)((un >> 8) & 0xFFU));
+    bw_put_byte_raw(w, (unsigned char)(nlen & 0xFFU));
+    bw_put_byte_raw(w, (unsigned char)((nlen >> 8) & 0xFFU));
+    for (i = 0; i < n; i++) bw_put_byte_raw(w, data[i]);
+}
+
+static void cip_ck(int ok, const char *name) {
+    if (ok) {
+        g_cip_pass++;
+        sy_printf("PASS\tcheck-codec-inflate-parity.%s\n", name);
+    } else {
+        g_cip_fail++;
+        sy_printf("FAIL\tcheck-codec-inflate-parity.%s\n", name);
+    }
+}
+
+static void cip_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long args[2];
+    int kinds[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *vals[2];
+    args[0] = (unsigned long)mem;
+    args[1] = (unsigned long)limit;
+    vals[0] = &args[0];
+    vals[1] = &args[1];
+    (void)sy_ffi_call(g_cip_asm_bind, SY_FFI_VOID, kinds, vals, 2, 2, 0);
+}
+
+static long long cip_asm_run(const unsigned long long *args) {
+    unsigned long p = (unsigned long)args;
+    int kinds[1] = {SY_FFI_ULONG};
+    void *vals[1] = {&p};
+    long out = -999;
+    if (sy_ffi_call(g_cip_asm_run, SY_FFI_LONG, kinds, vals, 1, 1, &out) != 0) return -999LL;
+    return (long long)out;
+}
+
+static long long cip_asm_disp(unsigned long long slot,
+                              unsigned long long a0, unsigned long long a1,
+                              unsigned long long a2, unsigned long long a3,
+                              unsigned long long a4, unsigned long long a5) {
+    unsigned long xs[7];
+    int kinds[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                    SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *vals[7];
+    long out = -38;
+    int i;
+    xs[0] = (unsigned long)slot;
+    xs[1] = (unsigned long)a0; xs[2] = (unsigned long)a1; xs[3] = (unsigned long)a2;
+    xs[4] = (unsigned long)a3; xs[5] = (unsigned long)a4; xs[6] = (unsigned long)a5;
+    for (i = 0; i < 7; i++) vals[i] = &xs[i];
+    if (sy_ffi_call(g_cip_asm_disp, SY_FFI_LONG, kinds, vals, 7, 7, &out) != 0) return -38LL;
+    return (long long)out;
+}
+
+static int cip_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_cip_tmp_dir, sizeof g_cip_tmp_dir, "%s/unisacc-codec-inflate-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_cip_tmp_dir, 0700);
+    if (cx_fmt(g_cip_so_path, sizeof g_cip_so_path, "%s/tapemode.so", g_cip_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-codec-inflate-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_cip_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-codec-inflate-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_cip_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-codec-inflate-parity: dlopen failed\n");
+            return 1;
+        }
+        g_cip_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_cip_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_cip_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_cip_asm_run || !g_cip_asm_bind || !g_cip_asm_disp) {
+            sy_eprintf("check-codec-inflate-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int cip_mem_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i = 0ULL;
+    while (i < n) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static unsigned long long cip_rd_u(const unsigned char *p, int n) {
+    unsigned long long v = 0ULL;
+    int i;
+    for (i = 0; i < n; i++) v |= ((unsigned long long)p[i]) << (i * 8);
+    return v;
+}
+
+static int cip_env_init(CipEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off;
+    unsigned long long bss_size;
+    unsigned long long data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = cip_rd_u(slice + 64 + 12, 8);
+    e->data_off = cip_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = cip_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = cip_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = cip_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + 65536ULL + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void cip_env_free(CipEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void cip_prep_mem(CipEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static int cip_exec_both(CipEnv *e, const unsigned char *init_mem, int argc_val, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    g_cip_cases++;
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    /* Arm A (asm) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 8000000ULL; aa[4] = (unsigned long long)argc_val; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_cip_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    cip_asm_bind(e->ma, e->memlimit);
+    rca = cip_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* Arm B (portable) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)cip_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    cip_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !cip_mem_eq(e->ia, e->ic, e->ibm_cap) || !cip_mem_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("INFLATE_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static int cip_test_inflate(CipEnv *e, unsigned char *init_mem,
+                            const unsigned char *in_buf, unsigned long inlen,
+                            unsigned long outlen,
+                            int null_out, int null_in,
+                            int expect_rc,
+                            const unsigned char *expect_out) {
+    unsigned long long *ga, *ba;
+    unsigned long long rc_off = e->work_off;
+    unsigned long long in_off = rc_off + 16ULL;
+    unsigned long long out_off = in_off + 8192ULL;
+    unsigned char h_out[8192];
+    int h_rc;
+
+    if (inlen > 8192UL || outlen > 8192UL) return 0;
+    mm_fill(h_out, (long)sizeof h_out, 0xA5, (long)sizeof h_out);
+    h_rc = cxcodec_inflate(null_out ? 0 : h_out, outlen,
+                           null_in ? 0 : in_buf, inlen);
+    if (h_rc != expect_rc) {
+        sy_eprintf("INFLATE_HOST_RC\texp=%d\thost=%d\tinlen=%lu\toutlen=%lu\n",
+                   expect_rc, h_rc, inlen, outlen);
+        return 0;
+    }
+    if (expect_rc == 0 && expect_out && outlen > 0UL) {
+        if (!cip_mem_eq(h_out, expect_out, (unsigned long long)outlen)) {
+            sy_eprintf("INFLATE_HOST_OUT_DIFF\toutlen=%lu\n", outlen);
+            return 0;
+        }
+    }
+
+    cip_prep_mem(e);
+    *(int *)(e->ma + rc_off) = 0x55AA55AA;
+    if (!null_in && in_buf && inlen > 0UL) {
+        mm_copy(e->ma + in_off, (long)inlen, in_buf, (long)inlen);
+    }
+    mm_fill(e->ma + out_off, 8192L, 0xA5, 8192L);
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 0ULL;
+    ba[1] = null_out ? 0ULL : (unsigned long long)(e->ma + out_off);
+    ba[2] = (unsigned long long)outlen;
+    ba[3] = null_in ? 0ULL : (unsigned long long)(e->ma + in_off);
+    ba[4] = (unsigned long long)inlen;
+    ba[5] = (unsigned long long)(e->ma + rc_off);
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!cip_exec_both(e, init_mem, 2, expect_rc)) return 0;
+
+    if (*(int *)(e->ma + rc_off) != expect_rc) {
+        sy_eprintf("INFLATE_GUEST_RC_OUT\texp=%d\tgot=%d\n", expect_rc, *(int *)(e->ma + rc_off));
+        return 0;
+    }
+    if (!null_out && outlen > 0UL) {
+        if (!cip_mem_eq(e->ma + out_off, h_out, (unsigned long long)outlen)) {
+            sy_eprintf("INFLATE_GUEST_OUT_DIFF\toutlen=%lu\n", outlen);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Helper: emit a dynamic Huffman block with:
+ * - code-length tree: sym 0 -> len 2 (00), sym 2 -> len 2 (01), sym 3 -> len 2 (10), sym 18 -> len 2 (11)
+ * - lit/len tree (nlen=266, ndist=2):
+ *   'A'(65)=2, 'B'(66)=2, 'C'(67)=3, EOB(256)=3, len257(3)=3, len265(11-12)=3
+ *   canonical codes:
+ *     'A'(65): len 2, code 00
+ *     'B'(66): len 2, code 01
+ *     'C'(67): len 3, code 100
+ *     EOB(256): len 3, code 101
+ *     257(len=3): len 3, code 110
+ *     265(len=11+1bit): len 3, code 111
+ *   (sum = 2/4 + 4/8 = 1.0, exact complete tree)
+ * - dist tree (ndist=2):
+ *   dist0(d=1)=1 (code 0), dist2(d=3)=1 (code 1)
+ *   Wait: ndist=3 -> dist0(d=1)=1 (0), dist1(d=2)=0, dist2(d=3)=1 (1)
+ *   (sum = 2/2 = 1.0, exact complete tree)
+ */
+static void build_dynamic_overlap_stream(CipBitWriter *w, int is_last) {
+    /* Header: BFINAL, BTYPE=2 (dynamic) */
+    bw_put(w, is_last ? 1U : 0U, 1);
+    bw_put(w, 2U, 2);
+    /* HLIT = 266 - 257 = 9, HDIST = 3 - 1 = 2, HCLEN = 10 - 4 = 6
+     * order[0..9] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5}
+     * We only need syms {18, 0, 1, 2, 3}? Order has 1, 2, 3 at indices 17, 15, 13!
+     * So set HCLEN = 18 - 4 = 14 (ncode=18, covers up to order[17]=1).
+     * Active code-length syms: 0, 1, 2, 3, 18 -> 5 syms.
+     * Lengths: 0->2 (00), 1->3 (100), 2->2 (01), 3->3 (101), 18->2 (11)?
+     * Wait: 3/4 + 2/8 = 1.0!
+     * Canonical order for lengths {0:2, 2:2, 18:2, 1:3, 3:3}:
+     *   sym 0:  len 2, code 00
+     *   sym 2:  len 2, code 01
+     *   sym 18: len 2, code 10
+     *   sym 1:  len 3, code 110
+     *   sym 3:  len 3, code 111
+     */
+    bw_put(w, 9U, 5);   /* HLIT -> nlen = 266 */
+    bw_put(w, 2U, 5);   /* HDIST -> ndist = 3 */
+    bw_put(w, 14U, 4);  /* HCLEN -> ncode = 18 */
+
+    /* Code-length lengths in order[0..17]:
+     * 0:16->0, 1:17->0, 2:18->2, 3:0->2, 4:8->0, 5:7->0, 6:9->0, 7:6->0,
+     * 8:10->0, 9:5->0, 10:11->0, 11:4->0, 12:12->0, 13:3->3, 14:13->0,
+     * 15:2->2, 16:14->0, 17:1->3
+     */
+    {
+        static const unsigned int cl_lens[18] = {
+            0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2, 0, 3
+        };
+        int i;
+        for (i = 0; i < 18; i++) bw_put(w, cl_lens[i], 3);
+    }
+
+    /* Emit nlen + ndist = 266 + 3 = 269 code lengths:
+     * 0..64 (65 zeros): sym 18 (10) + (65-11=54 in 7 bits)
+     */
+    bw_put_rev(w, 2U, 2); bw_put(w, 54U, 7);
+    /* 65('A')=2 (01), 66('B')=2 (01), 67('C')=3 (111) */
+    bw_put_rev(w, 1U, 2);
+    bw_put_rev(w, 1U, 2);
+    bw_put_rev(w, 7U, 3);
+    /* 68..255 (188 zeros): 138 zeros (18 + 127) + 50 zeros (18 + 39) */
+    bw_put_rev(w, 2U, 2); bw_put(w, 127U, 7);
+    bw_put_rev(w, 2U, 2); bw_put(w, 39U, 7);
+    /* 256(EOB)=3 (111), 257(len=3)=3 (111) */
+    bw_put_rev(w, 7U, 3);
+    bw_put_rev(w, 7U, 3);
+    /* 258..264 (7 zeros): seven sym 0 (00) */
+    {
+        int i;
+        for (i = 0; i < 7; i++) bw_put_rev(w, 0U, 2);
+    }
+    /* 265(len=11..12)=3 (111) */
+    bw_put_rev(w, 7U, 3);
+    /* dist 0..2: dist0=1 (110), dist1=0 (00), dist2=1 (110) */
+    bw_put_rev(w, 6U, 3);
+    bw_put_rev(w, 0U, 2);
+    bw_put_rev(w, 6U, 3);
+
+    /* Data:
+     * 'A' (00), 'B' (01), 'C' (100)
+     * overlap copy dist=3 (code 1), len=12 (sym 265=111, extra 1 bit = 1) -> "ABCABCABCABC"
+     * overlap copy dist=1 (code 0), len=11 (sym 265=111, extra 1 bit = 0) -> "CCCCCCCCCCC"
+     * copy dist=3 (code 1), len=3 (sym 257=110) -> "CCC"
+     * 'A' (00)
+     * EOB (101)
+     */
+    bw_put_rev(w, 0U, 2); /* 'A' */
+    bw_put_rev(w, 1U, 2); /* 'B' */
+    bw_put_rev(w, 4U, 3); /* 'C' */
+    bw_put_rev(w, 7U, 3); bw_put(w, 1U, 1); bw_put_rev(w, 1U, 1); /* len=12, dist=3 */
+    bw_put_rev(w, 7U, 3); bw_put(w, 0U, 1); bw_put_rev(w, 0U, 1); /* len=11, dist=1 */
+    bw_put_rev(w, 6U, 3); bw_put_rev(w, 1U, 1);                   /* len=3, dist=3 */
+    bw_put_rev(w, 0U, 2); /* 'A' */
+    bw_put_rev(w, 5U, 3); /* EOB */
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600];
+    unsigned char *slice = 0;
+    unsigned char *init_mem = 0;
+    int64_t slen = 0;
+    int built = 0;
+    CipEnv env;
+
+    if (cip_setup_asm_so() != 0) {
+        sy_printf("CHECK_CODEC_INFLATE_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/codec_inflate_guest.tape", g_cip_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/codec_inflate_guest.tapeslice", g_cip_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/codec_inflate_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) {
+                built = 1;
+            }
+        }
+    }
+    cip_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_CODEC_INFLATE_PARITY\tpassed=%d\tfailed=%d\n", g_cip_pass, g_cip_fail);
+        return 1;
+    }
+
+    if (!cip_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_CODEC_INFLATE_PARITY\tpassed=%d\tfailed=%d\n", g_cip_pass, g_cip_fail + 1);
+        return 1;
+    }
+    init_mem = (unsigned char *)mm_alloc((size_t)env.memlimit);
+    if (!init_mem) {
+        cip_env_free(&env);
+        mm_free(slice);
+        sy_printf("CHECK_CODEC_INFLATE_PARITY\tpassed=%d\tfailed=%d\n", g_cip_pass, g_cip_fail + 1);
+        return 1;
+    }
+
+    /* 1. Stored blocks: empty, single text, 256-byte binary, multi-block */
+    {
+        CipBitWriter w;
+        unsigned char bin256[256];
+        unsigned char multi_exp[16];
+        const unsigned char hello[20] = "hello unisacc stored";
+        int i, ok = 1;
+
+        /* empty stored block */
+        bw_init(&w);
+        bw_stored_block(&w, 1, 0, 0);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 0UL, 0, 0, 0, 0)) ok = 0;
+
+        /* single stored block */
+        bw_init(&w);
+        bw_stored_block(&w, 1, hello, 20);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 20UL, 0, 0, 0, hello)) ok = 0;
+
+        /* 256-byte binary stored block */
+        for (i = 0; i < 256; i++) bin256[i] = (unsigned char)i;
+        bw_init(&w);
+        bw_stored_block(&w, 1, bin256, 256);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 256UL, 0, 0, 0, bin256)) ok = 0;
+
+        /* multi-block stored (3 blocks) */
+        for (i = 0; i < 16; i++) multi_exp[i] = (unsigned char)('a' + i);
+        bw_init(&w);
+        bw_stored_block(&w, 0, multi_exp, 5);
+        bw_stored_block(&w, 0, multi_exp + 5, 0);
+        bw_stored_block(&w, 1, multi_exp + 5, 11);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 16UL, 0, 0, 0, multi_exp)) ok = 0;
+
+        cip_ck(ok, "stored-blocks");
+    }
+
+    /* 2. Fixed Huffman: empty, literals (<144 and >=144), LZ77 overlapping copy */
+    {
+        CipBitWriter w;
+        unsigned char lits[256];
+        unsigned char lz_exp[32];
+        int i, ok = 1;
+
+        /* empty fixed block */
+        bw_init(&w);
+        bw_put(&w, 1U, 1);
+        bw_put(&w, 1U, 2);
+        bw_fixed_lit(&w, 256);
+        bw_align(&w);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 0UL, 0, 0, 0, 0)) ok = 0;
+
+        /* all 256 literal bytes (covers 8-bit <144 and 9-bit >=144) */
+        bw_init(&w);
+        bw_put(&w, 1U, 1);
+        bw_put(&w, 1U, 2);
+        for (i = 0; i < 256; i++) {
+            lits[i] = (unsigned char)i;
+            bw_fixed_lit(&w, i);
+        }
+        bw_fixed_lit(&w, 256);
+        bw_align(&w);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 256UL, 0, 0, 0, lits)) ok = 0;
+
+        /* fixed Huffman with overlapping LZ77: "XY" + (dist=2, len=14) + (dist=1, len=16) = 32 bytes */
+        lz_exp[0] = 'X';
+        lz_exp[1] = 'Y';
+        for (i = 2; i < 16; i++) lz_exp[i] = lz_exp[i - 2];
+        for (i = 16; i < 32; i++) lz_exp[i] = lz_exp[i - 1];
+        bw_init(&w);
+        bw_put(&w, 1U, 1);
+        bw_put(&w, 1U, 2);
+        bw_fixed_lit(&w, 'X');
+        bw_fixed_lit(&w, 'Y');
+        /* len=14 -> sym 266 (base 13, 1 extra bit = 1); dist=2 -> code 1 (5 bits MSB) */
+        bw_fixed_lit(&w, 266);
+        bw_put(&w, 1U, 1);
+        bw_put_rev(&w, 1U, 5);
+        /* len=16 -> sym 267 (base 15, 1 extra bit = 1); dist=1 -> code 0 (5 bits MSB) */
+        bw_fixed_lit(&w, 267);
+        bw_put(&w, 1U, 1);
+        bw_put_rev(&w, 0U, 5);
+        bw_fixed_lit(&w, 256);
+        bw_align(&w);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 32UL, 0, 0, 0, lz_exp)) ok = 0;
+
+        cip_ck(ok, "fixed-huffman-and-overlap-lz77");
+    }
+
+    /* 3. Dynamic Huffman (RLE code-length + overlapping LZ77) and mixed multi-block */
+    {
+        CipBitWriter w;
+        const unsigned char dyn_exp[30] = "ABCABCABCABCABCCCCCCCCCCCCCCCA";
+        unsigned char mix_exp[38];
+        int i, ok = 1;
+
+        /* standalone dynamic block */
+        bw_init(&w);
+        build_dynamic_overlap_stream(&w, 1);
+        bw_align(&w);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 30UL, 0, 0, 0, dyn_exp)) ok = 0;
+
+        /* mixed multi-block: stored("1234") + fixed("5678") + dynamic(dyn_exp) */
+        mix_exp[0] = '1'; mix_exp[1] = '2'; mix_exp[2] = '3'; mix_exp[3] = '4';
+        mix_exp[4] = '5'; mix_exp[5] = '6'; mix_exp[6] = '7'; mix_exp[7] = '8';
+        for (i = 0; i < 30; i++) mix_exp[8 + i] = dyn_exp[i];
+        bw_init(&w);
+        bw_stored_block(&w, 0, mix_exp, 4);
+        bw_put(&w, 0U, 1);
+        bw_put(&w, 1U, 2);
+        bw_fixed_lit(&w, '5');
+        bw_fixed_lit(&w, '6');
+        bw_fixed_lit(&w, '7');
+        bw_fixed_lit(&w, '8');
+        bw_fixed_lit(&w, 256);
+        build_dynamic_overlap_stream(&w, 1);
+        bw_align(&w);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 38UL, 0, 0, 0, mix_exp)) ok = 0;
+
+        cip_ck(ok, "dynamic-huffman-overlap-and-mixed");
+    }
+
+    /* 4. Empty input, null pointers, and exact-extent / overflow rejection */
+    {
+        CipBitWriter w;
+        const unsigned char dummy[4] = {1, 2, 3, 4};
+        const unsigned char hi[2] = {'H', 'i'};
+        int ok = 1;
+
+        /* empty input -> rc=2 */
+        if (!cip_test_inflate(&env, init_mem, dummy, 0UL, 0UL, 0, 0, 2, 0)) ok = 0;
+        if (!cip_test_inflate(&env, init_mem, dummy, 0UL, 4UL, 0, 0, 2, 0)) ok = 0;
+
+        /* null out / null in -> rc=-12 */
+        if (!cip_test_inflate(&env, init_mem, dummy, 4UL, 4UL, 1, 0, -12, 0)) ok = 0;
+        if (!cip_test_inflate(&env, init_mem, dummy, 4UL, 4UL, 0, 1, -12, 0)) ok = 0;
+
+        /* stored "Hi": outlen too small -> rc=1; outlen too large -> rc=3; trailing byte -> rc=3 */
+        bw_init(&w);
+        bw_stored_block(&w, 1, hi, 2);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 1UL, 0, 0, 1, 0)) ok = 0;
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 3UL, 0, 0, 3, 0)) ok = 0;
+        bw_put_byte_raw(&w, 0x00);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 2UL, 0, 0, 3, 0)) ok = 0;
+
+        cip_ck(ok, "empty-null-overflow-and-exact-extent");
+    }
+
+    /* 5. Invalid deflate streams (BTYPE=3, bad NLEN, truncated, bad dynamic, dist too far) */
+    {
+        CipBitWriter w;
+        unsigned char bad_btype[1] = {0x07}; /* BFINAL=1, BTYPE=3 */
+        unsigned char bad_nlen[5] = {0x01, 0x01, 0x00, 0x00, 0x00}; /* LEN=1, NLEN=0 */
+        unsigned char trunc_stored[5] = {0x01, 0x02, 0x00, 0xFD, 0xFF}; /* LEN=2, 0 data bytes */
+        int ok = 1;
+
+        /* BTYPE=3 -> rc=-1 */
+        if (!cip_test_inflate(&env, init_mem, bad_btype, 1UL, 4UL, 0, 0, -1, 0)) ok = 0;
+
+        /* stored LEN != ~NLEN -> rc=-2 */
+        if (!cip_test_inflate(&env, init_mem, bad_nlen, 5UL, 4UL, 0, 0, -2, 0)) ok = 0;
+
+        /* truncated stored block -> rc=2 */
+        if (!cip_test_inflate(&env, init_mem, trunc_stored, 5UL, 2UL, 0, 0, 2, 0)) ok = 0;
+
+        /* dynamic HLIT=30 (nlen=287 > 286) -> rc=-3 */
+        bw_init(&w);
+        bw_put(&w, 1U, 1);
+        bw_put(&w, 2U, 2);
+        bw_put(&w, 30U, 5);
+        bw_put(&w, 0U, 5);
+        bw_put(&w, 0U, 4);
+        bw_align(&w);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 4UL, 0, 0, -3, 0)) ok = 0;
+
+        /* fixed Huffman LZ77 distance too far (dist=2 when outcnt=1) -> rc=-11 */
+        bw_init(&w);
+        bw_put(&w, 1U, 1);
+        bw_put(&w, 1U, 2);
+        bw_fixed_lit(&w, 'A');
+        bw_fixed_lit(&w, 257); /* len=3 */
+        bw_put_rev(&w, 1U, 5); /* dist=2 > outcnt=1 */
+        bw_fixed_lit(&w, 256);
+        bw_align(&w);
+        if (!cip_test_inflate(&env, init_mem, w.buf, (unsigned long)w.len, 4UL, 0, 0, -11, 0)) ok = 0;
+
+        /* truncated fixed Huffman (no EOB) -> decode sets s.error=2 and returns -10 */
+        {
+            unsigned char trunc_fix[1] = {0xFA}; /* BFINAL=0, BTYPE=1, then 11111 (incomplete) */
+            if (!cip_test_inflate(&env, init_mem, trunc_fix, 1UL, 4UL, 0, 0, -10, 0)) ok = 0;
+        }
+
+        cip_ck(ok, "invalid-streams-and-oob-rejection");
+    }
+
+    /* 6. Bad request rejection (unknown op, argc < 2, null argv[1]) */
+    {
+        unsigned long long *ga, *ba;
+        int ok = 1;
+        cip_prep_mem(&env);
+        ga = (unsigned long long *)(env.ma + env.argv_at);
+        ba = (unsigned long long *)(env.ma + env.argbuf_off);
+        ba[0] = 1ULL;
+        ga[0] = (unsigned long long)(env.ma + env.argbuf_off + 200ULL);
+        ga[1] = (unsigned long long)ba;
+        ga[2] = 0ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!cip_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        if (!cip_exec_both(&env, init_mem, 1, 16)) ok = 0;
+
+        ga[1] = 0ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!cip_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        cip_ck(ok, "bad-request-rejection");
+    }
+
+    mm_free(init_mem);
+    cip_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_CODEC_INFLATE_PARITY\tpassed=%d\tfailed=%d\tcases=%d\n",
+              g_cip_pass, g_cip_fail, g_cip_cases);
+    return g_cip_fail ? 1 : 0;
+}
