@@ -4,8 +4,6 @@
 #pragma unisa use runtime.runexec
 #pragma unisa use runtime.unitcache
 #pragma cx use runtime.resident_model
-#pragma cx use runtime.model_decode
-#pragma cx use runtime.model_lifetime
 /* CxCodecCrc matches cx/runtime/codec.cx.
    core_run comes from the assembly kernel. core_run_take and core_run_budget
    stay in the transition object. */
@@ -35,8 +33,6 @@ static void ex_why(char *why, int cap, const char *msg) {
     if (msg) while (msg[i] && i + 1 < cap) { why[i] = msg[i]; i = i + 1; }
     why[i] = 0;
 }
-static void *ex_alloc(void *p, size_t n) { return realloc(p, n ? n : 1); }
-static void ex_drop(void *p) { free(p); }
 
 static void ex_model(CoreModel *m, const CxModel *src) {
     memset(m, 0, sizeof *m);
@@ -63,21 +59,22 @@ static void ex_model(CoreModel *m, const CxModel *src) {
 }
 
 static long long ex_last_steps = -1;
+static CoreModel ex_core; static int ex_held;
+void ex_unload(void);
 long long ex_steps_last(void) { return ex_last_steps; }
 int ex_pp(const unsigned char *comp, long n, int raw, unsigned crc, int compressed,
           unsigned char *input, int inputn, const char *src,
           unsigned char **outb, long *outn, char *why, int cap) {
     unsigned char *rawb;
     int own;
-    CxDecode dec;
+    const CxModel *rm;
+    const char *err;
     CoreModel model;
     CoreResult result;
     uint32_t got;
     int st; long long ex_budget_now(void), bud;
     int cxcodec_inflate(unsigned char *, unsigned long, const unsigned char *, unsigned long);
     int cxcodec_crc(CxCodecCrc *, const char *, int, uint32_t *);
-    int cxmd_decode(CxDecode *, const unsigned char *, long);
-    void cxml_release(CxModel *, void (*)(void *));
     if (!outb || !outn || n < 0 || raw <= 0 || inputn < 0 || (n > 0 && !comp) || (inputn > 0 && !input)) {
         ex_why(why, cap, "bad argument");
         return 4;
@@ -115,17 +112,14 @@ int ex_pp(const unsigned char *comp, long n, int raw, unsigned crc, int compress
             mc_put(comp, (unsigned long)n, rawb, (unsigned long)raw);
         }
     }
-    memset(&dec, 0, sizeof dec);
-    dec.allocate = ex_alloc;
-    dec.release = ex_drop;
-    if (cxmd_decode(&dec, rawb, raw)) {
-        ex_why(why, cap, dec.why ? dec.why : "invalid model input");
-        cxml_release(&dec.model, ex_drop);
+    ex_unload();
+    if (cxrm_load(rawb, raw, &rm, &err)) {
+        ex_why(why, cap, err ? err : "invalid model input");
         if (own) free(rawb);
         return 1;
     }
     if (own) free(rawb);
-    ex_model(&model, &dec.model);
+    ex_model(&model, rm);
     memset(&result, 0, sizeof result); result.steps = -1; ex_last_steps = -1;
     st = (bud = ex_budget_now()) < 0 ? 2 : (st = core_run(&model, input, inputn, src ? src : "", bud, &result), ex_last_steps = result.steps, st);
     if (st) {
@@ -141,21 +135,19 @@ int ex_pp(const unsigned char *comp, long n, int raw, unsigned crc, int compress
         i = 0;
         while (i < lim) { msg[i] = result.reason[i]; i = i + 1; }
         msg[i] = 0;
-        cxml_release(&dec.model, ex_drop);
+        cxrm_unload();
         free(result.err.b);
         free(result.out.b);
         ex_why(why, cap, msg[0] ? msg : "e2");
         return st;
     }
-    cxml_release(&dec.model, ex_drop);
+    cxrm_unload();
     free(result.err.b);
     *outb = result.out.b;
     *outn = result.out.n;
     ex_why(why, cap, 0);
     return 0;
 }
-
-static CoreModel ex_core; static int ex_held;
 
 int ex_inflate(unsigned char *out, unsigned long outlen,
                const unsigned char *in, unsigned long inlen) {

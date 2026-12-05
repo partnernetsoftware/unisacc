@@ -1,0 +1,579 @@
+/* tools/check-cli-parity.cx -- Parity gate for cli tape guest (cli.o):
+ * compiles exec/tape/guests/cli_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/driver/cli.cx
+ * across cxc_entry_word, cxc_entry_matches, cxc_compat_word, cxc_inspect_word,
+ * cxc_resource_word, cxc_bare_include, cxc_option_name, and cxc_option_form
+ * over the full cxc_options vocabulary plus empty/prefix/invalid boundaries.
+ *
+ * Marker: CHECK_CLI_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use driver.cli
+#pragma cx use runtime.tape_exec
+
+static int g_clp_pass = 0;
+static int g_clp_fail = 0;
+static int g_clp_cases = 0;
+
+static void *g_clp_asm_run = 0;
+static void *g_clp_asm_bind = 0;
+static void *g_clp_asm_disp = 0;
+
+static char g_clp_tmp_dir[512];
+static char g_clp_so_path[600];
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} ClpEnv;
+
+static void clp_ck(int ok, const char *name) {
+    if (ok) {
+        g_clp_pass++;
+        sy_printf("PASS\tcheck-cli-parity.%s\n", name);
+    } else {
+        g_clp_fail++;
+        sy_printf("FAIL\tcheck-cli-parity.%s\n", name);
+    }
+}
+
+static void clp_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long args[2];
+    int kinds[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *vals[2];
+    args[0] = (unsigned long)mem;
+    args[1] = (unsigned long)limit;
+    vals[0] = &args[0];
+    vals[1] = &args[1];
+    (void)sy_ffi_call(g_clp_asm_bind, SY_FFI_VOID, kinds, vals, 2, 2, 0);
+}
+
+static long long clp_asm_run(const unsigned long long *args) {
+    unsigned long p = (unsigned long)args;
+    int kinds[1] = {SY_FFI_ULONG};
+    void *vals[1] = {&p};
+    long out = -999;
+    if (sy_ffi_call(g_clp_asm_run, SY_FFI_LONG, kinds, vals, 1, 1, &out) != 0) return -999LL;
+    return (long long)out;
+}
+
+static long long clp_asm_disp(unsigned long long slot,
+                              unsigned long long a0, unsigned long long a1,
+                              unsigned long long a2, unsigned long long a3,
+                              unsigned long long a4, unsigned long long a5) {
+    unsigned long xs[7];
+    int kinds[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                    SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *vals[7];
+    long out = -38;
+    int i;
+    xs[0] = (unsigned long)slot;
+    xs[1] = (unsigned long)a0; xs[2] = (unsigned long)a1; xs[3] = (unsigned long)a2;
+    xs[4] = (unsigned long)a3; xs[5] = (unsigned long)a4; xs[6] = (unsigned long)a5;
+    for (i = 0; i < 7; i++) vals[i] = &xs[i];
+    if (sy_ffi_call(g_clp_asm_disp, SY_FFI_LONG, kinds, vals, 7, 7, &out) != 0) return -38LL;
+    return (long long)out;
+}
+
+static int clp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_clp_tmp_dir, sizeof g_clp_tmp_dir, "%s/unisacc-cli-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_clp_tmp_dir, 0700);
+    if (cx_fmt(g_clp_so_path, sizeof g_clp_so_path, "%s/tapemode.so", g_clp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-cli-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_clp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-cli-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_clp_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-cli-parity: dlopen failed\n");
+            return 1;
+        }
+        g_clp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_clp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_clp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_clp_asm_run || !g_clp_asm_bind || !g_clp_asm_disp) {
+            sy_eprintf("check-cli-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int clp_mem_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i = 0ULL;
+    while (i < n) {
+        if (a[i] != b[i]) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static unsigned long long clp_put_str(unsigned char *base, unsigned long long *cursor, const char *s) {
+    unsigned long long off;
+    unsigned long long i = 0ULL;
+    if (!s) return 0ULL;
+    off = *cursor;
+    while (s[i]) {
+        base[off + i] = (unsigned char)s[i];
+        i++;
+    }
+    base[off + i] = 0;
+    *cursor = (off + i + 8ULL) & ~7ULL;
+    return (unsigned long long)(base + off);
+}
+
+static unsigned long long clp_rd_u(const unsigned char *p, int n) {
+    unsigned long long v = 0ULL;
+    int i;
+    for (i = 0; i < n; i++) v |= ((unsigned long long)p[i]) << (i * 8);
+    return v;
+}
+
+static int clp_env_init(ClpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off;
+    unsigned long long bss_size;
+    unsigned long long data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = clp_rd_u(slice + 64 + 12, 8);
+    e->data_off = clp_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = clp_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = clp_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = clp_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + 4096ULL + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void clp_env_free(ClpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void clp_prep_mem(ClpEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static int clp_exec_both(ClpEnv *e, const unsigned char *init_mem, int argc_val, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    g_clp_cases++;
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    /* Arm A (asm) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 2000000ULL; aa[4] = (unsigned long long)argc_val; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_clp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    clp_asm_bind(e->ma, e->memlimit);
+    rca = clp_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* Arm B (portable) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)clp_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    clp_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !clp_mem_eq(e->ia, e->ic, e->ibm_cap) || !clp_mem_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("CLI_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static int clp_ref_bare_include(const char *s) {
+    return s && s[0] == 'i' && s[1] == 'n' && s[2] == 'c' && s[3] == 'l'
+        && s[4] == 'u' && s[5] == 'd' && s[6] == 'e'
+        && (s[7] == 0 || s[7] == '/');
+}
+
+static int clp_test_str_op(ClpEnv *e, unsigned char *init_mem, unsigned long long op,
+                           const char *word, int expect_rc) {
+    unsigned long long cursor;
+    unsigned long long *ga, *ba;
+    unsigned long long p_word;
+
+    clp_prep_mem(e);
+    cursor = e->work_off;
+    p_word = clp_put_str(e->ma, &cursor, word);
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = op;
+    ba[1] = p_word;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    return clp_exec_both(e, init_mem, 2, expect_rc);
+}
+
+static int clp_test_entry_matches(ClpEnv *e, unsigned char *init_mem,
+                                  const char *word, int kind) {
+    unsigned long long cursor;
+    unsigned long long *ga, *ba;
+    unsigned long long p_word;
+    int h_rc = cxc_entry_matches(word, kind);
+
+    clp_prep_mem(e);
+    cursor = e->work_off;
+    p_word = clp_put_str(e->ma, &cursor, word);
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 1ULL;
+    ba[1] = p_word;
+    ba[2] = (unsigned long long)(long long)kind;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    return clp_exec_both(e, init_mem, 2, h_rc);
+}
+
+static int clp_test_option_name(ClpEnv *e, unsigned char *init_mem, int idx,
+                                int pass_out, long cap) {
+    unsigned long long cursor;
+    unsigned long long *ga, *ba;
+    unsigned long long p_out = 0ULL;
+    const char *h_name = cxc_option_name(idx);
+    char h_buf[64];
+    int h_rc;
+    long k = 0;
+
+    mm_fill(h_buf, (long)sizeof h_buf, 0x55, (long)sizeof h_buf);
+    if (!h_name) {
+        if (pass_out && cap > 0) h_buf[0] = 0;
+        h_rc = 0;
+    } else if (!pass_out || cap <= 0) {
+        h_rc = 2;
+    } else {
+        while (h_name[k] && k + 1 < cap) {
+            h_buf[k] = h_name[k];
+            k++;
+        }
+        h_buf[k] = 0;
+        h_rc = h_name[k] ? 2 : 1;
+    }
+
+    clp_prep_mem(e);
+    cursor = e->work_off;
+    if (pass_out) {
+        p_out = (unsigned long long)(e->ma + cursor);
+        mm_fill(e->ma + cursor, 64, 0x55, 64);
+        cursor += 64ULL;
+    }
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 6ULL;
+    ba[1] = (unsigned long long)(long long)idx;
+    ba[2] = p_out;
+    ba[3] = (unsigned long long)(long long)cap;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!clp_exec_both(e, init_mem, 2, h_rc)) return 0;
+    if (pass_out) {
+        if (!clp_mem_eq((const unsigned char *)h_buf, e->ma + e->work_off, 64ULL)) {
+            sy_eprintf("CLI_OPTNAME_DIFF\tidx=%d\tcap=%ld\n", idx, cap);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int clp_test_option_form(ClpEnv *e, unsigned char *init_mem, int idx, int pass_out) {
+    unsigned long long cursor;
+    unsigned long long *ga, *ba;
+    unsigned long long p_out = 0ULL;
+    int h_form = cxc_option_form(idx);
+    int h_rc = h_form + 1;
+
+    clp_prep_mem(e);
+    cursor = e->work_off;
+    if (pass_out) {
+        p_out = (unsigned long long)(e->ma + cursor);
+        *(int *)(e->ma + cursor) = -777;
+        cursor += 8ULL;
+    }
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 7ULL;
+    ba[1] = (unsigned long long)(long long)idx;
+    ba[2] = p_out;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!clp_exec_both(e, init_mem, 2, h_rc)) return 0;
+    if (pass_out) {
+        int g_form = *(int *)(e->ma + e->work_off);
+        if (g_form != h_form) {
+            sy_eprintf("CLI_OPTFORM_DIFF\tidx=%d\th=%d\tg=%d\n", idx, h_form, g_form);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int clp_test_word_family(ClpEnv *e, unsigned char *init_mem, const char *w) {
+    if (!clp_test_str_op(e, init_mem, 0ULL, w, cxc_entry_word(w))) return 0;
+    if (!clp_test_str_op(e, init_mem, 2ULL, w, cxc_compat_word(w))) return 0;
+    if (!clp_test_str_op(e, init_mem, 3ULL, w, cxc_inspect_word(w))) return 0;
+    if (!clp_test_str_op(e, init_mem, 4ULL, w, cxc_resource_word(w))) return 0;
+    return 1;
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600];
+    unsigned char *slice = 0;
+    unsigned char *init_mem = 0;
+    int64_t slen = 0;
+    int built = 0;
+    int nopts = 0;
+    ClpEnv env;
+
+    if (clp_setup_asm_so() != 0) {
+        sy_printf("CHECK_CLI_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/cli_guest.tape", g_clp_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/cli_guest.tapeslice", g_clp_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/cli_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) {
+                built = 1;
+            }
+        }
+    }
+    clp_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_CLI_PARITY\tpassed=%d\tfailed=%d\n", g_clp_pass, g_clp_fail);
+        return 1;
+    }
+
+    if (!clp_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_CLI_PARITY\tpassed=%d\tfailed=%d\n", g_clp_pass, g_clp_fail + 1);
+        return 1;
+    }
+    init_mem = (unsigned char *)mm_alloc((size_t)env.memlimit);
+    if (!init_mem) {
+        clp_env_free(&env);
+        mm_free(slice);
+        sy_printf("CHECK_CLI_PARITY\tpassed=%d\tfailed=%d\n", g_clp_pass, g_clp_fail + 1);
+        return 1;
+    }
+
+    while (cxc_option_name(nopts)) nopts++;
+
+    /* 1. cxc_option_name and cxc_option_form full enumeration + boundaries */
+    {
+        int i, ok = 1;
+        for (i = -2; i <= nopts + 2 && ok; i++) {
+            if (!clp_test_option_name(&env, init_mem, i, 1, 64)) ok = 0;
+            if (!clp_test_option_form(&env, init_mem, i, 1)) ok = 0;
+        }
+        /* truncation, zero cap, negative cap, null out */
+        if (!clp_test_option_name(&env, init_mem, 0, 1, 3)) ok = 0;
+        if (!clp_test_option_name(&env, init_mem, 0, 1, 1)) ok = 0;
+        if (!clp_test_option_name(&env, init_mem, 0, 1, 0)) ok = 0;
+        if (!clp_test_option_name(&env, init_mem, 0, 1, -1)) ok = 0;
+        if (!clp_test_option_name(&env, init_mem, 0, 0, 64)) ok = 0;
+        if (!clp_test_option_name(&env, init_mem, nopts, 0, 64)) ok = 0;
+        if (!clp_test_option_form(&env, init_mem, 0, 0)) ok = 0;
+        if (!clp_test_option_form(&env, init_mem, nopts, 0)) ok = 0;
+        clp_ck(ok, "option-name-and-form-full-enum");
+    }
+
+    /* 2. Full cxc_options vocabulary + derived forms (exact, joined, equals, prefix) */
+    {
+        int i, ok = 1;
+        char buf[96];
+        for (i = 0; i < nopts && ok; i++) {
+            const char *name = cxc_option_name(i);
+            long nlen = 0;
+            while (name[nlen]) nlen++;
+            if (!clp_test_word_family(&env, init_mem, name)) { ok = 0; break; }
+            cx_fmt(buf, sizeof buf, "%sfoo", name);
+            if (!clp_test_word_family(&env, init_mem, buf)) { ok = 0; break; }
+            cx_fmt(buf, sizeof buf, "%s=bar", name);
+            if (!clp_test_word_family(&env, init_mem, buf)) { ok = 0; break; }
+            if (nlen > 1) {
+                mm_copy(buf, (long)sizeof buf, name, nlen - 1);
+                buf[nlen - 1] = 0;
+                if (!clp_test_word_family(&env, init_mem, buf)) { ok = 0; break; }
+            }
+        }
+        clp_ck(ok, "options-vocab-and-derived-words");
+    }
+
+    /* 3. Empty, null, prefix, and invalid boundary words */
+    {
+        const char *bwords[] = {
+            0, "", "-", "--", "---", "--=", "-=", "foo", "include",
+            "-h1", "--help1", "--help=", "--version1", "-version1",
+            "-l", "-lm", "-L", "-L/usr/lib", "-x", "-xc", "-libneed",
+            "-cx-plan", "-cx-planx", "-cx-interface", "-cx-interfacex",
+            "--strict-resource-flow", "--strict-resource-flow=1",
+            "--resource-ledger", "--resource-ledger=dir",
+            "--target=lnx/x86_64", "--targetfoo", "--nn-dir=/tmp",
+            "-ferror-limit", "-ferror-limit=0", "-std", "-std=c99",
+            "-includefoo", "-iquotefoo", "-unknown", "--unknown"
+        };
+        int n = (int)(sizeof bwords / sizeof bwords[0]);
+        int i, ok = 1;
+        for (i = 0; i < n && ok; i++) {
+            if (!clp_test_word_family(&env, init_mem, bwords[i])) ok = 0;
+        }
+        clp_ck(ok, "word-lookups-boundaries");
+    }
+
+    /* 4. cxc_entry_matches full enumeration across representative words and kinds */
+    {
+        const char *ewords[] = {
+            0, "", "-", "--", "--help", "-h", "--version", "-version",
+            "-run", "-o", "-l", "-cx-plan", "--strict-resource-flow", "--unknown", "main.cx"
+        };
+        int kinds[] = {-1, 0, 10, 11, 12, 13, 14, 15};
+        int nw = (int)(sizeof ewords / sizeof ewords[0]);
+        int nk = (int)(sizeof kinds / sizeof kinds[0]);
+        int iw, ik, ok = 1;
+        for (iw = 0; iw < nw && ok; iw++) {
+            for (ik = 0; ik < nk && ok; ik++) {
+                if (!clp_test_entry_matches(&env, init_mem, ewords[iw], kinds[ik])) ok = 0;
+            }
+        }
+        clp_ck(ok, "cxc_entry_matches-full-enum");
+    }
+
+    /* 5. cxc_bare_include full boundary enumeration */
+    {
+        const char *iwords[] = {
+            0, "", "i", "includ", "include", "include/", "include/a.h",
+            "include//b.h", "includex", "include\\", "/include", "./include",
+            "Include", "INCLUDE", "include0", "include "
+        };
+        int n = (int)(sizeof iwords / sizeof iwords[0]);
+        int i, ok = 1;
+        for (i = 0; i < n && ok; i++) {
+            int exp = clp_ref_bare_include(iwords[i]);
+            if (!clp_test_str_op(&env, init_mem, 5ULL, iwords[i], exp)) ok = 0;
+        }
+        clp_ck(ok, "cxc_bare_include-boundaries");
+    }
+
+    /* 6. bad-op and argc<2 boundary */
+    {
+        unsigned long long *ga, *ba;
+        int ok = 1;
+        clp_prep_mem(&env);
+        ga = (unsigned long long *)(env.ma + env.argv_at);
+        ba = (unsigned long long *)(env.ma + env.argbuf_off);
+        ba[0] = 8ULL;
+        ga[0] = (unsigned long long)(env.ma + env.argbuf_off + 200ULL);
+        ga[1] = (unsigned long long)ba;
+        ga[2] = 0ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!clp_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        if (!clp_exec_both(&env, init_mem, 1, 16)) ok = 0;
+        clp_ck(ok, "bad-op-and-argc");
+    }
+
+    mm_free(init_mem);
+    clp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_CLI_PARITY\tpassed=%d\tfailed=%d\tcases=%d\n",
+              g_clp_pass, g_clp_fail, g_clp_cases);
+    return g_clp_fail ? 1 : 0;
+}
