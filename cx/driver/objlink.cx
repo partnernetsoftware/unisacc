@@ -200,10 +200,94 @@ static unsigned char *ol_sh(ol_obj *o, int i) {
     return o->b + o->shoff + (long)i * 64;
 }
 
+/* Unit-private names. The chunk objects of one source unit (cx/driver/runsplit.cx rspl_chunks) share the
+   unit's file-scope statics as global symbols; ol_scope_add declares a group of object paths and the names
+   that are private to it, and ol_sym then gives such a symbol the name NAME 0x01 GROUP, so two units may
+   each define a static of the same name and neither meets a global of that name. The declarations hold for
+   every ol_link until ol_scope_reset. Paths are matched by pointer (the caller passes the same strings). */
+#define OL_SCOPE_OBJ 4096
+#define OL_SCOPE_NAMES 8192
+static const char *ol_sc_path[OL_SCOPE_OBJ];
+static int ol_sc_grp[OL_SCOPE_OBJ];
+static int ol_sc_n, ol_sc_groups, ol_sc_nn;
+static unsigned char *ol_sc_name[OL_SCOPE_NAMES];   /* open addressing: NAME 0x01 G1 G2 0, length in ol_sc_len */
+static long ol_sc_len[OL_SCOPE_NAMES];
+static unsigned char *ol_sc_arena[64];
+
+void ol_scope_reset(void) {
+    int i;
+    for (i = 0; i < ol_sc_groups; i++) if (ol_sc_arena[i]) { mm_free(ol_sc_arena[i]); ol_sc_arena[i] = 0; }
+    for (i = 0; i < OL_SCOPE_NAMES; i++) { ol_sc_name[i] = 0; ol_sc_len[i] = 0; }
+    ol_sc_n = 0; ol_sc_groups = 0; ol_sc_nn = 0;
+}
+static unsigned long ol_sc_hash(const unsigned char *s, long n, int g) {
+    unsigned long h = 1469598103934665603ul ^ (unsigned long)g;
+    long i;
+    for (i = 0; i < n; i++) h = (h ^ s[i]) * 1099511628211ul;
+    return h;
+}
+/* the private spelling of NAME in group G, or 0 when the name is not private there */
+static unsigned char *ol_sc_find(const unsigned char *s, long n, int g, long *len) {
+    long i = (long)(ol_sc_hash(s, n, g) & (unsigned long)(OL_SCOPE_NAMES - 1)), k;
+    for (k = 0; k < OL_SCOPE_NAMES; k++) {
+        unsigned char *m = ol_sc_name[i];
+        if (!m) return 0;
+        if (ol_sc_len[i] == n + 3 && m[n + 1] == (unsigned char)(33 + (g >> 6)) && m[n + 2] == (unsigned char)(33 + (g & 63))) {
+            long j = 0;
+            while (j < n && m[j] == s[j]) j++;
+            if (j == n) { *len = n + 3; return m; }
+        }
+        i = (i + 1) & (OL_SCOPE_NAMES - 1);
+    }
+    return 0;
+}
+/* Declare PATHS[0..n) one group whose private names are NAMES (each NUL terminated, LEN bytes in all).
+   0, or 1 when a table is full (nothing declared; the caller links without the group and the link refuses
+   a clash as before). */
+int ol_scope_add(const char *const *paths, int n, const char *names, long len) {
+    long p, cnt = 0, at = 0;
+    int g, i;
+    unsigned char *ar;
+    for (p = 0; p < len; p++) if (!names[p]) cnt++;
+    if (n < 1 || len < 0 || ol_sc_groups >= 63 || ol_sc_n + n > OL_SCOPE_OBJ || (ol_sc_nn + cnt) * 2 > OL_SCOPE_NAMES) return 1;
+    ar = (unsigned char *)mm_alloc(len + cnt * 3 + 1);
+    if (!ar) return 1;
+    g = ol_sc_groups + 1;
+    ol_sc_arena[ol_sc_groups++] = ar;
+    for (i = 0; i < n; i++) { ol_sc_path[ol_sc_n] = paths[i]; ol_sc_grp[ol_sc_n] = g; ol_sc_n++; }
+    p = 0;
+    while (p < len) {
+        long l = 0, h, lj;
+        unsigned char *m = ar + at;
+        while (p + l < len && names[p + l]) l++;
+        if (l > 0 && !ol_sc_find((const unsigned char *)names + p, l, g, &lj)) {
+            for (h = 0; h < l; h++) m[h] = (unsigned char)names[p + h];
+            m[l] = 1; m[l + 1] = (unsigned char)(33 + (g >> 6)); m[l + 2] = (unsigned char)(33 + (g & 63)); m[l + 3] = 0;
+            at += l + 4;
+            h = (long)(ol_sc_hash(m, l, g) & (unsigned long)(OL_SCOPE_NAMES - 1));
+            while (ol_sc_name[h]) h = (h + 1) & (OL_SCOPE_NAMES - 1);
+            ol_sc_name[h] = m; ol_sc_len[h] = l + 3; ol_sc_nn++;
+        }
+        p += l + 1;
+    }
+    return 0;
+}
+static int ol_scope_of(const char *path) {
+    int i;
+    for (i = 0; i < ol_sc_n; i++) if (ol_sc_path[i] == path) return ol_sc_grp[i];
+    return 0;
+}
+
 /* Symbol record I of object O; name pointer and length through NAME/NLEN. */
+/* The scope group of each object of the link in progress, beside the object array (ol_link sets it, ol_out
+   clears it); an object outside that array has no group. */
+static const ol_obj *ol_lk_ob;
+static int ol_lk_n;
+static int ol_lk_grp[OL_MAXOBJ];
 static unsigned char *ol_sym(ol_obj *o, long i, const unsigned char **name, long *nlen) {
     unsigned char *s;
     long off;
+    int grp;
     s = o->b + o->symoff + i * 24;
     off = (long)ol_get(s, 4);
     *name = 0;
@@ -215,6 +299,12 @@ static unsigned char *ol_sym(ol_obj *o, long i, const unsigned char **name, long
             *name = 0;
             *nlen = 0;
         }
+    }
+    grp = ol_lk_ob && o >= ol_lk_ob && o < ol_lk_ob + ol_lk_n ? ol_lk_grp[o - ol_lk_ob] : 0;
+    if (grp && *name && (s[4] >> 4) != 0) {
+        long pl = 0;
+        unsigned char *pn = ol_sc_find(*name, *nlen, grp, &pl);
+        if (pn) { *name = pn; *nlen = pl; }
     }
     return s;
 }
@@ -450,6 +540,9 @@ void ol_collect_undef(char *buf, long cap) {
 }
 static void ol_uadd(const unsigned char *nm, long nl) {
     long p = 0;
+    while (p < nl && nm[p] != 1) p++;
+    if (p < nl) return;   /* a unit-private name no closure can define */
+    p = 0;
     while (p < ol_un) {
         long e = p;
         while (e < ol_un && ol_ub[e] != 10) e++;
@@ -640,6 +733,8 @@ static void ol_release(ol_obj *ob, int n) {
         k = k + 1;
     }
     mm_free(ob);
+    ol_lk_ob = 0;
+    ol_lk_n = 0;
     if (ol_tab) mm_free(ol_tab);
     ol_tab = 0;
     ol_tcap = 0;
@@ -822,12 +917,16 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
     if (!exe || !exen || !objs || n < 1 || n > OL_MAXOBJ) return ol_fail(1, "bad arguments", 0, 0, 0, n, 1);
     ob = (ol_obj *)ol_zalloc((long)n * (long)sizeof(ol_obj));
     if (!ob) return ol_fail(1, "out of memory", 0, 0, 0, 0, 0);
+    for (k = 0; k < n; k++) ol_lk_grp[k] = 0;
+    ol_lk_ob = ob;
+    ol_lk_n = n;
     tot = 0;
     k = 0;
     while (k < n) {
         size_t fn;
         fn = 0;
         ob[k].b = (unsigned char *)cx_read(objs[k], &fn);
+        ol_lk_grp[k] = ol_scope_of(objs[k]);
         if (!ob[k].b) return ol_out(ob, n, ol_fail(1, "cannot read", 0, 0, objs[k], 0, 0));
         ob[k].n = (long)fn;
         rc = ol_parse(&ob[k], objs[k]);

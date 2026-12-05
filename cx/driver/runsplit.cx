@@ -11,6 +11,7 @@
 #pragma unisa use sys.poll
 #pragma unisa use driver.unitobj
 #pragma unisa use driver.objlink
+#pragma unisa use driver.runchunk
 #pragma unisa use driver.nnext
 /* W2 second-stage unit-level split compile for the -run route (v0.0.86).
  * Default on (unset or empty = 1): split compile + objlink + exec; UNISACC_RUN_SPLIT=0 turns it off;
@@ -122,7 +123,7 @@ static void rspl_why_detail(const char *t) {
 }
 
 /* UNISACC_RUN_SPLIT_TRACE=1: one stderr line RUN_SPLIT_TRACE<TAB>what<TAB>value per route decision that is not
-   a fallback (the compile pool). The line carries the file name of the
+   a fallback (chunked units, the compile pool, closure memo, reuse of the verified link). The line carries the file name of the
    source unit before the value (RUN_SPLIT_TRACE, what, unit, value; unit is - for a decision of the whole
    run). Off: no bytes. */
 static void rspl_trace(const char *what, const char *unit, long v) {
@@ -905,11 +906,202 @@ static int rspl_job_child(void *ud) {
 }
 
 
+/* keys computed by the prefetch pass, reused by the unit loop of the same rspl_try (the dependency scan of a
+   unit is not repeated) */
+static const char *g_memo_src[RSPL_MAX_UNITS];
+static char g_memo_key[RSPL_MAX_UNITS][65];
+static int g_memo_n;
+static void rspl_memo_put(const char *src, const char *key) {
+    if (g_memo_n < RSPL_MAX_UNITS) { g_memo_src[g_memo_n] = src; mm_copy(g_memo_key[g_memo_n], 65, key, 65); g_memo_n++; }
+}
+static int rspl_memo_get(const char *src, char key[65]) {
+    int i;
+    for (i = 0; i < g_memo_n; i++) if (g_memo_src[i] == src) { mm_copy(key, 65, g_memo_key[i], 65); return 1; }
+    return 0;
+}
+
+/* Chunked compile of one large plain unit (UNISACC_RUN_CHUNK=1, driver.runchunk). The unit's functions are
+   spread over chunks by name; every chunk is the whole file with the other chunks' function bodies blanked and
+   is one more plain unit object in the unit cache, so an edit inside one function recompiles one chunk.
+   Keys: the dependency identity of the unit (rspl_unit_key over its preprocessor lines: interface headers,
+   modules, closure), then the text the chunk sees: its key form without the prototypes of other chunks'
+   functions it never names (rk_emit with a set), so a function added to another chunk recompiles only the
+   chunks that name it. The skeleton (the key form of the file with every function body blanked) names the
+   lazy marker only. Start lines enter a
+   key only when a definition of the chunk mentions __LINE__ or assert, so an edit that only moves lines
+   recompiles nothing else. The chunks are compiled in parallel sessions with their diagnostics captured; each
+   chunk prints the diagnostics of its own functions only (rk_diag), in line order. A chunk that does not
+   compile is not reported: the unit loop compiles the unit whole and that compile prints the diagnostics.
+   The unit's file-scope statics are shared by its chunk objects and declared private to them (ol_scope_add).
+   Chunking is lazy (rspl_chunk_plan): a unit whose whole object is cached is loaded whole, the first compile
+   under a skeleton is whole, the second and later ones are chunked. */
+#define RSPL_CHUNK_MAX 64
+#define RSPL_CHUNK_ITEMS 16384
+#define RSPL_CHUNK_DIAG 2048
+#define RSPL_CHUNK_SET 65536L    /* identifier set slots of the prototype pruning (rk_emit) */
+/* Function bytes per chunk. A unit is chunked from 16 times that size on: below it one whole compile costs
+   about as much as two or three chunk compiles (every chunk pays for the declarations again), so chunking
+   would make the cold start slower for little gain on an edit. */
+static long rspl_chunk_bytes(void) {
+    const char *e = sy_env("UNISACC_RUN_CHUNK_BYTES");
+    long n = 0;
+    if (!e || !e[0]) return 8000;
+    while (*e >= 48 && *e <= 57 && n < 100000000L) { n = n * 10 + (*e - 48); e++; }
+    return (*e || n < 64) ? 8000 : n;
+}
+static int rspl_chunk_want(int cx, long sn, int use_cache) {
+    const char *v = sy_env("UNISACC_RUN_CHUNK");
+    return v && v[0] == '1' && !v[1] && use_cache && g_plain && cx && sn >= 16 * rspl_chunk_bytes();
+}
+/* One chunked unit between the prefetch pass (scan, keys, compile jobs: rspl_chunk_plan) and the unit loop
+   (objects and unit-private names: rspl_chunk_load). The chunk jobs of every unit and the whole-unit jobs go
+   through one pool (rspl_pool), so the chunks of different units compile side by side under the one job cap. */
+typedef struct {
+    const char *src;
+    long *it, *lv, *onv, *rec;      /* items, item lines, cached object sizes, kept diagnostic records */
+    char *names, *keys;
+    unsigned char **obv, **ebv;     /* cached objects by chunk; captured stderr the records lie in */
+    const unsigned char **rp;       /* per record: its stderr buffer */
+    long nn;
+    int ni, nch, nr, neb, compiled;
+} RsplPlan;
+static RsplPlan g_plan[RSPL_MAX_UNITS];
+static int g_nplan;
+static void rspl_plan_free(RsplPlan *pl) {
+    int x;
+    for (x = 0; pl->obv && x < pl->nch; x++) if (pl->obv[x]) uo_free(pl->obv[x]);
+    for (x = 0; pl->ebv && x < pl->neb; x++) if (pl->ebv[x]) mm_free(pl->ebv[x]);
+    if (pl->it) mm_free(pl->it);
+    if (pl->lv) mm_free(pl->lv);
+    if (pl->onv) mm_free(pl->onv);
+    if (pl->rec) mm_free(pl->rec);
+    if (pl->names) mm_free(pl->names);
+    if (pl->keys) mm_free(pl->keys);
+    if (pl->obv) mm_free(pl->obv);
+    if (pl->ebv) mm_free(pl->ebv);
+    if (pl->rp) mm_free((void *)pl->rp);
+    pl->it = 0; pl->lv = 0; pl->onv = 0; pl->rec = 0; pl->names = 0; pl->keys = 0; pl->obv = 0; pl->ebv = 0; pl->rp = 0;
+    pl->src = 0; pl->nch = 0; pl->nr = 0; pl->neb = 0;
+}
+static void rspl_plans_reset(void) {
+    int i;
+    for (i = 0; i < g_nplan; i++) rspl_plan_free(&g_plan[i]);
+    g_nplan = 0;
+}
+static RsplPlan *rspl_plan_of(const char *src) {
+    int i;
+    for (i = 0; i < g_nplan; i++) if (g_plan[i].src == src) return &g_plan[i];
+    return 0;
+}
+/* Scan the unit, compute its chunk keys and append one job per chunk that is not in the cache (jplan = the
+   plan index, jk = the chunk). 0 = planned; 1 = not chunked (no job added). */
+static int rspl_chunk_plan(const char *cand_sha, const char *tgt, int level, const char *path, int cx,
+                           const unsigned char *sb, long sn, const unsigned char *ib, int il, const char clo_sha[65],
+                           const char *cdir,
+                           int (*compile_fn)(const char *, int, const char *, unsigned char *, long, unsigned char **, long *),
+                           RsplJob *jobs, int *jplan, int *jk, int *njobs) {
+    RsplPlan *pl;
+    unsigned char *kb = 0;
+    long cap, *set = 0;
+    int k, x, start = *njobs, why = 1, nch, hits = 0, lazy = 0, kform = 1;
+    char base[65], skel[65];
+    const char *bh[1];
+    if (g_nplan >= RSPL_MAX_UNITS) return 1;
+    pl = &g_plan[g_nplan];
+    pl->src = 0; pl->nr = 0; pl->neb = 0; pl->nch = 0; pl->compiled = 0;
+    pl->lv = 0; pl->onv = 0; pl->rec = 0; pl->names = 0; pl->keys = 0; pl->obv = 0; pl->ebv = 0; pl->rp = 0;
+    pl->it = (long *)mm_alloc(6L * RSPL_CHUNK_ITEMS * (long)sizeof(long));
+    if (!pl->it) return 1;
+    pl->ni = rk_scan(sb, sn, pl->it, RSPL_CHUNK_ITEMS);
+    if (pl->ni <= 0) goto whole;
+    why = 2;
+    nch = (int)(rk_fn_bytes(pl->it, pl->ni) / rspl_chunk_bytes());
+    if (nch < 2) goto whole;
+    if (nch > RSPL_CHUNK_MAX - 1) nch = RSPL_CHUNK_MAX - 1;
+    nch = nch + 1;
+    why = 3;
+    cap = sn + 32L * pl->ni + 256;
+    pl->names = (char *)mm_alloc(cap);
+    kb = (unsigned char *)mm_alloc(cap);
+    pl->lv = (long *)mm_alloc(2L * pl->ni * (long)sizeof(long));
+    pl->keys = (char *)mm_alloc(65L * nch);
+    pl->obv = (unsigned char **)mm_alloc((long)nch * (long)sizeof *pl->obv);
+    pl->ebv = (unsigned char **)mm_alloc((long)nch * (long)sizeof *pl->ebv);
+    pl->onv = (long *)mm_alloc((long)nch * (long)sizeof *pl->onv);
+    pl->rec = (long *)mm_alloc(3L * RSPL_CHUNK_DIAG * (long)sizeof(long));
+    pl->rp = (const unsigned char **)mm_alloc((long)RSPL_CHUNK_DIAG * (long)sizeof *pl->rp);
+    if (!pl->names || !kb || !pl->lv || !pl->keys || !pl->obv || !pl->ebv || !pl->onv || !pl->rec || !pl->rp) goto whole;
+    pl->nch = nch;
+    for (x = 0; x < nch; x++) { pl->obv[x] = 0; pl->onv[x] = 0; pl->ebv[x] = 0; }
+    pl->nn = rk_statics(sb, pl->it, pl->ni, pl->names, cap);
+    if (pl->nn < 0) goto whole;
+    rk_assign(sb, pl->it, pl->ni, nch);
+    rk_lines(sb, pl->it, pl->ni, pl->lv);
+    why = 4;
+    { long pn = rk_pp_lines(sb, sn, kb); if (rspl_unit_key(base, cand_sha, tgt, level, path, cx, kb, pn, ib, il, clo_sha)) goto whole; bh[0] = base; }
+    { long skn = rk_emit(sb, sn, pl->it, pl->ni, -1, 1, kb, 0, 0); if (uo_key(skel, cand_sha, tgt, level, 104, kb, skn, bh, 1)) goto whole; }
+    set = (long *)mm_alloc(rk_set_longs(RSPL_CHUNK_SET) * (long)sizeof(long));    /* 0: no pruning, in keys and sources alike */
+    if (set && rk_prep(sb, sn, pl->it, pl->ni, set, RSPL_CHUNK_SET)) { mm_free(set); set = 0; }
+    kform = rk_body_pp(sb, pl->it, pl->ni) ? 1 : 2;
+    for (k = 0; k < nch; k++) {
+        unsigned char *ob = 0;
+        long on = 0, kn;
+        int lines = 0;
+        char *ukey = pl->keys + 65L * k;
+        /* the key covers the text the chunk sees: its key form without the prototypes it never names */
+        if (k) (void)rk_own(sb, pl->it, pl->ni, k, kb, &lines);
+        kn = rk_emit(sb, sn, pl->it, pl->ni, k, kform, kb, set, set ? RSPL_CHUNK_SET : 0);
+        kb[kn++] = 0; kb[kn++] = 'c';
+        for (x = 0; lines && x < pl->ni; x++) {
+            long ln = pl->lv[2 * x];
+            if (pl->it[6L * x + 4] != 1 || pl->it[6L * x + 5] != k) continue;
+            kb[kn++] = (unsigned char)(ln & 255); kb[kn++] = (unsigned char)((ln >> 8) & 255); kb[kn++] = (unsigned char)((ln >> 16) & 255);
+        }
+        if (uo_key(ukey, cand_sha, tgt, level, 108, kb, kn, bh, 1)) goto whole;
+        if (uo_load(cdir, ukey, &ob, &on) == 0) { pl->obv[k] = ob; pl->onv[k] = on; hits++; }
+    }
+    /* Lazy: the first compile under a skeleton is the whole unit (a cold start costs what it costs without
+       chunks; every chunk pays for the declarations again). A marker file named by the skeleton key records
+       it; from the second compile under the same skeleton on (the marker is there, or chunks are) the unit
+       is chunked. */
+    if (!hits) {
+        char mp[1200];
+        unsigned char *mb = 0, one = 1;
+        int64_t mn = 0;
+        int mat = 0;
+        if (rspl_cat(mp, (int)sizeof mp, &mat, cdir) || rspl_cat(mp, (int)sizeof mp, &mat, "/") || rspl_cat(mp, (int)sizeof mp, &mat, skel) || rspl_cat(mp, (int)sizeof mp, &mat, ".cks")) goto whole;
+        if (sy_read_file(mp, &mb, &mn, 8) || !mb) { (void)sy_write_file(mp, &one, 1, 0600); lazy = 1; goto whole; }
+        mm_free(mb);
+    }
+    for (k = 0; k < nch; k++) {                      /* one job per chunk that is not in the cache */
+        RsplJob *jb;
+        if (pl->obv[k]) continue;
+        jb = &jobs[*njobs];
+        jb->sb = (unsigned char *)mm_alloc(cap);
+        if (!jb->sb) goto whole;
+        jb->sn = rk_emit(sb, sn, pl->it, pl->ni, k, 0, jb->sb, set, set ? RSPL_CHUNK_SET : 0); jb->sb[jb->sn] = 0;
+        jb->src = path; jb->cx = cx; jb->cdir = cdir; jb->compile_fn = compile_fn; mm_copy(jb->ukey, 65, pl->keys + 65L * k, 65);
+        jplan[*njobs] = g_nplan; jk[*njobs] = k; (*njobs)++;
+    }
+    mm_free(kb);
+    if (set) mm_free(set);
+    pl->src = path;
+    g_nplan++;
+    return 0;
+whole:
+    rspl_trace(lazy ? "chunk-lazy" : "chunk-whole", path, lazy ? 1 : why);
+    while (*njobs > start) { (*njobs)--; mm_free(jobs[*njobs].sb); }
+    if (kb) mm_free(kb);
+    if (set) mm_free(set);
+    rspl_plan_free(pl);
+    return 1;
+}
 /* Compile jobs[0..njobs) in parallel sessions into the cache: at most CAP sessions at any time, a new one
-   started as soon as one ends (largest source first, so the longest compile runs beside all the others),
-   their stderr pipes read through sy_poll. The stderr of a job that compiled is printed in job order once
-   every job is done; a failed job prints nothing: the unit loop compiles that unit again and that compile
-   reports. Where sy_poll is not available the sessions are read one after the other. */
+   started as soon as one ends (largest source first), their stderr pipes read through sy_poll. A whole-unit
+   job (jplan < 0) has its stderr printed when it compiled, in job order once every job is done. A chunk job
+   keeps the diagnostics its chunk owns (rk_diag); they are printed per unit, sorted by line. A failed job
+   prints nothing: the unit loop compiles that unit again and that compile reports. Where sy_poll is not
+   available the sessions are read one after the other. */
 typedef struct { int pid, fd, job; unsigned char *b; long n, cap; } RsplSlot;
 /* one read of the slot's pipe into its buffer; 1 at end of stream or on an error */
 static int rspl_slot_read(RsplSlot *s) {
@@ -926,13 +1118,13 @@ static int rspl_slot_read(RsplSlot *s) {
     s->n += r;
     return 0;
 }
-static void rspl_pool(RsplJob *jobs, int njobs, int cap) {
+static void rspl_pool(RsplJob *jobs, const int *jplan, const int *jk, int njobs, int cap) {
     RsplSlot sl[RSPL_JOBS_MAX];
     sy_pollfd_t pf[RSPL_JOBS_MAX];
     int *ord = (int *)mm_alloc((long)(njobs + 1) * (long)sizeof *ord);
     unsigned char **web = (unsigned char **)mm_alloc((long)(njobs + 1) * (long)sizeof *web);
     long *wen = (long *)mm_alloc((long)(njobs + 1) * (long)sizeof *wen);
-    int next = 0, active = 0, peak = 0, killed = 0, s, x, y;
+    int next = 0, active = 0, peak = 0, killed = 0, s, x, y, i;
     long t0 = sy_now_ms(), dl = rspl_pool_deadline_ms();
     if (!ord || !web || !wen) { if (ord) mm_free(ord); if (web) mm_free(web); if (wen) mm_free(wen); return; }
     if (cap < 1) cap = 1;
@@ -960,14 +1152,22 @@ static void rspl_pool(RsplJob *jobs, int njobs, int cap) {
         r = sy_poll(pf, cap, 1000);
         for (s = 0; s < cap && !one; s++) {
             RsplSlot *t = &sl[s];
-            int exited = 0, code = 1, end;
+            int exited = 0, code = 1, j, ok, end;
             if (!t->pid) continue;
             if (r >= 0 && !(pf[s].revents & (SY_POLLIN | SY_POLLHUP | SY_POLLERR | SY_POLLNVAL))) continue;
             end = rspl_slot_read(t);
             if (r < 0) { while (!end) end = rspl_slot_read(t); one = 1; }   /* no poll: this session to its end */
             if (!end) continue;
             sy_close(t->fd);
-            if (sy_wait_status(t->pid, 0, &exited, &code, 0) > 0 && exited && code == 0 && t->b && t->n > 0) { web[t->job] = t->b; wen[t->job] = t->n; t->b = 0; }
+            j = t->job;
+            ok = sy_wait_status(t->pid, 0, &exited, &code, 0) > 0 && exited && code == 0;
+            if (ok && jplan[j] < 0) { if (t->b && t->n > 0) { web[j] = t->b; wen[j] = t->n; t->b = 0; } }
+            else if (ok) {
+                RsplPlan *pl = &g_plan[jplan[j]];
+                int got = t->b && t->n > 0 ? rk_diag(t->b, t->n, pl->src, pl->it, pl->lv, pl->ni, jk[j], pl->rec + 3L * pl->nr, RSPL_CHUNK_DIAG - pl->nr) : 0;
+                pl->compiled++;
+                if (got > 0 && pl->neb < pl->nch) { for (x = 0; x < got; x++) pl->rp[pl->nr + x] = t->b; pl->nr += got; pl->ebv[pl->neb++] = t->b; t->b = 0; }
+            }
             if (t->b) mm_free(t->b);
             t->b = 0; t->pid = 0; active--;
         }
@@ -977,38 +1177,94 @@ static void rspl_pool(RsplJob *jobs, int njobs, int cap) {
     rspl_trace("pool-jobs", 0, njobs);
     rspl_trace("pool-peak", 0, peak);
     if (killed) rspl_trace("pool-timeout", 0, killed);
+    for (i = 0; i < g_nplan; i++) {
+        RsplPlan *pl = &g_plan[i];
+        for (x = 1; x < pl->nr; x++) {                   /* stable insertion sort by (line, chunk order of arrival) */
+            long a = pl->rec[3 * x], b2 = pl->rec[3 * x + 1], c = pl->rec[3 * x + 2];
+            const unsigned char *p = pl->rp[x];
+            for (y = x; y > 0 && pl->rec[3 * (y - 1)] > a; y--) { pl->rec[3 * y] = pl->rec[3 * (y - 1)]; pl->rec[3 * y + 1] = pl->rec[3 * (y - 1) + 1]; pl->rec[3 * y + 2] = pl->rec[3 * (y - 1) + 2]; pl->rp[y] = pl->rp[y - 1]; }
+            pl->rec[3 * y] = a; pl->rec[3 * y + 1] = b2; pl->rec[3 * y + 2] = c; pl->rp[y] = p;
+        }
+        for (x = 0; x < pl->nr; x++) (void)sy_write_all(2, (const char *)pl->rp[x] + pl->rec[3 * x + 1], (int)pl->rec[3 * x + 2]);
+        pl->nr = 0;
+        if (pl->compiled) rspl_trace("chunk-compiled", pl->src, pl->compiled);
+    }
+}
+/* The chunk objects of a planned unit into paths, and its statics declared private to them.
+   0 = appended; 1 = a chunk is missing (it did not compile) or a table is full: the caller compiles the unit whole. */
+static int rspl_chunk_load(RsplPlan *pl, const char *cdir, int pid, char **paths, int *npaths) {
+    int k, start = *npaths, why = 4;
+    for (k = 0; k < pl->nch; k++) {
+        unsigned char *ob = 0;
+        long on = 0;
+        if (pl->obv[k]) { ob = pl->obv[k]; on = pl->onv[k]; pl->obv[k] = 0; }
+        else if (uo_load(cdir, pl->keys + 65L * k, &ob, &on) != 0) goto whole;
+        paths[*npaths] = (char *)mm_alloc(1024);
+        if (!paths[*npaths] || rspl_tmp_obj(paths[*npaths], 1024, pid, *npaths) || sy_write_file(paths[*npaths], ob, (int64_t)on, 0600)) { uo_free(ob); if (paths[*npaths]) (*npaths)++; goto whole; }
+        uo_free(ob);
+        (*npaths)++;
+    }
+    why = 5;
+    if (ol_scope_add((const char *const *)(paths + start), *npaths - start, pl->names, pl->nn)) goto whole;
+    rspl_trace("chunks", pl->src, pl->nch);
+    return 0;
+whole:
+    rspl_trace("chunk-whole", pl->src, why);
+    while (*npaths > start) { (*npaths)--; if (paths[*npaths]) { sy_unlink(paths[*npaths]); mm_free(paths[*npaths]); paths[*npaths] = 0; } }
+    return 1;
 }
 
+/* Cold start: every cache miss of the run (whole units and the chunks of chunked units) is compiled into the
+   cache by one pool of at most UNISACC_RUN_SPLIT_JOBS sessions; the unit loop then loads the objects. Whole
+   units are prefetched only with two or more jobs and units (a single miss compiles in the unit loop). */
 static void rspl_prefetch(const char *cand_sha, const char *tgt, int level, int nsrc, const char *const *srcv,
                           int (*inc_fn)(const char *, const unsigned char **, int *),
                           int (*compile_fn)(const char *, int, const char *, unsigned char *, long, unsigned char **, long *),
                           const char *cdir, const char clo_sha[65]) {
-    RsplJob *jobs;
-    int njobs = 0, j, at, cap = rspl_jobs();
-    if (cap < 2 || nsrc < 2) return;
-    jobs = (RsplJob *)mm_alloc((long)nsrc * (long)sizeof *jobs);
-    if (!jobs) return;
+    long jcap = (long)nsrc * (RSPL_CHUNK_MAX + 1);
+    RsplJob *jobs = (RsplJob *)mm_alloc(jcap * (long)sizeof *jobs);
+    int *jplan = (int *)mm_alloc(jcap * (long)sizeof *jplan), *jk = (int *)mm_alloc(jcap * (long)sizeof *jk);
+    int njobs = 0, nwhole = 0, nchunk = 0, j, at, cap = rspl_jobs();
+    if (!jobs || !jplan || !jk) { if (jobs) mm_free(jobs); if (jplan) mm_free(jplan); if (jk) mm_free(jk); return; }
     for (j = 0; j < nsrc; j++) {
         unsigned char *sb = 0, *ob = 0;
         int64_t sn = 0;
         long on = 0;
         const unsigned char *ib = 0;
         int il = 0, cx = rspl_is_cx(srcv[j]);
-        RsplJob *jb = &jobs[njobs];
+        RsplJob *jb;
         if (sy_read_file(srcv[j], &sb, &sn, 1L << 26) || !sb) continue;
-        if ((cx && inc_fn(srcv[j], &ib, &il)) ||
-            rspl_unit_key(jb->ukey, cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, cx ? ib : 0, cx ? il : 0, clo_sha)) { mm_free(sb); continue; }
+        if (cx && inc_fn(srcv[j], &ib, &il)) { mm_free(sb); continue; }
+        if (rspl_chunk_want(cx, (long)sn, 1)) {
+            int before = njobs;
+            char wk[65];
+            unsigned char *wo = 0;
+            long wn = 0;
+            /* the whole unit in the cache (unchanged since its last whole compile): one object, no chunks */
+            if (!rspl_unit_key(wk, cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, cx ? ib : 0, cx ? il : 0, clo_sha)) {
+                rspl_memo_put(srcv[j], wk);
+                if (uo_load(cdir, wk, &wo, &wn) == 0) { uo_free(wo); mm_free(sb); continue; }
+            }
+            if (!rspl_chunk_plan(cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, ib, il, clo_sha, cdir, compile_fn, jobs, jplan, jk, &njobs)) { nchunk += njobs - before; mm_free(sb); continue; }
+        }
+        if (cap < 2 || nsrc < 2) { mm_free(sb); continue; }
+        jb = &jobs[njobs];
+        if (!rspl_memo_get(srcv[j], jb->ukey)) {
+            if (rspl_unit_key(jb->ukey, cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, cx ? ib : 0, cx ? il : 0, clo_sha)) { mm_free(sb); continue; }
+            rspl_memo_put(srcv[j], jb->ukey);
+        }
         /* in the cache already (the unit loop loads and verifies it; a file that fails there is compiled there) */
         { char up[1100]; sy_stat_t ust; (void)ob; (void)on;
           if (!uo_path(up, (int)sizeof up, cdir, jb->ukey) && sy_stat(up, &ust) == 0 && ust.kind == 'f') { mm_free(sb); continue; } }
-        for (at = 0; at < njobs; at++) if (rspl_eqz(jobs[at].ukey, jb->ukey)) break;
+        for (at = 0; at < njobs; at++) if (jplan[at] < 0 && rspl_eqz(jobs[at].ukey, jb->ukey)) break;
         if (at < njobs) { mm_free(sb); continue; }
         jb->src = srcv[j]; jb->cx = cx; jb->sb = sb; jb->sn = (long)sn; jb->cdir = cdir; jb->compile_fn = compile_fn;
-        njobs++;
+        jplan[njobs] = -1; jk[njobs] = 0;
+        njobs++; nwhole++;
     }
-    if (njobs >= 2) rspl_pool(jobs, njobs, cap);
+    if (nchunk > 0 || nwhole >= 2) rspl_pool(jobs, jplan, jk, njobs, cap);
     for (j = 0; j < njobs; j++) mm_free(jobs[j].sb);
-    mm_free(jobs);
+    mm_free(jobs); mm_free(jplan); mm_free(jk);
 }
 
 /* Try split-compile + objlink for a multi-unit lnx/x86_64 -run invocation.
@@ -1149,6 +1405,9 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
     char **paths = 0;
     int npaths = 0;
     int j, mode = rspl_mode();
+    unsigned char *pre_img = 0;
+    long pre_n = 0;
+    char memo_path[1200], memo_fk[65];
 
     if (img_out) *img_out = 0;
     if (imgn_out) *imgn_out = 0;
@@ -1167,7 +1426,10 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
        shape as reason 2 and takes the same route. */
     g_plain = g_force_plain; g_skip_variadic = 0; g_closure_fail = 0; g_why_said = 0; g_retry_plain = 0;
     g_skip_variadic = g_plain; /* a forced plain run skips reasons 1 to 4 from the start */
+    g_memo_n = 0;
     g_hm_n = 0;
+    rspl_plans_reset();
+    ol_scope_reset();
     j = rspl_preflight_abi(nsrc, srcv, inc_fn);
     g_skip_variadic = 0;
     if (j >= 1 && j <= 4 && rspl_plain_allowed() && !g_plain) { g_skip_variadic = 1; j = rspl_preflight_abi(nsrc, srcv, inc_fn); g_skip_variadic = 0; if (!j) g_plain = 1; }
@@ -1187,9 +1449,9 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
         mm_copy(clo_sha, sizeof clo_sha, clo_key, sizeof clo_key);
     }
 
-    paths = (char **)mm_alloc((long)(nsrc + 2) * (long)sizeof(char *)); /* [0] closure, units, [nsrc+1] forward unit */
+    paths = (char **)mm_alloc((long)(nsrc + 2 + nsrc * RSPL_CHUNK_MAX) * (long)sizeof(char *)); /* [0] closure, units, [nsrc+1] forward unit */
     if (!paths) return 1;
-    for (j = 0; j < nsrc + 2; j++) paths[j] = 0;
+    for (j = 0; j < nsrc + 2 + nsrc * RSPL_CHUNK_MAX; j++) paths[j] = 0;
     npaths = 1; /* paths[0] is the closure, written in step 3 */
 
     /* 1b. Cold start: compile the cache misses in parallel into the cache; the loop below then loads them. */
@@ -1206,7 +1468,8 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
 
         if (sy_read_file(srcv[j], &sb, &sn, 1L << 26) || !sb) { rspl_why("unit-read", j); goto fail; }
         if (cx && inc_fn(srcv[j], &ib, &il)) { rspl_why("unit-inc", j); mm_free(sb); goto fail; }
-        if (rspl_unit_key(ukey, cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, cx ? ib : 0, cx ? il : 0, clo_sha)) {
+        { RsplPlan *pl = use_cache ? rspl_plan_of(srcv[j]) : 0; if (pl && !rspl_chunk_load(pl, cdir, pid, paths, &npaths)) { mm_free(sb); continue; } }
+        if (!rspl_memo_get(srcv[j], ukey) && rspl_unit_key(ukey, cand_sha, tgt, level, srcv[j], cx, sb, (long)sn, cx ? ib : 0, cx ? il : 0, clo_sha)) {
             rspl_why("unit-key", j);
             mm_free(sb);
             goto fail;
@@ -1237,7 +1500,63 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
        does not define once named (setpgid) is forwarded to the host by rspl_fwd_unit, as the whole-program
        route does. No callable stub is generated. The closure compile's stderr
        is captured: replayed on success, dropped on failure (silent fallback). Key = the whole generated source. */
-    {
+    /* Closure memo: the closure (and forward unit) the last successful run of this program ended with, kept
+       under a key of the first and last source path. A body edit rarely changes the names the units leave
+       undefined, so that closure is tried first with one link, which is then also the final link; a link that
+       does not resolve falls through to the full closure step below. */
+    memo_path[0] = 0;
+    if (use_cache && mode != 2) {
+        char mk[65];
+        unsigned char mb[2048];
+        const char *mh[1];
+        long a = rspl_len(srcv[0], 1000), b2 = rspl_len(srcv[nsrc - 1], 1000), q;
+        int mat = 0;
+        mh[0] = clo_sha;
+        if (a > 0 && b2 > 0) {
+            for (q = 0; q < a; q++) mb[q] = (unsigned char)srcv[0][q];
+            mb[a] = 0;
+            for (q = 0; q < b2; q++) mb[a + 1 + q] = (unsigned char)srcv[nsrc - 1][q];
+            mb[a + 1 + b2] = (unsigned char)(g_plain ? 80 : 83);
+            if (!uo_key(mk, cand_sha, tgt, 0, 105, mb, a + 2 + b2, mh, 1) && !uo_key(memo_fk, cand_sha, tgt, 0, 106, mb, a + 2 + b2, mh, 1) &&
+                !rspl_cat(memo_path, (int)sizeof memo_path, &mat, cdir) && !rspl_cat(memo_path, (int)sizeof memo_path, &mat, "/") &&
+                !rspl_cat(memo_path, (int)sizeof memo_path, &mat, mk) && !rspl_cat(memo_path, (int)sizeof memo_path, &mat, ".clm")) {
+                unsigned char *kb2 = 0;
+                int64_t kn2 = 0;
+                if (!sy_read_file(memo_path, &kb2, &kn2, 66) && kb2 && kn2 == 65) {
+                    char ck[65];
+                    for (q = 0; q < 64; q++) ck[q] = (char)kb2[q];
+                    ck[64] = 0;
+                    if (uo_load(cdir, ck, &clo_b, &clo_n) == 0) {
+                        paths[0] = (char *)mm_alloc(1024);
+                        if (paths[0] && !rspl_tmp_obj(paths[0], 1024, pid, 0) && !sy_write_file(paths[0], clo_b, (int64_t)clo_n, 0600)) {
+                            unsigned char *mi = 0, *fb = 0;
+                            long mn2 = 0, fn = 0;
+                            int nl = npaths, okf = 1;
+                            if (kb2[64] == 70) {
+                                okf = 0;
+                                paths[npaths] = (char *)mm_alloc(1024);
+                                if (paths[npaths] && !rspl_tmp_obj(paths[npaths], 1024, pid, npaths) && uo_load(cdir, memo_fk, &fb, &fn) == 0 &&
+                                    !sy_write_file(paths[npaths], fb, (int64_t)fn, 0600)) { okf = 1; nl = npaths + 1; }
+                                if (fb) uo_free(fb);
+                            }
+                            if (okf && ol_link(nl, (const char **)paths, &mi, &mn2) == 0 && mi && mn2 > 0) { pre_img = mi; pre_n = mn2; npaths = nl; }
+                            else {
+                                if (mi) mm_free(mi);
+                                sy_unlink(paths[0]);
+                                if (paths[npaths]) { sy_unlink(paths[npaths]); mm_free(paths[npaths]); paths[npaths] = 0; }
+                            }
+                        }
+                        if (!pre_img && paths[0]) { mm_free(paths[0]); paths[0] = 0; }
+                        uo_free(clo_b);
+                        clo_b = 0;
+                    }
+                }
+                if (kb2) mm_free(kb2);
+            } else memo_path[0] = 0;
+        }
+        rspl_trace("closure-memo", 0, pre_img ? 1 : 0);
+    }
+    if (!pre_img) {
         unsigned char *junk = 0;
         long junkn = 0, un, sn = 0;
         int crc, round, done = 0, fwd_done = 0;
@@ -1304,6 +1623,8 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
                 ol_collect_undef(more, RSPL_UNDEF_CAP);
                 crc = ol_link(npaths, (const char **)paths, &junk, &junkn);
                 ol_collect_undef(0, 0);
+                /* this link is the final one when it resolves: same inputs in the same order */
+                if (crc == 0 && junk && junkn > 0 && mode != 2) { pre_img = junk; pre_n = junkn; junk = 0; }
                 if (junk) { mm_free(junk); junk = 0; }
                 if (crc == 0) { mm_free(more); done = 1; break; }
                 if (crc != 5) { rspl_why("link", crc); rspl_why_detail(ol_error()); mm_free(more); mm_free(stubs); goto fail; }
@@ -1350,13 +1671,27 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
         mm_free(undef);
         undef = 0;
         if (!done) { rspl_why("closure", RSPL_CLO_ROUNDS); goto fail; }
+        if (memo_path[0]) {
+            unsigned char rec[65], *fb = 0;
+            int64_t fn = 0;
+            int q, okm = 1;
+            for (q = 0; q < 64; q++) rec[q] = (unsigned char)clo_key[q];
+            rec[64] = fwd_done ? 70 : 78;
+            if (fwd_done) okm = !sy_read_file(paths[npaths - 1], &fb, &fn, 1L << 26) && fb && fn > 0 && !uo_store(cdir, memo_fk, fb, (long)fn);
+            if (fb) mm_free(fb);
+            if (okm) (void)sy_write_file(memo_path, rec, 65, 0600);
+        }
     }
 
     /* 4. Link closure + units in dv_units order via objlink. */
     {
         unsigned char *img = 0;
         long imgn = 0;
-        int lrc = ol_link(npaths, (const char **)paths, &img, &imgn);
+        int lrc = 0;
+        if (pre_img) { img = pre_img; imgn = pre_n; pre_img = 0; rspl_trace("final-link-reused", 0, 1); }
+        else { lrc = ol_link(npaths, (const char **)paths, &img, &imgn); rspl_trace("final-link-linked", 0, 1); }
+        rspl_plans_reset();
+        ol_scope_reset();
         for (j = 0; j < npaths; j++) {
             if (paths[j]) { sy_unlink(paths[j]); mm_free(paths[j]); }
         }
@@ -1380,10 +1715,13 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
     }
 
 fail:
+    rspl_plans_reset();
+    ol_scope_reset();
+    if (pre_img) mm_free(pre_img);
     if (!g_why_said) rspl_why("unit-io", npaths);
     if (undef) mm_free(undef);
     if (paths) {
-        for (j = 0; j < nsrc + 2; j++) {
+        for (j = 0; j < nsrc + 2 + nsrc * RSPL_CHUNK_MAX; j++) {
             if (paths[j]) { sy_unlink(paths[j]); mm_free(paths[j]); }
         }
         mm_free(paths);
