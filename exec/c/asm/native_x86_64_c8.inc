@@ -11280,7 +11280,7 @@ Nk9_187g:
  movl $187,%r15d
  jmp natk_gen
 
-/* model ns=1404 nq=1044 nrg=159 start=692: 57 states translated */
+/* model ns=1404 nq=1045 nrg=159 start=692: 57 states translated */
 .p2align 2
 .globl Nk10_tab
 Nk10_tab:
@@ -11589,19 +11589,19 @@ Nk10_qlist:
  .long 80
  .long 1,3,11,12,18,28,33,44
  .long 60,82,85,86,87,88,89,90
- .long 91,92,93,94,95,96,387,388
- .long 389,390,391,392,393,394,395,396
- .long 397,398,399,400,401,402,455,456
- .long 457,500,515,519,551,557,558,566
- .long 576,596,662,663,664,665,666,669
- .long 703,742,792,793,794,808,809,817
- .long 818,824,835,840,897,898,900,901
- .long 902,925,926,927,928,929,1026,1029
+ .long 91,92,93,94,95,96,388,389
+ .long 390,391,392,393,394,395,396,397
+ .long 398,399,400,401,402,403,456,457
+ .long 458,501,516,520,552,558,559,567
+ .long 577,597,663,664,665,666,667,670
+ .long 704,743,793,794,795,809,810,818
+ .long 819,825,836,841,898,899,901,902
+ .long 903,926,927,928,929,930,1027,1030
 .globl natk_d10
 natk_d10:
  cmpl $1404,0(%rbx)
  jne Nk10_no
- cmpl $1044,4(%rbx)
+ cmpl $1045,4(%rbx)
  jne Nk10_no
  cmpl $159,8(%rbx)
  jne Nk10_no
@@ -11610,8 +11610,8 @@ natk_d10:
  leaq Nk10_tab(%rip),%rsi
  leaq Nk10_slist(%rip),%rdi
  leaq Nk10_qlist(%rip),%rdx
- movabsq $2246965749731453268,%r10
- movabsq $-1564164247673204975,%r11
+ movabsq $-916972224412016619,%r10
+ movabsq $-3696647148663460571,%r11
  jmp natk_check
 Nk10_no:
  xorl %eax,%eax
@@ -11644,7 +11644,7 @@ Nk10_221e1:
  movq $100,8(%r15)
  jmp Nk10_1402
 Nk10_221e2:
- movl $55440,%esi
+ movl $55520,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -12006,7 +12006,7 @@ Nk10_1281t1:
 Nk10_1281e0:
  incq %rbx
  movq %rbx,1144(%r15)
- movl $49472,%esi
+ movl $49552,%esi
  call natk_slow
  jmp Nk10_1341
 Nk10_1281e1:
@@ -12343,7 +12343,7 @@ Nk10_0e38:
  movl $219,%r15d
  jmp natk_toint
 Nk10_0e39:
- movl $51968,%esi
+ movl $52048,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -12751,7 +12751,7 @@ Nk10_681e0:
  addl $1,%eax
  cltq
  movq %rax,832(%r15)
- movl $41616,%esi
+ movl $41696,%esi
  call natk_slow
  jmp Nk10_494
 Nk10_681g:
@@ -12879,7 +12879,7 @@ Nk10_89e2:
  movl $92,%r15d
  jmp natk_toint
 Nk10_89e3:
- movl $53376,%esi
+ movl $53456,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -12913,7 +12913,7 @@ Nk10_90e1:
  incq %rbx
  jmp Nk10_91
 Nk10_90e2:
- movl $53392,%esi
+ movl $53472,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -12950,7 +12950,7 @@ Nk10_1361:
  jge Nk_to
  incq %r14
 Nk10_1361e0:
- movl $51408,%esi
+ movl $51488,%esi
  call natk_slow
  movq 1224(%r15),%rbx
  jmp Nk10_1402
@@ -13326,7 +13326,7 @@ Nk10_93e1:
  incq %rbx
  jmp Nk10_94
 Nk10_93e2:
- movl $53424,%esi
+ movl $53504,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13360,7 +13360,7 @@ Nk10_94e1:
  incq %rbx
  jmp Nk10_95
 Nk10_94e2:
- movl $53440,%esi
+ movl $53520,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13394,7 +13394,7 @@ Nk10_95e1:
  incq %rbx
  jmp Nk10_96
 Nk10_95e2:
- movl $53456,%esi
+ movl $53536,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13493,7 +13493,7 @@ Nk10_223e0:
  jmp natk_toint
 Nk10_223e1:
  incq %rbx
- movq $1,32(%r15)
+ movq $2,32(%r15)
  movq $0,40(%r15)
  movq $0,48(%r15)
  movl $226,%r15d
@@ -13583,7 +13583,7 @@ Nk10_120e1:
  incq %rbx
  jmp Nk10_121
 Nk10_120e2:
- movl $53824,%esi
+ movl $53904,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13617,7 +13617,7 @@ Nk10_121e1:
  incq %rbx
  jmp Nk10_122
 Nk10_121e2:
- movl $53840,%esi
+ movl $53920,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13651,7 +13651,7 @@ Nk10_122e1:
  incq %rbx
  jmp Nk10_123
 Nk10_122e2:
- movl $53856,%esi
+ movl $53936,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13705,7 +13705,7 @@ Nk10_123e3:
  movl $201,%r15d
  jmp natk_toint
 Nk10_123e4:
- movl $53872,%esi
+ movl $53952,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13824,7 +13824,7 @@ Nk10_124e10:
  movl $191,%r15d
  jmp natk_toint
 Nk10_124e11:
- movl $53888,%esi
+ movl $53968,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13859,7 +13859,7 @@ Nk10_26e1:
  movq $14,8(%r15)
  jmp Nk10_1402
 Nk10_26e2:
- movl $52384,%esi
+ movl $52464,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13906,7 +13906,7 @@ Nk10_31e2:
  movl $32,%r15d
  jmp natk_toint
 Nk10_31e3:
- movl $52464,%esi
+ movl $52544,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13941,7 +13941,7 @@ Nk10_15e1:
  movq $15,8(%r15)
  jmp Nk10_1402
 Nk10_15e2:
- movl $52208,%esi
+ movl $52288,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -13976,7 +13976,7 @@ Nk10_8e1:
  movq $10,8(%r15)
  jmp Nk10_1402
 Nk10_8e2:
- movl $52096,%esi
+ movl $52176,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -14011,7 +14011,7 @@ Nk10_9e1:
  movq $11,8(%r15)
  jmp Nk10_1402
 Nk10_9e2:
- movl $52112,%esi
+ movl $52192,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -14233,7 +14233,7 @@ Nk10_372e2:
  movl $373,%r15d
  jmp natk_toint
 Nk10_372e3:
- movl $55488,%esi
+ movl $55568,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
@@ -14262,7 +14262,7 @@ Nk10_268e0:
  movq $101,8(%r15)
  jmp Nk10_1402
 Nk10_268e2:
- movl $21944,%esi
+ movl $22024,%esi
  call natk_slow
  movl $1403,%r15d
  jmp natk_toint
