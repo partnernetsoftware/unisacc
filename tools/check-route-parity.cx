@@ -1,0 +1,705 @@
+/* tools/check-route-parity.cx -- Parity gate for route tape guest (route.o):
+ * compiles exec/tape/guests/route_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/driver/route.cx
+ * across cxt_object, cxt_decide, cxt_text full enumerations and boundary cases.
+ *
+ * Marker: CHECK_ROUTE_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use driver.route
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+static int g_rtp_pass = 0;
+static int g_rtp_fail = 0;
+
+static void *g_rtp_asm_run = 0;
+static void *g_rtp_asm_bind = 0;
+static void *g_rtp_asm_disp = 0;
+
+static char g_rtp_tmp_dir[512];
+static char g_rtp_so_path[600];
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} RtpEnv;
+
+static void rtp_ck(int ok, const char *name) {
+    if (ok) {
+        g_rtp_pass++;
+        sy_printf("PASS\tcheck-route-parity.%s\n", name);
+    } else {
+        g_rtp_fail++;
+        sy_printf("FAIL\tcheck-route-parity.%s\n", name);
+    }
+}
+
+static void rtp_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_rtp_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long rtp_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_rtp_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static long long rtp_cx_to_asm_disp(unsigned long long slot,
+                                    unsigned long long a0, unsigned long long a1,
+                                    unsigned long long a2, unsigned long long a3,
+                                    unsigned long long a4, unsigned long long a5) {
+    unsigned long s = (unsigned long)slot;
+    unsigned long x0 = (unsigned long)a0, x1 = (unsigned long)a1, x2 = (unsigned long)a2;
+    unsigned long x3 = (unsigned long)a3, x4 = (unsigned long)a4, x5 = (unsigned long)a5;
+    int k[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[7] = {&s, &x0, &x1, &x2, &x3, &x4, &x5};
+    long ret = -38;
+    if (sy_ffi_call(g_rtp_asm_disp, SY_FFI_LONG, k, v, 7, 7, &ret) != 0) return -38LL;
+    return (long long)ret;
+}
+
+static int rtp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_rtp_tmp_dir, sizeof g_rtp_tmp_dir, "%s/unisacc-route-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_rtp_tmp_dir, 0700);
+    if (cx_fmt(g_rtp_so_path, sizeof g_rtp_so_path, "%s/tapemode.so", g_rtp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-route-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_rtp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-route-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_rtp_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-route-parity: dlopen failed\n");
+            return 1;
+        }
+        g_rtp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_rtp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_rtp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_rtp_asm_run || !g_rtp_asm_bind || !g_rtp_asm_disp) {
+            sy_eprintf("check-route-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int rtp_bytes_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static int rtp_cstr_eq(const char *a, const char *b) {
+    long i = 0;
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    while (a[i] && a[i] == b[i]) i++;
+    return a[i] == b[i];
+}
+
+static unsigned long long rtp_put_str(unsigned char *base, unsigned long long *cursor, const char *s) {
+    unsigned long long off;
+    unsigned long long i = 0ULL;
+    if (!s) return 0ULL;
+    off = *cursor;
+    while (s[i]) {
+        base[off + i] = (unsigned char)s[i];
+        i++;
+    }
+    base[off + i] = 0;
+    *cursor = (off + i + 8ULL) & ~7ULL;
+    return (unsigned long long)(base + off);
+}
+
+static int rtp_env_init(RtpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off;
+    unsigned long long bss_size;
+    unsigned long long data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = ts_rd_u(slice + 64 + 12, 8);
+    e->data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = ts_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + 4096ULL + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void rtp_env_free(RtpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void rtp_prep_mem(RtpEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static int rtp_exec_both(RtpEnv *e, const unsigned char *init_mem, int argc_val, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    /* Arm A (asm) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 2000000ULL; aa[4] = (unsigned long long)argc_val; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_rtp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    rtp_call_asm_bind(e->ma, e->memlimit);
+    rca = rtp_call_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* Arm B (portable) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)rtp_cx_to_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    rtp_call_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !rtp_bytes_eq(e->ia, e->ic, e->ibm_cap) || !rtp_bytes_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("ROUTE_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static int rtp_test_object_one(RtpEnv *e, unsigned char *init_mem,
+                               int mode, int sawc, int sawS, int funit,
+                               const char *target, const char *out, int src_object,
+                               int null_mask, int pass_why, long whycap) {
+    int h_mode = 77, h_need = 77, h_obj = 77, h_asm = 77;
+    char h_why[256];
+    int h_rc;
+    unsigned long long cur;
+    unsigned long long *ga, *ba;
+    unsigned long long p_tgt, p_out;
+    unsigned long long off_mo, off_nd, off_ob, off_as, off_why;
+    int *g_mo, *g_nd, *g_ob, *g_as;
+    char *g_why;
+
+    mm_fill(h_why, (long)sizeof h_why, 0x5a, (long)sizeof h_why);
+    h_rc = cxt_object(mode, sawc, sawS, funit, target, out, src_object,
+                      (null_mask & 1) ? 0 : &h_mode,
+                      (null_mask & 2) ? 0 : &h_need,
+                      (null_mask & 4) ? 0 : &h_obj,
+                      (null_mask & 8) ? 0 : &h_asm,
+                      pass_why ? h_why : 0, whycap);
+
+    rtp_prep_mem(e);
+    cur = e->work_off;
+    p_tgt = rtp_put_str(e->ma, &cur, target);
+    p_out = rtp_put_str(e->ma, &cur, out);
+
+    off_mo = cur; cur += 8ULL;
+    off_nd = cur; cur += 8ULL;
+    off_ob = cur; cur += 8ULL;
+    off_as = cur; cur += 8ULL;
+    off_why = cur; cur += 256ULL;
+
+    *(int *)(e->ma + off_mo) = 77;
+    *(int *)(e->ma + off_nd) = 77;
+    *(int *)(e->ma + off_ob) = 77;
+    *(int *)(e->ma + off_as) = 77;
+    mm_fill(e->ma + off_why, 256, 0x5a, 256);
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 0ULL;
+    ba[1] = (unsigned long long)(long long)mode;
+    ba[2] = (unsigned long long)(long long)sawc;
+    ba[3] = (unsigned long long)(long long)sawS;
+    ba[4] = (unsigned long long)(long long)funit;
+    ba[5] = p_tgt;
+    ba[6] = p_out;
+    ba[7] = (unsigned long long)(long long)src_object;
+    ba[8] = (null_mask & 1) ? 0ULL : (unsigned long long)(e->ma + off_mo);
+    ba[9] = (null_mask & 2) ? 0ULL : (unsigned long long)(e->ma + off_nd);
+    ba[10] = (null_mask & 4) ? 0ULL : (unsigned long long)(e->ma + off_ob);
+    ba[11] = (null_mask & 8) ? 0ULL : (unsigned long long)(e->ma + off_as);
+    ba[12] = pass_why ? (unsigned long long)(e->ma + off_why) : 0ULL;
+    ba[13] = (unsigned long long)(long long)whycap;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!rtp_exec_both(e, init_mem, 2, h_rc)) return 0;
+
+    g_mo = (int *)(e->ma + off_mo);
+    g_nd = (int *)(e->ma + off_nd);
+    g_ob = (int *)(e->ma + off_ob);
+    g_as = (int *)(e->ma + off_as);
+    g_why = (char *)(e->ma + off_why);
+    if (*g_mo != h_mode || *g_nd != h_need || *g_ob != h_obj || *g_as != h_asm) {
+        sy_eprintf("ROUTE_OBJ_OUT_DIFF\tmode=%d\tsawc=%d\tsawS=%d\tfunit=%d\n",
+                   mode, sawc, sawS, funit);
+        return 0;
+    }
+    if (!rtp_bytes_eq((const unsigned char *)h_why, (const unsigned char *)g_why, 256ULL)) {
+        sy_eprintf("ROUTE_OBJ_WHY_DIFF\th=%s\tg=%s\n", h_why, g_why);
+        return 0;
+    }
+    return 1;
+}
+
+static int rtp_test_decide_one(RtpEnv *e, unsigned char *init_mem,
+                               const CxtIn *hin, int null_in, int null_out,
+                               int out_null_mask, int pass_why, long whycap) {
+    const char *h_tgt = "SENTINEL";
+    int h_mode = 77, h_runit = 77, h_clear = 77;
+    CxtOut hout;
+    char h_why[256];
+    int h_rc;
+    unsigned long long cur;
+    unsigned long long *ga, *ba;
+    unsigned long long off_in, off_out, off_otgt, off_omode, off_orunit, off_oclear, off_why;
+    unsigned long long p_tgt, p_nat, p_lnk, p_only, p_sent;
+    CxtIn *gin;
+    CxtOut *gout;
+    const char *g_tgt;
+    int *g_mode, *g_runit, *g_clear;
+    char *g_why;
+
+    hout.target = (out_null_mask & 1) ? 0 : &h_tgt;
+    hout.mode = (out_null_mask & 2) ? 0 : &h_mode;
+    hout.runit = (out_null_mask & 4) ? 0 : &h_runit;
+    hout.clear_deps = (out_null_mask & 8) ? 0 : &h_clear;
+
+    mm_fill(h_why, (long)sizeof h_why, 0x5a, (long)sizeof h_why);
+    h_rc = cxt_decide(null_in ? 0 : hin, null_out ? 0 : &hout, pass_why ? h_why : 0, whycap);
+
+    rtp_prep_mem(e);
+    cur = e->work_off;
+    p_sent = rtp_put_str(e->ma, &cur, "SENTINEL");
+    p_tgt = rtp_put_str(e->ma, &cur, hin->target);
+    p_nat = rtp_put_str(e->ma, &cur, hin->native);
+    p_lnk = rtp_put_str(e->ma, &cur, hin->linked_target);
+    p_only = rtp_put_str(e->ma, &cur, hin->only_target);
+
+    off_in = cur; cur += 128ULL;
+    off_out = cur; cur += 64ULL;
+    off_otgt = cur; cur += 16ULL;
+    off_omode = cur; cur += 8ULL;
+    off_orunit = cur; cur += 8ULL;
+    off_oclear = cur; cur += 8ULL;
+    off_why = cur; cur += 256ULL;
+
+    gin = (CxtIn *)(e->ma + off_in);
+    *gin = *hin;
+    gin->target = (const char *)p_tgt;
+    gin->native = (const char *)p_nat;
+    gin->linked_target = (const char *)p_lnk;
+    gin->only_target = (const char *)p_only;
+
+    *(unsigned long long *)(e->ma + off_otgt) = p_sent;
+    *(int *)(e->ma + off_omode) = 77;
+    *(int *)(e->ma + off_orunit) = 77;
+    *(int *)(e->ma + off_oclear) = 77;
+    mm_fill(e->ma + off_why, 256, 0x5a, 256);
+
+    gout = (CxtOut *)(e->ma + off_out);
+    gout->target = (out_null_mask & 1) ? 0 : (const char **)(e->ma + off_otgt);
+    gout->mode = (out_null_mask & 2) ? 0 : (int *)(e->ma + off_omode);
+    gout->runit = (out_null_mask & 4) ? 0 : (int *)(e->ma + off_orunit);
+    gout->clear_deps = (out_null_mask & 8) ? 0 : (int *)(e->ma + off_oclear);
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 1ULL;
+    ba[1] = null_in ? 0ULL : (unsigned long long)(e->ma + off_in);
+    ba[2] = null_out ? 0ULL : (unsigned long long)(e->ma + off_out);
+    ba[3] = pass_why ? (unsigned long long)(e->ma + off_why) : 0ULL;
+    ba[4] = (unsigned long long)(long long)whycap;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!rtp_exec_both(e, init_mem, 2, h_rc)) return 0;
+
+    g_tgt = *(const char **)(e->ma + off_otgt);
+    g_mode = (int *)(e->ma + off_omode);
+    g_runit = (int *)(e->ma + off_orunit);
+    g_clear = (int *)(e->ma + off_oclear);
+    g_why = (char *)(e->ma + off_why);
+
+    if (!rtp_cstr_eq(h_tgt, g_tgt) || *g_mode != h_mode || *g_runit != h_runit || *g_clear != h_clear) {
+        sy_eprintf("ROUTE_DEC_OUT_DIFF\th=(%s,%d,%d,%d)\tg=(%s,%d,%d,%d)\n",
+                   h_tgt ? h_tgt : "NULL", h_mode, h_runit, h_clear,
+                   g_tgt ? g_tgt : "NULL", *g_mode, *g_runit, *g_clear);
+        return 0;
+    }
+    if (!rtp_bytes_eq((const unsigned char *)h_why, (const unsigned char *)g_why, 256ULL)) {
+        sy_eprintf("ROUTE_DEC_WHY_DIFF\th=%s\tg=%s\n", h_why, g_why);
+        return 0;
+    }
+    return 1;
+}
+
+static int rtp_test_text_one(RtpEnv *e, unsigned char *init_mem,
+                             const char *target, int mode, int nsources,
+                             int warnings, int level, int pass_route, long routecap,
+                             int pass_why, long whycap) {
+    char h_route[128];
+    char h_why[128];
+    int h_rc;
+    unsigned long long cur;
+    unsigned long long *ga, *ba;
+    unsigned long long p_tgt, off_route, off_why;
+    char *g_route, *g_why;
+
+    mm_fill(h_route, (long)sizeof h_route, 0x5a, (long)sizeof h_route);
+    mm_fill(h_why, (long)sizeof h_why, 0x5a, (long)sizeof h_why);
+    h_rc = cxt_text(target, mode, nsources, warnings, level,
+                    pass_route ? h_route : 0, routecap,
+                    pass_why ? h_why : 0, whycap);
+
+    rtp_prep_mem(e);
+    cur = e->work_off;
+    p_tgt = rtp_put_str(e->ma, &cur, target);
+    off_route = cur; cur += 128ULL;
+    off_why = cur; cur += 128ULL;
+
+    mm_fill(e->ma + off_route, 128, 0x5a, 128);
+    mm_fill(e->ma + off_why, 128, 0x5a, 128);
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = 2ULL;
+    ba[1] = p_tgt;
+    ba[2] = (unsigned long long)(long long)mode;
+    ba[3] = (unsigned long long)(long long)nsources;
+    ba[4] = (unsigned long long)(long long)warnings;
+    ba[5] = (unsigned long long)(long long)level;
+    ba[6] = pass_route ? (unsigned long long)(e->ma + off_route) : 0ULL;
+    ba[7] = (unsigned long long)(long long)routecap;
+    ba[8] = pass_why ? (unsigned long long)(e->ma + off_why) : 0ULL;
+    ba[9] = (unsigned long long)(long long)whycap;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!rtp_exec_both(e, init_mem, 2, h_rc)) return 0;
+
+    g_route = (char *)(e->ma + off_route);
+    g_why = (char *)(e->ma + off_why);
+    if (!rtp_bytes_eq((const unsigned char *)h_route, (const unsigned char *)g_route, 128ULL)) {
+        sy_eprintf("ROUTE_TXT_DIFF\th=%s\tg=%s\n", h_route, g_route);
+        return 0;
+    }
+    if (!rtp_bytes_eq((const unsigned char *)h_why, (const unsigned char *)g_why, 128ULL)) {
+        sy_eprintf("ROUTE_TXT_WHY_DIFF\th=%s\tg=%s\n", h_why, g_why);
+        return 0;
+    }
+    return 1;
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600];
+    unsigned char *slice = 0;
+    unsigned char *init_mem = 0;
+    int64_t slen = 0;
+    int built = 0;
+    RtpEnv env;
+
+    if (rtp_setup_asm_so() != 0) {
+        sy_printf("CHECK_ROUTE_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/route_guest.tape", g_rtp_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/route_guest.tapeslice", g_rtp_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/route_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) {
+                built = 1;
+            }
+        }
+    }
+    rtp_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_ROUTE_PARITY\tpassed=%d\tfailed=%d\n", g_rtp_pass, g_rtp_fail);
+        return 1;
+    }
+
+    if (!rtp_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_ROUTE_PARITY\tpassed=%d\tfailed=%d\n", g_rtp_pass, g_rtp_fail + 1);
+        return 1;
+    }
+    init_mem = (unsigned char *)mm_alloc((size_t)env.memlimit);
+    if (!init_mem) {
+        rtp_env_free(&env);
+        mm_free(slice);
+        sy_printf("CHECK_ROUTE_PARITY\tpassed=%d\tfailed=%d\n", g_rtp_pass, g_rtp_fail + 1);
+        return 1;
+    }
+
+    /* 1. cxt_object full enumeration (720 combinations) */
+    {
+        int modes[3] = {0, 2, 5};
+        const char *tgts[3] = {0, "lnx/x86_64", "osx/arm64"};
+        const char *outs[5] = {0, "a.s", ".s", "a.S", "a.o"};
+        int im, ic, is, ifu, iso, it, io;
+        int ok = 1;
+        for (im = 0; im < 3 && ok; im++)
+        for (ic = 0; ic < 2 && ok; ic++)
+        for (is = 0; is < 2 && ok; is++)
+        for (ifu = 0; ifu < 2 && ok; ifu++)
+        for (iso = 0; iso < 2 && ok; iso++)
+        for (it = 0; it < 3 && ok; it++)
+        for (io = 0; io < 5 && ok; io++) {
+            if (!rtp_test_object_one(&env, init_mem, modes[im], ic, is, ifu,
+                                     tgts[it], outs[io], iso, 0, 1, 256)) {
+                ok = 0;
+            }
+        }
+        rtp_ck(ok, "cxt_object-full-enum-720");
+    }
+
+    /* 2. cxt_object boundaries: null out pointers, why=NULL, whycap=0, truncation */
+    {
+        int ok = 1;
+        int m;
+        for (m = 1; m <= 8; m <<= 1) {
+            if (!rtp_test_object_one(&env, init_mem, 0, 0, 1, 0, "osx/arm64", "x.s", 0, m, 1, 256)) ok = 0;
+        }
+        if (!rtp_test_object_one(&env, init_mem, 0, 0, 1, 0, "osx/arm64", "x.s", 0, 0, 0, 256)) ok = 0;
+        if (!rtp_test_object_one(&env, init_mem, 0, 0, 1, 0, "osx/arm64", "x.s", 0, 0, 1, 0)) ok = 0;
+        if (!rtp_test_object_one(&env, init_mem, 0, 0, 1, 0, "osx/arm64", "x.s", 0, 0, 1, 16)) ok = 0;
+        if (!rtp_test_object_one(&env, init_mem, 0, 1, 0, 0, "win/x86_64", "a.o", 0, 0, 1, 16)) ok = 0;
+        rtp_ck(ok, "cxt_object-boundaries");
+    }
+
+    /* 3. cxt_decide full enumeration across mode/nsources/flags/targets */
+    {
+        int modes[4] = {0, 1, 2, 4};
+        int nsrcs[3] = {0, 1, 2};
+        const char *tgts[3] = {0, "lnx/x86_64", "osx/arm64"};
+        int im, ins, it, ir, ilnk, isng, iex, ok = 1;
+        CxtIn in;
+        for (im = 0; im < 4 && ok; im++)
+        for (ins = 0; ins < 3 && ok; ins++)
+        for (it = 0; it < 3 && ok; it++)
+        for (ir = 0; ir < 2 && ok; ir++)
+        for (ilnk = 0; ilnk < 2 && ok; ilnk++)
+        for (isng = 0; isng < 2 && ok; isng++)
+        for (iex = 0; iex < 2 && ok; iex++) {
+            mm_fill(&in, (long)sizeof in, 0, (long)sizeof in);
+            in.mode = modes[im];
+            in.nsources = nsrcs[ins];
+            in.runit = ir;
+            in.linking = ilnk;
+            in.single = isng;
+            in.exec_restart = iex;
+            in.deponly = (iex && (im & 1)) ? 1 : 0;
+            in.emitbin = (im == 2 && !ir && (ins == 1)) ? 1 : 0;
+            in.src_tape = (!ilnk && ins == 2 && im == 1) ? 1 : 0;
+            in.target = tgts[it];
+            in.native = "lnx/x86_64";
+            in.linked_target = ilnk ? ((im & 1) ? "osx/arm64" : "lnx/x86_64") : 0;
+            in.only_target = isng ? "lnx/x86_64" : 0;
+            if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, 0, 1, 256)) {
+                ok = 0;
+            }
+        }
+        rtp_ck(ok, "cxt_decide-full-enum-576");
+    }
+
+    /* 4. cxt_decide boundaries: null in/out/fields, negative nsources, emitbin/src_tapebin, why truncation */
+    {
+        CxtIn in;
+        int ok = 1;
+        int m;
+        mm_fill(&in, (long)sizeof in, 0, (long)sizeof in);
+        in.native = "lnx/x86_64";
+        in.nsources = 1;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 1, 0, 0, 1, 256)) ok = 0;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 0, 1, 0, 1, 256)) ok = 0;
+        for (m = 1; m <= 8; m <<= 1) {
+            if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, m, 1, 256)) ok = 0;
+        }
+        in.native = 0;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, 0, 1, 256)) ok = 0;
+        in.native = "lnx/x86_64";
+        in.nsources = -1;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, 0, 1, 256)) ok = 0;
+        in.nsources = 1;
+        in.linking = 1;
+        in.linked_target = 0;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, 0, 1, 256)) ok = 0;
+        in.linking = 0;
+        in.single = 1;
+        in.only_target = 0;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, 0, 1, 256)) ok = 0;
+        in.single = 0;
+        in.src_tapebin = 1;
+        in.mode = 4;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, 0, 1, 256)) ok = 0;
+        in.src_tapebin = 0;
+        in.emitbin = 1;
+        in.mode = 0;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, 0, 1, 16)) ok = 0;
+        in.emitbin = 0;
+        in.linking = 1;
+        in.linked_target = "win/x86_64";
+        in.runit = 1;
+        if (!rtp_test_decide_one(&env, init_mem, &in, 0, 0, 0, 1, 20)) ok = 0;
+        rtp_ck(ok, "cxt_decide-boundaries");
+    }
+
+    /* 5. cxt_text full enumeration (3 * 7 * 3 * 2 * 6 = 756 combinations) */
+    {
+        const char *tgts[3] = {"lnx/x86_64", "win/arm64", ""};
+        int modes[7] = {0, 1, 2, 3, 4, 5, 9};
+        int nsrcs[3] = {0, 1, 2};
+        int lvls[6] = {-2147483647 - 1, -1, 0, 2, 3, 123};
+        int it, im, ins, iw, il, ok = 1;
+        for (it = 0; it < 3 && ok; it++)
+        for (im = 0; im < 7 && ok; im++)
+        for (ins = 0; ins < 3 && ok; ins++)
+        for (iw = 0; iw < 2 && ok; iw++)
+        for (il = 0; il < 6 && ok; il++) {
+            if (!rtp_test_text_one(&env, init_mem, tgts[it], modes[im], nsrcs[ins],
+                                   iw, lvls[il], 1, 128, 1, 128)) {
+                ok = 0;
+            }
+        }
+        rtp_ck(ok, "cxt_text-full-enum-756");
+    }
+
+    /* 6. cxt_text boundaries: null args, bad cap, negative nsources, exact fit vs 1-short */
+    {
+        int ok = 1;
+        if (!rtp_test_text_one(&env, init_mem, 0, 0, 1, 0, 0, 1, 64, 1, 64)) ok = 0;
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 0, 1, 0, 0, 0, 64, 1, 64)) ok = 0;
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 0, 1, 0, 0, 1, 0, 1, 64)) ok = 0;
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 0, 1, 0, 0, 1, -5, 1, 64)) ok = 0;
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 0, -1, 0, 0, 1, 64, 1, 64)) ok = 0;
+        /* "tokens" length 6: cap=6 fails (1), cap=7 succeeds (0) */
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 4, 1, 0, 0, 1, 6, 1, 64)) ok = 0;
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 4, 1, 0, 0, 1, 7, 1, 64)) ok = 0;
+        /* "lnx/x86_64/pp" length 13: cap=13 fails (1), cap=14 succeeds (0) */
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 1, 1, 0, 0, 1, 13, 1, 64)) ok = 0;
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 1, 1, 0, 0, 1, 14, 1, 64)) ok = 0;
+        /* "lnx/x86_64/warn/multi/object/O2" length 31: cap=31 fails, cap=32 succeeds */
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 5, 2, 1, 2, 1, 31, 1, 10)) ok = 0;
+        if (!rtp_test_text_one(&env, init_mem, "lnx/x86_64", 5, 2, 1, 2, 1, 32, 0, 0)) ok = 0;
+        rtp_ck(ok, "cxt_text-boundaries");
+    }
+
+    /* 7. bad-op and argc<2 boundary */
+    {
+        unsigned long long *ga, *ba;
+        int ok = 1;
+        rtp_prep_mem(&env);
+        ga = (unsigned long long *)(env.ma + env.argv_at);
+        ba = (unsigned long long *)(env.ma + env.argbuf_off);
+        ba[0] = 3ULL;
+        ga[0] = (unsigned long long)(env.ma + env.argbuf_off + 200ULL);
+        ga[1] = (unsigned long long)ba;
+        ga[2] = 0ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!rtp_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        if (!rtp_exec_both(&env, init_mem, 1, 16)) ok = 0;
+        rtp_ck(ok, "bad-op-and-argc");
+    }
+
+    mm_free(init_mem);
+    rtp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_ROUTE_PARITY\tpassed=%d\tfailed=%d\n", g_rtp_pass, g_rtp_fail);
+    return g_rtp_fail ? 1 : 0;
+}
