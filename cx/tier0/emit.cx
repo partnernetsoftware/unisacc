@@ -97,10 +97,10 @@ static int td_find(void) { return E.tk == 'i' ? nm_find(t_tdn, t_ntd, E.s + E.ts
 static int en_find(const char *nm) { int i; for (i = t_nen - 1; i >= 0; i--) if (!e_cmp(t_enn[i], nm)) return i; return -1; }
 
 static void bad_kw(void) {
-    static const char *rk[] = { "float", "switch", "case", "default", 0 };
+    static const char *rk[] = { "float", 0 };
     int i;
     if (E.tk != 'i') return;
-    for (i = 0; rk[i]; i++) if (e_eq(E.s + E.ts, E.tl, rk[i])) e_rej(i < 1 ? "float" : "switch", rk[i]);
+    for (i = 0; rk[i]; i++) if (e_eq(E.s + E.ts, E.tl, rk[i])) e_rej("float", rk[i]);
 }
 /* labels of the function being compiled: a goto to a defined label is a backward jump, to a pending one a forward jump
  * patched when the label appears; a label still undefined at the function's end rejects.  The frame is fixed
@@ -199,7 +199,7 @@ static long cx_un(void) {
         base_ty(&sz); while (lex_is_p(&E, "*")) { sz = 8; star_nx(); }
         lex_need(&E, ")"); return sz;
     }
-    if (E.tk == 'i') { char rn[64]; int k; name_of(rn); k = en_find(rn); if (k < 0) { (void)td_inject(rn, (int)tx_len(rn, 64)); k = en_find(rn); } /* a used module's enumerator */ if (k < 0) e_rej("unsupported-decl", "array size must be a constant"); lex_nx(&E); return t_env[k]; }
+    if (E.tk == 'i') { char rn[64]; int k; name_of(rn); k = en_find(rn); if (k < 0) { (void)td_inject(rn, (int)tx_len(rn, 64)); k = en_find(rn); } /* a used module's enumerator */ if (k < 0) { int pk = t_prel(rn, tx_len(rn, 64)); if (pk >= 0 && t_prk[pk] == 3 && t_prv[pk] >= 0) { lex_nx(&E); return t_prv[pk]; } e_rej("unsupported-decl", "array size must be a constant"); } lex_nx(&E); return t_env[k]; }
     e_rej("unsupported-decl", "array size must be a constant");
     return 0;
 }
@@ -981,6 +981,7 @@ static void decl_local(void) {
         lex_need(&E, ";"); return;
     }
 }
+static int t_sw_on; static long t_sw_val[256]; static long t_sw_pos[256]; static int t_sw_n; static long t_sw_def;
 static void stmt(void) {
     bad_kw();
     if (lex_is_p(&E, "{")) { int sv = E.nl; lex_nx(&E); while (!lex_is_p(&E, "}")) { if (!E.tk) e_rej("syntax", "eof in block"); stmt(); } lex_nx(&E); E.nl = sv; return; }
@@ -1050,13 +1051,59 @@ static void stmt(void) {
         for (i = 0; i < E.nbrk[E.loop]; i++) fix(&E, g_brk[E.loop][i]);
         E.loop--; E.nl = sv; return;
     }
+    if (lex_is_id(&E, "switch")) {
+        int pv_on = t_sw_on, pv_n = t_sw_n, i; long pv_def = t_sw_def;
+        long pv_val[256], pv_pos[256];
+        long svoff, jdisp, jend;
+        if (pv_on) { for (i = 0; i < pv_n; i++) { pv_val[i] = t_sw_val[i]; pv_pos[i] = t_sw_pos[i]; } }
+        lex_nx(&E); lex_need(&E, "(");
+        { int st_ = rval(expr()); if (ty_isdbl(st_) || ty_isrec(st_)) e_rej("syntax", "switch requires integer"); }
+        lex_need(&E, ")");
+        E.frame += 8; svoff = -E.frame;
+        b3(&E, 0x48, 0x89, 0x85); d32(&E, svoff);
+        jdisp = jmp_f(&E);
+        if (++E.loop >= E_MAXB) e_rej("capacity", "loop depth");
+        E.nbrk[E.loop] = 0; g_cont[E.loop] = E.loop > 1 ? g_cont[E.loop - 1] : -1;
+        t_sw_on = 1; t_sw_n = 0; t_sw_def = -1;
+        stmt();
+        jend = jmp_f(&E);
+        fix(&E, jdisp);
+        b3(&E, 0x48, 0x8B, 0x85); d32(&E, svoff);
+        for (i = 0; i < t_sw_n; i++) {
+            b2(&E, 0x48, 0xB9); d32(&E, t_sw_val[i]); d32(&E, t_sw_val[i] >> 32);
+            b3(&E, 0x48, 0x39, 0xC8);
+            b2(&E, 0x0F, 0x84); d32(&E, t_sw_pos[i] - (E.cn + 4));
+        }
+        if (t_sw_def >= 0) jmp_to(&E, t_sw_def);
+        fix(&E, jend);
+        for (i = 0; i < E.nbrk[E.loop]; i++) fix(&E, g_brk[E.loop][i]);
+        E.loop--;
+        t_sw_on = pv_on; t_sw_n = pv_n; t_sw_def = pv_def;
+        if (pv_on) { for (i = 0; i < pv_n; i++) { t_sw_val[i] = pv_val[i]; t_sw_pos[i] = pv_pos[i]; } }
+        return;
+    }
+    if (lex_is_id(&E, "case")) {
+        long cv;
+        if (!t_sw_on) e_rej("syntax", "case outside switch");
+        if (t_sw_n >= 256) e_rej("capacity", "switch cases");
+        lex_nx(&E); cv = cx_bin(0); lex_need(&E, ":");
+        t_sw_val[t_sw_n] = cv; t_sw_pos[t_sw_n] = E.cn; t_sw_n++;
+        stmt(); return;
+    }
+    if (lex_is_id(&E, "default")) {
+        if (!t_sw_on) e_rej("syntax", "default outside switch");
+        if (t_sw_def >= 0) e_rej("syntax", "duplicate default");
+        lex_nx(&E); lex_need(&E, ":");
+        t_sw_def = E.cn;
+        stmt(); return;
+    }
     if (lex_is_id(&E, "break")) {
         lex_nx(&E); lex_need(&E, ";");
         if (!E.loop) e_rej("syntax", "break outside loop");
         if (E.nbrk[E.loop] >= 64) e_rej("capacity", "breaks");
         g_brk[E.loop][E.nbrk[E.loop]++] = jmp_f(&E); return;
     }
-    if (lex_is_id(&E, "continue")) { lex_nx(&E); lex_need(&E, ";"); if (!E.loop) e_rej("syntax", "continue outside loop"); jmp_to(&E, g_cont[E.loop]); return; }
+    if (lex_is_id(&E, "continue")) { lex_nx(&E); lex_need(&E, ";"); if (!E.loop || g_cont[E.loop] < 0) e_rej("syntax", "continue outside loop"); jmp_to(&E, g_cont[E.loop]); return; }
     if (lex_is_id(&E, "return")) {
         lex_nx(&E);
         if (ty_isrec(t_curret)) { /* struct return: copy the value into the caller's slot (hidden first parameter at [rbp-8]), rax = that address */
