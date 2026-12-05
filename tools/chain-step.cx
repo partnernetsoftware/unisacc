@@ -1122,12 +1122,9 @@ static int cs_fp_key_kind(const char *key) {
     k = 1; while (key[k] >= '0' && key[k] <= '9') k++;
     return (key[k] == '.' && key[k + 1] == 'o' && !key[k + 2]) ? 1 : -1;
 }
-/* The batch stage OUT.batch-gG-T is scratch beside OUT and is removed through cx_rmtree, which
-   refuses any path in a repository outside that repository's out/ and .trash/.  The stage is
-   placed by the chain, so a placement that unisa_safedel would refuse is the chain's defect:
-   cs_fp_stage_place checks it before any key is built (both lanes, every target), and
-   cs_fp_stage_witness prints, when a removal is refused anyway, every ancestor's .git lstat
-   and the cwd, so the refusal carries the repository it saw instead of only the verdict. */
+/* Keep the batch output-location gate. Stage actual batch objects in an exclusive directory
+   under a dedicated TMPDIR; never inspect or remove legacy OUT.batch-gG-T directories.
+   Cleanup still goes through cx_rmtree and prints its ancestor witness on refusal. */
 static int cs_fp_within(const char *a, const char *b) {
     size_t n = strlen(b);
     if (!n) return 0;
@@ -1185,6 +1182,27 @@ static void cs_fp_stage_place(const char *out) {
     sy_eprintf("chain-step: batch stage parent %s lies in repository %s outside its out/ and .trash/\n", real, repo);
     cs_die("REFUSE batch stage inside repository", out);
 }
+static struct stat cs_fp_stage_owned;
+/* Stage and publish must share a device: adoption uses atomic rename. */
+static void cs_fp_stage_root(char *root, struct stat *a) {
+    const char *tmp = sy_env("TMPDIR"), *h = sy_env("HOME");
+    char home[4096], git[4096]; struct stat st;
+    if (!tmp || tmp[0] != '/' || sy_realpath(tmp, root, 4096) < 0 ||
+        !strcmp(root, "/") || strstr(root, "/.git/") || (strlen(root) >= 5 && !strcmp(root + strlen(root) - 5, "/.git")) ||
+        (h && h[0] && (sy_realpath(h, home, sizeof home) < 0 || cs_fp_within(home, root))) ||
+        lstat(root, a) || !S_ISDIR(a->st_mode) || a->st_uid != geteuid() || (a->st_mode & 077) ||
+        cx_fmt(git, sizeof git, "%s/.git", root) || !lstat(git, &st) || errno != ENOENT)
+        cs_die("REFUSE batch stage needs a dedicated private TMPDIR", tmp);
+}
+static void cs_fp_stage_create(const char *sub) {
+    char root[4096], path[4096]; struct stat a, b;
+    cs_fp_stage_root(root, &a);
+    if (stat(sub, &b) || !S_ISDIR(b.st_mode) || a.st_dev != b.st_dev)
+        cs_die("REFUSE batch stage TMPDIR must share publish device", sub);
+    if (sy_mkdtemp(root, "chain-batch-", path, sizeof path) || lstat(path, &cs_fp_stage_owned) ||
+        !S_ISDIR(cs_fp_stage_owned.st_mode) || cx_fmt(cs_fp_stage, sizeof cs_fp_stage, "%s", path))
+        cs_die("batch stage mkdir", root);
+}
 static void cs_fp_stage_witness(const char *p) {
     char d[4400], g[4500], c[4400], *s; struct stat st; int r;
     if (cx_fmt(d, sizeof d, "%s", p)) return;
@@ -1198,11 +1216,21 @@ static void cs_fp_stage_witness(const char *p) {
     }
     if (getcwd(c, sizeof c)) sy_eprintf("BATCH_STAGE_WITNESS\tcwd=%s\n", c);
 }
+static void cs_fp_stage_require_owned(void) {
+    struct stat st;
+    if (!cs_fp_stage[0] || lstat(cs_fp_stage, &st) || !S_ISDIR(st.st_mode) ||
+        st.st_dev != cs_fp_stage_owned.st_dev || st.st_ino != cs_fp_stage_owned.st_ino)
+        cs_die("REFUSE batch stage ownership changed", cs_fp_stage);
+}
 static void cs_fp_stage_drop(void) {
     int k;
     for (k = 0; k < cs_fp_stage_n; k++) { free(cs_fp_stage_line[k]); cs_fp_stage_line[k] = 0; }
     free(cs_fp_stage_pre); free(cs_fp_stage_post); cs_fp_stage_pre = cs_fp_stage_post = 0; cs_fp_stage_n = 0;
-    if (cs_fp_stage[0] && sy_exists(cs_fp_stage) == 1 && cx_rmtree(cs_fp_stage)) { cs_fp_stage_witness(cs_fp_stage); cs_die("batch stage cleanup", cs_fp_stage); }
+    if (cs_fp_stage[0]) {
+        cs_fp_stage_require_owned();
+        if (cx_rmtree(cs_fp_stage)) { cs_fp_stage_witness(cs_fp_stage); cs_die("batch stage cleanup", cs_fp_stage); }
+        cs_fp_stage[0] = 0;
+    }
 }
 static int cs_fp_stage_find(const char *sub, const char *object) {
     int k;
@@ -1217,8 +1245,8 @@ static char *cs_fp_stage_text(const char *b, long n) {
 /* Returns the number of staged keys (0: fewer than two pending, use the one-key call). */
 static int cs_release(const char *rev, const char *s, int argc, char **argv, const char *what);
 static int cs_slice(const char *rev, const char *s, int argc, char **argv);
-static int cs_fp_stage_build(const char *rev, const char *s, const char *pkg, const char *out, const char *sub,
-                             int g, int target, const char *object, int closure, long *spent) {
+static int cs_fp_stage_build(const char *rev, const char *s, const char *pkg, const char *sub,
+                             int target, const char *object, int closure, long *spent) {
     const char *want[CS_FP_STAGE_MAX]; char *a[8 + 2 * CS_FP_STAGE_MAX], path[4400], *prev, *text;
     int n = 0, from = -1, k, an = 0, seen = 0; long pn = 0, tn = 0, t0, first = -1, last = -1;
     for (k = 0; k < cs_fp_bn && n < CS_FP_STAGE_MAX; k++) {
@@ -1231,9 +1259,8 @@ static int cs_fp_stage_build(const char *rev, const char *s, const char *pkg, co
         want[n++] = cs_fp_bkeys[k];
     }
     if (n < 2) return 0;
-    if (cx_fmt(cs_fp_stage, sizeof cs_fp_stage, "%s.batch-g%d-%d", out, g, target)) cs_die("batch stage path", out);
     cs_fp_stage_drop();
-    if (sy_mkdir(cs_fp_stage, 0755)) cs_die("batch stage mkdir", cs_fp_stage);
+    cs_fp_stage_create(sub);
     if (cx_fmt(path, sizeof path, "%s/receipt.txt", sub)) cs_die("path", sub);
     prev = cs_load(path, &pn);
     if (!prev) { if (errno != ENOENT) cs_die("batch receipt read", path); pn = 0; }
@@ -1247,6 +1274,7 @@ static int cs_fp_stage_build(const char *rev, const char *s, const char *pkg, co
     t0 = sy_now_ms();
     cs_release(rev, s, an, a, "slice");
     *spent = sy_now_ms() - t0;
+    cs_fp_stage_require_owned();
     text = cs_load(path, &tn);
     if (!text || tn <= pn || (pn && memcmp(text, prev, pn)) || text[tn - 1] != '\n' || memchr(text, 0, tn)) cs_die("REFUSE batch stage receipt", path);
     free(prev);
@@ -1275,6 +1303,7 @@ static void cs_fp_stage_adopt(const char *sub, int k) {
     const char *key = cs_fp_stage_key[k]; const char *suffix[] = {"", ".cache", ".rr"};
     char from[4400], to[4400], *old, *text; long on = 0, cap, at = 0; int j;
     for (j = 0; j < 3; j++) {
+        cs_fp_stage_require_owned();
         if (cx_fmt(from, sizeof from, "%s/%s%s", cs_fp_stage, key, suffix[j]) || cx_fmt(to, sizeof to, "%s/%s%s", sub, key, suffix[j])) cs_die("batch stage path", sub);
         if (sy_exists(from) == 1) { if (sy_rename(from, to)) cs_die("batch stage publish", to); }
         else if (j < 2) cs_die("REFUSE batch stage object missing", from);
@@ -1393,17 +1422,13 @@ static int cs_fixedpoint(const char *rev, const char *s, const char *pkg, const 
                 int staged = object ? cs_fp_stage_find(sub, object) : -1; long spent = 0;
                 if (sy_setenv("UNISACC_CTOR", ctor, 1)) cs_die("env", ctor);
                 {   /* entry-build's merged closure plan is a pure function of the sealed inputs it keys;
-                       keep it beside OUT (like the batch stage), never inside a sealed or measured tree. */
+                       keep it beside OUT, never inside a sealed or measured tree. */
                     char memo[4400];
                     if (cx_fmt(memo, sizeof memo, "%s.planmemo-g%d-%d", out, g, i)) cs_die("plan memo path", out);
                     if (sy_setenv("UNISACC_EB_PLAN_MEMO", memo, 1)) cs_die("env", memo);
                 }
-                if (object && !cs_fp_stage_n) {        /* a stage left by a killed call is never reused */
-                    if (cx_fmt(cs_fp_stage, sizeof cs_fp_stage, "%s.batch-g%d-%d", out, g, i)) cs_die("batch stage path", out);
-                    cs_fp_stage_drop();
-                }
                 if (object && staged < 0 && cs_fp_bn > 1) {
-                    if (cs_fp_stage_build(rev, s, pkg, out, sub, g, i, object, closure, &spent)) {
+                    if (cs_fp_stage_build(rev, s, pkg, sub, i, object, closure, &spent)) {
                         if (cx_fmt(cs_fp_stage_id[0], 65, "%s", before_source) || cx_fmt(cs_fp_stage_id[1], 65, "%s", before_pkg) || cx_fmt(cs_fp_stage_id[2], 65, "%s", before_ctor)) cs_die("identity", sub);
                         staged = cs_fp_stage_find(sub, object);
                         if (staged < 0) cs_die("REFUSE batch stage key", object);
