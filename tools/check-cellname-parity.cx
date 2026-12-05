@@ -1,0 +1,339 @@
+/* tools/check-cellname-parity.cx -- Parity gate for cellname tape guest (m54.o):
+ * compiles exec/tape/guests/cellname_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/compiler/cellname.cx
+ * across cel_count, cel_at(0..5), negative/out-of-range indices, and null out-pointer.
+ *
+ * Marker: CHECK_CELLNAME_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use compiler.cellname
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+static void *g_asm_run = 0;
+static void *g_asm_bind = 0;
+static void *g_asm_disp = 0;
+
+static char g_tmp_dir[512];
+static char g_so_path[600];
+
+static void ck(int ok, const char *name) {
+    if (ok) {
+        g_pass++;
+        sy_printf("PASS\tcheck-cellname-parity.%s\n", name);
+    } else {
+        g_fail++;
+        sy_printf("FAIL\tcheck-cellname-parity.%s\n", name);
+    }
+}
+
+static void call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static long long cx_to_asm_disp(unsigned long long slot,
+                                unsigned long long a0, unsigned long long a1,
+                                unsigned long long a2, unsigned long long a3,
+                                unsigned long long a4, unsigned long long a5) {
+    unsigned long s = (unsigned long)slot;
+    unsigned long x0 = (unsigned long)a0, x1 = (unsigned long)a1, x2 = (unsigned long)a2;
+    unsigned long x3 = (unsigned long)a3, x4 = (unsigned long)a4, x5 = (unsigned long)a5;
+    int k[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[7] = {&s, &x0, &x1, &x2, &x3, &x4, &x5};
+    long ret = -38;
+    if (sy_ffi_call(g_asm_disp, SY_FFI_LONG, k, v, 7, 7, &ret) != 0) return -38LL;
+    return (long long)ret;
+}
+
+static int setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_tmp_dir, sizeof g_tmp_dir, "%s/unisacc-cellname-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_tmp_dir, 0700);
+    if (cx_fmt(g_so_path, sizeof g_so_path, "%s/tapemode.so", g_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-cellname-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-cellname-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-cellname-parity: dlopen failed\n");
+            return 1;
+        }
+        g_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_asm_run || !g_asm_bind || !g_asm_disp) {
+            sy_eprintf("check-cellname-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int bytes_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static int cstr_eq_bytes(const char *s, const unsigned char *buf, unsigned long long cap) {
+    unsigned long long i = 0ULL;
+    while (i < cap) {
+        if ((unsigned char)s[i] != buf[i]) return 0;
+        if (s[i] == 0) return 1;
+        i++;
+    }
+    return 0;
+}
+
+static int run_one_case(const unsigned char *slice, int64_t slen,
+                        unsigned long long op, int index, int pass_out_buf,
+                        int expect_rc, const char *expect_str) {
+    unsigned long long code_len = ts_rd_u(slice + 64 + 12, 8);
+    unsigned long long data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    unsigned long long data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    unsigned long long bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    unsigned long long bss_size = ts_rd_u(slice + bssz_off, 8);
+    unsigned long long data_aligned = (data_len + 7ULL) & ~7ULL;
+    unsigned long long out_off = data_aligned + bss_size;
+    unsigned long long out_cap = 64ULL;
+    unsigned long long argv_at = ((out_off + out_cap + 7ULL) & ~7ULL) + 65536ULL;
+    unsigned long long argbuf_off = argv_at + 64ULL;
+    unsigned long long memlimit = argbuf_off + 128ULL;
+    unsigned long long ibm_cap = (code_len + 7ULL) >> 3;
+    unsigned char *ma, *snap, *ia, *ic;
+    unsigned long long aa[12], ac[12], ra[5], rc[5], *ga, *ba;
+    long long rca, rcc;
+    int i, ok = 1;
+
+    if (ibm_cap == 0ULL) ibm_cap = 1ULL;
+    ma = (unsigned char *)mm_alloc((size_t)memlimit);
+    snap = (unsigned char *)mm_alloc((size_t)memlimit);
+    ia = (unsigned char *)mm_alloc((size_t)ibm_cap);
+    ic = (unsigned char *)mm_alloc((size_t)ibm_cap);
+    if (!ma || !snap || !ia || !ic) {
+        if (ma) mm_free(ma);
+        if (snap) mm_free(snap);
+        if (ia) mm_free(ia);
+        if (ic) mm_free(ic);
+        return 0;
+    }
+
+    mm_fill(ia, (long)ibm_cap, 0, (long)ibm_cap);
+    mm_fill(ic, (long)ibm_cap, 0, (long)ibm_cap);
+
+    /* Arm A (asm) on ma */
+    mm_fill(ma, (long)memlimit, 0, (long)memlimit);
+    if (data_len > 0ULL) mm_copy(ma, (long)memlimit, slice + data_off, (long)data_len);
+    mm_fill(ma + out_off, (long)out_cap, 0x5a, (long)out_cap);
+
+    ga = (unsigned long long *)(ma + argv_at);
+    ba = (unsigned long long *)(ma + argbuf_off);
+    ba[0] = op;
+    ba[1] = (unsigned long long)(long long)index;
+    ba[2] = pass_out_buf ? (unsigned long long)(ma + out_off) : 0ULL;
+    ba[3] = pass_out_buf ? out_cap : 0ULL;
+    ba[4] = 0ULL;
+    ga[0] = (unsigned long long)(ma + argbuf_off + 32ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)slice; aa[2] = memlimit;
+    aa[3] = 2000000ULL; aa[4] = 2ULL; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)slen;
+    aa[8] = (unsigned long long)g_asm_disp; aa[9] = (unsigned long long)ma;
+    aa[10] = (unsigned long long)ia; aa[11] = ibm_cap;
+
+    call_asm_bind(ma, memlimit);
+    rca = call_asm_run(aa);
+    mm_copy(snap, (long)memlimit, ma, (long)memlimit);
+
+    /* Arm B (portable) on exact same ma */
+    mm_fill(ma, (long)memlimit, 0, (long)memlimit);
+    if (data_len > 0ULL) mm_copy(ma, (long)memlimit, slice + data_off, (long)data_len);
+    mm_fill(ma + out_off, (long)out_cap, 0x5a, (long)out_cap);
+    ba[0] = op;
+    ba[1] = (unsigned long long)(long long)index;
+    ba[2] = pass_out_buf ? (unsigned long long)(ma + out_off) : 0ULL;
+    ba[3] = pass_out_buf ? out_cap : 0ULL;
+    ba[4] = 0ULL;
+    ga[0] = (unsigned long long)(ma + argbuf_off + 32ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)cx_to_asm_disp;
+    ac[10] = (unsigned long long)ic;
+
+    call_asm_bind(ma, memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !bytes_eq(ia, ic, ibm_cap) || !bytes_eq(snap, ma, memlimit)) {
+        ok = 0;
+        sy_eprintf("CELLNAME_DIFF\top=%llu\tidx=%d\tout=%d\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   op, index, pass_out_buf, expect_rc, rca, rcc,
+                   ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+    }
+    if (ok && expect_str) {
+        if (!cstr_eq_bytes(expect_str, ma + out_off, out_cap)) {
+            ok = 0;
+            sy_eprintf("CELLNAME_STR_DIFF\tidx=%d\texp=%s\n", index, expect_str);
+        }
+    }
+    if (ok && !expect_str && pass_out_buf) {
+        unsigned long long j;
+        for (j = 0ULL; j < out_cap; j++) {
+            if (ma[out_off + j] != 0x5a) {
+                ok = 0;
+                sy_eprintf("CELLNAME_OUT_DIRTY\tidx=%d\tat=%llu\n", index, j);
+                break;
+            }
+        }
+    }
+
+    mm_free(ma);
+    mm_free(snap);
+    mm_free(ia);
+    mm_free(ic);
+    return ok;
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600];
+    unsigned char *slice = 0;
+    int64_t slen = 0;
+    int built = 0;
+
+    if (setup_asm_so() != 0) {
+        sy_printf("CHECK_CELLNAME_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/cellname_guest.tape", g_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/cellname_guest.tapeslice", g_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/cellname_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) {
+                built = 1;
+            }
+        }
+    }
+    ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_CELLNAME_PARITY\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+        return 1;
+    }
+
+    /* 1. cel_count parity */
+    {
+        int exp_cnt = cel_count();
+        ck(exp_cnt == 6 && run_one_case(slice, slen, 0ULL, 0, 0, exp_cnt, 0), "cel_count");
+    }
+
+    /* 2. cel_at(0..5) full enumeration byte parity */
+    {
+        int i, ok_all = 1;
+        int cnt = cel_count();
+        for (i = 0; i < cnt; i++) {
+            const char *oracle = 0;
+            int orc = cel_at(i, &oracle);
+            if (orc != 0 || !oracle ||
+                !run_one_case(slice, slen, 1ULL, i, 1, orc, oracle)) {
+                ok_all = 0;
+            }
+        }
+        ck(ok_all && cnt == 6, "cel_at-valid-0..5");
+    }
+
+    /* 3. cel_at negative and out-of-range indices */
+    {
+        int bad_idx[6] = {-1, -2, -100, 6, 7, 100};
+        int i, ok_all = 1;
+        for (i = 0; i < 6; i++) {
+            const char *oracle = 0;
+            int orc = cel_at(bad_idx[i], &oracle);
+            if (orc != 2 || !run_one_case(slice, slen, 1ULL, bad_idx[i], 1, orc, 0)) {
+                ok_all = 0;
+            }
+        }
+        ck(ok_all, "cel_at-oob-and-negative");
+    }
+
+    /* 4. cel_at null out-pointer boundary (valid & invalid indices) */
+    {
+        int null_idx[4] = {0, 5, -1, 6};
+        int i, ok_all = 1;
+        for (i = 0; i < 4; i++) {
+            int orc = cel_at(null_idx[i], 0);
+            if (orc != 4 || !run_one_case(slice, slen, 1ULL, null_idx[i], 0, orc, 0)) {
+                ok_all = 0;
+            }
+        }
+        ck(ok_all, "cel_at-null-out-ptr");
+    }
+
+    mm_free(slice);
+    sy_printf("CHECK_CELLNAME_PARITY\tpassed=%d\tfailed=%d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
