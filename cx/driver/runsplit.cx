@@ -542,9 +542,95 @@ static int rspl_scan(RsplSet *s, const char *path, const unsigned char *b, long 
    compile's own header reads report through): a unit loaded from the unit-object cache reads no header, so
    without this the split image would be stored with a receipt missing that unit's headers (a later edit of
    such a header would hit the stale image). */
+/* The same (path, present) pair is handed on once per run of the route: the key of every unit reports the
+   files it probes (a module root table is probed for every used module), and the receipt keeps a path once
+   however often it is reported, finding it by a linear search. No unit is compiling while a key is computed,
+   so only the run-cache receipt listens here. The set holds copies of the pairs; when it is full or memory
+   is short the pair is handed on every time, as before. */
+#define RSPL_NOTED_N 8192
+static char *g_noted[RSPL_NOTED_N];
+static int g_noted_n;
+static void rspl_noted_reset(void) {
+    int i;
+    for (i = 0; i < RSPL_NOTED_N; i++) if (g_noted[i]) { mm_free(g_noted[i]); g_noted[i] = 0; }
+    g_noted_n = 0;
+}
 static void rspl_note(const char *path, int present) {
     void uc_note(const char *, int, const unsigned char *, long);
+    long pl = rspl_len(path, RSPL_PATH_CAP), i;
+    if (pl > 0) {
+        unsigned long long h = 1469598103934665603ULL;
+        unsigned at;
+        int tries;
+        for (i = 0; i < pl; i++) { h ^= (unsigned char)path[i]; h *= 1099511628211ULL; }
+        h ^= (unsigned long long)(present ? 1 : 2); h *= 1099511628211ULL;
+        at = (unsigned)(h ^ (h >> 29)) % RSPL_NOTED_N;
+        for (tries = 0; tries < RSPL_NOTED_N; tries++) {
+            char *e = g_noted[at];
+            if (!e) break;
+            if (e[0] == (present ? '1' : '0') && rspl_eqz(e + 1, path)) return;
+            at = (at + 1) % RSPL_NOTED_N;
+        }
+        if (g_noted_n < RSPL_NOTED_N * 3 / 4 && !g_noted[at]) {
+            char *c = (char *)mm_alloc(pl + 2);
+            if (c) {
+                c[0] = present ? '1' : '0';
+                if (mm_copy(c + 1, (size_t)pl + 1, path, (size_t)pl)) mm_free(c);
+                else { c[pl + 1] = 0; g_noted[at] = c; g_noted_n++; }
+            }
+        }
+    }
     uc_note(path, present, 0, 0);
+}
+
+/* ---- dependency-scan records ----
+ * rspl_scan is a function of the unit's bytes, its absolute path and what the file system answers while it
+ * runs: a path that is absent (A), a path that is a regular file whose bytes are not read (P), and a file
+ * that is read, by the SHA-256 of its bytes (H: a quoted include, a cxroot.tsv). While a scan runs these
+ * answers are logged in order. A scan that succeeds is stored in the unit-object cache directory as
+ * <key>.usd, the key being the candidate identity, the absolute path and the SHA-256 of the unit's bytes: the
+ * answers, then the records the scan added to the set. A later key computation for the same bytes asks the
+ * file system the same questions (stat, or the content digest, taken once per run and path); when every
+ * answer is the recorded one the stored records are the scan's result and the scan is skipped. The receipt
+ * notes (rspl_note) are replayed from the answers. Any other answer, a damaged file, or no cache: scan. */
+#define RSPL_USD_CAP (1L << 18)
+static char g_usd_dir[1024];              /* unit-object cache directory of this run; empty = no records */
+static unsigned char *g_obs;
+static long g_obs_n;
+static int g_obs_on, g_obs_bad;
+static void rspl_obs(int tag, const char *path, const char *hex) {
+    long pl, i;
+    if (!g_obs_on || g_obs_bad) return;
+    pl = rspl_len(path, RSPL_PATH_CAP);
+    if (pl <= 0 || g_obs_n + pl + 70 >= RSPL_USD_CAP) { g_obs_bad = 1; return; }
+    for (i = 0; i < pl; i++) if (path[i] == '\n') { g_obs_bad = 1; return; }
+    g_obs[g_obs_n++] = (unsigned char)tag;
+    g_obs[g_obs_n++] = '\t';
+    if (hex) { for (i = 0; i < 64; i++) g_obs[g_obs_n++] = (unsigned char)hex[i]; }
+    else g_obs[g_obs_n++] = '-';
+    g_obs[g_obs_n++] = '\t';
+    for (i = 0; i < pl; i++) g_obs[g_obs_n++] = (unsigned char)path[i];
+    g_obs[g_obs_n++] = '\n';
+}
+/* content digest of PATH, read once per run */
+#define RSPL_FS_N 64
+static char g_fs_path[RSPL_FS_N][RSPL_PATH_CAP];
+static char g_fs_hex[RSPL_FS_N][65];
+static int g_fs_n;
+static int rspl_fsha(const char *path, char hex[65]) {
+    unsigned char *b = 0;
+    int64_t n = 0;
+    int i, at = 0;
+    for (i = 0; i < g_fs_n; i++) if (rspl_eqz(g_fs_path[i], path)) { hex[0] = 0; return rspl_cat(hex, 65, &at, g_fs_hex[i]); }
+    if (sy_read_file(path, &b, &n, 1L << 24) || (!b && n)) return 1;
+    i = sy_sha256_hex(b ? b : (const unsigned char *)"", (long)n, hex);
+    if (b) mm_free(b);
+    if (i) return 1;
+    if (g_fs_n < RSPL_FS_N && rspl_len(path, RSPL_PATH_CAP) > 0) {
+        g_fs_path[g_fs_n][0] = 0; g_fs_hex[g_fs_n][0] = 0; at = 0;
+        if (!rspl_cat(g_fs_path[g_fs_n], RSPL_PATH_CAP, &at, path)) { at = 0; if (!rspl_cat(g_fs_hex[g_fs_n], 65, &at, hex)) g_fs_n++; }
+    }
+    return 0;
 }
 
 static int rspl_dep_file(RsplSet *s, const char *full, const unsigned char *nm, long nl, int depth, int *found) {
@@ -553,7 +639,7 @@ static int rspl_dep_file(RsplSet *s, const char *full, const unsigned char *nm, 
     long fl = rspl_len(full, RSPL_PATH_CAP);
     if (found) *found = 0;
     if (fl < 0) return 1;
-    if (sr == -ENOENT) { rspl_note(full, 0); return rspl_set_add(s, "ab:", nm, nl, (const unsigned char *)"absent", 6); }
+    if (sr == -ENOENT) { rspl_note(full, 0); rspl_obs('A', full, 0); return rspl_set_add(s, "ab:", nm, nl, (const unsigned char *)"absent", 6); }
     if (sr || st.kind != 'f') return 1;
     rspl_note(full, 1);
     if (found) *found = 1;
@@ -567,11 +653,13 @@ static int rspl_dep_file(RsplSet *s, const char *full, const unsigned char *nm, 
         s->nvis = s->nvis + 1;
         if (sy_read_file(full, &hb, &hn, 1L << 24) || (!hb && hn)) return 1;
         if (sy_sha256_hex(hb ? hb : (const unsigned char *)"", (long)hn, hex)) { mm_free(hb); return 1; }
+        rspl_obs('H', full, hex);
         rc = rspl_set_add(s, "in:", nm, nl, (const unsigned char *)hex, 64) ||
              rspl_scan(s, full, hb, (long)hn, depth + 1);
         mm_free(hb);
         return rc;
     }
+    rspl_obs('P', full, 0);
     return 0;
 }
 
@@ -584,9 +672,10 @@ static int rspl_dep_use(RsplSet *s, const char *full, const unsigned char *nm, l
     long fl = rspl_len(full, RSPL_PATH_CAP);
     if (found) *found = 0;
     if (fl < 0) return 1;
-    if (sr == -ENOENT) { rspl_note(full, 0); return rspl_set_add(s, "ab:", nm, nl, (const unsigned char *)"absent", 6); }
+    if (sr == -ENOENT) { rspl_note(full, 0); rspl_obs('A', full, 0); return rspl_set_add(s, "ab:", nm, nl, (const unsigned char *)"absent", 6); }
     if (sr || st.kind != 'f') return 1;
     rspl_note(full, 1);
+    rspl_obs('P', full, 0);
     if (found) *found = 1;
     return rspl_set_add(s, "us:", nm, nl, (const unsigned char *)full, fl);
 }
@@ -631,7 +720,7 @@ static int rspl_mod(RsplSet *s, const char *path, long dl, const unsigned char *
         rspl_cat(ln, (int)sizeof ln, &lat, "cxroot^");
         rspl_cat_u(ln, (int)sizeof ln, &lat, (unsigned long long)levels);
         if (sr == -ENOENT) {
-            rspl_note(probe, 0);
+            rspl_note(probe, 0); rspl_obs('A', probe, 0);
             if (rspl_set_add(s, "ab:", (const unsigned char *)ln, lat, (const unsigned char *)"absent", 6)) return 1;
             al = al - 1;
             while (al > 0 && path[al - 1] != '/') al--;
@@ -646,7 +735,7 @@ static int rspl_mod(RsplSet *s, const char *path, long dl, const unsigned char *
             long p = 0, bestp = -1, bestn = 0, bestd = 0, bestdn = 0;
             rspl_note(probe, 1);
             if (sy_read_file(probe, &tb, &tn, 1L << 22) || !tb) return 1;
-            if (sy_sha256_hex(tb, (long)tn, hex) || rspl_set_add(s, "root:", (const unsigned char *)ln, lat, (const unsigned char *)hex, 64)) { mm_free(tb); return 1; }
+            if (sy_sha256_hex(tb, (long)tn, hex) || (rspl_obs('H', probe, hex), 0) || rspl_set_add(s, "root:", (const unsigned char *)ln, lat, (const unsigned char *)hex, 64)) { mm_free(tb); return 1; }
             while (p < tn) {
                 long le = p, f1, f2, e1, e2;
                 while (le < tn && tb[le] != '\n') le++;
@@ -832,6 +921,136 @@ static int rspl_abs(const char *path, char *out, int cap) {
  * forced interface headers, the quoted-include closure of the source and the
  * code-affecting environment. Returns 0, or 1 when the unit cannot be keyed
  * (caller falls back to the whole-program route). */
+/* <dir>/<key>.usd for the unit bytes SB at APATH; 0 = OUT filled */
+static int rspl_usd_path(char *out, int cap, const char *cand_sha, const char *apath, const unsigned char *sb, long sn) {
+    char sh[65], key[65];
+    unsigned char *k;
+    long cl = rspl_len(cand_sha, 200), al = rspl_len(apath, RSPL_PATH_CAP), n = 0;
+    int at = 0, rc;
+    if (!g_usd_dir[0] || cl <= 0 || al <= 0 || sy_sha256_hex(sb ? sb : (const unsigned char *)"", sn, sh)) return 1;
+    k = (unsigned char *)mm_alloc(8 + cl + al + 80);
+    if (!k) return 1;
+    k[0] = 'U'; k[1] = 'S'; k[2] = 'D'; k[3] = '1'; k[4] = 0; n = 5;
+    mm_copy(k + n, (size_t)cl + 1, cand_sha, (size_t)cl); n += cl; k[n++] = 0;
+    mm_copy(k + n, (size_t)al + 1, apath, (size_t)al); n += al; k[n++] = 0;
+    mm_copy(k + n, 65, sh, 64); n += 64;
+    rc = sy_sha256_hex(k, n, key);
+    mm_free(k);
+    if (rc) return 1;
+    out[0] = 0;
+    return rspl_cat(out, cap, &at, g_usd_dir) || rspl_cat(out, cap, &at, "/") || rspl_cat(out, cap, &at, key) || rspl_cat(out, cap, &at, ".usd");
+}
+/* The digest in the last line of the record at UP over its first N bytes B: SHA-256 of the 64 characters of the
+   key in the file name, a line feed and the bytes, so a record copied under the name of another unit is not
+   that unit's record. */
+static int rspl_usd_sum(const char *up, const unsigned char *b, long n, char hex[65]) {
+    long ul = rspl_len(up, 1200);
+    unsigned char *t;
+    int rc;
+    if (ul < 68 || n < 0) return 1;
+    t = (unsigned char *)mm_alloc(n + 66);
+    if (!t) return 1;
+    if (mm_copy(t, 65, up + ul - 68, 64) || (n && mm_copy(t + 65, (size_t)n + 1, b, (size_t)n))) { mm_free(t); return 1; }
+    t[64] = '\n';
+    rc = sy_sha256_hex(t, n + 65, hex);
+    mm_free(t);
+    return rc;
+}
+/* The stored scan at UP when the file system still answers as recorded: its records are appended to S and its
+   notes replayed. 0 = done, 1 = no usable record (S unchanged). */
+static int rspl_usd_load(RsplSet *s, const char *up) {
+    unsigned char *b = 0;
+    int64_t n64 = 0;
+    long n, at, e, body;
+    char hex[65];
+    int pass, nrec = 0;
+    if (sy_read_file(up, &b, &n64, RSPL_USD_CAP + 4096) || !b) return 1;
+    n = (long)n64;
+    /* "USD1\n" lines "E <64 hex>\n": the digest covers the key in the file name and everything before the E line */
+    if (n < 5 + 67 || !mm_same(b, "USD1\n", 5) || b[n - 1] != '\n' || b[n - 67] != 'E' || b[n - 66] != ' ' || b[n - 68] != '\n') { mm_free(b); return 1; }
+    body = n - 67;
+    if (rspl_usd_sum(up, b, body, hex) || !mm_same(hex, b + n - 65, 64)) { mm_free(b); return 1; }
+    for (pass = 0; pass < 2; pass++) {
+        at = 5;
+        while (at < body) {
+            int tag = b[at];
+            long p, pl;
+            e = at;
+            while (e < body && b[e] != '\n') e++;
+            if (e >= body || e - at < 3 || b[at + 1] != '\t') { mm_free(b); return 1; }
+            if (tag == 'R') {
+                p = at + 2; pl = e - p;
+                if (pl <= 0 || pl >= 80) { mm_free(b); return 1; }
+                if (pass == 0) { nrec++; if (s->nh + nrec > RSPL_MAX_HDRS) { mm_free(b); return 1; } }
+                else { mm_copy(s->pool[s->nh], 80, b + p, (size_t)pl); s->pool[s->nh][pl] = 0; s->ptrs[s->nh] = s->pool[s->nh]; s->nh = s->nh + 1; }
+            } else if (tag == 'A' || tag == 'P' || tag == 'H') {
+                char path[RSPL_PATH_CAP];
+                sy_stat_t st;
+                p = at + 2;
+                if (tag == 'H') { if (e - p < 66 || b[p + 64] != '\t') { mm_free(b); return 1; } p += 65; }
+                else { if (e - p < 3 || b[p] != '-' || b[p + 1] != '\t') { mm_free(b); return 1; } p += 2; }
+                pl = e - p;
+                if (pl <= 0 || pl >= RSPL_PATH_CAP) { mm_free(b); return 1; }
+                mm_copy(path, sizeof path, b + p, (size_t)pl); path[pl] = 0;
+                if (pass == 0) {
+                    int sr = sy_stat(path, &st);
+                    if (tag == 'A') { if (sr != -ENOENT) { mm_free(b); return 1; } }
+                    else if (sr || st.kind != 'f') { mm_free(b); return 1; }
+                    else if (tag == 'H' && (rspl_fsha(path, hex) || !mm_same(hex, b + at + 2, 64))) { mm_free(b); return 1; }
+                } else rspl_note(path, tag == 'A' ? 0 : 1);
+            } else { mm_free(b); return 1; }
+            at = e + 1;
+        }
+    }
+    mm_free(b);
+    return 0;
+}
+/* store the answers logged in g_obs and the records S got from index N0 on */
+static void rspl_usd_store(const char *up, RsplSet *s, int n0) {
+    unsigned char *o;
+    char hex[65], tmp[1200];
+    long n = 0, cap = 5 + g_obs_n + (long)(s->nh - n0) * 84 + 80;
+    int i, at = 0;
+    o = (unsigned char *)mm_alloc(cap);
+    if (!o) return;
+    mm_copy(o, 6, "USD1\n", 5); n = 5;
+    if (g_obs_n) { mm_copy(o + n, (size_t)(cap - n), g_obs, (size_t)g_obs_n); n += g_obs_n; }
+    for (i = n0; i < s->nh; i++) {
+        long l = rspl_len(s->pool[i], 80);
+        if (l <= 0) { mm_free(o); return; }
+        o[n++] = 'R'; o[n++] = '\t';
+        mm_copy(o + n, (size_t)(cap - n), s->pool[i], (size_t)l); n += l;
+        o[n++] = '\n';
+    }
+    if (rspl_usd_sum(up, o, n, hex)) { mm_free(o); return; }
+    o[n++] = 'E'; o[n++] = ' ';
+    mm_copy(o + n, 65, hex, 64); n += 64;
+    o[n++] = '\n';
+    tmp[0] = 0;
+    if (!rspl_cat(tmp, (int)sizeof tmp, &at, up) && !rspl_cat(tmp, (int)sizeof tmp, &at, ".") && !rspl_cat(tmp, (int)sizeof tmp, &at, hex) && !rspl_cat(tmp, (int)sizeof tmp, &at, ".tmp")) {
+        if (sy_write_file(tmp, o, (int64_t)n, 0600) || sy_rename(tmp, up)) sy_unlink(tmp);
+    }
+    mm_free(o);
+}
+/* rspl_scan of the unit through its record */
+static int rspl_scan_unit(RsplSet *s, const char *cand_sha, const char *apath, const unsigned char *sb, long sn) {
+    char up[1200];
+    int n0 = s->nh, have, rc;
+    int64_t t0 = sy_mono_ns();
+    have = !rspl_usd_path(up, (int)sizeof up, cand_sha, apath, sb, sn);
+    if (have && !rspl_usd_load(s, up)) { rspl_trace("dep-memo", apath, 1); rspl_trace("dep-us", apath, (long)((sy_mono_ns() - t0) / 1000)); return 0; }
+    s->nh = n0;
+    g_obs = have ? (unsigned char *)mm_alloc(RSPL_USD_CAP) : 0;
+    g_obs_n = 0; g_obs_bad = 0; g_obs_on = g_obs != 0;
+    rc = rspl_scan(s, apath, sb, sn, 0);
+    g_obs_on = 0;
+    if (!rc && g_obs && !g_obs_bad) rspl_usd_store(up, s, n0);
+    if (g_obs) mm_free(g_obs);
+    g_obs = 0;
+    if (have) rspl_trace("dep-memo", apath, 0);
+    rspl_trace("dep-us", apath, (long)((sy_mono_ns() - t0) / 1000));
+    return rc;
+}
 int rspl_unit_key(char ukey[65], const char *cand_sha, const char *tgt, int level,
                   const char *path, int cx, const unsigned char *sb, long sn,
                   const unsigned char *ib, int il, const char clo_sha[65]) {
@@ -849,7 +1068,7 @@ int rspl_unit_key(char ukey[65], const char *cand_sha, const char *tgt, int leve
     set.vis = (char *)mm_alloc((long)RSPL_MAX_HDRS * RSPL_PATH_CAP);
     if (!set.vis) return 1;
     rc = rspl_set_add(&set, "key:", (const unsigned char *)"splitkey-v4", 11, (const unsigned char *)"", 0) ||
-         rspl_env_ident(&set) || !path || rspl_abs(path, apath, (int)sizeof apath) || rspl_scan(&set, apath, sb, sn, 0);
+         rspl_env_ident(&set) || !path || rspl_abs(path, apath, (int)sizeof apath) || rspl_scan_unit(&set, cand_sha, apath, sb, sn);
     mm_free(set.vis);
     if (rc) return 1;
     return uo_key(ukey, cand_sha, tgt, level, 102, sb, sn, hptrs, set.nh);
@@ -1387,7 +1606,7 @@ int rspl_try(const char *cand_sha, const char *tgt, int level, int nsrc, const c
     g_hm_live = 1;
     rc = rspl_try0(cand_sha, tgt, level, nsrc, srcv, inc_fn, compile_fn, img_out, imgn_out);
     g_hm_live = 0;
-    g_hm_n = 0;
+    g_hm_n = 0; g_usd_dir[0] = 0; g_fs_n = 0; rspl_noted_reset();
     return rc;
 }
 
@@ -1427,7 +1646,7 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
     g_plain = g_force_plain; g_skip_variadic = 0; g_closure_fail = 0; g_why_said = 0; g_retry_plain = 0;
     g_skip_variadic = g_plain; /* a forced plain run skips reasons 1 to 4 from the start */
     g_memo_n = 0;
-    g_hm_n = 0;
+    g_hm_n = 0; g_usd_dir[0] = 0; g_fs_n = 0; rspl_noted_reset();
     rspl_plans_reset();
     ol_scope_reset();
     j = rspl_preflight_abi(nsrc, srcv, inc_fn);
@@ -1435,6 +1654,9 @@ static int rspl_try0(const char *cand_sha, const char *tgt, int level, int nsrc,
     if (j >= 1 && j <= 4 && rspl_plain_allowed() && !g_plain) { g_skip_variadic = 1; j = rspl_preflight_abi(nsrc, srcv, inc_fn); g_skip_variadic = 0; if (!j) g_plain = 1; }
     if (j) { rspl_why("abi", j); return 1; }
     if (cxn_cache_allowed() && rspl_cache_dir(cdir, (int)sizeof cdir) == 0) use_cache = 1;
+    /* dependency-scan records live beside the unit objects; UNISACC_RUN_SPLIT_DEPREC=0 scans every time */
+    { const char *dv = sy_env("UNISACC_RUN_SPLIT_DEPREC"); int da = 0;
+      if (use_cache && !(dv && dv[0] == '0' && !dv[1])) { g_usd_dir[0] = 0; if (rspl_cat(g_usd_dir, (int)sizeof g_usd_dir, &da, cdir)) g_usd_dir[0] = 0; } }
     /* UNISACC_RUN_SPLIT_INJECT=closure (checks only): take the closure as not compilable, cached or not */
     { const char *inj = sy_env("UNISACC_RUN_SPLIT_INJECT"); if (inj && rspl_eqz(inj, "closure")) { g_closure_fail = 1; rspl_why("closure", 1); return 1; } }
 
