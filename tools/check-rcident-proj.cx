@@ -1,0 +1,186 @@
+/* tools/check-rcident-proj.cx -- the plan memo of a root whose function bodies are edited.
+ * usage: sh ./unisacc.com tools/check-rcident-proj.cx -- CANDIDATE_APE
+ *    or: ... -- ENTRY_BINARY CONTAINER   (dev product: UNISA_CONTAINER names a private copy of CONTAINER)
+ * A program with one command-line root that is not a module keeps its plan memo when only the text inside
+ * the root's function bodies changes: the module plan does not run again. Renaming a file-scope name or
+ * adding a file-scope declaration must run the plan again, so the cross-module checks see the new names: a
+ * root function named like a module export is refused, and so is a body that calls a function of a module
+ * the root does not use, or a private function of a module.
+ * UNISACC_RR_DEBUG=1 prints how the plan was obtained: RR_PLAN memo=none (planned), memo=hit, or memo=proj
+ * (the memo held by the root projection). The fixture root spells its use line `#pragma unisa use`: the
+ * deprecation warning a plan prints for it must also be printed by a run whose plan came from the memo lines. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.ckassert
+
+static char ape[700], prog[700], entry[700], cache[700], base[512];
+static int split;
+static int planned;       /* the last run planned (RR_PLAN memo=none) */
+static int mstate;         /* RR_PLAN of the last run: 0 none, 1 hit, 2 proj, -1 no line (the plan refused the program) */
+static int warned;        /* the last run printed the planner's deprecation warning */
+static int said_name;     /* the last run's stderr holds the name asked for */
+static char memo[1 << 18];
+
+static int has(const char *b, long n, const char *w) {
+    long k = tx_len(w, 200), i;
+    for (i = 0; b && i + k <= n; i++) if (tx_same(b + i, k, w, k)) return 1;
+    return 0;
+}
+
+static int run_once(const char *name) {
+    char *v[] = {"sh", ape, prog, "--", 0};
+    char *w[] = {entry, prog, "--", 0};
+    np_result r = {0};
+    char why[256] = {0};
+    int rc = -1;
+    planned = 0;
+    mstate = -1;
+    warned = 0;
+    said_name = 0;
+    if (!np_run(split ? w : v, 0, 0, 40, &r, why, sizeof why) && !r.residue) {
+        rc = r.rc;
+        warned = has(r.err, (long)r.errn, "is deprecated");
+        mstate = has(r.err, (long)r.errn, "RR_PLAN\tmemo=proj\n") ? 2 : (has(r.err, (long)r.errn, "RR_PLAN\tmemo=hit\n") ? 1 : (has(r.err, (long)r.errn, "RR_PLAN\tmemo=none\n") ? 0 : -1));
+        planned = mstate == 0;
+        said_name = name ? has(r.err, (long)r.errn, name) : 0;
+    }
+    np_free(&r);
+    printf("RUN\trc=%d\tmemo=%d\twarned=%d\n", rc, mstate, warned);
+    return rc;
+}
+
+/* the memo of the fixture root: the *.plan under DIR (two levels) that names p.cx; 1 when found */
+static int scan(const char *dir, int depth) {
+    sy_dir_t d;
+    char p[1400];
+    int found = 0;
+    if (depth > 2 || sy_dir_open(&d, dir)) return 0;
+    while (!found && sy_dir_next(&d) == 1) {
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, d.name)) continue;
+        if (d.kind == 'd') found = scan(p, depth + 1);
+        else if (d.kind == 'f' && d.name_n > 5 && tx_same(d.name + d.name_n - 5, 5, ".plan", 5)) {
+            size_t n = 0;
+            char *b = cx_read(p, &n);
+            if (b && n < sizeof memo && has(b, (long)n, prog)) { mm_copy(memo, (long)sizeof memo, b, (long)n); memo[n] = 0; found = 1; }
+            mm_free(b);
+        }
+    }
+    sy_dir_close(&d);
+    return found;
+}
+
+/* the projection digest line of the memo ("M x <hex>") into OUT; empty when the memo has none */
+static void xline(char *out, long cap) {
+    long i, n;
+    out[0] = 0;
+    memo[0] = 0;
+    if (!scan(cache, 0)) return;
+    n = tx_len(memo, (long)sizeof memo);
+    for (i = 0; i + 4 + 64 < n; i++)
+        if (memo[i] == '\n' && tx_same(memo + i + 1, 4, "M x ", 4)) { cx_fmt(out, cap, "%.64s", memo + i + 5); return; }
+}
+
+static int put(const char *path, const char *text) { return cx_write(path, text, tx_len(text, 4000)); }
+
+#define ROOT_HEAD "#pragma unisa use m\n"
+int main(int argc, char **argv) {
+    char home[600], mpath[700], hpath[700], home0[700] = {0};
+    static char x1[80], x2[80], x3[80];
+    size_t n = 0;
+    char *b;
+    const char *m_src = "#pragma cx module m\n#pragma cx use h\n#pragma cx export m_val\n"
+                        "int m_priv(int x) { return x + h_hid(); }\nint m_val(void) { return m_priv(3); }\n";
+    const char *h_src = "#pragma cx module h\nint h_hid(void) { return 0; }\n";
+    const char *p7 = ROOT_HEAD "static int helper(int x) { return x + 1; }\nint main(void) { return m_val() + helper(3); }\n";
+    const char *p8 = ROOT_HEAD "static int helper(int x) { return x + 2; }\nint main(void) { return m_val() + helper(3); }\n";
+    const char *p9 = ROOT_HEAD "static int helper(int x) { return x + 2; }\nint main(void) { int k = 1; return m_val() + helper(3) + k; }\n";
+    const char *pren = ROOT_HEAD "static int helper2(int x) { return x + 2; }\nint main(void) { int k = 1; return m_val() + helper2(3) + k; }\n";
+    const char *pren2 = ROOT_HEAD "static int helper2(int x) { return x + 3; }\nint main(void) { int k = 1; return m_val() + helper2(3) + k; }\n";
+    const char *padd = ROOT_HEAD "static int helper2(int x) { return x + 3; }\nint extra(void) { return 0; }\nint main(void) { int k = 1; return m_val() + helper2(3) + k; }\n";
+    const char *pcol = ROOT_HEAD "static int helper2(int x) { return x + 3; }\nint extra(void) { return 0; }\nint m_val(void) { return 1; }\nint main(void) { int k = 1; return m_val() + helper2(3) + k; }\n";
+    const char *phid = ROOT_HEAD "static int helper2(int x) { return x + 3; }\nint extra(void) { return 0; }\nint main(void) { int k = 1; return m_val() + helper2(3) + k + h_hid(); }\n";
+    const char *ppriv = ROOT_HEAD "static int helper2(int x) { return x + 3; }\nint extra(void) { return 0; }\nint main(void) { int k = 1; return m_val() + helper2(3) + k + m_priv(0); }\n";
+    const char *pdir = ROOT_HEAD "static int helper2(int x) { return x + 3; }\nint extra(void) { return 0; }\nint main(void) { int k = 1;\n#define ZED 2\n return m_val() + helper2(3) + k + ZED; }\n";
+    if (argc != 2 && argc != 3) { printf("usage: check-rcident-proj CANDIDATE_APE | ENTRY CONTAINER\n"); return 2; }
+    split = argc == 3;
+    if (split) cx_fmt(entry, sizeof entry, "%s", argv[1]);
+    b = cx_read(argv[argc - 1], &n);
+    cx_fmt(base, sizeof base, "%s/check-rcident-proj-%d", sy_tmpdir(), (int)sy_pid());
+    cx_fmt(home, sizeof home, "%s/home", base);
+    cx_fmt(cache, sizeof cache, "%s/cache", base);
+    cx_fmt(ape, sizeof ape, "%s/a.com", base);
+    cx_fmt(prog, sizeof prog, "%s/p.cx", base);
+    cx_fmt(mpath, sizeof mpath, "%s/m.cx", base);
+    cx_fmt(hpath, sizeof hpath, "%s/h.cx", base);
+    if (!b || n < 65536 || sy_mkdir(base, 0700) || sy_mkdir(home, 0700) || sy_mkdir(cache, 0700) ||
+        cx_write(ape, b, (long)n)) { printf("FAIL\tsetup\n"); return 2; }
+    mm_free(b);
+    { const char *h = sy_env("HOME"); if (h) cx_fmt(home0, sizeof home0, "%s", h); }
+    sy_setenv("HOME", home, 1);
+    sy_setenv("XDG_CACHE_HOME", home, 1);
+    sy_setenv("UNISACC_CACHE_DIR", cache, 1);
+    sy_unsetenv("UNISACC_E3CACHE");
+    sy_unsetenv("UNISACC_RUN_CACHE");
+    sy_setenv("UNISACC_RR_DEBUG", "1", 1);
+    sy_unsetenv("UNISA_CONTAINER");
+    sy_unsetenv("UNISACC_CONTAINER");
+    if (split) { sy_setenv("UNISA_CONTAINER", ape, 1); sy_setenv("UNISACC_CONTAINER", ape, 1); sy_setenv("UNISACC_LOCAL", "1", 1); }
+    ck(!put(mpath, m_src) && !put(hpath, h_src) && !put(prog, p7), "write");
+    /* older than two seconds: the first memo binds every file by stat identity */
+    sy_sleep_ms(3100);
+    ck(run_once(0) == 7 && planned && warned, "first-run-plans");
+    xline(x1, sizeof x1);
+    ck(x1[0] != 0, "memo-carries-projection");
+    ck(run_once(0) == 7 && mstate == 1, "unchanged-run-does-not-plan");
+    /* a function body changes: the new program runs, the plan does not */
+    ck(!put(prog, p8), "body-edit-write");
+    ck(run_once(0) == 8, "body-edit-runs-new-bytes");
+    ck(mstate == 2, "body-edit-keeps-plan");
+    ck(warned, "body-edit-keeps-warning");
+    xline(x2, sizeof x2);
+    ck(x1[0] && tx_eqz(x1, x2), "body-edit-same-projection");
+    ck(run_once(0) == 8 && mstate == 1, "body-edit-second-run-hit");
+    ck(!put(prog, p9), "body-edit2-write");
+    ck(run_once(0) == 9 && mstate == 2, "second-body-edit-keeps-plan");
+    /* a file-scope name is renamed: the plan runs again */
+    ck(!put(prog, pren), "rename-write");
+    ck(run_once(0) == 9, "rename-runs");
+    ck(planned, "rename-invalidates-plan");
+    xline(x3, sizeof x3);
+    ck(x3[0] && !tx_eqz(x2, x3), "rename-new-projection");
+    ck(!put(prog, pren2), "body-after-rename-write");
+    ck(run_once(0) == 10 && mstate == 2, "body-edit-after-rename-keeps-plan");
+    /* a file-scope declaration is added: the plan runs again */
+    ck(!put(prog, padd), "add-decl-write");
+    ck(run_once(0) == 10, "add-decl-runs");
+    ck(planned, "add-decl-invalidates-plan");
+    /* the added declaration collides with a module export: refused by the plan */
+    ck(!put(prog, pcol), "collide-write");
+    ck(run_once("m_val") == 1 && mstate == -1 && said_name, "export-collision-refused");
+    ck(!put(prog, padd), "collide-restore");
+    ck(run_once(0) == 10, "after-collision-runs");
+    /* a body that calls a function of a module the root does not use, then a module's private function */
+    ck(!put(prog, phid), "hidden-call-write");
+    ck(run_once("h_hid") == 1 && mstate == -1 && said_name, "hidden-call-refused");
+    ck(!put(prog, padd), "hidden-restore");
+    ck(run_once(0) == 10 && mstate == 1, "after-hidden-call-hit");
+    ck(!put(prog, ppriv), "private-call-write");
+    ck(run_once("m_priv") == 1 && mstate == -1 && said_name, "private-call-refused");
+    ck(!put(prog, padd), "private-restore");
+    ck(run_once(0) == 10 && mstate == 1, "after-private-call-hit");
+    /* a directive inside a body is plan-relevant text */
+    ck(!put(prog, pdir), "body-directive-write");
+    ck(run_once(0) == 12, "body-directive-runs");
+    ck(planned, "body-directive-invalidates-plan");
+    if (home0[0]) sy_setenv("HOME", home0, 1);
+    cx_rmtree(base);
+    printf("CHECK_RCIDENT_PROJ\tpassed=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}
