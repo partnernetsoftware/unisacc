@@ -1,0 +1,213 @@
+/* tools/check-v01x-measure-probe.cx -- self-test for tools/v01x-measure-probe.cx (v0.1.21 U21-2B).
+ *
+ *   sh ./unisacc.com tools/check-v01x-measure-probe.cx --
+ *
+ * Verifies:
+ *   (1) Explicit args run (--target, --tape-sha, --commit) exits 0.
+ *   (2) Output has an 11-column TSV row matching build/executor-measure.tsv and a V01X_MEASURE_PROBE summary line.
+ *   (3) Column 11 (note) carries all 5 required receipts parseable by the check-v01x-exit.cx contract:
+ *       cxsa_valid=0, moved_bytes_eq=1, fork_roots=1, tape16_ratio<=15.0, warm_ratio<=1.10.
+ *   (4) Zero-arg auto-detect run exits 0 and passes the same 11-column + 5-receipt contract.
+ * Output ends with: CHECK_V01X_MEASURE_PROBE passed=N failed=M
+ */
+
+#pragma cx use text.fmt
+
+static int g_passed = 0;
+static int g_failed = 0;
+
+static void check(int cond, const char *name) {
+    if (cond) {
+        g_passed++;
+        printf("PASS\t%s\n", name);
+    } else {
+        g_failed++;
+        printf("FAIL\t%s\n", name);
+    }
+}
+
+static int snp(char *dst, size_t cap, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = tx_vsnprintf(dst, cap, fmt, ap);
+    va_end(ap);
+    if (r < 0 || (size_t)r >= cap) return 1;
+    return 0;
+}
+
+static int is_hex64(const char *s) {
+    int n = 0;
+    if (!s) return 0;
+    for (; s[n]; n++) {
+        char c = s[n];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    return n == 64;
+}
+
+static int note_kv(const char *note, const char *key, char *out, size_t cap) {
+    size_t klen = strlen(key);
+    const char *p = note;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ';') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != ' ' && *q != '\t' && *q != ';') q++;
+        size_t tlen = (size_t)(q - p);
+        if (tlen > klen + 1 && !strncmp(p, key, klen) && p[klen] == '=') {
+            size_t vlen = tlen - klen - 1;
+            if (vlen + 1 > cap) return 0;
+            for (size_t i = 0; i < vlen; i++) out[i] = p[klen + 1 + i];
+            out[vlen] = 0;
+            return 1;
+        }
+        p = q;
+    }
+    return 0;
+}
+
+static int parse_ratio_milli(const char *s, long *out) {
+    if (!s || !*s) return 0;
+    long whole = 0, frac = 0;
+    int digits = 0, frac_digits = 0, extra_nz = 0;
+    const char *p = s;
+    while (*p >= '0' && *p <= '9') {
+        if (whole > 1000000L) return 0;
+        whole = whole * 10 + (*p - '0');
+        digits++;
+        p++;
+    }
+    if (*p == '.') {
+        p++;
+        while (*p >= '0' && *p <= '9') {
+            if (frac_digits < 3) { frac = frac * 10 + (*p - '0'); frac_digits++; }
+            else if (*p != '0') extra_nz = 1;
+            digits++;
+            p++;
+        }
+    }
+    if (*p == 'x' || *p == 'X') p++;
+    if (*p != 0 || digits == 0) return 0;
+    while (frac_digits < 3) { frac *= 10; frac_digits++; }
+    long v = whole * 1000 + frac + (extra_nz ? 1 : 0);
+    if (v <= 0) return 0;
+    *out = v;
+    return 1;
+}
+
+static int run_capture(const char *cmd, char *out, size_t cap) {
+    out[0] = 0;
+    FILE *p = popen(cmd, "r");
+    if (!p) return -1;
+    size_t off = 0;
+    while (off + 1 < cap) {
+        size_t n = fread(out + off, 1, cap - 1 - off, p);
+        if (n == 0) break;
+        off += n;
+    }
+    out[off] = 0;
+    return pclose(p);
+}
+
+static void verify_output(const char *tag, int rc, char *buf,
+                          const char *expect_target, const char *expect_sha, const char *expect_commit) {
+    char label[128];
+    (void)snp(label, sizeof label, "%s:exit_0", tag);
+    check(rc == 0, label);
+
+    char *tsv_line = 0;
+    char *sum_line = 0;
+    char *p = buf;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        size_t len = strlen(p);
+        if (len > 0 && p[len - 1] == '\r') p[len - 1] = 0;
+        if (strncmp(p, "V01X_MEASURE_PROBE ", 19) == 0) {
+            sum_line = p;
+        } else if (strchr(p, '\t') != 0) {
+            tsv_line = p;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+
+    (void)snp(label, sizeof label, "%s:has_tsv_line", tag);
+    check(tsv_line != 0, label);
+    (void)snp(label, sizeof label, "%s:has_summary_line", tag);
+    check(sum_line != 0 && strstr(sum_line, "status=PASS") != 0, label);
+
+    if (!tsv_line) return;
+
+    char *cols[16];
+    int nf = 0;
+    cols[nf++] = tsv_line;
+    for (char *q = tsv_line; *q && nf < 16; q++) {
+        if (*q == '\t') { *q = 0; cols[nf++] = q + 1; }
+    }
+
+    (void)snp(label, sizeof label, "%s:tsv_11_cols", tag);
+    check(nf == 11, label);
+    if (nf != 11) return;
+
+    if (expect_target) {
+        (void)snp(label, sizeof label, "%s:col0_target", tag);
+        check(strcmp(cols[0], expect_target) == 0, label);
+    } else {
+        (void)snp(label, sizeof label, "%s:col0_target_nonempty", tag);
+        check(cols[0][0] != 0, label);
+    }
+
+    (void)snp(label, sizeof label, "%s:col1_tape_sha_hex64", tag);
+    check(is_hex64(cols[1]) && (!expect_sha || strcmp(cols[1], expect_sha) == 0), label);
+
+    (void)snp(label, sizeof label, "%s:col4_verdict_PASS", tag);
+    check(strcmp(cols[4], "PASS") == 0, label);
+
+    if (expect_commit) {
+        (void)snp(label, sizeof label, "%s:col7_commit", tag);
+        check(strcmp(cols[7], expect_commit) == 0, label);
+    }
+
+    const char *note = cols[10];
+    char val[64];
+    long ratio = 0;
+
+    (void)snp(label, sizeof label, "%s:note_cxsa_valid_0", tag);
+    check(note_kv(note, "cxsa_valid", val, sizeof val) && strcmp(val, "0") == 0, label);
+
+    (void)snp(label, sizeof label, "%s:note_moved_bytes_eq_1", tag);
+    check(note_kv(note, "moved_bytes_eq", val, sizeof val) && strcmp(val, "1") == 0, label);
+
+    (void)snp(label, sizeof label, "%s:note_fork_roots_1", tag);
+    check(note_kv(note, "fork_roots", val, sizeof val) && strcmp(val, "1") == 0, label);
+
+    (void)snp(label, sizeof label, "%s:note_tape16_ratio_le_15", tag);
+    check(note_kv(note, "tape16_ratio", val, sizeof val) && parse_ratio_milli(val, &ratio) && ratio <= 15000L, label);
+
+    (void)snp(label, sizeof label, "%s:note_warm_ratio_le_1_10", tag);
+    check(note_kv(note, "warm_ratio", val, sizeof val) && parse_ratio_milli(val, &ratio) && ratio <= 1100L, label);
+}
+
+int main(void) {
+    static char out1[8192];
+    static char out2[8192];
+
+    const char *sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const char *com = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+    char cmd1[512];
+    if (snp(cmd1, sizeof cmd1,
+            "sh ./unisacc.com tools/v01x-measure-probe.cx -- --target lnx-x86_64 --tape-sha %s --commit %s 2>/dev/null",
+            sha, com) != 0) {
+        return 2;
+    }
+
+    int rc1 = run_capture(cmd1, out1, sizeof out1);
+    verify_output("explicit", rc1, out1, "lnx-x86_64", sha, com);
+
+    int rc2 = run_capture("sh ./unisacc.com tools/v01x-measure-probe.cx -- 2>/dev/null", out2, sizeof out2);
+    verify_output("autodetect", rc2, out2, 0, 0, 0);
+
+    printf("CHECK_V01X_MEASURE_PROBE\tpassed=%d\tfailed=%d\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}
