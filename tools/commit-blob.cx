@@ -1,0 +1,277 @@
+/* tools/commit-blob.cx -- commit exact verified blobs in an independent git repo without touching other staged entries.
+ *
+ * Usage:
+ *   cx tools/commit-blob.cx -- --repo REPO -m MSG [--dry-run] --blob PATH=SHA [--blob PATH=SHA ...]
+ *
+ * Builds the commit in a private temporary GIT_INDEX_FILE (read-tree HEAD + update-index --cacheinfo),
+ * verifies each SHA resolves to a git blob object in REPO, commits with CAS update-ref HEAD NEW OLD,
+ * and syncs ONLY the committed paths in the shared index (leaving all foreign staged entries untouched).
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.bytes
+#pragma cx use cxlib.procrun
+
+static int cb_run_git(const char *repo, const char *idx_file, char *const *args, char *out, int out_cap, int *rc_out) {
+    char *argv[32];
+    int n = 0, i = 0;
+    char *prev_idx = 0;
+    const char *cur_idx = sy_env("GIT_INDEX_FILE");
+    if (cur_idx && cur_idx[0]) {
+        size_t l = strlen(cur_idx);
+        prev_idx = (char *)malloc(l + 1);
+        if (prev_idx) { mm_copy(prev_idx, l + 1, cur_idx, l); prev_idx[l] = 0; }
+    }
+    if (idx_file && idx_file[0]) sy_setenv("GIT_INDEX_FILE", idx_file, 1);
+    else sy_unsetenv("GIT_INDEX_FILE");
+
+    argv[n++] = (char *)"git";
+    argv[n++] = (char *)"-C";
+    argv[n++] = (char *)repo;
+    while (args[i] && n < 30) { argv[n++] = args[i++]; }
+    argv[n] = 0;
+
+    if (out && out_cap > 0) out[0] = 0;
+    char *cap_o = 0;
+    size_t cap_n = 0;
+    int rc = cx_runv_timeout(argv, 30, &cap_o, &cap_n);
+    if (cap_o) {
+        if (out && out_cap > 1) {
+            size_t cp = cap_n < (size_t)(out_cap - 1) ? cap_n : (size_t)(out_cap - 1);
+            if (cp > 0) mm_copy(out, (size_t)out_cap, cap_o, cp);
+            out[cp] = 0;
+        }
+        free(cap_o);
+    }
+    if (prev_idx) { sy_setenv("GIT_INDEX_FILE", prev_idx, 1); free(prev_idx); }
+    else sy_unsetenv("GIT_INDEX_FILE");
+
+    if (rc_out) *rc_out = rc;
+    return rc;
+}
+
+static void cb_trim(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
+        s[--n] = 0;
+    }
+}
+
+static int cb_path_ok(const char *p) {
+    if (!p || !p[0] || p[0] == '/') return 0;
+    int i = 0;
+    while (p[i]) {
+        if (p[i] == '.' && p[i + 1] == '.' && (i == 0 || p[i - 1] == '/') && (p[i + 2] == 0 || p[i + 2] == '/')) return 0;
+        i++;
+    }
+    return 1;
+}
+
+static void cb_usage(void) {
+    fprintf(stderr, "usage: commit-blob --repo REPO -m MSG [--dry-run] --blob PATH=SHA [--blob PATH=SHA ...]\n");
+}
+
+int main(int argc, char **argv) {
+    const char *repo = 0;
+    const char *msg = 0;
+    int dry_run = 0;
+    const char *paths[64];
+    const char *shas[64];
+    char full_shas[64][64];
+    char modes[64][16];
+    int nblobs = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (tx_eq(argv[i], "--help", 16) || tx_eq(argv[i], "-h", 16)) {
+            cb_usage();
+            return 0;
+        } else if (tx_eq(argv[i], "--repo", 16) && i + 1 < argc) {
+            repo = argv[++i];
+        } else if (tx_eq(argv[i], "-m", 16) && i + 1 < argc) {
+            msg = argv[++i];
+        } else if (tx_eq(argv[i], "--dry-run", 16)) {
+            dry_run = 1;
+        } else if (tx_eq(argv[i], "--blob", 16) && i + 1 < argc) {
+            const char *spec = argv[++i];
+            if (nblobs >= 64) { fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=too-many-blobs\n"); return 2; }
+            const char *eq = 0;
+            for (int k = 0; spec[k]; k++) { if (spec[k] == '=') { eq = spec + k; break; } }
+            if (!eq || eq == spec || !eq[1]) {
+                fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=bad-blob-spec\tspec=%s\n", spec);
+                return 2;
+            }
+            int plen = (int)(eq - spec);
+            char *pbuf = (char *)malloc((size_t)(plen + 1));
+            if (!pbuf) return 1;
+            mm_copy(pbuf, (size_t)(plen + 1), spec, (size_t)plen);
+            pbuf[plen] = 0;
+            if (!cb_path_ok(pbuf)) {
+                fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=bad-path\tpath=%s\n", pbuf);
+                free(pbuf);
+                return 2;
+            }
+            paths[nblobs] = pbuf;
+            shas[nblobs] = eq + 1;
+            nblobs++;
+        } else {
+            fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=bad-arg\targ=%s\n", argv[i]);
+            cb_usage();
+            return 2;
+        }
+    }
+
+    if (!repo || !repo[0] || !msg || !msg[0] || nblobs == 0) {
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=missing-args\n");
+        cb_usage();
+        return 2;
+    }
+
+    char top[4096];
+    char *g_top[4] = {(char *)"rev-parse", (char *)"--show-toplevel", 0, 0};
+    int rc = 0;
+    if (cb_run_git(repo, 0, g_top, top, (int)sizeof top, &rc) != 0) {
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=not-git-repo\trepo=%s\n", repo);
+        return 2;
+    }
+    cb_trim(top);
+
+    char head[128];
+    char *g_head[4] = {(char *)"rev-parse", (char *)"--verify", (char *)"HEAD", 0};
+    if (cb_run_git(top, 0, g_head, head, (int)sizeof head, &rc) != 0) {
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=no-head\trepo=%s\n", top);
+        return 2;
+    }
+    cb_trim(head);
+
+    char head_tree[128];
+    char *g_htree[4] = {(char *)"rev-parse", (char *)"--verify", (char *)"HEAD^{tree}", 0};
+    if (cb_run_git(top, 0, g_htree, head_tree, (int)sizeof head_tree, &rc) != 0) {
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=no-head-tree\trepo=%s\n", top);
+        return 2;
+    }
+    cb_trim(head_tree);
+
+    /* Resolve and verify every blob SHA and determine mode */
+    for (int i = 0; i < nblobs; i++) {
+        char q[128];
+        if (cx_fmt(q, sizeof q, "%s^{blob}", shas[i])) {
+            fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=bad-sha\tsha=%s\n", shas[i]);
+            return 2;
+        }
+        char *g_ver[4] = {(char *)"rev-parse", (char *)"--verify", q, 0};
+        if (cb_run_git(top, 0, g_ver, full_shas[i], (int)sizeof full_shas[i], &rc) != 0) {
+            fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=bad-blob\tpath=%s\tsha=%s\n", paths[i], shas[i]);
+            return 2;
+        }
+        cb_trim(full_shas[i]);
+        if (strlen(full_shas[i]) != 40) {
+            fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=bad-blob-len\tpath=%s\tsha=%s\n", paths[i], full_shas[i]);
+            return 2;
+        }
+        /* Determine mode from staged index or HEAD, default 100644 */
+        char ls_out[512];
+        char *g_ls[5] = {(char *)"ls-files", (char *)"--stage", (char *)"--", (char *)paths[i], 0};
+        ls_out[0] = 0;
+        if (cb_run_git(top, 0, g_ls, ls_out, (int)sizeof ls_out, &rc) == 0 && strlen(ls_out) >= 6 && ls_out[0] == '1') {
+            memcpy(modes[i], ls_out, 6);
+            modes[i][6] = 0;
+        } else {
+            memcpy(modes[i], "100644", 7);
+        }
+    }
+
+    /* Build private temporary index */
+    const char *tmp = sy_env("TMPDIR");
+    if (!tmp || !tmp[0]) tmp = "/tmp";
+    char idx_path[4096];
+    if (cx_fmt(idx_path, sizeof idx_path, "%s/commit-blob-%ld.idx", tmp, (long)sy_now_ms())) {
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=idx-path\n");
+        return 1;
+    }
+
+    char out[8192];
+    char *g_rt[3] = {(char *)"read-tree", (char *)"HEAD", 0};
+    if (cb_run_git(top, idx_path, g_rt, out, (int)sizeof out, &rc) != 0) {
+        sy_unlink(idx_path);
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=read-tree\n");
+        return 1;
+    }
+
+    for (int i = 0; i < nblobs; i++) {
+        char cinfo[1024];
+        if (cx_fmt(cinfo, sizeof cinfo, "%s,%s,%s", modes[i], full_shas[i], paths[i])) {
+            sy_unlink(idx_path);
+            fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=cacheinfo-fmt\tpath=%s\n", paths[i]);
+            return 1;
+        }
+        char *g_ui[5] = {(char *)"update-index", (char *)"--add", (char *)"--cacheinfo", cinfo, 0};
+        if (cb_run_git(top, idx_path, g_ui, out, (int)sizeof out, &rc) != 0) {
+            sy_unlink(idx_path);
+            fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=update-index\tpath=%s\n", paths[i]);
+            return 1;
+        }
+    }
+
+    char new_tree[128];
+    char *g_wt[2] = {(char *)"write-tree", 0};
+    if (cb_run_git(top, idx_path, g_wt, new_tree, (int)sizeof new_tree, &rc) != 0) {
+        sy_unlink(idx_path);
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=write-tree\n");
+        return 1;
+    }
+    cb_trim(new_tree);
+
+    if (tx_eq(new_tree, head_tree, 64)) {
+        sy_unlink(idx_path);
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=empty-commit\ttree=%s\n", new_tree);
+        return 2;
+    }
+
+    char diff_out[8192];
+    char *g_df[5] = {(char *)"diff", (char *)"--cached", (char *)"--name-status", (char *)"HEAD", 0};
+    diff_out[0] = 0;
+    cb_run_git(top, idx_path, g_df, diff_out, (int)sizeof diff_out, &rc);
+    if (diff_out[0]) {
+        printf("%s", diff_out);
+    }
+
+    if (dry_run) {
+        sy_unlink(idx_path);
+        printf("COMMIT_BLOB_DRY\trc=0\trepo=%s\thead=%s\ttree=%s\tpaths=%d\n", top, head, new_tree, nblobs);
+        return 0;
+    }
+
+    char new_commit[128];
+    char *g_ct[7] = {(char *)"commit-tree", new_tree, (char *)"-p", head, (char *)"-m", (char *)msg, 0};
+    if (cb_run_git(top, idx_path, g_ct, new_commit, (int)sizeof new_commit, &rc) != 0) {
+        sy_unlink(idx_path);
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=commit-tree\n");
+        return 1;
+    }
+    cb_trim(new_commit);
+
+    char *g_ur[5] = {(char *)"update-ref", (char *)"HEAD", new_commit, head, 0};
+    if (cb_run_git(top, idx_path, g_ur, out, (int)sizeof out, &rc) != 0) {
+        sy_unlink(idx_path);
+        fprintf(stderr, "COMMIT_BLOB_FAIL\tclass=update-ref-cas\told=%s\tnew=%s\n", head, new_commit);
+        return 1;
+    }
+
+    sy_unlink(idx_path);
+
+    /* Sync ONLY committed paths in shared index, preserving all foreign staged entries */
+    for (int i = 0; i < nblobs; i++) {
+        char cinfo[1024];
+        if (cx_fmt(cinfo, sizeof cinfo, "%s,%s,%s", modes[i], full_shas[i], paths[i]) == 0) {
+            char *g_si[5] = {(char *)"update-index", (char *)"--add", (char *)"--cacheinfo", cinfo, 0};
+            cb_run_git(top, 0, g_si, out, (int)sizeof out, &rc);
+        }
+    }
+
+    printf("COMMIT_BLOB\trc=0\tcommit=%s\tpaths=%d\trepo=%s\n", new_commit, nblobs, top);
+    return 0;
+}

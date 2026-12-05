@@ -1,0 +1,90 @@
+/* tools/check-commit-blob.cx -- self-contained verification for tools/commit-blob.cx. */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.bytes
+#pragma cx use cxlib.procrun
+
+static int pass_n = 0;
+static int fail_n = 0;
+
+static void check(int cond, const char *name) {
+    if (cond) { pass_n++; printf("PASS\t%s\n", name); }
+    else { fail_n++; printf("FAIL\t%s\n", name); }
+}
+
+static int run_sh(const char *cmd, char *out, int cap) {
+    char *v[4] = {(char *)"sh", (char *)"-c", (char *)cmd, 0};
+    if (out && cap > 0) out[0] = 0;
+    char *cap_o = 0;
+    size_t cap_n = 0;
+    int rc = cx_runv_timeout(v, 30, &cap_o, &cap_n);
+    if (cap_o) {
+        if (out && cap > 1) {
+            size_t cp = cap_n < (size_t)(cap - 1) ? cap_n : (size_t)(cap - 1);
+            if (cp > 0) mm_copy(out, (size_t)cap, cap_o, cp);
+            out[cp] = 0;
+        }
+        free(cap_o);
+    }
+    return rc;
+}
+
+int main(void) {
+    char dir[256], cmd[2048], out[4096];
+    cx_fmt(dir, sizeof dir, "/tmp/check-commit-blob-%ld", (long)sy_now_ms());
+
+    cx_fmt(cmd, sizeof cmd,
+        "rm -rf %s && mkdir -p %s && git -C %s init -q && "
+        "git -C %s config user.name test && git -C %s config user.email test@example.com && "
+        "printf 'v1\\n' > %s/a.txt && printf 'v1\\n' > %s/b.txt && "
+        "git -C %s add a.txt b.txt && git -C %s commit -q -m init && "
+        "printf 'v2\\n' > %s/a.txt && printf 'foreign\\n' > %s/b.txt && "
+        "git -C %s add a.txt b.txt",
+        dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir);
+    check(run_sh(cmd, out, (int)sizeof out) == 0, "setup-repo");
+
+    /* 1. bad-blob refused with rc=2 */
+    cx_fmt(cmd, sizeof cmd,
+        "sh ./unisacc.com tools/commit-blob.cx -- --repo %s --dry-run -m test --blob a.txt=deadbeef 2>&1", dir);
+    int rc = run_sh(cmd, out, (int)sizeof out);
+    check(rc == 2 && strstr(out, "class=bad-blob") != 0, "refuse-bad-blob");
+
+    /* Get staged blob SHA of a.txt */
+    char sha_a[128];
+    cx_fmt(cmd, sizeof cmd, "git -C %s hash-object a.txt", dir);
+    run_sh(cmd, sha_a, (int)sizeof sha_a);
+    int sl = (int)strlen(sha_a);
+    while (sl > 0 && (sha_a[sl - 1] == '\n' || sha_a[sl - 1] == '\r')) sha_a[--sl] = 0;
+    check(sl == 40, "hash-a");
+
+    /* 2. dry-run succeeds and does not commit */
+    cx_fmt(cmd, sizeof cmd,
+        "sh ./unisacc.com tools/commit-blob.cx -- --repo %s --dry-run -m 'only a' --blob a.txt=%s 2>&1", dir, sha_a);
+    rc = run_sh(cmd, out, (int)sizeof out);
+    check(rc == 0 && strstr(out, "COMMIT_BLOB_DRY") != 0, "dry-run-ok");
+
+    /* 3. real commit lands only a.txt and preserves foreign staged b.txt */
+    cx_fmt(cmd, sizeof cmd,
+        "sh ./unisacc.com tools/commit-blob.cx -- --repo %s -m 'only a' --blob a.txt=%s 2>&1", dir, sha_a);
+    rc = run_sh(cmd, out, (int)sizeof out);
+    check(rc == 0 && strstr(out, "COMMIT_BLOB\trc=0") != 0, "commit-ok");
+
+    /* Verify b.txt is still staged and not in HEAD */
+    cx_fmt(cmd, sizeof cmd, "git -C %s diff --cached --name-only", dir);
+    run_sh(cmd, out, (int)sizeof out);
+    check(strstr(out, "b.txt") != 0 && strstr(out, "a.txt") == 0, "foreign-staged-preserved");
+
+    cx_fmt(cmd, sizeof cmd, "git -C %s show --stat --format= HEAD", dir);
+    run_sh(cmd, out, (int)sizeof out);
+    check(strstr(out, "a.txt") != 0 && strstr(out, "b.txt") == 0, "head-only-a");
+
+    cx_fmt(cmd, sizeof cmd, "rm -rf %s", dir);
+    run_sh(cmd, out, (int)sizeof out);
+
+    printf("CHECK_COMMIT_BLOB\tpass=%d\tfail=%d\n", pass_n, fail_n);
+    return fail_n ? 1 : 0;
+}
