@@ -1,19 +1,26 @@
 /* Stateful zero-syscall tape guest prototype (U21-1).
  * Zero unisa-use imports. ABI tag in DATA: "STFGABI1".
- * Binary argument block at argv[1]: [data_ptr, length].
+ * Binary argument block at argv[1]: [data_ptr, length, out_ptr, out_cap].
  *
  * Request wire format:
  *   data[0]     = op:
  *                   1 = BEGIN   (reset symbols/emitted, gen++, phase = LIVE)
  *                   2 = DEFINE  (define symbol name in data[5..len-1])
  *                   3 = LOOKUP  (return 1 if defined, 0 otherwise)
- *                   4 = EMIT    (check span [off, len, cap] in data[5..16], cap <= 4096)
- *                   5 = RESOLVE (require symbol defined; else FAULT + ERR_UNDEFINED_SYMBOL)
- *                   6 = FINISH  (phase = DONE)
+ *                   4 = EMIT    (check span [off, len, cap] in data[5..16], cap <= 4096;
+ *                                optional bytes in data[17..17+len-1] emitted via out_ptr)
+ *                   5 = RESOLVE (require symbol defined; else diagnostic + FAULT + ERR_UNDEFINED_SYMBOL)
+ *                   6 = FINISH  (emit ".end\n" via out_ptr, phase = DONE)
  *                   7 = DESTROY (clear symbols, phase = DEAD)
  *                   8 = STATUS  (return (phase << 16) | (sym_count << 8) | (gen & 0xFF))
- *   data[1..4]  = little-endian u32 req_gen (checked on ops 2..7)
+ *                   9 = FAULT   (host callback failure/reentry transitions instance to FAULT)
+ *   data[1..4]  = little-endian u32 req_gen (checked on ops 2..7, 9)
  *   data[5..]   = op payload
+ *
+ * Callback response buffer (optional, when out_ptr != 0 && out_cap >= 8):
+ *   out[0..3]   = u32 cb_kind (0 = NONE, 1 = EMIT_SPAN, 2 = DIAGNOSTIC)
+ *   out[4..7]   = u32 cb_len  (payload length; DIAGNOSTIC also NUL-terminates out[8 + cb_len])
+ *   out[8..]    = cb_bytes
  *
  * Return codes:
  *   0   = OK / lookup miss
@@ -26,6 +33,8 @@
  *   105 = ERR_UNDEFINED_SYMBOL
  *   106 = ERR_TABLE_FULL
  *   107 = ERR_DONE_INSTANCE
+ *   108 = ERR_EMIT_FAILED
+ *   109 = ERR_REENTRANT_INSTANCE
  */
 enum {
     STFG_PHASE_DEAD  = 0,
@@ -41,15 +50,22 @@ enum {
     STFG_OP_FINISH  = 6,
     STFG_OP_DESTROY = 7,
     STFG_OP_STATUS  = 8,
+    STFG_OP_FAULT   = 9,
 
-    STFG_ERR_BAD_ARG          = 100,
-    STFG_ERR_STALE_INSTANCE   = 101,
-    STFG_ERR_FAULTED_INSTANCE = 102,
-    STFG_ERR_SPAN_BOUNDS      = 103,
-    STFG_ERR_SPAN_CAP         = 104,
-    STFG_ERR_UNDEFINED_SYMBOL = 105,
-    STFG_ERR_TABLE_FULL       = 106,
-    STFG_ERR_DONE_INSTANCE    = 107,
+    STFG_CB_NONE       = 0,
+    STFG_CB_EMIT_SPAN  = 1,
+    STFG_CB_DIAGNOSTIC = 2,
+
+    STFG_ERR_BAD_ARG            = 100,
+    STFG_ERR_STALE_INSTANCE     = 101,
+    STFG_ERR_FAULTED_INSTANCE   = 102,
+    STFG_ERR_SPAN_BOUNDS        = 103,
+    STFG_ERR_SPAN_CAP           = 104,
+    STFG_ERR_UNDEFINED_SYMBOL   = 105,
+    STFG_ERR_TABLE_FULL         = 106,
+    STFG_ERR_DONE_INSTANCE      = 107,
+    STFG_ERR_EMIT_FAILED        = 108,
+    STFG_ERR_REENTRANT_INSTANCE = 109,
 
     STFG_MAX_SYMS    = 16,
     STFG_MAX_SYMLEN  = 32,
@@ -68,6 +84,36 @@ static unsigned int rd_u32(const unsigned char *p) {
            ((unsigned int)p[1] << 8) |
            ((unsigned int)p[2] << 16) |
            ((unsigned int)p[3] << 24);
+}
+
+static void wr_u32(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v & 0xFFU);
+    p[1] = (unsigned char)((v >> 8) & 0xFFU);
+    p[2] = (unsigned char)((v >> 16) & 0xFFU);
+    p[3] = (unsigned char)((v >> 24) & 0xFFU);
+}
+
+static void cb_write_emit(unsigned char *out, long out_cap, const unsigned char *src, unsigned int len) {
+    unsigned int i;
+    if (!out || out_cap < 8 || len == 0 || (long)len > out_cap - 8) return;
+    wr_u32(out, (unsigned int)STFG_CB_EMIT_SPAN);
+    wr_u32(out + 4, len);
+    for (i = 0; i < len; i++) out[8 + i] = src[i];
+}
+
+static void cb_write_diag_undef(unsigned char *out, long out_cap, const unsigned char *sym, long n) {
+    const char *pre = "link: undefined reference to ";
+    long k = 0;
+    long i;
+    if (!out || out_cap < 8) return;
+    while (pre[k]) k++;
+    if (8 + k + n + 2 > out_cap) return;
+    wr_u32(out, (unsigned int)STFG_CB_DIAGNOSTIC);
+    wr_u32(out + 4, (unsigned int)(k + n + 1));
+    for (i = 0; i < k; i++) out[8 + i] = (unsigned char)pre[i];
+    for (i = 0; i < n; i++) out[8 + k + i] = sym[i];
+    out[8 + k + n] = 10;
+    out[8 + k + n + 1] = 0;
 }
 
 static void clear_syms(void) {
@@ -119,7 +165,8 @@ int main(int argc, char **argv) {
     const char *abi = "STFGABI1";
     const unsigned long long *ba;
     const unsigned char *data, *pay;
-    long length, plen;
+    unsigned char *out;
+    long length, plen, out_cap;
     int op;
     unsigned int req_gen;
 
@@ -127,7 +174,13 @@ int main(int argc, char **argv) {
     ba = (const unsigned long long *)argv[1];
     data = (const unsigned char *)ba[0];
     length = (long)ba[1];
+    out = (unsigned char *)ba[2];
+    out_cap = (long)ba[3];
     if (!data || length < 5) return STFG_ERR_BAD_ARG;
+    if (out && out_cap >= 8) {
+        wr_u32(out, (unsigned int)STFG_CB_NONE);
+        wr_u32(out + 4, 0U);
+    }
 
     op = (int)data[0];
     req_gen = rd_u32(data + 1);
@@ -152,6 +205,11 @@ int main(int argc, char **argv) {
     if (op == STFG_OP_DESTROY) {
         clear_syms();
         g_phase = STFG_PHASE_DEAD;
+        return 0;
+    }
+
+    if (op == STFG_OP_FAULT) {
+        g_phase = STFG_PHASE_FAULT;
         return 0;
     }
 
@@ -189,6 +247,13 @@ int main(int argc, char **argv) {
             g_phase = STFG_PHASE_FAULT;
             return STFG_ERR_SPAN_BOUNDS;
         }
+        if (len > 0 && plen > 12) {
+            if ((unsigned long long)(plen - 12) < (unsigned long long)len) {
+                g_phase = STFG_PHASE_FAULT;
+                return STFG_ERR_BAD_ARG;
+            }
+            cb_write_emit(out, out_cap, pay + 12, len);
+        }
         g_emitted += len;
         return 0;
     }
@@ -199,6 +264,7 @@ int main(int argc, char **argv) {
             return STFG_ERR_BAD_ARG;
         }
         if (sym_find(pay, plen) < 0) {
+            cb_write_diag_undef(out, out_cap, pay, plen);
             g_phase = STFG_PHASE_FAULT;
             return STFG_ERR_UNDEFINED_SYMBOL;
         }
@@ -206,6 +272,8 @@ int main(int argc, char **argv) {
     }
 
     if (op == STFG_OP_FINISH) {
+        const unsigned char end_lit[5] = { 0x2e, 0x65, 0x6e, 0x64, 0x0a };
+        cb_write_emit(out, out_cap, end_lit, 5U);
         g_phase = STFG_PHASE_DONE;
         return 0;
     }
