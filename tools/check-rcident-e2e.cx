@@ -1,0 +1,103 @@
+/* tools/check-rcident-e2e.cx -- end-to-end check of the run-cache product identity.
+ * usage: sh ./unisacc.com tools/check-rcident-e2e.cx -- CANDIDATE_APE
+ *    or: ... -- ENTRY_BINARY CONTAINER   (dev product: UNISA_CONTAINER names a private copy of CONTAINER)
+ * A private copy of the candidate gets a warm run cache; then one byte of its
+ * package is flipped in place (same size, UPI1 head untouched). The warm entry
+ * must not be served for the changed container. Restoring the byte must hit
+ * again: the key follows the bytes, not the stat identity. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.ckassert
+
+typedef struct { int rc; int hit; char prod[65]; } seen_t;
+
+static const char *home0;
+static char ape[700], prog[700], entry[700];
+static int split;
+
+static seen_t run_once(void) {
+    seen_t s;
+    char *v[] = {"sh", ape, prog, "--", 0};
+    char *w[] = {entry, prog, "--", 0};
+    np_result r = {0};
+    char why[256] = {0};
+    s.rc = -1;
+    s.hit = 0;
+    s.prod[0] = 0;
+    if (!np_run(split ? w : v, 0, 0, 40, &r, why, sizeof why) && !r.residue) s.rc = r.rc;
+    if (r.err) {
+        long n = tx_len(r.err, 1L << 20);
+        long at = tx_find(r.err, n, "RR_PROD\t", 8);
+        s.hit = tx_find(r.err, n, "RR_TIME\tlookup_hit=", 19) >= 0 && tx_find(r.err, n, "RR_TIME\tlookup_hit=0", 20) < 0;
+        if (at >= 0 && at + 8 + 64 <= n) {
+            tx_copy(s.prod, 65, r.err + at + 8, 64);
+        }
+    }
+    np_free(&r);
+    printf("RUN\trc=%d\thit=%d\tprod=%.16s\n", s.rc, s.hit, s.prod);
+    return s;
+}
+
+static int flip_one(void) {
+    size_t n = 0;
+    char *b = cx_read(ape, &n);
+    int bad;
+    if (!b || !n) return 1;
+    b[n - n / 10] = (char)(b[n - n / 10] ^ 1); /* inside the package, away from the footer */
+    /* in place: same inode and size */
+    bad = cx_write(ape, b, (long)n);
+    mm_free(b);
+    return bad;
+}
+
+int main(int argc, char **argv) {
+    char base[512], home[600], xdg[600];
+    size_t n = 0;
+    char *b;
+    seen_t cold, warm, bad, back;
+    const char *src = "int main(void){return 7;}\n";
+    if (argc != 2 && argc != 3) { printf("usage: check-rcident-e2e CANDIDATE_APE | ENTRY CONTAINER\n"); return 2; }
+    split = argc == 3;
+    if (split) cx_fmt(entry, sizeof entry, "%s", argv[1]);
+    b = cx_read(argv[argc - 1], &n);
+    cx_fmt(base, sizeof base, "%s/check-rcident-e2e-%d", sy_tmpdir(), (int)sy_pid());
+    cx_fmt(home, sizeof home, "%s/home", base);
+    cx_fmt(xdg, sizeof xdg, "%s/xdg", base);
+    cx_fmt(ape, sizeof ape, "%s/a.com", base);
+    cx_fmt(prog, sizeof prog, "%s/p.c", base);
+    if (!b || n < 65536 || sy_mkdir(base, 0700) || sy_mkdir(home, 0700) || sy_mkdir(xdg, 0700) ||
+        cx_write(ape, b, (long)n) || cx_write(prog, src, tx_len(src, 100))) { printf("FAIL\tsetup\n"); return 2; }
+    mm_free(b);
+    { const char *h = sy_env("HOME"); static char keep[700]; if (h && !cx_fmt(keep, sizeof keep, "%s", h)) home0 = keep; }
+    sy_setenv("HOME", home, 1);
+    sy_setenv("XDG_CACHE_HOME", xdg, 1);
+    sy_unsetenv("UNISACC_CACHE_DIR");
+    sy_unsetenv("UNISACC_E3CACHE");
+    sy_unsetenv("UNISACC_RUN_CACHE");
+    sy_unsetenv("UNISA_CONTAINER");
+    sy_unsetenv("UNISACC_CONTAINER");
+    if (split) { sy_setenv("UNISA_CONTAINER", ape, 1); sy_setenv("UNISACC_CONTAINER", ape, 1); sy_setenv("UNISACC_LOCAL", "1", 1); }
+    sy_setenv("UNISACC_RR_DEBUG", "1", 1);
+    sy_setenv("UNISACC_RR_TIME", "1", 1);
+    { sy_sleep_ms(3000); } /* the digest memo needs a file two seconds old */
+    cold = run_once();
+    warm = run_once();
+    ck(cold.rc == 7 && cold.prod[0], "cold-run");
+    ck(warm.rc == 7 && warm.hit && tx_eqz(cold.prod, warm.prod), "warm-hit");
+    ck(!flip_one(), "flip");
+    bad = run_once();
+    ck(bad.hit == 0, "damaged-container-no-hit");
+    ck(!tx_eqz(warm.prod, bad.prod), "damaged-container-new-identity");
+    ck(!flip_one(), "restore");
+    back = run_once();
+    ck(back.rc == 7 && back.hit && tx_eqz(warm.prod, back.prod), "restored-bytes-hit-again");
+    if (home0) sy_setenv("HOME", home0, 1);
+    cx_rmtree(base);
+    printf("CHECK_RCIDENT_E2E\tpassed=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

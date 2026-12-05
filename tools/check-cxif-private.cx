@@ -1,0 +1,111 @@
+/* tools/check-cxif-private.cx -- module interface files live in a per-user private directory.
+ * usage: sh ./unisacc.com tools/check-cxif-private.cx -- CANDIDATE_APE
+ * src/host.cx hs_cxm_tmpdir writes ua-cxif-<sha16>.h under TMPDIR/unisacc-cxif-<uid> (0700, owned by
+ * this user), not in TMPDIR itself, so a same-named entry another user made first in a shared /tmp can
+ * no longer break the compile (2026-12-05: a root-owned 0600 ua-cxif file gave EACCES on every compile).
+ * Without root the squatter is emulated by a directory of the same name in TMPDIR: rename and open both
+ * fail on it, as on a foreign file in a sticky /tmp.  Cases:
+ *   fresh     -- the program runs; interfaces appear in the private dir, none at the TMPDIR top level;
+ *                the private dir is a real directory, mode 0700, owned by this uid
+ *   squatted  -- every interface name pre-planted at the TMPDIR top level: still runs (old product: rc 1,
+ *                "cannot write the interface")
+ *   bad-mode  -- the private dir pre-made 0755: refused, nonzero, names the 0700 rule
+ *   symlink   -- the private dir is a symlink to a 0700 dir of this user: refused the same way */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use cxlib.procrun
+#pragma cx use cxlib.ckassert
+
+static char product[700], base[600], prog[700];
+static char names[8][64];
+static int nnames;
+
+/* run PROGRAM with TMPDIR=TMP and caches off; rc into *rc, stderr kept in ERR */
+static int run_in(const char *tmp, int *rc, char *err, long cap) {
+    char tv[800];
+    char *argv[] = {"sh", product, prog, "--", 0};
+    char *env[] = {tv, "UNISACC_CACHE_DIR=", "UNISACC_RUN_CACHE=0", "UNISACC_E3CACHE=", 0};
+    pr_result r;
+    cx_fmt(tv, sizeof tv, "TMPDIR=%s", tmp);
+    if (pr_run("cxif-run", argv, 0, env, 40, &r)) { cx_fmt(err, cap, "%s", r.why); *rc = -1; pr_free(&r); return 1; }
+    *rc = r.rc;
+    cx_fmt(err, cap, "%s", r.err ? r.err : "");
+    pr_free(&r);
+    return 0;
+}
+
+/* count ua-cxif-*.h entries in DIR; with KEEP record their names */
+static int cxif_in(const char *dir, int keep) {
+    sy_dir_t d;
+    int c = 0;
+    if (sy_dir_open(&d, dir)) return 0;
+    while (sy_dir_next(&d) == 1)
+        if (d.name_n > 10 && tx_prefix(d.name, 8, "ua-cxif-", 8) && tx_same(d.name + d.name_n - 2, 2, ".h", 2)) {
+            if (keep && nnames < 8) cx_fmt(names[nnames++], 64, "%s", d.name);
+            c++;
+        }
+    sy_dir_close(&d);
+    return c;
+}
+
+static int mk_case(const char *leaf, char *tmp, long cap) {
+    cx_fmt(tmp, cap, "%s/%s", base, leaf);
+    return sy_mkdir(tmp, 0700);
+}
+
+int main(int argc, char **argv) {
+    char tmp[800], priv[900], err[8192], other[900];
+    int rc = 0, uid = sy_uid(), i;
+    sy_stat_t st;
+    if (argc != 2) { printf("usage: check-cxif-private CANDIDATE_APE\n"); return 2; }
+    cx_fmt(product, sizeof product, "%s", argv[1]);
+    if (sy_mkdtemp(sy_tmpdir(), "check-cxif-private-", base, sizeof base)) { printf("FAIL\tsetup\n"); return 2; }
+    cx_fmt(prog, sizeof prog, "%s/p.cx", base);
+    static const char src[] = "#pragma cx use m\nint main(void){ return m_three() == 3 ? 0 : 1; }\n";
+    static const char mod[] = "int m_three(void) { return 3; }\n";
+    cx_fmt(other, sizeof other, "%s/m.cx", base); /* a module beside the unit: no cxroot.tsv needed */
+    if (cx_write(prog, src, (long)sizeof src - 1) || cx_write(other, mod, (long)sizeof mod - 1)) {
+        printf("FAIL\tsetup-prog\n"); return 2;
+    }
+
+    /* fresh */
+    if (mk_case("fresh", tmp, sizeof tmp)) { printf("FAIL\tsetup-fresh\n"); return 2; }
+    cx_fmt(priv, sizeof priv, "%s/unisacc-cxif-%d", tmp, uid);
+    ck(!run_in(tmp, &rc, err, sizeof err) && rc == 0, "fresh-runs");
+    ck(cxif_in(priv, 1) >= 1, "fresh-interfaces-in-private-dir");
+    if (!nnames) cxif_in(tmp, 1); /* old layout: still learn the names for the squat case */
+    ck(cxif_in(tmp, 0) == 0, "fresh-none-at-top-level");
+    ck(!sy_lstat(priv, &st) && st.kind == 'd' && (st.mode & 0777) == 0700 && st.uid == uid, "fresh-private-dir-0700-own");
+
+    /* squatted */
+    if (mk_case("squat", tmp, sizeof tmp)) { printf("FAIL\tsetup-squat\n"); return 2; }
+    for (i = 0; i < nnames; i++) { cx_fmt(other, sizeof other, "%s/%s", tmp, names[i]); (void)sy_mkdir(other, 0); }
+    ck(nnames >= 1, "squat-names-known");
+    ck(!run_in(tmp, &rc, err, sizeof err) && rc == 0, "squatted-top-level-names-still-run");
+    if (rc) printf("NOTE\tsquat-stderr\t%.300s\n", err);
+
+    /* bad-mode */
+    if (mk_case("badmode", tmp, sizeof tmp)) { printf("FAIL\tsetup-badmode\n"); return 2; }
+    cx_fmt(priv, sizeof priv, "%s/unisacc-cxif-%d", tmp, uid);
+    ck(!sy_mkdir(priv, 0700) && !sy_chmod(priv, 0755), "badmode-setup");
+    ck(!run_in(tmp, &rc, err, sizeof err) && rc != 0, "badmode-refused");
+    ck(tx_find(err, tx_len(err, sizeof err), "not a 0700 directory", 20) >= 0, "badmode-names-rule");
+    ck(cxif_in(priv, 0) == 0, "badmode-nothing-written");
+
+    /* symlink */
+    if (mk_case("symlink", tmp, sizeof tmp)) { printf("FAIL\tsetup-symlink\n"); return 2; }
+    cx_fmt(other, sizeof other, "%s/real", tmp);
+    cx_fmt(priv, sizeof priv, "%s/unisacc-cxif-%d", tmp, uid);
+    ck(!sy_mkdir(other, 0700) && !sy_symlink(other, priv), "symlink-setup");
+    ck(!run_in(tmp, &rc, err, sizeof err) && rc != 0, "symlink-refused");
+    ck(cxif_in(other, 0) == 0, "symlink-nothing-written");
+
+    for (i = 0; i < nnames; i++) { cx_fmt(other, sizeof other, "%s/squat/%s", base, names[i]); (void)sy_chmod(other, 0700); }
+    (void)cx_rmtree(base);
+    printf("CHECK_CXIF_PRIVATE\tpassed=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

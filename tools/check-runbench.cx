@@ -1,0 +1,379 @@
+/* check-runbench: tools/runbench.cx on fake products (shell scripts) so the checks are fast and deterministic.
+ * Green: identical product and container, same output -> CLAIM_OK. Red mutations, each must be refused by name:
+ * wrong container, changed product bytes, changed output, failed run, missing run row, stale raw (program changed),
+ * threshold missed, no threshold; plus: an arm without container is a usage error and the caller's environment
+ * is not inherited. Every red case is paired with the green claim on the same raw file shape.
+ * Also: the user's program file is never edited (kill mid-run leaves the original bytes), a code edit
+ * (--edit-from/--edit-to) is judged against the ref arm's output for the edited source, rows are appended by
+ * --scenario with a header identity check, and a deadline kills the whole process group (no orphan). */
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.kernelsha
+
+static void rb_ok(int ok, const char *what) { ck(ok, what); }
+static int rb_has(const char *s, const char *p) { return tx_contains(s, (long)strlen(s), p, (long)strlen(p)); }
+static char g_dir[512], g_spool[600];
+static void rb_cp(void *d, long cap, const void *s, long n) { if (mm_copy(d, cap, s, n)) { fprintf(stderr, "check-runbench: copy out of range\n"); exit(2); } }
+
+/* re-seal a hand-edited raw file (the seal is not tamper proof; this is what a forger would do) */
+static void reseal_file(const char *path) {
+    unsigned char *b = 0; int64_t n = 0, st; char hx[65], line[100]; static char nb[1 << 20];
+    if (sy_read_file(path, &b, &n, 1 << 19) != 0 || !b) return;
+    st = n - 1;
+    while (st > 0 && b[st - 1] != '\n') st--;
+    rb_cp(nb, (long)sizeof nb, b, (long)st);
+    ks_sha256_hex(nb, (size_t)st, hx);
+    cx_fmt(line, sizeof line, "RBSEAL\t%s\n", hx);
+    rb_cp(nb + st, (long)sizeof nb - (long)st, line, (long)strlen(line));
+    sy_write_file(path, nb, st + (int64_t)strlen(line), 0644);
+    mm_free(b);
+}
+
+/* the check's run commands get the thresholds and the --baseline declaration the tool now requires, unless they bring their own */
+static int sh(const char *cmd, char *out, int cap) {
+    char full[3400]; char *av[4]; unsigned char *b = 0; int64_t n = 0; sy_spawn_t o; sy_exit_t st;
+    int isrun = rb_has(cmd, "-- run ");
+    int fast = isrun && !rb_has(cmd, "page.sh");   /* fixtures skip the 2.2 s warm aging except the age case */
+    cx_fmt(full, sizeof full, "%s%s%s%s </dev/null >%s 2>&1", cmd, fast ? " --warm-age-ms 0" : "",
+           isrun && !rb_has(cmd, "--max-cold-ms") ? " --max-cold-ms 5000 --max-edit-ms 5000 --max-warm-ms 5000" : "",
+           isrun && !rb_has(cmd, "--candidate") && !rb_has(cmd, "--baseline") && !rb_has(cmd, "--undeclared") ? " --baseline" : "", g_spool);
+    av[0] = "sh"; av[1] = "-c"; av[2] = full; av[3] = 0;
+    sy_spawn_init(&o); o.argv = av; o.pgroup = -1; o.deadline_ms = 60000;
+    out[0] = 0;
+    if (sy_proc_run(&o, &st)) return -1;
+    if (sy_read_file(g_spool, &b, &n, cap - 1) == 0 && b) { rb_cp(out, cap, b, (long)n); out[n] = 0; mm_free(b); }
+    return st.timed_out ? -1 : sy_exit_code(&st);
+}
+static void put(const char *name, const char *text) {
+    char p[700]; cx_fmt(p, sizeof p, "%s/%s", g_dir, name);
+    rb_ok(sy_write_file(p, text, (int64_t)strlen(text), 0644) == 0, "fixture written");
+}
+/* run the bench: cand product/container are parameters; returns rc, output in o */
+static int bench(const char *tag, const char *candprod, const char *candcont, char *o, int cap) {
+    char c[3000];
+    cx_fmt(c, sizeof c, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-%s --raw %s/%s.raw "
+           "--arm ref,%s/pa.sh,%s/c1 --arm cand,%s/%s,%s/%s", g_dir, g_dir, tag, g_dir, tag, g_dir, g_dir, g_dir, candprod, g_dir, candcont);
+    return sh(c, o, cap);
+}
+static int claim(const char *tag, const char *thr, char *o, int cap) {
+    char c[3000];
+    cx_fmt(c, sizeof c, "sh ./unisacc.com tools/runbench.cx -- claim --raw %s/%s.raw --ref ref --cand cand %s", g_dir, tag, thr);
+    return sh(c, o, cap);
+}
+
+int main(void) {
+    static char o[65536]; static char o2[65536];
+    int rc;
+    char t[3000];
+    cx_fmt(g_dir, sizeof g_dir, "%s/runbench-check-%d", sy_tmpdir(), (int)sy_pid());
+    sy_mkdir_all(g_dir, 0755);
+    cx_fmt(g_spool, sizeof g_spool, "%s/spool.out", g_dir);
+    put("prog.cx", "int main(void){return 0;}\n");
+    put("c1", "container-one\n");
+    put("c2", "container-two\n");
+    /* fake product: cold (UNISACC_RUN_CACHE=0) is slow, otherwise fast; logs its environment */
+    put("pa.sh", "echo \"$UNISACC_CONTAINER ${ZZLEAK-none}\" >> \"$TMPDIR/envlog\"\nif [ \"$UNISACC_RUN_CACHE\" = 0 ]; then sleep 0.2; else sleep 0.02; fi\necho hello\necho err >&2\n");
+    put("pa2.sh", "echo \"$UNISACC_CONTAINER ${ZZLEAK-none}\" >> \"$TMPDIR/envlog\"\nif [ \"$UNISACC_RUN_CACHE\" = 0 ]; then sleep 0.2; else sleep 0.02; fi\necho hello\necho err >&2\n# a different product with the same behaviour\n");
+    put("pa_same.sh", "echo \"$UNISACC_CONTAINER ${ZZLEAK-none}\" >> \"$TMPDIR/envlog\"\nif [ \"$UNISACC_RUN_CACHE\" = 0 ]; then sleep 0.2; else sleep 0.02; fi\necho hello\necho err >&2\n");
+    put("pout.sh", "if [ \"$UNISACC_RUN_CACHE\" = 0 ]; then sleep 0.2; else sleep 0.02; fi\necho hellX\necho err >&2\n");
+    put("pfail.sh", "sleep 0.02\necho hello\necho err >&2\nexit 130\n");
+    sy_setenv("ZZLEAK", "leaked", 1);
+
+    /* green: cand is byte-identical to ref (pa_same == pa) */
+    rc = bench("green", "pa_same.sh", "c1", o, sizeof o);
+    rb_ok(rc == 0 && rb_has(o, "RBRAW") && rb_has(o, "SUM\tcand\tcold\tn=2"), "green run measured");
+    rc = claim("green", "--max-cold-ms 5000 --max-edit-ms 5000 --max-warm-ms 5000", o2, sizeof o2);
+    rb_ok(rc == 0 && rb_has(o2, "BASELINE_ONLY") && !rb_has(o2, "CLAIM_OK") && !rb_has(o2, "REFUSE"), "identical arms: BASELINE_ONLY, never CLAIM_OK");
+    rb_ok(rb_has(o2, "SUM\tcand\twarm\tn=2") && rb_has(o2, "cpu_med_ms=") && rb_has(o2, "max_load1="), "summary has wall, cpu, load per scenario");
+    rb_ok(rb_has(o2, "SUM\text\tcold\tn=0\tUNMEASURED"), "absent external arm is UNMEASURED");
+    {   /* environment: container is the explicit one, the caller's ZZLEAK is not inherited */
+        char p[700]; unsigned char *b = 0; int64_t n = 0; cx_fmt(p, sizeof p, "%s/w-green/tmp/envlog", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 1 << 20) == 0 && b && rb_has((char *)b, "/c1 none") && !rb_has((char *)b, "leaked"), "explicit container, caller env not inherited");
+        if (b) mm_free(b);
+    }
+    /* raw rows carry the identities */
+    {
+        char p[700]; unsigned char *b = 0; int64_t n = 0; cx_fmt(p, sizeof p, "%s/green.raw", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 1 << 20) == 0 && b && rb_has((char *)b, "RAW\tcand\tcold\t0\t") && rb_has((char *)b, "RAW\tcand\tedit\t1\t") && rb_has((char *)b, "RAW\tcand\twarm\t1\t"), "raw rows for cold, edit, warm");
+        rb_ok(b && rb_has((char *)b, "RBARM\tref\t") && rb_has((char *)b, "RBHDR\tprog="), "raw header and arm identities");
+        if (b) mm_free(b);
+    }
+    /* red 1: wrong container */
+    bench("cont", "pa_same.sh", "c2", o, sizeof o);
+    rc = claim("cont", "--max-cold-ms 5000", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE container-differs") && !rb_has(o2, "CLAIM_OK"), "red: wrong container refused by name");
+    /* red 2: different product bytes, same behaviour */
+    bench("prod", "pa2.sh", "c1", o, sizeof o);
+    rc = claim("prod", "--max-cold-ms 5000", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE product-differs") && !rb_has(o2, "CLAIM_OK"), "red: different product refused by name");
+    /* red 3: changed output (product identical hash is not the point: output differs too) */
+    bench("outp", "pout.sh", "c1", o, sizeof o);
+    rc = claim("outp", "--max-cold-ms 5000", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE output-differs") && !rb_has(o2, "CLAIM_OK"), "red: changed output refused by name");
+    /* red 4: a run failed */
+    rc = bench("fail", "pfail.sh", "c1", o, sizeof o);
+    rb_ok(rc == 1, "run with a failing arm exits 1");
+    rc = claim("fail", "--max-cold-ms 5000", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE run-failed") && !rb_has(o2, "CLAIM_OK"), "red: failed run refused by name");
+    /* red 5: missing run (drop the last cand warm row of the green raw) */
+    {
+        char p[700], q[700]; unsigned char *b = 0; int64_t n = 0; static char nb[1 << 20]; long at = 0, last = -1, ls = 0, i;
+        cx_fmt(p, sizeof p, "%s/green.raw", g_dir); cx_fmt(q, sizeof q, "%s/miss.raw", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 1 << 19) == 0 && b, "read green raw");
+        for (i = 0; i < n; i++) {
+            if (i == 0 || b[i - 1] == '\n') { ls = i; if (!strncmp((char *)b + i, "RAW\tcand\twarm\t", 14)) last = i; }
+        }
+        for (i = 0; i < n; i++) {
+            if (last >= 0 && i == last) { while (i < n && b[i] != '\n') i++; continue; }
+            nb[at++] = (char)b[i];
+        }
+        (void)ls;
+        sy_write_file(q, nb, at, 0644);
+        reseal_file(q);   /* a valid seal over the edited rows: the refusal must come from the row count */
+        mm_free(b);
+        rc = claim("miss", "--max-cold-ms 5000", o2, sizeof o2);
+        rb_ok(rc == 1 && rb_has(o2, "REFUSE missing-run") && !rb_has(o2, "CLAIM_OK"), "red: missing run refused by name");
+    }
+    /* red 6: stale raw: program changed after the rows were measured */
+    {
+        char p[700]; cx_fmt(p, sizeof p, "%s/prog.cx", g_dir);
+        sy_write_file(p, "int main(void){return 1;}\n", 26, 0644);
+        rc = claim("green", "--max-cold-ms 5000", o2, sizeof o2);
+        rb_ok(rc == 1 && rb_has(o2, "REFUSE stale-raw") && !rb_has(o2, "CLAIM_OK"), "red: stale raw (program changed) refused by name");
+        sy_write_file(p, "int main(void){return 0;}\n", 26, 0644);
+        rc = claim("green", "--max-cold-ms 5000", o2, sizeof o2);
+        rb_ok(rc == 0 && rb_has(o2, "BASELINE_ONLY"), "restoring the program makes the same raw acceptable again");
+    }
+    /* red 7: threshold missed (fake cold is >= 200 ms) and no threshold */
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-thr --raw %s/thr.raw --max-cold-ms 100 --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("thr", "", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE threshold-missed cold") && !rb_has(o2, "CLAIM_OK") && !rb_has(o2, "BASELINE_ONLY"), "red: threshold recorded at run time and missed, refused by name");
+    rc = claim("green", "--max-cold-ms 100", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE threshold-differs") && !rb_has(o2, "BASELINE_ONLY"), "red: a claim line value different from the recorded threshold refused");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-nt --raw %s/nt.raw --max-cold-ms -1 --baseline --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("nt", "", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE no-threshold"), "red: a run that recorded no threshold cannot be claimed");
+    /* seal */
+    {
+        char p[700], q[700]; unsigned char *b = 0; int64_t n = 0, i, st;
+        cx_fmt(p, sizeof p, "%s/green.raw", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 1 << 19) == 0 && b && rb_has((char *)b + n - 72, "RBSEAL\t"), "run writes the RBSEAL trailer");
+        if (b) {
+            static char nb[1 << 20];
+            rb_cp(nb, (long)sizeof nb, b, (long)n);
+            for (i = 0; i + 16 < n; i++) if (!memcmp(nb + i, "RAW\tref\tcold\t0\t", 15)) { nb[i + 13] = '1'; break; }
+            cx_fmt(q, sizeof q, "%s/tamper.raw", g_dir); sy_write_file(q, nb, n, 0644);
+            rc = claim("tamper", "", o2, sizeof o2);
+            rb_ok(rc == 1 && rb_has(o2, "REFUSE seal-mismatch") && !rb_has(o2, "BASELINE_ONLY"), "red: a changed raw row breaks the seal");
+            st = n - 1; while (st > 0 && b[st - 1] != '\n') st--;
+            cx_fmt(q, sizeof q, "%s/unsealed.raw", g_dir); sy_write_file(q, b, st, 0644);
+            rc = claim("unsealed", "", o2, sizeof o2);
+            rb_ok(rc == 1 && rb_has(o2, "REFUSE unsealed") && !rb_has(o2, "BASELINE_ONLY"), "red: a raw file without the trailer is refused");
+            mm_free(b);
+        }
+    }
+    /* expected rc of the ref arm */
+    put("pexit3.sh", "sleep 0.02\necho hello\nexit 3\n");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-x3 --raw %s/x3.raw --arm ref,%s/pexit3.sh,%s/c1 --arm cand,%s/pexit3.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("x3", "", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE ref-failed") && !rb_has(o2, "BASELINE_ONLY"), "red: a ref arm that fails its expected rc (default 0) is refused");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-x4 --raw %s/x4.raw --expect-rc 3 --arm ref,%s/pexit3.sh,%s/c1 --arm cand,%s/pexit3.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("x4", "", o2, sizeof o2);
+    rb_ok(rc == 0 && rb_has(o2, "BASELINE_ONLY"), "an expected rc recorded at run time (3) is honoured");
+    /* candidate vs baseline vs undeclared */
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-cd --raw %s/cd.raw --candidate --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa2.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("cd", "", o2, sizeof o2);
+    rb_ok(rc == 0 && rb_has(o2, "CLAIM_OK") && !rb_has(o2, "BASELINE_ONLY"), "a --candidate run with a different product is the only CLAIM_OK");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-ci --raw %s/ci.raw --candidate --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("ci", "", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE arms-identical") && !rb_has(o2, "CLAIM_OK"), "red: --candidate with identical arms refused");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-un --raw %s/un.raw --undeclared --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("un", "", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE arms-identical") && !rb_has(o2, "CLAIM_OK") && !rb_has(o2, "BASELINE_ONLY"), "red: identical arms without a --baseline declaration refused");
+    /* a cold run leaves no cache dir behind */
+    cx_fmt(t, sizeof t, "ls %s/w-green | grep -c cache-cold", g_dir);
+    sh(t, o, sizeof o);
+    rb_ok(!strcmp(o, "0\n"), "cold cache dirs removed after their runs");
+    /* usage: an arm without a container, never inherited */
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-x --raw %s/x.raw --arm ref,%s/pa.sh", g_dir, g_dir, g_dir, g_dir);
+    rc = sh(t, o, sizeof o);
+    rb_ok(rc == 2 && rb_has(o, "container is never inherited"), "arm without container is a usage error");
+    /* external reference arm */
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-e --raw %s/e.raw --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1 --ext 'sleep 0.05; echo x'",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    rc = sh(t, o, sizeof o);
+    rb_ok(rc == 0 && rb_has(o, "SUM\text\tcold\tn=2") && rb_has(o, "SUM\text\tedit\tn=0\tUNMEASURED"), "external arm: cold and warm measured, edit UNMEASURED");
+    rc = claim("e", "", o2, sizeof o2);
+    rb_ok(rc == 0 && rb_has(o2, "EXT_UNCHECKED") && !rb_has(o2, "SUM\text\tcold\tn=2") && rb_has(o2, "BASELINE_ONLY"), "red: external arm with different stdout is EXT_UNCHECKED and left out of the claim");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-e2 --raw %s/e2.raw --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1 --ext 'sleep 0.05; echo hello'",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("e2", "", o2, sizeof o2);
+    rb_ok(rc == 0 && rb_has(o2, "EXT_CHECKED") && rb_has(o2, "SUM\text\tcold\tn=2") && !rb_has(o2, "EXT_UNCHECKED"), "external arm whose rc and stdout equal the ref arm's is EXT_CHECKED and reported");
+    /* ---- private copy, code edit, appendable scenarios, deadline kill ---- */
+    put("prog2.cx", "int main(void){return 0;} /* MARK_A */\n");
+    put("pcode.sh", "if [ \"$UNISACC_RUN_CACHE\" = 0 ]; then sleep 0.2; else sleep 0.02; fi\necho \"src $(cksum < \"$1\")\"\necho err >&2\n");
+    put("pstale.sh", "if [ \"$UNISACC_RUN_CACHE\" = 0 ]; then sleep 0.2; else sleep 0.02; fi\nif [ -f \"$TMPDIR/first\" ]; then cat \"$TMPDIR/first\"; else echo \"src $(cksum < \"$1\")\" | tee \"$TMPDIR/first\"; fi\necho err >&2\n");
+    put("phang.sh", "if grep -q 'runbench edit' \"$1\"; then sleep 37.31 & sleep 40; fi\necho hello\necho err >&2\n");
+    put("inc.cx", "#include \"x.h\"\nint main(void){return 0;}\n");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog2.cx --n 2 --work %s/w-cg --raw %s/cg.raw --arm ref,%s/pcode.sh,%s/c1 --arm cand,%s/pcode.sh,%s/c1 --edit-from MARK_A --edit-to MARK_%%I",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    rc = sh(t, o, sizeof o);
+    rb_ok(rc == 0, "code edit run ok");
+    rc = claim("cg", "--max-cold-ms 5000 --max-edit-ms 5000 --max-warm-ms 5000", o2, sizeof o2);
+    rb_ok(rc == 0 && rb_has(o2, "BASELINE_ONLY") && rb_has(o2, "edit=code"),"code edit: edit output judged against the ref arm for the edited source");
+    {
+        char p[700]; unsigned char *b = 0; int64_t n = 0; cx_fmt(p, sizeof p, "%s/prog2.cx", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 4096) == 0 && b && !strcmp((char *)b, "int main(void){return 0;} /* MARK_A */\n"), "original program bytes unchanged after a run");
+        if (b) mm_free(b);
+    }
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog2.cx --n 2 --work %s/w-cs --raw %s/cs.raw --arm ref,%s/pcode.sh,%s/c1 --arm cand,%s/pstale.sh,%s/c1 --edit-from MARK_A --edit-to MARK_%%I",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    sh(t, o, sizeof o);
+    rc = claim("cs", "--max-cold-ms 5000", o2, sizeof o2);
+    rb_ok(rc == 1 && rb_has(o2, "REFUSE edit-old-output") && !rb_has(o2, "CLAIM_OK"), "red: edit rows returning the old output refused by name");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog2.cx --n 1 --work %s/w-cn --raw %s/cn.raw --arm ref,%s/pcode.sh,%s/c1 --edit-from NOT_THERE --edit-to X",
+           g_dir, g_dir, g_dir, g_dir, g_dir);
+    rb_ok(sh(t, o, sizeof o) == 2 && rb_has(o, "exactly once"), "edit-from absent is a usage error");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog2.cx --n 2 --work %s/w-cn --raw %s/cn.raw --arm ref,%s/pcode.sh,%s/c1 --edit-from MARK_A --edit-to X",
+           g_dir, g_dir, g_dir, g_dir, g_dir);
+    rb_ok(sh(t, o, sizeof o) == 2 && rb_has(o, "needs %I"), "edit-to without the run index is refused when N > 1");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/inc.cx --n 1 --work %s/w-in --raw %s/in.raw --arm ref,%s/pa.sh,%s/c1", g_dir, g_dir, g_dir, g_dir, g_dir);
+    rb_ok(sh(t, o, sizeof o) == 2 && rb_has(o, "quoted #include"), "program with a relative include is refused");
+    /* appendable scenarios with the same identity */
+    {
+        const char *sc[3] = {"cold", "edit", "warm"}; int k;
+        for (k = 0; k < 3; k++) {
+            cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-ap --raw %s/ap.raw --scenario %s --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1",
+                   g_dir, g_dir, g_dir, sc[k], g_dir, g_dir, g_dir, g_dir);
+            rb_ok(sh(t, o, sizeof o) == 0, "scenario call ok");
+            if (k == 0) {
+                rc = claim("ap", "--max-cold-ms 5000", o2, sizeof o2);
+                rb_ok(rc == 1 && rb_has(o2, "REFUSE missing-run"), "red: only the cold scenario present is refused as missing-run");
+            }
+        }
+        rc = claim("ap", "--max-cold-ms 5000 --max-edit-ms 5000 --max-warm-ms 5000", o2, sizeof o2);
+        rb_ok(rc == 0 && rb_has(o2, "BASELINE_ONLY"), "rows appended by three --scenario calls claim as one");
+        cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 3 --work %s/w-ap --raw %s/ap.raw --scenario warm --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1",
+               g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+        rb_ok(sh(t, o, sizeof o) == 2 && rb_has(o, "header differs"), "red: appending under a different identity refused");
+        cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-ap --raw %s/ap.raw --scenario cold --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1",
+               g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+        sh(t, o, sizeof o);
+        rc = claim("ap", "--max-cold-ms 5000", o2, sizeof o2);
+        rb_ok(rc == 1 && rb_has(o2, "REFUSE extra-run"), "red: a scenario appended twice is refused as extra-run");
+    }
+    /* siblings of the program (relative imports) are visible beside the private copy, and the copy is not a link */
+    {
+        char sd[700], p[700]; unsigned char *b = 0; int64_t n = 0;
+        cx_fmt(sd, sizeof sd, "%s/sub", g_dir); sy_mkdir_all(sd, 0755);
+        put("sub/prog3.cx", "int main(void){return 0;}\n");
+        put("sub/sib.cx", "static int sib;\n");
+        put("pls.sh", "ls -l \"${1%/*}\" > \"$TMPDIR/ls\"\necho hello\n");
+        cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/sub/prog3.cx --n 1 --work %s/w-ls --raw %s/ls.raw --scenario warm --arm ref,%s/pls.sh,%s/c1",
+               g_dir, g_dir, g_dir, g_dir, g_dir);
+        rb_ok(sh(t, o, sizeof o) == 0, "run on a program with a sibling file");
+        cx_fmt(p, sizeof p, "%s/w-ls/tmp/ls", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 65536) == 0 && b && rb_has((char *)b, "sib.cx -> ") && !rb_has((char *)b, "prog3.cx -> "), "sibling visible as a link, the program copy is a real file");
+        if (b) mm_free(b);
+    }
+    /* deadline: the running edit is killed with its whole group, no orphan, original untouched */
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-kl --raw %s/kl.raw --scenario edit --run-cap-s 1 --deadline-s 20 --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/phang.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    rc = sh(t, o, sizeof o);
+    rb_ok(rc == 1 && rb_has(o, "DEADLINE"), "red: a run past its cap is killed and the call fails");
+    sh("pgrep -f 'sleep 37.[3]1' >/dev/null && echo ORPHAN || echo NONE", o, sizeof o);
+    rb_ok(rb_has(o, "NONE") && !rb_has(o, "ORPHAN"), "no orphan process left after the kill (whole group)");
+    {
+        char p[700]; unsigned char *b = 0; int64_t n = 0; cx_fmt(p, sizeof p, "%s/prog.cx", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 4096) == 0 && b && !strcmp((char *)b, "int main(void){return 0;}\n"), "original program bytes unchanged after a kill");
+        if (b) mm_free(b);
+    }
+    /* an outer timeout (SIGTERM to the tool) kills the child group, rows so far are sealed */
+    put("phold.sh", "sleep 37.32 & sleep 40\necho hello\n");
+    cx_fmt(t, sizeof t, "timeout 3 sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --work %s/w-tm --raw %s/tm.raw --scenario cold --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/phold.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    rc = sh(t, o, sizeof o);
+    rb_ok(rc == 124, "the outer timeout fired");
+    sh("sleep 1; pgrep -f 'sleep 37.[3]2' >/dev/null && echo ORPHAN || echo NONE", o, sizeof o);
+    rb_ok(rb_has(o, "NONE") && !rb_has(o, "ORPHAN"), "red: outer timeout leaves no orphan child group");
+    {
+        char p[700]; unsigned char *b = 0; int64_t n = 0; cx_fmt(p, sizeof p, "%s/tm.raw", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 1 << 19) == 0 && b && n > 72 && !memcmp(b + n - 72, "RBSEAL\t", 7), "the interrupted run still ends with a seal");
+        if (b) mm_free(b);
+    }
+    /* a work dir the tool made itself is gone after the call */
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 1 --scenario cold --raw %s/cl.raw --arm ref,%s/pa.sh,%s/c1 --arm cand,%s/pa_same.sh,%s/c1",
+           g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    rb_ok(sh(t, o, sizeof o) == 0, "run without --work");
+    sh("ls \"$TMPDIR\" | grep -c rbwork-", o, sizeof o);
+    rb_ok(!strcmp(o, "0\n"), "self-made work dir removed");
+    /* tier0 arm (--t0arm) and a second --ext, on fake launchers: `sh LAUNCHER DIR/cx/tier0/emit.cx -- COPY` with T0_L0DIR set */
+    put("t0ok.sh", "case \"$1\" in tools/*) mkdir -p \"$4\"; echo built > \"$4/l0.sig\"; exit 0;; esac\n"
+        "echo \"$1 $2 L0=$T0_L0DIR\" >> \"$TMPDIR/t0log\"\nif [ \"$UNISACC_RUN_CACHE\" = 0 ]; then sleep 0.2; else sleep 0.02; fi\necho hello\necho err >&2\n");
+    put("t0rej.sh", "case \"$1\" in tools/*) mkdir -p \"$4\"; exit 0;; esac\nsleep 0.05\nprintf 'REJECT\\tundef-callee\\tx.cx:1\\tf\\n' >&2\nexit 3\n");
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-t0 --raw %s/t0.raw --t0-build-l0 "
+           "--arm ref,%s/pa.sh,%s/c1 --t0arm t0,%s/t0ok.sh,%s/c1,%s/l0d --ext 'echo hello' --ext 'echo hello'", g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    rc = sh(t, o, sizeof o);
+    rb_ok(rc == 0 && rb_has(o, "SUM\tt0\tcold\tn=2") && rb_has(o, "SUM\tt0\twarm\tn=2") && rb_has(o, "SUM\tt0\tedit\tn=2"), "tier0 arm measured in cold, edit, warm");
+    rb_ok(rb_has(o, "SUM\tt0\tl0build\tn=1") && rb_has(o, "cold_incl_build_med_ms="), "L0 construction reported apart, with the cold-including-build figure");
+    rb_ok(rb_has(o, "SUM\text2\tcold\tn=2") && rb_has(o, "SUM\text2\twarm\tn=2"), "second --ext is arm ext2");
+    {
+        char p[700]; unsigned char *b = 0; int64_t n = 0; cx_fmt(p, sizeof p, "%s/w-t0/tmp/t0log", g_dir);
+        rb_ok(sy_read_file(p, &b, &n, 1 << 20) == 0 && b && rb_has((char *)b, "/cx/tier0/emit.cx -- L0=") && rb_has((char *)b, "/l0d\n"), "tier0 command is emit.cx -- COPY with T0_L0DIR");
+        if (b) mm_free(b);
+    }
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-t0r --raw %s/t0r.raw --t0-build-l0 "
+           "--arm ref,%s/pa.sh,%s/c1 --t0arm t0,%s/t0rej.sh,%s/c1,%s/l0r", g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+    rc = sh(t, o, sizeof o);
+    rb_ok(rc == 0 && rb_has(o, "SUM\tt0\tcold\tn=0\tREJECT\trejected_runs=2") && rb_has(o, "SUM\tt0\twarm\tn=0\tREJECT"), "red: a tier0 REJECT is shown as REJECT");
+    rb_ok(!rb_has(o, "SUM\tt0\tcold\tn=2"), "red: rejected runs are not counted as timed runs");
+    rb_ok(!rb_has(o, "SUM\tt0\twarm\tn=0\twall_med_ms"), "red: a rejected arm has no median line");
+    /* measurement validity: warm runs on an aged private copy (plan memo allowed), touch runs on a fresh one; the cache dir reaches the dev-product launcher as DEV_PRODUCT_CACHE */
+    put("page.sh", "age=$(( $(date +%s) - $(stat -c %Y \"$1\") ))\necho \"age=$age dpc=$DEV_PRODUCT_CACHE ucd=$UNISACC_CACHE_DIR\" >> \"$TMPDIR/agelog\"\nsleep 0.02\necho hello\necho err >&2\n");
+    {
+        static const char *sn[2] = {"warm", "touch"}; int k;
+        for (k = 0; k < 2; k++) {
+            char p[700]; unsigned char *b = 0; int64_t n = 0;
+            cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- run --prog %s/prog.cx --n 2 --work %s/w-age%d --raw %s/age%d.raw --scenario %s --arm ref,%s/page.sh,%s/c1",
+                   g_dir, g_dir, k, g_dir, k, sn[k], g_dir, g_dir);
+            rc = sh(t, o, sizeof o);
+            rb_ok(rc == 0, "age scenario call ok");
+            cx_fmt(p, sizeof p, "%s/w-age%d/tmp/agelog", g_dir, k);
+            rb_ok(sy_read_file(p, &b, &n, 1 << 20) == 0 && b, "age log written");
+            if (b) {
+                if (k == 0) rb_ok(rb_has((char *)b, "age=2") || rb_has((char *)b, "age=3") || rb_has((char *)b, "age=4"), "warm runs see a private copy older than 2 s");
+                else rb_ok(rb_has((char *)b, "age=0") && !rb_has((char *)b, "age=2"), "touch runs see a freshly rewritten private copy");
+                rb_ok(rb_has((char *)b, "dpc=") && rb_has((char *)b, "/w-age") && !rb_has((char *)b, "dpc= "), "DEV_PRODUCT_CACHE is a cache dir under the work dir");
+                rb_ok(rb_has((char *)b, "ucd=") && rb_has((char *)b, "/cache-"), "UNISACC_CACHE_DIR is still set");
+                mm_free(b);
+            }
+        }
+    }
+    cx_fmt(t, sizeof t, "sh ./unisacc.com tools/runbench.cx -- claim --raw %s/age1.raw --ref ref --cand ref", g_dir);
+    rc = sh(t, o2, sizeof o2);
+    rb_ok(rb_has(o2, "SUM\tref\ttouch\tn=2"), "claim summary shows the touch row as its own scenario");
+    printf("check-runbench total=%d failed=%d\n", ck_assertions(), ck_failures());
+    if (!ck_failures()) printf("CHECK_RUNBENCH\n");
+    return ck_failures() ? 1 : 0;
+}

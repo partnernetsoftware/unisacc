@@ -2,7 +2,11 @@
  * Compares UNISACC_RUN_SPLIT=1 (and =shadow) against UNISACC_RUN_SPLIT=0 on multi-module
  * .cx scripts: exact byte-for-byte stdout, stderr, and rc equivalence; edit-one-line rerun
  * compiles only the main unit (RR_TIME e3=1, elf=1 when split is active in the product);
- * silent fallback on objlink refusal (host-forwarded setpgid) with zero extra stderr;
+ * a setpgid caller linked on the split route through the generated closure and a host-forward unit (equal
+ * return value and errno, no RUN_SPLIT_WHY line); with UNISACC_RUN_SPLIT_PLAIN=0 the same caller falls back
+ * silently (one link 5 line); functions a root declares itself fall back (values equal, no stub); a module
+ * header edited after a cold split run is seen (run-cache receipt names it); a whole run after a split run in
+ * one cache directory does not take the split entry (lookup_hit=0);
  * syntax error does not duplicate stderr.
  * Usage: sh ./unisacc.com tools/check-run-split.cx
  * Product under test: $UNISACC_COM, default ./unisacc.com (ELF executed directly, else via sh).
@@ -37,8 +41,8 @@ static void crs_put(const char *path, const char *s) {
 static int run_prod_in_cache(const char *cache, const char *src, const char *arg1,
                              const char *e1, const char *e2, const char *e3, np_result *r) {
     char *av[8];
-    const char *env[7];
-    char why[512];
+    const char *env[9];
+    char why[512], dpc[4500];
     int k = 0, ek = 0;
     if (!is_elf) av[k++] = "sh";
     av[k++] = prod;
@@ -46,12 +50,26 @@ static int run_prod_in_cache(const char *cache, const char *src, const char *arg
     if (arg1) { av[k++] = "--"; av[k++] = (char *)arg1; }
     av[k] = 0;
     env[ek++] = cache;
+    /* a dev-product launcher (tools/dev-product.cx) replaces UNISACC_CACHE_DIR by DEV_PRODUCT_CACHE: pass the same
+       directory there too, else count_uo and the cold-cache cases look at a directory the product never used */
     env[ek++] = "UNISA_CONTAINER=";
     if (e1) env[ek++] = e1;
     if (e2) env[ek++] = e2;
     if (e3) env[ek++] = e3;
+    {   /* the last UNISACC_CACHE_DIR given wins, as in the environment itself */
+        const char *cd = cache; int q;
+        for (q = 1; q < ek; q++) if (!strncmp(env[q], "UNISACC_CACHE_DIR=", 18)) cd = env[q];
+        if (!strncmp(cd, "UNISACC_CACHE_DIR=", 18) && !cx_fmt(dpc, sizeof dpc, "DEV_PRODUCT_CACHE=%s", cd + 18)) env[ek++] = dpc;
+    }
     env[ek] = 0;
     return np_run(av, work, env, 50, r, why, sizeof why);
+}
+
+/* 1 when NEEDLE occurs in s[0..n) */
+static int strstr_n(const char *s, long n, const char *needle) {
+    long nl = (long)strlen(needle), i;
+    for (i = 0; i + nl <= n; i++) if (!memcmp(s + i, needle, (size_t)nl)) return 1;
+    return 0;
 }
 
 static int run_prod(const char *src, const char *arg1, const char *e1, const char *e2, const char *e3, np_result *r) {
@@ -144,7 +162,8 @@ int main(int argc, char **argv) {
         "R\tmem\tcx/mem\n"
         "R\ttext\tcx/text\n"
         "R\tdriver\tcx/driver\n"
-        "R\tsysx\text/sysx\n");
+        "R\tsysx\text/sysx\n"
+        "R\tfxm\tfxm\n");
 
     /* 1. Experiment script (use sys.env sys.fs mem.heap): cold split populates .uo cache */
     char s1[4200];
@@ -194,6 +213,37 @@ int main(int argc, char **argv) {
         crs_note(ok, "edit1-rr-single-unit", det);
         np_free(&rr);
     }
+
+    /* 2b. Gate line: UNISACC_RUN_SPLIT_WHY=1 on a -run that does not enter the split route writes exactly one
+       `RUN_SPLIT_WHY<TAB>gate<TAB>SG` line (src/drive.cx): SG 2 for a single unit, SG 16 for split mode off; the
+       multi-unit split run itself writes no gate line. */
+    {
+        char s0[4200], det[160];
+        np_result g1 = {0}, g2 = {0}, g3 = {0};
+        int t1, t2, t3, n1, n2, n3, a1, a2;
+        char sm[4200], gcd[4300], gce[4400];
+        /* own scripts and cache directory: the later cases depend on the shared cache's history */
+        if (cx_fmt(s0, sizeof s0, "%s/single.cx", work) || cx_fmt(sm, sizeof sm, "%s/gate-multi.cx", work) ||
+            cx_fmt(gcd, sizeof gcd, "%s/cache-gate", work) || cx_fmt(gce, sizeof gce, "UNISACC_CACHE_DIR=%s", gcd) ||
+            sy_mkdir_all(gcd, 0700)) die("gate paths");
+        crs_put(s0, "int main(void) {\n    printf(\"single\\n\");\n    return 5;\n}\n");
+        crs_put(sm, "#pragma unisa use sys.env\n#pragma unisa use mem.heap\n"
+                    "int main(void) {\n    char *p = (char *)mm_alloc(8);\n    if (!p) return 9;\n"
+                    "    printf(\"m=%s\\n\", sy_env_or(\"RSPL_TAG\", \"none\"));\n    mm_free(p);\n    return 3;\n}\n");
+        t1 = run_prod_in_cache(gce, s0, 0, "UNISACC_RUN_SPLIT=1", "UNISACC_RUN_SPLIT_WHY=1", 0, &g1);
+        t2 = run_prod_in_cache(gce, sm, 0, "UNISACC_RUN_SPLIT=0", "UNISACC_RUN_SPLIT_WHY=1", "RSPL_TAG=yes", &g2);
+        t3 = run_prod_in_cache(gce, sm, 0, "UNISACC_RUN_SPLIT=1", "UNISACC_RUN_SPLIT_WHY=1", "RSPL_TAG=yes", &g3);
+        n1 = count_substr(g1.err, g1.errn, "RUN_SPLIT_WHY\tgate\t2\n");
+        a1 = count_substr(g1.err, g1.errn, "RUN_SPLIT_WHY");
+        n2 = count_substr(g2.err, g2.errn, "RUN_SPLIT_WHY\tgate\t16\n");
+        a2 = count_substr(g2.err, g2.errn, "RUN_SPLIT_WHY");
+        n3 = count_substr(g3.err, g3.errn, "RUN_SPLIT_WHY\tgate\t");
+        cx_fmt(det, sizeof det, "single_gate2=%d single_all=%d off_gate16=%d off_all=%d split_gate=%d rc=%d/%d/%d",
+               n1, a1, n2, a2, n3, g1.rc, g2.rc, g3.rc);
+        crs_note(!t1 && !t2 && !t3 && g1.rc == 5 && g2.rc == 3 && g3.rc == 3 && n1 == 1 && a1 == 1 && n2 == 1 && a2 == 1 &&
+                 n3 == 0, "gate-why-one-line", det);
+        np_free(&g1); np_free(&g2); np_free(&g3);
+    }
     compare_two("eq-exp-v2-shadow", s1, "gamma", 3, "UNISACC_RUN_SPLIT=shadow", "RSPL_TAG=sh");
 
     /* 3. Second multi-module script (text.text + sys.sha) */
@@ -213,18 +263,38 @@ int main(int argc, char **argv) {
         cx_fmt(eq_tmp_env, sizeof eq_tmp_env, "TMPDIR=%s", eq_tmp)) die("eq-text-sha tmpdir");
     compare_two_with_tmp("eq-text-sha", s2, 0, 5, "UNISACC_RUN_SPLIT=1", 0, eq_tmp_env);
 
-    /* 4. Silent fallback on objlink refusal (host-forwarded setpgid): zero extra stderr */
+    /* 4. A unit calling a built-in the fixed closure source never named (setpgid): the closure is generated from
+       the units' undefined symbols, so the split route links it; split and whole outputs equal (setpgid-eq) and,
+       with UNISACC_RUN_SPLIT_WHY=1, no RUN_SPLIT_WHY line at all (setpgid-no-fallback). Before the generated
+       closure this root fell back silently at link (undefined symbol setpgid); the old name of the eq case was
+       fallback-silent-setpgid. */
     char fb[4200];
     cx_fmt(fb, sizeof fb, "%s/fb.cx", work);
     crs_put(fb,
         "#pragma unisa use sys.env\n"
         "#pragma unisa use mem.heap\n"
         "int main(void) {\n"
-        "    int r = setpgid(0, 0);\n"
-        "    printf(\"fb=%d v=%s\\n\", r == 0 || r == -1 ? 1 : 0, sy_env_or(\"RSPL_TAG\", \"none\"));\n"
+        "    int r;\n"
+        "    errno = 0; r = setpgid(0, 0);\n" /* the split stub must match the whole route: value and errno */
+        "    printf(\"fb=%d r=%d errno=%d v=%s\\n\", r == 0 || r == -1 ? 1 : 0, r, errno, sy_env_or(\"RSPL_TAG\", \"none\"));\n"
         "    fprintf(stderr, \"fb-err\\n\"); return 4;\n"
         "}\n");
-    compare_two("fallback-silent-setpgid", fb, 0, 4, "UNISACC_RUN_SPLIT=1", "RSPL_TAG=ok");
+    compare_two("setpgid-eq", fb, 0, 4, "UNISACC_RUN_SPLIT=1", "RSPL_TAG=ok");
+    {
+        np_result rw = {0};
+        long q, nwhy = 0;
+        char det[160];
+        int tw;
+        /* new bytes (a trailing comment), so this run compiles instead of reusing the image of setpgid-eq */
+        { unsigned char *fbb = 0; int64_t fbn = 0; static char fb2[4096];
+          if (sy_read_file(fb, &fbb, &fbn, 4000) || !fbb) die("reread fb");
+          fbb[fbn - 1] = 0; cx_fmt(fb2, sizeof fb2, "%s\n/* why-run */\n", (char *)fbb); mm_free(fbb); crs_put(fb, fb2); }
+        tw = run_prod(fb, 0, "UNISACC_RUN_SPLIT=1", "UNISACC_RUN_SPLIT_WHY=1", 0, &rw);
+        for (q = 0; rw.err && q + 13 <= (long)rw.errn; q++) if (!memcmp(rw.err + q, "RUN_SPLIT_WHY", 13)) nwhy++;
+        cx_fmt(det, sizeof det, "rc=%d(want 4) why_lines=%ld", rw.rc, nwhy);
+        crs_note(!tw && rw.rc == 4 && nwhy == 0, "setpgid-no-fallback", det);
+        np_free(&rw);
+    }
 
     /* 5. Syntax error: exact stderr and rc, no duplicate diagnostic */
     char bad[4200];
@@ -253,7 +323,7 @@ int main(int argc, char **argv) {
         "    np_free(&r);\n"
         "    return rc == 0 && r.rc == 0 ? 0 : 7;\n"
         "}\n");
-    compare_two("fallback-abi-gt6-sysx-process", gt6, 0, 0, "UNISACC_RUN_SPLIT=1", 0);
+    compare_two("abi-gt6-sysx-process", gt6, 0, 0, "UNISACC_RUN_SPLIT=1", 0);
 
     /* 7. ABI preflight fallback: variadic '...' (sys.io sy_printf) */
     char var[4200];
@@ -265,7 +335,7 @@ int main(int argc, char **argv) {
         "    sy_printf(\"var=%d tag=%s\\n\", 42, sy_env_or(\"RSPL_TAG\", \"none\"));\n"
         "    return 0;\n"
         "}\n");
-    compare_two("fallback-abi-variadic-syprintf", var, 0, 0, "UNISACC_RUN_SPLIT=1", "RSPL_TAG=ok");
+    compare_two("abi-variadic-syprintf", var, 0, 0, "UNISACC_RUN_SPLIT=1", "RSPL_TAG=ok");
 
     /* 8. ABI preflight fallback: cross-unit function pointer (driver.cli CxcOps + driver.args) */
     char fnp[4200];
@@ -281,7 +351,130 @@ int main(int argc, char **argv) {
         "    printf(\"fnp=%d n=%ld\\n\", rc, n);\n"
         "    return rc == 0 && n > 0 ? 0 : 8;\n"
         "}\n");
-    compare_two("fallback-abi-fnptr-driver-cli", fnp, 0, 0, "UNISACC_RUN_SPLIT=1", 0);
+    compare_two("abi-fnptr-driver-cli", fnp, 0, 0, "UNISACC_RUN_SPLIT=1", 0);
+
+    /* 8b. Functions the root declares itself (no header declaration): the closure cannot name them, so the
+       split route must fall back for the whole run, never call a stub; values equal to the whole route. */
+    {
+        char live[4200];
+        cx_fmt(live, sizeof live, "%s/live.cx", work);
+        crs_put(live,
+            "#pragma unisa use sys.io\n"
+            "#pragma unisa use text.text\n"
+            "int ffs(int);\n"
+            "int getpagesize(void);\n"
+            "int main(void) {\n"
+            "    sy_printf(\"ffs=%d page=%d n=%d\\n\", ffs(8), getpagesize(), (int)tx_len(\"abc\", 8));\n"
+            "    return 22;\n"
+            "}\n");
+        compare_two("local-decl-live-eq", live, 0, 22, "UNISACC_RUN_SPLIT=1", 0);
+        {   /* and the fallback is the closure's, said exactly once: one RUN_SPLIT_WHY<TAB> line, a closure line
+               (the RUN_SPLIT_WHY_DETAIL line naming the undeclared symbol is extra and not counted here) */
+            char lcd[4300], lce[4400], det[120];
+            np_result lw = {0};
+            int t, nc, na, nd;
+            if (cx_fmt(lcd, sizeof lcd, "%s/cache-live", work) || cx_fmt(lce, sizeof lce, "UNISACC_CACHE_DIR=%s", lcd) ||
+                sy_mkdir_all(lcd, 0700)) die("live paths");
+            t = run_prod_in_cache(lce, live, 0, "UNISACC_RUN_SPLIT=1", "UNISACC_RUN_SPLIT_WHY=1", 0, &lw);
+            nc = count_substr(lw.err, lw.errn, "RUN_SPLIT_WHY\tclosure\t");
+            na = count_substr(lw.err, lw.errn, "RUN_SPLIT_WHY\t");
+            nd = count_substr(lw.err, lw.errn, "RUN_SPLIT_WHY_DETAIL\tffs");
+            cx_fmt(det, sizeof det, "closure_lines=%d why_lines=%d detail_ffs=%d rc=%d", nc, na, nd, lw.rc);
+            crs_note(!t && lw.rc == 22 && nc == 1 && na == 1 && nd == 1, "local-decl-live-one-closure-fallback", det);
+            np_free(&lw);
+        }
+    }
+
+    /* 8c. UNISACC_RUN_SPLIT_PLAIN=0 and a host-forwarded built-in: no plain units, so no forward unit; the
+       run falls back silently (equal bytes) and says why once (link 5) under UNISACC_RUN_SPLIT_WHY=1. */
+    {
+        char pf[4200];
+        np_result rq = {0};
+        long q, n5 = 0;
+        char det[160];
+        int tq;
+        cx_fmt(pf, sizeof pf, "%s/pf.cx", work);
+        crs_put(pf,
+            "#pragma unisa use sys.env\n"
+            "#pragma unisa use mem.heap\n"
+            "int main(void) {\n"
+            "    int r; errno = 0; r = setpgid(0, 0);\n"
+            "    printf(\"pf r=%d errno=%d\\n\", r, errno); return 6;\n"
+            "}\n");
+        compare_two("plain-off-setpgid-eq", pf, 0, 6, "UNISACC_RUN_SPLIT=1", "UNISACC_RUN_SPLIT_PLAIN=0");
+        crs_put(pf,
+            "#pragma unisa use sys.env\n"
+            "#pragma unisa use mem.heap\n"
+            "int main(void) {\n"
+            "    int r; errno = 0; r = setpgid(0, 0);\n"
+            "    printf(\"pf r=%d errno=%d\\n\", r, errno); return 6;\n"
+            "}\n/* why-run */\n");
+        tq = run_prod(pf, 0, "UNISACC_RUN_SPLIT=1", "UNISACC_RUN_SPLIT_PLAIN=0", "UNISACC_RUN_SPLIT_WHY=1", &rq);
+        for (q = 0; rq.err && q + 19 <= (long)rq.errn; q++) if (!memcmp(rq.err + q, "RUN_SPLIT_WHY\tlink\t5", 19)) n5++;
+        cx_fmt(det, sizeof det, "rc=%d(want 6) link5_lines=%ld", rq.rc, n5);
+        crs_note(!tq && rq.rc == 6 && n5 == 1, "plain-off-setpgid-fallback", det);
+        np_free(&rq);
+    }
+
+    /* 8d. A header edited after a run whose units came from the unit-object cache: that run stored the split
+       image, and its run-cache receipt must still name the header, so the edit is seen (no stale image). */
+    {
+        char hd[4200], kh[4200];
+        np_result h1 = {0}, h2 = {0}, h3 = {0};
+        char det[200];
+        int th;
+        char fxd[4200], onep[4200];
+        cx_fmt(hd, sizeof hd, "%s/hdr.cx", work);
+        /* the header belongs to a module unit (fxm.one includes k.h): only that unit reads it */
+        cx_fmt(fxd, sizeof fxd, "%s/fxm", work);
+        cx_fmt(onep, sizeof onep, "%s/fxm/one.cx", work);
+        cx_fmt(kh, sizeof kh, "%s/fxm/k.h", work);
+        if (sy_mkdir_all(fxd, 0700)) die("mkdir fxm");
+        crs_put(onep, "#pragma unisa module one\n#include \"k.h\"\nint one_kv(void) { return KV; }\n");
+        crs_put(kh, "#define KV 222\n");
+        crs_put(hd,
+            "#pragma unisa use sys.io\n"
+            "#pragma unisa use fxm.one\n"
+            "int main(int argc, char **argv) {\n"
+            "    sy_printf(\"kv=%d n=%d arg=%s\\n\", one_kv(), 2, argc > 1 ? argv[1] : \"-\");\n"
+            "    return 0;\n"
+            "}\n");
+        /* cold run with arg a: the parallel cold start compiles the units in child processes, so the parent reads
+           no header itself and the stored image depends on the key scan reporting them; arg b: run-cache miss
+           (argv is in its key), every unit a unit-cache hit, image stored; then k.h changes and both run again */
+        th = run_prod(hd, "a", "UNISACC_RUN_SPLIT=1", 0, 0, &h1) | run_prod(hd, "b", "UNISACC_RUN_SPLIT=1", 0, 0, &h2);
+        crs_put(kh, "#define KV 333\n");
+        th |= run_prod(hd, "a", "UNISACC_RUN_SPLIT=1", 0, 0, &h3);
+        { np_result h4 = {0};
+          th |= run_prod(hd, "b", "UNISACC_RUN_SPLIT=1", 0, 0, &h4);
+          if (!h4.out || h4.outn < 6 || memcmp(h4.out, "kv=333", 6)) th = 1;
+          np_free(&h4); }
+        cx_fmt(det, sizeof det, "rc=%d/%d/%d out1=[%.*s] out3=[%.*s]", h1.rc, h2.rc, h3.rc,
+               (int)(h1.outn > 40 ? 40 : h1.outn), h1.out ? h1.out : "", (int)(h3.outn > 40 ? 40 : h3.outn), h3.out ? h3.out : "");
+        crs_note(!th && h3.rc == 0 && h3.out && h3.outn >= 6 && !memcmp(h3.out, "kv=333", 6) && h2.out && !memcmp(h2.out, "kv=222", 6),
+                 "hdr-edit-after-unit-hit", det);
+        np_free(&h1); np_free(&h2); np_free(&h3);
+    }
+
+    /* 8e. Run-cache key isolation: in one cache directory a split run stores its image; the whole-program run
+       of the same command right after must not take it (UNISACC_RR_TIME=1 reports lookup_hit=0). */
+    {
+        char ki[4200];
+        np_result k1 = {0}, k2 = {0};
+        char det[160];
+        int tk, hit0;
+        cx_fmt(ki, sizeof ki, "%s/ki.cx", work);
+        crs_put(ki,
+            "#pragma unisa use sys.io\n"
+            "#pragma unisa use text.text\n"
+            "int main(void) { sy_printf(\"ki n=%d\\n\", (int)tx_len(\"abcd\", 8)); return 3; }\n");
+        tk = run_prod(ki, 0, "UNISACC_RUN_SPLIT=1", "UNISACC_RR_TIME=1", 0, &k1) |
+             run_prod(ki, 0, "UNISACC_RUN_SPLIT=0", "UNISACC_RR_TIME=1", 0, &k2);
+        hit0 = k2.err && k2.errn > 0 && strstr_n(k2.err, (long)k2.errn, "RR_TIME\tlookup_hit=0\t");
+        cx_fmt(det, sizeof det, "rc=%d/%d whole_lookup_hit0=%d", k1.rc, k2.rc, hit0);
+        crs_note(!tk && k1.rc == 3 && k2.rc == 3 && hit0, "runcache-key-split-vs-whole", det);
+        np_free(&k1); np_free(&k2);
+    }
 
     /* 9. 8-way concurrent cold start writing shared unitobj cache: zero corruption, zero .tmp leftovers */
     {
@@ -313,8 +506,10 @@ int main(int argc, char **argv) {
                 if (fo >= 0) { dup2(fo, 1); close(fo); }
                 if (fe >= 0) { dup2(fe, 2); close(fe); }
                 /* The runtime's setenv overlay is private. Pass overrides through env(1). */
-                char *av[9] = { "/usr/bin/env", cenv8, tmp_env, "UNISA_CONTAINER=", "UNISACC_RUN_SPLIT=1" };
+                char *av[10] = { "/usr/bin/env", cenv8, tmp_env, "UNISA_CONTAINER=", "UNISACC_RUN_SPLIT=1" };
                 int k = 5;
+                static char dpc8[4500]; /* dev-product launcher: same cache directory through DEV_PRODUCT_CACHE */
+                if (!strncmp(cenv8, "UNISACC_CACHE_DIR=", 18) && !cx_fmt(dpc8, sizeof dpc8, "DEV_PRODUCT_CACHE=%s", cenv8 + 18)) av[k++] = dpc8;
                 if (!is_elf) av[k++] = "/bin/sh";
                 av[k++] = prod;
                 av[k++] = s2;
@@ -393,30 +588,50 @@ int main(int argc, char **argv) {
         /* Populate unitobj cache */
         int tw = run_prod(sc, 0, "UNISACC_RUN_SPLIT=1", cenv_c, 0, &r1);
         np_free(&r1);
-        /* Find first .uo file if split is active */
-        char uo_p[4600]; uo_p[0] = 0;
+        /* Every .uo file of the split run is corrupted, and the root gains one trailing comment line before each
+           corrupted run: the split route stores its image in the run cache (rc_store_elf), so an unchanged root
+           would be served from there and never load a .uo. The comment keeps line numbers and diagnostics. */
+        char uo_p[64][4600]; int nuo = 0, q;
         DIR *d = opendir(udir_c);
         if (d) {
             struct dirent *e;
-            while ((e = readdir(d)) != 0) {
+            while ((e = readdir(d)) != 0 && nuo < 64) {
                 long ln = tx_len(e->d_name, 256);
                 if (ln > 3 && !strcmp(e->d_name + ln - 3, ".uo")) {
-                    cx_fmt(uo_p, sizeof uo_p, "%s/%s", udir_c, e->d_name);
-                    break;
+                    cx_fmt(uo_p[nuo], sizeof uo_p[nuo], "%s/%s", udir_c, e->d_name);
+                    nuo++;
                 }
             }
             closedir(d);
         }
         /* (a) Truncate to 0 bytes -> uo_load drops and recompiles cleanly */
-        if (uo_p[0]) cx_write(uo_p, "", 0);
+        size_t on0 = 0;
+        char *orig_uo[64];
+        for (q = 0; q < nuo; q++) {
+            orig_uo[q] = cx_read(uo_p[q], &on0);
+            if (orig_uo[q] && on0 < 144) { free(orig_uo[q]); orig_uo[q] = 0; }
+            cx_write(uo_p[q], "", 0);
+        }
+        crs_put(sc,
+            "#pragma unisa use text.text\n"
+            "#pragma unisa use sys.sha\n"
+            "int main(void) {\n"
+            "    char h[65]; const char *m = \"corrupt-test\";\n"
+            "    sy_sha256_hex((const unsigned char *)m, tx_len(m, 32), h);\n"
+            "    printf(\"cor=%.12s\\n\", h); return 6;\n"
+            "}\n"
+            "/* trunc */\n");
         int t1 = run_prod(sc, 0, "UNISACC_RUN_SPLIT=1", cenv_c, 0, &r1);
+        /* uo_load was reached: each truncated .uo the run looks up again is dropped and rewritten non-empty by the
+           recompile; only the root's own unit object may stay empty (the trailing comment gives the root a new key) */
+        int nre = 0;
+        for (q = 0; q < nuo; q++) { size_t rn = 0; char *rb = cx_read(uo_p[q], &rn); if (rb && rn > 0) nre++; free(rb); }
         int ok1 = !tb0 && !tw && !t1 && r1.rc == b0.rc && r1.outn == b0.outn &&
-                  (!b0.outn || !memcmp(r1.out, b0.out, b0.outn)) && r1.errn == b0.errn;
+                  (!b0.outn || !memcmp(r1.out, b0.out, b0.outn)) && r1.errn == b0.errn && nuo > 1 && nre >= 1 && nre >= nuo - 1;
         /* (b) Valid USE35OB header + sha256 with bogus ELF body -> objlink refuses and falls back silently */
-        if (uo_p[0]) {
-            size_t fn = 0;
-            char *orig = cx_read(uo_p, &fn);
-            if (orig && fn >= 144) {
+        for (q = 0; q < nuo; q++) {
+            char *orig = orig_uo[q];
+            if (orig) {
                 unsigned char fake[144 + 256];
                 memcpy(fake, orig, 144);
                 unsigned long long bn = 256;
@@ -425,15 +640,24 @@ int main(int argc, char **argv) {
                 char sha[65];
                 cx_sha256_hex(fake + 144, 256, sha);
                 memcpy(fake + 80, sha, 64);
-                cx_write(uo_p, fake, sizeof fake);
+                cx_write(uo_p[q], fake, sizeof fake);
             }
             free(orig);
         }
+        crs_put(sc,
+            "#pragma unisa use text.text\n"
+            "#pragma unisa use sys.sha\n"
+            "int main(void) {\n"
+            "    char h[65]; const char *m = \"corrupt-test\";\n"
+            "    sy_sha256_hex((const unsigned char *)m, tx_len(m, 32), h);\n"
+            "    printf(\"cor=%.12s\\n\", h); return 6;\n"
+            "}\n"
+            "/* bogus */\n");
         int t2 = run_prod(sc, 0, "UNISACC_RUN_SPLIT=1", cenv_c, 0, &r2);
         int ok2 = !tb0 && !t2 && r2.rc == b0.rc && r2.outn == b0.outn &&
                   (!b0.outn || !memcmp(r2.out, b0.out, b0.outn)) && r2.errn == b0.errn;
         char det[160];
-        cx_fmt(det, sizeof det, "trunc_ok=%d bogus_elf_ok=%d rc=%d/%d err=%zu/%zu", ok1, ok2, r1.rc, r2.rc, r1.errn, r2.errn);
+        cx_fmt(det, sizeof det, "trunc_ok=%d bogus_elf_ok=%d rc=%d/%d err=%zu/%zu uo_corrupted=%d uo_rewritten=%d", ok1, ok2, r1.rc, r2.rc, r1.errn, r2.errn, nuo, nre);
         crs_note(ok1 && ok2, "cache-corrupt-resilience", det);
         np_free(&b0); np_free(&r1); np_free(&r2);
     }

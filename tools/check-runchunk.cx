@@ -1,0 +1,425 @@
+/* tools/check-runchunk.cx -- sub-unit chunks on the -run split route (cx/driver/runchunk.cx, rspl_chunks in
+ * cx/driver/runsplit.cx, unit-private names in cx/driver/objlink.cx) and the two always-on link shortcuts of
+ * the split route (closure memo, verified link reused as the final image).
+ *
+ * Usage: cx tools/check-runchunk.cx --      (cwd = source tree root)
+ * Product under test: $UNISACC_COM, default ./unisacc.com (an ELF is executed directly, else via sh).
+ * Every product call is a real run. Three cache directories: chunked split, split without chunks, whole
+ * program (UNISACC_RUN_SPLIT=0), so no route reads another route's objects or images.
+ * Fixture roots are generated: sixteen small static functions sharing a static counter, a static helper and
+ * a typedef; UNISACC_RUN_CHUNK_BYTES=64 makes a root of about 2 KB a chunked unit (the floor is 16 times that).
+ * Trace lines read here: RUN_SPLIT_TRACE<TAB>what<TAB>unit<TAB>value (UNISACC_RUN_SPLIT_TRACE=1).
+ *
+ * Cases (PASS|FAIL<TAB>name<TAB>detail):
+ *   base.lazy-first      the first compile of the root: `chunk-lazy` (whole unit, a marker left for its skeleton),
+ *                        no `chunks` line, the run ends on the split route
+ *   base.eq              second compile (a trailing comment changed): the root is chunked, every chunk compiled;
+ *                        against the whole-program route stdout, stderr, rc byte for byte (the loose pp
+ *                        warnings of the unit are printed once, not once per chunk)
+ *   trace.off            without UNISACC_RUN_SPLIT_TRACE the chunked run writes no RUN_SPLIT_TRACE byte
+ *   base.active          rerun with a trailing comment and the trace on: one `chunks` line of the root with at
+ *                        least 3 chunks, no `chunk-whole`, no `chunk-compiled` (a comment outside the
+ *                        definitions is in no key)
+ *   base.default-off     UNISACC_RUN_CHUNK unset: no chunk line at all
+ *   base.edit-one        one constant in one function: `chunk-compiled` = 1, output of the whole-program route
+ *   base.edit-type       a field added to the typedef (a new skeleton): compiled whole again (`chunk-lazy`)
+ *   base.edit-type-second  the next compile under that skeleton: every chunk compiled (chunk-compiled = chunks)
+ *   base.line-shift      three blank lines inserted above the definitions: nothing recompiled, same output
+ *   base.add-fn          a function added that nothing names: one chunk compiled (its own), not a whole compile
+ *   base.add-fn-called   main then calls it: one chunk compiled (the one with main)
+ *   base.remove-fn       the function and the call removed again: every chunk is in the cache
+ *   base.body-pp         a #define inside a function body, second compile: every chunk compiled, same output
+ *   base.diag-line       after the shift, an undeclared identifier in one body: stderr and rc equal to the
+ *                        split route without chunks (the diagnostic once, with the shifted line)
+ *   pair.eq / pair.active  root and the local module fxm.twin each define static `helper`, `counter` and
+ *                        `last` and both are chunked: output of the whole-program route, and the traced run
+ *                        ends on the split route (a final link, no RUN_SPLIT_WHY line: without unit-private
+ *                        names the link refuses the duplicate symbols and the run falls back)
+ *   pool.cap             every chunk of the pair root compiled (second compile under a new skeleton) with
+ *                        UNISACC_RUN_SPLIT_JOBS=2: the pool ran at
+ *                        least 3 jobs and never more than 2 at a time (`pool-peak` = 2), output unchanged
+ *   pool.default-cap     without the variable the peak stays within the default cap of 8
+ *   warn.flag-eq         -Wall with an unused variable in a body: stderr of the whole-program route (the driver
+ *                        keeps runs with warning options off the split route, src/drive.cx, so a body warning
+ *                        cannot reach a chunk compile from the command line; the filter itself is unit.diag)
+ *   localstatic.eq       a static local in a spread function (called from other chunks) keeps one instance
+ *   whole.<form>         forms the scanner refuses: kr (K&R definition), macrodef (a macro call that expands
+ *                        to a definition), inline-static (static inline with a static local), tentative (object
+ *                        without static or initialiser), include (hand-written #include): one `chunk-whole`
+ *                        line of the root, no `chunks` line of it, stdout, stderr and rc of the whole-program route
+ *   unit.scan            driver.runchunk directly: the base root scans, the five refused forms return -1
+ *   unit.diag            rk_diag on a synthetic stderr: the record inside a function goes to the chunk that
+ *                        owns the function and to no other; chunk 0 keeps the loose line, the record on an
+ *                        object line and the record of another file; every byte is kept by exactly one chunk
+ *   unit.statics         rk_statics lists helper, f0..f15, counter and last, and nothing else
+ *   memo.cold / memo.hit / memo.stale / memo.rehit   split route without chunks: first run closure-memo 0; after
+ *                        a body edit 1; after the memo files are overwritten with a key that is not in the cache
+ *                        0 again; after one more edit 1; each with the output of the whole-program route
+ *   final-link.reused    every one of those runs prints `final-link-reused` and never `final-link-linked`
+ * Ends with CHECK_RUNCHUNK<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0.
+ * A product without chunks is red on base.lazy-first, base.active, base.edit-one, base.edit-type, base.line-shift, pair.active,
+ * localstatic.eq, every whole.<form> (no chunk-whole line), memo.* and final-link.reused.
+ */
+#pragma cx use driver.runchunk
+#pragma cx use mem.bytes
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use cxlib.netpack
+
+static char rc_root[4096], rc_work[4096], rc_prod[4200];
+static char rc_env[3][4300], rc_dp[3][4300], rc_cache[3][4200];
+static int rc_elf, rc_pass, rc_fail;
+static const char *rc_extra;   /* one more environment entry for the next runs, 0 none */
+
+static void rc_note(int ok, const char *name, const char *detail) {
+    printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? detail : "-");
+    if (ok) rc_pass++; else rc_fail++;
+}
+static void rc_die(const char *m) { fprintf(stderr, "check-runchunk: REFUSE %s\n", m); exit(2); }
+static void rc_put(const char *path, const char *s) { if (sy_write_file(path, s, tx_len(s, 1L << 20), 0644)) rc_die(path); }
+
+/* one product run of SRC. route: 0 chunked split, 1 split without chunks, 2 whole program */
+static int rc_run(const char *src, int route, const char *flag, int trace, np_result *r) {
+    char *av[8]; const char *env[10]; char why[512]; int k = 0, ek = 0;
+    if (!rc_elf) av[k++] = "sh";
+    av[k++] = rc_prod; if (flag) av[k++] = (char *)flag; av[k++] = (char *)src; av[k++] = "--"; av[k++] = "arg1"; av[k] = 0;
+    env[ek++] = rc_env[route];
+    env[ek++] = rc_dp[route];
+    env[ek++] = "UNISA_CONTAINER=";
+    env[ek++] = route == 2 ? "UNISACC_RUN_SPLIT=0" : "UNISACC_RUN_SPLIT=1";
+    env[ek++] = route == 0 ? "UNISACC_RUN_CHUNK=1" : "UNISACC_RUN_CHUNK=";
+    env[ek++] = "UNISACC_RUN_CHUNK_BYTES=64";
+    env[ek++] = trace ? "UNISACC_RUN_SPLIT_TRACE=1" : "UNISACC_RUN_SPLIT_TRACE=";
+    env[ek++] = trace ? "UNISACC_RUN_SPLIT_WHY=1" : "UNISACC_RUN_SPLIT_WHY=";
+    if (rc_extra) env[ek++] = rc_extra;
+    env[ek] = 0;
+    return np_run(av, rc_work, (char *const *)env, 50, r, why, sizeof why);
+}
+static int rc_count(const char *s, long n, const char *needle) {
+    long nl = tx_len(needle, 128), i; int c = 0;
+    if (!s) return 0;
+    for (i = 0; i + nl <= n; i++) if (!tx_cmp(s + i, nl, needle, nl)) c++;
+    return c;
+}
+/* the number after the first NEEDLE in s, -1 none */
+static long rc_num(const char *s, long n, const char *needle) {
+    long nl = tx_len(needle, 128), i, v = 0;
+    if (!s) return -1;
+    for (i = 0; i + nl <= n; i++) if (!tx_cmp(s + i, nl, needle, nl)) { i += nl; while (i < n && s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0'); return v; }
+    return -1;
+}
+/* stderr without the RUN_SPLIT_TRACE lines equals b's stderr; stdout and rc equal */
+static int rc_same(const np_result *a, const np_result *b, int errs) {
+    if (a->rc != b->rc || a->outn != b->outn || (a->outn && memcmp(a->out, b->out, a->outn))) return 0;
+    if (errs && (a->errn != b->errn || (a->errn && memcmp(a->err, b->err, a->errn)))) return 0;
+    return 1;
+}
+
+/* Fixture root text. top: extra top-level text after the typedef; body9: extra statement in f9; k3: constant in
+   f3; shift: blank lines above the definitions; field: extra typedef field; warn5: unused variable in f5;
+   call: extra expression added to the sum in main; uses: extra pragma lines */
+static char rc_src[16384];
+static const char *rc_build(const char *name, const char *uses, const char *top, const char *body9, int k3, int shift, int field, int warn5, const char *call, int tag) {
+    long at = 0; int i;
+    at += tx_snprintf(rc_src + at, sizeof rc_src - at, "#pragma cx use sys.io\n%s", uses ? uses : "");
+    for (i = 0; i < shift; i++) at += tx_snprintf(rc_src + at, sizeof rc_src - at, "\n");
+    at += tx_snprintf(rc_src + at, sizeof rc_src - at, "typedef struct { int a; int b;%s } Pair;\nstatic int counter;\nstatic Pair last;\n%s", field ? " int c;" : "", top ? top : "");
+    at += tx_snprintf(rc_src + at, sizeof rc_src - at, "static int helper(int v) {\n    last.a = v;\n    return v * 2 + 1;\n}\n");
+    for (i = 0; i < 16; i++)
+        at += tx_snprintf(rc_src + at, sizeof rc_src - at, "static int f%d(int v) {\n    int t = v + %d;\n%s%s    counter += 1;\n    return helper(t) * 3 + %d;\n}\n",
+                          i, i, i == 5 && warn5 ? "    int unused_w;\n" : "", i == 9 && body9 ? body9 : "", i == 3 ? k3 : i * 7);
+    at += tx_snprintf(rc_src + at, sizeof rc_src - at, "int main(void) {\n    int s = 0, i;\n    for (i = 0; i < 2; i++) {\n");
+    for (i = 0; i < 16; i++) at += tx_snprintf(rc_src + at, sizeof rc_src - at, "        s += f%d(i + %d);\n", i, i);
+    at += tx_snprintf(rc_src + at, sizeof rc_src - at, "    }\n    s += %s;\n    sy_printf(\"%s s=%%d c=%%d last=%%d\\n\", s, counter, last.a);\n    return 21;\n}\n", call ? call : "0", name);
+    if (tag) at += tx_snprintf(rc_src + at, sizeof rc_src - at, "/* variant %d */\n", tag);
+    return rc_src;
+}
+
+static void rc_path(char *p, long cap, const char *name) { tx_snprintf(p, cap, "%s/%s.cx", rc_work, name); }
+
+static int rc_scan_refused;
+static const char *rc_pair_uses = "#pragma cx use fxm.twin\n";
+static int rc_tr(const np_result *r, const char *what, const char *unit) {
+    char nd[128]; tx_snprintf(nd, sizeof nd, "RUN_SPLIT_TRACE\t%s\t%s\t", what, unit); return rc_count(r->err, (long)r->errn, nd);
+}
+static long rc_trn(const np_result *r, const char *what, const char *unit) {
+    char nd[128]; tx_snprintf(nd, sizeof nd, "RUN_SPLIT_TRACE\t%s\t%s\t", what, unit); return rc_num(r->err, (long)r->errn, nd);
+}
+static int rc_line_of(const char *s, const char *needle) {
+    const char *q = strstr(s, needle); int ln = 1; /* lint:allow R4-source-anchor rc_src is the fixture program this check writes, line numbers of its own text */
+    if (!q) return -1;
+    while (s < q) { if (*s == '\n') ln++; s++; }
+    return ln;
+}
+/* forms the scanner must refuse: the unit is compiled whole and behaves as on the whole-program route */
+/* 1 when the traced run finished on the split route: a final link and no RUN_SPLIT_WHY line */
+static int rc_split_done(const np_result *r) {
+    return rc_tr(r, "final-link-reused", "-") + rc_tr(r, "final-link-linked", "-") == 1 && rc_count(r->err, (long)r->errn, "RUN_SPLIT_WHY") == 0;
+}
+static void rc_whole(const char *form, const char *uses, const char *top, const char *call) {
+    char p[4300], nm[64], un[64], det[256]; np_result a = {0}, b = {0}, c = {0}; int t, cw, ch; static long it[6 * 512];
+    tx_snprintf(nm, sizeof nm, "whole.%s", form); tx_snprintf(un, sizeof un, "%s.cx", form);
+    rc_path(p, sizeof p, form);
+    rc_put(p, rc_build(form, uses, top, 0, 21, 0, 0, 0, call, 0));
+    rc_scan_refused += rk_scan((const unsigned char *)rc_src, tx_len(rc_src, sizeof rc_src), it, 512) == -1;
+    t = rc_run(p, 0, 0, 0, &a) | rc_run(p, 2, 0, 0, &b);
+    rc_put(p, rc_build(form, uses, top, 0, 21, 0, 0, 0, call, 1));
+    t |= rc_run(p, 0, 0, 1, &c);
+    cw = rc_tr(&c, "chunk-whole", un); ch = rc_tr(&c, "chunks", un);
+    tx_snprintf(det, sizeof det, "rc=%d/%d out=%ld/%ld err=%ld/%ld chunk_whole=%d chunks=%d", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn, cw, ch);
+    rc_note(!t && rc_same(&a, &b, 1) && cw == 1 && ch == 0, nm, det);
+    np_free(&a); np_free(&b); np_free(&c);
+}
+/* driver.runchunk directly */
+static void rc_unit(void) {
+    static long it[6 * 512], lv[2 * 512], rec[3 * 64]; static char names[4096], err[2048]; static unsigned char kept[2048];
+    const unsigned char *s; long n, nn, en; int ni, x, k, nch = 8, own5 = -1, l5, l6, ok = 1, total = 0, c5 = 0, c0 = 0, others = 0; char det[256];
+    s = (const unsigned char *)rc_build("base", 0, 0, 0, 21, 0, 0, 1, 0, 0); n = tx_len(rc_src, sizeof rc_src);
+    ni = rk_scan(s, n, it, 512);
+    tx_snprintf(det, sizeof det, "items=%d refused_forms=%d(want 5)", ni, rc_scan_refused);
+    rc_note(ni == 21 && rc_scan_refused == 5, "unit.scan", det);
+    if (ni <= 0) { rc_note(0, "unit.diag", "no items"); rc_note(0, "unit.statics", "no items"); return; }
+    nn = rk_statics(s, it, ni, names, sizeof names);
+    { int cnt = 0, hc = 0, hl = 0, hh = 0; long p2 = 0;
+      while (p2 < nn) { cnt++; if (!strcmp(names + p2, "counter")) hc = 1; if (!strcmp(names + p2, "last")) hl = 1; if (!strcmp(names + p2, "helper")) hh = 1; p2 += strlen(names + p2) + 1; }
+      tx_snprintf(det, sizeof det, "names=%d(want 19) counter=%d last=%d helper=%d", cnt, hc, hl, hh);
+      rc_note(cnt == 19 && hc && hl && hh, "unit.statics", det); }
+    rk_assign(s, it, ni, nch); rk_lines(s, it, ni, lv);
+    l5 = rc_line_of(rc_src, "    int unused_w;"); l6 = rc_line_of(rc_src, "static int counter;");
+    for (x = 0; x < ni; x++) if (it[6 * x + 4] == 1 && lv[2 * x] <= l5 && l5 <= lv[2 * x + 1]) own5 = (int)it[6 * x + 5];
+    en = tx_snprintf(err, sizeof err, "cx: cx/sys/io.cx:1: warning: loose line\nbase.cx:%d:9: warning: unused variable 'unused_w' [-Wunused-variable]\n      int unused_w;\n          ^\n"
+                     "base.cx:%d:12: warning: object line\n  static int counter;\n             ^\nother.h:3:1: warning: elsewhere\n  int z;\n  ^\n", l5, l6);
+    for (k = 0; k < nch; k++) {
+        int nr = rk_diag((const unsigned char *)err, en, "base.cx", it, lv, ni, k, rec, 64), r; long got = 0;
+        if (nr < 0) { ok = 0; break; }
+        for (r = 0; r < nr; r++) { mm_copy(kept + got, sizeof kept - got, err + rec[3 * r + 1], rec[3 * r + 2]); got += rec[3 * r + 2]; }
+        total += (int)got;
+        if (k == own5) { c5 = nr; if (nr != 1 || rec[0] != l5 || !rc_count((const char *)kept, got, "unused variable") || rc_count((const char *)kept, got, "object line")) ok = 0; }
+        else if (k == 0) { c0 = nr; if (nr != 3 || !rc_count((const char *)kept, got, "loose line") || !rc_count((const char *)kept, got, "object line") || !rc_count((const char *)kept, got, "elsewhere") || rc_count((const char *)kept, got, "unused variable")) ok = 0; }
+        else others += nr;
+    }
+    tx_snprintf(det, sizeof det, "owner_of_f5=%d(of %d) records own=%d chunk0=%d others=%d bytes=%d/%ld", own5, nch, c5, c0, others, total, en);
+    rc_note(ok && own5 >= 1 && c5 == 1 && c0 == 3 && others == 0 && total == en, "unit.diag", det);
+}
+/* overwrite every closure memo of the no-chunk split cache with a key that names no object */
+static int rc_clobber_memo(void) {
+    char d[4400], f[4700], rec[66]; DIR *dp; struct dirent *e; int n = 0, i;
+    for (i = 0; i < 64; i++) rec[i] = 'a';
+    rec[64] = 'N'; rec[65] = 0;
+    tx_snprintf(d, sizeof d, "%s/unitobj", rc_cache[1]);
+    dp = opendir(d);
+    if (!dp) return 0;
+    while ((e = readdir(dp)) != 0) { long l = tx_len(e->d_name, 256); if (l > 4 && !tx_cmp(e->d_name + l - 4, 4, ".clm", 4)) { tx_snprintf(f, sizeof f, "%s/%s", d, e->d_name); if (!sy_write_file(f, rec, 65, 0600)) n++; } }
+    closedir(dp);
+    return n;
+}
+
+int main(int argc, char **argv) {
+    char p[4300], l1[4300], l2[4300], det[320]; const char *e, *td; np_result a = {0}, b = {0}, c = {0}; int t, i; long nch;
+    (void)argv;
+    if (argc != 1) rc_die("usage: check-runchunk.cx --");
+    if (!getcwd(rc_root, sizeof rc_root)) rc_die("getcwd");
+    e = sy_env("UNISACC_COM");
+    tx_snprintf(p, sizeof p, "%s/unisacc.com", rc_root);
+    if (!realpath(e && e[0] ? e : p, rc_prod)) rc_die("product path");
+    { unsigned char *mg = 0; int64_t n = 0;
+      if (sy_read_file(rc_prod, &mg, &n, 1L << 26) || !mg) rc_die("read product");
+      rc_elf = n > 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F';
+      mm_free(mg); }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "check-runchunk-", rc_work, (int)sizeof rc_work)) rc_die("mkdtemp");
+    for (i = 0; i < 3; i++) {
+        tx_snprintf(rc_cache[i], sizeof rc_cache[i], "%s/cache-%d", rc_work, i);
+        tx_snprintf(rc_env[i], sizeof rc_env[i], "UNISACC_CACHE_DIR=%s", rc_cache[i]);
+        tx_snprintf(rc_dp[i], sizeof rc_dp[i], "DEV_PRODUCT_CACHE=%s", rc_cache[i]);
+        if (sy_mkdir_all(rc_cache[i], 0700)) rc_die("mkdir cache");
+    }
+    tx_snprintf(l1, sizeof l1, "%s/cx", rc_root); tx_snprintf(l2, sizeof l2, "%s/cx", rc_work);
+    if (symlink(l1, l2)) rc_die("symlink cx");
+    tx_snprintf(l1, sizeof l1, "%s/ext", rc_root); tx_snprintf(l2, sizeof l2, "%s/ext", rc_work);
+    if (symlink(l1, l2)) rc_die("symlink ext");
+    tx_snprintf(p, sizeof p, "%s/cxroot.tsv", rc_work);
+    rc_put(p, "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\nR\tdriver\tcx/driver\nR\tsysx\text/sysx\nR\tfxm\tfxm\n");
+    tx_snprintf(l2, sizeof l2, "%s/fxm", rc_work);
+    if (sy_mkdir_all(l2, 0700)) rc_die("mkdir fxm");
+    /* local module with the same static names as the root (helper, counter, last), large enough to be chunked */
+    { static char m[16384]; long at = 0;
+      at += tx_snprintf(m + at, sizeof m - at, "#pragma cx module twin\nstatic int counter;\nstatic int last;\nstatic int helper(int v) {\n    last = v;\n    return v * 5 + 2;\n}\n");
+      for (i = 0; i < 16; i++) at += tx_snprintf(m + at, sizeof m - at, "static int g%d(int v) {\n    int t = v + %d;\n    counter += 2;\n    return helper(t) + %d;\n}\n", i, i, i * 3);
+      at += tx_snprintf(m + at, sizeof m - at, "int twin_sum(int v) {\n    int s = 0;\n");
+      for (i = 0; i < 16; i++) at += tx_snprintf(m + at, sizeof m - at, "    s += g%d(v);\n", i);
+      at += tx_snprintf(m + at, sizeof m - at, "    return s + counter * 1000 + last;\n}\n");
+      tx_snprintf(p, sizeof p, "%s/fxm/twin.cx", rc_work); rc_put(p, m); }
+    tx_snprintf(p, sizeof p, "%s/fxh.h", rc_work);
+    rc_put(p, "static int fxh_seen;\n");
+
+    /* base */
+    rc_path(p, sizeof p, "base");
+    /* lazy: the first compile of the root is whole (a marker for its skeleton is left), no chunk object yet */
+    rc_put(p, rc_build("base", 0, 0, 0, 21, 0, 0, 0, 0, 7));
+    t = rc_run(p, 0, 0, 1, &a);
+    tx_snprintf(det, sizeof det, "chunk_lazy=%d chunks_lines=%d split_done=%d rc=%d", rc_tr(&a, "chunk-lazy", "base.cx"), rc_tr(&a, "chunks", "base.cx"), rc_split_done(&a), a.rc);
+    rc_note(!t && a.rc == 21 && rc_tr(&a, "chunk-lazy", "base.cx") == 1 && rc_tr(&a, "chunks", "base.cx") == 0 && rc_split_done(&a), "base.lazy-first", det);
+    np_free(&a);
+    rc_put(p, rc_build("base", 0, 0, 0, 21, 0, 0, 0, 0, 0));
+    t = rc_run(p, 0, 0, 0, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d(want 21) out=%ld/%ld err=%ld/%ld", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn);
+    rc_note(!t && a.rc == 21 && rc_same(&a, &b, 1), "base.eq", det);
+    rc_note(!t && rc_count(a.err, (long)a.errn, "RUN_SPLIT_TRACE") == 0, "trace.off", det);
+    np_free(&a);
+    rc_put(p, rc_build("base", 0, 0, 0, 21, 0, 0, 0, 0, 1));
+    t = rc_run(p, 0, 0, 1, &a);
+    nch = rc_trn(&a, "chunks", "base.cx");
+    tx_snprintf(det, sizeof det, "chunks_lines=%d nch=%ld chunk_whole=%d chunk_compiled=%d rc=%d", rc_tr(&a, "chunks", "base.cx"), nch, rc_tr(&a, "chunk-whole", "base.cx"), rc_tr(&a, "chunk-compiled", "base.cx"), a.rc);
+    rc_note(!t && a.rc == 21 && rc_tr(&a, "chunks", "base.cx") == 1 && nch >= 3 && rc_tr(&a, "chunk-whole", "base.cx") == 0 && rc_tr(&a, "chunk-compiled", "base.cx") == 0 && rc_same(&a, &b, 0) && rc_split_done(&a), "base.active", det);
+    np_free(&a);
+    rc_put(p, rc_build("base", 0, 0, 0, 21, 0, 0, 0, 0, 2));
+    t = rc_run(p, 1, 0, 1, &a);
+    tx_snprintf(det, sizeof det, "chunk_lines=%d rc=%d", rc_count(a.err, (long)a.errn, "RUN_SPLIT_TRACE\tchunk"), a.rc);
+    rc_note(!t && a.rc == 21 && rc_count(a.err, (long)a.errn, "RUN_SPLIT_TRACE\tchunk") == 0 && rc_same(&a, &b, 0), "base.default-off", det);
+    np_free(&a); np_free(&b);
+    /* one constant in one function */
+    rc_put(p, rc_build("base", 0, 0, 0, 22, 0, 0, 0, 0, 0));
+    t = rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "chunk_compiled=%ld rc=%d/%d out=%ld/%ld", rc_trn(&a, "chunk-compiled", "base.cx"), a.rc, b.rc, (long)a.outn, (long)b.outn);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_trn(&a, "chunk-compiled", "base.cx") == 1, "base.edit-one", det);
+    np_free(&a); np_free(&b);
+    /* a type every chunk sees */
+    rc_put(p, rc_build("base", 0, 0, 0, 22, 0, 1, 0, 0, 0));
+    t = rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "chunk_lazy=%d chunks_lines=%d rc=%d/%d", rc_tr(&a, "chunk-lazy", "base.cx"), rc_tr(&a, "chunks", "base.cx"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_tr(&a, "chunk-lazy", "base.cx") == 1 && rc_tr(&a, "chunks", "base.cx") == 0 && rc_tr(&a, "chunk-compiled", "base.cx") == 0, "base.edit-type", det);
+    np_free(&a); np_free(&b);
+    /* the second compile under the new skeleton chunks it: every chunk compiled */
+    rc_put(p, rc_build("base", 0, 0, 0, 22, 0, 1, 0, 0, 5));
+    t = rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "chunk_compiled=%ld chunks=%ld rc=%d/%d", rc_trn(&a, "chunk-compiled", "base.cx"), rc_trn(&a, "chunks", "base.cx"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_trn(&a, "chunks", "base.cx") >= 3 && rc_trn(&a, "chunk-compiled", "base.cx") == rc_trn(&a, "chunks", "base.cx") && rc_split_done(&a), "base.edit-type-second", det);
+    np_free(&a); np_free(&b);
+    /* lines moved, nothing else */
+    rc_put(p, rc_build("base", 0, 0, 0, 22, 3, 1, 0, 0, 0));
+    t = rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "chunk_compiled_lines=%d chunks_lines=%d rc=%d/%d", rc_tr(&a, "chunk-compiled", "base.cx"), rc_tr(&a, "chunks", "base.cx"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_tr(&a, "chunk-compiled", "base.cx") == 0 && rc_tr(&a, "chunks", "base.cx") == 1, "base.line-shift", det);
+    np_free(&a); np_free(&b);
+    /* a function added that nothing names: its chunk only; then main calls it: the chunk of main only */
+    rc_put(p, rc_build("base", 0, "static int extra_fn(int v) {\n    return v + 5;\n}\n", 0, 22, 3, 1, 0, 0, 0));
+    t = rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "chunk_compiled=%ld(want 1) chunks=%ld chunk_lazy=%d rc=%d/%d", rc_trn(&a, "chunk-compiled", "base.cx"), rc_trn(&a, "chunks", "base.cx"), rc_tr(&a, "chunk-lazy", "base.cx"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_trn(&a, "chunk-compiled", "base.cx") == 1 && rc_tr(&a, "chunk-lazy", "base.cx") == 0 && rc_split_done(&a), "base.add-fn", det);
+    np_free(&a); np_free(&b);
+    rc_put(p, rc_build("base", 0, "static int extra_fn(int v) {\n    return v + 5;\n}\n", 0, 22, 3, 1, 0, "extra_fn(4)", 0));
+    t = rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "chunk_compiled=%ld(want 1) chunks=%ld rc=%d/%d", rc_trn(&a, "chunk-compiled", "base.cx"), rc_trn(&a, "chunks", "base.cx"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_trn(&a, "chunk-compiled", "base.cx") == 1 && rc_split_done(&a), "base.add-fn-called", det);
+    np_free(&a); np_free(&b);
+    rc_put(p, rc_build("base", 0, 0, 0, 22, 3, 1, 0, 0, 9));     /* the trailing comment: a new program text */
+    t = rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "chunk_compiled_lines=%d chunks_lines=%d rc=%d/%d", rc_tr(&a, "chunk-compiled", "base.cx"), rc_tr(&a, "chunks", "base.cx"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_tr(&a, "chunk-compiled", "base.cx") == 0 && rc_tr(&a, "chunks", "base.cx") == 1 && rc_split_done(&a), "base.remove-fn", det);
+    np_free(&a); np_free(&b);
+    /* a preprocessor line inside a function body: the slower key form, same program */
+    /* (a new skeleton: whole on the first compile, chunked on this second one) */
+    rc_put(p, rc_build("base", 0, 0, "#define RC_BODY_Q 3\n    t += RC_BODY_Q;\n", 22, 3, 1, 0, 0, 4));
+    t = rc_run(p, 0, 0, 0, &a);
+    np_free(&a);
+    rc_put(p, rc_build("base", 0, 0, "#define RC_BODY_Q 3\n    t += RC_BODY_Q;\n", 22, 3, 1, 0, 0, 0));
+    t |= rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "chunk_compiled=%ld chunks=%ld rc=%d/%d", rc_trn(&a, "chunk-compiled", "base.cx"), rc_trn(&a, "chunks", "base.cx"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_trn(&a, "chunk-compiled", "base.cx") >= 3 && rc_tr(&a, "chunks", "base.cx") == 1 && rc_split_done(&a), "base.body-pp", det);
+    np_free(&a); np_free(&b);
+    /* a diagnostic after the shift */
+    { char nd[64]; int ln;
+      rc_put(p, rc_build("base", 0, 0, "    undeclared_q = 1;\n", 22, 3, 1, 0, 0, 0));
+      ln = rc_line_of(rc_src, "    undeclared_q = 1;");
+      tx_snprintf(nd, sizeof nd, "base.cx:%d:", ln);
+      t = rc_run(p, 0, 0, 0, &a) | rc_run(p, 1, 0, 0, &b);
+      tx_snprintf(det, sizeof det, "rc=%d/%d err=%ld/%ld at_line_%d=%d errors=%d", a.rc, b.rc, (long)a.errn, (long)b.errn, ln, rc_count(a.err, (long)a.errn, nd), rc_count(a.err, (long)a.errn, "error:"));
+      rc_note(!t && a.rc != 0 && rc_same(&a, &b, 1) && rc_count(a.err, (long)a.errn, nd) == 1 && rc_count(a.err, (long)a.errn, "error:") == 1, "base.diag-line", det);
+      np_free(&a); np_free(&b); }
+
+    /* two units with the same static names */
+    rc_path(p, sizeof p, "pair");
+    rc_put(p, rc_build("pair", "#pragma cx use fxm.twin\n", 0, 0, 21, 0, 0, 0, "twin_sum(3) + twin_sum(4)", 0));
+    t = rc_run(p, 0, 0, 0, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d(want 21) out=%ld/%ld err=%ld/%ld", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn);
+    rc_note(!t && a.rc == 21 && rc_same(&a, &b, 1), "pair.eq", det);
+    /* the module compiled whole on the first run and is unchanged: a trailing comment makes this its second
+       compile under the same skeleton, so both units are chunked now */
+    { char tp[4400]; unsigned char *tb = 0; int64_t tn = 0; static char t2[16500];
+      tx_snprintf(tp, sizeof tp, "%s/fxm/twin.cx", rc_work);
+      if (sy_read_file(tp, &tb, &tn, 16000) || !tb) rc_die("reread twin");
+      mm_copy(t2, sizeof t2, tb, (size_t)tn); tx_snprintf(t2 + tn, sizeof t2 - tn, "/* second */\n");
+      mm_free(tb); rc_put(tp, t2); }
+    rc_put(p, rc_build("pair", "#pragma cx use fxm.twin\n", 0, 0, 21, 0, 0, 0, "twin_sum(3) + twin_sum(4)", 1));
+    t = rc_run(p, 0, 0, 1, &c);
+    tx_snprintf(det, sizeof det, "chunks pair.cx=%d twin.cx=%d split_done=%d why_lines=%d rc=%d", rc_tr(&c, "chunks", "pair.cx"), rc_tr(&c, "chunks", "twin.cx"), rc_split_done(&c), rc_count(c.err, (long)c.errn, "RUN_SPLIT_WHY"), c.rc);
+    rc_note(!t && rc_same(&c, &b, 0) && rc_tr(&c, "chunks", "pair.cx") == 1 && rc_tr(&c, "chunks", "twin.cx") == 1 && rc_split_done(&c), "pair.active", det);
+    np_free(&a); np_free(&b); np_free(&c);
+    /* the compile pool: every chunk of both units recompiled (a typedef field), two sessions at most with JOBS=2 */
+    rc_put(p, rc_build("pair", rc_pair_uses, 0, 0, 21, 0, 1, 0, "twin_sum(3) + twin_sum(4)", 0));
+    t = rc_run(p, 0, 0, 0, &a);                       /* first compile under the new skeleton: whole */
+    np_free(&a);
+    rc_put(p, rc_build("pair", rc_pair_uses, 0, 0, 21, 0, 1, 0, "twin_sum(3) + twin_sum(4)", 3));
+    rc_extra = "UNISACC_RUN_SPLIT_JOBS=2";
+    t |= rc_run(p, 0, 0, 1, &a);
+    rc_extra = 0;
+    t |= rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want 2) chunk_compiled pair.cx=%ld rc=%d/%d", rc_trn(&a, "pool-jobs", "-"), rc_trn(&a, "pool-peak", "-"), rc_trn(&a, "chunk-compiled", "pair.cx"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_trn(&a, "pool-jobs", "-") >= 3 && rc_trn(&a, "pool-peak", "-") == 2 && rc_trn(&a, "chunk-compiled", "pair.cx") == rc_trn(&a, "chunks", "pair.cx") && rc_split_done(&a), "pool.cap", det);
+    np_free(&a); np_free(&b);
+    rc_put(p, rc_build("pair", rc_pair_uses, 0, 0, 25, 0, 1, 0, "twin_sum(3) + twin_sum(5)", 0));
+    t = rc_run(p, 0, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+    tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want 1..8) rc=%d/%d", rc_trn(&a, "pool-jobs", "-"), rc_trn(&a, "pool-peak", "-"), a.rc, b.rc);
+    rc_note(!t && rc_same(&a, &b, 0) && rc_trn(&a, "pool-jobs", "-") >= 1 && rc_trn(&a, "pool-peak", "-") >= 1 && rc_trn(&a, "pool-peak", "-") <= 8, "pool.default-cap", det);
+    np_free(&a); np_free(&b);
+
+    /* warning options keep the run off the split route: same bytes as the whole-program route */
+    rc_path(p, sizeof p, "warn");
+    rc_put(p, rc_build("warn", 0, 0, 0, 21, 0, 0, 1, 0, 0));
+    t = rc_run(p, 0, "-Wall", 0, &a) | rc_run(p, 2, "-Wall", 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d err=%ld/%ld unused=%d/%d", a.rc, b.rc, (long)a.errn, (long)b.errn, rc_count(a.err, (long)a.errn, "unused variable"), rc_count(b.err, (long)b.errn, "unused variable"));
+    rc_note(!t && a.rc == 21 && rc_same(&a, &b, 1) && rc_count(a.err, (long)a.errn, "unused variable") == 1, "warn.flag-eq", det);
+    np_free(&a); np_free(&b);
+
+    /* a static local in a spread function has one instance whichever chunk calls the function */
+    rc_path(p, sizeof p, "localstatic");
+    rc_put(p, rc_build("localstatic", 0, 0, "    { static int hits; hits += 1; t += hits * 100; }\n", 21, 0, 0, 0, "f9(1) + f9(2)", 0));
+    t = rc_run(p, 0, 0, 0, &a) | rc_run(p, 2, 0, 0, &b);
+    rc_put(p, rc_build("localstatic", 0, 0, "    { static int hits; hits += 1; t += hits * 100; }\n", 21, 0, 0, 0, "f9(1) + f9(2)", 1));
+    t |= rc_run(p, 0, 0, 1, &c);
+    tx_snprintf(det, sizeof det, "rc=%d/%d out=%ld/%ld err=%ld/%ld chunks_lines=%d", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn, rc_tr(&c, "chunks", "localstatic.cx"));
+    rc_note(!t && a.rc == 21 && rc_same(&a, &b, 1) && rc_same(&c, &b, 0) && rc_tr(&c, "chunks", "localstatic.cx") == 1 && rc_split_done(&c), "localstatic.eq", det);
+    np_free(&a); np_free(&b); np_free(&c);
+
+    rc_whole("kr", 0, "static int kr(a) int a; { return a + 4; }\n", "kr(2)");
+    rc_whole("macrodef", 0, "#define DEFN(n, v) static int n(void) { return v; }\nDEFN(md, 7)\n", "md()");
+    rc_whole("inline-static", 0, "static inline int ctr(void) { static int c; c += 1; return c; }\n", "ctr() + ctr()");
+    rc_whole("tentative", 0, "int tent;\n", "tent");
+    rc_whole("include", "#include \"fxh.h\"\n", 0, "fxh_seen");
+    rc_unit();
+
+    /* always-on link shortcuts, split route without chunks */
+    { int reused = 0, linked = 0, m, step, clob = 0; static const char *nm[4] = { "memo.cold", "memo.hit", "memo.stale", "memo.rehit" }; static const int want[4] = { 0, 1, 0, 1 };
+      rc_path(p, sizeof p, "memo");
+      for (step = 0; step < 4; step++) {
+          if (step == 2) clob = rc_clobber_memo();
+          rc_put(p, rc_build("memo", 0, 0, 0, 30 + step, 0, 0, 0, 0, 0));
+          t = rc_run(p, 1, 0, 1, &a) | rc_run(p, 2, 0, 0, &b);
+          m = (int)rc_trn(&a, "closure-memo", "-");
+          reused += rc_tr(&a, "final-link-reused", "-"); linked += rc_tr(&a, "final-link-linked", "-");
+          tx_snprintf(det, sizeof det, "closure_memo=%d(want %d) rc=%d/%d out=%ld/%ld memo_files_overwritten=%d", m, want[step], a.rc, b.rc, (long)a.outn, (long)b.outn, clob);
+          rc_note(!t && a.rc == 21 && rc_same(&a, &b, 0) && m == want[step] && (step != 2 || clob >= 1), nm[step], det);
+          np_free(&a); np_free(&b);
+      }
+      tx_snprintf(det, sizeof det, "reused=%d linked=%d (four runs)", reused, linked);
+      rc_note(reused == 4 && linked == 0, "final-link.reused", det); }
+
+    printf("CHECK_RUNCHUNK\tpass=%d\tfail=%d\n", rc_pass, rc_fail);
+    return rc_fail ? 1 : 0;
+}

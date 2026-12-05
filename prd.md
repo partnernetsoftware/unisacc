@@ -101,6 +101,8 @@ G2预算夹具的成功行遵循 `tests/run-batch.cx` 标记合同：`CHECK_G2_B
 完整工具索引按内容身份现查:`sh ./unisacc.com tools/devsvc.cx -- tool-index`(与源树一致,热命中约 0.2 秒;本地文件副本不进版本控制,需要时 `derive.cx -- --write --only tool-index`),表索引见 build/table-index.tsv(生成物,`sh ./unisacc.com tools/tool-index.cx -- --write` 重算)。
 
 单工具入口(只留路径与一句话;参数全集看各工具文件头注释,2026-11-24 前的逐工具长说明已逐字迁入 [prd_hist.md](prd_hist.md)「prd.md 第 2 节开头单工具说明」):
+- `tools/check-e3-linear.cx --`:e3 推理步数随顶层定义数线性(已消费的构造/析构属性记录不再逐定义重扫);800 对 3200 个单行函数,.cx 与 .c 两种输入,按确定的步数比判定,不看计时。
+- `tools/check-prelude-scan-cond.cx --`:隐式序言按需扫描(`exec/pp/autoinc-byte.tsv` 与 `ftrim-libc-byte.tsv`)跳过 `#if 0` 死块,根源码、嵌套与引入用户头中死块里的库函数名不再拉入库体,活代码仍拉入;按输出字节对比。
 - `tools/check-span-compile.cx -- ROOT APE NEW_OUT TARGET PART`:整链跨目标预编,按目标与四个分片实编正式整链根列表闭包的每个单元,四片覆盖完整闭包。
 - `tools/check-diag-contract.cx`(`--selftest`、`--live`、`--table P`、`--mutate ...`):按 `tests/diag-contract.tsv` 与 `tests/diagfx/` 夹具用已装产品真编,状态 PASS 或带到期版本的 KNOWN-GAP。
 - `tools/gen-header-idents.cx -- --write|--check|--count`:生成与核对 `build/header-idents.tsv`;检查 `tools/check-gen-header-idents.cx`(批次 header-idents)。
@@ -334,6 +336,8 @@ T1合同登记（登记不等于通过）：`generator-location`批次自建真�
 | cx 包稳定性判据求值（docs/cx/stability.md S1 至 S13;稳定不靠人判,由本工具求值） | `sh ./unisacc.com tools/stable-eval.cx [-- ROOT [PKG...]]`；检查 `tools/check-stable-eval.cx`（批次 `stable-eval`） | v0 只读表求 S2 S4 S10 S13,其余判据缺列或缺证据一律 UNKNOWN 不记 ok,STABLE-READY 要 13 条全 ok,v0 下不会出现;`std-surface` v2 加列后补 S3 S5 S6 S11 |
 | cx 包稳定缺口清单（stable-eval 的 S2/S4/S10/S13 失败落到具体行） | `sh ./unisacc.com tools/stable-gaps.cx [-- ROOT [PKG...]]`；检查 `tools/check-stable-gaps.cx`（批次 `stable-gaps`） | 只读;输出 `GAP pkg 条款 行名 动作`,末行 `STABLE_GAPS total= s2= s4= s10= s13=`;全树实测 228/115/71/23/19 |
 | 检查的冷编译耗时与 use 闭包量表（0.0.57 T57 方案 B） | `sh ./unisacc.com tools/coldcompile.cx -- OUT.tsv SCRATCH FILE...`；`-- --plan-only FILE...` 只出闭包；数据 `archive/plans/check-coldcompile.tsv`；检查 `tools/check-coldcompile.cx`（批次 `coldcompile`） | 逐文件串行：全新 TMPDIR 下 `PRODUCT FILE -o IMAGE` 的墙钟（tools/bound 40，只编不跑），另记单元数、闭包字节、起测时 load1 与 use 列表。是测量不是测试结论；耗时随机器负载变，跨行比较要看 load1。 |
+| 冷/改/热同场对照量尺(v0.1.20 U1) | `cx tools/runbench.cx -- run --prog F.cx --n N --work DIR --raw RAW --arm NAME,PRODUCT,CONTAINER` / `-- claim --raw RAW --ref A --cand B`;检查 `tools/check-runbench.cx`(批 `runbench`) | 原始行带产品、容器、源身份;按名拒绝陈旧、缺行、输出不一致、超门;测量不是测试结论。 |
+| 函数分组切分器(v0.1.20,实验,默认关闭,不接入 -run) | `cx tools/fnsplit.cx -- build CFG` / `split` / `closure TREE UNIT`;检查 `tools/check-fnsplit.cx`(批 check-fnsplit)、`tools/check-modres.cx`(批 check-modres);手动证据 `tools/fnfuzz.cx`、`fnobjcmp.cx`、`fnmutate.cx` | 实测冷 6.3 s 对整编 20.8 s,无改动 0.9 s;先跑 `mode fill`(7.8 s 墙钟,占状态锁)后改一函数只编一个单元,端到端 1.6-1.8 s(未 fill 1.8-2.8 s)。改行 1.5 s 门线仍未达,故默认关闭。常驻预热编译器已否决:单元 0.93 s 中 use 前奏连装载仅 0.40 s,跳过后仍约 0.53 s。 |
 独立流材料：`tools/isolated-streams-material.cx ROOT NEW_OUT COMPILER` 复制当前候选的八个单模型包及资源，共用 `tools/isolated-stream.cx` 通用执行基座，COMPILER 必须是 ROOT 的候选；`tools/check-isolated-stream.cx ROOT MATERIAL NEW_OUT` 检查脱离产品运行和结构拒绝。准备只记 PREPARED；同候选模型字节与 E2 行为分别由 stream-model-identity、e2-input-binding 批次实跑核对。
 - 材料消费者事实查询:tools/cxlib/materialconsumers.cx 的 mc_load/mc_id 按正式批次声明枚举消费者,tools/check-materialconsumers.cx 检查重载、所有权边界和家族名精确匹配;libneed 夜测逐项核完整拒绝集合。
 

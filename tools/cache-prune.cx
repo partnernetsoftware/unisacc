@@ -1,6 +1,7 @@
 /* tools/cache-prune.cx -- safe, dry-run-by-default pruner for ~/.cache/unisacc/{prerun,chains}.
  *
  *   cx tools/cache-prune.cx -- [--dry-run|--execute] [--cache-root DIR] [--repo DIR] [--min-age-s N]
+ *                           [--file-age-s N]
  *
  * Safety invariants (all must hold before a directory is pruned):
  *   (1) directory name maps to a version V that is published (listed in build/version-seq.tsv as 已公开);
@@ -11,7 +12,13 @@
  *
  * Output:
  *   PRUNE <path> <MB>
+ *   PRUNE_FILE <path> <bytes>
+ *   CACHE_PRUNE_FILES freed_kb=<n> removed=<n> kept=<n>
  *   CACHE_PRUNE freed_mb=<n> kept=<n>
+ *
+ * Files (table g_files): <cache-root>/unitobj/{*.uo,*.cks,*.usd} and <cache-root>/e3cache/*.srcrec are removed one by
+ * one when their mtime is --file-age-s (default 604800 = 7 days) or more ago; a later run writes them again.
+ * The directory rules above do not apply to them, and the last line keeps its form.
  */
 #pragma cx use fsx.fs
 #pragma cx use sys.env
@@ -194,11 +201,50 @@ static void scan_sub(const char *cache_root, const char *sub, const char *repo,
     sy_dir_close(&d);
 }
 
+/* Cache files pruned one by one, by age: SUB is a directory under the cache root, SUFFIX the file name ending.
+   These are run-cache files any later run writes again when it needs them (unit and chunk objects, the
+   chunk-skeleton markers and dependency-scan records of the split route, the source records of the run-cache key). Add a row for a new
+   kind of such file; nothing else in SUB is touched. */
+static const char *const g_files[][2] = {
+    {"unitobj", ".uo"},
+    {"unitobj", ".cks"},
+    {"unitobj", ".usd"},
+    {"e3cache", ".srcrec"},
+};
+
+static int ends_with(const char *nm, const char *suffix) {
+    long n = tx_len(nm, 4096), k = tx_len(suffix, 64);
+    return k > 0 && n > k && mm_same(nm + n - k, suffix, k);
+}
+
+/* regular files (not links) named *SUFFIX directly in <cache_root>/SUB whose mtime is FILE_AGE_S or more ago */
+static void scan_files(const char *cache_root, const char *sub, const char *suffix, int execute,
+                       long file_age_s, long now_s, long *freed_bytes, int *removed, int *kept) {
+    char base[1200];
+    sy_dir_t d;
+    if (fsx_join(base, sizeof base, cache_root, sub) < 0) return;
+    if (sy_dir_open(&d, base) < 0) return;
+    while (sy_dir_next(&d) == 1) {
+        char full[1600];
+        sy_stat_t st;
+        if (!ends_with(d.name, suffix)) continue;
+        if (fsx_join(full, sizeof full, base, d.name) < 0) continue;
+        if (sy_lstat(full, &st) < 0 || st.kind != 'f') continue;
+        if (now_s - (long)st.mtime < file_age_s) { (*kept)++; continue; }
+        printf("PRUNE_FILE %s %ld\n", full, (long)st.size);
+        *freed_bytes += (long)st.size;
+        (*removed)++;
+        if (execute) (void)sy_unlink(full);
+    }
+    sy_dir_close(&d);
+}
+
 int main(int argc, char **argv) {
     int execute = 0;
     const char *cache_root = 0;
     const char *repo = ".";
     long min_age_s = 86400;
+    long file_age_s = 604800;
     int a;
     for (a = 1; a < argc; a++) {
         if (tx_eqz(argv[a], "--dry-run")) execute = 0;
@@ -210,8 +256,13 @@ int main(int argc, char **argv) {
             long v = 0;
             while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
             min_age_s = v;
+        } else if (tx_eqz(argv[a], "--file-age-s") && a + 1 < argc) {
+            const char *s = argv[++a];
+            long v = 0;
+            while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+            file_age_s = v;
         } else {
-            fprintf(stderr, "cache-prune: usage: [--dry-run|--execute] [--cache-root DIR] [--repo DIR] [--min-age-s N]\n");
+            fprintf(stderr, "cache-prune: usage: [--dry-run|--execute] [--cache-root DIR] [--repo DIR] [--min-age-s N] [--file-age-s N]\n");
             return 2;
         }
     }
@@ -232,6 +283,14 @@ int main(int argc, char **argv) {
     int kept = 0;
     scan_sub(cache_root, "prerun", repo, execute, min_age_s, now_s, &freed_mb, &kept);
     scan_sub(cache_root, "chains", repo, execute, min_age_s, now_s, &freed_mb, &kept);
+    {
+        long freed_bytes = 0;
+        int removed = 0, kept_files = 0;
+        unsigned long r;
+        for (r = 0; r < sizeof g_files / sizeof g_files[0]; r++)
+            scan_files(cache_root, g_files[r][0], g_files[r][1], execute, file_age_s, now_s, &freed_bytes, &removed, &kept_files);
+        printf("CACHE_PRUNE_FILES freed_kb=%ld removed=%d kept=%d\n", freed_bytes / 1024, removed, kept_files);
+    }
     printf("CACHE_PRUNE freed_mb=%ld kept=%d\n", freed_mb, kept);
     return 0;
 }

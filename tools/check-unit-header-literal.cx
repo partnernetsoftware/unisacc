@@ -1,0 +1,78 @@
+/* tools/check-unit-header-literal.cx -- the unit-mode header pattern must equal the startup HEADER.
+ *   sh ./unisacc.com tools/check-unit-header-literal.cx -- --check ROOT
+ *   sh ./unisacc.com tools/check-unit-header-literal.cx -- --write ROOT
+ * exec/parse2/gen2-actions-manifest.tsv carries header_json, the startup header as OUT actions; unitmode
+ * split-at uses it to find the header emission and replace it by `.unit 2`.  When it differs from HEADER in
+ * exec/facts/parse-constants.tsv the pattern matches nothing, silently, and every -c -funit tape starts
+ * with the whole program header (tapecheck: malformed record header).  --check: exit 0 equal, 1 differs.
+ * --write regenerates the literal from HEADER.  Exit 2 usage or I/O.
+ * Output: UNIT_HEADER_LITERAL<TAB>same|differ|wrote<TAB>header_bytes=N<TAB>literal_chars_before=A<TAB>literal_chars_expected=B */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static long uh_find(const unsigned char *b, long n, const char *pat, long from, int *count) {
+    long pn = tx_len(pat, 4096), i, at = -1;
+    for (i = from; i + pn <= n; i++) if (!tx_cmp((const char *)b + i, pn, pat, pn)) { if (at < 0) at = i; if (count) *count = *count + 1; else break; }
+    return at;
+}
+
+int main(int argc, char **argv) {
+    static char path[4400], hdr[8192], lit[131072];
+    unsigned char *c = 0, *m = 0;
+    int64_t cn = 0, mn = 0;
+    long i, hn = 0, ln = 0, at, end, a0, oldn;
+    int write, cnt = 0, same;
+    if (argc > 3) return 2;
+    write = argc > 1 && tx_eqz(argv[1], "--write");
+    if (!write && argc > 1 && !tx_eqz(argv[1], "--check")) return 2;
+    if (cx_fmt(path, sizeof path, "%s/exec/facts/parse-constants.tsv", argc == 3 ? argv[2] : ".")) return 2;
+    if (sy_read_file(path, &c, &cn, 1 << 22) || !c) { sy_eprintf("check-unit-header-literal: read %s\n", path); return 2; }
+    at = -1;
+    for (i = 0; i + 8 <= cn; i++) if ((i == 0 || c[i - 1] == '\n') && !tx_cmp((const char *)c + i, 8, "HEADER\t\"", 8)) { at = i + 8; cnt++; }
+    if (cnt != 1) { sy_eprintf("check-unit-header-literal: HEADER rows=%d\n", cnt); return 2; }
+    for (i = at; i < cn && c[i] != '"' && c[i] != '\n'; i++) {
+        unsigned char ch = c[i];
+        if (ch == '\\') {
+            if (i + 1 >= cn) return 2;
+            i++;
+            ch = c[i] == 'n' ? '\n' : c[i] == 't' ? '\t' : c[i];
+        }
+        if (hn + 1 >= (long)sizeof hdr) return 2;
+        hdr[hn++] = (char)ch;
+    }
+    if (i >= cn || c[i] != '"' || !hn) { sy_eprintf("check-unit-header-literal: HEADER not a closed string\n"); return 2; }
+    for (i = 0; i < hn; i++) {
+        char one[40];
+        long k, on;
+        if (cx_fmt(one, sizeof one, "%s[\\\"OUT\\\", %d]", i ? ", " : "", (int)(unsigned char)hdr[i])) return 2;
+        on = tx_len(one, sizeof one);
+        if (ln + on >= (long)sizeof lit) return 2;
+        for (k = 0; k < on; k++) lit[ln++] = one[k];
+    }
+    if (cx_fmt(path, sizeof path, "%s/exec/parse2/gen2-actions-manifest.tsv", argc == 3 ? argv[2] : ".")) return 2;
+    if (sy_read_file(path, &m, &mn, 1 << 24) || !m) { sy_eprintf("check-unit-header-literal: read %s\n", path); return 2; }
+    cnt = 0;
+    at = uh_find(m, mn, "\"header_json\":\"@str:[", 0, &cnt);
+    if (cnt != 1) { sy_eprintf("check-unit-header-literal: header_json literals=%d\n", cnt); return 2; }
+    a0 = at + 21;
+    end = uh_find(m, mn, "]\"}}", a0, 0);
+    if (end < 0) { sy_eprintf("check-unit-header-literal: literal not closed\n"); return 2; }
+    oldn = end - a0;
+    same = oldn == ln && !tx_cmp((const char *)m + a0, oldn, lit, ln);
+    if (!same && write) {
+        char *o = (char *)mm_alloc(mn + ln + 1);
+        long k = 0;
+        if (!o) return 2;
+        for (i = 0; i < a0; i++) o[k++] = (char)m[i];
+        for (i = 0; i < ln; i++) o[k++] = lit[i];
+        for (i = end; i < mn; i++) o[k++] = (char)m[i];
+        if (sy_write_file(path, o, k, 0644)) { sy_eprintf("check-unit-header-literal: write %s\n", path); return 2; }
+    }
+    sy_printf("UNIT_HEADER_LITERAL\t%s\theader_bytes=%d\tliteral_chars_before=%d\tliteral_chars_expected=%d\n", same ? "same" : write ? "wrote" : "differ", (int)hn, (int)oldn, (int)ln);
+    if (!write) sy_printf("%s\tHEADER_LITERAL\n", same ? "PASS" : "FAIL");
+    if (!write) sy_printf("CHECK_UNIT_HEADER_LITERAL\tpass=%d\tfail=%d\n", same ? 1 : 0, same ? 0 : 1);
+    return same || write ? 0 : 1;
+}

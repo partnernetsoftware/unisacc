@@ -13,9 +13,34 @@ typedef struct UnisaModel {
     int *smode,*rowc,**rowk,**rown,**rowq; int *nlo,*nhi,*bn,*bq,*rets; unsigned char **retok;
     void *packed;
 } CxModel;
+/* Bytes from a layout image block start to its str table: magic, total, model_size, tabsum, CxModel. */
+unsigned long cxml_image_head(void) { return 32 + sizeof(CxModel); }
+/* Set by model_decode before it adopts a mapped image (loaded 3); this module stays free of
+   sys.mem so host C fixtures can link it alone. */
+static int (*cxml_unmap)(void *p, long n);
+/* File header bytes before a mapped image block; must equal mc_image_pad() (asserted by
+   tools/check-modelcache-layout.cx). */
+unsigned long cxml_map_pad(void) { return 72; }
+void cxml_set_unmap(int (*unmap)(void *p, long n)) { cxml_unmap = unmap; }
 void cxml_release(CxModel *m, void (*release)(void *)) {
     int mm_fill(void *dst, long dcap, int byte, long n);
     if(!m || !release) return;
+    /* loaded == 3: the same image layout inside a private file mapping that starts 72 bytes
+       (mc_image_pad(), file header plus pad) before the block; the block header's second word is
+       the image length. Release unmaps the whole file mapping. */
+    if(m->loaded == 3){
+        if(m->str && cxml_unmap){
+            char *base = (char *)m->str - cxml_image_head();
+            unsigned long long total = ((unsigned long long *)base)[1]; /* 64-bit image word */
+            cxml_unmap(base - cxml_map_pad(), (long)(total + cxml_map_pad()));
+        }
+        mm_fill(m, sizeof *m, 0, sizeof *m);
+        return;
+    }
+    /* loaded == 2: borrowed layout image (model_decode). Every array lives in one block whose
+       str table starts right after the image header, so the block base is derived, not stored;
+       the struct keeps its ABI (host mirrors of CxModel stay valid). */
+    if(m->loaded == 2){ if(m->str) release((char *)m->str - cxml_image_head()); mm_fill(m, sizeof *m, 0, sizeof *m); return; }
     if(m->str) for(int i=0;i<m->nstr;i++) release(m->str[i]);
     if(m->rowk) for(int i=0;i<m->ns;i++) release(m->rowk[i]);
     if(m->rown) for(int i=0;i<m->ns;i++) release(m->rown[i]);

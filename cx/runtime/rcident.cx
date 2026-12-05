@@ -84,9 +84,69 @@ int ri_cont_id(const char *path, char hex[65]) {
    (so copying an APE or appending cache/ entries keeps the same identity),
    falling back to stat identity otherwise. */
 int rk_file(const char *path, char hex[65], int *names);
+static int rm_ident(const char *path, char hex[65], long limit);
+int rk_hex(const void *b, long n, char hex[65]);
+
+/* SHA-256 of the container bytes as they are now. The UPI1 pid in the head is a
+   declaration made at pack time and is not trusted here. The whole file is
+   digested, cache/ entries included: that can only cause a miss, never a stale hit.
+   Hot path: the digest is remembered under the stat identity (size, dev, ino,
+   mtime, ctime). It is remembered only for a file whose mtime and ctime are at
+   least two seconds old before the read and unchanged after it, so a later
+   rewrite (same size included) carries a different ctime, which the owner cannot
+   set back. Without dev numbers (Windows) the bytes are read every time. */
+static int ri_pkg_sha(const char *path, char hex[65]) {
+    sy_stat_t st;
+    char id[65];
+    char after[65];
+    char memo[560];
+    char dir[400];
+    char *b;
+    size_t n;
+    long ln;
+    long now;
+    int keep;
+    int i;
+    if (!path || !path[0]) return 1;
+    if (sy_stat(path, &st) || st.kind != 'f' || st.size < 0 || st.size > (1L << 28)) return 1;
+    now = sy_wall_s();
+    keep = st.dev != 0 && !rm_ident(path, id, 0) && !mc_cache_dir(dir, 400);
+    if (keep) {
+        ln = tx_len(dir, 400);
+        keep = ln > 0 && !tx_copy(memo, 560, dir, ln) && !tx_copy(memo + ln, 560 - ln, "/", 1) &&
+               !tx_copy(memo + ln + 1, 560 - ln - 1, id, 64) && !tx_copy(memo + ln + 65, 560 - ln - 65, ".prod", 5);
+    }
+    if (keep) {
+        n = 0;
+        b = cx_read(memo, &n);
+        if (b && n == 64) {
+            i = 0;
+            while (i < 64 && ri_hex_lo(b[i])) {
+                hex[i] = b[i];
+                i = i + 1;
+            }
+            if (i == 64) {
+                hex[64] = 0;
+                mm_free(b);
+                return 0;
+            }
+        }
+        mm_free(b);
+    }
+    n = 0;
+    b = cx_read(path, &n);
+    if (!b || n != (size_t)st.size || rk_hex(b, (long)n, hex)) {
+        mm_free(b);
+        return 1;
+    }
+    mm_free(b);
+    if (keep && !rm_ident(path, after, now) && tx_same(after, 64, id, 64) && cx_write(memo, hex, 64)) sy_unlink(memo);
+    return 0;
+}
+
 int rk_prod(const char *path, char hex[65]) {
     char two[130];
-    if (ri_cont_id(path, two)) return 1;
+    if (ri_pkg_sha(path, two)) return 1;
     /* The marker only chooses how to measure the actual running image. It
        never supplies an identity: a replacement image hashes differently. */
     const char *private_image=sy_env("UNISACC_APE_PRIVATE");
@@ -327,10 +387,136 @@ int rk_pinned(char **have, int n, int seed) {
     return pin_decide(m);
 }
 
-/* HEX: normalized arguments (up to "--"), normalized source paths and source bytes;
+/* Source records (file <cache dir>/<key>.srcrec; the key covers the pin rule version, the current directory and
+   the first source path). One line per source of the program: stat identity, content SHA-256, pin mask, path.
+   rk_sources takes the digest and the mask of a source from its line when the file's stat identity (size, dev,
+   ino, mtime, ctime) is the recorded one and the file is at least two seconds old; every other source is read
+   and hashed. A line is written only for a file that old whose identity is the same before and after the read.
+   The source digest is made of the per-file content digests, so it is the same whether a digest came from a
+   line or from the bytes. UNISACC_RUN_SRCREC=0 turns the records off: every source is read. On a host whose stat
+   has no (dev, ino) (Windows) the records are off by themselves: ctime there is the creation time. */
+static char rs_path[720];
+static char *rs_buf;
+static long rs_n;
+static unsigned char *rs_new;
+static long rs_newn;
+static long rs_newcap;
+static int rs_dirty;
+static int rs_on;
+
+static void rs_begin(const char *first) {
+    unsigned char *k;
+    long kn;
+    long kc;
+    long ln;
+    long fl;
+    char dir[400];
+    char hex[65];
+    const char *e;
+    const char *rule = pin_rule_version();
+    size_t fn = 0;
+    int mc_cache_dir(char *, int);
+    k = 0;
+    kn = 0;
+    kc = 0;
+    rs_on = 0;
+    rs_buf = 0;
+    rs_n = 0;
+    rs_new = 0;
+    rs_newn = 0;
+    rs_newcap = 0;
+    rs_dirty = 0;
+    e = sy_env("UNISACC_RUN_SRCREC");
+    fl = first ? tx_len(first, 4096) : -1;
+    if ((e && tx_eq(e, "0", 8)) || fl <= 0 || ri_cwdn <= 0 || mc_cache_dir(dir, 400)) return;
+    if (ri_app(&k, &kn, &kc, "USR1", 5) || ri_app(&k, &kn, &kc, rule, tx_len(rule, 64) + 1) ||
+        ri_app(&k, &kn, &kc, ri_cwd, (long)ri_cwdn + 1) || ri_app(&k, &kn, &kc, first, fl + 1)) {
+        mm_free(k);
+        return;
+    }
+    cx_sha256_hex(k, (size_t)kn, hex);
+    mm_free(k);
+    ln = tx_len(dir, 400);
+    if (ln <= 0 || tx_copy(rs_path, 720, dir, ln) || tx_copy(rs_path + ln, 720 - ln, "/", 1) ||
+        tx_copy(rs_path + ln + 1, 720 - ln - 1, hex, 64) || tx_copy(rs_path + ln + 65, 720 - ln - 65, ".srcrec", 7)) return;
+    rs_on = 1;
+    rs_buf = cx_read(rs_path, &fn);
+    if (rs_buf && fn >= 5 && fn < (size_t)(1 << 22) && tx_same(rs_buf, 5, "USR1\n", 5) && rs_buf[fn - 1] == '\n') rs_n = (long)fn;
+    else {
+        mm_free(rs_buf);
+        rs_buf = 0;
+    }
+}
+
+/* the recorded content digest and pin mask of PATH when its recorded identity is ID; 0 when found */
+static int rs_get(const char *path, const char *id, char hex[65], int *mask) {
+    long at = 5;
+    long e;
+    long i;
+    long k = tx_len(path, 4096);
+    if (!rs_buf || k <= 0) return 1;
+    while (at < rs_n) {
+        e = at;
+        while (e < rs_n && rs_buf[e] != '\n') e = e + 1;
+        if (e - at == 132 + k && tx_same(rs_buf + at + 132, k, path, k)) {
+            char d = rs_buf[at + 130];
+            if (!tx_same(rs_buf + at, 64, id, 64) || rs_buf[at + 64] != ' ' || rs_buf[at + 129] != ' ' ||
+                d < '0' || d > '7' || rs_buf[at + 131] != ' ') return 1;
+            i = 0;
+            while (i < 64) {
+                char c = rs_buf[at + 65 + i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 1;
+                i = i + 1;
+            }
+            if (tx_copy(hex, 65, rs_buf + at + 65, 64)) return 1;
+            *mask = d - '0';
+            return 0;
+        }
+        at = e + 1;
+    }
+    return 1;
+}
+
+static void rs_add(const char *path, const char *id, const char *hex, int mask) {
+    long k = tx_len(path, 4096);
+    long i = 0;
+    if (!rs_on) return;
+    while (i < k && path[i] != '\n') i = i + 1;
+    if (k <= 0 || i < k || ri_app(&rs_new, &rs_newn, &rs_newcap, id, 64) || ri_app(&rs_new, &rs_newn, &rs_newcap, " ", 1) ||
+        ri_app(&rs_new, &rs_newn, &rs_newcap, hex, 64) || ri_app(&rs_new, &rs_newn, &rs_newcap, " ", 1) ||
+        ri_app(&rs_new, &rs_newn, &rs_newcap, &"01234567"[mask & 7], 1) || ri_app(&rs_new, &rs_newn, &rs_newcap, " ", 1) ||
+        ri_app(&rs_new, &rs_newn, &rs_newcap, path, k) || ri_app(&rs_new, &rs_newn, &rs_newcap, "\n", 1)) rs_on = 0;
+}
+
+/* write the lines of this run when one of them is new; WRITE 0 only releases */
+static void rs_end(int write) {
+    unsigned char *o = 0;
+    long on = 0;
+    long oc = 0;
+    long ln;
+    char id[65];
+    char tmp[800];
+    if (write && rs_on && rs_dirty && rs_new && !ri_app(&o, &on, &oc, "USR1\n", 5) && !ri_app(&o, &on, &oc, rs_new, rs_newn)) {
+        cx_sha256_hex(o, (size_t)on, id);
+        ln = tx_len(rs_path, 720);
+        if (ln > 0 && !tx_copy(tmp, 800, rs_path, ln) && !tx_copy(tmp + ln, 800 - ln, ".", 1) && !tx_copy(tmp + ln + 1, 800 - ln - 1, id, 64)) {
+            if (cx_write(tmp, o, (size_t)on) || sy_rename(tmp, rs_path)) sy_unlink(tmp);
+        }
+    }
+    mm_free(o);
+    mm_free(rs_buf);
+    mm_free(rs_new);
+    rs_buf = 0;
+    rs_new = 0;
+    rs_on = 0;
+}
+
+/* HEX: normalized arguments (up to "--"), normalized source paths, each followed by the SHA-256 (64 hex) of that source;
    each path is tagged R (made relative) or A (verbatim). RAW: the pinned digest
    (current directory, raw arguments, raw paths, then HEX, which already binds the
    bytes). *PIN is the combined path-dependence mask. rk_open must have succeeded. */
+static void rm_srcbody(const char *path, const sy_stat_t *st, const char *body, long bn);
+static int rm_rec_ok(const char *path, long *limit);
 int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[65], char raw[65], int *pin) {
     unsigned char *acc;
     unsigned char *leg;
@@ -389,6 +575,7 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
     }
     /* -D definitions are a virtual file of the unit: their path macro, fragments or pastes count too */
     *pin = *pin | pin_scan_argv(j - 1, argv + 1);
+    rs_begin(nsrc > 0 ? sources[0] : 0);
     j = 0;
     while (j < nsrc) {
         sy_stat_t st;
@@ -397,6 +584,12 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
         long pl;
         char ab[4096];
         const char *s;
+        char fh[65];
+        char fid[65];
+        char fid2[65];
+        int fm = 0;
+        int idok;
+        long lim = 0;
         if (!sources[j]) goto bad;
         pl = tx_len(sources[j], 4096);
         if (pl < 0) goto bad;
@@ -406,19 +599,34 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
         pl = tx_len(s, 4096);
         if (pl < 0) goto bad;
         if (ri_app(&acc, &n, &cap, s[0] == '/' ? "A" : "R", 1) || ri_app(&acc, &n, &cap, s, pl + 1)) goto bad;
-        body = cx_read(sources[j], &bn);
-        if (!body || (long)bn != st.size) {
+        /* no (dev, ino) in the stat (sys.fs: Windows leaves both 0, and its ctime is the creation time, which a
+           rewrite does not move) means no stable identity: such a source is always read, never recorded */
+        idok = (st.dev != 0 || st.ino != 0) && rm_rec_ok(sources[j], &lim) && !rm_ident(sources[j], fid, lim);
+        if (idok && !rs_get(sources[j], fid, fh, &fm)) rs_add(sources[j], fid, fh, fm);
+        else {
+            body = cx_read(sources[j], &bn);
+            if (!body || (long)bn != st.size) {
+                mm_free(body);
+                goto bad;
+            }
+            fm = pin_scan_text(body, (long)bn);
+            rm_srcbody(sources[j], &st, body, (long)bn);
+            if (rk_hex(body, (long)bn, fh)) {
+                mm_free(body);
+                goto bad;
+            }
             mm_free(body);
-            goto bad;
+            /* a line only for a file two seconds old whose identity the read did not move */
+            if (idok && !rm_ident(sources[j], fid2, lim) && tx_same(fid, 64, fid2, 64)) {
+                rs_add(sources[j], fid, fh, fm);
+                rs_dirty = 1;
+            }
         }
-        *pin = *pin | pin_scan_text(body, (long)bn);
-        if (ri_app(&acc, &n, &cap, body, (long)bn)) {
-            mm_free(body);
-            goto bad;
-        }
-        mm_free(body);
+        *pin = *pin | fm;
+        if (ri_app(&acc, &n, &cap, fh, 64)) goto bad;
         j = j + 1;
     }
+    rs_end(1);
     if (rk_hex(acc ? (const void *)acc : (const void *)"", n, hex)) goto bad;
     if (ri_app(&leg, &ln2, &cap2, hex, 64)) goto bad;
     cx_sha256_hex(leg, (size_t)ln2, raw);
@@ -426,6 +634,7 @@ int rk_sources(int argc, char **argv, const char **sources, int nsrc, char hex[6
     mm_free(leg);
     return 0;
 bad:
+    rs_end(0);
     mm_free(acc);
     mm_free(leg);
     return 1;
@@ -442,6 +651,12 @@ bad:
    A memo is written only when every listed file has mtime and ctime at least
    two seconds before the wall clock read taken before the plan started: a later
    rewrite then always carries a different ctime, whatever the clock granularity.
+   A file newer than that (just saved) is listed as C with the full SHA-256 of the very bytes the plan read
+   (hashed in rk_rd, re-read and compared when stored) and is validated by rehashing it on a hit, so a run
+   right after a save does not replan; a same-size edit that keeps the mtime second is a content miss.
+   Exception: a content-addressed interface header ua-cxif-<sha16>.h is listed as H with the full SHA-256 of its
+   bytes (checked against its own name when stored) and is validated by that digest, whatever its age; its stat
+   identity is not used.
    A hit skips the plan and rk_sources. The plan itself is deferred, not dropped:
    the first reader of the plan state (cxm_on_now) runs it, and a result that
    differs from the memo stops the process after removing the memo. */
@@ -465,6 +680,27 @@ static int rm_npaths;
 static const char **rm_srcv;
 
 void rk_bind(int (*rd)(char *, char *, int)) { rm_rd = rd; }
+/* The planner's memo lines (cxm_memo_put, cxm_memo_get), kept as M lines. When the only thing a memo fails on
+   is the identity of the single command-line root, the planner decides from them whether its plan still
+   stands: it does when the root's plan-relevant text (directive lines and everything outside function bodies)
+   is unchanged and no call in the root names a function the root cannot see. Such a hit restores the plan state
+   at once (nothing is deferred), computes the source digests again, and stores the memo again with the root
+   bound to the bytes that were validated. */
+static int (*rm_putf)(char *, int);
+static int (*rm_getf)(char *, int);
+static int rm_proj;       /* this hit rests on the root projection, not on the root's identity */
+static int rm_projbad;    /* rk_sources hashed other root bytes than the ones validated */
+static int rm_srcseen;
+static int rm_rdwant;     /* rk_rd keeps the digest of the bytes it hands out */
+static int rm_rdok;
+static char rm_rdhex[65];
+static long rm_filen;
+static const char rm_nl = 10;
+static void (*rm_armf)(void);
+static int rm_outcome;    /* of rk_plan: 0 planned, 1 memo hit, 2 memo hit by the root projection */
+/* ARM runs before a plan whose lines PUT will be asked for (the planner keeps its warnings for them) */
+void rk_bind_memo(int (*put)(char *, int), int (*get)(char *, int), void (*arm)(void)) { rm_putf = put; rm_getf = get; rm_armf = arm; }
+int rk_plan_state(void) { return rm_outcome; }
 
 /* stat identity of one regular file; LIMIT > 0 refuses a file changed at or after LIMIT - 2 */
 static int rm_ident(const char *path, char hex[65], long limit) {
@@ -512,7 +748,83 @@ int rk_rd(char *path, char *buf, int cap) {
     if (n == -3) {
         if (rm_state == 1) rm_state = 0;
     } else rm_note(n == -1 ? 'A' : 'P', 0, path);
+    if (n >= 0 && rm_state == 1) {
+        /* a file changed within two seconds of the plan cannot be bound by stat identity:
+           keep the digest of the very bytes the plan read (C), validated by content on a hit */
+        sy_stat_t st;
+        char hex[65];
+        if (sy_stat(path, &st) || st.kind != 'f') rm_state = 0;
+        else if ((long)st.ctime + 2 > rm_t0 || (long)st.mtime + 2 > rm_t0) {
+            cx_sha256_hex(buf, (size_t)n, hex);
+            rm_note('C', hex, path);
+        }
+    }
+    if (n >= 0 && rm_rdwant) {
+        cx_sha256_hex(buf, (size_t)n, rm_rdhex);
+        rm_rdok = 1;
+    }
     return n;
+}
+
+static int rm_chash(const char *path, char hex[65]);
+
+/* the read-time digest of PATH noted as a C line in the plan log; 0 when found */
+static int rm_cfind(const char *path, char hex[65]) {
+    long at = 0;
+    long e;
+    long k = tx_len(path, 4096);
+    while (at < rm_logn) {
+        e = at;
+        while (e < rm_logn && rm_log[e] != '\n' && rm_log[e] != 0) e = e + 1;
+        if (rm_log[at] == 'C' && e - at == 2 + 65 + k && tx_same((char *)rm_log + at + 67, k, path, k)) {
+            if (tx_copy(hex, 65, (char *)rm_log + at + 2, 64)) return 1;
+            return 0;
+        }
+        at = e + 1;
+    }
+    return 1;
+}
+
+/* While recording: a source rk_sources hashes into S that is newer than two seconds must carry
+   exactly the bytes the plan read (its C line). Otherwise S could bind content that was changed
+   and changed back between plan and store; the memo is then not written. */
+static void rm_srcbody(const char *path, const sy_stat_t *st, const char *body, long bn) {
+    char want[65];
+    char got[65];
+    sy_stat_t now;
+    if (rm_state == 2 && rm_proj && rm_npaths == 1 && tx_eq(path, rm_paths[0], 4096)) {
+        /* a projection hit stores the memo again: the root bytes hashed into the key must be the bytes validated */
+        cx_sha256_hex(body, (size_t)bn, got);
+        if (!rm_rdok || !tx_same(got, 64, rm_rdhex, 64)) rm_projbad = 1;
+        rm_srcseen = 1;
+        return;
+    }
+    if (rm_state != 1) return;
+    /* stat again after the read: a write that raced the read always leaves a fresh ctime */
+    if (sy_stat(path, &now)) { rm_state = 0; return; }
+    if ((long)st->ctime + 2 <= rm_t0 && (long)st->mtime + 2 <= rm_t0 &&
+        (long)now.ctime + 2 <= rm_t0 && (long)now.mtime + 2 <= rm_t0) return;
+    cx_sha256_hex(body, (size_t)bn, got);
+    if (rm_cfind(path, want) || !tx_same(want, 64, got, 64)) rm_state = 0;
+}
+
+/* May rk_sources take PATH from its source record? Not the root of a projection hit: its bytes are compared
+   with the validated ones (rm_srcbody). LIMIT is the freshness bound for the record: the plan start while a
+   memo is being recorded (a file fresh for the plan is read, so rm_srcbody sees its bytes), else now. */
+static int rm_rec_ok(const char *path, long *limit) {
+    *limit = rm_state == 1 && rm_t0 > 0 ? rm_t0 : sy_wall_s();
+    if (rm_state == 2 && rm_proj && rm_npaths == 1 && tx_eq(path, rm_paths[0], 4096)) return 0;
+    return *limit > 0;
+}
+
+/* bind PATH by stat identity, or by content when it is fresh and its bytes still equal those the plan read */
+static int rm_bind(const char *path, char hex[65], int *tag) {
+    char now[65];
+    *tag = 'P';
+    if (!rm_ident(path, hex, rm_t0)) return 0;
+    if (rm_cfind(path, hex) || rm_chash(path, now) || !tx_same(now, 64, hex, 64)) return 1;
+    *tag = 'C';
+    return 0;
 }
 
 static void rm_canon(const char *path, char hex[65]) {
@@ -526,6 +838,38 @@ static void rm_canon(const char *path, char hex[65]) {
     cx_sha256_hex(c, (size_t)(n > 0 ? n : 0), hex);
 }
 
+
+/* ua-cxif-<16 lower hex>.h, as a whole name or the last path component */
+static int rm_cxif(const char *p) {
+    long n = tx_len(p, 4096);
+    long b;
+    long i;
+    if (n < 26) return 0;
+    b = n;
+    while (b > 0 && p[b - 1] != '/') b = b - 1;
+    if (n - b != 26 || !tx_same(p + b, 8, "ua-cxif-", 8) || !tx_same(p + n - 2, 2, ".h", 2)) return 0;
+    i = 0;
+    while (i < 16) {
+        char c = p[b + 8 + i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+        i = i + 1;
+    }
+    return 1;
+}
+
+/* full SHA-256 of the whole file; 0 when read */
+static int rm_chash(const char *path, char hex[65]) {
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b || n > (size_t)(1 << 24)) {
+        mm_free(b);
+        return 1;
+    }
+    cx_sha256_hex(b, n, hex);
+    mm_free(b);
+    return 0;
+}
+
 int rk_real(const char *path, char *dst, int cap) {
     char hex[65];
     if (rm_state == 1 && path && path[0]) {
@@ -533,6 +877,21 @@ int rk_real(const char *path, char *dst, int cap) {
         rm_note('R', hex, path);
     }
     return sy_realpath(path, dst, cap);
+}
+
+static int rm_isroot(const char *path) { return rm_getf && rm_npaths == 1 && tx_eq(path, rm_paths[0], 4096); }
+
+/* the memo holds but for the root's identity: 0 when the planner accepts the root as it is now */
+static int rm_projhit(unsigned char *blob, long n) {
+    int r;
+    if (!blob || !rm_getf || n <= 0 || n > (1L << 20)) return 1;
+    rm_rdwant = 1;
+    rm_rdok = 0;
+    r = rm_getf((char *)blob, (int)n);
+    rm_rdwant = 0;
+    if (r || !rm_rdok) return 1;
+    rm_proj = 1;
+    return 0;
 }
 
 /* 0 when the memo text B (N bytes, ends "\nE\n") still describes the file system */
@@ -546,6 +905,10 @@ static int rm_check(char *b, long n) {
     int base_ok = 0;
     char *p;
     sy_stat_t st;
+    int rootmiss = 0;
+    unsigned char *blob = 0;
+    long blobn = 0;
+    long blobcap = 0;
     if (n < 8 || !tx_same(b, 5, "UPM3\n", 5) || b[n - 1] != '\n' || b[n - 2] != 'E' || b[n - 3] != '\n') return 1;
     at = 5;
     nu = 0;
@@ -567,7 +930,10 @@ static int rm_check(char *b, long n) {
         while (b[e] != '\n') e = e + 1;
         b[e] = 0;
         tag = b[at];
-        if (tag == 'E' && e == at + 1) return e + 1 == n && base_ok && rm_sline && rm_nunits == nu ? 0 : 1;
+        if (tag == 'E' && e == at + 1) {
+            if (!(e + 1 == n && base_ok && rm_sline && rm_nunits == nu)) return 1;
+            return rootmiss ? rm_projhit(blob, blobn) : 0;
+        }
         if (e - at < 3 || b[at + 1] != ' ') return 1;
         p = b + at + 2;
         if (tag == 'B') {
@@ -585,13 +951,30 @@ static int rm_check(char *b, long n) {
         } else if (tag == 'S') {
             if (e - at != 2 + 261 || p[260] < '0' || p[260] > '7') return 1;
             rm_sline = p;
+        } else if (tag == 'H') {
+            /* a content-addressed interface header: bound by its full digest, not by stat identity */
+            if (e - at < 2 + 66 || p[64] != ' ' || !rm_cxif(p + 65) || rm_chash(p + 65, hex)) return 1;
+            if (!tx_same(hex, 64, p, 64)) return 1;
+        } else if (tag == 'C') {
+            /* a file fresh at store time: bound by the full digest of the bytes the plan read */
+            if (e - at < 2 + 66 || p[64] != ' ') return 1;
+            if (rm_chash(p + 65, hex) || !tx_same(hex, 64, p, 64)) {
+                if (!rm_isroot(p + 65)) return 1;
+                rootmiss = 1;
+            }
+            if (map[0] && tx_eq(map, p + 65, 4096)) base_ok = 1;
         } else if (tag == 'P' || tag == 'R') {
             if (e - at < 2 + 66 || p[64] != ' ') return 1;
             if (tag == 'P') {
                 if (rm_ident(p + 65, hex, 0)) return 1;
             } else rm_canon(p + 65, hex);
-            if (!tx_same(hex, 64, p, 64)) return 1;
+            if (!tx_same(hex, 64, p, 64)) {
+                if (tag != 'P' || !rm_isroot(p + 65)) return 1;
+                rootmiss = 1;
+            }
             if (tag == 'P' && map[0] && tx_eq(map, p + 65, 4096)) base_ok = 1;
+        } else if (tag == 'M') {
+            if (ri_app(&blob, &blobn, &blobcap, p, e - at - 2) || ri_app(&blob, &blobn, &blobcap, &rm_nl, 1)) return 1;
         } else return 1;
         at = e + 1;
     }
@@ -687,13 +1070,17 @@ int rk_plan(int (*planf)(char **, int), void (*deferf)(int (*)(void)), int (*cou
     rm_t0 = sy_wall_s();
     fn = 0;
     rm_file = cx_read(rm_path, &fn);
+    rm_filen = rm_file ? (long)fn : 0;
+    rm_proj = 0;
     if (rm_file && fn < (size_t)(1 << 22) && !rm_check(rm_file, (long)fn)) {
         rm_state = 2;
-        deferf(rk_replan);
+        rm_outcome = rm_proj ? 2 : 1;
+        if (!rm_proj) deferf(rk_replan);
         return 0;
     }
     rm_logn = 0;
     rm_state = 1;
+    if (rm_armf) rm_armf();
     i = planf(paths, n);
     if (i) rm_state = 0;
     return i;
@@ -725,7 +1112,7 @@ static void rm_store(const char *ah, const char *prod, const char *hex, const ch
     i = 0;
     while (i < n) {
         p = rm_unitf(i);
-        if (rm_ident(p, id, rm_t0) || rm_line(&o, &on, &oc, 'U', 0, p) || rm_line(&o, &on, &oc, 'P', id, p)) goto out;
+        if (rm_bind(p, id, &tag) || rm_line(&o, &on, &oc, 'U', 0, p) || rm_line(&o, &on, &oc, tag, id, p)) goto out;
         i = i + 1;
     }
     at = 0;
@@ -735,11 +1122,92 @@ static void rm_store(const char *ah, const char *prod, const char *hex, const ch
         rm_log[e] = 0;
         tag = rm_log[at];
         p = (char *)rm_log + at + 2;
-        if (tag == 'P') {
-            if (rm_ident(p, id, rm_t0) || rm_line(&o, &on, &oc, 'P', id, p)) goto out;
+        if ((tag == 'P' || (tag == 'A' && sy_stat(p, &st) != -ENOENT)) && rm_cxif(p)) {
+            /* a header the plan probed as absent and then wrote itself is bound the same way as one it read.
+               the name is the first 16 hex of the digest of the bytes: both must agree, and the full digest is kept */
+            const char *nm = p + tx_len(p, 4096) - 18;
+            if (rm_chash(p, id) || !tx_same(id, 16, nm, 16) || rm_line(&o, &on, &oc, 'H', id, p)) goto out;
+        } else if (tag == 'P') {
+            if (rm_bind(p, id, &tag) || rm_line(&o, &on, &oc, tag, id, p)) goto out;
+        } else if (tag == 'C') {
+            /* consumed through rm_cfind by the P line it follows */
         } else if (tag == 'A') {
             if (sy_stat(p, &st) != -ENOENT || rm_line(&o, &on, &oc, 'A', 0, p)) goto out;
         } else if (rm_line(&o, &on, &oc, 'R', 0, p)) goto out;
+        at = e + 1;
+    }
+    if (rm_putf && rm_npaths == 1 && n >= 1) {
+        /* the planner's lines; left out when they cannot be bound to the root bytes the plan read */
+        long keep = on;
+        char *mb = (char *)mm_alloc(1L << 20);
+        int mn;
+        int mok = 0;
+        if (mb) {
+            rm_rdwant = 1;
+            rm_rdok = 0;
+            mn = rm_putf(mb, 1 << 20);
+            rm_rdwant = 0;
+            if (mn > 0 && rm_rdok && tx_eq(rm_unitf(0), rm_paths[0], 4096) && !rm_bind(rm_paths[0], id, &tag) &&
+                (tag == 'P' || tx_same(id, 64, rm_rdhex, 64))) {
+                mok = 1;
+                at = 0;
+                while (mok && at < mn) {
+                    e = at;
+                    while (mb[e] != rm_nl) e = e + 1;
+                    mb[e] = 0;
+                    if (rm_line(&o, &on, &oc, 'M', 0, mb + at)) mok = 0;
+                    at = e + 1;
+                }
+            }
+            mm_free(mb);
+        }
+        if (!mok) on = keep;
+    }
+    if (ri_app(&o, &on, &oc, "S ", 2) || ri_app(&o, &on, &oc, ah, 64) || ri_app(&o, &on, &oc, " ", 1) ||
+        ri_app(&o, &on, &oc, prod, 64) || ri_app(&o, &on, &oc, " ", 1) || ri_app(&o, &on, &oc, hex, 64) ||
+        ri_app(&o, &on, &oc, " ", 1) || ri_app(&o, &on, &oc, raw, 64) || ri_app(&o, &on, &oc, " ", 1) || ri_app(&o, &on, &oc, &"01234567"[pin & 7], 1) || ri_app(&o, &on, &oc, "\nE\n", 3)) goto out;
+    cx_sha256_hex(o, (size_t)on, id);
+    ln = tx_len(rm_path, 720);
+    if (ln <= 0 || tx_copy(tmp, 800, rm_path, ln) || tx_copy(tmp + ln, 800 - ln, ".", 1) || tx_copy(tmp + ln + 1, 800 - ln - 1, id, 64)) goto out;
+    if (cx_write(tmp, o, (size_t)on) || sy_rename(tmp, rm_path)) sy_unlink(tmp);
+out:
+    mm_free(o);
+}
+
+/* After a projection hit: the memo again, its root lines bound to the bytes just validated and its S line
+   that of this run, so the next run over the same root is a plain hit. Not written when the root moved since. */
+static void rm_restore(const char *ah, const char *prod, const char *hex, const char *raw, int pin) {
+    unsigned char *o;
+    long on;
+    long oc;
+    long at;
+    long e;
+    long ln;
+    int tag;
+    char id[65];
+    char tmp[800];
+    char *p;
+    o = 0;
+    on = 0;
+    oc = 0;
+    if (rm_projbad || !rm_srcseen || !rm_rdok || !rm_file || rm_filen < 8 || rm_t0 <= 0) return;
+    if (ri_app(&o, &on, &oc, "UPM3\n", 5)) goto out;
+    at = 5;
+    while (at < rm_filen) {
+        /* rm_check cut the memo into strings */
+        e = at;
+        while (e < rm_filen && rm_file[e]) e = e + 1;
+        tag = rm_file[at];
+        p = rm_file + at + 2;
+        if (tag == 'E' && e == at + 1) break;
+        if ((tag == 'P' || tag == 'C') && e - at >= 2 + 66 && tx_eq(p + 65, rm_paths[0], 4096)) {
+            if (!rm_ident(rm_paths[0], id, rm_t0)) tag = 'P';
+            else if (rm_chash(rm_paths[0], id) || !tx_same(id, 64, rm_rdhex, 64)) goto out;
+            else tag = 'C';
+            if (rm_line(&o, &on, &oc, tag, id, rm_paths[0])) goto out;
+        } else if (tag != 'S') {
+            if (ri_app(&o, &on, &oc, rm_file + at, e - at) || ri_app(&o, &on, &oc, "\n", 1)) goto out;
+        }
         at = e + 1;
     }
     if (ri_app(&o, &on, &oc, "S ", 2) || ri_app(&o, &on, &oc, ah, 64) || ri_app(&o, &on, &oc, " ", 1) ||
@@ -775,7 +1243,7 @@ int rk_sources2(int argc, char **argv, const char **sources, int nsrc, const cha
     }
     cx_sha256_hex(a ? (const void *)a : (const void *)"", (size_t)an, ah);
     mm_free(a);
-    if (rm_state == 2 && rm_sline && tx_same(rm_sline, 64, ah, 64) && tx_same(rm_sline + 65, 64, prod, 64)) {
+    if (rm_state == 2 && !rm_proj && rm_sline && tx_same(rm_sline, 64, ah, 64) && tx_same(rm_sline + 65, 64, prod, 64)) {
         if (tx_copy(hex, 65, rm_sline + 130, 64) || tx_copy(raw, 65, rm_sline + 195, 64)) return 1;
         /* rk_open cleared the context; restore it before the run-cache reads
            the R: receipts. rm_check already validated the map and its probes. */
@@ -787,10 +1255,28 @@ int rk_sources2(int argc, char **argv, const char **sources, int nsrc, const cha
         *pin = rm_sline[260] - '0';
         return 0;
     }
-    if (rk_sources(argc, argv, sources, nsrc, hex, raw, pin)) return 1;
+    {
+        /* test hook (tools/check-rcident-fresh.cx): change the named file before rk_sources reads it
+           and change it back afterwards, the A-B-A race between plan and store */
+        const char *t = sy_env("UNISACC_RCIDENT_TEST_ABA");
+        size_t tn = 0;
+        char *tb = t && t[0] ? cx_read(t, &tn) : 0;
+        int r;
+        if (tb && tn >= 2) {
+            tb[tn - 2] = (char)(tb[tn - 2] ^ 1);
+            r = cx_write(t, tb, (long)tn);
+            tb[tn - 2] = (char)(tb[tn - 2] ^ 1);
+            if (r) tn = 0;
+        } else tn = 0;
+        r = rk_sources(argc, argv, sources, nsrc, hex, raw, pin);
+        if (tb && tn > 0) cx_write(t, tb, (long)tn);
+        mm_free(tb);
+        if (r) return 1;
+    }
     if (rm_state == 1) {
         rm_state = 0;
         rm_store(ah, prod, hex, raw, *pin);
     }
+    else if (rm_state == 2 && rm_proj) rm_restore(ah, prod, hex, raw, *pin);
     return 0;
 }

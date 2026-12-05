@@ -79,10 +79,11 @@ static const int AR[57] = {0,1,1,2,2,4,4,2,2,1,3,3,1,1,0,0,1,1,2,0,0,1,2,2,3,0,1
 #define INC "55 "
 
 /* ---------------- model builder: network models in the text form cxmd_decode reads ---------------- */
-#define MS 12
+#define MS 84
 #define MQ 600
 typedef struct { int mode, np, base_n, base_q, k[300], n[300], q[300]; } St;
-typedef struct { char name[16]; int ns, nq, nrg, start; char *qt[MQ]; St st[MS]; } Mdl;
+/* top: network domain (0 = ns-1); rs[s]: return sequence + 1 of a stack-top state (0 = none), rok[s][k]: its return set */
+typedef struct { char name[16]; int ns, nq, nrg, start, top; char *qt[MQ]; St st[MS]; int rs[MS]; unsigned char rok[MS][MS]; } Mdl;
 static int qcount(const char *ops) {
     int n = 0; const char *p = ops;
     while (*p) { char *e; long op = strtol(p, &e, 10); long j; if (e == p) break; if (op < 0 || op > 56) die("opcode"); p = e; n++; for (j = 0; j < AR[op]; j++) { strtol(p, &e, 10); if (e == p) die("operand"); p = e; } }
@@ -105,7 +106,7 @@ static void pt(Mdl *m, int s, int key, int nx, int sq) {
 }
 static void emit_model(const Mdl *m, np_buf *b) {
     int s, i; char t[256];
-    cx_fmt(t, sizeof t, "N %d %d %d 1 %d %d\nS 6f6b\n", m->ns, m->nq, m->nrg, m->start, m->ns - 1); np_puts(b, t);
+    cx_fmt(t, sizeof t, "N %d %d %d 1 %d %d\nS 6f6b\n", m->ns, m->nq, m->nrg, m->start, m->top ? m->top : m->ns - 1); np_puts(b, t);
     for (i = 0; i < m->nq; i++) np_puts(b, m->qt[i]);
     for (s = 0; s < m->ns; s++) {
         const St *x = &m->st[s]; int rk[700], rn[700], rq[700], nr = 0, end = -1;
@@ -114,6 +115,14 @@ static void emit_model(const Mdl *m, np_buf *b) {
             rk[nr] = x->k[i]; rn[nr] = x->n[i]; rq[nr] = x->q[i]; nr++; end = x->k[i] + 1;
         }
         if (end >= 0 && end <= 256) { rk[nr] = end; rn[nr] = x->base_n; rq[nr] = x->base_q; nr++; }
+        if (m->rs[s]) {   /* stack-top state with a return set: H 3 -1 TOP n bn bq RETSEQ COUNT KEYS... */
+            int k, c = 0; for (k = 0; k < m->ns; k++) c += m->rok[s][k];
+            if (nr) die("return state rows");
+            cx_fmt(t, sizeof t, "H 3 -1 %d 0 %d %d %d %d", m->top ? m->top : m->ns - 1, x->base_n, x->base_q, m->rs[s] - 1, c); np_puts(b, t);
+            for (k = 0; k < m->ns; k++) if (m->rok[s][k]) { cx_fmt(t, sizeof t, " %d", k); np_puts(b, t); }
+            np_puts(b, "\n");
+            continue;
+        }
         cx_fmt(t, sizeof t, "H %d 0 256 %d %d %d\n", x->mode, nr, x->base_n, x->base_q); np_puts(b, t);
         { int pn = x->base_n, pq = x->base_q;
           for (i = 0; i < nr; i++) { cx_fmt(t, sizeof t, " %d %d %d\n", rk[i], rn[i] - pn, rq[i] - pq); np_puts(b, t); pn = rn[i]; pq = rq[i]; } }
@@ -214,6 +223,28 @@ static void build_alu(Mdl *m) {
     qz = Q(m, OUT "122 "); qZ = Q(m, OUT "90 "); qo = Q(m, OUT "63 ");
     (void)qo; base(m, 8, 2, 0, qz); pt(m, 8, 1, 0, qZ);
 }
+/* return model (ret_fast in tools/native-gen.cx): state 0 pushes RV[i] on letter 'a'+i and enters the stack-top state 1 on '.';
+   state 1 returns through one POP to every key in its return set (76 of the 80 states, all but RMISS), else (bitmap miss,
+   key above ns-1, key above kmax 256, empty stack) takes its base edge to state 0 printing '!' and leaves the key on the stack. States 2..79 print 40+k and go to
+   state 0 without consuming. Only states 0..39 are translated (pct 50 by the hot table), so a return reaches both translated
+   and untranslated targets. Domain 300 lets PUSH 257/300 be stack-top keys. */
+#define RNS 80
+static const int RV[21] = {0, 2, 7, 8, 9, 30, 39, 41, 63, 64, RNS - 2, RNS - 1, 1, 5, 40, 77, 100, 200, 256, 257, 300};
+static const int RMISS[4] = {1, 5, 40, 77};
+static void build_ret(Mdl *m) {
+    int i, k; char b[200];
+    memset(m, 0, sizeof *m); cx_fmt(m->name, sizeof m->name, "ret"); m->ns = RNS; m->nrg = 33; m->start = 0; m->top = 300;
+    Q(m, "");
+    base(m, 0, 0, -1, 0);
+    for (i = 0; i < 21; i++) { cx_fmt(b, sizeof b, PUSH "%d " ADV, RV[i]); pt(m, 0, 'a' + i, 0, Q(m, b)); }
+    pt(m, 0, '.', 1, Q(m, ADV));
+    pt(m, 0, 256, 0, Q(m, ACCEPT));
+    base(m, 1, 1, 0, Q(m, OUT "33 "));   /* no POP: a pop of the empty stack is a host panic, not a result */
+    m->rs[1] = Q(m, POP) + 1;
+    for (k = 0; k < RNS; k++) m->rok[1][k] = 1;
+    for (i = 0; i < 4; i++) m->rok[1][RMISS[i]] = 0;
+    for (k = 2; k < RNS; k++) { cx_fmt(b, sizeof b, OUT "%d ", 40 + k); base(m, k, 0, 0, Q(m, b)); }
+}
 
 /* ---------------- cases ---------------- */
 typedef struct { char name[64]; char model[16]; unsigned char *in; int inn; long steps; } Case;
@@ -303,6 +334,18 @@ static void corpus_alu(void) {
     for (a = 0; a <= 12; a++) { char nm[64]; cx_fmt(nm, sizeof nm, "alu.lim.%d", a); add("alu", nm, s, 40, a); }
     free(s);
 }
+static void corpus_ret(void) {
+    char nm[64], s[200]; int i, j, n;
+    /* one push and one return per key: translated hit (0 2 7 8 9 30 39), untranslated hit (41 63 64 78 79), bitmap miss (1 5 40 77),
+       key above ns-1 (100 200 256), key above kmax (257 300) */
+    for (i = 0; i < 21; i++) { s[0] = (char)('a' + i); s[1] = '.'; s[2] = 0; cx_fmt(nm, sizeof nm, "ret.key.%d", RV[i]); adds("ret", nm, s, BIGSTEPS); }
+    adds("ret", "ret.empty", ".", BIGSTEPS); adds("ret", "ret.empty2", "c..", BIGSTEPS);
+    /* all keys pushed, then popped one return at a time (last in first out), and nested pushes between returns */
+    n = 0; for (i = 0; i < 21; i++) s[n++] = (char)('a' + i); for (i = 0; i < 22; i++) s[n++] = '.'; s[n] = 0; adds("ret", "ret.all", s, BIGSTEPS);
+    adds("ret", "ret.mix", "cd.e.ij..kl.g.mnop....h.b.qrstu.....", BIGSTEPS);
+    /* step limit at every step of a program that returns to translated, untranslated and missing keys */
+    for (j = 0; j <= 22; j++) { cx_fmt(nm, sizeof nm, "ret.lim.%d", j); adds("ret", nm, "cj.l.n.f.t.", j); }
+}
 
 /* ---------------- files and processes ---------------- */
 static char root[4096], work[4400], constructor[4400];
@@ -386,7 +429,7 @@ static const char *shared_body(const char *p, const char *end) {
 static const char *prep_gen, *prep_route;   /* prepared image paths, or null: compile the tool cold */
 int main(int argc, char **argv) {
     char path[4600], cases_p[4600], mdir[4600], nat[4600], itp[4600], ref[4600], expl[4600], gen[4600], kdir[4600], kern[4600], asmd[4600], cnt[4600], sel[4600], hot[4600], lg[4600], runner[4600], refsrc[4600];
-    Mdl *m1, *m2, *m3; np_buf b = {0}; int i, rc; long t0 = sy_now_ms(); const char *alt, *cons; char tag[64];
+    Mdl *m1, *m2, *m3, *m4; np_buf b = {0}; int i, rc; long t0 = sy_now_ms(); const char *alt, *cons; char tag[64];
     if (argc == 4 && !strcmp(argv[1], "--prepared") && argv[2][0] == '/' && argv[3][0] == '/') { prep_gen = argv[2]; prep_route = argv[3]; }   /* registry materials native-gen-tool and kernel-route-tool: run, not compiled cold in the check */
     else if (argc != 1) die("usage: check-native-guards.cx [--prepared ABS_NATIVE_GEN_IMAGE ABS_KERNEL_ROUTE_IMAGE]");
     if (!realpath(".", root)) die("cwd");
@@ -399,10 +442,10 @@ int main(int argc, char **argv) {
     P2(expl, sizeof expl, work, "exploded"); P2(gen, sizeof gen, work, "gen"); P2(kdir, sizeof kdir, work, "kernel"); P2(asmd, sizeof asmd, work, "asm/exec/c/asm"); P2(cnt, sizeof cnt, work, "natk-count.bin");
     { char d2[4600]; const char *ds[] = {"models", "res-native", "res-interp", "res-ref", "exploded", "exploded/models", "gen", "asm/exec/c/asm"}; for (i = 0; i < 8; i++) { P2(d2, sizeof d2, work, ds[i]); if (sy_mkdir_all(d2, 0700)) die("mkdir"); } }
     /* models and cases */
-    m1 = calloc(1, sizeof(Mdl)); m2 = calloc(1, sizeof(Mdl)); m3 = calloc(1, sizeof(Mdl)); if (!m1 || !m2 || !m3) die("memory");
-    build_mixed(m1, "mixed", 31, 0); build_mixed(m2, "part", 32, 1); build_alu(m3);
-    { Mdl *ms[3] = {m1, m2, m3}; char mf[4600], nmf[4600], man[400]; np_buf mn = {0}; CxCodecCrc crc; if (cxcodec_crc_init(&crc)) die("crc");
-      for (i = 0; i < 3; i++) {
+    m1 = calloc(1, sizeof(Mdl)); m2 = calloc(1, sizeof(Mdl)); m3 = calloc(1, sizeof(Mdl)); m4 = calloc(1, sizeof(Mdl)); if (!m1 || !m2 || !m3 || !m4) die("memory");
+    build_mixed(m1, "mixed", 31, 0); build_mixed(m2, "part", 32, 1); build_alu(m3); build_ret(m4);
+    { Mdl *ms[4] = {m1, m2, m3, m4}; char mf[4600], nmf[4600], man[400]; np_buf mn = {0}; CxCodecCrc crc; if (cxcodec_crc_init(&crc)) die("crc");
+      for (i = 0; i < 4; i++) {
           uint32_t a; b.n = 0; emit_model(ms[i], &b);
           cx_fmt(mf, sizeof mf, "%s/%s.model", mdir, ms[i]->name); wfile(mf, b.p, b.n);
           cx_fmt(nmf, sizeof nmf, "%s/models/model-%03d.bin", expl, i); wfile(nmf, b.p, b.n);
@@ -411,7 +454,7 @@ int main(int argc, char **argv) {
             cx_fmt(man, sizeof man, "model\tM %zu %zu 0 %u\tmodels/model-%03d.bin\t%s\n", (size_t)b.n, (size_t)b.n, (unsigned)a, i, hex); np_puts(&mn, man); }
       }
       cx_fmt(mf, sizeof mf, "%s/manifest.tsv", expl); wfile(mf, mn.p, mn.n); }
-    corpus_mixed("mixed", "m1"); corpus_mixed("part", "m2"); corpus_alu(); corpus_b();
+    corpus_mixed("mixed", "m1"); corpus_mixed("part", "m2"); corpus_alu(); corpus_ret(); corpus_b();
     {   Mdl *mb = calloc(1, sizeof(Mdl)); int v; char mf[4600]; if (!mb) die("memory");
         for (v = 1; v <= 2; v++) { char nmv[16]; mix_variant = v; cx_fmt(nmv, sizeof nmv, "mixedB%d", v); build_mixed(mb, nmv, 31, 0); mix_variant = 0;
             b.n = 0; emit_model(mb, &b); cx_fmt(mf, sizeof mf, "%s/%s.model", mdir, nmv); wfile(mf, b.p, b.n); }
@@ -420,11 +463,13 @@ int main(int argc, char **argv) {
           if (!cases[i].inn) np_puts(&cb, "-"); else for (z = 0; z < cases[i].inn; z++) { char h[4]; cx_fmt(h, sizeof h, "%02x", cases[i].in[z]); np_puts(&cb, h); }
           cx_fmt(head, sizeof head, "\t%ld\n", cases[i].steps); np_puts(&cb, head); }
       wfile(cases_p, cb.p, cb.n); }
-    printf("INFO\tcases=%d models=3 work=%s\n", ncase, work);
+    printf("INFO\tcases=%d models=4 work=%s\n", ncase, work);
     ck(ncase >= 400, "corpus-size");
     /* select/hot tables: mixed and alu fully translated, part only its loop state (pct 20, state 0 hot) */
-    { char s[600]; cx_fmt(s, sizeof s, "%d %d 100 1000000\n%d %d 20 1000000\n%d %d 100 1000000\n", m1->ns, m1->nq, m2->ns, m2->nq, m3->ns, m3->nq); P2(sel, sizeof sel, work, "select.tsv"); wfile(sel, s, strlen(s));
-      cx_fmt(s, sizeof s, "%d %d 0 0 0 1000\n%d %d 0 0 1 1\n%d %d 0 0 2 1\n", m2->ns, m2->nq, m2->ns, m2->nq, m1->ns, m1->nq); P2(hot, sizeof hot, work, "hot.tsv"); wfile(hot, s, strlen(s)); }
+    { char s[4000]; size_t z; cx_fmt(s, sizeof s, "%d %d 100 1000000\n%d %d 20 1000000\n%d %d 100 1000000\n%d %d 50 1000000\n", m1->ns, m1->nq, m2->ns, m2->nq, m3->ns, m3->nq, m4->ns, m4->nq); P2(sel, sizeof sel, work, "select.tsv"); wfile(sel, s, strlen(s));
+      cx_fmt(s, sizeof s, "%d %d 0 0 0 1000\n%d %d 0 0 1 1\n%d %d 0 0 2 1\n", m2->ns, m2->nq, m2->ns, m2->nq, m1->ns, m1->nq);
+      for (i = 0; i < RNS / 2; i++) { z = strlen(s); cx_fmt(s + z, sizeof s - z, "%d %d 0 0 %d %d\n", m4->ns, m4->nq, i, 1000 - i); }   /* ret: states 0..39 hot, so pct 50 translates exactly them */
+      P2(hot, sizeof hot, work, "hot.tsv"); wfile(hot, s, strlen(s)); }
     /* runner copies: the kernel runner and the CX reference runner (engine module swapped) */
     P2(runner, sizeof runner, root, "tools/native-guards-run.cx"); P2(refsrc, sizeof refsrc, root, "tools/native-guards-ref.cx");
     { size_t n1, n2; char *t1 = rfile(runner, &n1), *t2 = rfile(refsrc, &n2);
@@ -446,6 +491,11 @@ int main(int argc, char **argv) {
     else { av[0] = "sh"; av[1] = constructor; av[2] = e2; av[3] = "--"; av[4] = expl; av[5] = sel; av[6] = hot; av[7] = gen; av[8] = 0; }
     rc = runlog(av, lgen, 30000); ck(rc == 0, "gen");
     if (rc) { fprintf(stderr, "check-native-guards: native-gen rc=%d log=%s\n", rc, lgen); return 1; }
+    {   /* the ret model's state 1 is translated as the return bitmap (label Nk<m>_1v), so the ret cases reach that path */
+        int found = 0; char a[4700], nm[80], *c; size_t k;
+        for (i = 0; i < 9; i++) { cx_fmt(nm, sizeof nm, "native_x86_64_c%d.inc", i); P2(a, sizeof a, gen, nm); if (!(c = cx_read(a, &k))) continue; if (strstr(c, "_1v:\n .byte ")) found = 1; free(c); } /* lint:allow R4-source-anchor the text is the asm native-gen just emitted into gen, not a repo source */
+        ck(found, "ret-bitmap-emitted");
+    }
     /* asm directory: repo or mutant copy, generated inc files, NATK_COUNT in run_x86_64.S */
     { static const char *units[11] = {"transition","arith","buffer","memory","intern","bytes","format","stack","action","run","bridge"}; char srcd[4600], a[4700], d[4700];
       if (alt && *alt) { if (!realpath(alt, srcd)) die("CHECK_NATIVE_GUARDS_ASM"); } else P2(srcd, sizeof srcd, root, "exec/c/asm");
@@ -454,7 +504,7 @@ int main(int argc, char **argv) {
           else copy_to(a, d); }
       { static const char *hs[2] = {"layout.h", "actions.h"}; for (i = 0; i < 2; i++) { P2(a, sizeof a, srcd, hs[i]); P2(d, sizeof d, asmd, hs[i]); copy_to(a, d); } }
       { char ch[4600]; P2(ch, sizeof ch, srcd, "../core.h"); P2(d, sizeof d, work, "asm/exec/c/core.h"); copy_to(ch, d); }
-      for (i = 0; i < 10; i++) { char nm[80]; if (i) cx_fmt(nm, sizeof nm, "native_x86_64_c%d.inc", i - 1); else cx_fmt(nm, sizeof nm, "native_x86_64.inc"); P2(a, sizeof a, gen, nm); P2(d, sizeof d, asmd, nm); copy_to(a, d); } }
+      for (i = 0; i < 11; i++) { char nm[80]; if (i) cx_fmt(nm, sizeof nm, "native_x86_64_c%d.inc", i - 1); else cx_fmt(nm, sizeof nm, "native_x86_64.inc"); P2(a, sizeof a, gen, nm); P2(d, sizeof d, asmd, nm); copy_to(a, d); } }
     /* kernel through the registered route */
     P2(e2, sizeof e2, root, "tools/kernel-route.cx");
     if (prep_route) { av[0] = (char *)prep_route; av[1] = root; av[2] = kdir; av[3] = "--constructor"; av[4] = constructor; av[5] = "--isa"; av[6] = "x86_64"; av[7] = "--asm-dir"; av[8] = asmd; av[9] = 0; }   /* prepared image of tools/kernel-route.cx */

@@ -1,0 +1,113 @@
+/* Red-first fixture: C11 6.5.7 shift result type.  The result of << and >> (and the stored value of <<= and >>=)
+ * has the promoted type of the left operand alone; the right operand takes no part in the usual arithmetic
+ * conversions.  A signed left operand with an unsigned right operand must keep a signed, arithmetic right shift.
+ * Dual oracle: strict C99 gcc and the tested product, both through -o and through -run, against a fixed value.
+ * Usage: cx tests/check-shift-result-type.cx -- [PRODUCT_APE]
+ * Note: host gcc comparison is a legacy host dependency. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use cxlib.netpack
+
+static char prod[4096];
+static char tdir[4096];
+static int use_sh, passed, failed;
+
+static void write_src(const char *name, const char *body, char *outp, size_t cap) {
+    cx_fmt(outp, cap, "%s/%s", tdir, name);
+    if (cx_write(outp, body, strlen(body)) != 0) {
+        sy_eprintf("shift-check: write failed %s\n", outp);
+        exit(2);
+    }
+}
+
+static int run_v(char **argv, char *out, long cap) {
+    np_result r = {0}; char why[256] = {0};
+    int tr = np_run(argv, 0, 0, 30, &r, why, sizeof why);
+    long n = 0;
+    if (r.out && r.outn > 0) {
+        long m = (long)r.outn < cap - 1 ? (long)r.outn : cap - 1;
+        for (long j = 0; j < m; j++) out[n++] = r.out[j];
+    }
+    out[n] = 0;
+    int code = (tr || r.residue) ? -1 : r.rc;
+    np_free(&r);
+    return code;
+}
+
+/* every program prints one line and exits 0; want is that line */
+static void check(const char *id, const char *src, const char *want) {
+    char sp[4200], gbin[4200], ubin[4200], g[4096], u[4096], x[4096];
+    write_src(id, src, sp, sizeof sp);
+    cx_fmt(gbin, sizeof gbin, "%s/%s.gcc.bin", tdir, id);
+    cx_fmt(ubin, sizeof ubin, "%s/%s.uni.bin", tdir, id);
+    char *vg[] = {"gcc", "-std=c99", "-pedantic-errors", sp, "-o", gbin, 0};
+    char *vgr[] = {gbin, 0};
+    int gcr = run_v(vg, g, sizeof g);
+    int grr = gcr == 0 ? run_v(vgr, g, sizeof g) : -1;
+    int gok = gcr == 0 && grr == 0 && strcmp(g, want) == 0;
+    char *vu_sh[] = {"sh", prod, sp, "-o", ubin, 0};
+    char *vu_bin[] = {prod, sp, "-o", ubin, 0};
+    char *vur[] = {ubin, 0};
+    int ucr = run_v(use_sh ? vu_sh : vu_bin, u, sizeof u);
+    int urr = ucr == 0 ? run_v(vur, u, sizeof u) : -1;
+    int uok = ucr == 0 && urr == 0 && strcmp(u, want) == 0;
+    char *vx_sh[] = {"sh", prod, sp, "--", 0};
+    char *vx_bin[] = {prod, sp, "--", 0};
+    int xrr = run_v(use_sh ? vx_sh : vx_bin, x, sizeof x);
+    int xok = xrr == 0 && strcmp(x, want) == 0;
+    int ok = gok && uok && xok;
+    if (ok) passed++; else failed++;
+    for (char *q = u; *q; q++) if (*q == '\n') *q = ' ';
+    for (char *q = x; *q; q++) if (*q == '\n') *q = ' ';
+    sy_printf("SHIFT_CASE\t%s\t%s\tgcc=%d/%d\tobj=%d/%d\trun=%d\tobj_out=%s\trun_out=%s\n",
+              id, ok ? "PASS" : "FAIL", gcr, grr, ucr, urr, xrr, u, x);
+}
+
+/* one program per left operand type L; it walks the right operand types int, unsigned, long, unsigned long
+   and the four operators, printing per right type: sign of x>>u, sign of x<<u, sizeof x>>u, sizeof x<<u,
+   value of x>>u, then the same for x>>=u and x<<=u */
+static void check_left(const char *id, const char *lt, const char *want) {
+    char src[4096];
+    cx_fmt(src, sizeof src,
+        "#include <stdio.h>\n"
+        "#define R(T) { %s x = (%s)-8; T u = 1; %s y = x, z = x; y >>= u; z <<= u; \\\n"
+        "  printf(\"%%d%%d%%d%%d %%lld %%d%%d %%lld %%lld|\", (x >> u) < 0, (x << u) < 0, (int)sizeof(x >> u), (int)sizeof(x << u), \\\n"
+        "         (long long)(x >> u), y < 0, z < 0, (long long)y, (long long)z); }\n"
+        "int main(void) { R(int) R(unsigned) R(long) R(unsigned long) printf(\"\\n\"); return 0; }\n",
+        lt, lt, lt);
+    check(id, src, want);
+}
+
+int main(int argc, char **argv) {
+    const char *p = (argc >= 2) ? argv[1] : "./unisacc.com";
+    if (sy_realpath(p, prod, sizeof prod) < 0) {
+        sy_eprintf("shift-check: product not found: %s\n", p);
+        return 2;
+    }
+    size_t pl = strlen(prod);
+    use_sh = (pl >= 4 && strcmp(prod + pl - 4, ".com") == 0);
+    cx_fmt(tdir, sizeof tdir, "/tmp/chk-shift-%d", sy_pid());
+    if (sy_mkdir_all(tdir, 0700) != 0) {
+        sy_eprintf("shift-check: mkdir failed %s\n", tdir);
+        return 2;
+    }
+    check_left("S1-int-left.c", "int",
+        "1144 -4 11 -4 -16|1144 -4 11 -4 -16|1144 -4 11 -4 -16|1144 -4 11 -4 -16|\n");
+    check_left("S2-unsigned-left.c", "unsigned",
+        "0044 2147483644 00 2147483644 4294967280|0044 2147483644 00 2147483644 4294967280|"
+        "0044 2147483644 00 2147483644 4294967280|0044 2147483644 00 2147483644 4294967280|\n");
+    check_left("S3-long-left.c", "long",
+        "1188 -4 11 -4 -16|1188 -4 11 -4 -16|1188 -4 11 -4 -16|1188 -4 11 -4 -16|\n");
+    check_left("S4-unsigned-long-left.c", "unsigned long",
+        "0088 9223372036854775804 00 9223372036854775804 -16|0088 9223372036854775804 00 9223372036854775804 -16|"
+        "0088 9223372036854775804 00 9223372036854775804 -16|0088 9223372036854775804 00 9223372036854775804 -16|\n");
+    check("S5-tier0-oracle.c",
+        "#include <stdio.h>\n"
+        "int main(void) { long x = -8; unsigned long u = 1; int a = (x >> 1) < 0; int b = (x >> u) < 0; int c = (x << u) < 0;"
+        " int d = sizeof(x >> u); long y = x >> u; printf(\"%d\\n\", a * 1 + b * 2 + c * 4 + d * 8 + (y < 0) * 64); return 0; }\n",
+        "135\n");
+    sy_printf("SHIFT_SUMMARY\tpassed=%d\tfailed=%d\ttotal=%d\n", passed, failed, passed + failed);
+    return failed ? 1 : 0;
+}

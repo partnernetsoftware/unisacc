@@ -1,0 +1,81 @@
+/* tools/check-gen-split-at.cx -- a split-at template whose pattern matches nothing must stop seed/gen.c.
+ *   sh ./unisacc.com tools/check-gen-split-at.cx -- [ROOT]        (ROOT defaults to the working directory)
+ * Before this check the generator left the graph unsplit, silently: a stale header_json in
+ * exec/parse2/gen2-actions-manifest.tsv made every -c -funit tape start with the whole program header.
+ * Steps, in a private temporary directory (host gcc builds the generator, as tools/chain-ready.cx does):
+ *   copy      tar of ROOT exec and seed (about 1600 files; removed at the end with an explicit count)
+ *   build     gcc -std=c99 -O2 -w -I seed seed/gen.c
+ *   positive  gen parse2 OUT --locations exits 0
+ *   mutant    one OUT byte of the header_json literal changed: the same command must exit nonzero and
+ *             name "split-at pattern matched no action sequence"
+ * Output: PASS|FAIL lines, then CHECK_GEN_SPLIT_AT<TAB>pass=N<TAB>fail=M.  Exit 0 all pass, 1 a failure, 2 setup. */
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.pytempfile
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static int gs_pass, gs_fail;
+static void gs_say(int ok, const char *name, const char *detail) {
+    sy_printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail);
+    if (ok) gs_pass++; else gs_fail++;
+}
+static int gs_has(const char *b, long n, const char *pat) {
+    long pn = tx_len(pat, 4096), i;
+    for (i = 0; b && i + pn <= n; i++) if (!tx_cmp(b + i, pn, pat, pn)) return 1;
+    return 0;
+}
+static void gs_rm(const char *td) {
+    char why[256] = {0};
+    if (unisa_safedel(td, SAFEDEL_PURGE | SAFEDEL_RECURSIVE, 6000, why, sizeof why)) sy_eprintf("check-gen-split-at: cleanup %s\n", why);
+}
+/* 0 ran (rc in *rc, stderr match in *hit), -1 transport */
+static int gs_run(char **av, const char *cwd, int limit, int *rc, const char *want, int *hit) {
+    np_result r = {0};
+    char why[512] = {0};
+    if (np_run(av, cwd, 0, limit, &r, why, sizeof why)) { sy_eprintf("check-gen-split-at: transport %s\n", why); return -1; }
+    *rc = r.rc;
+    if (hit) *hit = want ? gs_has(r.err, (long)r.errn, want) : 0;
+    np_free(&r);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    static char td[4096], cmd[9000], gen[4200], out[4200], man[4200], detail[256];
+    const char *root = argc >= 2 ? argv[1] : ".";
+    unsigned char *m = 0;
+    int64_t mn = 0;
+    long i, at = -1;
+    int rc = 0, hit = 0, cnt = 0;
+    char *sh[4];
+    const char *lit = "\"header_json\":\"@str:[[\\\"OUT\\\", ";
+    long litn = tx_len(lit, 256);
+    if (ptf_mkdtemp(0, "gen-split-at-", td, sizeof td)) { sy_eprintf("check-gen-split-at: mkdtemp\n"); return 2; }
+    if (cx_fmt(gen, sizeof gen, "%s/seed-gen", td) || cx_fmt(out, sizeof out, "%s/parse2.json", td) ||
+        cx_fmt(man, sizeof man, "%s/exec/parse2/gen2-actions-manifest.tsv", td)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "tar -cf - -C '%s' exec seed | tar -xf - -C '%s'", root, td)) return 2;
+    sh[0] = "sh"; sh[1] = "-c"; sh[2] = cmd; sh[3] = 0;
+    if (gs_run(sh, 0, 20, &rc, 0, 0) || rc) { sy_eprintf("check-gen-split-at: copy rc=%d\n", rc); gs_rm(td); return 2; }
+    {
+        char *build[] = {"gcc", "-std=c99", "-O2", "-w", "-I", "seed", "seed/gen.c", "-o", gen, 0};
+        if (gs_run(build, td, 40, &rc, 0, 0) || rc) { sy_eprintf("check-gen-split-at: build rc=%d\n", rc); gs_rm(td); return 2; }
+    }
+    {
+        char *run[] = {gen, "parse2", out, "--locations", 0};
+        if (gs_run(run, td, 40, &rc, 0, 0)) { gs_rm(td); return 2; }
+        if (cx_fmt(detail, sizeof detail, "rc=%d", rc)) return 2;
+        gs_say(rc == 0, "positive.parse2", detail);
+        if (sy_read_file(man, &m, &mn, 1 << 24) || !m) { sy_eprintf("check-gen-split-at: read manifest\n"); gs_rm(td); return 2; }
+        for (i = 0; i + litn <= mn; i++) if (!tx_cmp((const char *)m + i, litn, lit, litn)) { at = i + litn; cnt++; }
+        if (cnt != 1 || at >= mn || m[at] < '0' || m[at] > '9') { sy_eprintf("check-gen-split-at: header_json literals=%d\n", cnt); gs_rm(td); return 2; }
+        m[at] = m[at] == '9' ? '8' : (unsigned char)(m[at] + 1);   /* first OUT byte: one digit changed */
+        if (sy_write_file(man, (const char *)m, mn, 0644)) { gs_rm(td); return 2; }
+        if (gs_run(run, td, 40, &rc, "split-at pattern matched no action sequence", &hit)) { gs_rm(td); return 2; }
+        if (cx_fmt(detail, sizeof detail, "rc=%d named=%d", rc, hit)) return 2;
+        gs_say(rc != 0 && hit, "mutant.stale-header-literal", detail);
+    }
+    gs_rm(td);
+    sy_printf("CHECK_GEN_SPLIT_AT\tpass=%d\tfail=%d\n", gs_pass, gs_fail);
+    return gs_fail ? 1 : 0;
+}

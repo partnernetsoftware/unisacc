@@ -277,6 +277,15 @@ _Static_assert(sizeof(__u_word) == 8 && sizeof(__u_word) == sizeof(void *), "__u
 #define __u_word long
 #define __u_uword unsigned long
 #endif
+/* RT-FN: linkage of a carried runtime function that the split -run route keeps once per program.
+ * Only a unit object of that route defines RT_FN (cx/driver/runsplit.cx): its RT_UNIT unit supplies the
+ * definition, its RT_EXTERN units only declare it. Everywhere else, the multi-source -o route with its
+ * RT_UNIT/RT_EXTERN data switch included, the function stays static and the bytes are unchanged. */
+#if defined(RT_FN) && defined(RT_UNIT)
+#define __UNISA_LIBC_LINKAGE
+#else
+#define __UNISA_LIBC_LINKAGE static
+#endif
 #endif
 
 #define NULL 0
@@ -311,12 +320,16 @@ typedef struct { __u_word __u_pos; int __u_count; unsigned int __u_wch; } fpos_t
 static __u_word _u_digits();
 
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_fd
-static int _unisa_fd(FILE *__u_f) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int _unisa_fd(FILE *__u_f);
+#else
+__UNISA_LIBC_LINKAGE int _unisa_fd(FILE *__u_f) {
     __u_word __u_v;
     __u_v = (__u_word)__u_f;
     if (__u_v >= _UNISA_STDIO_BASE) return (int)(__u_v - _UNISA_STDIO_BASE);
     return (int)__u_v;
 }
+#endif
 #endif
 
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_len
@@ -349,7 +362,16 @@ static char _unisa_ch;
 #ifndef _UNISA_SYS_EXIT_H
 #define _UNISA_SYS_EXIT_H
 
-static void exit();   /* 0.0.35 H1: static like its definition below (C99 6.2.2p7); before the definition, as <stdlib.h> always had it (0.0.33 D3': after it, the redeclaration typed exit int and E3 refused assert's (printf(...), exit(1))) */
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void exit();
+#elif defined(RT_FN) && defined(RT_UNIT)
+void exit();
+#else
+static void exit();
+#endif
+/* RT-FN: the prototype follows the linkage of the definition below (RT-DEDUP-FIX defect one: a static
+   prototype made the RT_UNIT definition static, and the other units' extern did not resolve). */
+/* 0.0.35 H1: static like its definition below (C99 6.2.2p7); before the definition, as <stdlib.h> always had it (0.0.33 D3': after it, the redeclaration typed exit int and E3 refused assert's (printf(...), exit(1))) */
 /* RT-SHARED: the stream table is ONE object for the whole program.
  *
  * Same three-way switch LIBCUNIT used for the carried functions: with neither
@@ -387,10 +409,14 @@ _U_SHARED char _u_st_buf[_U_NST * _U_BUFSZ];
 _U_SHARED int _u_st_bpos[_U_NST];
 _U_SHARED int _u_st_blen[_U_NST];
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_copy
-static void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n);
+#else
+__UNISA_LIBC_LINKAGE void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n) {
     __u_word __u_j; __u_j = 0;
     while (__u_j < __u_n) { __u_d[__u_j] = __u_s[__u_j]; __u_j = __u_j + 1; }
 }
+#endif
 #endif
 _U_SHARED int _u_st_wlen[_U_NST];             /* D3': bytes waiting in the buffer to be written */
 _U_SHARED int _u_st_ro[_U_NST];               /* opened "r" without "+": a write fails with EBADF [C99 7.19.5.3] */
@@ -404,7 +430,10 @@ _U_SHARED int _u_st_n;
    __write gate calls an error: negative on POSIX and the VM, 0 on Windows
    (WriteFile's count); an answer larger than asked is not trusted. */
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_raw
-static __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n);
+#else
+__UNISA_LIBC_LINKAGE __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
     __u_word __u_done; __u_word __u_r;
     __u_done = 0;
     while (__u_done < __u_n) {
@@ -425,8 +454,12 @@ static __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
     return __u_n;
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_wflush
-static int _u_st_wflush(int __u_i) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int _u_st_wflush(int __u_i);
+#else
+__UNISA_LIBC_LINKAGE int _u_st_wflush(int __u_i) {
     __u_word __u_k;
     if (__u_i < 0 || _u_st_wlen[__u_i] == 0) return 0;
     __u_k = _u_st_wlen[__u_i]; _u_st_wlen[__u_i] = 0;
@@ -434,14 +467,22 @@ static int _u_st_wflush(int __u_i) {
     return 0;
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_flushall
-static void _u_st_flushall(void) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _u_st_flushall(void);
+#else
+__UNISA_LIBC_LINKAGE void _u_st_flushall(void) {
     int __u_i; __u_i = 0;
     while (__u_i < _u_st_n) { _u_st_wflush(__u_i); __u_i = __u_i + 1; }
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN_exit
-static void exit(int __u_code) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void exit(int __u_code);
+#else
+__UNISA_LIBC_LINKAGE void exit(int __u_code) {
     /* the atexit handlers, last registered first (C99 7.20.4.3p3) */
     while (_unisa_natexit > 0) {
         _unisa_natexit = _unisa_natexit - 1;
@@ -452,9 +493,13 @@ static void exit(int __u_code) {
 }
 #endif
 #endif
+#endif
 
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_slot
-static int _u_st_slot(FILE *__u_f) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int _u_st_slot(FILE *__u_f);
+#else
+__UNISA_LIBC_LINKAGE int _u_st_slot(FILE *__u_f) {
     int __u_fd; int __u_i;
     __u_fd = _unisa_fd(__u_f);
     __u_i = 0;
@@ -469,6 +514,7 @@ static int _u_st_slot(FILE *__u_f) {
     _u_st_bpos[__u_i] = 0; _u_st_blen[__u_i] = 0; _u_st_wlen[__u_i] = 0; _u_st_ro[__u_i] = 0;
     return __u_i;
 }
+#endif
 #endif
 /* SPEED-17: stdout is buffered through its slot (fd 1 is a slot like any fopen stream).  Mode, once
    probed: 1 = full (stdout not a terminal), 2 = line (a terminal: flushed at each newline and
@@ -628,7 +674,10 @@ static int feof(FILE *__u_f) {
 }
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_ferror
-static int ferror(FILE *__u_f) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int ferror(FILE *__u_f);
+#else
+__UNISA_LIBC_LINKAGE int ferror(FILE *__u_f) {
     int __u_i; int __u_fd;
     __u_fd = _unisa_fd(__u_f);
     if (__u_fd >= 0 && __u_fd <= 2) return _u_st_serr[__u_fd];
@@ -636,6 +685,7 @@ static int ferror(FILE *__u_f) {
     if (__u_i < 0) return 0;
     return _u_st_err[__u_i];
 }
+#endif
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_clearerr
 static void clearerr(FILE *__u_f) {
@@ -2117,7 +2167,16 @@ static void free(void *__u_q) {
 #ifndef _UNISA_SYS_EXIT_H
 #define _UNISA_SYS_EXIT_H
 
-static void exit();   /* 0.0.35 H1: static like its definition below (C99 6.2.2p7); before the definition, as <stdlib.h> always had it (0.0.33 D3': after it, the redeclaration typed exit int and E3 refused assert's (printf(...), exit(1))) */
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void exit();
+#elif defined(RT_FN) && defined(RT_UNIT)
+void exit();
+#else
+static void exit();
+#endif
+/* RT-FN: the prototype follows the linkage of the definition below (RT-DEDUP-FIX defect one: a static
+   prototype made the RT_UNIT definition static, and the other units' extern did not resolve). */
+/* 0.0.35 H1: static like its definition below (C99 6.2.2p7); before the definition, as <stdlib.h> always had it (0.0.33 D3': after it, the redeclaration typed exit int and E3 refused assert's (printf(...), exit(1))) */
 /* RT-SHARED: the stream table is ONE object for the whole program.
  *
  * Same three-way switch LIBCUNIT used for the carried functions: with neither
@@ -2155,10 +2214,14 @@ _U_SHARED char _u_st_buf[_U_NST * _U_BUFSZ];
 _U_SHARED int _u_st_bpos[_U_NST];
 _U_SHARED int _u_st_blen[_U_NST];
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_copy
-static void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n);
+#else
+__UNISA_LIBC_LINKAGE void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n) {
     __u_word __u_j; __u_j = 0;
     while (__u_j < __u_n) { __u_d[__u_j] = __u_s[__u_j]; __u_j = __u_j + 1; }
 }
+#endif
 #endif
 _U_SHARED int _u_st_wlen[_U_NST];             /* D3': bytes waiting in the buffer to be written */
 _U_SHARED int _u_st_ro[_U_NST];               /* opened "r" without "+": a write fails with EBADF [C99 7.19.5.3] */
@@ -2172,7 +2235,10 @@ _U_SHARED int _u_st_n;
    __write gate calls an error: negative on POSIX and the VM, 0 on Windows
    (WriteFile's count); an answer larger than asked is not trusted. */
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_raw
-static __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n);
+#else
+__UNISA_LIBC_LINKAGE __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
     __u_word __u_done; __u_word __u_r;
     __u_done = 0;
     while (__u_done < __u_n) {
@@ -2193,8 +2259,12 @@ static __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
     return __u_n;
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_wflush
-static int _u_st_wflush(int __u_i) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int _u_st_wflush(int __u_i);
+#else
+__UNISA_LIBC_LINKAGE int _u_st_wflush(int __u_i) {
     __u_word __u_k;
     if (__u_i < 0 || _u_st_wlen[__u_i] == 0) return 0;
     __u_k = _u_st_wlen[__u_i]; _u_st_wlen[__u_i] = 0;
@@ -2202,14 +2272,22 @@ static int _u_st_wflush(int __u_i) {
     return 0;
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_flushall
-static void _u_st_flushall(void) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _u_st_flushall(void);
+#else
+__UNISA_LIBC_LINKAGE void _u_st_flushall(void) {
     int __u_i; __u_i = 0;
     while (__u_i < _u_st_n) { _u_st_wflush(__u_i); __u_i = __u_i + 1; }
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN_exit
-static void exit(int __u_code) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void exit(int __u_code);
+#else
+__UNISA_LIBC_LINKAGE void exit(int __u_code) {
     /* the atexit handlers, last registered first (C99 7.20.4.3p3) */
     while (_unisa_natexit > 0) {
         _unisa_natexit = _unisa_natexit - 1;
@@ -2218,6 +2296,7 @@ static void exit(int __u_code) {
     _u_st_flushall();   /* streams last (C99 7.20.4.3p4) */
     __exit(__u_code);
 }
+#endif
 #endif
 #endif
 
@@ -3122,12 +3201,16 @@ static void *bsearch(const void *__u_key, const void *__u_v, __u_word __u_n, __u
    also where a return from main ends up, since the entry stub calls `exit`
    whenever this header defined one.  Thirty-two is C's minimum (7.20.4.2). */
 #if !__UNISA_FTRIM_LIBC || __UN_atexit
-static int atexit(void (*__u_fn)(void)) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int atexit(void (*__u_fn)(void));
+#else
+__UNISA_LIBC_LINKAGE int atexit(void (*__u_fn)(void)) {
     if (_unisa_natexit >= 32) return 0 - 1;
     _unisa_atexit[_unisa_natexit] = __u_fn;
     _unisa_natexit = _unisa_natexit + 1;
     return 0;
 }
+#endif
 #endif
 
 /* The environment is where a Unix kernel leaves it: after argv's NULL.
@@ -3161,7 +3244,10 @@ char **environ;
 #endif
 static char *_unisa_envv[4096];
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_environ_init
-__attribute__((constructor)) static void _unisa_environ_init(void) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _unisa_environ_init(void);   /* RT-FN: the RT_UNIT unit's constructor fills environ once */
+#else
+__attribute__((constructor)) __UNISA_LIBC_LINKAGE void _unisa_environ_init(void) {
     int __u_k; int __u_n;
     if (_unisa_env) return;                 /* another unit's constructor already filled it */
 #if defined(_WIN32) && !defined(_UNISA_NO_HOSTCALL)
@@ -3186,6 +3272,7 @@ __attribute__((constructor)) static void _unisa_environ_init(void) {
     _unisa_envv[__u_n] = 0;
     _unisa_env = _unisa_envv;
 }
+#endif
 #endif
 #endif
 
@@ -3462,7 +3549,10 @@ char **environ;
 #endif
 static char *_unisa_envv[4096];
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_environ_init
-__attribute__((constructor)) static void _unisa_environ_init(void) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _unisa_environ_init(void);   /* RT-FN: the RT_UNIT unit's constructor fills environ once */
+#else
+__attribute__((constructor)) __UNISA_LIBC_LINKAGE void _unisa_environ_init(void) {
     int __u_k; int __u_n;
     if (_unisa_env) return;                 /* another unit's constructor already filled it */
 #if defined(_WIN32) && !defined(_UNISA_NO_HOSTCALL)
@@ -3487,6 +3577,7 @@ __attribute__((constructor)) static void _unisa_environ_init(void) {
     _unisa_envv[__u_n] = 0;
     _unisa_env = _unisa_envv;
 }
+#endif
 #endif
 #endif
 
@@ -3819,7 +3910,16 @@ static void free(void *__u_q) {
 #ifndef _UNISA_SYS_EXIT_H
 #define _UNISA_SYS_EXIT_H
 
-static void exit();   /* 0.0.35 H1: static like its definition below (C99 6.2.2p7); before the definition, as <stdlib.h> always had it (0.0.33 D3': after it, the redeclaration typed exit int and E3 refused assert's (printf(...), exit(1))) */
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void exit();
+#elif defined(RT_FN) && defined(RT_UNIT)
+void exit();
+#else
+static void exit();
+#endif
+/* RT-FN: the prototype follows the linkage of the definition below (RT-DEDUP-FIX defect one: a static
+   prototype made the RT_UNIT definition static, and the other units' extern did not resolve). */
+/* 0.0.35 H1: static like its definition below (C99 6.2.2p7); before the definition, as <stdlib.h> always had it (0.0.33 D3': after it, the redeclaration typed exit int and E3 refused assert's (printf(...), exit(1))) */
 /* RT-SHARED: the stream table is ONE object for the whole program.
  *
  * Same three-way switch LIBCUNIT used for the carried functions: with neither
@@ -3857,10 +3957,14 @@ _U_SHARED char _u_st_buf[_U_NST * _U_BUFSZ];
 _U_SHARED int _u_st_bpos[_U_NST];
 _U_SHARED int _u_st_blen[_U_NST];
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_copy
-static void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n);
+#else
+__UNISA_LIBC_LINKAGE void _u_st_copy(char *__u_d, const char *__u_s, __u_word __u_n) {
     __u_word __u_j; __u_j = 0;
     while (__u_j < __u_n) { __u_d[__u_j] = __u_s[__u_j]; __u_j = __u_j + 1; }
 }
+#endif
 #endif
 _U_SHARED int _u_st_wlen[_U_NST];             /* D3': bytes waiting in the buffer to be written */
 _U_SHARED int _u_st_ro[_U_NST];               /* opened "r" without "+": a write fails with EBADF [C99 7.19.5.3] */
@@ -3874,7 +3978,10 @@ _U_SHARED int _u_st_n;
    __write gate calls an error: negative on POSIX and the VM, 0 on Windows
    (WriteFile's count); an answer larger than asked is not trusted. */
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_raw
-static __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n);
+#else
+__UNISA_LIBC_LINKAGE __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
     __u_word __u_done; __u_word __u_r;
     __u_done = 0;
     while (__u_done < __u_n) {
@@ -3895,8 +4002,12 @@ static __u_word _u_st_raw(int __u_fd, const char *__u_p, __u_word __u_n) {
     return __u_n;
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_wflush
-static int _u_st_wflush(int __u_i) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int _u_st_wflush(int __u_i);
+#else
+__UNISA_LIBC_LINKAGE int _u_st_wflush(int __u_i) {
     __u_word __u_k;
     if (__u_i < 0 || _u_st_wlen[__u_i] == 0) return 0;
     __u_k = _u_st_wlen[__u_i]; _u_st_wlen[__u_i] = 0;
@@ -3904,14 +4015,22 @@ static int _u_st_wflush(int __u_i) {
     return 0;
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN__u_st_flushall
-static void _u_st_flushall(void) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _u_st_flushall(void);
+#else
+__UNISA_LIBC_LINKAGE void _u_st_flushall(void) {
     int __u_i; __u_i = 0;
     while (__u_i < _u_st_n) { _u_st_wflush(__u_i); __u_i = __u_i + 1; }
 }
 #endif
+#endif
 #if !__UNISA_FTRIM_LIBC || __UN_exit
-static void exit(int __u_code) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void exit(int __u_code);
+#else
+__UNISA_LIBC_LINKAGE void exit(int __u_code) {
     /* the atexit handlers, last registered first (C99 7.20.4.3p3) */
     while (_unisa_natexit > 0) {
         _unisa_natexit = _unisa_natexit - 1;
@@ -3920,6 +4039,7 @@ static void exit(int __u_code) {
     _u_st_flushall();   /* streams last (C99 7.20.4.3p4) */
     __exit(__u_code);
 }
+#endif
 #endif
 #endif
 
@@ -4824,12 +4944,16 @@ static void *bsearch(const void *__u_key, const void *__u_v, __u_word __u_n, __u
    also where a return from main ends up, since the entry stub calls `exit`
    whenever this header defined one.  Thirty-two is C's minimum (7.20.4.2). */
 #if !__UNISA_FTRIM_LIBC || __UN_atexit
-static int atexit(void (*__u_fn)(void)) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern int atexit(void (*__u_fn)(void));
+#else
+__UNISA_LIBC_LINKAGE int atexit(void (*__u_fn)(void)) {
     if (_unisa_natexit >= 32) return 0 - 1;
     _unisa_atexit[_unisa_natexit] = __u_fn;
     _unisa_natexit = _unisa_natexit + 1;
     return 0;
 }
+#endif
 #endif
 
 /* The environment is where a Unix kernel leaves it: after argv's NULL.
@@ -4863,7 +4987,10 @@ char **environ;
 #endif
 static char *_unisa_envv[4096];
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_environ_init
-__attribute__((constructor)) static void _unisa_environ_init(void) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern void _unisa_environ_init(void);   /* RT-FN: the RT_UNIT unit's constructor fills environ once */
+#else
+__attribute__((constructor)) __UNISA_LIBC_LINKAGE void _unisa_environ_init(void) {
     int __u_k; int __u_n;
     if (_unisa_env) return;                 /* another unit's constructor already filled it */
 #if defined(_WIN32) && !defined(_UNISA_NO_HOSTCALL)
@@ -4888,6 +5015,7 @@ __attribute__((constructor)) static void _unisa_environ_init(void) {
     _unisa_envv[__u_n] = 0;
     _unisa_env = _unisa_envv;
 }
+#endif
 #endif
 #endif
 
@@ -5588,11 +5716,15 @@ static ssize_t read(int __u_fd, void *__u_buf, size_t __u_n) {
 }
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_write
-static ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n);
+#else
+__UNISA_LIBC_LINKAGE ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n) {
     __u_word __u_r; __u_r = __write(__u_fd, (char *)__u_buf, (__u_word)__u_n);
     if (__u_r < 0) { errno = (int)(0 - __u_r); return -1; }
     return __u_r;
 }
+#endif
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_close
 static int close(int __u_fd) {
@@ -7084,11 +7216,15 @@ static ssize_t read(int __u_fd, void *__u_buf, size_t __u_n) {
 }
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_write
-static ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n);
+#else
+__UNISA_LIBC_LINKAGE ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n) {
     __u_word __u_r; __u_r = __write(__u_fd, (char *)__u_buf, (__u_word)__u_n);
     if (__u_r < 0) { errno = (int)(0 - __u_r); return -1; }
     return __u_r;
 }
+#endif
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_close
 static int close(int __u_fd) {
@@ -9433,7 +9569,26 @@ extern char **environ;
 #define SAFEDEL_DEPTH 128
 #define SAFEDEL_PATHLEN 4096
 
-struct unisa_safedel_env { char home[SAFEDEL_PATHLEN], cwd[SAFEDEL_PATHLEN], cwdrepo[SAFEDEL_PATHLEN], tmp[2][SAFEDEL_PATHLEN], chains[SAFEDEL_PATHLEN]; const char *tmpwhy[2]; };
+/* Regenerable cache subdirectories of $HOME/.cache/unisacc whose children may be deleted (strictly below the
+   subdirectory only, never the subdirectory itself).  X(name, ceiling, reason): the ceiling is the entry limit for ONE
+   target below that subdirectory (an explicit larger max_files is clamped to it); each is about twice the largest single
+   child measured on 2026-12-04 (helpers-try 166735, check-devsvc-core 37055, v018-prov 61244, check-precommit-gates 19512,
+   symindex 4446, e3cache/prep-cache children are single files, tlib 117); the unmeasured small ones get 20000.
+   Everything else under .cache/unisacc (ident-helper, .managers, derived, devsvc, release-* evidence, ...) stays refused. */
+#define SAFEDEL_CACHE_DIRS(X) \
+    X("helpers-try", 400000L, "helper trial checkouts, rebuilt by the helper builder") \
+    X("e3cache", 1000L, "content-addressed plan files, recomputed on a miss") \
+    X("check-devsvc-core", 100000L, "check-devsvc-core scratch trees, recreated per run") \
+    X("check-guard-hook", 20000L, "check-guard-hook scratch trees, recreated per run") \
+    X("check-precommit-gates", 50000L, "check-precommit-gates fixtures, recreated per run") \
+    X("symindex", 20000L, "symbol index shards, rebuilt from the sources") \
+    X("tlib", 1000L, "tool library compile cache, recompiled on a miss") \
+    X("prep-cache", 1000L, "prep cache entries, rebuilt on a miss") \
+    X("speed-probes", 20000L, "speed probe scratch output, rerun to recreate") \
+    X("v018-prov", 150000L, "v0.1.18 provisional trees, regenerable from the tag") \
+    X("t20", 20000L, "t20 scratch trees, recreated per run")
+
+struct unisa_safedel_env { char home[SAFEDEL_PATHLEN], cwd[SAFEDEL_PATHLEN], cwdrepo[SAFEDEL_PATHLEN], tmp[2][SAFEDEL_PATHLEN], chains[SAFEDEL_PATHLEN], cache[SAFEDEL_PATHLEN]; const char *tmpwhy[2]; };
 
 static int unisa_safedel(const char *path, unsigned flags, __u_word max_files, char *why, int whylen);
 static int unisa_safedel_purge_trash(const char *home, __u_word hours, __u_word max_files, unsigned flags, char *why, int whylen);
@@ -9511,16 +9666,18 @@ static __u_uword _unisa_sd_seq(void) { static __u_uword n; return n++; }
 #if !__UNISA_FTRIM_LIBC || __UN__unisa_sd_env
 static void _unisa_sd_env(struct unisa_safedel_env *e) {
 #ifdef _WIN32
-    e->home[0] = e->cwd[0] = e->cwdrepo[0] = e->tmp[0][0] = e->tmp[1][0] = e->chains[0] = 0; e->tmpwhy[0] = e->tmpwhy[1] = "Windows";
+    e->home[0] = e->cwd[0] = e->cwdrepo[0] = e->tmp[0][0] = e->tmp[1][0] = e->chains[0] = e->cache[0] = 0; e->tmpwhy[0] = e->tmpwhy[1] = "Windows";
 #else
     const char *h = getenv("HOME"), *t = getenv("TMPDIR"); char c[SAFEDEL_PATHLEN]; int i;
-    e->home[0] = e->cwd[0] = e->cwdrepo[0] = e->tmp[0][0] = e->tmp[1][0] = e->chains[0] = 0; e->tmpwhy[0] = e->tmpwhy[1] = 0;
+    e->home[0] = e->cwd[0] = e->cwdrepo[0] = e->tmp[0][0] = e->tmp[1][0] = e->chains[0] = e->cache[0] = 0; e->tmpwhy[0] = e->tmpwhy[1] = 0;
     if (h && h[0] && _unisa_sd_real(h, e->home) != 0) e->home[0] = 0;
     if (e->home[0] && e->home[1]) {   /* the release-chain root HOME/.cache/unisacc/chains: whitelisted only when it resolves to exactly that
                                          lexical path (no symlink in the middle) */
         char l[SAFEDEL_PATHLEN], rr[SAFEDEL_PATHLEN];
         if (_unisa_sd_join(l, e->home, ".cache/unisacc/chains") == 0 && _unisa_sd_real(l, rr) == 0 && !strcmp(rr, l))
             memcpy(e->chains, rr, strlen(rr) + 1);
+        if (_unisa_sd_join(l, e->home, ".cache/unisacc") == 0 && _unisa_sd_real(l, rr) == 0 && !strcmp(rr, l))
+            memcpy(e->cache, rr, strlen(rr) + 1);   /* the cache root, again only when no symlink is in its path */
     }
     if (!getcwd(c, sizeof c) || _unisa_sd_real(c, e->cwd) != 0) e->cwd[0] = 0;
     if (e->cwd[0] && !_unisa_sd_repo(e->cwd, e->cwdrepo)) e->cwdrepo[0] = 0;
@@ -9566,13 +9723,20 @@ static int _unisa_sd_policy(const struct unisa_safedel_env *e, const char *path,
         if (!strcmp(t, e->chains)) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, path, "is the chains root itself: ", t);
         if (_unisa_sd_below(t, e->chains)) { memcpy(home, e->chains, strlen(e->chains) + 1); return SAFEDEL_OK; }
     }
+    if (e->cache[0] && _unisa_sd_below(t, e->cache)) {   /* a listed regenerable cache subdirectory: strictly below it only */
+        const char *rel = t + strlen(e->cache) + 1; size_t n, k;
+#define SAFEDEL_X(nm, ce, wy) n = strlen(nm); \
+        if (!strncmp(rel, nm, n) && rel[n] == '/' && rel[n + 1]) { k = (size_t)(rel - t) + n; memcpy(home, t, k); home[k] = 0; return SAFEDEL_OK; }
+        SAFEDEL_CACHE_DIRS(SAFEDEL_X)
+#undef SAFEDEL_X
+    }
     if (!e->tmp[0][0] && !e->tmp[1][0]) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, path, "is outside every repository and there is no temp root: ", e->tmpwhy[0]);
     {   /* the deeper of the temp roots that holds T (TMPDIR=/tmp/x: /tmp/x/y trashes into /tmp/x/.trash); a temp root
            itself, or an ancestor of one ($TMPDIR=/tmp/x from /tmp's view), is never a target */
         int i, k = -1;
         for (i = 0; i < 2; i++) if (e->tmp[i][0] && _unisa_sd_within(e->tmp[i], t)) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, path, "is a temp root or an ancestor of one: ", t);
         for (i = 0; i < 2; i++) if (e->tmp[i][0] && _unisa_sd_below(t, e->tmp[i]) && (k < 0 || strlen(e->tmp[i]) > strlen(e->tmp[k]))) k = i;
-        if (k < 0) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, path, "is not strictly under a whitelisted root ($TMPDIR, /tmp, <repo>/out, <repo>/.trash, $HOME/.cache/unisacc/chains): ", t);
+        if (k < 0) return _unisa_sd_say(why, whylen, SAFEDEL_REFUSED, path, "is not strictly under a whitelisted root ($TMPDIR, /tmp, <repo>/out, <repo>/.trash, $HOME/.cache/unisacc/chains, or a child of a listed regenerable $HOME/.cache/unisacc/<subdir>, see SAFEDEL_CACHE_DIRS): ", t);
         memcpy(home, e->tmp[k], strlen(e->tmp[k]) + 1);
     }
     return SAFEDEL_OK;
@@ -9774,10 +9938,19 @@ static int _unisa_sd_run(const char *path, unsigned flags, __u_word max_files, _
     struct unisa_safedel_env e; char t[SAFEDEL_PATHLEN], home[SAFEDEL_PATHLEN], tr[SAFEDEL_PATHLEN], sd[SAFEDEL_PATHLEN], dest[SAFEDEL_PATHLEN], stamp[20];
     int islink, absent, rc, k, er; struct stat st; long cnt = 0, now; unsigned long i;
     *count = 0;
-    if (max_files <= 0) max_files = SAFEDEL_MAX_FILES;
     _unisa_sd_env(&e);
     rc = _unisa_sd_check(&e, path, t, home, &islink, &absent, why, whylen);
     if (rc) return rc;
+    {   /* the entry ceiling: SAFEDEL_MAX_FILES, or for a listed cache subdirectory its own (an explicit larger one is clamped) */
+        long cl = SAFEDEL_MAX_FILES; int hit = 0; const char *nm = home;
+        if (e.cache[0] && _unisa_sd_below(home, e.cache)) {
+            nm = home + strlen(e.cache) + 1;
+#define SAFEDEL_X(n2, ce, wy) if (!strcmp(nm, n2)) { cl = ce; hit = 1; }
+            SAFEDEL_CACHE_DIRS(SAFEDEL_X)
+#undef SAFEDEL_X
+        }
+        if (max_files <= 0 || (hit && max_files > cl)) max_files = cl;
+    }
     if (absent) return _unisa_sd_say(why, whylen, SAFEDEL_OK, path, "absent (nothing to delete)", "");
     if (lstat(t, &st) != 0) return _unisa_sd_say(why, whylen, SAFEDEL_FAILED, path, "cannot lstat: ", strerror(errno));
     {   /* a mount point (a bind mount of $HOME under /tmp, say) is another file system than its parent: refused */

@@ -1,0 +1,88 @@
+/* tools/check-prelude-scan-cond.cx -- the implicit-prelude name scan (exec/pp/autoinc-byte.tsv AS*, and the
+ * included-header scan in exec/pp/ftrim-libc-byte.tsv QH*) must not see names inside an `#if 0` block.
+ *   sh ./unisacc.com tools/check-prelude-scan-cond.cx --        (product: $UNISACC_COM, default ./unisacc.com)
+ * Each fixture is compiled with `PRODUCT -o OUT FIX.cx` in a private directory and the output bytes compared:
+ *   if0.src        #if 0 block holding rename() in the root source: bytes equal the plain base
+ *   if0.nested     #if 0 holding a nested #ifdef/#endif and strlen(): bytes equal the base
+ *   if0.header     a quoted user header whose #if 0 block holds rename(): bytes equal the header without it
+ *   live.src       rename() in live code: bytes differ from the base (the library body is still pulled in)
+ *   if1.src        #if 1 block holding rename(): bytes differ from the base (only #if 0 is skipped)
+ *   else.live      #if 0 ... #else rename() ... #endif: bytes differ from the base (the #else arm is live)
+ * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_PRELUDE_SCAN_COND<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use cxlib.netpack
+
+static char pc_root[4096], pc_work[4096], pc_prod[4200];
+static int pc_elf, pc_pass, pc_fail;
+
+static void pc_note(int ok, const char *name, const char *detail) {
+    printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? detail : "-");
+    if (ok) pc_pass++; else pc_fail++;
+}
+static void pc_die(const char *m) { fprintf(stderr, "check-prelude-scan-cond: REFUSE %s\n", m); exit(2); }
+static void pc_put(const char *name, const char *s) {
+    char p[4400]; tx_snprintf(p, sizeof p, "%s/%s", pc_work, name);
+    if (sy_write_file(p, s, tx_len(s, 1L << 20), 0644)) pc_die(p);
+}
+/* compile NAME.cx to NAME.out; returns the output bytes (caller frees) or 0 on failure */
+static unsigned char *pc_build(const char *name, int64_t *n) {
+    char src[4400], out[4400], why[512]; char *av[8]; const char *env[2]; np_result r = {0}; int k = 0, t;
+    unsigned char *b = 0;
+    tx_snprintf(src, sizeof src, "%s/%s.cx", pc_work, name); tx_snprintf(out, sizeof out, "%s/%s.out", pc_work, name);
+    if (!pc_elf) av[k++] = "sh";
+    av[k++] = pc_prod; av[k++] = "-o"; av[k++] = out; av[k++] = src; av[k] = 0;
+    env[0] = "UNISA_CONTAINER="; env[1] = 0;
+    t = np_run(av, pc_work, (char *const *)env, 80, &r, why, sizeof why);
+    if (t || r.rc != 0) { fprintf(stderr, "check-prelude-scan-cond: build %s rc=%d t=%d %s\n", name, r.rc, t, why); np_free(&r); return 0; }
+    np_free(&r);
+    if (sy_read_file(out, &b, n, 1L << 26)) return 0;
+    return b;
+}
+static void pc_cmp(const char *name, const char *a, const char *b, int want_same) {
+    int64_t na = 0, nb = 0; unsigned char *x = pc_build(a, &na), *y = pc_build(b, &nb); char det[256]; int same;
+    if (!x || !y) { pc_note(0, name, "build failed"); mm_free(x); mm_free(y); return; }
+    same = na == nb && !memcmp(x, y, (size_t)na);
+    tx_snprintf(det, sizeof det, "%s=%ld %s=%ld same=%d want_same=%d", a, (long)na, b, (long)nb, same, want_same);
+    pc_note(same == want_same, name, det);
+    mm_free(x); mm_free(y);
+}
+
+int main(int argc, char **argv) {
+    char p[4300]; const char *e, *td;
+    (void)argv;
+    if (argc != 1) pc_die("usage: check-prelude-scan-cond.cx --");
+    if (!getcwd(pc_root, sizeof pc_root)) pc_die("getcwd");
+    e = sy_env("UNISACC_COM");
+    tx_snprintf(p, sizeof p, "%s/unisacc.com", pc_root);
+    if (!realpath(e && e[0] ? e : p, pc_prod)) pc_die("product path");
+    { unsigned char *mg = 0; int64_t n = 0;
+      if (sy_read_file(pc_prod, &mg, &n, 1L << 26) || !mg) pc_die("read product");
+      pc_elf = n > 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F';
+      mm_free(mg); }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "check-prelude-scan-cond-", pc_work, (int)sizeof pc_work)) pc_die("mkdtemp");
+    pc_put("base.cx", "int main(int c, char **v) {\n    (void)v;\n    return c - 1;\n}\n");
+    pc_put("if0.cx", "int main(int c, char **v) {\n    (void)v;\n#if 0\n    (void)rename(v[0], v[1]);\n#endif\n    return c - 1;\n}\n");
+    pc_put("nest.cx", "int main(int c, char **v) {\n    (void)v;\n#if 0\n#ifdef X\n    (void)rename(v[0], v[1]);\n#endif\n    (void)strlen(v[0]);\n#endif\n    return c - 1;\n}\n");
+    pc_put("live.cx", "int main(int c, char **v) {\n    (void)v;\n    (void)rename(v[0], v[1]);\n    return c - 1;\n}\n");
+    pc_put("if1.cx", "int main(int c, char **v) {\n    (void)v;\n#if 1\n    (void)rename(v[0], v[1]);\n#endif\n    return c - 1;\n}\n");
+    pc_put("else.cx", "int main(int c, char **v) {\n    (void)v;\n#if 0\n    (void)strlen(v[0]);\n#else\n    (void)rename(v[0], v[1]);\n#endif\n    return c - 1;\n}\n");
+    pc_put("h0.h", "static int h_v(int c) { return c - 1; }\n");
+    pc_put("h1.h", "static int h_v(int c) { return c - 1; }\n#if 0\nstatic int h_w(char **v) { return rename(v[0], v[1]); }\n#endif\n");
+    pc_put("hb.cx", "#include \"h0.h\"\nint main(int c, char **v) {\n    (void)v;\n    return h_v(c);\n}\n");
+    pc_put("hi.cx", "#include \"h1.h\"\nint main(int c, char **v) {\n    (void)v;\n    return h_v(c);\n}\n");
+    pc_cmp("if0.src", "base", "if0", 1);
+    pc_cmp("if0.nested", "base", "nest", 1);
+    pc_cmp("if0.header", "hb", "hi", 1);
+    pc_cmp("live.src", "base", "live", 0);
+    pc_cmp("if1.src", "base", "if1", 0);
+    pc_cmp("else.live", "base", "else", 0);
+    printf("CHECK_PRELUDE_SCAN_COND\tpass=%d\tfail=%d\n", pc_pass, pc_fail);
+    return pc_fail ? 1 : 0;
+}

@@ -2366,3 +2366,264 @@ void cxm_set_on(int v) { cxm_on = v; }
 static int (*cxm_lazy)(void);
 void cxm_defer(int (*f)(void)) { cxm_lazy = f; }
 int cxm_on_now(void) { int (*f)(void); f = cxm_lazy; cxm_lazy = 0; if (f) f(); return cxm_on; }
+/* ---- plan memo support (cx/runtime/rcident.cx, rk_plan). The plan of a program with one command-line root
+   that is not a module does not read the text inside the root's function bodies, with two exceptions that
+   are checked again on the edited root: a directive line inside a body (kept in the projection below) and a
+   call to a function the root cannot see (the hidden names, scanned again by cxm_scanreg). cxm_memo_put
+   writes the lines a finished plan leaves for the memo. cxm_memo_get checks them against the root as it is
+   now and restores the state the driver reads (cxm_find, cxm_include_count, cxm_incpath, cxm_on_now). */
+static char cxm_pj[CXM_SRCMAX + 1];
+static int cxm_nosay(int fd, char *s, int n) { (void)fd; (void)s; return n; }
+/* What the planner says on fd 2 during a plan that succeeds is its warnings. They are kept with the memo lines
+   and said again by cxm_memo_get, so a run whose plan is taken from the lines prints what a plan would. */
+static int (*cxm_say0)(int, char *, int);
+static char cxm_wlog[8192]; static int cxm_nwlog; static int cxm_wbad;
+static int cxm_recsay(int fd, char *s, int n) {
+    int k;
+    if (fd == 2) {
+        k = 0;
+        while (k < n) { if (cxm_nwlog < 8191) { cxm_wlog[cxm_nwlog] = s[k]; cxm_nwlog = cxm_nwlog + 1; } else cxm_wbad = 1; k = k + 1; }
+    }
+    return cxm_say0(fd, s, n);
+}
+/* before a plan whose memo lines will be asked for */
+void cxm_memo_arm(void) {
+    if (cxm_sayi != cxm_recsay) { cxm_say0 = cxm_sayi; cxm_sayi = cxm_recsay; }
+    cxm_nwlog = 0; cxm_wbad = 0;
+}
+/* The plan-relevant text of the loaded unit, into cxm_pj: every byte outside the function bodies cxm_scan
+   finds (same body rule: `{` after `)` at depth 0 with no `=` in the item), and every directive line inside
+   them. Returns its length, or -1 for a unit with a pragma whose check reads bodies or makes it a module
+   (module, export, owns, safe, unsafe): such a unit never gets a projection. */
+static int cxm_projtext(void) {
+    char *s; int n; int i; int j; int depth; int ib; int body; int eq; int last; int q; int e; int w; int a; int b; int wb; int we; int bol; int inb;
+    s = cxm_src; n = cxm_nsrc; i = 0; depth = 0; ib = 0 - 1; body = 0 - 1; eq = 0; last = 0; w = 0; bol = 1;
+    while (i < n) {
+        if (s[i] == '\n') { bol = 1; if (body < 0) { cxm_pj[w] = s[i]; w = w + 1; } i = i + 1; continue; }
+        if ((s[i] & 255) <= 32) { if (body < 0) { cxm_pj[w] = s[i]; w = w + 1; } i = i + 1; continue; }
+        if (bol && s[i] == '#') {
+            e = i;
+            while (e < n && !(s[e] == '\n' && (e == 0 || s[e - 1] != 1))) e = e + 1;
+            b = cxm_id(s, i + 1, e, &a);
+            if (cxm_eqn(s + a, b - a, "pragma")) {
+                we = cxm_id(s, b, e, &wb);
+                if ((cxm_eqn(s + wb, we - wb, "unisa") || cxm_eqn(s + wb, we - wb, "cx")) && (we >= e || (s[we] & 255) <= 32)) {
+                    b = cxm_word(s, we, e, &a);
+                    if (cxm_eqn(s + a, b - a, "module") || cxm_eqn(s + a, b - a, "export") || cxm_eqn(s + a, b - a, "owns") ||
+                        cxm_eqn(s + a, b - a, "safe") || cxm_eqn(s + a, b - a, "unsafe")) return 0 - 1;
+                }
+            }
+            cxm_pj[w] = '\n'; w = w + 1;
+            j = i; while (j < e) { cxm_pj[w] = s[j]; w = w + 1; j = j + 1; }
+            i = e; continue;
+        }
+        bol = 0;
+        if (ib < 0) { ib = i; body = 0 - 1; eq = 0; }
+        if (s[i] == '"' || s[i] == 39) {
+            q = s[i]; j = i; i = i + 1;
+            while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\') i = i + 1; i = i + 1; }
+            if (i < n && s[i] == q) i = i + 1;
+            if (body < 0) { while (j < i && j < n) { cxm_pj[w] = s[j]; w = w + 1; j = j + 1; } }
+            last = q; continue;
+        }
+        if (cxm_idch(s[i] & 255)) {
+            j = i;
+            while (i < n && cxm_idch(s[i] & 255)) i = i + 1;
+            if (body < 0) { while (j < i) { cxm_pj[w] = s[j]; w = w + 1; j = j + 1; } }
+            last = 'a'; continue;
+        }
+        inb = body >= 0;
+        if (s[i] == '(' || s[i] == '[') depth = depth + 1;
+        if (s[i] == ')' || s[i] == ']') { if (depth > 0) depth = depth - 1; }
+        if (s[i] == '=' && depth == 0) eq = 1;
+        if (s[i] == '{') { if (depth == 0 && eq == 0 && last == ')' && body < 0) body = i; depth = depth + 1; }
+        if (s[i] == '}') {
+            if (depth > 0) depth = depth - 1;
+            if (depth == 0 && body >= 0) { cxm_pj[w] = '}'; w = w + 1; ib = 0 - 1; body = 0 - 1; i = i + 1; last = '}'; continue; }
+        }
+        if (s[i] == ';' && depth == 0) ib = 0 - 1;
+        if (!inb) { cxm_pj[w] = s[i]; w = w + 1; }
+        last = s[i]; i = i + 1;
+    }
+    return w;
+}
+static char *cxm_mp_o; static int cxm_mp_n; static int cxm_mp_cap; static int cxm_mp_bad;
+static void cxm_mpc(int c) { if (cxm_mp_n + 1 >= cxm_mp_cap) { cxm_mp_bad = 1; return; } cxm_mp_o[cxm_mp_n] = (char)c; cxm_mp_n = cxm_mp_n + 1; }
+static void cxm_mpd(int v) {
+    char d[16]; int n; n = 0;
+    if (v < 0) { cxm_mpc('-'); v = 0 - v; }
+    if (v == 0) { d[0] = '0'; n = 1; }
+    while (v > 0) { d[n] = (char)('0' + v % 10); n = n + 1; v = v / 10; }
+    while (n > 0) { n = n - 1; cxm_mpc(d[n]); }
+}
+static void cxm_mpl(int tag, char *s) {
+    if (!s[0]) { cxm_mp_bad = 1; return; }
+    cxm_mpc(tag); cxm_mpc(' ');
+    while (*s) { if (*s == '\n') cxm_mp_bad = 1; cxm_mpc(*s); s = s + 1; }
+    cxm_mpc('\n');
+}
+static int cxm_ownkind(int i) { return cxm_symk[i] == 0 || cxm_symk[i] == 2 || cxm_symk[i] == 3; }
+/* After a successful plan: the memo lines into OUT (each ends with a newline). x: the digest of the root's
+   projection. s: one name per line, every function some other unit owns and the root cannot see through its
+   uses. n, a, b, f, t, i, r: the unit list with each unit's renamed body, interface files and forced interface
+   list, and the renamed-interface pool. w: the warnings the plan printed. Returns the length, or 0 when this
+   plan gets no such lines: cxm_memo_arm was not called before it, its warnings did not fit, -funit,
+   more than one command-line source, a root that is a module or was rewritten, or a root pragma listed at
+   cxm_projtext. */
+int cxm_memo_put(char *out, int cap) {
+    int u; int k; int i; int j; int ou; int sv; int dup; char hex[80]; int (*say)(int, char *, int);
+    if (cxm_sayi != cxm_recsay) return 0;            /* not armed: the plan's warnings are not known */
+    cxm_sayi = cxm_say0;
+    if (cxm_wbad || !cxm_on || cxm_funit || cxm_rootn != 1 || cxm_n < 1 || !cxm_iscx[0] || cxm_lib[0] || cxm_bodysrc[0][0]) return 0;
+    say = cxm_sayi; cxm_sayi = cxm_nosay;
+    k = cxm_load(cxm_arg[0], 0);
+    cxm_sayi = say;
+    if (k) return 0;
+    k = cxm_projtext();
+    if (k < 0) return 0;
+    hex[0] = 0; hex[64] = 0; cxm_digest(cxm_pj, k, hex); hex[64] = 0;
+    if (cxm_len(hex) != 64) return 0;
+    cxm_mp_o = out; cxm_mp_cap = cap; cxm_mp_n = 0; cxm_mp_bad = 0;
+    cxm_mpl('x', hex);
+    i = 0;
+    while (i < cxm_nsym) {
+        if (cxm_ownkind(i)) {
+            dup = 0; j = cxm_hd[cxm_hv(cxm_sym[i])];
+            while (j) { j = j - 1; if (j < i && cxm_ownkind(j) && cxm_eq(cxm_sym[j], cxm_sym[i])) dup = 1; j = cxm_hn[j]; }
+            if (!dup && cxm_owner(cxm_sym[i], &ou) && ou != 0) {
+                sv = cxm_nloc; cxm_nloc = 0; j = cxm_sees(0, cxm_sym[i]); cxm_nloc = sv;
+                if (!j) cxm_mpl('s', cxm_sym[i]);
+            }
+        }
+        i = i + 1;
+    }
+    cxm_mpc('n'); cxm_mpc(' '); cxm_mpd(cxm_n); cxm_mpc('\n');
+    u = 0;
+    while (u < cxm_n) {
+        cxm_mpl('a', cxm_arg[u]);
+        if (cxm_bodysrc[u][0]) cxm_mpl('b', cxm_bodysrc[u]);
+        if (cxm_full[u][0]) cxm_mpl('f', cxm_full[u]);
+        if (cxm_typ[u][0]) cxm_mpl('t', cxm_typ[u]);
+        if (cxm_ninc[u] > 0) {
+            cxm_mpc('i');
+            k = 0; while (k < cxm_ninc[u]) { cxm_mpc(' '); cxm_mpd(cxm_inc[u][k]); k = k + 1; }
+            cxm_mpc('\n');
+        }
+        u = u + 1;
+    }
+    k = 0; while (k < cxm_nren) { cxm_mpl('r', cxm_renpool[k]); k = k + 1; }
+    i = 0;
+    while (i < cxm_nwlog) {                          /* the warnings, one line each */
+        j = i; while (j < cxm_nwlog && cxm_wlog[j] != '\n') j = j + 1;
+        if (j >= cxm_nwlog) { cxm_mp_bad = 1; break; }
+        cxm_wlog[j] = 0; cxm_mpl('w', cxm_wlog + i); cxm_wlog[j] = '\n';
+        i = j + 1;
+    }
+    return cxm_mp_bad ? 0 : cxm_mp_n;
+}
+/* the root named by the a line, checked against the x and s lines; 0 when its plan is still the recorded one */
+static int cxm_memo_chk(char *b, int n, char *xh, char *root) {
+    int k; int at; char hex[80];
+    cxm_n = 2; cxm_on = 1; cxm_symreset(); cxm_nloc = 0; cxm_badcalls = 0;
+    cxm_arg[0] = root; cxm_arg[1] = root; cxm_nuse[0] = 0; cxm_nuse[1] = 0; cxm_lib[0] = 0; cxm_lib[1] = 1;
+    cxm_cpy(cxm_path[0], root, CXM_PATHW); cxm_cpy(cxm_path[1], root, CXM_PATHW);
+    cxm_cpy(cxm_name[0], "root", CXM_NAMEW); cxm_cpy(cxm_name[1], "module", CXM_NAMEW);
+    if (cxm_load(root, 0)) return 1;
+    k = cxm_projtext();
+    if (k < 0) return 1;
+    hex[0] = 0; hex[64] = 0; cxm_digest(cxm_pj, k, hex); hex[64] = 0;
+    if (!cxm_eq(hex, xh)) return 1;
+    at = 0;
+    while (at < n) {
+        if (b[at] == 's' && cxm_addsym(b + at + 2, cxm_len(b + at + 2), 1, 0, 0, 0, 0)) return 1;
+        at = at + cxm_len(b + at) + 1;
+    }
+    cxm_unitinc = cxm_hasinc();
+    if (cxm_scan(0, 1)) return 1;
+    k = 0;
+    while (k < cxm_nitem) {
+        if (cxm_scanreg(0, cxm_src, cxm_ib[k], cxm_ie[k], cxm_iline[k])) return 1;
+        k = k + 1;
+    }
+    return cxm_badcalls ? 1 : 0;
+}
+static int cxm_memo_state(char *b, int n) {
+    int at; int u; int nu; int k; int v; int neg; int t; int x; char *p;
+    cxm_symreset(); cxm_nloc = 0; cxm_nren = 0; nu = 0 - 1; u = 0 - 1; at = 0;
+    while (at < n) {
+        t = b[at]; p = b + at + 2;
+        if (t == 'n') {
+            if (nu >= 0) return 1;
+            v = 0; while (*p >= '0' && *p <= '9' && v < 100000) { v = v * 10 + (*p - '0'); p = p + 1; }
+            if (*p || v < 1 || v > CXM_MAXU) return 1;
+            nu = v;
+            k = 0; while (k < nu) { cxm_ninc[k] = 0; cxm_bodysrc[k][0] = 0; cxm_full[k][0] = 0; cxm_typ[k][0] = 0; k = k + 1; }
+        } else if (t == 'a') {
+            u = u + 1;
+            if (nu < 0 || u >= nu) return 1;
+            cxm_arg[u] = p;
+        } else if (t == 'b' || t == 'f' || t == 't') {
+            if (u < 0 || cxm_len(p) >= CXM_PATHW) return 1;
+            cxm_cpy(t == 'b' ? cxm_bodysrc[u] : (t == 'f' ? cxm_full[u] : cxm_typ[u]), p, CXM_PATHW);
+        } else if (t == 'i') {
+            if (u < 0) return 1;
+            while (*p) {
+                neg = 0; v = 0;
+                if (*p == '-') { neg = 1; p = p + 1; }
+                if (*p < '0' || *p > '9') return 1;
+                while (*p >= '0' && *p <= '9' && v < 100000000) { v = v * 10 + (*p - '0'); p = p + 1; }
+                if (*p == ' ') p = p + 1; else if (*p) return 1;
+                if (cxm_ninc[u] >= CXM_MAXU) return 1;
+                cxm_inc[u][cxm_ninc[u]] = neg ? 0 - v : v; cxm_ninc[u] = cxm_ninc[u] + 1;
+            }
+        } else if (t == 'r') {
+            if (cxm_nren >= CXM_MAXU * CXM_MAXDECL || cxm_len(p) >= CXM_PATHW) return 1;
+            cxm_cpy(cxm_renpool[cxm_nren], p, CXM_PATHW); cxm_nren = cxm_nren + 1;
+        } else if (t != 'x' && t != 's' && t != 'w') return 1;
+        at = at + cxm_len(b + at) + 1;
+    }
+    if (nu < 1 || u + 1 != nu) return 1;
+    u = 0;
+    while (u < nu) {
+        k = 0;
+        while (k < cxm_ninc[u]) {
+            x = cxm_inc[u][k];
+            if (x < 0) { if (0 - x - 1 >= cxm_nren) return 1; }
+            else if (x / 2 >= nu || !((x & 1) ? cxm_full[x / 2][0] : cxm_typ[x / 2][0])) return 1;
+            k = k + 1;
+        }
+        u = u + 1;
+    }
+    cxm_n = nu; cxm_rootn = 1; cxm_on = 1;
+    return 0;
+}
+/* B (N bytes): the lines cxm_memo_put wrote. 0 when the root's plan-relevant text is the recorded one and no
+   call in the root names a function it cannot see; the plan state is then the recorded one and no plan runs.
+   B is cut into strings in place and must stay allocated: the unit paths point into it. 1 otherwise (nothing
+   printed; the caller plans). */
+int cxm_memo_get(char *b, int n) {
+    int at; int e; int r; char *xh; char *root; int (*say)(int, char *, int);
+    if (n < 1 || b[n - 1] != '\n') return 1;
+    xh = 0; root = 0; at = 0;
+    while (at < n) {
+        e = at; while (b[e] != '\n') e = e + 1;
+        b[e] = 0;
+        if (e - at < 3 || b[at + 1] != ' ') return 1;
+        if (b[at] == 'x' && !xh) xh = b + at + 2;
+        if (b[at] == 'a' && !root) root = b + at + 2;
+        at = e + 1;
+    }
+    if (!xh || !root || cxm_len(xh) != 64) return 1;
+    say = cxm_sayi; cxm_sayi = cxm_nosay;
+    r = cxm_memo_chk(b, n, xh, root);
+    if (!r) r = cxm_memo_state(b, n);
+    cxm_sayi = say;
+    if (r) { cxm_n = 0; cxm_on = 0; cxm_symreset(); cxm_nloc = 0; return r; }
+    at = 0;
+    while (at < n) {                                 /* the recorded plan's warnings */
+        e = cxm_len(b + at);
+        if (b[at] == 'w') { cxm_say(2, b + at + 2, e - 2); cxm_say(2, "\n", 1); }
+        at = at + e + 1;
+    }
+    return 0;
+}

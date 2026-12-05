@@ -86,6 +86,22 @@ static int resolve(int q, int key, int *nx, int *sq) {
     return 1;
 }
 static int kmax_of(int q) { return M->smode[q] == 1 ? (ns - 1 > 256 ? ns - 1 : 256) : 256; }
+/* A stack-top state whose return table (retok) sends many keys to themselves through one POP is translated as a
+   validity bitmap plus a jump through the model's state table (352(%rsp), the table the run loop enters translated
+   code through), not as one range and one edge per key: 4237 edges of the parse return state do not fit a chunk. */
+static int rf_q = -1, rf_v;   /* one-entry cache of ret_fast (the key loops ask per key); rf_reset() when M changes */
+static void rf_reset(void) { rf_q = -1; rf_v = 0; }
+static int ret_fast(int q) {
+    int k, c = 0, s;
+    if (q == rf_q) return rf_v;
+    rf_q = q; rf_v = 0;
+    if (M->smode[q] != 1 || !M->retok[q]) return 0;
+    s = M->rets[q];
+    if (s < 0 || s >= nq || M->qlen[s] != 1 || M->qa[M->qoff[s]] != 30) return 0;
+    for (k = 0; k < ns; k++) if (M->retok[q][k]) c++;
+    rf_v = c >= 64;
+    return rf_v;
+}
 
 static void hash_model(void) {
     int q, j, sq, k;
@@ -237,7 +253,7 @@ static void emit_state(int q) {
     n_states++;
     for (key = 0; key <= kmax; key++) {
         int nx = -1, sq = -1;
-        if (!resolve(q, key, &nx, &sq)) { nx = -1; sq = -1; }
+        if (!resolve(q, key, &nx, &sq) || (key < ns && ret_fast(q) && M->retok[q][key])) { nx = -1; sq = -1; }
         if (nr && rn[nr - 1] == nx && rq[nr - 1] == sq) re[nr - 1] = key;
         else { re[nr] = key; rn[nr] = nx; rq[nr] = sq; nr++; }
     }
@@ -257,6 +273,7 @@ static void emit_state(int q) {
     if (mode == 0) P(" movl $256,%%edx\n cmpq 24(%%rbp),%%rbx\n jge Nk%d_%dk\n movq 0(%%rbp),%%rax\n movzbl (%%rax,%%rbx),%%edx\nNk%d_%dk:\n", mi, q, mi, q);
     else if (mode == 1) P(" movl 160(%%r12),%%eax\n testl %%eax,%%eax\n je Nk%d_%dg\n decl %%eax\n movq 152(%%r12),%%rcx\n movl (%%rcx,%%rax,4),%%edx\n cmpl $%d,%%edx\n ja Nk%d_%dg\n", mi, q, kmax, mi, q);
     else P(" movq 56(%%r12),%%rdx\n movl $256,%%eax\n cmpq %%rax,%%rdx\n cmova %%rax,%%rdx\n");
+    if (mode == 1 && ret_fast(q)) P(" movl %%edx,%%eax\n shrq $3,%%rax\n leaq Nk%d_%dv(%%rip),%%rcx\n movzbl (%%rcx,%%rax),%%eax\n movl %%edx,%%ecx\n shlq $61,%%rcx\n shrq $61,%%rcx\n shrq %%cl,%%rax\n shlq $63,%%rax\n testq %%rax,%%rax\n je Nk%d_%dn\n call natk_pop\n leaq Nk%d_tab(%%rip),%%rax\n movl (%%rax,%%rdx,4),%%ecx\n testl %%ecx,%%ecx\n je Nk%d_%du\n addq %%rcx,%%rax\n jmp *%%rax\nNk%d_%du:\n movl %%edx,%%r15d\n jmp natk_toint\nNk%d_%dn:\n", mi, q, mi, q, mi, mi, q, mi, q, mi, q);
     {   /* decision tree over ranges, emitted with an explicit stack; leaves jump to edge labels (empty edges jump straight to their target; the last leaf falls into its edge) */
         int pass, lc, lastlc = -1;
         for (pass = 0; pass < 2; pass++) { lc = 0;
@@ -291,6 +308,13 @@ static void emit_state(int q) {
         else P(" movl $%d,%%r15d\n jmp natk_toint\n", en[i]);
     }
     P("Nk%d_%dg:\n movl $%d,%%r15d\n jmp natk_gen\n", mi, q, q);
+    if (mode == 1 && ret_fast(q)) {
+        int k, col = 0;
+        P("Nk%d_%dv:\n", mi, q);
+        for (k = 0; k <= kmax; k += 8) { int b = 0, j; for (j = 0; j < 8; j++) if (k + j < ns && M->retok[q][k + j]) b |= 1 << j; if (col == 0) P(" .byte "); else P(","); P("%d", b); if (++col == 16) { P("\n"); col = 0; } }
+        if (col) P("\n");
+        P(".p2align 2\n");
+    }
     free(re); free(rn); free(rq); free(eid); free(en); free(eq);
 }
 
@@ -300,7 +324,7 @@ static void shape(int q, int *nrp, int *nep) {
     int *rn = malloc(sizeof(int) * (kmax + 2)), *rq = malloc(sizeof(int) * (kmax + 2)), *en = malloc(sizeof(int) * (kmax + 2)), *eq = malloc(sizeof(int) * (kmax + 2));
     for (key = 0; key <= kmax; key++) {
         int nx = -1, sq = -1;
-        if (!resolve(q, key, &nx, &sq)) { nx = -1; sq = -1; }
+        if (!resolve(q, key, &nx, &sq) || (key < ns && ret_fast(q) && M->retok[q][key])) { nx = -1; sq = -1; }
         if (nr && rn[nr - 1] == nx && rq[nr - 1] == sq) continue;
         rn[nr] = nx; rq[nr] = sq; nr++;
     }
@@ -319,7 +343,7 @@ static int cmp_order(const void *x, const void *y) {
 }
 typedef struct { int ns, nq, nrg, start, mi; uint64_t a, b; int nstates, nseqs; } Reg;
 static Reg regs[64]; static int nreg;
-#define NCHUNK 9
+#define NCHUNK 10
 #define CHUNK_LIMIT 225000L
 static FILE *idx, *chunks[NCHUNK]; static int cur, dry; static long csz[NCHUNK], isz, mtext0;
 
@@ -410,7 +434,7 @@ int main(int argc, char **argv) {
         CxDecode d = {0};
         int si, q, j, *order, nsl = 0, sqn = 0;
         if (load_model(argv[1], m, &d)) break;
-        M = &d.model; ns = M->ns; nq = M->nq;
+        M = &d.model; ns = M->ns; nq = M->nq; rf_reset();
         for (si = 0; si < nsel; si++) if (sel[si].ns == ns && sel[si].nq == nq) break;
         if (si == nsel || !M->isnet) { cxml_release(&d.model, mm_free); continue; }
         for (i = 0; i < nreg; i++) if (regs[i].ns == ns && regs[i].nq == nq && regs[i].nrg == M->nrg && regs[i].start == M->start) die("duplicate model identity in package");
@@ -422,7 +446,8 @@ int main(int argc, char **argv) {
         { long want = ((long)ns * sel[si].pct + 99) / 100; if (want > ns) want = ns;
           { long skipped = 0, taken = 0; long long skipvis = 0, takenvis = 0, allvis = 0; int s2; for (s2 = 0; s2 < ns; s2++) allvis += visits_of[s2];
             for (j = 0; j < want; j++) { int s = order[j], nr0, ne0; if (!(sel[si].pct >= 100 || visits_of[s] > 0)) continue; shape(s, &nr0, &ne0); if (40L * nr0 + 90L * ne0 > sel[si].cap) { skipped++; skipvis += visits_of[s]; continue; } xlate[s] = 1; taken++; takenvis += visits_of[s]; }
-            fprintf(stderr, "native-gen: model ns=%d nq=%d: translated %ld states (%.1f%% of training visits), left %ld over-size states (%.1f%%) to the interpreter\n", ns, nq, taken, allvis ? 100.0 * takenvis / allvis : 0.0, skipped, allvis ? 100.0 * skipvis / allvis : 0.0); } }
+            fprintf(stderr, "native-gen: model ns=%d nq=%d: translated %ld states (%.1f%% of training visits), left %ld over-size states (%.1f%%) to the interpreter\n", ns, nq, taken, allvis ? 100.0 * takenvis / allvis : 0.0, skipped, allvis ? 100.0 * skipvis / allvis : 0.0);
+            if (taken == 0 && sel[si].pct > 0) { fprintf(stderr, "native-gen: REFUSE model ns=%d nq=%d: registered in the select table but 0 states translated (hot table has %lld visits for this (ns,nq); its keys likely do not match the net shape: re-profile, see exec/facts/native-train.tsv)\n", ns, nq, allvis); exit(2); } } }
         if (nthot) {
             long long tall = 0, tin = 0;
             for (j = 0; j < nthot; j++) if (thot[j].ns == ns && thot[j].nq == nq && thot[j].state >= 0 && thot[j].state < ns) { tall += thot[j].visits; if (xlate[thot[j].state]) tin += thot[j].visits; }
@@ -445,7 +470,7 @@ int main(int argc, char **argv) {
             if (csz[cur] > 0 && csz[cur] + est > CHUNK_LIMIT) { cur++; if (cur >= NCHUNK && !dry) die("translated text exceeds the chunk capacity"); if (cur >= NCHUNK) cur = NCHUNK - 1; }
             out = chunks[cur]; wcount = &csz[cur];
         }
-        P("\n/* model ns=%d nq=%d nrg=%d start=%d: %d states translated */\n.p2align 2\nNk%d_tab:\n", ns, nq, M->nrg, M->start, nsl, mi);
+        P("\n/* model ns=%d nq=%d nrg=%d start=%d: %d states translated */\n.p2align 2\n.globl Nk%d_tab\nNk%d_tab:\n", ns, nq, M->nrg, M->start, nsl, mi, mi);
         { int col = 0;
           for (q = 0; q < ns; q++) {
               if (col == 0) P(" .long "); else P(",");
@@ -487,7 +512,7 @@ int main(int argc, char **argv) {
     P("Nfm_out:\n ret\n");
     { long tot = isz; int ci; for (ci = 0; ci < NCHUNK; ci++) tot += csz[ci]; fprintf(stderr, "native-gen: text bytes total=%ld index=%ld chunk-last=%d\n", tot, isz, cur); }
     fclose(idx);
-    { int ci; for (ci = 0; ci < NCHUNK; ci++) { fprintf(chunks[ci], "Nk_to:\n jmp natk_timeout\n"); fclose(chunks[ci]); } }
+    { int ci; for (ci = 0; ci < NCHUNK; ci++) { if (csz[ci] > 0) fprintf(chunks[ci], "Nk_to:\n jmp natk_timeout\n"); fclose(chunks[ci]); } }
     fprintf(stderr, "native-gen: models=%d states=%ld edges=%ld inline-ops=%ld alu-calls=%ld slow-ops=%ld\n", nreg, n_states, n_edges, n_inline, n_call, n_slow);
     if (stat_w[0]) fprintf(stderr, "native-gen: weighted steps=%lld mode0=%.3f mode1=%.3f mode2=%.3f edges1=%.3f edges2=%.3f edges3-4=%.3f edges5+=%.3f avg-ranges=%.2f avg-edges=%.2f\n", stat_w[0], (double)stat_w[1]/stat_w[0], (double)stat_w[2]/stat_w[0], (double)stat_w[3]/stat_w[0], (double)stat_w[4]/stat_w[0], (double)stat_w[5]/stat_w[0], (double)stat_w[6]/stat_w[0], (double)stat_w[7]/stat_w[0], (double)stat_w[8]/stat_w[0], (double)stat_w[9]/stat_w[0]);
     for (i = 0; i < 6; i++) if (stat_n[i]) fprintf(stderr, "native-gen: ranges-bucket %d (<=4,8,16,32,64,more): states=%ld est-bytes=%ld weighted=%.3f\n", i, stat_n[i], stat_bytes[i], stat_w[0] ? (double)stat_w[10 + i] / stat_w[0] : 0.0);

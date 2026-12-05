@@ -1,0 +1,184 @@
+/* tools/check-e3-linear.cx -- e3 (parse) inference cost must stay linear in the number of top-level definitions.
+ *
+ * Background (v0.1.20): every function definition runs CT.note (exec/parse2/attributes-*.tsv), which walks the
+ * constructor/destructor attribute records of the unit.  A record that was already consumed (kind 0) still had its
+ * token range mark+1..function rescanned for a barrier before the kind was looked at, so each definition paid for
+ * every token since the attribute: quadratic in the definition count.  Any .cx unit has such a record (the flat
+ * header's environ constructor), and so does any C unit with one __attribute__((constructor)).
+ *
+ * The check generates inputs of 800 and 3200 one-line functions and compares the deterministic e3 step counts
+ * (UNISACC_PROFILE=1, line PROFILE<TAB>e3<TAB>steps<TAB>ns; steps do not depend on load, no timing is judged):
+ *   cx-ratio   .cx input (flat header constructor record)        steps(3200) * 10 <= steps(800) * 42
+ *   c-ratio    .c input opening with one constructor function      steps(3200) * 10 <= steps(800) * 42
+ *   inc-ratio  800 functions behind 64 one-line headers vs none     steps(64) * 100 <= steps(0) * 115
+ *              (exec/parse2/diagnostics-result.tsv DP.regions0: positions after every include region take the
+ *              precomputed all-after shortcut instead of one walk over the regions per source query)
+ *   ctor-order -run of a unit with constructor, destructor and a barrier-separated attribute: exact stdout
+ * A product whose attribute walk rescans (0.1.19 and the v0.1.20 tree before the fix) gives about 9.3 and fails.
+ *
+ * Usage: sh ./unisacc.com tools/check-e3-linear.cx
+ * Product under test: $UNISACC_COM, default ./unisacc.com (ELF executed directly, else via sh).
+ * Output: E3_LINEAR rows with the raw step counts, PASS/FAIL rows, last line CHECK_E3_LINEAR<TAB>failed=N. */
+#pragma unisa use sys.io
+#pragma unisa use sys.fs
+#pragma unisa use sys.env
+#pragma unisa use sys.proc
+#pragma unisa use mem.heap
+#pragma unisa use mem.bytes
+#pragma unisa use text.text
+#pragma unisa use cxlib.netpack
+
+static char root[4096], work[4096], prod[4200];
+static int is_elf, failed;
+
+static void die(const char *m) { fprintf(stderr, "check-e3-linear: REFUSE %s\n", m); exit(2); }
+static void note(int ok, const char *name, const char *detail) { printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail); if (!ok) failed++; }
+
+/* N one-line functions, then main; ctor: open the unit with one constructor function (the C case) */
+static void gen(const char *path, int n, int ctor) {
+    np_buf b = {0}; char line[160]; int i;
+    if (ctor) np_puts(&b, "__attribute__((constructor)) static void zzinit(void) { }\n");
+    for (i = 0; i < n; i++) {
+        if (cx_fmt(line, sizeof line, "static int zzq%d(int a) { return a + %d; }\n", i, i)) die("fmt");
+        np_puts(&b, line);
+    }
+    np_puts(&b, "int main(void) { return 0; }\n");
+    if (cx_write(path, b.p, b.n)) die("write input");
+    free(b.p);
+}
+
+static int run(char **tail, np_result *r) {
+    char *av[12]; int k = 0; char why[400];
+    char *env[] = {"UNISACC_PROFILE=1", "UNISACC_RUN_CACHE=0", "UNISACC_UNIT_CACHE=0", "UNISACC_PREP_CACHE=0", "UNISACC_CACHE_DIR=0", "DEV_PRODUCT_CACHE=0", 0};
+    if (!is_elf) av[k++] = "sh";
+    av[k++] = prod;
+    while (*tail && k < 11) av[k++] = *tail++;
+    av[k] = 0;
+    return np_run(av, work, env, 40, r, why, sizeof why);
+}
+
+/* sum of the step fields of every PROFILE<TAB>e3 line; -1 when there is none or a field is malformed */
+static long long e3_steps(const char *err, size_t n) {
+    static const char key[] = "PROFILE\te3\t";
+    long long sum = 0; int seen = 0; size_t i = 0, kl = sizeof key - 1;
+    while (i < n) {
+        size_t e = i; while (e < n && err[e] != 10) e++;
+        if (e - i > kl && !memcmp(err + i, key, kl)) {
+            long long v = 0; size_t p = i + kl; int d = 0;
+            while (p < e && err[p] >= '0' && err[p] <= '9') { v = v * 10 + (err[p] - '0'); p++; d++; }
+            if (!d || p >= e || err[p] != 9) return -1;
+            sum += v; seen = 1;
+        }
+        i = e + 1;
+    }
+    return seen ? sum : -1;
+}
+
+static long long compile_steps(const char *name, int n, int ctor, const char *ext) {
+    char src[4400], obj[4400]; np_result r = {0}; long long s;
+    char *tail[6];
+    if (cx_fmt(src, sizeof src, "%s/%s%d.%s", work, name, n, ext) || cx_fmt(obj, sizeof obj, "%s/%s%d.o", work, name, n)) die("path");
+    gen(src, n, ctor);
+    tail[0] = "-c"; tail[1] = src; tail[2] = "-o"; tail[3] = obj; tail[4] = 0;
+    if (run(tail, &r) || r.rc) { printf("E3_LINEAR\t%s\tn=%d\tcompile-failed rc=%d timed_out=%d\n", name, n, r.rc, r.timed_out); np_free(&r); return -1; }
+    s = e3_steps(r.err, r.errn);
+    np_free(&r);
+    unlink(src); unlink(obj);
+    return s;
+}
+
+static void ratio(const char *name, int ctor, const char *ext) {
+    long long a = compile_steps(name, 800, ctor, ext), b = compile_steps(name, 3200, ctor, ext);
+    char det[200];
+    if (cx_fmt(det, sizeof det, "steps800=%lld steps3200=%lld permille=%lld limit=4200", a, b, a > 0 ? b * 1000 / a : -1)) die("fmt");
+    printf("E3_LINEAR\t%s\t%s\n", name, det);
+    note(a > 0 && b > 0 && b * 10 <= a * 42, name, det);
+    /* the count must be a real measurement: 3200 definitions cannot cost less than twice 800 */
+    note(a > 0 && b >= a * 2, name, "steps grow with the input (the reading is not a constant)");
+}
+
+/* 800 one-line functions behind NINC one-line headers; returns the e3 steps of the unit, -1 on failure */
+static long long inc_steps(int ninc) {
+    np_buf b = {0}; char line[200], src[4400], obj[4400], hdr[4400]; np_result r = {0}; long long s; int i;
+    char *tail[6];
+    if (cx_fmt(src, sizeof src, "%s/inc%d.c", work, ninc) || cx_fmt(obj, sizeof obj, "%s/inc%d.o", work, ninc)) die("path");
+    for (i = 0; i < ninc; i++) {
+        if (cx_fmt(hdr, sizeof hdr, "%s/zzh%d.h", work, i) || cx_fmt(line, sizeof line, "typedef int zzt%d;\n", i)) die("fmt");
+        if (cx_write(hdr, line, strlen(line))) die("write header");
+        if (cx_fmt(line, sizeof line, "#include \"zzh%d.h\"\n", i)) die("fmt");
+        np_puts(&b, line);
+    }
+    for (i = 0; i < 800; i++) {
+        if (cx_fmt(line, sizeof line, "static int zzq%d(int a) { return a + %d; }\n", i, i)) die("fmt");
+        np_puts(&b, line);
+    }
+    np_puts(&b, "int main(void) { return 0; }\n");
+    if (cx_write(src, b.p, b.n)) die("write input");
+    free(b.p);
+    tail[0] = "-c"; tail[1] = src; tail[2] = "-o"; tail[3] = obj; tail[4] = 0;
+    if (run(tail, &r) || r.rc) { printf("E3_LINEAR\tinc-ratio\tninc=%d\tcompile-failed rc=%d timed_out=%d\n", ninc, r.rc, r.timed_out); np_free(&r); return -1; }
+    s = e3_steps(r.err, r.errn);
+    np_free(&r);
+    unlink(src); unlink(obj);
+    for (i = 0; i < ninc; i++) if (!cx_fmt(hdr, sizeof hdr, "%s/zzh%d.h", work, i)) unlink(hdr);
+    return s;
+}
+
+/* a source position after every include region must not pay for each region: the same 800 functions behind 64
+   headers may cost at most 15% more e3 steps than behind none (the per-query region walk gave +86%) */
+static void inc_ratio(void) {
+    long long a = inc_steps(0), b = inc_steps(64);
+    char det[200];
+    if (cx_fmt(det, sizeof det, "steps_inc0=%lld steps_inc64=%lld permille=%lld limit=1150", a, b, a > 0 ? b * 1000 / a : -1)) die("fmt");
+    printf("E3_LINEAR\tinc-ratio\t%s\n", det);
+    note(a > 0 && b > 0 && b * 100 <= a * 115, "inc-ratio", det);
+    note(a > 0 && b > a, "inc-ratio", "64 headers cost more than none (the reading is a real measurement)");
+}
+
+int main(int argc, char **argv) {
+    const char *envp = sy_env("UNISACC_COM");
+    (void)argv;
+    if (argc != 1) die("usage: check-e3-linear");
+    if (!getcwd(root, sizeof root)) die("getcwd");
+    if (envp && envp[0]) { if (!realpath(envp, prod)) die("UNISACC_COM realpath"); }
+    else { char def[4200]; if (cx_fmt(def, sizeof def, "%s/unisacc.com", root) || !realpath(def, prod)) die("unisacc.com realpath"); }
+    {
+        unsigned char mg[4]; FILE *f = fopen(prod, "rb");
+        if (!f) die("open product");
+        is_elf = (fread(mg, 1, 4, f) == 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F');
+        fclose(f);
+    }
+    if (sy_mkdtemp(sy_tmpdir(), "check-e3-linear-", work, sizeof work)) die("mkdtemp");
+
+    ratio("cx-ratio", 0, "cx");
+    ratio("c-ratio", 1, "c");
+    inc_ratio();
+
+    /* the attribute walk still binds each attribute to its function, once, and a barrier still unbinds */
+    {
+        char src[4400]; np_result r = {0}; char *tail[3];
+        static const char prog[] =
+            "#include <stdio.h>\n"
+            "static int before(int a) { return a + 1; }\n"
+            "__attribute__((constructor)) static void up(void) { printf(\"ctor\\n\"); }\n"
+            "static int mid(int a) { return a + 2; }\n"
+            "__attribute__((destructor)) static void down(void) { printf(\"dtor\\n\"); }\n"
+            "static int after(int a) { return a + 3; }\n"
+            "static int after2(int a) { return a + 4; }\n"
+            "int main(void) { printf(\"main %d\\n\", before(mid(after(after2(0))))); return 0; }\n";
+        static const char want[] = "ctor\nmain 10\ndtor\n";
+        if (cx_fmt(src, sizeof src, "%s/order.c", work) || cx_write(src, prog, sizeof prog - 1)) die("write order.c");
+        tail[0] = "-run"; tail[1] = src; tail[2] = 0;
+        if (run(tail, &r)) note(0, "ctor-order", "run failed");
+        else {
+            char det[120];
+            cx_fmt(det, sizeof det, "rc=%d stdout_bytes=%d", r.rc, (int)r.outn);
+            note(r.rc == 0 && r.outn == sizeof want - 1 && !memcmp(r.out, want, r.outn), "ctor-order", det);
+        }
+        np_free(&r);
+        unlink(src);
+    }
+    rmdir(work);
+    printf("CHECK_E3_LINEAR\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}

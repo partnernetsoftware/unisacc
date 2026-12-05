@@ -16,6 +16,15 @@
 
 static int sk_pass, sk_fail;
 
+/* rspl_note (cx/driver/runsplit.cx) reports every file the unit key reads through uc_note, the run-cache
+   receipt hook of cx/runtime/unitcache.cx. This check runs the driver module on its own, without the runtime
+   package, so the host has no uc_note ("no host function uc_note"): the check supplies its own, counting. */
+static int sk_notes;
+void uc_note(const char *path, int present, const unsigned char *bytes, long n) {
+    (void)path; (void)present; (void)bytes; (void)n;
+    sk_notes = sk_notes + 1;
+}
+
 static int sk_cat(char *dst, const char *a, const char *b, const char *c, const char *e) {
     long at = 0, n, i;
     const char *parts[4];
@@ -175,6 +184,56 @@ int main(int argc, char **argv) {
         sk_say(sk_diff(k0, k1), "target-in-key");
         mm_free(sb);
     }
+    /* 8b. the interface-header memo is private to rspl_try: outside it every call re-reads the forced header,
+       so a key taken after the header changed follows the change (a stale memo would return the old hash) */
+    {
+        unsigned char *sb = 0;
+        int64_t sn = 0;
+        char p[1024], hp[1024], ib[1100];
+        long hl;
+        int before = sk_notes;
+        sk_cat(p, d, "/e.c", "", "");
+        sk_cat(hp, d, "/memo.h", "", "");
+        sk_w(d, "memo.h", "int memo_f(int);\n");
+        sy_read_file(p, &sb, &sn, 1L << 20);
+        hl = tx_len(hp, 1024);
+        tx_copy(ib, sizeof ib, hp, hl);
+        ib[hl] = 0;
+        rspl_unit_key(k0, sk_cand, "lnx/x86_64", 0, p, 1, sb, (long)sn, (const unsigned char *)ib, (int)hl + 1, sk_clo);
+        sk_w(d, "memo.h", "long memo_f(long);\n");
+        rspl_unit_key(k1, sk_cand, "lnx/x86_64", 0, p, 1, sb, (long)sn, (const unsigned char *)ib, (int)hl + 1, sk_clo);
+        sk_say(sk_diff(k0, k1), "memo-isolated-outside-try-follows-header");
+        sk_say(sk_notes > before, "key-reports-files-to-uc-note");
+        mm_free(sb);
+    }
+    /* 8c. CXIF module interface headers: the sha of the module source is masked, the interface text is not.
+       Pair 1 differs only in src-sha256 (and the guard carrying it): the user key stays. Pair 2 has the same
+       sha and a different prototype: the user key moves. */
+    {
+        unsigned char *sb = 0;
+        int64_t sn = 0;
+        char p[1024], hp[1024], ib[1100];
+        long hl;
+        char ka[65], kb[65], kc[65];
+        static const char h1[] = "/* CXIF v0 module m src-sha256 aaaaaaaaaaaaaaaa */\n#ifndef CXIF_m_aaaaaaaaaaaaaaaa\n#define CXIF_m_aaaaaaaaaaaaaaaa\nint mf(int);\n#endif\n";
+        static const char h2[] = "/* CXIF v0 module m src-sha256 bbbbbbbbbbbbbbbb */\n#ifndef CXIF_m_bbbbbbbbbbbbbbbb\n#define CXIF_m_bbbbbbbbbbbbbbbb\nint mf(int);\n#endif\n";
+        static const char h3[] = "/* CXIF v0 module m src-sha256 aaaaaaaaaaaaaaaa */\n#ifndef CXIF_m_aaaaaaaaaaaaaaaa\n#define CXIF_m_aaaaaaaaaaaaaaaa\nlong mf(long);\n#endif\n";
+        sk_cat(p, d, "/e.c", "", "");
+        sk_cat(hp, d, "/cxif.h", "", "");
+        sy_read_file(p, &sb, &sn, 1L << 20);
+        hl = tx_len(hp, 1024);
+        tx_copy(ib, sizeof ib, hp, hl);
+        ib[hl] = 0;
+        sk_w(d, "cxif.h", h1);
+        rspl_unit_key(ka, sk_cand, "lnx/x86_64", 0, p, 1, sb, (long)sn, (const unsigned char *)ib, (int)hl + 1, sk_clo);
+        sk_w(d, "cxif.h", h2);
+        rspl_unit_key(kb, sk_cand, "lnx/x86_64", 0, p, 1, sb, (long)sn, (const unsigned char *)ib, (int)hl + 1, sk_clo);
+        sk_w(d, "cxif.h", h3);
+        rspl_unit_key(kc, sk_cand, "lnx/x86_64", 0, p, 1, sb, (long)sn, (const unsigned char *)ib, (int)hl + 1, sk_clo);
+        sk_say(!sk_diff(ka, kb), "cxif-src-sha-only-keeps-user-key");
+        sk_say(sk_diff(ka, kc), "cxif-prototype-change-moves-user-key");
+        mm_free(sb);
+    }
     /* 9. container identity: sealed by stat, racy window hashes, mutation with same size and mtime moves it */
     {
         char id1[65], id2[65], id3[65], id4[65], ids[65];
@@ -238,16 +297,18 @@ int main(int argc, char **argv) {
     sk_w(d, "mm/mk.h", "#define MK 1\n");
     sk_say(sk_key(d, "mm/main.cx", 1, k0) == 0, "module-builds");
     sk_w(d, "mm/mk.h", "#define MK 2\n");
-    sk_say(sk_key(d, "mm/main.cx", 1, k1) == 0 && sk_diff(k0, k1), "module-include-content");
+    sk_say(sk_key(d, "mm/main.cx", 1, k1) == 0 && !sk_diff(k0, k1), "module-include-not-in-user-key");
+    sk_say(sk_key(d, "mm/m.cx", 1, k2) == 0 && (sk_w(d, "mm/mk.h", "#define MK 1\n"), sk_key(d, "mm/m.cx", 1, k1) == 0) && sk_diff(k1, k2), "module-include-in-own-unit-key");
+    sk_w(d, "mm/mk.h", "#define MK 2\n");
     sk_w(d, "mm/mk.h", "#define MK 1\n");
     sk_w(d, "mm/m.cx", "#pragma cx module m\n#include \"mk.h\"\nint mval(void){return MK+1;}\n");
-    sk_say(sk_key(d, "mm/main.cx", 1, k1) == 0 && sk_diff(k0, k1), "module-body-content");
+    sk_say(sk_key(d, "mm/main.cx", 1, k1) == 0 && !sk_diff(k0, k1), "module-body-not-in-user-key");
     sk_w(d, "cr/cxroot.tsv", "CXROOT1\nR\tlibx\tlib\n");
     sk_w(d, "cr/lib/q.cx", "#pragma cx module q\nint qv(void){return 1;}\n");
     sk_w(d, "cr/app/main.cx", "#pragma cx use libx.q\nint f(void){return qv();}\n");
     sk_say(sk_key(d, "cr/app/main.cx", 1, k0) == 0, "cxroot-module-builds");
     sk_w(d, "cr/lib/q.cx", "#pragma cx module q\nint qv(void){return 2;}\n");
-    sk_say(sk_key(d, "cr/app/main.cx", 1, k1) == 0 && sk_diff(k0, k1), "cxroot-module-body-content");
+    sk_say(sk_key(d, "cr/app/main.cx", 1, k1) == 0 && !sk_diff(k0, k1), "cxroot-module-body-not-in-user-key");
     sk_w(d, "cr/lib2/q.cx", "#pragma cx module q\nint qv(void){return 7;}\n");
     sk_w(d, "cr/cxroot.tsv", "CXROOT1\nR\tlibx\tlib2\n");
     sk_say(sk_key(d, "cr/app/main.cx", 1, k2) == 0 && sk_diff(k1, k2), "cxroot-map-content");

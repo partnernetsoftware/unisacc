@@ -1,0 +1,211 @@
+/* tools/check-runsplit-deprec.cx -- the dependency-scan records of the -run split route (<unitobj>/<key>.usd).
+ *   sh ./unisacc.com tools/check-runsplit-deprec.cx --          (product: $UNISACC_COM, default ./unisacc.com)
+ * Fixture in a private directory: root r.cx uses um.mid; um/mid.cx includes "h.h" (which includes "h2.h") and
+ * uses lib.m, found through cxroot.tsv (R lib alt) after the probes beside it miss. Every step runs the root
+ * three times: split with records (cache A, traced), split with UNISACC_RUN_SPLIT_DEPREC=0 (cache B) and whole
+ * program (cache C). Asserted on every step: exit code and stdout equal on the three routes and as expected,
+ * and the unit-object names in A equal those in B (a key computed from a record equals the key of a full
+ * scan). Per step, what the record of the unedited unit mid.cx did (RUN_SPLIT_TRACE dep-memo mid.cx 1 = used):
+ *   cold          no record yet: scanned; records are written in A, none in B
+ *   root-edit     only r.cx changed: the record of mid.cx is used, r.cx is scanned
+ *   header-edit   h2.h (included through h.h) changed: the record is refused, the new value is compiled
+ *   root-edit-2   used again (the scan of the previous step stored a new record)
+ *   cxroot-edit   cxroot.tsv gains a row: refused
+ *   root-edit-3   used
+ *   beside-new    um/lib/m.cx appears beside the user, a path the scan saw absent: refused, the new module wins
+ *   root-edit-4   used
+ *   damaged       one byte of every record flipped: refused, the run is still right
+ *   root-edit-5   used (records rewritten)
+ *   truncated     every record cut to 9 bytes: refused
+ *   swapped       every record file gets the bytes of another record (each still whole): refused, since the
+ *                 digest of a record covers the key in its file name
+ * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_RUNSPLIT_DEPREC<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use cxlib.netpack
+
+static char rd_root[4096], rd_work[4096], rd_prod[4200], rd_c[3][4200], rd_env[3][4300], rd_dp[3][4300], rd_src[4300];
+static int rd_elf, rd_pass, rd_fail;
+
+static void rd_note(int ok, const char *name, const char *detail) {
+    printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail && detail[0] ? detail : "-");
+    if (ok) rd_pass++; else rd_fail++;
+}
+static void rd_die(const char *m) { fprintf(stderr, "check-runsplit-deprec: REFUSE %s\n", m); exit(2); }
+static void rd_put(const char *rel, const char *s) {
+    char p[4400];
+    tx_snprintf(p, sizeof p, "%s/%s", rd_work, rel);
+    if (sy_write_file(p, s, tx_len(s, 1L << 20), 0644)) rd_die(p);
+}
+/* route 0: split with records, traced; 1: split, records off; 2: whole program */
+static int rd_run(int route, np_result *r) {
+    char *av[5]; const char *env[8]; char why[512]; int k = 0, ek = 0;
+    if (!rd_elf) av[k++] = "sh";
+    av[k++] = rd_prod; av[k++] = rd_src; av[k++] = "--"; av[k] = 0;
+    env[ek++] = rd_env[route];
+    env[ek++] = "UNISA_CONTAINER=";
+    env[ek++] = rd_dp[route];   /* a dev-product launcher takes its cache dir from DEV_PRODUCT_CACHE */
+    env[ek++] = route == 2 ? "UNISACC_RUN_SPLIT=0" : "UNISACC_RUN_SPLIT=1";
+    env[ek++] = route == 1 ? "UNISACC_RUN_SPLIT_DEPREC=0" : "UNISACC_RUN_SPLIT_DEPREC=";
+    env[ek++] = route == 0 ? "UNISACC_RUN_SPLIT_TRACE=1" : "UNISACC_RUN_SPLIT_TRACE=";
+    env[ek] = 0;
+    return np_run(av, rd_work, (char *const *)env, 50, r, why, sizeof why);
+}
+static int rd_suffix(const char *nm, const char *sfx) {
+    long l = tx_len(nm, 256), k = tx_len(sfx, 16);
+    return l > k && !tx_cmp(nm + l - k, k, sfx, k);
+}
+/* names ending SFX in the unit-object directory of cache WHICH, sorted, one per line; returns the count */
+static int rd_names(int which, const char *sfx, char *out, long cap) {
+    static char nm[256][80];
+    char d[4400]; DIR *dp; struct dirent *e; int n = 0, i, j; long at = 0;
+    tx_snprintf(d, sizeof d, "%s/unitobj", rd_c[which]);
+    out[0] = 0;
+    dp = opendir(d);
+    if (!dp) return 0;
+    while ((e = readdir(dp)) != 0) if (rd_suffix(e->d_name, sfx) && n < 256 && tx_len(e->d_name, 256) < 80) { tx_snprintf(nm[n], 80, "%s", e->d_name); n++; }
+    closedir(dp);
+    for (i = 1; i < n; i++) for (j = i; j > 0 && strcmp(nm[j - 1], nm[j]) > 0; j--) { char t[80]; memcpy(t, nm[j], 80); memcpy(nm[j], nm[j - 1], 80); memcpy(nm[j - 1], t, 80); }
+    for (i = 0; i < n; i++) { long l = tx_len(nm[i], 80); if (at + l + 2 >= cap) break; for (long q = 0; q < l; q++) out[at++] = nm[i][q]; out[at++] = '\n'; out[at] = 0; }
+    return n;
+}
+/* value of the trace line "RUN_SPLIT_TRACE<TAB>dep-memo<TAB>UNIT<TAB>V" in ERR: 0, 1, or -1 when there is none */
+static int rd_memo(const np_result *r, const char *unit) {
+    char pat[200]; long pl, i;
+    tx_snprintf(pat, sizeof pat, "RUN_SPLIT_TRACE\tdep-memo\t%s\t", unit);
+    pl = tx_len(pat, 200);
+    for (i = 0; i + pl < (long)r->errn; i++) if ((i == 0 || r->err[i - 1] == '\n') && !memcmp(r->err + i, pat, pl)) return r->err[i + pl] == '1' ? 1 : r->err[i + pl] == '0' ? 0 : -1;
+    return -1;
+}
+static int rd_same(const np_result *a, const np_result *b) {
+    return a->rc == b->rc && a->outn == b->outn && (!a->outn || !memcmp(a->out, b->out, a->outn));
+}
+/* run the three routes; WANT rc; MID = what the record of mid.cx must have done (0 scanned, 1 used) */
+static void rd_step(const char *name, int want, int mid) {
+    static char na[24000], nb[24000];
+    np_result a = {0}, b = {0}, c = {0}; char det[320], nm[96]; int t, ka, kb, m, mr;
+    t = rd_run(0, &a) | rd_run(1, &b) | rd_run(2, &c);
+    ka = rd_names(0, ".uo", na, sizeof na); kb = rd_names(1, ".uo", nb, sizeof nb);
+    m = rd_memo(&a, "mid.cx"); mr = rd_memo(&a, "r.cx");
+    tx_snprintf(det, sizeof det, "rc=%d/%d/%d(want %d) out=%ld/%ld/%ld uo=%d/%d", a.rc, b.rc, c.rc, want, (long)a.outn, (long)b.outn, (long)c.outn, ka, kb);
+    tx_snprintf(nm, sizeof nm, "%s.result", name);
+    rd_note(!t && a.rc == want && rd_same(&a, &b) && rd_same(&a, &c), nm, det);
+    tx_snprintf(nm, sizeof nm, "%s.keys-equal-full-scan", name);
+    rd_note(ka > 0 && ka == kb && !strcmp(na, nb), nm, det);
+    tx_snprintf(det, sizeof det, "dep-memo mid.cx=%d(want %d) r.cx=%d", m, mid, mr);
+    tx_snprintf(nm, sizeof nm, "%s.record-%s", name, mid ? "used" : "refused");
+    rd_note(m == mid, nm, det);
+    np_free(&a); np_free(&b); np_free(&c);
+}
+static void rd_root_src(int v) {
+    char s[400];
+    tx_snprintf(s, sizeof s, "#pragma cx use sys.io\n#pragma cx use um.mid\nint main(void) { int v = um_mid() + %d; sy_printf(\"v=%%d\\n\", v); return v; }\n", v);
+    rd_put("r.cx", s);
+}
+/* MODE 0: flip one byte in the first line after the header of every record of cache A; 1: cut every record to 9 bytes */
+static int rd_damage(int mode) {
+    char d[4400], p[4700]; DIR *dp; struct dirent *e; int n = 0;
+    tx_snprintf(d, sizeof d, "%s/unitobj", rd_c[0]);
+    dp = opendir(d);
+    if (!dp) return 0;
+    while ((e = readdir(dp)) != 0) {
+        unsigned char *b = 0; int64_t bn = 0;
+        if (!rd_suffix(e->d_name, ".usd")) continue;
+        tx_snprintf(p, sizeof p, "%s/%s", d, e->d_name);
+        if (sy_read_file(p, &b, &bn, 1L << 20) || !b || bn < 12) rd_die("read record");
+        if (mode == 0) { long at = bn >= 90 ? bn - 80 : 2; b[at] = b[at] == 'x' ? 'y' : 'x'; if (sy_write_file(p, b, bn, 0600)) rd_die("write record"); }
+        else if (sy_write_file(p, b, 9, 0600)) rd_die("write record");
+        mm_free(b);
+        n++;
+    }
+    closedir(dp);
+    return n;
+}
+
+/* every record of cache A gets the bytes of the next one (in directory order, the last gets the first's);
+   returns how many files got bytes that differ from their own */
+static int rd_rotate(void) {
+    static unsigned char *bv[256]; static int64_t nv[256]; static char pv[256][400];
+    char d[4400]; DIR *dp; struct dirent *e; int n = 0, i, moved = 0;
+    tx_snprintf(d, sizeof d, "%s/unitobj", rd_c[0]);
+    dp = opendir(d);
+    if (!dp) return 0;
+    while ((e = readdir(dp)) != 0) {
+        if (!rd_suffix(e->d_name, ".usd") || n >= 256) continue;
+        tx_snprintf(pv[n], sizeof pv[n], "%s/%s", d, e->d_name);
+        if (tx_len(pv[n], 400) >= 399 || sy_read_file(pv[n], &bv[n], &nv[n], 1L << 20) || !bv[n]) rd_die("read record");
+        n++;
+    }
+    closedir(dp);
+    for (i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        if (nv[i] != nv[j] || memcmp(bv[i], bv[j], nv[i])) moved++;
+        if (sy_write_file(pv[i], bv[j], nv[j], 0600)) rd_die("write record");
+    }
+    for (i = 0; i < n; i++) mm_free(bv[i]);
+    return moved;
+}
+
+int main(int argc, char **argv) {
+    static char na[24000];
+    char p[4300], l1[4300], l2[4300], det[128]; const char *e, *td; int i, u, ub;
+    (void)argv;
+    if (argc != 1) rd_die("usage: check-runsplit-deprec.cx --");
+    if (!getcwd(rd_root, sizeof rd_root)) rd_die("getcwd");
+    e = sy_env("UNISACC_COM");
+    tx_snprintf(p, sizeof p, "%s/unisacc.com", rd_root);
+    if (!realpath(e && e[0] ? e : p, rd_prod)) rd_die("product path");
+    { unsigned char *mg = 0; int64_t n = 0;
+      if (sy_read_file(rd_prod, &mg, &n, 1L << 26) || !mg) rd_die("read product");
+      rd_elf = n > 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F';
+      mm_free(mg); }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "check-runsplit-deprec-", rd_work, (int)sizeof rd_work)) rd_die("mkdtemp");
+    for (i = 0; i < 3; i++) {
+        tx_snprintf(rd_c[i], sizeof rd_c[i], "%s/cache-%d", rd_work, i);
+        tx_snprintf(rd_env[i], sizeof rd_env[i], "UNISACC_CACHE_DIR=%s", rd_c[i]);
+        tx_snprintf(rd_dp[i], sizeof rd_dp[i], "DEV_PRODUCT_CACHE=%s", rd_c[i]);
+        if (sy_mkdir_all(rd_c[i], 0700)) rd_die("mkdir cache");
+    }
+    tx_snprintf(p, sizeof p, "%s/um/lib", rd_work); if (sy_mkdir_all(p, 0700)) rd_die("mkdir um/lib");
+    tx_snprintf(p, sizeof p, "%s/alt", rd_work); if (sy_mkdir_all(p, 0700)) rd_die("mkdir alt");
+    tx_snprintf(l1, sizeof l1, "%s/cx", rd_root); tx_snprintf(l2, sizeof l2, "%s/cx", rd_work);
+    if (symlink(l1, l2)) rd_die("symlink cx");
+    tx_snprintf(rd_src, sizeof rd_src, "%s/r.cx", rd_work);
+    rd_put("cxroot.tsv", "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\nR\tlib\talt\n");
+    rd_put("um/mid.cx", "#pragma cx module mid\n#pragma cx use lib.m\n#include \"h.h\"\nint um_mid(void) { return H_VAL + lm_val(); }\n");
+    rd_put("um/h.h", "#include \"h2.h\"\n");
+    rd_put("um/h2.h", "#define H_VAL 3\n");
+    rd_put("alt/m.cx", "#pragma cx module m\nint lm_val(void) { return 10; }\n");
+
+    rd_root_src(1); rd_step("cold", 14, 0);
+    u = rd_names(0, ".usd", na, sizeof na); ub = rd_names(1, ".usd", na, sizeof na);
+    i = rd_names(0, ".uo", na, sizeof na);
+    tx_snprintf(det, sizeof det, "records=%d units=%d records-when-off=%d", u, i, ub);
+    rd_note(i >= 3, "cold.split-active", det);
+    rd_note(u >= 3 && u <= i, "cold.records-written", det);
+    rd_note(ub == 0, "cold.off-writes-none", det);
+    rd_root_src(2); rd_step("root-edit", 15, 1);
+    rd_put("um/h2.h", "#define H_VAL 5\n"); rd_step("header-edit", 17, 0);
+    rd_root_src(3); rd_step("root-edit-2", 18, 1);
+    rd_put("cxroot.tsv", "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\nR\tlib\talt\nR\tzz\tzz\n"); rd_step("cxroot-edit", 18, 0);
+    rd_root_src(4); rd_step("root-edit-3", 19, 1);
+    rd_put("um/lib/m.cx", "#pragma cx module m\nint lm_val(void) { return 20; }\n"); rd_step("beside-new", 29, 0);
+    rd_root_src(5); rd_step("root-edit-4", 30, 1);
+    u = rd_damage(0); rd_root_src(6); rd_step("damaged", 31, 0);
+    rd_root_src(7); rd_step("root-edit-5", 32, 1);
+    ub = rd_damage(1); rd_root_src(8); rd_step("truncated", 33, 0);
+    i = rd_rotate(); rd_root_src(9); rd_step("swapped", 34, 0);
+    tx_snprintf(det, sizeof det, "flipped=%d cut=%d swapped=%d", u, ub, i);
+    rd_note(u >= 3 && ub >= 3 && i >= 3, "damage-applied", det);
+    ub = rd_names(1, ".usd", na, sizeof na);
+    tx_snprintf(det, sizeof det, "records-when-off=%d", ub);
+    rd_note(ub == 0, "off-never-writes", det);
+    printf("CHECK_RUNSPLIT_DEPREC\tpass=%d\tfail=%d\n", rd_pass, rd_fail);
+    return rd_fail ? 1 : 0;
+}

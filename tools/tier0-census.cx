@@ -1,0 +1,336 @@
+/* tools/tier0-census.cx - compile-qualification census of roots for the tier0 executor (cx/tier0/emit.cx).
+ *
+ * Usage: cx tools/tier0-census.cx -- [--roots FILE] [--driver CMDPREFIX] [--allow-exec] [--offset N] [--limit N]
+ *                                    [--jobs N] [--timeout S] [--save FILE]
+ *   --timeout S (default 5): per-root deadline via `timeout S`; a root killed by it (rc 124) is TIMEOUT,
+ *   its partial output is dropped, and it is listed (emit hangs on some roots under T0_COLLECT_REJECTS=1).
+ *        cx tools/tier0-census.cx -- --merge FILE...
+ *   roots: one path per line in FILE; default = tools/*.cx plus tests/fixtures/runlike/*.cx (if any).
+ *   --offset/--limit pick the shard (lines OFFSET .. OFFSET+LIMIT-1 of the list); size shards so one fits in
+ *   `tools/bound 88` (about 330 roots at --jobs 16, the default).  Roots run --jobs at a time, spawned from
+ *   cx itself (no xargs), each as `CMDPREFIX ROOT >TMPFILE 2>&1 </dev/null` under sh.
+ *   --l0dir DIR / --no-l0: the default driver also sets T0_L0DIR (DIR, else $T0_L0DIR, else the cache entry printed by
+ *   `tools/t0-l0lib.cx -- find`, built by `home` on a miss) so library callees resolve instead of rejecting as
+ *   undef-callee; the chosen dir is printed as CENSUS_L0DIR, UNMEASURED when none could be found (or --no-l0).
+ *   Default CMDPREFIX is `[T0_L0DIR=DIR] T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx --`;
+ *   emit.cx supports T0_COMPILE_ONLY=1 (parse and check only, nothing executed, REJECT exits 3) and
+ *   T0_COLLECT_REJECTS=1 (with it, every REJECT<TAB>kind<TAB>file:line<TAB>detail line goes to stderr, exit 3;
+ *   a clean root may still report one later-stage reject).  The default driver is therefore non-executing,
+ *   but --allow-exec is still required for it (a custom --driver is trusted to be non-executing).
+ *   --save FILE writes the compact per-root records (R/O/E lines) of this shard; --merge reads such files
+ *   (typically one per shard, kept in a session temp dir) and prints the combined summary.
+ * Per root: REJECT lines -> reject (classes = distinct kinds, first-seen order, comma-joined); no REJECT and
+ *   exit 0 -> accepted; no REJECT and exit != 0 -> error.
+ * Output: ROOT<TAB>path<TAB>OK|REJECT<TAB>kinds<TAB>first-loc|ERROR (completion order; none for --merge); then
+ *   CENSUS total= ok= reject= error= rate_pct= near_miss= zero_reject=   (zero_reject = roots with no REJECT = ok)
+ *   DIST k roots                     number of roots having k distinct reject classes (k=0 first, ok roots)
+ *   NEARROOT path kind loc           every near-miss root (exactly one class) and that class
+ *   NEAR n kind roots                near-miss roots by their class (top 20)
+ *   RANK n roots=C kind detail40     "kind + first 40 chars of the detail" ranked by roots involved (top 20)
+ * Exit 0 when the census completed; 2 on usage error.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+#define MAXK 128
+#define MAXKEY 8192
+#define MAXNM 2048
+#define RK 32
+static char g_kind[MAXK][48];
+static long g_cnt[MAXK], g_near[MAXK];
+static int g_nk;
+static char g_key[MAXKEY][96];
+static long g_kcnt[MAXKEY];
+static int g_nkey;
+static long g_dist[RK + 1];
+static char g_nmroot[MAXNM][120], g_nmkind[MAXNM][48], g_nmloc[MAXNM][100];
+static int g_nnm;
+static char g_rec[1 << 25];
+static long g_recn;
+static char g_list[1 << 21];
+static char g_in[1 << 21];
+
+static void tz_out(const char *s) { sy_write_all(1, s, tx_len(s, 1L << 20)); }
+static int streq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static int kcmp(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return (unsigned char)*a - (unsigned char)*b; }
+static long atoi_(const char *s) { long v = 0; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); return v; }
+static int starts(const char *p, const char *pre) { while (*pre) { if (*p++ != *pre++) return 0; } return 1; }
+static void cpy(char *d, const char *s, int cap) { int j = 0; while (s[j] && j < cap - 1) { d[j] = s[j]; j++; } d[j] = 0; }
+
+/* field N (0-based, tab separated) of the line at P into DST, stops at newline; LIM chars at most */
+static void field(const char *p, int n, char *dst, int cap, int lim) {
+    int j = 0;
+    while (n > 0 && *p && *p != '\n') { if (*p == '\t') n--; p++; }
+    while (*p && *p != '\t' && *p != '\n' && j < cap - 1 && j < lim) { dst[j++] = *p == '\r' ? ' ' : *p; p++; }
+    dst[j] = 0;
+}
+
+static void rec_add(const char *s) {
+    long n = tx_len(s, 1 << 16);
+    if (g_recn + n < (long)sizeof g_rec - 1) { long i; for (i = 0; i < n; i++) g_rec[g_recn + i] = s[i]; g_recn += n; g_rec[g_recn] = 0; }
+}
+
+static int kidx(const char *k) {
+    int i;
+    for (i = 0; i < g_nk; i++) if (streq(g_kind[i], k)) return i;
+    if (g_nk >= MAXK) return -1;
+    cpy(g_kind[g_nk], k, 48);
+    g_cnt[g_nk] = 0; g_near[g_nk] = 0;
+    return g_nk++;
+}
+static int keyidx(const char *k) {
+    int i;
+    for (i = 0; i < g_nkey; i++) if (streq(g_key[i], k)) return i;
+    if (g_nkey >= MAXKEY) return -1;
+    cpy(g_key[g_nkey], k, 96);
+    g_kcnt[g_nkey] = 0;
+    return g_nkey++;
+}
+
+static long g_total, g_ok, g_rej, g_err, g_nm, g_tmo;
+static char g_tmoroot[256][120];
+
+/* per-root accumulator for the summary parse */
+static char c_root[512], c_loc[100], c_kinds[RK][48]; static int c_nk, c_status; /* 0 none 1 R 2 O 3 E */
+static int c_keys[64]; static int c_nkeys;
+
+static void finish(int verbose) {
+    char line[1400];
+    if (!c_root[0]) return;
+    g_total++;
+    if (c_status == 1 && c_nk > 0) {
+        char kl[800]; int i, p = 0;
+        for (i = 0; i < c_nk; i++) {
+            int j = 0, ix;
+            if (i && p < 790) kl[p++] = ',';
+            while (c_kinds[i][j] && p < 790) kl[p++] = c_kinds[i][j++];
+            ix = kidx(c_kinds[i]);
+            if (ix >= 0) { g_cnt[ix]++; if (c_nk == 1) g_near[ix]++; }
+        }
+        kl[p] = 0;
+        for (i = 0; i < c_nkeys; i++) g_kcnt[c_keys[i]]++;
+        g_dist[c_nk > RK ? RK : c_nk]++;
+        g_rej++;
+        if (c_nk == 1) {
+            g_nm++;
+            if (g_nnm < MAXNM) { cpy(g_nmroot[g_nnm], c_root, 120); cpy(g_nmkind[g_nnm], c_kinds[0], 48); cpy(g_nmloc[g_nnm], c_loc, 100); g_nnm++; }
+        }
+        tx_snprintf(line, sizeof line, "ROOT\t%s\tREJECT\t%s\t%s\n", c_root, kl, c_loc);
+    } else if (c_status == 4) {
+        if (g_tmo < 256) cpy(g_tmoroot[g_tmo], c_root, 120);
+        g_tmo++; tx_snprintf(line, sizeof line, "ROOT\t%s\tTIMEOUT\n", c_root);
+    } else if (c_status == 3) { g_err++; tx_snprintf(line, sizeof line, "ROOT\t%s\tERROR\n", c_root); }
+    else { g_ok++; g_dist[0]++; tx_snprintf(line, sizeof line, "ROOT\t%s\tOK\n", c_root); }
+    if (verbose) tz_out(line);
+}
+
+static void begin(const char *path) {
+    cpy(c_root, path, 512); c_loc[0] = 0; c_nk = 0; c_nkeys = 0; c_status = 0;
+}
+
+static void add_reject(const char *kind, const char *loc, const char *detail) {
+    char key[96], d[48]; int q, dup = 0, ki; long j = 0;
+    cpy(d, detail, 41);
+    tx_snprintf(key, sizeof key, "%s %s", kind, d);
+    c_status = 1;
+    if (c_nk == 0) cpy(c_loc, loc, 100);
+    for (q = 0; q < c_nk; q++) if (streq(c_kinds[q], kind)) dup = 1;
+    if (!dup && c_nk < RK) { cpy(c_kinds[c_nk], kind, 48); c_nk++; }
+    ki = keyidx(key);
+    if (ki >= 0) { for (q = 0; q < c_nkeys; q++) if (c_keys[q] == ki) dup = 2; if (dup != 2 && c_nkeys < 64) c_keys[c_nkeys++] = ki; }
+    (void)j;
+}
+
+/* parse compact records: R<TAB>path<TAB>kind<TAB>loc<TAB>detail / O<TAB>path / E<TAB>path */
+static void parse_records(const char *p, int verbose) {
+    char path[512], kind[48], loc[100], det[48];
+    c_root[0] = 0;
+    while (*p) {
+        if ((p[0] == 'R' || p[0] == 'O' || p[0] == 'E' || p[0] == 'T') && p[1] == '\t') {
+            field(p, 1, path, sizeof path, 511);
+            if (!streq(path, c_root)) { finish(verbose); begin(path); }
+            if (p[0] == 'R') { field(p, 2, kind, sizeof kind, 47); field(p, 3, loc, sizeof loc, 99); field(p, 4, det, sizeof det, 40); add_reject(kind, loc, det); }
+            else if (p[0] == 'O') { if (c_status == 0) c_status = 2; }
+            else if (p[0] == 'T') c_status = 4;
+            else c_status = 3;
+        }
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+    }
+    finish(verbose);
+}
+
+static void rank_keys(void) {
+    static int ord[MAXKEY]; int i, j, n = 0, shown = 0; char b[300];
+    for (i = 0; i < g_nkey; i++) if (g_kcnt[i] > 0) ord[n++] = i;
+    for (i = 0; i < n && i < 20; i++) {
+        int best = i;
+        for (j = i + 1; j < n; j++)
+            if (g_kcnt[ord[j]] > g_kcnt[ord[best]] || (g_kcnt[ord[j]] == g_kcnt[ord[best]] && kcmp(g_key[ord[j]], g_key[ord[best]]) < 0)) best = j;
+        { int t = ord[i]; ord[i] = ord[best]; ord[best] = t; }
+    }
+    for (i = 0; i < n && shown < 20; i++, shown++) { tx_snprintf(b, sizeof b, "RANK %d roots=%ld %s\n", i + 1, g_kcnt[ord[i]], g_key[ord[i]]); tz_out(b); }
+}
+static void rank_kinds(const char *tag, long *cnt) {
+    int ord[MAXK], i, j, n = 0, shown = 0; char b[200];
+    for (i = 0; i < g_nk; i++) if (cnt[i] > 0) ord[n++] = i;
+    for (i = 0; i < n; i++) for (j = i + 1; j < n; j++)
+        if (cnt[ord[j]] > cnt[ord[i]] || (cnt[ord[j]] == cnt[ord[i]] && kcmp(g_kind[ord[j]], g_kind[ord[i]]) < 0)) { int t = ord[i]; ord[i] = ord[j]; ord[j] = t; }
+    for (i = 0; i < n && shown < 20; i++, shown++) { tx_snprintf(b, sizeof b, "%s %d %s %ld\n", tag, i + 1, g_kind[ord[i]], cnt[ord[i]]); tz_out(b); }
+}
+
+static void summary(void) {
+    char b[400]; long pct = g_total ? g_ok * 100 / g_total : 0; int i;
+    tx_snprintf(b, sizeof b, "CENSUS total=%ld ok=%ld reject=%ld error=%ld rate_pct=%ld near_miss=%ld zero_reject=%ld timeout=%ld\n", g_total, g_ok, g_rej, g_err, pct, g_nm, g_dist[0], g_tmo);
+    tz_out(b);
+    for (i = 0; i < g_tmo && i < 256; i++) { tx_snprintf(b, sizeof b, "TIMEOUT %s\n", g_tmoroot[i]); tz_out(b); }
+    for (i = 0; i <= RK; i++) if (g_dist[i] > 0) { tx_snprintf(b, sizeof b, "DIST %d %ld\n", i, g_dist[i]); tz_out(b); }
+    for (i = 0; i < g_nnm; i++) { tx_snprintf(b, sizeof b, "NEARROOT %s %s %s\n", g_nmroot[i], g_nmkind[i], g_nmloc[i]); tz_out(b); }
+    rank_kinds("NEAR", g_near);
+    rank_keys();
+}
+
+/* one finished root: read its output file, append compact records */
+static void collect(const char *root, const char *outp, int code) {
+    char rl[1500]; unsigned char *b = 0; int64_t n = 0; static char seen[64][96]; int ns = 0, nrej = 0;
+    int ok = code == 124 ? -1 : sy_read_file(outp, &b, &n, 1 << 20);
+    if (ok == 0 && b) {
+        long i = 0;
+        while (i < n) {
+            if (n - i > 7 && b[i] == 'R' && b[i+1] == 'E' && b[i+2] == 'J' && b[i+3] == 'E' && b[i+4] == 'C' && b[i+5] == 'T' && b[i+6] == '\t') {
+                char kind[48], loc[100], det[48], key[96]; char ln[600]; long k = 0; int q, dup = 0;
+                while (i + k < n && b[i + k] != '\n' && k < 599) { ln[k] = (char)b[i + k]; k++; }
+                ln[k] = 0;
+                field(ln, 1, kind, sizeof kind, 47); field(ln, 2, loc, sizeof loc, 99); field(ln, 3, det, sizeof det, 40);
+                tx_snprintf(key, sizeof key, "%s %s", kind, det);
+                for (q = 0; q < ns; q++) if (streq(seen[q], key)) dup = 1;
+                if (!dup) {
+                    if (ns < 64) cpy(seen[ns++], key, 96);
+                    tx_snprintf(rl, sizeof rl, "R\t%s\t%s\t%s\t%s\n", root, kind, loc, det);
+                    rec_add(rl);
+                }
+                nrej++;
+            }
+            while (i < n && b[i] != '\n') i++;
+            i++;
+        }
+    }
+    if (code == 124) {
+        /* killed by the per-root deadline: partial rejects are dropped, the root is reported as TIMEOUT */
+        tx_snprintf(rl, sizeof rl, "T\t%s\n", root); rec_add(rl);
+    } else if (nrej == 0) { tx_snprintf(rl, sizeof rl, "%c\t%s\n", (ok == 0 && code == 0) ? 'O' : 'E', root); rec_add(rl); }
+    sy_unlink(outp);
+}
+
+int main(int argc, char **argv) {
+    const char *roots = 0, *driver = 0, *td, *save = 0, *l0dir = 0; int nol0 = 0, allow = 0, a, i, cut = 0, merge = 0; long tmo = 5, offset = 0, limit = 1L << 30, jobs = 16;
+    char dir[400], listp[500], cmd[2400]; char *av[4];
+    for (a = 1; a < argc; a++) {
+        if (streq(argv[a], "--merge")) { merge = a + 1; break; }
+        else if (streq(argv[a], "--roots") && a + 1 < argc) roots = argv[++a];
+        else if (streq(argv[a], "--driver") && a + 1 < argc) driver = argv[++a];
+        else if (streq(argv[a], "--allow-exec")) allow = 1;
+        else if (streq(argv[a], "--l0dir") && a + 1 < argc) l0dir = argv[++a];
+        else if (streq(argv[a], "--no-l0")) nol0 = 1;
+        else if (streq(argv[a], "--offset") && a + 1 < argc) offset = atoi_(argv[++a]);
+        else if (streq(argv[a], "--limit") && a + 1 < argc) limit = atoi_(argv[++a]);
+        else if (streq(argv[a], "--jobs") && a + 1 < argc) jobs = atoi_(argv[++a]);
+        else if (streq(argv[a], "--timeout") && a + 1 < argc) tmo = atoi_(argv[++a]);
+        else if (streq(argv[a], "--save") && a + 1 < argc) save = argv[++a];
+        else { tz_out("usage: tier0-census.cx -- [--roots FILE] [--driver CMDPREFIX] [--allow-exec] [--offset N] [--limit N] [--jobs N] [--save FILE] | --merge FILE...\n"); return 2; }
+    }
+    if (merge) {
+        int m;
+        if (merge >= argc) { tz_out("tier0-census: --merge needs files\n"); return 2; }
+        for (m = merge; m < argc; m++) {
+            unsigned char *b = 0; int64_t n = 0;
+            if (sy_read_file(argv[m], &b, &n, 1 << 25) != 0) { tz_out("tier0-census: cannot read merge file\n"); return 2; }
+            { int64_t k; for (k = 0; k < n; k++) { char one[2]; one[0] = (char)b[k]; one[1] = 0; rec_add(one); } }
+        }
+        parse_records(g_rec, 0);
+        summary();
+        return 0;
+    }
+    if (jobs < 1) jobs = 1;
+    if (jobs > 32) jobs = 32;
+    if (!driver) {
+        if (!allow) { tz_out("tier0-census: default driver needs --allow-exec (explicit acknowledgement); or pass --driver\n"); return 2; }
+        static char drv[2000], hb[4096];
+        /* L0 objects (T0_L0DIR): without them every library callee is an undef-callee reject and hides what lies behind it.
+         * Explicit --l0dir, else the content-keyed cache entry (`t0-l0lib find`, built by `home` on a miss); --no-l0 skips. */
+        if (!l0dir && !nol0) {
+            const char *eh = sy_env("T0_L0DIR");
+            if (eh && eh[0]) l0dir = eh;
+            else {
+                int pass;
+                for (pass = 0; pass < 2 && !l0dir; pass++) {
+                    char *hv[8]; int hcut = 0; long hn; char *h, *q;
+                    hv[0] = "sh"; hv[1] = "./unisacc.com"; hv[2] = "tools/t0-l0lib.cx"; hv[3] = "--"; hv[4] = pass ? "home" : "find"; hv[5] = 0;
+                    hb[0] = 0; sy_run(hv, hb, sizeof hb - 1, &hcut); hn = tx_len(hb, sizeof hb);
+                    for (h = hb; h < hb + hn; h++) if (h[0] == 'T' && !tx_cmp(h, 14, "T0_L0HOME hit ", 14)) { q = h + 14; while (*q && *q != '\n' && *q != ' ') q++; *q = 0; l0dir = h + 14; break; }
+                }
+            }
+        }
+        if (l0dir) { tx_snprintf(drv, sizeof drv, "T0_L0DIR=%s T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx --", l0dir); driver = drv; }
+        else driver = "T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx --";
+        { char lb[1200]; tx_snprintf(lb, sizeof lb, "CENSUS_L0DIR\t%s\n", l0dir ? l0dir : "UNMEASURED (none: library callees reject as undef-callee)"); tz_out(lb); }
+    }
+    for (i = 0; driver[i]; i++) if (driver[i] == '\'') { tz_out("tier0-census: driver must not contain a single quote\n"); return 2; }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    tx_snprintf(dir, sizeof dir, "%s/t0cen-w", td);
+    sy_mkdir_all(dir, 0755);
+    tx_snprintf(listp, sizeof listp, "%s/list.txt", dir);
+    if (roots) {
+        unsigned char *b = 0; int64_t n = 0;
+        if (sy_read_file(roots, &b, &n, 1 << 20) != 0) { tz_out("tier0-census: cannot read roots\n"); return 2; }
+        { int64_t k; for (k = 0; k < n && k < (1 << 21) - 1; k++) g_list[k] = (char)b[k]; g_list[k] = 0; }
+    } else {
+        av[0] = "sh"; av[1] = "-c"; av[2] = "ls tools/*.cx tests/fixtures/runlike/*.cx 2>/dev/null"; av[3] = 0;
+        sy_run(av, g_list, sizeof g_list, &cut);
+    }
+    {
+        static char name[1024][1]; (void)name;
+        char *rp[4096]; int nr = 0; long line = 0; char *p = g_list;
+        while (*p && nr < 4096) {
+            char *s = p;
+            while (*p && *p != '\n') p++;
+            if (*p) *p++ = 0;
+            if (!*s) continue;
+            if (line >= offset && line < offset + limit) rp[nr++] = s;
+            line++;
+        }
+        {
+            int slot_pid[32], slot_root[32], live = 0, next = 0, ex, code, sg, pid;
+            for (i = 0; i < 32; i++) slot_pid[i] = 0;
+            while (next < nr || live > 0) {
+                while (live < jobs && next < nr) {
+                    int s2 = 0; char op[500];
+                    while (slot_pid[s2]) s2++;
+                    tx_snprintf(op, sizeof op, "%s/o.%d", dir, s2);
+                    tx_snprintf(cmd, sizeof cmd, "timeout %ld env %s '%s' >'%s' 2>&1", tmo, driver, rp[next], op);
+                    av[0] = "sh"; av[1] = "-c"; av[2] = cmd; av[3] = 0;
+                    pid = sy_spawn(av);
+                    if (pid <= 0) { rec_add("E\t"); rec_add(rp[next]); rec_add("\n"); next++; continue; }
+                    slot_pid[s2] = pid; slot_root[s2] = next; live++; next++;
+                }
+                if (live == 0) break;
+                ex = 0; code = -1; sg = 0;
+                pid = sy_wait_any(0, &ex, &code, &sg);
+                if (pid <= 0) break;
+                for (i = 0; i < 32; i++) if (slot_pid[i] == pid) {
+                    char op[500]; tx_snprintf(op, sizeof op, "%s/o.%d", dir, i);
+                    collect(rp[slot_root[i]], op, ex ? code : -1);
+                    slot_pid[i] = 0; live--;
+                    break;
+                }
+            }
+        }
+    }
+    if (save) sy_write_file(save, g_rec, g_recn, 0644);
+    parse_records(g_rec, 1);
+    summary();
+    return 0;
+}

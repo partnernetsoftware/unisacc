@@ -1,0 +1,110 @@
+/* tools/check-cache-prune-files.cx -- the per-file rows of tools/cache-prune.cx (table g_files).
+ * A synthetic cache root under the system temporary directory:
+ *   unitobj/*.uo, unitobj/*.cks and unitobj/*.usd older than --file-age-s are listed (dry run) and removed (--execute);
+ *   young ones, files with another suffix, a subdirectory and a symbolic link named like an object are kept;
+ *   e3cache/*.srcrec follows the same rule while e3cache/*.plan is never touched;
+ *   the directory rule and the last output line keep their form (a published old prerun directory is still
+ *   listed, kept= still counts directories only). No directory is deleted by this check. */
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use mem.bytes
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use testx.check
+
+static char base[600];
+
+static int has_str(const char *out, const char *needle) {
+    long ol = tx_len(out, 16383), nl = tx_len(needle, 600), i;
+    if (nl <= 0 || ol < nl) return 0;
+    for (i = 0; i <= ol - nl; i++) if (mm_same(out + i, needle, nl)) return 1;
+    return 0;
+}
+static int put(const char *rel, const char *text, long age_s) {
+    char p[900];
+    long t = sy_wall_s() - age_s;
+    if (cx_fmt(p, sizeof p, "%s/%s", base, rel) || cx_write(p, text, tx_len(text, 4000))) return 1;
+    return sy_utimes(p, t, 0, t, 0);
+}
+static int mk(const char *rel) { char p[900]; return cx_fmt(p, sizeof p, "%s/%s", base, rel) || sy_mkdir(p, 0700); }
+static int is_file(const char *rel) { char p[900]; sy_stat_t st; return !cx_fmt(p, sizeof p, "%s/%s", base, rel) && !sy_lstat(p, &st); }
+static int prune(const char *mode, const char *age, char *out, int cap) {
+    char root[700], repo[700];
+    char *av[14];
+    int cut = 0, k = 0, rc;
+    cx_fmt(root, sizeof root, "%s/cache", base);
+    cx_fmt(repo, sizeof repo, "%s/repo", base);
+    av[k++] = "timeout"; av[k++] = "60"; /* deadline: inside the 85 s batch budget (build/limits.tsv) */
+    av[k++] = "sh"; av[k++] = "./unisacc.com"; av[k++] = "tools/cache-prune.cx"; av[k++] = "--"; av[k++] = (char *)mode; /* lint:allow R1-product runs the tree tool cache-prune.cx through the tree launcher, not a candidate under test */
+    av[k++] = "--cache-root"; av[k++] = root; av[k++] = "--repo"; av[k++] = repo;
+    if (age) { av[k++] = "--file-age-s"; av[k++] = (char *)age; }
+    av[k] = 0;
+    out[0] = 0;
+    rc = sy_run(av, out, cap - 1, &cut);
+    return rc;
+}
+
+int main(void) {
+    static char out[16384];
+    char tl[700], tp[700];
+    const char *vseq =
+        "seq\tver\tsummary\tstatus\tnote\n"
+        "1\t0.1.10\told\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\t-\n"
+        "2\t0.1.15\tnew2\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\t-\n"
+        "3\t0.1.16\tnew1\t\xe5\xb7\xb2\xe5\x85\xac\xe5\xbc\x80\t-\n";
+    long day = 86400;
+    int rc;
+    cx_fmt(base, sizeof base, "%s/check-cache-prune-files-%d", sy_tmpdir(), (int)sy_pid());
+    tk_ok(!sy_mkdir(base, 0700) && !mk("cache") && !mk("cache/unitobj") && !mk("cache/e3cache") && !mk("cache/prerun") &&
+          !mk("cache/prerun/v0.1.10-old") && !mk("cache/unitobj/sub.uo") && !mk("repo") && !mk("repo/build") &&
+          !mk("repo/release") && !mk("repo/release/evidence") && !mk("repo/release/evidence/0.1.10"), "setup-dirs");
+    tk_ok(!put("repo/build/version-seq.tsv", vseq, 0), "setup-seq");
+    tk_ok(!put("cache/unitobj/old.uo", "object-bytes", 9 * day) && !put("cache/unitobj/young.uo", "object", 1 * day) &&
+          !put("cache/unitobj/SKEL-old.cks", "k", 9 * day) && !put("cache/unitobj/SKEL-young.cks", "k", 60) &&
+          !put("cache/unitobj/old.usd", "USD1\n", 9 * day) && !put("cache/unitobj/young.usd", "USD1\n", 60) && !put("cache/unitobj/old.other", "x", 9 * day) && !put("cache/unitobj/old.uo.tmp", "x", 9 * day) &&
+          !put("cache/e3cache/old.srcrec", "USR1\n", 9 * day) && !put("cache/e3cache/young.srcrec", "USR1\n", 60) &&
+          !put("cache/e3cache/old.plan", "UPM3\n", 9 * day) && !put("cache/unitobj/sub.uo/inner.uo", "x", 9 * day), "setup-files");
+    cx_fmt(tl, sizeof tl, "%s/cache/unitobj/link.uo", base);
+    cx_fmt(tp, sizeof tp, "%s/cache/unitobj/old.other", base);
+    tk_ok(!sy_symlink(tp, tl), "setup-link");
+    { char dp[900]; long t = sy_wall_s() - 3 * day; cx_fmt(dp, sizeof dp, "%s/cache/prerun/v0.1.10-old", base); tk_ok(!sy_utimes(dp, t, 0, t, 0), "setup-dir-age"); }
+
+    rc = prune("--dry-run", 0, out, (int)sizeof out);
+    tk_ok(rc == 0, "dry-rc");
+    tk_ok(has_str(out, "/cache/unitobj/old.uo 12\n") && has_str(out, "PRUNE_FILE "), "dry-lists-old-object");
+    tk_ok(has_str(out, "/cache/unitobj/SKEL-old.cks 1\n"), "dry-lists-old-marker");
+    tk_ok(has_str(out, "/cache/e3cache/old.srcrec 5\n"), "dry-lists-old-source-record");
+    tk_ok(has_str(out, "/cache/unitobj/old.usd 5\n"), "dry-lists-old-scan-record");
+    tk_ok(!has_str(out, "young") && !has_str(out, "old.other") && !has_str(out, "old.plan") && !has_str(out, "old.uo.tmp") &&
+          !has_str(out, "sub.uo") && !has_str(out, "link.uo"), "dry-lists-nothing-else");
+    tk_ok(has_str(out, "CACHE_PRUNE_FILES freed_kb=0 removed=4 kept=4\n"), "dry-file-summary");
+    tk_ok(has_str(out, "/cache/prerun/v0.1.10-old "), "dry-directory-rule-unchanged");
+    {
+        long n = tx_len(out, 16383), i = n - 2;
+        while (i > 0 && out[i - 1] != '\n') i--;
+        tk_ok(i >= 0 && has_str(out + i, "CACHE_PRUNE freed_mb=") && has_str(out + i, " kept=0\n"), "dry-last-line-form");
+    }
+    tk_ok(is_file("cache/unitobj/old.uo") && is_file("cache/unitobj/SKEL-old.cks") && is_file("cache/e3cache/old.srcrec"), "dry-deletes-nothing");
+
+    /* a larger age keeps everything */
+    rc = prune("--dry-run", "8640000", out, (int)sizeof out);
+    tk_ok(rc == 0 && has_str(out, "CACHE_PRUNE_FILES freed_kb=0 removed=0 kept=8\n") && !has_str(out, "PRUNE_FILE "), "age-option-keeps");
+
+    /* execute removes the listed files only; the prerun directory is moved out of the rule first (made young) */
+    { char dp[900]; long t = sy_wall_s(); cx_fmt(dp, sizeof dp, "%s/cache/prerun/v0.1.10-old", base); tk_ok(!sy_utimes(dp, t, 0, t, 0), "exec-dir-young"); }
+    rc = prune("--execute", 0, out, (int)sizeof out);
+    tk_ok(rc == 0 && has_str(out, "removed=4 kept=4\n") && !has_str(out, "PRUNE /"), "exec-rc");
+    tk_ok(!is_file("cache/unitobj/old.uo") && !is_file("cache/unitobj/SKEL-old.cks") && !is_file("cache/e3cache/old.srcrec") && !is_file("cache/unitobj/old.usd"), "exec-removes-old");
+    tk_ok(is_file("cache/unitobj/young.uo") && is_file("cache/unitobj/young.usd") && is_file("cache/unitobj/SKEL-young.cks") && is_file("cache/e3cache/young.srcrec") &&
+          is_file("cache/unitobj/old.other") && is_file("cache/unitobj/old.uo.tmp") && is_file("cache/e3cache/old.plan") &&
+          is_file("cache/unitobj/sub.uo/inner.uo") && is_file("cache/unitobj/link.uo") && is_file("cache/prerun/v0.1.10-old"), "exec-keeps-the-rest");
+    rc = prune("--execute", 0, out, (int)sizeof out);
+    tk_ok(rc == 0 && has_str(out, "removed=0 kept=4\n"), "exec-again-nothing");
+
+    cx_rmtree(base);
+    printf("CHECK_CACHE_PRUNE_FILES\tpass=%d\tfail=%d\n", tk_passed(), tk_failed());
+    return tk_failed() ? 1 : 0;
+}

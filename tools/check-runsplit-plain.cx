@@ -1,0 +1,317 @@
+/* tools/check-runsplit-plain.cx -- the -run split route on roots whose module interfaces are variadic, take
+ * a function pointer or a float (cx/driver/runsplit.cx: ABI reasons 2, 3 and 4 switch the whole split run to
+ * plain unit objects instead of falling back to the whole-program route).
+ *
+ * Usage: cx tools/check-runsplit-plain.cx --      (cwd = source tree root)
+ * Product under test: $UNISACC_COM, default ./unisacc.com (an ELF is executed directly, else via sh).
+ * Every product call is a real run; the split side and the whole-program side use two separate cache
+ * directories, so the whole-program result is never a cache hit of a split image.
+ *
+ * Fixtures (each a root .cx in a fresh work dir with cx/ and ext/ linked in):
+ *   printf-multi   sy_printf with five mixed arguments (int, string, long, char, hex)
+ *   snprintf       tx_snprintf with four arguments, then sy_printf and sy_eprintf of the result
+ *   nested         sys.fs write + read back, mem.heap, text.text, tx_snprintf, sy_printf (modules using modules)
+ *   fnptr          local module fxm.fnp taking int (*)(int) callbacks defined in the root (abi reason 3)
+ *   float          local module fxm.flt with double/float parameters and double returns (abi reason 4)
+ * Assertions per fixture:
+ *   eq             UNISACC_RUN_SPLIT=1 against =0: stdout, stderr and rc byte for byte (no UNISACC_RUN_SPLIT_WHY,
+ *                  so this is also the zero-extra-stderr contract)
+ *   eq-shadow      UNISACC_RUN_SPLIT=shadow against =0, same comparison
+ *   active         after the split run the split cache holds unit objects (*.uo), and a run with
+ *                  UNISACC_RUN_SPLIT_WHY=1 prints no `RUN_SPLIT_WHY<TAB>abi` line
+ *   shadow-why     shadow with UNISACC_RUN_SPLIT_WHY=1 prints `RUN_SPLIT_WHY<TAB>shadow<TAB>1` (plain objects linked)
+ *   mutation-plain-off  UNISACC_RUN_SPLIT_PLAIN=0 on the same root: exactly one `RUN_SPLIT_WHY<TAB>abi<TAB>R` line (R = the
+ *                  fixture reason 2, 3 or 4), no new
+ *                  unit object, stdout and rc of the whole-program route (the switch off must undo the route)
+ *   closure-fallback  UNISACC_RUN_SPLIT_INJECT=closure: one `RUN_SPLIT_WHY<TAB>closure` line, stdout and rc of the
+ *                  whole-program route (a closure that cannot be compiled must not fail the user program)
+ *   default-on     UNISACC_RUN_SPLIT empty (same as unset): split route taken (new unit objects, no abi line),
+ *                  stdout and rc of the whole-program route
+ *   edit1          one constant edited, rerun with UNISACC_RR_TIME=1 on both routes: same stdout and rc, and the
+ *                  split route's e3 steps are less than half of the whole-program route's
+ * Control (more than 6 parameters, abi reason 1, now also on the plain route):
+ *   gt6-plain-eq-and-off-fallback  a root using sysx.process: split and whole outputs equal; with
+ *                  UNISACC_RUN_SPLIT_PLAIN=0 exactly one `RUN_SPLIT_WHY<TAB>abi` line (reason 2: sys.io is scanned first)
+ *                  and no new unit object
+ *   gt6-plain-active  plain on: no RUN_SPLIT_WHY line at all, new unit objects stored (uo_new > 0), stdout and
+ *                  rc of the whole-program route
+ * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_RUNSPLIT_PLAIN<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0.
+ * A product without the plain switch (variadic interface still falls back) is red on active, shadow-why,
+ * edit1 and fallback-gt6 (no RUN_SPLIT_WHY line).
+ */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use cxlib.netpack
+
+static char rp_root[4096], rp_work[4096], rp_prod[4200], rp_cs[4200], rp_c0[4200], rp_envs[4300], rp_env0[4300], rp_dps[4300], rp_dp0[4300];
+static int rp_elf, rp_pass, rp_fail;
+
+static void rp_note(int ok, const char *fx, const char *name, const char *detail) {
+    printf("%s\t%s.%s\t%s\n", ok ? "PASS" : "FAIL", fx, name, detail && detail[0] ? detail : "-");
+    if (ok) rp_pass++; else rp_fail++;
+}
+static void rp_die(const char *m) { fprintf(stderr, "check-runsplit-plain: REFUSE %s\n", m); exit(2); }
+static void rp_put(const char *path, const char *s) { if (sy_write_file(path, s, tx_len(s, 1L << 20), 0644)) rp_die(path); }
+
+/* SRC plus a trailing comment: new content, so the run is never a run-cache hit of an earlier one */
+static void rp_put_tag(const char *path, const char *s, int tag) {
+    static char b[8192];
+    tx_snprintf(b, sizeof b, "%s/* variant %d */\n", s, tag);
+    rp_put(path, b);
+}
+
+/* one product run of SRC; split = value of UNISACC_RUN_SPLIT ("0" uses the whole-program cache dir) */
+static int rp_run(const char *src, const char *split, const char *e1, const char *e2, np_result *r) {
+    char *av[6]; const char *env[8]; char why[512], sv[64]; int k = 0, ek = 0;
+    if (!rp_elf) av[k++] = "sh";
+    av[k++] = rp_prod; av[k++] = (char *)src; av[k++] = "--"; av[k++] = "arg1"; av[k] = 0;
+    tx_snprintf(sv, sizeof sv, "UNISACC_RUN_SPLIT=%s", split);
+    env[ek++] = split[0] == '0' ? rp_env0 : rp_envs;
+    env[ek++] = "UNISA_CONTAINER=";
+    env[ek++] = split[0] == 48 ? rp_dp0 : rp_dps; /* a dev-product launcher takes its cache dir from DEV_PRODUCT_CACHE */
+    env[ek++] = sv;
+    if (e1) env[ek++] = e1;
+    if (e2) env[ek++] = e2;
+    env[ek] = 0;
+    return np_run(av, rp_work, (char *const *)env, 50, r, why, sizeof why);
+}
+
+static int rp_uo_count(void) {
+    char d[4400]; DIR *dp; struct dirent *e; int n = 0;
+    tx_snprintf(d, sizeof d, "%s/unitobj", rp_cs);
+    dp = opendir(d);
+    if (!dp) return 0;
+    while ((e = readdir(dp)) != 0) { long l = tx_len(e->d_name, 256); if (l > 3 && !tx_cmp(e->d_name + l - 3, 3, ".uo", 3)) n++; }
+    closedir(dp);
+    return n;
+}
+
+/* occurrences of NEEDLE in s[0..n) */
+static int rp_count(const char *s, long n, const char *needle) {
+    long nl = tx_len(needle, 128), i; int c = 0;
+    if (!s) return 0;
+    for (i = 0; i + nl <= n; i++) if (!tx_cmp(s + i, nl, needle, nl)) c++;
+    return c;
+}
+
+/* sum of steps= over the RR_TIME inference lines of stage e3; -1 when there is none */
+static long rp_e3_steps(const char *s, long n) {
+    const char *tag = "RR_TIME\tinference\tstage=e3\t"; long tl = tx_len(tag, 64), i, sum = 0; int seen = 0;
+    if (!s) return -1;
+    for (i = 0; i + tl <= n; i++) {
+        long q;
+        if (tx_cmp(s + i, tl, tag, tl)) continue;
+        for (q = i; q + 6 < n && s[q] != '\n'; q++) if (!tx_cmp(s + q, 6, "steps=", 6)) { long v = 0; q += 6; while (q < n && s[q] >= '0' && s[q] <= '9') v = v * 10 + (s[q++] - '0'); sum += v; seen = 1; break; }
+    }
+    return seen ? sum : -1;
+}
+
+static int rp_same(const np_result *a, const np_result *b, int errs) {
+    if (a->rc != b->rc || a->outn != b->outn || (a->outn && memcmp(a->out, b->out, a->outn))) return 0;
+    if (errs && (a->errn != b->errn || (a->errn && memcmp(a->err, b->err, a->errn)))) return 0;
+    return 1;
+}
+
+/* SRC1 and SRC2 differ in one constant only; both return WANT */
+/* REASON: the abi code this root falls back with when plain unit objects are off (2 variadic, 3 function
+   pointer, 4 float) */
+static void rp_fixture(const char *fx, const char *src1, const char *src2, int want, int reason) {
+    char p[4300], det[256]; np_result a = {0}, b = {0}, c = {0}, d = {0};
+    int t, uo0, uo1; long es, ew;
+    tx_snprintf(p, sizeof p, "%s/%s.cx", rp_work, fx);
+    rp_put(p, src1);
+    uo0 = rp_uo_count();
+    t = rp_run(p, "1", 0, 0, &a) | rp_run(p, "0", 0, 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d(want %d) out=%ld/%ld err=%ld/%ld", a.rc, b.rc, want, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn);
+    rp_note(!t && a.rc == want && rp_same(&a, &b, 1), fx, "eq", det);
+    uo1 = rp_uo_count();
+    t = rp_run(p, "shadow", 0, 0, &c);
+    tx_snprintf(det, sizeof det, "rc=%d/%d out=%ld/%ld err=%ld/%ld", c.rc, b.rc, (long)c.outn, (long)b.outn, (long)c.errn, (long)b.errn);
+    rp_note(!t && c.rc == want && rp_same(&c, &b, 1), fx, "eq-shadow", det);
+    np_free(&a); np_free(&c);
+    rp_put_tag(p, src1, 1);
+    t = rp_run(p, "1", "UNISACC_RUN_SPLIT_WHY=1", 0, &a);
+    tx_snprintf(det, sizeof det, "uo_before=%d uo_after=%d abi_lines=%d", uo0, uo1, rp_count(a.err, (long)a.errn, "RUN_SPLIT_WHY\tabi\t"));
+    rp_note(!t && uo1 > uo0 && rp_count(a.err, (long)a.errn, "RUN_SPLIT_WHY\tabi\t") == 0, fx, "active", det);
+    rp_put_tag(p, src1, 2);
+    t = rp_run(p, "shadow", "UNISACC_RUN_SPLIT_WHY=1", 0, &d);
+    tx_snprintf(det, sizeof det, "shadow_plain_lines=%d rc=%d", rp_count(d.err, (long)d.errn, "RUN_SPLIT_WHY\tshadow\t1\n"), d.rc);
+    rp_note(!t && d.rc == want && rp_count(d.err, (long)d.errn, "RUN_SPLIT_WHY\tshadow\t1\n") == 1, fx, "shadow-why", det);
+    np_free(&a); np_free(&d);
+    /* mutation: with the plain switch off the same root must fall back again (abi reason 2), store no unit
+       object and still print the whole-program bytes; a product where this stays split is red */
+    { np_result m = {0}; int u0, u1, a2; char rl[40];
+      rp_put_tag(p, src1, 3); u0 = rp_uo_count();
+      t = rp_run(p, "1", "UNISACC_RUN_SPLIT_WHY=1", "UNISACC_RUN_SPLIT_PLAIN=0", &m);
+      tx_snprintf(rl, sizeof rl, "RUN_SPLIT_WHY\tabi\t%d\n", reason);
+      u1 = rp_uo_count(); a2 = rp_count(m.err, (long)m.errn, rl);
+      tx_snprintf(det, sizeof det, "abi%d_lines=%d uo_new=%d rc=%d", reason, a2, u1 - u0, m.rc);
+      rp_note(!t && m.rc == want && rp_same(&m, &b, 0) && a2 == 1 && u1 == u0, fx, "mutation-plain-off", det);
+      np_free(&m); }
+    /* closure compile failure (injected): the user program still runs through the whole-program route */
+    { np_result m = {0}; int cl;
+      rp_put_tag(p, src1, 5);
+      t = rp_run(p, "1", "UNISACC_RUN_SPLIT_WHY=1", "UNISACC_RUN_SPLIT_INJECT=closure", &m);
+      cl = rp_count(m.err, (long)m.errn, "RUN_SPLIT_WHY\tclosure\t");
+      tx_snprintf(det, sizeof det, "closure_lines=%d rc=%d(want %d) out=%ld/%ld", cl, m.rc, want, (long)m.outn, (long)b.outn);
+      rp_note(!t && m.rc == want && rp_same(&m, &b, 0) && cl == 1, fx, "closure-fallback", det);
+      np_free(&m); }
+    /* default on: UNISACC_RUN_SPLIT empty (as unset) takes the split route, so new unit objects appear */
+    { np_result m = {0}; int u0, u1, ab;
+      rp_put_tag(p, src1, 6); u0 = rp_uo_count();
+      t = rp_run(p, "", "UNISACC_RUN_SPLIT_WHY=1", 0, &m);
+      u1 = rp_uo_count(); ab = rp_count(m.err, (long)m.errn, "RUN_SPLIT_WHY\tabi\t");
+      tx_snprintf(det, sizeof det, "uo_new=%d abi_lines=%d rc=%d(want %d)", u1 - u0, ab, m.rc, want);
+      rp_note(!t && m.rc == want && rp_same(&m, &b, 0) && u1 > u0 && ab == 0, fx, "default-on", det);
+      np_free(&m); }
+    np_free(&b);
+    /* one edited constant: both routes recompile; the split route only the root unit */
+    rp_put(p, src2);
+    t = rp_run(p, "1", "UNISACC_RR_TIME=1", 0, &a) | rp_run(p, "0", "UNISACC_RR_TIME=1", 0, &b);
+    es = rp_e3_steps(a.err, (long)a.errn); ew = rp_e3_steps(b.err, (long)b.errn);
+    tx_snprintf(det, sizeof det, "rc=%d/%d e3_steps split=%ld whole=%ld", a.rc, b.rc, es, ew);
+    rp_note(!t && a.rc == want && rp_same(&a, &b, 0) && es > 0 && ew > 0 && es * 2 < ew, fx, "edit1", det);
+    np_free(&a); np_free(&b);
+}
+
+int main(int argc, char **argv) {
+    const char *g2keep = ""; char p[4300], l1[4300], l2[4300], det[256]; const char *e, *td; np_result a = {0}, b = {0}, c = {0}; int t, uo0, uo1, n1;
+    (void)argv;
+    if (argc != 1) rp_die("usage: check-runsplit-plain.cx --");
+    if (!getcwd(rp_root, sizeof rp_root)) rp_die("getcwd");
+    e = sy_env("UNISACC_COM");
+    tx_snprintf(p, sizeof p, "%s/unisacc.com", rp_root);
+    if (!realpath(e && e[0] ? e : p, rp_prod)) rp_die("product path");
+    { unsigned char *mg = 0; int64_t n = 0;
+      if (sy_read_file(rp_prod, &mg, &n, 1L << 26) || !mg) rp_die("read product");
+      rp_elf = n > 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F';
+      mm_free(mg); }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "check-runsplit-plain-", rp_work, (int)sizeof rp_work)) rp_die("mkdtemp");
+    tx_snprintf(rp_cs, sizeof rp_cs, "%s/cache-split", rp_work); tx_snprintf(rp_c0, sizeof rp_c0, "%s/cache-whole", rp_work);
+    tx_snprintf(rp_envs, sizeof rp_envs, "UNISACC_CACHE_DIR=%s", rp_cs); tx_snprintf(rp_env0, sizeof rp_env0, "UNISACC_CACHE_DIR=%s", rp_c0);
+    tx_snprintf(rp_dps, sizeof rp_dps, "DEV_PRODUCT_CACHE=%s", rp_cs); tx_snprintf(rp_dp0, sizeof rp_dp0, "DEV_PRODUCT_CACHE=%s", rp_c0);
+    if (sy_mkdir_all(rp_cs, 0700) || sy_mkdir_all(rp_c0, 0700)) rp_die("mkdir caches");
+    tx_snprintf(l1, sizeof l1, "%s/cx", rp_root); tx_snprintf(l2, sizeof l2, "%s/cx", rp_work);
+    if (symlink(l1, l2)) rp_die("symlink cx");
+    tx_snprintf(l1, sizeof l1, "%s/ext", rp_root); tx_snprintf(l2, sizeof l2, "%s/ext", rp_work);
+    if (symlink(l1, l2)) rp_die("symlink ext");
+    tx_snprintf(p, sizeof p, "%s/cxroot.tsv", rp_work);
+    rp_put(p, "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\nR\tdriver\tcx/driver\nR\tsysx\text/sysx\nR\tfxm\tfxm\n");
+    /* two local modules whose interfaces carry a function pointer (abi reason 3) and a double (reason 4) */
+    tx_snprintf(l2, sizeof l2, "%s/fxm", rp_work);
+    if (sy_mkdir_all(l2, 0700)) rp_die("mkdir fxm");
+    tx_snprintf(p, sizeof p, "%s/fxm/fnp.cx", rp_work);
+    rp_put(p, "#pragma cx module fnp\n"
+        "int fo_apply(int (*f)(int), int x) { return f(x) + 1; }\n"
+        "int fo_twice(int (*f)(int), int x) { return f(f(x)); }\n");
+    tx_snprintf(p, sizeof p, "%s/fxm/flt.cx", rp_work);
+    rp_put(p, "#pragma cx module flt\n"
+        "double fl_scale(double v, int k) { return v * k; }\n"
+        "double fl_mix(double a, float b, double c) { return a + (double)b * c; }\n");
+
+    rp_fixture("printf-multi",
+        "#pragma cx use sys.io\n"
+        "int main(int argc, char **argv) {\n"
+        "    sy_printf(\"%d %s %ld %c|%x argc=%d\\n\", 7, argc > 1 ? argv[1] : \"-\", 1234567890123L, 'q', 255, argc);\n"
+        "    return 11;\n}\n",
+        "#pragma cx use sys.io\n"
+        "int main(int argc, char **argv) {\n"
+        "    sy_printf(\"%d %s %ld %c|%x argc=%d\\n\", 8, argc > 1 ? argv[1] : \"-\", 1234567890123L, 'q', 255, argc);\n"
+        "    return 11;\n}\n", 11, 2);
+    rp_fixture("snprintf",
+        "#pragma cx use sys.io\n#pragma cx use text.fmt\n#pragma cx use text.text\n"
+        "int main(void) {\n"
+        "    char b[96]; tx_snprintf(b, sizeof b, \"[%s:%d:%ld:%c]\", \"fmt\", 41, (long)tx_len(\"abcdef\", 16), 'z');\n"
+        "    sy_printf(\"%s len=%d\\n\", b, (int)tx_len(b, 96)); sy_eprintf(\"err %s\\n\", b);\n"
+        "    return 12;\n}\n",
+        "#pragma cx use sys.io\n#pragma cx use text.fmt\n#pragma cx use text.text\n"
+        "int main(void) {\n"
+        "    char b[96]; tx_snprintf(b, sizeof b, \"[%s:%d:%ld:%c]\", \"fmt\", 42, (long)tx_len(\"abcdef\", 16), 'z');\n"
+        "    sy_printf(\"%s len=%d\\n\", b, (int)tx_len(b, 96)); sy_eprintf(\"err %s\\n\", b);\n"
+        "    return 12;\n}\n", 12, 2);
+    rp_fixture("nested",
+        "#pragma cx use sys.io\n#pragma cx use sys.fs\n#pragma cx use mem.heap\n#pragma cx use text.fmt\n#pragma cx use text.text\n"
+        "int main(void) {\n"
+        "    char m[64]; unsigned char *r = 0; int64_t n = 0; char *h = (char *)mm_alloc(64);\n"
+        "    if (!h) return 9;\n"
+        "    tx_snprintf(m, sizeof m, \"nested-%d-%s\", 5, \"file\");\n"
+        "    if (sy_write_file(\"nested.out\", m, tx_len(m, 64), 0644)) return 8;\n"
+        "    if (sy_read_file(\"nested.out\", &r, &n, 4096) || !r) return 7;\n"
+        "    tx_snprintf(h, 64, \"%ld:%c%c\", (long)n, r[0], r[(int)n - 1]);\n"
+        "    sy_printf(\"%s %s\\n\", m, h); mm_free(r); mm_free(h);\n"
+        "    return 13;\n}\n",
+        "#pragma cx use sys.io\n#pragma cx use sys.fs\n#pragma cx use mem.heap\n#pragma cx use text.fmt\n#pragma cx use text.text\n"
+        "int main(void) {\n"
+        "    char m[64]; unsigned char *r = 0; int64_t n = 0; char *h = (char *)mm_alloc(64);\n"
+        "    if (!h) return 9;\n"
+        "    tx_snprintf(m, sizeof m, \"nested-%d-%s\", 6, \"file\");\n"
+        "    if (sy_write_file(\"nested.out\", m, tx_len(m, 64), 0644)) return 8;\n"
+        "    if (sy_read_file(\"nested.out\", &r, &n, 4096) || !r) return 7;\n"
+        "    tx_snprintf(h, 64, \"%ld:%c%c\", (long)n, r[0], r[(int)n - 1]);\n"
+        "    sy_printf(\"%s %s\\n\", m, h); mm_free(r); mm_free(h);\n"
+        "    return 13;\n}\n", 13, 2);
+    rp_fixture("fnptr",
+        "#pragma cx use fxm.fnp\n#pragma cx use sys.io\n"
+        "static int dbl(int v) { return v * 2; }\n"
+        "static int inc3(int v) { return v + 3; }\n"
+        "int main(void) {\n"
+        "    sy_printf(\"fp=%d tw=%d\\n\", fo_apply(dbl, 20), fo_twice(inc3, 1));\n"
+        "    return 14;\n}\n",
+        "#pragma cx use fxm.fnp\n#pragma cx use sys.io\n"
+        "static int dbl(int v) { return v * 2; }\n"
+        "static int inc3(int v) { return v + 3; }\n"
+        "int main(void) {\n"
+        "    sy_printf(\"fp=%d tw=%d\\n\", fo_apply(dbl, 21), fo_twice(inc3, 1));\n"
+        "    return 14;\n}\n", 14, 3);
+    rp_fixture("float",
+        "#pragma cx use fxm.flt\n#pragma cx use sys.io\n"
+        "int main(void) {\n"
+        "    double d = fl_scale(1.5, 4), m = fl_mix(0.25, 2.5f, 3.0);\n"
+        "    sy_printf(\"fl=%d mix=%d\\n\", (int)(d * 10), (int)(m * 100));\n"
+        "    return 15;\n}\n",
+        "#pragma cx use fxm.flt\n#pragma cx use sys.io\n"
+        "int main(void) {\n"
+        "    double d = fl_scale(1.5, 5), m = fl_mix(0.25, 2.5f, 3.0);\n"
+        "    sy_printf(\"fl=%d mix=%d\\n\", (int)(d * 10), (int)(m * 100));\n"
+        "    return 15;\n}\n", 15, 4);
+
+    /* negative control: more than 6 parameters in a used interface must still fall back, and say so */
+    tx_snprintf(p, sizeof p, "%s/gt6.cx", rp_work);
+    rp_put(p,
+        "#pragma cx use sys.io\n#pragma cx use sys.fs\n#pragma cx use sys.env\n#pragma cx use sys.sha\n#pragma cx use mem.heap\n"
+        "#pragma cx use mem.bytes\n#pragma cx use text.text\n#pragma cx use sysx.process\n"
+        "int main(void) {\n"
+        "    char *v[3]; np_result r = {0}; char why[128] = {0}; int rc;\n"
+        "    v[0] = \"/bin/true\"; v[1] = 0;\n"
+        "    rc = np_run(v, 0, 0, 5, &r, why, sizeof why);\n"
+        "    sy_printf(\"gt6=%d r=%d\\n\", rc, r.rc); np_free(&r);\n"
+        "    return rc == 0 ? 0 : 7;\n}\n");
+    uo0 = rp_uo_count();
+    t = rp_run(p, "1", 0, 0, &a) | rp_run(p, "0", 0, 0, &b);
+    { static char g2[4096]; unsigned char *gb = 0; int64_t gn = 0;
+      if (sy_read_file(p, &gb, &gn, 4000) || !gb) rp_die("reread gt6");
+      gb[gn - 1] = 0; tx_snprintf(g2, sizeof g2, "%s\n", (char *)gb); mm_free(gb); rp_put_tag(p, g2, 4); g2keep = g2; }
+    uo0 = rp_uo_count();
+    t |= rp_run(p, "1", "UNISACC_RUN_SPLIT_WHY=1", "UNISACC_RUN_SPLIT_PLAIN=0", &c);
+    uo1 = rp_uo_count();
+    n1 = rp_count(c.err, (long)c.errn, "RUN_SPLIT_WHY\tabi\t"); /* sys.io comes first, so the reported reason is 2 */
+    tx_snprintf(det, sizeof det, "rc=%d/%d out=%ld/%ld err=%ld/%ld abi_lines=%d uo_new_plain_off=%d", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn, n1, uo1 - uo0);
+    /* plain on: the gt6 root is split (eq above); plain off: exactly one abi line other than 2, stored before the off run only */
+    rp_note(!t && a.rc == 0 && rp_same(&a, &b, 1) && n1 == 1 && uo1 == uo0, "control", "gt6-plain-eq-and-off-fallback", det);
+    { np_result g = {0}; int ga, gu0, gu1;
+      rp_put_tag(p, g2keep, 7); gu0 = rp_uo_count();
+      t = rp_run(p, "1", "UNISACC_RUN_SPLIT_WHY=1", 0, &g); ga = rp_count(g.err, (long)g.errn, "RUN_SPLIT_WHY\t");
+      gu1 = rp_uo_count();
+      tx_snprintf(det, sizeof det, "why_lines=%d uo_new=%d rc=%d out=%ld/%ld", ga, gu1 - gu0, g.rc, (long)g.outn, (long)b.outn);
+      rp_note(!t && g.rc == 0 && rp_same(&g, &b, 0) && ga == 0 && gu1 > gu0, "control", "gt6-plain-active", det); np_free(&g); }
+    np_free(&a); np_free(&b); np_free(&c);
+
+    printf("CHECK_RUNSPLIT_PLAIN\tpass=%d\tfail=%d\n", rp_pass, rp_fail);
+    return rp_fail ? 1 : 0;
+}

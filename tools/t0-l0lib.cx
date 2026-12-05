@@ -1,0 +1,491 @@
+#pragma cx use tier0.l0bind
+#pragma cx use tier0.l0home
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.mem
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use sys.time
+typedef void (*initfn_t)(void);
+static long long ns(void) { return (long long)sy_mono_ns(); }
+/* tools/t0-l0lib.cx -- T0 probe: L0 (cx/sys, cx/mem, cx/text) as mappable relocatable objects called in-process.
+ * usage (cwd = source tree root, launcher ./unisacc.com):
+ *   cx tools/t0-l0lib.cx -- build DIR       compile carrier.o pg.o io.o bytes.o text.o into DIR (io/bytes/text with
+ *                                            UNISACC_UNIT_PLAIN=1 -c -funit -b lnx/x86_64 -DRT_EXTERN) and write DIR/l0.sym
+ *   cx tools/t0-l0lib.cx -- call DIR SYM    map the objects into this process (own ELF64 REL loader: PC32, PLT32, GOTPCREL,
+ *                                            64, 32S), run their .init_array, call SYM("hello\n") and flush the carrier stdout
+ *   cx tools/t0-l0lib.cx -- find | home    T0_L0DIR when set, else the content-keyed cache entry (cx/tier0/l0home.cx):
+ *                                            find prints T0_L0HOME hit DIR or notready (rc 3); home builds on a miss
+ *   cx tools/t0-l0lib.cx -- key ROOT        print T0_L0KEY <sha256> for the tree ROOT; call home SYM uses the entry
+ * SYM is sy_printf or tx_printf; tx_printf does not exist in cx/ (it is an alias here and is said so on stderr).
+ * Prints MAP_BIND_MS=<read+map+relocate+init ms> on stderr and T0_CALL rc=N. lnx/x86_64 only. */
+
+#define PW 4096
+#define NBASE 5
+#define NOBJ 41 /* base objects plus up to 16 on-demand module objects (exec/facts/tier0-l0mods.tsv) */
+static int g_nobj = NBASE;
+static const char *onames[NOBJ] = { "carrier", "pg", "io", "bytes", "text" };
+static const char *osrc[NOBJ] = { 0, 0, "cx/sys/io.cx", "cx/mem/bytes.cx", "cx/text/text.cx" };
+static char *omod[NOBJ]; /* the module name of an on-demand object (the l0.mods key) */
+
+typedef struct { unsigned char id[16]; unsigned short type, mach; unsigned ver; unsigned long entry, phoff, shoff; unsigned flags; unsigned short ehsz, phes, phn, shes, shn, shstr; } eh_t;
+typedef struct { unsigned name, type; unsigned long flags, addr, off, size; unsigned link, info; unsigned long align, ent; } sh_t;
+typedef struct { unsigned name; unsigned char info, other; unsigned short shndx; unsigned long value, size; } sm_t;
+typedef struct { unsigned long off, info; long add; } ra_t;
+
+typedef struct { unsigned char *b; long n; eh_t *eh; sh_t *sh; unsigned long *base; sm_t *sym; long nsym; const char *str; } obj_t;
+extern char **environ;
+static int g_argc; static char **g_argv;   /* handed to the mapped runtime as its process argv */
+static obj_t ob[NOBJ];
+
+static int run_sh(const char *cmd, const char *plain) {
+    char out[8192]; int cut = 0; char full[PW * 2];
+    tx_snprintf(full, sizeof full, "%s%s 2>&1", plain ? "UNISACC_UNIT_PLAIN=1 " : "", cmd);
+    char *av[] = { "/usr/bin/timeout", "80", "/bin/sh", "-c", full, 0 };   /* deadline for the child */
+    int rc = sy_run(av, out, sizeof out, &cut);
+    if (rc) fprintf(stderr, "t0-l0lib: rc %d: %s\n%s\n", rc, cmd, out);
+    return rc;
+}
+
+/* l0.sig: NAME<TAB>NPARAMS<TAB>VARIADIC for every global symbol whose declaration `NAME(...)` followed by
+ * `{` or `;` is found in the L0 sources (cx/sys/lnx-x86_64.c and osrc[]); VARIADIC is 1 iff the parameter
+ * list has `...`. cx/tier0/l0bind.cx reads it; emit never infers variadics from the name. */
+static char *srcs[NOBJ]; static long srcn[NOBJ];
+static int sig_of(const char *name, int *np, int *va) {
+    long nl = (long)strlen(name);
+    for (int i = 0; i < g_nobj; i++) {
+        const char *b = srcs[i]; long n = srcn[i];
+        if (!b) continue;
+        for (long p = 0; p + nl < n; p++) {
+            if (b[p + nl] != '(' || memcmp(b + p, name, (size_t)nl)) continue;
+            if (p > 0) { char c = b[p - 1]; if (c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue; }
+            long q = p + nl + 1, d = 1; int commas = 0, dots = 0, nonsp = 0, isvoid = 0;
+            long st = q;
+            while (q < n && d) { char c = b[q]; if (c == '(') d++; else if (c == ')') d--; else if (c == ',' && d == 1) commas++; else if (c == '.' && q + 2 < n && b[q + 1] == '.' && b[q + 2] == '.') dots = 1; if (d && c != ' ' && c != '\n' && c != '\t') nonsp++; q++; }
+            long r = q; while (r < n && (b[r] == ' ' || b[r] == '\n' || b[r] == '\t')) r++;
+            if (r >= n || (b[r] != '{' && b[r] != ';')) continue;
+            if (nonsp == 4 && !memcmp(b + st, "void", 4)) isvoid = 1;
+            *np = (nonsp == 0 || isvoid) ? 0 : commas + 1; *va = dots;
+            return 0;
+        }
+    }
+    return 1;
+}
+/* ---- wrapper generation: the static header functions listed in exec/facts/tier0-l0wrap.tsv (name TAB reason) ---- */
+static int is_idc(int c) { return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }
+/* the header path: T0_L0_HEADER (a mutated copy, for the drift check) else include/cx-flat.h */
+static const char *g_hdrpath(void) { const char *e = sy_env("T0_L0_HEADER"); return e && e[0] ? e : "include/cx-flat.h"; }
+/* append the definition of the static function NAME found in header text H[0..N) to OUT (cap CAP, used *OL): the text of the definition
+ * from after `static ` to its closing brace, with NAME( renamed t0_NAME( ; a prototype (`;` after the parameters) is skipped.
+ * 0 found, 1 not found, 2 capacity or unterminated body */
+static int wrap_one(const unsigned char *h, long n, const char *name, int helper, char *out, long cap, long *ol) {
+    long nl = (long)strlen(name), i = 0;
+    while (i < n) {
+        long ls = i, le = i, p = -1, q, e, dep = 0, k, pre = 0;
+        while (le < n && h[le] != '\n') le++;
+        i = le + 1;
+        if (le - ls >= 8 && !memcmp(h + ls, "static ", 7)) pre = 7;
+        else if (helper && le - ls >= 22 && !memcmp(h + ls, "__UNISA_LIBC_LINKAGE ", 21)) pre = 21; /* a helper the library exports from its own carrier in -funit builds */
+        if (!pre) continue;
+        for (k = ls + pre; k + nl < le; k++) if (h[k + nl] == '(' && !memcmp(h + k, name, (size_t)nl) && !is_idc(h[k - 1])) { p = k; break; }
+        if (p < 0) continue;
+        q = p + nl + 1; { long d = 1; while (q < n && d) { if (h[q] == '(') d++; else if (h[q] == ')') d--; q++; } }
+        while (q < n && (h[q] == ' ' || h[q] == '\n' || h[q] == '\t')) q++;
+        if (q >= n || h[q] != '{') continue;
+        e = q;
+        for (;;) {
+            int c;
+            if (e >= n) return 2;
+            c = h[e];
+            if (c == '"' || c == '\'') { int t = c; e++; while (e < n && h[e] != t) { if (h[e] == '\\') e++; e++; } }
+            else if (c == '/' && e + 1 < n && h[e + 1] == '*') { e += 2; while (e + 1 < n && !(h[e] == '*' && h[e + 1] == '/')) e++; e++; }
+            else if (c == '/' && e + 1 < n && h[e + 1] == '/') { while (e < n && h[e] != '\n') e++; continue; }
+            else if (c == '{') dep++;
+            else if (c == '}') { dep--; if (!dep) { e++; break; } }
+            e++;
+        }
+        { long a = ls + pre, need = (p - a) + 3 + nl + (e - (p + nl)) + 12;
+          if (*ol + need >= cap) return 2;
+          if (helper) { mm_copy(out + *ol, cap - *ol, "static ", 7); *ol += 7; } /* the helper stays carrier-internal; wrap_all renames it t0h_NAME everywhere */
+          mm_copy(out + *ol, cap - *ol, h + a, p - a); *ol += p - a;
+          if (!helper) { mm_copy(out + *ol, cap - *ol, "t0_", 3); *ol += 3; }
+          mm_copy(out + *ol, cap - *ol, h + p, e - p); *ol += e - p;
+          out[(*ol)++] = '\n'; }
+        return 0;
+    }
+    return 1;
+}
+/* ---- target conditionals: the carrier is lnx/x86_64 only, and the compiler's use scan marks header names by token even inside an inactive
+ * #ifdef branch (a Windows branch that mentions _cx_slurp or ferror marks them), so the copies drop the branches the target never takes.
+ * Known: _WIN32 = 0, __APPLE__ = 0, __x86_64__ = 1.  A condition with any other name stays in the text untouched. */
+static int cnd_name(const char *s, long n) {
+    if (n == 6 && !memcmp(s, "_WIN32", 6)) return 0;
+    if (n == 9 && !memcmp(s, "__APPLE__", 9)) return 0;
+    if (n == 10 && !memcmp(s, "__x86_64__", 10)) return 1;
+    return -1;
+}
+/* value of the condition text s[0..n) of #if/#elif (terms `defined(X)`, `defined X`, `!defined(X)` joined by ||) or of the name for #ifdef/#ifndef (isdef);
+ * 0 false, 1 true, -1 unknown */
+static int cnd_eval(const char *s, long n, int isdef) {
+    long i = 0; int anyunk = 0, anytrue = 0;
+    while (i < n) {
+        long a, b; int neg = 0, v;
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '|')) i++;
+        if (i >= n) break;
+        if (s[i] == '!') { neg = 1; i++; }
+        if (!isdef) {
+            if (i + 7 > n || memcmp(s + i, "defined", 7)) return -1;
+            i += 7; while (i < n && (s[i] == ' ' || s[i] == '(')) i++;
+        }
+        a = i; while (i < n && is_idc(s[i])) i++; b = i;
+        while (i < n && (s[i] == ' ' || s[i] == ')' || s[i] == '\t')) i++;
+        if (b == a) return -1;
+        v = cnd_name(s + a, b - a); if (v < 0) { anyunk = 1; continue; }
+        if (neg) v = !v;
+        if (v) anytrue = 1;
+    }
+    if (anytrue) return 1;
+    return anyunk ? -1 : 0;
+}
+/* in-place: IN[0..*N) -> same buffer with the known branches resolved; 0 ok, 2 unbalanced or an unresolvable #elif */
+static int strip_conds(char *o, long *n) {
+    long i = 0, q = 0, len = *n; int sp = 0, on = 1;
+    struct { int known, taken, on, parent; } st[16];
+    char *w = malloc((size_t)len + 1);
+    while (i < len) {
+        long ls = i, le = i, k; int emit = 1;
+        while (le < len && o[le] != '\n') le++;
+        i = le < len ? le + 1 : le;
+        k = ls; while (k < le && (o[k] == ' ' || o[k] == '\t')) k++;
+        if (k < le && o[k] == '#') {
+            long wd; int isif = 0, isifdef = 0, isifndef = 0, iselif = 0, iselse = 0, isend = 0;
+            k++; while (k < le && (o[k] == ' ' || o[k] == '\t')) k++;
+            wd = k; while (k < le && is_idc(o[k])) k++;
+            if (k - wd == 2 && !memcmp(o + wd, "if", 2)) isif = 1;
+            else if (k - wd == 5 && !memcmp(o + wd, "ifdef", 5)) isifdef = 1;
+            else if (k - wd == 6 && !memcmp(o + wd, "ifndef", 6)) isifndef = 1;
+            else if (k - wd == 4 && !memcmp(o + wd, "elif", 4)) iselif = 1;
+            else if (k - wd == 4 && !memcmp(o + wd, "else", 4)) iselse = 1;
+            else if (k - wd == 5 && !memcmp(o + wd, "endif", 5)) isend = 1;
+            if (isif || isifdef || isifndef) {
+                int v = cnd_eval(o + k, le - k, !isif);
+                if (sp >= 16) { free(w); return 2; }
+                st[sp].parent = on;
+                if (v < 0) { st[sp].known = 0; st[sp].taken = 0; st[sp].on = 1; emit = on; }
+                else { if (isifndef) v = !v; st[sp].known = 1; st[sp].taken = v; st[sp].on = v; on = on && v; emit = 0; }
+                sp++;
+            } else if (iselif || iselse) {
+                if (sp == 0) { free(w); return 2; }
+                if (!st[sp - 1].known) emit = on;
+                else {
+                    int v = iselse ? 1 : cnd_eval(o + k, le - k, 0);
+                    if (v < 0) { free(w); return 2; }
+                    v = st[sp - 1].taken ? 0 : v; st[sp - 1].taken = st[sp - 1].taken || v; st[sp - 1].on = v;
+                    on = st[sp - 1].parent && v; emit = 0;
+                }
+            } else if (isend) {
+                if (sp == 0) { free(w); return 2; }
+                emit = !st[sp - 1].known ? on : 0; on = st[sp - 1].parent; sp--;
+            } else emit = on;
+        } else emit = on;
+        if (emit) { mm_copy(w + q, len + 1 - q, o + ls, i - ls); q += i - ls; }
+    }
+    if (sp) { free(w); return 2; }
+    mm_copy(o, len, w, q); *n = q; free(w);
+    return 0;
+}
+/* every name of the table, in table order; *OUT is malloc'd (caller frees).  A listed name that the header does not define is an error. */
+static int wrap_all(const char *hdr, const char *table, char **out, long *on) {
+    unsigned char *h = 0, *t = 0; int64_t hn = 0, tn = 0; long i = 0, ol = 0; char *o; int bad = 0;
+    char hn_[16][64]; int nh = 0; /* helper names: the table rows whose second column starts with "helper" */
+    *out = 0; *on = 0;
+    if (sy_read_file(hdr, &h, &hn, 1 << 26)) { fprintf(stderr, "t0-l0lib: cannot read %s\n", hdr); return 2; }
+    if (sy_read_file(table, &t, &tn, 1 << 20)) { fprintf(stderr, "t0-l0lib: cannot read %s\n", table); free(h); return 2; }
+    o = malloc(1 << 17);
+    while (i < tn) {
+        long e = i, k; char nm[64]; int r;
+        while (e < tn && t[e] != '\n') e++;
+        if (t[i] != '#' && e > i) {
+            for (k = 0; i + k < e && t[i + k] != '\t' && k < 63; k++) nm[k] = (char)t[i + k];
+            nm[k] = 0;
+            { int helper = i + k + 7 <= e && t[i + k] == '\t' && !memcmp(t + i + k + 1, "helper", 6);
+              r = wrap_one(h, hn, nm, helper, o, 1 << 17, &ol);
+              if (helper && nh < 16) { tx_snprintf(hn_[nh++], 64, "%s", nm); }
+              if (r) { fprintf(stderr, "t0-l0lib: wrap %s: %s\n", nm, r == 1 ? "no static definition in the header" : "capacity or unterminated body"); bad = 1; } }
+        }
+        i = e + 1;
+    }
+    free(h); free(t);
+    if (bad) { free(o); return 2; }
+    if (strip_conds(o, &ol)) { fprintf(stderr, "t0-l0lib: wrapper text has an unbalanced or unresolvable conditional\n"); free(o); return 2; }
+    if (nh) { /* rename each helper token (whole identifier) to t0h_NAME in every emitted text: the carrier's use scan marks header names by token, and a marked
+                 _unisa_fd or _u_st_slot makes the header drop the stream-flush function the carrier needs, so the copies carry their own names */
+        char *o2 = malloc(1 << 17); long q = 0, j = 0;
+        while (j < ol) {
+            int hit = -1, hh;
+            if (is_idc(o[j]) && (j == 0 || !is_idc(o[j - 1]))) {
+                long m = j; while (m < ol && is_idc(o[m])) m++;
+                for (hh = 0; hh < nh; hh++) if ((long)strlen(hn_[hh]) == m - j && !memcmp(o + j, hn_[hh], (size_t)(m - j))) hit = hh;
+                if (hit >= 0) { if (q + (m - j) + 8 >= (1 << 17)) { free(o); free(o2); return 2; } mm_copy(o2 + q, (1 << 17) - q, "t0h_", 4); q += 4; mm_copy(o2 + q, (1 << 17) - q, o + j, m - j); q += m - j; j = m; continue; }
+                if (q + (m - j) >= (1 << 17)) { free(o); free(o2); return 2; }
+                mm_copy(o2 + q, (1 << 17) - q, o + j, m - j); q += m - j; j = m; continue;
+            }
+            if (q + 1 >= (1 << 17)) { free(o); free(o2); return 2; }
+            o2[q++] = o[j++];
+        }
+        free(o); o = o2; ol = q;
+    }
+    *out = o; *on = ol;
+    return 0;
+}
+static int build(const char *dir) {
+    char p[PW], c[PW * 2];
+    if (sy_mkdir_all(dir, 0700)) { fprintf(stderr, "t0-l0lib: cannot create %s\n", dir); return 2; }
+    unsigned char *pg; int64_t pn = 0;
+    if (sy_read_file("cx/sys/lnx-x86_64.c", &pg, &pn, 1 << 24)) { fprintf(stderr, "t0-l0lib: run from the tree root\n"); return 2; }
+    /* l0_lib_fini: the library's formal teardown entry; the carrier owns the shared stream table (_u_st_*), so fflush(0) there flushes every unit */
+    /* tier0 prelude exports: cx-flat.h defines these static; the carrier renames the static definitions to
+     * l0f_NAME by macro before the includes, then emits a non-static NAME wrapper that forwards to them, so the
+     * library exports NAME with the cx-flat implementation (no new algorithm). snprintf forwards through
+     * vsnprintf with a va_list built by the same compiler, so its varargs convention is the -funit one. */
+    static const char *wn[] = { "free", "exit", "strncmp", "snprintf", "fprintf", "time", "fclose", "fwrite", "fopen", "getenv", "malloc", "fputs", "atoi", "strdup", "atol", "fflush", "strtol", "realloc", "calloc", "qsort", "fread", "fgets", "abort", "fputc", "vsnprintf", "putchar" };
+    static const char *ww =
+        "void free(void *p) { l0f_free(p); }\n"
+        "void exit(int c) { l0f_exit(c); }\n"
+        "int strncmp(const char *a, const char *b, size_t n) { return l0f_strncmp(a, b, n); }\n"
+        "int vsnprintf(char *b, size_t n, const char *f, va_list ap) { return l0f_vsnprintf(b, n, f, ap); }\n"
+        "int snprintf(char *b, size_t n, const char *f, ...) { va_list ap; va_start(ap, f); int r = l0f_vsnprintf(b, n, f, ap); va_end(ap); return r; }\n"
+        "int fprintf(FILE *f, const char *fmt, ...) { char b[4096]; va_list ap; va_start(ap, fmt); int n = l0f_vsnprintf(b, sizeof b, fmt, ap); va_end(ap); if (n > 0) l0f_fwrite(b, 1, (size_t)(n < (int)sizeof b ? n : (int)sizeof b - 1), f); return n; }\n"
+        "time_t time(time_t *t) { return l0f_time(t); }\n"
+        "int fclose(FILE *f) { return l0f_fclose(f); }\n"
+        "size_t fwrite(const void *p, size_t s, size_t n, FILE *f) { return l0f_fwrite(p, s, n, f); }\n"
+        "FILE *fopen(const char *p, const char *m) { return l0f_fopen(p, m); }\n"
+        "char *getenv(const char *n) { return l0f_getenv(n); }\n"
+        "void *malloc(size_t n) { return l0f_malloc(n); }\n"
+        "int fputs(const char *s, FILE *f) { return l0f_fputs(s, f); }\n"
+        "int atoi(const char *s) { return l0f_atoi(s); }\n"
+        "char *strdup(const char *s) { return l0f_strdup(s); }\n"
+        "long atol(const char *s) { return l0f_atol(s); }\n"
+        "int fflush(FILE *f) { return l0f_fflush(f); }\n"
+        "long strtol(const char *s, char **e, int b) { return l0f_strtol(s, e, b); }\n"
+        "void *realloc(void *p, size_t n) { return l0f_realloc(p, n); }\n"
+        "void *calloc(size_t n, size_t s) { return l0f_calloc(n, s); }\n"
+        "void qsort(void *v, size_t n, size_t s, int (*c)(const void *, const void *)) { l0f_qsort(v, n, s, c); }\n"
+        "size_t fread(void *p, size_t s, size_t n, FILE *f) { return l0f_fread(p, s, n, f); }\n"
+        "char *fgets(char *s, int n, FILE *f) { return l0f_fgets(s, n, f); }\n"
+        "void abort(void) { l0f_abort(); }\n"
+        "int fputc(int c, FILE *f) { return l0f_fputc(c, f); }\n"
+        "int putchar(int c) { return l0f_putchar(c); }\n";
+    /* the names in exec/facts/tier0-l0wrap.tsv are static in cx-flat.h (trimmed out unless a unit calls them, so no L0 symbol): wrap_one copies
+     * each definition out of the header (static dropped, name -> t0_NAME; the header's own #ifdef lines stay and the carrier's preprocessor
+     * picks the branch), so the library follows the header with no hand-kept copy */
+    char *wrapt = 0; long wrapn = 0;
+    if (wrap_all(g_hdrpath(), sy_env("T0_L0_WRAP") && sy_env("T0_L0_WRAP")[0] ? sy_env("T0_L0_WRAP") : "exec/facts/tier0-l0wrap.tsv", &wrapt, &wrapn)) { fprintf(stderr, "t0-l0lib: wrapper generation failed\n"); return 2; }
+    int nw = (int)(sizeof wn / sizeof wn[0]);
+    char *car = malloc(1 << 18); long cl = 0;
+    for (int i = 0; i < nw; i++) cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "#undef __UD_%s\n#define __UD_%s 0\n#define %s l0f_%s\n", wn[i], wn[i], wn[i], wn[i]);
+    cl += tx_snprintf(car + cl, 16384 - (size_t)cl, "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <errno.h>\n#include <unistd.h>\n#include <time.h>\n#include <dirent.h>\n#include <stdarg.h>\nvoid l0_lib_fini(void) { l0f_fflush(0); }\n");
+    for (int i = 0; i < nw; i++) cl += tx_snprintf(car + cl, (1 << 18) - (size_t)cl, "#undef %s\n", wn[i]);
+    cl += tx_snprintf(car + cl, (1 << 18) - (size_t)cl, "%s", ww);
+    if (wrapn > 0) { if (cl + wrapn + 1 >= (1 << 18)) return 2; mm_copy(car + cl, (1 << 18) - cl, wrapt, wrapn); cl += wrapn; }
+    free(wrapt);
+    tx_snprintf(p, sizeof p, "%s/carrier.c", dir); if (sy_write_file(p, car, cl, 0600)) return 2;
+    free(car);
+    char *pgt = malloc((size_t)pn + 32); mm_copy(pgt, (long)pn + 32, "#include <errno.h>\n", 19); mm_copy(pgt + 19, (long)pn + 13, pg, (long)pn);
+    tx_snprintf(p, sizeof p, "%s/pg.c", dir); if (sy_write_file(p, pgt, 19 + (long)pn, 0600)) return 2;
+    free(pgt); free(pg);
+    int bad = 0;
+    tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -b lnx/x86_64 -funit -DRT_UNIT %s/carrier.c -o %s/carrier.o", dir, dir); bad += !!run_sh(c, "1");   /* plain: exports the -funit entries (no SysV shims), the convention io/bytes/text and the tier0 trampolines use */
+    tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -b lnx/x86_64 -funit -DRT_EXTERN %s/pg.c -o %s/pg.o", dir, dir); bad += !!run_sh(c, 0);
+    /* on-demand library modules (exec/facts/tier0-l0mods.tsv: MODULE TAB PATH): each is compiled to its own object m_MODULE.o; cx/tier0/l0bind.cx loads
+     * only the ones a program uses (plus the closure written to l0.mods below), so the base objects and the bind cost of other programs are unchanged */
+    {
+        const char *tp = sy_env("T0_L0_MODS") && sy_env("T0_L0_MODS")[0] ? sy_env("T0_L0_MODS") : "exec/facts/tier0-l0mods.tsv";
+        unsigned char *tb = 0; int64_t tn = 0;
+        if (!sy_read_file(tp, &tb, &tn, 1 << 20)) {
+            long ti = 0;
+            while (ti < tn) {
+                long e = ti; while (e < tn && tb[e] != '\n') e++;
+                if (tb[ti] != '#' && e > ti) {
+                    long tab = ti; while (tab < e && tb[tab] != '\t') tab++;
+                    if (tab < e && g_nobj < NOBJ && tab - ti < 40 && e - tab - 1 < 200) {
+                        char *nm = malloc(64), *sp = malloc(256); long k;
+                        mm_copy(nm, 64, "m_", 2); mm_copy(nm + 2, 62, tb + ti, tab - ti); nm[2 + tab - ti] = 0;
+                        for (k = 0; nm[k]; k++) if (nm[k] == '.') nm[k] = '_'; /* the object file name keeps the module name; '.' would clash with the extension */
+                        mm_copy(sp, 256, tb + tab + 1, e - tab - 1); sp[e - tab - 1] = 0;
+                        { char *mn = malloc(48); mm_copy(mn, 48, tb + ti, tab - ti); mn[tab - ti] = 0; omod[g_nobj] = mn; } onames[g_nobj] = nm; osrc[g_nobj] = sp; g_nobj++;
+                    }
+                }
+                ti = e + 1;
+            }
+            free(tb);
+        }
+    }
+    for (int i = 2; i < g_nobj; i++) {
+        tx_snprintf(c, sizeof c, "sh ./unisacc.com -c -funit -b lnx/x86_64 -DRT_EXTERN %s -o %s/%s.o", osrc[i], dir, onames[i]);
+        bad += !!run_sh(c, "1");
+    }
+    if (bad) { printf("T0_BUILD_FAIL failed=%d\n", bad); return 1; }
+    /* symbol table: obj, symbol, kind, section value */
+    tx_snprintf(p, sizeof p, "%s/l0.sym", dir);
+    FILE *f = fopen(p, "w"); if (!f) return 2;
+    long ng = 0;
+    for (int i = 0; i < g_nobj; i++) {
+        tx_snprintf(c, sizeof c, "%s/%s.o", dir, onames[i]);
+        int64_t n = 0; unsigned char *b;
+        if (sy_read_file(c, &b, &n, 1 << 26)) return 2;
+        eh_t *eh = (eh_t *)b; sh_t *sh = (sh_t *)(b + eh->shoff);
+        for (int s = 0; s < eh->shn; s++) if (sh[s].type == 2) {
+            sm_t *sm = (sm_t *)(b + sh[s].off); long k = (long)(sh[s].size / sizeof(sm_t)); const char *st = (const char *)(b + sh[sh[s].link].off);
+            for (long j = 1; j < k; j++) if ((sm[j].info >> 4) == 1 && sm[j].shndx) { fprintf(f, "%s\t%s\t%u\t%lu\n", onames[i], st + sm[j].name, sm[j].shndx, sm[j].value); ng++; }
+        }
+        free(b);
+    }
+    fclose(f);
+    {
+        for (int i = 0; i < g_nobj; i++) {
+            char cp[PW]; tx_snprintf(cp, sizeof cp, "%s/carrier.c", dir);
+            const char *sp = i == 0 ? cp : i == 1 ? "cx/sys/lnx-x86_64.c" : osrc[i]; int64_t n = 0; unsigned char *b = 0;
+            if (sp && !sy_read_file(sp, &b, &n, 1 << 24)) { srcs[i] = (char *)b; srcn[i] = (long)n; }
+        }
+        tx_snprintf(p, sizeof p, "%s/l0.sig", dir);
+        FILE *g = fopen(p, "w"); if (!g) return 2;
+        long nsig = 0, nva = 0;
+        for (int i = 0; i < g_nobj; i++) {
+            tx_snprintf(c, sizeof c, "%s/%s.o", dir, onames[i]);
+            int64_t n = 0; unsigned char *b;
+            if (sy_read_file(c, &b, &n, 1 << 26)) return 2;
+            eh_t *eh = (eh_t *)b; sh_t *sh = (sh_t *)(b + eh->shoff);
+            for (int s = 0; s < eh->shn; s++) if (sh[s].type == 2) {
+                sm_t *sm = (sm_t *)(b + sh[s].off); long k = (long)(sh[s].size / sizeof(sm_t)); const char *st = (const char *)(b + sh[sh[s].link].off);
+                for (long j = 1; j < k; j++) if ((sm[j].info >> 4) == 1 && sm[j].shndx && (sm[j].info & 15) == 2) {
+                    int np = 0, va = 0;
+                    if (sig_of(st + sm[j].name, &np, &va)) continue;
+                    fprintf(g, "%s\t%d\t%d%s%s\n", st + sm[j].name, np, va, i >= NBASE ? "\t" : "", i >= NBASE ? onames[i] : ""); nsig++; nva += va;
+                }
+            }
+            free(b);
+        }
+        fclose(g);
+        printf("T0_SIG_OK sigs=%ld variadic=%ld\n", nsig, nva);
+    }
+    /* l0.mods: for each on-demand module the closure of module objects it needs, computed from the objects' own symbols (an undefined symbol is
+     * resolved by the first object that defines it; base objects are always loaded, module objects join the closure).  A module with a symbol
+     * that nothing defines is left out (T0_MODS_UNAVAILABLE) so a program that uses it still rejects at the callee instead of failing at bind time. */
+    if (g_nobj > NBASE) {
+        static char dnm[16384][48]; static unsigned char dob[16384]; static char unm[16384][48]; static unsigned char uob[16384];
+        long nd = 0, nu = 0, nok = 0, nbad = 0, ndup = 0;
+        for (int i = 0; i < g_nobj; i++) {
+            tx_snprintf(c, sizeof c, "%s/%s.o", dir, onames[i]);
+            int64_t n = 0; unsigned char *b;
+            if (sy_read_file(c, &b, &n, 1 << 26)) return 2;
+            eh_t *eh = (eh_t *)b; sh_t *sh = (sh_t *)(b + eh->shoff);
+            for (int s = 0; s < eh->shn; s++) if (sh[s].type == 2) {
+                sm_t *sm = (sm_t *)(b + sh[s].off); long k = (long)(sh[s].size / sizeof(sm_t)); const char *st = (const char *)(b + sh[sh[s].link].off);
+                for (long j = 1; j < k; j++) {
+                    const char *sn = st + sm[j].name; int bind = sm[j].info >> 4;
+                    if (!sn[0] || strlen(sn) >= 48) continue;
+                    if (bind == 1 && sm[j].shndx) { if (nd < 16384) { if (snprintf(dnm[nd], 48, "%s", sn) < 48) dob[nd++] = (unsigned char)i; } }
+                    else if (bind == 1 && !sm[j].shndx) { if (nu < 16384) { if (snprintf(unm[nu], 48, "%s", sn) < 48) uob[nu++] = (unsigned char)i; } }
+                }
+            }
+            free(b);
+        }
+        for (long a = 0; a < nd; a++) for (long z = a + 1; z < nd; z++) if (dob[a] != dob[z] && !strcmp(dnm[a], dnm[z])) { if (ndup < 5) fprintf(stderr, "t0-l0lib: T0_MODS_DUP %s in %s and %s\n", dnm[a], onames[dob[a]], onames[dob[z]]); ndup++; break; }
+        if (snprintf(p, sizeof p, "%s/l0.mods", dir) >= (int)sizeof p) return 2;
+        FILE *mf = fopen(p, "w"); if (!mf) return 2;
+        for (int m = NBASE; m < g_nobj; m++) {
+            unsigned char in[NOBJ]; memset(in, 0, sizeof in); in[m] = 1; const char *miss = 0; int ch = 1;
+            while (ch) {
+                ch = 0;
+                for (long u = 0; u < nu; u++) {
+                    if (!in[uob[u]]) continue;
+                    long d = -1; for (long a = 0; a < nd; a++) if (!strcmp(dnm[a], unm[u])) { d = a; break; }
+                    if (d < 0) { miss = unm[u]; continue; }
+                    if (dob[d] >= NBASE && !in[dob[d]]) { in[dob[d]] = 1; ch = 1; }
+                }
+            }
+            if (miss) { fprintf(stderr, "t0-l0lib: T0_MODS_UNAVAILABLE %s (undefined %s)\n", omod[m], miss); nbad++; continue; }
+            fprintf(mf, "%s\t", omod[m]); int first = 1;
+            for (int o = NBASE; o < g_nobj; o++) if (in[o]) { fprintf(mf, "%s%s", first ? "" : ",", onames[o]); first = 0; }
+            fprintf(mf, "\n"); nok++;
+        }
+        fclose(mf);
+        printf("T0_MODS ok=%ld unavailable=%ld dup=%ld\n", nok, nbad, ndup);
+    }
+    printf("T0_BUILD_OK objects=%d globals=%ld sym=%s/l0.sym sig=%s/l0.sig\n", g_nobj, ng, dir, dir);
+    return 0;
+}
+
+/* call: map and bind through cx/tier0/l0bind.cx (the same loader cx/tier0/emit.cx uses) */
+static int call(const char *dir, const char *symname) {
+    long long t0 = ns(); char why[512]; long textn = 0, datan = 0, ngot = 0; int ran = 0;
+    { /* T0_L0_NEED=MODULE,MODULE: load those on-demand module objects too (what a program that uses them loads), for the bind-time measurement */
+        const char *nd = sy_env("T0_L0_NEED");
+        if (nd && nd[0]) {
+            char mn[64]; int k = 0;
+            l0b_sigload(dir);
+            for (const char *q = nd;; q++) {
+                if (*q == ',' || !*q) { mn[k] = 0; if (k) l0b_need(mn); k = 0; if (!*q) break; }
+                else if (k < 63) mn[k++] = *q;
+            }
+        }
+    }
+    if (l0b_bind(dir, g_argc, g_argv, environ, why, sizeof why)) {
+        fprintf(stderr, "t0-l0lib: %s\n", why);
+        printf("T0_CALL_FAIL bind\n"); return strstr(why, "missing") ? 2 : 1;
+    }
+    l0b_stats(&textn, &datan, &ngot, &ran);
+    long long t1 = ns();
+    fprintf(stderr, "MAP_BIND_MS=%.3f text=%ld data=%ld got=%ld objects=%d\n", (double)(t1 - t0) / 1e6, textn, datan, ngot, l0b_nobjects());
+    const char *want = symname;
+    if (!strcmp(symname, "tx_printf")) { fprintf(stderr, "t0-l0lib: tx_printf is not defined in cx/; calling sy_printf\n"); want = "sy_printf"; }
+    int (*fn)(const char *, ...) = (int (*)(const char *, ...))l0b_global(want);
+    if (!fn) { printf("T0_CALL_FAIL nosym=%s\n", want); return 1; }
+    fflush(stdout);
+    int rc = fn("hello\n");
+    if (!l0b_global("l0_lib_fini")) { printf("T0_CALL_FAIL nofini\n"); return 1; }
+    l0b_fini();
+    printf("T0_INIT ran=%d\nT0_FINI api=l0_lib_fini\n", ran);
+    printf("T0_CALL rc=%d sym=%s\n", rc, want);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    g_argc = argc; g_argv = argv;
+    if (argc == 3 && !strcmp(argv[1], "build")) return build(argv[2]);
+    /* wrapgen TABLE: print the generated wrapper text for the names of TABLE (header: T0_L0_HEADER or include/cx-flat.h) */
+    if (argc == 3 && !strcmp(argv[1], "wrapgen")) {
+        char *w; long n; int r = wrap_all(g_hdrpath(), argv[2], &w, &n);
+        if (r) return r;
+        if (n > 0) fwrite(w, 1, (size_t)n, stdout);
+        free(w); return 0;
+    }
+    /* l0home: T0_L0DIR overrides; otherwise the content-keyed entry under the cache root (cx/tier0/l0home.cx) */
+    if (argc == 2 && (!strcmp(argv[1], "find") || !strcmp(argv[1], "home"))) {
+        char d[4096]; const char *e = sy_env("T0_L0DIR");
+        if (e && e[0]) { printf("T0_L0HOME env %s\n", e); return 0; }
+        int f = l0h_find(".", d, sizeof d);
+        if (f == 0) { printf("T0_L0HOME hit %s\n", d); return 0; }
+        if (f < 0) { printf("T0_L0HOME error errno=%d\n", -f); return 2; }
+        if (argv[1][0] == 'f') { printf("T0_L0HOME notready\n"); return 3; }
+        if (l0h_build(".", build, d, sizeof d)) { printf("T0_L0HOME buildfail\n"); return 1; }
+        printf("T0_L0HOME built %s\n", d); return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "key")) {
+        char k[65]; if (l0h_key(argv[2], k)) { printf("T0_L0KEY fail\n"); return 2; }
+        printf("T0_L0KEY %s\n", k); return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "call") && !strcmp(argv[2], "home")) {
+        char d[4096]; const char *e = sy_env("T0_L0DIR");
+        if (e && e[0]) return call(e, argv[3]);
+        if (l0h_find(".", d, sizeof d)) { printf("T0_CALL_FAIL notready\n"); return 3; }
+        return call(d, argv[3]);
+    }
+    if (argc == 4 && !strcmp(argv[1], "call")) return call(argv[2], argv[3]);
+    fprintf(stderr, "usage: t0-l0lib.cx -- build DIR | call DIR|home SYM | find | home | key ROOT\n");
+    return 2;
+}

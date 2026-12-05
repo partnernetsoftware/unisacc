@@ -27,6 +27,14 @@ static void run(const char *name,const char *src,const char *target,char **optio
  else{ck(ok_exit,name,"exit-class");ck(ok_body,name,refusal?"named-refusal-empty-output":"exact-integer-tokens");}
  if(transport)fprintf(stderr,"%s\n",why);pp_capture_free(&r);
 }
+static void compile(const char *name,const char *src,const char *target,int want_rc){
+ char source[4400],leaf[160],obj[4400];if(cx_fmt(leaf,sizeof leaf,"%s.c",name))die("fixture-name");path(source,sizeof source,work,leaf);save(source,src,strlen(src));
+ if(cx_fmt(leaf,sizeof leaf,"%s.o",name))die("object-name");path(obj,sizeof obj,work,leaf);
+ char *v[16];int k=0;v[k++]=bound;v[k++]="10";v[k++]="sh";v[k++]=product;v[k++]="-b";v[k++]=(char *)target;v[k++]="-nostdinc";v[k++]="-c";v[k++]=source;v[k++]="-o";v[k++]=obj;v[k]=0;
+ pp_capture r={0};char why[1024];int transport=pp_capture_run(v,root,12,&r,why,sizeof why);
+ ck(!transport,name,"transport");ck(r.rc==want_rc,name,"compile-exit");ck(want_rc?(r.errn&&strstr(r.err,"redefinition")!=0):!r.errn,name,want_rc?"redefinition-reported":"no-diagnostic");
+ if(transport)fprintf(stderr,"%s\n",why);pp_capture_free(&r);
+}
 int main(int argc,char **argv){
  const char *prepared=0;if(argc==7 && !strcmp(argv[5],"--capture")){prepared=argv[6];argc=5;}
  if((argc!=4&&argc!=5)||!realpath(argv[1],root)||!realpath(argv[2],product)||argv[3][0]!='/'||strlen(argv[3])>=sizeof work)die("usage ROOT PRODUCT NEW_ABS_OUT [all|targets|macros|includes]");
@@ -60,6 +68,27 @@ int main(int argc,char **argv){
  char one[4400],two[4400],p[4400];path(one,sizeof one,work,"one");path(two,sizeof two,work,"two");if(mkdir(one,0700)||mkdir(two,0700))die("include-directories");path(p,sizeof p,work,"choice.h");save(p,"#define CHOICE 7\n",17);path(p,sizeof p,one,"choice.h");save(p,"#define CHOICE 11\n",18);path(p,sizeof p,two,"choice.h");save(p,"#define CHOICE 22\n",18);
  char *ab[]={"-I",one,"-I",two,0},*ba[]={"-I",two,"-I",one,0},*no[]={"-nostdinc","-I",one,0},*onlyno[]={"-nostdinc",0};const char *angle="#include <choice.h>\nint choice=CHOICE;\n";
  run("include-order-ab",angle,targets[0],ab,"intchoice=11;",0);run("include-order-ba",angle,targets[0],ba,"intchoice=22;",0);run("quoted-local-first","#include \"choice.h\"\nint choice=CHOICE;\n",targets[0],ab,"intchoice=7;",0);run("nostdinc-private",angle,targets[0],no,"intchoice=11;",0);known_gap="-nostdinc -E still expands the bundled stddef.h (C44-NOSTDINC-01, waiver R12)";run("nostdinc-carried-refused","#include <stddef.h>\nint n;\n",targets[0],onlyno,"no such file for #include",1);known_gap=0;run("include-recovery",angle,targets[0],ab,"intchoice=11;",0);
+ /* #pragma once: the header blob is flagged where the pragma is live; a later include of it expands to nothing.
+    Negative controls: another pragma word and a pragma inside #if 0 do not flag. */
+ path(p,sizeof p,work,"once.h");save(p,"#pragma once\nint once_v;\n",25);path(p,sizeof p,work,"via.h");save(p,"#include \"once.h\"\nint via_v;\n",29);path(p,sizeof p,work,"late.h");save(p,"#include \"once.h\"\n#pragma once\nint late_v;\n",43);path(p,sizeof p,work,"more.h");save(p,"#pragma once_more\nint more_v;\n",30);path(p,sizeof p,work,"dead.h");save(p,"#if 0\n#pragma once\n#endif\nint dead_v;\n",38);
+ run("once-direct-twice","#include \"once.h\"\n#include \"once.h\"\nint tail;\n",targets[0],0,"intonce_v;inttail;",0);
+ run("once-indirect-then-direct","#include \"via.h\"\n#include \"once.h\"\nint tail;\n",targets[0],0,"intonce_v;intvia_v;inttail;",0);
+ run("once-direct-then-indirect","#include \"once.h\"\n#include \"via.h\"\n#include \"via.h\"\nint tail;\n",targets[0],0,"intonce_v;intvia_v;intvia_v;inttail;",0);
+ run("once-after-nested-include","#include \"late.h\"\n#include \"late.h\"\n#include \"once.h\"\nint tail;\n",targets[0],0,"intonce_v;intlate_v;inttail;",0);
+ run("once-other-word-not-flagged","#include \"more.h\"\n#include \"more.h\"\nint tail;\n",targets[0],0,"intmore_v;intmore_v;inttail;",0);
+ run("once-dead-not-flagged","#include \"dead.h\"\n#include \"dead.h\"\nint tail;\n",targets[0],0,"intdead_v;intdead_v;inttail;",0);
+ run("once-nostdinc-E","#include \"once.h\"\n#include \"once.h\"\nint tail;\n",targets[0],onlyno,"intonce_v;inttail;",0);
+ /* The once record is keyed by the header blob the include resolved to: a header reached as "one/sp.h" from the
+    main file and as "sp.h" from a sibling resolves to the same name; a respelled path ("one/./sp.h") does not. */
+ path(p,sizeof p,one,"sp.h");save(p,"#pragma once\nint sp_v;\n",23);path(p,sizeof p,one,"sq.h");save(p,"#include \"sp.h\"\nint sq_v;\n",26);
+ run("once-sibling-relative","#include \"one/sp.h\"\n#include \"one/sq.h\"\nint tail;\n",targets[0],0,"intsp_v;intsq_v;inttail;",0);
+ known_gap="#pragma once is keyed by the resolved include name; a respelled path to the same file is a different key";run("once-respelled-path","#include \"one/sp.h\"\n#include \"one/./sp.h\"\nint tail;\n",targets[0],0,"intsp_v;inttail;",0);known_gap=0;
+ /* The flat include buffer is only taken by a real compile with -nostdinc (-E keeps the frame path): the pair
+    compiles only when the second include of the initialised object is dropped; the control must still collide. */
+ path(p,sizeof p,work,"oinit.h");save(p,"#pragma once\nint oinit = 1;\n",28);path(p,sizeof p,work,"minit.h");save(p,"#pragma once_more\nint minit = 1;\n",33);path(p,sizeof p,work,"vinit.h");save(p,"#include \"oinit.h\"\n#pragma once\nint vinit = 2;\n",47);
+ compile("once-flat-direct-twice","#include \"oinit.h\"\n#include \"oinit.h\"\nint tail;\n",targets[0],0);
+ compile("once-flat-nested","#include \"vinit.h\"\n#include \"oinit.h\"\n#include \"vinit.h\"\nint tail;\n",targets[0],0);
+ compile("once-flat-other-word-collides","#include \"minit.h\"\n#include \"minit.h\"\nint tail;\n",targets[0],1);
  }
  digest(after);ck(tx_eqz(before, after),"candidate","unchanged");puts("NOT_CLAIMED\tforeign-native-execution-full-E2-forced-auto-include-counts");printf("PP_CLI_DOMAIN\tassertions=%d\tfailed=%d\tknown_gaps=%d\tmode=%s\tscope=product-preprocessing-cli-native-observer\n",checks,failed,gaps,mode);return failed?1:0;
 }

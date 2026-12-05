@@ -1,0 +1,309 @@
+/* cx/tier0/front.cx - tier0 logic-arm C front skeleton.
+ *
+ * Usage: cx cx/tier0/front.cx -- ROOT.cx [--repo DIR] [--quiet]
+ *
+ * (1) Closure: follows `#pragma cx|unisa use NAME[::sym]` from ROOT; NAME resolves first beside the
+ *     using unit (dir/NAME with '.' as '/' + .cx), else by longest prefix in DIR/cxroot.tsv.
+ * (2) Skim: every file of the closure is skimmed once at top level; function definitions are recorded
+ *     with their body span only. Bodies are not tokenized here (brace matching skips strings/comments).
+ * (3) Reach: from `main` of ROOT a worklist parses each reachable body exactly once, extracting calls
+ *     and function-name references; same-file static first, then global.
+ * (4) Rejects: unresolved use, #include (tier0 does not read headers), preprocessor line inside a body,
+ *     inline asm in a reachable body, duplicate global definition, callee with no definition in closure.
+ *
+ * Output: one REJECT line per reject (undefined callees aggregated by name), then
+ *   T0FRONT_SUMMARY files=F defs=D reachable=R parsed=P reparse=0 rejects=K undef_names=U
+ * Exit 0 when the run completed (rejects are data, not failure); 2 on usage/IO/capacity errors.
+ * Known gaps (not implemented): function pointers stored only in top-level initializers are not
+ * followed; macros are not expanded (a macro call shows up as undef-callee); headers are not read.
+ */
+#pragma cx use sys.fs
+#pragma cx use mem.heap
+#pragma cx use text.fmt
+
+#define T0_MAXF 1024
+#define T0_MAXD 32768
+#define T0_MAXR 64
+#define T0_MAXU 8192
+#define T0_HB 65536
+
+typedef struct { char path[512]; char *src; long n; unsigned long dev; long ino; } t0_file;
+typedef struct { int file; int line; long name_off; int name_len; long body_lo, body_hi; int is_static; int reach; int parsed; int next; } t0_def;
+typedef struct { char pre[128]; char dir[256]; } t0_root;
+typedef struct { char name[96]; int count; int file; int line; } t0_undef;
+
+static t0_file g_f[T0_MAXF];
+static int g_nf;
+static t0_def g_d[T0_MAXD];
+static int g_nd;
+static int g_hb[T0_HB];
+static t0_root g_r[T0_MAXR];
+static int g_nr;
+static t0_undef g_u[T0_MAXU];
+static int g_nu;
+static int g_work[T0_MAXD];
+static int g_nw;
+static long g_rejects, g_parsed, g_reparse, g_alias;
+static long g_kind_use, g_kind_inc, g_kind_pp, g_kind_asm, g_kind_dup, g_kind_undef, g_kind_cap, g_kind_other;
+static int g_quiet;
+static char g_repo[512];
+
+static void t0_out(const char *s) { long n = 0; while (s[n]) n++; sy_write_all(1, s, n); }
+static int strcmp_k(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a != *b; }
+static void t0_rej(const char *kind, int file, int line, const char *detail) {
+    char b[1200];
+    g_rejects++;
+    if (!strcmp_k(kind, "unresolved-use")) g_kind_use++; else if (!strcmp_k(kind, "include")) g_kind_inc++; else if (!strcmp_k(kind, "body-pp")) g_kind_pp++;
+    else if (!strcmp_k(kind, "inline-asm")) g_kind_asm++; else if (!strcmp_k(kind, "dup-def")) g_kind_dup++; else if (!strcmp_k(kind, "undef-callee")) g_kind_undef++;
+    else if (kind[0] == 'c' && kind[1] == 'a') g_kind_cap++; else g_kind_other++;
+    if (g_quiet) return;
+    tx_snprintf(b, sizeof b, "REJECT\t%s\t%s:%d\t%s\n", kind, file >= 0 ? g_f[file].path : "-", line, detail);
+    t0_out(b);
+}
+static int t0_isid0(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+static int t0_isid(int c) { return t0_isid0(c) || (c >= '0' && c <= '9'); }
+static unsigned t0_hash(const char *s, int n) { unsigned h = 2166136261u; int i; for (i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619u; return h; }
+/* a[0..an) equals NUL-terminated b */
+static int t0_eqn(const char *a, int an, const char *b) { int i; for (i = 0; i < an; i++) if (a[i] != b[i] || !b[i]) return 0; return b[an] == 0; }
+/* s[0..) starts with NUL-terminated p, bounded by avail */
+static int t0_pfx(const char *s, long avail, const char *p) { long i; for (i = 0; p[i]; i++) if (i >= avail || s[i] != p[i]) return 0; return 1; }
+static int t0_line(int f, long off) { long i; int ln = 1; for (i = 0; i < off && i < g_f[f].n; i++) if (g_f[f].src[i] == '\n') ln++; return ln; }
+
+/* skip comment / string / char literal at i; returns new index or i if none */
+static long t0_skip_lit(const char *s, long n, long i) {
+    if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') { while (i < n && s[i] != '\n') i++; return i; }
+    if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') { i += 2; while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++; return i + 2 <= n ? i + 2 : n; }
+    if (s[i] == '"' || s[i] == '\'') { char q = s[i++]; while (i < n && s[i] != q) { if (s[i] == '\\') i++; if (i < n && s[i] == '\n') break; i++; } return i < n ? i + 1 : n; }
+    return i;
+}
+static int t0_bol(const char *s, long i) { while (i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t')) i--; return i == 0 || s[i - 1] == '\n'; }
+static long t0_skip_pp(const char *s, long n, long i) { while (i < n && s[i] != '\n') { if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\n') i++; i++; } return i; }
+
+static int t0_file_add(const char *path) {
+    int i; unsigned char *buf = 0; int64_t n = 0;
+    for (i = 0; i < g_nf; i++) { const char *a = g_f[i].path, *b = path; while (*a && *a == *b) { a++; b++; } if (!*a && !*b) return i; }
+    sy_stat_t st; int have = sy_stat(path, &st) == 0;
+    if (have) for (i = 0; i < g_nf; i++) if (g_f[i].ino != 0 && g_f[i].ino == st.ino && g_f[i].dev == st.dev) { g_alias++; return i; }
+    if (g_nf >= T0_MAXF) return -2;
+    if (sy_read_file(path, &buf, &n, 1L << 26) != 0) return -1;
+    g_f[g_nf].dev = have ? st.dev : 0; g_f[g_nf].ino = have ? st.ino : 0;
+    tx_snprintf(g_f[g_nf].path, sizeof g_f[g_nf].path, "%s", path);
+    g_f[g_nf].src = (char *)buf; g_f[g_nf].n = (long)n;
+    return g_nf++;
+}
+
+static void t0_roots_load(void) {
+    char p[600]; unsigned char *buf = 0; int64_t n = 0; long i = 0;
+    tx_snprintf(p, sizeof p, "%s/cxroot.tsv", g_repo);
+    if (sy_read_file(p, &buf, &n, 1L << 20) != 0) return;
+    while (i < n) {
+        long e = i; while (e < n && buf[e] != '\n') e++;
+        if (e - i > 2 && buf[i] == 'R' && buf[i + 1] == '\t' && g_nr < T0_MAXR) {
+            long a = i + 2, b = a; while (b < e && buf[b] != '\t') b++;
+            if (b < e && b - a < 127 && e - b - 1 < 255) {
+                long k; for (k = a; k < b; k++) g_r[g_nr].pre[k - a] = (char)buf[k]; g_r[g_nr].pre[b - a] = 0;
+                for (k = b + 1; k < e; k++) g_r[g_nr].dir[k - b - 1] = (char)buf[k]; g_r[g_nr].dir[e - b - 1] = 0;
+                g_nr++;
+            }
+        }
+        i = e + 1;
+    }
+    mm_free(buf);
+}
+
+/* resolve NAME used by file f; 0 and *out=file index when found, -1 unresolved, -2 capacity */
+static int t0_resolve(int f, const char *name, int *out) {
+    char rel[256], p[900]; int i, k, best = -1, bl = -1, dl = 0; const char *fp = g_f[f].path;
+    for (i = 0; name[i] && i < 250; i++) rel[i] = name[i] == '.' ? '/' : name[i]; rel[i] = 0;
+    for (i = 0; fp[i]; i++) if (fp[i] == '/') dl = i + 1;
+    tx_snprintf(p, sizeof p, "%.*s%s.cx", dl, fp, rel);
+    if ((k = t0_file_add(p)) >= 0) { *out = k; return 0; }
+    if (k == -2) return -2;
+    for (i = 0; i < g_nr; i++) {
+        int L = 0; while (g_r[i].pre[L]) L++;
+        if (L > bl && t0_pfx(name, 250, g_r[i].pre) && name[L] == '.') { best = i; bl = L; }
+    }
+    if (best < 0) return -1;
+    for (i = 0; name[bl + 1 + i] && i < 250; i++) rel[i] = name[bl + 1 + i] == '.' ? '/' : name[bl + 1 + i]; rel[i] = 0;
+    tx_snprintf(p, sizeof p, "%s/%s/%s.cx", g_repo, g_r[best].dir, rel);
+    k = t0_file_add(p);
+    if (k >= 0) { *out = k; return 0; }
+    return k;
+}
+
+static void t0_def_add(int f, long no, int nl, long lo, long hi, int st) {
+    unsigned h; t0_def *d;
+    if (g_nd >= T0_MAXD) { t0_rej("capacity-defs", f, 0, "T0_MAXD"); return; }
+    d = &g_d[g_nd]; d->file = f; d->line = t0_line(f, no); d->name_off = no; d->name_len = nl; d->body_lo = lo; d->body_hi = hi;
+    d->is_static = st; d->reach = 0; d->parsed = 0;
+    h = t0_hash(g_f[f].src + no, nl) & (T0_HB - 1);
+    d->next = g_hb[h] - 1; g_hb[h] = g_nd + 1; g_nd++;
+}
+
+static int t0_lookup(int f, const char *s, int n) {
+    int i, glob = -1; unsigned h = t0_hash(s, n) & (T0_HB - 1);
+    for (i = g_hb[h] - 1; i >= 0; i = g_d[i].next) {
+        t0_def *d = &g_d[i]; int k, same = d->name_len == n;
+        for (k = 0; same && k < n; k++) if (g_f[d->file].src[d->name_off + k] != s[k]) same = 0;
+        if (!same) continue;
+        if (d->is_static) { if (d->file == f) return i; }
+        else glob = i; /* chain is newest-first; keep the earliest-added global */
+    }
+    return glob;
+}
+
+static void t0_pragma(int f, const char *s, long a, long e, long at) {
+    while (a < e && (s[a] == ' ' || s[a] == '\t')) a++;
+    if (t0_pfx(s + a, e - a, "cx ")) a += 3; else if (t0_pfx(s + a, e - a, "unisa ")) a += 6; else return;
+    while (a < e && s[a] == ' ') a++;
+    if (!t0_pfx(s + a, e - a, "use ")) return;
+    {   char nm[200]; int L = 0, r, out = -1; a += 4; while (a < e && s[a] == ' ') a++;
+        while (a < e && L < 199 && (t0_isid(s[a]) || s[a] == '.')) nm[L++] = s[a++];
+        nm[L] = 0;
+        r = t0_resolve(f, nm, &out);
+        if (r == -2) t0_rej("capacity-files", f, t0_line(f, at), nm);
+        else if (r != 0) t0_rej("unresolved-use", f, t0_line(f, at), nm);
+    }
+}
+
+/* (1)+(2): scan a file at top level: pragmas, includes, definitions. Bodies only brace-skimmed. */
+static void t0_skim(int f) {
+    const char *s = g_f[f].src; long n = g_f[f].n, i = 0;
+    int pdepth = 0, bdepth = 0, after_params = 0, st = 0; long cand_off = -1; int cand_len = 0; long nm_off = -1; int nm_len = 0;
+    while (i < n) {
+        long j = t0_skip_lit(s, n, i);
+        char c;
+        if (j != i) { i = j; continue; }
+        c = s[i];
+        if (c == '#' && t0_bol(s, i)) {
+            long e = t0_skip_pp(s, n, i), k = i + 1;
+            while (k < e && (s[k] == ' ' || s[k] == '\t')) k++;
+            if (t0_pfx(s + k, e - k, "include")) {
+                char d[300]; tx_snprintf(d, sizeof d, "%.*s", (int)(e - k > 200 ? 200 : e - k), s + k);
+                t0_rej("include", f, t0_line(f, i), d);
+            } else if (t0_pfx(s + k, e - k, "pragma")) t0_pragma(f, s, k + 6, e, i);
+            i = e; continue;
+        }
+        if (bdepth > 0) {
+            if (c == '{') bdepth++;
+            else if (c == '}') bdepth--;
+            i++; continue;
+        }
+        if (t0_isid0(c)) {
+            long a = i; while (i < n && t0_isid(s[i])) i++;
+            if (pdepth == 0) {
+                if (t0_eqn(s + a, (int)(i - a), "static")) st = 1;
+                if (after_params && !t0_eqn(s + a, (int)(i - a), "__attribute__")) after_params = 0;
+                cand_off = a; cand_len = (int)(i - a);
+            }
+            continue;
+        }
+        if (c == '(') { if (pdepth == 0 && !after_params) { nm_off = cand_off; nm_len = cand_len; } pdepth++; i++; continue; }
+        if (c == ')') { if (pdepth > 0) pdepth--; if (pdepth == 0 && nm_off >= 0) after_params = 1; i++; continue; }
+        if (pdepth > 0) { i++; continue; }
+        if (c == '{') {
+            if (after_params && nm_off >= 0) {
+                long lo = i, k = i + 1; int d = 1;
+                while (k < n && d > 0) {
+                    long q = t0_skip_lit(s, n, k);
+                    if (q != k) { k = q; continue; }
+                    if (s[k] == '#' && t0_bol(s, k)) { k = t0_skip_pp(s, n, k); continue; }
+                    if (s[k] == '{') d++; else if (s[k] == '}') d--;
+                    k++;
+                }
+                t0_def_add(f, nm_off, nm_len, lo, k, st);
+                i = k; st = 0; after_params = 0; nm_off = -1; cand_off = -1;
+                continue;
+            }
+            bdepth = 1; i++; continue;
+        }
+        if (c == ';') { st = 0; after_params = 0; nm_off = -1; cand_off = -1; }
+        else if (c == '=' || c == ',') { after_params = 0; nm_off = -1; }
+        i++;
+    }
+}
+
+static int t0_kw(const char *s, int n) {
+    static const char *kw[] = { "if", "while", "for", "switch", "return", "sizeof", "do", "else", "case", "goto",
+        "_Alignof", "__builtin_offsetof", "defined", 0 };
+    int i; for (i = 0; kw[i]; i++) if (t0_eqn(s, n, kw[i])) return 1;
+    return 0;
+}
+static void t0_undef_note(int f, long off, const char *s, int n) {
+    int i;
+    if (n > 95) n = 95;
+    for (i = 0; i < g_nu; i++) if (t0_eqn(s, n, g_u[i].name)) { g_u[i].count++; return; }
+    if (g_nu >= T0_MAXU) return;
+    for (i = 0; i < n; i++) g_u[g_nu].name[i] = s[i]; g_u[g_nu].name[n] = 0;
+    g_u[g_nu].count = 1; g_u[g_nu].file = f; g_u[g_nu].line = t0_line(f, off); g_nu++;
+}
+static void t0_mark(int d) { if (d >= 0 && !g_d[d].reach) { g_d[d].reach = 1; g_work[g_nw++] = d; } }
+
+/* (3): parse one reachable body; called exactly once per def */
+static void t0_parse_body(int di) {
+    t0_def *d = &g_d[di]; const char *s = g_f[d->file].src; long i = d->body_lo + 1, e = d->body_hi - 1;
+    if (d->parsed) { g_reparse++; return; }
+    d->parsed = 1; g_parsed++;
+    while (i < e) {
+        long j = t0_skip_lit(s, e, i);
+        if (j != i) { i = j; continue; }
+        if (s[i] == '#' && t0_bol(s, i)) {
+            char b[200]; long q = t0_skip_pp(s, e, i);
+            tx_snprintf(b, sizeof b, "%.*s: %.*s", d->name_len, s + d->name_off, (int)(q - i > 80 ? 80 : q - i), s + i);
+            t0_rej("body-pp", d->file, t0_line(d->file, i), b); i = q; continue;
+        }
+        if (t0_isid0(s[i]) && !t0_isid(s[i - 1])) {
+            long a = i, k; int n, tgt;
+            while (i < e && t0_isid(s[i])) i++;
+            n = (int)(i - a);
+            if (t0_eqn(s + a, n, "asm") || t0_eqn(s + a, n, "__asm__") || t0_eqn(s + a, n, "__asm")) {
+                char b[160]; tx_snprintf(b, sizeof b, "%.*s", d->name_len, s + d->name_off);
+                t0_rej("inline-asm", d->file, t0_line(d->file, a), b); continue;
+            }
+            if (s[a - 1] == '.' || (s[a - 1] == '>' && s[a - 2] == '-')) continue;
+            k = i; while (k < e && (s[k] == ' ' || s[k] == '\t' || s[k] == '\n')) k++;
+            tgt = t0_lookup(d->file, s + a, n);
+            if (tgt >= 0) { t0_mark(tgt); continue; }
+            if (k < e && s[k] == '(' && !t0_kw(s + a, n)) t0_undef_note(d->file, a, s + a, n);
+            continue;
+        }
+        i++;
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *root = 0; int i, rf, mainf = -1; long reach = 0; char b[512];
+    tx_snprintf(g_repo, sizeof g_repo, ".");
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (t0_eqn(a, 2, "--") && a[2] == 0) continue;
+        if (t0_eqn(a, 6, "--repo") && i + 1 < argc) { tx_snprintf(g_repo, sizeof g_repo, "%s", argv[++i]); continue; }
+        if (t0_eqn(a, 7, "--quiet")) { g_quiet = 1; continue; }
+        root = a;
+    }
+    if (!root) { t0_out("usage: front.cx -- ROOT.cx [--repo DIR] [--quiet]\n"); return 2; }
+    t0_roots_load();
+    rf = t0_file_add(root);
+    if (rf < 0) { t0_out("T0FRONT_ERROR cannot read root\n"); return 2; }
+    for (i = 0; i < g_nf; i++) t0_skim(i);   /* g_nf grows while skimming: BFS over the use closure */
+    for (i = 0; i < g_nd; i++) {
+        t0_def *d = &g_d[i];
+        if (d->file == rf && t0_eqn(g_f[rf].src + d->name_off, d->name_len, "main")) mainf = i;
+        if (!d->is_static) {
+            int o = t0_lookup(d->file, g_f[d->file].src + d->name_off, d->name_len);
+            if (o != i && o >= 0) {
+                char m[700]; tx_snprintf(m, sizeof m, "%.*s also %s:%d", d->name_len, g_f[d->file].src + d->name_off, g_f[g_d[o].file].path, g_d[o].line);
+                t0_rej("dup-def", d->file, d->line, m);
+            }
+        }
+    }
+    if (mainf < 0) t0_rej("no-main", rf, 0, "root has no main definition");
+    t0_mark(mainf);
+    while (g_nw > 0) t0_parse_body(g_work[--g_nw]);
+    for (i = 0; i < g_nd; i++) if (g_d[i].reach) reach++;
+    for (i = 0; i < g_nu; i++) { char m[160]; tx_snprintf(m, sizeof m, "%s x%d", g_u[i].name, g_u[i].count); t0_rej("undef-callee", g_u[i].file, g_u[i].line, m); }
+    tx_snprintf(b, sizeof b, "T0FRONT_SUMMARY files=%d defs=%d reachable=%ld parsed=%ld reparse=%ld rejects=%ld undef_names=%d alias=%ld k_use=%ld k_include=%ld k_bodypp=%ld k_asm=%ld k_dup=%ld k_undef=%ld k_cap=%ld k_other=%ld\n",
+        g_nf, g_nd, reach, g_parsed, g_reparse, g_rejects, g_nu, g_alias, g_kind_use, g_kind_inc, g_kind_pp, g_kind_asm, g_kind_dup, g_kind_undef, g_kind_cap, g_kind_other);
+    t0_out(b);
+    return 0;
+}

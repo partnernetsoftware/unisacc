@@ -27,11 +27,15 @@ static ssize_t read(int __u_fd, void *__u_buf, size_t __u_n) {
 }
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_write
-static ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n) {
+#if defined(RT_FN) && defined(RT_EXTERN)
+extern ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n);
+#else
+__UNISA_LIBC_LINKAGE ssize_t write(int __u_fd, const void *__u_buf, size_t __u_n) {
     __u_word __u_r; __u_r = __write(__u_fd, (char *)__u_buf, (__u_word)__u_n);
     if (__u_r < 0) { errno = (int)(0 - __u_r); return -1; }
     return __u_r;
 }
+#endif
 #endif
 #if !__UNISA_FTRIM_LIBC || __UN_close
 static int close(int __u_fd) {

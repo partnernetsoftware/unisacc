@@ -1,0 +1,384 @@
+#pragma unisa module runchunk
+/* Sub-unit chunks of one large source file for the -run split route (cx/driver/runsplit.cx rspl_chunks).
+ * Text level only: no compiler package, no libc, no allocation; the caller owns every buffer.
+ *
+ * rk_scan cuts the file into top-level items (six longs each: start, end, body start, offset of the file-scope
+ * 'static' keyword, kind, owner chunk). rk_emit writes the source of one chunk: the whole file with the bodies of
+ * the functions owned by other chunks replaced by ';' (their newlines and preprocessor lines stay, so every line
+ * number is the original one), the file-scope 'static' of functions and objects blanked (the definitions become
+ * symbols the chunks of the unit share; rk_statics lists them so the link can keep them private to the unit),
+ * and object definitions kept in chunk 0 only (elsewhere: extern, initialiser dropped).
+ *
+ * The scanner refuses (-1) every shape it cannot place safely, and the caller then compiles the file as one unit:
+ * unbalanced brackets, a hand-written #include, K&R definitions, a top-level macro call that may expand to a
+ * definition (one type word before '(' or an item of one word), a declarator after a parameter list, a
+ * preprocessor line inside a declaration, a tentative object definition (no 'static', no initialiser, or the
+ * same static object declared twice), an inline function that is not static or that has a static local (it is
+ * kept in every chunk), and more items than the caller's array holds.
+ * Known limits (not detected here; the chunk compile or the link fails and the caller falls back): a static
+ * array of unknown bound whose size another chunk needs, definitions hidden behind a type-like macro.
+ */
+enum { RK_KEEP = 0, RK_FN = 1, RK_VAR = 2, RK_PROTO = 3 };
+#define RK_S(i) it[(long)(i) * 6]
+#define RK_E(i) it[(long)(i) * 6 + 1]
+#define RK_BODY(i) it[(long)(i) * 6 + 2]
+#define RK_KW(i) it[(long)(i) * 6 + 3]
+#define RK_KIND(i) it[(long)(i) * 6 + 4]
+#define RK_OWNER(i) it[(long)(i) * 6 + 5]
+
+static int rk_idc(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
+static int rk_ws(unsigned char c) { return c == ' ' || c == 9 || c == 10 || c == 13 || c == 12 || c == 11; }
+/* at a comment, string, character constant or preprocessor line (bol): the offset just past it; else i */
+static long rk_skip(const unsigned char *b, long n, long i, int bol) {
+    unsigned char c = b[i];
+    if (c == '/' && i + 1 < n && b[i + 1] == '*') { i += 2; while (i + 1 < n && !(b[i] == '*' && b[i + 1] == '/')) i++; return i + 2 > n ? n : i + 2; }
+    if (c == '/' && i + 1 < n && b[i + 1] == '/') { while (i < n && b[i] != 10) i++; return i; }
+    if (c == '"' || c == 39) { unsigned char q = c; i++; while (i < n && b[i] != q && b[i] != 10) { if (b[i] == 92 && i + 1 < n) i++; i++; } return i < n ? i + 1 : n; }
+    if (c == '#' && bol) { while (i < n && b[i] != 10) { if (b[i] == 92 && i + 1 < n) i++; else if (b[i] == '/' && i + 1 < n && b[i + 1] == '*') { i = rk_skip(b, n, i, 0); continue; } i++; } return i; }
+    return i;
+}
+static int rk_word(const unsigned char *b, long s, long e, const char *w) { long k = 0; while (s + k < e && w[k] && b[s + k] == (unsigned char)w[k]) k++; return s + k == e && !w[k]; }
+/* offset of keyword w as a whole word inside [s,e), at bracket depth 0 (deep == 0) or at any depth; -1 none */
+static long rk_find_kw(const unsigned char *b, long s, long e, const char *w, int deep) {
+    long i = s; int bol = 0, d = 0;
+    while (i < e) { long j = rk_skip(b, e, i, bol); if (j != i) { i = j; continue; }
+        if (b[i] == 10) { bol = 1; i++; continue; } if (!rk_ws(b[i])) bol = 0;
+        if (b[i] == '(' || b[i] == '{' || b[i] == '[') d++; else if (b[i] == ')' || b[i] == '}' || b[i] == ']') d--;
+        if (rk_idc(b[i])) { long t = i; while (i < e && rk_idc(b[i])) i++; if ((deep || !d) && rk_word(b, t, i, w)) return t; continue; }
+        i++; }
+    return -1;
+}
+static int rk_attr(const unsigned char *b, long s, long e) { return rk_word(b, s, e, "__attribute__") || rk_word(b, s, e, "_Alignas") || rk_word(b, s, e, "__declspec"); }
+static int rk_qual(const unsigned char *b, long s, long e) {
+    return rk_word(b, s, e, "static") || rk_word(b, s, e, "inline") || rk_word(b, s, e, "__inline") || rk_word(b, s, e, "__inline__") ||
+           rk_word(b, s, e, "const") || rk_word(b, s, e, "volatile") || rk_word(b, s, e, "register") || rk_word(b, s, e, "_Noreturn");
+}
+/* Head [s,e) of a declaration. h[0] words that are not qualifiers before the first '(' (all of them when there is
+   none), h[1] 1 when a '(' group follows a word, h[2] 1 when that group starts with '*', h[3] 1 when anything but
+   attributes follows the group, h[4] first word: 1 typedef/extern/_Static_assert, 2 struct/union/enum, 0 other,
+   h[5] and h[6] the word before the group (the function name), h[7] 1 when the head holds a preprocessor line. */
+static void rk_head(const unsigned char *b, long s, long e, long *h) {
+    long i = s, ws = -1, we = -1; int bol = 0, d = 0, first = 1, ad = -1, k;
+    for (k = 0; k < 8; k++) h[k] = 0;
+    h[5] = -1; h[6] = -1;
+    while (i < e) { long j = rk_skip(b, e, i, bol);
+        if (j != i) { if (b[i] == '#' && bol) h[7] = 1; i = j; continue; }
+        if (b[i] == 10) { bol = 1; i++; continue; } if (rk_ws(b[i])) { i++; continue; } bol = 0;
+        if (rk_idc(b[i])) { long t = i; while (i < e && rk_idc(b[i])) i++;
+            if (d) continue;
+            if (first) { first = 0; if (rk_word(b, t, i, "typedef") || rk_word(b, t, i, "extern") || rk_word(b, t, i, "_Static_assert")) h[4] = 1; else if (rk_word(b, t, i, "struct") || rk_word(b, t, i, "union") || rk_word(b, t, i, "enum")) h[4] = 2; }
+            if (rk_attr(b, t, i)) { ad = 0; ws = -2; continue; }
+            if (h[1]) { h[3] = 1; continue; }
+            if (!rk_qual(b, t, i)) h[0]++;
+            ws = t; we = i; continue; }
+        if (b[i] == '(' || b[i] == '[' || b[i] == '{') {
+            if (!d && b[i] == '(' && ws == -2) ad = 1;                      /* attribute argument group */
+            else if (!d && b[i] == '(' && !h[1] && ws >= 0) { long q = i + 1; while (q < e && rk_ws(b[q])) q++; h[1] = 1; h[2] = q < e && b[q] == '*'; h[5] = ws; h[6] = we; }
+            else if (!d && h[1]) h[3] = 1;
+            else if (!d && b[i] == '(' && !h[1] && ws < 0) { long q = i + 1; while (q < e && rk_ws(b[q])) q++; h[1] = 1; h[2] = q < e && b[q] == '*'; if (!h[2]) h[3] = 1; }
+            d++; i++; continue; }
+        if (b[i] == ')' || b[i] == ']' || b[i] == '}') { d--; if (!d && ad == 1) { ad = -1; ws = -1; } i++; continue; }
+        if (!d && h[1]) h[3] = 1;
+        if (!d) ws = -1;
+        i++; }
+}
+static int rk_classify(const unsigned char *b, long s, long e, long eq, unsigned char last, long *kw) {
+    long h[8], lim = eq >= 0 ? eq : e;
+    *kw = rk_find_kw(b, s, lim, "static", 0);
+    rk_head(b, s, lim, h);
+    if (lim == s) return RK_KEEP;                       /* a lone ';' */
+    if (h[4] == 1) return RK_KEEP;
+    if (h[1] && !h[2]) { if (h[0] < 2 || h[3] || h[7] || eq >= 0) return -1; return RK_PROTO; }
+    if (!h[1] && h[4] == 2 && *kw < 0 && eq < 0 && (last == '}' || h[0] <= 2)) return RK_KEEP;
+    if (h[7]) return -1;
+    if (!h[1] && h[0] < 2) return -1;
+    if (*kw < 0 && eq < 0) return -1;                   /* tentative definition */
+    return RK_VAR;
+}
+/* Items of b[0..n) into it[0..6*cap). Returns the item count, or -1 (see the file head). */
+int rk_scan(const unsigned char *b, long n, long *it, int cap) {
+    long i = 0, s = -1, eq = -1; int bol = 1, bd = 0, pd = 0, ni = 0; unsigned char last = 0;
+    while (i < n) { long j = rk_skip(b, n, i, bol);
+        unsigned char c;
+        if (j != i) {
+            if (b[i] == '#' && bol) { long q = i + 1; while (q < j && (b[q] == ' ' || b[q] == 9)) q++; if (q + 7 <= j && rk_word(b, q, q + 7, "include")) return -1; }
+            i = j; continue; }
+        c = b[i];
+        if (c == 10) { bol = 1; i++; continue; } if (rk_ws(c)) { i++; continue; } bol = 0;
+        if (s < 0) { s = i; eq = -1; last = 0; }
+        if (c == '(' || c == '[') pd++; else if (c == ')' || c == ']') pd--;
+        else if (c == '=' && !bd && !pd && eq < 0) eq = i;
+        else if (c == '{') {
+            if (!bd && !pd && last == ')' && eq < 0) {   /* function body: find its end */
+                long k = i + 1, h[8]; int d = 1, kb = 0, inl;
+                while (k < n && d) { long m = rk_skip(b, n, k, kb); if (m != k) { k = m; continue; } if (b[k] == 10) kb = 1; else if (!rk_ws(b[k])) kb = 0; if (b[k] == '{') d++; else if (b[k] == '}') d--; k++; }
+                if (d || ni == cap) return -1;
+                rk_head(b, s, i, h);
+                if (!h[1] || h[2] || h[3] || h[4] || h[7] || h[0] < 2) return -1;
+                RK_S(ni) = s; RK_E(ni) = k; RK_BODY(ni) = i; RK_OWNER(ni) = 0;
+                RK_KW(ni) = rk_find_kw(b, s, i, "static", 0);
+                inl = rk_find_kw(b, s, i, "inline", 0) >= 0 || rk_find_kw(b, s, i, "__inline", 0) >= 0 || rk_find_kw(b, s, i, "__inline__", 0) >= 0;
+                if (inl && (RK_KW(ni) < 0 || rk_find_kw(b, i, k, "static", 1) >= 0)) return -1;
+                RK_KIND(ni) = inl ? RK_KEEP : RK_FN;
+                if (inl) RK_KW(ni) = -1;
+                ni++; s = -1; i = k; continue; }
+            if (!bd && !pd && eq < 0 && rk_find_kw(b, s, i, "struct", 0) < 0 && rk_find_kw(b, s, i, "union", 0) < 0 && rk_find_kw(b, s, i, "enum", 0) < 0) return -1;
+            bd++; }
+        else if (c == '}') { bd--; if (bd < 0) return -1; }
+        else if (c == ';' && !bd && !pd) {
+            long kw = -1; int kind;
+            if (ni == cap) return -1;
+            kind = rk_classify(b, s, i, eq, last, &kw);
+            if (kind < 0) return -1;
+            RK_S(ni) = s; RK_E(ni) = i + 1; RK_BODY(ni) = -1; RK_OWNER(ni) = 0; RK_KIND(ni) = kind; RK_KW(ni) = kind == RK_KEEP ? -1 : kw;
+            ni++; s = -1; i++; continue; }
+        if (pd < 0) return -1;
+        last = c; i++; }
+    if (bd || pd || s >= 0) return -1;
+    return ni;
+}
+/* bytes of the function definitions that can be spread over chunks */
+long rk_fn_bytes(const long *it, int ni) { long t = 0; int x; for (x = 0; x < ni; x++) if (RK_KIND(x) == RK_FN) t += RK_E(x) - RK_S(x); return t; }
+/* owners: objects in chunk 0; functions over chunks 1..nch-1 by a jump consistent hash of the FNV-1a hash of the
+   name: stable under edits, and when the number of chunks grows by one only about 1/nch of the functions move
+   (to the new chunk), so the other chunks keep their text */
+void rk_assign(const unsigned char *b, long *it, int ni, int nch) {
+    int x;
+    for (x = 0; x < ni; x++) { long h[8], q; unsigned long v = 2166136261UL;
+        RK_OWNER(x) = 0;
+        if (RK_KIND(x) != RK_FN || nch < 2) continue;
+        rk_head(b, RK_S(x), RK_BODY(x), h);
+        for (q = h[5]; q >= 0 && q < h[6]; q++) { v ^= b[q]; v = (v * 16777619UL) & 0xffffffffUL; }
+        { unsigned long long key = (unsigned long long)v * 0x9E3779B97F4A7C15ULL + 1ULL, j = 0;
+          long bkt = 0;
+          while (j < (unsigned long long)(nch - 1)) {
+              bkt = (long)j;
+              key = key * 2862933555777941757ULL + 1ULL;
+              j = ((unsigned long long)(bkt + 1) << 31) / ((key >> 33) + 1ULL); }
+          RK_OWNER(x) = 1 + bkt; } }
+}
+static void rk_put(unsigned char *o, long *at, const unsigned char *p, long n) { long k; for (k = 0; k < n; k++) o[(*at)++] = p[k]; }
+/* copy [s,e) with the 6-byte keyword at kw replaced by rep; kw outside the span: plain copy */
+static void rk_copy_kw(unsigned char *o, long *at, const unsigned char *b, long s, long e, long kw, const char *rep) {
+    if (kw < s || kw >= e) { rk_put(o, at, b + s, e - s); return; }
+    rk_put(o, at, b + s, kw - s); rk_put(o, at, (const unsigned char *)rep, 6); rk_put(o, at, b + kw + 6, e - kw - 6);
+}
+/* text [s,e) reduced to its preprocessor lines; pad != 0 also keeps every newline (line numbers stay);
+   words != 0 also keeps the other text without comments and white space (the key form of a gap) */
+static void rk_thin(unsigned char *o, long *at, const unsigned char *b, long s, long e, int pad, int words) {
+    long i = s; int bol = 1;
+    while (i < e) { long j = rk_skip(b, e, i, bol);
+        if (j != i) {
+            if (b[i] == '#' && bol) { rk_put(o, at, b + i, j - i); if (!pad) o[(*at)++] = 10; }
+            else if (pad) { long q; for (q = i; q < j; q++) if (b[q] == 10) o[(*at)++] = 10; }
+            else if (words && (b[i] == '"' || b[i] == 39)) rk_put(o, at, b + i, j - i);
+            if (!(b[i] == '#' && bol)) bol = 0;
+            i = j; continue; }
+        if (b[i] == 10) { bol = 1; if (pad) o[(*at)++] = 10; }
+        else if (!rk_ws(b[i])) { bol = 0; if (words) o[(*at)++] = b[i]; }
+        else if (words && i > s && rk_idc(b[i - 1]) && i + 1 < e && rk_idc(b[i + 1])) o[(*at)++] = ' ';
+        i++; }
+}
+/* Identifier set over the source buffer (two longs a slot: start + 1, length; cap slots, a power of two).
+   rk_set_add returns 0, or 1 when the set is more than half full (the caller then keeps every declaration). */
+static unsigned long rk_set_hash(const unsigned char *b, long s, long e) { unsigned long h = 2166136261UL; while (s < e) { h ^= b[s++]; h = (h * 16777619UL) & 0xffffffffUL; } return h; }
+static int rk_set_has(const unsigned char *b, const long *set, long cap, long s, long e) {
+    long i = (long)(rk_set_hash(b, s, e) & (unsigned long)(cap - 1));
+    while (set[2 * i]) { long t = set[2 * i] - 1, l = set[2 * i + 1], q = 0; if (l == e - s) { while (q < l && b[t + q] == b[s + q]) q++; if (q == l) return 1; } i = (i + 1) & (cap - 1); }
+    return 0;
+}
+static int rk_set_add(const unsigned char *b, long *set, long cap, long *used, long s, long e) {
+    long i = (long)(rk_set_hash(b, s, e) & (unsigned long)(cap - 1));
+    while (set[2 * i]) { long t = set[2 * i] - 1, l = set[2 * i + 1], q = 0; if (l == e - s) { while (q < l && b[t + q] == b[s + q]) q++; if (q == l) return 0; } i = (i + 1) & (cap - 1); }
+    if (*used * 2 >= cap) return 1;
+    set[2 * i] = s + 1; set[2 * i + 1] = e - s; (*used)++;
+    return 0;
+}
+/* the identifiers of text [s,e) into the set (comments and strings skipped, preprocessor lines included) */
+static int rk_set_text(const unsigned char *b, long *set, long cap, long *used, long s, long e) {
+    long i = s;
+    while (i < e) { long j = rk_skip(b, e, i, 0); if (j != i) { i = j; continue; }
+        if (rk_idc(b[i])) { long t = i; while (i < e && rk_idc(b[i])) i++; if (rk_set_add(b, set, cap, used, t, i)) return 1; continue; }
+        i++; }
+    return 0;
+}
+/* The identifiers a chunk can mention are those of every gap, kept item and object (the same for every chunk:
+   rk_prep puts them into set once) and those of the functions it owns (rk_own_set, a small second set behind
+   the first). The prototype of a function of another chunk is needed only when its name is in one of the two.
+   rk_set_longs: the longs the caller allocates for a set of cap slots. rk_prep returns 1 when the set cannot
+   decide (too small, or the file pastes tokens with ##): the caller then passes no set and every prototype
+   stays. */
+#define RK_OWN_CAP 4096
+long rk_set_longs(long cap) { return 2 * cap + 2 * RK_OWN_CAP; }
+int rk_prep(const unsigned char *b, long n, const long *it, int ni, long *set, long cap) {
+    long used = 0, pos = 0, i; int x;
+    if (!set || cap < 64) return 1;
+    for (i = 0; i + 1 < n; i++) if (b[i] == '#' && b[i + 1] == '#') return 1;
+    for (i = 0; i < 2 * cap; i++) set[i] = 0;
+    for (x = 0; x < ni; x++) {
+        if (rk_set_text(b, set, cap, &used, pos, RK_S(x))) return 1;
+        pos = RK_E(x);
+        if (RK_KIND(x) == RK_PROTO || RK_KIND(x) == RK_FN) continue;
+        if (rk_set_text(b, set, cap, &used, RK_S(x), RK_E(x))) return 1; }
+    return rk_set_text(b, set, cap, &used, pos, n);
+}
+/* the identifiers of the functions chunk k owns into own (2 * RK_OWN_CAP longs); 1 = too many: no pruning */
+static int rk_own_set(const unsigned char *b, const long *it, int ni, int k, long *own) {
+    long used = 0, i; int x;
+    for (i = 0; i < 2 * RK_OWN_CAP; i++) own[i] = 0;
+    for (x = 0; x < ni; x++) if (RK_KIND(x) == RK_FN && RK_OWNER(x) == k && rk_set_text(b, own, RK_OWN_CAP, &used, RK_S(x), RK_E(x))) return 1;
+    return 0;
+}
+static int rk_is_main(const unsigned char *b, const long *it, int x) { long h[8]; rk_head(b, RK_S(x), RK_BODY(x), h); return h[5] >= 0 && rk_word(b, h[5], h[6], "main"); }
+/* Chunk k of the file into o (capacity n + 8 * ni + 16). k < 0: no function owned and objects extern (the
+   skeleton). key != 0: the key form (no padding newlines, gaps without comments and white space); key == 2: the
+   key form that does not read the bodies of other chunks' functions, for a file where rk_body_pp is 0 (those
+   bodies then add nothing to the key form; reading them is most of its cost). Returns the
+   length. A unit that mentions main gets the program entry, so only the owner chunk declares it.
+   set (rk_set_longs(setcap) longs that rk_prep filled for this file, setcap a power of two, or 0): the prototypes of other chunks' functions
+   that the chunk never names are left out (blank lines in the source form, nothing in the key form), which is
+   most of them. Both forms take the same decision for the same set, so the key form with a set is the text the
+   chunk sees: a function added to or removed from another chunk changes it only when the chunk names it. */
+long rk_emit(const unsigned char *b, long n, const long *it, int ni, int k, int key, unsigned char *o, long *set, long setcap) {
+    long at = 0, pos = 0, i; long *own = set ? set + 2 * setcap : 0;
+    int x, prune = set && setcap >= 64 && !rk_own_set(b, it, ni, k, own), skipb = key == 2;
+    for (x = 0; x < ni; x++) { long s = RK_S(x), e = RK_E(x), kw = RK_KW(x), kind = RK_KIND(x);
+        if (key) rk_thin(o, &at, b, pos, s, 0, 1); else rk_put(o, &at, b + pos, s - pos);
+        pos = e;
+        if (kind == RK_KEEP) { rk_put(o, &at, b + s, e - s); if (key) o[at++] = 10; continue; }
+        if (prune && (kind == RK_PROTO || (kind == RK_FN && RK_OWNER(x) != k))) {   /* a prototype the chunk never names */
+            long h[8];
+            rk_head(b, s, kind == RK_FN ? RK_BODY(x) : e, h);
+            if (h[5] >= 0 && !rk_set_has(b, set, setcap, h[5], h[6]) && !rk_set_has(b, own, RK_OWN_CAP, h[5], h[6])) { if (!skipb) rk_thin(o, &at, b, s, e, !key, 0); continue; } }
+        if (kind == RK_PROTO) { rk_copy_kw(o, &at, b, s, e, kw, "      "); if (key) o[at++] = 10; continue; }
+        if (kind == RK_FN) {
+            if (RK_OWNER(x) == k) { rk_copy_kw(o, &at, b, s, e, kw, "      "); if (key) o[at++] = 10; continue; }
+            if (rk_is_main(b, it, x)) { if (!skipb) rk_thin(o, &at, b, s, e, !key, 0); continue; }
+            rk_copy_kw(o, &at, b, s, RK_BODY(x), kw, "      "); o[at++] = ';';
+            if (!skipb) rk_thin(o, &at, b, RK_BODY(x), e, !key, 0);
+            if (key) o[at++] = 10;
+            continue; }
+        if (k == 0) { rk_copy_kw(o, &at, b, s, e, kw, "      "); if (key) o[at++] = 10; continue; }
+        { int bol = 0, d = 0, drop = 0;
+          if (kw < 0) rk_put(o, &at, (const unsigned char *)"extern ", 7);
+          for (i = s; i < e; ) { long j = rk_skip(b, e, i, bol);
+              if (j != i) { if (!drop) rk_put(o, &at, b + i, j - i); else if (!key) { long q; for (q = i; q < j; q++) if (b[q] == 10) o[at++] = 10; } i = j; continue; }
+              if (b[i] == 10) bol = 1; else if (!rk_ws(b[i])) bol = 0;
+              if (b[i] == '(' || b[i] == '{' || b[i] == '[') d++; else if (b[i] == ')' || b[i] == '}' || b[i] == ']') d--;
+              if (!d && b[i] == '=') drop = 1; else if (!d && (b[i] == ',' || b[i] == ';')) drop = 0;
+              if (i == kw) { rk_put(o, &at, (const unsigned char *)"extern", 6); i += 6; continue; }
+              if (!drop) o[at++] = b[i]; else if (b[i] == 10 && !key) o[at++] = 10;
+              i++; }
+          if (key) o[at++] = 10; }
+    }
+    if (key) rk_thin(o, &at, b, pos, n, 0, 1); else rk_put(o, &at, b + pos, n - pos);
+    return at;
+}
+/* 1 when a function body holds a preprocessor line (it reaches every chunk that follows it) */
+int rk_body_pp(const unsigned char *b, const long *it, int ni) {
+    int x;
+    for (x = 0; x < ni; x++) { long i = RK_BODY(x), e = RK_E(x); int bol = 0;
+        if (RK_KIND(x) != RK_FN) continue;
+        while (i < e) { long j = rk_skip(b, e, i, bol);
+            if (j != i) { if (b[i] == '#' && bol) return 1; bol = 0; i = j; continue; }
+            if (b[i] == 10) bol = 1; else if (!rk_ws(b[i])) bol = 0;
+            i++; } }
+    return 0;
+}
+/* The definitions chunk k owns, each followed by a NUL, into o (capacity n + ni): the part of a function chunk's
+   key that is not the skeleton. *lines = 1 when one of them mentions __LINE__ or assert (its start line then
+   belongs to the key). Returns the length. */
+long rk_own(const unsigned char *b, const long *it, int ni, int k, unsigned char *o, int *lines) {
+    long at = 0; int x;
+    *lines = 0;
+    for (x = 0; x < ni; x++) {
+        if (RK_KIND(x) != RK_FN || RK_OWNER(x) != k) continue;
+        rk_put(o, &at, b + RK_S(x), RK_E(x) - RK_S(x)); o[at++] = 0;
+        if (!*lines && (rk_find_kw(b, RK_BODY(x), RK_E(x), "__LINE__", 1) >= 0 || rk_find_kw(b, RK_BODY(x), RK_E(x), "assert", 1) >= 0)) *lines = 1; }
+    return at;
+}
+/* the preprocessor lines of the file: the text that decides which modules and headers the unit depends on */
+long rk_pp_lines(const unsigned char *b, long n, unsigned char *o) { long at = 0; rk_thin(o, &at, b, 0, n, 0, 0); return at; }
+/* first and last line (1 based) of every item into lv[2 * x], lv[2 * x + 1] */
+void rk_lines(const unsigned char *b, const long *it, int ni, long *lv) {
+    long p = 0, ln = 1; int x;
+    for (x = 0; x < ni; x++) {
+        while (p < RK_S(x)) { if (b[p] == 10) ln++; p++; }
+        lv[2 * x] = ln;
+        while (p < RK_E(x)) { if (b[p] == 10) ln++; p++; }
+        lv[2 * x + 1] = ln; }
+}
+static long rk_name_add(char *o, long cap, long at, const unsigned char *b, long s, long e) {
+    long q;
+    if (s < 0 || e <= s || at + (e - s) + 1 > cap) return -1;
+    for (q = s; q < e; q++) o[at++] = (char)b[q];
+    o[at++] = 0;
+    return at;
+}
+/* The names the unit declares static at file scope (functions and objects), each NUL terminated, into o.
+   Returns the length, or -1: a declarator without a name, the same object declared twice, o too small. */
+long rk_statics(const unsigned char *b, const long *it, int ni, char *o, long cap) {
+    long at = 0, vstart; int x, pass;
+    for (pass = 0; pass < 2; pass++) {              /* functions first, then objects (checked for repeats) */
+        vstart = at;
+        for (x = 0; x < ni; x++) { long s = RK_S(x), e = RK_E(x), kw = RK_KW(x), kind = RK_KIND(x);
+            if (kw < 0) continue;
+            if (!pass && (kind == RK_FN || kind == RK_PROTO)) { long h[8], p = 0; int dup = 0;
+                rk_head(b, s, kind == RK_FN ? RK_BODY(x) : e, h);
+                if (h[5] < 0) return -1;
+                while (p < at && !dup) { long l = 0; while (o[p + l]) l++; if (l == h[6] - h[5] && rk_word(b, h[5], h[6], o + p)) dup = 1; p += l + 1; }
+                if (!dup) { at = rk_name_add(o, cap, at, b, h[5], h[6]); if (at < 0) return -1; }
+                continue; }
+            if (pass && kind == RK_VAR) { long i = s, ls = -1, le = -1, gs = -1, ge = -1; int bol = 0, d = 0, drop = 0, star = 0, attr = 0;
+                while (i < e) { long j = rk_skip(b, e, i, bol); if (j != i) { i = j; continue; }
+                    if (b[i] == 10) { bol = 1; i++; continue; } if (rk_ws(b[i])) { i++; continue; } bol = 0;
+                    if (rk_idc(b[i])) { long t = i; while (i < e && rk_idc(b[i])) i++;
+                        if (drop) continue;
+                        if (!d && rk_attr(b, t, i)) { attr = 1; continue; }
+                        if (!d) { ls = t; le = i; } else if (d == 1 && star && gs < 0) { gs = t; ge = i; }
+                        continue; }
+                    if (b[i] == '(' || b[i] == '[' || b[i] == '{') { if (!d && b[i] == '(' && !drop && !attr) { long q = i + 1; while (q < e && rk_ws(b[q])) q++; if (q < e && b[q] == '*' && gs < 0) star = 1; } d++; i++; continue; }
+                    if (b[i] == ')' || b[i] == ']' || b[i] == '}') { d--; if (!d) { attr = 0; if (star && gs >= 0) star = 0; } i++; continue; }
+                    if (!d && b[i] == '=') drop = 1;
+                    if (!d && (b[i] == ',' || b[i] == ';')) { long ns = gs >= 0 ? gs : ls, ne = gs >= 0 ? ge : le, p = vstart;
+                        if (ns < 0) return -1;
+                        while (p < at) { long l = 0; while (o[p + l]) l++; if (l == ne - ns && rk_word(b, ns, ne, o + p)) return -1; p += l + 1; }
+                        at = rk_name_add(o, cap, at, b, ns, ne); if (at < 0) return -1;
+                        ls = -1; gs = -1; star = 0; drop = 0; }
+                    i++; }
+            }
+        }
+    }
+    return at;
+}
+/* Diagnostics of one chunk compile. e[0..en) is the captured stderr; a located record is a line
+   `PATH:LINE:COL: ...` plus the lines after it that start with a blank; every other line is a loose record.
+   Chunk k keeps the located records of the unit whose line lies in a function it owns; chunk 0 also keeps the
+   records outside every spread function, the records of other files and the loose lines. Each kept record
+   goes to rec as three longs: sort key (the line; 0 for loose lines and other files), offset, length.
+   Returns the record count, or -1 when rec (cap records) is too small. */
+int rk_diag(const unsigned char *e, long en, const char *path, const long *it, const long *lv, int ni, int k, long *rec, int cap) {
+    long i = 0, pl = 0; int nr = 0;
+    while (path[pl]) pl++;
+    while (i < en) { long ls = i, le, q, line = 0, key = 0; int located = 0, owner = 0, mine = 0, x;
+        while (i < en && e[i] != 10) i++;
+        if (i < en) i++;
+        le = i;
+        q = ls;
+        while (q < le && e[q] != ':' && e[q] != ' ' && e[q] != 10) q++;
+        if (q > ls && q < le && e[q] == ':') { long c1 = q + 1, c2;
+            while (c1 < le && e[c1] >= '0' && e[c1] <= '9') { line = line * 10 + (e[c1] - '0'); c1++; }
+            c2 = c1 + 1;
+            while (c2 < le && e[c2] >= '0' && e[c2] <= '9') c2++;
+            if (c1 > q + 1 && c1 < le && e[c1] == ':' && c2 > c1 + 1 && c2 + 1 < le && e[c2] == ':' && e[c2 + 1] == ' ') {
+                located = 1;
+                mine = q - ls == pl && rk_word(e, ls, q, path); } }
+        if (located) {
+            while (i < en && e[i] == ' ') { while (i < en && e[i] != 10) i++; if (i < en) i++; }
+            le = i;
+            if (mine) { key = line; for (x = 0; x < ni; x++) if (RK_KIND(x) == RK_FN && lv[2 * x] <= line && line <= lv[2 * x + 1]) { owner = (int)RK_OWNER(x); break; } } }
+        if (owner != k) continue;
+        if (nr == cap) return -1;
+        rec[3 * nr] = key; rec[3 * nr + 1] = ls; rec[3 * nr + 2] = le - ls; nr++; }
+    return nr;
+}

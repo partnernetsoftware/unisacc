@@ -27,7 +27,7 @@
 #define OL_BASE 0x400000L
 #define OL_PAGE 0x1000L
 #define OL_MAXOBJ 4096
-#define OL_NTYPE 64
+#define OL_NTYPE 128
 
 typedef struct {
     unsigned char *b;
@@ -61,6 +61,16 @@ typedef struct {
 
 static char ol_msg[600];
 static long ol_cnt[OL_NTYPE];
+/* Host FFI slot relocation (plain units only). The unit tables record a reference to the host FFI slot range
+   [2^32-32, 2^32) (slot I = __hostaddrI(): 0 dlopen, 1 dlsym, 2 dlclose, 3 dlerror) as R_X86_64 type 85 with symbol 0
+   and addend OFFSET-4 (a PC32 against the slot block start, OFFSET in 0..28). The link then adds a dynamic ET_EXEC
+   (PT_INTERP, PT_DYNAMIC, DT_NEEDED libc.so.6 and libdl.so.2, one GLOB_DAT per slot) so the loader fills the slots. */
+#define OL_HOSTSLOT 85
+#define OL_NSLOT 4
+#define OL_HOSTBLOB 336L   /* interp 32, dynstr 56, dynsym 120, hash 32, rela 96 */
+#define OL_DYNSZ 176L      /* eleven dynamic entries */
+static int ol_nhost;
+static long ol_hostva;
 static ol_glob *ol_tab;
 static long ol_tcap;
 
@@ -190,10 +200,94 @@ static unsigned char *ol_sh(ol_obj *o, int i) {
     return o->b + o->shoff + (long)i * 64;
 }
 
+/* Unit-private names. The chunk objects of one source unit (cx/driver/runsplit.cx rspl_chunks) share the
+   unit's file-scope statics as global symbols; ol_scope_add declares a group of object paths and the names
+   that are private to it, and ol_sym then gives such a symbol the name NAME 0x01 GROUP, so two units may
+   each define a static of the same name and neither meets a global of that name. The declarations hold for
+   every ol_link until ol_scope_reset. Paths are matched by pointer (the caller passes the same strings). */
+#define OL_SCOPE_OBJ 4096
+#define OL_SCOPE_NAMES 8192
+static const char *ol_sc_path[OL_SCOPE_OBJ];
+static int ol_sc_grp[OL_SCOPE_OBJ];
+static int ol_sc_n, ol_sc_groups, ol_sc_nn;
+static unsigned char *ol_sc_name[OL_SCOPE_NAMES];   /* open addressing: NAME 0x01 G1 G2 0, length in ol_sc_len */
+static long ol_sc_len[OL_SCOPE_NAMES];
+static unsigned char *ol_sc_arena[64];
+
+void ol_scope_reset(void) {
+    int i;
+    for (i = 0; i < ol_sc_groups; i++) if (ol_sc_arena[i]) { mm_free(ol_sc_arena[i]); ol_sc_arena[i] = 0; }
+    for (i = 0; i < OL_SCOPE_NAMES; i++) { ol_sc_name[i] = 0; ol_sc_len[i] = 0; }
+    ol_sc_n = 0; ol_sc_groups = 0; ol_sc_nn = 0;
+}
+static unsigned long ol_sc_hash(const unsigned char *s, long n, int g) {
+    unsigned long h = 1469598103934665603ul ^ (unsigned long)g;
+    long i;
+    for (i = 0; i < n; i++) h = (h ^ s[i]) * 1099511628211ul;
+    return h;
+}
+/* the private spelling of NAME in group G, or 0 when the name is not private there */
+static unsigned char *ol_sc_find(const unsigned char *s, long n, int g, long *len) {
+    long i = (long)(ol_sc_hash(s, n, g) & (unsigned long)(OL_SCOPE_NAMES - 1)), k;
+    for (k = 0; k < OL_SCOPE_NAMES; k++) {
+        unsigned char *m = ol_sc_name[i];
+        if (!m) return 0;
+        if (ol_sc_len[i] == n + 3 && m[n + 1] == (unsigned char)(33 + (g >> 6)) && m[n + 2] == (unsigned char)(33 + (g & 63))) {
+            long j = 0;
+            while (j < n && m[j] == s[j]) j++;
+            if (j == n) { *len = n + 3; return m; }
+        }
+        i = (i + 1) & (OL_SCOPE_NAMES - 1);
+    }
+    return 0;
+}
+/* Declare PATHS[0..n) one group whose private names are NAMES (each NUL terminated, LEN bytes in all).
+   0, or 1 when a table is full (nothing declared; the caller links without the group and the link refuses
+   a clash as before). */
+int ol_scope_add(const char *const *paths, int n, const char *names, long len) {
+    long p, cnt = 0, at = 0;
+    int g, i;
+    unsigned char *ar;
+    for (p = 0; p < len; p++) if (!names[p]) cnt++;
+    if (n < 1 || len < 0 || ol_sc_groups >= 63 || ol_sc_n + n > OL_SCOPE_OBJ || (ol_sc_nn + cnt) * 2 > OL_SCOPE_NAMES) return 1;
+    ar = (unsigned char *)mm_alloc(len + cnt * 3 + 1);
+    if (!ar) return 1;
+    g = ol_sc_groups + 1;
+    ol_sc_arena[ol_sc_groups++] = ar;
+    for (i = 0; i < n; i++) { ol_sc_path[ol_sc_n] = paths[i]; ol_sc_grp[ol_sc_n] = g; ol_sc_n++; }
+    p = 0;
+    while (p < len) {
+        long l = 0, h, lj;
+        unsigned char *m = ar + at;
+        while (p + l < len && names[p + l]) l++;
+        if (l > 0 && !ol_sc_find((const unsigned char *)names + p, l, g, &lj)) {
+            for (h = 0; h < l; h++) m[h] = (unsigned char)names[p + h];
+            m[l] = 1; m[l + 1] = (unsigned char)(33 + (g >> 6)); m[l + 2] = (unsigned char)(33 + (g & 63)); m[l + 3] = 0;
+            at += l + 4;
+            h = (long)(ol_sc_hash(m, l, g) & (unsigned long)(OL_SCOPE_NAMES - 1));
+            while (ol_sc_name[h]) h = (h + 1) & (OL_SCOPE_NAMES - 1);
+            ol_sc_name[h] = m; ol_sc_len[h] = l + 3; ol_sc_nn++;
+        }
+        p += l + 1;
+    }
+    return 0;
+}
+static int ol_scope_of(const char *path) {
+    int i;
+    for (i = 0; i < ol_sc_n; i++) if (ol_sc_path[i] == path) return ol_sc_grp[i];
+    return 0;
+}
+
 /* Symbol record I of object O; name pointer and length through NAME/NLEN. */
+/* The scope group of each object of the link in progress, beside the object array (ol_link sets it, ol_out
+   clears it); an object outside that array has no group. */
+static const ol_obj *ol_lk_ob;
+static int ol_lk_n;
+static int ol_lk_grp[OL_MAXOBJ];
 static unsigned char *ol_sym(ol_obj *o, long i, const unsigned char **name, long *nlen) {
     unsigned char *s;
     long off;
+    int grp;
     s = o->b + o->symoff + i * 24;
     off = (long)ol_get(s, 4);
     *name = 0;
@@ -205,6 +299,12 @@ static unsigned char *ol_sym(ol_obj *o, long i, const unsigned char **name, long
             *name = 0;
             *nlen = 0;
         }
+    }
+    grp = ol_lk_ob && o >= ol_lk_ob && o < ol_lk_ob + ol_lk_n ? ol_lk_grp[o - ol_lk_ob] : 0;
+    if (grp && *name && (s[4] >> 4) != 0) {
+        long pl = 0;
+        unsigned char *pn = ol_sc_find(*name, *nlen, grp, &pl);
+        if (pn) { *name = pn; *nlen = pl; }
     }
     return s;
 }
@@ -428,9 +528,37 @@ static int ol_globals(ol_obj *ob, int n, const char **objs) {
     return 0;
 }
 
+/* Collect mode (ol_collect_undef): ol_undef does not stop at the first unresolved name but appends every
+   distinct one, one per line in first-seen order, to the caller buffer, then refuses with rc 5 as before.
+   A name that does not fit makes the collection incomplete: rc 6 (the buffer is then not a full set). */
+static char *ol_ub;
+static long ol_ucap, ol_un;
+static int ol_ufull;
+void ol_collect_undef(char *buf, long cap) {
+    ol_ub = cap > 1 ? buf : 0; ol_ucap = cap; ol_un = 0; ol_ufull = 0;
+    if (ol_ub) ol_ub[0] = 0;
+}
+static void ol_uadd(const unsigned char *nm, long nl) {
+    long p = 0;
+    while (p < nl && nm[p] != 1) p++;
+    if (p < nl) return;   /* a unit-private name no closure can define */
+    p = 0;
+    while (p < ol_un) {
+        long e = p;
+        while (e < ol_un && ol_ub[e] != 10) e++;
+        if (e - p == nl) { long q = 0; while (q < nl && (unsigned char)ol_ub[p + q] == nm[q]) q++; if (q == nl) return; }
+        p = e + 1;
+    }
+    if (ol_un + nl + 2 > ol_ucap) { ol_ufull = 1; return; }
+    { long q = 0; while (q < nl) { ol_ub[ol_un + q] = (char)nm[q]; q++; } }
+    ol_un = ol_un + nl;
+    ol_ub[ol_un++] = 10;
+    ol_ub[ol_un] = 0;
+}
+
 /* Every named strong undefined global must resolve (a weak undefined is 0). */
 static int ol_undef(ol_obj *ob, int n, const char **objs) {
-    int k;
+    int k, miss = 0;
     long i;
     k = 0;
     while (k < n) {
@@ -442,17 +570,23 @@ static int ol_undef(ol_obj *ob, int n, const char **objs) {
             unsigned char *s = ol_sym(o, i, &nm, &nl);
             if ((s[4] >> 4) == 1 && ol_get(s + 6, 2) == 0 && nl > 0 && !ol_eq(nm, nl, "__init")) {
                 ol_glob *g = ol_find(nm, nl, 0);
-                if (!g || (g->obj < 0 && !g->calign)) return ol_fail(5, "undefined symbol", nm, nl, objs[k], 0, 0);
+                if (!g || (g->obj < 0 && !g->calign)) {
+                    if (!ol_ub) return ol_fail(5, "undefined symbol", nm, nl, objs[k], 0, 0);
+                    if (!miss) (void)ol_fail(5, "undefined symbol", nm, nl, objs[k], 0, 0);
+                    miss = 1;
+                    ol_uadd(nm, nl);
+                }
             }
             i = i + 1;
         }
         k = k + 1;
     }
+    if (miss) return ol_ufull ? 6 : 5;
     return 0;
 }
 
 static int ol_known(int t) {
-    return t == 1 || t == 2 || t == 4 || t == 9 || t == 10 || t == 11 || t == 41 || t == 42;
+    return t == 1 || t == 2 || t == 4 || t == 9 || t == 10 || t == 11 || t == 41 || t == 42 || t == OL_HOSTSLOT;
 }
 
 static int ol_isgot(int t) {
@@ -542,7 +676,13 @@ static int ol_relocs(ol_obj *ob, int n, const char **objs, int pass, long *ngot,
                     if (!ol_known(ty)) return ol_fail(3, "unknown relocation type", 0, 0, objs[k], ty, 1);
                     if (si >= o->nsym) return ol_fail(2, "relocation symbol out of range", 0, 0, objs[k], si, 1);
                     if (ro < 0 || ro + w > tsz) return ol_fail(2, "relocation offset out of section", 0, 0, objs[k], ro, 1);
+                    if (ty == OL_HOSTSLOT) {
+                        if (!o->plain) return ol_fail(2, "host-slot-relocation-in-unmarked-object", 0, 0, objs[k], ro, 1);
+                        if (si != 0) return ol_fail(2, "host-slot-relocation-with-symbol", 0, 0, objs[k], si, 1);
+                        if (ad + 4 < 0 || ad + 4 > 8 * OL_NSLOT - 4) return ol_fail(2, "host-slot-out-of-range", 0, 0, objs[k], ad + 4, 1);
+                    }
                     if (pass == 0) {
+                        if (ty == OL_HOSTSLOT) ol_nhost = 1;
                         if (ol_isgot(ty)) {
                             long *slot = ol_gotref(ob, k, si);
                             if (*slot < 0) {
@@ -561,7 +701,8 @@ static int ol_relocs(ol_obj *ob, int n, const char **objs, int pass, long *ngot,
                             long g = *ol_gotref(ob, k, si);
                             ol_set(img + (gotva - OL_BASE) + g * 8, (unsigned long long)S, 8);
                             v = gotva + g * 8 + ad - P;
-                        } else if (ty == 2 || ty == 4) v = S + ad - P;
+                        } else if (ty == OL_HOSTSLOT) v = ol_hostva + ad - P;
+                        else if (ty == 2 || ty == 4) v = S + ad - P;
                         else v = S + ad;
                         if (ty == 1) ol_set(at, (unsigned long long)v, 8);
                         else {
@@ -592,6 +733,8 @@ static void ol_release(ol_obj *ob, int n) {
         k = k + 1;
     }
     mm_free(ob);
+    ol_lk_ob = 0;
+    ol_lk_n = 0;
     if (ol_tab) mm_free(ol_tab);
     ol_tab = 0;
     ol_tcap = 0;
@@ -653,6 +796,104 @@ static void ol_phdr(unsigned char *p, long type, long flags, long off, long va, 
     ol_set(p + 48, (unsigned long long)al, 8);
 }
 
+/* glibc only. A host-slot image names the glibc loader /lib64/ld-linux-x86-64.so.2 as PT_INTERP and lists DT_NEEDED
+   libc.so.6 and libdl.so.2 (the four slots are dlopen, dlsym, dlclose, dlerror). musl, other loader paths and a glibc
+   without a libdl.so.2 file are NOT supported. The link host is the run host of a plain unit, so the link refuses by
+   name ("host-slot-image-is-glibc-only-missing" plus the missing file) when the loader or both libdl locations are
+   absent. The check is a host probe only; it never changes the image bytes. ol_host_probe replaces the three paths
+   (null arguments restore the defaults) so a check can exercise the refusal. */
+static const char *ol_p_interp = "/lib64/ld-linux-x86-64.so.2";
+static const char *ol_p_dl1 = "/lib/x86_64-linux-gnu/libdl.so.2";
+static const char *ol_p_dl2 = "/lib64/libdl.so.2";
+void ol_host_probe(const char *interp, const char *dl1, const char *dl2) {
+    ol_p_interp = interp ? interp : "/lib64/ld-linux-x86-64.so.2";
+    ol_p_dl1 = dl1 ? dl1 : "/lib/x86_64-linux-gnu/libdl.so.2";
+    ol_p_dl2 = dl2 ? dl2 : "/lib64/libdl.so.2";
+}
+static const char *ol_hostprobe(void) {
+    if (sy_exists(ol_p_interp) != 1) return ol_p_interp;
+    if (sy_exists(ol_p_dl1) != 1 && sy_exists(ol_p_dl2) != 1) return "libdl.so.2";
+    return 0;
+}
+
+/* SysV DT_HASH table at H for the NSYM entries of SYMTAB (24 bytes each, entry 0 the null symbol), names in STRTAB,
+   NB buckets (NB >= 1). Layout: nbucket, nchain = NSYM, bucket[NB], chain[NSYM], 4 bytes each, so chain[i] is at
+   H + 8 + 4 * NB + 4 * i. Symbols are inserted in index order at the head of their bucket, so equal inputs give equal
+   bytes. Exported so the check can build a many-symbol table and let the host loader read it. */
+void ol_hash_fill(unsigned char *h, long nb, long nsym, const unsigned char *symtab, const unsigned char *strtab) {
+    long i;
+    ol_set(h, (unsigned long long)nb, 4);
+    ol_set(h + 4, (unsigned long long)nsym, 4);
+    i = 0;
+    while (i < nb + nsym) {
+        ol_set(h + 8 + i * 4, 0, 4);
+        i = i + 1;
+    }
+    i = 1;
+    while (i < nsym) {
+        const unsigned char *e = symtab + i * 24;
+        const unsigned char *s = strtab + (e[0] | (e[1] << 8) | (e[2] << 16) | ((long)e[3] << 24));
+        unsigned long hv = 0, g;
+        long b, old;
+        while (*s) {
+            hv = (hv << 4) + *s;
+            g = hv & 0xf0000000UL;
+            if (g) hv = hv ^ (g >> 24);
+            hv = hv & ~g;
+            s = s + 1;
+        }
+        b = (long)(hv % (unsigned long)nb);
+        old = (long)(h[8 + b * 4] | (h[9 + b * 4] << 8) | (h[10 + b * 4] << 16) | ((long)h[11 + b * 4] << 24));
+        ol_set(h + 8 + (nb + i) * 4, (unsigned long long)old, 4);
+        ol_set(h + 8 + b * 4, (unsigned long long)i, 4);
+        i = i + 1;
+    }
+}
+
+/* Write the dynamic loader tables of a host-slot image: the read-only blob at VA RO (OL_HOSTBLOB bytes: interp, dynstr,
+   dynsym, hash, rela), the PT_DYNAMIC array at VA DYNVA (OL_DYNSZ bytes) and one GLOB_DAT per slot into the slot block at
+   VA SLOTVA. Fixed bytes only (no time, path or pid), so equal inputs give equal images. */
+static void ol_dyn(unsigned char *img, long ro, long dynva, long slotva) {
+    static const char interp[] = "/lib64/ld-linux-x86-64.so.2";
+    static const char strs[] = "\0dlopen\0dlsym\0dlclose\0dlerror\0libc.so.6\0libdl.so.2";
+    static const int soff[OL_NSLOT] = {1, 8, 14, 22};
+    unsigned char *p = img + (ro - OL_BASE);
+    unsigned char *d = img + (dynva - OL_BASE);
+    long i, str = ro + 32, sym = ro + 88, hash = ro + 208, rela = ro + 240;
+    i = 0;
+    while (i < (long)sizeof interp) {
+        p[i] = (unsigned char)interp[i];
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 52) {
+        p[32 + i] = (unsigned char)strs[i];
+        i = i + 1;
+    }
+    i = 0;
+    while (i < OL_NSLOT) {
+        unsigned char *e = p + 88 + (i + 1) * 24;
+        ol_set(e, (unsigned long long)soff[i], 4);
+        e[4] = 0x12;
+        ol_set(p + 240 + i * 24, (unsigned long long)(slotva + i * 8), 8);
+        ol_set(p + 240 + i * 24 + 8, (unsigned long long)(((unsigned long long)(i + 1) << 32) | 6ULL), 8);
+        i = i + 1;
+    }
+    ol_hash_fill(p + 208, 1, OL_NSLOT + 1, p + 88, p + 32);
+    {
+        long tag[11] = {1, 1, 4, 5, 6, 10, 11, 7, 8, 9, 0};
+        long val[11];
+        val[0] = 30; val[1] = 40; val[2] = hash; val[3] = str; val[4] = sym; val[5] = 52; val[6] = 24;
+        val[7] = rela; val[8] = OL_NSLOT * 24; val[9] = 24; val[10] = 0;
+        i = 0;
+        while (i < 11) {
+            ol_set(d + i * 16, (unsigned long long)tag[i], 8);
+            ol_set(d + i * 16 + 8, (unsigned long long)val[i], 8);
+            i = i + 1;
+        }
+    }
+}
+
 static int ol_out(ol_obj *ob, int n, int rc) {
     ol_release(ob, n);
     return rc;
@@ -660,10 +901,12 @@ static int ol_out(ol_obj *ob, int n, int rc) {
 
 int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
     ol_obj *ob;
-    long tot, tend, initva, nin, dva, ngot, dend, bend, entry, i, at;
+    long tot, tend, initva, nin, dva, ngot, dend, bend, entry, i, at, rova, gotva;
     unsigned char *img;
     int k, rc;
     ol_glob *st;
+    ol_nhost = 0;
+    ol_hostva = 0;
     if (exe) *exe = 0;
     if (exen) *exen = 0;
     i = 0;
@@ -674,12 +917,16 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
     if (!exe || !exen || !objs || n < 1 || n > OL_MAXOBJ) return ol_fail(1, "bad arguments", 0, 0, 0, n, 1);
     ob = (ol_obj *)ol_zalloc((long)n * (long)sizeof(ol_obj));
     if (!ob) return ol_fail(1, "out of memory", 0, 0, 0, 0, 0);
+    for (k = 0; k < n; k++) ol_lk_grp[k] = 0;
+    ol_lk_ob = ob;
+    ol_lk_n = n;
     tot = 0;
     k = 0;
     while (k < n) {
         size_t fn;
         fn = 0;
         ob[k].b = (unsigned char *)cx_read(objs[k], &fn);
+        ol_lk_grp[k] = ol_scope_of(objs[k]);
         if (!ob[k].b) return ol_out(ob, n, ol_fail(1, "cannot read", 0, 0, objs[k], 0, 0));
         ob[k].n = (long)fn;
         rc = ol_parse(&ob[k], objs[k]);
@@ -710,8 +957,19 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
     }
     initva = ol_align(tend, 16);
     tend = initva + nin * 5 + 1;
+    if (ol_nhost) {
+        const char *miss = ol_hostprobe();
+        if (miss) return ol_out(ob, n, ol_fail(2, "host-slot-image-is-glibc-only-missing", 0, 0, miss, 0, 0));
+    }
+    rova = 0;
+    if (ol_nhost) {
+        rova = ol_align(tend, 8);
+        tend = rova + OL_HOSTBLOB;
+    }
     dva = ol_align(tend, OL_PAGE);
-    dend = ol_place(ob, n, 2, dva + ngot * 8);
+    gotva = dva + (ol_nhost ? OL_DYNSZ : 0);
+    ol_hostva = gotva + ngot * 8;
+    dend = ol_place(ob, n, 2, ol_hostva + (ol_nhost ? 8 * OL_NSLOT : 0));
     bend = ol_place(ob, n, 3, dend);
     /* COMMON symbols without a definition, in table order (fixed by the input names). */
     i = 0;
@@ -739,7 +997,7 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
         k = k + 1;
     }
     img[at - OL_BASE] = 0xc3;
-    rc = ol_relocs(ob, n, objs, 1, &ngot, img, dva, initva);
+    rc = ol_relocs(ob, n, objs, 1, &ngot, img, gotva, initva);
     if (rc) {
         mm_free(img);
         return ol_out(ob, n, rc);
@@ -760,10 +1018,20 @@ int ol_link(int n, const char **objs, unsigned char **exe, long *exen) {
     ol_set(img + 32, 64, 8);
     ol_set(img + 52, 64, 2);
     ol_set(img + 54, 56, 2);
-    ol_set(img + 56, 3, 2);
-    ol_phdr(img + 64, 1, 5, 0, OL_BASE, tend - OL_BASE, tend - OL_BASE, OL_PAGE);
-    ol_phdr(img + 120, 1, 6, dva - OL_BASE, dva, dend - dva, bend - dva, OL_PAGE);
-    ol_phdr(img + 176, 0x6474e551L, 6, 0, 0, 0, 0, 16);
+    if (ol_nhost) {
+        ol_set(img + 56, 5, 2);
+        ol_phdr(img + 64, 3, 4, rova + 0 - OL_BASE, rova, 28, 28, 1);
+        ol_phdr(img + 120, 1, 5, 0, OL_BASE, tend - OL_BASE, tend - OL_BASE, OL_PAGE);
+        ol_phdr(img + 176, 1, 6, dva - OL_BASE, dva, dend - dva, bend - dva, OL_PAGE);
+        ol_phdr(img + 232, 2, 6, dva - OL_BASE, dva, OL_DYNSZ, OL_DYNSZ, 8);
+        ol_phdr(img + 288, 0x6474e551L, 6, 0, 0, 0, 0, 16);
+        ol_dyn(img, rova, dva, ol_hostva);
+    } else {
+        ol_set(img + 56, 3, 2);
+        ol_phdr(img + 64, 1, 5, 0, OL_BASE, tend - OL_BASE, tend - OL_BASE, OL_PAGE);
+        ol_phdr(img + 120, 1, 6, dva - OL_BASE, dva, dend - dva, bend - dva, OL_PAGE);
+        ol_phdr(img + 176, 0x6474e551L, 6, 0, 0, 0, 0, 16);
+    }
     ol_release(ob, n);
     *exe = img;
     *exen = dend - OL_BASE;

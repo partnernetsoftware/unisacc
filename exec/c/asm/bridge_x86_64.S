@@ -65,6 +65,8 @@ Lservice:
     popq %rbp
     popq %rbx
     ret
+/* tenth translation chunk (tools/native-gen.cx NCHUNK); this unit has the input headroom for it */
+#include "native_x86_64_c9.inc"
 .section __TEXT,__const
 .p2align 3
 .globl CSYM(kernel_service)

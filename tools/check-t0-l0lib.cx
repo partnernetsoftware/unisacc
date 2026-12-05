@@ -1,0 +1,101 @@
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.bytes
+/* tools/check-t0-l0lib.cx -- check of tools/t0-l0lib.cx (cwd = source tree root).
+ * usage: cx tools/check-t0-l0lib.cx -- [WORKDIR]   (absolute scratch directory; default a fresh mkdtemp under
+ *        $TMPDIR or /tmp; nothing else is written)
+ * Green: build prints T0_BUILD_OK; sig-variadic: DIR/l0.sig has `sy_printf<TAB>N<TAB>1` (variadic bit from the
+ * source declaration) and `tx_len<TAB>2<TAB>0`; call DIR tx_printf prints "hello" and T0_CALL rc=6 and
+ * MAP_BIND_MS <= 5; init-runs: every .init_array (carrier __init_u included) ran after argc/argv slots were set
+ * (T0_INIT ran>=5); flush-via-api: stdout flushed through the carrier global l0_lib_fini, not a local label;
+ * red: call on an empty directory is refused (nonzero, no hello). Every child runs under `timeout`.
+ * Prints CHECK_T0_L0LIB_OK checks=N or CHECK_T0_L0LIB_FAIL failed=K. */
+static int passes, fails;
+static void note(int ok, const char *name, const char *d) { printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, d ? d : ""); if (ok) passes++; else fails++; }
+static int sh(const char *cmd, char *out, int cap) { char *av[] = { "timeout", "85", "/bin/sh", "-c", (char *)cmd, 0 }; int cut = 0; out[0] = 0; return sy_run(av, out, cap, &cut); }
+int main(int argc, char **argv) {
+    static char c[8192], out[65536], wd[1024];
+    if (argc > 2) { fprintf(stderr, "usage: check-t0-l0lib.cx -- [WORKDIR]\n"); return 2; }
+    if (argc == 2) tx_snprintf(wd, sizeof wd, "%s", argv[1]);
+    else { const char *td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp"; if (sy_mkdtemp(td, "t0l0lib", wd, (int)sizeof wd)) { fprintf(stderr, "check-t0-l0lib: mkdtemp failed\n"); return 2; } }
+    tx_snprintf(c, sizeof c, "timeout 80 sh ./unisacc.com tools/t0-l0lib.cx -- build '%s/lib' 2>&1", wd);
+    int rc = sh(c, out, sizeof out); note(rc == 0 && strstr(out, "T0_BUILD_OK") != 0, "build", rc ? out : 0);
+    note(strstr(out, "T0_MODS ok=") != 0 && strstr(out, "unavailable=0") != 0, "modules-closed", out); /* every on-demand module object resolves its undefined symbols within its closure */
+    { /* prelude-arity: every non-variadic prelude function whose l0 column names an L0 symbol takes as many parameters as that symbol (l0.sig).  A row
+         that binds strlen to tx_len(s, n) or memcpy to mm_copy(dst, dcap, src, n) passes too few arguments: wrong results or a crash, never a reject */
+        unsigned char *pt = 0, *sg2 = 0; int64_t pn2 = 0, sn2 = 0; char p2[1100], bad[512]; int nbad = 0, nrows = 0; bad[0] = 0;
+        tx_snprintf(p2, sizeof p2, "%s/lib/l0.sig", wd);
+        if (!sy_read_file("exec/facts/tier0-prelude.tsv", &pt, &pn2, 1 << 22) && !sy_read_file(p2, &sg2, &sn2, 1 << 22)) {
+            int64_t i = 0;
+            while (i < pn2) {
+                int64_t e = i; char *f[8]; int nf = 0; int64_t a = i;
+                while (e < pn2 && pt[e] != '\n') e++;
+                if (pt[i] != '#') {
+                    for (int64_t q = i; q <= e && nf < 8; q++) if (q == e || pt[q] == '\t') { pt[q] = 0; f[nf++] = (char *)pt + a; a = q + 1; }
+                    if (nf >= 7 && !strcmp(f[1], "func") && strcmp(f[5], "-") && f[4][0] == '0') {
+                        int64_t j = 0; int found = 0, snp = -1, sva = 0; long l = (long)strlen(f[5]);
+                        nrows++;
+                        while (j < sn2) {
+                            int64_t e2 = j; while (e2 < sn2 && sg2[e2] != '\n') e2++;
+                            if (e2 - j > l + 1 && !memcmp(sg2 + j, f[5], (size_t)l) && sg2[j + l] == '\t') { snp = atoi((const char *)sg2 + j + l + 1); sva = 0; found = 1; break; }
+                            j = e2 + 1;
+                        }
+                        if (found && (snp != atoi(f[3]) || sva)) { nbad++; if (strlen(bad) < 400) { size_t bl = strlen(bad); tx_snprintf(bad + bl, sizeof bad - bl, "%s(%s)->%s(%d) ", f[0], f[3], f[5], snp); } }
+                    }
+                }
+                i = e + 1;
+            }
+        }
+        note(nrows > 20 && nbad == 0, "prelude-arity", bad);
+    }
+    {
+        unsigned char *sg = 0; int64_t sn = 0; char p[1100]; int ok = 0;
+        tx_snprintf(p, sizeof p, "%s/lib/l0.sig", wd);
+        if (!sy_read_file(p, &sg, &sn, 1 << 24)) {
+            char *t = calloc((size_t)sn + 2, 1); mm_copy(t + 1, (long)sn + 1, sg, (long)sn); t[0] = '\n';
+            const char *v = strstr(t, "\nsy_printf\t"); const char *l = strstr(t, "\ntx_len\t2\t0\n");
+            if (v) { v = strchr(v + 11, '\t'); ok = v && v[1] == '1' && l; }
+        }
+        note(ok, "sig-variadic", ok ? 0 : "sy_printf variadic bit or tx_len row missing");
+    }
+    tx_snprintf(c, sizeof c, "timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- call '%s/lib' tx_printf 2>&1", wd);
+    rc = sh(c, out, sizeof out);
+    note(rc == 0 && strstr(out, "\nhello\n") != 0 && strstr(out, "T0_CALL rc=6") != 0, "call-hello", rc ? out : 0);
+    { const char *ir = strstr(out, "T0_INIT ran="); note(rc == 0 && ir && atoi(ir + 12) >= 5, "init-runs", ir ? 0 : "no T0_INIT line"); }
+    note(rc == 0 && strstr(out, "T0_FINI api=l0_lib_fini") != 0 && strstr(out, "_u_st_flushall") == 0, "flush-via-api", 0);
+    const char *m = strstr(out, "MAP_BIND_MS="); double ms = m ? atof(m + 12) : 1e9;
+    char d[64]; tx_snprintf(d, sizeof d, "ms=%.3f", ms); note(ms <= 5.0, "map-bind-le-5ms", d);
+    tx_snprintf(c, sizeof c, "mkdir -p '%s/empty' && timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- call '%s/empty' sy_printf 2>&1", wd, wd);
+    rc = sh(c, out, sizeof out); note(rc != 0 && strstr(out, "hello") == 0, "refuse-missing", 0);
+    /* l0home (cx/tier0/l0home.cx): content-keyed L0 directory in the cache root T0_L0CACHE */
+    {
+        char hd[1200], k1[128] = "", k2[128] = "", k3[128] = "";
+        tx_snprintf(c, sizeof c, "env -u T0_L0DIR T0_L0CACHE='%s/cache' timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- find 2>&1", wd);
+        rc = sh(c, out, sizeof out); note(rc == 3 && strstr(out, "T0_L0HOME notready") != 0, "home-miss", out);
+        tx_snprintf(c, sizeof c, "export T0_L0CACHE='%s/cache'; unset T0_L0DIR; (timeout 80 sh ./unisacc.com tools/t0-l0lib.cx -- home >'%s/h1' 2>&1; echo rc=$? >>'%s/h1') & (timeout 80 sh ./unisacc.com tools/t0-l0lib.cx -- home >'%s/h2' 2>&1; echo rc=$? >>'%s/h2') & wait; cat '%s/h1' '%s/h2'; echo N=$(ls -A '%s/cache' | wc -l)", wd, wd, wd, wd, wd, wd, wd, wd);
+        rc = sh(c, out, sizeof out);
+        note(rc == 0 && strstr(out, "rc=0\n") && !strstr(out, "rc=1") && !strstr(out, "rc=2") && strstr(out, "N=1\n"), "home-concurrent-one", out);
+        tx_snprintf(c, sizeof c, "env -u T0_L0DIR T0_L0CACHE='%s/cache' timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- find 2>&1", wd);
+        rc = sh(c, out, sizeof out); const char *hp = strstr(out, "T0_L0HOME hit ");
+        hd[0] = 0; if (hp) { tx_snprintf(hd, sizeof hd, "%s", hp + 14); char *e = strchr(hd, '\n'); if (e) *e = 0; }
+        note(rc == 0 && hp != 0, "home-hit", out);
+        tx_snprintf(c, sizeof c, "R='%s/src'; for f in unisacc.com cx/sys/lnx-x86_64.c cx/sys/io.cx cx/mem/bytes.cx cx/text/text.cx tools/t0-l0lib.cx exec/facts/tier0-l0mods.tsv $(cut -s -f2 exec/facts/tier0-l0mods.tsv); do mkdir -p \"$R/$(dirname $f)\" && cat \"$f\" > \"$R/$f\"; done; timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- key \"$R\" 2>&1; echo '/* x */' >> \"$R/cx/sys/io.cx\"; timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- key \"$R\" 2>&1; echo '/* y */' >> \"$R/cx/sys/fs.cx\"; timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- key \"$R\" 2>&1", wd);
+        rc = sh(c, out, sizeof out);
+        { const char *a = strstr(out, "T0_L0KEY "), *b = a ? strstr(a + 9, "T0_L0KEY ") : 0;
+          const char *cc3 = b ? strstr(b + 9, "T0_L0KEY ") : 0;
+          if (a) mm_copy(k1, sizeof k1, a + 9, 64); if (b) mm_copy(k2, sizeof k2, b + 9, 64); if (cc3) mm_copy(k3, sizeof k3, cc3 + 9, 64); k1[64] = k2[64] = k3[64] = 0;
+          note(rc == 0 && a && b && strcmp(k1, k2) != 0, "home-key-follows-source", out);
+          note(cc3 != 0 && strcmp(k2, k3) != 0, "home-key-follows-module-source", out); }
+        tx_snprintf(c, sizeof c, "export T0_L0CACHE='%s/cache'; unset T0_L0DIR; : > '%s/io.o'; timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- find 2>&1; echo rc=$?; timeout 80 sh ./unisacc.com tools/t0-l0lib.cx -- home 2>&1; timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- find 2>&1", wd, hd);
+        rc = sh(c, out, sizeof out);
+        note(hd[0] && strstr(out, "T0_L0HOME notready") && strstr(out, "rc=3") && strstr(out, "T0_L0HOME built ") && strstr(out, "T0_L0HOME hit "), "home-damaged-rebuilt", out);
+        tx_snprintf(c, sizeof c, "T0_L0DIR=/nonexistent/l0 T0_L0CACHE='%s/cache' timeout 30 sh ./unisacc.com tools/t0-l0lib.cx -- home 2>&1", wd);
+        rc = sh(c, out, sizeof out); note(rc == 0 && strstr(out, "T0_L0HOME env /nonexistent/l0") != 0, "home-env-override", out);
+    }
+    if (fails) { printf("CHECK_T0_L0LIB_FAIL failed=%d\n", fails); return 1; }
+    printf("CHECK_T0_L0LIB_OK\tchecks=%d\n", passes); return 0;
+}

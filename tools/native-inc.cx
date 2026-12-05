@@ -4,7 +4,7 @@
  *   cx tools/native-inc.cx -- --verify PKG            exact net identity of PKG against the translation (never rebuilds anything)
  *
  * Inputs: the nets (the models of a package), exec/facts/native-select.tsv, native-hot.tsv, native-train.tsv and the
- * generator tools/native-gen.cx. Outputs: the ten .inc files and the stamp exec/facts/native-nets.tsv (one row per
+ * generator tools/native-gen.cx. Outputs: the eleven.inc files and the stamp exec/facts/native-nets.tsv (one row per
  * input identity, one per output file, one per registered model: ns nq nrg start sha256-of-the-raw-model).
  *
  * --check  (derive row native-inc, cost: sha256 of about 950 small source files plus the 10 outputs, no package, no
@@ -17,7 +17,7 @@
  *          the stamp (outputs identical) once --verify-style identity confirms the registered models are unchanged.
  *          It cannot see a missing dependency: --verify is the authority.
  * --write  explodes PKG, reads the net identities (native-gen --ids), refuses (rc 2) when a registered (ns,nq) is not a net
- *          model of PKG, regenerates the ten files into a session directory, installs the changed ones and the stamp.
+ *          model of PKG, regenerates the elevenfiles into a session directory, installs the changed ones and the stamp.
  *          Idempotent. The caller supplies the package (cx-dev --reload / dev-product cxdev/pkg.bin, or the formal chain's
  *          p3-models output); nothing here builds nets.
  * --verify exact: every stamped model must exist in PKG with the same raw sha256. Prints one NATIVE_INC row per registered
@@ -31,7 +31,8 @@
 #pragma cx use mem.bytes
 
 #define STAMP "exec/facts/native-nets.tsv"
-static const char *incs[10] = {"native_x86_64.inc","native_x86_64_c0.inc","native_x86_64_c1.inc","native_x86_64_c2.inc","native_x86_64_c3.inc","native_x86_64_c4.inc","native_x86_64_c5.inc","native_x86_64_c6.inc","native_x86_64_c7.inc","native_x86_64_c8.inc"};
+#define NINC 11
+static const char *incs[NINC] = {"native_x86_64.inc","native_x86_64_c0.inc","native_x86_64_c1.inc","native_x86_64_c2.inc","native_x86_64_c3.inc","native_x86_64_c4.inc","native_x86_64_c5.inc","native_x86_64_c6.inc","native_x86_64_c7.inc","native_x86_64_c8.inc","native_x86_64_c9.inc"};
 static const char *shared_gen[] = {"seed/gen.c", "seed/json.h", "seed/facts.h", "seed/tbl.c", "seed/net.c", "exec/c/core.h", "seed/compilerpack.c", "seed/sha256.h", "include/unisa_safedel.h", "seed/pack.c", 0};
 static char root[4096], tmp[4400];
 /* launcher of the sub-tools: "sh ./unisacc.com" in a tree, or "sh ABS_LAUNCHER" through NATIVE_INC_UC (the chain passes its final APE) */
@@ -141,20 +142,30 @@ static int check_mode(void) {
                     if (want && strcmp(f[1], want)) { printf("DRIFT\t%s\tstamp=%.16s\tnow=%.16s\n", f[0], f[1], want); drift++; }
                     if (!strcmp(f[0], "inc") && k >= 3) {
                         if (cx_fmt(path, sizeof path, "exec/c/asm/%s", f[1]) || fsha(path, h) || strcmp(h, f[2])) { printf("DRIFT\tinc\t%s\tstamp=%.16s\n", f[1], f[2]); drift++; }
-                        for (i = 0; i < 10; i++) if (!strcmp(incs[i], f[1])) seen[i] = 1;
+                        for (i = 0; i < NINC; i++) if (!strcmp(incs[i], f[1])) seen[i] = 1;
                     }
                 }
             }
             c = e + 1;
         }
         if (!gen_seen) { puts("DRIFT\tgen\treason=not-stamped"); drift++; }
-        for (i = 0; i < 10; i++) if (!seen[i]) { printf("DRIFT\tinc-not-stamped\t%s\n", incs[i]); drift++; }
+        for (i = 0; i < NINC; i++) if (!seen[i]) { printf("DRIFT\tinc-not-stamped\t%s\n", incs[i]); drift++; }
         if (read_select(rows, &nrows)) { fprintf(stderr, "native-inc: REFUSE native-select.tsv unreadable\n"); return 2; }
         for (i = 0; i < nrows; i++) {
             int found = 0;
             for (c = t; c < t + n;) { int ns, nq, g, s; char sha[80]; char *e = c; while (e < t + n && *e != '\n') e++; if (sscanf(c, "model\t%d\t%d\t%d\t%d\t%64s", &ns, &nq, &g, &s, sha) == 5 && ns == rows[i][0] && nq == rows[i][1]) found = 1; c = e + 1; }
             if (!found) { printf("DRIFT\tregistered-model-not-stamped\tns=%d nq=%d\n", rows[i][0], rows[i][1]); drift++; }
         }
+        /* every registered (ns,nq) must have hot-table rows under the same key: native-gen picks states by (ns,nq) heat, so a
+           net whose shape changed while the hot table kept the old key translates nothing (the model silently runs interpreted) */
+        { size_t hn; char *ht = cx_read("exec/facts/native-hot.tsv", &hn);
+          if (!ht) { fprintf(stderr, "native-inc: REFUSE native-hot.tsv unreadable\n"); free(t); return 2; }
+          for (i = 0; i < nrows; i++) {
+              int found = 0;
+              for (c = ht; c < ht + hn && !found;) { int ns, nq; char *e = c; while (e < ht + hn && *e != '\n') e++; if (*c != '#' && sscanf(c, "%d\t%d\t", &ns, &nq) == 2 && ns == rows[i][0] && nq == rows[i][1]) found = 1; c = e + 1; }
+              if (!found) { printf("DRIFT\thot-key-missing\tns=%d nq=%d\treason=registered in native-select.tsv but no native-hot.tsv row under this key (re-profile, see native-train.tsv)\n", rows[i][0], rows[i][1]); drift++; }
+          }
+          free(ht); }
         free(t);
     }
     printf("NATIVE_INC_CHECK\t%s\tdrift=%d\tms=%ld\n", drift ? "DRIFT" : "OK", drift, sy_now_ms() - t0);
@@ -197,7 +208,7 @@ static int write_mode(const char *pkg, int dry) {   /* dry: --regen, generate in
         if (np_run(v, root, 0, 85, &r, why, sizeof why) || r.rc) { fprintf(stderr, "native-inc: REFUSE native-gen failed\n"); return 2; }
         np_free(&r); }
     (void)out;
-    for (i = 0; i < 10; i++) {
+    for (i = 0; i < NINC; i++) {
         char a[4800], b[4800], ha[65], hb[65];
         if (cx_fmt(a, sizeof a, "%s/%s", gdir, incs[i]) || cx_fmt(b, sizeof b, "exec/c/asm/%s", incs[i]) || fsha(a, ha)) { fprintf(stderr, "native-inc: REFUSE generated file missing %s\n", incs[i]); return 2; }
         if (dry) { if (fsha(b, hb) || strcmp(ha, hb)) { printf("REGEN_DIFF\t%s\ttree=%.16s\tregenerated=%.16s\n", incs[i], fsha(b, hb) ? "-" : hb, ha); changed++; } continue; }
@@ -209,9 +220,9 @@ static int write_mode(const char *pkg, int dry) {   /* dry: --regen, generate in
     if (dry) { printf("NATIVE_INC_REGEN\t%s\tdiff=%d\n", changed ? "RED" : "OK", changed); return changed ? 1 : 0; }
     if (gather_inputs(gen, sel, hot, trn, nsrc)) return 2;
     if (cx_fmt(sp, sizeof sp, "%s", STAMP) || !(f = fopen(sp, "wb"))) return 2;
-    fprintf(f, "# generated by tools/native-inc.cx --write; do not edit. Identity of everything the ten native_x86_64*.inc depend on.\n# check: tools/native-inc.cx --check (inputs and outputs, no package); exact net identity: --verify PKG\n");
+    fprintf(f, "# generated by tools/native-inc.cx --write; do not edit. Identity of everything the eleven native_x86_64*.inc depend on.\n# check: tools/native-inc.cx --check (inputs and outputs, no package); exact net identity: --verify PKG\n");
     fprintf(f, "gen\t%s\nselect\t%s\nhot\t%s\ntrain\t%s\nnetsrc\t%s\n", gen, sel, hot, trn, nsrc);
-    for (i = 0; i < 10; i++) { char b[4800], h[65]; if (cx_fmt(b, sizeof b, "exec/c/asm/%s", incs[i]) || fsha(b, h)) return 2; fprintf(f, "inc\t%s\t%s\n", incs[i], h); }
+    for (i = 0; i < NINC; i++) { char b[4800], h[65]; if (cx_fmt(b, sizeof b, "exec/c/asm/%s", incs[i]) || fsha(b, h)) return 2; fprintf(f, "inc\t%s\t%s\n", incs[i], h); }
     for (i = 0; i < nsel_nets; i++) fprintf(f, "model\t%d\t%d\t%d\t%d\t%s\n", sel_nets[i].ns, sel_nets[i].nq, sel_nets[i].nrg, sel_nets[i].start, sel_nets[i].sha);
     if (fclose(f)) return 2;
     printf("NATIVE_INC_WRITE\tinc_files_changed=%d\tmodels=%d\tstamp=%s\n", changed, nsel_nets, STAMP);

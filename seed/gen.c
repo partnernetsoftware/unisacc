@@ -2206,7 +2206,7 @@ static void manifest_template_edits(Graph *g, Buffer *edits, Value *bindings,
         }
         if (!strcmp(field[0], "split-at")) {
             Value *cut = value_json(field[1], "split-at pattern");
-            size_t original_ns = g->ns, original_n = g->n;
+            size_t original_ns = g->ns, original_n = g->n, split_hits = 0;
             int *rewritten = grow(NULL, original_ns ? original_ns : 1, sizeof(*rewritten));
             char **remainder = grow(NULL, original_ns ? original_ns : 1, sizeof(*remainder));
             if (cut->kind != JARR || !cut->n) die_at(input_location, "split-at pattern must be nonempty array");
@@ -2248,7 +2248,7 @@ static void manifest_template_edits(Graph *g, Buffer *edits, Value *bindings,
                                 value_put(back, NULL, acts->items[ai].value);
                             text = value_json_text(front);
                             rewritten[oldseq] = seq(g, text) + 1; free(text);
-                            remainder[oldseq] = value_json_text(back);
+                            remainder[oldseq] = value_json_text(back); split_hits++;
                         }
                     }
                     if (rewritten[oldseq] > 0) {
@@ -2262,6 +2262,12 @@ static void manifest_template_edits(Graph *g, Buffer *edits, Value *bindings,
                         }
                     }
                 }
+            }
+            /* A pattern that matches no action sequence used to pass silently and leave the graph unsplit
+               (a stale header_json made every -c -funit tape start with the program header). */
+            if (!split_hits) {
+                fprintf(stderr, "split-at pattern matched nothing: %s -> %s\n", field[2], field[3]);
+                die_at(input_location, "split-at pattern matched no action sequence");
             }
             free(rewritten); free(remainder);
             free(s); continue;

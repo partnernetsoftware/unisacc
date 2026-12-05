@@ -1,0 +1,50 @@
+#pragma cx use mem.bytes
+/* check-modres.cx -- the splitter's use resolution must equal the compiler's (-cx-plan) for every unit.
+   usage: cx check-modres.cx -- PRODUCT TREE OUT [UNITS]   (UNITS: file with one unit path per line relative to TREE; default a built-in list)
+   For each unit: set of files in `entry -cx-plan UNIT` (realpath) versus `fnsplit.cx -- closure TREE UNIT` (realpath). Exit 0 only when all equal. */
+#pragma cx use sys.proc
+#pragma cx use sys.fs
+#pragma cx use sys.time
+
+/* every bounded format is checked: a truncated result is refused, never used */
+#pragma cx use cxlib.fnkit
+#define CPY fk_copy
+#define SNF(d, c, ...) fk_fit(snprintf((d), (c), __VA_ARGS__), (long)(c))
+#define rd fk_read
+static char ENTRY[400], PKG[400], TREE[400], TOOL[400], UNITS[400], T[400]; static char *genv[8]; static char envbuf[8][500];
+static int run(char **av, const char *outf) {
+    remove(outf); sy_spawn_t o; sy_child_t c; int fo = sy_open_new(outf, 0644); sy_spawn_init(&o); o.argv = av; o.env = genv; o.cwd = TREE; o.out_fd = fo; o.err_fd = SY_STDIO_NULL; o.flags = SY_SPAWN_NO_PATH;
+    if (sy_proc_spawn(&o, &c) < 0) return 127; if (fo >= 0) sy_close(fo); sy_exit_t st; sy_proc_wait(&c, &st); sy_proc_close(&c); return sy_exit_code(&st);
+}
+static char *nextl(char **sp, char *b) { char *s = b ? b : *sp; if (!s || !*s) return 0; char *e = strchr(s, 10); if (e) { *e = 0; *sp = e + 1; } else *sp = s + strlen(s); return s; }
+static int load_set(char *text, int plan, char **out, int cap) {
+    int n = 0; char *sp; for (char *ln = nextl(&sp, text); ln; ln = nextl(&sp, 0)) {
+        char file[700]; if (plan) { if (!strncmp(ln, "cx:", 3)) continue; char *t1 = strchr(ln, '\t'); if (!t1) continue; char *t2 = strchr(t1 + 1, '\t'); long l = t2 ? t2 - (t1 + 1) : (long)strlen(t1 + 1); if (l > 690) continue; CPY(file, sizeof file - 1, t1 + 1, l); file[l] = 0; } else SNF(file, 700, "%s", ln);
+        char abs[700]; if (file[0] == 47) SNF(abs, 700, "%s", file); else SNF(abs, 700, "%s/%s", TREE, file); char rp[700]; if (sy_realpath(abs, rp, 700) < 0) SNF(rp, 700, "%s", abs);
+        int dup = 0; for (int i = 0; i < n; i++) if (!strcmp(out[i], rp)) dup = 1; if (!dup && n < cap) out[n++] = strdup(rp);
+    }
+    qsort(out, n, sizeof(char *), fk_strcmp_p); return n;
+}
+int main(int argc, char **argv) {
+    if (argc < 4) { fprintf(stderr, "usage: check-modres.cx -- PRODUCT TREE OUT [UNITS]\n"); return 2; }
+    fk_scratch(argv[1], argv[2], argv[3], ENTRY, PKG, TREE); SNF(T, 400, "%s/../t", TREE); sy_mkdir_all(T, 0755); { char rt[400]; if (sy_realpath(T, rt, 400) >= 0) SNF(T, 400, "%s", rt); }
+    SNF(TOOL, 400, "%s/tools/fnsplit.cx", TREE); if (argc > 4) SNF(UNITS, 400, "%s", argv[4]); else { SNF(UNITS, 400, "%s/units.txt", T); FILE *u = fopen(UNITS, "wb"); if (!u) return 2; fputs("tools/fnsplit.cx\ntools/devsvc-core.cx\ntools/register.cx\ntools/affected.cx\ntools/check-fnsplit.cx\n", u); fclose(u); }
+    const char *hmv = getenv("HOME"); if (!hmv || !hmv[0]) { fprintf(stderr, "REFUSED HOME unset: set HOME to the real home directory\n"); return 2; }
+    const char *kv[4][2] = { {"PATH", "/usr/bin:/bin"}, {"HOME", hmv}, {"TMPDIR", T}, {"UNISACC_CONTAINER", PKG} }; for (int i = 0; i < 4; i++) { SNF(envbuf[i], 500, "%s=%s", kv[i][0], kv[i][1]); genv[i] = envbuf[i]; } SNF(envbuf[4], 500, "UNISACC_CACHE_DIR=%s/rcf", getenv("FNW") ? getenv("FNW") : "/tmp"); genv[4] = envbuf[4]; genv[5] = 0;
+    long un; char *ub = rd(UNITS, &un); if (!ub) return 2; int pass = 0, fail = 0; char *sp;
+    char pf[500], cf[500]; SNF(pf, 500, "%s/plan.out", T); SNF(cf, 500, "%s/closure.out", T);
+    for (char *ln = nextl(&sp, ub); ln; ln = nextl(&sp, 0)) {
+        if (!ln[0]) continue; static char *pa[4000], *ca[4000];
+        char *av1[8] = { ENTRY, "-cx-plan", ln, 0 }; int r1 = run(av1, pf); char *av2[10] = { ENTRY, TOOL, "--", "closure", TREE, ln, 0 }; int r2 = run(av2, cf);
+        long n1, n2; char *b1 = rd(pf, &n1), *b2 = rd(cf, &n2); if (r1 || r2 || !b1 || !b2) { printf("FAIL %s plan_rc=%d closure_rc=%d\n", ln, r1, r2); fail++; continue; }
+        /* -cx-plan lists compile units (modules) only; the closure also hashes textually included headers.  So: every planned module must be in
+           the closure, and anything the closure has beyond the plan must be a header (.h) -- hashing more can only lose reuse, never correctness. */
+        int np = load_set(b1, 1, pa, 4000), nc = load_set(b2, 0, ca, 4000); int same = np > 0, headers = 0;
+        for (int i = 0; i < np; i++) { int f = 0; for (int j = 0; j < nc; j++) if (!strcmp(pa[i], ca[j])) f = 1; if (!f) same = 0; }
+        for (int j = 0; j < nc; j++) { int f = 0; for (int i = 0; i < np; i++) if (!strcmp(pa[i], ca[j])) f = 1; if (f) continue; long l = (long)strlen(ca[j]); if (l > 2 && !strcmp(ca[j] + l - 2, ".h")) headers++; else same = 0; }
+        if (same) { printf("PASS %s modules=%d headers=%d\n", ln, np, headers); pass++; }
+        else { printf("FAIL %s plan=%d closure=%d\n", ln, np, nc); int shown = 0; for (int i = 0; i < np && shown < 3; i++) { int f = 0; for (int j = 0; j < nc; j++) if (!strcmp(pa[i], ca[j])) f = 1; if (!f) { printf("  only-in-plan %s\n", pa[i]); shown++; } } for (int j = 0; j < nc && shown < 6; j++) { int f = 0; for (int i = 0; i < np; i++) if (!strcmp(pa[i], ca[j])) f = 1; if (!f) { printf("  only-in-closure %s\n", ca[j]); shown++; } } fail++; }
+        for (int i = 0; i < np; i++) free(pa[i]); for (int i = 0; i < nc; i++) free(ca[i]);
+    }
+    printf("SUMMARY pass=%d fail=%d\n", pass, fail); if (!fail && pass) printf("CHECK_MODRES_OK\n"); return fail ? 1 : 0;
+}

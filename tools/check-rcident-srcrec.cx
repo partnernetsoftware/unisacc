@@ -1,0 +1,247 @@
+/* tools/check-rcident-srcrec.cx -- the source records of the run-cache key.
+ * usage: sh ./unisacc.com tools/check-rcident-srcrec.cx -- CANDIDATE_APE
+ *    or: ... -- ENTRY_BINARY CONTAINER   (dev product: UNISA_CONTAINER names a private copy of CONTAINER)
+ * rk_sources keeps, per program, one record line per source (stat identity, content digest, pin mask) and
+ * reads only the sources whose identity moved. The run-cache key must not depend on where a digest came
+ * from: after an edit, a run with the records and a run with UNISACC_RUN_SRCREC=0 (every file read) must find
+ * each other's entries. A change of any source, of cxroot.tsv or of an argument must change the key.
+ * A run is a hit when UNISACC_RR_TIME=1 prints lookup_hit=2 and a miss when it prints lookup_hit=0. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.ckassert
+
+static char ape[700], prog[700], entry[700], cache[700], base[512];
+static int split;
+static int hit;      /* the last run: 1 hit, 0 miss, -1 neither line seen */
+
+static int run_has(const char *b, long n, const char *w) {
+    long k = tx_len(w, 200), i;
+    for (i = 0; b && i + k <= n; i++) if (tx_same(b + i, k, w, k)) return 1;
+    return 0;
+}
+
+static int run_arg(const char *arg) {
+    char *v[8];
+    np_result r = {0};
+    char why[256] = {0};
+    int rc = -1, k = 0;
+    if (split) v[k++] = entry;
+    else { v[k++] = "sh"; v[k++] = ape; }
+    if (arg) v[k++] = (char *)arg;
+    v[k++] = prog; v[k++] = "--"; v[k] = 0;
+    hit = -1;
+    if (!np_run(v, base, 0, 40, &r, why, sizeof why) && !r.residue) {
+        rc = r.rc;
+        hit = run_has(r.err, (long)r.errn, "RR_TIME\tlookup_hit=2") ? 1 : (run_has(r.err, (long)r.errn, "RR_TIME\tlookup_hit=0") ? 0 : -1);
+    }
+    np_free(&r);
+    printf("RUN\trc=%d\thit=%d\n", rc, hit);
+    return rc;
+}
+static int run_once(void) { return run_arg(0); }
+
+/* count the *.srcrec files under DIR (two levels) whose text names p.cx */
+static int records(const char *dir, int depth) {
+    sy_dir_t d;
+    char p[1400];
+    int c = 0;
+    if (depth > 2 || sy_dir_open(&d, dir)) return 0;
+    while (sy_dir_next(&d) == 1) {
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, d.name)) continue;
+        if (d.kind == 'd') c += records(p, depth + 1);
+        else if (d.kind == 'f' && d.name_n > 7 && tx_same(d.name + d.name_n - 7, 7, ".srcrec", 7)) {
+            size_t n = 0;
+            char *b = cx_read(p, &n);
+            if (b && run_has(b, (long)n, " p.cx\n") && run_has(b, (long)n, "m.cx\n")) c++;
+            mm_free(b);
+        }
+    }
+    sy_dir_close(&d);
+    return c;
+}
+
+static int put(const char *path, const char *text) { return cx_write(path, text, tx_len(text, 4000)); }
+
+/* count the *.srcrec files under DIR (two levels) whose text holds NEEDLE */
+static int rec_count(const char *dir, int depth, const char *needle) {
+    sy_dir_t d;
+    char p[1400];
+    int c = 0;
+    if (depth > 2 || sy_dir_open(&d, dir)) return 0;
+    while (sy_dir_next(&d) == 1) {
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, d.name)) continue;
+        if (d.kind == 'd') c += rec_count(p, depth + 1, needle);
+        else if (d.kind == 'f' && d.name_n > 7 && tx_same(d.name + d.name_n - 7, 7, ".srcrec", 7)) {
+            size_t n = 0;
+            char *b = cx_read(p, &n);
+            if (b && run_has(b, (long)n, needle)) c++;
+            mm_free(b);
+        }
+    }
+    sy_dir_close(&d);
+    return c;
+}
+
+static char stash[700];
+static int stash_seq;
+
+/* move every *.plan under DIR (two levels) into STASH; a plan memo gives the key without rk_sources, so the
+   next run has to recompute it from the sources (and the records) */
+static int move_plans1(const char *dir, int depth) {
+    sy_dir_t d;
+    char p[1400], q[1400];
+    int c = 0;
+    if (depth > 2 || sy_dir_open(&d, dir)) return 0;
+    while (sy_dir_next(&d) == 1) {
+        if (cx_fmt(p, sizeof p, "%s/%s", dir, d.name)) continue;
+        if (d.kind == 'd') c += move_plans1(p, depth + 1);
+        else if (d.kind == 'f' && d.name_n > 5 && tx_same(d.name + d.name_n - 5, 5, ".plan", 5) &&
+                 !cx_fmt(q, sizeof q, "%s/%d.plan", stash, stash_seq++) && !sy_rename(p, q)) c++;
+    }
+    sy_dir_close(&d);
+    return c;
+}
+static int unplan(void) {
+    int t = 0, c, i = 0;
+    do { c = move_plans1(cache, 0); t += c; i++; } while (c > 0 && i < 6);  /* a rename can move the directory cursor */
+    return t;
+}
+
+int main(int argc, char **argv) {
+    char home[600], mpath[700], rpath[700], home0[700] = {0};
+    size_t n = 0;
+    char *b;
+    sy_stat_t st;
+    long mt;
+    const char *m3 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 3; }\n";
+    const char *m4 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 4; }\n";
+    const char *m5 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 5; }\n";
+    const char *m6 = "#pragma cx module m\n#pragma cx export m_val\nint m_val(void) { return 6; }\n";
+    const char *p7 ="#pragma cx use m\nint main(void) { return m_val() + 4; }\n";
+    const char *p8 = "#pragma cx use m\nint main(void) { return m_val() + 5; }\n";
+    const char *p9 = "#pragma cx use m\nint main(void) { return m_val() + 6; }\n";
+    if (argc != 2 && argc != 3) { printf("usage: check-rcident-srcrec CANDIDATE_APE | ENTRY CONTAINER\n"); return 2; }
+    split = argc == 3;
+    if (split) cx_fmt(entry, sizeof entry, "%s", argv[1]);
+    b = cx_read(argv[argc - 1], &n);
+    cx_fmt(base, sizeof base, "%s/check-rcident-srcrec-%d", sy_tmpdir(), (int)sy_pid());
+    cx_fmt(home, sizeof home, "%s/home", base);
+    cx_fmt(cache, sizeof cache, "%s/cache", base);
+    cx_fmt(stash, sizeof stash, "%s/planbak", base);
+    cx_fmt(ape, sizeof ape, "%s/a.com", base);
+    /* the program is named relative to the working directory BASE, which is also its source root */
+    cx_fmt(prog, sizeof prog, "p.cx");
+    cx_fmt(mpath, sizeof mpath, "%s/m.cx", base);
+    cx_fmt(rpath, sizeof rpath, "%s/cxroot.tsv", base);
+    if (!b || n < 65536 || sy_mkdir(base, 0700) || sy_mkdir(home, 0700) || sy_mkdir(cache, 0700) || sy_mkdir(stash, 0700) ||
+        cx_write(ape, b, (long)n)) { printf("FAIL\tsetup\n"); return 2; }
+    mm_free(b);
+    { const char *h = sy_env("HOME"); if (h) cx_fmt(home0, sizeof home0, "%s", h); }
+    sy_setenv("HOME", home, 1);
+    sy_setenv("XDG_CACHE_HOME", home, 1);
+    sy_setenv("UNISACC_CACHE_DIR", cache, 1);
+    sy_setenv("UNISACC_RR_TIME", "1", 1);
+    sy_unsetenv("UNISACC_E3CACHE");
+    sy_unsetenv("UNISACC_RUN_CACHE");
+    sy_unsetenv("UNISACC_RUN_SRCREC");
+    sy_unsetenv("UNISA_CONTAINER");
+    sy_unsetenv("UNISACC_CONTAINER");
+    if (split) { sy_setenv("UNISA_CONTAINER", ape, 1); sy_setenv("UNISACC_CONTAINER", ape, 1); sy_setenv("UNISACC_LOCAL", "1", 1); }
+    {
+        char pp[700];
+        cx_fmt(pp, sizeof pp, "%s/p.cx", base);
+        cx_fmt(prog, sizeof prog, "%s", "p.cx");
+        ck(!put(mpath, m3) && !put(rpath, "") && !put(pp, p7), "write");
+        /* older than two seconds: every source gets a record line */
+        sy_sleep_ms(3100);
+        ck(run_once() == 7 && hit == 0, "first-run-misses");
+        ck(records(cache, 0) == 1, "record-written");
+        ck(run_once() == 7 && hit == 1, "second-run-hits");
+        /* one line of the root changes; the module's digest comes from its record */
+        ck(!put(pp, p8), "edit-write");
+        ck(run_once() == 8 && hit == 0, "edit-with-records-misses");
+        /* the plan memo is moved out before each second run: it would give the key without any recomputation */
+        sy_setenv("UNISACC_RUN_SRCREC", "0", 1);
+        unplan();
+        ck(run_once() == 8 && hit == 1, "full-recomputation-finds-incremental-key");
+        ck(!put(pp, p9), "edit2-write");
+        ck(run_once() == 9 && hit == 0, "edit-without-records-misses");
+        sy_unsetenv("UNISACC_RUN_SRCREC");
+        unplan();
+        ck(run_once() == 9 && hit == 1, "incremental-finds-full-recomputation-key");
+        /* the recorded module changes */
+        sy_sleep_ms(3100);
+        ck(run_once() == 9 && hit == 1, "aged-root-hits");
+        ck(!put(mpath, m4), "module-write");
+        ck(run_once() == 10 && hit == 0, "module-change-changes-key");
+        ck(run_once() == 10 && hit == 1, "module-change-second-run-hits");
+        /* same size, mtime put back: the identity still moves (ctime), the new bytes run */
+        sy_sleep_ms(3100);
+        ck(run_once() == 10 && hit == 1, "aged-module-hits");
+        ck(!sy_stat(mpath, &st), "stat");
+        mt = (long)st.mtime;
+        ck(!put(mpath, m5), "module-same-size-write");
+        ck(!sy_utimes(mpath, mt, 0, mt, 0), "restore-mtime");
+        ck(!sy_stat(mpath, &st) && (long)st.size == tx_len(m4, 4000) && (long)st.mtime == mt, "same-size-same-mtime");
+        ck(run_once() == 11 && hit == 0, "same-size-module-change-changes-key");
+        /* cxroot.tsv and the arguments are part of the key */
+        ck(!put(rpath, "# changed\n"), "map-write");
+        ck(run_once() == 11 && hit == 0, "map-change-changes-key");
+        ck(run_once() == 11 && hit == 1, "map-change-second-run-hits");
+        ck(run_arg("-DSRCREC_ARG=1") == 11 && hit == 0, "argument-change-changes-key");
+        ck(run_once() == 11 && hit == 1, "plain-arguments-still-hit");
+        /* a module that changed after its record was written, and has aged since: the record line carries the old
+           identity and must not be used. The full recomputation (no records, no plan memo) must find the key. */
+        ck(!put(mpath, m6), "aged-module-write");
+        sy_sleep_ms(3100);
+        ck(run_once() == 12 && hit == 0, "aged-module-change-changes-key");
+        unplan();
+        sy_setenv("UNISACC_RUN_SRCREC", "0", 1);
+        ck(run_once() == 12 && hit == 1, "aged-module-key-equals-full-recomputation");
+        sy_unsetenv("UNISACC_RUN_SRCREC");
+        /* the freshness rule: a source saved less than two seconds ago gets no record line (a second write in
+           that second with the same size would leave its identity unchanged, and ctime cannot be set). No clock
+           race: the root qK.cx is aged, so a record file exists and holds its line; the module nK.cx is written
+           just before the run. When the run ends while nK.cx is still younger than two seconds, it was fresh
+           when the run read it, and its line must be absent. A slow run (an aged read) uses a new pair. */
+        {
+            int proved = 0, attempt = 0;
+            while (attempt++ < 8 && !proved) {
+                char q[700], nm[700], qt[300], nt[300], qn[40], nn[40], qs[60], ns[60];
+                sy_stat_t s;
+                long now;
+                cx_fmt(qn, sizeof qn, "q%d.cx", attempt);
+                cx_fmt(nn, sizeof nn, "n%d.cx", attempt);
+                cx_fmt(q, sizeof q, "%s/%s", base, qn);
+                cx_fmt(nm, sizeof nm, "%s/%s", base, nn);
+                cx_fmt(qt, sizeof qt, "#pragma cx use n%d\nint main(void) { return n%d_val() + 1; }\n", attempt, attempt);
+                cx_fmt(nt, sizeof nt, "#pragma cx module n%d\n#pragma cx export n%d_val\nint n%d_val(void) { return 20; }\n", attempt, attempt, attempt);
+                if (put(q, qt) || put(nm, nt)) break;
+                sy_sleep_ms(3100);
+                if (put(nm, nt)) break;     /* the module is saved again: fresh; the root stays aged */
+                cx_fmt(prog, sizeof prog, "%s", qn);
+                ck(run_once() == 21, "fresh-run");
+                now = sy_wall_s();
+                if (sy_stat(nm, &s) || now >= (long)s.ctime + 2 || now >= (long)s.mtime + 2) continue;
+                proved = 1;
+                cx_fmt(qs, sizeof qs, " %s\n", qn);
+                cx_fmt(ns, sizeof ns, "%s\n", nn);
+                ck(rec_count(cache, 0, qs) == 1, "aged-root-has-record-line");
+                ck(rec_count(cache, 0, ns) == 0, "fresh-module-has-no-record-line");
+            }
+            cx_fmt(prog, sizeof prog, "%s", "p.cx");
+            ck(proved, "fresh-window-reached");
+        }
+    }
+    if (home0[0]) sy_setenv("HOME", home0, 1);
+    cx_rmtree(base);
+    printf("CHECK_RCIDENT_SRCREC\tpassed=%d\tfailed=%d\n", ck_assertions() - ck_failures(), ck_failures());
+    return ck_failures() ? 1 : 0;
+}

@@ -1,0 +1,103 @@
+#pragma cx use mem.bytes
+/* fnfuzz.cx -- random valid/invalid edits of a small program: accept/reject and behaviour of the split pipeline against the whole compile.
+   usage: cx fnfuzz.cx -- ENTRY PKG TREE TOOL OL SHIMS WORK NCASES SEED
+     SHIMS: space separated extra objects (ffi, pg, carrier) linked after the objects of the other units; WORK: scratch dir (others/ is built once).
+   Per case: whole = entry -c -funit -DRT_EXTERN SRC; split = fnsplit split (cells 8, supers 4) + compile of D and the supers.
+   Verdicts: SAME-ACCEPT (behaviour compared after linking both), SAME-REJECT, REFUSED-FALLBACK (splitter refuses, whole decides: allowed, counted),
+   DIFF (split accepts what whole rejects, or rejects what whole accepts without refusing, or behaviour differs). Exit 1 on any DIFF. */
+#pragma cx use sys.proc
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use sys.time
+
+/* every bounded format is checked: a truncated result is refused, never used */
+#pragma cx use cxlib.fnkit
+#define CPY fk_copy
+#define SNF(d, c, ...) fk_fit(snprintf((d), (c), __VA_ARGS__), (long)(c))
+#define rd fk_read
+#define wr fk_write
+static char ENTRY[400], PKG[400], TREE[400], TOOL[400], OL[400], SHIMS[800], W[400]; static char *genv[9]; static char envbuf[8][600];
+static int run(char **av, const char *outf, const char *pfx) {
+    remove(outf); sy_spawn_t o; sy_child_t c; int fo = sy_open_new(outf, 0644); static char pe[200]; SNF(pe, 200, "FNSPLIT_PFX=%s", pfx ? pfx : "fz_"); genv[5] = pe; genv[6] = "UNISACC_UNIT_PLAIN=1"; genv[7] = "UNISACC_RUN_CACHE=0"; genv[8] = 0;
+    sy_spawn_init(&o); o.argv = av; o.env = genv; o.cwd = TREE; o.out_fd = fo; o.err_fd = fo; o.flags = SY_SPAWN_NO_PATH; if (sy_proc_spawn(&o, &c) < 0) return 127; if (fo >= 0) sy_close(fo);
+    sy_exit_t st; sy_proc_wait(&c, &st); sy_proc_close(&c); return sy_exit_code(&st);
+}
+static int exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) { fclose(f); return 1; } return 0; }
+static char shab[65];
+static const char *shaf(const char *p) { long n; char *b = rd(p, &n); if (!b) return "none"; sy_sha256_hex(b, n, shab); free(b); return shab; }
+static const char *BASE =
+"#pragma cx use sys.time\n#define LIMIT 10\ntypedef struct { int a; int b; } Pair;\nenum { RED = 1, BLUE = 2 };\nstatic int counter = 5;\nstatic int helper(int x);\n"
+"static inline int twice(int x) { return helper(x) * 2; }\nstatic int helper(int x) { return x + LIMIT; }\nstatic int (*fp)(int) = helper;\n"
+"int api_one(int x) { counter++; return twice(x) + RED; }\nint api_two(int x) { Pair p = { x, BLUE }; return p.a + p.b + counter; }\n"
+"int main(int argc, char **argv) { (void)argv; printf(\"%d %d %d %d\\n\", api_one(argc), api_two(argc), fp == helper, __LINE__); return 0; }\n";
+static char cur[20000]; static char basebuf[20000];
+static int replace(const char *a, const char *b) { char *p = strstr(cur, a); if (!p) return 0; char t[20000]; long pre = p - cur; CPY(t, sizeof t, cur, pre); t[pre] = 0; fk_append(t, sizeof t, b); fk_append(t, sizeof t, p + strlen(a)); fk_str(cur, sizeof cur, t); return 1; }
+static const char *opname[24];
+static void apply(int op) {
+    opname[op % 24] = "";
+    switch (op % 24) {
+    case 0: replace("static int helper(int x);\n", ""); break;                                     /* delete prototype: invalid (use before definition) */
+    case 1: replace("#define LIMIT 10", "#define LIMIT 77"); break;                               /* valid */
+    case 2: replace("int a; int b; }", "int a; int b; int c; }"); break;                           /* valid */
+    case 3: replace("int main(", "int api_three(int x) { return x - LIMIT; }\nint main("); replace("api_two(argc),", "api_two(argc) + api_three(argc),"); break; /* valid */
+    case 4: replace("enum { RED = 1, BLUE = 2 };\n", ""); replace("int main(", "enum { RED = 1, BLUE = 2 };\nint main("); break;          /* enum after use: invalid */
+    case 5: replace("int api_two(int x)", "int api_one(int x) { return x; }\nint api_two(int x)"); break;                                /* duplicate definition: invalid */
+    case 6: replace("api_two(argc),", "api_missing(argc),"); break;                                /* undeclared: invalid */
+    case 7: replace("static int counter = 5;", "static int counter = 9;"); break;                  /* valid */
+    case 8: replace("int main(", "\n\n\nint main("); break;                                        /* valid, changes __LINE__ */
+    case 9: replace("int api_one(int x) { counter++; return twice(x) + RED; }\n", ""); replace("int main(", "int api_one(int x) { counter++; return twice(x) + RED; }\nint main("); break; /* move: valid */
+    case 10: replace("fp == helper", "fp == twice"); break;                                         /* function pointer vs inline: pointer type mismatch: whole decides */
+    case 11: replace("#define LIMIT 10\n", ""); replace("int main(", "#define LIMIT 10\nint main("); break;   /* macro after use: invalid */
+    case 12: replace("typedef struct { int a; int b; } Pair;\n", ""); replace("static int counter = 5;", "typedef struct { int a; int b; } Pair;\nstatic int counter = 5;"); replace("static int counter", "static Pair pp0;\nstatic int counter"); break; /* type used before typedef: invalid */
+    case 13: replace("static int helper(int x) { return", "int helper(int x) { return"); break;                  /* proto static, def not: whole decides */
+    case 14: replace("static int helper(int x) { return x + LIMIT; }", "static int helper(int x) { return x + LIMIT +; }"); break; /* syntax error: invalid */
+    case 15: replace("return p.a + p.b + counter;", "return p.a + p.b + counter + p.c;"); break;       /* field c exists only after op 2: valid iff op 2 applied */
+    case 16: replace("static int helper(int x);\n", "static int helper(int x);\nstatic int extra(int x) { return x * 3; }\n"); replace("return x + LIMIT; }", "return extra(x) + LIMIT; }"); break; /* valid */
+    case 17: replace("int api_one(int x) {", "int api_one(int x) { int LIMIT2 = 3; (void)LIMIT2;"); break;  /* valid */
+    case 18: replace("enum { RED = 1, BLUE = 2 };", "enum { RED = 4, BLUE = 2 };"); break;             /* valid */
+    case 19: replace("return twice(x) + RED;", "return later(x) + RED;"); replace("int main(", "int later(int x) { return x; }\nint main("); break; /* use before definition: invalid */
+    case 20: replace("static inline int twice", "static int twice"); break;                          /* valid */
+    case 21: replace("printf(\"%d %d %d %d\\n\"", "printf(\"%d %d %d %d %d\\n\", 0, "); break;       /* printf arity: whole decides */
+    case 22: replace("static int (*fp)(int) = helper;", "static int (*fp)(int) = helper;\nstatic int arr[3] = { RED, BLUE, 3 };"); replace("return p.a", "return arr[1] + p.a"); break; /* valid */
+    default: replace("int main(int argc", "int main(int argc"); break;
+    }
+}
+int main(int argc, char **argv) {
+    if (argc < 10) { fprintf(stderr, "usage: fnfuzz.cx -- ENTRY PKG TREE TOOL OL SHIMS WORK NCASES SEED\n"); return 2; }
+    SNF(ENTRY, 400, "%s", argv[1]); SNF(PKG, 400, "%s", argv[2]); SNF(TREE, 400, "%s", argv[3]); SNF(TOOL, 400, "%s", argv[4]); SNF(OL, 400, "%s", argv[5]); SNF(SHIMS, 800, "%s", argv[6]); SNF(W, 400, "%s", argv[7]); int ncase = atoi(argv[8]); unsigned long seed = (unsigned long)atol(argv[9]);
+    sy_mkdir_all(W, 0755); char od[500]; SNF(od, 500, "%s/others", W); sy_mkdir_all(od, 0755);
+    SNF(envbuf[0], 600, "PATH=/usr/bin:/bin"); { const char *hm = getenv("HOME"); if (!hm || !hm[0]) { fprintf(stderr, "REFUSED HOME unset: set HOME to the real home directory\n"); exit(2); } SNF(envbuf[1], 600, "HOME=%s", hm); } SNF(envbuf[2], 600, "TMPDIR=%s", W); SNF(envbuf[3], 600, "UNISACC_CACHE_DIR=%s/rcf", getenv("FNW") ? getenv("FNW") : W); SNF(envbuf[4], 600, "UNISACC_CONTAINER=%s", PKG); /* FNFUZZ_* are read from this process env (cx6f passes none): use FNW-relative files instead */ for (int i = 0; i < 5; i++) genv[i] = envbuf[i];
+    /* objects of the other units (compiled once) */
+    char ulist[500]; SNF(ulist, 500, "%s/core.units", getenv("FNW") ? getenv("FNW") : W); long un; char *ub = rd(ulist, &un); static char objs[60][500]; int nobj = 0;
+    if (ub) { char *sp = ub; int first = 1; while (*sp) { char *e = strchr(sp, 10); if (e) *e = 0; if (first) first = 0; else if (sp[0] && strcmp(sp, "tools/sys/ffi.cx")) { char ob[500]; SNF(ob, 500, "%s/o%02d.o", od, nobj); if (!exists(ob)) { char *av[9] = { ENTRY, "-c", "-funit", "-DRT_EXTERN", sp, "-o", ob, 0 }; char lg[500]; SNF(lg, 500, "%s/o%02d.log", od, nobj); if (run(av, lg, 0)) { printf("OTHERS-FAIL %s\n", sp); return 2; } } SNF(objs[nobj++], 500, "%s", ob); } if (!e) break; sp = e + 1; } }
+    int same_acc = 0, same_rej = 0, refused = 0, diff = 0;
+    for (int ci = 0; ci < ncase; ci++) {
+        seed = seed * 6364136223846793005UL + 1442695040888963407UL; int n1 = (int)((seed >> 33) % 3) + 1; if (getenv("FNFUZZ_NOOP")) n1 = 0; if (getenv("FNFUZZ_BASE")) { long bn; char *bb = rd(getenv("FNFUZZ_BASE"), &bn); if (bb) { SNF(basebuf, sizeof basebuf, "%s", bb); fk_str(cur, sizeof cur, basebuf); } else fk_str(cur, sizeof cur, BASE); } else fk_str(cur, sizeof cur, BASE); char desc[80]; desc[0] = 0;
+        for (int k = 0; k < n1; k++) { seed = seed * 6364136223846793005UL + 1442695040888963407UL; int op = (int)((seed >> 33) % 23); apply(op); char t[16]; SNF(t, 16, "%d,", op); fk_append(desc, sizeof desc, t); }
+        char src[600], rel[200], pfx[40], wob[600]; SNF(rel, 200, "tools/fzs%d.cx", ci); SNF(src, 600, "%s/%s", TREE, rel); wr(src, cur); SNF(pfx, 40, "fzq%d_", ci); SNF(wob, 600, "%s/whole%d.o", W, ci);
+        char lg[600]; SNF(lg, 600, "%s/c%d.whole.log", W, ci); char *avw[9] = { ENTRY, "-c", "-funit", "-DRT_EXTERN", (char *)rel, "-o", wob, 0 }; int rcw = run(avw, lg, 0);
+        char tab[600], keys[600], outd[600], slg[600]; SNF(tab, 600, "%s/tab%d.tsv", W, ci); SNF(keys, 600, "%s/keys%d.tsv", W, ci); SNF(outd, 600, "%s/tools", TREE); SNF(slg, 600, "%s/c%d.split.log", W, ci); remove(tab);
+        char sd[600]; SNF(sd, 600, "%s/tools", TREE); char *avs[16] = { ENTRY, TOOL, "--", "split", (char *)rel, outd, tab, sd, TREE, "-", "8", "4", keys, 0 }; int rcs = run(avs, slg, pfx);
+        const char *verdict; int accepted_split = 0; char sobj[5][600]; int nso = 0;
+        if (rcs == 3) { verdict = rcw ? "REFUSED-SAME(whole rejects too)" : "REFUSED-FALLBACK(whole accepts)"; refused++; }
+        else if (rcs != 0) { verdict = "DIFF split-tool-error"; diff++; }
+        else {
+            int allok = 1; const char *names[5] = { "d", "s0", "s1", "s2", "s3" };
+            for (int u = 0; u < 5; u++) { char uf[600], uo[600], ul[600]; SNF(uf, 600, "%s/%s%s.cx", sd, pfx, names[u]); if (!exists(uf)) continue; SNF(uo, 600, "%s/c%d_%s.o", W, ci, names[u]); SNF(ul, 600, "%s/c%d_%s.log", W, ci, names[u]); char urel[200]; SNF(urel, 200, "tools/%s%s.cx", pfx, names[u]); char *avu[9] = { ENTRY, "-c", "-funit", "-DRT_EXTERN", urel, "-o", uo, 0 }; if (run(avu, ul, 0)) allok = 0; else SNF(sobj[nso++], 600, "%s", uo); }
+            accepted_split = allok;
+            if (accepted_split && rcw) { verdict = "DIFF split accepts what whole rejects"; diff++; }
+            else if (!accepted_split && !rcw) { verdict = "DIFF split rejects what whole accepts"; diff++; }
+            else if (!accepted_split && rcw) { verdict = "SAME-REJECT"; same_rej++; }
+            else {
+                char ow[600], os[600], lw[600], ls[600]; SNF(ow, 600, "%s/outw%d", W, ci); SNF(os, 600, "%s/outs%d", W, ci); SNF(lw, 600, "%s/lkw%d.log", W, ci); SNF(ls, 600, "%s/lks%d.log", W, ci);
+                char *a1[100]; int k = 0; a1[k++] = OL; a1[k++] = ow; a1[k++] = wob; for (int i = 0; i < nobj; i++) a1[k++] = objs[i]; { static char sh[800]; SNF(sh, 800, "%s", SHIMS); char *w2 = sh; while (*w2) { while (*w2 == ' ') w2++; if (!*w2) break; a1[k++] = w2; while (*w2 && *w2 != ' ') w2++; if (*w2) *w2++ = 0; } } a1[k] = 0; int r1 = run(a1, lw, 0);
+                char *a2[100]; k = 0; a2[k++] = OL; a2[k++] = os; for (int i = 0; i < nso; i++) a2[k++] = sobj[i]; for (int i = 0; i < nobj; i++) a2[k++] = objs[i]; { static char sh2[800]; SNF(sh2, 800, "%s", SHIMS); char *w2 = sh2; while (*w2) { while (*w2 == ' ') w2++; if (!*w2) break; a2[k++] = w2; while (*w2 && *w2 != ' ') w2++; if (*w2) *w2++ = 0; } } a2[k] = 0; int r2 = run(a2, ls, 0);
+                if (r1 || r2) { verdict = "DIFF link"; diff++; printf("  link rc whole=%d split=%d\n", r1, r2); }
+                else { char ro[600], rs[600]; SNF(ro, 600, "%s/rw%d.out", W, ci); SNF(rs, 600, "%s/rs%d.out", W, ci); char *b1[4] = { ow, "x", "y", 0 }; char *b2[4] = { os, "x", "y", 0 }; int e1 = run(b1, ro, 0), e2 = run(b2, rs, 0); char h1[65]; SNF(h1, 65, "%s", shaf(ro));
+                    int sameb = e1 == e2 && !strcmp(h1, shaf(rs)); if (sameb) { verdict = "SAME-ACCEPT behaviour equal"; same_acc++; } else { verdict = "DIFF behaviour"; diff++; printf("  rc whole=%d split=%d\n", e1, e2); } }
+            }
+        }
+        printf("case %d ops=%s whole=%s split_rc=%d : %s\n", ci, desc, rcw ? "reject" : "accept", rcs, verdict); fflush(stdout);
+    }
+    printf("SUMMARY cases=%d same-accept=%d same-reject=%d refused=%d DIFF=%d\n", ncase, same_acc, same_rej, refused, diff); return diff ? 1 : 0;
+}

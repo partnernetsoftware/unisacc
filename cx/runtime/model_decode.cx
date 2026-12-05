@@ -382,12 +382,11 @@ static void raise_top(CxModel *m) {
         i += 1 + ARITY[op];
     }
 }
-int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
+static int md_parse(CxDecode *d, const unsigned char *data, long length) {
     int mm_same(const void *a, const void *b, long n);
     In in;
     CxModel *m;
     int kind = 0, ns = 0, nq = 0, nrg = 0, nstr = 0, start = 0, top = 0;
-    long long layout_begin=mc_phase_begin();
     if (!d || !d->allocate || !d->release || length < 0 || length > 2147483647L || (length > 0 && !data)) {
         if (d && d->release) cxml_release(&d->model, d->release);
         if (d) d->why = "invalid model input";
@@ -427,7 +426,261 @@ int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
     if (in.at != in.length) return seterr(&in, 7, "trailing model data");
     if (!m->isnet) raise_top(m);
     m->loaded = 1;
-    mc_phase_end("layout",layout_begin,0);
+    return 0;
+}
+
+/* Layout image (nn arm N2). One relocatable block: header, then 8-aligned arrays; every pointer
+   slot holds a byte offset into the block (0 means null). Loading relocates in place, rebuilds
+   packed at the new address and marks the model borrowed (loaded == 2), so cxml_release frees
+   the one block instead of each array. Built only on a miss, after a full parse. */
+typedef unsigned long long md_off; /* image words and offset slots are 64-bit on every target */
+typedef struct MdImgHead { char magic[8]; md_off total, model_size, tabsum; CxModel m; } MdImgHead;
+/* Read-time guard (the full payload sha is checked only when the image is written; publication is
+   an atomic rename). FNV-1a 64 over the header (tabsum zeroed) and every table the relocation reads
+   to size or place arrays: str, strl, rowc, smode, rowk, rown, rowq, retok. A flipped byte in the
+   array payload itself is NOT detected at read time. */
+static unsigned long md_fnv(unsigned long h, const unsigned char *p, unsigned long n) {
+    unsigned long i;
+    for (i = 0; i < n; i++) { h ^= p[i]; h *= 1099511628211UL; }
+    return h;
+}
+static int md_tabsum(const unsigned char *b, unsigned long len, unsigned long *out) {
+    int mm_copy(void *dst, long dcap, const void *src, long n);
+    MdImgHead h;
+    unsigned long ns, nstr, s, k, off[8], sz[8];
+    if (len < sizeof h) return 1;
+    mm_copy(&h, sizeof h, b, sizeof h);
+    h.tabsum = 0;
+    if (h.m.ns <= 0 || h.m.nstr < 0) return 1;
+    ns = (unsigned long)(md_off)(size_t)h.m.ns; nstr = (unsigned long)(md_off)(size_t)h.m.nstr;
+    off[0] = (unsigned long)(md_off)(size_t)h.m.str;   sz[0] = (nstr + 1) * 8;
+    off[1] = (unsigned long)(md_off)(size_t)h.m.strl;  sz[1] = (nstr + 1) * 4;
+    off[2] = (unsigned long)(md_off)(size_t)h.m.rowc;  sz[2] = ns * 4;
+    off[3] = (unsigned long)(md_off)(size_t)h.m.smode; sz[3] = ns * 4;
+    off[4] = (unsigned long)(md_off)(size_t)h.m.rowk;  sz[4] = ns * 8;
+    off[5] = (unsigned long)(md_off)(size_t)h.m.rown;  sz[5] = ns * 8;
+    off[6] = (unsigned long)(md_off)(size_t)h.m.rowq;  sz[6] = ns * 8;
+    off[7] = (unsigned long)(md_off)(size_t)h.m.retok; sz[7] = ns * 8;
+    s = md_fnv(14695981039346656037UL, (const unsigned char *)&h, sizeof h);
+    for (k = 0; k < 8; k++) {
+        if (!off[k] || off[k] > len || sz[k] > len - off[k]) return 1;
+        s = md_fnv(s, b + off[k], sz[k]);
+    }
+    *out = s;
+    return 0;
+}
+typedef char md_img_ptr_check[(sizeof(void *) == 8 && sizeof(md_off) == 8) ? 1 : -1];
+typedef struct MdIb { unsigned char *b; unsigned long at; } MdIb;
+static unsigned long ib_put(MdIb *ib, const void *src, unsigned long n) {
+    int mm_copy(void *dst, long dcap, const void *src, long n);
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    unsigned long o;
+    if (!src) return 0;
+    o = (ib->at + 7) & ~7UL;
+    if (ib->b) {
+        if (o > ib->at) mm_fill(ib->b + ib->at, (long)(o - ib->at), 0, (long)(o - ib->at));
+        if (n) mm_copy(ib->b + o, (long)n, src, (long)n);
+    }
+    ib->at = o + n;
+    return o;
+}
+static unsigned long ib_res(MdIb *ib, unsigned long n) {
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    unsigned long o = (ib->at + 7) & ~7UL;
+    if (ib->b) mm_fill(ib->b + ib->at, (long)(o + n - ib->at), 0, (long)(o + n - ib->at));
+    ib->at = o + n;
+    return o;
+}
+static unsigned long md_rowlen(const CxModel *m, int s, int which) {
+    if (which == 0) return m->rowk[s] ? (unsigned long)m->rowc[s] : 0;
+    return (!m->isnet && !m->rowk[s]) ? 257UL : (unsigned long)m->rowc[s];
+}
+static void ib_slot(MdIb *ib, unsigned long tab, int i, unsigned long off) {
+    if (ib->b) ((md_off *)(ib->b + tab))[i] = off;
+}
+static void md_img_walk(const CxModel *m, MdIb *ib) {
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    int mm_copy(void *dst, long dcap, const void *src, long n);
+    MdImgHead h;
+    unsigned long ns = (unsigned long)m->ns, t, k;
+    unsigned long *slot[16];
+    int i;
+    mm_fill(&h, sizeof h, 0, sizeof h);
+    mm_copy(h.magic, 8, "UNIMI1\0\0", 8);
+    h.model_size = sizeof(CxModel);
+    h.m.loaded = 1;
+    h.m.ns = m->ns; h.m.nq = m->nq; h.m.nrg = m->nrg; h.m.nstr = m->nstr;
+    h.m.start = m->start; h.m.isnet = m->isnet; h.m.topmax = m->topmax; h.m.nqa = m->nqa;
+    ib->at = sizeof h;
+    t = ib_res(ib, ((unsigned long)m->nstr + 1) * 8); h.m.str = (char **)(size_t)t;
+    for (k = 0; k < (unsigned long)m->nstr; k++)
+        ib_slot(ib, t, (int)k, ib_put(ib, m->str[k], (unsigned long)m->strl[k] + 1));
+    h.m.strl = (int *)(size_t)ib_put(ib, m->strl, ((unsigned long)m->nstr + 1) * 4);
+    h.m.qoff = (int *)(size_t)ib_put(ib, m->qoff, (unsigned long)m->nq * 4);
+    h.m.qlen = (int *)(size_t)ib_put(ib, m->qlen, (unsigned long)m->nq * 4);
+    h.m.qa = (int64_t *)(size_t)ib_put(ib, m->qa, (unsigned long)m->nqa * 8);
+    h.m.smode = (int *)(size_t)ib_put(ib, m->smode, ns * 4);
+    h.m.rowc = (int *)(size_t)ib_put(ib, m->rowc, ns * 4);
+    h.m.nlo = (int *)(size_t)ib_put(ib, m->nlo, ns * 4);
+    h.m.nhi = (int *)(size_t)ib_put(ib, m->nhi, ns * 4);
+    h.m.bn = (int *)(size_t)ib_put(ib, m->bn, ns * 4);
+    h.m.bq = (int *)(size_t)ib_put(ib, m->bq, ns * 4);
+    h.m.rets = (int *)(size_t)ib_put(ib, m->rets, ns * 4);
+    t = ib_res(ib, ns * 8); h.m.rowk = (int **)(size_t)t;
+    for (k = 0; k < ns; k++) ib_slot(ib, t, (int)k, ib_put(ib, m->rowk[k], md_rowlen(m, (int)k, 0) * 4));
+    t = ib_res(ib, ns * 8); h.m.rown = (int **)(size_t)t;
+    for (k = 0; k < ns; k++) ib_slot(ib, t, (int)k, ib_put(ib, m->rown[k], md_rowlen(m, (int)k, 1) * 4));
+    t = ib_res(ib, ns * 8); h.m.rowq = (int **)(size_t)t;
+    for (k = 0; k < ns; k++) ib_slot(ib, t, (int)k, ib_put(ib, m->rowq[k], md_rowlen(m, (int)k, 1) * 4));
+    t = ib_res(ib, ns * 8); h.m.retok = (unsigned char **)(size_t)t;
+    for (k = 0; k < ns; k++) ib_slot(ib, t, (int)k, ib_put(ib, m->retok[k], ns));
+    h.m.packed = m->packed ? (void *)(size_t)ib_res(ib, ns * 64) : 0;
+    h.total = ib->at;
+    (void)slot; (void)i;
+    if (ib->b) {
+        unsigned long sum = 0;
+        mm_copy(ib->b, sizeof h, &h, sizeof h);
+        if (!md_tabsum(ib->b, ib->at, &sum)) ((MdImgHead *)ib->b)->tabsum = sum;
+    }
+}
+/* Image bytes for a decoded (owned or borrowed) model; 0 ok. */
+int cxmd_image(const CxModel *m, void *(*allocate)(void *, size_t), unsigned char **out, unsigned long *n) {
+    MdIb ib;
+    *out = 0; *n = 0;
+    if (!m || !m->loaded || !allocate) return 1;
+    ib.b = 0; md_img_walk(m, &ib);
+    ib.b = allocate(0, ib.at ? ib.at : 1);
+    if (!ib.b) return 1;
+    *n = ib.at;
+    md_img_walk(m, &ib);
+    *out = ib.b;
+    return 0;
+}
+static void *md_fix(unsigned char *b, unsigned long len, unsigned long off, unsigned long need, int *bad) {
+    if (!off) return 0;
+    if ((off & 7) || off < sizeof(MdImgHead) || off > len || need > len - off) { *bad = 1; return 0; }
+    return b + off;
+}
+static void md_fill_packed(CxModel *m, void *dst);
+/* Adopt IMG (allocated by d->allocate) as d->model; 0 ok, else IMG is still the caller's. */
+/* MAPPED: IMG lies mc_image_pad() bytes into a private file mapping (loaded 3, release unmaps);
+   otherwise IMG is one d->allocate block (loaded 2, release frees it). */
+int cxmd_from_image(CxDecode *d, unsigned char *img, unsigned long len, int mapped) {
+    int sy_unmap(void *p, long n);
+    int mm_same(const void *a, const void *b, long n);
+    int mm_fill(void *dst, long dcap, int byte, long n);
+    MdImgHead *h = (MdImgHead *)img;
+    CxModel m;
+    unsigned long ns, k; md_off *tab;
+    int bad = 0;
+    if (!d || !img || len < sizeof(MdImgHead) || !mm_same(h->magic, "UNIMI1\0\0", 8) ||
+        h->total != len || h->model_size != sizeof(CxModel)) return 1;
+    {   unsigned long sum = 0;
+        if (md_tabsum(img, len, &sum) || sum != h->tabsum) return 1;
+    }
+    m = h->m;
+    if (m.ns <= 0 || m.nq <= 0 || m.nstr < 0 || m.nqa < 0 || m.start < 0 || m.start >= m.ns) return 1;
+    ns = (unsigned long)(md_off)(size_t)m.ns;
+    m.str = md_fix(img, len, (unsigned long)(md_off)(size_t)m.str, ((unsigned long)(md_off)(size_t)m.nstr + 1) * 8, &bad);
+    m.strl = md_fix(img, len, (unsigned long)(md_off)(size_t)m.strl, ((unsigned long)(md_off)(size_t)m.nstr + 1) * 4, &bad);
+    m.qoff = md_fix(img, len, (unsigned long)(md_off)(size_t)m.qoff, (unsigned long)(md_off)(size_t)m.nq * 4, &bad);
+    m.qlen = md_fix(img, len, (unsigned long)(md_off)(size_t)m.qlen, (unsigned long)(md_off)(size_t)m.nq * 4, &bad);
+    m.qa = md_fix(img, len, (unsigned long)(md_off)(size_t)m.qa, (unsigned long)(md_off)(size_t)m.nqa * 8, &bad);
+    m.smode = md_fix(img, len, (unsigned long)(md_off)(size_t)m.smode, ns * 4, &bad);
+    m.rowc = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rowc, ns * 4, &bad);
+    m.nlo = md_fix(img, len, (unsigned long)(md_off)(size_t)m.nlo, ns * 4, &bad);
+    m.nhi = md_fix(img, len, (unsigned long)(md_off)(size_t)m.nhi, ns * 4, &bad);
+    m.bn = md_fix(img, len, (unsigned long)(md_off)(size_t)m.bn, ns * 4, &bad);
+    m.bq = md_fix(img, len, (unsigned long)(md_off)(size_t)m.bq, ns * 4, &bad);
+    m.rets = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rets, ns * 4, &bad);
+    m.rowk = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rowk, ns * 8, &bad);
+    m.rown = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rown, ns * 8, &bad);
+    m.rowq = md_fix(img, len, (unsigned long)(md_off)(size_t)m.rowq, ns * 8, &bad);
+    m.retok = md_fix(img, len, (unsigned long)(md_off)(size_t)m.retok, ns * 8, &bad);
+    m.packed = md_fix(img, len, (unsigned long)(md_off)(size_t)m.packed, ns * 64, &bad);
+    if (bad || !m.str || !m.strl || !m.qoff || !m.qlen || !m.smode || !m.rowc || !m.rowk ||
+        !m.rown || !m.rowq || !m.retok || !m.rets) return 1;
+    tab = (md_off *)m.str;
+    for (k = 0; k < (unsigned long)(md_off)(size_t)m.nstr && !bad; k++) {
+        if (m.strl[k] < 0) return 1;
+        m.str[k] = md_fix(img, len, tab[k], (unsigned long)(md_off)(size_t)m.strl[k] + 1, &bad);
+        if (!m.str[k]) bad = 1;
+    }
+    for (k = 0; k < ns && !bad; k++) {
+        if (m.rowc[k] < 0) return 1;
+        m.rowk[k] = md_fix(img, len, ((md_off *)m.rowk)[k], (unsigned long)(md_off)(size_t)m.rowc[k] * 4, &bad);
+    }
+    for (k = 0; k < ns && !bad; k++) {
+        unsigned long rl = md_rowlen(&m, (int)k, 1) * 4;
+        m.rown[k] = md_fix(img, len, ((md_off *)m.rown)[k], rl, &bad);
+        m.rowq[k] = md_fix(img, len, ((md_off *)m.rowq)[k], rl, &bad);
+        m.retok[k] = md_fix(img, len, ((md_off *)m.retok)[k], ns, &bad);
+    }
+    if (bad) return 1;
+    if (m.packed) md_fill_packed(&m, m.packed);
+    if ((unsigned long)((unsigned char *)m.str - img) != cxml_image_head()) return 1;
+    if (mapped) cxml_set_unmap(sy_unmap);
+    m.loaded = 2 + (mapped != 0);
+    cxml_release(&d->model, d->release);
+    d->model = m;
+    d->why = 0;
+    (void)mm_fill;
+    return 0;
+}
+static void md_fill_packed(CxModel *m, void *dst) {
+    typedef struct MdPackedState2 {
+        int mode, count, lo, hi;
+        int base_next, base_seq;
+        int ret_seq, _pad;
+        unsigned char *ret_ok;
+        int *keys, *next, *seq;
+    } MdPackedState2;
+    typedef char md_packed_state2_size_check[(sizeof(MdPackedState2) == 64) ? 1 : -1];
+    MdPackedState2 *ps = dst;
+    int s;
+    (void)(sizeof(md_packed_state2_size_check));
+    for (s = 0; s < m->ns; s++) {
+        ps[s].mode = m->smode[s]; ps[s].count = m->rowc[s];
+        ps[s].lo = m->nlo[s]; ps[s].hi = m->nhi[s];
+        ps[s].base_next = m->bn[s]; ps[s].base_seq = m->bq[s];
+        ps[s].ret_seq = m->rets[s]; ps[s]._pad = 0;
+        ps[s].ret_ok = m->retok[s];
+        ps[s].keys = m->rowk[s]; ps[s].next = m->rown[s]; ps[s].seq = m->rowq[s];
+    }
+}
+/* Cached decode: key = sha256(raw). Hit adopts the verified image; any unusable image falls
+   back to the full parse, which then republishes a fresh image. */
+int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
+    int sy_unmap(void *p, long n);
+    long long layout_begin = mc_phase_begin();
+    char key[65];
+    int keyed = 0, rc;
+    if (d && d->allocate && d->release && data && length > 0 && length <= 2147483647L &&
+        mc_enabled() && (unsigned long)length >= mc_image_min() && (mc_member_key(data, length, key) == 0 || mc_key_hex(data, (unsigned long)length, key) == 0)) {
+        unsigned char *img = 0;
+        unsigned long n = 0;
+        keyed = 1;
+        if (mc_image_map(key, &img, &n) == 1) {
+            if (cxmd_from_image(d, img, n, 1) == 0) {
+                mc_image_note((unsigned long)length, n, 1);
+                mc_phase_end("layout", layout_begin, 0);
+                return 0;
+            }
+            sy_unmap(img - mc_image_pad(), (long)(n + mc_image_pad()));
+        }
+    }
+    rc = md_parse(d, data, length);
+    if (rc) return rc;
+    if (keyed) {
+        unsigned char *img = 0;
+        unsigned long n = 0;
+        if (cxmd_image(&d->model, d->allocate, &img, &n) == 0) {
+            mc_image_put(key, img, n);
+            mc_image_note((unsigned long)length, n, 0);
+            d->release(img);
+        }
+    }
+    mc_phase_end("layout", layout_begin, 0);
     return 0;
 }
 void cxmd_take(CxDecode *d, CxModel *out) {

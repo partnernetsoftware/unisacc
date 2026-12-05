@@ -1,0 +1,1120 @@
+#pragma cx use mem.bytes
+#pragma cx use sys.sha
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+/* fnsplit.cx -- WP1 probe: split one .cx file at top-level function boundaries into K group units.
+   cx fnsplit.cx -- IN K OUTDIR TRIM(0|1) [DEDUP_STATIC_RENAME]
+   Each group gNN.cx = preamble (pragmas, macros, types, prototypes, extern globals) + definitions of its functions.
+   Group 0 also holds the global variable definitions.  static is stripped from every function and global. */
+
+
+
+
+
+/* every bounded format is checked: a truncated result is refused, never used */
+#pragma cx use cxlib.fnkit
+#define CPY fk_copy
+#define SNF(d, c, ...) fk_fit(snprintf((d), (c), __VA_ARGS__), (long)(c))
+enum { K_PP, K_TYPE, K_PROTO, K_FUNC, K_GVAR, K_OTHER };
+typedef struct {
+    int kind; long s, e;      /* text range */
+    long hs, he;              /* function header range (comment-stripped copy made later), he = '{' offset */
+    char name[96];
+    char *hdr;                /* cleaned header (func/proto) or cleaned declaration */
+    char *ext; char *defn;    /* preamble form; group-0 definition (gvar) */
+    int group;
+    int isstatic, varargs, fparam, structval;
+} Item;
+
+static char *mystrndup(const char *s, long n) { char *r = malloc(n + 1); CPY(r, n + 1, s, n); r[n] = 0; return r; }
+static char *S; static long N;
+static Item *it; static int nit, capit;
+
+static long skip_str(long i, char q) { /* i at opening quote, returns index after closing */
+    i++;
+    while (i < N && S[i] != q) { if (S[i] == '\\') i++; i++; }
+    return i + 1;
+}
+static long skip_ws_comments(long i) {
+    for (;;) {
+        while (i < N && isspace((unsigned char)S[i])) i++;
+        if (i + 1 < N && S[i] == '/' && S[i+1] == '*') { i += 2; while (i + 1 < N && !(S[i] == '*' && S[i+1] == '/')) i++; i += 2; }
+        else if (i + 1 < N && S[i] == '/' && S[i+1] == '/') { while (i < N && S[i] != '\n') i++; }
+        else return i;
+    }
+}
+static Item *newitem(int kind, long s, long e) {
+    if (nit == capit) { capit = capit ? capit * 2 : 4096; it = realloc(it, capit * sizeof(Item)); }
+    Item *x = &it[nit++]; memset(x, 0, sizeof *x); x->kind = kind; x->s = s; x->e = e; x->he = -1; return x;
+}
+/* copy [a,b) without comments, collapse whitespace runs to single space */
+static char *clean(long a, long b) {
+    char *o = malloc(b - a + 2); long k = 0; long i = a; int sp = 0;
+    while (i < b) {
+        if (i + 1 < b && S[i] == '/' && S[i+1] == '*') { i += 2; while (i + 1 < b && !(S[i] == '*' && S[i+1] == '/')) i++; i += 2; sp = 1; continue; }
+        if (i + 1 < b && S[i] == '/' && S[i+1] == '/') { while (i < b && S[i] != '\n') i++; sp = 1; continue; }
+        if (S[i] == '"' || S[i] == '\'') { long j = skip_str(i, S[i]); if (j > b) j = b; CPY(o + k, b - a + 2 - k, S + i, j - i); k += j - i; i = j; sp = 0; continue; }
+        if (isspace((unsigned char)S[i])) { sp = 1; i++; continue; }
+        if (sp && k) o[k++] = ' ';
+        sp = 0; o[k++] = S[i++];
+    }
+    o[k] = 0; return o;
+}
+static int isid(int c) { return isalnum(c) || c == '_'; }
+/* remove standalone word w from string (in place) */
+static void strip_word(char *s, const char *w) {
+    size_t wl = strlen(w); char *p = s;
+    while ((p = strstr(p, w))) {
+        int pre = (p == s) || !isid((unsigned char)p[-1]); int post = !isid((unsigned char)p[wl]);
+        if (pre && post) { memmove(p, p + wl, strlen(p + wl) + 1); } else p += wl;
+    }
+}
+static int has_word(const char *s, const char *w) {
+    size_t wl = strlen(w); const char *p = s;
+    while ((p = strstr(p, w))) {
+        int pre = (p == s) || !isid((unsigned char)p[-1]); int post = !isid((unsigned char)p[wl]);
+        if (pre && post) return 1; p += wl;
+    }
+    return 0;
+}
+
+static void parse(void) {
+    long i = 0;
+    while (1) {
+        i = skip_ws_comments(i);
+        if (i >= N) break;
+        if (S[i] == '#') { /* preprocessor line with continuations */
+            long s = i; while (i < N && S[i] != '\n') { if (S[i] == '\\' && i + 1 < N && S[i+1] == '\n') i++; i++; }
+            newitem(K_PP, s, i); continue;
+        }
+        long s = i; long pd = 0, bd = 0; long lastsig = -1; long fnbrace = -1; int eq = 0;
+        while (i < N) {
+            char c = S[i];
+            if (c == '"' || c == '\'') { i = skip_str(i, c); lastsig = i - 1; continue; }
+            if (c == '/' && i + 1 < N && (S[i+1] == '*' || S[i+1] == '/')) { i = skip_ws_comments(i); continue; }
+            if (c == '(') pd++; else if (c == ')') pd--;
+            else if (c == '=' && pd == 0 && bd == 0) eq = 1;
+            else if (c == '{') {
+                if (pd == 0 && bd == 0 && !eq && lastsig >= 0 && S[lastsig] == ')') { fnbrace = i; break; }
+                bd++;
+            } else if (c == '}') bd--;
+            else if (c == ';' && pd == 0 && bd == 0) { i++; break; }
+            if (!isspace((unsigned char)c)) lastsig = i;
+            i++;
+        }
+        if (fnbrace >= 0) {
+            long j = fnbrace; long d = 0;
+            while (j < N) {
+                char c = S[j];
+                if (c == '"' || c == '\'') { j = skip_str(j, c); continue; }
+                if (c == '/' && j + 1 < N && (S[j+1] == '*' || S[j+1] == '/')) { j = skip_ws_comments(j); continue; }
+                if (c == '{') d++; else if (c == '}') { d--; if (d == 0) { j++; break; } }
+                j++;
+            }
+            Item *x = newitem(K_FUNC, s, j); x->hs = s; x->he = fnbrace; i = j;
+        } else {
+            newitem(K_OTHER, s, i);
+        }
+    }
+}
+
+static void get_name_of_func(Item *x) { /* identifier before the '(' matching the last ')' */
+    char *h = x->hdr; long n = strlen(h); long k = n - 1;
+    while (k >= 0 && h[k] != ')') k--;
+    long d = 0; long p = k;
+    for (; p >= 0; p--) { if (h[p] == ')') d++; else if (h[p] == '(') { d--; if (d == 0) break; } }
+    /* function returning function pointer: name is before first '(' at depth 0 of the declarator; handle simple case */
+    long q = p - 1; while (q >= 0 && h[q] == ' ') q--;
+    long e = q + 1; while (q >= 0 && isid((unsigned char)h[q])) q--;
+    long l = e - (q + 1); if (l > 95) l = 95; CPY(x->name, sizeof x->name, h + q + 1, l); x->name[l] = 0;
+    /* '(*name)(...)' funcptr-returning: name is inside; if name empty or h[p-1] was ')', fall back */
+}
+
+static int ident_after_type_end(const char *t) { (void)t; return 0; }
+
+static void classify(void) {
+    for (int a = 0; a < nit; a++) {
+        Item *x = &it[a];
+        if (x->kind == K_PP) continue;
+        if (x->kind == K_FUNC) {
+            x->hdr = clean(x->hs, x->he);
+            get_name_of_func(x);
+            x->isstatic = has_word(x->hdr, "static");
+            x->varargs = strstr(x->hdr, "...") != 0;
+            x->fparam = strstr(x->hdr, "float") || strstr(x->hdr, "double");
+            continue;
+        }
+        char *t = clean(x->s, x->e); x->hdr = t;
+        long n = strlen(t); (void)n;
+        /* classify non-function */
+        int istypedef = has_word(t, "typedef");
+        int top_eq = 0, top_paren = 0, top_brace = 0; long pd = 0, bd = 0; int funcptr = 0;
+        for (long k = 0; t[k]; k++) {
+            char c = t[k];
+            if (c == '"' || c == '\'') { char q = c; k++; while (t[k] && t[k] != q) { if (t[k] == '\\') k++; k++; } continue; }
+            if (c == '(') { if (pd == 0 && bd == 0) { top_paren++; if (t[k+1] == '*' || (t[k+1]==' ' && t[k+2]=='*')) funcptr = 1; } pd++; }
+            else if (c == ')') pd--;
+            else if (c == '{') { if (pd == 0 && bd == 0) top_brace++; bd++; }
+            else if (c == '}') bd--;
+            else if (c == '=' && pd == 0 && bd == 0) top_eq = 1;
+        }
+        if (istypedef) { x->kind = K_TYPE; x->ext = strdup(t); continue; }
+        int tagonly = (has_word(t, "struct") || has_word(t, "union") || has_word(t, "enum"));
+        /* tag declaration without declarator: `struct X;` or `struct X {...};` */
+        if (tagonly) {
+            long e2 = strlen(t); while (e2 > 0 && (t[e2-1] == ';' || t[e2-1] == ' ')) e2--;
+            if (!top_eq && (t[e2-1] == '}' || (e2 > 0 && isid((unsigned char)t[e2-1]) && !strchr(t, '{') && strchr(t, ' ') == strrchr(t, ' ')))) { x->kind = K_TYPE; x->ext = strdup(t); continue; }
+            if (!top_eq && t[e2-1] == '}') { x->kind = K_TYPE; x->ext = strdup(t); continue; }
+        }
+        if (top_paren && !top_eq && !funcptr) { /* prototype */
+            x->kind = K_PROTO; get_name_of_func(x); x->isstatic = has_word(t, "static");
+            continue;
+        }
+        x->kind = K_GVAR; x->isstatic = has_word(t, "static");
+        { /* anonymous struct/union global: give it a tag so other groups can extern it */
+            char *sb = strstr(t, "struct {"); if (!sb) sb = strstr(t, "union {");
+            if (sb) {
+                char *ob = strchr(sb, '{'); long d = 0; char *cb = ob; for (; *cb; cb++) { if (*cb == '{') d++; else if (*cb == '}') { d--; if (d == 0) break; } }
+                char *tail = cb + 1; /* " oc;" or " oc = {...};" */
+                char nm[96]; { char *p = tail; while (*p == ' ') p++; long l = 0; while (isid((unsigned char)p[l])) l++; CPY(nm, sizeof nm, p, l); nm[l] = 0; }
+                fk_str(x->name, sizeof x->name, nm);
+                char kw[8]; SNF(kw, 6 + 1, "%.6s", sb); kw[sb[0] == 's' ? 6 : 5] = 0;
+                char *hd = mystrndup(t, ob - t); strip_word(hd, "static");
+                char *body = mystrndup(ob, cb + 1 - ob);
+                char *o = malloc(strlen(t) * 2 + 200); char *ini = strchr(tail, '=');
+                char tl[64]; SNF(tl, sizeof tl, "fnsa_%s", nm);
+                /* preamble: tagged type + extern decl without initializer */
+                long pdp = 0; (void)pdp;
+                char *tail2 = strdup(tail); { char *e = strchr(tail2, '='); if (e) { e[0] = ';'; e[1] = 0; } }
+                SNF(o, strlen(t) * 2 + 200, "%s %s %s;\nextern %s %s%s", kw, tl, body, kw, tl, tail2);
+                x->ext = o;
+                char *dd = malloc(strlen(t) * 2 + 200); SNF(dd, strlen(t) * 2 + 200, "%s %s%s", kw, tl, tail);
+                x->defn = dd; (void)ini; (void)hd;
+                continue;
+            }
+        }
+        /* variable name: identifier before first top-level '=' or '[' or ';' */
+        long e2 = 0; { long pd2 = 0; for (long k = 0; t[k]; k++) { char c = t[k]; if (c == '(') pd2++; else if (c == ')') pd2--; else if (pd2 == 0 && (c == '=' || c == '[' || c == ';')) { e2 = k; break; } } }
+        if (funcptr) { /* void (*name)(...) */ char *p = strstr(t, "(*"); if (p) { p += 2; while (*p == ' ') p++; long l = 0; while (isid((unsigned char)p[l])) l++; if (l > 95) l = 95; CPY(x->name, sizeof x->name, p, l); x->name[l] = 0; } }
+        else { long q = e2 - 1; while (q >= 0 && t[q] == ' ') q--; long ee = q + 1; while (q >= 0 && isid((unsigned char)t[q])) q--; long l = ee - (q + 1); if (l > 95) l = 95; CPY(x->name, sizeof x->name, t + q + 1, l); x->name[l] = 0; }
+        /* extern form: drop static, drop initializer */
+        char *o = malloc(strlen(t) + 16); fk_str(o, (long)strlen(t) + 16, "extern "); char *c2 = o + 7; fk_str(c2, (long)strlen(t) + 9, t);
+        strip_word(c2, "static");
+        { long pd2 = 0, bd2 = 0; for (long k = 0; c2[k]; k++) { char c = c2[k]; if (c == '(') pd2++; else if (c == ')') pd2--; else if (c == '{') bd2++; else if (c == '}') bd2--; else if (pd2 == 0 && bd2 == 0 && c == '=') { c2[k] = ';'; c2[k+1] = 0; break; } } }
+        x->ext = o;
+        (void)ident_after_type_end;
+    }
+    /* function / proto extern forms: strip static and inline */
+    for (int a = 0; a < nit; a++) {
+        Item *x = &it[a];
+        if (x->kind == K_FUNC || x->kind == K_PROTO) {
+            char *o = malloc(strlen(x->hdr) + 4); fk_str(o, (long)strlen(x->hdr) + 4, x->hdr);
+            strip_word(o, "static"); strip_word(o, "inline"); strip_word(o, "__inline__");
+            long l = strlen(o); while (l > 0 && (o[l-1] == ' ' || o[l-1] == ';')) l--; o[l] = ';'; o[l+1] = 0;
+            x->ext = o;
+        }
+    }
+}
+
+/* ---- identifier -> item index map (names of FUNC/PROTO/GVAR) ---- */
+typedef struct { char name[96]; int idx; } NameE;
+static NameE *names; static int nnames;
+static int cmpn(const void *a, const void *b) { return strcmp(((const NameE *)a)->name, ((const NameE *)b)->name); }
+static int lookup(const char *nm) { NameE k; SNF(k.name, 95 + 1, "%.95s", nm); k.name[95] = 0; NameE *r = bsearch(&k, names, nnames, sizeof(NameE), cmpn); return r ? r->idx : -1; }
+static void add_name(const char *nm, int a) { if (!nm[0]) return; SNF(names[nnames].name, 95 + 1, "%.95s", nm); names[nnames].name[95] = 0; names[nnames].idx = a; nnames++; }
+static void build_names(void) {
+    names = malloc(sizeof(NameE) * (nit * 16 + 16));
+    for (int a = 0; a < nit; a++) {
+        Item *x = &it[a];
+        if (x->kind == K_FUNC || x->kind == K_PROTO) add_name(x->name, a);
+        else if (x->kind == K_GVAR) {
+            const char *t = x->defn ? x->defn : x->hdr; long pd = 0, bd = 0, sd = 0; long segs = 0; char last[96] = ""; int ineq = 0; int first = 1;
+            if (x->defn) { add_name(x->name, a); continue; }
+            for (long k = 0;; k++) {
+                char c = t[k];
+                if (c == '"' || c == '\'') { char q = c; k++; while (t[k] && t[k] != q) { if (t[k] == '\\') k++; k++; } continue; }
+                if (c == '(') pd++; else if (c == ')') pd--; else if (c == '{') bd++; else if (c == '}') bd--; else if (c == '[') sd++; else if (c == ']') sd--;
+                int top = !pd && !bd && !sd;
+                if (top && c == '=') ineq = 1;
+                if (top && !ineq && (isalpha((unsigned char)c) || c == '_')) { long j = k; long l = 0; while (isid((unsigned char)t[j])) { if (l < 95) last[l++] = t[j]; j++; } last[l] = 0; k = j - 1; continue; }
+                if ((top && (c == ',' || c == ';')) || c == 0) { if (!(x->name[0] && first && 0)) add_name(last, a); last[0] = 0; ineq = 0; first = 0; segs++; if (c == 0 || c == ';') break; }
+            }
+            add_name(x->name, a);
+        }
+    }
+    qsort(names, nnames, sizeof(NameE), cmpn);
+}
+/* mark needed items referenced from text [s,e) */
+static void mark_refs(const char *s, long e, char *need) {
+    long i = 0;
+    while (i < e) {
+        char c = s[i];
+        if (c == '"' || c == '\'') { char q = c; i++; while (i < e && s[i] != q) { if (s[i] == '\\') i++; i++; } i++; continue; }
+        if (c == '/' && i + 1 < e && s[i+1] == '*') { i += 2; while (i + 1 < e && !(s[i] == '*' && s[i+1] == '/')) i++; i += 2; continue; }
+        if (c == '/' && i + 1 < e && s[i+1] == '/') { while (i < e && s[i] != '\n') i++; continue; }
+        if (isalpha((unsigned char)c) || c == '_') {
+            long j = i; char nm[96]; long l = 0; while (j < e && isid((unsigned char)s[j])) { if (l < 95) nm[l++] = s[j]; j++; }
+            nm[l] = 0; int ix = lookup(nm); if (ix >= 0) need[ix] = 1; i = j; continue;
+        }
+        i++;
+    }
+}
+
+/* ---- use-pragma trimming: identifier sets ---- */
+typedef struct { char **v; int n, cap; } SSet;
+static void sset_add(SSet *s, const char *id, long l) {
+    if (s->n == s->cap) { s->cap = s->cap ? s->cap * 2 : 1024; s->v = realloc(s->v, s->cap * sizeof(char *)); }
+    char *c = malloc(l + 1); CPY(c, l + 1, id, l); c[l] = 0; s->v[s->n++] = c;
+}
+static void sset_fin(SSet *s) { qsort(s->v, s->n, sizeof(char *), fk_strcmp_p); }
+static int sset_has(const SSet *s, const char *id) { return s->n && bsearch(&id, s->v, s->n, sizeof(char *), fk_strcmp_p) != 0; }
+static void collect_idents(const char *s, long e, SSet *o) {
+    long i = 0;
+    while (i < e) {
+        char c = s[i];
+        if (c == '"' || c == '\'') { char q = c; i++; while (i < e && s[i] != q) { if (s[i] == '\\') i++; i++; } i++; continue; }
+        if (c == '/' && i + 1 < e && s[i+1] == '*') { i += 2; while (i + 1 < e && !(s[i] == '*' && s[i+1] == '/')) i++; i += 2; continue; }
+        if (c == '/' && i + 1 < e && s[i+1] == '/') { while (i < e && s[i] != '\n') i++; continue; }
+        if (isalpha((unsigned char)c) || c == '_') { long j = i; while (j < e && isid((unsigned char)s[j])) j++; sset_add(o, s + i, j - i); i = j; continue; }
+        i++;
+    }
+}
+static char *slurp(const char *p, long *n) {
+    FILE *f = fopen(p, "rb"); if (!f) return 0; fseek(f, 0, SEEK_END); *n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = malloc(*n + 1); if (fread(b, 1, *n, f) != (size_t)*n) { fclose(f); return 0; } b[*n] = 0; fclose(f); return b;
+}
+static int is_kw(const char *w, long l) {
+    static const char *kw[] = {"int","char","long","short","void","unsigned","signed","const","static","struct","union","enum","typedef","extern","return","if","else","for","while","do","switch","case","default","break","continue","goto","sizeof","inline","volatile","register","float","double","auto","restrict","int8_t","int16_t","int32_t","int64_t","uint8_t","uint16_t","uint32_t","uint64_t","size_t","ssize_t","intptr_t","uintptr_t","NULL","errno","environ","pid_t","off_t","time_t","FILE","va_list","bool","true","false",0};
+    for (int i = 0; kw[i]; i++) if ((long)strlen(kw[i]) == l && !strncmp(kw[i], w, l)) return 1;
+    return 0;
+}
+/* identifiers a module file declares at brace depth <= 1, paren depth 0, plus #define names */
+static void module_idents(const char *buf, long n, SSet *o, int nofn) {
+    long i = 0, bd = 0, pd = 0; int bol = 1, st = 0, agg = 0;
+    while (i < n) {
+        char c = buf[i];
+        if (bol && c == '#') {
+            long j = i; while (j < n && buf[j] != '\n') { if (buf[j] == '\\' && j + 1 < n) j++; j++; }
+            if (j - i > 8 && !strncmp(buf + i, "#define", 7)) { long k = i + 7; while (k < j && (buf[k] == ' ' || buf[k] == '\t')) k++; long m = k; while (m < j && isid((unsigned char)buf[m])) m++; if (m > k) sset_add(o, buf + k, m - k); }
+            i = j; continue;
+        }
+        bol = (c == '\n') ? 1 : (bol && (c == ' ' || c == '\t'));
+        if (c == '"' || c == '\'') { char q = c; i++; while (i < n && buf[i] != q) { if (buf[i] == '\\') i++; i++; } i++; continue; }
+        if (c == '/' && i + 1 < n && buf[i+1] == '*') { i += 2; while (i + 1 < n && !(buf[i] == '*' && buf[i+1] == '/')) i++; i += 2; continue; }
+        if (c == '/' && i + 1 < n && buf[i+1] == '/') { while (i < n && buf[i] != '\n') i++; continue; }
+        if (c == '{') bd++; else if (c == '}') bd--; else if (c == '(') pd++; else if (c == ')') pd--; if ((c == ';' && bd == 0 && pd == 0) || (c == '}' && bd == 0)) { st = 0; agg = 0; }
+        if (isalpha((unsigned char)c) || c == '_') { long j = i; while (j < n && isid((unsigned char)buf[j])) j++; if (bd == 0 && ((j - i == 4 && !strncmp(buf + i, "enum", 4)) || (j - i == 6 && !strncmp(buf + i, "struct", 6)) || (j - i == 5 && !strncmp(buf + i, "union", 5)))) agg = 1; if (j - i == 6 && !strncmp(buf + i, "static", 6) && bd == 0) st = 1; else if ((bd == 0 || (bd == 1 && agg)) && pd == 0 && !st && !is_kw(buf + i, j - i)) { long q = j; while (q < n && (buf[q] == 32 || buf[q] == 9)) q++; if (!(nofn && q < n && buf[q] == 40)) sset_add(o, buf + i, j - i); } i = j; bol = 0; continue; }
+        i++;
+    }
+}
+static char *nextline(char **sp, char *start) { char *s = start ? start : *sp; if (!s || !*s) return 0; char *e = strchr(s, 10); if (e) { *e = 0; *sp = e + 1; } else *sp = 0; return s; }
+static const char *srcdir = 0, *rootdir = 0;
+static const char *g_path = "";
+static int resolve_module_raw(const char *from, const char *name, char *out, size_t cap) {
+    char rel[256]; size_t l = 0; for (const char *p = name; *p && l < 250; p++) rel[l++] = *p == '.' ? '/' : *p; rel[l] = 0;
+    { char fd[700]; if (from[0] == 47) SNF(fd, 700, "%s", from); else SNF(fd, 700, "%s/%s", rootdir, from); char *sl = strrchr(fd, 47); if (sl) *sl = 0; SNF(out, cap, "%s/%s.cx", fd, rel); } FILE *f = fopen(out, "rb"); if (f) { fclose(f); return 1; }
+    char path[512]; SNF(path, sizeof path, "%s/cxroot.tsv", rootdir); long n; char *b = slurp(path, &n); if (!b) return 0;
+    long bestl = -1; char bestdir[256] = "";
+    char *sp1; for (char *ln = nextline(&sp1, b); ln; ln = nextline(&sp1, 0)) {
+        if (ln[0] != 'R' || ln[1] != '\t') continue; char *p1 = ln + 2; char *t = strchr(p1, '\t'); if (!t) continue; *t = 0; char *dir = t + 1;
+        long pl2 = strlen(p1); if ((!strncmp(name, p1, pl2)) && (name[pl2] == 0 || name[pl2] == '.') && pl2 > bestl) { bestl = pl2; SNF(bestdir, 255 + 1, "%.255s", dir); bestdir[255] = 0; }
+    }
+    if (bestl < 0) return 0;
+    const char *rest = name + bestl; if (*rest == '.') rest++;
+    char rr[256]; l = 0; for (const char *p = rest; *p && l < 250; p++) rr[l++] = *p == '.' ? '/' : *p; rr[l] = 0;
+    if (rr[0]) SNF(out, cap, "%s/%s/%s.cx", rootdir, bestdir, rr); else SNF(out, cap, "%s/%s.cx", rootdir, bestdir);
+    f = fopen(out, "rb"); if (f) { fclose(f); return 1; } return 0;
+}
+/* per-run memo of module resolution (the answer cannot change inside one split) */
+typedef struct { char *name; char *out; int rc; } RMe;
+static RMe *rme; static int nrme, caprme;
+static int resolve_module(const char *from, const char *name, char *out, size_t cap) {
+    char mk[900]; { char fd[700]; SNF(fd, 700, "%s", from); char *sl = strrchr(fd, 47); if (sl) *sl = 0; else fd[0] = 0; SNF(mk, 900, "%s|%s", fd, name); }
+    for (int i = 0; i < nrme; i++) if (!strcmp(rme[i].name, mk)) { if (rme[i].rc) SNF(out, cap, "%s", rme[i].out); return rme[i].rc; }
+    int rc = resolve_module_raw(from, name, out, cap);
+    if (nrme == caprme) { caprme = caprme ? caprme * 2 : 256; rme = realloc(rme, caprme * sizeof(RMe)); }
+    rme[nrme].name = strdup(mk); rme[nrme].out = strdup(rc ? out : ""); rme[nrme].rc = rc; nrme++; return rc;
+}
+static char *visited[16384]; static int nvis;
+/* ---- persistent split cache: distinct-identifier sets of functions (key = sha256 of the function text) and of module files (key = sha256 of the
+   file content, one set per nofn variant).  File format: V<TAB>toolsha, then K<TAB>sha<TAB>payload<TAB>sha256(payload).  Whole cache is ignored when the
+   tool's own source sha differs, every entry is verified against its payload sha on load.  Nothing is trusted by name, path or mtime. ---- */
+static const char *g_cachefile; static char g_toolsha[65]; static int g_cache_hits, g_cache_miss;
+typedef struct { char kind; char sha[65]; char *payload; int touched; } CEnt;
+static CEnt *cents; static int ncents, capcents;
+static CEnt *cache_get(char kind, const char *sha) { for (int i = 0; i < ncents; i++) if (cents[i].kind == kind && !strcmp(cents[i].sha, sha)) { cents[i].touched = 1; g_cache_hits++; return &cents[i]; } return 0; }
+static CEnt *cache_put(char kind, const char *sha, const char *payload) {
+    if (ncents == capcents) { capcents = capcents ? capcents * 2 : 1024; cents = realloc(cents, capcents * sizeof(CEnt)); }
+    CEnt *c = &cents[ncents++]; c->kind = kind; SNF(c->sha, 65, "%s", sha); c->payload = strdup(payload); c->touched = 1; g_cache_miss++; return c;
+}
+static void cache_load(void) {
+    if (!g_cachefile) return; FILE *f = fopen(g_cachefile, "rb"); if (!f) return; fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = malloc(n + 1); if (fread(b, 1, n, f) != (size_t)n) { fclose(f); return; } b[n] = 0; fclose(f);
+    char *sp; char *ln = nextline(&sp, b); if (!ln || strncmp(ln, "V\t", 2) || strcmp(ln + 2, g_toolsha)) return;
+    for (ln = nextline(&sp, 0); ln; ln = nextline(&sp, 0)) {
+        char *t1 = strchr(ln, '\t'); if (!t1) continue; char *t2 = strchr(t1 + 1, '\t'); if (!t2) continue; char *t3 = strchr(t2 + 1, '\t'); if (!t3) continue;
+        *t1 = 0; *t2 = 0; *t3 = 0; char hx[65]; sy_sha256_hex(t2 + 1, strlen(t2 + 1), hx); if (strcmp(hx, t3 + 1) || strlen(t1 + 1) != 64) continue;
+        if (ncents == capcents) { capcents = capcents ? capcents * 2 : 1024; cents = realloc(cents, capcents * sizeof(CEnt)); }
+        CEnt *c = &cents[ncents++]; c->kind = ln[0]; SNF(c->sha, 65, "%s", t1 + 1); c->payload = strdup(t2 + 1); c->touched = 0;
+    }
+}
+static void cache_save(void) {
+    if (!g_cachefile) return; char tmpn[800]; SNF(tmpn, sizeof tmpn, "%s.tmp", g_cachefile); FILE *f = fopen(tmpn, "wb"); if (!f) return;
+    fprintf(f, "V\t%s\n", g_toolsha);
+    for (int i = 0; i < ncents; i++) if (cents[i].touched) { char hx[65]; sy_sha256_hex(cents[i].payload, strlen(cents[i].payload), hx); fprintf(f, "%c\t%s\t%s\t%s\n", cents[i].kind, cents[i].sha, cents[i].payload, hx); }
+    fclose(f); rename(tmpn, g_cachefile);
+}
+static int cmp_pstr(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+/* distinct sorted identifiers of text [s,e) as an SSet (cache kind 'F' or module kinds '0'/'1' use the explicit builders below) */
+static void ssp_parse(const char *payload, SSet *o) { char *p = strdup(payload); while (*p) { char *e = strchr(p, ' '); if (e) *e = 0; if (*p) sset_add(o, p, strlen(p)); if (!e) break; p = e + 1; } }
+static char *ssp_join(SSet *s) { long cap = 16; for (int i = 0; i < s->n; i++) cap += strlen(s->v[i]) + 1; char *o = malloc(cap); long l = 0; o[0] = 0; for (int i = 0; i < s->n; i++) { if (i && !strcmp(s->v[i], s->v[i - 1])) continue; l += SNF(o + l, cap - l, "%s ", s->v[i]); } return o; }
+/* per-file memo: content, sha, resolved use list, identifier sets (module_idents scanned once per file and nofn variant) */
+static int has_linetok(const char *s, long n);
+typedef struct { char *path; char hex[65]; int ok; char *buf; long n; char **ul; int nul; SSet s0, s1; int has0, has1; int unres; int linetok; } FC;
+static FC **fcs; static int nfc, capfc;
+/* an angle include is part of the closure only when the tree carries it (include/NAME); then it is hashed and scanned like
+   a quoted one.  Any other angle include stays an unresolved dependency. */
+static int angle_include(const char *ln, FC *f) {
+    const char *a = strchr(ln, '<'), *b = a ? strchr(a + 1, '>') : 0; if (!a || !b || b - a > 200) return 0;
+    char ip[900]; SNF(ip, 900, "%s/include/%.*s", rootdir, (int)(b - a - 1), a + 1);
+    FILE *tf = fopen(ip, "rb"); if (!tf) return 0; fclose(tf);
+    f->ul = realloc(f->ul, (f->nul + 1) * sizeof(char *)); f->ul[f->nul++] = strdup(ip); return 1;
+}
+static FC *fc_get(const char *path) {
+    for (int i = 0; i < nfc; i++) if (!strcmp(fcs[i]->path, path)) return fcs[i];
+    if (nfc == capfc) { capfc = capfc ? capfc * 2 : 256; fcs = realloc(fcs, capfc * sizeof(FC *)); }
+    FC *f = malloc(sizeof(FC)); fcs[nfc++] = f; memset(f, 0, sizeof *f); f->path = strdup(path);
+    f->buf = slurp(path, &f->n); if (!f->buf) { fk_str(f->hex, sizeof f->hex, "missing"); return f; }
+    f->ok = 1; sy_sha256_hex(f->buf, f->n, f->hex); f->linetok = has_linetok(f->buf, f->n);
+    char *cp = strdup(f->buf); char *sp2; for (char *ln = nextline(&sp2, cp); ln; ln = nextline(&sp2, 0)) {
+        if (!strncmp(ln, "#include", 8)) { char *q1 = strchr(ln, 34); char *q2 = q1 ? strchr(q1 + 1, 34) : 0; char ip[700]; if (q1 && q2) { *q2 = 0; char fd[700]; SNF(fd, 700, "%s", path); char *sl = strrchr(fd, 47); if (sl) *sl = 0; SNF(ip, 700, "%s/%s", fd, q1 + 1); FILE *tf = fopen(ip, "rb"); if (tf) { fclose(tf); f->ul = realloc(f->ul, (f->nul + 1) * sizeof(char *)); f->ul[f->nul++] = strdup(ip); } else f->unres = 1; } else if (!angle_include(ln, f)) f->unres = 1; continue; }
+        if (strncmp(ln, "#pragma", 7)) continue; char *u = strstr(ln, " use "); if (!u) continue;
+        char *nm = u + 5; while (*nm == ' ') nm++; char name[200]; long k = 0; while (nm[k] && nm[k] != ' ' && nm[k] != ':' && nm[k] != '\r' && k < 199) { name[k] = nm[k]; k++; } name[k] = 0;
+        char p2[600]; if (resolve_module(path, name, p2, sizeof p2)) { f->ul = realloc(f->ul, (f->nul + 1) * sizeof(char *)); f->ul[f->nul++] = strdup(p2); } else f->unres = 1;
+    }
+    /* cp is deliberately not freed: free() of a strdup copy of a 478 KB file crashed in this runtime (see REPORT.md) */ return f;
+}
+static void sset_push_all(SSet *o, const SSet *s) { for (int i = 0; i < s->n; i++) { if (o->n == o->cap) { o->cap = o->cap ? o->cap * 2 : 1024; o->v = realloc(o->v, o->cap * sizeof(char *)); } o->v[o->n++] = s->v[i]; } }
+static void add_module_rec(const char *path, SSet *o, int nofn) {
+    for (int q = 0; q < nvis; q++) if (!strcmp(visited[q], path)) return;
+    if (nvis < 16384) visited[nvis++] = strdup(path); else return;
+    FC *f = fc_get(path); if (!f->ok) return;
+    if (nofn) { if (!f->has1) { CEnt *c = cache_get('1', f->hex); if (c) ssp_parse(c->payload, &f->s1); else { module_idents(f->buf, f->n, &f->s1, 1); sset_fin(&f->s1); char *pj = ssp_join(&f->s1); cache_put('1', f->hex, pj); } f->has1 = 1; } sset_push_all(o, &f->s1); }
+    else { if (!f->has0) { CEnt *c = cache_get('0', f->hex); if (c) ssp_parse(c->payload, &f->s0); else { module_idents(f->buf, f->n, &f->s0, 0); sset_fin(&f->s0); char *pj = ssp_join(&f->s0); cache_put('0', f->hex, pj); } f->has0 = 1; } sset_push_all(o, &f->s0); }
+    /* follow this module's own use pragmas (transitive types/enums/macros) */
+    for (int i = 0; i < f->nul; i++) add_module_rec(f->ul[i], o, 1);
+}
+/* per-PP-item module set (NULL for non-use) */
+static SSet *modset; static int *modok;
+static void load_modsets(void) {
+    modset = calloc(nit, sizeof(SSet)); modok = calloc(nit, sizeof(int));
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_PP) {
+        const char *t = S + it[a].s; long l = it[a].e - it[a].s; char line[512]; if (l > 500) continue; CPY(line, sizeof line, t, l); line[l] = 0;
+        char *u = strstr(line, " use "); if (!u || strncmp(line, "#pragma", 7)) continue;
+        char *nm = u + 5; while (*nm == ' ') nm++; char name[200]; long k = 0; while (nm[k] && nm[k] != ' ' && nm[k] != ':' && k < 199) { name[k] = nm[k]; k++; } name[k] = 0;
+        if (strstr(nm, "::")) continue; /* symbol-level import: keep always */
+        char path[600]; if (!resolve_module(g_path, name, path, sizeof path)) continue;
+        long n; char *b = slurp(path, &n); if (!b) continue;
+        nvis = 0; add_module_rec(path, &modset[a], 0); sset_fin(&modset[a]); modok[a] = 1;
+    }
+}
+
+/* ================= v0.1.20 grouping unit (fnsplit20) =================
+   Persistent assignment: table NAME<TAB>CELL<TAB>BYTES (sorted by name). Existing names never move; new names go to the lightest
+   cell; deleted names drop. Units: D (data, all global definitions in source order), C<n> (one cell), S<m> (super = NCELL/NSUP cells).
+   Cold build compiles D + S units (few big objects); an edit compiles only the cell(s) whose key changed (a super is split into
+   its cells on first touch). Keys are sha256 over unit text plus the closure hash of every kept use module; the builder adds the
+   product identity. Static data/functions are promoted to global (static blanked in place, column-exact), reserved-name clash
+   and every unsupported construct refuse with rc 3 (caller falls back to the whole compile). */
+#define MAXCELL 256
+static int NCELL = 32, NSUP = 8;
+
+static long *lnoff; static long nln;
+static int nref;
+static void build_lines(void) { lnoff = malloc((N + 2) * sizeof(long)); nln = 0; lnoff[nln++] = 0; for (long i = 0; i < N; i++) if (S[i] == '\n') lnoff[nln++] = i + 1; }
+static long line_of(long off) { long lo = 0, hi = nln - 1; while (lo < hi) { long m = (lo + hi + 1) / 2; if (lnoff[m] <= off) lo = m; else hi = m - 1; } return lo + 1; }
+static void refuse(const char *kind, const char *name, long off) { printf("REFUSE %s %s line=%ld\n", kind, name, off >= 0 ? line_of(off) : 0L); nref++; }
+
+typedef struct { char *name; int cell; long bytes; } TRow;
+static TRow *trow; static int ntrow;
+static int cmp_trow(const void *a, const void *b) { return strcmp(((const TRow *)a)->name, ((const TRow *)b)->name); }
+static int tfind(const char *nm) { int lo = 0, hi = ntrow - 1; while (lo <= hi) { int m = (lo + hi) / 2; int c = strcmp(nm, trow[m].name); if (!c) return m; if (c < 0) hi = m - 1; else lo = m + 1; } return -1; }
+static void load_table(const char *p) {
+    long n; char *b = slurp(p, &n); if (!b) return;
+    trow = calloc(n / 2 + 16, sizeof(TRow));
+    char *sp; for (char *ln = nextline(&sp, b); ln; ln = nextline(&sp, 0)) {
+        if (ln[0] == '#') continue; char *t1 = strchr(ln, '\t'); if (!t1) continue; *t1 = 0; char *t2 = strchr(t1 + 1, '\t'); if (t2) *t2 = 0;
+        trow[ntrow].name = strdup(ln); trow[ntrow].cell = atoi(t1 + 1); trow[ntrow].bytes = t2 ? atol(t2 + 1) : 0; ntrow++;
+    }
+    qsort(trow, ntrow, sizeof(TRow), cmp_trow);
+}
+static long cellb[MAXCELL];
+static void assign(void) {
+    long fbytes = 0;
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC) fbytes += it[a].e - it[a].s;
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC) {
+        Item *x = &it[a]; x->group = -1; int r = tfind(x->name);
+        if (r >= 0 && trow[r].cell >= 0 && trow[r].cell < NCELL) { x->group = trow[r].cell; cellb[x->group] += x->e - x->s; }
+    }
+    if (ntrow == 0) {
+        /* initial table: largest function first into the lightest cell (balanced by bytes, ties by lowest cell / source order) */
+        int *ix = malloc(sizeof(int) * (nit + 1)); int n = 0;
+        for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC) ix[n++] = a;
+        for (int i = 1; i < n; i++) { int v = ix[i]; long lv = it[v].e - it[v].s; int j = i - 1; while (j >= 0 && (it[ix[j]].e - it[ix[j]].s < lv)) { ix[j + 1] = ix[j]; j--; } ix[j + 1] = v; }
+        for (int i = 0; i < n; i++) { int best = 0; for (int c = 1; c < NCELL; c++) if (cellb[c] < cellb[best]) best = c; it[ix[i]].group = best; cellb[best] += it[ix[i]].e - it[ix[i]].s; }
+        free(ix); (void)fbytes;
+    } else {
+        for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC && it[a].group < 0) {
+            int best = 0; for (int c = 1; c < NCELL; c++) if (cellb[c] < cellb[best]) best = c;
+            it[a].group = best; cellb[best] += it[a].e - it[a].s;
+        }
+    }
+}
+static int cmp_idx_name(const void *a, const void *b) { return strcmp(it[*(const int *)a].name, it[*(const int *)b].name); }
+static int write_table(const char *path) {
+    int *ix = malloc(sizeof(int) * (nit + 1)); int n = 0;
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC) ix[n++] = a;
+    qsort(ix, n, sizeof(int), cmp_idx_name);
+    FILE *f = fopen(path, "wb"); if (!f) return -1;
+    for (int k = 0; k < n; k++) fprintf(f, "%s\t%d\t%ld\n", it[ix[k]].name, it[ix[k]].group, it[ix[k]].e - it[ix[k]].s);
+    fclose(f); return 0;
+}
+
+/* ---- reserved names (global symbols defined elsewhere in the link) ---- */
+static SSet resv;
+/* ---- reserved names straight from relocatable-object symbol tables (ELF64 little endian): defined GLOBAL/WEAK symbols of OBJ.  Returns count or -1 (unreadable/not ELF64). ---- */
+static int elf_defined_globals(const char *path, SSet *out) {
+    long n; char *b = slurp(path, &n); if (!b || n < 64 || memcmp(b, "\177ELF", 4) || b[4] != 2 || b[5] != 1) return -1;
+    unsigned long long shoff; unsigned short shentsize, shnum; memcpy(&shoff, b + 40, 8); memcpy(&shentsize, b + 58, 2); memcpy(&shnum, b + 60, 2);
+    if (!shoff || shentsize < 64 || shoff + (unsigned long long)shnum * shentsize > (unsigned long long)n) return -1;
+    int cnt = 0;
+    for (int i = 0; i < shnum; i++) {
+        char *sh = b + shoff + (unsigned long long)i * shentsize; unsigned int type; memcpy(&type, sh + 4, 4); if (type != 2) continue; /* SHT_SYMTAB */
+        unsigned long long off, size, entsz; unsigned int link; memcpy(&off, sh + 24, 8); memcpy(&size, sh + 32, 8); memcpy(&link, sh + 40, 4); memcpy(&entsz, sh + 56, 8);
+        if (entsz < 24 || off + size > (unsigned long long)n || link >= shnum) return -1;
+        char *ss = b + shoff + (unsigned long long)link * shentsize; unsigned long long soff, ssz; memcpy(&soff, ss + 24, 8); memcpy(&ssz, ss + 32, 8); if (soff + ssz > (unsigned long long)n) return -1;
+        for (unsigned long long k = 1; k < size / entsz; k++) {
+            char *sy = b + off + k * entsz; unsigned int nm; unsigned char info; unsigned short shndx; memcpy(&nm, sy, 4); info = (unsigned char)sy[4]; memcpy(&shndx, sy + 6, 2);
+            int bind = info >> 4; if ((bind != 1 && bind != 2) || shndx == 0 || nm >= ssz) continue;
+            const char *s = b + soff + nm; size_t l = 0; while (nm + l < ssz && s[l]) l++; if (l) { sset_add(out, s, l); cnt++; }
+        }
+    }
+    return cnt;
+}
+static const char *g_resobjs;
+static void load_reserved_objs(const char *list) { /* space separated object paths */
+    if (!list || !list[0]) return; char *c = strdup(list), *w = c;
+    while (*w) { while (*w == ' ') w++; if (!*w) break; char *e = w; while (*e && *e != ' ') e++; char sv = *e; *e = 0; if (elf_defined_globals(w, &resv) < 0) { printf("REFUSE reserved-object-unreadable %s line=0\n", w); nref++; } *e = sv; w = e; }
+    sset_fin(&resv); free(c);
+}
+static void load_reserved(const char *p) {
+    if (!p || !strcmp(p, "-")) return; long n; char *b = slurp(p, &n); if (!b) { printf("REFUSE reserved-unreadable %s line=0\n", p); nref++; return; }
+    char *sp; for (char *ln = nextline(&sp, b); ln; ln = nextline(&sp, 0)) if (ln[0]) sset_add(&resv, ln, strlen(ln));
+    sset_fin(&resv);
+}
+
+/* ---- closure hash of the use pragmas ---- */
+static char **uhash;
+static int cmp_cp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static char *cvis[16384]; static int ncvis; static int g_closure_linetok, g_closure_unres;
+static void collect_closure(const char *path) {
+    for (int q = 0; q < ncvis; q++) if (!strcmp(cvis[q], path)) return;
+    if (ncvis >= 16384) return; cvis[ncvis++] = strdup(path);
+    FC *f = fc_get(path); for (int i = 0; i < f->nul; i++) collect_closure(f->ul[i]);
+}
+static void collect_closure_pub(const char *p) { for (int q = 0; q < ncvis; q++) free(cvis[q]); ncvis = 0; collect_closure(p); qsort(cvis, ncvis, sizeof(char *), cmp_cp); }
+static char *hash_closure_of(const char *path) { /* sha256 over sorted "path sha(content)" of path and its use closure; own visited list (independent of the module-set walk) */
+    for (int q = 0; q < ncvis; q++) free(cvis[q]); ncvis = 0; collect_closure(path);
+    qsort(cvis, ncvis, sizeof(char *), cmp_cp);
+    long cap = 16; for (int q = 0; q < ncvis; q++) cap += (long)strlen(cvis[q]) + 80; char *acc = malloc(cap); long al = 0;
+    for (int q = 0; q < ncvis; q++) { FC *f = fc_get(cvis[q]); if (f->linetok) g_closure_linetok = 1; if (f->unres || !f->ok) g_closure_unres = 1; al += SNF(acc + al, cap - al, "%s %s\n", cvis[q], f->hex); }
+    char *r = malloc(65); sy_sha256_hex(acc, al, r); free(acc); return r;
+}
+static int g_own_line;
+static int has_ident(const char *s, long n, const char *w) { long l = (long)strlen(w); for (long i = 0; i + l <= n; i++) if (s[i] == w[0] && !strncmp(s + i, w, l)) return 1; return 0; }
+/* Constructor / destructor definitions (comments and literals skipped).  Split objects are linked in unit order, not in use order, so the
+   relative order of two constructors (or two destructors) cannot be kept: more than one of either kind refuses the split. */
+static void count_cdtor(const char *s, long n, int *nc, int *nd) {
+    for (long i = 0; i < n;) {
+        char c = s[i];
+        if (c == '"' || c == '\'') { i++; while (i < n && s[i] != c) { if (s[i] == '\\') i++; i++; } i++; continue; }
+        if (c == '/' && i + 1 < n && s[i+1] == '*') { i += 2; while (i + 1 < n && !(s[i] == '*' && s[i+1] == '/')) i++; i += 2; continue; }
+        if (c == '/' && i + 1 < n && s[i+1] == '/') { while (i < n && s[i] != '\n') i++; continue; }
+        if (!isid((unsigned char)c)) { i++; continue; }
+        long j = i; while (j < n && isid((unsigned char)s[j])) j++;
+        if (j - i == 13 && !strncmp(s + i, "__attribute__", 13)) {
+            int depth = 0; long k = j;
+            while (k < n) {
+                if (s[k] == '(') { depth++; k++; continue; }
+                if (s[k] == ')') { k++; if (--depth <= 0) break; continue; }
+                if (!isid((unsigned char)s[k])) { k++; continue; }
+                long m = k; while (m < n && isid((unsigned char)s[m])) m++;
+                if ((m - k == 11 && !strncmp(s + k, "constructor", 11)) || (m - k == 15 && !strncmp(s + k, "__constructor__", 15))) (*nc)++;
+                if ((m - k == 10 && !strncmp(s + k, "destructor", 10)) || (m - k == 14 && !strncmp(s + k, "__destructor__", 14))) (*nd)++;
+                k = m;
+            }
+            i = k; continue;
+        }
+        i = j;
+    }
+}
+static int has_own_line_directive(void) {
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_PP) {
+        const char *t = S + it[a].s, *e = S + it[a].e;
+        while (t < e && (*t == ' ' || *t == '\t' || *t == '\n')) t++;
+        if (t >= e || *t != '#') continue;
+        t++; while (t < e && (*t == ' ' || *t == '\t')) t++;
+        if (e - t > 4 && !strncmp(t, "line", 4) && !isid((unsigned char)t[4])) return 1;
+    }
+    return 0;
+}
+static void load_uhash(void) {
+    uhash = calloc(nit + 1, sizeof(char *));
+    static char seen[1024][65]; int nseen = 0, nc = 0, nd = 0; g_own_line = has_own_line_directive();
+    int closure_ln = has_ident(S, N, "__LINE__") || has_ident(S, N, "__FILE__");
+    count_cdtor(S, N, &nc, &nd);
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_PP) {
+        const char *t = S + it[a].s; long l = it[a].e - it[a].s; char line[512]; if (l > 500) continue; CPY(line, sizeof line, t, l); line[l] = 0;
+        char *u = strstr(line, " use "); if (!u || strncmp(line, "#pragma", 7)) continue;
+        char *nm = u + 5; while (*nm == ' ') nm++; char name[200]; long k = 0; while (nm[k] && nm[k] != ' ' && nm[k] != ':' && k < 199) { name[k] = nm[k]; k++; } name[k] = 0;
+        char path[600]; if (!resolve_module(g_path, name, path, sizeof path)) { refuse("unresolved-use", name, it[a].s); continue; }
+        uhash[a] = hash_closure_of(path);
+        if (g_closure_unres) { refuse("unresolved-closure-dependency", name, it[a].s); g_closure_unres = 0; }
+        for (int q = 0; q < ncvis; q++) {
+            FC *f = fc_get(cvis[q]); if (!f->ok) continue;
+            int dup = 0; for (int r = 0; r < nseen; r++) if (!strcmp(seen[r], f->hex)) dup = 1; if (dup) continue;
+            if (nseen == 1024) { refuse("too-many-closure-files", name, it[a].s); break; }
+            memcpy(seen[nseen++], f->hex, 65);
+            if (has_ident(f->buf, f->n, "__LINE__") || has_ident(f->buf, f->n, "__FILE__")) closure_ln = 1;
+            /* include/sys/_environ.h: its constructor returns when the environment is already filled, so its order does not matter */
+            long pl = (long)strlen(f->path); if (pl >= 22 && !strcmp(f->path + pl - 22, "include/sys/_environ.h")) continue;
+            count_cdtor(f->buf, f->n, &nc, &nd);
+        }
+    }
+    if (nc > 1 || nd > 1) refuse("constructor-order", nc > 1 ? "constructor" : "destructor", -1);
+    /* the splitter writes its own #line directives, which would override the source's: __LINE__/__FILE__ could then differ from the whole compile */
+    if (g_own_line && closure_ln) refuse("line-directive-with-line-macro", "#line", -1);
+}
+
+/* ---- refusal scan ---- */
+/* ---- declared-before-use pass: the split hoists prototypes, types and data into a preamble, so a use that precedes its declaration in the original order would be accepted by the split and rejected by the whole compile.  Refuse such sources (the caller then compiles whole).  Identifiers shadowed by locals or parameters can give a false refusal; that is the safe direction. ---- */
+static SSet *item_ids(int a);
+typedef struct { char name[96]; int idx; } DE;
+static DE *dtab; static int ndt, capdt;
+static void dt_add(const char *nm, long l, int a) { if (l <= 0 || l > 95) return; if (ndt == capdt) { capdt = capdt ? capdt * 2 : 1024; dtab = realloc(dtab, capdt * sizeof(DE)); } CPY(dtab[ndt].name, sizeof dtab[ndt].name, nm, l); dtab[ndt].name[l] = 0; dtab[ndt].idx = a; ndt++; }
+static int cmpde(const void *a, const void *b) { int c = strcmp(((const DE *)a)->name, ((const DE *)b)->name); return c ? c : ((const DE *)a)->idx - ((const DE *)b)->idx; }
+static int dt_first(const char *nm) { DE k; SNF(k.name, 95 + 1, "%.95s", nm); k.name[95] = 0; k.idx = -1; int lo = 0, hi = ndt - 1, r = -1; while (lo <= hi) { int mid = (lo + hi) / 2; int c = strcmp(k.name, dtab[mid].name); if (c <= 0) { if (!c) r = mid; hi = mid - 1; } else lo = mid + 1; } return r < 0 ? -1 : dtab[r].idx; }
+static void scan_order(void) {
+    ndt = 0;
+    for (int a = 0; a < nit; a++) {
+        Item *x = &it[a]; const char *t = S + x->s; long l = x->e - x->s;
+        if ((x->kind == K_FUNC || x->kind == K_PROTO || x->kind == K_GVAR) && x->name[0]) dt_add(x->name, (long)strlen(x->name), a);
+        if (x->kind == K_GVAR && !x->name[0]) continue;
+        if (x->kind == K_PP) { long i = 0; while (i < l && (t[i] == ' ' || t[i] == '\t')) i++; if (i < l && t[i] == '#') { i++; while (i < l && (t[i] == ' ' || t[i] == '\t')) i++; if (l - i > 6 && !strncmp(t + i, "define", 6)) { i += 6; while (i < l && (t[i] == ' ' || t[i] == '\t')) i++; long j = i; while (j < l && isid((unsigned char)t[j])) j++; dt_add(t + i, j - i, a); } } }
+        if (x->kind == K_TYPE) {
+            long depth = 0; int isenum = 0; long lastid = 0, lastlen = 0; long i = 0; int expect_enumerator = 0;
+            while (i < l) {
+                char c = t[i]; if (c == '"' || c == '\'') { char q = c; i++; while (i < l && t[i] != q) { if (t[i] == '\\') i++; i++; } i++; continue; }
+                if (c == '{') { depth++; if (isenum && depth == 1) expect_enumerator = 1; i++; continue; } if (c == '}') { depth--; i++; continue; }
+                if (c == ',' && isenum && depth == 1) { expect_enumerator = 1; i++; continue; }
+                if (isalpha((unsigned char)c) || c == '_') { long j = i; while (j < l && isid((unsigned char)t[j])) j++; long wl = j - i;
+                    if (wl == 4 && !strncmp(t + i, "enum", 4) && depth == 0) isenum = 1;
+                    if (depth == 0 && ((wl == 6 && !strncmp(t + i, "struct", 6)) || (wl == 5 && !strncmp(t + i, "union", 5)) || (wl == 4 && !strncmp(t + i, "enum", 4)))) { long k = j; while (k < l && (t[k] == ' ' || t[k] == '\n' || t[k] == '\t')) k++; long e2 = k; while (e2 < l && isid((unsigned char)t[e2])) e2++; if (e2 > k) dt_add(t + k, e2 - k, a); }
+                    if (isenum && depth == 1 && expect_enumerator) { dt_add(t + i, wl, a); expect_enumerator = 0; }
+                    if (depth == 0) { lastid = i; lastlen = wl; }
+                    i = j; continue; }
+                i++;
+            }
+            if (lastlen > 0 && l > 8 && !strncmp(t, "typedef", 7)) dt_add(t + lastid, lastlen, a);
+        }
+    }
+    qsort(dtab, ndt, sizeof(DE), cmpde);
+    for (int a = 0; a < nit; a++) {
+        Item *x = &it[a]; if (x->kind != K_FUNC && x->kind != K_GVAR) continue; SSet *ss = item_ids(a); char seen[96] = "";
+        for (int q = 0; q < ss->n; q++) { int f = dt_first(ss->v[q]); if (f > a) { if (strcmp(seen, ss->v[q])) { refuse("declared-after-use", ss->v[q], x->s); SNF(seen, 96, "%s", ss->v[q]); } } }
+    }
+}
+static void scan_refusals(void) {
+    scan_order();
+    int cdepth = 0;
+    for (int a = 0; a < nit; a++) {
+        Item *x = &it[a];
+        if (x->kind == K_PP) {
+            const char *t = S + x->s; long l = x->e - x->s;
+            char head[64]; long hl = l < 63 ? l : 63; CPY(head, sizeof head, t, hl); head[hl] = 0;
+            if (!strncmp(head, "#if", 3)) cdepth++; else if (!strncmp(head, "#endif", 6)) { if (cdepth > 0) cdepth--; }
+            if (!strncmp(head, "#pragma", 7) && (strstr(head, " module") != 0)) refuse("module-pragma", "pragma", x->s);
+            continue;
+        }
+        if (x->kind == K_OTHER) { char nm[32]; long l = x->e - x->s; if (l > 30) l = 30; CPY(nm, sizeof nm, S + x->s, l); nm[l] = 0; for (int k = 0; nm[k]; k++) if (nm[k] == ' ' || nm[k] == '\n') nm[k] = '_'; if (nm[0] == ';' && l == 1) continue; refuse("unplaced-toplevel", nm, x->s); continue; }
+        if (x->kind == K_FUNC || x->kind == K_GVAR) {
+            if (cdepth > 0) refuse("conditional-pp-spans-definition", x->name, x->s);
+            const char *h = x->hdr;
+            if (has_word(h, "__attribute__") || has_word(h, "asm") || has_word(h, "__asm__")) { if (x->kind == K_GVAR || has_word(h, "__attribute__")) refuse("attribute-or-asm-on-definition", x->name, x->s); }
+            if (x->kind == K_GVAR) {
+                if (has_word(h, "__thread") || has_word(h, "_Thread_local") || has_word(h, "_Alignas")) refuse("thread-local-or-aligned-global", x->name, x->s);
+                long eq = 0; for (long k = 0; h[k]; k++) if (h[k] == '=') { eq = k; break; }
+                int star = 0, br = 0; for (long k = 0; h[k] && (eq == 0 || k < eq); k++) { if (h[k] == '*') star = 1; if (h[k] == '[') br = 1; }
+                if (has_word(h, "const") && eq && !star && !br) refuse("const-scalar-constant-expression", x->name, x->s);
+                if (!x->name[0]) refuse("global-name-unparsed", "?", x->s);
+            }
+            if (x->isstatic && x->name[0] && resv.n && sset_has(&resv, x->name)) refuse("promoted-name-clash", x->name, x->s);
+        }
+    }
+    /* duplicate definitions */
+    int *ix = malloc(sizeof(int) * (nit + 1)); int n = 0;
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC) ix[n++] = a;
+    qsort(ix, n, sizeof(int), cmp_idx_name);
+    for (int k = 1; k < n; k++) if (!strcmp(it[ix[k]].name, it[ix[k - 1]].name)) refuse("duplicate-definition", it[ix[k]].name, it[ix[k]].s);
+    free(ix);
+    if (cdepth != 0) refuse("unbalanced-conditional", "pp", -1);
+}
+
+/* ---- emission ---- */
+static char *ob; static long on, ocap;
+static void oput(const char *s, long l) { if (on + l + 1 > ocap) { ocap = (on + l + 1) * 2; ob = realloc(ob, ocap); } CPY(ob + on, ocap - on, s, l); on += l; ob[on] = 0; }
+static void oputs(const char *s) { oput(s, strlen(s)); }
+static void oline(long off) { char b[700]; SNF(b, sizeof b, "#line %ld \"%s\"\n", line_of(off), g_path); oputs(b); }
+static void blank_word_in(char *s, long e, const char *w) {
+    long wl = strlen(w); long i = 0;
+    while (i + wl <= e) { if (!strncmp(s + i, w, wl) && (i == 0 || !isid((unsigned char)s[i - 1])) && !isid((unsigned char)s[i + wl])) { memset(s + i, ' ', wl); i += wl; } else i++; }
+}
+/* ---- per-identifier use-module masks (computed once; emit asks which use pragmas a unit's identifiers touch) ---- */
+typedef struct { char *id; unsigned long m; } IdM;
+static IdM *idm; static int nidm; static int *usebit; static unsigned long *msrc, *mext; static char *msrc_ok, *mext_ok;
+static int keptuse[4096]; static int nkept;
+static int cmp_idm(const void *a, const void *b) { return strcmp(((const IdM *)a)->id, ((const IdM *)b)->id); }
+static void build_idm(void) {
+    usebit = malloc(sizeof(int) * (nit + 1)); int nb = 0; long tot = 0;
+    for (int a = 0; a < nit; a++) { usebit[a] = -1; if (it[a].kind == K_PP && modok[a]) { usebit[a] = nb < 63 ? nb++ : 63; tot += modset[a].n; } }
+    idm = malloc(sizeof(IdM) * (tot + 1)); nidm = 0;
+    for (int a = 0; a < nit; a++) if (usebit[a] >= 0) for (int q = 0; q < modset[a].n; q++) { idm[nidm].id = modset[a].v[q]; idm[nidm].m = 1UL << usebit[a]; nidm++; }
+    qsort(idm, nidm, sizeof(IdM), cmp_idm);
+    int w = 0; for (int i = 0; i < nidm; i++) { if (w && !strcmp(idm[w - 1].id, idm[i].id)) idm[w - 1].m |= idm[i].m; else idm[w++] = idm[i]; } nidm = w;
+    msrc = calloc(nit + 1, sizeof(unsigned long)); mext = calloc(nit + 1, sizeof(unsigned long)); msrc_ok = calloc(nit + 1, 1); mext_ok = calloc(nit + 1, 1);
+}
+static unsigned long tok_mask(const char *s, long e) {
+    unsigned long m = 0; long i = 0;
+    while (i < e) {
+        char c = s[i];
+        if (c == '"' || c == '\'') { char q = c; i++; while (i < e && s[i] != q) { if (s[i] == '\\') i++; i++; } i++; continue; }
+        if (c == '/' && i + 1 < e && s[i+1] == '*') { i += 2; while (i + 1 < e && !(s[i] == '*' && s[i+1] == '/')) i++; i += 2; continue; }
+        if (c == '/' && i + 1 < e && s[i+1] == '/') { while (i < e && s[i] != '\n') i++; continue; }
+        if (isalpha((unsigned char)c) || c == '_') {
+            long j = i; char nm[96]; long l = 0; while (j < e && isid((unsigned char)s[j])) { if (l < 95) nm[l++] = s[j]; j++; } nm[l] = 0;
+            int lo = 0, hi = nidm - 1; while (lo <= hi) { int mid = (lo + hi) / 2; int cc = strcmp(nm, idm[mid].id); if (!cc) { m |= idm[mid].m; break; } if (cc < 0) hi = mid - 1; else lo = mid + 1; }
+            i = j; continue;
+        }
+        i++;
+    }
+    return m;
+}
+/* distinct identifier set of an item's source (functions and globals), memoised per run and persisted by content sha */
+static SSet *idsm; static char *idsok;
+static SSet *item_ids(int a) {
+    if (!idsm) { idsm = calloc(nit + 1, sizeof(SSet)); idsok = calloc(nit + 1, 1); }
+    if (idsok[a]) return &idsm[a];
+    char hx[65]; sy_sha256_hex(S + it[a].s, it[a].e - it[a].s, hx); CEnt *c = cache_get('F', hx);
+    if (c) ssp_parse(c->payload, &idsm[a]);
+    else { collect_idents(S + it[a].s, it[a].e - it[a].s, &idsm[a]); sset_fin(&idsm[a]); char *pj = ssp_join(&idsm[a]); cache_put('F', hx, pj); }
+    idsok[a] = 1; return &idsm[a];
+}
+static unsigned long idm_find(const char *nm) { int lo = 0, hi = nidm - 1; while (lo <= hi) { int mid = (lo + hi) / 2; int cc = strcmp(nm, idm[mid].id); if (!cc) return idm[mid].m; if (cc < 0) hi = mid - 1; else lo = mid + 1; } return 0; }
+static unsigned long item_src_mask(int a) { if (!msrc_ok[a]) { if (it[a].kind == K_FUNC || it[a].kind == K_GVAR) { SSet *s = item_ids(a); unsigned long m = 0; for (int i = 0; i < s->n; i++) m |= idm_find(s->v[i]); msrc[a] = m; } else msrc[a] = tok_mask(S + it[a].s, it[a].e - it[a].s); msrc_ok[a] = 1; } return msrc[a]; }
+static unsigned long item_ext_mask(int a) { if (!mext_ok[a]) { mext[a] = tok_mask(it[a].ext, strlen(it[a].ext)); mext_ok[a] = 1; } return mext[a]; }
+static unsigned long long g_exclmask; static unsigned long long touched[64], newtouched[64]; static char prevck[256][65]; static int g_restmode, g_fill;
+static int in_range(Item *x, int lo, int hi) { return x->group >= lo && x->group < hi && !((g_exclmask >> (x->group - lo)) & 1); }
+/* build the text of one unit into ob. kind D: data unit (no functions, all gvars). lo..hi = cell range */
+/* per-item reference lists (memoised): which named items an item's source mentions */
+static int **frefs; static int *nfrefs; static char *frok;
+static void item_refs_or(int a, char *need) {
+    if (!frefs) { frefs = calloc(nit + 1, sizeof(int *)); nfrefs = calloc(nit + 1, sizeof(int)); frok = calloc(nit + 1, 1); }
+    if (!frok[a]) {
+        char *tmp = calloc(nit + 1, 1); { SSet *ss = item_ids(a); for (int q = 0; q < ss->n; q++) { int ix = lookup(ss->v[q]); if (ix >= 0) tmp[ix] = 1; } } int c = 0; for (int i = 0; i < nit; i++) if (tmp[i]) c++;
+        frefs[a] = malloc(sizeof(int) * (c + 1)); int k = 0; for (int i = 0; i < nit; i++) if (tmp[i]) frefs[a][k++] = i; nfrefs[a] = c; frok[a] = 1; free(tmp);
+    }
+    for (int k = 0; k < nfrefs[a]; k++) need[frefs[a][k]] = 1;
+}
+static double g_t_mark, g_t_build;
+static void emit_unit(int lo, int hi, int isdata, int *nfun_out, long *prebytes) {
+    static char *need_pre; static int need_pre_ok; /* marks made by macros and types are the same for every unit: computed once */
+    double t_a = (double)sy_mono_ns() / 1e9; char *need = calloc(nit + 1, 1); SSet gs = {0}; on = 0; if (ob) ob[0] = 0;
+    if (!need_pre_ok) { need_pre = calloc(nit + 1, 1); for (int a = 0; a < nit; a++) if (it[a].kind == K_PP || it[a].kind == K_TYPE) mark_refs(S + it[a].s, it[a].e - it[a].s, need_pre); need_pre_ok = 1; }
+    for (int a = 0; a < nit; a++) {
+        if (it[a].kind == K_FUNC && in_range(&it[a], lo, hi)) item_refs_or(a, need);
+        if (isdata && it[a].kind == K_GVAR) item_refs_or(a, need);
+    }
+    for (int a = 0; a < nit; a++) if (need_pre[a]) need[a] = 1;
+    unsigned long um = 0; nkept = 0; (void)gs;
+    for (int a = 0; a < nit; a++) {
+        Item *x = &it[a];
+        if (x->kind == K_FUNC && in_range(x, lo, hi)) um |= item_src_mask(a);
+        else if (x->kind == K_PP && !modok[a]) um |= item_src_mask(a);
+        else if (x->kind == K_TYPE) um |= item_ext_mask(a);
+        else if ((x->kind == K_PROTO || x->kind == K_GVAR) && need[a]) um |= item_ext_mask(a);
+        else if (x->kind == K_FUNC && need[a]) um |= item_ext_mask(a);
+        if (isdata && x->kind == K_GVAR) um |= item_src_mask(a);
+    }
+    double t_b = (double)sy_mono_ns() / 1e9; g_t_mark += t_b - t_a; int nf = 0;
+    for (int a = 0; a < nit; a++) {
+        Item *x = &it[a];
+        if (x->kind == K_PP) {
+            if (modok[a]) { int b = usebit[a]; if (b != 63 && !((um >> b) & 1)) continue; if (nkept < 4096) keptuse[nkept++] = a; }
+            oline(x->s); oput(S + x->s, x->e - x->s); oputs("\n");
+        } else if (x->kind == K_TYPE) { oline(x->s); oputs(x->ext); oputs("\n"); }
+        else if (x->kind == K_FUNC || x->kind == K_PROTO || x->kind == K_GVAR) {
+            if (!need[a] && !(x->kind == K_FUNC && in_range(x, lo, hi))) continue;
+            if (!strcmp(x->name, "main") && !(x->kind == K_FUNC && in_range(x, lo, hi))) continue;
+            if (x->kind == K_FUNC && in_range(x, lo, hi)) continue;
+            oline(x->s); oputs(x->ext); oputs("\n");
+        }
+    }
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC && in_range(&it[a], lo, hi)) { oputs(it[a].ext); oputs("\n"); nf++; }
+    if (prebytes) *prebytes = on;
+    if (isdata) for (int a = 0; a < nit; a++) if (it[a].kind == K_GVAR) {
+        long l = it[a].e - it[a].s; char *t = malloc(l + 1); CPY(t, l + 1, S + it[a].s, l); t[l] = 0;
+        if (it[a].defn) { free(t); t = strdup(it[a].defn); strip_word(t, "static"); oline(it[a].s); oputs(t); oputs("\n"); free(t); continue; }
+        blank_word_in(t, l, "static"); oline(it[a].s); oputs(t); oputs("\n"); free(t);
+    }
+    oputs("/* ---- definitions ---- */\n");
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC && in_range(&it[a], lo, hi)) {
+        long l = it[a].e - it[a].s; char *t = malloc(l + 1); CPY(t, l + 1, S + it[a].s, l); t[l] = 0;
+        long hl = it[a].he - it[a].s; blank_word_in(t, hl, "static"); blank_word_in(t, hl, "inline"); blank_word_in(t, hl, "__inline__");
+        oline(it[a].s); oput(t, l); oputs("\n"); free(t);
+    }
+    /* key suffix material: closure hashes of every kept use pragma, in order (not written to the file) */
+    { double te = (double)sy_mono_ns() / 1e9; g_t_build += te - t_b; }
+    *nfun_out = nf;
+    free(need);
+}
+static char *unit_keyhex(void) { /* sha256 over the line-normalized unit text + closure hashes of used modules.  #line directives are dropped from the key
+       unless the unit mentions __LINE__/__FILE__ (code would depend on them): object bytes were measured identical for shifted line numbers and another file name */
+    long cap = on + nit * 600 + 16; char *m = malloc(cap); long ml = 0; int linedep = g_own_line || g_closure_linetok || strstr(ob, "__LINE__") || strstr(ob, "__FILE__");
+    for (long i = 0; i < on;) {
+        long e = i; while (e < on && ob[e] != '\n') e++;
+        if (!linedep && e - i > 6 && !strncmp(ob + i, "#line ", 6)) { i = e + 1; continue; }
+        CPY(m + ml, cap - ml, ob + i, e - i + (e < on)); ml += e - i + (e < on); i = e + 1;
+    }
+    for (int q = 0; q < nkept; q++) { int a = keptuse[q]; if (uhash[a]) { memcpy(m + ml, uhash[a], 64); ml += 64; } }
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_PP && uhash[a] && !modok[a]) { memcpy(m + ml, uhash[a], 64); ml += 64; }
+    /* every use line in source order, pruned or not: use order is part of the program (constructor order, interface order) */
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_PP && uhash[a]) { CPY(m + ml, cap - ml, S + it[a].s, it[a].e - it[a].s); ml += it[a].e - it[a].s; m[ml++] = 10; }
+    char *r = malloc(65); sy_sha256_hex(m, ml, r); free(m); return r;
+}
+static int write_out(const char *path) { FILE *f = fopen(path, "wb"); if (!f) return -1; fwrite(ob, 1, on, f); fclose(f); return 0; }
+
+typedef struct { char kind; char name[16]; char file[64]; char key[65]; long bytes; int nfunc; int lo, hi; unsigned long long excl; } UnitRow;
+static UnitRow urow[MAXCELL * 2 + 4]; static int nurow;
+static const char *tstr_pfx = "fz_";
+static void pfx_init(void) { const char *e = getenv("FNSPLIT_PFX"); if (e && e[0]) tstr_pfx = e; }
+
+/* ---- incremental split: unit keys are memoised by a signature (preamble signature P + the member functions' content shas); a unit is emitted only when
+   its signature is new.  P covers every non-function item text, every function header, the use closure hashes, cell/super counts and the source path;
+   function bodies are the only inputs left out, and they enter each unit signature through their content sha.  Units whose text mentions __LINE__ or
+   __FILE__ are never memoised.  Verify mode (default for the split subcommand) re-emits every unit and reports CACHE-MISMATCH when a memo disagrees. ---- */
+static char (*fsha)[65]; static char *flt; static int stageB_done, g_verify, g_writeall, g_nmismatch, g_memo_ok, g_nhit, g_ndirty; static char g_P[65]; static const char *g_outdir;
+static void stageB(void) { if (stageB_done) return; load_modsets(); build_idm(); stageB_done = 1; }
+static int has_linetok(const char *s, long n) { for (long i = 0; i + 5 <= n; i++) if (s[i] == '#' && !memcmp(s + i, "#line", 5)) return 1; for (long i = 0; i + 8 <= n; i++) if (s[i] == '_' && s[i+1] == '_' && ((!memcmp(s + i, "__LINE__", 8)) || (!memcmp(s + i, "__FILE__", 8)))) return 1; return 0; }
+static void compute_P(void) {
+    fsha = calloc(nit + 1, 65); flt = calloc(nit + 1, 1); g_memo_ok = 1;
+    long cap = 2 * N + nit * 200 + 4096; char *b = malloc(cap); long l = 0;
+    l += SNF(b + l, cap - l, "P1 cells=%d supers=%d path=%s\n", NCELL, NSUP, g_path);
+    for (int a = 0; a < nit; a++) {
+        if (it[a].kind == K_FUNC) { sy_sha256_hex(S + it[a].s, it[a].e - it[a].s, fsha[a]); flt[a] = (char)has_linetok(S + it[a].s, it[a].e - it[a].s); l += SNF(b + l, cap - l, "F %s\n", it[a].hdr); }
+        else { if (has_linetok(S + it[a].s, it[a].e - it[a].s)) g_memo_ok = 0; l += SNF(b + l, cap - l, "I %d %ld\n", it[a].kind, it[a].e - it[a].s); CPY(b + l, cap - l, S + it[a].s, it[a].e - it[a].s); l += it[a].e - it[a].s; b[l++] = '\n'; }
+    }
+    for (int a = 0; a < nit; a++) if (uhash[a]) l += SNF(b + l, cap - l, "U %d %s\n", a, uhash[a]);
+    if (g_closure_linetok) g_memo_ok = 0;
+    sy_sha256_hex(b, l, g_P); free(b);
+}
+static void unitsig(int lo, int hi, int isdata, char *out65, int *linedep) {
+    long cap = 256 + nit * 200; char *b = malloc(cap); long l = SNF(b, cap, "U %d %d %d %s E%llx\n", isdata, lo, hi, g_P, g_exclmask); *linedep = 0;
+    for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC && in_range(&it[a], lo, hi)) { l += SNF(b + l, cap - l, "%s %s\n", it[a].name, fsha[a]); if (flt[a]) *linedep = 1; }
+    sy_sha256_hex(b, l, out65); free(b);
+}
+static int unit_write(UnitRow *u) { /* emit the text of a unit and write (or remove, for an empty cell) its file */
+    char path[700]; int nf2 = 0; long pre = 0; stageB(); g_exclmask = u->excl; emit_unit(u->lo, u->hi, u->kind == 68, &nf2, &pre); g_exclmask = 0;
+    SNF(path, sizeof path, "%s/%s", g_outdir, u->file);
+    if (u->kind == 'D' || nf2) { if (write_out(path) < 0) return -1; } else remove(path);
+    return 0;
+}
+static int process_unit2(UnitRow *u, int lo, int hi, int isdata) {
+    char sig[65]; int linedep = 0; int nf = 0; for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC && in_range(&it[a], lo, hi)) nf++;
+    g_exclmask = u->excl; nf = 0; for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC && in_range(&it[a], lo, hi)) nf++;
+    u->nfunc = nf; u->lo = lo; u->hi = hi; unitsig(lo, hi, isdata, sig, &linedep);
+    int usememo = g_memo_ok && !linedep; CEnt *c = usememo ? cache_get('U', sig) : 0;
+    if (c && !g_verify && !g_writeall) { char *sp = strchr(c->payload, ' '); if (sp) { *sp = 0; SNF(u->key, 65, "%s", c->payload); u->bytes = atol(sp + 1); *sp = ' '; g_nhit++; return 0; } }
+    int nf2 = 0; long pre = 0; stageB(); emit_unit(lo, hi, isdata, &nf2, &pre); char *k = unit_keyhex(); long by = on; g_ndirty++;
+    if (c) { char pl[160]; SNF(pl, sizeof pl, "%s %ld", k, by); if (strcmp(pl, c->payload)) { printf("CACHE-MISMATCH unit %s memo=%s full=%s\n", u->name, c->payload, pl); g_nmismatch++; } }
+    else if (usememo) { char pl[160]; SNF(pl, sizeof pl, "%s %ld", k, by); cache_put('U', sig, pl); }
+    SNF(u->key, 65, "%s", k); u->bytes = by;
+    if (g_writeall) { char path[700]; SNF(path, sizeof path, "%s/%s", g_outdir, u->file); if (isdata || nf2) { if (write_out(path) < 0) return -1; } else remove(path); }
+    return 0;
+}
+static int process_unit(UnitRow *u, int lo, int hi, int isdata) { g_exclmask = u->excl; int r = process_unit2(u, lo, hi, isdata); g_exclmask = 0; return r; }
+static int do_split(const char *in, const char *outdir, const char *table, const char *srcd, const char *rootd, const char *resf, int wtable, const char *keysout) {
+    srcdir = srcd; rootdir = rootd; g_path = in; pfx_init();
+    FILE *f = fopen(in, "rb"); if (!f) { perror(in); return 2; }
+    fseek(f, 0, SEEK_END); N = ftell(f); fseek(f, 0, SEEK_SET); S = malloc(N + 1); if (fread(S, 1, N, f) != (size_t)N) return 2; S[N] = 0; fclose(f);
+    if (NCELL % NSUP || NCELL > MAXCELL) { fprintf(stderr, "cells must be a multiple of supers and <= %d\n", MAXCELL); return 2; }
+    double tm0 = (double)sy_mono_ns() / 1e9, tm1; int tv = getenv("FNSPLIT_TIME") != 0;
+#define STG(nm) do { tm1 = (double)sy_mono_ns() / 1e9; if (tv) printf("STAGE %s %.3f\n", nm, tm1 - tm0); tm0 = tm1; } while (0)
+    cache_load(); build_lines(); parse(); STG("parse"); classify(); STG("classify"); build_names(); STG("names"); load_reserved(resf); load_reserved_objs(g_resobjs); load_uhash(); STG("uhash"); scan_refusals(); STG("scan");
+    if (nref) { printf("REFUSED %d\n", nref); return 3; }
+    load_table(table); assign(); STG("assign");
+    if (wtable && write_table(table) < 0) { fprintf(stderr, "cannot write table\n"); return 2; }
+    g_outdir = outdir; compute_P(); STG("signature");
+    int per = NCELL / NSUP;
+    { UnitRow *u = &urow[nurow++]; u->kind = 'D'; fk_str(u->name, sizeof u->name, "d"); SNF(u->file, 64, "%sd.cx", tstr_pfx); if (process_unit(u, 0, 0, 1) < 0) return 2; }
+    for (int c = 0; c < NCELL; c++) { UnitRow *u = &urow[nurow++]; u->kind = 'C'; SNF(u->name, 16, "c%02d", c); SNF(u->file, 64, "%sc%02d.cx", tstr_pfx, c); if (process_unit(u, c, c + 1, 0) < 0) return 2; }
+    for (int s = 0; s < NSUP; s++) { UnitRow *u = &urow[nurow++]; u->kind = 'S'; SNF(u->name, 16, "s%d", s); SNF(u->file, 64, "%ss%d.cx", tstr_pfx, s); if (process_unit(u, s * per, (s + 1) * per, 0) < 0) return 2; }
+    FILE *k = fopen(keysout, "wb"); if (!k) { fprintf(stderr, "cannot write keys\n"); return 2; }
+    for (int i = 0; i < nurow; i++) fprintf(k, "%c\t%s\t%s\t%s\t%ld\t%d\t%d\t%d\n", urow[i].kind, urow[i].name, urow[i].file, urow[i].key, urow[i].bytes, urow[i].nfunc, urow[i].lo, urow[i].hi);
+    fclose(k);
+    { int nfn = 0; for (int a = 0; a < nit; a++) if (it[a].kind == K_FUNC) nfn++; cache_save(); STG("units"); if (tv) printf("CACHE hits=%d miss=%d memo_hit=%d dirty=%d\n", g_cache_hits, g_cache_miss, g_nhit, g_ndirty); printf("SPLIT ok units=%d cells=%d supers=%d funcs=%d mismatch=%d memo_hit=%d dirty=%d\n", nurow, NCELL, NSUP, nfn, g_nmismatch, g_nhit, g_ndirty); }
+    return g_nmismatch ? 5 : 0;
+}
+
+/* ================= builder: plan, compile changed units, link ================= */
+typedef struct { char *k; char *v; } Cfg;
+static Cfg cfg[64]; static int ncfg;
+static const char *cget(const char *k, const char *d) { for (int i = 0; i < ncfg; i++) if (!strcmp(cfg[i].k, k)) return cfg[i].v; return d; }
+static void load_cfg(const char *p) {
+    ncfg = 0;
+    long n; char *b = slurp(p, &n); if (!b) { fprintf(stderr, "cannot read cfg %s\n", p); exit(2); }
+    char *sp; for (char *ln = nextline(&sp, b); ln; ln = nextline(&sp, 0)) { char *t = strchr(ln, '\t'); if (!t || ln[0] == '#') continue; *t = 0; cfg[ncfg].k = strdup(ln); cfg[ncfg].v = strdup(t + 1); ncfg++; }
+}
+static double nowS(void) { return (double)sy_mono_ns() / 1e9; }
+static double childcpu(void) {
+    static char b[2000]; FILE *f = fopen("/proc/self/stat", "r"); size_t n = f ? fread(b, 1, 1999, f) : 0; if (f) fclose(f); b[n] = 0;
+    char *p = strrchr(b, ')'); if (!p) return 0; p += 4; long v[16]; int k = 0; while (*p && k < 16) { v[k++] = strtol(p, &p, 10); }
+    return (double)(v[12] + v[13]) / 100.0;
+}
+static char *genv[16]; static char envbuf[16][700]; static int nenv;
+static void addenv(const char *k, const char *v) { SNF(envbuf[nenv], 700, "%s=%s", k, v); genv[nenv] = envbuf[nenv]; nenv++; genv[nenv] = 0; }
+#define MAXJ 400
+typedef struct { char src[300]; char obj[400]; char errf[400]; char label[40]; char key[65]; int rc; double t0, t1; int shared; double est; } Job;
+static Job jobs[MAXJ]; static int njob;
+static int file_exists(const char *p) { FILE *f = fopen(p, "rb"); if (f) { fclose(f); return 1; } return 0; }
+static int hash_file(const char *p, char hex[65]) { long n; char *b = slurp(p, &n); if (!b) return -1; sy_sha256_hex(b, n, hex); free(b); return 0; }
+static const char *stdir;
+/* ---- file hash memo keyed by file identity (size, inode, device, mtime_ns, ctime_ns): any rewrite changes ctime, so a tampered object is rehashed ---- */
+typedef struct { char *path; long size, ino; unsigned long dev; long long mt, ct; char hex[65]; } MetaE;
+static MetaE *metas; static int nmeta, capmeta, meta_dirty, g_meta_hits, g_meta_miss; static const char *g_metafile;
+static void meta_load(const char *p) { g_metafile = strdup(p); long n; char *b = slurp(p, &n); if (!b) return; char *sq; for (char *ln = nextline(&sq, b); ln; ln = nextline(&sq, 0)) { char *f[7]; int k = 0; f[k++] = ln; for (char *q = ln; *q && k < 7; q++) if (*q == 9) { *q = 0; f[k++] = q + 1; } if (k != 7 || strlen(f[6]) != 64) continue; if (nmeta == capmeta) { capmeta = capmeta ? capmeta * 2 : 256; metas = realloc(metas, capmeta * sizeof(MetaE)); } MetaE *m = &metas[nmeta++]; m->path = strdup(f[0]); m->size = atol(f[1]); m->ino = atol(f[2]); m->dev = (unsigned long)strtoul(f[3], 0, 10); m->mt = atoll(f[4]); m->ct = atoll(f[5]); SNF(m->hex, 65, "%s", f[6]); } }
+static void meta_save(void) { if (!g_metafile || !meta_dirty) return; FILE *f = fopen(g_metafile, "wb"); if (!f) return; for (int i = 0; i < nmeta; i++) fprintf(f, "%s\t%ld\t%ld\t%lu\t%lld\t%lld\t%s\n", metas[i].path, metas[i].size, metas[i].ino, metas[i].dev, metas[i].mt, metas[i].ct, metas[i].hex); fclose(f); }
+static int hash_file_cached(const char *p, char hex[65]) {
+    sy_stat_t st; if (!g_metafile || sy_stat(p, &st) != 0) return hash_file(p, hex);
+    for (int i = 0; i < nmeta; i++) if (!strcmp(metas[i].path, p)) { MetaE *m = &metas[i]; if (m->size == st.size && m->ino == st.ino && m->dev == st.dev && m->mt == st.mtime_ns && m->ct == st.ctime_ns) { memcpy(hex, m->hex, 65); g_meta_hits++; return 0; }
+        if (hash_file(p, hex) < 0) return -1; m->size = st.size; m->ino = st.ino; m->dev = st.dev; m->mt = st.mtime_ns; m->ct = st.ctime_ns; memcpy(m->hex, hex, 65); meta_dirty = 1; g_meta_miss++; return 0; }
+    if (hash_file(p, hex) < 0) return -1; if (nmeta == capmeta) { capmeta = capmeta ? capmeta * 2 : 256; metas = realloc(metas, capmeta * sizeof(MetaE)); } MetaE *m = &metas[nmeta++]; m->path = strdup(p); m->size = st.size; m->ino = st.ino; m->dev = st.dev; m->mt = st.mtime_ns; m->ct = st.ctime_ns; memcpy(m->hex, hex, 65); meta_dirty = 1; g_meta_miss++; return 0;
+}
+/* object present with matching integrity sidecar? returns 1 ok, 0 absent, -1 corrupt */
+static int store_has(const char *key) {
+    char op[700], sp2[700], hx[65], rec[80]; SNF(op, 700, "%s/store/%s.o", stdir, key); SNF(sp2, 700, "%s/store/%s.sha", stdir, key);
+    if (!file_exists(op)) return 0;
+    long n; char *b = slurp(sp2, &n); if (!b) return -1; memset(rec, 0, 80); CPY(rec, 80, b, n < 64 ? n : 64); free(b);
+    if (hash_file_cached(op, hx) < 0 || strncmp(hx, rec, 64)) return -1;
+    return 1;
+}
+static void objpath(char *o, const char *key) { SNF(o, 700, "%s/store/%s.o", stdir, key); }
+/* ---- largest-first job order from recorded durations (state/durs.tsv: label dur); unknown labels fall back to source size ---- */
+static char dlabel[1200][240]; static double ddur[1200]; static int ndur;
+static void durs_load(void) { char p[700]; SNF(p, 700, "%s/durs.tsv", stdir); long n; char *b = slurp(p, &n); if (!b) return; char *sq; for (char *ln = nextline(&sq, b); ln; ln = nextline(&sq, 0)) { char *t = strchr(ln, '\t'); if (!t || ndur >= 1200) continue; *t = 0; SNF(dlabel[ndur], 240, "%s", ln); ddur[ndur] = atof(t + 1); ndur++; } }
+static double durs_get(const char *label) { for (int i = 0; i < ndur; i++) if (!strcmp(dlabel[i], label)) return ddur[i]; return -1; }
+static void durs_put(const char *label, double d) { for (int i = 0; i < ndur; i++) if (!strcmp(dlabel[i], label)) { ddur[i] = d; return; } if (ndur < 1200) { SNF(dlabel[ndur], 240, "%s", label); ddur[ndur++] = d; } }
+static void durs_save(void) { char p[700]; SNF(p, 700, "%s/durs.tsv", stdir); FILE *f = fopen(p, "wb"); if (!f) return; for (int i = 0; i < ndur; i++) fprintf(f, "%s\t%.3f\n", dlabel[i], ddur[i]); fclose(f); }
+static int jobcmp(const void *a, const void *b) { double x = ((const Job *)a)->est, y = ((const Job *)b)->est; return x < y ? 1 : x > y ? -1 : 0; }
+static int run_pool(int P, double *wall, double *cpu, const char *cwd, const char *entry) {
+    int next = 0, running = 0, done = 0, fail = 0; int pidof[64]; int jidof[64]; double ts = nowS(), cp0 = childcpu();
+    for (int i = 0; i < 64; i++) pidof[i] = 0; sy_child_t ch[64];
+    while (done < njob) {
+        while (running < P && next < njob) {
+            sy_spawn_t o; remove(jobs[next].errf); int fe = sy_open_new(jobs[next].errf, 0644); /* open_new refuses an existing file: a stale log must not survive */
+            char *av[8] = { (char *)entry, "-c", "-funit", "-DRT_EXTERN", jobs[next].src, "-o", jobs[next].obj, 0 };
+            sy_spawn_init(&o); o.argv = av; o.env = genv; o.cwd = (char *)cwd; o.out_fd = SY_STDIO_NULL; o.err_fd = fe; o.flags = SY_SPAWN_NO_PATH;
+            int s; for (s = 0; s < 64; s++) if (!pidof[s]) break;
+            if (sy_proc_spawn(&o, &ch[s]) < 0) { jobs[next].rc = 127; fail++; done++; next++; if (fe >= 0) sy_close(fe); continue; }
+            if (fe >= 0) sy_close(fe);
+            pidof[s] = ch[s].pid; jidof[s] = next; jobs[next].t0 = nowS() - ts; running++; next++;
+        }
+        int ex = 0, code = 0, sig = 0; int w = sy_wait_any(1, &ex, &code, &sig);
+        if (w > 0) { for (int s = 0; s < 64; s++) if (pidof[s] == w) { jobs[jidof[s]].rc = ex ? code : 128 + sig; jobs[jidof[s]].t1 = nowS() - ts; if (jobs[jidof[s]].rc) fail++; pidof[s] = 0; running--; done++; } }
+        else sy_sleep_ms(1);
+    }
+    *wall = nowS() - ts; *cpu = childcpu() - cp0; return fail;
+}
+static int run_one(char **av, const char *outf, const char *errf, const char *cwd) {
+    sy_spawn_t o; sy_child_t c; int fo = SY_STDIO_NULL, fe = SY_STDIO_NULL; if (outf) { remove(outf); fo = sy_open_new(outf, 0644); } if (errf) remove(errf); if (errf) fe = sy_open_new(errf, 0644);
+    sy_spawn_init(&o); o.argv = av; o.env = genv; o.cwd = (char *)cwd; o.out_fd = fo; o.err_fd = fe; o.flags = SY_SPAWN_NO_PATH;
+    if (sy_proc_spawn(&o, &c) < 0) return 127; if (fo >= 0) sy_close(fo); if (fe >= 0) sy_close(fe);
+    sy_exit_t st; sy_proc_wait(&c, &st); sy_proc_close(&c); return sy_exit_code(&st);
+}
+static char **ulist; static int nulist;
+/* ---- shared content-addressed store (cfg `shared DIR`): objects of the non-split units, keyed by closure hash + product + container + flags; verified by sha sidecar, a corrupt entry is refused and replaced ---- */
+static double g_ph[8]; static const char *g_shared; static int g_shpull, g_shrefused, g_shpush;
+static int link_or_copy(const char *from, const char *to) {
+    remove(to); if (sy_link(from, to) == 0) return 0;
+    long n; char *b = slurp(from, &n); if (!b) return -1; FILE *f = fopen(to, "wb"); if (!f) return -1; size_t w = fwrite(b, 1, n, f); fclose(f); free(b); return w == (size_t)n ? 0 : -1;
+}
+static int shared_entry_ok(const char *key) {
+    char op[700], sp2[700], hx[65], rec[80]; SNF(op, 700, "%s/%s.o", g_shared, key); SNF(sp2, 700, "%s/%s.sha", g_shared, key);
+    if (!file_exists(op)) return 0;
+    long n; char *b = slurp(sp2, &n); if (!b) return -1; memset(rec, 0, 80); CPY(rec, 80, b, n < 64 ? n : 64); free(b);
+    if (hash_file(op, hx) < 0 || strncmp(hx, rec, 64)) return -1;
+    return 1;
+}
+static void shared_pull(const char *key) {
+    if (!g_shared || !g_shared[0] || store_has(key) == 1) return;
+    int r = shared_entry_ok(key); if (r == 0) return;
+    if (r < 0) { printf("SHARED-REFUSED corrupt-entry %s\n", key); g_shrefused++; return; }
+    char a[700], b2[700], c[700], d[700]; SNF(a, 700, "%s/%s.o", g_shared, key); SNF(b2, 700, "%s/store/%s.o", stdir, key); SNF(c, 700, "%s/%s.sha", g_shared, key); SNF(d, 700, "%s/store/%s.sha", stdir, key);
+    if (link_or_copy(a, b2) == 0 && link_or_copy(c, d) == 0) g_shpull++;
+}
+static void shared_push(const char *key) {
+    if (!g_shared || !g_shared[0]) return; sy_mkdir_all(g_shared, 0755);
+    char a[700], b2[700], c[700], d[700]; SNF(a, 700, "%s/%s.o", g_shared, key); SNF(b2, 700, "%s/store/%s.o", stdir, key); SNF(c, 700, "%s/%s.sha", g_shared, key); SNF(d, 700, "%s/store/%s.sha", stdir, key);
+    if (shared_entry_ok(key) == 1) return;
+    if (link_or_copy(b2, a) == 0 && link_or_copy(d, c) == 0) g_shpush++;
+}
+static void addjob(const char *src, const char *key, const char *label) {
+    Job *j = &jobs[njob++]; SNF(j->src, 300, "%s", src); SNF(j->key, 65, "%s", key); SNF(j->label, 40, "%s", label); SNF(j->obj, 400, "%s/store/%s.o.tmp", stdir, key); SNF(j->errf, 400, "%s/store/%s.err", stdir, key);
+}
+static char *plan_objs[600]; static int nplan;
+static char *plan_keys[600]; static char plan_kinds[600][4]; static int nbuilt_prev;
+static char prevk[600][4]; static char prevn[600][16];
+static void snapfp(const char *tree, const char *in, const char *entry, const char *pkg, char *out65, int reset) { if (reset) { nfc = 0; nrme = 0; } char ip[700]; SNF(ip, 700, "%s/%s", tree, in); char *h = hash_closure_of(ip); char e[65] = "-", p[65] = "-"; if (entry[0]) hash_file(entry, e); if (pkg[0]) hash_file(pkg, p); char t[500]; SNF(t, 500, "%s %s %s %s", h, e, p, g_toolsha); sy_sha256_hex(t, strlen(t), out65); free(h); }
+static int do_build2(const char *cfgpath) {
+    load_cfg(cfgpath);
+    const char *tree = cget("tree", "."), *in = cget("input", ""), *table = cget("table", ""), *outdir = cget("outdir", ""), *keys = cget("keys", "");
+    g_shared = cget("shared", ""); g_resobjs = cget("reserved_objs", ""); stdir = cget("state", ""); int planonly = atoi(cget("plan_only", "0")); int P = atoi(cget("jobs", "4")); const char *tag = cget("tag", "x"); const char *raw = cget("raw", "");
+    const char *entry = cget("entry", ""), *pkg = cget("pkg", ""), *ol = cget("ol", ""); NCELL = atoi(cget("cells", "32")); NSUP = atoi(cget("supers", "8"));
+    char tmp[700]; double t0 = nowS();
+    { sy_statvfs_t sv; if (sy_statvfs(stdir, &sv) == 0) { unsigned long long mb = sv.bavail * sv.frsize / 1048576ULL; unsigned long long fl = (unsigned long long)atoll(cget("floor_mb", "22528")); if (mb < fl) { printf("REFUSED disk-floor free_mb=%llu floor_mb=%llu\n", mb, fl); return 3; } } }
+    SNF(tmp, 700, "%s/store", stdir); sy_mkdir_all(tmp, 0755); { char mp[700]; SNF(mp, 700, "%s/meta.tsv", stdir); meta_load(mp); }
+    { const char *tl = cget("tool", ""); if (tl[0]) { long tn; char *tb = slurp(tl, &tn); if (tb) { sy_sha256_hex(tb, tn, g_toolsha); char cp[700]; SNF(cp, 700, "%s/splitcache.v1", stdir); g_cachefile = strdup(cp); } } }
+    char ih0[65] = "-", ih1[65] = "-"; { char ip[700]; SNF(ip, 700, "%s/%s", tree, in); hash_file(ip, ih0); }
+    int rc = do_split(in, outdir, table, cget("srcdir", ""), cget("rootdir", tree), cget("reserved", "-"), 1, keys);
+    double t_split = nowS() - t0; g_ph[0] = t_split;
+    if (rc) return rc;
+    char fp0[65]; snapfp(tree, in, entry, pkg, fp0, 0);
+    /* product identity */
+    char pid_e[65] = "-", pid_p[65] = "-"; if (entry[0]) hash_file_cached(entry, pid_e); if (pkg[0]) hash_file_cached(pkg, pid_p); g_ph[1] = nowS() - t0;
+    char prod[200]; SNF(prod, 200, "%.16s%.16s", pid_e, pid_p); (void)prod;
+    /* load previous built.tsv */
+    { char bp[700]; SNF(bp, 700, "%s/built.tsv", stdir); long n; char *b = slurp(bp, &n); if (b) { char *sp; for (char *ln = nextline(&sp, b); ln; ln = nextline(&sp, 0)) { char *t1 = strchr(ln, '\t'); if (!t1) continue; *t1 = 0; if (nbuilt_prev < 600) { prevk[nbuilt_prev][0] = ln[0]; prevk[nbuilt_prev][1] = 0; char *t2 = strchr(t1 + 1, '\t'); if (t2) *t2 = 0; SNF(prevn[nbuilt_prev], 16, "%s", t1 + 1); nbuilt_prev++; } } } }
+    int per = NCELL / NSUP; int ncompile_units = 0, nreuse = 0;
+    g_restmode = !strcmp(cget("first_edit", "cells"), "rest"); g_fill = !strcmp(cget("mode", "build"), "fill");
+    if (g_restmode) { char sp0[700]; long n0; char *b0; SNF(sp0, 700, "%s/touched.tsv", stdir); b0 = slurp(sp0, &n0); if (b0) { char *sq; for (char *ln = nextline(&sq, b0); ln; ln = nextline(&sq, 0)) { int s0; unsigned long long m0; if (sscanf(ln, "%d %llx", &s0, &m0) == 2 && s0 >= 0 && s0 < 64) touched[s0] = m0; } }
+        SNF(sp0, 700, "%s/cellkeys.tsv", stdir); b0 = slurp(sp0, &n0); if (b0) { char *sq; for (char *ln = nextline(&sq, b0); ln; ln = nextline(&sq, 0)) { int c0; char k0[80]; if (sscanf(ln, "%d %64s", &c0, k0) == 2 && c0 >= 0 && c0 < 256) SNF(prevck[c0], 65, "%s", k0); } } }
+    #define UKEY(u, buf) do { char mm[200]; SNF(mm, 200, "%s%s", (u)->key, prod); sy_sha256_hex(mm, strlen(mm), buf); } while (0)
+    /* units: D, S or cells, then the other units */
+    int pending_n = 0; char pend_label[700][16]; char pend_key[700][65]; char pend_file[700][64]; int pend_kind[700];
+    #define NEEDOBJ(label, key, file) do { int h = store_has(key); if (h == 1) { nreuse++; printf("PLAN REUSE %s %s\n", label, key); plan_objs[nplan] = strdup(key); nplan++; } else { printf("PLAN COMPILE %s %s reason=%s\n", label, key, h == 0 ? "absent" : "corrupt-object"); addjob(file, key, label); plan_objs[nplan] = strdup(key); nplan++; ncompile_units++; } } while (0)
+    char fkey[65]; (void)pending_n; (void)pend_label; (void)pend_key; (void)pend_file; (void)pend_kind;
+    UnitRow *D = 0; for (int i = 0; i < nurow; i++) if (urow[i].kind == 'D') D = &urow[i];
+    UKEY(D, fkey); { char fp[400]; SNF(fp, 400, "%s%s", "tools/", D->file); SNF(plan_keys[0] = malloc(65), 65, "%s", fkey); NEEDOBJ("d", fkey, fp); }
+    for (int s = 0; s < NSUP; s++) {
+        UnitRow *SU = 0; for (int i = 0; i < nurow; i++) if (urow[i].kind == 'S' && urow[i].lo == s * per) SU = &urow[i];
+        if (!SU || !SU->nfunc) continue;
+        if (g_fill) { char fpf[400]; for (int i = 0; i < nurow; i++) if (urow[i].kind == 67 && urow[i].lo >= s * per && urow[i].lo < (s + 1) * per && urow[i].nfunc) { char kf[65]; UKEY(&urow[i], kf); SNF(fpf, 400, "tools/%s", urow[i].file); NEEDOBJ(urow[i].name, kf, fpf); } continue; }
+        if (g_restmode) { /* first edit in a super: edited cells + the rest of the super as one object */
+            int cn = 0; UnitRow *cc[64]; char ck[64][65]; int prevany = 0;
+            for (int i = 0; i < nurow; i++) if (urow[i].kind == 'C' && urow[i].lo >= s * per && urow[i].lo < (s + 1) * per) { if (prevck[urow[i].lo][0]) prevany = 1; if (urow[i].nfunc) { UKEY(&urow[i], ck[cn]); cc[cn] = &urow[i]; cn++; } }
+            unsigned long long T = touched[s]; char ks0[65]; UKEY(SU, ks0); char fp0[400];
+            if (prevany) for (int i = 0; i < cn; i++) if (strcmp(prevck[cc[i]->lo], ck[i])) T |= 1ULL << (cc[i]->lo - s * per);
+            if (!T) { char lb[40]; SNF(lb, 40, "%s", SU->name); SNF(fp0, 400, "tools/%s", SU->file); NEEDOBJ(lb, ks0, fp0); continue; }
+            newtouched[s] = T; int rest_funcs = 0;
+            for (int i = 0; i < cn; i++) if (!((T >> (cc[i]->lo - s * per)) & 1)) rest_funcs++;
+            if (rest_funcs == 0) { for (int i = 0; i < cn; i++) { SNF(fp0, 400, "tools/%s", cc[i]->file); NEEDOBJ(cc[i]->name, ck[i], fp0); } continue; }
+            { int filled = 1; for (int i = 0; i < cn; i++) if (!((T >> (cc[i]->lo - s * per)) & 1) && store_has(ck[i]) != 1) filled = 0; /* `mode fill` ran: every untouched cell object is stored, so no rest object has to be compiled */
+              if (filled) { for (int i = 0; i < cn; i++) { SNF(fp0, 400, "tools/%s", cc[i]->file); NEEDOBJ(cc[i]->name, ck[i], fp0); } continue; } }
+            for (int i = 0; i < cn; i++) if ((T >> (cc[i]->lo - s * per)) & 1) { SNF(fp0, 400, "tools/%s", cc[i]->file); NEEDOBJ(cc[i]->name, ck[i], fp0); }
+            UnitRow *R = &urow[nurow++]; memset(R, 0, sizeof *R); R->kind = 'R'; SNF(R->name, 16, "r%d", s); SNF(R->file, 64, "%sr%d.cx", tstr_pfx, s); R->excl = T;
+            process_unit(R, s * per, (s + 1) * per, 0); char kr[65]; UKEY(R, kr); SNF(fp0, 400, "tools/%s", R->file); NEEDOBJ(R->name, kr, fp0); continue;
+        }
+        char ks[65]; UKEY(SU, ks); int hs = store_has(ks);
+        int allc = 1, anyc = 0, nc = 0; char ckeys[64][65]; UnitRow *cu[64];
+        for (int i = 0; i < nurow; i++) if (urow[i].kind == 'C' && urow[i].lo >= s * per && urow[i].lo < (s + 1) * per && urow[i].nfunc) { UKEY(&urow[i], ckeys[nc]); cu[nc] = &urow[i]; int h = store_has(ckeys[nc]); if (h != 1) allc = 0; if (h == 1) anyc = 1; nc++; }
+        int prev_edited = 0; for (int q = 0; q < nbuilt_prev; q++) if (!strcmp(prevn[q], SU->name) || (prevk[q][0] == 'C' && (atoi(prevn[q] + 1) / per) == s)) prev_edited = 1;
+        char fp[400];
+        if (hs == 1) { char lb[40]; SNF(lb, 40, "%s", SU->name); SNF(fp, 400, "tools/%s", SU->file); NEEDOBJ(lb, ks, fp); }
+        else if (allc) { for (int c = 0; c < nc; c++) { SNF(fp, 400, "tools/%s", cu[c]->file); NEEDOBJ(cu[c]->name, ckeys[c], fp); } }
+        else if (prev_edited || anyc) { for (int c = 0; c < nc; c++) { SNF(fp, 400, "tools/%s", cu[c]->file); NEEDOBJ(cu[c]->name, ckeys[c], fp); } }
+        else { char lb[40]; SNF(lb, 40, "%s", SU->name); SNF(fp, 400, "tools/%s", SU->file); NEEDOBJ(lb, ks, fp); }
+    }
+    /* other units: key = sha(closure hash of the file + product) */
+    { long n; char *b = slurp(cget("units", ""), &n); if (b) { char *sp; int first = 1; for (char *ln = nextline(&sp, b); ln; ln = nextline(&sp, 0)) { if (first) { first = 0; continue; } if (!ln[0]) continue; char full[700]; SNF(full, 700, "%s/%s", tree, ln); char *h = hash_closure_of(full); char mm[300]; SNF(mm, 300, "%s%s%s", h, prod, "unit|-c -funit -DRT_EXTERN|plain1"); char uk[65]; sy_sha256_hex(mm, strlen(mm), uk);
+            if (!strcmp(ln, cget("skip_unit", "-"))) continue; /* product lacks the FFI slot: ffi.cx is replaced by a link-time shim object */
+            shared_pull(uk); { int nj0 = njob; NEEDOBJ(ln, uk, ln); if (njob > nj0) jobs[njob - 1].shared = 1; } } } }
+    g_ph[2] = nowS() - t0;
+    printf("PLAN SUMMARY compile=%d reuse=%d split_s=%.3f\n", ncompile_units, nreuse, t_split); if (g_shared[0]) printf("SHARED pulled=%d refused=%d\n", g_shpull, g_shrefused); printf("META entries=%d hit=%d miss=%d\n", nmeta, g_meta_hits, g_meta_miss);
+    if (planonly) { meta_save(); return 0; }
+    for (int j = 0; j < njob; j++) { const char *fn = strrchr(jobs[j].src, 47); fn = fn ? fn + 1 : jobs[j].src; for (int i = 0; i < nurow; i++) if (!strcmp(urow[i].file, fn)) { if (unit_write(&urow[i]) < 0) { fprintf(stderr, "cannot write unit %s\n", fn); return 2; } } }
+    g_ph[3] = nowS() - t0;
+    addenv("PATH", "/usr/bin:/bin"); { const char *hm = getenv("HOME"); if (!hm || !hm[0]) { fprintf(stderr, "REFUSED HOME unset: set HOME to the real home directory\n"); exit(2); } addenv("HOME", cget("home", hm)); } addenv("TMPDIR", cget("tmpdir", "/tmp")); addenv("UNISACC_CACHE_DIR", "0"); addenv("UNISACC_RUN_CACHE", "0"); addenv("UNISACC_CONTAINER", pkg); addenv("UNISACC_UNIT_PLAIN", "1");
+    durs_load(); if (!strcmp(cget("order", "fifo"), "lpt")) { for (int i = 0; i < njob; i++) { double d = durs_get(jobs[i].label); if (d < 0) { char sp3[700]; SNF(sp3, 700, "%s/%s", tree, jobs[i].src); long n3 = 0; char *b3 = slurp(sp3, &n3); d = 0.3 + (double)n3 * 1e-5; } jobs[i].est = d; } qsort(jobs, njob, sizeof(Job), jobcmp); }
+    double cw = 0, cc = 0; int fail = njob ? run_pool(P, &cw, &cc, tree, entry) : 0;
+    g_ph[4] = nowS() - t0;
+    for (int i = 0; i < njob; i++) if (jobs[i].rc == 0) durs_put(jobs[i].label, jobs[i].t1 - jobs[i].t0); durs_save(); meta_save();
+    if (atoi(cget("jobtimes", "0"))) for (int i = 0; i < njob; i++) printf("JOB %s start=%.3f end=%.3f dur=%.3f\n", jobs[i].label, jobs[i].t0, jobs[i].t1, jobs[i].t1 - jobs[i].t0);
+    { const char *fe = cget("fault_edit_file", ""); if (fe[0]) { FILE *ff = fopen(fe, "ab"); if (ff) { fputs("\n/* fault edit before publish */\n", ff); fclose(ff); } } }
+    { char fpm[65]; snapfp(tree, in, entry, pkg, fpm, 1); if (strcmp(fp0, fpm)) { printf("EDITED-DURING-BUILD closure/tool/product changed before publish; nothing published\n"); return 6; } }
+    for (int i = 0; i < njob; i++) if (jobs[i].rc == 0) {
+        char op[700], sp2[700], hx[65]; objpath(op, jobs[i].key); SNF(sp2, 700, "%s/store/%s.sha", stdir, jobs[i].key); if (atoi(cget("fault_publish", "0"))) SNF(op, 700, "/nonexistent-dir/x.o");
+        if (hash_file(jobs[i].obj, hx) < 0) { printf("PUBLISH-FAIL %s cannot read compiled object %s\n", jobs[i].label, jobs[i].obj); jobs[i].rc = 126; fail++; continue; }
+        if (rename(jobs[i].obj, op)) { printf("PUBLISH-FAIL %s rename %s -> %s failed\n", jobs[i].label, jobs[i].obj, op); jobs[i].rc = 126; fail++; continue; }
+        { FILE *f = fopen(sp2, "wb"); if (f) { fwrite(hx, 1, 64, f); fclose(f); } else { printf("PUBLISH-FAIL %s cannot write sidecar %s\n", jobs[i].label, sp2); jobs[i].rc = 126; fail++; continue; } } if (jobs[i].shared) shared_push(jobs[i].key);
+    } else printf("COMPILE-FAIL %s rc=%d (see %s)\n", jobs[i].label, jobs[i].rc, jobs[i].errf);
+    double t1 = nowS(); g_ph[5] = t1 - t0;
+    if (fail) { printf("BUILD FAIL compile=%d\n", fail); return 4; }
+    if (g_fill) { printf("FILL rc=0 compile_wall=%.3f compile_cpu=%.2f compiled=%d\n", cw, cc, njob); if (raw[0]) { FILE *f = fopen(raw, "ab"); if (f) { fprintf(f, "%s\tfill\t%.3f\t%.2f\t%d\n", tag, cw, cc, njob); fclose(f); } } return 0; }
+    char *av[700]; int k = 0; char outp[700]; SNF(outp, 700, "%s/out.nat", stdir); av[k++] = (char *)ol; av[k++] = outp;
+    static char ops[600][700]; for (int i = 0; i < nplan; i++) { objpath(ops[i], plan_objs[i]); av[k++] = ops[i]; }
+    { char *sh = strdup(cget("shims", "")); char *w = sh; while (*w) { while (*w == ' ') w++; if (!*w) break; av[k++] = w; while (*w && *w != ' ') w++; if (*w) *w++ = 0; } }
+    av[k] = 0; char lo[700], le[700]; SNF(lo, 700, "%s/link.out", stdir); SNF(le, 700, "%s/link.err", stdir);
+    int lrc = run_one(av, lo, le, tree); double t2 = nowS();
+    if (g_restmode && !lrc) { char sp0[700]; SNF(sp0, 700, "%s/touched.tsv", stdir); FILE *f0 = fopen(sp0, "wb"); if (f0) { for (int s = 0; s < NSUP; s++) { if (newtouched[s]) touched[s] = newtouched[s]; if (touched[s]) fprintf(f0, "%d %llx\n", s, touched[s]); } fclose(f0); }
+        SNF(sp0, 700, "%s/cellkeys.tsv", stdir); f0 = fopen(sp0, "wb"); if (f0) { for (int i = 0; i < nurow; i++) if (urow[i].kind == 'C' && urow[i].nfunc) { char kk[65]; UKEY(&urow[i], kk); fprintf(f0, "%d %s\n", urow[i].lo, kk); } fclose(f0); } }
+    /* record built.tsv */
+    { double ph[8]; ph[0] = g_ph[0]; (void)ph; if (atoi(cget("jobtimes", "0"))) printf("PHASES split=%.3f prodhash=%.3f plan=%.3f unitwrite=%.3f compile=%.3f publish=%.3f link=%.3f total=%.3f meta_hit=%d meta_miss=%d\n", g_ph[0], g_ph[1] - g_ph[0], g_ph[2] - g_ph[1], g_ph[3] - g_ph[2], g_ph[4] - g_ph[3], g_ph[5] - g_ph[4], t2 - t1, t2 - t0, g_meta_hits, g_meta_miss); }
+    { char bp[700]; SNF(bp, 700, "%s/built.tsv", stdir); FILE *f = fopen(bp, "wb"); if (f) { for (int i = 0; i < nurow; i++) if (urow[i].nfunc || urow[i].kind == 'D') { int used = 0; for (int q = 0; q < njob; q++) used |= !strncmp(jobs[q].label, urow[i].name, 4) && jobs[q].label[0] != 't'; (void)used; } fclose(f); } }
+    printf("BUILD rc=%d compile_wall=%.3f compile_cpu=%.2f compiled=%d reused=%d link_wall=%.3f total=%.3f\n", lrc, cw, cc, njob, nreuse, t2 - t1, t2 - t0);
+    if (raw[0]) { FILE *f = fopen(raw, "ab"); if (f) { fprintf(f, "%s\tsplit\t%.3f\n%s\tcompile\t%.3f\t%.2f\t%d\n%s\tlink\t%.3f\t%d\n%s\ttotal\t%.3f\n", tag, t_split, tag, cw, cc, njob, tag, t2 - t1, lrc, tag, t2 - t0); fclose(f); } }
+    /* built.tsv: the plan decisions of this build, one row per object used */
+    { char bp[700]; SNF(bp, 700, "%s/built.tsv", stdir); FILE *f = fopen(bp, "wb"); if (f) { for (int s = 0; s < NSUP; s++) for (int i = 0; i < nurow; i++) { if (!urow[i].nfunc) continue; int hit = 0; char kk[65]; UKEY(&urow[i], kk); for (int q = 0; q < nplan; q++) { if (!strcmp(kk, plan_objs[q])) hit = 1; } if (hit && ((urow[i].kind == 'S' && urow[i].lo == s * per) || (urow[i].kind == 'C' && urow[i].lo / per == s))) fprintf(f, "%c\t%s\n", urow[i].kind, urow[i].name); } fclose(f); } }
+    { const char *fl = cget("fault_edit_after_link", ""); if (fl[0]) { FILE *ff = fopen(fl, "ab"); if (ff) { fputs("\n/* fault edit after link */\n", ff); fclose(ff); } } }
+    { char ip[700]; SNF(ip, 700, "%s/%s", tree, in); hash_file(ip, ih1); char fp1[65]; snapfp(tree, in, entry, pkg, fp1, 1); if (strcmp(ih0, ih1) || strcmp(fp0, fp1)) { printf("EDITED-DURING-BUILD input closure changed while building; result discarded\n"); remove(outp); return 6; } }
+    return lrc ? 5 : 0;
+}
+
+/* ---- single-writer lock on the state directory (state/lock holds the owner pid); bounded wait; a lock whose owner is gone is broken ---- */
+static int pid_alive(long pid) { char p[64]; sy_stat_t st; SNF(p, 64, "/proc/%ld", pid); return sy_stat(p, &st) == 0; }
+static int state_lock(const char *state, long wait_ms) {
+    char lp[700]; SNF(lp, 700, "%s/lock", state); sy_mkdir_all(state, 0755); long t0 = (long)(sy_mono_ns() / 1000000);
+    for (;;) {
+        int fd = sy_open_new(lp, 0644); if (fd >= 0) { char b[32]; int n = SNF(b, 32, "%d\n", sy_pid()); sy_write_all(fd, b, n); sy_close(fd); return 0; }
+        long n; char *b = slurp(lp, &n); long owner = b ? atol(b) : -1; if (b && (owner <= 0 || !pid_alive(owner))) { printf("STATE-LOCK stale owner=%ld broken\n", owner); remove(lp); continue; }
+        if ((long)(sy_mono_ns() / 1000000) - t0 >= wait_ms) { printf("STATE-LOCKED %s owner=%ld waited_ms=%ld\n", state, owner, wait_ms); return -1; }
+        sy_sleep_ms(50);
+    }
+}
+static void state_unlock(const char *state) { char lp[700]; SNF(lp, 700, "%s/lock", state); remove(lp); }
+
+static int do_build(const char *cfgpath) {
+    load_cfg(cfgpath); const char *st = cget("state", ""); long w = atol(cget("lock_wait_ms", "60000")); char *stc = strdup(st);
+    if (!stc[0]) return do_build2(cfgpath);
+    if (state_lock(stc, w) < 0) return 7;
+    if (atoi(cget("plan_only", "0")) == 0) { char op[700]; SNF(op, 700, "%s/out.nat", stc); remove(op); } /* a failed build must not leave the previous program looking current */
+    int rc = do_build2(cfgpath); state_unlock(stc); return rc;
+}
+int main(int argc, char **argv) {
+    if (argc >= 3 && !strcmp(argv[1], "build")) return do_build(argv[2]);
+    if (argc >= 4 && !strcmp(argv[1], "closure")) { rootdir = argv[2]; srcdir = argv[2]; char ab[700]; SNF(ab, 700, "%s/%s", argv[2], argv[3]); nvis = 0; collect_closure_pub(ab); for (int i = 0; i < ncvis; i++) puts(cvis[i]); return 0; }
+    if (argc >= 3 && !strcmp(argv[1], "syms")) { SSet s = {0}; for (int i = 2; i < argc; i++) if (elf_defined_globals(argv[i], &s) < 0) { fprintf(stderr, "unreadable %s\n", argv[i]); return 3; } sset_fin(&s); const char *pv = 0; for (int i = 0; i < s.n; i++) if (!pv || strcmp(pv, s.v[i])) { puts(s.v[i]); pv = s.v[i]; } return 0; }
+    if (argc >= 13 && !strcmp(argv[1], "split")) { g_cachefile = argv[11]; { long tn; char *tb = slurp(argv[12], &tn); if (tb) sy_sha256_hex(tb, tn, g_toolsha); } }
+    if (argc >= 11 && !strcmp(argv[1], "split")) { g_writeall = 1; g_verify = 1; if (argc >= 14 && !strcmp(argv[13], "trust")) { g_writeall = 0; g_verify = 0; } NCELL = atoi(argv[8]); NSUP = atoi(argv[9]); return do_split(argv[2], argv[3], argv[4], argv[5], argv[6], argv[7], 1, argv[10]); }
+    fprintf(stderr, "usage: fnsplit.cx -- split IN OUTDIR TABLE SRCDIR ROOTDIR RESERVED|- CELLS SUPERS KEYSOUT\n       fnsplit.cx -- build CFG.tsv\n"); return 2;
+}

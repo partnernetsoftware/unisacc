@@ -1,0 +1,360 @@
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use driver.objlink
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use cxlib.ckrun
+/* tools/check-ffislot.cx -- host FFI slot support of plain unit objects (v0.1.20 WP2).
+ * usage: cx tools/check-ffislot.cx -- PRODUCT WORKDIR [BASELINE_PRODUCT]      (cwd = source tree root)
+ *   PRODUCT   launcher of a product that carries the x86object host-slot rows (sh PRODUCT -c ... works)
+ *   WORKDIR   absolute scratch directory (created); nothing else is written
+ *   BASELINE  optional product WITHOUT the rows: asserts the old refusal (the red side)
+ * Fixture: the five units of tools/check-cx-sys-ffi.cx (it calls sy_ffi_dlsym/sy_ffi_call/sy_ffi_dlopen for real) plus the
+ * two runtime carriers, compiled with UNISACC_UNIT_PLAIN=1 -c -funit -b lnx/x86_64 -DRT_EXTERN, linked by cx/driver/objlink.cx.
+ * Green: plain tools/sys/ffi.cx compiles; its object carries four type-85 relocations (symbol 0, addends -4 4 12 20 = slots
+ *   0..3 of 8 bytes, PC32 form); the link is a dynamic ET_EXEC (PT_INTERP, PT_DYNAMIC, DT_NEEDED libc.so.6 and libdl.so.2) and
+ *   its stdout and exit code equal the whole-program -run; two links give equal bytes.
+ * Refusals kept: ffi.cx without UNISACC_UNIT_PLAIN is still rejected "object host FFI slot"; plain mode on a target other
+ *   than lnx/x86_64 is refused by name.
+ * Red (each must be refused by name, never linked): slot offset past the block (missing slot 4), negative slot offset,
+ *   the same ffi object twice (duplicate definition rc 4), arm64 machine, unmarked object carrying a slot relocation, a
+ *   marked/unmarked mix, relocation type 86, slot relocation with a symbol, relocation offset outside .text, a truncated object.
+ * Prints PASS/FAIL lines and CHECK_FFISLOT_OK checks=N (exit 0) or CHECK_FFISLOT_FAIL failed=K (exit 1). */
+
+#define PW 4400
+#define fm(...) do { if (cx_fmt(__VA_ARGS__)) { printf("FAIL\tformat-overflow\t\n"); exit(2); } } while (0)
+/* run a linked fixture image under a 20 s timeout */
+static int run_bound(const char *exe, char *out, int cap) { char *av[] = { "/bin/sh", "-c", "exec timeout 20 \"$0\"", (char *)exe, 0 }; int cut = 0; out[0] = 0; return sy_run(av, out, cap, &cut); }
+static int passes, fails;
+static char work[PW], prod[PW];
+
+#define note(ok, name, detail) ckk_note(&passes, &fails, (ok), (name), (detail))
+/* first line of OUT that names a refusal (reject: / error:), cut at the newline */
+static const char *brief(const char *out) {
+    static char b[300];
+    const char *s = out;
+    int i = 0;
+    while (s[i] && s[i] != '\n' && i < 280) { b[i] = s[i]; i++; }
+    b[i] = 0;
+    return b;
+}
+static void path(char *out, const char *leaf) { fm(out, PW, "%s/%s", work, leaf); }
+
+/* run `env VARS exec PRODUCT ARGS` in the cwd; returns rc, combined output in OUT (cap) */
+static int g_quiet;   /* 1: stdout only (stderr of the run goes to /dev/null) */
+static int run_prod(const char *plain, const char *prodp, const char *args, char *out, int cap) {
+    char cmd[PW * 2]; int cut = 0;
+    fm(cmd, sizeof cmd, "UNISACC_RUN_CACHE=0 UNISACC_CACHE_DIR=0 %s exec timeout 80 sh \"$0\" %s 2>%s", plain ? "UNISACC_UNIT_PLAIN=1" : "UNISACC_UNIT_PLAIN=0", args, g_quiet ? "/dev/null" : "&1");
+    char *av[] = { "/bin/sh", "-c", cmd, (char *)prodp, 0 };
+    out[0] = 0;
+    return sy_run(av, out, cap, &cut);
+}
+static int compile(const char *plain, const char *prodp, const char *tgt, const char *src, const char *obj, char *out, int cap) {
+    char args[PW * 2];
+    fm(args, sizeof args, "-c -b %s -funit -DRT_EXTERN %s -o %s", tgt, src, obj);
+    return run_prod(plain[0] == '1', prodp, args, out, cap);
+}
+static unsigned long long le(const unsigned char *p, int w) { unsigned long long v = 0; for (int i = w - 1; i >= 0; i--) v = (v << 8) | p[i]; return v; }
+static void put_le(unsigned char *p, unsigned long long v, int w) { for (int i = 0; i < w; i++) { p[i] = (unsigned char)v; v >>= 8; } }
+
+/* all RELA entries of an ELF64 REL object: calls back with the entry pointer */
+typedef void (*relfn)(unsigned char *ent, void *ctx);
+static void each_rela(unsigned char *b, long n, relfn f, void *ctx) {
+    if (n < 64) return;
+    long shoff = (long)le(b + 0x28, 8); int shnum = (int)le(b + 0x3c, 2);
+    for (int i = 0; i < shnum; i++) {
+        unsigned char *s = b + shoff + (long)i * 64;
+        if (shoff + (long)(i + 1) * 64 > n) return;
+        if (le(s + 4, 4) != 4) continue;
+        long off = (long)le(s + 24, 8), sz = (long)le(s + 32, 8);
+        for (long j = 0; j + 24 <= sz && off + j + 24 <= n; j += 24) f(b + off + j, ctx);
+    }
+}
+typedef struct { int n85; long adds[8]; int symnz; unsigned char *first; } cnt85;
+static void count_cb(unsigned char *e, void *ctx) {
+    cnt85 *c = (cnt85 *)ctx;
+    if ((int)le(e + 8, 4) != 85) return;
+    if (c->n85 < 8) c->adds[c->n85] = (long)le(e + 16, 8);
+    if (le(e + 12, 4)) c->symnz++;
+    if (!c->first) c->first = e;
+    c->n85++;
+}
+static long fsize_read(const char *p, unsigned char **b) { int64_t n = 0; *b = 0; if (sy_read_file(p, b, &n, 1 << 26)) return -1; return (long)n; }
+
+static char objp[8][PW];       /* 0 check, 1 ffi, 2 env, 3 sysnums, 4 text, 5 pg, 6 carrier */
+static const char *units[5] = { "tools/check-cx-sys-ffi.cx", "tools/sys/ffi.cx", "tools/sys/env.cx", "tools/sys/sysnums.cx", "tools/text/text.cx" };
+
+/* link the fixture, with object path IDX replaced by REPL when REPL != 0; extra object EXTRA appended when non-null */
+static int link_fix(int idx, const char *repl, const char *extra, const char *exe, char *why, int cap) {
+    const char *o[10]; int n = 0;
+    for (int i = 0; i < 7; i++) o[n++] = (i == idx && repl) ? repl : objp[i];
+    if (extra) o[n++] = extra;
+    unsigned char *img = 0; long len = 0;
+    int rc = ol_link(n, o, &img, &len);
+    if (rc) { fm(why, (size_t)cap, "%s", ol_error()); return rc; }
+    if (exe && sy_write_file(exe, img, len, 0700)) { fm(why, (size_t)cap, "write failed"); return 99; }
+    fm(why, (size_t)cap, "linked %ld", len);
+    free(img);
+    return 0;
+}
+static int has(const char *hay, const char *needle) { return ckk_has(hay, 1 << 20, needle); }
+
+/* ---- DT_HASH: reader of the SysV table (bounded walk) and a many-symbol shared object for the host loader ---- */
+static unsigned long sysv_hash(const char *s) {
+    unsigned long h = 0, g;
+    while (*s) { h = (h << 4) + (unsigned char)*s++; g = h & 0xf0000000UL; if (g) h ^= g >> 24; h &= ~g; }
+    return h;
+}
+/* symbol index of NAME through hash table H, symtab S, strtab T; -1 when the chain walk does not reach it */
+static long hash_find(const unsigned char *h, const unsigned char *s, const unsigned char *t, const char *name) {
+    unsigned long nb = (unsigned long)le(h, 4), nc = (unsigned long)le(h + 4, 4), i, steps;
+    if (!nb) return -1;
+    i = (unsigned long)le(h + 8 + 4 * (sysv_hash(name) % nb), 4);
+    for (steps = 0; i && i < nc && steps <= nc; steps++) {
+        if (!strcmp((const char *)t + le(s + i * 24, 4), name)) return (long)i;
+        i = (unsigned long)le(h + 8 + 4 * nb + 4 * i, 4);
+    }
+    return -1;
+}
+/* the DT_HASH / DT_SYMTAB / DT_STRTAB file offsets of a linked image (vaddr - 0x400000), or 0 */
+static int image_dyn(unsigned char *b, long n, long *ho, long *so, long *to) {
+    int ph = (int)le(b + 56, 2);
+    *ho = *so = *to = 0;
+    for (int i = 0; i < ph; i++) {
+        unsigned char *p = b + 64 + 56 * i;
+        if ((unsigned)le(p, 4) != 2) continue;
+        long off = (long)le(p + 8, 8), sz = (long)le(p + 32, 8);
+        if (off < 0 || off + sz > n) return 0;
+        for (long j = 0; j + 16 <= sz; j += 16) {
+            long tag = (long)le(b + off + j, 8), v = (long)le(b + off + j + 8, 8) - 0x400000;
+            if (tag == 4) *ho = v; else if (tag == 6) *so = v; else if (tag == 5) *to = v;
+        }
+    }
+    return *ho > 0 && *so > 0 && *to > 0 && *ho + 40 < n && *so + 120 < n && *to + 60 < n;
+}
+#define NSYN 600
+#define NBSYN 13
+/* a minimal ET_DYN with NSYN data symbols "synNNNN" (value of sym i = i * 7 + 1), hash built by ol_hash_fill with NBSYN
+   buckets (about 46 per chain, so every lookup crosses collisions). SKEW 1 moves the chain array up by one entry: the
+   layout of the old, wrong writer. Returns the file size. */
+static long build_so(unsigned char *f, int skew) {
+    long ph = 64, nph = 3, hoff = ph + 56 * nph;
+    long hsz = 8 + 4 * NBSYN + 4 * (NSYN + 1) + 4, soff = (hoff + hsz + 7) & ~7L, tsz;
+    long toff = soff + 24 * (NSYN + 1), dyn, data, i, tot, stroff = 1;
+    memset(f, 0, 65536);
+    unsigned char *st = f + toff;
+    for (i = 1; i <= NSYN; i++) {
+        unsigned char *e = f + soff + 24 * i;
+        char nm[16]; fm(nm, sizeof nm, "syn%04ld", i);
+        memcpy(st + stroff, nm, 8);
+        put_le(e, (unsigned long long)stroff, 4); stroff += 8;
+    }
+    tsz = stroff;
+    dyn = (toff + tsz + 15) & ~15L; data = dyn + 16 * 6; tot = data + 8 * (NSYN + 1);
+    for (i = 1; i <= NSYN; i++) {
+        unsigned char *e = f + soff + 24 * i;
+        e[4] = 0x11; put_le(e + 6, 1, 2); put_le(e + 8, (unsigned long long)(data + 8 * i), 8); put_le(e + 16, 8, 8);
+        put_le(f + data + 8 * i, (unsigned long long)(i * 7 + 1), 8);
+    }
+    ol_hash_fill(f + hoff, NBSYN, NSYN + 1, f + soff, st);
+    if (skew) { unsigned char *c = f + hoff + 8 + 4 * NBSYN; memmove(c + 4, c, 4 * (NSYN + 1)); put_le(c, 0, 4); }
+    put_le(f, 0x464c457fULL | ((unsigned long long)2 << 32) | ((unsigned long long)1 << 40) | ((unsigned long long)1 << 48), 8);
+    put_le(f + 16, 3, 2); put_le(f + 18, 62, 2); put_le(f + 20, 1, 4); put_le(f + 32, 64, 8); put_le(f + 52, 64, 2);
+    put_le(f + 54, 56, 2); put_le(f + 56, (unsigned long long)nph, 2);
+    { unsigned char *p = f + ph;   /* PT_LOAD RWX whole file */
+      put_le(p, 1, 4); put_le(p + 4, 7, 4); put_le(p + 32, (unsigned long long)tot, 8); put_le(p + 40, (unsigned long long)tot, 8); put_le(p + 48, 4096, 8);
+      p += 56; put_le(p, 2, 4); put_le(p + 4, 6, 4); put_le(p + 8, (unsigned long long)dyn, 8); put_le(p + 16, (unsigned long long)dyn, 8);
+      put_le(p + 32, 96, 8); put_le(p + 40, 96, 8); put_le(p + 48, 8, 8);
+      p += 56; put_le(p, 0x6474e551ULL, 4); put_le(p + 4, 6, 4); put_le(p + 48, 16, 8); }
+    { unsigned char *d = f + dyn; long tg[5] = {4, 5, 6, 10, 11}, vl[5] = {hoff, toff, soff, tsz, 24}; int k;
+      for (k = 0; k < 5; k++) { put_le(d + 16 * k, (unsigned long long)tg[k], 8); put_le(d + 16 * k + 8, (unsigned long long)vl[k], 8); } }
+    return tot;
+}
+/* host loader pass: dlopen the object and dlsym all NSYN names; returns the number found with the right value, -1 when dlopen fails */
+static int host_loader_found(const char *so_path) {
+    void *h = sy_ffi_dlopen(so_path, sy_ffi_now_global());
+    int ok = 0;
+    if (!h) return -1;
+    for (int i = 1; i <= NSYN; i++) {
+        char nm[16]; fm(nm, sizeof nm, "syn%04d", i);
+        long *v = (long *)sy_ffi_dlsym(h, nm);
+        if (v && *v == (long)i * 7 + 1) ok++;
+    }
+    sy_ffi_dlclose(h);
+    return ok;
+}
+
+/* mutate a copy of the ffi object and link: returns rc; name gets the refusal text */
+typedef void (*mutfn)(unsigned char *b, long *n);
+static int mutate_link(int idx, mutfn m, char *why, int cap) {
+    unsigned char *b; long n = fsize_read(objp[idx], &b);
+    char mp[PW];
+    if (n < 0) { fm(why, (size_t)cap, "read failed"); return 98; }
+    m(b, &n);
+    path(mp, "mut.o");
+    if (sy_write_file(mp, b, n, 0600)) { fm(why, (size_t)cap, "write failed"); return 98; }
+    free(b);
+    return link_fix(idx, mp, 0, 0, why, cap);
+}
+static void m_addend_past(unsigned char *b, long *n) { cnt85 c = {0}; each_rela(b, *n, count_cb, &c); if (c.first) put_le(c.first + 16, (unsigned long long)(36 - 4), 8); }
+static void m_addend_neg(unsigned char *b, long *n) { cnt85 c = {0}; each_rela(b, *n, count_cb, &c); if (c.first) put_le(c.first + 16, (unsigned long long)(long long)-12, 8); }
+static void m_arm(unsigned char *b, long *n) { (void)n; put_le(b + 18, 183, 2); }
+static void m_unmark(unsigned char *b, long *n) { (void)n; b[6] = 1; }
+static void m_type86(unsigned char *b, long *n) { cnt85 c = {0}; each_rela(b, *n, count_cb, &c); if (c.first) put_le(c.first + 8, 86, 4); }
+static void m_withsym(unsigned char *b, long *n) { cnt85 c = {0}; each_rela(b, *n, count_cb, &c); if (c.first) put_le(c.first + 12, 3, 4); }
+static void m_offset(unsigned char *b, long *n) { cnt85 c = {0}; each_rela(b, *n, count_cb, &c); if (c.first) put_le(c.first, 0x7fffff00ULL, 8); }
+static void m_trunc(unsigned char *b, long *n) { (void)b; *n = *n - 100; }
+
+int main(int argc, char **argv) {
+    char out[8192], why[600], p[PW], exe[PW];
+    const char *baseline = argc > 3 ? argv[3] : 0;
+    if (argc < 3 || argv[2][0] != '/') { fprintf(stderr, "usage: check-ffislot PRODUCT ABS_WORKDIR [BASELINE]\n"); return 2; }
+    fm(prod, sizeof prod, "%s", argv[1]); fm(work, sizeof work, "%s", argv[2]);
+    if (sy_mkdir_all(work, 0700)) { fprintf(stderr, "check-ffislot: cannot create %s\n", work); return 2; }
+
+    /* carriers (same text as tools/dv/dvfbuild.cx dvfb_carrier_text and the pg provider) */
+    { const char *car = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <ctype.h>\n#include <errno.h>\n#include <signal.h>\n#include <unistd.h>\n#include <time.h>\n#include <sys/stat.h>\n#include <sys/time.h>\n#include <dirent.h>\n#include <fcntl.h>\n#include <sys/wait.h>\n";
+      unsigned char *pg; long pn = fsize_read("cx/sys/lnx-x86_64.c", &pg);
+      if (pn < 0) { fprintf(stderr, "check-ffislot: run from the tree root (cx/sys/lnx-x86_64.c)\n"); return 2; }
+      char *pgt = malloc((size_t)pn + 64); fm(pgt, 64, "#include <errno.h>\n"); if (mm_copy(pgt + 19, pn + 45, pg, pn)) return 2; pgt[19 + pn] = 0;
+      path(p, "carrier.c"); sy_write_file(p, car, (long)strlen(car), 0600);
+      path(p, "pg.c"); sy_write_file(p, pgt, 19 + pn, 0600); free(pgt); free(pg); }
+    int bad = 0;
+    for (int i = 0; i < 5; i++) {
+        fm(objp[i], PW, "%s/u%d.o", work, i);
+        if (compile("1", prod, "lnx/x86_64", units[i], objp[i], out, sizeof out)) { printf("compile %s: %s\n", units[i], out); bad++; }
+    }
+    fm(objp[5], PW, "%s/pg.o", work); fm(objp[6], PW, "%s/carrier.o", work);
+    { char a[PW * 2]; fm(a, sizeof a, "-c -b lnx/x86_64 -funit -DRT_EXTERN %s/pg.c -o %s", work, objp[5]); if (run_prod(1, prod, a, out, sizeof out)) bad++;
+      fm(a, sizeof a, "-c -b lnx/x86_64 -funit -DRT_UNIT %s/carrier.c -o %s", work, objp[6]); if (run_prod(1, prod, a, out, sizeof out)) bad++; }
+    note(!bad, "fixture-plain-compile", "5 units + pg + carrier");
+    if (bad) { printf("CHECK_FFISLOT_FAIL failed=%d\n", fails); return 1; }
+
+    /* green: the ffi object and its slot relocations */
+    { unsigned char *b; long n = fsize_read(objp[1], &b); cnt85 c = {0}; each_rela(b, n, count_cb, &c);
+      int ok = n > 64 && b[6] == 0x50 && c.n85 == 4 && c.symnz == 0;
+      for (int i = 0; ok && i < 4; i++) { int f = 0; for (int s = 0; s < 4; s++) if (c.adds[i] == (long)(8 * s - 4)) f = 1; ok = f; }
+      fm(why, sizeof why, "marker=%02x n85=%d symnz=%d", n > 6 ? b[6] : 0, c.n85, c.symnz);
+      note(ok, "green-ffi-object-slot-relocs", why); free(b); }
+    /* refusals kept */
+    { int rc = compile("0", prod, "lnx/x86_64", "tools/sys/ffi.cx", objp[1], out, sizeof out); (void)rc;
+      path(p, "ffi-unplain.o"); rc = compile("0", prod, "lnx/x86_64", "tools/sys/ffi.cx", p, out, sizeof out);
+      note(rc != 0 && has(out, "object host FFI slot"), "kept-refusal-unmarked-ffi-object", brief(out)); }
+    { path(p, "ffi-arm.o"); int rc = compile("1", prod, "lnx/arm64", "tools/sys/ffi.cx", p, out, sizeof out);
+      note(rc != 0 && has(out, "plain-unit-mode"), "kept-refusal-plain-other-target", brief(out)); }
+    { static const char *tg[5] = { "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64", "lnx/riscv64" };   /* every target but lnx/x86_64 */
+      for (int i = 0; i < 5; i++) {
+          char nm[80]; fm(nm, sizeof nm, "kept-refusal-plain-target-%s", tg[i]);
+          path(p, "ffi-tg.o"); int rc = compile("1", prod, tg[i], "tools/sys/ffi.cx", p, out, sizeof out);
+          note(rc != 0 && has(out, "plain-unit-mode") && has(out, tg[i]), nm, brief(out)); } }
+    if (baseline) { path(p, "ffi-base.o"); int rc = compile("1", baseline, "lnx/x86_64", "tools/sys/ffi.cx", p, out, sizeof out);
+      note(rc != 0 && has(out, "object host FFI slot"), "red-baseline-refuses-plain-ffi", brief(out)); }
+
+    /* green: link, dynamic image, behaviour equal to whole-program */
+    path(exe, "chk.exe");
+    int rc = link_fix(-1, 0, 0, exe, why, sizeof why);
+    note(rc == 0 && ol_reloc_count(85) == 4, "green-link-reloc85-applied", why);
+    { unsigned char *b; long n = fsize_read(exe, &b); int interp = 0, dyn = 0, load = 0;
+      if (n > 64 + 56 * 5) { int ph = (int)le(b + 56, 2); for (int i = 0; i < ph; i++) { unsigned t = (unsigned)le(b + 64 + 56 * i, 4); if (t == 3) interp++; if (t == 2) dyn++; if (t == 1) load++; } }
+      int needc = 0, needd = 0; for (long i = 0; i + 10 <= n; i++) { if (!memcmp(b + i, "libc.so.6", 10)) needc = 1; if (!memcmp(b + i, "libdl.so.2", 11)) needd = 1; }
+      fm(why, sizeof why, "interp=%d dynamic=%d load=%d libc=%d libdl=%d", interp, dyn, load, needc, needd);
+      note(interp == 1 && dyn == 1 && load == 2 && needc && needd, "green-dynamic-image-shape", why); free(b); }
+    { char ref[8192], nat[8192]; int r1, r2, cut = 0;
+      g_quiet = 1; r1 = run_prod(0, prod, "tools/check-cx-sys-ffi.cx", ref, sizeof ref); g_quiet = 0;
+      char *av[] = { exe, 0 }; nat[0] = 0; r2 = run_bound(exe, nat, sizeof nat);
+      fm(why, sizeof why, "rc whole=%d plain=%d bytes=%d", r1, r2, (int)strlen(nat));
+      note(r1 == r2 && !strcmp(ref, nat) && has(nat, "failed=0") && strlen(nat) > 100, "green-behaviour-equals-whole-program", why); }
+    { path(p, "chk2.exe"); rc = link_fix(-1, 0, 0, p, why, sizeof why); unsigned char *a, *b2; long na = fsize_read(exe, &a), nb = fsize_read(p, &b2);
+      note(rc == 0 && na == nb && !memcmp(a, b2, (size_t)na), "green-link-deterministic", why); free(a); free(b2); }
+
+    /* a program that defines its own dlopen and dlsym (data and function names of the slots) and still reaches the loader's */
+    { const char *src = "#pragma cx use sys.ffi\n#pragma cx use text.text\n"
+          "void *dlopen(const char *p, int m) { (void)p; (void)m; return (void *)0x1234; }\n"
+          "void *dlsym(void *h, const char *n) { (void)h; (void)n; return (void *)0x5678; }\n"
+          "int main(void) {\n"
+          "    void *h = sy_ffi_dlopen(\"libc.so.6\", sy_ffi_now_global());\n"
+          "    void *f = sy_ffi_dlsym(sy_ffi_default(), \"getpid\");\n"
+          "    void *own = dlsym(0, \"getpid\");\n"
+          "    int k0[1] = {0}; void *v0[1] = {0};\n"
+          "    long ret = 0; int rc = f ? sy_ffi_call(f, SY_FFI_LONG, k0, v0, 0, 0, &ret) : -1;\n"
+          "    printf(\"OWNSYM h_real=%d f_real=%d own=%d call=%d\\n\", h != 0 && h != dlopen(0, 0), f != 0 && f != own, own == (void *)0x5678, rc == 0 && ret > 0);\n"
+          "    return 0;\n}\n";
+      char sp[PW], op[PW], ep[PW], o2[PW], ownout[600]; int cut = 0;
+      path(sp, "ownsym.cx"); path(op, "ownsym.o"); path(ep, "ownsym.exe");
+      /* this unit lives in the scratch directory and uses tree modules: give that directory the tree's package root */
+      { char tree[PW], tgt[PW + 16], lp[PW]; unsigned char *rt = 0; int64_t rn = 0;
+        if (sy_realpath(".", tree, sizeof tree) >= 0 && !sy_read_file("cxroot.tsv", &rt, &rn, 1L << 20)) {
+            path(lp, "cxroot.tsv"); sy_write_file(lp, rt, (long)rn, 0600);
+            fm(tgt, sizeof tgt, "%s/cx", tree); path(lp, "cx"); sy_symlink(tgt, lp);
+            fm(tgt, sizeof tgt, "%s/ext", tree); path(lp, "ext"); sy_symlink(tgt, lp);
+        }
+        free(rt); }
+      sy_write_file(sp, src, (long)strlen(src), 0600);
+      int rc = compile("1", prod, "lnx/x86_64", sp, op, out, sizeof out);
+      const char *o[10]; int n = 0; o[n++] = op;
+      for (int i = 1; i < 7; i++) o[n++] = objp[i];
+      unsigned char *img = 0; long len = 0;
+      int lr = rc ? 98 : ol_link(n, o, &img, &len);
+      (void)o2;
+      if (!lr) { if (sy_write_file(ep, img, len, 0700)) lr = 99; free(img); }
+      char *av[] = { ep, 0 }; ownout[0] = 0;
+      int rr = lr ? 97 : run_bound(ep, ownout, sizeof ownout);
+      fm(why, sizeof why, "compile=%d link=%d run=%d %.60s", rc, lr, rr, ownout);
+      note(rc == 0 && lr == 0 && rr == 0 && has(ownout, "OWNSYM h_real=1 f_real=1 own=1 call=1"), "green-program-defining-own-dlopen-dlsym-links-plain", why); }
+
+    /* glibc only: the loader or libdl missing on the host is a named refusal, never an image that cannot start */
+    { const char *o[8]; unsigned char *img = 0; long len = 0; int r;
+      for (int i = 0; i < 7; i++) o[i] = objp[i];
+      ol_host_probe("/nonexistent/ld-linux-x86-64.so.2", 0, 0); r = ol_link(7, o, &img, &len);
+      note(r == 2 && has(ol_error(), "host-slot-image-is-glibc-only-missing") && has(ol_error(), "/nonexistent/ld-linux"), "red-glibc-loader-missing-refused-by-name", ol_error());
+      ol_host_probe(0, "/nonexistent/libdl.so.2", "/nonexistent2/libdl.so.2"); r = ol_link(7, o, &img, &len);
+      note(r == 2 && has(ol_error(), "host-slot-image-is-glibc-only-missing") && has(ol_error(), "libdl.so.2"), "red-libdl-missing-refused-by-name", ol_error());
+      ol_host_probe(0, 0, 0); r = ol_link(7, o, &img, &len);
+      note(r == 0, "green-default-probe-links", r ? ol_error() : "linked"); if (!r) free(img); }
+
+    /* DT_HASH of the linked image: every slot name is reachable through bucket and chain; the old chain offset is not */
+    { unsigned char *b; long n = fsize_read(exe, &b), ho, so, to; static const char *nm[4] = { "dlopen", "dlsym", "dlclose", "dlerror" };
+      int ok = n > 0 && image_dyn(b, n, &ho, &so, &to), found = 0, oldfound = 0;
+      if (ok) {
+          for (int i = 0; i < 4; i++) if (hash_find(b + ho, b + so, b + to, nm[i]) == i + 1) found++;
+          unsigned char *c = b + ho + 8 + 4;   /* old writer: chain[i] = i + 1 at hash + 12 + 4 * i + 4, chain[1] never written */
+          memset(c, 0, 4 * 5); for (int i = 1; i < 4; i++) put_le(c + 4 + 4 * i, (unsigned long long)(i + 1), 4);
+          for (int i = 0; i < 4; i++) if (hash_find(b + ho, b + so, b + to, nm[i]) == i + 1) oldfound++;
+      }
+      fm(why, sizeof why, "image names found=%d of 4", found);
+      note(ok && found == 4, "green-image-dt-hash-reaches-all-slots", why);
+      fm(why, sizeof why, "old chain offset finds %d of 4", oldfound);
+      note(ok && oldfound < 4, "red-old-dt-hash-chain-offset-loses-symbols", why); }
+    /* DT_HASH against the host dynamic loader: 600 symbols, 13 buckets */
+    { unsigned char *f = malloc(65536); long n = build_so(f, 0); char sp[PW]; path(sp, "syn.so");
+      int found = sy_write_file(sp, f, n, 0600) ? -2 : host_loader_found(sp);
+      fm(why, sizeof why, "host loader found %d of %d", found, NSYN);
+      note(found == NSYN, "green-host-loader-reads-many-symbol-dt-hash", why);
+      n = build_so(f, 1); path(sp, "synold.so");
+      found = sy_write_file(sp, f, n, 0600) ? -2 : host_loader_found(sp);
+      fm(why, sizeof why, "old layout: host loader found %d of %d", found, NSYN);
+      note(found >= 0 && found < NSYN, "red-old-chain-layout-host-loader-loses-symbols", why); free(f); }
+
+    /* red cases */
+    rc = mutate_link(1, m_addend_past, why, sizeof why); note(rc == 2 && has(why, "host-slot-out-of-range"), "red-missing-slot-offset-past-block", why);
+    rc = mutate_link(1, m_addend_neg, why, sizeof why); note(rc == 2 && has(why, "host-slot-out-of-range"), "red-negative-slot-offset", why);
+    rc = link_fix(-1, 0, objp[1], 0, why, sizeof why); note(rc == 4 && has(why, "duplicate symbol"), "red-duplicate-slot-object", why);
+    rc = mutate_link(1, m_arm, why, sizeof why); note(rc == 2, "red-wrong-target-arm64-machine", why);
+    rc = mutate_link(1, m_unmark, why, sizeof why); note(rc == 2 && has(why, "mixed-plain-objects"), "red-unmarked-object-among-plain", why);
+    { /* every object unmarked: only the host-slot rule can refuse */
+      char up[7][PW]; const char *o[7]; int ok = 1;
+      for (int i = 0; i < 7; i++) { unsigned char *b; long n = fsize_read(objp[i], &b); fm(up[i], PW, "%s/un%d.o", work, i); b[6] = 1; sy_write_file(up[i], b, n, 0600); free(b); o[i] = up[i]; }
+      unsigned char *img = 0; long len = 0; int r = ol_link(7, o, &img, &len); (void)ok;
+      note(r == 2 && has(ol_error(), "host-slot-relocation-in-unmarked-object"), "red-wrong-target-unmarked-slot-relocation", ol_error()); }
+    rc = mutate_link(1, m_type86, why, sizeof why); note(rc == 3 && has(why, "unknown relocation type"), "red-tampered-reloc-type", why);
+    rc = mutate_link(1, m_withsym, why, sizeof why); note(rc == 2 && has(why, "host-slot-relocation-with-symbol"), "red-tampered-slot-reloc-symbol", why);
+    rc = mutate_link(1, m_offset, why, sizeof why); note(rc == 2 && has(why, "relocation offset out of section"), "red-tampered-reloc-offset", why);
+    rc = mutate_link(1, m_trunc, why, sizeof why); note(rc != 0 && !has(why, "linked"), "red-truncated-object-refused", why);
+
+    if (fails) { printf("CHECK_FFISLOT_FAIL failed=%d passes=%d\n", fails, passes); return 1; }
+    printf("CHECK_FFISLOT_OK checks=%d\n", passes);
+    return 0;
+}

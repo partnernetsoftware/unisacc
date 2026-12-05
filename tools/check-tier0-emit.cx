@@ -1,0 +1,947 @@
+/* tools/check-tier0-emit.cx - check for cx/tier0/emit.cx.
+ *
+ * Usage: cx tools/check-tier0-emit.cx -- [--repo DIR]
+ *
+ * Writes fixtures into a session temp dir (never the repo): 5 pure-compute cases, 5 reject cases and
+ * a generated 300-function case. For each compute case runs `sh ./unisacc.com emit.cx -- CASE` and
+ * `sh ./unisacc.com CASE --` and requires equal exit codes. Each reject case must exit 3 with a
+ * REJECT line carrying the expected kind and file:line. The 300-function case must match the
+ * reference exit code and report EMIT_MS = min of three in-process parse+emit passes (emit.cx --bench3; the three raw values
+ * are printed as emit_ms_runs; budget 12 ms reported as EMIT_BUDGET ok|over).
+ * Extra cases (10): int32-wrap, hello-via-l0, int-store-value, no-bind-before-reject, args3to6,
+ * try-run-reject-no-exit, use-module-stdio (use closure + fprintf(stderr)/printf/exit, stdout/stderr/rc equal),
+ * use-unreadable (mode-000 module -> REJECT use-read), use-subdir-same-name (module beside the user wins),
+ * exit-twice-deep (two runs in one process, each exit from 60-deep recursion keeps its own code);
+ * run_emit sets CX_TIER0_STATS=1. Not covered: exit inside a program-level sy_guard (needs a function pointer,
+ * which tier0 rejects first; emit still rejects that combination defensively).
+ * Prints T0EMIT_SUMMARY compute_pass=A/6 reject_pass=B/10 extra_pass=C/10 big=pass|fail emit_ms=X; exit 0 only if all pass.
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.env
+#pragma cx use text.fmt
+#pragma cx use text.text
+
+static char g_dir[512], g_repo[512];
+static char g_out[65536];
+
+static void te_out(const char *s) { sy_write_all(1, s, tx_len(s, 1L << 20)); }
+static int put(const char *name, const char *body, char *path) {
+    tx_snprintf(path, 600, "%s/%s", g_dir, name);
+    return sy_write_file(path, body, tx_len(body, 1L << 24), 0644);
+}
+/* run cmd via sh -c, capture stdout+stderr into g_out; returns exit status */
+static int te_run(const char *cmd) {
+    char *av[6]; int cut = 0;
+    av[0] = "timeout"; av[1] = "40"; av[2] = "sh"; av[3] = "-c"; av[4] = (char *)cmd; av[5] = 0; /* per-command deadline */
+    g_out[0] = 0;
+    return sy_run(av, g_out, sizeof g_out, &cut);
+}
+static int run_emit(const char *path) { char c[2048]; tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path); return te_run(c); }
+static int run_ref(const char *path) { char c[2048]; tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com %s -- >/dev/null 2>&1", g_repo, path); return te_run(c); }
+static int te_has(const char *hay, const char *needle) {
+    long i, j, n = tx_len(needle, 4096);
+    for (i = 0; hay[i]; i++) { for (j = 0; j < n && hay[i + j] == needle[j]; j++) ; if (j == n) return 1; }
+    return 0;
+}
+
+static int has_at(const char *s, const char *p) { while (*p) if (*s++ != *p++) return 0; return 1; }
+static double ms_val(const char *s) { double v = 0, f = 0.1; while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0'); if (*s == '.') { s++; while (*s >= '0' && *s <= '9') { v += f * (*s++ - '0'); f /= 10; } } return v; }
+#define NCASE 27
+static const char *cases[NCASE] = {
+    /* S2 structs: enum constants, typedef'd self-referential struct with short / char[] members, anonymous typedef
+       struct (np_result style), union, global struct array walked as a linked list via ->, block copy, sizeof */
+    "enum { K_A, K_B = 5, K_C };\n"
+    "typedef struct node { struct node *next; int v; short s; char tag[6]; } node;\n"
+    "typedef struct { long code; node *head; unsigned char u; } np_result;\n"
+    "union un { int i; char c[8]; };\n"
+    "static node pool[4];\n"
+    "static int sum(np_result *r) { int t = 0; node *p; for (p = r->head; p; p = p->next) t += p->v * 3 + p->tag[1]; return t + (int)r->code; }\n"
+    "int main(void) {\n"
+    "    np_result res; np_result cp; union un w; int i;\n"
+    "    for (i = 0; i < 4; i++) { pool[i].v = i + K_B; pool[i].s = (short)(i - 2); pool[i].tag[1] = (char)('a' + i); pool[i].next = i < 3 ? &pool[i + 1] : 0; }\n"
+    "    res.code = K_C; res.head = &pool[0]; res.u = 250;\n"
+    "    cp = res; w.i = 0x01020304;\n"
+    "    return (sum(&cp) + (int)sizeof(node) + (int)sizeof(np_result) + (int)sizeof(union un) + w.c[0] + cp.u + pool[1].s + (int)(&pool[3] - &pool[0])) & 255;\n"
+    "}\n",
+    "static long fib(long n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }\nint main(void) { return (int)(fib(20) % 251); }\n",
+    "int g = 7; long tbl[16];\nint sum(int *a, int n) { int s = 0; int i; for (i = 0; i < n; i++) s += a[i]; return s; }\n"
+    "int main(void) { int a[10]; int i = 0; while (i < 10) { a[i] = i * g; i++; } for (i = 0; i < 16; i++) { tbl[i] = i << 2; if (i == 12) break; } return (sum(a, 10) + (int)tbl[11]) & 255; }\n",
+    "static int slen(const char *s) { int n = 0; while (*s++) n++; return n; }\n"
+    "static int cnt(const char *s, int c) { int k = 0; for (; *s; s++) { if (*s != c) continue; k++; } return k; }\n"
+    "int main(void) { const char *m = \"hello, tier0 world\"; return slen(m) * 3 + cnt(m, 'o') + (slen(\"ab\" \"cd\") == 4 ? 1 : 0); }\n",
+    "static unsigned long gcd(unsigned long a, unsigned long b) { while (b) { unsigned long t = a % b; a = b; b = t; } return a; }\n"
+    "static int isprime(int n) { int d; if (n < 2) return 0; for (d = 2; d * d <= n; d++) if (n % d == 0) return 0; return 1; }\n"
+    "int main(void) { int c = 0, i; for (i = 0; i < 500; i++) c += isprime(i); return (int)((c + gcd(1071, 462) * 2 + (~5 & 0xf) - (-3) + (!0) + (7 ^ 2) + (1 && 0) + (0 || 9)) & 255); }\n",
+    "int acc;\nstatic void bump(int *p, int k) { *p = *p + k; acc -= k; }\n"
+    "static int collatz(long n) { int s = 0; while (n != 1) { n = (n % 2) ? 3 * n + 1 : n / 2; s++; } return s; }\n"
+    "int main(void) { int x = 3; int *p = &x; char buf[8]; char *q; bump(p, 4); bump(&x, 5); buf[0] = 'a'; buf[1] = 0; q = buf; ++*q; return (collatz(27) + x + acc + buf[0] + (int)(q - buf) + sizeof(long)) & 255; }\n",
+    /* sizeof of an expression (with and without parentheses): arrays keep their size, operands are not evaluated */
+    "int g[5];\ntypedef struct { int a; char t[6]; } S;\n"
+    "int main(void) { int x = 1; char buf[10]; long l[3]; S s; S *p = &s; int *ip = &x;\n"
+    "    return (int)((sizeof buf + sizeof l + sizeof x + sizeof(x) + sizeof g + sizeof *ip + sizeof s + sizeof s.t + sizeof p->t + sizeof buf[0] + sizeof(l[1]) + sizeof ip + sizeof(int) + sizeof(x++)) + x * 100) & 255;\n}\n",
+    /* two-dimensional arrays: global, local and parameter (rows of the stated width), indexing, row decay, sizeof */
+    "static char names[3][8];\nstatic int grid[2][3];\n"
+    "static int first(char t[][8], int i) { return t[i][0] + t[i][1]; }\n"
+    "static int rowsum(int *r, int n) { int s = 0, k; for (k = 0; k < n; k++) s += r[k]; return s; }\n"
+    "int main(void) { int loc[2][4]; int i, j, s = 0;\n"
+    "    for (i = 0; i < 3; i++) { names[i][0] = (char)('a' + i); names[i][1] = (char)i; }\n"
+    "    for (i = 0; i < 2; i++) for (j = 0; j < 3; j++) grid[i][j] = i * 10 + j;\n"
+    "    for (i = 0; i < 2; i++) for (j = 0; j < 4; j++) loc[i][j] = i * 7 + j * 2;\n"
+    "    s = first(names, 2) + rowsum(grid[1], 3) + rowsum(loc[1], 4) + grid[1][2] + loc[0][3] + (int)sizeof grid + (int)sizeof loc[1] + (int)sizeof names[0];\n"
+    "    return s & 255;\n}\n",
+    /* comma operator: statements, for header (init and step), inside parentheses and a subscript */
+    "int main(void) { int i, j, s = 0, a[4];\n"
+    "    for (i = 0, j = 10; i < j; i++, j--) s += i * j;\n"
+    "    i = 1, j = 2; s += (i++, j++, i + j);\n"
+    "    a[0] = 5; a[1] = 6; s += a[(i = 0, 1)] + i;\n"
+    "    return s & 255;\n}\n",
+    /* global array initialisers: unsized with a brace list, sized with fewer elements (rest zero), strings as pointers,
+       char array from a string, enum-sized array, 64-bit and byte elements, sizeof of the unsized arrays */
+    "enum { K = 4 };\n"
+    "static const char *names[] = {\"ab\", \"cde\", \"f\"};\n"
+    "static int tab[5] = {1, -2, 3};\n"
+    "static char msg[] = \"hey\";\n"
+    "static long big[] = {100000000000, 7,};\n"
+    "static unsigned char bytes[K] = {250, 'a'};\n"
+    "int main(void) { int s = 0;\n"
+    "    s += names[1][1] + tab[0] + tab[1] + tab[2] + tab[3] + tab[4] + msg[1] + (int)sizeof msg + (int)(sizeof names / sizeof names[0]);\n"
+    "    s += (int)(big[0] / 100000000000) + (int)big[1] + bytes[0] + bytes[1] + bytes[3] + (int)sizeof tab + (int)sizeof big;\n"
+    "    return s & 255;\n}\n",
+    /* c11: local char arrays from a string: sized with padding, empty string, unsized, several declarators in one line;
+       the stack is dirtied first so the zero tail must really be written */
+    "static void dirty(void) { char x[96]; int i; for (i = 0; i < 96; i++) x[i] = 77; }\n"
+    "static int sum(const char *p, int n) { int k, s = 0; for (k = 0; k < n; k++) s += p[k]; return s; }\n"
+    "int main(void) { int s = 0; dirty();\n"
+    "    { char a[8] = \"abc\", b[4] = \"\", c[] = \"hello\"; int t = 5;\n"
+    "      s += sum(a, 8) + sum(b, 4) + sum(c, 6) + (int)sizeof c + (int)sizeof a + (int)sizeof b + t; }\n"
+    "    return s & 255;\n}\n",
+    /* struct stat: declared by the prelude header (include/cx-flat.h, this target's branch, preprocessed), used as local,
+       through a pointer parameter and with members, sizeof (144); the octal mask 0777 must read as octal (511) */
+    "static int mode_of(struct stat *p) { return (int)(p->st_mode & 0777); }\n"
+    "int main(void) { struct stat st; st.st_mode = 0100644; st.st_size = 5; st.st_nlink = 1;\n"
+    "    return (int)(sizeof st) + (int)st.st_size + mode_of(&st) / 64 + (int)st.st_nlink;\n}\n",
+    /* char array initialised by a brace-wrapped string, global and local: bytes of the string then zeros (97 + 97 + 0 + 0 + 98) */
+    "char g[4] = {\"ab\"};\n"
+    "static const char *names[] = {\"x\", \"yz\"};\n"
+    "int main(void) { char s[4] = {\"ab\"};\n"
+    "    return g[0] + s[0] + s[2] + g[3] + names[1][0] - 'y' + 98 - 97 + 97 - 97; }\n",
+    /* DIR typedef and struct dirent from the prelude header (typedef struct {...} DIR; found by its closing line) */
+    "static int fdof(DIR *d) { return d->fd + d->pos; }\n"
+    "int main(void) { DIR dd; dd.fd = 3; dd.pos = 4; dd.len = 0;\n"
+    "    return ((int)(sizeof(DIR)) & 127) + fdof(&dd) + (int)sizeof(struct dirent);\n}\n",
+    /* struct parameters by value (16 bytes or less, SysV INTEGER slots): a pointer+length span, a pair of ints,
+       mixed with scalars, and past the sixth slot */
+    "typedef struct { const char *s; long n; } span;\n"
+    "struct pt { int x; int y; };\n"
+    "static int eq(span w, const char *lit) { return w.n == 3 && w.s[0] == lit[0]; }\n"
+    "static long sum(long a, span w, long b, struct pt p) { return a + w.n + b + p.x * 10 + p.y; }\n"
+    "static long many(long a, long b, long c, long d, span w, long e) { return a + b + c + d + w.n * 100 + e; }\n"
+    "int main(void) { span w; struct pt p; long r;\n"
+    "    w.s = \"abc\"; w.n = 3; p.x = 2; p.y = 5;\n"
+    "    r = sum(1, w, 4, p) + eq(w, \"axx\") * 100;\n"
+    "    r += many(1, 2, 3, 4, w, 5);\n"
+    "    return (int)(r & 255);\n}\n",
+    /* struct flock: declared in an #ifdef __APPLE__ / #else pair with no include guard: both branches are taken whole and
+       the host branch picked (sizeof 32 and member offsets from the header) */
+    "int main(void) { struct flock fl; fl.l_type = 3; fl.l_whence = 0; fl.l_start = 5; fl.l_len = 7; fl.l_pid = 1;\n"
+    "    return (int)sizeof fl + fl.l_type + (int)fl.l_start + (int)fl.l_len + fl.l_whence; }\n",
+    /* nested struct members: an anonymous inner struct, a named inner struct, and (below, lib-typedef-nested) a library
+       typedef member; the outer record's fields stay contiguous whatever is defined inside its body */
+    "struct in2 { long x; long y; };\n"
+    "struct outer { long a; struct { long p; char q; } mid; struct in2 in; long z; };\n"
+    "static long get(const struct outer *o) { return o->mid.p + o->mid.q + o->in.y + o->z; }\n"
+    "int main(void) { struct outer w; w.a = 1; w.mid.p = 10; w.mid.q = 3; w.in.x = 5; w.in.y = 6; w.z = 20;\n"
+    "    return (int)(get(&w) + w.a + (long)sizeof w - 56 + w.in.x); }\n",
+    /* qualifiers after the `*` of a declarator (`const char *const NAME[N]`, `char *volatile p`, parameters, members, casts),
+       with the array length from a #define */
+    "#define NN 3\n"
+    "static const char *const NAME[NN] = { \"a\", \"bc\", \"def\" };\n"
+    "struct h { const char *k; char *volatile v; };\n"
+    "static int len(const char *const s) { int n = 0; while (s[n]) n++; return n; }\n"
+    "int main(void) { char buf[2]; struct h x; char *const p = buf; x.k = NAME[2]; x.v = p; buf[0] = 4;\n"
+    "    return len(NAME[1]) + len(x.k) + NAME[1][1] + x.v[0] + (int)sizeof NAME / 8; }\n",
+    /* local struct brace initialisers: partial lists (rest zero), nested struct and array members, string for a char
+       member, pointer/length pairs, the one-element `{ 0 }` zeroing idiom */
+    "typedef struct { const char *s; long n; } span;\n"
+    "struct in { int a; char b; };\n"
+    "struct big { long x; struct in i; int arr[3]; span sp; char tag[4]; };\n"
+    "int main(void) {\n"
+    "    span a = { 0, 0 }, b = { \"xyz\", 3 };\n"
+    "    struct big w = { 7, { 2, 'c' }, { 1, 2 }, { \"hi\", 2 }, \"ab\" };\n"
+    "    struct in z = { 0 };\n"
+    "    struct in q = { 5 };\n"
+    "    return (int)(a.n + b.n + w.x + w.i.a + w.i.b + w.arr[0] + w.arr[1] + w.arr[2] + w.sp.n + w.sp.s[1] + w.tag[1] + w.tag[3] + z.a + z.b + q.a + q.b);\n}\n",
+    /* goto and labels: forward jump out of a nested loop, backward jump (a retry loop), a label before another
+       label and before the closing brace, a skipped statement */
+    "static int find(const int *a, int n, int v) {\n"
+    "    int i, j;\n"
+    "    for (i = 0; i < n; i++) {\n"
+    "        for (j = 0; j < 3; j++) { if (a[i] == v && j == 1) goto found; }\n"
+    "        if (a[i] < 0) goto bad;\n"
+    "    }\n"
+    "    return -1;\n"
+    "found:\n"
+    "    return i;\n"
+    "bad:\n"
+    "    return -2;\n"
+    "}\n"
+    "int main(void) {\n"
+    "    int a[4], t = 0, n = 0;\n"
+    "    a[0] = 5; a[1] = 6; a[2] = 7; a[3] = 8;\n"
+    "again:\n"
+    "    n++;\n"
+    "    if (n < 4) { t += n; goto again; }\n"
+    "    t += find(a, 4, 7) * 10;\n"
+    "    t += find(a, 4, 9);\n"
+    "    goto end;\n"
+    "    t = 99;\n"
+    "end:\n"
+    "    return t & 255;\n}\n",
+    /* two-dimensional array members of structs (`} TpPkg;` and `typedef struct DwTask {...}` in the census): sizeof and
+       element access, with sizes from a #define and an expression */
+    "#define R 3\n"
+    "typedef struct { int n; char name[R][8]; long grid[2][R * 2]; int m; } T;\n"
+    "struct DwT { char id[4], title[8]; char acc[2][16]; int nacc; };\n"
+    "typedef struct DwTask { char id[4], t[8]; long done; char acc[2][16]; int nacc, nsnap; struct DwT *snap; } DwTask;\n"
+    "int main(void) {\n"
+    "    T v; DwTask d; int i, j, s = 0;\n"
+    "    for (i = 0; i < R; i++) for (j = 0; j < 8; j++) v.name[i][j] = (char)(i * 8 + j);\n"
+    "    for (i = 0; i < 2; i++) for (j = 0; j < 6; j++) v.grid[i][j] = i * 10 + j;\n"
+    "    v.m = 7; d.acc[1][3] = 9; d.nacc = 2;\n"
+    "    s = v.name[2][5] + (int)v.grid[1][4] + v.m + d.acc[1][3] + d.nacc + (int)sizeof(T) + (int)sizeof(DwTask);\n"
+    "    return s & 255;\n}\n",
+    /* double, step 1: loads and stores, + - * / with int operands converted, unary minus, int <-> double casts and
+       assignment conversions, double parameters and results between functions of the unit, arrays and pointers of double,
+       compound assignment into an int; no literals or comparisons (step 2) */
+    "static double half(double x) { return x / 2; }\n"
+    "static double scale(double x, int k, double y) { return x * k + y; }\n"
+    "static int trunc_d(double x) { return (int)x; }\n"
+    "static double fromint(int n) { return n; }\n"
+    "int main(void) {\n"
+    "    double a, b, c; int i = 7; long l = 100; double arr[3]; double *p = &a;\n"
+    "    a = i;\n"
+    "    b = a * 3 + l;\n"
+    "    c = b - a / 2;\n"
+    "    arr[0] = c; arr[1] = -a; arr[2] = half(c);\n"
+    "    *p = arr[0] + arr[1] + arr[2];\n"
+    "    i = (int)(*p) + trunc_d(scale(a, 2, 1)) + (int)fromint(5);\n"
+    "    i += a;\n"
+    "    return (i + (int)(c * 2)) & 255;\n}\n",
+    /* double in boolean context: -0.0 is false (equal to zero), NaN is true; if, while, for, do-while, ?:, !, && and ||
+       (z = 0, nz = -0.0, nan = 0/0; expected 111, equal to the reference) */
+    "int main(void) {\n"
+    "    double z = 0, nz, nan, one = 1; int s = 0, i = 0;\n"
+    "    nz = -z; nan = z / z;\n"
+    "    if (z) s |= 1;\n"
+    "    if (nz) s |= 2;\n"
+    "    if (nan) s |= 4;\n"
+    "    if (one) s |= 8;\n"
+    "    s |= (!nz) << 4;\n"
+    "    s |= (!nan) << 5;\n"
+    "    s |= (z || nz) << 6;\n"
+    "    s |= (nan && one) << 7;\n"
+    "    while (nz) { s |= 256; break; }\n"
+    "    for (; nan; ) { i++; break; }\n"
+    "    do { i += 2; } while (nz);\n"
+    "    s += (nz ? 1000 : 0) + (nan ? 2000 : 0);\n"
+    "    return (s + i) & 255;\n}\n",
+    /* double literals and comparisons: .5 1.5 2e3 1.25e-2 07.5 3. ; < <= > >= == != on ordered values, -0.0 vs 0.0, and NaN
+       (every ordered test false, == false, != true); equal to the reference */
+    "int main(void) {\n"
+    "    double a = 1.5, b = .5, c = 2e3, d = 1.25e-2, e = 07.5, f = 3., z = 0, nz, nan;\n"
+    "    int s = 0;\n"
+    "    nz = -z; nan = z / z;\n"
+    "    s += (a < c) + (a <= a) * 2 + (c > a) * 4 + (c >= c) * 8 + (a == 1.5) * 16 + (a != b) * 32;\n"
+    "    s += (d < b) * 64 + (e > f) * 128 + (z == nz) * 256 + (nz < z) * 512 + (f == 3) * 1024;\n"
+    "    s += (nan == nan) * 2048 + (nan != nan) * 4096 + (nan < 1) * 8192 + (nan >= nan) * 16384 + (1 > nan) * 32768;\n"
+    "    s += (nan <= 0) * 65536 + (nan != 0) * 131072 + (a + b == 2.0) * 262144;\n"
+    "    s += (int)(e * 2);\n"
+    "    return (s ^ (s >> 8) ^ (s >> 16)) & 255;\n}\n",
+    /* a return value narrows to the return type (unsigned char 300 -> 44, int 2^32+1 -> 1, short -1 stays -1), and a comparison,
+       !, && and || have type int (sizeof 4, not 8); every check true gives 1+2+4+8+16+32+64 = 127, equal to the reference */
+    "static unsigned char g(void) { return 300; }\n"
+    "static int k(void) { return 4294967297L; }\n"
+    "static short sh(void) { return -1; }\n"
+    "int main(void) {\n"
+    "    int a = 1, b = 2, r = 0;\n"
+    "    if (g() == 44) r += 1;\n"
+    "    if (k() == 1) r += 2;\n"
+    "    if (sh() == -1) r += 4;\n"
+    "    r += (sizeof(a < b) == 4) * 8 + (sizeof(a && b) == 4) * 16 + (sizeof(!a) == 4) * 32 + (sizeof(a == b) == 4) * 64;\n"
+    "    return r;\n}\n",
+    /* unsigned long above 2^63: < <= > >= use setb/setbe/seta/setae, / and % use div, >> and >>= use shr (a literal with an L and U suffix or bit 63
+       set is unsigned long); equal to the reference (252) */
+    "int main(void) {\n"
+    "    unsigned long a = 0x8000000000000001UL, b = 3, c = 0xFFFFFFFFFFFFFFFFUL;\n"
+    "    int r = 0;\n"
+    "    r += (a > b) + (b < a) * 2 + (c >= a) * 4 + (a <= c) * 8 + (a / b == 3074457345618258603UL) * 16 + (a % b == 0) * 32 + (a >> 63 == 1) * 64 + (c >> 60 == 15) * 128;\n"
+    "    c >>= 1;\n"
+    "    r += (c == 0x7FFFFFFFFFFFFFFFUL) * 256 + (c / 1UL == c) * 512;\n"
+    "    return (r ^ (r >> 8)) & 255;\n}\n",
+    /* global double objects: a sized and an unsized const table of double and integer literals (negated, -0.0), and a scalar */
+    "static const double tab[] = { 1.5, 2, -3.25, 300.5, -0.0, 1e2 };\n"
+    "static double two[4] = { .5, 7 };\n"
+    "static double gs = 2.5, gn = -4;\n"
+    "int main(void) {\n"
+    "    double s = 0; int i, z;\n"
+    "    for (i = 0; i < 6; i++) s = s + tab[i];\n"
+    "    s = s + two[0] + two[1] + two[2] + two[3] + gs * gn;\n"
+    "    z = (tab[4] == 0) + (1 / tab[4] < 0 ? 0 : 0);\n"
+    "    return ((int)(s * 4) + z) & 255;\n}\n",
+};
+#define NREJ 39
+static const char *rej[NREJ][3] = {
+    { "struct s { int n;\n char d[]; };\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":2\t" },
+    { "struct s { int n; } __attribute__((packed));\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":1\t" },
+    { "struct s { long n[3]; };\nstatic int f(struct s v) { return (int)v.n[0]; }\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":2\t" }, /* by-value structs of at most 16 bytes run since c15; larger still reject */
+    { "struct s { char d[5000]; };\nstatic struct s f(void) { struct s v; v.d[0] = 1; return v; }\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":2\t" }, /* struct returns by value run since the hidden-pointer convention; a result over 4096 bytes still rejects */
+    { "struct s { long n[3]; };\nstatic int f(long v) { return (int)v; }\nint main(void){ struct s a; a.n[0] = 1;\n return f(a);}\n", "REJECT\tstruct\t", ":4\t" },
+    { "struct s { int a : 3; };\nint main(void){return 0;}\n", "REJECT\tstruct\t", ":1\t" }, /* structs run since S2; bitfields still reject */
+    { "int main(void){ int a = 0, b = 0;\n (a, b) = 9;\n return b; }\n", "REJECT\tsyntax\t", ":2\t" },   /* a comma expression is not an lvalue */
+    { "int main(void){ int a = 0, b = 0;\n (a, b)++;\n return b; }\n", "REJECT\tsyntax\t", ":2\t" },
+    { "int main(void){\n goto nowhere;\n return 0; }\n", "REJECT\tsyntax\t", "goto to an undefined label" },
+    { "int main(void){\n a: ;\n a: ;\n return 0; }\n", "REJECT\tsyntax\t", ":3\tduplicate label" },
+    { "int main(void){\n return 089; }\n", "REJECT\tsyntax\t", ":2\tinvalid octal literal" },        /* 8 and 9 are not octal digits */
+    { "int main(void){\n float d = 1;\n return 0;}\n", "REJECT\tfloat\t", ":2\t" }, /* double runs since c22 (step 1); float, literals and comparisons still reject */
+    { "int main(void){ double a = 3;\n if (a % 2) return 1;\n return 0; }\n", "REJECT\tfloat\t", ":2\tdouble operator other than" },
+    { "int main(void){ double a = 3;\n a = 1.5f;\n return 0; }\n", "REJECT\tfloat\t", ":2\tfloating literal" },
+    { "int main(void){\n unsigned long u = 18446744073709551615UL; double d = (double)u;\n return (int)(d / 1e18); }\n", "REJECT\tfloat\t", ":2\tunsigned long converted to or from double" },
+    { "int main(void){ double d = 1e19;\n unsigned long u = (unsigned long)d;\n return u > (1UL << 63); }\n", "REJECT\tfloat\t", ":2\tunsigned long converted to or from double" },
+    { "static double sq(double x){ return x * x; }\nint main(void){\n double (*fp)(double) = sq;\n return (int)fp(3); }\n", "REJECT\tfloat\t", ":3\tfunction pointer returning double" },
+    { "static double h(void){ return 1.5; }\nint main(void){\n int (*fp)(double) = 0;\n return fp == 0; }\n", "REJECT\tfloat\t", ":3\tfunction pointer with a double parameter" },
+    { "int main(void){ return (int)g(); }\nstatic double g(void){ return 2.5; }\n", "REJECT\tfloat\t", ":1\tcall of a function with double in its signature before its declaration" },
+    { "static int t[2] = { 1,\n 2.5 };\nint main(void){ return t[0]; }\n", "REJECT\tunsupported-decl\t", ":2\tarray size must be a constant" },
+    { "static double t[2] = { 1,\n x };\nint main(void){ return 0; }\n", "REJECT\tunsupported-decl\t", ":2\tnon-constant global initialiser" },
+    { "int main(void){ double a = 3;\n a++;\n return 0; }\n", "REJECT\tfloat\t", ":2\t++ or -- on a double" },
+    { "int main(void){ double a = 3; int v[4];\n return v[a];\n }\n", "REJECT\tfloat\t", ":2\tdouble array subscript" },
+    { "int main(void){ double a = 3;\n char *p = (char *)a;\n return p == 0; }\n", "REJECT\tfloat\t", ":2\tcast between double and a pointer" },
+    { "int main(void){\n case 1: return 2;\n return 0;}\n", "REJECT\tsyntax\t", ":2\tcase outside switch" },
+    { "static int f(void){return 1;}\nint main(void){ int (*p[2])(void);\n return 0;}\n", "REJECT\tfunction-pointer\t", ":2\t" },
+    { "int main(void){\n return g(1);}\n", "REJECT\tundef-callee\t", ":2\t" },
+    { "typedef struct { int x; } A; typedef struct { long y; long z; } B;\nstatic A f(void) { B b; b.y = 1; b.z = 2; return b; }\nint main(void) { return f().x; }\n", "REJECT\tstruct\t", ":2\treturned value is not the declared struct type" },
+    { "int main(void) {\n    unsigned long f(void);\n    return f() > 0;\n}\nunsigned long f(void) { return 1UL << 63; }\n", "REJECT\tunsupported-decl\t", ":2\tblock-scope prototype return type" }, /* the skipped prototype used to give a signed compare: wrong-accept */
+    { "int two(int a, int b) { return a + b; }\nint main(void) {\n return two(1);\n}\n", "REJECT\targ-count\t", ":3\ttwo takes 2 arguments, called with 1" }, /* argument counts were never checked: two(1) ran with a garbage second argument */
+    { "int two(int a, int b) { return a + b; }\nint main(void) {\n return two(1, 2, 3);\n}\n", "REJECT\targ-count\t", ":3\ttwo takes 2 arguments, called with 3" },
+    { "int later(int a);\nint main(void) {\n return later(1, 2);\n}\nint later(int a) { return a; }\n", "REJECT\targ-count\t", ":3\tlater takes 1 arguments, called with 2" },
+    { "struct P { int x; int y; };\nint main(void) { struct P a; a.x = 1; a.y = 2;\n return a + 1;\n}\n", "REJECT\tsyntax\t", ":3\tstruct operand of a binary operator" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint g(void) {\n return mk(1);\n}\nint main(void) { return g(); }\n", "REJECT\tstruct\t", ":4\treturn of a struct value" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint main(void) {\n struct P *q = &mk(1);\n return q->x;\n}\n", "REJECT\tunsupported-expr\t", ":4\taddress of non-lvalue" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint main(void) {\n return mk(1) == mk(1);\n}\n", "REJECT\tsyntax\t", ":4\tstruct operand of a binary operator" },
+    { "struct P { int x; int y; };\nstruct P mk(int v) { struct P p; p.x = v; p.y = v; return p; }\nint main(void) {\n int *q = &mk(1).y;\n return *q;\n}\n", "REJECT\tunsupported-expr\t", ":4\taddress of non-lvalue" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint main(void) {\n mk(1).x = 5;\n return 0;\n}\n", "REJECT\tsyntax\t", ":4\tassignment to non-lvalue" },
+    { "struct P { int x; };\nstruct P mk(int v) { struct P p; p.x = v; return p; }\nint main(void) { struct P p = mk(3);\n p += 1;\n return 0;\n}\n", "REJECT\tunsupported-expr\t", ":4\tcompound assignment to a struct" },
+};
+
+int main(int argc, char **argv) {
+    int i, cp = 0, rp = 0, big = 0, extra = 0; char path[600], b[1024]; const char *td; static char gen[1 << 20]; long gn = 0;
+    tx_snprintf(g_repo, sizeof g_repo, ".");
+    for (i = 1; i + 1 < argc; i++) if (!tx_cmp(argv[i], tx_len(argv[i], 16), "--repo", 6)) tx_snprintf(g_repo, sizeof g_repo, "%s", argv[i + 1]);
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "t0emit", g_dir, (int)sizeof g_dir) != 0) { te_out("cannot create fixture dir\n"); return 2; }
+    for (i = 0; i < NCASE; i++) {
+        char nm[32]; int e, r;
+        tx_snprintf(nm, sizeof nm, "c%d.cx", i + 1);
+        if (put(nm, cases[i], path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path);
+        tx_snprintf(b, sizeof b, "CASE\t%s\temit=%d\tref=%d\t%s\n", nm, e, r, e == r ? "PASS" : "FAIL");
+        te_out(b); if (e == r) cp++;
+    }
+    for (i = 0; i < NREJ; i++) {
+        char nm[32]; int e, ok;
+        tx_snprintf(nm, sizeof nm, "r%d.cx", i + 1);
+        if (put(nm, rej[i][0], path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path);
+        ok = e == 3 && te_has(g_out, rej[i][1]) && te_has(g_out, rej[i][2]);
+        tx_snprintf(b, sizeof b, "REJCASE\t%s\trc=%d\t%s\n", nm, e, ok ? "PASS" : "FAIL");
+        te_out(b); if (ok) rp++;
+    }
+    /* int32-wrap: int stores truncate to 32 bits and loads/casts sign-extend, like the reference compiler */
+    {
+        int e, r;
+        if (put("int32wrap.cx", "int main(void) { int x = 2147483647; int y; x = x + 1; y = (int)4294967301; x++; return (x < 0 ? 7 : 9) + y + (x == -2147483647 ? 20 : 0); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path);
+        extra += e == r;
+        tx_snprintf(b, sizeof b, "CASE\tint32-wrap\temit=%d\tref=%d\t%s\n", e, r, e == r ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* hello-via-l0: an undefined callee resolves by name in the L0 objects (T0_L0DIR from t0-l0lib build) */
+    {
+        char c[2048]; int e, ok;
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com tools/t0-l0lib.cx -- build %s/l0 2>&1", g_repo, g_dir);
+        e = te_run(c);
+        if (put("hello.cx", "int main(void) { sy_printf(\"hello world %d\\n\", 42); return 5; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>/dev/null", g_repo, g_dir, path);
+        if (e == 0) e = te_run(c); else e = -1;
+        ok = e == 5 && te_has(g_out, "hello world 42\n");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\thello-via-l0\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* stdio-stream-values: stdout/stderr as plain values (fwrite, fputc, fflush) are the prelude's (FILE *)((1 << 62) + n)
+       pointers, which the L0 stdio functions accept; output order with sy_printf is kept */
+    {
+        char c[2048]; int e, ok;
+        if (put("stdio.cx", "int main(void) { char b[3]; b[0] = 'o'; b[1] = 'k'; b[2] = 10; sy_printf(\"a\\n\"); fwrite(b, 1, 3, stdout); fputc('!', stdout); fputc(10, stdout); fflush(stdout); sy_printf(\"z\\n\"); return 7; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>/dev/null", g_repo, g_dir, path);
+        e = te_run(c);
+        ok = e == 7 && te_has(g_out, "a\nok\n!\nz\n");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tstdio-stream-values\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-enum-constant: an enumerator declared by a used library module (sysx.run: PX_TRUNC_OUT = 1, PX_TRUNC_ERR = 2) is
+       found by reading that module's enum when the name is otherwise undeclared; fixed oracle 21 */
+    {
+        char c[2048]; int e, ok;
+        if (put("libenum.cx", "#pragma cx use sysx.run\nint main(void) { int t = 3; return (t & PX_TRUNC_OUT) + (t & PX_TRUNC_ERR) * 10; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, path);
+        e = te_run(c); ok = e == 21;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-enum-constant\trc=%d\twant=21\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-cx-fmt-stat: cx_fmt and stat are static in cx-flat.h (no L0 symbol); the carrier exports t0_cx_fmt and t0_stat, generated from the
+       header's own definitions (tools/t0-l0lib.cx, exec/facts/tier0-l0wrap.tsv), and the prelude table maps the names to them.  cx_fmt: 0 when the
+       text fits, -1 with an empty buffer when it does not (and for a zero capacity or null format); stat: 0 for a directory, -1 for a missing path.
+       Fixed oracle 1+2+4+8+16+32+64 = 127, equal to the reference -run */
+    {
+        char c[4096]; int e, ok;
+        if (put("cfmt.cx", "int main(void) {\n    char b[8]; struct stat st; int r1, r2, r3, d, r4, r5; char e1[4];\n"
+                           "    r1 = cx_fmt(b, sizeof b, \"v=%d\", 42);\n    d = b[0] == 'v' && b[3] == '2';\n"
+                           "    r2 = cx_fmt(b, 4, \"v=%d\", 12345);\n    r3 = stat(\".\", &st);\n"
+                           "    r4 = stat(\"/nonexistent_t0_path\", &st);\n    r5 = cx_fmt(e1, 0, \"x\");\n"
+                           "    return (r1 == 0) + (r2 == -1) * 2 + (b[0] == 0) * 4 + (r3 == 0) * 8 + (r4 == -1) * 16 + ((st.st_mode & 0170000) == 0040000) * 32 + (r5 == -1 && d) * 64;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 127 127");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-cx-fmt-stat\t%s\twant=RC 127 127\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-header-statics: strcspn, memchr, getpid, getuid, mkdir, cx_write, chdir (static in cx-flat.h, exported as t0_NAME by the generated
+       wrappers): fixed oracle 1+2+4+8+16+32+64+128 = 255 (mkdir of a new directory, a file written into it, chdir into it) */
+    {
+        char c[4096], src[3000]; int e, ok;
+        tx_snprintf(src, sizeof src, "int main(void) {\n    int r = 0; char *p; mode_t m = 0755;\n"
+                    "    if (strcspn(\"hello world\", \" \") == 5) r += 1;\n"
+                    "    p = memchr(\"abcdef\", 'd', 6); if (p && p[0] == 'd' && p[1] == 'e') r += 2;\n"
+                    "    if (memchr(\"abc\", 'z', 3) == 0) r += 4;\n"
+                    "    if (getpid() > 0) r += 8;\n"
+                    "    if (getuid() >= 0) r += 16;\n"
+                    "    if (mkdir(\"%s/wd\", m) == 0) r += 32;\n"
+                    "    if (cx_write(\"%s/wd/f\", \"hi\", 2) == 0) r += 64;\n"
+                    "    if (chdir(\"%s/wd\") == 0) r += 128;\n"
+                    "    return r;\n}\n", g_dir, g_dir, g_dir);
+        if (put("hdrst.cx", src, path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; echo RC $?", g_repo, g_dir, path);
+        e = te_run(c); ok = te_has(g_out, "RC 255");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-header-statics\t%s\twant=RC 255\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* string-concat: adjacent string literals concatenate in global initialisers (char array and pointer) and across lines (the lexer joins them):
+       sizeof "ab""cd" = 5, "x""y"[1] = 121; 5 + 121 - 100 = 26, equal to the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("scat.cx", "static const char want[] = \"ab\"\n  \"cd\";\nstatic const char *p = \"x\" \"y\";\nint main(void) {\n    return sizeof want + p[1] - 100;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 26 26");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tstring-concat\t%s\twant=RC 26 26\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* block-prototype: block-scope function prototypes (unnamed parameters, varargs, extern) are skipped; a double in one is refused; equal to the reference (42) */
+    {
+        char c[4096]; int e, ok;
+        if (put("bpro.cx", "int main(void) {\n    int sy_x(const char *, const char *);\n    int ext(int, ...);\n    extern int twice(int);\n    return twice(21);\n}\nint twice(int x) { return x * 2; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 42 42");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tblock-prototype\t%s\twant=RC 42 42\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* array-of-structs: static arrays of structs (string pointer, int, char array members, unsized count) and a 2-D int array, braces per element;
+       kinds[1].v * 10 + kinds[2].v + the name and tag bytes + m[1][2] + 3 elements: equal to the reference (65) */
+    {
+        char c[4096]; int e, ok;
+        if (put("sarr.cx", "typedef struct { const char *name; int v; char tag[4]; } Kind;\nstatic const Kind kinds[] = {\n    { \"alpha\", 3, \"ab\" },\n    { \"beta\", 4, \"c\" },\n    { \"g\", 5 },\n};\nstatic int m[2][3] = { {1, 2, 3}, {4, 5, 6} };\nint main(void) {\n    return kinds[1].v * 10 + kinds[2].v + kinds[0].name[1] - 97 + kinds[0].tag[1] - 98 + m[1][2] + (int)(sizeof kinds / sizeof kinds[0]);\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 65 65");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tarray-of-structs\t%s\twant=RC 65 65\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* many-params: functions of 19 and 18 parameters (the 7th and later travel on the stack, an odd and an even count), called with that many
+       arguments; equal to the reference (72) */
+    {
+        char c[4096]; int e, ok;
+        if (put("m19.cx", "static long f(long a1,long a2,long a3,long a4,long a5,long a6,long a7,long a8,long a9,long a10,long a11,long a12,long a13,long a14,long a15,long a16,long a17,long a18,long a19) { return a1+a2*2+a6*6+a7*7+a16*16+a17+a18+a19*19; }\nstatic long g(long a1,long a2,long a3,long a4,long a5,long a6,long a7,long a8,long a9,long a10,long a11,long a12,long a13,long a14,long a15,long a16,long a17,long a18) { return a1+a7+a18*5; }\nint main(void) { return (int)((f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19) + g(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18)) % 256); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 72 72");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tmany-params\t%s\twant=RC 72 72\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-modules: on-demand L0 module objects (exec/facts/tier0-l0mods.tsv): a program that uses sysx.reaper and sys.fs binds rp_subreaper, sy_read_file
+       and sy_disk_avail_mb (1 + 2 + 4 = 7; an emit-only oracle, the reference cannot resolve `use sysx.reaper` from a temporary directory), and a program that
+       uses no module still loads exactly the 5 base objects (T0_L0_OBJECTS=5) */
+    {
+        char c[4096]; int e, ok;
+        if (put("lmod.cx", "#pragma cx use sysx.reaper\n#pragma cx use sys.fs\nint main(void) {\n    unsigned char *b = 0; int64_t n = 0; int r = 0;\n    if (rp_subreaper() == 0) r += 1;\n    if (sy_read_file(\"cx/sys/fs.cx\", &b, &n, 1 << 24) == 0 && n > 1000) r += 2;\n    if (sy_disk_avail_mb(\"/tmp\") > 0) r += 4;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; echo RC $?", g_repo, g_dir, path);
+        e = te_run(c); ok = te_has(g_out, "RC 7");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-modules\t%s\twant=RC 7\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+        if (put("lmod0.cx", "int main(void) {\n    printf(\"x\\n\");\n    return 0;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 CX_TIER0_STATS=1 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1 >/dev/null | grep T0_L0_OBJECTS", g_repo, g_dir, path);
+        e = te_run(c); ok = te_has(g_out, "T0_L0_OBJECTS=5");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-modules-unused\t%s\twant=T0_L0_OBJECTS=5\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-header-statics2: strspn, mkdtemp, ftell, unlink and pclose through the generated wrappers: 1+2+4+8+16 = 31, equal to the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("hws2.cx", "int main(void) {\n    int r = 0; char t[32] = \"/tmp/t0dXXXXXX\"; char *d;\n    if (strspn(\"aabbc\", \"ab\") == 4) r += 1;\n    d = mkdtemp(t); if (d && d[0] == 47) { r += 2; }\n    FILE *f = fopen(\"/tmp/t0_ft.txt\", \"wb\"); if (f) { fputs(\"hello\", f); if (ftell(f) == 5) r += 4; fclose(f); }\n    if (unlink(\"/tmp/t0_ft.txt\") == 0) r += 8;\n    FILE *p = popen(\"true\", \"r\"); if (p && pclose(p) == 0) r += 16;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 31 31");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-header-statics2\t%s\twant=RC 31 31\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* big-statics: static zero-initialised arrays of 32 MB and 3 MB (the data area holds 64 MB; it held 1 MB, "capacity data" on 19 census roots):
+       7 + 5 + 0 = 12, equal to the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("bigs.cx", "static unsigned char zbuf[32 << 20];\nstatic char tab[3 << 20];\nint main(void) {\n    zbuf[(32 << 20) - 1] = 7; tab[(3 << 20) - 1] = 5;\n    return zbuf[(32 << 20) - 1] + tab[(3 << 20) - 1] + zbuf[100];\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 12 12");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tbig-statics\t%s\twant=RC 12 12\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* l0-stack-args: more than six arguments to an L0 callee. A fixed-arity -funit function with more than six parameters takes every argument on the
+       stack (measured on a test module compiled with the product: each argument position probed alone), like a variadic one; the stub copies the
+       caller's arguments 7.. and pushes the six register arguments below them.  Fixed arity 7..10 (an odd and an even extra count): the sum of
+       weighted arguments 28 + 36 + 45 + 55 = 164, through a test module built into a private L0 directory (T0_L0_MODS); variadic: snprintf with
+       ten integers, equal to the reference (228) */
+    {
+        char c[4096], mp[600], ap[600]; int e, ok;
+        if (put("abi.cx", "long abi7(long a,long b,long c,long d,long e,long f,long g) { return a+2*b+3*c+4*d+5*e+6*f+7*g; }\nlong abi8(long a,long b,long c,long d,long e,long f,long g,long h) { return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h; }\nlong abi9(long a,long b,long c,long d,long e,long f,long g,long h,long i) { return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i; }\nlong abi10(long a,long b,long c,long d,long e,long f,long g,long h,long i,long j) { return a+2*b+3*c+4*d+5*e+6*f+7*g+8*h+9*i+10*j; }\n", ap) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(mp, sizeof mp, "%s/abimods.tsv", g_dir);
+        tx_snprintf(c, sizeof c, "cd %s && (cat exec/facts/tier0-l0mods.tsv; printf 'mem.abi\\t%s\\n') > %s && T0_L0_MODS=%s sh ./unisacc.com tools/t0-l0lib.cx -- build %s/l0abi >/dev/null 2>&1; echo B $?", g_repo, ap, mp, mp, g_dir);
+        e = te_run(c); ok = te_has(g_out, "B 0");
+        if (put("abiuse.cx", "#pragma cx use mem.abi\nint main(void) {\n    long r = 0;\n    r += abi7(1,1,1,1,1,1,1);\n    r += abi8(1,1,1,1,1,1,1,1);\n    r += abi9(1,1,1,1,1,1,1,1,1);\n    r += abi10(1,1,1,1,1,1,1,1,1,1);\n    return (int)(r % 256);\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0abi sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; echo RC $?", g_repo, g_dir, path);
+        e = te_run(c); ok = ok && te_has(g_out, "RC 164");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tl0-stack-args-fixed\t%s\twant=RC 164\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+        if (put("va10.cx", "int main(void) {\n    char buf[160];\n    snprintf(buf, sizeof buf, \"%d-%d-%d-%d-%d-%d-%d-%d-%d-%d\", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10);\n    return (int)strlen(buf) + buf[20] - 48;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 228 228");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tl0-stack-args-variadic\t%s\twant=RC 228 228\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-close-symlink: close (a failing close of a bad descriptor) and symlink (create, then fail on an existing name) through the generated
+       wrappers: 1+2+4+8 = 15, equal to the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("clsl.cx", "int main(void) {\n    int r = 0, a, b;\n    if (close(987) != 0) r += 1;\n    if (close(-1) != 0) r += 2;\n    unlink(\"/tmp/t0_sl_x3\");\n    a = symlink(\"/tmp/t0_sl_t\", \"/tmp/t0_sl_x3\");\n    b = symlink(\"/tmp/t0_sl_t\", \"/tmp/t0_sl_x3\");\n    unlink(\"/tmp/t0_sl_x3\");\n    if (a == 0) r += 4;\n    if (b != 0) r += 8;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 15 15");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-close-symlink\t%s\twant=RC 15 15\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* struct-return: a function returning a struct by value (hidden first parameter = the caller's result slot, any size up to 4096 bytes; the
+       callee copies the value there and returns the address): a 8-byte, a 24-byte and a nested call chain, member access on the call result, an
+       assignment from it, a six-parameter function (the hidden pointer makes seven arguments) and recursion; equal to the reference (53 and 84+55) */
+    {
+        char c[4096]; int e, ok;
+        if (put("sret.cx", "typedef struct { long a; long b; long c; } T3;\ntypedef struct { int x; int y; } P;\nstatic P mk(int x, int y) { P p; p.x = x; p.y = y; return p; }\nstatic T3 big(long a) { T3 t; t.a = a; t.b = a * 2; t.c = a * 3; return t; }\nstatic P twice(P p) { return mk(p.x * 2, p.y * 2); }\nint main(void) {\n    P p = mk(3, 4);\n    T3 t = big(5);\n    P q = twice(mk(1, 2));\n    P r;\n    r = mk(7, 8);\n    return p.x + p.y * 2 + (int)t.c + q.x * 100 / 100 + q.y + r.y + (int)big(2).b + mk(9, 1).x;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 53 53");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tstruct-return\t%s\twant=RC 53 53\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+        if (put("sret2.cx", "typedef struct { long a; long b; } P;\nstatic P f(long a, long b, long c, long d, long e, long g) { P p; p.a = a + g; p.b = b + c + d + e; return p; }\nstatic P fib(long n) { P p; if (n < 2) { p.a = n; p.b = 0; return p; } { P x = fib(n - 1); P y = fib(n - 2); p.a = x.a + y.a; p.b = 1; return p; } }\nint main(void) { P p = f(1,2,3,4,5,6); return (int)(p.a * 10 + p.b + fib(10).a) % 256; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 139 139");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tstruct-return-recursive\t%s\twant=RC 139 139\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-sha256: cx_sha256_hex through the generated wrapper, whose helpers (unisa_rotr, unisa_sha256_block, unisa_sha256, unisa_sha256_hex) the
+       carrier copies from the header under their own names: the standard vectors for "abc" and "" and a 200-byte block run: 1 + 2 + 4 = 7, equal to
+       the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("sha.cx", "int main(void) {\n    char h[65], m[200]; int r = 0, i;\n    cx_sha256_hex(\"abc\", 3, h);\n    if (strcmp(h, \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") == 0) r += 1;\n    cx_sha256_hex(\"\", 0, h);\n    if (strcmp(h, \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\") == 0) r += 2;\n    for (i = 0; i < 200; i++) m[i] = (char)(97 + i % 26);\n    cx_sha256_hex(m, 200, h);\n    if (h[64] == 0 && strlen(h) == 64) r += 4;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 7 7");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-sha256\t%s\twant=RC 7 7\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-libc-arity: strlen, strcmp, strstr, strchr, strrchr, strcpy, memcpy and memset used to bind straight to L0 functions of another arity
+       (tx_len(s, n), tx_cmp(a, an, b, bn), mm_copy(dst, dcap, src, n), ...): the missing arguments were whatever the registers held, so results were
+       wrong or the process crashed (v0.1.20 HEAD: strlen/memcpy program returned 0 instead of 15, strcmp segfaulted).  They now go through the
+       generated header wrappers; two programs, 15 and 15 + the strcmp one 15, each equal to the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("arity1.cx", "int main(void) {\n    char a[16], b[16]; int r = 0;\n    memset(a, 65, 8); a[8] = 0;\n    memcpy(b, a, 9);\n    if (strlen(b) == 8) r += 1;\n    if (b[3] == 65) r += 2;\n    if (strchr(b, 66) == 0) r += 4;\n    if (strstr(\"hello world\", \"wor\") != 0) r += 8;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 15 15");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-libc-arity\t%s\twant=RC 15 15\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+        if (put("arity2.cx", "int main(void) {\n    int a = strcmp(\"abc\", \"abc\"), b = strcmp(\"ab\", \"abc\"), c = strcmp(\"b\", \"a\"), d = strcmp(\"abcdefgh\", \"abcdefgh\");\n    char *p = strrchr(\"a/b/c\", 47); char s[8];\n    strcpy(s, \"xyz\");\n    return (a == 0) + 2 * (b < 0) + 4 * (c > 0) + 8 * (d == 0) + 16 * (p != 0 && p[1] == 99) * 0 + (s[2] == 122) * 16;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 31 31");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-libc-arity-strcmp\t%s\twant=RC 31 31\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* arg-count-l0: a call to an L0 function with the wrong number of arguments is refused (np of l0.sig; getpid takes none, the call passes one) */
+    {
+        char c[4096]; int e, ok;
+        if (put("argl0.cx", "int main(void) {\n int p = getpid(5);\n return p != 0;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1; echo RC $?", g_repo, g_dir, path);
+        e = te_run(c); ok = te_has(g_out, "REJECT\targ-count\t") && te_has(g_out, "t0_getpid takes 0 arguments, called with 1") && te_has(g_out, "RC 3");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\targ-count-l0\t%s\twant=REJECT arg-count RC 3\t%s\n", e == 0 ? "seen" : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* char-escapes: octal escapes of 1 to 3 digits and \x hex escapes in character constants and strings ('\101' is 65, '\377' is -1, "\0431" is '#' '1'; the
+       lexer used to read only the first digit); 1+2+4+8+16 = 31, equal to the reference */
+    {
+        char c[4096]; int e, ok;
+        if (put("esc.cx", "int main(void) {\n    int r = 0;\n    if ('\\101' == 65) r += 1;\n    if (\"\\101\\x42\\0431\"[0] == 65 && \"\\101\\x42\\0431\"[1] == 66 && \"\\101\\x42\\0431\"[2] == 35 && \"\\101\\x42\\0431\"[3] == 49) r += 4;\n    if ('\\x41' == 65 && '\\7' == 7 && '\\0' == 0 && '\\12' == 10) r += 8;\n    if (\"a\\tb\"[1] == 9 && '\\\\' == 92 && '\\a' == 7) r += 16;\n    return r;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 29 29");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tchar-escapes\t%s\twant=RC 29 29\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+        /* '\377' is -1 where char is signed (emit only: the reference compiler reads 255, a separate bug) */
+        if (put("esc2.cx", "int main(void) {\n    return '\\377' == -1 ? 2 : 3;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; echo RC $?", g_repo, g_dir, path);
+        e = te_run(c); ok = te_has(g_out, "RC 2");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tchar-escape-signed\t%s\twant=RC 2\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-lstat: lstat through the generated wrapper (struct stat shared with the header); directory ok, missing path -1: 1+2+4 = 7 */
+    {
+        char c[4096], src[3000]; int e, ok;
+        tx_snprintf(src, sizeof src, "int main(void) {\n    struct stat st; int r = 0;\n    if (lstat(\"%s\", &st) == 0) r += 1;\n"
+                    "    if (lstat(\"/nonexistent_t0_ls\", &st) != 0) r += 2;\n    if (lstat(\"%s\", &st) == 0 && st.st_size >= 0) r += 4;\n    return r;\n}\n", g_dir, g_dir);
+        if (put("lst.cx", src, path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 7 7");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-lstat\t%s\twant=RC 7 7\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-opendir-fseek: opendir (a DIR the header declares) and fseek (stream state shared with the carrier) through the generated wrappers; the
+       carrier copies the helpers _unisa_fd and _u_st_slot under their own names (exec/facts/tier0-l0wrap.tsv); 1+2+4+8 = 15, equal to the reference */
+    {
+        char c[4096], src[3000]; int e, ok;
+        tx_snprintf(src, sizeof src, "int main(void) {\n    DIR *d = opendir(\".\");\n    FILE *f; char cc[2]; int r = 0;\n    if (d != 0) r += 1;\n"
+                    "    if (opendir(\"/nonexistent_t0_dir\") == 0) r += 2;\n    cx_write(\"%s/sk.txt\", \"hello\", 5);\n    f = fopen(\"%s/sk.txt\", \"rb\");\n"
+                    "    if (f && fseek(f, 1, 0) == 0 && fread(cc, 1, 1, f) == 1 && cc[0] == 101) r += 4;\n"
+                    "    if (f && fseek(f, -1, 2) == 0 && fread(cc, 1, 1, f) == 1 && cc[0] == 111) r += 8;\n    return r;\n}\n", g_dir, g_dir);
+        if (put("odsk.cx", src, path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 15 15");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-opendir-fseek\t%s\twant=RC 15 15\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-readdir-closedir: readdir (struct dirent, d_name) and closedir through the generated wrappers on a directory with three files:
+       5 entries with . and .. -> 53 = 5 * 10 + found a + closedir ok * 2, equal to the reference */
+    {
+        char c[4096], src[3000]; int e, ok;
+        tx_snprintf(src, sizeof src, "int main(void) {\n    DIR *d = opendir(\"%s/dd\");\n    struct dirent *e; int n = 0, hasa = 0, r;\n"
+                    "    while ((e = readdir(d)) != 0) { n++; if (e->d_name[0] == 97 && e->d_name[1] == 0) hasa = 1; }\n"
+                    "    r = closedir(d);\n    return n * 10 + hasa + (r == 0) * 2;\n}\n", g_dir);
+        if (put("rdcd.cx", src, path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "mkdir -p %s/dd && : > %s/dd/a && : > %s/dd/b && : > %s/dd/c && cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_dir, g_dir, g_dir, g_dir, g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 53 53");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-readdir-closedir\t%s\twant=RC 53 53\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-popen-cx-read: popen (stream through fdopen) and cx_read (descriptor read through fileno) via the generated wrappers; popen reads "hi\n" (3 bytes),
+       cx_read returns the 11 bytes written by cx_write and 0 for a missing file: 1+2+4 = 7, equal to the reference */
+    {
+        char c[4096], src[3000]; int e, ok;
+        tx_snprintf(src, sizeof src, "int main(void) {\n    FILE *p = popen(\"echo hi\", \"r\"); char bb[8]; size_t n, m = 0; int r = 0; char *t;\n"
+                    "    cx_write(\"%s/cr.txt\", \"hello world\", 11);\n"
+                    "    if (p) { n = fread(bb, 1, 7, p); if (n == 3 && bb[0] == 104 && bb[1] == 105) r += 1; }\n"
+                    "    t = cx_read(\"%s/cr.txt\", &m);\n    if (t && m == 11 && t[6] == 119) r += 2;\n"
+                    "    if (cx_read(\"/nonexistent_t0_file\", &m) == 0) r += 4;\n    return r;\n}\n", g_dir, g_dir);
+        if (put("pcr.cx", src, path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1; a=$?; sh ./unisacc.com %s -- >/dev/null 2>&1; echo RC $a $?", g_repo, g_dir, path, path);
+        e = te_run(c); ok = te_has(g_out, "RC 7 7");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-popen-cx-read\t%s\twant=RC 7 7\t%s\n", e == 0 ? g_out : "run-failed", ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-enum-array-size: an enumerator of a used module (sys.netraw SY_SA_MAX = 128, SY_SA_UNIX_MAX = 110) in an array
+       size and in a constant expression; fixed oracle 5 + (128 - 120) = 13 */
+    {
+        char c[2048]; int e, ok;
+        if (put("libenum2.cx", "#pragma cx use sys.netraw\nint main(void) { unsigned char sa[SY_SA_MAX]; char u[SY_SA_MAX - SY_SA_UNIX_MAX]; sa[127] = 5; u[17] = 0; return sa[127] + (SY_SA_MAX - 120); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, path);
+        e = te_run(c); ok = e == 13;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-enum-array-size\trc=%d\twant=13\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* int-store-value: the value of an assignment to int is the truncated, sign-extended stored value (C: 160);
+       the neighbour long y and int z survive. Fixed oracle, not the reference -run, which yields 60 here. */
+    {
+        int e, ok;
+        if (put("asgv.cx", "int main(void) { int x = 2147483601; long y = 7; int z = 3; return ((x = x + 100) < 0) * 100 + (x < 0) * 50 + (int)y + z; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); ok = e == 160;
+        { /* shift-result-type (same fixed-oracle block, C gcc oracle 135; the reference -run itself types a shift with the usual conversions and
+             gives 69): a shift has the type of its left operand alone, so with long x = -8 and unsigned long u = 1, (x >> u) < 0 is a signed compare */
+            int e2; char sp[600];
+            if (put("shr.cx", "int main(void) { long x = -8; unsigned long u = 1; int a = (x >> 1) < 0; int b = (x >> u) < 0; int c = (x << u) < 0; int d = sizeof(x >> u); long y = x >> u; return a * 1 + b * 2 + c * 4 + d * 8 + (y < 0) * 64; }\n", sp) != 0) { te_out("cannot write fixture\n"); return 2; }
+            e2 = run_emit(sp); ok = ok && e2 == 135;
+            tx_snprintf(b, sizeof b, "CASE\tshift-result-type\temit=%d\twant=135\t%s\n", e2, e2 == 135 ? "PASS" : "FAIL"); te_out(b);
+        }
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tint-store-value\temit=%d\twant=160\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* no-bind-before-reject: an L0 callee followed by an undefined callee must REJECT before the L0 objects are
+       mapped or initialised (CX_TIER0_STATS=1 prints T0_L0_BIND only when the binding happens) */
+    {
+        char c[2048]; int e, ok;
+        if (put("rjl0.cx", "int main(void) { sy_printf(\"x\\n\"); return nofn(); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, g_dir, path);
+        e = te_run(c); ok = e == 3 && te_has(g_out, "REJECT\tundef-callee\t") && !te_has(g_out, "T0_L0_BIND") && !te_has(g_out, "x\n");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tno-bind-before-reject\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* args3to6: -funit L0 callees with 3..6 fixed args (mm_fill 4, tx_field 6) and a tier0-internal 6-arg call;
+       emit must equal the reference run and the known value 39 / 11 */
+    {
+        char c[2048]; int e, r, e2, r2, ok;
+        if (put("args6.cx", "#pragma cx use text.text\n#pragma cx use mem.bytes\nint main(void) { long off; long len; char b[16]; int r; off = 0; len = 0; b[5] = 1; r = tx_field(\"ab,cde,f\", 8, 44, 1, &off, &len); mm_fill(b, 16, 7, 5); return (int)((r * 100 + off * 10 + len + b[4] - b[5]) & 255); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, g_dir, path);
+        e = te_run(c); r = run_ref(path);
+        if (put("in6.cx", "static long g6(long a, long b, long c, long d, long e, long f) { return f + e * a; }\nint main(void) { return (int)g6(1, 2, 3, 4, 5, 6); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e2 = run_emit(path); r2 = run_ref(path);
+        /* the session dir has no cxroot.tsv, so the reference run of args6.cx cannot resolve its `use` lines there;
+           39 is its reference value measured with `sh ./unisacc.com args6.cx --` beside a cxroot (2026-12-04) */
+        (void)r; ok = e == 39 && e2 == 11 && r2 == 11;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\targs3to6\tl0=%d ref=%d in6=%d ref=%d\t%s\n", e, r, e2, r2, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* try-run-reject-no-exit: t0_try_run on a reject then on a valid program in one process (emit --try2):
+       the reject returns 1 with why=kind:file:line and no exit, the second run executes with a fresh context */
+    {
+        char c[2048], rp_[600]; int e, ok;
+        if (put("rj.cx", "int main(void) {\n  return 1;\n}\nstruct s { int a : 1; };\n", rp_) != 0) { te_out("cannot write fixture\n"); return 2; }
+        if (put("ok9.cx", "static long k(long x) { return x + 2; }\nint main(void) { return (int)k(7); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- --try2 %s %s 2>&1", g_repo, rp_, path);
+        e = te_run(c);
+        { char want[800]; tx_snprintf(want, sizeof want, "TRY2 r1=1 why1=struct:%s:4 ec1=-1 r2=0 ec2=9\n", rp_); ok = e == 0 && te_has(g_out, want) && !te_has(g_out, "REJECT\t"); }
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\ttry-run-reject-no-exit\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* use-module-stdio: main uses a self-written module beside it (closure), fprintf(stderr, ...), printf and
+       exit from a nested call; both arms must agree on stdout, stderr and exit code (ref 11) */
+    {
+        char c[4096], mp[600]; int e, ok;
+        if (put("umod.cx", "#pragma cx module umod\nint um_twice(int x) { return x * 2 + 1; }\nvoid um_quit(int v) { exit(v - 30); }\n", mp) != 0) { te_out("cannot write fixture\n"); return 2; }
+        if (put("umain.cx", "#pragma cx use umod\nint main(void) {\n    int v = um_twice(20);\n    fprintf(stderr, \"v=%d\\n\", v);\n    printf(\"out %d\\n\", v);\n    um_quit(v);\n    return 0;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >%s/ue.o 2>%s/ue.e; a=$?; sh ./unisacc.com %s -- >%s/ur.o 2>%s/ur.e; b=$?; "
+                    "echo RC $a $b; cmp -s %s/ue.o %s/ur.o && echo SAME_OUT; cmp -s %s/ue.e %s/ur.e && echo SAME_ERR; cat %s/ue.o",
+                    g_repo, g_dir, path, g_dir, g_dir, path, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir, g_dir);
+        e = te_run(c);
+        ok = e == 0 && te_has(g_out, "RC 11 11\n") && te_has(g_out, "SAME_OUT\n") && te_has(g_out, "SAME_ERR\n") && te_has(g_out, "out 41\n");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tuse-module-stdio\t%s\n", ok ? "PASS" : "FAIL"); te_out(b);
+        if (!ok) { char dg[2400]; tx_snprintf(dg, sizeof dg, "DIAG e=%d out=[%s]\n", e, g_out); te_out(dg); }
+    }
+    /* use-unreadable: a used module that exists but cannot be read (mode 000) is a REJECT use-read, not skipped */
+    {
+        char c[2048], mp[600]; int e, ok;
+        if (put("unr.cx", "#pragma cx module unr\nint unr_f(void) { return 1; }\n", mp) != 0) { te_out("cannot write fixture\n"); return 2; }
+        if (put("unrmain.cx", "#pragma cx use unr\nint main(void) { return unr_f(); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "chmod 000 %s && cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1; r=$?; chmod 644 %s; exit $r", mp, g_repo, path, mp);
+        e = te_run(c);
+        ok = e == 3 && te_has(g_out, "REJECT\tuse-read\t") && te_has(g_out, "unrmain.cx:1\t");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tuse-unreadable\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* use-subdir-same-name: sub/um2.cx and um2.cx both exist; sub/smain.cx uses um2 -> the one beside it (7) */
+    {
+        char c[2048], sp[700], mp[600]; int e, r, ok;
+        tx_snprintf(sp, sizeof sp, "%s/sub", g_dir); sy_mkdir(sp, 0755);
+        if (put("um2.cx", "#pragma cx module um2\nint um2_v(void) { return 3; }\n", mp) != 0 || put("sub/um2.cx", "#pragma cx module um2\nint um2_v(void) { return 7; }\n", mp) != 0 ||
+            put("sub/smain.cx", "#pragma cx use um2\nint main(void) { return um2_v() * 10 + 1; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, path);
+        e = te_run(c); r = run_ref(path);
+        ok = e == 71 && r == 71;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tuse-subdir-same-name\temit=%d\tref=%d\t%s\n", e, r, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* exit-twice-deep: two programs in one process (--try2) each exit from 60-deep recursion; each run returns
+       0 with its own code, so the second exit unwinds to its own guard, not a stale one */
+    {
+        char c[2048], ap[600]; int e, ok;
+        if (put("ex1.cx", "static int d(int n) { if (n == 0) exit(23); return d(n - 1) + 1; }\nint main(void) { d(60); return 1; }\n", ap) != 0 ||
+            put("ex2.cx", "static int d(int n) { if (n == 0) { exit(45); } return d(n - 1) + 1; }\nint main(void) { int k = d(60); exit(k); return 2; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- --try2 %s %s 2>&1", g_repo, ap, path);
+        e = te_run(c);
+        ok = e == 0 && te_has(g_out, " ec1=23 r2=0 ec2=45\n") && te_has(g_out, "TRY2 r1=0 ");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\texit-twice-deep\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* collect-float-no-hang: T0_COLLECT_REJECTS=1 on a float literal inside a body must record the float reject
+       and finish (the lexer used to reject at '.' without advancing, so the skip loop spun forever) */
+    {
+        char c[2048]; int e, ok;
+        if (put("cfloat.cx", "static int g(void) { return 1; }\nint main(void) {\n    long d = 1e30;\n    return g();\n}\nint h(void) { return .25e30 > 0; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 timeout 20 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
+        e = te_run(c); ok = e == 3 && te_has(g_out, "REJECT\tfloat\t") && te_has(g_out, "cfloat.cx:3\t") && te_has(g_out, "cfloat.cx:6\t");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tcollect-float-no-hang\trc=%d\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-typedef-names: typedef names exported by library modules.  The emitter does not compile those modules, so
+       it reads the typedef declarations out of the source of each module the unit (or a loaded unit) `use`s:
+       sy_stat_t (sys.fs, 88 bytes) and np_buf (sysx.processcore, 24 bytes) as parameter, local, member access and
+       sizeof operand; fixed oracle 88 + 24 + 3 + 5 = 120 (layouts hand-computed from the declarations).  Without
+       the use lines the names stay unknown (REJECT, rc 3): acceptance follows the program's own use list only. */
+    {
+        char c[2048]; int e, e2, ok;
+        if (put("libty.cx", "#pragma cx use sys.fs\n#pragma cx use sysx.processcore\nstatic int f(np_buf *b, size_t n) { b->n = n; return (int)b->n; }\nint main(void) { sy_stat_t st; np_buf nb; nb.p = 0; nb.n = 0; nb.cap = 0; st.size = 5; return (int)(sizeof st) + (int)(sizeof nb) + f(&nb, 3) + (int)st.size; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, path);
+        e = te_run(c);
+        if (put("libty2.cx", "static int f(np_buf *b) { return (int)b->n; }\nint main(void) { return 0; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
+        e2 = te_run(c);
+        ok = e == 120 && e2 == 3;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-typedef-names\trc=%d,%d\twant=120,3\t%s\n", e, e2, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-typedef-transitive: the typedef lives in a module that the used library module itself uses
+       (np_result is declared in sysx.processcore; the program only uses sysx.process): the uses of a library
+       module's source are followed, 48 = sizeof(np_result) from its declaration */
+    {
+        char c[2048]; int e, ok;
+        if (put("libty3.cx", "#pragma cx use sysx.process\nint main(void) { np_result r; return (int)sizeof r; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, path);
+        e = te_run(c); ok = e == 48;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-typedef-transitive\trc=%d\twant=48\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-typedef-lazy: library module sources are read only when a declaration-shaped unknown name needs a typedef:
+       a program that uses modules but names no such type reads none (T0_LTD_READS=0 in the stats), one that does reads some */
+    {
+        char c[2048]; int e, e2, ok;
+        if (put("libty4.cx", "#pragma cx use sysx.process\n#pragma cx use sys.fs\nstatic int twice(int v) { return v * 2; }\nint main(void) { int x = 1; x = twice(x); return 3; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
+        e = te_run(c); ok = e == 0 && te_has(g_out, "T0_LTD_READS=0\n");
+        if (put("libty5.cx", "#pragma cx use sysx.process\nint main(void) { np_result r; return (int)sizeof r; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
+        e2 = te_run(c); ok = ok && e2 == 0 && te_has(g_out, "T0_LTD_READS=") && !te_has(g_out, "T0_LTD_READS=0\n");
+        /* a prelude macro or variable before `*` (EINVAL*b, errno*b) is a value: no module source is read */
+        if (put("libty6.cx", "#pragma cx use sys.fs\nint main(void) { int b = 3; EINVAL*b; return (EINVAL*b) + (errno*b) > 0; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 T0_COMPILE_ONLY=1 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
+        ok = ok && te_run(c) == 0 && te_has(g_out, "T0_LTD_READS=0\n");
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-typedef-lazy\trc=%d,%d\t%s\n", e, e2, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* lib-typedef-nested: a library typedef (sy_stat_t, read from sys.fs) as a member of a user struct, reached through a
+       pointer and a value; fixed oracle: 5 + 4 + 8 = 17 */
+    {
+        char c[2048]; int e, ok;
+        if (put("libty7.cx", "#pragma cx use sys.fs\ntypedef struct { const char *name; sy_stat_t st; } cand;\n"
+                             "static long older(const cand *a, const cand *b) { return a->st.mtime < b->st.mtime ? a->st.mtime + 4 : 99; }\n"
+                             "int main(void) { cand x, y; x.st.mtime = 1; y.st.mtime = 2; x.st.size = 8; return (int)(older(&x, &y) + 5 + x.st.size); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, path);
+        e = te_run(c); ok = e == 18;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tlib-typedef-nested\trc=%d\twant=18\t%s\n", e, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* reject-location-map: a root with #define, an include and a multi-line comment, and a header with its own
+       directive: each float reject must be reported at the real file and real line (root line 6, header line 3),
+       not at a line of the preprocessed text; the non-collect path reports the first one the same way */
+    {
+        char c[2048], hp[600], want1[700], want2[700]; int e, e2, ok;
+        if (put("lm.h", "#define H 1\nstatic int ok(void) { return H; }\nstatic float bad(void) { return 1; }\n", hp) != 0 ||
+            put("lm.cx", "#define K 3\n#include \"lm.h\"\n/* two comment\n   lines */\nint main(void) {\n    float d = 1;\n    return K;\n}\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(want1, sizeof want1, "REJECT\tfloat\t%s:3\t", hp); tx_snprintf(want2, sizeof want2, "REJECT\tfloat\t%s:6\t", path);
+        tx_snprintf(c, sizeof c, "cd %s && T0_COLLECT_REJECTS=1 T0_COMPILE_ONLY=1 timeout 20 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
+        e = te_run(c); ok = e == 3 && te_has(g_out, want1) && te_has(g_out, want2);
+        tx_snprintf(c, sizeof c, "cd %s && timeout 20 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>&1", g_repo, path);
+        e2 = te_run(c); ok = ok && e2 == 3 && te_has(g_out, want1);
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\treject-location-map\trc=%d,%d\t%s\n", e, e2, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* prelude-var-errno: errno (var row of the prelude) is an int lvalue, with and without L0 objects bound
+       (fixed oracles 35 and 5: e=0 printed, then 5 + 30; 4 then ++) */
+    {
+        char c[2048]; int e, e2, ok;
+        if (put("errno1.cx", "int main(void) { errno = 0; sy_printf(\"e=%d\\n\", errno); errno = 5; return errno + 30; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s 2>/dev/null", g_repo, g_dir, path);
+        e = te_run(c); ok = e == 35 && te_has(g_out, "e=0\n");
+        if (put("errno2.cx", "int main(void) { errno = 4; errno++; return errno; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e2 = run_emit(path); ok = ok && e2 == 5;
+        /* a failing L0 call (fopen of a missing path) sets the shared errno cell: ENOENT -> 42 on both arms */
+        if (put("errno3.cx", "int main(void) { errno = 0; if (fopen(\"/nonexistent-t0/x\", \"r\") != 0) return 1; return errno == 2 ? 42 : 40 + (errno & 1); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        tx_snprintf(c, sizeof c, "cd %s && T0_L0DIR=%s/l0 sh ./unisacc.com cx/tier0/emit.cx -- %s >/dev/null 2>&1", g_repo, g_dir, path);
+        { int e3 = te_run(c), r3 = run_ref(path); ok = ok && e3 == 42 && r3 == 42; if (!ok) { tx_snprintf(b, sizeof b, "NOTE\terrno3\temit=%d\tref=%d\n", e3, r3); te_out(b); } }
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tprelude-var-errno\tl0=%d host=%d\t%s\n", e, e2, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* do-while: body runs before the test, continue jumps to the test, break leaves; nested in for (ref 211) */
+    {
+        int e, r, ok;
+        if (put("dowhile.cx", "int main(void) { int i = 0, s = 0, k; do { i++; if (i == 3) continue; if (i > 8) break; s += i; } while (i < 10);\n"
+                              " do s += 100; while (0);\n for (k = 0; k < 3; k++) { int j = 0; do { j++; } while (j < k); s += j; }\n return s; }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path); ok = e == r && r == 133 + 4;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tdo-while\temit=%d\tref=%d\t%s\n", e, r, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* args-over-6: tier0-internal SysV calls with 7, 8 and 9 arguments (stack args 7th at the lowest address),
+       called from an expression with live temporaries; equal to the reference run */
+    {
+        int e, r, ok;
+        if (put("args9.cx", "static long g7(long a, long b, long c, long d, long e, long f, long g) { return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g; }\n"
+                            "static long g9(long a, long b, long c, long d, long e, long f, long g, long h, long i) { return g7(i, h, g, f, e, d, c) - a * b + h * 3 - i; }\n"
+                            "static int g8(int a, int b, int c, int d, int e, int f, int g, char *h) { return a - b + c - d + e - f + g + h[1]; }\n"
+                            "int main(void) { long t = 1000 - g9(1, 2, 3, 4, 5, 6, 7, 8, 9) + g8(1, 2, 3, 4, 5, 6, 7, \"ab\") * 2; return (int)(t & 255); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path); ok = e == r && r >= 0 && r != 3;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\targs-over-6\temit=%d\tref=%d\t%s\n", e, r, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* array-size-constexpr: global, local, struct member and typedef array sizes from enumerators, sizeof,
+       arithmetic and parentheses; equal to the reference run */
+    {
+        int e, r, ok;
+        if (put("arrce.cx", "enum { N = 4, M = N * 2 };\ntypedef char nm_t[M + 1];\nstruct s { int v[(N + 1) * 2]; long t; };\nstatic long g[N << 1];\n"
+                            "int main(void) { int a[M - N + sizeof(long)]; struct s x; int i; for (i = 0; i < 12; i++) a[i] = i; g[7] = 5; x.v[9] = 3;\n"
+                            " return (int)(sizeof(nm_t) + sizeof(struct s) + a[11] + g[7] + x.v[9]); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path); ok = e == r && r != 3;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tarray-size-constexpr\temit=%d\tref=%d\t%s\n", e, r, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* uint32-wrap: unsigned int arithmetic wraps at 32 bits before widening to long (u + 1u, u + 1, u + u);
+       fixed oracle 7, equal to the reference run */
+    {
+        int e, r, ok;
+        if (put("uwrap.cx", "int main(void) { unsigned u = 4294967295u; long l = u + 1u; long k = u + 1; long j = (unsigned)(u + u); long m = u * 2u;\n"
+                            " return (l == 0 ? 1 : 0) + (k == 0 ? 2 : 0) + (j == 4294967294 ? 4 : 0) + (m == 4294967294 ? 8 : 0); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path); ok = e == r && r == 15;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tuint32-wrap\temit=%d\tref=%d\t%s\n", e, r, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    /* switch-case-default: switch with break, fallthrough, default, and prelude macro constant case EINVAL */
+    {
+        int e, r, ok;
+        if (put("swcase.cx", "static int sw(int x) { int r = 0; switch (x) { case 1: r = 10; break; case 2: case 3: r += 20; break; case EINVAL: r = 40; break; default: r = 7; break; } return r; }\n"
+                             "int main(void) { return sw(1) + sw(2) + sw(3) + sw(EINVAL) + sw(99); }\n", path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        e = run_emit(path); r = run_ref(path); ok = e == r && r == 97;
+        extra += ok;
+        tx_snprintf(b, sizeof b, "CASE\tswitch-case-default\temit=%d\tref=%d\t%s\n", e, r, ok ? "PASS" : "FAIL"); te_out(b);
+    }
+    for (i = 0; i < 300; i++)
+        gn += tx_snprintf(gen + gn, sizeof gen - gn, "static long f%d(long a, long b) { long s = 0; int k; for (k = 0; k < (int)(a & 7); k++) { s += (a * %d + b) ^ k; if (s > 100000) s = s %% 977; } return %s; }\n",
+                          i, i + 3, i ? "s + f0(b & 3, a & 3)" : "s");
+    gn += tx_snprintf(gen + gn, sizeof gen - gn, "int main(void) { long t = 0; t += f299(5, 9); t += f150(3, 4); t += f1(7, 2); return (int)(t %% 256); }\n");
+    {
+        int e, r; long j; char mxs[32] = "UNMEASURED", ms[64] = "UNMEASURED", runs[96] = "UNMEASURED", c[2048];
+        if (put("big300.cx", gen, path) != 0) { te_out("cannot write fixture\n"); return 2; }
+        r = run_ref(path);
+        /* emit last: --bench3 times three parse+emit passes in one process, prints EMIT_MS_RUNS and EMIT_MS=min, then runs */
+        tx_snprintf(c, sizeof c, "cd %s && CX_TIER0_STATS=1 sh ./unisacc.com cx/tier0/emit.cx -- --bench3 %s 2>&1 >/dev/null", g_repo, path); e = te_run(c);   /* stdout dropped: only the stderr channel is read, so a program printing EMIT_MS= cannot forge it */
+        for (j = 0; g_out[j]; j++) if (g_out[j] == 'E' && has_at(g_out + j, "EMIT_MS_RUNS=")) { long k = 0; j += 13; while (g_out[j] && g_out[j] != '\n' && k < 95) runs[k++] = g_out[j++]; runs[k] = 0; break; }
+        for (j = 0; g_out[j]; j++) if (g_out[j] == 'E' && has_at(g_out + j, "EMIT_MS=")) { long k = 0; j += 8; while (g_out[j] && g_out[j] != ' ' && g_out[j] != '\n' && k < 63) ms[k++] = g_out[j++]; ms[k] = 0; break; }
+        if (runs[0] != 'U') { const char *p = runs; double mx = 0; while (*p) { double v = ms_val(p); if (v > mx) mx = v; while (*p && *p != ',') p++; if (*p == ',') p++; } tx_snprintf(mxs, sizeof mxs, "%d.%03d", (int)mx, (int)((mx - (int)mx) * 1000 + 0.5)); }
+        big = e == r && ms[0] != 'U';
+        tx_snprintf(b, sizeof b, "BIG\tbig300.cx\temit=%d\tref=%d\tEMIT_MS=%s\t%s\n", e, r, ms, big ? "PASS" : "FAIL");
+        te_out(b);
+        tx_snprintf(b, sizeof b, "T0EMIT_SUMMARY\tcompute_pass=%d/%d reject_pass=%d/%d extra_pass=%d/50 big=%s emit_ms=%s emit_ms_max=%s emit_ms_runs=%s EMIT_BUDGET=%s\n", cp, NCASE, rp, NREJ, extra, big ? "pass" : "fail", ms, mxs, runs,
+                    ms[0] == 'U' ? "UNMEASURED" : ms_val(ms) <= 12.0 ? "ok" : "over");
+        te_out(b);
+    }
+    return (cp == NCASE && rp == NREJ && extra == 50 && big) ? 0 : 1;
+}

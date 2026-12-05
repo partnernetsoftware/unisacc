@@ -6,6 +6,7 @@
 #pragma unisa use cxlib.dirtywatch
 #pragma unisa use cxlib.testplan
 #pragma cx use cxlib.batchcontract
+#pragma cx use cxlib.receipt
 #pragma unisa use cxlib.productpkg
 #pragma unisa use text.text
 #pragma unisa use cxlib.tlibpkg
@@ -42,7 +43,8 @@ static char *read_regular(const char *p,size_t *n){struct stat st;errno=0;if(lst
    primitive runs at ~9 MB/s, the kernel's AF_ALG at ~55 MB/s. Use AF_ALG for
    large inputs and keep the software path as the fallback, same shape as
    src/runcache.cx's rc_hex_file. */
-static void digest(const char *p,char h[65]){size_t n;char *s=read_regular(p,&n);if(n<65536||sy_sha256_hex(s,(long)n,h)!=0)cx_sha256_hex(s,n,h);free(s);}
+static void digest_bytes(const char *s,size_t n,char h[65]){if(n<65536||sy_sha256_hex(s,(long)n,h)!=0)cx_sha256_hex(s,n,h);}
+static void digest(const char *p,char h[65]){size_t n;char *s=read_regular(p,&n);digest_bytes(s,n,h);free(s);}
 /* "unchanged" means the whole product: the member set under the split layout, the file itself
    under an APE. Hashing root/unisacc.com alone was blind to the megabyte package (findings in
    the 2026-11-02 structural findings). */
@@ -265,18 +267,93 @@ static int tlib_controls(const char *root_arg,const char *out){
  policy_check(!rc&&!tlib_why,"chain-environment-skips-optional-kit");
  sy_printf("BATCH_TLIB_POLICY\tchecks=%d\tfailed=%d\tno-kit-construction\n",policy_checks,policy_failed);return policy_failed?1:0;
 }
+/* Opt-in Linux native evidence. The caller allocates a fresh attempt ID before
+   invoking this runner and supplies the same expected ID and invocation to judge.
+   The private attempt directory is exclusive even when a run leaves no receipt. */
+static int attempt_id(const char *s){
+ size_t n=strlen(s);if(!n||n>120)return 0;
+ for(size_t i=0;i<n;i++)if(!((s[i]>='a'&&s[i]<='z')||(s[i]>='A'&&s[i]<='Z')||(s[i]>='0'&&s[i]<='9')||s[i]=='-'||s[i]=='_'))return 0;
+ return 1;
+}
+static void native_producer(const char *argv0,char sha[65]){
+ char self[4096],invoked[4096];size_t n;
+ if(!realpath("/proc/self/exe",self)||!realpath(argv0,invoked)||!tx_eqz(self,invoked))die("receipt requires native run-batch executable");
+ char *bytes=read_regular(self,&n);
+ if(n<4||memcmp(bytes,"\177ELF",4))die("receipt producer is not ELF");
+ if(sy_sha256_hex(bytes,(long)n,sha))cx_sha256_hex(bytes,n,sha);
+ free(bytes);
+}
+static void native_part(np_buf *b,const char *value){np_put(b,value,strlen(value)+1);}
+static void native_file(np_buf *b,const char *p){char h[65];digest(p,h);native_part(b,p);native_part(b,h);}
+/* Receipt-only launch: pass no ambient environment to the product shell.
+   LC_ALL is the caller's only choice; an absent or empty value means C.
+   Keep the vector passed to the supervisor identical to the one we hash. */
+static void native_launch(char **out,char **args,int na,char *locale,size_t cap){
+ const char *lc=sy_env("LC_ALL");
+ if(cx_fmt(locale,cap,"LC_ALL=%s",lc&&*lc?lc:"C"))die("native receipt locale bound");
+ int k=0;out[k++]="/usr/bin/env";out[k++]="-i";out[k++]="PATH=/usr/bin:/bin";out[k++]=locale;
+ out[k++]="/bin/sh";for(int i=1;i<=na;i++)out[k++]=args[i];
+}
+/* Bind the table bytes given to tp_visit, not a later read of either path. */
+static void native_table_match(const char *p,const char *parsed,const char *reason){
+ char current[65];digest(p,current);if(!tx_eqz(parsed,current))die(reason);
+}
+static void native_inputs(const char *registry,const char *registry_sha,const char *cover,const char *cover_sha,const char *entry,char **args,char h[65]){
+ np_buf b={0};native_part(&b,"run-batch-inputs-v2");native_part(&b,root);
+ native_part(&b,registry);native_part(&b,registry_sha);
+ native_part(&b,cover);native_part(&b,cover_sha);native_file(&b,entry);
+ for(int i=0;i<nmaterial;i++){
+  const Material *m=&material[i];native_part(&b,m->name);
+  if(m->kind==2){native_part(&b,"value");native_part(&b,m->path);}
+  else{native_part(&b,"file");native_file(&b,m->path);}
+ }
+ native_part(&b,"");for(int i=0;args[i];i++)native_part(&b,args[i]);
+ cx_sha256_hex(b.p,b.n,h);free(b.p);
+}
+static int native_judge(const char *rec,const char *raw,const char *id,const char *producer,const char *product,const char *inputs){
+ rc_expect_t e={0};e.run_id=id;e.rev=producer;e.unit=selected.id;e.target=selected.platform;
+ e.producer="run-batch-native";e.purpose="actual-one-batch";e.candidate_sha=product;e.inputs_sha=inputs;e.output_path=raw;
+ e.expect_verdict="PASS";e.now_ts=sy_wall_s();e.max_age_s=86400;
+ int rc=rc_verify_out(rec,&e,0);
+ printf("BATCH_RECEIPT_JUDGE\tid=%s\tattempt=%s\tstatus=%s\tcode=%d\treason=%s\n",selected.id,id,rc?"REFUSE":"PASS",rc,rc_code_name(rc));
+ return rc;
+}
+static void native_record(const char *rec,const char *raw,const char *id,const char *producer,const char *product,const char *inputs,const np_result *r,int ok){
+ np_buf b={0};char header[128],sha[65];
+ if(r->outn+r->errn>=(64UL<<20)-sizeof header||cx_fmt(header,sizeof header,"batch-output-v1\nstdout\t%lu\nstderr\t%lu\n",(unsigned long)r->outn,(unsigned long)r->errn))die("native receipt output bound");
+ np_puts(&b,header);if(r->outn)np_put(&b,r->out,r->outn);if(r->errn)np_put(&b,r->err,r->errn);
+ if(sy_sha256_hex(b.p,(long)b.n,sha))cx_sha256_hex(b.p,b.n,sha);
+ if(sy_write_atomic(raw,b.p,(long)b.n,0600))die("native receipt raw output write");free(b.p);
+ rc_v3_t v={id,producer,selected.id,selected.platform,"run-batch-native","actual-one-batch",product,inputs,sha,ok?0:1,ok?"PASS":"FAIL",sy_wall_s()};
+ if(rc_write3(rec,&v))die("native receipt write");
+ printf("BATCH_NATIVE_RECEIPT\tid=%s\tattempt=%s\tpath=%s\n",selected.id,id,rec);
+}
 int main(int argc,char **argv){
+
  if(argc==4&&tx_eqz(argv[1],"--tlib-controls"))return tlib_controls(argv[2],argv[3]);
+ int receipt_mode=0;const char *run_id=0;
+ if(argc>1&&(tx_eqz(argv[1],"--native-receipt")||tx_eqz(argv[1],"--judge-receipt"))){
+  if(argc<3||!attempt_id(argv[2]))die("receipt attempt ID");
+  receipt_mode=tx_eqz(argv[1],"--judge-receipt")?2:1;run_id=argv[2];argv[2]=argv[0];argv+=2;argc-=2;
+ }
  if(argc>=3&&tx_eqz(argv[1],"--candidate")){if(argv[2][0]!='/'||!realpath(argv[2],devdir)||!tx_eqz(argv[2],devdir))die("canonical candidate directory");argv[2]=argv[0];argv+=2;argc-=2;}
  int shadow=argc>1&&tx_eqz(argv[1],"--assertion-shadow");
+ if(receipt_mode&&shadow)die("receipt modes are exclusive");
  if(shadow){argv[1]=argv[0];argv++;argc--;}
- if(argc<4){fputs("usage: [--candidate ABS_DEV_PRODUCT_DIR] [--assertion-shadow] ROOT ABS_OUT_PARENT BATCH_ID [material=ABS_PATH ...]\n",stderr);return 2;}
+ if(argc<4){
+  if(receipt_mode)fputs("usage: [--native-receipt ID | --judge-receipt ID] [--candidate ABS_DEV_PRODUCT_DIR] ROOT ABS_OUT_PARENT BATCH_ID [material=ABS_PATH ...]\n",stderr);
+  else fputs("usage: [--candidate ABS_DEV_PRODUCT_DIR] [--assertion-shadow] ROOT ABS_OUT_PARENT BATCH_ID [material=ABS_PATH ...]\n",stderr);
+  return 2;
+ }
  if(argv[1][0]!='/'||argv[2][0]!='/'||!realpath(argv[1],root)||!realpath(argv[2],parent)||!tx_eqz(argv[1], root)||!tx_eqz(argv[2], parent))die("canonical root and output parent");
- dw_identity_emit("run-batch", root, 0);
- char outbase[4400],registry[4400],coverage_path[4400],why[1200];path(outbase,sizeof outbase,root,"out");char canonical[4096];int out_ok=realpath(outbase,canonical)&&within(parent,canonical)&&!tx_eqz(parent, canonical);char tmpc[4096],tmpbase[4400];int tmp_ok=0;if(sy_tmpdir()&&realpath(sy_tmpdir(),tmpc)&&!cx_fmt(tmpbase,sizeof tmpbase,"%s/unisacc-affected-",tmpc))tmp_ok=!strncmp(parent,tmpbase,strlen(tmpbase));if(!out_ok&&!tmp_ok&&!(shadow&&ckr_session_path(root,parent)))die("output parent must be below root/out or tmpdir/unisacc-affected-");
- copy(selected.id,sizeof selected.id,argv[3]);table_path(registry,sizeof registry,"batches.tsv");table_path(coverage_path,sizeof coverage_path,"coverage.tsv");size_t rn,cn;char *r=read_regular(registry,&rn),*c=read_regular(coverage_path,&cn);tp_summary summary;tp_observer observer={batch,coverage,0};int rc=tp_visit(root,r,rn,c,cn,&observer,&summary,why,sizeof why);free(r);free(c);if(rc)die(why);if(selected.found!=1||!tx_eqz(selected.implementation, "IMPLEMENTED")||!selected.source_present)die("batch not implemented or source missing");
+ if(receipt_mode!=2)dw_identity_emit("run-batch", root, 0);
+ char outbase[4400],registry[4400],coverage_path[4400],why[1200];path(outbase,sizeof outbase,root,"out");char canonical[4096];int out_ok=realpath(outbase,canonical)&&within(parent,canonical)&&!tx_eqz(parent, canonical);char tmpc[4096],tmpbase[4400];int tmp_ok=0;if(sy_tmpdir()&&realpath(sy_tmpdir(),tmpc)&&!cx_fmt(tmpbase,sizeof tmpbase,"%s/unisacc-affected-",tmpc))tmp_ok=!strncmp(parent,tmpbase,strlen(tmpbase));if(!out_ok&&!tmp_ok&&!((shadow||receipt_mode)&&ckr_session_path(root,parent)))die("output parent must be below root/out or tmpdir/unisacc-affected-");
+ copy(selected.id,sizeof selected.id,argv[3]);table_path(registry,sizeof registry,"batches.tsv");table_path(coverage_path,sizeof coverage_path,"coverage.tsv");size_t rn,cn;char *r=read_regular(registry,&rn),*c=read_regular(coverage_path,&cn);
+ char registry_sha[65],coverage_sha[65];
+ if(receipt_mode){digest_bytes(r,rn,registry_sha);digest_bytes(c,cn,coverage_sha);}
+ tp_summary summary;tp_observer observer={batch,coverage,0};int rc=tp_visit(root,r,rn,c,cn,&observer,&summary,why,sizeof why);free(r);free(c);if(rc)die(why);if(selected.found!=1||!tx_eqz(selected.implementation, "IMPLEMENTED")||!selected.source_present)die("batch not implemented or source missing");
  if(!batch_platform_allowed(selected.platform))die("batch requires another native host");if(!tx_eqz(selected.headers, "product")&&!tx_eqz(selected.headers, "tree"))die("batch headers source");int seconds=atoi(selected.budget);if(seconds<1||seconds>90)die("batch budget");parse_materials();supplied(argc,argv);
- if(devdir[0])path(candidate,sizeof candidate,devdir,"unisacc.com");else path(candidate,sizeof candidate,root,"unisacc.com");char before[65],after[65];product_digest(root,before);path(work,sizeof work,parent,selected.id);struct stat prior;errno=0;if(!lstat(work,&prior)||errno!=ENOENT)die("exclusive output path");   /* lint:allow R1-product candidate is the product this batch runs (args[na++]=candidate below); ROOT/unisacc.com is the entry contract, not a second name */
+ if(devdir[0])path(candidate,sizeof candidate,devdir,"unisacc.com");else path(candidate,sizeof candidate,root,"unisacc.com");char before[65],after[65];product_digest(root,before);path(work,sizeof work,parent,selected.id);struct stat prior;errno=0;if(receipt_mode!=2&&(!lstat(work,&prior)||errno!=ENOENT))die("exclusive output path");   /* lint:allow R1-product candidate is the product this batch runs (args[na++]=candidate below); ROOT/unisacc.com is the entry contract, not a second name */
  char entry[4400],entry_sha[65]="";
  if(tx_eqz(selected.mode,"SOURCE"))path(entry,sizeof entry,root,selected.entry);
  else{const char *err=bc_expand(selected.entry,entry,sizeof entry,binding,0);if(err)die(err);}
@@ -290,11 +367,26 @@ int main(int argc,char **argv){
  int narg;const char *arg_err=bc_args(selected.args,args+na,69-na,&storage[0][0],sizeof storage[0],binding,0,&narg);
  if(arg_err)die(arg_err);
  na+=narg;
+ args[na]=0;
+ char *controlled[78],**receipt_args=args,locale[256];
+ char inputs[65],inputs_after[65],producer[65],recpath[4400],rawpath[4400],attempt_dir[4400];
+ if(receipt_mode){
+  if(!tx_eqz(selected.mode,"SOURCE")||!tx_eqz(selected.headers,"product")||!tx_eqz(selected.platform,"lnx/x86_64"))die("native receipt requires Linux direct SOURCE with product headers");
+  native_producer(argv[0],producer);
+  native_launch(controlled,args,na,locale,sizeof locale);receipt_args=controlled;
+  native_inputs(registry,registry_sha,coverage_path,coverage_sha,entry,receipt_args,inputs);
+  native_table_match(registry,registry_sha,"native receipt registry changed");
+  native_table_match(coverage_path,coverage_sha,"native receipt coverage changed");
+  if(cx_fmt(attempt_dir,sizeof attempt_dir,"%s/.batch-attempt-%s",parent,run_id))die("receipt path bound");
+  path(recpath,sizeof recpath,attempt_dir,"receipt.tsv");path(rawpath,sizeof rawpath,attempt_dir,"output.bin");
+  if(receipt_mode==2)return native_judge(recpath,rawpath,run_id,producer,before,inputs);
+  if(sy_mkdir(attempt_dir,0700))die("exclusive receipt attempt");
+ }
  if(np_subreaper()<0)fprintf(stderr,"run-batch: no child-subreaper\n");   /* orphans of a killed tree land here, not on init */
  args[na]=0;np_result result={0};char reason[1200];long t_prep=sy_now_ms(),t_link,t_run,t_hash;
  /* a listed entry runs as its tlib-linked image; the link time comes out of the batch's own budget */
- char timg[4400];long tl0=sy_now_ms();long t_lib=tl0;char **run_args=args;char *targs[72];int via_tlib=0;
- if(tx_eqz(selected.mode,"SOURCE")&&tx_eqz(selected.headers,"product")&&tlib_image(entry,timg,sizeof timg)){
+ char timg[4400];long tl0=sy_now_ms();long t_lib=tl0;char **run_args=receipt_args;char *targs[72];int via_tlib=0;
+ if(!receipt_mode&&tx_eqz(selected.mode,"SOURCE")&&tx_eqz(selected.headers,"product")&&tlib_image(entry,timg,sizeof timg)){
   int k=0,i;targs[k++]=timg;for(i=argbase;i<na;i++)targs[k++]=args[i];targs[k]=0;run_args=targs;via_tlib=1;}
  if(!via_tlib&&tlib_why)fprintf(stderr,"run-batch: tlib=fallback:%d:%s\n",tlib_rc,tlib_why);
  /* 链接时间从批的断言预算里扣(原判定保留:不改判定,只做落盘)。实测 affected-tool budget=25 时 link 吃 25 秒,
@@ -343,6 +435,13 @@ int main(int argc,char **argv){
   }
   report_receipt(receipt_file,attempt,receipt_skip,result.rc,assertions);
   if(receipt_dir[0]){if(receipt_file[0]) (void)sy_unlink(receipt_file);(void)sy_rmdir(receipt_dir);}
+ }
+ if(receipt_mode==1){
+  native_inputs(registry,registry_sha,coverage_path,coverage_sha,entry,receipt_args,inputs_after);
+  native_table_match(registry,registry_sha,"native receipt registry changed");
+  native_table_match(coverage_path,coverage_sha,"native receipt coverage changed");
+  if(!tx_eqz(before,after)||!tx_eqz(inputs,inputs_after))die("native receipt inputs changed");
+  if(!transport&&!result.residue)native_record(recpath,rawpath,run_id,producer,before,inputs,&result,ok);
  }
  /* 分相毫秒,仅给 tools/batch-cost.cx 汇总,不参与判定:
    link = 已准备 kit 的 tlib 链接,run = 批本体执行,norm = 收尾(产品前后摘要与清理)。

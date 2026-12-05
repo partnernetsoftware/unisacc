@@ -1,0 +1,206 @@
+/* tools/check-runsplit-par.cx -- parallel unit compile of the split -run route equals the serial one.
+ *   sh ./unisacc.com tools/check-runsplit-par.cx --          (product: $UNISACC_COM, default ./unisacc.com)
+ * Fixture: a root using sys.io and four local modules up.a .. up.d. The same cold run twice, each on its own
+ * cache directory: UNISACC_RUN_SPLIT_JOBS=1 (serial) and unset (parallel):
+ *   eq          exit code, stdout and stderr equal (rc 46)
+ *   uo-same     the two caches hold the same unit object names with the same bytes, at least 6 of them
+ *   bad-unit    one module does not compile: both runs give the same exit code, stdout and stderr (the
+ *               failing unit is compiled again by the serial loop, which prints the diagnostics)
+ *   pool-cap-2  UNISACC_RUN_SPLIT_JOBS=2 with UNISACC_RUN_SPLIT_TRACE=1 on a fresh cache: the pool compiled at
+ *               least 5 units and never ran more than 2 sessions at a time (`pool-peak` = 2); rc and stdout
+ *               of the serial run
+ *   pool-cap-default  no job variable: the peak is at least 3 (sessions do overlap) and at most the default 8
+ *   pool-serial UNISACC_RUN_SPLIT_JOBS=1: no pool line at all (every unit compiles in the unit loop)
+ *   pool-jobs-huge  UNISACC_RUN_SPLIT_JOBS=100000: clamped to 16, not serial: `pool-peak` > 1, output of the serial run
+ *   pool-timeout    UNISACC_RUN_SPLIT_TEST_HANG=1 (every compile child hangs) with UNISACC_RUN_SPLIT_POOL_DEADLINE_S=2: the pool
+ *               kills the sessions (`pool-timeout` >= 1) and the unit loop still gives rc and stdout of the serial run
+ * Prints PASS|FAIL<TAB>name<TAB>detail and CHECK_RUNSPLIT_PAR<TAB>pass=N<TAB>fail=M; exit 0 only when fail == 0.
+ * The pool cases prove that sessions ran side by side and within the cap; a product without the pool trace
+ * is red on pool-cap-2 and pool-cap-default. Timing is not asserted here. */
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use mem.heap
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use cxlib.netpack
+#pragma cx use cxlib.ckrun
+#pragma cx use testx.check
+
+static char rq_root[4096], rq_work[4096], rq_prod[4200], rq_src[4300];
+static int rq_elf, rq_pass, rq_fail;
+
+#define rq_note(ok, name, det) ckk_note(&rq_pass, &rq_fail, (ok), (name), ((det) && (det)[0]) ? (det) : "-")
+static void rq_die(const char *m) { fprintf(stderr, "check-runsplit-par: REFUSE %s\n", m); exit(2); }
+#define rq_put(rel, s) do { if (tk_write(rq_work, (rel), (s))) rq_die(rel); } while (0)
+/* one cold run on cache directory rq_work/TAG; serial: UNISACC_RUN_SPLIT_JOBS=1 */
+static int rq_run(const char *tag, int serial, np_result *r) {
+    char *av[5]; const char *env[7]; char why[512]; static char c1[4400], c2[4400]; int k = 0, ek = 0;
+    if (!rq_elf) av[k++] = "sh";
+    av[k++] = rq_prod; av[k++] = rq_src; av[k++] = "--"; av[k] = 0;
+    tx_snprintf(c1, sizeof c1, "UNISACC_CACHE_DIR=%s/%s", rq_work, tag);
+    tx_snprintf(c2, sizeof c2, "DEV_PRODUCT_CACHE=%s/%s", rq_work, tag);
+    env[ek++] = c1; env[ek++] = c2; env[ek++] = "UNISA_CONTAINER="; env[ek++] = "UNISACC_RUN_SPLIT=1";
+    if (serial) env[ek++] = "UNISACC_RUN_SPLIT_JOBS=1";
+    env[ek] = 0;
+    return np_run(av, rq_work, (char *const *)env, 50, r, why, sizeof why);
+}
+/* a cold run on cache TAG with one more environment entry (0 none) and the route trace on */
+static int rq_run_traced(const char *tag, const char *extra, const char *extra2, np_result *r) {
+    char *av[5]; const char *env[9]; char why[512]; static char c1[4400], c2[4400]; int k = 0, ek = 0;
+    if (!rq_elf) av[k++] = "sh";
+    av[k++] = rq_prod; av[k++] = rq_src; av[k++] = "--"; av[k] = 0;
+    tx_snprintf(c1, sizeof c1, "UNISACC_CACHE_DIR=%s/%s", rq_work, tag);
+    tx_snprintf(c2, sizeof c2, "DEV_PRODUCT_CACHE=%s/%s", rq_work, tag);
+    env[ek++] = c1; env[ek++] = c2; env[ek++] = "UNISA_CONTAINER="; env[ek++] = "UNISACC_RUN_SPLIT=1"; env[ek++] = "UNISACC_RUN_SPLIT_TRACE=1";
+    if (extra) env[ek++] = extra;
+    if (extra2) env[ek++] = extra2;
+    env[ek] = 0;
+    return np_run(av, rq_work, (char *const *)env, 50, r, why, sizeof why);
+}
+/* the value of the trace line RUN_SPLIT_TRACE<TAB>WHAT<TAB>-<TAB>value in the run's stderr; -1 when there is none */
+static long rq_trace(const np_result *r, const char *what) {
+    char nd[96]; long nl, i, v = 0;
+    tx_snprintf(nd, sizeof nd, "RUN_SPLIT_TRACE\t%s\t-\t", what);
+    nl = tx_len(nd, sizeof nd);
+    for (i = 0; r->err && i + nl <= (long)r->errn; i++) if (!tx_cmp(r->err + i, nl, nd, nl)) { i += nl; while (i < (long)r->errn && r->err[i] >= '0' && r->err[i] <= '9') v = v * 10 + (r->err[i++] - '0'); return v; }
+    return -1;
+}
+static long rq_now_ms(void) { return sy_now_ms(); }
+static int rq_same(const np_result *a, const np_result *b) {
+    return a->rc == b->rc && a->outn == b->outn && (!a->outn || !memcmp(a->out, b->out, a->outn)) &&
+           a->errn == b->errn && (!a->errn || !memcmp(a->err, b->err, a->errn));
+}
+/* unit objects of cache A: count, and how many are missing or different in cache B */
+static void rq_uo_cmp(const char *ta, const char *tb, int *count, int *bad) {
+    char d[4400], pa[4600], pb[4600]; DIR *dp; struct dirent *e;
+    *count = 0; *bad = 0;
+    tx_snprintf(d, sizeof d, "%s/%s/unitobj", rq_work, ta);
+    dp = opendir(d);
+    if (!dp) return;
+    while ((e = readdir(dp)) != 0) {
+        long l = tx_len(e->d_name, 256); unsigned char *a = 0, *b = 0; int64_t an = 0, bn = 0;
+        if (l <= 3 || tx_cmp(e->d_name + l - 3, 3, ".uo", 3)) continue;
+        *count = *count + 1;
+        tx_snprintf(pa, sizeof pa, "%s/%s", d, e->d_name);
+        tx_snprintf(pb, sizeof pb, "%s/%s/unitobj/%s", rq_work, tb, e->d_name);
+        if (sy_read_file(pa, &a, &an, 1L << 26) || sy_read_file(pb, &b, &bn, 1L << 26) || !a || !b || an != bn || memcmp(a, b, (size_t)an)) *bad = *bad + 1;
+        mm_free(a); mm_free(b);
+    }
+    closedir(dp);
+}
+
+int main(int argc, char **argv) {
+    char p[4300], l1[4300], l2[4300], det[256]; const char *e, *td; np_result a = {0}, b = {0}; int t, n1, bad1, n2, bad2;
+    (void)argv;
+    if (argc != 1) rq_die("usage: check-runsplit-par.cx --");
+    if (!getcwd(rq_root, sizeof rq_root)) rq_die("getcwd");
+    e = sy_env("UNISACC_COM");
+    tx_snprintf(p, sizeof p, "%s/unisacc.com", rq_root);
+    if (!realpath(e && e[0] ? e : p, rq_prod)) rq_die("product path");
+    { unsigned char *mg = 0; int64_t n = 0;
+      if (sy_read_file(rq_prod, &mg, &n, 1L << 26) || !mg) rq_die("read product");
+      rq_elf = n > 4 && mg[0] == 127 && mg[1] == 'E' && mg[2] == 'L' && mg[3] == 'F';
+      mm_free(mg); }
+    td = sy_env("TMPDIR"); if (!td || !td[0]) td = "/tmp";
+    if (sy_mkdtemp(td, "check-runsplit-par-", rq_work, (int)sizeof rq_work)) rq_die("mkdtemp");
+    tx_snprintf(p, sizeof p, "%s/up", rq_work);
+    if (sy_mkdir_all(p, 0700)) rq_die("mkdir");
+    tx_snprintf(l1, sizeof l1, "%s/cx", rq_root); tx_snprintf(l2, sizeof l2, "%s/cx", rq_work);
+    if (symlink(l1, l2)) rq_die("symlink cx");
+    rq_put("cxroot.tsv", "CXROOT1\nR\tsys\tcx/sys\nR\tmem\tcx/mem\nR\ttext\tcx/text\n");
+    tx_snprintf(rq_src, sizeof rq_src, "%s/r.cx", rq_work);
+    rq_put("r.cx", "#pragma cx use sys.io\n#pragma cx use up.a\n#pragma cx use up.b\n#pragma cx use up.c\n#pragma cx use up.d\n"
+                   "int main(void) { int v = pa_val(1) + pb_val(2) + pc_val(3) + pd_val(4); sy_printf(\"v=%d\\n\", v); sy_eprintf(\"e=%d\\n\", v); return v; }\n");
+    rq_put("up/a.cx", "#pragma cx module a\nint pa_val(int x) { return x + 1; }\n");
+    rq_put("up/b.cx", "#pragma cx module b\nint pb_val(int x) { int i, s = 0; for (i = 0; i < x; i++) s += 3; return s; }\n");
+    rq_put("up/c.cx", "#pragma cx module c\nint pc_val(int x) { return x * 4; }\n");
+    rq_put("up/d.cx", "#pragma cx module d\nint pd_val(int x) { return x * 5 + 6; }\n");
+
+    t = rq_run("cs", 1, &a) | rq_run("cp", 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d(want 46) out=%ld/%ld err=%ld/%ld", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn);
+    rq_note(!t && a.rc == 46 && rq_same(&a, &b), "eq", det);
+    np_free(&a); np_free(&b);
+    rq_uo_cmp("cs", "cp", &n1, &bad1); rq_uo_cmp("cp", "cs", &n2, &bad2);
+    tx_snprintf(det, sizeof det, "serial=%d parallel=%d differ=%d/%d", n1, n2, bad1, bad2);
+    rq_note(n1 >= 6 && n1 == n2 && !bad1 && !bad2, "uo-same", det);
+
+    /* a corrupt unit object: cache "cs" holds a valid object set; one object has its body bytes overwritten
+       with garbage (same size), and a second one is truncated. The next run on that cache must give the
+       output and exit code of the untouched warm run, and both objects must be valid again afterwards
+       (byte equal to the same-named object of the independent cache "cp"). */
+    { np_result w0 = {0}, w1 = {0}; char d[4400], pa[4600], pb[4600], names[2][300]; DIR *dp; struct dirent *de; int nn = 0, t3, k, okobj = 1, dmg = 0, errok;
+      t3 = rq_run("cs", 1, &w0);
+      tx_snprintf(d, sizeof d, "%s/cs/unitobj", rq_work);
+      /* the run-cache records of cache cs (image plan, host and product files) go, so the next run replans and loads every unit object */
+      tx_snprintf(pa, sizeof pa, "%s/cs", rq_work);
+      dp = opendir(pa);
+      while (dp && (de = readdir(dp)) != 0) {
+          long l = tx_len(de->d_name, 256);
+          if (l > 5 && (!tx_cmp(de->d_name + l - 5, 5, ".plan", 5) || !tx_cmp(de->d_name + l - 5, 5, ".host", 5) || !tx_cmp(de->d_name + l - 5, 5, ".prod", 5))) {
+              tx_snprintf(pb, sizeof pb, "%s/cs/%s", rq_work, de->d_name);
+              if (unlink(pb)) okobj = 0;
+          }
+      }
+      if (dp) closedir(dp);
+      dp = opendir(d);
+      while (dp && (de = readdir(dp)) != 0 && nn < 2) {
+          long l = tx_len(de->d_name, 256);
+          if (l > 3 && !tx_cmp(de->d_name + l - 3, 3, ".uo", 3)) { tx_snprintf(names[nn], sizeof names[nn], "%s", de->d_name); nn++; }
+      }
+      if (dp) closedir(dp);
+      for (k = 0; k < nn; k++) {
+          unsigned char *o = 0; int64_t on = 0;
+          tx_snprintf(pa, sizeof pa, "%s/%s", d, names[k]);
+          if (sy_read_file(pa, &o, &on, 1L << 26) || !o || on < 200) { okobj = 0; mm_free(o); continue; }
+          if (k == 0) { int64_t i; for (i = 150; i < on; i += 7) o[i] = (unsigned char)(o[i] ^ 0x5a); dmg += !sy_write_file(pa, o, on, 0644); }
+          else dmg += !sy_write_file(pa, o, on / 2, 0644);
+          mm_free(o);
+      }
+      t3 = t3 | rq_run("cs", 1, &w1);
+      for (k = 0; k < nn; k++) {
+          unsigned char *a = 0, *b = 0; int64_t an = 0, bn = 0;
+          tx_snprintf(pa, sizeof pa, "%s/%s", d, names[k]);
+          tx_snprintf(pb, sizeof pb, "%s/cp/unitobj/%s", rq_work, names[k]);
+          if (sy_read_file(pa, &a, &an, 1L << 26) || sy_read_file(pb, &b, &bn, 1L << 26) || !a || !b || an != bn || memcmp(a, b, (size_t)an)) okobj = 0;
+          mm_free(a); mm_free(b);
+      }
+      /* the replacing compile may add its own diagnostics (deprecation warnings of a cold compile) before the program's stderr: the stderr of the untouched run is its tail and no error line is added */
+      errok = w1.errn >= w0.errn && !memcmp(w1.err + (w1.errn - w0.errn), w0.err, w0.errn) && !tx_contains(w1.err, (long)w1.errn, "error:", 6);
+      tx_snprintf(det, sizeof det, "damaged=%d/2 rc=%d/%d(want 46) out=%ld/%ld stderr_tail_ok=%d objects_valid_again=%d", dmg, w0.rc, w1.rc, (long)w0.outn, (long)w1.outn, errok, okobj);
+      rq_note(!t3 && nn == 2 && dmg == 2 && w0.rc == 46 && w1.rc == 46 && w0.outn == w1.outn && !memcmp(w0.out, w1.out, w0.outn) && errok && okobj, "corrupt-unit-object", det);
+      np_free(&w0); np_free(&w1); }
+
+    /* the compile pool: its size is the job cap, whatever the number of cache misses */
+    { np_result s1 = {0}, p2 = {0}, p8 = {0}, p1 = {0}; int t2;
+      t2 = rq_run("ps", 1, &s1) | rq_run_traced("p2", "UNISACC_RUN_SPLIT_JOBS=2", 0, &p2) | rq_run_traced("p8", 0, 0, &p8) | rq_run_traced("p1", "UNISACC_RUN_SPLIT_JOBS=1", 0, &p1);
+      tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want 2) rc=%d out=%ld/%ld", rq_trace(&p2, "pool-jobs"), rq_trace(&p2, "pool-peak"), p2.rc, (long)p2.outn, (long)s1.outn);
+      rq_note(!t2 && p2.rc == 46 && p2.outn == s1.outn && !memcmp(p2.out, s1.out, s1.outn) && rq_trace(&p2, "pool-jobs") >= 5 && rq_trace(&p2, "pool-peak") == 2, "pool-cap-2", det);
+      tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want 3..8) rc=%d", rq_trace(&p8, "pool-jobs"), rq_trace(&p8, "pool-peak"), p8.rc);
+      rq_note(!t2 && p8.rc == 46 && p8.outn == s1.outn && !memcmp(p8.out, s1.out, s1.outn) && rq_trace(&p8, "pool-jobs") >= 5 && rq_trace(&p8, "pool-peak") >= 3 && rq_trace(&p8, "pool-peak") <= 8, "pool-cap-default", det);
+      tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want none) rc=%d", rq_trace(&p1, "pool-jobs"), rq_trace(&p1, "pool-peak"), p1.rc);
+      rq_note(!t2 && p1.rc == 46 && p1.outn == s1.outn && !memcmp(p1.out, s1.out, s1.outn) && rq_trace(&p1, "pool-jobs") == -1 && rq_trace(&p1, "pool-peak") == -1, "pool-serial", det);
+      np_free(&s1); np_free(&p2); np_free(&p8); np_free(&p1); }
+
+    /* a job count far above 16 is the cap 16, not serial; a hung child is killed at the pool deadline and its units compile in the unit loop */
+    { np_result s1 = {0}, ph = {0}, pt = {0}; int t3; long t0, el;
+      t3 = rq_run("pgs", 1, &s1) | rq_run_traced("ph", "UNISACC_RUN_SPLIT_JOBS=100000", 0, &ph);
+      tx_snprintf(det, sizeof det, "pool_jobs=%ld pool_peak=%ld(want >1) rc=%d", rq_trace(&ph, "pool-jobs"), rq_trace(&ph, "pool-peak"), ph.rc);
+      rq_note(!t3 && ph.rc == 46 && ph.outn == s1.outn && !memcmp(ph.out, s1.out, s1.outn) && rq_trace(&ph, "pool-peak") > 1, "pool-jobs-huge", det);
+      t0 = rq_now_ms();
+      t3 = rq_run_traced("pt", "UNISACC_RUN_SPLIT_TEST_HANG=1", "UNISACC_RUN_SPLIT_POOL_DEADLINE_S=2", &pt);
+      el = rq_now_ms() - t0;
+      tx_snprintf(det, sizeof det, "pool_timeout=%ld(want >=1) rc=%d out=%ld/%ld elapsed_ms=%ld", rq_trace(&pt, "pool-timeout"), pt.rc, (long)pt.outn, (long)s1.outn, el);
+      rq_note(!t3 && pt.rc == 46 && pt.outn == s1.outn && !memcmp(pt.out, s1.out, s1.outn) && rq_trace(&pt, "pool-timeout") >= 1, "pool-timeout", det);
+      np_free(&s1); np_free(&ph); np_free(&pt); }
+
+    rq_put("up/c.cx", "#pragma cx module c\nint pc_val(int x) { return x * ; }\n");
+    t = rq_run("bs", 1, &a) | rq_run("bp", 0, &b);
+    tx_snprintf(det, sizeof det, "rc=%d/%d out=%ld/%ld err=%ld/%ld", a.rc, b.rc, (long)a.outn, (long)b.outn, (long)a.errn, (long)b.errn);
+    rq_note(!t && a.rc != 0 && a.rc != 46 && rq_same(&a, &b), "bad-unit", det);
+    np_free(&a); np_free(&b);
+    printf("CHECK_RUNSPLIT_PAR\tpass=%d\tfail=%d\n", rq_pass, rq_fail);
+    return rq_fail ? 1 : 0;
+}

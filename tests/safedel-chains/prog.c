@@ -15,6 +15,7 @@ static int exists(const char *rel) { char p[4096]; struct stat st; P(p, rel); re
 static int del(const char *rel, char *why) { char p[4096]; P(p, rel); return unisa_safedel(p, SAFEDEL_PURGE | SAFEDEL_RECURSIVE, 0, why, 512); }
 static int delabs(const char *p, char *why) { return unisa_safedel(p, SAFEDEL_PURGE | SAFEDEL_RECURSIVE, 0, why, 512); }
 
+#define CR "home/.cache/unisacc/"   /* the cache root inside the fixture HOME, as a literal prefix for the cache cases */
 static void fixture(void) {
     mk("home"); mk("home/.cache"); mk("home/.cache/unisacc"); mk("home/.cache/unisacc/chains");
     mk("home/.cache/unisacc/chains/c1"); mk("home/.cache/unisacc/chains/c1/sub"); touch("home/.cache/unisacc/chains/c1/sub/f");
@@ -100,6 +101,42 @@ int main(int argc, char **argv) {
     P(p, "home4"); setenv("HOME", p, 1);
     rc = del("home4/.cache/unisacc/chains/x", why);
     ok(rc == SAFEDEL_OK && !exists("home4/.cache/unisacc/chains/x"), "chains-root-created-later-works");
+
+    /* listed regenerable cache subdirectories (SAFEDEL_CACHE_DIRS): children deletable with the directory's own ceiling */
+    P(p, "home"); setenv("HOME", p, 1);
+    mk(CR "helpers-try"); mk(CR "helpers-try/h1"); mk(CR "helpers-try/h2");
+    { int i; char rel[256]; for (i = 0; i < 1200; i++) { snprintf(rel, sizeof rel, CR "helpers-try/h1/f%d", i); touch(rel); } }
+    mk(CR "e3cache"); touch(CR "e3cache/f1");
+    mk(CR "e3cache/big");
+    { int i; char rel[256]; for (i = 0; i < 1100; i++) { snprintf(rel, sizeof rel, CR "e3cache/big/f%d", i); touch(rel); } }
+    mk(CR "ident-helper"); touch(CR "ident-helper/x");
+    rc = del(CR "helpers-try/h1", why);
+    ok(rc == SAFEDEL_OK && !exists(CR "helpers-try/h1"), "cache-helpers-try-child-over-1000-deleted");
+    rc = del(CR "helpers-try", why);
+    ok(rc == SAFEDEL_REFUSED && exists(CR "helpers-try/h2"), "cache-helpers-try-root-refused");
+    rc = del(CR "e3cache/f1", why);
+    ok(rc == SAFEDEL_OK && !exists(CR "e3cache/f1"), "cache-e3cache-file-deleted");
+    { char pp[4096]; P(pp, CR "e3cache/big");
+      rc = unisa_safedel(pp, SAFEDEL_PURGE | SAFEDEL_RECURSIVE, 50000000L, why, 512);
+      ok(rc == SAFEDEL_REFUSED && exists(CR "e3cache/big/f0") && strstr(why, "ceiling") != 0, "cache-explicit-huge-ceiling-clamped"); }
+    rc = del(CR "ident-helper/x", why);
+    ok(rc == SAFEDEL_REFUSED && exists(CR "ident-helper/x"), "cache-unlisted-ident-helper-refused");
+    rc = del(CR "helpers-try/../ident-helper/x", why);
+    ok(rc == SAFEDEL_REFUSED && exists(CR "ident-helper/x"), "cache-dotdot-into-unlisted-refused");
+    rc = del(CR "helpers-try-evil", why);
+    ok(rc == SAFEDEL_REFUSED, "cache-prefix-sibling-of-listed-refused");
+    mk(CR "helpers-try/h3"); touch(CR "helpers-try/h3/f");
+    P(p, "outside"); P(q, CR "helpers-try/lnk"); (void)symlink(p, q);
+    rc = del(CR "helpers-try/lnk/f", why);
+    ok(rc == SAFEDEL_REFUSED && exists("outside/f"), "cache-symlink-escape-refused");
+
+    /* the cache root itself is a symlink: nothing under it is whitelisted (the env keeps it only when it resolves to exactly its lexical path) */
+    mk("home5"); mk("home5/.cache"); mk("home5/real-cache"); mk("home5/real-cache/helpers-try"); mk("home5/real-cache/helpers-try/h"); touch("home5/real-cache/helpers-try/h/f");
+    P(p, "home5/real-cache"); P(q, "home5/.cache/unisacc"); (void)symlink(p, q);
+    P(p, "home5"); setenv("HOME", p, 1);
+    rc = del("home5/.cache/unisacc/helpers-try/h", why);
+    ok(rc == SAFEDEL_REFUSED && exists("home5/real-cache/helpers-try/h/f"), "cache-root-symlink-refused");
+    P(p, "home"); setenv("HOME", p, 1);
 
     /* existing roots unchanged: TMPDIR subdir deletable, TMPDIR itself refused, HOME file refused */
     P(p, "home"); setenv("HOME", p, 1);
