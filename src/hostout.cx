@@ -1,5 +1,6 @@
 /* hs_out_* split out of src/host.cx (C44-SIZE-01); same bootstrap layer, libc as there. */
 #pragma unisa module hostout
+#pragma unisa use mem.bytes
 void hs_why(char *why, int cap, const char *msg);
 
 static int hs_pump(int fd, const unsigned char *bytes, long length) {
@@ -51,62 +52,55 @@ static int hs_out_direct(const char *path, const unsigned char *data,
     return 0;
 }
 
+static long hs_fmt_u(char *dst, unsigned long u) {
+    char rev[24];
+    long k = 0, n = 0;
+    do { rev[k++] = (char)('0' + (int)(u % 10UL)); u /= 10UL; } while (u);
+    while (k > 0) dst[n++] = rev[--k];
+    return n;
+}
+
+static int hs_out_done(char *tmp, char *sbuf, int rc, char *why, int cap, const char *msg) {
+    if (rc > 1) unlink(tmp);
+    if (tmp != sbuf) free(tmp);
+    hs_why(why, cap, msg);
+    return rc;
+}
+
 static int hs_out_commit(const char *path, const unsigned char *data,
                          long length, char *why, int cap) {
+    char sbuf[512];
     char *tmp;
-    const char *slash;
-    long plen;
-    int directory;
-    int attempt;
-    int fd;
-    int n;
-    int bad;
+    long plen = 0, need, pos, dn;
+    int directory = 0, attempt = 0, fd = -1;
+    int bad = hs_out_arg(data, length, why, cap);
     int sy_open_new(const char *, int);
-    bad = hs_out_arg(data, length, why, cap);
     if (bad) return bad;
-    plen = 0;
-    while (path[plen]) plen = plen + 1;
-    tmp = malloc((size_t)plen + 80);
+    while (path[plen]) {
+        directory = path[plen] == '/' ? (int)plen + 1 : directory;
+        plen = plen + 1;
+    }
+    need = plen + 80;
+    tmp = need <= 512 ? sbuf : malloc((size_t)need);
     if (!tmp) { hs_why(why, cap, "cannot open output"); return 1; }
-    slash = strrchr(path, '/');
-    directory = slash ? (int)(slash - path + 1) : 0;
-    fd = -1;
-    attempt = 0;
-    while (attempt < 100) {
-        n = snprintf(tmp, (size_t)plen + 80, "%.*s.unisacc-%ld-%d.tmp",
-                     directory, path, (long)getpid(), attempt);
-        if (n < 0 || n >= plen + 80) goto openfail;
+    mm_copy(tmp, need, path, (long)directory);
+    pos = (long)directory;
+    mm_copy(tmp + pos, need - pos, ".unisacc-", 9);
+    pos = pos + 9;
+    pos = pos + hs_fmt_u(tmp + pos, (unsigned long)(long)getpid());
+    tmp[pos++] = '-';
+    while (attempt < 100 && fd < 0) {
+        dn = hs_fmt_u(tmp + pos, (unsigned long)attempt);
+        mm_copy(tmp + pos + dn, need - pos - dn, ".tmp", 5);
         fd = sy_open_new(tmp, 0755);
-        if (fd >= 0) break;
-        if (fd != -EEXIST) goto openfail;
+        if (fd < 0 && fd != -EEXIST) break;
         attempt = attempt + 1;
     }
-    if (fd < 0) goto openfail;
-    if (hs_pump(fd, data, length)) { close(fd); goto writefail; }
-    if (close(fd) < 0) goto closefail;
-    if (rename(tmp, path)) goto commitfail;
-    free(tmp);
-    hs_why(why, cap, 0);
-    return 0;
-openfail:
-    free(tmp);
-    hs_why(why, cap, "cannot open output");
-    return 1;
-writefail:
-    unlink(tmp);
-    free(tmp);
-    hs_why(why, cap, "short output write");
-    return 2;
-closefail:
-    unlink(tmp);
-    free(tmp);
-    hs_why(why, cap, "cannot close output");
-    return 3;
-commitfail:
-    unlink(tmp);
-    free(tmp);
-    hs_why(why, cap, "cannot commit output");
-    return 4;
+    if (fd < 0) return hs_out_done(tmp, sbuf, 1, why, cap, "cannot open output");
+    if (hs_pump(fd, data, length)) { close(fd); return hs_out_done(tmp, sbuf, 2, why, cap, "short output write"); }
+    if (close(fd) < 0) return hs_out_done(tmp, sbuf, 3, why, cap, "cannot close output");
+    if (rename(tmp, path)) return hs_out_done(tmp, sbuf, 4, why, cap, "cannot commit output");
+    return hs_out_done(tmp, sbuf, 0, why, cap, 0);
 }
 
 int hs_write_out(const char *path, const unsigned char *data, long length,
