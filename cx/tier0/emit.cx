@@ -370,7 +370,7 @@ static int fn_get(const char *nm) {
     int i = find_f(nm); unsigned h;
     if (i >= 0) return i;
     if (E.nf >= E_MAXF) e_rej("capacity", "functions");
-    tx_snprintf(g_f[E.nf].name, 64, "%s", nm); g_f[E.nf].off = -1; g_f[E.nf].line = E.tline; g_f[E.nf].rty = 0; g_f[E.nf].np = -1;
+    tx_snprintf(g_f[E.nf].name, 64, "%s", nm); g_f[E.nf].off = -1; g_f[E.nf].line = E.tline; g_f[E.nf].rty = 0; g_f[E.nf].rrec = 0; g_f[E.nf].np = -1;
     h = e_hash(nm) & 8191;
     while (g_fh[h]) h = (h + 1) & 8191;
     g_fh[h] = E.nf + 1;
@@ -434,6 +434,9 @@ static int primary(void) {
             }
             pf = find_f(nm);
             b2(&E, 0x41, 0x51); /* push r9: the -funit host keeps its frame pointer in r9 and a 6th argument overwrites it */
+            if (pf >= 0 && g_f[pf].rrec > 0) { /* struct returned by value: the caller reserves the result slot and passes its address as the hidden first argument; the callee returns it in rax */
+                E.frame += (ty_size(g_f[pf].rrec) + 7) & ~7L; b3(&E, 0x48, 0x8D, 0x85); d32(&E, -E.frame); push(&E); k++; ai = 1;
+            }
             while (!lex_is_p(&E, ")")) {
                 int at_ = rval(assign());
                 if (pf >= 0 && g_f[pf].np > ai && ai < 32) { conv_rax(at_, g_f[pf].pty[ai]); if (ty_isdbl(g_f[pf].pty[ai])) anyd = 1; } /* arguments convert to the declared parameter types */
@@ -464,7 +467,8 @@ static int primary(void) {
             b2(&E, 0x41, 0x59); /* pop r9 */
             if (E.np >= E_MAXP) e_rej("capacity", "call patches");
             g_p[E.np].pos = at; g_p[E.np].fn = f; g_p[E.np].line = E.tline; g_p[E.np].u = t_cu; g_p[E.np].na = k; g_p[E.np].dbl = anyd || (g_f[f].rty == TY_DOUBLE); E.np++;
-            E.lv = 0; return g_f[f].rty == TY_DOUBLE ? TY_DOUBLE : 0;
+            E.lv = pf >= 0 && g_f[pf].rrec > 0; /* a struct result is an address (the caller's slot): member access and copies work on it like on a variable */
+            return g_f[f].rty == TY_DOUBLE ? TY_DOUBLE : (pf >= 0 && g_f[pf].rrec > 0 ? g_f[pf].rrec : 0);
         }
         E.ts -= 0;
         {
@@ -1047,7 +1051,14 @@ static void stmt(void) {
     }
     if (lex_is_id(&E, "continue")) { lex_nx(&E); lex_need(&E, ";"); if (!E.loop) e_rej("syntax", "continue outside loop"); jmp_to(&E, g_cont[E.loop]); return; }
     if (lex_is_id(&E, "return")) {
-        lex_nx(&E); if (!lex_is_p(&E, ";")) { int rt_ = rval(expr()); conv_rax(rt_, t_curret);
+        lex_nx(&E);
+        if (ty_isrec(t_curret)) { /* struct return: copy the value into the caller's slot (hidden first parameter at [rbp-8]), rax = that address */
+            int rt_; if (lex_is_p(&E, ";")) e_rej("struct", "return without a value in a struct-returning function");
+            rt_ = rval(expr()); if (!ty_isrec(rt_) || ty_size(rt_) != ty_size(t_curret)) e_rej("struct", "returned value is not the declared struct type");
+            b3(&E, 0x48, 0x8B, 0x8D); d32(&E, -8); copy_blk(&E, ty_size(t_curret));
+            lex_need(&E, ";"); b2(&E, 0xC9, 0xC3); return;
+        }
+        if (!lex_is_p(&E, ";")) { int rt_ = rval(expr()); conv_rax(rt_, t_curret);
             if (!ty_isdbl(t_curret) && !ty_isptr(t_curret) && !ty_isrec(t_curret) && ty_size(t_curret) > 0 && ty_size(t_curret) < 8) ext_w(&E, ty_size(t_curret), !ty_unsigned(t_curret)); /* the value narrows to the return type */ } else b3(&E, 0x48, 0x31, 0xC0);
         lex_need(&E, ";"); b2(&E, 0xC9, 0xC3); return;
     }
@@ -1316,8 +1327,11 @@ static void top(void) {
         }
         if (!fpd && lex_is_p(&E, "(")) {
             int np = 0, f; long fs;
-            if (ty_isrec(t)) e_rej("struct", "struct return by value");
+            if (ty_isrec(t) && (ty_size(t) < 1 || ty_size(t) > 4096)) e_rej("struct", "struct return by value of an unsupported size");
             lex_nx(&E); E.nl = 0; E.frame = 0;
+            if (ty_isrec(t)) { /* hidden first parameter: the address of the caller's result slot (SysV hidden-pointer convention, for every size) */
+                E.frame = 8; g_l[0].name[0] = 0; g_l[0].off = -8; g_l[0].ty = 0; g_l[0].arr = 0; E.nl = 1; np = 1;
+            }
             if (lex_is_id(&E, "void")) { long st = E.ts; int sl = E.tline; lex_nx(&E); if (!lex_is_p(&E, ")")) { E.p = st; E.line = sl; lex_nx(&E); } }
             while (!lex_is_p(&E, ")")) {
                 int pt;
@@ -1341,6 +1355,8 @@ static void top(void) {
             if (g_f[f].np < 0) { int j, anyd2 = ty_isdbl(t); /* first declaration: calls emitted before it treated the callee as an implicit int function */
                 for (j = 0; j < E.nl; j++) if (ty_isdbl(g_l[j].ty)) anyd2 = 1;
                 if (anyd2) for (j = 0; j < E.np; j++) if (g_p[j].fn == f) { E.tline = g_p[j].line; t_cu = g_p[j].u; e_rej("float", "call of a function with double in its signature before its declaration"); }
+                if (ty_isrec(t)) for (j = 0; j < E.np; j++) if (g_p[j].fn == f) { E.tline = g_p[j].line; t_cu = g_p[j].u; e_rej("struct", "call of a struct-returning function before its declaration"); }
+                g_f[f].rrec = ty_isrec(t) ? t : 0;
                 g_f[f].rty = ty_isdbl(t) ? TY_DOUBLE : 0; g_f[f].np = E.nl; for (j = 0; j < 32 && j < E.nl; j++) g_f[f].pty[j] = g_l[j].ty; }
             t_curret = t;
             if (lex_is_p(&E, ";")) { lex_nx(&E); continue; }
@@ -1844,6 +1860,7 @@ static void t_parse(void *ud) {
             if (t_l0ok && !l0b_sig(g_f[f].name, &np, &va)) {
                 /* the L0 stub moves only six registers: stack arguments do not reach a -funit callee yet */
                 if (g_p[i].dbl) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("float", "double argument or result of a native callee (SysV xmm not implemented)"); }
+                if (g_f[f].rrec > 0) { E.tline = g_p[i].line; t_cu = g_p[i].u; e_rej("struct", "struct return by value from a native callee"); }
                 if (t_nstub >= E_MAXF) e_rej("capacity", "l0 stubs");
                 g_f[f].off = l_stub(0, va, 0); t_isl0[f] = 1; t_l0va[f] = (unsigned char)va; t_stubf[t_nstub] = f; t_stubat[t_nstub] = l_imm; t_nstub++;
             }
