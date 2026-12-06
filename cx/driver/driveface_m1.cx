@@ -1,0 +1,342 @@
+#pragma cx module driveface_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+/* Authoritative S3 embedded-tape host wrapper for driveface (src/driveface.cx).
+ * Single-TU slim glue: zero native fallback, zero host raw pointers, zero raw libc.
+ * Uses contiguous in/out value buffer with ABI tag "DFAC1". */
+
+extern int sy_open_read(const char *path);
+extern int sy_open_new(const char *path, int mode);
+extern long sy_read(int fd, void *buf, long n);
+extern int sy_write_all(int fd, const void *buf, long n);
+extern int sy_close(int fd);
+extern int sy_chmod(const char *path, int mode);
+
+enum {
+    DFM1_HDR_SIZE = 128,
+    DFM1_IN_CAP = 262144,
+    DFM1_OBJ_CAP = 1048576,
+    DFM1_OP_HEADER_ARCH = 1,
+    DFM1_OP_ASM = 2,
+    DFM1_OP_DIS = 3,
+    DFM1_OP_NM = 4,
+    DFM1_OP_AR_OP = 5,
+    DFM1_OP_AR_APPEND = 6,
+    DFM1_OP_AR_MEMBER = 7
+};
+
+static TapeUnitState driveface_m1_unit;
+static TapeUnitSpec driveface_m1_sp;
+static int driveface_m1_sp_ok;
+
+static const TapeUnitSpec *driveface_m1_spec(void) {
+    if (!driveface_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("driveface", &driveface_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("DRIVEFACE_M1_REFUSE",
+                             sr == -2 ? "unit-driveface-not-s3" : "unit-driveface-missing", sr);
+            return 0;
+        }
+        driveface_m1_sp_ok = 1;
+    }
+    return &driveface_m1_sp;
+}
+
+static int dfm1_eqz(const char *a, const char *b) {
+    long i;
+    if (!a || !b) return a == b;
+    for (i = 0; i < (1 << 20); i++) {
+        if (a[i] != b[i]) return 0;
+        if (!a[i]) return 1;
+    }
+    return 0;
+}
+
+static int dfm1_len(const char *s) {
+    int n = 0;
+    if (!s) return 0;
+    while (s[n]) n = n + 1;
+    return n;
+}
+
+static void dfm1_ep(const char *s) {
+    if (s && s[0]) (void)sy_write_all(2, s, (long)dfm1_len(s));
+}
+
+static int dfm1_e4(const char *a, const char *b, const char *c, const char *d) {
+    dfm1_ep(a); dfm1_ep(b); dfm1_ep(c); dfm1_ep(d); dfm1_ep("\n");
+    return 1;
+}
+
+static int dfm1_lim(const char *tool, const char *path, const char *what) {
+    dfm1_ep(tool); dfm1_ep(": "); dfm1_ep(path); dfm1_ep(": ");
+    return dfm1_e4(what, 0, 0, 0);
+}
+
+static int dfm1_read_in(const char *path, unsigned char **out_buf, long *out_len, int *out_err) {
+    int fd;
+    unsigned char *b;
+    long got = 0, r;
+    if (!path || !out_buf || !out_len) return 4;
+    *out_buf = 0; *out_len = 0;
+    if (out_err) *out_err = 0;
+    fd = sy_open_read(path);
+    if (fd < 0) { if (out_err) *out_err = -fd; return 1; }
+    b = (unsigned char *)mm_alloc(DFM1_IN_CAP + 1L);
+    if (!b) { (void)sy_close(fd); return 1; }
+    while (got < DFM1_IN_CAP) {
+        r = sy_read(fd, b + got, DFM1_IN_CAP - got);
+        if (r < 0) { mm_free(b); (void)sy_close(fd); return 1; }
+        if (r == 0) break;
+        got += r;
+    }
+    if (sy_close(fd) != 0) { mm_free(b); return 1; }
+    if (got > 262143L) { mm_free(b); return 2; }
+    b[got] = 0; *out_buf = b; *out_len = got;
+    return 0;
+}
+
+static int dfm1_call(int op, long long a1,
+                     const unsigned char *in_ptr, long in_len,
+                     unsigned char *out_ptr, long out_cap,
+                     long long *res4) {
+    const TapeUnitSpec *sp = driveface_m1_spec();
+    long in_off = (long)DFM1_HDR_SIZE;
+    long out_off = (in_off + (in_len > 0 ? in_len : 0L) + 7L) & ~7L;
+    long total = (out_off + (out_cap > 0 ? out_cap : 0L) + 7L) & ~7L;
+    unsigned char *buf;
+    long long *hdr;
+    long rc;
+    if (!sp) return -2;
+    buf = (unsigned char *)mm_alloc(total);
+    if (!buf) return -1;
+    mm_fill(buf, (long)DFM1_HDR_SIZE, 0, (long)DFM1_HDR_SIZE);
+    if (in_ptr && in_len > 0) mm_copy(buf + in_off, in_len, in_ptr, in_len);
+    hdr = (long long *)buf;
+    hdr[0] = (long long)op; hdr[1] = a1;
+    hdr[8] = in_len > 0 ? (long long)in_off : 0LL; hdr[9] = (long long)in_len;
+    hdr[10] = out_cap > 0 ? (long long)out_off : 0LL; hdr[11] = (long long)out_cap;
+    rc = tape_unit_call_bytes_inout(&driveface_m1_unit, sp, buf, total);
+    if (rc != 0L) { mm_free(buf); return -2; }
+    if (res4) { res4[0] = hdr[12]; res4[1] = hdr[13]; res4[2] = hdr[14]; res4[3] = hdr[15]; }
+    if (out_ptr && out_cap > 0 && hdr[13] > 0) {
+        long cp = (long)hdr[13];
+        if (cp > out_cap) cp = out_cap;
+        mm_copy(out_ptr, out_cap, buf + out_off, cp);
+        if (cp < out_cap) out_ptr[cp] = 0;
+    }
+    mm_free(buf);
+    return 0;
+}
+
+int dv_as(int argc, char **argv) {
+    const char *in = 0, *out = "a.out";
+    char line[256];
+    int i = 2, arch = 0, exp = 0, head, rerr = 0, fd;
+    unsigned char *in_buf = 0, *obj_buf = 0;
+    long in_len = 0;
+    long long res[4];
+    int bx_as_arch(const char *);
+    const char *bx_as_targets(void);
+    int bx_as_opt_line(const char *, char *, int);
+    const char *bx_as_usage(void);
+    int bx_read_open_line(const char *, const char *, char *, int);
+    int bx_as_head_line(const char *, char *, int);
+    int bx_as_err_line(const char *, int, const char *, char *, int);
+    int bx_as_write_line(const char *, char *, int);
+    while (i < argc) {
+        if (argv[i][0] == '-' && argv[i][1]) {
+            if (dfm1_eqz(argv[i], "-o") && i + 1 < argc) { out = argv[i + 1]; i += 2; continue; }
+            if (dfm1_eqz(argv[i], "-b") && i + 1 < argc) {
+                arch = bx_as_arch(argv[i + 1]);
+                if (arch != 0 && arch != 1) { dfm1_ep(bx_as_targets()); return 2; }
+                exp = 1; i += 2; continue;
+            }
+            if (bx_as_opt_line(argv[i], line, 256) == 0) dfm1_ep(line);
+            else (void)dfm1_e4("as: unknown option ", argv[i], 0, 0);
+            return 2;
+        }
+        in = argv[i++];
+    }
+    if (!in) { dfm1_ep(bx_as_usage()); return 2; }
+    head = dfm1_read_in(in, &in_buf, &in_len, &rerr);
+    if (head) {
+        if (head == 2) return dfm1_lim("as", in, "input exceeds 262143-byte limit");
+        if (rerr == 2 || rerr == 13 || rerr == 20) {
+            const char *why = rerr == 13 ? "EACCES" : (rerr == 20 ? "ENOTDIR" : "ENOENT");
+            if (bx_read_open_line(in, why, line, 256) == 0) dfm1_ep(line);
+            else (void)dfm1_e4("unisacc: error: cannot open ", in, ": ", why);
+        } else (void)dfm1_e4("as: cannot read ", in, 0, 0);
+        return 1;
+    }
+    if (dfm1_call(DFM1_OP_HEADER_ARCH, 0, in_buf, in_len, 0, 0, res) != 0) { mm_free(in_buf); return 1; }
+    if (exp && (int)res[0] >= 0 && (int)res[0] != arch) {
+        mm_free(in_buf);
+        if (bx_as_head_line(in, line, 256) == 0) dfm1_ep(line);
+        else (void)dfm1_e4("as: ", in, ": -S header target conflicts with -b", 0);
+        return 1;
+    }
+    obj_buf = (unsigned char *)mm_alloc(DFM1_OBJ_CAP + 1L);
+    if (!obj_buf) { mm_free(in_buf); return 1; }
+    obj_buf[0] = 0;
+    if (dfm1_call(DFM1_OP_ASM, (long long)arch, in_buf, in_len, obj_buf, DFM1_OBJ_CAP, res) != 0) {
+        mm_free(in_buf); mm_free(obj_buf); return 1;
+    }
+    mm_free(in_buf);
+    if (res[0] == 2LL) { mm_free(obj_buf); return dfm1_lim("as", in, "output exceeds 1048576-byte limit"); }
+    if (res[0] != 0LL) {
+        const char *emsg = obj_buf[0] ? (const char *)obj_buf : "error";
+        if (bx_as_err_line(in, (int)res[2], emsg, line, 256) == 0) dfm1_ep(line);
+        else (void)dfm1_lim("as", in, emsg);
+        mm_free(obj_buf); return 1;
+    }
+    fd = sy_open_new(out, 0644);
+    if (fd < 0 || (res[1] > 0 && sy_write_all(fd, obj_buf, (long)res[1]) != 0) || sy_close(fd) != 0) {
+        if (fd >= 0) (void)sy_close(fd);
+        mm_free(obj_buf);
+        if (bx_as_write_line(out, line, 256) == 0) dfm1_ep(line);
+        else (void)dfm1_e4("as: cannot write ", out, 0, 0);
+        return 1;
+    }
+    mm_free(obj_buf);
+    return 0;
+}
+
+int dv_view(int argc, char **argv) {
+    int dis = argv[1][0] == 'o', rrc;
+    const char *path, *tool = dis ? "objdump" : "nm";
+    char line[256];
+    unsigned char *in_buf = 0, *obj_buf = 0;
+    long in_len = 0;
+    long long res[4];
+    const char *bx_view_usage(int);
+    int bx_view_err_line(int, const char *, const char *, char *, int);
+    if (dis ? (argc != 4 || !dfm1_eqz(argv[2], "-d")) : argc != 3) { dfm1_ep(bx_view_usage(dis)); return 2; }
+    path = argv[dis ? 3 : 2];
+    rrc = dfm1_read_in(path, &in_buf, &in_len, 0);
+    if (rrc) return dfm1_lim(tool, path, rrc == 2 ? "input exceeds 262143-byte limit" : "cannot read");
+    obj_buf = (unsigned char *)mm_alloc(DFM1_OBJ_CAP + 1L);
+    if (!obj_buf) { mm_free(in_buf); return 1; }
+    obj_buf[0] = 0;
+    if (dfm1_call(dis ? DFM1_OP_DIS : DFM1_OP_NM, 0, in_buf, in_len, obj_buf, DFM1_OBJ_CAP, res) != 0) {
+        mm_free(in_buf); mm_free(obj_buf); return 1;
+    }
+    mm_free(in_buf);
+    if (res[0] == 2LL) { mm_free(obj_buf); return dfm1_lim(tool, path, "output exceeds 1048576-byte limit"); }
+    if (res[0] != 0LL) {
+        if (bx_view_err_line(dis, path, (const char *)obj_buf, line, 256) == 0) dfm1_ep(line);
+        else (void)dfm1_lim(tool, path, (const char *)obj_buf);
+        mm_free(obj_buf); return 1;
+    }
+    if (res[1] > 0) (void)sy_write_all(1, obj_buf, (long)res[1]);
+    mm_free(obj_buf);
+    return 0;
+}
+
+static int dfm1_ar_read(const char *path, unsigned char **b, long *n) {
+    char reason[128], line[512];
+    int rc, act;
+    int cxi_read(const char *, unsigned char **, long *, char *, long);
+    int bx_read_act(int);
+    int bx_read_open_line(const char *, const char *, char *, int);
+    int bx_read_stdin(const char *);
+    int bx_read_fail_line(const char *, char *, int);
+    const char *bx_read_die(int);
+    *b = 0; *n = 0;
+    rc = cxi_read(path, b, n, reason, 128);
+    act = bx_read_act(rc);
+    if (!act && *n > 2147483647L) act = 4;
+    if (!act) return 0;
+    mm_free(*b); *b = 0; *n = 0;
+    if (act == 1) {
+        if (bx_read_open_line(path, reason, line, 512) == 0) dfm1_ep(line);
+        else (void)dfm1_e4("unisacc: error: cannot open ", path, reason[0] ? ": " : "", reason);
+    } else if (act == 2) {
+        const char *shown = bx_read_stdin(path) == 1 ? "stdin" : path;
+        if (bx_read_fail_line(shown, line, 512) == 0) dfm1_ep(line);
+        else (void)dfm1_e4("run: cannot read ", shown, 0, 0);
+        dfm1_ep("run: cannot read input\n");
+    } else (void)dfm1_e4("run: ", bx_read_die(act), 0, 0);
+    return 1;
+}
+
+static int dfm1_ar_write(const char *path, const unsigned char *data, long n) {
+    char why[128], line[512];
+    int hs_write_out(const char *, const unsigned char *, long, char *, int);
+    int bx_ar_write_line(const char *, char *, int);
+    if (!hs_write_out(path, data, n, why, 128) && sy_chmod(path, 0644) == 0) return 0;
+    if (bx_ar_write_line(path, line, 512) == 0) dfm1_ep(line);
+    else (void)dfm1_e4("ar: cannot write ", path, 0, 0);
+    return 1;
+}
+
+int dv_ar(int argc, char **argv) {
+    const char *op, *lib;
+    unsigned char why[128];
+    int op0, i;
+    long long res[4];
+    const char *bx_ar_usage(void);
+    const char *bx_ar_big(void);
+    const char *bx_read_die(int);
+    const char *bx_ar_kind(void);
+    const char *bx_ar_op(void);
+    if (argc < 4) { dfm1_ep(bx_ar_usage()); return 2; }
+    op = argv[2]; lib = argv[3]; why[0] = 0;
+    if (dfm1_call(DFM1_OP_AR_OP, 0, (const unsigned char *)op, (long)dfm1_len(op) + 1L, why, 128L, res) != 0) return 2;
+    if (res[0] != 0LL) { dfm1_ep((const char *)why); return 2; }
+    op0 = op[0] & 255;
+    if (op0 == 'r' || op0 == 'q') {
+        long cap = 8, at = 8;
+        unsigned char *ab;
+        for (i = 4; i < argc; i++) {
+            unsigned char *b = 0; long n = 0, ns = (long)dfm1_len(argv[i]);
+            if (dfm1_ar_read(argv[i], &b, &n)) return 1;
+            mm_free(b);
+            if (n < 0 || ns < 0 || (long long)cap > 9223372036854775807LL - ((long long)n + 400LL + (long long)ns)) {
+                dfm1_ep(bx_ar_big()); return 1;
+            }
+            cap += n + 400 + ns;
+        }
+        ab = (unsigned char *)mm_alloc(cap);
+        if (!ab) return dfm1_e4("run: ", bx_read_die(6), 0, 0);
+        mm_copy(ab, cap, "!<arch>\n", 8);
+        for (i = 4; i < argc; i++) {
+            unsigned char *b = 0, *req; long n = 0, nl = (long)dfm1_len(argv[i]), rl;
+            if (dfm1_ar_read(argv[i], &b, &n)) { mm_free(ab); return 1; }
+            rl = 4L + nl + 1L + n;
+            req = (unsigned char *)mm_alloc(rl);
+            if (!req) { mm_free(b); mm_free(ab); return 1; }
+            tape_bin_put_u32(req, 0L, (unsigned int)nl);
+            mm_copy(req + 4L, nl + 1L, argv[i], nl + 1L);
+            if (n > 0) mm_copy(req + 4L + nl + 1L, n, b, n);
+            mm_free(b);
+            if (dfm1_call(DFM1_OP_AR_APPEND, 0, req, rl, ab + at, cap - at, res) != 0) {
+                mm_free(req); mm_free(ab); return 1;
+            }
+            mm_free(req);
+            if (res[0] != 0LL) { dfm1_ep((const char *)(ab + at)); mm_free(ab); return 1; }
+            at += (long)res[1];
+        }
+        i = dfm1_ar_write(lib, ab, at);
+        mm_free(ab);
+        return i;
+    }
+    {
+        unsigned char *b = 0, nm[256];
+        long n = 0;
+        if (dfm1_ar_read(lib, &b, &n)) return 1;
+        if (n < 8 || mm_cmp(b, "!<arch>\n", 8) != 0) { mm_free(b); dfm1_ep(bx_ar_kind()); return 1; }
+        for (i = 0;; i++) {
+            nm[0] = 0;
+            if (dfm1_call(DFM1_OP_AR_MEMBER, (long long)i, b, n, nm, 256L, res) != 0) { mm_free(b); return 1; }
+            if (res[0] == 1LL) break;
+            if (res[0] != 0LL) { dfm1_ep((const char *)nm); mm_free(b); return 1; }
+            if (op0 == 't') { (void)sy_write_all(1, nm, (long)res[1]); (void)sy_write_all(1, "\n", 1); }
+            else if (op0 == 'x') { if (dfm1_ar_write((const char *)nm, b + (long)res[2], (long)res[3])) { mm_free(b); return 1; } }
+            else { mm_free(b); dfm1_ep(bx_ar_op()); return 2; }
+        }
+        mm_free(b);
+        return 0;
+    }
+}

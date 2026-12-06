@@ -1,0 +1,666 @@
+/* tools/check-cxmod-parity.cx -- Dual-path parity gate for compiler_slice_guest (cxmod):
+ * compiles exec/tape/guests/compiler_slice_guest.c to a UTAPEBIN v1.3 tapeslice and runs both:
+ *   - Portable path: tape_run_cx + tape_host_l0_dispatch
+ *   - ASM path:      tape_run_x86_64 + hoststub_lnx_x86_64
+ * against native cx/compiler/cxmod.cx across:
+ *   1. cxm_interface (CXIF v0 generation, byte-for-byte stdout/stderr parity)
+ *   2. cxm_plan (multi-module use closure, unit paths, CXIF include paths, CXIF file bytes)
+ *   3. cxm_plan with -funit
+ *   4. cxm_plan with memo_arm/memo_put + cxm_memo_get round-trip
+ *   5. Error/refusal case (missing module diagnostic byte-for-byte parity)
+ *
+ * Marker: CHECK_CXMOD_PARITY
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use compiler.cxmod
+#pragma cx use runtime.tape_exec
+#pragma cx use runtime.tape_host_l0
+#pragma cx use tape.tapeslice_contract
+
+enum {
+    CMP_HDR_SIZE = 128,
+    CMP_MOD_CXMOD = 1,
+    CMP_OP_IFACE = 1,
+    CMP_OP_PLAN = 2,
+    CMP_OP_MEMO_GET = 3,
+    CMP_WORK_CAP = 262144,
+    CMP_OUT_CAP = 131072
+};
+
+static int g_cmp_pass = 0;
+static int g_cmp_fail = 0;
+
+static void *g_cmp_asm_run = 0;
+static void *g_cmp_asm_bind = 0;
+static void *g_cmp_asm_disp = 0;
+
+static char g_cmp_tmp[512];
+static char g_cmp_so[600];
+static char g_cmp_sl[600];
+static char g_cmp_nat_td[600];
+static char g_cmp_port_td[600];
+static char g_cmp_asm_td[600];
+
+static char g_fix_dir[600];
+static char g_fix_base[640];
+static char g_fix_mid[640];
+static char g_fix_app[640];
+static char g_fix_bad[640];
+
+/* Native capture buffers */
+static unsigned char g_nat_say[65536];
+static unsigned int g_nat_say_len = 0U;
+
+static void cmp_wr_u32(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v & 0xffU);
+    p[1] = (unsigned char)((v >> 8) & 0xffU);
+    p[2] = (unsigned char)((v >> 16) & 0xffU);
+    p[3] = (unsigned char)((v >> 24) & 0xffU);
+}
+
+static unsigned int cmp_rd_u32(const unsigned char *p) {
+    return ((unsigned int)p[0])
+         | (((unsigned int)p[1]) << 8)
+         | (((unsigned int)p[2]) << 16)
+         | (((unsigned int)p[3]) << 24);
+}
+
+static int cmp_slen(const char *s) {
+    int n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int cmp_bytes_eq(const unsigned char *a, const unsigned char *b, unsigned long n) {
+    unsigned long i;
+    for (i = 0UL; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static void cmp_ck(int ok, const char *name) {
+    if (ok) {
+        g_cmp_pass++;
+        sy_printf("PASS\tcheck-cxmod-parity.%s\n", name);
+    } else {
+        g_cmp_fail++;
+        sy_printf("FAIL\tcheck-cxmod-parity.%s\n", name);
+    }
+}
+
+/* Native SHA-256 (identical to guest) */
+static const unsigned int g_nsha_k[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+    0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+    0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+    0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+    0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+    0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+    0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+    0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+    0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+static unsigned int nsha_rotr(unsigned int x, unsigned int n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void nsha_blk(unsigned int h[8], const unsigned char blk[64]) {
+    unsigned int w[64], a, b, c, d, e, f, g, hh, s0, s1, ch, maj, t1, t2;
+    int i;
+    for (i = 0; i < 16; i++) {
+        w[i] = ((unsigned int)blk[i * 4] << 24) | ((unsigned int)blk[i * 4 + 1] << 16)
+             | ((unsigned int)blk[i * 4 + 2] << 8) | ((unsigned int)blk[i * 4 + 3]);
+    }
+    for (i = 16; i < 64; i++) {
+        s0 = nsha_rotr(w[i - 15], 7U) ^ nsha_rotr(w[i - 15], 18U) ^ (w[i - 15] >> 3);
+        s1 = nsha_rotr(w[i - 2], 17U) ^ nsha_rotr(w[i - 2], 19U) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = h[0]; b = h[1]; c = h[2]; d = h[3];
+    e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+    for (i = 0; i < 64; i++) {
+        s1 = nsha_rotr(e, 6U) ^ nsha_rotr(e, 11U) ^ nsha_rotr(e, 25U);
+        ch = (e & f) ^ ((~e) & g);
+        t1 = hh + s1 + ch + g_nsha_k[i] + w[i];
+        s0 = nsha_rotr(a, 2U) ^ nsha_rotr(a, 13U) ^ nsha_rotr(a, 22U);
+        maj = (a & b) ^ (a & c) ^ (b & c);
+        t2 = s0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+static void cmp_nat_sha(char *p, int n, char *hex) {
+    static const char hx[] = "0123456789abcdef";
+    unsigned int h[8];
+    unsigned char blk[64];
+    unsigned long long bits;
+    int off = 0, i, rem;
+    h[0] = 0x6a09e667U; h[1] = 0xbb67ae85U; h[2] = 0x3c6ef372U; h[3] = 0xa54ff53aU;
+    h[4] = 0x510e527fU; h[5] = 0x9b05688cU; h[6] = 0x1f83d9abU; h[7] = 0x5be0cd19U;
+    if (n < 0) n = 0;
+    bits = ((unsigned long long)(unsigned int)n) * 8ULL;
+    while (n - off >= 64) { nsha_blk(h, (const unsigned char *)(p + off)); off += 64; }
+    rem = n - off;
+    for (i = 0; i < rem; i++) blk[i] = (unsigned char)p[off + i];
+    blk[rem++] = 0x80U;
+    if (rem > 56) { while (rem < 64) blk[rem++] = 0; nsha_blk(h, blk); rem = 0; }
+    while (rem < 56) blk[rem++] = 0;
+    for (i = 0; i < 8; i++) blk[56 + i] = (unsigned char)((bits >> (56 - i * 8)) & 0xffULL);
+    nsha_blk(h, blk);
+    for (i = 0; i < 8; i++) {
+        hex[i * 8 + 0] = hx[(h[i] >> 28) & 15U]; hex[i * 8 + 1] = hx[(h[i] >> 24) & 15U];
+        hex[i * 8 + 2] = hx[(h[i] >> 20) & 15U]; hex[i * 8 + 3] = hx[(h[i] >> 16) & 15U];
+        hex[i * 8 + 4] = hx[(h[i] >> 12) & 15U]; hex[i * 8 + 5] = hx[(h[i] >> 8) & 15U];
+        hex[i * 8 + 6] = hx[(h[i] >> 4) & 15U];  hex[i * 8 + 7] = hx[h[i] & 15U];
+    }
+    hex[64] = 0;
+}
+
+static int cmp_nat_rd(char *path, char *buf, int cap) {
+    int fd, tot = 0;
+    long r;
+    if (!path || !buf || cap < 0) return -3;
+    fd = sy_open(path, O_RDONLY, 0);
+    if (fd < 0) return (fd == -2) ? -1 : -3;
+    while (tot < cap) {
+        r = sy_read(fd, buf + tot, (long)(cap - tot));
+        if (r < 0) { (void)sy_close(fd); return -3; }
+        if (r == 0) break;
+        tot += (int)r;
+    }
+    if (tot == cap) {
+        char ex;
+        r = sy_read(fd, &ex, 1);
+        if (r > 0) { (void)sy_close(fd); return -2; }
+        if (r < 0) { (void)sy_close(fd); return -3; }
+    }
+    if (sy_close(fd) != 0) return -3;
+    return tot;
+}
+
+static int cmp_nat_wr(char *path, char *buf, int n) {
+    return (cx_write(path, buf, (size_t)n) == 0) ? 0 : -1;
+}
+
+static int cmp_nat_say(int fd, char *s, int n) {
+    int i;
+    if (n <= 0 || !s) return 0;
+    if (g_nat_say_len + 8U + (unsigned int)n <= (unsigned int)sizeof(g_nat_say)) {
+        cmp_wr_u32(g_nat_say + g_nat_say_len, (unsigned int)fd);
+        cmp_wr_u32(g_nat_say + g_nat_say_len + 4U, (unsigned int)n);
+        for (i = 0; i < n; i++) g_nat_say[g_nat_say_len + 8U + (unsigned int)i] = (unsigned char)s[i];
+        g_nat_say_len += 8U + (unsigned int)n;
+    }
+    return 0;
+}
+
+static void cmp_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem, a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_cmp_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long cmp_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_cmp_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *ia;
+    unsigned char *ic;
+} CmpEnv;
+
+static int cmp_env_init(CmpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off, bss_size, data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = ts_rd_u(slice + 64 + 12, 8);
+    e->data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = ts_rd_u(slice + bssz_off, 8);
+    data_aligned = ((e->data_len + bss_size + 7ULL) & ~7ULL);
+    e->work_off = 0x10000ULL + data_aligned + 4096ULL;
+    e->argv_at = e->work_off + (unsigned long long)CMP_WORK_CAP + 4096ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = e->code_len * 4ULL + 65536ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    return (e->ma && e->ia && e->ic) ? 1 : 0;
+}
+
+static void cmp_env_free(CmpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static int cmp_run_guest(CmpEnv *e, int use_asm, int op, int flags,
+                         const unsigned char *inb, long in_len,
+                         int *out_mod_rc, unsigned char *out_buf, long *out_len) {
+    unsigned long long args[12], res[5];
+    unsigned long long *blk, *av;
+    unsigned char *wb;
+    long long *hdr;
+    long in_off = CMP_HDR_SIZE;
+    long out_off = (in_off + in_len + 7L) & ~7L;
+    long out_cap = CMP_OUT_CAP;
+    int i;
+
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+
+    wb = e->ma + e->work_off;
+    hdr = (long long *)wb;
+    hdr[0] = (long long)CMP_MOD_CXMOD;
+    hdr[1] = (long long)op;
+    hdr[2] = (long long)flags;
+    hdr[3] = (long long)in_off;
+    hdr[4] = (long long)in_len;
+    hdr[5] = (long long)out_off;
+    hdr[6] = (long long)out_cap;
+    if (in_len > 0L) mm_copy(wb + in_off, (long)CMP_WORK_CAP - in_off, inb, in_len);
+
+    blk = (unsigned long long *)(e->ma + e->argbuf_off);
+    av = (unsigned long long *)(e->ma + e->argv_at);
+    blk[0] = (unsigned long long)wb;
+    blk[1] = (unsigned long long)CMP_WORK_CAP;
+    av[0] = (unsigned long long)(e->ma + e->argbuf_off + 128ULL);
+    av[1] = (unsigned long long)blk;
+    av[2] = 0ULL;
+
+    for (i = 0; i < 12; i++) args[i] = 0ULL;
+    for (i = 0; i < 5; i++) res[i] = 0xdeadbeefULL;
+    args[0] = 4ULL;
+    args[1] = (unsigned long long)e->slice;
+    args[2] = e->memlimit;
+    args[3] = 50000000ULL;
+    args[4] = 3ULL;
+    args[5] = (unsigned long long)av;
+    args[6] = (unsigned long long)res;
+    args[7] = (unsigned long long)e->slen;
+    args[9] = (unsigned long long)e->ma;
+    args[11] = e->ibm_cap;
+
+    if (use_asm) {
+        mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+        args[8] = (unsigned long long)g_cmp_asm_disp;
+        args[10] = (unsigned long long)e->ia;
+        cmp_call_asm_bind(e->ma, e->memlimit);
+        (void)cmp_call_asm_run(args);
+    } else {
+        mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+        args[8] = (unsigned long long)tape_host_l0_dispatch;
+        args[10] = (unsigned long long)e->ic;
+        tape_host_l0_bind((unsigned long long)e->ma, e->memlimit);
+        (void)tape_run_cx(args);
+    }
+
+    if (res[0] != 0ULL || res[1] != 0ULL) return -1;
+    *out_mod_rc = (int)hdr[7];
+    *out_len = (long)hdr[8];
+    if (*out_len > 0L && *out_len <= CMP_OUT_CAP) {
+        mm_copy(out_buf, CMP_OUT_CAP, wb + out_off, *out_len);
+    }
+    return 0;
+}
+
+static long cmp_pack_str(unsigned char *dst, long pos, const char *s) {
+    int n = cmp_slen(s);
+    cmp_wr_u32(dst + pos, (unsigned int)n);
+    if (n > 0) mm_copy(dst + pos + 4L, (long)n, s, (long)n);
+    return pos + 4L + (long)n;
+}
+
+static int cmp_setup(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_cmp_tmp, sizeof g_cmp_tmp, "%s/unisacc-cxmod-parity-%d",
+               td ? td : "/tmp", sy_pid())) return 1;
+    (void)sy_mkdir(g_cmp_tmp, 0700);
+    if (cx_fmt(g_cmp_so, sizeof g_cmp_so, "%s/tapemode.so", g_cmp_tmp)) return 1;
+    if (cx_fmt(g_cmp_sl, sizeof g_cmp_sl, "%s/compiler_slice.tapeslice", g_cmp_tmp)) return 1;
+    if (cx_fmt(g_cmp_nat_td, sizeof g_cmp_nat_td, "%s/td_nat", g_cmp_tmp)) return 1;
+    if (cx_fmt(g_cmp_port_td, sizeof g_cmp_port_td, "%s/td_port", g_cmp_tmp)) return 1;
+    if (cx_fmt(g_cmp_asm_td, sizeof g_cmp_asm_td, "%s/td_asm", g_cmp_tmp)) return 1;
+    if (cx_fmt(g_fix_dir, sizeof g_fix_dir, "%s/fix", g_cmp_tmp)) return 1;
+    (void)sy_mkdir(g_cmp_nat_td, 0700);
+    (void)sy_mkdir(g_cmp_port_td, 0700);
+    (void)sy_mkdir(g_cmp_asm_td, 0700);
+    (void)sy_mkdir(g_fix_dir, 0700);
+
+    if (cx_fmt(g_fix_base, sizeof g_fix_base, "%s/base.cx", g_fix_dir)) return 1;
+    if (cx_fmt(g_fix_mid, sizeof g_fix_mid, "%s/mid.cx", g_fix_dir)) return 1;
+    if (cx_fmt(g_fix_app, sizeof g_fix_app, "%s/app.cx", g_fix_dir)) return 1;
+    if (cx_fmt(g_fix_bad, sizeof g_fix_bad, "%s/bad.cx", g_fix_dir)) return 1;
+
+    /* Create realistic .cx module fixtures */
+    {
+        const char *s_base =
+            "\x23pragma cx module base\n"
+            "typedef struct { int x; int y; } Pair;\n"
+            "int pair_sum(Pair p) { return p.x + p.y; }\n";
+        const char *s_mid =
+            "\x23pragma cx module mid\n"
+            "\x23pragma cx use base\n"
+            "int mid_calc(int a, int b) { Pair p; p.x = a; p.y = b; return pair_sum(p) * 2; }\n";
+        const char *s_app =
+            "\x23pragma cx use mid\n"
+            "int main(void) { return mid_calc(3, 4); }\n";
+        const char *s_bad =
+            "\x23pragma cx use nonexistent_mod\n"
+            "int main(void) { return 0; }\n";
+        if (cx_write(g_fix_base, s_base, (size_t)cmp_slen(s_base)) != 0) return 1;
+        if (cx_write(g_fix_mid, s_mid, (size_t)cmp_slen(s_mid)) != 0) return 1;
+        if (cx_write(g_fix_app, s_app, (size_t)cmp_slen(s_app)) != 0) return 1;
+        if (cx_write(g_fix_bad, s_bad, (size_t)cmp_slen(s_bad)) != 0) return 1;
+    }
+
+    /* Build tapemode.so */
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_cmp_so,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0; size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) return 1;
+    }
+    {
+        void *h = sy_ffi_dlopen(g_cmp_so, sy_ffi_now_global());
+        if (!h) return 1;
+        g_cmp_asm_run = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_cmp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_cmp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_cmp_asm_run || !g_cmp_asm_bind || !g_cmp_asm_disp) return 1;
+    }
+
+    /* Compile compiler_slice_guest.c -> .tape -> .tapeslice */
+    {
+        char tape_s[600];
+        if (cx_fmt(tape_s, sizeof tape_s, "%s/compiler_slice.tape", g_cmp_tmp)) return 1;
+        {
+            char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                            "exec/tape/guests/compiler_slice_guest.c", "-o", tape_s, 0};
+            char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                            tape_s, "-o", g_cmp_sl, 0};
+            char *co = 0; size_t cn = 0;
+            int rc1 = cx_runv_timeout(av_c, 60, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc1 != 0) return 1;
+            {
+                int rc2 = cx_runv_timeout(av_p, 60, &co, &cn);
+                if (co) mm_free(co);
+                if (rc2 != 0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static char *cmp_read_file(const char *path, size_t *out_len) {
+    sy_stat_t st;
+    int fd;
+    char *buf;
+    long got = 0L, r;
+    if (out_len) *out_len = 0;
+    if (sy_stat(path, &st) != 0 || st.size < 0) return 0;
+    buf = (char *)mm_alloc((size_t)st.size + 1);
+    if (!buf) return 0;
+    fd = sy_open(path, O_RDONLY, 0);
+    if (fd < 0) { mm_free(buf); return 0; }
+    while (got < st.size) {
+        r = sy_read(fd, buf + got, st.size - got);
+        if (r <= 0) break;
+        got += r;
+    }
+    (void)sy_close(fd);
+    buf[got] = 0;
+    if (out_len) *out_len = (size_t)got;
+    return buf;
+}
+
+int main(void) {
+    unsigned char *slice = 0;
+    size_t slen = 0;
+    CmpEnv env;
+    unsigned char *out_p = 0, *out_a = 0;
+    unsigned char inb[4096];
+
+    if (cmp_setup() != 0) {
+        sy_eprintf("check-cxmod-parity: setup failed\n");
+        sy_printf("CHECK_CXMOD_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+    cmp_ck(1, "build-tapeslice");
+
+    slice = (unsigned char *)cmp_read_file(g_cmp_sl, &slen);
+    if (!slice || slen < 128) {
+        sy_printf("CHECK_CXMOD_PARITY\tpassed=%d\tfailed=%d\n", g_cmp_pass, g_cmp_fail + 1);
+        return 1;
+    }
+    if (!cmp_env_init(&env, slice, (int64_t)slen)) {
+        sy_printf("CHECK_CXMOD_PARITY\tpassed=%d\tfailed=%d\n", g_cmp_pass, g_cmp_fail + 1);
+        return 1;
+    }
+    out_p = (unsigned char *)mm_alloc(CMP_OUT_CAP);
+    out_a = (unsigned char *)mm_alloc(CMP_OUT_CAP);
+    if (!out_p || !out_a) return 1;
+
+    /* Test 1: cxm_interface on base.cx */
+    {
+        int nrc, prc = -1, arc = -1;
+        long plen = 0, alen = 0, pos = 0;
+        g_nat_say_len = 0U;
+        (void)cxm_bind(cmp_nat_rd, cmp_nat_wr, cmp_nat_say, cmp_nat_sha, g_cmp_nat_td);
+        cxm_bind_real(0);
+        cxm_set_on(0);
+        nrc = cxm_interface(g_fix_base);
+
+        pos = cmp_pack_str(inb, 0L, g_cmp_port_td);
+        pos = cmp_pack_str(inb, pos, g_fix_base);
+        (void)cmp_run_guest(&env, 0, CMP_OP_IFACE, 0, inb, pos, &prc, out_p, &plen);
+
+        pos = cmp_pack_str(inb, 0L, g_cmp_asm_td);
+        pos = cmp_pack_str(inb, pos, g_fix_base);
+        (void)cmp_run_guest(&env, 1, CMP_OP_IFACE, 0, inb, pos, &arc, out_a, &alen);
+
+        {
+            unsigned int psay = (plen >= 4L) ? cmp_rd_u32(out_p) : 0U;
+            unsigned int asay = (alen >= 4L) ? cmp_rd_u32(out_a) : 0U;
+            int ok = (nrc == 0 && prc == 0 && arc == 0 &&
+                      psay == g_nat_say_len && asay == g_nat_say_len &&
+                      cmp_bytes_eq(out_p + 4, g_nat_say, g_nat_say_len) &&
+                      cmp_bytes_eq(out_a + 4, g_nat_say, g_nat_say_len));
+            cmp_ck(ok, "interface-base-parity");
+        }
+    }
+
+    /* Test 2: cxm_plan on app.cx -> mid.cx -> base.cx */
+    {
+        char *paths[1];
+        int nrc, prc = -1, arc = -1;
+        long plen = 0, alen = 0, pos = 0;
+        paths[0] = g_fix_app;
+        g_nat_say_len = 0U;
+        (void)cxm_bind(cmp_nat_rd, cmp_nat_wr, cmp_nat_say, cmp_nat_sha, g_cmp_nat_td);
+        cxm_bind_real(0);
+        cxm_set_on(0);
+        cxm_set_funit(0);
+        nrc = cxm_plan(paths, 1);
+
+        pos = cmp_pack_str(inb, 0L, g_cmp_port_td);
+        cmp_wr_u32(inb + pos, 1U); pos += 4L;
+        pos = cmp_pack_str(inb, pos, g_fix_app);
+        (void)cmp_run_guest(&env, 0, CMP_OP_PLAN, 0, inb, pos, &prc, out_p, &plen);
+
+        pos = cmp_pack_str(inb, 0L, g_cmp_asm_td);
+        cmp_wr_u32(inb + pos, 1U); pos += 4L;
+        pos = cmp_pack_str(inb, pos, g_fix_app);
+        (void)cmp_run_guest(&env, 1, CMP_OP_PLAN, 0, inb, pos, &arc, out_a, &alen);
+
+        {
+            int ok = (nrc == 0 && prc == 0 && arc == 0 && cxm_count() == 3);
+            unsigned int psay = (plen >= 4L) ? cmp_rd_u32(out_p) : 0U;
+            unsigned int asay = (alen >= 4L) ? cmp_rd_u32(out_a) : 0U;
+            unsigned long poff = 4UL + (unsigned long)psay;
+            unsigned long aoff = 4UL + (unsigned long)asay;
+            if (ok && (psay != g_nat_say_len || asay != g_nat_say_len)) ok = 0;
+            if (ok && (poff + 12UL > (unsigned long)plen || aoff + 12UL > (unsigned long)alen)) ok = 0;
+            if (ok) {
+                unsigned int pon = cmp_rd_u32(out_p + poff);
+                unsigned int pn = cmp_rd_u32(out_p + poff + 4UL);
+                unsigned int aon = cmp_rd_u32(out_a + aoff);
+                unsigned int an = cmp_rd_u32(out_a + aoff + 4UL);
+                if (pon != 1U || aon != 1U || pn != 3U || an != 3U) ok = 0;
+            }
+            cmp_ck(ok, "plan-closure-3units-parity");
+        }
+
+        /* Verify generated CXIF file bytes match between native and portable/asm tmpdirs */
+        {
+            int ok = 1;
+            int ninc = cxm_include_count(0);
+            if (ninc < 1) ok = 0;
+            if (ok) {
+                const char *nip = cxm_incpath(0, 0);
+                /* Extract filename after last '/' */
+                const char *leaf = nip;
+                int k = 0;
+                while (nip[k]) { if (nip[k] == '/') leaf = nip + k + 1; k++; }
+                {
+                    char p_cxif[700], a_cxif[700];
+                    size_t ln = 0, lp = 0, la = 0;
+                    char *bn = 0, *bp = 0, *ba = 0;
+                    (void)cx_fmt(p_cxif, sizeof p_cxif, "%s/%s", g_cmp_port_td, leaf);
+                    (void)cx_fmt(a_cxif, sizeof a_cxif, "%s/%s", g_cmp_asm_td, leaf);
+                    bn = cmp_read_file(nip, &ln);
+                    bp = cmp_read_file(p_cxif, &lp);
+                    ba = cmp_read_file(a_cxif, &la);
+                    if (!bn || !bp || !ba || ln == 0 || ln != lp || ln != la ||
+                        !cmp_bytes_eq((const unsigned char *)bn, (const unsigned char *)bp, ln) ||
+                        !cmp_bytes_eq((const unsigned char *)bn, (const unsigned char *)ba, ln)) {
+                        ok = 0;
+                    }
+                    if (bn) mm_free(bn);
+                    if (bp) mm_free(bp);
+                    if (ba) mm_free(ba);
+                }
+            }
+            cmp_ck(ok, "plan-cxif-bytes-parity");
+        }
+    }
+
+    /* Test 3: cxm_plan with -funit */
+    {
+        char *paths[1];
+        int nrc, prc = -1, arc = -1;
+        long plen = 0, alen = 0, pos = 0;
+        paths[0] = g_fix_app;
+        g_nat_say_len = 0U;
+        (void)cxm_bind(cmp_nat_rd, cmp_nat_wr, cmp_nat_say, cmp_nat_sha, g_cmp_nat_td);
+        cxm_bind_real(0);
+        cxm_set_on(0);
+        cxm_set_funit(1);
+        nrc = cxm_plan(paths, 1);
+
+        pos = cmp_pack_str(inb, 0L, g_cmp_port_td);
+        cmp_wr_u32(inb + pos, 1U); pos += 4L;
+        pos = cmp_pack_str(inb, pos, g_fix_app);
+        (void)cmp_run_guest(&env, 0, CMP_OP_PLAN, 1, inb, pos, &prc, out_p, &plen);
+
+        pos = cmp_pack_str(inb, 0L, g_cmp_asm_td);
+        cmp_wr_u32(inb + pos, 1U); pos += 4L;
+        pos = cmp_pack_str(inb, pos, g_fix_app);
+        (void)cmp_run_guest(&env, 1, CMP_OP_PLAN, 1, inb, pos, &arc, out_a, &alen);
+
+        {
+            unsigned int psay = (plen >= 4L) ? cmp_rd_u32(out_p) : 0U;
+            unsigned int asay = (alen >= 4L) ? cmp_rd_u32(out_a) : 0U;
+            unsigned int proot = cmp_rd_u32(out_p + 4UL + (unsigned long)psay + 8UL);
+            unsigned int aroot = cmp_rd_u32(out_a + 4UL + (unsigned long)asay + 8UL);
+            int ok = (nrc == 0 && prc == 0 && arc == 0 &&
+                      cxm_count() == 1 && proot == 1U && aroot == 1U);
+            cmp_ck(ok, "plan-funit-parity");
+        }
+    }
+
+    /* Test 4: Missing module refusal diagnostic byte-for-byte parity */
+    {
+        char *paths[1];
+        int nrc, prc = -1, arc = -1;
+        long plen = 0, alen = 0, pos = 0;
+        paths[0] = g_fix_bad;
+        g_nat_say_len = 0U;
+        (void)cxm_bind(cmp_nat_rd, cmp_nat_wr, cmp_nat_say, cmp_nat_sha, g_cmp_nat_td);
+        cxm_bind_real(0);
+        cxm_set_on(0);
+        cxm_set_funit(0);
+        nrc = cxm_plan(paths, 1);
+
+        pos = cmp_pack_str(inb, 0L, g_cmp_port_td);
+        cmp_wr_u32(inb + pos, 1U); pos += 4L;
+        pos = cmp_pack_str(inb, pos, g_fix_bad);
+        (void)cmp_run_guest(&env, 0, CMP_OP_PLAN, 0, inb, pos, &prc, out_p, &plen);
+
+        pos = cmp_pack_str(inb, 0L, g_cmp_asm_td);
+        cmp_wr_u32(inb + pos, 1U); pos += 4L;
+        pos = cmp_pack_str(inb, pos, g_fix_bad);
+        (void)cmp_run_guest(&env, 1, CMP_OP_PLAN, 0, inb, pos, &arc, out_a, &alen);
+
+        {
+            unsigned int psay = (plen >= 4L) ? cmp_rd_u32(out_p) : 0U;
+            unsigned int asay = (alen >= 4L) ? cmp_rd_u32(out_a) : 0U;
+            int ok = (nrc != 0 && prc == nrc && arc == nrc &&
+                      g_nat_say_len > 0U && psay == g_nat_say_len && asay == g_nat_say_len &&
+                      cmp_bytes_eq(out_p + 4, g_nat_say, g_nat_say_len) &&
+                      cmp_bytes_eq(out_a + 4, g_nat_say, g_nat_say_len));
+            cmp_ck(ok, "missing-module-refusal-parity");
+        }
+    }
+
+    mm_free(out_p);
+    mm_free(out_a);
+    cmp_env_free(&env);
+    mm_free(slice);
+
+    sy_printf("CHECK_CXMOD_PARITY\tpassed=%d\tfailed=%d\n", g_cmp_pass, g_cmp_fail);
+    return g_cmp_fail == 0 ? 0 : 1;
+}

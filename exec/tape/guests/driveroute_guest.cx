@@ -1,0 +1,937 @@
+/* Pure zero-syscall tape guest for driveroute (fwdsig + fwdmerge + route helpers).
+ * ABI tag in DATA: "DRVT1".
+ * Mode 4 binary argv[1]: unsigned long long bin_blk[2] = { buf_ptr, buf_len }.
+ * Contiguous in/out buffer:
+ *   [0..127] long long hdr[16]
+ *     hdr[0]  = op:
+ *                 1 = DRVT_OP_PARSE_SIDE  (parse e3 header + all USLSIG3 entries)
+ *                 2 = DRVT_OP_ROUTE       (subop 0: dv_image_route, subop 1: fwi_route)
+ *                 3 = DRVT_OP_UU_ROLE     (uu_role_of(text, name))
+ *                 4 = DRVT_OP_FWM_MERGE   (fwm_merge(base, stub, unit_tape, unit, exports))
+ *     hdr[1]  = scalar arg1
+ *     hdr[2]  = scalar arg2
+ *     hdr[3]  = scalar arg3
+ *     hdr[4]  = extra_in1 / extra_out1
+ *     hdr[5]  = extra_out2
+ *     hdr[6]  = extra_out3
+ *     hdr[8]  = in_off
+ *     hdr[9]  = in_len
+ *     hdr[10] = out_off
+ *     hdr[11] = out_cap
+ *     hdr[12] = ret_val
+ *     hdr[13] = out_len
+ *     hdr[14] = extra1
+ *     hdr[15] = extra2
+ */
+
+enum {
+    DRVT_HDR_SIZE = 128,
+    DRVT_BAD_REQUEST = 16,
+    DRVT_OP_PARSE_SIDE = 1,
+    DRVT_OP_ROUTE = 2,
+    DRVT_OP_UU_ROLE = 3,
+    DRVT_OP_FWM_MERGE = 4,
+    DRVT_POOL_CAP = 4194304
+};
+
+static const char drvt_abi_tag[] = "DRVT1";
+
+/* Compact unpacked signature record written by DRVT_OP_PARSE_SIDE. */
+typedef struct {
+    int name_off;
+    int name_len;
+    int variadic;
+    int n_args;
+    int ret_isvoid;
+    int ret_kind;
+    int ret_width;
+    int ret_uns;
+    int arg_kind[32];
+    int arg_width[32];
+    int arg_uns[32];
+} DrvtSigRec;
+
+/* Static bump pool for fwm_merge temporary arrays (4 MiB). */
+static unsigned char drvt_pool[DRVT_POOL_CAP];
+static long drvt_pool_at;
+static int drvt_oom;
+
+static void drvt_pool_reset(void) {
+    drvt_pool_at = 0;
+    drvt_oom = 0;
+}
+
+static void *drvt_alloc(long long n) {
+    long aligned;
+    void *p;
+    if (n <= 0) n = 8;
+    aligned = ((long)n + 7L) & ~7L;
+    if (aligned < 0 || drvt_pool_at > DRVT_POOL_CAP - aligned) {
+        drvt_oom = 1;
+        return 0;
+    }
+    p = (void *)(drvt_pool + drvt_pool_at);
+    drvt_pool_at = drvt_pool_at + aligned;
+    return p;
+}
+
+static void drvt_copy(unsigned char *d, const unsigned char *s, long n) {
+    long i;
+    for (i = 0; i < n; i++) d[i] = s[i];
+}
+
+static void *drvt_realloc(void *old_p, long long old_n, long long new_n) {
+    void *p = drvt_alloc(new_n);
+    if (!p) return 0;
+    if (old_p && old_n > 0) {
+        long cp = (long)(old_n < new_n ? old_n : new_n);
+        drvt_copy((unsigned char *)p, (const unsigned char *)old_p, cp);
+    }
+    return p;
+}
+
+/* ---- embedded compiler.fwdsig ---- */
+typedef struct {
+    int kind;
+    int width, uns, ptr, depth, isvoid, structbyval;
+    unsigned long long base;
+    const unsigned char *callback;
+    unsigned long long callback_len;
+} USForwardType;
+
+typedef struct {
+    int variadic, structbyval, n;
+    USForwardType ret, args[33];
+} USForwardSig;
+
+static int fw_bytes(const unsigned char *a, const char *b, int n) {
+    int i;
+    for (i = 0; i < n; i++) if (a[i] != (unsigned char)b[i]) return 0;
+    return 1;
+}
+
+static void fw_clear(USForwardType *t) {
+    t->kind = 0; t->width = 0; t->uns = 0; t->ptr = 0; t->depth = 0;
+    t->isvoid = 0; t->structbyval = 0; t->base = 0; t->callback = 0; t->callback_len = 0;
+}
+
+static int us_fw_u64(const unsigned char *b, unsigned long long n, unsigned long long *at, unsigned long long *v) {
+    int i;
+    if (*at > n || n - *at < 8) return 1;
+    *v = 0;
+    for (i = 0; i < 8; i++) *v |= (unsigned long long)b[*at + i] << (8 * i);
+    *at += 8;
+    return 0;
+}
+
+static int us_fw_type(const unsigned char *b, unsigned long long n, unsigned long long *at, USForwardType *t, int result) {
+    unsigned long long depth, base, shape, kind, width, uns, alignment, natural, payload;
+    unsigned tag, fp_rank, fp_format, flags, known, origin;
+    if (us_fw_u64(b, n, at, &depth) || us_fw_u64(b, n, at, &base) ||
+        us_fw_u64(b, n, at, &shape) || us_fw_u64(b, n, at, &kind) ||
+        us_fw_u64(b, n, at, &width) || us_fw_u64(b, n, at, &uns) ||
+        us_fw_u64(b, n, at, &alignment) || n - *at < 2) return 1;
+    fp_rank = b[(*at)++]; fp_format = b[(*at)++];
+    if (us_fw_u64(b, n, at, &natural) || n - *at < 4) return 1;
+    flags = b[(*at)++]; known = b[(*at)++]; origin = b[(*at)++];
+    tag = b[(*at)++];
+    if (us_fw_u64(b, n, at, &payload) || payload > n - *at || payload > 16777216 ||
+        uns > 1 || depth > 1024 || kind > 6 || width > 16777216 || tag > 5 ||
+        fp_rank > 3 || fp_format > 4 || flags > 3 || known > 3 || origin > 2 ||
+        (flags & ~known) || natural > 65536 || alignment > 65536 ||
+        (alignment && (alignment & (alignment - 1))) ||
+        (natural && (natural & (natural - 1)))) return 1;
+    (void)shape;
+    fw_clear(t);
+    t->width = (int)width; t->uns = (int)uns; t->ptr = depth != 0; t->depth = (int)depth; t->base = base;
+    if (kind == 0 && result && !depth && !width && !payload) t->isvoid = 1;
+    else if (kind == 1 && !depth && !payload && tag == 0 &&
+             (width == 1 || width == 2 || width == 4 || width == 8)) t->kind = 0;
+    else if (kind == 2 && depth && width == 8 && (tag == 0 || tag == 5) &&
+             (tag == 5 || !payload)) t->kind = 1;
+    else if (kind == 4 && depth == 1 && width == 8 && tag == 4 && payload >= 20) {
+        t->kind = 1; t->callback = b + *at; t->callback_len = payload;
+    }
+    else if (kind == 3 && !depth && !payload && tag == 0 &&
+             (width == 4 || width == 8)) t->kind = width == 4 ? 4 : 8;
+    else if (kind == 5 && !depth && (tag == 1 || tag == 2 || tag == 3)) t->structbyval = 1;
+    else return 1;
+    *at += payload;
+    return 0;
+}
+
+static int us_forward_sig_decode(const unsigned char *b, unsigned long long n,
+                                 const char *name, unsigned long long namelen, USForwardSig *out) {
+    unsigned long long at = 8, count, inner_name, np, stored;
+    USForwardSig tmp;
+    int i;
+    unsigned long long k;
+    if (!b || !name || !out || n < 16 || !fw_bytes(b, "USLSIG3\n", 8) ||
+        us_fw_u64(b, n, &at, &count) || count != 1 ||
+        us_fw_u64(b, n, &at, &inner_name) || inner_name != namelen ||
+        inner_name > n - at) return 1;
+    for (k = 0; k < namelen; k++) if (b[at + k] != (unsigned char)name[k]) return 1;
+    at += namelen;
+    if (n - at < 4 || b[at] != 0 || b[at + 1] != 1 || b[at + 2] > 1 || b[at + 3] > 1) return 1;
+    tmp.variadic = b[at + 2]; tmp.structbyval = 0; tmp.n = 0;
+    fw_clear(&tmp.ret);
+    for (i = 0; i < 33; i++) fw_clear(&tmp.args[i]);
+    at += 4;
+    if (us_fw_u64(b, n, &at, &np) || np > 33 || us_fw_type(b, n, &at, &tmp.ret, 1) ||
+        us_fw_u64(b, n, &at, &stored) || stored != np) return 1;
+    tmp.n = (int)np; tmp.structbyval = tmp.ret.structbyval;
+    for (i = 0; i < tmp.n; i++) {
+        if (us_fw_type(b, n, &at, &tmp.args[i], 0)) return 1;
+        tmp.structbyval |= tmp.args[i].structbyval;
+    }
+    if (at >= n || b[at++] != 0 || at != n) return 1;
+    *out = tmp;
+    return 0;
+}
+
+static int fw_side_head(const unsigned char *b, unsigned long long n) {
+    if (n < 7) return 1;
+    if (!b) return 4;
+    if (b[0] == 'U' && b[1] == 'S' && b[2] == 'L' && b[3] == 'F' && b[4] == 'W' && b[5] == '1' && b[6] == '\n') return 0;
+    return 1;
+}
+
+static int fw_side_bad(unsigned long long ccwc, unsigned long long tl, unsigned long long n, unsigned long long at) {
+    if (ccwc > 256) return 1;
+    if (tl > n - at) return 1;
+    return 0;
+}
+
+static int fw_undef(int bad, int structbyval, int ret_struct, int n) {
+    if (bad || structbyval || ret_struct || n > 32) return 1;
+    return 0;
+}
+
+static int uu_id(int c) {
+    if (c >= 'A' && c <= 'Z') return 1;
+    if (c >= 'a' && c <= 'z') return 1;
+    if (c == '_') return 1;
+    if (c >= '0' && c <= '9') return 1;
+    return 0;
+}
+
+static int uu_sp(int c) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') return 1;
+    return 0;
+}
+
+static int uu_role(const char *s, long n, const char *name, int nl) {
+    long i;
+    int depth, proto, defn;
+    i = 0;
+    depth = 0;
+    proto = 0;
+    defn = 0;
+    while (i < n) {
+        char c;
+        c = s[i];
+        if (c == '/' && i + 1 < n && s[i + 1] == '/') {
+            while (i < n && s[i] != '\n') i++;
+            continue;
+        }
+        if (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            i += 2;
+            while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) i++;
+            if (i + 1 < n) i += 2;
+            else i = n;
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            char q;
+            q = c;
+            i++;
+            while (i < n && s[i] != q) {
+                if (s[i] == '\\' && i + 1 < n) i += 2;
+                else if (s[i] == '\n') break;
+                else i++;
+            }
+            if (i < n && s[i] == q) i++;
+            continue;
+        }
+        if (c == '{') { depth++; i++; continue; }
+        if (c == '}') { if (depth) depth--; i++; continue; }
+        if (depth == 0 && uu_id((unsigned char)c)) {
+            long st, j;
+            int match, k, par, word;
+            st = i;
+            while (i < n && uu_id((unsigned char)s[i])) i++;
+            match = (i - st == (long)nl);
+            k = 0;
+            while (match && k < nl) {
+                if (s[st + k] != name[k]) match = 0;
+                k++;
+            }
+            if (!match) continue;
+            j = i;
+            while (j < n && uu_sp((unsigned char)s[j])) j++;
+            if (j >= n || s[j] != '(') continue;
+            par = 0;
+            while (j < n) {
+                char d;
+                d = s[j];
+                if (d == '"' || d == '\'' || (d == '/' && j + 1 < n && (s[j + 1] == '/' || s[j + 1] == '*'))) break;
+                if (d == '(') { par++; j++; continue; }
+                if (d == ')') { par--; j++; if (par == 0) break; continue; }
+                j++;
+            }
+            if (par != 0) continue;
+            word = 0;
+            while (j < n) {
+                char d;
+                d = s[j];
+                if (d == '/' && j + 1 < n && s[j + 1] == '/') {
+                    while (j < n && s[j] != '\n') j++;
+                    continue;
+                }
+                if (d == '/' && j + 1 < n && s[j + 1] == '*') {
+                    j += 2;
+                    while (j + 1 < n && !(s[j] == '*' && s[j + 1] == '/')) j++;
+                    if (j + 1 < n) j += 2;
+                    else j = n;
+                    continue;
+                }
+                if (uu_sp((unsigned char)d)) {
+                    if (d == '\n' && word) break;
+                    j++;
+                    continue;
+                }
+                if (d == '(') {
+                    par = 1;
+                    j++;
+                    while (j < n && par) {
+                        if (s[j] == '(') par++;
+                        else if (s[j] == ')') par--;
+                        j++;
+                    }
+                    continue;
+                }
+                if (d == ';' || d == ',') { proto = 1; break; }
+                if (d == '{') { defn = 1; break; }
+                if (uu_id((unsigned char)d)) {
+                    word = 1;
+                    while (j < n && uu_id((unsigned char)s[j])) j++;
+                    continue;
+                }
+                j++;
+            }
+            continue;
+        }
+        i++;
+    }
+    if (defn) return 2;
+    if (proto) return 1;
+    return 0;
+}
+
+/* ---- embedded route helpers ---- */
+static long drvt_find(const unsigned char *s, long sn, const char *lit, long ln) {
+    long i, j;
+    if (ln <= 0 || sn < ln) return -1;
+    for (i = 0; i <= sn - ln; i++) {
+        for (j = 0; j < ln; j++) {
+            if (s[i + j] != (unsigned char)lit[j]) break;
+        }
+        if (j == ln) return i;
+    }
+    return -1;
+}
+
+static int drvt_image_route(const unsigned char *route, long n, unsigned char *dst, long cap, long *out_len) {
+    long at, tail;
+    if (!route || !dst || cap < 8 || n < 0 || n > 4096) return 1;
+    if (drvt_find(route, n, "/image/", 7) >= 0) {
+        if (n + 1 > cap) return 1;
+        drvt_copy(dst, route, n);
+        dst[n] = 0;
+        *out_len = n;
+        return 0;
+    }
+    at = drvt_find(route, n, "/run/", 5);
+    if (at < 0) return 1;
+    tail = n - (at + 4);
+    if (at + 6 + tail + 1 > cap) return 1;
+    drvt_copy(dst, route, at);
+    drvt_copy(dst + at, (const unsigned char *)"/image", 6);
+    drvt_copy(dst + at + 6, route + at + 4, tail);
+    dst[at + 6 + tail] = 0;
+    *out_len = at + 6 + tail;
+    return 0;
+}
+
+static int drvt_fwi_route(const unsigned char *target, long tn, int level, unsigned char *dst, long cap, long *out_len) {
+    long i = 0, k;
+    int n = 0;
+    char rev[16], tmp[16];
+    unsigned long long u;
+    const char *mid = "/tape/O";
+    if (!target || tn < 0) return 1;
+    for (k = 0; k < tn; k++) {
+        if (i + 1 >= cap) return 1;
+        dst[i++] = target[k];
+    }
+    for (k = 0; mid[k]; k++) {
+        if (i + 1 >= cap) return 1;
+        dst[i++] = (unsigned char)mid[k];
+    }
+    if (level < 0) {
+        if (i + 1 >= cap) return 1;
+        dst[i++] = '-';
+        if (level == -2147483647 - 1) u = 2147483648ULL;
+        else u = (unsigned long long)(-(long long)level);
+    } else u = (unsigned long long)level;
+    if (u == 0) tmp[n++] = '0';
+    else {
+        int r = 0;
+        while (u) { rev[r++] = (char)('0' + (u % 10)); u /= 10; }
+        while (r) tmp[n++] = rev[--r];
+    }
+    for (k = 0; k < n; k++) {
+        if (i + 1 >= cap) return 1;
+        dst[i++] = (unsigned char)tmp[k];
+    }
+    if (i >= cap) return 1;
+    dst[i] = 0;
+    *out_len = i;
+    return 0;
+}
+
+/* ---- embedded compiler.fwdmerge (zero-callback, bump-pool backed) ---- */
+typedef struct { unsigned char *b; int n, cap; } FwmOut;
+typedef struct { const unsigned char *p; int n; const unsigned char *source; int source_n; int source_id; } FwmLine;
+typedef struct { const unsigned char *p; int n; } FwmName;
+
+static const unsigned char *fwm_exp_p[512];
+static int fwm_exp_n[512];
+static int fwm_nexports;
+static int fwm_overflow;
+static int fwm_out_ovf;
+
+static int fwm_len(const char *s) { int n = 0; while (s[n]) n = n + 1; return n; }
+static int fwm_memeq(const unsigned char *a, const unsigned char *b, int n) {
+    int i; for (i = 0; i < n; i = i + 1) if (a[i] != b[i]) return 0; return 1;
+}
+static int fwm_isid(int c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$';
+}
+static int fwm_eq(FwmLine l, const char *s) {
+    int n = fwm_len(s); return l.n == n && fwm_memeq(l.p, (const unsigned char *)s, n);
+}
+static int fwm_prefix(FwmLine l, const char *s) {
+    int n = fwm_len(s); return l.n >= n && fwm_memeq(l.p, (const unsigned char *)s, n);
+}
+static int fwm_metaword(FwmLine l, const char *s) {
+    int n = fwm_len(s);
+    if (!fwm_prefix(l, s)) return 0;
+    return l.n == n || l.p[n] == ' ' || l.p[n] == '\t' || l.p[n] == '\r' || l.p[n] == ';';
+}
+
+static int fwm_source(FwmLine l, int *id, int *tail) {
+    int p = 6, k = 6, v = 0, bytes = 0;
+    while (p < l.n && l.p[p] >= '0' && l.p[p] <= '9') {
+        if (v > 127) return 0;
+        v = v * 10 + l.p[p] - '0'; p++;
+    }
+    if (p == k || v >= 128 || (p - k > 1 && l.p[k] == '0') || p >= l.n || l.p[p] != ' ') return 0;
+    *id = v; p++; *tail = p; k = p;
+    while (p < l.n && l.p[p] >= '0' && l.p[p] <= '9') {
+        int max = (l.n - p) / 2;
+        int digit = l.p[p] - '0';
+        if (bytes > max / 10 || (bytes == max / 10 && digit > max % 10)) return 0;
+        bytes = bytes * 10 + digit; p++;
+    }
+    if (p == k || (p - k > 1 && l.p[k] == '0') || p >= l.n || l.p[p] != ':' || l.n - p - 1 != 2 * bytes) return 0;
+    p++;
+    while (p < l.n) {
+        int h = l.p[p], low = l.p[p + 1];
+        if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f')) ||
+            !((low >= '0' && low <= '9') || (low >= 'a' && low <= 'f')) || (h == '0' && low == '0')) return 0;
+        p = p + 2;
+    }
+    return 1;
+}
+
+static int fwm_lines(const unsigned char *buf, int bn, FwmLine **out) {
+    int cap = 256, count = 0, at = 0, ended = 0, source_id = -1, source_n = 0;
+    const unsigned char *source = 0;
+    FwmLine *v = (FwmLine *)drvt_alloc((long long)cap * (long long)sizeof *v);
+    if (!v) return -1;
+    while (at < bn) {
+        int end = at;
+        FwmLine l;
+        while (end < bn && buf[end] != '\n') end++;
+        if (end == bn) return -1;
+        l.p = buf + at; l.n = end - at;
+        if (fwm_metaword(l, ".end")) {
+            if (!fwm_eq(l, ".end") || end + 1 != bn) return -1;
+            ended = 1; break;
+        }
+        if (fwm_metaword(l, ".unit")) {
+            int id, tail;
+            if (!(at == 0 && fwm_eq(l, ".unit 2"))) {
+                if (!fwm_prefix(l, ".unit ") || !fwm_source(l, &id, &tail)) return -1;
+                source = l.p + tail; source_n = l.n - tail; source_id = id; at = end + 1; continue;
+            }
+        }
+        if (count == cap) {
+            int ncap = cap * 2;
+            FwmLine *nv = (FwmLine *)drvt_realloc(v, (long long)cap * (long long)sizeof *v, (long long)ncap * (long long)sizeof *v);
+            if (!nv) return -1;
+            v = nv; cap = ncap;
+        }
+        l.source = source; l.source_n = source_n; l.source_id = source_id;
+        v[count] = l; count++; at = end + 1;
+    }
+    if (!ended) return -1;
+    *out = v; return count;
+}
+
+static int fwm_nameeq(FwmName a, const unsigned char *p, int n) {
+    return a.n == n && fwm_memeq(a.p, p, n);
+}
+static int fwm_hasname(FwmName *v, int count, const unsigned char *p, int n) {
+    int i; for (i = 0; i < count; i = i + 1) if (fwm_nameeq(v[i], p, n)) return 1;
+    return 0;
+}
+static int fwm_isexport(const unsigned char *p, int n) {
+    int i;
+    for (i = 0; i < fwm_nexports; i = i + 1)
+        if (fwm_exp_n[i] == n && fwm_memeq(fwm_exp_p[i], p, n)) return 1;
+    return 0;
+}
+static int fwm_addname(FwmName *v, int *count, const unsigned char *p, int n) {
+    int i;
+    if (n <= 0 || n > 1024 || *count >= 4096) return 1;
+    for (i = 0; i < *count; i = i + 1) if (fwm_nameeq(v[i], p, n)) return 0;
+    v[*count].p = p; v[*count].n = n; *count = *count + 1; return 0;
+}
+static int fwm_number(const unsigned char *p, int n, int prefix, int *value) {
+    int x = 0, i;
+    if (n <= prefix) return 0;
+    for (i = prefix; i < n; i = i + 1) {
+        if (p[i] < '0' || p[i] > '9' || x > 1000000) return 0;
+        x = x * 10 + p[i] - '0';
+    }
+    *value = x; return 1;
+}
+
+static void fwm_put(FwmOut *o, const unsigned char *p, int n) {
+    if (n <= 0 || fwm_out_ovf) return;
+    if (o->n > o->cap - n) { fwm_out_ovf = 1; return; }
+    drvt_copy(o->b + o->n, p, (long)n);
+    o->n = o->n + n;
+}
+static void fwm_text(FwmOut *o, const char *s) { fwm_put(o, (const unsigned char *)s, fwm_len(s)); }
+static void fwm_int(FwmOut *o, int x) {
+    char d[32]; int n = 0; unsigned u;
+    if (x < 0) u = (unsigned)(-(x + 1)) + 1u; else u = (unsigned)x;
+    if (u == 0) { d[n] = '0'; n = n + 1; }
+    while (u) {
+        if (n >= 30) { fwm_out_ovf = 1; return; }
+        d[n] = (char)('0' + (u % 10)); n = n + 1; u = u / 10;
+    }
+    if (x < 0) { d[n] = '-'; n = n + 1; }
+    while (n > 0) { n = n - 1; fwm_put(o, (const unsigned char *)(d + n), 1); }
+}
+
+static int fwm_source_maps[256];
+static int fwm_source_next;
+static int fwm_source_active;
+static const unsigned char *fwm_source_active_name;
+static int fwm_source_active_len;
+
+static int fwm_locations(FwmLine *v, int n, int offset) {
+    int i;
+    for (i = 0; i < n; i++) if (v[i].source) {
+        int key = offset + v[i].source_id;
+        if (fwm_source_maps[key] < 0) {
+            if (fwm_source_next >= 128) return 1;
+            fwm_source_maps[key] = fwm_source_next; fwm_source_next++;
+        }
+    }
+    return 0;
+}
+
+static void fwm_location(FwmOut *o, FwmLine l, int offset) {
+    int id;
+    if (!l.source) return;
+    id = fwm_source_maps[offset + l.source_id];
+    if (id == fwm_source_active && l.source_n == fwm_source_active_len &&
+        fwm_memeq(l.source, fwm_source_active_name, l.source_n)) return;
+    fwm_text(o, ".unit "); fwm_int(o, id); fwm_text(o, " ");
+    fwm_put(o, l.source, l.source_n); fwm_text(o, "\n");
+    fwm_source_active = id; fwm_source_active_name = l.source; fwm_source_active_len = l.source_n;
+}
+
+static int fwm_loclabel(const unsigned char *p, int n, int *plen, int *v) {
+    int k;
+    if (n <= 11 || !fwm_memeq(p, (const unsigned char *)"__unisacc_", 10)) return 0;
+    if (p[10] != 'L' && p[10] != 'R') return 0;
+    if (fwm_number(p, n, 11, v)) { *plen = 11; return 1; }
+    k = 11;
+    while (k < n && p[k] != '.') k = k + 1;
+    if (k == 11 || k + 1 >= n || p[k] != '.') return 0;
+    if (!fwm_number(p, n, k + 1, v)) return 0;
+    *plen = k + 1;
+    return 1;
+}
+
+static int fwm_rewrite(FwmOut *o, FwmLine l, FwmName *locals, int nlocals, int labshift, int strshift, int unit) {
+    int start = 0, end = l.n, i;
+    fwm_location(o, l, 128);
+    if (fwm_prefix(l, "  .sys ") || fwm_prefix(l, "  .sys6 ")) {
+        while (start < l.n && l.p[start] != ',') start = start + 1;
+        if (start == l.n) return 1;
+        start = start + 1;
+        fwm_put(o, l.p, start);
+    }
+    if (fwm_prefix(l, ".str ")) {
+        for (i = start; i < l.n; i = i + 1) if (l.p[i] == '"') { end = i; break; }
+    }
+    for (i = start; i < end; ) {
+        int j, n, v = 0, done = 0;
+        const unsigned char *p;
+        if (!fwm_isid(l.p[i])) { fwm_put(o, l.p + i, 1); i = i + 1; continue; }
+        j = i + 1; while (j < end && fwm_isid(l.p[j])) j = j + 1;
+        p = l.p + i; n = j - i;
+        {
+            int plen;
+            if (fwm_loclabel(p, n, &plen, &v)) {
+                fwm_put(o, p, plen); fwm_int(o, v + labshift); done = 1;
+            } else if (p[0] == 'S' && fwm_number(p, n, 1, &v)) {
+                fwm_text(o, "S"); fwm_int(o, v + strshift); done = 1;
+            } else if (n > 2 && p[0] == 'l' && p[1] == 's' && fwm_number(p, n, 2, &v)) {
+                fwm_text(o, "ls"); fwm_int(o, v + 2097152 * unit); done = 1;
+            } else {
+                int k;
+                for (k = 0; k < nlocals; k = k + 1) if (fwm_nameeq(locals[k], p, n)) {
+                    fwm_put(o, p, n); fwm_text(o, "__u"); fwm_int(o, unit); done = 1; break;
+                }
+            }
+        }
+        if (!done) fwm_put(o, p, n);
+        i = j;
+    }
+    if (end < l.n) fwm_put(o, l.p + end, l.n - end);
+    fwm_text(o, "\n");
+    return fwm_out_ovf ? 1 : 0;
+}
+
+static void fwm_line(FwmOut *o, FwmLine l) {
+    fwm_location(o, l, 0); fwm_put(o, l.p, l.n); fwm_text(o, "\n");
+}
+
+static int fwm_merge_buf(const unsigned char *base_b, int base_n,
+                         const unsigned char *stub_b, int stub_n,
+                         int unit, FwmOut *out) {
+    FwmLine *a = 0, *b = 0;
+    FwmName *locals = 0, *globals = 0;
+    int na, nb, nglobals = 0, ok = 0;
+    int body = -1, main_idx = -1, sinit = -1, sret = -1, ainit = -1, aret = -1, lastret = -1;
+    fwm_out_ovf = 0;
+    na = fwm_lines(base_b, base_n, &a);
+    nb = fwm_lines(stub_b, stub_n, &b);
+    if (na < 0 || nb < 0 || !fwm_nexports || fwm_overflow) goto done;
+    if (nb < 1 || !fwm_eq(b[0], ".unit 2")) goto done;
+    {
+        int i;
+        for (i = 0; i < 256; i++) fwm_source_maps[i] = -1;
+        fwm_source_next = 0; fwm_source_active = -1; fwm_source_active_name = 0; fwm_source_active_len = 0;
+        if (fwm_locations(a, na, 0) || fwm_locations(b, nb, 128)) goto done;
+    }
+    globals = (FwmName *)drvt_alloc(4096LL * (long long)sizeof *globals);
+    if (!globals) goto done;
+    {
+        int i;
+        for (i = 0; i < nb; i = i + 1) if (fwm_prefix(b[i], ".global ")) {
+            if (fwm_addname(globals, &nglobals, b[i].p + 8, b[i].n - 8)) goto done;
+        }
+    }
+    body = 1;
+    {
+        int i;
+        for (i = 0; i < nb; i = i + 1) {
+            if (main_idx < 0 && fwm_eq(b[i], "main:")) main_idx = i;
+            if (sinit < 0 && fwm_eq(b[i], "__init_u:")) sinit = i;
+            if (sret < 0 && fwm_eq(b[i], "__main_ret:")) sret = i;
+        }
+        for (i = 0; i < na; i = i + 1) {
+            if (ainit < 0 && fwm_eq(a[i], "__init:")) ainit = i;
+            if (aret < 0 && fwm_eq(a[i], "__main_ret:")) aret = i;
+        }
+    }
+    if (!(0 < body && body < main_idx && main_idx < sinit && sinit < sret && sret + 1 < nb && 0 < ainit && ainit < aret)) goto done;
+    if (!fwm_eq(b[sret - 1], "  ret")) goto done;
+    {
+        int i;
+        for (i = ainit + 1; i < aret; i = i + 1) if (fwm_eq(a[i], "  ret")) lastret = i;
+    }
+    if (lastret < 0) goto done;
+    {
+        int insert_at, stub_calls, nlocals = 0, labmax = 0, strmax = -1, i;
+        insert_at = lastret;
+        while (insert_at > ainit + 1 && fwm_prefix(a[insert_at - 1], "  call ")) insert_at = insert_at - 1;
+        stub_calls = sret - 1;
+        while (stub_calls > sinit + 1 && fwm_prefix(b[stub_calls - 1], "  call ")) stub_calls = stub_calls - 1;
+        if (!fwm_eq(b[sret + 1], "  .exit r0") &&
+            !(fwm_eq(b[sret + 1], "  call exit") && sret + 2 < nb && fwm_eq(b[sret + 2], "  .exit r0"))) goto done;
+        for (i = sret + 1; i < nb; i = i + 1) if (!fwm_prefix(b[i], ".str ") &&
+            !fwm_eq(b[i], "  .exit r0") && !fwm_eq(b[i], "  call exit") &&
+            !fwm_eq(b[i], ".extern __init")) goto done;
+        locals = (FwmName *)drvt_alloc(4096LL * (long long)sizeof *locals);
+        if (!locals) goto done;
+        for (i = body; i < main_idx; i = i + 1) {
+            const unsigned char *p = 0; int n = 0;
+            if (fwm_prefix(b[i], ".global ") || fwm_prefix(b[i], ".extern ") ||
+                fwm_prefix(b[i], ".gdef ")) continue;
+            if (fwm_prefix(b[i], ".bss ")) {
+                p = b[i].p + 5; while (5 + n < b[i].n && fwm_isid(p[n])) n = n + 1;
+            } else if (b[i].n > 1 && b[i].p[0] != ' ' && b[i].p[b[i].n - 1] == ':') {
+                p = b[i].p; n = b[i].n - 1;
+            }
+            if (p && n && !fwm_isexport(p, n) && !fwm_hasname(globals, nglobals, p, n) &&
+                !(n > 11 && fwm_memeq(p, (const unsigned char *)"__unisacc_", 10)))
+                if (fwm_addname(locals, &nlocals, p, n)) goto done;
+        }
+        for (i = 0; i < na; i = i + 1) {
+            int quoted = fwm_prefix(a[i], ".str "), inquote = 0, j;
+            for (j = 0; j < a[i].n; ) {
+                int k, n, v = 0; const unsigned char *p;
+                if (quoted && a[i].p[j] == '"') inquote = 1;
+                if (inquote || !fwm_isid(a[i].p[j])) { j = j + 1; continue; }
+                k = j + 1; while (k < a[i].n && fwm_isid(a[i].p[k])) k = k + 1;
+                p = a[i].p + j; n = k - j;
+                {
+                    int plen;
+                    if (fwm_loclabel(p, n, &plen, &v) && v > labmax) labmax = v;
+                }
+                if (p[0] == 'S' && fwm_number(p, n, 1, &v) && v > strmax) strmax = v;
+                j = k;
+            }
+        }
+        if (labmax > 1000000 || strmax > 1000000) goto done;
+        for (i = 0; i < na; i = i + 1) {
+            if (i == ainit) {
+                int j;
+                for (j = body; j < main_idx; j = j + 1) {
+                    if (fwm_prefix(b[j], ".global ") || fwm_prefix(b[j], ".extern ") ||
+                        fwm_prefix(b[j], ".gdef ")) continue;
+                    if (fwm_rewrite(out, b[j], locals, nlocals, labmax, strmax + 1, unit)) goto done;
+                }
+            }
+            if (i == insert_at) {
+                int j;
+                for (j = sinit + 1; j < stub_calls; j = j + 1)
+                    if (fwm_rewrite(out, b[j], locals, nlocals, labmax, strmax + 1, unit)) goto done;
+            }
+            if (i == lastret) {
+                int j;
+                for (j = stub_calls; j < sret - 1; j = j + 1)
+                    if (fwm_rewrite(out, b[j], locals, nlocals, labmax, strmax + 1, unit)) goto done;
+            }
+            fwm_line(out, a[i]);
+            if (fwm_out_ovf) goto done;
+        }
+        {
+            int j;
+            for (j = sret + 1; j < nb; j = j + 1) if (fwm_prefix(b[j], ".str "))
+                if (fwm_rewrite(out, b[j], locals, nlocals, labmax, strmax + 1, unit)) goto done;
+        }
+    }
+    fwm_text(out, ".end\n");
+    if (!fwm_out_ovf) ok = 1;
+done:
+    if (fwm_out_ovf || drvt_oom) return -1;
+    return ok ? 1 : 0;
+}
+
+/* ---- guest dispatch ---- */
+static void drvt_handle_parse_side(long long *hdr, const unsigned char *in_p, long in_n,
+                                   unsigned char *out_p, long out_cap) {
+    unsigned long long n = (unsigned long long)in_n;
+    unsigned long long at = 7, tl = 0, cnt = 0, ccwc = 0, r;
+    long rec_sz = (long)sizeof(DrvtSigRec);
+    long out_at = 0;
+    if (fw_side_head(in_p, n)) {
+        hdr[12] = 1;
+        return;
+    }
+    if (us_fw_u64(in_p, n, &at, &tl) || us_fw_u64(in_p, n, &at, &cnt) ||
+        us_fw_u64(in_p, n, &at, &ccwc) || fw_side_bad(ccwc, tl, n, at) ||
+        tl > 2147483647ULL) {
+        hdr[12] = 2;
+        return;
+    }
+    hdr[4] = (long long)at;        /* tape_off */
+    hdr[5] = (long long)ccwc;
+    hdr[6] = (long long)(at + tl); /* sigs_off */
+    hdr[14] = (long long)tl;
+    hdr[15] = (long long)cnt;
+    at = at + tl;
+    for (r = 0; r < cnt; r++) {
+        unsigned long long nl = 0, sl = 0, nm_off;
+        const char *nm;
+        USForwardSig sig;
+        DrvtSigRec rec;
+        int bad, k;
+        if (us_fw_u64(in_p, n, &at, &nl) || nl > 1024 || nl > n - at) {
+            hdr[12] = 2;
+            return;
+        }
+        nm_off = at;
+        nm = (const char *)(in_p + at);
+        at = at + nl;
+        if (us_fw_u64(in_p, n, &at, &sl) || sl > n - at) {
+            hdr[12] = 2;
+            return;
+        }
+        bad = us_forward_sig_decode(in_p + at, sl, nm, nl, &sig);
+        at = at + sl;
+        if (fw_undef(bad, sig.structbyval, sig.ret.structbyval, sig.n)) {
+            hdr[12] = 3;
+            hdr[14] = (long long)nm_off;
+            hdr[15] = (long long)nl;
+            return;
+        }
+        for (k = 0; k < sig.n; k++) {
+            if (sig.args[k].callback) {
+                hdr[12] = 3;
+                hdr[14] = (long long)nm_off;
+                hdr[15] = (long long)nl;
+                return;
+            }
+        }
+        if (out_at > out_cap - rec_sz) {
+            hdr[12] = 4;
+            return;
+        }
+        rec.name_off = (int)nm_off;
+        rec.name_len = (int)nl;
+        rec.variadic = sig.variadic;
+        rec.n_args = sig.n;
+        rec.ret_isvoid = sig.ret.isvoid;
+        rec.ret_kind = sig.ret.kind;
+        rec.ret_width = sig.ret.width;
+        rec.ret_uns = sig.ret.uns;
+        for (k = 0; k < 32; k++) {
+            if (k < sig.n) {
+                rec.arg_kind[k] = sig.args[k].kind;
+                rec.arg_width[k] = sig.args[k].width;
+                rec.arg_uns[k] = sig.args[k].uns;
+            } else {
+                rec.arg_kind[k] = 0;
+                rec.arg_width[k] = 0;
+                rec.arg_uns[k] = 0;
+            }
+        }
+        drvt_copy(out_p + out_at, (const unsigned char *)&rec, rec_sz);
+        out_at = out_at + rec_sz;
+    }
+    hdr[12] = 0;
+    hdr[13] = (long long)out_at;
+}
+
+static void drvt_handle_fwm_merge(long long *hdr, const unsigned char *in_p, long in_n,
+                                  unsigned char *out_p, long out_cap) {
+    int unit = (int)hdr[1];
+    long base_len = (long)hdr[2];
+    long stub_len = (long)hdr[3];
+    int exp_cnt = (int)hdr[4];
+    long at;
+    int i;
+    FwmOut out;
+    drvt_pool_reset();
+    fwm_nexports = 0;
+    fwm_overflow = 0;
+    if (base_len < 0 || stub_len < 0 || base_len > in_n || stub_len > in_n - base_len) {
+        hdr[12] = 0;
+        return;
+    }
+    if (exp_cnt <= 0 || exp_cnt > 512) {
+        hdr[12] = 0;
+        return;
+    }
+    at = base_len + stub_len;
+    for (i = 0; i < exp_cnt; i++) {
+        unsigned int nl;
+        if (at + 4 > in_n) { hdr[12] = 0; return; }
+        nl = (unsigned int)in_p[at] |
+             ((unsigned int)in_p[at + 1] << 8) |
+             ((unsigned int)in_p[at + 2] << 16) |
+             ((unsigned int)in_p[at + 3] << 24);
+        at = at + 4;
+        if (nl == 0 || nl > 1024 || at + (long)nl > in_n) { hdr[12] = 0; return; }
+        fwm_exp_p[i] = in_p + at;
+        fwm_exp_n[i] = (int)nl;
+        at = at + (long)nl;
+    }
+    fwm_nexports = exp_cnt;
+    out.b = out_p;
+    out.n = 0;
+    out.cap = (int)out_cap;
+    hdr[12] = (long long)fwm_merge_buf(in_p, (int)base_len, in_p + base_len, (int)stub_len, unit, &out);
+    hdr[13] = (long long)out.n;
+}
+
+int main(int argc, char **argv) {
+    unsigned long long *blk;
+    unsigned char *buf;
+    unsigned long long buf_len;
+    long long *hdr;
+    long op, in_off, in_len, out_off, out_cap;
+    const unsigned char *in_p;
+    unsigned char *out_p;
+    if (argc < 2 || !argv || !argv[1]) return DRVT_BAD_REQUEST;
+    blk = (unsigned long long *)argv[1];
+    buf = (unsigned char *)(unsigned long)blk[0];
+    buf_len = blk[1];
+    if (!buf || buf_len < (unsigned long long)DRVT_HDR_SIZE) return DRVT_BAD_REQUEST;
+    hdr = (long long *)buf;
+    op = (long)hdr[0];
+    in_off = (long)hdr[8];
+    in_len = (long)hdr[9];
+    out_off = (long)hdr[10];
+    out_cap = (long)hdr[11];
+    if (in_off < DRVT_HDR_SIZE || in_len < 0 || (unsigned long long)in_off > buf_len ||
+        (unsigned long long)in_len > buf_len - (unsigned long long)in_off) return DRVT_BAD_REQUEST;
+    if (out_off < DRVT_HDR_SIZE || out_cap < 0 || (unsigned long long)out_off > buf_len ||
+        (unsigned long long)out_cap > buf_len - (unsigned long long)out_off) return DRVT_BAD_REQUEST;
+    in_p = buf + in_off;
+    out_p = buf + out_off;
+    hdr[12] = 0;
+    hdr[13] = 0;
+    hdr[14] = 0;
+    hdr[15] = 0;
+    (void)drvt_abi_tag[0];
+    if (op == DRVT_OP_PARSE_SIDE) {
+        drvt_handle_parse_side(hdr, in_p, in_len, out_p, out_cap);
+        return 0;
+    }
+    if (op == DRVT_OP_ROUTE) {
+        long olen = 0;
+        int rc;
+        if (hdr[1] == 0) rc = drvt_image_route(in_p, in_len, out_p, out_cap, &olen);
+        else rc = drvt_fwi_route(in_p, in_len, (int)hdr[2], out_p, out_cap, &olen);
+        hdr[12] = (long long)rc;
+        hdr[13] = (long long)olen;
+        return 0;
+    }
+    if (op == DRVT_OP_UU_ROLE) {
+        long nl = (long)hdr[1];
+        if (nl <= 0 || nl > 1024 || nl > in_len) {
+            hdr[12] = 0;
+            return 0;
+        }
+        hdr[12] = (long long)uu_role((const char *)(in_p + nl), in_len - nl, (const char *)in_p, (int)nl);
+        return 0;
+    }
+    if (op == DRVT_OP_FWM_MERGE) {
+        drvt_handle_fwm_merge(hdr, in_p, in_len, out_p, out_cap);
+        return 0;
+    }
+    return DRVT_BAD_REQUEST;
+}

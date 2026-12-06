@@ -1,0 +1,453 @@
+#pragma cx module cxmod_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+/* Authoritative S3 embedded-tape host wrapper for cxmod.o (cx/compiler/cxmod.cx).
+ * Single-TU slim glue: zero native fallback, zero #include, zero raw libc.
+ * Dispatches module_id=1 (cxmod) into unified "compiler" slice (ABI tag "CSLC1")
+ * with M1 L0 Hostcall mask enabling read/write/open/close/fstat/stat/lseek. */
+
+enum {
+    CM1_HDR_SIZE = 128,
+    CM1_MOD_CXMOD = 1,
+    CM1_OP_IFACE = 1,
+    CM1_OP_PLAN = 2,
+    CM1_OP_MEMO_GET = 3,
+    CM1_NEED_MORE = 17,
+    CM1_MAXU = 256,
+    CM1_PATHW = 512,
+    CM1_MIN_MEM = 20971520,
+    CM1_MIN_BUDGET = 50000000
+};
+
+static TapeUnitState cxmod_m1_unit;
+static TapeUnitSpec cxmod_m1_sp;
+static int cxmod_m1_sp_ok;
+
+static int (*cm1_rdi)(char *, char *, int);
+static int (*cm1_wri)(char *, char *, int);
+static int (*cm1_sayi)(int, char *, int);
+static void (*cm1_shai)(char *, int, char *);
+static int (*cm1_reali)(const char *, char *, int);
+static int (*cm1_lazy)(void);
+
+static char cm1_tmpdir[CM1_PATHW];
+static int cm1_wantplan;
+static int cm1_wantif;
+static int cm1_on;
+static int cm1_funit;
+static int cm1_memo_armed;
+
+/* Cached plan result (heap-owned flat pool, ~zero static BSS) */
+static int cm1_n;
+static int cm1_rootn;
+static unsigned char *cm1_pool;
+static long cm1_pool_len;
+static long cm1_unit_off[CM1_MAXU];
+static long cm1_arg_off[CM1_MAXU];
+static int cm1_ninc[CM1_MAXU];
+static long cm1_inc_base[CM1_MAXU];
+static long *cm1_inc_offs;
+static long cm1_inc_total;
+static char *cm1_memo_data;
+static int cm1_memo_len;
+
+static int cm1_slen(const char *s) {
+    int n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int cm1_eq(const char *a, const char *b) {
+    int k = 0;
+    if (!a || !b) return 0;
+    while (a[k] && a[k] == b[k]) k++;
+    return a[k] == b[k];
+}
+
+static void cm1_wr_u32(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v & 0xffU);
+    p[1] = (unsigned char)((v >> 8) & 0xffU);
+    p[2] = (unsigned char)((v >> 16) & 0xffU);
+    p[3] = (unsigned char)((v >> 24) & 0xffU);
+}
+
+static unsigned int cm1_rd_u32(const unsigned char *p) {
+    return ((unsigned int)p[0])
+         | (((unsigned int)p[1]) << 8)
+         | (((unsigned int)p[2]) << 16)
+         | (((unsigned int)p[3]) << 24);
+}
+
+static const TapeUnitSpec *cxmod_m1_spec(void) {
+    if (!cxmod_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("cxmod", &cxmod_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("CXMOD_M1_REFUSE",
+                             sr == -2 ? "unit-compiler-not-s3" : "unit-compiler-missing", sr);
+            return 0;
+        }
+        cxmod_m1_sp.allowed_host_mask =
+            (1ULL << 1) | (1ULL << 2) | (1ULL << 5) | (1ULL << 6) |
+            (1ULL << 8) | (1ULL << 9) | (1ULL << 10);
+        if (cxmod_m1_sp.budget < (unsigned long long)CM1_MIN_BUDGET) {
+            cxmod_m1_sp.budget = (unsigned long long)CM1_MIN_BUDGET;
+        }
+        cxmod_m1_sp_ok = 1;
+    }
+    return &cxmod_m1_sp;
+}
+
+static void cm1_clear_cache(void) {
+    cm1_n = 0;
+    cm1_rootn = 0;
+    cm1_inc_total = 0;
+    if (cm1_pool) { mm_free(cm1_pool); cm1_pool = 0; }
+    cm1_pool_len = 0;
+    if (cm1_inc_offs) { mm_free(cm1_inc_offs); cm1_inc_offs = 0; }
+    if (cm1_memo_data) { mm_free(cm1_memo_data); cm1_memo_data = 0; }
+    cm1_memo_len = 0;
+}
+
+static void cm1_replay_say(const unsigned char *p, unsigned int len) {
+    unsigned int off = 0U;
+    if (!cm1_sayi) return;
+    while (off + 8U <= len) {
+        int fd = (int)cm1_rd_u32(p + off);
+        unsigned int n = cm1_rd_u32(p + off + 4U);
+        off += 8U;
+        if (off + n > len) break;
+        (void)cm1_sayi(fd, (char *)(p + off), (int)n);
+        off += n;
+    }
+}
+
+static int cm1_parse_plan_state(const unsigned char *p, unsigned long len) {
+    unsigned long off = 0UL;
+    unsigned int on_v, n_all, root_n, u, k, ninc, slen, mlen;
+    unsigned long scan_off;
+    long total_inc = 0L;
+    long pool_need = 1L;
+    long pool_pos = 0L;
+    long inc_pos = 0L;
+
+    cm1_clear_cache();
+    if (len < 12UL) return 1;
+    on_v = cm1_rd_u32(p + 0);
+    n_all = cm1_rd_u32(p + 4);
+    root_n = cm1_rd_u32(p + 8);
+    off = 12UL;
+    if (n_all > (unsigned int)CM1_MAXU) return 1;
+
+    /* Pass 1: measure pool and inc count */
+    scan_off = off;
+    for (u = 0U; u < n_all; u++) {
+        if (scan_off + 4UL > len) return 1;
+        slen = cm1_rd_u32(p + scan_off); scan_off += 4UL;
+        if (scan_off + (unsigned long)slen > len) return 1;
+        pool_need += (long)slen + 1L;
+        scan_off += (unsigned long)slen;
+
+        if (scan_off + 4UL > len) return 1;
+        slen = cm1_rd_u32(p + scan_off); scan_off += 4UL;
+        if (scan_off + (unsigned long)slen > len) return 1;
+        pool_need += (long)slen + 1L;
+        scan_off += (unsigned long)slen;
+
+        if (scan_off + 4UL > len) return 1;
+        ninc = cm1_rd_u32(p + scan_off); scan_off += 4UL;
+        total_inc += (long)ninc;
+        for (k = 0U; k < ninc; k++) {
+            if (scan_off + 4UL > len) return 1;
+            slen = cm1_rd_u32(p + scan_off); scan_off += 4UL;
+            if (scan_off + (unsigned long)slen > len) return 1;
+            pool_need += (long)slen + 1L;
+            scan_off += (unsigned long)slen;
+        }
+    }
+
+    cm1_pool = (unsigned char *)mm_alloc(pool_need);
+    if (!cm1_pool) return 1;
+    cm1_pool_len = pool_need;
+    if (total_inc > 0L) {
+        cm1_inc_offs = (long *)mm_alloc(total_inc * (long)sizeof(long));
+        if (!cm1_inc_offs) { cm1_clear_cache(); return 1; }
+    }
+
+    /* Pass 2: populate */
+    for (u = 0U; u < n_all; u++) {
+        slen = cm1_rd_u32(p + off); off += 4UL;
+        cm1_unit_off[u] = pool_pos;
+        if (slen > 0U) mm_copy(cm1_pool + pool_pos, pool_need - pool_pos, p + off, (long)slen);
+        cm1_pool[pool_pos + (long)slen] = 0;
+        pool_pos += (long)slen + 1L;
+        off += (unsigned long)slen;
+
+        slen = cm1_rd_u32(p + off); off += 4UL;
+        cm1_arg_off[u] = pool_pos;
+        if (slen > 0U) mm_copy(cm1_pool + pool_pos, pool_need - pool_pos, p + off, (long)slen);
+        cm1_pool[pool_pos + (long)slen] = 0;
+        pool_pos += (long)slen + 1L;
+        off += (unsigned long)slen;
+
+        ninc = cm1_rd_u32(p + off); off += 4UL;
+        cm1_ninc[u] = (int)ninc;
+        cm1_inc_base[u] = inc_pos;
+        for (k = 0U; k < ninc; k++) {
+            slen = cm1_rd_u32(p + off); off += 4UL;
+            cm1_inc_offs[inc_pos++] = pool_pos;
+            if (slen > 0U) mm_copy(cm1_pool + pool_pos, pool_need - pool_pos, p + off, (long)slen);
+            cm1_pool[pool_pos + (long)slen] = 0;
+            pool_pos += (long)slen + 1L;
+            off += (unsigned long)slen;
+        }
+    }
+
+    if (off + 4UL <= len) {
+        mlen = cm1_rd_u32(p + off); off += 4UL;
+        if (mlen > 0U && off + (unsigned long)mlen <= len) {
+            cm1_memo_data = (char *)mm_alloc((long)mlen + 1L);
+            if (cm1_memo_data) {
+                mm_copy(cm1_memo_data, (long)mlen + 1L, p + off, (long)mlen);
+                cm1_memo_data[mlen] = 0;
+                cm1_memo_len = (int)mlen;
+            }
+        }
+    }
+
+    cm1_on = (int)on_v;
+    cm1_n = (int)n_all;
+    cm1_rootn = (int)root_n;
+    cm1_inc_total = total_inc;
+    return 0;
+}
+
+static int cm1_invoke(int op, const unsigned char *in_buf, long in_len, int parse_state) {
+    const TapeUnitSpec *sp = cxmod_m1_spec();
+    long out_cap = 65536L;
+    int attempt;
+    if (!sp) return 1;
+
+    for (attempt = 0; attempt < 4; attempt++) {
+        long in_off = (long)CM1_HDR_SIZE;
+        long out_off = (in_off + in_len + 7L) & ~7L;
+        long total = (out_off + out_cap + 7L) & ~7L;
+        unsigned char *buf = (unsigned char *)mm_alloc(total);
+        long long *hdr;
+        long rc;
+        if (!buf) return 1;
+        mm_fill(buf, total, 0, (long)CM1_HDR_SIZE);
+        if (in_len > 0L) mm_copy(buf + in_off, total - in_off, in_buf, in_len);
+
+        hdr = (long long *)buf;
+        hdr[0] = (long long)CM1_MOD_CXMOD;
+        hdr[1] = (long long)op;
+        hdr[2] = (long long)((cm1_funit ? 1 : 0) | (cm1_memo_armed ? 2 : 0));
+        hdr[3] = (long long)in_off;
+        hdr[4] = (long long)in_len;
+        hdr[5] = (long long)out_off;
+        hdr[6] = (long long)out_cap;
+
+        rc = tape_unit_call_bytes_inout(&cxmod_m1_unit, sp, buf, total);
+        if (rc == (long)CM1_NEED_MORE) {
+            long need = (long)hdr[9];
+            mm_free(buf);
+            if (need <= out_cap) need = out_cap * 2L;
+            out_cap = need + 4096L;
+            continue;
+        }
+        if (rc != 0L) {
+            mm_free(buf);
+            return 1;
+        }
+        {
+            int mod_rc = (int)hdr[7];
+            unsigned long out_len = (unsigned long)hdr[8];
+            const unsigned char *optr = buf + out_off;
+            if (out_len >= 4UL) {
+                unsigned int say_len = cm1_rd_u32(optr);
+                if (4UL + (unsigned long)say_len <= out_len) {
+                    cm1_replay_say(optr + 4, say_len);
+                    if (parse_state && mod_rc == 0) {
+                        (void)cm1_parse_plan_state(optr + 4 + say_len,
+                                                   out_len - 4UL - (unsigned long)say_len);
+                    }
+                }
+            }
+            mm_free(buf);
+            return mod_rc;
+        }
+    }
+    return 1;
+}
+
+/* ---- Public cxmod API (exact signature parity with cx/compiler/cxmod.cx) ---- */
+
+int cxm_bind(int (*rd)(char *, char *, int), int (*wr)(char *, char *, int),
+             int (*say)(int, char *, int), void (*sha)(char *, int, char *), char *tmpdir) {
+    int k = 0;
+    if (!rd || !wr || !say || !sha || !tmpdir || !tmpdir[0]) return 1;
+    cm1_rdi = rd;
+    cm1_wri = wr;
+    cm1_sayi = say;
+    cm1_shai = sha;
+    while (tmpdir[k] && k < CM1_PATHW - 1) { cm1_tmpdir[k] = tmpdir[k]; k++; }
+    cm1_tmpdir[k] = 0;
+    if (tmpdir[k]) return 1;
+    return 0;
+}
+
+void cxm_bind_real(int (*real)(const char *, char *, int)) { cm1_reali = real; }
+
+int cxm_flag(char *a) {
+    if (cm1_eq(a, "-cx-plan") || cm1_eq(a, "-unisa-plan")) { cm1_wantplan = 1; return 1; }
+    if (cm1_eq(a, "-cx-interface") || cm1_eq(a, "-unisa-interface")) { cm1_wantif = 1; return 1; }
+    return 0;
+}
+
+int cxm_wants_plan(void) { return cm1_wantplan; }
+int cxm_wants_interface(void) { return cm1_wantif; }
+void cxm_set_on(int v) { cm1_on = v; }
+void cxm_set_funit(int v) { cm1_funit = v ? 1 : 0; }
+void cxm_defer(int (*f)(void)) { cm1_lazy = f; }
+
+int cxm_on_now(void) {
+    int (*f)(void) = cm1_lazy;
+    cm1_lazy = 0;
+    if (f) f();
+    return cm1_on;
+}
+
+int cxm_interface(char *path) {
+    int tlen = cm1_slen(cm1_tmpdir);
+    int plen = cm1_slen(path);
+    long ilen = 4L + (long)tlen + 4L + (long)plen;
+    unsigned char *inb = (unsigned char *)mm_alloc(ilen);
+    long pos = 0L;
+    int rc;
+    if (!inb) return 1;
+    cm1_wr_u32(inb + pos, (unsigned int)tlen); pos += 4L;
+    if (tlen > 0) { mm_copy(inb + pos, ilen - pos, cm1_tmpdir, (long)tlen); pos += (long)tlen; }
+    cm1_wr_u32(inb + pos, (unsigned int)plen); pos += 4L;
+    if (plen > 0) { mm_copy(inb + pos, ilen - pos, path, (long)plen); pos += (long)plen; }
+    rc = cm1_invoke(CM1_OP_IFACE, inb, pos, 0);
+    mm_free(inb);
+    return rc;
+}
+
+int cxm_plan(char **paths, int n) {
+    int tlen = cm1_slen(cm1_tmpdir);
+    long ilen = 4L + (long)tlen + 4L;
+    unsigned char *inb;
+    long pos = 0L;
+    int i, rc;
+    if (n <= 0 || n > CM1_MAXU || !paths) return 1;
+    for (i = 0; i < n; i++) ilen += 4L + (long)cm1_slen(paths[i]);
+    inb = (unsigned char *)mm_alloc(ilen);
+    if (!inb) return 1;
+    cm1_wr_u32(inb + pos, (unsigned int)tlen); pos += 4L;
+    if (tlen > 0) { mm_copy(inb + pos, ilen - pos, cm1_tmpdir, (long)tlen); pos += (long)tlen; }
+    cm1_wr_u32(inb + pos, (unsigned int)n); pos += 4L;
+    for (i = 0; i < n; i++) {
+        int pl = cm1_slen(paths[i]);
+        cm1_wr_u32(inb + pos, (unsigned int)pl); pos += 4L;
+        if (pl > 0) { mm_copy(inb + pos, ilen - pos, paths[i], (long)pl); pos += (long)pl; }
+    }
+    rc = cm1_invoke(CM1_OP_PLAN, inb, pos, 1);
+    mm_free(inb);
+    cm1_memo_armed = 0;
+    return rc;
+}
+
+int cxm_count(void) { return cm1_funit ? cm1_rootn : cm1_n; }
+
+char *cxm_unit_path(int u) {
+    if (u < 0 || u >= cm1_n || !cm1_pool) return "";
+    return (char *)(cm1_pool + cm1_unit_off[u]);
+}
+
+int cxm_find(char *path) {
+    int u;
+    if (cm1_on == 0 || !cm1_pool || !path) return -1;
+    for (u = 0; u < cm1_n; u++) {
+        if (cm1_eq((const char *)(cm1_pool + cm1_arg_off[u]), path) ||
+            cm1_eq((const char *)(cm1_pool + cm1_unit_off[u]), path)) {
+            return u;
+        }
+    }
+    return -1;
+}
+
+int cxm_include_count(int u) {
+    if (u < 0 || u >= cm1_n) return 0;
+    return cm1_ninc[u];
+}
+
+char *cxm_incpath(int u, int k) {
+    if (u < 0 || u >= cm1_n || k < 0 || k >= cm1_ninc[u] || !cm1_pool || !cm1_inc_offs) return "";
+    return (char *)(cm1_pool + cm1_inc_offs[cm1_inc_base[u] + (long)k]);
+}
+
+int cxm_nincof(char *path) {
+    int u = cxm_find(path);
+    return u >= 0 ? cm1_ninc[u] : 0;
+}
+
+int cxm_planprint(char **opt, int nopt) {
+    int u, k;
+    char d[16];
+    if (!cm1_sayi) return 0;
+    for (u = 0; u < cm1_n; u++) {
+        int v = u, nd = 0;
+        const char *up = cxm_unit_path(u);
+        if (v == 0) { d[0] = '0'; nd = 1; }
+        else {
+            char rev[16]; int rn = 0;
+            while (v > 0) { rev[rn++] = (char)('0' + (v % 10)); v /= 10; }
+            while (rn > 0) d[nd++] = rev[--rn];
+        }
+        (void)cm1_sayi(1, d, nd);
+        (void)cm1_sayi(1, "\t", 1);
+        (void)cm1_sayi(1, (char *)up, cm1_slen(up));
+        (void)cm1_sayi(1, "\t", 1);
+        for (k = 0; k < nopt; k++) {
+            if (k > 0) (void)cm1_sayi(1, ",", 1);
+            (void)cm1_sayi(1, opt[k], cm1_slen(opt[k]));
+        }
+        for (k = 0; k < cm1_ninc[u]; k++) {
+            const char *ip = cxm_incpath(u, k);
+            if (nopt > 0 || k > 0) (void)cm1_sayi(1, ",", 1);
+            (void)cm1_sayi(1, (char *)ip, cm1_slen(ip));
+        }
+        (void)cm1_sayi(1, "\n", 1);
+    }
+    return 0;
+}
+
+void cxm_memo_arm(void) { cm1_memo_armed = 1; }
+
+int cxm_memo_put(char *out, int cap) {
+    if (!out || cap <= 0 || !cm1_memo_data || cm1_memo_len <= 0 || cm1_memo_len >= cap) return 0;
+    mm_copy(out, (long)cap, cm1_memo_data, (long)cm1_memo_len);
+    out[cm1_memo_len] = 0;
+    return cm1_memo_len;
+}
+
+int cxm_memo_get(char *b, int n) {
+    int tlen = cm1_slen(cm1_tmpdir);
+    long ilen = 4L + (long)tlen + 4L + (long)(n > 0 ? n : 0);
+    unsigned char *inb;
+    long pos = 0L;
+    int rc;
+    if (!b || n < 0) return 1;
+    inb = (unsigned char *)mm_alloc(ilen);
+    if (!inb) return 1;
+    cm1_wr_u32(inb + pos, (unsigned int)tlen); pos += 4L;
+    if (tlen > 0) { mm_copy(inb + pos, ilen - pos, cm1_tmpdir, (long)tlen); pos += (long)tlen; }
+    cm1_wr_u32(inb + pos, (unsigned int)n); pos += 4L;
+    if (n > 0) { mm_copy(inb + pos, ilen - pos, b, (long)n); pos += (long)n; }
+    rc = cm1_invoke(CM1_OP_MEMO_GET, inb, pos, 1);
+    mm_free(inb);
+    return rc;
+}
