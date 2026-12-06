@@ -146,18 +146,38 @@ static int rtp_cstr_eq(const char *a, const char *b) {
     return a[i] == b[i];
 }
 
-static unsigned long long rtp_put_str(unsigned char *base, unsigned long long *cursor, const char *s) {
-    unsigned long long off;
-    unsigned long long i = 0ULL;
-    if (!s) return 0ULL;
-    off = *cursor;
-    while (s[i]) {
-        base[off + i] = (unsigned char)s[i];
+enum {
+    RTP_BUF_SIZE = 2048,
+    RTP_S0_OFF = 256,
+    RTP_S1_OFF = 512,
+    RTP_S2_OFF = 768,
+    RTP_S3_OFF = 1024,
+    RTP_STR_CAP = 256,
+    RTP_OUT_ROUTE_OFF = 1280,
+    RTP_OUT_WHY_OFF = 1664,
+    RTP_OUT_CAP = 384
+};
+
+static void rtp_put_buf_str(unsigned char *buf, long off, long cap, const char *s) {
+    long i = 0L;
+    if (!s || cap <= 0L) return;
+    while (s[i] && i + 1L < cap) {
+        buf[off + i] = (unsigned char)s[i];
         i++;
     }
-    base[off + i] = 0;
-    *cursor = (off + i + 8ULL) & ~7ULL;
-    return (unsigned long long)(base + off);
+    buf[off + i] = 0;
+}
+
+static void rtp_get_buf_str(char *dst, long cap, const unsigned char *buf, long off, long srccap) {
+    long i = 0L;
+    long lim;
+    if (!dst || cap <= 0L) return;
+    lim = cap < srccap ? cap : srccap;
+    while (i + 1L < lim && buf[off + i]) {
+        dst[i] = (char)buf[off + i];
+        i++;
+    }
+    dst[i] = 0;
 }
 
 static int rtp_env_init(RtpEnv *e, const unsigned char *slice, int64_t slen) {
@@ -249,16 +269,16 @@ static int rtp_test_object_one(RtpEnv *e, unsigned char *init_mem,
                                const char *target, const char *out, int src_object,
                                int null_mask, int pass_why, long whycap) {
     int h_mode = 77, h_need = 77, h_obj = 77, h_asm = 77;
+    int g_mode = 77, g_need = 77, g_obj = 77, g_asm = 77;
     char h_why[256];
+    char g_why[256];
     int h_rc;
-    unsigned long long cur;
+    unsigned char *buf;
+    long long *hdr;
     unsigned long long *ga, *ba;
-    unsigned long long p_tgt, p_out;
-    unsigned long long off_mo, off_nd, off_ob, off_as, off_why;
-    int *g_mo, *g_nd, *g_ob, *g_as;
-    char *g_why;
 
     mm_fill(h_why, (long)sizeof h_why, 0x5a, (long)sizeof h_why);
+    mm_fill(g_why, (long)sizeof g_why, 0x5a, (long)sizeof g_why);
     h_rc = cxt_object(mode, sawc, sawS, funit, target, out, src_object,
                       (null_mask & 1) ? 0 : &h_mode,
                       (null_mask & 2) ? 0 : &h_need,
@@ -267,38 +287,27 @@ static int rtp_test_object_one(RtpEnv *e, unsigned char *init_mem,
                       pass_why ? h_why : 0, whycap);
 
     rtp_prep_mem(e);
-    cur = e->work_off;
-    p_tgt = rtp_put_str(e->ma, &cur, target);
-    p_out = rtp_put_str(e->ma, &cur, out);
-
-    off_mo = cur; cur += 8ULL;
-    off_nd = cur; cur += 8ULL;
-    off_ob = cur; cur += 8ULL;
-    off_as = cur; cur += 8ULL;
-    off_why = cur; cur += 256ULL;
-
-    *(int *)(e->ma + off_mo) = 77;
-    *(int *)(e->ma + off_nd) = 77;
-    *(int *)(e->ma + off_ob) = 77;
-    *(int *)(e->ma + off_as) = 77;
-    mm_fill(e->ma + off_why, 256, 0x5a, 256);
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = 0LL;
+    hdr[1] = (long long)mode;
+    hdr[2] = (long long)sawc;
+    hdr[3] = (long long)sawS;
+    hdr[4] = (long long)funit;
+    hdr[5] = (long long)src_object;
+    hdr[6] = target ? 1LL : 0LL;
+    hdr[7] = out ? 1LL : 0LL;
+    hdr[8] = (long long)null_mask;
+    hdr[9] = pass_why ? 1LL : 0LL;
+    hdr[10] = (long long)whycap;
+    if (target) rtp_put_buf_str(buf, (long)RTP_S0_OFF, (long)RTP_STR_CAP, target);
+    if (out) rtp_put_buf_str(buf, (long)RTP_S1_OFF, (long)RTP_STR_CAP, out);
 
     ga = (unsigned long long *)(e->ma + e->argv_at);
     ba = (unsigned long long *)(e->ma + e->argbuf_off);
-    ba[0] = 0ULL;
-    ba[1] = (unsigned long long)(long long)mode;
-    ba[2] = (unsigned long long)(long long)sawc;
-    ba[3] = (unsigned long long)(long long)sawS;
-    ba[4] = (unsigned long long)(long long)funit;
-    ba[5] = p_tgt;
-    ba[6] = p_out;
-    ba[7] = (unsigned long long)(long long)src_object;
-    ba[8] = (null_mask & 1) ? 0ULL : (unsigned long long)(e->ma + off_mo);
-    ba[9] = (null_mask & 2) ? 0ULL : (unsigned long long)(e->ma + off_nd);
-    ba[10] = (null_mask & 4) ? 0ULL : (unsigned long long)(e->ma + off_ob);
-    ba[11] = (null_mask & 8) ? 0ULL : (unsigned long long)(e->ma + off_as);
-    ba[12] = pass_why ? (unsigned long long)(e->ma + off_why) : 0ULL;
-    ba[13] = (unsigned long long)(long long)whycap;
+    ba[0] = (unsigned long long)buf;
+    ba[1] = (unsigned long long)RTP_BUF_SIZE;
+    ba[2] = 0ULL;
     ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
     ga[1] = (unsigned long long)ba;
     ga[2] = 0ULL;
@@ -306,12 +315,18 @@ static int rtp_test_object_one(RtpEnv *e, unsigned char *init_mem,
     mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
     if (!rtp_exec_both(e, init_mem, 2, h_rc)) return 0;
 
-    g_mo = (int *)(e->ma + off_mo);
-    g_nd = (int *)(e->ma + off_nd);
-    g_ob = (int *)(e->ma + off_ob);
-    g_as = (int *)(e->ma + off_as);
-    g_why = (char *)(e->ma + off_why);
-    if (*g_mo != h_mode || *g_nd != h_need || *g_ob != h_obj || *g_as != h_asm) {
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    if (hdr[16]) {
+        if (!(null_mask & 1)) g_mode = (int)hdr[17];
+        if (!(null_mask & 2)) g_need = (int)hdr[18];
+        if (!(null_mask & 4)) g_obj = (int)hdr[19];
+        if (!(null_mask & 8)) g_asm = (int)hdr[20];
+    }
+    if (hdr[21] && pass_why && whycap > 0L) {
+        rtp_get_buf_str(g_why, whycap, buf, (long)RTP_OUT_WHY_OFF, (long)RTP_OUT_CAP);
+    }
+    if (g_mode != h_mode || g_need != h_need || g_obj != h_obj || g_asm != h_asm) {
         sy_eprintf("ROUTE_OBJ_OUT_DIFF\tmode=%d\tsawc=%d\tsawS=%d\tfunit=%d\n",
                    mode, sawc, sawS, funit);
         return 0;
@@ -327,19 +342,17 @@ static int rtp_test_decide_one(RtpEnv *e, unsigned char *init_mem,
                                const CxtIn *hin, int null_in, int null_out,
                                int out_null_mask, int pass_why, long whycap) {
     const char *h_tgt = "SENTINEL";
+    const char *g_tgt = "SENTINEL";
     int h_mode = 77, h_runit = 77, h_clear = 77;
+    int g_mode = 77, g_runit = 77, g_clear = 77;
     CxtOut hout;
     char h_why[256];
+    char g_why[256];
     int h_rc;
-    unsigned long long cur;
+    int str_mask = 0;
+    unsigned char *buf;
+    long long *hdr;
     unsigned long long *ga, *ba;
-    unsigned long long off_in, off_out, off_otgt, off_omode, off_orunit, off_oclear, off_why;
-    unsigned long long p_tgt, p_nat, p_lnk, p_only, p_sent;
-    CxtIn *gin;
-    CxtOut *gout;
-    const char *g_tgt;
-    int *g_mode, *g_runit, *g_clear;
-    char *g_why;
 
     hout.target = (out_null_mask & 1) ? 0 : &h_tgt;
     hout.mode = (out_null_mask & 2) ? 0 : &h_mode;
@@ -347,50 +360,43 @@ static int rtp_test_decide_one(RtpEnv *e, unsigned char *init_mem,
     hout.clear_deps = (out_null_mask & 8) ? 0 : &h_clear;
 
     mm_fill(h_why, (long)sizeof h_why, 0x5a, (long)sizeof h_why);
+    mm_fill(g_why, (long)sizeof g_why, 0x5a, (long)sizeof g_why);
     h_rc = cxt_decide(null_in ? 0 : hin, null_out ? 0 : &hout, pass_why ? h_why : 0, whycap);
 
     rtp_prep_mem(e);
-    cur = e->work_off;
-    p_sent = rtp_put_str(e->ma, &cur, "SENTINEL");
-    p_tgt = rtp_put_str(e->ma, &cur, hin->target);
-    p_nat = rtp_put_str(e->ma, &cur, hin->native);
-    p_lnk = rtp_put_str(e->ma, &cur, hin->linked_target);
-    p_only = rtp_put_str(e->ma, &cur, hin->only_target);
-
-    off_in = cur; cur += 128ULL;
-    off_out = cur; cur += 64ULL;
-    off_otgt = cur; cur += 16ULL;
-    off_omode = cur; cur += 8ULL;
-    off_orunit = cur; cur += 8ULL;
-    off_oclear = cur; cur += 8ULL;
-    off_why = cur; cur += 256ULL;
-
-    gin = (CxtIn *)(e->ma + off_in);
-    *gin = *hin;
-    gin->target = (const char *)p_tgt;
-    gin->native = (const char *)p_nat;
-    gin->linked_target = (const char *)p_lnk;
-    gin->only_target = (const char *)p_only;
-
-    *(unsigned long long *)(e->ma + off_otgt) = p_sent;
-    *(int *)(e->ma + off_omode) = 77;
-    *(int *)(e->ma + off_orunit) = 77;
-    *(int *)(e->ma + off_oclear) = 77;
-    mm_fill(e->ma + off_why, 256, 0x5a, 256);
-
-    gout = (CxtOut *)(e->ma + off_out);
-    gout->target = (out_null_mask & 1) ? 0 : (const char **)(e->ma + off_otgt);
-    gout->mode = (out_null_mask & 2) ? 0 : (int *)(e->ma + off_omode);
-    gout->runit = (out_null_mask & 4) ? 0 : (int *)(e->ma + off_orunit);
-    gout->clear_deps = (out_null_mask & 8) ? 0 : (int *)(e->ma + off_oclear);
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = 1LL;
+    hdr[1] = null_in ? 1LL : 0LL;
+    hdr[2] = null_out ? 1LL : 0LL;
+    hdr[3] = (long long)out_null_mask;
+    if (!null_in) {
+        hdr[4] = (long long)hin->mode;
+        hdr[5] = (long long)hin->level;
+        hdr[6] = (long long)hin->warnings;
+        hdr[7] = (long long)hin->nsources;
+        hdr[8] = (long long)hin->runit;
+        hdr[9] = (long long)hin->emitbin;
+        hdr[10] = (long long)hin->deponly;
+        hdr[11] = (long long)hin->src_tape;
+        hdr[12] = (long long)hin->src_tapebin;
+        hdr[13] = (long long)hin->linking;
+        hdr[14] = (long long)hin->single;
+        hdr[15] = (long long)hin->exec_restart;
+        if (hin->target) { str_mask |= 1; rtp_put_buf_str(buf, (long)RTP_S0_OFF, (long)RTP_STR_CAP, hin->target); }
+        if (hin->native) { str_mask |= 2; rtp_put_buf_str(buf, (long)RTP_S1_OFF, (long)RTP_STR_CAP, hin->native); }
+        if (hin->linked_target) { str_mask |= 4; rtp_put_buf_str(buf, (long)RTP_S2_OFF, (long)RTP_STR_CAP, hin->linked_target); }
+        if (hin->only_target) { str_mask |= 8; rtp_put_buf_str(buf, (long)RTP_S3_OFF, (long)RTP_STR_CAP, hin->only_target); }
+    }
+    hdr[24] = (long long)str_mask;
+    hdr[25] = pass_why ? 1LL : 0LL;
+    hdr[26] = (long long)whycap;
 
     ga = (unsigned long long *)(e->ma + e->argv_at);
     ba = (unsigned long long *)(e->ma + e->argbuf_off);
-    ba[0] = 1ULL;
-    ba[1] = null_in ? 0ULL : (unsigned long long)(e->ma + off_in);
-    ba[2] = null_out ? 0ULL : (unsigned long long)(e->ma + off_out);
-    ba[3] = pass_why ? (unsigned long long)(e->ma + off_why) : 0ULL;
-    ba[4] = (unsigned long long)(long long)whycap;
+    ba[0] = (unsigned long long)buf;
+    ba[1] = (unsigned long long)RTP_BUF_SIZE;
+    ba[2] = 0ULL;
     ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
     ga[1] = (unsigned long long)ba;
     ga[2] = 0ULL;
@@ -398,16 +404,29 @@ static int rtp_test_decide_one(RtpEnv *e, unsigned char *init_mem,
     mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
     if (!rtp_exec_both(e, init_mem, 2, h_rc)) return 0;
 
-    g_tgt = *(const char **)(e->ma + off_otgt);
-    g_mode = (int *)(e->ma + off_omode);
-    g_runit = (int *)(e->ma + off_orunit);
-    g_clear = (int *)(e->ma + off_oclear);
-    g_why = (char *)(e->ma + off_why);
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    if (hdr[16] && !null_out) {
+        int sel = (int)hdr[17];
+        if (!(out_null_mask & 1)) {
+            if (sel == 1 && !null_in) g_tgt = hin->target;
+            else if (sel == 2 && !null_in) g_tgt = hin->native;
+            else if (sel == 3 && !null_in) g_tgt = hin->linked_target;
+            else if (sel == 4 && !null_in) g_tgt = hin->only_target;
+            else if (sel == 5) g_tgt = "lnx/x86_64";
+        }
+        if (!(out_null_mask & 2)) g_mode = (int)hdr[18];
+        if (!(out_null_mask & 4)) g_runit = (int)hdr[19];
+        if (!(out_null_mask & 8)) g_clear = (int)hdr[20];
+    }
+    if (hdr[21] && pass_why && whycap > 0L) {
+        rtp_get_buf_str(g_why, whycap, buf, (long)RTP_OUT_WHY_OFF, (long)RTP_OUT_CAP);
+    }
 
-    if (!rtp_cstr_eq(h_tgt, g_tgt) || *g_mode != h_mode || *g_runit != h_runit || *g_clear != h_clear) {
+    if (!rtp_cstr_eq(h_tgt, g_tgt) || g_mode != h_mode || g_runit != h_runit || g_clear != h_clear) {
         sy_eprintf("ROUTE_DEC_OUT_DIFF\th=(%s,%d,%d,%d)\tg=(%s,%d,%d,%d)\n",
                    h_tgt ? h_tgt : "NULL", h_mode, h_runit, h_clear,
-                   g_tgt ? g_tgt : "NULL", *g_mode, *g_runit, *g_clear);
+                   g_tgt ? g_tgt : "NULL", g_mode, g_runit, g_clear);
         return 0;
     }
     if (!rtp_bytes_eq((const unsigned char *)h_why, (const unsigned char *)g_why, 256ULL)) {
@@ -423,39 +442,41 @@ static int rtp_test_text_one(RtpEnv *e, unsigned char *init_mem,
                              int pass_why, long whycap) {
     char h_route[128];
     char h_why[128];
+    char g_route[128];
+    char g_why[128];
     int h_rc;
-    unsigned long long cur;
+    unsigned char *buf;
+    long long *hdr;
     unsigned long long *ga, *ba;
-    unsigned long long p_tgt, off_route, off_why;
-    char *g_route, *g_why;
 
     mm_fill(h_route, (long)sizeof h_route, 0x5a, (long)sizeof h_route);
     mm_fill(h_why, (long)sizeof h_why, 0x5a, (long)sizeof h_why);
+    mm_fill(g_route, (long)sizeof g_route, 0x5a, (long)sizeof g_route);
+    mm_fill(g_why, (long)sizeof g_why, 0x5a, (long)sizeof g_why);
     h_rc = cxt_text(target, mode, nsources, warnings, level,
                     pass_route ? h_route : 0, routecap,
                     pass_why ? h_why : 0, whycap);
 
     rtp_prep_mem(e);
-    cur = e->work_off;
-    p_tgt = rtp_put_str(e->ma, &cur, target);
-    off_route = cur; cur += 128ULL;
-    off_why = cur; cur += 128ULL;
-
-    mm_fill(e->ma + off_route, 128, 0x5a, 128);
-    mm_fill(e->ma + off_why, 128, 0x5a, 128);
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = 2LL;
+    hdr[1] = target ? 1LL : 0LL;
+    hdr[2] = (long long)mode;
+    hdr[3] = (long long)nsources;
+    hdr[4] = (long long)warnings;
+    hdr[5] = (long long)level;
+    hdr[6] = pass_route ? 1LL : 0LL;
+    hdr[7] = (long long)routecap;
+    hdr[8] = pass_why ? 1LL : 0LL;
+    hdr[9] = (long long)whycap;
+    if (target) rtp_put_buf_str(buf, (long)RTP_S0_OFF, (long)RTP_STR_CAP, target);
 
     ga = (unsigned long long *)(e->ma + e->argv_at);
     ba = (unsigned long long *)(e->ma + e->argbuf_off);
-    ba[0] = 2ULL;
-    ba[1] = p_tgt;
-    ba[2] = (unsigned long long)(long long)mode;
-    ba[3] = (unsigned long long)(long long)nsources;
-    ba[4] = (unsigned long long)(long long)warnings;
-    ba[5] = (unsigned long long)(long long)level;
-    ba[6] = pass_route ? (unsigned long long)(e->ma + off_route) : 0ULL;
-    ba[7] = (unsigned long long)(long long)routecap;
-    ba[8] = pass_why ? (unsigned long long)(e->ma + off_why) : 0ULL;
-    ba[9] = (unsigned long long)(long long)whycap;
+    ba[0] = (unsigned long long)buf;
+    ba[1] = (unsigned long long)RTP_BUF_SIZE;
+    ba[2] = 0ULL;
     ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
     ga[1] = (unsigned long long)ba;
     ga[2] = 0ULL;
@@ -463,8 +484,14 @@ static int rtp_test_text_one(RtpEnv *e, unsigned char *init_mem,
     mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
     if (!rtp_exec_both(e, init_mem, 2, h_rc)) return 0;
 
-    g_route = (char *)(e->ma + off_route);
-    g_why = (char *)(e->ma + off_why);
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    if (hdr[16] && pass_route && routecap > 0L) {
+        rtp_get_buf_str(g_route, routecap, buf, (long)RTP_OUT_ROUTE_OFF, (long)RTP_OUT_CAP);
+    }
+    if (hdr[17] && pass_why && whycap > 0L) {
+        rtp_get_buf_str(g_why, whycap, buf, (long)RTP_OUT_WHY_OFF, (long)RTP_OUT_CAP);
+    }
     if (!rtp_bytes_eq((const unsigned char *)h_route, (const unsigned char *)g_route, 128ULL)) {
         sy_eprintf("ROUTE_TXT_DIFF\th=%s\tg=%s\n", h_route, g_route);
         return 0;
@@ -683,17 +710,26 @@ int main(void) {
     /* 7. bad-op and argc<2 boundary */
     {
         unsigned long long *ga, *ba;
+        long long *hdr;
         int ok = 1;
         rtp_prep_mem(&env);
+        hdr = (long long *)(env.ma + env.work_off);
+        hdr[0] = 3LL;
         ga = (unsigned long long *)(env.ma + env.argv_at);
         ba = (unsigned long long *)(env.ma + env.argbuf_off);
-        ba[0] = 3ULL;
+        ba[0] = (unsigned long long)(env.ma + env.work_off);
+        ba[1] = (unsigned long long)RTP_BUF_SIZE;
+        ba[2] = 0ULL;
         ga[0] = (unsigned long long)(env.ma + env.argbuf_off + 200ULL);
         ga[1] = (unsigned long long)ba;
         ga[2] = 0ULL;
         mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
         if (!rtp_exec_both(&env, init_mem, 2, 16)) ok = 0;
         if (!rtp_exec_both(&env, init_mem, 1, 16)) ok = 0;
+        /* short buffer length (< 2048) -> 16 */
+        ba[1] = 128ULL;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!rtp_exec_both(&env, init_mem, 2, 16)) ok = 0;
         rtp_ck(ok, "bad-op-and-argc");
     }
 

@@ -1,71 +1,82 @@
 /* Zero-syscall pure routing tape guest for route (route.o, cx/driver/route.cx).
  * ABI tag in DATA: "ROUTE1".
- * Mode 4 binary argv[1]: unsigned long long block[16].
+ * Mode 4 binary argv[1]: unsigned long long bin_blk[2] = { buf_ptr, buf_len }.
+ * Zero host raw pointers: buf is a contiguous 2048-byte in/out buffer:
+ *   [0..255]     long long hdr[32]
+ *   [256..511]   S0 (256 B): target
+ *   [512..767]   S1 (256 B): out (op 0) / native (op 1)
+ *   [768..1023]  S2 (256 B): linked_target (op 1)
+ *   [1024..1279] S3 (256 B): only_target (op 1)
+ *   [1280..1663] OUT_ROUTE (384 B): route text (op 2)
+ *   [1664..2047] OUT_WHY (384 B): why text (all ops)
+ *
  *   op = 0 (cxt_object):
- *     block[1..13] = mode, sawc, sawS, funit, target, out, src_object,
- *                    mode_out, need_default_name, obj_out, asm_out, why, whycap.
+ *     in:  hdr[1..10] = mode, sawc, sawS, funit, src_object, has_target, has_out,
+ *                       out_null_mask, has_why, whycap
+ *     out: hdr[16..21] = out_written, mode_out, need_default_name, obj_out, asm_out, why_written
  *     returns 0, 1, 4, or 5.
  *   op = 1 (cxt_decide):
- *     block[1..4] = in_ptr (RtgIn *), out_ptr (RtgOut *), why, whycap.
+ *     in:  hdr[1..15] = in_null, out_null, out_null_mask, mode, level, warnings, nsources,
+ *                       runit, emitbin, deponly, src_tape, src_tapebin, linking, single, exec_restart
+ *          hdr[24..26] = str_mask (bit0=target, bit1=native, bit2=linked, bit3=only), has_why, whycap
+ *     out: hdr[16..21] = out_written, target_sel (0=unchanged,1=target,2=native,3=linked,4=only,5="lnx/x86_64"),
+ *                        mode_out, runit_out, clear_deps_out, why_written
  *     returns 0, 1, 2, 4, or 5.
  *   op = 2 (cxt_text):
- *     block[1..9] = target, mode, nsources, warnings, level,
- *                   route, routecap, why, whycap.
+ *     in:  hdr[1..9] = has_target, mode, nsources, warnings, level, has_route, routecap, has_why, whycap
+ *     out: hdr[16..17] = route_written, why_written
  *     returns 0, 1, or 5.
- *   bad request (argc < 2, null argv[1], unknown op) -> returns 16.
+ *   bad request (argc < 2, null argv[1], null buf, len < 2048, unknown op) -> returns 16.
  */
-enum { RTG_BAD_REQUEST = 16 };
+enum {
+    RTG_BAD_REQUEST = 16,
+    RTG_BUF_SIZE = 2048,
+    RTG_S0_OFF = 256,
+    RTG_S1_OFF = 512,
+    RTG_S2_OFF = 768,
+    RTG_S3_OFF = 1024,
+    RTG_STR_CAP = 256,
+    RTG_OUT_ROUTE_OFF = 1280,
+    RTG_OUT_WHY_OFF = 1664,
+    RTG_OUT_CAP = 384
+};
 
-typedef struct {
-    int mode;
-    int level;
-    int warnings;
-    int nsources;
-    int runit;
-    int emitbin;
-    int deponly;
-    int src_tape;
-    int src_tapebin;
-    int linking;
-    int single;
-    int exec_restart;
-    const char *target;
-    const char *native;
-    const char *linked_target;
-    const char *only_target;
-} RtgIn;
-
-typedef struct {
-    const char **target;
-    int *mode;
-    int *runit;
-    int *clear_deps;
-} RtgOut;
-
-static void rtg_setwhy(char *why, long cap, const char *msg) {
+static void rtg_setwhy(char *why, long cap, const char *msg, long long *why_written) {
     long i;
-    if (!why || cap <= 0) return;
+    long eff;
+    if (!why || cap <= 0) {
+        *why_written = 0;
+        return;
+    }
+    eff = cap > RTG_OUT_CAP ? RTG_OUT_CAP : cap;
     i = 0;
-    if (msg) while (msg[i] && i + 1 < cap) { why[i] = msg[i]; i = i + 1; }
+    if (msg) while (msg[i] && i + 1 < eff) { why[i] = msg[i]; i = i + 1; }
     why[i] = 0;
+    *why_written = 1;
 }
 
-static int rtg_fail(int rc, const char *msg, char *why, long whycap) {
-    rtg_setwhy(why, whycap, msg);
+static int rtg_fail(int rc, const char *msg, char *why, long whycap, long long *why_written) {
+    rtg_setwhy(why, whycap, msg, why_written);
     return rc;
 }
 
-static int rtg_ok(char *why, long whycap) {
-    rtg_setwhy(why, whycap, 0);
+static int rtg_ok(char *why, long whycap, long long *why_written) {
+    rtg_setwhy(why, whycap, 0, why_written);
     return 0;
 }
 
-static int rtg_line(const char *pre, const char *mid, const char *suf, char *why, long cap) {
+static int rtg_line(const char *pre, const char *mid, const char *suf,
+                    char *why, long cap, long long *why_written) {
     const char *p[3];
     int s;
     long at;
     long i;
-    if (!why || cap <= 0) return 4;
+    long eff;
+    if (!why || cap <= 0) {
+        *why_written = 0;
+        return 4;
+    }
+    eff = cap > RTG_OUT_CAP ? RTG_OUT_CAP : cap;
     p[0] = pre;
     p[1] = mid;
     p[2] = suf;
@@ -74,14 +85,15 @@ static int rtg_line(const char *pre, const char *mid, const char *suf, char *why
     while (s < 3) {
         i = 0;
         while (p[s][i]) {
-            if (at + 1 < cap) why[at] = p[s][i];
+            if (at + 1 < eff) why[at] = p[s][i];
             at = at + 1;
             i = i + 1;
         }
         s = s + 1;
     }
-    if (at < cap) why[at] = 0;
-    else why[cap - 1] = 0;
+    if (at < eff) why[at] = 0;
+    else why[eff - 1] = 0;
+    *why_written = 1;
     return 4;
 }
 
@@ -203,151 +215,214 @@ static void rtg_route_write(char *dst, const char *tgt, int mode, int nsources, 
     dst[at] = 0;
 }
 
-static int rtg_object(int mode, int sawc, int sawS, int funit,
-                      const char *target, const char *out, int src_object,
-                      int *mode_out, int *need_default_name,
-                      int *obj_out, int *asm_out,
-                      char *why, long whycap) {
+static int rtg_object(unsigned char *buf, long long *hdr) {
+    int mode = (int)hdr[1];
+    int sawc = (int)hdr[2];
+    int sawS = (int)hdr[3];
+    int funit = (int)hdr[4];
+    int src_object = (int)hdr[5];
+    int has_target = (int)hdr[6];
+    int has_out = (int)hdr[7];
+    int out_null_mask = (int)hdr[8];
+    int has_why = (int)hdr[9];
+    long whycap = (long)hdr[10];
+    const char *target = 0;
+    const char *out = 0;
+    char *why = has_why ? (char *)(buf + RTG_OUT_WHY_OFF) : 0;
     int asmf;
     int obj;
-    if (!mode_out || !need_default_name || !obj_out || !asm_out) {
-        return rtg_fail(5, "bad argument", why, whycap);
+
+    hdr[16] = 0;
+    hdr[21] = 0;
+    if (has_target) {
+        buf[RTG_S0_OFF + RTG_STR_CAP - 1] = 0;
+        target = (const char *)(buf + RTG_S0_OFF);
+    }
+    if (has_out) {
+        buf[RTG_S1_OFF + RTG_STR_CAP - 1] = 0;
+        out = (const char *)(buf + RTG_S1_OFF);
+    }
+    if (out_null_mask != 0) {
+        return rtg_fail(5, "bad argument", why, whycap, &hdr[21]);
     }
     asmf = rtg_on(sawS) && target && !rtg_on(src_object) && rtg_asmout(out);
     if (asmf && !rtg_linux(target)) {
         return rtg_line("unisacc: error: assembly text (-S -b ... -o FILE.s) is written for Linux targets in this version (Mach-O and COFF text: 0.0.19); the target was ",
-                        target, "\n", why, whycap);
+                        target, "\n", why, whycap, &hdr[21]);
     }
     obj = (rtg_on(sawc) && target && !rtg_on(src_object)) || asmf;
     if (obj && !rtg_linux(target) && !rtg_on(funit)) {
-        return rtg_fail(1, "object output (-c -b) for this target is not on the product route yet (Linux targets are); the reference compiler writes Mach-O and COFF objects", why, whycap);
+        return rtg_fail(1, "object output (-c -b) for this target is not on the product route yet (Linux targets are); the reference compiler writes Mach-O and COFF objects", why, whycap, &hdr[21]);
     }
-    if (rtg_on(funit) && !obj) return rtg_fail(1, "-funit needs -c -b os/arch (a unit object)", why, whycap);
-    if (obj) *mode_out = 5;
-    else *mode_out = mode;
-    *need_default_name = obj && !out;
-    *obj_out = obj ? 1 : 0;
-    *asm_out = asmf ? 1 : 0;
-    return rtg_ok(why, whycap);
+    if (rtg_on(funit) && !obj) {
+        return rtg_fail(1, "-funit needs -c -b os/arch (a unit object)", why, whycap, &hdr[21]);
+    }
+    hdr[16] = 1;
+    hdr[17] = obj ? 5 : mode;
+    hdr[18] = (obj && !out) ? 1 : 0;
+    hdr[19] = obj ? 1 : 0;
+    hdr[20] = asmf ? 1 : 0;
+    return rtg_ok(why, whycap, &hdr[21]);
 }
 
-static int rtg_decide(const RtgIn *in, RtgOut *out, char *why, long whycap) {
+static int rtg_decide(unsigned char *buf, long long *hdr) {
+    int in_null = (int)hdr[1];
+    int out_null = (int)hdr[2];
+    int out_null_mask = (int)hdr[3];
+    int mode = (int)hdr[4];
+    int nsources = (int)hdr[7];
+    int runit = (int)hdr[8];
+    int emitbin = (int)hdr[9];
+    int deponly = (int)hdr[10];
+    int src_tape = (int)hdr[11];
+    int src_tapebin = (int)hdr[12];
+    int linking = (int)hdr[13];
+    int single = (int)hdr[14];
+    int exec_restart = (int)hdr[15];
+    int str_mask = (int)hdr[24];
+    int has_why = (int)hdr[25];
+    long whycap = (long)hdr[26];
+    const char *in_target = 0;
+    const char *in_native = 0;
+    const char *in_linked = 0;
+    const char *in_only = 0;
     const char *tgt;
+    int tgt_sel;
     int mode2;
     int runit2;
     int clear2;
-    if (!in || !out || !out->target || !out->mode || !out->runit || !out->clear_deps) {
-        return rtg_fail(5, "bad argument", why, whycap);
+    char *why = has_why ? (char *)(buf + RTG_OUT_WHY_OFF) : 0;
+
+    hdr[16] = 0;
+    hdr[17] = 0;
+    hdr[21] = 0;
+    if (str_mask & 1) { buf[RTG_S0_OFF + RTG_STR_CAP - 1] = 0; in_target = (const char *)(buf + RTG_S0_OFF); }
+    if (str_mask & 2) { buf[RTG_S1_OFF + RTG_STR_CAP - 1] = 0; in_native = (const char *)(buf + RTG_S1_OFF); }
+    if (str_mask & 4) { buf[RTG_S2_OFF + RTG_STR_CAP - 1] = 0; in_linked = (const char *)(buf + RTG_S2_OFF); }
+    if (str_mask & 8) { buf[RTG_S3_OFF + RTG_STR_CAP - 1] = 0; in_only = (const char *)(buf + RTG_S3_OFF); }
+
+    if (in_null || out_null || out_null_mask != 0) {
+        return rtg_fail(5, "bad argument", why, whycap, &hdr[21]);
     }
-    if (!in->native || in->nsources < 0) {
-        return rtg_fail(5, "bad argument", why, whycap);
+    if (!in_native || nsources < 0) {
+        return rtg_fail(5, "bad argument", why, whycap, &hdr[21]);
     }
-    if (rtg_on(in->linking) && !in->linked_target) return rtg_fail(5, "bad argument", why, whycap);
-    if (rtg_on(in->single) && !in->only_target) return rtg_fail(5, "bad argument", why, whycap);
-    tgt = in->target;
-    if (rtg_on(in->linking)) {
-        if (rtg_on(in->runit) && !rtg_eq(in->linked_target, in->native)) {
+    if (rtg_on(linking) && !in_linked) return rtg_fail(5, "bad argument", why, whycap, &hdr[21]);
+    if (rtg_on(single) && !in_only) return rtg_fail(5, "bad argument", why, whycap, &hdr[21]);
+
+    tgt = in_target;
+    tgt_sel = in_target ? 1 : 0;
+    if (rtg_on(linking)) {
+        if (rtg_on(runit) && !rtg_eq(in_linked, in_native)) {
             return rtg_line("unisacc: error: these objects were compiled for another target; running needs this machine's: ",
-                            in->linked_target, "\n", why, whycap);
+                            in_linked, "\n", why, whycap, &hdr[21]);
         }
-        if (in->target && !rtg_eq(in->target, in->linked_target)) {
+        if (in_target && !rtg_eq(in_target, in_linked)) {
             return rtg_line("unisacc: error: -b differs from the target these objects were compiled for: ",
-                            in->linked_target, "\n", why, whycap);
+                            in_linked, "\n", why, whycap, &hdr[21]);
         }
-        if (!in->target && !rtg_on(in->runit)) tgt = in->linked_target;
-    }
-    if ((rtg_on(in->src_tape) || rtg_on(in->src_tapebin) || rtg_on(in->linking)) &&
-        (in->nsources != 1 || in->mode == 1 || in->mode == 4)) {
-        return rtg_fail(1, "tape needs one source and a tape/image/run output", why, whycap);
-    }
-    if (rtg_on(in->emitbin) && (in->mode != 2 || rtg_on(in->runit))) {
-        return rtg_fail(1, "--tapebin needs -S or -c", why, whycap);
-    }
-    if (in->nsources > 1 && (in->mode == 1 || in->mode == 4)) {
-        return rtg_fail(2, "requires exactly one preprocessing unit", why, whycap);
-    }
-    mode2 = in->mode;
-    runit2 = in->runit;
-    if (rtg_on(in->single)) {
-        if (tgt && !rtg_eq(tgt, in->only_target)) {
-            return rtg_fail(1, "target is outside this single-target compiler", why, whycap);
+        if (!in_target && !rtg_on(runit)) {
+            tgt = in_linked;
+            tgt_sel = 3;
         }
-        tgt = in->only_target;
+    }
+    if ((rtg_on(src_tape) || rtg_on(src_tapebin) || rtg_on(linking)) &&
+        (nsources != 1 || mode == 1 || mode == 4)) {
+        return rtg_fail(1, "tape needs one source and a tape/image/run output", why, whycap, &hdr[21]);
+    }
+    if (rtg_on(emitbin) && (mode != 2 || rtg_on(runit))) {
+        return rtg_fail(1, "--tapebin needs -S or -c", why, whycap, &hdr[21]);
+    }
+    if (nsources > 1 && (mode == 1 || mode == 4)) {
+        return rtg_fail(2, "requires exactly one preprocessing unit", why, whycap, &hdr[21]);
+    }
+    mode2 = mode;
+    runit2 = runit;
+    if (rtg_on(single)) {
+        if (tgt && !rtg_eq(tgt, in_only)) {
+            return rtg_fail(1, "target is outside this single-target compiler", why, whycap, &hdr[21]);
+        }
+        tgt = in_only;
+        tgt_sel = 4;
         if (rtg_on(runit2)) mode2 = 3;
     } else {
-        if (!tgt) tgt = mode2 ? "lnx/x86_64" : in->native;
-        if (rtg_on(runit2)) { tgt = in->native; mode2 = 3; }
+        if (!tgt) {
+            if (mode2) { tgt = "lnx/x86_64"; tgt_sel = 5; }
+            else { tgt = in_native; tgt_sel = 2; }
+        }
+        if (rtg_on(runit2)) {
+            tgt = in_native;
+            tgt_sel = 2;
+            mode2 = 3;
+        }
     }
     clear2 = 0;
-    if (rtg_on(in->exec_restart) && rtg_on(runit2)) {
+    if (rtg_on(exec_restart) && rtg_on(runit2)) {
         runit2 = 0;
         mode2 = 0;
-        if (!rtg_on(in->deponly)) clear2 = 1;
+        if (!rtg_on(deponly)) clear2 = 1;
     }
-    *out->target = tgt;
-    *out->mode = mode2;
-    *out->runit = runit2;
-    *out->clear_deps = clear2;
-    return rtg_ok(why, whycap);
+    hdr[16] = 1;
+    hdr[17] = tgt_sel;
+    hdr[18] = mode2;
+    hdr[19] = runit2;
+    hdr[20] = clear2;
+    return rtg_ok(why, whycap, &hdr[21]);
 }
 
-static int rtg_text(const char *target, int mode, int nsources, int warnings, int level,
-                    char *route, long routecap, char *why, long whycap) {
+static int rtg_text(unsigned char *buf, long long *hdr) {
+    int has_target = (int)hdr[1];
+    int mode = (int)hdr[2];
+    int nsources = (int)hdr[3];
+    int warnings = (int)hdr[4];
+    int level = (int)hdr[5];
+    int has_route = (int)hdr[6];
+    long routecap = (long)hdr[7];
+    int has_why = (int)hdr[8];
+    long whycap = (long)hdr[9];
+    const char *target = 0;
+    char *route = has_route ? (char *)(buf + RTG_OUT_ROUTE_OFF) : 0;
+    char *why = has_why ? (char *)(buf + RTG_OUT_WHY_OFF) : 0;
     int warn;
     long rlen;
+    long eff_rcap;
+
+    hdr[16] = 0;
+    hdr[17] = 0;
+    if (has_target) {
+        buf[RTG_S0_OFF + RTG_STR_CAP - 1] = 0;
+        target = (const char *)(buf + RTG_S0_OFF);
+    }
     if (!target || !route || routecap <= 0 || nsources < 0) {
-        return rtg_fail(5, "bad argument", why, whycap);
+        return rtg_fail(5, "bad argument", why, whycap, &hdr[17]);
     }
     warn = rtg_on(warnings) && mode != 1 && mode != 4;
-    if (!rtg_route_len(target, mode, nsources, warn, level, &rlen) || rlen >= routecap) {
-        return rtg_fail(1, "target name too long", why, whycap);
+    eff_rcap = routecap > RTG_OUT_CAP ? RTG_OUT_CAP : routecap;
+    if (!rtg_route_len(target, mode, nsources, warn, level, &rlen) || rlen >= routecap || rlen >= eff_rcap) {
+        return rtg_fail(1, "target name too long", why, whycap, &hdr[17]);
     }
     rtg_route_write(route, target, mode, nsources, warn, level);
-    return rtg_ok(why, whycap);
+    hdr[16] = 1;
+    return rtg_ok(why, whycap, &hdr[17]);
 }
 
 int main(int argc, char **argv) {
     const char *abi = "ROUTE1";
-    const unsigned long long *block;
-    unsigned long long op;
+    const unsigned long long *bin_blk;
+    unsigned char *buf;
+    unsigned long long len;
+    long long *hdr;
+    long long op;
 
     if (abi[0] != 'R' || argc < 2 || !argv[1]) return RTG_BAD_REQUEST;
-    block = (const unsigned long long *)argv[1];
-    op = block[0];
-    if (op == 0ULL) {
-        return rtg_object(
-            (int)(long long)block[1],
-            (int)(long long)block[2],
-            (int)(long long)block[3],
-            (int)(long long)block[4],
-            (const char *)block[5],
-            (const char *)block[6],
-            (int)(long long)block[7],
-            (int *)block[8],
-            (int *)block[9],
-            (int *)block[10],
-            (int *)block[11],
-            (char *)block[12],
-            (long)(long long)block[13]);
-    }
-    if (op == 1ULL) {
-        return rtg_decide(
-            (const RtgIn *)block[1],
-            (RtgOut *)block[2],
-            (char *)block[3],
-            (long)(long long)block[4]);
-    }
-    if (op == 2ULL) {
-        return rtg_text(
-            (const char *)block[1],
-            (int)(long long)block[2],
-            (int)(long long)block[3],
-            (int)(long long)block[4],
-            (int)(long long)block[5],
-            (char *)block[6],
-            (long)(long long)block[7],
-            (char *)block[8],
-            (long)(long long)block[9]);
-    }
+    bin_blk = (const unsigned long long *)argv[1];
+    buf = (unsigned char *)bin_blk[0];
+    len = bin_blk[1];
+    if (!buf || len < (unsigned long long)RTG_BUF_SIZE) return RTG_BAD_REQUEST;
+    hdr = (long long *)buf;
+    op = hdr[0];
+    if (op == 0LL) return rtg_object(buf, hdr);
+    if (op == 1LL) return rtg_decide(buf, hdr);
+    if (op == 2LL) return rtg_text(buf, hdr);
     return RTG_BAD_REQUEST;
 }
