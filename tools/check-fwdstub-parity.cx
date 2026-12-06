@@ -1,0 +1,568 @@
+/* tools/check-fwdstub-parity.cx -- Parity gate for fwdstub tape guest (fwdstub.o):
+ * compiles exec/tape/guests/fwdstub_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/compiler/fwdstub.cx
+ * across prologue, emit (intonly/uffi), emit_var, emit_libs, and boundary cases.
+ *
+ * Marker: CHECK_FWDSTUB_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use compiler.fwdstub
+#pragma cx use compiler.libc99bind
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+enum {
+    FP_BUF_SIZE = 16384,
+    FP_MAGIC = 0x46574453,
+    FP_OP_PROLOGUE = 1,
+    FP_OP_EMIT = 2,
+    FP_OP_EMIT_VAR = 3,
+    FP_OP_EMIT_LIBS = 4,
+    FP_IN_OFF = 64,
+    FP_OUT_OFF = 4096,
+    FP_OUT_CAP = 12288,
+    FP_BAD_REQUEST = 16
+};
+
+static int g_fp_pass = 0;
+static int g_fp_fail = 0;
+
+static void *g_fp_asm_run = 0;
+static void *g_fp_asm_bind = 0;
+static void *g_fp_asm_disp = 0;
+
+static char g_fp_tmp_dir[512];
+static char g_fp_so_path[600];
+static char g_fp_slice_path[600];
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long buf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+    unsigned char *init_mem;
+} FpEnv;
+
+static void fp_ck(int ok, const char *name) {
+    if (ok) {
+        g_fp_pass++;
+        sy_printf("PASS\tcheck-fwdstub-parity.%s\n", name);
+    } else {
+        g_fp_fail++;
+        sy_printf("FAIL\tcheck-fwdstub-parity.%s\n", name);
+    }
+}
+
+static void fp_put_u32(unsigned char *b, int off, unsigned int v) {
+    b[off] = (unsigned char)(v & 255u);
+    b[off + 1] = (unsigned char)((v >> 8) & 255u);
+    b[off + 2] = (unsigned char)((v >> 16) & 255u);
+    b[off + 3] = (unsigned char)((v >> 24) & 255u);
+}
+
+static unsigned int fp_get_u32(const unsigned char *b, int off) {
+    return ((unsigned int)b[off])
+         | (((unsigned int)b[off + 1]) << 8)
+         | (((unsigned int)b[off + 2]) << 16)
+         | (((unsigned int)b[off + 3]) << 24);
+}
+
+static int fp_cslen(const char *s) {
+    int n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int fp_bytes_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static void fp_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_fp_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long fp_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_fp_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static long long fp_cx_to_asm_disp(unsigned long long slot,
+                                   unsigned long long a0, unsigned long long a1,
+                                   unsigned long long a2, unsigned long long a3,
+                                   unsigned long long a4, unsigned long long a5) {
+    unsigned long s = (unsigned long)slot;
+    unsigned long x0 = (unsigned long)a0, x1 = (unsigned long)a1, x2 = (unsigned long)a2;
+    unsigned long x3 = (unsigned long)a3, x4 = (unsigned long)a4, x5 = (unsigned long)a5;
+    int k[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[7] = {&s, &x0, &x1, &x2, &x3, &x4, &x5};
+    long ret = -38;
+    if (sy_ffi_call(g_fp_asm_disp, SY_FFI_LONG, k, v, 7, 7, &ret) != 0) return -38LL;
+    return (long long)ret;
+}
+
+static int fp_setup(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_fp_tmp_dir, sizeof g_fp_tmp_dir, "%s/unisacc-fwdstub-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_fp_tmp_dir, 0700);
+    if (cx_fmt(g_fp_so_path, sizeof g_fp_so_path, "%s/tapemode.so", g_fp_tmp_dir)) return 1;
+    if (cx_fmt(g_fp_slice_path, sizeof g_fp_slice_path, "%s/fwdstub_guest.tapeslice", g_fp_tmp_dir)) return 1;
+
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-fwdstub-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_fp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-fwdstub-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_fp_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-fwdstub-parity: dlopen failed\n");
+            return 1;
+        }
+        g_fp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_fp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_fp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_fp_asm_run || !g_fp_asm_bind || !g_fp_asm_disp) {
+            sy_eprintf("check-fwdstub-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    {
+        char tape_s[600];
+        char *co = 0;
+        size_t cn = 0;
+        int rc1, rc2;
+        if (cx_fmt(tape_s, sizeof tape_s, "%s/fwdstub_guest.tape", g_fp_tmp_dir)) return 1;
+        {
+            char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                            "exec/tape/guests/fwdstub_guest.cx", "-o", tape_s, 0};
+            rc1 = cx_runv_timeout(av_c, 60, &co, &cn);
+            if (rc1 != 0) {
+                sy_eprintf("check-fwdstub-parity: compile guest tape failed rc=%d\n%s\n", rc1, co ? co : "");
+                if (co) mm_free(co);
+                return 1;
+            }
+            if (co) { mm_free(co); co = 0; cn = 0; }
+        }
+        {
+            char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                            tape_s, "-o", g_fp_slice_path, 0};
+            rc2 = cx_runv_timeout(av_p, 60, &co, &cn);
+            (void)sy_unlink(tape_s);
+            if (rc2 != 0) {
+                sy_eprintf("check-fwdstub-parity: tapepack failed rc=%d\n%s\n", rc2, co ? co : "");
+                if (co) mm_free(co);
+                return 1;
+            }
+            if (co) mm_free(co);
+        }
+    }
+    return 0;
+}
+
+static int fp_env_init(FpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off;
+    unsigned long long bss_size;
+    unsigned long long data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = ts_rd_u(slice + 64 + 12, 8);
+    e->data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = ts_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + 4096ULL + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->buf_off = (e->argbuf_off + 64ULL + 15ULL) & ~15ULL;
+    e->memlimit = e->buf_off + (unsigned long long)FP_BUF_SIZE + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->init_mem = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    if (!e->ma || !e->snap || !e->ia || !e->ic || !e->init_mem) return 0;
+    return 1;
+}
+
+static void fp_env_free(FpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+    if (e->init_mem) mm_free(e->init_mem);
+}
+
+static unsigned char *fp_prep_call(FpEnv *e, int argc_val) {
+    unsigned long long *ga;
+    unsigned long long *ba;
+    mm_fill(e->init_mem, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->init_mem, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+    ga = (unsigned long long *)(e->init_mem + e->argv_at);
+    ba = (unsigned long long *)(e->init_mem + e->argbuf_off);
+    ga[0] = 0ULL;
+    ga[1] = (unsigned long long)(e->ma + e->argbuf_off);
+    ba[0] = (unsigned long long)(e->ma + e->buf_off);
+    ba[1] = (unsigned long long)FP_BUF_SIZE;
+    if (argc_val < 2) ga[1] = 0ULL;
+    return e->init_mem + e->buf_off;
+}
+
+static int fp_exec_both(FpEnv *e, int argc_val, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    /* Arm A (asm) */
+    mm_copy(e->ma, (long)e->memlimit, e->init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 2000000ULL; aa[4] = (unsigned long long)argc_val; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_fp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    fp_call_asm_bind(e->ma, e->memlimit);
+    rca = fp_call_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* Arm B (portable) */
+    mm_copy(e->ma, (long)e->memlimit, e->init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)fp_cx_to_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    fp_call_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !fp_bytes_eq(e->ia, e->ic, e->ibm_cap) || !fp_bytes_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("FWDSTUB_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static void fp_hdr(unsigned char *buf, int op, int flags, int rkind, int rw, int runs, int np) {
+    fp_put_u32(buf, 0, (unsigned int)FP_MAGIC);
+    fp_put_u32(buf, 4, (unsigned int)op);
+    fp_put_u32(buf, 8, (unsigned int)flags);
+    fp_put_u32(buf, 12, (unsigned int)rkind);
+    fp_put_u32(buf, 16, (unsigned int)rw);
+    fp_put_u32(buf, 20, (unsigned int)runs);
+    fp_put_u32(buf, 24, (unsigned int)np);
+    fp_put_u32(buf, 28, (unsigned int)FP_IN_OFF);
+    fp_put_u32(buf, 32, (unsigned int)FP_OUT_OFF);
+    fp_put_u32(buf, 36, (unsigned int)FP_OUT_CAP);
+}
+
+static int fp_pack_bytes(unsigned char *buf, int pos, const char *s, int n) {
+    fp_put_u32(buf, pos, (unsigned int)n);
+    if (n > 0) mm_copy(buf + pos + 4, (long)(FP_OUT_OFF - pos - 4), s, (long)n);
+    return pos + 4 + n;
+}
+
+static int fp_test_prologue(FpEnv *e, int ccw) {
+    unsigned char *buf;
+    unsigned char *gbuf;
+    int glen;
+    fwd_reset();
+    fwd_set_ccw(ccw);
+    fwd_prologue();
+
+    buf = fp_prep_call(e, 2);
+    fp_hdr(buf, FP_OP_PROLOGUE, ccw ? 1 : 0, 0, 0, 0, 0);
+    if (!fp_exec_both(e, 2, 0)) return 0;
+
+    gbuf = e->ma + e->buf_off;
+    glen = (int)fp_get_u32(gbuf, 40);
+    if (glen != fwd_count()) return 0;
+    return fp_bytes_eq((const unsigned char *)fwd_text(), gbuf + FP_OUT_OFF, (unsigned long long)glen);
+}
+
+static int fp_test_emit_case(FpEnv *e, int is_var, const char *target, int ccw, int need_pro,
+                             const char *nm, int np, int *kind, int *w, int *uns,
+                             const char **ptypes, int isvoid, int rkind, int rw, int runs) {
+    unsigned char *buf;
+    unsigned char *gbuf;
+    int nl = fp_cslen(nm);
+    const char *sym;
+    int sym_len;
+    int pos;
+    int k;
+    int hrc;
+    int grc;
+    int glen;
+
+    fwd_reset();
+    fwd_set_target(target);
+    fwd_set_ccw(ccw);
+    fwd_pclear();
+    if (!need_pro) fwd_s("/*pre*/\n");
+    if (ptypes) {
+        for (k = 0; k < np; k++) {
+            if (ptypes[k]) fwd_set_ptype(k, (char *)ptypes[k]);
+        }
+    }
+    if (is_var) hrc = fwd_emit_var((char *)nm, nl, np, kind, w, uns, isvoid, rkind, rw, runs);
+    else hrc = fwd_emit((char *)nm, nl, np, kind, w, uns, isvoid, rkind, rw, runs);
+
+    buf = fp_prep_call(e, 2);
+    fp_hdr(buf, is_var ? FP_OP_EMIT_VAR : FP_OP_EMIT,
+           (ccw ? 1 : 0) | (isvoid ? 2 : 0) | (need_pro ? 4 : 0),
+           rkind, rw, runs, np);
+
+    sym = l99_fwdsym(nm, nl, target);
+    if (sym) sym_len = fp_cslen(sym);
+    else { sym = nm; sym_len = nl; }
+
+    pos = FP_IN_OFF;
+    pos = fp_pack_bytes(buf, pos, nm, nl);
+    pos = fp_pack_bytes(buf, pos, sym, sym_len);
+    for (k = 0; k < np; k++) {
+        const char *pt = ptypes ? ptypes[k] : 0;
+        int pl = pt ? fp_cslen(pt) : 0;
+        fp_put_u32(buf, pos, (unsigned int)kind[k]);
+        fp_put_u32(buf, pos + 4, (unsigned int)w[k]);
+        fp_put_u32(buf, pos + 8, (unsigned int)uns[k]);
+        fp_put_u32(buf, pos + 12, (unsigned int)pl);
+        pos += 16;
+        if (pl > 0) {
+            mm_copy(buf + pos, (long)(FP_OUT_OFF - pos), pt, (long)pl);
+            pos += pl;
+        }
+    }
+
+    if (!fp_exec_both(e, 2, 0)) return 0;
+    gbuf = e->ma + e->buf_off;
+    glen = (int)fp_get_u32(gbuf, 40);
+    grc = (int)fp_get_u32(gbuf, 44);
+    if (grc != hrc) return 0;
+    {
+        int pre_len = need_pro ? 0 : 8;
+        int hlen = fwd_count() - pre_len;
+        if (glen != hlen) return 0;
+        if (glen > 0 && !fp_bytes_eq((const unsigned char *)(fwd_text() + pre_len),
+                                     gbuf + FP_OUT_OFF, (unsigned long long)glen)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int fp_test_libs(FpEnv *e, int nlibs, const char **libs) {
+    unsigned char *buf;
+    unsigned char *gbuf;
+    char **slot = fwd_lib_slot();
+    int *cnt = fwd_lib_count();
+    int k;
+    int pos;
+    int hrc;
+    int grc;
+    int glen;
+
+    fwd_reset();
+    *cnt = nlibs;
+    for (k = 0; k < nlibs; k++) slot[k] = (char *)libs[k];
+    hrc = fwd_emit_libs();
+
+    buf = fp_prep_call(e, 2);
+    fp_hdr(buf, FP_OP_EMIT_LIBS, 0, 0, 0, 0, nlibs);
+    pos = FP_IN_OFF;
+    for (k = 0; k < nlibs; k++) {
+        pos = fp_pack_bytes(buf, pos, libs[k], fp_cslen(libs[k]));
+    }
+    if (!fp_exec_both(e, 2, 0)) return 0;
+    gbuf = e->ma + e->buf_off;
+    glen = (int)fp_get_u32(gbuf, 40);
+    grc = (int)fp_get_u32(gbuf, 44);
+    if (grc != hrc || glen != fwd_count()) return 0;
+    if (glen > 0 && !fp_bytes_eq((const unsigned char *)fwd_text(),
+                                 gbuf + FP_OUT_OFF, (unsigned long long)glen)) {
+        return 0;
+    }
+    return 1;
+}
+
+int main(void) {
+    char *sbuf = 0;
+    size_t slen = 0;
+    FpEnv env;
+
+    if (fp_setup() != 0) return 1;
+    if (sy_read_file(g_fp_slice_path, &sbuf, &slen, 16777216L) != 0 || !sbuf || slen < 128) {
+        sy_eprintf("check-fwdstub-parity: failed to read tapeslice\n");
+        return 1;
+    }
+    if (!fp_env_init(&env, (const unsigned char *)sbuf, (int64_t)slen)) {
+        sy_eprintf("check-fwdstub-parity: env init failed\n");
+        mm_free(sbuf);
+        return 1;
+    }
+
+    fp_ck(fp_test_prologue(&env, 0), "prologue_ccw0");
+    fp_ck(fp_test_prologue(&env, 1), "prologue_ccw1");
+
+    {
+        int k0[1] = {0}, w0[1] = {4}, u0[1] = {0};
+        fp_ck(fp_test_emit_case(&env, 0, "lnx/x86_64", 0, 1, "void_zero", 0, k0, w0, u0, 0, 1, 0, 4, 0),
+              "emit_intonly_void_0");
+        fp_ck(fp_test_emit_case(&env, 0, "lnx/x86_64", 0, 0, "int_zero", 0, k0, w0, u0, 0, 0, 0, 4, 0),
+              "emit_intonly_int_0");
+        fp_ck(fp_test_emit_case(&env, 0, "lnx/x86_64", 0, 0, "ptr_zero", 0, k0, w0, u0, 0, 0, 1, 8, 1),
+              "emit_intonly_ptr_0");
+    }
+
+    {
+        int k6[6] = {0, 0, 0, 0, 1, 1};
+        int w6[6] = {1, 2, 4, 8, 8, 8};
+        int u6[6] = {1, 0, 1, 0, 0, 1};
+        const char *pt6[6] = {0, 0, 0, 0, "int (*a4)(char *, int)", 0};
+        fp_ck(fp_test_emit_case(&env, 0, "lnx/x86_64", 1, 1, "six_mixed_ccw", 6, k6, w6, u6, pt6, 0, 0, 8, 1),
+              "emit_intonly_6_ccw_ptype");
+        fp_ck(fp_test_emit_case(&env, 0, "osx/arm64", 0, 0, "stat", 2, k6 + 4, w6 + 4, u6 + 4, 0, 0, 0, 4, 0),
+              "emit_intonly_l99_sym");
+    }
+
+    {
+        int kf[4] = {4, 8, 1, 0};
+        int wf[4] = {4, 8, 8, 4};
+        int uf[4] = {0, 0, 0, 1};
+        fp_ck(fp_test_emit_case(&env, 0, "lnx/x86_64", 1, 1, "fp_mix", 4, kf, wf, uf, 0, 0, 8, 8, 0),
+              "emit_uffi_fp_mix_ccw");
+        fp_ck(fp_test_emit_case(&env, 0, "lnx/x86_64", 0, 0, "fp_void_ret", 2, kf, wf, uf, 0, 1, 0, 4, 0),
+              "emit_uffi_fp_void");
+    }
+
+    {
+        int k7[7] = {0, 0, 0, 0, 0, 1, 0};
+        int w7[7] = {4, 4, 8, 2, 1, 8, 4};
+        int u7[7] = {0, 1, 0, 1, 0, 0, 0};
+        fp_ck(fp_test_emit_case(&env, 0, "lnx/x86_64", 1, 0, "seven_args", 7, k7, w7, u7, 0, 0, 0, 4, 0),
+              "emit_uffi_7_args");
+    }
+
+    {
+        int kv[3] = {1, 0, 1};
+        int wv[3] = {8, 4, 8};
+        int uv[3] = {0, 0, 0};
+        const char *ptv[3] = {0, 0, "void (*a2)(int)"};
+        fp_ck(fp_test_emit_case(&env, 1, "lnx/x86_64", 1, 1, "curl_easy_setopt", 3, kv, wv, uv, ptv, 0, 0, 4, 0),
+              "emit_var_3_ccw");
+        fp_ck(fp_test_emit_case(&env, 1, "lnx/x86_64", 0, 0, "var_void", 1, kv, wv, uv, 0, 1, 0, 4, 0),
+              "emit_var_1_void");
+        /* Rejection cases for emit_var */
+        fp_ck(fp_test_emit_case(&env, 1, "lnx/x86_64", 0, 0, "var_np0", 0, kv, wv, uv, 0, 0, 0, 4, 0),
+              "emit_var_reject_np0");
+        {
+            int k6v[6] = {0, 0, 0, 0, 0, 0};
+            int w6v[6] = {4, 4, 4, 4, 4, 4};
+            int u6v[6] = {0, 0, 0, 0, 0, 0};
+            fp_ck(fp_test_emit_case(&env, 1, "lnx/x86_64", 0, 0, "var_np6", 6, k6v, w6v, u6v, 0, 0, 0, 4, 0),
+                  "emit_var_reject_np6");
+        }
+        {
+            int kfv[2] = {1, 8};
+            int wfv[2] = {8, 8};
+            int ufv[2] = {0, 0};
+            fp_ck(fp_test_emit_case(&env, 1, "lnx/x86_64", 0, 0, "var_fparg", 2, kfv, wfv, ufv, 0, 0, 0, 4, 0),
+                  "emit_var_reject_fparg");
+            fp_ck(fp_test_emit_case(&env, 1, "lnx/x86_64", 0, 0, "var_fpret", 1, kv, wv, uv, 0, 0, 8, 8, 0),
+                  "emit_var_reject_fpret");
+        }
+    }
+
+    {
+        const char *libs0[1] = {0};
+        const char *libs3[3] = {"m", "z", "curl"};
+        fp_ck(fp_test_libs(&env, 0, libs0), "emit_libs_0");
+        fp_ck(fp_test_libs(&env, 1, libs3), "emit_libs_1");
+        fp_ck(fp_test_libs(&env, 3, libs3), "emit_libs_3");
+    }
+
+    /* Boundary / bad request checks */
+    {
+        unsigned char *buf = fp_prep_call(&env, 1);
+        (void)buf;
+        fp_ck(fp_exec_both(&env, 1, FP_BAD_REQUEST), "bad_req_argc");
+
+        buf = fp_prep_call(&env, 2);
+        fp_put_u32(buf, 0, 0x12345678u);
+        fp_ck(fp_exec_both(&env, 2, FP_BAD_REQUEST), "bad_req_magic");
+
+        buf = fp_prep_call(&env, 2);
+        fp_hdr(buf, 99, 0, 0, 0, 0, 0);
+        fp_ck(fp_exec_both(&env, 2, FP_BAD_REQUEST), "bad_req_op");
+    }
+
+    fp_env_free(&env);
+    mm_free(sbuf);
+    (void)sy_unlink(g_fp_so_path);
+    (void)sy_unlink(g_fp_slice_path);
+    (void)sy_rmdir(g_fp_tmp_dir);
+
+    sy_printf("CHECK_FWDSTUB_PARITY\tpassed=%d\tfailed=%d\n", g_fp_pass, g_fp_fail);
+    return g_fp_fail == 0 ? 0 : 1;
+}

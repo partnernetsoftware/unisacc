@@ -1,0 +1,333 @@
+#pragma cx module tapegate_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+/* Authoritative S3 embedded-tape host wrapper for tapegate.o (cx/compiler/tapegate.cx).
+ * Single-TU slim glue: zero native fallback, zero host raw pointers.
+ * Uses contiguous in/out value buffer with ABI tag "TGAT1" and NEED_MORE retry. */
+
+enum {
+    TGM1_HDR_SIZE = 128,
+    TGM1_STACK_CAP = 320,
+    TGM1_NEED_MORE = 17
+};
+
+static TapeUnitState tapegate_m1_unit;
+static TapeUnitSpec tapegate_m1_sp;
+static int tapegate_m1_sp_ok;
+
+static const TapeUnitSpec *tapegate_m1_spec(void) {
+    if (!tapegate_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("tapegate", &tapegate_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("TAPEGATE_M1_REFUSE", sr == -2 ? "unit-tapegate-not-s3" : "unit-tapegate-missing", sr);
+            return 0;
+        }
+        tapegate_m1_sp_ok = 1;
+    }
+    return &tapegate_m1_sp;
+}
+
+static int tapegate_m1_call(unsigned char *buf, long len) {
+    const TapeUnitSpec *sp = tapegate_m1_spec();
+    long r;
+    if (!sp) return -2;
+    r = tape_unit_call_bytes_inout(&tapegate_m1_unit, sp, buf, len);
+    return r < 0L ? -2 : (int)r;
+}
+
+static long tgm1_align8(long x) {
+    return (x + 7L) & ~7L;
+}
+
+static int tgm1_call_hdr_only(int op, long long a1, long long a2, long long a3, long long a4,
+                              long long *o0) {
+    unsigned char buf[TGM1_HDR_SIZE];
+    long long *hdr = (long long *)buf;
+    int rc;
+    mm_fill(buf, (long)TGM1_HDR_SIZE, 0, (long)TGM1_HDR_SIZE);
+    hdr[0] = (long long)op;
+    hdr[1] = a1;
+    hdr[2] = a2;
+    hdr[3] = a3;
+    hdr[4] = a4;
+    rc = tapegate_m1_call(buf, (long)TGM1_HDR_SIZE);
+    if (o0) *o0 = hdr[11];
+    return rc;
+}
+
+static int tgm1_call_prefix(int op, const unsigned char *b, int n, int max_copy,
+                            long long a3, long long a4,
+                            long long *o0, long long *o1, long long *o2) {
+    unsigned char buf[TGM1_STACK_CAP];
+    long long *hdr = (long long *)buf;
+    int copy_n = 0;
+    int rc;
+    mm_fill(buf, (long)TGM1_HDR_SIZE, 0, (long)TGM1_HDR_SIZE);
+    if (b && n > 0) {
+        copy_n = n < max_copy ? n : max_copy;
+        if (copy_n > TGM1_STACK_CAP - TGM1_HDR_SIZE) copy_n = TGM1_STACK_CAP - TGM1_HDR_SIZE;
+        mm_copy(buf + TGM1_HDR_SIZE, (long)copy_n, b, (long)copy_n);
+    }
+    hdr[0] = (long long)op;
+    hdr[1] = b ? 1LL : 0LL;
+    hdr[2] = (long long)n;
+    hdr[3] = a3;
+    hdr[4] = a4;
+    hdr[8] = (long long)copy_n;
+    rc = tapegate_m1_call(buf, (long)(TGM1_HDR_SIZE + copy_n));
+    if (o0) *o0 = hdr[11];
+    if (o1) *o1 = hdr[12];
+    if (o2) *o2 = hdr[13];
+    return rc;
+}
+
+int tb2_magic(const unsigned char *b, int n) {
+    return tgm1_call_prefix(0, b, n, 8, 0LL, 0LL, 0, 0, 0);
+}
+
+int tb2_carrier(const unsigned char *b, int n) {
+    return tgm1_call_prefix(1, b, n, 160, 0LL, 0LL, 0, 0, 0);
+}
+
+int tb2_fixed(const unsigned char *b, int n, int *minor) {
+    long long m = 0;
+    int rc = tgm1_call_prefix(2, b, n, 28, 0LL, 0LL, &m, 0, 0);
+    if (rc == 0 && minor) *minor = (int)m;
+    return rc;
+}
+
+int tb2_nsec(const unsigned char *b, int n, int *out) {
+    long long c = 0;
+    int rc = tgm1_call_prefix(3, b, n, 24, 0LL, 0LL, &c, 0, 0);
+    if (rc == 0 && out) *out = (int)c;
+    return rc;
+}
+
+int tb2_origin(const unsigned char *b, int n, int target, int force) {
+    return tgm1_call_prefix(4, b, n, 64, (long long)target, (long long)force, 0, 0, 0);
+}
+
+int tb2_align(int p) {
+    long long r = -1;
+    if (tgm1_call_hdr_only(5, (long long)p, 0LL, 0LL, 0LL, &r) < 0) return -1;
+    return (int)r;
+}
+
+int tb2_row(const unsigned char *b, int n, int index, int expected,
+            long long *off, long long *len, long long *count) {
+    unsigned char buf[TGM1_STACK_CAP];
+    long long *hdr = (long long *)buf;
+    int ptrs_ok = (b && off && len && count) ? 1 : 0;
+    int copy_n = 0;
+    int rc;
+    mm_fill(buf, (long)TGM1_HDR_SIZE, 0, (long)TGM1_HDR_SIZE);
+    if (ptrs_ok && n > 0) {
+        copy_n = n < 160 ? n : 160;
+        mm_copy(buf + TGM1_HDR_SIZE, (long)copy_n, b, (long)copy_n);
+    }
+    hdr[0] = 6LL;
+    hdr[1] = (long long)ptrs_ok;
+    hdr[2] = (long long)n;
+    hdr[3] = (long long)index;
+    hdr[4] = (long long)expected;
+    hdr[8] = (long long)copy_n;
+    rc = tapegate_m1_call(buf, (long)(TGM1_HDR_SIZE + copy_n));
+    if (rc == 0) {
+        *off = hdr[11];
+        *len = hdr[12];
+        *count = hdr[13];
+    }
+    return rc;
+}
+
+int tb2_zeros(const unsigned char *b, int n, int from, int to) {
+    unsigned char sbuf[TGM1_STACK_CAP];
+    unsigned char *buf = sbuf;
+    long long *hdr;
+    long span = 0L;
+    long total = (long)TGM1_HDR_SIZE;
+    int rc;
+    if (b && from >= 0 && to >= from && to <= n) {
+        span = (long)(to - from);
+        total = (long)TGM1_HDR_SIZE + span;
+        if (total > (long)TGM1_STACK_CAP) {
+            buf = (unsigned char *)mm_alloc((size_t)total);
+            if (!buf) return 1;
+        }
+        if (span > 0L) mm_copy(buf + TGM1_HDR_SIZE, span, b + from, span);
+    }
+    mm_fill(buf, (long)TGM1_HDR_SIZE, 0, (long)TGM1_HDR_SIZE);
+    hdr = (long long *)buf;
+    hdr[0] = 7LL;
+    hdr[1] = b ? 1LL : 0LL;
+    hdr[2] = (long long)n;
+    hdr[3] = (long long)from;
+    hdr[4] = (long long)to;
+    hdr[8] = (long long)span;
+    rc = tapegate_m1_call(buf, total);
+    if (buf != sbuf) mm_free(buf);
+    return rc;
+}
+
+int tb2_extra(int nsec, long long len, long long count) {
+    return tgm1_call_hdr_only(8, (long long)nsec, len, count, 0LL, 0);
+}
+
+int tb2_end(int p, int bytes) {
+    return tgm1_call_hdr_only(9, (long long)p, (long long)bytes, 0LL, 0LL, 0);
+}
+
+int tb2_name_byte(int c) {
+    return tgm1_call_hdr_only(10, (long long)c, 0LL, 0LL, 0LL, 0);
+}
+
+int tb2_name_empty(int names, long long size) {
+    return tgm1_call_hdr_only(11, (long long)names, size, 0LL, 0LL, 0);
+}
+
+int tb2_span(long long size, long long room) {
+    return tgm1_call_hdr_only(12, size, room, 0LL, 0LL, 0);
+}
+
+int tb2_quote(const char *p, int n, char *out, int cap) {
+    unsigned char sbuf[1024];
+    unsigned char *buf = sbuf;
+    long long *hdr;
+    long in_len = (p && n > 0) ? (long)n : 0L;
+    long out_off = tgm1_align8((long)TGM1_HDR_SIZE + in_len);
+    long out_cap = (out && cap > 0) ? (long)cap : 0L;
+    long total = out_off + out_cap;
+    int rc;
+    if (total > 1024L) {
+        buf = (unsigned char *)mm_alloc((size_t)total);
+        if (!buf) return 1;
+    }
+    mm_fill(buf, (long)TGM1_HDR_SIZE, 0, (long)TGM1_HDR_SIZE);
+    if (in_len > 0L) mm_copy(buf + TGM1_HDR_SIZE, in_len, p, in_len);
+    hdr = (long long *)buf;
+    hdr[0] = 13LL;
+    hdr[1] = p ? 1LL : 0LL;
+    hdr[2] = (long long)n;
+    hdr[3] = out ? 1LL : 0LL;
+    hdr[4] = (long long)cap;
+    hdr[8] = (long long)in_len;
+    hdr[9] = (long long)out_off;
+    hdr[10] = (long long)out_cap;
+    rc = tapegate_m1_call(buf, total);
+    if (rc == 0 && out && out_cap > 0L) {
+        long w = (long)hdr[15];
+        if (w >= 0L && w < out_cap) {
+            mm_copy(out, w + 1L, buf + out_off, w + 1L);
+        }
+    }
+    if (buf != sbuf) mm_free(buf);
+    return rc;
+}
+
+static int tgm1_leb(int op, const unsigned char *buf_in, int *pos, int end, unsigned long long *value) {
+    unsigned char buf[TGM1_STACK_CAP];
+    long long *hdr = (long long *)buf;
+    int ptrs_ok = (buf_in && pos && value) ? 1 : 0;
+    int pos0 = ptrs_ok ? *pos : 0;
+    int copy_n = 0;
+    int rc;
+    mm_fill(buf, (long)TGM1_HDR_SIZE, 0, (long)TGM1_HDR_SIZE);
+    if (ptrs_ok && pos0 >= 0 && pos0 < end) {
+        int rem = end - pos0;
+        copy_n = rem < 10 ? rem : 10;
+        mm_copy(buf + TGM1_HDR_SIZE, (long)copy_n, buf_in + pos0, (long)copy_n);
+    }
+    hdr[0] = (long long)op;
+    hdr[1] = (long long)ptrs_ok;
+    hdr[2] = (long long)pos0;
+    hdr[3] = (long long)end;
+    hdr[8] = (long long)copy_n;
+    rc = tapegate_m1_call(buf, (long)(TGM1_HDR_SIZE + copy_n));
+    if (rc == 0) {
+        *pos = (int)hdr[11];
+        *value = (unsigned long long)hdr[12];
+    }
+    return rc;
+}
+
+int tb2_uleb(const unsigned char *buf, int *pos, int end, unsigned long long *value) {
+    return tgm1_leb(14, buf, pos, end, value);
+}
+
+int tb2_sleb(const unsigned char *buf, int *pos, int end, unsigned long long *value) {
+    return tgm1_leb(15, buf, pos, end, value);
+}
+
+int tb2_pool_bad(int bad, int n, int expect, int maxpool) {
+    return tgm1_call_hdr_only(16, (long long)bad, (long long)n, (long long)expect, (long long)maxpool, 0);
+}
+
+int tb2_text(const unsigned char *b, int n, int minor, const int *off, const int *len, const int *cnt,
+             char **out, int *outn) {
+    int ptrs_ok = (b && off && len && cnt && out && outn) ? 1 : 0;
+    long in_len = 0L;
+    long scratch_len = 0L;
+    long out_cap = 0L;
+    int attempt = 0;
+    if (ptrs_ok && n >= 136 && minor == 2) {
+        in_len = 40L + (long)n;
+        if (cnt[0] >= 0 && cnt[0] <= 262144 && cnt[1] >= 0 && cnt[1] <= 262144) {
+            scratch_len = ((long)cnt[0] + (long)cnt[1] + 2L) * 8L;
+        }
+        out_cap = (long)n * 4L;
+        if (out_cap < 4096L) out_cap = 4096L;
+    }
+    while (attempt < 2) {
+        long scratch_off = tgm1_align8((long)TGM1_HDR_SIZE + in_len);
+        long out_off = tgm1_align8(scratch_off + scratch_len);
+        long total = out_off + out_cap;
+        unsigned char *buf = (unsigned char *)mm_alloc((size_t)total);
+        long long *hdr;
+        int rc;
+        if (!buf) return 1;
+        mm_fill(buf, (long)TGM1_HDR_SIZE, 0, (long)TGM1_HDR_SIZE);
+        if (in_len > 0L) {
+            int *meta = (int *)(buf + TGM1_HDR_SIZE);
+            meta[0] = off[0]; meta[1] = off[1]; meta[2] = off[2];
+            meta[3] = len[0]; meta[4] = len[1]; meta[5] = len[2];
+            meta[6] = cnt[0]; meta[7] = cnt[1]; meta[8] = cnt[2];
+            meta[9] = 0;
+            mm_copy(buf + TGM1_HDR_SIZE + 40L, (long)n, b, (long)n);
+        }
+        hdr = (long long *)buf;
+        hdr[0] = 17LL;
+        hdr[1] = (long long)ptrs_ok;
+        hdr[2] = (long long)n;
+        hdr[3] = (long long)minor;
+        hdr[4] = (long long)scratch_off;
+        hdr[5] = (long long)scratch_len;
+        hdr[8] = (long long)in_len;
+        hdr[9] = (long long)out_off;
+        hdr[10] = (long long)out_cap;
+        rc = tapegate_m1_call(buf, total);
+        if (rc == TGM1_NEED_MORE && attempt == 0) {
+            long need = (long)hdr[11];
+            mm_free(buf);
+            if (need <= out_cap || need > 33554433L) return 1;
+            out_cap = need;
+            attempt = attempt + 1;
+            continue;
+        }
+        if (rc == 0) {
+            long w = (long)hdr[15];
+            char *res = (char *)mm_alloc((size_t)(w + 1L));
+            if (!res) {
+                mm_free(buf);
+                return 1;
+            }
+            if (w > 0L) mm_copy(res, w, buf + out_off, w);
+            res[w] = 0;
+            *out = res;
+            *outn = (int)w;
+        }
+        mm_free(buf);
+        return rc;
+    }
+    return 1;
+}

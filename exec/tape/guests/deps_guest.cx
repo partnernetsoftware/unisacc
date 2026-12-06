@@ -1,0 +1,248 @@
+/* Zero-syscall pure dependency-file formatter tape guest for deps (deps.o, cx/driver/deps.cx).
+ * ABI tag in DATA: "DEPS1".
+ * Mode 4 binary argv[1]: unsigned long long bin_blk[2] = { buf_ptr, buf_len }.
+ * Zero host raw pointers: buf is a contiguous variable-length in/out buffer:
+ *   [0..31]  Header (8 x u32 LE):
+ *     [0]  magic    = 0x53504544U ("DEPS")
+ *     [4]  flags    = bit0: phony (0/1)
+ *     [8]  ntargets = number of target entries (host packs single target as ntargets=1, quoted=1)
+ *     [12] nsources = number of source entries
+ *     [16] nreads   = number of read entries
+ *     [20] in_len   = byte length of input payload starting at offset 32
+ *     [24] out_off  = byte offset of output region (>= 32 + in_len, <= buf_len)
+ *     [28] out_len  = written by guest: formatted byte length (or required length on rc=17)
+ *
+ *   Input payload at [32 .. 32 + in_len):
+ *     ntargets entries: u32 quoted, u32 slen (0xFFFFFFFFU = NULL), slen raw bytes
+ *     nsources entries: u32 slen (0xFFFFFFFFU = NULL), slen raw bytes
+ *     nreads   entries: u32 slen (0xFFFFFFFFU = NULL), slen raw bytes
+ *
+ *   Return codes:
+ *     0  = ok, formatted bytes written to [out_off .. out_off + out_len)
+ *     3  = dependency name too long
+ *     5  = bad dependency argument (e.g. NULL entry)
+ *     16 = bad request (truncated buffer, bad magic, argc < 2)
+ *     17 = output buffer too small (out_len holds exact required size)
+ */
+enum {
+    DEPG_HDR_SIZE    = 32,
+    DEPG_MAGIC       = 0x53504544U,
+    DEPG_NULL_LEN    = 0xFFFFFFFFU,
+    DEPG_BAD_REQUEST = 16,
+    DEPG_NEED_MORE   = 17
+};
+
+static unsigned int depg_rd32(const unsigned char *buf, unsigned long long off) {
+    return ((unsigned int)buf[off + 0ULL]) |
+           (((unsigned int)buf[off + 1ULL]) << 8) |
+           (((unsigned int)buf[off + 2ULL]) << 16) |
+           (((unsigned int)buf[off + 3ULL]) << 24);
+}
+
+static void depg_wr32(unsigned char *buf, unsigned long long off, unsigned int v) {
+    buf[off + 0ULL] = (unsigned char)(v & 255U);
+    buf[off + 1ULL] = (unsigned char)((v >> 8) & 255U);
+    buf[off + 2ULL] = (unsigned char)((v >> 16) & 255U);
+    buf[off + 3ULL] = (unsigned char)((v >> 24) & 255U);
+}
+
+typedef struct {
+    unsigned char *out;
+    unsigned long long cap;
+    unsigned long long len;
+    int overflow;
+} DepgOut;
+
+static void depg_emit_byte(DepgOut *o, unsigned char c) {
+    if (o->len < o->cap) {
+        o->out[o->len] = c;
+    } else {
+        o->overflow = 1;
+    }
+    o->len = o->len + 1ULL;
+}
+
+static void depg_emit_bytes(DepgOut *o, const unsigned char *p, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i = i + 1ULL) {
+        depg_emit_byte(o, p[i]);
+    }
+}
+
+static int depg_name(DepgOut *o, const unsigned char *name, unsigned int slen, int quote, long *col) {
+    unsigned char esc[1100];
+    const unsigned char *src;
+    long n;
+    long next;
+    unsigned int i;
+
+    if (slen == DEPG_NULL_LEN) return 5;
+    if (!quote) {
+        if ((unsigned long long)slen >= 2147483647ULL) return 3;
+        n = (long)slen;
+        src = name;
+    } else {
+        n = 0L;
+        for (i = 0U; i < slen; i = i + 1U) {
+            unsigned char c = name[i];
+            if (n >= 1090L) return 3;
+            if (c == (unsigned char)' ' || c == (unsigned char)'#') {
+                esc[n] = (unsigned char)'\\';
+                n = n + 1L;
+            }
+            if (c == (unsigned char)'$') {
+                esc[n] = (unsigned char)'$';
+                n = n + 1L;
+            }
+            esc[n] = c;
+            n = n + 1L;
+        }
+        src = esc;
+    }
+    if (*col) {
+        if (*col + n > 72L) next = 1L + n;
+        else next = *col + 1L + n;
+    } else {
+        next = n;
+    }
+    if (next > 2147483647L) return 3;
+
+    if (*col) {
+        if (*col + n > 72L) {
+            depg_emit_byte(o, (unsigned char)' ');
+            depg_emit_byte(o, (unsigned char)'\\');
+            depg_emit_byte(o, (unsigned char)'\n');
+            depg_emit_byte(o, (unsigned char)' ');
+        } else {
+            depg_emit_byte(o, (unsigned char)' ');
+        }
+    }
+    depg_emit_bytes(o, src, (unsigned long long)n);
+    *col = next;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *abi = "DEPS1";
+    const unsigned long long *bin_blk;
+    unsigned char *buf;
+    unsigned long long buf_len;
+    unsigned int magic, flags, ntargets, nsources, nreads, in_len, out_off;
+    unsigned long long in_end;
+    unsigned long long pos;
+    unsigned long long reads_pos;
+    unsigned int i;
+    long col;
+    int rc;
+    DepgOut out;
+
+    if (abi[0] != 'D' || argc < 2 || !argv[1]) return DEPG_BAD_REQUEST;
+    bin_blk = (const unsigned long long *)argv[1];
+    buf = (unsigned char *)bin_blk[0];
+    buf_len = bin_blk[1];
+    if (!buf || buf_len < (unsigned long long)DEPG_HDR_SIZE) return DEPG_BAD_REQUEST;
+
+    magic    = depg_rd32(buf, 0ULL);
+    flags    = depg_rd32(buf, 4ULL);
+    ntargets = depg_rd32(buf, 8ULL);
+    nsources = depg_rd32(buf, 12ULL);
+    nreads   = depg_rd32(buf, 16ULL);
+    in_len   = depg_rd32(buf, 20ULL);
+    out_off  = depg_rd32(buf, 24ULL);
+
+    if (magic != DEPG_MAGIC) return DEPG_BAD_REQUEST;
+    in_end = (unsigned long long)DEPG_HDR_SIZE + (unsigned long long)in_len;
+    if (in_end > buf_len || (unsigned long long)out_off < in_end || (unsigned long long)out_off > buf_len) {
+        return DEPG_BAD_REQUEST;
+    }
+
+    out.out = buf + out_off;
+    out.cap = buf_len - (unsigned long long)out_off;
+    out.len = 0ULL;
+    out.overflow = 0;
+
+    pos = (unsigned long long)DEPG_HDR_SIZE;
+    col = 0L;
+
+    /* 1. Targets */
+    for (i = 0U; i < ntargets; i = i + 1U) {
+        unsigned int quoted;
+        unsigned int slen;
+        const unsigned char *s = 0;
+        if (pos + 8ULL > in_end) return DEPG_BAD_REQUEST;
+        quoted = depg_rd32(buf, pos);
+        slen   = depg_rd32(buf, pos + 4ULL);
+        pos = pos + 8ULL;
+        if (slen != DEPG_NULL_LEN) {
+            if (pos + (unsigned long long)slen > in_end) return DEPG_BAD_REQUEST;
+            s = buf + pos;
+            pos = pos + (unsigned long long)slen;
+        }
+        rc = depg_name(&out, s, slen, quoted ? 1 : 0, &col);
+        if (rc) return rc;
+    }
+
+    if (col >= 2147483647L) return 3;
+    depg_emit_byte(&out, (unsigned char)':');
+    col = col + 1L;
+
+    /* 2. Sources */
+    for (i = 0U; i < nsources; i = i + 1U) {
+        unsigned int slen;
+        const unsigned char *s = 0;
+        if (pos + 4ULL > in_end) return DEPG_BAD_REQUEST;
+        slen = depg_rd32(buf, pos);
+        pos = pos + 4ULL;
+        if (slen != DEPG_NULL_LEN) {
+            if (pos + (unsigned long long)slen > in_end) return DEPG_BAD_REQUEST;
+            s = buf + pos;
+            pos = pos + (unsigned long long)slen;
+        }
+        rc = depg_name(&out, s, slen, 1, &col);
+        if (rc) return rc;
+    }
+
+    /* 3. Reads */
+    reads_pos = pos;
+    for (i = 0U; i < nreads; i = i + 1U) {
+        unsigned int slen;
+        const unsigned char *s = 0;
+        if (pos + 4ULL > in_end) return DEPG_BAD_REQUEST;
+        slen = depg_rd32(buf, pos);
+        pos = pos + 4ULL;
+        if (slen != DEPG_NULL_LEN) {
+            if (pos + (unsigned long long)slen > in_end) return DEPG_BAD_REQUEST;
+            s = buf + pos;
+            pos = pos + (unsigned long long)slen;
+        }
+        rc = depg_name(&out, s, slen, 1, &col);
+        if (rc) return rc;
+    }
+
+    depg_emit_byte(&out, (unsigned char)'\n');
+
+    /* 4. Phony targets (-MP) */
+    if (flags & 1U) {
+        pos = reads_pos;
+        for (i = 0U; i < nreads; i = i + 1U) {
+            unsigned int slen;
+            const unsigned char *s = 0;
+            slen = depg_rd32(buf, pos);
+            pos = pos + 4ULL;
+            if (slen != DEPG_NULL_LEN) {
+                s = buf + pos;
+                pos = pos + (unsigned long long)slen;
+            }
+            col = 0L;
+            rc = depg_name(&out, s, slen, 1, &col);
+            if (rc) return rc;
+            depg_emit_byte(&out, (unsigned char)':');
+            depg_emit_byte(&out, (unsigned char)'\n');
+        }
+    }
+
+    if (out.len > 0xFFFFFFFFULL) return 3;
+    depg_wr32(buf, 28ULL, (unsigned int)out.len);
+    if (out.overflow) return DEPG_NEED_MORE;
+    return 0;
+}
