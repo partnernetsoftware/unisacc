@@ -121,6 +121,25 @@ static int cslc_rd(char *path, char *buf, int cap) {
     return tot;
 }
 
+static int cslc_real(const char *path, char *out, int cap) {
+    struct stat st;
+    static const char hex[] = "0123456789abcdef";
+    unsigned long long dev, ino;
+    int i, p = 0;
+    if (!path || !out || cap < 36) return 0;
+    if (stat(path, &st) != 0) return 0;
+    dev = (unsigned long long)st.st_dev;
+    ino = (unsigned long long)st.st_ino;
+    if (dev == 0ULL && ino == 0ULL) return 0;
+    out[p++] = 'I';
+    out[p++] = ':';
+    for (i = 60; i >= 0; i -= 4) out[p++] = hex[(dev >> i) & 0xFULL];
+    out[p++] = ':';
+    for (i = 60; i >= 0; i -= 4) out[p++] = hex[(ino >> i) & 0xFULL];
+    out[p] = 0;
+    return p;
+}
+
 static int cslc_wr(char *path, char *buf, int n) {
     int fd;
     int off = 0;
@@ -280,7 +299,7 @@ static int cslc_handle_cxmod(long long *hdr, unsigned char *buf, unsigned long l
         hdr[8] = 0LL;
         return 0;
     }
-    cxm_bind_real(0);
+    cxm_bind_real(cslc_real);
     cxm_set_on(0);
     cxm_set_funit(funit);
 
