@@ -65,6 +65,11 @@ static void cxm_digest(char *p, int n, char *hex) { cxm_shai(p, n, hex); }
 
 static int cxm_wantplan; static int cxm_wantif;
 static char cxm_src[CXM_SRCMAX + 1]; static int cxm_nsrc;
+#define CXM_CACHE_CAP (4 * 1024 * 1024)
+static char cxm_cache[CXM_CACHE_CAP];
+static int cxm_ncache;
+static int cxm_coff[CXM_MAXU];
+static int cxm_clen[CXM_MAXU];
 static char cxm_cmp[CXM_IFMAX + 1];
 static char cxm_out[CXM_IFMAX + 1]; static int cxm_nout;
 static char cxm_msg[2048]; static int cxm_nmsg;
@@ -376,24 +381,9 @@ int cxm_flag(char *a) {
     return 0;
 }
 
-/* read unit u into cxm_src and clean it in place: each splice becomes \001 + its newline, comments become blanks
-   (their newlines kept), a shebang line is blanked; strings and character constants are kept as they are */
-int cxm_load(char *path, int u) {
-    int n; int i; int q; char *s;
-    n = cxm_rd(path, cxm_src, CXM_SRCMAX);
-    if (n == 0 - 2) { cxm_start(u, 1); cxm_m("source too large for the module scan"); return cxm_fail(); }
-    if (n == -3) return 1;
-    if (n < 0) return 0 - 1;
-    cxm_nsrc = n; s = cxm_src; s[n] = 0;
-    i = 0;
-    /* Match E2 P0S: only a complete UTF-8 BOM at physical source start. */
-    if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
-    if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') {
-        long nl = cxm_i_ch(s + i, '\n', (long)(n - i));
-        int cnt = (nl >= 0) ? (int)nl : (n - i);
-        cxm_i_st(s + i, ' ', (long)cnt);
-        i = i + cnt;
-    }
+/* strip splices and comments in place in cxm_src[start..cxm_nsrc) */
+static void cxm_strip_from(int start) {
+    int n = cxm_nsrc; int i = start; int q; char *s = cxm_src;
     while (i < n) {
         if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\n') { s[i] = 1; i = i + 2; continue; }
         if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
@@ -424,6 +414,43 @@ int cxm_load(char *path, int u) {
         }
         i = i + 1;
     }
+}
+/* fast load for Phase 1 BFS: read + strip UTF-8 BOM and shebang only, no full comment stripping */
+static int cxm_load_fast(char *path, int u) {
+    int n; int i; char *s;
+    n = cxm_rd(path, cxm_src, CXM_SRCMAX);
+    if (n == 0 - 2) { cxm_start(u, 1); cxm_m("source too large for the module scan"); return cxm_fail(); }
+    if (n == -3) return 1;
+    if (n < 0) return 0 - 1;
+    cxm_nsrc = n; s = cxm_src; s[n] = 0;
+    i = 0;
+    if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
+    if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') {
+        long nl = cxm_i_ch(s + i, '\n', (long)(n - i));
+        int cnt = (nl >= 0) ? (int)nl : (n - i);
+        cxm_i_st(s + i, ' ', (long)cnt);
+    }
+    return 0;
+}
+/* read unit u into cxm_src and clean it in place: each splice becomes \001 + its newline, comments become blanks
+   (their newlines kept), a shebang line is blanked; strings and character constants are kept as they are */
+int cxm_load(char *path, int u) {
+    int n; int i; char *s;
+    n = cxm_rd(path, cxm_src, CXM_SRCMAX);
+    if (n == 0 - 2) { cxm_start(u, 1); cxm_m("source too large for the module scan"); return cxm_fail(); }
+    if (n == -3) return 1;
+    if (n < 0) return 0 - 1;
+    cxm_nsrc = n; s = cxm_src; s[n] = 0;
+    i = 0;
+    /* Match E2 P0S: only a complete UTF-8 BOM at physical source start. */
+    if (n >= 3 && (s[0] & 255) == 239 && (s[1] & 255) == 187 && (s[2] & 255) == 191) { s[0] = ' '; s[1] = ' '; s[2] = ' '; i = 3; }
+    if (i + 1 < n && s[i] == '#' && s[i + 1] == '!') {
+        long nl = cxm_i_ch(s + i, '\n', (long)(n - i));
+        int cnt = (nl >= 0) ? (int)nl : (n - i);
+        cxm_i_st(s + i, ' ', (long)cnt);
+        i = i + cnt;
+    }
+    cxm_strip_from(i);
     return 0;
 }
 /* one token of s[i..e): an identifier or number, a string or character constant, or one punctuator; whitespace
@@ -1446,7 +1473,7 @@ static int cxf_unit(int u) {
 int cxm_directive(int u, int mode, int i, int line, int *cond, int seen, int *endp) {
     char *s; int e; int a; int b; int wb; int we; int k;
     s = cxm_src; e = i;
-    while (e < cxm_nsrc && !(s[e] == '\n' && (e == 0 || s[e - 1] != 1))) e = e + 1;
+    while (e < cxm_nsrc && !(s[e] == '\n' && (e == 0 || (s[e - 1] != 1 && s[e - 1] != '\\')))) e = e + 1;
     *endp = e;
     b = cxm_id(s, i + 1, e, &a);
     if (cxm_eqn(s + a, b - a, "if") || cxm_eqn(s + a, b - a, "ifdef") || cxm_eqn(s + a, b - a, "ifndef")) *cond = *cond + 1;
@@ -1571,22 +1598,106 @@ int cxm_scan(int u, int mode) {
             while (i < n && s[i] != '\n' && (cxm_cht[(unsigned char)s[i]] & 2)) i = i + 1;
             if (i >= n) break;
             if (s[i] == '\n') { line = line + 1; i = i + 1; continue; }
+            if (s[i] == '/' && i + 1 < n && s[i + 1] == '/') {
+                long nl = cxm_i_ch(s + i, '\n', (long)(n - i));
+                if (nl < 0) { i = n; break; }
+                i = i + (int)nl + 1;
+                line = line + 1;
+                continue;
+            }
+            if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
+                i = i + 2;
+                while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) {
+                    if (s[i] == '\n') line = line + 1;
+                    i = i + 1;
+                }
+                if (i + 1 < n) i = i + 2;
+                continue;
+            }
             if (s[i] == '#') {
                 if (cxm_directive(u, mode, i, line, &cond, seen, &e)) return 1;
+                { int k = i; while (k < e) { if (s[k] == '\n') line = line + 1; k = k + 1; } }
                 i = e;
-                if (cxm_safe || cxm_nown > 0) { bol = 0; break; }
+                if (cxm_safe || cxm_nown > 0) {
+                    cxm_strip_from(0);
+                    bol = 0;
+                    break;
+                }
                 continue;
             }
             seen = 1;
             {
-                long nl = cxm_i_ch(s + i, '\n', n - i);
-                if (nl < 0) { i = n; break; }
-                i = i + (int)nl + 1;
-                line = line + 1;
+                long nl = cxm_i_ch(s + i, '\n', (long)(n - i));
+                int le = (nl >= 0) ? (i + (int)nl) : n;
+                long sl = cxm_i_ch(s + i, '/', (long)(le - i));
+                if (sl < 0) {
+                    i = (nl >= 0) ? (le + 1) : n;
+                    if (nl >= 0) line = line + 1;
+                } else {
+                    while (i < le) {
+                        if (s[i] == '"' || s[i] == 39) {
+                            q = s[i]; i = i + 1;
+                            while (i < le && s[i] != q) { if (s[i] == '\\' && i + 1 < le) i = i + 1; i = i + 1; }
+                            if (i < le && s[i] == q) i = i + 1;
+                            continue;
+                        }
+                        if (s[i] == '/' && i + 1 < le && s[i + 1] == '/') { i = le; break; }
+                        if (s[i] == '/' && i + 1 < le && s[i + 1] == '*') {
+                            i = i + 2;
+                            while (i < n && !(s[i] == '*' && i + 1 < n && s[i + 1] == '/')) {
+                                if (s[i] == '\n') line = line + 1;
+                                i = i + 1;
+                            }
+                            if (i + 1 < n) i = i + 2;
+                            if (i > le) {
+                                nl = cxm_i_ch(s + i, '\n', (long)(n - i));
+                                le = (nl >= 0) ? (i + (int)nl) : n;
+                            }
+                            continue;
+                        }
+                        i = i + 1;
+                    }
+                    if (i < n && s[i] == '\n') { line = line + 1; i = i + 1; }
+                }
             }
         }
     }
     while (i < n) {
+        if (depth > 0) {
+            while (i < n && depth > 0) {
+                unsigned char c = (unsigned char)s[i];
+                if (c == '\n') { line = line + 1; bol = 1; i = i + 1; continue; }
+                if (bol) {
+                    if (c <= 32) { i = i + 1; continue; }
+                    if (c == '#') {
+                        if (cxm_directive(u, mode, i, line, &cond, seen, &e)) return 1;
+                        if (cond > 0) icond = 1;
+                        i = e;
+                        continue;
+                    }
+                    bol = 0;
+                }
+                if (c == '"' || c == 39) {
+                    q = c; i = i + 1;
+                    while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\') i = i + 1; i = i + 1; }
+                    if (i < n && s[i] == q) i = i + 1;
+                    continue;
+                }
+                if (c == '{' || c == '(' || c == '[') { depth = depth + 1; i = i + 1; continue; }
+                if (c == '}' || c == ')' || c == ']') {
+                    depth = depth - 1;
+                    if (depth == 0 && c == '}' && body >= 0) {
+                        if (cxm_nitem >= CXM_ITEMS) { cxm_start(u, line); cxm_m("too many file-scope items for the module scan"); return cxm_fail(); }
+                        cxm_ib[cxm_nitem] = ib; cxm_ie[cxm_nitem] = i + 1; cxm_ibody[cxm_nitem] = body; cxm_iline[cxm_nitem] = iline;
+                        cxm_icond[cxm_nitem] = icond; cxm_nitem = cxm_nitem + 1; ib = 0 - 1; last = '}'; i = i + 1; break;
+                    }
+                    last = c; i = i + 1;
+                    continue;
+                }
+                i = i + 1;
+            }
+            continue;
+        }
         if (s[i] == '\n') { line = line + 1; bol = 1; i = i + 1; continue; }
         if (cxm_cht[(unsigned char)s[i]] & 2) { i = i + 1; continue; }
         if (bol && s[i] == '#') {
@@ -2366,19 +2477,53 @@ int cxm_checkcalls(void) {
     cxm_nloc = 0; cxm_badcalls = 0;
     u = 0;
     while (u < cxm_n) {
-        int r; int k;
+        int r; int i; int n; char *s;
         if (!cxm_iscx[u] || cxm_hasinc_u[u]) { u = u + 1; continue; }
         cxm_nloc = 0;
-        r = cxm_load(cxm_arg[u], u);
-        if (r > 0) return 1;
-        if (r < 0) { u = u + 1; continue; }
-        cxm_unitinc = 0;
-        if (cxm_scan(u, 2)) return 1;
-        k = 0;
-        while (k < cxm_nitem) {
-            if (cxm_scanreg(u, cxm_src, cxm_ib[k], cxm_ie[k], cxm_iline[k])) return 1;
-            k = k + 1;
+        if (cxm_coff[u] >= 0) {
+            n = cxm_clen[u];
+            cxm_i_cp(cxm_src, cxm_cache + cxm_coff[u], (long)n);
+            cxm_src[n] = 0;
+            cxm_nsrc = n;
+        } else {
+            r = cxm_load(cxm_arg[u], u);
+            if (r > 0) return 1;
+            if (r < 0) { u = u + 1; continue; }
         }
+        cxm_unitinc = 0;
+        cxm_nmac = 0;
+        s = cxm_src; n = cxm_nsrc; i = 0;
+        while (i < n) {
+            long hp = cxm_i_ch(s + i, '#', (long)(n - i));
+            int p; int q;
+            if (hp < 0) break;
+            p = i + (int)hp;
+            q = p - 1;
+            while (q >= 0 && (s[q] == ' ' || s[q] == '\t')) q = q - 1;
+            if (q < 0 || (s[q] == '\n' && (q == 0 || s[q - 1] != 1))) {
+                int e = p; int a; int b; int wb; int we; int k;
+                while (e < n && !(s[e] == '\n' && (e == 0 || s[e - 1] != 1))) e = e + 1;
+                b = cxm_id(s, p + 1, e, &a);
+                if (cxm_eqn(s + a, b - a, "define")) {
+                    we = cxm_id(s, b, e, &wb);
+                    if (we > wb && cxm_nmac < CXM_MACROS) { cxm_cpyn(cxm_mac[cxm_nmac], s + wb, we - wb, CXM_SYMW); cxm_nmac = cxm_nmac + 1; }
+                }
+                k = p;
+                while (k < e) {
+                    if (s[k] == '\n') { k = k + 1; continue; }
+                    {
+                        long nl = cxm_i_ch(s + k, '\n', (long)(e - k));
+                        int cnt = (nl >= 0) ? (int)nl : (e - k);
+                        if (cnt > 0) cxm_i_st(s + k, ' ', (long)cnt);
+                        k = k + cnt;
+                    }
+                }
+                i = e;
+            } else {
+                i = p + 1;
+            }
+        }
+        if (cxm_scanreg(u, cxm_src, 0, cxm_nsrc, 1)) return 1;
         u = u + 1;
     }
     return cxm_badcalls;
@@ -2388,7 +2533,7 @@ int cxm_checkcalls(void) {
 static int cxm_plan_inner(char **paths, int n) {
     int u; int k; int t; int v; int r; int direct;
     cxm_cht_init();
-    cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0;
+    cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0; cxm_ncache = 0;
     cxm_rootn = n;
     u = 0;
     while (u < n) {
@@ -2402,10 +2547,10 @@ static int cxm_plan_inner(char **paths, int n) {
     cxm_n = n;
     u = 0;
     while (u < cxm_n) {                              /* breadth-first: the list grows while it is walked */
-        cxm_full[u][0] = 0; cxm_typ[u][0] = 0; cxm_ninc[u] = 0; cxm_color[u] = 0; cxm_bodysrc[u][0] = 0; cxm_hasinc_u[u] = 0;
+        cxm_full[u][0] = 0; cxm_typ[u][0] = 0; cxm_ninc[u] = 0; cxm_color[u] = 0; cxm_bodysrc[u][0] = 0; cxm_hasinc_u[u] = 0; cxm_coff[u] = 0 - 1; cxm_clen[u] = 0;
         k = 0; while (k < CXM_MAXU) { cxm_reach[u][k] = 0; k = k + 1; }
         if (cxm_iscx[u]) {
-            r = cxm_load(cxm_arg[u], u);
+            r = cxm_load_fast(cxm_arg[u], u);
             if (r > 0) { cxm_on = 0; return 1; }
             if (r == 0 && cxm_scan(u, 0)) { cxm_on = 0; return 1; }
         }
@@ -2435,8 +2580,22 @@ static int cxm_plan_inner(char **paths, int n) {
             r = cxm_load(cxm_arg[u], u);
             if (r > 0) { cxm_on = 0; return 1; }
             if (r < 0) { u = u + 1; continue; }      /* a missing command-line source: the driver names it */
-            cxm_srcsha(u);
-            if (cxm_scan(u, 1) || cxm_project(u, cxm_lib[u])) { cxm_on = 0; return 1; }
+            {
+                int saved_nc = cxm_ncache;
+                if (cxm_ncache + cxm_nsrc <= CXM_CACHE_CAP) {
+                    cxm_coff[u] = cxm_ncache;
+                    cxm_clen[u] = cxm_nsrc;
+                    cxm_i_cp(cxm_cache + cxm_ncache, cxm_src, (long)cxm_nsrc);
+                    cxm_ncache = cxm_ncache + cxm_nsrc;
+                }
+                cxm_srcsha(u);
+                if (cxm_scan(u, 1) || cxm_project(u, cxm_lib[u])) { cxm_on = 0; return 1; }
+                if (cxm_hasinc_u[u] && cxm_coff[u] >= 0) {
+                    cxm_ncache = saved_nc;
+                    cxm_coff[u] = 0 - 1;
+                    cxm_clen[u] = 0;
+                }
+            }
         }
         u = u + 1;
     }
