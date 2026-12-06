@@ -1647,7 +1647,7 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
     int nkeys = 3;
     cx_fmt(keys[0], sizeof keys[0], "tape/lnx-x86_64/manifest.tsv");
     cx_fmt(keys[1], sizeof keys[1], "tape/lnx-x86_64/tapemode.so");
-    cx_fmt(keys[2], sizeof keys[2], "tape/lnx-x86_64/m53.tapeslice");
+    cx_fmt(keys[2], sizeof keys[2], "tape/common/m53.tapeslice");
     cx_fmt(want_sha[0], sizeof want_sha[0], "%s", want_mf_sha); want_len[0] = want_mf_len;
     cx_fmt(want_sha[1], sizeof want_sha[1], "%s", want_so_sha); want_len[1] = want_so_len;
     cx_fmt(want_sha[2], sizeof want_sha[2], "%s", want_m53_sha); want_len[2] = want_m53_len;
@@ -1656,7 +1656,7 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         if (!tgt || !u || strcmp(tgt, "lnx/x86_64") != 0 || strcmp(u, "m53") == 0) continue;
         if (nkeys >= CC_TAPE_MAX) { free(b); die("REFUSE too many cf_tu tape units", u); }
         char up[4400];
-        if (cx_fmt(keys[nkeys], sizeof keys[nkeys], "tape/lnx-x86_64/%s.tapeslice", u) ||
+        if (cx_fmt(keys[nkeys], sizeof keys[nkeys], "tape/common/%s.tapeslice", u) ||
             cx_fmt(up, sizeof up, "%s/%s.tapeslice", tdir, u) ||
             cc_file_sha_len(up, want_sha[nkeys], &want_len[nkeys])) {
             free(b);
@@ -1675,9 +1675,9 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         for (int ti = 0; ti < cf_tu_count(); ti++) {
             const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
             if (!tgt || !u || strcmp(tgt, pt_targets[pi]) != 0) continue;
-            if (nkeys >= CC_TAPE_MAX) { free(b); die("REFUSE too many cf_tu tape units", u); }
-            char up[4400], row[256];
-            if (cx_fmt(keys[nkeys], sizeof keys[nkeys], "tape/%s/%s.tapeslice", pt_slugs[pi], u) ||
+            char up[4400], row[256], ckey[128], u_sha[65];
+            long u_len = 0;
+            if (cx_fmt(ckey, sizeof ckey, "tape/common/%s.tapeslice", u) ||
                 cx_fmt(up, sizeof up, "%s/../%s/%s.tapeslice", tdir, pt_slugs[pi], u)) {
                 free(b);
                 die("REFUSE routed portable guest path", u);
@@ -1688,16 +1688,31 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
                     die("REFUSE routed portable guest path", u);
                 }
             }
-            if (cc_file_sha_len(up, want_sha[nkeys], &want_len[nkeys]) ||
-                cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%ld\n", u, want_sha[nkeys], want_len[nkeys])) {
+            if (cc_file_sha_len(up, u_sha, &u_len) ||
+                cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%ld\n", u, u_sha, u_len)) {
                 free(b);
                 die("REFUSE routed portable guest missing", u);
+            }
+            int ex = -1;
+            for (int k = 2; k < nkeys; k++) {
+                if (strcmp(keys[k], ckey) == 0) { ex = k; break; }
+            }
+            if (ex >= 0) {
+                if (u_len != want_len[ex] || strcmp(u_sha, want_sha[ex]) != 0) {
+                    free(b);
+                    die("REFUSE portable guest slice sha/len mismatch vs common", u);
+                }
+            } else {
+                if (nkeys >= CC_TAPE_MAX) { free(b); die("REFUSE too many cf_tu tape units", u); }
+                cx_fmt(keys[nkeys], sizeof keys[nkeys], "%s", ckey);
+                cx_fmt(want_sha[nkeys], sizeof want_sha[nkeys], "%s", u_sha);
+                want_len[nkeys] = u_len;
+                nkeys++;
             }
             size_t rl = strlen(row);
             if (pt_pos + rl >= sizeof pt_mf) { free(b); die("REFUSE portable manifest overflow", u); }
             mm_copy(pt_mf + pt_pos, (long)(sizeof pt_mf - pt_pos), row, (long)rl);
             pt_pos += rl;
-            nkeys++;
         }
         pt_mf[pt_pos] = 0;
         if (sy_sha256_hex(pt_mf, (long)pt_pos, want_sha[mf_slot])) { free(b); die("REFUSE portable manifest hash", pkg_path); }
@@ -1726,7 +1741,8 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         const unsigned char *kptr = pslice + pos;
         const unsigned char *dptr = pslice + pos + (long)klen;
         pos += (long)klen + (long)dlen;
-        if ((klen > 16 && !memcmp(kptr, "tape/lnx-x86_64/", 16)) ||
+        if ((klen > 12 && !memcmp(kptr, "tape/common/", 12)) ||
+            (klen > 16 && !memcmp(kptr, "tape/lnx-x86_64/", 16)) ||
             (klen > 15 && !memcmp(kptr, "tape/lnx-arm64/", 15)) ||
             (klen > 16 && !memcmp(kptr, "tape/osx-x86_64/", 16)) ||
             (klen > 15 && !memcmp(kptr, "tape/osx-arm64/", 15)) ||
@@ -1856,14 +1872,22 @@ static void cc_verify_final_pack(const char *root, const char *snap, const char 
     (void)sy_unlink(e1_out);
     if (bad) die_rc(bad_rc, "REFUSE final APE stream e3 post-pack check failed", final_ape);
     {
-        int nx = cf_tu_count_for("lnx/x86_64");
-        int total_rec = 2 + nx;
+        char uniq[64][64];
+        int nuniq = 1;
+        cx_fmt(uniq[0], sizeof uniq[0], "m53");
+        for (int ti = 0; ti < cf_tu_count(); ti++) {
+            const char *u = cf_tu_unit(ti);
+            int seen = 0;
+            if (!u) continue;
+            for (int k = 0; k < nuniq; k++) if (strcmp(uniq[k], u) == 0) { seen = 1; break; }
+            if (!seen && nuniq < 64) cx_fmt(uniq[nuniq++], sizeof uniq[0], "%s", u);
+        }
+        int total_rec = 2 + nuniq;
         static const char *const pt_tgts[5] = {
             "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
         };
         for (int pi = 0; pi < 5; pi++) {
-            int np = cf_tu_count_for(pt_tgts[pi]);
-            if (np > 0) total_rec += 1 + np;
+            if (cf_tu_count_for(pt_tgts[pi]) > 0) total_rec += 1;
         }
         sy_printf("POST_PACK_TAPE_VERIFY\tape=%s\tp4_records=%d\tstream_e3=OK\n", final_ape, total_rec);
     }
