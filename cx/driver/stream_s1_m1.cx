@@ -1401,7 +1401,8 @@ static int tape_rt_ensure_arena(TapeRuntime *rt, long memlimit, long ibitmap_cap
 }
 
 static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
-                              const unsigned char *data, long length) {
+                              const unsigned char *data, long length,
+                              unsigned char *out_data) {
     TapeRuntime *rt = &g_tape_rt;
     unsigned long long data_aligned, copy_n, in_off, in_end, argv_at, argbuf_off, memlimit, ibitmap_cap;
     unsigned char *mem, *ibm;
@@ -1538,6 +1539,9 @@ static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
         tape_emit_refuse(sp->refuse_tag, why ? why : "embed-vm-fault", det);
         return -2L;
     }
+    if (out_data && copy_n > 0ULL) {
+        (void)mm_copy(out_data, (long)copy_n, mem + in_off, (long)copy_n);
+    }
     return ret;
 }
 
@@ -1562,8 +1566,9 @@ void tape_unit_m53_stats(long *calls_out, long *slice_load_ns_out,
 }
 
 /* Shared unit-agnostic entry point for any embedded tape unit (m53, packmodel, batch 1+). */
-long tape_unit_call_bytes(TapeUnitState *u, const TapeUnitSpec *sp,
-                          const unsigned char *data, long length) {
+static long tape_unit_call_bytes_core(TapeUnitState *u, const TapeUnitSpec *sp,
+                                      const unsigned char *data, long length,
+                                      unsigned char *out_data) {
     const char *env_s1 = sy_env("UNISACC_M53_S1");
     const char *env_so = sy_env("UNISACC_M53_S1_SO");
     char selfp[4096];
@@ -1608,7 +1613,7 @@ long tape_unit_call_bytes(TapeUnitState *u, const TapeUnitSpec *sp,
         u->rt_gen == g_tape_rt.gen && u->slice &&
         sy_stat(cpath, &st) == 0 && st.kind == 'f' &&
         tape_rt_stat_hit(&g_tape_rt, cpath, &st)) {
-        ret = tape_unit_vm_exec(u, sp, data, length);
+        ret = tape_unit_vm_exec(u, sp, data, length, out_data);
     } else {
         if (tape_rt_ensure(u, sp, cpath, &fd, &st) != 0 ||
             tape_unit_ensure_slice(u, sp, cpath, &fd) != 0) {
@@ -1617,7 +1622,7 @@ long tape_unit_call_bytes(TapeUnitState *u, const TapeUnitSpec *sp,
             return -2L;
         }
         if (fd >= 0) sy_close(fd);
-        ret = tape_unit_vm_exec(u, sp, data, length);
+        ret = tape_unit_vm_exec(u, sp, data, length, out_data);
     }
 
     dt = tape_mono_ns() - t0;
@@ -1627,6 +1632,16 @@ long tape_unit_call_bytes(TapeUnitState *u, const TapeUnitSpec *sp,
     u->busy = 0;
     g_tape_rt.busy = 0;
     return ret;
+}
+
+long tape_unit_call_bytes(TapeUnitState *u, const TapeUnitSpec *sp,
+                          const unsigned char *data, long length) {
+    return tape_unit_call_bytes_core(u, sp, data, length, 0);
+}
+
+long tape_unit_call_bytes_inout(TapeUnitState *u, const TapeUnitSpec *sp,
+                                unsigned char *data, long length) {
+    return tape_unit_call_bytes_core(u, sp, data, length, data);
 }
 
 int cxsa_valid_s1(const unsigned char *data, long length) {

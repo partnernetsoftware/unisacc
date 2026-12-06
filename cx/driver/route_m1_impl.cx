@@ -1,7 +1,21 @@
 #pragma unisa module route_m1_impl
 #pragma unisa use driver.stream_s1_m1
+#pragma unisa use mem.bytes
 /* Authoritative S3 embedded-tape host wrapper for route.o (cx/driver/route.cx).
- * Zero native fallback: carrier or VM failure refuses -2 with ROUTE_M1_REFUSE. */
+ * Zero native fallback: carrier or VM failure refuses -2 with ROUTE_M1_REFUSE.
+ * Zero host raw pointers: uses a contiguous 2048-byte in/out value buffer. */
+
+enum {
+    RTM1_BUF_SIZE = 2048,
+    RTM1_S0_OFF = 256,
+    RTM1_S1_OFF = 512,
+    RTM1_S2_OFF = 768,
+    RTM1_S3_OFF = 1024,
+    RTM1_STR_CAP = 256,
+    RTM1_OUT_ROUTE_OFF = 1280,
+    RTM1_OUT_WHY_OFF = 1664,
+    RTM1_OUT_CAP = 384
+};
 
 typedef struct {
     int mode;
@@ -45,12 +59,51 @@ static const TapeUnitSpec *route_m1_spec(void) {
     return &route_m1_sp;
 }
 
-static int route_m1_call(const unsigned long long block[16]) {
+static int route_m1_call(unsigned char *buf) {
     const TapeUnitSpec *sp = route_m1_spec();
     long r;
     if (!sp) return -2;
-    r = tape_unit_call_bytes(&route_m1_unit, sp, (const unsigned char *)block, 128L);
+    r = tape_unit_call_bytes_inout(&route_m1_unit, sp, buf, (long)RTM1_BUF_SIZE);
     return r < 0L ? -2 : (int)r;
+}
+
+static void route_m1_put_str(unsigned char *buf, long off, long cap, const char *s) {
+    long i = 0L;
+    if (!s || cap <= 0L) return;
+    while (s[i] && i + 1L < cap) {
+        buf[off + i] = (unsigned char)s[i];
+        i++;
+    }
+    buf[off + i] = 0;
+}
+
+static void route_m1_put_outpath(unsigned char *buf, long off, long cap, const char *s) {
+    long n = 0L;
+    if (!s || cap <= 0L) return;
+    while (s[n]) n++;
+    if (n < cap) {
+        long i = 0L;
+        while (i < n) { buf[off + i] = (unsigned char)s[i]; i++; }
+        buf[off + n] = 0;
+        return;
+    }
+    /* Preserve >2 length and trailing 2 bytes (".s" check) for very long output paths. */
+    buf[off + 0] = (unsigned char)'x';
+    buf[off + 1] = (unsigned char)s[n - 2];
+    buf[off + 2] = (unsigned char)s[n - 1];
+    buf[off + 3] = 0;
+}
+
+static void route_m1_get_str(char *dst, long cap, const unsigned char *buf, long off, long srccap) {
+    long i = 0L;
+    long lim;
+    if (!dst || cap <= 0L) return;
+    lim = cap < srccap ? cap : srccap;
+    while (i + 1L < lim && buf[off + i]) {
+        dst[i] = (char)buf[off + i];
+        i++;
+    }
+    dst[i] = 0;
 }
 
 int route_m1_object(int mode, int sawc, int sawS, int funit,
@@ -58,68 +111,141 @@ int route_m1_object(int mode, int sawc, int sawS, int funit,
                     int *mode_out, int *need_default_name,
                     int *obj_out, int *asm_out,
                     char *why, long whycap) {
-    unsigned long long block[16];
-    block[0] = 0ULL;
-    block[1] = (unsigned long long)(long long)mode;
-    block[2] = (unsigned long long)(long long)sawc;
-    block[3] = (unsigned long long)(long long)sawS;
-    block[4] = (unsigned long long)(long long)funit;
-    block[5] = (unsigned long long)target;
-    block[6] = (unsigned long long)out;
-    block[7] = (unsigned long long)(long long)src_object;
-    block[8] = (unsigned long long)mode_out;
-    block[9] = (unsigned long long)need_default_name;
-    block[10] = (unsigned long long)obj_out;
-    block[11] = (unsigned long long)asm_out;
-    block[12] = (unsigned long long)why;
-    block[13] = (unsigned long long)(long long)whycap;
-    block[14] = 0ULL;
-    block[15] = 0ULL;
-    return route_m1_call(block);
+    unsigned char buf[RTM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    int mask = 0;
+    int rc;
+
+    mm_fill(buf, (long)RTM1_BUF_SIZE, 0, (long)RTM1_BUF_SIZE);
+    if (!mode_out) mask |= 1;
+    if (!need_default_name) mask |= 2;
+    if (!obj_out) mask |= 4;
+    if (!asm_out) mask |= 8;
+
+    hdr[0] = 0LL;
+    hdr[1] = (long long)mode;
+    hdr[2] = (long long)sawc;
+    hdr[3] = (long long)sawS;
+    hdr[4] = (long long)funit;
+    hdr[5] = (long long)src_object;
+    hdr[6] = target ? 1LL : 0LL;
+    hdr[7] = out ? 1LL : 0LL;
+    hdr[8] = (long long)mask;
+    hdr[9] = why ? 1LL : 0LL;
+    hdr[10] = (long long)whycap;
+
+    if (target) route_m1_put_str(buf, (long)RTM1_S0_OFF, (long)RTM1_STR_CAP, target);
+    if (out) route_m1_put_outpath(buf, (long)RTM1_S1_OFF, (long)RTM1_STR_CAP, out);
+
+    rc = route_m1_call(buf);
+    if (rc < 0) return rc;
+
+    if (hdr[16]) {
+        if (mode_out) *mode_out = (int)hdr[17];
+        if (need_default_name) *need_default_name = (int)hdr[18];
+        if (obj_out) *obj_out = (int)hdr[19];
+        if (asm_out) *asm_out = (int)hdr[20];
+    }
+    if (hdr[21] && why && whycap > 0L) {
+        route_m1_get_str(why, whycap, buf, (long)RTM1_OUT_WHY_OFF, (long)RTM1_OUT_CAP);
+    }
+    return rc;
 }
 
 int route_m1_decide(const CxtIn *in, CxtOut *out, char *why, long whycap) {
-    unsigned long long block[16];
-    block[0] = 1ULL;
-    block[1] = (unsigned long long)in;
-    block[2] = (unsigned long long)out;
-    block[3] = (unsigned long long)why;
-    block[4] = (unsigned long long)(long long)whycap;
-    block[5] = 0ULL;
-    block[6] = 0ULL;
-    block[7] = 0ULL;
-    block[8] = 0ULL;
-    block[9] = 0ULL;
-    block[10] = 0ULL;
-    block[11] = 0ULL;
-    block[12] = 0ULL;
-    block[13] = 0ULL;
-    block[14] = 0ULL;
-    block[15] = 0ULL;
-    return route_m1_call(block);
+    unsigned char buf[RTM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    int out_mask = 0;
+    int str_mask = 0;
+    int rc;
+
+    mm_fill(buf, (long)RTM1_BUF_SIZE, 0, (long)RTM1_BUF_SIZE);
+    if (out) {
+        if (!out->target) out_mask |= 1;
+        if (!out->mode) out_mask |= 2;
+        if (!out->runit) out_mask |= 4;
+        if (!out->clear_deps) out_mask |= 8;
+    }
+
+    hdr[0] = 1LL;
+    hdr[1] = in ? 0LL : 1LL;
+    hdr[2] = out ? 0LL : 1LL;
+    hdr[3] = (long long)out_mask;
+    if (in) {
+        hdr[4] = (long long)in->mode;
+        hdr[5] = (long long)in->level;
+        hdr[6] = (long long)in->warnings;
+        hdr[7] = (long long)in->nsources;
+        hdr[8] = (long long)in->runit;
+        hdr[9] = (long long)in->emitbin;
+        hdr[10] = (long long)in->deponly;
+        hdr[11] = (long long)in->src_tape;
+        hdr[12] = (long long)in->src_tapebin;
+        hdr[13] = (long long)in->linking;
+        hdr[14] = (long long)in->single;
+        hdr[15] = (long long)in->exec_restart;
+        if (in->target) { str_mask |= 1; route_m1_put_str(buf, (long)RTM1_S0_OFF, (long)RTM1_STR_CAP, in->target); }
+        if (in->native) { str_mask |= 2; route_m1_put_str(buf, (long)RTM1_S1_OFF, (long)RTM1_STR_CAP, in->native); }
+        if (in->linked_target) { str_mask |= 4; route_m1_put_str(buf, (long)RTM1_S2_OFF, (long)RTM1_STR_CAP, in->linked_target); }
+        if (in->only_target) { str_mask |= 8; route_m1_put_str(buf, (long)RTM1_S3_OFF, (long)RTM1_STR_CAP, in->only_target); }
+    }
+    hdr[24] = (long long)str_mask;
+    hdr[25] = why ? 1LL : 0LL;
+    hdr[26] = (long long)whycap;
+
+    rc = route_m1_call(buf);
+    if (rc < 0) return rc;
+
+    if (hdr[16] && out) {
+        int sel = (int)hdr[17];
+        if (out->target) {
+            if (sel == 1 && in) *out->target = in->target;
+            else if (sel == 2 && in) *out->target = in->native;
+            else if (sel == 3 && in) *out->target = in->linked_target;
+            else if (sel == 4 && in) *out->target = in->only_target;
+            else if (sel == 5) *out->target = "lnx/x86_64";
+        }
+        if (out->mode) *out->mode = (int)hdr[18];
+        if (out->runit) *out->runit = (int)hdr[19];
+        if (out->clear_deps) *out->clear_deps = (int)hdr[20];
+    }
+    if (hdr[21] && why && whycap > 0L) {
+        route_m1_get_str(why, whycap, buf, (long)RTM1_OUT_WHY_OFF, (long)RTM1_OUT_CAP);
+    }
+    return rc;
 }
 
 int route_m1_text(const char *target, int mode, int nsources, int warnings,
                   int level, char *route, long routecap,
                   char *why, long whycap) {
-    unsigned long long block[16];
-    block[0] = 2ULL;
-    block[1] = (unsigned long long)target;
-    block[2] = (unsigned long long)(long long)mode;
-    block[3] = (unsigned long long)(long long)nsources;
-    block[4] = (unsigned long long)(long long)warnings;
-    block[5] = (unsigned long long)(long long)level;
-    block[6] = (unsigned long long)route;
-    block[7] = (unsigned long long)(long long)routecap;
-    block[8] = (unsigned long long)why;
-    block[9] = (unsigned long long)(long long)whycap;
-    block[10] = 0ULL;
-    block[11] = 0ULL;
-    block[12] = 0ULL;
-    block[13] = 0ULL;
-    block[14] = 0ULL;
-    block[15] = 0ULL;
-    return route_m1_call(block);
+    unsigned char buf[RTM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    int rc;
+
+    mm_fill(buf, (long)RTM1_BUF_SIZE, 0, (long)RTM1_BUF_SIZE);
+    hdr[0] = 2LL;
+    hdr[1] = target ? 1LL : 0LL;
+    hdr[2] = (long long)mode;
+    hdr[3] = (long long)nsources;
+    hdr[4] = (long long)warnings;
+    hdr[5] = (long long)level;
+    hdr[6] = route ? 1LL : 0LL;
+    hdr[7] = (long long)routecap;
+    hdr[8] = why ? 1LL : 0LL;
+    hdr[9] = (long long)whycap;
+
+    if (target) route_m1_put_str(buf, (long)RTM1_S0_OFF, (long)RTM1_STR_CAP, target);
+
+    rc = route_m1_call(buf);
+    if (rc < 0) return rc;
+
+    if (hdr[16] && route && routecap > 0L) {
+        route_m1_get_str(route, routecap, buf, (long)RTM1_OUT_ROUTE_OFF, (long)RTM1_OUT_CAP);
+    }
+    if (hdr[17] && why && whycap > 0L) {
+        route_m1_get_str(why, whycap, buf, (long)RTM1_OUT_WHY_OFF, (long)RTM1_OUT_CAP);
+    }
+    return rc;
 }
 
 void route_m1_stats(long *calls_out, long *slice_load_ns_out,
