@@ -251,7 +251,7 @@ int tl_ar_scan(char *ar_buf, long ar_len, const long long *spans, int count, lon
 int tl_ar_link(char *ar_buf, long ar_len, const long long *m_spans, int nmem,
                int *u_io, int (*take)(char *, long, int)) {
     char *used; long long *c_spans, *hits; int *c_map;
-    int changed = 1, rc = 0, i, h;
+    int changed = 1, rc = 0, i, j, h;
     if (nmem <= 0) return 0;
     used = (char *)mm_zalloc((long)nmem);
     c_spans = (long long *)mm_zalloc((long)nmem * 16L);
@@ -259,31 +259,57 @@ int tl_ar_link(char *ar_buf, long ar_len, const long long *m_spans, int nmem,
     hits = (long long *)mm_zalloc((long)nmem * 64L);
     if (!used || !c_spans || !c_map || !hits) { rc = -2; changed = 0; }
     while (changed) {
-        int ncand = 0, nhits;
         changed = 0;
-        for (i = 0; i < nmem; i++) {
-            if (!used[i]) {
+        i = 0;
+        while (i < nmem) {
+            int ncand = 0, nhits;
+            long batch_bytes = 0L;
+            long min_off = 0L, max_end = 0L, sub_len;
+            while (i < nmem) {
+                long moff, mlen, mend;
+                if (used[i]) { i = i + 1; continue; }
+                moff = (long)m_spans[i * 2];
+                mlen = (long)m_spans[i * 2 + 1];
+                if (ncand > 0 && batch_bytes + mlen > 1048576L) break;
+                mend = moff + mlen;
+                if (ncand == 0) {
+                    min_off = moff;
+                    max_end = mend;
+                } else {
+                    if (moff < min_off) min_off = moff;
+                    if (mend > max_end) max_end = mend;
+                }
                 c_spans[ncand * 2] = m_spans[i * 2];
                 c_spans[ncand * 2 + 1] = m_spans[i * 2 + 1];
                 c_map[ncand] = i;
                 ncand = ncand + 1;
+                batch_bytes = batch_bytes + mlen;
+                i = i + 1;
             }
+            if (!ncand) break;
+            if (min_off < 0L) min_off = 0L;
+            if (max_end > ar_len) max_end = ar_len;
+            sub_len = max_end > min_off ? (max_end - min_off) : 0L;
+            for (j = 0; j < ncand; j++) {
+                c_spans[j * 2] = c_spans[j * 2] - (long long)min_off;
+            }
+            nhits = tl_ar_scan(ar_buf + min_off, sub_len, c_spans, ncand, hits, ncand);
+            if (nhits < 0) { rc = 1; changed = 0; break; }
+            for (h = 0; h < nhits; h++) {
+                int k = (int)hits[h * 8];
+                int idx = c_map[k];
+                char *t = ar_buf + (long)hits[h * 8 + 1] + min_off;
+                long tl = (long)hits[h * 8 + 2];
+                if (h > 0 && !tl_needs(t, tl)) continue;
+                tl_set_target((const char *)&hits[h * 8 + 3]);
+                if (take(t, tl, *u_io)) { rc = 1; changed = 0; break; }
+                *u_io = *u_io + 1;
+                used[idx] = 1;
+                changed = 1;
+            }
+            if (rc) break;
         }
-        if (!ncand) break;
-        nhits = tl_ar_scan(ar_buf, ar_len, c_spans, ncand, hits, ncand);
-        if (nhits < 0) { rc = 1; break; }
-        for (h = 0; h < nhits; h++) {
-            int k = (int)hits[h * 8];
-            int idx = c_map[k];
-            char *t = ar_buf + (long)hits[h * 8 + 1];
-            long tl = (long)hits[h * 8 + 2];
-            if (h > 0 && !tl_needs(t, tl)) continue;
-            tl_set_target((const char *)&hits[h * 8 + 3]);
-            if (take(t, tl, *u_io)) { rc = 1; changed = 0; break; }
-            *u_io = *u_io + 1;
-            used[idx] = 1;
-            changed = 1;
-        }
+        if (rc) break;
     }
     if (hits) mm_free(hits);
     if (c_map) mm_free(c_map);
