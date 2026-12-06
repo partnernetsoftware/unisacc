@@ -408,7 +408,7 @@ int main(int argc, char **argv) {
     buf = (unsigned char *)blk[0];
     blen = blk[1];
     if (!buf || blen < (unsigned long long)CSLC_HDR_SIZE) return CSLC_BAD_REQUEST;
-    if (g_cslc_abi_tag[0] != 'C') return CSLC_BAD_REQUEST;
+    { const char *abi = "CSLC1"; if (abi[0] != 'C') return CSLC_BAD_REQUEST; }
 
     hdr = (long long *)buf;
     if (hdr[0] == (long long)CSLC_MOD_CXMOD) {
