@@ -1,0 +1,279 @@
+#pragma cx module routespan_m1_impl
+#pragma cx use driver.stream_s1_m1
+#pragma cx use runtime.routespan
+#pragma cx use mem.heap
+/* Authoritative S3 embedded-tape host implementation for routespan (RSPANM1B1).
+ * Zero native fallback, zero libc, zero platform macros. */
+
+enum {
+    RSPAN_M1_MAX_REQ = 65536,
+    RSPAN_M1_SBUF    = 1024,
+    RSPAN_M1_MAX_RET = 15
+};
+
+static TapeUnitState routespan_m1_unit;
+static TapeUnitSpec routespan_m1_sp;
+static int routespan_m1_sp_ok;
+
+static const TapeUnitSpec *routespan_m1_spec(void) {
+    if (!routespan_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("routespan", &routespan_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("ROUTESPAN_M1_REFUSE",
+                             sr == -2 ? "unit-routespan-not-s3" : "unit-routespan-missing",
+                             sr);
+            return 0;
+        }
+        routespan_m1_sp_ok = 1;
+    }
+    return &routespan_m1_sp;
+}
+
+static long routespan_m1_zlen(const char *s) {
+    long i;
+    for (i = 0L; i < (long)RSPAN_M1_MAX_REQ; i = i + 1L) {
+        if (!s[i]) return i;
+    }
+    return -1L;
+}
+
+static long routespan_m1_call(unsigned char *buf, long len) {
+    const TapeUnitSpec *sp = routespan_m1_spec();
+    long r;
+    if (!sp) return -1L;
+    r = tape_unit_call_bytes_inout(&routespan_m1_unit, sp, buf, len);
+    if (r < 0L || r > (long)RSPAN_M1_MAX_RET) {
+        tape_unit_refuse("ROUTESPAN_M1_REFUSE",
+                         r < 0L ? "tape-call-failed" : "guest-bad-request",
+                         (int)r);
+        return -1L;
+    }
+    return r;
+}
+
+void routespan_m1_reset(RsCursor *c, int first_absent, int last_absent) {
+    unsigned char buf[5];
+    long r;
+    if (!c) return;
+    buf[0] = 0;
+    buf[1] = (unsigned char)(first_absent ? 1 : 0);
+    buf[2] = (unsigned char)(last_absent ? 1 : 0);
+    buf[3] = 0;
+    buf[4] = 0;
+    r = routespan_m1_call(buf, 5L);
+    if (r < 0L) return;
+    c->ready = (int)((r >> 1) & 1L);
+    c->ended = (int)((r >> 2) & 1L);
+    c->stop = (int)((r >> 3) & 1L);
+    c->count = 0;
+}
+
+int routespan_m1_take(RsCursor *c, const char *stage_route, const char *stage_name,
+                      const char *route, const char *first, const char *last) {
+    const char *names[5];
+    long lens[5];
+    unsigned char sbuf[RSPAN_M1_SBUF];
+    unsigned char *buf;
+    long total = 5L, at, i, j, r;
+    int heap = 0, selected;
+
+    if (!c) return 0;
+    names[0] = stage_route;
+    names[1] = stage_name;
+    names[2] = route;
+    names[3] = first;
+    names[4] = last;
+
+    for (i = 0L; i < 5L; i = i + 1L) {
+        if (!names[i]) {
+            lens[i] = -1L;
+            total = total + 1L;
+        } else {
+            lens[i] = routespan_m1_zlen(names[i]);
+            if (lens[i] < 0L) {
+                tape_unit_refuse("ROUTESPAN_M1_REFUSE", "arg-too-long", (int)i);
+                return 0;
+            }
+            total = total + 1L + lens[i] + 1L;
+        }
+        if (total > (long)RSPAN_M1_MAX_REQ) {
+            tape_unit_refuse("ROUTESPAN_M1_REFUSE", "request-too-large", (int)total);
+            return 0;
+        }
+    }
+
+    if (total <= (long)RSPAN_M1_SBUF) {
+        buf = sbuf;
+    } else {
+        buf = (unsigned char *)mm_alloc((size_t)total);
+        if (!buf) {
+            tape_unit_refuse("ROUTESPAN_M1_REFUSE", "oom", -1);
+            return 0;
+        }
+        heap = 1;
+    }
+
+    buf[0] = 2;
+    buf[1] = (unsigned char)(c->ready ? 1 : 0);
+    buf[2] = (unsigned char)(c->ended ? 1 : 0);
+    buf[3] = (unsigned char)(c->stop ? 1 : 0);
+    buf[4] = (unsigned char)(c->count > 0 ? 1 : 0);
+    at = 5L;
+    for (i = 0L; i < 5L; i = i + 1L) {
+        if (lens[i] < 0L) {
+            buf[at] = 0;
+            at = at + 1L;
+        } else {
+            buf[at] = 1;
+            at = at + 1L;
+            for (j = 0L; j < lens[i]; j = j + 1L) {
+                buf[at + j] = (unsigned char)names[i][j];
+            }
+            at = at + lens[i];
+            buf[at] = 0;
+            at = at + 1L;
+        }
+    }
+
+    r = routespan_m1_call(buf, total);
+    if (heap) mm_free(buf);
+    if (r < 0L) return 0;
+
+    selected = (int)(r & 1L);
+    c->ready = (int)((r >> 1) & 1L);
+    c->ended = (int)((r >> 2) & 1L);
+    c->stop = (int)((r >> 3) & 1L);
+    if (selected) c->count = c->count + 1;
+    return selected;
+}
+
+int routespan_m1_ok(const RsCursor *c) {
+    unsigned char buf[5];
+    long r;
+    if (!c) return 0;
+    buf[0] = 1;
+    buf[1] = (unsigned char)(c->ready ? 1 : 0);
+    buf[2] = (unsigned char)(c->ended ? 1 : 0);
+    buf[3] = (unsigned char)(c->stop ? 1 : 0);
+    buf[4] = (unsigned char)(c->count > 0 ? 1 : 0);
+    r = routespan_m1_call(buf, 5L);
+    if (r < 0L) return 0;
+    return (int)(r & 1L);
+}
+
+int routespan_m1_stopped(const RsCursor *c) {
+    return c && c->stop;
+}
+
+void routespan_m1_stats(long *calls_out, long *slice_load_ns_out,
+                        long *first_ns_out, long *repeat_ns_out) {
+    tape_unit_stats(&routespan_m1_unit, calls_out, slice_load_ns_out, first_ns_out, repeat_ns_out);
+}
+
+/* S3 embedded-tape classifier for CXMNTAG1 (modelnumber): zero native fallback, zero libc. */
+static TapeUnitState cxmn_tag_unit;
+static TapeUnitSpec cxmn_tag_sp;
+static int cxmn_tag_sp_ok;
+
+static const TapeUnitSpec *cxmn_tag_spec(void) {
+    if (!cxmn_tag_sp_ok) {
+        int sr = tape_unit_spec_for_self("modelnumber", &cxmn_tag_sp);
+        if (sr != 0) {
+            tape_unit_refuse("CXMN_TAG_M1_REFUSE",
+                             sr == -2 ? "unit-modelnumber-not-s3" : "unit-modelnumber-missing",
+                             sr);
+            return 0;
+        }
+        cxmn_tag_sp_ok = 1;
+    }
+    return &cxmn_tag_sp;
+}
+
+static int cxmn_text_tag_class(int state, int next) {
+    const TapeUnitSpec *sp = cxmn_tag_spec();
+    unsigned char buf[2];
+    long r;
+    if (!sp) return 4;
+    buf[0] = (unsigned char)state;
+    buf[1] = (unsigned char)next;
+    r = tape_unit_call_bytes_inout(&cxmn_tag_unit, sp, buf, 2L);
+    if (r < 0L || r > 3L) {
+        tape_unit_refuse("CXMN_TAG_M1_REFUSE",
+                         r < 0L ? "tape-call-failed" : "guest-bad-arg",
+                         (int)r);
+        return 4;
+    }
+    return (int)r;
+}
+
+int cxmn_m1_tag(const unsigned char *data, long size, long *cursor, int binary, int *value) {
+    if (!cursor || !value || size < 0 || *cursor < 0 || *cursor > size || (!data && size)) return 4;
+    long p = *cursor;
+    if (!binary) while (p < size && data[p] <= 32) p++;
+    if (p == size) { *cursor = p; return binary ? 1 : cxmn_text_tag_class(0, 0); }
+    int c = data[p++]; *cursor = p;
+    if (!binary) {
+        int rc = cxmn_text_tag_class(p < size ? 2 : 1, p < size ? data[p] : 0);
+        if (rc) return rc;
+    }
+    *value = c;
+    return 0;
+}
+
+int cxmn_m1_hex(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+int cxmn_m1_budget(const char *s, long long *value) {
+    long long v = 0, limit = 9223372036854775807LL;
+    if (!s || !*s || !value) return 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return 0;
+        int d = *s - '0';
+        if (v > (limit - d) / 10) return 0;
+        v = v * 10 + d;
+    }
+    if (!v) return 0;
+    *value = v;
+    return 1;
+}
+
+int cxmn_m1_number(const unsigned char *data, long size, long *cursor,
+                   int binary, long long *value) {
+    if (!cursor || !value || size < 0 || *cursor < 0 || *cursor > size || (!data && size)) return 8;
+    long p = *cursor;
+    unsigned long long v = 0;
+    if (binary) {
+        int shift = 0;
+        for (int k = 0; k < 10; k++) {
+            if (p == size) { *cursor = p; return 1; }
+            int c = data[p++];
+            if (k == 9 && c > 1) { *cursor = p; return 2; }
+            v |= (unsigned long long)(c & 127) << shift;
+            if (c < 128) {
+                *cursor = p;
+                if (k && !c) return 3;
+                *value = (long long)((v >> 1) ^ (0ULL - (v & 1)));
+                return 0;
+            }
+            shift += 7;
+        }
+        *cursor = p; return 4;
+    }
+    while (p < size && data[p] <= 32) p++;
+    int neg = 0, count = 0;
+    if (p < size && data[p] == '-') { neg = 1; p++; }
+    unsigned long long limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    while (p < size && data[p] > 32) {
+        int d = data[p++] - '0';
+        if (d < 0 || d > 9) { *cursor = p; return 5; }
+        if (v > (limit - (unsigned)d) / 10) { *cursor = p; return 6; }
+        v = v * 10 + (unsigned)d; count++;
+    }
+    *cursor = p;
+    if (!count) return 7;
+    *value = neg ? (long long)(0ULL - v) : (long long)v;
+    return 0;
+}

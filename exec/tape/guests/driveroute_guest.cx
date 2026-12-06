@@ -36,6 +36,12 @@ enum {
 
 static const char drvt_abi_tag[] = "DRVT1";
 
+/* Tape VM builtin bulk memory hostcalls (slot 11..14, overridden by tapepack.cx) */
+long __tape_mem_copy(void *dst, const void *src, long n) { (void)dst; (void)src; (void)n; return 0; }
+long __tape_mem_cmp(const void *a, const void *b, long n) { (void)a; (void)b; (void)n; return 0; }
+long __tape_mem_chr(const void *buf, long byte_val, long n) { (void)buf; (void)byte_val; (void)n; return -1; }
+long __tape_mem_set(void *dst, long byte_val, long n) { (void)dst; (void)byte_val; (void)n; return 0; }
+
 /* Compact unpacked signature record written by DRVT_OP_PARSE_SIDE. */
 typedef struct {
     int name_off;
@@ -76,8 +82,7 @@ static void *drvt_alloc(long long n) {
 }
 
 static void drvt_copy(unsigned char *d, const unsigned char *s, long n) {
-    long i;
-    for (i = 0; i < n; i++) d[i] = s[i];
+    if (n > 0) __tape_mem_copy(d, s, n);
 }
 
 static void *drvt_realloc(void *old_p, long long old_n, long long new_n) {
@@ -105,9 +110,10 @@ typedef struct {
 } USForwardSig;
 
 static int fw_bytes(const unsigned char *a, const char *b, int n) {
-    int i;
-    for (i = 0; i < n; i++) if (a[i] != (unsigned char)b[i]) return 0;
-    return 1;
+    if (n <= 0) return 1;
+    if (a[0] != (unsigned char)b[0]) return 0;
+    if (n == 1) return 1;
+    return __tape_mem_cmp(a, b, (long)n) == 0;
 }
 
 static void fw_clear(USForwardType *t) {
@@ -231,7 +237,9 @@ static int uu_role(const char *s, long n, const char *name, int nl) {
         char c;
         c = s[i];
         if (c == '/' && i + 1 < n && s[i + 1] == '/') {
-            while (i < n && s[i] != '\n') i++;
+            long nl_off = __tape_mem_chr(s + i, '\n', n - i);
+            if (nl_off < 0) i = n;
+            else i += nl_off;
             continue;
         }
         if (c == '/' && i + 1 < n && s[i + 1] == '*') {
@@ -410,13 +418,39 @@ static int fwm_exp_n[512];
 static int fwm_nexports;
 static int fwm_overflow;
 static int fwm_out_ovf;
+static unsigned char fwm_idtab[256];
+static int fwm_idtab_ready;
+static int fwm_loc_ht[8192];
+
+static void fwm_init_tables(void) {
+    int c;
+    if (fwm_idtab_ready) return;
+    __tape_mem_set(fwm_idtab, 0, 256);
+    for (c = 'A'; c <= 'Z'; c++) fwm_idtab[c] = 1;
+    for (c = 'a'; c <= 'z'; c++) fwm_idtab[c] = 1;
+    for (c = '0'; c <= '9'; c++) fwm_idtab[c] = 1;
+    fwm_idtab[(unsigned char)'_'] = 1;
+    fwm_idtab[(unsigned char)'.'] = 1;
+    fwm_idtab[(unsigned char)'$'] = 1;
+    fwm_idtab_ready = 1;
+}
+
+static unsigned int fwm_hash(const unsigned char *p, int n) {
+    unsigned int h = 2166136261u;
+    int i;
+    for (i = 0; i < n; i++) h = (h ^ (unsigned int)p[i]) * 16777619u;
+    return h;
+}
 
 static int fwm_len(const char *s) { int n = 0; while (s[n]) n = n + 1; return n; }
 static int fwm_memeq(const unsigned char *a, const unsigned char *b, int n) {
-    int i; for (i = 0; i < n; i = i + 1) if (a[i] != b[i]) return 0; return 1;
+    if (n <= 0) return 1;
+    if (a[0] != b[0]) return 0;
+    if (n == 1) return 1;
+    return __tape_mem_cmp(a, b, (long)n) == 0;
 }
 static int fwm_isid(int c) {
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$';
+    return (c >= 0 && c < 256) ? (int)fwm_idtab[c] : 0;
 }
 static int fwm_eq(FwmLine l, const char *s) {
     int n = fwm_len(s); return l.n == n && fwm_memeq(l.p, (const unsigned char *)s, n);
@@ -456,25 +490,28 @@ static int fwm_source(FwmLine l, int *id, int *tail) {
 }
 
 static int fwm_lines(const unsigned char *buf, int bn, FwmLine **out) {
-    int cap = 256, count = 0, at = 0, ended = 0, source_id = -1, source_n = 0;
+    int cap = 4096, count = 0, at = 0, ended = 0, source_id = -1, source_n = 0;
     const unsigned char *source = 0;
     FwmLine *v = (FwmLine *)drvt_alloc((long long)cap * (long long)sizeof *v);
     if (!v) return -1;
     while (at < bn) {
-        int end = at;
+        long nl_off = __tape_mem_chr(buf + at, '\n', (long)(bn - at));
+        int end;
         FwmLine l;
-        while (end < bn && buf[end] != '\n') end++;
-        if (end == bn) return -1;
+        if (nl_off < 0) return -1;
+        end = at + (int)nl_off;
         l.p = buf + at; l.n = end - at;
-        if (fwm_metaword(l, ".end")) {
-            if (!fwm_eq(l, ".end") || end + 1 != bn) return -1;
-            ended = 1; break;
-        }
-        if (fwm_metaword(l, ".unit")) {
-            int id, tail;
-            if (!(at == 0 && fwm_eq(l, ".unit 2"))) {
-                if (!fwm_prefix(l, ".unit ") || !fwm_source(l, &id, &tail)) return -1;
-                source = l.p + tail; source_n = l.n - tail; source_id = id; at = end + 1; continue;
+        if (l.n >= 4 && l.p[0] == '.') {
+            if (fwm_metaword(l, ".end")) {
+                if (!fwm_eq(l, ".end") || end + 1 != bn) return -1;
+                ended = 1; break;
+            }
+            if (fwm_metaword(l, ".unit")) {
+                int id, tail;
+                if (!(at == 0 && fwm_eq(l, ".unit 2"))) {
+                    if (!fwm_prefix(l, ".unit ") || !fwm_source(l, &id, &tail)) return -1;
+                    source = l.p + tail; source_n = l.n - tail; source_id = id; at = end + 1; continue;
+                }
             }
         }
         if (count == cap) {
@@ -522,7 +559,8 @@ static int fwm_number(const unsigned char *p, int n, int prefix, int *value) {
 static void fwm_put(FwmOut *o, const unsigned char *p, int n) {
     if (n <= 0 || fwm_out_ovf) return;
     if (o->n > o->cap - n) { fwm_out_ovf = 1; return; }
-    drvt_copy(o->b + o->n, p, (long)n);
+    if (n == 1) o->b[o->n] = p[0];
+    else __tape_mem_copy(o->b + o->n, p, (long)n);
     o->n = o->n + n;
 }
 static void fwm_text(FwmOut *o, const char *s) { fwm_put(o, (const unsigned char *)s, fwm_len(s)); }
@@ -561,7 +599,7 @@ static void fwm_location(FwmOut *o, FwmLine l, int offset) {
     if (!l.source) return;
     id = fwm_source_maps[offset + l.source_id];
     if (id == fwm_source_active && l.source_n == fwm_source_active_len &&
-        fwm_memeq(l.source, fwm_source_active_name, l.source_n)) return;
+        (l.source == fwm_source_active_name || fwm_memeq(l.source, fwm_source_active_name, l.source_n))) return;
     fwm_text(o, ".unit "); fwm_int(o, id); fwm_text(o, " ");
     fwm_put(o, l.source, l.source_n); fwm_text(o, "\n");
     fwm_source_active = id; fwm_source_active_name = l.source; fwm_source_active_len = l.source_n;
@@ -580,43 +618,62 @@ static int fwm_loclabel(const unsigned char *p, int n, int *plen, int *v) {
     return 1;
 }
 
+static int fwm_is_local(FwmName *locals, int nlocals, const unsigned char *p, int n) {
+    unsigned int slot;
+    int idx;
+    if (nlocals <= 0) return 0;
+    slot = fwm_hash(p, n) & 8191u;
+    while ((idx = fwm_loc_ht[slot]) >= 0) {
+        if (locals[idx].n == n && fwm_memeq(locals[idx].p, p, n)) return 1;
+        slot = (slot + 1u) & 8191u;
+    }
+    return 0;
+}
+
 static int fwm_rewrite(FwmOut *o, FwmLine l, FwmName *locals, int nlocals, int labshift, int strshift, int unit) {
-    int start = 0, end = l.n, i;
+    int start = 0, end = l.n, i, flush_from;
     fwm_location(o, l, 128);
-    if (fwm_prefix(l, "  .sys ") || fwm_prefix(l, "  .sys6 ")) {
-        while (start < l.n && l.p[start] != ',') start = start + 1;
-        if (start == l.n) return 1;
-        start = start + 1;
+    if (l.n >= 7 && l.p[0] == ' ' && (fwm_prefix(l, "  .sys ") || fwm_prefix(l, "  .sys6 "))) {
+        long coff = __tape_mem_chr(l.p, ',', (long)l.n);
+        if (coff < 0) return 1;
+        start = (int)coff + 1;
         fwm_put(o, l.p, start);
     }
-    if (fwm_prefix(l, ".str ")) {
-        for (i = start; i < l.n; i = i + 1) if (l.p[i] == '"') { end = i; break; }
+    if (l.n >= 5 && l.p[0] == '.' && fwm_prefix(l, ".str ")) {
+        long qoff = __tape_mem_chr(l.p + start, '"', (long)(l.n - start));
+        if (qoff >= 0) end = start + (int)qoff;
     }
+    flush_from = start;
     for (i = start; i < end; ) {
         int j, n, v = 0, done = 0;
         const unsigned char *p;
-        if (!fwm_isid(l.p[i])) { fwm_put(o, l.p + i, 1); i = i + 1; continue; }
-        j = i + 1; while (j < end && fwm_isid(l.p[j])) j = j + 1;
+        if (!fwm_idtab[l.p[i]]) { i = i + 1; continue; }
+        j = i + 1; while (j < end && fwm_idtab[l.p[j]]) j = j + 1;
         p = l.p + i; n = j - i;
         {
             int plen;
-            if (fwm_loclabel(p, n, &plen, &v)) {
-                fwm_put(o, p, plen); fwm_int(o, v + labshift); done = 1;
-            } else if (p[0] == 'S' && fwm_number(p, n, 1, &v)) {
-                fwm_text(o, "S"); fwm_int(o, v + strshift); done = 1;
-            } else if (n > 2 && p[0] == 'l' && p[1] == 's' && fwm_number(p, n, 2, &v)) {
-                fwm_text(o, "ls"); fwm_int(o, v + 2097152 * unit); done = 1;
-            } else {
-                int k;
-                for (k = 0; k < nlocals; k = k + 1) if (fwm_nameeq(locals[k], p, n)) {
-                    fwm_put(o, p, n); fwm_text(o, "__u"); fwm_int(o, unit); done = 1; break;
-                }
+            if (p[0] == '_' && fwm_loclabel(p, n, &plen, &v)) {
+                if (i > flush_from) fwm_put(o, l.p + flush_from, i - flush_from);
+                fwm_put(o, p, plen); fwm_int(o, v + labshift);
+                flush_from = j; done = 1;
+            } else if (p[0] == 'S' && n > 1 && p[1] >= '0' && p[1] <= '9' && fwm_number(p, n, 1, &v)) {
+                if (i > flush_from) fwm_put(o, l.p + flush_from, i - flush_from);
+                fwm_text(o, "S"); fwm_int(o, v + strshift);
+                flush_from = j; done = 1;
+            } else if (n > 2 && p[0] == 'l' && p[1] == 's' && p[2] >= '0' && p[2] <= '9' && fwm_number(p, n, 2, &v)) {
+                if (i > flush_from) fwm_put(o, l.p + flush_from, i - flush_from);
+                fwm_text(o, "ls"); fwm_int(o, v + 2097152 * unit);
+                flush_from = j; done = 1;
+            } else if (fwm_is_local(locals, nlocals, p, n)) {
+                if (i > flush_from) fwm_put(o, l.p + flush_from, i - flush_from);
+                fwm_put(o, p, n); fwm_text(o, "__u"); fwm_int(o, unit);
+                flush_from = j; done = 1;
             }
         }
-        if (!done) fwm_put(o, p, n);
+        (void)done;
         i = j;
     }
-    if (end < l.n) fwm_put(o, l.p + end, l.n - end);
+    if (l.n > flush_from) fwm_put(o, l.p + flush_from, l.n - flush_from);
     fwm_text(o, "\n");
     return fwm_out_ovf ? 1 : 0;
 }
@@ -632,6 +689,7 @@ static int fwm_merge_buf(const unsigned char *base_b, int base_n,
     FwmName *locals = 0, *globals = 0;
     int na, nb, nglobals = 0, ok = 0;
     int body = -1, main_idx = -1, sinit = -1, sret = -1, ainit = -1, aret = -1, lastret = -1;
+    fwm_init_tables();
     fwm_out_ovf = 0;
     na = fwm_lines(base_b, base_n, &a);
     nb = fwm_lines(stub_b, stub_n, &b);
@@ -655,13 +713,17 @@ static int fwm_merge_buf(const unsigned char *base_b, int base_n,
     {
         int i;
         for (i = 0; i < nb; i = i + 1) {
-            if (main_idx < 0 && fwm_eq(b[i], "main:")) main_idx = i;
-            if (sinit < 0 && fwm_eq(b[i], "__init_u:")) sinit = i;
-            if (sret < 0 && fwm_eq(b[i], "__main_ret:")) sret = i;
+            if (b[i].n >= 5 && b[i].p[0] == 'm' && main_idx < 0 && fwm_eq(b[i], "main:")) main_idx = i;
+            if (b[i].n >= 9 && b[i].p[0] == '_') {
+                if (sinit < 0 && fwm_eq(b[i], "__init_u:")) sinit = i;
+                if (sret < 0 && fwm_eq(b[i], "__main_ret:")) sret = i;
+            }
         }
         for (i = 0; i < na; i = i + 1) {
-            if (ainit < 0 && fwm_eq(a[i], "__init:")) ainit = i;
-            if (aret < 0 && fwm_eq(a[i], "__main_ret:")) aret = i;
+            if (a[i].n >= 7 && a[i].p[0] == '_') {
+                if (ainit < 0 && fwm_eq(a[i], "__init:")) ainit = i;
+                if (aret < 0 && fwm_eq(a[i], "__main_ret:")) aret = i;
+            }
         }
     }
     if (!(0 < body && body < main_idx && main_idx < sinit && sinit < sret && sret + 1 < nb && 0 < ainit && ainit < aret)) goto done;
@@ -697,20 +759,54 @@ static int fwm_merge_buf(const unsigned char *base_b, int base_n,
                 !(n > 11 && fwm_memeq(p, (const unsigned char *)"__unisacc_", 10)))
                 if (fwm_addname(locals, &nlocals, p, n)) goto done;
         }
+        if (nlocals > 0) {
+            __tape_mem_set(fwm_loc_ht, 255, (long)sizeof(fwm_loc_ht));
+            for (i = 0; i < nlocals; i = i + 1) {
+                unsigned int slot = fwm_hash(locals[i].p, locals[i].n) & 8191u;
+                while (fwm_loc_ht[slot] >= 0) slot = (slot + 1u) & 8191u;
+                fwm_loc_ht[slot] = i;
+            }
+        }
         for (i = 0; i < na; i = i + 1) {
-            int quoted = fwm_prefix(a[i], ".str "), inquote = 0, j;
-            for (j = 0; j < a[i].n; ) {
-                int k, n, v = 0; const unsigned char *p;
-                if (quoted && a[i].p[j] == '"') inquote = 1;
-                if (inquote || !fwm_isid(a[i].p[j])) { j = j + 1; continue; }
-                k = j + 1; while (k < a[i].n && fwm_isid(a[i].p[k])) k = k + 1;
-                p = a[i].p + j; n = k - j;
-                {
-                    int plen;
-                    if (fwm_loclabel(p, n, &plen, &v) && v > labmax) labmax = v;
+            const unsigned char *lp = a[i].p;
+            int lim = a[i].n;
+            long pos;
+            if (lim >= 5 && lp[0] == '.' && fwm_memeq(lp, (const unsigned char *)".str ", 5)) {
+                long qoff = __tape_mem_chr(lp + 5, '"', (long)(lim - 5));
+                if (qoff >= 0) lim = 5 + (int)qoff;
+            }
+            pos = 0;
+            while (pos + 11 < (long)lim) {
+                long off = __tape_mem_chr(lp + pos, '_', (long)lim - pos);
+                if (off < 0) break;
+                pos = pos + off;
+                if (pos + 11 < (long)lim && (pos == 0 || !fwm_idtab[lp[pos - 1]]) &&
+                    lp[pos + 1] == '_' && (lp[pos + 10] == 'L' || lp[pos + 10] == 'R') &&
+                    __tape_mem_cmp(lp + pos, "__unisacc_", 10) == 0) {
+                    int k = (int)pos + 11;
+                    int plen, v = 0;
+                    while (k < lim && fwm_idtab[lp[k]]) k = k + 1;
+                    if (fwm_loclabel(lp + pos, k - (int)pos, &plen, &v) && v > labmax) labmax = v;
+                    pos = (long)k;
+                } else {
+                    pos = pos + 1;
                 }
-                if (p[0] == 'S' && fwm_number(p, n, 1, &v) && v > strmax) strmax = v;
-                j = k;
+            }
+            pos = 0;
+            while (pos + 1 < (long)lim) {
+                long off = __tape_mem_chr(lp + pos, 'S', (long)lim - pos);
+                if (off < 0) break;
+                pos = pos + off;
+                if (pos + 1 < (long)lim && (pos == 0 || !fwm_idtab[lp[pos - 1]]) &&
+                    lp[pos + 1] >= '0' && lp[pos + 1] <= '9') {
+                    int k = (int)pos + 1;
+                    int v = 0;
+                    while (k < lim && fwm_idtab[lp[k]]) k = k + 1;
+                    if (fwm_number(lp + pos, k - (int)pos, 1, &v) && v > strmax) strmax = v;
+                    pos = (long)k;
+                } else {
+                    pos = pos + 1;
+                }
             }
         }
         if (labmax > 1000000 || strmax > 1000000) goto done;
