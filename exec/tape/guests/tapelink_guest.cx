@@ -34,6 +34,12 @@ enum {
 
 static const char tlnk_abi_tag[] = "TLNK1";
 
+/* Tape VM builtin bulk memory hostcalls (slot 11..14, overridden by tapepack.cx) */
+long __tape_mem_copy(void *dst, const void *src, long n) { (void)dst; (void)src; (void)n; return 0; }
+long __tape_mem_cmp(const void *a, const void *b, long n) { (void)a; (void)b; (void)n; return 0; }
+long __tape_mem_chr(const void *buf, long byte_val, long n) { (void)buf; (void)byte_val; (void)n; return -1; }
+long __tape_mem_set(void *dst, long byte_val, long n) { (void)dst; (void)byte_val; (void)n; return 0; }
+
 /* Per-unit symbol hash table (ephemeral within one op=1 call) */
 static int g_hat[TLNK_UNIT_HASH];
 static int g_hlen[TLNK_UNIT_HASH];
@@ -97,7 +103,7 @@ typedef struct {
 static void tl_init_idtab(void) {
     int i;
     if (g_idtab_ready) return;
-    for (i = 0; i < 256; i++) g_idtab[i] = 0;
+    __tape_mem_set(g_idtab, 0L, 256L);
     for (i = 65; i <= 90; i++) g_idtab[i] = 1;
     for (i = 97; i <= 122; i++) g_idtab[i] = 1;
     for (i = 48; i <= 57; i++) g_idtab[i] = 1;
@@ -105,13 +111,17 @@ static void tl_init_idtab(void) {
     g_idtab_ready = 1;
 }
 
+static long long tl_find_nl(const char *t, long long i, long long n) {
+    long long r;
+    if (i >= n) return n;
+    r = __tape_mem_chr(t + i, 10L, (long)(n - i));
+    return (r < 0) ? n : (i + r);
+}
+
 static int tl_same(const char *a, int n, const char *b, int m) {
-    int k;
     if (n != m) return 0;
-    for (k = 0; k < n; k++) {
-        if (a[k] != b[k]) return 0;
-    }
-    return 1;
+    if (n <= 0) return 1;
+    return __tape_mem_cmp(a, b, (long)n) == 0;
 }
 
 static int tl_is(const char *s, int n, const char *lit) {
@@ -143,10 +153,9 @@ static void tl_set_err(TlOut *o, const char *m) {
 }
 
 static void tl_os(TlOut *o, const char *s, long long n) {
-    long long k;
     if (n <= 0) return;
     if (o->len + n <= o->cap && !o->overflow) {
-        for (k = 0; k < n; k++) o->out[o->len + k] = s[k];
+        __tape_mem_copy(o->out + o->len, s, (long)n);
     } else {
         o->overflow = 1;
     }
@@ -207,7 +216,8 @@ static int tl_state_load(TlState *st, unsigned char *base, long long len, long l
         st->dcut = 0; st->inits = 0;
         st->ng = 0; st->ngdef = 0; st->ndef = 0; st->next = 0; st->nfw = 0;
         st->nent = 0; st->pool_len = 0;
-        for (i = 0; i < 32; i++) { st->target[i] = 0; st->first[i] = 0; }
+        __tape_mem_set(st->target, 0L, 32L);
+        __tape_mem_set(st->first, 0L, 32L);
     } else {
         h = (long long *)base;
         st->source_next = h[0];
@@ -225,10 +235,8 @@ static int tl_state_load(TlState *st, unsigned char *base, long long len, long l
         if (st->nent < 0 || st->pool_len < 0) return 0;
         ents_bytes = st->nent * 12LL;
         if (TLNK_ST_HDR_SIZE + ents_bytes + st->pool_len > len) return 0;
-        for (i = 0; i < 32; i++) {
-            st->target[i] = (char)base[96 + i];
-            st->first[i] = (char)base[128 + i];
-        }
+        __tape_mem_copy(st->target, base + 96, 32L);
+        __tape_mem_copy(st->first, base + 128, 32L);
     }
     st->ents = (int *)(base + TLNK_ST_HDR_SIZE);
     if (!mutable_mode) {
@@ -257,7 +265,11 @@ static int tl_state_load(TlState *st, unsigned char *base, long long len, long l
         unsigned char *src = base + TLNK_ST_HDR_SIZE + st->nent * 12LL;
         unsigned char *dst = base + pool_base;
         if (dst != src) {
-            for (i = st->pool_len - 1; i >= 0; i--) dst[i] = src[i];
+            if (dst >= src + st->pool_len) {
+                __tape_mem_copy(dst, src, (long)st->pool_len);
+            } else {
+                for (i = st->pool_len - 1; i >= 0; i--) dst[i] = src[i];
+            }
         }
     }
     st->max_ents = max_ents;
@@ -273,7 +285,11 @@ static long long tl_state_save(TlState *st) {
     unsigned char *dst_pool = st->base + TLNK_ST_HDR_SIZE + ents_bytes;
     unsigned char *src_pool = (unsigned char *)st->pool;
     if (st->pool_len > 0 && dst_pool != src_pool) {
-        for (i = 0; i < st->pool_len; i++) dst_pool[i] = src_pool[i];
+        if (dst_pool + st->pool_len <= src_pool) {
+            __tape_mem_copy(dst_pool, src_pool, (long)st->pool_len);
+        } else {
+            for (i = 0; i < st->pool_len; i++) dst_pool[i] = src_pool[i];
+        }
     }
     h[0] = st->source_next;
     h[1] = st->loose;
@@ -287,10 +303,8 @@ static long long tl_state_save(TlState *st) {
     h[9] = st->nfw;
     h[10] = st->nent;
     h[11] = st->pool_len;
-    for (i = 0; i < 32; i++) {
-        st->base[96 + i] = (unsigned char)st->target[i];
-        st->base[128 + i] = (unsigned char)st->first[i];
-    }
+    __tape_mem_copy(st->base + 96, st->target, 32L);
+    __tape_mem_copy(st->base + 128, st->first, 32L);
     return TLNK_ST_HDR_SIZE + ents_bytes + st->pool_len;
 }
 
@@ -329,7 +343,7 @@ static int tl_st_add(TlState *st, TlOut *o, int kind, const char *s, int n, int 
     st->ents[idx * 3] = kind;
     st->ents[idx * 3 + 1] = (int)st->pool_len;
     st->ents[idx * 3 + 2] = n;
-    for (k = 0; k < n; k++) st->pool[st->pool_len + k] = s[k];
+    if (n > 0) __tape_mem_copy(st->pool + st->pool_len, s, (long)n);
     st->pool_len += n;
     st->nent++;
     if (kind == 0) st->ng++;
@@ -358,9 +372,7 @@ static int tl_slot(const char *s, int n) {
     while (g_hepoch[h] == g_epoch) {
         if (g_hlen[h] == n) {
             const char *p = g_t + g_hat[h] - 1;
-            k = 0;
-            while (k < n && p[k] == s[k]) k++;
-            if (k == n) return h;
+            if (n <= 0 || __tape_mem_cmp(p, s, (long)n) == 0) return h;
         }
         h = (h + 1) & (TLNK_UNIT_HASH - 1);
     }
@@ -485,7 +497,7 @@ static int tl_unitver_core(TlOut *o, const char *t, int n) {
     }
     i = 8;
     while (i < n) {
-        e = i; while (e < n && t[e] != 10) e++;
+        e = (int)tl_find_nl(t, i, n);
         if (e == n) break;
         if (e - i >= 4 && tl_same(t + i, 4, ".end", 4) &&
             (e - i == 4 || t[i + 4] == 32 || t[i + 4] == 9 || t[i + 4] == 13 || t[i + 4] == 59)) {
@@ -505,17 +517,17 @@ static int tl_unitver_core(TlOut *o, const char *t, int n) {
 static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u) {
     int i, e, j, q, first, located, lab;
     lab = 0;
-    for (i = 0; i < 128; i++) g_source_map[i] = -1;
+    __tape_mem_set(g_source_map, 255L, 128L * 4L);
     first = -1; located = 0;
     g_t = t;
     g_epoch++;
     if (g_epoch == 0u) {
         g_epoch = 1u;
-        for (i = 0; i < TLNK_UNIT_HASH; i++) g_hepoch[i] = 0u;
+        __tape_mem_set(g_hepoch, 0L, (long)TLNK_UNIT_HASH * 4L);
     }
     i = 0;
     while (i < n) {
-        e = i; while (e < n && t[e] != 10) e++;
+        e = (int)tl_find_nl(t, i, n);
         if (e > i) {
             if (t[i] == 46) {
                 j = i + 1; q = tl_word(t, j, e);
@@ -536,7 +548,7 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u) {
     }
     i = 0;
     while (i < n) {
-        e = i; while (e < n && t[e] != 10) e++;
+        e = (int)tl_find_nl(t, i, n);
         if (e > i) {
             if (t[i] == 46) {
                 j = i + 1; q = tl_word(t, j, e);
@@ -650,15 +662,16 @@ static long long tl_ar_dec_core(const char *b, int w, long long max) {
 
 static int tl_islink(const char *t, long long i, long long e, const char *w) {
     int k = 0;
-    while (w[k]) { if (i + k >= e || t[i + k] != w[k]) return 0; k++; }
-    return 1;
+    while (w[k]) k++;
+    if (e - i < k) return 0;
+    return k == 0 || __tape_mem_cmp(t + i, w, (long)k) == 0;
 }
 
 static int tl_note_links_core(TlState *st, TlOut *o, const char *t, long long n) {
     long long i = 0, e;
     int ar;
     while (i < n) {
-        e = i; while (e < n && t[e] != 10) e++;
+        e = tl_find_nl(t, i, n);
         if (tl_islink(t, i, e, ".global ")) {
             ar = tl_st_add(st, o, 2, t + i + 8, (int)(e - i - 8), 1);
             if (ar == 2) return TLNK_NEED_MORE;
@@ -731,7 +744,7 @@ static int tl_check_undef_core(const TlState *st, TlOut *o) {
 static int tl_needs_core(const TlState *st, const char *t, long long n) {
     long long i = 0, e;
     while (i < n) {
-        e = i; while (e < n && t[e] != 10) e++;
+        e = tl_find_nl(t, i, n);
         if (tl_islink(t, i, e, ".global ")) {
             int l = (int)(e - i - 8);
             if (tl_st_has(st, 3, t + i + 8, l) && !tl_st_has(st, 2, t + i + 8, l)) return 1;
@@ -847,7 +860,7 @@ static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) 
     }
     nl = 0; ng = 0; i = 0;
     while (i < n) {
-        e = i; while (e < n && b[e] != 10) e++;
+        e = tl_find_nl(b, i, n);
         if (e > i && b[i] != 32 && b[i] != 9 && b[i] != 46 && b[e - 1] == 58) {
             nl++; if (!tl_loc(b + i, (int)(e - 1 - i))) ng++;
         }
@@ -863,9 +876,13 @@ static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) 
         tl_os(o, b, n);
         return n;
     }
-    for (k = 0; k < hsz; k++) { g_dh[k] = 0; g_dg[k] = 0; }
-    for (k = 0; k < ng + 2; k++) { g_dat[k] = 0; g_dst[k] = 0; g_dstk[k] = 0; }
-    for (k = 0; k < g_dnu; k++) { g_dum[k] = 0; g_dus[k] = 0; }
+    __tape_mem_set(g_dh, 0L, (long)hsz * 4L);
+    __tape_mem_set(g_dg, 0L, (long)hsz * 4L);
+    __tape_mem_set(g_dat, 0L, (long)(ng + 2) * 4L);
+    __tape_mem_set(g_dst, 0L, (long)(ng + 2));
+    __tape_mem_set(g_dstk, 0L, (long)(ng + 2) * 4L);
+    __tape_mem_set(g_dum, 0L, (long)g_dnu * 4L);
+    __tape_mem_set(g_dus, 0L, (long)g_dnu);
 
     c = 0;
     for (i = 0; i < st->nent; i++) {
@@ -875,7 +892,7 @@ static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) 
     g = 0; t = 2; g_dat[0] = 0; tl_dlive(0);
     i = 0;
     while (i < n && !bad) {
-        e = i; while (e < n && b[e] != 10) e++;
+        e = tl_find_nl(b, i, n);
         if (e > i && (b[i] == 32 || b[i] == 9)) {
             j = i; while (j < e && (b[j] == 32 || b[j] == 9)) j++;
             q = j; while (q < e && b[q] != 32 && b[q] != 9) q++;
@@ -909,7 +926,7 @@ static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) 
     }
     i = 0;
     while (i < n) {
-        e = i; while (e < n && b[e] != 10) e++;
+        e = tl_find_nl(b, i, n);
         if (e > i && b[i] != 32 && b[i] != 9 && (b[i] == 46 || b[e - 1] != 58)) tl_dscan(st, i, e, 0);
         if (e > i && (b[i] == 32 || b[i] == 9)) tl_dscan(st, i, e, 1);
         i = e + 1;
@@ -920,7 +937,7 @@ static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) 
         if (g > 0 && (g_dst[g - 1] & 2)) tl_dlive(g - 1);
         i = g_dat[g];
         while (i < g_dat[g + 1]) {
-            e = i; while (e < n && b[e] != 10) e++;
+            e = tl_find_nl(b, i, n);
             if (e > i && (b[i] == 32 || b[i] == 9)) tl_dscan(st, i, e, 0);
             i = e + 1;
         }
@@ -936,7 +953,7 @@ static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) 
     }
     g = 0; i = 0;
     while (i < n) {
-        e = i; while (e < n && b[e] != 10) e++;
+        e = tl_find_nl(b, i, n);
         while (g < ng && i >= g_dat[g + 1]) g++;
         if ((g_dst[g] & 1) || e == i || (b[i] != 32 && b[i] != 9 && (b[i] == 46 || b[e - 1] != 58))) {
             if (e > i) tl_os(o, b + i, e - i);
@@ -1086,11 +1103,10 @@ malformed:
 }
 
 static void tl_write_err(TlOut *o, long long *hdr, char *out_ptr, long long out_cap) {
-    long long k;
     hdr[15] |= TLNK_FLAG_DIE;
     if (out_ptr && out_cap > 0) {
         long long n = o->die_len < out_cap - 1 ? o->die_len : out_cap - 1;
-        for (k = 0; k < n; k++) out_ptr[k] = o->die_msg[k];
+        if (n > 0) __tape_mem_copy(out_ptr, o->die_msg, (long)n);
         out_ptr[n] = 0;
         hdr[13] = n;
     } else {
@@ -1397,8 +1413,8 @@ int main(int argc, char **argv) {
                 rh[0] = k;
                 rh[1] = moff + toff;
                 rh[2] = tlen;
-                for (j = 0; j < 32; j++) rec[24 + j] = st.target[j];
-                for (j = 56; j < 64; j++) rec[j] = 0;
+                __tape_mem_copy(rec + 24, st.target, 32L);
+                __tape_mem_set(rec + 56, 0L, 8L);
                 tl_os(&o, rec, 64);
                 nhits++;
             }
