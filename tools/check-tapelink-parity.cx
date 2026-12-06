@@ -1,0 +1,569 @@
+/* tools/check-tapelink-parity.cx -- Parity gate for tapelink tape guest (tapelink.o):
+ * compiles exec/tape/guests/tapelink_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/compiler/tapelink.cx
+ * across unitver, multi-unit link, note_links, needs, defined, fwd, check_undef,
+ * finish, dce, objsection/tape, NEED_MORE retry, and malformed inputs.
+ *
+ * Marker: CHECK_TAPELINK_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use compiler.tapelink
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+static int g_tlp_pass = 0;
+static int g_tlp_fail = 0;
+
+static void *g_tlp_asm_run = 0;
+static void *g_tlp_asm_bind = 0;
+static void *g_tlp_asm_disp = 0;
+
+static char g_tlp_tmp_dir[512];
+static char g_tlp_so_path[600];
+
+enum {
+    TLP_HDR_SIZE = 128,
+    TLP_ST_HDR_SIZE = 160,
+    TLP_WORK_CAP = 65536,
+    TLP_BAD_REQUEST = 16,
+    TLP_NEED_MORE = 17,
+    TLP_FLAG_DIE = 1,
+    TLP_FLAG_NEED_STATE = 2,
+    TLP_FLAG_NEED_OUT = 4
+};
+
+/* Native capture buffers */
+static char g_nat_out[32768];
+static int g_nat_len = 0;
+static char g_nat_die[512];
+static int g_nat_died = 0;
+
+static int tlp_nat_emit_span(const char *s, int n) {
+    int i;
+    for (i = 0; i < n && g_nat_len < 32767; i++) {
+        g_nat_out[g_nat_len++] = s[i];
+    }
+    g_nat_out[g_nat_len] = 0;
+    return 0;
+}
+
+static int tlp_nat_die(char *m) {
+    int i = 0;
+    g_nat_died = 1;
+    if (m) {
+        while (m[i] && i < 511) { g_nat_die[i] = m[i]; i++; }
+    }
+    g_nat_die[i] = 0;
+    return 1;
+}
+
+static void tlp_nat_reset(void) {
+    g_nat_len = 0;
+    g_nat_out[0] = 0;
+    g_nat_died = 0;
+    g_nat_die[0] = 0;
+    (void)tl_bind_span(tlp_nat_emit_span, tlp_nat_die);
+    (void)tl_begin();
+}
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} TlpEnv;
+
+static void tlp_ck(int ok, const char *name) {
+    if (ok) {
+        g_tlp_pass++;
+        sy_printf("PASS\tcheck-tapelink-parity.%s\n", name);
+    } else {
+        g_tlp_fail++;
+        sy_printf("FAIL\tcheck-tapelink-parity.%s\n", name);
+    }
+}
+
+static void tlp_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_tlp_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long tlp_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_tlp_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static long long tlp_cx_to_asm_disp(unsigned long long slot,
+                                    unsigned long long a0, unsigned long long a1,
+                                    unsigned long long a2, unsigned long long a3,
+                                    unsigned long long a4, unsigned long long a5) {
+    unsigned long s = (unsigned long)slot;
+    unsigned long x0 = (unsigned long)a0, x1 = (unsigned long)a1, x2 = (unsigned long)a2;
+    unsigned long x3 = (unsigned long)a3, x4 = (unsigned long)a4, x5 = (unsigned long)a5;
+    int k[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[7] = {&s, &x0, &x1, &x2, &x3, &x4, &x5};
+    long ret = -38;
+    if (sy_ffi_call(g_tlp_asm_disp, SY_FFI_LONG, k, v, 7, 7, &ret) != 0) return -38LL;
+    return (long long)ret;
+}
+
+static int tlp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_tlp_tmp_dir, sizeof g_tlp_tmp_dir, "%s/unisacc-tapelink-parity-%d",
+               td ? td : "/tmp", sy_pid())) return 1;
+    (void)sy_mkdir(g_tlp_tmp_dir, 0700);
+    if (cx_fmt(g_tlp_so_path, sizeof g_tlp_so_path, "%s/tapemode.so", g_tlp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-tapelink-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_tlp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) return 1;
+    }
+    {
+        void *h = sy_ffi_dlopen(g_tlp_so_path, sy_ffi_now_global());
+        if (!h) return 1;
+        g_tlp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_tlp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_tlp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_tlp_asm_run || !g_tlp_asm_bind || !g_tlp_asm_disp) return 1;
+    }
+    return 0;
+}
+
+static int tlp_bytes_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static long tlp_align8(long x) { return (x + 7L) & ~7L; }
+static int tlp_slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+
+static int tlp_env_init(TlpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off, bss_size, data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = ts_rd_u(slice + 64 + 12, 8);
+    e->data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = ts_rd_u(slice + bssz_off, 8);
+    data_aligned = ((e->data_len + bss_size + 7ULL) & ~7ULL);
+    e->work_off = 0x10000ULL + data_aligned + 4096ULL;
+    e->argv_at = e->work_off + (unsigned long long)TLP_WORK_CAP + 4096ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = e->code_len * 4ULL + 65536ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void tlp_env_free(TlpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void tlp_prep_mem(TlpEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static void tlp_bind_blk(TlpEnv *e, long buf_len) {
+    unsigned long long *blk = (unsigned long long *)(e->ma + e->argbuf_off);
+    unsigned long long *av = (unsigned long long *)(e->ma + e->argv_at);
+    blk[0] = (unsigned long long)(e->ma + e->work_off);
+    blk[1] = (unsigned long long)buf_len;
+    av[0] = (unsigned long long)(e->ma + e->argbuf_off + 128ULL);
+    av[1] = (unsigned long long)blk;
+    av[2] = 0ULL;
+}
+
+static int tlp_exec_both(TlpEnv *e, const unsigned char *init_mem, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 10000000ULL; aa[4] = 2ULL; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_tlp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    tlp_call_asm_bind(e->ma, e->memlimit);
+    rca = tlp_call_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)tlp_cx_to_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    tlp_call_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !tlp_bytes_eq(e->ia, e->ic, e->ibm_cap) || !tlp_bytes_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("TAPELINK_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static int tlp_run_op(TlpEnv *e, unsigned char *init_mem,
+                      unsigned char *st_buf, long *st_len, long st_cap,
+                      int op, long long a1, const char *in_ptr, long in_len,
+                      long out_cap, int expect_rc,
+                      long long *ret_out, long long *extra_out, long long *flags_out,
+                      char *out_copy, long out_copy_cap) {
+    long st_off = TLP_HDR_SIZE;
+    long in_off = tlp_align8(st_off + st_cap);
+    long out_off = tlp_align8(in_off + (in_len > 0 ? in_len : 0L));
+    long total = tlp_align8(out_off + out_cap);
+    long long *hdr;
+    if (total > TLP_WORK_CAP) return 0;
+    tlp_prep_mem(e);
+    hdr = (long long *)(e->ma + e->work_off);
+    hdr[0] = (long long)op;
+    hdr[1] = a1;
+    hdr[5] = st_cap > 0 ? (long long)st_off : 0LL;
+    hdr[6] = st_cap > 0 ? (long long)(*st_len) : 0LL;
+    hdr[7] = (long long)st_cap;
+    hdr[8] = in_len > 0 ? (long long)in_off : 0LL;
+    hdr[9] = (long long)in_len;
+    hdr[10] = (long long)out_off;
+    hdr[11] = (long long)out_cap;
+    if (st_buf && *st_len > 0 && st_cap > 0) mm_copy(e->ma + e->work_off + st_off, st_cap, st_buf, *st_len);
+    if (in_ptr && in_len > 0) mm_copy(e->ma + e->work_off + in_off, in_len, in_ptr, in_len);
+    tlp_bind_blk(e, total);
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!tlp_exec_both(e, init_mem, expect_rc)) return 0;
+    hdr = (long long *)(e->ma + e->work_off);
+    if (ret_out) *ret_out = hdr[12];
+    if (extra_out) *extra_out = hdr[13];
+    if (flags_out) *flags_out = hdr[15];
+    if (st_buf && st_cap > 0 && expect_rc == 0 && hdr[14] >= TLP_ST_HDR_SIZE && hdr[14] <= st_cap) {
+        *st_len = (long)hdr[14];
+        mm_copy(st_buf, st_cap, e->ma + e->work_off + st_off, *st_len);
+    }
+    if (out_copy && out_copy_cap > 0) {
+        long ol = (long)hdr[13];
+        if (ol < 0) ol = 0;
+        if (ol >= out_copy_cap) ol = out_copy_cap - 1;
+        if (ol > 0) mm_copy(out_copy, out_copy_cap, e->ma + e->work_off + out_off, ol);
+        out_copy[ol] = 0;
+    }
+    return 1;
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600], obj_p[600];
+    unsigned char *slice = 0;
+    int64_t slen = 0;
+    int built = 0;
+    TlpEnv env;
+    unsigned char *init_mem = 0;
+    unsigned char st_buf[16384];
+    long st_len = TLP_ST_HDR_SIZE;
+
+    const char *u0_src =
+        ".unit 2\n"
+        ".unit 0 3:612e63\n"
+        ".global main\n"
+        ".global g_shared\n"
+        ".extern helper\n"
+        ".gdef g_shared\n"
+        ".bss g_shared 8\n"
+        ".bss local_var 8\n"
+        ".str s0 \"hi\"\n"
+        "_start:\n"
+        "  call main\n"
+        "  .sys exit, r0, r1, r2\n"
+        "main:\n"
+        "  call helper\n"
+        "  call local_fn\n"
+        "  ret\n"
+        "local_fn:\n"
+        "  ret\n"
+        "__init_u:\n"
+        "  ret\n"
+        ".end\n";
+
+    const char *u1_src =
+        ".unit 2\n"
+        ".unit 0 3:622e63\n"
+        ".global helper\n"
+        ".global g_shared\n"
+        ".bss g_shared 8\n"
+        ".bss __unisa_fw1_i_hostfn 1\n"
+        ".extern hostfn\n"
+        "helper:\n"
+        "  call hostfn\n"
+        "  ret\n"
+        "__init_u:\n"
+        "  ret\n"
+        ".end\n";
+
+    if (tlp_setup_asm_so() != 0) {
+        sy_printf("CHECK_TAPELINK_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/tapelink_guest.tape", g_tlp_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/tapelink_guest.tapeslice", g_tlp_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/tapelink_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0; size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) built = 1;
+        }
+    }
+    tlp_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_TAPELINK_PARITY\tpassed=%d\tfailed=%d\n", g_tlp_pass, g_tlp_fail);
+        return 1;
+    }
+
+    if (!tlp_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_TAPELINK_PARITY\tpassed=%d\tfailed=%d\n", g_tlp_pass, g_tlp_fail + 1);
+        return 1;
+    }
+    init_mem = (unsigned char *)mm_alloc((size_t)env.memlimit);
+    if (!init_mem) {
+        tlp_env_free(&env); mm_free(slice);
+        sy_printf("CHECK_TAPELINK_PARITY\tpassed=%d\tfailed=%d\n", g_tlp_pass, g_tlp_fail + 1);
+        return 1;
+    }
+
+    /* 1. tl_unitver valid & invalid */
+    {
+        int ok = 1;
+        long long ret = -1, fl = 0;
+        char msg[256];
+        const char *bad_ver = ".unit 1\n.end\n";
+        const char *trunc = ".unit 2\nmain:\n  ret\n";
+        int u0_len = (int)tlp_slen(u0_src);
+
+        tlp_nat_reset();
+        if (tl_unitver((char *)u0_src, u0_len) != 0) ok = 0;
+        if (!tlp_run_op(&env, init_mem, 0, 0, 0, 0, 0, u0_src, u0_len, 512, 0, &ret, 0, &fl, msg, 256)) ok = 0;
+        if (ret != 0 || (fl & TLP_FLAG_DIE)) ok = 0;
+
+        tlp_nat_reset();
+        if (tl_unitver((char *)bad_ver, (int)tlp_slen(bad_ver)) != 1 || !g_nat_died) ok = 0;
+        if (!tlp_run_op(&env, init_mem, 0, 0, 0, 0, 0, bad_ver, (long)tlp_slen(bad_ver), 512, 0, &ret, 0, &fl, msg, 256)) ok = 0;
+        if (ret != 1 || !(fl & TLP_FLAG_DIE) || !tx_eqz(msg, g_nat_die)) ok = 0;
+
+        tlp_nat_reset();
+        if (tl_unitver((char *)trunc, (int)tlp_slen(trunc)) != 1 || !g_nat_died) ok = 0;
+        if (!tlp_run_op(&env, init_mem, 0, 0, 0, 0, 0, trunc, (long)tlp_slen(trunc), 512, 0, &ret, 0, &fl, msg, 256)) ok = 0;
+        if (ret != 1 || !(fl & TLP_FLAG_DIE) || !tx_eqz(msg, g_nat_die)) ok = 0;
+        tlp_ck(ok, "unitver-parity");
+    }
+
+    /* 2. Full 2-unit link: tl_unit + tl_note_links + tl_needs + tl_defined + tl_fwd + tl_check_undef + tl_finish */
+    {
+        int ok = 1;
+        int u0_len = (int)tlp_slen(u0_src), u1_len = (int)tlp_slen(u1_src);
+        char g_out0[4096], g_out1[4096], g_fin[512], g_all[9000];
+        long long ret = 0, ex = 0, fl = 0;
+        long p = 0;
+        int nat_needs, nat_def, nat_fwd_len;
+        char *nat_fwd_s = 0;
+
+        /* Native run */
+        tlp_nat_reset();
+        (void)tl_unit((char *)u0_src, u0_len, 0);
+        (void)tl_note_links((char *)u0_src, u0_len);
+        nat_needs = tl_needs((char *)u1_src, u1_len);
+        (void)tl_unit((char *)u1_src, u1_len, 1);
+        (void)tl_note_links((char *)u1_src, u1_len);
+        nat_def = tl_defined("helper", 6);
+        nat_fwd_len = tl_fwd(0, &nat_fwd_s);
+        if (tl_check_undef() != 0 || g_nat_died) ok = 0;
+        (void)tl_finish(2);
+
+        /* Guest run */
+        mm_fill(st_buf, 16384L, 0, 16384L);
+        st_len = TLP_ST_HDR_SIZE;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 1, 0, u0_src, u0_len, 4096, 0, &ret, &ex, &fl, g_out0, 4096)) ok = 0;
+        if (ret != 0 || (fl & TLP_FLAG_DIE)) ok = 0;
+        mm_copy(g_all + p, 9000 - p, g_out0, (long)ex); p += (long)ex;
+
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 2, 0, u0_src, u0_len, 512, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 3, 0, u1_src, u1_len, 512, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if ((int)ret != nat_needs) ok = 0;
+
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 1, 1, u1_src, u1_len, 4096, 0, &ret, &ex, &fl, g_out1, 4096)) ok = 0;
+        if (ret != 0 || (fl & TLP_FLAG_DIE)) ok = 0;
+        mm_copy(g_all + p, 9000 - p, g_out1, (long)ex); p += (long)ex;
+
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 2, 0, u1_src, u1_len, 512, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 9, 0, "helper", 6, 512, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if ((int)ret != nat_def) ok = 0;
+
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 10, 0, 0, 0, 512, 0, &ret, &ex, &fl, 0, 0)) ok = 0;
+        if ((int)ret != nat_fwd_len) ok = 0;
+        if (nat_fwd_len > 0 && !tlp_bytes_eq((const unsigned char *)nat_fwd_s, st_buf + ex, (unsigned long long)nat_fwd_len)) ok = 0;
+
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 4, 0, 0, 0, 512, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if (ret != 0 || (fl & TLP_FLAG_DIE)) ok = 0;
+
+        if (!tlp_run_op(&env, init_mem, 0, 0, 0, 5, 2, 0, 0, 512, 0, &ret, &ex, &fl, g_fin, 512)) ok = 0;
+        mm_copy(g_all + p, 9000 - p, g_fin, (long)ex); p += (long)ex;
+
+        if (p != g_nat_len || !tlp_bytes_eq((const unsigned char *)g_nat_out, (const unsigned char *)g_all, (unsigned long long)p)) ok = 0;
+        tlp_ck(ok, "two-unit-link-parity");
+    }
+
+    /* 3. tl_check_undef failure + tl_dce dead function removal */
+    {
+        int ok = 1;
+        const char *dce_u =
+            ".unit 2\n"
+            ".global main\n"
+            ".extern missing_dead\n"
+            "_start:\n"
+            "  call main\n"
+            "  ret\n"
+            "main:\n"
+            "  ret\n"
+            "dead_fn:\n"
+            "  call missing_dead\n"
+            "  ret\n"
+            ".end\n";
+        int dl = (int)tlp_slen(dce_u);
+        char g_linked[4096], g_dced[4096], nat_buf[4096];
+        long nat_w;
+        int nat_cut;
+        long long ret = 0, ex = 0, fl = 0;
+
+        tlp_nat_reset();
+        (void)tl_unit((char *)dce_u, dl, 0);
+        (void)tl_note_links((char *)dce_u, dl);
+        mm_copy(nat_buf, 4096L, g_nat_out, g_nat_len);
+        nat_w = tl_dce(nat_buf, g_nat_len);
+        nat_cut = tl_dce_cut();
+        if (tl_check_undef() != 0 || g_nat_died || nat_cut != 1) ok = 0;
+
+        mm_fill(st_buf, 16384L, 0, 16384L);
+        st_len = TLP_ST_HDR_SIZE;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 1, 0, dce_u, dl, 4096, 0, &ret, &ex, &fl, g_linked, 4096)) ok = 0;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 2, 0, dce_u, dl, 512, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 6, 0, g_linked, (long)ex, 4096, 0, &ret, &ex, &fl, g_dced, 4096)) ok = 0;
+        if ((long)ret != nat_w || (int)((long long *)st_buf)[3] != nat_cut) ok = 0;
+        if (!tlp_bytes_eq((const unsigned char *)nat_buf, (const unsigned char *)g_dced, (unsigned long long)nat_w)) ok = 0;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 4, 0, 0, 0, 512, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if (ret != 0 || (fl & TLP_FLAG_DIE)) ok = 0;
+        tlp_ck(ok, "dce-and-undef-parity");
+    }
+
+    /* 4. NEED_MORE retry (small out_cap) */
+    {
+        int ok = 1;
+        long long ret = 0, ex = 0, fl = 0;
+        char g_out[4096];
+        mm_fill(st_buf, 16384L, 0, 16384L);
+        st_len = TLP_ST_HDR_SIZE;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 1, 0, u0_src, (long)tlp_slen(u0_src), 16, TLP_NEED_MORE, &ret, &ex, &fl, 0, 0)) ok = 0;
+        if (!(fl & TLP_FLAG_NEED_OUT) || ret <= 16) ok = 0;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 1, 0, u0_src, (long)tlp_slen(u0_src), (long)ret, 0, &ret, &ex, &fl, g_out, 4096)) ok = 0;
+        if (ret != 0 || ex <= 0) ok = 0;
+        tlp_ck(ok, "need-more-retry");
+    }
+
+    /* 5. tl_ar_dec & tl_objnum & malformed tl_tape */
+    {
+        int ok = 1;
+        long long ret = 0, ex = 0, fl = 0;
+        char msg[256];
+        const char *num_s = "12345   ";
+        unsigned char le4[4] = {0x78, 0x56, 0x34, 0x12};
+        char bad_obj[80];
+        mm_fill(bad_obj, 80L, 0, 80L);
+
+        if (!tlp_run_op(&env, init_mem, 0, 0, 0, 13, 1000000LL, num_s, 8, 64, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if ((long)ret != tl_ar_dec((char *)num_s, 8, 1000000L)) ok = 0;
+
+        if (!tlp_run_op(&env, init_mem, 0, 0, 0, 14, 0x7fffffffLL, (const char *)le4, 4, 64, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if ((long)ret != tl_objnum((char *)le4, 4, 0x7fffffffL)) ok = 0;
+
+        tlp_nat_reset();
+        {
+            long nlen = 0;
+            char *nt = tl_tape(bad_obj, 80, &nlen);
+            if (nt != 0 || !g_nat_died) ok = 0;
+        }
+        mm_fill(st_buf, 16384L, 0, 16384L);
+        st_len = TLP_ST_HDR_SIZE;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 4096, 8, 0, bad_obj, 80, 512, 0, &ret, &ex, &fl, msg, 256)) ok = 0;
+        if (ret != -1 || !(fl & TLP_FLAG_DIE) || !tx_eqz(msg, g_nat_die)) ok = 0;
+        tlp_ck(ok, "scalar-and-container-parity");
+    }
+
+    mm_free(init_mem);
+    tlp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_TAPELINK_PARITY\tpassed=%d\tfailed=%d\n", g_tlp_pass, g_tlp_fail);
+    return g_tlp_fail == 0 ? 0 : 1;
+}

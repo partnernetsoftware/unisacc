@@ -1,0 +1,202 @@
+#pragma cx module tapelink_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+/* Authoritative S3 embedded-tape host wrapper for tapelink.o (cx/compiler/tapelink.cx).
+ * Single-TU slim glue: zero native fallback, zero host raw pointers.
+ * Uses contiguous in/out value buffer with ABI tag "TLNK1" and NEED_MORE retry. */
+
+enum {
+    TLM1_HDR_SIZE = 128,
+    TLM1_ST_HDR_SIZE = 160,
+    TLM1_NEED_MORE = 17,
+    TLM1_FLAG_DIE = 1,
+    TLM1_FLAG_NEED_STATE = 2,
+    TLM1_F_STATE = 1,
+    TLM1_F_MUT = 2,
+    TLM1_F_EMIT = 4,
+    TLM1_F_COPY = 8
+};
+
+static TapeUnitState tapelink_m1_unit;
+static TapeUnitSpec tapelink_m1_sp;
+static int tapelink_m1_sp_ok;
+
+static int (*tlm1_emit)(int);
+static int (*tlm1_emit_span)(const char *, int);
+static int (*tlm1_die)(char *);
+static int tlm1_emit_err;
+
+static unsigned char *tlm1_state;
+static long tlm1_state_len;
+static long tlm1_state_cap;
+static long long tlm1_ret;
+static long long tlm1_extra;
+
+static const TapeUnitSpec *tapelink_m1_spec(void) {
+    if (!tapelink_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("tapelink", &tapelink_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("TAPELINK_M1_REFUSE", sr == -2 ? "unit-tapelink-not-s3" : "unit-tapelink-missing", sr);
+            return 0;
+        }
+        tapelink_m1_sp_ok = 1;
+    }
+    return &tapelink_m1_sp;
+}
+
+static int tlm1_ensure_state(long need) {
+    unsigned char *nb;
+    long cap;
+    if (need < TLM1_ST_HDR_SIZE) need = TLM1_ST_HDR_SIZE;
+    if (tlm1_state && tlm1_state_cap >= need) return 0;
+    cap = tlm1_state_cap > 0 ? tlm1_state_cap : 4096L;
+    while (cap < need) cap *= 2L;
+    nb = (unsigned char *)mm_alloc(cap);
+    if (!nb) return 1;
+    mm_fill(nb, cap, 0, cap);
+    if (tlm1_state && tlm1_state_len > 0) mm_copy(nb, cap, tlm1_state, tlm1_state_len);
+    if (tlm1_state) mm_free(tlm1_state);
+    tlm1_state = nb;
+    tlm1_state_cap = cap;
+    if (tlm1_state_len < TLM1_ST_HDR_SIZE) tlm1_state_len = TLM1_ST_HDR_SIZE;
+    return 0;
+}
+
+static int tlm1_emit_bytes(const char *s, long n) {
+    long k;
+    int r;
+    if (n <= 0) return tlm1_emit_err;
+    if (tlm1_emit_span) {
+        r = tlm1_emit_span(s, (int)n);
+        if (r && !tlm1_emit_err) tlm1_emit_err = r;
+        return tlm1_emit_err;
+    }
+    if (!tlm1_emit) return tlm1_emit_err;
+    for (k = 0; k < n; k++) {
+        r = tlm1_emit(s[k] & 255);
+        if (r && !tlm1_emit_err) { tlm1_emit_err = r; return tlm1_emit_err; }
+    }
+    return tlm1_emit_err;
+}
+
+static long long tlm1_call(int op, long long a1, char *in_ptr, long in_len, int fl) {
+    const TapeUnitSpec *sp = tapelink_m1_spec();
+    int use_st = (fl & TLM1_F_STATE) != 0;
+    long st_cap;
+    long out_cap = (fl & (TLM1_F_EMIT | TLM1_F_COPY)) ? (in_len * 2L + 4096L) : 512L;
+    int attempt;
+    tlm1_ret = 0; tlm1_extra = 0;
+    if (!sp) return -2LL;
+    if (use_st && tlm1_ensure_state(TLM1_ST_HDR_SIZE)) { if (tlm1_die) tlm1_die("link: out of memory\n"); return -1LL; }
+    st_cap = use_st ? ((fl & TLM1_F_MUT) ? tlm1_state_len + 65536L : tlm1_state_len) : 0L;
+    if (use_st && st_cap < TLM1_ST_HDR_SIZE) st_cap = TLM1_ST_HDR_SIZE;
+
+    for (attempt = 0; attempt < 6; attempt++) {
+        long in_off = (TLM1_HDR_SIZE + st_cap + 7L) & ~7L;
+        long out_off = (in_off + (in_len > 0 ? in_len : 0L) + 7L) & ~7L;
+        long total = (out_off + out_cap + 7L) & ~7L;
+        unsigned char *buf = (unsigned char *)mm_alloc(total);
+        long long *hdr;
+        long rc;
+        if (!buf) { if (tlm1_die) tlm1_die("link: out of memory\n"); return -1LL; }
+        mm_fill(buf, (long)TLM1_HDR_SIZE, 0, (long)TLM1_HDR_SIZE);
+        if (use_st && tlm1_state_len > 0) mm_copy(buf + TLM1_HDR_SIZE, st_cap, tlm1_state, tlm1_state_len);
+        if (in_ptr && in_len > 0) mm_copy(buf + in_off, in_len, in_ptr, in_len);
+        hdr = (long long *)buf;
+        hdr[0] = (long long)op; hdr[1] = a1;
+        hdr[5] = use_st ? (long long)TLM1_HDR_SIZE : 0LL;
+        hdr[6] = use_st ? (long long)tlm1_state_len : 0LL;
+        hdr[7] = use_st ? (long long)st_cap : 0LL;
+        hdr[8] = in_len > 0 ? (long long)in_off : 0LL;
+        hdr[9] = (long long)in_len;
+        hdr[10] = (long long)out_off;
+        hdr[11] = (long long)out_cap;
+
+        rc = tape_unit_call_bytes_inout(&tapelink_m1_unit, sp, buf, total);
+        if (rc == (long)TLM1_NEED_MORE) {
+            long long need = hdr[12];
+            int need_st = (hdr[15] & TLM1_FLAG_NEED_STATE) != 0;
+            mm_free(buf);
+            if (need_st) st_cap = (long)need > st_cap ? (long)need : st_cap * 2L + 65536L;
+            else out_cap = (long)need > out_cap ? (long)need : out_cap * 2L + 4096L;
+            continue;
+        }
+        if (rc < 0L) { mm_free(buf); return -2LL; }
+        if (use_st && hdr[14] >= (long long)TLM1_ST_HDR_SIZE && hdr[14] <= (long long)st_cap) {
+            long nslen = (long)hdr[14];
+            if (tlm1_ensure_state(nslen) == 0) {
+                mm_copy(tlm1_state, tlm1_state_cap, buf + TLM1_HDR_SIZE, nslen);
+                tlm1_state_len = nslen;
+            }
+        }
+        tlm1_ret = hdr[12];
+        tlm1_extra = hdr[13];
+        if (hdr[15] & TLM1_FLAG_DIE) {
+            char msg[320];
+            long ml = (long)hdr[13];
+            if (ml > 319L) ml = 319L;
+            if (ml > 0L) mm_copy(msg, 320L, buf + out_off, ml);
+            msg[ml > 0L ? ml : 0L] = 0;
+            mm_free(buf);
+            if (tlm1_die) tlm1_die(msg);
+            return tlm1_ret;
+        }
+        if ((fl & TLM1_F_EMIT) && hdr[13] > 0LL) (void)tlm1_emit_bytes((const char *)(buf + out_off), (long)hdr[13]);
+        if ((fl & TLM1_F_COPY) && in_ptr && hdr[13] > 0LL) {
+            long cl = (long)hdr[13] < in_len ? (long)hdr[13] : in_len;
+            mm_copy(in_ptr, in_len, buf + out_off, cl);
+        }
+        mm_free(buf);
+        return tlm1_ret;
+    }
+    if (tlm1_die) tlm1_die("link: out of memory\n");
+    return -1LL;
+}
+
+int tl_bind(int (*emit)(int), int (*die)(char *)) {
+    if (!emit || !die) return 1;
+    tlm1_emit = emit; tlm1_emit_span = 0; tlm1_emit_err = 0; tlm1_die = die;
+    return 0;
+}
+
+int tl_bind_span(int (*emit_span)(const char *, int), int (*die)(char *)) {
+    if (!emit_span || !die) return 1;
+    tlm1_emit = 0; tlm1_emit_span = emit_span; tlm1_emit_err = 0; tlm1_die = die;
+    return 0;
+}
+
+int tl_begin(void) {
+    if (tlm1_ensure_state(TLM1_ST_HDR_SIZE)) { if (tlm1_die) tlm1_die("link: out of memory\n"); return 1; }
+    mm_fill(tlm1_state, (long)TLM1_ST_HDR_SIZE, 0, (long)TLM1_ST_HDR_SIZE);
+    tlm1_state_len = TLM1_ST_HDR_SIZE;
+    tlm1_emit_err = 0;
+    return 0;
+}
+
+int tl_os(char *s, int n) { return tlm1_emit_bytes(s, (long)n); }
+int tl_unitver(char *t, int n) { return (int)tlm1_call(0, 0LL, t, (long)n, 0); }
+int tl_unit(char *t, int n, int u) { int r = (int)tlm1_call(1, (long long)u, t, (long)n, TLM1_F_STATE | TLM1_F_MUT | TLM1_F_EMIT); return r ? r : tlm1_emit_err; }
+long tl_ar_dec(char *b, int w, long max) { return (long)tlm1_call(13, (long long)max, b, (long)w, 0); }
+int tl_note_links(char *t, long n) { return (int)tlm1_call(2, 0LL, t, n, TLM1_F_STATE | TLM1_F_MUT); }
+int tl_defined(char *s, int n) { return (int)tlm1_call(9, 0LL, s, (long)n, TLM1_F_STATE); }
+int tl_fwd(int i, char **s) {
+    long long r;
+    if (!s) return -1;
+    r = tlm1_call(10, (long long)i, 0, 0L, TLM1_F_STATE);
+    if (r > 0LL && tlm1_state && tlm1_extra >= 0LL && tlm1_extra + r <= (long long)tlm1_state_len) *s = (char *)(tlm1_state + tlm1_extra);
+    return (int)r;
+}
+int tl_finish(int u) { (void)tlm1_call(5, (long long)u, 0, 0L, TLM1_F_EMIT); return tlm1_emit_err; }
+int tl_needs(char *t, long n) { return (int)tlm1_call(3, 0LL, t, n, TLM1_F_STATE); }
+int tl_check_undef(void) { return (int)tlm1_call(4, 0LL, 0, 0L, TLM1_F_STATE); }
+int tl_dce_cut(void) { return (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) ? 0 : (int)((long long *)tlm1_state)[3]; }
+long tl_dce(char *b, long n) { return (!b || n <= 0L) ? n : (long)tlm1_call(6, 0LL, b, n, TLM1_F_STATE | TLM1_F_COPY); }
+long tl_objnum(char *p, int w, long max) { return (long)tlm1_call(14, (long long)max, p, (long)w, 0); }
+long tl_objsection(char *b, long n, long *size) { long r = (long)tlm1_call(7, 0LL, b, n, 0); if (size) *size = (long)tlm1_extra; return r; }
+char *tl_tape(char *b, long n, long *len) { long r = (long)tlm1_call(8, 0LL, b, n, TLM1_F_STATE); if (len) *len = (long)tlm1_extra; return (r < 0L || r > n) ? 0 : (b + r); }
+void tl_adopt_first(void) { int k = 0; if (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) return; while (tlm1_state[96 + k] && k < 31) { tlm1_state[128 + k] = tlm1_state[96 + k]; k++; } tlm1_state[128 + k] = 0; }
+int tl_target_differs(void) { int k = 0; if (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) return 0; while (tlm1_state[128 + k] && tlm1_state[128 + k] == tlm1_state[96 + k]) k++; return tlm1_state[128 + k] != tlm1_state[96 + k]; }
+const char *tl_first_text(void) { return (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) ? "" : (const char *)(tlm1_state + 128); }
+const char *tl_target_text(void) { return (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) ? "" : (const char *)(tlm1_state + 96); }
+int tl_entry_missing(void) { return (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) ? 1 : !((long long *)tlm1_state)[2]; }
