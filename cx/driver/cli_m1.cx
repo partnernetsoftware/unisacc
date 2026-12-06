@@ -1,0 +1,410 @@
+#pragma cx module cli_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+/* Authoritative S3 embedded-tape host wrapper for cli.o (src/driver/cli.cx).
+ * Single-TU slim glue: zero native fallback, zero host raw pointers.
+ * Uses contiguous pure-value in/out buffers and shared tape_bin_* helpers. */
+
+enum {
+    CLM1_BUF_SIZE = 2048,
+    CLM1_HELP_BUF_SIZE = 8448,
+    CLM1_S0_OFF = 256,
+    CLM1_S0_CAP = 512,
+    CLM1_OUT_STR_OFF = 768,
+    CLM1_OUT_STR_CAP = 512,
+    CLM1_OUT_WHY_OFF = 1280,
+    CLM1_OUT_WHY_CAP = 384,
+    CLM1_OUT_HELP_OFF = 256,
+    CLM1_OUT_HELP_CAP = 8192
+};
+
+enum {
+    CXC_HELP, CXC_VERSION, CXC_STOP, CXC_RUN, CXC_WARM, CXC_OUT, CXC_OBJECT,
+    CXC_ASM, CXC_PP, CXC_TOKENS, CXC_TARGET, CXC_BUILD, CXC_TAPE,
+    CXC_OPT0, CXC_OPT1, CXC_OPT2, CXC_INCLUDE_DIR, CXC_QUOTE_DIR, CXC_INCLUDE,
+    CXC_NOSTD, CXC_DEFINE, CXC_UNDEF, CXC_WARN, CXC_WERROR, CXC_ERROR_LIMIT,
+    CXC_DEPONLY, CXC_DEPS, CXC_DEPFILE, CXC_DEPTARGET, CXC_DEPQUOTE, CXC_PHONY,
+    CXC_FUNIT, CXC_TAPEBIN, CXC_TRIM, CXC_KEEP_LIBC, CXC_MODELS,
+    CXC_NN_DIR, CXC_NO_NN, CXC_ORIGIN, CXC_SYMBOLS, CXC_IGNORE,
+    CXC_LIB, CXC_LIB_DIR, CXC_LANG, CXC_PLAN, CXC_INTERFACE, CXC_FLOW, CXC_LEDGER
+};
+
+typedef struct {
+    unsigned char **defs;
+    unsigned char **undefs;
+    unsigned char **forced;
+    unsigned char **incdir;
+    unsigned char **quotedir;
+    unsigned char **errorlimit;
+    long *defs_n;
+    long *undefs_n;
+    long *forced_n;
+    long *incdir_n;
+    long *quotedir_n;
+    long *error_n;
+    long *defs_cap;
+    long *undefs_cap;
+    long *forced_cap;
+    long *incdir_cap;
+    long *quotedir_cap;
+    long *error_cap;
+    const char *last_include;
+} CxcResources;
+
+typedef struct {
+    int (*record)(unsigned char **, long *, long *, const char *, char *, long);
+    int (*line)(unsigned char **, long *, long *, const char *, char *, long);
+    int (*cancel)(unsigned char **, long *, const char *, char *, long);
+} CxcOps;
+
+typedef struct {
+    const char *out;
+    const char *target;
+    const char *pkg;
+    const char *deps;
+    const char *host_symbols_path;
+    const char **deptargets;
+    int *depquoted;
+    int deptarget_cap;
+    int ndeptargets;
+    int mode;
+    int level;
+    int explicit_image;
+    int runit;
+    int force_origin;
+    int emitbin;
+    int deponly;
+    int depphony;
+    int sawc;
+    int sawS;
+    int funit;
+    int warnings;
+    int defrun;
+    int werror;
+    int nostd;
+    int notrim;
+    CxcResources *res;
+    CxcOps *ops;
+} CxcState;
+
+static TapeUnitState cli_m1_unit;
+static TapeUnitSpec cli_m1_sp;
+static int cli_m1_sp_ok;
+static char cli_m1_optname[64];
+
+static int cxc_warm;
+static const char *cxc_nn_dir;
+static int cxc_no_ext_nn;
+
+static const TapeUnitSpec *cli_m1_spec(void) {
+    if (!cli_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("cli", &cli_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("CLI_M1_REFUSE", sr == -2 ? "unit-cli-not-s3" : "unit-cli-missing", sr);
+            return 0;
+        }
+        cli_m1_sp_ok = 1;
+    }
+    return &cli_m1_sp;
+}
+
+static int cli_m1_call(unsigned char *buf, long len) {
+    const TapeUnitSpec *sp = cli_m1_spec();
+    long r;
+    if (!sp) return -2;
+    r = tape_unit_call_bytes_inout(&cli_m1_unit, sp, buf, len);
+    return r < 0L ? -2 : (int)r;
+}
+
+static void cli_m1_setwhy(char *why, long cap, const char *msg) {
+    long i = 0;
+    if (!why || cap <= 0) return;
+    if (msg) while (msg[i] && i + 1 < cap) { why[i] = msg[i]; i = i + 1; }
+    why[i] = 0;
+}
+
+static int cli_m1_word_op(long long op, const char *a, long long extra) {
+    unsigned char buf[CLM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    mm_fill(buf, (long)CLM1_BUF_SIZE, 0, (long)CLM1_BUF_SIZE);
+    hdr[0] = op;
+    hdr[1] = a ? 1LL : 0LL;
+    hdr[2] = extra;
+    if (a) tape_bin_put_cstr(buf, (long)CLM1_S0_OFF, (long)CLM1_S0_CAP, a);
+    return cli_m1_call(buf, (long)CLM1_BUF_SIZE);
+}
+
+const char *cxc_option_name(int i) {
+    unsigned char buf[CLM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    int rc;
+    mm_fill(buf, (long)CLM1_BUF_SIZE, 0, (long)CLM1_BUF_SIZE);
+    hdr[0] = 6LL;
+    hdr[1] = (long long)i;
+    hdr[2] = 1LL;
+    hdr[3] = (long long)sizeof cli_m1_optname;
+    rc = cli_m1_call(buf, (long)CLM1_BUF_SIZE);
+    if (rc != 1) return 0;
+    tape_bin_get_cstr(buf, (long)CLM1_OUT_STR_OFF, (long)CLM1_OUT_STR_CAP,
+                      cli_m1_optname, (long)sizeof cli_m1_optname);
+    return cli_m1_optname;
+}
+
+int cxc_option_form(int i) {
+    unsigned char buf[CLM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    int rc;
+    mm_fill(buf, (long)CLM1_BUF_SIZE, 0, (long)CLM1_BUF_SIZE);
+    hdr[0] = 7LL;
+    hdr[1] = (long long)i;
+    rc = cli_m1_call(buf, (long)CLM1_BUF_SIZE);
+    if (rc < 0) return -1;
+    return (int)hdr[16];
+}
+
+int cxc_help_text(char *out, long cap) {
+    unsigned char buf[CLM1_HELP_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    int rc;
+    if (!out || cap < 1) return 1;
+    mm_fill(buf, (long)CLM1_HELP_BUF_SIZE, 0, (long)CLM1_HELP_BUF_SIZE);
+    hdr[0] = 8LL;
+    hdr[1] = 1LL;
+    hdr[2] = (long long)cap;
+    rc = cli_m1_call(buf, (long)CLM1_HELP_BUF_SIZE);
+    if (rc < 0) return 1;
+    if (hdr[16]) {
+        tape_bin_get_cstr(buf, (long)CLM1_OUT_HELP_OFF, (long)CLM1_OUT_HELP_CAP, out, cap);
+    }
+    return rc;
+}
+
+int cxc_print_early(int kind, const char *version, int (*say)(const char *, const char *),
+                    int (*fail)(const char *)) {
+    if (kind == 11) return say("unisacc %s\n", version);
+    char help[8192];
+    if (cxc_help_text(help, sizeof help)) return fail("help text exceeds its buffer");
+    return say("%s", help);
+}
+
+int cxc_entry_word(const char *a) { return cli_m1_word_op(0LL, a, 0LL); }
+int cxc_entry_matches(const char *word, int kind) { return cli_m1_word_op(1LL, word, (long long)kind); }
+int cxc_compat_word(const char *a) { return cli_m1_word_op(2LL, a, 0LL); }
+int cxc_inspect_word(const char *a) { return cli_m1_word_op(3LL, a, 0LL); }
+int cxc_resource_word(const char *a) { return cli_m1_word_op(4LL, a, 0LL); }
+
+const char *cxc_nn_dir_get(void) { return cxc_nn_dir; }
+int cxc_no_ext_nn_get(void) { return cxc_no_ext_nn; }
+int cxc_warm_on(void) { return cxc_warm; }
+
+int cxc_warm_strip(int argc, char **argv) {
+    unsigned char buf[CLM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    int wi, wj, ws;
+    if (!cxc_warm) return argc;
+    wi = 1; wj = 1; ws = 0;
+    while (wi < argc) {
+        int action = -1;
+        if (!ws && argv[wi] && argv[wi][0] == '-') {
+            mm_fill(buf, (long)CLM1_BUF_SIZE, 0, (long)CLM1_BUF_SIZE);
+            hdr[0] = 9LL;
+            hdr[1] = 1LL;
+            tape_bin_put_cstr(buf, (long)CLM1_S0_OFF, (long)CLM1_S0_CAP, argv[wi]);
+            if (cli_m1_call(buf, (long)CLM1_BUF_SIZE) == 0) action = (int)hdr[16];
+        }
+        if (action == CXC_STOP) ws = 1;
+        if (action == CXC_WARM) { wi = wi + 1; continue; }
+        argv[wj] = argv[wi]; wj = wj + 1; wi = wi + 1;
+    }
+    if (wj < argc) argv[wj] = 0;
+    return wj;
+}
+
+int cxc_warm_done(int stored_rc) {
+    int sy_eprintf(const char *, ...);
+    if (!stored_rc) return 0;
+    sy_eprintf("unisacc: warm: run cache store failed\n");
+    return 1;
+}
+
+int cxc_default_run(CxcState *st, char **argv, int argc, char *why, long whycap) {
+    unsigned char buf[CLM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    int i, modeflag;
+    if (!st || !argv || argc < 1) {
+        cli_m1_setwhy(why, whycap, "bad argument");
+        return 5;
+    }
+    cxc_nn_dir = 0;
+    cxc_no_ext_nn = 0;
+    modeflag = 0;
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!a) {
+            cli_m1_setwhy(why, whycap, "bad argument");
+            return 5;
+        }
+        if (a[0] != '-') continue;
+        mm_fill(buf, (long)CLM1_BUF_SIZE, 0, (long)CLM1_BUF_SIZE);
+        hdr[0] = 9LL;
+        hdr[1] = 1LL;
+        tape_bin_put_cstr(buf, (long)CLM1_S0_OFF, (long)CLM1_S0_CAP, a);
+        if (cli_m1_call(buf, (long)CLM1_BUF_SIZE) < 0) return -2;
+        if (hdr[17]) break;
+        if (hdr[18]) modeflag = 1;
+        if (hdr[19]) i++;
+    }
+    if (!modeflag) {
+        st->runit = 1;
+        st->defrun = 1;
+    }
+    st->level = 1;
+    cli_m1_setwhy(why, whycap, 0);
+    return 0;
+}
+
+static int cli_m1_res_mask(CxcState *st) {
+    CxcResources *r = st->res;
+    CxcOps *o = st->ops;
+    int m = 0;
+    if (!r || !o) return 0;
+    if (o->cancel && o->record && r->undefs && r->undefs_n && r->defs && r->defs_n && r->defs_cap) m |= 1;
+    if (o->record && r->undefs && r->undefs_n && r->undefs_cap) m |= 2;
+    if (o->record && r->forced && r->forced_n && r->forced_cap) m |= 4;
+    if (o->line && r->quotedir && r->quotedir_n && r->quotedir_cap) m |= 8;
+    if (o->line && r->incdir && r->incdir_n && r->incdir_cap) m |= 16;
+    if (o->record && r->errorlimit && r->error_n && r->error_cap) m |= 32;
+    return m;
+}
+
+int cxc_step(CxcState *st, char **argv, int argc, int *index, char *why, long whycap) {
+    unsigned char buf[CLM1_BUF_SIZE];
+    long long *hdr = (long long *)buf;
+    const char *a;
+    char *arg = 0;
+    int has_next = 0;
+    int st_flags = 0;
+    int rc, action, ops_kind, adv;
+
+    if (!st || !argv || !index || argc < 1 || *index < 0 || *index >= argc) {
+        cli_m1_setwhy(why, whycap, "bad argument");
+        return 5;
+    }
+    a = argv[*index];
+    if (!a) {
+        cli_m1_setwhy(why, whycap, "bad argument");
+        return 5;
+    }
+    if (*index + 1 < argc) has_next = argv[*index + 1] ? 1 : -1;
+    if (st->sawc) st_flags |= 1;
+    if (st->sawS) st_flags |= 2;
+    if (st->host_symbols_path) st_flags |= 4;
+    if (st->deps) st_flags |= 8;
+    if (st->ndeptargets >= 0 && st->deptarget_cap >= 0 && st->ndeptargets < st->deptarget_cap &&
+        st->deptargets && st->depquoted) st_flags |= 16;
+
+    mm_fill(buf, (long)CLM1_BUF_SIZE, 0, (long)CLM1_BUF_SIZE);
+    hdr[0] = 10LL;
+    hdr[1] = 1LL;
+    hdr[2] = (long long)has_next;
+    hdr[3] = (long long)st_flags;
+    hdr[4] = (long long)cli_m1_res_mask(st);
+    hdr[5] = why ? 1LL : 0LL;
+    hdr[6] = (long long)whycap;
+    tape_bin_put_cstr(buf, (long)CLM1_S0_OFF, (long)CLM1_S0_CAP, a);
+
+    rc = cli_m1_call(buf, (long)CLM1_BUF_SIZE);
+    if (rc < 0) return rc;
+    if (hdr[16] && why && whycap > 0) {
+        tape_bin_get_cstr(buf, (long)CLM1_OUT_WHY_OFF, (long)CLM1_OUT_WHY_CAP, why, whycap);
+    }
+    if (rc != 0) return rc;
+
+    action = (int)hdr[17];
+    adv = (int)hdr[18];
+    if (hdr[19] == 1LL) arg = (char *)(a + (long)hdr[20]);
+    else if (hdr[19] == 2LL) arg = argv[*index + 1];
+    ops_kind = (int)hdr[21];
+
+    if (ops_kind != 0) {
+        CxcResources *r = st->res;
+        if (ops_kind == 1) {
+            if (st->ops->cancel(r->undefs, r->undefs_n, arg, why, whycap)) return 7;
+            if (st->ops->record(r->defs, r->defs_n, r->defs_cap, arg, why, whycap)) return 7;
+        } else if (ops_kind == 2) {
+            if (st->ops->record(r->undefs, r->undefs_n, r->undefs_cap, arg, why, whycap)) return 7;
+        } else if (ops_kind == 3) {
+            if (st->ops->record(r->forced, r->forced_n, r->forced_cap, arg, why, whycap)) return 7;
+        } else if (ops_kind == 4) {
+            if (st->ops->line(r->quotedir, r->quotedir_n, r->quotedir_cap, arg, why, whycap)) return 7;
+        } else if (ops_kind == 5) {
+            const char *dir = arg;
+            char norm[4096];
+            if (cli_m1_word_op(5LL, arg, 0LL) == 1) {
+                long n = 0;
+                while (arg[n] && n < (long)sizeof norm - 3) n++;
+                if (arg[n] == 0) {
+                    long k;
+                    norm[0] = '.'; norm[1] = '/';
+                    for (k = 0; k <= n; k++) norm[2 + k] = arg[k];
+                    dir = norm;
+                }
+            }
+            if (st->ops->line(r->incdir, r->incdir_n, r->incdir_cap, dir, why, whycap)) return 7;
+            r->last_include = arg;
+        } else if (ops_kind == 6) {
+            *r->error_n = 0;
+            if (st->ops->record(r->errorlimit, r->error_n, r->error_cap, arg, why, whycap)) return 7;
+        }
+        *index = *index + adv;
+        cli_m1_setwhy(why, whycap, 0);
+        return 0;
+    }
+
+    if (action == CXC_WARN) st->warnings = 1;
+    else if (action == CXC_WERROR) { st->warnings = 1; st->werror = 1; }
+    else if (action == CXC_NOSTD) st->nostd = 1;
+    else if (action == CXC_TRIM) st->notrim = 0;
+    else if (action == CXC_KEEP_LIBC) st->notrim = 1;
+    else if (action == CXC_RUN) st->runit = 1;
+    else if (action == CXC_WARM) { st->runit = 1; cxc_warm = 1; }
+    else if (action == CXC_ORIGIN) st->force_origin = 1;
+    else if (action == CXC_TAPEBIN) st->emitbin = 1;
+    else if (action == CXC_FUNIT) st->funit = 1;
+    else if (action == CXC_TOKENS) st->mode = 4;
+    else if (action == CXC_PP) st->mode = 1;
+    else if (action == CXC_ASM || action == CXC_OBJECT) {
+        st->mode = 2;
+        if (action == CXC_OBJECT) st->sawc = 1; else st->sawS = 1;
+    } else if (action == CXC_PHONY) st->depphony = 1;
+    else if (action == CXC_DEPS) { if (!st->deps) st->deps = ""; }
+    else if (action == CXC_DEPONLY) { st->deponly = 1; st->mode = 1; if (!st->deps) st->deps = ""; }
+    else if (action == CXC_DEPTARGET || action == CXC_DEPQUOTE) {
+        st->deptargets[st->ndeptargets] = arg;
+        st->depquoted[st->ndeptargets] = action == CXC_DEPQUOTE;
+        st->ndeptargets = st->ndeptargets + 1;
+    } else if (action == CXC_SYMBOLS) st->host_symbols_path = arg;
+    else if (action == CXC_DEPFILE) st->deps = arg;
+    else if (action == CXC_MODELS) st->pkg = arg;
+    else if (action == CXC_NO_NN) cxc_no_ext_nn = 1;
+    else if (action == CXC_NN_DIR) cxc_nn_dir = arg;
+    else if (action == CXC_TARGET) st->target = arg;
+    else if (action == CXC_BUILD || action == CXC_TAPE) {
+        if (hdr[22]) {
+            int mode = (int)hdr[23];
+            st->mode = mode;
+            st->explicit_image = mode == 0;
+        }
+        st->target = arg;
+    } else if (action == CXC_OUT) st->out = arg;
+    else if (action == CXC_OPT0 || action == CXC_OPT1 || action == CXC_OPT2) st->level = action - CXC_OPT0;
+
+    *index = *index + adv;
+    return 0;
+}
+
+void cxc_object_defaults(CxcState *st, const char *native) {
+    if (!st || !native || !st->sawc || st->sawS || st->emitbin || st->mode != 2) return;
+    if (!st->target) st->target = native;
+    st->funit = 1;
+}

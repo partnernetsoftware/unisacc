@@ -1,0 +1,593 @@
+/* tools/check-modeldecode-parity.cx -- Parity gate for modeldecode tape guest:
+ * compiles exec/tape/guests/modeldecode_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against native
+ * src/runtime/model_decode.cx (cxmd_decode + cxmd_image) across text/binary,
+ * T/N modes, prefix sequences, return declarations, buffer growth retry, and
+ * malformed/boundary inputs.
+ *
+ * Marker: CHECK_MODELDECODE_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use runtime.model_number
+#pragma cx use runtime.model_lifetime
+#pragma cx use runtime.model_decode
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+static int g_mdp_pass = 0;
+static int g_mdp_fail = 0;
+
+static void *g_mdp_asm_run = 0;
+static void *g_mdp_asm_bind = 0;
+static void *g_mdp_asm_disp = 0;
+
+static char g_mdp_tmp_dir[512];
+static char g_mdp_so_path[600];
+
+enum {
+    MDP_HDR_SIZE = 128,
+    MDP_WORK_CAP = 262144,
+    MDP_RC_NEED_MORE = 99
+};
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *init;
+    unsigned char *ia;
+    unsigned char *ic;
+} MdpEnv;
+
+static void mdp_ck(int ok, const char *name) {
+    if (ok) {
+        g_mdp_pass++;
+        sy_printf("PASS\tcheck-modeldecode-parity.%s\n", name);
+    } else {
+        g_mdp_fail++;
+        sy_printf("FAIL\tcheck-modeldecode-parity.%s\n", name);
+    }
+}
+
+static void *mdp_host_alloc(void *p, size_t n) {
+    if (p) return mm_grow(p, (long)(n ? n : 1));
+    return mm_alloc((long)(n ? n : 1));
+}
+
+static void mdp_host_free(void *p) {
+    if (p) mm_free(p);
+}
+
+static const char *mdp_why_text(int id) {
+    static const char *const T[33] = {
+        0,
+        "invalid model input",
+        "truncated binary model tag",
+        "truncated model",
+        "bad model tag",
+        "invalid model number input",
+        "truncated binary model number",
+        "binary model number overflow",
+        "noncanonical binary model number",
+        "long binary model number",
+        "bad model number",
+        "model number overflow",
+        "missing model number",
+        "model index overflow",
+        "bad hex string",
+        "bad binary model string",
+        "bad string",
+        "bad sequence prefix",
+        "bad sequence tag",
+        "bad sequence",
+        "sequence extent overflow",
+        "sequence capacity exceeded",
+        "bad opcode",
+        "bad return declaration",
+        "bad network bank",
+        "bad network unit",
+        "bad state",
+        "bad row",
+        "bad header",
+        "bad model count extent",
+        "bad network domain",
+        "trailing model data",
+        "out of memory"
+    };
+    if (id < 1 || id > 32) return 0;
+    return T[id];
+}
+
+static void mdp_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_mdp_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long mdp_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_mdp_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static long long mdp_cx_to_asm_disp(unsigned long long slot,
+                                    unsigned long long a0, unsigned long long a1,
+                                    unsigned long long a2, unsigned long long a3,
+                                    unsigned long long a4, unsigned long long a5) {
+    unsigned long s = (unsigned long)slot;
+    unsigned long x0 = (unsigned long)a0, x1 = (unsigned long)a1, x2 = (unsigned long)a2;
+    unsigned long x3 = (unsigned long)a3, x4 = (unsigned long)a4, x5 = (unsigned long)a5;
+    int k[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[7] = {&s, &x0, &x1, &x2, &x3, &x4, &x5};
+    long ret = -38;
+    if (sy_ffi_call(g_mdp_asm_disp, SY_FFI_LONG, k, v, 7, 7, &ret) != 0) return -38LL;
+    return (long long)ret;
+}
+
+static int mdp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_mdp_tmp_dir, sizeof g_mdp_tmp_dir, "%s/unisacc-modeldecode-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_mdp_tmp_dir, 0700);
+    if (cx_fmt(g_mdp_so_path, sizeof g_mdp_so_path, "%s/tapemode.so", g_mdp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-modeldecode-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_mdp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-modeldecode-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_mdp_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-modeldecode-parity: dlopen failed\n");
+            return 1;
+        }
+        g_mdp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_mdp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_mdp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_mdp_asm_run || !g_mdp_asm_bind || !g_mdp_asm_disp) {
+            sy_eprintf("check-modeldecode-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mdp_bytes_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static long mdp_strlen(const char *s) {
+    long n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int mdp_cstr_eq(const char *a, const char *b) {
+    long i = 0;
+    if (!a && !b) return 1;
+    if (!a || !b) return 0;
+    while (a[i] && a[i] == b[i]) i++;
+    return a[i] == b[i];
+}
+
+static int mdp_env_init(MdpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off, bss_size, data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = ts_rd_u(slice + 64 + 12, 8);
+    e->data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = ts_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + (unsigned long long)MDP_WORK_CAP + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((long)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((long)e->memlimit);
+    e->init = (unsigned char *)mm_alloc((long)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((long)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((long)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->init || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void mdp_env_free(MdpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->init) mm_free(e->init);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static int mdp_run_guest_both(MdpEnv *e, const unsigned char *raw, long raw_len,
+                              long buf_cap, int *rc_out) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga, *ba;
+    unsigned char *buf;
+    long long *hdr;
+    long long rca, rcc;
+    int i;
+
+    mm_fill(e->init, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->init, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+    buf = e->init + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = 0LL;
+    hdr[1] = (long long)raw_len;
+    if (raw && raw_len > 0L) {
+        mm_copy(buf + MDP_HDR_SIZE, buf_cap - MDP_HDR_SIZE, raw, raw_len);
+    }
+    ga = (unsigned long long *)(e->init + e->argv_at);
+    ba = (unsigned long long *)(e->init + e->argbuf_off);
+    ba[0] = (unsigned long long)(e->ma + e->work_off);
+    ba[1] = (unsigned long long)buf_cap;
+    ba[2] = 0ULL;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 16ULL);
+    ga[1] = (unsigned long long)(e->ma + e->argbuf_off);
+    ga[2] = (unsigned long long)(e->ma + e->argbuf_off + 16ULL);
+    ga[3] = 0ULL;
+
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    /* Arm A: asm */
+    mm_copy(e->ma, (long)e->memlimit, e->init, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 20000000ULL; aa[4] = 3ULL; aa[5] = (unsigned long long)(e->ma + e->argv_at);
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_mdp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    mdp_call_asm_bind(e->ma, e->memlimit);
+    rca = mdp_call_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* Arm B: portable */
+    mm_copy(e->ma, (long)e->memlimit, e->init, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)mdp_cx_to_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    mdp_call_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != rc[1] || ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !mdp_bytes_eq(e->ia, e->ic, e->ibm_cap) || !mdp_bytes_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("MDP_VM_DIFF\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    *rc_out = (int)(long long)ra[1];
+    return 1;
+}
+
+static int mdp_compare_one(MdpEnv *e, const char *name, const unsigned char *raw, long raw_len) {
+    CxDecode hd;
+    unsigned char *h_img = 0;
+    unsigned long h_len = 0;
+    int h_rc, g_rc = -1;
+    long long *hdr;
+
+    mm_fill(&hd, (long)sizeof hd, 0, (long)sizeof hd);
+    hd.allocate = mdp_host_alloc;
+    hd.release = mdp_host_free;
+    h_rc = cxmd_decode(&hd, raw, raw_len);
+    if (h_rc == 0) {
+        if (cxmd_image(&hd.model, mdp_host_alloc, &h_img, &h_len) != 0) {
+            cxml_release(&hd.model, mdp_host_free);
+            sy_eprintf("MDP_HOST_IMG_FAIL\t%s\n", name);
+            return 0;
+        }
+    }
+
+    if (!mdp_run_guest_both(e, raw, raw_len, MDP_WORK_CAP, &g_rc)) {
+        if (h_img) mdp_host_free(h_img);
+        cxml_release(&hd.model, mdp_host_free);
+        return 0;
+    }
+    hdr = (long long *)(e->ma + e->work_off);
+    if (h_rc != g_rc) {
+        sy_eprintf("MDP_RC_DIFF\t%s\thost=%d\tguest=%d\th_why=%s\tg_why=%s\n",
+                   name, h_rc, g_rc, hd.why ? hd.why : "(null)",
+                   mdp_why_text((int)hdr[10]) ? mdp_why_text((int)hdr[10]) : "(null)");
+        if (h_img) mdp_host_free(h_img);
+        cxml_release(&hd.model, mdp_host_free);
+        return 0;
+    }
+    if (h_rc != 0) {
+        const char *g_why = mdp_why_text((int)hdr[10]);
+        int ok = mdp_cstr_eq(hd.why, g_why);
+        if (!ok) {
+            sy_eprintf("MDP_WHY_DIFF\t%s\thost=%s\tguest=%s\n",
+                       name, hd.why ? hd.why : "(null)", g_why ? g_why : "(null)");
+        }
+        cxml_release(&hd.model, mdp_host_free);
+        return ok;
+    }
+    {
+        unsigned long long g_off = (unsigned long long)hdr[8];
+        unsigned long long g_len = (unsigned long long)hdr[9];
+        const unsigned char *g_img = e->ma + e->work_off + g_off;
+        int ok = 1;
+        if (g_len != (unsigned long long)h_len || g_off + g_len > (unsigned long long)MDP_WORK_CAP) {
+            sy_eprintf("MDP_LEN_DIFF\t%s\thost=%lu\tguest=%llu\n", name, h_len, g_len);
+            ok = 0;
+        } else if (!mdp_bytes_eq(h_img, g_img, g_len)) {
+            unsigned long long i;
+            for (i = 0ULL; i < g_len; i++) {
+                if (h_img[i] != g_img[i]) {
+                    sy_eprintf("MDP_BYTE_DIFF\t%s\tat=%llu\thost=%02x\tguest=%02x\n",
+                               name, i, (unsigned)h_img[i], (unsigned)g_img[i]);
+                    break;
+                }
+            }
+            ok = 0;
+        } else {
+            /* Also verify cxmd_from_image adopts guest image cleanly. */
+            CxDecode gd;
+            unsigned char *copy = (unsigned char *)mdp_host_alloc(0, (size_t)g_len);
+            mm_fill(&gd, (long)sizeof gd, 0, (long)sizeof gd);
+            gd.allocate = mdp_host_alloc;
+            gd.release = mdp_host_free;
+            mm_copy(copy, (long)g_len, g_img, (long)g_len);
+            if (cxmd_from_image(&gd, copy, (unsigned long)g_len, 0) != 0) {
+                sy_eprintf("MDP_ADOPT_FAIL\t%s\n", name);
+                mdp_host_free(copy);
+                ok = 0;
+            } else {
+                cxml_release(&gd.model, mdp_host_free);
+            }
+        }
+        if (h_img) mdp_host_free(h_img);
+        cxml_release(&hd.model, mdp_host_free);
+        return ok;
+    }
+}
+
+static long mdp_put_varint(unsigned char *dst, long at, long long v) {
+    unsigned long long zz = ((unsigned long long)v << 1) ^ (unsigned long long)(v >> 63);
+    while (zz >= 128ULL) {
+        dst[at++] = (unsigned char)((zz & 127ULL) | 128ULL);
+        zz >>= 7;
+    }
+    dst[at++] = (unsigned char)zz;
+    return at;
+}
+
+static long mdp_build_bin_t(unsigned char *b) {
+    long at = 0;
+    mm_copy(b, 8, "UNINETB1", 8); at = 8;
+    b[at++] = 'T';
+    at = mdp_put_varint(b, at, 2);   /* ns */
+    at = mdp_put_varint(b, at, 2);   /* nq */
+    at = mdp_put_varint(b, at, 1);   /* nrg */
+    at = mdp_put_varint(b, at, 2);   /* nstr */
+    at = mdp_put_varint(b, at, 0);   /* start */
+    /* strings */
+    b[at++] = 'S'; at = mdp_put_varint(b, at, 0);
+    b[at++] = 'S'; at = mdp_put_varint(b, at, 3);
+    b[at++] = 'a'; b[at++] = 'b'; b[at++] = 'c';
+    /* sequences: Q 2 (op 29 arg 7, op 0) ; C 0 1 1 (op 1 arg -5) */
+    b[at++] = 'Q'; at = mdp_put_varint(b, at, 2);
+    at = mdp_put_varint(b, at, 29); at = mdp_put_varint(b, at, 7);
+    at = mdp_put_varint(b, at, 0);
+    b[at++] = 'C'; at = mdp_put_varint(b, at, 0); at = mdp_put_varint(b, at, 1); at = mdp_put_varint(b, at, 1);
+    at = mdp_put_varint(b, at, 1); at = mdp_put_varint(b, at, -5);
+    /* state 0: R mode=0 n=1 dn=-1 dq=0  (key=65 nx=1 seq=0) */
+    b[at++] = 'R'; at = mdp_put_varint(b, at, 0); at = mdp_put_varint(b, at, 1);
+    at = mdp_put_varint(b, at, -1); at = mdp_put_varint(b, at, 0);
+    at = mdp_put_varint(b, at, 65); at = mdp_put_varint(b, at, 1); at = mdp_put_varint(b, at, 0);
+    /* state 1: R mode=1 n=1 dn=-1 dq=0  (key=10 nx=0 seq=1) */
+    b[at++] = 'R'; at = mdp_put_varint(b, at, 1); at = mdp_put_varint(b, at, 1);
+    at = mdp_put_varint(b, at, -1); at = mdp_put_varint(b, at, 0);
+    at = mdp_put_varint(b, at, 10); at = mdp_put_varint(b, at, 0); at = mdp_put_varint(b, at, 1);
+    return at;
+}
+
+static long mdp_build_bin_n(unsigned char *b) {
+    long at = 0;
+    mm_copy(b, 8, "UNINETB1", 8); at = 8;
+    b[at++] = 'N';
+    at = mdp_put_varint(b, at, 2);   /* ns */
+    at = mdp_put_varint(b, at, 1);   /* nq */
+    at = mdp_put_varint(b, at, 0);   /* nrg */
+    at = mdp_put_varint(b, at, 1);   /* nstr */
+    at = mdp_put_varint(b, at, 0);   /* start */
+    at = mdp_put_varint(b, at, 4);   /* topmax */
+    /* string */
+    b[at++] = 'S'; at = mdp_put_varint(b, at, 2); b[at++] = 'h'; b[at++] = 'i';
+    /* sequence */
+    b[at++] = 'Q'; at = mdp_put_varint(b, at, 1); at = mdp_put_varint(b, at, 0);
+    /* state 0: H mode=0 lo=0 hi=256 n=1 bn=-1 bq=0 (key=65 nx=1 seq=0) */
+    b[at++] = 'H'; at = mdp_put_varint(b, at, 0); at = mdp_put_varint(b, at, 0);
+    at = mdp_put_varint(b, at, 256); at = mdp_put_varint(b, at, 1);
+    at = mdp_put_varint(b, at, -1); at = mdp_put_varint(b, at, 0);
+    at = mdp_put_varint(b, at, 65); at = mdp_put_varint(b, at, 1); at = mdp_put_varint(b, at, 0);
+    /* state 1: H mode=3 lo=-1 hi=4 n=1 bn=-1 bq=0 rs=0 rn=2 keys=[0,1] (key=2 nx=0 seq=0) */
+    b[at++] = 'H'; at = mdp_put_varint(b, at, 3); at = mdp_put_varint(b, at, -1);
+    at = mdp_put_varint(b, at, 4); at = mdp_put_varint(b, at, 1);
+    at = mdp_put_varint(b, at, -1); at = mdp_put_varint(b, at, 0);
+    at = mdp_put_varint(b, at, 0); at = mdp_put_varint(b, at, 2);
+    at = mdp_put_varint(b, at, 0); at = mdp_put_varint(b, at, 1);
+    at = mdp_put_varint(b, at, 2); at = mdp_put_varint(b, at, 0); at = mdp_put_varint(b, at, 0);
+    return at;
+}
+
+int main(void) {
+    char tape_path[600];
+    char slice_path[600];
+    unsigned char *slice = 0;
+    size_t slen_sz = 0;
+    MdpEnv env;
+
+    if (mdp_setup_asm_so() != 0) return 1;
+    if (cx_fmt(tape_path, sizeof tape_path, "%s/modeldecode_guest.tape", g_mdp_tmp_dir)) return 1;
+    if (cx_fmt(slice_path, sizeof slice_path, "%s/modeldecode_guest.tapeslice", g_mdp_tmp_dir)) return 1;
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/modeldecode_guest.cx", "-o", tape_path, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_path, "-o", slice_path, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (rc1 != 0) {
+            sy_eprintf("check-modeldecode-parity: compile guest failed rc=%d\n%s\n", rc1, co ? co : "");
+            if (co) mm_free(co);
+            return 1;
+        }
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (rc2 != 0) {
+                sy_eprintf("check-modeldecode-parity: tapepack failed rc=%d\n%s\n", rc2, co ? co : "");
+                if (co) mm_free(co);
+                return 1;
+            }
+            if (co) mm_free(co);
+        }
+    }
+    if (sy_read_file(slice_path, (char **)&slice, &slen_sz, 16 * 1024 * 1024) != 0 || !slice || slen_sz < 128) {
+        sy_eprintf("check-modeldecode-parity: read tapeslice failed\n");
+        return 1;
+    }
+    if (!mdp_env_init(&env, slice, (int64_t)slen_sz)) {
+        sy_eprintf("check-modeldecode-parity: env init failed\n");
+        mm_free(slice);
+        return 1;
+    }
+
+    /* 1. Text T model: strings, prefix sequence C, op 29 raise_top, mode 0 & 1 states */
+    {
+        const char *s = "T 2 2 1 2 0 S - S 68656c6c6f Q 2 29 9 0 C 0 1 1 1 -3 R 0 1 -1 0 65 1 0 R 1 1 -1 0 5 0 1\n";
+        mdp_ck(mdp_compare_one(&env, "text_t_full", (const unsigned char *)s, (long)mdp_strlen(s)), "text_t_full");
+    }
+
+    /* 2. Text N model: network banks + mode 3 return declaration */
+    {
+        const char *s = "N 2 1 0 1 0 4 S 6f6b Q 1 0 H 0 0 256 1 -1 0 65 1 0 H 3 -1 4 1 -1 0 0 2 0 1 2 0 0\n";
+        mdp_ck(mdp_compare_one(&env, "text_n_retok", (const unsigned char *)s, (long)mdp_strlen(s)), "text_n_retok");
+    }
+
+    /* 3. Binary T model */
+    {
+        unsigned char b[256];
+        long n = mdp_build_bin_t(b);
+        mdp_ck(mdp_compare_one(&env, "bin_t_full", b, n), "bin_t_full");
+    }
+
+    /* 4. Binary N model */
+    {
+        unsigned char b[256];
+        long n = mdp_build_bin_n(b);
+        mdp_ck(mdp_compare_one(&env, "bin_n_retok", b, n), "bin_n_retok");
+    }
+
+    /* 5. Buffer growth retry test (rc == 99 then retry with hdr[9] until rc == 0) */
+    {
+        const char *s = "T 2 2 1 2 0 S - S 68656c6c6f Q 2 29 9 0 C 0 1 1 1 -3 R 0 1 -1 0 65 1 0 R 1 1 -1 0 5 0 1\n";
+        long sl = (long)mdp_strlen(s);
+        long cap = 512L;
+        int saw_99 = 0, ok = 0, att;
+        for (att = 0; att < 5; att++) {
+            int g_rc = -1;
+            if (!mdp_run_guest_both(&env, (const unsigned char *)s, sl, cap, &g_rc)) break;
+            if (g_rc == MDP_RC_NEED_MORE) {
+                long long *hdr = (long long *)(env.ma + env.work_off);
+                long need = (long)((hdr[9] + 7LL) & ~7LL);
+                saw_99 = 1;
+                if (need <= cap) need = cap * 2L;
+                if (need > MDP_WORK_CAP) break;
+                cap = need;
+                continue;
+            }
+            if (g_rc == 0 && saw_99) ok = 1;
+            break;
+        }
+        mdp_ck(ok, "growth_retry_rc99");
+    }
+
+    /* 6. Error & boundary cases */
+    {
+        const char *cases[12] = {
+            "",
+            "X 1 1 0 0 0",
+            "T 0 1 0 0 0",
+            "T 99 1 0 0 0",
+            "UNINETB1",
+            "T 1 1 0 1 0 S zz",
+            "T 1 1 0 0 0 X 0",
+            "T 1 1 0 0 0 Q 1 99",
+            "T 1 1 0 0 0 Q 0 R 9 0 0 0",
+            "T 1 1 0 0 0 Q 0 R 0 0 -1 0 EXTRA",
+            "N 1 1 0 0 0 -1",
+            "N 1 1 0 0 0 0 Q 0 H 3 -1 0 0 -1 0 9 1 0"
+        };
+        const char *names[12] = {
+            "err_empty", "err_bad_kind", "err_ns_zero", "err_count_extent",
+            "err_bin_trunc_tag", "err_bad_hex", "err_bad_seq_tag", "err_bad_opcode",
+            "err_bad_state", "err_trailing", "err_net_domain", "err_bad_ret_decl"
+        };
+        int i;
+        for (i = 0; i < 12; i++) {
+            mdp_ck(mdp_compare_one(&env, names[i], (const unsigned char *)cases[i], (long)mdp_strlen(cases[i])), names[i]);
+        }
+    }
+
+    mdp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_MODELDECODE_PARITY\tpassed=%d failed=%d\n", g_mdp_pass, g_mdp_fail);
+    return g_mdp_fail == 0 ? 0 : 1;
+}
