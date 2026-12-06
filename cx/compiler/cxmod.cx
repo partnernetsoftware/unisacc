@@ -215,6 +215,9 @@ static void cxm_cht_init(void) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') f = f | 1;
         if (c <= 32) f = f | 2;
         if (c >= '0' && c <= '9') f = f | 4;
+        if (c == '\\' || c == '/' || c == '"' || c == 39) f = f | 8;
+        if (c == '(' || c == ')' || c == '{' || c == '}' || c == ';' || c == '=' || c == '"' || c == 39) f = f | 16;
+        if (c == '\n' || c == '"' || c == 39 || c == '{' || c == '(' || c == '[' || c == '}' || c == ')' || c == ']') f = f | 32;
         cxm_cht[c] = f;
         c = c + 1;
     }
@@ -383,8 +386,10 @@ int cxm_flag(char *a) {
 
 /* strip splices and comments in place in cxm_src[start..cxm_nsrc) */
 static void cxm_strip_from(int start) {
-    int n = cxm_nsrc; int i = start; int q; char *s = cxm_src;
+    int n = cxm_nsrc; int i = start; int q; char *s = cxm_src; unsigned char *cht = cxm_cht;
     while (i < n) {
+        while (i < n && !(cht[(unsigned char)s[i]] & 8)) i = i + 1;
+        if (i >= n) break;
         if (s[i] == '\\' && i + 1 < n && s[i + 1] == '\n') { s[i] = 1; i = i + 2; continue; }
         if (s[i] == '/' && i + 1 < n && s[i + 1] == '*') {
             s[i] = ' '; s[i + 1] = ' '; i = i + 2;
@@ -1664,8 +1669,14 @@ int cxm_scan(int u, int mode) {
     }
     while (i < n) {
         if (depth > 0) {
+            unsigned char *cht = cxm_cht;
             while (i < n && depth > 0) {
-                unsigned char c = (unsigned char)s[i];
+                unsigned char c;
+                if (!bol) {
+                    while (i < n && !(cht[(unsigned char)s[i]] & 32)) i = i + 1;
+                    if (i >= n) break;
+                }
+                c = (unsigned char)s[i];
                 if (c == '\n') { line = line + 1; bol = 1; i = i + 1; continue; }
                 if (bol) {
                     if (c <= 32) { i = i + 1; continue; }
@@ -1751,7 +1762,7 @@ int cxm_addsym(char *t, int l, int u, int line, int kind, int b, int e) {
     cxm_nsym = cxm_nsym + 1;
     return 0;
 }
-int cxm_ismac(char *t, int l) { int k; k = 0; while (k < cxm_nmac) { if (cxm_eqn(t, l, cxm_mac[k])) return 1; k = k + 1; } return 0; }
+int cxm_ismac(char *t, int l) { int k; char c0 = t[0]; k = 0; while (k < cxm_nmac) { if (cxm_mac[k][0] == c0 && cxm_eqn(t, l, cxm_mac[k])) return 1; k = k + 1; } return 0; }
 int cxm_reserved(char *t, int l) {
     if (l >= 3 && t[0] == 'c' && t[1] == 'x' && t[2] == '_') return 3;
     if (l >= 4 && t[0] == '_' && t[1] == 'c' && t[2] == 'x' && t[3] == '_') return 4;
@@ -2369,6 +2380,7 @@ int cxm_callerr(int u, int line, char *nm, int owner) {
     return cxm_fail();
 }
 int cxm_isskip(char *t, int l) {
+    if (t[0] != '_' && t[0] != 'a') return 0;
     if (cxm_eqn(t, l, "__attribute__") || cxm_eqn(t, l, "__attribute")) return 1;
     if (cxm_eqn(t, l, "__asm__") || cxm_eqn(t, l, "__asm") || cxm_eqn(t, l, "asm")) return 1;
     if (cxm_eqn(t, l, "__declspec") || cxm_eqn(t, l, "_Alignas")) return 1;
@@ -2415,58 +2427,86 @@ int cxm_hasinc(void) {
    name in a unit that has an #include. A call whose name some other unit defines, and this unit cannot see, is refused. */
 int cxm_scanreg(int u, char *s, int b, int e, int line) {
     int i; int from; int paren; int indecl; int seeneq;
-    int has_la; int la_b; int la_l; int la_after;
+    unsigned char *cht = cxm_cht;
     i = b; from = b; paren = 0; indecl = 0; seeneq = 0;
-    has_la = 0; la_b = 0; la_l = 0; la_after = 0;
-    while (has_la || i < e) {
-        int tb; int tl; int after; int look; unsigned char ch;
-        if (has_la) {
-            tb = la_b; tl = la_l; after = la_after; i = after; has_la = 0;
-        } else {
-            i = cxm_tok(s, i, e);
-            if (cxm_tokl == 0) break;
-            tb = cxm_tokb; tl = cxm_tokl; after = i;
-        }
-        ch = cxm_cht[(unsigned char)s[tb]];
-        if (tl == 1 && !(ch & 1)) {
-            if (s[tb] == '(') paren = paren + 1;
-            else if (s[tb] == ')') { if (paren > 0) paren = paren - 1; }
-            else if (s[tb] == '{' || s[tb] == '}') { indecl = 0; seeneq = 0; }
-            else if (s[tb] == ';' && paren == 0) { indecl = 0; seeneq = 0; }
-            else if (s[tb] == '=' && paren == 0) { seeneq = 1; indecl = 0; }
-            continue;
-        }
-        if (!(ch & 1) || (ch & 4)) continue;
-        if (paren == 0 && !indecl && !seeneq && cxm_declword(s + tb, tl)) { indecl = 1; continue; }
-        look = cxm_tok(s, after, e);
-        if (cxm_tokl == 0) break;
-        la_b = cxm_tokb; la_l = cxm_tokl; la_after = look; has_la = 1;
-        if (la_l == 1 && s[la_b] == ')') {
-            int p1; int p2;
-            p1 = cxm_backc(s, b, tb);
-            if (p1 >= b && s[p1] == '*') {
-                p2 = cxm_backc(s, b, p1);
-                if (p2 >= b && s[p2] == '(' && cxm_addloc(u, s + tb, tl)) return 1;
+    while (i < e) {
+        unsigned char ch;
+        while (i < e && !(cht[(unsigned char)s[i]] & 17)) i = i + 1;
+        if (i >= e) break;
+        ch = cht[(unsigned char)s[i]];
+        if (ch & 1) {
+            int tb; int tl;
+            if (ch & 4) {
+                i = i + 1;
+                while (i < e && (cht[(unsigned char)s[i]] & 1)) i = i + 1;
+                continue;
             }
-        }
-        if (la_l == 1 && s[la_b] == '(' && cxm_isskip(s + tb, tl)) {
-            has_la = 0; i = cxm_skipgrp(s, look, e); continue;
-        }
-        if (la_l == 1 && s[la_b] == '(') {
-            if (indecl && paren == 0 && !seeneq) { if (cxm_addloc(u, s + tb, tl)) return 1; }
-            else if (!cxm_ismac(s + tb, tl)) {
-                char nm[CXM_SYMW]; int owner; int pc;
-                cxm_cpyn(nm, s + tb, tl, CXM_SYMW);
-                pc = cxm_backc(s, b, tb);
-                if (pc >= b && (s[pc] == '.' || (s[pc] == '>' && pc > b && s[pc - 1] == '-'))) continue;
-                if (cxm_declprev(s, b, pc)) { if (cxm_addloc(u, nm, tl)) return 1; continue; }
-                if (cxm_unitinc) continue;
-                if (cxm_owner(nm, &owner) && owner != u && !cxm_sees(u, nm)) {
-                    while (from < tb) { if (s[from] == '\n') line = line + 1; from = from + 1; }
-                    cxm_callerr(u, line, nm, owner); cxm_badcalls = 1;
+            tb = i; i = i + 1;
+            while (i < e && (cht[(unsigned char)s[i]] & 1)) i = i + 1;
+            tl = i - tb;
+            if (paren == 0 && !indecl && !seeneq && cxm_declword(s + tb, tl)) { indecl = 1; continue; }
+            while (i < e && (cht[(unsigned char)s[i]] & 2)) i = i + 1;
+            if (i >= e) break;
+            if (s[i] == ')') {
+                int p1; int p2;
+                p1 = cxm_backc(s, b, tb);
+                if (p1 >= b && s[p1] == '*') {
+                    p2 = cxm_backc(s, b, p1);
+                    if (p2 >= b && s[p2] == '(' && cxm_addloc(u, s + tb, tl)) return 1;
                 }
+                if (paren > 0) paren = paren - 1;
+                i = i + 1;
+                continue;
+            }
+            if (s[i] == '(') {
+                if (cxm_isskip(s + tb, tl)) {
+                    int d = 1;
+                    i = i + 1;
+                    while (i < e && d > 0) {
+                        char sc = s[i];
+                        if (sc == '(') { d = d + 1; i = i + 1; }
+                        else if (sc == ')') { d = d - 1; i = i + 1; }
+                        else if (sc == '"' || sc == 39) {
+                            i = i + 1;
+                            while (i < e && s[i] != sc) { if (s[i] == '\\') i = i + 1; i = i + 1; }
+                            if (i < e) i = i + 1;
+                        } else {
+                            i = i + 1;
+                        }
+                    }
+                    continue;
+                }
+                if (indecl && paren == 0 && !seeneq) { if (cxm_addloc(u, s + tb, tl)) return 1; }
+                else if (!cxm_ismac(s + tb, tl)) {
+                    char nm[CXM_SYMW]; int owner; int pc;
+                    cxm_cpyn(nm, s + tb, tl, CXM_SYMW);
+                    pc = cxm_backc(s, b, tb);
+                    if (pc >= b && (s[pc] == '.' || (s[pc] == '>' && pc > b && s[pc - 1] == '-'))) { paren = paren + 1; i = i + 1; continue; }
+                    if (cxm_declprev(s, b, pc)) { if (cxm_addloc(u, nm, tl)) return 1; paren = paren + 1; i = i + 1; continue; }
+                    if (cxm_unitinc) { paren = paren + 1; i = i + 1; continue; }
+                    if (cxm_owner(nm, &owner) && owner != u && !cxm_sees(u, nm)) {
+                        while (from < tb) { if (s[from] == '\n') line = line + 1; from = from + 1; }
+                        cxm_callerr(u, line, nm, owner); cxm_badcalls = 1;
+                    }
+                }
+                paren = paren + 1;
+                i = i + 1;
+                continue;
             }
             continue;
+        }
+        {
+            char c = s[i];
+            i = i + 1;
+            if (c == '(') paren = paren + 1;
+            else if (c == ')') { if (paren > 0) paren = paren - 1; }
+            else if (c == '{' || c == '}') { indecl = 0; seeneq = 0; }
+            else if (c == ';') { if (paren == 0) { indecl = 0; seeneq = 0; } }
+            else if (c == '=') { if (paren == 0) { seeneq = 1; indecl = 0; } }
+            else {
+                while (i < e && s[i] != c) { if (s[i] == '\\') i = i + 1; i = i + 1; }
+                if (i < e) i = i + 1;
+            }
         }
     }
     return 0;
