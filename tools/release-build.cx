@@ -316,11 +316,23 @@ static void rb_emit_packed(RbBuf *o, const unsigned char *name, long nlen, const
     if (comp) mm_free(comp);
 }
 
-/* G2 M1 bootstrap embed: inject tape/lnx-x86_64/* and tape/lnx-arm64/* non-cache F records (codec=0,
+/* G2 M1 bootstrap embed: inject tape/lnx-x86_64/* and portable targets
+   (lnx-arm64, osx-x86_64, osx-arm64, win-x86_64, win-arm64) non-cache F records (codec=0,
    real IEEE CRC32) inside p3 resources/assemble so Root produces the single sealed P4 package.
    lnx/x86_64 carries {manifest.tsv, tapemode.so, <units>.tapeslice};
-   lnx/arm64 carries {manifest.tsv, <units>.tapeslice} (portable tape_run_cx, no tapemode.so). */
-enum { RB_M1_MAX = 32 };
+   portable targets carry {manifest.tsv, <units>.tapeslice} (portable tape_run_cx, no tapemode.so). */
+enum { RB_M1_MAX = 128, RB_PORTABLE_N = 5 };
+static const char *const rb_portable_targets[RB_PORTABLE_N] = {
+    "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+};
+static const char *const rb_portable_slugs[RB_PORTABLE_N] = {
+    "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"
+};
+typedef struct {
+    int x64_n;
+    int p_start[RB_PORTABLE_N];
+    int p_count[RB_PORTABLE_N];
+} RbTapeLayout;
 typedef struct {
     int active;
     int n;
@@ -343,13 +355,21 @@ static const size_t rb_m1_caps[3] = { 65536UL, 1048576UL, 4194304UL };
 
 static int rb_is_m1_tape_key(const unsigned char *name, int n) {
     return (n > 16 && tx_prefix((const char *)name, (long)n, "tape/lnx-x86_64/", 16)) ||
-           (n > 15 && tx_prefix((const char *)name, (long)n, "tape/lnx-arm64/", 15));
+           (n > 15 && tx_prefix((const char *)name, (long)n, "tape/lnx-arm64/", 15)) ||
+           (n > 16 && tx_prefix((const char *)name, (long)n, "tape/osx-x86_64/", 16)) ||
+           (n > 15 && tx_prefix((const char *)name, (long)n, "tape/osx-arm64/", 15)) ||
+           (n > 16 && tx_prefix((const char *)name, (long)n, "tape/win-x86_64/", 16)) ||
+           (n > 15 && tx_prefix((const char *)name, (long)n, "tape/win-arm64/", 15));
 }
 
 /* Build authoritative expected tape set for lnx/x86_64 (indices [0..x64_n-1]) and
-   lnx/arm64 (indices [x64_n..n-1] when cf_tu has lnx/arm64 entries). */
-static int rb_expected_m1_set_split(char keys[RB_M1_MAX][128], char leaves[RB_M1_MAX][96], int *x64_n_out) {
-    int n = 3, x64_n, a64_start;
+   each portable target (indices [p_start[pi]..p_start[pi]+p_count[pi]-1] when cf_tu has entries). */
+static int rb_expected_m1_set_layout(char keys[RB_M1_MAX][128], char leaves[RB_M1_MAX][96], RbTapeLayout *lay) {
+    int n = 3;
+    if (lay) {
+        lay->x64_n = 0;
+        for (int pi = 0; pi < RB_PORTABLE_N; pi++) { lay->p_start[pi] = -1; lay->p_count[pi] = 0; }
+    }
     for (int k = 0; k < 3; k++) {
         if (cx_fmt(keys[k], 128, "%s", rb_m1_keys[k]) ||
             cx_fmt(leaves[k], 96, "%s", rb_m1_leaves[k])) return -1;
@@ -368,34 +388,39 @@ static int rb_expected_m1_set_split(char keys[RB_M1_MAX][128], char leaves[RB_M1
             cx_fmt(keys[n], 128, "tape/lnx-x86_64/%s", lf)) return -1;
         n++;
     }
-    x64_n = n;
-    a64_start = -1;
-    for (int ti = 0; ti < cf_tu_count(); ti++) {
-        const char *t = cf_tu_target(ti), *u = cf_tu_unit(ti);
-        char lf[96];
-        if (!t || !u) return -1;
-        if (!tx_eqz(t, "lnx/arm64")) continue;
-        if (a64_start < 0) {
+    if (lay) lay->x64_n = n;
+    for (int pi = 0; pi < RB_PORTABLE_N; pi++) {
+        int pstart = -1;
+        for (int ti = 0; ti < cf_tu_count(); ti++) {
+            const char *t = cf_tu_target(ti), *u = cf_tu_unit(ti);
+            char lf[96];
+            if (!t || !u) return -1;
+            if (!tx_eqz(t, rb_portable_targets[pi])) continue;
+            if (pstart < 0) {
+                if (n >= RB_M1_MAX) return -1;
+                pstart = n;
+                if (cx_fmt(keys[n], 128, "tape/%s/manifest.tsv", rb_portable_slugs[pi]) ||
+                    cx_fmt(leaves[n], 96, "manifest.tsv")) return -1;
+                n++;
+            }
+            if (cx_fmt(lf, sizeof lf, "%s.tapeslice", u)) return -1;
+            int dup = 0;
+            for (int j = pstart + 1; j < n; j++) if (tx_eqz(leaves[j], lf)) { dup = 1; break; }
+            if (dup) continue;
             if (n >= RB_M1_MAX) return -1;
-            a64_start = n;
-            if (cx_fmt(keys[n], 128, "tape/lnx-arm64/manifest.tsv") ||
-                cx_fmt(leaves[n], 96, "manifest.tsv")) return -1;
+            if (cx_fmt(leaves[n], 96, "%s", lf) ||
+                cx_fmt(keys[n], 128, "tape/%s/%s", rb_portable_slugs[pi], lf)) return -1;
             n++;
         }
-        if (cx_fmt(lf, sizeof lf, "%s.tapeslice", u)) return -1;
-        int dup = 0;
-        for (int j = a64_start + 1; j < n; j++) if (tx_eqz(leaves[j], lf)) { dup = 1; break; }
-        if (dup) continue;
-        if (n >= RB_M1_MAX) return -1;
-        if (cx_fmt(leaves[n], 96, "%s", lf) ||
-            cx_fmt(keys[n], 128, "tape/lnx-arm64/%s", lf)) return -1;
-        n++;
+        if (lay && pstart >= 0) {
+            lay->p_start[pi] = pstart;
+            lay->p_count[pi] = n - pstart;
+        }
     }
-    if (x64_n_out) *x64_n_out = x64_n;
     return n;
 }
 static int rb_expected_m1_set(char keys[RB_M1_MAX][128], char leaves[RB_M1_MAX][96]) {
-    return rb_expected_m1_set_split(keys, leaves, 0);
+    return rb_expected_m1_set_layout(keys, leaves, 0);
 }
 static int rb_expected_m1_count(void) {
     char keys[RB_M1_MAX][128], leaves[RB_M1_MAX][96];
@@ -480,10 +505,10 @@ static int rb_root_requires_tape(const char *root) {
 
 static int rb_verify_pkg_m1_tape(const unsigned char *buf, const CxPackage *c) {
     char keys[RB_M1_MAX][128], leaves[RB_M1_MAX][96];
-    int x64_n = 0;
-    int n = rb_expected_m1_set_split(keys, leaves, &x64_n);
+    RbTapeLayout lay;
+    int n = rb_expected_m1_set_layout(keys, leaves, &lay);
     int k, i, seen[RB_M1_MAX], idx[RB_M1_MAX], any_tape = 0;
-    if (n < 3 || x64_n < 3) return -1;
+    if (n < 3 || lay.x64_n < 3) return -1;
     for (k = 0; k < n; k++) { seen[k] = 0; idx[k] = -1; }
     for (i = 0; i < c->nr; i++) {
         const CxPackageResource *r = &c->res[i];
@@ -504,8 +529,8 @@ static int rb_verify_pkg_m1_tape(const unsigned char *buf, const CxPackage *c) {
     for (k = 0; k < n; k++) if (seen[k] != 1) return -1;
     {
         const CxPackageResource *rm = &c->res[idx[0]];
-        if (rb_verify_m1_manifest_exact_set((const char *)(buf + rm->data), (long)rm->len, leaves, x64_n) != 0) return -1;
-        for (k = 1; k < x64_n; k++) {
+        if (rb_verify_m1_manifest_exact_set((const char *)(buf + rm->data), (long)rm->len, leaves, lay.x64_n) != 0) return -1;
+        for (k = 1; k < lay.x64_n; k++) {
             char sha[65];
             const CxPackageResource *rk = &c->res[idx[k]];
             cx_sha256_hex((const char *)(buf + rk->data), (size_t)rk->len, sha);
@@ -513,15 +538,17 @@ static int rb_verify_pkg_m1_tape(const unsigned char *buf, const CxPackage *c) {
                                             leaves[k], sha, (size_t)rk->len) != 0) return -1;
         }
     }
-    if (n > x64_n) {
-        const CxPackageResource *rm = &c->res[idx[x64_n]];
+    for (int pi = 0; pi < RB_PORTABLE_N; pi++) {
+        int ps = lay.p_start[pi], pc = lay.p_count[pi];
+        if (ps < 0 || pc < 2) continue;
+        const CxPackageResource *rm = &c->res[idx[ps]];
         if (rb_verify_m1_manifest_exact_set((const char *)(buf + rm->data), (long)rm->len,
-                                            leaves + x64_n, n - x64_n) != 0) return -1;
-        for (k = x64_n + 1; k < n; k++) {
+                                            leaves + ps, pc) != 0) return -1;
+        for (k = ps + 1; k < ps + pc; k++) {
             char sha[65];
             const CxPackageResource *rk = &c->res[idx[k]];
             int xmatch = -1;
-            for (int xk = 2; xk < x64_n; xk++) {
+            for (int xk = 2; xk < lay.x64_n; xk++) {
                 if (tx_eqz(leaves[xk], leaves[k])) { xmatch = xk; break; }
             }
             if (xmatch < 0) return -1;
@@ -538,9 +565,10 @@ static int rb_verify_pkg_m1_tape(const unsigned char *buf, const CxPackage *c) {
 }
 
 static void rb_load_embed_tape(const char *root, const char *explicit_dir, const char *run_dir, RbEmbedTape *et) {
-    char dir[RB_FULL], a64_dir[RB_FULL], p[RB_FULL], sha[65];
+    char dir[RB_FULL], pdir[RB_FULL], p[RB_FULL], sha[65];
     sy_stat_t st;
-    int r = -ENOENT, k, x64_n = 0, has_a64_dir = 0;
+    RbTapeLayout lay;
+    int r = -ENOENT, k;
     mm_fill(et, (long)sizeof *et, 0, (long)sizeof *et);
     if (explicit_dir) {
         if (cx_fmt(dir, sizeof dir, "%s", explicit_dir)) rb_die("embed-tape path");
@@ -560,9 +588,9 @@ static void rb_load_embed_tape(const char *root, const char *explicit_dir, const
     }
     if (cf_snap_tape_state(root) <= 0) rb_die("REFUSE snapshot chain-facts missing, mismatched, or zero tape_unit");
     if (r != 0 || st.kind != 'd') rb_die("embed-tape dir missing or not dir");
-    et->n = rb_expected_m1_set_split(et->keys, et->leaves, &x64_n);
-    if (et->n < 3 || x64_n < 3) rb_die("embed-tape expected set invalid");
-    for (k = 0; k < x64_n; k++) {
+    et->n = rb_expected_m1_set_layout(et->keys, et->leaves, &lay);
+    if (et->n < 3 || lay.x64_n < 3) rb_die("embed-tape expected set invalid");
+    for (k = 0; k < lay.x64_n; k++) {
         size_t cap = k < 3 ? rb_m1_caps[k] : 4194304UL;
         if (cx_fmt(p, sizeof p, "%s/%s", dir, et->leaves[k])) rb_die("embed-tape file path");
         if (sy_lstat(p, &st) != 0 || st.kind != 'f') { rb_free_embed_tape(et); rb_die("embed-tape missing or non-regular file"); }
@@ -572,82 +600,84 @@ static void rb_load_embed_tape(const char *root, const char *explicit_dir, const
         }
         et->crc[k] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[k], (long)et->len[k]);
     }
-    if (rb_verify_m1_manifest_exact_set(et->data[0], (long)et->len[0], et->leaves, x64_n) != 0) {
+    if (rb_verify_m1_manifest_exact_set(et->data[0], (long)et->len[0], et->leaves, lay.x64_n) != 0) {
         rb_free_embed_tape(et); rb_die("embed-tape manifest set mismatch (extra or missing slice)");
     }
-    for (k = 1; k < x64_n; k++) {
+    for (k = 1; k < lay.x64_n; k++) {
         cx_sha256_hex(et->data[k], et->len[k], sha);
         if (rb_verify_m1_manifest_entry(et->data[0], (long)et->len[0], et->leaves[k], sha, et->len[k]) != 0) {
             rb_free_embed_tape(et); rb_die("embed-tape manifest sha/size mismatch");
         }
     }
-    if (et->n > x64_n) {
-        /* Check sibling lnx-arm64 dir if present; otherwise reuse arch-neutral UTAPEBIN slices from dir. */
-        if (cx_fmt(a64_dir, sizeof a64_dir, "%s/../lnx-arm64", dir) == 0 &&
-            cx_fmt(p, sizeof p, "%s/manifest.tsv", a64_dir) == 0 &&
+    for (int pi = 0; pi < RB_PORTABLE_N; pi++) {
+        int ps = lay.p_start[pi], pc = lay.p_count[pi], has_pdir = 0;
+        if (ps < 0 || pc < 2) continue;
+        /* Check sibling <slug> dir if present; otherwise reuse arch-neutral UTAPEBIN slices from dir. */
+        if (cx_fmt(pdir, sizeof pdir, "%s/../%s", dir, rb_portable_slugs[pi]) == 0 &&
+            cx_fmt(p, sizeof p, "%s/manifest.tsv", pdir) == 0 &&
             sy_lstat(p, &st) == 0 && st.kind == 'f') {
-            has_a64_dir = 1;
+            has_pdir = 1;
         }
-        if (has_a64_dir) {
-            for (k = x64_n; k < et->n; k++) {
-                size_t cap = (k == x64_n) ? 65536UL : 4194304UL;
-                if (cx_fmt(p, sizeof p, "%s/%s", a64_dir, et->leaves[k])) rb_die("embed-tape a64 file path");
-                if (sy_lstat(p, &st) != 0 || st.kind != 'f') { rb_free_embed_tape(et); rb_die("embed-tape a64 missing file"); }
+        if (has_pdir) {
+            for (k = ps; k < ps + pc; k++) {
+                size_t cap = (k == ps) ? 65536UL : 4194304UL;
+                if (cx_fmt(p, sizeof p, "%s/%s", pdir, et->leaves[k])) rb_die("embed-tape portable file path");
+                if (sy_lstat(p, &st) != 0 || st.kind != 'f') { rb_free_embed_tape(et); rb_die("embed-tape portable missing file"); }
                 et->data[k] = cx_read(p, &et->len[k]);
                 if (!et->data[k] || et->len[k] == 0 || et->len[k] > cap) {
-                    rb_free_embed_tape(et); rb_die("embed-tape a64 empty or oversize file");
+                    rb_free_embed_tape(et); rb_die("embed-tape portable empty or oversize file");
                 }
-                if (k > x64_n) {
-                    /* Unify with candidate-chain.cx: arm64 UTAPEBIN slice must be byte-identical to x86_64 slice. */
+                if (k > ps) {
+                    /* Unify with candidate-chain.cx: portable UTAPEBIN slice must be byte-identical to x86_64 slice. */
                     int xmatch = -1;
-                    for (int xk = 2; xk < x64_n; xk++) {
+                    for (int xk = 2; xk < lay.x64_n; xk++) {
                         if (tx_eqz(et->leaves[xk], et->leaves[k])) { xmatch = xk; break; }
                     }
                     if (xmatch < 0 || et->len[k] != et->len[xmatch] ||
                         !mm_same(et->data[k], et->data[xmatch], et->len[k])) {
-                        rb_free_embed_tape(et); rb_die("embed-tape a64 slice byte mismatch vs x86_64");
+                        rb_free_embed_tape(et); rb_die("embed-tape portable slice byte mismatch vs x86_64");
                     }
                 }
                 et->crc[k] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[k], (long)et->len[k]);
             }
-            if (rb_verify_m1_manifest_exact_set(et->data[x64_n], (long)et->len[x64_n],
-                                                et->leaves + x64_n, et->n - x64_n) != 0) {
-                rb_free_embed_tape(et); rb_die("embed-tape a64 manifest set mismatch");
+            if (rb_verify_m1_manifest_exact_set(et->data[ps], (long)et->len[ps],
+                                                et->leaves + ps, pc) != 0) {
+                rb_free_embed_tape(et); rb_die("embed-tape portable manifest set mismatch");
             }
-            for (k = x64_n + 1; k < et->n; k++) {
+            for (k = ps + 1; k < ps + pc; k++) {
                 cx_sha256_hex(et->data[k], et->len[k], sha);
-                if (rb_verify_m1_manifest_entry(et->data[x64_n], (long)et->len[x64_n],
+                if (rb_verify_m1_manifest_entry(et->data[ps], (long)et->len[ps],
                                                 et->leaves[k], sha, et->len[k]) != 0) {
-                    rb_free_embed_tape(et); rb_die("embed-tape a64 manifest sha/size mismatch");
+                    rb_free_embed_tape(et); rb_die("embed-tape portable manifest sha/size mismatch");
                 }
             }
         } else {
             char mf_buf[8192];
             size_t mf_pos = 0;
-            for (k = x64_n + 1; k < et->n; k++) {
+            for (k = ps + 1; k < ps + pc; k++) {
                 char row[256];
-                if (cx_fmt(p, sizeof p, "%s/%s", dir, et->leaves[k])) rb_die("embed-tape a64 fallback path");
-                if (sy_lstat(p, &st) != 0 || st.kind != 'f') { rb_free_embed_tape(et); rb_die("embed-tape a64 fallback missing file"); }
+                if (cx_fmt(p, sizeof p, "%s/%s", dir, et->leaves[k])) rb_die("embed-tape portable fallback path");
+                if (sy_lstat(p, &st) != 0 || st.kind != 'f') { rb_free_embed_tape(et); rb_die("embed-tape portable fallback missing file"); }
                 et->data[k] = cx_read(p, &et->len[k]);
                 if (!et->data[k] || et->len[k] == 0 || et->len[k] > 4194304UL) {
-                    rb_free_embed_tape(et); rb_die("embed-tape a64 fallback empty or oversize");
+                    rb_free_embed_tape(et); rb_die("embed-tape portable fallback empty or oversize");
                 }
                 et->crc[k] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[k], (long)et->len[k]);
                 cx_sha256_hex(et->data[k], et->len[k], sha);
                 if (cx_fmt(row, sizeof row, "%s\t%s\t%lu\n", et->leaves[k], sha, (unsigned long)et->len[k])) {
-                    rb_free_embed_tape(et); rb_die("embed-tape a64 manifest fmt");
+                    rb_free_embed_tape(et); rb_die("embed-tape portable manifest fmt");
                 }
                 size_t rl = (size_t)tx_len(row, sizeof row);
-                if (mf_pos + rl >= sizeof mf_buf) { rb_free_embed_tape(et); rb_die("embed-tape a64 manifest overflow"); }
+                if (mf_pos + rl >= sizeof mf_buf) { rb_free_embed_tape(et); rb_die("embed-tape portable manifest overflow"); }
                 mm_copy(mf_buf + mf_pos, (long)(sizeof mf_buf - mf_pos), row, (long)rl);
                 mf_pos += rl;
             }
-            et->data[x64_n] = (char *)mm_alloc((long)(mf_pos + 1));
-            if (!et->data[x64_n]) { rb_free_embed_tape(et); rb_die("embed-tape a64 manifest oom"); }
-            mm_copy(et->data[x64_n], (long)(mf_pos + 1), mf_buf, (long)mf_pos);
-            et->data[x64_n][mf_pos] = 0;
-            et->len[x64_n] = mf_pos;
-            et->crc[x64_n] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[x64_n], (long)mf_pos);
+            et->data[ps] = (char *)mm_alloc((long)(mf_pos + 1));
+            if (!et->data[ps]) { rb_free_embed_tape(et); rb_die("embed-tape portable manifest oom"); }
+            mm_copy(et->data[ps], (long)(mf_pos + 1), mf_buf, (long)mf_pos);
+            et->data[ps][mf_pos] = 0;
+            et->len[ps] = mf_pos;
+            et->crc[ps] = (unsigned)dz_crc32(0, (const unsigned char *)et->data[ps], (long)mf_pos);
         }
     }
     et->active = 1;
