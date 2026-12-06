@@ -46,11 +46,27 @@ static void ck(int ok, const char *name) {
 #define slen gk_strlen
 #define rd gk_rd_le
 #define has_bytes gk_has_bytes
-/* BSS [dlen,inoff), excluding runtime host-pointer words at 128, 136, 66080. */
-static int bss_equal(const unsigned char *a, const unsigned char *b, unsigned long long dlen, unsigned long long inoff) {
-    for (unsigned long long z = dlen; z < inoff; z++) {
-        if ((z >= 32ULL && z < 48ULL) || (z >= 65984ULL && z < 65992ULL)) continue;
+/* BSS [dlen,inoff): exact byte equality, except 4/8-byte aligned arena-relocated host-pointer words. */
+static int bss_equal(const unsigned char *a, const unsigned char *b, unsigned long long dlen, unsigned long long inoff, unsigned long long lim) {
+    unsigned long long ba = (unsigned long long)a, bb = (unsigned long long)b;
+    unsigned long long z = dlen;
+    while (z < inoff) {
+        if ((z & 3ULL) == 0ULL) {
+            if (z + 8ULL <= inoff) {
+                unsigned long long wa = rd(a + z, 8), wb = rd(b + z, 8);
+                if (wa != wb && wa >= ba && wb >= bb && (wa - ba) < lim && (wb - bb) < lim && (wa - ba) == (wb - bb)) {
+                    z += 8ULL;
+                    continue;
+                }
+            }
+            if (z + 4ULL <= inoff) {
+                if (rd(a + z, 4) != rd(b + z, 4)) return 0;
+                z += 4ULL;
+                continue;
+            }
+        }
         if (a[z] != b[z]) return 0;
+        z++;
     }
     return 1;
 }
@@ -192,7 +208,7 @@ static int run_fixtures(const unsigned char *slice, long sl, const char *label) 
         if (rcp != nat || rca != nat || rcp != (int)rp[1] || rca != (int)ra[1]) bad = 1;
         if (rp[1] != ra[1] || rp[2] != ra[2] || rp[2] == 0) bad = 1;
         if (!mp || !ma || lp != la || inoff + (unsigned long long)rn + 2ULL > lp ||
-            !mm_same(mp, ma, (long)dlen) || !bss_equal(mp, ma, dlen, inoff) ||
+            !mm_same(mp, ma, (long)dlen) || !bss_equal(mp, ma, dlen, inoff, lp) ||
             !mm_same(mp+inoff, ma+inoff, rn+2)) bad = 1;
         if (bad) {
             ok = 0;
@@ -210,8 +226,8 @@ static int bss_sensitivity(const unsigned char *slice, long sl) {
     int ok;
     if (!a || !b) { if (a) mm_free(a); if (b) mm_free(b); return 0; }
     mm_fill(a,(long)inoff,0x5a,(long)inoff); mm_fill(b,(long)inoff,0x5a,(long)inoff);
-    ok=bss_equal(a,b,dlen,inoff);
-    if (ok) { b[dlen+32]^=0xffU; ok=!bss_equal(a,b,dlen,inoff); }
+    ok=bss_equal(a,b,dlen,inoff,inoff);
+    if (ok) { b[dlen+32]^=0xffU; ok=!bss_equal(a,b,dlen,inoff,inoff); }
     if (!ok) sy_printf("FAIL\tdriveutil-s2.bss-sensitivity\tflip-offset=%llu\n",dlen+32);
     mm_free(a); mm_free(b);
     return ok;
@@ -269,19 +285,19 @@ static int abi_edges(const unsigned char *slice, long sl) {
     if (!b) return 0;
     g_budget = 200000000ULL;
     rcp=run_one(0,slice,sl,0,0,rp,&mp,&lp); rca=run_one(1,slice,sl,0,0,ra,&ma,&la);
-    ok=(rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff));
+    ok=(rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff,lp));
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     rcp=run_one(0,slice,sl,0,4,rp,&mp,&lp); rca=run_one(1,slice,sl,0,4,ra,&ma,&la);
-    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff));
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff,lp));
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     for (long i=0;i<1048577;i++) b[i]=(unsigned char)'a';
     b[0]=1; b[1048577]=0;
     rcp=run_one(0,slice,sl,b,1048578,rp,&mp,&lp); rca=run_one(1,slice,sl,b,1048578,ra,&ma,&la);
-    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff));
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff,lp));
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     /* data non-empty (non-null pointer into the arena) with length 0: guest returns 0 like the native empty path */
     rcp=run_one(0,slice,sl,b,0,rp,&mp,&lp); rca=run_one(1,slice,sl,b,0,ra,&ma,&la);
-    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff) && native_cx("")==0);
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff,lp) && native_cx("")==0);
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     mm_free(b);
     g_budget = saved;

@@ -1,0 +1,75 @@
+#pragma cx module driveutil_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+/* Authoritative S3 embedded-tape host wrapper for driveutil.o (src/driveutil.cx dv_cx).
+ * Single-TU slim glue: zero native fallback, zero host raw pointers.
+ * Request format: [hint (1 byte), path..., '\0']. */
+
+enum {
+    DUM1_BAD_ARG = 2147483646,
+    DUM1_STACK_CAP = 1024
+};
+
+static TapeUnitState driveutil_m1_unit;
+static TapeUnitSpec driveutil_m1_sp;
+static int driveutil_m1_sp_ok;
+
+static const TapeUnitSpec *driveutil_m1_spec(void) {
+    if (!driveutil_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("driveutil", &driveutil_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("DRIVEUTIL_M1_REFUSE",
+                             sr == -2 ? "unit-driveutil-not-s3" : "unit-driveutil-missing",
+                             sr);
+            return 0;
+        }
+        driveutil_m1_sp_ok = 1;
+    }
+    return &driveutil_m1_sp;
+}
+
+int dv_cx_m1(int hint, const char *s) {
+    const TapeUnitSpec *sp;
+    unsigned char stack_buf[DUM1_STACK_CAP];
+    unsigned char *buf;
+    int heap_used = 0;
+    long n = 0L;
+    long total_len;
+    long r;
+
+    sp = driveutil_m1_spec();
+    if (!sp) return -2;
+
+    if (s) {
+        while (s[n]) n = n + 1L;
+    }
+    total_len = n + 2L;
+    if (total_len <= (long)DUM1_STACK_CAP) {
+        buf = stack_buf;
+    } else {
+        buf = (unsigned char *)mm_alloc((size_t)total_len);
+        if (!buf) {
+            tape_unit_refuse("DRIVEUTIL_M1_REFUSE", "alloc-failed", -1);
+            return -2;
+        }
+        heap_used = 1;
+    }
+
+    buf[0] = (unsigned char)(hint ? 1 : 0);
+    if (n > 0L) mm_copy(buf + 1L, n, s, n);
+    buf[n + 1L] = 0;
+
+    r = tape_unit_call_bytes_inout(&driveutil_m1_unit, sp, buf, total_len);
+    if (heap_used) mm_free(buf);
+    if (r < 0L || r == (long)DUM1_BAD_ARG) {
+        tape_unit_refuse("DRIVEUTIL_M1_REFUSE", "tape-call-failed", (int)r);
+        return -2;
+    }
+    return (int)r;
+}
+
+void driveutil_m1_stats(long *calls_out, long *slice_load_ns_out,
+                        long *first_ns_out, long *repeat_ns_out) {
+    tape_unit_stats(&driveutil_m1_unit, calls_out, slice_load_ns_out, first_ns_out, repeat_ns_out);
+}

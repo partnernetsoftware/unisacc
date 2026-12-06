@@ -30,11 +30,27 @@ enum { PATH_S2_BAD = 2147483646 };
 #define slen gk_strlen
 #define rd gk_rd_le
 #define has_bytes gk_has_bytes
-/* BSS bytes [dlen,inoff), excluding runtime host-pointer words at 128, 136, 66080. */
-static int bss_equal(const unsigned char *a, const unsigned char *b, unsigned long long dlen, unsigned long long inoff) {
-    for (unsigned long long z = dlen; z < inoff; z++) {
-        if ((z >= 128ULL && z < 144ULL) || (z >= 66080ULL && z < 66088ULL)) continue;
+/* BSS bytes [dlen,inoff): exact byte equality, except 4/8-byte aligned arena-relocated host-pointer words. */
+static int bss_equal(const unsigned char *a, const unsigned char *b, unsigned long long dlen, unsigned long long inoff, unsigned long long lim) {
+    unsigned long long ba = (unsigned long long)a, bb = (unsigned long long)b;
+    unsigned long long z = dlen;
+    while (z < inoff) {
+        if ((z & 3ULL) == 0ULL) {
+            if (z + 8ULL <= inoff) {
+                unsigned long long wa = rd(a + z, 8), wb = rd(b + z, 8);
+                if (wa != wb && wa >= ba && wb >= bb && (wa - ba) < lim && (wb - bb) < lim && (wa - ba) == (wb - bb)) {
+                    z += 8ULL;
+                    continue;
+                }
+            }
+            if (z + 4ULL <= inoff) {
+                if (rd(a + z, 4) != rd(b + z, 4)) return 0;
+                z += 4ULL;
+                continue;
+            }
+        }
         if (a[z] != b[z]) return 0;
+        z++;
     }
     return 1;
 }
@@ -197,7 +213,7 @@ static int run_fixtures(const unsigned char *slice, long sl, int mutated, const 
         if (rp[2] != ra[2] || rp[2] == 0) bad = 1;
         /* Arena: compare DATA and the input window (guest-visible bytes); runtime argv/BSS bookkeeping is not guest output. */
         if (!mp || !ma || lp != la || inoff + (unsigned long long)rn + 2ULL > lp ||
-            !mm_same(mp, ma, (long)dlen) || !bss_equal(mp, ma, dlen, inoff) ||
+            !mm_same(mp, ma, (long)dlen) || !bss_equal(mp, ma, dlen, inoff, lp) ||
             !mm_same(mp + inoff, ma + inoff, rn + 2)) bad = 1;
         if ((int)rp[1] != nat) bad = 1;
         if (bad) {
@@ -226,7 +242,7 @@ static int abi_case(const unsigned char *slice, long sl, const unsigned char *in
     int ok = (rp[0] == 0 && ra[0] == 0 && rcp == expected && rca == expected &&
               rp[1] == (unsigned long long)expected && ra[1] == (unsigned long long)expected &&
               rp[2] == ra[2] && rp[2] > 0 && lp == la && mp && ma &&
-              mm_same(mp, ma, (long)dlen) && bss_equal(mp, ma, dlen, inoff) &&
+              mm_same(mp, ma, (long)dlen) && bss_equal(mp, ma, dlen, inoff, lp) &&
               mm_same(mp + inoff, ma + inoff, inn));
     if (!ok) sy_printf("FAIL\tpath-s2.abi\t%s\texpected=%d\tportable=%d\tasm=%d\trc=%d/%d\tsteps=%llu/%llu\n",
                        name, expected, (int)rp[1], (int)ra[1], rcp, rca, rp[2], ra[2]);
@@ -264,8 +280,8 @@ static int bss_sensitivity(const unsigned char *slice, long sl) {
     int ok;
     if (!a || !b) { if (a) mm_free(a); if (b) mm_free(b); return 0; }
     mm_fill(a,(long)inoff,0x5a,(long)inoff); mm_fill(b,(long)inoff,0x5a,(long)inoff);
-    ok = bss_equal(a,b,dlen,inoff);
-    if (ok) { b[dlen+32] ^= 0xffU; ok = !bss_equal(a,b,dlen,inoff); }
+    ok = bss_equal(a,b,dlen,inoff,inoff);
+    if (ok) { b[dlen+32] ^= 0xffU; ok = !bss_equal(a,b,dlen,inoff,inoff); }
     if (!ok) sy_printf("FAIL\tpath-s2.bss-sensitivity\tflip-offset=%llu\n", dlen+32);
     mm_free(a); mm_free(b);
     return ok;
