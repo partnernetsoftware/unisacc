@@ -1,0 +1,91 @@
+#pragma cx module path_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.heap
+/* Authoritative S3 embedded-tape host wrapper for path.o (cx/driver/path.cx).
+ * Single-TU slim glue: zero native fallback, zero libc, zero platform macros.
+ * Exports cxp_m1_* to avoid iface-hash symbol collision with path.cx. */
+
+enum {
+    PATH_M1_ZCAP    = 1048576,
+    PATH_M1_SBUF    = 1024,
+    PATH_M1_BAD_ARG = 2147483646
+};
+
+static TapeUnitState path_m1_unit;
+static TapeUnitSpec path_m1_sp;
+static int path_m1_sp_ok;
+
+static const TapeUnitSpec *path_m1_spec(void) {
+    if (!path_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("path", &path_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("PATH_M1_REFUSE",
+                             sr == -2 ? "unit-path-not-s3" : "unit-path-missing",
+                             sr);
+            return 0;
+        }
+        path_m1_sp_ok = 1;
+    }
+    return &path_m1_sp;
+}
+
+static long path_m1_zlen(const char *s) {
+    long i;
+    for (i = 0L; i < (long)PATH_M1_ZCAP; i = i + 1L) {
+        if (!s[i]) return i;
+    }
+    return -1L;
+}
+
+static int path_m1_call(int op, const char *s) {
+    const TapeUnitSpec *sp;
+    unsigned char sbuf[PATH_M1_SBUF];
+    unsigned char *buf;
+    long n, len, i, r;
+    int heap;
+
+    if (!s) return 0;
+    n = path_m1_zlen(s);
+    if (n < 0L) return 0;
+
+    sp = path_m1_spec();
+    if (!sp) return 0;
+
+    len = n + 2L;
+    if (len <= (long)PATH_M1_SBUF) {
+        buf = sbuf;
+        heap = 0;
+    } else {
+        buf = (unsigned char *)mm_alloc((size_t)len);
+        if (!buf) {
+            tape_unit_refuse("PATH_M1_REFUSE", "oom", -1);
+            return 0;
+        }
+        heap = 1;
+    }
+
+    buf[0] = (unsigned char)op;
+    for (i = 0L; i < n; i = i + 1L) buf[i + 1L] = (unsigned char)s[i];
+    buf[n + 1L] = 0;
+
+    r = tape_unit_call_bytes_inout(&path_m1_unit, sp, buf, len);
+    if (heap) mm_free(buf);
+    if (r < 0L || r == (long)PATH_M1_BAD_ARG) {
+        tape_unit_refuse("PATH_M1_REFUSE",
+                         r < 0L ? "tape-call-failed" : "guest-bad-arg",
+                         (int)r);
+        return 0;
+    }
+    return (int)r;
+}
+
+int cxp_m1_tapebin_path(const char *path) { return path_m1_call(1, path); }
+int cxp_m1_tape_path(const char *path) { return path_m1_call(2, path); }
+int cxp_m1_object_path(const char *path) { return path_m1_call(3, path); }
+int cxp_m1_archive_path(const char *path) { return path_m1_call(4, path); }
+int cxp_m1_tapebin_target(const char *target) { return path_m1_call(5, target); }
+
+void path_m1_stats(long *calls_out, long *slice_load_ns_out,
+                   long *first_ns_out, long *repeat_ns_out) {
+    tape_unit_stats(&path_m1_unit, calls_out, slice_load_ns_out, first_ns_out, repeat_ns_out);
+}
