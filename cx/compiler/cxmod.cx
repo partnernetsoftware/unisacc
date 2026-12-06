@@ -199,6 +199,22 @@ int cxm_len(char *s) { return cxm_i_len(s); }
 int cxm_eq(char *a, char *b) { return cxm_i_eq(a, b); }
 int cxm_eqsn(char *a, char *b, int n) { return cxm_i_eqsn(a, b, n); }
 int cxm_eqn(char *a, int n, char *b) { return cxm_i_eqn(a, n, b); }
+static unsigned char cxm_cht[256];
+static int cxm_cht_ready = 0;
+static void cxm_cht_init(void) {
+    int c;
+    if (cxm_cht_ready) return;
+    c = 0;
+    while (c < 256) {
+        unsigned char f = 0;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') f = f | 1;
+        if (c <= 32) f = f | 2;
+        if (c >= '0' && c <= '9') f = f | 4;
+        cxm_cht[c] = f;
+        c = c + 1;
+    }
+    cxm_cht_ready = 1;
+}
 int cxm_idch(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 int cxm_cpy(char *d, char *s, int cap) { return cxm_i_cpy(d, s, cap); }
 int cxm_cpyn(char *d, char *s, int n, int cap) { return cxm_i_cpyn(d, s, n, cap); }
@@ -414,10 +430,10 @@ int cxm_load(char *path, int u) {
    (and the splice mark) is skipped.  Sets cxm_tokb/cxm_tokl (0 at the end) and returns the index after it. */
 int cxm_tok(char *s, int i, int e) {
     int q;
-    while (i < e && (s[i] & 255) <= 32) i = i + 1;
+    while (i < e && (cxm_cht[(unsigned char)s[i]] & 2)) i = i + 1;
     cxm_tokb = i; cxm_tokl = 0;
     if (i >= e) return e;
-    if (cxm_idch(s[i] & 255)) { while (i < e && cxm_idch(s[i] & 255)) i = i + 1; cxm_tokl = i - cxm_tokb; return i; }
+    if (cxm_cht[(unsigned char)s[i]] & 1) { while (i < e && (cxm_cht[(unsigned char)s[i]] & 1)) i = i + 1; cxm_tokl = i - cxm_tokb; return i; }
     if (s[i] == '"' || s[i] == 39) {
         q = s[i]; i = i + 1;
         while (i < e && s[i] != q) { if (s[i] == '\\') i = i + 1; i = i + 1; }
@@ -891,11 +907,11 @@ static int cxf_lex(void) {
             q = c; i = i + 1;
             while (i < n && s[i] != q && s[i] != '\n') { if (s[i] == '\\') i = i + 1; i = i + 1; }
             i = i + 1; cxf_k[cxf_nt] = 3;
-        } else if (cxm_idch(c) && !(c >= '0' && c <= '9')) {
-            while (i < n && cxm_idch(s[i] & 255)) i = i + 1;
+        } else if ((cxm_cht[c] & 1) && !(cxm_cht[c] & 4)) {
+            while (i < n && (cxm_cht[(unsigned char)s[i]] & 1)) i = i + 1;
             cxf_k[cxf_nt] = 1;
-        } else if (c >= '0' && c <= '9') {
-            while (i < n && (cxm_idch(s[i] & 255) || s[i] == '.')) i = i + 1;
+        } else if (cxm_cht[c] & 4) {
+            while (i < n && ((cxm_cht[(unsigned char)s[i]] & 1) || s[i] == '.')) i = i + 1;
             cxf_k[cxf_nt] = 3;
         } else { i = i + 1; cxf_k[cxf_nt] = 2; }
         cxf_n[cxf_nt] = i - cxf_o[cxf_nt];
@@ -1549,9 +1565,29 @@ int cxm_scan(int u, int mode) {
     s = cxm_src; n = cxm_nsrc; i = 0; line = 1; bol = 1; depth = 0; cond = 0; seen = 0;
     ib = 0 - 1; iline = 0; icond = 0; body = 0 - 1; eq = 0; last = 0;
     cxm_nitem = 0; cxm_nmac = 0; cxm_nexp = 0; cxm_modseen = 0; cxm_nown = 0; cxm_safe = 0; cxm_nuns = 0; cxf_nrel = 0;
+    if (mode == 0) {
+        while (i < n) {
+            while (i < n && s[i] != '\n' && (cxm_cht[(unsigned char)s[i]] & 2)) i = i + 1;
+            if (i >= n) break;
+            if (s[i] == '\n') { line = line + 1; i = i + 1; continue; }
+            if (s[i] == '#') {
+                if (cxm_directive(u, mode, i, line, &cond, seen, &e)) return 1;
+                i = e;
+                if (cxm_safe || cxm_nown > 0) { bol = 0; break; }
+                continue;
+            }
+            seen = 1;
+            {
+                long nl = cxm_i_ch(s + i, '\n', n - i);
+                if (nl < 0) { i = n; break; }
+                i = i + (int)nl + 1;
+                line = line + 1;
+            }
+        }
+    }
     while (i < n) {
         if (s[i] == '\n') { line = line + 1; bol = 1; i = i + 1; continue; }
-        if ((s[i] & 255) <= 32) { i = i + 1; continue; }
+        if (cxm_cht[(unsigned char)s[i]] & 2) { i = i + 1; continue; }
         if (bol && s[i] == '#') {
             if (cxm_directive(u, mode, i, line, &cond, seen, &e)) return 1;
             i = e; continue;
@@ -1565,7 +1601,7 @@ int cxm_scan(int u, int mode) {
             if (i < n && s[i] == q) i = i + 1;
             last = q; continue;
         }
-        if (cxm_idch(s[i] & 255)) { while (i < n && cxm_idch(s[i] & 255)) i = i + 1; last = 'a'; continue; }
+        if (cxm_cht[(unsigned char)s[i]] & 1) { while (i < n && (cxm_cht[(unsigned char)s[i]] & 1)) i = i + 1; last = 'a'; continue; }
         if (s[i] == '(' || s[i] == '[') depth = depth + 1;
         if (s[i] == ')' || s[i] == ']') { if (depth > 0) depth = depth - 1; }
         if (s[i] == '=' && depth == 0) eq = 1;
@@ -2248,14 +2284,20 @@ int cxm_hasinc(void) {
    name in a unit that has an #include. A call whose name some other unit defines, and this unit cannot see, is refused. */
 int cxm_scanreg(int u, char *s, int b, int e, int line) {
     int i; int from; int paren; int indecl; int seeneq;
+    int has_la; int la_b; int la_l; int la_after;
     i = b; from = b; paren = 0; indecl = 0; seeneq = 0;
-    while (i < e) {
-        int tb; int tl; int after; int look; int line_here;
-        i = cxm_tok(s, i, e);
-        if (cxm_tokl == 0) break;
-        while (from < cxm_tokb) { if (s[from] == '\n') line = line + 1; from = from + 1; }
-        tb = cxm_tokb; tl = cxm_tokl; after = i; line_here = line; from = after;
-        if (tl == 1 && !cxm_idch(s[tb] & 255)) {
+    has_la = 0; la_b = 0; la_l = 0; la_after = 0;
+    while (has_la || i < e) {
+        int tb; int tl; int after; int look; unsigned char ch;
+        if (has_la) {
+            tb = la_b; tl = la_l; after = la_after; i = after; has_la = 0;
+        } else {
+            i = cxm_tok(s, i, e);
+            if (cxm_tokl == 0) break;
+            tb = cxm_tokb; tl = cxm_tokl; after = i;
+        }
+        ch = cxm_cht[(unsigned char)s[tb]];
+        if (tl == 1 && !(ch & 1)) {
             if (s[tb] == '(') paren = paren + 1;
             else if (s[tb] == ')') { if (paren > 0) paren = paren - 1; }
             else if (s[tb] == '{' || s[tb] == '}') { indecl = 0; seeneq = 0; }
@@ -2263,11 +2305,12 @@ int cxm_scanreg(int u, char *s, int b, int e, int line) {
             else if (s[tb] == '=' && paren == 0) { seeneq = 1; indecl = 0; }
             continue;
         }
-        if (!cxm_idch(s[tb] & 255) || (s[tb] >= '0' && s[tb] <= '9')) continue;
+        if (!(ch & 1) || (ch & 4)) continue;
         if (paren == 0 && !indecl && !seeneq && cxm_declword(s + tb, tl)) { indecl = 1; continue; }
         look = cxm_tok(s, after, e);
         if (cxm_tokl == 0) break;
-        if (cxm_tokl == 1 && s[cxm_tokb] == ')') {
+        la_b = cxm_tokb; la_l = cxm_tokl; la_after = look; has_la = 1;
+        if (la_l == 1 && s[la_b] == ')') {
             int p1; int p2;
             p1 = cxm_backc(s, b, tb);
             if (p1 >= b && s[p1] == '*') {
@@ -2275,25 +2318,25 @@ int cxm_scanreg(int u, char *s, int b, int e, int line) {
                 if (p2 >= b && s[p2] == '(' && cxm_addloc(u, s + tb, tl)) return 1;
             }
         }
-        if (cxm_tokl == 1 && s[cxm_tokb] == '(' && cxm_isskip(s + tb, tl)) {
-            i = cxm_skipgrp(s, look, e); from = after; continue;
+        if (la_l == 1 && s[la_b] == '(' && cxm_isskip(s + tb, tl)) {
+            has_la = 0; i = cxm_skipgrp(s, look, e); continue;
         }
-        if (cxm_tokl == 1 && s[cxm_tokb] == '(') {
+        if (la_l == 1 && s[la_b] == '(') {
             if (indecl && paren == 0 && !seeneq) { if (cxm_addloc(u, s + tb, tl)) return 1; }
             else if (!cxm_ismac(s + tb, tl)) {
                 char nm[CXM_SYMW]; int owner; int pc;
                 cxm_cpyn(nm, s + tb, tl, CXM_SYMW);
                 pc = cxm_backc(s, b, tb);
-                if (pc >= b && (s[pc] == '.' || (s[pc] == '>' && pc > b && s[pc - 1] == '-'))) { i = cxm_tokb; from = after; continue; }
-                if (cxm_declprev(s, b, pc)) { if (cxm_addloc(u, nm, tl)) return 1; i = cxm_tokb; from = after; continue; }
-                if (cxm_unitinc) { i = cxm_tokb; from = after; continue; }
+                if (pc >= b && (s[pc] == '.' || (s[pc] == '>' && pc > b && s[pc - 1] == '-'))) continue;
+                if (cxm_declprev(s, b, pc)) { if (cxm_addloc(u, nm, tl)) return 1; continue; }
+                if (cxm_unitinc) continue;
                 if (cxm_owner(nm, &owner) && owner != u && !cxm_sees(u, nm)) {
-                    cxm_callerr(u, line_here, nm, owner); cxm_badcalls = 1;
+                    while (from < tb) { if (s[from] == '\n') line = line + 1; from = from + 1; }
+                    cxm_callerr(u, line, nm, owner); cxm_badcalls = 1;
                 }
             }
-            i = cxm_tokb; from = after; continue;
+            continue;
         }
-        i = cxm_tokb; from = after;
     }
     return 0;
 }
@@ -2309,6 +2352,7 @@ int cxm_checkcalls(void) {
         if (r > 0) return 1;
         if (r < 0) { u = u + 1; continue; }
         cxm_unitinc = cxm_hasinc();
+        if (cxm_unitinc) { u = u + 1; continue; }
         if (cxm_scan(u, 1)) return 1;
         k = 0;
         while (k < cxm_nitem) {
@@ -2323,6 +2367,7 @@ int cxm_checkcalls(void) {
    0 with cxm_n units (cxm_arg[u] is the path to compile, the given string for a command-line unit), 1 refused. */
 static int cxm_plan_inner(char **paths, int n) {
     int u; int k; int t; int v; int r; int direct;
+    cxm_cht_init();
     cxm_n = 0; cxm_on = 1; cxm_symreset(); cxm_nift = 0; cxm_ntopo = 0; cxm_nstk = 0; cxm_nren = 0;
     cxm_rootn = n;
     u = 0;
@@ -2457,6 +2502,7 @@ int cxm_planprint(char **opt, int nopt) {
 /* -cx-interface M.cx: the CXIF of one module, printed */
 static int cxm_interface_inner(char *path) {
     int r;
+    cxm_cht_init();
     cxm_on = 0; cxm_n = 1; cxm_symreset(); cxm_nift = 0;
     cxm_arg[0] = path;
     if (cxm_norm(path, cxm_path[0])) cxm_cpy(cxm_path[0], path, CXM_PATHW);
@@ -2659,7 +2705,9 @@ static int cxm_memo_chk(char *b, int n, char *xh, char *root) {
         if (b[at] == 's' && cxm_addsym(b + at + 2, cxm_len(b + at + 2), 1, 0, 0, 0, 0)) return 1;
         at = at + cxm_len(b + at) + 1;
     }
+    cxm_cht_init();
     cxm_unitinc = cxm_hasinc();
+    if (cxm_unitinc) return 0;
     if (cxm_scan(0, 1)) return 1;
     k = 0;
     while (k < cxm_nitem) {
