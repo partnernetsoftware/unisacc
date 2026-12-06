@@ -430,12 +430,26 @@ tape_run_x86_64:
     /* A1 fast path: op 0 (imm with 1-byte non-neg SLEB, 4 bytes). */
     testl %eax,%eax
     jz .Lfast_imm
-    /* A1 fast path: op 28 (jumpz with 1-byte ULEB, 4 bytes). */
+    /* A1 fast path: op 21..22 (load64/store64 with 1-byte SLEB, 4 bytes). */
+    leal -21(%rax),%ecx
+    cmpl $1,%ecx
+    jbe .Lfast_mem64
+    /* A1 fast path: op 23..24 (loadn/storen with 1-byte SLEB + 1-byte width, 6 bytes). */
+    leal -23(%rax),%ecx
+    cmpl $1,%ecx
+    jbe .Lfast_memn
+    /* A1 fast path: op 28 (jumpz with 1/2-byte ULEB, 4/5 bytes). */
     cmpl $28,%eax
     je .Lfast_jumpz
-    /* A1 fast path: op 27 (jump with 1-byte ULEB, 3 bytes). */
+    /* A1 fast path: op 27 (jump with 1/2-byte ULEB, 3/4 bytes). */
     cmpl $27,%eax
     je .Lfast_jump
+    /* A1 fast path: op 29 (call with 1/2-byte ULEB, 3/4 bytes). */
+    cmpl $29,%eax
+    je .Lfast_call
+    /* A1 fast path: op 38 (frame with 1-byte SLEB, 3 bytes). */
+    cmpl $38,%eax
+    je .Lfast_frame
     /* A1 fast path: op 37 (ret, 1 byte) and op 47 (nop, 1 byte). */
     cmpl $37,%eax
     je .Lfast_ret
@@ -496,13 +510,79 @@ tape_run_x86_64:
     movslq (%r8,%rax,4),%r9
     addq %r8,%r9
     jmp *%r9
+.Lfast_mem64:
+    cmpb $0,2(%rbx)
+    jne .Lslow_decode
+    movzbl 3(%rbx),%r8d
+    testb $0x80,%r8b
+    jnz .Lslow_decode
+    shlb $1,%r8b
+    sarb $1,%r8b
+    movsbq %r8b,%r8
+    movl %eax,%r10d
+    movq $8,%r9
+    movzbl 1(%rbx),%ecx
+    addq $4,%rbx
+    decq %rbp
+    movl %ecx,%edx
+    andl $15,%ecx
+    shrl $4,%edx
+    movq 48(%rsp,%rcx,8),%rdi
+    cmpl $21,%r10d
+    jne .Lrun_mem_offset_ready
+    movq 48(%rsp,%rdx,8),%rdi
+    jmp .Lrun_mem_offset_ready
+.Lfast_memn:
+    cmpb $0,2(%rbx)
+    jne .Lslow_decode
+    movzbl 3(%rbx),%r8d
+    testb $0x80,%r8b
+    jnz .Lslow_decode
+    cmpb $1,4(%rbx)
+    ja .Lslow_decode
+    movzbl 5(%rbx),%r9d
+    testl %r9d,%r9d
+    jz .Lslow_decode
+    cmpl $8,%r9d
+    ja .Lslow_decode
+    leal -1(%r9),%r11d
+    testl %r9d,%r11d
+    jnz .Lslow_decode
+    shlb $1,%r8b
+    sarb $1,%r8b
+    movsbq %r8b,%r8
+    movl %eax,%r10d
+    movzbl 1(%rbx),%ecx
+    addq $6,%rbx
+    decq %rbp
+    movl %ecx,%edx
+    andl $15,%ecx
+    shrl $4,%edx
+    movq 48(%rsp,%rcx,8),%rdi
+    cmpl $23,%r10d
+    jne .Lrun_mem_offset_ready
+    movq 48(%rsp,%rdx,8),%rdi
+    jmp .Lrun_mem_offset_ready
 .Lfast_jump:
     cmpb $1,1(%rbx)
     jne .Lslow_decode
     movzbl 2(%rbx),%eax
     testb $0x80,%al
-    jnz .Lslow_decode
+    jnz .Lfast_jump_2b
     addq $3,%rbx
+    decq %rbp
+    xorl %r11d,%r11d
+    jmp .Lrun_checked_target
+.Lfast_jump_2b:
+    movzbl 3(%rbx),%ecx
+    testl %ecx,%ecx
+    jz .Lslow_decode
+    testb $0x80,%cl
+    jnz .Lslow_decode
+    andl $0x7f,%eax
+    shll $7,%ecx
+    orl %ecx,%eax
+    addq $4,%rbx
     decq %rbp
     xorl %r11d,%r11d
     jmp .Lrun_checked_target
@@ -511,7 +591,7 @@ tape_run_x86_64:
     jne .Lslow_decode
     movzbl 3(%rbx),%eax
     testb $0x80,%al
-    jnz .Lslow_decode
+    jnz .Lfast_jumpz_2b
     movzbl 1(%rbx),%ecx
     andl $15,%ecx
     addq $4,%rbx
@@ -520,6 +600,58 @@ tape_run_x86_64:
     jne .Lrun_next
     xorl %r11d,%r11d
     jmp .Lrun_checked_target
+.Lfast_jumpz_2b:
+    movzbl 4(%rbx),%edx
+    testl %edx,%edx
+    jz .Lslow_decode
+    testb $0x80,%dl
+    jnz .Lslow_decode
+    movzbl 1(%rbx),%ecx
+    andl $15,%ecx
+    addq $5,%rbx
+    decq %rbp
+    cmpq $0,48(%rsp,%rcx,8)
+    jne .Lrun_next
+    andl $0x7f,%eax
+    shll $7,%edx
+    orl %edx,%eax
+    xorl %r11d,%r11d
+    jmp .Lrun_checked_target
+.Lfast_call:
+    cmpb $1,1(%rbx)
+    jne .Lslow_decode
+    movzbl 2(%rbx),%eax
+    testb $0x80,%al
+    jnz .Lfast_call_2b
+    addq $3,%rbx
+    decq %rbp
+    movl $1,%r11d
+    jmp .Lrun_checked_target
+.Lfast_call_2b:
+    movzbl 3(%rbx),%ecx
+    testl %ecx,%ecx
+    jz .Lslow_decode
+    testb $0x80,%cl
+    jnz .Lslow_decode
+    andl $0x7f,%eax
+    shll $7,%ecx
+    orl %ecx,%eax
+    addq $4,%rbx
+    decq %rbp
+    movl $1,%r11d
+    jmp .Lrun_checked_target
+.Lfast_frame:
+    cmpb $0,1(%rbx)
+    jne .Lslow_decode
+    movzbl 2(%rbx),%eax
+    testb $0x80,%al
+    jnz .Lslow_decode
+    shlb $1,%al
+    sarb $1,%al
+    movsbq %al,%rax
+    addq $3,%rbx
+    decq %rbp
+    jmp .Lrun_frame_have_delta
 .Lfast_ret:
     incq %rbx
     decq %rbp
@@ -570,6 +702,7 @@ tape_run_x86_64:
     movq 48(%rsp,%rdx,8),%rdi
 .Lrun_mem_offset:
     movq 8(%rsp),%r8
+.Lrun_mem_offset_ready:
     testq %r8,%r8
     js .Lrun_mem_negative
     addq %r8,%rdi
@@ -759,6 +892,7 @@ tape_run_x86_64:
     jmp .Lrun_next
 .Lrun_frame:
     movq 8(%rsp),%rax
+.Lrun_frame_have_delta:
     movq 104(%rsp),%rcx
     testq %rax,%rax
     js .Lrun_frame_release
