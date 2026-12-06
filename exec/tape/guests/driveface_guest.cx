@@ -128,8 +128,10 @@ static char *at_cap; static us_i64 at_capn;                    /* -S: bk_object 
 /* ---- small helpers ---- */
 int at_slen(char *s) { int n; n = 0; while (s[n]) n = n + 1; return n; }
 int at_is(char *a, int an, char *b) {          /* a[0..an) equals the C string b */
-    if (an < 0 || at_slen(b) != an) return 0;
-    return an == 0 || __tape_mem_cmp(a, b, (long)an) == 0;
+    if (an <= 0) return an == 0 && b[0] == 0;
+    if (a[0] != b[0]) return 0;
+    if (at_slen(b) != an) return 0;
+    return __tape_mem_cmp(a, b, (long)an) == 0;
 }
 int at_idc(int c) {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36;
@@ -387,19 +389,80 @@ static char *at_r8[16] = { "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "
 static char *at_r8h[4] = { "ah", "ch", "dh", "bh" };
 /* a register name (without %): class 8/16/32/64, 128 = xmm; *hi for ah..bh */
 int at_xreg(char *s, int n, int *cls, int *hi) {
-    int k;
+    int c0;
     *hi = 0;
-    k = 0;
-    while (k < 16) {
-        if (at_is(s, n, at_r64[k])) { *cls = 64; return k; }
-        if (at_is(s, n, at_r32[k])) { *cls = 32; return k; }
-        if (at_is(s, n, at_r16[k])) { *cls = 16; return k; }
-        if (at_is(s, n, at_r8[k])) { *cls = 8; return k; }
-        k = k + 1;
+    if (n < 2 || n > 5) return 0 - 1;
+    c0 = s[0];
+    if (c0 == 114) { /* 'r': rax..rdi, r8..r15[d|w|b] */
+        if (s[1] >= 48 && s[1] <= 57) {
+            int r; int idx;
+            if (s[1] == 56 || s[1] == 57) { r = s[1] - 48; idx = 2; }
+            else if (s[1] == 49 && n >= 3 && s[2] >= 48 && s[2] <= 53) { r = 10 + (s[2] - 48); idx = 3; }
+            else return 0 - 1;
+            if (idx == n) { *cls = 64; return r; }
+            if (idx + 1 == n) {
+                if (s[idx] == 100) { *cls = 32; return r; }
+                if (s[idx] == 119) { *cls = 16; return r; }
+                if (s[idx] == 98) { *cls = 8; return r; }
+            }
+            return 0 - 1;
+        }
+        if (n == 3) {
+            int k = 0;
+            while (k < 8) {
+                if (s[1] == at_r64[k][1] && s[2] == at_r64[k][2]) { *cls = 64; return k; }
+                k = k + 1;
+            }
+        }
+        return 0 - 1;
     }
-    k = 0; while (k < 4) { if (at_is(s, n, at_r8h[k])) { *cls = 8; *hi = 1; return k + 4; } k = k + 1; }
-    if (n >= 4 && n <= 5 && at_is(s, 3, "xmm")) {
-        us_i64 v; if (at_num(s + 3, n - 3, &v) && v >= 0 && v < 16) { *cls = 128; return (int)v; }
+    if (c0 == 101) { /* 'e': eax..edi */
+        if (n == 3) {
+            int k = 0;
+            while (k < 8) {
+                if (s[1] == at_r32[k][1] && s[2] == at_r32[k][2]) { *cls = 32; return k; }
+                k = k + 1;
+            }
+        }
+        return 0 - 1;
+    }
+    if (c0 == 120) { /* 'x': xmm0..xmm15 */
+        if (n >= 4 && s[1] == 109 && s[2] == 109) {
+            us_i64 v;
+            if (at_num(s + 3, n - 3, &v) && v >= 0 && v < 16) { *cls = 128; return (int)v; }
+        }
+        return 0 - 1;
+    }
+    if (n == 2) {
+        int c1 = s[1];
+        if (c1 == 108) { /* al, cl, dl, bl */
+            if (c0 == 97) { *cls = 8; return 0; }
+            if (c0 == 99) { *cls = 8; return 1; }
+            if (c0 == 100) { *cls = 8; return 2; }
+            if (c0 == 98) { *cls = 8; return 3; }
+            return 0 - 1;
+        }
+        if (c1 == 104) { /* ah, ch, dh, bh */
+            if (c0 == 97) { *cls = 8; *hi = 1; return 4; }
+            if (c0 == 99) { *cls = 8; *hi = 1; return 5; }
+            if (c0 == 100) { *cls = 8; *hi = 1; return 6; }
+            if (c0 == 98) { *cls = 8; *hi = 1; return 7; }
+            return 0 - 1;
+        }
+        {
+            int k = 0;
+            while (k < 8) {
+                if (c0 == at_r16[k][0] && c1 == at_r16[k][1]) { *cls = 16; return k; }
+                k = k + 1;
+            }
+        }
+        return 0 - 1;
+    }
+    if (n == 3 && s[2] == 108) { /* spl, bpl, sil, dil */
+        if (c0 == 115 && s[1] == 112) { *cls = 8; return 4; }
+        if (c0 == 98 && s[1] == 112) { *cls = 8; return 5; }
+        if (c0 == 115 && s[1] == 105) { *cls = 8; return 6; }
+        if (c0 == 100 && s[1] == 105) { *cls = 8; return 7; }
     }
     return 0 - 1;
 }
@@ -862,17 +925,36 @@ int at_xtry(struct at_xrow *r, us_i64 addr, int forcelong) {
    not in the subset.  at_short tells the layout whether a short branch form
    was taken (so it can be forced long). */
 static int at_short; static int at_j32;
+static int at_xbuck_init;
+static int at_xhead[256];
+static int at_xnext[512];
+static void at_init_xbuck(void) {
+    int i; int k; int tail[256];
+    if (at_xbuck_init) return;
+    i = 0; while (i < 256) { at_xhead[i] = -1; tail[i] = -1; i = i + 1; }
+    k = 0;
+    while (at_xt[k].mn && k < 512) {
+        int c = at_xt[k].mn[0] & 255;
+        at_xnext[k] = -1;
+        if (tail[c] < 0) at_xhead[c] = k;
+        else at_xnext[tail[c]] = k;
+        tail[c] = k;
+        k = k + 1;
+    }
+    at_xbuck_init = 1;
+}
 int at_xenc(char *s, int n, us_i64 addr, int forcelong, char *out) {
     int k; int i;
     at_eo = out; at_unk = 0;
-    if (!at_split(s, n)) return 0 - 1;
+    if (!at_split(s, n) || at_mnl <= 0) return 0 - 1;
     i = 0; while (i < at_nop) { if (i >= 4 || !at_xop(i, at_op[i], at_opl[i])) return 0 - 1; i = i + 1; }
-    k = 0;
-    while (at_xt[k].mn) {
+    if (!at_xbuck_init) at_init_xbuck();
+    k = at_xhead[at_mn[0] & 255];
+    while (k >= 0) {
         if (at_is(at_mn, at_mnl, at_xt[k].mn)) {
             if (at_xtry(&at_xt[k], addr, forcelong)) { at_short = at_xt[k].form == XF_J8; at_j32 = at_xt[k].form == XF_J32; return at_el; }
         }
-        k = k + 1;
+        k = at_xnext[k];
     }
     return 0 - 1;
 }
@@ -1496,22 +1578,41 @@ int at_axenc(us_i64 addr) {
     }
     return 0;
 }
+static int at_abuck_init;
+static int at_ahead[256];
+static int at_anext[512];
+static void at_init_abuck(void) {
+    int i; int k; int tail[256];
+    if (at_abuck_init) return;
+    i = 0; while (i < 256) { at_ahead[i] = -1; tail[i] = -1; i = i + 1; }
+    k = 0;
+    while (at_at[k].mn && k < 512) {
+        int c = at_at[k].mn[0] & 255;
+        at_anext[k] = -1;
+        if (tail[c] < 0) at_ahead[c] = k;
+        else at_anext[tail[c]] = k;
+        tail[c] = k;
+        k = k + 1;
+    }
+    at_abuck_init = 1;
+}
 int at_aenc(char *s, int n, us_i64 addr, char *out) {
     int k;
     at_eo = out; at_el = 0; at_unk = 0;
-    if (!at_split(s, n) || at_rex) return 0 - 1;
+    if (!at_split(s, n) || at_rex || at_mnl <= 0) return 0 - 1;
     at_nr = 0;
     k = at_axenc(addr);
     if (k < 0) return -1;
     if (k > 0) { at_e32(at_aw); return 4; }
-    k = 0;
-    while (at_at[k].mn) {
+    if (!at_abuck_init) at_init_abuck();
+    k = at_ahead[at_mn[0] & 255];
+    while (k >= 0) {
         if (at_atry(&at_at[k], addr)) {
             /* relocated fields carry zero (the linker fills them) */
             at_e32(at_aw);
             return 4;
         }
-        k = k + 1;
+        k = at_anext[k];
     }
     return 0 - 1;
 }
@@ -1861,7 +1962,7 @@ int at_nm(char *o, us_i64 n) {
 /* ==== the assembler ==== */
 /* items: one per text line that emits (instruction or bytes) or defines a label */
 #define AT_MAXI 65536
-static char **at_il; static int *at_ilen; static int *at_iline; static us_i64 *at_iaddr; static char *at_ik; static char *at_ilong; static int *at_isym; static int *at_isz;
+static char **at_il; static int *at_ilen; static int *at_iline; static us_i64 *at_iaddr; static char *at_ik; static char *at_ilong; static char *at_ivar; static int *at_isym; static int *at_isz;
 static int at_ni;
 static char *at_ttext; static us_i64 at_tn;              /* final text */
 static char *at_tdata; static us_i64 at_dn; static us_i64 at_bn;
@@ -1964,24 +2065,31 @@ int at_parse(char *src, us_i64 n) {
     us_i64 p; at_ni = 0; at_cursec = 1; at_dn = 0; at_bn = 0; at_tpn = 0; at_lineno = 0;
     p = 0;
     while (p < n) {
-        us_i64 e; char *s; int l; int k;
-        e = p; while (e < n && src[e] != 10) e = e + 1;
+        us_i64 e; char *s; int l; int k; long nl;
+        nl = __tape_mem_chr(src + p, 10, (long)(n - p));
+        e = (nl >= 0) ? (p + (us_i64)nl) : n;
         s = src + p; l = (int)(e - p); p = e + 1; at_lineno = at_lineno + 1;
-        /* comments: `#` at line start; `//` (arm64) or `#` after an operand (x86) */
-        {   int q; int inq; int lead; q = 0; inq = 0; lead = 1;
-            while (q < l) {
-                if (s[q] == 34) inq = !inq;
-                if (!inq) {
-                    if (s[q] == 47 && q + 1 < l && s[q + 1] == 47) break;
-                    /* x86: # starts a comment anywhere; arm64 only at line start (# is an immediate) */
-                    if (s[q] == 35 && (at_arch == 0 || lead)) break;
-                }
-                if (!at_sp(s[q])) lead = 0;
-                q = q + 1;
-            }
-            l = q;
-        }
         while (l > 0 && at_sp(s[0])) { s = s + 1; l = l - 1; }
+        /* comments: `#` at line start; `//` (arm64) or `#` after an operand (x86) */
+        if (l > 0) {
+            if (s[0] == 35) {
+                l = 0;
+            } else if ((at_arch == 0 && __tape_mem_chr(s, 35, (long)l) >= 0) ||
+                       __tape_mem_chr(s, 47, (long)l) >= 0) {
+                int q; int inq; int lead; q = 0; inq = 0; lead = 1;
+                while (q < l) {
+                    if (s[q] == 34) inq = !inq;
+                    if (!inq) {
+                        if (s[q] == 47 && q + 1 < l && s[q + 1] == 47) break;
+                        /* x86: # starts a comment anywhere; arm64 only at line start (# is an immediate) */
+                        if (s[q] == 35 && (at_arch == 0 || lead)) break;
+                    }
+                    if (!at_sp(s[q])) lead = 0;
+                    q = q + 1;
+                }
+                l = q;
+            }
+        }
         while (l > 0 && at_sp(s[l - 1])) l = l - 1;
         /* labels (several may share a line) */
         while (l > 0) {
@@ -2133,11 +2241,22 @@ int at_layout(void) {
             if (at_ik[i] == 3) len = at_alignitem(i,addr,buf);
             else if (at_ik[i] == 1) len = at_rawitem(i,buf);
             else {
-                if (at_arch && (addr & 3)) { at_lineno=at_iline[i]; return at_aerr("as: unaligned A64 instruction"); }
-                if (at_arch) len = at_aenc(at_il[i], at_ilen[i], addr, buf);
-                else {
-                    len = at_xenc(at_il[i], at_ilen[i], addr, at_ilong[i], buf);
-                    if (len >= 0 && at_j32) at_ilong[i] = 1;     /* a branch that grew stays long */
+                if (at_arch) {
+                    if (addr & 3) { at_lineno=at_iline[i]; return at_aerr("as: unaligned A64 instruction"); }
+                    len = 4;
+                } else {
+                    if (round == 1) {
+                        len = at_xenc(at_il[i], at_ilen[i], addr, at_ilong[i], buf);
+                        if (len >= 0) {
+                            if (at_j32) at_ilong[i] = 1;
+                            at_ivar[i] = (at_short || at_j32 || at_unk) ? 1 : 0;
+                        }
+                    } else if (at_ivar[i]) {
+                        len = at_xenc(at_il[i], at_ilen[i], addr, at_ilong[i], buf);
+                        if (len >= 0 && at_j32) at_ilong[i] = 1;     /* a branch that grew stays long */
+                    } else {
+                        len = at_isz[i];
+                    }
                 }
             }
             if (len < 0) { at_lineno = at_iline[i]; return at_aerr("as: instruction not in the subset"); }
@@ -2158,6 +2277,7 @@ int at_layout(void) {
             if (at_arch) len = at_aenc(at_il[i], at_ilen[i], at_tn, at_ttext + at_tn);
             else len = at_xenc(at_il[i], at_ilen[i], at_tn, at_ilong[i], at_ttext + at_tn);
         }
+        if (len < 0) { at_lineno = at_iline[i]; return at_aerr("as: instruction not in the subset"); }
         if (len != at_isz[i]) { at_lineno = at_iline[i]; return at_aerr("as: layout changed in the final pass"); }
         k = 0;
         while (k < at_nr) {
@@ -2362,6 +2482,7 @@ static int at_tables(void) {
     at_iaddr = mm_zalloc((long)AT_MAXI * (long)sizeof(us_i64));
     at_ik = mm_zalloc((long)AT_MAXI);
     at_ilong = mm_zalloc((long)AT_MAXI);
+    at_ivar = mm_zalloc((long)AT_MAXI);
     at_isym = mm_zalloc((long)AT_MAXI * (long)sizeof(int));
     at_isz = mm_zalloc((long)AT_MAXI * (long)sizeof(int));
     at_ttext = mm_zalloc((long)AT_MAXT);
@@ -2378,7 +2499,7 @@ static int at_tables(void) {
     if (!at_sname || !at_snl || !at_ssect || !at_sval || !at_sglob || !at_sref || !at_sdef || !at_splaced ||
         !at_pool || !at_hash || !at_dsnm || !at_dsnl || !at_dsshn || !at_dsval || !at_tgt || !at_bnd ||
         !at_rofs || !at_rty || !at_rsy || !at_rad || !at_il || !at_ilen || !at_iline || !at_iaddr ||
-        !at_ik || !at_ilong || !at_isym || !at_isz || !at_ttext || !at_tdata || !at_ttape ||
+        !at_ik || !at_ilong || !at_ivar || !at_isym || !at_isz || !at_ttext || !at_tdata || !at_ttape ||
         !at_aoff || !at_atype || !at_asect || !at_asym || !at_aadd || !at_nmord || !at_kind || !at_pos)
         return 1;
     at_tab_on = 1;
