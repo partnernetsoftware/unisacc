@@ -1,0 +1,189 @@
+#pragma cx module deps_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use sys.fs
+#pragma cx use sys.io
+/* Authoritative S3 embedded-tape host wrapper for deps.o (cx/driver/deps.cx).
+ * Single-TU slim glue: zero native fallback, zero host raw pointers.
+ * cxd_default_target and file I/O (fopen/fwrite/fflush/fclose) stay on host;
+ * cxd_body formatting runs in the DEPS1 tape guest. */
+
+enum {
+    DEPM1_HDR_SIZE  = 32,
+    DEPM1_MAGIC     = 0x53504544U,
+    DEPM1_NULL_LEN  = 0xFFFFFFFFU,
+    DEPM1_NEED_MORE = 17
+};
+
+static TapeUnitState deps_m1_unit;
+static TapeUnitSpec deps_m1_sp;
+static int deps_m1_sp_ok;
+
+static const TapeUnitSpec *deps_m1_spec(void) {
+    if (!deps_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("deps", &deps_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("DEPS_M1_REFUSE", sr == -2 ? "unit-deps-not-s3" : "unit-deps-missing", sr);
+            return 0;
+        }
+        deps_m1_sp_ok = 1;
+    }
+    return &deps_m1_sp;
+}
+
+static int cxd_fail(int rc, char *why, long cap) {
+    const char *msg = 0;
+    long i = 0L;
+    if (rc == 1) msg = "cannot open dependency output";
+    else if (rc == 2) msg = "cannot write dependency output";
+    else if (rc == 3) msg = "dependency name too long";
+    else if (rc == 4) msg = "dependency target too long";
+    else if (rc) { rc = 5; msg = "bad dependency argument"; }
+    if (why && cap > 0L) {
+        if (msg) while (msg[i] && i + 1L < cap) { why[i] = msg[i]; i = i + 1L; }
+        why[i] = 0;
+    }
+    return rc;
+}
+
+int cxd_default_target(const char *src, char *out, long cap, char *why, long whycap) {
+    const char *base;
+    const char *dot;
+    const char *s;
+    long n;
+    long i;
+    if (!src || !out || cap <= 0L) return cxd_fail(5, why, whycap);
+    base = src;
+    for (s = src; *s; s = s + 1) if (*s == '/') base = s + 1;
+    dot = 0;
+    for (s = base; *s; s = s + 1) if (*s == '.') dot = s;
+    n = dot ? (long)(dot - base) : (long)(s - base);
+    if (n > 500L || n + 3L > cap) return cxd_fail(4, why, whycap);
+    for (i = 0L; i < n; i = i + 1L) out[i] = base[i];
+    out[n] = '.';
+    out[n + 1L] = 'o';
+    out[n + 2L] = 0;
+    return cxd_fail(0, why, whycap);
+}
+
+static long depm1_measure(const char **arr, long n, long per_entry, long *out_est, long mul) {
+    long total = 0L;
+    long i;
+    for (i = 0L; i < n; i = i + 1L) {
+        long k = 0L;
+        if (arr[i]) while (arr[i][k]) k = k + 1L;
+        total = total + per_entry + k;
+        *out_est = *out_est + k * mul + 4L * mul;
+    }
+    return total;
+}
+
+static long depm1_pack(unsigned char *buf, long pos, const char **arr, const int *q, long n) {
+    long i;
+    for (i = 0L; i < n; i = i + 1L) {
+        if (q) {
+            tape_bin_put_u32(buf, pos, q[i] ? 1U : 0U);
+            pos = pos + 4L;
+        }
+        if (!arr[i]) {
+            tape_bin_put_u32(buf, pos, DEPM1_NULL_LEN);
+            pos = pos + 4L;
+        } else {
+            long k = 0L;
+            while (arr[i][k]) k = k + 1L;
+            tape_bin_put_u32(buf, pos, (unsigned int)k);
+            pos = pos + 4L;
+            if (k > 0L) {
+                mm_copy(buf + pos, k, arr[i], k);
+                pos = pos + k;
+            }
+        }
+    }
+    return pos;
+}
+
+int cxd_write(const char *path, const char *target, const char **sources, long count,
+              const char **targets, const int *quoted, long ntargets,
+              const char **reads, long nreads, int phony, char *why, long whycap) {
+    const TapeUnitSpec *sp;
+    const char *one_t[1];
+    int one_q[1];
+    long in_len;
+    long est_out = 16L;
+    long total_len;
+    long pos;
+    unsigned char *buf;
+    long r;
+    int rc;
+    unsigned int out_len;
+    FILE *f;
+    int stdout_path;
+
+    if (!path || count < 0L || ntargets < 0L || nreads < 0L) return cxd_fail(5, why, whycap);
+    if (ntargets == 0L) {
+        if (!target) return cxd_fail(5, why, whycap);
+        one_t[0] = target;
+        one_q[0] = 1;
+        targets = one_t;
+        quoted = one_q;
+        ntargets = 1L;
+    } else if (!targets || !quoted) return cxd_fail(5, why, whycap);
+    if ((count > 0L && !sources) || (nreads > 0L && !reads)) return cxd_fail(5, why, whycap);
+
+    sp = deps_m1_spec();
+    if (!sp) return -2;
+
+    in_len = depm1_measure(targets, ntargets, 8L, &est_out, 2L) +
+             depm1_measure(sources, count, 4L, &est_out, 2L) +
+             depm1_measure(reads, nreads, 4L, &est_out, phony ? 4L : 2L);
+    total_len = (long)DEPM1_HDR_SIZE + in_len + est_out;
+    buf = (unsigned char *)mm_alloc((size_t)total_len);
+    if (!buf) return cxd_fail(2, why, whycap);
+
+    tape_bin_put_u32(buf, 0L, DEPM1_MAGIC);
+    tape_bin_put_u32(buf, 4L, phony ? 1U : 0U);
+    tape_bin_put_u32(buf, 8L, (unsigned int)ntargets);
+    tape_bin_put_u32(buf, 12L, (unsigned int)count);
+    tape_bin_put_u32(buf, 16L, (unsigned int)nreads);
+    tape_bin_put_u32(buf, 20L, (unsigned int)in_len);
+    tape_bin_put_u32(buf, 24L, (unsigned int)((long)DEPM1_HDR_SIZE + in_len));
+    tape_bin_put_u32(buf, 28L, 0U);
+
+    pos = depm1_pack(buf, (long)DEPM1_HDR_SIZE, targets, quoted, ntargets);
+    pos = depm1_pack(buf, pos, sources, 0, count);
+    (void)depm1_pack(buf, pos, reads, 0, nreads);
+
+    r = tape_unit_call_bytes_inout(&deps_m1_unit, sp, buf, total_len);
+    if (r < 0L) { mm_free(buf); return -2; }
+    rc = (int)r;
+    if (rc == DEPM1_NEED_MORE) {
+        long new_len = (long)DEPM1_HDR_SIZE + in_len + (long)tape_bin_get_u32(buf, 28L);
+        unsigned char *nbuf = (unsigned char *)mm_alloc((size_t)new_len);
+        if (!nbuf) { mm_free(buf); return cxd_fail(2, why, whycap); }
+        mm_copy(nbuf, (long)DEPM1_HDR_SIZE + in_len, buf, (long)DEPM1_HDR_SIZE + in_len);
+        mm_free(buf);
+        buf = nbuf;
+        r = tape_unit_call_bytes_inout(&deps_m1_unit, sp, buf, new_len);
+        if (r < 0L) { mm_free(buf); return -2; }
+        rc = (int)r;
+    }
+    if (rc != 0) { mm_free(buf); return cxd_fail(rc, why, whycap); }
+
+    if (!path[0]) { mm_free(buf); return cxd_fail(1, why, whycap); }
+    out_len = tape_bin_get_u32(buf, 28L);
+    stdout_path = path[0] == '-' && path[1] == 0;
+    rc = 0;
+    if (stdout_path) {
+        if (out_len > 0U && sy_write_all(1, buf + (long)DEPM1_HDR_SIZE + in_len, (size_t)out_len) != 0) rc = 2;
+    } else {
+        if (cx_write(path, buf + (long)DEPM1_HDR_SIZE + in_len, (size_t)out_len) != 0) rc = 2;
+    }
+    mm_free(buf);
+    return cxd_fail(rc, why, whycap);
+}
+
+void deps_m1_stats(long *calls_out, long *slice_load_ns_out,
+                   long *first_ns_out, long *repeat_ns_out) {
+    tape_unit_stats(&deps_m1_unit, calls_out, slice_load_ns_out, first_ns_out, repeat_ns_out);
+}

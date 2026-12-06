@@ -1,0 +1,234 @@
+#pragma cx module fwdstub_m1
+#pragma cx use compiler.libc99bind
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+/* Authoritative S3 embedded-tape host wrapper for fwdstub.o (cx/compiler/fwdstub.cx).
+ * Single-TU slim glue: zero native template fallback, zero host raw pointers.
+ * Uses a contiguous 16384-byte in/out value buffer and shared tape_bin_* helpers. */
+
+#define FWD_STUB_BYTES 131072
+
+enum {
+    FWDM1_BUF_SIZE = 16384,
+    FWDM1_MAGIC = 0x46574453,
+    FWDM1_OP_PROLOGUE = 1,
+    FWDM1_OP_EMIT = 2,
+    FWDM1_OP_EMIT_VAR = 3,
+    FWDM1_OP_EMIT_LIBS = 4,
+    FWDM1_IN_OFF = 64,
+    FWDM1_OUT_OFF = 4096,
+    FWDM1_OUT_CAP = 12288
+};
+
+static char fwdsrc[FWD_STUB_BYTES];
+static int nfwdsrc;
+static int fwd_full;
+static int fwd_nstub;
+static const char *fwd_target;
+static int fwd_ccw;
+static char *fwd_ptype[64];
+static char *fwd_libs[16];
+static int nfwd_libs;
+
+static TapeUnitState fwd_m1_unit;
+static TapeUnitSpec fwd_m1_sp;
+static int fwd_m1_sp_ok;
+static unsigned char fwd_m1_buf[FWDM1_BUF_SIZE];
+
+static int fwd_m1_call(int op, int flags, int rkind, int rw, int runs, int np) {
+    long r;
+    if (!fwd_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("fwdstub", &fwd_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("FWDSTUB_M1_REFUSE",
+                             sr == -2 ? "unit-fwdstub-not-s3" : "unit-fwdstub-missing", sr);
+            return -2;
+        }
+        fwd_m1_sp_ok = 1;
+    }
+    tape_bin_put_u32(fwd_m1_buf, 0L, (unsigned int)FWDM1_MAGIC);
+    tape_bin_put_u32(fwd_m1_buf, 4L, (unsigned int)op);
+    tape_bin_put_u32(fwd_m1_buf, 8L, (unsigned int)flags);
+    tape_bin_put_u32(fwd_m1_buf, 12L, (unsigned int)rkind);
+    tape_bin_put_u32(fwd_m1_buf, 16L, (unsigned int)rw);
+    tape_bin_put_u32(fwd_m1_buf, 20L, (unsigned int)runs);
+    tape_bin_put_u32(fwd_m1_buf, 24L, (unsigned int)np);
+    tape_bin_put_u32(fwd_m1_buf, 28L, (unsigned int)FWDM1_IN_OFF);
+    tape_bin_put_u32(fwd_m1_buf, 32L, (unsigned int)FWDM1_OUT_OFF);
+    tape_bin_put_u32(fwd_m1_buf, 36L, (unsigned int)FWDM1_OUT_CAP);
+    tape_bin_put_u32(fwd_m1_buf, 40L, 0u);
+    tape_bin_put_u32(fwd_m1_buf, 44L, 0u);
+    r = tape_unit_call_bytes_inout(&fwd_m1_unit, &fwd_m1_sp, fwd_m1_buf, (long)FWDM1_BUF_SIZE);
+    return r < 0L ? -2 : (int)r;
+}
+
+int fwd_n(char *s, int n) {
+    int k;
+    if (fwd_full || n < 0 || n > FWD_STUB_BYTES - nfwdsrc) { fwd_full = 1; return -1; }
+    k = 0; while (k < n) { fwdsrc[nfwdsrc] = s[k]; nfwdsrc = nfwdsrc + 1; k = k + 1; }
+    return 0;
+}
+
+int fwd_s(char *s) { int n = 0; while (s[n]) n = n + 1; return fwd_n(s, n); }
+
+int fwd_d(int v) {
+    char d[16], o[16]; int n = 0, k = 0;
+    if (v < 0) { fwd_full = 1; return -1; }
+    if (v == 0) { d[0] = 48; n = 1; }
+    while (v > 0) { d[n] = (char)(48 + v % 10); v = v / 10; n = n + 1; }
+    while (n > 0) { n = n - 1; o[k] = d[n]; k = k + 1; }
+    return fwd_n(o, k);
+}
+
+int fwd_overflowed(void) { return fwd_full; }
+int fwd_limit(void) { return FWD_STUB_BYTES; }
+int fwd_stubs(void) { return fwd_nstub; }
+
+void fwd_refusal(char *why, int cap) {
+    const char *p0 = "forward stub buffer exceeded (forwarded symbols ";
+    const char *p1 = ", limit bytes 131072)";
+    char d[16];
+    int at = 0, n = 0, v = fwd_nstub;
+    if (!why || cap <= 0) return;
+    while (*p0 && at < cap - 1) { why[at] = *p0; at = at + 1; p0 = p0 + 1; }
+    if (v <= 0) { d[0] = 48; n = 1; }
+    while (v > 0) { d[n] = (char)(48 + v % 10); v = v / 10; n = n + 1; }
+    while (n > 0 && at < cap - 1) { n = n - 1; why[at] = d[n]; at = at + 1; }
+    while (*p1 && at < cap - 1) { why[at] = *p1; at = at + 1; p1 = p1 + 1; }
+    why[at] = 0;
+}
+
+int fwd_refused(char *why, int cap) { if (!fwd_full) return 0; fwd_refusal(why, cap); return 1; }
+
+char *fwd_ctype(int kind, int w, int uns) {
+    if (kind == 1) return w == 8 && uns ? "uintptr_t" : "void *";
+    if (kind == 8) return "double";
+    if (kind == 4) return "float";
+    if (w == 8) return uns ? "uint64_t" : "int64_t";
+    if (w == 2) return uns ? "unsigned short" : "short";
+    if (w == 1) return uns ? "unsigned char" : "signed char";
+    return uns ? "unsigned int" : "int";
+}
+
+int fwd_ukind(int kind, int w, int uns) {
+    if (kind == 1) return 5;
+    if (kind == 8) return 6;
+    if (kind == 4) return 7;
+    if (w == 8) return uns ? 4 : 3;
+    if (w == 2) return uns ? 11 : 10;
+    if (w == 1) return uns ? 9 : 8;
+    return uns ? 2 : 1;
+}
+
+int fwd_pdecl(int k, int kind, int w, int uns) {
+    if (k < 64 && fwd_ptype[k]) { fwd_s(fwd_ptype[k]); return 0; }
+    fwd_s(fwd_ctype(kind, w, kind == 0 && uns)); fwd_s(" a"); fwd_d(k); return 0;
+}
+
+int fwd_pclear(void) { int k = 0; while (k < 64) { fwd_ptype[k] = 0; k = k + 1; } return 0; }
+
+int fwd_prologue(void) {
+    int out_len;
+    if (fwd_m1_call(FWDM1_OP_PROLOGUE, fwd_ccw ? 1 : 0, 0, 0, 0, 0) != 0) { fwd_full = 1; return -1; }
+    out_len = (int)tape_bin_get_u32(fwd_m1_buf, 40L);
+    if (out_len < 0 || out_len > FWDM1_OUT_CAP) { fwd_full = 1; return -1; }
+    fwd_n((char *)(fwd_m1_buf + FWDM1_OUT_OFF), out_len);
+    return 0;
+}
+
+static int fwd_m1_emit_common(int op, char *nm, int nl, int np, int *kind, int *w, int *uns,
+                              int isvoid, int rkind, int rw, int runs) {
+    const char *sym;
+    int sym_len = 0;
+    int pos = FWDM1_IN_OFF;
+    int k = 0;
+    int out_len;
+    int out_rc;
+
+    if (np < 0 || np > 64 || nl < 0 || pos + 4 + nl > FWDM1_OUT_OFF) { fwd_full = 1; return 0; }
+    tape_bin_put_u32(fwd_m1_buf, (long)pos, (unsigned int)nl);
+    if (nl > 0) mm_copy(fwd_m1_buf + pos + 4, (long)(FWDM1_OUT_OFF - pos - 4), nm, (long)nl);
+    pos = pos + 4 + nl;
+
+    sym = l99_fwdsym(nm, nl, fwd_target);
+    if (sym) { while (sym[sym_len]) sym_len = sym_len + 1; }
+    else { sym = nm; sym_len = nl; }
+    if (pos + 4 + sym_len > FWDM1_OUT_OFF) { fwd_full = 1; return 0; }
+    tape_bin_put_u32(fwd_m1_buf, (long)pos, (unsigned int)sym_len);
+    if (sym_len > 0) mm_copy(fwd_m1_buf + pos + 4, (long)(FWDM1_OUT_OFF - pos - 4), sym, (long)sym_len);
+    pos = pos + 4 + sym_len;
+
+    while (k < np) {
+        const char *pt = fwd_ptype[k];
+        int pl = 0;
+        if (pt) { while (pt[pl]) pl = pl + 1; }
+        if (pos + 16 + pl > FWDM1_OUT_OFF) { fwd_full = 1; return 0; }
+        tape_bin_put_u32(fwd_m1_buf, (long)pos, (unsigned int)kind[k]);
+        tape_bin_put_u32(fwd_m1_buf, (long)(pos + 4), (unsigned int)w[k]);
+        tape_bin_put_u32(fwd_m1_buf, (long)(pos + 8), (unsigned int)uns[k]);
+        tape_bin_put_u32(fwd_m1_buf, (long)(pos + 12), (unsigned int)pl);
+        pos = pos + 16;
+        if (pl > 0) {
+            mm_copy(fwd_m1_buf + pos, (long)(FWDM1_OUT_OFF - pos), pt, (long)pl);
+            pos = pos + pl;
+        }
+        k = k + 1;
+    }
+
+    if (fwd_m1_call(op, (fwd_ccw ? 1 : 0) | (isvoid ? 2 : 0) | (nfwdsrc == 0 ? 4 : 0),
+                    rkind, rw, runs, np) != 0) {
+        fwd_full = 1;
+        return 0;
+    }
+    out_len = (int)tape_bin_get_u32(fwd_m1_buf, 40L);
+    out_rc = (int)tape_bin_get_u32(fwd_m1_buf, 44L);
+    if (out_rc == 0) return 0;
+    if (out_len < 0 || out_len > FWDM1_OUT_CAP) { fwd_full = 1; return 0; }
+    fwd_nstub = fwd_nstub + 1;
+    fwd_n((char *)(fwd_m1_buf + FWDM1_OUT_OFF), out_len);
+    fwd_pclear();
+    return 1;
+}
+
+int fwd_emit(char *nm, int nl, int np, int *kind, int *w, int *uns, int isvoid, int rkind, int rw, int runs) {
+    return fwd_m1_emit_common(FWDM1_OP_EMIT, nm, nl, np, kind, w, uns, isvoid, rkind, rw, runs);
+}
+
+int fwd_emit_var(char *nm, int nl, int np, int *kind, int *w, int *uns, int isvoid, int rkind, int rw, int runs) {
+    return fwd_m1_emit_common(FWDM1_OP_EMIT_VAR, nm, nl, np, kind, w, uns, isvoid, rkind, rw, runs);
+}
+
+int fwd_emit_libs(void) {
+    int pos = FWDM1_IN_OFF;
+    int k = 0;
+    int out_len;
+    int out_rc;
+    if (nfwd_libs == 0) return 0;
+    while (k < nfwd_libs) {
+        const char *s = fwd_libs[k];
+        int ll = 0;
+        if (s) { while (s[ll]) ll = ll + 1; }
+        if (pos + 4 + ll > FWDM1_OUT_OFF) { fwd_full = 1; return 0; }
+        tape_bin_put_u32(fwd_m1_buf, (long)pos, (unsigned int)ll);
+        if (ll > 0) mm_copy(fwd_m1_buf + pos + 4, (long)(FWDM1_OUT_OFF - pos - 4), s, (long)ll);
+        pos = pos + 4 + ll;
+        k = k + 1;
+    }
+    if (fwd_m1_call(FWDM1_OP_EMIT_LIBS, 0, 0, 0, 0, nfwd_libs) != 0) { fwd_full = 1; return 0; }
+    out_len = (int)tape_bin_get_u32(fwd_m1_buf, 40L);
+    out_rc = (int)tape_bin_get_u32(fwd_m1_buf, 44L);
+    if (out_rc == 0) return 0;
+    if (out_len < 0 || out_len > FWDM1_OUT_CAP) { fwd_full = 1; return 0; }
+    fwd_n((char *)(fwd_m1_buf + FWDM1_OUT_OFF), out_len);
+    return 1;
+}
+
+void fwd_reset(void) { nfwdsrc = 0; fwd_full = 0; fwd_nstub = 0; }
+int fwd_count(void) { return nfwdsrc; }
+char *fwd_text(void) { return fwdsrc; }
+void fwd_set_ccw(int v) { fwd_ccw = v; }
+int fwd_ccw_on(void) { return fwd_ccw; }
+void fwd_set_target(const char *target) { fwd_target = target; }
+void fwd_set_ptype(int k, char *s) { if (k >= 0 && k < 64) fwd_ptype[k] = s; }
+char **fwd_lib_slot(void) { return fwd_libs; }
+int *fwd_lib_count(void) { return &nfwd_libs; }

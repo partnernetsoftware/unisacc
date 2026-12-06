@@ -1,0 +1,573 @@
+/* Zero-syscall pure forwarding-stub text generator tape guest for fwdstub.o (cx/compiler/fwdstub.cx).
+ * ABI tag in DATA: "FWDS1".
+ * Mode 4 binary argv[1]: unsigned long long bin_blk[2] = { buf_ptr, buf_len }.
+ * Zero host raw pointers: buf is a contiguous 16384-byte in/out buffer:
+ *   [0..63]       16 x u32 little-endian header:
+ *                   0:  magic (0x31534457 = "WDS1" / FWDS1 tag)
+ *                   4:  op (1=prologue, 2=emit, 3=emit_var, 4=emit_libs)
+ *                   8:  flags (bit0=ccw, bit1=isvoid, bit2=need_prologue)
+ *                   12: rkind
+ *                   16: rw
+ *                   20: runs
+ *                   24: np (param count for emit/emit_var, lib count for emit_libs)
+ *                   28: in_off (64)
+ *                   32: out_off (4096)
+ *                   36: out_cap (12288)
+ *                   40: out_len (written by guest)
+ *                   44: out_rc  (written by guest: 0 or 1, or -1 on error)
+ *   [64..4095]    input payload:
+ *                   op 1 (prologue): empty
+ *                   op 2/3 (emit/emit_var):
+ *                     u32 nm_len + nm[nm_len]
+ *                     u32 sym_len + sym[sym_len]
+ *                     for k in 0..np-1:
+ *                       u32 kind, u32 w, u32 uns, u32 ptype_len + ptype[ptype_len]
+ *                   op 4 (emit_libs):
+ *                     for k in 0..np-1:
+ *                       u32 lib_len + lib[lib_len]
+ *   [4096..16383] output text buffer (out_len bytes written by guest).
+ */
+
+enum {
+    FWDG_BAD_REQUEST = 16,
+    FWDG_BUF_SIZE = 16384,
+    FWDG_MAGIC = 0x46574453,
+    FWDG_OP_PROLOGUE = 1,
+    FWDG_OP_EMIT = 2,
+    FWDG_OP_EMIT_VAR = 3,
+    FWDG_OP_EMIT_LIBS = 4,
+    FWDG_IN_OFF = 64,
+    FWDG_OUT_OFF = 4096,
+    FWDG_OUT_CAP = 12288,
+    FWDG_MAX_PARAMS = 64,
+    FWDG_MAX_LIBS = 16
+};
+
+typedef struct {
+    unsigned char *buf;
+    int cap;
+    int len;
+    int full;
+} FwdgOut;
+
+static unsigned int fwdg_get_u32(const unsigned char *b, int off) {
+    return ((unsigned int)b[off])
+         | (((unsigned int)b[off + 1]) << 8)
+         | (((unsigned int)b[off + 2]) << 16)
+         | (((unsigned int)b[off + 3]) << 24);
+}
+
+static void fwdg_put_u32(unsigned char *b, int off, unsigned int v) {
+    b[off] = (unsigned char)(v & 255u);
+    b[off + 1] = (unsigned char)((v >> 8) & 255u);
+    b[off + 2] = (unsigned char)((v >> 16) & 255u);
+    b[off + 3] = (unsigned char)((v >> 24) & 255u);
+}
+
+static int fwdg_n(FwdgOut *o, const char *s, int n) {
+    int k;
+    if (o->full || n < 0 || n > o->cap - o->len) {
+        o->full = 1;
+        return -1;
+    }
+    k = 0;
+    while (k < n) {
+        o->buf[o->len] = (unsigned char)s[k];
+        o->len = o->len + 1;
+        k = k + 1;
+    }
+    return 0;
+}
+
+static int fwdg_s(FwdgOut *o, const char *s) {
+    int n;
+    n = 0;
+    while (s[n]) n = n + 1;
+    return fwdg_n(o, s, n);
+}
+
+static int fwdg_d(FwdgOut *o, int v) {
+    char d[16];
+    char out[16];
+    int n;
+    int k;
+    n = 0;
+    if (v < 0) {
+        o->full = 1;
+        return -1;
+    }
+    if (v == 0) {
+        d[0] = 48;
+        n = 1;
+    }
+    while (v > 0) {
+        d[n] = (char)(48 + v % 10);
+        v = v / 10;
+        n = n + 1;
+    }
+    k = 0;
+    while (n > 0) {
+        n = n - 1;
+        out[k] = d[n];
+        k = k + 1;
+    }
+    return fwdg_n(o, out, k);
+}
+
+static const char *fwdg_ctype(int kind, int w, int uns) {
+    if (kind == 1) return w == 8 && uns ? "uintptr_t" : "void *";
+    if (kind == 8) return "double";
+    if (kind == 4) return "float";
+    if (w == 8) return uns ? "uint64_t" : "int64_t";
+    if (w == 2) return uns ? "unsigned short" : "short";
+    if (w == 1) return uns ? "unsigned char" : "signed char";
+    return uns ? "unsigned int" : "int";
+}
+
+static int fwdg_ukind(int kind, int w, int uns) {
+    if (kind == 1) return 5;
+    if (kind == 8) return 6;
+    if (kind == 4) return 7;
+    if (w == 8) return uns ? 4 : 3;
+    if (w == 2) return uns ? 11 : 10;
+    if (w == 1) return uns ? 9 : 8;
+    return uns ? 2 : 1;
+}
+
+static void fwdg_pdecl(FwdgOut *o, int k, int kind, int w, int uns,
+                       const char *ptype, int ptype_len) {
+    if (k < 64 && ptype && ptype_len > 0) {
+        fwdg_n(o, ptype, ptype_len);
+        return;
+    }
+    fwdg_s(o, fwdg_ctype(kind, w, kind == 0 && uns));
+    fwdg_s(o, " a");
+    fwdg_d(o, k);
+}
+
+static void fwdg_emit_prologue(FwdgOut *o, int ccw) {
+    fwdg_s(o, "#include <stdint.h>\n#include <sys/_ffi_forward.h>\n#include <unistd.h>\n#include <stdlib.h>\n");
+    if (ccw) fwdg_s(o, "void *__unisa_ccw_of(void *);\n");
+    fwdg_s(o, "static void *__unisa_fwdsym(const char *n) {\n    void *f; f = uffi_dlsym((void *)UFFI_RTLD_DEFAULT, n);\n");
+    fwdg_s(o, "#ifdef __linux__\n    if (f == 0) { static void *m; if (m == 0) m = uffi_dlopen(\"libm.so.6\", 2); if (m) f = uffi_dlsym(m, n); }\n#endif\n");
+    fwdg_s(o, "    return f;\n}\n");
+}
+
+static int fwdg_do_emit(unsigned char *buf, FwdgOut *o, int is_var,
+                        int flags, int rkind, int rw, int runs, int np) {
+    int pos;
+    int in_end;
+    int nm_len;
+    const char *nm;
+    int sym_len;
+    const char *sym;
+    int kinds[64];
+    int ws[64];
+    int unss[64];
+    const char *ptypes[64];
+    int ptype_lens[64];
+    int k;
+    const char *rt;
+    int rk;
+    int ccw;
+    int isvoid;
+    int need_prologue;
+
+    if (np < 0 || np > FWDG_MAX_PARAMS) return FWDG_BAD_REQUEST;
+    pos = FWDG_IN_OFF;
+    in_end = FWDG_OUT_OFF;
+
+    if (pos + 4 > in_end) return FWDG_BAD_REQUEST;
+    nm_len = (int)fwdg_get_u32(buf, pos);
+    pos = pos + 4;
+    if (nm_len < 0 || pos + nm_len > in_end) return FWDG_BAD_REQUEST;
+    nm = (const char *)(buf + pos);
+    pos = pos + nm_len;
+
+    if (pos + 4 > in_end) return FWDG_BAD_REQUEST;
+    sym_len = (int)fwdg_get_u32(buf, pos);
+    pos = pos + 4;
+    if (sym_len < 0 || pos + sym_len > in_end) return FWDG_BAD_REQUEST;
+    sym = (const char *)(buf + pos);
+    pos = pos + sym_len;
+
+    k = 0;
+    while (k < np) {
+        int pl;
+        if (pos + 16 > in_end) return FWDG_BAD_REQUEST;
+        kinds[k] = (int)fwdg_get_u32(buf, pos);
+        ws[k] = (int)fwdg_get_u32(buf, pos + 4);
+        unss[k] = (int)fwdg_get_u32(buf, pos + 8);
+        pl = (int)fwdg_get_u32(buf, pos + 12);
+        pos = pos + 16;
+        if (pl < 0 || pos + pl > in_end) return FWDG_BAD_REQUEST;
+        ptypes[k] = pl > 0 ? (const char *)(buf + pos) : 0;
+        ptype_lens[k] = pl;
+        pos = pos + pl;
+        k = k + 1;
+    }
+
+    ccw = (flags & 1) != 0;
+    isvoid = (flags & 2) != 0;
+    need_prologue = (flags & 4) != 0;
+
+    rt = fwdg_ctype(rkind, rw, runs);
+    rk = fwdg_ukind(rkind, rw, runs);
+    if (rkind == 1) {
+        rt = "void *";
+        rk = 5;
+    }
+
+    if (is_var) {
+        if (np < 1 || np > 5 || rkind == 4 || rkind == 8) {
+            fwdg_put_u32(buf, 40, 0u);
+            fwdg_put_u32(buf, 44, 0u);
+            return 0;
+        }
+        k = 0;
+        while (k < np) {
+            if (kinds[k] == 4 || kinds[k] == 8) {
+                fwdg_put_u32(buf, 40, 0u);
+                fwdg_put_u32(buf, 44, 0u);
+                return 0;
+            }
+            k = k + 1;
+        }
+        if (need_prologue) fwdg_emit_prologue(o, ccw);
+        fwdg_s(o, "#include <stdarg.h>\n");
+        fwdg_s(o, isvoid ? "void" : rt);
+        fwdg_s(o, " ");
+        fwdg_n(o, nm, nm_len);
+        fwdg_s(o, "(");
+        k = 0;
+        while (k < np) {
+            if (k) fwdg_s(o, ", ");
+            fwdg_pdecl(o, k, kinds[k], ws[k], unss[k], ptypes[k], ptype_lens[k]);
+            k = k + 1;
+        }
+        fwdg_s(o, ", ...) {\n    static void *fn; int64_t x[4]; va_list ap;");
+        if (!isvoid) {
+            fwdg_s(o, " ");
+            fwdg_s(o, rt);
+            fwdg_s(o, " r;");
+        }
+        fwdg_s(o, "\n    if (fn == 0) fn = __unisa_fwdsym(\"");
+        fwdg_n(o, sym, sym_len);
+        fwdg_s(o, "\");\n");
+        fwdg_s(o, "    if (fn == 0) { write(2, \"unisacc: no host function ");
+        fwdg_n(o, nm, nm_len);
+        fwdg_s(o, "\\n\", ");
+        fwdg_d(o, 27 + nm_len);
+        fwdg_s(o, "); exit(127); }\n");
+        fwdg_s(o, "    va_start(ap, a");
+        fwdg_d(o, np - 1);
+        fwdg_s(o, "); x[0] = va_arg(ap, int64_t); x[1] = va_arg(ap, int64_t); x[2] = va_arg(ap, int64_t); x[3] = va_arg(ap, int64_t); va_end(ap);\n");
+        fwdg_s(o, "#if defined(__APPLE__) && defined(__aarch64__)\n    { int kinds[9]; void *vals[9];\n");
+        k = 0;
+        while (k < np) {
+            if (ccw && kinds[k] == 1) {
+                fwdg_s(o, "    a");
+                fwdg_d(o, k);
+                fwdg_s(o, " = __unisa_ccw_of((void *)a");
+                fwdg_d(o, k);
+                fwdg_s(o, ");\n");
+            }
+            k = k + 1;
+        }
+        k = 0;
+        while (k < np) {
+            fwdg_s(o, "    kinds[");
+            fwdg_d(o, k);
+            fwdg_s(o, "] = ");
+            fwdg_d(o, fwdg_ukind(kinds[k], ws[k], unss[k]));
+            fwdg_s(o, "; vals[");
+            fwdg_d(o, k);
+            fwdg_s(o, "] = &a");
+            fwdg_d(o, k);
+            fwdg_s(o, ";\n");
+            k = k + 1;
+        }
+        k = 0;
+        while (k < 4) {
+            fwdg_s(o, "    kinds[");
+            fwdg_d(o, np + k);
+            fwdg_s(o, "] = 3; vals[");
+            fwdg_d(o, np + k);
+            fwdg_s(o, "] = &x[");
+            fwdg_d(o, k);
+            fwdg_s(o, "];\n");
+            k = k + 1;
+        }
+        fwdg_s(o, "    uffi_call(fn, ");
+        fwdg_d(o, isvoid ? 0 : rk);
+        fwdg_s(o, ", kinds, vals, ");
+        fwdg_d(o, np + 4);
+        fwdg_s(o, ", ");
+        fwdg_d(o, np);
+        fwdg_s(o, ", ");
+        fwdg_s(o, isvoid ? "0" : "&r");
+        fwdg_s(o, "); }\n");
+        fwdg_s(o, "#else\n    { int64_t v[10];\n");
+        k = 0;
+        while (k < 10) {
+            fwdg_s(o, "    v[");
+            fwdg_d(o, k);
+            fwdg_s(o, "] = ");
+            if (k < np) {
+                if (ccw && kinds[k] == 1) {
+                    fwdg_s(o, "(int64_t)(intptr_t)__unisa_ccw_of((void *)a");
+                    fwdg_d(o, k);
+                    fwdg_s(o, ")");
+                } else {
+                    fwdg_s(o, kinds[k] == 1 ? "(int64_t)(intptr_t)a" : "(int64_t)a");
+                    fwdg_d(o, k);
+                }
+            } else if (k < np + 4) {
+                fwdg_s(o, "x[");
+                fwdg_d(o, k - np);
+                fwdg_s(o, "]");
+            } else {
+                fwdg_s(o, "0");
+            }
+            fwdg_s(o, ";\n");
+            k = k + 1;
+        }
+        if (isvoid) fwdg_s(o, "    __hostcall(fn, v); }\n");
+        else {
+            fwdg_s(o, "    r = (");
+            fwdg_s(o, rt);
+            fwdg_s(o, ")__hostcall(fn, v); }\n");
+        }
+        fwdg_s(o, "#endif\n");
+        if (!isvoid) fwdg_s(o, "    return r;\n");
+        fwdg_s(o, "}\n");
+        if (o->full) return -1;
+        fwdg_put_u32(buf, 40, (unsigned int)o->len);
+        fwdg_put_u32(buf, 44, 1u);
+        return 0;
+    }
+
+    if (need_prologue) fwdg_emit_prologue(o, ccw);
+    {
+        int intonly;
+        intonly = np <= 6 && (isvoid || (rkind != 4 && rkind != 8));
+        k = 0;
+        while (k < np) {
+            if (kinds[k] == 4 || kinds[k] == 8) intonly = 0;
+            k = k + 1;
+        }
+        if (intonly) {
+            fwdg_s(o, isvoid ? "void" : rt);
+            fwdg_s(o, " ");
+            fwdg_n(o, nm, nm_len);
+            fwdg_s(o, "(");
+            k = 0;
+            while (k < np) {
+                if (k) fwdg_s(o, ", ");
+                fwdg_pdecl(o, k, kinds[k], ws[k], unss[k], ptypes[k], ptype_lens[k]);
+                k = k + 1;
+            }
+            if (np == 0) fwdg_s(o, "void");
+            fwdg_s(o, ") {\n    static void *fn; int64_t v[10];\n");
+            fwdg_s(o, "    if (fn == 0) fn = __unisa_fwdsym(\"");
+            fwdg_n(o, sym, sym_len);
+            fwdg_s(o, "\");\n");
+            fwdg_s(o, "    if (fn == 0) { write(2, \"unisacc: no host function ");
+            fwdg_n(o, nm, nm_len);
+            fwdg_s(o, "\\n\", ");
+            fwdg_d(o, 27 + nm_len);
+            fwdg_s(o, "); exit(127); }\n");
+            k = 0;
+            while (k < 10) {
+                fwdg_s(o, "    v[");
+                fwdg_d(o, k);
+                fwdg_s(o, "] = ");
+                if (k < np) {
+                    if (ccw && kinds[k] == 1) {
+                        fwdg_s(o, "(int64_t)(intptr_t)__unisa_ccw_of((void *)a");
+                        fwdg_d(o, k);
+                        fwdg_s(o, ")");
+                    } else {
+                        fwdg_s(o, kinds[k] == 1 ? "(int64_t)(intptr_t)a" : "(int64_t)a");
+                        fwdg_d(o, k);
+                    }
+                } else {
+                    fwdg_s(o, "0");
+                }
+                fwdg_s(o, ";\n");
+                k = k + 1;
+            }
+            if (isvoid) fwdg_s(o, "    __hostcall(fn, v);\n");
+            else {
+                fwdg_s(o, "    return (");
+                fwdg_s(o, rt);
+                fwdg_s(o, ")__hostcall(fn, v);\n");
+            }
+            fwdg_s(o, "}\n");
+            if (o->full) return -1;
+            fwdg_put_u32(buf, 40, (unsigned int)o->len);
+            fwdg_put_u32(buf, 44, 1u);
+            return 0;
+        }
+    }
+
+    fwdg_s(o, isvoid ? "void" : rt);
+    fwdg_s(o, " ");
+    fwdg_n(o, nm, nm_len);
+    fwdg_s(o, "(");
+    k = 0;
+    while (k < np) {
+        if (k) fwdg_s(o, ", ");
+        fwdg_pdecl(o, k, kinds[k], ws[k], unss[k], ptypes[k], ptype_lens[k]);
+        k = k + 1;
+    }
+    if (np == 0) fwdg_s(o, "void");
+    fwdg_s(o, ") {\n    static void *fn; int kinds[33]; void *vals[33];");
+    if (!isvoid) {
+        fwdg_s(o, " ");
+        fwdg_s(o, rt);
+        fwdg_s(o, " r;");
+    }
+    fwdg_s(o, "\n    if (fn == 0) fn = __unisa_fwdsym(\"");
+    fwdg_n(o, sym, sym_len);
+    fwdg_s(o, "\");\n");
+    fwdg_s(o, "    if (fn == 0) { write(2, \"unisacc -run: no host function ");
+    fwdg_n(o, nm, nm_len);
+    fwdg_s(o, "\\n\", ");
+    fwdg_d(o, 32 + nm_len);
+    fwdg_s(o, "); exit(127); }\n");
+    k = 0;
+    while (k < np) {
+        if (ccw && kinds[k] == 1) {
+            fwdg_s(o, "    a");
+            fwdg_d(o, k);
+            fwdg_s(o, " = __unisa_ccw_of((void *)a");
+            fwdg_d(o, k);
+            fwdg_s(o, ");\n");
+        }
+        k = k + 1;
+    }
+    k = 0;
+    while (k < np) {
+        fwdg_s(o, "    kinds[");
+        fwdg_d(o, k);
+        fwdg_s(o, "] = ");
+        fwdg_d(o, fwdg_ukind(kinds[k], ws[k], unss[k]));
+        fwdg_s(o, "; vals[");
+        fwdg_d(o, k);
+        fwdg_s(o, "] = &a");
+        fwdg_d(o, k);
+        fwdg_s(o, ";\n");
+        k = k + 1;
+    }
+    fwdg_s(o, "    uffi_call(fn, ");
+    fwdg_d(o, isvoid ? 0 : rk);
+    fwdg_s(o, ", kinds, vals, ");
+    fwdg_d(o, np);
+    fwdg_s(o, ", 0 - 1, ");
+    fwdg_s(o, isvoid ? "0" : "&r");
+    fwdg_s(o, ");\n");
+    if (!isvoid) fwdg_s(o, "    return r;\n");
+    fwdg_s(o, "}\n");
+    if (o->full) return -1;
+    fwdg_put_u32(buf, 40, (unsigned int)o->len);
+    fwdg_put_u32(buf, 44, 1u);
+    return 0;
+}
+
+static int fwdg_do_libs(unsigned char *buf, FwdgOut *o, int nlibs) {
+    int pos;
+    int in_end;
+    int k;
+
+    if (nlibs < 0 || nlibs > FWDG_MAX_LIBS) return FWDG_BAD_REQUEST;
+    if (nlibs == 0) {
+        fwdg_put_u32(buf, 40, 0u);
+        fwdg_put_u32(buf, 44, 0u);
+        return 0;
+    }
+
+    fwdg_s(o, "#include <string.h>\nstatic int __unisa_loadlib(char *n) {\n    char b[300]; int k; int d;\n");
+    fwdg_s(o, "    if (strlen(n) > 200) return 0;\n#ifdef __APPLE__\n");
+    fwdg_s(o, "    strcpy(b, \"/usr/lib/lib\"); strcat(b, n); strcat(b, \".dylib\"); if (uffi_dlopen(b, 2 | 8)) return 1;\n");
+    fwdg_s(o, "    strcpy(b, \"lib\"); strcat(b, n); strcat(b, \".dylib\"); if (uffi_dlopen(b, 2 | 8)) return 1;\n#else\n");
+    fwdg_s(o, "    strcpy(b, \"lib\"); strcat(b, n); strcat(b, \".so\"); if (uffi_dlopen(b, 2 | 0x100)) return 1;\n");
+    fwdg_s(o, "    k = strlen(b); d = 0; while (d < 10) { b[k] = 46; b[k + 1] = 48 + d; b[k + 2] = 0; if (uffi_dlopen(b, 2 | 0x100)) return 1; d = d + 1; }\n#endif\n");
+    fwdg_s(o, "    write(2, \"unisacc: cannot load host library -l\", 36); write(2, n, strlen(n)); write(2, \"\\n\", 1); exit(127);\n    return 0;\n}\n");
+    fwdg_s(o, "__attribute__((constructor)) static void __unisa_libs(void) {\n");
+
+    pos = FWDG_IN_OFF;
+    in_end = FWDG_OUT_OFF;
+    k = 0;
+    while (k < nlibs) {
+        int ll;
+        if (pos + 4 > in_end) return FWDG_BAD_REQUEST;
+        ll = (int)fwdg_get_u32(buf, pos);
+        pos = pos + 4;
+        if (ll < 0 || pos + ll > in_end) return FWDG_BAD_REQUEST;
+        fwdg_s(o, "    __unisa_loadlib(\"");
+        fwdg_n(o, (const char *)(buf + pos), ll);
+        fwdg_s(o, "\");\n");
+        pos = pos + ll;
+        k = k + 1;
+    }
+    fwdg_s(o, "}\n");
+    if (o->full) return -1;
+    fwdg_put_u32(buf, 40, (unsigned int)o->len);
+    fwdg_put_u32(buf, 44, 1u);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *abi = "FWDS1";
+    const unsigned long long *bin_blk;
+    unsigned char *buf;
+    unsigned long long len;
+    unsigned int magic;
+    int op;
+    int flags;
+    int rkind;
+    int rw;
+    int runs;
+    int np;
+    FwdgOut o;
+
+    if (abi[0] != 'F' || argc < 2 || !argv[1]) return FWDG_BAD_REQUEST;
+    bin_blk = (const unsigned long long *)argv[1];
+    buf = (unsigned char *)bin_blk[0];
+    len = bin_blk[1];
+    if (!buf || len < (unsigned long long)FWDG_BUF_SIZE) return FWDG_BAD_REQUEST;
+
+    magic = fwdg_get_u32(buf, 0);
+    if (magic != (unsigned int)FWDG_MAGIC) return FWDG_BAD_REQUEST;
+
+    op = (int)fwdg_get_u32(buf, 4);
+    flags = (int)fwdg_get_u32(buf, 8);
+    rkind = (int)fwdg_get_u32(buf, 12);
+    rw = (int)fwdg_get_u32(buf, 16);
+    runs = (int)fwdg_get_u32(buf, 20);
+    np = (int)fwdg_get_u32(buf, 24);
+
+    o.buf = buf + FWDG_OUT_OFF;
+    o.cap = FWDG_OUT_CAP;
+    o.len = 0;
+    o.full = 0;
+
+    if (op == FWDG_OP_PROLOGUE) {
+        fwdg_emit_prologue(&o, (flags & 1) != 0);
+        if (o.full) return -1;
+        fwdg_put_u32(buf, 40, (unsigned int)o.len);
+        fwdg_put_u32(buf, 44, 0u);
+        return 0;
+    }
+    if (op == FWDG_OP_EMIT) {
+        return fwdg_do_emit(buf, &o, 0, flags, rkind, rw, runs, np);
+    }
+    if (op == FWDG_OP_EMIT_VAR) {
+        return fwdg_do_emit(buf, &o, 1, flags, rkind, rw, runs, np);
+    }
+    if (op == FWDG_OP_EMIT_LIBS) {
+        return fwdg_do_libs(buf, &o, np);
+    }
+    return FWDG_BAD_REQUEST;
+}

@@ -1,0 +1,549 @@
+/* tools/check-deps-parity.cx -- Parity gate for deps tape guest (deps.o):
+ * compiles exec/tape/guests/deps_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/driver/deps.cx
+ * across normal, special chars (space/$/#), -MP phony, multi-target (quoted/unquoted),
+ * empty lists, long wrapping lists, overlong/null error boundaries, and bad requests.
+ *
+ * Marker: CHECK_DEPS_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use driver.deps
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+static int g_dp_pass = 0;
+static int g_dp_fail = 0;
+
+static void *g_dp_asm_run = 0;
+static void *g_dp_asm_bind = 0;
+static void *g_dp_asm_disp = 0;
+
+static char g_dp_tmp_dir[512];
+static char g_dp_so_path[600];
+
+enum {
+    DP_HDR_SIZE    = 32,
+    DP_MAGIC       = 0x53504544U,
+    DP_NULL_LEN    = 0xFFFFFFFFU,
+    DP_WORK_CAP    = 32768
+};
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} DpEnv;
+
+static void dp_ck(int ok, const char *name) {
+    if (ok) {
+        g_dp_pass++;
+        sy_printf("PASS\tcheck-deps-parity.%s\n", name);
+    } else {
+        g_dp_fail++;
+        sy_printf("FAIL\tcheck-deps-parity.%s\n", name);
+    }
+}
+
+static void dp_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_dp_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long dp_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_dp_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static long long dp_cx_to_asm_disp(unsigned long long slot,
+                                   unsigned long long a0, unsigned long long a1,
+                                   unsigned long long a2, unsigned long long a3,
+                                   unsigned long long a4, unsigned long long a5) {
+    unsigned long s = (unsigned long)slot;
+    unsigned long x0 = (unsigned long)a0, x1 = (unsigned long)a1, x2 = (unsigned long)a2;
+    unsigned long x3 = (unsigned long)a3, x4 = (unsigned long)a4, x5 = (unsigned long)a5;
+    int k[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[7] = {&s, &x0, &x1, &x2, &x3, &x4, &x5};
+    long ret = -38;
+    if (sy_ffi_call(g_dp_asm_disp, SY_FFI_LONG, k, v, 7, 7, &ret) != 0) return -38LL;
+    return (long long)ret;
+}
+
+static int dp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_dp_tmp_dir, sizeof g_dp_tmp_dir, "%s/unisacc-deps-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_dp_tmp_dir, 0700);
+    if (cx_fmt(g_dp_so_path, sizeof g_dp_so_path, "%s/tapemode.so", g_dp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-deps-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_dp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-deps-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_dp_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-deps-parity: dlopen failed\n");
+            return 1;
+        }
+        g_dp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_dp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_dp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_dp_asm_run || !g_dp_asm_bind || !g_dp_asm_disp) {
+            sy_eprintf("check-deps-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int dp_bytes_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static void dp_wr32(unsigned char *buf, long off, unsigned int v) {
+    buf[off + 0L] = (unsigned char)(v & 255U);
+    buf[off + 1L] = (unsigned char)((v >> 8) & 255U);
+    buf[off + 2L] = (unsigned char)((v >> 16) & 255U);
+    buf[off + 3L] = (unsigned char)((v >> 24) & 255U);
+}
+
+static unsigned int dp_rd32(const unsigned char *buf, long off) {
+    return ((unsigned int)buf[off + 0L]) |
+           (((unsigned int)buf[off + 1L]) << 8) |
+           (((unsigned int)buf[off + 2L]) << 16) |
+           (((unsigned int)buf[off + 3L]) << 24);
+}
+
+static long dp_slen(const char *s) {
+    long n = 0L;
+    while (s[n]) n++;
+    return n;
+}
+
+static long dp_pack_str(unsigned char *buf, long pos, const char *s) {
+    if (!s) {
+        dp_wr32(buf, pos, DP_NULL_LEN);
+        return pos + 4L;
+    }
+    {
+        long n = dp_slen(s);
+        dp_wr32(buf, pos, (unsigned int)n);
+        pos += 4L;
+        if (n > 0L) {
+            mm_copy(buf + pos, n, s, n);
+            pos += n;
+        }
+        return pos;
+    }
+}
+
+static int dp_env_init(DpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off;
+    unsigned long long bss_size;
+    unsigned long long data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = ts_rd_u(slice + 64 + 12, 8);
+    e->data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = ts_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + (unsigned long long)DP_WORK_CAP + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void dp_env_free(DpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void dp_prep_mem(DpEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static int dp_exec_both(DpEnv *e, const unsigned char *init_mem, int argc_val, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    /* Arm A (asm) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 5000000ULL; aa[4] = (unsigned long long)argc_val; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_dp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    dp_call_asm_bind(e->ma, e->memlimit);
+    rca = dp_call_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* Arm B (portable) */
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)dp_cx_to_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    dp_call_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !dp_bytes_eq(e->ia, e->ic, e->ibm_cap) || !dp_bytes_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("DEPS_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static int dp_test_case(DpEnv *e, unsigned char *init_mem, const char *label,
+                        const char *target, const char **sources, long count,
+                        const char **targets, const int *quoted, long ntargets,
+                        const char **reads, long nreads, int phony) {
+    char dep_path[600];
+    char why[256];
+    int h_rc;
+    unsigned char *h_data = 0;
+    int64_t h_len = 0;
+    unsigned char *buf;
+    unsigned long long *ga, *ba;
+    long eff_nt;
+    long pos;
+    long in_len;
+    long out_off;
+    long i;
+    unsigned int g_len;
+
+    cx_fmt(dep_path, sizeof dep_path, "%s/ref.d", g_dp_tmp_dir);
+    (void)sy_unlink(dep_path);
+    mm_fill(why, (long)sizeof why, 0, (long)sizeof why);
+
+    h_rc = cxd_write(dep_path, target, sources, count, targets, quoted, ntargets,
+                     reads, nreads, phony, why, (long)sizeof why);
+    if (h_rc == 0) {
+        if (sy_read_file(dep_path, &h_data, &h_len, 1 << 20) != 0 || !h_data) {
+            sy_eprintf("DEPS_REF_READ_FAIL\tcase=%s\n", label);
+            return 0;
+        }
+    }
+
+    dp_prep_mem(e);
+    buf = e->ma + e->work_off;
+    eff_nt = ntargets > 0L ? ntargets : 1L;
+    pos = (long)DP_HDR_SIZE;
+    if (ntargets > 0L) {
+        for (i = 0L; i < ntargets; i++) {
+            dp_wr32(buf, pos, quoted[i] ? 1U : 0U);
+            pos = dp_pack_str(buf, pos + 4L, targets[i]);
+        }
+    } else {
+        dp_wr32(buf, pos, 1U);
+        pos = dp_pack_str(buf, pos + 4L, target);
+    }
+    for (i = 0L; i < count; i++) pos = dp_pack_str(buf, pos, sources[i]);
+    for (i = 0L; i < nreads; i++) pos = dp_pack_str(buf, pos, reads[i]);
+    in_len = pos - (long)DP_HDR_SIZE;
+    out_off = pos;
+
+    dp_wr32(buf, 0L, DP_MAGIC);
+    dp_wr32(buf, 4L, phony ? 1U : 0U);
+    dp_wr32(buf, 8L, (unsigned int)eff_nt);
+    dp_wr32(buf, 12L, (unsigned int)count);
+    dp_wr32(buf, 16L, (unsigned int)nreads);
+    dp_wr32(buf, 20L, (unsigned int)in_len);
+    dp_wr32(buf, 24L, (unsigned int)out_off);
+    dp_wr32(buf, 28L, 0U);
+
+    ga = (unsigned long long *)(e->ma + e->argv_at);
+    ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = (unsigned long long)buf;
+    ba[1] = (unsigned long long)DP_WORK_CAP;
+    ba[2] = 0ULL;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!dp_exec_both(e, init_mem, 2, h_rc)) {
+        if (h_data) mm_free(h_data);
+        return 0;
+    }
+
+    if (h_rc == 0) {
+        buf = e->ma + e->work_off;
+        g_len = dp_rd32(buf, 28L);
+        if ((int64_t)g_len != h_len || !dp_bytes_eq(h_data, buf + out_off, (unsigned long long)h_len)) {
+            sy_eprintf("DEPS_BYTE_DIFF\tcase=%s\th_len=%lld\tg_len=%u\n", label, (long long)h_len, g_len);
+            mm_free(h_data);
+            return 0;
+        }
+        mm_free(h_data);
+    }
+    return 1;
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600];
+    unsigned char *slice = 0;
+    unsigned char *init_mem = 0;
+    int64_t slen = 0;
+    int built = 0;
+    DpEnv env;
+
+    if (dp_setup_asm_so() != 0) {
+        sy_printf("CHECK_DEPS_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/deps_guest.tape", g_dp_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/deps_guest.tapeslice", g_dp_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/deps_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) {
+                built = 1;
+            }
+        }
+    }
+    dp_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_DEPS_PARITY\tpassed=%d\tfailed=%d\n", g_dp_pass, g_dp_fail);
+        return 1;
+    }
+
+    if (!dp_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_DEPS_PARITY\tpassed=%d\tfailed=%d\n", g_dp_pass, g_dp_fail + 1);
+        return 1;
+    }
+    init_mem = (unsigned char *)mm_alloc((size_t)env.memlimit);
+    if (!init_mem) {
+        dp_env_free(&env);
+        mm_free(slice);
+        sy_printf("CHECK_DEPS_PARITY\tpassed=%d\tfailed=%d\n", g_dp_pass, g_dp_fail + 1);
+        return 1;
+    }
+
+    /* 1. Basic single target + sources + reads (no phony & phony) */
+    {
+        const char *srcs[2] = {"src/main.c", "src/util.c"};
+        const char *rds[3] = {"inc/a.h", "inc/b.h", "inc/c.h"};
+        int ok = 1;
+        if (!dp_test_case(&env, init_mem, "basic", "build/main.o", srcs, 2, 0, 0, 0, rds, 3, 0)) ok = 0;
+        if (!dp_test_case(&env, init_mem, "basic-mp", "build/main.o", srcs, 2, 0, 0, 0, rds, 3, 1)) ok = 0;
+        dp_ck(ok, "basic-and-phony");
+    }
+
+    /* 2. Special characters: spaces, $, #, combined */
+    {
+        const char *srcs[3] = {"dir with space/a.c", "cost$100/b.c", "hash#tag/c.c"};
+        const char *rds[3] = {"sp ce/$var/#h.h", "$$##  .h", "normal.h"};
+        int ok = 1;
+        if (!dp_test_case(&env, init_mem, "special", "out $1#2.o", srcs, 3, 0, 0, 0, rds, 3, 0)) ok = 0;
+        if (!dp_test_case(&env, init_mem, "special-mp", "out $1#2.o", srcs, 3, 0, 0, 0, rds, 3, 1)) ok = 0;
+        dp_ck(ok, "special-chars");
+    }
+
+    /* 3. Multiple targets with mixed quoted/unquoted */
+    {
+        const char *tgts[3] = {"a b.o", "c$d#e.o", "plain.o"};
+        int q[3] = {1, 0, 1};
+        const char *srcs[1] = {"x.c"};
+        const char *rds[2] = {"r1.h", "r 2.h"};
+        int ok = 1;
+        if (!dp_test_case(&env, init_mem, "multi-tgt", 0, srcs, 1, tgts, q, 3, rds, 2, 0)) ok = 0;
+        if (!dp_test_case(&env, init_mem, "multi-tgt-mp", 0, srcs, 1, tgts, q, 3, rds, 2, 1)) ok = 0;
+        dp_ck(ok, "multi-target-mixed-quote");
+    }
+
+    /* 4. Empty sources and reads */
+    {
+        int ok = 1;
+        if (!dp_test_case(&env, init_mem, "empty", "a.o", 0, 0, 0, 0, 0, 0, 0, 0)) ok = 0;
+        if (!dp_test_case(&env, init_mem, "empty-mp", "a.o", 0, 0, 0, 0, 0, 0, 0, 1)) ok = 0;
+        dp_ck(ok, "empty-lists");
+    }
+
+    /* 5. Long list triggering 72-column line wrapping repeatedly */
+    {
+        const char *srcs[4] = {
+            "very/long/source/path/number_one_0123456789.c",
+            "very/long/source/path/number_two_0123456789.c",
+            "short.c",
+            "another/fairly/long/path/with space/and$dollar.c"
+        };
+        const char *rds[12] = {
+            "include/alpha_header_0001.h", "include/beta_header_0002.h",
+            "include/gamma_header_0003.h", "include/delta_header_0004.h",
+            "include/epsilon_header_0005.h", "include/zeta_header_0006.h",
+            "include/eta_header_0007.h", "include/theta_header_0008.h",
+            "include/iota_header_0009.h", "include/kappa_header_0010.h",
+            "include/lambda_header_0011.h", "include/mu_header_0012.h"
+        };
+        int ok = 1;
+        if (!dp_test_case(&env, init_mem, "long-wrap", "build/deep/nested/object_file.o", srcs, 4, 0, 0, 0, rds, 12, 0)) ok = 0;
+        if (!dp_test_case(&env, init_mem, "long-wrap-mp", "build/deep/nested/object_file.o", srcs, 4, 0, 0, 0, rds, 12, 1)) ok = 0;
+        dp_ck(ok, "long-list-wrap");
+    }
+
+    /* 6. Error boundaries: NULL entry (rc=5), overlong quoted name (rc=3), exact 1090/1091 fit */
+    {
+        char s1090[1091];
+        char s1091[1092];
+        char s1091_esc[1091];
+        int i;
+        int ok = 1;
+        const char *null_src[1] = {0};
+        const char *arr[1];
+        for (i = 0; i < 1090; i++) s1090[i] = 'a';
+        s1090[1090] = 0;
+        for (i = 0; i < 1091; i++) s1091[i] = 'b';
+        s1091[1091] = 0;
+        /* 1089 'a' + '$' -> last byte pushes escaped length to 1091 (allowed) */
+        for (i = 0; i < 1089; i++) s1091_esc[i] = 'a';
+        s1091_esc[1089] = '$';
+        s1091_esc[1090] = 0;
+
+        if (!dp_test_case(&env, init_mem, "null-src", "a.o", null_src, 1, 0, 0, 0, 0, 0, 0)) ok = 0;
+        arr[0] = s1090;
+        if (!dp_test_case(&env, init_mem, "len-1090", "a.o", arr, 1, 0, 0, 0, 0, 0, 0)) ok = 0;
+        arr[0] = s1091_esc;
+        if (!dp_test_case(&env, init_mem, "len-1091-esc", "a.o", arr, 1, 0, 0, 0, 0, 0, 0)) ok = 0;
+        arr[0] = s1091;
+        if (!dp_test_case(&env, init_mem, "len-1091-fail", "a.o", arr, 1, 0, 0, 0, 0, 0, 0)) ok = 0;
+        dp_ck(ok, "error-and-length-boundaries");
+    }
+
+    /* 7. Protocol boundaries: NEED_MORE (rc=17) and bad-request (rc=16) */
+    {
+        unsigned char *buf;
+        unsigned long long *ga, *ba;
+        long pos, in_len;
+        int ok = 1;
+
+        dp_prep_mem(&env);
+        buf = env.ma + env.work_off;
+        pos = (long)DP_HDR_SIZE;
+        dp_wr32(buf, pos, 1U);
+        pos = dp_pack_str(buf, pos + 4L, "target.o");
+        pos = dp_pack_str(buf, pos, "source.c");
+        in_len = pos - (long)DP_HDR_SIZE;
+        dp_wr32(buf, 0L, DP_MAGIC);
+        dp_wr32(buf, 4L, 0U);
+        dp_wr32(buf, 8L, 1U);
+        dp_wr32(buf, 12L, 1U);
+        dp_wr32(buf, 16L, 0U);
+        dp_wr32(buf, 20L, (unsigned int)in_len);
+        dp_wr32(buf, 24L, (unsigned int)pos);
+        dp_wr32(buf, 28L, 0U);
+
+        ga = (unsigned long long *)(env.ma + env.argv_at);
+        ba = (unsigned long long *)(env.ma + env.argbuf_off);
+        ba[0] = (unsigned long long)buf;
+        /* Only 4 bytes of output capacity -> NEED_MORE (17) */
+        ba[1] = (unsigned long long)(pos + 4L);
+        ba[2] = 0ULL;
+        ga[0] = (unsigned long long)(env.ma + env.argbuf_off + 200ULL);
+        ga[1] = (unsigned long long)ba;
+        ga[2] = 0ULL;
+
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!dp_exec_both(&env, init_mem, 2, 17)) ok = 0;
+        if (dp_rd32(env.ma + env.work_off, 28L) != 19U) ok = 0; /* "target.o: source.c\n" = 19 bytes */
+
+        /* bad magic -> 16 */
+        dp_wr32(buf, 0L, 0x12345678U);
+        ba[1] = (unsigned long long)DP_WORK_CAP;
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!dp_exec_both(&env, init_mem, 2, 16)) ok = 0;
+        /* argc < 2 -> 16 */
+        if (!dp_exec_both(&env, init_mem, 1, 16)) ok = 0;
+        dp_ck(ok, "need-more-and-bad-request");
+    }
+
+    mm_free(init_mem);
+    dp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_DEPS_PARITY\tpassed=%d\tfailed=%d\n", g_dp_pass, g_dp_fail);
+    return g_dp_fail ? 1 : 0;
+}

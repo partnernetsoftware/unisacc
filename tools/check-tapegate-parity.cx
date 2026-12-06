@@ -1,0 +1,754 @@
+/* tools/check-tapegate-parity.cx -- Parity gate for tapegate tape guest (tapegate.o):
+ * compiles exec/tape/guests/tapegate_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against cx/compiler/tapegate.cx
+ * across header checks, LEB128, quote, text disassembly, NEED_MORE retry,
+ * and malformed inputs.
+ *
+ * Marker: CHECK_TAPEGATE_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use compiler.tapegate
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+static int g_tgp_pass = 0;
+static int g_tgp_fail = 0;
+
+static void *g_tgp_asm_run = 0;
+static void *g_tgp_asm_bind = 0;
+static void *g_tgp_asm_disp = 0;
+
+static char g_tgp_tmp_dir[512];
+static char g_tgp_so_path[600];
+
+enum {
+    TGP_HDR_SIZE = 128,
+    TGP_WORK_CAP = 32768,
+    TGP_BAD_REQUEST = 16,
+    TGP_NEED_MORE = 17
+};
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} TgpEnv;
+
+static void tgp_ck(int ok, const char *name) {
+    if (ok) {
+        g_tgp_pass++;
+        sy_printf("PASS\tcheck-tapegate-parity.%s\n", name);
+    } else {
+        g_tgp_fail++;
+        sy_printf("FAIL\tcheck-tapegate-parity.%s\n", name);
+    }
+}
+
+static void tgp_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_tgp_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long tgp_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_tgp_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static long long tgp_cx_to_asm_disp(unsigned long long slot,
+                                    unsigned long long a0, unsigned long long a1,
+                                    unsigned long long a2, unsigned long long a3,
+                                    unsigned long long a4, unsigned long long a5) {
+    unsigned long s = (unsigned long)slot;
+    unsigned long x0 = (unsigned long)a0, x1 = (unsigned long)a1, x2 = (unsigned long)a2;
+    unsigned long x3 = (unsigned long)a3, x4 = (unsigned long)a4, x5 = (unsigned long)a5;
+    int k[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[7] = {&s, &x0, &x1, &x2, &x3, &x4, &x5};
+    long ret = -38;
+    if (sy_ffi_call(g_tgp_asm_disp, SY_FFI_LONG, k, v, 7, 7, &ret) != 0) return -38LL;
+    return (long long)ret;
+}
+
+static int tgp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_tgp_tmp_dir, sizeof g_tgp_tmp_dir, "%s/unisacc-tapegate-parity-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_tgp_tmp_dir, 0700);
+    if (cx_fmt(g_tgp_so_path, sizeof g_tgp_so_path, "%s/tapemode.so", g_tgp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-tapegate-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_tgp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-tapegate-parity: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_tgp_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-tapegate-parity: dlopen failed\n");
+            return 1;
+        }
+        g_tgp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_tgp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_tgp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_tgp_asm_run || !g_tgp_asm_bind || !g_tgp_asm_disp) {
+            sy_eprintf("check-tapegate-parity: dlsym failed\n");
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int tgp_bytes_eq(const unsigned char *a, const unsigned char *b, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
+}
+
+static long tgp_align8(long x) {
+    return (x + 7L) & ~7L;
+}
+
+static int tgp_env_init(TgpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off;
+    unsigned long long bss_size;
+    unsigned long long data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = ts_rd_u(slice + 64 + 12, 8);
+    e->data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = ts_rd_u(slice + bssz_off, 8);
+    data_aligned = (e->data_len + 7ULL) & ~7ULL;
+    e->work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    e->argv_at = e->work_off + (unsigned long long)TGP_WORK_CAP + 65536ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = (e->code_len + 7ULL) >> 3;
+    if (e->ibm_cap == 0ULL) e->ibm_cap = 1ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void tgp_env_free(TgpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void tgp_prep_mem(TgpEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static int tgp_exec_both(TgpEnv *e, const unsigned char *init_mem, int argc_val, int expect_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    long long rca, rcc;
+    int i;
+
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 5; i++) { ra[i] = 0xdeadULL; rc[i] = 0xdeadULL; }
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 4000000ULL; aa[4] = (unsigned long long)argc_val; aa[5] = (unsigned long long)ga;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_tgp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+
+    tgp_call_asm_bind(e->ma, e->memlimit);
+    rca = tgp_call_asm_run(aa);
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    mm_copy(e->ma, (long)e->memlimit, init_mem, (long)e->memlimit);
+    for (i = 0; i < 12; i++) ac[i] = aa[i];
+    ac[6] = (unsigned long long)rc;
+    ac[8] = (unsigned long long)tgp_cx_to_asm_disp;
+    ac[10] = (unsigned long long)e->ic;
+
+    tgp_call_asm_bind(e->ma, e->memlimit);
+    rcc = tape_run_cx(ac);
+
+    if (rca != rcc || ra[0] != 0ULL || rc[0] != 0ULL ||
+        ra[1] != (unsigned long long)(long long)expect_rc ||
+        rc[1] != (unsigned long long)(long long)expect_rc ||
+        ra[2] != rc[2] || ra[3] != rc[3] || ra[4] != rc[4] ||
+        !tgp_bytes_eq(e->ia, e->ic, e->ibm_cap) || !tgp_bytes_eq(e->snap, e->ma, e->memlimit)) {
+        sy_eprintf("TAPEGATE_DIFF\texp=%d\trc=(%lld,%lld)\tst=(%llu,%llu)\texit=(%llu,%llu)\tsteps=(%llu,%llu)\n",
+                   expect_rc, rca, rcc, ra[0], rc[0], ra[1], rc[1], ra[2], rc[2]);
+        return 0;
+    }
+    return 1;
+}
+
+static void tgp_bind_blk(TgpEnv *e, long buf_len) {
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    unsigned long long *ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = (unsigned long long)(e->ma + e->work_off);
+    ba[1] = (unsigned long long)buf_len;
+    ba[2] = 0ULL;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
+}
+
+static void tgp_put_le(unsigned char *p, int n, unsigned long long v) {
+    int i;
+    for (i = 0; i < n; i++) {
+        p[i] = (unsigned char)((v >> (8 * i)) & 255ULL);
+    }
+}
+
+static int tgp_put_uleb(unsigned char *p, int pos, unsigned long long v) {
+    for (;;) {
+        unsigned char b = (unsigned char)(v & 127ULL);
+        v >>= 7;
+        if (v) b |= 128;
+        p[pos++] = b;
+        if (!v) break;
+    }
+    return pos;
+}
+
+static int tgp_put_sleb(unsigned char *p, int pos, long long v) {
+    for (;;) {
+        unsigned char b = (unsigned char)(v & 127LL);
+        int sign = (b & 64) != 0;
+        v >>= 7;
+        if ((v == 0 && !sign) || (v == -1 && sign)) {
+            p[pos++] = b;
+            break;
+        }
+        p[pos++] = (unsigned char)(b | 128);
+    }
+    return pos;
+}
+
+static int tgp_put_str(unsigned char *p, int pos, const char *s, int slen) {
+    int i;
+    pos = tgp_put_uleb(p, pos, (unsigned long long)slen);
+    for (i = 0; i < slen; i++) p[pos++] = (unsigned char)s[i];
+    return pos;
+}
+
+/* Build a valid minor=2 3-section tapebin image with rich records. */
+static int tgp_build_sample_tapebin(unsigned char *out, int *sec_off, int *sec_len, int *sec_cnt) {
+    unsigned char s0[256];
+    unsigned char s1[256];
+    unsigned char s2[512];
+    int p0 = 0, p1 = 0, p2 = 0;
+    int off0, off1, off2, total;
+
+    /* Section 0: name pool (5 names: main, extfn, gvar, s_hi, b_buf) */
+    p0 = tgp_put_uleb(s0, p0, 5ULL);
+    p0 = tgp_put_str(s0, p0, "main", 4);
+    p0 = tgp_put_str(s0, p0, "extfn", 5);
+    p0 = tgp_put_str(s0, p0, "gvar", 4);
+    p0 = tgp_put_str(s0, p0, "s_hi", 4);
+    p0 = tgp_put_str(s0, p0, "b_buf", 5);
+
+    /* Section 1: const pool (1 string with escapes: "hi\n\t\"\\\x01\xff") */
+    p1 = tgp_put_uleb(s1, p1, 1ULL);
+    {
+        unsigned char cs[8] = {'h', 'i', '\n', '\t', '"', '\\', 1, 255};
+        int i;
+        p1 = tgp_put_uleb(s1, p1, 8ULL);
+        for (i = 0; i < 8; i++) s1[p1++] = cs[i];
+    }
+
+    /* Section 2: 14 records */
+    p2 = tgp_put_uleb(s2, p2, 14ULL);
+    /* 0: .unit 2 (kind=6, id=2) */
+    s2[p2++] = 6; p2 = tgp_put_uleb(s2, p2, 2ULL);
+    /* 1: .global main (kind=4, id=0) */
+    s2[p2++] = 4; p2 = tgp_put_uleb(s2, p2, 0ULL);
+    /* 2: .extern extfn (kind=5, id=1) */
+    s2[p2++] = 5; p2 = tgp_put_uleb(s2, p2, 1ULL);
+    /* 3: .gdef gvar (kind=7, id=2) */
+    s2[p2++] = 7; p2 = tgp_put_uleb(s2, p2, 2ULL);
+    /* 4: .str s_hi "..." (kind=1, id=3, ci=0) */
+    s2[p2++] = 1; p2 = tgp_put_uleb(s2, p2, 3ULL); p2 = tgp_put_uleb(s2, p2, 0ULL);
+    /* 5: .bss b_buf 64 (kind=2, id=4, amount=64) */
+    s2[p2++] = 2; p2 = tgp_put_uleb(s2, p2, 4ULL); p2 = tgp_put_uleb(s2, p2, 64ULL);
+    /* 6: main: (kind=0, id=0) */
+    s2[p2++] = 0; p2 = tgp_put_uleb(s2, p2, 0ULL);
+    /* 7: imm r0, -42 (op=0, shape="ri", 1 reg packed=(0xF0|0), tag=0, sleb(-42)) */
+    s2[p2++] = 3; s2[p2++] = 0; s2[p2++] = 0xF0; s2[p2++] = 0; p2 = tgp_put_sleb(s2, p2, -42LL);
+    /* 8: add64 r1, r0, r2 (op=2, shape="rrr", 3 regs: (r1<<4|r0)? wait: ri=0 -> low nibble, ri=1 -> high nibble */
+    s2[p2++] = 3; s2[p2++] = 2; s2[p2++] = (unsigned char)((0 << 4) | 1); s2[p2++] = (unsigned char)(0xF0 | 2);
+    /* 9: load64 r2, [r1+16] (op=21, shape="rri", regs=(1<<4|2), tag=0, sleb(16)) */
+    s2[p2++] = 3; s2[p2++] = 21; s2[p2++] = (unsigned char)((1 << 4) | 2); s2[p2++] = 0; p2 = tgp_put_sleb(s2, p2, 16LL);
+    /* 10: store64 [r1-8], r2 (op=22, shape="rir", regs=(2<<4|1), tag=0, sleb(-8)) */
+    s2[p2++] = 3; s2[p2++] = 22; s2[p2++] = (unsigned char)((2 << 4) | 1); s2[p2++] = 0; p2 = tgp_put_sleb(s2, p2, -8LL);
+    /* 11: call extfn (op=29, shape="L", 0 regs, tag=1, uleb(1)) */
+    s2[p2++] = 3; s2[p2++] = 29; s2[p2++] = 1; p2 = tgp_put_uleb(s2, p2, 1ULL);
+    /* 12: ret (op=37, shape="") */
+    s2[p2++] = 3; s2[p2++] = 37;
+    /* 13: .end (kind=9) */
+    s2[p2++] = 9;
+
+    off0 = 64 + 24 * 3; /* 136 */
+    off1 = (int)tgp_align8((long)(off0 + p0));
+    off2 = (int)tgp_align8((long)(off1 + p1));
+    total = off2 + p2;
+
+    mm_fill(out, (long)total, 0, (long)total);
+    mm_copy(out, 8L, "UTAPEBIN", 8L);
+    tgp_put_le(out + 8, 2, 1ULL);   /* major=1 */
+    tgp_put_le(out + 10, 2, 2ULL);  /* minor=2 */
+    tgp_put_le(out + 12, 2, 1ULL);  /* ver=1 */
+    tgp_put_le(out + 14, 2, 0ULL);  /* flags=0 */
+    tgp_put_le(out + 16, 4, 0ULL);  /* reserved=0 */
+    tgp_put_le(out + 20, 4, 3ULL);  /* nsec=3 */
+    tgp_put_le(out + 24, 4, 64ULL); /* dir_off=64 */
+    tgp_put_le(out + 60, 4, 1ULL);  /* origin=1 */
+
+    /* Dir rows */
+    tgp_put_le(out + 64 + 0, 2, 1ULL); tgp_put_le(out + 64 + 2, 2, 1ULL);
+    tgp_put_le(out + 64 + 4, 8, (unsigned long long)off0);
+    tgp_put_le(out + 64 + 12, 8, (unsigned long long)p0);
+    tgp_put_le(out + 64 + 20, 4, 5ULL);
+
+    tgp_put_le(out + 88 + 0, 2, 2ULL); tgp_put_le(out + 88 + 2, 2, 1ULL);
+    tgp_put_le(out + 88 + 4, 8, (unsigned long long)off1);
+    tgp_put_le(out + 88 + 12, 8, (unsigned long long)p1);
+    tgp_put_le(out + 88 + 20, 4, 1ULL);
+
+    tgp_put_le(out + 112 + 0, 2, 3ULL); tgp_put_le(out + 112 + 2, 2, 1ULL);
+    tgp_put_le(out + 112 + 4, 8, (unsigned long long)off2);
+    tgp_put_le(out + 112 + 12, 8, (unsigned long long)p2);
+    tgp_put_le(out + 112 + 20, 4, 14ULL);
+
+    mm_copy(out + off0, (long)p0, s0, (long)p0);
+    mm_copy(out + off1, (long)p1, s1, (long)p1);
+    mm_copy(out + off2, (long)p2, s2, (long)p2);
+
+    sec_off[0] = off0; sec_off[1] = off1; sec_off[2] = off2;
+    sec_len[0] = p0;   sec_len[1] = p1;   sec_len[2] = p2;
+    sec_cnt[0] = 5;    sec_cnt[1] = 1;    sec_cnt[2] = 14;
+    return total;
+}
+
+int main(void) {
+    char tape_s[600];
+    char sl_p[600];
+    unsigned char *slice = 0;
+    int64_t slen = 0;
+    int built = 0;
+    TgpEnv env;
+    unsigned char *init_mem = 0;
+    unsigned char sample[2048];
+    int sec_off[3], sec_len[3], sec_cnt[3];
+    int sample_n;
+
+    if (tgp_setup_asm_so() != 0) {
+        sy_printf("CHECK_TAPEGATE_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/tapegate_guest.tape", g_tgp_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/tapegate_guest.tapeslice", g_tgp_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/tapegate_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) {
+                built = 1;
+            }
+        }
+    }
+    tgp_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_TAPEGATE_PARITY\tpassed=%d\tfailed=%d\n", g_tgp_pass, g_tgp_fail);
+        return 1;
+    }
+
+    if (!tgp_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_TAPEGATE_PARITY\tpassed=%d\tfailed=%d\n", g_tgp_pass, g_tgp_fail + 1);
+        return 1;
+    }
+    init_mem = (unsigned char *)mm_alloc((size_t)env.memlimit);
+    if (!init_mem) {
+        tgp_env_free(&env);
+        mm_free(slice);
+        sy_printf("CHECK_TAPEGATE_PARITY\tpassed=%d\tfailed=%d\n", g_tgp_pass, g_tgp_fail + 1);
+        return 1;
+    }
+
+    sample_n = tgp_build_sample_tapebin(sample, sec_off, sec_len, sec_cnt);
+
+    /* 1. Header ops: magic, carrier, fixed, nsec, origin */
+    {
+        int ok = 1;
+        unsigned char bad[200];
+        int minor_n = -1, nsec_n = -1;
+        long long *hdr;
+
+        mm_copy(bad, 200L, sample, 200L);
+        bad[0] = 'X';
+
+        /* magic valid, bad, short, null */
+        {
+            int nrc = tb2_magic(sample, sample_n);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 0; hdr[1] = 1; hdr[2] = sample_n; hdr[8] = 8;
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 8L, sample, 8L);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + 8);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+        }
+        {
+            int nrc = tb2_magic(bad, sample_n);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 0; hdr[1] = 1; hdr[2] = sample_n; hdr[8] = 8;
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 8L, bad, 8L);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + 8);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+        }
+        {
+            int nrc = tb2_magic(0, sample_n);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 0; hdr[1] = 0; hdr[2] = sample_n; hdr[8] = 0;
+            tgp_bind_blk(&env, TGP_HDR_SIZE);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+        }
+        /* carrier valid and truncated */
+        {
+            int nrc = tb2_carrier(sample, sample_n);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 1; hdr[1] = 1; hdr[2] = sample_n; hdr[8] = 160;
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 160L, sample, 160L);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + 160);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+        }
+        {
+            int nrc = tb2_carrier(sample, sample_n - 1);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 1; hdr[1] = 1; hdr[2] = sample_n - 1; hdr[8] = 160;
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 160L, sample, 160L);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + 160);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+        }
+        /* fixed + nsec + origin */
+        {
+            int nrc = tb2_fixed(sample, sample_n, &minor_n);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 2; hdr[1] = 1; hdr[2] = sample_n; hdr[8] = 28;
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 28L, sample, 28L);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + 28);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+            if ((int)hdr[11] != minor_n) ok = 0;
+        }
+        {
+            int nrc = tb2_nsec(sample, sample_n, &nsec_n);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 3; hdr[1] = 1; hdr[2] = sample_n; hdr[8] = 24;
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 24L, sample, 24L);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + 24);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+            if ((int)hdr[11] != nsec_n) ok = 0;
+        }
+        {
+            int targets[3] = {0, 1, 2};
+            int ti, fi;
+            for (ti = 0; ti < 3; ti++) {
+                for (fi = 0; fi < 2; fi++) {
+                    int nrc = tb2_origin(sample, sample_n, targets[ti], fi);
+                    tgp_prep_mem(&env);
+                    hdr = (long long *)(env.ma + env.work_off);
+                    hdr[0] = 4; hdr[1] = 1; hdr[2] = sample_n;
+                    hdr[3] = targets[ti]; hdr[4] = fi; hdr[8] = 64;
+                    mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 64L, sample, 64L);
+                    tgp_bind_blk(&env, TGP_HDR_SIZE + 64);
+                    mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+                    if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+                }
+            }
+        }
+        tgp_ck(ok, "header-ops");
+    }
+
+    /* 2. Row, zeros, align, scalar helpers */
+    {
+        int ok = 1;
+        long long *hdr;
+        long long o = 0, l = 0, c = 0;
+        int nrc = tb2_row(sample, sample_n, 0, sec_off[0], &o, &l, &c);
+        tgp_prep_mem(&env);
+        hdr = (long long *)(env.ma + env.work_off);
+        hdr[0] = 6; hdr[1] = 1; hdr[2] = sample_n; hdr[3] = 0; hdr[4] = sec_off[0]; hdr[8] = 160;
+        mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 160L, sample, 160L);
+        tgp_bind_blk(&env, TGP_HDR_SIZE + 160);
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+        if (hdr[11] != o || hdr[12] != l || hdr[13] != c) ok = 0;
+
+        /* align */
+        {
+            int vals[4] = {-1, 0, 1, 13};
+            int i;
+            for (i = 0; i < 4; i++) {
+                int nr = tb2_align(vals[i]);
+                tgp_prep_mem(&env);
+                hdr = (long long *)(env.ma + env.work_off);
+                hdr[0] = 5; hdr[1] = vals[i];
+                tgp_bind_blk(&env, TGP_HDR_SIZE);
+                mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+                if (!tgp_exec_both(&env, init_mem, 2, 0)) ok = 0;
+                if ((int)hdr[11] != nr) ok = 0;
+            }
+        }
+        /* zeros */
+        {
+            unsigned char zbuf[16] = {0,0,0,0, 0,1,0,0, 0,0,0,0, 0,0,0,0};
+            int nrc1 = tb2_zeros(zbuf, 16, 0, 5);
+            int nrc2 = tb2_zeros(zbuf, 16, 0, 6);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 7; hdr[1] = 1; hdr[2] = 16; hdr[3] = 0; hdr[4] = 5; hdr[8] = 5;
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 5L, zbuf, 5L);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + 5);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc1)) ok = 0;
+
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 7; hdr[1] = 1; hdr[2] = 16; hdr[3] = 0; hdr[4] = 6; hdr[8] = 6;
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, 6L, zbuf, 6L);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + 6);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc2)) ok = 0;
+        }
+        tgp_ck(ok, "row-align-zeros");
+    }
+
+    /* 3. LEB128 (uleb + sleb) */
+    {
+        int ok = 1;
+        unsigned char cases[5][4] = {
+            {0x00, 0, 0, 0},
+            {0x7f, 0, 0, 0},
+            {0x80, 0x01, 0, 0},
+            {0x80, 0x00, 0, 0}, /* non-canonical */
+            {0xff, 0x7f, 0, 0}
+        };
+        int lens[5] = {1, 1, 2, 2, 2};
+        int ci;
+        long long *hdr;
+        for (ci = 0; ci < 5; ci++) {
+            int pos_n = 0;
+            unsigned long long val_n = 0;
+            int nrc = tb2_uleb(cases[ci], &pos_n, lens[ci], &val_n);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 14; hdr[1] = 1; hdr[2] = 0; hdr[3] = lens[ci]; hdr[8] = lens[ci];
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, (long)lens[ci], cases[ci], (long)lens[ci]);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + lens[ci]);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+            if (nrc == 0 && ((int)hdr[11] != pos_n || (unsigned long long)hdr[12] != val_n)) ok = 0;
+
+            pos_n = 0; val_n = 0;
+            nrc = tb2_sleb(cases[ci], &pos_n, lens[ci], &val_n);
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 15; hdr[1] = 1; hdr[2] = 0; hdr[3] = lens[ci]; hdr[8] = lens[ci];
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, (long)lens[ci], cases[ci], (long)lens[ci]);
+            tgp_bind_blk(&env, TGP_HDR_SIZE + lens[ci]);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+            if (nrc == 0 && ((int)hdr[11] != pos_n || (unsigned long long)hdr[12] != val_n)) ok = 0;
+        }
+        tgp_ck(ok, "leb-ops");
+    }
+
+    /* 4. Quote */
+    {
+        int ok = 1;
+        const char *qsrc = "a\n\t\r\"\\\x01\x7f";
+        int qn = 8;
+        char nout[64];
+        int nrc = tb2_quote(qsrc, qn, nout, 64);
+        long long *hdr;
+        long out_off = tgp_align8(TGP_HDR_SIZE + qn);
+        tgp_prep_mem(&env);
+        hdr = (long long *)(env.ma + env.work_off);
+        hdr[0] = 13; hdr[1] = 1; hdr[2] = qn; hdr[3] = 1; hdr[4] = 64;
+        hdr[8] = qn; hdr[9] = out_off; hdr[10] = 64;
+        mm_copy(env.ma + env.work_off + TGP_HDR_SIZE, (long)qn, qsrc, (long)qn);
+        tgp_bind_blk(&env, out_off + 64);
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!tgp_exec_both(&env, init_mem, 2, nrc)) ok = 0;
+        if (nrc == 0 && !tgp_bytes_eq((const unsigned char *)nout, env.ma + env.work_off + out_off, (unsigned long long)(hdr[15] + 1))) ok = 0;
+        tgp_ck(ok, "quote-op");
+    }
+
+    /* 5. tb2_text full disassembly + byte-for-byte parity */
+    {
+        int ok = 1;
+        char *ntext = 0;
+        int nlen = 0;
+        int nrc = tb2_text(sample, sample_n, 2, sec_off, sec_len, sec_cnt, &ntext, &nlen);
+        if (nrc != 0 || !ntext || nlen <= 0) {
+            ok = 0;
+        } else {
+            long in_len = 40L + (long)sample_n;
+            long scratch_off = tgp_align8(TGP_HDR_SIZE + in_len);
+            long scratch_len = ((long)sec_cnt[0] + (long)sec_cnt[1] + 2L) * 8L;
+            long out_off = tgp_align8(scratch_off + scratch_len);
+            long out_cap = 4096L;
+            long long *hdr;
+            int *meta;
+
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 17; hdr[1] = 1; hdr[2] = sample_n; hdr[3] = 2;
+            hdr[4] = scratch_off; hdr[5] = scratch_len;
+            hdr[8] = in_len; hdr[9] = out_off; hdr[10] = out_cap;
+            meta = (int *)(env.ma + env.work_off + TGP_HDR_SIZE);
+            meta[0] = sec_off[0]; meta[1] = sec_off[1]; meta[2] = sec_off[2];
+            meta[3] = sec_len[0]; meta[4] = sec_len[1]; meta[5] = sec_len[2];
+            meta[6] = sec_cnt[0]; meta[7] = sec_cnt[1]; meta[8] = sec_cnt[2];
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE + 40L, (long)sample_n, sample, (long)sample_n);
+            tgp_bind_blk(&env, out_off + out_cap);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, 0)) ok = 0;
+            if ((int)hdr[15] != nlen || !tgp_bytes_eq((const unsigned char *)ntext, env.ma + env.work_off + out_off, (unsigned long long)(nlen + 1))) ok = 0;
+
+            /* 6. NEED_MORE retry: give out_cap=16, expect rc=17 and hdr[11]==nlen+1 */
+            tgp_prep_mem(&env);
+            hdr = (long long *)(env.ma + env.work_off);
+            hdr[0] = 17; hdr[1] = 1; hdr[2] = sample_n; hdr[3] = 2;
+            hdr[4] = scratch_off; hdr[5] = scratch_len;
+            hdr[8] = in_len; hdr[9] = out_off; hdr[10] = 16;
+            meta = (int *)(env.ma + env.work_off + TGP_HDR_SIZE);
+            meta[0] = sec_off[0]; meta[1] = sec_off[1]; meta[2] = sec_off[2];
+            meta[3] = sec_len[0]; meta[4] = sec_len[1]; meta[5] = sec_len[2];
+            meta[6] = sec_cnt[0]; meta[7] = sec_cnt[1]; meta[8] = sec_cnt[2];
+            mm_copy(env.ma + env.work_off + TGP_HDR_SIZE + 40L, (long)sample_n, sample, (long)sample_n);
+            tgp_bind_blk(&env, out_off + 16);
+            mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+            if (!tgp_exec_both(&env, init_mem, 2, TGP_NEED_MORE)) ok = 0;
+            if ((int)hdr[11] != nlen + 1) ok = 0;
+
+            free(ntext);
+        }
+        tgp_ck(ok, "tb2_text-parity-and-need-more");
+    }
+
+    /* 7. Malformed tb2_text + bad request */
+    {
+        int ok = 1;
+        long long *hdr;
+        char *nout = 0;
+        int nlen = 0;
+        int nrc1 = tb2_text(0, sample_n, 2, sec_off, sec_len, sec_cnt, &nout, &nlen);
+        int nrc2 = tb2_text(sample, sample_n, 1, sec_off, sec_len, sec_cnt, &nout, &nlen);
+
+        tgp_prep_mem(&env);
+        hdr = (long long *)(env.ma + env.work_off);
+        hdr[0] = 17; hdr[1] = 0; hdr[2] = sample_n; hdr[3] = 2;
+        tgp_bind_blk(&env, TGP_HDR_SIZE);
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!tgp_exec_both(&env, init_mem, 2, nrc1)) ok = 0;
+
+        tgp_prep_mem(&env);
+        hdr = (long long *)(env.ma + env.work_off);
+        hdr[0] = 17; hdr[1] = 1; hdr[2] = sample_n; hdr[3] = 1;
+        tgp_bind_blk(&env, TGP_HDR_SIZE);
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!tgp_exec_both(&env, init_mem, 2, nrc2)) ok = 0;
+
+        /* unknown op=99 -> 16 */
+        tgp_prep_mem(&env);
+        hdr = (long long *)(env.ma + env.work_off);
+        hdr[0] = 99;
+        tgp_bind_blk(&env, TGP_HDR_SIZE);
+        mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
+        if (!tgp_exec_both(&env, init_mem, 2, TGP_BAD_REQUEST)) ok = 0;
+
+        /* argc < 2 -> 16 */
+        if (!tgp_exec_both(&env, init_mem, 1, TGP_BAD_REQUEST)) ok = 0;
+
+        tgp_ck(ok, "malformed-and-bad-request");
+    }
+
+    mm_free(init_mem);
+    tgp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_TAPEGATE_PARITY\tpassed=%d\tfailed=%d\n", g_tgp_pass, g_tgp_fail);
+    return g_tgp_fail ? 1 : 0;
+}
