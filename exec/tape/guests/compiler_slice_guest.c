@@ -57,6 +57,7 @@ enum {
     CSLC_OP_MEMO_GET = 3,
     CSLC_BAD_REQUEST = 16,
     CSLC_NEED_MORE = 17,
+    CSLC_FLAG_CONTINUE = 1,
     CSLC_SAY_CAP = 262144,
     CSLC_MEMO_CAP = 32768
 };
@@ -290,6 +291,11 @@ static int cslc_handle_cxmod(long long *hdr, unsigned char *buf, unsigned long l
         if (g_say_len > 0U) cslc_out_bytes(&out, g_say_buf, g_say_len);
     } else if (op == (long long)CSLC_OP_PLAN) {
         unsigned int np = 0U, i;
+        unsigned long long scr_off = (unsigned long long)hdr[10];
+        unsigned long long scr_cap = (unsigned long long)hdr[11];
+        int is_resume = (hdr[12] != 0LL) ? 1 : 0;
+        int has_scr = (scr_off >= (unsigned long long)CSLC_HDR_SIZE && scr_off <= blen &&
+                       scr_cap >= 1024ULL && scr_cap <= blen - scr_off) ? 1 : 0;
         if (!cslc_in_u32(&in, &np) || np == 0U || np > 256U) return CSLC_BAD_REQUEST;
         for (i = 0U; i < np; i++) {
             if (!cslc_in_cstr(&in, g_paths_buf[i], 512)) return CSLC_BAD_REQUEST;
@@ -297,7 +303,37 @@ static int cslc_handle_cxmod(long long *hdr, unsigned char *buf, unsigned long l
         }
         n_in_paths = (int)np;
         if (memo_arm) cxm_memo_arm();
+        if (has_scr) {
+            cxm_set_chunk(1);
+            if (is_resume) {
+                unsigned char *sp = buf + scr_off;
+                unsigned int sl = cslc_rd_u32(sp);
+                unsigned long long soff = 4ULL + (unsigned long long)sl;
+                if (sl > (unsigned int)CSLC_SAY_CAP || soff > scr_cap) return CSLC_BAD_REQUEST;
+                if (sl > 0U) tg_cp(g_say_buf, sp + 4, (long)sl);
+                g_say_len = sl;
+                if (cxm_state_load(sp + soff, (long)(scr_cap - soff)) != 0) return CSLC_BAD_REQUEST;
+            }
+        } else {
+            cxm_set_chunk(0);
+        }
         rc = cxm_plan(g_paths_ptr, n_in_paths);
+        if (rc == 97 && has_scr) {
+            unsigned char *sp = buf + scr_off;
+            unsigned long long soff = 4ULL + (unsigned long long)g_say_len;
+            if (soff > scr_cap) return CSLC_BAD_REQUEST;
+            cslc_wr_u32(sp, g_say_len);
+            if (g_say_len > 0U) tg_cp(sp + 4, g_say_buf, (long)g_say_len);
+            if (cxm_state_save(sp + soff, (long)(scr_cap - soff)) < 0L) return CSLC_BAD_REQUEST;
+            hdr[7] = 0LL;
+            hdr[8] = 0LL;
+            hdr[9] = 0LL;
+            hdr[12] = 1LL;
+            hdr[15] = (long long)CSLC_FLAG_CONTINUE;
+            return CSLC_NEED_MORE;
+        }
+        hdr[12] = 0LL;
+        hdr[15] = 0LL;
         cslc_out_u32(&out, g_say_len);
         if (g_say_len > 0U) cslc_out_bytes(&out, g_say_buf, g_say_len);
         if (rc == 0) {
