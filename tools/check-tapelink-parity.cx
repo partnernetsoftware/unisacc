@@ -262,12 +262,12 @@ static int tlp_exec_both(TlpEnv *e, const unsigned char *init_mem, int expect_rc
     return 1;
 }
 
-static int tlp_run_op(TlpEnv *e, unsigned char *init_mem,
-                      unsigned char *st_buf, long *st_len, long st_cap,
-                      int op, long long a1, const char *in_ptr, long in_len,
-                      long out_cap, int expect_rc,
-                      long long *ret_out, long long *extra_out, long long *flags_out,
-                      char *out_copy, long out_copy_cap) {
+static int tlp_run_op2(TlpEnv *e, unsigned char *init_mem,
+                       unsigned char *st_buf, long *st_len, long st_cap,
+                       int op, long long a1, long long a2, const char *in_ptr, long in_len,
+                       long out_cap, int expect_rc,
+                       long long *ret_out, long long *extra_out, long long *flags_out,
+                       char *out_copy, long out_copy_cap) {
     long st_off = TLP_HDR_SIZE;
     long in_off = tlp_align8(st_off + st_cap);
     long out_off = tlp_align8(in_off + (in_len > 0 ? in_len : 0L));
@@ -278,6 +278,7 @@ static int tlp_run_op(TlpEnv *e, unsigned char *init_mem,
     hdr = (long long *)(e->ma + e->work_off);
     hdr[0] = (long long)op;
     hdr[1] = a1;
+    hdr[2] = a2;
     hdr[5] = st_cap > 0 ? (long long)st_off : 0LL;
     hdr[6] = st_cap > 0 ? (long long)(*st_len) : 0LL;
     hdr[7] = (long long)st_cap;
@@ -301,11 +302,64 @@ static int tlp_run_op(TlpEnv *e, unsigned char *init_mem,
     if (out_copy && out_copy_cap > 0) {
         long ol = (long)hdr[13];
         if (ol < 0) ol = 0;
-        if (ol >= out_copy_cap) ol = out_copy_cap - 1;
+        if (ol > out_copy_cap) ol = out_copy_cap;
         if (ol > 0) mm_copy(out_copy, out_copy_cap, e->ma + e->work_off + out_off, ol);
-        out_copy[ol] = 0;
+        if (ol < out_copy_cap) out_copy[ol] = 0;
     }
     return 1;
+}
+
+static int tlp_run_op(TlpEnv *e, unsigned char *init_mem,
+                      unsigned char *st_buf, long *st_len, long st_cap,
+                      int op, long long a1, const char *in_ptr, long in_len,
+                      long out_cap, int expect_rc,
+                      long long *ret_out, long long *extra_out, long long *flags_out,
+                      char *out_copy, long out_copy_cap) {
+    return tlp_run_op2(e, init_mem, st_buf, st_len, st_cap, op, a1, 0LL, in_ptr, in_len,
+                       out_cap, expect_rc, ret_out, extra_out, flags_out, out_copy, out_copy_cap);
+}
+
+static void tlp_wr_le(unsigned char *p, int w, unsigned long long v) {
+    int i;
+    for (i = 0; i < w; i++) { p[i] = (unsigned char)(v & 255ULL); v >>= 8; }
+}
+
+static long tlp_make_elf_obj(unsigned char *dst, long cap, const char *tape, long tlen) {
+    char hdr_s[64];
+    long hlen, sec_len, sh_off, str_off, sec_off, total;
+    const char *shstr = "\0.shstrtab\0.unisa.tape\0";
+    long shstr_len = 23L;
+    cx_fmt(hdr_s, sizeof hdr_s, "UNISATAPE1 lnx/x86_64 %ld\n", tlen);
+    hlen = (long)tlp_slen(hdr_s);
+    sec_len = hlen + tlen;
+    str_off = 64L;
+    sec_off = str_off + shstr_len;
+    sh_off = tlp_align8(sec_off + sec_len);
+    total = sh_off + 3L * 64L;
+    if (total > cap) return -1L;
+    mm_fill(dst, total, 0, total);
+    dst[0] = 127; dst[1] = 69; dst[2] = 76; dst[3] = 70;
+    dst[4] = 2; dst[5] = 1; dst[6] = 1;
+    tlp_wr_le(dst + 16, 2, 1ULL);
+    tlp_wr_le(dst + 18, 2, 62ULL);
+    tlp_wr_le(dst + 40, 8, (unsigned long long)sh_off);
+    tlp_wr_le(dst + 58, 2, 64ULL);
+    tlp_wr_le(dst + 60, 2, 3ULL);
+    tlp_wr_le(dst + 62, 2, 1ULL);
+    mm_copy(dst + str_off, cap - str_off, shstr, shstr_len);
+    mm_copy(dst + sec_off, cap - sec_off, hdr_s, hlen);
+    mm_copy(dst + sec_off + hlen, cap - sec_off - hlen, tape, tlen);
+    /* Section 1: .shstrtab */
+    tlp_wr_le(dst + sh_off + 64 + 0, 4, 1ULL);
+    tlp_wr_le(dst + sh_off + 64 + 4, 4, 3ULL);
+    tlp_wr_le(dst + sh_off + 64 + 24, 8, (unsigned long long)str_off);
+    tlp_wr_le(dst + sh_off + 64 + 32, 8, (unsigned long long)shstr_len);
+    /* Section 2: .unisa.tape */
+    tlp_wr_le(dst + sh_off + 128 + 0, 4, 11ULL);
+    tlp_wr_le(dst + sh_off + 128 + 4, 4, 1ULL);
+    tlp_wr_le(dst + sh_off + 128 + 24, 8, (unsigned long long)sec_off);
+    tlp_wr_le(dst + sh_off + 128 + 32, 8, (unsigned long long)sec_len);
+    return total;
 }
 
 int main(void) {
@@ -559,6 +613,92 @@ int main(void) {
         if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 4096, 8, 0, bad_obj, 80, 512, 0, &ret, &ex, &fl, msg, 256)) ok = 0;
         if (ret != -1 || !(fl & TLP_FLAG_DIE) || !tx_eqz(msg, g_nat_die)) ok = 0;
         tlp_ck(ok, "scalar-and-container-parity");
+    }
+
+    /* 6. Batch op=15 (TLM1_OP_UNIT_ALL): unitver + unit + note_links */
+    {
+        int ok = 1;
+        int u0_len = (int)tlp_slen(u0_src), u1_len = (int)tlp_slen(u1_src);
+        const char *bad_ver = ".unit 1\n.end\n";
+        char g_out0[4096], g_out1[4096], g_fin[512], g_all[9000], msg[256];
+        long long ret = 0, ex = 0, fl = 0;
+        long p = 0;
+
+        tlp_nat_reset();
+        if (tl_unit_all((char *)u0_src, u0_len, 0) != 0) ok = 0;
+        if (tl_unit_all((char *)u1_src, u1_len, 1) != 0) ok = 0;
+        if (tl_check_undef() != 0 || g_nat_died) ok = 0;
+        (void)tl_finish(2);
+
+        mm_fill(st_buf, 16384L, 0, 16384L);
+        st_len = TLP_ST_HDR_SIZE;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 15, 0, u0_src, u0_len, 4096, 0, &ret, &ex, &fl, g_out0, 4096)) ok = 0;
+        if (ret != 0 || (fl & TLP_FLAG_DIE)) ok = 0;
+        mm_copy(g_all + p, 9000 - p, g_out0, (long)ex); p += (long)ex;
+
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 15, 1, u1_src, u1_len, 4096, 0, &ret, &ex, &fl, g_out1, 4096)) ok = 0;
+        if (ret != 0 || (fl & TLP_FLAG_DIE)) ok = 0;
+        mm_copy(g_all + p, 9000 - p, g_out1, (long)ex); p += (long)ex;
+
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 4, 0, 0, 0, 512, 0, &ret, 0, &fl, 0, 0)) ok = 0;
+        if (ret != 0 || (fl & TLP_FLAG_DIE)) ok = 0;
+        if (!tlp_run_op(&env, init_mem, 0, 0, 0, 5, 2, 0, 0, 512, 0, &ret, &ex, &fl, g_fin, 512)) ok = 0;
+        mm_copy(g_all + p, 9000 - p, g_fin, (long)ex); p += (long)ex;
+        if (p != g_nat_len || !tlp_bytes_eq((const unsigned char *)g_nat_out, (const unsigned char *)g_all, (unsigned long long)p)) ok = 0;
+
+        /* Verify invalid unitver dies identically via op=15 */
+        tlp_nat_reset();
+        if (tl_unit_all((char *)bad_ver, (long)tlp_slen(bad_ver), 0) != 1 || !g_nat_died) ok = 0;
+        mm_fill(st_buf, 16384L, 0, 16384L);
+        st_len = TLP_ST_HDR_SIZE;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 15, 0, bad_ver, (long)tlp_slen(bad_ver), 512, 0, &ret, &ex, &fl, msg, 256)) ok = 0;
+        if (ret != 1 || !(fl & TLP_FLAG_DIE) || !tx_eqz(msg, g_nat_die)) ok = 0;
+        tlp_ck(ok, "unit-all-parity");
+    }
+
+    /* 7. Batch op=16 (TLM1_OP_AR_SCAN): archive member interval scan */
+    {
+        int ok = 1;
+        const char *unused_src =
+            ".unit 2\n"
+            ".global unused_fn\n"
+            "unused_fn:\n"
+            "  ret\n"
+            ".end\n";
+        unsigned char ar_buf[8192];
+        unsigned char in_buf[8256];
+        long long spans[4];
+        long long nat_hits[16];
+        long long gst_hits[16];
+        long o0_len, o1_len, ar_len;
+        int nat_nhits;
+        long long ret = 0, ex = 0, fl = 0;
+
+        o0_len = tlp_make_elf_obj(ar_buf, 4096L, unused_src, (long)tlp_slen(unused_src));
+        o1_len = tlp_make_elf_obj(ar_buf + 4096L, 4096L, u1_src, (long)tlp_slen(u1_src));
+        if (o0_len <= 0 || o1_len <= 0) ok = 0;
+        ar_len = 4096L + o1_len;
+        spans[0] = 0LL; spans[1] = (long long)o0_len;
+        spans[2] = 4096LL; spans[3] = (long long)o1_len;
+
+        /* Native: take u0_src, then tl_ar_scan */
+        tlp_nat_reset();
+        (void)tl_unit_all((char *)u0_src, (long)tlp_slen(u0_src), 0);
+        mm_fill((unsigned char *)nat_hits, (long)sizeof(nat_hits), 0, (long)sizeof(nat_hits));
+        nat_nhits = tl_ar_scan((char *)ar_buf, ar_len, spans, 2, nat_hits, 2);
+        if (nat_nhits != 1 || nat_hits[0] != 1LL || !tx_eqz((const char *)&nat_hits[3], "lnx/x86_64")) ok = 0;
+
+        /* Guest: op=15 on u0_src, then op=16 on [spans | ar_buf] */
+        mm_fill(st_buf, 16384L, 0, 16384L);
+        st_len = TLP_ST_HDR_SIZE;
+        if (!tlp_run_op(&env, init_mem, st_buf, &st_len, 8192, 15, 0, u0_src, (long)tlp_slen(u0_src), 4096, 0, &ret, &ex, &fl, 0, 0)) ok = 0;
+        mm_copy(in_buf, (long)sizeof(in_buf), (const unsigned char *)spans, 32L);
+        mm_copy(in_buf + 32L, (long)sizeof(in_buf) - 32L, ar_buf, ar_len);
+        mm_fill((unsigned char *)gst_hits, (long)sizeof(gst_hits), 0, (long)sizeof(gst_hits));
+        if (!tlp_run_op2(&env, init_mem, st_buf, &st_len, 8192, 16, 2LL, 32LL, (const char *)in_buf, 32L + ar_len, 512, 0, &ret, &ex, &fl, (char *)gst_hits, (long)sizeof(gst_hits))) ok = 0;
+        if ((int)ret != nat_nhits || ex != 64LL || (fl & TLP_FLAG_DIE)) ok = 0;
+        if (!tlp_bytes_eq((const unsigned char *)nat_hits, (const unsigned char *)gst_hits, 64ULL)) ok = 0;
+        tlp_ck(ok, "ar-scan-parity");
     }
 
     mm_free(init_mem);

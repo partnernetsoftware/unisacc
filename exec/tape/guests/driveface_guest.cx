@@ -30,6 +30,12 @@ enum {
 
 static const char dfac_abi_tag[] = "DFAC1";
 
+/* Tape VM builtin bulk memory hostcalls (slot 11..14, overridden by tapepack.cx) */
+long __tape_mem_copy(void *dst, const void *src, long n) { (void)dst; (void)src; (void)n; return 0; }
+long __tape_mem_cmp(const void *a, const void *b, long n) { (void)a; (void)b; (void)n; return 0; }
+long __tape_mem_chr(const void *buf, long byte_val, long n) { (void)buf; (void)byte_val; (void)n; return -1; }
+long __tape_mem_set(void *dst, long byte_val, long n) { (void)dst; (void)byte_val; (void)n; return 0; }
+
 /* Static bump pool for asmtext tables (12 MiB) */
 static unsigned char df_pool[12582912];
 static long df_pool_at;
@@ -54,12 +60,11 @@ static long df_out_len;
 static int df_out_ovf;
 
 static int df_emit(char *p, long n) {
-    long i;
     if (!p || n < 0 || df_out_len > df_out_cap - n) {
         df_out_ovf = (p && n >= 0);
         return 1;
     }
-    for (i = 0; i < n; i++) df_out_ptr[df_out_len + i] = p[i];
+    if (n > 0) __tape_mem_copy(df_out_ptr + df_out_len, p, n);
     df_out_len = df_out_len + n;
     return 0;
 }
@@ -123,9 +128,8 @@ static char *at_cap; static us_i64 at_capn;                    /* -S: bk_object 
 /* ---- small helpers ---- */
 int at_slen(char *s) { int n; n = 0; while (s[n]) n = n + 1; return n; }
 int at_is(char *a, int an, char *b) {          /* a[0..an) equals the C string b */
-    int k; k = 0;
-    while (k < an) { if (b[k] == 0 || b[k] != a[k]) return 0; k = k + 1; }
-    return b[k] == 0;
+    if (an < 0 || at_slen(b) != an) return 0;
+    return an == 0 || __tape_mem_cmp(a, b, (long)an) == 0;
 }
 int at_idc(int c) {
     return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36;
@@ -142,12 +146,32 @@ static char at_ob[65536]; static int at_on;
 int at_flush(void) { if (at_on) at_wr(at_ob, at_on); at_on = 0; return 0; }
 int at_c(int c) { at_ob[at_on] = c; at_on = at_on + 1; if (at_on == 65536) at_flush(); return 0; }
 int at_s(char *s) { while (*s) { at_c(*s); s = s + 1; } return 0; }
-int at_sn(char *s, int n) { int k; k = 0; while (k < n) { at_c(s[k]); k = k + 1; } return 0; }
+int at_sn(char *s, int n) {
+    int off = 0;
+    while (off < n) {
+        int room = 65536 - at_on;
+        int chunk = n - off;
+        if (chunk > room) chunk = room;
+        __tape_mem_copy(at_ob + at_on, s + off, (long)chunk);
+        at_on = at_on + chunk;
+        off = off + chunk;
+        if (at_on == 65536) at_flush();
+    }
+    return 0;
+}
 /* the current instruction's text, assembled again before it is printed */
 static char at_lb[512]; static int at_ln;
 int at_lc(int c) { if (at_ln < 500) { at_lb[at_ln] = c; at_ln = at_ln + 1; } return 0; }
 int at_ls(char *s) { while (*s) { at_lc(*s); s = s + 1; } return 0; }
-int at_lsn(char *s, int n) { int k; k = 0; while (k < n) { at_lc(s[k]); k = k + 1; } return 0; }
+int at_lsn(char *s, int n) {
+    int room = 500 - at_ln;
+    int chunk = n;
+    if (chunk <= 0 || room <= 0) return 0;
+    if (chunk > room) chunk = room;
+    __tape_mem_copy(at_lb + at_ln, s, (long)chunk);
+    at_ln = at_ln + chunk;
+    return 0;
+}
 int at_lhex(us_u64 v) {
     char d[24]; int n; n = 0;
     at_ls("0x");
@@ -255,7 +279,7 @@ int at_hfind(char *s, int n) {
     i = (int)(h & (AT_HASH - 1));
     while (at_hash[i]) {
         int j; j = at_hash[i] - 1;
-        if (at_snl[j] == n) { k = 0; while (k < n && at_pool[at_sname[j] + k] == s[k]) k = k + 1; if (k == n) return i; }
+        if (at_snl[j] == n && (n <= 0 || __tape_mem_cmp(at_pool + at_sname[j], s, (long)n) == 0)) return i;
         i = (i + 1) & (AT_HASH - 1);
     }
     return i;
@@ -2153,8 +2177,30 @@ int at_wb(int b) { at_wbuf[at_wn] = b; at_wn = at_wn + 1; if (at_wn == 65536) { 
 int at_w16(us_i64 v) { at_wb(v & 255); at_wb((v >> 8) & 255); return 0; }
 int at_w32(us_i64 v) { at_w16(v & 65535); at_w16((v >> 16) & 65535); return 0; }
 int at_w64(us_i64 v) { at_w32(v & 4294967295L); at_w32((v >> 32) & 4294967295L); return 0; }
-int at_wz(us_i64 n) { while (n > 0) { at_wb(0); n = n - 1; } return 0; }
-int at_wstr(char *s, int n) { int k; k = 0; while (k < n) { at_wb(s[k]); k = k + 1; } return 0; }
+int at_wz(us_i64 n) {
+    while (n > 0) {
+        int room = 65536 - at_wn;
+        int chunk = (n > (us_i64)room) ? room : (int)n;
+        __tape_mem_set(at_wbuf + at_wn, 0L, (long)chunk);
+        at_wn = at_wn + chunk;
+        n = n - (us_i64)chunk;
+        if (at_wn == 65536) { at_wr(at_wbuf, at_wn); at_wn = 0; }
+    }
+    return 0;
+}
+int at_wstr(char *s, int n) {
+    int off = 0;
+    while (off < n) {
+        int room = 65536 - at_wn;
+        int chunk = n - off;
+        if (chunk > room) chunk = room;
+        __tape_mem_copy(at_wbuf + at_wn, s + off, (long)chunk);
+        at_wn = at_wn + chunk;
+        off = off + chunk;
+        if (at_wn == 65536) { at_wr(at_wbuf, at_wn); at_wn = 0; }
+    }
+    return 0;
+}
 us_i64 at_round(us_i64 v, us_i64 a) { return (v + a - 1) / a * a; }
 static int *at_kind; static int *at_pos;
 int at_elf(void) {
@@ -2198,7 +2244,7 @@ int at_elf(void) {
     at_w64(0); at_w64(0); at_w64(shoff);
     at_w32(0); at_w16(64); at_w16(0); at_w16(0); at_w16(64); at_w16(tlen ? 9 : 8); at_w16(7);
     at_wstr(at_ttext, (int)at_tn); at_wz(doff - tend);
-    { us_i64 q; q = 0; while (q < L) { at_wb(at_tdata[q]); q = q + 1; } }
+    { us_i64 q = 0; while (q < L) { int chunk = (L - q > 65536) ? 65536 : (int)(L - q); at_wstr(at_tdata + q, chunk); q = q + (us_i64)chunk; } }
     at_wz(roff - (doff + L));
     k = 0;
     while (k < at_nar) {
@@ -2232,7 +2278,7 @@ int at_elf(void) {
     while (kind <= 3) { j = 0; while (j < at_nsym) { if (at_kind[j] == kind) { at_wstr(at_pool + at_sname[j], at_snl[j]); at_wb(0); } j = j + 1; } kind = kind + 1; }
     at_wstr("", 1); at_wstr(".text", 6); at_wstr(".data", 6); at_wstr(".bss", 5); at_wstr(".rela.text", 11);
     at_wstr(".symtab", 8); at_wstr(".strtab", 8); at_wstr(".shstrtab", 10);
-    if (tlen) { at_wstr(".unisa.tape", 12); { us_i64 q; q = 0; while (q < tlen) { at_wb(at_ttape[q]); q = q + 1; } } }
+    if (tlen) { at_wstr(".unisa.tape", 12); { us_i64 q = 0; while (q < tlen) { int chunk = (tlen - q > 65536) ? 65536 : (int)(tlen - q); at_wstr(at_ttape + q, chunk); q = q + (us_i64)chunk; } } }
     at_wz(shoff - (toff8 + tlen));
 #define AT_SH(nm, ty, fl, of, sz, ln, inf, al, es) { at_w32(nm); at_w32(ty); at_w64(fl); at_w64(0); at_w64(of); at_w64(sz); at_w32(ln); at_w32(inf); at_w64(al); at_w64(es); }
     AT_SH(0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -2259,14 +2305,14 @@ int at_asm(char *src, us_i64 n, int arch) {
     int k;
     if (at_tables()) { at_err = "out of memory"; return 1; }
     at_err = 0; at_arch = arch; at_nsym = 0; at_pooln = 0;
-    k = 0; while (k < AT_HASH) { at_hash[k] = 0; k = k + 1; }
+    __tape_mem_set(at_hash, 0L, (long)AT_HASH * (long)sizeof(int));
     /* the -S header names the target */
     if (n > 15 && at_is(src, 13, "# unisacc -S ")) {
         if (n > 23 && at_is(src + 13, 10, "lnx/x86_64")) at_arch = 0;
         if (n > 22 && at_is(src + 13, 9, "lnx/arm64")) at_arch = 1;
     }
     if (at_parse(src, n)) return 1;
-    k = 0; while (k < at_ni) { at_isz[k] = 0 - 1; k = k + 1; }
+    if (at_ni > 0) __tape_mem_set(at_isz, 255L, (long)at_ni * (long)sizeof(*at_isz));
     if (at_layout()) return 1;
     return at_elf();
 }
@@ -2545,8 +2591,7 @@ int cxr_append(char *dst, long dstcap, long at, const char *name,
         lf[1] = 49;
         lf[2] = 47;
         cxr_field(lf + 3, 13, bl, 0);
-        k = 0;
-        while (k < 16) { hdr[k] = lf[k]; k = k + 1; }
+        __tape_mem_copy(hdr, lf, 16L);
     } else {
         cxr_field(hdr, 16, 0, base);
         if (bl < 16) hdr[bl] = 32;
@@ -2558,16 +2603,13 @@ int cxr_append(char *dst, long dstcap, long at, const char *name,
     cxr_field(hdr + 48, 10, body, 0);
     hdr[58] = 96;
     hdr[59] = 10;
-    i = 0;
-    while (i < 60) { dst[at + i] = hdr[i]; i = i + 1; }
+    __tape_mem_copy(dst + at, hdr, 60L);
     pos = at + 60;
     if (bl > 15) {
-        i = 0;
-        while (i < bl) { dst[pos + i] = base[i]; i = i + 1; }
+        if (bl > 0) __tape_mem_copy(dst + pos, base, bl);
         pos = pos + bl;
     }
-    i = 0;
-    while (i < n) { dst[pos + i] = bytes[i]; i = i + 1; }
+    if (n > 0) __tape_mem_copy(dst + pos, bytes, n);
     pos = pos + n;
     if (body % 2) { dst[pos] = 10; pos = pos + 1; }
     *out_at = pos;
@@ -2633,8 +2675,7 @@ int cxr_member(char *src, long n, int index, char *name, long namecap,
                 nlen = 0;
                 while (nm[nlen]) nlen = nlen + 1;
                 if (namecap <= nlen) return cxr_fail(5, "bad argument", why, whycap);
-                i = 0;
-                while (i < nlen) { name[i] = nm[i]; i = i + 1; }
+                if (nlen > 0) __tape_mem_copy(name, nm, nlen);
                 name[nlen] = 0;
                 *data = d;
                 *len = dl;

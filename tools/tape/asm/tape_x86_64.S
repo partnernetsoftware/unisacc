@@ -1067,12 +1067,14 @@ tape_run_x86_64:
     testb $1,3(%rsp)
     jz .Lrun_host
     movq 8(%rsp),%rdi
-    cmpq $10,%rdi
+    cmpq $14,%rdi
     ja .Lrun_host
     cmpq $7,%rdi
     je .Lrun_host
     testq %rdi,%rdi
     jz .Lrun_exit
+    cmpq $11,%rdi
+    jae .Lrun_mem_builtin
     cmpq $3,%rdi
     jne .Lrun_sys_dispatch
     cmpl $44,%eax
@@ -1219,6 +1221,137 @@ tape_run_x86_64:
     xorl %eax,%eax
 .Lrun_fstat_done:
     addq $80,%rsp
+    jmp .Lrun_sys_result
+.Lrun_mem_builtin:
+    movq 48(%rsp,%rcx,8),%rsi
+    movq 48(%rsp,%rdx,8),%rdx
+    movzbl 5(%rsp),%ecx
+    andl $15,%ecx
+    movq 48(%rsp,%rcx,8),%rcx
+    subq $32,%rsp
+    movq %rdi,0(%rsp)
+    movq %rsi,8(%rsp)
+    movq %rdx,16(%rsp)
+    movq %rcx,24(%rsp)
+    cmpq $11,%rdi
+    je .Lmb_copy
+    cmpq $12,%rdi
+    je .Lmb_cmp
+    cmpq $13,%rdi
+    je .Lmb_chr
+    testq %rcx,%rcx
+    jz .Lmb_ok_zero
+    movq %rsi,%rdi
+    movq %rcx,%r9
+    movl $2,%r8d
+    call .Lmb_check
+    testq %rax,%rax
+    jnz .Lmb_err
+    movq 8(%rsp),%rdi
+    movzbl 16(%rsp),%eax
+    movq 24(%rsp),%rcx
+    rep stosb
+    jmp .Lmb_ok_zero
+.Lmb_copy:
+    testq %rcx,%rcx
+    jz .Lmb_ok_zero
+    movq %rsi,%rdi
+    movq %rcx,%r9
+    movl $2,%r8d
+    call .Lmb_check
+    testq %rax,%rax
+    jnz .Lmb_err
+    movq 16(%rsp),%rdi
+    movq 24(%rsp),%r9
+    movl $1,%r8d
+    call .Lmb_check
+    testq %rax,%rax
+    jnz .Lmb_err
+    movq 8(%rsp),%rdi
+    movq 16(%rsp),%rsi
+    movq 24(%rsp),%rcx
+    cmpq %rsi,%rdi
+    je .Lmb_ok_zero
+    jb .Lmb_copy_fwd
+    leaq -1(%rdi,%rcx),%rdi
+    leaq -1(%rsi,%rcx),%rsi
+    std
+    rep movsb
+    cld
+    jmp .Lmb_ok_zero
+.Lmb_copy_fwd:
+    rep movsb
+    jmp .Lmb_ok_zero
+.Lmb_cmp:
+    testq %rcx,%rcx
+    jz .Lmb_ok_zero
+    movq %rsi,%rdi
+    movq %rcx,%r9
+    movl $1,%r8d
+    call .Lmb_check
+    testq %rax,%rax
+    jnz .Lmb_err
+    movq 16(%rsp),%rdi
+    movq 24(%rsp),%r9
+    movl $1,%r8d
+    call .Lmb_check
+    testq %rax,%rax
+    jnz .Lmb_err
+    movq 8(%rsp),%rsi
+    movq 16(%rsp),%rdi
+    movq 24(%rsp),%rcx
+    repe cmpsb
+    je .Lmb_ok_zero
+    movzbl -1(%rsi),%eax
+    movzbl -1(%rdi),%ecx
+    subq %rcx,%rax
+    jmp .Lmb_done
+.Lmb_chr:
+    testq %rcx,%rcx
+    jz .Lmb_err
+    movq %rsi,%rdi
+    movq %rcx,%r9
+    movl $1,%r8d
+    call .Lmb_check
+    testq %rax,%rax
+    jnz .Lmb_err
+    movq 8(%rsp),%rdi
+    movq %rdi,%rdx
+    movzbl 16(%rsp),%eax
+    movq 24(%rsp),%rcx
+    repne scasb
+    jne .Lmb_err
+    subq %rdx,%rdi
+    leaq -1(%rdi),%rax
+    jmp .Lmb_done
+.Lmb_check:
+    cmpq $0,72(%r12)
+    je .Lmb_check_fail
+    movq %rdi,%rax
+    subq 72(%r12),%rax
+    jb .Lmb_check_mapped
+    movq 16(%r12),%r10
+    subq %r9,%r10
+    jb .Lmb_check_mapped
+    cmpq %r10,%rax
+    ja .Lmb_check_mapped
+    xorl %eax,%eax
+    ret
+.Lmb_check_mapped:
+    subq $8,%rsp
+    call hoststub_lnx_x86_64_map_access
+    addq $8,%rsp
+    ret
+.Lmb_check_fail:
+    movq $-14,%rax
+    ret
+.Lmb_ok_zero:
+    xorl %eax,%eax
+    jmp .Lmb_done
+.Lmb_err:
+    movq $-1,%rax
+.Lmb_done:
+    addq $32,%rsp
     jmp .Lrun_sys_result
 .Lrun_memory:
     movl $2,%edx

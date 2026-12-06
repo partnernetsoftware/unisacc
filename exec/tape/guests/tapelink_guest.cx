@@ -1320,5 +1320,98 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (op == 15) {
+        int rc;
+        if (!tl_state_load(&st, buf + st_off, st_len, st_cap, 1)) return TLNK_BAD_REQUEST;
+        if (st.need_state) {
+            hdr[12] = st.need_state_bytes;
+            hdr[15] |= TLNK_FLAG_NEED_STATE;
+            return TLNK_NEED_MORE;
+        }
+        rc = tl_unitver_core(&o, in_ptr ? in_ptr : "", (int)in_len);
+        if (o.died || rc != 0) {
+            if (o.died) tl_write_err(&o, hdr, out_ptr, out_cap);
+            hdr[12] = 1;
+            return 0;
+        }
+        rc = tl_unit_core(&st, &o, in_ptr ? in_ptr : "", (int)in_len, (int)hdr[1]);
+        if (rc == TLNK_NEED_MORE || st.need_state) {
+            hdr[12] = st.need_state_bytes;
+            hdr[15] |= TLNK_FLAG_NEED_STATE;
+            return TLNK_NEED_MORE;
+        }
+        if (o.died) {
+            tl_write_err(&o, hdr, out_ptr, out_cap);
+            hdr[12] = 1;
+            return 0;
+        }
+        if (o.overflow) {
+            hdr[12] = o.len + 256;
+            hdr[15] |= TLNK_FLAG_NEED_OUT;
+            return TLNK_NEED_MORE;
+        }
+        rc = tl_note_links_core(&st, &o, in_ptr ? in_ptr : "", in_len);
+        if (rc == TLNK_NEED_MORE || st.need_state) {
+            hdr[12] = st.need_state_bytes;
+            hdr[15] |= TLNK_FLAG_NEED_STATE;
+            return TLNK_NEED_MORE;
+        }
+        if (o.died) {
+            tl_write_err(&o, hdr, out_ptr, out_cap);
+            hdr[12] = 1;
+            return 0;
+        }
+        hdr[12] = 0;
+        hdr[13] = o.len;
+        hdr[14] = tl_state_save(&st);
+        return 0;
+    }
+    if (op == 16) {
+        long long count = hdr[1];
+        long long ar_off = hdr[2];
+        long long ar_len;
+        const long long *spans;
+        const char *ar_base;
+        long long k, nhits = 0;
+        if (!tl_state_load(&st, buf + st_off, st_len, st_cap, 0)) return TLNK_BAD_REQUEST;
+        if (count < 0 || ar_off < count * 16LL || ar_off > in_len) return TLNK_BAD_REQUEST;
+        spans = (const long long *)in_ptr;
+        ar_base = in_ptr + ar_off;
+        ar_len = in_len - ar_off;
+        for (k = 0; k < count; k++) {
+            long long moff = spans[k * 2];
+            long long mlen = spans[k * 2 + 1];
+            long long tlen = 0;
+            long long toff;
+            if (moff < 0 || mlen < 0 || moff > ar_len || mlen > ar_len - moff) return TLNK_BAD_REQUEST;
+            toff = tl_tape_core(&st, &o, ar_base + moff, mlen, &tlen);
+            if (o.died) {
+                tl_write_err(&o, hdr, out_ptr, out_cap);
+                hdr[12] = -1;
+                return 0;
+            }
+            if (toff >= 0 && tl_needs_core(&st, ar_base + moff + toff, tlen)) {
+                char rec[64];
+                long long *rh = (long long *)rec;
+                int j;
+                rh[0] = k;
+                rh[1] = moff + toff;
+                rh[2] = tlen;
+                for (j = 0; j < 32; j++) rec[24 + j] = st.target[j];
+                for (j = 56; j < 64; j++) rec[j] = 0;
+                tl_os(&o, rec, 64);
+                nhits++;
+            }
+        }
+        if (o.overflow) {
+            hdr[12] = o.len + 256;
+            hdr[15] |= TLNK_FLAG_NEED_OUT;
+            return TLNK_NEED_MORE;
+        }
+        hdr[12] = nhits;
+        hdr[13] = o.len;
+        return 0;
+    }
+
     return TLNK_BAD_REQUEST;
 }

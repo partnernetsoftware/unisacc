@@ -15,7 +15,9 @@ enum {
     TLM1_F_STATE = 1,
     TLM1_F_MUT = 2,
     TLM1_F_EMIT = 4,
-    TLM1_F_COPY = 8
+    TLM1_F_COPY = 8,
+    TLM1_OP_UNIT_ALL = 15,
+    TLM1_OP_AR_SCAN = 16
 };
 
 static TapeUnitState tapelink_m1_unit;
@@ -30,6 +32,8 @@ static int tlm1_emit_err;
 static unsigned char *tlm1_state;
 static long tlm1_state_len;
 static long tlm1_state_cap;
+static unsigned char *tlm1_buf;
+static long tlm1_buf_cap;
 static long long tlm1_ret;
 static long long tlm1_extra;
 
@@ -80,31 +84,52 @@ static int tlm1_emit_bytes(const char *s, long n) {
     return tlm1_emit_err;
 }
 
-static long long tlm1_call(int op, long long a1, char *in_ptr, long in_len, int fl) {
+static unsigned char *tlm1_ensure_buf(long need) {
+    unsigned char *nb;
+    long cap;
+    if (tlm1_buf && tlm1_buf_cap >= need) return tlm1_buf;
+    cap = tlm1_buf_cap > 0 ? tlm1_buf_cap : 65536L;
+    while (cap < need) cap *= 2L;
+    nb = (unsigned char *)mm_alloc(cap);
+    if (!nb) return 0;
+    if (tlm1_buf) mm_free(tlm1_buf);
+    tlm1_buf = nb;
+    tlm1_buf_cap = cap;
+    return tlm1_buf;
+}
+
+static long long tlm1_call_ex(int op, long long a1, long long a2,
+                              const char *in1, long in1_len,
+                              const char *in2, long in2_len,
+                              char *out_dst, long out_dst_cap, int fl) {
     const TapeUnitSpec *sp = tapelink_m1_spec();
     int use_st = (fl & TLM1_F_STATE) != 0;
+    long in_len = (in1_len > 0 ? in1_len : 0L) + (in2_len > 0 ? in2_len : 0L);
     long st_cap;
-    long out_cap = (fl & (TLM1_F_EMIT | TLM1_F_COPY)) ? (in_len * 2L + 4096L) : 512L;
+    long out_cap;
     int attempt;
     tlm1_ret = 0; tlm1_extra = 0;
     if (!sp) return -2LL;
     if (use_st && tlm1_ensure_state(TLM1_ST_HDR_SIZE)) { if (tlm1_die) tlm1_die("link: out of memory\n"); return -1LL; }
     st_cap = use_st ? ((fl & TLM1_F_MUT) ? tlm1_state_len + 65536L : tlm1_state_len) : 0L;
     if (use_st && st_cap < TLM1_ST_HDR_SIZE) st_cap = TLM1_ST_HDR_SIZE;
+    if (op == TLM1_OP_AR_SCAN) out_cap = out_dst_cap > 512L ? out_dst_cap : 4096L;
+    else out_cap = (fl & (TLM1_F_EMIT | TLM1_F_COPY)) ? (in_len * 2L + 4096L) : 512L;
 
     for (attempt = 0; attempt < 6; attempt++) {
         long in_off = (TLM1_HDR_SIZE + st_cap + 7L) & ~7L;
-        long out_off = (in_off + (in_len > 0 ? in_len : 0L) + 7L) & ~7L;
+        long out_off = (in_off + in_len + 7L) & ~7L;
         long total = (out_off + out_cap + 7L) & ~7L;
-        unsigned char *buf = (unsigned char *)mm_alloc(total);
+        unsigned char *buf = tlm1_ensure_buf(total);
         long long *hdr;
         long rc;
         if (!buf) { if (tlm1_die) tlm1_die("link: out of memory\n"); return -1LL; }
         mm_fill(buf, (long)TLM1_HDR_SIZE, 0, (long)TLM1_HDR_SIZE);
         if (use_st && tlm1_state_len > 0) mm_copy(buf + TLM1_HDR_SIZE, st_cap, tlm1_state, tlm1_state_len);
-        if (in_ptr && in_len > 0) mm_copy(buf + in_off, in_len, in_ptr, in_len);
+        if (in1 && in1_len > 0) mm_copy(buf + in_off, in1_len, in1, in1_len);
+        if (in2 && in2_len > 0) mm_copy(buf + in_off + (in1_len > 0 ? in1_len : 0L), in2_len, in2, in2_len);
         hdr = (long long *)buf;
-        hdr[0] = (long long)op; hdr[1] = a1;
+        hdr[0] = (long long)op; hdr[1] = a1; hdr[2] = a2;
         hdr[5] = use_st ? (long long)TLM1_HDR_SIZE : 0LL;
         hdr[6] = use_st ? (long long)tlm1_state_len : 0LL;
         hdr[7] = use_st ? (long long)st_cap : 0LL;
@@ -117,12 +142,11 @@ static long long tlm1_call(int op, long long a1, char *in_ptr, long in_len, int 
         if (rc == (long)TLM1_NEED_MORE) {
             long long need = hdr[12];
             int need_st = (hdr[15] & TLM1_FLAG_NEED_STATE) != 0;
-            mm_free(buf);
             if (need_st) st_cap = (long)need > st_cap ? (long)need : st_cap * 2L + 65536L;
             else out_cap = (long)need > out_cap ? (long)need : out_cap * 2L + 4096L;
             continue;
         }
-        if (rc < 0L) { mm_free(buf); return -2LL; }
+        if (rc < 0L) return -2LL;
         if (use_st && hdr[14] >= (long long)TLM1_ST_HDR_SIZE && hdr[14] <= (long long)st_cap) {
             long nslen = (long)hdr[14];
             if (tlm1_ensure_state(nslen) == 0) {
@@ -138,20 +162,24 @@ static long long tlm1_call(int op, long long a1, char *in_ptr, long in_len, int 
             if (ml > 319L) ml = 319L;
             if (ml > 0L) mm_copy(msg, 320L, buf + out_off, ml);
             msg[ml > 0L ? ml : 0L] = 0;
-            mm_free(buf);
             if (tlm1_die) tlm1_die(msg);
             return tlm1_ret;
         }
         if ((fl & TLM1_F_EMIT) && hdr[13] > 0LL) (void)tlm1_emit_bytes((const char *)(buf + out_off), (long)hdr[13]);
-        if ((fl & TLM1_F_COPY) && in_ptr && hdr[13] > 0LL) {
-            long cl = (long)hdr[13] < in_len ? (long)hdr[13] : in_len;
-            mm_copy(in_ptr, in_len, buf + out_off, cl);
+        if ((fl & TLM1_F_COPY) && out_dst && out_dst_cap > 0L && hdr[13] > 0LL) {
+            long cl = (long)hdr[13] < out_dst_cap ? (long)hdr[13] : out_dst_cap;
+            mm_copy(out_dst, out_dst_cap, buf + out_off, cl);
         }
-        mm_free(buf);
         return tlm1_ret;
     }
     if (tlm1_die) tlm1_die("link: out of memory\n");
     return -1LL;
+}
+
+static long long tlm1_call(int op, long long a1, char *in_ptr, long in_len, int fl) {
+    return tlm1_call_ex(op, a1, 0LL, in_ptr, in_len, 0, 0L,
+                        (fl & TLM1_F_COPY) ? in_ptr : 0,
+                        (fl & TLM1_F_COPY) ? in_len : 0L, fl);
 }
 
 int tl_bind(int (*emit)(int), int (*die)(char *)) {
@@ -200,3 +228,66 @@ int tl_target_differs(void) { int k = 0; if (!tlm1_state || tlm1_state_len < TLM
 const char *tl_first_text(void) { return (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) ? "" : (const char *)(tlm1_state + 128); }
 const char *tl_target_text(void) { return (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) ? "" : (const char *)(tlm1_state + 96); }
 int tl_entry_missing(void) { return (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) ? 1 : !((long long *)tlm1_state)[2]; }
+void tl_set_target(const char *t) {
+    int k = 0;
+    if (!tlm1_state || tlm1_state_len < TLM1_ST_HDR_SIZE) return;
+    if (!t) { tlm1_state[96] = 0; return; }
+    while (t[k] && k < 31) { tlm1_state[96 + k] = (unsigned char)t[k]; k++; }
+    tlm1_state[96 + k] = 0;
+}
+int tl_unit_all(char *t, long n, int u) {
+    int r = (int)tlm1_call(TLM1_OP_UNIT_ALL, (long long)u, t, n, TLM1_F_STATE | TLM1_F_MUT | TLM1_F_EMIT);
+    return r ? r : tlm1_emit_err;
+}
+int tl_ar_scan(char *ar_buf, long ar_len, const long long *spans, int count, long long *hits_out, int max_hits) {
+    long long r;
+    if (count <= 0 || !ar_buf || !spans || !hits_out || max_hits <= 0) return 0;
+    r = tlm1_call_ex(TLM1_OP_AR_SCAN, (long long)count, (long long)count * 16LL,
+                     (const char *)spans, (long)count * 16L, ar_buf, ar_len,
+                     (char *)hits_out, (long)max_hits * 64L, TLM1_F_STATE | TLM1_F_COPY);
+    if (r < 0LL) return -1;
+    return (int)(r > (long long)max_hits ? (long long)max_hits : r);
+}
+int tl_ar_link(char *ar_buf, long ar_len, const long long *m_spans, int nmem,
+               int *u_io, int (*take)(char *, long, int)) {
+    char *used; long long *c_spans, *hits; int *c_map;
+    int changed = 1, rc = 0, i, h;
+    if (nmem <= 0) return 0;
+    used = (char *)mm_zalloc((long)nmem);
+    c_spans = (long long *)mm_zalloc((long)nmem * 16L);
+    c_map = (int *)mm_zalloc((long)nmem * (long)sizeof(int));
+    hits = (long long *)mm_zalloc((long)nmem * 64L);
+    if (!used || !c_spans || !c_map || !hits) { rc = -2; changed = 0; }
+    while (changed) {
+        int ncand = 0, nhits;
+        changed = 0;
+        for (i = 0; i < nmem; i++) {
+            if (!used[i]) {
+                c_spans[ncand * 2] = m_spans[i * 2];
+                c_spans[ncand * 2 + 1] = m_spans[i * 2 + 1];
+                c_map[ncand] = i;
+                ncand = ncand + 1;
+            }
+        }
+        if (!ncand) break;
+        nhits = tl_ar_scan(ar_buf, ar_len, c_spans, ncand, hits, ncand);
+        if (nhits < 0) { rc = 1; break; }
+        for (h = 0; h < nhits; h++) {
+            int k = (int)hits[h * 8];
+            int idx = c_map[k];
+            char *t = ar_buf + (long)hits[h * 8 + 1];
+            long tl = (long)hits[h * 8 + 2];
+            if (h > 0 && !tl_needs(t, tl)) continue;
+            tl_set_target((const char *)&hits[h * 8 + 3]);
+            if (take(t, tl, *u_io)) { rc = 1; changed = 0; break; }
+            *u_io = *u_io + 1;
+            used[idx] = 1;
+            changed = 1;
+        }
+    }
+    if (hits) mm_free(hits);
+    if (c_map) mm_free(c_map);
+    if (c_spans) mm_free(c_spans);
+    if (used) mm_free(used);
+    return rc;
+}

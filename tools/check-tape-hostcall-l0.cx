@@ -310,6 +310,205 @@ int main(void) {
                s10_bad == -22LL && s99_nosys == -38LL, "direct_l0_slot9_slot10_contracts");
     }
 
+    /* Case 6: Builtin bulk memory hostcalls slot 11..14 (dual-path C + ASM parity) */
+    {
+        char mem_tape_s[600];
+        char mem_sl_path[600];
+        const char *mem_src =
+            "_start:\n"
+            "  imm r4, 1\n"
+            "  .argv r5, r4\n"
+            "  load64 r1, [r5+0]\n"
+            "  load64 r2, [r5+8]\n"
+            "  load64 r3, [r5+16]\n"
+            "  .sys read, r1, r2, r3\n"
+            "  .exit r0\n";
+        unsigned char *msl = 0;
+        size_t mslen = 0;
+        unsigned long long code_off = 0ULL, code_len = 0ULL;
+        unsigned long long slot_patch_pos = 0ULL;
+        int pack_ok = 0;
+
+        if (cx_fmt(mem_tape_s, sizeof mem_tape_s, "%s/mem_builtin.tape", g_hl0_tmp_dir) == 0 &&
+            cx_fmt(mem_sl_path, sizeof mem_sl_path, "%s/mem_builtin.tapeslice", g_hl0_tmp_dir) == 0 &&
+            cx_write(mem_tape_s, mem_src, (size_t)tx_len(mem_src, 1024L)) == 0) {
+            char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                            mem_tape_s, "-o", mem_sl_path, 0};
+            char *co = 0;
+            size_t cn = 0;
+            int rcp = cx_runv_timeout(av_p, 60, &co, &cn);
+            if (co) mm_free(co);
+            if (rcp == 0) {
+                msl = (unsigned char *)cx_read(mem_sl_path, &mslen);
+                if (msl && mslen >= 256U) {
+                    unsigned long long k;
+                    code_off = ts_rd_u(msl + 64 + 4, 8);
+                    code_len = ts_rd_u(msl + 64 + 12, 8);
+                    for (k = 0ULL; k + 4ULL < code_len; k++) {
+                        if (msl[code_off + k] == 0x2bU &&
+                            msl[code_off + k + 1ULL] == 0x21U &&
+                            msl[code_off + k + 2ULL] == 0xf3U &&
+                            msl[code_off + k + 3ULL] == 0x01U &&
+                            msl[code_off + k + 4ULL] == 0x01U) {
+                            slot_patch_pos = code_off + k + 4ULL;
+                            pack_ok = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        hl0_ck(pack_ok, "mem_builtin_slice_ready");
+
+        if (pack_ok) {
+            unsigned long long memlimit = 4096ULL;
+            unsigned long long ibm_cap = (code_len + 7ULL) >> 3;
+            unsigned char *ma_cx;
+            unsigned char *ma_asm;
+            unsigned char *ibm;
+            if (ibm_cap == 0ULL) ibm_cap = 1ULL;
+            ma_cx = (unsigned char *)mm_alloc((size_t)memlimit);
+            ma_asm = (unsigned char *)mm_alloc((size_t)memlimit);
+            ibm = (unsigned char *)mm_alloc((size_t)ibm_cap);
+            if (ma_cx && ma_asm && ibm) {
+                /* Helper macro-like loop via 8 subcases:
+                   0: slot 14 mem_set(256, 'A', 16) -> 0
+                   1: slot 11 mem_copy(260, 256, 12) overlap dst>src -> 0
+                   2: slot 11 mem_copy(256, 260, 12) overlap dst<src -> 0
+                   3: slot 12 mem_cmp equal / lt / gt
+                   4: slot 13 mem_chr found / not-found
+                   5: slot 11..14 OOB rejection -> -1
+                 */
+                int sc;
+                int all_ok = 1;
+                for (sc = 0; sc < 2; sc++) {
+                    unsigned char *ma = (sc == 0) ? ma_cx : ma_asm;
+                    unsigned long long args[12];
+                    unsigned long long result[5];
+                    unsigned long long *blk = (unsigned long long *)(ma + 2048);
+                    unsigned long long *gargv = (unsigned long long *)(ma + 2112);
+                    int i;
+                    long long r_set, r_set_oob, r_cp1, r_cp2, r_cp_oob;
+                    long long r_cmp_eq, r_cmp_lt, r_cmp_gt, r_cmp_oob;
+                    long long r_chr_hit, r_chr_miss, r_chr_oob;
+
+                    mm_fill(ma, (long)memlimit, 0, (long)memlimit);
+                    mm_copy(ma + 256, 16L, "0123456789ABCDEF", 16L);
+                    mm_copy(ma + 320, 16L, "0123456789ABCDEF", 16L);
+                    mm_copy(ma + 384, 16L, "0123456789ABCDEG", 16L);
+                    gargv[0] = (unsigned long long)(ma + 2144);
+                    gargv[1] = (unsigned long long)blk;
+                    gargv[2] = 0ULL;
+
+                    for (i = 0; i < 12; i++) args[i] = 0ULL;
+                    args[0] = 4ULL;
+                    args[1] = (unsigned long long)msl;
+                    args[2] = memlimit;
+                    args[3] = 100000ULL;
+                    args[4] = 2ULL;
+                    args[5] = (unsigned long long)gargv;
+                    args[6] = (unsigned long long)result;
+                    args[7] = (unsigned long long)mslen;
+                    args[8] = 0ULL; /* Builtin slots 11..14 must work without external dispatcher */
+                    args[9] = (unsigned long long)ma;
+                    args[10] = (unsigned long long)ibm;
+                    args[11] = ibm_cap;
+
+                    /* slot 14: mem_set(ma+512, 'Z', 10) */
+                    msl[slot_patch_pos] = 14U;
+                    blk[0] = (unsigned long long)(ma + 512);
+                    blk[1] = (unsigned long long)'Z';
+                    blk[2] = 10ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_set = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    if (r_set != 0LL || result[0] != 0ULL || mm_cmp(ma + 512, "ZZZZZZZZZZ", 10L) != 0) all_ok = 0;
+
+                    /* slot 14 OOB */
+                    blk[0] = (unsigned long long)(ma + memlimit - 4ULL);
+                    blk[1] = (unsigned long long)'X';
+                    blk[2] = 8ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_set_oob = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    if (r_set_oob != -1LL || result[0] != 0ULL) all_ok = 0;
+
+                    /* slot 11: mem_copy overlap dst > src: ma+260 <- ma+256 (8B: "01234567") */
+                    msl[slot_patch_pos] = 11U;
+                    blk[0] = (unsigned long long)(ma + 260);
+                    blk[1] = (unsigned long long)(ma + 256);
+                    blk[2] = 8ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_cp1 = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    if (r_cp1 != 0LL || result[0] != 0ULL || mm_cmp(ma + 256, "012301234567CDEF", 16L) != 0) all_ok = 0;
+
+                    /* slot 11: mem_copy overlap dst < src: ma+256 <- ma+260 (8B: "01234567") */
+                    blk[0] = (unsigned long long)(ma + 256);
+                    blk[1] = (unsigned long long)(ma + 260);
+                    blk[2] = 8ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_cp2 = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    if (r_cp2 != 0LL || result[0] != 0ULL || mm_cmp(ma + 256, "012345674567CDEF", 16L) != 0) all_ok = 0;
+
+                    /* slot 11 OOB */
+                    blk[0] = (unsigned long long)(ma + memlimit - 2ULL);
+                    blk[1] = (unsigned long long)(ma + 256);
+                    blk[2] = 8ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_cp_oob = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    if (r_cp_oob != -1LL || result[0] != 0ULL) all_ok = 0;
+
+                    /* slot 12: mem_cmp equal, lt, gt, OOB */
+                    msl[slot_patch_pos] = 12U;
+                    blk[0] = (unsigned long long)(ma + 320);
+                    blk[1] = (unsigned long long)(ma + 320);
+                    blk[2] = 16ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_cmp_eq = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    blk[0] = (unsigned long long)(ma + 320);
+                    blk[1] = (unsigned long long)(ma + 384);
+                    blk[2] = 16ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_cmp_lt = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    blk[0] = (unsigned long long)(ma + 384);
+                    blk[1] = (unsigned long long)(ma + 320);
+                    blk[2] = 16ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_cmp_gt = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    blk[0] = (unsigned long long)(ma + memlimit - 2ULL);
+                    blk[1] = (unsigned long long)(ma + 320);
+                    blk[2] = 8ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_cmp_oob = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    if (r_cmp_eq != 0LL || r_cmp_lt != -1LL || r_cmp_gt != 1LL || r_cmp_oob != -1LL) all_ok = 0;
+
+                    /* slot 13: mem_chr hit, miss, OOB */
+                    msl[slot_patch_pos] = 13U;
+                    blk[0] = (unsigned long long)(ma + 320);
+                    blk[1] = (unsigned long long)'A';
+                    blk[2] = 16ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_chr_hit = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    blk[0] = (unsigned long long)(ma + 320);
+                    blk[1] = (unsigned long long)'Z';
+                    blk[2] = 16ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_chr_miss = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    blk[0] = (unsigned long long)(ma + memlimit - 2ULL);
+                    blk[1] = (unsigned long long)'A';
+                    blk[2] = 8ULL;
+                    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+                    r_chr_oob = (sc == 0) ? tape_run_cx(args) : hl0_call_asm_run(args);
+                    if (r_chr_hit != 10LL || r_chr_miss != -1LL || r_chr_oob != -1LL) all_ok = 0;
+                }
+                hl0_ck(all_ok, "mem_builtin_slot11_to_14_dual_path");
+                hl0_ck(mm_cmp(ma_cx + 256, ma_asm + 256, 512L) == 0, "mem_builtin_byte_parity");
+            }
+            if (ma_cx) mm_free(ma_cx);
+            if (ma_asm) mm_free(ma_asm);
+            if (ibm) mm_free(ibm);
+            mm_free(msl);
+        }
+    }
+
     mm_free(buf_cx);
     mm_free(buf_asm);
     mm_free(slice);

@@ -21,6 +21,31 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Tape VM bulk-memory builtin hostcalls (slots 11..14, overridden by tapepack) */
+#define TAPE_GUEST_MEM_BUILTINS 1
+long __tape_mem_copy(void *dst, const void *src, long n) { (void)dst; (void)src; (void)n; return 0L; }
+long __tape_mem_cmp(const void *a, const void *b, long n) { (void)a; (void)b; (void)n; return 0L; }
+long __tape_mem_chr(const void *buf, long byte_val, long n) { (void)buf; (void)byte_val; (void)n; return -1L; }
+long __tape_mem_set(void *dst, long byte_val, long n) { (void)dst; (void)byte_val; (void)n; return 0L; }
+
+static void tg_cp(void *dst, const void *src, long n) {
+    if (n > 0L) (void)__tape_mem_copy(dst, src, n);
+}
+
+static long tg_eq(const void *a, const void *b, long n) {
+    if (n <= 0L) return 0L;
+    return __tape_mem_cmp(a, b, n);
+}
+
+static long tg_ch(const void *buf, long c, long n) {
+    if (n <= 0L) return -1L;
+    return __tape_mem_chr(buf, c & 0xFFL, n);
+}
+
+static void tg_st(void *dst, long c, long n) {
+    if (n > 0L) (void)__tape_mem_set(dst, c & 0xFFL, n);
+}
+
 #include "../../../cx/compiler/cxmod.cx"
 
 enum {
@@ -204,12 +229,11 @@ static int cslc_wr(char *path, char *buf, int n) {
 }
 
 static int cslc_say(int fd, char *s, int n) {
-    int i;
     if (n <= 0 || !s) return 0;
     if (g_say_len + 8U + (unsigned int)n <= (unsigned int)CSLC_SAY_CAP) {
         cslc_wr_u32(g_say_buf + g_say_len, (unsigned int)fd);
         cslc_wr_u32(g_say_buf + g_say_len + 4U, (unsigned int)n);
-        for (i = 0; i < n; i++) g_say_buf[g_say_len + 8U + (unsigned int)i] = (unsigned char)s[i];
+        tg_cp(g_say_buf + g_say_len + 8U, s, (long)n);
         g_say_len += 8U + (unsigned int)n;
     }
     return 0;
@@ -233,9 +257,8 @@ static void cslc_out_u32(CslcOut *o, unsigned int v) {
 }
 
 static void cslc_out_bytes(CslcOut *o, const unsigned char *p, unsigned int n) {
-    unsigned int i;
     if (o->len + (unsigned long long)n <= o->cap) {
-        for (i = 0; i < n; i++) o->dst[o->len + i] = p[i];
+        tg_cp(o->dst + o->len, p, (long)n);
     } else {
         o->overflow = 1;
     }
@@ -263,11 +286,11 @@ static int cslc_in_u32(CslcIn *in, unsigned int *out) {
 }
 
 static int cslc_in_cstr(CslcIn *in, char *dst, int cap) {
-    unsigned int n, i;
+    unsigned int n;
     if (!cslc_in_u32(in, &n)) return 0;
     if (in->off + (unsigned long long)n > in->len) return 0;
     if ((int)n >= cap) return 0;
-    for (i = 0; i < n; i++) dst[i] = (char)in->src[in->off + i];
+    tg_cp(dst, in->src + in->off, (long)n);
     dst[n] = 0;
     in->off += (unsigned long long)n;
     return 1;
@@ -409,6 +432,10 @@ int main(int argc, char **argv) {
     blen = blk[1];
     if (!buf || blen < (unsigned long long)CSLC_HDR_SIZE) return CSLC_BAD_REQUEST;
     { const char *abi = "CSLC1"; if (abi[0] != 'C') return CSLC_BAD_REQUEST; }
+    cxm_fn_cp = __tape_mem_copy;
+    cxm_fn_eq = __tape_mem_cmp;
+    cxm_fn_ch = __tape_mem_chr;
+    cxm_fn_st = __tape_mem_set;
 
     hdr = (long long *)buf;
     if (hdr[0] == (long long)CSLC_MOD_CXMOD) {

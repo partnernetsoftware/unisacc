@@ -851,3 +851,83 @@ int tl_target_differs(void) {
 const char *tl_first_text(void) { return tl_first; }
 const char *tl_target_text(void) { return tl_target; }
 int tl_entry_missing(void) { return !tl_has_entry; }
+void tl_set_target(const char *t) {
+    int k = 0;
+    if (!t) { tl_target[0] = 0; return; }
+    while (t[k] && k < 31) { tl_target[k] = t[k]; k = k + 1; }
+    tl_target[k] = 0;
+}
+int tl_unit_all(char *t, long n, int u) {
+    if (tl_unitver(t, (int)n)) return 1;
+    if (tl_unit(t, (int)n, u)) return 1;
+    return tl_note_links(t, n);
+}
+int tl_ar_scan(char *ar_buf, long ar_len, const long long *spans, int count, long long *hits_out, int max_hits) {
+    int k, nhits = 0, j;
+    if (count <= 0 || !ar_buf || !spans || !hits_out || max_hits <= 0) return 0;
+    for (k = 0; k < count; k++) {
+        long moff = (long)spans[k * 2];
+        long mlen = (long)spans[k * 2 + 1];
+        long tlen = 0;
+        char *t;
+        if (moff < 0 || mlen < 0 || moff > ar_len || mlen > ar_len - moff) return -1;
+        t = tl_tape(ar_buf + moff, mlen, &tlen);
+        if (t && tl_needs(t, tlen)) {
+            if (nhits < max_hits) {
+                long long *rh = hits_out + (long)nhits * 8L;
+                char *dst = (char *)(rh + 3);
+                rh[0] = (long long)k;
+                rh[1] = (long long)(t - ar_buf);
+                rh[2] = (long long)tlen;
+                for (j = 0; j < 32; j++) dst[j] = tl_target[j];
+                for (j = 32; j < 40; j++) dst[j] = 0;
+            }
+            nhits = nhits + 1;
+        }
+    }
+    return nhits > max_hits ? max_hits : nhits;
+}
+int tl_ar_link(char *ar_buf, long ar_len, const long long *m_spans, int nmem,
+               int *u_io, int (*take)(char *, long, int)) {
+    void *mm_zalloc(long); void mm_free(void *);
+    char *used; long long *c_spans, *hits; int *c_map;
+    int changed = 1, rc = 0, i, h;
+    if (nmem <= 0) return 0;
+    used = (char *)mm_zalloc((long)nmem);
+    c_spans = (long long *)mm_zalloc((long)nmem * 16L);
+    c_map = (int *)mm_zalloc((long)nmem * (long)sizeof(int));
+    hits = (long long *)mm_zalloc((long)nmem * 64L);
+    if (!used || !c_spans || !c_map || !hits) { rc = -2; changed = 0; }
+    while (changed) {
+        int ncand = 0, nhits;
+        changed = 0;
+        for (i = 0; i < nmem; i++) {
+            if (!used[i]) {
+                c_spans[ncand * 2] = m_spans[i * 2];
+                c_spans[ncand * 2 + 1] = m_spans[i * 2 + 1];
+                c_map[ncand] = i;
+                ncand = ncand + 1;
+            }
+        }
+        if (!ncand) break;
+        nhits = tl_ar_scan(ar_buf, ar_len, c_spans, ncand, hits, ncand);
+        if (nhits < 0) { rc = 1; break; }
+        for (h = 0; h < nhits; h++) {
+            int k = (int)hits[h * 8];
+            int idx = c_map[k];
+            char *t = ar_buf + (long)hits[h * 8 + 1];
+            long tl = (long)hits[h * 8 + 2];
+            if (h > 0 && !tl_needs(t, tl)) continue;
+            tl_set_target((const char *)&hits[h * 8 + 3]);
+            if (take(t, tl, *u_io)) { rc = 1; changed = 0; break; }
+            *u_io = *u_io + 1;
+            used[idx] = 1;
+            changed = 1;
+        }
+    }
+    if (hits) mm_free(hits);
+    if (c_map) mm_free(c_map);
+    if (c_spans) mm_free(c_spans);
+    if (used) mm_free(used);
+    return rc;
+}

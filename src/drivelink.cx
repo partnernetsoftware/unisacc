@@ -112,9 +112,7 @@ static int dv_take_unit(char *t, long tl, int u) {
     int tl_target_differs(void);
     const char *tl_first_text(void);
     const char *tl_target_text(void);
-    int tl_unitver(char *, int);
-    int tl_unit(char *, int, int);
-    int tl_note_links(char *, long);
+    int tl_unit_all(char *, long, int);
     if (tl < 0 || tl > 2147483647L) {
         fputs("link: malformed unit tape payload\n", stderr);
         exit(1);
@@ -125,9 +123,7 @@ static int dv_take_unit(char *t, long tl, int u) {
                 tl_first_text(), tl_target_text());
         return 1;
     }
-    tl_unitver(t, (int)tl);
-    tl_unit(t, (int)tl, u);
-    tl_note_links(t, tl);
+    tl_unit_all(t, tl, u);
     return dv_note_shared(t, tl);
 }
 
@@ -171,25 +167,46 @@ static unsigned char *dv_load(const char *path, long *n) {
     return b;
 }
 
+static int dv_link_ar(unsigned char *b, long bn, int *u_io) {
+    int cxr_member(char *, long, int, char *, long, char **, long *, char *, long);
+    int tl_ar_link(char *, long, const long long *, int, int *, int (*)(char *, long, int));
+    void *mm_zalloc(long); void mm_free(void *);
+    char nm[256], why[128], *m;
+    long ml; int i = 0, rc, nmem = 0;
+    long long *m_spans = (long long *)mm_zalloc(65536L * 16L);
+    if (!m_spans) return -2;
+    while (i < 65536) {
+        m = 0; ml = 0;
+        rc = cxr_member((char *)b, bn, i, nm, 256, &m, &ml, why, 128);
+        if (rc == 1) break;
+        if (rc || up_plain_obj((const unsigned char *)m, ml, nm)) {
+            sy_eprintf("%s", rc ? why : "");
+            mm_free(m_spans); return 1;
+        }
+        m_spans[nmem * 2] = (long long)(m - (char *)b);
+        m_spans[nmem * 2 + 1] = (long long)ml;
+        nmem = nmem + 1; i = i + 1;
+    }
+    rc = tl_ar_link((char *)b, bn, m_spans, nmem, u_io, dv_take_unit);
+    mm_free(m_spans);
+    return rc;
+}
+
 /* Product link_objects: every object, then archive members that resolve a name.
    srcs holds the n inputs the driver selected; the first one names the link. */
 int dv_link_objects(int n, const char **srcs, unsigned char **out, long *outn) {
     int tl_bind(int (*)(int), int (*)(char *));
     int tl_begin(void);
     char *tl_tape(char *, long, long *);
-    int tl_needs(char *, long);
     int tl_check_undef(void); long tl_dce(char *, long);
     int tl_entry_missing(void);
     int tl_finish(int);
-    int cxr_member(char *, long, int, char *, long, char **, long *, char *, long);
     int cxp_archive_path(const char *);
     const char *bx_read_die(int);
-    int p, u, i, rc, changed;
-    long bn, tl, ml;
+    int p, u, rc;
+    long bn, tl;
     unsigned char *b;
-    char *t, *m, *used;
-    char nm[256];
-    char why[128];
+    char *t;
     dv_linkn = 0;
     if (tl_bind(dv_link_emit, dv_link_die) || tl_begin()) return 1;
     u = 0;
@@ -219,46 +236,10 @@ int dv_link_objects(int n, const char **srcs, unsigned char **out, long *outn) {
             continue;
         }
         b = dv_load(srcs[p], &bn);
-        used = (char *)calloc(65536, 1);
-        if (!used) {
-            free(b);
-            fprintf(stderr, "run: %s\n", bx_read_die(6));
-            exit(1);
-        }
-        changed = 1;
-        while (changed) {
-            changed = 0;
-            i = 0;
-            while (i < 65536) {
-                m = 0;
-                ml = 0;
-                rc = cxr_member((char *)b, bn, i, nm, 256, &m, &ml, why, 128);
-                if (rc == 1) break;
-                if (rc || (!used[i] && up_plain_obj((const unsigned char *)m, ml, nm))) {
-                    fputs(rc ? why : "", stderr);
-                    free(used);
-                    free(b);
-                    return 1;
-                }
-                if (!used[i]) {
-                    tl = 0;
-                    t = tl_tape(m, ml, &tl);
-                    if (t && tl_needs(t, tl)) {
-                        if (dv_take_unit(t, tl, u)) {
-                            free(used);
-                            free(b);
-                            return 1;
-                        }
-                        u = u + 1;
-                        used[i] = 1;
-                        changed = 1;
-                    }
-                }
-                i = i + 1;
-            }
-        }
-        free(used);
+        rc = dv_link_ar(b, bn, &u);
         free(b);
+        if (rc == -2) { fprintf(stderr, "run: %s\n", bx_read_die(6)); exit(1); }
+        if (rc) return 1;
         p = p + 1;
     }
     if (!u) {
@@ -286,10 +267,10 @@ int dv_link_objects(int n, const char **srcs, unsigned char **out, long *outn) {
    unit of the fwdsig stage), check the externs again, and close it. *b is the linked
    tape handed out above; it comes back with the unit joined. */
 int dv_link_more(unsigned char **b, long *n, char *t, long tl) {
-    int tl_unitver(char *, int); int tl_unit(char *, int, int); int tl_note_links(char *, long);
+    int tl_unit_all(char *, long, int);
     int tl_check_undef(void); int tl_finish(int);
     dv_linkb = *b; dv_linkcap = *n; dv_linkn = dv_link_tail;
-    tl_unitver(t, (int)tl); tl_unit(t, (int)tl, dv_link_units); tl_note_links(t, tl);
+    tl_unit_all(t, tl, dv_link_units);
     (void)tl_check_undef();   /* a miss leaves through dv_link_die */
     tl_finish(dv_link_units + 1);
     *b = dv_linkb; *n = dv_linkn;

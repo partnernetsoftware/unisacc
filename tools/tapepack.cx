@@ -595,19 +595,28 @@ static void parse_tape(const char *b, long n) {
                 }
             } else if (b[p + ll - 1] == ':') {
                 int lname = (int)(ll - 1);
-                if (!is_local_label(b + p, lname) && g_nfuncs < TP_MAX_FUNCS) {
-                    if (cur_fn >= 0) g_funcs[cur_fn].end_off = p;
-                    cur_fn = g_nfuncs++;
-                    g_funcs[cur_fn].name = b + p;
-                    g_funcs[cur_fn].nlen = lname;
-                    g_funcs[cur_fn].start_off = p;
-                    g_funcs[cur_fn].end_off = n;
-                    g_funcs[cur_fn].start_line = line_no;
-                    g_funcs[cur_fn].live = 0;
-                    g_funcs[cur_fn].first_insn = -1;
-                    g_funcs[cur_fn].end_insn = -1;
-                    g_funcs[cur_fn].code_off = 0;
-                    fhash_put(cur_fn);
+                if (!is_local_label(b + p, lname)) {
+                    int existing = fhash_find(b + p, lname);
+                    if (existing >= 0) {
+                        if (cur_fn >= 0) g_funcs[cur_fn].end_off = p;
+                        cur_fn = existing;
+                        g_funcs[cur_fn].start_off = p;
+                        g_funcs[cur_fn].end_off = n;
+                        g_funcs[cur_fn].start_line = line_no;
+                    } else if (g_nfuncs < TP_MAX_FUNCS) {
+                        if (cur_fn >= 0) g_funcs[cur_fn].end_off = p;
+                        cur_fn = g_nfuncs++;
+                        g_funcs[cur_fn].name = b + p;
+                        g_funcs[cur_fn].nlen = lname;
+                        g_funcs[cur_fn].start_off = p;
+                        g_funcs[cur_fn].end_off = n;
+                        g_funcs[cur_fn].start_line = line_no;
+                        g_funcs[cur_fn].live = 0;
+                        g_funcs[cur_fn].first_insn = -1;
+                        g_funcs[cur_fn].end_insn = -1;
+                        g_funcs[cur_fn].code_off = 0;
+                        fhash_put(cur_fn);
+                    }
                 }
             }
         }
@@ -1655,6 +1664,28 @@ int main(int argc, char **argv) {
     int64_t rn = 0;
     if (sy_read_file(in_path, &raw, &rn, 32 << 20) || !raw || rn <= 0) {
         return refuse("read-input-failed");
+    }
+
+    /* Append synthetic Tape VM bulk-memory builtin stubs (slots 11..14).
+     * Unreferenced stubs are pruned by reachability DCE. */
+    {
+        static const char mem_builtins[] =
+            "\n__tape_mem_copy:\n  .sys pread, r0, r1, r2\n  ret\n"
+            "__tape_mem_cmp:\n  .sys spawn, r0, r1, r2\n  ret\n"
+            "__tape_mem_chr:\n  .sys wait, r0, r1, r2\n  ret\n"
+            "__tape_mem_set:\n  .sys pipe, r0, r1, r2\n  ret\n";
+        long blen = (long)(sizeof(mem_builtins) - 1);
+        unsigned char *raw2 = (unsigned char *)mm_alloc((long)rn + blen + 1);
+        if (!raw2) {
+            mm_free(raw);
+            return refuse("oom-builtins");
+        }
+        mm_copy(raw2, (long)rn + blen + 1, raw, (long)rn);
+        mm_copy(raw2 + rn, blen + 1, mem_builtins, blen);
+        raw2[rn + blen] = 0;
+        mm_free(raw);
+        raw = raw2;
+        rn = rn + (int64_t)blen;
     }
 
     if (check_mode) {
