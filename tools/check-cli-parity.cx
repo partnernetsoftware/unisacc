@@ -147,18 +147,37 @@ static int clp_mem_eq(const unsigned char *a, const unsigned char *b, unsigned l
     return 1;
 }
 
-static unsigned long long clp_put_str(unsigned char *base, unsigned long long *cursor, const char *s) {
-    unsigned long long off;
-    unsigned long long i = 0ULL;
-    if (!s) return 0ULL;
-    off = *cursor;
-    while (s[i]) {
-        base[off + i] = (unsigned char)s[i];
+enum {
+    CLP_BUF_SIZE = 2048,
+    CLP_HELP_BUF_SIZE = 8448,
+    CLP_S0_OFF = 256,
+    CLP_S0_CAP = 512,
+    CLP_OUT_STR_OFF = 768,
+    CLP_OUT_STR_CAP = 512,
+    CLP_OUT_WHY_OFF = 1280,
+    CLP_OUT_WHY_CAP = 384,
+    CLP_OUT_HELP_OFF = 256,
+    CLP_OUT_HELP_CAP = 8192
+};
+
+static void clp_put_cstr(unsigned char *buf, long off, long cap, const char *s) {
+    long i = 0;
+    if (!buf || !s || off < 0 || cap <= 0) return;
+    while (s[i] && i + 1 < cap) {
+        buf[off + i] = (unsigned char)s[i];
         i++;
     }
-    base[off + i] = 0;
-    *cursor = (off + i + 8ULL) & ~7ULL;
-    return (unsigned long long)(base + off);
+    buf[off + i] = 0;
+}
+
+static void clp_setup_bin(ClpEnv *e, unsigned long long buf_len) {
+    unsigned long long *ga = (unsigned long long *)(e->ma + e->argv_at);
+    unsigned long long *ba = (unsigned long long *)(e->ma + e->argbuf_off);
+    ba[0] = (unsigned long long)(e->ma + e->work_off);
+    ba[1] = buf_len;
+    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
+    ga[1] = (unsigned long long)ba;
+    ga[2] = 0ULL;
 }
 
 static unsigned long long clp_rd_u(const unsigned char *p, int n) {
@@ -261,21 +280,16 @@ static int clp_ref_bare_include(const char *s) {
 
 static int clp_test_str_op(ClpEnv *e, unsigned char *init_mem, unsigned long long op,
                            const char *word, int expect_rc) {
-    unsigned long long cursor;
-    unsigned long long *ga, *ba;
-    unsigned long long p_word;
+    unsigned char *buf;
+    long long *hdr;
 
     clp_prep_mem(e);
-    cursor = e->work_off;
-    p_word = clp_put_str(e->ma, &cursor, word);
-
-    ga = (unsigned long long *)(e->ma + e->argv_at);
-    ba = (unsigned long long *)(e->ma + e->argbuf_off);
-    ba[0] = op;
-    ba[1] = p_word;
-    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
-    ga[1] = (unsigned long long)ba;
-    ga[2] = 0ULL;
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = (long long)op;
+    hdr[1] = word ? 1LL : 0LL;
+    if (word) clp_put_cstr(buf, CLP_S0_OFF, CLP_S0_CAP, word);
+    clp_setup_bin(e, (unsigned long long)CLP_BUF_SIZE);
 
     mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
     return clp_exec_both(e, init_mem, 2, expect_rc);
@@ -283,23 +297,18 @@ static int clp_test_str_op(ClpEnv *e, unsigned char *init_mem, unsigned long lon
 
 static int clp_test_entry_matches(ClpEnv *e, unsigned char *init_mem,
                                   const char *word, int kind) {
-    unsigned long long cursor;
-    unsigned long long *ga, *ba;
-    unsigned long long p_word;
+    unsigned char *buf;
+    long long *hdr;
     int h_rc = cxc_entry_matches(word, kind);
 
     clp_prep_mem(e);
-    cursor = e->work_off;
-    p_word = clp_put_str(e->ma, &cursor, word);
-
-    ga = (unsigned long long *)(e->ma + e->argv_at);
-    ba = (unsigned long long *)(e->ma + e->argbuf_off);
-    ba[0] = 1ULL;
-    ba[1] = p_word;
-    ba[2] = (unsigned long long)(long long)kind;
-    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
-    ga[1] = (unsigned long long)ba;
-    ga[2] = 0ULL;
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = 1LL;
+    hdr[1] = word ? 1LL : 0LL;
+    hdr[2] = (long long)kind;
+    if (word) clp_put_cstr(buf, CLP_S0_OFF, CLP_S0_CAP, word);
+    clp_setup_bin(e, (unsigned long long)CLP_BUF_SIZE);
 
     mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
     return clp_exec_both(e, init_mem, 2, h_rc);
@@ -307,17 +316,15 @@ static int clp_test_entry_matches(ClpEnv *e, unsigned char *init_mem,
 
 static int clp_test_option_name(ClpEnv *e, unsigned char *init_mem, int idx,
                                 int pass_out, long cap) {
-    unsigned long long cursor;
-    unsigned long long *ga, *ba;
-    unsigned long long p_out = 0ULL;
+    unsigned char *buf;
+    long long *hdr;
     const char *h_name = cxc_option_name(idx);
     char h_buf[64];
     int h_rc;
     long k = 0;
 
-    mm_fill(h_buf, (long)sizeof h_buf, 0x55, (long)sizeof h_buf);
+    mm_fill(h_buf, (long)sizeof h_buf, 0, (long)sizeof h_buf);
     if (!h_name) {
-        if (pass_out && cap > 0) h_buf[0] = 0;
         h_rc = 0;
     } else if (!pass_out || cap <= 0) {
         h_rc = 2;
@@ -331,27 +338,18 @@ static int clp_test_option_name(ClpEnv *e, unsigned char *init_mem, int idx,
     }
 
     clp_prep_mem(e);
-    cursor = e->work_off;
-    if (pass_out) {
-        p_out = (unsigned long long)(e->ma + cursor);
-        mm_fill(e->ma + cursor, 64, 0x55, 64);
-        cursor += 64ULL;
-    }
-
-    ga = (unsigned long long *)(e->ma + e->argv_at);
-    ba = (unsigned long long *)(e->ma + e->argbuf_off);
-    ba[0] = 6ULL;
-    ba[1] = (unsigned long long)(long long)idx;
-    ba[2] = p_out;
-    ba[3] = (unsigned long long)(long long)cap;
-    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
-    ga[1] = (unsigned long long)ba;
-    ga[2] = 0ULL;
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = 6LL;
+    hdr[1] = (long long)idx;
+    hdr[2] = pass_out ? 1LL : 0LL;
+    hdr[3] = (long long)cap;
+    clp_setup_bin(e, (unsigned long long)CLP_BUF_SIZE);
 
     mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
     if (!clp_exec_both(e, init_mem, 2, h_rc)) return 0;
-    if (pass_out) {
-        if (!clp_mem_eq((const unsigned char *)h_buf, e->ma + e->work_off, 64ULL)) {
+    if (pass_out && cap > 0) {
+        if (!clp_mem_eq((const unsigned char *)h_buf, e->ma + e->work_off + CLP_OUT_STR_OFF, 64ULL)) {
             sy_eprintf("CLI_OPTNAME_DIFF\tidx=%d\tcap=%ld\n", idx, cap);
             return 0;
         }
@@ -360,37 +358,55 @@ static int clp_test_option_name(ClpEnv *e, unsigned char *init_mem, int idx,
 }
 
 static int clp_test_option_form(ClpEnv *e, unsigned char *init_mem, int idx, int pass_out) {
-    unsigned long long cursor;
-    unsigned long long *ga, *ba;
-    unsigned long long p_out = 0ULL;
+    unsigned char *buf;
+    long long *hdr;
     int h_form = cxc_option_form(idx);
     int h_rc = h_form + 1;
 
     clp_prep_mem(e);
-    cursor = e->work_off;
-    if (pass_out) {
-        p_out = (unsigned long long)(e->ma + cursor);
-        *(int *)(e->ma + cursor) = -777;
-        cursor += 8ULL;
-    }
-
-    ga = (unsigned long long *)(e->ma + e->argv_at);
-    ba = (unsigned long long *)(e->ma + e->argbuf_off);
-    ba[0] = 7ULL;
-    ba[1] = (unsigned long long)(long long)idx;
-    ba[2] = p_out;
-    ga[0] = (unsigned long long)(e->ma + e->argbuf_off + 200ULL);
-    ga[1] = (unsigned long long)ba;
-    ga[2] = 0ULL;
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = 7LL;
+    hdr[1] = (long long)idx;
+    clp_setup_bin(e, (unsigned long long)CLP_BUF_SIZE);
 
     mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
     if (!clp_exec_both(e, init_mem, 2, h_rc)) return 0;
     if (pass_out) {
-        int g_form = *(int *)(e->ma + e->work_off);
+        int g_form = (int)hdr[16];
         if (g_form != h_form) {
             sy_eprintf("CLI_OPTFORM_DIFF\tidx=%d\th=%d\tg=%d\n", idx, h_form, g_form);
             return 0;
         }
+    }
+    return 1;
+}
+
+static int clp_test_help_text(ClpEnv *e, unsigned char *init_mem) {
+    unsigned char *buf;
+    long long *hdr;
+    char h_help[8192];
+    int h_rc;
+    long n = 0;
+
+    mm_fill(h_help, (long)sizeof h_help, 0, (long)sizeof h_help);
+    h_rc = cxc_help_text(h_help, (long)sizeof h_help);
+    while (h_help[n]) n++;
+
+    clp_prep_mem(e);
+    buf = e->ma + e->work_off;
+    hdr = (long long *)buf;
+    hdr[0] = 8LL;
+    hdr[1] = 1LL;
+    hdr[2] = (long long)sizeof h_help;
+    clp_setup_bin(e, (unsigned long long)CLP_HELP_BUF_SIZE);
+
+    mm_copy(init_mem, (long)e->memlimit, e->ma, (long)e->memlimit);
+    if (!clp_exec_both(e, init_mem, 2, h_rc)) return 0;
+    if (!clp_mem_eq((const unsigned char *)h_help, e->ma + e->work_off + CLP_OUT_HELP_OFF,
+                    (unsigned long long)(n + 1))) {
+        sy_eprintf("CLI_HELP_DIFF\tn=%ld\n", n);
+        return 0;
     }
     return 1;
 }
@@ -553,17 +569,17 @@ int main(void) {
         clp_ck(ok, "cxc_bare_include-boundaries");
     }
 
-    /* 6. bad-op and argc<2 boundary */
+    /* 6. cxc_help_text full parity */
+    clp_ck(clp_test_help_text(&env, init_mem), "cxc_help_text-parity");
+
+    /* 7. bad-op and argc<2 boundary */
     {
-        unsigned long long *ga, *ba;
+        long long *hdr;
         int ok = 1;
         clp_prep_mem(&env);
-        ga = (unsigned long long *)(env.ma + env.argv_at);
-        ba = (unsigned long long *)(env.ma + env.argbuf_off);
-        ba[0] = 8ULL;
-        ga[0] = (unsigned long long)(env.ma + env.argbuf_off + 200ULL);
-        ga[1] = (unsigned long long)ba;
-        ga[2] = 0ULL;
+        hdr = (long long *)(env.ma + env.work_off);
+        hdr[0] = 11LL;
+        clp_setup_bin(&env, (unsigned long long)CLP_BUF_SIZE);
         mm_copy(init_mem, (long)env.memlimit, env.ma, (long)env.memlimit);
         if (!clp_exec_both(&env, init_mem, 2, 16)) ok = 0;
         if (!clp_exec_both(&env, init_mem, 1, 16)) ok = 0;

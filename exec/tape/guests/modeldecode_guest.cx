@@ -1,0 +1,741 @@
+/* exec/tape/guests/modeldecode_guest.cx -- S3 Tape guest for model_decode.cx.
+ *
+ * Pure-value binary protocol over argv[1] bin_blk = { buf_ptr, buf_len }.
+ * No host raw pointers cross the sandbox boundary.
+ *
+ * Buffer layout:
+ *   [0 .. 128)            : long long hdr[16]
+ *     hdr[0] (in)         : op (0 = parse raw model -> UNIMI1 image)
+ *     hdr[1] (in)         : in_len (raw model byte length)
+ *     hdr[8] (out)        : img_off (byte offset of UNIMI1 image in buf, 8-aligned)
+ *     hdr[9] (out)        : img_len (byte length of UNIMI1 image; or needed buf_len on rc=99)
+ *     hdr[10] (out)       : why_id (error message id when rc in 1..8)
+ *   [128 .. 128+in_len)   : raw model input bytes
+ *   [align8(128+in_len) .. buf_len) : guest bump scratch + UNIMI1 output image
+ *
+ * Return codes:
+ *   0      : ok, UNIMI1 image written at buf[img_off .. img_off + img_len)
+ *   1..8   : decode error (matching src/runtime/model_decode.cx)
+ *   99     : buffer too small; host should grow buf to >= hdr[9] and retry
+ *   98     : malformed request
+ */
+
+enum {
+    MDG_HDR_SIZE = 128,
+    MDG_RC_BAD_REQ = 98,
+    MDG_RC_NEED_MORE = 99
+};
+
+enum {
+    MDG_WHY_NONE = 0,
+    MDG_WHY_INVALID_INPUT = 1,
+    MDG_WHY_TRUNC_BIN_TAG = 2,
+    MDG_WHY_TRUNC_MODEL = 3,
+    MDG_WHY_BAD_TAG = 4,
+    MDG_WHY_INVALID_NUM = 5,
+    MDG_WHY_TRUNC_BIN_NUM = 6,
+    MDG_WHY_BIN_NUM_OVF = 7,
+    MDG_WHY_NONCANON_BIN_NUM = 8,
+    MDG_WHY_LONG_BIN_NUM = 9,
+    MDG_WHY_BAD_NUM = 10,
+    MDG_WHY_NUM_OVF = 11,
+    MDG_WHY_MISSING_NUM = 12,
+    MDG_WHY_INDEX_OVF = 13,
+    MDG_WHY_BAD_HEX = 14,
+    MDG_WHY_BAD_BIN_STR = 15,
+    MDG_WHY_BAD_STR = 16,
+    MDG_WHY_BAD_SEQ_PREFIX = 17,
+    MDG_WHY_BAD_SEQ_TAG = 18,
+    MDG_WHY_BAD_SEQ = 19,
+    MDG_WHY_SEQ_EXTENT_OVF = 20,
+    MDG_WHY_SEQ_CAP_EXCEEDED = 21,
+    MDG_WHY_BAD_OPCODE = 22,
+    MDG_WHY_BAD_RET_DECL = 23,
+    MDG_WHY_BAD_NET_BANK = 24,
+    MDG_WHY_BAD_NET_UNIT = 25,
+    MDG_WHY_BAD_STATE = 26,
+    MDG_WHY_BAD_ROW = 27,
+    MDG_WHY_BAD_HEADER = 28,
+    MDG_WHY_BAD_COUNT_EXTENT = 29,
+    MDG_WHY_BAD_NET_DOMAIN = 30,
+    MDG_WHY_TRAILING_DATA = 31,
+    MDG_WHY_OOM = 32
+};
+
+static const unsigned char MDG_ARITY[57] = {
+    0,1,1,2,2,4,4,2,2,1,3,3,1,1,0,0,1,1,2,0,0,1,2,2,3,0,1,1,1,1,0,3,3,1,1,2,
+    0,0,1,2,1,1,1,1,2,1,1,1,0,0,1,4,4,2,2,1,2
+};
+
+typedef unsigned long long mdg_off;
+
+typedef struct MdgModel {
+    int loaded;
+    int ns, nq, nrg, nstr, start, isnet, topmax, nqa;
+    char **str;
+    int *strl;
+    int *qoff, *qlen;
+    long long *qa;
+    int *smode, *rowc, **rowk, **rown, **rowq;
+    int *nlo, *nhi, *bn, *bq, *rets;
+    unsigned char **retok;
+    void *packed;
+} MdgModel;
+
+typedef struct MdgImgHead {
+    char magic[8];
+    mdg_off total, model_size, tabsum;
+    MdgModel m;
+} MdgImgHead;
+
+typedef struct MdgIn {
+    MdgModel m;
+    const unsigned char *data;
+    long length, at;
+    int binary, err, why_id;
+    unsigned char *arena;
+    unsigned long long arena_at;
+    unsigned long long arena_cap;
+    int need_more;
+    unsigned long long need_bytes;
+} MdgIn;
+
+static void mdg_zero(unsigned char *p, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) p[i] = 0;
+}
+
+static void mdg_copy(unsigned char *dst, const unsigned char *src, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) dst[i] = src[i];
+}
+
+static int mdg_same8(const unsigned char *a, const char *b) {
+    int i;
+    for (i = 0; i < 8; i++) {
+        if (a[i] != (unsigned char)b[i]) return 0;
+    }
+    return 1;
+}
+
+static int mdg_seterr(MdgIn *in, int code, int why_id) {
+    if (in->err) return in->err;
+    in->err = code;
+    in->why_id = why_id;
+    return code;
+}
+
+static void *mdg_alloc(MdgIn *in, unsigned long long n, int zero) {
+    unsigned long long off, want;
+    unsigned char *p;
+    if (in->err) return 0;
+    want = n ? n : 1ULL;
+    off = (in->arena_at + 7ULL) & ~7ULL;
+    if (want > in->arena_cap || off > in->arena_cap - want) {
+        in->need_more = 1;
+        in->need_bytes = off + want;
+        in->err = MDG_RC_NEED_MORE;
+        return 0;
+    }
+    p = in->arena + off;
+    in->arena_at = off + want;
+    if (zero) mdg_zero(p, want);
+    return (void *)p;
+}
+
+static int mdg_number(const unsigned char *data, long size, long *cursor,
+                      int binary, long long *value) {
+    long p;
+    unsigned long long v = 0ULL;
+    if (!cursor || !value || size < 0L || *cursor < 0L || *cursor > size || (!data && size)) return 8;
+    p = *cursor;
+    if (binary) {
+        int shift = 0, k;
+        for (k = 0; k < 10; k++) {
+            int c;
+            if (p == size) { *cursor = p; return 1; }
+            c = data[p++];
+            if (k == 9 && c > 1) { *cursor = p; return 2; }
+            v |= (unsigned long long)(c & 127) << shift;
+            if (c < 128) {
+                *cursor = p;
+                if (k && !c) return 3;
+                *value = (long long)((v >> 1) ^ (0ULL - (v & 1ULL)));
+                return 0;
+            }
+            shift += 7;
+        }
+        *cursor = p;
+        return 4;
+    }
+    while (p < size && data[p] <= 32) p++;
+    {
+        int neg = 0, count = 0;
+        unsigned long long limit;
+        if (p < size && data[p] == '-') { neg = 1; p++; }
+        limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+        while (p < size && data[p] > 32) {
+            int d = (int)data[p++] - '0';
+            if (d < 0 || d > 9) { *cursor = p; return 5; }
+            if (v > (limit - (unsigned long long)d) / 10ULL) { *cursor = p; return 6; }
+            v = v * 10ULL + (unsigned long long)d;
+            count++;
+        }
+        *cursor = p;
+        if (!count) return 7;
+        *value = neg ? (long long)(0ULL - v) : (long long)v;
+        return 0;
+    }
+}
+
+static int mdg_num(MdgIn *in, long long *o) {
+    int rc, why;
+    if (in->err) return in->err;
+    if (in->binary) {
+        const unsigned char *q = in->data + in->at;
+        long left = in->length - in->at;
+        unsigned long long v = 0ULL;
+        int k, shift = 0;
+        for (k = 0; k < 9 && k < left; k++, shift += 7) {
+            int c = q[k];
+            v |= (unsigned long long)(c & 127) << shift;
+            if (c < 128) {
+                if (k && !c) break;
+                in->at += k + 1;
+                *o = (long long)((v >> 1) ^ (0ULL - (v & 1ULL)));
+                return 0;
+            }
+        }
+    }
+    rc = mdg_number(in->data, in->length, &in->at, in->binary, o);
+    if (!rc) return 0;
+    why = MDG_WHY_INVALID_NUM;
+    if (rc == 1) why = MDG_WHY_TRUNC_BIN_NUM;
+    else if (rc == 2) why = MDG_WHY_BIN_NUM_OVF;
+    else if (rc == 3) why = MDG_WHY_NONCANON_BIN_NUM;
+    else if (rc == 4) why = MDG_WHY_LONG_BIN_NUM;
+    else if (rc == 5) why = MDG_WHY_BAD_NUM;
+    else if (rc == 6) why = MDG_WHY_NUM_OVF;
+    else if (rc == 7) why = MDG_WHY_MISSING_NUM;
+    return mdg_seterr(in, 3, why);
+}
+
+static int mdg_lint(MdgIn *in, int *o) {
+    long long v = 0LL;
+    if (mdg_num(in, &v)) return in->err;
+    if (v < -2147483647LL - 1LL || v > 2147483647LL) return mdg_seterr(in, 3, MDG_WHY_INDEX_OVF);
+    *o = (int)v;
+    return 0;
+}
+
+static void mdg_skip(MdgIn *in) {
+    if (in->binary || in->err) return;
+    while (in->at < in->length && in->data[in->at] <= 32) in->at++;
+}
+
+static int mdg_lchar(MdgIn *in, int *c) {
+    if (in->err) return in->err;
+    if (in->binary) {
+        if (in->at == in->length) return mdg_seterr(in, 2, MDG_WHY_TRUNC_BIN_TAG);
+        *c = in->data[in->at++];
+        return 0;
+    }
+    mdg_skip(in);
+    if (in->at == in->length) return mdg_seterr(in, 2, MDG_WHY_TRUNC_MODEL);
+    *c = in->data[in->at++];
+    if (in->at < in->length && in->data[in->at] > 32) return mdg_seterr(in, 2, MDG_WHY_BAD_TAG);
+    return 0;
+}
+
+static int mdg_ltag(MdgIn *in, int expect) {
+    int c = 0;
+    if (mdg_lchar(in, &c)) return in->err;
+    if (c != expect) return mdg_seterr(in, 2, MDG_WHY_BAD_TAG);
+    return 0;
+}
+
+static int mdg_hexv(MdgIn *in, int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    mdg_seterr(in, 4, MDG_WHY_BAD_HEX);
+    return 0;
+}
+
+static int mdg_strings(MdgIn *in) {
+    MdgModel *m = &in->m;
+    int k, nstr = m->nstr;
+    void *p = mdg_alloc(in, (unsigned long long)(nstr + 1) * 8ULL, 1);
+    if (in->err) return in->err;
+    m->str = (char **)p;
+    p = mdg_alloc(in, (unsigned long long)(nstr + 1) * 4ULL, 1);
+    if (in->err) return in->err;
+    m->strl = (int *)p;
+    for (k = 0; k < nstr; k++) {
+        int n = 0;
+        char *s;
+        if (mdg_ltag(in, 'S')) return in->err;
+        if (in->binary) {
+            if (mdg_lint(in, &n)) return in->err;
+            if (n < 0 || (long)n > in->length - in->at || n == 2147483647)
+                return mdg_seterr(in, 4, MDG_WHY_BAD_BIN_STR);
+            p = mdg_alloc(in, (unsigned long long)n + 1ULL, 0);
+            if (in->err) return in->err;
+            m->str[k] = (char *)p;
+            m->strl[k] = n;
+            mdg_copy((unsigned char *)m->str[k], in->data + in->at, (unsigned long long)n);
+            m->str[k][n] = 0;
+            in->at += n;
+            continue;
+        }
+        mdg_skip(in);
+        {
+            long begin = in->at;
+            int size, j;
+            while (in->at < in->length && in->data[in->at] > 32) in->at++;
+            size = (int)(in->at - begin);
+            if (size == 0 || ((size & 1) && !(size == 1 && in->data[begin] == '-')))
+                return mdg_seterr(in, 4, MDG_WHY_BAD_STR);
+            n = (size == 1 && in->data[begin] == '-') ? 0 : size / 2;
+            p = mdg_alloc(in, (unsigned long long)n + 1ULL, 0);
+            if (in->err) return in->err;
+            m->str[k] = (char *)p;
+            m->strl[k] = n;
+            s = m->str[k];
+            for (j = 0; j < n; j++) {
+                int hi = mdg_hexv(in, in->data[begin + 2 * j]);
+                int lo = mdg_hexv(in, in->data[begin + 2 * j + 1]);
+                if (in->err) return in->err;
+                s[j] = (char)(hi * 16 + lo);
+            }
+            s[n] = 0;
+        }
+    }
+    return 0;
+}
+
+static int mdg_grow_qa(MdgIn *in, int old_nqa, int cap) {
+    long long *np;
+    int i;
+    if (in->err) return in->err;
+    np = (long long *)mdg_alloc(in, (unsigned long long)cap * 8ULL, 0);
+    if (in->err) return in->err;
+    for (i = 0; i < old_nqa; i++) np[i] = in->m.qa[i];
+    in->m.qa = np;
+    return 0;
+}
+
+static int mdg_sequences(MdgIn *in) {
+    MdgModel *m = &in->m;
+    int cap = 256, nqa = 0, k, nq = m->nq;
+    void *p = mdg_alloc(in, (unsigned long long)nq * 4ULL, 0);
+    if (in->err) return in->err;
+    m->qoff = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)nq * 4ULL, 0);
+    if (in->err) return in->err;
+    m->qlen = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)cap * 8ULL, 0);
+    if (in->err) return in->err;
+    m->qa = (long long *)p;
+    for (k = 0; k < nq; k++) {
+        int tag = 0, prefix = 0, copied = 0, from = 0, n = 0, a;
+        long long *qa;
+        if (mdg_lchar(in, &tag)) return in->err;
+        if (tag == 'C') {
+            int ref = 0;
+            long long end;
+            if (mdg_lint(in, &ref) || mdg_lint(in, &prefix) || mdg_lint(in, &n)) return in->err;
+            if (ref < 0 || ref >= k || prefix <= 0 || prefix > m->qlen[ref] ||
+                n < 0 || n > 2147483647 - prefix)
+                return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ_PREFIX);
+            from = m->qoff[ref];
+            end = (long long)from;
+            for (a = 0; a < prefix; a++) end += 1LL + (long long)MDG_ARITY[(int)m->qa[end]];
+            copied = (int)(end - (long long)from);
+        } else {
+            if (tag != 'Q') return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ_TAG);
+            if (mdg_lint(in, &n)) return in->err;
+            if (n < 0) return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ);
+        }
+        m->qoff[k] = nqa;
+        m->qlen[k] = prefix + n;
+        if (nqa > 2147483647 - copied) return mdg_seterr(in, 5, MDG_WHY_SEQ_EXTENT_OVF);
+        while (nqa + copied > cap) {
+            if (cap > 2147483647 / 2) return mdg_seterr(in, 5, MDG_WHY_SEQ_CAP_EXCEEDED);
+            cap *= 2;
+            if (mdg_grow_qa(in, nqa, cap)) return in->err;
+        }
+        qa = m->qa;
+        for (a = 0; a < copied; a++) qa[nqa++] = qa[from + a];
+        for (a = 0; a < n; a++) {
+            int op = 0, j;
+            if (mdg_lint(in, &op)) return in->err;
+            if (op < 0 || op >= 57) return mdg_seterr(in, 5, MDG_WHY_BAD_OPCODE);
+            if (nqa > 2147483647 - 6) return mdg_seterr(in, 5, MDG_WHY_SEQ_EXTENT_OVF);
+            if (nqa + 6 > cap) {
+                if (cap > 2147483647 / 2) return mdg_seterr(in, 5, MDG_WHY_SEQ_CAP_EXCEEDED);
+                cap *= 2;
+                if (mdg_grow_qa(in, nqa, cap)) return in->err;
+                qa = m->qa;
+            }
+            qa[nqa++] = (long long)op;
+            for (j = 0; j < (int)MDG_ARITY[op]; j++) {
+                long long operand = 0LL;
+                if (mdg_num(in, &operand)) return in->err;
+                qa[nqa++] = operand;
+            }
+        }
+    }
+    m->nqa = nqa;
+    return 0;
+}
+
+static int mdg_states(MdgIn *in) {
+    MdgModel *m = &in->m;
+    int ns = m->ns, s;
+    void *p;
+    p = mdg_alloc(in, (unsigned long long)ns * 4ULL, 1); if (in->err) return in->err; m->smode = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 4ULL, 1); if (in->err) return in->err; m->rowc = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 8ULL, 1); if (in->err) return in->err; m->rowk = (int **)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 8ULL, 1); if (in->err) return in->err; m->rown = (int **)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 8ULL, 1); if (in->err) return in->err; m->rowq = (int **)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 4ULL, 1); if (in->err) return in->err; m->nlo = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 4ULL, 1); if (in->err) return in->err; m->nhi = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 4ULL, 1); if (in->err) return in->err; m->bn = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 4ULL, 1); if (in->err) return in->err; m->bq = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 4ULL, 1); if (in->err) return in->err; m->rets = (int *)p;
+    p = mdg_alloc(in, (unsigned long long)ns * 8ULL, 1); if (in->err) return in->err; m->retok = (unsigned char **)p;
+    for (s = 0; s < ns; s++) m->rets[s] = -1;
+    for (s = 0; s < ns; s++) {
+        if (m->isnet) {
+            int mode = 0, lo = 0, hi = 0, n = 0, bn = 0, bq = 0, j;
+            if (mdg_ltag(in, 'H')) return in->err;
+            if (mdg_lint(in, &mode) || mdg_lint(in, &lo) || mdg_lint(in, &hi) || mdg_lint(in, &n) ||
+                mdg_lint(in, &bn) || mdg_lint(in, &bq)) return in->err;
+            if (mode == 3) {
+                int rs = 0, rn = 0, prev = -1;
+                if (mdg_lint(in, &rs) || mdg_lint(in, &rn)) return in->err;
+                if (rs < 0 || rs >= m->nq || rn < 1 || rn > ns)
+                    return mdg_seterr(in, 6, MDG_WHY_BAD_RET_DECL);
+                m->rets[s] = rs;
+                p = mdg_alloc(in, (unsigned long long)ns, 1);
+                if (in->err) return in->err;
+                m->retok[s] = (unsigned char *)p;
+                for (j = 0; j < rn; j++) {
+                    int key = 0;
+                    if (mdg_lint(in, &key)) return in->err;
+                    if (key <= prev || key >= ns) return mdg_seterr(in, 6, MDG_WHY_BAD_RET_DECL);
+                    m->retok[s][key] = 1;
+                    prev = key;
+                }
+                mode = 1;
+            }
+            if (mode < 0 || mode > 2 || lo != (mode == 1 ? -1 : 0) ||
+                hi != (mode == 1 ? m->topmax : 256) || n < 0 ||
+                (long long)n > (long long)hi - (long long)lo)
+                return mdg_seterr(in, 6, MDG_WHY_BAD_NET_BANK);
+            m->smode[s] = mode;
+            m->nlo[s] = lo;
+            m->nhi[s] = hi;
+            m->rowc[s] = n;
+            m->bn[s] = bn;
+            m->bq[s] = bq;
+            p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; m->rowk[s] = (int *)p;
+            p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; m->rown[s] = (int *)p;
+            p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; m->rowq[s] = (int *)p;
+            {
+                int prev = lo;
+                for (j = 0; j < n; j++) {
+                    if (mdg_lint(in, &m->rowk[s][j]) || mdg_lint(in, &m->rown[s][j]) || mdg_lint(in, &m->rowq[s][j]))
+                        return in->err;
+                    if (m->rowk[s][j] <= prev || m->rowk[s][j] > hi)
+                        return mdg_seterr(in, 6, MDG_WHY_BAD_NET_UNIT);
+                    prev = m->rowk[s][j];
+                }
+            }
+            continue;
+        }
+        {
+            int mode = 0, n = 0, dn = 0, dq = 0, j;
+            if (mdg_ltag(in, 'R')) return in->err;
+            if (mdg_lint(in, &mode) || mdg_lint(in, &n) || mdg_lint(in, &dn) || mdg_lint(in, &dq)) return in->err;
+            if (mode < 0 || mode > 2 || n < 0) return mdg_seterr(in, 6, MDG_WHY_BAD_STATE);
+            m->smode[s] = mode;
+            m->rowc[s] = n;
+            if (mode == 1) {
+                p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; m->rowk[s] = (int *)p;
+                p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; m->rown[s] = (int *)p;
+                p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; m->rowq[s] = (int *)p;
+                for (j = 0; j < n; j++)
+                    if (mdg_lint(in, &m->rowk[s][j]) || mdg_lint(in, &m->rown[s][j]) || mdg_lint(in, &m->rowq[s][j]))
+                        return in->err;
+            } else {
+                p = mdg_alloc(in, 257ULL * 4ULL, 0); if (in->err) return in->err; m->rown[s] = (int *)p;
+                p = mdg_alloc(in, 257ULL * 4ULL, 0); if (in->err) return in->err; m->rowq[s] = (int *)p;
+                m->rowk[s] = 0;
+                for (j = 0; j < 257; j++) { m->rown[s][j] = dn; m->rowq[s][j] = dq; }
+                for (j = 0; j < n; j++) {
+                    int key = 0, nx = 0, seq = 0;
+                    if (mdg_lint(in, &key) || mdg_lint(in, &nx) || mdg_lint(in, &seq)) return in->err;
+                    if (key < 0 || key > 256 || nx < -1 || nx >= ns) return mdg_seterr(in, 6, MDG_WHY_BAD_ROW);
+                    m->rown[s][key] = nx;
+                    m->rowq[s][key] = seq;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void mdg_raise_top(MdgModel *m) {
+    int s, i;
+    for (s = 0; s < m->ns; s++) {
+        if (m->smode[s] == 1) {
+            for (i = 0; i < m->rowc[s]; i++) {
+                if (m->rowk[s][i] > m->topmax) m->topmax = m->rowk[s][i];
+            }
+        }
+    }
+    for (i = 0; i < m->nqa; ) {
+        int op = (int)m->qa[i];
+        if (op == 29 && m->qa[i + 1] > (long long)m->topmax) m->topmax = (int)m->qa[i + 1];
+        i += 1 + (int)MDG_ARITY[op];
+    }
+}
+
+static unsigned long long mdg_fnv(unsigned long long h, const unsigned char *p, unsigned long long n) {
+    unsigned long long i;
+    for (i = 0ULL; i < n; i++) {
+        h ^= (unsigned long long)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int mdg_tabsum(const unsigned char *b, unsigned long long len, unsigned long long *out) {
+    MdgImgHead h;
+    unsigned long long ns, nstr, s, k, off[8], sz[8];
+    if (len < (unsigned long long)sizeof(h)) return 1;
+    mdg_copy((unsigned char *)&h, b, (unsigned long long)sizeof(h));
+    h.tabsum = 0ULL;
+    if (h.m.ns <= 0 || h.m.nstr < 0) return 1;
+    ns = (unsigned long long)h.m.ns;
+    nstr = (unsigned long long)h.m.nstr;
+    off[0] = (unsigned long long)h.m.str;   sz[0] = (nstr + 1ULL) * 8ULL;
+    off[1] = (unsigned long long)h.m.strl;  sz[1] = (nstr + 1ULL) * 4ULL;
+    off[2] = (unsigned long long)h.m.rowc;  sz[2] = ns * 4ULL;
+    off[3] = (unsigned long long)h.m.smode; sz[3] = ns * 4ULL;
+    off[4] = (unsigned long long)h.m.rowk;  sz[4] = ns * 8ULL;
+    off[5] = (unsigned long long)h.m.rown;  sz[5] = ns * 8ULL;
+    off[6] = (unsigned long long)h.m.rowq;  sz[6] = ns * 8ULL;
+    off[7] = (unsigned long long)h.m.retok; sz[7] = ns * 8ULL;
+    s = mdg_fnv(14695981039346656037ULL, (const unsigned char *)&h, (unsigned long long)sizeof(h));
+    for (k = 0ULL; k < 8ULL; k++) {
+        if (!off[k] || off[k] > len || sz[k] > len - off[k]) return 1;
+        s = mdg_fnv(s, b + off[k], sz[k]);
+    }
+    *out = s;
+    return 0;
+}
+
+typedef struct MdgIb {
+    unsigned char *b;
+    unsigned long long at;
+} MdgIb;
+
+static unsigned long long mdg_ib_put(MdgIb *ib, const void *src, unsigned long long n) {
+    unsigned long long o;
+    if (!src) return 0ULL;
+    o = (ib->at + 7ULL) & ~7ULL;
+    if (ib->b) {
+        if (o > ib->at) mdg_zero(ib->b + ib->at, o - ib->at);
+        if (n) mdg_copy(ib->b + o, (const unsigned char *)src, n);
+    }
+    ib->at = o + n;
+    return o;
+}
+
+static unsigned long long mdg_ib_res(MdgIb *ib, unsigned long long n) {
+    unsigned long long o = (ib->at + 7ULL) & ~7ULL;
+    if (ib->b) mdg_zero(ib->b + ib->at, o + n - ib->at);
+    ib->at = o + n;
+    return o;
+}
+
+static unsigned long long mdg_rowlen(const MdgModel *m, int s, int which) {
+    if (which == 0) return m->rowk[s] ? (unsigned long long)m->rowc[s] : 0ULL;
+    return (!m->isnet && !m->rowk[s]) ? 257ULL : (unsigned long long)m->rowc[s];
+}
+
+static void mdg_ib_slot(MdgIb *ib, unsigned long long tab, int i, unsigned long long off) {
+    if (ib->b) ((mdg_off *)(ib->b + tab))[i] = off;
+}
+
+static void mdg_img_walk(const MdgModel *m, MdgIb *ib) {
+    MdgImgHead h;
+    unsigned long long ns = (unsigned long long)m->ns, t, k;
+    mdg_zero((unsigned char *)&h, (unsigned long long)sizeof(h));
+    mdg_copy((unsigned char *)h.magic, (const unsigned char *)"UNIMI1\0\0", 8ULL);
+    h.model_size = (mdg_off)sizeof(MdgModel);
+    h.m.loaded = 1;
+    h.m.ns = m->ns; h.m.nq = m->nq; h.m.nrg = m->nrg; h.m.nstr = m->nstr;
+    h.m.start = m->start; h.m.isnet = m->isnet; h.m.topmax = m->topmax; h.m.nqa = m->nqa;
+    ib->at = (unsigned long long)sizeof(h);
+    t = mdg_ib_res(ib, ((unsigned long long)m->nstr + 1ULL) * 8ULL);
+    h.m.str = (char **)t;
+    for (k = 0ULL; k < (unsigned long long)m->nstr; k++)
+        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->str[k], (unsigned long long)m->strl[k] + 1ULL));
+    h.m.strl = (int *)mdg_ib_put(ib, m->strl, ((unsigned long long)m->nstr + 1ULL) * 4ULL);
+    h.m.qoff = (int *)mdg_ib_put(ib, m->qoff, (unsigned long long)m->nq * 4ULL);
+    h.m.qlen = (int *)mdg_ib_put(ib, m->qlen, (unsigned long long)m->nq * 4ULL);
+    h.m.qa = (long long *)mdg_ib_put(ib, m->qa, (unsigned long long)m->nqa * 8ULL);
+    h.m.smode = (int *)mdg_ib_put(ib, m->smode, ns * 4ULL);
+    h.m.rowc = (int *)mdg_ib_put(ib, m->rowc, ns * 4ULL);
+    h.m.nlo = (int *)mdg_ib_put(ib, m->nlo, ns * 4ULL);
+    h.m.nhi = (int *)mdg_ib_put(ib, m->nhi, ns * 4ULL);
+    h.m.bn = (int *)mdg_ib_put(ib, m->bn, ns * 4ULL);
+    h.m.bq = (int *)mdg_ib_put(ib, m->bq, ns * 4ULL);
+    h.m.rets = (int *)mdg_ib_put(ib, m->rets, ns * 4ULL);
+    t = mdg_ib_res(ib, ns * 8ULL);
+    h.m.rowk = (int **)t;
+    for (k = 0ULL; k < ns; k++)
+        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->rowk[k], mdg_rowlen(m, (int)k, 0) * 4ULL));
+    t = mdg_ib_res(ib, ns * 8ULL);
+    h.m.rown = (int **)t;
+    for (k = 0ULL; k < ns; k++)
+        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->rown[k], mdg_rowlen(m, (int)k, 1) * 4ULL));
+    t = mdg_ib_res(ib, ns * 8ULL);
+    h.m.rowq = (int **)t;
+    for (k = 0ULL; k < ns; k++)
+        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->rowq[k], mdg_rowlen(m, (int)k, 1) * 4ULL));
+    t = mdg_ib_res(ib, ns * 8ULL);
+    h.m.retok = (unsigned char **)t;
+    for (k = 0ULL; k < ns; k++)
+        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->retok[k], ns));
+    h.m.packed = m->ns > 0 ? (void *)mdg_ib_res(ib, ns * 64ULL) : 0;
+    h.total = ib->at;
+    if (ib->b) {
+        unsigned long long sum = 0ULL;
+        mdg_copy(ib->b, (const unsigned char *)&h, (unsigned long long)sizeof(h));
+        if (!mdg_tabsum(ib->b, ib->at, &sum)) ((MdgImgHead *)ib->b)->tabsum = sum;
+    }
+}
+
+static int mdg_parse_to_image(unsigned char *buf, unsigned long long buf_len, long long *hdr) {
+    long long in_len_ll = hdr[1];
+    unsigned long long in_end, arena_cap, img_off, img_len;
+    MdgIn in;
+    MdgModel *m;
+    MdgIb ib;
+    int kind = 0, ns = 0, nq = 0, nrg = 0, nstr = 0, start = 0, top = 0;
+
+    hdr[8] = 0LL;
+    hdr[9] = 0LL;
+    hdr[10] = 0LL;
+    if (in_len_ll < 0LL || in_len_ll > 2147483647LL) {
+        hdr[10] = (long long)MDG_WHY_INVALID_INPUT;
+        return 1;
+    }
+    if ((unsigned long long)MDG_HDR_SIZE + (unsigned long long)in_len_ll > buf_len) {
+        return MDG_RC_BAD_REQ;
+    }
+
+    in_end = ((unsigned long long)MDG_HDR_SIZE + (unsigned long long)in_len_ll + 7ULL) & ~7ULL;
+    arena_cap = buf_len > in_end ? (buf_len - in_end) : 0ULL;
+
+    mdg_zero((unsigned char *)&in, (unsigned long long)sizeof(in));
+    in.data = buf + MDG_HDR_SIZE;
+    in.length = (long)in_len_ll;
+    in.at = 0L;
+    in.binary = (in.length >= 8L && mdg_same8(in.data, "UNINETB1")) ? 1 : 0;
+    in.arena = buf + in_end;
+    in.arena_at = 0ULL;
+    in.arena_cap = arena_cap;
+
+    if (in.binary) in.at = 8L;
+    m = &in.m;
+    if (mdg_lchar(&in, &kind) || mdg_lint(&in, &ns) || mdg_lint(&in, &nq) || mdg_lint(&in, &nrg) ||
+        mdg_lint(&in, &nstr) || mdg_lint(&in, &start)) {
+        hdr[10] = (long long)in.why_id;
+        return in.err;
+    }
+    if ((kind != 'T' && kind != 'N') || ns <= 0 || nq <= 0 || nrg < 0 || nstr < 0 ||
+        start < 0 || start >= ns) {
+        hdr[10] = (long long)MDG_WHY_BAD_HEADER;
+        return 2;
+    }
+    if ((long)ns > in.length || (long)nq > in.length || (long)nstr > in.length || nstr == 2147483647) {
+        hdr[10] = (long long)MDG_WHY_BAD_COUNT_EXTENT;
+        return 2;
+    }
+    m->ns = ns;
+    m->nq = nq;
+    m->nrg = nrg;
+    m->nstr = nstr;
+    m->start = start;
+    m->isnet = (kind == 'N') ? 1 : 0;
+    m->topmax = ns - 1;
+    if (m->isnet) {
+        if (mdg_lint(&in, &top)) {
+            hdr[10] = (long long)in.why_id;
+            return in.err;
+        }
+        if (top < ns - 1 || top == 2147483647) {
+            hdr[10] = (long long)MDG_WHY_BAD_NET_DOMAIN;
+            return 2;
+        }
+        m->topmax = top;
+    }
+    if (mdg_strings(&in) || mdg_sequences(&in) || mdg_states(&in)) {
+        if (in.need_more) {
+            unsigned long long want = buf_len * 2ULL;
+            unsigned long long min_want = in_end + in.need_bytes + 4096ULL;
+            if (want < min_want) want = min_want;
+            hdr[9] = (long long)want;
+            return MDG_RC_NEED_MORE;
+        }
+        hdr[10] = (long long)in.why_id;
+        return in.err;
+    }
+    mdg_skip(&in);
+    if (in.at != in.length) {
+        hdr[10] = (long long)MDG_WHY_TRAILING_DATA;
+        return 7;
+    }
+    if (!m->isnet) mdg_raise_top(m);
+    m->loaded = 1;
+
+    ib.b = 0;
+    ib.at = 0ULL;
+    mdg_img_walk(m, &ib);
+    img_len = ib.at;
+    img_off = in_end + ((in.arena_at + 7ULL) & ~7ULL);
+    if (img_off > buf_len || img_len > buf_len - img_off) {
+        hdr[9] = (long long)(img_off + img_len);
+        return MDG_RC_NEED_MORE;
+    }
+    ib.b = buf + img_off;
+    ib.at = 0ULL;
+    mdg_img_walk(m, &ib);
+    hdr[8] = (long long)img_off;
+    hdr[9] = (long long)img_len;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *abi = "MDEC1";
+    const unsigned long long *bin_blk;
+    unsigned char *buf;
+    unsigned long long len;
+    long long *hdr;
+    long long op;
+
+    if (abi[0] != 'M' || argc < 2 || !argv[1]) return MDG_RC_BAD_REQ;
+    bin_blk = (const unsigned long long *)argv[1];
+    buf = (unsigned char *)bin_blk[0];
+    len = bin_blk[1];
+    if (!buf || len < (unsigned long long)MDG_HDR_SIZE) return MDG_RC_BAD_REQ;
+    hdr = (long long *)buf;
+    op = hdr[0];
+    if (op == 0LL) return mdg_parse_to_image(buf, len, hdr);
+    return MDG_RC_BAD_REQ;
+}

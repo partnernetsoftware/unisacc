@@ -1,33 +1,49 @@
-/* Zero-syscall pure CLI lookup tape guest for cli (cli.o, cx/driver/cli.cx).
+/* Zero-syscall pure CLI tape guest for cli (cli.o, src/driver/cli.cx).
  * ABI tag in DATA: "CLI1".
- * Mode 4 binary argv[1]: unsigned long long block[8].
- *   op = 0 (cxc_entry_word):
- *     block[1] = a (const char *).
- *     returns 0..4.
- *   op = 1 (cxc_entry_matches):
- *     block[1] = word (const char *), block[2] = kind (int).
- *     returns 0 or 1.
- *   op = 2 (cxc_compat_word):
- *     block[1] = a (const char *).
- *     returns 0 or 'l'/'L'/'x'.
- *   op = 3 (cxc_inspect_word):
- *     block[1] = a (const char *).
- *     returns 0, 1, or 2.
- *   op = 4 (cxc_resource_word):
- *     block[1] = a (const char *).
- *     returns 0, 1, or 2.
- *   op = 5 (cxc_bare_include):
- *     block[1] = s (const char *).
- *     returns 0 or 1.
- *   op = 6 (cxc_option_name):
- *     block[1] = i (int), block[2] = out (char *), block[3] = cap (long).
- *     returns 0 when out of range, 1 when copied completely, 2 on truncation/bad buf.
- *   op = 7 (cxc_option_form):
- *     block[1] = i (int), block[2] = out (int *, optional).
- *     stores form (or -1) to *out when non-null; returns form + 1 (0..5).
- *   bad request (argc < 2, null argv[1], unknown op) -> returns 16.
+ * Mode 4 binary argv[1]: unsigned long long bin_blk[2] = { buf_ptr, buf_len }.
+ * Zero host raw pointers: buf is a contiguous in/out value buffer (>= 2048 B;
+ * op 8 cxc_help_text requires >= 8448 B):
+ *   [0..255]      long long hdr[32]
+ *   [256..767]    S0 (512 B): input string word/a (ops 0..5, 9, 10)
+ *   [768..1279]   OUT_STR (512 B): option name (op 6)
+ *   [1280..1663]  OUT_WHY (384 B): why text (op 10)
+ *   [256..8447]   OUT_HELP (8192 B): help text (op 8)
+ *
+ *   op = 0 (cxc_entry_word):      in hdr[1]=has_s0; returns 0..4.
+ *   op = 1 (cxc_entry_matches):   in hdr[1]=has_s0, hdr[2]=kind; returns 0 or 1.
+ *   op = 2 (cxc_compat_word):     in hdr[1]=has_s0; returns 0 or 'l'/'L'/'x'.
+ *   op = 3 (cxc_inspect_word):    in hdr[1]=has_s0; returns 0, 1, or 2.
+ *   op = 4 (cxc_resource_word):   in hdr[1]=has_s0; returns 0, 1, or 2.
+ *   op = 5 (cxc_bare_include):    in hdr[1]=has_s0; returns 0 or 1.
+ *   op = 6 (cxc_option_name):     in hdr[1]=i, hdr[2]=has_out, hdr[3]=cap;
+ *                                 out hdr[16]=out_written, OUT_STR; returns 0, 1, or 2.
+ *   op = 7 (cxc_option_form):     in hdr[1]=i; out hdr[16]=form; returns form + 1 (0..5).
+ *   op = 8 (cxc_help_text):       in hdr[1]=has_out, hdr[2]=cap (buf_len >= 8448);
+ *                                 out hdr[16]=out_written, OUT_HELP; returns 0 or 1.
+ *   op = 9 (cxc_default_run_word):in hdr[1]=has_s0;
+ *                                 out hdr[16]=action(-1 if none), hdr[17]=is_stop,
+ *                                     hdr[18]=is_mode, hdr[19]=skip_next; returns 0.
+ *   op = 10 (cxc_step):           in hdr[1]=has_s0, hdr[2]=has_next, hdr[3]=st_flags,
+ *                                    hdr[4]=res_ops_mask, hdr[5]=has_why, hdr[6]=whycap;
+ *                                 out hdr[16]=why_written, hdr[17]=action, hdr[18]=advance,
+ *                                     hdr[19]=arg_src, hdr[20]=arg_off, hdr[21]=ops_kind,
+ *                                     hdr[22]=st_op, hdr[23]=st_val;
+ *                                 returns 0, 1, or 5.
+ *   bad request -> returns 16.
  */
-enum { CLG_BAD_REQUEST = 16 };
+enum {
+    CLG_BAD_REQUEST = 16,
+    CLG_BUF_SIZE = 2048,
+    CLG_HELP_BUF_SIZE = 8448,
+    CLG_S0_OFF = 256,
+    CLG_S0_CAP = 512,
+    CLG_OUT_STR_OFF = 768,
+    CLG_OUT_STR_CAP = 512,
+    CLG_OUT_WHY_OFF = 1280,
+    CLG_OUT_WHY_CAP = 384,
+    CLG_OUT_HELP_OFF = 256,
+    CLG_OUT_HELP_CAP = 8192
+};
 
 enum {
     CLG_HELP, CLG_VERSION, CLG_STOP, CLG_RUN, CLG_WARM, CLG_OUT, CLG_OBJECT,
@@ -40,72 +56,76 @@ enum {
     CLG_LIB, CLG_LIB_DIR, CLG_LANG, CLG_PLAN, CLG_INTERFACE, CLG_FLOW, CLG_LEDGER
 };
 enum { CLG_NONE, CLG_NEXT, CLG_JOIN, CLG_EQUALS, CLG_INLINE };
+enum { CLG_MODE = 1, CLG_SKIP = 2, CLG_DIAG = 4 };
 
 typedef struct {
     const char *name;
+    const char *value;
+    const char *help;
     int action;
     int form;
+    int flags;
 } ClgOption;
 
 static const ClgOption clg_options[] = {
-    {"--help", CLG_HELP, CLG_NONE},
-    {"-h", CLG_HELP, CLG_NONE},
-    {"--version", CLG_VERSION, CLG_NONE},
-    {"-version", CLG_VERSION, CLG_NONE},
-    {"-run", CLG_RUN, CLG_NONE},
-    {"--warm", CLG_WARM, CLG_NONE},
-    {"-o", CLG_OUT, CLG_JOIN},
-    {"-c", CLG_OBJECT, CLG_NONE},
-    {"-S", CLG_ASM, CLG_NONE},
-    {"-E", CLG_PP, CLG_NONE},
-    {"-dump-tokens", CLG_TOKENS, CLG_NONE},
-    {"--target", CLG_TARGET, CLG_EQUALS},
-    {"-b", CLG_BUILD, CLG_NEXT},
-    {"-t", CLG_TAPE, CLG_NEXT},
-    {"-O", CLG_OPT1, CLG_NONE},
-    {"-O0", CLG_OPT0, CLG_NONE},
-    {"-O1", CLG_OPT1, CLG_NONE},
-    {"-O2", CLG_OPT2, CLG_NONE},
-    {"-O3", CLG_OPT2, CLG_NONE},
-    {"-Os", CLG_OPT1, CLG_NONE},
-    {"-I", CLG_INCLUDE_DIR, CLG_JOIN},
-    {"-iquote", CLG_QUOTE_DIR, CLG_JOIN},
-    {"-include", CLG_INCLUDE, CLG_NEXT},
-    {"-nostdinc", CLG_NOSTD, CLG_NONE},
-    {"-D", CLG_DEFINE, CLG_JOIN},
-    {"-U", CLG_UNDEF, CLG_JOIN},
-    {"-Wall", CLG_WARN, CLG_NONE},
-    {"-Wextra", CLG_WARN, CLG_NONE},
-    {"-Werror", CLG_WERROR, CLG_NONE},
-    {"-ferror-limit=", CLG_ERROR_LIMIT, CLG_INLINE},
-    {"-M", CLG_DEPONLY, CLG_NONE},
-    {"-MM", CLG_DEPONLY, CLG_NONE},
-    {"-MD", CLG_DEPS, CLG_NONE},
-    {"-MMD", CLG_DEPS, CLG_NONE},
-    {"-MF", CLG_DEPFILE, CLG_NEXT},
-    {"-MT", CLG_DEPTARGET, CLG_NEXT},
-    {"-MQ", CLG_DEPQUOTE, CLG_NEXT},
-    {"-MP", CLG_PHONY, CLG_NONE},
-    {"-funit", CLG_FUNIT, CLG_NONE},
-    {"--tapebin", CLG_TAPEBIN, CLG_NONE},
-    {"-ftrim-libc", CLG_TRIM, CLG_NONE},
-    {"-libneed", CLG_TRIM, CLG_NONE},
-    {"-fno-trim-libc", CLG_KEEP_LIBC, CLG_NONE},
-    {"--models", CLG_MODELS, CLG_NEXT},
-    {"-g", CLG_IGNORE, CLG_NONE},
-    {"-std=", CLG_IGNORE, CLG_INLINE},
-    {"-l", CLG_LIB, CLG_JOIN},
-    {"-L", CLG_LIB_DIR, CLG_JOIN},
-    {"-x", CLG_LANG, CLG_JOIN},
-    {"--", CLG_STOP, CLG_NONE},
-    {"--nn-dir", CLG_NN_DIR, CLG_EQUALS},
-    {"--no-external-nn", CLG_NO_NN, CLG_NONE},
-    {"--force-origin", CLG_ORIGIN, CLG_NONE},
-    {"--emit-host-symbols", CLG_SYMBOLS, CLG_NEXT},
-    {"-cx-plan", CLG_PLAN, CLG_NONE},
-    {"-cx-interface", CLG_INTERFACE, CLG_NONE},
-    {"--strict-resource-flow", CLG_FLOW, CLG_NONE},
-    {"--resource-ledger", CLG_LEDGER, CLG_NEXT}
+    {"--help", 0, "Print this help and exit.", CLG_HELP, CLG_NONE, 0},
+    {"-h", 0, "Print this help and exit.", CLG_HELP, CLG_NONE, 0},
+    {"--version", 0, "Print the compiler version and exit.", CLG_VERSION, CLG_NONE, CLG_MODE},
+    {"-version", 0, "Legacy alias of --version.", CLG_VERSION, CLG_NONE, CLG_MODE},
+    {"-run", 0, "Compile in memory and run. This is the default without a mode option.", CLG_RUN, CLG_NONE, CLG_MODE},
+    {"--warm", 0, "Populate the run cache without executing the program.", CLG_WARM, CLG_NONE, CLG_MODE},
+    {"-o", "FILE", "Write output to FILE.", CLG_OUT, CLG_JOIN, CLG_MODE},
+    {"-c", 0, "Compile to a unit object file for the selected target.", CLG_OBJECT, CLG_NONE, CLG_MODE},
+    {"-S", 0, "Emit assembly or tape for the selected target.", CLG_ASM, CLG_NONE, CLG_MODE},
+    {"-E", 0, "Preprocess only.", CLG_PP, CLG_NONE, CLG_MODE},
+    {"-dump-tokens", 0, "Lex the input and print typed tokens.", CLG_TOKENS, CLG_NONE, CLG_MODE},
+    {"--target", "TARGET", "Select a target without overriding -E, -S or -c.", CLG_TARGET, CLG_EQUALS, CLG_MODE|CLG_SKIP},
+    {"-b", "TARGET", "Build a native executable, or select the target after -c or -S.", CLG_BUILD, CLG_NEXT, CLG_MODE},
+    {"-t", "TARGET", "Select tape or assembly output for TARGET.", CLG_TAPE, CLG_NEXT, CLG_MODE},
+    {"-O", 0, "Select optimization level 1.", CLG_OPT1, CLG_NONE, 0},
+    {"-O0", 0, "Select optimization level 0.", CLG_OPT0, CLG_NONE, 0},
+    {"-O1", 0, "Select optimization level 1 (the default).", CLG_OPT1, CLG_NONE, 0},
+    {"-O2", 0, "Select optimization level 2.", CLG_OPT2, CLG_NONE, 0},
+    {"-O3", 0, "Alias of -O2.", CLG_OPT2, CLG_NONE, 0},
+    {"-Os", 0, "Alias of -O1.", CLG_OPT1, CLG_NONE, 0},
+    {"-I", "DIR", "Add DIR to the header search path.", CLG_INCLUDE_DIR, CLG_JOIN, CLG_SKIP},
+    {"-iquote", "DIR", "Add DIR to the quoted-include search path.", CLG_QUOTE_DIR, CLG_JOIN, CLG_SKIP},
+    {"-include", "FILE", "Read FILE before the source.", CLG_INCLUDE, CLG_NEXT, CLG_SKIP},
+    {"-nostdinc", 0, "Disable the built-in standard header search path.", CLG_NOSTD, CLG_NONE, 0},
+    {"-D", "NAME[=VALUE]", "Define a preprocessor macro.", CLG_DEFINE, CLG_JOIN, CLG_SKIP},
+    {"-U", "NAME", "Undefine a preprocessor macro.", CLG_UNDEF, CLG_JOIN, CLG_SKIP},
+    {"-Wall", 0, "Enable compiler warnings.", CLG_WARN, CLG_NONE, 0},
+    {"-Wextra", 0, "Alias of -Wall.", CLG_WARN, CLG_NONE, 0},
+    {"-Werror", 0, "Enable compiler warnings and treat them as errors.", CLG_WERROR, CLG_NONE, 0},
+    {"-ferror-limit=", "N", "Limit the number of reported errors.", CLG_ERROR_LIMIT, CLG_INLINE, 0},
+    {"-M", 0, "Print Make dependency rules without compiling.", CLG_DEPONLY, CLG_NONE, CLG_MODE},
+    {"-MM", 0, "Alias of -M.", CLG_DEPONLY, CLG_NONE, CLG_MODE},
+    {"-MD", 0, "Write Make dependency rules while compiling.", CLG_DEPS, CLG_NONE, CLG_MODE},
+    {"-MMD", 0, "Alias of -MD.", CLG_DEPS, CLG_NONE, CLG_MODE},
+    {"-MF", "FILE", "Write dependency rules to FILE.", CLG_DEPFILE, CLG_NEXT, CLG_MODE|CLG_SKIP},
+    {"-MT", "TARGET", "Set the Make dependency rule target.", CLG_DEPTARGET, CLG_NEXT, CLG_MODE|CLG_SKIP},
+    {"-MQ", "TARGET", "Like -MT, with Make special characters quoted.", CLG_DEPQUOTE, CLG_NEXT, CLG_MODE|CLG_SKIP},
+    {"-MP", 0, "Print phony dependency targets for included headers.", CLG_PHONY, CLG_NONE, CLG_MODE},
+    {"-funit", 0, "Use unit object output.", CLG_FUNIT, CLG_NONE, 0},
+    {"--tapebin", 0, "Emit binary tape.", CLG_TAPEBIN, CLG_NONE, CLG_MODE},
+    {"-ftrim-libc", 0, "Trim unused built-in libc functions (the default).", CLG_TRIM, CLG_NONE, 0},
+    {"-libneed", 0, "Legacy alias of -ftrim-libc.", CLG_TRIM, CLG_NONE, 0},
+    {"-fno-trim-libc", 0, "Keep all built-in libc functions.", CLG_KEEP_LIBC, CLG_NONE, 0},
+    {"--models", "PKG", "Load compiler models from PKG.", CLG_MODELS, CLG_NEXT, CLG_SKIP},
+    {"-g", 0, "Accepted and ignored. Debug information is not emitted.", CLG_IGNORE, CLG_NONE, 0},
+    {"-std=", "DIALECT", "Accepted and ignored. The language mode is fixed.", CLG_IGNORE, CLG_INLINE, 0},
+    {"-l", "LIB", "Request LIB for forwarded linking. Built-in libraries may be filtered.", CLG_LIB, CLG_JOIN, 0},
+    {"-L", "DIR", "Accepted and ignored. Does not add a linker search path.", CLG_LIB_DIR, CLG_JOIN, 0},
+    {"-x", "LANG", "Accepted and ignored. The input kind comes from the file.", CLG_LANG, CLG_JOIN, 0},
+    {"--", 0, "End compiler options and pass remaining arguments to the run program.", CLG_STOP, CLG_NONE, 0},
+    {"--nn-dir", "DIR", "Load external decision nets from DIR.", CLG_NN_DIR, CLG_EQUALS, CLG_DIAG|CLG_SKIP},
+    {"--no-external-nn", 0, "Disable external decision nets.", CLG_NO_NN, CLG_NONE, CLG_DIAG},
+    {"--force-origin", 0, "Accepted and ignored by the current driver.", CLG_ORIGIN, CLG_NONE, CLG_DIAG},
+    {"--emit-host-symbols", "FILE", "Emit host symbols with -S. Ignored with -c or -o.", CLG_SYMBOLS, CLG_NEXT, CLG_DIAG|CLG_SKIP},
+    {"-cx-plan", 0, "Print the CX unit plan.", CLG_PLAN, CLG_NONE, CLG_DIAG|CLG_MODE},
+    {"-cx-interface", 0, "Print the interface of one CX module.", CLG_INTERFACE, CLG_NONE, CLG_DIAG|CLG_MODE},
+    {"--strict-resource-flow", 0, "Enforce resource-flow contracts using a resource ledger.", CLG_FLOW, CLG_NONE, CLG_DIAG},
+    {"--resource-ledger", "DIR", "Load the resource ledger from DIR.", CLG_LEDGER, CLG_NEXT, CLG_DIAG}
 };
 
 static int clg_prefixz(const char *a, const char *lit, int n) {
@@ -143,6 +163,30 @@ static const ClgOption *clg_lookup(const char *word) {
             (opt->form == CLG_EQUALS && word[n] == '=')) joined = opt;
     }
     return joined;
+}
+
+static void clg_setwhy(char *why, long cap, const char *msg, long long *why_written) {
+    long i;
+    long eff;
+    if (!why || cap <= 0) {
+        *why_written = 0;
+        return;
+    }
+    eff = cap > CLG_OUT_WHY_CAP ? CLG_OUT_WHY_CAP : cap;
+    i = 0;
+    if (msg) while (msg[i] && i + 1 < eff) { why[i] = msg[i]; i = i + 1; }
+    why[i] = 0;
+    *why_written = 1;
+}
+
+static int clg_fail(int rc, const char *msg, char *why, long whycap, long long *why_written) {
+    clg_setwhy(why, whycap, msg, why_written);
+    return rc;
+}
+
+static int clg_ok(char *why, long whycap, long long *why_written) {
+    clg_setwhy(why, whycap, 0, why_written);
+    return 0;
 }
 
 static int clg_entry_word(const char *a) {
@@ -187,61 +231,332 @@ static int clg_bare_include(const char *s) {
         && (s[7] == 0 || s[7] == '/');
 }
 
-static int clg_option_name(int i, char *out, long cap) {
+static int clg_option_name(int i, char *out, long cap, long long *out_written) {
     const ClgOption *opt = clg_option_at(i);
     long k = 0;
+    long eff;
+    *out_written = 0;
     if (!opt) {
-        if (out && cap > 0) out[0] = 0;
+        if (out && cap > 0) {
+            out[0] = 0;
+            *out_written = 1;
+        }
         return 0;
     }
     if (!out || cap <= 0) return 2;
-    while (opt->name[k] && k + 1 < cap) {
+    eff = cap > CLG_OUT_STR_CAP ? CLG_OUT_STR_CAP : cap;
+    while (opt->name[k] && k + 1 < eff) {
         out[k] = opt->name[k];
         k = k + 1;
     }
     out[k] = 0;
+    *out_written = 1;
     if (opt->name[k]) return 2;
     return 1;
 }
 
-static int clg_option_form(int i, int *out) {
-    const ClgOption *opt = clg_option_at(i);
-    int form = opt ? opt->form : -1;
-    if (out) *out = form;
-    return form + 1;
+static int clg_append(char **out, long *room, const char *s) {
+    while (*s) {
+        if (*room <= 1) return 1;
+        **out = *s++;
+        *out = *out + 1;
+        *room = *room - 1;
+    }
+    **out = 0;
+    return 0;
+}
+
+static int clg_help_text(char *out, long cap, long long *out_written) {
+    const ClgOption *opt;
+    int diagnostic;
+    int i;
+    long room;
+    *out_written = 0;
+    if (!out || cap < 1) return 1;
+    room = cap > CLG_OUT_HELP_CAP ? CLG_OUT_HELP_CAP : cap;
+    if (clg_append(&out, &room, "Usage: unisacc [OPTION]... FILE [-- ARG]...\n"
+           "Language: ISO C99 with TC1-TC3, plus the supported CX extensions.\n\nOptions:\n")) {
+        *out_written = 1;
+        return 1;
+    }
+    for (diagnostic = 0; diagnostic < 2; diagnostic++) {
+        if (diagnostic && clg_append(&out, &room, "\nDiagnostic, non-stable:\n")) {
+            *out_written = 1;
+            return 1;
+        }
+        for (i = 0; (opt = clg_option_at(i)); i++) {
+            if (((opt->flags & CLG_DIAG) != 0) != diagnostic || !opt->help || !opt->help[0]) continue;
+            if (clg_append(&out, &room, "  ") || clg_append(&out, &room, opt->name)) {
+                *out_written = 1;
+                return 1;
+            }
+            if (opt->value) {
+                if ((opt->form != CLG_INLINE && clg_append(&out, &room, " ")) ||
+                    clg_append(&out, &room, opt->value)) {
+                    *out_written = 1;
+                    return 1;
+                }
+                if (opt->form == CLG_JOIN || opt->form == CLG_EQUALS) {
+                    if (clg_append(&out, &room, ", ") || clg_append(&out, &room, opt->name) ||
+                        (opt->form == CLG_EQUALS && clg_append(&out, &room, "=")) ||
+                        clg_append(&out, &room, opt->value)) {
+                        *out_written = 1;
+                        return 1;
+                    }
+                }
+            }
+            if (clg_append(&out, &room, "\t") || clg_append(&out, &room, opt->help) ||
+                clg_append(&out, &room, "\n")) {
+                *out_written = 1;
+                return 1;
+            }
+        }
+    }
+    *out_written = 1;
+    return 0;
+}
+
+static int clg_default_run_word(const char *a, long long *hdr) {
+    const ClgOption *opt = clg_lookup(a);
+    hdr[16] = -1LL;
+    hdr[17] = 0LL;
+    hdr[18] = 0LL;
+    hdr[19] = 0LL;
+    if (opt) {
+        hdr[16] = (long long)opt->action;
+        if (opt->action == CLG_STOP) hdr[17] = 1LL;
+        if (opt->flags & CLG_MODE) hdr[18] = 1LL;
+        if ((opt->flags & CLG_SKIP) && !a[clg_name_len(opt->name)]) hdr[19] = 1LL;
+    } else if (a && a[0] == '-' && (a[1] == 'o' || a[1] == 'b' || a[1] == 't' ||
+               a[1] == 'S' || a[1] == 'c' || a[1] == 'E' || a[1] == 'M')) {
+        hdr[18] = 1LL;
+    }
+    return 0;
+}
+
+static int clg_step(const char *a, long long *hdr, char *why, long whycap) {
+    const ClgOption *opt;
+    int action;
+    int has_next = (int)hdr[2];
+    int st_flags = (int)hdr[3];
+    int res_mask = (int)hdr[4];
+    long long *ww = &hdr[16];
+
+    hdr[16] = 0LL;
+    hdr[17] = -1LL;
+    hdr[18] = 0LL;
+    hdr[19] = 0LL;
+    hdr[20] = 0LL;
+    hdr[21] = 0LL;
+    hdr[22] = 0LL;
+    hdr[23] = 0LL;
+
+    if (!a) return clg_fail(5, "bad argument", why, whycap, ww);
+    opt = clg_lookup(a);
+    if (!opt) return 1;
+    action = opt->action;
+    hdr[17] = (long long)action;
+
+    if (action == CLG_WARN || action == CLG_WERROR || action == CLG_NOSTD ||
+        action == CLG_TRIM || action == CLG_KEEP_LIBC || action == CLG_RUN ||
+        action == CLG_WARM || action == CLG_ORIGIN || action == CLG_TAPEBIN ||
+        action == CLG_FUNIT || action == CLG_TOKENS || action == CLG_PP ||
+        action == CLG_ASM || action == CLG_OBJECT || action == CLG_PHONY ||
+        action == CLG_DEPS || action == CLG_DEPONLY || action == CLG_NO_NN ||
+        action == CLG_IGNORE ||
+        action == CLG_OPT0 || action == CLG_OPT1 || action == CLG_OPT2) {
+        hdr[18] = 1LL;
+        return clg_ok(why, whycap, ww);
+    }
+
+    if (action == CLG_DEPTARGET || action == CLG_DEPQUOTE) {
+        if (has_next == 0) return clg_fail(5, "missing dependency target", why, whycap, ww);
+        if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        if ((st_flags & 16) == 0) return clg_fail(5, "dependency target capacity", why, whycap, ww);
+        hdr[18] = 2LL;
+        hdr[19] = 2LL;
+        return clg_ok(why, whycap, ww);
+    }
+    if (action == CLG_SYMBOLS) {
+        if (st_flags & 4) return clg_fail(5, "invalid --emit-host-symbols argument", why, whycap, ww);
+        if (has_next == 0) return clg_fail(5, "invalid --emit-host-symbols argument", why, whycap, ww);
+        if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        hdr[18] = 2LL;
+        hdr[19] = 2LL;
+        return clg_ok(why, whycap, ww);
+    }
+    if (action == CLG_DEPFILE) {
+        if (has_next == 0) return clg_fail(5, "missing dependency output", why, whycap, ww);
+        if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        hdr[18] = 2LL;
+        hdr[19] = 2LL;
+        return clg_ok(why, whycap, ww);
+    }
+    if (action == CLG_MODELS) {
+        if (has_next == 0) return clg_fail(5, "missing package", why, whycap, ww);
+        if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        hdr[18] = 2LL;
+        hdr[19] = 2LL;
+        return clg_ok(why, whycap, ww);
+    }
+    if (action == CLG_NN_DIR || action == CLG_TARGET) {
+        const char *mmsg = action == CLG_NN_DIR ? "missing nn dir" : "missing target";
+        if (a[8] == '=') {
+            if (!a[9]) return clg_fail(5, mmsg, why, whycap, ww);
+            hdr[18] = 1LL;
+            hdr[19] = 1LL;
+            hdr[20] = 9LL;
+        } else {
+            if (has_next == 0) return clg_fail(5, mmsg, why, whycap, ww);
+            if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+            hdr[18] = 2LL;
+            hdr[19] = 2LL;
+        }
+        return clg_ok(why, whycap, ww);
+    }
+    if (action == CLG_BUILD || action == CLG_TAPE) {
+        if (has_next == 0) return clg_fail(5, "missing target", why, whycap, ww);
+        if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        hdr[18] = 2LL;
+        hdr[19] = 2LL;
+        if (action == CLG_BUILD && (st_flags & 3)) {
+            hdr[22] = 0LL; /* target only */
+        } else {
+            hdr[22] = 1LL; /* set mode + explicit_image + target */
+            hdr[23] = action == CLG_BUILD ? 0LL : 2LL;
+        }
+        return clg_ok(why, whycap, ww);
+    }
+    if (action == CLG_OUT) {
+        if (a[2]) {
+            hdr[18] = 1LL;
+            hdr[19] = 1LL;
+            hdr[20] = 2LL;
+        } else {
+            if (has_next == 0) return clg_fail(5, "missing output path", why, whycap, ww);
+            if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+            hdr[18] = 2LL;
+            hdr[19] = 2LL;
+        }
+        return clg_ok(why, whycap, ww);
+    }
+    if (action == CLG_ERROR_LIMIT) {
+        if ((res_mask & 32) == 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        hdr[18] = 1LL;
+        hdr[19] = 1LL;
+        hdr[20] = 14LL;
+        hdr[21] = 6LL;
+        return 0;
+    }
+    if (action == CLG_INCLUDE) {
+        if (has_next == 0) return clg_fail(5, "missing forced include", why, whycap, ww);
+        if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        if ((res_mask & 4) == 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        hdr[18] = 2LL;
+        hdr[19] = 2LL;
+        hdr[21] = 3LL;
+        return 0;
+    }
+    if (action == CLG_QUOTE_DIR) {
+        if (a[7]) {
+            hdr[18] = 1LL;
+            hdr[19] = 1LL;
+            hdr[20] = 7LL;
+        } else {
+            if (has_next == 0) return clg_fail(5, "missing quote include path", why, whycap, ww);
+            if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+            hdr[18] = 2LL;
+            hdr[19] = 2LL;
+        }
+        if ((res_mask & 8) == 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        hdr[21] = 4LL;
+        return 0;
+    }
+    if (action == CLG_INCLUDE_DIR) {
+        if (a[2]) {
+            hdr[18] = 1LL;
+            hdr[19] = 1LL;
+            hdr[20] = 2LL;
+        } else {
+            if (has_next == 0) return clg_fail(5, "missing include path", why, whycap, ww);
+            if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+            hdr[18] = 2LL;
+            hdr[19] = 2LL;
+        }
+        if ((res_mask & 16) == 0) return clg_fail(5, "bad argument", why, whycap, ww);
+        hdr[21] = 5LL;
+        return 0;
+    }
+    if (action == CLG_DEFINE || action == CLG_UNDEF) {
+        if (a[2]) {
+            hdr[18] = 1LL;
+            hdr[19] = 1LL;
+            hdr[20] = 2LL;
+        } else {
+            if (has_next == 0) return clg_fail(5, "missing macro argument", why, whycap, ww);
+            if (has_next < 0) return clg_fail(5, "bad argument", why, whycap, ww);
+            hdr[18] = 2LL;
+            hdr[19] = 2LL;
+        }
+        if (action == CLG_DEFINE) {
+            if ((res_mask & 1) == 0) return clg_fail(5, "bad argument", why, whycap, ww);
+            hdr[21] = 1LL;
+        } else {
+            if ((res_mask & 2) == 0) return clg_fail(5, "bad argument", why, whycap, ww);
+            hdr[21] = 2LL;
+        }
+        return 0;
+    }
+    return 1;
 }
 
 int main(int argc, char **argv) {
     const char *abi = "CLI1";
-    const unsigned long long *block;
+    const unsigned long long *bin_blk;
+    unsigned char *buf;
+    unsigned long long buf_len;
+    long long *hdr;
     unsigned long long op;
+    const char *s0;
 
     if (abi[0] != 'C' || argc < 2 || !argv[1]) return CLG_BAD_REQUEST;
-    block = (const unsigned long long *)argv[1];
-    op = block[0];
-    if (op == 0ULL) {
-        return clg_entry_word((const char *)block[1]);
-    }
-    if (op == 1ULL) {
-        return clg_entry_matches((const char *)block[1], (int)(long long)block[2]);
-    }
-    if (op == 2ULL) {
-        return clg_compat_word((const char *)block[1]);
-    }
-    if (op == 3ULL) {
-        return clg_inspect_word((const char *)block[1]);
-    }
-    if (op == 4ULL) {
-        return clg_resource_word((const char *)block[1]);
-    }
-    if (op == 5ULL) {
-        return clg_bare_include((const char *)block[1]);
-    }
+    bin_blk = (const unsigned long long *)argv[1];
+    buf = (unsigned char *)bin_blk[0];
+    buf_len = bin_blk[1];
+    if (!buf || buf_len < (unsigned long long)CLG_BUF_SIZE) return CLG_BAD_REQUEST;
+
+    hdr = (long long *)buf;
+    op = (unsigned long long)hdr[0];
+    s0 = hdr[1] ? (const char *)(buf + CLG_S0_OFF) : 0;
+
+    if (op == 0ULL) return clg_entry_word(s0);
+    if (op == 1ULL) return clg_entry_matches(s0, (int)hdr[2]);
+    if (op == 2ULL) return clg_compat_word(s0);
+    if (op == 3ULL) return clg_inspect_word(s0);
+    if (op == 4ULL) return clg_resource_word(s0);
+    if (op == 5ULL) return clg_bare_include(s0);
     if (op == 6ULL) {
-        return clg_option_name((int)(long long)block[1], (char *)block[2], (long)(long long)block[3]);
+        char *out = hdr[2] ? (char *)(buf + CLG_OUT_STR_OFF) : 0;
+        return clg_option_name((int)hdr[1], out, (long)hdr[3], &hdr[16]);
     }
     if (op == 7ULL) {
-        return clg_option_form((int)(long long)block[1], (int *)block[2]);
+        const ClgOption *opt = clg_option_at((int)hdr[1]);
+        int form = opt ? opt->form : -1;
+        hdr[16] = (long long)form;
+        return form + 1;
+    }
+    if (op == 8ULL) {
+        char *out;
+        if (buf_len < (unsigned long long)CLG_HELP_BUF_SIZE) return CLG_BAD_REQUEST;
+        out = hdr[1] ? (char *)(buf + CLG_OUT_HELP_OFF) : 0;
+        return clg_help_text(out, (long)hdr[2], &hdr[16]);
+    }
+    if (op == 9ULL) {
+        return clg_default_run_word(s0, hdr);
+    }
+    if (op == 10ULL) {
+        char *why = hdr[5] ? (char *)(buf + CLG_OUT_WHY_OFF) : 0;
+        return clg_step(s0, hdr, why, (long)hdr[6]);
     }
     return CLG_BAD_REQUEST;
 }
