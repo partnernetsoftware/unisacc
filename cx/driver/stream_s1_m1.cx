@@ -37,7 +37,8 @@ enum {
     M53_M1_MAX_SO = 1048576L,
     M53_M1_MAX_SL = 4194304L,
     M53_M1_MASK = 383ULL,
-    TAPE_RT_MAX_FDIR = 64
+    TAPE_RT_MAX_FDIR = 64,
+    TAPE_SLICE_CACHE_SLOTS = 16
 };
 
 static const unsigned long long M53_M1_RES_SENTINEL = 0x554e575249545445ULL;
@@ -98,6 +99,20 @@ typedef struct {
 } TapeUnitSha;
 
 typedef struct {
+    int valid;
+    unsigned long gen;
+    char sl_key[128];
+    long sl_key_len;
+    unsigned char *slice;
+    long slice_len;
+    unsigned char sha[32];
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long bss_size;
+} TapeSliceCacheSlot;
+
+typedef struct {
     int state;
     int busy;
     unsigned long gen;
@@ -117,6 +132,9 @@ typedef struct {
     long vm_ibm_cap;
     TapeIbmSlot ibm_cache[16];
     TapeUnitSha unit_shas[16];
+    TapeSliceCacheSlot slice_cache[TAPE_SLICE_CACHE_SLOTS];
+    long slice_cache_hits;
+    long slice_cache_misses;
     long boot_count;
     long boot_ns;
 } TapeRuntime;
@@ -129,6 +147,7 @@ typedef struct {
     unsigned long rt_gen;
     unsigned char *slice;
     long slice_len;
+    int slice_owned;
     unsigned long long code_len;
     unsigned long long data_off;
     unsigned long long data_len;
@@ -584,19 +603,35 @@ static void tape_cache_clear_all(TapeRuntime *rt) {
         rt->unit_shas[i].gen = 0;
         mm_fill(rt->unit_shas[i].sha, 32L, 0, 32L);
     }
+    for (i = 0; i < TAPE_SLICE_CACHE_SLOTS; i++) {
+        if (rt->slice_cache[i].slice) {
+            mm_free(rt->slice_cache[i].slice);
+            rt->slice_cache[i].slice = 0;
+        }
+        rt->slice_cache[i].valid = 0;
+        rt->slice_cache[i].gen = 0;
+        rt->slice_cache[i].sl_key[0] = 0;
+        rt->slice_cache[i].sl_key_len = 0;
+        rt->slice_cache[i].slice_len = 0;
+        mm_fill(rt->slice_cache[i].sha, 32L, 0, 32L);
+        rt->slice_cache[i].code_len = 0;
+        rt->slice_cache[i].data_off = 0;
+        rt->slice_cache[i].data_len = 0;
+        rt->slice_cache[i].bss_size = 0;
+    }
 }
 
-static void tape_cache_drop_slice(TapeRuntime *rt, const void *unit, const unsigned char *slice) {
+static void tape_cache_drop_slice(TapeRuntime *rt, const void *unit, const unsigned char *slice, int drop_shared) {
     int i;
     for (i = 0; i < 16; i++) {
-        if (slice && rt->ibm_cache[i].slice == slice) {
+        if (drop_shared && slice && rt->ibm_cache[i].slice == slice) {
             rt->ibm_cache[i].slice = 0;
             rt->ibm_cache[i].slice_len = 0;
             rt->ibm_cache[i].gen = 0;
             mm_fill(rt->ibm_cache[i].sha, 32L, 0, 32L);
         }
         if ((unit && rt->unit_shas[i].unit == unit) ||
-            (slice && rt->unit_shas[i].slice == slice)) {
+            (drop_shared && slice && rt->unit_shas[i].slice == slice)) {
             rt->unit_shas[i].valid = 0;
             rt->unit_shas[i].unit = 0;
             rt->unit_shas[i].slice = 0;
@@ -605,6 +640,56 @@ static void tape_cache_drop_slice(TapeRuntime *rt, const void *unit, const unsig
             mm_fill(rt->unit_shas[i].sha, 32L, 0, 32L);
         }
     }
+}
+
+static TapeSliceCacheSlot *tape_slice_cache_find(TapeRuntime *rt, const char *sl_key) {
+    long kl;
+    int i;
+    if (!rt || !sl_key || !sl_key[0]) return 0;
+    kl = m53_m1_len(sl_key, 128L);
+    for (i = 0; i < TAPE_SLICE_CACHE_SLOTS; i++) {
+        if (rt->slice_cache[i].valid && rt->slice_cache[i].gen == rt->gen &&
+            rt->slice_cache[i].slice &&
+            m53_m1_eq(rt->slice_cache[i].sl_key, rt->slice_cache[i].sl_key_len, sl_key, kl)) {
+            return &rt->slice_cache[i];
+        }
+    }
+    return 0;
+}
+
+static int tape_slice_cache_store(TapeRuntime *rt, const char *sl_key,
+                                  unsigned char *sl_buf, long sl_len,
+                                  const unsigned char sha[32],
+                                  unsigned long long code_len, unsigned long long data_off,
+                                  unsigned long long data_len, unsigned long long bss_size) {
+    int i, dst = -1;
+    long kl;
+    if (!rt || !sl_key || !sl_key[0] || !sl_buf || sl_len <= 0L) return 0;
+    kl = m53_m1_len(sl_key, 128L);
+    if (kl <= 0L || kl >= 128L) return 0;
+    for (i = 0; i < TAPE_SLICE_CACHE_SLOTS; i++) {
+        if (!rt->slice_cache[i].valid || rt->slice_cache[i].gen != rt->gen) {
+            dst = i;
+            break;
+        }
+    }
+    if (dst < 0) return 0;
+    if (rt->slice_cache[dst].slice) {
+        mm_free(rt->slice_cache[dst].slice);
+        rt->slice_cache[dst].slice = 0;
+    }
+    m53_m1_cpy(rt->slice_cache[dst].sl_key, (long)sizeof rt->slice_cache[dst].sl_key, sl_key);
+    rt->slice_cache[dst].sl_key_len = kl;
+    rt->slice_cache[dst].slice = sl_buf;
+    rt->slice_cache[dst].slice_len = sl_len;
+    mm_copy(rt->slice_cache[dst].sha, 32L, sha, 32L);
+    rt->slice_cache[dst].code_len = code_len;
+    rt->slice_cache[dst].data_off = data_off;
+    rt->slice_cache[dst].data_len = data_len;
+    rt->slice_cache[dst].bss_size = bss_size;
+    rt->slice_cache[dst].gen = rt->gen;
+    rt->slice_cache[dst].valid = 1;
+    return 1;
 }
 
 static void tape_unit_sha_record(TapeRuntime *rt, const void *unit, const unsigned char *slice,
@@ -671,8 +756,10 @@ static void tape_rt_drop(TapeRuntime *rt) {
 }
 
 static void tape_unit_drop_slice(TapeUnitState *u) {
-    tape_cache_drop_slice(&g_tape_rt, (const void *)u, u->slice);
-    if (u->slice) { mm_free(u->slice); u->slice = 0; }
+    tape_cache_drop_slice(&g_tape_rt, (const void *)u, u->slice, u->slice_owned);
+    if (u->slice && u->slice_owned) { mm_free(u->slice); }
+    u->slice = 0;
+    u->slice_owned = 0;
     u->slice_len = 0;
     u->code_len = 0;
     u->data_off = 0;
@@ -1222,20 +1309,64 @@ static int tape_rt_ensure(TapeUnitState *u, const TapeUnitSpec *sp, const char *
     return 0;
 }
 
-/* Lazy per-unit slice loader: O(1) seek from shared g_tape_rt.fdir[] + G1 CRC + manifest + UTAPEBIN. */
+static int tape_unit_check_portable_hosts(const unsigned char *sl_buf, unsigned long long allowed_host_mask) {
+    unsigned long long hoff = m53_m1_rd_u(sl_buf + 184 + 4, 8);
+    unsigned long long hlen = m53_m1_rd_u(sl_buf + 184 + 12, 8);
+    unsigned long long hcnt = m53_m1_rd_u(sl_buf + 184 + 20, 4);
+    unsigned long long port_mask = (1ULL << 0) | (1ULL << 2) | allowed_host_mask;
+    unsigned long long hp = 0ULL, r;
+    for (r = 0ULL; r < hcnt; r++) {
+        unsigned long long slot, nlen;
+        if (hlen - hp < 4ULL) return -1;
+        slot = m53_m1_rd_u(sl_buf + hoff + hp, 2);
+        nlen = m53_m1_rd_u(sl_buf + hoff + hp + 2, 2);
+        hp += 4ULL;
+        if (slot >= 64ULL || ((port_mask >> slot) & 1ULL) == 0ULL || nlen > hlen - hp) return -1;
+        hp += nlen;
+    }
+    if (hp != hlen) return -1;
+    return 0;
+}
+
+/* Lazy per-unit slice loader: shared sl_key cache + O(1) seek from g_tape_rt.fdir[] + G1 CRC + manifest + UTAPEBIN. */
 static int tape_unit_ensure_slice(TapeUnitState *u, const TapeUnitSpec *sp,
                                   const char *cpath, int *fd_inout) {
     TapeRuntime *rt = &g_tape_rt;
+    TapeSliceCacheSlot *sc;
     unsigned char *sl_buf = 0;
     unsigned char sl_h[32];
     char sl_sha[65];
     long sl_len = 0;
     unsigned long long new_clen = 0, new_doff = 0, new_dlen = 0, new_bsz = 0;
     const char *er = 0;
-    int ed = 0;
+    int ed = 0, cached_in_rt = 0;
     long t0 = tape_mono_ns();
 
     if (u->state == M53_M1_READY && u->rt_gen == rt->gen && u->slice) return 0;
+
+    sc = tape_slice_cache_find(rt, sp->sl_key);
+    if (sc) {
+        if (rt->use_portable && tape_unit_check_portable_hosts(sc->slice, sp->allowed_host_mask) != 0) {
+            tape_unit_drop_slice(u);
+            return tape_unit_fail(u, sp, "embed-portable-host-op-disallowed", 1);
+        }
+        rt->slice_cache_hits++;
+        tape_unit_drop_slice(u);
+        u->slice = sc->slice;
+        u->slice_owned = 0;
+        u->slice_len = sc->slice_len;
+        u->code_len = sc->code_len;
+        u->data_off = sc->data_off;
+        u->data_len = sc->data_len;
+        u->bss_size = sc->bss_size;
+        u->rt_gen = rt->gen;
+        u->state = M53_M1_READY;
+        tape_unit_sha_record(rt, (const void *)u, sc->slice, sc->slice_len, rt->gen, sc->sha);
+        u->slice_load_ns += (tape_mono_ns() - t0);
+        return 0;
+    }
+
+    rt->slice_cache_misses++;
 
     if (*fd_inout < 0) {
         *fd_inout = sy_open_read(cpath);
@@ -1266,30 +1397,16 @@ static int tape_unit_ensure_slice(TapeUnitState *u, const TapeUnitSpec *sp,
     /* Portable path zeroes args[8] (no host dispatcher): refuse any slice declaring HOST slots
      * outside CRT slot 0 (exit, handled natively inside tape_run_cx) and unused slot 2 (write stub;
      * executing slot 2 at runtime still fails closed in tape_run_cx with fail_host). */
-    if (rt->use_portable) {
-        unsigned long long hoff = m53_m1_rd_u(sl_buf + 184 + 4, 8);
-        unsigned long long hlen = m53_m1_rd_u(sl_buf + 184 + 12, 8);
-        unsigned long long hcnt = m53_m1_rd_u(sl_buf + 184 + 20, 4);
-        unsigned long long port_mask = (1ULL << 0) | (1ULL << 2) | sp->allowed_host_mask;
-        unsigned long long hp = 0ULL, r;
-        int bad_slot = 0;
-        for (r = 0ULL; r < hcnt; r++) {
-            unsigned long long slot, nlen;
-            if (hlen - hp < 4ULL) { bad_slot = 1; break; }
-            slot = m53_m1_rd_u(sl_buf + hoff + hp, 2);
-            nlen = m53_m1_rd_u(sl_buf + hoff + hp + 2, 2);
-            hp += 4ULL;
-            if (slot >= 64ULL || ((port_mask >> slot) & 1ULL) == 0ULL || nlen > hlen - hp) { bad_slot = 1; break; }
-            hp += nlen;
-        }
-        if (bad_slot || hp != hlen) {
-            mm_free(sl_buf);
-            tape_unit_drop_slice(u);
-            return tape_unit_fail(u, sp, "embed-portable-host-op-disallowed", 1);
-        }
+    if (rt->use_portable && tape_unit_check_portable_hosts(sl_buf, sp->allowed_host_mask) != 0) {
+        mm_free(sl_buf);
+        tape_unit_drop_slice(u);
+        return tape_unit_fail(u, sp, "embed-portable-host-op-disallowed", 1);
     }
     tape_unit_drop_slice(u);
+    cached_in_rt = tape_slice_cache_store(rt, sp->sl_key, sl_buf, sl_len, sl_h,
+                                          new_clen, new_doff, new_dlen, new_bsz);
     u->slice = sl_buf;
+    u->slice_owned = cached_in_rt ? 0 : 1;
     u->slice_len = sl_len;
     u->code_len = new_clen;
     u->data_off = new_doff;
@@ -1555,6 +1672,14 @@ static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
 void tape_rt_stats(long *boot_count_out, long *boot_ns_out) {
     if (boot_count_out) *boot_count_out = g_tape_rt.boot_count;
     if (boot_ns_out) *boot_ns_out = g_tape_rt.boot_ns;
+}
+
+long tape_slice_cache_hits(void) {
+    return g_tape_rt.slice_cache_hits;
+}
+
+long tape_slice_cache_misses(void) {
+    return g_tape_rt.slice_cache_misses;
 }
 
 void tape_unit_stats(const TapeUnitState *u, long *calls_out, long *slice_load_ns_out,

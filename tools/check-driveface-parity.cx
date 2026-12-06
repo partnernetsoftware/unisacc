@@ -1,0 +1,485 @@
+/* tools/check-driveface-parity.cx -- Parity gate for driveface tape guest (driveface.o):
+ * compiles exec/tape/guests/driveface_guest.cx to a tapeslice and runs both
+ * portable cx/runtime/tape_exec.cx (tape_run_cx) and reference asm
+ * tools/tape/asm/tape_x86_64.S (tape_run_x86_64) against native
+ * compiler.asmtext and driver.archive across header_arch, asm, dis, nm,
+ * ar_op, ar_append, ar_member, error paths, and malformed requests.
+ *
+ * Marker: CHECK_DRIVEFACE_PARITY.
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use compiler.asmtext
+#pragma cx use driver.archive
+#pragma cx use runtime.tape_exec
+#pragma cx use tape.tapeslice_contract
+
+static int g_dfp_pass = 0;
+static int g_dfp_fail = 0;
+
+static void *g_dfp_asm_run = 0;
+static void *g_dfp_asm_bind = 0;
+static void *g_dfp_asm_disp = 0;
+
+static char g_dfp_tmp_dir[512];
+static char g_dfp_so_path[600];
+
+enum {
+    DFP_HDR_SIZE = 128,
+    DFP_WORK_CAP = 131072,
+    DFP_BAD_REQUEST = 16,
+    DFP_OP_HEADER_ARCH = 1,
+    DFP_OP_ASM = 2,
+    DFP_OP_DIS = 3,
+    DFP_OP_NM = 4,
+    DFP_OP_AR_OP = 5,
+    DFP_OP_AR_APPEND = 6,
+    DFP_OP_AR_MEMBER = 7
+};
+
+/* Native capture buffer for asmtext */
+static unsigned char g_nat_out[65536];
+static long g_nat_len = 0;
+static int g_nat_ovf = 0;
+
+static int dfp_nat_emit(char *p, long n) {
+    long i;
+    if (!p || n < 0 || g_nat_len > 65536L - n) { g_nat_ovf = 1; return 1; }
+    for (i = 0; i < n; i++) g_nat_out[g_nat_len + i] = (unsigned char)p[i];
+    g_nat_len += n;
+    return 0;
+}
+
+typedef struct {
+    const unsigned char *slice;
+    int64_t slen;
+    unsigned long long code_len;
+    unsigned long long data_off;
+    unsigned long long data_len;
+    unsigned long long work_off;
+    unsigned long long argv_at;
+    unsigned long long argbuf_off;
+    unsigned long long memlimit;
+    unsigned long long ibm_cap;
+    unsigned char *ma;
+    unsigned char *snap;
+    unsigned char *ia;
+    unsigned char *ic;
+} DfpEnv;
+
+static void dfp_ck(int ok, const char *name) {
+    if (ok) {
+        g_dfp_pass++;
+        sy_printf("PASS\tcheck-driveface-parity.%s\n", name);
+    } else {
+        g_dfp_fail++;
+        sy_printf("FAIL\tcheck-driveface-parity.%s\n", name);
+    }
+}
+
+static void dfp_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_dfp_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long dfp_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_dfp_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static long long dfp_cx_to_asm_disp(unsigned long long slot,
+                                    unsigned long long a0, unsigned long long a1,
+                                    unsigned long long a2, unsigned long long a3,
+                                    unsigned long long a4, unsigned long long a5) {
+    unsigned long s = (unsigned long)slot;
+    unsigned long x0 = (unsigned long)a0, x1 = (unsigned long)a1, x2 = (unsigned long)a2;
+    unsigned long x3 = (unsigned long)a3, x4 = (unsigned long)a4, x5 = (unsigned long)a5;
+    int k[7] = {SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG,
+                SY_FFI_ULONG, SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[7] = {&s, &x0, &x1, &x2, &x3, &x4, &x5};
+    long ret = -38;
+    if (sy_ffi_call(g_dfp_asm_disp, SY_FFI_LONG, k, v, 7, 7, &ret) != 0) return -38LL;
+    return (long long)ret;
+}
+
+static int dfp_setup_asm_so(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_dfp_tmp_dir, sizeof g_dfp_tmp_dir, "%s/unisacc-driveface-parity-%d",
+               td ? td : "/tmp", sy_pid())) return 1;
+    (void)sy_mkdir(g_dfp_tmp_dir, 0700);
+    if (cx_fmt(g_dfp_so_path, sizeof g_dfp_so_path, "%s/tapemode.so", g_dfp_tmp_dir)) return 1;
+    if (sy_exists("tools/tape/asm/tape_x86_64.S") != 1 ||
+        sy_exists("tools/tape/asm/hoststub_lnx_x86_64.S") != 1) {
+        sy_eprintf("check-driveface-parity: missing asm sources\n");
+        return 1;
+    }
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_dfp_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) return 1;
+    }
+    {
+        void *h = sy_ffi_dlopen(g_dfp_so_path, sy_ffi_now_global());
+        if (!h) return 1;
+        g_dfp_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_dfp_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_dfp_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_dfp_asm_run || !g_dfp_asm_bind || !g_dfp_asm_disp) return 1;
+    }
+    return 0;
+}
+
+static int dfp_bytes_eq(const unsigned char *a, const unsigned char *b, long n) {
+    long i;
+    for (i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
+
+static int dfp_slen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+
+static int dfp_env_init(DfpEnv *e, const unsigned char *slice, int64_t slen) {
+    unsigned long long bssz_off, bss_size, data_aligned;
+    e->slice = slice;
+    e->slen = slen;
+    e->code_len = ts_rd_u(slice + 64 + 12, 8);
+    e->data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    e->data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    bss_size = ts_rd_u(slice + bssz_off, 8);
+    data_aligned = ((e->data_len + bss_size + 7ULL) & ~7ULL);
+    e->work_off = 0x10000ULL + data_aligned + 4096ULL;
+    e->argv_at = e->work_off + (unsigned long long)DFP_WORK_CAP + 4096ULL;
+    e->argbuf_off = e->argv_at + 64ULL;
+    e->memlimit = e->argbuf_off + 256ULL;
+    e->ibm_cap = e->code_len * 4ULL + 65536ULL;
+    e->ma = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->snap = (unsigned char *)mm_alloc((size_t)e->memlimit);
+    e->ia = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    e->ic = (unsigned char *)mm_alloc((size_t)e->ibm_cap);
+    if (!e->ma || !e->snap || !e->ia || !e->ic) return 0;
+    return 1;
+}
+
+static void dfp_env_free(DfpEnv *e) {
+    if (e->ma) mm_free(e->ma);
+    if (e->snap) mm_free(e->snap);
+    if (e->ia) mm_free(e->ia);
+    if (e->ic) mm_free(e->ic);
+}
+
+static void dfp_prep_mem(DfpEnv *e) {
+    mm_fill(e->ma, (long)e->memlimit, 0, (long)e->memlimit);
+    if (e->data_len > 0ULL) {
+        mm_copy(e->ma, (long)e->memlimit, e->slice + e->data_off, (long)e->data_len);
+    }
+}
+
+static int dfp_call_both(DfpEnv *e, int op, long long a1,
+                         const unsigned char *in_ptr, long in_len,
+                         unsigned char *out_ptr, long out_cap,
+                         long long *res4, int expect_vm_rc) {
+    unsigned long long aa[12], ac[12], ra[5], rc[5];
+    unsigned long long *blk, *av;
+    long in_off = DFP_HDR_SIZE;
+    long out_off = (in_off + (in_len > 0 ? in_len : 0L) + 7L) & ~7L;
+    long total = (out_off + (out_cap > 0 ? out_cap : 0L) + 7L) & ~7L;
+    long long *hdr;
+    long long rca, rcc;
+    unsigned char *work;
+    int i;
+    if (total > DFP_WORK_CAP) return 0;
+
+    dfp_prep_mem(e);
+    work = e->ma + e->work_off;
+    mm_fill(work, total, 0, total);
+    if (in_ptr && in_len > 0) mm_copy(work + in_off, in_len, in_ptr, in_len);
+    hdr = (long long *)work;
+    hdr[0] = (long long)op;
+    hdr[1] = a1;
+    hdr[8] = in_len > 0 ? (long long)in_off : 0LL;
+    hdr[9] = (long long)in_len;
+    hdr[10] = out_cap > 0 ? (long long)out_off : 0LL;
+    hdr[11] = (long long)out_cap;
+
+    blk = (unsigned long long *)(e->ma + e->argbuf_off);
+    av = (unsigned long long *)(e->ma + e->argv_at);
+    blk[0] = (unsigned long long)work;
+    blk[1] = (unsigned long long)total;
+    av[0] = (unsigned long long)(e->ma + e->argbuf_off + 128ULL);
+    av[1] = (unsigned long long)blk;
+    av[2] = 0ULL;
+
+    mm_copy(e->snap, (long)e->memlimit, e->ma, (long)e->memlimit);
+
+    /* 1. Run ASM */
+    mm_fill(e->ia, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    for (i = 0; i < 5; i++) ra[i] = 0xdeadULL;
+    aa[0] = 4ULL; aa[1] = (unsigned long long)e->slice; aa[2] = e->memlimit;
+    aa[3] = 50000000ULL; aa[4] = 2ULL; aa[5] = (unsigned long long)av;
+    aa[6] = (unsigned long long)ra; aa[7] = (unsigned long long)e->slen;
+    aa[8] = (unsigned long long)g_dfp_asm_disp; aa[9] = (unsigned long long)e->ma;
+    aa[10] = (unsigned long long)e->ia; aa[11] = e->ibm_cap;
+    dfp_call_asm_bind(e->ma, e->memlimit);
+    rca = dfp_call_asm_run(aa);
+    if (rca != (long long)expect_vm_rc || ra[0] != 0ULL || (int)ra[1] != expect_vm_rc) return 0;
+
+    /* Save asm result */
+    if (res4) { res4[0] = hdr[12]; res4[1] = hdr[13]; res4[2] = hdr[14]; res4[3] = hdr[15]; }
+    if (out_ptr && out_cap > 0 && hdr[13] > 0) {
+        long cp = (long)hdr[13];
+        if (cp > out_cap) cp = out_cap;
+        mm_copy(out_ptr, out_cap, work + out_off, cp);
+        if (cp < out_cap) out_ptr[cp] = 0;
+    }
+
+    /* 2. Run Portable CX */
+    mm_copy(e->ma, (long)e->memlimit, e->snap, (long)e->memlimit);
+    mm_fill(e->ic, (long)e->ibm_cap, 0, (long)e->ibm_cap);
+    for (i = 0; i < 5; i++) rc[i] = 0xdeadULL;
+    ac[0] = 4ULL; ac[1] = (unsigned long long)e->slice; ac[2] = e->memlimit;
+    ac[3] = 50000000ULL; ac[4] = 2ULL; ac[5] = (unsigned long long)av;
+    ac[6] = (unsigned long long)rc; ac[7] = (unsigned long long)e->slen;
+    ac[8] = (unsigned long long)(void *)dfp_cx_to_asm_disp; ac[9] = (unsigned long long)e->ma;
+    ac[10] = (unsigned long long)e->ic; ac[11] = e->ibm_cap;
+    dfp_call_asm_bind(e->ma, e->memlimit);
+    rcc = (long long)tape_run_cx(ac);
+    if (rcc != (long long)expect_vm_rc || rc[0] != 0ULL || (int)rc[1] != expect_vm_rc) return 0;
+
+    /* Compare asm vs portable results */
+    if (res4) {
+        if (hdr[12] != res4[0] || hdr[13] != res4[1] ||
+            hdr[14] != res4[2] || hdr[15] != res4[3]) return 0;
+    }
+    if (out_ptr && out_cap > 0 && hdr[13] > 0) {
+        long cp = (long)hdr[13];
+        if (cp > out_cap) cp = out_cap;
+        if (!dfp_bytes_eq(out_ptr, work + out_off, cp)) return 0;
+    }
+    return 1;
+}
+
+int main(void) {
+    char tape_s[600], sl_p[600];
+    unsigned char *slice = 0;
+    int64_t slen = 0;
+    int built = 0;
+    DfpEnv env;
+    unsigned char g_out[65536];
+    unsigned char elf_buf[65536];
+    long elf_len = 0;
+    long long res[4];
+
+    const char *sample_x86 =
+        "# unisacc -S -b lnx/x86_64\n"
+        ".text\n"
+        ".globl add1\n"
+        "add1:\n"
+        "  movq %rdi, %rax\n"
+        "  addq $1, %rax\n"
+        "  ret\n";
+    const char *sample_arm64 = "# unisacc -S -b lnx/arm64\n.text\n";
+    const char *sample_bad = ".text\n  totally_invalid_mnemonic_xyz %rax\n";
+
+    if (dfp_setup_asm_so() != 0) {
+        sy_printf("CHECK_DRIVEFACE_PARITY\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    cx_fmt(tape_s, sizeof tape_s, "%s/driveface_guest.tape", g_dfp_tmp_dir);
+    cx_fmt(sl_p, sizeof sl_p, "%s/driveface_guest.tapeslice", g_dfp_tmp_dir);
+    {
+        char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                        "exec/tape/guests/driveface_guest.cx", "-o", tape_s, 0};
+        char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                        tape_s, "-o", sl_p, 0};
+        char *co = 0; size_t cn = 0;
+        int rc1 = cx_runv_timeout(av_c, 30, &co, &cn);
+        if (co) { mm_free(co); co = 0; cn = 0; }
+        if (rc1 == 0) {
+            int rc2 = cx_runv_timeout(av_p, 30, &co, &cn);
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            if (rc2 == 0 && sy_read_file(sl_p, &slice, &slen, 4 << 20) == 0 && slice) built = 1;
+        }
+    }
+    dfp_ck(built, "build-tapeslice");
+    if (!built) {
+        sy_printf("CHECK_DRIVEFACE_PARITY\tpassed=%d\tfailed=%d\n", g_dfp_pass, g_dfp_fail);
+        return 1;
+    }
+
+    if (!dfp_env_init(&env, slice, slen)) {
+        mm_free(slice);
+        sy_printf("CHECK_DRIVEFACE_PARITY\tpassed=%d\tfailed=%d\n", g_dfp_pass, g_dfp_fail + 1);
+        return 1;
+    }
+
+    /* 1. header_arch x86_64 */
+    {
+        int n_arch = at_header_arch((char *)sample_x86, (us_i64)dfp_slen(sample_x86));
+        int ok = dfp_call_both(&env, DFP_OP_HEADER_ARCH, 0,
+                               (const unsigned char *)sample_x86, (long)dfp_slen(sample_x86),
+                               0, 0, res, 0) && ((int)res[0] == n_arch);
+        dfp_ck(ok, "op1-header-arch-x86");
+    }
+
+    /* 2. header_arch arm64 */
+    {
+        int n_arch = at_header_arch((char *)sample_arm64, (us_i64)dfp_slen(sample_arm64));
+        int ok = dfp_call_both(&env, DFP_OP_HEADER_ARCH, 0,
+                               (const unsigned char *)sample_arm64, (long)dfp_slen(sample_arm64),
+                               0, 0, res, 0) && ((int)res[0] == n_arch);
+        dfp_ck(ok, "op1-header-arch-arm64");
+    }
+
+    /* 3. asm x86_64 byte-for-byte parity */
+    {
+        int n_rc;
+        g_nat_len = 0; g_nat_ovf = 0;
+        (void)at_bind(dfp_nat_emit);
+        n_rc = at_asm((char *)sample_x86, (us_i64)dfp_slen(sample_x86), 0);
+        int ok = (n_rc == 0 && !g_nat_ovf && g_nat_len > 0) &&
+                 dfp_call_both(&env, DFP_OP_ASM, 0,
+                               (const unsigned char *)sample_x86, (long)dfp_slen(sample_x86),
+                               g_out, 65536L, res, 0) &&
+                 (res[0] == 0LL) && (res[1] == (long long)g_nat_len) &&
+                 dfp_bytes_eq(g_out, g_nat_out, g_nat_len);
+        if (ok) {
+            mm_copy(elf_buf, 65536L, g_out, g_nat_len);
+            elf_len = g_nat_len;
+        }
+        dfp_ck(ok, "op2-asm-x86");
+    }
+
+    /* 4. asm error parity */
+    {
+        int n_rc, n_line;
+        const char *n_err;
+        g_nat_len = 0; g_nat_ovf = 0;
+        (void)at_bind(dfp_nat_emit);
+        n_rc = at_asm((char *)sample_bad, (us_i64)dfp_slen(sample_bad), 0);
+        n_line = at_line();
+        n_err = at_error();
+        g_out[0] = 0;
+        int ok = (n_rc != 0) &&
+                 dfp_call_both(&env, DFP_OP_ASM, 0,
+                               (const unsigned char *)sample_bad, (long)dfp_slen(sample_bad),
+                               g_out, 256L, res, 0) &&
+                 (res[0] == 1LL) && ((int)res[2] == n_line) &&
+                 ((long)res[1] == (long)dfp_slen(n_err)) &&
+                 dfp_bytes_eq(g_out, (const unsigned char *)n_err, (long)res[1]);
+        dfp_ck(ok, "op2-asm-err");
+    }
+
+    /* 5. dis x86_64 byte-for-byte parity */
+    {
+        int n_rc;
+        g_nat_len = 0; g_nat_ovf = 0;
+        (void)at_bind(dfp_nat_emit);
+        n_rc = at_dis((char *)elf_buf, (us_i64)elf_len);
+        int ok = (elf_len > 0 && n_rc == 0 && !g_nat_ovf && g_nat_len > 0) &&
+                 dfp_call_both(&env, DFP_OP_DIS, 0, elf_buf, elf_len,
+                               g_out, 65536L, res, 0) &&
+                 (res[0] == 0LL) && (res[1] == (long long)g_nat_len) &&
+                 dfp_bytes_eq(g_out, g_nat_out, g_nat_len);
+        dfp_ck(ok, "op3-dis-x86");
+    }
+
+    /* 6. nm x86_64 byte-for-byte parity */
+    {
+        int n_rc;
+        g_nat_len = 0; g_nat_ovf = 0;
+        (void)at_bind(dfp_nat_emit);
+        n_rc = at_nm((char *)elf_buf, (us_i64)elf_len);
+        int ok = (elf_len > 0 && n_rc == 0 && !g_nat_ovf && g_nat_len > 0) &&
+                 dfp_call_both(&env, DFP_OP_NM, 0, elf_buf, elf_len,
+                               g_out, 65536L, res, 0) &&
+                 (res[0] == 0LL) && (res[1] == (long long)g_nat_len) &&
+                 dfp_bytes_eq(g_out, g_nat_out, g_nat_len);
+        dfp_ck(ok, "op4-nm-x86");
+    }
+
+    /* 7. ar_op ok & bad */
+    {
+        char why[128];
+        int n_rc = cxr_operation("rcs", why, 128);
+        int ok1 = dfp_call_both(&env, DFP_OP_AR_OP, 0, (const unsigned char *)"rcs", 4L,
+                                g_out, 128L, res, 0) && ((int)res[0] == n_rc);
+        int n_rc2 = cxr_operation("z", why, 128);
+        int ok2 = dfp_call_both(&env, DFP_OP_AR_OP, 0, (const unsigned char *)"z", 2L,
+                                g_out, 128L, res, 0) && ((int)res[0] == n_rc2) &&
+                  ((long)res[1] == (long)dfp_slen(why)) &&
+                  dfp_bytes_eq(g_out, (const unsigned char *)why, (long)res[1]);
+        dfp_ck(ok1 && ok2, "op5-ar-op");
+    }
+
+    /* 8. ar_append + ar_member parity */
+    {
+        unsigned char n_ar[4096], g_ar[4096], req[512];
+        char why[128], n_nm[256];
+        long n_next = 0, n_ml = 0;
+        char *n_m = 0;
+        const char *mname = "hello.o";
+        const char *mpay = "OBJDATA12345";
+        long nlen = (long)dfp_slen(mname);
+        long plen = (long)dfp_slen(mpay);
+        int n_rc, m_rc;
+
+        mm_copy(n_ar, 4096L, "!<arch>\n", 8L);
+        mm_copy(g_ar, 4096L, "!<arch>\n", 8L);
+        n_rc = cxr_append((char *)n_ar, 4096L, 8L, mname, mpay, plen, &n_next, why, 128);
+
+        req[0] = (unsigned char)(nlen & 255);
+        req[1] = (unsigned char)((nlen >> 8) & 255);
+        req[2] = (unsigned char)((nlen >> 16) & 255);
+        req[3] = (unsigned char)((nlen >> 24) & 255);
+        mm_copy(req + 4L, nlen + 1L, mname, nlen + 1L);
+        mm_copy(req + 4L + nlen + 1L, plen, mpay, plen);
+
+        int ok_app = (n_rc == 0) &&
+                     dfp_call_both(&env, DFP_OP_AR_APPEND, 0, req, 4L + nlen + 1L + plen,
+                                   g_ar + 8L, 4088L, res, 0) &&
+                     (res[0] == 0LL) && (8L + (long)res[1] == n_next) &&
+                     dfp_bytes_eq(g_ar, n_ar, n_next);
+        dfp_ck(ok_app, "op6-ar-append");
+
+        m_rc = cxr_member((char *)n_ar, n_next, 0, n_nm, 256, &n_m, &n_ml, why, 128);
+        int ok_mem = (m_rc == 0) &&
+                     dfp_call_both(&env, DFP_OP_AR_MEMBER, 0, n_ar, n_next,
+                                   g_out, 256L, res, 0) &&
+                     (res[0] == 0LL) &&
+                     ((long)res[1] == (long)dfp_slen(n_nm)) &&
+                     dfp_bytes_eq(g_out, (const unsigned char *)n_nm, (long)res[1]) &&
+                     ((long)res[2] == (long)(n_m - (char *)n_ar)) &&
+                     ((long)res[3] == n_ml);
+        dfp_ck(ok_mem, "op7-ar-member");
+    }
+
+    /* 9. malformed op -> DFAC_BAD_REQUEST */
+    {
+        int ok = dfp_call_both(&env, 99, 0, 0, 0, 0, 0, 0, DFP_BAD_REQUEST);
+        dfp_ck(ok, "bad-request");
+    }
+
+    dfp_env_free(&env);
+    mm_free(slice);
+    sy_printf("CHECK_DRIVEFACE_PARITY\tpassed=%d\tfailed=%d\n", g_dfp_pass, g_dfp_fail);
+    return g_dfp_fail == 0 ? 0 : 1;
+}

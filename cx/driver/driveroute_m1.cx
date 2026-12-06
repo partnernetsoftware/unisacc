@@ -1,0 +1,590 @@
+#pragma cx module driveroute_m1
+#pragma cx use driver.stream_s1_m1
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+
+/* Authoritative S3 embedded-tape host wrapper for driveroute (src/driveroute.cx).
+ * Single-TU slim glue: zero native fallback, zero host raw pointers, zero raw libc.
+ * Uses contiguous in/out value buffer with ABI tag "DRVT1". */
+
+extern int sy_open_read(const char *path);
+extern long sy_reg_size(int fd);
+extern int sy_read_full(int fd, void *buf, long n);
+extern int sy_write_all(int fd, const void *buf, long n);
+extern int sy_close(int fd);
+extern const char *sy_env(const char *name);
+extern int hf_phase_b(void);
+extern const char *dv_fwd_label(void);
+extern int dv_fwd_publish(const char *text, int n);
+extern int dv_fwd_stop(int pr, int phase_b, void (*arm)(int));
+extern int st_span(const char *route, const char *tgt, const char *src, int cx,
+                   int kind, const char *first, const char *last,
+                   unsigned char *in, long inn, unsigned char **out, long *outn,
+                   char *why, int cap);
+
+enum {
+    DRVM1_HDR_SIZE = 128,
+    DRVM1_OP_PARSE_SIDE = 1,
+    DRVM1_OP_ROUTE = 2,
+    DRVM1_OP_UU_ROLE = 3,
+    DRVM1_OP_FWM_MERGE = 4,
+    DRVM1_STUB_BYTES = 131072
+};
+
+typedef struct {
+    int name_off;
+    int name_len;
+    int variadic;
+    int n_args;
+    int ret_isvoid;
+    int ret_kind;
+    int ret_width;
+    int ret_uns;
+    int arg_kind[32];
+    int arg_width[32];
+    int arg_uns[32];
+} DrvtSigRec;
+
+static TapeUnitState driveroute_m1_unit;
+static TapeUnitSpec driveroute_m1_sp;
+static int driveroute_m1_sp_ok;
+
+static const char *dv_fw_tgt;
+static char dv_fw_why[128];
+static unsigned char dv_funit_one = 1;
+static int dv_fwd_again;
+static int dv_fwd_quiet;
+static const char *const *dv_undef_srcv;
+static int dv_undef_nsrc;
+
+static const TapeUnitSpec *driveroute_m1_spec(void) {
+    if (!driveroute_m1_sp_ok) {
+        int sr = tape_unit_spec_for_self("driveroute", &driveroute_m1_sp);
+        if (sr != 0) {
+            tape_unit_refuse("DRIVEROUTE_M1_REFUSE",
+                             sr == -2 ? "unit-driveroute-not-s3" : "unit-driveroute-missing", sr);
+            return 0;
+        }
+        driveroute_m1_sp_ok = 1;
+    }
+    return &driveroute_m1_sp;
+}
+
+static long drvm1_len(const char *s, long cap) {
+    long n = 0;
+    if (!s) return 0;
+    while (n < cap && s[n]) n++;
+    return n;
+}
+
+static void dv_setwhy(char *why, int cap, const char *s) {
+    long n;
+    if (!why || cap <= 0) return;
+    if (!s) { why[0] = 0; return; }
+    n = drvm1_len(s, (long)cap - 1);
+    if (n > 0) mm_copy(why, (long)cap, s, n);
+    why[n] = 0;
+}
+
+static void drvm1_eputs(const char *s, long n) {
+    if (s && n > 0) (void)sy_write_all(2, s, n);
+}
+
+static void drvm1_say_undef(const char *nm, int nl) {
+    static const char pre[] = "unisacc: error: undefined function '";
+    static const char suf[] = "'\n";
+    if (dv_fwd_quiet) return;
+    drvm1_eputs(pre, (long)(sizeof pre - 1));
+    drvm1_eputs(nm, (long)nl);
+    drvm1_eputs(suf, (long)(sizeof suf - 1));
+}
+
+static void drvm1_say_link_undef(const char *nm, int nl) {
+    static const char pre[] = "link: undefined reference to ";
+    static const char nlch[] = "\n";
+    drvm1_eputs(pre, (long)(sizeof pre - 1));
+    drvm1_eputs(nm, (long)nl);
+    drvm1_eputs(nlch, 1);
+}
+
+static int drvm1_call(long op, long long a1, long long a2, long long a3, long long a4,
+                      const unsigned char *in_ptr, long in_len,
+                      unsigned char *out_ptr, long out_cap,
+                      long long *res4, long long *ext3) {
+    const TapeUnitSpec *sp = driveroute_m1_spec();
+    long in_off = DRVM1_HDR_SIZE;
+    long out_off = in_off + ((in_len + 7L) & ~7L);
+    long total = out_off + (out_cap > 0 ? out_cap : 8L);
+    unsigned char *buf;
+    long long *hdr;
+    long rc;
+    if (!sp) return -1;
+    buf = (unsigned char *)mm_alloc(total);
+    if (!buf) return -1;
+    hdr = (long long *)buf;
+    { int zi; for (zi = 0; zi < 16; zi++) hdr[zi] = 0; }
+    if (in_ptr && in_len > 0) mm_copy(buf + in_off, total - in_off, in_ptr, in_len);
+    hdr[0] = (long long)op;
+    hdr[1] = a1;
+    hdr[2] = a2;
+    hdr[3] = a3;
+    hdr[4] = a4;
+    hdr[8] = (long long)in_off;
+    hdr[9] = (long long)in_len;
+    hdr[10] = (long long)out_off;
+    hdr[11] = (long long)out_cap;
+    rc = tape_unit_call_bytes_inout(&driveroute_m1_unit, sp, buf, total);
+    if (rc != 0L) { mm_free(buf); return -2; }
+    if (ext3) { ext3[0] = hdr[4]; ext3[1] = hdr[5]; ext3[2] = hdr[6]; }
+    if (res4) { res4[0] = hdr[12]; res4[1] = hdr[13]; res4[2] = hdr[14]; res4[3] = hdr[15]; }
+    if (out_ptr && out_cap > 0 && hdr[13] > 0) {
+        long cp = (long)hdr[13];
+        if (cp > out_cap) cp = out_cap;
+        mm_copy(out_ptr, out_cap, buf + out_off, cp);
+        if (cp < out_cap) out_ptr[cp] = 0;
+    }
+    mm_free(buf);
+    return 0;
+}
+
+int dv_fwd_replay(void) {
+    return dv_fwd_again || hf_phase_b();
+}
+
+static int dv_fw_replay(void) {
+    const char *e = sy_env("UNISACC_FWD_REPLAY");
+    return (e && e[0]) ? 1 : 0;
+}
+
+static int dv_image_route(const char *route, char *dst, int cap) {
+    long long res[4];
+    long rlen = drvm1_len(route, 4096);
+    if (!route || !dst || cap < 8) return 1;
+    if (drvm1_call(DRVM1_OP_ROUTE, 0, 0, 0, 0, (const unsigned char *)route, rlen,
+                   (unsigned char *)dst, (long)cap, res, 0) != 0) return 1;
+    return res[0] != 0 ? 1 : 0;
+}
+
+static int dv_fwi_route(const char *tgt, int level, char *dst, int cap) {
+    long long res[4];
+    long tlen = drvm1_len(tgt, 256);
+    if (!tgt || !dst || cap < 8) return 1;
+    if (drvm1_call(DRVM1_OP_ROUTE, 1, (long long)level, 0, 0, (const unsigned char *)tgt, tlen,
+                   (unsigned char *)dst, (long)cap, res, 0) != 0) return 1;
+    return res[0] != 0 ? 1 : 0;
+}
+
+static int dv_uu_role(const char *text, long tn, const char *nm, int nl) {
+    long long res[4];
+    unsigned char *in_b;
+    long tot;
+    if (!text || tn <= 0 || !nm || nl <= 0 || nl > 1024) return 0;
+    tot = (long)nl + tn;
+    in_b = (unsigned char *)mm_alloc(tot);
+    if (!in_b) return 0;
+    mm_copy(in_b, tot, nm, (long)nl);
+    mm_copy(in_b + nl, tot - nl, text, tn);
+    if (drvm1_call(DRVM1_OP_UU_ROLE, (long long)nl, 0, 0, 0, in_b, tot, 0, 0, res, 0) != 0) {
+        mm_free(in_b);
+        return 0;
+    }
+    mm_free(in_b);
+    return (int)res[0];
+}
+
+static int dv_user_undef_check(const char *src, const char *const *srcv, int nsrc,
+                               const unsigned char *e3, const DrvtSigRec *recs, long cnt,
+                               char *why, int cap) {
+    char **texts = 0;
+    long *szs = 0;
+    int nt = (srcv && nsrc >= 1) ? nsrc : 1;
+    int j;
+    long r;
+    texts = (char **)mm_alloc((long)nt * (long)sizeof(char *));
+    szs = (long *)mm_alloc((long)nt * (long)sizeof(long));
+    if (!texts || !szs) {
+        if (texts) mm_free(texts);
+        if (szs) mm_free(szs);
+        return 0;
+    }
+    for (j = 0; j < nt; j++) { texts[j] = 0; szs[j] = 0; }
+    for (j = 0; j < nt; j++) {
+        const char *s = (srcv && nsrc >= 1) ? srcv[j] : src;
+        int fd;
+        long k;
+        if (!s || !s[0] || (s[0] == '-' && s[1] == 0)) continue;
+        fd = sy_open_read(s);
+        if (fd < 0) continue;
+        k = sy_reg_size(fd);
+        if (k < 0 || k > 1048576L) { (void)sy_close(fd); continue; }
+        texts[j] = (char *)mm_alloc(k + 1L);
+        if (!texts[j]) { (void)sy_close(fd); continue; }
+        if (k > 0 && sy_read_full(fd, texts[j], k)) {
+            mm_free(texts[j]); texts[j] = 0; (void)sy_close(fd); continue;
+        }
+        (void)sy_close(fd);
+        texts[j][k] = 0;
+        szs[j] = k;
+    }
+    for (r = 0; r < cnt; r++) {
+        const char *nm = (const char *)(e3 + recs[r].name_off);
+        int nl = recs[r].name_len;
+        int defined = 0, proto = 0;
+        if (nl > 0 && nl <= 1024) {
+            for (j = 0; j < nt; j++) {
+                if (texts[j] && szs[j] > 0) {
+                    int role = dv_uu_role(texts[j], szs[j], nm, nl);
+                    if (role == 2) { defined = 1; break; }
+                    if (role == 1) proto = 1;
+                }
+            }
+            if (!defined && proto) {
+                drvm1_say_link_undef(nm, nl);
+                if (why && cap > 0) why[0] = 0;
+                for (j = 0; j < nt; j++) if (texts[j]) mm_free(texts[j]);
+                mm_free(texts); mm_free(szs);
+                return 1;
+            }
+        }
+    }
+    for (j = 0; j < nt; j++) if (texts[j]) mm_free(texts[j]);
+    mm_free(texts); mm_free(szs);
+    return 0;
+}
+
+static int dv_emit_recs(const unsigned char *e3, const DrvtSigRec *recs, long cnt,
+                        unsigned long long ccwc, const char *tgt, char *why, int cap) {
+    long r;
+    void fwd_reset(void);
+    void fwd_set_ccw(int);
+    void fwd_set_target(const char *);
+    int fwd_count(void);
+    int fwd_emit_libs(void);
+    int fwd_refused(char *, int);
+    int fwd_emit(char *, int, int, int *, int *, int *, int, int, int, int);
+    int fwd_emit_var(char *, int, int, int *, int *, int *, int, int, int, int);
+    int fwd_pclear(void);
+    fwd_reset();
+    fwd_set_ccw(ccwc > 0);
+    fwd_set_target(tgt);
+    for (r = 0; r < cnt; r++) {
+        const DrvtSigRec *rec = &recs[r];
+        char *nm = (char *)(e3 + rec->name_off);
+        int kk[33], ww[33], uu[33], k, emitted;
+        for (k = 0; k < rec->n_args && k < 32; k++) {
+            kk[k] = rec->arg_kind[k];
+            ww[k] = rec->arg_width[k];
+            uu[k] = rec->arg_uns[k];
+        }
+        if (rec->variadic)
+            emitted = fwd_emit_var(nm, rec->name_len, rec->n_args, kk, ww, uu,
+                                   rec->ret_isvoid, rec->ret_kind, rec->ret_width, rec->ret_uns);
+        else
+            emitted = fwd_emit(nm, rec->name_len, rec->n_args, kk, ww, uu,
+                               rec->ret_isvoid, rec->ret_kind, rec->ret_width, rec->ret_uns);
+        fwd_pclear();
+        if (!emitted) {
+            drvm1_say_undef(nm, rec->name_len);
+            dv_setwhy(why, cap, "undefined function");
+            return 1;
+        }
+    }
+    if (fwd_count() > 0) fwd_emit_libs();
+    return fwd_refused(why, cap);
+}
+
+int dv_fwd_text(const unsigned char *e3, long e3n, const char *tgt, const char **txt, long *tn) {
+    char why[128];
+    long long res[4], ext[3];
+    DrvtSigRec *recs;
+    long rec_cap = 512L * (long)sizeof(DrvtSigRec);
+    char *fwd_text(void);
+    int fwd_count(void);
+    *txt = 0; *tn = 0;
+    if (!e3 || e3n <= 0) return 1;
+    recs = (DrvtSigRec *)mm_alloc(rec_cap);
+    if (!recs) return 1;
+    dv_fwd_quiet = 1;
+    if (drvm1_call(DRVM1_OP_PARSE_SIDE, 0, 0, 0, 0, e3, e3n,
+                   (unsigned char *)recs, rec_cap, res, ext) != 0 ||
+        res[0] != 0 || res[3] <= 0 ||
+        dv_emit_recs(e3, recs, (long)res[3], (unsigned long long)ext[1], tgt, why, 128) != 0 ||
+        (*tn = (long)fwd_count()) <= 0) {
+        dv_fwd_quiet = 0;
+        mm_free(recs);
+        return 1;
+    }
+    dv_fwd_quiet = 0;
+    mm_free(recs);
+    *txt = fwd_text();
+    return 0;
+}
+
+static int dv_fw_take_buf(const char *route, const char *first, const char *last,
+                          unsigned char **bufp, long *lenp, const char *src) {
+    unsigned char *in = *bufp;
+    long inn = *lenp;
+    unsigned char *out = 0;
+    long outn = 0;
+    int pr;
+    *bufp = 0; *lenp = 0;
+    dv_fw_why[0] = 0;
+    pr = st_span(route, dv_fw_tgt, src, 0, 0, first, last, in, inn, &out, &outn, dv_fw_why, 128);
+    if (pr) return 1;
+    if (outn < 0 || outn > 2147483647L) {
+        mm_free(out);
+        dv_setwhy(dv_fw_why, 128, "model too large");
+        return 1;
+    }
+    *bufp = out;
+    *lenp = outn;
+    return 0;
+}
+
+static int dv_fwd_merge_m1(const char *route, const char *tgt, const char *src, int cx,
+                           int level, int nsrc, unsigned char *tape, long tapen,
+                           const unsigned char *e3, const DrvtSigRec *recs, long cnt,
+                           unsigned char **out, long *outn, char *why, int cap) {
+    static const char dummy[] = "\nint main(void){return 0;}\n";
+    int st_attr_exchange(unsigned char **, long *, long *);
+    int st_extra_put(const char *, int, const unsigned char *, int);
+    int st_extra_pop(void);
+    int fwd_count(void);
+    char *fwd_text(void);
+    int fwd_overflowed(void);
+    unsigned char *hold = 0;
+    long hn = 0, hc = 0;
+    int fast = 0;
+    unsigned char *merged_b = 0;
+    long merged_n = 0;
+    const char *cont = level ? "e4" : "prune";
+
+    dv_fw_tgt = tgt;
+    dv_fw_why[0] = 0;
+    if (st_attr_exchange(&hold, &hn, &hc)) {
+        mm_free(tape);
+        dv_setwhy(why, cap, "cli");
+        return 1;
+    }
+    if (!dv_fw_replay() && cnt > 0 && cnt <= 512) {
+        int fc = fwd_count();
+        char *ft = fwd_text();
+        char froute[96];
+        if (fc > 0 && fc <= DRVM1_STUB_BYTES && ft && dv_fwi_route(tgt, level, froute, 96) == 0) {
+            long dlen = (long)(sizeof dummy - 1);
+            long ulen = (long)fc + dlen;
+            unsigned char *ubuf = (unsigned char *)mm_alloc(ulen + 1L);
+            if (ubuf) {
+                int rc;
+                mm_copy(ubuf, ulen + 1L, ft, (long)fc);
+                mm_copy(ubuf + fc, dlen + 1L, dummy, dlen);
+                ubuf[ulen] = 0;
+                rc = dv_fw_take_buf(froute, 0, "e1", &ubuf, &ulen, dv_fwd_label());
+                if (!rc) {
+                    if (st_extra_put("\0cli/funit", (int)(sizeof "\0cli/funit" - 1), &dv_funit_one, 1)) {
+                        rc = 1;
+                    } else {
+                        rc = dv_fw_take_buf(froute, "e3", "e3", &ubuf, &ulen, dv_fwd_label());
+                        if (st_extra_pop()) rc = 1;
+                    }
+                }
+                if (rc) {
+                    if (ubuf) mm_free(ubuf);
+                    fast = -1;
+                } else {
+                    long exp_bytes = 0, r;
+                    for (r = 0; r < cnt; r++) exp_bytes += 4L + (long)recs[r].name_len;
+                    {
+                        long in_tot = tapen + ulen + exp_bytes;
+                        long out_cap = tapen + ulen + 65536L;
+                        unsigned char *in_b = (unsigned char *)mm_alloc(in_tot);
+                        unsigned char *out_b = (unsigned char *)mm_alloc(out_cap);
+                        if (in_b && out_b) {
+                            long at = tapen + ulen;
+                            long long res[4];
+                            mm_copy(in_b, in_tot, tape, tapen);
+                            mm_copy(in_b + tapen, in_tot - tapen, ubuf, ulen);
+                            for (r = 0; r < cnt; r++) {
+                                unsigned int nl = (unsigned int)recs[r].name_len;
+                                in_b[at] = (unsigned char)(nl & 255U);
+                                in_b[at + 1] = (unsigned char)((nl >> 8) & 255U);
+                                in_b[at + 2] = (unsigned char)((nl >> 16) & 255U);
+                                in_b[at + 3] = (unsigned char)((nl >> 24) & 255U);
+                                at += 4;
+                                mm_copy(in_b + at, in_tot - at, e3 + recs[r].name_off, (long)nl);
+                                at += (long)nl;
+                            }
+                            if (drvm1_call(DRVM1_OP_FWM_MERGE, (long long)nsrc, (long long)tapen,
+                                           (long long)ulen, (long long)cnt,
+                                           in_b, in_tot, out_b, out_cap, res, 0) == 0 && res[0] == 1) {
+                                merged_b = out_b;
+                                merged_n = (long)res[1];
+                                out_b = 0;
+                                fast = 1;
+                            }
+                        }
+                        if (in_b) mm_free(in_b);
+                        if (out_b) mm_free(out_b);
+                    }
+                    if (ubuf) mm_free(ubuf);
+                }
+            }
+        }
+    }
+    st_attr_exchange(&hold, &hn, &hc);
+    if (hold) mm_free(hold);
+    mm_free(tape);
+    if (fast > 0)
+        return st_span(route, tgt, src, cx, 0, cont, 0, merged_b, merged_n, out, outn, why, cap);
+    if (merged_b) mm_free(merged_b);
+    if (fast < 0) {
+        dv_setwhy(why, cap, dv_fw_why[0] ? dv_fw_why : "forwarding stub");
+        return 1;
+    }
+    {
+        char *text = fwd_text();
+        int n = fwd_overflowed() ? 0 : fwd_count();
+        if (!text || n <= 0) {
+            dv_setwhy(why, cap, "forwarding stub");
+            return 1;
+        }
+        if (!hf_phase_b() && dv_fwd_publish(text, n)) {
+            dv_setwhy(why, cap, "forwarding stub: cannot publish source or phase receipt");
+            return 1;
+        }
+        dv_fwd_again = 1;
+        return 0;
+    }
+}
+
+int dv_run_lower(const char *route, const char *tgt, const char *src, int cx,
+                 int level, int nsrc, unsigned char *in, long inn,
+                 unsigned char **out, long *outn, char *why, int cap, int *execf, int refuse_user);
+
+int dv_run_lower_n(const char *route, const char *tgt, const char *src, int cx,
+                   int level, int nsrc, const char *const *srcv, unsigned char *in, long inn,
+                   unsigned char **out, long *outn, char *why, int cap, int *execf, int refuse_user) {
+    const char *const *keepv = dv_undef_srcv;
+    int keepn = dv_undef_nsrc, r;
+    dv_undef_srcv = srcv;
+    dv_undef_nsrc = nsrc;
+    r = dv_run_lower(route, tgt, src, cx, level, nsrc, in, inn, out, outn, why, cap, execf, refuse_user);
+    dv_undef_srcv = keepv;
+    dv_undef_nsrc = keepn;
+    return r;
+}
+
+int dv_run_lower(const char *route, const char *tgt, const char *src, int cx,
+                 int level, int nsrc, unsigned char *in, long inn,
+                 unsigned char **out, long *outn, char *why, int cap, int *execf, int refuse_user) {
+    unsigned char *e3 = 0, *tape = 0;
+    long e3n = 0;
+    int pr, e3hit = 0;
+    const char *cont;
+    char img[96];
+    long long res[4], ext[3];
+    DrvtSigRec *recs = 0;
+    long rec_cap = 512L * (long)sizeof(DrvtSigRec);
+    long tl, cnt, tape_off;
+    unsigned long long ccwc;
+    int st_extra_put(const char *, int, const unsigned char *, int);
+    int st_extra_pop(void);
+    int rc_lookup_e3(unsigned char **, long *);
+    int rc_store_e3(const unsigned char *, long);
+    void hs_free(void *);
+    if (hf_phase_b()) return 0;
+    dv_fwd_again = 0;
+    if (execf) *execf = 0;
+    if (!out || !outn) {
+        if (in) mm_free(in);
+        return 4;
+    }
+    *out = 0;
+    *outn = 0;
+    if (st_extra_put("\0cli/run-forward", (int)(sizeof "\0cli/run-forward" - 1), &dv_funit_one, 1)) {
+        if (in) mm_free(in);
+        dv_setwhy(why, cap, "cli");
+        return 1;
+    }
+    if (nsrc != 1 && rc_lookup_e3(&e3, &e3n) == 1) {
+        hs_free(in);
+        pr = 0;
+        e3hit = 1;
+    } else {
+        pr = st_span(route, tgt, src, cx, 0, 0, "e3", in, inn, &e3, &e3n, why, cap);
+    }
+    st_extra_pop();
+    if (pr) return pr;
+    recs = (DrvtSigRec *)mm_alloc(rec_cap);
+    if (!recs) {
+        mm_free(e3);
+        dv_setwhy(why, cap, "out of memory");
+        return 1;
+    }
+    if (drvm1_call(DRVM1_OP_PARSE_SIDE, 0, 0, 0, 0, e3, e3n,
+                   (unsigned char *)recs, rec_cap, res, ext) != 0) {
+        mm_free(recs); mm_free(e3);
+        dv_setwhy(why, cap, "forwarding side-car malformed");
+        return 1;
+    }
+    if (res[0] == 1) {
+        mm_free(recs); mm_free(e3);
+        dv_setwhy(why, cap, "forwarding side-car missing");
+        return 1;
+    }
+    if (res[0] == 2 || res[0] == 4) {
+        mm_free(recs); mm_free(e3);
+        dv_setwhy(why, cap, "forwarding side-car malformed");
+        return 1;
+    }
+    if (res[0] == 3) {
+        drvm1_say_undef((const char *)(e3 + res[2]), (int)res[3]);
+        mm_free(recs); mm_free(e3);
+        dv_setwhy(why, cap, "undefined function");
+        return 1;
+    }
+    tape_off = (long)ext[0];
+    ccwc = (unsigned long long)ext[1];
+    tl = (long)res[2];
+    cnt = (long)res[3];
+    tape = (unsigned char *)mm_alloc(tl + 1L);
+    if (!tape) {
+        mm_free(recs); mm_free(e3);
+        dv_setwhy(why, cap, "out of memory");
+        return 1;
+    }
+    if (tl > 0) mm_copy(tape, tl + 1L, e3 + tape_off, tl);
+    tape[tl] = 0;
+    cont = level ? "e4" : "prune";
+    if (cnt == 0) {
+        if (!e3hit) (void)rc_store_e3(e3, e3n);
+        hs_free(e3);
+        mm_free(recs);
+        if (dv_image_route(route, img, 96)) {
+            hs_free(tape);
+            dv_setwhy(why, cap, "image route");
+            return 1;
+        }
+        if (st_extra_pop() == 0) (void)st_extra_pop();
+        pr = st_span(img, tgt, src, cx, 0, cont, 0, tape, tl, out, outn, why, cap);
+        if (!pr && execf) *execf = 1;
+        return pr;
+    }
+    if (dv_image_route(route, img, 96)) {
+        mm_free(tape); mm_free(recs); mm_free(e3);
+        dv_setwhy(why, cap, "image route");
+        return 1;
+    }
+    if (st_extra_pop() == 0) (void)st_extra_pop();
+    if ((refuse_user && dv_user_undef_check(src, dv_undef_srcv, dv_undef_nsrc, e3, recs, cnt, why, cap)) ||
+        dv_emit_recs(e3, recs, cnt, ccwc, tgt, why, cap)) {
+        mm_free(tape); mm_free(recs); mm_free(e3);
+        return 1;
+    }
+    pr = dv_fwd_merge_m1(img, tgt, src, cx, level, nsrc, tape, tl, e3, recs, cnt, out, outn, why, cap);
+    mm_free(recs);
+    mm_free(e3);
+    if (dv_fwd_again) { void hs_phase_arm(int); return dv_fwd_stop(pr, hf_phase_b(), hs_phase_arm); }
+    if (!pr && execf) *execf = 1;
+    return pr;
+}
