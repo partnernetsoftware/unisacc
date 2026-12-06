@@ -335,6 +335,101 @@ static unsigned long long te_ret_pc[4096];
 static unsigned long long te_ret_sp[4096];
 static int te_busy;
 
+static const unsigned int te_sha256_k[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+    0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+    0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+    0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+    0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+    0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+    0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+    0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+    0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+static unsigned int te_rotr32(unsigned int x, unsigned int n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void te_sha256_block(unsigned int h[8], const unsigned char blk[64]) {
+    unsigned int w[64];
+    unsigned int a, b, c, d, e, f, g, hh, s0, s1, ch, maj, t1, t2;
+    int i;
+    for (i = 0; i < 16; i++) {
+        w[i] = ((unsigned int)blk[i * 4] << 24)
+             | ((unsigned int)blk[i * 4 + 1] << 16)
+             | ((unsigned int)blk[i * 4 + 2] << 8)
+             | ((unsigned int)blk[i * 4 + 3]);
+    }
+    for (i = 16; i < 64; i++) {
+        s0 = te_rotr32(w[i - 15], 7U) ^ te_rotr32(w[i - 15], 18U) ^ (w[i - 15] >> 3);
+        s1 = te_rotr32(w[i - 2], 17U) ^ te_rotr32(w[i - 2], 19U) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    a = h[0]; b = h[1]; c = h[2]; d = h[3];
+    e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+    for (i = 0; i < 64; i++) {
+        s1 = te_rotr32(e, 6U) ^ te_rotr32(e, 11U) ^ te_rotr32(e, 25U);
+        ch = (e & f) ^ ((~e) & g);
+        t1 = hh + s1 + ch + te_sha256_k[i] + w[i];
+        s0 = te_rotr32(a, 2U) ^ te_rotr32(a, 13U) ^ te_rotr32(a, 22U);
+        maj = (a & b) ^ (a & c) ^ (b & c);
+        t2 = s0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+static void te_sha256_hex(const unsigned char *p, unsigned long long n, char *hex) {
+    static const char hx[] = "0123456789abcdef";
+    unsigned int h[8];
+    unsigned char blk[64];
+    unsigned long long bits = n * 8ULL;
+    unsigned long long off = 0ULL;
+    unsigned int i, rem;
+
+    h[0] = 0x6a09e667U; h[1] = 0xbb67ae85U; h[2] = 0x3c6ef372U; h[3] = 0xa54ff53aU;
+    h[4] = 0x510e527fU; h[5] = 0x9b05688cU; h[6] = 0x1f83d9abU; h[7] = 0x5be0cd19U;
+
+    while (n - off >= 64ULL) {
+        te_sha256_block(h, p + off);
+        off += 64ULL;
+    }
+    rem = (unsigned int)(n - off);
+    for (i = 0U; i < rem; i++) blk[i] = p[off + i];
+    blk[rem++] = 0x80U;
+    if (rem > 56U) {
+        while (rem < 64U) blk[rem++] = 0U;
+        te_sha256_block(h, blk);
+        rem = 0U;
+    }
+    while (rem < 56U) blk[rem++] = 0U;
+    for (i = 0U; i < 8U; i++) {
+        blk[56U + i] = (unsigned char)((bits >> (56U - i * 8U)) & 0xffULL);
+    }
+    te_sha256_block(h, blk);
+    for (i = 0U; i < 8U; i++) {
+        hex[i * 8U + 0U] = hx[(h[i] >> 28) & 15U];
+        hex[i * 8U + 1U] = hx[(h[i] >> 24) & 15U];
+        hex[i * 8U + 2U] = hx[(h[i] >> 20) & 15U];
+        hex[i * 8U + 3U] = hx[(h[i] >> 16) & 15U];
+        hex[i * 8U + 4U] = hx[(h[i] >> 12) & 15U];
+        hex[i * 8U + 5U] = hx[(h[i] >> 8) & 15U];
+        hex[i * 8U + 6U] = hx[(h[i] >> 4) & 15U];
+        hex[i * 8U + 7U] = hx[h[i] & 15U];
+    }
+    hex[64] = 0;
+}
+
 long long tape_run_cx(const unsigned long long *args) {
     unsigned long long *result;
     unsigned long long init_budget, rem_budget;
@@ -955,7 +1050,7 @@ long long tape_run_cx(const unsigned long long *args) {
 
             if ((rec48[3] & 1U) == 0U) goto fail_host;
             slot_id = te_rd_u64(rec48 + 8);
-            if (slot_id > 14ULL || slot_id == 7ULL) goto fail_host;
+            if (slot_id > 15ULL || slot_id == 7ULL) goto fail_host;
             if (slot_id == 0ULL) {
                 result[0] = 0ULL;
                 result[1] = regs[r0];
@@ -965,7 +1060,7 @@ long long tape_run_cx(const unsigned long long *args) {
                 te_busy = 0;
                 return (long long)result[1];
             }
-            if (slot_id >= 11ULL && slot_id <= 14ULL) {
+            if (slot_id >= 11ULL && slot_id <= 15ULL) {
                 a0 = regs[r0];
                 a1 = regs[r1];
                 a2 = regs[r2];
@@ -1023,7 +1118,7 @@ long long tape_run_cx(const unsigned long long *args) {
                         }
                         regs[0] = (unsigned long long)found;
                     }
-                } else {
+                } else if (slot_id == 14ULL) {
                     if (a2 == 0ULL) {
                         regs[0] = 0ULL;
                     } else if (te_mem_check(mem_base, mem_limit, &mtab, a0, a2, 2ULL) != 0) {
@@ -1033,6 +1128,18 @@ long long tape_run_cx(const unsigned long long *args) {
                         unsigned char val = (unsigned char)(a1 & 0xFFULL);
                         unsigned long long i;
                         for (i = 0ULL; i < a2; i++) dst[i] = val;
+                        regs[0] = 0ULL;
+                    }
+                } else {
+                    /* slot 15: __tape_sha256(p, n, hex) -> 0 on ok, -1 on error */
+                    if ((long long)a1 < 0LL) {
+                        regs[0] = (unsigned long long)(-1LL);
+                    } else if (te_mem_check(mem_base, mem_limit, &mtab, a2, 65ULL, 2ULL) != 0) {
+                        regs[0] = (unsigned long long)(-1LL);
+                    } else if (a1 > 0ULL && te_mem_check(mem_base, mem_limit, &mtab, a0, a1, 1ULL) != 0) {
+                        regs[0] = (unsigned long long)(-1LL);
+                    } else {
+                        te_sha256_hex((const unsigned char *)a0, a1, (char *)a2);
                         regs[0] = 0ULL;
                     }
                 }

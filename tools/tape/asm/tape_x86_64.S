@@ -1067,7 +1067,7 @@ tape_run_x86_64:
     testb $1,3(%rsp)
     jz .Lrun_host
     movq 8(%rsp),%rdi
-    cmpq $14,%rdi
+    cmpq $15,%rdi
     ja .Lrun_host
     cmpq $7,%rdi
     je .Lrun_host
@@ -1239,6 +1239,8 @@ tape_run_x86_64:
     je .Lmb_cmp
     cmpq $13,%rdi
     je .Lmb_chr
+    cmpq $15,%rdi
+    je .Lmb_sha256
     testq %rcx,%rcx
     jz .Lmb_ok_zero
     movq %rsi,%rdi
@@ -1324,6 +1326,235 @@ tape_run_x86_64:
     subq %rdx,%rdi
     leaq -1(%rdi),%rax
     jmp .Lmb_done
+.Lmb_sha256:
+    movq 16(%rsp),%rax
+    testq %rax,%rax
+    js .Lmb_err
+    movq 24(%rsp),%rdi
+    movl $65,%r9d
+    movl $2,%r8d
+    call .Lmb_check
+    testq %rax,%rax
+    jnz .Lmb_err
+    movq 16(%rsp),%r9
+    testq %r9,%r9
+    jz .Lmb_sha256_run
+    movq 8(%rsp),%rdi
+    movl $1,%r8d
+    call .Lmb_check
+    testq %rax,%rax
+    jnz .Lmb_err
+.Lmb_sha256_run:
+    movq 8(%rsp),%rdi
+    movq 16(%rsp),%rsi
+    movq 24(%rsp),%rdx
+    call .Lsha256_hex
+    jmp .Lmb_ok_zero
+.pushsection .rodata
+.align 4
+.Lsha256_k:
+    .long 0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5
+    .long 0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5
+    .long 0xd807aa98,0x12835b01,0x243185be,0x550c7dc3
+    .long 0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174
+    .long 0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc
+    .long 0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da
+    .long 0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7
+    .long 0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967
+    .long 0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13
+    .long 0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85
+    .long 0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3
+    .long 0xd192e819,0xd6990624,0xf40e3585,0x106aa070
+    .long 0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5
+    .long 0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3
+    .long 0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208
+    .long 0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+.Lsha256_hx:
+    .ascii "0123456789abcdef"
+.popsection
+.Lsha256_block:
+    xorl %ecx,%ecx
+.Lshab_w0:
+    movl (%rdi,%rcx,4),%eax
+    bswapl %eax
+    movl %eax,8(%rsp,%rcx,4)
+    incq %rcx
+    cmpq $16,%rcx
+    jb .Lshab_w0
+.Lshab_w1:
+    movl 8-60(%rsp,%rcx,4),%eax
+    movl %eax,%edx
+    movl %eax,%esi
+    rorl $7,%eax
+    rorl $18,%edx
+    shrl $3,%esi
+    xorl %edx,%eax
+    xorl %esi,%eax
+    movl 8-8(%rsp,%rcx,4),%edx
+    movl %edx,%esi
+    movl %edx,%r8d
+    rorl $17,%edx
+    rorl $19,%esi
+    shrl $10,%r8d
+    xorl %esi,%edx
+    xorl %r8d,%edx
+    addl 8-64(%rsp,%rcx,4),%eax
+    addl 8-28(%rsp,%rcx,4),%eax
+    addl %edx,%eax
+    movl %eax,8(%rsp,%rcx,4)
+    incq %rcx
+    cmpq $64,%rcx
+    jb .Lshab_w1
+    movl 328(%rsp),%eax
+    movl 332(%rsp),%ebx
+    movl 336(%rsp),%edx
+    movl 340(%rsp),%esi
+    movl 344(%rsp),%edi
+    movl 348(%rsp),%ebp
+    movl 352(%rsp),%r8d
+    movl 356(%rsp),%r9d
+    xorl %ecx,%ecx
+.Lshab_round:
+    movl %edi,%r10d
+    rorl $6,%r10d
+    movl %edi,%r11d
+    rorl $11,%r11d
+    xorl %r11d,%r10d
+    movl %edi,%r11d
+    rorl $25,%r11d
+    xorl %r11d,%r10d
+    addl %r10d,%r9d
+    movl %edi,%r10d
+    andl %ebp,%r10d
+    movl %edi,%r11d
+    notl %r11d
+    andl %r8d,%r11d
+    xorl %r11d,%r10d
+    addl %r10d,%r9d
+    addl (%r15,%rcx,4),%r9d
+    addl 8(%rsp,%rcx,4),%r9d
+    movl %r9d,%r10d
+    movl %r8d,%r9d
+    movl %ebp,%r8d
+    movl %edi,%ebp
+    leal (%esi,%r10d),%edi
+    movl %eax,%esi
+    rorl $2,%esi
+    movl %eax,%r11d
+    rorl $13,%r11d
+    xorl %r11d,%esi
+    movl %eax,%r11d
+    rorl $22,%r11d
+    xorl %r11d,%esi
+    addl %r10d,%esi
+    movl %ebx,%r10d
+    orl %edx,%r10d
+    andl %eax,%r10d
+    movl %ebx,%r11d
+    andl %edx,%r11d
+    orl %r11d,%r10d
+    addl %r10d,%esi
+    movl %esi,%r10d
+    movl %edx,%esi
+    movl %ebx,%edx
+    movl %eax,%ebx
+    movl %r10d,%eax
+    incq %rcx
+    cmpq $64,%rcx
+    jb .Lshab_round
+    addl %eax,328(%rsp)
+    addl %ebx,332(%rsp)
+    addl %edx,336(%rsp)
+    addl %esi,340(%rsp)
+    addl %edi,344(%rsp)
+    addl %ebp,348(%rsp)
+    addl %r8d,352(%rsp)
+    addl %r9d,356(%rsp)
+    ret
+.Lsha256_hex:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $360,%rsp
+    movq %rdi,%r12
+    movq %rsi,%r13
+    leaq 0(,%rsi,8),%r14
+    movq %rdx,352(%rsp)
+    leaq .Lsha256_k(%rip),%r15
+    movl $0x6a09e667,320(%rsp)
+    movl $0xbb67ae85,324(%rsp)
+    movl $0x3c6ef372,328(%rsp)
+    movl $0xa54ff53a,332(%rsp)
+    movl $0x510e527f,336(%rsp)
+    movl $0x9b05688c,340(%rsp)
+    movl $0x1f83d9ab,344(%rsp)
+    movl $0x5be0cd19,348(%rsp)
+.Lsha_full_loop:
+    cmpq $64,%r13
+    jb .Lsha_tail
+    movq %r12,%rdi
+    call .Lsha256_block
+    addq $64,%r12
+    subq $64,%r13
+    jmp .Lsha_full_loop
+.Lsha_tail:
+    leaq 256(%rsp),%rdi
+    movq %r12,%rsi
+    movq %r13,%rcx
+    rep movsb
+    movb $0x80,(%rdi)
+    incq %rdi
+    incq %r13
+    cmpq $56,%r13
+    jbe .Lsha_pad_final
+    movl $64,%ecx
+    subl %r13d,%ecx
+    xorl %eax,%eax
+    rep stosb
+    leaq 256(%rsp),%rdi
+    call .Lsha256_block
+    leaq 256(%rsp),%rdi
+    xorl %r13d,%r13d
+.Lsha_pad_final:
+    movl $56,%ecx
+    subl %r13d,%ecx
+    xorl %eax,%eax
+    rep stosb
+    movq %r14,%rax
+    bswapq %rax
+    movq %rax,312(%rsp)
+    leaq 256(%rsp),%rdi
+    call .Lsha256_block
+    movq 352(%rsp),%rdi
+    leaq .Lsha256_hx(%rip),%rsi
+    xorl %ecx,%ecx
+.Lsha_hex_word:
+    movl 320(%rsp,%rcx,4),%eax
+    movl $8,%edx
+.Lsha_hex_nib:
+    roll $4,%eax
+    movl %eax,%r8d
+    andl $15,%r8d
+    movzbl (%rsi,%r8),%r8d
+    movb %r8b,(%rdi)
+    incq %rdi
+    decl %edx
+    jnz .Lsha_hex_nib
+    incq %rcx
+    cmpq $8,%rcx
+    jb .Lsha_hex_word
+    movb $0,(%rdi)
+    addq $360,%rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
 .Lmb_check:
     cmpq $0,72(%r12)
     je .Lmb_check_fail
