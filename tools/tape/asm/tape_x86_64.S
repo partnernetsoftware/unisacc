@@ -933,7 +933,7 @@ tape_run_x86_64:
     testb $1,3(%rsp)
     jz .Lrun_host
     movq 8(%rsp),%rdi
-    cmpq $8,%rdi
+    cmpq $10,%rdi
     ja .Lrun_host
     cmpq $7,%rdi
     je .Lrun_host

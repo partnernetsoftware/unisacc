@@ -1,0 +1,152 @@
+#pragma cx module tape_host_l0
+#pragma cx use sys.fs
+#pragma cx use sys.sysinfo
+/* cx/runtime/tape_host_l0.cx -- Cross-platform L0 Tape VM hostcall bridge.
+ *
+ * Implements tape_disp_fn_t over L0 sy_* primitives with zero #include,
+ * zero direct libc/POSIX calls, and zero platform #if.
+ *
+ * Supported slots (ABI-isomorphic with tools/tape/asm/hoststub_lnx_x86_64.S):
+ *   1  = read(fd, buf, len)
+ *   2  = write(fd, buf, len)
+ *   5  = open(path, hs_flags, mode)
+ *   6  = close(fd)
+ *   8  = fstat(fd, out64) -> 64B LE hs_stat64
+ *   9  = stat(path, out64, flags) -> 64B LE hs_stat64 (bit 0: nofollow)
+ *   10 = lseek(fd, off, whence)
+ *
+ * All guest pointer arguments are bounds-checked via unsigned subtraction
+ * against [th_membase, th_membase + th_memlimit); out-of-bounds returns -14LL (-EFAULT).
+ * Path arguments must contain a NUL terminator strictly within the arena.
+ */
+
+static unsigned long long th_membase;
+static unsigned long long th_memlimit;
+
+void tape_host_l0_bind(unsigned long long membase, unsigned long long memlimit) {
+    th_membase = membase;
+    th_memlimit = memlimit;
+}
+
+static long long th_chk_span(unsigned long long addr, unsigned long long len) {
+    unsigned long long off;
+    if (th_memlimit == 0ULL) return -14LL;
+    if (addr < th_membase) return -14LL;
+    off = addr - th_membase;
+    if (off > th_memlimit) return -14LL;
+    if (len > th_memlimit - off) return -14LL;
+    return 0LL;
+}
+
+static long long th_chk_cstr(unsigned long long addr) {
+    unsigned long long off, rem, i;
+    const unsigned char *p;
+    if (th_memlimit == 0ULL) return -14LL;
+    if (addr < th_membase) return -14LL;
+    off = addr - th_membase;
+    if (off >= th_memlimit) return -14LL;
+    rem = th_memlimit - off;
+    p = (const unsigned char *)addr;
+    for (i = 0ULL; i < rem; i++) {
+        if (p[i] == 0U) return 0LL;
+    }
+    return -14LL;
+}
+
+static void th_wr_u32(unsigned char *p, unsigned int v) {
+    p[0] = (unsigned char)(v & 0xffU);
+    p[1] = (unsigned char)((v >> 8) & 0xffU);
+    p[2] = (unsigned char)((v >> 16) & 0xffU);
+    p[3] = (unsigned char)((v >> 24) & 0xffU);
+}
+
+static void th_wr_u64(unsigned char *p, unsigned long long v) {
+    th_wr_u32(p, (unsigned int)(v & 0xffffffffULL));
+    th_wr_u32(p + 4, (unsigned int)(v >> 32));
+}
+
+static void th_fill_stat64(unsigned char *out, const sy_stat_t *st) {
+    unsigned int kind_ch = (unsigned int)(unsigned char)st->kind;
+    unsigned long long rdev_v = (st->kind == 'c' || st->kind == 'b')
+                                ? (unsigned long long)st->rdev : 0ULL;
+    th_wr_u64(out + 0, (unsigned long long)st->size);
+    th_wr_u64(out + 8, (unsigned long long)st->ino);
+    th_wr_u64(out + 16, (unsigned long long)st->dev);
+    th_wr_u64(out + 24, (unsigned long long)st->mtime_ns);
+    th_wr_u64(out + 32, (unsigned long long)st->ctime_ns);
+    th_wr_u32(out + 40, (unsigned int)(st->mode & 0xfff));
+    th_wr_u32(out + 44, kind_ch);
+    th_wr_u32(out + 48, (unsigned int)st->uid);
+    th_wr_u32(out + 52, (unsigned int)st->gid);
+    th_wr_u64(out + 56, rdev_v);
+}
+
+long long tape_host_l0_dispatch(unsigned long long slot_id,
+                                unsigned long long a0,
+                                unsigned long long a1,
+                                unsigned long long a2,
+                                unsigned long long a3,
+                                unsigned long long a4,
+                                unsigned long long a5) {
+    (void)a3;
+    (void)a4;
+    (void)a5;
+    if (slot_id == 1ULL) {
+        /* read(fd, buf, len) */
+        if (th_chk_span(a1, a2) != 0LL) return -14LL;
+        return (long long)sy_read((int)a0, (void *)a1, (long)a2);
+    }
+    if (slot_id == 2ULL) {
+        /* write(fd, buf, len) */
+        if (th_chk_span(a1, a2) != 0LL) return -14LL;
+        return (long long)sy_write((int)a0, (const void *)a1, (long)a2);
+    }
+    if (slot_id == 5ULL) {
+        /* open(path, hs_flags, mode) */
+        int os_flags;
+        unsigned long long acc;
+        if ((a1 & ~0x3ffULL) != 0ULL) return -22LL;
+        acc = a1 & 3ULL;
+        if (acc == 3ULL) return -22LL;
+        if (th_chk_cstr(a0) != 0LL) return -14LL;
+        os_flags = (acc == 0ULL) ? O_RDONLY : ((acc == 1ULL) ? O_WRONLY : O_RDWR);
+        if ((a1 & 0x10ULL) != 0ULL) os_flags = os_flags | O_CREAT;
+        if ((a1 & 0x20ULL) != 0ULL) os_flags = os_flags | O_EXCL;
+        if ((a1 & 0x40ULL) != 0ULL) os_flags = os_flags | O_TRUNC;
+        if ((a1 & 0x80ULL) != 0ULL) os_flags = os_flags | O_APPEND;
+        return (long long)sy_open((const char *)a0, os_flags, (int)a2);
+    }
+    if (slot_id == 6ULL) {
+        /* close(fd) */
+        return (long long)sy_close((int)a0);
+    }
+    if (slot_id == 8ULL) {
+        /* fstat(fd, out64) */
+        sy_stat_t st;
+        int rc;
+        if (th_chk_span(a1, 64ULL) != 0LL) return -14LL;
+        rc = sy_fstat((int)a0, &st);
+        if (rc != 0) return (long long)rc;
+        th_fill_stat64((unsigned char *)a1, &st);
+        return 0LL;
+    }
+    if (slot_id == 9ULL) {
+        /* stat(path, out64, flags) */
+        sy_stat_t st;
+        int rc;
+        if ((a2 & ~1ULL) != 0ULL) return -22LL;
+        if (th_chk_cstr(a0) != 0LL) return -14LL;
+        if (th_chk_span(a1, 64ULL) != 0LL) return -14LL;
+        rc = ((a2 & 1ULL) != 0ULL) ? sy_lstat((const char *)a0, &st)
+                                   : sy_stat((const char *)a0, &st);
+        if (rc != 0) return (long long)rc;
+        th_fill_stat64((unsigned char *)a1, &st);
+        return 0LL;
+    }
+    if (slot_id == 10ULL) {
+        /* lseek(fd, off, whence) */
+        if (a2 > 2ULL) return -22LL;
+        return (long long)sy_lseek((int)a0, (long)a1, (int)a2);
+    }
+    return -38LL;
+}

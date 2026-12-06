@@ -3,6 +3,7 @@
 #pragma unisa use runtime.package_decode
 #pragma unisa use runtime.package_lifetime
 #pragma unisa use runtime.tape_exec
+#pragma unisa use runtime.tape_host_l0
 #pragma unisa use driver.tape_soload
 #pragma unisa use driver.executor_selection_table
 #pragma unisa use driver.tape_unit_table
@@ -53,6 +54,7 @@ typedef struct {
     unsigned long long max_ret;
     unsigned long long budget;
     const char *refuse_tag;
+    unsigned long long allowed_host_mask;
 } TapeUnitSpec;
 
 typedef struct {
@@ -1268,6 +1270,7 @@ static int tape_unit_ensure_slice(TapeUnitState *u, const TapeUnitSpec *sp,
         unsigned long long hoff = m53_m1_rd_u(sl_buf + 184 + 4, 8);
         unsigned long long hlen = m53_m1_rd_u(sl_buf + 184 + 12, 8);
         unsigned long long hcnt = m53_m1_rd_u(sl_buf + 184 + 20, 4);
+        unsigned long long port_mask = (1ULL << 0) | (1ULL << 2) | sp->allowed_host_mask;
         unsigned long long hp = 0ULL, r;
         int bad_slot = 0;
         for (r = 0ULL; r < hcnt; r++) {
@@ -1276,7 +1279,7 @@ static int tape_unit_ensure_slice(TapeUnitState *u, const TapeUnitSpec *sp,
             slot = m53_m1_rd_u(sl_buf + hoff + hp, 2);
             nlen = m53_m1_rd_u(sl_buf + hoff + hp + 2, 2);
             hp += 4ULL;
-            if ((slot != 0ULL && slot != 2ULL) || nlen > hlen - hp) { bad_slot = 1; break; }
+            if (slot >= 64ULL || ((port_mask >> slot) & 1ULL) == 0ULL || nlen > hlen - hp) { bad_slot = 1; break; }
             hp += nlen;
         }
         if (bad_slot || hp != hlen) {
@@ -1506,6 +1509,8 @@ static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
             tape_emit_refuse(sp->refuse_tag, "embed-vm-call-failed", (int)brc);
             return -2L;
         }
+    } else if (sp->allowed_host_mask != 0ULL) {
+        tape_host_l0_bind((unsigned long long)mem, memlimit);
     }
     for (i = 0; i < 12; i++) args[i] = 0ULL;
     for (i = 0; i < 5; i++) result[i] = M53_M1_RES_SENTINEL;
@@ -1517,7 +1522,8 @@ static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
     args[5] = (unsigned long long)guest_argv;
     args[6] = (unsigned long long)result;
     args[7] = (unsigned long long)u->slice_len;
-    args[8] = rt->use_portable ? 0ULL : (unsigned long long)rt->disp_fn;
+    args[8] = rt->use_portable ? (sp->allowed_host_mask ? (unsigned long long)tape_host_l0_dispatch : 0ULL)
+                               : (unsigned long long)rt->disp_fn;
     args[9] = (unsigned long long)mem;
     args[10] = (unsigned long long)ibm;
     args[11] = ibitmap_cap;

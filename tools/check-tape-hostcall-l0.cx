@@ -1,0 +1,318 @@
+/* tools/check-tape-hostcall-l0.cx -- Dual-path parity gate for Tape VM L0 hostcall bridge.
+ *
+ * Compiles exec/tape/guests/hostcall_l0_probe.c to a UTAPEBIN v1.3 tapeslice and runs both:
+ *   - Portable path: tape_run_cx + tape_host_l0_dispatch
+ *   - ASM path:      tape_run_x86_64 + hoststub_lnx_x86_64
+ * Verifies open -> fstat -> read -> lseek -> read -> close byte-for-byte parity,
+ * out-of-bounds pointer rejection (-14 / -EFAULT), and direct L0 bridge slot 9/10 contracts.
+ *
+ * Marker: CHECK_TAPE_HOSTCALL_L0
+ */
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use sys.ffi
+#pragma cx use text.text
+#pragma cx use mem.bytes
+#pragma cx use mem.heap
+#pragma cx use runtime.tape_exec
+#pragma cx use runtime.tape_host_l0
+#pragma cx use tape.tapeslice_contract
+
+static int g_hl0_pass = 0;
+static int g_hl0_fail = 0;
+
+static void *g_hl0_asm_run = 0;
+static void *g_hl0_asm_bind = 0;
+static void *g_hl0_asm_disp = 0;
+
+static char g_hl0_tmp_dir[512];
+static char g_hl0_so_path[600];
+static char g_hl0_sl_path[600];
+static char g_hl0_data_path[600];
+
+static void hl0_ck(int ok, const char *name) {
+    if (ok) {
+        g_hl0_pass++;
+        sy_printf("PASS\tcheck-tape-hostcall-l0.%s\n", name);
+    } else {
+        g_hl0_fail++;
+        sy_printf("FAIL\tcheck-tape-hostcall-l0.%s\n", name);
+    }
+}
+
+static void hl0_call_asm_bind(unsigned char *mem, unsigned long long limit) {
+    unsigned long a0 = (unsigned long)mem;
+    unsigned long a1 = (unsigned long)limit;
+    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG};
+    void *v[2] = {&a0, &a1};
+    (void)sy_ffi_call(g_hl0_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
+}
+
+static long long hl0_call_asm_run(const unsigned long long *args) {
+    unsigned long a0 = (unsigned long)args;
+    int k[1] = {SY_FFI_ULONG};
+    void *v[1] = {&a0};
+    long ret = -999;
+    if (sy_ffi_call(g_hl0_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999LL;
+    return (long long)ret;
+}
+
+static int hl0_setup(void) {
+    const char *td = sy_tmpdir();
+    if (cx_fmt(g_hl0_tmp_dir, sizeof g_hl0_tmp_dir, "%s/unisacc-tape-hostcall-l0-%d",
+               td ? td : "/tmp", sy_pid())) {
+        return 1;
+    }
+    (void)sy_mkdir(g_hl0_tmp_dir, 0700);
+    if (cx_fmt(g_hl0_so_path, sizeof g_hl0_so_path, "%s/tapemode.so", g_hl0_tmp_dir)) return 1;
+    if (cx_fmt(g_hl0_sl_path, sizeof g_hl0_sl_path, "%s/hostcall_l0_probe.tapeslice", g_hl0_tmp_dir)) return 1;
+    if (cx_fmt(g_hl0_data_path, sizeof g_hl0_data_path, "%s/sample.txt", g_hl0_tmp_dir)) return 1;
+
+    /* Write sample data file (30 bytes) */
+    {
+        const char *sample = "HELLO_TAPE_HOSTCALL_L0_WORLD!\n";
+        if (cx_write(g_hl0_data_path, sample, 30) != 0) {
+            sy_eprintf("check-tape-hostcall-l0: write sample failed\n");
+            return 1;
+        }
+    }
+
+    /* Compile ASM tapemode.so */
+    {
+        char *av[] = {"cc", "-shared", "-fPIC", "-O2", "-o", g_hl0_so_path,
+                      "tools/tape/asm/tape_x86_64.S",
+                      "tools/tape/asm/hoststub_lnx_x86_64.S", 0};
+        char *co = 0;
+        size_t cn = 0;
+        int rc = cx_runv_timeout(av, 30, &co, &cn);
+        if (co) mm_free(co);
+        if (rc != 0) {
+            sy_eprintf("check-tape-hostcall-l0: cc tapemode.so failed rc=%d\n", rc);
+            return 1;
+        }
+    }
+    {
+        void *h = sy_ffi_dlopen(g_hl0_so_path, sy_ffi_now_global());
+        if (!h) {
+            sy_eprintf("check-tape-hostcall-l0: dlopen failed\n");
+            return 1;
+        }
+        g_hl0_asm_run  = sy_ffi_dlsym(h, "tape_run_x86_64");
+        g_hl0_asm_bind = sy_ffi_dlsym(h, "hoststub_lnx_x86_64_bind");
+        g_hl0_asm_disp = sy_ffi_dlsym(h, "hoststub_lnx_x86_64");
+        if (!g_hl0_asm_run || !g_hl0_asm_bind || !g_hl0_asm_disp) {
+            sy_eprintf("check-tape-hostcall-l0: dlsym failed\n");
+            return 1;
+        }
+    }
+
+    /* Compile hostcall_l0_probe.c -> .tape -> .tapeslice */
+    {
+        char tape_s[600];
+        if (cx_fmt(tape_s, sizeof tape_s, "%s/hostcall_l0_probe.tape", g_hl0_tmp_dir)) return 1;
+        {
+            char *av_c[] = {"sh", "./unisacc.com", "--target", "lnx/x86_64", "-S",
+                            "exec/tape/guests/hostcall_l0_probe.c", "-o", tape_s, 0};
+            char *av_p[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--",
+                            tape_s, "-o", g_hl0_sl_path, 0};
+            char *co = 0;
+            size_t cn = 0;
+            int rc1 = cx_runv_timeout(av_c, 60, &co, &cn);
+            if (rc1 != 0) {
+                sy_eprintf("check-tape-hostcall-l0: compile .tape failed rc=%d\n", rc1);
+                if (co) { sy_eprintf("%s\n", co); mm_free(co); }
+                return 1;
+            }
+            if (co) { mm_free(co); co = 0; cn = 0; }
+            {
+                int rc2 = cx_runv_timeout(av_p, 60, &co, &cn);
+                if (rc2 != 0) {
+                    sy_eprintf("check-tape-hostcall-l0: tapepack failed rc=%d\n", rc2);
+                    if (co) { sy_eprintf("%s\n", co); mm_free(co); }
+                    return 1;
+                }
+                if (co) mm_free(co);
+            }
+        }
+    }
+    return 0;
+}
+
+static int hl0_run_one(const unsigned char *slice, int64_t slen,
+                       long long op, int use_portable,
+                       unsigned char *out_buf4096, long long *out_rc) {
+    unsigned long long code_len = ts_rd_u(slice + 64 + 12, 8);
+    unsigned long long data_off = ts_rd_u(slice + 64 + 24 + 4, 8);
+    unsigned long long data_len = ts_rd_u(slice + 64 + 24 + 12, 8);
+    unsigned long long bssz_off = ts_rd_u(slice + 64 + 48 + 4, 8);
+    unsigned long long bss_size = ts_rd_u(slice + bssz_off, 8);
+    unsigned long long data_aligned = (data_len + 7ULL) & ~7ULL;
+    unsigned long long work_off = (data_aligned + bss_size + 7ULL) & ~7ULL;
+    unsigned long long argv_at = work_off + 4096ULL + 65536ULL;
+    unsigned long long argbuf_off = argv_at + 64ULL;
+    unsigned long long memlimit = argbuf_off + 256ULL;
+    unsigned long long ibm_cap = (code_len + 7ULL) >> 3;
+    unsigned char *ma;
+    unsigned char *ibm;
+    unsigned long long args[12];
+    unsigned long long result[5];
+    unsigned long long guest_argv[3];
+    unsigned long long *blk;
+    long long *hdr;
+    long plen = (long)tx_len(g_hl0_data_path, (long)sizeof g_hl0_data_path);
+    int i;
+    long long rc;
+
+    if (ibm_cap == 0ULL) ibm_cap = 1ULL;
+    ma = (unsigned char *)mm_alloc((size_t)memlimit);
+    ibm = (unsigned char *)mm_alloc((size_t)ibm_cap);
+    if (!ma || !ibm) {
+        if (ma) mm_free(ma);
+        if (ibm) mm_free(ibm);
+        return -1;
+    }
+    mm_fill(ma, (long)memlimit, 0, (long)memlimit);
+    mm_fill(ibm, (long)ibm_cap, 0, (long)ibm_cap);
+    if (data_len > 0ULL) {
+        mm_copy(ma, (long)data_len, slice + data_off, (long)data_len);
+    }
+
+    /* Populate work buffer: path at +0, hdr at +256 */
+    mm_copy(ma + work_off, plen + 1L, g_hl0_data_path, plen + 1L);
+    hdr = (long long *)(ma + work_off + 256ULL);
+    hdr[0] = op;
+
+    /* Mode 4 binary argv[1] -> blk = { work_ptr, 4096 } */
+    blk = (unsigned long long *)(ma + argbuf_off);
+    blk[0] = (unsigned long long)(ma + work_off);
+    blk[1] = 4096ULL;
+    guest_argv[0] = (unsigned long long)(ma + argbuf_off + 64ULL);
+    guest_argv[1] = (unsigned long long)blk;
+    guest_argv[2] = 0ULL;
+    mm_copy(ma + argv_at, 24L, guest_argv, 24L);
+
+    for (i = 0; i < 12; i++) args[i] = 0ULL;
+    for (i = 0; i < 5; i++) result[i] = 0ULL;
+    args[0] = 4ULL;
+    args[1] = (unsigned long long)slice;
+    args[2] = memlimit;
+    args[3] = 2000000ULL;
+    args[4] = 2ULL;
+    args[5] = (unsigned long long)(ma + argv_at);
+    args[6] = (unsigned long long)result;
+    args[7] = (unsigned long long)slen;
+    args[9] = (unsigned long long)ma;
+    args[10] = (unsigned long long)ibm;
+    args[11] = ibm_cap;
+
+    if (use_portable) {
+        tape_host_l0_bind((unsigned long long)ma, memlimit);
+        args[8] = (unsigned long long)tape_host_l0_dispatch;
+        rc = tape_run_cx(args);
+    } else {
+        hl0_call_asm_bind(ma, memlimit);
+        args[8] = (unsigned long long)g_hl0_asm_disp;
+        rc = hl0_call_asm_run(args);
+    }
+
+    mm_copy(out_buf4096, 4096L, ma + work_off, 4096L);
+    *out_rc = rc;
+    mm_free(ma);
+    mm_free(ibm);
+    return (result[0] == 0ULL) ? 0 : -2;
+}
+
+int main(void) {
+    unsigned char *slice = 0;
+    size_t slen = 0;
+    unsigned char *buf_cx = 0;
+    unsigned char *buf_asm = 0;
+    long long rc_cx = -1LL, rc_asm = -1LL;
+    int st_cx, st_asm;
+
+    if (hl0_setup() != 0) {
+        sy_printf("CHECK_TAPE_HOSTCALL_L0\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+    slice = (unsigned char *)cx_read(g_hl0_sl_path, &slen);
+    if (!slice || slen < 256U) {
+        sy_eprintf("check-tape-hostcall-l0: read tapeslice failed\n");
+        sy_printf("CHECK_TAPE_HOSTCALL_L0\tpassed=0\tfailed=1\n");
+        return 1;
+    }
+
+    buf_cx = (unsigned char *)mm_alloc(4096U);
+    buf_asm = (unsigned char *)mm_alloc(4096U);
+
+    /* Case 1: open -> fstat -> read -> lseek -> read -> close */
+    st_cx = hl0_run_one(slice, (int64_t)slen, 0LL, 1, buf_cx, &rc_cx);
+    st_asm = hl0_run_one(slice, (int64_t)slen, 0LL, 0, buf_asm, &rc_asm);
+    hl0_ck(st_cx == 0 && rc_cx == 0LL && st_asm == 0 && rc_asm == 0LL, "io_flow_exit_zero");
+    {
+        const long long *hc = (const long long *)(buf_cx + 256);
+        const long long *ha = (const long long *)(buf_asm + 256);
+        int hdr_ok = (hc[1] == 1LL && hc[2] == 0LL && hc[3] == 30LL &&
+                      hc[4] == 30LL && hc[5] == 6LL && hc[6] == 24LL && hc[7] == 0LL);
+        int par_ok = (mm_cmp(buf_cx, buf_asm, 4096L) == 0);
+        int rd1_ok = (mm_cmp(buf_cx + 512, "HELLO_TAPE_HOSTCALL_L0_WORLD!\n", 30L) == 0);
+        int rd2_ok = (mm_cmp(buf_cx + 768, "TAPE_HOSTCALL_L0_WORLD!\n", 24L) == 0);
+        hl0_ck(hdr_ok && ha[3] == 30LL && ha[5] == 6LL, "io_flow_values");
+        hl0_ck(rd1_ok && rd2_ok, "io_flow_payload");
+        hl0_ck(par_ok, "io_flow_byte_parity");
+    }
+
+    /* Case 2: OOB read buffer -> -14 (-EFAULT) */
+    st_cx = hl0_run_one(slice, (int64_t)slen, 1LL, 1, buf_cx, &rc_cx);
+    st_asm = hl0_run_one(slice, (int64_t)slen, 1LL, 0, buf_asm, &rc_asm);
+    {
+        const long long *hc = (const long long *)(buf_cx + 256);
+        const long long *ha = (const long long *)(buf_asm + 256);
+        hl0_ck(st_cx == 0 && st_asm == 0 && hc[1] == -14LL && ha[1] == -14LL, "oob_read_efault");
+    }
+
+    /* Case 3: OOB open path -> -14 (-EFAULT) */
+    st_cx = hl0_run_one(slice, (int64_t)slen, 2LL, 1, buf_cx, &rc_cx);
+    st_asm = hl0_run_one(slice, (int64_t)slen, 2LL, 0, buf_asm, &rc_asm);
+    {
+        const long long *hc = (const long long *)(buf_cx + 256);
+        const long long *ha = (const long long *)(buf_asm + 256);
+        hl0_ck(st_cx == 0 && st_asm == 0 && hc[1] == -14LL && ha[1] == -14LL, "oob_open_efault");
+    }
+
+    /* Case 4: OOB fstat buffer -> -14 (-EFAULT) */
+    st_cx = hl0_run_one(slice, (int64_t)slen, 3LL, 1, buf_cx, &rc_cx);
+    st_asm = hl0_run_one(slice, (int64_t)slen, 3LL, 0, buf_asm, &rc_asm);
+    {
+        const long long *hc = (const long long *)(buf_cx + 256);
+        const long long *ha = (const long long *)(buf_asm + 256);
+        hl0_ck(st_cx == 0 && st_asm == 0 && hc[1] == -14LL && ha[1] == -14LL, "oob_fstat_efault");
+    }
+
+    /* Case 5: Direct L0 bridge unit checks (slot 9 stat, slot 10 lseek EINVAL, slot 99 ENOSYS) */
+    {
+        unsigned char arena[1024];
+        long plen = (long)tx_len(g_hl0_data_path, (long)sizeof g_hl0_data_path);
+        long long s9_ok, s9_oob, s10_bad, s99_nosys;
+        unsigned long long sz_got;
+        mm_fill(arena, 1024L, 0, 1024L);
+        mm_copy(arena, plen + 1L, g_hl0_data_path, plen + 1L);
+        tape_host_l0_bind((unsigned long long)arena, 1024ULL);
+        s9_ok = tape_host_l0_dispatch(9ULL, (unsigned long long)arena,
+                                      (unsigned long long)(arena + 512), 0ULL, 0ULL, 0ULL, 0ULL);
+        sz_got = ts_rd_u(arena + 512, 8);
+        s9_oob = tape_host_l0_dispatch(9ULL, (unsigned long long)arena,
+                                       (unsigned long long)(arena + 1000), 0ULL, 0ULL, 0ULL, 0ULL);
+        s10_bad = tape_host_l0_dispatch(10ULL, 0ULL, 0ULL, 9ULL, 0ULL, 0ULL, 0ULL);
+        s99_nosys = tape_host_l0_dispatch(99ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL);
+        hl0_ck(s9_ok == 0LL && sz_got == 30ULL && s9_oob == -14LL &&
+               s10_bad == -22LL && s99_nosys == -38LL, "direct_l0_slot9_slot10_contracts");
+    }
+
+    mm_free(buf_cx);
+    mm_free(buf_asm);
+    mm_free(slice);
+    sy_printf("CHECK_TAPE_HOSTCALL_L0\tpassed=%d\tfailed=%d\n", g_hl0_pass, g_hl0_fail);
+    return g_hl0_fail == 0 ? 0 : 1;
+}
