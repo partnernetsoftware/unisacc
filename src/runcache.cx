@@ -87,18 +87,21 @@ static int rc_say(const char *s) {
     return hs_cxm_say(2, (char *)s, (int)n);
 }
 
+static int rc_env_nz_slow(int *st, const char *e, int nz) {
+    *st = (e && e[0] && (!nz || e[0] != '0')) ? 2 : 1;
+    return *st - 1;
+}
+
 static int rc_debug(void) {
     const char *sy_env(const char *);
-    const char *e;
-    e = sy_env("UNISACC_RR_DEBUG");
-    return e && e[0] ? 1 : 0;
+    static int st;
+    return st ? st - 1 : rc_env_nz_slow(&st, sy_env("UNISACC_RR_DEBUG"), 0);
 }
 
 static int rc_time_on(void) {
     const char *sy_env(const char *);
-    const char *e;
-    e = sy_env("UNISACC_RR_TIME");
-    return e && e[0] ? 1 : 0;
+    static int st;
+    return st ? st - 1 : rc_env_nz_slow(&st, sy_env("UNISACC_RR_TIME"), 0);
 }
 
 static void rc_report(int hit, long long ns) {
@@ -222,12 +225,17 @@ static int rc_app(unsigned char **b, long *n, long *cap, const void *p, long k) 
     return 0;
 }
 
-static int rc_off(void) {
+static int rc_off_slow(int *st) {
     const char *sy_env(const char *);
     int tx_eq(const char *, const char *, long);
-    const char *e;
-    e = sy_env("UNISACC_RUN_CACHE");
-    return e && tx_eq(e, "0", 8) ? 1 : 0;
+    const char *e = sy_env("UNISACC_RUN_CACHE");
+    *st = (e && tx_eq(e, "0", 8)) ? 2 : 1;
+    return *st - 1;
+}
+
+static int rc_off(void) {
+    static int st;
+    return st ? st - 1 : rc_off_slow(&st);
 }
 
 
@@ -256,8 +264,9 @@ static int rc_key(char key[65], const char *route, int pin) {
      * srcraw line) for one release, to localize a red. Both layouts use the
      * versioned source and dependency path-pinning rule. */
     {
-        const char *old = sy_env("UNISACC_RUN_CACHE_KEY_OLD");
-        int legacy = (old && old[0] && old[0] != '0');
+        const char *sy_env(const char *);
+        static int old_st;
+        int legacy = old_st ? old_st - 1 : rc_env_nz_slow(&old_st, sy_env("UNISACC_RUN_CACHE_KEY_OLD"), 1);
         int bindraw = (!legacy && rc_mode == 5 && pin == 0 && rc_srcraw[0]);
         if (rc_cat(blob, 768, &at, legacy ? "USE33\nver=13\nmode=" : "USE33\nver=17\nmode=") || rc_cat(blob, 768, &at, rc_prod) ||
             rc_cat_u(blob, 768, &at, (unsigned long long)rc_mode) || rc_cat(blob, 768, &at, "\npkg=") || rc_cat(blob, 768, &at, rc_prod) ||
@@ -439,10 +448,13 @@ bad:
 static int rc_try(int elf, const char *dir, const char *route, int pin, unsigned char **tapeout, long *tnout) {
     int sy_lstat(const char *, sy_stat_t *);
     int tx_same(const char *, long, const char *, long);
+    int tx_copy(char *, long, const char *, long);
     char key[65];
     char path[560];
     char hex[65];
     char got[65];
+    char pp[4097];
+    char res[4097];
     unsigned char *file;
     unsigned char *tape;
     sy_stat_t st;
@@ -479,9 +491,7 @@ static int rc_try(int elf, const char *dir, const char *route, int pin, unsigned
     i = 0;
     while (i < hn) {
         unsigned pl;
-        char pp[4097], res[4097];
         char cur[65];
-        int tx_copy(char *, long, const char *, long);
         if (at + 2 > n) goto miss;
         pl = (unsigned)file[at] | ((unsigned)file[at + 1] << 8);
         at = at + 2;
@@ -498,8 +508,6 @@ static int rc_try(int elf, const char *dir, const char *route, int pin, unsigned
     i = 0;
     while (i < abn) {
         unsigned pl;
-        char pp[4097], res[4097];
-        int tx_copy(char *, long, const char *, long);
         if (at + 2 > n) goto miss;
         pl = (unsigned)file[at] | ((unsigned)file[at + 1] << 8);
         at = at + 2;
@@ -535,13 +543,14 @@ static int rc_lookup_kind(int elf, unsigned char **out, long *outn) {
     unsigned char *tape;
     long tn;
     long long t0;
-    long long t1;
+    int timed;
     int pin;
     if (out) *out = 0;
     if (outn) *outn = 0;
     if (!rc_on || !cxn_cache_allowed() || !out || !outn) return 0;
-    t0 = hs_ns();
-    if (mc_cache_dir(dir, 400) || rc_route(route, 160, elf)) { t1 = hs_ns(); rc_report(0, t1 - t0); return 0; }
+    timed = rc_time_on();
+    t0 = timed ? hs_ns() : 0;
+    if (mc_cache_dir(dir, 400) || rc_route(route, 160, elf)) { timed && (rc_report(0, hs_ns() - t0), 1); return 0; }
     pin = 0;
     while (pin < 2) {
         tape = 0;
@@ -549,14 +558,12 @@ static int rc_lookup_kind(int elf, unsigned char **out, long *outn) {
         if (rc_try(elf, dir, route, pin, &tape, &tn)) {
             *out = tape;
             *outn = tn;
-            t1 = hs_ns();
-            rc_report(elf ? 2 : 1, t1 - t0);
+            timed && (rc_report(elf ? 2 : 1, hs_ns() - t0), 1);
             return 1;
         }
         pin = pin + 1;
     }
-    t1 = hs_ns();
-    rc_report(0, t1 - t0);
+    timed && (rc_report(0, hs_ns() - t0), 1);
     return 0;
 }
 
@@ -602,7 +609,7 @@ int rc_open(const char *product, int argc, char **argv, const char **sources, in
     {
         unsigned char *rb = 0; long rn = 0, rcap = 0, sj;
         int anyn = 0;
-        for (sj = 0; sj < nsrc; sj++) {
+        for (sj = 0; mode == 5 && sj < nsrc; sj++) {
             long sl;
             if (!sources[sj]) { anyn = -1; break; }
             sl = tx_len(sources[sj], 4096);
