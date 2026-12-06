@@ -14,6 +14,8 @@ enum {
     CM1_OP_PLAN = 2,
     CM1_OP_MEMO_GET = 3,
     CM1_NEED_MORE = 17,
+    CM1_FLAG_CONTINUE = 1,
+    CM1_SCRATCH_SIZE = 4194304,
     CM1_MAXU = 256,
     CM1_PATHW = 512,
     CM1_MIN_MEM = 20971520,
@@ -232,10 +234,14 @@ static int cm1_invoke(int op, const unsigned char *in_buf, long in_len, int pars
     for (attempt = 0; attempt < 4; attempt++) {
         long in_off = (long)CM1_HDR_SIZE;
         long out_off = (in_off + in_len + 7L) & ~7L;
-        long total = (out_off + out_cap + 7L) & ~7L;
+        long scr_off = (op == CM1_OP_PLAN) ? ((out_off + out_cap + 7L) & ~7L) : 0L;
+        long scr_cap = (op == CM1_OP_PLAN) ? (long)CM1_SCRATCH_SIZE : 0L;
+        long total = (op == CM1_OP_PLAN) ? ((scr_off + scr_cap + 7L) & ~7L)
+                                         : ((out_off + out_cap + 7L) & ~7L);
         unsigned char *buf = (unsigned char *)mm_alloc(total);
         long long *hdr;
-        long rc;
+        long rc = 1L;
+        int chunks;
         if (!buf) return 1;
         mm_fill(buf, total, 0, (long)CM1_HDR_SIZE);
         if (in_len > 0L) mm_copy(buf + in_off, total - in_off, in_buf, in_len);
@@ -248,14 +254,31 @@ static int cm1_invoke(int op, const unsigned char *in_buf, long in_len, int pars
         hdr[4] = (long long)in_len;
         hdr[5] = (long long)out_off;
         hdr[6] = (long long)out_cap;
+        hdr[10] = (long long)scr_off;
+        hdr[11] = (long long)scr_cap;
+        hdr[12] = 0LL;
+        hdr[15] = 0LL;
 
-        rc = tape_unit_call_bytes_inout(&cxmod_m1_unit, sp, buf, total);
+        for (chunks = 0; chunks < 64; chunks++) {
+            hdr[15] = 0LL;
+            rc = tape_unit_call_bytes_inout(&cxmod_m1_unit, sp, buf, total);
+            if (rc == (long)CM1_NEED_MORE && ((hdr[15] & (long long)CM1_FLAG_CONTINUE) != 0LL)) {
+                continue;
+            }
+            break;
+        }
         if (rc == (long)CM1_NEED_MORE) {
-            long need = (long)hdr[9];
-            mm_free(buf);
-            if (need <= out_cap) need = out_cap * 2L;
-            out_cap = need + 4096L;
-            continue;
+            if ((hdr[15] & (long long)CM1_FLAG_CONTINUE) != 0LL) {
+                mm_free(buf);
+                return 1;
+            }
+            {
+                long need = (long)hdr[9];
+                mm_free(buf);
+                if (need <= out_cap) need = out_cap * 2L;
+                out_cap = need + 4096L;
+                continue;
+            }
         }
         if (rc != 0L) {
             mm_free(buf);
