@@ -23,6 +23,7 @@ enum {
     TLNK_ST_HDR_SIZE = 160,
     TLNK_BAD_REQUEST = 16,
     TLNK_NEED_MORE = 17,
+    TLNK_CONTINUE = 18,
     TLNK_FLAG_DIE = 1,
     TLNK_FLAG_NEED_STATE = 2,
     TLNK_FLAG_NEED_OUT = 4,
@@ -67,6 +68,15 @@ static int g_dmask;
 static int g_dsp;
 static int g_dnu;
 static const char *g_db;
+static int g_dce_phase;
+static long long g_dce_i;
+static int g_dce_g;
+static int g_dce_ng;
+static int g_dce_nl;
+static int g_dce_t;
+static int g_dce_cur_g;
+static long long g_dce_out_len;
+static int g_dce_out_ovf;
 
 /* Ephemeral state hash table (built on demand per call)
  * g_st_mode:
@@ -1053,119 +1063,208 @@ static void tl_dscan(const TlState *st, long long i, long long e, int mode, int 
     }
 }
 
-static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) {
-    long long i, e, j, q;
+static int tl_dce_core(TlState *st, TlOut *o, const char *b, long long n, long long *hdr, long long *out_w) {
+    long long i, e, j, q, start_i, scanned;
     int k, g, ng, nl, t, c, bad, hsz;
-    st->dcut = 0;
-    if (!b || n <= 0 || n > 1073741824LL || st->loose) {
-        tl_os(o, b, n);
-        return n;
-    }
-    if (!g_idtab_ready) tl_init_idtab();
-    tl_st_hash_build_def(st);
-    g_dnu = 0;
-    for (i = 0; i < st->nent; i++) {
-        if (st->ents[i * 3] == 3 && tl_miss_ent(st, i)) {
-            if (g_dnu < TLNK_DCE_MAXU) g_dum[g_dnu] = (int)i;
-            g_dnu++;
+    g_db = b;
+    if (hdr[3] == 0) {
+        st->dcut = 0;
+        if (!b || n <= 0 || n > 1073741824LL || st->loose) {
+            tl_os(o, b, n);
+            *out_w = n;
+            return 0;
         }
-    }
-    if (!g_dnu || g_dnu > TLNK_DCE_MAXU) {
-        tl_os(o, b, n);
-        return n;
-    }
-    hsz = TLNK_DCE_HASH;
-    __tape_mem_set(g_dh, 0L, (long)hsz * 4L);
-    __tape_mem_set(g_dg, 0L, (long)hsz * 4L);
-    __tape_mem_set(g_dat, 0L, (long)(TLNK_DCE_MAXG + 2) * 4L);
-    __tape_mem_set(g_dst, 0L, (long)(TLNK_DCE_MAXG + 2));
-    __tape_mem_set(g_dstk, 0L, (long)(TLNK_DCE_MAXG + 2) * 4L);
-    __tape_mem_set(g_dus, 0L, (long)g_dnu);
-
-    g_db = b; g_dmask = hsz - 1; g_dsp = 0; bad = 0;
-    g = 0; nl = 0; t = 2; g_dat[0] = 0; tl_dlive(0);
-    i = 0;
-    while (i < n && !bad) {
-        e = tl_find_nl(b, i, n);
-        if (e > i && (b[i] == 32 || b[i] == 9)) {
-            j = i; while (j < e && (b[j] == 32 || b[j] == 9)) j++;
-            q = j; while (q < e && b[q] != 32 && b[q] != 9) q++;
-            c = (int)(q - j);
-            t = ((c == 3 && b[j] == 114 && b[j + 1] == 101 && b[j + 2] == 116) ||
-                 (c == 4 && b[j] == 106 && b[j + 1] == 117 && b[j + 2] == 109 && b[j + 3] == 112) ||
-                 (c == 5 && b[j] == 46 && b[j + 1] == 101 && b[j + 2] == 120 && b[j + 3] == 105 && b[j + 4] == 116)) ? 2 : 1;
-        } else if (e > i && b[i] != 46 && b[e - 1] == 58) {
-            c = (int)(e - 1 - i);
-            nl++;
-            if (c <= 0 || b[i] == 36 || (b[i] >= 48 && b[i] <= 57) ||
-                tl_word(b, (int)i, (int)(e - 1)) != (int)(e - 1) ||
-                2 * (nl + g_dnu) + 2 > hsz) bad = 1;
-            else {
-                if (!tl_loc(b + i, c)) {
-                    if (t == 1) g_dst[g] = (unsigned char)(g_dst[g] | 2);
-                    g++;
-                    if (g > TLNK_DCE_MAXG) { bad = 1; break; }
-                    g_dat[g] = (int)i; t = 1;
-                }
-                k = tl_dslot(st, b + i, c);
-                if (g_dh[k]) bad = 1;
-                else { g_dh[k] = (int)i + 1; g_dg[k] = g; g_dlen[k] = c; }
-                if ((c == 6 && __tape_mem_cmp(b + i, "_start", 6L) == 0) ||
-                    (c >= 8 && __tape_mem_cmp(b + i, "__init_u", 8L) == 0)) tl_dlive(g);
+        if (!g_idtab_ready) tl_init_idtab();
+        tl_st_hash_build_def(st);
+        g_dnu = 0;
+        for (i = 0; i < st->nent; i++) {
+            if (st->ents[i * 3] == 3 && tl_miss_ent(st, i)) {
+                if (g_dnu < TLNK_DCE_MAXU) g_dum[g_dnu] = (int)i;
+                g_dnu++;
             }
         }
-        i = e + 1;
-    }
-    if (bad) {
-        tl_os(o, b, n);
-        return n;
-    }
-    ng = g;
-    g_dat[ng + 1] = (int)n;
-    for (k = 0; k < g_dnu; k++) {
-        int idx = g_dum[k];
-        int hs = tl_dslot(st, st->pool + st->ents[idx * 3 + 1], st->ents[idx * 3 + 2]);
-        if (g_dh[hs] == 0) g_dh[hs] = -(k + 1);
-    }
-    g = 0; i = 0;
-    while (i < n) {
-        e = tl_find_nl(b, i, n);
-        while (g < ng && i >= g_dat[g + 1]) g++;
-        if (e > i) {
-            if (b[i] == 32 || b[i] == 9) tl_dscan(st, i, e, 1, g);
-            else if (b[i] == 46 || b[e - 1] != 58) tl_dscan(st, i, e, 0, g);
+        if (!g_dnu || g_dnu > TLNK_DCE_MAXU) {
+            tl_os(o, b, n);
+            *out_w = n;
+            return 0;
         }
-        i = e + 1;
+        hsz = TLNK_DCE_HASH;
+        __tape_mem_set(g_dh, 0L, (long)hsz * 4L);
+        __tape_mem_set(g_dg, 0L, (long)hsz * 4L);
+        __tape_mem_set(g_dat, 0L, (long)(TLNK_DCE_MAXG + 2) * 4L);
+        __tape_mem_set(g_dst, 0L, (long)(TLNK_DCE_MAXG + 2));
+        __tape_mem_set(g_dstk, 0L, (long)(TLNK_DCE_MAXG + 2) * 4L);
+        __tape_mem_set(g_dus, 0L, (long)g_dnu);
+
+        g_dmask = hsz - 1; g_dsp = 0;
+        g_dat[0] = 0; tl_dlive(0);
+        g_dce_phase = 0;
+        g_dce_i = 0;
+        g_dce_g = 0;
+        g_dce_ng = 0;
+        g_dce_nl = 0;
+        g_dce_t = 2;
+        g_dce_cur_g = -1;
+        g_dce_out_len = 0;
+        g_dce_out_ovf = 0;
     }
-    while (g_dsp > 0) {
-        int smode;
-        g_dsp--; g = g_dstk[g_dsp];
-        if ((g_dst[g] & 2) && g < ng) tl_dlive(g + 1);
-        if (g > 0 && (g_dst[g - 1] & 2)) tl_dlive(g - 1);
-        smode = (g_dst[g] & 4) ? 0 : 2;
-        i = g_dat[g];
-        while (i < g_dat[g + 1]) {
+
+    if (g_dce_phase == 0) {
+        hsz = TLNK_DCE_HASH;
+        bad = 0;
+        i = g_dce_i; g = g_dce_g; nl = g_dce_nl; t = g_dce_t;
+        start_i = i;
+        while (i < n && !bad) {
+            if (i - start_i >= 524288LL) {
+                g_dce_i = i; g_dce_g = g; g_dce_nl = nl; g_dce_t = t;
+                hdr[3] = 1;
+                return TLNK_CONTINUE;
+            }
             e = tl_find_nl(b, i, n);
-            if (e > i && (b[i] == 32 || b[i] == 9)) tl_dscan(st, i, e, smode, g);
+            if (e > i && (b[i] == 32 || b[i] == 9)) {
+                j = i; while (j < e && (b[j] == 32 || b[j] == 9)) j++;
+                q = j; while (q < e && b[q] != 32 && b[q] != 9) q++;
+                c = (int)(q - j);
+                t = ((c == 3 && b[j] == 114 && b[j + 1] == 101 && b[j + 2] == 116) ||
+                     (c == 4 && b[j] == 106 && b[j + 1] == 117 && b[j + 2] == 109 && b[j + 3] == 112) ||
+                     (c == 5 && b[j] == 46 && b[j + 1] == 101 && b[j + 2] == 120 && b[j + 3] == 105 && b[j + 4] == 116)) ? 2 : 1;
+            } else if (e > i && b[i] != 46 && b[e - 1] == 58) {
+                c = (int)(e - 1 - i);
+                nl++;
+                if (c <= 0 || b[i] == 36 || (b[i] >= 48 && b[i] <= 57) ||
+                    tl_word(b, (int)i, (int)(e - 1)) != (int)(e - 1) ||
+                    2 * (nl + g_dnu) + 2 > hsz) bad = 1;
+                else {
+                    if (!tl_loc(b + i, c)) {
+                        if (t == 1) g_dst[g] = (unsigned char)(g_dst[g] | 2);
+                        g++;
+                        if (g > TLNK_DCE_MAXG) { bad = 1; break; }
+                        g_dat[g] = (int)i; t = 1;
+                    }
+                    k = tl_dslot(st, b + i, c);
+                    if (g_dh[k]) bad = 1;
+                    else { g_dh[k] = (int)i + 1; g_dg[k] = g; g_dlen[k] = c; }
+                    if ((c == 6 && __tape_mem_cmp(b + i, "_start", 6L) == 0) ||
+                        (c >= 8 && __tape_mem_cmp(b + i, "__init_u", 8L) == 0)) tl_dlive(g);
+                }
+            }
             i = e + 1;
         }
+        if (bad) {
+            tl_os(o, b, n);
+            *out_w = n;
+            return 0;
+        }
+        g_dce_ng = g;
+        g_dat[g + 1] = (int)n;
+        for (k = 0; k < g_dnu; k++) {
+            int idx = g_dum[k];
+            int hs = tl_dslot(st, st->pool + st->ents[idx * 3 + 1], st->ents[idx * 3 + 2]);
+            if (g_dh[hs] == 0) g_dh[hs] = -(k + 1);
+        }
+        g_dce_phase = 1;
+        g_dce_i = 0;
+        g_dce_g = 0;
+        if (i - start_i >= 262144LL) {
+            hdr[3] = 1;
+            return TLNK_CONTINUE;
+        }
     }
-    c = 0;
-    for (k = 0; k < g_dnu; k++) {
-        if (g_dus[k]) c = 1;
-        else st->ents[g_dum[k] * 3 + 2] = -1;
+
+    if (g_dce_phase == 1) {
+        g = g_dce_g; i = g_dce_i; ng = g_dce_ng;
+        start_i = i;
+        while (i < n) {
+            if (i - start_i >= 524288LL) {
+                g_dce_i = i; g_dce_g = g;
+                hdr[3] = 1;
+                return TLNK_CONTINUE;
+            }
+            e = tl_find_nl(b, i, n);
+            while (g < ng && i >= g_dat[g + 1]) g++;
+            if (e > i) {
+                if (b[i] == 32 || b[i] == 9) tl_dscan(st, i, e, 1, g);
+                else if (b[i] == 46 || b[e - 1] != 58) tl_dscan(st, i, e, 0, g);
+            }
+            i = e + 1;
+        }
+        g_dce_phase = 2;
+        g_dce_cur_g = -1;
+        g_dce_i = 0;
+        if (i - start_i >= 262144LL) {
+            hdr[3] = 1;
+            return TLNK_CONTINUE;
+        }
     }
-    if (c) {
-        tl_os(o, b, n);
-        return n;
+
+    if (g_dce_phase == 2) {
+        ng = g_dce_ng;
+        scanned = 0;
+        while (g_dce_cur_g >= 0 || g_dsp > 0) {
+            int smode;
+            if (g_dce_cur_g < 0) {
+                g_dsp--; g = g_dstk[g_dsp];
+                if ((g_dst[g] & 2) && g < ng) tl_dlive(g + 1);
+                if (g > 0 && (g_dst[g - 1] & 2)) tl_dlive(g - 1);
+                g_dce_cur_g = g;
+                g_dce_i = g_dat[g];
+            }
+            g = g_dce_cur_g;
+            smode = (g_dst[g] & 4) ? 0 : 2;
+            i = g_dce_i;
+            while (i < g_dat[g + 1]) {
+                if (scanned >= 524288LL) {
+                    g_dce_i = i;
+                    hdr[3] = 1;
+                    return TLNK_CONTINUE;
+                }
+                e = tl_find_nl(b, i, n);
+                if (e > i && (b[i] == 32 || b[i] == 9)) tl_dscan(st, i, e, smode, g);
+                scanned += (e + 1 - i);
+                i = e + 1;
+            }
+            g_dce_cur_g = -1;
+        }
+        c = 0;
+        for (k = 0; k < g_dnu; k++) {
+            if (g_dus[k]) c = 1;
+            else st->ents[g_dum[k] * 3 + 2] = -1;
+        }
+        if (c) {
+            tl_os(o, b, n);
+            *out_w = n;
+            return 0;
+        }
+        tl_st_hash_build_m1(st, (1 << 2) | (1 << 3));
+        g_dce_phase = 3;
+        g_dce_g = 0;
+        g_dce_out_len = 0;
+        g_dce_out_ovf = 0;
+        if (scanned >= 262144LL) {
+            hdr[3] = 1;
+            return TLNK_CONTINUE;
+        }
     }
-    tl_st_hash_build_m1(st, (1 << 2) | (1 << 3));
-    g = 0;
+
+    o->len = g_dce_out_len;
+    o->overflow = g_dce_out_ovf;
+    g = g_dce_g; ng = g_dce_ng;
+    scanned = 0;
     while (g <= ng) {
+        if (scanned >= 1048576LL) {
+            g_dce_g = g;
+            g_dce_out_len = o->len;
+            g_dce_out_ovf = o->overflow;
+            hdr[3] = 1;
+            return TLNK_CONTINUE;
+        }
         if (g_dst[g] & 1) {
             int g2 = g;
+            long long span;
             while (g2 < ng && (g_dst[g2 + 1] & 1)) g2++;
-            tl_os(o, b + g_dat[g], (long long)(g_dat[g2 + 1] - g_dat[g]));
+            span = (long long)(g_dat[g2 + 1] - g_dat[g]);
+            tl_os(o, b + g_dat[g], span);
+            scanned += span;
             g = g2 + 1;
         } else {
             i = g_dat[g];
@@ -1179,6 +1278,7 @@ static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) 
                     tl_st_kill_m1(st, 2, b + i, ln);
                     tl_st_kill_m1(st, 3, b + i, ln);
                 }
+                scanned += (e + 1 - i);
                 i = e + 1;
             }
             g++;
@@ -1187,7 +1287,8 @@ static long long tl_dce_core(TlState *st, TlOut *o, const char *b, long long n) 
     for (k = 1; k <= ng; k++) {
         if (!(g_dst[k] & 1)) st->dcut++;
     }
-    return o->len;
+    *out_w = o->len;
+    return 0;
 }
 
 /* ---- Object container & tape extraction ---- */
@@ -1464,9 +1565,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (op == 6) {
-        long long w;
+        long long w = 0;
+        int rc;
         if (!tl_state_load(&st, buf + st_off, st_len, st_cap, 0)) return TLNK_BAD_REQUEST;
-        w = tl_dce_core(&st, &o, in_ptr ? in_ptr : "", in_len);
+        rc = tl_dce_core(&st, &o, in_ptr ? in_ptr : "", in_len, hdr, &w);
+        if (rc == TLNK_CONTINUE) return TLNK_CONTINUE;
         if (o.overflow) {
             hdr[12] = o.len + 256;
             hdr[15] |= TLNK_FLAG_NEED_OUT;
@@ -1557,27 +1660,41 @@ int main(int argc, char **argv) {
             return TLNK_NEED_MORE;
         }
         tl_st_hash_build_m1(&st, 0);
-        rc = tl_unitver_core(&o, in_ptr ? in_ptr : "", (int)in_len);
-        if (o.died || rc != 0) {
-            if (o.died) tl_write_err(&o, hdr, out_ptr, out_cap);
-            hdr[12] = 1;
-            return 0;
+        if (hdr[3] == 0) {
+            rc = tl_unitver_core(&o, in_ptr ? in_ptr : "", (int)in_len);
+            if (o.died || rc != 0) {
+                if (o.died) tl_write_err(&o, hdr, out_ptr, out_cap);
+                hdr[12] = 1;
+                return 0;
+            }
+            if (in_len > 262144LL) {
+                hdr[3] = 1;
+                return TLNK_CONTINUE;
+            }
         }
-        rc = tl_unit_core(&st, &o, in_ptr ? in_ptr : "", (int)in_len, (int)hdr[1]);
-        if (rc == TLNK_NEED_MORE || st.need_state) {
-            hdr[12] = st.need_state_bytes;
-            hdr[15] |= TLNK_FLAG_NEED_STATE;
-            return TLNK_NEED_MORE;
-        }
-        if (o.died) {
-            tl_write_err(&o, hdr, out_ptr, out_cap);
-            hdr[12] = 1;
-            return 0;
-        }
-        if (o.overflow) {
-            hdr[12] = o.len + 256;
-            hdr[15] |= TLNK_FLAG_NEED_OUT;
-            return TLNK_NEED_MORE;
+        if (hdr[3] <= 1) {
+            rc = tl_unit_core(&st, &o, in_ptr ? in_ptr : "", (int)in_len, (int)hdr[1]);
+            if (rc == TLNK_NEED_MORE || st.need_state) {
+                hdr[12] = st.need_state_bytes;
+                hdr[15] |= TLNK_FLAG_NEED_STATE;
+                return TLNK_NEED_MORE;
+            }
+            if (o.died) {
+                tl_write_err(&o, hdr, out_ptr, out_cap);
+                hdr[12] = 1;
+                return 0;
+            }
+            if (o.overflow) {
+                hdr[12] = o.len + 256;
+                hdr[15] |= TLNK_FLAG_NEED_OUT;
+                return TLNK_NEED_MORE;
+            }
+            hdr[4] = o.len;
+            if (in_len > 262144LL) {
+                hdr[3] = 2;
+                hdr[6] = tl_state_save(&st);
+                return TLNK_CONTINUE;
+            }
         }
         rc = tl_note_links_core(&st, &o, in_ptr ? in_ptr : "", in_len);
         if (rc == TLNK_NEED_MORE || st.need_state) {
@@ -1591,7 +1708,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         hdr[12] = 0;
-        hdr[13] = o.len;
+        hdr[13] = hdr[4];
         hdr[14] = tl_state_save(&st);
         return 0;
     }
