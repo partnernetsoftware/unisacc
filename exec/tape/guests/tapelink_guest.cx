@@ -54,6 +54,13 @@ static const char *g_t;
 static unsigned char g_idtab[256];
 static int g_idtab_ready;
 static int g_source_map[128];
+static int g_uc_phase;
+static int g_uc_i;
+static int g_uc_first;
+static int g_uc_located;
+static int g_uc_lab;
+static long long g_uc_out_len;
+static int g_uc_out_ovf;
 
 /* Per-call DCE scratch tables (ephemeral within one op=6 call) */
 static int g_dh[TLNK_DCE_HASH];
@@ -690,39 +697,74 @@ static int tl_unitver_core(TlOut *o, const char *t, int n) {
 }
 
 static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u) {
-    int i, e, j, q, first, located, lab;
-    lab = 0;
-    __tape_mem_set(g_source_map, 255L, 128L * 4L);
-    first = -1; located = 0;
+    int i, e, j, q, first, located, lab, start_i;
     g_t = t;
-    g_epoch++;
-    if (g_epoch == 0u) {
-        g_epoch = 1u;
-        __tape_mem_set(g_hepoch, 0L, (long)TLNK_UNIT_HASH * 4L);
-    }
-    i = 0;
-    while (i < n) {
-        e = (int)tl_find_nl(t, i, n);
-        if (e > i) {
-            if (t[i] == 46) {
-                j = i + 1; q = tl_word(t, j, e);
-                if (first < 0 && q - j == 4 && tl_same(t + j, 4, "unit", 4) && q < e && t[q] == 32) {
-                    int id, tail;
-                    if (tl_frame(t, q + 1, e, &id, &tail)) first = id;
-                }
-                if (q - j == 6 && tl_same(t + j, 6, "global", 6)) {
-                    j = q + 1; q = tl_word(t, j, e); tl_put(t + j, q - j, 2);
-                } else if (q - j == 3 && (tl_same(t + j, 3, "bss", 3) || tl_same(t + j, 3, "str", 3))) {
-                    j = q + 1; q = tl_word(t, j, e); tl_put(t + j, q - j, 1);
-                }
-            } else {
-                if (t[i] != 32 && t[i] != 9 && t[e - 1] == 58) tl_put(t + i, e - 1 - i, 1);
-            }
+    if (g_uc_phase == 0) {
+        __tape_mem_set(g_source_map, 255L, 128L * 4L);
+        g_epoch++;
+        if (g_epoch == 0u) {
+            g_epoch = 1u;
+            __tape_mem_set(g_hepoch, 0L, (long)TLNK_UNIT_HASH * 4L);
         }
-        i = e + 1;
+        g_uc_first = -1;
+        g_uc_located = 0;
+        g_uc_lab = 0;
+        g_uc_i = 0;
+        g_uc_out_len = 0;
+        g_uc_out_ovf = 0;
+        g_uc_phase = 1;
     }
-    i = 0;
+    if (g_uc_phase == 1) {
+        i = g_uc_i;
+        start_i = i;
+        first = g_uc_first;
+        while (i < n) {
+            if (i - start_i >= 262144) {
+                g_uc_i = i;
+                g_uc_first = first;
+                return TLNK_CONTINUE;
+            }
+            e = (int)tl_find_nl(t, i, n);
+            if (e > i) {
+                if (t[i] == 46) {
+                    j = i + 1; q = tl_word(t, j, e);
+                    if (first < 0 && q - j == 4 && tl_same(t + j, 4, "unit", 4) && q < e && t[q] == 32) {
+                        int id, tail;
+                        if (tl_frame(t, q + 1, e, &id, &tail)) first = id;
+                    }
+                    if (q - j == 6 && tl_same(t + j, 6, "global", 6)) {
+                        j = q + 1; q = tl_word(t, j, e); tl_put(t + j, q - j, 2);
+                    } else if (q - j == 3 && (tl_same(t + j, 3, "bss", 3) || tl_same(t + j, 3, "str", 3))) {
+                        j = q + 1; q = tl_word(t, j, e); tl_put(t + j, q - j, 1);
+                    }
+                } else {
+                    if (t[i] != 32 && t[i] != 9 && t[e - 1] == 58) tl_put(t + i, e - 1 - i, 1);
+                }
+            }
+            i = e + 1;
+        }
+        g_uc_first = first;
+        g_uc_i = 0;
+        g_uc_phase = 2;
+        if (i - start_i >= 131072) return TLNK_CONTINUE;
+    }
+    o->len = g_uc_out_len;
+    o->overflow = g_uc_out_ovf;
+    i = g_uc_i;
+    start_i = i;
+    first = g_uc_first;
+    located = g_uc_located;
+    lab = g_uc_lab;
     while (i < n) {
+        if (i - start_i >= 262144) {
+            g_uc_i = i;
+            g_uc_first = first;
+            g_uc_located = located;
+            g_uc_lab = lab;
+            g_uc_out_len = o->len;
+            g_uc_out_ovf = o->overflow;
+            return TLNK_CONTINUE;
+        }
         e = (int)tl_find_nl(t, i, n);
         if (e > i) {
             if (t[i] == 46) {
@@ -819,6 +861,7 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u) {
         tl_o(o, 10);
         i = e + 1;
     }
+    g_uc_phase = 0;
     return 0;
 }
 
@@ -1505,7 +1548,13 @@ int main(int argc, char **argv) {
             return TLNK_NEED_MORE;
         }
         tl_st_hash_build_m1(&st, 0);
+        if (hdr[3] == 0) g_uc_phase = 0;
         rc = tl_unit_core(&st, &o, in_ptr ? in_ptr : "", (int)in_len, (int)hdr[1]);
+        if (rc == TLNK_CONTINUE) {
+            hdr[3] = 1;
+            hdr[6] = tl_state_save(&st);
+            return TLNK_CONTINUE;
+        }
         if (rc == TLNK_NEED_MORE || st.need_state) {
             hdr[12] = st.need_state_bytes;
             hdr[15] |= TLNK_FLAG_NEED_STATE;
@@ -1668,12 +1717,19 @@ int main(int argc, char **argv) {
                 return 0;
             }
             if (in_len > 262144LL) {
+                g_uc_phase = 0;
                 hdr[3] = 1;
                 return TLNK_CONTINUE;
             }
+            g_uc_phase = 0;
         }
         if (hdr[3] <= 1) {
             rc = tl_unit_core(&st, &o, in_ptr ? in_ptr : "", (int)in_len, (int)hdr[1]);
+            if (rc == TLNK_CONTINUE) {
+                hdr[3] = 1;
+                hdr[6] = tl_state_save(&st);
+                return TLNK_CONTINUE;
+            }
             if (rc == TLNK_NEED_MORE || st.need_state) {
                 hdr[12] = st.need_state_bytes;
                 hdr[15] |= TLNK_FLAG_NEED_STATE;
