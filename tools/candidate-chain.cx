@@ -1235,6 +1235,91 @@ static int cc_p3_tape_expected_receipt(const char *root, const char *snap, const
         if (rows != nexp) mf_ok = 0;
     }
     free(mb);
+    if (mf_ok) {
+        static const char *const pt_targets[5] = {
+            "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+        };
+        static const char *const pt_slugs[5] = {
+            "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"
+        };
+        for (int pi = 0; mf_ok && pi < 5; pi++) {
+            if (cf_tu_count_for(pt_targets[pi]) <= 0) continue;
+            char pdir[4400], pmf[4400], pmf_sha[65], prow[256];
+            long pmf_len = 0;
+            if (cx_fmt(pdir, sizeof pdir, "%s/../%s", tdir, pt_slugs[pi]) ||
+                cx_fmt(pmf, sizeof pmf, "%s/manifest.tsv", pdir) ||
+                cc_file_sha_len(pmf, pmf_sha, &pmf_len)) { mf_ok = 0; break; }
+            size_t pmn = 0;
+            char *pmb = cx_read(pmf, &pmn);
+            if (!pmb) { mf_ok = 0; break; }
+            char pleaves[16][96], pshas[16][65];
+            long plens[16];
+            int np = 0;
+            for (int ti = 0; mf_ok && ti < cf_tu_count(); ti++) {
+                const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti), *gs = cf_tu_guest(ti);
+                if (!tgt || !u || strcmp(tgt, pt_targets[pi]) != 0) continue;
+                if (np >= 16 || !gs || !gs[0]) { mf_ok = 0; break; }
+                char sp[4400], ssha[65];
+                long slen = 0;
+                if (cx_fmt(sp, sizeof sp, "%s/%s.tapeslice", pdir, u) ||
+                    cc_file_sha_len(sp, ssha, &slen) ||
+                    cx_fmt(pleaves[np], 96, "%s.tapeslice", u) ||
+                    cx_fmt(pshas[np], 65, "%s", ssha)) { mf_ok = 0; break; }
+                int xhit = -1;
+                for (int xk = 1; xk < nexp; xk++) {
+                    if (strcmp(exp_leaves[xk], pleaves[np]) == 0) { xhit = xk; break; }
+                }
+                if (xhit >= 0) {
+                    if (slen != exp_lens[xhit] || strcmp(ssha, exp_shas[xhit]) != 0) { mf_ok = 0; break; }
+                } else {
+                    size_t sn = 0;
+                    char *sb = cx_read(sp, &sn);
+                    int valid = (sb && sn >= 8 && !memcmp(sb, "UTAPEBIN", 8));
+                    free(sb);
+                    if (!valid) { mf_ok = 0; break; }
+                }
+                plens[np] = slen;
+                np++;
+            }
+            if (mf_ok) {
+                long at = 0; int rows = 0, seen[16];
+                for (int k = 0; k < 16; k++) seen[k] = 0;
+                while (at < (long)pmn) {
+                    long e = at, ln, o0 = 0, l0 = 0, o1 = 0, l1 = 0, o2 = 0, l2 = 0, o3 = 0, l3 = 0;
+                    while (e < (long)pmn && pmb[e] != '\n') e++;
+                    ln = e - at;
+                    if (ln > 0 && pmb[at + ln - 1] == '\r') ln--;
+                    if (ln > 0 && pmb[at] != '#') {
+                        if (tx_field(pmb + at, ln, '\t', 0, &o0, &l0) != 0 ||
+                            tx_field(pmb + at, ln, '\t', 1, &o1, &l1) != 0 ||
+                            tx_field(pmb + at, ln, '\t', 2, &o2, &l2) != 0 ||
+                            tx_field(pmb + at, ln, '\t', 3, &o3, &l3) == 0) { mf_ok = 0; break; }
+                        int hit = -1;
+                        for (int k = 0; k < np; k++) {
+                            long kl = (long)strlen(pleaves[k]);
+                            if (l0 == kl && tx_same(pmb + at + o0, l0, pleaves[k], kl)) { hit = k; break; }
+                        }
+                        if (hit < 0 || seen[hit] || l1 != 64 || !tx_same(pmb + at + o1, 64, pshas[hit], 64)) { mf_ok = 0; break; }
+                        char wlen[32];
+                        if (cx_fmt(wlen, sizeof wlen, "%ld", plens[hit]) ||
+                            l2 != (long)strlen(wlen) || !tx_same(pmb + at + o2, l2, wlen, l2)) { mf_ok = 0; break; }
+                        seen[hit] = 1;
+                        rows++;
+                    }
+                    at = e + 1;
+                }
+                if (rows != np) mf_ok = 0;
+            }
+            free(pmb);
+            if (mf_ok) {
+                if (cx_fmt(prow, sizeof prow, "%s_mf_sha=%s\n%s_mf_bytes=%ld\n",
+                           pt_slugs[pi], pmf_sha, pt_slugs[pi], pmf_len)) { mf_ok = 0; break; }
+                size_t tl = strlen(tu_extra), pl = strlen(prow);
+                if (tl + pl + 1 > sizeof tu_extra) { mf_ok = 0; break; }
+                mm_copy(tu_extra + tl, (long)(sizeof tu_extra - tl), prow, (long)(pl + 1));
+            }
+        }
+    }
     if (!mf_ok) return -1;
     if (cx_fmt(rec_out, rcap,
                "p3-tape-receipt-v1\n"
@@ -1403,6 +1488,77 @@ static void cc_ensure_p3_tape(const char *root, const char *snap, const char *ru
         }
         free(nb);
     }
+    {
+        static const char *const pt_targets[5] = {
+            "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+        };
+        static const char *const pt_slugs[5] = {
+            "lnx-arm64", "osx-x86_64", "osx-arm64", "win-x86_64", "win-arm64"
+        };
+        for (int pi = 0; pi < 5; pi++) {
+            if (cf_tu_count_for(pt_targets[pi]) <= 0) continue;
+            char pdir[4400], pmf[4400], pmf_tmp[4400], pmf_buf[8192];
+            size_t pmf_pos = 0;
+            if (cx_fmt(pdir, sizeof pdir, "%s/%s", tbase, pt_slugs[pi]) ||
+                cx_fmt(pmf, sizeof pmf, "%s/manifest.tsv", pdir) ||
+                cx_fmt(pmf_tmp, sizeof pmf_tmp, "%s/.manifest.new.%d", pdir, (int)sy_pid())) die("path", "p3-tape-portable");
+            if (sy_mkdir(pdir, 0755) && fsize(pdir) < 0) die("mkdir", pdir);
+            for (int ti = 0; ti < cf_tu_count(); ti++) {
+                const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti), *gs = cf_tu_guest(ti);
+                if (!tgt || !u || strcmp(tgt, pt_targets[pi]) != 0) continue;
+                char psl[4400], xsl[4400], psha[65], prow[256];
+                if (cx_fmt(psl, sizeof psl, "%s/%s.tapeslice", pdir, u) ||
+                    cx_fmt(xsl, sizeof xsl, "%s/%s.tapeslice", tdir, u)) die("path", "p3-tape-portable-unit");
+                int copied = 0;
+                if (fsize(xsl) > 0) {
+                    size_t xn = 0;
+                    char *xb = cx_read(xsl, &xn);
+                    if (!xb || !xn || cx_write(psl, xb, xn)) { free(xb); die("copy portable tapeslice", psl); }
+                    free(xb);
+                    copied = 1;
+                }
+                for (int pj = 0; !copied && pj < pi; pj++) {
+                    char prev_sl[4400];
+                    if (cx_fmt(prev_sl, sizeof prev_sl, "%s/%s/%s.tapeslice", tbase, pt_slugs[pj], u) == 0 && fsize(prev_sl) > 0) {
+                        size_t pn = 0;
+                        char *pb = cx_read(prev_sl, &pn);
+                        if (!pb || !pn || cx_write(psl, pb, pn)) { free(pb); die("copy portable tapeslice", psl); }
+                        free(pb);
+                        copied = 1;
+                    }
+                }
+                if (!copied) {
+                    char ug_cx[4400], ug_s[4400];
+                    if (!gs || !gs[0] ||
+                        cx_fmt(ug_cx, sizeof ug_cx, "%s/%s", snap, gs) ||
+                        cx_fmt(ug_s, sizeof ug_s, "%s/.%s_guest.s", pdir, u)) die("path", "p3-tape-portable-guest");
+                    if (fsize(ug_cx) <= 0) die("REFUSE routed portable guest missing", ug_cx);
+                    {
+                        char *cv[] = {ug_cx, (char *)"-S", (char *)"-o", ug_s, 0};
+                        if (bound_sh(root, cv) || fsize(ug_s) <= 0) die("p3 routed portable guest compile", ug_s);
+                    }
+                    {
+                        char *pv[] = {tpk_tool, (char *)"--", ug_s, (char *)"-o", psl, 0};
+                        int prc = bound_sh(root, pv);
+                        (void)sy_unlink(ug_s);
+                        if (prc || fsize(psl) <= 0) die("p3 routed portable tapepack", psl);
+                    }
+                }
+                step_hash(psl, psha);
+                long pbytes = fsize(psl);
+                if (pbytes <= 0 || cx_fmt(prow, sizeof prow, "%s.tapeslice\t%s\t%ld\n", u, psha, pbytes))
+                    die("hash portable tapeslice", psl);
+                size_t rl = strlen(prow);
+                if (pmf_pos + rl >= sizeof pmf_buf) die("portable manifest overflow", pmf);
+                mm_copy(pmf_buf + pmf_pos, (long)(sizeof pmf_buf - pmf_pos), prow, (long)rl);
+                pmf_pos += rl;
+            }
+            if (cx_write(pmf_tmp, pmf_buf, pmf_pos) || sy_rename(pmf_tmp, pmf)) {
+                (void)sy_unlink(pmf_tmp);
+                die("write portable tape manifest", pmf);
+            }
+        }
+    }
     if (cc_p3_tape_expected_receipt(root, snap, tdir, rec_text, sizeof rec_text,
                                     so_sha, &so_len, m53_sha, &m53_len, mf_sha, &mf_len) ||
         cx_write(rec_tmp, rec_text, strlen(rec_text)) ||
@@ -1522,8 +1678,17 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
             if (nkeys >= CC_TAPE_MAX) { free(b); die("REFUSE too many cf_tu tape units", u); }
             char up[4400], row[256];
             if (cx_fmt(keys[nkeys], sizeof keys[nkeys], "tape/%s/%s.tapeslice", pt_slugs[pi], u) ||
-                cx_fmt(up, sizeof up, "%s/%s.tapeslice", tdir, u) ||
-                cc_file_sha_len(up, want_sha[nkeys], &want_len[nkeys]) ||
+                cx_fmt(up, sizeof up, "%s/../%s/%s.tapeslice", tdir, pt_slugs[pi], u)) {
+                free(b);
+                die("REFUSE routed portable guest path", u);
+            }
+            if (fsize(up) <= 0) {
+                if (cx_fmt(up, sizeof up, "%s/%s.tapeslice", tdir, u)) {
+                    free(b);
+                    die("REFUSE routed portable guest path", u);
+                }
+            }
+            if (cc_file_sha_len(up, want_sha[nkeys], &want_len[nkeys]) ||
                 cx_fmt(row, sizeof row, "%s.tapeslice\t%s\t%ld\n", u, want_sha[nkeys], want_len[nkeys])) {
                 free(b);
                 die("REFUSE routed portable guest missing", u);
