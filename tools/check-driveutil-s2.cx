@@ -14,6 +14,7 @@
 #pragma unisa use mem.heap
 #pragma unisa use runtime.tape_exec
 #pragma unisa use cxlib.genkit
+#pragma unisa use cxlib.tapeasmffi
 
 /* Oracle copied verbatim from src/driveutil.cx (product modules are not importable from tools/). */
 static int native_sb(const char *b, long k) {
@@ -46,30 +47,6 @@ static void ck(int ok, const char *name) {
 #define slen gk_strlen
 #define rd gk_rd_le
 #define has_bytes gk_has_bytes
-/* BSS [dlen,inoff): exact byte equality, except 4/8-byte aligned arena-relocated host-pointer words. */
-static int bss_equal(const unsigned char *a, const unsigned char *b, unsigned long long dlen, unsigned long long inoff, unsigned long long lim) {
-    unsigned long long ba = (unsigned long long)a, bb = (unsigned long long)b;
-    unsigned long long z = dlen;
-    while (z < inoff) {
-        if ((z & 3ULL) == 0ULL) {
-            if (z + 8ULL <= inoff) {
-                unsigned long long wa = rd(a + z, 8), wb = rd(b + z, 8);
-                if (wa != wb && wa >= ba && wb >= bb && (wa - ba) < lim && (wb - bb) < lim && (wa - ba) == (wb - bb)) {
-                    z += 8ULL;
-                    continue;
-                }
-            }
-            if (z + 4ULL <= inoff) {
-                if (rd(a + z, 4) != rd(b + z, 4)) return 0;
-                z += 4ULL;
-                continue;
-            }
-        }
-        if (a[z] != b[z]) return 0;
-        z++;
-    }
-    return 1;
-}
 static int run_tool(char **av, int secs) {
     char *o = 0; size_t on = 0; int rc = cx_runv_timeout(av, secs, &o, &on);
     if (rc != 0 && o && on) sy_eprintf("%.*s\n", (int)(on > 4000 ? 4000 : on), o);
@@ -104,15 +81,6 @@ static int setup_asm(void) {
     }
     return 0;
 }
-static void call_asm_bind(unsigned char *mem, unsigned long long lim) {
-    unsigned long a0=(unsigned long)mem, a1=(unsigned long)lim; int k[2]={SY_FFI_ULONG,SY_FFI_ULONG}; void *v[2]={&a0,&a1};
-    (void)sy_ffi_call(g_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
-}
-static long call_asm_run(const unsigned long long *args) {
-    unsigned long a0=(unsigned long)args; int k[1]={SY_FFI_ULONG}; void *v[1]={&a0}; long ret=-999;
-    if (sy_ffi_call(g_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999;
-    return ret;
-}
 static int run_one(int asm_mode, const unsigned char *slice, long sl, const unsigned char *in, long inn,
                    unsigned long long result[5], unsigned char **mem_out, unsigned long long *lim_out) {
     unsigned long long doff=rd(slice+64+24+4,8), dlen=rd(slice+64+24+12,8), boff=rd(slice+64+48+4,8), bsz=rd(slice+boff,8);
@@ -136,7 +104,7 @@ static int run_one(int asm_mode, const unsigned char *slice, long sl, const unsi
     args[4]=2; args[5]=(unsigned long long)ga; args[6]=(unsigned long long)result; args[7]=(unsigned long long)sl;
     args[8]=asm_mode?(unsigned long long)g_asm_disp:0; args[9]=(unsigned long long)mem;
     args[10]=(unsigned long long)ibm; args[11]=ibcap;
-    if (asm_mode) { call_asm_bind(mem,lim); rc=call_asm_run(args); } else rc=(long)tape_run_cx(args);
+    if (asm_mode) { taf_bind(g_asm_bind, mem,lim); rc=(long)taf_run(g_asm_run, args); } else rc=(long)tape_run_cx(args);
     mm_free(ibm); *mem_out=mem; *lim_out=lim; return (int)rc;
 }
 static int file_hint(const char *path) {
@@ -208,7 +176,7 @@ static int run_fixtures(const unsigned char *slice, long sl, const char *label) 
         if (rcp != nat || rca != nat || rcp != (int)rp[1] || rca != (int)ra[1]) bad = 1;
         if (rp[1] != ra[1] || rp[2] != ra[2] || rp[2] == 0) bad = 1;
         if (!mp || !ma || lp != la || inoff + (unsigned long long)rn + 2ULL > lp ||
-            !mm_same(mp, ma, (long)dlen) || !bss_equal(mp, ma, dlen, inoff, lp) ||
+            !mm_same(mp, ma, (long)dlen) || !taf_bss_equal(mp, ma, dlen, inoff, lp) ||
             !mm_same(mp+inoff, ma+inoff, rn+2)) bad = 1;
         if (bad) {
             ok = 0;
@@ -226,8 +194,8 @@ static int bss_sensitivity(const unsigned char *slice, long sl) {
     int ok;
     if (!a || !b) { if (a) mm_free(a); if (b) mm_free(b); return 0; }
     mm_fill(a,(long)inoff,0x5a,(long)inoff); mm_fill(b,(long)inoff,0x5a,(long)inoff);
-    ok=bss_equal(a,b,dlen,inoff,inoff);
-    if (ok) { b[dlen+32]^=0xffU; ok=!bss_equal(a,b,dlen,inoff,inoff); }
+    ok=taf_bss_equal(a,b,dlen,inoff,inoff);
+    if (ok) { b[dlen+32]^=0xffU; ok=!taf_bss_equal(a,b,dlen,inoff,inoff); }
     if (!ok) sy_printf("FAIL\tdriveutil-s2.bss-sensitivity\tflip-offset=%llu\n",dlen+32);
     mm_free(a); mm_free(b);
     return ok;
@@ -285,19 +253,19 @@ static int abi_edges(const unsigned char *slice, long sl) {
     if (!b) return 0;
     g_budget = 200000000ULL;
     rcp=run_one(0,slice,sl,0,0,rp,&mp,&lp); rca=run_one(1,slice,sl,0,0,ra,&ma,&la);
-    ok=(rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff,lp));
+    ok=(rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && taf_bss_equal(mp,ma,dlen,inoff,lp));
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     rcp=run_one(0,slice,sl,0,4,rp,&mp,&lp); rca=run_one(1,slice,sl,0,4,ra,&ma,&la);
-    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff,lp));
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && taf_bss_equal(mp,ma,dlen,inoff,lp));
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     for (long i=0;i<1048577;i++) b[i]=(unsigned char)'a';
     b[0]=1; b[1048577]=0;
     rcp=run_one(0,slice,sl,b,1048578,rp,&mp,&lp); rca=run_one(1,slice,sl,b,1048578,ra,&ma,&la);
-    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff,lp));
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && taf_bss_equal(mp,ma,dlen,inoff,lp));
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     /* data non-empty (non-null pointer into the arena) with length 0: guest returns 0 like the native empty path */
     rcp=run_one(0,slice,sl,b,0,rp,&mp,&lp); rca=run_one(1,slice,sl,b,0,ra,&ma,&la);
-    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && bss_equal(mp,ma,dlen,inoff,lp) && native_cx("")==0);
+    ok &= (rp[0]==0 && ra[0]==0 && rcp==0 && rca==0 && rp[1]==0 && ra[1]==0 && rp[2]==ra[2] && rp[2]>0 && lp==la && mp && ma && taf_bss_equal(mp,ma,dlen,inoff,lp) && native_cx("")==0);
     if (mp) mm_free(mp); if (ma) mm_free(ma);
     mm_free(b);
     g_budget = saved;

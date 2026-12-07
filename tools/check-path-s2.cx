@@ -20,6 +20,7 @@
 #pragma unisa use runtime.tape_exec
 #pragma unisa use cxlib.genkit
 #pragma unisa use driver.path
+#pragma unisa use cxlib.tapeasmffi
 
 static int g_pass, g_fail;
 static void *g_asm_run, *g_asm_bind, *g_asm_disp;
@@ -30,31 +31,6 @@ enum { PATH_S2_BAD = 2147483646 };
 #define slen gk_strlen
 #define rd gk_rd_le
 #define has_bytes gk_has_bytes
-/* BSS bytes [dlen,inoff): exact byte equality, except 4/8-byte aligned arena-relocated host-pointer words. */
-static int bss_equal(const unsigned char *a, const unsigned char *b, unsigned long long dlen, unsigned long long inoff, unsigned long long lim) {
-    unsigned long long ba = (unsigned long long)a, bb = (unsigned long long)b;
-    unsigned long long z = dlen;
-    while (z < inoff) {
-        if ((z & 3ULL) == 0ULL) {
-            if (z + 8ULL <= inoff) {
-                unsigned long long wa = rd(a + z, 8), wb = rd(b + z, 8);
-                if (wa != wb && wa >= ba && wb >= bb && (wa - ba) < lim && (wb - bb) < lim && (wa - ba) == (wb - bb)) {
-                    z += 8ULL;
-                    continue;
-                }
-            }
-            if (z + 4ULL <= inoff) {
-                if (rd(a + z, 4) != rd(b + z, 4)) return 0;
-                z += 4ULL;
-                continue;
-            }
-        }
-        if (a[z] != b[z]) return 0;
-        z++;
-    }
-    return 1;
-}
-
 static void ck(int ok, const char *name) {
     if (ok) { g_pass++; sy_printf("PASS\tpath-s2.%s\n", name); }
     else { g_fail++; sy_eprintf("FAIL\tpath-s2.%s\n", name); }
@@ -107,16 +83,6 @@ static int setup_asm(void) {
     }
     return 0;
 }
-static void call_asm_bind(unsigned char *mem, unsigned long long lim) {
-    unsigned long a0 = (unsigned long)mem, a1 = (unsigned long)lim;
-    int k[2] = {SY_FFI_ULONG, SY_FFI_ULONG}; void *v[2] = {&a0, &a1};
-    (void)sy_ffi_call(g_asm_bind, SY_FFI_VOID, k, v, 2, 2, 0);
-}
-static long call_asm_run(const unsigned long long *args) {
-    unsigned long a0 = (unsigned long)args; int k[1] = {SY_FFI_ULONG}; void *v[1] = {&a0};
-    long ret = -999; if (sy_ffi_call(g_asm_run, SY_FFI_LONG, k, v, 1, 1, &ret) != 0) return -999;
-    return ret;
-}
 static int run_one(int asm_mode, const unsigned char *slice, long sl, const unsigned char *in, long inn,
                    unsigned long long result[5], unsigned char **mem_out, unsigned long long *lim_out) {
     unsigned long long doff, dlen, boff, bsz, daln, inoff, inend, argat, argoff, lim, ibcap;
@@ -158,8 +124,8 @@ static int run_one(int asm_mode, const unsigned char *slice, long sl, const unsi
     args[7] = (unsigned long long)sl; args[8] = asm_mode ? (unsigned long long)g_asm_disp : 0ULL;
     args[9] = (unsigned long long)mem; args[10] = (unsigned long long)ibm; args[11] = ibcap;
     if (asm_mode) {
-        call_asm_bind(mem, lim);
-        rc = call_asm_run(args);
+        taf_bind(g_asm_bind, mem, lim);
+        rc = (long)taf_run(g_asm_run, args);
     } else {
         rc = (long)tape_run_cx(args);
     }
@@ -213,7 +179,7 @@ static int run_fixtures(const unsigned char *slice, long sl, int mutated, const 
         if (rp[2] != ra[2] || rp[2] == 0) bad = 1;
         /* Arena: compare DATA and the input window (guest-visible bytes); runtime argv/BSS bookkeeping is not guest output. */
         if (!mp || !ma || lp != la || inoff + (unsigned long long)rn + 2ULL > lp ||
-            !mm_same(mp, ma, (long)dlen) || !bss_equal(mp, ma, dlen, inoff, lp) ||
+            !mm_same(mp, ma, (long)dlen) || !taf_bss_equal(mp, ma, dlen, inoff, lp) ||
             !mm_same(mp + inoff, ma + inoff, rn + 2)) bad = 1;
         if ((int)rp[1] != nat) bad = 1;
         if (bad) {
@@ -242,7 +208,7 @@ static int abi_case(const unsigned char *slice, long sl, const unsigned char *in
     int ok = (rp[0] == 0 && ra[0] == 0 && rcp == expected && rca == expected &&
               rp[1] == (unsigned long long)expected && ra[1] == (unsigned long long)expected &&
               rp[2] == ra[2] && rp[2] > 0 && lp == la && mp && ma &&
-              mm_same(mp, ma, (long)dlen) && bss_equal(mp, ma, dlen, inoff, lp) &&
+              mm_same(mp, ma, (long)dlen) && taf_bss_equal(mp, ma, dlen, inoff, lp) &&
               mm_same(mp + inoff, ma + inoff, inn));
     if (!ok) sy_printf("FAIL\tpath-s2.abi\t%s\texpected=%d\tportable=%d\tasm=%d\trc=%d/%d\tsteps=%llu/%llu\n",
                        name, expected, (int)rp[1], (int)ra[1], rcp, rca, rp[2], ra[2]);
@@ -280,8 +246,8 @@ static int bss_sensitivity(const unsigned char *slice, long sl) {
     int ok;
     if (!a || !b) { if (a) mm_free(a); if (b) mm_free(b); return 0; }
     mm_fill(a,(long)inoff,0x5a,(long)inoff); mm_fill(b,(long)inoff,0x5a,(long)inoff);
-    ok = bss_equal(a,b,dlen,inoff,inoff);
-    if (ok) { b[dlen+32] ^= 0xffU; ok = !bss_equal(a,b,dlen,inoff,inoff); }
+    ok = taf_bss_equal(a,b,dlen,inoff,inoff);
+    if (ok) { b[dlen+32] ^= 0xffU; ok = !taf_bss_equal(a,b,dlen,inoff,inoff); }
     if (!ok) sy_printf("FAIL\tpath-s2.bss-sensitivity\tflip-offset=%llu\n", dlen+32);
     mm_free(a); mm_free(b);
     return ok;
