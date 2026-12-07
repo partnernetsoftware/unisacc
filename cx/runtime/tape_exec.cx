@@ -57,6 +57,9 @@ static unsigned int te_stat_kind_nibble(unsigned char ch) {
 }
 
 static unsigned int te_rd_u32(const unsigned char *p) {
+    if ((((unsigned long long)p) & 3ULL) == 0ULL) {
+        return *(const unsigned int *)p;
+    }
     return ((unsigned int)p[0]) |
            (((unsigned int)p[1]) << 8) |
            (((unsigned int)p[2]) << 16) |
@@ -68,17 +71,27 @@ static int te_rd_i32(const unsigned char *p) {
 }
 
 static unsigned long long te_rd_u64(const unsigned char *p) {
-    unsigned long long lo = (unsigned long long)te_rd_u32(p);
-    unsigned long long hi = (unsigned long long)te_rd_u32(p + 4);
-    return lo | (hi << 32);
+    if ((((unsigned long long)p) & 7ULL) == 0ULL) {
+        return *(const unsigned long long *)p;
+    }
+    return ((unsigned long long)te_rd_u32(p)) |
+           (((unsigned long long)te_rd_u32(p + 4)) << 32);
 }
 
 static void te_wr_u16(unsigned char *p, unsigned int v) {
+    if ((((unsigned long long)p) & 1ULL) == 0ULL) {
+        *(unsigned short *)p = (unsigned short)v;
+        return;
+    }
     p[0] = (unsigned char)(v & 0xffU);
     p[1] = (unsigned char)((v >> 8) & 0xffU);
 }
 
 static void te_wr_u32(unsigned char *p, unsigned int v) {
+    if ((((unsigned long long)p) & 3ULL) == 0ULL) {
+        *(unsigned int *)p = v;
+        return;
+    }
     p[0] = (unsigned char)(v & 0xffU);
     p[1] = (unsigned char)((v >> 8) & 0xffU);
     p[2] = (unsigned char)((v >> 16) & 0xffU);
@@ -86,11 +99,18 @@ static void te_wr_u32(unsigned char *p, unsigned int v) {
 }
 
 static void te_wr_u64(unsigned char *p, unsigned long long v) {
+    if ((((unsigned long long)p) & 7ULL) == 0ULL) {
+        *(unsigned long long *)p = v;
+        return;
+    }
     te_wr_u32(p, (unsigned int)(v & 0xffffffffULL));
     te_wr_u32(p + 4, (unsigned int)(v >> 32));
 }
 
 static unsigned short te_rd_u16(const unsigned char *p) {
+    if ((((unsigned long long)p) & 1ULL) == 0ULL) {
+        return *(const unsigned short *)p;
+    }
     return (unsigned short)(((unsigned int)p[0]) | (((unsigned int)p[1]) << 8));
 }
 
@@ -259,7 +279,7 @@ static int te_mem_check(unsigned long long mem_base, unsigned long long mem_limi
                         const TeMapTab *mt, unsigned long long addr,
                         unsigned long long width, unsigned long long req_prot) {
     if (mem_base == 0ULL) return -14;
-    if (addr >= mem_base && mem_limit >= width && (addr - mem_base) <= (mem_limit - width)) {
+    if (mem_limit >= width && (addr - mem_base) <= (mem_limit - width)) {
         return 0;
     }
     return te_map_access(mt, addr, width, req_prot);
@@ -560,6 +580,10 @@ long long tape_run_cx(const unsigned long long *args) {
     regs[7] = stack_top;
 
     pc = code_base + entry_off;
+    {
+        unsigned long long mem_limit_m8 = (mem_limit >= 8ULL) ? (mem_limit - 8ULL) : 0ULL;
+        int has_arena_8 = (mem_base != 0ULL && mem_limit >= 8ULL) ? 1 : 0;
+        unsigned long long stack_hi = (mode_flags == 4ULL && args[5] != 0ULL) ? args[5] : (mem_base + mem_limit);
 
     for (;;) {
         unsigned char op;
@@ -578,7 +602,10 @@ long long tape_run_cx(const unsigned long long *args) {
 
         /* Inline fast paths for hot instructions (safe fallback to tape_decode_cx). */
         op = *pc;
-        if (op >= 2U && op <= 20U) {
+        switch (op) {
+        case 2U: case 3U: case 4U: case 5U: case 6U: case 7U: case 8U:
+        case 9U: case 10U: case 11U: case 12U: case 13U: case 14U:
+        case 15U: case 16U: case 17U: case 18U: case 19U: case 20U:
             if (pc + 3 <= code_end && (pc[2] & 0xf0U) == 0xf0U) {
                 unsigned long long a, b;
                 r0 = (unsigned int)(pc[1] & 15U);
@@ -631,7 +658,8 @@ long long tape_run_cx(const unsigned long long *args) {
                 }
                 continue;
             }
-        } else if (op == 1U) {
+            break;
+        case 1U:
             if (pc + 2 <= code_end) {
                 r0 = (unsigned int)(pc[1] & 15U);
                 r1 = (unsigned int)(pc[1] >> 4);
@@ -640,86 +668,200 @@ long long tape_run_cx(const unsigned long long *args) {
                 regs[r0] = regs[r1];
                 continue;
             }
-        } else if (op == 0U) {
-            if (pc + 4 <= code_end && (pc[1] & 0xf0U) == 0xf0U && pc[2] == 0U && (pc[3] & 0x80U) == 0U) {
-                unsigned long long v = (unsigned long long)pc[3];
-                if ((v & 64ULL) != 0ULL) v = v | ~0x7fULL;
-                r0 = (unsigned int)(pc[1] & 15U);
-                pc = pc + 4;
-                rem_budget = rem_budget - 1ULL;
-                regs[r0] = v;
-                continue;
-            }
-        } else if (op == 21U || op == 22U) {
-            if (pc + 4 <= code_end && pc[2] == 0U && (pc[3] & 0x80U) == 0U) {
-                unsigned long long off_v = (unsigned long long)pc[3];
-                unsigned long long base_v, addr;
-                unsigned char *mp;
-                if ((off_v & 64ULL) != 0ULL) off_v = off_v | ~0x7fULL;
-                r0 = (unsigned int)(pc[1] & 15U);
-                r1 = (unsigned int)(pc[1] >> 4);
-                pc = pc + 4;
-                rem_budget = rem_budget - 1ULL;
-                base_v = (op == 21U) ? regs[r1] : regs[r0];
-                addr = base_v + off_v;
-                if ((long long)off_v >= 0LL) {
-                    if (addr < base_v) goto fail_memory;
-                } else {
-                    if (addr >= base_v) goto fail_memory;
-                }
-                if (!(mem_base != 0ULL && addr >= mem_base && mem_limit >= 8ULL && (addr - mem_base) <= (mem_limit - 8ULL))) {
-                    if (mem_base == 0ULL || te_map_access(&mtab, addr, 8ULL, (op == 21U) ? 1ULL : 2ULL) != 0) {
-                        goto fail_memory;
+            break;
+        case 0U:
+            if (pc + 4 <= code_end && (pc[1] & 0xf0U) == 0xf0U) {
+                unsigned char tag = pc[2];
+                unsigned long long v = 0ULL;
+                unsigned int ilen = 0U;
+                if (tag == 0U) {
+                    unsigned char b0 = pc[3];
+                    if ((b0 & 0x80U) == 0U) {
+                        v = (unsigned long long)b0;
+                        if ((b0 & 64U) != 0U) v = v | ~0x7fULL;
+                        ilen = 4U;
+                    } else if (pc + 5 <= code_end && (pc[4] & 0x80U) == 0U) {
+                        unsigned char b1 = pc[4];
+                        if (!(b1 == 0U && (b0 & 64U) == 0U) && !(b1 == 127U && (b0 & 64U) != 0U)) {
+                            v = (unsigned long long)(b0 & 0x7fU) | ((unsigned long long)b1 << 7);
+                            if ((b1 & 64U) != 0U) v = v | ~0x3fffULL;
+                            ilen = 5U;
+                        }
+                    } else if (pc + 6 <= code_end && (pc[4] & 0x80U) != 0U && (pc[5] & 0x80U) == 0U) {
+                        unsigned char b1 = pc[4], b2 = pc[5];
+                        if (!(b2 == 0U && (b1 & 64U) == 0U) && !(b2 == 127U && (b1 & 64U) != 0U)) {
+                            v = (unsigned long long)(b0 & 0x7fU)
+                              | ((unsigned long long)(b1 & 0x7fU) << 7)
+                              | ((unsigned long long)b2 << 14);
+                            if ((b2 & 64U) != 0U) v = v | ~0x1fffffULL;
+                            ilen = 6U;
+                        }
+                    }
+                } else if (tag == 1U) {
+                    unsigned char b0 = pc[3];
+                    if ((b0 & 0x80U) == 0U) {
+                        v = (unsigned long long)b0;
+                        ilen = 4U;
+                    } else if (pc + 5 <= code_end && pc[4] != 0U && (pc[4] & 0x80U) == 0U) {
+                        v = (unsigned long long)(b0 & 0x7fU) | ((unsigned long long)pc[4] << 7);
+                        ilen = 5U;
+                    } else if (pc + 6 <= code_end && (pc[4] & 0x80U) != 0U && pc[5] != 0U && (pc[5] & 0x80U) == 0U) {
+                        v = (unsigned long long)(b0 & 0x7fU)
+                          | ((unsigned long long)(pc[4] & 0x7fU) << 7)
+                          | ((unsigned long long)pc[5] << 14);
+                        ilen = 6U;
                     }
                 }
-                mp = (unsigned char *)addr;
-                if (op == 21U) regs[r0] = te_rd_u64(mp);
-                else te_wr_u64(mp, regs[r1]);
-                continue;
+                if (ilen != 0U) {
+                    r0 = (unsigned int)(pc[1] & 15U);
+                    pc = pc + ilen;
+                    rem_budget = rem_budget - 1ULL;
+                    regs[r0] = v;
+                    continue;
+                }
             }
-        } else if (op == 23U || op == 24U) {
-            if (pc + 6 <= code_end && pc[2] == 0U && (pc[3] & 0x80U) == 0U && pc[4] <= 1U) {
-                unsigned long long w = (unsigned long long)pc[5];
-                if (w == 1ULL || w == 2ULL || w == 4ULL || w == 8ULL) {
-                    unsigned long long off_v = (unsigned long long)pc[3];
+            break;
+        case 21U:
+        case 22U:
+            if (pc + 4 <= code_end && pc[2] == 0U) {
+                unsigned char b0 = pc[3];
+                unsigned long long off_v = 0ULL;
+                unsigned int ilen = 0U;
+                if ((b0 & 0x80U) == 0U) {
+                    off_v = (unsigned long long)b0;
+                    if ((b0 & 64U) != 0U) off_v = off_v | ~0x7fULL;
+                    ilen = 4U;
+                } else if (pc + 5 <= code_end && (pc[4] & 0x80U) == 0U) {
+                    unsigned char b1 = pc[4];
+                    if (!(b1 == 0U && (b0 & 64U) == 0U) && !(b1 == 127U && (b0 & 64U) != 0U)) {
+                        off_v = (unsigned long long)(b0 & 0x7fU) | ((unsigned long long)b1 << 7);
+                        if ((b1 & 64U) != 0U) off_v = off_v | ~0x3fffULL;
+                        ilen = 5U;
+                    }
+                } else if (pc + 6 <= code_end && (pc[4] & 0x80U) != 0U && (pc[5] & 0x80U) == 0U) {
+                    unsigned char b1 = pc[4], b2 = pc[5];
+                    if (!(b2 == 0U && (b1 & 64U) == 0U) && !(b2 == 127U && (b1 & 64U) != 0U)) {
+                        off_v = (unsigned long long)(b0 & 0x7fU)
+                              | ((unsigned long long)(b1 & 0x7fU) << 7)
+                              | ((unsigned long long)b2 << 14);
+                        if ((b2 & 64U) != 0U) off_v = off_v | ~0x1fffffULL;
+                        ilen = 6U;
+                    }
+                }
+                if (ilen != 0U) {
                     unsigned long long base_v, addr;
                     unsigned char *mp;
-                    if ((off_v & 64ULL) != 0ULL) off_v = off_v | ~0x7fULL;
                     r0 = (unsigned int)(pc[1] & 15U);
                     r1 = (unsigned int)(pc[1] >> 4);
-                    pc = pc + 6;
+                    pc = pc + ilen;
                     rem_budget = rem_budget - 1ULL;
-                    base_v = (op == 23U) ? regs[r1] : regs[r0];
+                    base_v = (op == 21U) ? regs[r1] : regs[r0];
                     addr = base_v + off_v;
                     if ((long long)off_v >= 0LL) {
                         if (addr < base_v) goto fail_memory;
                     } else {
                         if (addr >= base_v) goto fail_memory;
                     }
-                    if (!(mem_base != 0ULL && addr >= mem_base && mem_limit >= w && (addr - mem_base) <= (mem_limit - w))) {
-                        if (mem_base == 0ULL || te_map_access(&mtab, addr, w, (op == 23U) ? 1ULL : 2ULL) != 0) {
+                    if (!(has_arena_8 && (addr - mem_base) <= mem_limit_m8)) {
+                        if (mem_base == 0ULL || te_map_access(&mtab, addr, 8ULL, (op == 21U) ? 1ULL : 2ULL) != 0) {
                             goto fail_memory;
                         }
                     }
                     mp = (unsigned char *)addr;
-                    if (op == 23U) {
-                        if (w == 8ULL) regs[r0] = te_rd_u64(mp);
-                        else if (w == 4ULL) regs[r0] = (unsigned long long)(long long)te_rd_i32(mp);
-                        else if (w == 2ULL) regs[r0] = (unsigned long long)(long long)(short)te_rd_u16(mp);
-                        else regs[r0] = (unsigned long long)(long long)(signed char)mp[0];
-                    } else {
-                        unsigned long long v = regs[r1];
-                        if (w == 8ULL) te_wr_u64(mp, v);
-                        else if (w == 4ULL) te_wr_u32(mp, (unsigned int)v);
-                        else if (w == 2ULL) te_wr_u16(mp, (unsigned int)v);
-                        else mp[0] = (unsigned char)(v & 0xffU);
-                    }
+                    if (op == 21U) regs[r0] = te_rd_u64(mp);
+                    else te_wr_u64(mp, regs[r1]);
                     continue;
                 }
             }
-        } else if (op == 28U) {
+            break;
+        case 23U:
+        case 24U:
+            if (pc + 6 <= code_end && pc[2] == 0U) {
+                unsigned char b0 = pc[3];
+                unsigned long long off_v = 0ULL;
+                unsigned int wpos = 0U;
+                if ((b0 & 0x80U) == 0U) {
+                    off_v = (unsigned long long)b0;
+                    if ((b0 & 64U) != 0U) off_v = off_v | ~0x7fULL;
+                    wpos = 4U;
+                } else if (pc + 7 <= code_end && (pc[4] & 0x80U) == 0U) {
+                    unsigned char b1 = pc[4];
+                    if (!(b1 == 0U && (b0 & 64U) == 0U) && !(b1 == 127U && (b0 & 64U) != 0U)) {
+                        off_v = (unsigned long long)(b0 & 0x7fU) | ((unsigned long long)b1 << 7);
+                        if ((b1 & 64U) != 0U) off_v = off_v | ~0x3fffULL;
+                        wpos = 5U;
+                    }
+                }
+                if (wpos != 0U && pc[wpos] <= 1U) {
+                    unsigned long long w = (unsigned long long)pc[wpos + 1U];
+                    if (w == 1ULL || w == 2ULL || w == 4ULL || w == 8ULL) {
+                        unsigned long long base_v, addr;
+                        unsigned char *mp;
+                        r0 = (unsigned int)(pc[1] & 15U);
+                        r1 = (unsigned int)(pc[1] >> 4);
+                        pc = pc + wpos + 2U;
+                        rem_budget = rem_budget - 1ULL;
+                        base_v = (op == 23U) ? regs[r1] : regs[r0];
+                        addr = base_v + off_v;
+                        if ((long long)off_v >= 0LL) {
+                            if (addr < base_v) goto fail_memory;
+                        } else {
+                            if (addr >= base_v) goto fail_memory;
+                        }
+                        if (!(mem_base != 0ULL && mem_limit >= w && (addr - mem_base) <= (mem_limit - w))) {
+                            if (mem_base == 0ULL || te_map_access(&mtab, addr, w, (op == 23U) ? 1ULL : 2ULL) != 0) {
+                                goto fail_memory;
+                            }
+                        }
+                        mp = (unsigned char *)addr;
+                        if (op == 23U) {
+                            if (w == 8ULL) regs[r0] = te_rd_u64(mp);
+                            else if (w == 4ULL) regs[r0] = (unsigned long long)(long long)te_rd_i32(mp);
+                            else if (w == 2ULL) regs[r0] = (unsigned long long)(long long)(short)te_rd_u16(mp);
+                            else regs[r0] = (unsigned long long)(long long)(signed char)mp[0];
+                        } else {
+                            unsigned long long v = regs[r1];
+                            if (w == 8ULL) te_wr_u64(mp, v);
+                            else if (w == 4ULL) te_wr_u32(mp, (unsigned int)v);
+                            else if (w == 2ULL) te_wr_u16(mp, (unsigned int)v);
+                            else mp[0] = (unsigned char)(v & 0xffU);
+                        }
+                        continue;
+                    }
+                }
+            }
+            break;
+        case 25U:
             if (pc + 4 <= code_end && (pc[1] & 0xf0U) == 0xf0U && pc[2] == 1U) {
-                unsigned long long tgt;
+                unsigned long long off_v = 0ULL;
+                unsigned int ilen = 0U;
+                if ((pc[3] & 0x80U) == 0U) {
+                    off_v = (unsigned long long)pc[3];
+                    ilen = 4U;
+                } else if (pc + 5 <= code_end && pc[4] != 0U && (pc[4] & 0x80U) == 0U) {
+                    off_v = (unsigned long long)(pc[3] & 0x7fU) | ((unsigned long long)pc[4] << 7);
+                    ilen = 5U;
+                } else if (pc + 6 <= code_end && (pc[4] & 0x80U) != 0U && pc[5] != 0U && (pc[5] & 0x80U) == 0U) {
+                    off_v = (unsigned long long)(pc[3] & 0x7fU)
+                          | ((unsigned long long)(pc[4] & 0x7fU) << 7)
+                          | ((unsigned long long)pc[5] << 14);
+                    ilen = 6U;
+                }
+                if (ilen != 0U) {
+                    r0 = (unsigned int)(pc[1] & 15U);
+                    pc = pc + ilen;
+                    rem_budget = rem_budget - 1ULL;
+                    if (off_v > mem_limit) goto fail_memory;
+                    if (mem_base == 0ULL) goto fail_memory;
+                    if (mem_base + off_v < mem_base) goto fail_memory;
+                    regs[r0] = mem_base + off_v;
+                    continue;
+                }
+            }
+            break;
+        case 28U:
+            if (pc + 4 <= code_end && (pc[1] & 0xf0U) == 0xf0U && pc[2] == 1U) {
+                unsigned long long tgt = 0ULL;
                 unsigned int ilen = 0U;
                 if ((pc[3] & 0x80U) == 0U) {
                     tgt = (unsigned long long)pc[3];
@@ -727,6 +869,11 @@ long long tape_run_cx(const unsigned long long *args) {
                 } else if (pc + 5 <= code_end && pc[4] != 0U && (pc[4] & 0x80U) == 0U) {
                     tgt = (unsigned long long)(pc[3] & 0x7fU) | ((unsigned long long)pc[4] << 7);
                     ilen = 5U;
+                } else if (pc + 6 <= code_end && (pc[4] & 0x80U) != 0U && pc[5] != 0U && (pc[5] & 0x80U) == 0U) {
+                    tgt = (unsigned long long)(pc[3] & 0x7fU)
+                        | ((unsigned long long)(pc[4] & 0x7fU) << 7)
+                        | ((unsigned long long)pc[5] << 14);
+                    ilen = 6U;
                 }
                 if (ilen != 0U) {
                     r0 = (unsigned int)(pc[1] & 15U);
@@ -740,9 +887,11 @@ long long tape_run_cx(const unsigned long long *args) {
                     continue;
                 }
             }
-        } else if (op == 27U || op == 29U) {
+            break;
+        case 27U:
+        case 29U:
             if (pc + 3 <= code_end && pc[1] == 1U) {
-                unsigned long long tgt;
+                unsigned long long tgt = 0ULL;
                 unsigned int ilen = 0U;
                 if ((pc[2] & 0x80U) == 0U) {
                     tgt = (unsigned long long)pc[2];
@@ -750,6 +899,11 @@ long long tape_run_cx(const unsigned long long *args) {
                 } else if (pc + 4 <= code_end && pc[3] != 0U && (pc[3] & 0x80U) == 0U) {
                     tgt = (unsigned long long)(pc[2] & 0x7fU) | ((unsigned long long)pc[3] << 7);
                     ilen = 4U;
+                } else if (pc + 5 <= code_end && (pc[3] & 0x80U) != 0U && pc[4] != 0U && (pc[4] & 0x80U) == 0U) {
+                    tgt = (unsigned long long)(pc[2] & 0x7fU)
+                        | ((unsigned long long)(pc[3] & 0x7fU) << 7)
+                        | ((unsigned long long)pc[4] << 14);
+                    ilen = 5U;
                 }
                 if (ilen != 0U) {
                     pc = pc + ilen;
@@ -768,29 +922,44 @@ long long tape_run_cx(const unsigned long long *args) {
                     continue;
                 }
             }
-        } else if (op == 38U) {
-            if (pc + 3 <= code_end && pc[1] == 0U && (pc[2] & 0x80U) == 0U) {
-                unsigned long long delta = (unsigned long long)pc[2];
-                unsigned long long sp = regs[7];
-                if ((delta & 64ULL) != 0ULL) delta = delta | ~0x7fULL;
-                pc = pc + 3;
-                rem_budget = rem_budget - 1ULL;
-                if ((long long)delta >= 0LL) {
-                    if (sp < delta) goto fail_stack;
-                    sp = sp - delta;
-                    if (sp < stack_floor) goto fail_stack;
-                } else {
-                    unsigned long long hi = mem_base + mem_limit;
-                    unsigned long long nsp = sp - delta;
-                    if (nsp < sp) goto fail_stack;
-                    if (mode_flags == 4ULL && args[5] != 0ULL) hi = args[5];
-                    if (nsp > hi) goto fail_stack;
-                    sp = nsp;
+            break;
+        case 38U:
+            if (pc + 3 <= code_end && pc[1] == 0U) {
+                unsigned char b0 = pc[2];
+                unsigned long long delta = 0ULL;
+                unsigned int ilen = 0U;
+                if ((b0 & 0x80U) == 0U) {
+                    delta = (unsigned long long)b0;
+                    if ((b0 & 64U) != 0U) delta = delta | ~0x7fULL;
+                    ilen = 3U;
+                } else if (pc + 4 <= code_end && (pc[3] & 0x80U) == 0U) {
+                    unsigned char b1 = pc[3];
+                    if (!(b1 == 0U && (b0 & 64U) == 0U) && !(b1 == 127U && (b0 & 64U) != 0U)) {
+                        delta = (unsigned long long)(b0 & 0x7fU) | ((unsigned long long)b1 << 7);
+                        if ((b1 & 64U) != 0U) delta = delta | ~0x3fffULL;
+                        ilen = 4U;
+                    }
                 }
-                regs[7] = sp;
-                continue;
+                if (ilen != 0U) {
+                    unsigned long long sp = regs[7];
+                    pc = pc + ilen;
+                    rem_budget = rem_budget - 1ULL;
+                    if ((long long)delta >= 0LL) {
+                        if (sp < delta) goto fail_stack;
+                        sp = sp - delta;
+                        if (sp < stack_floor) goto fail_stack;
+                    } else {
+                        unsigned long long nsp = sp - delta;
+                        if (nsp < sp) goto fail_stack;
+                        if (nsp > stack_hi) goto fail_stack;
+                        sp = nsp;
+                    }
+                    regs[7] = sp;
+                    continue;
+                }
             }
-        } else if (op == 37U) {
+            break;
+        case 37U:
             pc = pc + 1;
             rem_budget = rem_budget - 1ULL;
             if (call_depth == 0ULL) {
@@ -808,10 +977,12 @@ long long tape_run_cx(const unsigned long long *args) {
             regs[7] = regs[7] + 8ULL;
             pc = code_base + te_ret_pc[call_depth];
             continue;
-        } else if (op == 47U) {
+        case 47U:
             pc = pc + 1;
             rem_budget = rem_budget - 1ULL;
             continue;
+        default:
+            break;
         }
 
         nxt = tape_decode_cx(pc, code_end, rec48);
@@ -1219,6 +1390,7 @@ long long tape_run_cx(const unsigned long long *args) {
         default:
             goto fail_opcode;
         }
+    }
     }
 
 fail_container:
