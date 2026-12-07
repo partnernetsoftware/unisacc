@@ -124,6 +124,8 @@ int main(int argc, char **argv) {
     print_bytes("X86_BODY", "x86_64", "body");
     print_words("WIN_ARM_BODY", "win_arm64", "body");
     print_bytes("WIN_X86_BODY", "win_x86_64", "body");
+    print_words("WIN_ARM_BODY12", "win_arm64", "body12");
+    print_bytes("WIN_X86_BODY12", "win_x86_64", "body12");
     fputs(obuf, stdout);
     return 0;
 }
