@@ -776,6 +776,216 @@ void mc_image_note(unsigned long raw, unsigned long image, int hit) {
     if (!e || !e[0]) return;
     sy_eprintf("RR_TIME\tmodelimage\traw=%lu\timage=%lu\thit=%d\n", raw, image, hit);
 }
+void mc_image_flight_end(int dirfd, int lockfd) {
+    if (lockfd >= 0) mc_unlock_close(lockfd);
+    if (dirfd >= 0) sy_close(dirfd);
+}
+static long long mc_sf_wait_max_ms(void) {
+    const char *e = sy_env("UNISACC_SINGLEFLIGHT_WAIT_MS");
+    long long n = 0;
+    int i = 0;
+    if (!e || !e[0]) return 15000;
+    while (e[i]) {
+        if (e[i] < '0' || e[i] > '9' || n > 60000) return 15000;
+        n = n * 10 + (long long)(e[i++] - '0');
+    }
+    return n > 0 && n <= 60000 ? n : 15000;
+}
+static long long mc_now_ms(void) {
+    sy_ts_t t;
+    if (sy_mono(&t) != 0) return -1;
+    return (long long)t.sec * 1000LL + (long long)(t.nsec / 1000000L);
+}
+static int mc_hexval(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static void mc_sf_note(const char *role, int slot, long long mono_ms, long long wait_ms) {
+    const char *e = sy_env("UNISACC_RR_TIME");
+    if (!e || !e[0]) return;
+    sy_eprintf("RR_TIME\tmodelsf\trole=%s\tslot=%d\tmono_ms=%lld\twait_ms=%lld\n", role, slot, mono_ms, wait_ms);
+}
+static int mi_slot_lock_name(char *out, int cap, const char key[65], int *slot_out) {
+    int hi, lo, slot;
+    if (!out || cap < 16 || !key) return 1;
+    hi = mc_hexval((unsigned char)key[0]);
+    lo = mc_hexval((unsigned char)key[1]);
+    if (hi < 0 || lo < 0) return 1;
+    slot = ((hi << 4) | lo) & 63;
+    if (slot_out) *slot_out = slot;
+    out[0] = 'm'; out[1] = 'i'; out[2] = '-';
+    out[3] = 's'; out[4] = 'l'; out[5] = 'o'; out[6] = 't'; out[7] = '-';
+    out[8] = (char)('0' + (slot / 10));
+    out[9] = (char)('0' + (slot % 10));
+    out[10] = '.'; out[11] = 'l'; out[12] = 'o'; out[13] = 'c'; out[14] = 'k';
+    out[15] = 0;
+    return 0;
+}
+/* Remaining ms until UNISACC_BOUND_DEADLINE_MONO (CLOCK_MONOTONIC seconds, optional .frac).
+   Returns -1 if unset, malformed, or clock unavailable; 0 if already passed; >0 otherwise. */
+static long long mc_bound_left_ms(void) {
+    const char *e = sy_env("UNISACC_BOUND_DEADLINE_MONO");
+    long long sec = 0, frac_ms = 0, deadline_ms, now;
+    int i = 0, digs = 0, fdigs = 0;
+    if (!e || !e[0]) return -1;
+    while (e[i] >= '0' && e[i] <= '9') {
+        if (sec > 9000000000000LL) return -1;
+        sec = sec * 10 + (long long)(e[i++] - '0');
+        digs++;
+    }
+    if (digs == 0) return -1;
+    if (e[i] == '.') {
+        int scale = 100;
+        i++;
+        while (e[i] >= '0' && e[i] <= '9') {
+            if (scale > 0) {
+                frac_ms += (long long)(e[i] - '0') * scale;
+                scale /= 10;
+            }
+            i++;
+            fdigs++;
+        }
+        if (fdigs == 0) return -1;
+    }
+    if (e[i] != 0) return -1;
+    deadline_ms = sec * 1000LL + frac_ms;
+    if (deadline_ms <= 0) return -1;
+    now = mc_now_ms();
+    if (now < 0) return -1;
+    return deadline_ms > now ? deadline_ms - now : 0;
+}
+/* 64-bucket persistent single-flight lock on mi-slot-<00..63>.lock (never unlinked online).
+   Data files remain per-key mi-<key32>.
+   Returns:
+     1: caller is Leader (*dirfd_out and *lockfd_out hold open fds; must call mc_image_flight_end)
+     2: image appeared while waiting (no lock held; caller should map image)
+     0: no valid deadline or wait budget exhausted (no lock held; caller degrades to local decode)
+    -1: cache disabled, untrusted dir, or lock open/lock error (no lock held; never treat as Leader) */
+int mc_image_flight_begin(const char key[65], int *dirfd_out, int *lockfd_out) {
+    char dir[4096], lockname[32];
+    int dirfd, lfd, rc, slot = -1, limited_by_cap = 0;
+    long long bound_left, cap_ms, reserve_ms = 2000, wait_max_ms, t0, now, elapsed = 0, step = 5, rem, bound_rem, sleep_ms;
+    if (dirfd_out) *dirfd_out = -1;
+    if (lockfd_out) *lockfd_out = -1;
+    if (!key || !dirfd_out || !lockfd_out) { mc_sf_note("fallback_err", -1, mc_now_ms(), 0); return -1; }
+    if (mc_off() || mc_resolve_dir(dir, (int)sizeof dir)) { mc_sf_note("fallback_err", -1, mc_now_ms(), 0); return -1; }
+    if (mi_slot_lock_name(lockname, (int)sizeof lockname, key, &slot)) { mc_sf_note("fallback_err", -1, mc_now_ms(), 0); return -1; }
+    dirfd = mc_open_privdir(dir, 1);
+    if (dirfd < 0) { mc_sf_note("fallback_err", slot, mc_now_ms(), 0); return -1; }
+    lfd = mc_open_rw_create(dirfd, lockname);
+    if (lfd < 0) { sy_close(dirfd); mc_sf_note("fallback_err", slot, mc_now_ms(), 0); return -1; }
+    for (;;) {
+        rc = sy_trylock_ex(lfd);
+        if (rc == 0) {
+            *dirfd_out = dirfd;
+            *lockfd_out = lfd;
+            mc_sf_note("leader", slot, mc_now_ms(), 0);
+            return 1;
+        }
+        if (rc == -EINTR) continue;
+        if (rc != -EAGAIN) {
+            sy_close(lfd);
+            sy_close(dirfd);
+            mc_sf_note("fallback_err", slot, mc_now_ms(), 0);
+            return -1;
+        }
+        break;
+    }
+    bound_left = mc_bound_left_ms();
+    if (bound_left < 0) {
+        sy_close(lfd);
+        sy_close(dirfd);
+        mc_sf_note("fallback_nodeadline", slot, mc_now_ms(), 0);
+        return 0;
+    }
+    cap_ms = mc_sf_wait_max_ms();
+    wait_max_ms = bound_left > reserve_ms ? bound_left - reserve_ms : 0;
+    if (wait_max_ms > cap_ms) { wait_max_ms = cap_ms; limited_by_cap = 1; }
+    if (wait_max_ms <= 0) {
+        sy_close(lfd);
+        sy_close(dirfd);
+        mc_sf_note("fallback_deadline", slot, mc_now_ms(), 0);
+        return 0;
+    }
+    t0 = mc_now_ms();
+    for (;;) {
+        unsigned char *img = 0;
+        unsigned long n = 0;
+        now = mc_now_ms();
+        if (t0 >= 0 && now >= t0) elapsed = now - t0;
+        bound_left = mc_bound_left_ms();
+        if (bound_left < 0) {
+            sy_close(lfd);
+            sy_close(dirfd);
+            mc_sf_note("fallback_nodeadline", slot, now, elapsed);
+            return 0;
+        }
+        if (bound_left <= reserve_ms) {
+            sy_close(lfd);
+            sy_close(dirfd);
+            mc_sf_note("fallback_deadline", slot, now, elapsed);
+            return 0;
+        }
+        if (elapsed >= wait_max_ms) {
+            sy_close(lfd);
+            sy_close(dirfd);
+            mc_sf_note(limited_by_cap ? "fallback_waitcap" : "fallback_deadline", slot, now, elapsed);
+            return 0;
+        }
+        rem = wait_max_ms - elapsed;
+        bound_rem = bound_left - reserve_ms;
+        if (bound_rem < rem) rem = bound_rem;
+        if (rem <= 0) {
+            sy_close(lfd);
+            sy_close(dirfd);
+            mc_sf_note(bound_rem <= 0 ? "fallback_deadline" : (limited_by_cap ? "fallback_waitcap" : "fallback_deadline"), slot, now, elapsed);
+            return 0;
+        }
+        sleep_ms = step < rem ? step : rem;
+        sy_sleep_ms((int)sleep_ms);
+        if (t0 < 0) elapsed += sleep_ms;
+        step = step < 10 ? 10 : (step < 20 ? 20 : 50);
+        bound_left = mc_bound_left_ms();
+        if (bound_left < 0 || bound_left <= reserve_ms) {
+            now = mc_now_ms();
+            if (t0 >= 0 && now >= t0) elapsed = now - t0;
+            sy_close(lfd);
+            sy_close(dirfd);
+            mc_sf_note(bound_left < 0 ? "fallback_nodeadline" : "fallback_deadline", slot, now, elapsed);
+            return 0;
+        }
+        if (mc_image_map(key, &img, &n) == 1) {
+            now = mc_now_ms();
+            if (t0 >= 0 && now >= t0) elapsed = now - t0;
+            sy_unmap(img - MI_HEAD, (long)(n + MI_HEAD));
+            sy_close(lfd);
+            sy_close(dirfd);
+            mc_sf_note("waiter_hit", slot, now, elapsed);
+            return 2;
+        }
+        for (;;) {
+            rc = sy_trylock_ex(lfd);
+            if (rc == 0) {
+                now = mc_now_ms();
+                if (t0 >= 0 && now >= t0) elapsed = now - t0;
+                *dirfd_out = dirfd;
+                *lockfd_out = lfd;
+                mc_sf_note("leader", slot, now, elapsed);
+                return 1;
+            }
+            if (rc == -EINTR) continue;
+            if (rc == -EAGAIN) break;
+            now = mc_now_ms();
+            if (t0 >= 0 && now >= t0) elapsed = now - t0;
+            sy_close(lfd);
+            sy_close(dirfd);
+            mc_sf_note("fallback_err", slot, now, elapsed);
+            return -1;
+        }
+    }
+}
 /* Best effort, same temp-and-rename publication as mc_put. Full sha only here. */
 void mc_image_put(const char key[65], const unsigned char *img, unsigned long n) {
     char back[65], dir[4096], name[128], tmpname[160], head[MC_HEAD];

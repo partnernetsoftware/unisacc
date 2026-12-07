@@ -474,7 +474,7 @@ int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
     int sy_unmap(void *p, long n);
     long long layout_begin = mc_phase_begin();
     char key[65];
-    int keyed = 0, rc;
+    int keyed = 0, rc, sf_dirfd = -1, sf_lockfd = -1, sf_rc = -1;
     unsigned char *img = 0;
     unsigned long n = 0;
     if (!d || !d->allocate || !d->release || length < 0L || length > 2147483647L || (length > 0L && !data)) {
@@ -495,15 +495,33 @@ int cxmd_decode(CxDecode *d, const unsigned char *data, long length) {
             img = 0;
             n = 0;
         }
+        sf_rc = mc_image_flight_begin(key, &sf_dirfd, &sf_lockfd);
+        if (sf_rc == 1 || sf_rc == 2) {
+            if (mc_image_map(key, &img, &n) == 1) {
+                if (cxmd_from_image(d, img, n, 1) == 0) {
+                    if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
+                    mc_image_note((unsigned long)length, n, 1);
+                    mc_phase_end("layout", layout_begin, 0);
+                    return 0;
+                }
+                sy_unmap(img - mc_image_pad(), (long)(n + mc_image_pad()));
+                img = 0;
+                n = 0;
+            }
+        }
     }
     cxml_release(&d->model, d->release);
     d->why = 0;
     rc = md_m1_parse_to_image(d, data, length, &img, &n);
-    if (rc) return rc;
+    if (rc) {
+        if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
+        return rc;
+    }
     if (keyed) {
         mc_image_put(key, img, n);
         mc_image_note((unsigned long)length, n, 0);
     }
+    if (sf_rc == 1) mc_image_flight_end(sf_dirfd, sf_lockfd);
     if (cxmd_from_image(d, img, n, 0) != 0) {
         d->release(img);
         cxml_release(&d->model, d->release);
