@@ -17,6 +17,9 @@ enum {
     DFM1_HDR_SIZE = 128,
     DFM1_IN_CAP = 262144,
     DFM1_OBJ_CAP = 1048576,
+    DFM1_RC_CONTINUE = 17,
+    DFM1_FLAG_CONTINUE = 1,
+    DFM1_ASM_SCRATCH = 12582912 + 512,
     DFM1_OP_HEADER_ARCH = 1,
     DFM1_OP_ASM = 2,
     DFM1_OP_DIS = 3,
@@ -104,21 +107,36 @@ static int dfm1_call(int op, long long a1,
     const TapeUnitSpec *sp = driveface_m1_spec();
     long in_off = (long)DFM1_HDR_SIZE;
     long out_off = (in_off + (in_len > 0 ? in_len : 0L) + 7L) & ~7L;
-    long total = (out_off + (out_cap > 0 ? out_cap : 0L) + 7L) & ~7L;
+    long scratch_off = (out_off + (out_cap > 0 ? out_cap : 0L) + 7L) & ~7L;
+    long scratch_cap = (op == DFM1_OP_ASM) ? (long)DFM1_ASM_SCRATCH : 0L;
+    long total = (scratch_off + scratch_cap + 7L) & ~7L;
     unsigned char *buf;
     long long *hdr;
     long rc;
+    int step = 0;
     if (!sp) return -2;
     buf = (unsigned char *)mm_alloc(total);
     if (!buf) return -1;
     mm_fill(buf, (long)DFM1_HDR_SIZE, 0, (long)DFM1_HDR_SIZE);
     if (in_ptr && in_len > 0) mm_copy(buf + in_off, in_len, in_ptr, in_len);
     hdr = (long long *)buf;
-    hdr[0] = (long long)op; hdr[1] = a1;
+    hdr[0] = (long long)op; hdr[1] = a1; hdr[2] = 0LL;
+    hdr[6] = scratch_cap > 0 ? (long long)scratch_off : 0LL;
+    hdr[7] = (long long)scratch_cap;
     hdr[8] = in_len > 0 ? (long long)in_off : 0LL; hdr[9] = (long long)in_len;
     hdr[10] = out_cap > 0 ? (long long)out_off : 0LL; hdr[11] = (long long)out_cap;
-    rc = tape_unit_call_bytes_inout(&driveface_m1_unit, sp, buf, total);
-    if (rc != 0L) { mm_free(buf); return -2; }
+    for (step = 0; step < 512; step++) {
+        rc = tape_unit_call_bytes_inout(&driveface_m1_unit, sp, buf, total);
+        if (rc != 0L) { mm_free(buf); return -2; }
+        if (op == DFM1_OP_ASM && hdr[12] == (long long)DFM1_RC_CONTINUE) {
+            hdr[2] = (long long)DFM1_FLAG_CONTINUE;
+            continue;
+        }
+        break;
+    }
+    if (op == DFM1_OP_ASM && hdr[12] == (long long)DFM1_RC_CONTINUE) {
+        mm_free(buf); return -2;
+    }
     if (res4) { res4[0] = hdr[12]; res4[1] = hdr[13]; res4[2] = hdr[14]; res4[3] = hdr[15]; }
     if (out_ptr && out_cap > 0 && hdr[13] > 0) {
         long cp = (long)hdr[13];
