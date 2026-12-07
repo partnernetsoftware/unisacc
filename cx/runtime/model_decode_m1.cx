@@ -290,12 +290,85 @@ int cxmd_from_image(CxDecode *d, unsigned char *img, unsigned long len, int mapp
     return 0;
 }
 
+static int md_m1_varint(const unsigned char *data, long length, long *at, long long *out) {
+    unsigned long long v = 0ULL;
+    long p = *at;
+    int shift = 0, k;
+    for (k = 0; k < 10; k++) {
+        int c;
+        if (p >= length) return 1;
+        c = data[p++];
+        if (k == 9 && c > 1) return 1;
+        v |= (unsigned long long)(c & 127) << shift;
+        if (c < 128) {
+            if (k && !c) return 1;
+            *at = p;
+            *out = (long long)((v >> 1) ^ (0ULL - (v & 1ULL)));
+            return 0;
+        }
+        shift += 7;
+    }
+    return 1;
+}
+
+static unsigned long long md_m1_sat_add(unsigned long long a, unsigned long long b, unsigned long long lim) {
+    if (a >= lim || b >= lim - a) return lim;
+    return a + b;
+}
+
+static unsigned long long md_m1_sat_mul(unsigned long long a, unsigned long long b, unsigned long long lim) {
+    if (!a || !b) return 0ULL;
+    if (a > lim / b) return lim;
+    return a * b;
+}
+
+static long md_m1_estimate_cap(const unsigned char *data, long length, long base) {
+    unsigned long long lim = (unsigned long long)MDM1_MAX_BUF;
+    unsigned long long ubase = (unsigned long long)base;
+    unsigned long long ulen = length > 0L ? (unsigned long long)length : 0ULL;
+    unsigned long long min_extra = md_m1_sat_mul(ulen, 12ULL, lim);
+    unsigned long long min_cap;
+    if (min_extra < 65536ULL) min_extra = 65536ULL;
+    min_cap = md_m1_sat_add(ubase, min_extra, lim);
+    if (data && length >= 14L &&
+        data[0] == 'U' && data[1] == 'N' && data[2] == 'I' && data[3] == 'N' &&
+        data[4] == 'E' && data[5] == 'T' && data[6] == 'B' && data[7] == '1' &&
+        data[8] == 'N') {
+        long at = 9L;
+        long long ns = 0LL, nq = 0LL, nrg = 0LL, nstr = 0LL, start = 0LL, top = 0LL;
+        if (!md_m1_varint(data, length, &at, &ns) &&
+            !md_m1_varint(data, length, &at, &nq) &&
+            !md_m1_varint(data, length, &at, &nrg) &&
+            !md_m1_varint(data, length, &at, &nstr) &&
+            !md_m1_varint(data, length, &at, &start) &&
+            !md_m1_varint(data, length, &at, &top) &&
+            ns > 0LL && nq > 0LL && nrg >= 0LL && nstr >= 0LL &&
+            start >= 0LL && start < ns &&
+            ns <= (long long)length && nq <= (long long)length && nstr <= (long long)length &&
+            nstr != 2147483647LL && top >= ns - 1LL && top != 2147483647LL) {
+            unsigned long long meta_extra = 0ULL;
+            unsigned long long est;
+            meta_extra = md_m1_sat_add(meta_extra, md_m1_sat_mul((unsigned long long)ns, 256ULL, lim), lim);
+            meta_extra = md_m1_sat_add(meta_extra, md_m1_sat_mul((unsigned long long)nq, 960ULL, lim), lim);
+            meta_extra = md_m1_sat_add(meta_extra, md_m1_sat_mul((unsigned long long)nstr, 64ULL, lim), lim);
+            if (meta_extra > min_extra) {
+                est = md_m1_sat_add(ubase, meta_extra, lim);
+                est = (est + 7ULL) & ~7ULL;
+                if (est > lim) est = lim;
+                return (long)est;
+            }
+            return (long)min_cap;
+        }
+    }
+    return (long)min_cap;
+}
+
 static int md_m1_parse_to_image(CxDecode *d, const unsigned char *data, long length,
                                 unsigned char **img_out, unsigned long *img_len_out) {
     int mm_copy(void *dst, long dcap, const void *src, long n);
     int mm_fill(void *dst, long dcap, int byte, long n);
     const TapeUnitSpec *sp = md_m1_spec();
-    long cap, base, extra;
+    long cap, base;
     int attempt;
     *img_out = 0;
     *img_len_out = 0;
@@ -304,11 +377,13 @@ static int md_m1_parse_to_image(CxDecode *d, const unsigned char *data, long len
         d->why = "invalid model input";
         return -2;
     }
+    if (length > MDM1_MAX_BUF - (long)MDM1_HDR_SIZE - 7L) {
+        cxml_release(&d->model, d->release);
+        d->why = "out of memory";
+        return 8;
+    }
     base = ((long)MDM1_HDR_SIZE + length + 7L) & ~7L;
-    extra = length * 12L;
-    if (extra < 65536L) extra = 65536L;
-    cap = base + extra;
-    if (cap > MDM1_MAX_BUF) cap = MDM1_MAX_BUF;
+    cap = md_m1_estimate_cap(data, length, base);
     if (cap < base) {
         cxml_release(&d->model, d->release);
         d->why = "out of memory";
