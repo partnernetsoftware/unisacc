@@ -1042,6 +1042,63 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* Unit E: --sixtarget-compiler validation, space path, and no child chain pollution */
+    {
+        char sc_base[P], sc_dir[P], sc_bin[P], sc_chain[P], sc_log[P], shc[2 * P];
+        int rc;
+        /* E1: missing value -> rc 2 */
+        {
+            cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --sixtarget-compiler 2>&1", bin, REV_A);
+            char *v[] = {"sh", "-c", shc, 0};
+            mm_free(last); last = 0; lastn = 0;
+            rc = cx_runv_timeout(v, 10, &last, &lastn);
+            ck(rc == 2 && last && strstr(last, "--sixtarget-compiler requires PATH") != 0,
+               "sixtarget-compiler-missing-value");
+        }
+        /* E2: nonexistent file -> rc 2 */
+        {
+            cx_fmt(shc, sizeof shc, "'%s' start --rev '%s' --sixtarget-compiler /nonexistent/unisacc-sixtarget-missing 2>&1", bin, REV_A);
+            char *v[] = {"sh", "-c", shc, 0};
+            mm_free(last); last = 0; lastn = 0;
+            rc = cx_runv_timeout(v, 10, &last, &lastn);
+            ck(rc == 2 && last && strstr(last, "--sixtarget-compiler not found:") != 0,
+               "sixtarget-compiler-missing-file");
+        }
+        /* E3: path with spaces passes validation and does not pollute child chain argv or env */
+        if (join(sc_base, work, "sc_base") == 0 && sy_mkdir(sc_base, 0755) == 0 &&
+            join(sc_dir, work, "sc dir with spaces") == 0 && sy_mkdir(sc_dir, 0755) == 0 &&
+            join(sc_bin, sc_dir, "fake compiler.elf") == 0 &&
+            cx_write(sc_bin, "#!/bin/sh\nexit 0\n", 17) == 0 &&
+            chmod(sc_bin, 0755) == 0 &&
+            join(sc_chain, work, "sc_chain.sh") == 0 &&
+            join(sc_log, work, "sc_chain.log") == 0) {
+            char body[2 * P];
+            cx_fmt(body, sizeof body,
+                   "#!/bin/sh\ncase \"$*\" in *--sixtarget-compiler*) echo BAD_ARG > '%s'; exit 0;; esac\nif [ -n \"${UNISACC_SIXTARGET_COMPILER:-}\" ]; then echo BAD_ENV > '%s'; exit 0; fi\necho CLEAN > '%s'\nexit 0\n",
+                   sc_log, sc_log, sc_log);
+            (void)put(work, "sc_chain.sh", body);
+            (void)chmod(sc_chain, 0755);
+            cx_fmt(shc, sizeof shc,
+                   "env -u UNISACC_SIXTARGET_COMPILER '%s' start --rev '%s' --deadline-s 15 --slack-s 5 --chain '%s' --root '%s' --base '%s' --sixtarget-compiler '%s'",
+                   bin, REV_A, sc_chain, fxroot, sc_base, sc_bin);
+            {
+                char *sv[] = {"sh", "-c", shc, 0};
+                mm_free(last); last = 0; lastn = 0;
+                rc = cx_runv_timeout(sv, 20, &last, &lastn);
+            }
+            for (int wt = 0; wt < 60; wt++) { if (sy_exists(sc_log) == 1) break; sy_sleep_ms(50); }
+            {
+                size_t ln = 0;
+                char *lb = cx_read(sc_log, &ln);
+                ck(rc == 0 && lb && ln >= 5 && memcmp(lb, "CLEAN", 5) == 0,
+                   "sixtarget-compiler-space-and-no-chain-pollution");
+                mm_free(lb);
+            }
+        } else {
+            ck(0, "sixtarget-compiler-space-and-no-chain-pollution");
+        }
+    }
+
     mm_free(last);
     last = 0;
     sy_printf("CHECK_BG_CANDIDATE\tfailed=%d\twork=%s\n", failed, work);
