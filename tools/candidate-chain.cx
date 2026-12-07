@@ -255,8 +255,8 @@ static int bound_sh_secs(const char *root, char **rest, int secs) {
     }
     v[n] = 0;
     int lock = -1;
-    if (rest[0] && strstr(rest[0], "/tools/whole-front.cx") && rest[1] && rest[2] && rest[3])
-        lock = candidate_lock(!strcmp(rest[2], "prepare") ? rest[7] : rest[3], "prep");
+    if (rest[0] && strstr(rest[0], "/tools/whole-front.cx") && rest[1] && rest[2] && !strcmp(rest[2], "prepare") && rest[7])
+        lock = candidate_lock(rest[7], "prep");
     int budget = cc_pb() - (int)((candidate_lock_wait_ms + 999) / 1000);
     if (budget < 1) die("candidate lock/call deadline", rest[0]);
     if (secs > budget) secs = budget;
@@ -974,18 +974,27 @@ static int wf_mac_b(const char *root, const char *outdir, const char *helper, in
         cx_fmt(copy, sizeof copy, "%s/stub.c", stubdir) ||
         (strcmp(stub, expected) && strcmp(stub, phased))) die("REFUSE forward stub path", stub);
     /* Legacy workers share the prepared TMPDIR. New workers retain their own source. */
-    if (lane_phase && !strcmp(stub, expected)) {
-        size_t n = 0;
-        char *bytes = cx_read(copy, &n);
-        if (!bytes || !n || install_if_changed(stub, bytes, n, 0)) { free(bytes); die("restore forward stub", stub); }
-        free(bytes);
+    int mac_lock = -1;
+    if (!strcmp(stub, expected)) {
+        mac_lock = candidate_lock(original_prep, "mac-stub");
+        if (lane_phase) {
+            size_t n = 0;
+            char *bytes = cx_read(copy, &n);
+            if (!bytes || !n || install_if_changed(stub, bytes, n, 0)) { free(bytes); if (mac_lock >= 0) sy_close(mac_lock); die("restore forward stub", stub); }
+            free(bytes);
+        }
     }
-    if (cx_fmt(be3, sizeof be3, "%s/gen%d/%s-b-units-e3", chain_work, gen, slug)) die("path", "be3");
-    if (cx_fmt(img, sizeof img, "%s/gen%d/%s-b2", chain_work, gen, slug)) die("path", "b2");
-    if ((gen == 1 ? cx_fmt(tag, sizeof tag, "gen1-%s-b-units-e3", slug) : cx_fmt(tag, sizeof tag, "gen%d-%s-b-units-e3", gen, slug))) die("fmt", slug);
-    if (span_one_fwd(root, outdir, helper, prep, target, phase, be3, "units", "e3", stub, tag)) return 1;
-    if ((gen == 1 ? cx_fmt(tag, sizeof tag, "gen1-%s-b2", slug) : cx_fmt(tag, sizeof tag, "gen%d-%s-b2", gen, slug))) die("fmt", slug);
-    if (span_one_fwd(root, outdir, helper, prep, target, be3, img, "prune", "elf", stub, tag)) return 1;
+    int rc = 0;
+    if (cx_fmt(be3, sizeof be3, "%s/gen%d/%s-b-units-e3", chain_work, gen, slug)) { if (mac_lock >= 0) sy_close(mac_lock); die("path", "be3"); }
+    if (cx_fmt(img, sizeof img, "%s/gen%d/%s-b2", chain_work, gen, slug)) { if (mac_lock >= 0) sy_close(mac_lock); die("path", "b2"); }
+    if ((gen == 1 ? cx_fmt(tag, sizeof tag, "gen1-%s-b-units-e3", slug) : cx_fmt(tag, sizeof tag, "gen%d-%s-b-units-e3", gen, slug))) { if (mac_lock >= 0) sy_close(mac_lock); die("fmt", slug); }
+    if (span_one_fwd(root, outdir, helper, prep, target, phase, be3, "units", "e3", stub, tag)) rc = 1;
+    if (!rc) {
+        if ((gen == 1 ? cx_fmt(tag, sizeof tag, "gen1-%s-b2", slug) : cx_fmt(tag, sizeof tag, "gen%d-%s-b2", gen, slug))) { if (mac_lock >= 0) sy_close(mac_lock); die("fmt", slug); }
+        if (span_one_fwd(root, outdir, helper, prep, target, be3, img, "prune", "elf", stub, tag)) rc = 1;
+    }
+    if (mac_lock >= 0 && sy_close(mac_lock)) die("mac-stub unlock", slug);
+    if (rc) return 1;
     if ((gen == 1 ? cx_fmt(slice, sizeof slice, "gen1-%s", slug) : cx_fmt(slice, sizeof slice, "gen%d-%s", gen, slug))) die("fmt", slug);
     if (!ck_done(outdir, slice)) mark(outdir, slice, 0);
     return 0;
@@ -2916,6 +2925,83 @@ static void run_g_lnx_pair(const char *root, const char *outdir, const char *rev
     }
     if (bad) die_rc(pair_rc, gen == 2 ? "g2 lnx pair" : "g3 lnx pair", fp);
 }
+static int mt_wave_done[4];
+static void run_mt_wave(const char *root, const char *outdir, const char *rev, const char *snap,
+    const char *pkg, const char *gen1, const char *fp, const char *helper, int gen, int cap, int resume) {
+    if (cap > 4) cap = 4;
+    if (cap < 1) cap = 1;
+    step_pin(root, cc_pb());
+    kr_pin_env(root, outdir);
+    {
+        char wft[4400], wfnat[4400];
+        if (cx_fmt(wft, sizeof wft, "%s/tools/whole-front.cx", cc_tools_root(root))) die("path", "wf");
+        (void)tool_pinned(root, wft, cc_pb(), wfnat, sizeof wfnat);
+    }
+    if (gen >= 2) {
+        char objs[4400], ctor[4400], ptag[40];
+        if (cx_fmt(ptag, sizeof ptag, "g%d-mt-wave", gen)) die("fmt", "mt");
+        if (cx_fmt(objs, sizeof objs, "%s/g%d/lnx-x86_64", fp, gen) || cx_fmt(ctor, sizeof ctor, "%s/candidate", objs)) die("path", ptag);
+        if (fsize(ctor) < 0) die("REFUSE missing g-constructor", ctor);
+        if (wf_prepare_gen(root, outdir, helper, gen, snap, pkg, ctor, objs)) die("wf-prep-gen", ptag);
+        if (wf_span_prep(root, outdir, helper, gen, snap, pkg, ctor, objs)) die("wf-span-prep-gen", ptag);
+    }
+    sy_printf("MT_WAVE\tgen=%d\tcap=%d\twrite_domains=per-target-dir\n", gen, cap);
+    fflush(0);
+    int pid[4] = {0, 0, 0, 0}, active = 0, next = 0, bad = 0, wave_rc = 2, wave_non124 = 0;
+    while (next < 4 || active > 0) {
+        while (next < 4 && active < cap && !bad) {
+            int ti = next++;
+            int p = fork();
+            if (p < 0) {
+                bad = 1;
+                wave_non124 = 1;
+                wave_rc = 2;
+                sy_printf("MT_WAVE_FAIL\tg%d-%s\tfork\n", gen, g_mt_slug[ti]);
+                break;
+            }
+            if (!p) {
+                char tmp[4400];
+                if (cx_fmt(tmp, sizeof tmp, "%s/tmp-mt-g%d-%s", outdir, gen, g_mt_slug[ti])) die("mt tmp", g_mt_slug[ti]);
+                if (sy_mkdir(tmp, 0700) && fsize(tmp) < 0) die("mt tmp", tmp);
+                if (sy_setenv("TMPDIR", tmp, 1)) die("mt environment", g_mt_slug[ti]);
+                if (gen == 1) {
+                    static const char *tail_label[4] = {"osx-x86-b2", "osx-arm-b2", "win-x86_64-span", "win-arm64-span"};
+                    if (wf_fronts(root, outdir, helper, 1, g_mt_target[ti], g_mt_slug[ti], ti < 2)) die(g_mt_slug[ti], outdir);
+                    if (ti < 2 ? wf_mac_b(root, outdir, helper, 1, g_mt_target[ti], g_mt_slug[ti])
+                               : wf_win_span(root, outdir, helper, 1, g_mt_target[ti], g_mt_slug[ti])) die(tail_label[ti], outdir);
+                } else {
+                    gen_slice_phase(root, outdir, helper, rev, snap, pkg, gen1, fp, gen, ti, resume);
+                }
+                fflush(0);
+                exit(0);
+            }
+            pid[ti] = p;
+            active++;
+        }
+        if (active > 0) {
+            int st = 0;
+            int done_p = waitpid(-1, &st, 0);
+            if (done_p < 0) {
+                if (errno == EINTR) continue;
+                die("mt wait", fp);
+            }
+            int idx = -1;
+            for (int i = 0; i < 4; i++) {
+                if (pid[i] == done_p) { idx = i; pid[i] = 0; break; }
+            }
+            if (idx >= 0) {
+                active--;
+                if (!WIFEXITED(st) || WEXITSTATUS(st)) {
+                    bad = 1;
+                    if (WIFEXITED(st) && WEXITSTATUS(st) == 124 && !wave_non124) wave_rc = 124;
+                    else { wave_non124 = 1; wave_rc = 2; }
+                    sy_printf("MT_WAVE_FAIL\tg%d-%s\tstatus=%d\n", gen, g_mt_slug[idx], st);
+                }
+            }
+        }
+    }
+    if (bad) die_rc(wave_rc, gen == 1 ? "gen1 mt wave" : (gen == 2 ? "g2 mt wave" : "g3 mt wave"), fp);
+}
 static int job_has_record(const char *ctx, const char *id) {
     char rec[4400];
     if (cx_fmt(rec, sizeof rec, "%s/jobs/%s/record.tsv", ctx, id)) die("path", id);
@@ -3682,11 +3768,6 @@ static int run_lane(const char *root, const char *outdir, const char *rev,
     if (sy_mkdir(tmp, 0700) && fsize(tmp) < 0) die("lane tmp", tmp);
     if (sy_setenv("TMPDIR", tmp, 1) || sy_setenv("UNISACC_IDENTITY_HELPER", helper, 1)) die("lane environment", lane_phase);
     hb(outdir, lane_phase, "start");
-    int mac_lock = -1;
-    if (ti == 2 || ti == 3) {
-        prep_dir(prep, sizeof prep, gen, "wf-prep");
-        mac_lock = candidate_lock(prep, "mac-stub");
-    }
     if (gen == 1 && ti < 2) {
         char gout[4400], parent[4400], ctor[4400], ebt[4400];
         if (cx_fmt(parent, sizeof parent, "%s/gen1", outdir) || cx_fmt(gout, sizeof gout, "%s/%s", parent, slugs[ti]) || cx_fmt(ctor, sizeof ctor, "%s/Root41-bootstrap.com", build) || !eb_pinned(cc_tools_root(root), outdir, ebt, sizeof ebt)) die("lane entry", lane_phase);
@@ -3702,7 +3783,6 @@ static int run_lane(const char *root, const char *outdir, const char *rev,
             if (wf_mac_b(root, outdir, helper, gen, targets[ti], slugs[ti])) die("lane Mac B", lane_phase);
         } else if (wf_win_span(root, outdir, helper, gen, targets[ti], slugs[ti])) die("lane Windows span", lane_phase);
     } else gen_slice_phase(root, outdir, helper, rev, snap, pkg, gen1, fp, gen, ti - 2, resume);
-    if (mac_lock >= 0 && sy_close(mac_lock)) die("lane Mac unlock", lane_phase);
     return 0;
 }
 
@@ -4932,17 +5012,31 @@ int main(int argc, char **argv) {
     } break;
     case MS_GEN1_FRONT: {
     /* Fronts of gen1 target b (g_mt_target order); the target's checkpoint is completed by its MS_GEN1_TAIL row. */
-    if (wf_fronts(root, outdir, helper, 1, g_mt_target[st->b], g_mt_slug[st->b], st->b < 2)) die(g_mt_slug[st->b], outdir);
+    if (!until_phase && !attempt_end && jobs_parallel >= 2) {
+        if (!mt_wave_done[1]) {
+            char objs[4400];
+            if (cx_fmt(objs, sizeof objs, "%s/gen1/lnx-x86_64", outdir)) die("path", "wobjs");
+            if (wf_span_prep(root, outdir, helper, 1, snap, pkg, gen1, objs)) die("wf-span-prep", objs);
+            run_mt_wave(root, outdir, rev, snap, pkg, gen1, fp, helper, 1, jobs_parallel > 4 ? 4 : jobs_parallel, resume);
+            mt_wave_done[1] = 1;
+        }
+    } else {
+        if (wf_fronts(root, outdir, helper, 1, g_mt_target[st->b], g_mt_slug[st->b], st->b < 2)) die(g_mt_slug[st->b], outdir);
+    }
     } break;
     case MS_SPAN_PREP: {
-        char objs[4400];
-        if (cx_fmt(objs, sizeof objs, "%s/gen1/lnx-x86_64", outdir)) die("path", "wobjs");
-        if (wf_span_prep(root, outdir, helper, 1, snap, pkg, gen1, objs)) die("wf-span-prep", objs);
+        if (!mt_wave_done[1]) {
+            char objs[4400];
+            if (cx_fmt(objs, sizeof objs, "%s/gen1/lnx-x86_64", outdir)) die("path", "wobjs");
+            if (wf_span_prep(root, outdir, helper, 1, snap, pkg, gen1, objs)) die("wf-span-prep", objs);
+        }
     } break;
     case MS_GEN1_TAIL: {
-    static const char *tail_label[4] = {"osx-x86-b2", "osx-arm-b2", "win-x86_64-span", "win-arm64-span"};
-    if (st->b < 2 ? wf_mac_b(root, outdir, helper, 1, g_mt_target[st->b], g_mt_slug[st->b])
-                  : wf_win_span(root, outdir, helper, 1, g_mt_target[st->b], g_mt_slug[st->b])) die(tail_label[st->b], outdir);
+    if (!mt_wave_done[1]) {
+        static const char *tail_label[4] = {"osx-x86-b2", "osx-arm-b2", "win-x86_64-span", "win-arm64-span"};
+        if (st->b < 2 ? wf_mac_b(root, outdir, helper, 1, g_mt_target[st->b], g_mt_slug[st->b])
+                      : wf_win_span(root, outdir, helper, 1, g_mt_target[st->b], g_mt_slug[st->b])) die(tail_label[st->b], outdir);
+    }
     } break;
     case MS_GEN1_SIX: {
     if (!ck_done(outdir, "gen1-osx-x86_64") || !ck_done(outdir, "gen1-osx-arm64")
@@ -4967,8 +5061,15 @@ int main(int argc, char **argv) {
     } else sy_printf("RESUME\t%s\n", st->id);
     } break;
     case MS_GSLICE: {
-    /* P2: g2 四个 Mac/Win 目标,再 g3 四个;每目标一个相位(a = 代,b = 目标),Mac B 在 wf_mac_b 内串行 */
-    gen_slice_phase(root, outdir, helper, rev, snap, pkg, gen1, fp, st->a, st->b, resume);
+    /* P2: g2 四个 Mac/Win 目标,再 g3 四个;每目标一个相位(a = 代,b = 目标),Mac B 现代路径无共享锁可并发 */
+    if (!until_phase && !attempt_end && jobs_parallel >= 2) {
+        if (!mt_wave_done[st->a]) {
+            run_mt_wave(root, outdir, rev, snap, pkg, gen1, fp, helper, st->a, jobs_parallel > 4 ? 4 : jobs_parallel, resume);
+            mt_wave_done[st->a] = 1;
+        }
+    } else {
+        gen_slice_phase(root, outdir, helper, rev, snap, pkg, gen1, fp, st->a, st->b, resume);
+    }
     } break;
     case MS_LEAVE: {
     /* From here on nothing may rest on the memo: compare and pack are full re-checks. */
