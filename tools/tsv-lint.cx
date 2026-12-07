@@ -11,7 +11,7 @@
 typedef struct { char *scope,*name,*file; int line,mode,star,dynamic,unknown,lo,hi; int finite_domain; unsigned char keys[257],required[257]; } State;
 typedef struct { char *scope,*from,*to,*file; int line,dynamic,push; } Ref;
 typedef struct { char *scope,*state,*rule,*reason; } Policy;
-typedef struct { char *stage,*stem,*section,*bind,*opts; int mode,templ;char *facts,*over,*alias,*dir,*domain_source;int domain_line; } Install;
+typedef struct { char *stage,*stem,*section,*bind,*opts; int mode,templ;char *facts,*over,*alias,*dir,*domain_source;int domain_line;char *seq; } Install;
 static State *states;static int ns,cs;static Ref *refs;static int nr,cr;
 static Policy *pol;static int np,cp;static Install *inst;static int ni,ci;
 static int files,rows,errors,warnings,shown,limit=10,audit,fixture,unresolved,checked,errors_only;
@@ -144,7 +144,41 @@ static int tl_fact_format(const char *expression,jvalue *record,const char *alia
 static void tl_generated_state(const char *scope,const char *state,const char *file,int line){Install *in=tl_active;if(!in||state[0]!='$'||!strcmp(in->over,"-")||dynamic(in->over))return;const char *key=state+1;size_t k=strlen(key);const char *at=in->bind;char expr[4400];int found=0;while(*at){const char *end=strchr(at,',');size_t n=end?(size_t)(end-at):strlen(at);if(n>k&&at[k]=='='&&!memcmp(at,key,k)){size_t v=n-k-1;if(v>=sizeof expr)refuse("generated binding bound");for(size_t i=0;i<v;i++)expr[i]=at[k+1+i];expr[v]=0;found=1;break;}if(!end)break;at=end+1;}if(!found)return;jvalue *array=tl_fact_array(in->facts,in->over);if(!array)return;for(size_t i=0;i<array->len;i++){char name[4400],why[4400];if(!tl_fact_format(expr,array->items[i],in->alias,name,sizeof name))continue;unsigned hash=tl_possible_hash(scope,name);size_t slot=0;if(tl_possible_slots){slot=tl_possible_slot(scope,name,hash);if(tl_possible_index[slot])continue;}if(tl_npossible>=100000)refuse("possible generated definition bound");if(cx_fmt(why,sizeof why,"possible definition from %s:%d; facts=%s foreach=%s binding=%s; not a fully assembled state",file,line,in->facts,in->over,expr))refuse("generated evidence bound");tl_possible_insert(scope,name,why,hash,slot);}}
 static const char *tl_possible_definition(const char *scope,const char *name){if(!tl_possible_slots)return 0;size_t slot=tl_possible_slot(scope,name,tl_possible_hash(scope,name));int index=tl_possible_index[slot];return index?tl_possible[index-1].why:0;}
 static jvalue *tl_static_domain(jvalue *opts,Install *in);
-static void row(const char *scope,const char *file,int line,char **v,int mode,int raw,const char *bindings,const char *opts){char sb[4400],tb[4400];const char *state=bound(v[1],bindings,sb,sizeof sb),*target=bound(v[3],bindings,tb,sizeof tb);jvalue *acts=tl_json(v[4]);if(acts->kind!=J_ARR)refuse("actions must be JSON array");for(size_t i=0;i<acts->len;i++){jvalue *a=acts->items[i];if(a->kind!=J_ARR||!a->len||a->items[0]->kind!=J_STR||strlen(a->items[0]->s)!=a->items[0]->slen)refuse("action shape/opcode");if(a->items[0]->s[0]=='@'&&!(!strcmp(a->items[0]->s,"@bytes")&&a->len==2&&a->items[1]->kind==J_STR&&raw&&a->items[1]->slen>0)){if(!raw)refuse("unbound action macro");unknown(scope,file,line,v[1],"action macro requires manifest expansion");}}int dyn=dynamic(state);if(!raw&&(dyn||dynamic(target)))refuse("fixture states must be bound literals");if(dyn){tl_generated_state(scope,v[1],file,line);unknown(scope,file,line,state,"state requires foreach/fresh/facts binding; mode/target/fallback not statically proved");jfree(acts);return;}int id=stateid(scope,state);if(id<0){if(ns==cs){cs=cs?cs*2:1024;states=tl_grow(states,(size_t)cs*sizeof *states);}id=ns++;memset(&states[id],0,sizeof states[id]);states[id].scope=tl_dup(scope);states[id].name=tl_dup(state);states[id].file=tl_dup(file);states[id].line=line;states[id].mode=mode;}else if(states[id].mode!=mode)finding(1,"mode-conflict",scope,file,line,state,"same bound state has byte and result modes");keys(&states[id],v[2]);domain(&states[id],opts);if(opts&&(strstr(opts,"domain_keys")||strstr(opts,"domain_at")||strstr(opts,"tmodes"))){jvalue *o=tl_json(opts);jvalue *d=tl_static_domain(o,tl_active);if(d){states[id].finite_domain=1;for(size_t di=0;di<d->len;di++){const char *p=d->items[di]->s;int k=number(&p);states[id].required[k]=1;}}else{states[id].unknown=1;for(int dk=states[id].lo;dk<states[id].hi;dk++)states[id].required[dk]=1;}jfree(o);}else{for(int dk=states[id].lo;dk<states[id].hi;dk++)states[id].required[dk]=1;}states[id].finite_domain=1;addref(scope,state,target,file,line,0,0);buffercheck(acts,scope,file,line,state,target);for(size_t i=0;i<acts->len;i++){jvalue *a=acts->items[i];if(!strcmp(a->items[0]->s,"PUSH")){if(a->len!=2)refuse("PUSH arity");jvalue *t=a->items[1];if(t->kind==J_STR){if(strlen(t->s)!=t->slen)refuse("PUSH target NUL");char b[4400];const char *to=bound(t->s,bindings,b,sizeof b);addref(scope,state,to,file,line,0,1);}else if(t->kind==J_ARR&&raw)unknown(scope,file,line,state,"PUSH constant/facts target requires binding");else refuse("PUSH target must be bound string");}}jfree(acts);}
+static jvalue *tl_env_fact(const char *facts,const char *key);
+static int tl_macro_defined(Install *in,const char *name){
+ if(!in||!name||!*name)return 0;
+ size_t k=strlen(name);
+ if(in->seq&&strcmp(in->seq,"-")){
+  const char *a=in->seq;
+  while(*a){
+   const char *z=strchr(a,',');size_t n=z?(size_t)(z-a):strlen(a);
+   if(n>k&&a[k]=='='&&!memcmp(a,name,k))return 1;
+   if(!z)break;a=z+1;
+  }
+ }
+ if(in->opts&&strcmp(in->opts,"-")&&(strstr(in->opts,"\"seqenv\"")||strstr(in->opts,"\"mapseq\""))){
+  jvalue *o=tl_json(in->opts);int ok=0;
+  if(o->kind==J_OBJ){
+   jvalue *ms=tl_get(o,"mapseq");
+   if(ms&&ms->kind==J_OBJ){
+    for(size_t i=0;i<ms->nkeys;i++)if(!strchr(ms->keys[i],'{')&&!strcmp(ms->keys[i],name)){ok=1;break;}
+   }
+   if(!ok&&in->facts&&strcmp(in->facts,"-")){
+    jvalue *se=tl_get(o,"seqenv");
+    if(se&&se->kind==J_STR&&strlen(se->s)==se->slen){
+     jvalue *arr=tl_env_fact(in->facts,se->s);
+     if(arr&&arr->kind==J_ARR){
+      for(size_t i=0;i<arr->len;i++)if(arr->items[i]->kind==J_STR&&!strcmp(arr->items[i]->s,name)){ok=1;break;}
+     }
+    }
+   }
+  }
+  jfree(o);
+  if(ok)return 1;
+ }
+ return 0;
+}
+static void row(const char *scope,const char *file,int line,char **v,int mode,int raw,const char *bindings,const char *opts){char sb[4400],tb[4400];const char *state=bound(v[1],bindings,sb,sizeof sb),*target=bound(v[3],bindings,tb,sizeof tb);jvalue *acts=tl_json(v[4]);if(acts->kind!=J_ARR)refuse("actions must be JSON array");for(size_t i=0;i<acts->len;i++){jvalue *a=acts->items[i];if(a->kind!=J_ARR||!a->len||a->items[0]->kind!=J_STR||strlen(a->items[0]->s)!=a->items[0]->slen)refuse("action shape/opcode");if(a->items[0]->s[0]=='@'&&!(!strcmp(a->items[0]->s,"@bytes")&&a->len==2&&a->items[1]->kind==J_STR&&raw&&a->items[1]->slen>0)&&!(!strcmp(a->items[0]->s,"@")&&a->len==2&&a->items[1]->kind==J_STR&&raw&&a->items[1]->slen>0&&strlen(a->items[1]->s)==a->items[1]->slen&&tl_macro_defined(tl_active,a->items[1]->s))){if(!raw)refuse("unbound action macro");unknown(scope,file,line,v[1],"action macro requires manifest expansion");}}int dyn=dynamic(state);if(!raw&&(dyn||dynamic(target)))refuse("fixture states must be bound literals");if(dyn){tl_generated_state(scope,v[1],file,line);unknown(scope,file,line,state,"state requires foreach/fresh/facts binding; mode/target/fallback not statically proved");jfree(acts);return;}int id=stateid(scope,state);if(id<0){if(ns==cs){cs=cs?cs*2:1024;states=tl_grow(states,(size_t)cs*sizeof *states);}id=ns++;memset(&states[id],0,sizeof states[id]);states[id].scope=tl_dup(scope);states[id].name=tl_dup(state);states[id].file=tl_dup(file);states[id].line=line;states[id].mode=mode;}else if(states[id].mode!=mode)finding(1,"mode-conflict",scope,file,line,state,"same bound state has byte and result modes");keys(&states[id],v[2]);domain(&states[id],opts);if(opts&&(strstr(opts,"domain_keys")||strstr(opts,"domain_at")||strstr(opts,"tmodes"))){jvalue *o=tl_json(opts);jvalue *d=tl_static_domain(o,tl_active);if(d){states[id].finite_domain=1;for(size_t di=0;di<d->len;di++){const char *p=d->items[di]->s;int k=number(&p);states[id].required[k]=1;}}else{states[id].unknown=1;for(int dk=states[id].lo;dk<states[id].hi;dk++)states[id].required[dk]=1;}jfree(o);}else{for(int dk=states[id].lo;dk<states[id].hi;dk++)states[id].required[dk]=1;}states[id].finite_domain=1;addref(scope,state,target,file,line,0,0);buffercheck(acts,scope,file,line,state,target);for(size_t i=0;i<acts->len;i++){jvalue *a=acts->items[i];if(!strcmp(a->items[0]->s,"PUSH")){if(a->len!=2)refuse("PUSH arity");jvalue *t=a->items[1];if(t->kind==J_STR){if(strlen(t->s)!=t->slen)refuse("PUSH target NUL");char b[4400];const char *to=bound(t->s,bindings,b,sizeof b);addref(scope,state,to,file,line,0,1);}else if(t->kind==J_ARR&&raw){int resolved=0;if(t->len==2&&t->items[0]->kind==J_STR&&!strcmp(t->items[0]->s,"constant")&&t->items[1]->kind==J_STR&&t->items[1]->slen>0&&strlen(t->items[1]->s)==t->items[1]->slen){char q[4400],b[4400];if(!cx_fmt(q,sizeof q,"$%s",t->items[1]->s)){const char *to=bound(q,bindings,b,sizeof b);if(to!=q){addref(scope,state,to,file,line,0,1);resolved=1;}}}if(!resolved)unknown(scope,file,line,state,"PUSH constant/facts target requires binding");}else refuse("PUSH target must be bound string");}}jfree(acts);}
 /* 仅9列模板允许JSON字符串外的{facts.path}，包括动作片段拼接。
  * 这不是JSON容错：插值前动作无法解析，明确记为UNRESOLVED；普通4/5列表仍严格JSON。
  */
@@ -182,7 +216,7 @@ static int tl_section_excluded(const char *scope,const char *leaf,const char *se
 static void tl_template_definitions(const char *scope,const char *file,int line,char **v){const char *op=v[4];int dest=0;if(!strcmp(op,"move-state")||!strcmp(op,"move")||!strcmp(op,"copy-state")||!strcmp(op,"copy-replace")||!strcmp(op,"clone-push"))dest=6;else if(!strcmp(op,"copy")||!strcmp(op,"alias")||!strcmp(op,"label")||!strcmp(op,"fill-edge"))dest=5;if(!dest)return;for(int i=0;i<ni;i++){Install *in=&inst[i];if(in->templ!=1||!tl_install_file(in,scope,file))continue;if(strcmp(in->section,"-")&&strcmp(in->section,v[0])&&strcmp(v[0],"-")&&!dynamic(in->section))continue;tl_active=in;char b[4400],why[256];const char *name=bound(v[dest],in->bind,b,sizeof b);if(cx_fmt(why,sizeof why,"template %s definition operand %c; edit prerequisites and resulting edges unresolved",op,'a'+dest-5))refuse("template evidence bound");tl_possible_add(scope,name,file,line,why);tl_generated_state(scope,v[dest],file,line);if(!strcmp(op,"clone-push"))tl_possible_add(scope,v[8],file,line,"clone-push continuation label; clone preconditions unresolved");}tl_active=0;}
 static void table(const char *dir,const char *leaf,const char *scope,int mode,int raw){tl_table_dir=dir;char p[4400];join(p,sizeof p,dir,leaf);char *s=load(p),*a=s;int line=0;if(raw)tl_fi_build(scope,leaf);if(!raw)files++;while(*a){line++;tl_at(p,line);char *z=lineend(a);if(*a&&*a!='#'){char *v[9];int n=fields(a,v,9),templ=n==9,rulemode=0;if(n==4){for(int k=4;k>0;k--)v[k]=v[k-1];v[0]="-";}else if(n==9){if(!raw)refuse("fixture table requires 4 or 5 columns");if(!strcmp(v[4],"rule:b"))rulemode='b';else if(!strcmp(v[4],"rule:r"))rulemode='r';else if(strcmp(v[4],"rule")){tl_template_definitions(scope,leaf,line,v);unknown(scope,leaf,line,v[0],"template instruction is generated dynamically; no static row");if(!z)break;a=z+1;continue;}v[1]=v[5];v[2]=v[6];v[3]=v[7];v[4]=v[8];if(tl_action_template(v[4])){unknown(scope,leaf,line,v[1],"actions contain unexpanded facts placeholders or action-fragment splice; action references and buffer preconditions are not statically proved");v[4]="[]";}}else if(n!=5)refuse("transition table requires 4/5 columns or 9-column template");if(!*v[1]||!*v[2]||!*v[3])refuse("empty transition field");if(raw&&!templ&&tl_section_excluded(scope,leaf,v[0])){if(!z)break;a=z+1;continue;}if(!raw){rows++;row(scope,leaf,line,v,mode,0,"-",0);}else{int matched=0;for(int fi=0;fi<tl_nfi;fi++){int i=tl_fi[fi];Install *in=&inst[i];tl_active=in;if(strcmp(in->section,"-")&&strcmp(in->section,v[0])&&strcmp(v[0],"-")){if(dynamic(in->section)){char b[4400];const char *name=bound(v[1],in->bind,b,sizeof b);tl_possible_add(scope,name,leaf,line,"literal source row under dynamic section selection");tl_generated_state(scope,v[1],leaf,line);}continue;}int m=rulemode?rulemode:in->mode?in->mode:mode;if(templ&&in->templ!=1)continue;row(scope,leaf,line,v,m,1,in->bind,in->opts);matched=1;}tl_active=0;if(!matched)unknown(scope,leaf,line,v[1],"source row is not selected by a statically resolved manifest section");}}if(!z)break;a=z+1;}free(s);}
 static void case_manifest(const char *dir){char p[4400];join(p,sizeof p,dir,"manifest.tsv");char *s=load(p),*a=s;int count=0,ln=0;while(*a){tl_at(p,++ln);char *z=lineend(a);if(*a&&*a!='#'){char *v[3];if(fields(a,v,3)!=3||!*v[0]||strlen(v[1])!=1||(v[1][0]!='b'&&v[1][0]!='r')||!relative(v[2]))refuse("fixture manifest schema");table(dir,v[2],v[0],v[1][0],0);count++;}if(!z)break;a=z+1;}free(s);if(!count)refuse("empty fixture manifest");}
-static void install(const char *stage,const char *stem,const char *section,const char *bind,const char *opts,int mode,int templ){if(ni==ci){ci=ci?ci*2:128;inst=tl_grow(inst,(size_t)ci*sizeof *inst);}inst[ni++]=(Install){tl_dup(stage),tl_dup(stem),tl_dup(section),tl_dup(bind),tl_dup(opts),mode,templ,tl_dup("-"),tl_dup("-"),tl_dup("it"),0,0,0};}
+static void install(const char *stage,const char *stem,const char *section,const char *bind,const char *opts,int mode,int templ){if(ni==ci){ci=ci?ci*2:128;inst=tl_grow(inst,(size_t)ci*sizeof *inst);}inst[ni++]=(Install){tl_dup(stage),tl_dup(stem),tl_dup(section),tl_dup(bind),tl_dup(opts),mode,templ,tl_dup("-"),tl_dup("-"),tl_dup("it"),0,0,0,tl_dup("-")};}
 /* 只有call可含父目录；真实目录必须仍在同一ROOT内。case/facts仍用relative。 */
 static int tl_call(const char *dir,const char *name,char *outdir,size_t cap,char *stem,size_t sc){if(!*name||*name=='/'||strpbrk(name,"\\\r\n\t"))return 0;char path[4400],base[4400],resolved[4400];join(path,sizeof path,dir,name);char *slash=strrchr(path,'/');if(!slash||!slash[1])return 0;if(strlen(slash+1)>=sc)refuse("call stem bound");if(mm_copy(stem,sc,slash+1,strlen(slash+1)+1))refuse("call stem bound");*slash=0;if(!relative(stem)||!realpath(tl_fact_root,base)||!realpath(path,resolved))return 0;size_t n=strlen(base);if(strncmp(base,resolved,n)||(resolved[n]&&resolved[n]!='/'&&strcmp(base,"/")))return 0;if(strlen(resolved)>=cap)refuse("call directory bound");if(mm_copy(outdir,cap,resolved,strlen(resolved)+1))refuse("call directory bound");return 1;}
 /* 有限环境只产生精确的定义候选；仅显式flags可证明的false条件剪枝。
@@ -298,7 +332,117 @@ static jvalue *tl_static_domain(jvalue *opts,Install *in){
 static void tl_env_manifest(const char *dir,const char *stage,const char *stem,jvalue *env,const char *inherited,int depth);
 static void tl_env_block(TlEnvRow *r,int begin,int end,const char *dir,const char *stage,jvalue *env,const char *inherited,int depth){for(int i=begin;i<end;){if(++tl_env_steps>1000000)refuse("finite environment expansion bound");TlEnvRow *row=&r[i];int next=i+1;while(next<end&&r[next].depth>row->depth)next++;char **v=row->v;const char *facts=strcmp(v[4],"-")?v[4]:inherited;if(!row->opts)row->opts=strcmp(v[8],"-")?tl_json(v[8]):tl_value(J_OBJ);jvalue *opts=row->opts;if(opts->kind!=J_OBJ)refuse("manifest opts must be object");jvalue *with=tl_get(opts,"with"),*flags=tl_get(opts,"flags");jvalue *context=with||flags?tl_env_scope(env):tl_env_copy(env);tl_env_merge(context,with);if(flags&&flags->kind==J_OBJ){jvalue *known=tl_env_scope(tl_get(env,"$flags"));tl_env_merge(known,flags);tl_env_put(context,"$flags",known);}if(tl_env_when(v[3],context)==0){jfree(context);i=next;continue;}const char *op=v[0];if(!strcmp(op,"foreach")){jvalue *over=tl_get(opts,"over"),*as=tl_get(opts,"as");const char *alias=as&&as->kind==J_STR?as->s:"it";jvalue *array=over&&over->kind==J_STR?tl_env_path(context,facts,over->s):0;int keys=0;if(over&&over->kind==J_STR){size_t n=strlen(over->s);if(n&&over->s[n-1]=='!'){char *s=tl_dup(over->s);s[n-1]=0;jvalue *map=tl_env_path(context,facts,s);free(s);if(map&&map->kind==J_OBJ){array=map;keys=1;}}}size_t count=array?(keys?array->nkeys:array->kind==J_ARR?array->len:0):0;for(size_t ai=0;ai<count;ai++){jvalue *child=tl_env_scope(context);tl_env_put(child,alias,keys?tl_text(array->keys[ai]):tl_env_copy(array->items[ai]));jvalue *pre=tl_get(opts,"pre");if(pre&&pre->kind==J_ARR)for(size_t pi=0;pi<pre->len;pi++){jvalue *p=pre->items[pi];if(p->kind==J_ARR&&p->len==2&&p->items[0]->kind==J_STR&&p->items[1]->kind==J_STR){jvalue *x=tl_env_cell(p->items[1]->s,child,facts);if(x)tl_env_put(child,p->items[0]->s,x);}}tl_env_block(r,i+1,next,dir,stage,child,facts,depth);jfree(child);}}else{jvalue *local=tl_env_scope(context),*let=tl_get(opts,"let");if(let){jvalue *x=tl_env_eval(let,context,facts);tl_env_merge(local,x);jfree(x);}if(!strcmp(op,"let")){tl_env_bindmap(local,tl_get(opts,"bindmap"),local,facts);tl_env_cells(local,v[7],local,facts);tl_env_merge(env,local);}else if(!strcmp(op,"call")){tl_env_bindmap(local,tl_get(opts,"bindmap"),local,facts);tl_env_cells(local,v[7],local,facts);char *name=tl_env_name(v[1],local,facts);char cd[4400],cs[4400];if(name&&!dynamic(name)&&tl_call(dir,name,cd,sizeof cd,cs,sizeof cs))tl_env_manifest(cd,stage,cs,local,facts,depth+1);free(name);}else if(!strcmp(op,"rows")||!strcmp(op,"table")||!strcmp(op,"template")){tl_env_bindmap(local,tl_get(opts,"bindmap"),local,facts);tl_env_cells(local,v[7],local,facts);tl_domain_evidence(opts,tl_env_stack[depth],row->line,facts,local);char *stem=tl_env_name(v[1],local,facts),*section=tl_env_name(v[2],local,facts);if(stem&&section&&!dynamic(section))tl_env_source(dir,stage,stem,section,!strcmp(op,"template")?1:!strcmp(op,"table")?2:0,local,facts);free(stem);free(section);}if(next>i+1)tl_env_block(r,i+1,next,dir,stage,local,facts,depth);jfree(local);}jfree(context);i=next;}}
 static void tl_env_manifest(const char *dir,const char *stage,const char *stem,jvalue *env,const char *inherited,int depth){if(depth>64)refuse("manifest recursion bound");char leaf[4400],path[4400];if(cx_fmt(leaf,sizeof leaf,"%s-manifest.tsv",stem))refuse("manifest name bound");join(path,sizeof path,dir,leaf);for(int i=0;i<depth;i++)if(!strcmp(tl_env_stack[i],path))return;TlEnvManifest *cached=tl_env_manifests;while(cached&&strcmp(cached->path,path))cached=cached->next;if(!cached){if(!exists(path))return;cached=tl_grow(0,sizeof *cached);*cached=(TlEnvManifest){0};cached->path=tl_dup(path);char *text=load(path),*a=text;cached->text=text;TlEnvRow *r=0;int count=0,line=0;while(*a){char *z=lineend(a);line++;if(*a&&*a!='#'){if(count==cached->capacity){cached->capacity=cached->capacity?cached->capacity*2:64;r=tl_grow(r,(size_t)cached->capacity*sizeof *r);}TlEnvRow *row=&r[count++];row->line=line;row->opts=0;int n=fields(a,row->v,9);while(n<9)row->v[n++]="-";row->depth=0;while(*row->v[0]=='.'){row->v[0]++;row->depth++;}if(row->depth>=64)refuse("manifest nesting bound");}if(!z)break;a=z+1;}cached->rows=r;cached->count=count;cached->next=tl_env_manifests;tl_env_manifests=cached;}tl_env_stack[depth]=tl_dup(path);tl_env_block(cached->rows,0,cached->count,dir,stage,env,inherited,depth);free(tl_env_stack[depth]);tl_env_stack[depth]=0;}
-static void manifest(const char *dir,const char *stage,const char *stem,int depth){if(depth>64)refuse("manifest recursion bound");char leaf[4400],p[4400];if(cx_fmt(leaf,sizeof leaf,"%s-manifest.tsv",stem))refuse("manifest name bound");join(p,sizeof p,dir,leaf);char visit[8800];if(cx_fmt(visit,sizeof visit,"%s\t%s",stage,p))refuse("manifest visit key bound");for(int i=0;i<nv;i++)if(!strcmp(visited[i],visit))return;visited=tl_grow(visited,(size_t)(nv+1)*sizeof *visited);visited[nv++]=tl_dup(visit);if(!exists(p)){tl_selection_open(stage);unknown(stage,leaf,0,"-","manifest call target is absent; cannot establish full assembly");return;}char *s=load(p),*a=s;int line=0;char *overs[64]={0},*aliases[64]={0};while(*a){line++;tl_at(p,line);char *z=lineend(a);if(*a&&*a!='#'){char *v[9];int cols=fields(a,v,9);while(cols<9)v[cols++]="-";char *op=v[0];int nesting=0;while(*op=='.'){op++;nesting++;}if(nesting>=64)refuse("manifest nesting bound");for(int d=nesting;d<64;d++){free(overs[d]);free(aliases[d]);overs[d]=0;aliases[d]=0;}jvalue *o=0;if(strcmp(v[8],"-")){o=tl_json(v[8]);if(o->kind!=J_OBJ)refuse("manifest opts must be object");}if(!strcmp(op,"foreach")){jvalue *over=o?tl_get(o,"over"):0,*alias=o?tl_get(o,"as"):0;if(over&&over->kind==J_STR){overs[nesting]=tl_dup(over->s);aliases[nesting]=tl_dup(alias&&alias->kind==J_STR?alias->s:"it");}}else if(!strcmp(op,"call")){char cd[4400],cs[4400];if(!tl_selection_literal(v[1])){tl_selection_open(stage);unknown(stage,leaf,line,v[1],"dynamic manifest call");}else if(tl_call(dir,v[1],cd,sizeof cd,cs,sizeof cs))manifest(cd,stage,cs,depth+1);else refuse("manifest call directory must resolve inside ROOT");}else if(!strcmp(op,"rows")||!strcmp(op,"table")||!strcmp(op,"template")){int mode=0;jvalue *m=o?tl_get(o,"mode"):0;if(m){if(m->kind!=J_STR||strlen(m->s)!=1||(m->s[0]!='b'&&m->s[0]!='r'&&m->s[0]!='t'))refuse("manifest mode");mode=m->s[0];}if(!tl_selection_literal(v[1]))tl_selection_open(stage);int kind=!strcmp(op,"template")?1:!strcmp(op,"table")?2:0;if(kind==2&&!mode)mode='r';install(stage,v[1],v[2],v[7],v[8],mode,kind);Install *installed=&inst[ni-1];installed->dir=tl_dup(dir);installed->domain_source=tl_dup(p);installed->domain_line=line;jvalue *bm=o?tl_get(o,"bindmap"):0;if(bm&&bm->kind==J_OBJ){for(size_t bi=0;bi<bm->nkeys;bi++){jvalue *bv=bm->vals[bi];if(bv->kind!=J_STR||strncmp(bv->s,"@str:",5)||dynamic(bv->s)||strchr(bv->s,','))continue;size_t bn=strlen(installed->bind)+strlen(bm->keys[bi])+strlen(bv->s)+3;char *bb=tl_grow(0,bn);if(cx_fmt(bb,bn,"%s=%s,%s",bm->keys[bi],bv->s,installed->bind))refuse("bindmap bound");free(installed->bind);installed->bind=bb;}}free(installed->facts);installed->facts=tl_dup(v[4]);for(int d=nesting-1;d>=0;d--)if(overs[d]){free(installed->over);free(installed->alias);installed->over=tl_dup(overs[d]);installed->alias=tl_dup(aliases[d]);break;}jvalue *skip=o?tl_get(o,"skip"):0;if(skip&&skip->kind==J_ARR)for(size_t i=0;i<skip->len;i++)if(skip->items[i]->kind==J_STR)addpolicy(stage,skip->items[i]->s,"no-fallback","manifest skip: installation intentionally excludes this state/domain");if(o&&(tl_get(o,"domain_at")||tl_get(o,"tmodes")||tl_get(o,"domain_keys"))&&!tl_static_domain(o,installed))unknown(stage,leaf,line,v[1],"domain_at/domain_keys/tmodes requires facts; affected rows retain UNRESOLVED classification");}if(o)jfree(o);}if(!z)break;a=z+1;}for(int d=0;d<64;d++){free(overs[d]);free(aliases[d]);}free(s);}
+typedef struct {char *name,*bind;} TlAcc;
+static void tl_bind_prepend(char **dst,const char *add){
+ if(!add||!*add||!strcmp(add,"-"))return;
+ if(!*dst||!**dst||!strcmp(*dst,"-")){free(*dst);*dst=tl_dup(add);return;}
+ size_t n=strlen(add)+strlen(*dst)+2;char *bb=tl_grow(0,n);
+ if(cx_fmt(bb,n,"%s,%s",add,*dst))refuse("bind prepend bound");
+ free(*dst);*dst=bb;
+}
+static void tl_bind_append(char **dst,const char *add){
+ if(!add||!*add||!strcmp(add,"-"))return;
+ if(!*dst||!**dst||!strcmp(*dst,"-")){free(*dst);*dst=tl_dup(add);return;}
+ size_t n=strlen(*dst)+strlen(add)+2;char *bb=tl_grow(0,n);
+ if(cx_fmt(bb,n,"%s,%s",*dst,add))refuse("bind append bound");
+ free(*dst);*dst=bb;
+}
+static void tl_bindmap_prepend(char **dst,jvalue *o){
+ jvalue *bm=o?tl_get(o,"bindmap"):0;
+ if(!bm||bm->kind!=J_OBJ)return;
+ for(size_t bi=0;bi<bm->nkeys;bi++){
+  jvalue *bv=bm->vals[bi];
+  if(bv->kind!=J_STR||strncmp(bv->s,"@str:",5)||dynamic(bv->s)||strchr(bv->s,','))continue;
+  size_t bn=strlen(bm->keys[bi])+strlen(bv->s)+2;char *kv=tl_grow(0,bn);
+  if(cx_fmt(kv,bn,"%s=%s",bm->keys[bi],bv->s))refuse("bindmap bound");
+  tl_bind_prepend(dst,kv);free(kv);
+ }
+}
+static void tl_apply_freshrows(const char *dir,jvalue *o,int install_id,char **dst,int prepend){
+ jvalue *fr=o?tl_get(o,"freshrows"):0;
+ if(!fr||fr->kind!=J_ARR)return;
+ char oldsource[4400];if(mm_copy(oldsource,sizeof oldsource,tl_source,strlen(tl_source)+1))refuse("source copy bound");
+ int oldline=tl_source_line;
+ for(size_t fi=0;fi<fr->len;fi++){
+  jvalue *item=fr->items[fi];
+  if(item->kind!=J_OBJ)continue;
+  jvalue *fv=tl_get(item,"file");
+  if(!fv||fv->kind!=J_STR||!relative(fv->s)||dynamic(fv->s))continue;
+  char fp[4400];join(fp,sizeof fp,dir,fv->s);
+  if(!exists(fp))continue;
+  char keycol_name[256]="key";
+  jvalue *kv=tl_get(item,"key");
+  if(kv&&kv->kind==J_STR){
+   size_t kl=kv->slen;
+   if(kl>2&&kv->s[0]=='{'&&kv->s[kl-1]=='}'&&!memchr(kv->s+1,'{',kl-2)&&!memchr(kv->s+1,'}',kl-2)&&kl-2<sizeof keycol_name){
+    if(mm_copy(keycol_name,sizeof keycol_name-1,kv->s+1,kl-2))refuse("freshrows key bound");
+    keycol_name[kl-2]=0;
+   }else continue;
+  }
+  char *fs=load(fp),*fa=fs;
+  char *cols[256];int nc=0,keycol=-1,ln=0;
+  int wcol[64];const char *wval[64];int nw=0,wbad=0;
+  jvalue *wh=tl_get(item,"where");
+  while(*fa){
+   tl_at(fp,++ln);char *fz=lineend(fa);
+   if(*fa&&*fa!='#'){
+    if(!nc){
+     nc=fields(fa,cols,256);
+     for(int c=0;c<nc;c++)if(!strcmp(cols[c],keycol_name)){keycol=c;break;}
+     if(wh&&wh->kind==J_OBJ){
+      for(size_t wi=0;wi<wh->nkeys&&nw<64;wi++){
+       if(wh->vals[wi]->kind!=J_STR){wbad=1;break;}
+       int found=-1;
+       for(int c=0;c<nc;c++)if(!strcmp(cols[c],wh->keys[wi])){found=c;break;}
+       if(found<0){wbad=1;break;}
+       wcol[nw]=found;wval[nw]=wh->vals[wi]->s;nw++;
+      }
+     }
+    }else if(keycol>=0&&!wbad){
+     char *rv[256];int rn=fields(fa,rv,256);
+     if(rn==nc){
+      int ok=1;
+      for(int wi=0;wi<nw;wi++)if(strcmp(rv[wcol[wi]],wval[wi])){ok=0;break;}
+      if(ok){
+       const char *kname=rv[keycol];
+       if(*kname&&!dynamic(kname)&&!strchr(kname,',')&&!strchr(kname,'=')){
+        char pair[4400];
+        if(!cx_fmt(pair,sizeof pair,"%s=@str:__fresh_%d_%s",kname,install_id,kname)){
+         if(prepend)tl_bind_prepend(dst,pair);else tl_bind_append(dst,pair);
+        }
+       }
+      }
+     }
+    }
+   }
+   if(!fz)break;fa=fz+1;
+  }
+  free(fs);
+ }
+ tl_at(oldsource,oldline);
+}
+static void tl_mark_exported_fresh(const char *stage,const char *leaf,int line,jvalue *o,const char *bindings){
+ jvalue *ex=o?tl_get(o,"export"):0;
+ if(!ex)return;
+ if(ex->kind==J_ARR){
+  for(size_t i=0;i<ex->len;i++)if(ex->items[i]->kind==J_STR){
+   char q[4400],b[4400];
+   if(!cx_fmt(q,sizeof q,"$%s",ex->items[i]->s)){
+    const char *v=bound(q,bindings,b,sizeof b);
+    if(v!=q&&!strncmp(v,"__fresh_",8))tl_possible_add(stage,v,leaf,line,"exported fresh state may be defined by subsequent call");
+   }
+  }
+ }else if(ex->kind==J_OBJ){
+  for(size_t i=0;i<ex->nkeys;i++)if(ex->vals[i]->kind==J_STR){
+   char q[4400],b[4400];
+   if(!cx_fmt(q,sizeof q,"$%s",ex->vals[i]->s)){
+    const char *v=bound(q,bindings,b,sizeof b);
+    if(v!=q&&!strncmp(v,"__fresh_",8))tl_possible_add(stage,v,leaf,line,"exported fresh state may be defined by subsequent call");
+   }
+  }
+ }
+}
+static void manifest(const char *dir,const char *stage,const char *stem,int depth){if(depth>64)refuse("manifest recursion bound");char leaf[4400],p[4400];if(cx_fmt(leaf,sizeof leaf,"%s-manifest.tsv",stem))refuse("manifest name bound");join(p,sizeof p,dir,leaf);char visit[8800];if(cx_fmt(visit,sizeof visit,"%s\t%s",stage,p))refuse("manifest visit key bound");for(int i=0;i<nv;i++)if(!strcmp(visited[i],visit))return;visited=tl_grow(visited,(size_t)(nv+1)*sizeof *visited);visited[nv++]=tl_dup(visit);if(!exists(p)){tl_selection_open(stage);unknown(stage,leaf,0,"-","manifest call target is absent; cannot establish full assembly");return;}char *s=load(p),*a=s;int line=0;char *overs[64]={0},*aliases[64]={0};TlAcc *accs=0;int naccs=0;while(*a){line++;tl_at(p,line);char *z=lineend(a);if(*a&&*a!='#'){char *v[9];int cols=fields(a,v,9);while(cols<9)v[cols++]="-";char *op=v[0];int nesting=0;while(*op=='.'){op++;nesting++;}if(nesting>=64)refuse("manifest nesting bound");for(int d=nesting;d<64;d++){free(overs[d]);free(aliases[d]);overs[d]=0;aliases[d]=0;}jvalue *o=0;if(strcmp(v[8],"-")){o=tl_json(v[8]);if(o->kind!=J_OBJ)refuse("manifest opts must be object");}jvalue *accv=o?tl_get(o,"accumulate"):0;const char *accname=(accv&&accv->kind==J_STR&&accv->slen>0)?accv->s:0;if(!strcmp(op,"foreach")){jvalue *over=o?tl_get(o,"over"):0,*alias=o?tl_get(o,"as"):0;if(over&&over->kind==J_STR){overs[nesting]=tl_dup(over->s);aliases[nesting]=tl_dup(alias&&alias->kind==J_STR?alias->s:"it");}}else if(!strcmp(op,"let")){if(accname){int ai=-1;for(int k=0;k<naccs;k++)if(!strcmp(accs[k].name,accname)){ai=k;break;}if(ai<0){accs=tl_grow(accs,(size_t)(naccs+1)*sizeof *accs);ai=naccs++;accs[ai]=(TlAcc){tl_dup(accname),tl_dup("-")};}tl_bind_prepend(&accs[ai].bind,v[7]);tl_bindmap_prepend(&accs[ai].bind,o);}}else if(!strcmp(op,"call")){char cd[4400],cs[4400];if(!tl_selection_literal(v[1])){tl_selection_open(stage);unknown(stage,leaf,line,v[1],"dynamic manifest call");}else if(tl_call(dir,v[1],cd,sizeof cd,cs,sizeof cs))manifest(cd,stage,cs,depth+1);else refuse("manifest call directory must resolve inside ROOT");}else if(!strcmp(op,"rows")||!strcmp(op,"table")||!strcmp(op,"template")){int mode=0;jvalue *m=o?tl_get(o,"mode"):0;if(m){if(m->kind!=J_STR||strlen(m->s)!=1||(m->s[0]!='b'&&m->s[0]!='r'&&m->s[0]!='t'))refuse("manifest mode");mode=m->s[0];}if(!tl_selection_literal(v[1]))tl_selection_open(stage);int kind=!strcmp(op,"template")?1:!strcmp(op,"table")?2:0;if(kind==2&&!mode)mode='r';install(stage,v[1],v[2],v[7],v[8],mode,kind);Install *installed=&inst[ni-1];installed->dir=tl_dup(dir);installed->domain_source=tl_dup(p);installed->domain_line=line;free(installed->seq);installed->seq=tl_dup(v[6]);tl_bindmap_prepend(&installed->bind,o);if(accname){int ai=-1;for(int k=0;k<naccs;k++)if(!strcmp(accs[k].name,accname)){ai=k;break;}if(ai<0){accs=tl_grow(accs,(size_t)(naccs+1)*sizeof *accs);ai=naccs++;accs[ai]=(TlAcc){tl_dup(accname),tl_dup("-")};}tl_apply_freshrows(dir,o,ni-1,&accs[ai].bind,1);tl_bind_prepend(&accs[ai].bind,v[7]);tl_bindmap_prepend(&accs[ai].bind,o);free(installed->bind);installed->bind=tl_dup(accs[ai].bind);}else{tl_apply_freshrows(dir,o,ni-1,&installed->bind,0);}tl_mark_exported_fresh(stage,leaf,line,o,installed->bind);free(installed->facts);installed->facts=tl_dup(v[4]);for(int d=nesting-1;d>=0;d--)if(overs[d]){free(installed->over);free(installed->alias);installed->over=tl_dup(overs[d]);installed->alias=tl_dup(aliases[d]);break;}jvalue *skip=o?tl_get(o,"skip"):0;if(skip&&skip->kind==J_ARR)for(size_t i=0;i<skip->len;i++)if(skip->items[i]->kind==J_STR)addpolicy(stage,skip->items[i]->s,"no-fallback","manifest skip: installation intentionally excludes this state/domain");if(o&&(tl_get(o,"domain_at")||tl_get(o,"tmodes")||tl_get(o,"domain_keys"))&&!tl_static_domain(o,installed))unknown(stage,leaf,line,v[1],"domain_at/domain_keys/tmodes requires facts; affected rows retain UNRESOLVED classification");}if(o)jfree(o);}if(!z)break;a=z+1;}for(int k=0;k<naccs;k++){free(accs[k].name);free(accs[k].bind);}free(accs);for(int d=0;d<64;d++){free(overs[d]);free(aliases[d]);}free(s);}
 static int cmpnames(const void *a,const void *b){return strcmp(*(char *const *)a,*(char *const *)b);}
 static void scan(const char *root,const char *sub){tl_fact_root=root;char initial[4400],canonical[4400];join(initial,sizeof initial,root,sub);if(!realpath(initial,canonical))refuse(initial);jvalue *env=tl_value(J_OBJ);tl_env_manifest(canonical,sub,"gen",env,"-",0);jfree(env);manifest(canonical,sub,"gen",0);if(!strcmp(sub,"exec/pp")){install(sub,"start","-","-","-",'b',0);inst[ni-1].dir=tl_dup(canonical);}char **dirs=0;int nd=0;for(int j=0;j<ni;j++){if(strcmp(inst[j].stage,sub)||!inst[j].dir)continue;int seen=0;for(int k=0;k<nd;k++)if(!strcmp(dirs[k],inst[j].dir))seen=1;if(!seen){dirs=tl_grow(dirs,(size_t)(nd+1)*sizeof *dirs);dirs[nd++]=inst[j].dir;}}int tables=0;for(int di=0;di<nd;di++){const char *dir=dirs[di];tl_table_dir=dir;DIR *d=opendir(dir);if(!d)refuse(dir);char **names=0;int n=0;struct dirent *e;while((e=readdir(d))){size_t k=strlen(e->d_name);if(k>4&&!strcmp(e->d_name+k-4,".tsv")){names=tl_grow(names,(size_t)(n+1)*sizeof *names);names[n++]=tl_dup(e->d_name);}}if(closedir(d))refuse("closedir");qsort(names,(size_t)n,sizeof *names,cmpnames);for(int i=0;i<n;i++){const char *name=names[i];char p[4400];join(p,sizeof p,dir,name);char *s=load(p),*a=s;files++;while(*a){char *z=lineend(a);if(*a&&*a!='#')rows++;if(!z)break;a=z+1;}free(s);int mode=0,selected=0;for(int j=0;j<ni;j++)if(tl_install_file(&inst[j],sub,name)){selected=1;mode=inst[j].mode;if(!mode){size_t k=strlen(name);mode=k>=9&&!strcmp(name+k-9,"-byte.tsv")?'b':'r';}break;}if(selected){table(dir,name,sub,mode,1);tables++;}else if(audit)finding(0,"inventory",sub,name,0,"-","not a transition source selected by the manifest call closure");free(names[i]);}free(names);}free(dirs);tl_table_dir=0;if(!tables)refuse("no installed transition tables");}
 static int load_baseline(const char *root,int required){char bp[4400];join(bp,sizeof bp,root,"build/tsv-lint-baseline.tsv");if(!exists(bp)){if(required)refuse("missing build/tsv-lint-baseline.tsv");return -1;}char *s=load(bp),*a=s;int found=-1,line=0;while(*a){line++;tl_at(bp,line);char *z=lineend(a);if(*a&&*a!='#'){char *v[4];if(fields(a,v,4)!=2||strcmp(v[0],"unresolved")||found>=0)refuse("invalid baseline row");const char *p=v[1];int n=0;if(!*p)refuse("invalid baseline count");for(;*p;p++){if(*p<'0'||*p>'9'||n>TSV_LINT_HARD_CEILING)refuse("baseline exceeds hard ceiling 13260");n=n*10+*p-'0';}if(n>TSV_LINT_HARD_CEILING)refuse("baseline exceeds hard ceiling 13260");found=n;}if(!z)break;a=z+1;}free(s);if(found<0)refuse("empty baseline file");return found;}
