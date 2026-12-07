@@ -24,7 +24,7 @@
 
 enum {
     MDG_HDR_SIZE = 128,
-    MDG_CHUNK_BUDGET = 100000,
+    MDG_CHUNK_BUDGET = 250000,
     MDG_RC_CONTINUE = 97,
     MDG_RC_BAD_REQ = 98,
     MDG_RC_NEED_MORE = 99
@@ -392,22 +392,57 @@ static int mdg_sequences(MdgIn *in, MdgCkpt *ck) {
             ck->qa_off = mdg_ptr_to_off(in, m->qa);
             return MDG_RC_CONTINUE;
         }
-        if (mdg_lchar(in, &tag)) return in->err;
-        if (tag == 'C') {
-            int ref = 0;
-            long long end;
-            if (mdg_lint(in, &ref) || mdg_lint(in, &prefix) || mdg_lint(in, &n)) return in->err;
-            if (ref < 0 || ref >= k || prefix <= 0 || prefix > m->qlen[ref] ||
-                n < 0 || n > 2147483647 - prefix)
-                return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ_PREFIX);
-            from = m->qoff[ref];
-            end = (long long)from;
-            for (a = 0; a < prefix; a++) end += 1LL + (long long)MDG_ARITY[(int)m->qa[end]];
-            copied = (int)(end - (long long)from);
+        if (in->binary && in->at + 3L <= in->length) {
+            unsigned int tb = in->data[in->at];
+            if (tb == 'Q') {
+                unsigned int c0 = in->data[in->at + 1L];
+                if (c0 < 128U) {
+                    in->at += 2L;
+                    in->varints++;
+                    n = (int)((c0 >> 1) ^ (0U - (c0 & 1U)));
+                    if (n < 0) return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ);
+                } else {
+                    in->at++;
+                    if (mdg_lint(in, &n)) return in->err;
+                    if (n < 0) return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ);
+                }
+            } else {
+                if (mdg_lchar(in, &tag)) return in->err;
+                if (tag == 'C') {
+                    int ref = 0;
+                    long long end;
+                    if (mdg_lint(in, &ref) || mdg_lint(in, &prefix) || mdg_lint(in, &n)) return in->err;
+                    if (ref < 0 || ref >= k || prefix <= 0 || prefix > m->qlen[ref] ||
+                        n < 0 || n > 2147483647 - prefix)
+                        return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ_PREFIX);
+                    from = m->qoff[ref];
+                    end = (long long)from;
+                    for (a = 0; a < prefix; a++) end += 1LL + (long long)MDG_ARITY[(int)m->qa[end]];
+                    copied = (int)(end - (long long)from);
+                } else {
+                    if (tag != 'Q') return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ_TAG);
+                    if (mdg_lint(in, &n)) return in->err;
+                    if (n < 0) return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ);
+                }
+            }
         } else {
-            if (tag != 'Q') return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ_TAG);
-            if (mdg_lint(in, &n)) return in->err;
-            if (n < 0) return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ);
+            if (mdg_lchar(in, &tag)) return in->err;
+            if (tag == 'C') {
+                int ref = 0;
+                long long end;
+                if (mdg_lint(in, &ref) || mdg_lint(in, &prefix) || mdg_lint(in, &n)) return in->err;
+                if (ref < 0 || ref >= k || prefix <= 0 || prefix > m->qlen[ref] ||
+                    n < 0 || n > 2147483647 - prefix)
+                    return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ_PREFIX);
+                from = m->qoff[ref];
+                end = (long long)from;
+                for (a = 0; a < prefix; a++) end += 1LL + (long long)MDG_ARITY[(int)m->qa[end]];
+                copied = (int)(end - (long long)from);
+            } else {
+                if (tag != 'Q') return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ_TAG);
+                if (mdg_lint(in, &n)) return in->err;
+                if (n < 0) return mdg_seterr(in, 5, MDG_WHY_BAD_SEQ);
+            }
         }
         m->qoff[k] = nqa;
         m->qlen[k] = prefix + n;
@@ -425,76 +460,70 @@ static int mdg_sequences(MdgIn *in, MdgCkpt *ck) {
         if (in->binary) {
             const unsigned char *bp = in->data + in->at;
             const unsigned char *bend = in->data + in->length;
-            long vc = (long)in->varints;
-            for (a = 0; a < n; a++) {
-                int op = 0, j, arity;
-                if (bp < bend) {
-                    unsigned int c0 = *bp;
-                    if (c0 < 128U) {
-                        bp++; vc++;
-                        op = (int)((c0 >> 1) ^ (0U - (c0 & 1U)));
-                    } else if (bp + 1 < bend && bp[1] < 128U && bp[1] != 0U) {
-                        unsigned int v = (c0 & 127U) | ((unsigned int)bp[1] << 7);
-                        bp += 2; vc++;
-                        op = (int)((v >> 1) ^ (0U - (v & 1U)));
-                    } else {
-                        in->at = (long)(bp - in->data); in->varints = (int)vc;
-                        if (mdg_lint(in, &op)) return in->err;
-                        bp = in->data + in->at; vc = (long)in->varints;
-                    }
-                } else {
-                    in->at = (long)(bp - in->data); in->varints = (int)vc;
-                    if (mdg_lint(in, &op)) return in->err;
-                    bp = in->data + in->at; vc = (long)in->varints;
-                }
-                if (op < 0 || op >= 57) {
-                    in->at = (long)(bp - in->data); in->varints = (int)vc;
-                    return mdg_seterr(in, 5, MDG_WHY_BAD_OPCODE);
-                }
-                if (nqa > 2147483647 - 6) {
-                    in->at = (long)(bp - in->data); in->varints = (int)vc;
+            int nqa0 = nqa;
+            if (n > 0) {
+                long long need = (long long)n * 5LL;
+                if (need > 2147483647LL - (long long)nqa)
                     return mdg_seterr(in, 5, MDG_WHY_SEQ_EXTENT_OVF);
-                }
-                if (nqa + 6 > cap) {
-                    if (cap > 2147483647 / 2) {
-                        in->at = (long)(bp - in->data); in->varints = (int)vc;
+                while (nqa + (int)need > cap) {
+                    if (cap > 2147483647 / 2)
                         return mdg_seterr(in, 5, MDG_WHY_SEQ_CAP_EXCEEDED);
-                    }
                     cap *= 2;
-                    if (mdg_grow_qa(in, nqa, cap)) {
-                        in->at = (long)(bp - in->data); in->varints = (int)vc;
-                        return in->err;
-                    }
-                    qa = m->qa;
+                    if (mdg_grow_qa(in, nqa, cap)) return in->err;
                 }
-                qa[nqa++] = (long long)op;
-                arity = (int)MDG_ARITY[op];
-                for (j = 0; j < arity; j++) {
-                    long long operand = 0LL;
-                    if (bp < bend) {
-                        unsigned int c0 = *bp;
-                        if (c0 < 128U) {
-                            bp++; vc++;
-                            operand = (long long)(int)((c0 >> 1) ^ (0U - (c0 & 1U)));
-                        } else if (bp + 1 < bend && bp[1] < 128U && bp[1] != 0U) {
-                            unsigned int v = (c0 & 127U) | ((unsigned int)bp[1] << 7);
-                            bp += 2; vc++;
-                            operand = (long long)(int)((v >> 1) ^ (0U - (v & 1U)));
-                        } else {
-                            in->at = (long)(bp - in->data); in->varints = (int)vc;
-                            if (mdg_num(in, &operand)) return in->err;
-                            bp = in->data + in->at; vc = (long)in->varints;
-                        }
+                qa = m->qa;
+            }
+            {
+                long long *qp = qa + nqa;
+                for (a = 0; a < n; a++) {
+                    int op = 0, j, arity;
+                    if (bp < bend && bp[0] < 114U && !(bp[0] & 1U)) {
+                        op = (int)(bp[0] >> 1);
+                        bp++;
                     } else {
-                        in->at = (long)(bp - in->data); in->varints = (int)vc;
-                        if (mdg_num(in, &operand)) return in->err;
-                        bp = in->data + in->at; vc = (long)in->varints;
+                        in->at = (long)(bp - in->data);
+                        if (mdg_lint(in, &op)) return in->err;
+                        bp = in->data + in->at;
+                        if (op < 0 || op >= 57) return mdg_seterr(in, 5, MDG_WHY_BAD_OPCODE);
                     }
-                    qa[nqa++] = operand;
+                    *qp++ = (long long)op;
+                    arity = (int)MDG_ARITY[op];
+                    for (j = 0; j < arity; j++) {
+                        if (bp + 1 < bend) {
+                            unsigned int c0 = bp[0];
+                            if (c0 < 128U) {
+                                bp++;
+                                *qp++ = (long long)(int)((c0 >> 1) ^ (0U - (c0 & 1U)));
+                                continue;
+                            }
+                            {
+                                unsigned int c1 = bp[1];
+                                if (c1 < 128U && c1 != 0U) {
+                                    unsigned int v = (c0 & 127U) | (c1 << 7);
+                                    bp += 2;
+                                    *qp++ = (long long)(int)((v >> 1) ^ (0U - (v & 1U)));
+                                    continue;
+                                }
+                            }
+                        } else if (bp < bend && bp[0] < 128U) {
+                            unsigned int c0 = bp[0];
+                            bp++;
+                            *qp++ = (long long)(int)((c0 >> 1) ^ (0U - (c0 & 1U)));
+                            continue;
+                        }
+                        {
+                            long long operand = 0LL;
+                            in->at = (long)(bp - in->data);
+                            if (mdg_num(in, &operand)) return in->err;
+                            bp = in->data + in->at;
+                            *qp++ = operand;
+                        }
+                    }
                 }
+                nqa = (int)(qp - qa);
             }
             in->at = (long)(bp - in->data);
-            in->varints = (int)vc;
+            in->varints += nqa - nqa0;
         } else {
             for (a = 0; a < n; a++) {
                 int op = 0, j;
@@ -595,85 +624,81 @@ static int mdg_states(MdgIn *in, MdgCkpt *ck) {
             m->rowc[s] = n;
             m->bn[s] = bn;
             m->bq[s] = bq;
-            p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; rk = (int *)p;
-            p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; rn_p = (int *)p;
-            p = mdg_alloc(in, (unsigned long long)n * 4ULL, 0); if (in->err) return in->err; rq = (int *)p;
+            p = mdg_alloc(in, (unsigned long long)n * 12ULL, 0); if (in->err) return in->err;
+            rk = (int *)p;
+            rn_p = rk + n;
+            rq = rn_p + n;
             {
                 int prev = lo;
                 if (in->binary) {
                     const unsigned char *bp = in->data + in->at;
                     const unsigned char *bend = in->data + in->length;
-                    long vc = (long)in->varints;
+                    const unsigned char *bsafe = bend - 6;
+                    int *pk = rk, *pn = rn_p, *pq = rq;
                     for (j = 0; j < n; j++) {
-                        int k0 = 0, k1 = 0, k2 = 0;
-                        if (bp < bend) {
-                            unsigned int c0 = *bp;
-                            if (c0 < 128U) {
-                                bp++; vc++;
-                                k0 = (int)((c0 >> 1) ^ (0U - (c0 & 1U)));
-                            } else if (bp + 1 < bend && bp[1] < 128U && bp[1] != 0U) {
-                                unsigned int v = (c0 & 127U) | ((unsigned int)bp[1] << 7);
-                                bp += 2; vc++;
-                                k0 = (int)((v >> 1) ^ (0U - (v & 1U)));
-                            } else {
-                                in->at = (long)(bp - in->data); in->varints = (int)vc;
-                                if (mdg_lint(in, &k0)) return in->err;
-                                bp = in->data + in->at; vc = (long)in->varints;
+                        int k0, k1, k2;
+                        if (bp <= bsafe) {
+                            unsigned int c0 = *bp++;
+                            if (c0 >= 128U) {
+                                unsigned int c1 = *bp++;
+                                if (c1 < 128U && c1 != 0U) {
+                                    c0 = (c0 & 127U) | (c1 << 7);
+                                } else {
+                                    bp -= 2;
+                                    in->at = (long)(bp - in->data);
+                                    if (mdg_lint(in, &k0)) return in->err;
+                                    bp = in->data + in->at;
+                                    goto got_k0;
+                                }
                             }
-                        } else {
-                            in->at = (long)(bp - in->data); in->varints = (int)vc;
-                            if (mdg_lint(in, &k0)) return in->err;
-                            bp = in->data + in->at; vc = (long)in->varints;
-                        }
-                        if (bp < bend) {
-                            unsigned int c0 = *bp;
-                            if (c0 < 128U) {
-                                bp++; vc++;
-                                k1 = (int)((c0 >> 1) ^ (0U - (c0 & 1U)));
-                            } else if (bp + 1 < bend && bp[1] < 128U && bp[1] != 0U) {
-                                unsigned int v = (c0 & 127U) | ((unsigned int)bp[1] << 7);
-                                bp += 2; vc++;
-                                k1 = (int)((v >> 1) ^ (0U - (v & 1U)));
-                            } else {
-                                in->at = (long)(bp - in->data); in->varints = (int)vc;
-                                if (mdg_lint(in, &k1)) return in->err;
-                                bp = in->data + in->at; vc = (long)in->varints;
+                            k0 = (int)((c0 >> 1) ^ (0U - (c0 & 1U)));
+                        got_k0:
+                            c0 = *bp++;
+                            if (c0 >= 128U) {
+                                unsigned int c1 = *bp++;
+                                if (c1 < 128U && c1 != 0U) {
+                                    c0 = (c0 & 127U) | (c1 << 7);
+                                } else {
+                                    bp -= 2;
+                                    in->at = (long)(bp - in->data);
+                                    if (mdg_lint(in, &k1)) return in->err;
+                                    bp = in->data + in->at;
+                                    goto got_k1;
+                                }
                             }
-                        } else {
-                            in->at = (long)(bp - in->data); in->varints = (int)vc;
-                            if (mdg_lint(in, &k1)) return in->err;
-                            bp = in->data + in->at; vc = (long)in->varints;
-                        }
-                        if (bp < bend) {
-                            unsigned int c0 = *bp;
-                            if (c0 < 128U) {
-                                bp++; vc++;
-                                k2 = (int)((c0 >> 1) ^ (0U - (c0 & 1U)));
-                            } else if (bp + 1 < bend && bp[1] < 128U && bp[1] != 0U) {
-                                unsigned int v = (c0 & 127U) | ((unsigned int)bp[1] << 7);
-                                bp += 2; vc++;
-                                k2 = (int)((v >> 1) ^ (0U - (v & 1U)));
-                            } else {
-                                in->at = (long)(bp - in->data); in->varints = (int)vc;
-                                if (mdg_lint(in, &k2)) return in->err;
-                                bp = in->data + in->at; vc = (long)in->varints;
+                            k1 = (int)((c0 >> 1) ^ (0U - (c0 & 1U)));
+                        got_k1:
+                            c0 = *bp++;
+                            if (c0 >= 128U) {
+                                unsigned int c1 = *bp++;
+                                if (c1 < 128U && c1 != 0U) {
+                                    c0 = (c0 & 127U) | (c1 << 7);
+                                } else {
+                                    bp -= 2;
+                                    in->at = (long)(bp - in->data);
+                                    if (mdg_lint(in, &k2)) return in->err;
+                                    bp = in->data + in->at;
+                                    goto got_k2;
+                                }
                             }
+                            k2 = (int)((c0 >> 1) ^ (0U - (c0 & 1U)));
+                        got_k2:;
                         } else {
-                            in->at = (long)(bp - in->data); in->varints = (int)vc;
-                            if (mdg_lint(in, &k2)) return in->err;
-                            bp = in->data + in->at; vc = (long)in->varints;
+                            in->at = (long)(bp - in->data);
+                            if (mdg_lint(in, &k0) || mdg_lint(in, &k1) || mdg_lint(in, &k2)) return in->err;
+                            bp = in->data + in->at;
                         }
-                        rk[j] = k0;
-                        rn_p[j] = k1;
-                        rq[j] = k2;
+                        *pk++ = k0;
+                        *pn++ = k1;
+                        *pq++ = k2;
                         if (k0 <= prev || k0 > hi) {
-                            in->at = (long)(bp - in->data); in->varints = (int)vc;
+                            in->at = (long)(bp - in->data);
                             return mdg_seterr(in, 6, MDG_WHY_BAD_NET_UNIT);
                         }
                         prev = k0;
                     }
                     in->at = (long)(bp - in->data);
-                    in->varints = (int)vc;
+                    in->varints += n * 3;
                 } else {
                     for (j = 0; j < n; j++) {
                         if (mdg_lint(in, &rk[j]) || mdg_lint(in, &rn_p[j]) || mdg_lint(in, &rq[j]))
@@ -745,10 +770,21 @@ static void mdg_raise_top(MdgModel *m) {
 }
 
 static unsigned long long mdg_fnv(unsigned long long h, const unsigned char *p, unsigned long long n) {
-    unsigned long long i;
-    for (i = 0ULL; i < n; i++) {
-        h ^= (unsigned long long)p[i];
-        h *= 1099511628211ULL;
+    const unsigned char *e = p + (n & ~7ULL);
+    const unsigned char *end = p + n;
+    while (p < e) {
+        h = (h ^ (unsigned long long)p[0]) * 1099511628211ULL;
+        h = (h ^ (unsigned long long)p[1]) * 1099511628211ULL;
+        h = (h ^ (unsigned long long)p[2]) * 1099511628211ULL;
+        h = (h ^ (unsigned long long)p[3]) * 1099511628211ULL;
+        h = (h ^ (unsigned long long)p[4]) * 1099511628211ULL;
+        h = (h ^ (unsigned long long)p[5]) * 1099511628211ULL;
+        h = (h ^ (unsigned long long)p[6]) * 1099511628211ULL;
+        h = (h ^ (unsigned long long)p[7]) * 1099511628211ULL;
+        p += 8;
+    }
+    while (p < end) {
+        h = (h ^ (unsigned long long)*p++) * 1099511628211ULL;
     }
     return h;
 }
@@ -812,6 +848,53 @@ static void mdg_ib_slot(MdgIb *ib, unsigned long long tab, int i, unsigned long 
     if (ib->b) ((mdg_off *)(ib->b + tab))[i] = off;
 }
 
+static unsigned long long mdg_img_size(const MdgModel *m) {
+    unsigned long long ns = (unsigned long long)m->ns;
+    unsigned long long nstr = (unsigned long long)m->nstr;
+    unsigned long long at = (unsigned long long)sizeof(MdgImgHead);
+    unsigned long long k;
+    int isnet = m->isnet;
+    at = ((at + 7ULL) & ~7ULL) + (nstr + 1ULL) * 8ULL;
+    for (k = 0ULL; k < nstr; k++) {
+        if (m->str[k]) at = ((at + 7ULL) & ~7ULL) + (unsigned long long)m->strl[k] + 1ULL;
+    }
+    if (m->strl)  at = ((at + 7ULL) & ~7ULL) + (nstr + 1ULL) * 4ULL;
+    if (m->qoff)  at = ((at + 7ULL) & ~7ULL) + (unsigned long long)m->nq * 4ULL;
+    if (m->qlen)  at = ((at + 7ULL) & ~7ULL) + (unsigned long long)m->nq * 4ULL;
+    if (m->qa)    at = ((at + 7ULL) & ~7ULL) + (unsigned long long)m->nqa * 8ULL;
+    if (m->smode) at = ((at + 7ULL) & ~7ULL) + ns * 4ULL;
+    if (m->rowc)  at = ((at + 7ULL) & ~7ULL) + ns * 4ULL;
+    if (m->nlo)   at = ((at + 7ULL) & ~7ULL) + ns * 4ULL;
+    if (m->nhi)   at = ((at + 7ULL) & ~7ULL) + ns * 4ULL;
+    if (m->bn)    at = ((at + 7ULL) & ~7ULL) + ns * 4ULL;
+    if (m->bq)    at = ((at + 7ULL) & ~7ULL) + ns * 4ULL;
+    if (m->rets)  at = ((at + 7ULL) & ~7ULL) + ns * 4ULL;
+    at = ((at + 7ULL) & ~7ULL) + ns * 8ULL;
+    for (k = 0ULL; k < ns; k++) {
+        if (m->rowk[k]) at = ((at + 7ULL) & ~7ULL) + (unsigned long long)m->rowc[k] * 4ULL;
+    }
+    at = ((at + 7ULL) & ~7ULL) + ns * 8ULL;
+    for (k = 0ULL; k < ns; k++) {
+        if (m->rown[k]) {
+            unsigned long long rl = (!isnet && !m->rowk[k]) ? 257ULL : (unsigned long long)m->rowc[k];
+            at = ((at + 7ULL) & ~7ULL) + rl * 4ULL;
+        }
+    }
+    at = ((at + 7ULL) & ~7ULL) + ns * 8ULL;
+    for (k = 0ULL; k < ns; k++) {
+        if (m->rowq[k]) {
+            unsigned long long rl = (!isnet && !m->rowk[k]) ? 257ULL : (unsigned long long)m->rowc[k];
+            at = ((at + 7ULL) & ~7ULL) + rl * 4ULL;
+        }
+    }
+    at = ((at + 7ULL) & ~7ULL) + ns * 8ULL;
+    for (k = 0ULL; k < ns; k++) {
+        if (m->retok[k]) at = ((at + 7ULL) & ~7ULL) + ns;
+    }
+    if (m->ns > 0) at = ((at + 7ULL) & ~7ULL) + ns * 64ULL;
+    return at;
+}
+
 static void mdg_img_walk(const MdgModel *m, MdgIb *ib) {
     MdgImgHead h;
     unsigned long long ns = (unsigned long long)m->ns, t, k;
@@ -824,8 +907,24 @@ static void mdg_img_walk(const MdgModel *m, MdgIb *ib) {
     ib->at = (unsigned long long)sizeof(h);
     t = mdg_ib_res(ib, ((unsigned long long)m->nstr + 1ULL) * 8ULL);
     h.m.str = (char **)t;
-    for (k = 0ULL; k < (unsigned long long)m->nstr; k++)
-        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->str[k], (unsigned long long)m->strl[k] + 1ULL));
+    {
+        mdg_off *tab = (mdg_off *)(ib->b + t);
+        unsigned char *base = ib->b;
+        unsigned long long at = ib->at;
+        for (k = 0ULL; k < (unsigned long long)m->nstr; k++) {
+            const char *src = m->str[k];
+            if (!src) { tab[k] = 0ULL; continue; }
+            {
+                unsigned long long n = (unsigned long long)m->strl[k] + 1ULL;
+                unsigned long long o = (at + 7ULL) & ~7ULL;
+                if (o > at) __tape_mem_set(base + at, 0L, (long)(o - at));
+                __tape_mem_copy(base + o, src, (long)n);
+                at = o + n;
+                tab[k] = o;
+            }
+        }
+        ib->at = at;
+    }
     h.m.strl = (int *)mdg_ib_put(ib, m->strl, ((unsigned long long)m->nstr + 1ULL) * 4ULL);
     h.m.qoff = (int *)mdg_ib_put(ib, m->qoff, (unsigned long long)m->nq * 4ULL);
     h.m.qlen = (int *)mdg_ib_put(ib, m->qlen, (unsigned long long)m->nq * 4ULL);
@@ -837,22 +936,79 @@ static void mdg_img_walk(const MdgModel *m, MdgIb *ib) {
     h.m.bn = (int *)mdg_ib_put(ib, m->bn, ns * 4ULL);
     h.m.bq = (int *)mdg_ib_put(ib, m->bq, ns * 4ULL);
     h.m.rets = (int *)mdg_ib_put(ib, m->rets, ns * 4ULL);
-    t = mdg_ib_res(ib, ns * 8ULL);
-    h.m.rowk = (int **)t;
-    for (k = 0ULL; k < ns; k++)
-        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->rowk[k], mdg_rowlen(m, (int)k, 0) * 4ULL));
-    t = mdg_ib_res(ib, ns * 8ULL);
-    h.m.rown = (int **)t;
-    for (k = 0ULL; k < ns; k++)
-        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->rown[k], mdg_rowlen(m, (int)k, 1) * 4ULL));
-    t = mdg_ib_res(ib, ns * 8ULL);
-    h.m.rowq = (int **)t;
-    for (k = 0ULL; k < ns; k++)
-        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->rowq[k], mdg_rowlen(m, (int)k, 1) * 4ULL));
-    t = mdg_ib_res(ib, ns * 8ULL);
-    h.m.retok = (unsigned char **)t;
-    for (k = 0ULL; k < ns; k++)
-        mdg_ib_slot(ib, t, (int)k, mdg_ib_put(ib, m->retok[k], ns));
+    {
+        unsigned char *base = ib->b;
+        unsigned long long at;
+        mdg_off *tab;
+        int isnet = m->isnet;
+        t = mdg_ib_res(ib, ns * 8ULL);
+        h.m.rowk = (int **)t;
+        tab = (mdg_off *)(base + t);
+        at = ib->at;
+        for (k = 0ULL; k < ns; k++) {
+            const int *src = m->rowk[k];
+            if (!src) { tab[k] = 0ULL; continue; }
+            {
+                unsigned long long n = (unsigned long long)m->rowc[k] * 4ULL;
+                unsigned long long o = (at + 7ULL) & ~7ULL;
+                if (o > at) __tape_mem_set(base + at, 0L, (long)(o - at));
+                if (n) __tape_mem_copy(base + o, src, (long)n);
+                at = o + n;
+                tab[k] = o;
+            }
+        }
+        ib->at = at;
+        t = mdg_ib_res(ib, ns * 8ULL);
+        h.m.rown = (int **)t;
+        tab = (mdg_off *)(base + t);
+        at = ib->at;
+        for (k = 0ULL; k < ns; k++) {
+            const int *src = m->rown[k];
+            if (!src) { tab[k] = 0ULL; continue; }
+            {
+                unsigned long long n = ((!isnet && !m->rowk[k]) ? 257ULL : (unsigned long long)m->rowc[k]) * 4ULL;
+                unsigned long long o = (at + 7ULL) & ~7ULL;
+                if (o > at) __tape_mem_set(base + at, 0L, (long)(o - at));
+                if (n) __tape_mem_copy(base + o, src, (long)n);
+                at = o + n;
+                tab[k] = o;
+            }
+        }
+        ib->at = at;
+        t = mdg_ib_res(ib, ns * 8ULL);
+        h.m.rowq = (int **)t;
+        tab = (mdg_off *)(base + t);
+        at = ib->at;
+        for (k = 0ULL; k < ns; k++) {
+            const int *src = m->rowq[k];
+            if (!src) { tab[k] = 0ULL; continue; }
+            {
+                unsigned long long n = ((!isnet && !m->rowk[k]) ? 257ULL : (unsigned long long)m->rowc[k]) * 4ULL;
+                unsigned long long o = (at + 7ULL) & ~7ULL;
+                if (o > at) __tape_mem_set(base + at, 0L, (long)(o - at));
+                if (n) __tape_mem_copy(base + o, src, (long)n);
+                at = o + n;
+                tab[k] = o;
+            }
+        }
+        ib->at = at;
+        t = mdg_ib_res(ib, ns * 8ULL);
+        h.m.retok = (unsigned char **)t;
+        tab = (mdg_off *)(base + t);
+        at = ib->at;
+        for (k = 0ULL; k < ns; k++) {
+            const unsigned char *src = m->retok[k];
+            if (!src) { tab[k] = 0ULL; continue; }
+            {
+                unsigned long long o = (at + 7ULL) & ~7ULL;
+                if (o > at) __tape_mem_set(base + at, 0L, (long)(o - at));
+                if (ns) __tape_mem_copy(base + o, src, (long)ns);
+                at = o + ns;
+                tab[k] = o;
+            }
+        }
+        ib->at = at;
+    }
     h.m.packed = m->ns > 0 ? (void *)mdg_ib_res(ib, ns * 64ULL) : 0;
     h.total = ib->at;
     if (ib->b) {
@@ -910,15 +1066,18 @@ static void mdg_ckpt_load(MdgIn *in, const MdgCkpt *ck) {
 
 static void mdg_fixup_ptrs(MdgIn *in) {
     MdgModel *m = &in->m;
+    unsigned char *arena = in->arena;
     int k, s;
     for (k = 0; k < m->nstr; k++) {
-        m->str[k] = (char *)mdg_off_to_ptr(in, (unsigned long long)m->str[k]);
+        unsigned long long o = (unsigned long long)m->str[k];
+        m->str[k] = o ? (char *)(arena + o) : 0;
     }
     for (s = 0; s < m->ns; s++) {
-        m->rowk[s] = (int *)mdg_off_to_ptr(in, (unsigned long long)m->rowk[s]);
-        m->rown[s] = (int *)mdg_off_to_ptr(in, (unsigned long long)m->rown[s]);
-        m->rowq[s] = (int *)mdg_off_to_ptr(in, (unsigned long long)m->rowq[s]);
-        m->retok[s] = (unsigned char *)mdg_off_to_ptr(in, (unsigned long long)m->retok[s]);
+        unsigned long long o;
+        o = (unsigned long long)m->rowk[s];  m->rowk[s]  = o ? (int *)(arena + o) : 0;
+        o = (unsigned long long)m->rown[s];  m->rown[s]  = o ? (int *)(arena + o) : 0;
+        o = (unsigned long long)m->rowq[s];  m->rowq[s]  = o ? (int *)(arena + o) : 0;
+        o = (unsigned long long)m->retok[s]; m->retok[s] = o ? (unsigned char *)(arena + o) : 0;
     }
 }
 
@@ -1080,10 +1239,7 @@ static int mdg_parse_to_image(unsigned char *buf, unsigned long long buf_len, lo
     if (!m->isnet) mdg_raise_top(m);
     m->loaded = 1;
 
-    ib.b = 0;
-    ib.at = 0ULL;
-    mdg_img_walk(m, &ib);
-    img_len = ib.at;
+    img_len = mdg_img_size(m);
     img_off = in_end + ((in.arena_at + 7ULL) & ~7ULL);
     if (img_off > buf_len || img_len > buf_len - img_off) {
         hdr[9] = (long long)(img_off + img_len);
