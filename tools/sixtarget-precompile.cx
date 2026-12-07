@@ -796,7 +796,8 @@ int main(int argc, char **argv) {
         const char *arch_sh = tx_eqz(mode, "headers")
             ? "git archive \"$1\" include | tar -x -C \"$2\""
             : "git rev-parse --verify \"$1^{commit}\" >/dev/null 2>&1 || exit 2; "
-              "paths=''; for p in cx include ext src cxroot.tsv tools/templates tools/cxlib; do "
+              "paths=''; for p in cx include ext src exec cxroot.tsv tools/templates tools/cxlib "
+              "build/ext-package-pins.tsv build/ext-package-files build/ext-packages.tsv build/ext-packages.manifest; do "
               "if git cat-file -e \"$1:$p\" 2>/dev/null; then paths=\"$paths $p\"; fi; done; "
               "test -n \"$paths\" && git archive \"$1\" $paths | tar -x -C \"$2\"";
         char *aav[] = { "sh", "-c", (char *)arch_sh, "sixtarget-archive", (char *)rev_arg, rev_tree, 0 };
@@ -808,6 +809,42 @@ int main(int argc, char **argv) {
             return 2;
         }
         np_free(&ar);
+        if (!tx_eqz(mode, "headers")) {
+            char pins_path[4400], mat_tool[4400], mat_std[4400];
+            if (!cx_fmt(pins_path, sizeof pins_path, "%s/build/ext-package-pins.tsv", rev_tree) &&
+                sy_exists(pins_path) == 1) {
+                if (cx_fmt(mat_tool, sizeof mat_tool, "%s/tools/std-materialize.cx", root) ||
+                    cx_fmt(mat_std, sizeof mat_std, "%s/cx/sys/fs.cx", root) ||
+                    sy_exists(mat_tool) != 1 || sy_exists(mat_std) != 1) {
+                    fprintf(stderr, "sixtarget-precompile: trusted materialized std-materialize unavailable in repo\n");
+                    rm_tree(workdir);
+                    return 2;
+                }
+                char *sav[] = { "git", "status", "--porcelain", "--", "tools/std-materialize.cx", 0 };
+                np_result sr = {0};
+                if (np_run(sav, root, child_env, 10, &sr, awhy, sizeof awhy) || sr.rc != 0 || sr.outn > 0) {
+                    np_free(&sr);
+                    fprintf(stderr, "sixtarget-precompile: refusing dirty std-materialize in repo\n");
+                    rm_tree(workdir);
+                    return 2;
+                }
+                np_free(&sr);
+                char *mav[] = {
+                    "env", "-u", "GIT_DIR", "-u", "GIT_INDEX_FILE", "-u", "GIT_WORK_TREE",
+                    "sh", compiler, mat_tool, "--", "materialize", "--root", rev_tree, "--copy", 0
+                };
+                np_result mr = {0};
+                if (np_run(mav, root, child_env, 30, &mr, awhy, sizeof awhy) || mr.rc != 0) {
+                    if (mr.err && mr.errn > 0) fwrite(mr.err, 1, mr.errn, stderr);
+                    else if (mr.out && mr.outn > 0) fwrite(mr.out, 1, mr.outn, stderr);
+                    np_free(&mr);
+                    fprintf(stderr, "sixtarget-precompile: std-materialize failed for %s\n", rev_arg);
+                    rm_tree(workdir);
+                    return 2;
+                }
+                np_free(&mr);
+            }
+        }
         scan_root = rev_tree;
     }
 
