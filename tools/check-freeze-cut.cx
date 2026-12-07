@@ -1487,6 +1487,106 @@ int main(int argc, char **argv) {
         pr_free(&r);
         cx_fmt(shcmd, sizeof shcmd, "cd '%s' && git reset -q --hard HEAD~1 && rm -f .git/unisacc.com.bak", repo_g4);
         fc_sh(g_root, shcmd, 15, &r); pr_free(&r);
+
+        /* 14t: --sixtarget-compiler missing value refused */
+        {
+            char args_sc[2048];
+            cx_fmt(args_sc, sizeof args_sc, "%s --sixtarget-compiler", args);
+            run_fc(env_g4, args_sc, &r);
+            ck(r.rc == 2 && fc_has(&r, "REFUSE\tFREEZE_CUT\tbad-sixtarget-compiler"),
+               "sixtarget-compiler-missing-value-refused", &r);
+            pr_free(&r);
+        }
+
+        /* 14u: --sixtarget-compiler nonexistent file refused */
+        {
+            char args_sc[2048];
+            cx_fmt(args_sc, sizeof args_sc, "%s --sixtarget-compiler /nonexistent/unisacc-sixtarget-missing", args);
+            run_fc(env_g4, args_sc, &r);
+            ck(r.rc == 2 && fc_has(&r, "REFUSE\tFREEZE_CUT\tbad-sixtarget-compiler"),
+               "sixtarget-compiler-missing-file-refused", &r);
+            pr_free(&r);
+        }
+
+        /* 14v: --sixtarget-compiler space path passed only to 3 gen-preflight-{a,b,c} stages, no env leak */
+        {
+            char sc_dir[1024], sc_bin[1200], sc_log[1200], args_sc[2400];
+            cx_fmt(sc_dir, sizeof sc_dir, "%s/sc dir with spaces", dir);
+            cx_fmt(sc_bin, sizeof sc_bin, "%s/fake compiler.elf", sc_dir);
+            cx_fmt(sc_log, sizeof sc_log, "%s/sc_stage_log.tsv", dir);
+            cx_fmt(shcmd, sizeof shcmd,
+                "mkdir -p '%s' && printf '#!/bin/sh\\nexit 0\\n' > '%s' && chmod +x '%s' && rm -f '%s' && "
+                "cd '%s' && cp unisacc.com .git/unisacc.com.bak && "
+                "cat > unisacc.com <<'EOF_WRAP'\n"
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"tools/chain-ready.cx\" ]; then\n"
+                "  st=\"none\"; sc_seen=\"0\"; sc_val=\"-\"; env_leak=\"0\"\n"
+                "  if [ -n \"${UNISACC_SIXTARGET_COMPILER:-}\" ]; then env_leak=\"1\"; fi\n"
+                "  prev=\"\"\n"
+                "  for a in \"$@\"; do\n"
+                "    if [ \"$prev\" = \"--stage\" ]; then st=\"$a\"; prev=\"\"; continue; fi\n"
+                "    if [ \"$prev\" = \"--sixtarget-compiler\" ]; then sc_seen=\"1\"; sc_val=\"$a\"; prev=\"\"; continue; fi\n"
+                "    if [ \"$a\" = \"--prepare-candidate-native\" ]; then st=\"prepare\"; fi\n"
+                "    prev=\"$a\"\n"
+                "  done\n"
+                "  printf '%%s\\t%%s\\t%%s\\t%%s\\n' \"$st\" \"$sc_seen\" \"$sc_val\" \"$env_leak\" >> '%s'\n"
+                "fi\n"
+                "exec sh '%s/.git/unisacc.com.bak' \"$@\"\n"
+                "EOF_WRAP\n"
+                "chmod +x unisacc.com && git add unisacc.com && git commit -qm sc-wrap",
+                sc_dir, sc_bin, sc_bin, sc_log, repo_g4, sc_log, repo_g4);
+            fc_sh(g_root, shcmd, 15, &r); pr_free(&r);
+            cx_fmt(args_sc, sizeof args_sc, "%s --sixtarget-compiler '%s'", args, sc_bin);
+            run_fc(env_g4, args_sc, &r);
+            int run_ok = (r.rc == 0);
+            pr_free(&r);
+
+            size_t ln = 0;
+            char *lb = fc_read_file(sc_log, &ln);
+            int hit_a = 0, hit_b = 0, hit_c = 0, bad_other = 0, bad_val = 0, leak = 0, non19_n = 0;
+            if (lb && ln > 0) {
+                char *p = lb;
+                while (*p) {
+                    char *nl = p;
+                    while (*nl && *nl != '\n') nl++;
+                    char line[2048];
+                    size_t ll = (size_t)(nl - p);
+                    if (ll >= sizeof line) ll = sizeof line - 1;
+                    mm_copy(line, sizeof line, p, ll);
+                    line[ll] = 0;
+                    char *t1 = strchr(line, '\t');
+                    char *t2 = t1 ? strchr(t1 + 1, '\t') : 0;
+                    char *t3 = t2 ? strchr(t2 + 1, '\t') : 0;
+                    if (t1 && t2 && t3) {
+                        *t1 = 0; *t2 = 0; *t3 = 0;
+                        const char *st = line, *seen = t1 + 1, *val = t2 + 1, *el = t3 + 1;
+                        if (strcmp(el, "0") != 0) leak++;
+                        int is19 = (strcmp(st, "gen-preflight-a") == 0 ||
+                                    strcmp(st, "gen-preflight-b") == 0 ||
+                                    strcmp(st, "gen-preflight-c") == 0);
+                        if (is19) {
+                            if (strcmp(seen, "1") == 0 && strcmp(val, sc_bin) == 0) {
+                                if (strcmp(st, "gen-preflight-a") == 0) hit_a++;
+                                else if (strcmp(st, "gen-preflight-b") == 0) hit_b++;
+                                else if (strcmp(st, "gen-preflight-c") == 0) hit_c++;
+                            } else {
+                                bad_val++;
+                            }
+                        } else {
+                            non19_n++;
+                            if (strcmp(seen, "0") != 0) bad_other++;
+                        }
+                    }
+                    p = *nl ? nl + 1 : nl;
+                }
+            }
+            mm_free(lb);
+            ck(run_ok && hit_a == 1 && hit_b == 1 && hit_c == 1 &&
+               non19_n == 11 && bad_other == 0 && bad_val == 0 && leak == 0,
+               "sixtarget-compiler-space-path-only-3-preflight-stages-no-env-leak", 0);
+            cx_fmt(shcmd, sizeof shcmd, "cd '%s' && git reset -q --hard HEAD~1 && rm -f .git/unisacc.com.bak", repo_g4);
+            fc_sh(g_root, shcmd, 15, &r); pr_free(&r);
+        }
     }
 
     fsx_scratch_drop(sc);
