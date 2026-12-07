@@ -19,6 +19,11 @@
 enum {
     DFAC_HDR_SIZE = 128,
     DFAC_BAD_REQUEST = 16,
+    DFAC_RC_CONTINUE = 17,
+    DFAC_FLAG_CONTINUE = 1,
+    DFAC_SCRATCH_STATE = 512,
+    DFAC_SCRATCH_MIN = 12582912 + 512,
+    DFAC_ASM_CHUNK = 2000,
     DFAC_OP_HEADER_ARCH = 1,
     DFAC_OP_ASM = 2,
     DFAC_OP_DIS = 3,
@@ -36,17 +41,21 @@ long __tape_mem_cmp(const void *a, const void *b, long n) { (void)a; (void)b; (v
 long __tape_mem_chr(const void *buf, long byte_val, long n) { (void)buf; (void)byte_val; (void)n; return -1; }
 long __tape_mem_set(void *dst, long byte_val, long n) { (void)dst; (void)byte_val; (void)n; return 0; }
 
-/* Static bump pool for asmtext tables (12 MiB) */
+/* Static bump pool for asmtext tables (12 MiB); overridden by host scratch when streaming */
 static unsigned char df_pool[12582912];
+static unsigned char *df_pool_base;
+static long df_pool_cap;
 static long df_pool_at;
 
 static void *mm_zalloc(long n) {
     long aligned;
     void *p;
+    unsigned char *base = df_pool_base ? df_pool_base : df_pool;
+    long cap = df_pool_cap > 0 ? df_pool_cap : 12582912L;
     if (n <= 0) n = 8;
     aligned = (n + 7L) & ~7L;
-    if (df_pool_at + aligned > 12582912L) return 0;
-    p = (void *)(df_pool + df_pool_at);
+    if (df_pool_at + aligned > cap) return 0;
+    p = (void *)(base + df_pool_at);
     df_pool_at = df_pool_at + aligned;
     return p;
 }
@@ -2092,11 +2101,13 @@ int at_datadir(char *s, int n, char *buf, us_i64 *len, int nobits) {
     return at_aerr("as: directive not in the subset");
 }
 /* one pass over the source: sections, labels, directives; text lines become items */
-int at_parse(char *src, us_i64 n) {
-    us_i64 p; at_ni = 0; at_cursec = 1; at_dn = 0; at_bn = 0; at_tpn = 0; at_lineno = 0;
-    p = 0;
+int at_parse_range(char *src, us_i64 n, us_i64 *p_io, int max_lines) {
+    us_i64 p = *p_io;
+    int done = 0;
     while (p < n) {
         us_i64 e; char *s; int l; int k; long nl;
+        if (max_lines > 0 && done >= max_lines) { *p_io = p; return DFAC_RC_CONTINUE; }
+        done = done + 1;
         nl = __tape_mem_chr(src + p, 10, (long)(n - p));
         e = (nl >= 0) ? (p + (us_i64)nl) : n;
         s = src + p; l = (int)(e - p); p = e + 1; at_lineno = at_lineno + 1;
@@ -2186,7 +2197,13 @@ int at_parse(char *src, us_i64 n) {
         if (at_ni >= AT_MAXI) return at_aerr("as: too many lines");
         at_iline[at_ni] = at_lineno; at_ik[at_ni] = 0; at_il[at_ni] = s; at_ilen[at_ni] = l; at_ilong[at_ni] = 0; at_ni = at_ni + 1;
     }
+    *p_io = p;
     return 0;
+}
+int at_parse(char *src, us_i64 n) {
+    us_i64 p = 0;
+    at_ni = 0; at_cursec = 1; at_dn = 0; at_bn = 0; at_tpn = 0; at_lineno = 0;
+    return at_parse_range(src, n, &p, 0);
 }
 /* Numeric value or a same-section symbol difference. Forward text labels
    have fixed-size items and are evaluated again after layout has settled. */
@@ -2473,6 +2490,193 @@ int at_asm(char *src, us_i64 n, int arch) {
     if (at_parse(src, n)) return 1;
     if (at_ni > 0) __tape_mem_set(at_isz, 255L, (long)at_ni * (long)sizeof(*at_isz));
     if (at_layout()) return 1;
+    return at_elf();
+}
+
+static void at_asm_save_st(long long *st, int phase, us_i64 p, int round, int changed, us_i64 addr, int idx, char *src) {
+    st[0] = (long long)phase;
+    st[1] = (long long)p;
+    st[2] = (long long)at_ni;
+    st[3] = (long long)at_cursec;
+    st[4] = (long long)at_dn;
+    st[5] = (long long)at_bn;
+    st[6] = (long long)at_tpn;
+    st[7] = (long long)at_lineno;
+    st[8] = (long long)at_nsym;
+    st[9] = (long long)at_pooln;
+    st[10] = (long long)at_arch;
+    st[11] = (long long)round;
+    st[12] = (long long)changed;
+    st[13] = (long long)addr;
+    st[14] = (long long)idx;
+    st[15] = (long long)at_tn;
+    st[16] = (long long)at_nar;
+    st[17] = (long long)(unsigned long long)src;
+}
+
+static int at_asm_step(char *src, us_i64 n, int arch, long long *st, int cont) {
+    int phase, round, changed, i, budget;
+    us_i64 p, addr;
+    char buf[64];
+    if (at_tables()) { at_err = "out of memory"; return 1; }
+    at_err = 0;
+    if (!cont) {
+        at_arch = arch; at_nsym = 0; at_pooln = 0;
+        at_ni = 0; at_cursec = 1; at_dn = 0; at_bn = 0; at_tpn = 0; at_lineno = 0;
+        at_tn = 0; at_nar = 0;
+        if (n > 15 && at_is(src, 13, "# unisacc -S ")) {
+            if (n > 23 && at_is(src + 13, 10, "lnx/x86_64")) at_arch = 0;
+            if (n > 22 && at_is(src + 13, 9, "lnx/arm64")) at_arch = 1;
+        }
+        phase = 0; p = 0; round = 0; changed = 0; addr = 0; i = 0;
+    } else {
+        phase = (int)st[0];
+        p = (us_i64)st[1];
+        at_ni = (int)st[2];
+        at_cursec = (int)st[3];
+        at_dn = (us_i64)st[4];
+        at_bn = (us_i64)st[5];
+        at_tpn = (us_i64)st[6];
+        at_lineno = (int)st[7];
+        at_nsym = (int)st[8];
+        at_pooln = (int)st[9];
+        at_arch = (int)st[10];
+        round = (int)st[11];
+        changed = (int)st[12];
+        addr = (us_i64)st[13];
+        i = (int)st[14];
+        at_tn = (us_i64)st[15];
+        at_nar = (int)st[16];
+        {
+            unsigned long long prev_src = (unsigned long long)st[17];
+            unsigned long long cur_src = (unsigned long long)src;
+            if (prev_src != cur_src) {
+                long delta = (long)(cur_src - prev_src);
+                int q = 0;
+                while (q < at_ni) { at_il[q] = at_il[q] + delta; q = q + 1; }
+            }
+        }
+    }
+    if (phase == 0) {
+        int prc = at_parse_range(src, n, &p, DFAC_ASM_CHUNK);
+        if (prc == DFAC_RC_CONTINUE) {
+            at_asm_save_st(st, 0, p, round, changed, addr, i, src);
+            return DFAC_RC_CONTINUE;
+        }
+        if (prc) return 1;
+        if (at_ni > 0) __tape_mem_set(at_isz, 255L, (long)at_ni * (long)sizeof(*at_isz));
+        phase = 1; i = 0;
+        at_asm_save_st(st, phase, p, round, changed, addr, i, src);
+        return DFAC_RC_CONTINUE;
+    }
+    if (phase == 1) {
+        i = 0;
+        while (i < at_ni) {
+            if (at_ik[i] == 2) {
+                int j = at_isym[i]; if (j < 0) return 1;
+                if (at_sdef[j]) { at_lineno = at_iline[i]; return at_aerr("as: symbol defined twice"); }
+                at_sdef[j] = 1; at_ssect[j] = 1; at_sval[j] = 0; at_splaced[j] = 0;
+            }
+            i = i + 1;
+        }
+        phase = 2; round = 1; changed = 0; addr = 0; i = 0;
+    }
+    if (phase == 2) {
+        budget = DFAC_ASM_CHUNK;
+        while (budget > 0) {
+            at_lround = round;
+            if (i >= at_ni) {
+                if (addr >= AT_MAXT) return at_aerr("as: text too large");
+                if (!changed) {
+                    phase = 3; at_tn = 0; at_nar = 0; i = 0;
+                    break;
+                }
+                round = round + 1;
+                if (round > 64) return at_aerr("as: branch layout does not settle");
+                changed = 0; addr = 0; i = 0;
+                continue;
+            }
+            {
+                int len;
+                if (at_ik[i] == 2) {
+                    int j = at_isym[i];
+                    if (at_sval[j] != addr || !at_splaced[j]) changed = 1;
+                    at_sval[j] = addr; at_splaced[j] = round;
+                    i = i + 1; budget = budget - 1; continue;
+                }
+                at_fwd = round == 1 ? 0 : addr - at_iaddr[i];
+                at_iaddr[i] = addr;
+                if (at_ik[i] == 3) len = at_alignitem(i, addr, buf);
+                else if (at_ik[i] == 1) len = at_rawitem(i, buf);
+                else {
+                    if (at_arch) {
+                        if (addr & 3) { at_lineno = at_iline[i]; return at_aerr("as: unaligned A64 instruction"); }
+                        len = 4;
+                    } else {
+                        if (round == 1) {
+                            len = at_xenc(at_il[i], at_ilen[i], addr, at_ilong[i], buf);
+                            if (len >= 0) {
+                                if (at_j32) at_ilong[i] = 1;
+                                if (at_short || at_j32 || at_unk) at_ivar[i] = 1;
+                                else if (!at_used_addr && at_nr == 0 && len <= 16) {
+                                    __tape_mem_copy(at_icache + (long)i * 16L, buf, (long)len);
+                                    at_ivar[i] = 2;
+                                } else at_ivar[i] = 0;
+                            }
+                        } else if (at_ivar[i] == 1) {
+                            len = at_xenc(at_il[i], at_ilen[i], addr, at_ilong[i], buf);
+                            if (len >= 0 && at_j32) at_ilong[i] = 1;
+                        } else {
+                            len = at_isz[i];
+                        }
+                    }
+                }
+                if (len < 0) { at_lineno = at_iline[i]; return at_aerr("as: instruction not in the subset"); }
+                if (at_isz[i] != len) { at_isz[i] = len; changed = 1; }
+                addr = addr + len; i = i + 1; budget = budget - 1;
+            }
+        }
+        if (phase == 2) {
+            at_asm_save_st(st, 2, p, round, changed, addr, i, src);
+            return DFAC_RC_CONTINUE;
+        }
+        at_asm_save_st(st, 3, p, round, changed, addr, i, src);
+        return DFAC_RC_CONTINUE;
+    }
+    if (phase == 3) {
+        at_lround = round; at_fwd = 0;
+        budget = DFAC_ASM_CHUNK;
+        while (i < at_ni && budget > 0) {
+            int len; int k;
+            if (at_ik[i] == 2) { i = i + 1; budget = budget - 1; continue; }
+            if (at_ik[i] == 3) { len = at_alignitem(i, at_tn, at_ttext + at_tn); at_nr = 0; }
+            else if (at_ik[i] == 1) { len = at_rawitem(i, at_ttext + at_tn); at_nr = 0; }
+            else {
+                if (at_arch) len = at_aenc(at_il[i], at_ilen[i], at_tn, at_ttext + at_tn);
+                else if (at_ivar[i] == 2) {
+                    len = at_isz[i];
+                    __tape_mem_copy(at_ttext + at_tn, at_icache + (long)i * 16L, (long)len);
+                    at_nr = 0;
+                } else len = at_xenc(at_il[i], at_ilen[i], at_tn, at_ilong[i], at_ttext + at_tn);
+            }
+            if (len < 0) { at_lineno = at_iline[i]; return at_aerr("as: instruction not in the subset"); }
+            if (len != at_isz[i]) { at_lineno = at_iline[i]; return at_aerr("as: layout changed in the final pass"); }
+            k = 0;
+            while (k < at_nr) {
+                if (at_nar >= 262144) return at_aerr("as: too many relocations");
+                at_aoff[at_nar] = at_tn + at_roff[k]; at_atype[at_nar] = at_rtype[k]; at_asect[at_nar] = at_rs[k];
+                at_asym[at_nar] = at_rsym[k]; at_aadd[at_nar] = at_radd[k];
+                if (at_rs[k] == 0) at_sref[at_rsym[k]] = 2;
+                at_nar = at_nar + 1; k = k + 1;
+            }
+            at_tn = at_tn + len; i = i + 1; budget = budget - 1;
+        }
+        if (i < at_ni) {
+            at_asm_save_st(st, 3, p, round, changed, addr, i, src);
+            return DFAC_RC_CONTINUE;
+        }
+        phase = 4;
+    }
     return at_elf();
 }
 
@@ -2889,7 +3093,25 @@ int main(int argc, char **argv) {
         df_out_len = 0;
         df_out_ovf = 0;
         if (at_bind(df_emit)) { hdr[12] = 1; return 0; }
-        if (op == DFAC_OP_ASM) rc = at_asm(in_ptr, (us_i64)in_len, (int)hdr[1]);
+        if (op == DFAC_OP_ASM) {
+            long long sc_off = hdr[6];
+            long long sc_cap = hdr[7];
+            if (sc_off > 0 && sc_cap >= DFAC_SCRATCH_MIN && sc_off + sc_cap <= buf_len) {
+                int cont = (int)(hdr[2] & DFAC_FLAG_CONTINUE);
+                if (!cont) __tape_mem_set(buf + sc_off, 0L, (long)sc_cap);
+                df_pool_base = buf + sc_off + DFAC_SCRATCH_STATE;
+                df_pool_cap = (long)(sc_cap - DFAC_SCRATCH_STATE);
+                df_pool_at = 0;
+                rc = at_asm_step(in_ptr, (us_i64)in_len, (int)hdr[1], (long long *)(buf + sc_off), cont);
+                if (rc == DFAC_RC_CONTINUE) {
+                    hdr[12] = DFAC_RC_CONTINUE;
+                    hdr[13] = 0;
+                    return 0;
+                }
+            } else {
+                rc = at_asm(in_ptr, (us_i64)in_len, (int)hdr[1]);
+            }
+        }
         else if (op == DFAC_OP_DIS) rc = at_dis(in_ptr, (us_i64)in_len);
         else rc = at_nm(in_ptr, (us_i64)in_len);
         if (df_out_ovf) {
