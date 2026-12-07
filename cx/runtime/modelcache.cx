@@ -178,13 +178,27 @@ static int mc_same(const sy_stat_t *a, const sy_stat_t *b) {
 /* A reserved filename alone is not enough to claim an unrelated user file.
    Atomic publication makes these small format/length checks sufficient for
    eviction; full payload validation remains exclusively in the lookup path. */
-static int mc_complete(const char *path, const char *name, const sy_stat_t *st) {
+static int mc_is_abs(const char *p) {
+    if (!p || !p[0]) return 0;
+    if (p[0] == '/') return 1;
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+        p[1] == ':' && (p[2] == '\\' || p[2] == '/')) return 1;
+    return 0;
+}
+
+static const char *mc_basename(const char *p) {
+    long i, base = 0, n = tx_len(p, 4400);
+    for (i = 0; i < n; i++) if (p[i] == '/' || p[i] == '\\') base = i + 1;
+    return p + base;
+}
+
+static int mc_complete_at(int dirfd, const char *name, const sy_stat_t *st) {
     char head[8];
     sy_stat_t opened;
     unsigned long long n = 0;
     int fd, ok, i;
     if (st->kind != 'f' || st->size < 8 || !mc_entry_name(name)) return 0;
-    fd = sy_open_read(path);
+    fd = sy_privdir_open_file(dirfd, name, 0);
     if (fd < 0) return 0;
     ok = sy_fstat(fd, &opened) == 0 && mc_same(st, &opened) &&
         sy_read_full(fd, head, 8) == 0;
@@ -203,18 +217,7 @@ static int mc_complete(const char *path, const char *name, const sy_stat_t *st) 
     }
     return (unsigned long long)st->size == n + MC_HEAD;
 }
-/* Create every missing parent of path (0700), not path itself. */
 static int mc_said;
-
-static void mc_mkparents(char *path) {
-    int i;
-    for (i = 1; path[i]; i++) {
-        if (path[i] != '/') continue;
-        path[i] = 0;
-        sy_mkdir(path, 0700);
-        path[i] = '/';
-    }
-}
 
 /* Root, first match wins: $UNISACC_CACHE_DIR, $UNISACC_E3CACHE (compat),
    $XDG_CACHE_HOME/unisacc/e3cache, $HOME/.cache/unisacc/e3cache, and only
@@ -227,14 +230,13 @@ static void mc_mkparents(char *path) {
    (unset, "", "0", other) are held against this table by tools/check-env-semantics.cx. */
 static const char *const mc_root_env[] = {"UNISACC_CACHE_DIR", "UNISACC_E3CACHE"};
 
-int mc_cache_dir(char *out, int cap) {
+static int mc_resolve_dir(char *out, int cap) {
     const char *e, *td;
-    sy_stat_t st;
-    int at = 0, mk, k;
+    int at = 0, k;
     e = 0;
     for (k = 0; !e && k < 2; k++) e = sy_env(mc_root_env[k]);
     if (e && (!e[0] || (e[0] == '0' && !e[1]))) return 1;
-    if (e && e[0] != '/') {
+    if (e && !mc_is_abs(e)) {
         if (!mc_said) {
             mc_said = 1;
             sy_eprintf("modelcache: relative cache root ignored: %s\n", e);
@@ -243,10 +245,10 @@ int mc_cache_dir(char *out, int cap) {
     }
     if (e) {
         if (mc_cat(out, cap, &at, e)) return 1;
-    } else if ((e = sy_env("XDG_CACHE_HOME")) && e[0] == '/') {
+    } else if ((e = sy_env("XDG_CACHE_HOME")) && mc_is_abs(e)) {
         if (mc_cat(out, cap, &at, e)) return 1;
         if (mc_cat(out, cap, &at, "/unisacc/e3cache")) return 1;
-    } else if ((e = sy_env("HOME")) && e[0] == '/') {
+    } else if ((e = sy_env("HOME")) && mc_is_abs(e)) {
         if (mc_cat(out, cap, &at, e)) return 1;
         if (mc_cat(out, cap, &at, "/.cache/unisacc/e3cache")) return 1;
     } else {
@@ -256,17 +258,26 @@ int mc_cache_dir(char *out, int cap) {
         if (mc_cat_u(out, cap, &at, (unsigned long long)sy_uid())) return 1;
     }
     out[at] = 0;
-    mc_mkparents(out);
-    mk = sy_mkdir(out, 0700);
-    if (mk == 0) return 0;
-    if (mk != -EEXIST) return 1;
-    if (sy_lstat(out, &st) == 0 && st.kind == 'd' && (st.mode & 0777) == 0700) return 0;
-    /* An existing directory of ours with a looser mode (mkdir under umask 022 gives 0755) is
-       tightened to 0700, so the invariant stays: only the owner may read or plant entries.
-       A link, a foreign owner or a failed chmod is refused, and said once instead of silently. */
-    if (sy_lstat(out, &st) == 0 && st.kind == 'd' && st.uid == (long)sy_uid() &&
-        sy_chmod(out, 0700) == 0 && sy_lstat(out, &st) == 0 && st.kind == 'd' &&
-        (st.mode & 0777) == 0700) return 0;
+    return 0;
+}
+
+static int mc_open_privdir(const char *path, int create) {
+    sy_stat_t st;
+    int dirfd = sy_privdir_open(path, create);
+    if (dirfd >= 0) return dirfd;
+    if (create && sy_lstat(path, &st) == 0 && st.kind == 'd' && st.uid == (long)sy_uid() &&
+        (st.mode & 0777) != 0700 && sy_chmod(path, 0700) == 0) {
+        dirfd = sy_privdir_open(path, 0);
+        if (dirfd >= 0) return dirfd;
+    }
+    return dirfd;
+}
+
+int mc_cache_dir(char *out, int cap) {
+    int dirfd;
+    if (mc_resolve_dir(out, cap)) return 1;
+    dirfd = mc_open_privdir(out, 1);
+    if (dirfd >= 0) { sy_close(dirfd); return 0; }
     if (!mc_said) {
         mc_said = 1;
         sy_eprintf("unisacc: run cache disabled: %s is not a private directory of this user (need owner uid, mode 0700)\n", out);
@@ -284,22 +295,47 @@ static int mc_join(char *out, int cap, const char *dir, const char *name) {
 
 /* Persistent inode, never unlinked: a crashed process releases its kernel lock.
    All cooperating publications and touches use this same lock. */
-static int mc_lock_op(const char *dir, int op) {
-    char path[4400];
-    sy_stat_t st, opened;
-    int fd, rc;
-    if (mc_join(path, sizeof path, dir, ".budget.lock")) return -1;
-    fd = sy_open_new(path, 0600);
-    if (fd == -EEXIST) fd = sy_open_read(path);
-    if (fd < 0) return -1;
-    if (sy_lstat(path, &st) || st.kind != 'f' || sy_fstat(fd, &opened) ||
-        !mc_same(&st, &opened)) { sy_close(fd); return -1; }
-    do { rc = sy_flock(fd, op); } while (rc == -EINTR);
-    if (rc) { sy_close(fd); return -1; }
+static int mc_open_rw_create(int dirfd, const char *name) {
+    int fd = sy_privdir_open_file(dirfd, name, 1);
+    if (fd == -ENOENT) {
+        fd = sy_privdir_open_file(dirfd, name, 2);
+        if (fd == -EEXIST) fd = sy_privdir_open_file(dirfd, name, 1);
+    }
     return fd;
 }
 
-int mc_cache_lock(const char *dir) { return mc_lock_op(dir, 6); }
+static int mc_lock_dir(int dirfd) {
+    int fd, rc, tries = 0;
+    fd = mc_open_rw_create(dirfd, ".budget.lock");
+    if (fd < 0) return -1;
+    for (;;) {
+        rc = sy_trylock_ex(fd);
+        if (rc == 0) return fd;
+        if (rc == -EINTR) continue;
+        if (rc == -EAGAIN && tries < 200) {
+            tries++;
+            sy_sleep_ms(1);
+            continue;
+        }
+        sy_close(fd);
+        return -1;
+    }
+}
+
+static void mc_unlock_close(int lockfd) {
+    if (lockfd >= 0) {
+        sy_unlock_ex(lockfd);
+        sy_close(lockfd);
+    }
+}
+
+int mc_cache_lock(const char *dir) {
+    int dirfd = mc_open_privdir(dir, 1), fd;
+    if (dirfd < 0) return -1;
+    fd = mc_lock_dir(dirfd);
+    sy_close(dirfd);
+    return fd;
+}
 
 /* One directory listing (grown and retried on ENOSPC), O(N) stat/header work,
    O(N) memory per successful write, O(N log N) heap work only above the limit.
@@ -309,14 +345,12 @@ int mc_cache_lock(const char *dir) { return mc_lock_op(dir, 6); }
    a plain overwrite is race free; a crash mid-write leaves a bad check and forces a rescan.
    0 on a valid account. */
 #define MC_ACCT_MAGIC "UNIBUD1\n"
-static int mc_acct_read(const char *dir, unsigned long long *total) {
-    char path[4400];
+static int mc_acct_read_at(int dirfd, unsigned long long *total) {
     unsigned char b[24];
     sy_stat_t st;
     unsigned long long t = 0, c = 0;
     int fd, i, ok;
-    if (mc_join(path, sizeof path, dir, ".budget.acct")) return 1;
-    fd = sy_open_read(path);
+    fd = sy_privdir_open_file(dirfd, ".budget.acct", 0);
     if (fd < 0) return 1;
     ok = sy_fstat(fd, &st) == 0 && st.kind == 'f' && st.size == 24 && sy_read_full(fd, b, 24) == 0;
     sy_close(fd);
@@ -326,20 +360,21 @@ static int mc_acct_read(const char *dir, unsigned long long *total) {
     *total = t;
     return 0;
 }
-static void mc_acct_write(const char *dir, unsigned long long total) {
-    char path[4400];
+static void mc_acct_write_at(int dirfd, unsigned long long total) {
     unsigned char b[24];
     unsigned long long c = total ^ 0x5bd1e995a5a5a5a5ull;
-    int i;
-    if (mc_join(path, sizeof path, dir, ".budget.acct")) return;
+    int i, fd;
     for (i = 0; i < 8; i++) b[i] = (unsigned char)MC_ACCT_MAGIC[i];
     for (i = 0; i < 8; i++) { b[8 + i] = (unsigned char)(total >> (8 * i)); b[16 + i] = (unsigned char)(c >> (8 * i)); }
-    sy_write_file(path, b, 24, 0600);
+    fd = mc_open_rw_create(dirfd, ".budget.acct");
+    if (fd < 0) return;
+    sy_write_all(fd, b, 24);
+    sy_close(fd);
 }
 
 /* FINAL/OK: the total left after trimming (an upper bound when the pass-0 sum was within the
    limit), valid only when OK is set; allocation, listing and overflow failures leave it clear. */
-static void mc_trim(const char *dir, unsigned long long *final, int *okp) {
+static void mc_trim_at(int dirfd, const char *dir, unsigned long long *final, int *okp) {
     char *names = 0, *grown;
     char path[4400];
     mc_candidate *v = 0;
@@ -376,12 +411,13 @@ static void mc_trim(const char *dir, unsigned long long *final, int *okp) {
         at += len + 1;
         /* uc-<key>.tmp exists only while its writer holds the budget lock, which this caller
            holds now: one seen here was left by a crashed writer */
-        if (len == 71 && name[0] == 'u' && name[1] == 'c' && name[2] == '-' && tx_eqz(name + 67, ".tmp") &&
-            !mc_join(path, sizeof path, dir, name)) { sy_unlink(path); continue; }
+        if (len == 71 && name[0] == 'u' && name[1] == 'c' && name[2] == '-' && tx_eqz(name + 67, ".tmp")) {
+            sy_privdir_unlink(dirfd, name); continue;
+        }
         if (len >= 96 || !mc_entry_name(name) || mc_join(path, sizeof path, dir, name)) continue;
         if (sy_lstat(path, &st)) continue;
         if (pass == 0) { if (st.kind != 'f' || st.size < 8) continue; }
-        else if (!mc_complete(path, name, &st)) continue;
+        else if (!mc_complete_at(dirfd, name, &st)) continue;
         if (total > 18446744073709551615ull - (unsigned long long)st.size) {
             if (pass == 0) break;
             goto done;
@@ -399,7 +435,7 @@ static void mc_trim(const char *dir, unsigned long long *final, int *okp) {
        following publishes within the headroom need no scan. Never exceeds the limit. */
     while (total > limit - limit / 10 && used > 0) {
         if (!mc_join(path, sizeof path, dir, v[0].name) &&
-            sy_lstat(path, &st) == 0 && mc_same(&v[0].st, &st) && sy_unlink(path) == 0)
+            sy_lstat(path, &st) == 0 && mc_same(&v[0].st, &st) && sy_privdir_unlink(dirfd, v[0].name) == 0)
             total -= (unsigned long long)st.size;
         mc_heap_pop(v, used);
         used--;
@@ -415,8 +451,8 @@ done:
    left by a crashed writer (the unitcache.cx contract). Names only, no stat; the 71-byte
    reserved name is the same test as mc_trim, so no other file is touched; unlink never follows
    a symlink. Listing or allocation failure leaves the sweep to the next pass. */
-static void mc_sweep_tmp(const char *dir) {
-    char *names, path[4400];
+static void mc_sweep_tmp_at(int dirfd, const char *dir) {
+    char *names;
     long at = 0, len, i;
     int fd, count;
     names = mm_alloc(65536);
@@ -429,73 +465,89 @@ static void mc_sweep_tmp(const char *dir) {
         const char *name = names + at;
         len = tx_len(name, 65536 - at);
         at += len + 1;
-        if (len == 71 && name[0] == 'u' && name[1] == 'c' && name[2] == '-' && tx_eqz(name + 67, ".tmp") &&
-            !mc_join(path, sizeof path, dir, name)) sy_unlink(path);
+        if (len == 71 && name[0] == 'u' && name[1] == 'c' && name[2] == '-' && tx_eqz(name + 67, ".tmp"))
+            sy_privdir_unlink(dirfd, name);
     }
     mm_free(names);
 }
 
 /* 1 when the basename of TMP is a reserved unit-cache temp, uc-<64 hex>.tmp (71 bytes). */
 static int mc_is_uc_tmp(const char *tmp) {
-    long i, base = 0, n = tx_len(tmp, 4400);
-    for (i = 0; i < n; i++) if (tmp[i] == '/') base = i + 1;
-    tmp += base;
-    return n - base == 71 && tmp[0] == 'u' && tmp[1] == 'c' && tmp[2] == '-' && tx_eqz(tmp + 67, ".tmp");
+    const char *base = mc_basename(tmp);
+    long n = tx_len(base, 4400);
+    return n == 71 && base[0] == 'u' && base[1] == 'c' && base[2] == '-' && tx_eqz(base + 67, ".tmp");
+}
+
+static int mc_publish_at(int dirfd, const char *dir, const char *tmpname, const char *dstname, int lockfd) {
+    int rc, efd;
+    sy_stat_t ost, nst;
+    unsigned long long acct = 0, old = 0, limit = mc_limit(), final = 0;
+    int have_old = 0, ok = 0;
+    if (lockfd < 0) return 1;
+    efd = sy_privdir_open_file(dirfd, dstname, 0);
+    if (efd >= 0) {
+        if (sy_fstat(efd, &ost) == 0 && ost.kind == 'f') { have_old = 1; old = (unsigned long long)ost.size; }
+        sy_close(efd);
+    }
+    rc = sy_privdir_publish(dirfd, tmpname, dstname);
+    if (rc == 0) {
+        if (mc_acct_read_at(dirfd, &acct) == 0) {
+            efd = sy_privdir_open_file(dirfd, dstname, 0);
+            if (efd >= 0) {
+                int st_ok = sy_fstat(efd, &nst) == 0 && nst.kind == 'f';
+                sy_close(efd);
+                if (st_ok) {
+                    if (acct < old) acct = 0; else acct -= old;
+                    if (acct <= 18446744073709551615ull - (unsigned long long)nst.size) {
+                        acct += (unsigned long long)nst.size;
+                        if (acct <= limit) {
+                            mc_acct_write_at(dirfd, acct);
+                            if (mc_is_uc_tmp(tmpname)) mc_sweep_tmp_at(dirfd, dir);
+                            ok = 2;
+                        }
+                    }
+                }
+            }
+        }
+        if (ok != 2) {
+            mc_trim_at(dirfd, dir, &final, &ok);
+            if (ok) mc_acct_write_at(dirfd, final);
+        }
+    }
+    mc_unlock_close(lockfd);
+    return rc != 0;
 }
 
 /* Consume LOCKFD, publishing exactly the caller's already complete temp file.
    Trimming cannot change publication success or the enclosing program result. */
 int mc_cache_publish(const char *dir, const char *tmp, const char *path, int lockfd) {
-    int rc;
-    sy_stat_t ost, nst;
-    unsigned long long acct = 0, old = 0, limit = mc_limit(), final = 0;
-    int have_old, ok = 0;
+    int dirfd, rc;
     if (lockfd < 0) return 1;
-    have_old = sy_lstat(path, &ost) == 0 && ost.kind == 'f';
-    if (have_old) old = (unsigned long long)ost.size;
-    rc = sy_rename(tmp, path);
-    if (rc == 0) {
-        /* Amortized budget: an O(1) account update while the running total stays within the
-           limit; a missing or damaged account, or a total above it, takes the full
-           scan-and-evict pass (evicting down to 90% of the limit), which rebuilds the account. Replaced entries and entries removed
-           by others only make the account too high, so the worst case is an early scan. */
-        if (mc_acct_read(dir, &acct) == 0 && sy_lstat(path, &nst) == 0 && nst.kind == 'f') {
-            if (acct < old) acct = 0; else acct -= old;
-            if (acct <= 18446744073709551615ull - (unsigned long long)nst.size) {
-                acct += (unsigned long long)nst.size;
-                if (acct <= limit) {
-                    mc_acct_write(dir, acct);
-                    /* Only a unit-cache publish (uc-<key>.tmp, the unitcache.cx contract) sweeps
-                       crashed uc temps here; a model-cache publish keeps the no-scan fast path. */
-                    if (mc_is_uc_tmp(tmp)) mc_sweep_tmp(dir);
-                    ok = 2;
-                }
-            }
-        }
-        if (ok != 2) {
-            mc_trim(dir, &final, &ok);
-            if (ok) mc_acct_write(dir, final);
-        }
-    }
-    sy_close(lockfd);
-    return rc != 0;
+    dirfd = mc_open_privdir(dir, 0);
+    if (dirfd < 0) { mc_unlock_close(lockfd); return 1; }
+    rc = mc_publish_at(dirfd, dir, mc_basename(tmp), mc_basename(path), lockfd);
+    sy_close(dirfd);
+    return rc;
 }
 
 void mc_cache_touch(const char *dir, const char *path) {
     sy_stat_t st;
     long now;
-    int fd = mc_lock_op(dir, 6);
-    if (fd < 0) return;
+    int dirfd = mc_open_privdir(dir, 0), fd;
+    if (dirfd < 0) return;
+    fd = mc_lock_dir(dirfd);
+    if (fd < 0) { sy_close(dirfd); return; }
     now = sy_wall_s();
     if (now >= 0 && sy_lstat(path, &st) == 0 && st.kind == 'f' && now > st.mtime)
         sy_set_mtime(path, now);
-    sy_close(fd);
+    mc_unlock_close(fd);
+    sy_close(dirfd);
 }
 
-/* DIR/mc-KEY32-OLEN[SUFFIX]; 1 on overflow. */
-static int mc_path(char *out, int cap, const char *dir, const char key[65], unsigned long olen, const char *suffix) {
+/* mc-KEY32-OLEN[SUFFIX]; 1 on overflow. */
+static int mc_name(char *out, int cap, const char key[65], unsigned long olen, const char *suffix) {
     int at = 0, i;
-    if (mc_cat(out, cap, &at, dir) || mc_cat(out, cap, &at, "/mc-")) return 1;
+    if (mc_cat(out, cap, &at, "mc-")) return 1;
     for (i = 0; i < 32; i++) {
         if (at + 1 >= cap) return 1;
         out[at++] = key[i];
@@ -506,18 +558,18 @@ static int mc_path(char *out, int cap, const char *dir, const char key[65], unsi
     return 0;
 }
 
-/* 1 when PATH holds exactly OLEN payload bytes whose sha matches the header. */
-static int mc_read(const char *path, unsigned char *out, unsigned long olen) {
+/* 1 when NAME in DIRFD holds exactly OLEN payload bytes whose sha matches the header.
+   0 on ENOENT (absent), -1 on corrupt/unusable. */
+static int mc_read_at(int dirfd, const char *name, unsigned char *out, unsigned long olen) {
     int fd;
     char head[MC_HEAD], hex[65], back[65];
     sy_stat_t st;
-    /* the size is the trailing-byte check: a file of any other length is not one this cache wrote */
-    if (sy_lstat(path, &st) != 0 || st.kind != 'f' || st.size != (long)(MC_HEAD + olen)) return 0;
-    fd = sy_open_read(path);
-    if (fd < 0) return 0;
-    /* tx_same, not tx_eq: the header is a fixed-length span with no NUL inside it */
-    if (sy_read_full(fd, head, MC_HEAD) != 0 || !tx_same(head, 6, MC_MAGIC, 6) ||
-        head[70] != '\n' || sy_read_full(fd, out, (long)olen) != 0) { sy_close(fd); return 0; }
+    fd = sy_privdir_open_file(dirfd, name, 0);
+    if (fd == -ENOENT) return 0;
+    if (fd < 0) return -1;
+    if (sy_fstat(fd, &st) != 0 || st.kind != 'f' || st.size != (long)(MC_HEAD + olen) ||
+        sy_read_full(fd, head, MC_HEAD) != 0 || !tx_same(head, 6, MC_MAGIC, 6) ||
+        head[70] != '\n' || sy_read_full(fd, out, (long)olen) != 0) { sy_close(fd); return -1; }
     sy_close(fd);
     mm_copy(hex, 64, head + 6, 64);
     hex[64] = 0;
@@ -525,7 +577,7 @@ static int mc_read(const char *path, unsigned char *out, unsigned long olen) {
     int verify_rc=sy_sha256_hex(out,(long)olen,back);
     if(!verify_rc&&!tx_eqz(back,hex))verify_rc=1;
     mc_phase_end("verify",verify_begin,verify_rc);
-    if(verify_rc)return 0;
+    if(verify_rc)return -1;
     return 1;
 }
 
@@ -536,55 +588,66 @@ static char mc_hint_key[65];
 /* Payload for the compressed member COMP: 1 hit, 0 miss (absent or unusable). The inflated
    bytes land in OUT either way, so OUT/OLEN is hinted with the compressed sha as its image key. */
 int mc_get(const unsigned char *comp, unsigned long clen, unsigned char *out, unsigned long olen) {
-    char hex[65], dir[4096], path[4400];
-    sy_stat_t st;
+    char hex[65], dir[4096], name[128], path[4400];
+    int dirfd, r;
+    mc_hint_ptr = 0; mc_hint_len = 0;
     if (mc_off() || !comp || !out || clen == 0 || olen == 0) return 0;
     long long key_begin=mc_phase_begin();
     int key_rc=sy_sha256_hex(comp,(long)clen,hex);
     mc_phase_end("verify",key_begin,key_rc);
     if(key_rc)return 0;
-    if (mc_cache_dir(dir, (int)sizeof dir)) return 0;
-    if (mc_path(path, (int)sizeof path, dir, hex, olen, 0)) return 0;
+    if (mc_resolve_dir(dir, (int)sizeof dir)) return 0;
     mc_hint_ptr = out; mc_hint_len = (long)olen; mm_copy(mc_hint_key, 65, hex, 65);
-    if (mc_read(path, out, olen)) { mc_cache_touch(dir, path); mc_say("hit", olen); return 1; }
-    /* present but unusable is worth telling apart from absent: it means a damaged cache */
-    if (sy_lstat(path, &st) == 0) mc_say("corrupt", olen);
+    dirfd = mc_open_privdir(dir, 0);
+    if (dirfd < 0) return 0;
+    if (mc_name(name, (int)sizeof name, hex, olen, 0)) { sy_close(dirfd); return 0; }
+    r = mc_read_at(dirfd, name, out, olen);
+    sy_close(dirfd);
+    if (r == 1) {
+        if (!mc_join(path, (int)sizeof path, dir, name)) mc_cache_touch(dir, path);
+        mc_say("hit", olen);
+        return 1;
+    }
+    if (r < 0) mc_say("corrupt", olen);
     else mc_say("miss", olen);
     return 0;
 }
 
 /* Best effort: any failure is a miss next time, never an error. */
 void mc_put(const unsigned char *comp, unsigned long clen, const unsigned char *out, unsigned long olen) {
-    char hex[65], back[65], dir[4096], path[4400], tmp[4400], head[MC_HEAD];
-    int fd, at, lockfd;
+    char hex[65], back[65], dir[4096], name[128], tmpname[160], head[MC_HEAD];
+    int dirfd, fd, at, lockfd;
     if (mc_off() || !comp || !out || clen == 0 || olen == 0) return;
     if (sy_sha256_hex(comp, (long)clen, hex) != 0) return;
     if (sy_sha256_hex(out, (long)olen, back) != 0) return;
-    if (mc_cache_dir(dir, (int)sizeof dir)) return;
-    if (mc_path(path, (int)sizeof path, dir, hex, olen, 0)) return;
-    if (mc_path(tmp, (int)sizeof tmp, dir, hex, olen, ".tmp.")) return;
+    if (mc_resolve_dir(dir, (int)sizeof dir)) return;
+    if (mc_name(name, (int)sizeof name, hex, olen, 0)) return;
+    if (mc_name(tmpname, (int)sizeof tmpname, hex, olen, ".tmp.")) return;
     /* Publication and temp creation share the budget lock, including writers of
        the same model key. No process can truncate another writer's temp. */
     {   static unsigned long long seq;
-        at = (int)tx_len(tmp, sizeof tmp);
+        at = (int)tx_len(tmpname, sizeof tmpname);
         seq = seq + 1;
-        if (mc_cat_u(tmp, (int)sizeof tmp, &at, seq)) return;
-        tmp[at] = 0;
+        if (mc_cat_u(tmpname, (int)sizeof tmpname, &at, seq)) return;
+        tmpname[at] = 0;
     }
     mm_copy(head, 6, MC_MAGIC, 6);
     mm_copy(head + 6, 64, back, 64);
     head[70] = '\n';
-    lockfd = mc_cache_lock(dir);
-    if (lockfd < 0) return;
-    sy_unlink(tmp);
-    fd = sy_open_new(tmp, 0600);
-    if (fd < 0) { sy_close(lockfd); return; }
+    dirfd = mc_open_privdir(dir, 1);
+    if (dirfd < 0) return;
+    lockfd = mc_lock_dir(dirfd);
+    if (lockfd < 0) { sy_close(dirfd); return; }
+    sy_privdir_unlink(dirfd, tmpname);
+    fd = sy_privdir_open_file(dirfd, tmpname, 2);
+    if (fd < 0) { mc_unlock_close(lockfd); sy_close(dirfd); return; }
     if (sy_write_all(fd, head, MC_HEAD) != 0 || sy_write_all(fd, out, (long)olen) != 0) {
-        sy_close(fd); sy_unlink(tmp); sy_close(lockfd); return;
+        sy_close(fd); sy_privdir_unlink(dirfd, tmpname); mc_unlock_close(lockfd); sy_close(dirfd); return;
     }
-    if (sy_fsync(fd) != 0) { sy_close(fd); sy_unlink(tmp); sy_close(lockfd); return; }
-    if (sy_close(fd) != 0) { sy_unlink(tmp); sy_close(lockfd); return; }
-    if (mc_cache_publish(dir, tmp, path, lockfd)) sy_unlink(tmp);
+    if (sy_fsync(fd) != 0) { sy_close(fd); sy_privdir_unlink(dirfd, tmpname); mc_unlock_close(lockfd); sy_close(dirfd); return; }
+    if (sy_close(fd) != 0) { sy_privdir_unlink(dirfd, tmpname); mc_unlock_close(lockfd); sy_close(dirfd); return; }
+    if (mc_publish_at(dirfd, dir, tmpname, name, lockfd)) sy_privdir_unlink(dirfd, tmpname);
+    sy_close(dirfd);
 }
 
 /* Layout images (nn arm N2): the decoded CxModel laid out as one relocatable block, keyed by
@@ -610,9 +673,9 @@ int mc_key_hex(const unsigned char *raw, unsigned long n, char hex[65]) {
     mc_phase_end("verify", b, rc);
     return rc;
 }
-static int mi_path(char *out, int cap, const char *dir, const char key[65], const char *suffix) {
+static int mi_name(char *out, int cap, const char key[65], const char *suffix) {
     int at = 0, i;
-    if (mc_cat(out, cap, &at, dir) || mc_cat(out, cap, &at, "/mi-")) return 1;
+    if (mc_cat(out, cap, &at, "mi-")) return 1;
     for (i = 0; i < 32; i++) { if (at + 1 >= cap) return 1; out[at++] = key[i]; }
     if (suffix && mc_cat(out, cap, &at, suffix)) return 1;
     out[at] = 0;
@@ -628,29 +691,37 @@ unsigned long mc_image_pad(void) { return MI_HEAD; }
    was written and the file was published by atomic rename; header and offset tables are checked
    by the decoder's tabsum (model_decode.cx). A flipped byte inside array payload is not detected. */
 int mc_image_map(const char key[65], unsigned char **out, unsigned long *olen) {
-    char dir[4096], path[4400];
+    char dir[4096], name[128], path[4400];
     sy_stat_t st;
     void *map = 0;
     unsigned char *b;
-    int fd, rc;
+    int dirfd, fd, rc;
     *out = 0; *olen = 0;
-    if (mc_off() || mc_cache_dir(dir, (int)sizeof dir)) return 0;
-    if (mi_path(path, (int)sizeof path, dir, key, 0)) return 0;
-    rc = sy_lstat(path, &st);
-    if (rc == -ENOENT) { mc_say("image-miss", 0); return 0; }
-    if (rc != 0) { sy_eprintf("modelcache: image stat %s: errno %d\n", path, -rc); return -1; }
-    if (st.kind != 'f' || st.size <= MI_HEAD || st.size > MI_MAX) { mc_say("image-corrupt", 0); return -1; }
-    fd = sy_open_read(path);
-    if (fd == -ENOENT) { mc_say("image-miss", 0); return 0; }
-    if (fd < 0) { sy_eprintf("modelcache: image open %s: errno %d\n", path, -fd); return -1; }
+    if (mc_off() || mc_resolve_dir(dir, (int)sizeof dir)) return 0;
+    dirfd = mc_open_privdir(dir, 0);
+    if (dirfd < 0) return 0;
+    if (mi_name(name, (int)sizeof name, key, 0)) { sy_close(dirfd); return 0; }
+    fd = sy_privdir_open_file(dirfd, name, 0);
+    if (fd == -ENOENT) { sy_close(dirfd); mc_say("image-miss", 0); return 0; }
+    if (fd < 0) { sy_close(dirfd); sy_eprintf("modelcache: image open %s: errno %d\n", name, -fd); return -1; }
+    rc = sy_fstat(fd, &st);
+    if (rc != 0) { sy_close(fd); sy_close(dirfd); sy_eprintf("modelcache: image stat %s: errno %d\n", name, -rc); return -1; }
+    if (st.kind != 'f' || st.size <= MI_HEAD || st.size > MI_MAX) { sy_close(fd); sy_close(dirfd); mc_say("image-corrupt", 0); return -1; }
     rc = sy_map_file(fd, (long)st.size, MI_MAX, &map);
+    if (rc == -ENOSYS) {
+        rc = sy_map_none(&map, (long)st.size);
+        if (rc == 0) rc = sy_protect_rw(map, (long)st.size);
+        if (rc == 0) rc = sy_read_full(fd, map, (long)st.size);
+        if (rc != 0 && map) { sy_unmap(map, (long)st.size); map = 0; }
+    }
     sy_close(fd);
-    if (rc != 0) { sy_eprintf("modelcache: image map %s: errno %d\n", path, -rc); return -1; }
+    sy_close(dirfd);
+    if (rc != 0) { sy_eprintf("modelcache: image map %s: errno %d\n", name, -rc); return -1; }
     b = map;
     if (!tx_same((const char *)b, 6, MI_MAGIC, 6) || b[70] != '\n' || b[71] != 0) {
         sy_unmap(map, (long)st.size); mc_say("image-corrupt", (unsigned long)st.size); return -1;
     }
-    mc_cache_touch(dir, path);
+    if (!mc_join(path, (int)sizeof path, dir, name)) mc_cache_touch(dir, path);
     mc_say("image-hit", (unsigned long)(st.size - MI_HEAD));
     *out = b + MI_HEAD; *olen = (unsigned long)(st.size - MI_HEAD);
     return 1;
@@ -670,8 +741,9 @@ void mc_member_hint(const unsigned char *bytes, long n, const char *route, const
     int at = 0;
     mc_hint_ptr = 0; mc_hint_len = 0;
     if (mc_off() || !bytes || n <= 0 || !route || !stage) return;
-    if (!c || c[0] != '/') { mc_say("member-hint-no-container", (unsigned long)n); return; }
+    if (!c || !mc_is_abs(c)) { mc_say("member-hint-no-container", (unsigned long)n); return; }
     if (sy_stat(c, &st) != 0 || st.kind != 'f') { mc_say("member-hint-container-stat", (unsigned long)n); return; }
+    if (st.dev == 0 && st.ino == 0) { mc_say("member-hint-weak-id", (unsigned long)n); return; }
     if (mc_cat(text, (int)sizeof text, &at, "mi-member-v1|") ||
         mc_cat_u(text, (int)sizeof text, &at, (unsigned long long)st.dev) || mc_cat(text, (int)sizeof text, &at, "|") ||
         mc_cat_u(text, (int)sizeof text, &at, (unsigned long long)st.ino) || mc_cat(text, (int)sizeof text, &at, "|") ||
@@ -706,27 +778,30 @@ void mc_image_note(unsigned long raw, unsigned long image, int hit) {
 }
 /* Best effort, same temp-and-rename publication as mc_put. Full sha only here. */
 void mc_image_put(const char key[65], const unsigned char *img, unsigned long n) {
-    char back[65], dir[4096], path[4400], tmp[4400], head[MC_HEAD];
-    int fd, at, lockfd;
+    char back[65], dir[4096], name[128], tmpname[160], head[MC_HEAD];
+    int dirfd, fd, at, lockfd;
     static unsigned long long seq;
     if (mc_off() || !img || n == 0) return;
     if (sy_sha256_hex(img, (long)n, back) != 0) return;
-    if (mc_cache_dir(dir, (int)sizeof dir)) return;
-    if (mi_path(path, (int)sizeof path, dir, key, 0) || mi_path(tmp, (int)sizeof tmp, dir, key, ".tmp.")) return;
-    at = (int)tx_len(tmp, sizeof tmp);
+    if (mc_resolve_dir(dir, (int)sizeof dir)) return;
+    if (mi_name(name, (int)sizeof name, key, 0) || mi_name(tmpname, (int)sizeof tmpname, key, ".tmp.")) return;
+    at = (int)tx_len(tmpname, sizeof tmpname);
     seq = seq + 1;
-    if (mc_cat_u(tmp, (int)sizeof tmp, &at, seq)) return;
-    tmp[at] = 0;
+    if (mc_cat_u(tmpname, (int)sizeof tmpname, &at, seq)) return;
+    tmpname[at] = 0;
     mm_copy(head, 6, MI_MAGIC, 6);
     mm_copy(head + 6, 64, back, 64);
     head[70] = '\n';
-    lockfd = mc_cache_lock(dir);
-    if (lockfd < 0) return;
-    sy_unlink(tmp);
-    fd = sy_open_new(tmp, 0600);
-    if (fd < 0) { sy_close(lockfd); return; }
+    dirfd = mc_open_privdir(dir, 1);
+    if (dirfd < 0) return;
+    lockfd = mc_lock_dir(dirfd);
+    if (lockfd < 0) { sy_close(dirfd); return; }
+    sy_privdir_unlink(dirfd, tmpname);
+    fd = sy_privdir_open_file(dirfd, tmpname, 2);
+    if (fd < 0) { mc_unlock_close(lockfd); sy_close(dirfd); return; }
     if (sy_write_all(fd, head, MC_HEAD) != 0 || sy_write_all(fd, "", 1) != 0 || sy_write_all(fd, img, (long)n) != 0 ||
-        sy_fsync(fd) != 0) { sy_close(fd); sy_unlink(tmp); sy_close(lockfd); return; }
-    if (sy_close(fd) != 0) { sy_unlink(tmp); sy_close(lockfd); return; }
-    if (mc_cache_publish(dir, tmp, path, lockfd)) sy_unlink(tmp);
+        sy_fsync(fd) != 0) { sy_close(fd); sy_privdir_unlink(dirfd, tmpname); mc_unlock_close(lockfd); sy_close(dirfd); return; }
+    if (sy_close(fd) != 0) { sy_privdir_unlink(dirfd, tmpname); mc_unlock_close(lockfd); sy_close(dirfd); return; }
+    if (mc_publish_at(dirfd, dir, tmpname, name, lockfd)) sy_privdir_unlink(dirfd, tmpname);
+    sy_close(dirfd);
 }
