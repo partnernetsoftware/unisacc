@@ -331,12 +331,14 @@ static int verify_committed_alias(const char *repo, const char *rev, const Pin *
 }
 
 static int verify_committed_mirror_tree(const char *repo, const char *rev, const Pin *pin,
-                                        const MirrorLeaf listed[64], int nfiles, int *retained_in_rev) {
+                                        const MirrorLeaf listed[64], int nfiles, int mat,
+                                        int *retained_in_rev, MirrorLeaf aliases_rev[16], int *naliases) {
     const char *pkg = pin->pkg, *mirror_dir = pin->mirror;
     int kernel_asm = tx_eqz(pin->scope, "kernel") && tx_eqz(pkg, "kernel-asm");
     np_result result = {0};
     int found[64] = {0};
     int rc = 0;
+    *naliases = 0;
     if (git_ls_tree_mirror(repo, rev, mirror_dir, &result)) {
         np_free(&result);
         return refuse("git-object-missing", pkg, mirror_dir, rev, "ls-tree-failed");
@@ -372,12 +374,20 @@ static int verify_committed_mirror_tree(const char *repo, const char *rev, const
                 rc = link ? verify_committed_alias(repo, rev, pin, path, alias) :
                             refuse("invalid-mirror-mode", pkg, path, "120000", "100644");
                 if (rc) break;
+                if (*naliases < 16 && tx_copy(aliases_rev[*naliases].name, sizeof aliases_rev[0].name, leaf, leaf_n) == 0) {
+                    aliases_rev[*naliases].link = 1;
+                    (*naliases)++;
+                }
                 continue;
+            }
+            if (mat) {
+                rc = refuse("unexpected-mirror-file", pkg, mirror_dir, "listed-once", "extra-in-rev");
+                break;
             }
             for (; i < nfiles; i++)
                 if (tx_same(leaf, leaf_n, listed[i].name, strlen(listed[i].name))) break;
         } else i = nfiles;
-        if (i == nfiles || found[i]) {
+        if (mat || i == nfiles || found[i]) {
             rc = refuse("unexpected-mirror-file", pkg, mirror_dir, "listed-once", "extra-in-rev");
             break;
         }
@@ -390,11 +400,13 @@ static int verify_committed_mirror_tree(const char *repo, const char *rev, const
     }
     np_free(&result);
     if (rc) return rc;
-    for (int i = 0; i < nfiles; i++) {
-        if (!found[i]) {
-            char miss[512];
-            (void)cx_fmt(miss, sizeof miss, "%s/%s", mirror_dir, listed[i].name);
-            return refuse("mirror-file-missing", pkg, miss, "committed-blob", "missing-in-rev");
+    if (!mat) {
+        for (int i = 0; i < nfiles; i++) {
+            if (!found[i]) {
+                char miss[512];
+                (void)cx_fmt(miss, sizeof miss, "%s/%s", mirror_dir, listed[i].name);
+                return refuse("mirror-file-missing", pkg, miss, "committed-blob", "missing-in-rev");
+            }
         }
     }
     return 0;
@@ -713,10 +725,11 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
     if (pin->link && !saw_alias)
         return refuse("unauthorized-mirror-link", pkg, mirror_dir, pin->link->leaf, "missing");
 
-    /* Verify the declared mode and exact path set in REV. */
-    int retained_in_rev = 0, retained_in_snapshot = 0;
-    if (!mat) {
-        int trc = verify_committed_mirror_tree(repo, rev, pin, listed, nfiles, &retained_in_rev);
+    /* Verify the declared mode and exact path set in REV (including repo-owned leaves in mixed materialized dirs). */
+    int retained_in_rev = 0, retained_in_snapshot = 0, naliases_rev = 0;
+    MirrorLeaf aliases_rev[16];
+    {
+        int trc = verify_committed_mirror_tree(repo, rev, pin, listed, nfiles, mat, &retained_in_rev, aliases_rev, &naliases_rev);
         if (trc != 0) return trc;
     }
 
@@ -752,7 +765,12 @@ static int verify_manifest(const char *repo, const char *rev, const char *root, 
                     continue;
                 }
                 const char *alias = sysx_alias_target(pin, d.name, strlen(d.name));
+                int alias_committed = 0;
                 if (alias) {
+                    for (int k = 0; k < naliases_rev; k++)
+                        if (tx_eqz(aliases_rev[k].name, d.name)) { alias_committed = 1; break; }
+                }
+                if (alias && alias_committed) {
                     char full[4400], target[32];
                     sy_stat_t st;
                     if (cx_fmt(full, sizeof full, "%s/%s", root, extra)) {

@@ -374,6 +374,58 @@ static int materialized_cases(const char *tool, const char *base, int *assertion
     return sy_unsetenv("UNISACC_STD_CACHE") ? 2 : 0;
 }
 
+/* (23) mixed materialized directories: REV tracks only contract-owned leaves (textx deflate.cx or
+ * sysx aliases) while pinned leaves are materialized via --copy into the same directory. */
+static int materialized_mixed_cases(const char *tool, const char *base, int *assertions, int *failed) {
+    const FixturePin tpin = {"textx", "pkgs/textx", "ext/textx", "chain", "build.cx", "/* pinned */\n", 0};
+    const FixturePin spin = {"sysx", "pkgs/sysx", "ext/sysx", "kernel", "run.cx", "/* run */\n", 0};
+    char repo[4400], cache[4400], mdir[4400], leaf[4400], own[4400], extra[4400], out[1024], good[64], noown[64], bad[64];
+    if (cx_fmt(cache, sizeof cache, "%s/mixed-cache", base) || sy_mkdir_all(cache, 0700) ||
+        sy_setenv("UNISACC_STD_CACHE", cache, 1)) return 2;
+
+    /* textx mixed materialized: deflate.cx committed, build.cx copied */
+    if (cx_fmt(repo, sizeof repo, "%s/mixed-textx", base) || sy_mkdir_all(repo, 0700) ||
+        run_git(repo, "init", "-q", 0, out, sizeof out) || fixture_files(repo, &tpin, 1, 0) ||
+        commit_repo(repo, noown, sizeof noown) ||
+        cx_fmt(mdir, sizeof mdir, "%s/ext/textx", repo) || sy_mkdir_all(mdir, 0700) ||
+        cx_fmt(own, sizeof own, "%s/deflate.cx", mdir) || sy_write_file(own, "/* retained */\n", 15, 0644) ||
+        commit_repo(repo, good, sizeof good) ||
+        cx_fmt(leaf, sizeof leaf, "%s/build.cx", mdir) || sy_write_file(leaf, tpin.data, strlen(tpin.data), 0644)) return 2;
+    fixture_expect(tool, repo, good, "chain", "textx", "ext-pin-mixed-textx-ok", "EXT_PIN\tOK\tpackage=textx\t", "EXT_PIN\tREFUSE", 0, assertions, failed);
+    /* forged retained in snapshot when not committed in rev */
+    fixture_expect(tool, repo, noown, "chain", "textx", "ext-pin-mixed-textx-uncommitted-retained-refused",
+                   "reason=unexpected-mirror-file\tpackage=textx\tpath=ext/textx/deflate.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (cx_fmt(extra, sizeof extra, "%s/extra.cx", mdir) || sy_write_file(extra, "x\n", 2, 0644)) return 2;
+    fixture_expect(tool, repo, good, "chain", "textx", "ext-pin-mixed-textx-extra-refused",
+                   "reason=unexpected-mirror-file\tpackage=textx\tpath=ext/textx/extra.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(extra) || sy_write_file(leaf, "/* tamper */\n", 13, 0644)) return 2;
+    fixture_expect(tool, repo, good, "chain", "textx", "ext-pin-mixed-textx-byte-refused",
+                   "reason=mirror-digest-mismatch\tpackage=textx\tpath=ext/textx/build.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_write_file(leaf, tpin.data, strlen(tpin.data), 0644) || sy_unlink(own)) return 2;
+    fixture_expect(tool, repo, good, "chain", "textx", "ext-pin-mixed-textx-missing-retained-refused",
+                   "reason=mirror-file-missing\tpackage=textx\tpath=deflate.cx", "EXT_PIN\tOK", 1, assertions, failed);
+
+    /* sysx mixed materialized: fd.cx alias committed, run.cx copied */
+    if (cx_fmt(repo, sizeof repo, "%s/mixed-sysx", base) || sy_mkdir_all(repo, 0700) ||
+        run_git(repo, "init", "-q", 0, out, sizeof out) || fixture_files(repo, &spin, 1, 0) ||
+        cx_fmt(mdir, sizeof mdir, "%s/ext/sysx", repo) || sy_mkdir_all(mdir, 0700) ||
+        cx_fmt(own, sizeof own, "%s/fd.cx", mdir) || sy_symlink("../../cx/sys/fd.cx", own) ||
+        commit_repo(repo, good, sizeof good) ||
+        cx_fmt(leaf, sizeof leaf, "%s/run.cx", mdir) || sy_write_file(leaf, spin.data, strlen(spin.data), 0644)) return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-mixed-sysx-ok", "EXT_PIN\tOK\tpackage=sysx\t", "EXT_PIN\tREFUSE", 0, assertions, failed);
+    if (cx_fmt(extra, sizeof extra, "%s/tty.cx", mdir) || sy_symlink("../../cx/sys/tty.cx", extra)) return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-mixed-sysx-uncommitted-alias-refused",
+                   "reason=unexpected-mirror-file\tpackage=sysx\tpath=ext/sysx/tty.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(extra) || cx_fmt(extra, sizeof extra, "%s/unknown.cx", mdir) || sy_symlink("../../cx/sys/fd.cx", extra)) return 2;
+    fixture_expect(tool, repo, good, "kernel", "sysx", "ext-pin-mixed-sysx-unknown-alias-refused",
+                   "reason=unexpected-mirror-file\tpackage=sysx\tpath=ext/sysx/unknown.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    if (sy_unlink(extra) || sy_unlink(leaf) || fixture_link(own, "../../cx/text/fd.cx") ||
+        commit_repo(repo, bad, sizeof bad) || sy_write_file(leaf, spin.data, strlen(spin.data), 0644)) return 2;
+    fixture_expect(tool, repo, bad, "kernel", "sysx", "ext-pin-mixed-sysx-retargeted-committed-alias-refused",
+                   "reason=invalid-link-target\tpackage=sysx\tpath=ext/sysx/fd.cx", "EXT_PIN\tOK", 1, assertions, failed);
+    return sy_unsetenv("UNISACC_STD_CACHE") ? 2 : 0;
+}
+
 int main(int argc, char **argv) {
     const char *root = (argc >= 2 && argv[1][0]) ? argv[1] : ".";
     char tool[4400], base[4400], repo[4400], snap[4400], snap_sp[4400], rev[64], rev_empty[64], out[4096];
@@ -743,7 +795,8 @@ int main(int argc, char **argv) {
 
     if (scope_cases(tool, base, &assertions, &failed) || sysx_alias_cases(tool, base, &assertions, &failed) ||
         migration_mirror_cases(tool, base, &assertions, &failed) ||
-        materialized_cases(tool, base, &assertions, &failed)) {
+        materialized_cases(tool, base, &assertions, &failed) ||
+        materialized_mixed_cases(tool, base, &assertions, &failed)) {
         failed++;
         printf("FAIL\text-pin-scope-fixture-setup\n");
     }
