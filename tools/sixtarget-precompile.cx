@@ -132,7 +132,49 @@ static int prepare_cx_links(const char *root, const char *workdir) {
     return 0;
 }
 
-static int probe_d2(const char *compiler, const char *root, const char *workdir, char *const env[], long deadline_ms) {
+static int st_compiler_is_elf(const char *compiler, char *err, size_t err_cap) {
+    int fd = open(compiler, O_RDONLY);
+    if (fd < 0) {
+        int e = errno;
+        tx_snprintf(err, err_cap, "cannot open compiler %s: %s", compiler, e ? strerror(e) : "open-failed");
+        return -1;
+    }
+    unsigned char magic[4] = {0, 0, 0, 0};
+    ssize_t rn = read(fd, magic, 4);
+    int re = errno;
+    close(fd);
+    if (rn < 0) {
+        tx_snprintf(err, err_cap, "cannot read compiler %s: %s", compiler, re ? strerror(re) : "read-failed");
+        return -1;
+    }
+    return (rn == 4 && magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F') ? 1 : 0;
+}
+
+static int st_resolve_compiler_exec(const char *compiler, int explicit_comp, int *direct_elf_out,
+                                    char *err, size_t err_cap) {
+    *direct_elf_out = 0;
+    if (!explicit_comp) return 0;
+    int is_elf = st_compiler_is_elf(compiler, err, err_cap);
+    if (is_elf < 0) return -1;
+    if (is_elf) {
+        if (access(compiler, X_OK) != 0) {
+            int e = errno;
+            tx_snprintf(err, err_cap, "ELF compiler not executable %s: %s",
+                        compiler, e ? strerror(e) : "EACCES");
+            return -1;
+        }
+        *direct_elf_out = 1;
+    }
+    return 0;
+}
+
+static int st_push_compiler_argv(char **av, int k, const char *compiler, int direct_elf) {
+    if (!direct_elf) av[k++] = "sh";
+    av[k++] = (char *)compiler;
+    return k;
+}
+
+static int probe_d2(const char *compiler, int direct_elf, const char *root, const char *workdir, char *const env[], long deadline_ms) {
     char src[4400], obj[4400], why[256] = {0};
     if (cx_fmt(src, sizeof src, "%s/_d2_probe.cx", workdir) ||
         cx_fmt(obj, sizeof obj, "%s/_d2_probe.o", workdir)) return 0;
@@ -140,7 +182,17 @@ static int probe_d2(const char *compiler, const char *root, const char *workdir,
     if (sy_write_file(src, body, (int64_t)strlen(body), 0600) != 0) return 0;
     long left = (deadline_ms - sy_now_ms()) / 1000L;
     if (left < 1) return 0;
-    char *av[] = { "sh", (char *)compiler, "-b", "win/x86_64", "-c", "-funit", "-DRT_UNIT", src, "-o", obj, 0 };
+    char *av[12];
+    int k = st_push_compiler_argv(av, 0, compiler, direct_elf);
+    av[k++] = "-b";
+    av[k++] = "win/x86_64";
+    av[k++] = "-c";
+    av[k++] = "-funit";
+    av[k++] = "-DRT_UNIT";
+    av[k++] = src;
+    av[k++] = "-o";
+    av[k++] = obj;
+    av[k] = 0;
     np_result r = {0};
     int tr = np_run(av, root, env, left < 15 ? (int)left : 15, &r, why, sizeof why);
     int has_d2 = (!tr && r.rc != 0);
@@ -150,7 +202,7 @@ static int probe_d2(const char *compiler, const char *root, const char *workdir,
     return has_d2;
 }
 
-static int compile_one_slot(const char *compiler, const char *root, const char *workdir, char *const env[],
+static int compile_one_slot(const char *compiler, int direct_elf, const char *root, const char *workdir, char *const env[],
                             const char *target, int slot, const char *unit_path, const char *label, long deadline_ms,
                             char *out_buf, size_t out_cap, size_t *out_pos) {
     long t0 = sy_now_ms();
@@ -174,7 +226,17 @@ static int compile_one_slot(const char *compiler, const char *root, const char *
         return 0;
     }
     sy_unlink(obj);
-    char *av[] = { "sh", (char *)compiler, "-b", (char *)target, "-c", "-funit", "-DRT_UNIT", (char *)unit_path, "-o", obj, 0 };
+    char *av[12];
+    int k = st_push_compiler_argv(av, 0, compiler, direct_elf);
+    av[k++] = "-b";
+    av[k++] = (char *)target;
+    av[k++] = "-c";
+    av[k++] = "-funit";
+    av[k++] = "-DRT_UNIT";
+    av[k++] = (char *)unit_path;
+    av[k++] = "-o";
+    av[k++] = obj;
+    av[k] = 0;
     np_result r = {0};
     int tr = np_run(av, root, env, left < 20 ? (int)left : 20, &r, why, sizeof why);
     sy_stat_t st;
@@ -199,12 +261,12 @@ static int compile_one_slot(const char *compiler, const char *root, const char *
     return ok;
 }
 
-static int compile_one(const char *compiler, const char *root, const char *workdir, char *const env[],
+static int compile_one(const char *compiler, int direct_elf, const char *root, const char *workdir, char *const env[],
                        const char *target, const char *unit_path, const char *label, long deadline_ms) {
-    return compile_one_slot(compiler, root, workdir, env, target, 0, unit_path, label, deadline_ms, 0, 0, 0);
+    return compile_one_slot(compiler, direct_elf, root, workdir, env, target, 0, unit_path, label, deadline_ms, 0, 0, 0);
 }
 
-static int collect_plan_units(const char *compiler, const char *root, char *const env[],
+static int collect_plan_units(const char *compiler, int direct_elf, const char *root, char *const env[],
                               const char *target, const char *filter,
                               char *units_out, long deadline_ms) {
     enum { CU_CHUNK = 22 };
@@ -219,17 +281,16 @@ static int collect_plan_units(const char *compiler, const char *root, char *cons
     for (int base = 0; base < nr; base += CU_CHUNK) {
         int chunk = nr - base;
         if (chunk > CU_CHUNK) chunk = CU_CHUNK;
-        av[0] = "sh";
-        av[1] = (char *)compiler;
-        av[2] = "-b";
-        av[3] = (char *)target;
-        av[4] = "-cx-plan";
+        int k = st_push_compiler_argv(av, 0, compiler, direct_elf);
+        av[k++] = "-b";
+        av[k++] = (char *)target;
+        av[k++] = "-cx-plan";
         for (int i = 0; i < chunk; i++) {
             char *rp = roots + (size_t)i * 4400;
             if (cx_fmt(rp, 4400, "%s/%s", root, cf_root_source_for(base + i, target))) { mm_free(roots); return -1; }
-            av[5 + i] = rp;
+            av[k++] = rp;
         }
-        av[5 + chunk] = 0;
+        av[k] = 0;
         long left = (deadline_ms - sy_now_ms()) / 1000L;
         if (left < 1) { mm_free(roots); return -1; }
         np_result r = {0};
@@ -462,7 +523,7 @@ static int st_build_headers_tus(const char *root, const char *workdir, char *cx_
     return 0;
 }
 
-static int compile_header_tu(const char *compiler, const char *root, const char *workdir, char *const env[],
+static int compile_header_tu(const char *compiler, int direct_elf, const char *root, const char *workdir, char *const env[],
                              const char *target, int ti, const char *tu_path, const char *default_label,
                              int use_wall, long deadline_ms, char *out_buf, size_t out_cap, size_t *out_pos) {
     long t0 = sy_now_ms();
@@ -482,9 +543,7 @@ static int compile_header_tu(const char *compiler, const char *root, const char 
     }
     sy_unlink(obj);
     char *av[16];
-    int k = 0;
-    av[k++] = "sh";
-    av[k++] = (char *)compiler;
+    int k = st_push_compiler_argv(av, 0, compiler, direct_elf);
     av[k++] = "-b";
     av[k++] = (char *)target;
     av[k++] = "-c";
@@ -753,10 +812,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "sixtarget-precompile: cannot resolve --root %s\n", root_arg);
         return 2;
     }
+    int explicit_comp = 0, direct_elf = 0;
     if (!comp_arg) comp_arg = sy_env("UNISACC_SIXTARGET_COMPILER");
     if (comp_arg && comp_arg[0]) {
+        explicit_comp = 1;
         if (sy_realpath(comp_arg, compiler, sizeof compiler) < 0) {
-            fprintf(stderr, "sixtarget-precompile: cannot resolve --compiler %s\n", comp_arg);
+            int e = errno;
+            fprintf(stderr, "sixtarget-precompile: cannot resolve --compiler %s: %s\n",
+                    comp_arg, e ? strerror(e) : "ENOENT");
             return 2;
         }
     } else if (cx_fmt(compiler, sizeof compiler, "%s/unisacc.com", root) || sy_exists(compiler) != 1) {
@@ -764,6 +827,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "sixtarget-precompile: missing compiler %s/unisacc.com\n", root);
             return 2;
         }
+    }
+    char comp_err[512] = {0};
+    if (st_resolve_compiler_exec(compiler, explicit_comp, &direct_elf, comp_err, sizeof comp_err) != 0) {
+        fprintf(stderr, "sixtarget-precompile: %s\n", comp_err);
+        return 2;
     }
 
     long t0 = sy_now_ms();
@@ -780,7 +848,7 @@ int main(int argc, char **argv) {
     int flow_par = (int)lm_get("s9.flow.par", 0);
     if (flow_par < 1) flow_par = 4;
 
-    if (require_d2 && !probe_d2(compiler, root, workdir, child_env, deadline_ms)) {
+    if (require_d2 && !probe_d2(compiler, direct_elf, root, workdir, child_env, deadline_ms)) {
         printf("SIXTARGET_REFUSE\treason=compiler-lacks-d2\tcompiler=%s\n", compiler);
         rm_tree(workdir);
         return 2;
@@ -829,10 +897,20 @@ int main(int argc, char **argv) {
                     return 2;
                 }
                 np_free(&sr);
-                char *mav[] = {
-                    "env", "-u", "GIT_DIR", "-u", "GIT_INDEX_FILE", "-u", "GIT_WORK_TREE",
-                    "sh", compiler, mat_tool, "--", "materialize", "--root", rev_tree, "--copy", 0
-                };
+                char *mav[16];
+                int mk = 0;
+                mav[mk++] = "env";
+                mav[mk++] = "-u"; mav[mk++] = "GIT_DIR";
+                mav[mk++] = "-u"; mav[mk++] = "GIT_INDEX_FILE";
+                mav[mk++] = "-u"; mav[mk++] = "GIT_WORK_TREE";
+                mk = st_push_compiler_argv(mav, mk, compiler, direct_elf);
+                mav[mk++] = mat_tool;
+                mav[mk++] = "--";
+                mav[mk++] = "materialize";
+                mav[mk++] = "--root";
+                mav[mk++] = rev_tree;
+                mav[mk++] = "--copy";
+                mav[mk] = 0;
                 np_result mr = {0};
                 if (np_run(mav, root, child_env, 30, &mr, awhy, sizeof awhy) || mr.rc != 0) {
                     if (mr.err && mr.errn > 0) fwrite(mr.err, 1, mr.errn, stderr);
@@ -874,7 +952,7 @@ int main(int argc, char **argv) {
                 char obuf[4096], opath[4400];
                 size_t opos = 0;
                 obuf[0] = 0;
-                int ok = compile_header_tu(compiler, scan_root, workdir, child_env, targets[ti], ti,
+                int ok = compile_header_tu(compiler, direct_elf, scan_root, workdir, child_env, targets[ti], ti,
                                            all_tu, "include/cx.h,include/*.h,include/sys/*.h", 1, deadline_ms, obuf, sizeof obuf, &opos);
                 if (cx_fmt(opath, sizeof opath, "%s/hout-%d.txt", workdir, ti) ||
                     sy_write_file(opath, obuf, (int64_t)opos, 0600) != 0) _exit(1);
@@ -934,7 +1012,7 @@ int main(int argc, char **argv) {
                 char obuf[2048], opath[4400];
                 size_t opos = 0;
                 obuf[0] = 0;
-                int ok = compile_one_slot(compiler, scan_root, workdir, child_env, targets[ti], slot, wpaths[k], tpls[k], deadline_ms, obuf, sizeof obuf, &opos);
+                int ok = compile_one_slot(compiler, direct_elf, scan_root, workdir, child_env, targets[ti], slot, wpaths[k], tpls[k], deadline_ms, obuf, sizeof obuf, &opos);
                 if (cx_fmt(opath, sizeof opath, "%s/hout-%d.txt", workdir, slot) ||
                     sy_write_file(opath, obuf, (int64_t)opos, 0600) != 0) _exit(1);
                 _exit(ok ? 0 : 1);
@@ -959,7 +1037,7 @@ int main(int argc, char **argv) {
         if (!ubuf) { rm_tree(workdir); return 2; }
         size_t rlen = strlen(scan_root);
         for (int ti = 0; ti < ntargets; ti++) {
-            int nu = collect_plan_units(compiler, scan_root, child_env, targets[ti], filter_arg,
+            int nu = collect_plan_units(compiler, direct_elf, scan_root, child_env, targets[ti], filter_arg,
                                         ubuf, deadline_ms);
             if (nu <= 0) {
                 checked++;
@@ -994,7 +1072,7 @@ int main(int argc, char **argv) {
                     char obuf[2048], opath[4400];
                     size_t opos = 0;
                     obuf[0] = 0;
-                    int ok = compile_one_slot(compiler, scan_root, workdir, child_env, targets[ti], slot, up, lbl, deadline_ms, obuf, sizeof obuf, &opos);
+                    int ok = compile_one_slot(compiler, direct_elf, scan_root, workdir, child_env, targets[ti], slot, up, lbl, deadline_ms, obuf, sizeof obuf, &opos);
                     if (cx_fmt(opath, sizeof opath, "%s/cuout-%d.txt", workdir, slot) ||
                         sy_write_file(opath, obuf, (int64_t)opos, 0600) != 0) _exit(1);
                     _exit(ok ? 0 : 1);
@@ -1041,7 +1119,7 @@ int main(int argc, char **argv) {
                 obuf[0] = 0;
                 int ok = 1;
                 for (int fi = 0; fi < nfiles; fi++) {
-                    if (!compile_one_slot(compiler, scan_root, workdir, child_env, targets[ti], ti * ST_MAX_FILES + fi, files[fi], files[fi], deadline_ms, obuf, ocap, &opos))
+                    if (!compile_one_slot(compiler, direct_elf, scan_root, workdir, child_env, targets[ti], ti * ST_MAX_FILES + fi, files[fi], files[fi], deadline_ms, obuf, ocap, &opos))
                         ok = 0;
                 }
                 int badw = (cx_fmt(opath, sizeof opath, "%s/hout-%d.txt", workdir, ti) ||

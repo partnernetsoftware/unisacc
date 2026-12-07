@@ -569,6 +569,73 @@ int main(void) {
         }
     }
 
+    /* 13. Explicit ELF direct exec, space-in-path (ELF + script), non-exec ELF & missing compiler negative controls */
+    {
+        char spdir[320], mock_cx[360], mock_elf[360], mock_nox[360], mock_sh[360];
+        if (cx_fmt(spdir, sizeof spdir, "%s/space dir", tmp) == 0 &&
+            cx_fmt(mock_cx, sizeof mock_cx, "%s/mock_comp.cx", tmp) == 0 &&
+            cx_fmt(mock_elf, sizeof mock_elf, "%s/mock elf", spdir) == 0 &&
+            cx_fmt(mock_nox, sizeof mock_nox, "%s/mock_nox.elf", tmp) == 0 &&
+            cx_fmt(mock_sh, sizeof mock_sh, "%s/mock sh.sh", spdir) == 0) {
+            sy_mkdir_all(spdir, 0700);
+            const char *mcx =
+                "#pragma unisa use sys.fs\n"
+                "#pragma unisa use text.text\n"
+                "int main(int argc, char **argv) {\n"
+                "    for (int i = 1; i + 1 < argc; i++) {\n"
+                "        if (tx_eqz(argv[i], \"-o\")) {\n"
+                "            const char *b = \"MOCKELF\";\n"
+                "            return sy_write_file(argv[i + 1], b, 7, 0600) == 0 ? 0 : 1;\n"
+                "        }\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n";
+            sy_write_file(mock_cx, mcx, (int64_t)strlen(mcx), 0600);
+            tx_snprintf(cmd, sizeof cmd, "sh ./unisacc.com -o '%s' '%s' && cp '%s' '%s' && chmod 0600 '%s'",
+                        mock_elf, mock_cx, mock_elf, mock_nox, mock_nox);
+            int rc_mkelf = ckk_sh("CHECK_SIXTARGET", cmd, out, sizeof out);
+            st_ck(rc_mkelf == 0 && sy_exists(mock_elf) == 1 && sy_exists(mock_nox) == 1, "mock-elf-built");
+
+            const char *msh =
+                "#!/bin/sh\n"
+                "out=\"\"; prev=\"\"\n"
+                "for a in \"$@\"; do\n"
+                "  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; fi\n"
+                "  prev=\"$a\"\n"
+                "done\n"
+                "if [ -n \"$out\" ]; then printf 'MOCKSH' > \"$out\"; fi\n"
+                "exit 0\n";
+            sy_write_file(mock_sh, msh, (int64_t)strlen(msh), 0700);
+
+            tx_snprintf(cmd, sizeof cmd, "UNISACC_SIXTARGET_COMPILER='%s' '%s' --mode files --file '%s' --target lnx/x86_64",
+                        mock_elf, stbin, good_cx);
+            st_ck(ckk_sh("CHECK_SIXTARGET", cmd, out, sizeof out) == 0 &&
+                  ckk_has(out, sizeof out, "SIXTARGET_OK\ttarget=lnx/x86_64\t") &&
+                  ckk_has(out, sizeof out, "\tverdict=PASS\n") &&
+                  !ckk_has(out, sizeof out, "Syntax error"),
+                  "explicit-elf-space-path-direct-exec");
+
+            tx_snprintf(cmd, sizeof cmd, "UNISACC_SIXTARGET_COMPILER='%s' '%s' --mode files --file '%s' --target lnx/x86_64",
+                        mock_sh, stbin, good_cx);
+            st_ck(ckk_sh("CHECK_SIXTARGET", cmd, out, sizeof out) == 0 &&
+                  ckk_has(out, sizeof out, "SIXTARGET_OK\ttarget=lnx/x86_64\t") &&
+                  ckk_has(out, sizeof out, "\tverdict=PASS\n"),
+                  "explicit-script-space-path-via-sh");
+
+            tx_snprintf(cmd, sizeof cmd, "UNISACC_SIXTARGET_COMPILER='%s' '%s' --mode files --file '%s' --target lnx/x86_64",
+                        mock_nox, stbin, good_cx);
+            st_ck(ckk_sh("CHECK_SIXTARGET", cmd, out, sizeof out) == 2 &&
+                  ckk_has(out, sizeof out, "ELF compiler not executable"),
+                  "nonexec-elf-refused-no-fallback");
+
+            tx_snprintf(cmd, sizeof cmd, "UNISACC_SIXTARGET_COMPILER='%s/no-such-compiler' '%s' --mode files --file '%s' --target lnx/x86_64",
+                        tmp, stbin, good_cx);
+            st_ck(ckk_sh("CHECK_SIXTARGET", cmd, out, sizeof out) == 2 &&
+                  ckk_has(out, sizeof out, "cannot resolve --compiler"),
+                  "missing-env-compiler-refused-no-fallback");
+        }
+    }
+
     /* Cleanup */
     tx_snprintf(cmd, sizeof cmd, "rm -rf %s", tmp);
     ckk_sh("CHECK_SIXTARGET", cmd, out, sizeof out);
