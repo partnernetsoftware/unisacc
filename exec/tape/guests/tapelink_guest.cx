@@ -61,6 +61,8 @@ static unsigned int g_epoch;
 static const char *g_t;
 static unsigned char g_idtab[256];
 static int g_idtab_ready;
+static int g_unit_has_vreg;
+static int g_dce_has_vreg;
 
 /* Per-call DCE scratch tables (backed by .bss or persistent buf scratch) */
 static int s_dh[TLNK_DCE_HASH];
@@ -614,8 +616,17 @@ static int tl_kind(const char *s, int n) {
     return (g_hepoch[h] == g_epoch) ? g_hkind[h] : 0;
 }
 
+static int tl_is_vreg(const char *s, int n) {
+    unsigned char c0;
+    if (n < 2) return 0;
+    c0 = (unsigned char)s[0];
+    if (c0 != 118 && c0 != 114 && c0 != 116) return 0;
+    return s[1] >= 48 && s[1] <= 57;
+}
+
 static void tl_put(const char *s, int n, int kind) {
     int h = tl_slot(s, n);
+    if (!g_unit_has_vreg && kind == 1 && tl_is_vreg(s, n)) g_unit_has_vreg = 1;
     if (g_hepoch[h] != g_epoch) {
         g_hepoch[h] = g_epoch;
         g_hat[h] = (int)(s - g_t) + 1;
@@ -636,35 +647,58 @@ static void tl_name(TlOut *o, const char *s, int n, int u) {
     tl_os(o, s, n);
 }
 
-static void tl_operands(TlOut *o, const char *t, int p, int e, int u) {
-    int q;
+static void tl_operands(TlOut *o, const char *t, int seg, int p, int e, int u) {
+    int q, m;
     if (!g_idtab_ready) tl_init_idtab();
     while (p < e) {
-        if (t[p] == 34) {
+        unsigned char c0 = (unsigned char)t[p];
+        unsigned char tc = g_idtab[c0];
+        if (tc & 2) {
+            if (!g_unit_has_vreg && (c0 == 118 || c0 == 114 || c0 == 116) &&
+                p + 1 < e && t[p + 1] >= 48 && t[p + 1] <= 57) {
+                p += 2;
+                while (p < e && g_idtab[(unsigned char)t[p]]) p++;
+                continue;
+            }
+            q = p + 1;
+            while (q < e && g_idtab[(unsigned char)t[q]]) q++;
+            m = q - p;
+            if (c0 == 95) {
+                if (m == 8 && tl_same(t + p, 8, "__init_u", 8)) {
+                    if (p > seg) tl_os(o, t + seg, p - seg);
+                    tl_os(o, "__init_u", 8); tl_num(o, u);
+                    seg = q; p = q;
+                    continue;
+                }
+                if (m == 6 && (tl_same(t + p, 6, "_start", 6) || tl_same(t + p, 6, "__init", 6))) {
+                    p = q;
+                    continue;
+                }
+            }
+            if (tl_kind(t + p, m) == 1) {
+                if (p > seg) tl_os(o, t + seg, p - seg);
+                tl_os(o, "__u", 3); tl_num(o, u); tl_o(o, 95);
+                tl_os(o, t + p, m);
+                seg = q;
+            }
+            p = q;
+            continue;
+        }
+        if (tc) {
+            p++;
+            while (p < e && g_idtab[(unsigned char)t[p]]) p++;
+            continue;
+        }
+        if (c0 == 34) {
             q = p + 1;
             while (q < e && t[q] != 34) { if (t[q] == 92) q++; q++; }
             if (q < e) q++;
-            tl_os(o, t + p, q - p);
             p = q;
             continue;
         }
-        if (g_idtab[(unsigned char)t[p]] && (t[p] < 48 || t[p] > 57) && t[p] != 46 && t[p] != 36) {
-            q = p; while (q < e && g_idtab[(unsigned char)t[q]]) q++;
-            tl_name(o, t + p, q - p, u);
-            p = q;
-            continue;
-        }
-        if (g_idtab[(unsigned char)t[p]]) {
-            q = p; while (q < e && g_idtab[(unsigned char)t[q]]) q++;
-            tl_os(o, t + p, q - p);
-            p = q;
-            continue;
-        }
-        q = p + 1;
-        while (q < e && t[q] != 34 && !g_idtab[(unsigned char)t[q]]) q++;
-        tl_os(o, t + p, q - p);
-        p = q;
+        p++;
     }
+    if (e > seg) tl_os(o, t + seg, e - seg);
 }
 
 static int tl_semantic(const char *t, int p, int e) {
@@ -750,10 +784,11 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u, long
     g_t = t;
     if (phase == 0) {
         __tape_mem_set(g_source_map, 255L, 128L * 4L);
+        g_unit_has_vreg = 0;
         if (sc) {
             g_epoch = 1u;
             __tape_mem_set(g_hepoch, 0L, (long)TLNK_UNIT_HASH * 4L);
-            sc[1] = 1; sc[2] = 0; sc[3] = -1; sc[4] = 0; sc[5] = 0; sc[6] = 0; sc[7] = 0;
+            sc[1] = 1; sc[2] = 0; sc[3] = -1; sc[4] = 0; sc[5] = 0; sc[6] = 0; sc[7] = 0; sc[8] = 0;
         } else {
             g_epoch++;
             if (g_epoch == 0u) {
@@ -764,6 +799,7 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u, long
         phase = 1;
     } else {
         g_epoch = 1u;
+        g_unit_has_vreg = (int)sc[8];
     }
     if (phase == 1) {
         i = sc ? (int)sc[2] : 0;
@@ -771,7 +807,7 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u, long
         first = sc ? (int)sc[3] : -1;
         while (i < n) {
             if (sc && i - start_i >= 524288) {
-                sc[1] = 1; sc[2] = i; sc[3] = first;
+                sc[1] = 1; sc[2] = i; sc[3] = first; sc[8] = g_unit_has_vreg;
                 return TLNK_CONTINUE;
             }
             e = (int)tl_find_nl(t, i, n);
@@ -794,7 +830,7 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u, long
             i = e + 1;
         }
         if (sc) {
-            sc[1] = 2; sc[2] = 0; sc[3] = first;
+            sc[1] = 2; sc[2] = 0; sc[3] = first; sc[8] = g_unit_has_vreg;
             if (i - start_i >= 131072) return TLNK_CONTINUE;
         }
     }
@@ -870,8 +906,7 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u, long
                     }
                 }
                 if (tl_unlocated(st, o, t, i, e, first, &located)) return 1;
-                tl_os(o, t + i, q - i);
-                tl_operands(o, t, q, e, u);
+                tl_operands(o, t, i, q, e, u);
             } else {
                 if (tl_unlocated(st, o, t, i, e, first, &located)) return 1;
                 if (t[i] == 32 || t[i] == 9) {
@@ -882,8 +917,7 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u, long
                         while (q < e && (t[q] == 32 || t[q] == 9)) q++;
                         while (q < e && t[q] != 44) q++;
                     }
-                    tl_os(o, t + i, q - i);
-                    tl_operands(o, t, q, e, u);
+                    tl_operands(o, t, i, q, e, u);
                 } else {
                     if (t[e - 1] == 58) {
                         lab = 1;
@@ -1114,6 +1148,16 @@ static void tl_dscan(const TlState *st, long long i, long long e, int mode, int 
         unsigned char c0 = (unsigned char)b[p];
         unsigned char tc = g_idtab[c0];
         if (tc & 2) {
+            if (!g_dce_has_vreg && (c0 == 118 || c0 == 114 || c0 == 116) &&
+                p + 1 < e && b[p + 1] >= 48 && b[p + 1] <= 57) {
+                p += 2;
+                while (p < e && g_idtab[(unsigned char)b[p]]) p++;
+                continue;
+            }
+            if (p + 1 >= e || !g_idtab[(unsigned char)b[p + 1]]) {
+                p++;
+                continue;
+            }
             unsigned long long h = 5381ULL * 33ULL + (unsigned long long)c0;
             q = p + 1;
             while (q < e && g_idtab[(unsigned char)b[q]]) {
@@ -1121,26 +1165,24 @@ static void tl_dscan(const TlState *st, long long i, long long e, int mode, int 
                 q++;
             }
             m = (int)(q - p);
-            if (m >= 2) {
-                k = (int)(h & (unsigned long long)g_dmask);
-                while (g_dh[k]) {
-                    if (g_dh[k] > 0) {
-                        int a = g_dh[k] - 1;
-                        if (g_dlen[k] == m && __tape_mem_cmp(b + a, b + p, (long)m) == 0) {
-                            tl_dlive(g_dg[k]);
-                            break;
-                        }
-                    } else {
-                        int j = -g_dh[k] - 1;
-                        int idx = g_dum[j];
-                        if (st->ents[idx * 3 + 2] == m && __tape_mem_cmp(st->pool + st->ents[idx * 3 + 1], b + p, (long)m) == 0) {
-                            if (mode == 1) g_dst[cur_g] = (unsigned char)(g_dst[cur_g] | 4);
-                            else g_dus[j] = 1;
-                            break;
-                        }
+            k = (int)(h & (unsigned long long)g_dmask);
+            while (g_dh[k]) {
+                if (g_dh[k] > 0) {
+                    int a = g_dh[k] - 1;
+                    if (g_dlen[k] == m && __tape_mem_cmp(b + a, b + p, (long)m) == 0) {
+                        tl_dlive(g_dg[k]);
+                        break;
                     }
-                    k = (k + 1) & g_dmask;
+                } else {
+                    int j = -g_dh[k] - 1;
+                    int idx = g_dum[j];
+                    if (st->ents[idx * 3 + 2] == m && __tape_mem_cmp(st->pool + st->ents[idx * 3 + 1], b + p, (long)m) == 0) {
+                        if (mode == 1) g_dst[cur_g] = (unsigned char)(g_dst[cur_g] | 4);
+                        else g_dus[j] = 1;
+                        break;
+                    }
                 }
+                k = (k + 1) & g_dmask;
             }
             p = q;
             continue;
@@ -1193,17 +1235,17 @@ static int tl_dce_core(TlState *st, TlOut *o, const char *b, long long n, long l
         __tape_mem_set(g_dstk, 0L, (long)(TLNK_DCE_MAXG + 2) * 4L);
         __tape_mem_set(g_dus, 0L, (long)g_dnu);
 
-        g_dmask = hsz - 1; g_dsp = 0;
+        g_dmask = hsz - 1; g_dsp = 0; g_dce_has_vreg = 0;
         g_dat[0] = 0; tl_dlive(0);
         phase = 0; i = 0; g = 0; ng = 0; nl = 0; t = 2; cur_g = -1;
         if (sc) {
             sc[0] = 0; sc[1] = 0; sc[2] = 0; sc[3] = 0; sc[4] = 0; sc[5] = 2;
-            sc[6] = -1; sc[7] = 0; sc[8] = 0; sc[9] = g_dsp; sc[10] = g_dnu; sc[11] = g_dmask;
+            sc[6] = -1; sc[7] = 0; sc[8] = 0; sc[9] = g_dsp; sc[10] = g_dnu; sc[11] = g_dmask; sc[12] = 0;
         }
     } else {
         phase = (int)sc[0]; i = sc[1]; g = (int)sc[2]; ng = (int)sc[3];
         nl = (int)sc[4]; t = (int)sc[5]; cur_g = (int)sc[6];
-        g_dsp = (int)sc[9]; g_dnu = (int)sc[10]; g_dmask = (int)sc[11];
+        g_dsp = (int)sc[9]; g_dnu = (int)sc[10]; g_dmask = (int)sc[11]; g_dce_has_vreg = (int)sc[12];
     }
 
     if (phase == 0) {
@@ -1213,7 +1255,7 @@ static int tl_dce_core(TlState *st, TlOut *o, const char *b, long long n, long l
         while (i < n && !bad) {
             if (sc && i - start_i >= 1048576LL) {
                 sc[0] = 0; sc[1] = i; sc[2] = g; sc[4] = nl; sc[5] = t;
-                sc[9] = g_dsp; sc[10] = g_dnu; sc[11] = g_dmask;
+                sc[9] = g_dsp; sc[10] = g_dnu; sc[11] = g_dmask; sc[12] = g_dce_has_vreg;
                 hdr[3] = 1;
                 return TLNK_CONTINUE;
             }
@@ -1240,7 +1282,10 @@ static int tl_dce_core(TlState *st, TlOut *o, const char *b, long long n, long l
                     }
                     k = tl_dslot(st, b + i, c);
                     if (g_dh[k]) bad = 1;
-                    else { g_dh[k] = (int)i + 1; g_dg[k] = g; g_dlen[k] = c; }
+                    else {
+                        g_dh[k] = (int)i + 1; g_dg[k] = g; g_dlen[k] = c;
+                        if (!g_dce_has_vreg && tl_is_vreg(b + i, c)) g_dce_has_vreg = 1;
+                    }
                     if ((c == 6 && __tape_mem_cmp(b + i, "_start", 6L) == 0) ||
                         (c >= 8 && __tape_mem_cmp(b + i, "__init_u", 8L) == 0)) tl_dlive(g);
                 }
@@ -1256,10 +1301,16 @@ static int tl_dce_core(TlState *st, TlOut *o, const char *b, long long n, long l
         g_dat[g + 1] = (int)n;
         for (k = 0; k < g_dnu; k++) {
             int idx = g_dum[k];
-            int hs = tl_dslot(st, st->pool + st->ents[idx * 3 + 1], st->ents[idx * 3 + 2]);
-            if (g_dh[hs] == 0) g_dh[hs] = -(k + 1);
+            int ulen = st->ents[idx * 3 + 2];
+            const char *ustr = st->pool + st->ents[idx * 3 + 1];
+            int hs = tl_dslot(st, ustr, ulen);
+            if (g_dh[hs] == 0) {
+                g_dh[hs] = -(k + 1);
+                if (!g_dce_has_vreg && tl_is_vreg(ustr, ulen)) g_dce_has_vreg = 1;
+            }
         }
         phase = 1; i = 0; g = 0;
+        if (sc) sc[12] = g_dce_has_vreg;
         if (sc && n - start_i >= 524288LL) {
             sc[0] = 1; sc[1] = 0; sc[2] = 0; sc[3] = ng;
             sc[9] = g_dsp; sc[10] = g_dnu; sc[11] = g_dmask;
