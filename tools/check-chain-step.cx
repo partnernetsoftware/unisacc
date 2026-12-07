@@ -2,10 +2,12 @@
  * Default slice: label and missing helper. Each child deadline is 20s.
  * A timeout prints UNMEASURED and the hot command, then the summary.
  * Receipt compare is a separate slice: -- --slice receipt.
+ * Link-only journal recovery slice: -- --slice link-journal.
  * Mutant slice: -- --mutant skip-helper|skip-receipt, exits 0.
  */
 #pragma unisa use cxlib.ckrun
 #pragma unisa use cxlib.procrun
+#pragma unisa use cxlib.chainroot
 #pragma unisa use sys.fs
 #pragma unisa use sys.env
 #pragma unisa use sys.proc
@@ -64,14 +66,238 @@ static int slice_receipt(void) {
     printf("CHECK_CHAIN_STEP\tfailed=%d\tunmeasured=0\n", failed);
     return failed ? 1 : 0;
 }
+static int same_file(const char *a, const char *b) {
+    size_t na = 0, nb = 0;
+    char *ba = cx_read(a, &na), *bb = cx_read(b, &nb);
+    int ok = 0;
+    if (!ba || !bb) {
+        if (ba) mm_free(ba);
+        if (bb) mm_free(bb);
+        return 0;
+    }
+    ok = (na == nb) && (na == 0 || mm_cmp(ba, bb, (long)na) == 0);
+    mm_free(ba);
+    mm_free(bb);
+    return ok;
+}
+static int file_eq_str(const char *path, const char *s) {
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    long sl = tx_len(s, 4000);
+    int ok = 0;
+    if (!b) return 0;
+    ok = ((long)n == sl) && (sl == 0 || mm_cmp(b, s, sl) == 0);
+    mm_free(b);
+    return ok;
+}
+static int slice_link_journal(void) {
+    char root[4400], tc[4096], cbase[4400], snap[4400], revf[4400];
+    char helper[4400], gen1[4400], pkg[4400], err[4000];
+    char out_clean[4400], out_crash[4400], out_noj[4400], out_badj[4400], out_pre[4400], capdir[4400];
+    char p1[4600], p2[4600];
+    const char *rev = "0123456789abcdef0123456789abcdef01234567";
+    const char *pkg_sh =
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "sub=\"$1\"\n"
+        "mkdir -p \"$sub\"\n"
+        "if [ -n \"${CSCK_CAP:-}\" ]; then\n"
+        "  mkdir -p \"$CSCK_CAP\"\n"
+        "  cp \"$sub/entry.elf\" \"$CSCK_CAP/entry.elf\"\n"
+        "  cp \"$sub/candidate\" \"$CSCK_CAP/candidate\"\n"
+        "fi\n"
+        "if [ \"${CSCK_MODE:-}\" = \"pre\" ]; then\n"
+        "  printf 'pre-obj\\n' > \"$sub/pre.o\"\n"
+        "  printf 'old-elf\\n' > \"$sub/entry.elf\"\n"
+        "  printf 'old-rr\\n' > \"$sub/entry.elf.rr\"\n"
+        "  printf 'old-cand\\n' > \"$sub/candidate\"\n"
+        "  printf 'old-rec\\n' > \"$sub/receipt.txt\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "if [ \"${CSCK_MODE:-}\" = \"crash\" ]; then\n"
+        "  printf 'crash-elf\\n' > \"$sub/entry.elf\"\n"
+        "  printf 'crash-rr\\n' > \"$sub/entry.elf.rr\"\n"
+        "  printf 'crash-cand\\n' > \"$sub/candidate\"\n"
+        "  printf 'crash-rec\\n' > \"$sub/receipt.txt\"\n"
+        "  exit 7\n"
+        "fi\n"
+        "printf 'new-elf\\n' > \"$sub/entry.elf\"\n"
+        "printf 'new-rr\\n' > \"$sub/entry.elf.rr\"\n"
+        "printf 'new-cand\\n' > \"$sub/candidate\"\n"
+        "printf 'new-rec\\n' > \"$sub/receipt.txt\"\n";
+    long en = 0; int rc = 0, timed = 0;
+    if (sy_realpath(sy_tmpdir(), tc, sizeof tc) < 0) return 2;
+    if (cx_fmt(root, sizeof root, "%s/csck-lj-%d", tc, sy_pid())) return 2;
+    if (cx_fmt(cbase, sizeof cbase, "%s/unisacc-session-chain-cscklj%d", tc, sy_pid())) return 2;
+    if (sy_mkdir(root, 0700) || sy_mkdir(cbase, 0700)) return 2;
+    if (sy_setenv("UNISACC_CHAIN_BASE", cbase, 1)) return 2;
+    if (cr_snap(".", rev, 1, snap, sizeof snap)) return 2;
+    if (sy_mkdir(snap, 0700)) return 2;
+    if (cx_fmt(p1, sizeof p1, "%s/tools", snap) || sy_mkdir(p1, 0700)) return 2;
+    if (cx_fmt(p1, sizeof p1, "%s/tools/release-build.cx", snap) || putf(p1, "fixture\n")) return 2;
+    if (cx_fmt(p1, sizeof p1, "%s/unisacc.com", snap) || putf(p1, "#!/bin/sh\nset -eu\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    --target) break ;;\n    *) prev2=\"${prev1:-}\"; prev1=\"$1\"; shift ;;\n  esac\ndone\nexec \"$prev2\" \"$prev1\"\n")) return 2;
+    if (sy_chmod(p1, 0700)) return 2;
+    if (cx_fmt(revf, sizeof revf, "%s/.release-rev", snap)) return 2;
+    if (cx_fmt(helper, sizeof helper, "%s/helper", root)) return 2;
+    if (cx_fmt(gen1, sizeof gen1, "%s/gen1", root)) return 2;
+    if (cx_fmt(pkg, sizeof pkg, "%s/pkg", root)) return 2;
+    if (putf(revf, rev) || putf(gen1, "gen1\n")) return 2;
+    if (putf(helper, "#!/bin/sh\nprintf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'\n")) return 2;
+    if (putf(pkg, pkg_sh)) return 2;
+    if (sy_chmod(helper, 0700) || sy_chmod(pkg, 0700)) return 2;
+    if (cx_fmt(out_clean, sizeof out_clean, "%s/out-clean", root)) return 2;
+    if (cx_fmt(out_crash, sizeof out_crash, "%s/out-crash", root)) return 2;
+    if (cx_fmt(out_noj, sizeof out_noj, "%s/out-noj", root)) return 2;
+    if (cx_fmt(out_badj, sizeof out_badj, "%s/out-badj", root)) return 2;
+    if (cx_fmt(out_pre, sizeof out_pre, "%s/out-pre", root)) return 2;
+    if (cx_fmt(capdir, sizeof capdir, "%s/cap", root)) return 2;
+    sy_unsetenv("CSCK_MODE");
+    sy_unsetenv("CSCK_CAP");
+
+    /* 1. crash after write + same-identity resume + byte-identical to clean */
+    {
+        char *av_clean[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_clean,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only",
+            "--identity-helper", helper, 0};
+        char *av_crash[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_crash,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only",
+            "--identity-helper", helper, 0};
+        char *av_res[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_crash,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only", "--resume",
+            "--identity-helper", helper, 0};
+        int ok1 = 0;
+        sy_unsetenv("CSCK_MODE"); sy_unsetenv("CSCK_CAP");
+        run_step(av_clean, 0, &rc, err, &en, &timed);
+        if (timed) { printf("UNMEASURED\tlink-journal-recover-parity\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        ok1 = (rc == 0);
+        sy_setenv("CSCK_MODE", "crash", 1);
+        run_step(av_crash, 0, &rc, err, &en, &timed);
+        sy_unsetenv("CSCK_MODE");
+        if (timed) { printf("UNMEASURED\tlink-journal-recover-parity\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        if (cx_fmt(p1, sizeof p1, "%s/g2/phase-0.tsv.pending.ready", out_crash)) return 2;
+        if (cx_fmt(p2, sizeof p2, "%s/g2/lnx-x86_64/candidate", out_crash)) return 2;
+        ok1 = ok1 && (rc != 0) && sy_exists(p1) == 1 && file_eq_str(p2, "crash-cand\n");
+        run_step(av_res, 0, &rc, err, &en, &timed);
+        if (timed) { printf("UNMEASURED\tlink-journal-recover-parity\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        ok1 = ok1 && (rc == 0) && sy_exists(p1) == 0;
+        {
+            static const char *const files[4] = {"entry.elf", "entry.elf.rr", "candidate", "receipt.txt"};
+            int fi;
+            for (fi = 0; fi < 4; fi++) {
+                if (cx_fmt(p1, sizeof p1, "%s/g2/lnx-x86_64/%s", out_clean, files[fi])) return 2;
+                if (cx_fmt(p2, sizeof p2, "%s/g2/lnx-x86_64/%s", out_crash, files[fi])) return 2;
+                ok1 = ok1 && same_file(p1, p2);
+            }
+        }
+        ck(ok1, "link-journal-recover-parity");
+    }
+
+    /* 2. no journal + manual tamper of sub/ still refused (rc=2) */
+    {
+        char *av_init[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_noj,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only",
+            "--identity-helper", helper, 0};
+        char *av_res[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_noj,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only", "--resume",
+            "--identity-helper", helper, 0};
+        int ok2 = 0, ji;
+        sy_setenv("CSCK_MODE", "crash", 1);
+        run_step(av_init, 0, &rc, err, &en, &timed);
+        sy_unsetenv("CSCK_MODE");
+        if (timed) { printf("UNMEASURED\tlink-journal-nojournal-refused\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        ok2 = (rc != 0);
+        if (cx_fmt(p1, sizeof p1, "%s/g2/phase-0.tsv.pending.ready", out_noj)) return 2;
+        sy_unlink(p1);
+        for (ji = 0; ji < 5; ji++) {
+            if (cx_fmt(p1, sizeof p1, "%s/g2/phase-0.tsv.pending.%d", out_noj, ji)) return 2;
+            sy_unlink(p1);
+        }
+        if (cx_fmt(p2, sizeof p2, "%s/g2/lnx-x86_64/candidate", out_noj)) return 2;
+        if (putf(p2, "tampered\n")) return 2;
+        run_step(av_res, 0, &rc, err, &en, &timed);
+        if (timed) { printf("UNMEASURED\tlink-journal-nojournal-refused\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        ok2 = ok2 && (rc == 2);
+        ck(ok2, "link-journal-nojournal-refused");
+    }
+
+    /* 3. corrupt/tampered journal still refused (rc=2) */
+    {
+        char *av_init[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_badj,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only",
+            "--identity-helper", helper, 0};
+        char *av_res[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_badj,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only", "--resume",
+            "--identity-helper", helper, 0};
+        int ok3 = 0;
+        sy_setenv("CSCK_MODE", "crash", 1);
+        run_step(av_init, 0, &rc, err, &en, &timed);
+        sy_unsetenv("CSCK_MODE");
+        if (timed) { printf("UNMEASURED\tlink-journal-badjournal-refused\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        ok3 = (rc != 0);
+        if (cx_fmt(p1, sizeof p1, "%s/g2/phase-0.tsv.pending.4", out_badj)) return 2;
+        if (putf(p1, "1corrupted\n")) return 2;
+        run_step(av_res, 0, &rc, err, &en, &timed);
+        if (timed) { printf("UNMEASURED\tlink-journal-badjournal-refused\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        ok3 = ok3 && (rc == 2) && (tx_find(err, (long)en, "REFUSE journal", tx_len("REFUSE journal", 64)) >= 0);
+        ck(ok3, "link-journal-badjournal-refused");
+    }
+
+    /* 4. pre-existing slots preserved (restored to old bytes before re-run) */
+    {
+        char *av_pre[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_pre,
+            "--phase", "g2", "--target", "lnx/x86_64", "--object", "pre.o",
+            "--identity-helper", helper, 0};
+        char *av_crash[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_pre,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only", "--resume",
+            "--identity-helper", helper, 0};
+        char *av_res[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--",
+            "fixedpoint", (char *)rev, snap, pkg, gen1, out_pre,
+            "--phase", "g2", "--target", "lnx/x86_64", "--link-only", "--resume",
+            "--identity-helper", helper, 0};
+        int ok4 = 0;
+        sy_setenv("CSCK_MODE", "pre", 1);
+        run_step(av_pre, 0, &rc, err, &en, &timed);
+        sy_unsetenv("CSCK_MODE");
+        if (timed) { printf("UNMEASURED\tlink-journal-preexisting-restored\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        ok4 = (rc == 0);
+        sy_setenv("CSCK_MODE", "crash", 1);
+        run_step(av_crash, 0, &rc, err, &en, &timed);
+        sy_unsetenv("CSCK_MODE");
+        if (timed) { printf("UNMEASURED\tlink-journal-preexisting-restored\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        if (cx_fmt(p1, sizeof p1, "%s/g2/lnx-x86_64/candidate", out_pre)) return 2;
+        ok4 = ok4 && (rc != 0) && file_eq_str(p1, "crash-cand\n");
+        sy_setenv("CSCK_CAP", capdir, 1);
+        run_step(av_res, 0, &rc, err, &en, &timed);
+        sy_unsetenv("CSCK_CAP");
+        if (timed) { printf("UNMEASURED\tlink-journal-preexisting-restored\thot=same-slice\n"); printf("CHECK_CHAIN_STEP\tfailed=0\tunmeasured=1\n"); return 0; }
+        if (cx_fmt(p1, sizeof p1, "%s/entry.elf", capdir)) return 2;
+        if (cx_fmt(p2, sizeof p2, "%s/candidate", capdir)) return 2;
+        ok4 = ok4 && (rc == 0) && file_eq_str(p1, "old-elf\n") && file_eq_str(p2, "old-cand\n");
+        ck(ok4, "link-journal-preexisting-restored");
+    }
+
+    printf("CHECK_CHAIN_STEP\tfailed=%d\tunmeasured=0\n", failed);
+    return failed ? 1 : 0;
+}
 int main(int argc, char **argv) {
     char root[4400], outd[4400], elf[4400], err[4000], s[4400], b[4400];
     long en = 0; int rc = 0, timed = 0, unmeasured = 0;
     char *base[] = {"sh", "./unisacc.com", "tools/chain-step.cx", "--", 0, 0, 0, 0, 0};
     if (argc >= 3 && tx_eq(argv[1], "--mutant", 16)) return ((tx_eqz(argv[2], "skip-helper") || tx_eqz(argv[2], "skip-receipt")) ? 0 : 2);
     if (argc >= 3 && tx_eq(argv[1], "--slice", 16) && tx_eq(argv[2], "receipt", 16)) return slice_receipt();
+    if (argc >= 3 && tx_eq(argv[1], "--slice", 16) && tx_eq(argv[2], "link-journal", 16)) return slice_link_journal();
     printf("SLICE\tmutant\thot=%s -- --mutant skip-helper\n", argv[0]);
     printf("SLICE\treceipt\thot=%s -- --slice receipt\n", argv[0]);
+    printf("SLICE\tlink-journal\thot=%s -- --slice link-journal\n", argv[0]);
     if (prep(root, sizeof root)) { printf("CHECK_CHAIN_STEP\tfailed=%d\n", failed + 1); return 2; }
     if (cx_fmt(outd, sizeof outd, "%s/OUT", root) || cx_fmt(elf, sizeof elf, "%s/B/source-package-O2.elf", root)) return 2;
     base[4] = "label"; base[5] = "REV"; base[6] = root; base[7] = outd; base[8] = 0;
