@@ -50,10 +50,11 @@ static int has_line(const char *o, const char *a, const char *b) {   /* a line h
 
 int main(int argc, char **argv) {
     char root[1024], fx[200], c[3000], before[2000]; const char *s, *add; int rc;
-    if (argc != 2) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc\n"); return 2; }
+    if (argc != 2) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive\n"); return 2; }
     s = argv[1];
     if (!strcmp(s, "pass")) add = "/* zz */";
     else if (!strcmp(s, "trunc")) add = "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }";
+    else if (!strcmp(s, "derive")) add = "/* derive fixture */";
     else { fprintf(stderr, "unknown scenario %s\n", s); return 2; }
     if (!getcwd(root, sizeof root)) return 2;
     F(fx, sizeof fx, "/tmp/pcpre-fx-%s", s);
@@ -69,14 +70,29 @@ int main(int argc, char **argv) {
                    " && printf '%%s\\n' '%s' >> tools/flowrun.cx",
       fx, fx, root, fx, root, root, fx, fx, root, root, add);
     if (ovf || run(c, 0) != 0) { ck(0, s, "fixture"); goto done; }
+    if (!strcmp(s, "derive")) {
+        int setup = run("printf '%s\\n' '# Precheck' '[Readme](README.md)' > precheck-doc.md && "
+                        "printf '%s\\n' '# precheck table' 'input\tvalue' > build/precheck-new.tsv", fx);
+        ck(setup == 0, s, "inputs");
+        if (setup) goto done;
+    }
     if (run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; git diff --cached --name-only; sha256sum .git/index", fx) != 0) { ck(0, s, "index-before"); goto done; }
     F(before, sizeof before, "%s", out);
-    rc = run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck tools/flowrun.cx", fx);
+    rc = run(!strcmp(s, "derive")
+             ? "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck precheck-doc.md build/precheck-new.tsv"
+             : "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck tools/flowrun.cx", fx);
     if (!strcmp(s, "pass")) {
         ck(rc == 0 && strstr(out, "PRECHECK_SUMMARY blocked=0 ") != 0, s, "summary-blocked-0");
         ck(strstr(out, "verdict=BLOCKED") == 0 && strstr(out, "PRECHECK gate=ratchets verdict=PASS") != 0, s, "all-pass");
+    } else if (!strcmp(s, "derive")) {
+        ck(rc == 1 && has_line(out, "PRECHECK gate=derive", "verdict=BLOCKED"), s, "derive-blocked");
+        ck(strstr(out, "PRECHECK_FIX\tderive\tsh ./unisacc.com tools/derive.cx -- --write --only doc-links\n") != 0,
+           s, "doc-links-same-as-commit");
+        ck(strstr(out, "PRECHECK_FIX\tderive\tsh ./unisacc.com tools/derive.cx -- --write --only table-index\n") != 0,
+           s, "new-table-requires-index");
     } else {
         ck(rc == 1 && has_line(out, "verdict=BLOCKED", "cxtrunc"), s, "cxtrunc-blocked");
+        ck(strstr(out, "PRECHECK_FIX\tratchets\tcat -- '") != 0, s, "ratchet-log-command");
         ck(strstr(out, "PRECHECK_SUMMARY blocked=0 ") == 0 && strstr(out, "PRECHECK_SUMMARY blocked=") != 0, s, "summary-blocked");
     }
     ck(strstr(out, "total_ms=") != 0 && strstr(out, "slowest=") != 0, s, "summary-fields");

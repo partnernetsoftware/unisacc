@@ -3819,6 +3819,13 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
                 sy_eprintf("precommit: BLOCKED derived-table-check-failed name=%s status=%s (run: sh ./unisacc.com tools/derive.cx -- --write --only %s)\n",
                     names[i], saw ? st : "MISSING", names[i]);
             }
+            if (pc_preview_ledgers) {
+                if (saw && tx_eqz(st, "DRIFT") && nowr[i])
+                    sy_eprintf("PRECHECK_FIX\tderive\tsh ./unisacc.com tools/derive.cx -- --check --only %s\n", names[i]);
+                else
+                    sy_eprintf("PRECHECK_FIX\tderive\tsh ./unisacc.com tools/derive.cx -- --write --only %s\n",
+                               tx_eqz(names[i], "layer-api") ? "layer-api,iface-hash" : names[i]);
+            }
             {
                 char dd[200];
                 (void)cx_fmt(dd, sizeof dd, "status=%s outputs=%s", saw ? st : "MISSING", outs[i]);
@@ -3938,6 +3945,15 @@ static int flow_route(void) {
     return code;
 }
 
+static void pc_precheck_log_fix(const char *gate, const char *log) {
+    sy_printf("PRECHECK_FIX\t%s\tcat -- '", gate);
+    for (const char *p = log; *p; p++) {
+        if (*p == '\'') sy_printf("'\\''");
+        else sy_printf("%c", *p);
+    }
+    sy_printf("'\n");
+}
+
 /* -- --precheck PATH...(plans/devsvc.md 6 P6):把给定工作树路径放进一份私有临时索引(HEAD 树加这些路径),
  * 以 UNISACC_PRECOMMIT_SERIAL=1 重新跑本文件的无参门(同一份判定代码,不另抄),门的 COMMIT_PHASE 与 stderr
  * 追加进同一份日志,按出现顺序把 BLOCKED/REFUSE 行归到最近一道门。真索引不读不写;不缓存:每次实跑。
@@ -3957,7 +3973,7 @@ static int precheck(int argc, char **argv) {
         "O=$(git rev-parse --path-format=absolute --git-path objects 2>>\"$L\") && mkdir \"$D/objects\" || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
         "export GIT_INDEX_FILE=\"$D/index\" GIT_OBJECT_DIRECTORY=\"$D/objects\" "
         "GIT_ALTERNATE_OBJECT_DIRECTORIES=\"$O${GIT_ALTERNATE_OBJECT_DIRECTORIES:+:$GIT_ALTERNATE_OBJECT_DIRECTORIES}\"; "
-        "git read-tree HEAD >>\"$L\" 2>&1 && git add -A -- \"$@\" >>\"$L\" 2>&1 || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
+        "git read-tree HEAD >>\"$L\" 2>&1 && git --literal-pathspecs add -A -- \"$@\" >>\"$L\" 2>&1 || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
         "UNISACC_PRECOMMIT_SERIAL=1 UNISACC_COMMIT_PHASE_LOG=\"$L\" timeout -k 2 %d"
         " sh ./unisacc.com tools/precommit.cx -- --preview-ledgers >>\"$L\" 2>&1; echo PRECHECK_RC=$? >>\"$L\"", (int)(cl_batch_budget_ms() / 1000))) return 2;
     if (sy_mkdtemp(temp, "precheck-objects-", scratch, sizeof scratch)) return 2;
@@ -4004,9 +4020,29 @@ static int precheck(int argc, char **argv) {
         int bl = gblk[i] || !gend[i];
         sy_printf("PRECHECK gate=%s verdict=%s ms=%ld reason=%s\n", gname[i], bl ? "BLOCKED" : "PASS", gms[i],
                   gblk[i] ? greason[i] : (!gend[i] ? "not-finished" : "-"));
+        if (bl) {
+            const char *p = b;
+            int fixes = 0;
+            while ((p = strstr(p, "PRECHECK_FIX\t")) != 0) {
+                const char *e = strchr(p, '\n');
+                if (!e) break;
+                long gn = strlen(gname[i]);
+                if ((p == b || p[-1] == '\n') && e - p > 13 + gn &&
+                    tx_same(p + 13, gn, gname[i], gn) && p[13 + gn] == '\t') {
+                    sy_printf("%.*s\n", (int)(e - p), p);
+                    fixes++;
+                }
+                p = e + 1;
+            }
+            if (!fixes) pc_precheck_log_fix(gname[i], log);
+        }
         blocked += bl; if (gms[i] > slow_ms) { slow_ms = gms[i]; mm_copy(slow, sizeof slow, gname[i], 32); }
     }
-    if (rc > 0 && !timed && !blocked) { sy_printf("PRECHECK gate=other verdict=BLOCKED ms=0 reason=precommit_rc=%d_see_%s\n", rc, log); blocked++; }
+    if (rc > 0 && !timed && !blocked) {
+        sy_printf("PRECHECK gate=other verdict=BLOCKED ms=0 reason=precommit_rc=%d_see_%s\n", rc, log);
+        pc_precheck_log_fix("other", log);
+        blocked++;
+    }
     if (timed) {
         sy_printf("PRECHECK_TIMEOUT deadline_s=%d evaluated=", (int)(cl_batch_budget_ms() / 1000));
         for (i = 0; i < ng; i++) if (gend[i]) sy_printf("%s,", gname[i]);
