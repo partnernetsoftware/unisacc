@@ -147,6 +147,115 @@ int main(void) {
     ck(strstr(out1, "11-version-slot\tPASS\tVERSION_SLOT OK version=9.9.9") != 0,
        "rev-mode-populates-tver-on-main");
 
+    /* (10) ri_freeze_content_equal: positive (freeze.tsv + candidate commit col only) & 4 negatives */
+    {
+        char fd[256], fdir[320];
+        cx_fmt(fdir, sizeof fdir, "%s/frepo", dir);
+        cx_fmt(cmd, sizeof cmd,
+            "set -e; mkdir -p '%s/build' '%s/release' '%s/src'; cd '%s'; "
+            "git init -q -b main; git config user.email t@t; git config user.name t; "
+            "printf 'int a;\\n' > src/a.c; "
+            "printf 'repo\\ttag\\tcommit\\tversion\\np/u\\tv0.2.19\\t1111111111111111111111111111111111111111\\t0.2.19\\n' > release/candidate.tsv; "
+            "git add . && git commit -q -m merge; git rev-parse HEAD > '%s/f_merge'; "
+            "printf '0.2.19-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n' > build/freeze.tsv; "
+            "printf 'repo\\ttag\\tcommit\\tversion\\np/u\\tv0.2.19\\t2222222222222222222222222222222222222222\\t0.2.19\\n' > release/candidate.tsv; "
+            "git add . && git commit -q -m freeze-ok; git rev-parse HEAD > '%s/f_ok'; "
+            "printf 'int b;\\n' > src/a.c; git add . && git commit -q -m prod-edit; git rev-parse HEAD > '%s/f_prod'; "
+            "git checkout -q $(cat '%s/f_merge'); "
+            "printf 'repo\\ttag\\tcommit\\tversion\\np/u\\tv0.2.19\\t2222222222222222222222222222222222222222\\t0.2.20\\n' > release/candidate.tsv; "
+            "git add . && git commit -q -m ver-edit; git rev-parse HEAD > '%s/f_ver'; "
+            "git checkout -q $(cat '%s/f_merge'); "
+            "printf 'repo\\ttag\\tcommit\\tversion\\np/u\\tv0.2.19\\t2222222222222222222222222222222222222222\\t0.2.19\\np/u\\tv0.2.18\\t3333333333333333333333333333333333333333\\t0.2.18\\n' > release/candidate.tsv; "
+            "git add . && git commit -q -m row2-edit; git rev-parse HEAD > '%s/f_row2'",
+            fdir, fdir, fdir, fdir, dir, dir, dir, dir, dir, dir, dir);
+        ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
+        char fm[64], fok[64], fprod[64], fver[64], frow2[64];
+        const char *fnames[5] = {"f_merge", "f_ok", "f_prod", "f_ver", "f_row2"};
+        char *fdest[5] = {fm, fok, fprod, fver, frow2};
+        for (int fi = 0; fi < 5; fi++) {
+            cx_fmt(p, sizeof p, "%s/%s", dir, fnames[fi]);
+            rb = cx_read(p, &rn); if (!rb) return 2;
+            while (rn > 0 && (rb[rn - 1] == '\n' || rb[rn - 1] == '\r')) rn--;
+            cx_fmt(fdest[fi], 64, "%.*s", (int)rn, rb); free(rb);
+        }
+        ck(ri_freeze_content_equal(fdir, fm, fok, fd, sizeof fd) == 0 && strstr(fd, fm) && strstr(fd, fok) && strstr(fd, "files=build/freeze.tsv,release/candidate.tsv"), "freeze-content-equal-positive");
+        ck(ri_freeze_content_equal(fdir, fm, fprod, fd, sizeof fd) != 0 && strstr(fd, "offending-path=src/a.c"), "freeze-content-equal-prod-neg");
+        ck(ri_freeze_content_equal(fdir, fm, fver, fd, sizeof fd) != 0 && strstr(fd, "non-commit-diff"), "freeze-content-equal-ver-neg");
+        ck(ri_freeze_content_equal(fdir, fm, frow2, fd, sizeof fd) != 0 && strstr(fd, "non-commit-diff"), "freeze-content-equal-row2-neg");
+        ck(ri_freeze_content_equal(fdir, fver, fok, fd, sizeof fd) != 0 && strstr(fd, "not-ancestor"), "freeze-content-equal-not-ancestor-neg");
+
+        /* Additional tightened negatives: delete freeze.tsv, +x mode 100755, non-40-hex commit */
+        cx_fmt(cmd, sizeof cmd,
+            "set -e; cd '%s'; "
+            "git checkout -q '%s'; git rm -q build/freeze.tsv && git commit -q -m del-frz; git rev-parse HEAD > '%s/f_del'; "
+            "git checkout -q '%s'; chmod +x build/freeze.tsv && git add build/freeze.tsv && git commit -q -m exec-frz; git rev-parse HEAD > '%s/f_exec'; "
+            "git checkout -q '%s'; printf 'repo\\ttag\\tcommit\\tversion\\np/u\\tv0.2.19\\tnot-a-40-hex-sha\\t0.2.19\\n' > release/candidate.tsv; "
+            "git add release/candidate.tsv && git commit -q -m bad-hex; git rev-parse HEAD > '%s/f_badhex'",
+            fdir, fok, dir, fok, dir, fm, dir);
+        ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
+        char fdel[64], fexec[64], fbadhex[64];
+        const char *en[3] = {"f_del", "f_exec", "f_badhex"};
+        char *ed[3] = {fdel, fexec, fbadhex};
+        for (int fi = 0; fi < 3; fi++) {
+            cx_fmt(p, sizeof p, "%s/%s", dir, en[fi]);
+            rb = cx_read(p, &rn); if (!rb) return 2;
+            while (rn > 0 && (rb[rn - 1] == '\n' || rb[rn - 1] == '\r')) rn--;
+            cx_fmt(ed[fi], 64, "%.*s", (int)rn, rb); free(rb);
+        }
+        ck(ri_freeze_content_equal(fdir, fok, fdel, fd, sizeof fd) != 0 && strstr(fd, "status=D"), "freeze-content-equal-del-neg");
+        ck(ri_freeze_content_equal(fdir, fok, fexec, fd, sizeof fd) != 0 && strstr(fd, "100755"), "freeze-content-equal-exec-mode-neg");
+        ck(ri_freeze_content_equal(fdir, fm, fbadhex, fd, sizeof fd) != 0 && strstr(fd, "non-commit-diff"), "freeze-content-equal-badhex-neg");
+
+        /* freeze.tsv row-level negatives: otherrow (modify existing row), addrow (wrong col0), addarb (arbitrary text) */
+        cx_fmt(cmd, sizeof cmd,
+            "set -e; cd '%s'; "
+            "git checkout -q '%s'; printf '0.2.18-OLD\\tbase\\towner\\t9999999999\\tsrc\\n' > build/freeze.tsv; git add build/freeze.tsv && git commit -q -m otherrow; git rev-parse HEAD > '%s/f_otherrow'; "
+            "git checkout -q '%s'; printf '0.2.19-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n0.2.18-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n' > build/freeze.tsv; git add build/freeze.tsv && git commit -q -m addrow; git rev-parse HEAD > '%s/f_addrow'; "
+            "git checkout -q '%s'; printf '0.2.19-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\narbitrary text\\n' > build/freeze.tsv; git add build/freeze.tsv && git commit -q -m addarb; git rev-parse HEAD > '%s/f_addarb'",
+            fdir, fok, dir, fok, dir, fok, dir);
+        ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
+        char fother[64], faddrow[64], faddarb[64];
+        const char *rn3[3] = {"f_otherrow", "f_addrow", "f_addarb"};
+        char *rd3[3] = {fother, faddrow, faddarb};
+        for (int fi = 0; fi < 3; fi++) {
+            cx_fmt(p, sizeof p, "%s/%s", dir, rn3[fi]);
+            rb = cx_read(p, &rn); if (!rb) return 2;
+            while (rn > 0 && (rb[rn - 1] == '\n' || rb[rn - 1] == '\r')) rn--;
+            cx_fmt(rd3[fi], 64, "%.*s", (int)rn, rb); free(rb);
+        }
+        ck(ri_freeze_content_equal(fdir, fok, fother, fd, sizeof fd) != 0 && strstr(fd, "invalid-freeze-row"), "freeze-otherrow-neg");
+        ck(ri_freeze_content_equal(fdir, fok, faddrow, fd, sizeof fd) != 0 && strstr(fd, "invalid-freeze-row"), "freeze-addrow-neg");
+        ck(ri_freeze_content_equal(fdir, fok, faddarb, fd, sizeof fd) != 0 && strstr(fd, "invalid-freeze-row"), "freeze-addarb-neg");
+
+        /* Status-M positive (only append this version's row, candidate.tsv unchanged -> ls-tree path)
+         * and old-prefix mutation negative (2-row old table, same-len 1-byte mutation in old row + valid append). */
+        cx_fmt(cmd, sizeof cmd,
+            "set -e; cd '%s'; "
+            "git checkout -q '%s'; mkdir -p build; "
+            "printf '0.2.17-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n0.2.18-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n' > build/freeze.tsv; "
+            "git add build/freeze.tsv && git commit -q -m two-old; git rev-parse HEAD > '%s/f_twoold'; "
+            "printf '0.2.17-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n0.2.18-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n0.2.19-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n' > build/freeze.tsv; "
+            "git add build/freeze.tsv && git commit -q -m m-append-ok; git rev-parse HEAD > '%s/f_m_ok'; "
+            "git checkout -q $(cat '%s/f_twoold'); "
+            "printf '0.2.16-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n0.2.18-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n0.2.19-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n' > build/freeze.tsv; "
+            "git add build/freeze.tsv && git commit -q -m m-oldmut; git rev-parse HEAD > '%s/f_m_oldmut'",
+            fdir, fm, dir, dir, dir, dir);
+        ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
+        char ftwo[64], fmok[64], fmoldmut[64];
+        const char *mn3[3] = {"f_twoold", "f_m_ok", "f_m_oldmut"};
+        char *md3[3] = {ftwo, fmok, fmoldmut};
+        for (int fi = 0; fi < 3; fi++) {
+            cx_fmt(p, sizeof p, "%s/%s", dir, mn3[fi]);
+            rb = cx_read(p, &rn); if (!rb) return 2;
+            while (rn > 0 && (rb[rn - 1] == '\n' || rb[rn - 1] == '\r')) rn--;
+            cx_fmt(md3[fi], 64, "%.*s", (int)rn, rb); free(rb);
+        }
+        ck(ri_freeze_content_equal(fdir, ftwo, fmok, fd, sizeof fd) == 0 && strstr(fd, ftwo) && strstr(fd, fmok) && strstr(fd, "files=build/freeze.tsv"), "freeze-status-m-positive");
+        ck(ri_freeze_content_equal(fdir, ftwo, fmoldmut, fd, sizeof fd) != 0 && strstr(fd, "invalid-freeze-row"), "freeze-old-prefix-mutate-neg");
+        cx_fmt(cmd, sizeof cmd, "rm -rf '%s/.git'", fdir);
+        ckk_sh_t("inv", cmd, norm1, (long)sizeof norm1, 30);
+    }
+
     cx_fmt(cmd, sizeof cmd, "rm -rf '%s/repo/.git' '%s/wt_main/.git'", dir, dir);
     ckk_sh_t("inv", cmd, norm1, (long)sizeof norm1, 30);
     cx_rmtree(dir);
