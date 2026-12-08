@@ -50,14 +50,23 @@ static int has_line(const char *o, const char *a, const char *b) {   /* a line h
 
 int main(int argc, char **argv) {
     char root[1024], fx[200], archive[240], c[3000], before[2000]; const char *s, *add; int rc;
-    if (argc != 2) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive|archive|archive-trunc\n"); return 2; }
+    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive|archive|archive-trunc|deliver|deliver-blocked|deliver-stale [NATIVE_DEVSVC]\n"); return 2; }
     s = argv[1];
+    int stale_only = !strcmp(s, "deliver-stale"), blocked = !strcmp(s, "deliver-blocked");
+    int deliver = !strcmp(s, "deliver") || stale_only || blocked;
+    if (deliver != (argc == 3) || (deliver && argv[2][0] != '/')) return 2;
     if (!strcmp(s, "pass")) add = "/* zz */";
     else if (!strcmp(s, "trunc")) add = "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }";
     else if (!strcmp(s, "derive")) add = "/* derive fixture */";
-    else if (!strcmp(s, "archive") || !strcmp(s, "archive-trunc")) add = "/* original checkout */";
+    else if (!strcmp(s, "archive") || !strcmp(s, "archive-trunc") || deliver) add = "/* original checkout */";
     else { fprintf(stderr, "unknown scenario %s\n", s); return 2; }
     if (!getcwd(root, sizeof root)) return 2;
+    const char *git_env[] = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", 0};
+    for (int i = 0; git_env[i]; i++) if (sy_unsetenv(git_env[i])) return 2;
+    char source_head[80];
+    if (run("git rev-parse --verify HEAD", root) || strlen(out) >= sizeof source_head) return 2;
+    F(source_head, sizeof source_head, "%s", out);
     F(fx, sizeof fx, "/tmp/pcpre-fx-%s", s);
     int archive_mode = !strcmp(s, "archive") || !strcmp(s, "archive-trunc");
     F(archive, sizeof archive, "%s-tree", fx);
@@ -66,13 +75,79 @@ int main(int argc, char **argv) {
         lfd = sy_open(lkp, 2 | 64, 0600);
         if (lfd >= 0) for (li = 0; li < 600; li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
     }
-    F(c, sizeof c, "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; rm -rf %s && mkdir -p %s && git -C %s archive HEAD | tar -x -C %s"
+    F(c, sizeof c, "set -eu; rm -rf %s; mkdir -p %s; git -C %s archive HEAD | tar -x -C %s"
                    " && cp %s/tools/precommit.cx %s/tools/ratchets.cx %s/tools/ && cd %s && UNISACC_LAUNCHER=%s/unisacc.com sh tools/std-bootstrap.sh >/dev/null && ln -s %s/unisacc.com unisacc.com"
+                   " && export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\""
                    " && git init -q --initial-branch=main && git add -A && sh ./unisacc.com tools/tool-index.cx -- --tables"
                    " && git add build/table-index.tsv && git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base"
                    " && printf '%%s\\n' '%s' >> tools/flowrun.cx",
       fx, fx, root, fx, root, root, fx, fx, root, root, add);
     if (ovf || run(c, 0) != 0) { ck(0, s, "fixture"); goto done; }
+    if (deliver) {
+        const char *wt = ".claude/worktrees/v99.0.1";
+        const char *selected = blocked ? "tools/flowrun.cx" : "fixture-edit.txt";
+        F(c, sizeof c,
+          "export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
+          "git config user.name pcp && git config user.email pcp@example.invalid && "
+          "printf 'old\\n' > fixture-delete && printf 'before\\n' > fixture-edit.txt && "
+          "git add fixture-delete fixture-edit.txt && git commit -qm base-files && "
+          "git worktree add -qb v99.0.1 '%s' HEAD && "
+          "ln -s '%s/unisacc.com' '%s/unisacc.com' && env -u GIT_DIR -u GIT_WORK_TREE git init --bare -q origin.git && "
+          "git remote add origin \"$PWD/origin.git\" && "
+          "printf 'tip-only\\n' > fixture-tip && git add fixture-tip && git commit -qm newer-tip && "
+          "git push -q origin HEAD:refs/heads/v99.0.1 && "
+          "env -u GIT_DIR -u GIT_WORK_TREE git -C '%s' status --porcelain >/dev/null && "
+          "printf '%%s\\n' '%s' >> '%s/%s' && "
+          "ln -s tools/flowrun.cx '%s/fixture-link' && rm '%s/fixture-delete' && "
+          "printf 'not delivered\\n' > '%s/fixture-foreign'",
+          wt, root, wt, wt, blocked ? "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }" :
+          "selected", wt, selected, wt, wt, wt);
+        if (ovf || run(c, fx)) { ck(0, s, "fixture-origin-ahead"); goto done; }
+        char work[512], invoke[3000];
+        F(work, sizeof work, "%s/%s", fx, wt);
+        F(invoke, sizeof invoke, "DEVSVC_OWNER=cc '%s'", argv[2]);
+        const char *index_state = "git rev-parse HEAD && sha256sum \"$(git rev-parse --git-path index)\"";
+        if (ovf || run(index_state, work)) { ck(0, s, "index-before"); goto done; }
+        F(before, sizeof before, "%s", out);
+        if (stale_only) {
+            if (run("printf 'tip-only\\n' > fixture-tip", work)) { ck(0, s, "stale-fixture"); goto done; }
+            F(c, sizeof c, "%s deliver --paths fixture-tip", invoke);
+            rc = run(c, work);
+            ck(rc == 1 && has_line(out, "reason=stale-path", "path=fixture-tip"), s, "stale-path-refused");
+            goto done;
+        }
+        F(c, sizeof c, "%s deliver --paths %s fixture-link fixture-delete --base origin/v99.0.1", invoke, selected);
+        rc = run(c, work);
+        if (blocked) {
+            ck(rc == 1 && has_line(out, "DELIVERY\trc=1", "precheck=blocked") &&
+               has_line(out, "verdict=BLOCKED", "cxtrunc"), s, "private-preview-blocks");
+            ck(!run("test -z \"$(git for-each-ref refs/deliver)\"", work), s, "blocked-delivery-has-no-ref");
+            ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+            goto done;
+        }
+        ck(rc == 0 && has_line(out, "DELIVERY\trc=0", "precheck=pass") &&
+           strstr(out, "PRECHECK_SUMMARY blocked=0 "), s, "preview-green-before-ref");
+        F(c, sizeof c,
+          "set -eu; set -- $(git for-each-ref --format='%%(objectname)' refs/deliver/v99.0.1/cc); [ \"$#\" = 1 ]; "
+          "[ \"$(git rev-parse \"$1^1\")\" = \"$(git rev-parse refs/remotes/origin/v99.0.1)\" ]; "
+          "[ \"$(git diff-tree --no-commit-id --name-only -r \"$1\")\" = \"$(printf 'fixture-delete\\nfixture-edit.txt\\nfixture-link\\n')\" ]; "
+          "[ \"$(git show \"$1:fixture-link\")\" = tools/flowrun.cx ]; "
+          "git ls-tree \"$1\" -- fixture-link | grep -q '^120000 blob '; "
+          "git show \"$1:fixture-edit.txt\" | grep -Fx selected; "
+          "git show -s --format=%%B \"$1\" | grep -Fx 'Precheck: blocked=0'");
+        ck(!ovf && !run(c, work), s, "only-selected-path-on-fetched-tip");
+        F(c, sizeof c, "%s deliver --paths fixture-tip", invoke);
+        rc = run(c, work);
+        ck(rc == 1 && has_line(out, "reason=stale-path", "path=fixture-tip"), s, "stale-path-refused");
+        F(c, sizeof c, "%s git add %s", invoke, selected);
+        ck(run(c, work) == 1 && strstr(out, "reason=version-shared-index"), s, "add-refused");
+        F(c, sizeof c, "DEVSVC_ALLOW_DANGEROUS=1 %s x --par 1 -- git add %s", invoke, selected);
+        ck(run(c, work) == 125 && strstr(out, "reason=version-shared-index"), s, "x-override-cannot-stage");
+        F(c, sizeof c, "%s git commit --cwd '%s' -m forbidden --whole %s", invoke, work, selected);
+        ck(run(c, fx) == 1 && strstr(out, "reason=version-shared-index"), s, "commit-refused");
+        ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+        goto done;
+    }
     if (archive_mode) {
         const char *draft = !strcmp(s, "archive-trunc") ?
             "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }" : "/* archive change */";
@@ -153,6 +228,7 @@ int main(int argc, char **argv) {
     if (run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; git diff --cached --name-only; sha256sum .git/index", fx) != 0) { ck(0, s, "index-after"); goto done; }
     ck(!strcmp(before, out), s, "index-unchanged");
 done:
+    ck(!run("git rev-parse --verify HEAD", root) && !strcmp(source_head, out), s, "source-head-unchanged");
     printf("CHECK_PRECOMMIT_PRECHECK\tfailed=%d\n", nfail);
     return nfail ? 1 : 0;
 }

@@ -20,6 +20,7 @@
  *   cx-dev bundle 而没有在跑的 `cx-dev --watch` 时,后台拉起一个事件预建进程(不阻塞本命令;记事件 cxdev.watch;$DEVSVC_CXDEV_WATCH=0 关闭;见 cxdev_kick)。
  *   cx tools/devsvc.cx -- git log|diff|show|status ARGS|blame|ls-files ...   只读透传,不取锁,stdout 上限 1 MB 超出打 DEVSVC_TRUNCATED
  *   cx tools/devsvc.cx -- git unstage PATH... [--owner O]   在 git-land 锁内只恢复指定索引项，操作进行中整体拒绝。
+ *   cx tools/devsvc.cx -- deliver --paths PATH... [--base origin/vX.Y.Z]  版本工作树只写预检通过的送达引用，不碰共享索引。
  *   cx tools/devsvc.cx -- events on-change PATH...       只读接入:跑 on-change --dry-run,把 ON_CHANGE 行入环
  *   cx tools/devsvc.cx -- status [--paths]               各工作目录未提交数、在途进程、实例与锁(不拉起实例)
  *   cx tools/devsvc.cx -- mvtree --plan [--map FILE] [--list] | --apply   v0.1.21 纯搬迁(build/mvtree-map.tsv):路径引用分 生成表/手写/历史冻结/别名 四类计数,
@@ -2770,6 +2771,8 @@ static int cmd_flow(const char *root, int argc, char **argv) {   /* flow run FIL
     return flow_go(root, file, text, rdir, jobs, dl, cat, wait, 0);
 }
 
+static int version_index_refuse(const char *root, const char *cwd);
+
 static int cmd_x(const char *root, int argc, char **argv) {   /* x --par N [--timeout-ms N] [--cwd D] -- ARGV... */
     AB b = {0, 0, 0}; int a = 0, k = 0, par = 0, light = 0; long tm = cl_cmd_outer_ms(); const char *cwd = 0; char key[16], num[32];
     for (; a < argc; a++) {
@@ -2801,6 +2804,12 @@ static int cmd_x(const char *root, int argc, char **argv) {   /* x --par N [--ti
         }
         if (g < argc) for (j = 0; bad[j]; j++) if (!strcmp(argv[g], bad[j])) hit = bad[j];
         if (g < argc) for (j = 0; must_svc[j]; j++) if (!strcmp(argv[g], must_svc[j])) svc_hit = must_svc[j];
+        if (svc_hit && (!strcmp(svc_hit, "add") || !strcmp(svc_hit, "commit"))) {
+            if (version_index_refuse(root, cwd)) return 125;
+            for (j = a + 1; j + 1 < g; j++)
+                if ((!strcmp(argv[j], "-C") || !strcmp(argv[j], "--work-tree")) &&
+                    version_index_refuse(root, argv[j + 1])) return 125;
+        }
         if (svc_hit) {
             if (!strcmp(svc_hit, "worktree") && g + 1 < argc && !strcmp(argv[g + 1], "list")) svc_hit = 0;
             else if (!strcmp(svc_hit, "tag") && (g + 1 == argc || !strcmp(argv[g + 1], "-l") || !strcmp(argv[g + 1], "--list") || !strcmp(argv[g + 1], "-v") || !strcmp(argv[g + 1], "--verify") || !strncmp(argv[g + 1], "--contains", 10) || !strncmp(argv[g + 1], "--points-at", 11) || !strncmp(argv[g + 1], "--merged", 8) || !strncmp(argv[g + 1], "--no-merged", 11))) svc_hit = 0;
@@ -4898,10 +4907,27 @@ static int add_land_lock(const char *root) {
         rc == 1 && !strncmp(resp, "ERR\theld", 8) ? "git-land-held" : "git-land-unavailable");
     return 3;
 }
+static int version_index_refuse(const char *root, const char *cwd) {
+    char raw[PW], actual[PW], base[PW];
+    if (!main_root[0] || cx_fmt(base, sizeof base, "%s/.claude/worktrees/", main_root)) return 0;
+    const char *p = cwd ? cwd : root;
+    if (p[0] != '/') {
+        if (cx_fmt(raw, sizeof raw, "%s/%s", root, p)) return 0;
+        p = raw;
+    }
+    if (sy_realpath(p, actual, sizeof actual) < 0 || strncmp(actual, base, strlen(base))) return 0;
+    char *leaf = actual + strlen(base), *sub = strchr(leaf, '/');
+    if (sub) *sub = 0;
+    if (!version_branch(leaf)) return 0;
+    fprintf(stderr, "GIT_REFUSE\treason=version-shared-index\tnext=devsvc deliver --paths\n");
+    return 1;
+}
+
 /* git add PATH...:把这些路径的 index 同步到工作树内容(清残留暂存用)。拒绝(rc 2,什么都不加):
    绝对路径、含 ..、以 - 开头、out/ 下、被 .gitignore 忽略的路径。成功 GIT_ADD rc=0 n=N。 */
 static int git_add(const char *root, int argc, char **argv) {
     char *v[FL_MAX_ARGV]; char buf[256]; int i, n = 0, rc, npath = 0, fhit = 0, primary = 0;
+    if (version_index_refuse(root, 0)) return 1;
     if (argc < 2 || argc + 6 > FL_MAX_ARGV) { fprintf(stderr, "devsvc: git add PATH...: need 1..%d paths\n", FL_MAX_ARGV - 7); git_argerr = 1; return 2; }
     for (i = 1; i < argc; i++) {
         const char *p = argv[i];
@@ -5800,6 +5826,235 @@ static int git_read_only_output(int argc, char **argv) {
     return 0;
 }
 
+typedef struct {
+    const char *root;
+    long deadline;
+} delivery_run;
+
+/* All subprocesses share one deadline, with time left to clean up and emit a verdict. */
+static int delivery_cmd(delivery_run *d, const char *cwd, char **env, char **args,
+                        char *out, size_t cap) {
+    long secs = (d->deadline - sy_now_ms()) / 1000;
+    np_result r = {0};
+    char why[200];
+    if (secs < 1) return 124;
+    int rc = np_run(args, cwd ? cwd : d->root, env, (int)secs, &r, why, sizeof why);
+    if (rc) { fprintf(stderr, "devsvc deliver: %s\n", why); rc = r.timed_out ? 124 : 1; }
+    else rc = r.rc;
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    if (out) {
+        out[0] = 0;
+        if (r.outn >= cap || (r.outn && mm_copy(out, cap, r.out, r.outn))) rc = 1;
+        else out[r.outn] = 0;
+    } else if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+    np_free(&r);
+    return rc;
+}
+
+static int delivery_path(const char *p) {
+    if (!*p || *p == '-' || *p == '/' || !strcmp(p, "out") ||
+        !strncmp(p, "out/", 4) || !strncmp(p, ".claude/worktrees/", 18)) return 0;
+    for (; *p;) {
+        const char *s = p;
+        for (; *p && *p != '/'; p++) if ((unsigned char)*p < 32 || *p == ',' || *p == '\\') return 0;
+        size_t n = p - s;
+        if (!n || (n == 1 && *s == '.') || (n == 2 && !memcmp(s, "..", 2)) ||
+            (n == 4 && !memcmp(s, ".git", 4))) return 0;
+        if (*p && !*++p) return 0;
+    }
+    return 1;
+}
+
+static int delivery_hash(delivery_run *d, char **env, char **args, char out[64]) {
+    int rc = delivery_cmd(d, 0, env, args, out, 64);
+    if (!rc) { dvb_chomp(out); if (!git_full_oid(out)) rc = 1; }
+    return rc;
+}
+
+/* Stage only an explicit file. Refuse directory pathspecs and never follow a
+ * symlink parent. A symlink leaf is stored as link text, not referent bytes. */
+static int delivery_stage(delivery_run *d, char **index, char *path, const char *linktmp) {
+    char abs[PW], oid[64], entry[PW + 90];
+    if (cx_fmt(abs, sizeof abs, "%s/%s", d->root, path)) return 2;
+    sy_stat_t st;
+    for (char *s = abs + strlen(d->root) + 1; *s; s++) if (*s == '/') {
+        *s = 0;
+        int sr = sy_lstat(abs, &st);
+        *s = '/';
+        if (sr != -ENOENT && (sr || st.kind != 'd')) return 2;
+        if (sr == -ENOENT) break;
+    }
+    int sr = sy_lstat(abs, &st);
+    if (sr == -ENOENT) {
+        char *del[] = {"git", "update-index", "--force-remove", "--", path, 0};
+        return delivery_cmd(d, 0, index, del, 0, 0);
+    }
+    if (sr || (st.kind != 'f' && st.kind != 'l')) return 2;
+    const char *src = abs, *mode = (st.mode & 0100) ? "100755" : "100644";
+    if (st.kind == 'l') {
+        char text[PW];
+        long len = sy_readlink(abs, text, sizeof text);
+        if (len <= 0 || len >= (long)sizeof text || sy_write_atomic(linktmp, text, len, 0600)) return 2;
+        src = linktmp; mode = "120000";
+    }
+    char *hash[] = {"git", "hash-object", "-w", "--no-filters", "--", (char *)src, 0};
+    int rc = delivery_hash(d, index, hash, oid);
+    if (rc) return rc;
+    if (cx_fmt(entry, sizeof entry, "%s,%s,%s", mode, oid, path)) return 2;
+    char *add[] = {"git", "update-index", "--add", "--cacheinfo", entry, 0};
+    return delivery_cmd(d, 0, index, add, 0, 0);
+}
+
+static int cmd_deliver(const char *root, int argc, char **argv) {
+    char br[48], version_dir[PW], tipref[100], src[96], refspec[200], common[PW];
+    char head[64] = "-", tip[64] = "-", tree[64], sha[64] = "-", ref[160] = "-";
+    static char stale[57 * PW + 1];
+    char scratch[PW] = "", archive[PW], preview[PW], meta[PW];
+    char indexvar[PW + 24], gitvar[PW + 16], treevar[96], p[PW], product[PW];
+    char *paths[57], *v[68], *index[] = {indexvar, 0}, *preview_env[] = {gitvar, treevar, 0};
+    int count = 0, rc = 2, started = 0;
+    const char *base = 0, *reason = "arguments", *owner = auto_owner(), *check = "not-run";
+    const char *tmp = sy_env("CLAUDE_JOB_DIR");
+    static char message[57 * PW + 256];
+    delivery_run d = {root, sy_now_ms() + cl_batch_budget_ms() - 1500};
+    if (!argc || strcmp(argv[0], "--paths")) goto done;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--base")) {
+            if (base || ++i >= argc) goto done;
+            base = argv[i];
+        } else {
+            if (count == 57 || !delivery_path(argv[i])) goto done;
+            for (int j = 0; j < count; j++) if (!strcmp(paths[j], argv[i])) goto done;
+            paths[count++] = argv[i];
+        }
+    }
+    if (!count) goto done;
+    started = 1;
+    reason = "version-worktree";
+    if (worktree_git_env() || !main_root[0] || !owner_tok(owner, 1) ||
+        git_branch_name(root, br, sizeof br) || !version_branch(br) ||
+        cx_fmt(version_dir, sizeof version_dir, "%s/.claude/worktrees/%s", main_root, br) ||
+        strcmp(version_dir, root)) goto done;
+    reason = "base";
+    if (cx_fmt(tipref, sizeof tipref, "refs/remotes/origin/%s", br) ||
+        (base && strcmp(base, tipref + sizeof("refs/remotes/") - 1)) ||
+        cx_fmt(src, sizeof src, "refs/heads/%s", br) ||
+        cx_fmt(refspec, sizeof refspec, "%s:%s", src, tipref)) goto done;
+    char *headv[] = {"git", "rev-parse", "--verify", "HEAD", 0};
+    char *fetch[] = {"git", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "origin", refspec, 0};
+    char *tipv[] = {"git", "rev-parse", "--verify", tipref, 0};
+    char *ancestor[] = {"git", "merge-base", "--is-ancestor", head, tip, 0};
+    reason = "head";
+    if ((rc = delivery_hash(&d, 0, headv, head))) goto done;
+    reason = "fetch";
+    if ((rc = delivery_cmd(&d, 0, 0, fetch, 0, 0)) ||
+        (rc = delivery_hash(&d, 0, tipv, tip))) goto done;
+    reason = "head-not-ancestor";
+    if ((rc = delivery_cmd(&d, 0, 0, ancestor, 0, 0))) goto done;
+    int n = 0;
+    v[n++] = "git"; v[n++] = "--literal-pathspecs"; v[n++] = "diff"; v[n++] = "--no-renames";
+    v[n++] = "--name-only"; v[n++] = "-z"; v[n++] = head; v[n++] = tip; v[n++] = "--";
+    for (int i = 0; i < count; i++) v[n++] = paths[i];
+    v[n] = 0;
+    reason = "compare";
+    if ((rc = delivery_cmd(&d, 0, 0, v, stale, sizeof stale))) goto done;
+    if (*stale) { rc = 1; reason = "stale-path"; goto done; }
+    char *commonv[] = {"git", "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
+    reason = "scratch";
+    if ((rc = delivery_cmd(&d, 0, 0, commonv, common, sizeof common))) goto done;
+    dvb_chomp(common);
+    rc = 2;
+    if (common[0] != '/' || strchr(common, '\n') ||
+        sy_mkdtemp(tmp && *tmp ? tmp : sy_tmpdir(), "devsvc-deliver-", scratch, sizeof scratch) ||
+        cx_fmt(indexvar, sizeof indexvar, "GIT_INDEX_FILE=%s/index", scratch) ||
+        cx_fmt(preview, sizeof preview, "%s/preview", scratch) ||
+        cx_fmt(meta, sizeof meta, "%s/git", scratch) ||
+        cx_fmt(archive, sizeof archive, "%s/tree.tar", scratch)) goto done;
+    char *readtree[] = {"git", "read-tree", tip, 0};
+    char *writetree[] = {"git", "write-tree", 0};
+    reason = "read-tree";
+    if ((rc = delivery_cmd(&d, 0, index, readtree, 0, 0))) goto done;
+    reason = "stage-file";
+    if (cx_fmt(p, sizeof p, "%s/link", scratch)) { rc = 2; goto done; }
+    for (int i = 0; i < count; i++) if ((rc = delivery_stage(&d, index, paths[i], p))) {
+        fprintf(stderr, "devsvc deliver: stage-file path=%s\n", paths[i]); goto done;
+    }
+    reason = "write-tree";
+    if ((rc = delivery_hash(&d, index, writetree, tree))) goto done;
+    char *changed[] = {"git", "diff-tree", "--quiet", tip, tree, 0};
+    rc = delivery_cmd(&d, 0, 0, changed, 0, 0);
+    if (rc != 1) { reason = rc ? "compare-tree" : "no-changes"; if (!rc) rc = 1; goto done; }
+
+    /* A private Git admin directory shares the object/ref store but has a
+     * detached HEAD at T: every preview gate that reads HEAD sees T. */
+    reason = "preview-setup";
+    rc = 2;
+    if (sy_mkdir(preview, 0700) || sy_mkdir(meta, 0700) ||
+        cx_fmt(p, sizeof p, "%s/commondir", meta) ||
+        sy_write_atomic(p, common, strlen(common), 0600) ||
+        cx_fmt(p, sizeof p, "%s/HEAD", meta) ||
+        sy_write_atomic(p, tip, strlen(tip), 0600) ||
+        cx_fmt(gitvar, sizeof gitvar, "GIT_DIR=%s", meta) ||
+        cx_fmt(treevar, sizeof treevar, "UNISACC_PRECHECK_EXPECT_TREE=%s", tree) ||
+        cx_fmt(product, sizeof product, "%s/%s", main_root, cfg.product)) goto done;
+    char *exportv[] = {"git", "archive", "--format=tar", "-o", archive, tree, 0};
+    char *unpack[] = {"tar", "-xf", archive, "-C", preview, 0};
+    if ((rc = delivery_cmd(&d, 0, 0, exportv, 0, 0)) ||
+        (rc = delivery_cmd(&d, 0, 0, unpack, 0, 0))) goto done;
+    rc = 2;
+    if (cx_fmt(p, sizeof p, "%s/unisacc.com", preview) || sy_symlink(product, p)) goto done;
+    char *boot[] = {"sh", "tools/std-bootstrap.sh", 0};
+    if ((rc = delivery_cmd(&d, preview, 0, boot, 0, 0))) goto done;
+    char launcher[PW];
+    if (cx_fmt(launcher, sizeof launcher, "%s/tools/devsvc.cx", main_root)) { rc = 2; goto done; }
+    n = 0;
+    v[n++] = "sh"; v[n++] = product; v[n++] = launcher; v[n++] = "--"; v[n++] = "precheck";
+    v[n++] = "--root"; v[n++] = preview; v[n++] = "--files";
+    for (int i = 0; i < count; i++) v[n++] = paths[i];
+    v[n] = 0;
+    reason = "precheck";
+    static char verdict[1 << 16];
+    rc = delivery_cmd(&d, preview, preview_env, v, verdict, sizeof verdict);
+    fputs(verdict, stdout);
+    const char *summary = strstr(verdict, "\nPRECHECK_SUMMARY blocked=0 ");
+    if (rc || !summary) { if (!rc) rc = 1; check = "blocked"; goto done; }
+    check = "pass";
+
+    reason = "message"; rc = 2;
+    if (cx_fmt(message, sizeof message, "交付候选\n\nDelivery-Owner: %s\nDelivery-Base: %s\nDelivery-Paths: ",
+               owner, tip)) goto done;
+    size_t used = strlen(message);
+    for (int i = 0; i < count; i++) {
+        if (cx_fmt(message + used, sizeof message - used, "%s%s", i ? "," : "", paths[i])) goto done;
+        used += strlen(message + used);
+    }
+    if (cx_fmt(message + used, sizeof message - used, "\nPrecheck: blocked=0\n")) goto done;
+    char *commit[] = {"git", "commit-tree", tree, "-p", tip, "-m", message, 0};
+    reason = "commit-tree";
+    if ((rc = delivery_hash(&d, 0, commit, sha))) goto done;
+    reason = "publish-ref";
+    if (cx_fmt(ref, sizeof ref, "refs/deliver/%s/%s/%.12s", br, owner, sha)) { rc = 2; goto done; }
+    char *publish[] = {"git", "update-ref", ref, sha, "0000000000000000000000000000000000000000", 0};
+    if ((rc = delivery_cmd(&d, 0, 0, publish, 0, 0))) goto done;
+    reason = "-";
+done:
+    if (*scratch && sy_remove_all(scratch) && !rc)
+        fprintf(stderr, "devsvc deliver: session cleanup failed: %s\n", scratch);
+    if (!started) {
+        fprintf(stderr, "usage: devsvc deliver --paths PATH... [--base origin/vX.Y.Z]\n");
+        return 2;
+    }
+    printf("DELIVERY\trc=%d\treason=%s\towner=%s\thead=%s\tbase=%s\tsha=%s\tref=%s\tprecheck=%s",
+           rc, reason, owner, head, tip, sha, ref, check);
+    if (*stale) printf("\tpath=%s\tnext=devsvc sync", stale);
+    putchar('\n');
+    char event[420];
+    if (!cx_fmt(event, sizeof event, "emit\tDELIVERY\trc=%d\treason=%s\towner=%s\tbase=%s\tsha=%s\tref=%s\tprecheck=%s",
+                rc, reason, owner, tip, sha, ref, check))
+        (void)request_until(root, event, 0, d.deadline + 500);
+    return rc;
+}
+
 static int cmd_git(const char *root, int argc, char **argv) {
     long t0 = sy_now_ms(); const char *need = 0, *lf; int push = 0, i, n = 0, rc, pushed = 0; char *v[FL_MAX_ARGV]; char sha[128], sha0[128];
     git_argerr = 0;
@@ -6597,6 +6852,7 @@ static int worktree_foreground_writer(const char *cmd, int argc, char **argv) {
         return 0;
     }
     if (tx_eqz(cmd, "worktree")) return tx_eqz(action, "adopt");
+    if (tx_eqz(cmd, "deliver")) return 1;
     if (tx_eqz(cmd, "accept-tree")) return !tx_eqz(action, "list");
     static const char *writes[] = {"x", "flow", "run", "qualify", "register", "derive",
                                    "doc", "task", "win", "react", "precheck", 0};
@@ -7035,6 +7291,11 @@ static int main2(int argc, char **argv) {
         return 2;
     }
     if (inst_dir()) { fprintf(stderr, "devsvc: cannot resolve instance directory\n"); return 3; }
+    if (cv_is_git_commit && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
+        version_index_refuse(root, opt(argc, argv, "--cwd", 0))) {
+        cv_skip_verdict = 1;
+        return 1;
+    }
     if (main_root[0] && worktree_foreground_writer(cmd, argc, argv)) {
         worktree_foreground_fd = worktree_lifecycle_lock(main_root, 0, 1);
         if (worktree_foreground_fd < 0) {
@@ -7325,6 +7586,7 @@ precheck_paths_done:
         return r;
     }
     if (!strcmp(cmd, "git")) { int r = cmd_git(root, argc, argv); return r == 2 && git_argerr ? usage() : r; }   /* 只有参数解析错才贴 usage;已启动的 git 动作保留真实 rc 与诊断 */
+    if (!strcmp(cmd, "deliver")) return cmd_deliver(root, argc, argv);
     if (!strcmp(cmd, "register")) { if (freeze_refuse_if_held(root, argc, argv)) return 1; return tool_locked(root, "registry", "tools/register.cx", argc, argv); }
     if (!strcmp(cmd, "derive")) return cmd_derive(root, argc, argv);
     if (!strcmp(cmd, "lock") && argc >= 1) {
