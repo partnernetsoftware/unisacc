@@ -22,7 +22,7 @@
 #pragma unisa use sys.time
 
 static int failed;
-static char base[4096];   /* sy_tmpdir()/check-commit-own-PID: the throwaway clone's parent */
+static char base[4096];   /* Private scratch allocated by sy_mkdtemp. */
 static const char *derive_sources[] = {
     "tools/derive.cx", "tools/tables-gen.cx", "tools/doc-links-gen.cx",
     "tools/batch-times.cx", "tests/daily-compile-smoke.cx", "tools/tool-index.cx",
@@ -32,7 +32,22 @@ static const char *derive_sources[] = {
 #define CO_DERIVE_IMAGES ((int)(sizeof derive_sources / sizeof derive_sources[0]))
 static char **derive_images;
 static void ck(int ok, const char *name) { if (ok) sy_printf("PASS\tcheck-commit-own.%s\n", name); else { failed++; sy_printf("FAIL\tcheck-commit-own.%s\n", name); } }
-static void die(const char *s) { sy_eprintf("check-commit-own: REFUSE %s\n", s); sy_exit(2); }
+static int fixture_cleanup(void) {
+    if (!base[0]) return 0;
+    /* The clone includes historical paths deeper than sy_remove_all supports. */
+    char *av[] = {"rm", "-rf", "--", base, 0};
+    char *out = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 50, &out, &n);
+    if (out) mm_free(out);
+    if (rc) sy_eprintf("check-commit-own: cleanup failed path=%s rc=%d\n", base, rc);
+    return rc;
+}
+static void die(const char *s) {
+    sy_eprintf("check-commit-own: REFUSE %s\n", s);
+    fixture_cleanup();
+    sy_exit(2);
+}
 
 /* sh -c SCRIPT in the clone; stdout+stderr into OUT */
 static int sh(const char *script, char *out, int cap) {
@@ -685,10 +700,15 @@ int main(int argc, char **argv) {
         }
     }
     ensure_self_bin();
-    if (cx_fmt(base, sizeof base, "%s/check-commit-own-%d", sy_tmpdir(), (int)sy_pid()) || cx_fmt(clone, sizeof clone, "%s/clone", base)) die("path");
-    if (cx_fmt(prep, sizeof prep, "rm -rf %s && mkdir -p %s && git clone -q --local . %s && "
+    if (sy_mkdtemp(sy_tmpdir(), "check-commit-own-", base, sizeof base)) {
+        base[0] = 0;
+        die("scratch");
+    }
+    if (cx_fmt(clone, sizeof clone, "%s/clone", base)) die("path");
+    if (cx_fmt(prep, sizeof prep, "git clone -q --local . '%s' && "
            "cp tools/commit-own.cx tools/own-diff.cx tools/on-change.cx tools/check-precommit-gates.cx %s/tools/ && "
-           "cd %s && git config user.email t@t && git config user.name t", base, base, clone, clone, clone)) die("path");
+           "cd '%s' && git config maintenance.auto false && git config gc.auto 0 && "
+           "git config user.email t@t && git config user.name t", clone, clone, clone)) die("path");
     if (sh(prep, out, sizeof out) != 0)
         die("cannot prepare the clone");
     { char marker[4400];const char *text="UNISACC_GATE_FIXTURE_V1\n";
@@ -802,8 +822,7 @@ int main(int argc, char **argv) {
     }
     if (co_has(g, "freeze-tlib", 0)) case_freeze_tlib();
 done:
-    if (failed) sy_eprintf("CHECK_COMMIT_OWN_DIAGNOSTICS retained=%s/clone\n", base);
-    else { char rm[4500]; if (!cx_fmt(rm, sizeof rm, "rm -rf %s", base)) sh(rm, out, sizeof out); }
+    if (fixture_cleanup()) failed++;
     sy_printf("CHECK_COMMIT_OWN\tfailed=%d\n", failed);
     return failed ? 1 : 0;
 }
