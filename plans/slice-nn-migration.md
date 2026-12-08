@@ -108,7 +108,7 @@ S3 运行位置不计作完成。`slice-receipts.tsv` 的六目标证据须通�
 | driveplan.o `src/driveplan.cx` | 9660 | MIXED | 先拆分后迁 | 调用:cxmod,host,runexec 被调:m0.o,drive.o | 低 | 2 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录；缺 R1 R2 R3 R5 |
 | m48.o `cx/compiler/fwdincrement.cx` | 9599 | MIXED | 先拆分后迁 | 调用:fwdmerge 被调:driveroute.o | 低 | 2 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录；缺 R1 R2 R3 R5 |
 | attributeframe.o `src/runtime/attribute_frame.cx` | 9505 | MIXED | 先拆分后迁 | 调用:- 被调:driveunits.o,m16.o,drivestream.o | 低 | 2 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录；缺 R1 R2 R3 R5 |
-| rtsharedname.o `cx/compiler/rtsharedname.cx` | 9405 | FINITE | 迁表 | 调用:- 被调:stages.o,drivelink.o | 低 | 1 | - | s3-guest | `tape-units.tsv:3`；缺 R1 R2 R3 R5 |
+| rtsharedname.o `cx/compiler/rtsharedname.cx` | 9405 | FINITE | 迁表 | 调用:- 被调:stages.o,drivelink.o | 低 | 1 | - | s3-guest | `tape-units.tsv:3`；缺 R1 R3 R5 |
 | m21.o `cx/runtime/tape_frame.cx` | 8966 | UNBOUNDED | 迁VM字节码 | 调用:- 被调:tapegate.o,m6.o,drivestream.o | 无界结构 | 4 | 非默认(仅tapegate/tapebin/stream) | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录；缺 R1 R2 R3 R5 |
 | m20.o `cx/compiler/tapeshape.cx` | 8435 | FINITE | 迁表 | 调用:- 被调:tapegate.o,m6.o | 低 | 1 | 非默认路径(仅tapegate/tapebin依赖) | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录；缺 R1 R2 R3 R5 |
 | bindstage.o `src/compiler/bindstage.cx` | 8235 | MIXED | 先拆分后迁 | 调用:- 被调:- | 低 | 2 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录；缺 R1 R2 R3 R5 |
