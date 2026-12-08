@@ -1,0 +1,137 @@
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+#pragma cx use crypto.sha256
+/* tools/review-ready.cx -- Commit A fast part of review-ready gate:
+ *   review-ready [--base REV] [--class behaviour|refactor|newcode] --files F1,F2... [--evidence LOG...] [--expect-files-sha HEX64]
+ *   - deterministic files sha256 freeze list
+ *   - evidence log judging (empty, rc=124/timeout, compile error, missing PASS -> EVIDENCE_INVALID)
+ *   - structured REVIEW_READY receipt (rc 0 if READY, rc 2 if NOT_READY).
+ * Check: tools/check-review-ready.cx. */
+
+static int rr_files_sha(const char **files, int nfiles, char out_hex[65]) {
+    if (!out_hex) return -1;
+    out_hex[0] = 0;
+    size_t cap = 4096, len = 0;
+    char *acc = (char *)malloc(cap);
+    if (!acc) return -1;
+    for (int i = 0; i < nfiles; i++) {
+        size_t n = 0;
+        char *b = cx_read(files[i], &n);
+        if (!b) { free(acc); return -1; }
+        char fh[65];
+        cx_sha256_hex(b, n, fh);
+        free(b);
+        size_t pl = strlen(files[i]);
+        size_t need = len + pl + 67;
+        if (need > cap) {
+            while (cap < need) cap *= 2;
+            char *nb = (char *)realloc(acc, cap);
+            if (!nb) { free(acc); return -1; }
+            acc = nb;
+        }
+        mm_copy(acc + len, cap - len, files[i], pl); len += pl;
+        acc[len++] = '\t';
+        mm_copy(acc + len, cap - len, fh, 64); len += 64;
+        acc[len++] = '\n';
+    }
+    cx_sha256_hex(acc, len, out_hex);
+    free(acc);
+    return 0;
+}
+
+static int rr_judge_evidence(const char *path, char *why, size_t wcap) {
+    if (!path || !path[0] || !why || wcap < 32) return -1;
+    why[0] = 0;
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b || n == 0) {
+        if (b) free(b);
+        cx_fmt(why, wcap, "empty");
+        return -1;
+    }
+    if (strstr(b, "rc=124") || strstr(b, "TIMEOUT") || strstr(b, "timed out")) {
+        free(b);
+        cx_fmt(why, wcap, "timeout-rc124");
+        return -1;
+    }
+    if (strstr(b, ": error:") || strstr(b, "compile error") || strstr(b, "call to undeclared")) {
+        free(b);
+        cx_fmt(why, wcap, "compile-error");
+        return -1;
+    }
+    if (!strstr(b, "PASS")) {
+        free(b);
+        cx_fmt(why, wcap, "no-pass-line");
+        return -1;
+    }
+    free(b);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *base = "-";
+    const char *cls = "behaviour";
+    const char *expect_sha = 0;
+    const char *files[128];
+    const char *evlogs[64];
+    int nfiles = 0, nev = 0;
+    char fbuf[8192];
+    fbuf[0] = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--base") && i + 1 < argc) {
+            base = argv[++i];
+        } else if (!strcmp(argv[i], "--class") && i + 1 < argc) {
+            cls = argv[++i];
+        } else if (!strcmp(argv[i], "--expect-files-sha") && i + 1 < argc) {
+            expect_sha = argv[++i];
+        } else if (!strcmp(argv[i], "--files") && i + 1 < argc) {
+            const char *arg = argv[++i];
+            size_t al = strlen(arg);
+            if (al >= sizeof fbuf) { fprintf(stderr, "review-ready: --files too long\n"); return 2; }
+            mm_copy(fbuf, sizeof fbuf, arg, al + 1);
+            char *p = fbuf;
+            while (*p && nfiles < 128) {
+                files[nfiles++] = p;
+                char *c = strchr(p, ',');
+                if (!c) break;
+                *c = 0;
+                p = c + 1;
+            }
+        } else if (!strcmp(argv[i], "--evidence") && i + 1 < argc) {
+            if (nev < 64) evlogs[nev++] = argv[++i];
+        } else {
+            fprintf(stderr, "review-ready: unknown arg %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (nfiles == 0) {
+        fprintf(stderr, "review-ready: --files required\n");
+        return 2;
+    }
+
+    char fsha[65];
+    int sha_err = rr_files_sha(files, nfiles, fsha);
+    int sha_mismatch = (sha_err != 0) || (expect_sha && expect_sha[0] && !tx_eqz(expect_sha, fsha));
+    int ev_invalid = 0;
+    for (int i = 0; i < nev; i++) {
+        char why[64];
+        if (rr_judge_evidence(evlogs[i], why, sizeof why) != 0) {
+            ev_invalid++;
+            printf("RR_EVIDENCE_INVALID\tpath=%s\treason=%s\n", evlogs[i], why);
+        }
+    }
+    int ready = (!sha_mismatch && ev_invalid == 0);
+    printf("REVIEW_READY\tverdict=%s\tbase=%s\tfiles_sha=%s\tevidence_invalid=%d\tfiles=%d\tclass=%s%s\n",
+           ready ? "READY" : "NOT_READY",
+           (base && base[0]) ? base : "-",
+           fsha[0] ? fsha : "-",
+           ev_invalid, nfiles,
+           (cls && cls[0]) ? cls : "behaviour",
+           sha_mismatch ? "\treason=files-sha-mismatch" : "");
+    return ready ? 0 : 2;
+}
