@@ -4522,6 +4522,38 @@ land_back:
 }
 
 static int git_branch_name(const char *work, char *br, size_t cap);
+static char merge_branch[200] = "-";
+static const char *merge_gate = "arguments", *merge_reason = "usage";
+static char sync_locks[1 << 17];
+static int sync_owned;
+
+static const char *sync_lock_owner(const char *key, char owner[64]) {
+    for (const char *p = strchr(sync_locks, '\n'); p && p[1]; p = strchr(p + 1, '\n')) {
+        char name[64];
+        if (sscanf(p + 1, "LOCK\t%63[^\t\n]\towner=%63[^\t\n]", name, owner) == 2 &&
+            !strcmp(name, key)) return owner;
+    }
+    return 0;
+}
+
+static void merge_sync_note(const char *rd, const char *line, long n) {
+    const char *end = line + n, *p = end, *owner = 0;
+    while (p > line + 15 && (end - p < 8 || memcmp(p, " reason=", 8))) p--;
+    char path[4096], key[80], prefix[16] = "", name[64], who[64], hex[65];
+    long pn = p - (line + 15);
+    if (pn > 0 && tx_copy(path, sizeof path, line + 15, pn) == 0 &&
+        (!strcmp(rd, main_root) || (!sy_sha256_hex(rd, strlen(rd), hex) &&
+                                    !cx_fmt(prefix, sizeof prefix, "w%.8s:", hex)))) {
+        if (dvb_okname(path) && pn + strlen(prefix) < 64) (void)cx_fmt(name, sizeof name, "%s", path);
+        else if (!sy_sha256_hex(path, pn, hex)) (void)cx_fmt(name, sizeof name, "sha:%.16s", hex);
+        else name[0] = 0;
+        if (name[0] && !cx_fmt(key, sizeof key, "%s%s", prefix, name)) owner = sync_lock_owner(key, who);
+        const char *domain = lock_for(path);
+        if (!owner && domain && !cx_fmt(key, sizeof key, "%s%s", prefix, domain)) owner = sync_lock_owner(key, who);
+    }
+    if (owner) sync_owned++;
+    printf("%.*s owner=%s\n", (int)n, line, owner ? owner : "unknown");
+}
 static int git_merge(const char *root, int argc, char **argv) {
     const char *br = 0, *d = root, *msg = 0; char rd[PW], top[PW], cur[200], buf[1 << 15], theirs[128], old[128], nw[128], tree[128], dm[600], why[PW + 32];
     int i, rc, att, nu = 0, ff = 0, sy = 0, kp = 0, cont = 0, use_wt = 0, no_ff = 1;
@@ -4551,8 +4583,17 @@ static int git_merge(const char *root, int argc, char **argv) {
             fprintf(stderr, "devsvc: git merge -m: first line must be body text (not empty, not a trailer)\n"); git_argerr = 1; return 2; } }
     if (d != root && d[0] != '/') { F(top, sizeof top, "%s/%s", root, d); d = top; }
     if (!realpath(d, rd)) { fprintf(stderr, "devsvc: REFUSE git merge --cwd %s: no such directory\n", d); return 2; }
-    if (freeze_refuse_policy(rd, argc, argv, 1)) { printf("GIT_MERGE\trc=1\treason=lock-held\tlock=freeze\n"); return 1; }
-    if (git_branch_name(rd, cur, sizeof cur) != 0) { fprintf(stderr, "devsvc: REFUSE git merge: %s is not on a branch\n", rd); return 2; }
+    if (git_branch_name(rd, cur, sizeof cur) != 0) {
+        merge_gate = "branch"; merge_reason = "detached-head";
+        fprintf(stderr, "devsvc: REFUSE git merge: %s is not on a branch\n", rd); return 2;
+    }
+    F(merge_branch, sizeof merge_branch, "%s", cur);
+    dvb_clean(merge_branch);
+    if (freeze_refuse_policy(rd, argc, argv, 1)) {
+        merge_gate = "freeze"; merge_reason = "lock-held";
+        printf("GIT_MERGE\trc=1\treason=lock-held\tlock=freeze\n"); return 1;
+    }
+    merge_gate = cont ? "continue" : "prepare"; merge_reason = "failed";
     if (cont) {
         char mpath[PW], mmsg[2048];
         char target_path[PW], target_file[PW], target_dir[PW] = "", target_branch[200], target_old[128];
@@ -4628,6 +4669,7 @@ static int git_merge(const char *root, int argc, char **argv) {
                 }
                 pin_prepare_kick(rd);
             }
+            merge_reason = "ok";
             printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tcontinued=1\n", nw, cur, rd);
             return 0;
         }
@@ -4641,6 +4683,7 @@ static int git_merge(const char *root, int argc, char **argv) {
     else if (!strncmp(lane_br, "origin/", 7)) lane_br += 7;
     int lane_merge = own_agent_lane(lane_br) &&
                      (!strcmp(cur, "main") || sscanf(cur, "v%u.%u.%u%c", &major, &minor, &patch, &suffix) == 3);
+    int version_sync = version_branch(cur) && !strcmp(lane_br, "main");
     F(dm, sizeof dm, "Merge branch '%s'", br); if (!msg) msg = dm;
     if (ovf || sr_write_space("merge-git-write", rd) || mg_setup()) {
         mg_teardown();
@@ -4649,7 +4692,7 @@ static int git_merge(const char *root, int argc, char **argv) {
     }
     for (att = 0; att < 4; att++) {
         if (mg_rev(rd, "HEAD", old, sizeof old)) { mg_teardown(); fprintf(stderr, "devsvc: git merge: no HEAD\n"); return 1; }
-        if (mg_anc(rd, theirs, old)) { mg_teardown(); printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tup_to_date=1\n", old, cur, rd); return 0; }
+        if (mg_anc(rd, theirs, old)) { merge_gate = "ancestry"; merge_reason = "up-to-date"; mg_teardown(); printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tup_to_date=1\n", old, cur, rd); return 0; }
         if (!no_ff && !lane_merge && mg_anc(rd, old, theirs)) { ff = 1; F(nw, sizeof nw, "%s", theirs); }
         else {
             ff = 0; why[0] = 0;
@@ -4657,39 +4700,55 @@ static int git_merge(const char *root, int argc, char **argv) {
                 mg_teardown();
                 return 1;
             }
+            merge_gate = "private-merge";
             rc = mg_try(rd, old, theirs, tree, sizeof tree, &nu, why, sizeof why);
             if (rc < 0) { mg_teardown(); printf("MERGE_HINT\tprivate-merge-failed\t%s\nGIT_MERGE\trc=1\tconflicts=0\tbranch=%s\tcwd=%s\n", why, cur, rd); return 1; }
             if (rc == 1) {
                 /* U34:登记类别(并集/版本取高/派生重算)与 --take 在私有索引里解,过提交门才往下落 ref;2 为不适用,走旧路径 */
                 int rr = use_wt ? 2 : mg_resolve(root, rd, old, nu, takes, tree, sizeof tree);   /* --worktree 保持原四类私有工作树合同 */
+                merge_gate = "resolve";
+                merge_reason = rr == 0 ? "ok" : rr == 1 ? "resolve-refused" : "resolve-error";
                 if (rr == 0) goto resolved;
                 if (rr != 2) { mg_teardown(); printf("GIT_MERGE\trc=1\tconflicts=%d\treason=%s\tbranch=%s\tcwd=%s\n", nu, rr == 1 ? "resolve-refused" : "resolve-error", cur, rd); return 1; }
                 mg_teardown();
-                if (use_wt) return merge_worktree_run(root, rd, br, cur, msg, old);
+                if (use_wt) {
+                    merge_gate = "private-worktree";
+                    rc = merge_worktree_run(root, rd, br, cur, msg, old);
+                    merge_reason = rc ? "failed" : "ok";
+                    return rc;
+                }
+                merge_gate = "mg_clean_tree";
+                merge_reason = "conflict-with-local-changes-present";
                 if (mg_clean_tree(rd)) {   /* 旧路径,行为不变:派生表自动解,否则停在合并中 */
+                    merge_gate = "legacy-merge"; merge_reason = "failed";
                     char *mv[] = {"git", "-C", rd, "merge", no_ff ? "--no-ff" : "--ff", "--no-edit", "-m", (char *)msg, "--", (char *)br, 0};
                     if (dvb_runcap(mv, buf, sizeof buf) != 0) {
                         rc = merge_conflicts(root, rd, br, cur);
                         if (!rc) pin_prepare_kick(rd);
+                        if (!rc) merge_reason = "ok";
                         return rc;
                     }
                     if (mg_rev(rd, "HEAD", nw, sizeof nw)) nw[0] = 0;
                     if (nw[0] && strcmp(nw, old)) pin_prepare_kick(rd);
+                    merge_reason = "ok";
                     printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\n", nw, cur, rd); return 0;
                 }
                 mg_report(rd, cur, nu, "conflict-with-local-changes-present");
                 return 1;
             }
             resolved:
+            merge_gate = "lane-derive"; merge_reason = "failed";
             if (lane_merge && mg_lane_derive(main_root, root, rd, lane_br, old, theirs, tree, sizeof tree)) {
                 mg_teardown();
                 printf("GIT_MERGE\trc=1\treason=lane-derive\tbranch=%s\tcwd=%s\n", cur, rd);
                 return 1;
             }
+            merge_gate = "commit-tree";
             {   char *v[] = {"git", "-C", rd, "commit-tree", tree, "-p", old, "-p", theirs, "-m", (char *)msg, 0};
                 if (sr_write_space("merge-commit-tree", rd) || dvb_runcap_step(v, nw, sizeof nw, "commit-tree") != 0) { mg_teardown(); printf("MERGE_HINT\tcommit-tree-failed\t-\nGIT_MERGE\trc=1\tconflicts=0\tbranch=%s\tcwd=%s\n", cur, rd); return 1; }
                 dvb_chomp(nw); }
         }
+        merge_gate = "update-ref"; merge_reason = "failed";
         if (sr_write_space("merge-update-ref", rd) || mg_lock(root)) { mg_teardown(); return 1; }
         if (att == 0) {   /* 受控注入点,只供 tools/check-devsvc-git.cx 夹具:落地前把 HEAD 从 old 移到给定提交一次,验证比较并交换失败后的重放;正常运行不设此变量 */
             const char *mvh = getenv("DEVSVC_TEST_MERGE_MOVE_HEAD");
@@ -4714,9 +4773,19 @@ static int git_merge(const char *root, int argc, char **argv) {
             (void)dvb_runcap(fv, buf, sizeof buf);
         }
     }
-    rc = mg_sync(rd, old, nw, "GIT_MERGE_SYNC", &sy, &kp); mg_unlock(root);
+    merge_gate = "sync"; merge_reason = "failed";
+    if (version_sync) {
+        sync_owned = 0;
+        sync_locks[0] = 0;
+        if (!request(root, "lock-list", 0)) F(sync_locks, sizeof sync_locks, "%s", resp);
+        rc = mg_sync_version(rd, old, nw, &sy, &kp, merge_sync_note);
+        printf("SYNC_SUMMARY branch=%s synced=%d kept=%d owned=%d unknown=%d\n",
+               cur, sy, kp, sync_owned, kp - sync_owned);
+    } else rc = mg_sync(rd, old, nw, "GIT_MERGE_SYNC", &sy, &kp);
+    mg_unlock(root);
     pin_prepare_kick(rd);
     if (rc) { printf("GIT_MERGE\trc=1\tcommit=%s\tbranch=%s\tcwd=%s\tsync=failed\n", nw, cur, rd); return 1; }
+    merge_reason = "ok";
     printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tff=%d\tsynced=%d\tkept=%d\n", nw, cur, rd, ff, sy, kp);
     return 0;
 }
@@ -6844,6 +6913,8 @@ int main(int argc, char **argv) {
                 while (u < argc && argv[u][0] == '-') u += (!strcmp(sub, "git") && (!strcmp(argv[u], "-C") || !strcmp(argv[u], "-c"))) ? 2 : 1;
                 if (u < argc) { for (q = 0; q < 47 && argv[u][q]; q++) sw[q] = argv[u][q]; sw[q] = 0; dvb_clean(sw); F(fx, sizeof fx, "\tsub=%s", sw); }
             }
+            if (!strcmp(argv[a], "git") && !strcmp(sub, "merge"))
+                F(fx, sizeof fx, "\tbranch=%s\tgate=%s\treason=%s", merge_branch, merge_gate, r ? merge_reason : !strcmp(merge_reason, "up-to-date") ? merge_reason : "ok");
             if (!strcmp(argv[a], "git") && !strcmp(sub, "commit"))   /* K6+U0: class/gate/reason/req 全部入事件,旧列不动 */
                 F(fx, sizeof fx, "\tclass=%s\t%s\tgate=%s\treason=%s\treq=%s",
                   commit_outcome(r), commit_range, commit_gate_val(r), commit_reason_val(r), commit_req_val(0));

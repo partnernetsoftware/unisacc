@@ -622,6 +622,9 @@ static void version_lanes(const char *svc) {
          "| A | v0.1.16 | fixture A | alice | w/alice | DOING | - | - |\n"
          "| B | v0.1.16 | fixture B | bob | w/bob | DOING | - | - |\n", 0644);
     file(".gitignore", "unisacc.com\n.claude/worktrees/\n", 0644);
+    char build[4400];
+    if (cx_fmt(build, sizeof build, "%s/build", repo) || sy_mkdir_all(build, 0755)) setup_error("version sync policy");
+    file("build/merge-classes.tsv", "generated.txt\tgenerated\tderive\tfixture\n", 0644);
     file(".git/hooks/pre-commit", "#!/bin/sh\n./tools/generate --check\n", 0700);
     commit("fixture unit roster");
     char *add[] = {"git", "worktree", "add", "-qb", (char *)version, version_dir, 0};
@@ -706,6 +709,38 @@ static void version_lanes(const char *svc) {
     expect(rc == 0 && has(&r, "GIT_PUSH\trc=0") && !has(&r, "reason=unowned-pending") &&
            tx_eqz(remote, tip) && tx_eqz(observed, first) && tree_has(origin, remote, paths[0]) &&
            tree_has(origin, remote, paths[1]) && !tree_has(origin, remote, "main-only"), "two-lane-merges-one-integrator-push");
+    np_free(&r);
+    file("left.txt", "main-left\n", 0644);
+    file("right.txt", "main-right\n", 0644);
+    file("generated.txt", "main-left\nmain-right\n", 0644);
+    commit("main sync inputs");
+    const char *dirty[] = {"left.txt", "right.txt", "generated.txt", 0};
+    for (int i = 0; dirty[i]; i++)
+        if (cx_fmt(probe, sizeof probe, "%s/%s", version_dir, dirty[i]) ||
+            sy_write_atomic(probe, "window\n", 7, 0644)) setup_error("version sync dirty paths");
+    char *hold[] = {(char *)svc, "lock", "acquire", "left.txt", "--owner", "alice", "--ttl", "30", 0};
+    check_setup(version_dir, hold);
+    long before_sync;
+    char since[32];
+    if (lane_call(repo, events, &r) || !r.out || sscanf(r.out, "OK\tevents\tseq=%ld", &before_sync) != 1 ||
+        cx_fmt(since, sizeof since, "%ld", before_sync)) setup_error("version sync event cursor");
+    np_free(&r);
+    events[3] = since;
+    char *sync[] = {(char *)svc, "git", "merge", "--cwd", version_dir, "main", 0};
+    rc = lane_call(repo, sync, &r);
+    expect(rc == 0 && has(&r, "SYNC_REGENERATED only=derived") &&
+           has(&r, "SYNC_KEPT path=left.txt reason=dirty owner=alice") &&
+           has(&r, "SYNC_KEPT path=right.txt reason=dirty owner=unknown") &&
+           has(&r, "kept=2 owned=1 unknown=1"), "version-sync-regenerates-and-reports-owners");
+    np_free(&r);
+    char *verify[] = {"sh", "-ec", "test \"$(cat left.txt)\" = window && test \"$(cat right.txt)\" = window && "
+        "test \"$(cat generated.txt)\" = \"$(git show HEAD:generated.txt)\" && "
+        "git diff --cached --quiet HEAD -- generated.txt", 0};
+    rc = run(version_dir, verify, &r);
+    expect(rc == 0, "version-sync-preserves-source-and-uses-committed-generator-inputs");
+    np_free(&r);
+    rc = lane_call(repo, events, &r);
+    expect(rc == 0 && has(&r, "branch=v0.1.16\tgate=sync\treason=ok"), "version-sync-merge-event-fields");
     np_free(&r);
     stop_lane_fixture(svc);
 }
