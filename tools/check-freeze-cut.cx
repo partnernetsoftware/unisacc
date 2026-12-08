@@ -797,9 +797,9 @@ int main(int argc, char **argv) {
             "      fi\n"
             "      case \"$st_arg\" in\n"
             "        env-root) ;;\n"
-            "        gen-preflight-c|tri-chain-c) sleep 1; printf 'done\\n' > \".git/order-$st_arg\" ;;\n"
+            "        gen-preflight-a|tri-chain-c) sleep 1; printf 'done\\n' > \".git/order-$st_arg\" ;;\n"
             "        union-a)\n"
-            "          if [ ! -f .git/order-gen-preflight-c ] || [ ! -f .git/order-tri-chain-c ]; then printf 'stage-order\\tFAIL\\tunion-before-preflight\\nREADY=no\\n'; exit 1; fi\n"
+            "          if [ ! -f .git/order-gen-preflight-a ] || [ ! -f .git/order-tri-chain-c ]; then printf 'stage-order\\tFAIL\\tunion-before-preflight\\nREADY=no\\n'; exit 1; fi\n"
             "          sleep 1; printf 'done\\n' > .git/order-union-a ;;\n"
             "        *) if [ ! -f .git/order-union-a ]; then printf 'stage-order\\tFAIL\\tunion-overlapped\\nREADY=no\\n'; exit 1; fi ;;\n"
             "      esac\n"
@@ -1601,6 +1601,110 @@ int main(int argc, char **argv) {
             ck(run_ok && hit_a == 1 && hit_b == 1 && hit_b3 == 1 && hit_c == 1 &&
                non19_n == 12 && bad_other == 0 && bad_val == 0 && leak == 0,
                "sixtarget-compiler-space-path-only-4-preflight-stages-no-env-leak", 0);
+            cx_fmt(shcmd, sizeof shcmd, "cd '%s' && git reset -q --hard HEAD~1 && rm -f .git/unisacc.com.bak", repo_g4);
+            fc_sh(g_root, shcmd, 15, &r); pr_free(&r);
+        }
+
+        /* 14w: stage wave schedule: env-root -> (gen-preflight-a, tri-chain-c) -> union-a -> remaining 11 (incl gen-preflight-c) */
+        {
+            char ord_log[1200];
+            cx_fmt(ord_log, sizeof ord_log, "%s/stage_sched_order.tsv", dir);
+            cx_fmt(shcmd, sizeof shcmd,
+                "rm -f '%s' && cd '%s' && cp unisacc.com .git/unisacc.com.bak && "
+                "cat > unisacc.com <<'EOF_SCHED'\n"
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"tools/chain-ready.cx\" ]; then\n"
+                "  st=\"\"; prev=\"\"\n"
+                "  for a in \"$@\"; do\n"
+                "    if [ \"$prev\" = \"--stage\" ]; then st=\"$a\"; break; fi\n"
+                "    prev=\"$a\"\n"
+                "  done\n"
+                "  if [ -n \"$st\" ]; then\n"
+                "    printf 'START\\t%%s\\n' \"$st\" >> '%s'\n"
+                "    sh '%s/.git/unisacc.com.bak' \"$@\"\n"
+                "    rc=$?\n"
+                "    printf 'END\\t%%s\\n' \"$st\" >> '%s'\n"
+                "    exit $rc\n"
+                "  fi\n"
+                "fi\n"
+                "exec sh '%s/.git/unisacc.com.bak' \"$@\"\n"
+                "EOF_SCHED\n"
+                "chmod +x unisacc.com && git add unisacc.com && git commit -qm sched-wrap",
+                ord_log, repo_g4, ord_log, repo_g4, ord_log, repo_g4);
+            fc_sh(g_root, shcmd, 15, &r); pr_free(&r);
+            run_fc(env_g4, args, &r);
+            int run_ok = (r.rc == 0);
+            pr_free(&r);
+
+            static const char *snames[15] = {
+                "derive-a", "derive-b", "derive-c", "ratchets", "tri-chain-a", "tri-chain-b", "tri-chain-c", "env-root",
+                "gen-preflight-a", "gen-preflight-b", "gen-preflight-b2", "gen-preflight-b3", "gen-preflight-c", "union-a", "union-b"
+            };
+            int scnt[15], ecnt[15], sidx[15], eidx[15];
+            int si;
+            for (si = 0; si < 15; si++) { scnt[si] = 0; ecnt[si] = 0; sidx[si] = -1; eidx[si] = -1; }
+            int unknown = 0, ev = 0;
+            size_t ln = 0;
+            char *lb = fc_read_file(ord_log, &ln);
+            if (lb && ln > 0) {
+                char *p = lb;
+                while (*p) {
+                    char *nl = p;
+                    while (*nl && *nl != '\n') nl++;
+                    char line[256];
+                    size_t ll = (size_t)(nl - p);
+                    if (ll >= sizeof line) ll = sizeof line - 1;
+                    mm_copy(line, sizeof line, p, ll);
+                    line[ll] = 0;
+                    char *t1 = strchr(line, '\t');
+                    if (t1) {
+                        *t1 = 0;
+                        const char *kind = line, *st = t1 + 1;
+                        int hit = -1;
+                        for (si = 0; si < 15; si++) {
+                            if (strcmp(st, snames[si]) == 0) { hit = si; break; }
+                        }
+                        if (hit < 0) {
+                            unknown++;
+                        } else if (strcmp(kind, "START") == 0) {
+                            scnt[hit]++;
+                            if (sidx[hit] < 0) sidx[hit] = ev;
+                            ev++;
+                        } else if (strcmp(kind, "END") == 0) {
+                            ecnt[hit]++;
+                            eidx[hit] = ev;
+                            ev++;
+                        } else {
+                            unknown++;
+                        }
+                    }
+                    p = *nl ? nl + 1 : nl;
+                }
+            }
+            mm_free(lb);
+
+            int each_once = (unknown == 0);
+            for (si = 0; si < 15; si++) {
+                if (scnt[si] != 1 || ecnt[si] != 1 || sidx[si] < 0 || eidx[si] <= sidx[si]) each_once = 0;
+            }
+            int env_first = each_once;
+            if (env_first) {
+                for (si = 0; si < 15; si++) {
+                    if (si != 7 && sidx[si] <= eidx[7]) env_first = 0;
+                }
+            }
+            int wave2_ok = each_once &&
+                sidx[8] > eidx[7] && eidx[8] < sidx[13] &&
+                sidx[6] > eidx[7] && eidx[6] < sidx[13];
+            int wave4_ok = each_once;
+            if (wave4_ok) {
+                for (si = 0; si < 15; si++) {
+                    if (si == 7 || si == 8 || si == 6 || si == 13) continue;
+                    if (sidx[si] <= eidx[13]) wave4_ok = 0;
+                }
+            }
+            ck(run_ok && each_once && env_first && wave2_ok && wave4_ok,
+               "sched-wave-env-root-then-preflight-a-tri-chain-c-before-union-a-15-once", 0);
             cx_fmt(shcmd, sizeof shcmd, "cd '%s' && git reset -q --hard HEAD~1 && rm -f .git/unisacc.com.bak", repo_g4);
             fc_sh(g_root, shcmd, 15, &r); pr_free(&r);
         }
