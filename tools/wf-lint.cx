@@ -55,6 +55,9 @@ static void lint_file(const char *path) {
     int cur_job_line = 0, cur_job_has_to = 0, cur_job_macos = 0;
     int pending_checkout_line = 0, checkout_has_persist = 0, checkout_ind = 0;
 
+    int has_sha_input = 0, has_sha_verify = 0, has_ref_main = 0, ref_main_line = 0;
+    int is_probe_wf = (strstr(path, "probe") != 0);
+    int step_line = 0, step_has_to = 0, step_is_run = 0;
     int lno = 0;
     size_t i = 0;
     while (i < n) {
@@ -137,12 +140,26 @@ static void lint_file(const char *path) {
                         emit(path, "macos-gnu-timeout", lno, "GNU timeout used on macOS runner");
                     }
                 }
-                /* gh release download -p #label suspect */
+                /* gh release download -p #label suspect + R7 literal version tag */
                 {
                     char tmp[512]; int cl = tlen < 511 ? tlen : 511;
                     mm_copy(tmp, 512, t, cl); tmp[cl] = 0;
-                    if (strstr(tmp, "gh release download") && strstr(tmp, "#")) {
-                        emit(path, "asset-pattern-suspect", lno, "gh release download contains # label syntax");
+                    if (strstr(tmp, "gh release download")) {
+                        if (strstr(tmp, "#")) emit(path, "asset-pattern-suspect", lno, "gh release download contains # label syntax");
+                        const char *vt = strstr(tmp, " v0.");
+                        if (vt && vt[4] >= '0' && vt[4] <= '9') emit(path, "literal-tag-in-download", lno, "gh release download uses literal v0.x tag");
+                    }
+                    if (strstr(tmp, "shasum") || strstr(tmp, "sha256sum") || strstr(tmp, "rev-parse")) has_sha_verify = 1;
+                    if (tlen >= 9 && !strncmp(t, "ref: main", 9)) { has_ref_main = 1; ref_main_line = lno; }
+                }
+                /* R8: probe workflow step timeout-minutes tracking */
+                if (is_probe_wf) {
+                    if (t[0] == '-' && (tlen >= 2 && t[1] == ' ')) {
+                        if (step_line && step_is_run && !step_has_to) emit(path, "probe-step-unbounded", step_line, "probe run step missing timeout-minutes");
+                        step_line = lno; step_has_to = 0; step_is_run = (strstr(t, "run:") != 0);
+                    } else if (step_line) {
+                        if (tlen >= 16 && !strncmp(t, "timeout-minutes:", 16)) step_has_to = 1;
+                        if (tlen >= 4 && !strncmp(t, "run:", 4)) step_is_run = 1;
                     }
                 }
             }
@@ -169,9 +186,13 @@ static void lint_file(const char *path) {
     }
     if (cur_job[0] && !cur_job_has_to) emit(path, "job-unbounded", cur_job_line, cur_job);
     if (pending_checkout_line && !checkout_has_persist) emit(path, "checkout-persist-creds", pending_checkout_line, "missing persist-credentials: false");
+    if (is_probe_wf && step_line && step_is_run && !step_has_to) emit(path, "probe-step-unbounded", step_line, "probe run step missing timeout-minutes");
 
-    /* Check declared vs used dispatch inputs */
+    /* Check declared vs used dispatch inputs + R6/R7 */
     if (ndecl > 0) {
+        for (int d = 0; d < ndecl; d++) if (strstr(decl[d], "sha")) has_sha_input = 1;
+        if (has_sha_input && !has_sha_verify) emit(path, "sha-input-unverified", 0, "workflow has *sha* input without shasum/sha256sum/rev-parse verification");
+        if (has_sha_input && has_ref_main) emit(path, "ref-main-with-sha-input", ref_main_line, "ref: main used alongside *sha* input");
         for (int u = 0; u < nused; u++) {
             int ok = 0;
             for (int d = 0; d < ndecl; d++) if (!strcmp(decl[d], used[u])) { ok = 1; break; }
