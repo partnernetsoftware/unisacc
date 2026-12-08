@@ -750,6 +750,9 @@ static int wf_inventory(const char *outdir, int gen, const char *slug, const cha
     if (n < 0 || n >= (int)sizeof bytes - used) die("front inventory bound", slug);
     used += n;
     if (want_stub) {
+        n = snprintf(bytes + used, sizeof bytes - used, "gen%d-%s-stub-replay\t-1\t0\n", gen, slug);
+        if (n < 0 || n >= (int)sizeof bytes - used) die("front inventory bound", slug);
+        used += n;
         n = snprintf(bytes + used, sizeof bytes - used, "gen%d-%s-stub\t-1\t0\n", gen, slug);
         if (n < 0 || n >= (int)sizeof bytes - used) die("front inventory bound", slug);
         used += n;
@@ -776,6 +779,8 @@ static int known_front_phase(const char *root, const char *rev, const char *phas
         if (cx_fmt(tag, sizeof tag, "gen%d-%s-merge", gen, slugs[t])) die("fmt", "merge phase");
         if (!strcmp(tag, phase)) return 1;
         if (t < 2) {
+            if (cx_fmt(tag, sizeof tag, "gen%d-%s-stub-replay", gen, slugs[t])) die("fmt", "stub replay phase");
+            if (!strcmp(tag, phase)) return 1;
             if (cx_fmt(tag, sizeof tag, "gen%d-%s-stub", gen, slugs[t])) die("fmt", "stub phase");
             if (!strcmp(tag, phase)) return 1;
         }
@@ -793,15 +798,45 @@ static int under_dir(const char *path, const char *dir);
 static void clean_fp_phase(const char *outdir, const char *fp, const char *phase, int g, const char *slug, int idx);
 static int has_dotdot(const char *p);
 static int ck_done(const char *dir, const char *phase);
+static int wf_replay_sha_ok(const char *dest) {
+    char rp[4400], sp[4400], actual[65];
+    size_t rn = 0, sn = 0;
+    char *rb, *sb;
+    if (cx_fmt(rp, sizeof rp, "%s/replay.phase", dest) || cx_fmt(sp, sizeof sp, "%s/replay.phase.sha256", dest)) return 0;
+    sb = cx_read(sp, &sn);
+    if (!sb || sn < 64 || sn > 65 || (sn == 65 && sb[64] != '\n')) { free(sb); return 0; }
+    rb = cx_read(rp, &rn);
+    if (!rb || !rn || sy_sha256_hex(rb, (long)rn, actual)) { free(rb); free(sb); return 0; }
+    int ok = (memcmp(actual, sb, 64) == 0);
+    free(rb); free(sb);
+    return ok;
+}
 static void wf_stub(const char *root, const char *outdir, char *wft, char *prep, const char *target, char *phase, char *dest, const char *tag) {
-    char sc[4400], ns[4400];
+    char sc[4400], ns[4400], tag_replay[96];
     char *v[12];
-    int n = 0; long t0 = sy_now_ms();
+    int n = 0; long t0;
     if (cx_fmt(sc, sizeof sc, "%s/stub.c", dest) || cx_fmt(ns, sizeof ns, "%s/no-stub.txt", dest)) die("path", "stubc");
+    if (cx_fmt(tag_replay, sizeof tag_replay, "%s-replay", tag)) die("fmt", "stub-replay");
     if (ck_complete(outdir, tag, sc) || ck_complete(outdir, tag, ns)) { sy_printf("RESUME\t%s\n", tag); if (until_phase && !strcmp(until_phase, tag)) exit(0); return; }
-    wf_scrub_dest(outdir, dest);
+    if (wf_replay_sha_ok(dest)) {
+        sy_printf("RESUME\t%s\n", tag_replay);
+        if (!ck_done(outdir, tag_replay)) mark(outdir, tag_replay, 0);
+        if (until_phase && !strcmp(until_phase, tag_replay)) exit(0);
+    } else {
+        wf_scrub_dest(outdir, dest);
+        t0 = sy_now_ms();
+        n = 0;
+        v[n++] = wft; v[n++] = (char *)"--";
+        v[n++] = (char *)"stub-replay"; v[n++] = prep; v[n++] = (char *)target; v[n++] = phase; v[n++] = dest; v[n++] = 0;
+        { int rc = bound_sh_secs(root, v, cc_front()); if (rc) die_rc(rc, tag_replay, dest); }
+        if (!wf_replay_sha_ok(dest)) die("stub-replay sha verify", dest);
+        mark(outdir, tag_replay, sy_now_ms() - t0);
+        if (until_phase && !strcmp(until_phase, tag_replay)) exit(0);
+    }
+    t0 = sy_now_ms();
+    n = 0;
     v[n++] = wft; v[n++] = (char *)"--";
-    v[n++] = (char *)"stub"; v[n++] = prep; v[n++] = (char *)target; v[n++] = phase; v[n++] = dest; v[n++] = 0;
+    v[n++] = (char *)"stub-final"; v[n++] = prep; v[n++] = (char *)target; v[n++] = phase; v[n++] = dest; v[n++] = 0;
     { int rc = bound_sh_secs(root, v, cc_front()); if (rc) die_rc(rc, tag, dest); }
     mark(outdir, tag, sy_now_ms() - t0);
 }
