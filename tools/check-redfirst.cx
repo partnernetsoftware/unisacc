@@ -1,0 +1,121 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/check-redfirst.cx -- F1-F7 red/green fixtures for tools/redfirst.cx (devsvc redfirst). */
+
+static int failed = 0;
+static void ck(int ok, const char *name) {
+    if (ok) printf("PASS\tcheck-redfirst.%s\n", name);
+    else { printf("FAIL\tcheck-redfirst.%s\n", name); failed++; }
+}
+
+static int rf_exec(const char *cmd, char *out, size_t cap) {
+    char *av[4] = {(char *)"sh", (char *)"-c", (char *)cmd, 0};
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, 60, &o, &n);
+    if (out && cap > 0) {
+        out[0] = 0;
+        if (o && n > 0) {
+            size_t m = n >= cap ? cap - 1 : n;
+            mm_copy(out, (long)cap, o, (long)m);
+            out[m] = 0;
+        }
+    }
+    if (o) free(o);
+    return rc;
+}
+
+static void wfile(const char *repo, const char *rel, const char *body) {
+    char p[400];
+    if (!cx_fmt(p, sizeof p, "%s/%s", repo, rel)) cx_write(p, body, strlen(body));
+}
+
+static void gcommit(const char *repo, const char *msg, const char *tag) {
+    char cmd[1024], out[256];
+    if (!cx_fmt(cmd, sizeof cmd,
+        "git -C '%s' add -A && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git -C '%s' commit -q -m '%s' && git -C '%s' tag '%s'",
+        repo, repo, msg, repo, tag))
+        rf_exec(cmd, out, sizeof out);
+}
+
+int main(void) {
+    char dir[256], bin[300], repo[300], cmd[2048], out[8192];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-redfirst-%d-%ld", (int)getpid(), sy_wall_s())) return 2;
+    if (sy_mkdir(dir, 0755)) return 2;
+    if (cx_fmt(bin, sizeof bin, "%s/rf-bin", dir) ||
+        cx_fmt(repo, sizeof repo, "%s/repo", dir)) return 2;
+
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com -o '%s' tools/redfirst.cx 2>&1", bin)) return 2;
+    if (rf_exec(cmd, out, sizeof out) != 0) {
+        printf("FAIL\tcheck-redfirst.compile\n%s\n", out);
+        if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", dir)) rf_exec(cmd, out, sizeof out);
+        return 1;
+    }
+
+    if (cx_fmt(cmd, sizeof cmd, "mkdir -p '%s' && git -C '%s' init -q", repo, repo)) return 2;
+    rf_exec(cmd, out, sizeof out);
+    wfile(repo, "lib.h", "static int val(void){ return 0; }\n");
+    wfile(repo, "fx.cx", "#include \"lib.h\"\nint main(void){ printf(\"PASS\\tbase-ok\\n\"); return 0; }\n");
+    gcommit(repo, "base", "c_base");
+
+    /* F1: real fix -> PROVEN */
+    wfile(repo, "lib.h", "static int val(void){ return 1; }\n");
+    wfile(repo, "fx.cx", "#include \"lib.h\"\nint main(void){ printf(\"PASS\\tbase-ok\\n\"); if(val()==1) printf(\"PASS\\tbug-fixed\\n\"); else { printf(\"FAIL\\tbug-fixed\\n\"); return 1; } return 0; }\n");
+    gcommit(repo, "fix", "c_fix");
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --repo '%s' --base c_base --delivery c_fix --class behaviour --fixture fx.cx --strict 2>&1", bin, repo)) return 2;
+    int rc = rf_exec(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "verdict=PROVEN") && strstr(out, "red_on_parent=1\tgreen_on_delivery=1"), "f1-real-fix-proven");
+
+    /* F2: always-green new assertion -> NOT_RED */
+    if (!cx_fmt(cmd, sizeof cmd, "git -C '%s' checkout -q c_base", repo)) rf_exec(cmd, out, sizeof out);
+    wfile(repo, "fx.cx", "#include \"lib.h\"\nint main(void){ printf(\"PASS\\tbase-ok\\nPASS\\talways-green\\n\"); return 0; }\n");
+    gcommit(repo, "alwaysgreen", "c_ag");
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --repo '%s' --base c_base --delivery c_ag --class behaviour --fixture fx.cx --strict 2>&1", bin, repo)) return 2;
+    rc = rf_exec(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "verdict=NOT_RED"), "f2-always-green-not-red");
+
+    /* F3: parent fails to compile (zero PASS lines) -> INVALID_TREE */
+    if (!cx_fmt(cmd, sizeof cmd, "git -C '%s' checkout -q c_base", repo)) rf_exec(cmd, out, sizeof out);
+    wfile(repo, "lib.h", "static int new_fn(void){ return 1; }\n");
+    wfile(repo, "fx.cx", "#include \"lib.h\"\nint main(void){ if(new_fn()) printf(\"PASS\\tonly-new\\n\"); return 0; }\n");
+    gcommit(repo, "breakparent", "c_inv");
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --repo '%s' --base c_base --delivery c_inv --class behaviour --fixture fx.cx --strict 2>&1", bin, repo)) return 2;
+    rc = rf_exec(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "verdict=INVALID_TREE"), "f3-broken-parent-invalid-tree");
+
+    /* F4: newcode (target absent on parent) -> VACUOUS + mutation=needed */
+    if (!cx_fmt(cmd, sizeof cmd, "git -C '%s' checkout -q c_base", repo)) rf_exec(cmd, out, sizeof out);
+    wfile(repo, "newtool.cx", "int main(void){ printf(\"PASS\\tnew-tool\\n\"); return 0; }\n");
+    gcommit(repo, "newcode", "c_new");
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --repo '%s' --base c_base --delivery c_new --class newcode --fixture newtool.cx --target newtool.cx --strict 2>&1", bin, repo)) return 2;
+    rc = rf_exec(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "vacuous=1\tmutation=needed\tverdict=VACUOUS"), "f4-newcode-vacuous");
+
+    /* F5: refactor deleting an assertion -> refused (NOT_RED) */
+    if (!cx_fmt(cmd, sizeof cmd, "git -C '%s' checkout -q c_ag", repo)) rf_exec(cmd, out, sizeof out);
+    wfile(repo, "fx.cx", "#include \"lib.h\"\nint main(void){ printf(\"PASS\\tbase-ok\\n\"); return 0; }\n");
+    gcommit(repo, "shrink", "c_shrink");
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --repo '%s' --base c_ag --delivery c_shrink --class refactor --fixture fx.cx --strict 2>&1", bin, repo)) return 2;
+    rc = rf_exec(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "verdict=NOT_RED"), "f5-refactor-shrunk-refused");
+
+    /* F6: valid refactor (both sides all green, assertions preserved) -> REFACTOR_OK */
+    if (!cx_fmt(cmd, sizeof cmd, "git -C '%s' checkout -q c_ag", repo)) rf_exec(cmd, out, sizeof out);
+    wfile(repo, "lib.h", "static int val(void){ return 0 + 0; }\n");
+    gcommit(repo, "refok", "c_refok");
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --repo '%s' --base c_ag --delivery c_refok --class refactor --fixture fx.cx --strict 2>&1", bin, repo)) return 2;
+    rc = rf_exec(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "verdict=REFACTOR_OK"), "f6-refactor-ok");
+
+    /* F7: stale patch_sha -> STALE_PATCH_SHA */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --repo '%s' --base c_base --delivery c_fix --class behaviour --fixture fx.cx --patch-sha 0000000000000000000000000000000000000000000000000000000000000000 --strict 2>&1", bin, repo)) return 2;
+    rc = rf_exec(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "verdict=STALE_PATCH_SHA"), "f7-stale-patch-sha-refused");
+
+    if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", dir)) rf_exec(cmd, out, sizeof out);
+    printf("check-redfirst failed=%d\n", failed);
+    if (!failed) printf("CHECK_REDFIRST\n");
+    return failed ? 1 : 0;
+}

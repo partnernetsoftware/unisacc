@@ -1,0 +1,214 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/redfirst.cx -- mechanical red-first proof on privtree kind=verify trees (report-only default).
+ *   redfirst --repo DIR --base REF --delivery REF --class behaviour|refactor|newcode --fixture PATH [--patch-sha SHA64] [--strict]
+ * Never treats rc=1 as red: red requires named "FAIL\t<name>" lines with >=1 "PASS\t" line proving a valid tree.
+ * Check: tools/check-redfirst.cx. */
+
+typedef struct {
+    char names[256][128];
+    int n;
+} name_set;
+
+static int ns_has(const name_set *s, const char *nm) {
+    for (int i = 0; i < s->n; i++) if (!strcmp(s->names[i], nm)) return 1;
+    return 0;
+}
+
+static void ns_add(name_set *s, const char *nm) {
+    if (!nm || !nm[0] || s->n >= 256 || ns_has(s, nm)) return;
+    tx_copy(s->names[s->n], 128, nm, strlen(nm));
+    s->n++;
+}
+
+static int rf_sh(const char *cmd, char *out, size_t cap, int secs) {
+    char *av[4];
+    av[0] = (char *)"sh"; av[1] = (char *)"-c"; av[2] = (char *)cmd; av[3] = 0;
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, secs, &o, &n);
+    if (out && cap > 0) {
+        size_t m = n < cap - 1 ? n : cap - 1;
+        if (m && o) mm_copy(out, (long)cap, o, (long)m);
+        out[m] = 0;
+    }
+    if (o) free(o);
+    return rc;
+}
+
+static void parse_pf(const char *out, name_set *pass, name_set *fail) {
+    pass->n = 0; fail->n = 0;
+    const char *p = out;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len > 5 && (!strncmp(p, "PASS\t", 5) || !strncmp(p, "FAIL\t", 5))) {
+            int is_pass = (p[0] == 'P');
+            const char *nm = p + 5;
+            size_t nl = len - 5;
+            const char *tab = memchr(nm, '\t', nl);
+            if (tab) nl = (size_t)(tab - nm);
+            while (nl > 0 && (nm[nl - 1] == '\r' || nm[nl - 1] == ' ')) nl--;
+            if (nl > 0 && nl < 127) {
+                char buf[128];
+                mm_copy(buf, 128, nm, (long)nl); buf[nl] = 0;
+                if (is_pass) ns_add(pass, buf);
+                else ns_add(fail, buf);
+            }
+        }
+        p = e ? e + 1 : 0;
+    }
+}
+
+static int run_fixture(const char *work_dir, const char *launcher, const char *fx_rel, name_set *pass, name_set *fail) {
+    char cmd[2048], out[16384];
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && sh '%s' '%s' -- 2>&1", work_dir, launcher, fx_rel)) return 2;
+    int rc = rf_sh(cmd, out, sizeof out, 45);
+    parse_pf(out, pass, fail);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    const char *repo = ".", *base = 0, *deliv = 0, *cls = "behaviour", *fx = 0, *want_sha = 0, *target_file = 0;
+    int strict = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--repo") && i + 1 < argc) repo = argv[++i];
+        else if (!strcmp(argv[i], "--base") && i + 1 < argc) base = argv[++i];
+        else if (!strcmp(argv[i], "--delivery") && i + 1 < argc) deliv = argv[++i];
+        else if (!strcmp(argv[i], "--class") && i + 1 < argc) cls = argv[++i];
+        else if (!strcmp(argv[i], "--fixture") && i + 1 < argc) fx = argv[++i];
+        else if (!strcmp(argv[i], "--target") && i + 1 < argc) target_file = argv[++i];
+        else if (!strcmp(argv[i], "--patch-sha") && i + 1 < argc) want_sha = argv[++i];
+        else if (!strcmp(argv[i], "--strict")) strict = 1;
+        else { fprintf(stderr, "REFUSE redfirst: unknown arg %s\n", argv[i]); return 2; }
+    }
+    if (!base || !deliv || !fx) {
+        fprintf(stderr, "usage: redfirst --repo DIR --base REF --delivery REF --class behaviour|refactor|newcode --fixture PATH [--target FILE] [--patch-sha SHA] [--strict]\n");
+        return 2;
+    }
+    if (strcmp(cls, "behaviour") && strcmp(cls, "refactor") && strcmp(cls, "newcode")) {
+        fprintf(stderr, "REFUSE redfirst: invalid --class %s\n", cls);
+        return 2;
+    }
+
+    char cmd[2048], base_sha[128], deliv_sha[128], patch_sha[128], launcher[1024];
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --verify '%s^{commit}'", repo, base)) return 2;
+    if (rf_sh(cmd, base_sha, sizeof base_sha, 15) != 0) return 2;
+    while (strlen(base_sha) > 0 && base_sha[strlen(base_sha) - 1] == '\n') base_sha[strlen(base_sha) - 1] = 0;
+
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --verify '%s^{commit}'", repo, deliv)) return 2;
+    if (rf_sh(cmd, deliv_sha, sizeof deliv_sha, 15) != 0) return 2;
+    while (strlen(deliv_sha) > 0 && deliv_sha[strlen(deliv_sha) - 1] == '\n') deliv_sha[strlen(deliv_sha) - 1] = 0;
+
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s' diff '%s' '%s' | sha256sum | cut -d' ' -f1", repo, base_sha, deliv_sha)) return 2;
+    if (rf_sh(cmd, patch_sha, sizeof patch_sha, 15) != 0) return 2;
+    while (strlen(patch_sha) > 0 && patch_sha[strlen(patch_sha) - 1] == '\n') patch_sha[strlen(patch_sha) - 1] = 0;
+
+    if (want_sha && strcmp(want_sha, patch_sha) != 0) {
+        printf("REDFIRST\tbase=%s\tpatch_sha=%s\tclass=%s\tfixture=%s\tnew=0\tred_on_parent=0\tgreen_on_delivery=0\tparent_pass=0\tvacuous=0\tmutation=none\tverdict=STALE_PATCH_SHA\n",
+            base_sha, patch_sha, cls, fx);
+        return strict ? 1 : 0;
+    }
+
+    /* Locate unisacc.com launcher */
+    if (cx_fmt(cmd, sizeof cmd, "realpath ./unisacc.com")) return 2;
+    if (rf_sh(cmd, launcher, sizeof launcher, 10) != 0) return 2;
+    while (strlen(launcher) > 0 && launcher[strlen(launcher) - 1] == '\n') launcher[strlen(launcher) - 1] = 0;
+
+    /* Build parent & delivery trees via privtree make --kind verify */
+    char p_out[300], d_out[300], tmp_o[1024];
+    long now_s = sy_wall_s();
+    if (cx_fmt(p_out, sizeof p_out, "/tmp/rf-%d-%ld-parent", (int)getpid(), now_s) ||
+        cx_fmt(d_out, sizeof d_out, "/tmp/rf-%d-%ld-deliv", (int)getpid(), now_s)) return 2;
+
+    if (cx_fmt(cmd, sizeof cmd, "sh '%s' tools/privtree.cx -- make --repo '%s' --rev '%s' --branch main --kind verify --out '%s' --ttl-s 300 2>&1",
+        launcher, repo, base_sha, p_out)) return 2;
+    int p_mk = rf_sh(cmd, tmp_o, sizeof tmp_o, 60);
+    if (cx_fmt(cmd, sizeof cmd, "sh '%s' tools/privtree.cx -- make --repo '%s' --rev '%s' --branch main --kind verify --out '%s' --ttl-s 300 2>&1",
+        launcher, repo, deliv_sha, d_out)) return 2;
+    int d_mk = rf_sh(cmd, tmp_o, sizeof tmp_o, 60);
+
+    const char *verdict = "INVALID_TREE";
+    int n_new = 0, n_red = 0, n_green = 0, p_pass = 0, vac = 0;
+    const char *mut = "none";
+
+    if (p_mk == 0 && d_mk == 0) {
+        char p_work[340], d_work[340], p_fx[512], d_fx[512];
+        if (!cx_fmt(p_work, sizeof p_work, "%s/work", p_out) &&
+            !cx_fmt(d_work, sizeof d_work, "%s/work", d_out) &&
+            !cx_fmt(p_fx, sizeof p_fx, "%s/work/%s", p_out, fx) &&
+            !cx_fmt(d_fx, sizeof d_fx, "%s/work/%s", d_out, fx)) {
+            /* Check newcode vacuous */
+            int target_absent = 0;
+            if (!strcmp(cls, "newcode")) {
+                char p_tgt[512];
+                const char *tf = target_file ? target_file : fx;
+                if (!cx_fmt(p_tgt, sizeof p_tgt, "%s/work/%s", p_out, tf) && sy_exists(p_tgt) != 1)
+                    target_absent = 1;
+            }
+            if (target_absent) {
+                vac = 1;
+                mut = "needed";
+                verdict = "VACUOUS";
+            } else {
+                name_set p_old_pass, p_old_fail, p_new_pass, p_new_fail, d_pass, d_fail;
+                p_old_pass.n = 0; p_old_fail.n = 0;
+                int had_parent_fx = (sy_exists(p_fx) == 1);
+                if (had_parent_fx) run_fixture(p_work, launcher, fx, &p_old_pass, &p_old_fail);
+
+                /* Run delivery fixture on delivery tree */
+                int rc_d = run_fixture(d_work, launcher, fx, &d_pass, &d_fail);
+
+                /* Copy delivery fixture onto parent tree and run */
+                size_t dfn = 0; char *dfb = cx_read(d_fx, &dfn);
+                int rc_p = 2;
+                if (dfb) {
+                    cx_write(p_fx, dfb, dfn);
+                    free(dfb);
+                    rc_p = run_fixture(p_work, launcher, fx, &p_new_pass, &p_new_fail);
+                }
+
+                p_pass = p_new_pass.n;
+                if (rc_d == 2 || rc_p == 2 || d_pass.n == 0 || (p_new_pass.n == 0 && p_new_fail.n == 0)) {
+                    verdict = "INVALID_TREE";
+                } else if (!strcmp(cls, "refactor")) {
+                    /* Parent fixture on delivery code + delivery fixture on parent code both all green, no shrunk assertions */
+                    int shrunk = 0;
+                    for (int i = 0; i < p_old_pass.n; i++) {
+                        if (!ns_has(&d_pass, p_old_pass.names[i])) { shrunk = 1; break; }
+                    }
+                    if (d_fail.n == 0 && p_new_fail.n == 0 && !shrunk && d_pass.n >= p_old_pass.n)
+                        verdict = "REFACTOR_OK";
+                    else
+                        verdict = "NOT_RED";
+                } else {
+                    /* behaviour: new names = d_pass \ p_old_pass; every new name must FAIL on parent and PASS on delivery; parent_pass >= 1 */
+                    for (int i = 0; i < d_pass.n; i++) {
+                        const char *nm = d_pass.names[i];
+                        if (!ns_has(&p_old_pass, nm)) {
+                            n_new++;
+                            int is_red = ns_has(&p_new_fail, nm);
+                            if (is_red) n_red++;
+                            n_green++;
+                            printf("RF_ROW\tname=%s\tparent=%s\tdelivery=PASS\n", nm, is_red ? "FAIL" : (ns_has(&p_new_pass, nm) ? "PASS" : "ABSENT"));
+                        }
+                    }
+                    if (p_new_pass.n == 0) verdict = "INVALID_TREE";
+                    else if (d_fail.n == 0 && n_new > 0 && n_red == n_new && n_green == n_new) verdict = "PROVEN";
+                    else verdict = "NOT_RED";
+                }
+            }
+        }
+    }
+
+    /* Clean up privtrees and prune their registry rows */
+    if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s' '%s' && sh '%s' tools/privtree.cx -- gc --root /tmp/rf-none --repo '%s' >/dev/null 2>&1 || true",
+        p_out, d_out, launcher, repo)) rf_sh(cmd, tmp_o, sizeof tmp_o, 15);
+
+    printf("REDFIRST\tbase=%s\tpatch_sha=%s\tclass=%s\tfixture=%s\tnew=%d\tred_on_parent=%d\tgreen_on_delivery=%d\tparent_pass=%d\tvacuous=%d\tmutation=%s\tverdict=%s\n",
+        base_sha, patch_sha, cls, fx, n_new, n_red, n_green, p_pass, vac, mut, verdict);
+    if (!strict) return 0;
+    return (!strcmp(verdict, "PROVEN") || !strcmp(verdict, "REFACTOR_OK")) ? 0 : 1;
+}
