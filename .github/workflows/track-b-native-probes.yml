@@ -203,6 +203,10 @@ jobs:
     permissions:
       contents: write # GitHub requires this to read a private draft release.
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - name: Verify bundle and run three kernels on one host
         shell: bash
         env:
@@ -224,8 +228,23 @@ jobs:
           cat identity.tsv
           test -x ./diag-host
           file ./diag-host
-          if command -v gtimeout >/dev/null; then bound=gtimeout; else bound=timeout; fi
-          command -v "$bound" >/dev/null
+          command -v cc >/dev/null
+          test -r "$GITHUB_WORKSPACE/tools/bound"
+          run_stage() {
+            local stage="$1" rc
+            shift
+            if sh "$GITHUB_WORKSPACE/tools/bound" 55 "$@"; then
+              return 0
+            else
+              rc=$?
+              printf 'NATK_STAGE_FAIL stage=%s rc=%s\n' "$stage" "$rc" >&2
+              return "$rc"
+            fi
+          }
+          stage_failed() {
+            cat "$1" >&2
+            exit "$2"
+          }
           unset UNISA_KERNEL UNISA_KERNEL_SHA
           export UNISACC_RUN_CACHE=0 UNISACC_RR_TIME=1 UNISACC_JOBS=1
           export UNISACC_KERNEL="$work/original.kernel"
@@ -233,17 +252,20 @@ jobs:
           export UNISACC_KERNEL_SHA UNISACC_CACHE_DIR="$work/cache-prep"
           mkdir -m 700 "$UNISACC_CACHE_DIR"
           route=(--route osx/x86_64/run/O0 --res run-forward --source plain.c)
-          "$bound" 55 ./diag-host stream e2 "${route[@]}" < plain.c > p0 2>evidence/e2.err
-          "$bound" 55 ./diag-host stream e1 "${route[@]}" < p0 > p1 2>evidence/e1.err
+          run_stage prep.e2 ./diag-host stream e2 "${route[@]}" < plain.c > p0 2>evidence/e2.err ||
+            stage_failed evidence/e2.err "$?"
+          run_stage prep.e1 ./diag-host stream e1 "${route[@]}" < p0 > p1 2>evidence/e1.err ||
+            stage_failed evidence/e1.err "$?"
           shasum -a 256 plain.c p1 | tee evidence/inputs.sha256
           for arm in original empty diagnostic; do
             export UNISACC_KERNEL="$work/$arm.kernel" UNISACC_CACHE_DIR="$work/cache-$arm"
             UNISACC_KERNEL_SHA=$(shasum -a 256 "$UNISACC_KERNEL" | cut -d ' ' -f1)
             mkdir -m 700 "$UNISACC_CACHE_DIR"
-            { time -p "$bound" 55 ./diag-host stream e3 "${route[@]}" < p1 > "$arm.e3"; } \
-              2>"evidence/$arm.e3.err"
-            { time -p "$bound" 55 ./diag-host -O0 -o image.out plain.c; } \
-              >"evidence/$arm.reference.stdout" 2>"evidence/$arm.reference.err"
+            { time -p run_stage "$arm.e3" ./diag-host stream e3 "${route[@]}" < p1 > "$arm.e3"; } \
+              2>"evidence/$arm.e3.err" || stage_failed "evidence/$arm.e3.err" "$?"
+            { time -p run_stage "$arm.reference" ./diag-host -O0 -o image.out plain.c; } \
+              >"evidence/$arm.reference.stdout" 2>"evidence/$arm.reference.err" ||
+              stage_failed "evidence/$arm.reference.err" "$?"
             mv image.out "$arm.reference"
             grep -HE '^(real |RR_TIME|NATK_RUN)' "evidence/$arm.e3.err" "evidence/$arm.reference.err"
           done
