@@ -726,11 +726,54 @@ int mc_image_map(const char key[65], unsigned char **out, unsigned long *olen) {
     *out = b + MI_HEAD; *olen = (unsigned long)(st.size - MI_HEAD);
     return 1;
 }
-/* Member identity hint (avoids hashing the raw model for the image key). The stage loader names
-   the member it is about to hand over: package identity (stat of $UNISACC_CONTAINER: dev, ino,
-   size, mtime_ns), route, stage, member CRC32 and length. The key is the sha256 of that short
-   text. It is used once, and only for the exact byte span named (same pointer and length);
-   anything else, or no container, falls back to the sha256 of the raw bytes. */
+/* Packaged model images are build material, independent of the user cache. */
+static const char mc_embedded_tag[16] = "UNIMAT1\nLE64";
+enum { MC_EMBEDDED_HEAD = 144, MC_EMBEDDED_MAX = 16777216 };
+static const unsigned char *mc_embedded_raw, *mc_embedded_bytes;
+static long mc_embedded_raw_n, mc_embedded_n;
+
+void mc_embedded_hint(const unsigned char *raw, long raw_n, const unsigned char *bytes, long n) {
+    mc_embedded_raw = raw; mc_embedded_raw_n = raw_n;
+    mc_embedded_bytes = bytes; mc_embedded_n = n;
+}
+
+unsigned char *mc_embedded_pack(const unsigned char *raw, long raw_n,
+                                const unsigned char *img, long img_n) {
+    char raw_sha[65], img_sha[65];
+    if (sizeof(void *) != 8 || img_n < 8 || img_n > MC_EMBEDDED_MAX ||
+        !mm_same(img, "UNIMI1\0\0", 8) || sy_sha256_hex(raw, raw_n, raw_sha) ||
+        sy_sha256_hex(img, img_n, img_sha)) return 0;
+    unsigned char *b = mm_alloc(MC_EMBEDDED_HEAD + img_n);
+    if (!b) return 0;
+    mm_copy(b, 16, mc_embedded_tag, 16);
+    mm_copy(b + 16, 64, raw_sha, 64);
+    mm_copy(b + 80, 64, img_sha, 64);
+    mm_copy(b + MC_EMBEDDED_HEAD, img_n, img, img_n);
+    return b;
+}
+
+/* Each offer is tied to one exact raw span and consumed even on mismatch. */
+int mc_embedded_take(const unsigned char *raw, long raw_n, const unsigned char **img, long *n) {
+    int match = mc_embedded_raw && raw == mc_embedded_raw && raw_n == mc_embedded_raw_n;
+    const unsigned char *b = mc_embedded_bytes;
+    long z = mc_embedded_n;
+    char hex[65];
+    mc_embedded_hint(0, 0, 0, 0);
+    if (!match) return 0;
+    if (!b && !z) return 2; /* legacy package layout */
+    if (!b || sizeof(void *) != 8 || z < MC_EMBEDDED_HEAD + 8 ||
+        z > MC_EMBEDDED_HEAD + MC_EMBEDDED_MAX || !mm_same(b, mc_embedded_tag, 16) ||
+        sy_sha256_hex(raw, raw_n, hex) || !mm_same(b + 16, hex, 64) ||
+        sy_sha256_hex(b + MC_EMBEDDED_HEAD, z - MC_EMBEDDED_HEAD, hex) || !mm_same(b + 80, hex, 64))
+        return -1;
+    *img = b + MC_EMBEDDED_HEAD;
+    *n = z - MC_EMBEDDED_HEAD;
+    return 1;
+}
+
+/* Member cache key: package stat identity, route, stage, member CRC32 and length.
+   A hint serves exactly one raw span (same pointer and length); anything else
+   falls back to hashing the raw bytes. */
 static const unsigned char *mc_hint_ptr;
 static long mc_hint_len;
 static char mc_hint_key[65];
@@ -769,7 +812,10 @@ int mc_member_key(const unsigned char *raw, long n, char key[65]) {
     mc_hint_ptr = 0; mc_hint_len = 0;
     return 0;
 }
-void mc_member_hint_clear(void) { mc_hint_ptr = 0; mc_hint_len = 0; }
+void mc_member_hint_clear(void) {
+    mc_hint_ptr = 0; mc_hint_len = 0;
+    mc_embedded_hint(0, 0, 0, 0);
+}
 /* One RR_TIME line per decode with the raw model size and its image size (0 when none). */
 void mc_image_note(unsigned long raw, unsigned long image, int hit) {
     const char *e = sy_env("UNISACC_RR_TIME");

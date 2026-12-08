@@ -73,6 +73,9 @@
 #pragma unisa use cxlib.chainroot
 #pragma cx use cxlib.chainsnaplock
 #pragma unisa use cxlib.envcompat
+#pragma cx use runtime.model_decode
+#pragma cx use runtime.model_lifetime
+#pragma cx use runtime.modelcache
 
 #define RB_FILES 128
 #define RB_REL 192
@@ -516,7 +519,9 @@ static int rb_executor_identity(const char *manifest, long mn, const char *blob,
     long at = (long)strlen(header);
     char sha[65];
     if (n < 40 || n > 1048576UL || !tx_prefix(blob, (long)n, "UNIKERN1", 8) ||
-        mn < at || mn > 16384 || !tx_prefix(manifest, mn, header, at)) return -1;
+        mn < at || mn > 16384 ||
+        (!tx_prefix(manifest, mn, header, at) &&
+         !tx_prefix(manifest, mn, "# tape-executor-v2 abi=sysv-tape-vm-v1\n", at))) return -1;
     for (int i = 0; i < 7; i++) {
         long e = tx_chr(manifest + at, mn - at, '\n');
         long prefix = (long)strlen(fields[i]);
@@ -552,7 +557,7 @@ static int rb_verify_pkg_executor(const unsigned char *buf, const CxPackage *pkg
     if (!asset[0] && !asset[1]) return 0;
     if (!asset[0] || !asset[1] || rb_executor_identity((const char *)buf + asset[1]->data, asset[1]->len,
             (const char *)buf + asset[0]->data, (size_t)asset[0]->len)) return -1;
-    return 1;
+    return buf[asset[1]->data + sizeof "# tape-executor-v" - 1] - '0';
 }
 
 static void rb_load_embed_executor(const char *dir, RbEmbedTape *et) {
@@ -2165,7 +2170,7 @@ static int rb_slice(int argc, char **argv) {
 
 /* Build the distributable package only after the bootstrap generations finish.
    Resolve hot members through the package directory; physical indices may move. */
-static int rb_release_models(const char *input, const char *output, int require_m1_tape) {
+static int rb_release_models(const char *input, const char *output, int require_m1_tape, int require_e3) {
     int selected[7];
     size_t n;
     unsigned char *file = (unsigned char *)cx_read(input, &n);
@@ -2187,6 +2192,11 @@ static int rb_release_models(const char *input, const char *output, int require_
         rb_die("release models: missing required tape/lnx-x86_64/* F records");
     int executor = rb_verify_pkg_executor(file, p);
     if (executor < 0) rb_die("release models: invalid tape executor records");
+    if (require_e3 && !executor) rb_die("release models: missing executor identity for e3 image layout");
+    if (executor > 1) rb_die("release models: package already has e3 image layout");
+    unsigned char *e3_material = 0;
+    long e3_material_n = 0;
+    int e3_index = -1;
     if (sn_count() != 7) rb_die("release models: changed image stage inventory");
     for (int h = 0; h < 7; h++) {
         const char *official, *stage;
@@ -2200,10 +2210,23 @@ static int rb_release_models(const char *input, const char *output, int require_
             }
         }
         if (selected[h] < 0) rb_die("release models: missing stage");
+        if (tx_eqz(stage, "e3")) e3_index = selected[h];
         for (int j = 0; j < h; j++)
             if (selected[h] == selected[j]) rb_die("release models: aliased hot stages");
     }
     long last = 0;
+    if (executor) {
+        if (ec_setenv("UNISACC_RUN_CACHE", "0", 1)) rb_die("release models: disable image cache");
+        if (e3_index < 0) rb_die("release models: missing e3");
+        /* Other routes may intentionally use a distinct diagnostic e3 model. */
+        while (last < p->n && file[last] != '\n') last++;
+        if (last >= p->n) rb_die("release models: missing header end");
+        last++;
+        char head[96];
+        if (cx_fmt(head, sizeof head, "P 4 %d %d %d\n", p->m, p->s, p->nr + 1))
+            rb_die("release models: header");
+        rb_put(&out, head, strlen(head));
+    }
     for (int i = 0; i < p->m; i++) {
         int wanted = 0;
         for (int h = 0; h < 7; h++) if (selected[h] == i) wanted = 1;
@@ -2222,17 +2245,53 @@ static int rb_release_models(const char *input, const char *output, int require_
         if (cx_fmt(row,sizeof row,"M %d %d 0 %u\n",rawlen,rawlen,p->crc[i])) rb_die("release models: header");
         rb_put(&out,row,strlen(row));
         rb_put(&out,raw,rawlen);
+        if (executor && i == e3_index) {
+            CxDecode model = {0};
+            unsigned char *image = 0;
+            unsigned long image_n = 0;
+            model.allocate = rb_alloc; model.release = rb_drop;
+            if (cxmd_decode(&model, raw, rawlen) || cxmd_image(&model.model, rb_alloc, &image, &image_n))
+                rb_die("release models: e3 image construction");
+            e3_material = mc_embedded_pack(raw, rawlen, image, (long)image_n);
+            if (!e3_material) rb_die("release models: e3 image identity");
+            e3_material_n = (long)image_n + MC_EMBEDDED_HEAD;
+            mm_free(image);
+            cxml_release(&model.model, rb_drop);
+        }
         mm_free(raw);
         last = p->off[i] + p->len[i];
     }
-    rb_put(&out,file+last,p->n-last);
+    if (executor) {
+        long first_resource = (long)p->off[p->m - 1] + p->len[p->m - 1];
+        rb_put(&out, file + last, first_resource - last);
+        for (int i = 0; i < p->nr; i++) {
+            const CxPackageResource *r = &p->res[i];
+            if (tx_same((const char *)file + r->name, r->n, rb_executor_keys[1], strlen(rb_executor_keys[1]))) {
+                file[r->data + sizeof "# tape-executor-v" - 1] = '2';
+                rb_emit_verbatim(&out, file + r->name, r->n, file + r->data, r->len,
+                                 r->len, 0, dz_crc32(0, file + r->data, r->len));
+            } else {
+                rb_emit_verbatim(&out, file + r->name, r->n, file + r->data,
+                                 r->len, r->rawlen, r->codec, r->crc);
+            }
+        }
+    } else rb_put(&out,file+last,p->n-last);
+    if (executor) {
+        static const unsigned char key[] = "model/e3.unimi1";
+        if (!e3_material) rb_die("release models: missing e3 image");
+        rb_emit_verbatim(&out, key, sizeof key - 1, e3_material, e3_material_n,
+                         e3_material_n, 0, dz_crc32(0, e3_material, e3_material_n));
+        mm_free(e3_material);
+    }
     if (tape_in == tape_want || executor) {
         CxPackageDecode out_chk = {0};
         out_chk.allocate = rb_alloc;
         out_chk.release = rb_drop;
-        if (cxpk_decode(&out_chk, out.p, out.n) || rb_verify_pkg_m1_tape(out.p, &out_chk.package) != tape_in ||
-            rb_verify_pkg_executor(out.p, &out_chk.package) != executor)
+        if (cxpk_decode(&out_chk, out.p, out.n)) rb_die(out_chk.why);
+        if (rb_verify_pkg_m1_tape(out.p, &out_chk.package) != tape_in)
             rb_die("release models: lost tape resource records in output");
+        if (rb_verify_pkg_executor(out.p, &out_chk.package) != (executor ? 2 : 0))
+            rb_die("release models: output executor identity mismatch");
         cxpl_release(&out_chk.package, rb_drop);
     }
     unsigned char footer[16] = "UNIPKG1\n";
@@ -2246,8 +2305,11 @@ static int rb_release_models(const char *input, const char *output, int require_
 }
 
 int main(int argc, char **argv) {
-    if (argc == 4 && tx_eqz(argv[1], "release-models")) return rb_release_models(argv[2], argv[3], 0);
-    if (argc == 5 && tx_eqz(argv[1], "release-models") && tx_eqz(argv[4], "--require-m1-tape")) return rb_release_models(argv[2], argv[3], 1);
+    if (argc == 4 && tx_eqz(argv[1], "release-models")) return rb_release_models(argv[2], argv[3], 0, 0);
+    if (argc == 5 && tx_eqz(argv[1], "release-models")) {
+        if (tx_eqz(argv[4], "--require-m1-tape")) return rb_release_models(argv[2], argv[3], 1, 0);
+        if (tx_eqz(argv[4], "--require-e3-image")) return rb_release_models(argv[2], argv[3], 1, 1);
+    }
     const char *rev = "HEAD";
     int i;
     if (argc >= 3 && tx_eqz(argv[1], "--rev")) {
