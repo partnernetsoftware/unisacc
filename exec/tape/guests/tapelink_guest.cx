@@ -234,8 +234,12 @@ static void tl_os(TlOut *o, const char *s, long long n) {
 }
 
 static void tl_o(TlOut *o, int c) {
-    char ch = (char)(c & 255);
-    tl_os(o, &ch, 1);
+    if (o->len < o->cap && !o->overflow) {
+        o->out[o->len] = (char)(c & 255);
+    } else {
+        o->overflow = 1;
+    }
+    o->len++;
 }
 
 static void tl_num(TlOut *o, int v) {
@@ -596,11 +600,11 @@ static int tl_word(const char *t, int p, int e) {
 }
 
 static int tl_slot(const char *s, int n) {
-    unsigned long long hv = 5381ULL;
+    unsigned int hv = 5381u;
     int k;
     int h;
-    for (k = 0; k < n; k++) hv = (hv * 33ULL + (unsigned long long)(s[k] & 255)) & 4294967295ULL;
-    h = (int)(hv & (unsigned long long)(TLNK_UNIT_HASH - 1));
+    for (k = 0; k < n; k++) hv = hv * 33u + (unsigned int)(unsigned char)s[k];
+    h = (int)(hv & (unsigned int)(TLNK_UNIT_HASH - 1));
     while (g_hepoch[h] == g_epoch) {
         if (g_hlen[h] == n) {
             const char *p = g_t + g_hat[h] - 1;
@@ -649,19 +653,34 @@ static void tl_name(TlOut *o, const char *s, int n, int u) {
 
 static void tl_operands(TlOut *o, const char *t, int seg, int p, int e, int u) {
     int q, m;
+    const unsigned char *idtab;
+    const unsigned int *hepoch = g_hepoch;
+    const int *hlen = g_hlen;
+    const int *hat = g_hat;
+    const int *hkind = g_hkind;
+    unsigned int ep = g_epoch;
+    const char *gt = g_t;
+    int has_vreg = g_unit_has_vreg;
     if (!g_idtab_ready) tl_init_idtab();
+    idtab = g_idtab;
     while (p < e) {
         unsigned char c0 = (unsigned char)t[p];
-        unsigned char tc = g_idtab[c0];
+        unsigned char tc = idtab[c0];
         if (tc & 2) {
-            if (!g_unit_has_vreg && (c0 == 118 || c0 == 114 || c0 == 116) &&
+            unsigned int hv;
+            int h;
+            if (!has_vreg && (c0 == 118 || c0 == 114 || c0 == 116) &&
                 p + 1 < e && t[p + 1] >= 48 && t[p + 1] <= 57) {
                 p += 2;
-                while (p < e && g_idtab[(unsigned char)t[p]]) p++;
+                while (p < e && idtab[(unsigned char)t[p]]) p++;
                 continue;
             }
+            hv = 5381u * 33u + (unsigned int)c0;
             q = p + 1;
-            while (q < e && g_idtab[(unsigned char)t[q]]) q++;
+            while (q < e && idtab[(unsigned char)t[q]]) {
+                hv = hv * 33u + (unsigned int)(unsigned char)t[q];
+                q++;
+            }
             m = q - p;
             if (c0 == 95) {
                 if (m == 8 && tl_same(t + p, 8, "__init_u", 8)) {
@@ -675,18 +694,28 @@ static void tl_operands(TlOut *o, const char *t, int seg, int p, int e, int u) {
                     continue;
                 }
             }
-            if (tl_kind(t + p, m) == 1) {
-                if (p > seg) tl_os(o, t + seg, p - seg);
-                tl_os(o, "__u", 3); tl_num(o, u); tl_o(o, 95);
-                tl_os(o, t + p, m);
-                seg = q;
+            h = (int)(hv & (unsigned int)(TLNK_UNIT_HASH - 1));
+            while (hepoch[h] == ep) {
+                if (hlen[h] == m) {
+                    const char *hp = gt + hat[h] - 1;
+                    if (m <= 0 || __tape_mem_cmp(hp, t + p, (long)m) == 0) {
+                        if (hkind[h] == 1) {
+                            if (p > seg) tl_os(o, t + seg, p - seg);
+                            tl_os(o, "__u", 3); tl_num(o, u); tl_o(o, 95);
+                            tl_os(o, t + p, m);
+                            seg = q;
+                        }
+                        break;
+                    }
+                }
+                h = (h + 1) & (TLNK_UNIT_HASH - 1);
             }
             p = q;
             continue;
         }
         if (tc) {
             p++;
-            while (p < e && g_idtab[(unsigned char)t[p]]) p++;
+            while (p < e && idtab[(unsigned char)t[p]]) p++;
             continue;
         }
         if (c0 == 34) {
@@ -763,14 +792,16 @@ static int tl_unitver_core(TlOut *o, const char *t, int n) {
     while (i < n) {
         e = (int)tl_find_nl(t, i, n);
         if (e == n) break;
-        if (e - i >= 4 && tl_same(t + i, 4, ".end", 4) &&
-            (e - i == 4 || t[i + 4] == 32 || t[i + 4] == 9 || t[i + 4] == 13 || t[i + 4] == 59)) {
-            if (e - i == 4 && e + 1 == n) return 0;
-            break;
-        }
-        if (e - i >= 5 && tl_same(t + i, 5, ".unit", 5) &&
-            (e - i == 5 || t[i + 5] == 32 || t[i + 5] == 9 || t[i + 5] == 13 || t[i + 5] == 59)) {
-            if (e - i < 6 || t[i + 5] != 32 || !tl_frame(t, i + 6, e, &id, &tail)) break;
+        if (t[i] == 46) {
+            if (e - i >= 4 && tl_same(t + i, 4, ".end", 4) &&
+                (e - i == 4 || t[i + 4] == 32 || t[i + 4] == 9 || t[i + 4] == 13 || t[i + 4] == 59)) {
+                if (e - i == 4 && e + 1 == n) return 0;
+                break;
+            }
+            if (e - i >= 5 && tl_same(t + i, 5, ".unit", 5) &&
+                (e - i == 5 || t[i + 5] == 32 || t[i + 5] == 9 || t[i + 5] == 13 || t[i + 5] == 59)) {
+                if (e - i < 6 || t[i + 5] != 32 || !tl_frame(t, i + 6, e, &id, &tail)) break;
+            }
         }
         i = e + 1;
     }
@@ -834,7 +865,7 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u, long
             if (i - start_i >= 131072) return TLNK_CONTINUE;
         }
     }
-    tl_st_ensure_m1(st, (1 << 0) | (1 << 1));
+    tl_st_ensure_m1(st, 0);
     if (sc) {
         o->len = sc[6];
         o->overflow = (int)sc[7];
@@ -905,19 +936,20 @@ static int tl_unit_core(TlState *st, TlOut *o, const char *t, int n, int u, long
                         if (ar == 1) return 1;
                     }
                 }
-                if (tl_unlocated(st, o, t, i, e, first, &located)) return 1;
+                if (!located && tl_unlocated(st, o, t, i, e, first, &located)) return 1;
                 tl_operands(o, t, i, q, e, u);
             } else {
-                if (tl_unlocated(st, o, t, i, e, first, &located)) return 1;
+                if (!located && tl_unlocated(st, o, t, i, e, first, &located)) return 1;
                 if (t[i] == 32 || t[i] == 9) {
                     if (!lab) st->loose = 1;
                     j = i; while (j < e && (t[j] == 32 || t[j] == 9)) j++;
                     q = j; while (q < e && t[q] != 32 && t[q] != 9) q++;
-                    if (tl_same(t + j, q - j, ".sys", 4) || tl_same(t + j, q - j, ".sys6", 5)) {
+                    if (j < e && t[j] == 46 && (tl_same(t + j, q - j, ".sys", 4) || tl_same(t + j, q - j, ".sys6", 5))) {
                         while (q < e && (t[q] == 32 || t[q] == 9)) q++;
                         while (q < e && t[q] != 44) q++;
                     }
-                    tl_operands(o, t, i, q, e, u);
+                    if (q < e) tl_operands(o, t, i, q, e, u);
+                    else tl_os(o, t + i, e - i);
                 } else {
                     if (t[e - 1] == 58) {
                         lab = 1;
@@ -1125,10 +1157,12 @@ static void tl_dlive(int g) {
 /* mode: 0 = scan all, 1 = Pass 3 addr-only (skip call/jump/jumpz, mark cur_g bit2 on undef), 2 = Pass 4 branch-only */
 static void tl_dscan(const TlState *st, long long i, long long e, int mode, int cur_g) {
     const char *b = g_db;
+    const unsigned char *idtab = g_idtab;
     long long p = i, q;
     int k, m;
     if (b[p] == 32 || b[p] == 9) {
         while (p < e && (b[p] == 32 || b[p] == 9)) p++;
+        if (mode == 2 && (p >= e || (b[p] != 99 && b[p] != 106))) return;
         q = p; while (q < e && b[q] != 32 && b[q] != 9) q++;
         m = (int)(q - p);
         if (mode) {
@@ -1138,34 +1172,35 @@ static void tl_dscan(const TlState *st, long long i, long long e, int mode, int 
             if (mode == 1 && is_br) return;
             if (mode == 2 && !is_br) return;
         }
-        if ((m == 4 && b[p] == 46 && b[p + 1] == 115 && b[p + 2] == 121 && b[p + 3] == 115) ||
-            (m == 5 && b[p] == 46 && b[p + 1] == 115 && b[p + 2] == 121 && b[p + 3] == 115 && b[p + 4] == 54)) {
+        if (p < e && b[p] == 46 &&
+            ((m == 4 && b[p + 1] == 115 && b[p + 2] == 121 && b[p + 3] == 115) ||
+             (m == 5 && b[p + 1] == 115 && b[p + 2] == 121 && b[p + 3] == 115 && b[p + 4] == 54))) {
             while (q < e && b[q] != 44) q++;
         }
         p = q;
     }
     while (p < e) {
         unsigned char c0 = (unsigned char)b[p];
-        unsigned char tc = g_idtab[c0];
+        unsigned char tc = idtab[c0];
         if (tc & 2) {
             if (!g_dce_has_vreg && (c0 == 118 || c0 == 114 || c0 == 116) &&
                 p + 1 < e && b[p + 1] >= 48 && b[p + 1] <= 57) {
                 p += 2;
-                while (p < e && g_idtab[(unsigned char)b[p]]) p++;
+                while (p < e && idtab[(unsigned char)b[p]]) p++;
                 continue;
             }
-            if (p + 1 >= e || !g_idtab[(unsigned char)b[p + 1]]) {
+            if (p + 1 >= e || !idtab[(unsigned char)b[p + 1]]) {
                 p++;
                 continue;
             }
-            unsigned long long h = 5381ULL * 33ULL + (unsigned long long)c0;
+            unsigned int h = 5381u * 33u + (unsigned int)c0;
             q = p + 1;
-            while (q < e && g_idtab[(unsigned char)b[q]]) {
-                h = (h * 33ULL + (unsigned long long)(unsigned char)b[q]) & 4294967295ULL;
+            while (q < e && idtab[(unsigned char)b[q]]) {
+                h = h * 33u + (unsigned int)(unsigned char)b[q];
                 q++;
             }
             m = (int)(q - p);
-            k = (int)(h & (unsigned long long)g_dmask);
+            k = (int)(h & (unsigned int)g_dmask);
             while (g_dh[k]) {
                 if (g_dh[k] > 0) {
                     int a = g_dh[k] - 1;
@@ -1262,11 +1297,15 @@ static int tl_dce_core(TlState *st, TlOut *o, const char *b, long long n, long l
             e = tl_find_nl(b, i, n);
             if (e > i && (b[i] == 32 || b[i] == 9)) {
                 j = i; while (j < e && (b[j] == 32 || b[j] == 9)) j++;
-                q = j; while (q < e && b[q] != 32 && b[q] != 9) q++;
-                c = (int)(q - j);
-                t = ((c == 3 && b[j] == 114 && b[j + 1] == 101 && b[j + 2] == 116) ||
-                     (c == 4 && b[j] == 106 && b[j + 1] == 117 && b[j + 2] == 109 && b[j + 3] == 112) ||
-                     (c == 5 && b[j] == 46 && b[j + 1] == 101 && b[j + 2] == 120 && b[j + 3] == 105 && b[j + 4] == 116)) ? 2 : 1;
+                if (j >= e || (b[j] != 114 && b[j] != 106 && b[j] != 46)) {
+                    t = 1;
+                } else {
+                    q = j; while (q < e && b[q] != 32 && b[q] != 9) q++;
+                    c = (int)(q - j);
+                    t = ((c == 3 && b[j] == 114 && b[j + 1] == 101 && b[j + 2] == 116) ||
+                         (c == 4 && b[j] == 106 && b[j + 1] == 117 && b[j + 2] == 109 && b[j + 3] == 112) ||
+                         (c == 5 && b[j] == 46 && b[j + 1] == 101 && b[j + 2] == 120 && b[j + 3] == 105 && b[j + 4] == 116)) ? 2 : 1;
+                }
             } else if (e > i && b[i] != 46 && b[e - 1] == 58) {
                 c = (int)(e - 1 - i);
                 nl++;
