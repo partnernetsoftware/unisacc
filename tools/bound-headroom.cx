@@ -1,21 +1,38 @@
-/* tools/bound-headroom.cx -- 统计各相位历次尝试的最长耗时与 build/limits.tsv 中 phase.bound 限时之比(只读)。
+/* tools/bound-headroom.cx -- 链相位限时余量报告(只读)。
  *
- *   cx tools/bound-headroom.cx -- [--threshold 0.8] [--limits FILE] [--report] [DIR...]
+ * 新式(默认):
+ *   cx tools/bound-headroom.cx -- [--dir CHAINDIR] [--tickets FILE] [--today YYYY-MM-DD] [--strict]
+ *   读 CHAINDIR/chain-run.tsv: 每条 ATTEMPT_TIME phase=P wall_ms=N 与随后同相位的 ATTEMPT 行
+ *   (ATTEMPT<TAB>id<TAB>phase=P<TAB>rc=R<TAB>...bound=B)配对,限时取 ATTEMPT 行实际 bound=,不查 limits 表。
+ *   CHAINDIR/state.md 含 "status: DONE" 即链为绿。无 --dir 时取 ~/.cache/unisacc/chains/bg-b1/ 下
+ *   最新(chain-run.tsv 首个 LIMITS/SEGMENT 时间戳最大)的 DONE 链。
+ *   票据表默认 build/phase-split-tickets.tsv(phase_prefix ticket owner expires ceiling_ratio),最长前缀匹配。
+ *   每相位输出 PHASE_HEADROOM phase bound_s max_ok_s ratio timeouts ticket verdict,末行 HEADROOM_SUMMARY。
+ *   ratio = rc 0 尝试的最长耗时 / bound。判定(优先级自上而下):
+ *     TIMEOUT_IN_GREEN  链 DONE 且该相位有 rc 124;有效票据仅在 ratio < 0.85 且不超 ceiling 时豁免
+ *     EXPIRED_TICKET    匹配的票据 expires 早于今天
+ *     NEEDS_TICKET      ratio >= 0.70 且无有效票据(或超出票据 ceiling_ratio)
+ *     OK
+ *   默认只报告退出 0;--strict 有任一非 OK 退出 1;参数或读表畸形 2。
  *
- * 读每个 DIR/chain-run.tsv 的 ATTEMPT_TIME(phase=NAME wall_ms=N);无 DIR 时默认 out/b1-old/* 与 out/b1/*。
- * 限时: limits.tsv 的 phase.bound 行,scope 为 PREFIX* 的覆盖行按前缀匹配优先,否则取 * 默认行。
- * 输出 TSV: phase 最长秒 限时 比值 来源目录 [TIGHT];末行 HEADROOM total= tight=。
- * 比值>=阈值标 TIGHT;有 TIGHT 退出 1,--report 恒 0;参数畸形 2。 */
-#pragma unisa use sys.io
-#pragma unisa use sys.fs
-#pragma unisa use sys.posix
-#pragma unisa use text.text
-#pragma unisa use mem.bytes
+ * 旧式(兼容 2026-11-13 合同,给出位置参数 DIR 时):
+ *   cx tools/bound-headroom.cx -- [--threshold 0.8] [--limits FILE] [--report] DIR...
+ *   最长耗时对 build/limits.tsv phase.bound 之比,>=阈值标 TIGHT;有 TIGHT 退出 1,--report 恒 0。 */
+#pragma cx use sys.io
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
 
 #define MAXP 2048
 #define MAXL 64
+#define MAXT 128
 static char pname[MAXP][96], psrc[MAXP][96]; static long pmax[MAXP]; static int np;
+static long pbound[MAXP], pok[MAXP]; static int pto[MAXP];
 static char lscope[MAXL][64]; static long llim[MAXL]; static int nl; static long deflim = 90;
+static char tpre[MAXT][96], tid[MAXT][96], texp[MAXT][16]; static long tceil[MAXT]; static int nt;
 
 static int split(char *line, char *f[], int max) {
     int n = 0; f[n++] = line;
@@ -38,6 +55,7 @@ static int thr_parse(const char *s, long *pm) {
     for (; d < 3; d++) f *= 10;
     *pm = w * 1000 + f; return 1;
 }
+static int pre(const char *s, const char *p) { size_t n = tx_len(p, 64); return tx_cmp(s, n, p, n) == 0; }
 static long limit_for(const char *ph) {
     long best = deflim; size_t bl = 0;
     for (int i = 0; i < nl; i++) {
@@ -66,10 +84,15 @@ static int load_limits(const char *path) {
     }
     return 1;
 }
-static void add(const char *ph, long ms, const char *src) {
+static int slot(const char *ph) {
     int i;
-    for (i = 0; i < np; i++) if (tx_eqz(pname[i], ph)) break;
-    if (i == np) { if (np >= MAXP) return; cx_fmt(pname[np], 96, "%s", ph); pmax[np] = -1; np++; }
+    for (i = 0; i < np; i++) if (tx_eqz(pname[i], ph)) return i;
+    if (np >= MAXP) return -1;
+    cx_fmt(pname[np], 96, "%s", ph); pmax[np] = -1; pbound[np] = 0; pok[np] = -1; pto[np] = 0;
+    return np++;
+}
+static void add(const char *ph, long ms, const char *src) {
+    int i = slot(ph); if (i < 0) return;
     if (ms > pmax[i]) { pmax[i] = ms; cx_fmt(psrc[i], 96, "%s", src); }
 }
 static void scan(const char *dir) {
@@ -88,29 +111,155 @@ static void scan(const char *dir) {
         p = e + 1;
     }
 }
-static void scan_parent(const char *par) {
-    int fd = sy_open_read(par); if (fd < 0) return;
-    static char nb[65536]; int r = sy_dir_names(fd, nb, sizeof nb); sy_close(fd);
-    if (r < 0) return;
-    char *p = nb;
+/* ---- 新式 ---- */
+static int scan_chain(const char *dir) {
+    char path[512]; size_t sz;
+    cx_fmt(path, sizeof path, "%s/chain-run.tsv", dir);
+    char *b = cx_read(path, &sz);
+    if (!b) { sy_eprintf("bound-headroom: cannot read %s\n", path); return 0; }
+    char pend[96]; long pwall = -1; pend[0] = 0;
+    char *p = b, *end = b + sz;
+    while (p < end) {
+        char *e = p; while (e < end && *e != '\n') e++;
+        *e = 0;
+        char *f[12]; int n = split(p, f, 12); long v;
+        if (n >= 3 && tx_eqz(f[0], "ATTEMPT_TIME") && pre(f[1], "phase=") && pre(f[2], "wall_ms=") && num(f[2] + 8, &v)) {
+            cx_fmt(pend, sizeof pend, "%s", f[1] + 6); pwall = v;
+        } else if (n >= 4 && tx_eqz(f[0], "ATTEMPT") && pre(f[2], "phase=")) {
+            const char *ph = f[2] + 6; long rc = -1, bd = -1;
+            for (int k = 3; k < n; k++) {
+                if (pre(f[k], "rc=")) { if (!num(f[k] + 3, &rc)) rc = -1; }
+                else if (pre(f[k], "bound=")) { if (!num(f[k] + 6, &bd)) bd = -1; }
+            }
+            int i = slot(ph);
+            if (i >= 0) {
+                if (bd > 0) pbound[i] = bd;
+                if (rc == 124) pto[i]++;
+                if (rc == 0 && pwall >= 0 && tx_eqz(pend, ph) && pwall > pok[i]) pok[i] = pwall;
+            }
+            pend[0] = 0; pwall = -1;
+        }
+        p = e + 1;
+    }
+    return 1;
+}
+static int chain_done(const char *dir) {
+    char path[512]; size_t sz;
+    cx_fmt(path, sizeof path, "%s/state.md", dir);
+    char *b = cx_read(path, &sz);
+    if (!b) return 0;
+    const char *k = "status: DONE"; size_t m = tx_len(k, 32);
+    for (size_t i = 0; i + m <= sz; i++) if (tx_cmp(b + i, m, k, m) == 0 && (i == 0 || b[i - 1] == '\n')) return 1;
+    return 0;
+}
+static long chain_stamp(const char *dir) {
+    char path[512]; size_t sz;
+    cx_fmt(path, sizeof path, "%s/chain-run.tsv", dir);
+    char *b = cx_read(path, &sz);
+    if (!b) return -1;
+    char *p = b, *end = b + sz;
+    while (p < end) {
+        char *e = p; while (e < end && *e != '\n') e++;
+        *e = 0;
+        char *f[4]; int n = split(p, f, 4); long v;
+        if (n >= 2 && (tx_eqz(f[0], "LIMITS") || tx_eqz(f[0], "SEGMENT")) && num(f[1], &v)) return v;
+        p = e + 1;
+    }
+    return -1;
+}
+static int newest_done(char *out, size_t cap) {
+    const char *h = sy_env("HOME"); if (!h) return 0;
+    char par[400]; cx_fmt(par, sizeof par, "%s/.cache/unisacc/chains/bg-b1", h);
+    int fd = sy_open_read(par); if (fd < 0) return 0;
+    static char nb[262144]; int r = sy_dir_names(fd, nb, sizeof nb); sy_close(fd);
+    if (r < 0) return 0;
+    long best = -1; char *p = nb;
     for (int i = 0; i < r; i++) {
-        char sub[512]; cx_fmt(sub, sizeof sub, "%s/%s", par, p); scan(sub);
+        char sub[512]; cx_fmt(sub, sizeof sub, "%s/%s", par, p);
+        if (chain_done(sub)) { long s = chain_stamp(sub); if (s > best) { best = s; cx_fmt(out, cap, "%s", sub); } }
         p += tx_len(p, 256) + 1;
     }
+    return best >= 0;
+}
+static int load_tickets(const char *path) {
+    size_t sz; char *b = cx_read(path, &sz);
+    if (!b) { sy_eprintf("bound-headroom: cannot read %s\n", path); return 0; }
+    char *p = b, *end = b + sz;
+    while (p < end) {
+        char *e = p; while (e < end && *e != '\n') e++;
+        *e = 0;
+        if (*p != '#' && *p) {
+            char *f[8]; int n = split(p, f, 8); long c;
+            if (n < 5 || !thr_parse(f[4], &c) || tx_len(f[3], 16) != 10) { sy_eprintf("bound-headroom: bad ticket row in %s\n", path); return 0; }
+            if (nt < MAXT) { cx_fmt(tpre[nt], 96, "%s", f[0]); cx_fmt(tid[nt], 96, "%s", f[1]); cx_fmt(texp[nt], 16, "%s", f[3]); tceil[nt] = c; nt++; }
+        }
+        p = e + 1;
+    }
+    return 1;
+}
+static int ticket_for(const char *ph) {
+    int best = -1; long bl = -1;
+    for (int i = 0; i < nt; i++) {
+        long n = tx_len(tpre[i], 96);
+        if (tx_len(ph, 96) >= n && tx_cmp(ph, n, tpre[i], n) == 0 && n > bl) { best = i; bl = n; }
+    }
+    return best;
+}
+static void today_ymd(char *out, size_t cap) {
+    long z = sy_wall_s() / 86400 + 719468;
+    long era = (z >= 0 ? z : z - 146096) / 146097, doe = z - era * 146097;
+    long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, y = yoe + era * 400;
+    long doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    long d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+    if (m <= 2) y++;
+    cx_fmt(out, cap, "%04ld-%02ld-%02ld", y, m, d);
+}
+static int run_new(const char *dirarg, const char *tick, const char *today, int strict) {
+    char dir[512];
+    if (dirarg) cx_fmt(dir, sizeof dir, "%s", dirarg);
+    else if (!newest_done(dir, sizeof dir)) { sy_eprintf("bound-headroom: no DONE chain under ~/.cache/unisacc/chains/bg-b1\n"); return 2; }
+    char td[16];
+    if (today) cx_fmt(td, sizeof td, "%s", today); else today_ymd(td, sizeof td);
+    if (!load_tickets(tick)) return 2;
+    if (!scan_chain(dir)) return 2;
+    int done = chain_done(dir), c_ok = 0, c_nt = 0, c_tig = 0, c_exp = 0;
+    sy_printf("# phase\tbound_s\tmax_ok_s\tratio\ttimeouts\tticket\tverdict\n");
+    for (int i = 0; i < np; i++) {
+        long B = pbound[i], ms = pok[i] < 0 ? 0 : pok[i];
+        long r = B > 0 ? ms / B : 0;
+        int t = ticket_for(pname[i]);
+        int expired = t >= 0 && tx_cmp(texp[t], 10, td, 10) < 0;
+        int valid = t >= 0 && !expired && r <= tceil[t];
+        const char *v;
+        if (done && pto[i] > 0 && !(valid && r < 850)) { v = "TIMEOUT_IN_GREEN"; c_tig++; }
+        else if (expired) { v = "EXPIRED_TICKET"; c_exp++; }
+        else if (r >= 700 && !valid) { v = "NEEDS_TICKET"; c_nt++; }
+        else { v = "OK"; c_ok++; }
+        sy_printf("PHASE_HEADROOM\t%s\t%ld\t%ld.%ld\t%ld.%03ld\t%d\t%s\t%s\n", pname[i], B, ms / 1000, (ms % 1000) / 100,
+                  r / 1000, r % 1000, pto[i], t >= 0 ? tid[t] : "-", v);
+    }
+    sy_printf("HEADROOM_SUMMARY\tdir=%s\tdone=%d\tphases=%d\tok=%d\tneeds_ticket=%d\ttimeout_in_green=%d\texpired_ticket=%d\n",
+              dir, done, np, c_ok, c_nt, c_tig, c_exp);
+    return (strict && (c_nt || c_tig || c_exp)) ? 1 : 0;
 }
 int main(int argc, char **argv) {
-    const char *lim = "build/limits.tsv"; long thr = 800; int report = 0, nd = 0;
+    const char *lim = "build/limits.tsv", *tick = "build/phase-split-tickets.tsv", *dirarg = 0, *today = 0;
+    long thr = 800; int report = 0, nd = 0, strict = 0;
     const char *dirs[64];
     for (int i = 1; i < argc; i++) {
         if (tx_eqz(argv[i], "--threshold") && i + 1 < argc) { if (!thr_parse(argv[++i], &thr)) { sy_eprintf("bound-headroom: bad --threshold\n"); return 2; } }
         else if (tx_eqz(argv[i], "--limits") && i + 1 < argc) lim = argv[++i];
+        else if (tx_eqz(argv[i], "--tickets") && i + 1 < argc) tick = argv[++i];
+        else if (tx_eqz(argv[i], "--dir") && i + 1 < argc) dirarg = argv[++i];
+        else if (tx_eqz(argv[i], "--today") && i + 1 < argc) { today = argv[++i]; if (tx_len(today, 16) != 10) { sy_eprintf("bound-headroom: bad --today\n"); return 2; } }
         else if (tx_eqz(argv[i], "--report")) report = 1;
+        else if (tx_eqz(argv[i], "--strict")) strict = 1;
         else if (argv[i][0] == '-') { sy_eprintf("bound-headroom: bad arg %s\n", argv[i]); return 2; }
         else if (nd < 64) dirs[nd++] = argv[i];
     }
+    if (!nd) return run_new(dirarg, tick, today, strict);
     if (!load_limits(lim)) return 2;
-    if (nd) for (int i = 0; i < nd; i++) scan(dirs[i]);
-    else { scan_parent("out/b1-old"); scan_parent("out/b1"); }
+    for (int i = 0; i < nd; i++) scan(dirs[i]);
     int tight = 0;
     sy_printf("# phase\tmax_s\tlimit_s\tratio\tsource\n");
     for (int i = 0; i < np; i++) {
