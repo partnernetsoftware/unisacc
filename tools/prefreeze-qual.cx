@@ -282,15 +282,111 @@ static int cmd_judge(const char *want_ape, const char *table_path,
     return 1;
 }
 
+typedef struct {
+    char run_id[64];
+    char runner[128];
+    int iters;
+} MacRun;
+
+static int cmd_mac_receipt(const char *table_path, const char *want_ape, const char *expect_exec, int report_only) {
+    size_t n = 0;
+    char *b = cx_read(table_path, &n);
+    if (!b) { fprintf(stderr, "prefreeze-qual: cannot read %s\n", table_path); return 2; }
+    MacRun runs[32]; int nruns = 0;
+    int refused = 0; long max_ms = 0;
+    char first_reason[128]; first_reason[0] = 0;
+
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i;
+        while (j < n && b[j] != '\n') j++;
+        size_t len = j - i;
+        if (len > 0 && b[i + len - 1] == '\r') len--;
+        if (len > 0 && b[i] != '#' && strncmp(b + i, "candidate_commit\t", 17) != 0) {
+            char f[15][128];
+            int cols = 0; size_t p = i;
+            for (int c = 0; c < 15 && p <= i + len; c++) {
+                size_t q = p;
+                while (q < i + len && b[q] != '\t') q++;
+                size_t cl = q - p; if (cl >= sizeof f[c]) cl = sizeof f[c] - 1;
+                if (cl > 0) mm_copy(f[c], (long)sizeof f[c], b + p, (long)cl);
+                f[c][cl] = 0;
+                cols++;
+                p = (q < i + len) ? q + 1 : i + len + 1;
+            }
+            if (cols >= 15 && strcmp(f[13], "fresh") == 0) {
+                if (strcmp(f[5], "mac-ref65") != 0) {
+                    refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "wrong-stage(%s)", f[5]);
+                } else if (strcmp(f[1], want_ape) != 0) {
+                    refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "ape-mismatch");
+                } else if (parse_dec_long(f[3]) != 1) {
+                    refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "bad-attempt(%s)", f[3]);
+                } else if (strcmp(f[12], expect_exec) != 0) {
+                    refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "executor-mismatch(%s)", f[12]);
+                } else if (parse_dec_long(f[9]) != 0) {
+                    refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "nonzero-rc(%s)", f[9]);
+                } else {
+                    long ms = parse_dec_long(f[6]);
+                    if (ms > max_ms) max_ms = ms;
+                    if (ms > 12000) {
+                        refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "over-bound-12000(%ld)", ms);
+                    }
+                    int idx = -1;
+                    for (int r = 0; r < nruns; r++) if (!strcmp(runs[r].run_id, f[2])) { idx = r; break; }
+                    if (idx < 0 && nruns < 32) {
+                        idx = nruns++;
+                        tx_copy(runs[idx].run_id, sizeof runs[idx].run_id, f[2], strlen(f[2]));
+                        tx_copy(runs[idx].runner, sizeof runs[idx].runner, f[14], strlen(f[14]));
+                        runs[idx].iters = 0;
+                    }
+                    if (idx >= 0) runs[idx].iters++;
+                }
+            }
+        }
+        i = (j < n) ? j + 1 : n;
+    }
+    free(b);
+
+    if (nruns < 3) {
+        refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "insufficient-runs(%d)", nruns);
+    }
+    for (int r = 0; r < nruns; r++) {
+        if (runs[r].iters != 3) {
+            refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "incomplete-iters(%s=%d)", runs[r].run_id, runs[r].iters);
+        }
+    }
+    if (max_ms > 8400 && max_ms <= 12000) {
+        printf("MAC_REF65_HEADROOM_WARN\tmax_ms=%ld\tbound_ms=12000\tpct=%ld\n", max_ms, (max_ms * 100 + 6000) / 12000);
+    }
+    if (nruns >= 3) {
+        int same = 1;
+        for (int r = 1; r < nruns; r++) if (strcmp(runs[r].runner, runs[0].runner) != 0) { same = 0; break; }
+        if (same) printf("MAC_REF65_SAME_HOST_WARN\trunner=%s\truns=%d\n", runs[0].runner, nruns);
+    }
+    if (refused == 0) {
+        printf("PREFREEZE_QUAL\tREADY\tstage=mac-ref65\tape=%s\truns=%d\tmax_ms=%ld\n", want_ape, nruns, max_ms);
+        return 0;
+    }
+    if (report_only) {
+        printf("PREFREEZE_QUAL\tREPORT_ONLY\tstage=mac-ref65\tverdict=REFUSE\trefused=%d\tfirst=%s\n", refused, first_reason);
+        return 0;
+    }
+    printf("PREFREEZE_QUAL\tREFUSE\tstage=mac-ref65\trefused=%d\tfirst=%s\n", refused, first_reason);
+    return 1;
+}
+
 int main(int argc, char **argv) {
     int mode = 0, attempt = 1, report_only = 0;
     const char *commit = "-", *ape = "", *run_id = "-", *cell = "-", *cpu = "-", *log_path = "", *table_path = "";
     const char *cells_csv = "lnx/x86_64,lnx/arm64,osx/x86_64,osx/arm64,win/x86_64,win/arm64";
     const char *stages_csv = "stdio-crossunit,stream-pipe,smoke,part:basic-image,stage:reference";
+    const char *expect_exec = "asm";
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--parse")) mode = 1;
         else if (!strcmp(argv[i], "--judge")) mode = 2;
+        else if (!strcmp(argv[i], "--mac-receipt")) mode = 3;
         else if (!strcmp(argv[i], "--report-only")) report_only = 1;
+        else if (!strcmp(argv[i], "--expect-executor") && i + 1 < argc) expect_exec = argv[++i];
         else if (!strcmp(argv[i], "--commit") && i + 1 < argc) commit = argv[++i];
         else if (!strcmp(argv[i], "--ape-sha") && i + 1 < argc) ape = argv[++i];
         else if (!strcmp(argv[i], "--run-id") && i + 1 < argc) run_id = argv[++i];
@@ -310,6 +406,10 @@ int main(int argc, char **argv) {
     if (mode == 2) {
         if (!ape[0] || !table_path[0]) { fprintf(stderr, "prefreeze-qual: REFUSE --judge needs --ape-sha and --table\n"); return 2; }
         return cmd_judge(ape, table_path, cells_csv, stages_csv, report_only);
+    }
+    if (mode == 3) {
+        if (!ape[0] || !table_path[0]) { fprintf(stderr, "prefreeze-qual: REFUSE --mac-receipt needs --ape-sha and --table\n"); return 2; }
+        return cmd_mac_receipt(table_path, ape, expect_exec, report_only);
     }
     fprintf(stderr, "usage: prefreeze-qual.cx --parse|--judge ...\n");
     return 2;
