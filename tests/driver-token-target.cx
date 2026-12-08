@@ -1,28 +1,93 @@
-#pragma unisa use cxlib.netpack
+#pragma cx use cxlib.netpack
+#pragma cx use sys.hostid
+#pragma cx use text.text
 
+static const char *const probes[] = {
+    "__linux__", "__APPLE__", "_WIN32", "__x86_64__", "__aarch64__", "__LP64__"
+};
+static const char *const targets[] = {
+    "lnx/x86_64", "lnx/arm64", "osx/x86_64", "osx/arm64", "win/x86_64", "win/arm64"
+};
 static int failed;
-static void check(int ok,const char *name){printf("%s\t%s\n",ok?"PASS":"FAIL",name);if(!ok)failed++;}
-static void run(const char *root,const char *product,const char *source,const char *target,const char *mode,const char *want,const char *name){
-    char *v[9]; int n=0; v[n++]="sh";v[n++]=(char *)product;
-    if(target){v[n++]="-b";v[n++]=(char *)target;}v[n++]=(char *)mode;v[n++]=(char *)source;v[n]=0;
-    np_result r={0};char why[512];int tr=np_run(v,root,0,10,&r,why,sizeof why);
-    int ok=!tr&&!r.rc&&r.out&&strstr(r.out,want)!=0&&strstr(r.out,"wrong_marker")==0;
-    check(ok,name);np_free(&r);
+
+/* Match OS and model rows on the OS column, and arch rows on the arch column. */
+static int expected(const char *facts, long len, const char *target) {
+    const char *slash = strchr(target, '/');
+    int mask = 0;
+    if (!slash) return -1;
+    for (long at = 0; at < len;) {
+        long e = tx_chr(facts + at, len - at, '\n');
+        long n = e < 0 ? len - at : e;
+        const char *row = facts + at;
+        long ko, kn, so, sn;
+        at += n + 1;
+        if (!n || row[0] == '#') continue;
+        if (tx_field(row, n, '\t', 0, &ko, &kn) || tx_field(row, n, '\t', 1, &so, &sn)) return -1;
+        if (tx_same(row + ko, kn, "arch", 4)) {
+            if (!tx_same(row + so, sn, slash + 1, (long)strlen(slash + 1))) continue;
+        } else if (tx_same(row + ko, kn, "os", 2) || tx_same(row + ko, kn, "model", 5)) {
+            if (!tx_same(row + so, sn, target, slash - target)) continue;
+        } else if (!tx_same(row + ko, kn, "common", 6) || !tx_same(row + so, sn, "*", 1)) return -1;
+        for (int f = 2;; f++) {
+            long off, sz;
+            if (tx_field(row, n, '\t', f, &off, &sz)) break;
+            for (int i = 0; i < (int)(sizeof probes / sizeof probes[0]); i++)
+                if (tx_same(row + off, sz, probes[i], (long)strlen(probes[i]))) mask |= 1 << i;
+        }
+    }
+    return mask;
 }
-int main(int argc,char **argv){
-    if(argc!=3||argv[1][0]!='/'||argv[2][0]!='/')return 2;
-    char product[4400],source[4400];
-    if(snprintf(product,sizeof product,"%s/unisacc.com",argv[1])>=(int)sizeof product||
-       snprintf(source,sizeof source,"%s/source.c",argv[2])>=(int)sizeof source)return 2;
-    if(mkdir(argv[2],0700))return 2;
-    FILE *f=fopen(source,"wx");if(!f)return 2;
-    const char *body="#if defined(_WIN32)\nint win_marker;\n#elif defined(__APPLE__)\nint mac_marker;\n#elif defined(__linux__)\nint linux_marker;\n#else\nint wrong_marker;\n#endif\n";
-    if(fwrite(body,1,strlen(body),f)!=strlen(body)||fclose(f))return 2;
-    run(argv[1],product,source,"win/x86_64","-dump-tokens","id=win_marker","tokens-win");
-    run(argv[1],product,source,"osx/arm64","-dump-tokens","id=mac_marker","tokens-osx");
-    run(argv[1],product,source,"lnx/x86_64","-dump-tokens","id=linux_marker","tokens-linux");
-    run(argv[1],product,source,0,"-dump-tokens","id=linux_marker","tokens-default");
-    run(argv[1],product,source,"win/x86_64","-E","win_marker","preprocess-win");
-    run(argv[1],product,source,"osx/arm64","-E","mac_marker","preprocess-osx");
-    printf("DRIVER_TOKEN_TARGET\tfailed=%d\n",failed);return failed?1:0;
+
+static void run(const char *root, const char *product, const char *source,
+                const char *target, const char *mode, int mask) {
+    char *v[9];
+    int n = 0;
+    v[n++] = "sh"; v[n++] = (char *)product;
+    if (target) { v[n++] = "-b"; v[n++] = (char *)target; }
+    v[n++] = (char *)mode; v[n++] = (char *)source; v[n] = 0;
+    np_result r = {0};
+    char why[512];
+    int tr = np_run(v, root, 0, 5, &r, why, sizeof why);
+    int ok = !tr && !r.rc && !r.residue && r.out;
+    const char *prefix = tx_eqz(mode, "-dump-tokens") ? "id=" : "";
+    for (int i = 0; ok && i < (int)(sizeof probes / sizeof probes[0]); i++) {
+        char want[40], wrong[40];
+        int bit = (mask >> i) & 1;
+        if (cx_fmt(want, sizeof want, "%sdtp_%d_%d_marker", prefix, i, bit) ||
+            cx_fmt(wrong, sizeof wrong, "%sdtp_%d_%d_marker", prefix, i, !bit)) { ok = 0; break; }
+        if (!strstr(r.out, want) || strstr(r.out, wrong)) ok = 0;
+    }
+    printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", mode, target ? target : "default");
+    failed += !ok;
+    np_free(&r);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3 || argv[1][0] != '/' || argv[2][0] != '/') return 2;
+    char product[4400], source[4400], path[4400];
+    if (cx_fmt(product, sizeof product, "%s/unisacc.com", argv[1]) ||
+        cx_fmt(path, sizeof path, "%s/exec/pp/predefines.tsv", argv[1]) ||
+        cx_fmt(source, sizeof source, "%s/source.c", argv[2]) || mkdir(argv[2], 0700)) return 2;
+    size_t len = 0;
+    char *facts = cx_read(path, &len);
+    if (!facts) return 2;
+    FILE *f = fopen(source, "wx");
+    if (!f) return 2;
+    for (int i = 0; i < (int)(sizeof probes / sizeof probes[0]); i++)
+        if (fprintf(f, "#if defined(%s)\nint dtp_%d_1_marker;\n#else\nint dtp_%d_0_marker;\n#endif\n", probes[i], i, i) < 0) return 2;
+    if (fclose(f)) return 2;
+    for (int i = 0; i < (int)(sizeof targets / sizeof targets[0]); i++) {
+        int mask = expected(facts, (long)len, targets[i]);
+        if (mask < 0 || !(mask & 7) || !(mask & 24)) return 2;
+        run(argv[1], product, source, targets[i], "-dump-tokens", mask);
+        run(argv[1], product, source, targets[i], "-E", mask);
+    }
+    const char *host = tn_self();
+    int mask = host ? expected(facts, (long)len, host) : -1;
+    if (mask < 0 || !(mask & 7) || !(mask & 24)) return 2;
+    run(argv[1], product, source, 0, "-dump-tokens", mask);
+    run(argv[1], product, source, 0, "-E", mask);
+    free(facts);
+    printf("DRIVER_TOKEN_TARGET\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
 }

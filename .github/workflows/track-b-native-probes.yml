@@ -164,7 +164,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - &track-b-stage0
@@ -196,6 +196,118 @@ jobs:
           name: track-b-win-candidate-${{ github.run_id }}
           path: /tmp/win-cand/unisacc.exe
           if-no-files-found: error
+
+  build-macos-default-object:
+    strategy:
+      matrix:
+        arch: [x86_64, arm64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - *track-b-stage0
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Build the stage1 Mach-O slice
+        run: |
+          set -eu
+          work="$RUNNER_TEMP/g1"
+          sh tools/bound 88 sh ./unisacc.com tools/entry-build.cx -- "$PWD" "$PWD/unisacc.com" "$work" --target "osx/${{ matrix.arch }}"
+          sha256sum "$work/candidate"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: track-b-macos-candidate-${{ matrix.arch }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/g1/candidate
+          if-no-files-found: error
+
+  macos-default-object:
+    needs: build-macos-default-object
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: macos-15-intel, header: 'cffaedfe07000001' }
+          - { arch: arm64, runner: macos-15, header: 'cffaedfe0c000001' }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-macos-candidate-${{ matrix.arch }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/g1
+      - name: Check default object on the native host
+        shell: bash
+        run: |
+          set -eu
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          cd "$RUNNER_TEMP/g1"
+          chmod +x candidate
+          shasum -a 256 candidate
+          test "$(od -An -tx1 -N8 candidate | tr -d ' \n')" = "${{ matrix.header }}"
+          printf 'int g1_value(void) { return 7; }\n' > x.c
+          rc=0
+          ./candidate -c x.c -o x.o > compile.out 2> compile.err || rc=$?
+          cat compile.out compile.err
+          if [ "$rc" -eq 0 ]; then
+            test "$(od -An -tx1 -N8 x.o | tr -d ' \n')" = "${{ matrix.header }}"
+            test "$(od -An -tx1 -j12 -N4 x.o | tr -d ' \n')" = 01000000
+            echo "G1_NATIVE_OBJECT Mach-O ${{ matrix.arch }}"
+          else
+            test "$rc" -eq 1
+            test ! -e x.o
+            test ! -L x.o
+            grep -Fx 'unisacc: error: object output (-c -b) for this target is not on the product route yet (Linux targets are); the reference compiler writes Mach-O and COFF objects' compile.err
+            echo "G1_NATIVE_OBJECT explicit refusal"
+          fi
+
+  windows-default-object:
+    needs: build-win-candidate
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-win-candidate-${{ github.run_id }}
+          path: .
+      - name: Check default object on Windows x86_64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') { throw 'Expected native Windows x86_64' }
+          $dut = (Resolve-Path .\unisacc.exe).Path
+          Get-FileHash $dut
+          $work = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'g1')
+          Set-Location $work.FullName
+          Set-Content -Path x.c -Encoding ascii -Value 'int g1_value(void) { return 7; }'
+          & $dut -c x.c -o x.o 1> compile.out 2> compile.err
+          $rc = $LASTEXITCODE
+          Get-Content compile.out, compile.err
+          if ($rc -eq 0) {
+            $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Resolve-Path x.o).Path))
+            try {
+              if ($reader.BaseStream.Length -lt 20 -or $reader.ReadUInt16() -ne 0x8664 -or $reader.ReadUInt16() -eq 0) {
+                throw 'Default object is not x86_64 COFF'
+              }
+              $reader.BaseStream.Position = 16
+              if ($reader.ReadUInt16() -ne 0) { throw 'COFF object has an optional image header' }
+            } finally { $reader.Dispose() }
+            Write-Host 'G1_NATIVE_OBJECT COFF x86_64'
+          } else {
+            $refusal = 'unisacc: error: object output (-c -b) for this target is not on the product route yet (Linux targets are); the reference compiler writes Mach-O and COFF objects'
+            if ($rc -ne 1 -or (Test-Path -LiteralPath x.o) -or (Get-Content compile.err) -cnotcontains $refusal) {
+              throw "Unexpected default object failure: exit=$rc"
+            }
+            Write-Host 'G1_NATIVE_OBJECT explicit refusal'
+          }
+          exit 0
 
   win-short-probe:
     needs: build-win-candidate
