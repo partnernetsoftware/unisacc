@@ -69,8 +69,26 @@ static int pt_read_meta_key(const char *buf, const char *key, char *val, size_t 
     return -1;
 }
 
+static int pt_valid_branch(const char *b) {
+    if (!b || !b[0]) return 0;
+    if (!strcmp(b, "main")) return 1;
+    if (b[0] != 'v') return 0;
+    const char *p = b + 1;
+    int parts = 0;
+    while (*p) {
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') p++;
+        parts++;
+        if (*p == '.') { p++; if (!*p) return 0; }
+        else if (*p) return 0;
+    }
+    return parts == 3;
+}
+
 static int cmd_make(int argc, char **argv) {
     const char *repo = 0, *rev = "HEAD", *branch = 0, *out = 0, *overlay = 0, *paths = 0;
+    const char *kind = "verify", *owner = getenv("DEVSVC_OWNER");
+    if (!owner || !owner[0]) owner = "unknown";
     int mat_std = -1; /* -1 = auto (default on when repo has tools/std-materialize.cx), 0 = off, 1 = required */
     long ttl_s = 7200;
     for (int i = 2; i < argc; i++) {
@@ -80,6 +98,8 @@ static int cmd_make(int argc, char **argv) {
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--overlay") && i + 1 < argc) overlay = argv[++i];
         else if (!strcmp(argv[i], "--paths") && i + 1 < argc) paths = argv[++i];
+        else if (!strcmp(argv[i], "--kind") && i + 1 < argc) kind = argv[++i];
+        else if (!strcmp(argv[i], "--owner") && i + 1 < argc) owner = argv[++i];
         else if (!strcmp(argv[i], "--materialize-std")) mat_std = 1;
         else if (!strcmp(argv[i], "--no-materialize-std")) mat_std = 0;
         else if (!strcmp(argv[i], "--ttl-s") && i + 1 < argc) ttl_s = pt_atol(argv[++i]);
@@ -87,6 +107,14 @@ static int cmd_make(int argc, char **argv) {
     }
     if (!repo || !branch || !out) {
         fprintf(stderr, "REFUSE privtree: make requires --repo --branch --out\n");
+        return 2;
+    }
+    if (!pt_valid_branch(branch)) {
+        fprintf(stderr, "REFUSE privtree: branch must be main or vX.Y.Z: %s\n", branch);
+        return 2;
+    }
+    if (strcmp(kind, "verify") && strcmp(kind, "land")) {
+        fprintf(stderr, "REFUSE privtree: --kind must be verify or land: %s\n", kind);
         return 2;
     }
     if (!pt_is_tmp_path(out)) {
@@ -268,12 +296,57 @@ static int cmd_make(int argc, char **argv) {
         }
     }
 
-    /* Write metadata and register live alternates user under flock (0600; guards against mistakes, not same-UID adversary) */
+    /* E3: install kind-aware pre-commit and pre-push hooks in gitdir */
     long now_s = sy_wall_s();
+    char land_token[96]; land_token[0] = 0;
+    char land_tree[128]; land_tree[0] = 0;
+    if (!strcmp(kind, "land")) {
+        if (cx_fmt(land_token, sizeof land_token, "ptl-%d-%ld-%ld", (int)getpid(), now_s, sy_now_ms())) return 2;
+        if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git rev-parse '%s^{tree}'", git_dir, commit_sha)) return 2;
+        if (pt_run_sh(cmd, land_tree, sizeof land_tree, 15) != 0 || strlen(land_tree) != 40) return 2;
+    }
+    {
+        char h_pc[1100], h_pp[1100], pc_body[1024], pp_body[1024];
+        if (!strcmp(kind, "land")) {
+            if (cx_fmt(pc_body, sizeof pc_body,
+                "#!/bin/sh\n"
+                "if [ \"${DEVSVC_LAND_TOKEN:-}\" = \"%s\" ]; then exit 0; fi\n"
+                "echo \"REFUSE privtree: git commit in kind=land requires matching DEVSVC_LAND_TOKEN\" >&2\n"
+                "exit 1\n", land_token) ||
+                cx_fmt(pp_body, sizeof pp_body,
+                "#!/bin/sh\n"
+                "if [ \"${DEVSVC_LAND_TOKEN:-}\" != \"%s\" ]; then\n"
+                "  echo \"REFUSE privtree: git push in kind=land requires matching DEVSVC_LAND_TOKEN\" >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "T=$(git rev-parse HEAD^{tree} 2>/dev/null || true)\n"
+                "if [ \"$T\" != \"%s\" ]; then\n"
+                "  echo \"REFUSE privtree: git push tree mismatch ($T != %s)\" >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n", land_token, land_tree, land_tree)) return 2;
+        } else {
+            if (cx_fmt(pc_body, sizeof pc_body,
+                "#!/bin/sh\necho \"REFUSE privtree: git commit is disabled inside kind=verify privtree\" >&2\nexit 1\n") ||
+                cx_fmt(pp_body, sizeof pp_body,
+                "#!/bin/sh\necho \"REFUSE privtree: git push is disabled inside kind=verify privtree\" >&2\nexit 1\n")) return 2;
+        }
+        if (cx_fmt(h_pc, sizeof h_pc, "%s/hooks/pre-commit", git_dir) ||
+            cx_fmt(h_pp, sizeof h_pp, "%s/hooks/pre-push", git_dir) ||
+            cx_write(h_pc, pc_body, strlen(pc_body)) ||
+            cx_write(h_pp, pp_body, strlen(pp_body)) ||
+            chmod(h_pc, 0755) || chmod(h_pp, 0755)) {
+            fprintf(stderr, "REFUSE privtree: install E3 hooks failed\n");
+            return 2;
+        }
+    }
+
+    /* Write metadata and register live alternates user under flock (0600; guards against mistakes, not same-UID adversary) */
     char meta[2048];
     if (cx_fmt(meta, sizeof meta,
-        "marker=privtree-v1\nrepo=%s\nrev=%s\nbranch=%s\ncommit=%s\ncreated_s=%ld\nttl_s=%ld\n",
-        repo, full_rev, branch, commit_sha, now_s, ttl_s)) return 2;
+        "marker=privtree-v1\nkind=%s\ncreator_pid=%d\nowner=%s\nrepo=%s\nrev=%s\nbranch=%s\ncommit=%s\ncreated_s=%ld\nttl_s=%ld\nland_token=%s\nland_tree=%s\n",
+        kind, (int)getpid(), owner, repo, full_rev, branch, commit_sha, now_s, ttl_s,
+        land_token[0] ? land_token : "-", land_tree[0] ? land_tree : "-")) return 2;
     if (cx_write(meta_file, meta, strlen(meta))) return 2;
 
     char reg_file[1200], reg_lock[1200], reg_line[2048];
