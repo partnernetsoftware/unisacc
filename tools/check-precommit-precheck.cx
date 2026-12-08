@@ -123,6 +123,109 @@ static int delivery_interface_fixture(const char *fx, int missing_iface, int mis
     return !ovf && run(cmd, fx) == 0;
 }
 
+static void delivery_main_refusals(const char *work, const char *entry) {
+    const char *s = "deliver-main-refusals";
+    const char *path = "tools/devsvc-repo.tsv";
+    char cmd[1800], before[160];
+    F(cmd, sizeof cmd,
+      "set -eu; git clone --bare --local -q . origin.git; git remote add origin \"$PWD/origin.git\"; "
+      "git fetch -q origin main; git worktree add -q --detach .claude/worktrees/secondary HEAD; "
+      "git -C .claude/worktrees/secondary symbolic-ref HEAD refs/heads/main; "
+      "printf '# proposed\\n' >> '%s'; printf '# proposed\\n' >> '.claude/worktrees/secondary/%s'",
+      path, path);
+    if (ovf || run(cmd, work) || run("git rev-parse HEAD && sha256sum .git/index", work) ||
+        strlen(out) >= sizeof before) {
+        ck(0, s, "refusal-fixture"); return;
+    }
+    F(before, sizeof before, "%s", out);
+    F(cmd, sizeof cmd, "cd .claude/worktrees/secondary && DEVSVC_OWNER=pcp '%s' deliver --paths '%s'", entry, path);
+    ck(run(cmd, work) == 2 && has_line(out, "reason=main-worktree", "precheck=not-run"), s, "linked-main-refused");
+    F(cmd, sizeof cmd, "DEVSVC_OWNER=pcp '%s' deliver --paths '%s' --base origin/v99.0.1", entry, path);
+    ck(run(cmd, work) == 2 && has_line(out, "reason=base", "precheck=not-run"), s, "wrong-base-refused");
+    F(cmd, sizeof cmd,
+      "set -eu; true_tip=$(git rev-parse refs/remotes/origin/main); "
+      "fake=$(git -c user.name=pcp -c user.email=pcp@example.invalid commit-tree "
+      "'HEAD^{tree}' -p \"$true_tip\" -m 'Local-only forged tip'); git update-ref refs/remotes/origin/main \"$fake\" \"$true_tip\"; "
+      "rc=0; DEVSVC_OWNER=pcp '%s' deliver --paths '%s' --base origin/main || rc=$?; "
+      "test \"$rc\" != 0; test \"$(git rev-parse refs/remotes/origin/main)\" = \"$fake\"; "
+      "test \"$(git -C origin.git rev-parse refs/heads/main)\" = \"$true_tip\"",
+      entry, path);
+    ck(!run(cmd, work) && has_line(out, "reason=fetch", "precheck=not-run") &&
+       strstr(out, "non-fast-forward"), s, "forged-tip-refused");
+    ck(!run("test -z \"$(git for-each-ref refs/deliver)\"", work), s, "refused-attempts-create-no-ref");
+    ck(!run("git rev-parse HEAD && sha256sum .git/index", work) && !strcmp(before, out),
+       s, "shared-head-and-index-unchanged");
+}
+
+static void delivery_main_fixture(const char *root, const char *work, const char *entry) {
+    const char *s = "deliver-main";
+    const char *state = "git rev-parse HEAD && sha256sum \"$(git rev-parse --git-path index)\"";
+    char cmd[3600], before[200], binding[160];
+    F(cmd, sizeof cmd,
+      "set -eu; cp '%s/tools/commit-own.cx' tools/ && "
+      "git clone --bare --local -q . origin.git && git remote add origin \"$PWD/origin.git\" && "
+      "tip=$(git -C origin.git -c user.name=pcp -c user.email=pcp@example.invalid "
+      "commit-tree 'HEAD^{tree}' -p HEAD -m 'Advance the remote main tip') && git -C origin.git update-ref refs/heads/main \"$tip\" && "
+      "m=tests/manifests/precommit-precheck-pass.tsv; t=tests/coverage.tsv; k=interfaces.precommit-precheck-pass; "
+      "old=$(grep -F \"$k$(printf '\\t')\" \"$t\"); "
+      "row=$(printf '%%s\\tMain delivery owns this row\\t%%s' \"$(printf '%%s' \"$old\" | cut -f1-3)\" \"$(printf '%%s' \"$old\" | cut -f5)\"); "
+      "{ grep -v '^coverage[[:space:]]' \"$m\"; printf 'coverage\\t%%s\\n' \"$row\"; } > own-manifest && mv own-manifest \"$m\" && "
+      "{ grep -Fvx \"$old\" \"$t\"; printf '%%s\\n' \"$row\"; "
+      "printf 'interfaces.foreign-delivery-row\\tinterfaces\\tIMPLEMENTED_SEPARATE_BATCH\\tForeign delivery row\\ttools/flowrun.cx\\n'; } > own-coverage && "
+      "mv own-coverage \"$t\" && "
+      "b=$(grep '^precommit-precheck-pass[[:space:]]' tests/batches.tsv | cut -f2-) && "
+      "printf 'foreign-delivery-batch\\t%%s\\n' \"$b\" >> tests/batches.tsv && "
+      "printf 'batch\\ttools/check-precommit-precheck.cx\\tforeign-delivery-batch\\tsource\\ttier=commit\\n' >> build/links.tsv && "
+      "printf 'not selected\\n' > delivery-foreign.txt",
+      root);
+    if (ovf || run(cmd, work) || run(state, work) || strlen(out) >= sizeof before) {
+        ck(0, s, "main-fixture"); return;
+    }
+    F(before, sizeof before, "%s", out);
+    F(cmd, sizeof cmd, "DEVSVC_OWNER=pcp '%s' deliver --paths tests/coverage.tsv tests/batches.tsv build/links.tsv "
+                       "tests/manifests/precommit-precheck-pass.tsv --base origin/main", entry);
+    int rc = run(cmd, work);
+    const char *tree = strstr(out, "\nDELIVERY_TREE\tbase=");
+    ck(rc == 0 && tree && has_line(out, "DELIVERY\trc=0", "ref=refs/deliver/main/pcp/") &&
+       strstr(out, "PRECHECK_SUMMARY blocked=0 "), s, "main-ref-after-green");
+    if (tree && strlen(tree) >= 107 && !strncmp(tree + 60, "\ttree=", 6)) {
+        F(binding, sizeof binding, "PRECHECK_DELIVERY_TARGET\tbranch=main\ttree=%.40s\n", tree + 66);
+        ck(strstr(out, binding) != 0, s, "main-binding-in-same-run");
+    } else ck(0, s, "main-binding-in-same-run");
+    if (rc == 0) {
+        const char *summary = strstr(out, "PRECHECK_SUMMARY blocked=0 ");
+        if (summary) printf("%.*s\n", (int)strcspn(summary, "\n"), summary);
+        if (tree) printf("%.*s\n", (int)strcspn(tree + 1, "\n"), tree + 1);
+    }
+    if (rc) fputs(out, stdout);
+    F(cmd, sizeof cmd,
+      "set -eu; set -- $(git for-each-ref --format='%%(objectname)' refs/deliver/main/pcp); [ \"$#\" = 1 ]; "
+      "base=$(git rev-parse refs/remotes/origin/main); [ \"$base\" != \"$(git rev-parse HEAD)\" ]; "
+      "[ \"$(git rev-parse \"$1^1\")\" = \"$base\" ]; "
+      "[ \"$(git ls-remote origin refs/heads/main | cut -f1)\" = \"$base\" ]; "
+      "[ \"$(git diff-tree --no-commit-id --name-only -r \"$1\" -- . ':(exclude)tests/batches.tsv' ':(exclude)build/links.tsv')\" = "
+      "\"$(printf 'tests/coverage.tsv\\ntests/manifests/precommit-precheck-pass.tsv\\n')\" ]; "
+      "git show \"$1:tests/coverage.tsv\" > delivered-coverage; "
+      "grep -F 'Main delivery owns this row' delivered-coverage; "
+      "if grep -F 'interfaces.foreign-delivery-row' delivered-coverage; then exit 1; fi; "
+      "grep -F 'interfaces.foreign-delivery-row' tests/coverage.tsv; "
+      "sep=$(printf '\\t'); "
+      "for t in tests/batches.tsv build/links.tsv; do "
+      "git show \"$base:$t\" > base-registry; git show \"$1:$t\" > delivered-registry; "
+      "grep -F 'foreign-delivery-batch' \"$t\"; "
+      "if grep -F 'foreign-delivery-batch' delivered-registry; then exit 1; fi; "
+      "grep -v -E \"(^|$sep)precommit-precheck-pass$sep\" base-registry > base-other; "
+      "grep -v -E \"(^|$sep)precommit-precheck-pass$sep\" delivered-registry > delivered-other; "
+      "cmp base-other delivered-other; "
+      "[ \"$(grep -c -E \"(^|$sep)precommit-precheck-pass$sep\" delivered-registry)\" = 1 ]; done; "
+      "git show -s --format=%%B \"$1\" > delivered-message; "
+      "grep -Fx \"Delivery-Base: $base\" delivered-message; "
+      "grep -Fx 'Delivery-Registered: precommit-precheck-pass' delivered-message; "
+      "grep -Eq '^Delivery-Compile-Keys:[[:blank:]]*$' delivered-message");
+    ck(!run(cmd, work), s, "only-own-keys-and-fetched-parent");
+    ck(!run(state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+}
+
 int main(int argc, char **argv) {
     char root[1024], fx[200], archive[240], c[3000], before[2000]; const char *s, *add; int rc;
     char scratch[180], source_before[200];
@@ -131,7 +234,8 @@ int main(int argc, char **argv) {
                             "git count-objects -v | grep '^packs: '";
     if (argc < 2 || argc > 3) {
         fprintf(stderr, "usage: check-precommit-precheck.cx -- SCENARIO [NATIVE_DEVSVC]\n"
-                        "deliver scenarios: deliver, deliver-blocked, deliver-stale, deliver-index, deliver-registration, "
+                        "deliver scenarios: deliver, deliver-main, deliver-main-refusals, deliver-blocked, "
+                        "deliver-stale, deliver-index, deliver-registration, "
                         "deliver-lane-inputs, deliver-interface, deliver-interface-no-api, deliver-interface-no-iface, deliver-interface-no-opt\n");
         return 2;
     }
@@ -144,7 +248,10 @@ int main(int argc, char **argv) {
     int no_api = !strcmp(s, "deliver-interface-no-api"), no_iface = !strcmp(s, "deliver-interface-no-iface");
     int no_opt = !strcmp(s, "deliver-interface-no-opt");
     int interfaces = !strcmp(s, "deliver-interface") || no_api || no_iface || no_opt;
-    int deliver = !strcmp(s, "deliver") || registration || lane_inputs || interfaces || thin || blocked;
+    int main_delivery = !strcmp(s, "deliver-main"), main_refusals = !strcmp(s, "deliver-main-refusals");
+    if (main_delivery) setvbuf(stdout, 0, _IONBF, 0);
+    thin |= main_refusals;
+    int deliver = !strcmp(s, "deliver") || registration || lane_inputs || interfaces || thin || blocked || main_delivery;
     int settled = !strcmp(s, "receipt-set"), tables_only = !strcmp(s, "receipt-tables");
     int fake_na = !strcmp(s, "receipt-genall-na"), controls = !strcmp(s, "receipt-controls");
     int worker_seal = !strcmp(s, "receipt-worker-seal");
@@ -176,6 +283,14 @@ int main(int argc, char **argv) {
           "git init -q --initial-branch=main; git config maintenance.auto false; git add tools/devsvc-repo.tsv; "
           "git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base",
           fx, root, fx, fx);
+    } else if (main_delivery) {
+        F(c, sizeof c,
+          "set -eu; git clone --shared --no-checkout -q -- '%s' '%s'; cd '%s'; "
+          "git config maintenance.auto false; git config gc.auto 0; git switch -q -C main HEAD; git remote remove origin; "
+          "cp '%s/tools/precommit.cx' '%s/tools/own-diff.cx' tools/; git add tools/precommit.cx tools/own-diff.cx; "
+          "git -c user.name=pcp -c user.email=pcp@example.invalid commit --allow-empty -qm 'Main precheck fixture'; "
+          "UNISACC_LAUNCHER='%s/unisacc.com' sh tools/std-bootstrap.sh >/dev/null; "
+          "ln -s '%s/unisacc.com' unisacc.com", root, fx, fx, root, root, root, root);
     } else {
     const char *scope = controls ? " -- tools build cxroot.tsv cx ext tests/precommit-gates.tsv" : "";
     const char *index = controls ? "" :
@@ -423,6 +538,14 @@ int main(int argc, char **argv) {
         ck(run(c, fx) == 1 && strstr(out, "delivery-tip-path-conflict"), s, "selected-tip-move-refused");
 stage_cleanup:
         ck(!sy_remove_all(stage_run), s, "stage-cleanup");
+        goto done;
+    }
+    if (main_refusals) {
+        delivery_main_refusals(fx, argv[2]);
+        goto done;
+    }
+    if (main_delivery) {
+        delivery_main_fixture(root, fx, argv[2]);
         goto done;
     }
     if (deliver) {

@@ -16,6 +16,8 @@
  * OWN_DIFF<TAB>own=N<TAB>foreign=M<TAB>FILE.  Exit 1 when any entry has a foreign line, 2 on usage or I/O
  * (the first unreadable entry stops the batch).  tools/commit-own.cx uses it so that the tables of one commit
  * cost one process (and one compile of this tool) instead of one each. */
+/* --links-by-batch-id: for build/links.tsv, only a batch row's dst identifies
+   its owner. Sharing a source path or a neighboring slot does not confer ownership. */
 #pragma unisa use sys.fs
 #pragma unisa use sys.proc
 #pragma unisa use sys.io
@@ -53,8 +55,19 @@ static Ln *split(const char *b, long n, long *count) {
 }
 
 static int field_mode;   /* --field: a KEY must equal a whole TAB-delimited field of the line, not a substring */
+static int links_by_batch_id;
 
-static int mine(const Ln *l, char **keys, int nk) {
+static int batch_link_id(const Ln *l, char **keys, int nk) {
+    long off, len;
+    if (!tx_prefix(l->p, l->n, "batch\t", 6) || tx_field(l->p, l->n, '\t', 2, &off, &len))
+        return 0;
+    for (int k = 0; k < nk; k++)
+        if (tx_same(l->p + off, len, keys[k], tx_len(keys[k], 4096))) return 1;
+    return 0;
+}
+
+static int mine(const Ln *l, char **keys, int nk, int strict_links) {
+    if (strict_links) return batch_link_id(l, keys, nk);
     int k;
     for (k = 0; k < nk; k++) {
         long kn = tx_len(keys[k], 4096);
@@ -73,6 +86,7 @@ static const char *od_base_ref = "HEAD";
    file to EMIT when given.  The counts through OWN_OUT and FOREIGN_OUT. */
 static void od_one(const char *file, const char *emit, char *base, long bn, char **keys, int nk, int *own_out, int *foreign_out) {
     char *work; long i, j, nb, nw; size_t wn; Ln *b, *w; int own = 0, foreign = 0;
+    int strict_links = links_by_batch_id && tx_eqz(file, "build/links.tsv");
     work = cx_read(file, &wn); if (!work) od_die("cannot read", file);
     if (!base) {
         char spec[4400]; char *gv[] = {"git", "show", spec, 0};
@@ -94,19 +108,18 @@ static void od_one(const char *file, const char *emit, char *base, long bn, char
     /* a removed base line without a key is still own when an own added line takes its slot (the line was
        edited: the old text lacks the key the new text has) */
     for (j = 0; j < nb; j++) rep[j] = 0;
-    for (j = 0, last = -1; j <= nb; j++) {   /* per slot (removed lines between two kept base lines): own added lines
-                                                beyond the slot's keyed removed lines replace that many unkeyed ones */
+    for (j = 0, last = -1; !strict_links && j <= nb; j++) {   /* per slot: infer replacements only for general matching */
         if (j < nb && !b[j].used) continue;
         {   long s0 = last + 1, k2; int added = 0, keyed = 0, surplus;
-            for (i = 0; i < nw; i++) if (pair[i] < 0 && after[i] == last && mine(&w[i], keys, nk)) added++;
-            for (k2 = s0; k2 < j; k2++) if (mine(&b[k2], keys, nk)) keyed++;
+            for (i = 0; i < nw; i++) if (pair[i] < 0 && after[i] == last && mine(&w[i], keys, nk, 0)) added++;
+            for (k2 = s0; k2 < j; k2++) if (mine(&b[k2], keys, nk, 0)) keyed++;
             surplus = added - keyed;
-            for (k2 = s0; k2 < j && surplus > 0; k2++) if (!mine(&b[k2], keys, nk)) { rep[k2] = 1; surplus--; }
+            for (k2 = s0; k2 < j && surplus > 0; k2++) if (!mine(&b[k2], keys, nk, 0)) { rep[k2] = 1; surplus--; }
         }
         last = j;
     }
-    for (i = 0; i < nw; i++) if (!w[i].used) { if (mine(&w[i], keys, nk)) own++; else { foreign++; printf("FOREIGN\t+\t%.*s\n", (int)w[i].n, w[i].p); } }
-    for (j = 0; j < nb; j++) if (!b[j].used) { if (rep[j] || mine(&b[j], keys, nk)) own++; else { foreign++; printf("FOREIGN\t-\t%.*s\n", (int)b[j].n, b[j].p); } }
+    for (i = 0; i < nw; i++) if (!w[i].used) { if (mine(&w[i], keys, nk, strict_links)) own++; else { foreign++; printf("FOREIGN\t+\t%.*s\n", (int)w[i].n, w[i].p); } }
+    for (j = 0; j < nb; j++) if (!b[j].used) { if (rep[j] || mine(&b[j], keys, nk, strict_links)) own++; else { foreign++; printf("FOREIGN\t-\t%.*s\n", (int)b[j].n, b[j].p); } }
     if (emit) {
         /* the base with only the own changes: own removed lines (and lines own lines replaced) dropped, foreign
            removed lines kept, own added lines placed after the base line their preceding unchanged work line was
@@ -115,11 +128,11 @@ static void od_one(const char *file, const char *emit, char *base, long bn, char
         fd = sy_open_new(emit, 0644);
         if (fd < 0) od_die("cannot write", emit);
         for (i = 0; i < nw; i++)   /* own added lines that come before every unchanged line */
-            if (pair[i] < 0 && after[i] < 0 && mine(&w[i], keys, nk)) { sy_write_all(fd, w[i].p, w[i].n); sy_write_all(fd, "\n", 1); }
+            if (pair[i] < 0 && after[i] < 0 && mine(&w[i], keys, nk, strict_links)) { sy_write_all(fd, w[i].p, w[i].n); sy_write_all(fd, "\n", 1); }
         for (j = 0; j < nb; j++) {
-            if (b[j].used || (!rep[j] && !mine(&b[j], keys, nk))) { sy_write_all(fd, b[j].p, b[j].n); sy_write_all(fd, "\n", 1); }
+            if (b[j].used || (!rep[j] && !mine(&b[j], keys, nk, strict_links))) { sy_write_all(fd, b[j].p, b[j].n); sy_write_all(fd, "\n", 1); }
             for (i = 0; i < nw; i++)
-                if (pair[i] < 0 && after[i] == j && mine(&w[i], keys, nk)) { sy_write_all(fd, w[i].p, w[i].n); sy_write_all(fd, "\n", 1); }
+                if (pair[i] < 0 && after[i] == j && mine(&w[i], keys, nk, strict_links)) { sy_write_all(fd, w[i].p, w[i].n); sy_write_all(fd, "\n", 1); }
         }
         sy_close(fd);
     }
@@ -159,6 +172,7 @@ static int od_batch(const char *list) {
 int main(int argc, char **argv) {
     const char *file, *emit = 0; char *base = 0; long bn = 0; int a = 1, own = 0, foreign = 0, nk;
     if (argc - a >= 1 && tx_eqz(argv[a], "--field")) { field_mode = 1; a++; }
+    if (argc - a >= 1 && tx_eqz(argv[a], "--links-by-batch-id")) { links_by_batch_id = 1; a++; }
     if (argc - a >= 2 && tx_eqz(argv[a], "--base-rev")) {
         const char *br = argv[a + 1];
         if (tx_len(br, 42) != 40) od_die("usage", "--base-rev requires a 40-hex commit OID");

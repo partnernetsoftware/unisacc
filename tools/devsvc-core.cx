@@ -20,9 +20,11 @@
  *   cx-dev bundle 而没有在跑的 `cx-dev --watch` 时,后台拉起一个事件预建进程(不阻塞本命令;记事件 cxdev.watch;$DEVSVC_CXDEV_WATCH=0 关闭;见 cxdev_kick)。
  *   cx tools/devsvc.cx -- git log|diff|show|status ARGS|blame|ls-files ...   只读透传,不取锁,stdout 上限 1 MB 超出打 DEVSVC_TRUNCATED
  *   cx tools/devsvc.cx -- git unstage PATH... [--owner O]   在 git-land 锁内只恢复指定索引项，操作进行中整体拒绝。
- *   cx tools/devsvc.cx -- deliver --paths PATH... [--base origin/vX.Y.Z] [--registered ID] [--interface-derived]
- *     版本工作树只写预检通过的送达引用,不碰共享索引。DELIVERY_TREE 报选后 base 与 tree,不代表预检通过或引用已发布。
+ *   cx tools/devsvc.cx -- deliver --paths PATH... [--base origin/main|origin/vX.Y.Z] [--registered ID] [--interface-derived]
+ *     主线共享检出或版本工作树只写预检通过的送达引用,不碰 HEAD、共享索引或远端分支。
+ *     DELIVERY_TREE 报选后的 base 和 tree,不代表预检通过。主线引用的提交说明另带登记键和工具清单键。
  *     通用派生产物拒绝 derived-output-selection,包括 build/lane-inputs.tsv;接口派生需显式选择并在同次预检中验证两生成器。
+ *     远端非快进改写后，送达拒绝并保留本地远端引用；由集成者核对历史后处理。
  *   cx tools/devsvc.cx -- events on-change PATH...       只读接入:跑 on-change --dry-run,把 ON_CHANGE 行入环
  *   cx tools/devsvc.cx -- status [--paths]               各工作目录未提交数、在途进程、实例与锁(不拉起实例)
  *   cx tools/devsvc.cx -- mvtree --plan [--map FILE] [--list] | --apply   v0.1.21 纯搬迁(build/mvtree-map.tsv):路径引用分 生成表/手写/历史冻结/别名 四类计数,
@@ -6164,29 +6166,48 @@ static int delivery_listed(char **paths, int count, const char *path) {
     return 0;
 }
 
+typedef struct {
+    char ids[57][160];
+    char *registered[58], *compile[57];
+    int nreg, ncompile;
+} delivery_keys;
+
+static int delivery_message_list(char *buf, size_t cap, size_t *used, char **items, int count) {
+    for (int i = 0; i < count; i++) {
+        if (cx_fmt(buf + *used, cap - *used, "%s%s", i ? "," : "", items[i])) return 1;
+        *used += strlen(buf + *used);
+    }
+    return 0;
+}
+
 /* The first archive contains only explicitly named working bytes. Row
  * selection reads that archive, never additional dirty worktree files. */
 static int delivery_registered_tree(delivery_run *d, const char *preview, char **env,
                                     char *product, char *branch, char *tip, char *tree,
-                                    char **paths, int count, char *registered) {
-    char tool[PW], parsed[64], result[512], ids[57][160];
+                                    char **paths, int count, char *registered, delivery_keys *keys) {
+    char tool[PW], parsed[64], result[512];
     char *args[57 * 4 + 20];
-    int argc = 0, nreg = 0, whole_at;
+    int argc = 0, whole_at;
     if (cx_fmt(tool, sizeof tool, "%s/tools/commit-own.cx", main_root)) return 2;
     args[argc++] = "sh"; args[argc++] = product; args[argc++] = tool; args[argc++] = "--";
     args[argc++] = "--emit-tree"; args[argc++] = "--expect-old"; args[argc++] = tip;
     args[argc++] = "--emit-target"; args[argc++] = branch; args[argc++] = "--registered";
     for (int i = 0; i < count; i++) {
-        if (delivery_manifest_id(paths[i], ids[nreg]) != 1) continue;
+        char *id = keys->ids[keys->nreg];
+        if (delivery_manifest_id(paths[i], id) != 1) continue;
         char *changed[] = {"git", "--literal-pathspecs", "diff-tree", "--quiet", tip, tree, "--", paths[i], 0};
         int status = delivery_cmd(d, 0, 0, changed, 0, 0);
         if (!status) continue;
         if (status != 1) return status;
-        if (registered && !strcmp(registered, ids[nreg])) registered = 0;
-        args[argc++] = ids[nreg++];
+        if (registered && !strcmp(registered, id)) registered = 0;
+        args[argc++] = id;
+        keys->registered[keys->nreg++] = id;
     }
-    if (registered) args[argc++] = registered;
-    if (!nreg && !registered) {
+    if (registered) {
+        args[argc++] = registered;
+        keys->registered[keys->nreg++] = registered;
+    }
+    if (!keys->nreg) {
         fprintf(stderr, "devsvc deliver: registration-id-required (no selected manifest changes)\n");
         return 2;
     }
@@ -6196,6 +6217,7 @@ static int delivery_registered_tree(delivery_run *d, const char *preview, char *
             size_t len = strlen(paths[i]);
             if (len < 10 || strncmp(paths[i], "tools/", 6) || strcmp(paths[i] + len - 3, ".cx")) continue;
             args[argc++] = "--keyed"; args[argc++] = (char *)dv_delivery_compile; args[argc++] = paths[i];
+            keys->compile[keys->ncompile++] = paths[i];
         }
         if (before == argc) return 2;
     }
@@ -6230,7 +6252,9 @@ static int cmd_deliver(const char *root, int argc, char **argv) {
     char *registered = 0;
     const char *base = 0, *reason = "arguments", *owner = auto_owner(), *check = "not-run";
     const char *tmp = sy_env("CLAUDE_JOB_DIR");
-    static char message[57 * PW + 256];
+    static char message[57 * (2 * PW + 160) + 512];
+    delivery_keys keys = {0};
+    int main_delivery;
     delivery_run d = {root, sy_now_ms() + cl_batch_budget_ms() - 1500};
     if (!argc || strcmp(argv[0], "--paths")) goto done;
     for (int i = 1; i < argc; i++) {
@@ -6263,9 +6287,14 @@ static int cmd_deliver(const char *root, int argc, char **argv) {
     if (registry && !manifests && !registered) { reason = "registration-id-required"; goto done; }
     reason = "version-worktree";
     if (worktree_git_env() || !main_root[0] || !owner_tok(owner, 1) ||
-        git_branch_name(root, br, sizeof br) || !version_branch(br) ||
-        cx_fmt(version_dir, sizeof version_dir, "%s/.claude/worktrees/%s", main_root, br) ||
-        strcmp(version_dir, root)) goto done;
+        git_branch_name(root, br, sizeof br)) goto done;
+    main_delivery = !strcmp(br, "main");
+    if (main_delivery) {
+        reason = "main-worktree";
+        if (strcmp(main_root, root)) goto done;
+    } else if (!version_branch(br) ||
+               cx_fmt(version_dir, sizeof version_dir, "%s/.claude/worktrees/%s", main_root, br) ||
+               strcmp(version_dir, root)) goto done;
     reason = "base";
     if (cx_fmt(tipref, sizeof tipref, "refs/remotes/origin/%s", br) ||
         (base && strcmp(base, tipref + sizeof("refs/remotes/") - 1)) ||
@@ -6361,7 +6390,7 @@ static int cmd_deliver(const char *root, int argc, char **argv) {
         char *selection_env[] = {gitvar, indexvar, 0};
         reason = "registered-selection";
         if ((rc = delivery_registered_tree(&d, preview, selection_env, product, br, tip, tree,
-                                           paths, count, registered))) goto done;
+                                           paths, count, registered, &keys))) goto done;
         /* Only explicitly staged shared tables can change during selection.
          * Keep the pinned std mirror and replace just those table entries. */
         if (strcmp(original, tree)) {
@@ -6409,7 +6438,7 @@ static int cmd_deliver(const char *root, int argc, char **argv) {
     fputs(verdict, stdout);
     const char *summary = strstr(verdict, "\nPRECHECK_SUMMARY blocked=0 ");
     if (rc || !summary) { if (!rc) rc = 1; check = "blocked"; goto done; }
-    if (registry || manifests || registered || derived) {
+    if (main_delivery || registry || manifests || registered || derived) {
         char bound[160];
         if (cx_fmt(bound, sizeof bound, "\nPRECHECK_DELIVERY_TARGET\tbranch=%s\ttree=%s\n", br, tree) ||
             !strstr(verdict, bound)) {
@@ -6426,9 +6455,16 @@ static int cmd_deliver(const char *root, int argc, char **argv) {
     if (cx_fmt(message, sizeof message, "Prepare delivery candidate\n\nDelivery-Owner: %s\nDelivery-Base: %s\nDelivery-Paths: ",
                owner, tip)) goto done;
     size_t used = strlen(message);
-    for (int i = 0; i < count; i++) {
-        if (cx_fmt(message + used, sizeof message - used, "%s%s", i ? "," : "", paths[i])) goto done;
-        used += strlen(message + used);
+    if (delivery_message_list(message, sizeof message, &used, paths, count)) goto done;
+    if (main_delivery) {
+        const char *reg = "\nDelivery-Registered: ";
+        const char *compile = "\nDelivery-Compile-Keys: ";
+        if (cx_fmt(message + used, sizeof message - used, "%s", reg)) goto done;
+        used += strlen(reg);
+        if (delivery_message_list(message, sizeof message, &used, keys.registered, keys.nreg) ||
+            cx_fmt(message + used, sizeof message - used, "%s", compile)) goto done;
+        used += strlen(compile);
+        if (delivery_message_list(message, sizeof message, &used, keys.compile, keys.ncompile)) goto done;
     }
     if (cx_fmt(message + used, sizeof message - used, "\nPrecheck: blocked=0\n")) goto done;
     if (tr_check_language(message, sy_wall_s())) { reason = "commit-msg-not-english"; goto done; }
@@ -6444,7 +6480,7 @@ done:
     if (*scratch && sy_remove_all(scratch) && !rc)
         fprintf(stderr, "devsvc deliver: session cleanup failed: %s\n", scratch);
     if (!started) {
-        fprintf(stderr, "usage: devsvc deliver --paths PATH... [--base origin/vX.Y.Z] [--registered ID] [--interface-derived]\n");
+        fprintf(stderr, "usage: devsvc deliver --paths PATH... [--base origin/main|origin/vX.Y.Z] [--registered ID] [--interface-derived]\n");
         return 2;
     }
     printf("DELIVERY\trc=%d\treason=%s\towner=%s\thead=%s\tbase=%s\tsha=%s\tref=%s\tprecheck=%s",
