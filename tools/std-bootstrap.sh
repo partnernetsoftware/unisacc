@@ -27,4 +27,8 @@ run_t 60 git --no-replace-objects -C "$pk" archive HEAD std cxroot.tsv | tar -x 
 cp "$root/tools/std-materialize.cx" "$boot/std-materialize.cx"
 mode=--copy
 for a in "$@"; do [ "$a" = --link ] && mode=--link; done
-run_t 85 sh "${UNISACC_LAUNCHER:-$root/unisacc.com}" "$boot/std-materialize.cx" -- materialize --root "$root" --cxpkgs "$pk" "$mode" "$@"
+launcher="${UNISACC_LAUNCHER:-$root/unisacc.com}"
+case "$(uname -s 2>/dev/null || echo)" in
+    MINGW*|MSYS*|CYGWIN*) run_t 85 "$launcher" "$boot/std-materialize.cx" -- materialize --root "$root" --cxpkgs "$pk" "$mode" "$@" ;;
+    *) run_t 85 sh "$launcher" "$boot/std-materialize.cx" -- materialize --root "$root" --cxpkgs "$pk" "$mode" "$@" ;;
+esac

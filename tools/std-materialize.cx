@@ -78,13 +78,19 @@ static int wanted(const char *pkg) {
     return 0;
 }
 
-/* every caller's argv starts with `timeout 60` */
-static int run_quiet(char **timeout_argv) {
-    char out[4096];
-    int cut = 0;
-    out[0] = 0;
-    int rc = sy_run(timeout_argv, out, sizeof out, &cut);
-    if (rc) fprintf(stderr, "std-materialize: %s rc=%d %s\n", timeout_argv[2], rc, out);
+/* Run argv with cx's own 60s process-group deadline (no external `timeout` binary). */
+static int run_quiet(char **argv) {
+    sy_spawn_t o;
+    sy_exit_t st;
+    sy_spawn_init(&o);
+    o.argv = argv;
+    o.in_fd = SY_STDIO_NULL;
+    o.out_fd = SY_STDIO_NULL;
+    o.err_fd = SY_STDIO_INHERIT;
+    o.deadline_ms = 60000;
+    int r = sy_proc_run(&o, &st);
+    int rc = r ? r : sy_exit_code(&st);
+    if (rc) fprintf(stderr, "std-materialize: %s rc=%d timed_out=%d\n", argv[0], rc, st.timed_out);
     return rc;
 }
 
@@ -128,7 +134,7 @@ static int ensure_tree(const char *commit, const char *pkg, const char *up, char
     if (cx_fmt(tar, sizeof tar, "%s.tar", tmp) || cx_fmt(spec, sizeof spec, "%s", commit)) return -1;
     {
         int a = 0;
-        av[a++] = "timeout"; av[a++] = "60"; av[a++] = "git"; av[a++] = "--no-replace-objects";
+        av[a++] = "git"; av[a++] = "--no-replace-objects";
         av[a++] = "--literal-pathspecs"; av[a++] = "-C"; av[a++] = g_pkgs; av[a++] = "archive";
         av[a++] = "--format=tar"; av[a++] = "-o"; av[a++] = tar; av[a++] = spec; av[a++] = "--";
         for (int k = 0; k < np; k++) av[a++] = paths[k];
@@ -136,7 +142,7 @@ static int ensure_tree(const char *commit, const char *pkg, const char *up, char
         if (run_quiet(av)) { sy_remove_all(tmp); cx_fmt(why, wcap, "git-archive:%s:%s", commit, up); return -1; }
     }
     {
-        char *av[] = {"timeout", "60", "tar", "-x", "-f", tar, "-C", tmp, 0};
+        char *av[] = {"tar", "-x", "-f", tar, "-C", tmp, 0};
         int rc = run_quiet(av);
         sy_unlink(tar);
         if (rc) { sy_remove_all(tmp); cx_fmt(why, wcap, "tar-extract:%s", tar); return -1; }
