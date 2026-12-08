@@ -5,6 +5,7 @@
 #pragma cx use mem.heap
 #pragma cx use mem.bytes
 #pragma cx use cxlib.revinput
+#pragma cx use cxlib.ckrun
 /* tools/check-chain-launch-invariance.cx -- R5: prove chain-ready 11/14 and release-packcheck slot --rev
  * depend strictly on the target rev (not the launching checkout's branch or dirty candidate.tsv). */
 
@@ -13,24 +14,6 @@ static int g_failed = 0;
 static void ck(int ok, const char *name) {
     printf("%s\tcheck-chain-launch-invariance.%s\n", ok ? "PASS" : "FAIL", name);
     if (!ok) g_failed++;
-}
-
-static int run_sh(const char *cmd, char *out, size_t cap) {
-    char *v[] = {"./tools/bound", "30", "/bin/sh", "-c", (char *)cmd, 0};
-    int fd = -1, pid = sy_spawn_pipe(v, 0, 0, &fd, 0);
-    int ex = 0, code = 0, sig = 0;
-    size_t n = 0;
-    if (out && cap) out[0] = 0;
-    if (pid <= 0) return -1;
-    while (out && n + 1 < cap) {
-        long r = sy_read(fd, out + n, (long)(cap - 1 - n));
-        if (r <= 0) break;
-        n += (size_t)r;
-    }
-    if (out && cap) out[n] = 0;
-    sy_close(fd);
-    if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return -1;
-    return code;
 }
 
 /* Strip the trailing \t<digits> timing column from each line so two runs can be compared byte-for-byte. */
@@ -58,7 +41,7 @@ int main(void) {
     char dir[256], cmd[2048], out1[8192], out2[8192], norm1[8192], norm2[8192];
     if (cx_fmt(dir, sizeof dir, "/tmp/check-chain-inv-%d", (int)getpid())) return 2;
     cx_fmt(cmd, sizeof cmd, "rm -rf '%s/repo/.git' '%s/wt_main/.git'", dir, dir);
-    run_sh(cmd, norm1, sizeof norm1);
+    ckk_sh_t("inv", cmd, norm1, (long)sizeof norm1, 30);
     cx_rmtree(dir);
     if (cx_fmt(cmd, sizeof cmd,
         "set -e; mkdir -p '%s/repo/release'; cd '%s/repo'; "
@@ -79,10 +62,10 @@ int main(void) {
         "git rev-parse HEAD > '%s/rev_good'; "
         "git worktree add -q '%s/wt_main' main",
         dir, dir, dir, dir, dir, dir)) return 2;
-    if (run_sh(cmd, out1, sizeof out1) != 0) {
+    if (ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30) != 0) {
         printf("FAIL\tsetup: %s\n", out1);
         cx_fmt(cmd, sizeof cmd, "rm -rf '%s/repo/.git' '%s/wt_main/.git'", dir, dir);
-    run_sh(cmd, norm1, sizeof norm1);
+    ckk_sh_t("inv", cmd, norm1, (long)sizeof norm1, 30);
     cx_rmtree(dir);
         return 1;
     }
@@ -102,41 +85,41 @@ int main(void) {
 
     /* (1) Unique version branch matching candidate.tsv -> PASS source=rev-branch */
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/release-packcheck.cx -- slot '%s/repo' --rev '%s' 2>/dev/null", dir, rev_good);
-    int rc = run_sh(cmd, out1, sizeof out1);
+    int rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     ck(rc == 0 && strstr(out1, "INPUT\tpath=release/candidate.tsv\trev=") &&
        strstr(out1, "VERSION_SLOT\tOK\tversion=9.9.9\ttarget=9.9.9\tsource=rev-branch"),
        "unique-branch-match-pass");
 
     /* (2) Launch invariance: same rev_good launched from wt_main (on branch main, dirty candidate.tsv) is byte-identical */
     cx_fmt(cmd, sizeof cmd, "printf 'corrupted\\n' > '%s/wt_main/release/candidate.tsv'", dir);
-    run_sh(cmd, norm1, sizeof norm1);
+    ckk_sh_t("inv", cmd, norm1, (long)sizeof norm1, 30);
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/release-packcheck.cx -- slot '%s/wt_main' --rev '%s' 2>/dev/null", dir, rev_good);
-    int rc2 = run_sh(cmd, out2, sizeof out2);
+    int rc2 = ckk_sh_t("inv", cmd, out2, (long)sizeof out2, 30);
     ck(rc2 == 0 && tx_eqz(out1, out2), "launch-invariance-and-dirty-mutation");
 
     /* (3) Branch vs rev candidate.tsv disagreement -> REFUSE with both values and blob */
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/release-packcheck.cx -- slot '%s/wt_main' --rev '%s' 2>&1", dir, rev_bad);
-    rc = run_sh(cmd, out1, sizeof out1);
+    rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     ck(rc == 2 && strstr(out1, "slot-rev-differs-from-branch") &&
        strstr(out1, "slot-rev-row=9.9.8") && strstr(out1, "branch=v9.9.9") && strstr(out1, "blob "),
        "branch-slot-disagreement-refuse");
 
     /* (4) Rev on main -> uses rev-row only */
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/release-packcheck.cx -- slot '%s/repo' --rev '%s' 2>&1", dir, rev_main);
-    rc = run_sh(cmd, out1, sizeof out1);
+    rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     ck(rc == 0 && strstr(out1, "VERSION_SLOT\tOK\tversion=1.0.0\ttarget=1.0.0\tsource=rev-row"),
        "main-rev-uses-rev-row");
 
     /* (5) --version is a third assertion, never an override */
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/release-packcheck.cx -- slot '%s/repo' --rev '%s' --version 9.9.8 2>&1", dir, rev_good);
-    rc = run_sh(cmd, out1, sizeof out1);
+    rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     ck(rc == 2 && strstr(out1, "slot-version-differs-from-arg"), "version-arg-assert-not-override");
 
     /* (6) chain-ready --only 11 launch invariance between repo (v9.9.9) and dirty wt_main (main) */
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/chain-ready.cx -- --only 11 --repo '%s/repo' --root . --rev '%s' 2>/dev/null", dir, rev_good);
-    rc = run_sh(cmd, out1, sizeof out1);
+    rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/chain-ready.cx -- --only 11 --repo '%s/wt_main' --root . --rev '%s' 2>/dev/null", dir, rev_good);
-    rc2 = run_sh(cmd, out2, sizeof out2);
+    rc2 = ckk_sh_t("inv", cmd, out2, (long)sizeof out2, 30);
     strip_timing(out1, norm1, sizeof norm1);
     strip_timing(out2, norm2, sizeof norm2);
     ck(rc == 0 && rc2 == 0 && tx_eqz(norm1, norm2) && strstr(norm1, "11-version-slot\tPASS"),
@@ -144,28 +127,28 @@ int main(void) {
 
     /* (7) slot --rev with --branch must refuse */
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/release-packcheck.cx -- slot '%s/repo' --rev '%s' --branch v9.9.9 2>&1", dir, rev_good);
-    rc = run_sh(cmd, out1, sizeof out1);
+    rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     ck(rc == 2 && strstr(out1, "rev-and-branch-mutually-exclusive"), "slot-rev-and-branch-refuse");
 
     /* (8) item 14 rev path prints INPUT line and fails (never WARN+PASS) on unreadable rev */
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/chain-ready.cx -- --only 14 --repo '%s/wt_main' --root . --rev '%s' 2>/dev/null", dir, rev_good);
-    rc = run_sh(cmd, out1, sizeof out1);
+    rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     ck(rc == 0 && strstr(out1, "INPUT\tpath=release/candidate.tsv\trev=") && strstr(out1, "14-root-record\tPASS"),
        "item14-rev-input-line");
 
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/chain-ready.cx -- --only 14 --repo '%s/wt_main' --root . --rev 0000000000000000000000000000000000000000 2>/dev/null", dir);
-    rc = run_sh(cmd, out1, sizeof out1);
+    rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     ck(rc != 0 && strstr(out1, "14-root-record\tFAIL") && strstr(out1, "root-record-rev-candidate-unreadable"),
        "item14-bad-rev-must-fail");
 
     /* (9) rev mode with main checked out still populates tver (version scope runs against 9.9.9, not main) */
     cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/chain-ready.cx -- --only 11,17 --repo '%s/wt_main' --root . --rev '%s' 2>/dev/null", dir, rev_good);
-    rc = run_sh(cmd, out1, sizeof out1);
+    rc = ckk_sh_t("inv", cmd, out1, (long)sizeof out1, 30);
     ck(strstr(out1, "11-version-slot\tPASS\tVERSION_SLOT OK version=9.9.9") != 0,
        "rev-mode-populates-tver-on-main");
 
     cx_fmt(cmd, sizeof cmd, "rm -rf '%s/repo/.git' '%s/wt_main/.git'", dir, dir);
-    run_sh(cmd, norm1, sizeof norm1);
+    ckk_sh_t("inv", cmd, norm1, (long)sizeof norm1, 30);
     cx_rmtree(dir);
     printf("check-chain-launch-invariance failed=%d\n", g_failed);
     if (!g_failed) printf("CHECK_CHAIN_LAUNCH_INVARIANCE\n");
