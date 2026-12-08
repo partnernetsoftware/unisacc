@@ -3999,7 +3999,7 @@ static int git_ci_prefix(const char *s, const char *pre) {
 }
 static int git_strip_n;   /* attribution lines dropped from the last -m (DEVSVC_GIT_PARSE_ONLY reports it) */
 static int git_commit_check(int argc, char **argv, char *owner) {
-    int i, has_m = 0, has_src = 0, has_whole_from = 0; const char *msg = 0;
+    int i, has_m = 0, has_src = 0, has_whole_from = 0, derive_flags = 0; const char *msg = 0;
     int whole_mode = 0, whole_paths = 0;
     char given_owner[64] = "";
     for (i = 1; i < argc; i++) {
@@ -4007,7 +4007,11 @@ static int git_commit_check(int argc, char **argv, char *owner) {
         if (!strcmp(a, "-m")) { if (i + 1 >= argc) { fprintf(stderr, "devsvc: git commit: -m needs a message\n"); return 2; } msg = argv[++i]; has_m = 1;
             { int k = tr_strip(argv[i]); if (k > 0) { git_strip_n = k; fprintf(stderr, "devsvc: git commit: dropped attribution lines from the message\n"); } }   /* checked twice per call: keep the first count */
             continue; }
-        if (!strcmp(a, "--push") || !strcmp(a, "--dry-run") || !strcmp(a, "--bg") || !strcmp(a, "--derive") || !strcmp(a, "--derive-selected")) continue;   /* --derive/--derive-selected: commit-own recomputes the derived tables the commit feeds */
+        if (!strcmp(a, "--derive") || !strcmp(a, "--derive-selected") || !strcmp(a, "--no-derive")) {
+            if (++derive_flags > 1) { fprintf(stderr, "devsvc: git commit: choose exactly one derive mode\n"); return 2; }
+            continue;
+        }
+        if (!strcmp(a, "--push") || !strcmp(a, "--dry-run") || !strcmp(a, "--bg")) continue;
         if (!strcmp(a, "--cwd")) { if (i + 1 >= argc || !argv[i + 1][0]) { fprintf(stderr, "devsvc: git commit: --cwd needs a work tree directory\n"); return 2; } i++; continue; }
         if (!strcmp(a, "--owner")) {
             if (given_owner[0] || i + 1 >= argc || argv[i + 1][0] == '-' ||
@@ -5870,7 +5874,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
         if (access(pp, R_OK) != 0) { fprintf(stderr, "devsvc: REFUSE git commit --cwd %s: no unisacc.com at the work tree top (ln -s %s/unisacc.com there; nothing committed)\n", d, root); return 2; }
         F(wcwd, sizeof wcwd, "%s", rd); cwd = wcwd;
     }
-    int freeze_hit = 0, pmode = 0;
+    int freeze_hit = 0, pmode = 0, derive_mode = 0, merge_continue = 0;
     static char msg_tr[16384];
     int has_ci_own = ci_own[0] || resolve_owner(0, 0, ci_own, sizeof ci_own);
     const char *froot = cwd ? cwd : root;
@@ -5897,6 +5901,10 @@ static int cmd_git(const char *root, int argc, char **argv) {
             pmode = 0;
             continue;
         }
+        if (!strcmp(argv[i], "--no-derive")) { derive_mode = -1; continue; }
+        if (!strcmp(argv[i], "--derive")) derive_mode = 1;
+        if (!strcmp(argv[i], "--derive-selected")) derive_mode = 2;
+        if (!strcmp(argv[i], "--merge-continue")) merge_continue = 1;
         if (!strcmp(argv[i], "--registered") || !strcmp(argv[i], "--new-tool") || !strcmp(argv[i], "--batch") || !strcmp(argv[i], "--merge-continue")) {
             if (!strcmp(argv[i], "--registered")) need = "registry";
             freeze_hit = 1; pmode = 0;
@@ -5922,6 +5930,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
         if (n >= FL_MAX_ARGV - 8) { fprintf(stderr, "devsvc: git commit: too many arguments (nothing committed)\n"); git_argerr = 1; return 2; }
         v[n++] = argv[i];
     }
+    if (!derive_mode && !merge_continue) { v[n++] = "--derive-selected"; derive_mode = 2; }
     if (freeze_hit) {
         char fh[64];
         const char *who = has_ci_own ? ci_own : auto_owner();
@@ -5953,7 +5962,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
     char bind_why[32] = "";
     {   x_last_err[0] = 0; x_last_out[0]=0;
         if(sha0[0])dt_identity(sha0);
-        int derives=flag(n,v,"--derive"), derived_done=0;char dp[PW],did[65];
+        int derives = derive_mode == 1, derived_done = 0; char dp[PW], did[65];
         if(derives){
             long prepare_start=sy_now_ms();
             char *pv[FL_MAX_ARGV+8];int pn=0;char dd[PW];
@@ -5977,7 +5986,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
             }
             if(rc!=0)printf("COMMIT_STAGE_FAIL\tphase=%s\trc=%d\tderived=%s\tnext=devsvc git commit --status (retain receipt %s; retry original command if inputs changed)\n",derived_done?"commit":"derive",rc,derived_done?"completed":"incomplete",dp);
         }else rc = tool_locked_cwd(root, need, "tools/commit-own.cx", cwd, n, v);
-        if(!derives || derived_done)dt_worker(x_last_err,flag(n,v,"--derive-selected"));
+        if (!derives || derived_done) dt_worker(x_last_err, derive_mode == 2);
         git_landed_receipt(x_last_out,0,owned);
         git_landed_base(x_last_out, landed_base);
         const char *eff_base = landed_base[0] ? landed_base : sha0;
@@ -6123,7 +6132,7 @@ static int usage(void) {
                     "       devsvc lock acquire NAME --owner O [--ttl S] | lock release NAME --owner O | lock list | lock status NAME\n"
                     "       devsvc run [--local] TOOL.cx [ARGS...] | events [--since N] | events emit KIND TEXT | events on-change PATH...\n"
                     "       devsvc watch --product DIR [-j N] [--idle S] [--ttl S]: foreground development verdicts for edits\n"
-                    "       devsvc git commit -m MSG (--whole PATH... | --whole-from FILE | --keyed PATH KEYS | --registered ID...) [--push] [--bg] [--cwd WORKTREE]: strict args, unknown option or --help -> rc 2, no commit;\n"
+                    "       devsvc git commit -m MSG (--whole PATH... | --whole-from FILE | --keyed PATH KEYS | --registered ID...) [--derive|--derive-selected|--no-derive] [--push] [--bg] [--cwd WORKTREE]: strict args, default --derive-selected, --no-derive keeps the gates;\n"
                     "         --whole-from FILE snapshots one repo-relative path per line before launch; paths are relative to the target worktree.\n"
                     "         last line: COMMIT_RESULT<TAB>COMMITTED<TAB>sha=<40><TAB>ref=<branch><TAB>job=<id><TAB>tip_contains=<yes|no> | NOT_COMMITTED<TAB>reason=<timeout|refused|blocked|ref-mismatch|unbound|running><TAB>job=<id>\n"
                     "       devsvc git push FULL_SHA... [--cwd WORKTREE]: publish only the listed commits to the current branch on origin\n"
