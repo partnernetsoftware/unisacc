@@ -7,6 +7,7 @@
  * (declared in AS-11); it bounds children and is not part of the produced bytes.
  *
  * Usage: ROOT NEW_ABS_OUT [--constructor ABS_EXEC] [--constructor-sha SHA256] [--package ABS_P4] [--isa x86_64|arm64]... [--units u1,...,u11] [--asm-dir DIR]
+ *   --jobs  limits the process wave to 1..4 (default 4); link and receipt order do not change.
  *   --units  must equal the AS-1 canonical order exactly; any other order or set is refused
  *            by name before anything is created (the linker itself would accept it).
  *   --asm-dir reads <unit>_<ISA>.S, layout.h, actions.h and DIR/../core.h from DIR instead of
@@ -20,6 +21,7 @@
 #pragma unisa use cxlib.netpack
 #pragma unisa use text.text
 #pragma unisa use cxlib.envcompat
+#pragma cx use sys.proc
 static const char *canonical_units[11]={"transition","arith","buffer","memory","intern","bytes","format","stack","action","run","bridge"};
 static char root[4096],out[4096],asmdir[4096],product[4400],bound[4400];
 static int product_shell,explicit_constructor;static char constructor_sha[65];
@@ -33,14 +35,43 @@ static void append_fit(char *dst,size_t cap,const char *src){size_t n=strlen(dst
 static char *load(const char *p,size_t *n){struct stat st;errno=0;if(lstat(p,&st)){fprintf(stderr,"kernel-route: input %s errno=%d\n",p,errno);die("input lstat (only ENOENT means absent; every errno is refused here)");}if(!S_ISREG(st.st_mode)||st.st_size<0||st.st_size>67108864)die2("bounded regular input required:",p);char *s=cx_read(p,n);if(!s||*n!=(size_t)st.st_size)die2("input read:",p);return s;}
 static void digest(const char *p,char h[65]){size_t n;char *s=load(p,&n);cx_sha256_hex(s,n,h);free(s);}
 static void save(const char *p,const char *s,size_t n){int fd=open(p,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);size_t at=0;if(fd<0)die2("exclusive output create:",p);while(at<n){ssize_t k=write(fd,s+at,n-at);if(k<0&&errno==EINTR)continue;if(k<=0)die("output write; partial retained");at+=(size_t)k;}if(fsync(fd)||close(fd))die("output close");}
-static void child(char **v,const char *what){np_result r;char why[1024];if(np_run(v,root,0,50,&r,why,sizeof why)){if(r.timed_out){fprintf(stderr,"kernel-route: TIMEOUT %s %s\n",what,why);exit(124);}die2(what,why);}if(r.outn)fwrite(r.out,1,r.outn,stderr);if(r.errn)fwrite(r.err,1,r.errn,stderr);int rc=r.rc;np_free(&r);if(rc==142){fprintf(stderr,"kernel-route: TIMEOUT %s watchdog\n",what);exit(124);}if(rc){fprintf(stderr,"kernel-route: %s rc=%d\n",what,rc);die2("child refused:",what);}}
+enum { KR_WIDTH = 4, KR_UNITS = 11 };
+typedef struct { char *v[40]; const char *phase, *isa, *unit; } KrJob;
+typedef struct { char src[KR_UNITS][4400], text[KR_UNITS][4400], obj[KR_UNITS][4400], kernel[4400], target[32]; } KrIsa;
+static KrIsa build_isa[2];
+/* Each child has its original watchdog. Reap the entire wave before
+ * refusing or advancing, including siblings of a child that failed. */
+static void run_jobs(KrJob *jobs, int count, int width) {
+ for(int at=0;at<count;at+=width){
+  sy_child_t kids[KR_WIDTH];int started=0,failed=-1,rc=0;
+  for(int i=at;i<count&&i-at<width;i++){
+   sy_spawn_t sp;sy_spawn_init(&sp);sp.argv=jobs[i].v;sp.cwd=root;sp.out_fd=2;
+   int r=sy_proc_spawn(&sp,&kids[started]);
+   if(r<0){failed=i;rc=r;break;}
+   started++;
+  }
+  for(int i=0;i<started;i++){
+   sy_exit_t st;int r=sy_proc_wait(&kids[i],&st);
+   if(failed<0&&(r<0||!st.exited||st.code)){failed=at+i;rc=r<0?r:st.exited?st.code:-st.sig;}
+  }
+  if(failed>=0){
+   KrJob *j=&jobs[failed];
+   fprintf(stderr,"kernel-route: REFUSE child refused: %s %s%s%s rc=%d\n",j->phase,j->isa,j->unit?" ":"",j->unit?j->unit:"",rc);
+   exit(rc==142||rc==124?124:2);
+  }
+ }
+}
+static void unit_path(char *dst,size_t cap,const char *dir,const char *unit,const char *suffix){
+ char name[200];int n=snprintf(name,sizeof name,"%s%s",unit,suffix);
+ if(n<0||(size_t)n>=sizeof name)die("unit name");path(dst,cap,dir,name);
+}
 typedef struct {char rel[256];char abs[4400];char sha[65];} input_id;
 static input_id inputs[64];static int ninputs;
 static void add_input(const char *label,const char *abs){if(ninputs==64)die("input capacity");input_id *d=&inputs[ninputs];{int z=snprintf(d->rel,sizeof(d->rel),"%s",label);if(z<0||(size_t)z>=sizeof(d->rel)){fprintf(stderr,"bound-format\n");exit(2);}};{int z=snprintf(d->abs,sizeof(d->abs),"%s",abs);if(z<0||(size_t)z>=sizeof(d->abs)){fprintf(stderr,"bound-format\n");exit(2);}};digest(abs,d->sha);ninputs++;}
 static void recheck_inputs(void){int i;char h[65];for(i=0;i<ninputs;i++){digest(inputs[i].abs,h);if(!tx_eqz(h, inputs[i].sha))die2("input changed during the route:",inputs[i].rel);}}
 int main(int argc,char **argv){
- const char *isas[2];int nisa=0,i,a,custom_dir=0,have_units=0;char units_arg[512]="";
- if(argc<3)die("usage ROOT NEW_ABS_OUT [--isa x86_64|arm64]... [--units u1,...,u11] [--asm-dir DIR]");
+ const char *isas[2];int nisa=0,i,a,custom_dir=0,have_units=0,width=KR_WIDTH;char units_arg[512]="";
+ if(argc<3)die("usage ROOT NEW_ABS_OUT [--isa x86_64|arm64]... [--units u1,...,u11] [--asm-dir DIR] [--jobs 1..4]");
  if(!realpath(argv[1],root))die("root resolution");if(argv[2][0]!='/'||strlen(argv[2])>=sizeof out)die("NEW_ABS_OUT must be absolute");{int z=snprintf(out,sizeof out,"%s",argv[2]);if(z<0||(size_t)z>=sizeof out){fprintf(stderr,"bound-format\n");exit(2);}};
  path(asmdir,sizeof asmdir,root,"exec/c/asm");
  for(i=3;i<argc;i++){
@@ -53,6 +84,7 @@ int main(int argc,char **argv){
   else if(tx_eqz(argv[i], "--constructor")&&i+1<argc){if(explicit_constructor++||argv[i+1][0]!='/')die("--constructor requires one absolute executable");if(!realpath(argv[++i],product))die("constructor resolution");}
   else if(tx_eqz(argv[i], "--constructor-sha")&&i+1<argc){if(constructor_sha[0]||strlen(argv[i+1])!=64)die("constructor SHA declaration");memcpy(constructor_sha,argv[++i],65);}
   else if(tx_eqz(argv[i], "--package")&&i+1<argc){if(package[0]||argv[i+1][0]!='/'||!realpath(argv[++i],package))die("--package absolute file resolution");}
+  else if(tx_eqz(argv[i], "--jobs")&&i+1<argc){const char *j=argv[++i];if(j[0]<'1'||j[0]>'4'||j[1])die("--jobs must be 1..4");width=j[0]-'0';}
   else die2("unknown argument",argv[i]);
  }
  if(!nisa){isas[0]="x86_64";isas[1]="arm64";nisa=2;}
@@ -81,22 +113,49 @@ int main(int argc,char **argv){
  np_puts(&receipt,"constructor\t");np_puts(&receipt,explicit_constructor?product:"ROOT-default");np_puts(&receipt,"\nconstructor_path\t");np_puts(&receipt,product);np_puts(&receipt,"\nconstructor_sha\t");np_puts(&receipt,constructor_sha);np_puts(&receipt,"\n");
  if(explicit_constructor){np_puts(&receipt,"package\t");np_puts(&receipt,package[0]?package:"constructor-embedded");np_puts(&receipt,"\n");}
  for(i=0;i<ninputs;i++){np_puts(&receipt,"input\t");np_puts(&receipt,inputs[i].rel);np_puts(&receipt,"\t");np_puts(&receipt,inputs[i].sha);np_puts(&receipt,"\n");}
+ KrJob jobs[2*KR_UNITS];
+ char tool[4400];const char *asm_tool=getenv("UNISACC_ASM_SOURCE_SRC");
+ if(!asm_tool||!*asm_tool){path(tool,sizeof tool,root,"tools/asm-source.cx");asm_tool=tool;}
  for(a=0;a<nisa;a++){
-  const char *isa=isas[a];char dir[4400],src[11][4400],dst[11][4400],obj[11][4400],kernel[4400],target[32],tool[4400],h[65];char *v[64];int n=0;
+  const char *isa=isas[a];KrIsa *b=&build_isa[a];char dir[4400],suffix[32];
   path(dir,sizeof dir,out,isa);if(mkdir(dir,0700))die("ISA output directory");
-  {const char *pin=getenv("UNISACC_ASM_SOURCE_SRC");if(pin&&*pin){int z=snprintf(tool,sizeof tool,"%s",pin);if(z<0||(size_t)z>=sizeof tool)die("path length");}else path(tool,sizeof tool,root,"tools/asm-source.cx");}n=command(v,"45");v[n++]=tool;v[n++]="--";v[n++]=root;v[n++]=(char *)isa;if(explicit_constructor){v[n++]="--constructor";v[n++]=product;}
+  int z=snprintf(b->target,sizeof b->target,"lnx/%s",isa);if(z<0||(size_t)z>=sizeof b->target)die("target");
+  z=snprintf(suffix,sizeof suffix,"_%s.S",isa);if(z<0||(size_t)z>=sizeof suffix)die("ISA suffix");
+  unit_path(b->kernel,sizeof b->kernel,out,isa,".kernel");
+  KrJob *j=&jobs[a];j->phase="asm-source";j->isa=isa;j->unit=0;
+  char **v=j->v;int n=command(v,"45");v[n++]=(char *)asm_tool;v[n++]="--";v[n++]=root;v[n++]=(char *)isa;
+  if(explicit_constructor){v[n++]="--constructor";v[n++]=product;}
   if(package[0]){v[n++]="--package";v[n++]=package;}
-  for(i=0;i<11;i++){char name[200];{int z=snprintf(name,sizeof name,"%s_%s.S",canonical_units[i],isa);if(z<0||(size_t)z>=sizeof name){fprintf(stderr,"bound-format\n");exit(2);}};path(src[i],sizeof src[i],asmdir,name);{int z=snprintf(name,sizeof name,"%s.s",canonical_units[i]);if(z<0||(size_t)z>=sizeof name){fprintf(stderr,"bound-format\n");exit(2);}};path(dst[i],sizeof dst[i],dir,name);v[n++]=src[i];v[n++]=dst[i];}
-  v[n]=0;child(v,"asm-source (product -E and AS-2 macro subset)");
-  {int z=snprintf(target,sizeof target,"lnx/%s",isa);if(z<0||(size_t)z>=sizeof target){fprintf(stderr,"bound-format\n");exit(2);}};
-  for(i=0;i<11;i++){char name[200];{int z=snprintf(name,sizeof name,"%s.o",canonical_units[i]);if(z<0||(size_t)z>=sizeof name){fprintf(stderr,"bound-format\n");exit(2);}};path(obj[i],sizeof obj[i],dir,name);
-   char *w[16];int wn=command(w,"20");w[wn++]="as";w[wn++]="-b";w[wn++]=target;w[wn++]=dst[i];w[wn++]="-o";w[wn++]=obj[i];w[wn]=0;char what[300];{int z=snprintf(what,sizeof what,"product as %s %s",isa,canonical_units[i]);if(z<0||(size_t)z>=sizeof what){fprintf(stderr,"bound-format\n");exit(2);}};child(w,what);
-   struct stat st;if(lstat(obj[i],&st)||!S_ISREG(st.st_mode))die2("product as wrote no object:",canonical_units[i]);}
-  {char name[64];{int z=snprintf(name,sizeof name,"%s.kernel",isa);if(z<0||(size_t)z>=sizeof name){fprintf(stderr,"bound-format\n");exit(2);}};path(kernel,sizeof kernel,out,name);}
-  path(tool,sizeof tool,root,"tools/kernel-link.cx");n=command(v,"45");v[n++]=tool;v[n++]="--";v[n++]=(char *)isa;v[n++]=kernel;for(i=0;i<11;i++)v[n++]=obj[i];v[n]=0;child(v,"kernel-link (AS-8)");
-  for(i=0;i<11;i++){char rel[200];digest(dst[i],h);{int z=snprintf(rel,sizeof rel,"%s/%s.s",isa,canonical_units[i]);if(z<0||(size_t)z>=sizeof rel){fprintf(stderr,"bound-format\n");exit(2);}};np_puts(&receipt,"source\t");np_puts(&receipt,rel);np_puts(&receipt,"\t");np_puts(&receipt,h);np_puts(&receipt,"\n");
-   digest(obj[i],h);{int z=snprintf(rel,sizeof rel,"%s/%s.o",isa,canonical_units[i]);if(z<0||(size_t)z>=sizeof rel){fprintf(stderr,"bound-format\n");exit(2);}};np_puts(&receipt,"object\t");np_puts(&receipt,rel);np_puts(&receipt,"\t");np_puts(&receipt,h);np_puts(&receipt,"\n");}
-  digest(kernel,h);np_puts(&receipt,"kernel\t");np_puts(&receipt,isa);np_puts(&receipt,".kernel\t");np_puts(&receipt,h);np_puts(&receipt,"\n");
+  for(i=0;i<KR_UNITS;i++){
+   unit_path(b->src[i],sizeof b->src[i],asmdir,canonical_units[i],suffix);
+   unit_path(b->text[i],sizeof b->text[i],dir,canonical_units[i],".s");
+   unit_path(b->obj[i],sizeof b->obj[i],dir,canonical_units[i],".o");
+   v[n++]=b->src[i];v[n++]=b->text[i];
+  }
+  v[n]=0;
+ }
+ run_jobs(jobs,nisa,width);
+ for(i=0;i<KR_UNITS;i++)for(a=0;a<nisa;a++){
+  KrIsa *b=&build_isa[a];KrJob *j=&jobs[i*nisa+a];j->phase="product as";j->isa=isas[a];j->unit=canonical_units[i];
+  char **v=j->v;int n=command(v,"20");v[n++]="as";v[n++]="-b";v[n++]=b->target;v[n++]=b->text[i];v[n++]="-o";v[n++]=b->obj[i];v[n]=0;
+ }
+ run_jobs(jobs,nisa*KR_UNITS,width);
+ path(tool,sizeof tool,root,"tools/kernel-link.cx");
+ for(a=0;a<nisa;a++){
+  KrIsa *b=&build_isa[a];KrJob *j=&jobs[a];j->phase="kernel-link";j->isa=isas[a];j->unit=0;
+  char **v=j->v;int n=command(v,"45");v[n++]=tool;v[n++]="--";v[n++]=(char *)isas[a];v[n++]=b->kernel;
+  for(i=0;i<KR_UNITS;i++){
+   struct stat st;if(lstat(b->obj[i],&st)||!S_ISREG(st.st_mode))die2("product as wrote no object:",canonical_units[i]);
+   v[n++]=b->obj[i];
+  }
+  v[n]=0;
+ }
+ run_jobs(jobs,nisa,width);
+ for(a=0;a<nisa;a++){
+  const char *isa=isas[a];KrIsa *b=&build_isa[a];char h[65];
+  for(i=0;i<KR_UNITS;i++){char rel[200];digest(b->text[i],h);{int z=snprintf(rel,sizeof rel,"%s/%s.s",isa,canonical_units[i]);if(z<0||(size_t)z>=sizeof rel){fprintf(stderr,"bound-format\n");exit(2);}};np_puts(&receipt,"source\t");np_puts(&receipt,rel);np_puts(&receipt,"\t");np_puts(&receipt,h);np_puts(&receipt,"\n");
+   digest(b->obj[i],h);{int z=snprintf(rel,sizeof rel,"%s/%s.o",isa,canonical_units[i]);if(z<0||(size_t)z>=sizeof rel){fprintf(stderr,"bound-format\n");exit(2);}};np_puts(&receipt,"object\t");np_puts(&receipt,rel);np_puts(&receipt,"\t");np_puts(&receipt,h);np_puts(&receipt,"\n");}
+  digest(b->kernel,h);np_puts(&receipt,"kernel\t");np_puts(&receipt,isa);np_puts(&receipt,".kernel\t");np_puts(&receipt,h);np_puts(&receipt,"\n");
   printf("PREPARED\tkernel-route\t%s\tkernel_sha256=%s\tcanonical=%s\n",isa,h,custom_dir?"NO":"YES");
  }
  recheck_inputs();
