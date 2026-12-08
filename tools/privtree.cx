@@ -1,0 +1,598 @@
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.time
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/privtree.cx -- private scratch tree builder (devsvc tree make|check|gc).
+ *   make  --repo DIR --rev REF --branch NAME --out DIR [--overlay DIR --paths a,b] [--materialize-std] [--ttl-s N]
+ *   check --out DIR
+ *   gc    --root DIR [--now EPOCH]
+ * Builds an isolated worktree via git archive + bare gitdir with objects/info/alternates + named branch
+ * without ever touching the source repository's index or working tree.
+ * Check: tools/check-privtree.cx. */
+
+static long pt_atol(const char *s) {
+    long v = 0;
+    if (!s) return 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    return v;
+}
+
+static int pt_copy(char *d, size_t cap, const char *s) {
+    if (!s) { if (cap) d[0] = 0; return 0; }
+    return tx_copy(d, cap, s, strlen(s));
+}
+
+static int pt_is_tmp_path(const char *p) {
+    if (!p || p[0] != '/') return 0;
+    if (strstr(p, "/..") || strstr(p, "../")) return 0;
+    /* Fixed allowlist: /tmp/ only (never trust caller-controlled TMPDIR). */
+    return !strncmp(p, "/tmp/", 5) && p[5] != 0;
+}
+
+static int pt_run_sh(const char *cmd, char *out, size_t cap, int timeout_s) {
+    char *av[4];
+    av[0] = (char *)"sh";
+    av[1] = (char *)"-c";
+    av[2] = (char *)cmd;
+    av[3] = 0;
+    char *o = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, timeout_s, &o, &n);
+    if (out && cap > 0) {
+        size_t m = n < cap - 1 ? n : cap - 1;
+        if (m > 0 && o) mm_copy(out, (long)cap, o, (long)m);
+        out[m] = 0;
+        while (m > 0 && (out[m - 1] == '\n' || out[m - 1] == '\r')) out[--m] = 0;
+    }
+    if (o) free(o);
+    return rc;
+}
+
+static int pt_read_meta_key(const char *buf, const char *key, char *val, size_t cap) {
+    size_t kl = strlen(key);
+    const char *p = buf;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len > kl + 1 && !strncmp(p, key, kl) && p[kl] == '=') {
+            size_t vl = len - kl - 1;
+            if (vl >= cap) vl = cap - 1;
+            if (vl > 0) mm_copy(val, (long)cap, p + kl + 1, (long)vl);
+            val[vl] = 0;
+            return 0;
+        }
+        p = e ? e + 1 : 0;
+    }
+    if (cap) val[0] = 0;
+    return -1;
+}
+
+static int pt_valid_branch(const char *b) {
+    if (!b || !b[0]) return 0;
+    if (!strcmp(b, "main")) return 1;
+    if (b[0] != 'v') return 0;
+    const char *p = b + 1;
+    int parts = 0;
+    while (*p) {
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') p++;
+        parts++;
+        if (*p == '.') { p++; if (!*p) return 0; }
+        else if (*p) return 0;
+    }
+    return parts == 3;
+}
+
+static int cmd_make(int argc, char **argv) {
+    const char *repo = 0, *rev = "HEAD", *branch = 0, *out = 0, *overlay = 0, *paths = 0;
+    const char *kind = "verify", *owner = getenv("DEVSVC_OWNER");
+    if (!owner || !owner[0]) owner = "unknown";
+    int mat_std = -1; /* -1 = auto (default on when repo has tools/std-materialize.cx), 0 = off, 1 = required */
+    long ttl_s = 7200;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--repo") && i + 1 < argc) repo = argv[++i];
+        else if (!strcmp(argv[i], "--rev") && i + 1 < argc) rev = argv[++i];
+        else if (!strcmp(argv[i], "--branch") && i + 1 < argc) branch = argv[++i];
+        else if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
+        else if (!strcmp(argv[i], "--overlay") && i + 1 < argc) overlay = argv[++i];
+        else if (!strcmp(argv[i], "--paths") && i + 1 < argc) paths = argv[++i];
+        else if (!strcmp(argv[i], "--kind") && i + 1 < argc) kind = argv[++i];
+        else if (!strcmp(argv[i], "--owner") && i + 1 < argc) owner = argv[++i];
+        else if (!strcmp(argv[i], "--materialize-std")) mat_std = 1;
+        else if (!strcmp(argv[i], "--no-materialize-std")) mat_std = 0;
+        else if (!strcmp(argv[i], "--ttl-s") && i + 1 < argc) ttl_s = pt_atol(argv[++i]);
+        else { fprintf(stderr, "REFUSE privtree: unknown arg %s\n", argv[i]); return 2; }
+    }
+    if (!repo || !branch || !out) {
+        fprintf(stderr, "REFUSE privtree: make requires --repo --branch --out\n");
+        return 2;
+    }
+    if (!pt_valid_branch(branch)) {
+        fprintf(stderr, "REFUSE privtree: branch must be main or vX.Y.Z: %s\n", branch);
+        return 2;
+    }
+    if (strcmp(kind, "verify") && strcmp(kind, "land")) {
+        fprintf(stderr, "REFUSE privtree: --kind must be verify or land: %s\n", kind);
+        return 2;
+    }
+    if (!pt_is_tmp_path(out)) {
+        fprintf(stderr, "REFUSE privtree: --out must be an absolute path under /tmp/: %s\n", out);
+        return 2;
+    }
+    if (sy_exists(out) == 1) {
+        fprintf(stderr, "REFUSE privtree: --out already exists: %s\n", out);
+        return 2;
+    }
+    char cmd[4096], common_dir[1024], full_rev[128], commit_sha[128];
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --path-format=absolute --git-common-dir", repo)) return 2;
+    if (pt_run_sh(cmd, common_dir, sizeof common_dir, 15) != 0 || !common_dir[0]) {
+        fprintf(stderr, "REFUSE privtree: not a git repo: %s\n", repo);
+        return 2;
+    }
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --verify '%s^{commit}'", repo, rev)) return 2;
+    if (pt_run_sh(cmd, full_rev, sizeof full_rev, 15) != 0 || strlen(full_rev) != 40) {
+        fprintf(stderr, "REFUSE privtree: invalid rev %s in %s\n", rev, repo);
+        return 2;
+    }
+    if (sy_mkdir(out, 0755)) {
+        fprintf(stderr, "REFUSE privtree: cannot mkdir %s\n", out);
+        return 2;
+    }
+    char work_dir[1024], git_dir[1024], idx_file[1024], alt_file[1024], meta_file[1024];
+    if (cx_fmt(work_dir, sizeof work_dir, "%s/work", out) ||
+        cx_fmt(git_dir, sizeof git_dir, "%s/gitdir", out) ||
+        cx_fmt(idx_file, sizeof idx_file, "%s/.privtree-index", out) ||
+        cx_fmt(alt_file, sizeof alt_file, "%s/gitdir/objects/info/alternates", out) ||
+        cx_fmt(meta_file, sizeof meta_file, "%s/.privtree-meta.tsv", out)) return 2;
+    if (sy_mkdir(work_dir, 0755)) return 2;
+
+    /* Create bare gitdir with alternates pointing to source repo objects */
+    if (cx_fmt(cmd, sizeof cmd, "git init --bare -q '%s'", git_dir)) return 2;
+    if (pt_run_sh(cmd, 0, 0, 15) != 0) { fprintf(stderr, "REFUSE privtree: git init --bare failed\n"); return 2; }
+    char alt_body[1200];
+    if (cx_fmt(alt_body, sizeof alt_body, "%s/objects\n", common_dir)) return 2;
+    if (cx_write(alt_file, alt_body, strlen(alt_body))) { fprintf(stderr, "REFUSE privtree: write alternates failed\n"); return 2; }
+
+    /* Build commit (either base rev or private index overlay commit inside git_dir) */
+    pt_copy(commit_sha, sizeof commit_sha, full_rev);
+    if (overlay && paths && paths[0]) {
+        char tree_sha[128];
+        if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' GIT_INDEX_FILE='%s' git read-tree '%s'", git_dir, idx_file, full_rev)) return 2;
+        if (pt_run_sh(cmd, 0, 0, 20) != 0) { fprintf(stderr, "REFUSE privtree: read-tree failed\n"); return 2; }
+        const char *p = paths;
+        while (*p) {
+            char rel[512]; int k = 0;
+            while (*p && *p != ',' && k < 511) rel[k++] = *p++;
+            rel[k] = 0;
+            if (*p == ',') p++;
+            if (!rel[0]) continue;
+            char src[1024], blob[128];
+            if (cx_fmt(src, sizeof src, "%s/%s", overlay, rel)) return 2;
+            if (sy_exists(src) != 1) { fprintf(stderr, "REFUSE privtree: overlay path missing: %s\n", src); return 2; }
+            if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git hash-object -w '%s'", git_dir, src)) return 2;
+            if (pt_run_sh(cmd, blob, sizeof blob, 15) != 0 || strlen(blob) != 40) {
+                fprintf(stderr, "REFUSE privtree: hash-object failed for %s\n", src);
+                return 2;
+            }
+            if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' GIT_INDEX_FILE='%s' git update-index --add --cacheinfo 100644,%s,'%s'", git_dir, idx_file, blob, rel)) return 2;
+            if (pt_run_sh(cmd, 0, 0, 15) != 0) { fprintf(stderr, "REFUSE privtree: update-index failed for %s\n", rel); return 2; }
+        }
+        if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' GIT_INDEX_FILE='%s' git write-tree", git_dir, idx_file)) return 2;
+        if (pt_run_sh(cmd, tree_sha, sizeof tree_sha, 15) != 0 || strlen(tree_sha) != 40) {
+            fprintf(stderr, "REFUSE privtree: write-tree failed\n");
+            return 2;
+        }
+        if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' GIT_AUTHOR_NAME=privtree GIT_AUTHOR_EMAIL=privtree@local GIT_COMMITTER_NAME=privtree GIT_COMMITTER_EMAIL=privtree@local git commit-tree '%s' -p '%s' -m 'privtree overlay'", git_dir, tree_sha, full_rev)) return 2;
+        if (pt_run_sh(cmd, commit_sha, sizeof commit_sha, 15) != 0 || strlen(commit_sha) != 40) {
+            fprintf(stderr, "REFUSE privtree: commit-tree failed\n");
+            return 2;
+        }
+        unlink(idx_file);
+    }
+
+    /* Update named branch & HEAD in bare gitdir */
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git update-ref 'refs/heads/%s' '%s' && GIT_DIR='%s' git symbolic-ref HEAD 'refs/heads/%s'", git_dir, branch, commit_sha, git_dir, branch)) return 2;
+    if (pt_run_sh(cmd, 0, 0, 15) != 0) { fprintf(stderr, "REFUSE privtree: update-ref failed\n"); return 2; }
+
+    /* Extract worktree via git archive, write work/.git pointer, and populate index */
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git archive '%s' | tar -xf - -C '%s'", git_dir, commit_sha, work_dir)) return 2;
+    if (pt_run_sh(cmd, 0, 0, 45) != 0) { fprintf(stderr, "REFUSE privtree: git archive failed\n"); return 2; }
+    {
+        char dotgit[1100], dotgit_body[1100];
+        if (cx_fmt(dotgit, sizeof dotgit, "%s/.git", work_dir) ||
+            cx_fmt(dotgit_body, sizeof dotgit_body, "gitdir: %s\n", git_dir) ||
+            cx_write(dotgit, dotgit_body, strlen(dotgit_body))) {
+            fprintf(stderr, "REFUSE privtree: write work/.git pointer failed\n");
+            return 2;
+        }
+    }
+    if (cx_fmt(cmd, sizeof cmd,
+        "GIT_DIR='%s' git config core.bare false && "
+        "GIT_DIR='%s' git config core.worktree '%s' && "
+        "GIT_DIR='%s' GIT_WORK_TREE='%s' git read-tree HEAD",
+        git_dir, git_dir, work_dir, git_dir, work_dir)) return 2;
+    if (pt_run_sh(cmd, 0, 0, 25) != 0) { fprintf(stderr, "REFUSE privtree: populate index failed\n"); return 2; }
+
+    /* Default std + ext materialize when repo has tools/std-materialize.cx (unless --no-materialize-std).
+       Deviation note: invokes repo/tools/std-materialize.cx (live checkout) because the rev's own
+       std-materialize.cx cannot compile before cx/sys is materialized; destinations come strictly from
+       work_dir/build/ext-package-pins.tsv mirror_path column (never guessing /pkgs/, never copying live checkout). */
+    int did_std = 0;
+    if (mat_std != 0) {
+        char sm[1024], pins_path[1024], mat_out[16384];
+        if (cx_fmt(sm, sizeof sm, "%s/tools/std-materialize.cx", repo) ||
+            cx_fmt(pins_path, sizeof pins_path, "%s/build/ext-package-pins.tsv", work_dir)) return 2;
+        if (sy_exists(sm) != 1) {
+            if (mat_std == 1) {
+                fprintf(stderr, "REFUSE privtree: --materialize-std requested but tools/std-materialize.cx missing in repo\n");
+                return 2;
+            }
+        } else {
+            did_std = 1;
+            size_t pn = 0;
+            char *pins_buf = cx_read(pins_path, &pn);
+            if (cx_fmt(cmd, sizeof cmd, "sh '%s/unisacc.com' '%s' -- materialize --root '%s'", repo, sm, work_dir)) { if (pins_buf) free(pins_buf); return 2; }
+            if (pt_run_sh(cmd, mat_out, sizeof mat_out, 45) != 0) { if (pins_buf) free(pins_buf); fprintf(stderr, "REFUSE privtree: std-materialize failed\n"); return 2; }
+            char *lp = mat_out;
+            while (*lp) {
+                char *le = strchr(lp, '\n');
+                if (le) *le = 0;
+                if (!strncmp(lp, "STD_MAT\tOK\t", 11)) {
+                    char *pp = strstr(lp, "\tpackage="), *dp = strstr(lp, "\tdir=");
+                    if (pp && dp) {
+                        pp += 9; dp += 5;
+                        char *pe = strchr(pp, '\t'), *de = strchr(dp, '\t');
+                        if (pe) *pe = 0;
+                        if (de) *de = 0;
+                        char mpath[256]; mpath[0] = 0;
+                        if (pins_buf) {
+                            char *q = pins_buf;
+                            while (*q) {
+                                char *qe = strchr(q, '\n');
+                                size_t ql = qe ? (size_t)(qe - q) : strlen(q);
+                                if (ql > 0 && q[0] != '#') {
+                                    char *t1 = memchr(q, '\t', ql);
+                                    if (t1 && (size_t)(t1 - q) == strlen(pp) && !strncmp(q, pp, (size_t)(t1 - q))) {
+                                        /* mirror_path is column 4 (0-based) in build/ext-package-pins.tsv */
+                                        char *c = q; int col = 0;
+                                        while (c < q + ql && col < 4) {
+                                            char *nt = memchr(c, '\t', (size_t)(q + ql - c));
+                                            if (!nt) { c = 0; break; }
+                                            c = nt + 1; col++;
+                                        }
+                                        if (c && col == 4) {
+                                            char *ce = memchr(c, '\t', (size_t)(q + ql - c));
+                                            size_t ml = ce ? (size_t)(ce - c) : (size_t)(q + ql - c);
+                                            if (ml > 0 && ml < sizeof mpath && c[0] != '-') {
+                                                mm_copy(mpath, (long)sizeof mpath, c, (long)ml);
+                                                mpath[ml] = 0;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                q = qe ? qe + 1 : q + ql;
+                            }
+                        }
+                        if (!mpath[0]) {
+                            if (pins_buf) free(pins_buf);
+                            fprintf(stderr, "REFUSE privtree: missing mirror_path in build/ext-package-pins.tsv for package %s\n", pp);
+                            return 2;
+                        }
+                        if (cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/%s' && cp -an '%s/.' '%s/%s/'",
+                            work_dir, mpath, dp, work_dir, mpath)) { if (pins_buf) free(pins_buf); return 2; }
+                        if (pt_run_sh(cmd, 0, 0, 20) != 0) {
+                            if (pins_buf) free(pins_buf);
+                            fprintf(stderr, "REFUSE privtree: materialize copy failed for %s\n", dp);
+                            return 2;
+                        }
+                    }
+                }
+                lp = le ? le + 1 : lp + strlen(lp);
+            }
+            if (pins_buf) free(pins_buf);
+        }
+    }
+
+    /* E3: install kind-aware pre-commit and pre-push hooks in gitdir */
+    long now_s = sy_wall_s();
+    char land_token[96]; land_token[0] = 0;
+    char land_tree[128]; land_tree[0] = 0;
+    if (!strcmp(kind, "land")) {
+        if (cx_fmt(land_token, sizeof land_token, "ptl-%d-%ld-%ld", (int)getpid(), now_s, sy_now_ms())) return 2;
+        if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git rev-parse '%s^{tree}'", git_dir, commit_sha)) return 2;
+        if (pt_run_sh(cmd, land_tree, sizeof land_tree, 15) != 0 || strlen(land_tree) != 40) return 2;
+    }
+    {
+        char h_pc[1100], h_pp[1100], pc_body[1024], pp_body[1024];
+        if (!strcmp(kind, "land")) {
+            if (cx_fmt(pc_body, sizeof pc_body,
+                "#!/bin/sh\n"
+                "if [ \"${DEVSVC_LAND_TOKEN:-}\" = \"%s\" ]; then exit 0; fi\n"
+                "echo \"REFUSE privtree: git commit in kind=land requires matching DEVSVC_LAND_TOKEN\" >&2\n"
+                "exit 1\n", land_token) ||
+                cx_fmt(pp_body, sizeof pp_body,
+                "#!/bin/sh\n"
+                "if [ \"${DEVSVC_LAND_TOKEN:-}\" != \"%s\" ]; then\n"
+                "  echo \"REFUSE privtree: git push in kind=land requires matching DEVSVC_LAND_TOKEN\" >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "T=$(git rev-parse HEAD^{tree} 2>/dev/null || true)\n"
+                "if [ \"$T\" != \"%s\" ]; then\n"
+                "  echo \"REFUSE privtree: git push tree mismatch ($T != %s)\" >&2\n"
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n", land_token, land_tree, land_tree)) return 2;
+        } else {
+            if (cx_fmt(pc_body, sizeof pc_body,
+                "#!/bin/sh\necho \"REFUSE privtree: git commit is disabled inside kind=verify privtree\" >&2\nexit 1\n") ||
+                cx_fmt(pp_body, sizeof pp_body,
+                "#!/bin/sh\necho \"REFUSE privtree: git push is disabled inside kind=verify privtree\" >&2\nexit 1\n")) return 2;
+        }
+        if (cx_fmt(h_pc, sizeof h_pc, "%s/hooks/pre-commit", git_dir) ||
+            cx_fmt(h_pp, sizeof h_pp, "%s/hooks/pre-push", git_dir) ||
+            cx_write(h_pc, pc_body, strlen(pc_body)) ||
+            cx_write(h_pp, pp_body, strlen(pp_body)) ||
+            chmod(h_pc, 0755) || chmod(h_pp, 0755)) {
+            fprintf(stderr, "REFUSE privtree: install E3 hooks failed\n");
+            return 2;
+        }
+    }
+
+    /* Write metadata and register live alternates user under flock (0600; guards against mistakes, not same-UID adversary) */
+    char meta[2048];
+    if (cx_fmt(meta, sizeof meta,
+        "marker=privtree-v1\nkind=%s\ncreator_pid=%d\nowner=%s\nrepo=%s\nrev=%s\nbranch=%s\ncommit=%s\ncreated_s=%ld\nttl_s=%ld\nland_token=%s\nland_tree=%s\n",
+        kind, (int)getpid(), owner, repo, full_rev, branch, commit_sha, now_s, ttl_s,
+        land_token[0] ? land_token : "-", land_tree[0] ? land_tree : "-")) return 2;
+    if (cx_write(meta_file, meta, strlen(meta))) return 2;
+
+    char reg_file[1200], reg_lock[1200], reg_line[2048];
+    if (cx_fmt(reg_file, sizeof reg_file, "%s/privtree-alt-users.tsv", common_dir) ||
+        cx_fmt(reg_lock, sizeof reg_lock, "%s/privtree-alt-users.lock", common_dir) ||
+        cx_fmt(reg_line, sizeof reg_line, "%s\t%s\t%s\t%d\t%ld\t%ld\n",
+            git_dir, out, branch, (int)getpid(), now_s, ttl_s)) return 2;
+    int lfd = sy_open(reg_lock, O_RDWR | O_CREAT, 0600);
+    int reg_ok = 0;
+    if (lfd >= 0 && !sy_flock(lfd, 2)) {
+        FILE *rf = fopen(reg_file, "ab");
+        if (rf && fwrite(reg_line, 1, strlen(reg_line), rf) == strlen(reg_line) && fclose(rf) == 0) reg_ok = 1;
+        else if (rf) fclose(rf);
+        sy_flock(lfd, 8);
+    }
+    if (lfd >= 0) sy_close(lfd);
+    if (!reg_ok) {
+        if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", out)) pt_run_sh(cmd, 0, 0, 15);
+        fprintf(stderr, "REFUSE privtree: failed to register alt-user in %s\n", reg_file);
+        return 2;
+    }
+
+    printf("PRIVTREE_MAKE\tout=%s\twork=%s\tgitdir=%s\tbranch=%s\tcommit=%s\tstd=%s\n",
+        out, work_dir, git_dir, branch, commit_sha, did_std ? "yes" : "no");
+    return 0;
+}
+
+static int cmd_check(int argc, char **argv) {
+    const char *out = 0;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
+        else { fprintf(stderr, "REFUSE privtree: unknown arg %s\n", argv[i]); return 2; }
+    }
+    if (!out) { fprintf(stderr, "REFUSE privtree: check requires --out\n"); return 2; }
+    char meta_file[1024], work_dir[1024], git_dir[1024], alt_file[1024];
+    if (cx_fmt(meta_file, sizeof meta_file, "%s/.privtree-meta.tsv", out) ||
+        cx_fmt(work_dir, sizeof work_dir, "%s/work", out) ||
+        cx_fmt(git_dir, sizeof git_dir, "%s/gitdir", out) ||
+        cx_fmt(alt_file, sizeof alt_file, "%s/gitdir/objects/info/alternates", out)) return 2;
+    size_t mn = 0;
+    char *mb = cx_read(meta_file, &mn);
+    if (!mb) { printf("PRIVTREE_CHECK\tstatus=FAIL\treason=missing-meta\tout=%s\n", out); return 1; }
+    char marker[64], branch[128], commit[128];
+    if (pt_read_meta_key(mb, "marker", marker, sizeof marker) || strcmp(marker, "privtree-v1") ||
+        pt_read_meta_key(mb, "branch", branch, sizeof branch) ||
+        pt_read_meta_key(mb, "commit", commit, sizeof commit)) {
+        free(mb);
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=bad-meta\tout=%s\n", out);
+        return 1;
+    }
+    free(mb);
+    if (sy_exists(work_dir) != 1 || sy_exists(alt_file) != 1) {
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=missing-work-or-alternates\tout=%s\n", out);
+        return 1;
+    }
+    size_t an = 0;
+    char *ab = cx_read(alt_file, &an);
+    if (!ab || an == 0) {
+        if (ab) free(ab);
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=empty-alternates\tout=%s\n", out);
+        return 1;
+    }
+    while (an > 0 && (ab[an - 1] == '\n' || ab[an - 1] == '\r')) ab[--an] = 0;
+    int alt_ok = (sy_exists(ab) == 1);
+    free(ab);
+    if (!alt_ok) {
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=broken-alternates\tout=%s\n", out);
+        return 1;
+    }
+    char cmd[2048], got[128], head_br[128];
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git symbolic-ref --short HEAD", git_dir)) return 2;
+    if (pt_run_sh(cmd, head_br, sizeof head_br, 15) != 0 || strcmp(head_br, branch)) {
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=detached-head\tout=%s\n", out);
+        return 1;
+    }
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' git rev-parse --verify 'refs/heads/%s'", git_dir, branch)) return 2;
+    if (pt_run_sh(cmd, got, sizeof got, 15) != 0 || strcmp(got, commit)) {
+        printf("PRIVTREE_CHECK\tstatus=FAIL\treason=branch-commit-mismatch\tout=%s\n", out);
+        return 1;
+    }
+    printf("PRIVTREE_CHECK\tstatus=PASS\tout=%s\tbranch=%s\tcommit=%s\n", out, branch, commit);
+    return 0;
+}
+
+static int cmd_gc(int argc, char **argv) {
+    const char *root = 0, *repo = 0;
+    long now = sy_wall_s();
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (!strcmp(argv[i], "--repo") && i + 1 < argc) repo = argv[++i];
+        else if (!strcmp(argv[i], "--now") && i + 1 < argc) now = pt_atol(argv[++i]);
+        else { fprintf(stderr, "REFUSE privtree: unknown arg %s\n", argv[i]); return 2; }
+    }
+    if (!root || !pt_is_tmp_path(root)) {
+        fprintf(stderr, "REFUSE privtree: gc requires --root under /tmp/\n");
+        return 2;
+    }
+    char cmd[2048], listing[16384], common_dir[1024], want_obj[1200], reg_file[1200];
+    char *reg_buf = 0; size_t reg_n = 0;
+    common_dir[0] = 0; want_obj[0] = 0; reg_file[0] = 0;
+    if (repo) {
+        if (cx_fmt(cmd, sizeof cmd, "git -C '%s' rev-parse --path-format=absolute --git-common-dir", repo)) return 2;
+        if (pt_run_sh(cmd, common_dir, sizeof common_dir, 15) != 0 || !common_dir[0]) {
+            fprintf(stderr, "REFUSE privtree-gc: invalid --repo %s\n", repo);
+            return 2;
+        }
+        if (cx_fmt(want_obj, sizeof want_obj, "%s/objects", common_dir) ||
+            cx_fmt(reg_file, sizeof reg_file, "%s/privtree-alt-users.tsv", common_dir)) return 2;
+        reg_buf = cx_read(reg_file, &reg_n);
+    }
+    if (cx_fmt(cmd, sizeof cmd, "ls -1 '%s'", root)) { if (reg_buf) free(reg_buf); return 2; }
+    if (pt_run_sh(cmd, listing, sizeof listing, 15) != 0) {
+        if (reg_buf) free(reg_buf);
+        printf("PRIVTREE_GC\tremoved=0\tkept=0\tskipped=0\tprotected=0\n");
+        return 0;
+    }
+    /* First pass (when --repo given): refuse if any live alternates user under root is unregistered */
+    if (repo) {
+        char *q = listing;
+        while (*q) {
+            char *e = strchr(q, '\n');
+            char name[256]; size_t nl = e ? (size_t)(e - q) : strlen(q);
+            if (nl > 0 && nl < sizeof name) {
+                mm_copy(name, (long)sizeof name, q, (long)nl); name[nl] = 0;
+                char gd[1024], af[1200];
+                if (!cx_fmt(gd, sizeof gd, "%s/%s/gitdir", root, name) &&
+                    !cx_fmt(af, sizeof af, "%s/objects/info/alternates", gd)) {
+                    size_t an = 0; char *ab = cx_read(af, &an);
+                    if (ab) {
+                        while (an > 0 && (ab[an - 1] == '\n' || ab[an - 1] == '\r')) ab[--an] = 0;
+                        int points = !strcmp(ab, want_obj);
+                        free(ab);
+                        if (points) {
+                            char needle[1100];
+                            if (!cx_fmt(needle, sizeof needle, "%s\t", gd) &&
+                                (!reg_buf || !strstr(reg_buf, needle))) {
+                                fprintf(stderr, "REFUSE privtree-gc: unregistered live alternates user %s\n", gd);
+                                if (reg_buf) free(reg_buf);
+                                return 2;
+                            }
+                        }
+                    }
+                }
+            }
+            q = e ? e + 1 : q + strlen(q);
+        }
+    }
+    int removed = 0, kept = 0, skipped = 0, prot = 0;
+    char *p = listing;
+    while (*p) {
+        char *e = strchr(p, '\n');
+        if (e) *e = 0;
+        if (p[0]) {
+            char sub[1024], mf[1024], gd[1024];
+            if (!cx_fmt(sub, sizeof sub, "%s/%s", root, p) &&
+                !cx_fmt(mf, sizeof mf, "%s/.privtree-meta.tsv", sub) &&
+                !cx_fmt(gd, sizeof gd, "%s/gitdir", sub)) {
+                size_t mn = 0;
+                char *mb = cx_read(mf, &mn);
+                if (!mb) {
+                    skipped++;
+                } else {
+                    char marker[64], cr_s[32], ttl_s[32];
+                    if (!pt_read_meta_key(mb, "marker", marker, sizeof marker) && !strcmp(marker, "privtree-v1") &&
+                        !pt_read_meta_key(mb, "created_s", cr_s, sizeof cr_s) &&
+                        !pt_read_meta_key(mb, "ttl_s", ttl_s, sizeof ttl_s)) {
+                        long cr = pt_atol(cr_s), ttl = pt_atol(ttl_s);
+                        if (now > cr + ttl) {
+                            char dg[1100];
+                            if (!cx_fmt(dg, sizeof dg, "%s/work/.git", sub)) unlink(dg);
+                            cx_rmtree(sub);
+                            removed++;
+                        } else {
+                            kept++;
+                            if (repo && reg_buf) {
+                                char needle[1100];
+                                if (!cx_fmt(needle, sizeof needle, "%s\t", gd) && strstr(reg_buf, needle)) prot++;
+                            }
+                        }
+                    } else {
+                        skipped++;
+                    }
+                    free(mb);
+                }
+            }
+        }
+        p = e ? e + 1 : p + strlen(p);
+    }
+    /* Prune dead/removed rows from privtree-alt-users.tsv under flock with temp + atomic rename */
+    if (repo && reg_file[0] && common_dir[0]) {
+        char reg_lock[1200], reg_tmp[1300];
+        if (!cx_fmt(reg_lock, sizeof reg_lock, "%s/privtree-alt-users.lock", common_dir) &&
+            !cx_fmt(reg_tmp, sizeof reg_tmp, "%s/privtree-alt-users.tsv.tmp.%d", common_dir, (int)getpid())) {
+            int lfd = sy_open(reg_lock, O_RDWR | O_CREAT, 0600);
+            if (lfd >= 0 && !sy_flock(lfd, 2)) {
+                size_t cur_n = 0;
+                char *cur_buf = cx_read(reg_file, &cur_n);
+                if (cur_buf) {
+                    char *kept_buf = malloc(cur_n + 64);
+                    if (kept_buf) {
+                        size_t kl = 0;
+                        char *q = cur_buf;
+                        while (*q) {
+                            char *e = strchr(q, '\n');
+                            size_t len = e ? (size_t)(e - q) : strlen(q);
+                            if (len > 0) {
+                                char gd[1024];
+                                char *t1 = memchr(q, '\t', len);
+                                int alive = 0;
+                                if (t1 && (size_t)(t1 - q) < sizeof gd) {
+                                    mm_copy(gd, (long)sizeof gd, q, (long)(t1 - q));
+                                    gd[t1 - q] = 0;
+                                    alive = (sy_exists(gd) == 1);
+                                }
+                                if (alive) {
+                                    mm_copy(kept_buf + kl, (long)(cur_n + 64 - kl), q, (long)len);
+                                    kl += len;
+                                    kept_buf[kl++] = '\n';
+                                }
+                            }
+                            q = e ? e + 1 : q + len;
+                        }
+                        kept_buf[kl] = 0;
+                        if (!cx_write(reg_tmp, kept_buf, kl)) sy_rename(reg_tmp, reg_file);
+                        free(kept_buf);
+                    }
+                    free(cur_buf);
+                }
+                sy_flock(lfd, 8);
+            }
+            if (lfd >= 0) sy_close(lfd);
+        }
+    }
+    if (reg_buf) free(reg_buf);
+    printf("PRIVTREE_GC\tremoved=%d\tkept=%d\tskipped=%d\tprotected=%d\n", removed, kept, skipped, prot);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: privtree make|check|gc ...\n");
+        return 2;
+    }
+    if (!strcmp(argv[1], "make")) return cmd_make(argc, argv);
+    if (!strcmp(argv[1], "check")) return cmd_check(argc, argv);
+    if (!strcmp(argv[1], "gc")) return cmd_gc(argc, argv);
+    fprintf(stderr, "REFUSE privtree: unknown subcommand %s\n", argv[1]);
+    return 2;
+}

@@ -1,0 +1,83 @@
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use cxlib.ckrun
+/* tools/check-review-ready.cx -- real CLI unit tests for tools/review-ready.cx (Commit A). */
+
+static int g_failed = 0;
+
+static void ck(int ok, const char *name) {
+    printf("%s\tcheck-review-ready.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) g_failed++;
+}
+
+int main(void) {
+    char dir[256], f1[320], l_ok[320], l_err[320], l_zero[320], l_124[320], l_nopass[320];
+    char cmd[1024], out[4096];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-review-ready-%d", (int)getpid())) return 2;
+    cx_rmtree(dir);
+    if (sy_mkdir(dir, 0755) != 0) return 2;
+
+    cx_fmt(f1, sizeof f1, "%s/a.cx", dir);
+    cx_fmt(l_ok, sizeof l_ok, "%s/ok.log", dir);
+    cx_fmt(l_err, sizeof l_err, "%s/err.log", dir);
+    cx_fmt(l_zero, sizeof l_zero, "%s/zero.log", dir);
+    cx_fmt(l_124, sizeof l_124, "%s/rc124.log", dir);
+    cx_fmt(l_nopass, sizeof l_nopass, "%s/nopass.log", dir);
+
+    cx_write(f1, "int x = 1;\n", 11);
+    cx_write(l_ok, "PASS\tdemo.case1\n", 16);
+    cx_write(l_err, "tools/foo.cx:10:5: error: undeclared identifier\nPASS\tfake\n", 58);
+    cx_write(l_zero, "", 0);
+    cx_write(l_124, "PASS\tpartial\nTIMEOUT rc=124\n", 28);
+    cx_write(l_nopass, "done\n", 5);
+
+    /* Positive: valid evidence -> READY (rc=0), also capture files_sha */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/review-ready.cx -- --base abc123 --class behaviour --files '%s' --evidence '%s' 2>&1", f1, l_ok);
+    int rc = ckk_sh_t("rr", cmd, out, (long)sizeof out, 30);
+    const char *sp = strstr(out, "files_sha=");
+    char got_sha[65]; got_sha[0] = 0;
+    if (sp && strlen(sp) >= 74) { memcpy(got_sha, sp + 10, 64); got_sha[64] = 0; }
+    ck(rc == 0 && strstr(out, "REVIEW_READY\tverdict=READY") != 0 && strlen(got_sha) == 64, "cli-valid-evidence-ready");
+
+    /* Positive with matching --expect-files-sha */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/review-ready.cx -- --base abc123 --files '%s' --evidence '%s' --expect-files-sha '%s' 2>&1", f1, l_ok, got_sha);
+    rc = ckk_sh_t("rr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 0 && strstr(out, "REVIEW_READY\tverdict=READY") != 0, "cli-expect-sha-match-ready");
+
+    /* Red-first case 1: compile-error log -> EVIDENCE_INVALID (rc=2) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/review-ready.cx -- --base abc123 --files '%s' --evidence '%s' 2>&1", f1, l_err);
+    rc = ckk_sh_t("rr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "RR_EVIDENCE_INVALID") != 0 && strstr(out, "reason=compile-error") != 0 && strstr(out, "verdict=NOT_READY") != 0,
+       "compile-error-log-evidence-invalid");
+
+    /* Red-first case 2: 0-byte log -> EVIDENCE_INVALID (rc=2) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/review-ready.cx -- --base abc123 --files '%s' --evidence '%s' 2>&1", f1, l_zero);
+    rc = ckk_sh_t("rr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "RR_EVIDENCE_INVALID") != 0 && strstr(out, "reason=empty") != 0 && strstr(out, "verdict=NOT_READY") != 0,
+       "zero-byte-log-evidence-invalid");
+
+    /* Red-first case 3: rc=124 log -> EVIDENCE_INVALID (rc=2) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/review-ready.cx -- --base abc123 --files '%s' --evidence '%s' 2>&1", f1, l_124);
+    rc = ckk_sh_t("rr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "RR_EVIDENCE_INVALID") != 0 && strstr(out, "reason=timeout-rc124") != 0 && strstr(out, "verdict=NOT_READY") != 0,
+       "rc124-log-evidence-invalid");
+
+    /* Extra: no PASS line -> EVIDENCE_INVALID (rc=2) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/review-ready.cx -- --base abc123 --files '%s' --evidence '%s' 2>&1", f1, l_nopass);
+    rc = ckk_sh_t("rr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "RR_EVIDENCE_INVALID") != 0 && strstr(out, "reason=no-pass-line") != 0 && strstr(out, "verdict=NOT_READY") != 0,
+       "no-pass-line-evidence-invalid");
+
+    /* Red-first case 4: hash mismatch -> NOT_READY (rc=2) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/review-ready.cx -- --base abc123 --files '%s' --evidence '%s' --expect-files-sha 0000000000000000000000000000000000000000000000000000000000000000 2>&1", f1, l_ok);
+    rc = ckk_sh_t("rr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "verdict=NOT_READY") != 0 && strstr(out, "reason=files-sha-mismatch") != 0,
+       "files-sha-mismatch-not-ready");
+
+    cx_rmtree(dir);
+    printf("check-review-ready failed=%d\n", g_failed);
+    if (!g_failed) printf("CHECK_REVIEW_READY\n");
+    return g_failed ? 1 : 0;
+}

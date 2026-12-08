@@ -1,0 +1,276 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/check-privtree.cx -- F1-F6 fixtures for tools/privtree.cx and devsvc tree. */
+
+static int failed = 0;
+static void ck(int ok, const char *name) {
+    if (ok) printf("PASS\tcheck-privtree.%s\n", name);
+    else { printf("FAIL\tcheck-privtree.%s\n", name); failed++; }
+}
+
+static int run_sh(const char *cmd, char *out, size_t cap, int secs) {
+    char *av[4];
+    av[0] = (char *)"sh"; av[1] = (char *)"-c"; av[2] = (char *)cmd; av[3] = 0;
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, secs, &o, &n);
+    if (out && cap > 0) {
+        size_t m = n < cap - 1 ? n : cap - 1;
+        if (m > 0 && o) mm_copy(out, (long)cap, o, (long)m);
+        out[m] = 0;
+    }
+    if (o) free(o);
+    return rc;
+}
+
+int main(void) {
+    char dir[256], bin[300], repo[300], ov[300], cmd[2048], out[8192];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-privtree-%d-%ld", (int)getpid(), sy_wall_s())) return 2;
+    cx_rmtree(dir);
+    if (sy_mkdir(dir, 0755)) return 2;
+    if (cx_fmt(bin, sizeof bin, "%s/privtree-bin", dir) ||
+        cx_fmt(repo, sizeof repo, "%s/src-repo", dir) ||
+        cx_fmt(ov, sizeof ov, "%s/overlay", dir)) return 2;
+
+    /* Compile tools/privtree.cx once into bin */
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com -o '%s' tools/privtree.cx 2>&1", bin)) return 2;
+    if (run_sh(cmd, out, sizeof out, 45) != 0) {
+        printf("FAIL\tcheck-privtree.compile\n%s\n", out);
+        cx_rmtree(dir);
+        return 1;
+    }
+
+    /* Create a tiny isolated source git repo */
+    if (cx_fmt(cmd, sizeof cmd,
+        "mkdir -p '%s' && git -C '%s' init -q && "
+        "printf 'hello\\n' > '%s/a.txt' && "
+        "git -C '%s' add a.txt && "
+        "GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git -C '%s' commit -q -m init",
+        repo, repo, repo, repo, repo)) return 2;
+    if (run_sh(cmd, out, sizeof out, 20) != 0) { cx_rmtree(dir); return 2; }
+
+    /* F1: make + check + alternates valid + source repo clean */
+    char t1[300];
+    if (cx_fmt(t1, sizeof t1, "%s/t1", dir)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch v0.2.19 --out '%s' --ttl-s 100 2>&1", bin, repo, t1)) return 2;
+    int rc = run_sh(cmd, out, sizeof out, 25);
+    ck(rc == 0 && strstr(out, "PRIVTREE_MAKE\t") && strstr(out, "branch=v0.2.19\t"), "f1-make");
+    if (cx_fmt(cmd, sizeof cmd, "'%s' check --out '%s' 2>&1", bin, t1)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 0 && strstr(out, "PRIVTREE_CHECK\tstatus=PASS\t"), "f1-check-pass");
+    /* Verify work/.git pointer + populated index: git status inside work/ is clean without GIT_DIR */
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s/work' status --porcelain", t1)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 0 && out[0] == 0, "f1-dotgit-and-populated-index-clean");
+
+    /* F2: make --overlay produces private commit with overlay content; source repo untouched */
+    char t2[300], ovf[320], w2f[320];
+    if (cx_fmt(t2, sizeof t2, "%s/t2", dir) || cx_fmt(ovf, sizeof ovf, "%s/a.txt", ov) || cx_fmt(w2f, sizeof w2f, "%s/work/a.txt", t2)) return 2;
+    sy_mkdir(ov, 0755);
+    cx_write(ovf, "patched-overlay\n", 16);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch v0.2.19 --out '%s' --overlay '%s' --paths a.txt --ttl-s 100 2>&1", bin, repo, t2, ov)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 25);
+    size_t wn = 0; char *wb = cx_read(w2f, &wn);
+    int ov_ok = (rc == 0 && wb && wn >= 15 && !strncmp(wb, "patched-overlay", 15));
+    if (wb) free(wb);
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s' status --porcelain", repo)) return 2;
+    char st[256]; run_sh(cmd, st, sizeof st, 10);
+    ck(ov_ok && st[0] == 0, "f2-overlay-isolated-from-source");
+
+    /* F3: check fails when alternates is deleted */
+    char alt1[340];
+    if (cx_fmt(alt1, sizeof alt1, "%s/gitdir/objects/info/alternates", t1)) return 2;
+    unlink(alt1);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' check --out '%s' 2>&1", bin, t1)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 1 && strstr(out, "PRIVTREE_CHECK\tstatus=FAIL\t"), "f3-broken-alternates-fail");
+
+    /* F4: refuse non-tmp --out path */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch v0.2.19 --out /var/privtree-bad 2>&1", bin, repo)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 2 && strstr(out, "REFUSE privtree:"), "f4-refuse-non-tmp-out");
+
+    /* F5: gc removes expired privtree, keeps fresh one, never touches non-privtree dir */
+    char gcroot[300], expd[320], keepd[320], plain[320];
+    if (cx_fmt(gcroot, sizeof gcroot, "%s/gc", dir) ||
+        cx_fmt(expd, sizeof expd, "%s/gc/exp", dir) ||
+        cx_fmt(keepd, sizeof keepd, "%s/gc/keep", dir) ||
+        cx_fmt(plain, sizeof plain, "%s/gc/plain", dir)) return 2;
+    sy_mkdir(gcroot, 0755); sy_mkdir(plain, 0755);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch v0.2.19 --out '%s' --ttl-s 10 2>&1", bin, repo, expd)) return 2;
+    run_sh(cmd, out, sizeof out, 20);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch main --out '%s' --ttl-s 99999 2>&1", bin, repo, keepd)) return 2;
+    run_sh(cmd, out, sizeof out, 20);
+    long future = sy_wall_s() + 500;
+    if (cx_fmt(cmd, sizeof cmd, "'%s' gc --root '%s' --now %ld 2>&1", bin, gcroot, future)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 0 && strstr(out, "removed=1\tkept=1\tskipped=1") && sy_exists(expd) != 1 && sy_exists(keepd) == 1 && sy_exists(plain) == 1, "f5-gc-ttl-and-safety");
+
+    /* F6: devsvc --dev tree check routes to tools/privtree.cx */
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/devsvc-core.cx -- tree check --out '%s' 2>&1", t2)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 35);
+    ck(rc == 0 && strstr(out, "PRIVTREE_CHECK\tstatus=PASS\t"), "f6-devsvc-tree-route");
+
+    /* F7: alt-users registration protects live privtree objects; unregistered live alternates user makes gc refuse */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' gc --root '%s' --repo '%s' --now %ld 2>&1", bin, gcroot, repo, future)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 0 && strstr(out, "protected=1"), "f7-registered-alt-user-protected");
+    char rogue[320], rgd[340], ralt[380], altbody[360];
+    if (cx_fmt(rogue, sizeof rogue, "%s/gc/rogue", dir) ||
+        cx_fmt(rgd, sizeof rgd, "%s/gitdir", rogue) ||
+        cx_fmt(ralt, sizeof ralt, "%s/objects/info/alternates", rgd) ||
+        cx_fmt(altbody, sizeof altbody, "%s/.git/objects\n", repo)) return 2;
+    sy_mkdir(rogue, 0755);
+    if (cx_fmt(cmd, sizeof cmd, "git init --bare -q '%s'", rgd)) return 2;
+    run_sh(cmd, out, sizeof out, 15);
+    cx_write(ralt, altbody, strlen(altbody));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' gc --root '%s' --repo '%s' --now %ld 2>&1", bin, gcroot, repo, future)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 2 && strstr(out, "REFUSE privtree-gc: unregistered live alternates user"), "f7-unregistered-alt-user-refused");
+
+    /* F8: named branch HEAD (refs/heads/NAME, not detached); detached HEAD fails check */
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s/gitdir' git symbolic-ref --short HEAD", t2)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 0 && !strncmp(out, "v0.2.19", 7), "f8-named-branch-head");
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s/gitdir' git rev-parse HEAD > '%s/gitdir/HEAD'", t2, t2)) return 2;
+    run_sh(cmd, out, sizeof out, 15);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' check --out '%s' 2>&1", bin, t2)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 1 && strstr(out, "reason=detached-head"), "f8-detached-head-rejected");
+
+    /* F9: integrator named branch ('main'): git branch --show-current returns 'main' (precommit dg_is_window_branch == 0, not DETACHED-OR-UNKNOWN) */
+    char t3[300];
+    if (cx_fmt(t3, sizeof t3, "%s/t3", dir)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch main --out '%s' --ttl-s 100 2>&1", bin, repo, t3)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 25);
+    int m_ok = (rc == 0 && strstr(out, "branch=main\t") != 0);
+    if (cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s/gitdir' GIT_WORK_TREE='%s/work' git branch --show-current", t3, t3)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(m_ok && rc == 0 && !strcmp(out, "main\n"), "f9-integrator-branch-show-current-main");
+
+    /* F10: default make (no --materialize-std flag needed) on live main repo yields a pinned build tree (sys.fs + ext/sysx compile & run) */
+    char t4[300], probe[340];
+    if (cx_fmt(t4, sizeof t4, "%s/t4-main", dir) ||
+        cx_fmt(probe, sizeof probe, "%s/work/tools/probe-std.cx", t4)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo . --rev HEAD --branch main --out '%s' --ttl-s 10 2>&1", bin, t4)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 60);
+    int m4_ok = (rc == 0 && strstr(out, "std=yes") != 0);
+    const char *psrc =
+        "#pragma cx use sys.fs\n"
+        "#pragma cx use sysx.process\n"
+        "int main(void) { printf(\"PROBE_STD_EXT_OK=%d\\n\", sy_exists(\".\")); return 0; }\n";
+    if (m4_ok) {
+        cx_write(probe, psrc, strlen(psrc));
+        if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com '%s' -- 2>&1", probe)) return 2;
+        rc = run_sh(cmd, out, sizeof out, 35);
+    }
+    ck(m4_ok && rc == 0 && strstr(out, "PROBE_STD_EXT_OK=1") != 0, "f10-materialize-std-pinned-and-compiles");
+    /* Remove t4-main first, then prune its dead row from real registry under flock so zero dead rows remain */
+    if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s' && '%s' gc --root '%s' --repo . >/dev/null 2>&1", t4, bin, dir))
+        run_sh(cmd, out, sizeof out, 15);
+
+    /* F11: lifecycle-lock guard (real worktree refused, forged marker refused, fresh registered privtree allowed) */
+    char dvbin[300], lkf[340], forged[320], fmeta[340], t5[300];
+    if (cx_fmt(dvbin, sizeof dvbin, "%s/devsvc-core-bin", dir) ||
+        cx_fmt(lkf, sizeof lkf, "%s/.git/unisacc-worktree-lifecycle.lock", repo) ||
+        cx_fmt(forged, sizeof forged, "%s/forged/work", dir) ||
+        cx_fmt(fmeta, sizeof fmeta, "%s/forged/.privtree-meta.tsv", dir) ||
+        cx_fmt(t5, sizeof t5, "%s/t5-f11", dir)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/tools' && cp tools/devsvc-repo.tsv '%s/tools/' && sh ./unisacc.com -o '%s' tools/devsvc-core.cx 2>&1", repo, repo, dvbin)) return 2;
+    int dv_ok = (run_sh(cmd, out, sizeof out, 45) == 0);
+    /* (a) real worktree without marker under exclusive lifecycle lock -> refused */
+    if (dv_ok && !cx_fmt(cmd, sizeof cmd,
+        "flock -x '%s' sh -c \"cd '%s' && '%s' precheck --files a.txt\" 2>&1", lkf, repo, dvbin)) {
+        rc = run_sh(cmd, out, sizeof out, 15);
+    } else rc = -1;
+    ck(dv_ok && rc == 1 && strstr(out, "worktree-lifecycle-active") != 0, "f11-real-worktree-refused-under-lifecycle-lock");
+    /* (b) forged .privtree-meta.tsv (unregistered) under exclusive lifecycle lock -> refused */
+    char fdir[300];
+    if (cx_fmt(fdir, sizeof fdir, "%s/forged", dir)) return 2;
+    sy_mkdir(fdir, 0755);
+    sy_mkdir(forged, 0755);
+    cx_write(fmeta, "marker=privtree-v1\n", 19);
+    if (dv_ok && !cx_fmt(cmd, sizeof cmd,
+        "mkdir -p '%s/tools' && cp tools/devsvc-repo.tsv '%s/tools/' && "
+        "flock -x '%s' sh -c \"cd '%s' && GIT_DIR='%s/.git' GIT_WORK_TREE='%s' '%s' precheck --files a.txt\" 2>&1",
+        forged, forged, lkf, repo, repo, forged, dvbin)) {
+        rc = run_sh(cmd, out, sizeof out, 15);
+    } else rc = -1;
+    ck(dv_ok && rc == 1 && strstr(out, "worktree-lifecycle-active") != 0, "f11-forged-marker-refused-under-lifecycle-lock");
+    /* (c) fresh valid registered privtree (t5) under exclusive lifecycle lock on t5/gitdir -> allowed past lock */
+    int t5_ok = 0;
+    if (dv_ok && !cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch v0.2.19 --out '%s' --ttl-s 300 2>&1", bin, repo, t5)) {
+        t5_ok = (run_sh(cmd, out, sizeof out, 25) == 0);
+    }
+    char lkf5[340];
+    if (cx_fmt(lkf5, sizeof lkf5, "%s/gitdir/.git/unisacc-worktree-lifecycle.lock", t5)) return 2;
+    if (t5_ok && !cx_fmt(cmd, sizeof cmd,
+        "mkdir -p '%s/work/tools' '%s/gitdir/.git' && cp tools/devsvc-repo.tsv '%s/work/tools/' && "
+        "flock -x '%s' sh -c \"cd '%s/work' && GIT_DIR='%s/gitdir' GIT_WORK_TREE='%s/work' '%s' precheck --files a.txt\" 2>&1",
+        t5, t5, t5, lkf5, t5, t5, t5, dvbin)) {
+        rc = run_sh(cmd, out, sizeof out, 15);
+    } else rc = -1;
+    ck(t5_ok && rc >= 0 && strstr(out, "PRECHECK_PHASE\t") != 0 && strstr(out, "worktree-lifecycle-active") == 0 && strstr(out, "not a git repository") == 0, "f11-registered-privtree-allowed-under-lifecycle-lock");
+
+    /* E1: branch allowlist (only main and vX.Y.Z allowed) + meta fields kind/creator_pid/owner */
+    {
+        char ebad[300];
+        if (cx_fmt(ebad, sizeof ebad, "%s/ebad", dir)) return 2;
+        if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch track-b --out '%s' 2>&1", bin, repo, ebad)) return 2;
+        int r1 = run_sh(cmd, out, sizeof out, 15);
+        if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch w/x --out '%s' 2>&1", bin, repo, ebad)) return 2;
+        int r2 = run_sh(cmd, out, sizeof out, 15);
+        if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch v0.2.19-fix --out '%s' 2>&1", bin, repo, ebad)) return 2;
+        int r3 = run_sh(cmd, out, sizeof out, 15);
+        char mpath[340]; size_t mn = 0; char *mb = 0;
+        if (!cx_fmt(mpath, sizeof mpath, "%s/.privtree-meta.tsv", t5)) mb = cx_read(mpath, &mn);
+        int meta_ok = (mb && strstr(mb, "kind=verify\n") && strstr(mb, "creator_pid=") && strstr(mb, "owner="));
+        if (mb) free(mb);
+        ck(r1 == 2 && r2 == 2 && r3 == 2 && meta_ok, "e1-branch-allowlist-and-meta");
+    }
+
+    /* E3: kind-aware hooks: verify refuses even with token; land refuses plain commit & wrong-tree push, accepts tokenized commit */
+    {
+        int rc_c = 0, rc_p = 0;
+        char o_c[1024], o_p[1024];
+        if (!cx_fmt(cmd, sizeof cmd,
+            "printf 'x\\n' >> '%s/work/a.txt' && git -C '%s/work' add a.txt && "
+            "DEVSVC_LAND_TOKEN=any GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git -C '%s/work' commit -m nope 2>&1",
+            t5, t5, t5)) rc_c = run_sh(cmd, o_c, sizeof o_c, 15);
+        if (!cx_fmt(cmd, sizeof cmd, "DEVSVC_LAND_TOKEN=any git -C '%s/work' push '%s' HEAD:refs/heads/tmp-e3 2>&1", t5, repo))
+            rc_p = run_sh(cmd, o_p, sizeof o_p, 15);
+        ck(rc_c != 0 && strstr(o_c, "REFUSE privtree: git commit") && rc_p != 0 && strstr(o_p, "REFUSE privtree: git push"), "e3-verify-refuses-commit-and-push");
+
+        char tland[300], lmpath[340], ltok[96]; ltok[0] = 0;
+        if (cx_fmt(tland, sizeof tland, "%s/tland", dir) || cx_fmt(lmpath, sizeof lmpath, "%s/.privtree-meta.tsv", tland)) return 2;
+        if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch main --kind land --out '%s' --ttl-s 300 2>&1", bin, repo, tland)) return 2;
+        int mk_ok = (run_sh(cmd, out, sizeof out, 25) == 0);
+        size_t lmn = 0; char *lmb = cx_read(lmpath, &lmn);
+        if (lmb) {
+            char *tp = strstr(lmb, "\nland_token=");
+            if (tp) { tp += 12; int k = 0; while (tp[k] && tp[k] != '\n' && k < 95) { ltok[k] = tp[k]; k++; } ltok[k] = 0; }
+            free(lmb);
+        }
+        int r_plain = 0, r_tok = -1, r_badpush = 0;
+        if (mk_ok && ltok[0]) {
+            if (!cx_fmt(cmd, sizeof cmd,
+                "printf 'land\\n' >> '%s/work/a.txt' && git -C '%s/work' add a.txt && "
+                "GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git -C '%s/work' commit -m plain 2>&1",
+                tland, tland, tland)) r_plain = run_sh(cmd, o_c, sizeof o_c, 15);
+            if (!cx_fmt(cmd, sizeof cmd,
+                "DEVSVC_LAND_TOKEN='%s' GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git -C '%s/work' commit -m land-ok 2>&1",
+                ltok, tland)) r_tok = run_sh(cmd, out, sizeof out, 15);
+            if (!cx_fmt(cmd, sizeof cmd, "DEVSVC_LAND_TOKEN='%s' git -C '%s/work' push '%s' HEAD:refs/heads/tmp-e3-land 2>&1", ltok, tland, repo))
+                r_badpush = run_sh(cmd, o_p, sizeof o_p, 15);
+        }
+        ck(mk_ok && ltok[0] && r_plain != 0 && r_tok == 0 && r_badpush != 0 && strstr(o_p, "tree mismatch"), "e3-land-token-commit-and-tree-guard");
+    }
+
+    /* Full cleanup of temp dir (including .git inside scratch repo) so zero bytes leak in /tmp */
+    if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", dir)) run_sh(cmd, out, sizeof out, 15);
+    printf("check-privtree failed=%d\n", failed);
+    if (!failed) printf("CHECK_PRIVTREE\n");
+    return failed ? 1 : 0;
+}

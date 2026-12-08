@@ -1283,7 +1283,7 @@ static int kill_tree(int pid, const int *keep, int nkeep, char *rep, int repcap)
     return sv;
 }
 
-typedef struct { int pid, ofd, efd, bi; long deadline, t_spawn; Buf out, err; } Child;
+typedef struct { int pid, ofd, efd, bi, nslot, slot[1]; long deadline, t_spawn; Buf out, err; } Child;
 /* P9 实测耗时事实表: run-batch 自己在跑完时追加一行; 被本工具在截止时杀掉的批 run-batch 写不了,
    在这里补一行 status=KILLED、total_ms=实际已跑毫秒(下界)。只记观测,不判通过,不用于跳过执行。
    路径与开关同 tests/run-batch.cx(UNISACC_BATCH_TIMES,off 不记;UNISACC_TABLES 已设时不写真表)。 */
@@ -2831,7 +2831,14 @@ static long est_need_ms(const char *id, long fallback) {
 }
 static int run(int *sel, int nsel, int jobs) {
     refuse_expired_inherited_deadline();
-    Child ch[MAXJOBS]; int nrun = 0, next = 0, pass = 0, fail = 0, deferred = 0, k, m;
+    Child ch[MAXJOBS]; int nrun = 0, next = 0, pass = 0, fail = 0, deferred = 0, k, m, adm = fa_enabled(), aslot[1];
+    long admit_t0 = 0;   /* machine admission: each started batch holds one flowadmit token until it is reaped.
+       The token follows this process, not the batch's process tree: a dead affected's lease is reclaimed by the next
+       taker even if orphans of its batch still run.  Nested runs: a batch child gets DEVSVC_ADMIT_HELD=1 and any
+       affected --run that sees it runs inside the parent's token (takes none), so a check that calls affected --run
+       from inside a batch cannot lock itself out at capacity 1. */
+    {   const char *held = getenv("DEVSVC_ADMIT_HELD"); if (held && *held) adm = 0; }
+    if (adm) (void)sy_setenv("DEVSVC_ADMIT_HELD", "1", 1);   /* inherited by every batch spawned below */
     char runner[4400], candidate[4400];
     long t_start = sy_now_ms(), t0 = t_start, kit_ms = 0, prep_ms = 0; const char *cu = "unknown";
     window_end = t_start + (deadline_hook ? hard_deadline : ((long)lm_get("cmd.outer", 0) * 1000L - 3000L));   /* 60 秒总上限,留 3 秒收尾 */
@@ -2878,12 +2885,17 @@ static int run(int *sel, int nsel, int jobs) {
     while (next < nsel || nrun) {
         sy_pollfd_t fds[2 * MAXJOBS]; int who[2 * MAXJOBS], isout[2 * MAXJOBS], nf = 0;
         long now = sy_now_ms();
-        int window_defer = 0;
+        int window_defer = 0, admit_wait = 0;
         while (nrun < jobs && next < nsel && now - t_main < start_deadline) {
             Batch *B = &batch[sel[next]]; Child *C = &ch[nrun];
             long need_ms = est_need_ms(B->id, (B->budget > 0 ? B->budget : (int)lm_get("batch.budget", 0)) * 1000L + 2000L);
             if (!deadline_hook && now + need_ms > window_end && (next > 0 || now >= window_end)) {
                 window_defer = 1; break;
+            }
+            C->nslot = 0;
+            if (adm) {   /* one token per batch, taken before any preparation; waiting spends the caller's own window */
+                if (!fa_acquire(1, aslot, 1)) { if (!admit_t0) admit_t0 = now; admit_wait = 1; break; }
+                C->nslot = 1; C->slot[0] = aslot[0]; admit_t0 = 0;
             }
             const char *av[2 + 4 + 2 + 3 + TP_BATCH_MATERIAL_CAP + 1] = {"sh", candidate, runner, "--"}; int nav = 4;
             char proof_env[4496];
@@ -2895,13 +2907,13 @@ static int run(int *sel, int nsel, int jobs) {
             av[nav++] = root; av[nav++] = outparent; av[nav++] = B->id;
             if (!tx_eqz(B->materials, "-")) {
                 char why[200];
-                if (!prep_on) { printf("DEFERRED\t%s\tneeds-materials=%s\n", B->id, B->materials); deferred++; next++; continue; }
-                if (prepare_materials(B, av, &nav, why, sizeof why)) { report_prepare_failed(B->id, why); deferred++; next++; continue; }
+                if (!prep_on) { printf("DEFERRED\t%s\tneeds-materials=%s\n", B->id, B->materials); fa_release(C->slot, C->nslot); deferred++; next++; continue; }
+                if (prepare_materials(B, av, &nav, why, sizeof why)) { report_prepare_failed(B->id, why); fa_release(C->slot, C->nslot); deferred++; next++; continue; }
                 av[nav] = 0;
             }
             if ((tx_eqz(B->id, "check-gen-all-ready") || tx_eqz(B->id, "check-gen-all-pass")) && !tx_eqz(B->materials, "-")) {
                 if (gen_all_launch_proof(B, proof_env, sizeof proof_env)) {
-                    report_prepare_failed(B->id, "gen-all-launch-proof"); deferred++; next++; continue;
+                    report_prepare_failed(B->id, "gen-all-launch-proof"); fa_release(C->slot, C->nslot); deferred++; next++; continue;
                 }
                 memmove(av + 2, av, (size_t)(nav + 1) * sizeof av[0]);
                 av[0] = "env"; av[1] = proof_env;
@@ -2912,13 +2924,17 @@ static int run(int *sel, int nsel, int jobs) {
             C->t_spawn = sy_now_ms();
             C->pid = sy_spawn_pipe(av, root, SY_SPAWN_STDERR_SPLIT, &C->ofd, &C->efd);
             next++;
-            if (C->pid < 0) { printf("RUN_REFUSED\t%s\tspawn=%d\n", B->id, C->pid); fail++; continue; }
+            if (C->pid < 0) { printf("RUN_REFUSED\t%s\tspawn=%d\n", B->id, C->pid); fa_release(C->slot, C->nslot); fail++; continue; }
             nrun++;
+        }
+        if (!admit_wait && nrun >= jobs) admit_t0 = 0;   /* blocked by -j, not by a token: no admission-timeout label */
+        if (next < nsel && admit_t0 && (now - t_main >= start_deadline || now >= window_end || window_defer)) {   /* the window ran out while waiting for a token: not run, never PASS or FAIL */
+            for (; next < nsel; next++) { printf("NOT_RUN\t%s\tREFUSE admission-timeout waited_ms=%ld\n", batch[sel[next]].id, now - admit_t0); resume_note(batch[sel[next]].id); deferred++; }
         }
         if (next < nsel && (now - t_main >= start_deadline || window_defer)) {
             for (; next < nsel; next++) { printf("DEFERRED\t%s\tstart-deadline\n", batch[sel[next]].id); resume_note(batch[sel[next]].id); deferred++; }
         }
-        if (!nrun) continue;
+        if (!nrun) { if (admit_wait) sy_sleep_ms(50); continue; }
         {   int any = 0;
             for (k = 0; k < nrun; k++) if (now >= ch[k].deadline) any = 1;
             if (any) {
@@ -2934,6 +2950,7 @@ static int run(int *sel, int nsel, int jobs) {
                         bt_killed(batch[ch[k].bi].id, sy_now_ms() - ch[k].t_spawn); resume_note(batch[ch[k].bi].id);
                         deferred++;
                     }
+                    fa_release(ch[k].slot, ch[k].nslot);
                     ch[k] = ch[nrun - 1]; nrun--; k--;
                 }
                 continue;
@@ -2961,6 +2978,7 @@ static int run(int *sel, int nsel, int jobs) {
             if (ch[k].ofd >= 0 || ch[k].efd >= 0) continue;
             if (sy_wait_status(ch[k].pid, 0, &ex, &code, &sig) < 0) { ex = 1; code = 255; }
             if (finish(&ch[k], ex, code, sig)) pass++; else fail++;
+            fa_release(ch[k].slot, ch[k].nslot);
             ch[k] = ch[nrun - 1]; nrun--; k--;
         }
     }

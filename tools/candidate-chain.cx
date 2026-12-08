@@ -2484,6 +2484,7 @@ static void residue_before(const char *outdir, const char *phase) {
 static void load_chain_phases(const char *root) {
     char path[4400]; size_t n = 0; char *s, *p;
     char *deps[512], *lanes[512], *domains[512];
+    const long parallel_max = (long)lm_max("bg.parallel", 0);
     if (phases_file) { if (cx_fmt(path, sizeof path, "%s", phases_file)) die("path", "phases"); }
     else if (cx_fmt(path, sizeof path, "%s/build/chain-phases.tsv", root)) die("path", "phases");
     s = cx_read(path, &n);
@@ -2502,7 +2503,10 @@ static void load_chain_phases(const char *root) {
         for (j = 0; j < g_nphases; j++) if (!strcmp(g_phases[j], v[1])) die("REFUSE chain-phases duplicate", path);
         if (!*v[2] || strlen(v[2]) >= 80) die("REFUSE chain-phases exclusive_dir", path);
         { char want[16]; if (cx_fmt(want, sizeof want, "%d", cc_lim("phase.bound", v[1])) || strcmp(v[3], want)) die("REFUSE chain-phases timeout", path); }
-        if (strcmp(v[6], "1") && strcmp(v[6], "2") && strcmp(v[6], "3") && strcmp(v[6], "4")) die("REFUSE chain-phases parallelism", path);
+        char *parallel_end;
+        long parallel = strtol(v[6], &parallel_end, 10);
+        if (v[6][0] < '1' || v[6][0] > '9' || *parallel_end || parallel > parallel_max)
+            die("REFUSE chain-phases parallelism", path);
         if (!*v[4] || strlen(v[4]) >= 4400 || !*v[5] || strlen(v[5]) >= 80) die("REFUSE chain-phases deps/lane", path);
         if (!strcmp(v[7], "-")) {
             if (strcmp(v[8], "-") || strcmp(v[9], "-")) die("REFUSE chain-phases residue", v[1]);
@@ -2854,11 +2858,19 @@ static void fp_batch(const char *root,const char *rev,const char *snap,const cha
     }
     free(steps);if(pending)fp_commit(root,rev,snap,pkg,gen1,fp,helper,target,phase,batch);
 }
+static void fp_require_key(const char *steps, const char *key) {
+    char needle[160];
+    if (cx_fmt(needle, sizeof needle, "\n%s\t", key) || !strstr(steps, needle))
+        die("REFUSE incomplete linked fixedpoint", key);
+}
 static void g2_closures(const char *root, const char *outdir, const char *rev, const char *snap, const char *pkg,
                         const char *gen1, const char *ctor, const char *dest, const char *fp, const char *helper,
-                        const char *target, const char *slug, int gen, int resume) {
+                        const char *target, const char *slug, int gen, int resume, const char *sealed) {
     char tool[4400], com[4400], manifest[4400], prepare[80], group[80];
     if (!eb_pinned(cc_tools_root(root), outdir, tool, sizeof tool) || cx_fmt(com, sizeof com, "%s/unisacc.com", root) || cx_fmt(manifest, sizeof manifest, "%s/g%d/%s.closures.tsv", fp, gen, slug) || cx_fmt(prepare, sizeof prepare, "g%d-%s-closure-prepare", gen, slug) || cx_fmt(group, sizeof group, "g%d-%s-closure", gen, slug)) die("path", slug);
+    int prepared = resume && ck_done(outdir, prepare);
+    if (sealed && (!prepared || !ck_done(outdir, group)))
+        die("REFUSE missing linked closure checkpoint", manifest);
     if (ec_setenv("UNISA_CONTAINER", pkg, 1)) die("env", "g2 package");
     char *list[] = {"sh", com, tool, "--", (char *)snap, (char *)pkg, (char *)dest, (char *)ctor, "--target", (char *)target, "--closure-list", 0};
     pr_result result; long began = sy_now_ms();
@@ -2869,7 +2881,7 @@ static void g2_closures(const char *root, const char *outdir, const char *rev, c
        the plan that was compared. Anything else recomputes the plan as before. */
     char ckey[14000], h1[65], h2[65], h3[65], cshape[65], cwant[65], chave[65]; int cmemo = 0, reused = 0;
     memset(&result, 0, sizeof result);
-    if (resume && ck_done(outdir, prepare) && sm_enabled() && !sm_sha(com, h1) && !sm_sha(pkg, h2) && !sm_sha(ctor, h3) &&
+    if (prepared && sm_enabled() && !sm_sha(com, h1) && !sm_sha(pkg, h2) && !sm_sha(ctor, h3) &&
         !cx_fmt(ckey, sizeof ckey, "closure-list\n%s\n%s\n%s\n%s\n%s\n%s\n", h1, h2, h3, target, snap, dest) && !derived_shape(snap, 0, 0, cshape)) {
         cmemo = 1;
         if (!sm_value_get(ckey, cshape, cwant)) {
@@ -2891,7 +2903,7 @@ static void g2_closures(const char *root, const char *outdir, const char *rev, c
     if (result.outn && (!result.out || result.out[result.outn - 1] != '\n' || memchr(result.out, 0, result.outn))) { pr_free(&result); die("closure list text", slug); }
     }
     size_t oldn = 0; char *old = cx_read(manifest, &oldn);
-    if (resume && ck_done(outdir, prepare)) {
+    if (prepared) {
         if (!old || oldn != result.outn || memcmp(old, result.out, oldn)) { free(old); pr_free(&result); die("REFUSE closure plan changed", manifest); }
         if (cmemo && !reused) { char again[65]; if (!derived_shape(snap, 0, 0, again) && !strcmp(again, cshape) && !sy_sha256_hex(result.out, (long)result.outn, chave)) sm_value_put(ckey, cshape, chave); }
     } else if (cx_write(manifest, result.out ? result.out : "", result.outn)) { free(old); pr_free(&result); die("closure manifest", manifest); }
@@ -2906,9 +2918,17 @@ static void g2_closures(const char *root, const char *outdir, const char *rev, c
         if (!under_dir(tab + 1, snap) || has_dotdot(tab + 1)) die("closure source outside snapshot", tab + 1);
         if (cx_fmt(tag, sizeof tag, "g%d-%s-closure-%s", gen, slug, name)) die("closure tag", name);
         if (until_phase && !strcmp(until_phase, tag)) requested = 1;
+        if (sealed) {
+            fp_require_key(sealed, name);
+            if (!ck_done(outdir, tag)) die("REFUSE missing linked fixedpoint checkpoint", tag);
+        }
         *e = '\n'; count++; p = e + 1;
     }
     if (until_phase && !strncmp(until_phase, group, strlen(group)) && strcmp(until_phase, prepare) && strcmp(until_phase, group) && !requested) die("REFUSE closure phase absent from manifest", until_phase);
+    if (sealed) {
+        pr_free(&result);
+        return;
+    }
     if (!(resume && ck_done(outdir, prepare))) mark(outdir, prepare, sy_now_ms() - began);
     else if (until_phase && !strcmp(until_phase, prepare)) exit(0);
     for (char *p = result.out; p && *p;) {
@@ -2961,6 +2981,34 @@ static void run_g2_lnx(const char *root, const char *outdir, const char *rev, co
     if (cx_fmt(dest, sizeof dest, "%s/g%d/%s", fp, gen, slug) ||
         cx_fmt(tag, sizeof tag, "g%d-%s", gen, slug) || cx_fmt(objtag, sizeof objtag, "%s-objects", tag) ||
         (gen == 2 ? cx_fmt(ctor, sizeof ctor, "%s", gen1) : cx_fmt(ctor, sizeof ctor, "%s/g2/lnx-x86_64/candidate", fp))) die("path", slug);
+    if (resume && until_phase && (tx_eqz(until_phase, "kernels-g2") || tx_eqz(until_phase, "kernels-g3")) &&
+        ck_done(outdir, tag)) {
+        char rec[4400], steps_path[4400];size_t steps_n=0;
+        long started=sy_now_ms();
+        if (cx_fmt(rec, sizeof rec, "%s/g%d/phase-%d.tsv", fp, gen, tx_eqz(slug, "lnx-x86_64") ? 0 : 1) ||
+            cx_fmt(steps_path, sizeof steps_path, "%s/.chain-steps", dest)) die("path", slug);
+        if (fsize(rec) <= 0) die("REFUSE missing linked fixedpoint receipt", rec);
+        if (!ck_done(outdir, objtag)) die("REFUSE missing linked fixedpoint checkpoint", objtag);
+        char *steps=cx_read(steps_path,&steps_n);
+        if (!steps || !steps_n || memchr(steps,0,steps_n)) die("REFUSE invalid linked fixedpoint steps", steps_path);
+        fp_require_key(steps, "link");
+        for (int i=0;i<count;i++) {
+            fp_require_key(steps, cf_root_key(i));
+            if (gen==2) {
+                char one[80];
+                if (cx_fmt(one,sizeof one,"g2-%s-obj-%d",slug,i) || !ck_done(outdir,one))
+                    die("REFUSE missing linked root checkpoint",slug);
+            }
+        }
+        /* Link is already sealed. This call only revalidates the snapshot,
+         * constructor, package and complete artifact through chain-step. */
+        fp_call(root,rev,snap,pkg,gen1,fp,helper,target,phase,0,1);
+        long identity_ms=sy_now_ms()-started;
+        g2_closures(root,outdir,rev,snap,pkg,gen1,ctor,dest,fp,helper,target,slug,gen,resume,steps);
+        free(steps);
+        sy_printf("KERNEL_PREREQ\tphase=%s\tidentity_ms=%ld\tclosure_ms=%ld\n",tag,identity_ms,sy_now_ms()-started-identity_ms);
+        return;
+    }
     sy_mkdir(fp, 0755);
     if (gen == 3 && !resume) clean_fp_phase(outdir, fp, tag, gen, slug, !strcmp(slug, "lnx-arm64"));
     long began = sy_now_ms();
@@ -2979,7 +3027,7 @@ static void run_g2_lnx(const char *root, const char *outdir, const char *rev, co
         if (!(resume && ck_done(outdir, one))) mark(outdir, one, sy_now_ms() - began);
         else if (until_phase && !strcmp(until_phase, one)) exit(0);
     }
-    g2_closures(root, outdir, rev, snap, pkg, gen1, ctor, dest, fp, helper, target, slug, gen, resume);
+    g2_closures(root, outdir, rev, snap, pkg, gen1, ctor, dest, fp, helper, target, slug, gen, resume, 0);
     if (!(resume && ck_done(outdir, objtag))) mark(outdir, objtag, sy_now_ms() - began);
     else { sy_printf("RESUME\t%s\n", objtag); if (until_phase && !strcmp(until_phase, objtag)) exit(0); }
     long started = sy_now_ms(); hb(outdir, tag, "start");
@@ -4867,10 +4915,13 @@ int main(int argc, char **argv) {
        four slices) and compare are a lane of their own and are neither built nor re-checked here.
        An unbounded call still runs everything in order. */
     int pack_path = pack_path_of(until_phase);
+    const int kernel_g2 = resume && until_phase && tx_eqz(until_phase, "kernels-g2");
     for (int si = 0; si < MAIN_STEP_COUNT; si++) {
     const main_step *st = &g_main_steps[si];
     if (pack_step_fixture && st->kind != MS_PACK) continue;
     if (pack_path && st->pack_skip) continue;
+    /* A g2 kernel uses its own Linux x64 constructor, never a g3 slice. */
+    if (kernel_g2 && st->kind == MS_LNX_PAIR && st->a == 3) continue;
     switch (st->kind) {
     case MS_SNAP: {
     if (!(resume && ck_done(outdir, "snap"))) preflight(root, "entry", rev, build, snap, pkg);

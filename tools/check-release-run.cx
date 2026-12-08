@@ -102,17 +102,24 @@ static int memo_fixture(const char *chain, int fault) {
 #define NC_BASE "316830b86d7285787be3453fc2c167a08b9c3558"
 #define NC_LATER "1c18498e6eba31e189c21e1dd8c2717f29445ee9"
 static char nc_out[65536];
-static int nc_pack(const char *ncroot, const char *tsv, const char *src, const char *od, const char *chain,
-                   const char *snap, const char *envh, const char *envc, const char *a1, const char *a2, const char *a3) {
+static int nc_pack_at(const char *cwd, const char *ncroot, const char *tsv, const char *src, const char *od, const char *chain,
+                      const char *snap, const char *envh, const char *envc, const char *a1, const char *a2, const char *a3) {
     const char *tool = sy_env("RELEASE_RUN_TOOL");
+    char ucom[4400], rrun[4400];
+    if (cx_fmt(ucom, sizeof ucom, "%s/unisacc.com", root) ||
+        cx_fmt(rrun, sizeof rrun, "%s/%s", root, (tool && tool[0]) ? tool : "tools/release-run.cx")) return 2;
     char *v[24]; int k = 0;
     v[k++] = "env"; v[k++] = (char *)envh; v[k++] = (char *)envc; v[k++] = "GH=never"; v[k++] = "PATH=/usr/bin:/bin";
-    v[k++] = "sh"; v[k++] = "unisacc.com"; v[k++] = (char *)(tool && tool[0] ? tool : "tools/release-run.cx"); v[k++] = "--";
+    v[k++] = "sh"; v[k++] = ucom; v[k++] = rrun; v[k++] = "--";
     v[k++] = "--pack"; v[k++] = (char *)ncroot; v[k++] = (char *)tsv; v[k++] = (char *)src; v[k++] = (char *)od;
     v[k++] = "--chain-out"; v[k++] = (char *)chain; v[k++] = "--snap"; v[k++] = (char *)snap;
     if (a1) v[k++] = (char *)a1; if (a2) v[k++] = (char *)a2; if (a3) v[k++] = (char *)a3;
     v[k] = 0;
-    return run(v, root, nc_out, sizeof nc_out);
+    return run(v, cwd, nc_out, sizeof nc_out);
+}
+static int nc_pack(const char *ncroot, const char *tsv, const char *src, const char *od, const char *chain,
+                   const char *snap, const char *envh, const char *envc, const char *a1, const char *a2, const char *a3) {
+    return nc_pack_at(root, ncroot, tsv, src, od, chain, snap, envh, envc, a1, a2, a3);
 }
 static int nc_table(const char *path, const char *commit) {
     char buf[2000];
@@ -153,21 +160,58 @@ static void nc_suite(const char *chain, const char *snap, const char *hp) {
     if (cx_fmt(envh, sizeof envh, "UNISACC_IDENT_HELPER=%s", hp) || cx_fmt(envc, sizeof envc, "UNISACC_RELEASE_CACHE=%s/nccache-empty", work)) return;
     if (cx_fmt(t1, sizeof t1, "%s/nc-base.tsv", work) || nc_table(t1, NC_BASE) || cx_fmt(t2, sizeof t2, "%s/nc-frozen.tsv", work) || nc_table(t2, NC_FREEZE) ||
         cx_fmt(t3, sizeof t3, "%s/nc-later.tsv", work) || nc_table(t3, NC_LATER)) return;
-    /* N1 placeholder -> freeze commit; build.json binds the freeze commit. */
+    /* Private git repo for freeze-only backfill positive (N1), product-edit negative (N3c), and foreign-freeze-row negative (N3d) */
+    char ncgit[4400], gbase[64], gfrz[64], gprod[64], gfor[64], tg1[4400], tg2[4400];
+    if (cx_fmt(ncgit, sizeof ncgit, "%s/ncgit", work) ||
+        cx_fmt(tg1, sizeof tg1, "%s/nc-gbase.tsv", work) ||
+        cx_fmt(tg2, sizeof tg2, "%s/nc-gfrz.tsv", work)) return;
+    { char shc[2600];
+      cx_fmt(shc, sizeof shc,
+          "set -e; mkdir -p '%s/release' '%s/build' '%s/src' '%s/tools'; "
+          "cp '%s/tools/bound' '%s/tools/bound.c' '%s/tools/'; "
+          "cd '%s'; git init -q -b main; git config user.email t@t; git config user.name t; "
+          "printf 'int a;\\n' > src/a.c; cp '%s' release/candidate.tsv; "
+          "git add src/a.c release/candidate.tsv && git commit -q -m merge; git rev-parse HEAD > '%s/g_base'; "
+          "printf '0.0.73-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n' > build/freeze.tsv; "
+          "git add build/freeze.tsv && git commit -q -m freeze-only; git rev-parse HEAD > '%s/g_frz'; "
+          "printf 'int b;\\n' > src/a.c; git add src/a.c && git commit -q -m prod-edit; git rev-parse HEAD > '%s/g_prod'; "
+          "git checkout -q $(cat '%s/g_base'); mkdir -p build; "
+          "printf '0.0.73-FREEZE\\tbase\\towner\\t9999999999\\tsrc\\n9.9.9-FREEZE\\tbase\\tevil\\t9999999999\\tsrc\\n' > build/freeze.tsv; "
+          "git add build/freeze.tsv && git commit -q -m foreign-freeze; git rev-parse HEAD > '%s/g_for'",
+          ncgit, ncgit, ncgit, ncgit, root, root, ncgit, ncgit, t1, work, work, work, work, work);
+      char *sv[] = {"sh", "-c", shc, 0};
+      if (run(sv, root, 0, 0)) { ck(0, "N setup ncgit"); return; }
+      const char *fn[4] = {"g_base", "g_frz", "g_prod", "g_for"};
+      char *fdst[4] = {gbase, gfrz, gprod, gfor};
+      for (int fi = 0; fi < 4; fi++) {
+          char *rb = nc_read(work, fn[fi]); if (!rb) return;
+          long rl = tlen(rb); while (rl > 0 && (rb[rl - 1] == '\n' || rb[rl - 1] == '\r')) rl--;
+          cx_fmt(fdst[fi], 64, "%.*s", (int)rl, rb); free(rb);
+      }
+      if (nc_table(tg1, gbase) || nc_table(tg2, gfrz)) return;
+    }
+    /* N1 placeholder -> freeze commit (freeze-only diff); build.json binds the freeze commit. */
     if (cx_fmt(od, sizeof od, "%s/nc1", work)) return;
-    rc = nc_pack(ncroot, t1, src, od, chain, snap, envh, envc, "--commit", NC_FREEZE, 0);
-    ck(rc == 2 && has(nc_out, "COMMIT_BACKFILL\tbefore=" NC_BASE "\tafter=" NC_FREEZE), "N1a placeholder commit backfilled to freeze commit with before/after");
-    a = nc_read(od, "stage/rd");
-    ck(a && nc_holds(a, "\"commit\": \"" NC_FREEZE "\"") && has(nc_out, "BUILD_JSON_COMMIT\t" NC_FREEZE), "N1b packed build.json binds freeze commit");
-    b = nc_read(od, "candidate-in.tsv");
-    ck(b && nc_holds(b, "\t" NC_FREEZE "\t0.0.73\t") && !nc_holds(b, NC_BASE), "N1c candidate-in.tsv carries freeze commit only");
-    free(b);
+    rc = nc_pack_at(ncgit, ncroot, tg1, src, od, chain, snap, envh, envc, "--commit", gfrz, 0);
+    { char want1[256], want2[128], want3[128], want4[128];
+      cx_fmt(want1, sizeof want1, "COMMIT_BACKFILL\tbefore=%s\tafter=%s", gbase, gfrz);
+      cx_fmt(want2, sizeof want2, "COMMIT_BACKFILL_CONTENT\t%s", gbase);
+      cx_fmt(want3, sizeof want3, "\"commit\": \"%s\"", gfrz);
+      cx_fmt(want4, sizeof want4, "BUILD_JSON_COMMIT\t%s", gfrz);
+      ck(rc == 2 && has(nc_out, want2) && has(nc_out, want1), "N1a placeholder commit backfilled to freeze commit with before/after");
+      a = nc_read(od, "stage/rd");
+      ck(a && nc_holds(a, want3) && has(nc_out, want4), "N1b packed build.json binds freeze commit");
+      b = nc_read(od, "candidate-in.tsv");
+      cx_fmt(want3, sizeof want3, "\t%s\t0.0.73\t", gfrz);
+      ck(b && nc_holds(b, want3) && !nc_holds(b, gbase), "N1c candidate-in.tsv carries freeze commit only");
+      free(b); }
     /* N2 correct commit: no-op, table and build.json bytes unchanged. */
-    { char *before = nc_read(work, "nc-frozen.tsv"), *after, *j2;
+    { char *before = nc_read(work, "nc-gfrz.tsv"), *after, *j2; char wantn[128];
       if (cx_fmt(od, sizeof od, "%s/nc2", work)) return;
-      rc = nc_pack(ncroot, t2, src, od, chain, snap, envh, envc, "--commit", NC_FREEZE, 0);
-      after = nc_read(work, "nc-frozen.tsv"); j2 = nc_read(od, "stage/rd");
-      ck(rc == 2 && has(nc_out, "COMMIT_BACKFILL\tNOOP\t" NC_FREEZE) && !nc_read(od, "candidate-in.tsv"), "N2a correct commit is a no-op");
+      rc = nc_pack_at(ncgit, ncroot, tg2, src, od, chain, snap, envh, envc, "--commit", gfrz, 0);
+      after = nc_read(work, "nc-gfrz.tsv"); j2 = nc_read(od, "stage/rd");
+      cx_fmt(wantn, sizeof wantn, "COMMIT_BACKFILL\tNOOP\t%s", gfrz);
+      ck(rc == 2 && has(nc_out, wantn) && !nc_read(od, "candidate-in.tsv"), "N2a correct commit is a no-op");
       ck(before && after && !strcmp(before, after) && a && j2 && !strcmp(a, j2), "N2b table bytes and build.json bytes identical");
       free(before); free(after); free(j2); }
     free(a);
@@ -179,6 +223,18 @@ static void nc_suite(const char *chain, const char *snap, const char *hp) {
     if (cx_fmt(od, sizeof od, "%s/nc3b", work)) return;
     rc = nc_pack(ncroot, t1, src, od, chain, snap, envh, envc, "--commit", NC_BASE, 0);
     ck(rc == 2 && has(nc_out, "RELEASE_PACK_NOT_FREEZE_POINT") && sy_exists(used) != 1, "N3b commit whose table is another version refused");
+    /* N3c ancestor with non-freeze product edits between table commit and freeze commit -> refused */
+    if (cx_fmt(od, sizeof od, "%s/nc3c", work)) return;
+    rc = nc_pack_at(ncgit, ncroot, tg1, src, od, chain, snap, envh, envc, "--commit", gprod, 0);
+    { char wantp[256]; cx_fmt(wantp, sizeof wantp, "want=%s (offending-path=src/a.c)", gprod);
+      ck(rc == 2 && has(nc_out, "RELEASE_PACK_COMMIT_MISMATCH freeze-content-mismatch") && has(nc_out, wantp) && sy_exists(used) != 1,
+         "N3c ancestor with non-freeze edits refused before packing"); }
+    /* N3d freeze commit adding another version's 9.9.9-FREEZE row -> refused */
+    if (cx_fmt(od, sizeof od, "%s/nc3d", work)) return;
+    rc = nc_pack_at(ncgit, ncroot, tg1, src, od, chain, snap, envh, envc, "--commit", gfor, 0);
+    { char wantf[256]; cx_fmt(wantf, sizeof wantf, "want=%s (offending-path=build/freeze.tsv(invalid-freeze-row))", gfor);
+      ck(rc == 2 && has(nc_out, "RELEASE_PACK_COMMIT_MISMATCH freeze-content-mismatch") && has(nc_out, wantf) && sy_exists(used) != 1,
+         "N3d foreign freeze row refused before packing"); }
     /* N4 cache-manager missing/empty -> persistent copy with recorded sha256. */
     if (cx_fmt(p, sizeof p, "%s/nccache", work) || sy_mkdir(p, 0755) || cx_fmt(p, sizeof p, "%s/nccache/release-v999", work) || sy_mkdir(p, 0755) ||
         cx_fmt(p, sizeof p, "%s/nccache/release-v999/cm", work) || sy_mkdir(p, 0755) ||

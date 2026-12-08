@@ -3,6 +3,8 @@
 /* tools/chain-pace.cx -- 链相位进度巡检(按基线链同相时长判速度;与 chain-watch 的 idle/liveness 判定互补)。
  *   thresholds CHKPT          : 由基线链(如 real6)checkpoint.tsv 输出阈值表(TSV)到 stdout
  *   watch HB TABLE [--now N] [LOG...] : 对当前链 heartbeat.tsv 每个在跑相输出判定
+ *   summary CHAIN_RUN_TSV [--min-parallelism N] : 统计 chain-run.tsv 的 wall_s/job_s/parallelism 与 HOLD 空闲占比;
+ *     若传 --min-parallelism (如 2 或 2.0), parallelism 低于阈值返回 rc=1。
  * 阈值 thr = max(2*基线时长s, 60);OK: elapsed<=1.5*基线 或 <=thr/2;SLOW: <=thr;STALLED: >thr;
  * 未知相(表内无)基线 0、thr 60。无在跑相时输出 GAP 行:上一行事件后经过时间超过 60 秒则 GAP 触发(状态 GAP),否则 BETWEEN。
  * 输出只读;不写任何链目录文件。 */
@@ -110,12 +112,78 @@ static int do_watch(const char *hb, const char *tb, long now, int nl, char **log
     }
     return 0;
 }
+static long parse_min_x100(const char *s) {
+    long whole = 0, frac = 0, fdig = 0;
+    while (*s >= '0' && *s <= '9') { whole = whole * 10 + (*s - '0'); s++; }
+    if (*s == '.') {
+        s++;
+        while (*s >= '0' && *s <= '9' && fdig < 2) { frac = frac * 10 + (*s - '0'); fdig++; s++; }
+    }
+    while (fdig < 2) { frac *= 10; fdig++; }
+    return whole * 100 + frac;
+}
+static int do_summary(const char *path, long min_x100) {
+    char *b; long n, i = 0, s;
+    long t_first = 0, t_last = 0, job_ms = 0, hold_drain_s = 0, hold_slack_s = 0, pending_hold_ts = 0;
+    int hold_n = 0;
+    char f0[32], f1[48], f2[64], f3[32], f4[64];
+    if (rdlines(path, &b, &n)) return 2;
+    while (i < n) {
+        s = i; while (i < n && b[i] != '\n') i++;
+        int len = (int)(i - s);
+        if (len > 0 && fld(b + s, len, 0, f0, sizeof f0) == 0) {
+            long ts = 0;
+            if (!strcmp(f0, "SEGMENT") || !strcmp(f0, "LIMITS") || !strcmp(f0, "HOLD")) {
+                if (fld(b + s, len, 1, f1, sizeof f1) == 0) {
+                    ts = atol(f1);
+                    if (ts > 1000000000L) {
+                        if (!t_first || ts < t_first) t_first = ts;
+                        if (ts > t_last) t_last = ts;
+                    }
+                }
+            }
+            if (!strcmp(f0, "ATTEMPT_TIME") && fld(b + s, len, 2, f2, sizeof f2) == 0 && !strncmp(f2, "wall_ms=", 8)) {
+                long wm = atol(f2 + 8);
+                if (wm > 0) job_ms += wm;
+            } else if (!strcmp(f0, "HOLD")) {
+                hold_n++;
+                if (ts > 1000000000L) pending_hold_ts = ts;
+                if (fld(b + s, len, 4, f4, sizeof f4) == 0 && !strncmp(f4, "segment_left=", 13)) {
+                    long sl = atol(f4 + 13);
+                    if (sl > 0) hold_slack_s += sl;
+                }
+            } else if (!strcmp(f0, "SEGMENT") && fld(b + s, len, 3, f3, sizeof f3) == 0) {
+                if (!strcmp(f3, "expired") && pending_hold_ts > 0 && ts >= pending_hold_ts) {
+                    hold_drain_s += (ts - pending_hold_ts);
+                    pending_hold_ts = 0;
+                } else if (!strcmp(f3, "start")) {
+                    pending_hold_ts = 0;
+                }
+            }
+        }
+        i++;
+    }
+    free(b);
+    long wall_s = (t_last > t_first) ? (t_last - t_first) : 0;
+    long job_s = (job_ms + 500) / 1000;
+    long par_x100 = (wall_s > 0) ? ((job_ms / 10) / wall_s) : 0;
+    long drain_pct = (wall_s > 0) ? ((hold_drain_s * 100 + wall_s / 2) / wall_s) : 0;
+    int fail = (min_x100 > 0 && par_x100 < min_x100);
+    printf("CHAIN_PACE_SUMMARY\twall_s=%ld\tjob_s=%ld\tparallelism=%ld.%02ld\thold_count=%d\thold_drain_s=%ld\thold_drain_pct=%ld\thold_slack_s=%ld\tverdict=%s\n",
+        wall_s, job_s, par_x100 / 100, par_x100 % 100, hold_n, hold_drain_s, drain_pct, hold_slack_s, fail ? "FAIL" : "PASS");
+    return fail ? 1 : 0;
+}
 int main(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[1], "thresholds")) return do_thresholds(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "summary")) {
+        long min_x100 = 0;
+        if (argc >= 5 && !strcmp(argv[3], "--min-parallelism")) min_x100 = parse_min_x100(argv[4]);
+        return do_summary(argv[2], min_x100);
+    }
     if (argc >= 4 && !strcmp(argv[1], "watch")) {
         long now = sy_wall_s(); int a = 4;
         if (argc >= 6 && !strcmp(argv[4], "--now")) { now = atol(argv[5]); a = 6; }
         return do_watch(argv[2], argv[3], now, argc - a, argv + a);
     }
-    fprintf(stderr, "usage: thresholds CKPT | watch HB TABLE [--now N] [LOG...]\n"); return 2;
+    fprintf(stderr, "usage: thresholds CKPT | watch HB TABLE [--now N] [LOG...] | summary CHAIN_RUN_TSV [--min-parallelism N]\n"); return 2;
 }

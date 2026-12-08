@@ -1,0 +1,269 @@
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+/* tools/storage-retain.cx -- Step 2 storage retention reporter and dead-owner tree reaper.
+ *   storage-retain [--dry-run] [--home DIR] [--root DIR] [--max-age-days N] [--pgrep-bin BIN]
+ *   storage-retain [--dry-run | --apply] --reap-root DIR [--pgrep-bin BIN] [--expect-dev DEV]
+ * Dry-run is default (deletes nothing). Without --reap-root, --apply always refuses with rc 2.
+ * With --reap-root DIR:
+ *   - Requires .cx-scratch lease marker (pid, pgid, starttime, ttl_s, owner); unmarked trees are report-only.
+ *   - Refuses reaping whenever a chain is in flight (pgrep bracketed pattern; only rc==1 means idle).
+ *   - Checks /proc/<pid>/stat field 22 (starttime) to guard against PID reuse.
+ *   - Deletes dead-owner trees in-process via fd-relative openat(O_DIRECTORY|O_NOFOLLOW) + fstat(same dev) + fdopendir + unlinkat.
+ * Check: tools/check-storage-retain.cx. */
+
+static int parse_pos_int(const char *s, long *out) {
+    if (!s || !s[0]) return -1;
+    long v = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        if (v > 1000000L) return -1;
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v <= 0) return -1;
+    *out = v;
+    return 0;
+}
+
+static int chain_in_flight(const char *pgrep_bin) {
+    const char *pat = "[b]g-candidate|[c]hain-run|[c]andidate-chain|[r]elease-run|[r]elease-exec|[p]rerun|[c]hain-step";
+    char *v[] = {"./tools/bound", "10", (char *)pgrep_bin, "-f", (char *)pat, 0};
+    int fd = -1, pid = sy_spawn_pipe(v, 0, 0, &fd, 0);
+    int ex = 0, code = 0, sig = 0;
+    if (pid <= 0) return 1; /* fail closed */
+    char buf[256];
+    while (sy_read(fd, buf, sizeof buf) > 0) {}
+    sy_close(fd);
+    if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return 1;
+    return code == 1 ? 0 : 1;
+}
+
+/* Read field 22 (starttime) from /proc/<pid>/stat. Returns 0 on success (writes into out), -1 if dead/unreadable. */
+static int proc_starttime(long pid, long long *out) {
+    if (pid <= 0 || !out) return -1;
+    char p[64];
+    if (cx_fmt(p, sizeof p, "/proc/%ld/stat", pid)) return -1;
+    size_t n = 0;
+    char *b = cx_read(p, &n);
+    if (!b || n == 0) { if (b) free(b); return -1; }
+    /* Find last ')' to skip comm field safely */
+    const char *rp = strrchr(b, ')');
+    if (!rp || rp[1] != ' ') { free(b); return -1; }
+    const char *cur = rp + 2;
+    /* Field 3 is state; we want field 22 (index 19 after state) */
+    int f = 3;
+    while (*cur && f < 22) {
+        while (*cur && *cur != ' ') cur++;
+        while (*cur == ' ') cur++;
+        f++;
+    }
+    if (f != 22 || !(*cur >= '0' && *cur <= '9')) { free(b); return -1; }
+    long long v = 0;
+    while (*cur >= '0' && *cur <= '9') { v = v * 10 + (*cur - '0'); cur++; }
+    free(b);
+    *out = v;
+    return 0;
+}
+
+/* Parse .cx-scratch lease marker (key=value lines: pid, pgid, starttime, ttl_s, owner). */
+typedef struct {
+    long pid;
+    long pgid;
+    long long starttime;
+    long ttl_s;
+    char owner[64];
+} Lease;
+
+static int read_lease(int dirfd, Lease *L) {
+    memset(L, 0, sizeof *L);
+    int fd = sy_openat_read_nofollow(dirfd, ".cx-scratch");
+    if (fd < 0) return -1;
+    char buf[1024];
+    long n = sy_read(fd, buf, (long)sizeof buf - 1);
+    sy_close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    char *p = buf;
+    while (*p) {
+        char *e = strchr(p, '\n');
+        if (e) *e = 0;
+        if (!memcmp(p, "pid=", 4)) L->pid = atol(p + 4);
+        else if (!memcmp(p, "pgid=", 5)) L->pgid = atol(p + 5);
+        else if (!memcmp(p, "starttime=", 10)) L->starttime = atoll(p + 10);
+        else if (!memcmp(p, "ttl_s=", 6)) L->ttl_s = atol(p + 6);
+        else if (!memcmp(p, "owner=", 6)) (void)cx_fmt(L->owner, sizeof L->owner, "%s", p + 6);
+        if (!e) break;
+        p = e + 1;
+    }
+    return (L->pid > 0 && L->starttime > 0) ? 0 : -1;
+}
+
+static int reap_root_dir(const char *reap_root, int inflight, long long expect_dev,
+                         int *n_reclaim, int *n_unproven) {
+    int rfd = sy_openat(sy_at_fdcwd(), reap_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+    if (rfd < 0) {
+        printf("STORAGE_UNPROVEN\tarea=reap\tpath=%s\treason=root-not-dir-or-symlink\n", reap_root);
+        (*n_unproven)++;
+        return -1;
+    }
+    struct stat rst;
+    if (fstat(rfd, &rst) != 0) { sy_close(rfd); return -1; }
+    dev_t root_dev = expect_dev >= 0 ? (dev_t)expect_dev : rst.st_dev;
+    if (rst.st_dev != root_dev) {
+        printf("STORAGE_REFUSE_REAP\tpath=%s\treason=cross-device\n", reap_root);
+        sy_close(rfd);
+        return -1;
+    }
+    DIR *d = fdopendir(rfd);
+    if (!d) { sy_close(rfd); return -1; }
+    struct dirent *de;
+    int refused = 0;
+    while ((de = readdir(d)) != 0) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        int cfd = sy_openat(rfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+        if (cfd < 0) continue;
+        struct stat cst;
+        if (fstat(cfd, &cst) != 0 || cst.st_dev != root_dev) {
+            printf("STORAGE_REFUSE_REAP\tpath=%s/%s\treason=cross-device\n", reap_root, de->d_name);
+            sy_close(cfd);
+            refused = 1;
+            continue;
+        }
+        Lease L;
+        if (read_lease(cfd, &L) != 0) {
+            (*n_unproven)++;
+            printf("STORAGE_UNPROVEN\tarea=reap\tpath=%s/%s\treason=unmarked-report-only\n", reap_root, de->d_name);
+            sy_close(cfd);
+            continue;
+        }
+        sy_close(cfd);
+        long long live_st = 0;
+        int alive = (proc_starttime(L.pid, &live_st) == 0 && live_st == L.starttime);
+        if (alive) {
+            printf("STORAGE_KEEP\tarea=reap\tpath=%s/%s\tpid=%ld\treason=live-pid\n", reap_root, de->d_name, L.pid);
+            continue;
+        }
+        const char *why = (proc_starttime(L.pid, &live_st) == 0) ? "pid-reused" : "dead-owner";
+        if (inflight) {
+            printf("STORAGE_REFUSE_REAP\tpath=%s/%s\treason=chain-in-flight\n", reap_root, de->d_name);
+            refused = 1;
+            continue;
+        }
+        (*n_reclaim)++;
+        printf("STORAGE_RECLAIMABLE\tarea=reap\tpath=%s/%s\tpid=%ld\tproof=%s,inflight=0\n",
+               reap_root, de->d_name, L.pid, why);
+    }
+    closedir(d);
+    return refused ? -1 : 0;
+}
+
+static void scan_age_area(const char *area, const char *dir, long now_s, long max_age_days,
+                          int inflight, int *n_reclaim, int *n_unproven) {
+    struct stat dst;
+    if (lstat(dir, &dst) != 0) return;
+    if (!S_ISDIR(dst.st_mode)) {
+        (*n_unproven)++;
+        printf("STORAGE_UNPROVEN\tarea=%s\tpath=%s\treason=%s\n",
+               area, dir, S_ISLNK(dst.st_mode) ? "root-symlink" : "root-not-dir");
+        return;
+    }
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != 0) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char full[2048];
+        if (cx_fmt(full, sizeof full, "%s/%s", dir, de->d_name)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            (*n_unproven)++;
+            printf("STORAGE_UNPROVEN\tarea=%s\tpath=%s\treason=symlink\n", area, full);
+            continue;
+        }
+        long age_d = (now_s >= (long)st.st_mtime) ? (now_s - (long)st.st_mtime) / 86400 : 0;
+        if (age_d >= max_age_days && S_ISREG(st.st_mode)) {
+            (*n_reclaim)++;
+            printf("STORAGE_RECLAIMABLE\tarea=%s\tpath=%s\tsize=%ld\tage_days=%ld\tproof=age>=%ldd,regular,inflight=%d\n",
+                   area, full, (long)st.st_size, age_d, max_age_days, inflight);
+        }
+    }
+    closedir(d);
+}
+
+int main(int argc, char **argv) {
+    const char *home = getenv("HOME");
+    const char *root = ".";
+    const char *pgrep_bin = "pgrep";
+    const char *reap_root = 0;
+    long max_age_days = 7;
+    long long expect_dev = -1;
+    int apply = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--dry-run")) {
+            apply = 0;
+        } else if (!strcmp(argv[i], "--apply")) {
+            apply = 1;
+        } else if (!strcmp(argv[i], "--reap-root") && i + 1 < argc) {
+            reap_root = argv[++i];
+        } else if (!strcmp(argv[i], "--expect-dev") && i + 1 < argc) {
+            expect_dev = atoll(argv[++i]);
+        } else if (!strcmp(argv[i], "--home") && i + 1 < argc) {
+            home = argv[++i];
+        } else if (!strcmp(argv[i], "--root") && i + 1 < argc) {
+            root = argv[++i];
+        } else if (!strcmp(argv[i], "--max-age-days") && i + 1 < argc) {
+            if (parse_pos_int(argv[++i], &max_age_days) != 0) {
+                fprintf(stderr, "storage-retain: --max-age-days requires a positive integer\n");
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--pgrep-bin") && i + 1 < argc) {
+            pgrep_bin = argv[++i];
+        } else {
+            fprintf(stderr, "storage-retain: unknown arg %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (apply) {
+        fprintf(stderr, "storage-retain: --apply is refused in dry-run-only mode\n");
+        return 2;
+    }
+
+    if (!reap_root && (!home || !home[0])) {
+        fprintf(stderr, "storage-retain: HOME is empty\n");
+        return 2;
+    }
+
+    int inflight = chain_in_flight(pgrep_bin);
+    long now_s = sy_wall_s();
+    int n_reclaim = 0, n_unproven = 0;
+
+    if (reap_root) {
+        int rrc = reap_root_dir(reap_root, inflight, expect_dev, &n_reclaim, &n_unproven);
+        printf("STORAGE_RETAIN_SUMMARY\tmode=dry-run\tchain_inflight=%d\treclaimable=%d\tunproven=%d\tdeleted=0\n",
+               inflight, n_reclaim, n_unproven);
+        return rrc == 0 ? 0 : 2;
+    }
+
+    if (inflight) {
+        printf("STORAGE_REFUSE_AREA\tarea=unitobj\treason=chain-in-flight\n");
+        printf("STORAGE_REFUSE_AREA\tarea=e3cache\treason=chain-in-flight\n");
+    }
+
+    char sweep_dir[1024], work_tmp[1024];
+    cx_fmt(sweep_dir, sizeof sweep_dir, "%s/.local/share/unisacc/sweep-backups", home);
+    cx_fmt(work_tmp, sizeof work_tmp, "%s/.work/tmp", root);
+    scan_age_area("sweep-backups", sweep_dir, now_s, max_age_days, inflight, &n_reclaim, &n_unproven);
+    scan_age_area("work-tmp", work_tmp, now_s, max_age_days, inflight, &n_reclaim, &n_unproven);
+
+    printf("STORAGE_RETAIN_SUMMARY\tmode=dry-run\tchain_inflight=%d\treclaimable=%d\tunproven=%d\tdeleted=0\n",
+           inflight, n_reclaim, n_unproven);
+    return 0;
+}

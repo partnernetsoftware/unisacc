@@ -1,6 +1,11 @@
-/* tools/check-bound-headroom.cx -- tools/bound-headroom.cx 的检查(夹具写入 sy_tmpdir 下)。
- * 四例: 余量足(10 秒/90,rc 0)、恰 0.8(72 秒/90,TIGHT,rc 1)、超 1(100 秒/90,比值 1.111,TIGHT)、无记录(total=0,rc 0);
- * 另验 --report 恒 0、kernels-* 前缀覆盖限时 120。输出 PASS/FAIL 与 CHECK_BOUND_HEADROOM<TAB>failed=N。 */
+/* tools/check-bound-headroom.cx -- tools/bound-headroom.cx 的检查(夹具写入 sy_mkdtemp 目录,每个出口都清理)。
+ * 旧式七例(位置参数 DIR,按 limits.tsv 查限时): 余量足(10 秒/90,rc 0)、恰 0.8(72 秒/90,TIGHT,rc 1)、超 1(100 秒/90,比值 1.111,TIGHT)、
+ * 无记录(total=0,rc 0);另验 --report 恒 0、--threshold 可调、kernels-* 前缀覆盖限时 120。
+ * 新式(--dir 链目录,ATTEMPT_TIME 与随后同相位 ATTEMPT 行配对取 bound= 与 rc=,查 --tickets 票据表):
+ *   (1) 同相位 rc 124 后 rc 0,链 DONE -> TIMEOUT_IN_GREEN;(2) bound=205、76 秒 -> OK;(3) 过期票据 -> EXPIRED_TICKET;
+ *   (4) 2958781ff 链 kernels-g2/g3 实录裁剪 -> 两行 TIMEOUT_IN_GREEN(票据比值 0.85 以上不能豁免);
+ *   另验 0.70 起 NEEDS_TICKET、有效票据豁免、未 DONE 链不判 TIMEOUT_IN_GREEN、默认 rc 0 与 --strict 非零。
+ * 输出 PASS/FAIL 与 CHECK_BOUND_HEADROOM<TAB>failed=N。 */
 #pragma unisa use sys.io
 #pragma unisa use sys.env
 #pragma unisa use sys.fs
@@ -41,9 +46,21 @@ static void mk(const char *sub, const char *ph, long ms) {
     char f[420]; cx_fmt(f, sizeof f, "%s/chain-run.tsv", p);
     cx_write(f, body, tx_len(body, 400));
 }
-int main(void) {
+/* 新式链目录: chain-run.tsv 加 state.md(status: DONE 或 RUNNING) */
+static void mkchain(const char *sub, const char *tsv, int done) {
+    char p[400], f[420];
+    cx_fmt(p, sizeof p, "%s/%s", dir, sub); mkdir(p, 0700);
+    cx_fmt(f, sizeof f, "%s/chain-run.tsv", p); cx_write(f, tsv, tx_len(tsv, 100000));
+    const char *st = done ? "# chain state (chain-watch)\n\nstatus: DONE\nliveness: -\n" : "# chain state (chain-watch)\n\nstatus: RUNNING\n";
+    cx_fmt(f, sizeof f, "%s/state.md", p); cx_write(f, st, tx_len(st, 400));
+}
+static int runc(const char *sub, const char *extra, char *out, size_t cap) {
+    char a[900];
+    cx_fmt(a, sizeof a, "--dir '%s/%s' --tickets '%s/tickets.tsv' --today 2026-12-09 %s", dir, sub, dir, extra);
+    return run(a, out, cap);
+}
+static int body(void) {
     char out[8192], a[900];
-    if (cx_fmt(dir, sizeof dir, "%s/bound-headroom-check-XXXXXX", sy_tmpdir()) || !mkdtemp(dir)) { ck(0, "tmpdir"); return 1; }
     put("lim.tsv", "phase.bound\ts\t90\t120\t*\t-\t-\nphase.bound\ts\t120\t120\tkernels-*\tX\t2099-01-01\n");
     mk("ok", "p-ok", 10000); mk("edge", "p-edge", 72000); mk("over", "p-over", 100000); mk("kern", "kernels-g2", 100000);
     /* 无记录例: 空目录 */
@@ -69,6 +86,76 @@ int main(void) {
     cx_fmt(a, sizeof a, "%s/empty", dir);
     rc = run(a, out, sizeof out);
     ck(rc == 0 && has(out, "HEADROOM\ttotal=0\ttight=0"), "no-records");
+
+    /* ---- 新式 ---- */
+    put("tickets.tsv", "# phase_prefix\tticket\towner\texpires\tceiling_ratio\n"
+        "kernels-\tLIMIT-120-KERNELS-TEMP\towner\t2026-12-31\t0.99\n"
+        "old-\tOLD-TICKET\towner\t2026-12-01\t0.99\n"
+        "tk-\tTK-OK\towner\t2026-12-31\t0.90\n");
+    /* (1) rc 124 后 rc 0;旧工具只按最长耗时 89.9/90 报 TIGHT */
+    mkchain("c1", "ATTEMPT_TIME\tphase=p-flaky\twall_ms=89900\nATTEMPT\t1\tphase=p-flaky\trc=124\tresidue=0\tbound=90\tmemo=on\n"
+                  "ATTEMPT_TIME\tphase=p-flaky\twall_ms=40000\nATTEMPT\t2\tphase=p-flaky\trc=0\tresidue=0\tbound=90\tmemo=on\n", 1);
+    rc = runc("c1", "", out, sizeof out);
+    ck(rc == 0 && has(out, "PHASE_HEADROOM\tp-flaky\t90\t40.0\t0.444\t1\t-\tTIMEOUT_IN_GREEN"), "timeout-in-green");
+    rc = runc("c1", "--strict", out, sizeof out);
+    ck(rc != 0 && has(out, "timeout_in_green=1"), "strict-nonzero");
+    /* 同记录、链未 DONE: 不判 TIMEOUT_IN_GREEN */
+    mkchain("c1r", "ATTEMPT_TIME\tphase=p-flaky\twall_ms=89900\nATTEMPT\t1\tphase=p-flaky\trc=124\tresidue=0\tbound=90\tmemo=on\n"
+                   "ATTEMPT_TIME\tphase=p-flaky\twall_ms=40000\nATTEMPT\t2\tphase=p-flaky\trc=0\tresidue=0\tbound=90\tmemo=on\n", 0);
+    rc = runc("c1r", "", out, sizeof out);
+    ck(rc == 0 && has(out, "PHASE_HEADROOM\tp-flaky\t90\t40.0\t0.444\t1\t-\tOK"), "not-done-no-tig");
+    /* (2) bound=205 取自 ATTEMPT 行,76 秒 -> 0.370 OK(旧工具按 limits 默认 90 判 TIGHT) */
+    mkchain("c2", "ATTEMPT_TIME\tphase=p-long\twall_ms=76000\nATTEMPT\t1\tphase=p-long\trc=0\tresidue=0\tbound=205\tmemo=on\n", 1);
+    rc = runc("c2", "--strict", out, sizeof out);
+    ck(rc == 0 && has(out, "PHASE_HEADROOM\tp-long\t205\t76.0\t0.370\t0\t-\tOK") && has(out, "ok=1"), "bound-from-attempt-ok");
+    /* (3) 过期票据 */
+    mkchain("c3", "ATTEMPT_TIME\tphase=old-x\twall_ms=80000\nATTEMPT\t1\tphase=old-x\trc=0\tresidue=0\tbound=90\tmemo=on\n", 1);
+    rc = runc("c3", "", out, sizeof out);
+    ck(rc == 0 && has(out, "PHASE_HEADROOM\told-x\t90\t80.0\t0.888\t0\tOLD-TICKET\tEXPIRED_TICKET"), "expired-ticket");
+    /* 0.70 起无票 NEEDS_TICKET;有效票在 ceiling 内豁免 */
+    mkchain("c5", "ATTEMPT_TIME\tphase=p-tight\twall_ms=63000\nATTEMPT\t1\tphase=p-tight\trc=0\tresidue=0\tbound=90\tmemo=on\n"
+                  "ATTEMPT_TIME\tphase=p-loose\twall_ms=62000\nATTEMPT\t2\tphase=p-loose\trc=0\tresidue=0\tbound=90\tmemo=on\n"
+                  "ATTEMPT_TIME\tphase=tk-a\twall_ms=72000\nATTEMPT\t3\tphase=tk-a\trc=0\tresidue=0\tbound=90\tmemo=on\n", 1);
+    rc = runc("c5", "", out, sizeof out);
+    ck(rc == 0 && has(out, "PHASE_HEADROOM\tp-tight\t90\t63.0\t0.700\t0\t-\tNEEDS_TICKET")
+       && has(out, "PHASE_HEADROOM\tp-loose\t90\t62.0\t0.688\t0\t-\tOK")
+       && has(out, "PHASE_HEADROOM\ttk-a\t90\t72.0\t0.800\t0\tTK-OK\tOK"), "needs-ticket-and-valid-ticket");
+    /* (4) 2958781ff 链实录裁剪(chain-run.tsv 788-805 行中的 kernels-g2/g3 配对) */
+    mkchain("c4", "kernels-g2 owner-pid=1910164 pgid=1910164 start=90815404 cleanup=1 residue=0 bound=120\n"
+                  "ATTEMPT_TIME\tphase=kernels-g2\twall_ms=118048\nATTEMPT\t232\tphase=kernels-g2\trc=124\tresidue=0\tbound=120\tmemo=on\n"
+                  "ATTEMPT_TIME\tphase=kernels-g2\twall_ms=116256\nATTEMPT\t244\tphase=kernels-g2\trc=0\tresidue=0\tbound=120\tmemo=on\n"
+                  "HOLD\t1796757806\tphase=kernels-g3\tneed=114\tsegment_left=34\n"
+                  "ATTEMPT_TIME\tphase=kernels-g3\twall_ms=118045\nATTEMPT\t245\tphase=kernels-g3\trc=124\tresidue=0\tbound=120\tmemo=on\n"
+                  "ATTEMPT_TIME\tphase=kernels-g3\twall_ms=109211\nATTEMPT\t246\tphase=kernels-g3\trc=0\tresidue=0\tbound=120\tmemo=on\n", 1);
+    rc = runc("c4", "", out, sizeof out);
+    ck(rc == 0 && has(out, "PHASE_HEADROOM\tkernels-g2\t120\t116.2\t0.968\t1\tLIMIT-120-KERNELS-TEMP\tTIMEOUT_IN_GREEN")
+       && has(out, "PHASE_HEADROOM\tkernels-g3\t120\t109.2\t0.910\t1\tLIMIT-120-KERNELS-TEMP\tTIMEOUT_IN_GREEN")
+       && has(out, "timeout_in_green=2"), "real-2958781ff-kernels");
+    /* (5) 内层限时用量 --bound-use(bounduse.cx 写的 BOUND_USE 行): 39938/40000 -> NEEDS_TICKET;rc 124 -> TIMEOUT */
+    put("bu.tsv", "BOUND_USE\teb.link.lnx-arm64\t40000\t39938\t0\nBOUND_USE\teb.compile\t55000\t20000\t0\n"
+                  "BOUND_USE\teb.compile\t55000\t55010\t124\nBOUND_USE\teb.plan\t50000\t1000\t0\n");
+    cx_fmt(a, sizeof a, "--bound-use '%s/bu.tsv'", dir);
+    rc = runc("c2", a, out, sizeof out);
+    ck(rc == 0 && has(out, "INNER_HEADROOM\teb.link.lnx-arm64\t40000\t39938\t0.998\t0\t-\tNEEDS_TICKET")
+       && has(out, "INNER_HEADROOM\teb.compile\t55000\t55010\t1.000\t1\t-\tTIMEOUT")
+       && has(out, "INNER_HEADROOM\teb.plan\t50000\t1000\t0.020\t0\t-\tOK")
+       && has(out, "INNER_SUMMARY\tsteps=3\tok=1\tneeds_ticket=1\ttimeout=1\texpired_ticket=0"), "inner-bound-use");
+    cx_fmt(a, sizeof a, "--strict --bound-use '%s/bu.tsv'", dir);
+    rc = runc("c2", a, out, sizeof out);
+    ck(rc == 1, "inner-strict-nonzero");
+    put("bubad.tsv", "BOUND_USE\tx\tnotnum\t1\t0\n");
+    cx_fmt(a, sizeof a, "--bound-use '%s/bubad.tsv'", dir);
+    rc = runc("c2", a, out, sizeof out);
+    ck(rc == 2 && has(out, "bad bound-use row"), "inner-malformed-rc2");
+    /* 仓内票据表首行迁移 LIMIT-120-KERNELS-TEMP */
+    size_t tsz; char *tb = cx_read("build/phase-split-tickets.tsv", &tsz);
+    ck(tb && has(tb, "kernels-\tLIMIT-120-KERNELS-TEMP\t") && has(tb, "\t2026-12-31\t"), "repo-ticket-table");
+    return 0;
+}
+int main(void) {
+    if (sy_mkdtemp(sy_tmpdir(), "bound-headroom-check-", dir, sizeof dir)) { ck(0, "tmpdir"); return 1; }
+    body();
+    if (sy_remove_all(dir) != 0) ck(0, "cleanup");
     sy_printf("CHECK_BOUND_HEADROOM\tfailed=%d\n", failed);
     return failed ? 1 : 0;
 }

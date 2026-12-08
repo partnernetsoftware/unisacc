@@ -246,7 +246,7 @@ static void co_ukey_check(const char *path, const char *keys) {
     if (h) mm_free(h);
     if (miss) { fprintf(stderr, "commit-own: REFUSE --keyed %s: %d key(s) not found as a whole field in the file; nothing committed\n", path, miss); exit(2); }
 }
-static void co_owndiff(const char **path, const char **keys, int np) {
+static void co_owndiff(const char **path, const char **keys, int np, int strict_links) {
     static char lst[CO_MAX * 5200]; char lpath[420], *o = 0, *ov[12]; size_t on = 0; long ln = 0, at = 0; int k, nb = 0, rc, got = 0, n;
     for (k = 0; k < np; k++) {
         sy_stat_t st; const char *p; int w;
@@ -273,6 +273,7 @@ static void co_owndiff(const char **path, const char **keys, int np) {
     if (!nb) return;
     if (tx_snprintf(lpath, sizeof lpath, "%s/commit-own-%d.batch", co_tmpdir(), sy_pid()) >= (int)sizeof lpath || cx_write(lpath, lst, (size_t)ln)) co_die("cannot write the own-diff batch list", 0);
     n = co_tool(ov, 0, "tools/own-diff.cx"); ov[n++] = "--field";
+    if (strict_links) ov[n++] = "--links-by-batch-id";
     if (co_emit_tree_mode && co_emit_old_ref[0]) { ov[n++] = "--base-rev"; ov[n++] = co_emit_old_ref; }
     ov[n++] = "--batch"; ov[n++] = lpath; ov[n] = 0;
     rc = cx_runv_timeout(ov, 30, &o, &on);   /* 30 s for the whole batch (it was 30 s per table) */
@@ -770,6 +771,18 @@ static int co_is_hex40(const char *s) {
         if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return 0;
     }
     return 1;
+}
+
+static int co_version_branch(const char *br) {
+    if (br[0] != 'v') return 0;
+    int parts = 0, dig = 0;
+    for (const char *p = br + 1; ; p++) {
+        if (*p >= '0' && *p <= '9') { if (++dig > 6) return 0; }
+        else if ((*p == '.' || !*p) && dig) {
+            parts++; dig = 0;
+            if (!*p) return parts == 3;
+        } else return 0;
+    }
 }
 
 static int co_build_idx(const char *idx, const char *basec, const char **path, int np, const char *link, const char *del, char blob[][64], char *out, long ocap, const char **err_why, const char **err_path) {
@@ -1355,8 +1368,30 @@ static int co_mergecont(int mcont, const char *msg, int np, const char **paths, 
         fprintf(stderr, "COMMIT_OWN_FAIL\tclass=git-operation\n%s\n", out);
         return 2;
     }
-    if (dry) { sy_printf("COMMIT_OWN_DRY\trc=0\tmerge_head=%s\n", mh); return 0; }
+    if (dry) {
+        char base[64], tree[64], index[4400], dir[4400], snapshot[4400];
+        char *head[] = {"git", "rev-parse", "--verify", "HEAD", 0};
+        char *path[] = {"git", "rev-parse", "--git-path", "index", 0};
+        char *write[] = {"git", "write-tree", 0};
+        if (run(head, base, sizeof base) || tx_len(base, sizeof base) != 40 ||
+            run(path, index, sizeof index) || sy_mkdtemp(co_tmpdir(), "commit-merge-dry-", dir, sizeof dir))
+            co_die("merge preview identity", 0);
+        int rc = cx_fmt(snapshot, sizeof snapshot, "%s/index", dir);
+        if (!rc) rc = sy_copy(index, snapshot, 0600) || sy_setenv("GIT_INDEX_FILE", snapshot, 1) ||
+                      run(write, tree, sizeof tree) || tx_len(tree, sizeof tree) != 40;
+        if (sy_remove_all(dir) || rc) co_die("merge preview private tree", 0);
+        sy_printf("COMMIT_OWN_DRY\trc=0\tmerge_head=%s\tbase=%s\ttree=%s\n", mh, base, tree);
+        return 0;
+    }
     g_bound_s = cl_batch_budget_ms() / 1000;
+    {   char *tv[12]; int n = co_tool(tv, 0, "tools/tables-gen.cx");
+        tv[n++] = "--check"; tv[n++] = "--index"; tv[n] = 0;
+        int rc = run(tv, out, sizeof out);
+        if (out[0]) sy_printf("%s\n", out);
+        if (rc) {
+            fprintf(stderr, "COMMIT_OWN_FAIL\tclass=merge-tables\ncommit-own: REFUSE merge tables rc=%d\n", rc);
+            return 1;
+        } }
     {   char *cv[] = {"sh", "-c", "exec \"$@\" 2>&1", "sh", "git", "commit", "-q", "-m", (char *)co_window_msg(msg), 0};
         if (run(cv, out, sizeof out) != 0) { fprintf(stderr, "COMMIT_OWN_FAIL\tclass=git-or-hook\ncommit-own: git commit (merge) failed: %s\n", out); return 1; } }
     g_bound_s = 30;
@@ -1588,7 +1623,7 @@ int main(int argc, char **argv) {
     if (replay_deadline >= 0) replay_deadline += (int64_t)cl_batch_budget_ms() * 1000000LL;
     const char *msg = 0, *path[CO_MAX], *keys[CO_MAX]; int np = 0, k, a = 1, kept = 0, lost = 0, nreg = 0, refused = 0, mcont = 0;
     int dry = 0, emit_tree = 0, att = 0, derive = 0, derive_sel = 0, np0 = 0, nder = 0; long t_der = 0;
-    const char *prepare = 0, *receipt = 0, *receipt_id = 0, *expect_old = 0;
+    const char *prepare = 0, *receipt = 0, *receipt_id = 0, *expect_old = 0, *emit_target = 0;
     static char dpath[CO_MAX][400];   /* --derive: the derived files appended after the commit's own paths */ long t0 = sy_now_ms(), t_sel = 0, t_pend = 0, t_regm = 0, t_commit = 0, tc0; const char *fcls = "git-or-hook";
     char gatef[400] = "", idx[400], blob[CO_MAX][64], out[8192], root[4096];
     char link[CO_MAX];   /* 1 when --whole PATH is a symlink: commit 120000, blob = the target string */
@@ -1609,6 +1644,12 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[a], "--emit-tree")) { if (emit_tree) co_die("usage", "duplicate --emit-tree"); emit_tree = 1; a++; }   /* build private index from --expect-old OLD, print COMMIT_OWN_TREE<TAB>TREE<TAB>OLD */
         else if (tx_eqz(argv[a], "--expect-old") && a + 1 < argc) { if (expect_old) co_die("usage", "duplicate --expect-old"); expect_old = argv[a + 1]; a += 2; }
         else if (tx_eqz(argv[a], "--expect-old")) co_die("usage", "--expect-old requires a 40-hex commit OID");
+        else if (tx_eqz(argv[a], "--emit-target")) {
+            if (emit_target || a + 1 >= argc ||
+                (!tx_eqz(argv[a + 1], "main") && !co_version_branch(argv[a + 1])))
+                co_die("usage", "--emit-target requires main or one exact vX.Y.Z branch");
+            emit_target = argv[a + 1]; a += 2;
+        }
         else if (tx_eqz(argv[a], "-m") && a + 1 < argc) {   /* attribution lines are dropped (tools/cxlib/trailer.cx, owner 2026-11-20) */
             const char *s; msg = argv[a + 1];
             if (tr_strip(argv[a + 1])) { for (s = msg; *s == ' ' || *s == '\t' || *s == '\r' || *s == '\n'; s++) ; if (!*s) co_die("usage", "empty message after dropping attribution lines"); }
@@ -1673,27 +1714,28 @@ int main(int argc, char **argv) {
         co_emit_tree_mode = 1;
         mm_copy(co_emit_old_ref, sizeof co_emit_old_ref, expect_old, 40);
         co_emit_old_ref[40] = 0;
-    } else if (expect_old) {
-        co_die("usage", "--expect-old requires --emit-tree");
+    } else if (expect_old || emit_target) {
+        co_die("usage", "--expect-old and --emit-target require --emit-tree");
     }
     int co_w_branch = 1; /* fail closed: only exact main or vX.Y.Z is an integrator branch */
     {
-        char ref[180], *br;
+        char ref[180];
         char *bv[] = {"git", "symbolic-ref", "--quiet", "HEAD", 0};   /* full ref: --short is ambiguous with a same-name tag */
-        if (run(bv, ref, sizeof ref) == 0 && !strncmp(ref, "refs/heads/", 11) && ref[11]) {
-            br = ref + 11;
-            if (tx_eqz(br, "main")) {
-                co_w_branch = 0;
-            } else if (br[0] == 'v') {
-                int parts = 0, dig = 0, bad = 0;
-                for (long bi = 1; ; bi++) {
-                    char c = br[bi];
-                    if (c >= '0' && c <= '9') { dig++; if (dig > 6) { bad = 1; break; } }
-                    else if ((c == '.' || c == 0) && dig > 0) { parts++; dig = 0; if (c == 0) break; }
-                    else { bad = 1; break; }
-                }
-                if (!bad && parts == 3) co_w_branch = 0;
+        int brc = run(bv, ref, sizeof ref);
+        if (brc == 0 && !strncmp(ref, "refs/heads/", 11))
+            co_w_branch = !tx_eqz(ref + 11, "main") && !co_version_branch(ref + 11);
+        if (emit_target) {
+            char remote[100], oid[64];
+            char *rv[] = {"git", "rev-parse", "--verify", remote, 0};
+            /* A delivery selector never changes HEAD. The emit-tree path also
+             * verifies HEAD against expect_old before returning the tree. */
+            if (brc != 1 || cx_fmt(remote, sizeof remote, "refs/remotes/origin/%s", emit_target) ||
+                run(rv, oid, sizeof oid) || !tx_eqz(oid, expect_old)) {
+                fprintf(stderr, "COMMIT_OWN_FAIL\tclass=delivery-target-binding\n");
+                fprintf(stderr, "commit-own: REFUSE --emit-target must bind detached HEAD to the fetched target tip\n");
+                return 1;
             }
+            co_w_branch = 0;
         }
     }
     if (co_w_branch && derive) {
@@ -1822,7 +1864,7 @@ int main(int argc, char **argv) {
         (void)wb;
         return 1;
     }
-    co_owndiff(path, keys, np);
+    co_owndiff(path, keys, np, emit_target && tx_eqz(emit_target, "main"));
     for (k = 0; k < np; k++) {
         char src[4400]; sy_stat_t st;
         if (staged[k]) {   /* --staged PATH: 索引里的 blob 就是提交内容,不看工作区 */
@@ -2115,6 +2157,7 @@ again:  /* Retry against the same HEAD whose paths were compared. */
             sy_printf("REGISTERED\tsets=%d\tgate=reg-manifest-ok\n", nreg);
             co_phase("regm", 0);
         }
+        char dry_tree[64] = "";
         {   /* git's stderr (hook output, "nothing to commit", identity errors) merged into OUT so the refusal names the cause */
             char *v[] = {"sh", "-c", "exec \"$@\" 2>&1", "sh", "git", "commit", "-q", "-m", (char *)msg, 0};
             g_bound_s = cl_batch_budget_ms() / 1000;
@@ -2129,9 +2172,13 @@ again:  /* Retry against the same HEAD whose paths were compared. */
                 if (!cx_fmt(pl, sizeof pl, "/proc/%d/fd/1", sy_pid())) sy_setenv("UNISACC_COMMIT_PHASE_LOG", pl, 1); }
             co_phase("gates", 1);
             if (dry) {   /* the hook git would run (core.hooksPath honoured), on the private index; absent hook = pass */
-                char *dv[] = {"sh", "-c", "h=$(git rev-parse --git-path hooks/pre-commit) || exit 1; [ -x \"$h\" ] || exit 0; exec \"$h\" 2>&1", 0};
-                (void)dv;
-                rc = run(gv, out, sizeof out);
+                char *tree[] = {"git", "write-tree", 0};
+                rc = run(tree, dry_tree, sizeof dry_tree);
+                if (rc || tx_len(dry_tree, sizeof dry_tree) != 40) {
+                    dry_tree[0] = 0;
+                    rc = 2;
+                    if (cx_fmt(out, sizeof out, "commit-own: REFUSE preview private tree")) co_die("preview identity", 0);
+                } else rc = run(gv, out, sizeof out);
             } else {
                 long gate_ms; int gate_rc;
                 rc = run(gv, out, sizeof out);
@@ -2198,7 +2245,8 @@ again:  /* Retry against the same HEAD whose paths were compared. */
             if (out[0]) fprintf(stderr, "%s\n", out);
             if (rc != 0) fprintf(stderr, "COMMIT_OWN_FAIL\tclass=%s\n", fcls);
             sy_printf(CO_PHASE, t_sel, t_pend, t_regm, t_commit, att + 1);
-            sy_printf("COMMIT_OWN_DRY\trc=%d\tpaths=%d\tforeign_kept=%d\tnothing committed, the shared index is untouched\n", rc, np, kept);
+            sy_printf("COMMIT_OWN_DRY\trc=%d\tpaths=%d\tforeign_kept=%d\tbase=%s\ttree=%s\tnothing committed, the shared index is untouched\n",
+                      rc, np, kept, basec, dry_tree[0] ? dry_tree : "-");
             return rc ? 1 : 0;
         }
         if (rc != 0 && tx_eqz(fcls, "head-moved")) {

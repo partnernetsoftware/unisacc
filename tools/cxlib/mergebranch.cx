@@ -5,6 +5,9 @@
  *   ">=v0.0.96"  that version line and every newer one (compared as numbers: v0.0.100 is newer than v0.0.96);
  *                ordinary rules also match non-version branch names; trap lifetimes are checked separately.
  * Not named mb_: the cx_ and sy_ prefixes belong to the prelude; mbr_ is this module's. */
+#pragma cx use sys.fs
+#pragma cx use mem.bytes
+#pragma cx use text.text
 
 int mbr_glob(const char *pat, const char *s) {
     size_t pl = strlen(pat), sl = strlen(s);
@@ -62,4 +65,119 @@ int mbr_trap_scope(const char *pat, const char *lifetime, const char *branch) {
     for (int i = 0; i < 3; i++)
         if (actual[i] != bound[i]) return actual[i] < bound[i] ? 1 : -1;
     return 1;
+}
+
+/* First matching exact path, directory prefix, or wildcard. */
+void mbr_classify(const char *tab, const char *path, char *cls, int ccap, char *hnd, int hcap) {
+    long pl = (long)strlen(path);
+    for (const char *s = tab ? tab : "", *e; *s; s = *e ? e + 1 : e) {
+        long p, pn, c, cn, h, hn;
+        e = strchr(s, '\n'); if (!e) e = s + strlen(s);
+        long n = e - s;
+        if (*s == '#' || tx_field(s, n, '\t', 0, &p, &pn) || !pn ||
+            tx_field(s, n, '\t', 1, &c, &cn) || !cn ||
+            tx_field(s, n, '\t', 2, &h, &hn) || !hn) continue;
+        const char *pat = s + p;
+        if ((pn == 1 && *pat == '*') || tx_same(pat, pn, path, pl) ||
+            (pn < pl && pat[pn - 1] == '/' && tx_prefix(path, pl, pat, pn))) {
+            if (cn < ccap && hn < hcap &&
+                !tx_copy(cls, ccap, s + c, cn) && !tx_copy(hnd, hcap, s + h, hn)) return;
+            break;
+        }
+    }
+    if (tx_copy(cls, ccap, "manual", 6) && ccap > 0) cls[0] = 0;
+    if (tx_copy(hnd, hcap, "manual", 6) && hcap > 0) hnd[0] = 0;
+}
+
+typedef struct { const char *s; long n; long key; } MbrRow;
+typedef struct { MbrRow header; MbrRow *rows; int n; } MbrTable;
+
+static int mbr_cmp(const char *a, long an, const char *b, long bn) {
+    long min = an < bn ? an : bn;
+    int c = min ? memcmp(a, b, (size_t)min) : 0;
+    return c ? c : an < bn ? -1 : an > bn;
+}
+
+static int mbr_keycmp(const void *a, const void *b) {
+    const MbrRow *x = a, *y = b;
+    return mbr_cmp(x->s, x->key, y->s, y->key);
+}
+
+static int mbr_keytab(MbrTable *tab, const char *buf, size_t size) {
+    const char *end = buf + size, *p = buf;
+    int lines = 0;
+    while (p < end) {
+        long n = tx_chr(p, end - p, '\n');
+        if (n < 0) return -1;
+        if (*p == '#' || tx_prefix(p, n, "id\t", 3) || tx_prefix(p, n, "batch\t", 6) ||
+            tx_prefix(p, n, "path\t", 5)) { p += n + 1; continue; }
+        break;
+    }
+    tab->header = (MbrRow){buf, p - buf, 0};
+    for (const char *q = p; q < end; q++)
+        if (*q == '\n' && ++lines > 32768) return -1;
+    if (!lines) return p == end ? 0 : -1;
+    tab->rows = malloc((size_t)lines * sizeof(*tab->rows));
+    if (!tab->rows) return -1;
+    while (p < end) {
+        long n = tx_chr(p, end - p, '\n');
+        if (n <= 0 || *p == '#') return -1;
+        long key = tx_chr(p, n, '\t');
+        if (key <= 0) return -1;
+        tab->rows[tab->n++] = (MbrRow){p, n, key};
+        p += n + 1;
+    }
+    qsort(tab->rows, (size_t)tab->n, sizeof(*tab->rows), mbr_keycmp);
+    for (int i = 1; i < tab->n; i++)
+        if (!mbr_keycmp(&tab->rows[i - 1], &tab->rows[i])) return -1;
+    return 0;
+}
+
+/* Absence is a deletion, not a row to resurrect. */
+static const MbrRow *mbr_keypick(const MbrRow *base, const MbrRow *ours, const MbrRow *theirs) {
+    if (!mbr_cmp(ours->s, ours->n, theirs->s, theirs->n) ||
+        !mbr_cmp(theirs->s, theirs->n, base->s, base->n)) return ours;
+    if (!mbr_cmp(ours->s, ours->n, base->s, base->n)) return theirs;
+    return 0;
+}
+
+int mbr_merge_keys(const char *path, const char *const text[3], const size_t size[3], const char *dst) {
+    MbrTable tabs[3] = {0};
+    int rc = -1, at[3] = {0, 0, 0};
+    size_t cap = 1, off = 0;
+    char *out = 0;
+    for (int i = 0; i < 3; i++) {
+        if (size[i] > (64u << 20) || mbr_keytab(&tabs[i], text[i] ? text[i] : "", size[i])) goto done;
+        cap += size[i];
+    }
+    const MbrRow *row = mbr_keypick(&tabs[0].header, &tabs[1].header, &tabs[2].header);
+    if (!row || !(out = malloc(cap))) goto done;
+    if (mm_copy(out, cap, row->s, (size_t)row->n)) goto done;
+    off = (size_t)row->n;
+    for (;;) {
+        const MbrRow *key = 0;
+        MbrRow r[3] = {0};
+        for (int i = 0; i < 3; i++)
+            if (at[i] < tabs[i].n && (!key || mbr_keycmp(&tabs[i].rows[at[i]], key) < 0))
+                key = &tabs[i].rows[at[i]];
+        if (!key) break;
+        for (int i = 0; i < 3; i++)
+            if (at[i] < tabs[i].n && !mbr_keycmp(&tabs[i].rows[at[i]], key))
+                r[i] = tabs[i].rows[at[i]++];
+        row = mbr_keypick(&r[0], &r[1], &r[2]);
+        if (!row) {
+            printf("MERGE_KEY_CONFLICT\t%s\t%.*s\n", path, (int)key->key, key->s);
+            goto done;
+        }
+        if (row->n) {
+            if (mm_copy(out + off, cap - off, row->s, (size_t)row->n)) goto done;
+            off += (size_t)row->n;
+            out[off++] = '\n';
+        }
+    }
+    rc = sy_write_atomic(dst, out, off, 0600);
+done:
+    for (int i = 0; i < 3; i++) free(tabs[i].rows);
+    free(out);
+    return rc;
 }

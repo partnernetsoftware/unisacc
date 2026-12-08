@@ -1,0 +1,108 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/check-host-toolchain.cx -- 5 red/green fixtures for tools/host-toolchain.cx and build/host-toolchain.tsv. */
+
+static int failed = 0;
+static void ck(int ok, const char *name) {
+    if (ok) printf("PASS\tcheck-host-toolchain.%s\n", name);
+    else { printf("FAIL\tcheck-host-toolchain.%s\n", name); failed++; }
+}
+
+static int ht_run(const char *cmd, char *out, size_t cap) {
+    char *av[4];
+    av[0] = (char *)"sh"; av[1] = (char *)"-c"; av[2] = (char *)cmd; av[3] = 0;
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, 35, &o, &n);
+    if (out && cap > 0) {
+        size_t m = n < cap - 1 ? n : cap - 1;
+        if (m && o) mm_copy(out, (long)cap, o, (long)m);
+        out[m] = 0;
+    }
+    if (o) free(o);
+    return rc;
+}
+
+int main(void) {
+    char dir[256], bin[300], cmd[1024], out[8192];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-ht-%d-%ld", (int)getpid(), sy_wall_s())) return 2;
+    if (sy_mkdir(dir, 0755)) return 2;
+    if (cx_fmt(bin, sizeof bin, "%s/ht-bin", dir)) return 2;
+
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com -o '%s' tools/host-toolchain.cx 2>&1", bin)) return 2;
+    if (ht_run(cmd, out, sizeof out) != 0) {
+        printf("FAIL\tcheck-host-toolchain.compile\n%s\n", out);
+        cx_rmtree(dir);
+        return 1;
+    }
+
+    /* (1) Current repo state green under --strict */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --check --strict --root . --ledger build/host-toolchain.tsv 2>&1", bin)) return 2;
+    int rc = ht_run(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "findings=0\tmode=strict\tverdict=PASS"), "current-state-green");
+
+    /* Build tiny synthetic root for (2)-(5) */
+    char sroot[300], stools[320], sfile[360], sled[340];
+    if (cx_fmt(sroot, sizeof sroot, "%s/syn", dir) ||
+        cx_fmt(stools, sizeof stools, "%s/syn/tools", dir) ||
+        cx_fmt(sfile, sizeof sfile, "%s/syn/tools/sample.cx", dir) ||
+        cx_fmt(sled, sizeof sled, "%s/syn/ledger.tsv", dir)) return 2;
+    sy_mkdir(sroot, 0755); sy_mkdir(stools, 0755);
+    cx_write(sfile, "int f(void){ char *v[] = {\"cc\", \"-o\", \"a\", 0}; return 0; }\n", 61);
+
+    /* (2) Unregistered cc call -> red (R1_UNREGISTERED) */
+    const char *empty_led =
+        "# baseline_total=5 baseline_release=3\n"
+        "id\tsite\ttool\targv_class\tclass\tships\tidentity\texit_plan\tadded\n";
+    cx_write(sled, empty_led, strlen(empty_led));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --check --strict --root '%s' --ledger '%s' 2>&1", bin, sroot, sled)) return 2;
+    rc = ht_run(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "rule=R1_UNREGISTERED"), "unregistered-cc-call-red");
+
+    /* (3) Removed call with leftover row -> red (R2_STALE_ROW) */
+    const char *stale_led =
+        "# baseline_total=5 baseline_release=3\n"
+        "id\tsite\ttool\targv_class\tclass\tships\tidentity\texit_plan\tadded\n"
+        "ht-001\ttools/sample.cx:\"cc\"\tcc\targv0-literal\tdev\t-\tnone\t-\t2026-12-09\n"
+        "ht-002\ttools/deleted.cx:\"gcc\"\tgcc\targv0-literal\tdev\t-\tnone\t-\t2026-12-09\n";
+    cx_write(sled, stale_led, strlen(stale_led));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --check --strict --root '%s' --ledger '%s' 2>&1", bin, sroot, sled)) return 2;
+    rc = ht_run(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "rule=R2_STALE_ROW"), "removed-call-leftover-row-red");
+
+    /* (4) Release row with ships != '-' and identity=none -> red (R3_RELEASE_UNPINNED) */
+    const char *unpin_led =
+        "# baseline_total=5 baseline_release=3\n"
+        "id\tsite\ttool\targv_class\tclass\tships\tidentity\texit_plan\tadded\n"
+        "ht-001\ttools/sample.cx:\"cc\"\tcc\targv0-literal\trelease\ttapemode.so\tnone\tv0.3-plan\t2026-12-09\n";
+    cx_write(sled, unpin_led, strlen(unpin_led));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --check --strict --root '%s' --ledger '%s' 2>&1", bin, sroot, sled)) return 2;
+    rc = ht_run(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "rule=R3_RELEASE_UNPINNED"), "release-identity-none-red");
+
+    /* (5) Release count +1 above baseline (3 > 2) -> red (R3_RELEASE_OVER_BASELINE) */
+    const char *over_led =
+        "# baseline_total=5 baseline_release=2\n"
+        "id\tsite\ttool\targv_class\tclass\tships\tidentity\texit_plan\tadded\n"
+        "ht-001\ttools/sample.cx:\"cc\"\tcc\targv0-literal\trelease\ta.so\tpinned\tp1\t2026-12-09\n"
+        "ht-002\ttools/sample.cx:\"cc\"\tcc\targv0-literal\trelease\tb.so\tpinned\tp2\t2026-12-09\n"
+        "ht-003\ttools/sample.cx:\"cc\"\tcc\targv0-literal\trelease\tc.so\tpinned\tp3\t2026-12-09\n";
+    cx_write(sled, over_led, strlen(over_led));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --check --strict --root '%s' --ledger '%s' 2>&1", bin, sroot, sled)) return 2;
+    rc = ht_run(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "rule=R3_RELEASE_OVER_BASELINE"), "release-count-plus1-red");
+
+    /* (6) Variable ccpath invocation unregistered -> red (R1_UNREGISTERED) */
+    cx_write(sfile, "int f(const char *ccpath){ char *v[] = {bound, \"15\", ccpath, \"-O2\", 0}; return 0; }\n", 84);
+    cx_write(sled, empty_led, strlen(empty_led));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --check --strict --root '%s' --ledger '%s' 2>&1", bin, sroot, sled)) return 2;
+    rc = ht_run(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "rule=R1_UNREGISTERED") && strstr(out, "var-ccpath"), "var-ccpath-unregistered-red");
+
+    cx_rmtree(dir);
+    printf("check-host-toolchain failed=%d\n", failed);
+    if (!failed) printf("CHECK_HOST_TOOLCHAIN\n");
+    return failed ? 1 : 0;
+}

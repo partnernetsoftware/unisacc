@@ -1,0 +1,155 @@
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use cxlib.ckrun
+/* tools/check-storage-retain.cx -- unit tests for tools/storage-retain.cx (dry-run-only safe subset). */
+
+static int g_failed = 0;
+
+static void ck(int ok, const char *name) {
+    printf("%s\tcheck-storage-retain.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) g_failed++;
+}
+
+int main(void) {
+    char dir[256], cmd[1536], out[4096];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-storage-ret-%d", (int)getpid())) return 2;
+    cx_rmtree(dir);
+
+    /* Fake pgrep scripts for rc=0 (matched/inflight), rc=1 (no match/idle), rc=2 (error -> fail closed) */
+    cx_fmt(cmd, sizeof cmd,
+           "set -e; mkdir -p '%s/h/.local/share/unisacc/sweep-backups' '%s/r/.work/tmp' '%s/out_dir' '%s/bin'; "
+           "printf '#!/bin/sh\\nexit 0\\n' > '%s/bin/pg0'; chmod +x '%s/bin/pg0'; "
+           "printf '#!/bin/sh\\nexit 1\\n' > '%s/bin/pg1'; chmod +x '%s/bin/pg1'; "
+           "printf '#!/bin/sh\\nexit 2\\n' > '%s/bin/pg2'; chmod +x '%s/bin/pg2'; "
+           "printf 'old' > '%s/h/.local/share/unisacc/sweep-backups/old.bak'; "
+           "touch -d '10 days ago' '%s/h/.local/share/unisacc/sweep-backups/old.bak'; "
+           "printf 'new' > '%s/h/.local/share/unisacc/sweep-backups/new.bak'; "
+           "ln -s /etc/hosts '%s/h/.local/share/unisacc/sweep-backups/link.bak'; "
+           "printf 'outside' > '%s/out_dir/secret.bak'; touch -d '10 days ago' '%s/out_dir/secret.bak'; "
+           "mkdir -p '%s/h_sym/.local/share/unisacc'; ln -s '%s/out_dir' '%s/h_sym/.local/share/unisacc/sweep-backups'",
+           dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir, dir);
+    ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+
+    /* (1) --apply always refuses with rc 2 and deletes nothing */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --apply --home '%s/h' --root '%s/r' --pgrep-bin '%s/bin/pg1' 2>&1", dir, dir, dir);
+    int rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    char oldf[320];
+    cx_fmt(oldf, sizeof oldf, "%s/h/.local/share/unisacc/sweep-backups/old.bak", dir);
+    ck(rc == 2 && strstr(out, "--apply is refused") && sy_exists(oldf) == 1, "apply-always-refuses-rc2");
+
+    /* (2) --max-age-days non-positive-integer refused (abc, 0, -3) */
+    rc = ckk_sh_t("sr", "sh ./unisacc.com tools/storage-retain.cx -- --max-age-days abc 2>&1", out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "positive integer"), "max-age-days-abc-refuse");
+    rc = ckk_sh_t("sr", "sh ./unisacc.com tools/storage-retain.cx -- --max-age-days 0 2>&1", out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "positive integer"), "max-age-days-zero-refuse");
+    rc = ckk_sh_t("sr", "sh ./unisacc.com tools/storage-retain.cx -- --max-age-days -3 2>&1", out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "positive integer"), "max-age-days-neg-refuse");
+
+    /* (3) Empty HOME refused */
+    rc = ckk_sh_t("sr", "HOME= sh ./unisacc.com tools/storage-retain.cx -- --dry-run 2>&1", out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "HOME is empty"), "empty-home-refuse");
+
+    /* (4) pgrep rc=1 (idle): chain_inflight=0, proof carries inflight=0, symlink reported unproven, nothing deleted */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --home '%s/h' --root '%s/r' --max-age-days 7 --pgrep-bin '%s/bin/pg1' 2>/dev/null", dir, dir, dir);
+    rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 0 && strstr(out, "proof=age>=7d,regular,inflight=0") &&
+       strstr(out, "STORAGE_UNPROVEN\tarea=sweep-backups") && strstr(out, "reason=symlink") &&
+       !strstr(out, "STORAGE_REFUSE_AREA") &&
+       strstr(out, "STORAGE_RETAIN_SUMMARY\tmode=dry-run\tchain_inflight=0\treclaimable=1\tunproven=1\tdeleted=0") &&
+       sy_exists(oldf) == 1,
+       "pgrep-rc1-idle-proof-inflight0");
+
+    /* (5) pgrep rc=0 (chain in flight): chain_inflight=1, unitobj+e3cache refused, proof carries inflight=1 */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --home '%s/h' --root '%s/r' --max-age-days 7 --pgrep-bin '%s/bin/pg0' 2>/dev/null", dir, dir, dir);
+    rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 0 && strstr(out, "STORAGE_REFUSE_AREA\tarea=unitobj\treason=chain-in-flight") &&
+       strstr(out, "STORAGE_REFUSE_AREA\tarea=e3cache\treason=chain-in-flight") &&
+       strstr(out, "proof=age>=7d,regular,inflight=1") &&
+       strstr(out, "chain_inflight=1"),
+       "pgrep-rc0-inflight-refuses-areas-and-proof-inflight1");
+
+    /* (6) pgrep rc=2 (error): fail closed as chain_inflight=1 */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --home '%s/h' --root '%s/r' --max-age-days 7 --pgrep-bin '%s/bin/pg2' 2>/dev/null", dir, dir, dir);
+    rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 0 && strstr(out, "chain_inflight=1") && strstr(out, "STORAGE_REFUSE_AREA\tarea=unitobj"),
+       "pgrep-rc2-error-fails-closed-inflight1");
+
+    /* (7) Symlink area root is NOT followed (emits root-symlink, does not list outside secret.bak) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --home '%s/h_sym' --root '%s/r' --max-age-days 7 --pgrep-bin '%s/bin/pg1' 2>/dev/null", dir, dir, dir);
+    rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 0 && strstr(out, "reason=root-symlink") && !strstr(out, "secret.bak") &&
+       strstr(out, "reclaimable=0\tunproven=1\tdeleted=0"),
+       "symlink-area-root-not-followed");
+
+    /* (8)-(13) Reaper mode (--reap-root + --apply):
+     *   - live pid kept
+     *   - PID reuse (live pid with wrong starttime=1) judged dead and deleted
+     *   - unmarked tree report-only (kept)
+     *   - chain in flight refuses (kept, rc=2)
+     *   - symlink inside dead tree pointing to outside target leaves target intact
+     *   - cross-device (--expect-dev 0) refused (kept, rc=2) */
+    cx_fmt(cmd, sizeof cmd,
+           "set -e; mkdir -p '%s/reap/live_t' '%s/reap/reuse_t' '%s/reap/unmarked_t' '%s/reap/sym_t' '%s/outside_target'; "
+           "printf 'keep-me\\n' > '%s/outside_target/important.txt'; "
+           "ST=$(awk '{print $(NF-30)}' /proc/$$/stat 2>/dev/null || cut -d')' -f2 /proc/self/stat | awk '{print $20}'); "
+           "printf 'pid=%d\\npgid=%d\\nstarttime=%%s\\nttl_s=3600\\nowner=test\\n' \"$ST\" > '%s/reap/live_t/.cx-scratch'; "
+           "printf 'pid=%d\\npgid=%d\\nstarttime=1\\nttl_s=3600\\nowner=test\\n' > '%s/reap/reuse_t/.cx-scratch'; "
+           "printf 'pid=99999999\\npgid=99999999\\nstarttime=1\\nttl_s=3600\\nowner=test\\n' > '%s/reap/sym_t/.cx-scratch'; "
+           "ln -s '%s/outside_target' '%s/reap/sym_t/link_to_repo'",
+           dir, dir, dir, dir, dir, dir, (int)getpid(), (int)getpid(), dir, (int)getpid(), (int)getpid(), dir, dir, dir, dir);
+    ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    /* Fix live_t starttime using our own /proc/self/stat reliably in C */
+    {
+        size_t sn = 0; char *sb = cx_read("/proc/self/stat", &sn);
+        if (sb) {
+            const char *rp = strrchr(sb, ')');
+            if (rp && rp[1] == ' ') {
+                const char *cur = rp + 2; int f = 3;
+                while (*cur && f < 22) { while (*cur && *cur != ' ') cur++; while (*cur == ' ') cur++; f++; }
+                long long my_st = atoll(cur);
+                char lp[320], lb[256];
+                cx_fmt(lp, sizeof lp, "%s/reap/live_t/.cx-scratch", dir);
+                cx_fmt(lb, sizeof lb, "pid=%d\npgid=%d\nstarttime=%lld\nttl_s=3600\nowner=test\n", (int)getpid(), (int)getpid(), my_st);
+                cx_write(lp, lb, strlen(lb));
+            }
+            free(sb);
+        }
+    }
+
+    /* (8) --apply with --reap-root also refuses with rc=2 (dry-run-only safe subset) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --apply --reap-root '%s/reap' --pgrep-bin '%s/bin/pg1' 2>&1", dir, dir);
+    rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    char d_live[320], d_reuse[320], d_unm[320], d_sym[320], f_out[320];
+    cx_fmt(d_live, sizeof d_live, "%s/reap/live_t", dir);
+    cx_fmt(d_reuse, sizeof d_reuse, "%s/reap/reuse_t", dir);
+    cx_fmt(d_unm, sizeof d_unm, "%s/reap/unmarked_t", dir);
+    cx_fmt(d_sym, sizeof d_sym, "%s/reap/sym_t", dir);
+    cx_fmt(f_out, sizeof f_out, "%s/outside_target/important.txt", dir);
+    ck(rc == 2 && strstr(out, "--apply is refused") && sy_exists(d_reuse) == 1 && sy_exists(d_sym) == 1, "reap-apply-refused-rc2");
+
+    /* (9) Chain in flight refuses reaping (rc=2, nothing deleted) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --reap-root '%s/reap' --pgrep-bin '%s/bin/pg0' 2>/dev/null", dir, dir);
+    rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "STORAGE_REFUSE_REAP") && strstr(out, "reason=chain-in-flight") &&
+       sy_exists(d_reuse) == 1 && sy_exists(d_sym) == 1, "reap-inflight-refuses");
+
+    /* (10) Cross-device (--expect-dev 0) refused (rc=2, nothing deleted) */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --reap-root '%s/reap' --expect-dev 0 --pgrep-bin '%s/bin/pg1' 2>/dev/null", dir, dir);
+    rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 2 && strstr(out, "reason=cross-device") && sy_exists(d_reuse) == 1, "reap-cross-device-refused");
+
+    /* (11)-(14) Idle read-only --reap-root: classifies live_t, reuse_t, unmarked_t, sym_t; deletes nothing */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-retain.cx -- --reap-root '%s/reap' --pgrep-bin '%s/bin/pg1' 2>/dev/null", dir, dir);
+    rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 0 && strstr(out, "STORAGE_KEEP") && strstr(out, "reason=live-pid") && sy_exists(d_live) == 1, "reap-live-pid-kept");
+    ck(strstr(out, "proof=pid-reused,inflight=0") && sy_exists(d_reuse) == 1, "reap-pid-reuse-reported-dry");
+    ck(strstr(out, "reason=unmarked-report-only") && sy_exists(d_unm) == 1, "reap-unmarked-report-only");
+    ck(strstr(out, "deleted=0") && sy_exists(d_sym) == 1 && sy_exists(f_out) == 1, "reap-dry-deletes-nothing");
+
+    cx_rmtree(dir);
+    printf("check-storage-retain failed=%d\n", g_failed);
+    if (!g_failed) printf("CHECK_STORAGE_RETAIN\n");
+    return g_failed ? 1 : 0;
+}

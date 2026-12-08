@@ -1,0 +1,187 @@
+#pragma cx use sys.fs
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/scratch.cx -- scratch directory lifecycle safe subset (make + read-only report; no shell, delete disabled).
+ *   make   --kind K --ttl-s N [--owner O] [--repo R] [--root DIR]
+ *   report --root DIR [--now EPOCH]
+ *   rm     ... -> REFUSE (delete disabled pending gatekeeper review)
+ * Marker: <dir>/.cx-scratch (marker=scratch-v1, kind, pid, pgid, starttime, created_s, ttl_s, owner, repo).
+ * Check: tools/check-scratch.cx. */
+
+static long sc_atol(const char *s) {
+    long v = 0;
+    if (!s) return 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    return v;
+}
+
+static int sc_proc_starttime(int pid, long *out_st) {
+    *out_st = 0;
+    if (pid <= 0) return -1;
+    char p[64];
+    if (cx_fmt(p, sizeof p, "/proc/%d/stat", pid)) return -1;
+    size_t n = 0;
+    char *b = cx_read(p, &n);
+    if (!b) return -1;
+    char *rp = strrchr(b, ')');
+    if (!rp) { free(b); return -1; }
+    char *q = rp + 1;
+    int field = 2;
+    while (*q && field < 22) {
+        while (*q == ' ') q++;
+        if (!*q) break;
+        field++;
+        if (field == 22) {
+            *out_st = sc_atol(q);
+            free(b);
+            return 0;
+        }
+        while (*q && *q != ' ') q++;
+    }
+    free(b);
+    return -1;
+}
+
+static int sc_in_allowed_root(const char *p) {
+    if (!p || p[0] != '/') return 0;
+    if (strstr(p, "//") || strstr(p, "/..") || strstr(p, "../") || !strcmp(p, "/tmp/.") || strstr(p, "/./")) return 0;
+    size_t pl = strlen(p);
+    if (pl >= 2 && p[pl - 2] == '/' && p[pl - 1] == '.') return 0;
+    if (!strncmp(p, "/tmp/", 5) && p[5] != 0) return 1;
+    const char *home = getenv("HOME");
+    if (home && home[0] == '/') {
+        char pref[512];
+        if (!cx_fmt(pref, sizeof pref, "%s/.cache/unisacc/scratch/", home)) {
+            size_t hl = strlen(pref);
+            if (!strncmp(p, pref, hl) && p[hl] != 0) return 1;
+        }
+    }
+    return 0;
+}
+
+static int sc_meta_get(const char *buf, const char *key, char *val, size_t cap) {
+    size_t kl = strlen(key);
+    const char *p = buf;
+    while (p && *p) {
+        const char *e = strchr(p, '\n');
+        size_t len = e ? (size_t)(e - p) : strlen(p);
+        if (len > kl + 1 && !strncmp(p, key, kl) && p[kl] == '=') {
+            size_t vl = len - kl - 1;
+            if (vl >= cap) vl = cap - 1;
+            if (vl > 0) mm_copy(val, (long)cap, p + kl + 1, (long)vl);
+            val[vl] = 0;
+            return 0;
+        }
+        p = e ? e + 1 : 0;
+    }
+    if (cap) val[0] = 0;
+    return -1;
+}
+
+static int cmd_make(int argc, char **argv) {
+    const char *kind = "scratch", *owner = "agent", *repo = "-", *root = "/tmp";
+    long ttl_s = 3600;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--kind") && i + 1 < argc) kind = argv[++i];
+        else if (!strcmp(argv[i], "--ttl-s") && i + 1 < argc) ttl_s = sc_atol(argv[++i]);
+        else if (!strcmp(argv[i], "--owner") && i + 1 < argc) owner = argv[++i];
+        else if (!strcmp(argv[i], "--repo") && i + 1 < argc) repo = argv[++i];
+        else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else { fprintf(stderr, "REFUSE scratch: unknown arg %s\n", argv[i]); return 2; }
+    }
+    /* Record caller pid (getppid) when available so live-pid reflects the owning process, not the short-lived CLI. */
+    int pid = (int)getppid();
+    if (pid <= 1) pid = (int)getpid();
+    long now_s = sy_wall_s(), st_t = 0;
+    sc_proc_starttime(pid, &st_t);
+    char dir[1024], mf[1100], body[2048];
+    if (cx_fmt(dir, sizeof dir, "%s/cx-scratch-%s-%d-%ld", root, kind, (int)getpid(), now_s)) return 2;
+    if (!sc_in_allowed_root(dir)) {
+        fprintf(stderr, "REFUSE scratch: root outside allowlist or invalid path: %s\n", dir);
+        return 2;
+    }
+    if (sy_mkdir(dir, 0700)) {
+        fprintf(stderr, "REFUSE scratch: cannot mkdir %s\n", dir);
+        return 2;
+    }
+    if (cx_fmt(mf, sizeof mf, "%s/.cx-scratch", dir) ||
+        cx_fmt(body, sizeof body,
+            "marker=scratch-v1\nkind=%s\npid=%d\npgid=%d\nstarttime=%ld\ncreated_s=%ld\nttl_s=%ld\nowner=%s\nrepo=%s\n",
+            kind, pid, (int)getpgrp(), st_t, now_s, ttl_s, owner, repo) ||
+        cx_write(mf, body, strlen(body))) {
+        rmdir(dir);
+        return 2;
+    }
+    printf("SCRATCH_MAKE\tpath=%s\tkind=%s\tpid=%d\tstarttime=%ld\tcreated_s=%ld\tttl_s=%ld\n",
+        dir, kind, pid, st_t, now_s, ttl_s);
+    return 0;
+}
+
+static int cmd_report(int argc, char **argv) {
+    const char *root = "/tmp";
+    long now_s = sy_wall_s();
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (!strcmp(argv[i], "--now") && i + 1 < argc) now_s = sc_atol(argv[++i]);
+        else { fprintf(stderr, "REFUSE scratch: unknown arg %s\n", argv[i]); return 2; }
+    }
+    DIR *dp = opendir(root);
+    if (!dp) {
+        fprintf(stderr, "REFUSE scratch-report: cannot open dir %s\n", root);
+        return 2;
+    }
+    int marked = 0, ownerless = 0, expired = 0, live = 0, seen = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != 0 && seen < 200) {
+        const char *name = de->d_name;
+        if (!name[0] || !strcmp(name, ".") || !strcmp(name, "..")) continue;
+        char sub[1024], mf[1100];
+        sy_stat_t st, mst;
+        if (cx_fmt(sub, sizeof sub, "%s/%s", root, name)) continue;
+        if (sy_lstat(sub, &st) || st.kind != 'd') continue;
+        seen++;
+        if (!cx_fmt(mf, sizeof mf, "%s/.cx-scratch", sub) && !sy_lstat(mf, &mst) && mst.kind == 'f') {
+            size_t mn = 0; char *mb = cx_read(mf, &mn);
+            char mk[64], kd[64], pid_s[32], st_s[32], cr_s[32], ttl_s[32];
+            if (mb && !sc_meta_get(mb, "marker", mk, sizeof mk) && !strcmp(mk, "scratch-v1") &&
+                !sc_meta_get(mb, "kind", kd, sizeof kd) &&
+                !sc_meta_get(mb, "pid", pid_s, sizeof pid_s) &&
+                !sc_meta_get(mb, "starttime", st_s, sizeof st_s) &&
+                !sc_meta_get(mb, "created_s", cr_s, sizeof cr_s) &&
+                !sc_meta_get(mb, "ttl_s", ttl_s, sizeof ttl_s)) {
+                marked++;
+                int mpid = (int)sc_atol(pid_s);
+                long mstart = sc_atol(st_s), mcr = sc_atol(cr_s), mttl = sc_atol(ttl_s), cur_st = 0;
+                int is_live = (sc_proc_starttime(mpid, &cur_st) == 0 && cur_st == mstart);
+                const char *state = is_live ? "LIVE" : (now_s > mcr + mttl ? "EXPIRED" : "ACTIVE_TTL");
+                if (is_live) live++;
+                else if (now_s > mcr + mttl) expired++;
+                printf("SCRATCH_ROW\tkind=%s\tstate=%s\tpath=%s\tpid=%d\tcreated_s=%ld\tttl_s=%ld\n",
+                    kd, state, sub, mpid, mcr, mttl);
+            } else {
+                ownerless++;
+                printf("SCRATCH_OWNERLESS\tpath=%s\n", sub);
+            }
+            if (mb) free(mb);
+        } else {
+            ownerless++;
+            printf("SCRATCH_OWNERLESS\tpath=%s\n", sub);
+        }
+    }
+    closedir(dp);
+    printf("SCRATCH_REPORT\tmarked=%d\townerless=%d\texpired=%d\tlive=%d\n", marked, ownerless, expired, live);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: scratch make|report ...\n"); return 2; }
+    if (!strcmp(argv[1], "make")) return cmd_make(argc, argv);
+    if (!strcmp(argv[1], "report")) return cmd_report(argc, argv);
+    if (!strcmp(argv[1], "rm")) {
+        fprintf(stderr, "REFUSE scratch: delete is disabled in safe subset (pending gatekeeper review)\n");
+        return 2;
+    }
+    fprintf(stderr, "REFUSE scratch: unknown subcommand %s\n", argv[1]);
+    return 2;
+}

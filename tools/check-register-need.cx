@@ -105,6 +105,84 @@ int main(void) {
     rc = sh_in_fx(script); (void)rc;
     ok(has("NEED\tabsent\ttools/nothere.cx"), "absent path is reported, not passed");
 
+    /* --id/--marker/--coverage marks missing batch fixable, -uall lists untracked shard, and drift set includes links,batch-domains */
+    (void)cx_fmt(script, sizeof script,
+        "mkdir -p tests/manifests && printf 'batch\\ttools-compile-248\\n' > tests/manifests/tools-compile-248.tsv && "
+        "printf 'int bar(void){return 0;}\\n' > tools/check-bar.cx && "
+        "printf '/* fake derive */\\n' > tools/derive.cx && "
+        "printf '#!/bin/sh\\ncase \"$*\" in *links*batch-domains*) printf \"DERIVE\\\\tlinks\\\\tDRIFT\\\\nDERIVE\\\\tbatch-domains\\\\tDRIFT\\\\n\";; esac\\n' > unisacc.com && chmod +x unisacc.com && "
+        "cp '%s/tools/bound.c' tools/bound.c && "
+        NEED("--id mytool --marker CHECK_MYTOOL --coverage \"my cov\" tools/check-bar.cx") SHOW, root, regbin);
+    rc = sh_in_fx(script); (void)rc;
+    ok(has("NEED\tbatch\ttools/check-bar.cx") && has("NEED_SUMMARY\tmissing=4\tfixable=4"),
+       "id+marker+coverage marks missing batch as fixable");
+    ok(has("NEED_PATHS\t") && has("tests/manifests/tools-compile-248.tsv"),
+       "uall expands untracked manifest inside untracked tests/manifests dir");
+    ok(has("NEED\tderive\tlinks,batch-domains"),
+       "drift set includes links and batch-domains");
+    ok(!has("NEED_KEYED\t"), "read-only --need without --fix does not emit NEED_KEYED");
+
+    /* Round 2 (a): multiple check-*.cx with single --id refused with rc=2 */
+    (void)cx_fmt(script, sizeof script,
+        NEED("--id dupid --marker M --coverage c tools/check-foo.cx tools/check-bar.cx") SHOW, regbin);
+    rc = sh_in_fx(script); (void)rc;
+    ok(has("REFUSE\tmulti-check-single-id") && has("RC=2"), "multi-check-single-id refused rc=2");
+
+    /* Round 2 (b): real --fix --id with foreign rows in batches+coverage and pre-existing foreign shard:
+     * writes batch/manifest, emits NEED_RUN + NEED_KEYED (sources+batches+actual coverage key from manifest),
+     * excludes pre-existing foreign shard, preserves foreign rows byte-for-byte. */
+    (void)cx_fmt(script, sizeof script,
+        "printf 'foreign-row\\tIMPLEMENTED\\tinterfaces\\ttools/check-other.cx\\tSOURCE\\n' >> tests/batches.tsv && "
+        "printf 'id\\tdomain\\tstate\\tdesc\\tfiles\\nforeign.cov\\tinterfaces\\tIMPLEMENTED\\tkeep\\tx\\n' > tests/coverage.tsv && "
+        "printf 'tools/check-bar.cx\\tregular\\n' >> tests/tools-compile-sources.tsv && "
+        "rm -f tools/derive.cx && "
+        "printf '#!/bin/sh\\nif [ \"$1\" = tools/register.cx ]; then printf \"batch\\\\tmytool\\\\n\" > tests/manifests/mytool.tsv; printf \"coverage\\\\tcustom.mytool\\\\tinterfaces\\\\n\" >> tests/manifests/mytool.tsv; printf \"mytool\\\\tIMPLEMENTED\\\\tinterfaces\\\\ttools/check-bar.cx\\\\tSOURCE\\\\n\" >> tests/batches.tsv; exit 0; fi\\nexit 0\\n' > unisacc.com && chmod +x unisacc.com && "
+        "%s --need --fix --id mytool --marker CHECK_MYTOOL --coverage \"my cov\" tools/check-bar.cx > need.out 2>&1; echo RC=$? >> need.out; " SHOW, regbin);
+    rc = sh_in_fx(script); (void)rc;
+    ok(has("FIX\tbatch\ttools/check-bar.cx\tid=mytool\trc=0") && has("RC=0"), "real --fix --id runs inner batch register");
+    ok(has("NEED_RUN\tsh ./unisacc.com tests/run-batch.cx -- mytool"), "emits NEED_RUN for --no-run batch");
+    ok(has("NEED_KEYED\ttests/tools-compile-sources.tsv\ttools/check-bar.cx"), "NEED_KEYED covers tools-compile-sources.tsv");
+    ok(has("NEED_KEYED\ttests/batches.tsv\tmytool\n") && !has("NEED_KEYED\ttests/batches.tsv\tmytool,tools-compile-248") && !has("tools-compile-248\n"), "NEED_KEYED batches excludes pre-existing foreign shard");
+    ok(has("NEED_KEYED\ttests/coverage.tsv\tcustom.mytool"), "NEED_KEYED coverage reads actual key from manifest");
+    rc = sh_in_fx("grep -q '^foreign-row\t' tests/batches.tsv && grep -q '^foreign.cov\t' tests/coverage.tsv && echo FOREIGN_OK");
+    ok(rc == 0 && has("FOREIGN_OK"), "foreign rows in batches and coverage preserved");
+
+    /* Round 2 (b2): rerun --need --fix after batch already exists still emits NEED_RUN */
+    (void)cx_fmt(script, sizeof script,
+        "%s --need --fix --id mytool --marker CHECK_MYTOOL --coverage \"my cov\" tools/check-bar.cx > need.out 2>&1; echo RC=$? >> need.out; " SHOW, regbin);
+    rc = sh_in_fx(script); (void)rc;
+    ok(has("RC=0") && has("NEED_RUN\tsh ./unisacc.com tests/run-batch.cx -- mytool"), "rerun --fix after repair still emits NEED_RUN");
+
+    /* Round 2 (c): partial failure (sources succeeds, batch fails) -> overall nonzero, FIX_PARTIAL with undo, NO NEED_KEYED */
+    (void)cx_fmt(script, sizeof script,
+        "printf 'int baz(void){return 0;}\\n' > tools/check-baz.cx && "
+        "printf '#!/bin/sh\\nif [ \"$3\" = --tool ]; then printf \"tools/check-baz.cx\\\\tregular\\\\n\" >> tests/tools-compile-sources.tsv; exit 0; fi\\nexit 1\\n' > unisacc.com && chmod +x unisacc.com && "
+        "%s --need --fix --id badid --marker CHECK_BAD --coverage \"c\" tools/check-baz.cx > need.out 2>&1; echo RC=$? >> need.out; " SHOW, regbin);
+    rc = sh_in_fx(script); (void)rc;
+    ok(has("FIX\tbatch\ttools/check-baz.cx\tid=badid\trc=1") && has("RC=1") && !has("NEED_KEYED\t") && has("FIX_PARTIAL\twrote_sources=1\twrote_batch=0\tundo="),
+       "partial failure returns nonzero, prints FIX_PARTIAL undo, and suppresses NEED_KEYED");
+
+    /* Round 2 (d): run REAL inner register.cx (not shell stub) via --need --fix --id in private repo */
+    (void)cx_fmt(script, sizeof script,
+        "mkdir -p real/tools real/tests/manifests real/build && cd real && "
+        "ln -snf '%s/unisacc.com' unisacc.com && ln -snf '%s/cx' cx && ln -snf '%s/ext' ext && ln -snf '%s/cxroot.tsv' cxroot.tsv && "
+        "ln -snf '%s/tools/cxlib' tools/cxlib && ln -snf '%s/tools/register.cx' tools/register.cx && "
+        "ln -snf '%s/tools/metadata-schema.cx' tools/metadata-schema.cx && ln -snf '%s/tools/batch-packages-gen.cx' tools/batch-packages-gen.cx && ln -snf '%s/tools/sys' tools/sys && "
+        "ln -snf '%s/tools/text' tools/text && ln -snf '%s/tools/mem' tools/mem && "
+        "ln -snf '%s/tools/bound' tools/bound && ln -snf '%s/tools/bound.c' tools/bound.c && "
+        "cp '%s/build/limits.tsv' build/limits.tsv && ln -snf '%s/tests/cases' tests/cases && for f in '%s'/tests/*.cx; do ln -snf \"$f\" tests/; done && "
+        "head -n 1 '%s/tests/batches.tsv' > tests/batches.tsv && head -n 1 '%s/tests/coverage.tsv' > tests/coverage.tsv && "
+        "printf 'tools/bound\\tregular\\n' > tests/tools-compile-sources.tsv && "
+        "git init -q . && git -c user.name=t -c user.email=t@t add -A && git -c user.name=t -c user.email=t@t commit -q -m base && "
+        "printf 'int real_ok(void){return 0;}\\n' > tools/check-realone.cx && "
+        "printf 'tools/check-realone.cx\\tregular\\n' >> tests/tools-compile-sources.tsv && "
+        "%s --need --fix --id realone --marker CHECK_REALONE --coverage \"real inner register\" tools/check-realone.cx > need.out 2>&1; echo RC=$? >> need.out; " SHOW,
+        root, root, root, root, root, root, root, root, root, root, root, root, root, root, root, root, root, root, regbin);
+    rc = sh_in_fx(script); (void)rc;
+    ok(has("FIX\tbatch\ttools/check-realone.cx\tid=realone\trc=0") && has("RC=0") &&
+       has("NEED_KEYED\ttests/batches.tsv\trealone") && has("NEED_KEYED\ttests/coverage.tsv\tinterfaces.realone"),
+       "real inner register.cx writes batch, coverage, manifest and emits NEED_KEYED");
+
     (void)sy_remove_all(fx);
     printf("CHECK_REGISTER_NEED\tchecks=%d\tfailed=%d\n", ck_assertions(), ck_failures());
     return ck_failures() ? 1 : 0;

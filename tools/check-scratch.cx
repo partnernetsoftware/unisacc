@@ -1,0 +1,80 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/check-scratch.cx -- safe-subset fixtures for tools/scratch.cx (make + read-only report + rm refused). */
+
+static int failed = 0;
+static void ck(int ok, const char *name) {
+    if (ok) printf("PASS\tcheck-scratch.%s\n", name);
+    else { printf("FAIL\tcheck-scratch.%s\n", name); failed++; }
+}
+
+static int sc_exec(const char *cmd, char *out, size_t cap) {
+    char *av[4];
+    av[0] = (char *)"sh";
+    av[1] = (char *)"-c";
+    av[2] = (char *)cmd;
+    av[3] = 0;
+    char *o = 0;
+    size_t n = 0;
+    int rc = cx_runv_timeout(av, 30, &o, &n);
+    if (out && cap > 0) {
+        out[0] = 0;
+        if (o && n > 0) {
+            size_t m = n >= cap ? cap - 1 : n;
+            mm_copy(out, (long)cap, o, (long)m);
+            out[m] = 0;
+        }
+    }
+    if (o) free(o);
+    return rc;
+}
+
+int main(void) {
+    char dir[256], bin[300], cmd[2048], out[8192];
+    long now_s = sy_wall_s();
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-scratch-%d-%ld", (int)getpid(), now_s)) return 2;
+    if (sy_mkdir(dir, 0755)) return 2;
+    if (cx_fmt(bin, sizeof bin, "%s/scratch-bin", dir)) return 2;
+
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com -o '%s' tools/scratch.cx 2>&1", bin)) return 2;
+    if (sc_exec(cmd, out, sizeof out) != 0) {
+        printf("FAIL\tcheck-scratch.compile\n%s\n", out);
+        cx_rmtree(dir);
+        return 1;
+    }
+
+    /* (1) make creates dir + .cx-scratch marker */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --kind probe --ttl-s 60 --root '%s' 2>&1", bin, dir)) return 2;
+    int rc = sc_exec(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "SCRATCH_MAKE\t") && strstr(out, "kind=probe\t"), "make-creates-marker");
+
+    /* (2) make refuses invalid roots (/var, /tmp/., /tmp//x, /tmp/a/../b) */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --kind bad --root /var 2>&1", bin)) return 2;
+    int r1 = sc_exec(cmd, out, sizeof out);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --kind bad --root /tmp/. 2>&1", bin)) return 2;
+    int r2 = sc_exec(cmd, out, sizeof out);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --kind bad --root /tmp//x 2>&1", bin)) return 2;
+    int r3 = sc_exec(cmd, out, sizeof out);
+    ck(r1 == 2 && r2 == 2 && r3 == 2, "make-refuses-bad-roots");
+
+    /* (3) report classifies marked + ownerless via native opendir (no shell), changes nothing */
+    char udir[300];
+    if (cx_fmt(udir, sizeof udir, "%s/ownerless-dir", dir)) return 2;
+    sy_mkdir(udir, 0755);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' report --root '%s' --now %ld 2>&1", bin, dir, now_s)) return 2;
+    rc = sc_exec(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "SCRATCH_REPORT\tmarked=1\townerless=1\t") && sy_exists(udir) == 1, "report-readonly-native-dir");
+
+    /* (4) rm entry refuses in safe subset */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' rm --path '%s' 2>&1", bin, udir)) return 2;
+    rc = sc_exec(cmd, out, sizeof out);
+    ck(rc == 2 && strstr(out, "REFUSE scratch: delete is disabled") && sy_exists(udir) == 1, "rm-refused-in-safe-subset");
+
+    cx_rmtree(dir);
+    printf("check-scratch failed=%d\n", failed);
+    if (!failed) printf("CHECK_SCRATCH\n");
+    return failed ? 1 : 0;
+}

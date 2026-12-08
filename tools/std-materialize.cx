@@ -98,9 +98,13 @@ static int field(const char *line, long ln, int idx, char *out, int cap);
 
 /* CACHE/<commit>/<up> holds exactly the manifest-listed leaves after this, or returns nonzero.
  * Only listed paths are archived so the cached package has the same inventory as the manifest. */
+static long read_link_text(const char *fp, char *tg, size_t cap);
+
 static int ensure_tree(const char *commit, const char *pkg, const char *up, char *why, int wcap) {
     char dst[2400], cdir[2300], parent[2400], tmp[2400], tar[2600], spec[128], mf[2400];
     static char paths[128][300];
+    static char is_link[128];
+    static char want_sha[128][80];
     char *av[160];
     int np = 0;
     if (cx_fmt(cdir, sizeof cdir, "%s/%s", g_cache, commit) || cx_fmt(dst, sizeof dst, "%s/%s", cdir, up)) return -1;
@@ -114,10 +118,14 @@ static int ensure_tree(const char *commit, const char *pkg, const char *up, char
         while (i <= n) {
             if (i == n || b[i] == '\n') {
                 long ln = i - ls;
-                char rel[260];
+                char rel[260], mcol[16], scol[80];
                 if (ln > 0 && row++ > 0) {
                     if (np >= 128 || field((const char *)b + ls, ln, 0, rel, sizeof rel) ||
+                        field((const char *)b + ls, ln, 2, mcol, sizeof mcol) ||
+                        field((const char *)b + ls, ln, 3, scol, sizeof scol) ||
                         cx_fmt(paths[np], sizeof paths[np], "%s/%s", up, rel)) { mm_free(b); cx_fmt(why, wcap, "manifest-row:%s", mf); return -1; }
+                    is_link[np] = tx_eqz(mcol, "120000") ? 1 : 0;
+                    cx_fmt(want_sha[np], sizeof want_sha[np], "%s", scol);
                     np++;
                 }
                 ls = i + 1;
@@ -148,6 +156,45 @@ static int ensure_tree(const char *commit, const char *pkg, const char *up, char
         sy_unlink(tar);
         if (rc) { sy_remove_all(tmp); cx_fmt(why, wcap, "tar-extract:%s", tar); return -1; }
     }
+    /* For every mode 120000 manifest row, verify what tar left on disk against manifest sha;
+     * if missing, 0-byte stub, reparse point, or wrong bytes, recover via git show (refuse if dir). */
+    for (int k = 0; k < np; k++) {
+        if (!is_link[k]) continue;
+        char fp[2800], tg[1024], fh[65];
+        if (cx_fmt(fp, sizeof fp, "%s/%s", tmp, paths[k])) continue;
+        long rl = read_link_text(fp, tg, sizeof tg);
+        int match = (rl > 0 && sy_sha256_hex(tg, rl, fh) == 0 && tx_eqz(fh, want_sha[k]));
+        if (match) continue;
+        sy_stat_t st;
+        int lrc = sy_lstat(fp, &st);
+        long raw_rl = sy_readlink(fp, tg, sizeof tg);
+        char kind = (lrc == 0) ? (char)st.kind : '?';
+        long sz = (lrc == 0) ? (long)st.size : -1;
+        printf("STD_MAT_RECOVER\tpath=%s\tkind=%c\tsize=%ld\treadlink_rc=%ld\n", paths[k], kind, sz, raw_rl);
+        if (lrc == 0 && st.kind == 'd') {
+            sy_remove_all(tmp);
+            cx_fmt(why, wcap, "link-is-dir:%s", paths[k]);
+            return -1;
+        }
+        if (lrc == 0) (void)sy_unlink(fp);
+        char spec2[600], recf[2820];
+        if (cx_fmt(spec2, sizeof spec2, "%s:%s", commit, paths[k]) ||
+            cx_fmt(recf, sizeof recf, "%s.rec", fp)) continue;
+        char *gv[] = {"sh", "-c", "git -c core.autocrlf=false --no-replace-objects -C \"$1\" show \"$2\" > \"$3\"",
+                      "sh", g_pkgs, spec2, recf, 0};
+        if (run_quiet(gv) == 0) {
+            unsigned char *rb = 0; int64_t rn = 0;
+            if (sy_read_file(recf, &rb, &rn, (int64_t)sizeof tg - 1) == 0) {
+                if (rn > 0 && rn < (int64_t)sizeof tg) {
+                    mm_copy(tg, sizeof tg, rb, (size_t)rn);
+                    tg[rn] = 0;
+                    if (sy_symlink(tg, fp) != 0) (void)sy_write_atomic(fp, tg, (long)rn, 0644);
+                }
+                mm_free(rb);
+            }
+        }
+        (void)sy_unlink(recf);
+    }
     {
         char from[2600];
         if (cx_fmt(from, sizeof from, "%s/%s", tmp, up)) return -1;
@@ -171,6 +218,24 @@ static int field(const char *line, long ln, int idx, char *out, int cap) {
             c++; st = k + 1;
         }
         k++;
+    }
+    return -1;
+}
+
+/* Read symlink target text: prefer OS readlink; fall back to plain link-text file
+ * (Windows tar / core.symlinks=false). Always verified against manifest sha256. */
+static long read_link_text(const char *fp, char *tg, size_t cap) {
+    long k = sy_readlink(fp, tg, cap);
+    if (k > 0) return k;
+    unsigned char *fb = 0;
+    int64_t fn = 0;
+    if (sy_read_file(fp, &fb, &fn, (int64_t)cap) == 0) {
+        if (fn > 0 && (size_t)fn <= cap) {
+            mm_copy(tg, cap, fb, (size_t)fn);
+            mm_free(fb);
+            return (long)fn;
+        }
+        mm_free(fb);
     }
     return -1;
 }
@@ -201,16 +266,9 @@ static int verify_pkg(const char *pkg, const char *dir, const char *want_manifes
                 if (cx_fmt(fp, sizeof fp, "%s/%s", dir, up)) { mm_free(b); return refuse("path", pkg, up); }
                 if (tx_eqz(mode, "120000")) {   /* symlink row: digest of the link target text */
                     char tg[1024];
-                    long k = sy_readlink(fp, tg, sizeof tg);
-                    if (k == -38) {
-                        printf("STD_MAT_LINK\tmode=copied-link\tpackage=%s\tpath=%s\n", pkg, up);
-                        hr = 0;
-                        if (cx_fmt(fh, sizeof fh, "%s", sh)) { mm_free(b); return refuse("path", pkg, up); }
-                    } else if (k <= 0) {
-                        mm_free(b); return refuse("link-missing", pkg, fp);
-                    } else {
-                        hr = sy_sha256_hex(tg, k, fh);
-                    }
+                    long k = read_link_text(fp, tg, sizeof tg);
+                    if (k <= 0) { mm_free(b); return refuse("link-missing", pkg, fp); }
+                    hr = sy_sha256_hex(tg, k, fh);
                 } else {
                     if (sy_read_file(fp, &fb, &fn, 1 << 26)) { mm_free(b); return refuse("file-missing", pkg, fp); }
                     hr = sy_sha256_hex(fb, (long)fn, fh);
@@ -336,19 +394,16 @@ static int copy_row(const char *rel, const char *mode, void *ctx) {
     int rc = sy_lstat(t, &st);
     if (rc && rc != -2) return refuse("lstat", c->pkg, t);
     if (link) {
-        long k = sy_readlink(s, a, sizeof a - 1);
-        if (k == -38) {
-            printf("STD_MAT_LINK\tmode=copied-link\tpackage=%s\tpath=%s\ttarget=%s\n", c->pkg, rel, t);
-            return 0;
-        }
+        long k = read_link_text(s, a, sizeof a - 1);
         if (k <= 0) return refuse("link-missing", c->pkg, s);
         a[k] = 0;
         if (rc == 0) {
-            long m = st.kind == 'l' ? sy_readlink(t, bt, sizeof bt - 1) : -1;
+            long m = read_link_text(t, bt, sizeof bt - 1);
             if (m != k || !mm_same(a, bt, k)) return refuse("copy-conflict", c->pkg, t);
             return 0;
         }
-        return sy_symlink(a, t) ? refuse("copy", c->pkg, t) : 0;
+        if (sy_symlink(a, t) == 0) return 0;
+        return sy_write_atomic(t, a, k, 0644) ? refuse("copy", c->pkg, t) : 0;
     }
     if (rc == 0) {
         unsigned char *x = 0, *y = 0;
@@ -384,8 +439,18 @@ static int place_link(const char *pkg, const char *up, const char *mirror, const
         return er < 0 ? refuse("manifest-row", pkg, mirror) : er ? 1 : 0;
     }
     if (rc == 0 && st.kind != 'l') {
-        /* --snapshot: a snapshot of a commit that still tracks the mirror keeps it (transition) */
-        if (g_snapshot && st.kind == 'd') { printf("STD_MAT\tSKIP\tpackage=%s\treason=tracked-mirror\tpath=%s\n", pkg, lp); return -3; }
+        /* --snapshot: only a directory whose manifest leaves are all present is a tracked mirror;
+           a repo-owned directory with sibling pinned leaves (e.g. ext/sysx, ext/textx) must
+           materialize the pinned leaves into it while preserving the repo-owned leaves */
+        if (g_snapshot && st.kind == 'd') {
+            if (manifest_leaves_present(pkg, lp) == 1) {
+                printf("STD_MAT\tSKIP\tpackage=%s\treason=tracked-mirror\tpath=%s\n", pkg, lp);
+                return -3;
+            }
+            CopyCtx c = {dir, lp, pkg, up};
+            int er = each_row(pkg, copy_row, &c);
+            return er < 0 ? refuse("manifest-row", pkg, mirror) : er ? 1 : 0;
+        }
         return refuse("mirror-is-real", pkg, lp);
     }
     if (rc == 0) {

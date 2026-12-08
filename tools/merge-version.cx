@@ -1,7 +1,7 @@
 /* tools/merge-version.cx -- one full merge of a version branch into the base, in a private index, by a rule table.
  *
  *   cx tools/merge-version.cx -- preview --branch REF [--base main] [--repo DIR] [--rules FILE] [--work DIR]
- *   cx tools/merge-version.cx -- gate NAME --branch REF [--repo DIR] [--work DIR] [--max-load N]    NAME: traps | derive-write | derive-check | ratchets | tests
+ *   cx tools/merge-version.cx -- gate NAME --branch REF [--repo DIR] [--work DIR] [--max-load N]    NAME: traps | derive-write | derive-check | tables | ratchets | tests
  *       gate ratchets [--shard K/N | --shards N]: one slice of the ratchets per call (--shard, each under 55 s), or all N slices
  *       one after the other (--shards, each bounded 55 s) with a total line `MERGE_GATE ratchets-total ok=A fail=B shards=N`
  *   cx tools/merge-version.cx -- rules [--rules FILE] [--branch REF]                   the rows that apply to REF
@@ -9,11 +9,10 @@
  * preview: merge-base BASE..BRANCH, `git read-tree -i -m --aggressive BASE-MB BASE BRANCH` into a private index
  * (WORK/idx; the shared index, the work tree and every ref are untouched; only blob and tree objects are written),
  * then every path the three-way read left unmerged is settled in this order:
- *   (1) a clean `git merge-file` three-way merge: auto-resolved, rule=clean-3way;
- *   (2) the first matching RULES row (branch glob, path pattern, when=conflict, action): take-ours (the BASE side),
- *       take-theirs (the BRANCH side), union (git merge-file --union: both sides' lines), regen (BASE side now, the
- *       derived table is recomputed by the derive gates);
- *   (3) no row: needs-human, the path stays unmerged.
+ *   (1) key-based three-way merge for registration tables in build/merge-classes.tsv, even if the text does not conflict;
+ *   (2) otherwise a clean git merge-file result, then a matching version exception from tests/merge-rules.tsv,
+ *       then the shared generated-table rule (take BASE for later regeneration);
+ *   (3) unresolved or divergent keys require a human; no automatic whole-file side selection for a registry.
  * Then every `when=always` row with an exact path is forced to the BRANCH side (the file is removed when the branch
  * has none) whether or not git saw a conflict: that is the silent trap, a path only the other side changed (or deleted)
  * that a plain merge takes without a word.  Output:
@@ -22,8 +21,8 @@
  *   MERGE_VERSION       verdict=READY|NEEDS_HUMAN conflicts_left=N forced=F regen=R tree=HASH   (no tree when conflicts remain)
  * READY means no path is left; the gates are separate shards, each bounded to 55 s: `gate traps` (premerge-union
  * --shard merge-traps on the resolved tree), `gate derive-write` (derive --write in the checked-out tree, then the
- * result is staged into WORK/idx and tree_after_derive is printed), `gate derive-check`, `gate ratchets` (tools/ratchets.cx, fail=0), `gate tests` (tests/run.cx
- * --list, metadata_valid=1).  A gate prints MERGE_GATE TAB name TAB OK|FAIL|UNMEASURED TAB detail.
+ * result is staged into WORK/idx and tree_after_derive is printed), `gate derive-check`, `gate tables` (all registry table
+ * checks in one pass), `gate ratchets` (fail=0), `gate tests` (metadata_valid=1). Each gate prints its own verdict.
  * RULES (default tests/merge-rules.tsv), TAB separated, '#' lines ignored:
  *   id  branch-glob  path-pattern  when  action  evidence  [until=vA.B.C]
  *   Always rules use an exact branch name or an inclusive upper version bound.
@@ -198,6 +197,23 @@ static const Rule *find_rule(const char *path, const char *when) {
     return 0;
 }
 
+static int merge_keyed(const Un *u, const char *dst) {
+    const char *text[3] = {0};
+    size_t size[3] = {0};
+    pr_result blob[3] = {0};
+    int rc = -1;
+    for (int i = 0; i < 3; i++) if (u->has[i]) {
+        char *v[] = {"cat-file", "blob", (char *)u->sha[i], 0};
+        if (git_run(0, &blob[i], 20, v)) goto done;
+        text[i] = blob[i].out;
+        size[i] = blob[i].outn;
+    }
+    rc = mbr_merge_keys(u->path, text, size, dst);
+done:
+    for (int i = 0; i < 3; i++) pr_free(&blob[i]);
+    return rc;
+}
+
 static int cmd_preview(int argc, char **argv) {
     const char *branch = opt(argc, argv, "--branch", 0), *base = opt(argc, argv, "--base", "main");
     const char *rfile = opt(argc, argv, "--rules", "tests/merge-rules.tsv");
@@ -215,14 +231,28 @@ static int cmd_preview(int argc, char **argv) {
     char *a2[] = {"read-tree", "-i", "-m", "--aggressive", mb, (char *)base, (char *)branch, 0};
     mv_need(git_run(idx, &r, 50, a2) == 0, "read-tree failed"); pr_free(&r);
     list_unmerged(idx);
+    pr_result classes = {0};
+    char cpath[160];
+    mv_need(!cx_fmt(cpath, sizeof cpath, "%s:build/merge-classes.tsv", base), "rule revision bound");
+    char *cget[] = {"show", cpath, 0};
+    const char *ctab = git_run(0, &classes, 20, cget) == 0 ? classes.out : 0;
     printf("MERGE_VERSION_TREE\tbase=%s\tbranch=%s\tmerge_base=%.10s\tunmerged=%d\trules=%d\n", base, branch, mb, nun, nrules);
     int left = 0, forced = 0, regen = 0;
     for (int i = 0; i < nun; i++) {
         Un *u = &un[i];
         int settled = 0;
         const char *why = "", *action = "", *rid = "-";
-        char sha[48], mode[8];
-        if (u->has[1] && u->has[2]) {
+        char sha[48], cls[32], hnd[32];
+        mbr_classify(ctab, u->path, cls, sizeof cls, hnd, sizeof hnd);
+        int keyed = !strcmp(hnd, "union-key");
+        if (keyed) {
+            rid = "merge-classes";
+            if (u->has[1] && u->has[2] && !merge_keyed(u, wm)) {
+                mv_need(!hash_file(wm, sha, sizeof sha), "hash keyed registry");
+                index_set(idx, u->mode[1], sha, u->path);
+                settled = 1; action = "union-key"; why = "three-way registration keys";
+            } else why = "registration key conflict or invalid table";
+        } else if (u->has[1] && u->has[2]) {
             if (u->has[0]) blob_to(u->sha[0], wb); else mv_need(!cx_write(wb, "", 0), "work file");
             blob_to(u->sha[1], wo); blob_to(u->sha[2], wt);
             char *mf[] = {"merge-file", "-p", wo, wb, wt, 0};
@@ -237,7 +267,7 @@ static int cmd_preview(int argc, char **argv) {
             pr_free(&m);
         }
         const Rule *ru = 0;
-        if (!settled) {
+        if (!settled && !keyed) {
             ru = find_rule(u->path, "conflict");
             if (ru && strcmp(ru->action, "human")) {
                 const char *ac = ru->action;
@@ -262,15 +292,20 @@ static int cmd_preview(int argc, char **argv) {
                     settled = 1;
                 }
             }
+            if (!settled && !ru && !strcmp(cls, "generated") && !strcmp(hnd, "derive") && u->has[1]) {
+                index_set(idx, u->mode[1], u->sha[1], u->path);
+                settled = 1; action = "regen"; rid = "merge-classes"; why = "regenerate from merged facts";
+                regen++;
+            }
         }
         if (settled) printf("MERGE_PATH\t%s\tauto-resolved\t%s\trule=%s\t%s\n", u->path, action, rid, why);
         else {
             left++;
-            printf("MERGE_PATH\t%s\tneeds-human\t-\trule=%s\t%s\n", u->path, ru ? ru->id : "none",
-                   ru ? "rule says human" : "unmatched conflict: no rule row and the three-way merge is not clean");
+            printf("MERGE_PATH\t%s\tneeds-human\t-\trule=%s\t%s\n", u->path, ru ? ru->id : rid,
+                   why[0] ? why : ru ? "rule says human" : "unmatched conflict: no rule row and the three-way merge is not clean");
         }
-        (void)mode;
     }
+    pr_free(&classes);
     /* the silent traps: when=always rows with an exact path are forced to the branch side */
     for (int i = 0; i < nrules; i++) {
         if (strcmp(rules[i].when, "always") || strchr(rules[i].pat, '*')) continue;
@@ -309,6 +344,7 @@ static int cmd_preview(int argc, char **argv) {
         mv_need(!cx_write(tf, tree, strlen(tree)), "cannot write resolved.tree");
     }
     printf("MERGE_VERSION\tverdict=%s\tconflicts_left=%d\tforced=%d\tregen=%d\ttree=%s\n", left ? "NEEDS_HUMAN" : "READY", left, forced, regen, tree);
+    if (left) printf("MERGE_HEAL unmerged=%d gates_ok=0 gates_fail=0\n", left);
     return left ? 1 : 0;
 }
 
@@ -533,7 +569,14 @@ static int cmd_gate(int argc, char **argv) {
         char *av[] = {"sh", "./unisacc.com", "tests/run.cx", "--", "--list", 0};
         t = run_in(tdir, "tests", 55, av, &r);
         rc = gate_result("tests", &r, t, "metadata_valid=1");
-    } else tool_die(TOOL, "unknown gate (traps|derive-write|derive-check|ratchets|tests)", name, 2);
+    } else if (!strcmp(name, "tables")) {
+        ensure_checkout(idx, tdir, sizeof tdir);
+        char *av[] = {"sh", "./unisacc.com", "tools/precommit.cx", "--", "--merge-tables", 0};
+        t = run_in(tdir, "tables", 55, av, &r);
+        if (t == 0 && r.out) printf("%s", r.out);
+        if (t == 0 && r.err) fprintf(stderr, "%s", r.err);
+        rc = gate_result("tables", &r, t, "MERGE_HEAL unmerged=0 gates_ok=4 gates_fail=0");
+    } else tool_die(TOOL, "unknown gate (traps|derive-write|derive-check|tables|ratchets|tests)", name, 2);
     if (t == 0) pr_free(&r);
     return rc == 0 ? 0 : 1;
 }

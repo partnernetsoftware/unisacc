@@ -1,0 +1,315 @@
+# Diagnostic runs only. These artifacts are not qualification receipts.
+name: mac-ref-measure
+run-name: mac-ref-measure ${{ inputs.replica }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Full candidate commit SHA
+        required: true
+        type: string
+      asset_tag:
+        description: Private candidate draft tag
+        required: true
+        type: string
+      ape_sha256:
+        description: Full SHA256 of the draft unisacc.com asset
+        required: true
+        type: string
+      replica:
+        description: Distinct label for parallel Intel runner measurements
+        required: true
+        default: d1
+        type: string
+      baseline_sha:
+        description: Optional full commit SHA for the same-run baseline
+        type: string
+      baseline_tag:
+        description: Private baseline draft tag (required with baseline_sha)
+        type: string
+      baseline_ape_sha256:
+        description: Baseline APE SHA256 (required with baseline_sha)
+        type: string
+
+concurrency:
+  group: mac-ref-measure-${{ inputs.ape_sha256 }}-${{ inputs.replica }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    # This job needs access to drafts, but never executes candidate bytes.
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch pinned draft asset
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CAND_SHA: ${{ inputs.candidate_sha }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+          BASE_SHA: ${{ inputs.baseline_sha }}
+          BASE_TAG: ${{ inputs.baseline_tag }}
+          BASE_APE_SHA: ${{ inputs.baseline_ape_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$CAND_SHA" =~ ^[0-9a-f]{40}$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
+          test "$ASSET_TAG" = "probe-${CAND_SHA:0:12}"
+          gh release view "$ASSET_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -Fx true
+          mkdir candidate
+          gh release download "$ASSET_TAG" -p unisacc.com --repo "$GITHUB_REPOSITORY" --dir candidate
+          printf '%s  candidate/unisacc.com\n' "$APE_SHA" | sha256sum -c -
+          if [[ -n "$BASE_SHA$BASE_TAG$BASE_APE_SHA" ]]; then
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_APE_SHA" =~ ^[0-9a-f]{64}$ ]]
+            test "$BASE_TAG" = "probe-${BASE_SHA:0:12}"
+            gh release view "$BASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -Fx true
+            mkdir baseline
+            gh release download "$BASE_TAG" -p unisacc.com --repo "$GITHUB_REPOSITORY" --dir baseline
+            printf '%s  baseline/unisacc.com\n' "$BASE_APE_SHA" | sha256sum -c -
+            mv baseline/unisacc.com candidate/baseline.com
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: measurement-ape
+          path: candidate/
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: fetch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: measurement-ape
+          path: candidate
+      - name: Verify pinned launcher and candidate checkout
+        env:
+          CAND_SHA: ${{ inputs.candidate_sha }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CAND_SHA"
+          printf '%s  candidate/unisacc.com\n' "$APE_SHA" | sha256sum -c -
+          cp candidate/unisacc.com ./unisacc.com
+          chmod +x ./unisacc.com
+      - uses: ./.github/actions/std-materialize
+        timeout-minutes: 3
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          require: 'true'
+      - name: Build identical reference harness and seal material
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          sh tools/bound 88 sh ./unisacc.com -b osx/x86_64 -o candidate/check-stream-pipe tests/check-stream-pipe.cx
+          tar -cf candidate/std-materialized.tar cx/core cx/mem cx/stream cx/sys cx/text ext
+          (cd candidate && sha256sum unisacc.com check-stream-pipe std-materialized.tar > SHA256SUMS)
+          if [ -f candidate/baseline.com ]; then (cd candidate && sha256sum baseline.com >> SHA256SUMS); fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: measurement-candidate
+          path: candidate/
+          retention-days: 1
+          if-no-files-found: error
+
+  measure:
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: measurement-candidate
+          path: /tmp/mac-ref-measure-assets
+      - name: Verify same-run inputs before executing
+        timeout-minutes: 1
+        env:
+          CAND_SHA: ${{ inputs.candidate_sha }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+          BASE_APE_SHA: ${{ inputs.baseline_ape_sha256 }}
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = 'Darwin x86_64'
+          test "$(git rev-parse HEAD)" = "$CAND_SHA"
+          assets=/tmp/mac-ref-measure-assets
+          (cd "$assets" && shasum -a 256 -c SHA256SUMS)
+          printf '%s  %s/unisacc.com\n' "$APE_SHA" "$assets" | shasum -a 256 -c -
+          chmod +x "$assets/unisacc.com" "$assets/check-stream-pipe"
+          if [ -n "$BASE_APE_SHA" ]; then
+            printf '%s  %s/baseline.com\n' "$BASE_APE_SHA" "$assets" | shasum -a 256 -c -
+            chmod +x "$assets/baseline.com"
+          fi
+          tar -xf "$assets/std-materialized.tar"
+          test -f cx/sys/fs.cx
+          sh tools/bound --helper
+      - name: Measure original-order first exec then isolate APE cache
+        timeout-minutes: 3
+        env:
+          ASSETS: /tmp/mac-ref-measure-assets
+        run: |
+          set -euo pipefail
+          dir="$PWD/mac-measure"
+          mkdir "$dir"
+          work=$(mktemp -d "${TMPDIR:-/tmp}/mac-ref-measure.XXXXXXXX")
+          export APE="$ASSETS/unisacc.com"
+          check="$ASSETS/check-stream-pipe"
+          wrap="$work/ape-wrap.sh"
+          printf '#!/bin/sh\nif [ -n "${APE_HOME:-}" ]; then export HOME="$APE_HOME"; fi\nexec sh "$APE" "$@" 2>> "$PROD_ERR"\n' > "$wrap"
+          chmod +x "$wrap"
+          sysctl -n machdep.cpu.brand_string > "$dir/runner.log" 2>&1 || uname -sm >> "$dir/runner.log"
+          time_flags=(-p)
+          if [ "$(uname -s)" = Darwin ]; then time_flags+=(-l); fi
+          expected_target=osx/x86_64
+          if [ "$(uname -sm)" = 'Linux x86_64' ]; then expected_target=lnx/x86_64; fi
+          timed() {
+            if [ -x /usr/bin/time ]; then /usr/bin/time "${time_flags[@]}" "$@"
+            else time -p "$@"; fi
+          }
+          printf 'initial_xdg=%s initial_tmp=%s\n' "${XDG_CACHE_HOME:-unset}" "${TMPDIR:-unset}" >> "$dir/runner.log"
+          if [[ ${XDG_CACHE_HOME:-} = /* ]]; then default_ape="$XDG_CACHE_HOME/unisacc"; else default_ape="$HOME/.cache/unisacc"; fi
+          snapshot() {
+            if [ -d "$1" ]; then ls -lni "$1"; if [ -d "$1/.managers" ]; then ls -lni "$1/.managers"; fi
+            else printf 'absent %s\n' "$1"; fi
+          }
+          ref() {
+            local id="$1" xdg="$2" home="${3:-}" status=0
+            mkdir "$work/cache-$id" "$work/session-$id"
+            local ape_dir="$default_ape"
+            if [ "$xdg" != inherited ]; then ape_dir="$xdg/unisacc"; fi
+            snapshot "$ape_dir" > "$dir/$id.ape-before.log"
+            (
+              if [ "$xdg" != inherited ]; then export XDG_CACHE_HOME="$xdg"; fi
+              if [ -n "$home" ]; then export APE_HOME="$home"; fi
+              export UNISACC_CACHE_DIR="$work/cache-$id" SP_PART=e-ref SP_SESSION="$work/session-$id"
+              export UNISA_JOBS=1 UNISACC_TAPE_EXECUTOR_TRACE=1
+              export PROD_ERR="$dir/$id.product.log" SP_TRACE="$dir/$id.stages.log"
+              export UNISACC_RR_TIME=1
+              timed sh tools/bound 28 "$check" "$wrap" > "$dir/$id.check.log"
+            ) 2> "$dir/$id.wall.log" || status=$?
+            snapshot "$ape_dir" > "$dir/$id.ape-after.log"
+            printf 'MEASURE_REF name=%s rc=%s\n' "$id" "$status"
+            case "$status" in 126|127) cat "$dir/$id.wall.log"; return "$status";; esac
+            cat "$dir/$id.wall.log"
+            if [ -f "$dir/$id.stages.log" ]; then cat "$dir/$id.stages.log"; fi
+            if [ "$status" = 0 ]; then
+              grep -Eq '^CHECK_STREAM_PIPE[[:space:]]+failed=0$' "$dir/$id.check.log"
+              grep -Fx STREAM_PIPE "$dir/$id.check.log"
+              grep -Fx "TAPE_EXECUTOR name=asm target=$expected_target" "$dir/$id.product.log"
+            elif [ -n "$home" ]; then
+              return "$status"
+            fi
+          }
+          paired() {
+            local label="$1" binary="$2" root="$work/$1" cold_s cold_cs
+            mkdir -p "$root/install-home" "$root/install-xdg" "$root/ref-home" "$root/ref-xdg"
+            export APE="$binary"
+            HOME="$root/install-home" XDG_CACHE_HOME="$root/install-xdg" \
+              UNISACC_CACHE_DIR="$root/install-product" timed sh tools/bound 15 sh "$APE" --version \
+              > "$dir/$label.install.stdout.log" 2> "$dir/$label.install.wall.log"
+            IFS=. read -r cold_s cold_cs <<< "$(grep '^real ' "$dir/$label.install.wall.log" | cut -d' ' -f2)"
+            [[ "$cold_s" =~ ^[0-9]+$ && "$cold_cs" =~ ^[0-9][0-9]$ ]]
+            printf 'MEASURE_INSTALL arm=%s cold_install_ms=%s\n' "$label" "$((10#$cold_s * 1000 + 10#$cold_cs * 10))"
+            ref "$label-first" "$root/ref-xdg" "$root/ref-home"
+            ref "$label-installed" "$root/ref-xdg" "$root/ref-home"
+            grep -E 'stage=layout\.(package-image|package-decode|tape-first-load-call|tape-continue)' \
+              "$dir/$label-first.product.log" "$dir/$label-installed.product.log"
+          }
+          if [ -f "$ASSETS/baseline.com" ]; then
+            paired baseline "$ASSETS/baseline.com"
+            paired candidate "$ASSETS/unisacc.com"
+            for sample in first installed; do
+              grep -E 'stage=layout\.package-image[[:space:]]+rc=0' "$dir/candidate-$sample.product.log"
+            done
+            exit 0
+          fi
+          # Keep baseline first: no candidate launch or check warm-up on this host.
+          ref base1 inherited
+          ref base2 inherited
+          ref base3 inherited
+          # Every reference has a new product cache and session. Alternate launcher roots.
+          ref new1 "$work/ape-a"
+          ref reuse1 "$work/ape-a"
+          ref new2 "$work/ape-b"
+          ref reuse2 "$work/ape-b"
+          # Launch-only controls: exact launcher with a third empty root, then warm.
+          for id in version-new version-reuse; do
+            printf 'MEASURE_EXEC name=%s\n' "$id"
+            snapshot "$work/ape-c/unisacc" > "$dir/$id.ape-before.log"
+            UNISACC_CACHE_DIR="$work/$id" XDG_CACHE_HOME="$work/ape-c" \
+              timed sh tools/bound 15 sh -x "$APE" --version \
+              > "$dir/$id.stdout.log" 2> "$dir/$id.trace.log"
+            snapshot "$work/ape-c/unisacc" > "$dir/$id.ape-after.log"
+            grep '^real ' "$dir/$id.trace.log"
+          done
+      - name: Time first and repeat execution of both extracted Mach-O files
+        if: inputs.baseline_sha == ''
+        timeout-minutes: 2
+        env:
+          ASSETS: /tmp/mac-ref-measure-assets
+        run: |
+          set -euo pipefail
+          dir="$PWD/mac-measure"
+          work=$(mktemp -d "${TMPDIR:-/tmp}/mac-ref-exec.XXXXXXXX")
+          export APE="$ASSETS/unisacc.com"
+          head -c 8192 "$APE" > "$work/header"
+          IFS=' ' read -r label o n k h z j s <<< "$(LC_ALL=C grep -a -m1 '^Darwinx86_64)' "$work/header")"
+          test "$label" = 'Darwinx86_64)'
+          [[ "$o" =~ ^o=([0-9]+)$ && "$n" =~ ^n=([0-9]+)$ ]]
+          [[ "$h" =~ ^h=([0-9]+)$ && "$z" =~ ^z=([0-9]+)$ ]]
+          [[ "$j" =~ ^j=([0-9a-f]{16})$ && "$s" =~ ^s=([0-9a-f]{64})\;\;$ ]]
+          payload_sha=${s#s=}; payload_sha=${payload_sha%';;'}
+          manager_key=${j#j=}
+          extract() {
+            tail -c "+$1" "$APE" | { head -c "$2"; cat >/dev/null; } | gzip -dc > "$3"
+            chmod 700 "$3"
+          }
+          { time extract "${o#o=}" "${n#n=}" "$work/payload"; } 2> "$dir/extract-payload.log"
+          { time extract "${h#h=}" "${z#z=}" "$work/manager"; } 2> "$dir/extract-manager.log"
+          printf '%s  %s/payload\n' "$payload_sha" "$work" | shasum -a 256 -c -
+          manager_sha=$(shasum -a 256 "$work/manager" | cut -d' ' -f1)
+          test "${manager_sha:0:16}" = "$manager_key"
+          shasum -a 256 "$work/payload" "$work/manager" | tee "$dir/direct-sha256.log"
+          # Other hosts may verify extraction in a dry run, but must not execute Mach-O.
+          if [ "$(uname -sm)" != 'Darwin x86_64' ]; then exit 0; fi
+          export XDG_CACHE_HOME="$work/xdg" UNISACC_CONTAINER="$APE" UNISA_CONTAINER="$APE" UNISACC_APE_SELF="$APE"
+          mkdir "$XDG_CACHE_HOME"
+          direct() {
+            local id="$1" expected="$2" status=0
+            shift 2
+            /usr/bin/time -lp sh tools/bound 15 "$@" > "$dir/$id.stdout.log" 2> "$dir/$id.time.log" || status=$?
+            printf 'MEASURE_DIRECT name=%s rc=%s\n' "$id" "$status"
+            cat "$dir/$id.time.log"
+            test "$status" -eq "$expected"
+          }
+          direct payload-first 0 "$work/payload" --version
+          direct manager-first 2 "$work/manager"
+          direct payload-repeat 0 "$work/payload" --version
+          direct manager-repeat 2 "$work/manager"
+          # Difference of these aggregates, divided by 20, is warm launcher overhead.
+          sh tools/bound 15 sh "$APE" --version > "$dir/warmup-control.stdout.log"
+          direct launcher-warm-20 0 sh -c 'i=0; while [ "$i" -lt 20 ]; do sh "$1" --version || exit; i=$((i+1)); done' sh "$APE"
+          direct payload-warm-20 0 sh -c 'i=0; while [ "$i" -lt 20 ]; do "$1" --version || exit; i=$((i+1)); done' sh "$work/payload"
+      - name: Upload raw diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-ref-measure-evidence
+          path: mac-measure/
+          retention-days: 3
+          if-no-files-found: warn

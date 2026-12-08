@@ -1,0 +1,296 @@
+# Conservative upper-bound timing for K1/K2 Intel macOS 65-source reference:
+# ms is the full wall clock of prebuilt check-stream-pipe under SP_PART=e-ref (includes
+# check setup + 65-source generation), so ms <= 12000 strictly implies the reference call <= 12000.
+name: mac-ref-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: "40-hex candidate commit SHA"
+        required: true
+        type: string
+      asset_tag:
+        description: "Draft release tag holding unisacc.com (probe-<sha12>)"
+        required: true
+        type: string
+      ape_sha256:
+        description: "64-hex SHA256 of unisacc.com"
+        required: true
+        type: string
+      ref_bundle_sha256:
+        description: "Optional legacy input (unused with SP_PART=e-ref)"
+        required: false
+        default: ""
+        type: string
+      expect_executor:
+        description: "Expected tape executor reported by product"
+        required: true
+        default: "asm"
+        type: string
+      replica:
+        description: "Replica label for parallel dispatches"
+        required: true
+        default: "r1"
+        type: string
+
+concurrency:
+  group: mac-ref-probe-${{ inputs.ape_sha256 }}-${{ inputs.replica }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # A draft release is visible to GITHUB_TOKEN only with contents: write; only this job gets it
+    # and it never runs the candidate. The probe job below reads the pinned bytes as an artifact.
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch unisacc.com from the draft release and pin its bytes
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          case "$ASSET_TAG" in
+            probe-*) ;;
+            *) echo "PROBE_INPUT_REFUSE reason=bad-asset-tag val=$ASSET_TAG"; exit 2 ;;
+          esac
+          printf '%s' "$ASSET_TAG" | grep -Eqx '[A-Za-z0-9._-]+' || { echo "PROBE_INPUT_REFUSE reason=bad-asset-tag-chars"; exit 2; }
+          printf '%s' "$APE_SHA" | grep -Eqx '[0-9a-f]{64}' || { echo "PROBE_INPUT_REFUSE reason=bad-ape-sha256"; exit 2; }
+          mkdir -p candidate
+          gh release download "$ASSET_TAG" -p 'unisacc.com' --repo "$GITHUB_REPOSITORY" --dir candidate
+          got=$(sha256sum candidate/unisacc.com | cut -d' ' -f1)
+          if [ "$got" != "$APE_SHA" ]; then echo "PROBE_INPUT_REFUSE reason=ape-sha256-mismatch got=$got want=$APE_SHA"; exit 2; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-ape-${{ inputs.replica }}
+          path: candidate/unisacc.com
+          retention-days: 1
+          if-no-files-found: error
+
+  # The candidate tree carries no materialized std (cx/sys etc. come from cx-pkgs), so the macOS job
+  # cannot compile the check itself (run 48144099204: silent rc=1). As in candidate-native.yml, a
+  # read-only Linux job materializes std, cross-compiles the check for osx/x86_64 with the candidate
+  # and ships it with a std tar. The candidate never runs in a job that holds a write token.
+  build:
+    needs: fetch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        timeout-minutes: 2
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 2
+        with:
+          name: probe-ape-${{ inputs.replica }}
+          path: candidate
+      - name: Place the pinned launcher
+        timeout-minutes: 1
+        env:
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          got=$(sha256sum candidate/unisacc.com | cut -d' ' -f1)
+          if [ "$got" != "$APE_SHA" ]; then echo "PROBE_INPUT_REFUSE reason=ape-sha256-mismatch got=$got want=$APE_SHA"; exit 2; fi
+          cp candidate/unisacc.com ./unisacc.com
+          chmod +x ./unisacc.com
+      - uses: ./.github/actions/std-materialize
+        timeout-minutes: 3
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          require: 'true'
+      - name: Cross-compile check-stream-pipe for osx/x86_64 and pack std
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          timeout 120 sh ./unisacc.com -b osx/x86_64 -o candidate/check-stream-pipe tests/check-stream-pipe.cx
+          tar -cf candidate/std-materialized.tar cx/core cx/mem cx/stream cx/sys cx/text ext
+          sha256sum candidate/unisacc.com candidate/check-stream-pipe candidate/std-materialized.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-candidate-${{ inputs.replica }}
+          path: candidate/
+          retention-days: 1
+          if-no-files-found: error
+
+  mac-ref-probe:
+    needs: build
+    runs-on: macos-15-intel
+    timeout-minutes: 6
+    steps:
+      - name: Validate dispatch inputs
+        timeout-minutes: 1
+        env:
+          CAND_SHA: ${{ inputs.candidate_sha }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+          REF_SHA: ${{ inputs.ref_bundle_sha256 }}
+          EXP_EXEC: ${{ inputs.expect_executor }}
+          REPLICA: ${{ inputs.replica }}
+        run: |
+          set -euo pipefail
+          case "$CAND_SHA" in
+            [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
+            *) echo "PROBE_INPUT_REFUSE reason=bad-candidate-sha val=$CAND_SHA"; exit 2 ;;
+          esac
+          if [ "${#APE_SHA}" -ne 64 ]; then
+            echo "PROBE_INPUT_REFUSE reason=bad-ape-sha256-len ape=${#APE_SHA}"
+            exit 2
+          fi
+          case "$ASSET_TAG" in
+            probe-*) ;;
+            *) echo "PROBE_INPUT_REFUSE reason=bad-asset-tag val=$ASSET_TAG"; exit 2 ;;
+          esac
+          echo "PROBE_INPUT_OK sha=$CAND_SHA tag=$ASSET_TAG expect=$EXP_EXEC replica=$REPLICA ref_bundle_opt=$REF_SHA"
+
+      - name: Checkout candidate SHA
+        timeout-minutes: 1
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out SHA
+        timeout-minutes: 1
+        env:
+          CAND_SHA: ${{ inputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          GOT=$(git rev-parse HEAD)
+          if [ "$GOT" != "$CAND_SHA" ]; then
+            echo "PROBE_INPUT_REFUSE reason=checkout-sha-mismatch want=$CAND_SHA got=$GOT"
+            exit 2
+          fi
+
+      - name: Receive the pinned candidate from the fetch job
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: probe-candidate-${{ inputs.replica }}
+          path: /tmp/mac-probe-assets
+
+      - name: Verify unisacc.com, unpack std, take the prebuilt check-stream-pipe
+        timeout-minutes: 2
+        env:
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          printf "%s  %s\n" "$APE_SHA" "/tmp/mac-probe-assets/unisacc.com" | shasum -a 256 -c -
+          chmod +x /tmp/mac-probe-assets/unisacc.com
+          tar -xf /tmp/mac-probe-assets/std-materialized.tar
+          test -f cx/sys/fs.cx || { echo "PROBE_INPUT_REFUSE reason=std-not-materialized"; exit 2; }
+          chmod +x /tmp/mac-probe-assets/check-stream-pipe
+          shasum -a 256 /tmp/mac-probe-assets/check-stream-pipe
+
+      - name: Record cold APE install and run 3 fresh product-cache iterations
+        timeout-minutes: 4
+        env:
+          CAND_SHA: ${{ inputs.candidate_sha }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+          RUN_ID: ${{ github.run_id }}
+          ATTEMPT: ${{ github.run_attempt }}
+          RUNNER_NAME: ${{ runner.name }}
+          ASSETS: /tmp/mac-probe-assets
+        run: |
+          set -euo pipefail
+          CPU=$(sysctl -n machdep.cpu.brand_string 2>/dev/null | tr '\t\n' '  ' || echo "unknown")
+          BOUND_MS=12000
+          OUT="receipt.tsv"
+          printf "candidate_commit\tape_sha256\trun_id\tattempt\tcell\tstage\tms\tbound_ms\tratio_pct\trc\trunner_cpu\titer\texecutor\tcache\trunner_name\n" > "$OUT"
+          export MAC_PROBE_APE="$ASSETS/unisacc.com"
+          WRAP="$ASSETS/ape-wrap.sh"
+          printf '#!/bin/sh\nexec sh "$MAC_PROBE_APE" "$@" 2>> "$MAC_PROBE_PROD_STDERR"\n' > "$WRAP"
+          chmod +x "$WRAP"
+
+          ROOT=$(mktemp -d "${RUNNER_TEMP:-/tmp}/mac-ref-probe.XXXXXXXX")
+          export HOME="$ROOT/home" XDG_CACHE_HOME="$ROOT/xdg"
+          mkdir "$HOME" "$XDG_CACHE_HOME" "$ROOT/tmp"
+          sh tools/bound --helper >/dev/null
+          INSTALL=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+            open(my $receipt, ">&", \*STDOUT) or die "duplicate receipt fd: $!\n";
+            open(STDOUT, ">&", \*STDERR) or die "redirect install stdout: $!\n";
+            my $t0 = clock_gettime(CLOCK_MONOTONIC);
+            my $status = system("sh", "tools/bound", "30", "sh", $ARGV[0], "--version");
+            my $ms = int((clock_gettime(CLOCK_MONOTONIC) - $t0) * 1000 + 0.5);
+            my $rc = $status == -1 ? 127 : (($status & 127) ? 128 + ($status & 127) : $status >> 8);
+            printf {$receipt} "%d %d\n", $ms, $rc;
+          ' "$MAC_PROBE_APE")
+          read -r INSTALL_MS INSTALL_RC <<< "$INSTALL"
+          if [ "$INSTALL_RC" -eq 0 ] && ! compgen -G "$XDG_CACHE_HOME/unisacc/unisacc-*" >/dev/null; then INSTALL_RC=125; fi
+          printf "%s\t%s\t%s\t%s\tosx/x86_64\tmac-cold-install\t%s\t-\t-\t%s\t%s\t0\t-\tcold-install\t%s\n" \
+            "$CAND_SHA" "$APE_SHA" "$RUN_ID" "$ATTEMPT" "$INSTALL_MS" "$INSTALL_RC" "$CPU" "$RUNNER_NAME" >> "$OUT"
+          printf 'stage=mac-cold-install cold_install_ms=%s rc=%s\n' "$INSTALL_MS" "$INSTALL_RC"
+          if [ "$INSTALL_RC" -ne 0 ]; then exit "$INSTALL_RC"; fi
+
+          export TMPDIR="$ROOT/tmp"
+          run_one() {
+            ITER="$1"
+            CACHE_KIND="$2"
+            CACHE_DIR="$3"
+            SESS="$TMPDIR/session-${ITER}"
+            PROD_ERR="$PWD/prod-stderr-${ITER}.log"
+            LOG="$PWD/check-iter-${ITER}.log"
+            mkdir "$CACHE_DIR" "$SESS"
+            : > "$PROD_ERR"
+            RES=$(UNISACC_CACHE_DIR="$CACHE_DIR" SP_PART=e-ref SP_SESSION="$SESS" UNISA_JOBS=1 UNISACC_TAPE_EXECUTOR_TRACE=1 MAC_PROBE_PROD_STDERR="$PROD_ERR" perl -MTime::HiRes=time -e '
+              my $t0 = time();
+              my $pid = fork();
+              if ($pid == 0) {
+                open(STDOUT, ">", $ARGV[0]);
+                open(STDERR, ">&STDOUT");
+                exec($ARGV[2], $ARGV[1]);
+                exit(127);
+              }
+              eval {
+                local $SIG{ALRM} = sub { kill("KILL", $pid); die "timeout\n"; };
+                alarm(30);
+                waitpid($pid, 0);
+                alarm(0);
+              };
+              my $rc = $@ ? 124 : (($? & 127) ? (128 + ($? & 127)) : ($? >> 8));
+              my $ms = int((time() - $t0) * 1000 + 0.5);
+              print "$ms $rc\n";
+            ' "$LOG" "$WRAP" "$ASSETS/check-stream-pipe")
+            MS=$(printf "%s" "$RES" | awk '{print $1}')
+            RC=$(printf "%s" "$RES" | awk '{print $2}')
+            if [ "$RC" -eq 0 ]; then
+              if ! grep -q "CHECK_STREAM_PIPE.*failed=0" "$LOG" 2>/dev/null || ! grep -q "^STREAM_PIPE$" "$LOG" 2>/dev/null; then
+                RC=125
+              fi
+            fi
+            RATIO=$(( (MS * 100 + BOUND_MS / 2) / BOUND_MS ))
+            EXEC_LINE=$(grep -m1 "TAPE_EXECUTOR" "$PROD_ERR" 2>/dev/null || true)
+            printf "iter=%s %s\n" "$ITER" "${EXEC_LINE:-TAPE_EXECUTOR=missing}" >&2
+            EXEC=$(printf "%s" "$EXEC_LINE" | sed -E 's/.*TAPE_EXECUTOR(=|[[:space:]]+name=)//;s/[[:space:]].*//' || true)
+            if [ -z "$EXEC" ]; then EXEC="unknown"; fi
+            printf "%s\t%s\t%s\t%s\tosx/x86_64\tmac-ref65\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+              "$CAND_SHA" "$APE_SHA" "$RUN_ID" "$ATTEMPT" "$MS" "$BOUND_MS" "$RATIO" "$RC" "$CPU" "$ITER" "$EXEC" "$CACHE_KIND" "$RUNNER_NAME" >> "$OUT"
+          }
+
+          run_one 1 fresh "$ROOT/product-cache-1"
+          run_one 2 fresh "$ROOT/product-cache-2"
+          run_one 3 fresh "$ROOT/product-cache-3"
+          cat "$OUT"
+
+      - name: Upload receipt.tsv
+        if: always()
+        timeout-minutes: 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-ref-probe-receipt-${{ inputs.replica }}
+          path: |
+            receipt.tsv
+            prod-stderr-*.log
+            check-iter-*.log
+          if-no-files-found: warn

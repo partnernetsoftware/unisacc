@@ -1,0 +1,117 @@
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+/* tools/nn-mig-ratchet.cx -- report-only ratchet for nn migration discipline:
+ *   (1) --check-new [--strict] [--registry PATH] --files F1 F2 ...
+ *       Flags any new non-thin (>50 lines) classic unit under src/ or cx/ that is not
+ *       registered in the migration target registry (default: build/tape-units.tsv).
+ *   (2) --check-freeze [--strict] --version V --prev N --cur M
+ *       From v0.2.20 onward, requires vm-bytecode completion count M >= N + 3;
+ *       v0.2.19 and earlier are explicitly exempt.
+ * Check: tools/check-nn-mig-ratchet.cx. */
+
+static int is_classic_unit(const char *p) {
+    if (!p || !p[0]) return 0;
+    if (strncmp(p, "src/", 4) != 0 && strncmp(p, "cx/", 3) != 0) return 0;
+    size_t l = strlen(p);
+    if (l < 3 || strcmp(p + l - 3, ".cx") != 0) return 0;
+    if (strstr(p, "_m1.cx") || strstr(p, "_guest.cx")) return 0;
+    return 1;
+}
+
+static int count_lines(const char *path) {
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b) return -1;
+    int lines = 0;
+    for (size_t i = 0; i < n; i++) if (b[i] == '\n') lines++;
+    if (n > 0 && b[n - 1] != '\n') lines++;
+    free(b);
+    return lines;
+}
+
+static int parse_ver3(const char *v, int *maj, int *min, int *pat) {
+    if (!v) return -1;
+    if (v[0] == 'v') v++;
+    int a = 0, b = 0, c = 0;
+    const char *p = v;
+    if (*p < '0' || *p > '9') return -1;
+    while (*p >= '0' && *p <= '9') { a = a * 10 + (*p - '0'); p++; }
+    if (*p++ != '.') return -1;
+    if (*p < '0' || *p > '9') return -1;
+    while (*p >= '0' && *p <= '9') { b = b * 10 + (*p - '0'); p++; }
+    if (*p++ != '.') return -1;
+    if (*p < '0' || *p > '9') return -1;
+    while (*p >= '0' && *p <= '9') { c = c * 10 + (*p - '0'); p++; }
+    if (*p != 0) return -1;
+    *maj = a; *min = b; *pat = c;
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int mode = 0, strict = 0;
+    const char *reg_path = "build/tape-units.tsv";
+    const char *ver = "";
+    long prev_n = -1, cur_n = -1;
+    int files_start = -1;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--check-new")) mode = 1;
+        else if (!strcmp(argv[i], "--check-freeze")) mode = 2;
+        else if (!strcmp(argv[i], "--strict")) strict = 1;
+        else if (!strcmp(argv[i], "--registry") && i + 1 < argc) reg_path = argv[++i];
+        else if (!strcmp(argv[i], "--version") && i + 1 < argc) ver = argv[++i];
+        else if (!strcmp(argv[i], "--prev") && i + 1 < argc) prev_n = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--cur") && i + 1 < argc) cur_n = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--files")) { files_start = i + 1; break; }
+        else { fprintf(stderr, "nn-mig-ratchet: unknown arg %s\n", argv[i]); return 2; }
+    }
+
+    if (mode == 1) {
+        size_t rn = 0;
+        char *rb = cx_read(reg_path, &rn);
+        if (!rb) { fprintf(stderr, "nn-mig-ratchet: cannot read registry %s\n", reg_path); return 2; }
+        int checked = 0, findings = 0;
+        if (files_start > 0) {
+            for (int i = files_start; i < argc; i++) {
+                const char *f = argv[i];
+                if (!is_classic_unit(f)) continue;
+                int lc = count_lines(f);
+                if (lc <= 50) continue; /* thin wrapper exempt */
+                checked++;
+                if (!strstr(rb, f)) {
+                    findings++;
+                    printf("NN_MIG_FINDING\tfile=%s\tlines=%d\treason=unregistered-classic-unit\n", f, lc);
+                }
+            }
+        }
+        free(rb);
+        const char *verdict = findings == 0 ? "PASS" : (strict ? "REFUSE" : "REPORT");
+        printf("NN_MIG_SUMMARY\tmode=%s\tchecked=%d\tfindings=%d\tverdict=%s\n",
+               strict ? "strict" : "report-only", checked, findings, verdict);
+        return (strict && findings > 0) ? 1 : 0;
+    }
+
+    if (mode == 2) {
+        int maj = 0, min = 0, pat = 0;
+        if (parse_ver3(ver, &maj, &min, &pat) || prev_n < 0 || cur_n < 0) {
+            fprintf(stderr, "nn-mig-ratchet: --check-freeze needs --version V --prev N --cur M\n");
+            return 2;
+        }
+        int enforced = (maj > 0) || (maj == 0 && min > 2) || (maj == 0 && min == 2 && pat >= 20);
+        if (!enforced) {
+            printf("NN_MIG_FREEZE\tversion=%s\tstatus=EXEMPT\tprev=%ld\tcur=%ld\n", ver, prev_n, cur_n);
+            return 0;
+        }
+        long delta = cur_n - prev_n;
+        int ok = (delta >= 3);
+        const char *verdict = ok ? "PASS" : (strict ? "REFUSE" : "REPORT");
+        printf("NN_MIG_FREEZE\tversion=%s\tstatus=%s\tprev=%ld\tcur=%ld\tdelta=%ld\tneed=3\n",
+               ver, verdict, prev_n, cur_n, delta);
+        return (strict && !ok) ? 1 : 0;
+    }
+
+    fprintf(stderr, "usage: nn-mig-ratchet.cx --check-new [--strict] [--registry P] --files ... | --check-freeze [--strict] --version V --prev N --cur M\n");
+    return 2;
+}

@@ -1,0 +1,378 @@
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/host-toolchain.cx -- host toolchain ledger & R1-R5 ratchet (report-only by default).
+ *   host-toolchain --check [--strict] [--root DIR] [--ledger FILE]
+ *   host-toolchain --write [--root DIR] [--ledger FILE]
+ * Ledger schema (build/host-toolchain.tsv):
+ *   # baseline_total=N baseline_release=3
+ *   id  site  tool  argv_class  class  ships  identity  exit_plan  added
+ * Rules:
+ *   R1: every host-toolchain argv[0] literal under tools/ and tests/ (excl. product-subcommand allowlist) has a row
+ *   R2: every ledger row has a live site (file + anchored literal)
+ *   R3: class=release rows <= baseline_release (3), and ships != '-' requires identity=pinned
+ *   R4: class=release rows require non-empty exit_plan (!= '-')
+ *   R5: total rows <= baseline_total
+ * Check: tools/check-host-toolchain.cx. */
+
+static long ht_atol(const char *s) {
+    long v = 0;
+    if (!s) return 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    return v;
+}
+
+static int ht_excluded_file(const char *rel) {
+    if (strstr(rel, "archive-ar-cases.cx")) return 1;
+    if (strstr(rel, "check-runcache-root.cx")) return 1;
+    if (strstr(rel, "link-undefined-function.cx")) return 1;
+    if (strstr(rel, "driver-diagnostics.cx")) return 1;
+    if (strstr(rel, "link-edge-cases.cx")) return 1;
+    if (strstr(rel, "check-guard-hook.cx")) return 1;
+    if (strstr(rel, "random-expr.cx")) return 1;
+    if (strstr(rel, "check-host-toolchain.cx")) return 1;
+    if (strstr(rel, "host-toolchain.cx")) return 1;
+    return 0;
+}
+
+static const char *ht_match_tool_argv(const char *ln, int len) {
+    static const char *tools[] = {
+        "cc", "gcc", "clang", "as", "ld", "ar", "objcopy", "strip", "python", "python3", "perl", 0
+    };
+    const char *b = memchr(ln, '{', (size_t)len);
+    while (b) {
+        const char *p = b + 1;
+        while (p < ln + len && (*p == ' ' || *p == '\t')) p++;
+        if (p < ln + len && *p == '"') {
+            p++;
+            const char *q = memchr(p, '"', (size_t)(ln + len - p));
+            if (q && q > p) {
+                size_t tl = (size_t)(q - p);
+                const char *after = q + 1;
+                while (after < ln + len && (*after == ' ' || *after == '\t')) after++;
+                if (after < ln + len && *after == ',') {
+                    for (int i = 0; tools[i]; i++) {
+                        if (strlen(tools[i]) == tl && !strncmp(p, tools[i], tl)) return tools[i];
+                    }
+                }
+            }
+        }
+        b = memchr(b + 1, '{', (size_t)(ln + len - (b + 1)));
+    }
+    return 0;
+}
+
+typedef struct {
+    char id[64];
+    char site[256];
+    char tool[32];
+    char argv_class[32];
+    char cls[32];
+    char ships[64];
+    char identity[32];
+    char exit_plan[128];
+    char added[32];
+    int matched;
+} ht_row;
+
+static ht_row g_rows[512];
+static int g_nrows = 0;
+static int g_base_total = 0;
+static int g_base_release = 2;
+static int g_findings = 0;
+
+static void ht_emit(const char *rule, const char *detail) {
+    g_findings++;
+    printf("HOST_TOOLCHAIN_FINDING\trule=%s\tdetail=%s\n", rule, detail);
+}
+
+static int ht_fld(const char *l, int len, int k, char *out, size_t cap) {
+    int f = 0, s = 0;
+    for (int i = 0; i <= len; i++) {
+        if (i == len || l[i] == '\t') {
+            if (f == k) {
+                size_t m = (size_t)(i - s);
+                if (m >= cap) m = cap - 1;
+                if (m > 0) mm_copy(out, (long)cap, l + s, (long)m);
+                out[m] = 0;
+                return 0;
+            }
+            f++; s = i + 1;
+        }
+    }
+    if (cap) out[0] = 0;
+    return -1;
+}
+
+static int ht_load_ledger(const char *path) {
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b) return -1;
+    g_nrows = 0; g_base_total = 0; g_base_release = 2;
+    size_t i = 0;
+    while (i < n) {
+        size_t s = i;
+        while (i < n && b[i] != '\n') i++;
+        int len = (int)(i - s);
+        if (len > 0 && b[s + len - 1] == '\r') len--;
+        if (len > 0) {
+            const char *ln = b + s;
+            if (ln[0] == '#') {
+                char tmp[256]; int cl = len < 255 ? len : 255;
+                mm_copy(tmp, 256, ln, cl); tmp[cl] = 0;
+                char *bt = strstr(tmp, "baseline_total=");
+                if (bt) g_base_total = (int)ht_atol(bt + 15);
+                char *br = strstr(tmp, "baseline_release=");
+                if (br) g_base_release = (int)ht_atol(br + 17);
+            } else if (strncmp(ln, "id\t", 3) != 0 && g_nrows < 512) {
+                ht_row *r = &g_rows[g_nrows];
+                memset(r, 0, sizeof *r);
+                if (!ht_fld(ln, len, 0, r->id, sizeof r->id) &&
+                    !ht_fld(ln, len, 1, r->site, sizeof r->site) &&
+                    !ht_fld(ln, len, 2, r->tool, sizeof r->tool) &&
+                    !ht_fld(ln, len, 3, r->argv_class, sizeof r->argv_class) &&
+                    !ht_fld(ln, len, 4, r->cls, sizeof r->cls) &&
+                    !ht_fld(ln, len, 5, r->ships, sizeof r->ships) &&
+                    !ht_fld(ln, len, 6, r->identity, sizeof r->identity) &&
+                    !ht_fld(ln, len, 7, r->exit_plan, sizeof r->exit_plan) &&
+                    !ht_fld(ln, len, 8, r->added, sizeof r->added)) {
+                    g_nrows++;
+                }
+            }
+        }
+        if (i < n && b[i] == '\n') i++;
+    }
+    free(b);
+    return 0;
+}
+
+typedef struct {
+    char site[256];
+    char tool[32];
+} ht_site;
+
+static ht_site g_sites[512];
+static int g_nsites = 0;
+
+static void ht_scan_file(const char *root, const char *rel) {
+    if (ht_excluded_file(rel)) return;
+    char full[1024];
+    if (cx_fmt(full, sizeof full, "%s/%s", root, rel)) return;
+    size_t n = 0;
+    char *b = cx_read(full, &n);
+    if (!b) return;
+    size_t i = 0;
+    while (i < n) {
+        size_t s = i;
+        while (i < n && b[i] != '\n') i++;
+        int len = (int)(i - s);
+        if (len > 0 && b[s + len - 1] == '\r') len--;
+        const char *tool = ht_match_tool_argv(b + s, len);
+        if (!tool) {
+            /* Also detect host compiler invoked via variable ccpath in argv initializers (e.g. hostseed-step.cx) */
+            char tmp[512]; int cl = len < 511 ? len : 511;
+            mm_copy(tmp, 512, b + s, cl); tmp[cl] = 0;
+            if (strstr(tmp, "ccpath") && (strstr(tmp, ",ccpath,") || strstr(tmp, ", ccpath,") || strstr(tmp, "{ccpath,")))
+                tool = "var-ccpath";
+        }
+        if (tool && g_nsites < 512) {
+            char key[256];
+            int is_var = !strcmp(tool, "var-ccpath");
+            if (!cx_fmt(key, sizeof key, is_var ? "%s:%s" : "%s:\"%s\"", rel, tool)) {
+                int dup = 0;
+                for (int k = 0; k < g_nsites; k++) if (!strcmp(g_sites[k].site, key)) { dup = 1; break; }
+                if (!dup) {
+                    tx_copy(g_sites[g_nsites].site, sizeof g_sites[g_nsites].site, key, strlen(key));
+                    tx_copy(g_sites[g_nsites].tool, sizeof g_sites[g_nsites].tool, is_var ? "cc" : tool, is_var ? 2 : strlen(tool));
+                    g_nsites++;
+                }
+            }
+        }
+        if (i < n && b[i] == '\n') i++;
+    }
+    free(b);
+}
+
+static void ht_scan_dir(const char *root, const char *sub) {
+    char dpath[1024];
+    if (cx_fmt(dpath, sizeof dpath, "%s/%s", root, sub)) return;
+    DIR *dp = opendir(dpath);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != 0) {
+        const char *nm = de->d_name;
+        if (!nm[0] || nm[0] == '.') continue;
+        size_t nl = strlen(nm);
+        if (nl > 3 && !strcmp(nm + nl - 3, ".cx")) {
+            char rel[512];
+            if (!cx_fmt(rel, sizeof rel, "%s/%s", sub, nm)) ht_scan_file(root, rel);
+        }
+    }
+    closedir(dp);
+}
+
+static int ht_word_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+}
+
+static void ht_scan_wf_file(const char *root, const char *rel) {
+    char full[1024];
+    if (cx_fmt(full, sizeof full, "%s/%s", root, rel)) return;
+    size_t n = 0;
+    char *b = cx_read(full, &n);
+    if (!b) return;
+    static const char *wtools[] = { "gcc", "clang", "objcopy", "strip", "python3", "perl", 0 };
+    size_t i = 0;
+    while (i < n) {
+        size_t s = i;
+        while (i < n && b[i] != '\n') i++;
+        int len = (int)(i - s);
+        if (len > 0 && b[s + len - 1] == '\r') len--;
+        if (len > 0) {
+            char tmp[1024]; int cl = len < 1023 ? len : 1023;
+            mm_copy(tmp, 1024, b + s, cl); tmp[cl] = 0;
+            const char *t = tmp; while (*t == ' ' || *t == '\t') t++;
+            if (*t != '#') {
+                for (int w = 0; wtools[w]; w++) {
+                    const char *hit = strstr(t, wtools[w]);
+                    size_t wl = strlen(wtools[w]);
+                    if (hit && (hit == t || !ht_word_char(hit[-1])) && !ht_word_char(hit[wl])) {
+                        char key[256];
+                        if (!cx_fmt(key, sizeof key, "%s:%s", rel, wtools[w])) {
+                            int dup = 0;
+                            for (int k = 0; k < g_nsites; k++) if (!strcmp(g_sites[k].site, key)) { dup = 1; break; }
+                            if (!dup && g_nsites < 512) {
+                                tx_copy(g_sites[g_nsites].site, sizeof g_sites[g_nsites].site, key, strlen(key));
+                                tx_copy(g_sites[g_nsites].tool, sizeof g_sites[g_nsites].tool, wtools[w], wl);
+                                g_nsites++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (i < n && b[i] == '\n') i++;
+    }
+    free(b);
+}
+
+static void ht_scan_workflows(const char *root) {
+    char dpath[1024];
+    if (cx_fmt(dpath, sizeof dpath, "%s/.github/workflows", root)) return;
+    DIR *dp = opendir(dpath);
+    if (!dp) return;
+    struct dirent *de;
+    while ((de = readdir(dp)) != 0) {
+        const char *nm = de->d_name;
+        if (!nm[0] || nm[0] == '.') continue;
+        size_t nl = strlen(nm);
+        if (nl > 4 && !strcmp(nm + nl - 4, ".yml")) {
+            char rel[512];
+            if (!cx_fmt(rel, sizeof rel, ".github/workflows/%s", nm)) ht_scan_wf_file(root, rel);
+        }
+    }
+    closedir(dp);
+}
+
+static int cmd_write(const char *root, const char *ledger) {
+    g_nsites = 0;
+    ht_scan_dir(root, "tools");
+    ht_scan_dir(root, "tests");
+    ht_scan_workflows(root);
+    /* Sort sites deterministically */
+    for (int i = 0; i < g_nsites; i++) {
+        for (int j = i + 1; j < g_nsites; j++) {
+            if (strcmp(g_sites[i].site, g_sites[j].site) > 0) {
+                ht_site t = g_sites[i]; g_sites[i] = g_sites[j]; g_sites[j] = t;
+            }
+        }
+    }
+    FILE *f = fopen(ledger, "wb");
+    if (!f) { fprintf(stderr, "REFUSE host-toolchain: cannot write %s\n", ledger); return 2; }
+    fprintf(f, "# baseline_total=%d baseline_release=2\n", g_nsites);
+    fprintf(f, "id\tsite\ttool\targv_class\tclass\tships\tidentity\texit_plan\tadded\n");
+    for (int i = 0; i < g_nsites; i++) {
+        int is_wf = !strncmp(g_sites[i].site, ".github/workflows/", 18);
+        int is_var = (strstr(g_sites[i].site, ":var-ccpath") != 0);
+        const char *acls = is_wf ? "workflow-run" : (is_var ? "var-ccpath" : "argv0-literal");
+        const char *cls = is_wf ? "ci" :
+                          (!strncmp(g_sites[i].site, "tools/check-", 12) || !strncmp(g_sites[i].site, "tests/", 6)) ? "test" :
+                          (!strncmp(g_sites[i].site, "tools/chain-", 12)) ? "chain" : "dev";
+        const char *ships = "-";
+        const char *ident = "none";
+        const char *eplan = "-";
+        if (!strncmp(g_sites[i].site, "tools/tape-sidecar-build.cx:", 28)) {
+            cls = "release"; ships = "tapemode.so"; ident = "pinned"; eplan = "v0.3-native-asm-executor";
+        } else if (!strncmp(g_sites[i].site, "tools/hostseed-step.cx:", 23)) {
+            cls = "release"; ships = "hostseed"; ident = "pinned"; eplan = "v0.3-selfhost-no-hostseed";
+        }
+        fprintf(f, "ht-%03d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t2026-12-09\n",
+            i + 1, g_sites[i].site, g_sites[i].tool, acls, cls, ships, ident, eplan);
+    }
+    fclose(f);
+    printf("HOST_TOOLCHAIN_WRITE\tledger=%s\trows=%d\n", ledger, g_nsites);
+    return 0;
+}
+
+static int cmd_check(const char *root, const char *ledger, int strict) {
+    if (ht_load_ledger(ledger) != 0) {
+        fprintf(stderr, "REFUSE host-toolchain: cannot read %s\n", ledger);
+        return 2;
+    }
+    g_nsites = 0; g_findings = 0;
+    ht_scan_dir(root, "tools");
+    ht_scan_dir(root, "tests");
+    ht_scan_workflows(root);
+
+    /* R1: every scanned site must have a row */
+    for (int i = 0; i < g_nsites; i++) {
+        int found = 0;
+        for (int r = 0; r < g_nrows; r++) {
+            if (!strcmp(g_rows[r].site, g_sites[i].site)) { g_rows[r].matched = 1; found = 1; break; }
+        }
+        if (!found) ht_emit("R1_UNREGISTERED", g_sites[i].site);
+    }
+    /* R2: every row must have a live site */
+    int rel_n = 0;
+    for (int r = 0; r < g_nrows; r++) {
+        if (!g_rows[r].matched) ht_emit("R2_STALE_ROW", g_rows[r].site);
+        if (!strcmp(g_rows[r].cls, "release")) {
+            rel_n++;
+            /* R3: ships != '-' requires identity=pinned */
+            if (strcmp(g_rows[r].ships, "-") != 0 && strcmp(g_rows[r].identity, "pinned") != 0)
+                ht_emit("R3_RELEASE_UNPINNED", g_rows[r].id);
+            /* R4: release rows require exit_plan */
+            if (!g_rows[r].exit_plan[0] || !strcmp(g_rows[r].exit_plan, "-"))
+                ht_emit("R4_RELEASE_EXIT_PLAN", g_rows[r].id);
+        }
+    }
+    /* R3: release count <= baseline_release */
+    if (rel_n > g_base_release) {
+        char d[64]; cx_fmt(d, sizeof d, "release=%d baseline=%d", rel_n, g_base_release);
+        ht_emit("R3_RELEASE_OVER_BASELINE", d);
+    }
+    /* R5: total rows <= baseline_total */
+    if (g_base_total > 0 && g_nrows > g_base_total) {
+        char d[64]; cx_fmt(d, sizeof d, "total=%d baseline=%d", g_nrows, g_base_total);
+        ht_emit("R5_TOTAL_OVER_BASELINE", d);
+    }
+    const char *verdict = strict ? (g_findings ? "FAIL" : "PASS") : "REPORT";
+    printf("HOST_TOOLCHAIN_SUMMARY\trows=%d\tsites=%d\trelease=%d\tfindings=%d\tmode=%s\tverdict=%s\n",
+        g_nrows, g_nsites, rel_n, g_findings, strict ? "strict" : "report-only", verdict);
+    return (strict && g_findings) ? 1 : 0;
+}
+
+int main(int argc, char **argv) {
+    int mode = 0, strict = 0;
+    const char *root = ".", *ledger = "build/host-toolchain.tsv";
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--check")) mode = 1;
+        else if (!strcmp(argv[i], "--write")) mode = 2;
+        else if (!strcmp(argv[i], "--strict")) strict = 1;
+        else if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
+        else if (!strcmp(argv[i], "--ledger") && i + 1 < argc) ledger = argv[++i];
+        else { fprintf(stderr, "REFUSE host-toolchain: unknown arg %s\n", argv[i]); return 2; }
+    }
+    if (mode == 2) return cmd_write(root, ledger);
+    return cmd_check(root, ledger, strict);
+}

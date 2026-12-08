@@ -86,6 +86,12 @@ int main(void) {
            "HOME=%s/none UNISACC_CXPKGS=%s/none %s --root %s/root2 --cache %s/c --snapshot 2>&1; echo rc=$?; test -d %s/root2/cx/foo && ! test -L %s/root2/cx/foo && echo kept", d, d, d, d, tool, d, d, d, d);
     run_sh(cmd, out, sizeof out);
     expect("snapshot-tracked-skip", has_str(out, "STD_MAT\tSKIP\tpackage=foo\treason=tracked-mirror") && has_str(out, "rc=0") && has_str(out, "kept"), out);
+    /* (9b) --snapshot into a dir holding only a repo-owned leaf (not a tracked mirror): must materialize pinned leaves and keep own leaf */
+    cx_fmt(cmd, sizeof cmd, "mkdir -p %s/root10/cx/foo && cp -r %s/root/build %s/root10/ && printf 'own\\n' > %s/root10/cx/foo/own.cx && "
+           "%s --root %s/root10 --cxpkgs %s/pk --cache %s/c --snapshot 2>&1; echo rc10=$?; test -f %s/root10/cx/foo/own.cx && test -f %s/root10/cx/foo/a.cx && test -L %s/root10/cx/foo/l && echo materialized",
+           d, d, d, d, tool, d, d, d, d, d, d);
+    run_sh(cmd, out, sizeof out);
+    expect("snapshot-own-leaf-materializes", has_str(out, "STD_MAT\tOK\tpackage=foo") && !has_str(out, "STD_MAT\tSKIP") && has_str(out, "rc10=0") && has_str(out, "materialized"), out);
     /* (10) snapshot whose pin table has no product row: SKIP no-package, rc 0; no pin table at all: SKIP no-pin-table, rc 0 */
     cx_fmt(cmd, sizeof cmd, "mkdir -p %s/root5/build %s/root6 && printf 'package\\trepo\\tcommit\\tupstream_path\\tmirror_path\\tmanifest_sha256\\tscope\\n' > %s/root5/build/ext-package-pins.tsv && "
            "HOME=%s/none UNISACC_CXPKGS=%s/none %s --root %s/root5 --cache %s/c --snapshot 2>&1; echo rc5=$?; HOME=%s/none %s --root %s/root6 --cache %s/c --copy 2>&1; echo rc6=$?; %s --root %s/root6 --cache %s/c 2>&1; echo rc7=$?",
@@ -131,6 +137,65 @@ int main(void) {
     expect("bootstrap-explicit-pkgs-no-fallback", has_str(out, "reason=cx-pkgs-missing") && has_str(out, "rc=1"), out);
     run_sh("sh tools/std-bootstrap.sh --pkgs 2>&1; echo rc=$?", out, sizeof out);
     expect("bootstrap-explicit-pkgs-missing-argument", has_str(out, "usage: std-bootstrap.sh --pkgs DIR") && has_str(out, "rc=2"), out);
+
+    /* (9) core.autocrlf=true (Windows default) must not corrupt archived cxroot.tsv with CRLF */
+    cx_fmt(cmd, sizeof cmd,
+           "mkdir -p %s/pk_crlf/std && printf 'CXROOT1\\n' > %s/pk_crlf/cxroot.tsv && printf 'x\\n' > %s/pk_crlf/std/a.cx && "
+           "git -C %s/pk_crlf init -q && git -C %s/pk_crlf config user.email t@t && git -C %s/pk_crlf config user.name t && "
+           "git -C %s/pk_crlf add . && git -C %s/pk_crlf commit -q -m init && "
+           "GIT_CONFIG_PARAMETERS=\"'core.autocrlf=true'\" sh tools/std-bootstrap.sh --pkgs %s/pk_crlf --cache %s/c4 2>&1; echo rc=$?",
+           d, d, d, d, d, d, d, d, d, d);
+    run_sh(cmd, out, sizeof out);
+    expect("bootstrap-autocrlf-true-no-cxroot-crlf", !has_str(out, "first line is not CXROOT1"), out);
+
+    /* (10) Windows tar link recovery fixtures: missing entry, 0-byte stub, wrong-bytes file */
+    {
+        char wt[512];
+        cx_fmt(cmd, sizeof cmd,
+               "mkdir -p %s/wr/build/ext-package-files %s/wpk/std/core %s/wbin && "
+               "ln -s ../mem %s/wpk/std/core/mem && printf 'int x;\\n' > %s/wpk/std/core/a.cx && "
+               "git -C %s/wpk init -q && git -C %s/wpk config user.email t@t && git -C %s/wpk config user.name t && "
+               "git -C %s/wpk add . && git -C %s/wpk commit -q -m init",
+               d, d, d, d, d, d, d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        cx_fmt(cmd, sizeof cmd,
+               "CM=$(git -C %s/wpk rev-parse HEAD); "
+               "SH_A=$(sha256sum %s/wpk/std/core/a.cx | awk '{print $1}'); "
+               "SH_L=$(printf '../mem' | sha256sum | awk '{print $1}'); "
+               "printf 'path\\tmirror\\tmode\\tsha256\\na.cx\\ta.cx\\t100644\\t%%s\\nmem\\tmem\\t120000\\t%%s\\n' \"$SH_A\" \"$SH_L\" > %s/wr/build/ext-package-files/core.tsv; "
+               "MSH=$(sha256sum %s/wr/build/ext-package-files/core.tsv | awk '{print $1}'); "
+               "printf 'package\\trepo\\tcommit\\tupstream_path\\tmirror_path\\tmanifest_sha256\\tscope\\ncore\\tcx-pkgs\\t%%s\\tstd/core\\tcx/core\\t%%s\\tchain\\n' \"$CM\" \"$MSH\" > %s/wr/build/ext-package-pins.tsv",
+               d, d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        cx_fmt(wt, sizeof wt, "%s/wbin/tar", d);
+        const char *fake_tar =
+            "#!/bin/sh\n"
+            "/usr/bin/tar \"$@\" || /bin/tar \"$@\"\n"
+            "DST=\"\"\n"
+            "for a in \"$@\"; do if [ \"$PREV\" = \"-C\" ]; then DST=\"$a\"; fi; PREV=\"$a\"; done\n"
+            "if [ -n \"$DST\" ] && [ -e \"$DST/std/core/mem\" -o -L \"$DST/std/core/mem\" ]; then\n"
+            "  rm -f \"$DST/std/core/mem\"\n"
+            "  case \"$FAKE_TAR_MODE\" in\n"
+            "    zero) : > \"$DST/std/core/mem\" ;;\n"
+            "    wrong) printf 'corrupted' > \"$DST/std/core/mem\" ;;\n"
+            "  esac\n"
+            "fi\n";
+        cx_write(wt, fake_tar, strlen(fake_tar));
+        cx_fmt(cmd, sizeof cmd, "chmod +x %s", wt);
+        run_sh(cmd, out, sizeof out);
+
+        cx_fmt(cmd, sizeof cmd, "PATH=%s/wbin:$PATH FAKE_TAR_MODE=missing sh ./unisacc.com tools/std-materialize.cx -- materialize --root %s/wr --cxpkgs %s/wpk --cache %s/wc1 --copy 2>&1", d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        expect("winlink-tar-skip-missing-recovered", has_str(out, "STD_MAT_RECOVER\tpath=std/core/mem\tkind=?\tsize=-1") && has_str(out, "STD_MAT\tOK\tpackage=core"), out);
+
+        cx_fmt(cmd, sizeof cmd, "rm -rf %s/wr/cx && PATH=%s/wbin:$PATH FAKE_TAR_MODE=zero sh ./unisacc.com tools/std-materialize.cx -- materialize --root %s/wr --cxpkgs %s/wpk --cache %s/wc2 --copy 2>&1", d, d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        expect("winlink-tar-0byte-stub-recovered", has_str(out, "STD_MAT_RECOVER\tpath=std/core/mem\tkind=f\tsize=0") && has_str(out, "STD_MAT\tOK\tpackage=core"), out);
+
+        cx_fmt(cmd, sizeof cmd, "rm -rf %s/wr/cx && PATH=%s/wbin:$PATH FAKE_TAR_MODE=wrong sh ./unisacc.com tools/std-materialize.cx -- materialize --root %s/wr --cxpkgs %s/wpk --cache %s/wc3 --copy 2>&1", d, d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        expect("winlink-tar-wrong-bytes-recovered", has_str(out, "STD_MAT_RECOVER\tpath=std/core/mem\tkind=f\tsize=9") && has_str(out, "STD_MAT\tOK\tpackage=core"), out);
+    }
 
     cx_fmt(cmd, sizeof cmd, "chmod -R u+w %s; rm -rf %s", d, d);
     run_sh(cmd, out, sizeof out);

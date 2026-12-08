@@ -1,0 +1,122 @@
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/slice-r1.cx -- report-only R1 source-closure gauge for nn slice units.
+   R1: the original logic implementation of a migrated unit is no longer in the product closure.
+   Inputs: exec/facts/tape-units.tsv (unit, root_key, m1_source) and build/core-closure.tsv
+   (generated use-closure of the product roots, target lnx-x86_64 by default).
+   Original of a unit = closure entry whose basename is <root_key stem>.cx.
+   Referencers = other closure files with a `#pragma cx|unisa use` whose last dotted
+   component equals the original's module name.
+   Usage: slice-r1.cx -- [--root DIR] [--units TSV] [--closure TSV] [--target T]
+   Always exits 0 on a complete report (report-only); 2 on unreadable input. */
+
+#define R1_MAXC 2048
+static char *cl_path[R1_MAXC]; static char cl_via[R1_MAXC][16]; static int ncl = 0;
+
+static int field(const char *ln, long n, int k, char *out, long cap) {
+    long i = 0; int f = 0;
+    while (i < n && f < k) { if (ln[i] == '\t') f++; i++; }
+    if (f < k) return 1;
+    long j = i; while (j < n && ln[j] != '\t') j++;
+    if (j - i >= cap) return 1;
+    mm_copy(out, cap, ln + i, j - i); out[j - i] = 0; return 0;
+}
+static const char *base(const char *p) { const char *b = p; for (; *p; p++) if (*p == '/') b = p + 1; return b; }
+
+/* module name declared in file, or "" */
+static void modname(const char *root, const char *rel, char *out, long cap) {
+    char p[1024]; long n = 0; out[0] = 0;
+    if (cx_fmt(p, sizeof p, "%s/%s", root, rel)) return;
+    char *b = cx_read(p, &n); if (!b) return;
+    for (long i = 0; i < n; ) {
+        long e = i; while (e < n && b[e] != '\n') e++;
+        if (e - i > 8 && b[i] == '#') {
+            char ln[512]; long m = e - i < 511 ? e - i : 511; mm_copy(ln, 512, b + i, m); ln[m] = 0;
+            char *k = strstr(ln, " module ");
+            if (strstr(ln, "pragma") && k) { k += 8; while (*k == ' ') k++; long q = 0; while (k[q] && k[q] != ' ' && k[q] != '\r' && q < cap - 1) { out[q] = k[q]; q++; } out[q] = 0; free(b); return; }
+        }
+        i = e + 1;
+    }
+    free(b);
+}
+/* does file use module mod (last dotted component match)? returns line number or 0 */
+static long uses(const char *root, const char *rel, const char *mod) {
+    char p[1024]; long n = 0, line = 0;
+    if (cx_fmt(p, sizeof p, "%s/%s", root, rel)) return 0;
+    char *b = cx_read(p, &n); if (!b) return 0;
+    for (long i = 0; i < n; ) {
+        long e = i; while (e < n && b[e] != '\n') e++; line++;
+        if (e - i > 8 && b[i] == '#') {
+            char ln[512]; long m = e - i < 511 ? e - i : 511; mm_copy(ln, 512, b + i, m); ln[m] = 0;
+            char *k = strstr(ln, " use ");
+            if (strstr(ln, "pragma") && k) {
+                k += 5;
+                while (*k) {
+                    while (*k == ' ' || *k == ',') k++;
+                    char w[256]; int q = 0; while (k[q] && k[q] != ' ' && k[q] != ',' && k[q] != '\r' && q < 255) { w[q] = k[q]; q++; } w[q] = 0; k += q;
+                    if (!q) break;
+                    const char *last = w; for (char *t = w; *t; t++) if (*t == '.') last = t + 1;
+                    if (!strcmp(last, mod)) { free(b); return line; }
+                }
+            }
+        }
+        i = e + 1;
+    }
+    free(b); return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *root = ".", *units = "exec/facts/tape-units.tsv", *clo = "build/core-closure.tsv", *tgt = "lnx-x86_64";
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (!strcmp(argv[i], "--root")) root = argv[i + 1];
+        else if (!strcmp(argv[i], "--units")) units = argv[i + 1];
+        else if (!strcmp(argv[i], "--closure")) clo = argv[i + 1];
+        else if (!strcmp(argv[i], "--target")) tgt = argv[i + 1];
+        else { fprintf(stderr, "slice-r1: unknown arg %s\n", argv[i]); return 2; }
+    }
+    char p[1024]; long n = 0;
+    if (cx_fmt(p, sizeof p, "%s/%s", root, clo)) return 2;
+    char *cb = cx_read(p, &n); if (!cb) { fprintf(stderr, "slice-r1: cannot read %s\n", p); return 2; }
+    for (long i = 0; i < n; ) {
+        long e = i; while (e < n && cb[e] != '\n') e++;
+        char t[64], u[512];
+        if (cb[i] != '#' && !field(cb + i, e - i, 0, t, sizeof t) && !strcmp(t, tgt) && !field(cb + i, e - i, 1, u, sizeof u) && ncl < R1_MAXC) {
+            cl_path[ncl] = strdup(u); if (field(cb + i, e - i, 3, cl_via[ncl], 16)) cl_via[ncl][0] = 0; ncl++;
+        }
+        i = e + 1;
+    }
+    free(cb);
+    if (cx_fmt(p, sizeof p, "%s/%s", root, units)) return 2;
+    char *ub = cx_read(p, &n); if (!ub) { fprintf(stderr, "slice-r1: cannot read %s\n", p); return 2; }
+    int rows = 0, linked = 0, hdr = 1;
+    for (long i = 0; i < n; ) {
+        long e = i; while (e < n && ub[e] != '\n') e++;
+        char unit[128], rk[256], m1[512];
+        if (e > i && ub[i] != '#' && !field(ub + i, e - i, 0, unit, sizeof unit) && !field(ub + i, e - i, 1, rk, sizeof rk) && !field(ub + i, e - i, 2, m1, sizeof m1)) {
+            if (hdr && !strcmp(unit, "unit")) { hdr = 0; i = e + 1; continue; }
+            hdr = 0;
+            char stem[256]; cx_fmt(stem, sizeof stem, "%s", rk);
+            long sl = (long)strlen(stem); if (sl > 2 && !strcmp(stem + sl - 2, ".o")) stem[sl - 2] = 0;
+            char want[300]; cx_fmt(want, sizeof want, "%s.cx", stem);
+            int oi = -1; for (int c = 0; c < ncl; c++) if (!strcmp(base(cl_path[c]), want)) { oi = c; break; }
+            char mod[256]; mod[0] = 0;
+            if (oi >= 0) modname(root, cl_path[oi], mod, sizeof mod);
+            if (!mod[0]) cx_fmt(mod, sizeof mod, "%s", stem);
+            int refs = 0; char first[600]; cx_fmt(first, sizeof first, "-");
+            for (int c = 0; c < ncl; c++) {
+                if (c == oi) continue;
+                long ln = uses(root, cl_path[c], mod);
+                if (ln) { if (!refs) cx_fmt(first, sizeof first, "%s:%ld", cl_path[c], ln); refs++; }
+            }
+            int ol = oi >= 0;
+            linked += ol; rows++;
+            printf("SLICE_R1 unit=%s m1=%s original=%s module=%s via=%s referencers=%d original_linked=%d path_of_first_referencer=%s\n",
+                unit, m1, oi >= 0 ? cl_path[oi] : "-", mod, oi >= 0 && cl_via[oi][0] ? cl_via[oi] : "-", refs, ol, first);
+        }
+        i = e + 1;
+    }
+    free(ub);
+    printf("SLICE_R1_SUMMARY units=%d original_linked=%d r1_green=%d target=%s closure=%s closure_files=%d\n", rows, linked, rows - linked, tgt, clo, ncl);
+    return 0;
+}

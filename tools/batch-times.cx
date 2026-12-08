@@ -24,6 +24,7 @@
 #pragma unisa use sys.io
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
+#pragma cx use sys.time
 #pragma unisa use text.text
 #pragma unisa use text.fmt
 #pragma unisa use mem.bytes
@@ -45,6 +46,8 @@ typedef struct {
     int timeouts;
     int fails;
     char source[512];
+    char last_cand[80];
+    long last_mtime;
 } BtBatch;
 
 static BtBatch bt_batches[BT_MAX_BATCHES];
@@ -515,19 +518,79 @@ static void bt_buf_puts(BtBuf *bb, const char *s) {
     bt_buf_put(bb, s, strlen(s));
 }
 
+static void bt_ingest_receipt_file(const char *path) {
+    sy_stat_t st;
+    long mtime = 0;
+    if (sy_stat(path, &st) == 0) mtime = (long)st.mtime;
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b) return;
+    size_t i = 0;
+    while (i < n) {
+        size_t s = i;
+        while (i < n && b[i] != '\n') i++;
+        size_t l = i - s;
+        if (i < n && b[i] == '\n') i++;
+        if (l > 10 && !memcmp(b + s, "BATCH", 5) && !memcmp(b + s + 5, "_RUN\t", 5)) {
+            char line[1024];
+            size_t cl = l < sizeof line - 1 ? l : sizeof line - 1;
+            mm_copy(line, sizeof line, b + s, cl); line[cl] = 0;
+            const char *idp = strstr(line, "id=");
+            const char *cp = strstr(line, "candidate=");
+            if (idp) {
+                idp += 3;
+                char id[128]; int il = 0;
+                while (idp[il] && idp[il] != '\t' && idp[il] != ' ' && il < 127) { id[il] = idp[il]; il++; }
+                id[il] = 0;
+                char cand[80]; cand[0] = 0;
+                if (cp) {
+                    cp += 10;
+                    int kl = 0;
+                    while (cp[kl] && cp[kl] != '\t' && cp[kl] != ' ' && kl < 79) { cand[kl] = cp[kl]; kl++; }
+                    cand[kl] = 0;
+                }
+                for (int bi = 0; bi < bt_nbatches; bi++) {
+                    if (tx_eqz(bt_batches[bi].id, id)) {
+                        if (mtime >= bt_batches[bi].last_mtime) {
+                            bt_batches[bi].last_mtime = mtime;
+                            if (cand[0]) cx_fmt(bt_batches[bi].last_cand, sizeof bt_batches[bi].last_cand, "%s", cand);
+                            else if (!bt_batches[bi].last_cand[0]) cx_fmt(bt_batches[bi].last_cand, sizeof bt_batches[bi].last_cand, "recorded");
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    free(b);
+}
+
 int main(int argc, char **argv) {
-    int mode = 0; /* 1=write, 2=check */
+    int mode = 0; /* 1=write, 2=check, 3=freshness */
     int derive_mode = 0;
     const char *root = ".";
     const char *batches_arg = 0;
     const char *derive_facts_arg = 0;
     const char *out_arg = 0;
+    const char *receipts[64];
+    int nreceipts = 0;
+    int stale_days = 7;
     int threshold_pct = 70;
     int explicit_inputs = 0;
 
     for (int i = 1; i < argc; i++) {
         if (tx_eqz(argv[i], "--write")) mode = 1;
         else if (tx_eqz(argv[i], "--check")) mode = 2;
+        else if (tx_eqz(argv[i], "--freshness")) mode = 3;
+        else if (tx_eqz(argv[i], "--receipt") && i + 1 < argc) {
+            if (nreceipts < 64) receipts[nreceipts++] = argv[++i];
+            else return bt_refuse("too-many-receipts");
+        } else if (tx_eqz(argv[i], "--stale-days") && i + 1 < argc) {
+            const char *sd = argv[++i];
+            long sl = (long)strlen(sd);
+            if (!bt_is_digits(sd, sl)) return bt_refuse("invalid-stale-days");
+            stale_days = (int)bt_parse_long(sd, sl);
+        }
         else if (tx_eqz(argv[i], "--derive")) derive_mode = 1;
         else if (tx_eqz(argv[i], "--root") && i + 1 < argc) root = argv[++i];
         else if (tx_eqz(argv[i], "--batches") && i + 1 < argc) batches_arg = argv[++i];
@@ -699,6 +762,29 @@ int main(int argc, char **argv) {
     if (out.oom || !out.buf) {
         if (out.buf) mm_free(out.buf);
         return bt_refuse("oom");
+    }
+
+    if (mode == 3) {
+        for (int ri = 0; ri < nreceipts; ri++) bt_ingest_receipt_file(receipts[ri]);
+        long now_s = (long)(sy_now_ms() / 1000);
+        int recorded = 0, no_rec = 0, stale = 0;
+        for (int i = 0; i < bt_nbatches; i++) {
+            BtBatch *cur = &bt_batches[i];
+            if (cur->last_cand[0]) {
+                recorded++;
+                long age_d = (cur->last_mtime > 0 && now_s >= cur->last_mtime) ? (now_s - cur->last_mtime) / 86400 : 0;
+                const char *st = (age_d > stale_days) ? "STALE" : "OK";
+                if (age_d > stale_days) stale++;
+                sy_printf("FRESHNESS_ROW\tbatch=%s\tlast_run_candidate=%s\tage_days=%ld\tstatus=%s\n",
+                          cur->id, cur->last_cand, age_d, st);
+            } else {
+                no_rec++;
+                sy_printf("FRESHNESS_ROW\tbatch=%s\tlast_run_candidate=NONE\tage_days=UNMEASURED\tstatus=NO_RECORD\n", cur->id);
+            }
+        }
+        sy_printf("FRESHNESS_SUMMARY\ttotal=%d\trecorded=%d\tno_record=%d\tstale=%d\tstale_days=%d\tverdict=REPORT\n",
+                  bt_nbatches, recorded, no_rec, stale, stale_days);
+        return 0;
     }
 
     const char *tag = derive_mode ? "DERIVE_TIMES" : "BATCH_TIMES";

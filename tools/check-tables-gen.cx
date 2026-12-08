@@ -77,6 +77,51 @@ static const char *MAN = "batch\t" BROW "coverage\t" CROW "packages\tbatch\tfx\t
  * stages one more manifest; tools-gen runs in it (the index is read from the current directory). */
 #define BROW2 "fx:y\tIMPLEMENTED\tl\ttools/check-fxy.cx\tSOURCE\tp\t55\t-\ttools/check-fxy.cx\t-\tl.fxy\trc0:FXY\tproduct\tcommit\n"
 #define CROW2 "l.fxy\tl\tIMPLEMENTED_SEPARATE_BATCH\ttext\tfiles\n"
+static int idx_ratchet(const char *td, const char *parent, char *cmd, size_t cap) {
+    if (cx_fmt(cmd, cap, "cd '%s' && sh ./unisacc.com tools/tables-gen.cx -- --check --index --legacy-ratchet %s 2>&1", td, parent))
+        fatal("ratchet command");
+    return shq(cmd);
+}
+
+static void legacy_cases(const char *td, char *cmd, size_t cap) {
+    ck(!idx_ratchet(td, "", cmd, cap), "legacy-retained");
+    put(td, "tests/batches.tsv", "id\n" LEG BROW BROW2);
+    put(td, "tests/manifests/old.tsv", "batch\t" LEG "coverage\tl.old\tl\tIMPLEMENTED_SEPARATE_BATCH\told\tfiles\n");
+    if (cx_fmt(cmd, cap, "git -C '%s' add tests/batches.tsv", td) || shq(cmd)) fatal("stage new legacy");
+    ck(idx_ratchet(td, "", cmd, cap) == 1 && has("LEGACY_BATCH\told\tmissing-manifest"), "worktree-only-manifest-does-not-admit-new-key");
+    put(td, "tests/batches.tsv", "id\n" LEG BROW);
+    if (cx_fmt(cmd, cap, "git -C '%s' add tests/batches.tsv", td) || shq(cmd)) fatal("stage replaced legacy");
+    ck(idx_ratchet(td, "", cmd, cap) == 1 && has("LEGACY_BATCH\told\tmissing-manifest"), "same-count-legacy-replacement-refused");
+
+    put(td, "tests/batches.tsv", "id\n" LEG BROW BROW2);
+    put(td, "tests/coverage.tsv", "id\n" CROW CROW2 "l.old\tl\tIMPLEMENTED_SEPARATE_BATCH\told\tfiles\n");
+    if (cx_fmt(cmd, cap, "git -C '%s' add tests", td) || shq(cmd)) fatal("stage manifested batch");
+    ck(!idx_ratchet(td, "", cmd, cap), "new-manifested-batch-passes");
+    if (cx_fmt(cmd, cap, "cd '%s' && git restore --source=HEAD --staged --worktree tests && git rm -q tests/manifests/fx.tsv", td) || shq(cmd))
+        fatal("stage manifest withdrawal");
+    ck(idx_ratchet(td, "", cmd, cap) == 1 && has("LEGACY_BATCH\tfx\tmanifest-withdrawn"), "withdrawing-manifest-refused");
+
+    if (cx_fmt(cmd, cap, "cd '%s' && git restore --source=HEAD --staged --worktree tests && git switch -q -c legacy-parent", td) || shq(cmd))
+        fatal("legacy parent branch");
+    put(td, "tests/batches.tsv", "id\n" LEG BROW BROW2);
+    if (cx_fmt(cmd, cap, "cd '%s' && git add tests/batches.tsv && git commit -q --no-verify -m legacy-parent && "
+                        "git rev-parse HEAD", td) || shq(cmd)) fatal("legacy parent");
+    char parent[64];
+    if (out_n != 41 || tx_copy(parent, sizeof parent, out_buf, 40)) fatal("legacy parent identity");
+    if (cx_fmt(cmd, cap, "cd '%s' && git switch -q - && git rev-parse HEAD", td) || shq(cmd))
+        fatal("legacy first parent");
+    char ours[48];
+    if (out_n != 41 || tx_copy(ours, sizeof ours, out_buf, 40)) fatal("legacy first parent identity");
+    if (cx_fmt(cmd, cap, "cd '%s' && export GIT_INDEX_FILE=\"$PWD/private.index\" && git read-tree %s && "
+                        "sh ./unisacc.com tools/tables-gen.cx -- --check --index --legacy-ratchet --parents %s %s 2>&1",
+               td, parent, ours, parent)) fatal("legacy private merge index");
+    ck(!shq(cmd), "second-parent-legacy-inherited");
+    if (cx_fmt(cmd, cap, "cd '%s' && git read-tree --reset HEAD && git merge --no-ff --no-commit legacy-parent", td) || shq(cmd))
+        fatal("legacy merge head");
+    ck(!idx_ratchet(td, "", cmd, cap), "merge-head-legacy-inherited");
+    if (cx_fmt(cmd, cap, "git -C '%s' merge --abort", td) || shq(cmd)) fatal("legacy fixture cleanup");
+}
+
 static void idx_cases(void) {
     char td[400], cwd[400], cmd[2600]; char *o = 0; size_t n = 0; int rc, i; char *v[] = {"pwd", 0};
     static const char *RUN = "cd '%s' && %s sh ./unisacc.com tools/tables-gen.cx -- --check --index 2>&1";
@@ -92,6 +137,7 @@ static void idx_cases(void) {
     if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add tests && git commit -q --no-verify -m base", td) || shq(cmd)) fatal("ix base");
     if (cx_fmt(cmd, sizeof cmd, RUN, td, "")) fatal("c");
     rc = shq(cmd); ck(rc == 0 && has("manifests=1\tstale=0\twritten=0") && has("hard=0"), "index-plain-passes");
+    legacy_cases(td, cmd, sizeof cmd);
     if (cx_fmt(cmd, sizeof cmd, RUN, td, "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=color.grep GIT_CONFIG_VALUE_0=always GIT_CONFIG_KEY_1=color.ui GIT_CONFIG_VALUE_1=always")) fatal("c");
     rc = shq(cmd); ck(rc == 0 && has("hard=0"), "index-colour-config-does-not-change-the-result");
     if (cx_fmt(cmd, sizeof cmd, RUN, td, "GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=grep.lineNumber GIT_CONFIG_VALUE_0=true GIT_CONFIG_KEY_1=grep.column GIT_CONFIG_VALUE_1=true")) fatal("c");
@@ -135,6 +181,10 @@ static void pc_cases(void) {
     put(td, "tests/tools-compile-sources.tsv", SA SROW);
     if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add tests/tools-compile-sources.tsv && sh ./unisacc.com tools/precommit.cx 2>&1", td)) fatal("c");
     rc = shq(cmd); ck(rc == 0 && !has("BLOCKED generated registration table"), "precommit-tables-match-manifest-passes");
+    put(td, "tests/batches.tsv", "id\n" BROW LEG);
+    if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git add tests/batches.tsv && sh ./unisacc.com tools/precommit.cx 2>&1", td)) fatal("c");
+    rc = shq(cmd); ck(rc == 1 && has("BLOCKED registration requires manifest: LEGACY_BATCH\told\tmissing-manifest"),
+                      "precommit-refuses-unmanifested-batch");
     if (cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", td) || shq(cmd)) fatal("cleanup");
 }
 
