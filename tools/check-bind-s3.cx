@@ -30,6 +30,7 @@
 #pragma unisa use cxlib.netpack
 #pragma unisa use cxlib.chainfacts
 #pragma unisa use cxlib.receipt
+#pragma cx use driver.tape_unit_table
 
 static int failed;
 static void ck(int ok, const char *name) {
@@ -65,6 +66,23 @@ static int run_with_container(const char *cwd, const char *container, char **v, 
     if (saved[0]) { (void)sy_setenv("UNISACC_CONTAINER", saved, 1); (void)sy_setenv("UNISA_CONTAINER", saved, 1); }
     else { (void)sy_unsetenv("UNISACC_CONTAINER"); (void)sy_unsetenv("UNISA_CONTAINER"); }
     return rc;
+}
+
+static int exact_diag(const char *out, const char *line) {
+    size_t len = tx_len(line, 256);
+    for (const char *p = out; (p = strstr(p, line)); p += len) {
+        if ((p == out || p[-1] == '\n') && (p[len] == '\n' || p[len] == 0)) return 1;
+    }
+    return 0;
+}
+
+static int bind_variant_refused(const char *out, int rc, int bare, const char *reason) {
+    if (rc == 1)
+        return exact_diag(out, reason) && exact_diag(out, "unisacc: model driver: bind");
+    /* With no carrier the full driver can refuse in driveargs before reaching bind. */
+    return bare && rc == 2 &&
+           exact_diag(out, "DRIVEARGS_M1_REFUSE\treason=embed-resource-missing\tdetail=1") &&
+           exact_diag(out, "unisacc: model driver: driveargs tape refused");
 }
 static int is_hex64(const char *s, long n) {
     if (!s || n != 64) return 0;
@@ -218,6 +236,21 @@ static int receipt_has_exact_digest(const char *rb, size_t rn, const char *want_
     return 0;
 }
 
+#define BS_TAPE_MAX 128
+static const char bs_target[] = "lnx/x86_64";
+
+static int bind_tape_owned(const char *name, long n, const TapeUnitRoute *bind) {
+    long prefix = tx_len(bind->mf_key, 96) - (sizeof "manifest.tsv" - 1);
+    return tx_prefix(name, n, bind->mf_key, prefix) ||
+           tx_prefix(name, n, "tape/common/", sizeof "tape/common/" - 1);
+}
+
+static int bind_manifest_row(const char *row, long n, const TapeUnitRoute *bind) {
+    long off, len;
+    return tx_field(row, n, '\t', 0, &off, &len) == 0 &&
+           tx_same(row + off, len, bind->sl_leaf, tx_len(bind->sl_leaf, 96));
+}
+
 /* Verify APE P4 tape structure against dynamic authority count (2 + cf_tu_count()),
  * hashing full name+data bytes of every non-tape F record (not only length+CRC):
  * mode 0 ("ok"): want_tape records, manifest has bind.tapeslice row matching bind.tapeslice SHA
@@ -227,6 +260,20 @@ static int receipt_has_exact_digest(const char *rb, size_t rn, const char *want_
  * mode 4 ("nof"): want_tape - 1 records, manifest has bind.tapeslice row, bind.tapeslice F record absent */
 static int verify_ape_variant_shape(const char *ape_path, int mode, int want_tape,
                                     char host_sha_out[65], char nontape_sha_out[65]) {
+    const TapeUnitRoute *bind = tape_unit_route_triple(bs_target, "bind");
+    const char *keys[BS_TAPE_MAX];
+    int hits[BS_TAPE_MAX] = {0}, nk = 2, bd_slot = -1;
+    if (!bind) return 0;
+    keys[0] = bind->mf_key;
+    keys[1] = bind->so_key;
+    for (int i = 0; i < cf_tu_count(); i++) {
+        if (!tx_eqz(cf_tu_target(i), bs_target)) continue;
+        const TapeUnitRoute *route = tape_unit_route_triple(bs_target, cf_tu_unit(i));
+        if (!route || nk == BS_TAPE_MAX) return 0;
+        if (route == bind) bd_slot = nk;
+        keys[nk++] = route->sl_key;
+    }
+    if (nk != want_tape || bd_slot < 0) return 0;
     size_t zn = 0; char *blob = cx_read(ape_path, &zn);
     PackageFooter pf; CxPackageDecode dec; int ok = 0;
     if (blob && packagefooter_locate_bytes((const unsigned char *)blob, (long)zn, &pf)) {
@@ -236,7 +283,7 @@ static int verify_ape_variant_shape(const char *ape_path, int mode, int want_tap
         if (cxpk_decode(&dec, (const unsigned char *)blob + pf.package_offset, pf.package_length) == 0 &&
             dec.package.ver == 4) {
             const unsigned char *pb = (const unsigned char *)blob + pf.package_offset;
-            int tape_ns = 0, valid = 0, has_mf = 0, has_bd = 0;
+            int records_ok = 1;
             const char *mf_ptr = 0; long mf_len = 0;
             char bd_sha[65]; bd_sha[0] = 0;
             /* Full-byte SHA-256 of every non-tape record's name + data + metadata */
@@ -244,17 +291,19 @@ static int verify_ape_variant_shape(const char *ape_path, int mode, int want_tap
             char *nt_buf = (char *)mm_alloc(nt_cap);
             for (int i = 0; i < dec.package.nr; i++) {
                 const CxPackageResource *r = &dec.package.res[i];
-                if (r->n > 16 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-x86_64/", 16)) {
-                    tape_ns++;
-                    unsigned want = (unsigned)dz_crc32(0, pb + r->data, r->len);
-                    if (r->codec == 0 && r->rawlen == r->len && r->len > 0 && r->crc == want) {
-                        valid++;
-                        if (r->n == 28 && tx_same((const char *)(pb + r->name), 28, "tape/lnx-x86_64/manifest.tsv", 28)) {
-                            has_mf = 1; mf_ptr = (const char *)(pb + r->data); mf_len = (long)r->len;
-                        }
-                        if (r->n == 30 && tx_same((const char *)(pb + r->name), 30, "tape/lnx-x86_64/bind.tapeslice", 30)) {
-                            has_bd = 1; (void)sy_sha256_hex((const char *)(pb + r->data), (long)r->len, bd_sha);
-                        }
+                const char *name = (const char *)(pb + r->name);
+                if (bind_tape_owned(name, r->n, bind)) {
+                    int slot = 0;
+                    while (slot < nk && !tx_same(name, r->n, keys[slot], tx_len(keys[slot], 96))) slot++;
+                    if (slot == nk || hits[slot]++ || r->codec != 0 || r->rawlen != r->len ||
+                        !r->len || r->crc != (unsigned)dz_crc32(0, pb + r->data, r->len)) {
+                        records_ok = 0;
+                        break;
+                    }
+                    if (slot == 0) { mf_ptr = (const char *)(pb + r->data); mf_len = (long)r->len; }
+                    if (slot == bd_slot && sy_sha256_hex((const char *)(pb + r->data), (long)r->len, bd_sha)) {
+                        records_ok = 0;
+                        break;
                     }
                 } else if (nt_buf && nt_pos + 170 < nt_cap) {
                     char nsha[65], dsha[65], row[176];
@@ -266,15 +315,26 @@ static int verify_ape_variant_shape(const char *ape_path, int mode, int want_tap
                     }
                 }
             }
-            if (nt_buf && nontape_sha_out) (void)sy_sha256_hex(nt_buf, nt_pos, nontape_sha_out);
+            if (!nt_buf || (nontape_sha_out && sy_sha256_hex(nt_buf, nt_pos, nontape_sha_out))) records_ok = 0;
             if (nt_buf) mm_free(nt_buf);
-            int mf_has_bd = (has_mf && mf_ptr && buf_contains_bytes(mf_ptr, (size_t)mf_len, "bind.tapeslice\t"));
-            int mf_sha_eq = (mf_has_bd && has_bd && bd_sha[0] && buf_contains_bytes(mf_ptr, (size_t)mf_len, bd_sha));
-            if (mode == 0) ok = (tape_ns == want_tape && valid == want_tape && has_mf && has_bd && mf_has_bd && mf_sha_eq);
-            else if (mode == 1) ok = (tape_ns == 0 && valid == 0);
-            else if (mode == 2) ok = (tape_ns == want_tape && valid == want_tape && has_mf && has_bd && mf_has_bd && !mf_sha_eq);
-            else if (mode == 3) ok = (tape_ns == want_tape && valid == want_tape && has_mf && has_bd && !mf_has_bd);
-            else if (mode == 4) ok = (tape_ns == want_tape - 1 && valid == want_tape - 1 && has_mf && !has_bd && mf_has_bd);
+            for (int i = 0; i < nk; i++) {
+                if (hits[i] != (mode != 1 && (mode != 4 || i != bd_slot))) records_ok = 0;
+            }
+            int mf_bind_rows = 0, mf_sha_eq = 0;
+            for (long at = 0; at < mf_len;) {
+                long e = tx_chr(mf_ptr + at, mf_len - at, '\n'), off, len;
+                if (e < 0) e = mf_len - at;
+                if (bind_manifest_row(mf_ptr + at, e, bind)) {
+                    mf_bind_rows++;
+                    if (tx_field(mf_ptr + at, e, '\t', 1, &off, &len) ||
+                        !is_hex64(mf_ptr + at + off, len)) records_ok = 0;
+                    else mf_sha_eq = tx_same(mf_ptr + at + off, len, bd_sha, tx_len(bd_sha, sizeof bd_sha));
+                }
+                at += e + 1;
+            }
+            if (mode == 0) ok = records_ok && mf_bind_rows == 1 && mf_sha_eq;
+            else if (mode == 1 || mode == 3) ok = records_ok && mf_bind_rows == 0;
+            else if (mode == 2 || mode == 4) ok = records_ok && mf_bind_rows == 1 && !mf_sha_eq;
             cxpl_release(&dec.package, bs_free);
         }
     }
@@ -282,9 +342,11 @@ static int verify_ape_variant_shape(const char *ape_path, int mode, int want_tap
     return ok;
 }
 
-/* Rebuild a full P4 body from src_pkg (stripping existing tape/lnx-x86_64/* F records) + appending extra F records. */
+/* Rebuild the P4 body, replacing only the Linux bind fixture's tape records. */
 static int rebuild_p4_body_with_tape(const char *src_pkg_path, const char *out_body_path,
                                      const char *const *keys, const char *const *vals, const size_t *vlens, int nextra) {
+    const TapeUnitRoute *bind = tape_unit_route_triple(bs_target, "bind");
+    if (!bind) return -1;
     size_t zn = 0; char *blob = cx_read(src_pkg_path, &zn);
     if (!blob || zn < 32) { if (blob) mm_free(blob); return -1; }
     PackageFooter pf; CxPackageDecode dec;
@@ -308,7 +370,7 @@ static int rebuild_p4_body_with_tape(const char *src_pkg_path, const char *out_b
             long body_est = plen + 4096;
             for (int i = 0; i < dec.package.nr; i++) {
                 const CxPackageResource *r = &dec.package.res[i];
-                if (r->n > 16 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-x86_64/", 16)) continue;
+                if (bind_tape_owned((const char *)(pb + r->name), r->n, bind)) continue;
                 keep_nr++;
             }
             for (int i = 0; i < nextra; i++) body_est += 128 + tx_len(keys[i], 128) + (long)vlens[i];
@@ -328,7 +390,7 @@ static int rebuild_p4_body_with_tape(const char *src_pkg_path, const char *out_b
                         int ok = 1;
                         for (int i = 0; i < dec.package.nr && ok; i++) {
                             const CxPackageResource *r = &dec.package.res[i];
-                            if (r->n > 16 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-x86_64/", 16)) continue;
+                            if (bind_tape_owned((const char *)(pb + r->name), r->n, bind)) continue;
                             char fh[128];
                             if (cx_fmt(fh, sizeof fh, "F %d %ld %ld %d %u\n",
                                        r->n, (long)r->len, (long)r->rawlen, r->codec, (unsigned)r->crc)) { ok = 0; break; }
@@ -474,29 +536,28 @@ static int pack_local_apes(const char *repo, const char *fdir) {
     if (!bd_bad || mm_copy(bd_bad, (long)bd_n, bd_b, (long)bd_n)) return 2;
     bd_bad[bd_n - 1] ^= 0x55;
 
-    /* Build dynamic authoritative tape set (tapemode.so + all cf_tu units, compiling each real exec/tape/guests/<u>_guest.cx) */
-    char tkeys[16][96]; const char *v_ok[16], *v_tamp[16], *v_nomf[16], *k_nof[16], *v_nof[16];
-    char *u_bufs[16];
-    size_t l_ok[16], l_nm[16], l_nof[16];
-    const char *k_all[16];
-    char mf_full[2048], mf_nobind[2048], row[256];
+    const TapeUnitRoute *bind = tape_unit_route_triple(bs_target, "bind");
+    if (!bind) return 2;
+    const char *v_ok[BS_TAPE_MAX], *v_tamp[BS_TAPE_MAX], *v_nomf[BS_TAPE_MAX], *k_nof[BS_TAPE_MAX], *v_nof[BS_TAPE_MAX];
+    char *u_bufs[BS_TAPE_MAX] = {0};
+    size_t l_ok[BS_TAPE_MAX], l_nm[BS_TAPE_MAX], l_nof[BS_TAPE_MAX];
+    const char *k_all[BS_TAPE_MAX];
+    char mf_full[BS_TAPE_MAX * 128], mf_nobind[BS_TAPE_MAX * 128], row[256];
     long mfp = 0, mnp = 0;
     int nt = 0, n_nof = 0;
-    for (int i = 0; i < 16; i++) u_bufs[i] = 0;
     if (cx_fmt(row, sizeof row, "tapemode.so\t%s\t%ld\n", so_sha, (long)so_n) ||
         mm_copy(mf_full + mfp, (long)sizeof mf_full - mfp, row, tx_len(row, sizeof row)) ||
         mm_copy(mf_nobind + mnp, (long)sizeof mf_nobind - mnp, row, tx_len(row, sizeof row))) return 2;
     mfp += tx_len(row, sizeof row); mnp += tx_len(row, sizeof row);
-    if (cx_fmt(tkeys[0], 96, "tape/lnx-x86_64/manifest.tsv") ||
-        cx_fmt(tkeys[1], 96, "tape/lnx-x86_64/tapemode.so")) return 2;
-    k_all[0] = tkeys[0]; k_all[1] = tkeys[1];
+    k_all[0] = bind->mf_key; k_all[1] = bind->so_key;
     v_ok[1] = so_b; v_tamp[1] = so_b; v_nomf[1] = so_b; l_ok[1] = so_n; l_nm[1] = so_n;
     nt = 2;
-    for (int ti = 0; ti < cf_tu_count() && nt < 16; ti++) {
+    for (int ti = 0; ti < cf_tu_count(); ti++) {
         const char *tgt = cf_tu_target(ti), *u = cf_tu_unit(ti);
-        if (!tgt || !u || !tx_eqz(tgt, "lnx/x86_64")) continue;
-        if (cx_fmt(tkeys[nt], 96, "tape/lnx-x86_64/%s.tapeslice", u)) return 2;
-        k_all[nt] = tkeys[nt];
+        if (!tx_eqz(tgt, bs_target)) continue;
+        const TapeUnitRoute *route = tape_unit_route_triple(bs_target, u);
+        if (!route || nt == BS_TAPE_MAX) return 2;
+        k_all[nt] = route->sl_key;
         if (tx_eqz(u, "bind")) {
             if (cx_fmt(row, sizeof row, "bind.tapeslice\t%s\t%ld\n", bd_sha, (long)bd_n) ||
                 mm_copy(mf_full + mfp, (long)sizeof mf_full - mfp, row, tx_len(row, sizeof row))) return 2;
@@ -509,13 +570,12 @@ static int pack_local_apes(const char *repo, const char *fdir) {
             mfp += tx_len(row, sizeof row); mnp += tx_len(row, sizeof row);
             v_ok[nt] = m53_b; v_tamp[nt] = m53_b; v_nomf[nt] = m53_b; l_ok[nt] = m53_n; l_nm[nt] = m53_n;
         } else {
-            char ug_cx[700], ug_s[700], ug_sl[700], u_sha[65];
+            char ug_s[700], ug_sl[700], u_sha[65];
             size_t un = 0; sy_stat_t ust;
-            if (cx_fmt(ug_cx, sizeof ug_cx, "exec/tape/guests/%s_guest.cx", u) ||
-                cx_fmt(ug_s, sizeof ug_s, "%s/%s_guest.s", fdir, u) ||
+            if (cx_fmt(ug_s, sizeof ug_s, "%s/%s_guest.s", fdir, u) ||
                 cx_fmt(ug_sl, sizeof ug_sl, "%s/%s.tapeslice", tdir, u)) return 2;
             if (sy_lstat(ug_sl, &ust) != 0 || ust.kind != 'f' || ust.size <= 0) {
-                char *vuc[] = {"sh", "./unisacc.com", ug_cx, "-S", "-o", ug_s, 0};
+                char *vuc[] = {"sh", "./unisacc.com", (char *)route->guest_source, "-S", "-o", ug_s, 0};
                 char *vup[] = {"sh", "./unisacc.com", "tools/tapepack.cx", "--", ug_s, "-o", ug_sl, 0};
                 if (run_cmd(repo, vuc, out, sizeof out, 20) != 0 || run_cmd(repo, vup, out, sizeof out, 20) != 0) return 2;
             }
@@ -534,7 +594,7 @@ static int pack_local_apes(const char *repo, const char *fdir) {
     if (cx_write(mf_p, mf_full, (size_t)mfp)) return 2;
     v_ok[0] = mf_full; v_tamp[0] = mf_full; v_nomf[0] = mf_nobind; l_ok[0] = (size_t)mfp; l_nm[0] = (size_t)mnp;
     for (int i = 0; i < nt; i++) {
-        if (tx_eqz(tkeys[i], "tape/lnx-x86_64/bind.tapeslice")) continue;
+        if (tx_eqz(k_all[i], bind->sl_key)) continue;
         k_nof[n_nof] = k_all[i]; v_nof[n_nof] = v_ok[i]; l_nof[n_nof] = l_ok[i]; n_nof++;
     }
 
@@ -711,7 +771,7 @@ static int run_local_ape(const char *repo, const char *fdir) {
     char var_shas[5][65], host_shas[5][65], nt_shas[5][65];
     static const char *mkeys[5] = { "ape_ok_sha", "ape_bare_sha", "ape_tamp_sha", "ape_nomf_sha", "ape_nof_sha" };
     int shape_ok = 1;
-    int want_tape = 2 + cf_tu_count_for("lnx/x86_64");
+    int want_tape = 2 + cf_tu_count_for(bs_target);
     for (int i = 0; i < 5; i++) {
         char m_vs[65];
         if (file_sha256_and_size(apes[i], var_shas[i], 0) != 0 ||
@@ -783,16 +843,11 @@ static int run_local_ape(const char *repo, const char *fdir) {
             if (cx_fmt(out_f, sizeof out_f, "%s/out_neg_%d.s", tmp, i)) return 2;
             char *v[] = {"sh", apes[i + 1], "-S", hello_cx, "-o", out_f, 0};
             int rc = run_with_container(repo, 0, v, out, sizeof out, 25);
-            int exact_ref = (strstr(out, want_reasons[i]) != 0 && strstr(out, "unisacc: model driver: bind") != 0);
-            if (!exact_ref && i == 0) {
-                /* When driveargs_m1 is also linked in the full binary, bare carrier is refused first at drive.cx:473 */
-                exact_ref = (strstr(out, "DRIVEARGS_M1_REFUSE\treason=embed-resource-missing\tdetail=1") != 0 &&
-                             strstr(out, "unisacc: model driver: driveargs tape refused") != 0);
-            }
+            int exact_ref = bind_variant_refused(out, rc, i == 0, want_reasons[i]);
             int no_out = file_absent(out_f);
             sy_printf("LOCAL_APE_RUN\tscope=LOCAL\tvariant=%s\tsha256=%s\trc=%d\texact_reason=%d\tno_output=%d\n",
                       vnames[i + 1], var_shas[i + 1], rc, exact_ref, no_out);
-            ck(rc == 1 && exact_ref && no_out, cknames[i]);
+            ck(exact_ref && no_out, cknames[i]);
         }
     }
 
@@ -904,7 +959,9 @@ static int run_chain_ape(const char *repo, const char *ape_path, const char *rcp
                              inputs_sha, output_path, now_ts, ape_sha, 0) != 0) {
         return 2;
     }
-    int want_tape = 2 + cf_tu_count_for("lnx/x86_64");
+    const TapeUnitRoute *bind = tape_unit_route_triple(bs_target, "bind");
+    if (!bind) return 2;
+    int want_tape = 2 + cf_tu_count_for(bs_target);
     char host_ok[65], nt_ok[65];
     if (!verify_ape_variant_shape(ape_path, 0, want_tape, host_ok, nt_ok)) {
         sy_eprintf("CHAIN_APE_REFUSE\treason=chain-ape-tape-authority-mismatch\twant_tape=%d\tape_sha=%s\n", want_tape, ape_sha);
@@ -914,38 +971,37 @@ static int run_chain_ape(const char *repo, const char *ape_path, const char *rcp
     if (cx_fmt(hello_cx, sizeof hello_cx, "%s/hello.cx", tmp) ||
         cx_write(hello_cx, "int main(void) { return 0; }\n", 29)) return 2;
 
-    /* Dynamically extract ALL tape/lnx-x86_64/* records from the chain APE */
+    /* Borrow tape payloads from the APE until all variants have been built. */
     size_t zn = 0; char *blob = cx_read(ape_path, &zn);
     PackageFooter pf; CxPackageDecode dec;
-    char tkeys[16][96]; char *tvals[16]; size_t tlens[16];
+    char tkeys[BS_TAPE_MAX][96];
+    const char *tvals[BS_TAPE_MAX];
+    size_t tlens[BS_TAPE_MAX];
     int ntape = 0, idx_mf = -1, idx_bd = -1;
-    for (int i = 0; i < 16; i++) { tvals[i] = 0; tlens[i] = 0; tkeys[i][0] = 0; }
     if (blob && packagefooter_locate_bytes((const unsigned char *)blob, (long)zn, &pf)) {
         mm_fill(&dec, (long)sizeof dec, 0, (long)sizeof dec);
         dec.allocate = bs_alloc; dec.release = bs_free;
         if (cxpk_decode(&dec, (const unsigned char *)blob + pf.package_offset, pf.package_length) == 0) {
             const unsigned char *pb = (const unsigned char *)blob + pf.package_offset;
-            for (int i = 0; i < dec.package.nr && ntape < 16; i++) {
+            for (int i = 0; i < dec.package.nr; i++) {
                 const CxPackageResource *r = &dec.package.res[i];
-                if (r->n > 16 && r->n < 95 && tx_prefix((const char *)(pb + r->name), r->n, "tape/lnx-x86_64/", 16)) {
-                    if (!mm_copy(tkeys[ntape], 96, (const char *)(pb + r->name), r->n)) {
-                        tkeys[ntape][r->n] = 0;
-                        tvals[ntape] = (char *)mm_alloc((long)r->len + 1);
-                        if (tvals[ntape] && !mm_copy(tvals[ntape], (long)r->len, (const char *)(pb + r->data), (long)r->len)) {
-                            tvals[ntape][r->len] = 0; tlens[ntape] = (size_t)r->len;
-                            if (tx_eqz(tkeys[ntape], "tape/lnx-x86_64/manifest.tsv")) idx_mf = ntape;
-                            if (tx_eqz(tkeys[ntape], "tape/lnx-x86_64/bind.tapeslice")) idx_bd = ntape;
-                            ntape++;
-                        }
-                    }
+                if (!bind_tape_owned((const char *)(pb + r->name), r->n, bind)) continue;
+                if (ntape == BS_TAPE_MAX || r->n >= (int)sizeof tkeys[0] ||
+                    mm_copy(tkeys[ntape], sizeof tkeys[0], (const char *)(pb + r->name), r->n)) {
+                    ntape = 0;
+                    break;
                 }
+                tkeys[ntape][r->n] = 0;
+                tvals[ntape] = (const char *)(pb + r->data); tlens[ntape] = (size_t)r->len;
+                if (tx_eqz(tkeys[ntape], bind->mf_key)) idx_mf = ntape;
+                if (tx_eqz(tkeys[ntape], bind->sl_key)) idx_bd = ntape;
+                ntape++;
             }
             cxpl_release(&dec.package, bs_free);
         }
     }
-    if (blob) mm_free(blob);
     if (ntape != want_tape || idx_mf < 0 || idx_bd < 0) {
-        for (int i = 0; i < ntape; i++) if (tvals[i]) mm_free(tvals[i]);
+        if (blob) mm_free(blob);
         return 2;
     }
 
@@ -966,19 +1022,27 @@ static int run_chain_ape(const char *repo, const char *ape_path, const char *rcp
 
     /* Build 4 same-host single-difference variants preserving all other tape slices verbatim */
     char *bd_bad = (char *)mm_alloc((long)tlens[idx_bd]);
-    if (!bd_bad || mm_copy(bd_bad, (long)tlens[idx_bd], tvals[idx_bd], (long)tlens[idx_bd])) return 2;
+    if (!bd_bad || mm_copy(bd_bad, (long)tlens[idx_bd], tvals[idx_bd], (long)tlens[idx_bd])) {
+        mm_free(bd_bad); mm_free(blob); return 2;
+    }
     bd_bad[tlens[idx_bd] - 1] ^= 0x55;
-    char mf_nobind[2048]; long nbl = 0, pos = 0;
+    char *mf_nobind = (char *)mm_alloc((long)tlens[idx_mf]);
+    if (!mf_nobind) { mm_free(bd_bad); mm_free(blob); return 2; }
+    long nbl = 0, pos = 0;
     while (pos < (long)tlens[idx_mf]) {
         long s = pos; while (pos < (long)tlens[idx_mf] && tvals[idx_mf][pos] != '\n') pos++;
-        long e = (pos < (long)tlens[idx_mf]) ? pos + 1 : pos; pos = e;
-        if (e - s >= 15 && tx_same(tvals[idx_mf] + s, 15, "bind.tapeslice\t", 15)) continue;
-        if (nbl + (e - s) < (long)sizeof mf_nobind && !mm_copy(mf_nobind + nbl, (long)sizeof mf_nobind - nbl, tvals[idx_mf] + s, e - s)) nbl += (e - s);
+        long e = (pos < (long)tlens[idx_mf]) ? pos + 1 : pos;
+        if (!bind_manifest_row(tvals[idx_mf] + s, pos - s, bind)) {
+            if (mm_copy(mf_nobind + nbl, (long)tlens[idx_mf] - nbl, tvals[idx_mf] + s, e - s)) {
+                mm_free(mf_nobind); mm_free(bd_bad); mm_free(blob); return 2;
+            }
+            nbl += e - s;
+        }
+        pos = e;
     }
-    mf_nobind[nbl] = 0;
 
-    const char *k_all[16], *v_tamp[16], *v_nomf[16], *k_nof[16], *v_nof[16];
-    size_t l_all[16], l_nm[16], l_nof[16];
+    const char *k_all[BS_TAPE_MAX], *v_tamp[BS_TAPE_MAX], *v_nomf[BS_TAPE_MAX], *k_nof[BS_TAPE_MAX], *v_nof[BS_TAPE_MAX];
+    size_t l_all[BS_TAPE_MAX], l_nm[BS_TAPE_MAX], l_nof[BS_TAPE_MAX];
     int n_nof = 0;
     for (int i = 0; i < ntape; i++) {
         k_all[i] = tkeys[i]; l_all[i] = tlens[i]; l_nm[i] = tlens[i];
@@ -1017,15 +1081,11 @@ static int run_chain_ape(const char *repo, const char *ape_path, const char *rcp
                 tx_eqz(v_host, host_ok) && tx_eqz(v_nt, nt_ok)) {
                 char *v[] = {"sh", var_ape, "-S", hello_cx, "-o", out_f, 0};
                 int rc = run_with_container(repo, 0, v, out, sizeof out, 25);
-                int exact_ref = (strstr(out, want_reasons[i]) != 0 && strstr(out, "unisacc: model driver: bind") != 0);
-                if (!exact_ref && i == 0) {
-                    exact_ref = (strstr(out, "DRIVEARGS_M1_REFUSE\treason=embed-resource-missing\tdetail=1") != 0 &&
-                                 strstr(out, "unisacc: model driver: driveargs tape refused") != 0);
-                }
+                int exact_ref = bind_variant_refused(out, rc, i == 0, want_reasons[i]);
                 int no_out = file_absent(out_f);
                 sy_printf("CHAIN_APE_RUN\tchain_ape_sha=%s\tvariant=%s\tvariant_sha=%s\trc=%d\texact_reason=%d\tno_output=%d\n",
                           ape_sha, vnames[i], var_sha, rc, exact_ref, no_out);
-                ok = (rc == 1 && exact_ref && no_out);
+                ok = exact_ref && no_out;
                 if (ok && i == 1) {
                     char cmd_ok[1600], cmd_tp[1600], st_out[700];
                     int ds_ok = 0;
@@ -1047,7 +1107,8 @@ static int run_chain_ape(const char *repo, const char *ape_path, const char *rcp
         ck(ok, cknames[i]);
     }
     mm_free(bd_bad);
-    for (int i = 0; i < ntape; i++) if (tvals[i]) mm_free(tvals[i]);
+    mm_free(mf_nobind);
+    mm_free(blob);
     sy_printf("CHECK_BIND_S3_CHAIN_APE\tfailed=%d\n", failed);
     return failed ? 1 : 0;
 }
