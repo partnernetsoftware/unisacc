@@ -8,6 +8,7 @@
 #ifdef __APPLE__
 struct addrinfo { int ai_flags; int ai_family; int ai_socktype; int ai_protocol; socklen_t ai_addrlen; char *ai_canonname; struct sockaddr *ai_addr; struct addrinfo *ai_next; };
 #define EAI_NONAME 8
+#define EAI_FAIL 4
 #define EAI_FAMILY 5
 #define EAI_MEMORY 6
 #define EAI_SERVICE 9
@@ -26,11 +27,27 @@ struct addrinfo { int ai_flags; int ai_family; int ai_socktype; int ai_protocol;
 #define AI_PASSIVE 1
 #define AI_NUMERICHOST 4
 #endif
-#ifndef _WIN32
-/* 0.0.25 N1: on Linux and macOS these are prototypes with no body, so both routes forward them to
- * the system C library (src/fwdstub.c): real DNS -- A/AAAA, search domains, mDNS -- with the
- * system's struct addrinfo, which the per-OS layout above matches.  Windows keeps the bundled
- * numeric/localhost//etc/hosts resolver below (the product refuses forwarding there, prd 3.12). */
+#ifdef __APPLE__
+#include <dlfcn.h>
+static __u_word __u_darwin_freeaddrinfo;
+static int getaddrinfo(const char *__u_node, const char *__u_service, const struct addrinfo *__u_hints, struct addrinfo **__u_res) {
+    static __u_word __u_getaddrinfo;
+    __u_word __u_args[10] = {0};
+    if (!__u_getaddrinfo) __u_getaddrinfo = __u_darwin_libsystem_sym("getaddrinfo");
+    if (!__u_darwin_freeaddrinfo) __u_darwin_freeaddrinfo = __u_darwin_libsystem_sym("freeaddrinfo");
+    if (!__u_getaddrinfo || !__u_darwin_freeaddrinfo) return EAI_FAIL;
+    __u_args[0] = (__u_word)__u_node; __u_args[1] = (__u_word)__u_service;
+    __u_args[2] = (__u_word)__u_hints; __u_args[3] = (__u_word)__u_res;
+    return (int)__hostcall(__u_getaddrinfo, __u_args);
+}
+static void freeaddrinfo(struct addrinfo *__u_ai) {
+    __u_word __u_args[10] = {0};
+    if (!__u_darwin_freeaddrinfo) __u_darwin_freeaddrinfo = __u_darwin_libsystem_sym("freeaddrinfo");
+    if (!__u_darwin_freeaddrinfo) __exit(134);
+    __u_args[0] = (__u_word)__u_ai;
+    (void)__hostcall(__u_darwin_freeaddrinfo, __u_args);
+}
+#elif !defined(_WIN32)
 int getaddrinfo(const char *__u_node, const char *__u_service, const struct addrinfo *__u_hints, struct addrinfo **__u_res);
 void freeaddrinfo(struct addrinfo *__u_ai);
 const char *gai_strerror(int __u_e);
@@ -64,11 +81,20 @@ static int _unisa_wsa_init(void) {
 }
 #endif
 #define getaddrinfo(__u_n, __u_s, __u_h, __u_r) (_unisa_wsa_init() + getaddrinfo(__u_n, __u_s, __u_h, __u_r))
-#if !__UNISA_FTRIM_LIBC || __UN_gai_strerror
+#endif
+#if defined(__APPLE__) || (defined(_WIN32) && (!__UNISA_FTRIM_LIBC || __UN_gai_strerror))
 static const char *gai_strerror(int __u_e) {
+#ifdef __APPLE__
+    static __u_word __u_gai_strerror;
+    __u_word __u_args[10] = {0};
+    if (!__u_gai_strerror) __u_gai_strerror = __u_darwin_libsystem_sym("gai_strerror");
+    if (!__u_gai_strerror) return "libSystem gai_strerror unavailable";
+    __u_args[0] = (__u_word)__u_e;
+    return (const char *)__hostcall(__u_gai_strerror, __u_args);
+#else
     return __u_e == EAI_NONAME ? "No such host is known" : __u_e == EAI_SERVICE ? "The specified class was not found"
          : __u_e == EAI_FAMILY ? "Address family not supported" : __u_e == EAI_MEMORY ? "Not enough memory" : "getaddrinfo failed";
-}
 #endif
+}
 #endif
 #endif
