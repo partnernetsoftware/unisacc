@@ -13,6 +13,10 @@
  *     EXPIRED_TICKET    匹配的票据 expires 早于今天
  *     NEEDS_TICKET      ratio >= 0.70 且无有效票据(或超出票据 ceiling_ratio)
  *     OK
+ *   --bound-use FILE: 另读 tools/cxlib/bounduse.cx 写的 BOUND_USE<TAB>step<TAB>bound_ms<TAB>elapsed_ms<TAB>rc 行
+ *   (设 UNISACC_CHAIN_BOUND_LEDGER=FILE 时 entry-build 等内层 bound 调用追加;chain-run 尚未导出该变量,后续切片),
+ *   每步输出 INNER_HEADROOM step bound_ms max_elapsed_ms ratio timeouts ticket verdict 与 INNER_SUMMARY,
+ *   判定同上(rc 124 记 TIMEOUT,不依赖链 DONE);不带 --dir 时只报内层。畸形行退出 2。
  *   默认只报告退出 0;--strict 有任一非 OK 退出 1;参数或读表畸形 2。
  *
  * 旧式(兼容 2026-11-13 合同,给出位置参数 DIR 时):
@@ -214,7 +218,63 @@ static void today_ymd(char *out, size_t cap) {
     if (m <= 2) y++;
     cx_fmt(out, cap, "%04ld-%02ld-%02ld", y, m, d);
 }
-static int run_new(const char *dirarg, const char *tick, const char *today, int strict) {
+/* ---- 内层限时用量(--bound-use,tools/cxlib/bounduse.cx 写的 BOUND_USE 行) ---- */
+#define MAXI 512
+static char iname[MAXI][96]; static long ibound[MAXI], imax[MAXI]; static int ito[MAXI], ni;
+static int load_bound_use(const char *path) {
+    size_t sz; char *b = cx_read(path, &sz);
+    if (!b) { sy_eprintf("bound-headroom: cannot read %s\n", path); return 0; }
+    char *p = b, *end = b + sz;
+    while (p < end) {
+        char *e = p; while (e < end && *e != '\n') e++;
+        *e = 0;
+        if (*p && *p != '#') {
+            char *f[8]; int n = split(p, f, 8); long bd, el, rc;
+            if (n != 5 || !tx_eqz(f[0], "BOUND_USE") || !num(f[2], &bd) || bd <= 0 || !num(f[3], &el) || !num(f[4], &rc)) {
+                sy_eprintf("bound-headroom: bad bound-use row in %s\n", path); return 0;
+            }
+            int i;
+            for (i = 0; i < ni; i++) if (tx_eqz(iname[i], f[1])) break;
+            if (i == ni) {
+                if (ni >= MAXI) { sy_eprintf("bound-headroom: too many bound-use steps\n"); return 0; }
+                cx_fmt(iname[ni], 96, "%s", f[1]); ibound[ni] = 0; imax[ni] = -1; ito[ni] = 0; ni++;
+            }
+            if (bd > ibound[i]) ibound[i] = bd;
+            if (el > imax[i]) imax[i] = el;
+            if (rc == 124) ito[i]++;
+        }
+        p = e + 1;
+    }
+    return 1;
+}
+/* 同相位判定规则: rc 124 -> TIMEOUT(有效票据且 ratio < 0.85 时豁免);过期票据;>= 0.70 无有效票 NEEDS_TICKET */
+static int report_inner(const char *td) {
+    int c_ok = 0, c_nt = 0, c_to = 0, c_exp = 0;
+    sy_printf("# step\tbound_ms\tmax_elapsed_ms\tratio\ttimeouts\tticket\tverdict\n");
+    for (int i = 0; i < ni; i++) {
+        long B = ibound[i], ms = imax[i] < 0 ? 0 : imax[i];
+        long r = ms * 1000 / B; if (r > 1000 && ito[i]) r = 1000;
+        int t = ticket_for(iname[i]);
+        int expired = t >= 0 && tx_cmp(texp[t], 10, td, 10) < 0;
+        int valid = t >= 0 && !expired && r <= tceil[t];
+        const char *v;
+        if (ito[i] > 0 && !(valid && r < 850)) { v = "TIMEOUT"; c_to++; }
+        else if (expired) { v = "EXPIRED_TICKET"; c_exp++; }
+        else if (r >= 700 && !valid) { v = "NEEDS_TICKET"; c_nt++; }
+        else { v = "OK"; c_ok++; }
+        sy_printf("INNER_HEADROOM\t%s\t%ld\t%ld\t%ld.%03ld\t%d\t%s\t%s\n", iname[i], B, ms, r / 1000, r % 1000, ito[i], t >= 0 ? tid[t] : "-", v);
+    }
+    sy_printf("INNER_SUMMARY\tsteps=%d\tok=%d\tneeds_ticket=%d\ttimeout=%d\texpired_ticket=%d\n", ni, c_ok, c_nt, c_to, c_exp);
+    return c_nt + c_to + c_exp;
+}
+static int run_new(const char *dirarg, const char *tick, const char *today, int strict, const char *bu) {
+    if (bu && !dirarg) {
+        char td0[16];
+        if (today) cx_fmt(td0, sizeof td0, "%s", today); else today_ymd(td0, sizeof td0);
+        if (!load_tickets(tick) || !load_bound_use(bu)) return 2;
+        int bad = report_inner(td0);
+        return (strict && bad) ? 1 : 0;
+    }
     char dir[512];
     if (dirarg) cx_fmt(dir, sizeof dir, "%s", dirarg);
     else if (!newest_done(dir, sizeof dir)) { sy_eprintf("bound-headroom: no DONE chain under ~/.cache/unisacc/chains/bg-b1\n"); return 2; }
@@ -222,6 +282,7 @@ static int run_new(const char *dirarg, const char *tick, const char *today, int 
     if (today) cx_fmt(td, sizeof td, "%s", today); else today_ymd(td, sizeof td);
     if (!load_tickets(tick)) return 2;
     if (!scan_chain(dir)) return 2;
+    if (bu && !load_bound_use(bu)) return 2;
     int done = chain_done(dir), c_ok = 0, c_nt = 0, c_tig = 0, c_exp = 0;
     sy_printf("# phase\tbound_s\tmax_ok_s\tratio\ttimeouts\tticket\tverdict\n");
     for (int i = 0; i < np; i++) {
@@ -240,10 +301,11 @@ static int run_new(const char *dirarg, const char *tick, const char *today, int 
     }
     sy_printf("HEADROOM_SUMMARY\tdir=%s\tdone=%d\tphases=%d\tok=%d\tneeds_ticket=%d\ttimeout_in_green=%d\texpired_ticket=%d\n",
               dir, done, np, c_ok, c_nt, c_tig, c_exp);
-    return (strict && (c_nt || c_tig || c_exp)) ? 1 : 0;
+    int ibad = bu ? report_inner(td) : 0;
+    return (strict && (c_nt || c_tig || c_exp || ibad)) ? 1 : 0;
 }
 int main(int argc, char **argv) {
-    const char *lim = "build/limits.tsv", *tick = "build/phase-split-tickets.tsv", *dirarg = 0, *today = 0;
+    const char *lim = "build/limits.tsv", *tick = "build/phase-split-tickets.tsv", *dirarg = 0, *today = 0, *bu = 0;
     long thr = 800; int report = 0, nd = 0, strict = 0;
     const char *dirs[64];
     for (int i = 1; i < argc; i++) {
@@ -254,10 +316,11 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[i], "--today") && i + 1 < argc) { today = argv[++i]; if (tx_len(today, 16) != 10) { sy_eprintf("bound-headroom: bad --today\n"); return 2; } }
         else if (tx_eqz(argv[i], "--report")) report = 1;
         else if (tx_eqz(argv[i], "--strict")) strict = 1;
+        else if (tx_eqz(argv[i], "--bound-use") && i + 1 < argc) bu = argv[++i];
         else if (argv[i][0] == '-') { sy_eprintf("bound-headroom: bad arg %s\n", argv[i]); return 2; }
         else if (nd < 64) dirs[nd++] = argv[i];
     }
-    if (!nd) return run_new(dirarg, tick, today, strict);
+    if (!nd) return run_new(dirarg, tick, today, strict, bu);
     if (!load_limits(lim)) return 2;
     for (int i = 0; i < nd; i++) scan(dirs[i]);
     int tight = 0;

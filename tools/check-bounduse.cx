@@ -1,0 +1,51 @@
+/* tools/check-bounduse.cx -- tools/cxlib/bounduse.cx 的检查。
+ * (1) 未设 UNISACC_CHAIN_BOUND_LEDGER 不写文件;(2) 设置后一次调用恰写一行合式 BOUND_USE;
+ * (3) 8 个并发子进程各写 50 行,得 400 行完整行。输出 PASS/FAIL 与 CHECK_BOUNDUSE<TAB>failed=N。 */
+#pragma unisa use sys.io
+#pragma unisa use sys.env
+#pragma unisa use sys.fs
+#pragma unisa use sys.posix
+#pragma unisa use text.text
+#pragma unisa use mem.bytes
+#pragma unisa use cxlib.bounduse
+
+static int failed;
+static void ck(int ok, const char *name) {
+    if (ok) sy_printf("PASS\tcheck-bounduse.%s\n", name);
+    else { failed++; sy_printf("FAIL\tcheck-bounduse.%s\n", name); }
+}
+int main(void) {
+    char tmpl[] = "/tmp/check-bounduse-XXXXXX";
+    char *d = mkdtemp(tmpl);
+    if (!d) { sy_printf("FAIL\tcheck-bounduse.mkdtemp\n"); return 1; }
+    char led[400]; cx_fmt(led, sizeof led, "%s/bound-use.tsv", d);
+    size_t sz = 0; char *b;
+    unsetenv("UNISACC_CHAIN_BOUND_LEDGER");
+    ck(bu_note("eb.link.x", 40000, 100, 0) == 0 && access(led, F_OK) != 0 && errno == ENOENT, "unset-no-write");
+    setenv("UNISACC_CHAIN_BOUND_LEDGER", led, 1);
+    ck(bu_note("eb.link.lnx-arm64", 40000, 39938, 0) == 0, "set-rc0");
+    b = cx_read(led, &sz);
+    const char *want = "BOUND_USE\teb.link.lnx-arm64\t40000\t39938\t0\n";
+    ck(b && sz == tx_len(want, 200) && memcmp(b, want, sz) == 0, "set-one-line");
+    unlink(led);
+    for (int i = 0; i < 8; i++) {
+        pid_t p = fork();
+        if (p == 0) { char s[32]; cx_fmt(s, sizeof s, "w%d", i); for (int k = 0; k < 50; k++) bu_note(s, 55000, k, i == 7 ? 124 : 0); _exit(0); }
+    }
+    int st; while (wait(&st) > 0) {}
+    b = cx_read(led, &sz);
+    int lines = 0, bad = 0;
+    if (b) {
+        char *p = b, *end = b + sz;
+        while (p < end) {
+            char *e = p; while (e < end && *e != '\n') e++;
+            int tabs = 0; for (char *q = p; q < e; q++) if (*q == '\t') tabs++;
+            if (e >= end || tabs != 4 || tx_cmp(p, 10, "BOUND_USE\t", 10) != 0) bad++;
+            lines++; p = e + 1;
+        }
+    }
+    ck(lines == 400 && bad == 0, "concurrent-8-writers-intact");
+    unlink(led); rmdir(d);
+    sy_printf("CHECK_BOUNDUSE\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
