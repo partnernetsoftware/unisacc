@@ -1,9 +1,10 @@
-/* tools/cxlib/outfmt.cx -- canonical parser and writer for the five structured line formats:
+/* tools/cxlib/outfmt.cx -- canonical parser and writer for structured line formats:
  *   (1) RATCHET row and RATCHETS summary
  *   (2) BATCH_RUN record
  *   (3) strict evidence row (batch/domain/status/rc/candidate/ms/load1/retries/note[+origin=+tree=])
  *   (4) MATERIAL line (affected bind form + all-waves prepared 8-field form)
  *   (5) DEFERRED line (affected 3/5-field form + self-deferral 2-field key=value form)
+ *   (6) GATE_RECEIPT (child) and GATE_RESULT (parent)
  *
  * Every parser returns:
  *    1  well-formed line of this format
@@ -81,6 +82,19 @@ typedef struct {
     int residue;
     char survived[256];
 } OfDeferred;
+
+enum {
+    OF_GATE_PASS, OF_GATE_FAIL, OF_GATE_BLOCKED, OF_GATE_DEFERRED,
+    OF_GATE_UNAVAILABLE, OF_GATE_TIMEOUT, OF_GATE_SKIPPED, OF_GATE_NOT_EVALUATED,
+    OF_GATE_COUNT
+};
+
+typedef struct {
+    char gate[64], view[16], root_id[96], inputs[96];
+    int verdict, rc, selected, ran;
+    long ms;
+    char why[96], err1[384], selector[96], defer_to[96];
+} OfGateReceipt;
 
 static int of_why(char *why, long wcap, const char *msg) {
     if (why && wcap > 0) {
@@ -393,6 +407,91 @@ int of_fmt_batch_run(char *buf, long cap, const OfBatchRun *in, char *why, long 
                in->id, in->status, in->rc, in->transport, in->marker, in->candidate, in->headers, in->scope, in->assertions))
         return of_why(why, wcap, "buffer-too-small");
     return (int)tx_len(buf, cap);
+}
+
+const char *of_gate_verdict(int v) {
+    static const char *const names[] = {
+        "PASS", "FAIL", "BLOCKED", "DEFERRED", "UNAVAILABLE", "TIMEOUT",
+        "SKIPPED_NOT_SELECTED", "NOT_EVALUATED"
+    };
+    return v >= 0 && v < OF_GATE_COUNT ? names[v] : 0;
+}
+
+static int of_gate_fields(const OfGateReceipt *r, char *why, long cap) {
+    const char *tokens[] = {r->gate, r->root_id, r->inputs, r->why, r->selector, r->defer_to};
+    for (int i = 0; i < 6; i++) {
+        const char *p = tokens[i];
+        if (!p[0]) return of_why(why, cap, "empty-field");
+        for (; *p; p++) if ((unsigned char)*p <= ' ' || (unsigned char)*p == 127)
+            return of_why(why, cap, "bad-token");
+    }
+    if (!tx_eqz(r->view, "live") && !tx_eqz(r->view, "isolated") && !tx_eqz(r->view, "archive"))
+        return of_why(why, cap, "bad-view");
+    if (tx_eqz(r->gate, "-") || tx_eqz(r->root_id, "-") || tx_eqz(r->inputs, "-"))
+        return of_why(why, cap, "missing-identity");
+    if (!of_gate_verdict(r->verdict)) return of_why(why, cap, "bad-verdict");
+    if (r->ms < 0 || r->ms > 999999999999999999L || r->rc < -255 || r->rc > 255 ||
+        r->ran < 0 || r->selected < 0 || r->selected > 999999999 || r->ran > r->selected)
+        return of_why(why, cap, "bad-int");
+    if (!r->err1[0] || of_has_ctrl(r->err1, strlen(r->err1))) return of_why(why, cap, "bad-err1");
+    if (r->verdict == OF_GATE_SKIPPED && tx_eqz(r->selector, "-"))
+        return of_why(why, cap, "missing-selector");
+    if (r->verdict == OF_GATE_DEFERRED && tx_eqz(r->defer_to, "-"))
+        return of_why(why, cap, "missing-defer-to");
+    return 0;
+}
+
+int of_parse_gate_receipt(const char *s, long n, OfGateReceipt *r, char *why, long cap) {
+    long a[15], b[15];
+    n = of_trim_eol(s, n);
+    int tag = of_match_tag(s, n, "GATE_RECEIPT", 12, why, cap);
+    if (tag <= 0) return tag;
+    if (tx_chr(s, n, 0) >= 0) return of_why(why, cap, "embedded-nul");
+    if (of_split_tab(s, n, a, b, 15) != 15) return of_why(why, cap, "field-count");
+    if (!tx_same(s + a[1], b[1] - a[1], "v=1", 3)) return of_why(why, cap, "receipt-version");
+    if (of_kv_str(s + a[2], b[2] - a[2], "gate=", 5, r->gate, sizeof r->gate, why, cap) ||
+        of_kv_str(s + a[6], b[6] - a[6], "view=", 5, r->view, sizeof r->view, why, cap) ||
+        of_kv_str(s + a[7], b[7] - a[7], "root_id=", 8, r->root_id, sizeof r->root_id, why, cap) ||
+        of_kv_str(s + a[8], b[8] - a[8], "inputs=", 7, r->inputs, sizeof r->inputs, why, cap) ||
+        of_kv_str(s + a[11], b[11] - a[11], "why=", 4, r->why, sizeof r->why, why, cap) ||
+        of_kv_str(s + a[12], b[12] - a[12], "selector=", 9, r->selector, sizeof r->selector, why, cap) ||
+        of_kv_str(s + a[13], b[13] - a[13], "defer_to=", 9, r->defer_to, sizeof r->defer_to, why, cap)) return -1;
+    r->verdict = -1;
+    for (int i = 0; i < OF_GATE_COUNT; i++) {
+        const char *name = of_gate_verdict(i);
+        if (b[3] - a[3] > 8 && tx_prefix(s + a[3], b[3] - a[3], "verdict=", 8) &&
+            tx_same(s + a[3] + 8, b[3] - a[3] - 8, name, strlen(name))) r->verdict = i;
+    }
+    if (!tx_prefix(s + a[4], b[4] - a[4], "rc=", 3) ||
+        !tx_prefix(s + a[5], b[5] - a[5], "ms=", 3) ||
+        !tx_prefix(s + a[9], b[9] - a[9], "selected=", 9) ||
+        !tx_prefix(s + a[10], b[10] - a[10], "ran=", 4) ||
+        !tx_prefix(s + a[14], b[14] - a[14], "err1=", 5)) return of_why(why, cap, "bad-field");
+    if (of_parse_i32(s + a[4] + 3, b[4] - a[4] - 3, &r->rc, why, cap) ||
+        of_parse_u64_strict(s + a[5] + 3, b[5] - a[5] - 3, &r->ms, why, cap) ||
+        of_parse_u32_9(s + a[9] + 9, b[9] - a[9] - 9, &r->selected, why, cap) ||
+        of_parse_u32_9(s + a[10] + 4, b[10] - a[10] - 4, &r->ran, why, cap) ||
+        of_copy_str(r->err1, sizeof r->err1, s + a[14] + 5, b[14] - a[14] - 5, why, cap))
+        return -1;
+    return of_gate_fields(r, why, cap) ? -1 : 1;
+}
+
+static int of_fmt_gate_line(char *buf, long cap, const char *tag, const OfGateReceipt *r, char *why, long wcap) {
+    if (of_gate_fields(r, why, wcap)) return -1;
+    if (cx_fmt(buf, cap,
+               "%s\tv=1\tgate=%s\tverdict=%s\trc=%d\tms=%ld\tview=%s\troot_id=%s\tinputs=%s\tselected=%d\tran=%d\twhy=%s\tselector=%s\tdefer_to=%s\terr1=%s\n",
+               tag, r->gate, of_gate_verdict(r->verdict), r->rc, r->ms, r->view, r->root_id, r->inputs,
+               r->selected, r->ran, r->why, r->selector, r->defer_to, r->err1))
+        return of_why(why, wcap, "buffer-too-small");
+    return (int)tx_len(buf, cap);
+}
+
+int of_fmt_gate_receipt(char *buf, long cap, const OfGateReceipt *r, char *why, long wcap) {
+    return of_fmt_gate_line(buf, cap, "GATE_RECEIPT", r, why, wcap);
+}
+
+int of_fmt_gate_result(char *buf, long cap, const OfGateReceipt *r, char *why, long wcap) {
+    return of_fmt_gate_line(buf, cap, "GATE_RESULT", r, why, wcap);
 }
 
 /* (3) strict row: batch\tdomain\tstatus\trc\tcandidate\tms\tload1\tretries\tnote[\torigin=O\ttree=T] */

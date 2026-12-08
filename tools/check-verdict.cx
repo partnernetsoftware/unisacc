@@ -1,0 +1,64 @@
+/* Checks cxlib.verdict against distinct child output, exit, selection, and view. */
+#pragma cx use cxlib.ckassert
+#pragma cx use cxlib.outfmt
+#pragma cx use cxlib.procrun
+#pragma cx use cxlib.verdict
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use text.text
+
+static int run(const char *id, const char *view, int n, int bound, OfGateReceipt *r) {
+    VdWant w = {"genall", view, "root-a", "tree-a", n};
+    if (tx_eqz(id, "missing")) {
+        char *bad[] = {"sh", "-c", "printf '%s\\n' 'module sys.netwin: no file cx/sys/netwin.cx' 'other detail' >&2; exit 1", 0};
+        return pr_gate(&w, bad, 0, 0, bound, r);
+    }
+    char *a[] = {"sh", "./unisacc.com", "tests/cases/verdict/child.cx", "--", (char *)id, 0}; /* lint:allow R1-product fixture uses the checkout emitter */
+    return pr_gate(&w, a, 0, 0, bound, r);
+}
+
+int main(void) {
+    int passed = 0, failed = 0;
+    ca_bind(&passed, &failed);
+    OfGateReceipt r, live, isolated, deferred, empty;
+    ck(run("missing", "live", 2, 5, &r) == OF_GATE_NOT_EVALUATED && r.rc == 1 &&
+       tx_eqz(r.why, "missing-receipt") && tx_eqz(r.err1, "module sys.netwin: no file cx/sys/netwin.cx"), "F1-exit-and-first-stderr-without-receipt");
+    ck(run("deferred", "live", 2, 5, &deferred) == OF_GATE_DEFERRED && deferred.rc == 0 &&
+       tx_eqz(deferred.defer_to, "integrator"), "F2-deferred-not-pass");
+    ck(run("noise", "live", 2, 5, &live) == OF_GATE_PASS, "F3-overflow-and-uncovered-are-text");
+    ck(run("isolated-fail", "isolated", 2, 5, &isolated) == OF_GATE_FAIL, "F3-green-text-cannot-override-fail");
+    ck(run("empty", "archive", 0, 5, &empty) == OF_GATE_NOT_EVALUATED &&
+       tx_eqz(empty.why, "empty-selection"), "F4-empty-archive-is-not-evaluated");
+    ck(run("live", "isolated", 2, 5, &r) == OF_GATE_NOT_EVALUATED &&
+       tx_eqz(r.why, "view-mismatch"), "F5-parent-binds-view");
+    ck(run("exit-mismatch", "live", 2, 5, &r) == OF_GATE_NOT_EVALUATED &&
+       tx_eqz(r.why, "exit-mismatch") && r.rc == 1, "exit-mismatch-mutation");
+    ck(run("duplicate", "live", 2, 5, &r) == OF_GATE_NOT_EVALUATED &&
+       tx_eqz(r.why, "multiple-receipts"), "duplicate-receipt-mutation");
+    ck(run("short", "live", 2, 5, &r) == OF_GATE_NOT_EVALUATED &&
+       tx_eqz(r.why, "incomplete-selection"), "short-run-mutation");
+    ck(run("time", "live", 2, 1, &r) == OF_GATE_TIMEOUT && r.rc == 124, "timeout-overrides-receipt");
+
+    int pipefd[2];
+    if (sy_pipe(pipefd)) return 2;
+    VdSummary sum = {0};
+    ck(vd_sum_add(pipefd[1], &sum, &live) == 0 && vd_sum_add(pipefd[1], &sum, &isolated) == 0 &&
+       vd_sum_add(pipefd[1], &sum, &deferred) == 0 && vd_sum_emit(pipefd[1], &sum) == 1, "F2-F5-summary-exit");
+    sy_close(pipefd[1]);
+    char out[4096];
+    long n = sy_read(pipefd[0], out, sizeof out - 1);
+    sy_close(pipefd[0]);
+    if (n <= 0) return 2;
+    out[n] = 0;
+    ck(strstr(out, "gate=genall\tverdict=PASS\trc=0\tms=0\tview=live") &&
+       strstr(out, "gate=genall\tverdict=FAIL\trc=1\tms=0\tview=isolated") &&
+       strstr(out, "pass=1\tfail=1\tblocked=0\tdeferred=1"), "F2-F5-summary-keeps-views-and-defer-count");
+    if (sy_pipe(pipefd)) return 2;
+    sum = (VdSummary){0};
+    ck(vd_sum_add(pipefd[1], &sum, &empty) == 0 && vd_sum_emit(pipefd[1], &sum) == 4,
+       "F4-summary-fails-closed");
+    ck(vd_emit(pipefd[1], &empty) != 0 && vd_emit(pipefd[1], &live) == 0, "child-writer-refuses-parent-only-verdict");
+    sy_close(pipefd[1]); sy_close(pipefd[0]);
+    printf("CHECK_VERDICT\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}

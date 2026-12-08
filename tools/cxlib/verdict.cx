@@ -1,0 +1,119 @@
+/* Gate receipts bind a verdict to the requested inputs and the observed exit.
+ * A child writes one GATE_RECEIPT. Results inferred by the parent are never
+ * accepted as child receipts. Free text is evidence, not a verdict. */
+#pragma cx module verdict
+#pragma cx use cxlib.outfmt
+#pragma cx use sys.fs
+#pragma cx use text.text
+
+typedef struct {
+    const char *gate, *view, *root_id, *inputs;
+    int selected;
+} VdWant;
+
+typedef struct {
+    unsigned counts[OF_GATE_COUNT];
+} VdSummary;
+
+int vd_exit(int verdict) {
+    switch (verdict) {
+        case OF_GATE_PASS: case OF_GATE_DEFERRED: case OF_GATE_SKIPPED: return 0;
+        case OF_GATE_FAIL: return 1;
+        case OF_GATE_BLOCKED: return 2;
+        case OF_GATE_UNAVAILABLE: return 3;
+        case OF_GATE_TIMEOUT: return 124;
+        default: return 4;
+    }
+}
+
+int vd_emit(int fd, const OfGateReceipt *r) {
+    char line[1600], why[64];
+    if (r->verdict == OF_GATE_NOT_EVALUATED || r->rc != vd_exit(r->verdict)) return -1;
+    if (r->verdict == OF_GATE_PASS && (!r->selected || r->ran != r->selected)) return -1;
+    if (r->verdict == OF_GATE_SKIPPED && r->selected) return -1;
+    int n = of_fmt_gate_receipt(line, sizeof line, r, why, sizeof why);
+    return n > 0 && !sy_write_all(fd, line, n) ? 0 : -1;
+}
+
+static void vd_err1(char dst[384], const char *s, long n) {
+    long i = 0;
+    if (s) for (; i < n && i < 383 && s[i] != '\n' && s[i] != '\r'; i++)
+        dst[i] = (unsigned char)s[i] >= ' ' && (unsigned char)s[i] != 127 ? s[i] : ' ';
+    if (!i) dst[i++] = '-';
+    dst[i] = 0;
+}
+
+static int vd_unverified(const VdWant *w, int rc, int v, long ms, const char *why,
+                         const char *err, long errn, OfGateReceipt *r) {
+    *r = (OfGateReceipt){0};
+    r->verdict = v; r->rc = rc; r->ms = ms; r->selected = w->selected;
+    if (cx_fmt(r->gate, sizeof r->gate, "%s", w->gate) ||
+        cx_fmt(r->view, sizeof r->view, "%s", w->view) ||
+        cx_fmt(r->root_id, sizeof r->root_id, "%s", w->root_id) ||
+        cx_fmt(r->inputs, sizeof r->inputs, "%s", w->inputs) ||
+        cx_fmt(r->why, sizeof r->why, "%s", why)) return -1;
+    r->selector[0] = r->defer_to[0] = '-';
+    vd_err1(r->err1, err, errn);
+    return v;
+}
+
+int vd_from_child(const VdWant *w, const char *out, long outn, const char *err, long errn,
+                  int rc, int timed_out, long ms, OfGateReceipt *r) {
+    const char *bad = 0;
+    int found = 0;
+    long at = 0;
+    if (timed_out)
+        return vd_unverified(w, rc, OF_GATE_TIMEOUT, ms, "timeout", err, errn, r);
+    while (at < outn) {
+        long n = tx_chr(out + at, outn - at, '\n');
+        if (n < 0) n = outn - at;
+        OfGateReceipt row;
+        char parse_why[64];
+        int p = of_parse_gate_receipt(out + at, n, &row, parse_why, sizeof parse_why);
+        if (p != 0) {
+            if (++found > 1) { bad = "multiple-receipts"; break; }
+            if (p < 0 || at + n == outn) bad = "malformed-receipt";
+            else *r = row;
+        }
+        at += n + 1;
+    }
+    if (!bad && !found) bad = "missing-receipt";
+    if (!bad && r->verdict == OF_GATE_NOT_EVALUATED) bad = "parent-only-verdict";
+    if (!bad && (r->rc != rc || rc != vd_exit(r->verdict))) bad = "exit-mismatch";
+    if (!bad && !tx_eqz(r->gate, w->gate)) bad = "gate-mismatch";
+    if (!bad && !tx_eqz(r->view, w->view)) bad = "view-mismatch";
+    if (!bad && (!tx_eqz(r->root_id, w->root_id) || !tx_eqz(r->inputs, w->inputs))) bad = "input-mismatch";
+    if (!bad && r->selected != w->selected) bad = "selection-mismatch";
+    if (!bad && !w->selected && r->verdict != OF_GATE_SKIPPED) bad = "empty-selection";
+    if (!bad && ((r->verdict == OF_GATE_PASS && r->ran != r->selected) ||
+                 (r->verdict == OF_GATE_SKIPPED && r->selected))) bad = "incomplete-selection";
+    if (bad) return vd_unverified(w, rc, OF_GATE_NOT_EVALUATED, ms, bad, err, errn, r);
+    return r->verdict;
+}
+
+/* Emit rows as results arrive, retaining only counts. View is never merged
+ * into a single verdict for the gate; callers can consume each row separately. */
+int vd_sum_add(int fd, VdSummary *s, const OfGateReceipt *r) {
+    char line[1600], why[64];
+    int n = of_fmt_gate_result(line, sizeof line, r, why, sizeof why);
+    if (n <= 0 || sy_write_all(fd, line, n)) return -1;
+    s->counts[r->verdict]++;
+    return 0;
+}
+
+int vd_sum_emit(int fd, const VdSummary *s) {
+    char line[320];
+    const unsigned *c = s->counts;
+    unsigned not_evaluated = c[OF_GATE_NOT_EVALUATED];
+    if (!(c[OF_GATE_PASS] || c[OF_GATE_FAIL] || c[OF_GATE_BLOCKED] || c[OF_GATE_DEFERRED] ||
+          c[OF_GATE_UNAVAILABLE] || c[OF_GATE_TIMEOUT] || c[OF_GATE_SKIPPED] || not_evaluated))
+        not_evaluated = 1;
+    int rc = c[OF_GATE_TIMEOUT] ? 124 : not_evaluated ? 4 :
+             c[OF_GATE_UNAVAILABLE] ? 3 : c[OF_GATE_BLOCKED] ? 2 : c[OF_GATE_FAIL] ? 1 : 0;
+    if (cx_fmt(line, sizeof line,
+               "GATE_SUMMARY\tpass=%u\tfail=%u\tblocked=%u\tdeferred=%u\tunavailable=%u\ttimeout=%u\tskipped=%u\tnot_evaluated=%u\trc=%d\n",
+               c[OF_GATE_PASS], c[OF_GATE_FAIL], c[OF_GATE_BLOCKED], c[OF_GATE_DEFERRED],
+               c[OF_GATE_UNAVAILABLE], c[OF_GATE_TIMEOUT], c[OF_GATE_SKIPPED], not_evaluated, rc)) return -1;
+    long n = strlen(line);
+    return !sy_write_all(fd, line, n) ? rc : -1;
+}
