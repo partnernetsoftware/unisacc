@@ -167,7 +167,8 @@ jobs:
           ref: ${{ github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Download stage0 seed (private draft track-b-stage0-r5b)
+      - &track-b-stage0
+        name: Download stage0 seed (private draft track-b-stage0-r5b)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -409,3 +410,177 @@ jobs:
           EOF
           ./unisacc.com "$WORK/win_b6_probe.cx" --
           rm -rf "$WORK"
+
+  build-win-arm64-b5:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - *track-b-stage0
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Build red and green ARM64 PE images from their respective tables
+        shell: bash
+        run: |
+          set -euo pipefail
+          emitter="${B5_EMITTER:-$PWD/unisacc.com}"
+          w="$RUNNER_TEMP/b5"
+          mkdir -p "$w/red" "$w/green" "$w/images"
+          git archive 621f6a61a -- exec weights | tar -x -C "$w/red"
+          git -C "$UNISACC_CXPKGS" archive a589bb0fd34f60e01759297aa09a65eba7f53cdf \
+            cxroot.tsv std ports/hex-bytes | tar -x -C "$w"
+          sh tools/bound 88 sh "$emitter" tools/facts-gen.cx -- --check .
+          sh tools/bound 88 sh "$emitter" tools/win-argv-gen.cx -- --check . enc-x86win-winargs enc-armwin-winargs lower-data
+          sh tools/bound 88 sh "$emitter" tools/check-win-frame-size.cx -- --check-arm64-stack-layout
+          routes=$(sh tools/bound 88 sh "$emitter" tools/com-tree.cx -- "$emitter" --stages | grep -A7 '^  win/arm64/image/O0:$')
+          grep -Fx '    lower -> model 25' <<< "$routes"
+          grep -Fx '    elf -> model 24' <<< "$routes"
+          for tool in gen tbl net; do
+            sh tools/bound 88 cc -O1 -I seed "seed/$tool.c" -o "$w/$tool"
+          done
+          cat > "$w/seal.cx" <<'EOF'
+          int main(int argc, char **argv) {
+              size_t n = 0;
+              char footer[16] = "UNIPKG1\n";
+              if (argc != 3) return 2;
+              char *p = cx_read(argv[1], &n);
+              if (!p || n < 4 || n > 64U * 1024 * 1024) return 2;
+              FILE *out = fopen(argv[2], "wb");
+              if (!out) return 2;
+              for (int i = 0; i < 8; i++) footer[8 + i] = (char)(n >> (8 * i));
+              int bad = fwrite(p, 1, n, out) != n || fwrite(footer, 1, sizeof footer, out) != sizeof footer;
+              int closed = fclose(out);
+              free(p);
+              return bad || closed;
+          }
+          EOF
+          package() {
+            local root=$1 dest=$2
+            (cd "$root"
+             sh "$GITHUB_WORKSPACE/tools/bound" 88 "$w/gen" lower "$dest/lower.json" --full --win --arm64
+             sh "$GITHUB_WORKSPACE/tools/bound" 88 "$w/gen" enc/arm "$dest/arm.json" --pe)
+            for model in lower arm; do
+              sh tools/bound 88 "$w/tbl" "$dest/$model.json" "$dest/$model.tbl"
+              sh tools/bound 88 "$w/net" "$dest/$model.tbl" "$dest/$model.net"
+            done
+            sh tools/bound 88 sh "$emitter" tools/lab-loader/p3-swap.cx -- "$emitter" 25 "$dest/lower.pkg" "$dest/lower.net"
+            sh tools/bound 88 sh "$emitter" tools/lab-loader/p3-swap.cx -- "$dest/lower.pkg" 24 "$dest/body.pkg" "$dest/arm.net"
+            sh tools/bound 88 sh "$emitter" "$w/seal.cx" -- "$dest/body.pkg" "$dest/models.pkg"
+          }
+          package "$w/red" "$w/red"
+          package "$PWD" "$w/green"
+          cat > "$w/oversize.cx" <<'EOF'
+          int main(void) {
+              volatile unsigned char frame[1048592];
+              frame[0] = 7;
+              frame[sizeof frame - 1] = 9;
+              return frame[0] + frame[sizeof frame - 1] != 16;
+          }
+          EOF
+          bound="$PWD/tools/bound"
+          cd "$w"
+          for variant in red green; do
+            sh "$bound" 88 sh "$emitter" --models "$w/$variant/models.pkg" -b win/arm64 \
+              ports/hex-bytes/hex-bytes.cx -o "$w/images/$variant-hex-bytes.exe"
+            sh "$bound" 88 sh "$emitter" --models "$w/$variant/models.pkg" -b win/arm64 \
+              ports/hex-bytes/tests/check-hex-bytes.cx -o "$w/images/$variant-check.exe"
+          done
+          sh "$bound" 88 sh "$emitter" --models "$w/green/models.pkg" -b win/arm64 \
+            oversize.cx -o "$w/images/oversize.exe"
+          for image in hex-bytes check; do
+            old=$(stat -c %s "$w/images/red-$image.exe")
+            new=$(stat -c %s "$w/images/green-$image.exe")
+            echo "B5_PE_SIZE image=$image red=$old green=$new"
+            test "$old" -eq "$new"
+          done
+          cd "$GITHUB_WORKSPACE"
+          sh tools/bound 88 sh "$emitter" tools/check-win-frame-size.cx -- --check-arm64-stack-layout "$w/images/oversize.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: track-b-win-arm64-b5-${{ github.run_id }}
+          path: ${{ runner.temp }}/b5/images/*.exe
+          if-no-files-found: error
+
+  win-arm64-b5:
+    needs: build-win-arm64-b5
+    runs-on: windows-11-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: track-b-win-arm64-b5-${{ github.run_id }}
+          path: ${{ runner.temp }}/b5
+      - name: Run native hex-bytes red then green and reject an oversized frame
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ([Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64') {
+            throw 'Expected a native ARM64 host process'
+          }
+          Set-Location (Join-Path $env:RUNNER_TEMP 'b5')
+          foreach ($image in Get-ChildItem *.exe) {
+            $reader = [IO.BinaryReader]::new($image.OpenRead())
+            try {
+              $reader.BaseStream.Position = 60
+              $reader.BaseStream.Position = $reader.ReadUInt32()
+              if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0xaa64) {
+                throw "Not an ARM64 PE: $image"
+              }
+            } finally { $reader.Dispose() }
+          }
+          # sys.proc does not redirect child streams on Windows; preserve the port's byte assertions.
+          $env:PORTS_NATIVE_RUNNER = Join-Path $PWD 'run-check-case.ps1'
+          @'
+          $ErrorActionPreference = 'Stop'
+          if ($args.Count -lt 6 -or $args[4] -cne '0') { exit 125 }
+          $info = [Diagnostics.ProcessStartInfo]::new($args[5])
+          $info.WorkingDirectory = [IO.Path]::GetFullPath($args[0])
+          $info.UseShellExecute = $false
+          $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+          for ($i = 6; $i -lt $args.Count; $i++) { $info.ArgumentList.Add($args[$i]) }
+          $source = [IO.File]::OpenRead($args[1])
+          $out = [IO.File]::Create($args[2])
+          $err = [IO.File]::Create($args[3])
+          $proc = [Diagnostics.Process]::Start($info)
+          try {
+            $stdin = $proc.StandardInput.BaseStream
+            $reads = @($proc.StandardOutput.BaseStream.CopyToAsync($out), $proc.StandardError.BaseStream.CopyToAsync($err))
+            try {
+              if (!$source.CopyToAsync($stdin).Wait(2000)) { exit 124 }
+            } catch [AggregateException] {
+              if (!$proc.WaitForExit(500) -or $proc.ExitCode -eq 0) { throw }
+            }
+            $stdin.Dispose()
+            if (!$proc.WaitForExit(2000) -or ![Threading.Tasks.Task]::WaitAll($reads, 1000)) { exit 124 }
+            exit $proc.ExitCode
+          } finally {
+            if (!$proc.HasExited) { $proc.Kill($true); [void]$proc.WaitForExit(500) }
+            $proc.Dispose()
+            $source.Dispose()
+            $out.Dispose()
+            $err.Dispose()
+          }
+          '@ | Set-Content -LiteralPath $env:PORTS_NATIVE_RUNNER -Encoding utf8
+          & .\red-check.exe (Join-Path $PWD 'red-hex-bytes.exe')
+          $red = $LASTEXITCODE
+          if ($red -notin @(-1073741795, -2147483645)) { throw "Expected old stack trap, got $red" }
+          Write-Host "B5_RED exit=$red"
+          $result = & .\green-check.exe (Join-Path $PWD 'green-hex-bytes.exe')
+          $green = $LASTEXITCODE
+          $result | Write-Output
+          if ($green -ne 0 -or $result -notcontains "CHECK_HEX_BYTES`tpass=20`tfail=0") {
+            throw "hex-bytes check exit=$green"
+          }
+          & .\oversize.exe
+          $oversize = $LASTEXITCODE
+          if ($oversize -notin @(-1073741795, -2147483645)) { throw "Expected oversized frame trap, got $oversize" }
+          Write-Host "B5_OVERSIZE exit=$oversize"
