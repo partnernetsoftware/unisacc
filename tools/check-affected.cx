@@ -590,6 +590,8 @@ int main(int argc, char **argv) {
     static char o[OUTCAP], p[OUTCAP], q[OUTCAP], q2[OUTCAP];
     char **consumer_tools = 0;
     int rc, rc2;
+    static char slot_dir[] = "/tmp/affected-slots-XXXXXX";
+    if (!mkdtemp(slot_dir) || sy_setenv("DEVSVC_SLOTS_DIR", slot_dir, 1)) { fprintf(stderr, "check-affected: cannot make a private DEVSVC_SLOTS_DIR\n"); return 2; }
     {   int k;
         for (k = 1; k < argc; k++) {
             if (tx_eqz(argv[k], "--part") && k + 1 < argc) { part_wanted = argv[++k]; continue; }
@@ -600,10 +602,10 @@ int main(int argc, char **argv) {
             }
             if(tx_eqz(argv[k],"--native")&&k+1<argc){if(argv[k+1][0]!='/'||setenv("AFFECTED_NATIVE",argv[++k],1))return 2;continue;}
             /* a batch row passes its args as space-free tokens, so a bare part name is the same request */
-            if (tx_eqz(argv[k], "all") || tx_eqz(argv[k], "tiers") || tx_eqz(argv[k], "list") || tx_eqz(argv[k], "list2") || tx_eqz(argv[k], "run") || tx_eqz(argv[k], "depth") || tx_eqz(argv[k], "iface") || tx_eqz(argv[k], "iface2") || tx_eqz(argv[k], "sym") || tx_eqz(argv[k], "materials") || tx_eqz(argv[k], "assembler") || tx_eqz(argv[k], "roots")) { part_wanted = argv[k]; continue; }
+            if (tx_eqz(argv[k], "all") || tx_eqz(argv[k], "tiers") || tx_eqz(argv[k], "list") || tx_eqz(argv[k], "list2") || tx_eqz(argv[k], "run") || tx_eqz(argv[k], "depth") || tx_eqz(argv[k], "iface") || tx_eqz(argv[k], "iface2") || tx_eqz(argv[k], "sym") || tx_eqz(argv[k], "materials") || tx_eqz(argv[k], "assembler") || tx_eqz(argv[k], "roots") || tx_eqz(argv[k], "admit")) { part_wanted = argv[k]; continue; }
             if (tx_eqz(argv[k], "prepared-consumers")) { part_wanted = argv[k]; continue; }
             if (tx_eqz(argv[k], "--")) continue;
-            printf("usage: check-affected.cx [--part all|tiers|list|list2|run|materials|depth|prepared-admission|prepared-consumers]\n");
+            printf("usage: check-affected.cx [--part all|tiers|list|list2|run|materials|depth|admit|prepared-admission|prepared-consumers]\n");
             return 2;
         }
     }
@@ -625,7 +627,7 @@ int main(int argc, char **argv) {
         printf("CHECK_AFFECTED\tfailed=%d\n",failed);
         return failed ? 1 : 0;
     }
-    if (!want("tiers") && !want("list") && !want("list2") && !want("run") && !want("iface") && !want("iface2") && !want("sym") && !want("materials") && !want("assembler") && !want("roots") && !tx_eqz(part_wanted, "depth")) { printf("FAIL\taffected.part-name\nCHECK_AFFECTED\tfailed=1\n"); return 2; }
+    if (!want("tiers") && !want("list") && !want("list2") && !want("run") && !want("iface") && !want("iface2") && !want("sym") && !want("materials") && !want("assembler") && !want("roots") && !want("admit") && !tx_eqz(part_wanted, "depth")) { printf("FAIL\taffected.part-name\nCHECK_AFFECTED\tfailed=1\n"); return 2; }
     if(want("assembler")) {
         check_admission_consumers();
         char native_dir[]="/tmp/check-assembler-native-XXXXXX",native[4500],reason[512];
@@ -1003,6 +1005,106 @@ int main(int argc, char **argv) {
         ck(rc == 0 && has(o, "USER\ttools/check-cx-sys-spawn.cx\n") && !has(o, "USER\ttools/check-core-alu.cx\n") && num(o, "\tusers=") >= 1, "users-reverse");
     }
     }
+#define PUTF(rel, s) (!cx_fmt(pth, sizeof pth, "%s/%s", fr, rel) && !sy_write_atomic(pth, s, strlen(s), 0600))
+    if (want("admit")) {   /* machine admission: two concurrent --run on DEVSVC_NCPU=4 share one slot dir, so at most 4 batches overlap
+                              (before leases each run took fa_budget() width and 8 ran at once). Stub batches sleep 4 s   and record start/end. */
+        char fr[] = "/tmp/affected-admit-XXXXXX", pth[4600], lnk[4600], tgt[4600], slots[4600], env2[4700], *rows; int ok = mkdtemp(fr) != 0, k, j, ofd[2], efd[2], pid[2], peak = 0, seen = 0;
+        long st[12], en[12]; const char *lk[] = {"tools", "cx", "ext", "exec", "cxroot.tsv", "unisacc.com", 0};
+        const char *stub = "#pragma cx use sys.fs\n#pragma cx use sys.time\n#pragma cx use sys.proc\n#pragma cx use sysx.run\n"
+            "int main(int argc, char **argv) {\n    char p[4200], v[64]; long t0 = sy_now_ms(); int fd = -1, k;\n"
+            "    if (argv[3][0] == 'k') sy_sleep_ms(6000);\n"
+            "    if (argv[3][0] == 'n') { char pr[4200], tl[4200]; int of, ef, pid, ex = 0, code = 1, sg = 0; char j[4096];\n"
+            "        snprintf(pr, sizeof pr, \"%s/unisacc.com\", argv[1]); snprintf(tl, sizeof tl, \"%s/tools/affected.cx\", argv[1]);\n"
+            "        { char *iv[] = {\"sh\", pr, tl, \"--\", \"--root\", argv[1], \"--ids\", \"d1\", \"--run\", \"--start-deadline-ms\", \"8000\", 0};\n"
+            "          pid = sy_spawn_pipe(iv, 0, SY_SPAWN_STDERR_SPLIT, &of, &ef); if (pid < 0) return 1;\n"
+            "          while (sy_read(of, j, sizeof j) > 0) {} while (sy_read(ef, j, sizeof j) > 0) {} sy_close(of); sy_close(ef); sy_wait_status(pid, 0, &ex, &code, &sg); } }\n"
+            "    sy_sleep_ms(1500);\n    snprintf(v, sizeof v, \"%ld %ld\\n\", t0, sy_now_ms());\n"
+            "    for (k = 0; k < 2 && fd < 0; k++) { snprintf(p, sizeof p, \"%s/peak/%s.%c\", argv[1], argv[3], 'a' + k); fd = sy_open(p, O_WRONLY | O_CREAT | O_EXCL, 0644); }\n"
+            "    if (fd >= 0) { sy_write_all(fd, v, (long)strlen(v)); sy_close(fd); }\n    printf(\"BATCH_RUN\\t%s\\n\", argv[3]); return 0;\n}\n";
+        rows = malloc(6000);
+        for (k = 0; ok && lk[k]; k++) ok = !cx_fmt(lnk, sizeof lnk, "%s/%s", fr, lk[k]) && !cx_fmt(tgt, sizeof tgt, "%s/%s", root_abs, lk[k]) && !sy_symlink(tgt, lnk);
+        ok = ok && !cx_fmt(pth, sizeof pth, "%s/tests", fr) && !sy_mkdir(pth, 0700) && !cx_fmt(pth, sizeof pth, "%s/peak", fr) && !sy_mkdir(pth, 0700)
+            && !cx_fmt(slots, sizeof slots, "%s/slots", fr) && !sy_mkdir(slots, 0700) && PUTF("tests/run-batch.cx", stub) && PUTF("tests/a.cx", "int main(void){return 0;}\n")
+            && PUTF("tests/coverage.tsv", "id\tlayer\timplementation\texpected_or_gap\tsource\nfixture.a\tinterfaces\tIMPLEMENTED_SEPARATE_BATCH\tfixture\ttests/a.cx\n");
+        { long n = 0; n += snprintf(rows + n, 4000 - n, "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n");
+          n += snprintf(rows + n, 6000 - n, "k1\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t1\t-\ttests/a.cx\t-\tfixture.a\trc0:A_OK\tproduct\tcommit\n");
+          n += snprintf(rows + n, 6000 - n, "c1\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t20\t-\ttests/a.cx\t-\tfixture.a\trc0:A_OK\tproduct\tcommit\n");
+          n += snprintf(rows + n, 6000 - n, "n1\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t40\t-\ttests/a.cx\t-\tfixture.a\trc0:A_OK\tproduct\tcommit\n");
+          n += snprintf(rows + n, 6000 - n, "d1\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t20\t-\ttests/a.cx\t-\tfixture.a\trc0:A_OK\tproduct\tcommit\n");
+          n += snprintf(rows + n, 6000 - n, "m1\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t20\tsource-bom-tool:path\ttests/a.cx\t-\tfixture.a\trc0:A_OK\tproduct\tcommit\n");
+          n += snprintf(rows + n, 6000 - n, "c2\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t20\t-\ttests/a.cx\t-\tfixture.a\trc0:A_OK\tproduct\tcommit\n");
+          for (k = 1; k <= 6; k++) n += snprintf(rows + n, 6000 - n, "b%d\tIMPLEMENTED\tinterfaces\ttests/a.cx\tSOURCE\tlnx/x86_64\t20\t-\ttests/a.cx\t-\tfixture.a\trc0:A_OK\tproduct\tcommit\n", k);
+          ok = ok && PUTF("tests/batches.tsv", rows); }
+        ok = ok && !cx_fmt(env2, sizeof env2, "DEVSVC_SLOTS_DIR=%s", slots);
+        ck(ok, "admit-fixture");
+        if (ok) {
+            {   /* every token held by a live owner (this check): the run waits out its start window, then NOT_RUN admission-timeout, rc 3, nothing ran */
+                char held[4600], ln[64], *tv[] = {"env", "DEVSVC_NCPU=4", env2, "sh", prod_abs, tool_abs, "--", "--root", fr, "--ids", "b1", "b2", "--run", "--start-deadline-ms", "1500", 0};
+                int hk, hok = 1, tofd, tefd, tpid, ex = 0, code = 0, sig = 0; long r, tn = 0; char junk[4096];
+                for (hk = 0; hk < 8 && hok; hk++) hok = !cx_fmt(held, sizeof held, "%s/slot.%d", slots, hk) && !cx_fmt(ln, sizeof ln, "%ld 0\n", (long)sy_pid()) && !sy_write_atomic(held, ln, strlen(ln), 0600);
+                tpid = hok ? sy_spawn_pipe(tv, 0, SY_SPAWN_STDERR_SPLIT, &tofd, &tefd) : -1;
+                if (tpid > 0) {
+                    while ((r = sy_read(tofd, o + tn, OUTCAP - 1 - tn)) > 0) tn += r;
+                    o[tn] = 0;
+                    while ((r = sy_read(tefd, junk, sizeof junk)) > 0) {}
+                    sy_close(tofd); sy_close(tefd); sy_wait_status(tpid, 0, &ex, &code, &sig);
+                }
+                {   int ran = 0; char pk[4600];
+                    for (hk = 1; hk <= 2; hk++) if (!cx_fmt(pk, sizeof pk, "%s/peak/b%d.a", fr, hk) && sy_exists(pk) == 1) { ran++; (void)sy_unlink(pk); }
+                    ck(tpid > 0 && code == 3 && has(o, "NOT_RUN\tb1\tREFUSE admission-timeout waited_ms=") && has(o, "NOT_RUN\tb2\tREFUSE admission-timeout") && !has(o, "BATCH_RUN") && ran == 0, "admit-timeout-not-run");
+                }
+                for (hk = 0; hk < 8; hk++) if (!cx_fmt(held, sizeof held, "%s/slot.%d", slots, hk)) (void)sy_unlink(held);
+            }
+            {   /* capacity 1: (a) k1 is killed at its deadline and its token comes back, so c1 still runs; (b) n1 runs an inner
+                   affected --run on d1 inside its own token (DEVSVC_ADMIT_HELD), no self-lock; afterwards no lease is left */
+                char *kv[] = {"env", "DEVSVC_NCPU=1", env2, "sh", prod_abs, tool_abs, "--", "--root", fr, "--ids", "k1", "c1", "n1", "--run", "--start-deadline-ms", "20000", 0};
+                int kofd, kefd, kpid, ex = 0, code = 0, sig = 0, left = 0, hk; long r, kn = 0; char junk[4096], pk[4600];
+                kpid = sy_spawn_pipe(kv, 0, SY_SPAWN_STDERR_SPLIT, &kofd, &kefd);
+                if (kpid > 0) {
+                    while ((r = sy_read(kofd, o + kn, OUTCAP - 1 - kn)) > 0) kn += r;
+                    o[kn] = 0;
+                    while ((r = sy_read(kefd, junk, sizeof junk)) > 0) {}
+                    sy_close(kofd); sy_close(kefd); sy_wait_status(kpid, 0, &ex, &code, &sig);
+                }
+                for (hk = 0; hk < 8; hk++) if (!cx_fmt(pk, sizeof pk, "%s/slot.%d", slots, hk) && sy_exists(pk) == 1) left++;
+                ck(kpid > 0 && has(o, "DEFERRED" "\tk1\tkilled-at-deadline") && !cx_fmt(pk, sizeof pk, "%s/peak/c1.a", fr) && sy_exists(pk) == 1 && left == 0 && !has(o, "NOT_RUN"), "admit-kill-returns-token");
+                ck(kpid > 0 && !cx_fmt(pk, sizeof pk, "%s/peak/n1.a", fr) && sy_exists(pk) == 1 && !cx_fmt(pk, sizeof pk, "%s/peak/d1.a", fr) && sy_exists(pk) == 1, "admit-nested-run-inside-parent-token");
+            }
+            {   /* capacity 1: m1's preparation is refused (needs materials, none prepared); its token comes back, so c2 runs */
+                char *mv[] = {"env", "DEVSVC_NCPU=1", env2, "sh", prod_abs, tool_abs, "--", "--root", fr, "--ids", "m1", "c2", "--run", "--start-deadline-ms", "8000", 0};
+                int mofd, mefd, mpid, ex = 0, code = 0, sig = 0, left = 0, hk; long r, mn = 0; char junk[4096], pk[4600];
+                mpid = sy_spawn_pipe(mv, 0, SY_SPAWN_STDERR_SPLIT, &mofd, &mefd);
+                if (mpid > 0) {
+                    while ((r = sy_read(mofd, o + mn, OUTCAP - 1 - mn)) > 0) mn += r;
+                    o[mn] = 0;
+                    while ((r = sy_read(mefd, junk, sizeof junk)) > 0) {}
+                    sy_close(mofd); sy_close(mefd); sy_wait_status(mpid, 0, &ex, &code, &sig);
+                }
+                for (hk = 0; hk < 8; hk++) if (!cx_fmt(pk, sizeof pk, "%s/slot.%d", slots, hk) && sy_exists(pk) == 1) left++;
+                ck(mpid > 0 && has(o, "DEFERRED" "\tm1\tneeds-materials=") && !cx_fmt(pk, sizeof pk, "%s/peak/c2.a", fr) && sy_exists(pk) == 1 && left == 0 && !has(o, "NOT_RUN"), "admit-prepare-refusal-returns-token");
+            }
+            char *av[] = {"env", "DEVSVC_NCPU=4", "DEVSVC_ADMISSION=on", env2, "sh", prod_abs, tool_abs, "--", "--root", fr, "--ids", "b1", "b2", "b3", "b4", "b5", "b6", "--run", "--start-deadline-ms", "20000", 0};
+            for (j = 0; j < 2; j++) pid[j] = sy_spawn_pipe(av, 0, SY_SPAWN_STDERR_SPLIT, &ofd[j], &efd[j]);
+            for (j = 0; j < 2; j++) { int ex = 0, code = 0, sig = 0; long r; char junk[4096];
+                if (pid[j] < 0) continue;
+                while ((r = sy_read(ofd[j], o, OUTCAP - 1)) > 0) {}
+                while ((r = sy_read(efd[j], junk, sizeof junk)) > 0) {}
+                sy_close(ofd[j]); sy_close(efd[j]); sy_wait_status(pid[j], 0, &ex, &code, &sig); }
+            for (k = 0; k < 12; k++) { size_t n = 0; char *b; st[k] = en[k] = -1;
+                if (cx_fmt(pth, sizeof pth, "%s/peak/b%d.%c", fr, k / 2 + 1, 'a' + k % 2)) continue;
+                if ((b = cx_read(pth, &n)) != 0) { st[k] = atol(b); en[k] = atol(strchr(b, ' ') ? strchr(b, ' ') + 1 : b); seen++; free(b); } }
+            for (k = 0; k < 12; k++) { int c = 0; if (st[k] < 0) continue;
+                for (j = 0; j < 12; j++) if (st[j] >= 0 && st[j] <= st[k] && st[k] < en[j]) c++;
+                if (c > peak) peak = c; }
+            printf("ADMIT_PEAK\tbatches=%d\tpeak=%d\tcap=4\n", seen, peak);
+            ck(pid[0] > 0 && pid[1] > 0 && seen == 12 && peak >= 1 && peak <= 4 && !has(o, "NOT_RUN"), "admit-two-runs-at-most-cap");
+        }
+        if (fr[0] && !strchr(fr, 'X')) {   /* cleanup on every exit of this part: links first (never followed), then the tree */
+            for (k = 0; lk[k]; k++) if (!cx_fmt(lnk, sizeof lnk, "%s/%s", fr, lk[k])) (void)sy_unlink(lnk);
+            cx_rmtree(fr);
+        }
+        free(rows);
+    }
     if (want("list")) {   /* per-file resolved node list (resolve_ftn): fixture root, tools/cx/ext linked, tests/ and fx/ real */
         char fr[] = "/tmp/affected-ftn-XXXXXX", pth[4600], lnk[4600], tgt[4600]; int ok = mkdtemp(fr) != 0, k; const char *lk[] = {"tools", "cx", "ext", "exec", "cxroot.tsv", 0};
         const char *rowh = "id\timplementation\tlayer\tsource\tmode\tplatform\tbudget_seconds\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n";
@@ -1231,6 +1333,7 @@ int main(int argc, char **argv) {
             ck(rc == 0 && has(q2, "SYMBOL_NARROW\tstate=off\treason=no-call-sites") && num(q2, "\tbatches=") == ifs, "sym-no-sites-keeps-iface-selection");
         }
     }
+    { int hk; char pk[200]; for (hk = 0; hk < 8; hk++) if (!cx_fmt(pk, sizeof pk, "%s/slot.%d", slot_dir, hk)) (void)sy_unlink(pk); (void)sy_rmdir(slot_dir); }
     printf("CHECK_AFFECTED\tpart=%s\tfailed=%d\n", part_wanted, failed);
     return failed ? 1 : 0;
 }
