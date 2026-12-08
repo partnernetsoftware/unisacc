@@ -2,11 +2,10 @@
  * 夹具根是四棵封签树加 cxroot.tsv 与 tools/bound 的私有副本,可改字节而不动仓。
  * 分段跑(每段子进程各 55 秒封顶,后段依赖前段留在 OUT 的状态):
  *   1 建夹具;首次 --only rescache.o:计划由子进程算出并落盘
- *   2 清空私有 TMPDIR 的接口文件后换输出目录再跑:复用;对象与缓存侧文件逐字节同首次;
- *     接口文件数少于首次(44 根的计划子进程没有起)
+ *   2 清空构造器计划进程记录后换输出目录再跑:没有启动计划子进程,对象与缓存侧文件逐字节同首次
  *   3 截断计划文件:重算并重写
  *   4 闭包源改一个字节:重算;原样再跑:复用
- *   5 根源改一个字节:重算
+ *   5 根源改一个字节:重算;只改头文件字节:重算且对象缓存键变更
  *   6 篡改计划正文一个字节(长度不变):重算;换 TMPDIR:不复用
  * cx tools/check-entry-plan-memo.cx -- OUT PART
  */
@@ -14,7 +13,21 @@
 #pragma unisa use sys.env
 #pragma unisa use text.text
 static int bad;
-static char root[1024], out[1024], fx[1100], memo[1100], tmpd[1100];
+static char root[1024], out[1024], fx[1100], memo[1100], tmpd[1100], trace[1100], bound_probe[1300];
+static const char overlay_rel[] = "build/stage0-header-overlay.tsv";
+static int overlay_table(const char *tag) {
+    char path[1300], rows[416], product[1300], digest[65];
+    if (cx_fmt(path, sizeof path, "%s/%s", fx, overlay_rel) ||
+        cx_fmt(product, sizeof product, "%s/unisacc.com", root)) return 1;
+    size_t n;
+    char *bytes = cx_read(product, &n);
+    if (!bytes) return 1;
+    cx_sha256_hex(bytes, n, digest);
+    free(bytes);
+    return cx_fmt(rows, sizeof rows, "header\treason\tadded_by\texpires_when\n"
+                  "# constructor_sha256\t%s\nentry_plan_probe.h\t%s\tcheck\tfixture\n", digest, tag) ||
+           cx_write(path, rows, strlen(rows));
+}
 static void ck(int yes, const char *s) { printf("%s\t%s\n", yes ? "PASS" : "FAIL", s); if (!yes) bad++; }
 static int sh(const char *cmd) { return system(cmd); }
 /* whole-file equality with an exact expected text */
@@ -35,12 +48,14 @@ static int same_file(const char *a, const char *b) {
     free(x); free(y);
     return ok;
 }
-static int cxif_count(const char *dir) {
-    DIR *d = opendir(dir); struct dirent *e; int n = 0;
-    if (!d) return -1;
-    while ((e = readdir(d))) if (!strncmp(e->d_name, "ua-cxif-", 8)) n++;
-    closedir(d);
-    return n;
+static int plan_count(void) {
+    size_t n;
+    char *p = cx_read(trace, &n);
+    if (!p) return -1;
+    int count = 0;
+    for (size_t i = 0; i < n; i++) if (p[i] == '\n') count++;
+    free(p);
+    return count;
 }
 static int append_byte(const char *rel) {
     char p[1300]; FILE *f;
@@ -53,46 +68,37 @@ static int append_byte(const char *rel) {
 /* entry-build over the fixture root; MODE is the flag tail, O the output directory leaf */
 static int eb(const char *o, const char *mode, const char *tmp) {
     char cmd[8192];
-    if (cx_fmt(cmd, sizeof cmd, "cd %s && TMPDIR=%s UNISACC_EB_PLAN_MEMO=%s timeout 55 sh %s/unisacc.com %s/tools/entry-build.cx -- %s %s/unisacc.com %s/%s %s/unisacc.com %s >%s/%s.stdout 2>%s/%s.stderr",
-               root, tmp, memo, root, root, fx, root, out, o, root, mode, out, o, out, o)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "cd %s && EB_TEST_TRACE=%s TMPDIR=%s UNISACC_EB_PLAN_MEMO=%s timeout 55 sh %s/unisacc.com %s/tools/entry-build.cx -- %s %s/unisacc.com %s/%s %s/unisacc.com %s >%s/%s.stdout 2>%s/%s.stderr",
+               root, trace, tmp, memo, root, root, fx, root, out, o, root, mode, out, o, out, o)) return 2;
     return sh(cmd);
-}
-static int counter(const char *name, int set, int value) {
-    char p[1200]; FILE *f; int v = -1;
-    if (cx_fmt(p, sizeof p, "%s/%s.count", out, name)) return -1;
-    if (set) { f = fopen(p, "wb"); if (!f) return -1; fprintf(f, "%d\n", value); return fclose(f) ? -1 : value; }
-    {
-        size_t n, k; char *t = cx_read(p, &n);
-        if (!t) return -1;
-        for (k = 0, v = 0; k < n && t[k] >= '0' && t[k] <= '9' && v < 100000; k++) v = v * 10 + (t[k] - '0');
-        if (!k) v = -1;
-        free(t);
-    }
-    return v;
 }
 static int run_part(char **argv, int part) {
     char cmd[8192], a[1300], b[1300];
     if (!realpath(".", root)) return 2;
     if (part == 1) {
-        if (cx_fmt(cmd, sizeof cmd, "mkdir -p %s/fx/tools %s/tmp1 %s/tmp2", argv[1], argv[1], argv[1]) || sh(cmd)) return 2;
+        if (cx_fmt(cmd, sizeof cmd, "mkdir -p %s/fx/tools %s/fx/build %s/tmp1 %s/tmp2", argv[1], argv[1], argv[1], argv[1]) || sh(cmd)) return 2;
     }
     if (!realpath(argv[1], out)) return 2;
-    if (cx_fmt(fx, sizeof fx, "%s/fx", out) || cx_fmt(memo, sizeof memo, "%s/plan.memo", out) || cx_fmt(tmpd, sizeof tmpd, "%s/tmp1", out)) return 2;
+    if (cx_fmt(fx, sizeof fx, "%s/fx", out) || cx_fmt(memo, sizeof memo, "%s/plan.memo", out) ||
+        cx_fmt(tmpd, sizeof tmpd, "%s/tmp1", out) || cx_fmt(trace, sizeof trace, "%s/ctor-plan.log", out) ||
+        cx_fmt(bound_probe, sizeof bound_probe, "%s/tools/bound", fx)) return 2;
     if (part == 1) {
-        if (cx_fmt(cmd, sizeof cmd, "cp -R %s/include %s/src %s/cx %s/ext %s/cxroot.tsv %s/ && cp %s/tools/bound %s/tools/bound.c %s/tools/", root, root, root, root, root, fx, root, root, fx) || sh(cmd)) return 2;
+        if (cx_fmt(cmd, sizeof cmd, "cp -R %s/include %s/src %s/cx %s/ext %s/cxroot.tsv %s/ && cp %s/tools/bound.c %s/tools/ && cp %s/tools/bound %s/tools/bound-real", root, root, root, root, root, fx, root, fx, root, fx) || sh(cmd)) return 2;
+        const char *wrapper = "#!/bin/sh\nif [ \"$3\" = -cx-plan ]; then case \"$4\" in -I/*) printf 'plan\\n' >> \"$EB_TEST_TRACE\" || exit 2;; *) exit 2;; esac; fi\nexec \"${0%/*}/bound-real\" \"$@\"\n";
+        const char *probe = "#define ENTRY_PLAN_PROBE 1\n";
+        if (cx_fmt(a, sizeof a, "%s/include/entry_plan_probe.h", fx) ||
+            cx_write(a, probe, strlen(probe)) || overlay_table("initial") ||
+            cx_write(bound_probe, wrapper, strlen(wrapper)) || chmod(bound_probe, 0700) || cx_write(trace, "", 0)) return 2;
         ck(eb("oa", "--only rescache.o", tmpd) == 0, "first call rc 0");
         ck(stat_is("spawned-stored"), "first call planned by subprocesses and stored");
-        ck(counter("cxif-first", 1, cxif_count(tmpd)) > 0, "first call wrote interface files");
+        ck(plan_count() > 0, "first call executed plan subprocesses");
     }
     if (part == 2) {
-        int first = counter("cxif-first", 0, 0), second;
-        if (cx_fmt(cmd, sizeof cmd, "rm -f %s/tmp1/ua-cxif-*", out) || sh(cmd)) return 2;
-        ck(cxif_count(tmpd) == 0, "interface files cleared");
+        if (cx_write(trace, "", 0)) return 2;
+        ck(plan_count() == 0, "plan subprocess trace cleared");
         ck(eb("ob", "--only rescache.o", tmpd) == 0, "second call rc 0");
         ck(stat_is("reused"), "second call reused the stored plan");
-        second = cxif_count(tmpd);
-        printf("INFO\tcxif first=%d second=%d\n", first, second);
-        ck(second > 0 && first > 0 && second < first, "second call started no plan subprocess (fewer interface files than the 44-root plan writes)");
+        ck(plan_count() == 0, "second call started no plan subprocess");
         if (cx_fmt(a, sizeof a, "%s/oa/rescache.o", out) || cx_fmt(b, sizeof b, "%s/ob/rescache.o", out)) return 2;
         ck(same_file(a, b), "object byte-identical");
         if (cx_fmt(a, sizeof a, "%s/oa/rescache.o.cache", out) || cx_fmt(b, sizeof b, "%s/ob/rescache.o.cache", out)) return 2;
@@ -118,8 +124,20 @@ static int run_part(char **argv, int part) {
     }
     if (part == 5) {
         if (append_byte("src/runtime/rescache.cx")) return 2;
-        ck(eb("oe", "--closure-list", tmpd) == 0, "root source change call rc 0");
+        ck(eb("oe", "--only rescache.o", tmpd) == 0, "root source change call rc 0");
         ck(stat_is("spawned-stored"), "root source byte change recomputed");
+        if (append_byte("include/entry_plan_probe.h")) return 2;
+        ck(eb("oh", "--only rescache.o", tmpd) == 0, "header-only change call rc 0");
+        ck(stat_is("spawned-stored"), "header-only byte change recomputed plan");
+        if (cx_fmt(a, sizeof a, "%s/oe/rescache.o", out) ||
+            cx_fmt(b, sizeof b, "%s/oh/rescache.o", out)) return 2;
+        ck(same_file(a, b), "header whitespace does not change object bytes");
+        if (cx_fmt(a, sizeof a, "%s/oe/rescache.o.cache", out) ||
+            cx_fmt(b, sizeof b, "%s/oh/rescache.o.cache", out)) return 2;
+        ck(sy_is_reg(a) == 1 && sy_is_reg(b) == 1 && !same_file(a, b), "sealed object cache key changes on header-only edit");
+        if (overlay_table("metadata-only edit")) return 2;
+        ck(eb("ot", "--closure-list", tmpd) == 0, "overlay table-only change call rc 0");
+        ck(stat_is("spawned-stored"), "overlay table-only byte change recomputed plan");
     }
     if (part == 6) {
         size_t n; char *t = cx_read(memo, &n); FILE *f; char tmp2[1100];

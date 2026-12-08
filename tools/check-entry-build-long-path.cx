@@ -1,7 +1,7 @@
 /* tools/check-entry-build-long-path.cx -- verify entry-build dynamic cx-plan buffer:
  *  (1) >=200-char real root path passes cx-plan (--closure-list) + object compile;
- *  (2) fixed short-root plan output and object set match base a30661822 byte-for-byte
- *      (when base git history is present; deterministic parity in single-commit layout);
+ *  (2) fixed short-root plan matches base a30661822 when present, and its object matches
+ *      an independent unit compile with the same source-tree headers;
  *  (3) UNISACC_EB_PLAN_MAX cap refusal emits named stderr refusal and leaves 0 leftover processes;
  *  (4) >=576-byte plan path field emits named REFUSE cx-plan plan-path-too-long (never silent skip).
  * Marker: CHECK_ENTRY_BUILD_LONG_PATH. */
@@ -22,6 +22,45 @@ static void ck(int ok, const char *name) {
 }
 
 #define run_cmd np_run_capture
+
+static int plan_stdout(const char *cwd, char **av, char *dst, long cap) {
+    np_result r = {0}; char why[128];
+    int rc = np_run(av, cwd, 0, 25, &r, why, sizeof why);
+    if (rc || r.residue || r.outn >= cap || (r.outn && mm_copy(dst, cap, r.out, r.outn))) rc = -1;
+    else { dst[r.outn] = 0; rc = r.rc; }
+    np_free(&r);
+    return rc;
+}
+
+static int overlay_row(const char *table, const char *header, const char *ctor) {
+    char rows[352], digest[65];
+    size_t n;
+    char *bytes = cx_read(ctor, &n);
+    if (!bytes) return 1;
+    cx_sha256_hex(bytes, n, digest);
+    mm_free(bytes);
+    return cx_fmt(rows, sizeof rows, "header\treason\tadded_by\texpires_when\n"
+                  "# constructor_sha256\t%s\n%s\tfixture\tcheck\tfixture\n", digest, header) ||
+           cx_write(table, rows, strlen(rows));
+}
+
+/* A minimal valid P4 directory with exactly the listed fixture header.
+   The constructor must refuse the stale row before executing any model. */
+static int stale_package(const char *path, const char *header) {
+    const char key[] = "\0hdr/entry_build_tree_probe.h";
+    char pkg[256], footer[16] = "UNIPKG1\n";
+    size_t hn = strlen(header);
+    if (cx_fmt(pkg, sizeof pkg, "P 4 1 1 1\nD fixture e2 bytes bytes 0\nM 1 1 0 0\nxF %ld %ld %ld 0 0\n",
+               (long)sizeof key - 1, (long)hn, (long)hn)) return 1;
+    int n = (int)strlen(pkg);
+    if (mm_copy(pkg + n, (long)sizeof pkg - n, key, sizeof key - 1)) return 1;
+    n += sizeof key - 1;
+    if (mm_copy(pkg + n, (long)sizeof pkg - n, header, (long)hn)) return 1;
+    n += hn;
+    for (int i = 0, size = n; i < 8; i++, size >>= 8) footer[8 + i] = (char)(size & 255);
+    if (mm_copy(pkg + n, (long)sizeof pkg - n, footer, sizeof footer)) return 1;
+    return cx_write(path, pkg, n + sizeof footer);
+}
 
 int main(void) {
     char repo[512], base[512], long_root[640], real_root[640];
@@ -112,40 +151,45 @@ int main(void) {
                          strstr(out, real_root) != 0);
         ck(has_units, "cx-plan-passes-on-ge-200-char-root-path");
 
-        /* 2. Fixed short-root parity vs base a30661822 (plan output + object set byte-for-byte) */
+        /* 2. Historical plan parity; compare object bytes with identical header authority. */
         char *vshort[] = {eb_bin, repo, p3_repo, outdir_short, "--closure-list", 0};
-        int rc_s1 = run_cmd(repo, vshort, out, sizeof out, 25);
+        int rc_s1 = plan_stdout(repo, vshort, out, sizeof out);
         int parity_ok = 0;
         sy_stat_t bst;
         if (sy_lstat(base_bin, &bst) == 0 && bst.kind == 'f' && bst.size > 0) {
             char *vb[] = {base_bin, repo, p3_repo, outdir_base, "--closure-list", 0};
-            int rc_b = run_cmd(repo, vb, out_base, sizeof out_base, 25);
-            int plan_eq = (rc_s1 == 0 && rc_b == 0 && tx_eqz(out, out_base));
-            char *vo1[] = {eb_bin, repo, p3_repo, outdir_short, "--only", "bind.o", 0};
-            char *vo2[] = {base_bin, repo, p3_repo, outdir_base, "--only", "bind.o", 0};
-            char dummy[4096];
-            int ro1 = plan_eq ? run_cmd(repo, vo1, dummy, sizeof dummy, 20) : -1;
-            int ro2 = (ro1 == 0) ? run_cmd(repo, vo2, dummy, sizeof dummy, 20) : -1;
-            char b1[700], b2[700];
-            size_t n1 = 0, n2 = 0;
-            char *d1 = 0, *d2 = 0;
-            if (ro1 == 0 && ro2 == 0 &&
-                !cx_fmt(b1, sizeof b1, "%s/bind.o", outdir_short) &&
-                !cx_fmt(b2, sizeof b2, "%s/bind.o", outdir_base)) {
-                d1 = cx_read(b1, &n1); d2 = cx_read(b2, &n2);
-            }
-            int obj_eq = (d1 && d2 && n1 > 0 && n1 == n2 && !memcmp(d1, d2, n1));
-            if (d1) mm_free(d1);
-            if (d2) mm_free(d2);
-            parity_ok = (plan_eq && obj_eq);
-            sy_printf("BASE_PARITY\tmode=git-a30661822\tplan_eq=%d\tobj_eq=%d\n", plan_eq, obj_eq);
+            int rc_b = plan_stdout(repo, vb, out_base, sizeof out_base);
+            parity_ok = rc_s1 == 0 && rc_b == 0 && tx_eqz(out, out_base);
+            sy_printf("BASE_PARITY\tmode=git-a30661822\tplan_eq=%d\n", parity_ok);
         } else {
-            /* Single-commit shallow layout (register.cx selftest): verify deterministic short-root plan */
-            int rc_s2 = run_cmd(repo, vshort, out_base, sizeof out_base, 25);
-            parity_ok = (rc_s1 == 0 && rc_s2 == 0 && tx_eqz(out, out_base) && strstr(out, "bind_m1_impl.cx") != 0);
+            /* Single-commit shallow layout (register.cx selftest): verify deterministic short-root plan. */
+            int rc_s2 = plan_stdout(repo, vshort, out_base, sizeof out_base);
+            parity_ok = rc_s1 == 0 && rc_s2 == 0 && tx_eqz(out, out_base) && strstr(out, "bind_m1_impl.cx") != 0;
             sy_printf("BASE_PARITY\tmode=shallow-deterministic\tplan_eq=%d\n", parity_ok);
         }
-        ck(parity_ok, "short-root-plan-and-object-parity");
+        char unit[700], b1[700], b2[700];
+        int paths_ok = !cx_fmt(unit, sizeof unit, "%s/src/bind_m1.cx", repo) &&
+                       !cx_fmt(b1, sizeof b1, "%s/bind.o", outdir_short) &&
+                       !cx_fmt(b2, sizeof b2, "%s/bind.o", outdir_base);
+        char *vo1[] = {eb_bin, repo, p3_repo, outdir_short, "--target", "lnx/x86_64", "--only", "bind.o", 0};
+        char *vo2[] = {"sh", p3_repo, "-O2", "-c", "-b", "lnx/x86_64", "-funit", "-DRT_EXTERN", "-o", b2, unit, 0};
+        int ro1 = paths_ok ? run_cmd(repo, vo1, out, sizeof out, 20) : -1;
+        int ro2 = ro1 == 0 ? run_cmd(repo, vo2, out, sizeof out, 20) : -1;
+        size_t n1 = 0, n2 = 0;
+        char *d1 = ro2 == 0 ? cx_read(b1, &n1) : 0;
+        char *d2 = d1 ? cx_read(b2, &n2) : 0;
+        int obj_eq = d1 && d2 && n1 > 0 && n1 == n2 && !memcmp(d1, d2, n1);
+        mm_free(d1); mm_free(d2);
+        ck(parity_ok && obj_eq, "short-root-plan-and-object-parity");
+        vo1[5] = "win/x86_64"; vo2[5] = "win/x86_64";
+        vo1[3] = outdir2;
+        paths_ok = !cx_fmt(b1, sizeof b1, "%s/bind.o", outdir2);
+        ro1 = paths_ok ? run_cmd(repo, vo1, out, sizeof out, 20) : -1;
+        ro2 = ro1 == 0 ? run_cmd(repo, vo2, out, sizeof out, 20) : -1;
+        d1 = ro2 == 0 ? cx_read(b1, &n1) : 0;
+        d2 = d1 ? cx_read(b2, &n2) : 0;
+        ck(d1 && d2 && n1 > 0 && n1 == n2 && !memcmp(d1, d2, n1), "windows-object-retains-embedded-header-bytes");
+        mm_free(d1); mm_free(d2);
 
         /* 3. Cap-refusal case: named stderr refusal + 0 leftover processes (pgrep directly, no sh -c self-match) */
         (void)sy_setenv("UNISACC_EB_PLAN_MAX", "1024", 1);
@@ -179,6 +223,52 @@ int main(void) {
                        has_rr);
         if (!fail_ok) sy_eprintf("DIAG_CHILD\trc=%d\thas_rr=%d\tout=%.300s\n", rc_fail, has_rr, out);
         ck(fail_ok, "cx-plan-child-failed-emits-root-rc-rr-and-keeps-rr");
+
+        /* An unbundled header is visible only while listed in the overlay table. */
+        char fixture_h[700], fixture_t[700], fixture_c[700], fixture_o[700], fixture_out[700];
+        const char *header = "#define EB_TREE_HEADER_VALUE 37\n";
+        const char *probe = "\n#include <entry_build_tree_probe.h>\nint eb_tree_header_probe(void) { return EB_TREE_HEADER_VALUE; }\n";
+        int fixture_ready = !cx_fmt(fixture_h, sizeof fixture_h, "%s/include/entry_build_tree_probe.h", real_root) &&
+                            !cx_fmt(fixture_t, sizeof fixture_t, "%s/build/stage0-header-overlay.tsv", real_root) &&
+                            !cx_fmt(fixture_c, sizeof fixture_c, "%s/src/bind_m1.cx", real_root) &&
+                            !cx_fmt(fixture_out, sizeof fixture_out, "%s/eb_headers", base) &&
+                            !cx_fmt(fixture_o, sizeof fixture_o, "%s/bind.o", fixture_out) &&
+                            !cx_write(fixture_h, header, tx_len(header, 128)) &&
+                            !sy_append_file(fixture_c, probe, tx_len(probe, 256), 0644);
+        char *vh[] = {eb_bin, real_root, p3, fixture_out, "--only", "bind.o", "--target", "lnx/x86_64", 0};
+        int without = fixture_ready ? run_cmd(real_root, vh, out, sizeof out, 25) : -1;
+        ck(without == 1 && sy_is_reg(fixture_o) == -ENOENT &&
+           strstr(out, "entry-build: bind.o FAIL rc "),
+           "unlisted-angle-header-not-used");
+        fixture_ready = fixture_ready && !overlay_row(fixture_t, "entry_build_tree_probe.h", p3);
+        int rc_h = fixture_ready ? run_cmd(real_root, vh, out, sizeof out, 25) : -1;
+        if (rc_h) sy_eprintf("DIAG_TREE_HEADER\trc=%d\tout=%.300s\n", rc_h, out);
+        char *vn[] = {"nm", "-g", "--defined-only", fixture_o, 0};
+        ck(rc_h == 0 && run_cmd(real_root, vn, out, sizeof out, 5) == 0 && strstr(out, " T eb_tree_header_probe\n"),
+           "entry-object-uses-listed-angle-header");
+        char package[700];
+        int ready = fixture_ready && !cx_fmt(package, sizeof package, "%s/stale.p4", base) &&
+                    !stale_package(package, header);
+        char *vs[] = {eb_bin, real_root, package, outdir, ctor_bin, "--closure-list", 0};
+        int rc_skip = ready ? run_cmd(real_root, vs, out, sizeof out, 25) : -1;
+        ck(rc_skip == 2 && strstr(out, "OVERLAY_SKIP constructor_sha256=") &&
+           strstr(out, "reason=constructor-not-bound") &&
+           strstr(out, "REFUSE cx-plan plan-path-too-long") &&
+           !strstr(out, "stale stage0 header overlay:"),
+           "unbound-constructor-skips-even-an-equal-embedded-header");
+        ready = ready && !overlay_row(fixture_t, "entry_build_tree_probe.h", ctor_bin);
+        int rc_stale = ready ? run_cmd(real_root, vs, out, sizeof out, 25) : -1;
+        ck(rc_stale == 1 && strstr(out, "stale stage0 header overlay: entry_build_tree_probe.h equals the embedded header"),
+           "identical-embedded-header-refused");
+        const char *protected_headers[] = {"cx.h", "cx-flat.h", "cx-nested.h"};
+        for (int i = 0; i < 3; i++) {
+            char message[128];
+            const char *h = protected_headers[i];
+            int made = !cx_fmt(message, sizeof message, "protected bootstrap prelude %s", h) &&
+                       !overlay_row(fixture_t, h, p3);
+            int rejected = made ? run_cmd(real_root, vcl, out, sizeof out, 25) : -1;
+            ck(rejected == 1 && strstr(out, message), h);
+        }
     }
 
     (void)sy_remove_all(base);

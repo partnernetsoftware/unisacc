@@ -175,6 +175,8 @@ static void same_inputs(np_buf *before){if(epoch_active&&!resume_depth)epoch_cle
 static void same_inputs_for(np_buf *before,const char *target){same_inputs(before);target_roots(target);}
 static int merge_phase(int argc,char **argv);
 static int stub_phase(int argc,char **argv);
+static int stub_replay_phase(int argc,char **argv);
+static int stub_final_phase(int argc,char **argv);
 /* Resume traversals share the entry deadline, but never their mutable path state.
  * Receipt readers own no live fields across this boundary. Keep serial monotonic
  * so returning to the parent's evidence directory cannot reuse a log name. */
@@ -213,8 +215,21 @@ static int merge_phase(int argc,char **argv){
 static void verify_merge(const char *target,const char *phase,np_buf *identity){
  char p[4400],h[65];if(cx_fmt(p,sizeof p,"%s.control/ready.tsv",phase))die("merge ready path");digest(p,h);add(identity,"merge_ready_sha",h);read_fields(p,"whole-front-merge-v1");if(strcmp(field("prepared"),prepared)||strcmp(field("target"),target)||strcmp(field("phase"),phase))die("merge provenance");int n=(int)number(field("parts"));if(n<1||n>WF_MAX)die("merge parts");char dirs[WF_MAX][4400];char *v[WF_MAX+7];v[0]="whole-front";v[1]="merge";v[2]=prepared;v[3]=(char *)target;v[4]=(char *)phase;for(int i=0;i<n;i++){char key[64];if(cx_fmt(key,sizeof key,"part_%d",i))die("merge key");canonical(field(key),dirs[i]);v[5+i]=dirs[i];}v[5+n]="--resume";v[6+n]=0;free(receipt_text);resume_call(merge_phase,6+n,v);char after[65];digest(p,after);if(strcmp(h,after))die("merge receipt changed");
 }
+static int is_no_stub(const char *dest){
+ char p[4400];path(p,dest,"no-stub.txt");
+ if(sy_exists(p)!=1)return 0;
+ size_t n=0;char *s=load(p,&n);
+ int ok=(n==4&&!memcmp(s,"none",4));
+ free(s);return ok;
+}
 static void stub_result(const char *dest,np_buf *r){
- char p[4400],h[65];const char *files[]={"stub.c","replay.phase","stub-path.txt"};for(int i=0;i<3;i++){path(p,dest,files[i]);long n=digest(p,h);if(n<=0)die("empty stub product");add(r,files[i],h);}
+ char p[4400],h[65];
+ if(is_no_stub(dest)){
+  const char *files[]={"no-stub.txt","replay.phase"};
+  for(int i=0;i<2;i++){path(p,dest,files[i]);long n=digest(p,h);if(n<=0)die("empty no-stub product");add(r,files[i],h);}
+  add(r,"no_stub","1");dir_identity(dest,r,"output_dev_ino");return;
+ }
+ const char *files[]={"stub.c","replay.phase","stub-path.txt"};for(int i=0;i<3;i++){path(p,dest,files[i]);long n=digest(p,h);if(n<=0)die("empty stub product");add(r,files[i],h);}
  path(p,dest,"stub-path.txt");size_t n;char *text=load(p,&n);if(!n||n>=4400||memchr(text,0,n)||memchr(text,'\n',n)||memchr(text,'\r',n))die("stub path text");char source[4400];if(mm_copy(source,sizeof source,text,(long)n))die("stub path bound");source[n]=0;free(text);
  char legacy[4400];path(legacy,tmpdir,"unisacc-forward-entry.c");path(p,dest,"replay.phase.forward.c");
  if(!strcmp(source,p)){
@@ -223,9 +238,59 @@ static void stub_result(const char *dest,np_buf *r){
  }else if(strcmp(source,legacy))die("unexpected forwarding stub path");
  char actual[65],copy[65];digest(source,actual);path(p,dest,"stub.c");digest(p,copy);if(strcmp(actual,copy))die("real stub differs from copied stub");add(r,"real_stub_sha",actual);dir_identity(dest,r,"output_dev_ino");
 }
+static void verify_replay_sha(const char *dest,char out_sha[65]){
+ char p[4400],sp[4400],actual[65];
+ path(p,dest,"replay.phase");path(sp,dest,"replay.phase.sha256");
+ size_t sn=0;char *want=load(sp,&sn);
+ if(!want||sn<64||sn>65||(sn==65&&want[64]!='\n')){free(want);die("invalid replay.phase.sha256");}
+ if(digest(p,actual)<=0){free(want);die("empty replay.phase");}
+ if(memcmp(actual,want,64)!=0){free(want);die("replay.phase sha mismatch");}
+ free(want);
+ if(tx_copy(out_sha,65,actual,64))die("replay sha copy");
+}
+static int stub_replay_phase(int argc,char **argv){
+ if((argc!=6&&argc!=7)||(argc==7&&strcmp(argv[6],"--resume"))||!*argv[3]||strlen(argv[3])>64||strpbrk(argv[3],"\t\r\n"))die("usage: stub-replay PREPARED_DIR TARGET PHASE NEW_OUT [--resume]");
+ int resume=argc==7;long long start=phase_now();physical(argv[2],prepared);char phase[4400],dest[4400],ph[65],rsha[65];
+ physical(argv[4],phase);new_name(argv[5],dest);phase_control(dest,resume);
+ np_buf before={0},r={0};inputs_for(&before,argv[3]);if(digest(phase,ph)<=0)die("empty merge phase");
+ if(!resume){char *v[128+7],log[4400];int k=0;v[k++]=worker_image;v[k++]="stub";v[k++]=pkg;v[k++]=argv[3];v[k++]=phase;v[k++]=dest;for(int i=0;i<cf_root_count();i++)v[k++]=root_args[i];v[k]=0;run(v,root,log);}
+ verify_replay_sha(dest,rsha);
+ np_puts(&r,"whole-front-stub-replay-v1\nstatus\tPREPARED\nscope\tdevelopment-materials-no-qualification\n");
+ add(&r,"prepared",prepared);add(&r,"target",argv[3]);add(&r,"phase",phase);add(&r,"phase_sha",ph);add(&r,"output",dest);add(&r,"replay_sha",rsha);
+ char p[4400],q[4400];path(q,control,"replay-ready.tsv");
+ if(resume){size_t oldn=0;char *old=load(q,&oldn);if(oldn!=r.n||memcmp(old,r.p,oldn)){free(old);die("stub-replay receipt changed");}free(old);}
+ else{save("replay-ready.tsv",r.p,r.n);path(p,out,"replay-ready.tsv");if(rename(p,q))die("stub-replay ready publish");}
+ free(before.p);free(r.p);
+ printf("PREPARED\twhole-front\tstub-replay=%s\tsha=%s\twall_ms=%lld\tno-qualification\n",dest,rsha,phase_now()-start);
+ return 0;
+}
+static int stub_final_phase(int argc,char **argv){
+ if((argc!=6&&argc!=7)||(argc==7&&strcmp(argv[6],"--resume"))||!*argv[3]||strlen(argv[3])>64||strpbrk(argv[3],"\t\r\n"))die("usage: stub-final PREPARED_DIR TARGET PHASE DEST [--resume]");
+ int resume=argc==7;long long start=phase_now();physical(argv[2],prepared);char phase[4400],dest[4400],h[65],rsha[65];
+ physical(argv[4],phase);new_name(argv[5],dest);phase_control(dest,1);
+ verify_replay_sha(dest,rsha);
+ np_buf before={0},merge_before={0},r={0};inputs_for(&before,argv[3]);verify_merge(argv[3],phase,&merge_before);digest(phase,h);add(&merge_before,"phase_sha",h);
+ np_puts(&r,"whole-front-stub-v1\nstatus\tPREPARED\nscope\tdevelopment-materials-no-qualification\n");
+ add(&r,"prepared",prepared);add(&r,"target",argv[3]);add(&r,"phase",phase);add(&r,"output",dest);
+ np_put(&r,before.p,before.n);np_put(&r,merge_before.p,merge_before.n);stub_result(dest,&r);dir_identity(control,&r,"control_dev_ino");
+ phase_ready(&r,resume,phase_now()-start);
+ free(before.p);free(merge_before.p);free(r.p);
+ printf("PREPARED\twhole-front\tstub=%s\tresume=%s/ready.tsv\tno-qualification\n",dest,control);
+ return 0;
+}
 static int stub_phase(int argc,char **argv){
  if((argc!=6&&argc!=7)||(argc==7&&strcmp(argv[6],"--resume"))||!*argv[3]||strlen(argv[3])>64||strpbrk(argv[3],"\t\r\n"))die("usage: stub PREPARED_DIR TARGET PHASE NEW_OUT [--resume]");int resume=argc==7;long long start=phase_now();physical(argv[2],prepared);char phase[4400],dest[4400];physical(argv[4],phase);new_name(argv[5],dest);phase_control(dest,resume);np_buf before={0},merge_before={0},merge_after={0},r={0};inputs_for(&before,argv[3]);verify_merge(argv[3],phase,&merge_before);char h[65];digest(phase,h);add(&merge_before,"phase_sha",h);
- if(!resume){const char *ph_env=getenv("UNISACC_PHASE");if(ph_env&&!strcmp(ph_env,"A2")){if(setenv("TMPDIR",out,1))die("stub TMPDIR environment");}char *v[128+7],log[4400];int k=0;v[k++]=worker_image;v[k++]="stub";v[k++]=pkg;v[k++]=argv[3];v[k++]=phase;v[k++]=dest;for(int i=0;i<cf_root_count();i++)v[k++]=root_args[i];v[k]=0;run(v,root,log);}else{char p[4400],h[65];path(p,dest,"stub.c");if(digest(p,h)<=0)die("resume without stub product identity");path(p,dest,"replay.phase");if(digest(p,h)<=0)die("resume without stub product identity");}
+ if(!resume){
+  const char *phase_env=getenv("UNISACC_PHASE");
+  if(phase_env&&!strcmp(phase_env,"A2")&&setenv("TMPDIR",out,1))die("stub TMPDIR environment");
+  char *v[128+7],log[4400];int k=0;v[k++]=worker_image;v[k++]="stub";v[k++]=pkg;v[k++]=argv[3];v[k++]=phase;v[k++]=dest;
+  for(int i=0;i<cf_root_count();i++)v[k++]=root_args[i];
+  v[k]=0;run(v,root,log);
+ }else{
+  char p[4400],h[65];
+  if(!is_no_stub(dest)){path(p,dest,"stub.c");if(digest(p,h)<=0)die("resume without stub product identity");}
+  path(p,dest,"replay.phase");if(digest(p,h)<=0)die("resume without stub product identity");
+ }
  same_inputs_for(&before,argv[3]);verify_merge(argv[3],phase,&merge_after);digest(phase,h);add(&merge_after,"phase_sha",h);if(merge_before.n!=merge_after.n||memcmp(merge_before.p,merge_after.p,merge_before.n))die("merge changed during stub");np_puts(&r,"whole-front-stub-v1\nstatus\tPREPARED\nscope\tdevelopment-materials-no-qualification\n");add(&r,"prepared",prepared);add(&r,"target",argv[3]);add(&r,"phase",phase);add(&r,"output",dest);np_put(&r,before.p,before.n);np_put(&r,merge_before.p,merge_before.n);stub_result(dest,&r);dir_identity(control,&r,"control_dev_ino");phase_ready(&r,resume,phase_now()-start);free(before.p);free(merge_before.p);free(merge_after.p);free(r.p);printf("PREPARED\twhole-front\tstub=%s\tresume=%s/ready.tsv\tno-qualification\n",dest,control);return 0;
 }
 /* Image materialization consumes the compiler's native B path, not a second emitter. */
@@ -233,6 +298,7 @@ static void image_stub(const char *target,const char *phase,const char *stub,np_
  char p[4400],h[65],after[65];
  if(cx_fmt(p,sizeof p,"%s.control/ready.tsv",stub))die("stub ready path");digest(p,h);add(id,"prev_ready_sha",h);
  char *v[]={"whole-front","stub",prepared,(char *)target,(char *)phase,(char *)stub,"--resume",0};resume_call(stub_phase,7,v);digest(p,after);if(strcmp(h,after))die("stub receipt changed");
+ if(is_no_stub(stub)){add(id,"no_stub","1");digest(phase,h);add(id,"phase_sha",h);dir_identity(stub,id,"stub_dev_ino");return;}
  path(p,stub,"stub-path.txt");size_t n;char *s=load(p,&n);char actual[4400];
  if(!n||n>=sizeof actual||tx_copy(actual,sizeof actual,s,n))die("forwarding stub path bound");free(s);
  char a[65],b[65];digest(actual,a);path(p,stub,"stub.c");digest(p,b);if(strcmp(a,b))die("dv_fwd_file bytes differ from stub.c");add(id,"real_stub_sha",a);add(id,"real_stub_path",actual);digest(phase,h);add(id,"phase_sha",h);dir_identity(stub,id,"stub_dev_ino");
@@ -313,7 +379,7 @@ static int span_cli(int argc,char **argv){
  if(!resume){if(setenv("TMPDIR",out,1))die("span TMPDIR environment");char *v[WF_MAX+11],log[4400];int k=0;v[k++]=worker_image;v[k++]="span";v[k++]=pkg;v[k++]=argv[3];v[k++]=input;v[k++]=dest;v[k++]=argv[6];v[k++]=argv[7];for(int i=0;i<nr;i++)v[k++]=argv[8+i];if(*sp_stub){v[k++]="--forward-stub";v[k++]=sp_stub;}v[k]=0;run(v,root,log);}
  inputs(&after);if(before.n!=after.n||memcmp(before.p,after.p,before.n))die("span context changed");if(!first)sp_phase(input,&ia,0);else sp_checkpoint(input,argv[3],nr,argv+8,argv[6],0,0,&ia);sp_sources(&ia);if(ib.n!=ia.n||memcmp(ib.p,ia.p,ib.n))die("span input changed");if(*sp_stub&&!first){if(sp_n==WF_MAX)die("span stub source bound");for(int i=sp_n;i>1;i--)if(tx_copy(sp_src[i],sizeof sp_src[i],sp_src[i-1],(long)strlen(sp_src[i-1])))die("text copy bound");if(tx_copy(sp_src[1],sizeof sp_src[1],sp_stub,(long)strlen(sp_stub)))die("text copy bound");sp_n++;}if(*sp_stub){char sh[65];digest(sp_stub,sh);if(strcmp(sh,sp_stub_sha))die("span stub changed");}sp_checkpoint(dest,argv[3],nr,argv+8,argv[6],argv[7],0,&result);np_puts(&r,"whole-front-span-v1\nstatus\tPREPARED\nscope\tdevelopment-materials-no-qualification\n");if(*sp_stub){add(&r,"forward_stub",sp_stub);add(&r,"forward_stub_sha",sp_stub_sha);}add(&r,"prepared",prepared);add(&r,"target",argv[3]);add(&r,"input",input);add(&r,"output",dest);add(&r,"first",argv[6]);add(&r,"last",argv[7]);for(int i=0;i<nr;i++)add(&r,"root",argv[8+i]);addnum(&r,"ctx_before_bytes",before.n);np_put(&r,before.p,before.n);addnum(&r,"ctx_after_bytes",after.n);np_put(&r,after.p,after.n);addnum(&r,"input_before_bytes",ib.n);np_put(&r,ib.p,ib.n);addnum(&r,"input_after_bytes",ia.n);np_put(&r,ia.p,ia.n);np_put(&r,result.p,result.n);dir_identity(dest,&r,"output_dev_ino");dir_identity(control,&r,"control_dev_ino");char p[4400],q[4400];path(q,control,"ready.tsv");if(resume){size_t oldn;char *old=load(q,&oldn);if(oldn!=r.n||memcmp(old,r.p,oldn))die("span ready changed");free(old);}else{save("ready.tsv",r.p,r.n);path(p,out,"ready.tsv");if(rename(p,q))die("span ready publish");}free(before.p);free(after.p);free(ib.p);free(ia.p);free(result.p);free(r.p);printf("PREPARED\twhole-front\tspan=%s\tno-qualification\n",dest);return 0;
 }
-int main(int argc,char **argv){began=sy_now_ms();if(argc==2&&!strcmp(argv[1],"deadline-probe")){tick();printf("DEADLINE_OK\t%ld\n",wf_limit_s);return 0;}if(argc>1&&!strcmp(argv[1],"span"))return span_cli(argc,argv);if(argc>1&&(!strcmp(argv[1],"image-build")||!strcmp(argv[1],"image-verify")))return image_phase(argc,argv);if(argc>1&&!strcmp(argv[1],"front"))return front(argc,argv);if(argc>1&&!strcmp(argv[1],"merge"))return merge_phase(argc,argv);if(argc>1&&!strcmp(argv[1],"stub"))return stub_phase(argc,argv);if((argc!=7&&argc!=9)||strcmp(argv[1],"prepare")||(argc==9&&(strcmp(argv[7],"--template")||argv[8][0]!='/')))die("usage: prepare ROOT PKG CTOR OBJECTS NEW_OUT [--template ABS_TEMPLATE]; front PREPARED_DIR TARGET NEW_PART FIRST COUNT [--resume]; merge PREPARED_DIR TARGET NEW_PHASE PART... [--resume]; stub PREPARED_DIR TARGET PHASE NEW_OUT [--resume]; image-build PREPARED_DIR TARGET PHASE STUB_DIR NEW_OUT [--resume]; image-verify PREPARED_DIR TARGET PHASE STUB_DIR OUT [--resume]; span PREPARED_DIR TARGET INPUT NEW_OUT FIRST LAST ROOT... [--resume]");physical(argv[2],root);physical(argv[3],pkg);physical(argv[4],ctor);physical(argv[5],objects);const char *env=getenv("UNISACC_IDENTITY_HELPER");if(!env||!*env)die("explicit UNISACC_IDENTITY_HELPER required");physical(env,helper);if(access(ctor,X_OK)||access(helper,X_OK))die("native executable required");if(argc==9)physical(argv[8],tmpl);else{char p[4400];path(p,root,"tools/templates/whole-front.cx.in");physical(p,tmpl);}if(strpbrk(argv[6],"\t\r\n")||mkdir(argv[6],0700))die("exclusive NEW_OUT required");physical(argv[6],out);
+int main(int argc,char **argv){began=sy_now_ms();if(argc==2&&!strcmp(argv[1],"deadline-probe")){tick();printf("DEADLINE_OK\t%ld\n",wf_limit_s);return 0;}if(argc>1&&!strcmp(argv[1],"span"))return span_cli(argc,argv);if(argc>1&&(!strcmp(argv[1],"image-build")||!strcmp(argv[1],"image-verify")))return image_phase(argc,argv);if(argc>1&&!strcmp(argv[1],"front"))return front(argc,argv);if(argc>1&&!strcmp(argv[1],"merge"))return merge_phase(argc,argv);if(argc>1&&!strcmp(argv[1],"stub-replay"))return stub_replay_phase(argc,argv);if(argc>1&&!strcmp(argv[1],"stub-final"))return stub_final_phase(argc,argv);if(argc>1&&!strcmp(argv[1],"stub"))return stub_phase(argc,argv);if((argc!=7&&argc!=9)||strcmp(argv[1],"prepare")||(argc==9&&(strcmp(argv[7],"--template")||argv[8][0]!='/')))die("usage: prepare ROOT PKG CTOR OBJECTS NEW_OUT [--template ABS_TEMPLATE]; front PREPARED_DIR TARGET NEW_PART FIRST COUNT [--resume]; merge PREPARED_DIR TARGET NEW_PHASE PART... [--resume]; stub PREPARED_DIR TARGET PHASE NEW_OUT [--resume]; image-build PREPARED_DIR TARGET PHASE STUB_DIR NEW_OUT [--resume]; image-verify PREPARED_DIR TARGET PHASE STUB_DIR OUT [--resume]; span PREPARED_DIR TARGET INPUT NEW_OUT FIRST LAST ROOT... [--resume]");physical(argv[2],root);physical(argv[3],pkg);physical(argv[4],ctor);physical(argv[5],objects);const char *env=getenv("UNISACC_IDENTITY_HELPER");if(!env||!*env)die("explicit UNISACC_IDENTITY_HELPER required");physical(env,helper);if(access(ctor,X_OK)||access(helper,X_OK))die("native executable required");if(argc==9)physical(argv[8],tmpl);else{char p[4400];path(p,root,"tools/templates/whole-front.cx.in");physical(p,tmpl);}if(strpbrk(argv[6],"\t\r\n")||mkdir(argv[6],0700))die("exclusive NEW_OUT required");physical(argv[6],out);
  char tmp[4400],tmp_physical[4400],tmp_record[4700];struct stat tmp_stat;path(tmp,out,"tmp");if(mkdir(tmp,0700))die("exclusive prepare TMPDIR");physical(tmp,tmp_physical);if(lstat(tmp_physical,&tmp_stat)||!S_ISDIR(tmp_stat.st_mode)||setenv("TMPDIR",tmp_physical,1))die("prepare TMPDIR identity/environment");if(cx_fmt(tmp_record,sizeof tmp_record,"whole-front-tmp-v1\nstatus\tPREPARED\nscope\tprepare-only\npath\t%s\ndev\t%lu\nino\t%lu\n",tmp_physical,(unsigned long)tmp_stat.st_dev,(unsigned long)tmp_stat.st_ino))die("TMPDIR receipt bound");save("tmp.identity",tmp_record,strlen(tmp_record));
  char ph[65],ch[65],hh[65],th[65],rh[65],source[65],after[65],p[4400],h[65];long pb=digest(pkg,ph),cb=digest(ctor,ch),hb=digest(helper,hh),tb=digest(tmpl,th);sid(source);if(digest(helper,h)!=hb||strcmp(h,hh))die("helper changed");path(p,objects,"receipt.txt");digest(p,rh);size_t n;char *receipt=load(p,&n);if(memchr(receipt,0,n)||memchr(receipt,'\r',n))die("receipt text");char *at=receipt,*s;int root_seen=0,pkg_seen=0,sha_seen=0;while((s=line(&at))){char *tab=strchr(s,'\t');if(!tab)continue;*tab++=0;if(!strcmp(s,"root")){if(root_seen++||strcmp(tab,root))die("receipt root mismatch");}else if(!strcmp(s,"p3")){if(pkg_seen++||strcmp(tab,pkg))die("receipt p3 mismatch");}else if(!strcmp(s,"p3_sha")){if(sha_seen++||strcmp(tab,ph))die("receipt p3 SHA mismatch");}else{size_t z=strlen(s);if(z<2||strcmp(s+z-2,".o"))continue;if(count==WF_MAX||z>=256||strpbrk(s,"/\\ ")||find(s)>=0)die("duplicate/unsafe object");for(size_t k=0;k<z;k++)if(!strchr("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-",s[k]))die("object basename");char *sha=0,*bytes=0,*f=tab;for(;;){char *e=strchr(f,'\t');if(e)*e=0;if(!strncmp(f,"sha=",4)){if(sha)die("duplicate SHA field");sha=f+4;}if(!strncmp(f,"bytes=",6)){if(bytes)die("duplicate bytes field");bytes=f+6;}if(!e)break;f=e+1;}if(!sha||!bytes||!hex(sha))die("object SHA/bytes fields");if(tx_copy(names[count],sizeof names[count],s,(long)strlen(s)))die("text copy bound");if(tx_copy(hashes[count],sizeof hashes[count],sha,(long)strlen(sha)))die("text copy bound");sizes[count++]=number(bytes);}}
  free(receipt);if(root_seen!=1||pkg_seen!=1||sha_seen!=1||!count||find("drive.o")<0||find("worker.o")>=0)die("incomplete object receipt");check_objects();roots();char worker[4400],wo[4400],image[4400];path(worker,out,"worker.cx");path(wo,out,"worker.o");path(image,out,"worker");char *text=load(tmpl,&n);save("worker.cx",text,n);free(text);if(ec_setenv("UNISA_CONTAINER", pkg, 1))die("container environment");char log[4400];char *cv[]={ctor,"-c","-funit","-DRT_UNIT",worker,"-o",wo,0};long compile_ms=run(cv,root,log);char *lv[WF_MAX+6];char paths[WF_MAX][4400];int k=0;lv[k++]=ctor;lv[k++]="-o";lv[k++]=image;for(int i=0;i<count;i++)if(strcmp(names[i],"drive.o")){path(paths[i],objects,names[i]);lv[k++]=paths[i];}lv[k++]=wo;lv[k]=0;long link_ms=run(lv,root,log);

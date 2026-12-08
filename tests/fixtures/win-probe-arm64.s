@@ -1,10 +1,10 @@
 @target win/arm64
 @data -
 @data_len 0
-@bss 196880
+@bss 1179920
 @relocs -
 _start:
-spinit x7, 196880
+spinit x7, 1179920
 .frame 8248
 nop
 .frame 4096

@@ -6,6 +6,7 @@
 #define _UNISA_SYS_MOUNT_H
 #include <sys/types.h>
 #ifdef __APPLE__
+#include <dlfcn.h>
 typedef struct { int val[2]; } fsid_t;
 #define MFSNAMELEN 15
 #define MNAMELEN   90
@@ -32,7 +33,11 @@ struct statfs {
     char f_reserved3; long f_reserved4[4];
 };
 #endif
-int statfs(const char *__u_path, struct statfs *__u_b);
+static int statfs(const char *__u_path, struct statfs *__u_b) {
+    static __u_word __u_statfs;
+    if (!__u_statfs) __u_statfs = __u_darwin_libsystem_sym("statfs");
+    return __u_darwin_libsystem_call2(__u_statfs, (__u_word)__u_path, (__u_word)__u_b);
+}
 int fstatfs(int __u_fd, struct statfs *__u_b);
 #endif
 #endif

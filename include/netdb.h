@@ -8,6 +8,7 @@
 #ifdef __APPLE__
 struct addrinfo { int ai_flags; int ai_family; int ai_socktype; int ai_protocol; socklen_t ai_addrlen; char *ai_canonname; struct sockaddr *ai_addr; struct addrinfo *ai_next; };
 #define EAI_NONAME 8
+#define EAI_FAIL 4
 #define EAI_FAMILY 5
 #define EAI_MEMORY 6
 #define EAI_SERVICE 9
@@ -29,18 +30,19 @@ struct addrinfo { int ai_flags; int ai_family; int ai_socktype; int ai_protocol;
 #endif
 #ifndef _WIN32
 #include <dlfcn.h>
+#ifdef __APPLE__
+#define __u_posix_netdb_sym __u_darwin_libsystem_sym
+#else
 static __u_word __u_posix_netdb_sym(const char *__u_name) {
     static void *__u_netdb_lib;
     if (!__u_netdb_lib) {
-#ifdef __APPLE__
-        __u_netdb_lib = dlopen("/usr/lib/libSystem.B.dylib", RTLD_NOW);
-#else
+        /* Linux prefers its process namespace; libc is the fallback. */
         __u_netdb_lib = dlopen((const char *)0, RTLD_NOW);
         if (!__u_netdb_lib) __u_netdb_lib = dlopen("libc.so.6", RTLD_NOW);
-#endif
     }
     return __u_netdb_lib ? (__u_word)dlsym(__u_netdb_lib, __u_name) : 0;
 }
+#endif
 static __u_word __u_posix_freeaddrinfo;
 static int getaddrinfo(const char *__u_node, const char *__u_service, const struct addrinfo *__u_hints, struct addrinfo **__u_res) {
     static __u_word __u_getaddrinfo;
