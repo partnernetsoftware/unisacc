@@ -841,12 +841,15 @@ static int units_find_row(const char *mroot, const char *unit_id, const char *br
 static int worktree_change_frozen(const char *root, const char *leaf);
 static int worktree_jobs_busy(void);
 
-static int worktree_git_env(void) {
-    const char *names[] = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE",
+static int worktree_repo_env(void) {
+    const char *names[] = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
                            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                            "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_NAMESPACE", 0};
     for (int i = 0; names[i]; i++) if (getenv(names[i])) return 1;
     return 0;
+}
+static int worktree_git_env(void) {
+    return worktree_repo_env() || getenv("GIT_INDEX_FILE") != 0;
 }
 
 static int worktree_lifecycle_lock(const char *root, int exclusive, int create) {
@@ -2996,7 +2999,7 @@ static int version_roster_match(const char *version, const char *caller, const c
 static int shared_checkout_write_gate(const char *root, int use_flow_root, const char *tag, const char *op, const char *path, int argc, char **argv) {
     /* A caller-selected Git directory can change the root used by this guard,
        even before the roster is read. Do not route writes through that root. */
-    if (worktree_git_env()) {
+    if (worktree_repo_env() || (strcmp(tag, "F") && getenv("GIT_INDEX_FILE"))) {
         fprintf(stderr, "%s\t%s\trefused\tREFUSE shared-checkout: unset Git repository overrides before writing (nothing written)\n", tag, op);
         return 1;
     }
@@ -4996,7 +4999,8 @@ static int git_branch_name(const char *work, char *br, size_t cap) {
  * roster in the version's proposed tree grants delegation. UTC Unix seconds.
  * 1 matches, 0 no match (including historical refs without a roster), -1 invalid. */
 static int version_roster_match(const char *version, const char *caller, const char *other) {
-    if (!main_root[0] || worktree_git_env()) return -1;
+    /* Committed blobs do not depend on the caller's index. */
+    if (!main_root[0] || worktree_repo_env()) return -1;
     char *av[] = {"git", "--no-replace-objects", "-C", main_root, "show",
                   "refs/heads/main:build/version-integrators.tsv", 0};
     np_result r = {0};
@@ -5061,12 +5065,13 @@ static int version_cc(const char *owner) {
     strip_pane_owner(owner, effective, sizeof effective);
     return !strcmp(caller, "cc") && (!owner[0] || !strcmp(effective, "cc"));
 }
-static int version_roster_main_refused(const char *owner) {
+static const char *version_roster_main_reason(const char *owner) {
     if (version_cc(owner)) return 0;
-    char caller[64], explicit_owner[64];
+    char caller[64], effective[64];
     strip_pane_owner(getenv("DEVSVC_OWNER"), caller, sizeof caller);
-    strip_pane_owner(owner, explicit_owner, sizeof explicit_owner);
-    return version_roster_match(0, caller, explicit_owner) != 0;
+    strip_pane_owner(owner, effective, sizeof effective);
+    int match = version_roster_match(0, caller, effective);
+    return match < 0 ? "version-roster-table-invalid" : match ? "version-roster-main" : 0;
 }
 static int version_write_refused(const char *ref, const char *owner, const char *verb) {
     if (strncmp(ref, "refs/heads/", 11) || !version_branch(ref + 11) || version_cc(owner)) return 0;
@@ -5634,8 +5639,10 @@ static int shared_checkout_git_commit_gate(const char *root, int argc, char **ar
             fprintf(stderr, "GIT_COMMIT_REFUSE\treason=version-roster-commit-mode\tnext=commit then devsvc git push --exact-parent\n");
             return 1;
         }
-        if (!strcmp(branch, "main") && flag(argc, argv, "--push") && version_roster_main_refused(owner)) {
-            fprintf(stderr, "GIT_COMMIT_REFUSE\treason=version-roster-main\n");
+        const char *reason = !strcmp(branch, "main") && flag(argc, argv, "--push") ?
+                            version_roster_main_reason(owner) : 0;
+        if (reason) {
+            fprintf(stderr, "GIT_COMMIT_REFUSE\treason=%s\n", reason);
             return 1;
         }
     }
@@ -5797,11 +5804,12 @@ static int cmd_git(const char *root, int argc, char **argv) {
         {   char *bv[] = {"git", "-C", (char *)work, "symbolic-ref", "-q", "HEAD", 0};
             if (dvb_runcap(bv, bfull, sizeof bfull) != 0 || strncmp(bfull, "refs/heads/", 11)) { fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\tcwd=%s\n", push_denial("detached-head"), work); return 2; }
             dvb_chomp(bfull);
-            if (version_write_refused(bfull, explicit_owner ? owner : "", "PUSH")) return 1;
+            if (version_write_refused(bfull, owner, "PUSH")) return 1;
             if (cx_fmt(cur, sizeof cur, "%s", bfull + 11)) return 2; }
-        int delegated = version_branch(cur) && !version_cc(explicit_owner ? owner : "");
-        if (!strcmp(cur, "main") && version_roster_main_refused(explicit_owner ? owner : "")) {
-            fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\n", push_denial("version-roster-main"));
+        int delegated = version_branch(cur) && !version_cc(owner);
+        const char *reason = !strcmp(cur, "main") ? version_roster_main_reason(owner) : 0;
+        if (reason) {
+            fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\n", push_denial(reason));
             return 1;
         }
         if (delegated && !exact_args) {
