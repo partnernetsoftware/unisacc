@@ -88,6 +88,7 @@
 #pragma unisa use mem.heap
 #pragma unisa use cxlib.flowexec
 #pragma cx use cxlib.commandlimits
+#pragma cx use cxlib.boundenv
 #pragma unisa use cxlib.globspan
 #pragma unisa use text.text
 #pragma unisa use cxlib.commitpaths
@@ -2215,6 +2216,28 @@ static int cancel_hit(void) { return request_cancelled(); }
 static char x_last_err[PW + 300];   /* xmode 最近一次作业的 .err 路径(git commit 失败时回打尾部) */
 static char x_last_out[PW + 300];   /* Worker receipt, independent of subsequent HEAD movement. */
 static const char *push_reason;
+static char push_sha[41] = "-";
+static const char *push_phase = "validate";
+static int64_t push_command_end;
+
+static int64_t push_deadline(int64_t start) {
+    int64_t stop = start + (int64_t)cl_batch_budget_ms() * 1000000LL;
+    const char *raw = getenv("DEVSVC_PUSH_END_NS");
+    if (raw && *raw) {
+        char *end = 0;
+        int64_t inherited = strtoll(raw, &end, 10);
+        if (!end || *end || inherited <= 0) return 0;
+        if (inherited < stop) stop = inherited;
+    }
+    double outer;
+    int state = be_deadline(&outer, 0);
+    if (state < 0) return 0;
+    if (state > 0 && outer - be_now() < ((double)cl_batch_budget_ms() + 2000) / 1000.0) {
+        int64_t cutoff = (int64_t)(outer * 1e9) - 2000000000LL;
+        if (cutoff < stop) stop = cutoff;
+    }
+    return stop;
+}
 static const char *push_denial(const char *code) { push_reason = code; return code; }
 static char push_worker_reason[64];
 /* Event values are codes, never remote diagnostics or argv bytes. */
@@ -5602,23 +5625,37 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     const char *work=cwd?cwd:root,*cache;
     char worker[PW],sync[PW],prod[PW],timeout[20],stop[32],scope[65],expiry[32],*args[FL_MAX_ARGV];
     long ms;
-    int n=0;
+    int n=0, lazy = 0;
     int64_t start=sy_mono_ns();
     int scoped = carry_merge && merge_owner_key(scope);
     if (count < 1 || start < 0) return 2;
+    if (!exact_ref && !promote) {
+        char branch[80];
+        lazy = !git_branch_name(work, branch, sizeof branch) && !strcmp(branch, "main");
+    }
     int max_commits = FL_MAX_ARGV - 19 - 2 * nranges - from_receipt - 2 * scoped -
-                      (exact_ref ? 3 : 0) - (promote ? 6 : 0);
+                      (exact_ref ? 3 : 0) - (promote ? 6 : 0) - lazy;
     if (count > max_commits) {
         fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\tcount=%d\tmax=%d\tnext=devsvc git push --range A..B\n",
                 push_denial("too-many-commits"), count, max_commits);
         return 2;
     }
     for(int i=0;i<count;i++)if(!git_full_oid(commits[i]))return 2;
-    int64_t deadline=start+(int64_t)cl_batch_budget_ms()*1000000LL;
+    mm_copy(push_sha, sizeof push_sha, commits[count - 1], sizeof push_sha);
+    push_command_end = push_deadline(start);
+    int64_t deadline = push_command_end - 8000000000LL;
+    if (deadline - start < 5000000000LL) {
+        fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\tsha=%s\n", push_denial("push-budget-exhausted"), push_sha);
+        return 124;
+    }
+    push_phase = "prepare";
     push_prep_deadline=deadline;
     int error=0;
+    F(prod,sizeof prod,"%s/%s",root,cfg.product);
     if (exact_ref || promote) {
         if (cx_fmt(worker, sizeof worker, "%s", work) || cx_fmt(sync, sizeof sync, "%s", work)) error=1;
+    } else if (lazy) {
+        if (cx_fmt(worker, sizeof worker, "%s", prod) || cx_fmt(sync, sizeof sync, "%s", prod)) error=1;
     } else {
         error=native_get(work,"tools/commit-own.cx",worker,sizeof worker,&cache,&ms);
         if(!error)error=native_get(work,"tools/gitsync-run.cx",sync,sizeof sync,&cache,&ms);
@@ -5631,19 +5668,19 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     }
     int64_t now=sy_mono_ns();
     long left=(long)((deadline-now)/1000000LL);
-    if(now<0||left<2000) {
+    if(now<0||left<5000) {
         fprintf(stderr,"GIT_PUSH_REFUSE\treason=%s\n", push_denial("replay-deadline"));
         return 1;
     }
     F(timeout,sizeof timeout,"%ld",left);
     F(stop,sizeof stop,"%lld",(long long)deadline);
-    F(prod,sizeof prod,"%s/%s",root,cfg.product);
     if(ovf)return 2;
     args[n++]="--par";args[n++]="1";args[n++]="--light";args[n++]="--timeout-ms";args[n++]=timeout;
     if(cwd){args[n++]="--cwd";args[n++]=(char *)cwd;}
     args[n++]="--";args[n++]="sh";args[n++]=prod;args[n++]="tools/push-replay.cx";args[n++]="--";
     args[n++]=(char *)work;args[n++]=worker;args[n++]=sync;args[n++]=stop;
     args[n++]="--push-owner";args[n++]=(char *)owner;
+    if (lazy) args[n++]="--lazy-tools";
     if (exact_ref) {
         args[n++] = "--exact-parent";
         args[n++] = exact_ref;
@@ -5664,10 +5701,13 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     for(int i=0;i<count;i++)args[n++]=commits[i];
     args[n]=0;
     x_last_out[0] = 0; x_last_err[0] = 0;
+    push_phase = "replay";
     int rc = cmd_x(root,n,args);
     if (rc) {
         push_reason_from(x_last_err);
         push_reason_from(x_last_out);
+        if (!push_reason && (rc == 124 || sy_mono_ns() >= deadline))
+            push_reason = "push-outcome-unconfirmed";
     }
     return rc;
 }
@@ -6918,14 +6958,23 @@ int main(int argc, char **argv) {
             if (!strcmp(argv[a], "git") && !strcmp(sub, "commit"))   /* K6+U0: class/gate/reason/req 全部入事件,旧列不动 */
                 F(fx, sizeof fx, "\tclass=%s\t%s\tgate=%s\treason=%s\treq=%s",
                   commit_outcome(r), commit_range, commit_gate_val(r), commit_reason_val(r), commit_req_val(0));
-            if (!strcmp(argv[a], "git") && !strcmp(sub, "push"))
-                F(fx, sizeof fx, "\treason=%s", !r ? "-" : push_reason ? push_reason : "unclassified");
+            int is_push = !strcmp(argv[a], "git") && !strcmp(sub, "push");
+            if (is_push)
+                F(fx, sizeof fx, "\tsha=%s\tphase=%s\treason=%s", push_sha, push_phase,
+                  !r ? "-" : push_reason ? push_reason : "unclassified");
             if (!strcmp(argv[a], "f") && (!strcmp(sub, "edit") || !strcmp(sub, "write") || !strcmp(sub, "edits")) && argc > a + 2 && !strchr(argv[a + 2], '\t') && !strchr(argv[a + 2], '\n')) {
                 unsigned char *fb = 0; int64_t fn = 0; char hx[65] = "-";
                 if (!sy_read_file(argv[a + 2], &fb, &fn, 1L << 27)) (void)sy_sha256_hex(fb ? (const void *)fb : (const void *)"", (long)fn, hx);
                 free(fb); F(fx, sizeof fx, "\tpath=%.512s\tsha=%s", argv[a + 2], hx);
             }
-            if (snprintf(rq, sizeof rq, "emit\t%s.%s\towner=%s\tpid=%d\trc=%d\tms=%ld%s", argv[a], sub, auto_owner(), sy_pid(), r, sy_now_ms() - t0, fx) < (int)sizeof rq) request(root, rq, 0);
+            if (snprintf(rq, sizeof rq, "emit\t%s.%s\towner=%s\tpid=%d\trc=%d\tms=%ld%s", argv[a], sub, auto_owner(), sy_pid(), r, sy_now_ms() - t0, fx) < (int)sizeof rq) {
+                if (is_push) {
+                    int64_t left = push_command_end ? (push_command_end - sy_mono_ns()) / 1000000LL - 3500 : 2500;
+                    if (left > 2500) left = 2500;
+                    if (left <= 0 || request_until(root, rq, 1, sy_now_ms() + (long)left))
+                        fprintf(stderr, "GIT_PUSH_EVENT\t%s\n", rq + sizeof("emit\tgit.push\t") - 1);
+                } else request(root, rq, 0);
+            }
         }
     }
     if (!ovf && r == 0 && argc > a + 2) {   /* 写入或提交涉及 cx-dev 的表输入:确保有一个事件预建进程在(见 cxdev_kick;实例不在也拉起,那时只靠它自己的指纹轮询) */

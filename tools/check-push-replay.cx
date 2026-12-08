@@ -979,7 +979,7 @@ static void ff_range_push(const char *svc) {
     np_free(&r);
 
     /* (3) devsvc git merge fast-forward (176 commits) writes receipt; no-arg devsvc git push publishes all 176 */
-    char *ff_merge[] = {(char *)svc, "git", "merge", "ff-side-176", 0};
+    char *ff_merge[] = {(char *)svc, "git", "merge", "--ff", "ff-side-176", 0};
     rc = run(repo, ff_merge, &r);
     expect(rc == 0 && has(&r, "GIT_MERGE\trc=0\t") && has(&r, "\tff=1\t"), "ff-merge-176-commits-rc0");
     np_free(&r);
@@ -1015,6 +1015,31 @@ static void ff_range_push(const char *svc) {
     git_oid(origin, "refs/heads/main", received);
     expect(rc == 0 && has(&r, "GIT_PUSH\trc=0\t") && tx_eqz(tip177, received),
            "branch-ref-arg-pushes-resolved-tip");
+    np_free(&r);
+
+    file("before-slow-push", "local\n", 0644);
+    commit("candidate for bounded push");
+    char pending[41], stop[32], event[150];
+    git_oid(repo, "HEAD", pending);
+    file(".git/hooks/pre-push", "#!/bin/sh\n: > slow-hook-entered\nsleep 15\n", 0700);
+    if (cx_fmt(stop, sizeof stop, "%lld", (long long)(sy_mono_ns() + 19000000000LL)) ||
+        sy_setenv("DEVSVC_PUSH_END_NS", stop, 1)) setup_error("slow push deadline");
+    char *slow[] = {(char *)svc, "git", "push", pending, 0};
+    long begin = sy_now_ms();
+    rc = lane_call(repo, slow, &r);
+    long dt = sy_now_ms() - begin;
+    sy_unsetenv("DEVSVC_PUSH_END_NS");
+    git_oid(origin, "refs/heads/main", received);
+    expect(rc != 0 && dt < 16000 && tx_eqz(tip177, received) &&
+           has(&r, "reason=push-outcome-unconfirmed"), "slow-main-push-exits-before-shared-deadline");
+    np_free(&r);
+    char *entered[] = {"test", "-f", "slow-hook-entered", 0};
+    check_setup(repo, entered);
+    char *events[] = {(char *)svc, "events", "--since", "0", 0};
+    if (cx_fmt(event, sizeof event, "sha=%s\tphase=replay\treason=push-outcome-unconfirmed", pending))
+        setup_error("slow push event");
+    rc = run(repo, events, &r);
+    expect(rc == 0 && has(&r, event), "slow-main-push-event-includes-sha-and-reason");
     np_free(&r);
 }
 static void merge_push(const char *svc) {
