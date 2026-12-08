@@ -752,17 +752,34 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $logOut = Join-Path $env:RUNNER_TEMP 's0-measure-out.log'
           $logErr = Join-Path $env:RUNNER_TEMP 's0-measure-err.log'
+          $logProg = Join-Path $env:RUNNER_TEMP 's0-measure-progress.log'
+          function Write-Prog([string]$msg) {
+            $line = "$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ss.fffZ') $msg"
+            [System.IO.File]::AppendAllText($logProg, "$line`n")
+            Write-Host $line
+          }
+          Write-Prog "S0_WIN_MEASURE_START bound_ms=90000"
           $sw = [Diagnostics.Stopwatch]::StartNew()
           $p = Start-Process -FilePath (Resolve-Path '.\unisacc.com').Path -ArgumentList 'tools/v01x-measure-probe.cx','--' -NoNewWindow -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
-          $done = $p.WaitForExit(90000)
+          Write-Prog "S0_WIN_MEASURE_SPAWNED pid=$($p.Id)"
+          $done = $false
+          while (-not $done -and $sw.ElapsedMilliseconds -lt 90000) {
+            $rem = [Math]::Max(1, [Math]::Min(5000, 90000 - [int]$sw.ElapsedMilliseconds))
+            $done = $p.WaitForExit($rem)
+            $outBytes = if (Test-Path $logOut) { (Get-Item $logOut).Length } else { 0 }
+            $errBytes = if (Test-Path $logErr) { (Get-Item $logErr).Length } else { 0 }
+            Write-Prog "S0_WIN_MEASURE_TICK elapsed_ms=$($sw.ElapsedMilliseconds) done=$done out_bytes=$outBytes err_bytes=$errBytes"
+          }
           $sw.Stop()
           if (-not $done) {
-            Write-Host "S0_WIN_MEASURE_TIMEOUT elapsed_ms=$($sw.ElapsedMilliseconds) pid=$($p.Id)"
+            Write-Prog "S0_WIN_MEASURE_TIMEOUT elapsed_ms=$($sw.ElapsedMilliseconds) pid=$($p.Id)"
             try { $p.Kill($true) } catch {}
             [void]$p.WaitForExit(2000)
           } else {
-            Write-Host "S0_WIN_MEASURE_EXIT code=$($p.ExitCode) elapsed_ms=$($sw.ElapsedMilliseconds)"
+            Write-Prog "S0_WIN_MEASURE_EXIT code=$($p.ExitCode) elapsed_ms=$($sw.ElapsedMilliseconds)"
           }
+          Write-Host '=== PROGRESS FULL ==='
+          if (Test-Path $logProg) { Get-Content $logProg }
           Write-Host '=== STDOUT TAIL ==='
           if (Test-Path $logOut) { Get-Content $logOut | Select-Object -Last 40 }
           Write-Host '=== STDERR TAIL ==='
@@ -801,16 +818,22 @@ jobs:
         shell: bash
         run: |
           set -eu
-          echo "S0_ARM_ENV HOME=${HOME:-} XDG_CACHE_HOME=${XDG_CACHE_HOME:-} TMPDIR=${TMPDIR:-} UNISACC_CACHE=${UNISACC_CACHE:-}"
+          ts() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+          echo "$(ts) S0_ARM_ENV HOME=${HOME:-} XDG_CACHE_HOME=${XDG_CACHE_HOME:-} TMPDIR=${TMPDIR:-} UNISACC_CACHE=${UNISACC_CACHE:-}"
           CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/unisacc"
+          echo "$(ts) S0_ARM_CLEAN_CACHE dir=$CACHE_DIR"
           rm -rf "$CACHE_DIR"
           t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "$(ts) S0_ARM_COLD_START t0=$t0"
           sh ./unisacc.com tests/run.cx -- --batch stream-pipe
           t1=$(python3 -c 'import time; print(int(time.time()*1000))')
           COLD_MS=$((t1 - t0))
-          echo "S0_ARM_CACHE_AFTER_COLD dir=$CACHE_DIR files=$(find "$CACHE_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')"
+          echo "$(ts) S0_ARM_COLD_DONE cold_ms=$COLD_MS"
+          echo "$(ts) S0_ARM_CACHE_AFTER_COLD dir=$CACHE_DIR files=$(find "$CACHE_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')"
           t2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          echo "$(ts) S0_ARM_WARM_START t2=$t2"
           sh ./unisacc.com tests/run.cx -- --batch stream-pipe
           t3=$(python3 -c 'import time; print(int(time.time()*1000))')
           WARM_MS=$((t3 - t2))
-          echo "S0_ARM_STREAM_PIPE cold_ms=$COLD_MS warm_ms=$WARM_MS cache_dir=$CACHE_DIR"
+          echo "$(ts) S0_ARM_WARM_DONE warm_ms=$WARM_MS"
+          echo "$(ts) S0_ARM_STREAM_PIPE cold_ms=$COLD_MS warm_ms=$WARM_MS cache_dir=$CACHE_DIR"
