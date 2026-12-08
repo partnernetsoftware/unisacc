@@ -124,17 +124,18 @@ static long parse_min_x100(const char *s) {
 }
 static int do_summary(const char *path, long min_x100) {
     char *b; long n, i = 0, s;
-    long t_first = 0, t_last = 0, job_ms = 0, hold_idle_s = 0;
+    long t_first = 0, t_last = 0, job_ms = 0, hold_drain_s = 0, hold_slack_s = 0, pending_hold_ts = 0;
     int hold_n = 0;
-    char f0[32], f1[48], f2[64], f4[64];
+    char f0[32], f1[48], f2[64], f3[32], f4[64];
     if (rdlines(path, &b, &n)) return 2;
     while (i < n) {
         s = i; while (i < n && b[i] != '\n') i++;
         int len = (int)(i - s);
         if (len > 0 && fld(b + s, len, 0, f0, sizeof f0) == 0) {
+            long ts = 0;
             if (!strcmp(f0, "SEGMENT") || !strcmp(f0, "LIMITS") || !strcmp(f0, "HOLD")) {
                 if (fld(b + s, len, 1, f1, sizeof f1) == 0) {
-                    long ts = atol(f1);
+                    ts = atol(f1);
                     if (ts > 1000000000L) {
                         if (!t_first || ts < t_first) t_first = ts;
                         if (ts > t_last) t_last = ts;
@@ -146,9 +147,17 @@ static int do_summary(const char *path, long min_x100) {
                 if (wm > 0) job_ms += wm;
             } else if (!strcmp(f0, "HOLD")) {
                 hold_n++;
+                if (ts > 1000000000L) pending_hold_ts = ts;
                 if (fld(b + s, len, 4, f4, sizeof f4) == 0 && !strncmp(f4, "segment_left=", 13)) {
                     long sl = atol(f4 + 13);
-                    if (sl > 0) hold_idle_s += sl;
+                    if (sl > 0) hold_slack_s += sl;
+                }
+            } else if (!strcmp(f0, "SEGMENT") && fld(b + s, len, 3, f3, sizeof f3) == 0) {
+                if (!strcmp(f3, "expired") && pending_hold_ts > 0 && ts >= pending_hold_ts) {
+                    hold_drain_s += (ts - pending_hold_ts);
+                    pending_hold_ts = 0;
+                } else if (!strcmp(f3, "start")) {
+                    pending_hold_ts = 0;
                 }
             }
         }
@@ -158,10 +167,10 @@ static int do_summary(const char *path, long min_x100) {
     long wall_s = (t_last > t_first) ? (t_last - t_first) : 0;
     long job_s = (job_ms + 500) / 1000;
     long par_x100 = (wall_s > 0) ? ((job_ms / 10) / wall_s) : 0;
-    long hold_pct = (wall_s > 0) ? ((hold_idle_s * 100 + wall_s / 2) / wall_s) : 0;
+    long drain_pct = (wall_s > 0) ? ((hold_drain_s * 100 + wall_s / 2) / wall_s) : 0;
     int fail = (min_x100 > 0 && par_x100 < min_x100);
-    printf("CHAIN_PACE_SUMMARY\twall_s=%ld\tjob_s=%ld\tparallelism=%ld.%02ld\thold_count=%d\thold_idle_s=%ld\thold_idle_pct=%ld\tverdict=%s\n",
-        wall_s, job_s, par_x100 / 100, par_x100 % 100, hold_n, hold_idle_s, hold_pct, fail ? "FAIL" : "PASS");
+    printf("CHAIN_PACE_SUMMARY\twall_s=%ld\tjob_s=%ld\tparallelism=%ld.%02ld\thold_count=%d\thold_drain_s=%ld\thold_drain_pct=%ld\thold_slack_s=%ld\tverdict=%s\n",
+        wall_s, job_s, par_x100 / 100, par_x100 % 100, hold_n, hold_drain_s, drain_pct, hold_slack_s, fail ? "FAIL" : "PASS");
     return fail ? 1 : 0;
 }
 int main(int argc, char **argv) {
