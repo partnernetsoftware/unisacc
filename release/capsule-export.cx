@@ -73,11 +73,10 @@
 #pragma unisa use text.text
 #pragma unisa use mem.arena
 #pragma unisa use mem.bytes
+#pragma cx use cxlib.repoidentity
 
-#define CE_REPO "partnernetsoftware/unisacc"
 #define CE_SOURCE "cd30109850f1d8958cc004d82821c36c46543db3"
 #define CE_MAX (64L * 1024 * 1024)
-#define CE_API "https://api.github.com/repos/" CE_REPO "/"
 
 typedef struct { const char *release_id, *asset_id, *evidence_sha256, *source_sha; } ce_req;
 typedef struct { char *canon; long size; } ce_bind;
@@ -178,7 +177,7 @@ static int ce_is(const char *s, const char *lit) { return s && tx_eqz(s, lit); }
 static void ce_request(const ce_req *q) {
     need(ce_id(q->release_id) && ce_id(q->asset_id) && ce_hex(q->evidence_sha256, 64) && ce_is(q->source_sha, CE_SOURCE),
          "fixed owner release/asset/SHA/candidate identity required");
-    need(ce_is(ce_env("GITHUB_REPOSITORY"), CE_REPO) && ce_is(ce_env("GITHUB_REF"), "refs/heads/main") &&
+    need(ce_is(ce_env("GITHUB_REPOSITORY"), ri_slug()) && ce_is(ce_env("GITHUB_REF"), "refs/heads/main") &&
              ce_hex(ce_env("GITHUB_SHA"), 40),
          "owned source-repository main producer required");
 }
@@ -352,31 +351,29 @@ static void ce_field(ce_buf *o, int *first, const char *key, const jv_t *v) {
 
 /* ── releaseBinding ────────────────────────────────────────────────────── */
 
-static ce_bind ce_binding(const jv_t *r, const ce_req *q) {
+static ce_bind ce_binding(const jv_t *r, const ce_req *q, const char *release_url, const char *asset_url) {
     ce_bind b;
     ce_buf o = {0, 0, 0};
     const jv_t *assets, *a = 0, *digest;
     jv_t nul;
-    char *url;
+    char *digest_text;
     double size = 0;
     long i, named = 0;
     int first = 1;
-    url = ce_cat3(CE_API, "releases/", q->release_id);
     need(ce_string_is(ce_prop(r, "id"), q->release_id) && ce_prop(r, "draft") && ce_prop(r, "draft")->kind == JV_TRUE &&
-             ce_str_is(ce_prop(r, "url"), url),
+             ce_str_is(ce_prop(r, "url"), release_url),
          "fixed existing private Draft release required");
     assets = ce_prop(r, "assets");
     need(assets && assets->kind == JV_ARR && assets->n < 1000, "bounded release inventory");
     for (i = 0; i < assets->n; i++)
         if (ce_str_is(ce_prop(assets->v[i], "name"), "evidence.zip")) { if (!named) a = assets->v[i]; named++; }
     need(named == 1, "unique evidence.zip asset required");
-    url = ce_cat3(CE_API, "releases/assets/", q->asset_id);
     need(ce_string_is(ce_prop(a, "id"), q->asset_id) && ce_str_is(ce_prop(a, "state"), "uploaded") &&
-             ce_safe(ce_prop(a, "size"), &size) && size > 0 && size <= (double)CE_MAX && ce_str_is(ce_prop(a, "url"), url),
+             ce_safe(ce_prop(a, "size"), &size) && size > 0 && size <= (double)CE_MAX && ce_str_is(ce_prop(a, "url"), asset_url),
          "fixed asset ID/name/size/state/URL");
     digest = ce_prop(a, "digest");
-    url = ce_cat3("sha256:", q->evidence_sha256, "");
-    need(!ce_truthy(digest) || ce_str_is(digest, url), "asset API digest mismatch");
+    digest_text = ce_cat3("sha256:", q->evidence_sha256, "");
+    need(!ce_truthy(digest) || ce_str_is(digest, digest_text), "asset API digest mismatch");
     /* {id, name, size, digest: a.digest || null, created_at, updated_at} */
     mm_fill(&nul, (long)sizeof nul, 0, (long)sizeof nul);
     nul.kind = JV_NULL;
@@ -579,10 +576,9 @@ static void ce_redirect(const char *loc, char *out, long cap) {
     need(ok, "untrusted Draft asset redirect");
 }
 
-/* get(e, suffix, binary) */
-static char *ce_get(const char *token, const char *suffix, int binary, long *n) {
+/* get(e, url, binary) */
+static char *ce_get(const char *token, const char *url, int binary, long *n) {
     long stop = sy_now_ms() + ce_budget(), limit = binary ? CE_MAX : 4L * 1024 * 1024;
-    char *url = ce_cat3(CE_API, suffix, "");
     ce_resp r;
     ce_config(token, binary ? "application/octet-stream" : "application/vnd.github+json");
     ce_curl(url, 1, stop, limit, &r);
@@ -600,7 +596,7 @@ static char *ce_get(const char *token, const char *suffix, int binary, long *n) 
 
 /* ── the two transports ────────────────────────────────────────────────── */
 
-static jv_t *ce_api(const char *token, const char *suffix) {
+static jv_t *ce_api(const char *token, const char *url) {
     long n;
     char *b;
     if (ce_replay) {
@@ -613,10 +609,10 @@ static jv_t *ce_api(const char *token, const char *suffix) {
         if (!b) ce_refuse("replay: cannot read recorded release JSON");
         return ce_json(b, (long)sn);
     }
-    b = ce_get(token, suffix, 0, &n);
+    b = ce_get(token, url, 0, &n);
     return ce_json(b, n);
 }
-static unsigned char *ce_download(const char *token, const char *suffix, long *n) {
+static unsigned char *ce_download(const char *token, const char *url, long *n) {
     if (ce_replay) {
         size_t sn;
         char *b = cx_read(ce_cat3(ce_dir, "/evidence.zip", ""), &sn);
@@ -624,7 +620,7 @@ static unsigned char *ce_download(const char *token, const char *suffix, long *n
         *n = (long)sn;
         return (unsigned char *)b;
     }
-    return (unsigned char *)ce_get(token, suffix, 1, n);
+    return (unsigned char *)ce_get(token, url, 1, n);
 }
 
 /* ── node fs error text ────────────────────────────────────────────────── */
@@ -718,8 +714,9 @@ static char **ce_argv;
 static char ce_receipt[1024];
 
 static void ce_main(void *ud) {
-    const char *token, *base;
+    const char *token, *base, *repo = ri_slug();
     char *out, *file;
+    char release_url[320], asset_url[320];
     ce_req q;
     ce_bind before, after;
     unsigned char *raw;
@@ -737,17 +734,20 @@ static void ce_main(void *ud) {
     q.source_sha = ce_env("CANDIDATE_SOURCE_SHA");
     /* exportApproved */
     ce_request(&q);
-    before = ce_binding(ce_api(token, ce_cat3("releases/", q.release_id, "")), &q);
-    raw = ce_download(token, ce_cat3("releases/assets/", q.asset_id, ""), &n);
+    need(!cx_fmt(release_url, sizeof release_url, "https://api.github.com/repos/%s/releases/%s", repo, q.release_id) &&
+         !cx_fmt(asset_url, sizeof asset_url, "https://api.github.com/repos/%s/releases/assets/%s", repo, q.asset_id),
+         "fixed owner release/asset/SHA/candidate identity required");
+    before = ce_binding(ce_api(token, release_url), &q, release_url, asset_url);
+    raw = ce_download(token, asset_url, &n);
     ce_evidence(raw, n, &q, &before);
-    after = ce_binding(ce_api(token, ce_cat3("releases/", q.release_id, "")), &q);
+    after = ce_binding(ce_api(token, release_url), &q, release_url, asset_url);
     need(tx_eqz(before.canon, after.canon), "Draft asset changed during download");
     cx_fmt(ce_receipt, sizeof ce_receipt,
            "{\"schema\":1,\"kind\":\"unisacc-private-evidence-capsule-transport-v1\",\"source_repository\":\"%s\","
            "\"source_sha\":\"%s\",\"producer_head_sha\":\"%s\",\"release_id\":\"%s\",\"asset_id\":\"%s\","
            "\"asset_name\":\"evidence.zip\",\"bytes\":%ld,\"evidence_sha256\":\"%s\",\"release_eligible\":false,"
            "\"admission\":\"NOT_ATTESTED: immutable owner capsule transport only\"}",
-           CE_REPO, CE_SOURCE, ce_env("GITHUB_SHA"), q.release_id, q.asset_id, n, q.evidence_sha256);
+           repo, CE_SOURCE, ce_env("GITHUB_SHA"), q.release_id, q.asset_id, n, q.evidence_sha256);
     ce_budget();
     base = ce_realpath(ce_env("RUNNER_TEMP"));
     out = ce_cat3(base, tx_eqz(base, "/") ? "" : "/", "unisacc-evidence-capsule-output");

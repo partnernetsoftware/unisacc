@@ -1,0 +1,124 @@
+#pragma cx module stdview
+#pragma cx use sys.fs
+#pragma cx use cxlib.netpack
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+/* tools/cxlib/stdview.cx -- shared trusted real-file materialization (--copy) for snapshots and trees.
+ *
+ *   sv_materialize_from(host_repo, launcher, target_root, why, wcap)
+ *     Materializes target_root's own build/ext-package-pins.tsv using --copy, after verifying that
+ *     host_repo/tools/std-materialize.cx is present, host_repo/cx/sys/fs.cx is materialized, and
+ *     tools/std-materialize.cx has no uncommitted edits in host_repo.
+ *
+ *   sv_materialize(root, why, wcap)
+ *     Shorthand using the current checkout (or root) as host_repo and <host_repo>/unisacc.com as launcher.
+ *
+ *   sv_check_no_mirror_symlink(root, why, wcap)
+ *     Returns 0 when no pinned mirror_path in root is a symlink, or 1 with why set on the first symlink.
+ */
+
+static int sv_set_why(char *why, long wcap, const char *msg) {
+    if (why && wcap > 0) (void)cx_fmt(why, (int)wcap, "%s", msg ? msg : "error");
+    return 2;
+}
+
+int sv_materialize_from(const char *host_repo, const char *launcher, const char *target_root,
+                        char *why, long wcap) {
+    char pins[4400], mat_tool[4400], mat_std[4400], lbuf[4400];
+    if (why && wcap > 0) why[0] = 0;
+    if (!target_root || !target_root[0]) return sv_set_why(why, wcap, "missing-target-root");
+    if (cx_fmt(pins, sizeof pins, "%s/build/ext-package-pins.tsv", target_root))
+        return sv_set_why(why, wcap, "pins-path-overflow");
+    if (sy_exists(pins) != 1) return 0;
+
+    const char *repo = (host_repo && host_repo[0]) ? host_repo : ".";
+    if (cx_fmt(mat_tool, sizeof mat_tool, "%s/tools/std-materialize.cx", repo) ||
+        cx_fmt(mat_std, sizeof mat_std, "%s/cx/sys/fs.cx", repo) ||
+        sy_exists(mat_tool) != 1 || sy_exists(mat_std) != 1) {
+        return sv_set_why(why, wcap, "trusted materialized std-materialize unavailable");
+    }
+
+    const char *lpath = launcher;
+    if (!lpath || !lpath[0]) {
+        if (cx_fmt(lbuf, sizeof lbuf, "%s/unisacc.com", repo))
+            return sv_set_why(why, wcap, "launcher-path-overflow");
+        lpath = lbuf;
+    }
+
+    /* Trusted-tool check: tools/std-materialize.cx must be clean in host_repo */
+    {
+        char *sav[] = { (char *)"git", (char *)"-C", (char *)repo, (char *)"status",
+                        (char *)"--porcelain", (char *)"--", (char *)"tools/std-materialize.cx", 0 };
+        np_result sr = {0};
+        char nwhy[256];
+        int tr = np_run(sav, repo, 0, 10, &sr, nwhy, sizeof nwhy);
+        int bad = (tr != 0 || sr.residue || sr.rc != 0 || sr.outn > 0);
+        np_free(&sr);
+        if (bad) return sv_set_why(why, wcap, "refusing dirty std-materialize");
+    }
+
+    /* Materialize target_root's own pins with --copy */
+    {
+        char *mav[] = {
+            (char *)"env", (char *)"-u", (char *)"GIT_DIR",
+            (char *)"-u", (char *)"GIT_INDEX_FILE",
+            (char *)"-u", (char *)"GIT_WORK_TREE",
+            (char *)"sh", (char *)lpath, mat_tool, (char *)"--",
+            (char *)"materialize", (char *)"--root", (char *)target_root, (char *)"--copy", 0
+        };
+        np_result mr = {0};
+        char nwhy[256];
+        int tr = np_run(mav, repo, 0, 30, &mr, nwhy, sizeof nwhy);
+        int bad = (tr != 0 || mr.residue || mr.rc != 0);
+        if (bad && why && wcap > 0)
+            (void)cx_fmt(why, (int)wcap, "std-materialize failed rc=%d %.160s", mr.rc, mr.err ? mr.err : (mr.out ? mr.out : nwhy));
+        np_free(&mr);
+        if (bad) return 2;
+    }
+    return 0;
+}
+
+int sv_materialize(const char *root, char *why, long wcap) {
+    const char *repo = (sy_exists("./tools/std-materialize.cx") == 1 && sy_exists("./cx/sys/fs.cx") == 1) ? "." : root;
+    return sv_materialize_from(repo, 0, root, why, wcap);
+}
+
+int sv_check_no_mirror_symlink(const char *root, char *why, long wcap) {
+    char ppath[4400];
+    if (why && wcap > 0) why[0] = 0;
+    if (!root || !root[0] || cx_fmt(ppath, sizeof ppath, "%s/build/ext-package-pins.tsv", root)) return 0;
+    int64_t pn = 0;
+    char *pb = cx_read(ppath, &pn);
+    if (!pb) return 0;
+    long pos = 0;
+    while (pos < pn) {
+        long ls = pos;
+        while (pos < pn && pb[pos] != '\n') pos++;
+        long le = pos;
+        if (pos < pn && pb[pos] == '\n') pos++;
+        if (ls == 0 || le <= ls) continue;
+        long cs[7], cl[7], c = 0, p = ls;
+        while (c < 7) {
+            cs[c] = p;
+            while (p < le && pb[p] != '\t') p++;
+            cl[c] = p - cs[c];
+            c++;
+            if (p < le && pb[p] == '\t') p++;
+            else break;
+        }
+        if (c != 7 || cl[4] <= 0 || cl[4] >= 256) continue;
+        char mirror[256], mp[4400];
+        tx_copy(mirror, sizeof mirror, pb + cs[4], cl[4]);
+        if (cx_fmt(mp, sizeof mp, "%s/%s", root, mirror)) continue;
+        sy_stat_t st;
+        if (sy_lstat(mp, &st) == 0 && st.kind == 'l') {
+            if (why && wcap > 0) (void)cx_fmt(why, (int)wcap, "mirror-is-symlink:%s", mirror);
+            mm_free(pb);
+            return 1;
+        }
+    }
+    mm_free(pb);
+    return 0;
+}

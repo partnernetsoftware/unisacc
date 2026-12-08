@@ -61,6 +61,65 @@ static int hasl(const char *h, const char *lit) {
 }
 static void mk(const char *rel) { char p[500]; cx_fmt(p, sizeof p, "%s/%s", dir, rel); mkdir(p, 0700); }
 
+static void check_forward(char *out, long cap) {
+    mk("cx");
+    put("cx/probe.c",
+        "#include <sys/time.h>\n"
+        "#if defined(__APPLE__) && defined(__aarch64__)\n"
+        "int caller(const char *p) { return utimes(p, 0); }\n"
+        "#endif\n");
+    put("build/core-libc-map.tsv",
+        "core_file\tface_prefix\tsymbol\tkind\tsites\ncx/probe.c\tsy_\tutimes\thost\t1\n");
+    put("exec/facts/libc99posix.tsv",
+        "# name\tsignature\tconstraint\tbind\tlnx/x86_64\tlnx/arm64\tosx/x86_64\tosx/arm64\twin/x86_64\twin/arm64\n"
+        "utimes\tint utimes(const char *, const struct timeval *)\tnested declaration\tper-cell\t"
+        "n/a:-\tn/a:-\tn/a:-\thost-export:utimes\tn/a:-\tn/a:-\n");
+    const char *gap_header = "symbol\ttarget\tcaller\treason\towner\texpiry\n";
+    put("include/sys/time.h",
+        "struct timeval;\nint utimes(const char *, const struct timeval *);\n");
+    int rc = run(dir, "--forward-check", out, cap);
+    ck(rc == 1 && hasl(out, "FORWARD_REFUSE\tosx/arm64\tcx/probe.c\tutimes\tbare-host-export"),
+       "active-bare-host-export-refused");
+    ck(!hasl(out, "FORWARD_REFUSE\tosx/x86_64") && !hasl(out, "FORWARD_REFUSE\twin/"),
+       "inactive-caller-does-not-refuse");
+    put("build/libc-forward-gaps.tsv", gap_header);
+    rc = run(dir, "--forward-ratchet", out, cap);
+    ck(rc == 1 && hasl(out, "FORWARD_REFUSE\tosx/arm64\tcx/probe.c\tutimes\tbare-host-export\tline=3"),
+       "unlisted-gap-red-at-exact-line");
+    put("build/libc-forward-gaps.tsv",
+        "symbol\ttarget\tcaller\treason\towner\texpiry\n"
+        "utimes\tosx/arm64\tcx/probe.c:3\tbare-host-export\tompcdx2\tv0.2.18\n");
+    rc = run(dir, "--forward-ratchet", out, cap);
+    ck(rc == 0 && hasl(out, "FORWARD_KNOWN\tosx/arm64\tcx/probe.c:3\tutimes\tbare-host-export"),
+       "known-exact-gap-green");
+    put("exec/facts/libc99posix.tsv",
+        "# name\tsignature\tconstraint\tbind\tlnx/x86_64\tlnx/arm64\tosx/x86_64\tosx/arm64\twin/x86_64\twin/arm64\n"
+        "utimes\tint utimes(const char *, const struct timeval *)\tnested wrapper\tper-cell\t"
+        "n/a:-\tn/a:-\tn/a:-\thost-wrap:utimes\tn/a:-\tn/a:-\n");
+    put("include/sys/time.h",
+        "struct timeval;\n"
+        "#if defined(__APPLE__) && defined(__aarch64__)\n"
+        "static int utimes(const char *p, const struct timeval *t) {\n"
+        "    return (int)__hostcall(p, t);\n"
+        "}\n#else\n"
+        "int utimes(const char *, const struct timeval *);\n#endif\n");
+    rc = run(dir, "--forward-check", out, cap);
+    ck(rc == 0 && hasl(out, "FORWARD_CHECK\tok"), "target-static-host-wrap-accepted");
+    rc = run(dir, "--forward-ratchet", out, cap);
+    ck(rc == 1 && hasl(out, "FORWARD_STALE\tosx/arm64\tcx/probe.c:3\tutimes\tbare-host-export"),
+       "fixed-gap-row-red-until-deleted");
+    put("build/libc-forward-gaps.tsv", gap_header);
+    rc = run(dir, "--forward-ratchet", out, cap);
+    ck(rc == 0 && !hasl(out, "FORWARD_STALE") && !hasl(out, "FORWARD_REFUSE"),
+       "fixed-gap-deleted-green");
+    put("include/sys/time.h",
+        "struct timeval;\n#define NOTE \"__hostcall\"\n"
+        "static int utimes(const char *p, const struct timeval *t) { return 0; /* __hostcall */ }\n");
+    rc = run(dir, "--forward-check", out, cap);
+    ck(rc == 1 && hasl(out, "FORWARD_REFUSE\tosx/arm64\tcx/probe.c\tutimes\tnot-host-wrap"),
+       "comment-or-string-not-host-wrap");
+}
+
 int main(void) {
     char out[8192]; long n = 0; char *t; char p[500];
     int rc;
@@ -107,6 +166,20 @@ int main(void) {
     ck(rc == 1 && hasl(out, "DIFF\tbuild/libc-decls.tsv"), "tamper-detected");
     rc = run(dir, "--summary", out, sizeof out);
     ck(rc == 0 && hasl(out, "TOTAL\trows=11\tno=9") && hasl(out, "GAP\ta.h\tno=6\tall=7"), "summary-gap");
+    mk("include/sys");
+    mk("include/sys/deep");
+    put("include/sys/time.h", "#ifndef _WIN32\nint utimes(const char *, const struct timeval *);\n#endif\n");
+    put("include/sys/deep/extra.h", "int nested_probe(void);\n");
+    rc = run(dir, "--write", out, sizeof out);
+    {
+        size_t m = 0;
+        char *nested = cx_read(p, &m);
+        ck(rc == 0 && nested && rowcount(nested, (long)m, "sys/time.h\tutimes\tfunc\tno\t2") == 1,
+           "nested-sys-time-utimes");
+        ck(rc == 0 && nested && rowcount(nested, (long)m, "sys/deep/extra.h\tnested_probe\tfunc\tno\t1") == 1,
+           "nested-header-at-second-depth");
+        mm_free(nested);
+    }
     {
         char e[320];
         cx_fmt(e, sizeof e, "%s/empty-root", dir);
@@ -117,6 +190,7 @@ int main(void) {
     }
     rc = run(dir, "--bogus", out, sizeof out);
     ck(rc == 2, "usage-rc2");
+    check_forward(out, sizeof out);
     rc = run(".", "--check", out, sizeof out);
     ck(rc == 0, "repo-table-current");
     sy_printf("LIBC_DECL_SCAN\tok=%d\tfailed=%d\n", nok, failed);

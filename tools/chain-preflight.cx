@@ -883,6 +883,86 @@ static int pf_node_in_shard(const char *name, const char *shard) {
     return 0;
 }
 
+static int pf_ver_ge(const char *have, const char *need) {
+    int h[3] = {0, 0, 0}, n[3] = {0, 0, 0}, idx = 0;
+    const char *p = have;
+    while (*p && (*p < '0' || *p > '9')) p++;
+    while (*p && idx < 3) {
+        if (*p >= '0' && *p <= '9') h[idx] = h[idx] * 10 + (*p - '0');
+        else if (*p == '.') idx++;
+        else break;
+        p++;
+    }
+    idx = 0; p = need;
+    while (*p && idx < 3) {
+        if (*p >= '0' && *p <= '9') n[idx] = n[idx] * 10 + (*p - '0');
+        else if (*p == '.') idx++;
+        else break;
+        p++;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (h[i] != n[i]) return h[i] > n[i];
+    }
+    return 1;
+}
+
+/* Read repo/build/preflight-seed.tsv; returns 1 when an active verified seed applies to win a2/b1b. */
+static int pf_load_win_seed(const char *repo, const char *root, char *sname, size_t ncap,
+                            char *spath, size_t pcap, char *ssha, size_t scap) {
+    char tpath[2048], vcmd[2400], vout[256], got_sha[65];
+    unsigned char *b = 0;
+    int64_t n = 0;
+    sname[0] = spath[0] = ssha[0] = 0;
+    if (cx_fmt(tpath, sizeof tpath, "%s/build/preflight-seed.tsv", repo)) return 0;
+    if (sy_read_file(tpath, &b, &n, 65536) != 0 || !b || n <= 0) return 0;
+    long i = 0, ls = 0, row = 0;
+    int found = 0;
+    char raw_path[1500], min_ver[64];
+    raw_path[0] = min_ver[0] = 0;
+    while (i <= n && !found) {
+        if (i == n || b[i] == '\n') {
+            long ln = i - ls;
+            if (ln > 0 && b[ls] != '#' && row++ > 0) {
+                const char *line = (const char *)b + ls;
+                long c0 = 0, c1 = 0, c2 = 0, c3 = 0, c4 = 0, k = 0;
+                int col = 0;
+                long st = 0;
+                for (k = 0; k <= ln; k++) {
+                    if (k == ln || line[k] == '\t') {
+                        long cl = k - st;
+                        if (col == 0 && cl > 0 && !tx_copy(sname, ncap, line + st, (size_t)cl)) c0 = 1;
+                        else if (col == 1 && cl == 64 && !tx_copy(ssha, scap, line + st, 64)) c1 = 1;
+                        else if (col == 2 && cl > 0 && !tx_copy(raw_path, sizeof raw_path, line + st, (size_t)cl)) c2 = 1;
+                        else if (col == 3 && cl > 0 && !tx_copy(min_ver, sizeof min_ver, line + st, (size_t)cl)) c3 = 1;
+                        else if (col == 4 && cl > 0) c4 = 1;
+                        col++; st = k + 1;
+                    }
+                }
+                if (c0 && c1 && c2 && c3 && c4) found = 1;
+            }
+            ls = i + 1;
+        }
+        i++;
+    }
+    mm_free(b);
+    if (!found) return 0;
+    if (!cx_fmt(vcmd, sizeof vcmd, "sh '%s/unisacc.com' --version 2>/dev/null", root) &&
+        ckk_sh_t("CHAIN_PREFLIGHT", vcmd, vout, sizeof vout, 10) == 0 && pf_ver_ge(vout, min_ver)) {
+        return 0; /* root already >= min_root_version; seed expires automatically */
+    }
+    if (raw_path[0] == '~' && raw_path[1] == '/') {
+        const char *home = sy_env("HOME");
+        if (!home || !home[0] || cx_fmt(spath, pcap, "%s/%s", home, raw_path + 2)) return 0;
+    } else if (cx_fmt(spath, pcap, "%s", raw_path)) return 0;
+    unsigned char *sb = 0;
+    int64_t sn = 0;
+    if (sy_read_file(spath, &sb, &sn, 1 << 26) != 0 || !sb || sn <= 0) return 0;
+    int hr = sy_sha256_hex(sb, (long)sn, got_sha);
+    mm_free(sb);
+    if (hr != 0 || !tx_eqz(got_sha, ssha)) return 0;
+    return 1;
+}
+
 static int pf_run_cmd_with_compiler(const char *repo, const char *cmd, const char *compiler, int timeout_s, char *out, size_t cap) {
     int pfd[2];
     char tbuf[16], script[1024];
@@ -1145,16 +1225,24 @@ int main(int argc, char **argv) {
                         env_rc = sy_unsetenv("UNISACC_PREFLIGHT_REV");
                     }
                     if (env_rc != 0) {
-                        int n = snprintf(obuf, 16384, "PREFLIGHT_ITEM\t%s\tFAIL\trc=2\tms=0\tdetail=UNISACC_PREFLIGHT_REV-%s-failed\n",
-                                         nodes[i].name, env_op);
-                        opos = n > 0 ? (size_t)n : 0;
+                        if (cx_fmt(obuf, 16384, "PREFLIGHT_ITEM\t%s\tFAIL\trc=2\tms=0\tdetail=UNISACC_PREFLIGHT_REV-%s-failed\n",
+                                   nodes[i].name, env_op) != 0) obuf[0] = 0;
+                        opos = strlen(obuf);
                         crc = 2;
                     } else {
                         long nt0 = sy_now_ms();
-                        char out[8192], subcmd[1280];
-                        out[0] = 0;
-                        if (is_heavy && sixtarget_comp && sixtarget_comp[0]) {
-                            crc = pf_run_cmd_with_compiler(repo, nodes[i].cmd, sixtarget_comp, nodes[i].timeout_s, out, sizeof out);
+                        char out[8192], subcmd[1280], seed_name[64], seed_path[2048], seed_sha[65];
+                        int used_seed = 0;
+                        out[0] = 0; seed_name[0] = seed_path[0] = seed_sha[0] = 0;
+                        const char *eff_comp = sixtarget_comp;
+                        if (is_heavy && (!eff_comp || !eff_comp[0]) &&
+                            (tx_eqz(nodes[i].name, "sys-six-target-0b") || tx_eqz(nodes[i].name, "sys-six-target-1b")) &&
+                            pf_load_win_seed(repo, root, seed_name, sizeof seed_name, seed_path, sizeof seed_path, seed_sha, sizeof seed_sha)) {
+                            eff_comp = seed_path;
+                            used_seed = 1;
+                        }
+                        if (is_heavy && eff_comp && eff_comp[0]) {
+                            crc = pf_run_cmd_with_compiler(repo, nodes[i].cmd, eff_comp, nodes[i].timeout_s, out, sizeof out);
                         } else if (!tx_eqz(repo, ".") && !cx_fmt(subcmd, sizeof subcmd, "cd '%s' && { %s\n} 2>&1", repo, nodes[i].cmd)) {
                             crc = ckk_sh_t("CHAIN_PREFLIGHT", subcmd, out, sizeof out, nodes[i].timeout_s);
                         } else if (!cx_fmt(subcmd, sizeof subcmd, "{ %s\n} 2>&1", nodes[i].cmd)) {
@@ -1163,15 +1251,18 @@ int main(int argc, char **argv) {
                             crc = ckk_sh_t("CHAIN_PREFLIGHT", nodes[i].cmd, out, sizeof out, nodes[i].timeout_s);
                         }
                         if (crc == 0) {
-                            int n = snprintf(obuf, 16384, "PREFLIGHT_ITEM\t%s\tPASS\trc=0\tms=%ld\n",
-                                             nodes[i].name, sy_now_ms() - nt0);
-                            opos = n > 0 ? (size_t)n : 0;
+                            char seed_tag[160];
+                            seed_tag[0] = 0;
+                            if (used_seed && cx_fmt(seed_tag, sizeof seed_tag, "\tpreflight-seed=%s\tseed_sha=%s", seed_name, seed_sha) != 0) seed_tag[0] = 0;
+                            if (cx_fmt(obuf, 16384, "PREFLIGHT_ITEM\t%s\tPASS\trc=0\tms=%ld%s\n",
+                                       nodes[i].name, sy_now_ms() - nt0, seed_tag) != 0) obuf[0] = 0;
+                            opos = strlen(obuf);
                         } else {
                             char detail[320];
                             pf_extract_fail_detail(out, detail, sizeof detail, crc == 124);
-                            int n = snprintf(obuf, 16384, "PREFLIGHT_ITEM\t%s\tFAIL\trc=%d\tms=%ld\tdetail=%s\n",
-                                             nodes[i].name, crc, sy_now_ms() - nt0, detail);
-                            opos = n > 0 ? (size_t)n : 0;
+                            if (cx_fmt(obuf, 16384, "PREFLIGHT_ITEM\t%s\tFAIL\trc=%d\tms=%ld\tdetail=%s\n",
+                                       nodes[i].name, crc, sy_now_ms() - nt0, detail) != 0) obuf[0] = 0;
+                            opos = strlen(obuf);
                             pf_append_child_out_lines(nodes[i].name, out, obuf, 16384, &opos);
                         }
                     }

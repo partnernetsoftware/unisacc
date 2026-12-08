@@ -14,7 +14,7 @@ flowchart TD
     OWN["所有者需求只降不升:\nbuild/owner-reqs.tsv\n不得静默砍掉或顺延"]
     STRAT["战略层两表:\nbuild/north-star.tsv\nbuild/portfolio.tsv(上限7条)"]
     REL["发布规则: 一候选一类大改\n起链即内容截止,发布期main冻结\n不删tag,回滚见 release/evidence/VER/rollback.txt\nG1 只读 release/evidence/VER/expected-fail.tsv;预跑 allowlist 只管续跑\nprior 证据须为上一版公开 APE 在本版冻结源上实跑 (tools/release-exec.cx prior_compare)\nV17 修复前 release-exec 的 X/Y1/Y2 需集成者手补 (release/evidence/0.1.16/manual-y2.txt)"]
-    CUR["当前开发版本: v0.1.20(v0.1.19 已公开)\n版本序见 build/version-seq.tsv"]
+    CUR["当前: v0.2.16 已公开; v0.2.17(冻结 f3294ba3,已解冻)NOT QUALIFIED,不发布(原生 36/42,S3 0/108 为无收据产出,非 deps 主因)\n下一候选 v0.2.18 = 跨宿主原生解阻(track-b,plans/v0.2.18.md);前置: main chain-ready 除 11/23 外全绿,track-b 三原生探针全绿\n已知断裂: cx-pkgs main std/sys 需 __hostcall12,0.2.16 不能发射 win;v0.2.18 修复\n版本序见 build/version-seq.tsv"]
     VSEQ --> CUR
     VSEQ --> REL
     UNV --> REL

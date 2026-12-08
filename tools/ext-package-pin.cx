@@ -286,6 +286,27 @@ static int git_blob_size(const char *repo, const char *rev, const char *rel, int
     return 0;
 }
 
+static char g_cxpkgs[2048];
+
+static int git_ref_exists(const char *repo, const char *ref) {
+    char *av[] = {"git", "--no-replace-objects", "-C", (char *)repo, "rev-parse", "--verify", "--quiet", (char *)ref, 0};
+    np_result r = {0};
+    char why[128];
+    int ok = (np_run(av, 0, 0, 15, &r, why, sizeof why) == 0 && r.rc == 0);
+    np_free(&r);
+    return ok;
+}
+
+static int git_is_ancestor_of_main(const char *cxpkgs, const char *oid) {
+    const char *anchor = git_ref_exists(cxpkgs, "refs/remotes/origin/main") ? "origin/main" : "main";
+    char *av[] = {"git", "--no-replace-objects", "-C", (char *)cxpkgs, "merge-base", "--is-ancestor", (char *)oid, (char *)anchor, 0};
+    np_result r = {0};
+    char why[128];
+    int ok = (np_run(av, 0, 0, 15, &r, why, sizeof why) == 0 && r.rc == 0);
+    np_free(&r);
+    return ok;
+}
+
 static int git_type(const char *repo, const char *object, const char *type) {
     char *av[] = {"timeout", "20", "git", "--no-replace-objects", "-C", (char *)repo,
                   "cat-file", "-t", (char *)object, 0};
@@ -881,6 +902,8 @@ static int verify_pins(const char *repo, const char *rev, const char *root,
     for (int i = 0; i < count; i++) {
         const Pin *pin = &pins[i];
         if (scope && !tx_eqz(scope, pin->scope)) continue;
+        if (g_cxpkgs[0] && !git_is_ancestor_of_main(g_cxpkgs, pin->oid))
+            return refuse("commit-not-on-main", pin->pkg, pin->mirror, "ancestor-of-origin/main", pin->oid);
         int rc = verify_manifest(repo, rev, root, pin);
         if (rc) return rc;
         if (pin->length > (long)sizeof canon - used) return 2;
@@ -899,6 +922,241 @@ static int verify_pins(const char *repo, const char *rev, const char *root,
     return 0;
 }
 
+typedef struct {
+    char leaf[256];
+    char oid[41];
+    char sha[65];
+} SyncEntry;
+
+static int sync_resolve_commit(const char *cxpkgs, const char *rev, char out[41]) {
+    char spec[128];
+    if (cx_fmt(spec, sizeof spec, "%s^{commit}", rev)) return -1;
+    char *av[] = {"git", "--no-replace-objects", "-C", (char *)cxpkgs, "rev-parse", "--verify", "--quiet", spec, 0};
+    np_result r = {0};
+    char why[128];
+    int ok = 0;
+    if (np_run(av, 0, 0, 15, &r, why, sizeof why) == 0 && r.rc == 0 && r.outn >= 40) {
+        long n = r.outn;
+        while (n > 0 && (r.out[n - 1] == '\n' || r.out[n - 1] == '\r')) n--;
+        if (n == 40 && is_lower_hex(r.out, 40)) {
+            tx_copy(out, 41, r.out, 40);
+            ok = 1;
+        }
+    }
+    np_free(&r);
+    return ok ? 0 : -1;
+}
+
+static int sync_hash_blob(const char *cxpkgs, const char *blob_oid, char sha_out[65]) {
+    char *av[] = {"git", "--no-replace-objects", "-C", (char *)cxpkgs, "cat-file", "blob", (char *)blob_oid, 0};
+    np_result r = {0};
+    char why[128];
+    int rc = np_run(av, 0, 0, 20, &r, why, sizeof why);
+    int ok = (rc == 0 && r.rc == 0 && sy_sha256_hex((const unsigned char *)r.out, r.outn, sha_out) == 0);
+    np_free(&r);
+    return ok ? 0 : -1;
+}
+
+static int sync_cmp_leaf(const char *a, const char *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static int sync_file_matches(const char *path, const char *want, long want_len) {
+    int64_t got_len = 0;
+    char *got = cx_read(path, &got_len);
+    if (!got) return 0;
+    int eq = (got_len == want_len && (want_len == 0 || tx_same(got, (long)got_len, want, want_len)));
+    mm_free(got);
+    return eq;
+}
+
+static int run_sync_mode(int do_write, const char *root, const char *cxpkgs, const char *pkg, const char *commit_arg) {
+    char pin_path[4400], manifest_path[4400], oid[41], tree_spec[512];
+    char upstream[256], mirror[256], scope[64], repo_col[64], cur_oid[41];
+    int64_t pin_len = 0;
+    char *pin_buf = 0;
+    if (!pkg || !pkg[0] || !cxpkgs || !cxpkgs[0]) {
+        fprintf(stderr, "usage: ext-package-pin.cx -- --write|--check --package P [--commit SHA] [--cxpkgs D] [--root R]\n");
+        return 2;
+    }
+    if (cx_fmt(pin_path, sizeof pin_path, "%s/build/ext-package-pins.tsv", root)) return 2;
+    if (cx_fmt(manifest_path, sizeof manifest_path, "%s/build/ext-package-files/%s.tsv", root, pkg)) return 2;
+    pin_buf = cx_read(pin_path, &pin_len);
+    if (!pin_buf) return refuse("pin-table-missing", pkg, pin_path, "readable", "missing");
+
+    /* Locate package row in build/ext-package-pins.tsv */
+    long pos = 0, row_start = -1, row_end = -1;
+    upstream[0] = mirror[0] = scope[0] = repo_col[0] = cur_oid[0] = 0;
+    while (pos < pin_len) {
+        long ls = pos;
+        while (pos < pin_len && pin_buf[pos] != '\n') pos++;
+        long le = pos;
+        if (pos < pin_len && pin_buf[pos] == '\n') pos++;
+        if (ls == 0) continue; /* header */
+        /* parse 7 tab-separated columns */
+        long cs[7], cl[7], c = 0, p = ls;
+        while (c < 7) {
+            cs[c] = p;
+            while (p < le && pin_buf[p] != '\t') p++;
+            cl[c] = p - cs[c];
+            c++;
+            if (p < le && pin_buf[p] == '\t') p++;
+            else break;
+        }
+        if (c == 7 && tx_same(pin_buf + cs[0], cl[0], pkg, strlen(pkg))) {
+            row_start = ls;
+            row_end = le;
+            if (cl[1] >= (long)sizeof repo_col || cl[2] != 40 || cl[3] >= (long)sizeof upstream ||
+                cl[4] >= (long)sizeof mirror || cl[6] >= (long)sizeof scope) {
+                mm_free(pin_buf);
+                return refuse("pin-row-malformed", pkg, pin_path, "valid-7-col", "invalid");
+            }
+            tx_copy(repo_col, sizeof repo_col, pin_buf + cs[1], cl[1]);
+            tx_copy(cur_oid, sizeof cur_oid, pin_buf + cs[2], cl[2]);
+            tx_copy(upstream, sizeof upstream, pin_buf + cs[3], cl[3]);
+            tx_copy(mirror, sizeof mirror, pin_buf + cs[4], cl[4]);
+            tx_copy(scope, sizeof scope, pin_buf + cs[6], cl[6]);
+            break;
+        }
+    }
+    if (row_start < 0) {
+        mm_free(pin_buf);
+        return refuse("package-not-found", pkg, pin_path, "listed-package", "missing");
+    }
+
+    const char *want_rev = (commit_arg && commit_arg[0]) ? commit_arg : cur_oid;
+    if (sync_resolve_commit(cxpkgs, want_rev, oid) != 0) {
+        mm_free(pin_buf);
+        return refuse("commit-not-found", pkg, cxpkgs, "valid-commit", want_rev);
+    }
+    if (!git_is_ancestor_of_main(cxpkgs, oid)) {
+        mm_free(pin_buf);
+        return refuse("commit-not-on-main", pkg, cxpkgs, "ancestor-of-origin/main", oid);
+    }
+
+    /* List top-level blobs under upstream/ at oid (excludes tests/ and any subdirs) */
+    if (cx_fmt(tree_spec, sizeof tree_spec, "%s:%s", oid, upstream)) {
+        mm_free(pin_buf);
+        return 2;
+    }
+    char *av[] = {"git", "--no-replace-objects", "-C", (char *)cxpkgs, "ls-tree", "-z", tree_spec, 0};
+    np_result ls = {0};
+    char why[128];
+    if (np_run(av, 0, 0, 20, &ls, why, sizeof why) != 0 || ls.rc != 0) {
+        np_free(&ls);
+        mm_free(pin_buf);
+        return refuse("ls-tree-failed", pkg, tree_spec, "0", "error");
+    }
+
+    static SyncEntry ents[512];
+    int nents = 0;
+    long p = 0;
+    while (p < ls.outn) {
+        long start = p;
+        while (p < ls.outn && ls.out[p] != '\0') p++;
+        long len = p - start;
+        if (p < ls.outn) p++;
+        if (len <= 0) continue;
+        /* format: "<mode> <type> <oid>\t<name>" */
+        const char *rec = ls.out + start;
+        long tab = -1;
+        for (long k = 0; k < len; k++) { if (rec[k] == '\t') { tab = k; break; } }
+        if (tab < 0 || tab + 1 >= len) continue;
+        /* check mode == 100644 and type == blob */
+        if (tab < 52) continue;
+        if (!tx_same(rec, 12, "100644 blob ", 12)) continue;
+        if (tab - 12 != 40) continue;
+        long namelen = len - (tab + 1);
+        if (namelen <= 0 || namelen >= 256) continue;
+        if (nents >= 512) { np_free(&ls); mm_free(pin_buf); return 2; }
+        tx_copy(ents[nents].leaf, sizeof ents[nents].leaf, rec + tab + 1, namelen);
+        tx_copy(ents[nents].oid, sizeof ents[nents].oid, rec + 12, 40);
+        if (sync_hash_blob(cxpkgs, ents[nents].oid, ents[nents].sha) != 0) {
+            np_free(&ls);
+            mm_free(pin_buf);
+            return refuse("blob-hash-failed", pkg, ents[nents].leaf, "sha256", "error");
+        }
+        nents++;
+    }
+    np_free(&ls);
+
+    /* Insertion sort by ASCII leaf name */
+    for (int i = 1; i < nents; i++) {
+        SyncEntry key = ents[i];
+        int j = i - 1;
+        while (j >= 0 && sync_cmp_leaf(ents[j].leaf, key.leaf) > 0) {
+            ents[j + 1] = ents[j];
+            j--;
+        }
+        ents[j + 1] = key;
+    }
+
+    /* Build manifest bytes */
+    static char man_buf[131072];
+    long man_n = 0;
+    const char *hdr = "upstream_relative\tmirror_relative\tmode\tsha256\n";
+    long hdr_n = (long)strlen(hdr);
+    for (long k = 0; k < hdr_n; k++) man_buf[man_n++] = hdr[k];
+    for (int i = 0; i < nents; i++) {
+        char line[700];
+        if (cx_fmt(line, sizeof line, "%s\t%s\t100644\t%s\n", ents[i].leaf, ents[i].leaf, ents[i].sha)) {
+            mm_free(pin_buf);
+            return 2;
+        }
+        long ln = (long)strlen(line);
+        if (man_n + ln >= (long)sizeof man_buf) { mm_free(pin_buf); return 2; }
+        for (long k = 0; k < ln; k++) man_buf[man_n++] = line[k];
+    }
+    man_buf[man_n] = 0;
+
+    char man_sha[65];
+    if (sy_sha256_hex((const unsigned char *)man_buf, man_n, man_sha) != 0) {
+        mm_free(pin_buf);
+        return 2;
+    }
+
+    /* Build updated ext-package-pins.tsv */
+    static char new_pin[65536];
+    char new_row[1024];
+    if (cx_fmt(new_row, sizeof new_row, "%s\t%s\t%s\t%s\t%s\t%s\t%s",
+               pkg, repo_col, oid, upstream, mirror, man_sha, scope)) {
+        mm_free(pin_buf);
+        return 2;
+    }
+    long new_row_n = (long)strlen(new_row);
+    long tail_n = pin_len - row_end;
+    long np_n = row_start + new_row_n + tail_n;
+    if (np_n >= (long)sizeof new_pin) { mm_free(pin_buf); return 2; }
+    for (long k = 0; k < row_start; k++) new_pin[k] = pin_buf[k];
+    for (long k = 0; k < new_row_n; k++) new_pin[row_start + k] = new_row[k];
+    for (long k = 0; k < tail_n; k++) new_pin[row_start + new_row_n + k] = pin_buf[row_end + k];
+    new_pin[np_n] = 0;
+    mm_free(pin_buf);
+
+    if (!do_write) {
+        if (!sync_file_matches(manifest_path, man_buf, man_n)) {
+            printf("EXT_PIN_GEN\tDRIFT\tpackage=%s\tpath=%s\n", pkg, manifest_path);
+            return 1;
+        }
+        if (!sync_file_matches(pin_path, new_pin, np_n)) {
+            printf("EXT_PIN_GEN\tDRIFT\tpackage=%s\tpath=%s\n", pkg, pin_path);
+            return 1;
+        }
+        printf("EXT_PIN_GEN\tOK\tpackage=%s\tcommit=%s\tmanifest=%s\tfiles=%d\n",
+               pkg, oid, man_sha, nents);
+        return 0;
+    }
+
+    if (cx_write(manifest_path, man_buf, man_n) != 0)
+        return refuse("write-failed", pkg, manifest_path, "0", "error");
+    if (cx_write(pin_path, new_pin, np_n) != 0)
+        return refuse("write-failed", pkg, pin_path, "0", "error");
+    printf("EXT_PIN_GEN\tWRITE\tpackage=%s\tcommit=%s\tmanifest=%s\tfiles=%d\n",
+           pkg, oid, man_sha, nents);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *repo = 0, *rev = 0, *root = 0, *only_pkg = 0, *scope = 0;
     int i, hrc, rrc;
@@ -911,8 +1169,31 @@ int main(int argc, char **argv) {
     snap_pin_sha[0] = 0;
     rev_pin_sha[0] = 0;
 
+    if (argc >= 2 && (tx_eqz(argv[1], "--write") || tx_eqz(argv[1], "--check"))) {
+        int do_write = tx_eqz(argv[1], "--write");
+        const char *s_root = ".", *s_pkg = 0, *s_commit = 0;
+        for (i = 2; i < argc; i++) {
+            if (tx_eqz(argv[i], "--package") && i + 1 < argc) s_pkg = argv[++i];
+            else if (tx_eqz(argv[i], "--commit") && i + 1 < argc) s_commit = argv[++i];
+            else if (tx_eqz(argv[i], "--root") && i + 1 < argc) s_root = argv[++i];
+            else if (tx_eqz(argv[i], "--cxpkgs") && i + 1 < argc) {
+                if (cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s", argv[++i])) return 2;
+            } else return 2;
+        }
+        if (!g_cxpkgs[0]) {
+            const char *pe = sy_env("UNISACC_CXPKGS");
+            char probe[2200];
+            if (pe && pe[0] && !cx_fmt(probe, sizeof probe, "%s/.git", pe) && sy_exists(probe) == 1)
+                (void)cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s", pe);
+            else if (!cx_fmt(probe, sizeof probe, "%s/../cx-pkgs/.git", s_root) && sy_exists(probe) == 1)
+                (void)cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s/../cx-pkgs", s_root);
+        }
+        return run_sync_mode(do_write, s_root, g_cxpkgs, s_pkg, s_commit);
+    }
+
     if (argc < 2 || !tx_eqz(argv[1], "verify")) {
         fprintf(stderr, "usage: ext-package-pin.cx -- verify --repo R --rev OID --root SNAP [--package P] [--scope S]\n");
+        fprintf(stderr, "       ext-package-pin.cx -- --write|--check --package P [--commit SHA] [--cxpkgs D] [--root R]\n");
         return 2;
     }
     for (i = 2; i < argc; i++) {
@@ -923,7 +1204,16 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[i], "--scope") && i + 1 < argc) scope = argv[++i];
         else if (tx_eqz(argv[i], "--inject-eacces") && i + 1 < argc) g_inject_eacces = argv[++i];
         else if (tx_eqz(argv[i], "--std-cache") && i + 1 < argc) { if (cx_fmt(g_std_cache, sizeof g_std_cache, "%s", argv[++i])) return 2; }
+        else if (tx_eqz(argv[i], "--cxpkgs") && i + 1 < argc) { if (cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s", argv[++i])) return 2; }
         else return 2;
+    }
+    if (!g_cxpkgs[0]) {
+        const char *pe = sy_env("UNISACC_CXPKGS");
+        char probe[2200];
+        if (pe && pe[0] && !cx_fmt(probe, sizeof probe, "%s/.git", pe) && sy_exists(probe) == 1)
+            (void)cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s", pe);
+        else if (repo && repo[0] && !cx_fmt(probe, sizeof probe, "%s/../cx-pkgs/.git", repo) && sy_exists(probe) == 1)
+            (void)cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s/../cx-pkgs", repo);
     }
     if (!g_std_cache[0]) {
         const char *e = sy_env("UNISACC_STD_CACHE"), *h = sy_env("HOME");

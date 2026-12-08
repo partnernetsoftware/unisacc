@@ -1,0 +1,158 @@
+name: main-native-smoke
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'cx/**'
+      - 'include/**'
+      - 'exec/**'
+      - 'build/ext-package-pins.tsv'
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: main-native-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-main-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download stage0 seed (private draft track-b-stage0-r5b)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          . ./tools/repo-identity.sh
+          gh api -H "Accept: application/octet-stream" "repos/$REPO_SLUG/releases/assets/849411874" > ./unisacc.com
+          chmod +x ./unisacc.com
+          STAGE0_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')
+          echo "STAGE0_SHA=$STAGE0_SHA"
+          test "$STAGE0_SHA" = "3411f8278cfca3201da81b00e193490247d39496db447b3484f65863b3451c21"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Build main win/x86_64 candidate executable
+        run: |
+          set -eu
+          rm -rf /tmp/main-win-cand
+          sh tools/bound 10 true
+          sh ./unisacc.com tools/entry-build.cx -- "$PWD" "$PWD/unisacc.com" /tmp/main-win-cand --target win/x86_64
+          cp /tmp/main-win-cand/candidate /tmp/main-win-cand/unisacc.exe
+          echo "MAIN_WIN_CAND_SHA=$(sha256sum /tmp/main-win-cand/unisacc.exe | awk '{print $1}')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: main-win-candidate-${{ github.run_id }}
+          path: /tmp/main-win-cand/unisacc.exe
+          if-no-files-found: error
+
+  native-smoke:
+    needs: build-main-candidate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cell: lnx-x86_64
+            os: ubuntu-latest
+            is_win: false
+          - cell: lnx-arm64
+            os: ubuntu-24.04-arm
+            is_win: false
+          - cell: osx-x86_64
+            os: macos-15-intel
+            is_win: false
+          - cell: osx-arm64
+            os: macos-15
+            is_win: false
+          - cell: win-x86_64
+            os: windows-2025
+            is_win: true
+          - cell: win-arm64
+            os: windows-11-arm
+            is_win: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download main win/x86_64 candidate artifact
+        if: matrix.is_win
+        uses: actions/download-artifact@v4
+        with:
+          name: main-win-candidate-${{ github.run_id }}
+          path: .
+      - name: Prepare launcher
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_WIN: ${{ matrix.is_win }}
+        run: |
+          set -eu
+          if [ "$IS_WIN" = "true" ]; then
+            cp ./unisacc.exe ./unisacc.com
+          else
+            . ./tools/repo-identity.sh
+            gh release download -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          fi
+          chmod +x ./unisacc.com
+          echo "LAUNCHER_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run bounded 3-probe smoke (strict output assertions)
+        shell: bash
+        env:
+          CELL: ${{ matrix.cell }}
+          IS_WIN: ${{ matrix.is_win }}
+        run: |
+          set -eu
+          WORK="./tmp-g4-smoke-$$"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          cat > "$WORK/hello.cx" <<'EOF'
+          int main(void) {
+              printf("G4_HELLO_OK\n");
+              return 0;
+          }
+          EOF
+          cat > "$WORK/ver.cx" <<'EOF'
+          int main(void) {
+              int x = 19 + 23;
+              printf("G4_ARITH_OK=%d\n", x);
+              return x == 42 ? 0 : 1;
+          }
+          EOF
+          run_cx() {
+            if [ "$IS_WIN" = "true" ]; then
+              ./unisacc.com "$@"
+            else
+              sh ./unisacc.com "$@"
+            fi
+          }
+          OUT1=$(run_cx "$WORK/hello.cx" --)
+          printf '%s\n' "$OUT1"
+          printf '%s\n' "$OUT1" | grep -Fxq "G4_HELLO_OK" || { echo "FAIL: missing G4_HELLO_OK (silent rc 0 / image failed to load)"; exit 1; }
+          OUT2=$(run_cx "$WORK/ver.cx" --)
+          printf '%s\n' "$OUT2"
+          printf '%s\n' "$OUT2" | grep -Fxq "G4_ARITH_OK=42" || { echo "FAIL: missing G4_ARITH_OK=42"; exit 1; }
+          echo "MAIN_NATIVE_SMOKE	cell=$CELL	commit=${GITHUB_SHA}	verdict=PASS"
+          rm -rf "$WORK"
