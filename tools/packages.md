@@ -15,6 +15,16 @@ the carrier's exact body span, bytes and hash with the verified raw output. Exis
 is refused; source/consumer changes require a fresh pack context. These remain
 `PREPARED-no-test-result` materials, not functional qualification or installation.
 
+## 从更名的源码归档引导标准库
+
+在归档根目录运行一条命令，显式指定受信任的启动器和含固定提交的 `cx-pkgs` 检出：
+
+```sh
+UNISACC_LAUNCHER=/path/to/unisacc.com sh tools/std-bootstrap.sh --pkgs /path/to/cx-pkgs --scope product
+```
+
+该命令按 `build/ext-package-pins.tsv` 取出产品所需的包，核对固定提交的文件清单和内容，再写入 `cx/`。显式包路径不依赖相邻检出或 `HOME` 下的仓库。随后用同一启动器运行 `tests/run.cx -- --smoke`。起链缓存默认仍在 `$HOME/.cache/unisacc/chains`，与源码目录名称无关。
+
 # Native development package refresh
 
 `package-refresh.cx` supports one explicitly pinned migration baseline (P7f709),
