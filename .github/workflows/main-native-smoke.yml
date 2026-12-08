@@ -21,7 +21,47 @@ permissions:
   contents: read
 
 jobs:
+  build-main-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download stage0 seed (private draft track-b-stage0-r5b)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh api -H "Accept: application/octet-stream" repos/partnernetsoftware/unisacc/releases/assets/849411874 > ./unisacc.com
+          chmod +x ./unisacc.com
+          STAGE0_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')
+          echo "STAGE0_SHA=$STAGE0_SHA"
+          test "$STAGE0_SHA" = "3411f8278cfca3201da81b00e193490247d39496db447b3484f65863b3451c21"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Build main win/x86_64 candidate executable
+        run: |
+          set -eu
+          rm -rf /tmp/main-win-cand
+          sh tools/bound 10 true
+          sh ./unisacc.com tools/entry-build.cx -- "$PWD" "$PWD/unisacc.com" /tmp/main-win-cand --target win/x86_64
+          cp /tmp/main-win-cand/candidate /tmp/main-win-cand/unisacc.exe
+          echo "MAIN_WIN_CAND_SHA=$(sha256sum /tmp/main-win-cand/unisacc.exe | awk '{print $1}')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: main-win-candidate-${{ github.run_id }}
+          path: /tmp/main-win-cand/unisacc.exe
+          if-no-files-found: error
+
   native-smoke:
+    needs: build-main-candidate
     strategy:
       fail-fast: false
       matrix:
@@ -51,13 +91,24 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Download published unisacc.com
+      - name: Download main win/x86_64 candidate artifact
+        if: matrix.is_win
+        uses: actions/download-artifact@v4
+        with:
+          name: main-win-candidate-${{ github.run_id }}
+          path: .
+      - name: Prepare launcher
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          IS_WIN: ${{ matrix.is_win }}
         run: |
           set -eu
-          gh release download -R partnernetsoftware/unisacc -p unisacc.com -O ./unisacc.com
+          if [ "$IS_WIN" = "true" ]; then
+            cp ./unisacc.exe ./unisacc.com
+          else
+            gh release download -R partnernetsoftware/unisacc -p unisacc.com -O ./unisacc.com
+          fi
           chmod +x ./unisacc.com
           echo "LAUNCHER_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
       - uses: ./.github/actions/std-materialize
