@@ -7417,11 +7417,75 @@ static int main2(int argc, char **argv) {
         cv_skip_verdict = 1;
         return 1;
     }
-    if (main_root[0] && worktree_foreground_writer(cmd, argc, argv)) {
-        worktree_foreground_fd = worktree_lifecycle_lock(main_root, 0, 1);
-        if (worktree_foreground_fd < 0) {
-            fprintf(stderr, "DEVSVC_REFUSE\treason=worktree-lifecycle-active\tcommand=%s\n", cmd);
-            return 1;
+    {
+        /* Read-only precheck exemption for registered privtree targets (0600 registry guards against mistakes,
+           not a same-UID adversary): fixed /tmp/ allowlist only (never caller TMPDIR), lstat-refuse symlinks,
+           whole-line field match in source common_dir/privtree-alt-users.tsv with created_s and TTL check. */
+        int skip_wt_lock = 0;
+        if (tx_eqz(cmd, "precheck") && main_root[0]) {
+            const char *gwt = getenv("GIT_WORK_TREE"), *gd = getenv("GIT_DIR");
+            int in_tmp = gwt && !strncmp(gwt, "/tmp/", 5) && !strstr(gwt, "/..") && !strstr(gwt, "../") &&
+                         gd && !strncmp(gd, "/tmp/", 5) && !strstr(gd, "/..") && !strstr(gd, "../");
+            sy_stat_t st_w, st_g;
+            if (in_tmp && strlen(gwt) > 10 && !strcmp(gwt + strlen(gwt) - 5, "/work") &&
+                !sy_lstat(gwt, &st_w) && st_w.kind == 'd' &&
+                !sy_lstat(gd, &st_g) && st_g.kind == 'd') {
+                char outdir[PW], mf[PW], rf[PW], af[PW], alt_root[PW];
+                size_t ol = strlen(gwt) - 5;
+                if (ol < sizeof outdir) {
+                    mm_copy(outdir, sizeof outdir, gwt, ol); outdir[ol] = 0;
+                    sy_stat_t st_o;
+                    if (!sy_lstat(outdir, &st_o) && st_o.kind == 'd' &&
+                        !cx_fmt(mf, sizeof mf, "%s/.privtree-meta.tsv", outdir) &&
+                        !cx_fmt(af, sizeof af, "%s/objects/info/alternates", gd)) {
+                        size_t mn = 0, rn = 0, an = 0;
+                        char *mb = cx_read(mf, &mn), *ab = cx_read(af, &an), *rb = 0;
+                        if (ab) while (an > 0 && (ab[an - 1] == '\n' || ab[an - 1] == '\r')) ab[--an] = 0;
+                        if (mb && mn >= 19 && !strncmp(mb, "marker=privtree-v1\n", 19) &&
+                            ab && an > 8 && !strcmp(ab + an - 8, "/objects") && sy_exists(ab) == 1 &&
+                            an - 8 < sizeof alt_root) {
+                            /* Extract created_s from meta */
+                            long meta_cr = 0;
+                            char *cp = strstr(mb, "\ncreated_s=");
+                            if (cp) { cp += 11; while (*cp >= '0' && *cp <= '9') { meta_cr = meta_cr * 10 + (*cp - '0'); cp++; } }
+                            mm_copy(alt_root, sizeof alt_root, ab, an - 8); alt_root[an - 8] = 0;
+                            if (meta_cr > 0 && !cx_fmt(rf, sizeof rf, "%s/privtree-alt-users.tsv", alt_root)) {
+                                rb = cx_read(rf, &rn);
+                                long now_s = sy_wall_s();
+                                for (char *q = rb; q && *q; ) {
+                                    char *e = strchr(q, '\n');
+                                    size_t len = e ? (size_t)(e - q) : strlen(q);
+                                    /* Whole-line 6-column match: gitdir\tout\tbranch\tpid\tcreated_s\tttl_s */
+                                    char *t1 = memchr(q, '\t', len);
+                                    char *t2 = t1 ? memchr(t1 + 1, '\t', len - (size_t)(t1 + 1 - q)) : 0;
+                                    char *t3 = t2 ? memchr(t2 + 1, '\t', len - (size_t)(t2 + 1 - q)) : 0;
+                                    char *t4 = t3 ? memchr(t3 + 1, '\t', len - (size_t)(t3 + 1 - q)) : 0;
+                                    char *t5 = t4 ? memchr(t4 + 1, '\t', len - (size_t)(t4 + 1 - q)) : 0;
+                                    if (t1 && t2 && t3 && t4 && t5 &&
+                                        (size_t)(t1 - q) == strlen(gd) && !strncmp(q, gd, strlen(gd)) &&
+                                        (size_t)(t2 - (t1 + 1)) == ol && !strncmp(t1 + 1, outdir, ol)) {
+                                        long r_cr = 0, r_ttl = 0;
+                                        for (char *s = t4 + 1; s < t5 && *s >= '0' && *s <= '9'; s++) r_cr = r_cr * 10 + (*s - '0');
+                                        for (char *s = t5 + 1; s < q + len && *s >= '0' && *s <= '9'; s++) r_ttl = r_ttl * 10 + (*s - '0');
+                                        if (r_cr == meta_cr && now_s <= r_cr + r_ttl) { skip_wt_lock = 1; break; }
+                                    }
+                                    q = e ? e + 1 : q + len;
+                                }
+                            }
+                        }
+                        if (mb) free(mb);
+                        if (rb) free(rb);
+                        if (ab) free(ab);
+                    }
+                }
+            }
+        }
+        if (main_root[0] && worktree_foreground_writer(cmd, argc, argv) && !skip_wt_lock) {
+            worktree_foreground_fd = worktree_lifecycle_lock(main_root, 0, 1);
+            if (worktree_foreground_fd < 0) {
+                fprintf(stderr, "DEVSVC_REFUSE\treason=worktree-lifecycle-active\tcommand=%s\n", cmd);
+                return 1;
+            }
         }
     }
     if (!strcmp(cmd, "worktree") && argc > 0 && !strcmp(argv[0], "rename")) {

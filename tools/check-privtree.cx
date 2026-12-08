@@ -146,7 +146,73 @@ int main(void) {
     rc = run_sh(cmd, out, sizeof out, 15);
     ck(m_ok && rc == 0 && !strcmp(out, "main\n"), "f9-integrator-branch-show-current-main");
 
-    cx_rmtree(dir);
+    /* F10: --materialize-std on live main repo yields a pinned build tree (sys.fs + ext/sysx compile & run)
+       without writing anything into shared ./cx; immediately gc its registry row so real registry stays clean */
+    char t4[300], probe[340];
+    if (cx_fmt(t4, sizeof t4, "%s/t4-main", dir) ||
+        cx_fmt(probe, sizeof probe, "%s/work/tools/probe-std.cx", t4)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo . --rev HEAD --branch main --out '%s' --materialize-std --ttl-s 10 2>&1", bin, t4)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 60);
+    int m4_ok = (rc == 0 && strstr(out, "std=yes") != 0);
+    const char *psrc =
+        "#pragma cx use sys.fs\n"
+        "#pragma cx use sysx.process\n"
+        "int main(void) { printf(\"PROBE_STD_EXT_OK=%d\\n\", sy_exists(\".\")); return 0; }\n";
+    if (m4_ok) {
+        cx_write(probe, psrc, strlen(psrc));
+        if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com '%s' -- 2>&1", probe)) return 2;
+        rc = run_sh(cmd, out, sizeof out, 35);
+    }
+    ck(m4_ok && rc == 0 && strstr(out, "PROBE_STD_EXT_OK=1") != 0, "f10-materialize-std-pinned-and-compiles");
+    /* Remove t4-main first, then prune its dead row from real registry under flock so zero dead rows remain */
+    if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s' && '%s' gc --root '%s' --repo . >/dev/null 2>&1", t4, bin, dir))
+        run_sh(cmd, out, sizeof out, 15);
+
+    /* F11: lifecycle-lock guard (real worktree refused, forged marker refused, fresh registered privtree allowed) */
+    char dvbin[300], lkf[340], forged[320], fmeta[340], t5[300];
+    if (cx_fmt(dvbin, sizeof dvbin, "%s/devsvc-core-bin", dir) ||
+        cx_fmt(lkf, sizeof lkf, "%s/.git/unisacc-worktree-lifecycle.lock", repo) ||
+        cx_fmt(forged, sizeof forged, "%s/forged/work", dir) ||
+        cx_fmt(fmeta, sizeof fmeta, "%s/forged/.privtree-meta.tsv", dir) ||
+        cx_fmt(t5, sizeof t5, "%s/t5-f11", dir)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/tools' && cp tools/devsvc-repo.tsv '%s/tools/' && sh ./unisacc.com -o '%s' tools/devsvc-core.cx 2>&1", repo, repo, dvbin)) return 2;
+    int dv_ok = (run_sh(cmd, out, sizeof out, 45) == 0);
+    /* (a) real worktree without marker under exclusive lifecycle lock -> refused */
+    if (dv_ok && !cx_fmt(cmd, sizeof cmd,
+        "flock -x '%s' sh -c \"cd '%s' && '%s' precheck --files a.txt\" 2>&1", lkf, repo, dvbin)) {
+        rc = run_sh(cmd, out, sizeof out, 15);
+    } else rc = -1;
+    ck(dv_ok && rc == 1 && strstr(out, "worktree-lifecycle-active") != 0, "f11-real-worktree-refused-under-lifecycle-lock");
+    /* (b) forged .privtree-meta.tsv (unregistered) under exclusive lifecycle lock -> refused */
+    char fdir[300];
+    if (cx_fmt(fdir, sizeof fdir, "%s/forged", dir)) return 2;
+    sy_mkdir(fdir, 0755);
+    sy_mkdir(forged, 0755);
+    cx_write(fmeta, "marker=privtree-v1\n", 19);
+    if (dv_ok && !cx_fmt(cmd, sizeof cmd,
+        "mkdir -p '%s/tools' && cp tools/devsvc-repo.tsv '%s/tools/' && "
+        "flock -x '%s' sh -c \"cd '%s' && GIT_DIR='%s/.git' GIT_WORK_TREE='%s' '%s' precheck --files a.txt\" 2>&1",
+        forged, forged, lkf, repo, repo, forged, dvbin)) {
+        rc = run_sh(cmd, out, sizeof out, 15);
+    } else rc = -1;
+    ck(dv_ok && rc == 1 && strstr(out, "worktree-lifecycle-active") != 0, "f11-forged-marker-refused-under-lifecycle-lock");
+    /* (c) fresh valid registered privtree (t5) under exclusive lifecycle lock on t5/gitdir -> allowed past lock */
+    int t5_ok = 0;
+    if (dv_ok && !cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch f11-br --out '%s' --ttl-s 300 2>&1", bin, repo, t5)) {
+        t5_ok = (run_sh(cmd, out, sizeof out, 25) == 0);
+    }
+    char lkf5[340];
+    if (cx_fmt(lkf5, sizeof lkf5, "%s/gitdir/.git/unisacc-worktree-lifecycle.lock", t5)) return 2;
+    if (t5_ok && !cx_fmt(cmd, sizeof cmd,
+        "mkdir -p '%s/work/tools' '%s/gitdir/.git' && cp tools/devsvc-repo.tsv '%s/work/tools/' && "
+        "flock -x '%s' sh -c \"cd '%s/work' && GIT_DIR='%s/gitdir' GIT_WORK_TREE='%s/work' '%s' precheck --files a.txt\" 2>&1",
+        t5, t5, t5, lkf5, t5, t5, t5, dvbin)) {
+        rc = run_sh(cmd, out, sizeof out, 15);
+    } else rc = -1;
+    ck(t5_ok && rc >= 0 && strstr(out, "PRECHECK_PHASE\t") != 0 && strstr(out, "worktree-lifecycle-active") == 0 && strstr(out, "not a git repository") == 0, "f11-registered-privtree-allowed-under-lifecycle-lock");
+
+    /* Full cleanup of temp dir (including .git inside scratch repo) so zero bytes leak in /tmp */
+    if (!cx_fmt(cmd, sizeof cmd, "rm -rf '%s'", dir)) run_sh(cmd, out, sizeof out, 15);
     printf("check-privtree failed=%d\n", failed);
     if (!failed) printf("CHECK_PRIVTREE\n");
     return failed ? 1 : 0;
