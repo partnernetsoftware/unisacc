@@ -973,6 +973,65 @@ int main(int argc, char **argv) {
         }
         ck(cold_rc==0&&single&&cold_calls==cf_root_count()+3,"g2-cold-canary-keeps-all-remaining-root-keys-single");
         free(z);
+        if (cx_fmt(cmd, sizeof cmd, "sh '%s' '%s' -- --g2g3-fixture '%s' '%s' '%s' '%s' g3 resume kernels-g3 2>&1",
+                   argv[3], toolpath, td, td, td, fp) || cx_write(trace, "", 0)) return 2;
+        ck(sh(cmd, out, sizeof out) != 0 && has(out, "REFUSE missing linked fixedpoint receipt") &&
+           !has(out, "KERNEL_PREREQ"), "kernels-replay-rejects-missing-linked-receipt");
+        z=cx_read(trace,&zn);
+        ck(z&&!zn,"kernels-replay-missing-receipt-starts-no-builder");free(z);
+        char receipt[4500], steps[4500], checkpoint[4500], manifest[4500];
+        if (cx_fmt(receipt,sizeof receipt,"%s/g3/phase-0.tsv",fp) ||
+            cx_fmt(steps,sizeof steps,"%s/g3/lnx-x86_64/.chain-steps",fp) ||
+            cx_fmt(checkpoint,sizeof checkpoint,"%s/checkpoint.tsv",td) ||
+            cx_fmt(manifest,sizeof manifest,"%s/g3/lnx-x86_64.closures.tsv",fp) ||
+            cx_write(receipt,"fixture\n",8)) return 2;
+        size_t sn=0,cn=0,mn=0;char *saved=cx_read(steps,&sn), *checks=cx_read(checkpoint,&cn), *plan=cx_read(manifest,&mn);
+        char linked[16384];
+        if (!saved || !checks || !plan || cx_fmt(linked,sizeof linked,"%s\nlink\t1\n",saved)) return 2;
+        free(saved);
+        if (cx_write(steps,linked,strlen(linked)) || cx_write(trace,"",0)) return 2;
+        int krc=sh(cmd,out,sizeof out);
+        z=cx_read(trace,&zn);
+        ck(krc==0 && has(out,"KERNEL_PREREQ\tphase=g3-lnx-x86_64") &&
+           z && zn && has(z,"--link-only\t") && has(z,"--resume\t") && !has(z,"--objects\t") &&
+           memchr(z,'\n',zn)==z+zn-1,"kernels-replay-verifies-linked-identity-once-without-rebuilding");
+        free(z);
+        if (sy_setenv("BATCH_LINK_RC","37",1)) return 2;
+        ck(sh(cmd,out,sizeof out)!=0 && has(out,"fixedpoint link") && !has(out,"KERNEL_PREREQ"),
+           "kernels-replay-propagates-linked-identity-refusal");
+        if (sy_setenv("BATCH_LINK_RC","0",1)) return 2;
+        char *key=linked;
+        while (*key && (*key!='\n' || strncmp(key+1,"m1.o\t",5))) key++;
+        if (!*key) return 2;
+        key[1]='x';
+        if (cx_write(steps,linked,strlen(linked))) return 2;
+        ck(sh(cmd,out,sizeof out)!=0 && has(out,"REFUSE incomplete linked fixedpoint: m1.o"),
+           "kernels-replay-rejects-missing-closure-key");
+        key[1]='m';
+        if (cx_write(steps,linked,strlen(linked))) return 2;
+        char *record=checks;
+        const char prepare_row[]="DONE\tg3-lnx-x86_64-closure-prepare\t";
+        while (*record && strncmp(record,prepare_row,sizeof prepare_row-1)) {
+            record=strchr(record,'\n');
+            if (!record) return 2;
+            record++;
+        }
+        if (!*record) return 2;
+        *record='X';
+        const char dirty[]="fixture changed closure plan\n";
+        if (cx_write(checkpoint,checks,cn) || cx_write(manifest,dirty,sizeof dirty-1)) return 2;
+        krc=sh(cmd,out,sizeof out);
+        z=cx_read(manifest,&zn);
+        ck(krc!=0 && has(out,"REFUSE missing linked closure checkpoint") &&
+           z && zn==sizeof dirty-1 && !memcmp(z,dirty,zn),
+           "kernels-replay-missing-checkpoint-does-not-rewrite-manifest");
+        free(z);
+        *record='D';
+        if (cx_write(checkpoint,checks,cn)) return 2;
+        ck(sh(cmd,out,sizeof out)!=0 && has(out,"REFUSE closure plan changed"),
+           "kernels-replay-rejects-changed-manifest");
+        if (cx_write(manifest,plan,mn)) return 2;
+        free(checks);free(plan);
         printf("G2G3_SPLIT\tfailed=%d\tfixture=%s\n", failed, td);
         return failed ? 1 : 0;
     }
@@ -1444,9 +1503,12 @@ int main(int argc, char **argv) {
             if (cx_write(file, bad[j], strlen(bad[j])) || cx_fmt(cmd, sizeof cmd, "'%s' --plan --phases '%s' 2>&1", native_tool, file)) { ck(0, "phase-fixture"); return 1; }
             ck(sh(cmd, out, sizeof out) != 0 && has(out, reasons[j]), names[j]);
         }
-        const char *ordered = "0\tbuild\t-\t90\t-\t-\t1\t-\t-\t-\n1\tsnap\t-\t90\tbuild\t-\t1\t-\t-\t-\n";
+        const char *ordered = "0\tbuild\t-\t90\t-\t-\t8\t-\t-\t-\n1\tsnap\t-\t90\tbuild\t-\t1\t-\t-\t-\n";
         if (cx_write(file, ordered, strlen(ordered)) || cx_fmt(cmd, sizeof cmd, "'%s' --plan --phases '%s' 2>&1", native_tool, file)) { ck(0, "phase-fixture"); return 1; }
         ck(sh(cmd, out, sizeof out) == 0 && has(out, "PHASE\t0\tbuild") && has(out, "PHASE\t1\tsnap"), "phase-order-consumed");
+        const char *over = "0\tbuild\t-\t90\t-\t-\t9\t-\t-\t-\n1\tsnap\t-\t90\tbuild\t-\t1\t-\t-\t-\n";
+        if (cx_write(file, over, strlen(over))) return 1;
+        ck(sh(cmd, out, sizeof out) == 2 && has(out, "REFUSE chain-phases parallelism"), "phase-parallel-above-fact-cap-refused");
         cx_rmtree(td);
     }
     }
