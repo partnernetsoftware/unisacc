@@ -1,0 +1,131 @@
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use mem.bytes
+/* tools/storage-retain.cx -- Step 2 safe subset: dry-run-only storage retention reporter.
+ *   storage-retain [--dry-run] [--home DIR] [--root DIR] [--max-age-days N] [--pgrep-bin BIN]
+ * Dry-run only: deletes nothing; --apply always refuses with rc 2.
+ * Refuses empty HOME and non-positive-integer --max-age-days.
+ * Refuses symlink area roots (lstat + S_ISDIR) and symlink entries (STORAGE_UNPROVEN).
+ * pgrep gate uses bracketed pattern to avoid matching itself; only rc==1 means no chain in flight
+ * (rc==0 or any error rc!=1 fails closed as inflight=1).
+ * Check: tools/check-storage-retain.cx. */
+
+static int parse_pos_int(const char *s, long *out) {
+    if (!s || !s[0]) return -1;
+    long v = 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        if (v > 1000000L) return -1;
+        v = v * 10 + (s[i] - '0');
+    }
+    if (v <= 0) return -1;
+    *out = v;
+    return 0;
+}
+
+static int chain_in_flight(const char *pgrep_bin) {
+    const char *pat = "[b]g-candidate|[c]hain-run|[c]andidate-chain|[r]elease-run|[r]elease-exec|[p]rerun|[c]hain-step";
+    char *v[] = {"./tools/bound", "10", (char *)pgrep_bin, "-f", (char *)pat, 0};
+    int fd = -1, pid = sy_spawn_pipe(v, 0, 0, &fd, 0);
+    int ex = 0, code = 0, sig = 0;
+    if (pid <= 0) return 1; /* fail closed */
+    char buf[256];
+    while (sy_read(fd, buf, sizeof buf) > 0) {}
+    sy_close(fd);
+    if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return 1;
+    /* pgrep exit 1 = no match (no chain); exit 0 = matched; exit >=2 = error -> fail closed as inflight */
+    return code == 1 ? 0 : 1;
+}
+
+static void scan_age_area(const char *area, const char *dir, long now_s, long max_age_days,
+                          int inflight, int *n_reclaim, int *n_unproven) {
+    struct stat dst;
+    if (lstat(dir, &dst) != 0) return;
+    if (!S_ISDIR(dst.st_mode)) {
+        (*n_unproven)++;
+        printf("STORAGE_UNPROVEN\tarea=%s\tpath=%s\treason=%s\n",
+               area, dir, S_ISLNK(dst.st_mode) ? "root-symlink" : "root-not-dir");
+        return;
+    }
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != 0) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char full[2048];
+        if (cx_fmt(full, sizeof full, "%s/%s", dir, de->d_name)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0) continue;
+        if (S_ISLNK(st.st_mode)) {
+            (*n_unproven)++;
+            printf("STORAGE_UNPROVEN\tarea=%s\tpath=%s\treason=symlink\n", area, full);
+            continue;
+        }
+        long age_d = (now_s >= (long)st.st_mtime) ? (now_s - (long)st.st_mtime) / 86400 : 0;
+        if (age_d >= max_age_days && S_ISREG(st.st_mode)) {
+            (*n_reclaim)++;
+            printf("STORAGE_RECLAIMABLE\tarea=%s\tpath=%s\tsize=%ld\tage_days=%ld\tproof=age>=%ldd,regular,inflight=%d\n",
+                   area, full, (long)st.st_size, age_d, max_age_days, inflight);
+        }
+    }
+    closedir(d);
+}
+
+int main(int argc, char **argv) {
+    const char *home = getenv("HOME");
+    const char *root = ".";
+    const char *pgrep_bin = "pgrep";
+    long max_age_days = 7;
+
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--dry-run")) {
+            /* default */
+        } else if (!strcmp(argv[i], "--apply")) {
+            fprintf(stderr, "storage-retain: --apply is refused in dry-run-only mode\n");
+            return 2;
+        } else if (!strcmp(argv[i], "--home") && i + 1 < argc) {
+            home = argv[++i];
+        } else if (!strcmp(argv[i], "--root") && i + 1 < argc) {
+            root = argv[++i];
+        } else if (!strcmp(argv[i], "--max-age-days") && i + 1 < argc) {
+            if (parse_pos_int(argv[++i], &max_age_days) != 0) {
+                fprintf(stderr, "storage-retain: --max-age-days requires a positive integer\n");
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--pgrep-bin") && i + 1 < argc) {
+            pgrep_bin = argv[++i];
+        } else {
+            fprintf(stderr, "storage-retain: unknown arg %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (!home || !home[0]) {
+        fprintf(stderr, "storage-retain: HOME is empty\n");
+        return 2;
+    }
+
+    int inflight = chain_in_flight(pgrep_bin);
+    long now_s = sy_wall_s();
+    int n_reclaim = 0, n_unproven = 0;
+
+    if (inflight) {
+        printf("STORAGE_REFUSE_AREA\tarea=unitobj\treason=chain-in-flight\n");
+        printf("STORAGE_REFUSE_AREA\tarea=e3cache\treason=chain-in-flight\n");
+    }
+
+    char sweep_dir[1024], work_tmp[1024];
+    cx_fmt(sweep_dir, sizeof sweep_dir, "%s/.local/share/unisacc/sweep-backups", home);
+    cx_fmt(work_tmp, sizeof work_tmp, "%s/.work/tmp", root);
+    scan_age_area("sweep-backups", sweep_dir, now_s, max_age_days, inflight, &n_reclaim, &n_unproven);
+    scan_age_area("work-tmp", work_tmp, now_s, max_age_days, inflight, &n_reclaim, &n_unproven);
+
+    printf("STORAGE_RETAIN_SUMMARY\tmode=dry-run\tchain_inflight=%d\treclaimable=%d\tunproven=%d\tdeleted=0\n",
+           inflight, n_reclaim, n_unproven);
+    return 0;
+}
