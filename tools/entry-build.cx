@@ -42,6 +42,11 @@
 #pragma unisa use mem.bytes
 #pragma unisa use runtime.packagefooter
 #pragma unisa use sys.time
+#pragma unisa use runtime.package_decode
+#pragma unisa use runtime.package_lifetime
+#pragma unisa use runtime.model_number
+#pragma unisa use compiler.bindstage
+#pragma unisa use runtime.codec
 #pragma unisa use cxlib.chainfacts
 
 /* Compile parallelism (EB_JOBS children at once). Plan and link stay serial.
@@ -50,6 +55,12 @@
 #define EB_JOBS_MAX 16
 
 static char eb_rr_env[] = "UNISACC_RR_TIME=1";
+
+/* Normal headers keep using the constructor package. Only the named
+   bootstrap exceptions are materialized into an isolated include directory. */
+static char eb_overlay_inc[1600];
+static char eb_overlay_table[1600];
+static const char eb_overlay_columns[] = "header\treason\tadded_by\texpires_when\n";
 
 static void eb_die(const char *s) {
     fprintf(stderr, "entry-build: %s\n", s);
@@ -76,6 +87,109 @@ static void eb_sha(const char *path, char h[65], long *n) {
     cx_sha256_hex(b, zn, h);
     *n = (long)zn;
     free(b);
+}
+
+static void eb_overlay_cleanup(void) {
+    if (eb_overlay_inc[2]) sy_remove_all(eb_overlay_inc + 2);
+}
+
+static int eb_overlay_listed(void) {
+    sy_stat_t st;
+    int state = sy_stat(eb_overlay_table, &st);
+    if (state == -ENOENT) return 0;
+    if (state || st.kind != 'f') eb_die("stage0 header overlay: table is not a regular file");
+    return 1;
+}
+
+static int eb_overlay_name(const char *s) {
+    int start = 1;
+    for (; *s; s++) {
+        if (*s == '/') { if (start) return 0; start = 1; continue; }
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') ||
+              (*s >= '0' && *s <= '9') || *s == '_' || *s == '-' || (*s == '.' && !start))) return 0;
+        start = 0;
+    }
+    return !start;
+}
+
+static void eb_overlay(const char *root, const char *out, const char *package) {
+    size_t tn, pn;
+    char *rows, *image;
+    PackageFooter ft;
+    CxPackageDecode dec = {0};
+    if (!eb_overlay_listed()) return;
+    rows = cx_read(eb_overlay_table, &tn);
+    if (!rows || memchr(rows, 0, tn) || strncmp(rows, eb_overlay_columns, sizeof eb_overlay_columns - 1))
+        eb_die("stage0 header overlay: invalid table header");
+    char *row = rows + sizeof eb_overlay_columns - 1;
+    if (!*row) { free(rows); return; }
+    image = cx_read(package, &pn);
+    if (!image || pn > 2147483647UL || !packagefooter_locate_bytes((const unsigned char *)image, (long)pn, &ft))
+        eb_die("stage0 header overlay: missing constructor package");
+    dec.allocate = realloc;
+    dec.release = free;
+    if (cxpk_decode(&dec, (const unsigned char *)image + ft.package_offset, ft.package_length))
+        eb_die("stage0 header overlay: invalid constructor package");
+    eb_overlay_inc[0] = '-'; eb_overlay_inc[1] = 'I';
+    if (sy_mkdtemp(out, "stage0-headers-", eb_overlay_inc + 2, sizeof eb_overlay_inc - 2))
+        eb_die("stage0 header overlay: create directory");
+    if (atexit(eb_overlay_cleanup)) eb_die("stage0 header overlay: cleanup registration");
+    for (; *row;) {
+        char *nl = strchr(row, '\n');
+        if (!nl) eb_die("stage0 header overlay: unterminated row");
+        *nl = 0;
+        char *field = row;
+        for (int col = 0; col < 3; col++) {
+            char *tab = strchr(field, '\t');
+            if (!tab || tab == field) eb_die("stage0 header overlay: invalid row");
+            *tab = 0;
+            field = tab + 1;
+        }
+        char path[2048], dst[2048], key[512];
+        int n;
+        if (!*field || strchr(field, '\t') || !eb_overlay_name(row) ||
+            cx_fmt(path, sizeof path, "%s/include/%s", root, row) ||
+            cx_fmt(dst, sizeof dst, "%s/%s", eb_overlay_inc + 2, row) ||
+            (n = snprintf(key + 1, sizeof key - 1, "hdr/%s", row)) >= (int)sizeof key - 1 || n < 0)
+            eb_die("stage0 header overlay: invalid header");
+        if (!strcmp(row, "cx.h") || !strcmp(row, "cx-flat.h") || !strcmp(row, "cx-nested.h")) {
+            fprintf(stderr, "entry-build: stage0 header overlay: protected bootstrap prelude %s\n", row);
+            exit(1);
+        }
+        key[0] = 0;
+        size_t sz;
+        char *bytes = cx_read(path, &sz);
+        if (!bytes || !sz) eb_die("stage0 header overlay: cannot read listed header");
+        CxPackage *p = &dec.package;
+        for (int i = 0; i < p->nr; i++) {
+            const CxPackageResource *r = &p->res[i];
+            const unsigned char *body = p->b + r->data;
+            if (r->n != n + 1 || memcmp(key, p->b + r->name, n + 1) || sz != (size_t)r->rawlen) continue;
+            unsigned char *raw = 0;
+            if (r->codec) {
+                raw = mm_alloc((long)sz);
+                if (!raw || cxcodec_inflate(raw, (unsigned long)sz, body, (unsigned long)r->len))
+                    eb_die("stage0 header overlay: corrupt embedded header");
+                body = raw;
+            }
+            if (!memcmp(bytes, body, sz)) {
+                fprintf(stderr, "entry-build: stale stage0 header overlay: %s equals the embedded header\n", row);
+                exit(1);
+            }
+            mm_free(raw);
+        }
+        char *slash = strrchr(dst, '/');
+        *slash = 0;
+        if (sy_mkdir_all(dst, 0700)) eb_die("stage0 header overlay: create header directory");
+        *slash = '/';
+        int fd = sy_open_new(dst, 0600);
+        if (fd < 0 || sy_write_all(fd, bytes, sz) || sy_close(fd))
+            eb_die("stage0 header overlay: duplicate or unwritable header");
+        free(bytes);
+        row = nl + 1;
+    }
+    cxpl_release(&dec.package, free);
+    free(image); free(rows);
 }
 
 static void eb_copy_tok(char *dst, int cap, const char *s) {
@@ -299,6 +413,7 @@ static int eb_plan_parallel(const char *bound, const char *ctor, int via_sh, con
             if (via_sh) v[n++] = "sh";
             v[n++] = (char *)ctor;
             v[n++] = "-cx-plan";
+            if (eb_overlay_inc[0]) v[n++] = eb_overlay_inc;
             v[n++] = (char *)srcs[next];
             v[n] = 0;
             {
@@ -563,6 +678,7 @@ static int eb_compile(const char *bound, const char *ctor, int via_sh, const cha
     v[n++] = "-b";
     v[n++] = (char *)triple;
     v[n++] = "-funit";
+    if (eb_overlay_inc[0]) v[n++] = eb_overlay_inc;
     v[n++] = "-o";
     v[n++] = (char *)obj;
     v[n++] = (char *)src;
@@ -572,7 +688,7 @@ static int eb_compile(const char *bound, const char *ctor, int via_sh, const cha
 }
 
 /* One parallel compile job: its argv (bound 55 [sh] ctor opt -c -b triple -funit
-   -o obj src), the rr path for its stderr, and where to record dt/sha/bytes. */
+   [-Ioverlay] -o obj src), the rr path for its stderr, and where to record dt/sha/bytes. */
 typedef struct eb_job {
     const char *opt;
     const char *src;
@@ -696,6 +812,7 @@ static void eb_snapshot(const char *root, const char *ctor, char h[65]) {
         char mapping[1600]; eb_join(mapping, sizeof mapping, root, "cxroot.tsv");
         eb_sha(mapping, sha, &bytes); eb_puts(&b, sha);
     }
+    if (eb_overlay_listed()) { eb_sha(eb_overlay_table, sha, &bytes); eb_puts(&b, sha); }
     eb_sha(ctor, sha, &bytes); eb_puts(&b, sha);
     eb_sha(eb_package, sha, &bytes); eb_puts(&b, sha);
     eb_sha(__FILE__, sha, &bytes); eb_puts(&b, sha);
@@ -709,7 +826,7 @@ static void eb_identity(const char *bound, const char *ctor, int via_sh,
                         const char *triple, const char *cwd, const char *key,
                         const char *src, const char *opt, char h[65]) {
     eb_buffer b = {0};
-    eb_puts(&b, "entry-cache-v2-raw-tree\n");
+    eb_puts(&b, "entry-cache-v3-stage0-overlay\n");
     eb_puts(&b, cwd); eb_puts(&b, "\n");
     eb_puts(&b, key); eb_puts(&b, "\n");
     eb_puts(&b, src); eb_puts(&b, "\n");
@@ -793,6 +910,7 @@ static int eb_compile_parallel(eb_job *jobs, int njobs, const char *bound, const
             v[n++] = (char *)triple;
             v[n++] = "-funit";
             v[n++] = (char *)eb_rt_for(jobs[next].key);
+            if (eb_overlay_inc[0]) v[n++] = eb_overlay_inc;
             v[n++] = "-o";
             v[n++] = (char *)jobs[next].obj;
             v[n++] = (char *)jobs[next].src;
@@ -1016,7 +1134,7 @@ static void eb_real(const char *p, char *dst, int cap) {
    path outside every sealed tree). The merged -cx-plan text is a derived
    artifact, never a verdict. It is reused only when the key matches: the key
    binds the whole raw-tree seal (every regular file under ROOT include/src/
-   cx/ext, ROOT/cxroot.tsv, constructor, package and this source by sha), ROOT,
+   cx/ext, ROOT/cxroot.tsv, overlay table, constructor, package and this source by sha), ROOT,
    launcher mode, constructor and package paths, the root list and TMPDIR (the
    plan text names $TMPDIR/ua-cxif-*.h). A plan naming any unit outside the
    sealed trees is never stored or adopted. A missing, truncated or altered
@@ -1025,7 +1143,7 @@ static void eb_plan_key(const char *root, const char *ctor, const char *p3, int 
     eb_buffer b = {0};
     const char *t = sy_env("TMPDIR");
     int i;
-    eb_puts(&b, "eb-plan-memo-v1\n");
+    eb_puts(&b, "eb-plan-memo-v2-stage0-overlay\n");
     eb_puts(&b, root); eb_puts(&b, "\n");
     eb_puts(&b, via_sh ? "sh\n" : "exec\n");
     eb_puts(&b, ctor); eb_puts(&b, "\n");
@@ -1319,7 +1437,9 @@ int main(int argc, char **argv) {
     }
     tpar_wall = eb_ns();
     eb_input_root = root;
+    eb_join(eb_overlay_table, sizeof eb_overlay_table, root, "build/stage0-header-overlay.tsv");
     eb_snapshot(root, ctor, eb_inputs_identity);
+    eb_overlay(root, out, sy_env("UNISA_CONTAINER") ? p3 : ctor);
     ncl = 0;
     {
         const char *roots[128];
