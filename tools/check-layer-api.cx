@@ -187,6 +187,49 @@ static int bumpt(const char *r, const char *pkg, const char *flag) {
     return cx_runv_timeout(v, 40, &last, &lastn);
 }
 
+static int derive_private_index(const char *gx) {
+    char gd[4400], idx[4400], private_idx[4400], evd[4420], evw[4420], evi[4420];
+    char src[4400], bound_src[4400], bound_dst[4400], td[4400], manifest[15000], ap[4400], cwd[4400];
+    size_t bn = 0, an = 0, sn = 0;
+    if (cx_fmt(gd, sizeof gd, "%s/.git", gx) || cx_fmt(idx, sizeof idx, "%s/index", gd) ||
+        cx_fmt(private_idx, sizeof private_idx, "%s/derive-index", gd) ||
+        cx_fmt(evd, sizeof evd, "GIT_DIR=%s", gd) || cx_fmt(evw, sizeof evw, "GIT_WORK_TREE=%s", gx) ||
+        cx_fmt(evi, sizeof evi, "GIT_INDEX_FILE=%s", private_idx) ||
+        cx_fmt(src, sizeof src, "%s/tools/derive.cx", root) ||
+        cx_fmt(bound_src, sizeof bound_src, "%s/tools/bound", root) ||
+        cx_fmt(td, sizeof td, "%s/tools", gx) || cx_fmt(bound_dst, sizeof bound_dst, "%s/bound", td) ||
+        cx_fmt(ap, sizeof ap, "%s/build/layer-api/gx.a.tsv", gx) ||
+        cx_fmt(manifest, sizeof manifest,
+               "layer-api\ttools/layer-api.cx\t%s --check\t%s --bump-pending\tbuild/layer-api/ build/tlib-packages.tsv\tga/*\t2\t20\n", bin, bin) ||
+        sy_cwd(cwd, sizeof cwd) < 0 || sy_mkdir(td, 0755) || gwrite(gx, "derive.tsv", manifest)) return 2;
+    char *helper = 0;
+    size_t hn = 0;
+    char *bv[] = {bound_src, "--helper", 0};
+    int ready = cx_runv_timeout(bv, 15, &helper, &hn) == 0 && helper && hn > 1 && helper[hn - 1] == '\n';
+    if (ready) { helper[hn - 1] = 0; ready = sy_symlink(helper, bound_dst) == 0; }
+    mm_free(helper);
+    if (!ready) return 2;
+    char *before = cx_read(idx, &bn);
+    if (!before) return 2;
+    int rc = cx_write(private_idx, before, bn) ||
+        gwrite(gx, "ga/one.cx", "#pragma cx module one\nint ga_one(int x) { return x + 1; }\nint ga_foreign(void) { return 6; }\n") ||
+        sy_chdir(gx);
+    if (!rc) {
+        char *v[] = {"env", evd, evw, evi, "sh", bin_product, src, "--",
+                     "--write", "--private-index", "--manifest", "derive.tsv", 0};
+        mm_free(last); last = 0; lastn = 0;
+        rc = cx_runv_timeout(v, 30, &last, &lastn);
+        if (sy_chdir(cwd)) rc = 2;
+    }
+    char *after = cx_read(idx, &an), *api = cx_read(ap, &sn);
+    int ok = !rc && api && tx_find(api, (long)sn, "ga_b", 4) >= 0 &&
+        tx_find(api, (long)sn, "ga_foreign", 10) < 0 &&
+        after && bn == an && tx_same(before, (long)bn, after, (long)an);
+    if (!ok && last) sy_eprintf("%s", last);
+    mm_free(before); mm_free(after); mm_free(api);
+    return !ok;
+}
+
 /* Run the documented explicit selection under the devsvc add guard. */
 static int private_bump_check(const char *guard) {
     char gx[4400], ix[4400], repo_env[4500], api[4400], iface[4400], cwd[4400];
@@ -419,7 +462,10 @@ part_bump:
         ck(r5 == 0 && has_field("gx.a", want), "bump-index-only-uses-staged-blob");
         r3 = tool(gx, "--write", "gx.a");
         ck(r3 == 0 && !api_sha("gx.a", sc) && !tx_eqz(sb2, sc), "bump-index-differs-from-worktree-api");
-        if (part == 7) goto done;
+        if (part == 7) {
+            ck(derive_private_index(gx) == 0, "derive-layer-api-uses-private-index");
+            goto done;
+        }
 part_bump_b:
         /* (10) --bump-pending rewrites the table row itself; a breaking change is refused until confirmed */
         {
