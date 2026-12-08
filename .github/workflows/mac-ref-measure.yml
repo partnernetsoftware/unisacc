@@ -22,6 +22,15 @@ on:
         required: true
         default: d1
         type: string
+      baseline_sha:
+        description: Optional full commit SHA for the same-run baseline
+        type: string
+      baseline_tag:
+        description: Private baseline draft tag (required with baseline_sha)
+        type: string
+      baseline_ape_sha256:
+        description: Baseline APE SHA256 (required with baseline_sha)
+        type: string
 
 concurrency:
   group: mac-ref-measure-${{ inputs.ape_sha256 }}-${{ inputs.replica }}
@@ -45,6 +54,9 @@ jobs:
           CAND_SHA: ${{ inputs.candidate_sha }}
           ASSET_TAG: ${{ inputs.asset_tag }}
           APE_SHA: ${{ inputs.ape_sha256 }}
+          BASE_SHA: ${{ inputs.baseline_sha }}
+          BASE_TAG: ${{ inputs.baseline_tag }}
+          BASE_APE_SHA: ${{ inputs.baseline_ape_sha256 }}
         run: |
           set -euo pipefail
           [[ "$CAND_SHA" =~ ^[0-9a-f]{40}$ && "$APE_SHA" =~ ^[0-9a-f]{64}$ ]]
@@ -53,10 +65,19 @@ jobs:
           mkdir candidate
           gh release download "$ASSET_TAG" -p unisacc.com --repo "$GITHUB_REPOSITORY" --dir candidate
           printf '%s  candidate/unisacc.com\n' "$APE_SHA" | sha256sum -c -
+          if [[ -n "$BASE_SHA$BASE_TAG$BASE_APE_SHA" ]]; then
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_APE_SHA" =~ ^[0-9a-f]{64}$ ]]
+            test "$BASE_TAG" = "probe-${BASE_SHA:0:12}"
+            gh release view "$BASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -Fx true
+            mkdir baseline
+            gh release download "$BASE_TAG" -p unisacc.com --repo "$GITHUB_REPOSITORY" --dir baseline
+            printf '%s  baseline/unisacc.com\n' "$BASE_APE_SHA" | sha256sum -c -
+            mv baseline/unisacc.com candidate/baseline.com
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: measurement-ape
-          path: candidate/unisacc.com
+          path: candidate/
           retention-days: 1
           if-no-files-found: error
 
@@ -95,6 +116,7 @@ jobs:
           sh tools/bound 88 sh ./unisacc.com -b osx/x86_64 -o candidate/check-stream-pipe tests/check-stream-pipe.cx
           tar -cf candidate/std-materialized.tar cx/core cx/mem cx/stream cx/sys cx/text ext
           (cd candidate && sha256sum unisacc.com check-stream-pipe std-materialized.tar > SHA256SUMS)
+          if [ -f candidate/baseline.com ]; then (cd candidate && sha256sum baseline.com >> SHA256SUMS); fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: measurement-candidate
@@ -120,6 +142,7 @@ jobs:
         env:
           CAND_SHA: ${{ inputs.candidate_sha }}
           APE_SHA: ${{ inputs.ape_sha256 }}
+          BASE_APE_SHA: ${{ inputs.baseline_ape_sha256 }}
         run: |
           set -euo pipefail
           test "$(uname -sm)" = 'Darwin x86_64'
@@ -128,6 +151,10 @@ jobs:
           (cd "$assets" && shasum -a 256 -c SHA256SUMS)
           printf '%s  %s/unisacc.com\n' "$APE_SHA" "$assets" | shasum -a 256 -c -
           chmod +x "$assets/unisacc.com" "$assets/check-stream-pipe"
+          if [ -n "$BASE_APE_SHA" ]; then
+            printf '%s  %s/baseline.com\n' "$BASE_APE_SHA" "$assets" | shasum -a 256 -c -
+            chmod +x "$assets/baseline.com"
+          fi
           tar -xf "$assets/std-materialized.tar"
           test -f cx/sys/fs.cx
           sh tools/bound --helper
@@ -143,7 +170,7 @@ jobs:
           export APE="$ASSETS/unisacc.com"
           check="$ASSETS/check-stream-pipe"
           wrap="$work/ape-wrap.sh"
-          printf '#!/bin/sh\nexec sh "$APE" "$@" 2>> "$PROD_ERR"\n' > "$wrap"
+          printf '#!/bin/sh\nif [ -n "${APE_HOME:-}" ]; then export HOME="$APE_HOME"; fi\nexec sh "$APE" "$@" 2>> "$PROD_ERR"\n' > "$wrap"
           chmod +x "$wrap"
           sysctl -n machdep.cpu.brand_string > "$dir/runner.log" 2>&1 || uname -sm >> "$dir/runner.log"
           time_flags=(-p)
@@ -161,13 +188,14 @@ jobs:
             else printf 'absent %s\n' "$1"; fi
           }
           ref() {
-            local id="$1" xdg="$2" status=0
+            local id="$1" xdg="$2" home="${3:-}" status=0
             mkdir "$work/cache-$id" "$work/session-$id"
             local ape_dir="$default_ape"
             if [ "$xdg" != inherited ]; then ape_dir="$xdg/unisacc"; fi
             snapshot "$ape_dir" > "$dir/$id.ape-before.log"
             (
               if [ "$xdg" != inherited ]; then export XDG_CACHE_HOME="$xdg"; fi
+              if [ -n "$home" ]; then export APE_HOME="$home"; fi
               export UNISACC_CACHE_DIR="$work/cache-$id" SP_PART=e-ref SP_SESSION="$work/session-$id"
               export UNISA_JOBS=1 UNISACC_TAPE_EXECUTOR_TRACE=1
               export PROD_ERR="$dir/$id.product.log" SP_TRACE="$dir/$id.stages.log"
@@ -183,8 +211,33 @@ jobs:
               grep -Eq '^CHECK_STREAM_PIPE[[:space:]]+failed=0$' "$dir/$id.check.log"
               grep -Fx STREAM_PIPE "$dir/$id.check.log"
               grep -Fx "TAPE_EXECUTOR name=asm target=$expected_target" "$dir/$id.product.log"
+            elif [ -n "$home" ]; then
+              return "$status"
             fi
           }
+          paired() {
+            local label="$1" binary="$2" root="$work/$1" cold_s cold_cs
+            mkdir -p "$root/install-home" "$root/install-xdg" "$root/ref-home" "$root/ref-xdg"
+            export APE="$binary"
+            HOME="$root/install-home" XDG_CACHE_HOME="$root/install-xdg" \
+              UNISACC_CACHE_DIR="$root/install-product" timed sh tools/bound 15 sh "$APE" --version \
+              > "$dir/$label.install.stdout.log" 2> "$dir/$label.install.wall.log"
+            IFS=. read -r cold_s cold_cs <<< "$(grep '^real ' "$dir/$label.install.wall.log" | cut -d' ' -f2)"
+            [[ "$cold_s" =~ ^[0-9]+$ && "$cold_cs" =~ ^[0-9][0-9]$ ]]
+            printf 'MEASURE_INSTALL arm=%s cold_install_ms=%s\n' "$label" "$((10#$cold_s * 1000 + 10#$cold_cs * 10))"
+            ref "$label-first" "$root/ref-xdg" "$root/ref-home"
+            ref "$label-installed" "$root/ref-xdg" "$root/ref-home"
+            grep -E 'stage=layout\.(package-image|package-decode|tape-first-load-call|tape-continue)' \
+              "$dir/$label-first.product.log" "$dir/$label-installed.product.log"
+          }
+          if [ -f "$ASSETS/baseline.com" ]; then
+            paired baseline "$ASSETS/baseline.com"
+            paired candidate "$ASSETS/unisacc.com"
+            for sample in first installed; do
+              grep -E 'stage=layout\.package-image[[:space:]]+rc=0' "$dir/candidate-$sample.product.log"
+            done
+            exit 0
+          fi
           # Keep baseline first: no candidate launch or check warm-up on this host.
           ref base1 inherited
           ref base2 inherited
@@ -205,6 +258,7 @@ jobs:
             grep '^real ' "$dir/$id.trace.log"
           done
       - name: Time first and repeat execution of both extracted Mach-O files
+        if: inputs.baseline_sha == ''
         timeout-minutes: 2
         env:
           ASSETS: /tmp/mac-ref-measure-assets
