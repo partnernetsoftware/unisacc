@@ -1,0 +1,116 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/check-privtree.cx -- F1-F6 fixtures for tools/privtree.cx and devsvc tree. */
+
+static int failed = 0;
+static void ck(int ok, const char *name) {
+    if (ok) printf("PASS\tcheck-privtree.%s\n", name);
+    else { printf("FAIL\tcheck-privtree.%s\n", name); failed++; }
+}
+
+static int run_sh(const char *cmd, char *out, size_t cap, int secs) {
+    char *av[4];
+    av[0] = (char *)"sh"; av[1] = (char *)"-c"; av[2] = (char *)cmd; av[3] = 0;
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, secs, &o, &n);
+    if (out && cap > 0) {
+        size_t m = n < cap - 1 ? n : cap - 1;
+        if (m > 0 && o) mm_copy(out, (long)cap, o, (long)m);
+        out[m] = 0;
+    }
+    if (o) free(o);
+    return rc;
+}
+
+int main(void) {
+    char dir[256], bin[300], repo[300], ov[300], cmd[2048], out[8192];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-privtree-%d-%ld", (int)getpid(), sy_wall_s())) return 2;
+    cx_rmtree(dir);
+    if (sy_mkdir(dir, 0755)) return 2;
+    if (cx_fmt(bin, sizeof bin, "%s/privtree-bin", dir) ||
+        cx_fmt(repo, sizeof repo, "%s/src-repo", dir) ||
+        cx_fmt(ov, sizeof ov, "%s/overlay", dir)) return 2;
+
+    /* Compile tools/privtree.cx once into bin */
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com -o '%s' tools/privtree.cx 2>&1", bin)) return 2;
+    if (run_sh(cmd, out, sizeof out, 45) != 0) {
+        printf("FAIL\tcheck-privtree.compile\n%s\n", out);
+        cx_rmtree(dir);
+        return 1;
+    }
+
+    /* Create a tiny isolated source git repo */
+    if (cx_fmt(cmd, sizeof cmd,
+        "mkdir -p '%s' && git -C '%s' init -q && "
+        "printf 'hello\\n' > '%s/a.txt' && "
+        "git -C '%s' add a.txt && "
+        "GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t git -C '%s' commit -q -m init",
+        repo, repo, repo, repo, repo)) return 2;
+    if (run_sh(cmd, out, sizeof out, 20) != 0) { cx_rmtree(dir); return 2; }
+
+    /* F1: make + check + alternates valid + source repo clean */
+    char t1[300];
+    if (cx_fmt(t1, sizeof t1, "%s/t1", dir)) return 2;
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch f1-br --out '%s' --ttl-s 100 2>&1", bin, repo, t1)) return 2;
+    int rc = run_sh(cmd, out, sizeof out, 25);
+    ck(rc == 0 && strstr(out, "PRIVTREE_MAKE\t") && strstr(out, "branch=f1-br\t"), "f1-make");
+    if (cx_fmt(cmd, sizeof cmd, "'%s' check --out '%s' 2>&1", bin, t1)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 0 && strstr(out, "PRIVTREE_CHECK\tstatus=PASS\t"), "f1-check-pass");
+
+    /* F2: make --overlay produces private commit with overlay content; source repo untouched */
+    char t2[300], ovf[320], w2f[320];
+    if (cx_fmt(t2, sizeof t2, "%s/t2", dir) || cx_fmt(ovf, sizeof ovf, "%s/a.txt", ov) || cx_fmt(w2f, sizeof w2f, "%s/work/a.txt", t2)) return 2;
+    sy_mkdir(ov, 0755);
+    cx_write(ovf, "patched-overlay\n", 16);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch f2-br --out '%s' --overlay '%s' --paths a.txt --ttl-s 100 2>&1", bin, repo, t2, ov)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 25);
+    size_t wn = 0; char *wb = cx_read(w2f, &wn);
+    int ov_ok = (rc == 0 && wb && wn >= 15 && !strncmp(wb, "patched-overlay", 15));
+    if (wb) free(wb);
+    if (cx_fmt(cmd, sizeof cmd, "git -C '%s' status --porcelain", repo)) return 2;
+    char st[256]; run_sh(cmd, st, sizeof st, 10);
+    ck(ov_ok && st[0] == 0, "f2-overlay-isolated-from-source");
+
+    /* F3: check fails when alternates is deleted */
+    char alt1[340];
+    if (cx_fmt(alt1, sizeof alt1, "%s/gitdir/objects/info/alternates", t1)) return 2;
+    unlink(alt1);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' check --out '%s' 2>&1", bin, t1)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 1 && strstr(out, "PRIVTREE_CHECK\tstatus=FAIL\t"), "f3-broken-alternates-fail");
+
+    /* F4: refuse non-tmp --out path */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch f4 --out /var/privtree-bad 2>&1", bin, repo)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 2 && strstr(out, "REFUSE privtree:"), "f4-refuse-non-tmp-out");
+
+    /* F5: gc removes expired privtree, keeps fresh one, never touches non-privtree dir */
+    char gcroot[300], expd[320], keepd[320], plain[320];
+    if (cx_fmt(gcroot, sizeof gcroot, "%s/gc", dir) ||
+        cx_fmt(expd, sizeof expd, "%s/gc/exp", dir) ||
+        cx_fmt(keepd, sizeof keepd, "%s/gc/keep", dir) ||
+        cx_fmt(plain, sizeof plain, "%s/gc/plain", dir)) return 2;
+    sy_mkdir(gcroot, 0755); sy_mkdir(plain, 0755);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch g1 --out '%s' --ttl-s 10 2>&1", bin, repo, expd)) return 2;
+    run_sh(cmd, out, sizeof out, 20);
+    if (cx_fmt(cmd, sizeof cmd, "'%s' make --repo '%s' --rev HEAD --branch g2 --out '%s' --ttl-s 99999 2>&1", bin, repo, keepd)) return 2;
+    run_sh(cmd, out, sizeof out, 20);
+    long future = sy_wall_s() + 500;
+    if (cx_fmt(cmd, sizeof cmd, "'%s' gc --root '%s' --now %ld 2>&1", bin, gcroot, future)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 15);
+    ck(rc == 0 && strstr(out, "removed=1\tkept=1\tskipped=1") && sy_exists(expd) != 1 && sy_exists(keepd) == 1 && sy_exists(plain) == 1, "f5-gc-ttl-and-safety");
+
+    /* F6: devsvc --dev tree check routes to tools/privtree.cx */
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/devsvc-core.cx -- tree check --out '%s' 2>&1", t2)) return 2;
+    rc = run_sh(cmd, out, sizeof out, 35);
+    ck(rc == 0 && strstr(out, "PRIVTREE_CHECK\tstatus=PASS\t"), "f6-devsvc-tree-route");
+
+    cx_rmtree(dir);
+    printf("check-privtree failed=%d\n", failed);
+    if (!failed) printf("CHECK_PRIVTREE\n");
+    return failed ? 1 : 0;
+}
