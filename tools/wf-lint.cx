@@ -1,0 +1,201 @@
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/wf-lint.cx -- static lint for .github/workflows/*.yml (report-only by default).
+ *   wf-lint [--strict] FILE_OR_DIR...
+ * Rules:
+ *   R1 job-unbounded / macos-gnu-timeout : every job has timeout-minutes; macOS jobs must not call GNU timeout
+ *   R2 checkout-persist-creds            : actions/checkout must set persist-credentials: false
+ *   R3 dispatch-input-undeclared/unused  : workflow_dispatch inputs declared <-> referenced consistency
+ *   R4 asset-pattern-suspect             : gh release download -p must not use #label syntax
+ *   R5 unknown-runner-label              : runs-on must be a known GitHub runner label or expression
+ * Check: tools/check-wf-lint.cx. */
+
+static int g_findings = 0;
+static int g_files = 0;
+
+static void emit(const char *file, const char *rule, int line, const char *detail) {
+    g_findings++;
+    printf("WF_LINT_FINDING\tfile=%s\trule=%s\tline=%d\tdetail=%s\n", file, rule, line, detail);
+}
+
+static int indent_of(const char *s, int len) {
+    int i = 0;
+    while (i < len && s[i] == ' ') i++;
+    return i;
+}
+
+static int is_ident(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+static int known_runner(const char *r) {
+    if (!r || !r[0]) return 1;
+    if (strstr(r, "${{")) return 1;
+    static const char *ok[] = {
+        "ubuntu-latest", "ubuntu-24.04", "ubuntu-24.04-arm", "ubuntu-22.04",
+        "macos-latest", "macos-15", "macos-15-intel", "macos-14", "macos-13",
+        "windows-latest", "windows-2022", "windows-2025", "windows-11-arm", 0
+    };
+    for (int i = 0; ok[i]; i++) if (!strcmp(r, ok[i])) return 1;
+    return 0;
+}
+
+static void lint_file(const char *path) {
+    size_t n = 0;
+    char *b = cx_read(path, &n);
+    if (!b) return;
+    g_files++;
+
+    char decl[64][64]; int ndecl = 0;
+    char used[64][64]; int nused = 0;
+    int in_wd = 0, in_wd_inputs = 0, wd_inp_ind = -1;
+    int in_jobs = 0;
+    char cur_job[64]; cur_job[0] = 0;
+    int cur_job_line = 0, cur_job_has_to = 0, cur_job_macos = 0;
+    int pending_checkout_line = 0, checkout_has_persist = 0, checkout_ind = 0;
+
+    int lno = 0;
+    size_t i = 0;
+    while (i < n) {
+        size_t s = i;
+        while (i < n && b[i] != '\n') i++;
+        int len = (int)(i - s);
+        if (len > 0 && b[s + len - 1] == '\r') len--;
+        lno++;
+        const char *ln = b + s;
+        int ind = indent_of(ln, len);
+        const char *t = ln + ind;
+        int tlen = len - ind;
+
+        if (tlen > 0 && t[0] != '#') {
+            /* Track workflow_dispatch -> inputs */
+            if (ind == 0) {
+                if (tlen >= 5 && !strncmp(t, "jobs:", 5)) { in_jobs = 1; in_wd = 0; in_wd_inputs = 0; }
+                else if (tlen >= 3 && !strncmp(t, "on:", 3)) { in_jobs = 0; }
+                else { in_jobs = 0; in_wd = 0; in_wd_inputs = 0; }
+            }
+            if (!in_jobs) {
+                if (tlen >= 18 && !strncmp(t, "workflow_dispatch:", 18)) { in_wd = 1; in_wd_inputs = 0; wd_inp_ind = -1; }
+                else if (in_wd && tlen >= 7 && !strncmp(t, "inputs:", 7)) { in_wd_inputs = 1; wd_inp_ind = -1; }
+                else if (in_wd_inputs) {
+                    if (ind <= 2) { in_wd_inputs = 0; }
+                    else {
+                        if (wd_inp_ind < 0) wd_inp_ind = ind;
+                        if (ind == wd_inp_ind) {
+                            const char *col = memchr(t, ':', (size_t)tlen);
+                            if (col && col > t && ndecl < 64) {
+                                size_t kl = (size_t)(col - t);
+                                if (kl < 63) { mm_copy(decl[ndecl], 64, t, (long)kl); decl[ndecl][kl] = 0; ndecl++; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* Track jobs */
+            if (in_jobs && ind == 2) {
+                if (cur_job[0] && !cur_job_has_to) emit(path, "job-unbounded", cur_job_line, cur_job);
+                if (pending_checkout_line && !checkout_has_persist) emit(path, "checkout-persist-creds", pending_checkout_line, "missing persist-credentials: false");
+                pending_checkout_line = 0; checkout_has_persist = 0;
+                const char *col = memchr(t, ':', (size_t)tlen);
+                if (col && col > t) {
+                    size_t jl = (size_t)(col - t); if (jl > 63) jl = 63;
+                    mm_copy(cur_job, 64, t, (long)jl); cur_job[jl] = 0;
+                    cur_job_line = lno; cur_job_has_to = 0; cur_job_macos = 0;
+                }
+            }
+            if (in_jobs && ind >= 4) {
+                if (tlen >= 16 && !strncmp(t, "timeout-minutes:", 16)) cur_job_has_to = 1;
+                if (tlen >= 8 && !strncmp(t, "runs-on:", 8)) {
+                    const char *v = t + 8; int vl = tlen - 8;
+                    while (vl > 0 && (*v == ' ' || *v == '"' || *v == '\'')) { v++; vl--; }
+                    while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '"' || v[vl - 1] == '\'')) vl--;
+                    char rbuf[128]; if (vl > 127) vl = 127;
+                    if (vl > 0) mm_copy(rbuf, 128, v, vl); rbuf[vl] = 0;
+                    if (strstr(rbuf, "macos")) cur_job_macos = 1;
+                    if (!known_runner(rbuf)) emit(path, "unknown-runner-label", lno, rbuf);
+                }
+                /* Checkout persist-credentials check */
+                if (pending_checkout_line && ind <= checkout_ind && (t[0] == '-' || !strncmp(t, "name:", 5) || !strncmp(t, "run:", 4))) {
+                    if (!checkout_has_persist) emit(path, "checkout-persist-creds", pending_checkout_line, "missing persist-credentials: false");
+                    pending_checkout_line = 0; checkout_has_persist = 0;
+                }
+                if (strstr(t, "actions/checkout@") && (int)(strstr(t, "actions/checkout@") - t) < tlen) {
+                    if (pending_checkout_line && !checkout_has_persist) emit(path, "checkout-persist-creds", pending_checkout_line, "missing persist-credentials: false");
+                    pending_checkout_line = lno; checkout_has_persist = 0; checkout_ind = ind;
+                }
+                if (pending_checkout_line && tlen >= 20 && !strncmp(t, "persist-credentials:", 20)) {
+                    if (strstr(t, "false") && (int)(strstr(t, "false") - t) < tlen) checkout_has_persist = 1;
+                }
+                /* macOS GNU timeout check */
+                if (cur_job_macos) {
+                    char tmp[512]; int cl = tlen < 511 ? tlen : 511;
+                    mm_copy(tmp, 512, t, cl); tmp[cl] = 0;
+                    const char *hit = strstr(tmp, "timeout ");
+                    if (hit && (hit == tmp || !is_ident(hit[-1])) && hit[8] >= '0' && hit[8] <= '9') {
+                        emit(path, "macos-gnu-timeout", lno, "GNU timeout used on macOS runner");
+                    }
+                }
+                /* gh release download -p #label suspect */
+                {
+                    char tmp[512]; int cl = tlen < 511 ? tlen : 511;
+                    mm_copy(tmp, 512, t, cl); tmp[cl] = 0;
+                    if (strstr(tmp, "gh release download") && strstr(tmp, "#")) {
+                        emit(path, "asset-pattern-suspect", lno, "gh release download contains # label syntax");
+                    }
+                }
+            }
+
+            /* Scan inputs.<name> references on any line */
+            {
+                char tmp[1024]; int cl = tlen < 1023 ? tlen : 1023;
+                mm_copy(tmp, 1024, t, cl); tmp[cl] = 0;
+                const char *q = tmp;
+                while ((q = strstr(q, "inputs.")) != 0) {
+                    q += 7;
+                    char nm[64]; int k = 0;
+                    while (is_ident(*q) && k < 63) nm[k++] = *q++;
+                    nm[k] = 0;
+                    if (nm[0]) {
+                        int dup = 0;
+                        for (int u = 0; u < nused; u++) if (!strcmp(used[u], nm)) { dup = 1; break; }
+                        if (!dup && nused < 64) { tx_copy(used[nused], 64, nm, strlen(nm)); nused++; }
+                    }
+                }
+            }
+        }
+        if (i < n && b[i] == '\n') i++;
+    }
+    if (cur_job[0] && !cur_job_has_to) emit(path, "job-unbounded", cur_job_line, cur_job);
+    if (pending_checkout_line && !checkout_has_persist) emit(path, "checkout-persist-creds", pending_checkout_line, "missing persist-credentials: false");
+
+    /* Check declared vs used dispatch inputs */
+    if (ndecl > 0) {
+        for (int u = 0; u < nused; u++) {
+            int ok = 0;
+            for (int d = 0; d < ndecl; d++) if (!strcmp(decl[d], used[u])) { ok = 1; break; }
+            if (!ok) emit(path, "dispatch-input-undeclared", 0, used[u]);
+        }
+        for (int d = 0; d < ndecl; d++) {
+            int ok = 0;
+            for (int u = 0; u < nused; u++) if (!strcmp(decl[d], used[u])) { ok = 1; break; }
+            if (!ok) emit(path, "dispatch-input-unused", 0, decl[d]);
+        }
+    }
+    free(b);
+}
+
+int main(int argc, char **argv) {
+    int strict = 0, first = 1;
+    if (argc >= 2 && !strcmp(argv[1], "--strict")) { strict = 1; first = 2; }
+    if (first >= argc) {
+        fprintf(stderr, "usage: wf-lint [--strict] FILE...\n");
+        return 2;
+    }
+    for (int i = first; i < argc; i++) lint_file(argv[i]);
+    const char *verdict = strict ? (g_findings ? "FAIL" : "PASS") : "REPORT";
+    printf("WF_LINT_SUMMARY\tfiles=%d\tfindings=%d\tmode=%s\tverdict=%s\n",
+        g_files, g_findings, strict ? "strict" : "report-only", verdict);
+    return (strict && g_findings) ? 1 : 0;
+}

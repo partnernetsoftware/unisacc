@@ -1,0 +1,110 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use sys.time
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/check-wf-lint.cx -- red/green fixtures for tools/wf-lint.cx (based on real CI reds). */
+
+static int failed = 0;
+static void ck(int ok, const char *name) {
+    if (ok) printf("PASS\tcheck-wf-lint.%s\n", name);
+    else { printf("FAIL\tcheck-wf-lint.%s\n", name); failed++; }
+}
+
+static int wfl_exec(const char *cmd, char *out, size_t cap) {
+    char *av[4] = {(char *)"sh", (char *)"-c", (char *)cmd, 0};
+    char *o = 0; size_t n = 0;
+    int rc = cx_runv_timeout(av, 45, &o, &n);
+    if (out && cap > 0) {
+        size_t m = (n < cap - 1) ? n : (cap - 1);
+        if (m && o) mm_copy(out, (long)cap, o, (long)m);
+        out[m] = 0;
+    }
+    free(o);
+    return rc;
+}
+
+int main(void) {
+    char dir[256], bin[300], f[320], cmd[1024], out[8192];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-wf-lint-%d-%ld", (int)getpid(), sy_wall_s())) return 2;
+    cx_rmtree(dir);
+    if (sy_mkdir(dir, 0755)) return 2;
+    if (cx_fmt(bin, sizeof bin, "%s/wf-lint-bin", dir)) return 2;
+
+    if (cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com -o '%s' tools/wf-lint.cx 2>&1", bin)) return 2;
+    if (wfl_exec(cmd, out, sizeof out) != 0) {
+        printf("FAIL\tcheck-wf-lint.compile\n%s\n", out);
+        cx_rmtree(dir);
+        return 1;
+    }
+
+    /* (1) Clean workflow -> --strict rc=0 verdict=PASS */
+    const char *good =
+        "name: good\n"
+        "on:\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      rev:\n"
+        "        required: true\n"
+        "jobs:\n"
+        "  test:\n"
+        "    runs-on: macos-15-intel\n"
+        "    timeout-minutes: 15\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "        with:\n"
+        "          ref: ${{ inputs.rev }}\n"
+        "          persist-credentials: false\n"
+        "      - run: echo ok\n";
+    if (cx_fmt(f, sizeof f, "%s/good.yml", dir)) return 2;
+    cx_write(f, good, strlen(good));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --strict '%s' 2>&1", bin, f)) return 2;
+    int rc = wfl_exec(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "findings=0\tmode=strict\tverdict=PASS"), "clean-workflow-strict-pass");
+
+    /* (2) Real red: macOS Intel runner using GNU timeout + unbounded job + missing persist-credentials */
+    const char *bad_mac =
+        "name: bad-mac\n"
+        "on: workflow_dispatch\n"
+        "jobs:\n"
+        "  intel:\n"
+        "    runs-on: macos-15-intel\n"
+        "    steps:\n"
+        "      - uses: actions/checkout@v4\n"
+        "      - run: timeout 55 ./unisacc.com\n";
+    if (cx_fmt(f, sizeof f, "%s/bad-mac.yml", dir)) return 2;
+    cx_write(f, bad_mac, strlen(bad_mac));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --strict '%s' 2>&1", bin, f)) return 2;
+    rc = wfl_exec(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "rule=macos-gnu-timeout") && strstr(out, "rule=job-unbounded") && strstr(out, "rule=checkout-persist-creds"), "real-red-macos-timeout-unbounded-creds");
+
+    /* (3) Real red: S0 asset #label pattern + undeclared/unused dispatch inputs + unknown runner */
+    const char *bad_s0 =
+        "name: bad-s0\n"
+        "on:\n"
+        "  workflow_dispatch:\n"
+        "    inputs:\n"
+        "      unused_in:\n"
+        "        required: false\n"
+        "jobs:\n"
+        "  dl:\n"
+        "    runs-on: mystery-runner-99\n"
+        "    timeout-minutes: 10\n"
+        "    steps:\n"
+        "      - run: gh release download v0.2.18 -p 'unisacc.com#label' ${{ inputs.ghost_in }}\n";
+    if (cx_fmt(f, sizeof f, "%s/bad-s0.yml", dir)) return 2;
+    cx_write(f, bad_s0, strlen(bad_s0));
+    if (cx_fmt(cmd, sizeof cmd, "'%s' --strict '%s' 2>&1", bin, f)) return 2;
+    rc = wfl_exec(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "rule=asset-pattern-suspect") && strstr(out, "rule=dispatch-input-undeclared") && strstr(out, "rule=dispatch-input-unused") && strstr(out, "rule=unknown-runner-label"), "real-red-s0-asset-inputs-runner");
+
+    /* (4) Report-only default mode exits 0 with verdict=REPORT even when findings > 0 */
+    if (cx_fmt(cmd, sizeof cmd, "'%s' '%s' 2>&1", bin, f)) return 2;
+    rc = wfl_exec(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "mode=report-only\tverdict=REPORT"), "report-only-exits-0");
+
+    cx_rmtree(dir);
+    printf("check-wf-lint failed=%d\n", failed);
+    if (!failed) printf("CHECK_WF_LINT\n");
+    return failed ? 1 : 0;
+}
