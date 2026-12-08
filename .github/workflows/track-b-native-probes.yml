@@ -11,6 +11,10 @@ on:
         description: Optional S0 private draft release tag containing candidate unisacc.com for targeted probes
         required: false
         default: ''
+      s0_msys2_repro_tag:
+        description: Optional S0 draft tag to run bounded 3-variant MSYS2 Git Bash hang repro on windows-2025
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -841,3 +845,74 @@ jobs:
           WARM_MS=$((t3 - t2))
           echo "$(ts) S0_ARM_WARM_DONE warm_ms=$WARM_MS"
           echo "$(ts) S0_ARM_STREAM_PIPE cold_ms=$COLD_MS warm_ms=$WARM_MS cache_dir=$CACHE_DIR"
+
+  s0-win-msys2-repro:
+    if: ${{ inputs.s0_msys2_repro_tag != '' }}
+    runs-on: windows-2025
+    timeout-minutes: 12
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download S0 candidate APE from private draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.s0_msys2_repro_tag }}
+        run: |
+          set -eu
+          . ./tools/repo-identity.sh
+          gh release download "$TAG" -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+          echo "S0_MSYS2_APE_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run 3-variant MSYS2 Git Bash hang repro (180s cap each, 60s proc-tree snapshot)
+        shell: bash
+        run: |
+          set -u
+          ts() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+          dump_tree() {
+            local tag="$1"
+            echo "$(ts) === PROC_TREE $tag ==="
+            pwsh -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -match 'unisacc|cmd|bash|sh|conhost|OpenConsole' } | Select-Object ProcessId,ParentProcessId,Name,CommandLine | Format-Table -Wrap -AutoSize | Out-String -Width 400" || true
+          }
+          run_variant() {
+            local name="$1"
+            local mode="$2"
+            local outf="${TMPDIR:-/tmp}/msys2-${name}.out"
+            rm -f "$outf"
+            local t0=$(date +%s)
+            echo "$(ts) VARIANT_START name=$name mode=$mode"
+            (
+              sleep 60
+              dump_tree "${name}_at_60s"
+            ) &
+            local mon=$!
+            local rc=0
+            if [ "$mode" = "redir" ]; then
+              timeout 180 ./unisacc.com tools/v01x-measure-probe.cx -- --target win-x86_64 --unisacc unisacc.com > "$outf" || rc=$?
+            elif [ "$mode" = "devnull" ]; then
+              timeout 180 ./unisacc.com tools/v01x-measure-probe.cx -- --target win-x86_64 --unisacc unisacc.com < /dev/null > "$outf" || rc=$?
+            else
+              timeout 180 ./unisacc.com tools/v01x-measure-probe.cx -- --target win-x86_64 --unisacc unisacc.com || rc=$?
+            fi
+            kill "$mon" 2>/dev/null || true
+            wait "$mon" 2>/dev/null || true
+            local t1=$(date +%s)
+            echo "$(ts) VARIANT_DONE name=$name rc=$rc elapsed_s=$((t1 - t0))"
+            if [ -f "$outf" ]; then
+              echo "--- $name stdout tail ---"
+              tail -n 10 "$outf"
+            fi
+          }
+          run_variant "A_stdout_redir" "redir"
+          run_variant "B_stdin_devnull_stdout_redir" "devnull"
+          run_variant "C_no_stdout_redir" "noredir"
