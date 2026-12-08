@@ -178,6 +178,43 @@ static int cpd_r1b_prep(const char *cwd, const char *rep, char *out) {
     return ckk_sh("check-precommit-derive", wcmd, out, CPD_OUT) == 0;
 }
 
+/* Populate the live facts check from the artifact's generator-stamped input list. */
+static void cpd_lane_facts(const char *repo, const char *fixture) {
+    const char *table = "exec/facts/pp-autoinc-gen.tsv";
+    char src[CPD_PW], dst[CPD_PW];
+    size_t len = 0;
+    if (cx_fmt(src, sizeof src, "%s/%s", repo, table) ||
+        cx_fmt(dst, sizeof dst, "%s/hook-tree/%s", fixture, table)) cpd_abort("lane-facts-path");
+    char *body = (char *)cx_read(src, &len);
+    if (!body || cx_write(dst, body, len)) cpd_abort("lane-facts-table");
+    long at = tx_chr(body, (long)len, '\n');
+    if (at < 0) cpd_abort("lane-facts-header");
+    for (at++; tx_prefix(body + at, (long)len - at, "# input ", 8);) {
+        const char *rel = body + at + 8;
+        long e = tx_chr(rel, (long)len - at - 8, '\n');
+        long width = e < 0 ? -1 : tx_chr(rel, e, ' ');
+        if (width <= 0 || !tx_prefix(rel + width, e - width, " sha256:", 8) ||
+            cx_fmt(src, sizeof src, "%s/%.*s", repo, (int)width, rel) ||
+            cx_fmt(dst, sizeof dst, "%s/hook-tree/%.*s", fixture, (int)width, rel)) cpd_abort("lane-facts-input-path");
+        char *sep = strrchr(dst, '/');
+        *sep = 0;
+        if (sy_mkdir_all(dst, 0700)) cpd_abort("lane-facts-input-dir");
+        *sep = '/';
+        size_t n = 0;
+        char *input = (char *)cx_read(src, &n);
+        if (!input || cx_write(dst, input, n)) cpd_abort("lane-facts-input");
+        mm_free(input);
+        at += e + 9;
+    }
+    mm_free(body);
+    /* pp-autoinc-gen runs its libneed seed under the repository watchdog. */
+    const char *support[] = {"tools/bound", "tools/bound.c"};
+    for (int i = 0; i < 2; i++)
+        if (cx_fmt(src, sizeof src, "%s/%s", repo, support[i]) ||
+            cx_fmt(dst, sizeof dst, "%s/hook-tree/%s", fixture, support[i]) ||
+            sy_symlink(src, dst)) cpd_abort("lane-facts-watchdog");
+}
+
 static int cpd_run_r1b(void) {
     long t0 = sy_now_ms();
     char out[CPD_OUT], cwd[CPD_PW], tmp[CPD_PW], r1[CPD_PW], r2[CPD_PW], r3[CPD_PW], r4[CPD_PW], cmd[4096];
@@ -596,9 +633,17 @@ static int cpd_lane_deferral(const char *entry, int version_anchor, int helper_c
     if (out[0]) fputs(out, stdout);
     ck(rc != 0 && ckk_has(out, CPD_OUT, "BLOCKED derived-table-drift name=lane-map") &&
        !ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED"), "integrator-manifest-still-refuses-drift");
+    cpd_lane_facts(cwd, tmp);
     if (cx_fmt(cmd, sizeof cmd, "cd '%s' && git reset -q && git switch -qc w/alice-genall && printf 'fixture\\n' > exec/facts/lane-genall.tsv && git add exec/facts/lane-genall.tsv && git commit -m genall 2>&1", tmp)) cpd_abort("lane-genall");
     rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
     if (out[0]) fputs(out, stdout);
+    if (rc != 0) {
+        if (cx_fmt(cmd, sizeof cmd, "cd '%s/hook-tree' && sh ./unisacc.com tools/facts-gen.cx -- --check . pp-autoinc-gen 2>&1", tmp))
+            cpd_abort("lane-facts-diagnose");
+        char diagnostics[CPD_OUT];
+        (void)ckk_sh("check-precommit-derive", cmd, diagnostics, sizeof diagnostics);
+        fputs(diagnostics, stdout);
+    }
     ck(rc == 0 && ckk_has(out, CPD_OUT, "PRECOMMIT_DEFERRED\tgate=genall\treason=integrator-derived") &&
        !ckk_has(out, CPD_OUT, "GEN_CHECK\tfixture"), "lane-genall-dispatched-at-integration");
     if (helper_coverage) cpd_family_control(tmp, out);
