@@ -70,13 +70,62 @@ jobs:
           if [ "$got" != "$APE_SHA" ]; then echo "PROBE_INPUT_REFUSE reason=ape-sha256-mismatch got=$got want=$APE_SHA"; exit 2; fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: probe-candidate-${{ inputs.replica }}
+          name: probe-ape-${{ inputs.replica }}
           path: candidate/unisacc.com
           retention-days: 1
           if-no-files-found: error
 
-  mac-ref-probe:
+  # The candidate tree carries no materialized std (cx/sys etc. come from cx-pkgs), so the macOS job
+  # cannot compile the check itself (run 48144099204: silent rc=1). As in candidate-native.yml, a
+  # read-only Linux job materializes std, cross-compiles the check for osx/x86_64 with the candidate
+  # and ships it with a std tar. The candidate never runs in a job that holds a write token.
+  build:
     needs: fetch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        timeout-minutes: 2
+        with:
+          ref: ${{ inputs.candidate_sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        timeout-minutes: 2
+        with:
+          name: probe-ape-${{ inputs.replica }}
+          path: candidate
+      - name: Place the pinned launcher
+        timeout-minutes: 1
+        env:
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          got=$(sha256sum candidate/unisacc.com | cut -d' ' -f1)
+          if [ "$got" != "$APE_SHA" ]; then echo "PROBE_INPUT_REFUSE reason=ape-sha256-mismatch got=$got want=$APE_SHA"; exit 2; fi
+          cp candidate/unisacc.com ./unisacc.com
+          chmod +x ./unisacc.com
+      - uses: ./.github/actions/std-materialize
+        timeout-minutes: 3
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          require: 'true'
+      - name: Cross-compile check-stream-pipe for osx/x86_64 and pack std
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          timeout 120 sh ./unisacc.com -b osx/x86_64 -o candidate/check-stream-pipe tests/check-stream-pipe.cx
+          tar -cf candidate/std-materialized.tar cx/core cx/mem cx/stream cx/sys cx/text ext
+          sha256sum candidate/unisacc.com candidate/check-stream-pipe candidate/std-materialized.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-candidate-${{ inputs.replica }}
+          path: candidate/
+          retention-days: 1
+          if-no-files-found: error
+
+  mac-ref-probe:
+    needs: build
     runs-on: macos-15-intel
     timeout-minutes: 6
     steps:
@@ -131,7 +180,7 @@ jobs:
           name: probe-candidate-${{ inputs.replica }}
           path: /tmp/mac-probe-assets
 
-      - name: Verify unisacc.com and prebuild check-stream-pipe
+      - name: Verify unisacc.com, unpack std, take the prebuilt check-stream-pipe
         timeout-minutes: 2
         env:
           APE_SHA: ${{ inputs.ape_sha256 }}
@@ -139,7 +188,8 @@ jobs:
           set -euo pipefail
           printf "%s  %s\n" "$APE_SHA" "/tmp/mac-probe-assets/unisacc.com" | shasum -a 256 -c -
           chmod +x /tmp/mac-probe-assets/unisacc.com
-          sh /tmp/mac-probe-assets/unisacc.com -o /tmp/mac-probe-assets/check-stream-pipe tests/check-stream-pipe.cx
+          tar -xf /tmp/mac-probe-assets/std-materialized.tar
+          test -f cx/sys/fs.cx || { echo "PROBE_INPUT_REFUSE reason=std-not-materialized"; exit 2; }
           chmod +x /tmp/mac-probe-assets/check-stream-pipe
           shasum -a 256 /tmp/mac-probe-assets/check-stream-pipe
 
