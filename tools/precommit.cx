@@ -3794,6 +3794,7 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
             return 0;
         }
         if (!dout || tx_find(dout, don, "DERIVE_SUMMARY\t", 15) < 0) {
+            /* An incomplete derive stream has no generator verdict to report. */
             char dtl[640], rcmd[640];
             (void)cx_fmt(dtl, sizeof dtl, "only=%s (tools/derive.cx did not run)", only);
             (void)cx_fmt(rcmd, sizeof rcmd, "sh ./unisacc.com tools/derive.cx -- --check --only %s", only);
@@ -3803,6 +3804,13 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
             if (adz) mm_free(adz);
             mm_free(allz);
             return blocked;
+        }
+        if (pc_preview_ledgers) for (long at = 0; at < don;) {
+            const char *p = dout + at;
+            long len = tx_chr(p, don - at, '\n');
+            if (len < 0) break;
+            if (tx_prefix(p, len, "DERIVE\t", 7)) sy_printf("PRECHECK_DERIVE\t%.*s\n", (int)(len - 7), p + 7);
+            at += len + 1;
         }
     }
 
@@ -4014,6 +4022,15 @@ static void pc_preview_phase(const char *name, long start) {
         sy_printf("PRECHECK_PHASE\tname=%s\tms=%ld\n", name, end - start);
 }
 
+static void pc_headroom(const char *mode, long used, long unattributed) {
+    long bound = cl_batch_budget_ms();
+    long pct = used * 10000 / bound;
+    const char *state = used > bound ? "OVER" :
+                        used * 10 > bound * 7 || unattributed * 20 > used ? "WARN" : "OK";
+    sy_printf("PRECHECK_HEADROOM stage=%s used_ms=%ld bound_ms=%ld pct=%ld.%02ld state=%s unattributed_ms=%ld\n",
+              *mode ? mode : "summary", used, bound, pct / 100, pct % 100, state, unattributed);
+}
+
 static int pc_tip_oid(char **argv, char oid[41]);
 static int pc_tip_summary(const char *out, long size, int genall);
 
@@ -4205,6 +4222,7 @@ static int precheck(int argc, char **argv) {
         if (tr_check_language(argv[first + 1], sy_wall_s())) {
             sy_printf("PRECHECK gate=commit-message verdict=BLOCKED ms=0 reason=commit-msg-not-english rc=2\n");
             sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=0 slowest=commit-message rc=2\n");
+            pc_headroom(mode, 0, 0);
             return 2;
         }
         first += 2;
@@ -4252,10 +4270,15 @@ static int precheck(int argc, char **argv) {
     }
     if (sy_remove_all(scratch)) {
         sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=%ld slowest=none reason=private-objects-cleanup\n", total);
+        pc_headroom(mode, total, total);
         return 1;
     }
     b = (char *)cx_read(log, &n);
-    if (!b) { sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=%ld slowest=none reason=no-log\n", total); return 1; }
+    if (!b) {
+        sy_printf("PRECHECK_SUMMARY blocked=1 total_ms=%ld slowest=none reason=no-log\n", total);
+        pc_headroom(mode, total, total);
+        return 1;
+    }
     while (at < (long)n) {
         long e = at, l; while (e < (long)n && b[e] != '\n') e++; l = e - at;
         if (l > 25 && tx_same(b + at, 18, "COMMIT_PHASE\tname=", 18)) {
@@ -4266,15 +4289,19 @@ static int precheck(int argc, char **argv) {
             if (g >= 0) { long m = tx_find(b + ne, e - ne, "ms=", 3); cur = g;
                 if (tx_find(b + ne, e - ne, "state=end", 9) >= 0) {
                     long off = tx_find(b + ne, e - ne, "\trc=", 4);
-                    gend[g] = 1; gms[g] = 0;
+                    gend[g] = 1;
                     if (off >= 0 && grc[g] <= 0) grc[g] = (int)strtol(b + ne + off + 4, 0, 10);
-                    if (m >= 0) for (m += ne + 3; m < e && b[m] >= '0' && b[m] <= '9'; m++) gms[g] = gms[g] * 10 + (b[m] - '0');
+                    if (m >= 0) {
+                        long ms = strtol(b + ne + m + 3, 0, 10);
+                        if (ms >= 0 && ms <= total) gms[g] += ms;
+                    }
                 }
             }
         } else if (l > 12 && tx_same(b + at, 12, "PRECHECK_RC=", 12)) {
             rc = 0; for (i = 12; i < l && b[at + i] >= '0' && b[at + i] <= '9'; i++) rc = rc * 10 + (b[at + i] - '0');
         } else if (tx_prefix(b + at, l, "PRECHECK_RUN ", 13) ||
                    tx_prefix(b + at, l, "PRECHECK_STAGE\t", 15) ||
+                   tx_prefix(b + at, l, "PRECHECK_DERIVE\t", 16) ||
                    tx_prefix(b + at, l, "PRECHECK gate=", 14) ||
                    tx_prefix(b + at, l, "GEN_ALL_SUMMARY\t", 16)) {
             sy_printf("%.*s\n", (int)l, b + at);
@@ -4370,11 +4397,13 @@ static int precheck(int argc, char **argv) {
         for (i = 0; i < ng; i++) if (!gend[i]) sy_printf("%s,", gname[i]);
         sy_printf("rest-of-gate-list log=%s\n", log); blocked++;
     }
-    if (phases_ms + gates_ms <= total)
-        sy_printf("PRECHECK_PHASE\tname=unattributed\tms=%ld\n", total - phases_ms - gates_ms);
+    long unattributed = total - phases_ms - gates_ms;
+    if (unattributed >= 0)
+        sy_printf("PRECHECK_PHASE\tname=unattributed\tms=%ld\n", unattributed);
     sy_printf("%s blocked=%d total_ms=%ld slowest=%s rc=%d\n",
               !mode[0] || tx_eqz(mode, "summary") ? "PRECHECK_SUMMARY" : "PRECHECK_STAGE_SUMMARY",
               blocked, total, slow, blocked ? (rc > 0 ? rc : 1) : 0);
+    pc_headroom(mode, total, unattributed >= 0 ? unattributed : 0);
     mm_free(b);
     if (blocked && tx_eqz(mode, "begin")) (void)sy_remove_all(run);
     return blocked ? 1 : 0;
