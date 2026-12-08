@@ -217,12 +217,43 @@ static int rk_own_tool_or_table(const char *name, const char *p, long pl) {
     return 0;
 }
 
+static int rk_selector_input(const char *p, long pl) {
+    return (pl == 17 && tx_same(p, pl, "tools/ratchets.cx", pl)) ||
+           (pl == 18 && tx_same(p, pl, "tools/precommit.cx", pl)) ||
+           (pl == 23 && tx_same(p, pl, "tools/precommit-flow.cx", pl)) ||
+           (pl == 25 && tx_same(p, pl, "tests/precommit-gates.tsv", pl));
+}
+
+/* Preview can use the existing file-only contracts for these lexical scans.
+   Shared scanner dependencies and selector changes keep the whole scan. */
+static int rk_preview_paths(char *buf, long cap, char **paths, int max) {
+    const char *s = sy_env("UNISACC_RATCHETS_PATHS");
+    if (!s || !s[0]) return 0;
+    long n = tx_len(s, cap), at = 0;
+    if (n >= cap || tx_copy(buf, cap, s, n)) return 0;
+    int np = 0;
+    while (at < n) {
+        long e = tx_chr(buf + at, n - at, '\n');
+        if (e <= 0 || np == max || rk_selector_input(buf + at, e)) return 0;
+        const char *p = buf + at;
+        int tool = tx_prefix(p, e, "tools/", 6) || tx_prefix(p, e, "tests/", 6);
+        int isolated = tool && tx_chr(p + 6, e - 6, '/') < 0 && e > 9 && tx_same(p + e - 3, 3, ".cx", 3);
+        if (!isolated && !(e > 3 && tx_same(p + e - 3, 3, ".md", 3))) return 0;
+        buf[at + e] = 0;
+        paths[np++] = buf + at;
+        at += e + 1;
+    }
+    return np;
+}
+
+static int rk_file_preview(const char *name) {
+    return tx_eqz(name, "cxapis") || tx_eqz(name, "cxinclude") ||
+           tx_eqz(name, "cxplatform") || tx_eqz(name, "cxtrunc");
+}
+
 static int rk_path_hits(const char *name, const char *p, long pl, int precommit_soft) {
     if (pl <= 0) return 0;
-    if ((pl == 17 && tx_same(p, 17, "tools/ratchets.cx", 17)) ||
-        (pl == 18 && tx_same(p, 18, "tools/precommit.cx", 18)) ||
-        (pl == 23 && tx_same(p, 23, "tools/precommit-flow.cx", 23)) ||
-        (pl == 25 && tx_same(p, 25, "tests/precommit-gates.tsv", 25))) return 1;
+    if (rk_selector_input(p, pl)) return 1;
     if (rk_own_tool_or_table(name, p, pl)) return 1;
     if (tx_eqz(name, "srcshape")) return tx_prefix(p, pl, "src/", 4);
     if (tx_eqz(name, "coreapi")) return tx_prefix(p, pl, "cx/", 3) || tx_prefix(p, pl, "tools/symindex", 14);
@@ -497,6 +528,10 @@ static void from_run(Rk *rk, const char *dir);
 int main(int argc, char **argv) {
     static Rk rk[NRK] = {{"cxraw"}, {"cxinclude"}, {"cxapis"}, {"cxtrunc"}, {"cxlibc"}, {"cxplatform"}, {"srcshape"}, {"coreapi"}, {"verwriter"}, {"aluiwidth"}, {"outdep"}, {"check-literal"}, {"net-deps"}, {"notcovered"}, {"dup-census"}, {"no-home-path"}, {"ref-job-paths"}, {"tsv-lint"}, {"reserved-names"}, {"host-surface"}, {"stdio-copies"}, {"outfmt-prefix"}, {"child-reason"}};
     const char *only = 0; long t0 = sy_now_ms(); int k, ok = 0, fail = 0, skipped = 0;
+    int preview = argc == 2 && tx_eqz(argv[1], "--preview");
+    static char pathbuf[65536];
+    char *paths[57];
+    int pathn = preview ? rk_preview_paths(pathbuf, sizeof pathbuf, paths, 57) : 0;
     if (argc == 4 && tx_eqz(argv[1], "--precommit")) return rk_precommit_match(argv[2], argv[3]);
     if ((argc == 3 || argc == 5) && tx_eqz(argv[1], "--rows")) {   /* --rows SAVED [--only P]: the filter alone, on a saved ratchet output */
         size_t n; char *b = cx_read(argv[2], &n); long at = 0;
@@ -557,7 +592,7 @@ int main(int argc, char **argv) {
         if (a[i] || sn < 1 || sn > NRK || sk < 1 || sk > sn) { fprintf(stderr, "ratchets: --shard K/N needs 1 <= K <= N <= %d\n", NRK); return 2; }
         g_shard_k = (int)sk; g_shard_n = (int)sn;
     }
-    else if (argc != 1) { fprintf(stderr, "usage: tools/ratchets.cx [--list | --only|--only-paths PATH-PREFIX | --affected PATH... | --rows SAVED [--only|--only-paths PATH-PREFIX] | --plan | --from-run DIR [--only|--only-paths PATH-PREFIX]]\n"); return 2; }
+    else if (argc != 1 && !preview) { fprintf(stderr, "usage: tools/ratchets.cx [--list | --only|--only-paths PATH-PREFIX | --affected PATH... | --preview | --rows SAVED [--only|--only-paths PATH-PREFIX] | --plan | --from-run DIR [--only|--only-paths PATH-PREFIX]]\n"); return 2; }
     char lsf[4200]; int lsfd = -1, lspid; lsf[0] = 0;
     if (!sy_env("UNISACC_CX_LSFILES")) {   /* one tracked-.cx listing for the round; symindex (cxlibc, coreapi: 28 queries) reuses it; fall back to its own query when absent */
         char *gv[] = {"git", "ls-files", "-s", "-z", "--", "*.cx", 0}; char *lb; long ln;
@@ -578,7 +613,28 @@ int main(int argc, char **argv) {
         }
         script = (char *)rk_script(rk[k].name, sb, sizeof sb);
         if (!script) return 2;
-        {   char *v[] = {"./tools/bound", "55", "sh", "./unisacc.com", script, "--", "--check", 0};
+        {
+            char *v[67] = {"./tools/bound", "55", "sh", "./unisacc.com", script, "--", "--check"};
+            int n = 7, scoped = pathn > 0 && rk_file_preview(rk[k].name);
+            int relevant = 0;
+            for (int j = 0; scoped && j < pathn; j++) {
+                long pl = tx_len(paths[j], sizeof pathbuf);
+                if (rk_own_tool_or_table(rk[k].name, paths[j], pl)) scoped = 0;
+                if (pl > 3 && tx_same(paths[j] + pl - 3, 3, ".cx", 3)) relevant = 1;
+            }
+            if (scoped && !relevant) {
+                rk[k].pid = -2;
+                rk[k].rc = 0;
+                rk[k].out = rk_skip_msg(rk[k].name, &rk[k].n);
+                printf("PRECHECK_RATCHET\t%s\tscope=unaffected\n", rk[k].name);
+                continue;
+            }
+            if (scoped) {
+                v[n++] = "--files";
+                for (int j = 0; j < pathn; j++) v[n++] = paths[j];
+            }
+            v[n] = 0;
+            if (preview) printf("PRECHECK_RATCHET\t%s\tscope=%s\n", rk[k].name, scoped ? "paths" : "global");
             rk[k].pid = sy_spawn_pipe(v, 0, 0, &rk[k].ofd, 0);   /* stderr merged: the ratchets print their rows there */
         }
         if (rk[k].pid < 0) { fprintf(stderr, "ratchets: cannot start %s\n", rk[k].name); return 2; }

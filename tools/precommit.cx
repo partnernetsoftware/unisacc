@@ -4007,6 +4007,8 @@ static int precheck(int argc, char **argv) {
         } else if (tx_prefix(b + at, l, "PRECOMMIT_DEFERRED\t", 19) &&
                    tx_find(b + at, l, "\tscope=preview", 14) >= 0) {
             sy_printf("%.*s\n", (int)l, b + at);
+        } else if (tx_prefix(b + at, l, "PRECHECK_RATCHET\t", 17)) {
+            sy_printf("%.*s\n", (int)l, b + at);
         } else if (tx_find(b + at, l, "BLOCKED", 7) >= 0 || tx_find(b + at, l, "REFUSE", 6) >= 0 || tx_find(b + at, l, "OVER", 4) >= 0 || tx_find(b + at, l, "precommit: blocked", 18) >= 0) {
             int g = cur;
             if (g < 0 && ng < 16) { g = ng++; mm_copy(gname[g], 32, "pre", 4); gms[g] = 0; gblk[g] = 0; gend[g] = 1; greason[g][0] = 0; }
@@ -5800,6 +5802,7 @@ int main(int argc, char **argv) {
     pc_freeze_scope();
     if (argc == 1 && isolate_staged_tree() != 0) { pc_mark_block("isolate", "staged-tree-setup"); pc_emit_gate_fail(); return 1; }
     pc_detect_lane_sync();
+    int ratchet_preview = 0;
     {
         long csn = 0, ca = 0;
         char *av_all[] = {"git", "diff", "--cached", "--no-renames", "--name-only", "-z", pc_lane_sync_oid[0] ? pc_lane_sync_oid : 0, 0};
@@ -5808,17 +5811,26 @@ int main(int argc, char **argv) {
             char *rpaths = mm_alloc((size_t)csn + 2);
             if (rpaths) {
                 long rp = 0;
+                int path_delimiter_safe = 1;
                 while (ca < csn) {
                     long cl = tx_len(cnames + ca, csn - ca);
                     if (cl <= 0) break;
+                    if (tx_chr(cnames + ca, cl, '\n') >= 0 || tx_chr(cnames + ca, cl, '\r') >= 0)
+                        path_delimiter_safe = 0;
                     mm_copy(rpaths + rp, (size_t)(csn + 2 - rp), cnames + ca, (size_t)cl);
                     rp += cl;
                     rpaths[rp++] = '\n';
                     ca += cl + 1;
                 }
                 rpaths[rp] = 0;
-                sy_setenv("UNISACC_RATCHETS_PATHS", rpaths, 1);
-                sy_setenv("UNISACC_RATCHETS_PRECOMMIT", "1", 1);
+                if (path_delimiter_safe) {
+                    int prc = sy_setenv("UNISACC_RATCHETS_PATHS", rpaths, 1);
+                    int src = sy_setenv("UNISACC_RATCHETS_PRECOMMIT", "1", 1);
+                    ratchet_preview = pc_preview_ledgers && !prc && !src;
+                } else {
+                    sy_unsetenv("UNISACC_RATCHETS_PATHS");
+                    sy_unsetenv("UNISACC_RATCHETS_PRECOMMIT");
+                }
                 sy_setenv("UNISACC_LAYER_API_PATHS", rpaths, 1);
                 sy_setenv("UNISACC_LAYER_API_PRECOMMIT", "1", 1);
                 mm_free(rpaths);
@@ -5827,7 +5839,8 @@ int main(int argc, char **argv) {
         if (cnames) mm_free(cnames);
     }
     if (argc == 1 && !pc_preview_ledgers) { int fr = flow_route(); if (fr >= 0) return fr; }
-    char *rv[] = {"sh", "./unisacc.com", "tools/ratchets.cx", 0};
+    char *rv[] = {"sh", "./unisacc.com", "tools/ratchets.cx", ratchet_preview ? "--" : 0,
+                  ratchet_preview ? "--preview" : 0, 0};
     char *fgv[] = {"sh", "./unisacc.com", "tools/facts-gen.cx", "--", "--check", ".", "pp-autoinc-gen", 0};
     char *esv[] = {"sh", "./unisacc.com", "tools/check-env-semantics.cx", "--", 0};
     char *lv[] = {"sh", "./unisacc.com", "tests/run.cx", "--", "--list", 0};
@@ -6143,6 +6156,12 @@ int main(int argc, char **argv) {
       } }
     cur_gate = "ratchets"; slurp_okrc = 1; rows = slurp(rv, &rn); slurp_okrc = 0; cur_gate = 0;   /* ratchets 退出码 1=有红行(输出仍要读),>=2 或信号=没跑 */
     if (!rows) { sy_eprintf("precommit: tools/ratchets.cx did not run\n"); return 1; }
+    if (ratchet_preview) for (long pos = 0; pos < rn;) {
+        long e = tx_chr(rows + pos, rn - pos, '\n'), l = e < 0 ? rn - pos : e;
+        if (tx_prefix(rows + pos, l, "PRECHECK_RATCHET\t", 17))
+            sy_printf("%.*s\n", (int)l, rows + pos);
+        pos += l + (e >= 0);
+    }
     { int b0 = blocked; blocked += incomplete(rows, rn, "RATCHETS\tok=", "ratchets"); if (blocked > b0) pc_mark_block("ratchets", "ratchets-incomplete"); }
     {
         char rfile[1200], pfile[1200], *pout;

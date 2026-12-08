@@ -116,7 +116,7 @@ static int dv(const char *a1, const char *a2, const char *a3, const char *a4, co
 }
 static int sh(const char *cmd, const char *cwd) { char *v[] = {"sh", "-c", (char *)cmd, 0}; return run(v, cwd, 0); }
 static int wfile(const char *rel, const char *txt) { char p[400]; F(p, sizeof p, "%s/%s", fx, rel); return ovf || sy_write_atomic(p, (char *)txt, strlen(txt), 0644); }
-static int auto_derive_case(void) {
+static int auto_derive_case(int part) {
     const char *lic = "README-dvg-license.md", *table = "build/doc-links.tsv", *added = "build/dvg-added.tsv";
     if (wfile(lic, "# License fixture\n") || wfile("README-dvg-foreign.md", "# Foreign fixture\n") ||
         sh("git ls-files -z -- '*.md' | git update-index --force-remove -z --stdin && "
@@ -136,23 +136,29 @@ static int auto_derive_case(void) {
         ck(0, "auto-derive-fixture");
         return 1;
     }
-    int rc = dv("git", "commit", "-m", "no automatic derive", "--whole", lic, added, "--no-derive");
-    ck(rc != 0 && has("DERIVE\tdoc-links\tDRIFT") && has("DERIVE\ttable-index\tDRIFT") &&
-       stdout_last_line_starts("COMMIT_RESULT\tNOT_COMMITTED"), "no-derive-does-not-bypass-hook");
-    rc = dv("git", "commit", "-m", "license and table only", "--whole", lic, added, 0);
-    ck(rc == 0 && has("DERIVE_AUTOSTAGED\tdoc-links\n") && has("DERIVE_AUTOSTAGED\ttable-index\n") &&
-       stdout_last_line_starts("COMMIT_RESULT\tCOMMITTED\tsha="), "auto-derive-commits-selected-license-and-table");
-    if (rc) return 1;
-    ck(sh("git diff-tree --no-commit-id --name-only -r HEAD && "
-          "git show HEAD:build/table-index.tsv | grep '^build/dvg-added.tsv' && "
-          "git show HEAD:build/doc-links.tsv | grep '^README-dvg-' && "
-          "git status --short -- README-dvg-foreign.md dvg-untracked.txt", fx) == 0 &&
-       has("README-dvg-license.md\nbuild/doc-links.tsv\nbuild/dvg-added.tsv\nbuild/table-index.tsv\n") &&
-       has("README-dvg-license.md\t") && !has("dirty-only link") &&
-       has(" M README-dvg-foreign.md\n?? dvg-untracked.txt\n"),
-       "auto-derive-ignores-dirty-doc-and-untracked-file");
+    if (part == 1) {
+        int rc = dv("git", "commit", "-m", "no automatic derive", "--whole", lic, added, "--no-derive");
+        ck(rc != 0 && has("DERIVE\tdoc-links\tDRIFT") && has("DERIVE\ttable-index\tDRIFT") &&
+           stdout_last_line_starts("COMMIT_RESULT\tNOT_COMMITTED"), "no-derive-does-not-bypass-hook");
+        return nfail != 0;
+    }
+    if (part == 2) {
+        int rc = dv("git", "commit", "-m", "license and table only", "--whole", lic, added, 0);
+        ck(rc == 0 && has("DERIVE_AUTOSTAGED\tdoc-links\n") && has("DERIVE_AUTOSTAGED\ttable-index\n") &&
+           stdout_last_line_starts("COMMIT_RESULT\tCOMMITTED\tsha="), "auto-derive-commits-selected-license-and-table");
+        if (rc) return 1;
+        ck(sh("git diff-tree --no-commit-id --name-only -r HEAD && "
+              "git show HEAD:build/table-index.tsv | grep '^build/dvg-added.tsv' && "
+              "git show HEAD:build/doc-links.tsv | grep '^README-dvg-' && "
+              "git status --short -- README-dvg-foreign.md dvg-untracked.txt", fx) == 0 &&
+           has("README-dvg-license.md\nbuild/doc-links.tsv\nbuild/dvg-added.tsv\nbuild/table-index.tsv\n") &&
+           has("README-dvg-license.md\t") && !has("dirty-only link") &&
+           has(" M README-dvg-foreign.md\n?? dvg-untracked.txt\n"),
+           "auto-derive-ignores-dirty-doc-and-untracked-file");
+        return nfail != 0;
+    }
     if (sh("git rev-parse HEAD > .git/auto-derive-head && printf 'manual mutation\\n' >> build/doc-links.tsv", fx)) return 1;
-    rc = dv("git", "commit", "-m", "hand-edited derived table", "--whole", table, 0, 0);
+    int rc = dv("git", "commit", "-m", "hand-edited derived table", "--whole", table, 0, 0);
     ck(rc != 0 && has("DERIVE_OUTPUT_EDIT\tbuild/doc-links.tsv") &&
        stdout_last_line_starts("COMMIT_RESULT\tNOT_COMMITTED"), "auto-derive-refuses-overwriting-hand-edit");
     ck(sh("test \"$(cat .git/auto-derive-head)\" = \"$(git rev-parse HEAD)\" && "
@@ -252,15 +258,15 @@ static int run_flow_shards(const char *sel, long t0) {
     char rdir[512], ftsv[600], tsv[4096], why[512];
     fl_flow fl; fl_sum sum;
     int i, tlen = 0, r, total_fail = 0, nshards = 0;
-    const char *shards[16];
+    const char *shards[18];
     F(rdir, sizeof rdir, "%s/dvgit-flow-%d-%ld", sy_tmpdir(), (int)sy_pid(), sy_now_ms());
     F(ftsv, sizeof ftsv, "%s/flow.tsv", rdir);
     if (ovf || sy_mkdir_all(rdir, 0700) != 0) return 2;
     ensure_dvgit_exe(rdir);
-    for (i = 0; sel[i] && nshards < 15; i++) {
-        char g = sel[i];
+    for (char g = 'a'; g <= 'f'; g++) {
+        if (!strchr(sel, g)) continue;
         /* longest first: with par 6 the short a4 and a5 run in the second wave */
-        if (g == 'a') { shards[nshards++] = "a6"; shards[nshards++] = "a7"; shards[nshards++] = "a3"; shards[nshards++] = "a1"; shards[nshards++] = "a2"; shards[nshards++] = "t8"; shards[nshards++] = "a4"; shards[nshards++] = "a5"; shards[nshards++] = "a8"; }
+        if (g == 'a') { shards[nshards++] = "a6"; shards[nshards++] = "a7"; shards[nshards++] = "a3"; shards[nshards++] = "a1"; shards[nshards++] = "a2"; shards[nshards++] = "t8"; shards[nshards++] = "a4"; shards[nshards++] = "a5"; shards[nshards++] = "a8-autostage"; shards[nshards++] = "a8-no-derive"; shards[nshards++] = "a8-edit"; }
         else if (g == 'b') shards[nshards++] = "b";
         else if (g == 'c') shards[nshards++] = "c";
         else if (g == 'd') shards[nshards++] = "d";
@@ -872,7 +878,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[2], "a5")) { sel = "a"; single_a5 = 1; }
         else if (!strcmp(argv[2], "a6")) { sel = "a"; single_a6 = 1; }
         else if (!strcmp(argv[2], "a7")) { sel = "a"; single_a7 = 1; }
-        else if (!strcmp(argv[2], "a8")) { sel = "a"; single_a8 = 1; }
+        else if (!strcmp(argv[2], "a8-no-derive")) { sel = "a"; single_a8 = 1; }
+        else if (!strcmp(argv[2], "a8-autostage")) { sel = "a"; single_a8 = 2; }
+        else if (!strcmp(argv[2], "a8-edit")) { sel = "a"; single_a8 = 3; }
         else if (!strcmp(argv[2], "t5")) { sel = "a"; single_t5 = 1; }
         else if (!strcmp(argv[2], "t8")) { sel = "a"; single_t8 = 1; }
         else if (!strcmp(argv[2], "c1")) { sel = "c"; single_c1 = 1; }
@@ -892,10 +900,11 @@ int main(int argc, char **argv) {
     A = strchr(sel, 'a') != 0; B = strchr(sel, 'b') != 0; C = strchr(sel, 'c') != 0;
     if (argc > 3) {
         char material[4096];
-        if (!single_t8 || (argc != 4 && argc != 6) || argv[3][0] != '/' ||
+        if ((!single_t8 && !single_a8) ||
+            (argc != 4 && !(single_t8 && argc == 6) && !(single_a8 && argc == 5)) || argv[3][0] != '/' ||
             sy_realpath(argv[3], material, sizeof material) < 0 || sy_is_reg(material) != 1 ||
             setenv("DVGIT_EXE", material, 1)) {
-            fprintf(stderr, "check-devsvc-git: REFUSE invalid commit-local core material\n");
+            fprintf(stderr, "check-devsvc-git: REFUSE invalid prepared core material\n");
             return 2;
         }
     }
@@ -924,7 +933,7 @@ int main(int argc, char **argv) {
     if (strlen(sel) > 1 || (!any_a && !strcmp(sel, "a")) || (!single_f1 && !single_f2 && !strcmp(sel, "f"))) return run_flow_shards(sel, t0);
     ensure_dvgit_exe(0);
     {   /* 夹具路径按仓根哈希与组固定(不含 pid)并持 .lock 文件锁防并发互删,且共享真仓 $HOME 固定版本缓存目录 */
-        unsigned long long hh = 1469598103934665603ULL; long q; const char *tag = single_whole_list ? "whole-list" : single_a1 ? "a1" : single_a2 ? "a2" : single_a3 ? "a3" : single_a4 ? "a4" : single_a5 ? "a5" : single_a6 ? "a6" : single_a7 ? "a7" : single_a8 ? "a8" : single_t5 ? "t5" : single_t8 ? "t8" : single_c1a ? "c1a" : single_c1b ? "c1b" : single_c1 ? "c1" : single_c2 ? "c2" : single_f2 ? "f2" : A && B ? "ab" : A ? "a" : B ? "b" : C ? "c" : D ? "d" : E ? "e" : "f"; char c0[700], lkp[200], gdir[1100], gh[65]; const char *home = getenv("HOME"); int lfd, li;
+        unsigned long long hh = 1469598103934665603ULL; long q; const char *tag = single_whole_list ? "whole-list" : single_a1 ? "a1" : single_a2 ? "a2" : single_a3 ? "a3" : single_a4 ? "a4" : single_a5 ? "a5" : single_a6 ? "a6" : single_a7 ? "a7" : single_a8 ? argv[2] : single_t5 ? "t5" : single_t8 ? "t8" : single_c1a ? "c1a" : single_c1b ? "c1b" : single_c1 ? "c1" : single_c2 ? "c2" : single_f2 ? "f2" : A && B ? "ab" : A ? "a" : B ? "b" : C ? "c" : D ? "d" : E ? "e" : "f"; char c0[700], lkp[200], gdir[1100], gh[65]; const char *home = getenv("HOME"); int lfd, li;
         for (q = 0; root[q]; q++) { hh ^= (unsigned char)root[q]; hh *= 1099511628211ULL; }
         F(fx, sizeof fx, "%s/dvgit-%08llx-%s", "/tmp", hh & 0xffffffffULL, tag); F(bare, sizeof bare, "%s-bare", fx);
         F(pin, sizeof pin, "%s-pin", fx);
@@ -988,7 +997,12 @@ int main(int argc, char **argv) {
                    " && git add tools/devsvc.cx tools/devsvc-core.cx tools/devsvc-repo.tsv tools/commit-own.cx tools/cxlib/flowexec.cx tools/push-replay.cx tools/cxlib/commitpaths.cx && { ! test -e tools/cxlib/flowadmit.cx || git add tools/cxlib/flowadmit.cx; } && { ! test -e tools/gitsync-run.cx || git add tools/gitsync-run.cx; } && { git commit -q -m fixture || git diff --cached --quiet; } && git push -q -f origin HEAD:main && ln -s %s/unisacc.com unisacc.com", root, bare, bare, root);
     if (ovf || sh(c, fx) != 0) { printf("FAIL\tdevsvc-git.fixture-setup\n"); printf("NOTE\tlast-output\t%.500s\n", out); cleanup(); return 1; }
     if (single_a8) {
-        rc = auto_derive_case();
+        if (argc == 5 && (copy_prepared_worker(argv[4], "dvgit-commit-worker") || fixture_worker_launcher())) {
+            puts("FAIL\tdevsvc-git.auto-derive-fixture-worker");
+            cleanup();
+            return 1;
+        }
+        rc = auto_derive_case(single_a8);
         cleanup();
         printf("CHECK_DEVSVC_GIT\tfailed=%d\n", nfail);
         return rc;
