@@ -48,6 +48,7 @@
 
 static int slurp_okrc = 0;   /* 允许的最大退出码:0=仅成功;ratchets.cx 用 1 表示「跑完了但有红行」 */
 static int slurp_last_timeout = 0, slurp_last_rc = 0, slurp_from_run_unplanned = 0;
+static char slurp_first_err[256];
 static volatile int pc_active_child_pid = 0;
 #define SLURP_DEADLINE_MS (cl_batch_budget_ms())
 static long slurp_bound_ms = 0;   /* >0: this one slurp uses a tighter bound (affected-canary 10 s), reset by the caller */
@@ -111,7 +112,7 @@ static void gate_phase(const char *name, int begin, long ms) {
     const char *lp = sy_env("UNISACC_COMMIT_PHASE_LOG"); char ln[160]; int bad;
     if (name && lp && lp[0]) {
         bad = begin ? cx_fmt(ln, sizeof ln, "COMMIT_PHASE\tname=%s\tstate=begin\n", name)
-                    : cx_fmt(ln, sizeof ln, "COMMIT_PHASE\tname=%s\tstate=end\tms=%ld\n", name, ms);
+                    : cx_fmt(ln, sizeof ln, "COMMIT_PHASE\tname=%s\tstate=end\tms=%ld\trc=%d\n", name, ms, slurp_last_rc);
         if (!bad) (void)sy_append_file(lp, ln, tx_len(ln, sizeof ln), 0600);
     }
     if (!begin && name) pt_row(name, ms, slurp_last_timeout ? "TIMEOUT" : (slurp_last_rc == 0 ? "PASS" : "FAIL"));
@@ -122,12 +123,20 @@ static char *slurp(char **argv, long *n) {
     gate_phase(g, 1, 0);
     r = slurp_run(argv, n);
     gate_phase(g, 0, sy_now_ms() - t);
+    if (g && pc_preview_ledgers && slurp_last_rc)
+        sy_eprintf("PRECHECK_CHILD_FAILURE\tgate=%s\trc=%d\tstderr=%s\n", g, slurp_last_rc,
+                   slurp_first_err[0] ? slurp_first_err : "-");
     return r;
 }
 static char *slurp_run(char **argv, long *n) {
-    int ofd, pid; long cap = 1 << 16, r, deadline; char *b;
+    int pid, split = cur_gate && pc_preview_ledgers, done_err = 0;
+    long cap = 1 << 16, r, deadline, errn = 0; char *b;
+    sy_pollfd_t pf[2];
+    pf[0].fd = pf[1].fd = -1;
+    pf[0].events = pf[1].events = SY_POLLIN;
     slurp_last_timeout = 0;
-    slurp_last_rc = 0;
+    slurp_last_rc = -1;
+    slurp_first_err[0] = 0;
     if (pc_preview_stage && tx_eqz(pc_preview_stage, "summary") &&
         cur_gate && tx_eqz(cur_gate, "ratchets")) {
         char *rows = pc_preview_ratchet_rows;
@@ -140,28 +149,51 @@ static char *slurp_run(char **argv, long *n) {
     b = mm_alloc(cap);
     *n = 0;
     if (!b) return 0;
-    pid = sy_spawn_pipe(argv, 0, 0, &ofd, 0);
-    if (pid < 0) return 0;
+    int ofd, efd;
+    pid = sy_spawn_pipe(argv, 0, split ? SY_SPAWN_STDERR_SPLIT : 0, &ofd, &efd);
+    if (pid < 0) { mm_free(b); return 0; }
+    pf[0].fd = ofd;
+    if (split) pf[1].fd = efd;
     pc_active_child_pid = pid;
     deadline = sy_now_ms() + (slurp_bound_ms > 0 ? slurp_bound_ms : SLURP_DEADLINE_MS);
-    for (;;) {
-        sy_pollfd_t pf; long left = deadline - sy_now_ms();
-        pf.fd = ofd; pf.events = SY_POLLIN; pf.revents = 0;
-        if (left <= 0 || sy_poll(&pf, 1, left) <= 0) {
+    while (pf[0].fd >= 0 || pf[1].fd >= 0) {
+        long left = deadline - sy_now_ms();
+        if (left <= 0 || sy_poll(pf, split ? 2 : 1, left) <= 0) {
             sy_eprintf("precommit: GATE_TIMEOUT gate=%s cmd=%s bound_s=%d\n",
                        cur_gate ? cur_gate : "subproc", argv[0], (int)((slurp_bound_ms > 0 ? slurp_bound_ms : SLURP_DEADLINE_MS) / 1000));
             slurp_last_timeout = 1;
             slurp_last_rc = 124;
             pc_active_child_pid = 0;
-            sy_close(ofd); sy_kill(pid); mm_free(b); return 0;
+            for (int j = 0; j < 2; j++) if (pf[j].fd >= 0) sy_close(pf[j].fd);
+            sy_kill(pid); mm_free(b); return 0;
         }
-        r = sy_read(ofd, b + *n, cap - 1 - *n);
-        if (r <= 0) break;
-        *n += r;
-        if (*n + 1 >= cap) { char *g = mm_grow(b, cap * 2); if (!g) return 0; b = g; cap *= 2; }
+        for (int j = 0; j < 2; j++) {
+            if (pf[j].fd < 0 || !pf[j].revents) continue;
+            r = sy_read(pf[j].fd, b + *n, cap - 1 - *n);
+            if (r <= 0) { sy_close(pf[j].fd); pf[j].fd = -1; continue; }
+            if (j == 1 && !done_err) {
+                for (long k = 0; k < r; k++) {
+                    char c = b[*n + k];
+                    if (c == '\n' || errn + 1 >= (long)sizeof slurp_first_err) { done_err = 1; break; }
+                    slurp_first_err[errn++] = c == '\t' || c == '\r' ? ' ' : c;
+                }
+                slurp_first_err[errn] = 0;
+            }
+            *n += r;
+            if (*n + 1 >= cap) {
+                char *g = mm_grow(b, cap * 2);
+                if (!g) {
+                    for (int k = 0; k < 2; k++) if (pf[k].fd >= 0) sy_close(pf[k].fd);
+                    pc_active_child_pid = 0;
+                    sy_kill(pid);
+                    mm_free(b);
+                    return 0;
+                }
+                b = g; cap *= 2;
+            }
+        }
     }
     { int ex = 0, code = 0, sig = 0;
-      sy_close(ofd);
       pc_active_child_pid = 0;
       if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid) {
           slurp_last_rc = -1;
@@ -2046,8 +2078,9 @@ static int pc_handle_gate_unavailable(const char *gate, const char *unavail_tag,
         sy_eprintf("precommit: GATE_TIMEOUT gate=%s bound_s=%d staged_files=%d %s (rerun: %s)\n",
                    gate, bound_s, staged_files, detail ? detail : "", rerun_cmd);
     } else {
-        sy_eprintf("precommit: %s %s (rerun: %s)\n",
-                   unavail_tag, detail ? detail : "", rerun_cmd);
+        sy_eprintf("precommit: %s rc=%d stderr=%s %s (rerun: %s)\n",
+                   unavail_tag, slurp_last_rc, slurp_first_err[0] ? slurp_first_err : "-",
+                   detail ? detail : "", rerun_cmd);
     }
     fz_st = freeze_window_status(fz_owner, sizeof fz_owner);
     if (tx_eqz(gate, "genall") || tx_eqz(gate, "gen-all")) {
@@ -4144,11 +4177,13 @@ static int pc_stage_summary(void) {
  * 总截止取 batch.budget，超时输出 PRECHECK_TIMEOUT 与已评估、未评估的门。 */
 static int precheck(int argc, char **argv) {
     char scratch[512], run[1024] = "", worker_mark[600], log[512], sc[2400], *av[300];
+    char logdir[420], logprefix[64];
     size_t n = 0;
     long at = 0, total = 0, slow_ms = -1, rn0 = 0, phases_ms = 0, gates_ms = 0;
     int64_t begin_wall, launch_wall = -1, entered_wall = -1;
     const char *jd = sy_env("CLAUDE_JOB_DIR"); char *b; int k = 0, i, rc = -1, blocked = 0, timed = 0;
     char gname[16][32]; long gms[16]; int gblk[16], gend[16], ng = 0, cur = -1; char greason[16][200];
+    int grc[16] = {0};
     char slow[32] = "none";
     int first = 2;
     const char *mode = "";
@@ -4168,8 +4203,11 @@ static int precheck(int argc, char **argv) {
     const char *temp = (jd && jd[0]) ? jd : sy_tmpdir();
     if (temp[0] != '/') { sy_eprintf("precommit: precheck temp dir not absolute: %s\n", temp); return 2; }
     if (tx_eqz(mode, "begin") && sy_mkdtemp(temp, "precheck-run-", run, sizeof run)) return 2;
-    if (cx_fmt(log, sizeof log, "%s/precheck-%d.log", temp, sy_pid())) return 2;
-    (void)sy_unlink(log);
+    if (cx_fmt(logprefix, sizeof logprefix, "precommit-preview.%d.", sy_pid()) ||
+        sy_mkdtemp(temp, logprefix, logdir, sizeof logdir) ||
+        cx_fmt(log, sizeof log, "%s/precheck.log", logdir)) return 2;
+    sy_printf("PRECHECK_LOG path=%s\n", log);
+    fflush(stdout);
     if (cx_fmt(sc, sizeof sc,
         "D=\"$1\"; L=\"$2\"; M=\"$3\"; R=\"$4\"; shift 4; "
         "O=$(git rev-parse --path-format=absolute --git-path objects 2>>\"$L\") && mkdir \"$D/objects\" || { echo PRECHECK_RC=3 >>\"$L\"; exit 0; }; "
@@ -4214,10 +4252,15 @@ static int precheck(int argc, char **argv) {
             long ns = at + 18, ne = ns; int g = -1;
             while (ne < e && b[ne] != '\t') ne++;
             for (i = 0; i < ng; i++) if (tx_len(gname[i], 32) == ne - ns && tx_same(gname[i], ne - ns, b + ns, ne - ns)) g = i;
-            if (g < 0 && ng < 16 && ne - ns < 31) { g = ng++; mm_copy(gname[g], 32, b + ns, (size_t)(ne - ns)); gname[g][ne - ns] = 0; gms[g] = 0; gblk[g] = 0; gend[g] = 0; greason[g][0] = 0; }
+            if (g < 0 && ng < 16 && ne - ns < 31) { g = ng++; mm_copy(gname[g], 32, b + ns, (size_t)(ne - ns)); gname[g][ne - ns] = 0; gms[g] = 0; gblk[g] = 0; gend[g] = 0; grc[g] = -1; greason[g][0] = 0; }
             if (g >= 0) { long m = tx_find(b + ne, e - ne, "ms=", 3); cur = g;
-                if (tx_find(b + ne, e - ne, "state=end", 9) >= 0) { gend[g] = 1; gms[g] = 0;
-                    if (m >= 0) for (m += ne + 3; m < e && b[m] >= '0' && b[m] <= '9'; m++) gms[g] = gms[g] * 10 + (b[m] - '0'); } }
+                if (tx_find(b + ne, e - ne, "state=end", 9) >= 0) {
+                    long off = tx_find(b + ne, e - ne, "\trc=", 4);
+                    gend[g] = 1; gms[g] = 0;
+                    if (off >= 0 && grc[g] <= 0) grc[g] = (int)strtol(b + ne + off + 4, 0, 10);
+                    if (m >= 0) for (m += ne + 3; m < e && b[m] >= '0' && b[m] <= '9'; m++) gms[g] = gms[g] * 10 + (b[m] - '0');
+                }
+            }
         } else if (l > 12 && tx_same(b + at, 12, "PRECHECK_RC=", 12)) {
             rc = 0; for (i = 12; i < l && b[at + i] >= '0' && b[at + i] <= '9'; i++) rc = rc * 10 + (b[at + i] - '0');
         } else if (tx_prefix(b + at, l, "PRECHECK_RUN ", 13) ||
@@ -4230,6 +4273,25 @@ static int precheck(int argc, char **argv) {
                 sy_printf("%.*s\n", (int)l, b + at);
         } else if (tx_prefix(b + at, l, "PRECOMMIT_DEFERRED\t", 19) &&
                    tx_find(b + at, l, "\tscope=preview", 14) >= 0) {
+            sy_printf("%.*s\n", (int)l, b + at);
+            long off = 0, len = 0;
+            if (!tx_field(b + at, l, '\t', 1, &off, &len) && len > 5 && len < 36 &&
+                tx_prefix(b + at + off, len, "gate=", 5)) {
+                for (i = 0; i < ng; i++)
+                    if (tx_same(gname[i], strlen(gname[i]), b + at + off + 5, len - 5)) break;
+                if (i == ng && ng < 16) {
+                    (void)tx_copy(gname[i], sizeof gname[i], b + at + off + 5, len - 5);
+                    gname[i][len - 5] = 0;
+                    gms[i] = 0; gend[i] = 1; grc[i] = -1; greason[i][0] = 0;
+                    ng++;
+                }
+                if (i < ng) {
+                    gblk[i] = 1;
+                    if (!greason[i][0]) (void)cx_fmt(greason[i], sizeof greason[i], "%s", "deferred");
+                }
+            }
+        } else if (tx_prefix(b + at, l, "PRECHECK_CHILD_FAILURE\t", 23) ||
+                   tx_find(b + at, l, "_GATE_UNAVAILABLE rc=", 21) >= 0) {
             sy_printf("%.*s\n", (int)l, b + at);
         } else if (tx_prefix(b + at, l, "PRECHECK_RATCHET\t", 17)) {
             sy_printf("%.*s\n", (int)l, b + at);
@@ -4263,10 +4325,11 @@ static int precheck(int argc, char **argv) {
     }
     timed = (rc == 124 || rc == 137 || rc == 142 || rc < 0);
     for (i = 0; i < ng; i++) {
-        int bl = gblk[i] || !gend[i];
+        int bl = gblk[i] || grc[i] || !gend[i];
+        if (grc[i] && !greason[i][0]) (void)cx_fmt(greason[i], sizeof greason[i], "child-rc=%d", grc[i]);
         gates_ms += gms[i];
-        sy_printf("PRECHECK gate=%s verdict=%s ms=%ld reason=%s\n", gname[i], bl ? "BLOCKED" : "PASS", gms[i],
-                  gblk[i] ? greason[i] : (!gend[i] ? "not-finished" : "-"));
+        sy_printf("PRECHECK gate=%s verdict=%s ms=%ld reason=%s rc=%d\n", gname[i], bl ? "BLOCKED" : "PASS", gms[i],
+                  greason[i][0] ? greason[i] : (!gend[i] ? "not-finished" : "-"), grc[i]);
         if (bl) {
             const char *p = b;
             int fixes = 0;
@@ -4286,7 +4349,7 @@ static int precheck(int argc, char **argv) {
         blocked += bl; if (gms[i] > slow_ms) { slow_ms = gms[i]; mm_copy(slow, sizeof slow, gname[i], 32); }
     }
     if (rc > 0 && !timed && !blocked) {
-        sy_printf("PRECHECK gate=other verdict=BLOCKED ms=0 reason=precommit_rc=%d_see_%s\n", rc, log);
+        sy_printf("PRECHECK gate=other verdict=BLOCKED ms=0 reason=precommit_rc=%d_see_%s rc=%d\n", rc, log, rc);
         pc_precheck_log_fix("other", log);
         blocked++;
     }
@@ -4301,10 +4364,9 @@ static int precheck(int argc, char **argv) {
         sy_printf("PRECHECK_PHASE\tname=unattributed\tms=%ld\n", total - phases_ms - gates_ms);
     sy_printf("%s blocked=%d total_ms=%ld slowest=%s rc=%d\n",
               !mode[0] || tx_eqz(mode, "summary") ? "PRECHECK_SUMMARY" : "PRECHECK_STAGE_SUMMARY",
-              blocked, total, slow, rc);
+              blocked, total, slow, blocked ? (rc > 0 ? rc : 1) : 0);
     mm_free(b);
     if (blocked && tx_eqz(mode, "begin")) (void)sy_remove_all(run);
-    if (!blocked) (void)sy_unlink(log);
     return blocked ? 1 : 0;
 }
 
@@ -4941,6 +5003,7 @@ static int pc_parse_stale_dirname(const char *nm, long nl, int *pid_out) {
         { "precommit-genall.", 17 },
         { "precommit-lint.", 15 },
         { "precommit-toolsreg.", 19 },
+        { "precommit-preview.", 18 },
         { 0, 0 }
     };
     int i;
@@ -5218,40 +5281,6 @@ static int pc_populate_isolated_tree(const char *iso) {
             if (base && base[0] && pc_close_tools(iso, base) != 0) return -1;
         }
     }
-    for (i = 0; subdirs[i]; i++) {
-        char dsd[1400], ssd[1400];
-        sy_stat_t dst_st, src_st;
-        sy_dir_t d;
-        const char *base = wt[0] ? wt : w;
-        if (!base || !base[0]) continue;
-        if (cx_fmt(dsd, sizeof dsd, "%s/%s", iso, subdirs[i]) ||
-            cx_fmt(ssd, sizeof ssd, "%s/%s", base, subdirs[i])) return -1;
-        if (sy_lstat(dsd, &dst_st) != 0 || dst_st.kind != 'd') continue;
-        if (sy_lstat(ssd, &src_st) != 0 || src_st.kind != 'd') continue;
-        if (sy_dir_open(&d, ssd) != 0) return -1;
-        while (sy_dir_next(&d) == 1) {
-            char sp[1400], dp[1400];
-            sy_stat_t lst;
-            if (cx_fmt(sp, sizeof sp, "%s/%s", ssd, d.name) ||
-                cx_fmt(dp, sizeof dp, "%s/%s", dsd, d.name)) {
-                sy_dir_close(&d);
-                return -1;
-            }
-            if (sy_lstat(sp, &lst) == 0 && lst.kind == 'l') {
-                sy_stat_t tgt;
-                /* a tracked link to a regular file stays the link the index recorded: following it would turn a staged
-                   symlink source into a regular file and the registry gate could no longer refuse it as source-not-regular */
-                int keep_link = sy_lstat(dp, &lst) == 0 && lst.kind == 'l' && sy_stat(sp, &tgt) == 0 && tgt.kind == 'f';
-                if (!keep_link && (sy_lstat(dp, &lst) != 0 || lst.kind == 'l')) {
-                    if (pc_copy_tree(sp, dp, 0) != 0) {
-                        sy_dir_close(&d);
-                        return -1;
-                    }
-                }
-            }
-        }
-        sy_dir_close(&d);
-    }
     if (has_pins) {
         char mt_tool[1400], uc_bin[1400], bd_bin[1400], mout[8192];
         int mcut = 0, mrc = -1;
@@ -5287,6 +5316,57 @@ static int pc_populate_isolated_tree(const char *iso) {
             sy_eprintf("precommit: BLOCKED ratchets-materialize failed (rc=%d cut=%d): %s\n", mrc, mcut, mout);
             return -1;
         }
+    }
+    for (i = 0; subdirs[i]; i++) {
+        char dsd[1400], ssd[1400];
+        sy_stat_t dst_st, src_st;
+        sy_dir_t d;
+        const char *base = wt[0] ? wt : w;
+        if (!base || !base[0]) continue;
+        if (cx_fmt(dsd, sizeof dsd, "%s/%s", iso, subdirs[i]) ||
+            cx_fmt(ssd, sizeof ssd, "%s/%s", base, subdirs[i])) return -1;
+        if (sy_lstat(dsd, &dst_st) != 0 || dst_st.kind != 'd') continue;
+        if (sy_lstat(ssd, &src_st) != 0 || src_st.kind != 'd') continue;
+        if (sy_dir_open(&d, ssd) != 0) return -1;
+        while (sy_dir_next(&d) == 1) {
+            char sp[1400], dp[1400];
+            sy_stat_t lst;
+            if (cx_fmt(sp, sizeof sp, "%s/%s", ssd, d.name) ||
+                cx_fmt(dp, sizeof dp, "%s/%s", dsd, d.name)) {
+                sy_dir_close(&d);
+                return -1;
+            }
+            if (sy_lstat(sp, &lst) == 0 && lst.kind == 'l') {
+                sy_stat_t tgt;
+                /* a tracked link to a regular file stays the link the index recorded: following it would turn a staged
+                   symlink source into a regular file and the registry gate could no longer refuse it as source-not-regular */
+                int keep_link = sy_lstat(dp, &lst) == 0 && lst.kind == 'l' && sy_stat(sp, &tgt) == 0 && tgt.kind == 'f';
+                /* Keep aliases into this frozen tree as links. Flattening them
+                   makes git list the same module again as an untracked .cx. */
+                if (!keep_link && (sy_lstat(dp, &lst) == -ENOENT || lst.kind == 'l')) {
+                    char link[1024], candidate[2500], resolved[2500];
+                    int have = sy_lstat(dp, &lst) == 0;
+                    long nr = sy_readlink(have ? dp : sp, link, sizeof link - 1);
+                    if (nr > 0 && nr < sizeof link - 1 && link[0] != '/') {
+                        link[nr] = 0;
+                        long il = strlen(iso);
+                        if (!cx_fmt(candidate, sizeof candidate, "%s/%s", dsd, link) &&
+                            sy_realpath(candidate, resolved, sizeof resolved) >= 0 &&
+                            !strncmp(resolved, iso, il) && resolved[il] == '/') {
+                            if (!have && sy_symlink(link, dp) != 0) { sy_dir_close(&d); return -1; }
+                            keep_link = 1;
+                        }
+                    }
+                }
+                if (!keep_link && (sy_lstat(dp, &lst) != 0 || lst.kind == 'l')) {
+                    if (pc_copy_tree(sp, dp, 0) != 0) {
+                        sy_dir_close(&d);
+                        return -1;
+                    }
+                }
+            }
+        }
+        sy_dir_close(&d);
     }
     return 0;
 }

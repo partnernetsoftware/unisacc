@@ -50,15 +50,16 @@ static int has_line(const char *o, const char *a, const char *b) {   /* a line h
 
 int main(int argc, char **argv) {
     char root[1024], fx[200], archive[240], c[3000], before[2000]; const char *s, *add; int rc;
-    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive|archive|archive-trunc|deliver|deliver-blocked|deliver-stale|deliver-index [NATIVE_DEVSVC]\n"); return 2; }
+    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive|derive-unavailable|archive|archive-trunc|deliver|deliver-blocked|deliver-stale|deliver-index [NATIVE_DEVSVC]\n"); return 2; }
     s = argv[1];
+    int unavailable = !strcmp(s, "derive-unavailable");
     int stale_only = !strcmp(s, "deliver-stale"), blocked = !strcmp(s, "deliver-blocked");
     int index_only = !strcmp(s, "deliver-index"), thin = stale_only || index_only;
     int deliver = !strcmp(s, "deliver") || thin || blocked;
     if (deliver != (argc == 3) || (deliver && argv[2][0] != '/')) return 2;
     if (!strcmp(s, "pass")) add = "/* zz */";
     else if (!strcmp(s, "trunc")) add = "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }";
-    else if (!strcmp(s, "derive")) add = "/* derive fixture */";
+    else if (!strcmp(s, "derive") || unavailable) add = "/* derive fixture */";
     else if (!strcmp(s, "archive") || !strcmp(s, "archive-trunc") || deliver) add = "/* original checkout */";
     else { fprintf(stderr, "unknown scenario %s\n", s); return 2; }
     if (!getcwd(root, sizeof root)) return 2;
@@ -173,6 +174,15 @@ int main(int argc, char **argv) {
           archive, archive, archive, archive, root, archive, archive, root, draft, archive, original);
         if (ovf || run(c, fx)) { ck(0, s, "archive-fixture"); goto done; }
     }
+    if (unavailable) {
+        const char *setup = "set -eu; export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
+                            "printf '%s\\n' "
+                            "'int main(void) { fprintf(stderr, \"cx: fixture: missing module sys.fixture_net\\n\"); return 1; }' "
+                            "> tools/derive.cx; git add tools/derive.cx; "
+                            "git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm fixture-child; "
+                            "printf 'input\\tvalue\\n' > build/precheck-new.tsv";
+        if (run(setup, fx)) { ck(0, s, "fixture-child"); goto done; }
+    }
     if (!strcmp(s, "derive")) {
         int setup = run("printf '%s\\n' '# Precheck' '[Readme](README.md)' > precheck-doc.md && "
                         "printf '%s\\n' '# precheck table' 'input\tvalue' > build/precheck-new.tsv", fx);
@@ -209,6 +219,15 @@ int main(int argc, char **argv) {
         ck(!ovf && !run(c, fx) && !strcmp(before, out), s, "source-index-and-archive-metadata-untouched");
         goto done;
     }
+    if (unavailable) {
+        rc = run("exec sh ./unisacc.com tools/precommit.cx -- --precheck build/precheck-new.tsv", fx);
+        ck(rc == 1 && has_line(out, "PRECHECK gate=derive verdict=BLOCKED", "rc=1") &&
+           !strstr(out, "PRECHECK_SUMMARY blocked=0 "), s, "unavailable-is-not-pass");
+        ck(has_line(out, "DERIVE_GATE_UNAVAILABLE", "rc=1") &&
+           strstr(out, "cx: fixture: missing module sys.fixture_net"), s, "unavailable-keeps-child-diagnostic");
+        ck(!run("git diff --cached --name-only; sha256sum .git/index", fx) && !strcmp(before, out), s, "index-unchanged");
+        goto done;
+    }
     rc = run(!strcmp(s, "derive")
              ? "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck precheck-doc.md build/precheck-new.tsv"
              : !strcmp(s, "pass")
@@ -216,7 +235,14 @@ int main(int argc, char **argv) {
                : "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck tools/flowrun.cx", fx);
     if (!strcmp(s, "pass")) {
         ck(rc == 0 && strstr(out, "PRECHECK_SUMMARY blocked=0 ") != 0, s, "summary-blocked-0");
-        ck(strstr(out, "verdict=BLOCKED") == 0 && strstr(out, "PRECHECK gate=ratchets verdict=PASS") != 0, s, "all-pass");
+        ck(!strstr(out, "verdict=BLOCKED") && has_line(out, "PRECHECK gate=ratchets verdict=PASS", "rc=0"), s, "all-pass");
+        const char *lp = strstr(out, "PRECHECK_LOG path=");
+        char raw[600];
+        if (lp) lp += 18;
+        const char *le = lp ? strchr(lp, '\n') : 0;
+        int have_raw = lp && le && le - lp < sizeof raw && !mm_copy(raw, sizeof raw, lp, le - lp);
+        if (have_raw) raw[le - lp] = 0;
+        ck(have_raw && sy_is_reg(raw) == 1, s, "green-raw-log-retained");
         ck(strstr(out, "PRECHECK_RATCHET\tcxtrunc\tscope=paths\n") != 0 &&
            strstr(out, "PRECHECK_RATCHET\tverwriter\tscope=global\n") != 0, s, "local-and-global-scopes");
         ck(strstr(out, "PRECHECK_PHASE\tname=precommit-startup\tms=") &&
