@@ -14,6 +14,7 @@
  */
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
+#pragma unisa use sys.proc
 #pragma unisa use sys.env
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
@@ -191,17 +192,157 @@ static void walk_cand(const char *root, const char *rel, int depth, StrVec *out)
     if (next < 0) die("cand-readdir");
 }
 
+static int is_ext_dir_link(const char *path) {
+    sy_stat_t lst, st;
+    if (sy_lstat(path, &lst) != 0 || lst.kind != 'l') return 0;
+    if (sy_stat(path, &st) != 0 || st.kind != 'd') return 0;
+    char tgt[4096];
+    int n = sy_readlink(path, tgt, (int)sizeof tgt - 1);
+    if (n <= 0) return 0;
+    tgt[n] = 0;
+    /* External std-materialize --link targets are absolute paths (e.g. ~/.cache/unisacc/std/...) */
+    return tgt[0] == '/';
+}
+
+static int has_external_mirror_links(const char *root) {
+    static const char *dirs[2] = { "cx", "ext" };
+    for (int i = 0; i < 2; i++) {
+        char p[4400];
+        if (cx_fmt(p, sizeof p, "%s/%s", root, dirs[i])) continue;
+        sy_dir_t d;
+        if (sy_dir_open(&d, p) != 0) continue;
+        int next;
+        while ((next = sy_dir_next(&d)) == 1) {
+            if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
+            char sub[4400];
+            if (!cx_fmt(sub, sizeof sub, "%s/%s", p, d.name) && is_ext_dir_link(sub)) {
+                sy_dir_close(&d);
+                return 1;
+            }
+        }
+        sy_dir_close(&d);
+    }
+    return 0;
+}
+
+static void copy_file_or_link(const char *src, const char *dst) {
+    if (sy_link(src, dst) == 0) return;
+    size_t n = 0;
+    char *b = cx_read(src, &n);
+    if (!b) die("view-read");
+    if (cx_write(dst, b, (long)n) != 0) { mm_free(b); die("view-write"); }
+    mm_free(b);
+}
+
+static void mirror_tree_to_view(const char *src, const char *dst, int depth) {
+    if (depth > 48) die("view-depth");
+    sy_stat_t lst;
+    if (sy_lstat(src, &lst) != 0) return;
+    if (lst.kind == 'l') {
+        if (is_ext_dir_link(src)) {
+            if (sy_mkdir_all(dst, 0700) != 0) die("view-mkdir");
+            sy_dir_t d;
+            if (sy_dir_open(&d, src) != 0) die("view-opendir-ext");
+            int next;
+            while ((next = sy_dir_next(&d)) == 1) {
+                if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
+                char s2[4400], d2[4400];
+                if (cx_fmt(s2, sizeof s2, "%s/%s", src, d.name) ||
+                    cx_fmt(d2, sizeof d2, "%s/%s", dst, d.name)) die("view-path");
+                mirror_tree_to_view(s2, d2, depth + 1);
+            }
+            sy_dir_close(&d);
+            return;
+        }
+        char tgt[4096];
+        int n = sy_readlink(src, tgt, (int)sizeof tgt - 1);
+        if (n <= 0) die("view-readlink");
+        tgt[n] = 0;
+        if (sy_symlink(tgt, dst) != 0) die("view-symlink");
+        return;
+    }
+    if (lst.kind == 'f') {
+        copy_file_or_link(src, dst);
+        return;
+    }
+    if (lst.kind != 'd') return;
+    if (sy_mkdir_all(dst, 0700) != 0) die("view-mkdir");
+    sy_dir_t d;
+    if (sy_dir_open(&d, src) != 0) die("view-opendir");
+    int next;
+    while ((next = sy_dir_next(&d)) == 1) {
+        if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
+        char s2[4400], d2[4400];
+        if (cx_fmt(s2, sizeof s2, "%s/%s", src, d.name) ||
+            cx_fmt(d2, sizeof d2, "%s/%s", dst, d.name)) die("view-path");
+        mirror_tree_to_view(s2, d2, depth + 1);
+    }
+    sy_dir_close(&d);
+}
+
+static void rm_view_tree(const char *p, int depth) {
+    if (depth > 48) return;
+    sy_stat_t lst;
+    if (sy_lstat(p, &lst) != 0) return;
+    if (lst.kind == 'd') {
+        sy_dir_t d;
+        if (sy_dir_open(&d, p) == 0) {
+            int next;
+            while ((next = sy_dir_next(&d)) == 1) {
+                if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
+                char sub[4400];
+                if (!cx_fmt(sub, sizeof sub, "%s/%s", p, d.name)) rm_view_tree(sub, depth + 1);
+            }
+            sy_dir_close(&d);
+        }
+        (void)sy_rmdir(p);
+    } else {
+        (void)sy_unlink(p);
+    }
+}
+
 static void generate_tsv(const char *root, np_buf *out) {
-    char prod[4400], ident[4400], why[512];
+    char prod[4400], ident[4400], why[512], view[4400];
+    const char *use_root = root;
+    int has_view = 0;
+    view[0] = 0;
+    if (has_external_mirror_links(root)) {
+        const char *tmp = sy_tmpdir();
+        if (cx_fmt(view, sizeof view, "%s/lane-inputs-view-%d", tmp ? tmp : "/tmp", (int)sy_pid())) die("view-path");
+        rm_view_tree(view, 0);
+        if (sy_mkdir_all(view, 0700) != 0) die("view-root-mkdir");
+        static const char *items[13] = {
+            "src", "cx", "ext", "include", "exec", "weights", "seed",
+            "kernel", "iterate", "build", "tools", "cxroot.tsv", "unisacc.com"
+        };
+        for (int i = 0; i < 13; i++) {
+            char s[4400], d[4400];
+            if (cx_fmt(s, sizeof s, "%s/%s", root, items[i]) ||
+                cx_fmt(d, sizeof d, "%s/%s", view, items[i])) die("view-path");
+            mirror_tree_to_view(s, d, 0);
+        }
+        use_root = view;
+        has_view = 1;
+    }
     if (cx_fmt(prod, sizeof prod, "%s/unisacc.com", root) ||
-        cx_fmt(ident, sizeof ident, "%s/seed/ident.c", root)) die("path-bound");
+        cx_fmt(ident, sizeof ident, "%s/seed/ident.c", use_root)) {
+        if (has_view) rm_view_tree(view, 0);
+        die("path-bound");
+    }
+    if (sy_exists(prod) != 1) {
+        char cwd[4096];
+        if (sy_cwd(cwd, (long)sizeof cwd) == 0 && !cx_fmt(prod, sizeof prod, "%s/unisacc.com", cwd) && sy_exists(prod) == 1) {
+            /* use absolute launcher from caller cwd */
+        }
+    }
 
     /* 1. Run seed/ident.c ROOT list-current via unisacc.com */
-    char *av[] = { "sh", prod, ident, "--", (char *)root, "list-current", 0 };
+    char *av[] = { "sh", prod, ident, "--", (char *)use_root, "list-current", 0 };
     np_result r = {0};
-    if (np_run(av, root, 0, 50, &r, why, sizeof why) || r.rc != 0 || !r.out || !r.outn) {
+    if (np_run(av, use_root, 0, 50, &r, why, sizeof why) || r.rc != 0 || !r.out || !r.outn) {
         if (r.err && r.errn) fprintf(stderr, "%.*s\n", (int)r.errn, r.err);
         np_free(&r);
+        if (has_view) rm_view_tree(view, 0);
         die("sid-list-current-failed");
     }
 
@@ -258,7 +399,7 @@ static void generate_tsv(const char *root, np_buf *out) {
 
     /* 2. Pure-B extension library sources: ext/ files not in SID */
     StrVec ext_all = {0};
-    walk_ext(root, "ext", 0, &ext_all);
+    walk_ext(use_root, "ext", 0, &ext_all);
     sv_sort_uniq(&ext_all);
 
     StrVec lane_b = {0};
@@ -289,9 +430,10 @@ static void generate_tsv(const char *root, np_buf *out) {
         np_free(&gr);
     } else {
         for (int i = 0; i < c_nrules; i++) {
-            if (!tx_eqz(c_rules[i].kind, "exclude")) walk_cand(root, c_rules[i].path, 0, &cand_all);
+            if (!tx_eqz(c_rules[i].kind, "exclude")) walk_cand(use_root, c_rules[i].path, 0, &cand_all);
         }
     }
+    if (has_view) rm_view_tree(view, 0);
     sv_sort_uniq(&cand_all);
 
     StrVec lane_a_model = {0};
