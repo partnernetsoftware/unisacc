@@ -1106,7 +1106,6 @@ tape_run_x86_64:
     movq 48(%rsp,%rax,8),%r9
     shrl $4,%r10d
     movq 48(%rsp,%r10,8),%rax
-#ifndef TAPE_KERNEL_L0
     cmpq $3,%rdi
     jne .Lrun_sys_call
     /* Linux tape uses MAP_SHARED/PRIVATE and MAP_ANONYMOUS. Do not
@@ -1117,13 +1116,10 @@ tape_run_x86_64:
     andl $3,%r8d
     shrl $3,%r10d
     orl %r10d,%r8d
-#endif
     jmp .Lrun_sys_call
 .Lrun_sys_short:
-#ifndef TAPE_KERNEL_L0
     cmpq $8,%rdi
     je .Lrun_fstat
-#endif
     xorl %eax,%eax
 .Lrun_sys_call:
     subq $16,%rsp
@@ -1133,7 +1129,6 @@ tape_run_x86_64:
 .Lrun_sys_result:
     movq %rax,48(%rsp)
     jmp .Lrun_next
-#ifndef TAPE_KERNEL_L0
 .Lrun_sys_einval:
     movq $-22,%rax
     jmp .Lrun_sys_result
@@ -1160,6 +1155,10 @@ tape_run_x86_64:
     cmpq %r9,%rax
     jbe .Lrun_fstat_call
 .Lrun_fstat_mapped:
+#ifdef TAPE_KERNEL_L0
+    movq $-14,%rax
+    jmp .Lrun_sys_result
+#else
     subq $16,%rsp
     movq %rsi,(%rsp)
     movq %r11,8(%rsp)
@@ -1171,6 +1170,7 @@ tape_run_x86_64:
     addq $16,%rsp
     testq %rax,%rax
     jnz .Lrun_sys_result
+#endif
 .Lrun_fstat_call:
     subq $80,%rsp
     movq %rdi,8(%rsp)
@@ -1232,7 +1232,6 @@ tape_run_x86_64:
 .Lrun_fstat_done:
     addq $80,%rsp
     jmp .Lrun_sys_result
-#endif
 .Lrun_mem_builtin:
     movq 48(%rsp,%rcx,8),%rsi
     movq 48(%rsp,%rdx,8),%rdx

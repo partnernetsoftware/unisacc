@@ -14,6 +14,7 @@
 #pragma unisa use mem.heap
 #pragma unisa use sys.sha
 #pragma unisa use mem.bytes
+#pragma cx use sys.kernel
 /* Shared per-process embedded-carrier tape runtime for lnx/x86_64 (m53, packmodel, batch 1+):
  * - Zero dependency on runtime.stream_attributes (no native cxsa_valid, no fallback).
  * - ONE shared TapeRuntime per process: locates the P4 footer once, scans P4 once to index all
@@ -125,7 +126,8 @@ typedef struct {
     void *bind_fn;
     void *disp_fn;
     void *run_fn;
-    int use_portable;
+    SyKernelBlob executor_blob;
+    int use_l0;
     unsigned char *vm_mem;
     long vm_mem_cap;
     unsigned char *vm_ibm;
@@ -197,7 +199,8 @@ static int tape_sel_init(void) {
     e = executor_sel_triple(tn_self());
     if (!e) return -1;
     if (!m53_m1_eq(e->executor, 3L, "asm", 3L) &&
-        !m53_m1_eq(e->executor, 8L, "portable", 8L)) return -2;
+        !m53_m1_eq(e->executor, 8L, "portable", 8L) &&
+        !m53_m1_eq(e->executor, 8L, "asm-blob", 8L)) return -2;
     g_m53_sel = e;
     return 0;
 }
@@ -744,6 +747,7 @@ static void tape_zero_fast(unsigned char *p, long n) {
 
 static void tape_rt_drop(TapeRuntime *rt) {
     tsl_unload(&rt->tsl);
+    sy_kernel_blob_drop(&rt->executor_blob);
     if (rt->mf) { mm_free(rt->mf); rt->mf = 0; }
     rt->mf_len = 0;
     rt->fdir_n = 0;
@@ -1029,6 +1033,33 @@ static unsigned char *tape_fdir_read_checked(int fd, const TapeFDirEntry *e, int
     return buf;
 }
 
+static int tape_rt_load_executor(int fd, const TapeFDirEntry *dir, int n, SyKernelBlob *blob,
+                                 const char **reason, int *detail) {
+    static const char header[] = "# tape-executor-v1 abi=sysv-tape-vm-v1\n";
+    long ident_n, code_n;
+    unsigned char *ident = tape_fdir_read_checked(fd, tape_fdir_find(dir, n, "tape/executor/identity.tsv"),
+                                                  3, 8192, &ident_n, reason, detail);
+    if (!ident) return -1;
+    unsigned char *code = tape_fdir_read_checked(fd, tape_fdir_find(dir, n, "tape/executor/x86_64"),
+                                                 4, M53_M1_MAX_SO, &code_n, reason, detail);
+    if (!code) { mm_free(ident); return -1; }
+    unsigned char digest[32];
+    char hex[65];
+    tape_sha32(code, code_n, digest);
+    m53_m1_hex(digest, hex);
+    int valid = ident_n > (long)sizeof header - 1 &&
+                m53_m1_eq((const char *)ident, (long)sizeof header - 1, header, (long)sizeof header - 1) &&
+                m53_m1_check_mf_line((const char *)ident, ident_n, "x86_64", hex, code_n) == 0;
+    int rc = valid ? sy_kernel_blob_load(code, code_n, 2, 0, blob) : -1;
+    mm_free(code); mm_free(ident);
+    if (rc) {
+        *reason = valid ? "embed-executor-map-failed" : "embed-executor-identity-mismatch";
+        *detail = rc;
+        return -1;
+    }
+    return 0;
+}
+
 static int m53_fd_pread(int fd, long size, long off, unsigned char *b, long n) {
     if (off < 0 || n < 0 || off > size || n > size - off) return 0;
     if (n == 0) return 1;
@@ -1242,9 +1273,17 @@ static int tape_rt_ensure(TapeUnitState *u, const TapeUnitSpec *sp, const char *
         return tape_unit_fail(u, sp, er ? er : "embed-pkg-decode-failed", ed);
     }
     mm_fill(&new_tsl, (long)sizeof new_tsl, 0, (long)sizeof new_tsl);
-    int is_portable = m53_m1_eq(g_m53_sel->executor, 8L, "portable", 8L) ||
-                      (sp->so_leaf && sp->so_leaf[0] == '-' && sp->so_leaf[1] == 0);
-    if (!is_portable) {
+    SyKernelBlob new_blob = {0};
+    int is_blob = m53_m1_eq(g_m53_sel->executor, 8L, "asm-blob", 8L);
+    int use_l0 = is_blob || m53_m1_eq(g_m53_sel->executor, 8L, "portable", 8L) ||
+                 (sp->so_leaf && sp->so_leaf[0] == '-' && sp->so_leaf[1] == 0);
+    if (is_blob) {
+        if (tape_rt_load_executor(*fd_inout, new_fdir, new_fn, &new_blob, &er, &ed)) {
+            mm_free(mf_buf);
+            tape_rt_drop(rt); rt->state = M53_M1_REFUSED;
+            return tape_unit_fail(u, sp, er, ed);
+        }
+    } else if (!use_l0) {
         so_buf = tape_fdir_read_checked(*fd_inout, tape_fdir_find(new_fdir, new_fn, sp->so_key),
                                         1, M53_M1_MAX_SO, &so_len, &er, &ed);
         if (!so_buf) {
@@ -1294,7 +1333,8 @@ static int tape_rt_ensure(TapeUnitState *u, const TapeUnitSpec *sp, const char *
     rt->bind_fn = new_bind;
     rt->disp_fn = new_disp;
     rt->run_fn = new_run;
-    rt->use_portable = is_portable;
+    rt->executor_blob = new_blob;
+    rt->use_l0 = use_l0;
     m53_m1_cpy(rt->cache.path, (long)sizeof rt->cache.path, cpath);
     rt->cache.dev = st_inout->dev;
     rt->cache.ino = st_inout->ino;
@@ -1306,6 +1346,13 @@ static int tape_rt_ensure(TapeUnitState *u, const TapeUnitSpec *sp, const char *
     rt->state = M53_M1_READY;
     rt->boot_count++;
     rt->boot_ns += (tape_mono_ns() - t0);
+    const char *trace = sy_env("UNISACC_TAPE_EXECUTOR_TRACE");
+    if (trace && trace[0] == '1' && trace[1] == 0) {
+        char line[80];
+        if (!cx_fmt(line, sizeof line, "TAPE_EXECUTOR name=%s target=%s\n",
+                    rt->executor_blob.entry || !rt->use_l0 ? "asm" : "portable", tn_self()))
+            (void)sy_write_all(2, line, m53_m1_len(line, sizeof line));
+    }
     return 0;
 }
 
@@ -1346,7 +1393,7 @@ static int tape_unit_ensure_slice(TapeUnitState *u, const TapeUnitSpec *sp,
 
     sc = tape_slice_cache_find(rt, sp->sl_key);
     if (sc) {
-        if (rt->use_portable && tape_unit_check_portable_hosts(sc->slice, sp->allowed_host_mask) != 0) {
+        if (rt->use_l0 && tape_unit_check_portable_hosts(sc->slice, sp->allowed_host_mask) != 0) {
             tape_unit_drop_slice(u);
             return tape_unit_fail(u, sp, "embed-portable-host-op-disallowed", 1);
         }
@@ -1412,7 +1459,7 @@ static int tape_unit_ensure_slice(TapeUnitState *u, const TapeUnitSpec *sp,
     /* Portable path zeroes args[8] (no host dispatcher): refuse any slice declaring HOST slots
      * outside CRT slot 0 (exit, handled natively inside tape_run_cx) and unused slot 2 (write stub;
      * executing slot 2 at runtime still fails closed in tape_run_cx with fail_host). */
-    if (rt->use_portable && tape_unit_check_portable_hosts(sl_buf, sp->allowed_host_mask) != 0) {
+    if (rt->use_l0 && tape_unit_check_portable_hosts(sl_buf, sp->allowed_host_mask) != 0) {
         mm_free(sl_buf);
         tape_unit_drop_slice(u);
         return tape_unit_fail(u, sp, "embed-portable-host-op-disallowed", 1);
@@ -1547,7 +1594,7 @@ static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
     long brc, rrc, ret;
     int i, det = 0, ibm_cached;
 
-    if (!u->slice || (!rt->use_portable && (!rt->tsl[TSL_I_BASE] || !rt->bind_fn || !rt->disp_fn || !rt->run_fn))) {
+    if (!u->slice || (!rt->use_l0 && (!rt->tsl[TSL_I_BASE] || !rt->bind_fn || !rt->disp_fn || !rt->run_fn))) {
         tape_emit_refuse(sp->refuse_tag, "embed-vm-call-failed", -1);
         return -2L;
     }
@@ -1635,7 +1682,7 @@ static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
     }
     ibm = slot->ibm;
 
-    if (!rt->use_portable) {
+    if (!rt->use_l0) {
         brc = tsl_call2(&rt->tsl, rt->bind_fn, (long)mem, (long)memlimit);
         if (brc != 0L) {
             tape_emit_refuse(sp->refuse_tag, "embed-vm-call-failed", (int)brc);
@@ -1654,13 +1701,17 @@ static long tape_unit_vm_exec(TapeUnitState *u, const TapeUnitSpec *sp,
     args[5] = (unsigned long long)guest_argv;
     args[6] = (unsigned long long)result;
     args[7] = (unsigned long long)u->slice_len;
-    args[8] = rt->use_portable ? (sp->allowed_host_mask ? (unsigned long long)tape_host_l0_dispatch : 0ULL)
+    args[8] = rt->use_l0 ? (sp->allowed_host_mask ? (unsigned long long)tape_host_l0_dispatch : 0ULL)
                                : (unsigned long long)rt->disp_fn;
     args[9] = (unsigned long long)mem;
     args[10] = (unsigned long long)ibm;
     args[11] = ibitmap_cap;
 
-    rrc = rt->use_portable ? (long)tape_run_cx(args) : tsl_call2(&rt->tsl, rt->run_fn, (long)args, 0L);
+    if (rt->executor_blob.entry) {
+        rrc = (long)sy_kernel_blob_call1(&rt->executor_blob, (uint64_t)args);
+    } else {
+        rrc = rt->use_l0 ? (long)tape_run_cx(args) : tsl_call2(&rt->tsl, rt->run_fn, (long)args, 0L);
+    }
     if (!ibm_cached && result[0] == 0ULL) {
         slot->slice = u->slice;
         slot->slice_len = u->slice_len;
