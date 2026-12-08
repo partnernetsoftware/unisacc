@@ -337,7 +337,7 @@ static int incomplete(const char *rows, long rn, const char *mark, const char *t
  * gt_builtin(与表逐行相同,check-precommit-gates 用 --gates 对拍);表在但缺某门的行,该门按失败处理,不放行。 */
 static const char gt_builtin[] =
     "manifest\tACMRD\ttests/manifests tests/batches.tsv tests/coverage.tsv tools/batch-packages-gen.cx\n"
-    "tables\tACMRD\ttests/manifests tests/batches.tsv tests/coverage.tsv tests/tools-compile-sources.tsv\n"
+    "tables\tACMRDT\ttests/manifests tests/batches.tsv tests/coverage.tsv tests/tools-compile-sources.tsv tools/tables-gen.cx\n"
     "toolsreg\tADRT\ttools/*.cx\n"
     "runlist\tACMR\ttests/coverage.tsv tests/batches.tsv tests/batch-product-inputs.tsv\n"
     "facts\tACMR\tinclude exec/facts\n"
@@ -6082,6 +6082,13 @@ static void pc_heal_gate(const char *gate, int pass, int *ok, int *fail) {
 int main(int argc, char **argv) {
     long sn, rn, at; int staged = 0, blocked = 0, lint_absent = 0, snap_active = 0, snap_cli = 0;
     int heal_only = argc == 2 && tx_eqz(argv[1], "--merge-tables");
+    char **table_parents = 0;
+    if (argc == 4 && tx_eqz(argv[1], "--table-parents")) {
+        const char *idx = sy_env("GIT_INDEX_FILE");
+        if (!idx || !*idx || !tx_eqz(sy_env_or("UNISACC_PRECOMMIT_NO_ISOLATE", ""), "1")) return 2;
+        table_parents = argv + 2;
+        argc = 1;
+    }
     int heal = heal_only || tx_eqz(sy_env_or("UNISACC_MERGE_HEAL_TABLES", ""), "1");
     int heal_ok = 0, heal_fail = 0;
     char identity_root[4096];
@@ -6292,13 +6299,20 @@ int main(int argc, char **argv) {
           int tex2 = pc_exists_checked("tables", "tools/tables-gen.cx");
           if (tex2 < 0) blocked++;
           else if (tex2 == 1) {
-              char *tg[] = {"sh", "./unisacc.com", "tools/tables-gen.cx", "--", lane_manifest ? "--shape" : "--check", "--index", 0}; long tn2; char *to;
+              char *tg[] = {"sh", "./unisacc.com", "tools/tables-gen.cx", "--", lane_manifest ? "--shape" : "--check",
+                            "--index", "--legacy-ratchet", table_parents ? "--parents" : 0,
+                            table_parents ? table_parents[0] : 0, table_parents ? table_parents[1] : 0, 0};
+              long tn2; char *to;
               cur_gate = "tables"; slurp_okrc = lane_manifest ? 2 : 1; to = slurp(tg, &tn2); slurp_okrc = 0; cur_gate = 0;
               ran = slurp_last_rc == 0;
               if (!to) { sy_eprintf("precommit: BLOCKED tables-gen --check --index did not run or hard error\n"); blocked++; }
               else {
                   long at4 = 0;
                   while (at4 < tn2) { long e = tx_chr(to + at4, tn2 - at4, '\n'), l = e < 0 ? tn2 - at4 : e;
+                      if (tx_prefix(to + at4, l, "LEGACY_BATCH\t", 13)) {
+                          sy_eprintf("precommit: BLOCKED registration requires manifest: %.*s\n", (int)l, to + at4);
+                          blocked++;
+                      }
                       if (tx_prefix(to + at4, l, "MALFORMED\t", 10) ||
                           (!lane_manifest && (tx_prefix(to + at4, l, "MISSING\t", 8) || tx_prefix(to + at4, l, "STALE\t", 6)))) {
                           if (lane_manifest)

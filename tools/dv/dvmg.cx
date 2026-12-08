@@ -211,6 +211,7 @@ int mg_tlib_max(const char *rd, const char *path) {
    剩余三阶段齐全的普通文件逐个 git merge-file(临时目录内)再 hash-object -w 与 update-index --cacheinfo 收口;仍有冲突即报冲突。
    不用 stash、reset、clean、checkout、read-tree -u、checkout-index。 */
 static char mg_idx[PW], mg_tmp[PW], mg_base[PW];
+static char mg_incoming[48];
 enum { MG_PW = 1024 };
 typedef struct { char path[MG_PW]; char mode[3][8]; char sha[3][48]; int has[3]; } mg_ent;
 #define MG_UMAX 128
@@ -291,6 +292,7 @@ int mg_try(const char *rd, const char *ours, const char *theirs, char *tree, int
     static char ub[1 << 16]; char base[128], buf[512]; int n, i, k = 0, r;
     const char *g = mg_gate();
     if (g) { if (why && wcap > 0) F(why, wcap, "refused: %s", g); return mg_refuse("mg_try", g); }
+    if (tx_copy(mg_incoming, sizeof mg_incoming, theirs, strlen(theirs))) return -1;
     {   char *v[] = {"git", "-C", (char *)rd, "merge-base", (char *)ours, (char *)theirs, 0};
         if (dvb_runcap(v, base, sizeof base) != 0) F(base, sizeof base, "4b825dc642cb6eb9a060e54bf8d69288fbee4904"); else dvb_chomp(base); }
     (void)sy_unlink(mg_idx);
@@ -549,7 +551,7 @@ static void mg_precommit_progress(const char *path, char *gate, size_t cap) {
     }
 }
 
-static int mg_lane_precommit(const char *root, const char *wt, const char *gd, int heal) {
+static int mg_lane_precommit(const char *root, const char *wt, const char *gd, int heal, const char *ours, const char *incoming) {
     if (sr_write_space("merge-precommit", wt) || sr_write_space("merge-precommit", sy_tmpdir())) return 1;
     char prod[PW + 16], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
     char phase[PW + 64], lenv[PW + 100], tenv[PW + 100];
@@ -579,7 +581,7 @@ static int mg_lane_precommit(const char *root, const char *wt, const char *gd, i
     }
     char *v[] = {"env", genv, wenv, ienv, lenv, tenv, "UNISACC_PRECOMMIT_NO_ISOLATE=1",
                  heal ? "UNISACC_MERGE_HEAL_TABLES=1" : "UNISACC_MERGE_HEAL_TABLES=0",
-                 "sh", prod, "tools/precommit.cx", "--", 0};
+                 "sh", prod, "tools/precommit.cx", "--", "--table-parents", (char *)ours, (char *)incoming, 0};
     int launch = np_run(v, wt, 0, (int)(cl_batch_budget_ms() / 1000), &r, why, sizeof why);
     int rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
     if (!rc) {
@@ -1342,7 +1344,7 @@ static int mg_lane_derive_in(const char *main_root, const char *root, const char
         printf("MERGE_HINT\tlane-derive-check-failed\tphase=check\tbound_s=%d\tonly=%s\t%s\n", (int)(cl_batch_budget_ms() / 1000), names, tail); return 1;
     }
     if (new_tool) {
-        if (mg_lane_precommit(root, wt, gd, 0)) return 1;
+        if (mg_lane_precommit(root, wt, gd, 0, old, theirs)) return 1;
         if (mg_lane_qualify(root, wt, gd, tree, enabled ? key : 0)) return 1;
         char checked[64];
         step_rc = mg_git(rd, write, checked, sizeof checked);
@@ -1834,7 +1836,7 @@ int mg_resolve(const char *root, const char *rd, const char *old, int nu, const 
         else dvb_chomp(tree);
     }
     if (!fail) {
-        if (mg_lane_precommit(root, wt, gd, 1)) { printf("MERGE_HINT\tmerge-gate-blocked\t提交门未过,合并提交不落 ref;共享索引、工作区与 HEAD 均未改动\n"); fail = 1; }
+        if (mg_lane_precommit(root, wt, gd, 1, old, mg_incoming)) { printf("MERGE_HINT\tmerge-gate-blocked\t提交门未过,合并提交不落 ref;共享索引、工作区与 HEAD 均未改动\n"); fail = 1; }
         else {
             char chk[128];
             if (mg_git(rd, wtree, chk, sizeof chk)) fail = 1;

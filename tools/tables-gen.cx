@@ -14,6 +14,8 @@
  * --write: regenerates: a STALE row is replaced in place by the manifest's row, a MISSING batch or coverage row
  *   is appended, a MISSING compile row is inserted in byte order.  Unlike reg-manifest --write, the manifest wins.
  * --index: read manifests and tables from the git index (precommit); read-only, refused with --write.
+ * --legacy-ratchet: indexed batches without a manifest must already have been legacy in a parent.
+ * --parents OURS THEIRS: verified parents of a private merge; ordinary commits use HEAD and MERGE_HEAD.
  * Last line: TABLES_GEN<TAB>manifests=N<TAB>stale=N<TAB>written=N<TAB>legacy=N<TAB>hard=N. */
 #pragma unisa use sys.fs
 #pragma unisa use sys.io
@@ -202,19 +204,124 @@ static int tg_stem(const char *name, size_t l, char *stem, size_t cap) {
     return 1;
 }
 
+typedef struct { const char *p; long n; } TgKey;
+typedef struct { char *wire; TgKey *key; size_t n; } TgKeys;
+
+static int tg_key_cmp(const void *a, const void *b) {
+    const TgKey *x = a, *y = b;
+    long n = x->n < y->n ? x->n : y->n;
+    int order = memcmp(x->p, y->p, (size_t)n);
+    return order ? order : x->n < y->n ? -1 : x->n > y->n;
+}
+
+static int tg_key_has(const TgKeys *set, const TgKey *key) {
+    size_t lo = 0, hi = set->n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int order = tg_key_cmp(key, &set->key[mid]);
+        if (!order) return 1;
+        if (order < 0) hi = mid; else lo = mid + 1;
+    }
+    return 0;
+}
+
+static int tg_load_keys(TgKeys *set, char **v, int manifests) {
+    size_t n = 0, rows = 0;
+    if (cx_runv_timeout(v, 20, &set->wire, &n)) return 1;
+    if (!n) return 0;
+    char sep = manifests ? 0 : '\n';
+    for (size_t i = 0; i < n; i++) rows += set->wire[i] == sep;
+    rows += set->wire[n - 1] != sep;
+    set->key = mm_alloc(rows * sizeof(*set->key));
+    if (!set->key) return 1;
+    for (size_t at = 0; at < n;) {
+        const char *p = set->wire + at;
+        long e = tx_chr(p, (long)(n - at), sep);
+        long len = e < 0 ? (long)(n - at) : e;
+        if (manifests) {
+            if (len > 20 && tx_prefix(p, len, "tests/manifests/", 16) && tx_suffix(p, len, ".tsv", 4))
+                set->key[set->n++] = (TgKey){p + 16, len - 20};
+        } else if (len && *p != '#') {
+            long k = tx_chr(p, len, '\t');
+            if (!(at == 0 && tx_same(p, k < 0 ? len : k, "id", 2))) {
+                if (k <= 0) return 1;
+                set->key[set->n++] = (TgKey){p, k};
+            }
+        }
+        at += (size_t)len + 1;
+    }
+    qsort(set->key, set->n, sizeof(*set->key), tg_key_cmp);
+    return 0;
+}
+
+static int tg_legacy_parent(const char *ref, const char *reason, TgKeys *batch, TgKeys *manifest) {
+    char spec[96], oid[48], *o = 0;
+    size_t n = 0;
+    if (cx_fmt(spec, sizeof spec, "%s^{commit}", ref)) return 1;
+    char *resolve[] = {"git", "rev-parse", "-q", "--verify", "--end-of-options", spec, 0};
+    int rc = cx_runv_timeout(resolve, 10, &o, &n);
+    if (rc == 1 && !reason) { mm_free(o); return 0; }
+    int bad = rc || n != 41 || o[40] != '\n' || tx_copy(oid, sizeof oid, o, 40);
+    mm_free(o);
+    if (bad || (reason && !tx_eqz(oid, ref)) || cx_fmt(spec, sizeof spec, "%s:tests/batches.tsv", oid)) return 1;
+    char *files[] = {"git", "ls-tree", "-r", "--name-only", "-z", oid, "--", "tests/manifests", 0};
+    if (tg_load_keys(manifest, files, 1)) return 1;
+    char *rows[] = {"git", "show", spec, 0};
+    if (!tg_load_keys(batch, rows, 0)) return 0;
+    char *table[] = {"git", "ls-tree", "--name-only", oid, "--", "tests/batches.tsv", 0};
+    rc = cx_runv_timeout(table, 10, &o, &n);
+    mm_free(o);
+    return rc || n != 0;
+}
+
+static int tg_legacy_check(const char *ours, const char *incoming) {
+    TgKeys batch[3] = {0}, manifest[3] = {0};
+    int rc = 2;
+    char *rows[] = {"git", "show", ":tests/batches.tsv", 0};
+    char *files[] = {"git", "ls-files", "-z", "--", "tests/manifests", 0};
+    if (tg_load_keys(&batch[0], rows, 0) || tg_load_keys(&manifest[0], files, 1) ||
+        tg_legacy_parent(ours ? ours : "HEAD", ours, &batch[1], &manifest[1]) ||
+        tg_legacy_parent(incoming ? incoming : "MERGE_HEAD", incoming, &batch[2], &manifest[2])) goto done;
+    rc = 0;
+    for (size_t i = 0; i < batch[0].n; i++) {
+        const TgKey *k = &batch[0].key[i];
+        if (tg_key_has(&manifest[0], k)) continue;
+        int withdrawn = tg_key_has(&manifest[1], k) || tg_key_has(&manifest[2], k);
+        if (withdrawn || (!tg_key_has(&batch[1], k) && !tg_key_has(&batch[2], k))) {
+            sy_printf("LEGACY_BATCH\t%.*s\t%s\n", (int)k->n, k->p, withdrawn ? "manifest-withdrawn" : "missing-manifest");
+            rc = 1;
+        }
+    }
+done:
+    for (int i = 0; i < 3; i++) {
+        mm_free(batch[i].key); mm_free(batch[i].wire);
+        mm_free(manifest[i].key); mm_free(manifest[i].wire);
+    }
+    if (rc == 2) sy_printf("MALFORMED\tlegacy-ratchet\tcannot read index or parents\n");
+    return rc;
+}
+
 int main(int argc, char **argv) {
-    const char *root = "."; int check = 0, a, n = 0, t; long legacy = 0; char dir[4400], stem[300], file[300];
+    const char *root = ".", *ours = 0, *incoming = 0; int ratchet = 0;
+    int check = 0, a, n = 0, t; long legacy = 0; char dir[4400], stem[300], file[300];
     for (a = 1; a < argc; a++) {
         if (!strcmp(argv[a], "--check")) check = 1;
         else if (!strcmp(argv[a], "--shape")) tg_shape = 1;
         else if (!strcmp(argv[a], "--write")) tg_write = 1;
         else if (!strcmp(argv[a], "--index")) tg_index = 1;
+        else if (!strcmp(argv[a], "--legacy-ratchet")) ratchet = 1;
+        else if (!strcmp(argv[a], "--parents") && !ours && a + 2 < argc) {
+            ours = argv[++a]; incoming = argv[++a];
+        }
         else if (!strcmp(argv[a], "--root") && a + 1 < argc) root = argv[++a];
-        else { sy_printf("usage: tables-gen.cx -- --check|--write [--index] [--root DIR] | --shape --index\n"); return 2; }
+        else { sy_printf("usage: tables-gen.cx -- --check|--write|--shape [--root DIR] [--index [--legacy-ratchet [--parents OURS THEIRS]]]\n"); return 2; }
     }
-    if (check + tg_write + tg_shape != 1 || (tg_index && tg_write) || (tg_shape && !tg_index)) {
-        sy_printf("usage: tables-gen.cx -- --check|--write [--index] [--root DIR] | --shape --index\n"); return 2;
+    if (check + tg_write + tg_shape != 1 || (tg_index && tg_write) || (tg_shape && !tg_index) ||
+        (ratchet && !tg_index) || (ours && (!ratchet || strlen(ours) != 40 || strlen(incoming) != 40))) {
+        sy_printf("usage: tables-gen.cx -- --check|--write|--shape [--root DIR] [--index [--legacy-ratchet [--parents OURS THEIRS]]]\n"); return 2;
     }
+    int legacy_rc = ratchet ? tg_legacy_check(ours, incoming) : 0;
+    if (legacy_rc == 2) tg_hard++;
     for (t = 0; !tg_shape && t < TG_NT; t++) {
         /* an unreadable table is a hard error only once a manifest row needs it (tg_apply): a tree or index
            with no manifests and no such table has nothing generated to compare */
@@ -266,5 +373,5 @@ int main(int argc, char **argv) {
     }
     sy_printf("TABLES_GEN\tmanifests=%d\tstale=%d\twritten=%d\tlegacy=%ld\thard=%d\n", n, tg_stale, tg_hard ? 0 : tg_written, legacy - n < 0 ? 0 : legacy - n, tg_hard);
     if (tg_hard) return 2;
-    return (tg_stale && !tg_write) ? 1 : 0;
+    return legacy_rc || (tg_stale && !tg_write) ? 1 : 0;
 }
