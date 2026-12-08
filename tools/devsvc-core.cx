@@ -2120,9 +2120,12 @@ static int local_writes_ok(void) { const char *e = getenv("DEVSVC_LOCAL_WRITES")
    本进程根 ROOT 等于标记根或在其下 = 同仓嵌套,继承照旧;不在其下,且 UNISACC_FLOW_ROOT 仍是标记所记的那个继承值,就丢弃它改用 ROOT。
    未带标记的 UNISACC_FLOW_ROOT 视为调用者显式给的,始终保留。返回 0 成功。 */
 static int dv_under(const char *r, const char *top) { long n = (long)strlen(top); return n > 0 && !strncmp(r, top, n) && (r[n] == 0 || r[n] == '/' || top[n - 1] == '/'); }
+static const char *flow_root_for(const char *root) {
+    const char *j = getenv("UNISACC_FLOW_ROOT_JOB"), *fr = getenv("UNISACC_FLOW_ROOT");
+    return fr && *fr && j && *j && !strcmp(fr, j) && !dv_under(root, j) ? 0 : fr;
+}
 static int flow_root_env(const char *root) {
-    const char *j = getenv("UNISACC_FLOW_ROOT_JOB"), *fr = getenv("UNISACC_FLOW_ROOT"); char keep[PW];
-    if (fr && *fr && j && *j && !strcmp(fr, j) && !dv_under(root, j)) fr = 0;
+    const char *fr = flow_root_for(root); char keep[PW];
     if (fr && *fr) { if (snprintf(keep, sizeof keep, "%s", fr) >= (int)sizeof keep) return -1; }
     else if (snprintf(keep, sizeof keep, "%s", root) >= (int)sizeof keep || setenv("UNISACC_FLOW_ROOT", keep, 1)) return -1;
     return setenv("UNISACC_FLOW_ROOT_JOB", keep, 1);
@@ -3037,7 +3040,7 @@ static int shared_checkout_write_gate(const char *root, int use_flow_root, const
         return 1;
     }
     char wt_base[PW + 64], norm_t[PW * 2], rreal[PW], env_ow[64], arg_ow[64], own_wt[PW + 128], cwd_vwt[PW + 128];
-    const char *fr = use_flow_root ? getenv("UNISACC_FLOW_ROOT") : 0, *raw_env = getenv("DEVSVC_OWNER"), *raw_arg = 0;
+    const char *fr = use_flow_root ? flow_root_for(root) : 0, *raw_env = getenv("DEVSVC_OWNER"), *raw_arg = 0;
     const char *base = (path && path[0] == '/') ? "" : (fr && *fr ? fr : root);
     env_ow[0] = 0; arg_ow[0] = 0;
     if (raw_env && *raw_env) (void)norm_owner(raw_env, env_ow, sizeof env_ow);
@@ -3149,8 +3152,12 @@ static int dv_fd_write(const char *root, const char *op, const char *fop, const 
 /* f read PATH [OFF LIM] | f write PATH --from SRC [--expect-sha X] [--mkdir] | f edit PATH --old-file A --new-file B [--expect-sha X] [--all] [--chomp]
    f write PATH --stdin | f edit PATH --stdin [--sep L] [--all] | f edits PATH --stdin [--sep L] [--sep-next L] [--expect-sha X]
    直接调 file 算子(单节点不必过引擎);write/edit 在有实例时先取路径锁。 */
-/* cmd_f has already checked the owner, freeze and path lock. */
-static int f_remove(const char *root, const char *path, const char *expect, ff_out *out) {
+static int f_remove(const char *root, const char *path, const char *expect, ff_out *out, int argc, char **argv) {
+    /* Unlike file.write, the delete uses root directly, not the flow root. */
+    if (shared_checkout_write_gate(root, 0, "F", "rm", path, argc, argv)) {
+        (void)cx_fmt(out->why, sizeof out->why, "remove refused: shared-checkout gate");
+        return 1;
+    }
     char full[PW * 2], target[PW * 2], real_root[PW];
     sy_stat_t st;
     int rc;
@@ -3196,6 +3203,7 @@ static int cmd_f(const char *root, int argc, char **argv) {
     int remove_file = !strcmp(op, "rm");
     if (!remove_file && strcmp(op, "read") && strcmp(op, "write") && strcmp(op, "edit") && strcmp(op, "edits")) return 2;
     wr = strcmp(op, "read") != 0;
+    if (wr && flow_root_env(root)) return 2;
     /* 相对路径必须落在调用者自己的工作树根:继承来的 UNISACC_FLOW_ROOT 指向别的检出时具名拒绝,
        否则 f write cx/x.cx 会静默写进他人工作树(2026-11-22 复现:worktree 内调用落到主检出)。 */
     if (wr && path[0] != '/') {
@@ -3206,7 +3214,7 @@ static int cmd_f(const char *root, int argc, char **argv) {
             return 1;
         }
     }
-    if (wr && shared_checkout_write_gate(root, 1, "F", op, path, argc, argv)) return 1;
+    if (wr && shared_checkout_write_gate(root, !remove_file, "F", op, path, argc, argv)) return 1;
     F(fop, sizeof fop, "file.%s", !strcmp(op, "edits") ? "write" : op);
     ab_kv(&b, "path", path, strlen(path));
     xs = opt(argc, argv, "--expect-sha", "");
@@ -3317,9 +3325,9 @@ static int cmd_f(const char *root, int argc, char **argv) {
         else if (r == 3) { fprintf(stderr, "F\t%s\trefused\tREFUSE writes-need-service: instance lost; nothing written\n", op); return 1; }
         else if (r) { dvb_chomp(resp); fprintf(stderr, "F\t%s\trefused\tlock=%s\t%s\n", op, nm, resp); return 1; }
     }
-    if (flow_root_env(root)) { lk_drop(root); return 2; }
+    if (!wr && flow_root_env(root)) { lk_drop(root); return 2; }
     memset(&o, 0, sizeof o);
-    if (remove_file) r = f_remove(root, path, xs, &o);
+    if (remove_file) r = f_remove(root, path, xs, &o, argc, argv);
     else r = wr ? dv_ff_write(root, op, fop, path, b.p, &o, argc, argv) : ff_run(fop, b.p, &o);
     if (tmpf[0]) sy_unlink(tmpf);
     lk_drop(root);
