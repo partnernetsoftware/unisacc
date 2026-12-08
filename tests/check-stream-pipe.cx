@@ -31,6 +31,7 @@ static char *sp_cat(char *d, const char *s) { char *p = d + strlen(d); while (*s
 static int sp_failed;
 static char sp_prod[4400];
 static char sp_dir[4400];
+static const char *sp_part, *sp_trace;
 /* The route target is this slice's own target (cx/sys/hostid.cx, from exec/facts/pp-targets.tsv):
    the product's `-o` uses its native target, so a hardcoded route would compare two different
    targets on a non-lnx/x86_64 host.  SP_TGT_OVERRIDE exists so the negative control can prove the
@@ -55,9 +56,16 @@ static void sp_put(const char *rel, const char *s) {
     sp_path(p, sizeof p, rel);
     if (cx_write(p, s, strlen(s))) sp_die(rel);
 }
+static void sp_timing(const char *name, const char *state, long ms, int rc) {
+    char row[256];
+    if (!sp_trace || !*sp_trace) return;
+    if (cx_fmt(row, sizeof row, "STREAM_STAGE\tpart=%s\tstage=%s\tstate=%s\tms=%ld\trc=%d\n",
+               sp_part ? sp_part : "all", name, state, ms, rc) ||
+        sy_append_file(sp_trace, row, strlen(row), 0600)) sp_die("stage trace");
+}
 /* Run one shell line in the scratch, 20 s bound. Returns the rc (or -1 on transport);
    stderr is kept in ERR when the caller wants it. */
-static int sp_sh(const char *cmd, char **err, size_t *errn) {
+static int sp_sh(const char *name, const char *cmd, char **err, size_t *errn) {
     char *av[4];
     char *env[4];
     char dl[96];
@@ -79,7 +87,10 @@ static int sp_sh(const char *cmd, char **err, size_t *errn) {
         if (cx_fmt(dl, sizeof dl, "UNISACC_BOUND_DEADLINE_MONO=%.9f", hard) == 0) env[ei++] = dl;
     }
     env[ei] = 0;
+    long started = sy_now_ms();
+    sp_timing(name, "begin", 0, 0);
     t = np_run(av, sp_dir, env, 20, &r, why, sizeof why);
+    sp_timing(name, "end", sy_now_ms() - started, t ? -1 : r.rc);
     if (t) { fprintf(stderr, "check-stream-pipe: transport %s: %s\n", why, cmd); np_free(&r); return -1; }
     /* Diagnostic only (no verdict depends on it): the bytes a stderr compare will see. */
     if (err) {
@@ -107,7 +118,7 @@ static int sp_same(const char *a, const char *b) {
 static int sp_stage(const char *stage, const char *args, const char *in, const char *out, char **err, size_t *errn) {
     char cmd[9000];
     if (cx_fmt(cmd, sizeof cmd, "exec %s stream %s %s < %s > %s", sp_prod, stage, args, in, out)) sp_die("cmd");
-    return sp_sh(cmd, err, errn);
+    return sp_sh(*stage ? stage : "usage", cmd, err, errn);
 }
 /* The whole single-source image pipe for SRC into OUT; rc of the last stage, or
    the first non-zero one. STDERR of the e3 stage goes to E3ERR when asked. */
@@ -148,7 +159,7 @@ static int sp_frame(const char **srcs, int n, const char *frame) {
         sp_cat(cmd, " --in "); sp_cat(cmd, srcs[j]); sp_cat(cmd, "="); sp_cat(cmd, srcs[j]); sp_cat(cmd, ".u1");
     }
     sp_cat(cmd, " > "); sp_cat(cmd, frame);
-    rc = sp_sh(cmd, 0, 0);
+    rc = sp_sh("frame", cmd, 0, 0);
     free(cmd);
     return rc;
 }
@@ -193,7 +204,7 @@ static int sp_multi_tape(const char *frame, const char *first, const char *out, 
 static int sp_ref(const char *flags, const char *out, const char *srcs, char **err, size_t *errn) {
     char cmd[12000];
     if (cx_fmt(cmd, sizeof cmd, "exec %s %s %s %s", sp_prod, flags, out, srcs)) sp_die("cmd");
-    return sp_sh(cmd, err, errn);
+    return sp_sh("reference", cmd, err, errn);
 }
 
 static void sp_attr_table(void) {
@@ -263,25 +274,34 @@ int main(int argc, char **argv) {
     /* Legacy entry points: main = A I B C D H F G (11), e = E G (2), unset = all (12).
        The cell splits main by scenario. E uses a private session: one reference,
        five disjoint 13-unit ranges and one byte comparison over all 65 units. */
-    const char *part = getenv("SP_PART");
+    const char *part = sp_part = getenv("SP_PART");
+    sp_trace = getenv("SP_TRACE");
     int pm = !part || !part[0] || !strcmp(part, "main"), pe = !part || !part[0] || !strcmp(part, "e");
-    int basic=pm, stdio=pm, multi=pm, reject=pm, units=-1, reference=0, finish=0;
+    int basic=pm || (part && !strcmp(part,"basic"));
+    int argv_checks=basic, image=basic, negative=basic, stdio=pm, multi=pm, reject=pm, units=-1, reference=0, finish=0;
     if(!pm && !pe){
-        basic=!strcmp(part,"basic"); stdio=!strcmp(part,"stdio"); multi=!strcmp(part,"multi"); reject=!strcmp(part,"reject");
+        argv_checks=basic || !strcmp(part,"basic-argv");
+        image=basic || !strcmp(part,"basic-image");
+        negative=basic || !strcmp(part,"basic-negative");
+        stdio=!strcmp(part,"stdio"); multi=!strcmp(part,"multi"); reject=!strcmp(part,"reject");
         reference=!strcmp(part,"e-ref"); finish=!strcmp(part,"e-compare");
         if(strlen(part)==3 && part[0]=='e' && part[1]=='-' && part[2]>='0' && part[2]<='4') units=part[2]-'0';
-        if(!basic&&!stdio&&!multi&&!reject&&!reference&&!finish&&units<0)sp_die("unknown SP_PART");
+        if(!argv_checks&&!image&&!negative&&!stdio&&!multi&&!reject&&!reference&&!finish&&units<0)sp_die("unknown SP_PART");
     }
     int cleanup_assert=pm || pe || reject || finish;
-    int want=6*basic+stdio+multi+2*reject+(pe||finish)+cleanup_assert;
-    if (basic) {
+    int want=4*argv_checks+image+negative+stdio+multi+2*reject+(pe||finish)+cleanup_assert;
+    if (argv_checks) {
     sp_ck(sp_stage("", "", "/dev/null", "/dev/null", 0, 0) == 2, "A stream-subcommand");
     sp_attr_table();
+    }
+    if (image) {
     /* B, C: single source -o.  Every reference below passes -O0 explicitly: the pipes are built
        on the O0 route rows, and the product default (no -O) is the O1 route since 55cc27a7e8. */
     rc = sp_ref("-O0 -o", "plain.ref", "plain.c", 0, 0);
     rc2 = sp_image_pipe("plain.c", "plain.pipe", "p", 0, 0);
-    sp_ck(rc == 0 && rc2 == 0 && sp_same("plain.ref", "plain.pipe"), "B plain-image-pipe-cmp");
+    int same = rc == 0 && rc2 == 0 && sp_same("plain.ref", "plain.pipe");
+    sp_ck(same, "B plain-image-pipe-cmp");
+    if(same && !basic)sp_transfer(session,"plain",".ref",1);
     }
     if (stdio) {
     rc = sp_ref("-O0 -o", "hello.ref", "hello.c", 0, 0);
@@ -319,7 +339,8 @@ int main(int argc, char **argv) {
     if (rc2 == 0) rc2 = sp_multi_tape("s65.frame", "m0.c", "s65.pipe", "t");
     sp_ck(rc == 0 && rc2 == 0 && sp_same("s65.ref", "s65.pipe"), "E 65-source-tape-pipe-cmp");
     }
-    if (basic) {
+    if (negative) {
+    if(!basic)sp_transfer(session,"plain",".ref",0);
     /* H: negative control -- the compare must be live.  Force a route target that is NOT this
        slice's own, rebuild the same pipe, and require the byte compare to FAIL.  On a host whose
        own target is the only row the pipe cannot be built at all, which is also a non-equal result
@@ -331,7 +352,7 @@ int main(int argc, char **argv) {
         const char *keep = sp_tgt_override;
         sp_tgt_override = other;
         rc2 = sp_image_pipe("plain.c", "plain.wrong.pipe", "w", 0, 0);
-        sp_ck(rc2 != 0 || !sp_same("plain.ref", "plain.wrong.pipe"), "H wrong-target-pipe-not-equal");
+        sp_ck(rc2 >= 0 && (rc2 != 0 || !sp_same("plain.ref", "plain.wrong.pipe")), "H wrong-target-pipe-not-equal");
         sp_tgt_override = keep;   /* restore this slice's own target (or the env override) */ }
     }
     if (reject) {
