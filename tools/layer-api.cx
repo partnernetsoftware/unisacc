@@ -44,6 +44,7 @@
  * Check: tools/check-layer-api.cx. */
 #pragma unisa use cxlib.tlibpkg
 #pragma cx use cxlib.stdview
+#pragma cx use cxlib.projectroot
 #pragma unisa use sys.env
 #pragma unisa use sys.fs
 #pragma unisa use sys.io
@@ -94,21 +95,6 @@ static int version_allowed(const char *name, const char *v) {
     return 2;
 }
 
-/* 1 when ROOT is itself the top level of a git work tree. */
-static int is_git_root(void) {
-    char *v[6], *o = 0, top[4400];
-    size_t n = 0;
-    int rc;
-    v[0] = "git"; v[1] = "-C"; v[2] = root; v[3] = "rev-parse"; v[4] = "--show-toplevel"; v[5] = 0;
-    rc = cx_runv_timeout(v, 20, &o, &n);
-    if (rc != 0 || !o || n == 0) { mm_free(o); return 0; }
-    while (n > 0 && (o[n - 1] == '\n' || o[n - 1] == '\r')) n--;
-    if (n == 0 || n >= sizeof top) { mm_free(o); return 0; }
-    o[n] = 0;
-    rc = sy_realpath(o, top, sizeof top) >= 0 && tx_eqz(top, root);
-    mm_free(o);
-    return rc;
-}
 
 /* 1 when PATH (N bytes) is a source path of the loaded package pk (unit or exclusion). */
 static int pkg_path(const char *s, long n) {
@@ -121,12 +107,12 @@ static int pkg_path(const char *s, long n) {
 /* 0 when no source path of pk differs between the index and the work tree (untracked included);
    else prints REFUSE lines naming each dirty path and returns 1. Staged-only changes are clean. */
 static int dirty_refuse(void) {
-    char *v[8], *o = 0;
+    char *v[] = {"git", "-C", root, "-c", "status.relativePaths=true", "status",
+                 "--short", "--untracked-files=all", "--", ".", 0};
+    char *o = 0;
     size_t n = 0;
     long i = 0, e;
     int bad = 0;
-    v[0] = "git"; v[1] = "-C"; v[2] = root; v[3] = "status"; v[4] = "--porcelain";
-    v[5] = "--untracked-files=all"; v[6] = 0;
     if (cx_runv_timeout(v, 30, &o, &n) != 0 || !o) { mm_free(o); sy_eprintf("layer-api: git status failed\n"); return 2; }
     while (i < (long)n) {
         e = i;
@@ -293,30 +279,30 @@ static int materialize_snap(const char *snap) {
     return 0;
 }
 
-/* Export the index blobs of every unit and exclusion of pk and of its dependencies into a fresh directory
-   under ROOT/.trash (snap). 0, or 2. */
-static int index_export(char *snap, long sl) {
+/* checkout-index preserves the enclosing repository prefix. The export owns
+   SNAP, while VIEW is the actual project root inside it. */
+static int index_export(char *snap, long sl, const char *prefix, char *view, long vl) {
     char pre[4410], dot[4400], why[512];
     const char *ps[TP_MAXU + TP_MAXX];
     PinEntry pins[64];
     int i, d, np, npins = 0, need_mat = 0;
     if (cx_fmt(dot, sizeof dot, "%s/.trash", root) || cx_fmt(snap, (size_t)sl, "%s/idx-%d-%ld", dot, sy_pid(), sy_now_ms()) ||
-        cx_fmt(pre, sizeof pre, "%s/", snap)) return 2;
+        cx_fmt(pre, sizeof pre, "%s/", snap) || cx_fmt(view, (size_t)vl, "%s/%s", snap, prefix)) return 2;
     (void)sy_mkdir(dot, 0755);
     if (sy_mkdir(snap, 0755)) return 2;
-    if (load_index_pins(pre, snap, pins, 64, &npins)) return 2;
+    if (load_index_pins(pre, view, pins, 64, &npins)) return 2;
     np = 0;
     for (i = 0; i < pk.nunit; i++) ps[np++] = pk.unit[i];
     for (i = 0; i < pk.nexcl; i++) ps[np++] = pk.excl[i];
-    if (export_pkg_paths(pre, snap, ps, np, pins, npins, &need_mat)) return 2;
+    if (export_pkg_paths(pre, view, ps, np, pins, npins, &need_mat)) return 2;
     for (d = 0; d < pk.ndep; d++) {
         if (tp_load(root, pk.dep_pkg[d], &dp[d], why, sizeof why)) return 2;
         np = 0;
         for (i = 0; i < dp[d].nunit; i++) ps[np++] = dp[d].unit[i];
         for (i = 0; i < dp[d].nexcl; i++) ps[np++] = dp[d].excl[i];
-        if (export_pkg_paths(pre, snap, ps, np, pins, npins, &need_mat)) return 2;
+        if (export_pkg_paths(pre, view, ps, np, pins, npins, &need_mat)) return 2;
     }
-    if (need_mat && materialize_snap(snap)) return 2;
+    if (need_mat && materialize_snap(view)) return 2;
     return 0;
 }
 
@@ -389,27 +375,27 @@ static int outer_check(void) {
 /* Content identity: sha256 over the sorted lines "unit<TAB>path<TAB>source-sha" of the package's units
    and "excl<TAB>path<TAB>source-sha-or-dash" of its exclusions (paths relative to ROOT). 0, or 2. */
 static int content_sha(const char *name, char hex[65]) {
-    static char ord[TP_MAXU + TP_MAXX];
+    static int ord[TP_MAXU + TP_MAXX];
     char why[512], fh[65], line[4800], p[4400];
     TpBuf b = {0, 0, 0, 0};
     int i, j, n, t;
     if (tp_load(root, name, &pk, why, sizeof why)) { sy_eprintf("layer-api: %s\n", why); return 2; }
     n = pk.nunit + pk.nexcl;
-    for (i = 0; i < n; i++) ord[i] = (char)i;
+    for (i = 0; i < n; i++) ord[i] = i;
     for (i = 1; i < n; i++) {
         t = ord[i];
         for (j = i - 1; j >= 0; j--) {
-            const char *a = ord[j] < pk.nunit ? pk.unit[(int)ord[j]] : pk.excl[ord[j] - pk.nunit];
+            const char *a = ord[j] < pk.nunit ? pk.unit[ord[j]] : pk.excl[ord[j] - pk.nunit];
             const char *c = t < pk.nunit ? pk.unit[t] : pk.excl[t - pk.nunit];
             int ka = ord[j] < pk.nunit ? 0 : 1, kc = t < pk.nunit ? 0 : 1;
             if (ka < kc || (ka == kc && tx_cmp(a, tx_len(a, TX_ZCAP), c, tx_len(c, TX_ZCAP)) <= 0)) break;
             ord[j + 1] = ord[j];
         }
-        ord[j + 1] = (char)t;
+        ord[j + 1] = t;
     }
     for (i = 0; i < n; i++) {
         int isu = ord[i] < pk.nunit;
-        const char *rel = isu ? pk.unit[(int)ord[i]] : pk.excl[ord[i] - pk.nunit];
+        const char *rel = isu ? pk.unit[ord[i]] : pk.excl[ord[i] - pk.nunit];
         if (cx_fmt(p, sizeof p, "%s/%s", croot, rel)) return 2;
         if (tp_sha_file(p, fh)) {
             if (isu) { sy_eprintf("layer-api: unreadable unit %s\n", rel); return 2; }
@@ -503,15 +489,19 @@ static int one_bump(const char *name) {
     const char *what;
     if (tp_load(root, name, &pk, why, sizeof why)) { sy_eprintf("layer-api: %s\n", why); return 2; }
     {
-        char snap[4400];
+        char snap[4400], prefix[4096], view[4400];
         int fr = 0;
-        git = is_git_root();
+        git = project_git_prefix(root, prefix, sizeof prefix) == 0;
         snap[0] = 0;
         if (git) {
             /* --bump-pending defers the dirty refusal until a row is about to be rewritten */
             if (!index_only && !pending && dirty_refuse()) return 2;
-            if (index_export(snap, sizeof snap) || sy_chdir(snap)) { sy_eprintf("layer-api: cannot export the index\n"); if (snap[0]) cx_rmtree(snap); (void)sy_chdir(root); return 2; }
-            tx_copy(croot, sizeof croot, snap, tx_len(snap, TX_ZCAP));
+            if (index_export(snap, sizeof snap, prefix, view, sizeof view) || sy_chdir(view)) {
+                sy_eprintf("layer-api: cannot export the index\n");
+                if (snap[0]) cx_rmtree(snap);
+                return 2;
+            }
+            tx_copy(croot, sizeof croot, view, tx_len(view, TX_ZCAP));
         }
         api = tp_api(product, &pk, &an, &rows, why, sizeof why);
         if (api) { tp_sha(api, (size_t)an, hex); fr = content_sha(name, fz); }
@@ -704,10 +694,10 @@ static int pkg_affected_by_staged(const char *name, const char *staged, const ch
 
 /* The explicit selection starts from HEAD and leaves the caller's index untouched. */
 static int one_worktree_bump(const char *name) {
-    char dir[4400], idx[4500], why[512];
+    char dir[4400], idx[4500], why[512], prefix[4096];
     char *read_head[] = {"git", "read-tree", "HEAD", 0};
     char *select[TP_MAXU + TP_MAXX + 6] = {"git", "--literal-pathspecs", "add", "-A", "--"};
-    if (!is_git_root() || tp_load(root, name, &pk, why, sizeof why)) {
+    if (project_git_prefix(root, prefix, sizeof prefix) || tp_load(root, name, &pk, why, sizeof why)) {
         sy_eprintf("layer-api: REFUSE private-index-root-or-package\n");
         return 2;
     }
@@ -795,7 +785,9 @@ int main(int argc, char **argv) {
         size_t cur_n = 0, head_n = 0;
         int pass;
         if (staged && staged[0]) {
-            char *hv[] = {"git", "show", "HEAD:build/tlib-packages.tsv", 0};
+            char spec[96];
+            char *hv[] = {"git", "show", spec, 0};
+            if (project_git_object("HEAD", "build/tlib-packages.tsv", spec, sizeof spec)) return 2;
             cur_tab = cx_read("build/tlib-packages.tsv", &cur_n);
             if (cx_runv_timeout(hv, 15, &head_tab, &head_n) != 0 && head_tab) { mm_free(head_tab); head_tab = 0; head_n = 0; }
         }

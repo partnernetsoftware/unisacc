@@ -115,6 +115,7 @@
 #pragma unisa use cxlib.runneridentity
 #pragma unisa use cxlib.tlibpkg
 #pragma unisa use cxlib.outfmt
+#pragma cx use cxlib.projectroot
 
 #define UC "./unisacc.com" /* lint:allow R1 tool runs sibling tools under the installed product, like tools/ratchets.cx */
 #define MAXJ 96
@@ -397,11 +398,10 @@ static int cr_deferred_audit_one(const char *path, const char *top, int only_thi
 }
 
 static int cr_deferred_verify(const char *repo, char *why_out, size_t wcap) {
-    char top[1024], dfp[1200], afp[1200], gitp[1200], gd[1200];
+    char top[1024], dfp[1200], afp[1200], gd[4400];
     char tip1[65], tip2[65], first1[200], first2[200];
     int ex1 = 0, ex2 = 0;
     long tr1 = 0, tr2 = 0, unv1 = 0, unv2 = 0, tl;
-    sy_stat_t st;
     if (!repo || !repo[0] || (repo[0] == '.' && !repo[1])) {
         if (!getcwd(top, sizeof top)) { cx_fmt(why_out, wcap, "deferred-gates-corrupt: getcwd failed"); return -1; }
     } else if (repo[0] == '/') {
@@ -414,23 +414,10 @@ static int cr_deferred_verify(const char *repo, char *why_out, size_t wcap) {
     tl = (long)tx_len(top, sizeof top);
     while (tl > 1 && top[tl - 1] == '/') top[--tl] = 0;
     cx_fmt(dfp, sizeof dfp, "%s/build/deferred-gates.tsv", top);
-    cx_fmt(gitp, sizeof gitp, "%s/.git", top);
-    cx_fmt(afp, sizeof afp, "%s/.git/unisacc-deferred-gates.tsv", top);
-    if (sy_lstat(gitp, &st) == 0 && st.kind == 'f') {
-        size_t gn = 0;
-        char *gb = (char *)cx_read(gitp, &gn);
-        if (gb && gn > 8 && tx_prefix(gb, (long)gn, "gitdir: ", 8)) {
-            long s = 8, e = 8, wo = -1, i;
-            while (e < (long)gn && gb[e] != '\n' && gb[e] != '\r') e++;
-            if (e > s && e - s < 1000) {
-                if (gb[s] == '/') { mm_copy(gd, sizeof gd, gb + s, (size_t)(e - s)); gd[e - s] = 0; }
-                else cx_fmt(gd, sizeof gd, "%s/%.*s", top, (int)(e - s), gb + s);
-                for (i = 0; gd[i]; i++) if (tx_prefix(gd + i, (long)tx_len(gd + i, 1000), "/worktrees/", 11)) wo = i;
-                if (wo > 0) gd[wo] = 0;
-                cx_fmt(afp, sizeof afp, "%s/unisacc-deferred-gates.tsv", gd);
-            }
-        }
-        if (gb) mm_free(gb);
+    if (project_git_common(top, gd, sizeof gd) ||
+        cx_fmt(afp, sizeof afp, "%s/unisacc-deferred-gates.tsv", gd)) {
+        cx_fmt(why_out, wcap, "deferred-gates-corrupt: cannot locate git common directory");
+        return -1;
     }
     {
         char *tv[] = {"git", "-C", top, "rev-parse", "HEAD^{tree}", 0};
@@ -1531,10 +1518,12 @@ static const char *candidate_pin_error(const char *repo, const char *base, const
 /* The last published slot in the tracked ledger names the comparison tag.
  * If a subsequent unpublished slot already has a git tag, refuse with version-seq-tag-drift. */
 static int parse2_release_tag(const char *repo, char tag[64]) {
-    char *av[] = {"git","show","HEAD:build/version-seq.tsv",0};
+    char spec[96];
+    char *av[] = {"git", "show", spec, 0};
     char why[160], unpub[16][32];
     int nunpub = 0;
     np_result r = {0};
+    if (project_git_object("HEAD", "build/version-seq.tsv", spec, sizeof spec)) return 0;
     int ok = !np_run(av, repo, 0, 4, &r, why, sizeof why) && !r.rc && !r.residue;
     if (ok) for (char *p = r.out; p && *p;) {
         char *end = strchr(p, '\n');
@@ -2446,7 +2435,7 @@ static int check_version_scope(const char *repo, const char *revarg, const char 
         }
         cx_fmt(tip, sizeof tip, "%s", revarg && revarg[0] ? revarg : "HEAD");
         {
-            char *dv[] = {"git", "diff", "--name-only", base, tip, 0};
+            char *dv[] = {"git", "diff", "--name-only", "--relative", base, tip, "--", ".", 0};
             np_result r = {0};
             if (!np_run(dv, repo, 0, 10, &r, why, sizeof why) && !r.rc && r.out) {
                 long p = 0, rn = (long)r.outn;
@@ -3871,13 +3860,15 @@ int main(int argc, char **argv) {
     /* item 6: changed .cx files (dirty, and --since REV..HEAD), each handed to affected --files */
     {   int want6 = WANT_G(CR_G_6_AFFECTED);
         if (want6) {
-            char *gv[9]; Job g[2]; int gi, ng = 0, npath = 0; char *paths[200]; char *tb[2] = {0, 0}; long tl[2] = {0, 0};
-            gv[0] = "./tools/bound"; gv[1] = "20"; gv[2] = "git"; gv[3] = "--no-optional-locks"; gv[4] = "-C"; gv[5] = (char *)repo; gv[6] = "status"; gv[7] = "--short"; gv[8] = 0;
-            { int x; for (x = 0; x < 9; x++) g[0].argv[x] = gv[x]; start(&g[0]); finish(&g[0]); tb[0] = g[0].out; tl[0] = g[0].n; ng = 1; }
+            Job g[2]; int gi, ng = 0, npath = 0; char *paths[200]; char *tb[2] = {0, 0}; long tl[2] = {0, 0};
+            char *gv[] = {"./tools/bound", "20", "git", "--no-optional-locks", "-C", (char *)repo,
+                          "-c", "status.relativePaths=true", "status", "--short", "--", ".", 0};
+            { int x; for (x = 0; x < (int)(sizeof gv / sizeof gv[0]); x++) g[0].argv[x] = gv[x]; start(&g[0]); finish(&g[0]); tb[0] = g[0].out; tl[0] = g[0].n; ng = 1; }
             if (since) {
-                char *dv[] = {"./tools/bound", "20", "git", "-C", (char *)repo, "diff", "--name-only", 0, 0};
-                char rng[200]; int x; cx_fmt(rng, sizeof rng, "%s..HEAD", since); dv[7] = rng;
-                for (x = 0; x < 9; x++) g[1].argv[x] = dv[x];
+                char rng[200]; cx_fmt(rng, sizeof rng, "%s..HEAD", since);
+                char *dv[] = {"./tools/bound", "20", "git", "-C", (char *)repo, "diff", "--name-only",
+                              "--relative", rng, "--", ".", 0};
+                for (int x = 0; x < (int)(sizeof dv / sizeof dv[0]); x++) g[1].argv[x] = dv[x];
                 start(&g[1]); finish(&g[1]); tb[1] = g[1].out; tl[1] = g[1].n; ng = 2;
             }
             int g0_bad = (g[0].state == 3 || g[0].rc != 0);
