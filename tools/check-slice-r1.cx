@@ -1,0 +1,66 @@
+#pragma cx use sys.env
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use mem.bytes
+/* tools/check-slice-r1.cx -- fixtures for tools/slice-r1.cx: a synthetic tree where a shell
+   references the original must report original_linked=1; one where it does not must report 0. */
+
+static int failed = 0;
+static void ck(int ok, const char *name) { printf("%s\tcheck-slice-r1.%s\n", ok ? "PASS" : "FAIL", name); if (!ok) failed++; }
+static int put(const char *dir, const char *rel, const char *body) {
+    char p[600]; if (cx_fmt(p, sizeof p, "%s/%s", dir, rel)) return 1;
+    return cx_write(p, body, strlen(body)) != 0;
+}
+static int mk(const char *d, int linked) {
+    char s[600];
+    if (sy_mkdir(d, 0755)) return 1;
+    cx_fmt(s, sizeof s, "%s/src", d); if (sy_mkdir(s, 0755)) return 1;
+    cx_fmt(s, sizeof s, "%s/u", d); if (sy_mkdir(s, 0755)) return 1;
+    if (put(d, "u/units.tsv", "unit\troot_key\tm1_source\nfx\tfxorig.o\tsrc/fxorig_m1.cx\n")) return 1;
+    if (put(d, "src/fxorig.cx", "#pragma cx module fxorig\nint fx_a(void){return 1;}\n")) return 1;
+    if (put(d, "src/fxorig_m1.cx", "#pragma cx module fxorig_m1\nint fx_b(void){return 1;}\n")) return 1;
+    if (put(d, "src/shell.cx", linked ? "#pragma cx use text.text\n#pragma unisa use compiler.fxorig\nint m(void){return 0;}\n"
+                                      : "#pragma cx use fxorig_m1\nint m(void){return 0;}\n")) return 1;
+    return put(d, "u/closure.tsv", linked
+        ? "# t\tunit\treal\tvia\n# x\nlnx-x86_64\tsrc/shell.cx\tsrc/shell.cx\troot\nlnx-x86_64\tsrc/fxorig.cx\tsrc/fxorig.cx\tuse\nosx-arm64\tsrc/other.cx\tsrc/other.cx\troot\n"
+        : "# t\tunit\treal\tvia\nlnx-x86_64\tsrc/shell.cx\tsrc/shell.cx\troot\nlnx-x86_64\tsrc/fxorig_m1.cx\tsrc/fxorig_m1.cx\tuse\n");
+}
+
+int main(void) {
+    char tmpl[] = "/tmp/check-slice-r1-XXXXXX";
+    char *base = mkdtemp(tmpl); if (!base) return 2;
+    char a[400], b[400], out[8192];
+    cx_fmt(a, sizeof a, "%s/linked", base); cx_fmt(b, sizeof b, "%s/clean", base);
+    int ok = !mk(a, 1) && !mk(b, 0);
+    ck(ok, "fixture");
+    if (ok) {
+        char ra[500], rb[500];
+        /* tool reads units/closure relative to root via defaults; pass explicit paths */
+        cx_fmt(ra, sizeof ra, "%s", a); cx_fmt(rb, sizeof rb, "%s", b);
+        char *av[12]; char *o = 0; size_t n = 0; int rc;
+        for (int k = 0; k < 2; k++) {
+            const char *r = k ? rb : ra;
+            av[0] = (char *)"sh"; av[1] = (char *)sy_env_or("UNISACC", "./unisacc.com"); /* lint:allow R1-product Same-candidate launcher, harness overrides UNISACC. */ av[2] = (char *)"tools/slice-r1.cx"; av[3] = (char *)"--";
+            av[4] = (char *)"--root"; av[5] = (char *)r; av[6] = (char *)"--units"; av[7] = (char *)"u/units.tsv";
+            av[8] = (char *)"--closure"; av[9] = (char *)"u/closure.tsv"; av[10] = 0;
+            o = 0; n = 0; rc = cx_runv_timeout(av, 60, &o, &n);
+            out[0] = 0; if (o && n) { size_t m = n >= sizeof out ? sizeof out - 1 : n; mm_copy(out, (long)sizeof out, o, (long)m); out[m] = 0; }
+            if (o) free(o);
+            fputs(out, stdout);
+            ck(rc == 0, k ? "clean.rc0" : "linked.rc0");
+            if (!k) {
+                ck(strstr(out, "unit=fx ") && strstr(out, "original=src/fxorig.cx") && strstr(out, "original_linked=1"), "linked.original_linked1");
+                ck(strstr(out, "referencers=1 ") && strstr(out, "path_of_first_referencer=src/shell.cx:2"), "linked.referencer_line");
+                ck(strstr(out, "closure_files=2") != 0, "linked.target_filter");
+            } else {
+                ck(strstr(out, "unit=fx ") && strstr(out, "original_linked=0") && strstr(out, "referencers=0 "), "clean.original_linked0");
+                ck(strstr(out, "SLICE_R1_SUMMARY units=1 original_linked=0 r1_green=1") != 0, "clean.summary");
+            }
+        }
+    }
+    cx_rmtree(base);
+    ck(sy_access(base, 0) != 0, "cleanup");
+    printf("CHECK_SLICE_R1\tfailed=%d\n", failed);
+    return failed ? 1 : 0;
+}
