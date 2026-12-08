@@ -1,0 +1,64 @@
+/* tools/check-stdview.cx -- check for tools/cxlib/stdview.cx (sv_materialize + symlink refusal mutation). */
+#pragma cx use cxlib.stdview
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.posix
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.fmt
+
+static void rm_tree(const char *p, int d) {
+    if (d > 24) return;
+    sy_stat_t st;
+    if (sy_lstat(p, &st) != 0) return;
+    if (st.kind == 'd') {
+        sy_dir_t dir;
+        if (sy_dir_open(&dir, p) == 0) {
+            int nx;
+            while ((nx = sy_dir_next(&dir)) == 1) {
+                if (tx_eqz(dir.name, ".") || tx_eqz(dir.name, "..")) continue;
+                char sub[4400];
+                if (!cx_fmt(sub, sizeof sub, "%s/%s", p, dir.name)) rm_tree(sub, d + 1);
+            }
+            sy_dir_close(&dir);
+        }
+        (void)sy_rmdir(p);
+    } else {
+        (void)sy_unlink(p);
+    }
+}
+
+int main(void) {
+    char why[512];
+    /* 1. Current checkout has no mirror symlinks */
+    if (sv_check_no_mirror_symlink(".", why, (long)sizeof why) != 0) {
+        fprintf(stderr, "CHECK_STDVIEW FAIL current-checkout: %s\n", why);
+        return 1;
+    }
+
+    /* 2. Mutation: fixture with symlinked cx/sys must be refused by sv_check_no_mirror_symlink */
+    char base[4400], bdir[4400], cdir[4400], pins[4400], ext[4400], lnk[4400];
+    const char *tmp = sy_tmpdir();
+    if (cx_fmt(base, sizeof base, "%s/check-stdview-%d", tmp ? tmp : "/tmp", (int)sy_pid()) ||
+        cx_fmt(bdir, sizeof bdir, "%s/build", base) ||
+        cx_fmt(cdir, sizeof cdir, "%s/cx", base) ||
+        cx_fmt(pins, sizeof pins, "%s/build/ext-package-pins.tsv", base) ||
+        cx_fmt(ext, sizeof ext, "%s/ext-target", base) ||
+        cx_fmt(lnk, sizeof lnk, "%s/cx/sys", base)) return 2;
+    rm_tree(base, 0);
+    if (sy_mkdir_all(bdir, 0700) || sy_mkdir_all(cdir, 0700) || sy_mkdir_all(ext, 0700)) return 2;
+    {
+        const char *pt = "package\trepo\tcommit\tupstream_path\tmirror_path\tmanifest_sha256\tscope\n"
+                         "sys\tcx-pkgs\t1111111111111111111111111111111111111111\tstd/sys\tcx/sys\t2222222222222222222222222222222222222222222222222222222222222222\tproduct\n";
+        if (cx_write(pins, pt, (long)strlen(pt)) != 0) { rm_tree(base, 0); return 2; }
+    }
+    if (sy_symlink(ext, lnk) != 0) { rm_tree(base, 0); return 2; }
+    int rc = sv_check_no_mirror_symlink(base, why, (long)sizeof why);
+    rm_tree(base, 0);
+    if (rc != 1 || !tx_contains(why, (long)strlen(why), "mirror-is-symlink:cx/sys", 24)) {
+        fprintf(stderr, "CHECK_STDVIEW FAIL mutation rc=%d why=%s\n", rc, why);
+        return 1;
+    }
+    printf("CHECK_STDVIEW_OK\n");
+    return 0;
+}
