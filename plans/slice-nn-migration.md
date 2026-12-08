@@ -14,12 +14,12 @@ S3 客体只表示六目标运行位置，不计入 NN 迁移完成。实际迁�
 
 | 状态 | 单元 | 基线 .text 字节 |
 |---|---:|---:|
-| unmeasured | 54 | 1322460 |
+| unmeasured | 53 | 1308187 |
 | stay | 27 | 515445 |
-| s3-guest | 18 | 603352 |
+| s3-guest | 16 | 589545 |
 | table-migrated | 0 | 0 |
 | vm-bytecode | 0 | 0 |
-| split-pending | 0 | 0 |
+| split-pending | 3 | 28080 |
 
 对照(2026-11-07 旧基线 `88f265cc17` 的历史路径 `plans/unit-text.tsv`):81 单元/.text 1845680 字节 -> 现 99 单元/.text 2441257 字节(净增 +18 单元/+595577 字节)。
 
@@ -96,7 +96,7 @@ S3 客体只表示六目标运行位置，不计入 NN 迁移完成。实际迁�
 | args.o `cx/driver/args.cx` | 15359 | MIXED | 先拆分后迁 | 调用:- 被调:- | 无界结构 | 3 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
 | m13.o `cx/sys/sha.cx` | 15334 | TRANSFORM | 迁VM字节码 | 调用:- 被调:m14.o,m3.o,m16.o(+3) | 低 | 4 | SHA-256轮函数,差分oracle | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
 | drivetapebin.o `src/drivetapebin.cx` | 14392 | MIXED | 先拆分后迁 | 调用:tapegate,path 被调:m0.o,drive.o | 低 | 3 | 非默认路径(仅.tapebin输入) | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
-| entrybind.o `src/entrybind.cx` | 14273 | MIXED | 先拆分后迁 | 调用:- 被调:driveunits.o,driveargs.o | 低 | 3 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
+| entrybind.o `src/entrybind.cx` | 14273 | MIXED | 先拆分后迁 | 调用:- 被调:driveunits.o,driveargs.o | 低 | 3 | - | split-pending | `slice-progress.tsv:5` `plans/slice-nn-batch1-design.md` |
 | m46.o `cx/driver/archive.cx` | 13059 | MIXED | 先拆分后迁 | 调用:- 被调:driveface.o | 低 | 3 | 非默认路径(仅ar子命令与.a链接) | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
 | route.o `cx/driver/route.cx` | 12979 | FINITE | 迁表 | 调用:- 被调:- | 低 | 2 | - | s3-guest | `tape-units.tsv:10` |
 | packmodel.o `src/packmodel.cx` | 12690 | UNBOUNDED | 迁VM字节码 | 调用:packagefooter,package_decode,package_lifetime 被调:- | 无界结构 | 4 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
@@ -115,8 +115,8 @@ S3 客体只表示六目标运行位置，不计入 NN 迁移完成。实际迁�
 | rescache.o `cx/runtime/rescache.cx` | 8234 | MIXED | 先拆分后迁 | 调用:heap,bytes,codec 被调:- | 无界结构 | 3 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
 | m50.o `cx/runtime/model_lifetime.cx` | 7983 | MIXED | 先拆分后迁 | 调用:- 被调:modeldecode.o | 低 | 2 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
 | m17.o `cx/runtime/frames.cx` | 7254 | MIXED | 先拆分后迁 | 调用:heap,bytes,frameparts 被调:driveunits.o,m5.o,drivestream.o | 无界结构 | 3 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
-| modelnumber.o `cx/runtime/model_number.cx` | 7106 | FINITE | 迁表 | 调用:- 被调:- | 低 | 1 | - | s3-guest | `tape-units.tsv:9` |
-| driveargs.o `src/driveargs.cx` | 6701 | FINITE | 迁表 | 调用:entrybind,cxmod 被调:m0.o,drive.o | 低 | 1 | - | s3-guest | `tape-units.tsv:4` |
+| modelnumber.o `cx/runtime/model_number.cx` | 7106 | FINITE | 迁表 | 调用:- 被调:- | 低 | 1 | - | split-pending | `slice-progress.tsv:6` `plans/slice-nn-batch1-design.md` |
+| driveargs.o `src/driveargs.cx` | 6701 | FINITE | 迁表 | 调用:entrybind,cxmod 被调:m0.o,drive.o | 低 | 1 | - | split-pending | `slice-progress.tsv:4` `plans/slice-nn-batch1-design.md` |
 | routestep.o `src/runtime/routestep.cx` | 6381 | MIXED | 先拆分后迁 | 调用:modelcache 被调:- | 低 | 2 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
 | compat.o `cx/driver/compat.cx` | 5940 | MIXED | 先拆分后迁 | 调用:- 被调:- | 低 | 2 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
 | m11.o `cx/runtime/package_lifetime.cx` | 5503 | MIXED | 先拆分后迁 | 调用:bytes 被调:m52.o,packmodel.o,rescache.o | 低 | 2 | - | unmeasured | `slice-progress.tsv` 无证明；无六目标 S3 记录 |
