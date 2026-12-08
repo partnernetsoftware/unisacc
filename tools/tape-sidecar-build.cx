@@ -2,6 +2,8 @@
  *
  * Usage:
  *   cx tools/tape-sidecar-build.cx -- [--target TARGET] [--check] ROOT OUT_DIR
+ *   cx tools/tape-sidecar-build.cx -- --executor ROOT NEW_OUT_DIR
+ *     builds x86_64 and identity.tsv for the P4 Tape VM executor, using the Linux construction host.
  *
  * Contract:
  *   - Only lnx/x86_64 builds OUT_DIR/tapemode.so and OUT_DIR/manifest.tsv (requires host cc -shared -fPIC -nostdlib -O2 -Wl,-Bsymbolic -Wl,--hash-style=sysv -Wl,-z,norelro).
@@ -25,6 +27,7 @@
 #pragma unisa use text.text
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
+#pragma unisa use cxlib.elfkernel
 
 static int tsb_target_kind(const char *t) {
     if (tx_eqz(t, "lnx/x86_64")) return 1;
@@ -307,7 +310,127 @@ static int tsb_check_manifest(const char *out_dir, const char *s1, const char *s
     return 0;
 }
 
+static int tsb_resolve_cc(char path[4096], char sha[65], char version_sha[65]) {
+    char *lookup[] = {"sh", "-c", "command -v cc", 0};
+    char *out = 0;
+    size_t n = 0;
+    long line;
+    int rc = cx_runv_timeout(lookup, 5, &out, &n);
+    line = out ? tx_chr(out, (long)n, '\n') : -1;
+    int ok = !rc && line > 0 && line == (long)n - 1 && out[0] == '/';
+    if (ok) {
+        out[line] = 0;
+        ok = sy_realpath(out, path, 4096) >= 0 && tx_chr(path, strlen(path), '\t') < 0 &&
+             tx_chr(path, strlen(path), '\n') < 0 && tx_chr(path, strlen(path), '\r') < 0 &&
+             tsb_read_reg(path, 0, 0, sha) == 0;
+    }
+    if (out) mm_free(out);
+    if (!ok) return 1;
+    out = 0;
+    char *version[] = {path, "--version", 0};
+    rc = cx_runv_timeout(version, 5, &out, &n);
+    if (!rc && out && n && n <= 65536) cx_sha256_hex(out, n, version_sha);
+    else rc = 1;
+    if (out) mm_free(out);
+    return rc;
+}
+
+static int tsb_build_executor(const char *root, const char *out) {
+    char source[4400], input[4400], obj[4400], blob[4400], manifest[4400], body[8192], why[256];
+    char cc[4096], src_sha[65], obj_sha[65], blob_sha[65], cc_sha[65], ver_sha[65], after_sha[65];
+    char *source_bytes = 0, *log = 0;
+    size_t source_n = 0, log_n = 0, blob_n = 0;
+    int rc = 1;
+    const char *reason = "compiler-identity";
+    if (cx_fmt(source, sizeof source, "%s/tools/tape/asm/tape_x86_64.S", root) ||
+        cx_fmt(input, sizeof input, "%s/tape.S", out) ||
+        cx_fmt(obj, sizeof obj, "%s/tape.o", out) ||
+        cx_fmt(blob, sizeof blob, "%s/x86_64", out) ||
+        cx_fmt(manifest, sizeof manifest, "%s/identity.tsv", out) ||
+        tsb_read_reg(source, &source_bytes, &source_n, src_sha) != 0) {
+        sy_eprintf("TAPE_EXECUTOR_BUILD\tREFUSE\treason=source-or-path\n");
+        return 2;
+    }
+    if (sy_mkdir(out, 0700)) {
+        mm_free(source_bytes);
+        sy_eprintf("TAPE_EXECUTOR_BUILD\tREFUSE\treason=new-output-directory\n");
+        return 2;
+    }
+    if (tsb_resolve_cc(cc, cc_sha, ver_sha) != 0) goto done;
+    reason = "input-copy";
+    if (cx_write(input, source_bytes, source_n) != 0) goto done;
+    char *av[] = {cc, "-c", "-fPIC", "-g0", "-ffile-prefix-map=.=.", "-DTAPE_KERNEL_L0", "tape.S", "-o", "tape.o", 0};
+    {
+        char *run[] = {"sh", "-c", "cd -- \"$1\" || exit 125; shift; exec \"$@\"", "tape-executor",
+                       (char *)out, av[0], av[1], av[2], av[3], av[4], av[5], av[6], av[7], av[8], 0};
+        reason = "cc-failed";
+        int child = cx_runv_timeout(run, 30, &log, &log_n);
+        if (child != 0) {
+            if (log && log_n) (void)sy_write_all(2, log, (long)log_n);
+            sy_eprintf("TAPE_EXECUTOR_CC\trc=%d\n", child);
+            goto done;
+        }
+    }
+    reason = "input-changed-or-object-unreadable";
+    if (tsb_read_reg(source, 0, 0, after_sha) || !tx_eqz(after_sha, src_sha) ||
+        tsb_read_reg(cc, 0, 0, after_sha) || !tx_eqz(after_sha, cc_sha) ||
+        tsb_read_reg(obj, 0, 0, obj_sha)) goto done;
+    {
+        const char *inputs[] = {obj};
+        ek_result result = ek_link(2, blob, inputs, 1, why, sizeof why);
+        reason = "kernel-link";
+        if (result.status != EK_OK) { sy_eprintf("TAPE_EXECUTOR_LINK\t%s\n", why); goto done; }
+    }
+    reason = "identity-write";
+    if (tsb_read_reg(blob, 0, &blob_n, blob_sha) ||
+        cx_fmt(body, sizeof body,
+               "# tape-executor-v1 abi=sysv-tape-vm-v1\ncc\t%s\ncc-binary-sha256\t%s\ncc-version-sha256\t%s\ncc-argv\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\nsource-sha256\t%s\nobject-sha256\t%s\nx86_64\t%s\t%ld\n",
+               cc, cc_sha, ver_sha, av[0], av[1], av[2], av[3], av[4], av[5], av[6], av[7], av[8],
+               src_sha, obj_sha, blob_sha, (long)blob_n) ||
+        sy_unlink(input) || sy_unlink(obj) || sy_write_atomic(manifest, body, tx_len(body, sizeof body), 0644)) goto done;
+    sy_printf("TAPE_EXECUTOR_BUILD\tBUILT\tsha=%s\tbytes=%ld\tcompiler_sha=%s\n",
+              blob_sha, (long)blob_n, cc_sha);
+    rc = 0;
+done:
+    if (log) mm_free(log);
+    mm_free(source_bytes);
+    if (rc) {
+        (void)sy_unlink(input);
+        (void)sy_unlink(obj);
+        (void)sy_unlink(blob);
+        (void)sy_unlink(manifest);
+        (void)sy_rmdir(out);
+        sy_eprintf("TAPE_EXECUTOR_BUILD\tFAIL\treason=%s\n", reason);
+    }
+    return rc;
+}
+
+/* Verify the compiler, argv, object and blob together, without modifying the supplied directory. */
+static int tsb_check_executor(const char *root, const char *out) {
+    char dir[4400], rebuild[4400], a[4400], b[4400], ah[65], bh[65];
+    const char *leaves[] = {"x86_64", "identity.tsv"};
+    int rc = 1;
+    if (sy_mkdtemp(sy_tmpdir(), "tape-executor-check", dir, sizeof dir) != 0) return 1;
+    if (cx_fmt(rebuild, sizeof rebuild, "%s/rebuild", dir)) { (void)sy_rmdir(dir); return 1; }
+    if (tsb_build_executor(root, rebuild) != 0) goto done;
+    rc = 0;
+    for (int i = 0; i < 2; i++) {
+        if (cx_fmt(a, sizeof a, "%s/%s", out, leaves[i]) ||
+            cx_fmt(b, sizeof b, "%s/%s", rebuild, leaves[i])) { rc = 1; continue; }
+        if (tsb_read_reg(a, 0, 0, ah) || tsb_read_reg(b, 0, 0, bh) || !tx_eqz(ah, bh)) rc = 1;
+        (void)sy_unlink(b);
+    }
+    (void)sy_rmdir(rebuild);
+done:
+    (void)sy_rmdir(dir);
+    sy_printf("TAPE_EXECUTOR_BUILD\t%s\n", rc ? "REFUSE\treason=executor-identity-mismatch" : "CHECK_OK");
+    return rc;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && tx_eqz(argv[1], "--executor")) return tsb_build_executor(argv[2], argv[3]);
+    if (argc == 5 && tx_eqz(argv[1], "--executor") && tx_eqz(argv[2], "--check"))
+        return tsb_check_executor(argv[3], argv[4]);
     const char *target = "lnx/x86_64";
     const char *pos[2];
     int np = 0, check_only = 0, i;
