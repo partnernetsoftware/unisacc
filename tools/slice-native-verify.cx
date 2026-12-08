@@ -1,0 +1,235 @@
+#pragma cx use sys.io
+#pragma cx use sys.fs
+#pragma cx use sys.env
+#pragma cx use sys.time
+#pragma cx use sys.hostid
+#pragma cx use sys.sha
+#pragma cx use text.text
+#pragma cx use text.codec
+#pragma cx use mem.heap
+#pragma cx use cxlib.genkit
+#pragma cx use cxlib.receipt
+#pragma cx use driver.stream_s1_m1
+#pragma cx use driver.tape_unit_table
+#pragma cx use compiler.rtsharedname
+#pragma cx use runtime.stream_attributes
+#pragma cx use cxlib.chainfacts
+/* slice-native-verify -- compare generated VM requests against native oracle functions.
+   --check-cases accepts local P4 fixtures and never emits qualifying receipts.
+   --produce and --expected-inputs authenticate the final candidate against the chain. */
+#define BLOCK "build/slice-golden-requests.tsv"
+#define BLOCK_HASH "build/slice-golden-requests.sha256"
+#define TOOL "tools/slice-native-verify.cx"
+#define LAUNCHER "unisacc.com"
+#define FILE_MAX (64L << 20)
+#define REQ_MAX 8192
+#define UNITS_MAX 72
+
+static const char *candidate, *target, *rev, *run_id, *out_dir, *chain_dir, *flip;
+static char candidate_sha[65], block_sha[65], chain_sha[65], tool_sha[65];
+static int count, local, expected_only;
+static int64_t now;
+
+typedef long (*Oracle)(const unsigned char *data, int size);
+typedef struct {
+    const TapeUnitRoute *route;
+    TapeUnitSpec spec;
+    TapeUnitState state;
+    Oracle oracle;
+    int cases, pass;
+    char input[65], shell[65], guest[65];
+} Unit;
+static Unit units[UNITS_MAX];
+
+static int refuse(const char *reason) {
+    sy_eprintf("SLICE_NATIVE_VERIFY\tREFUSE\t%s\n", reason);
+    return 2;
+}
+
+static int hash_file(const char *p, char sha[65]) {
+    int64_t size = 0;
+    return rc_regular_sha256_size(p, sha, &size, FILE_MAX);
+}
+
+static long m25_oracle(const unsigned char *data, int n) {
+    if (n < 3) return 254;
+    int op = data[0], i = (signed char)data[1], sub = (signed char)data[2];
+    if (op == 0) return rts_count();
+    if (op == 1) {
+        const char *group, *probe, *unit_macro, *extern_macro;
+        int provider;
+        return rts_at(i, &group, &probe, &provider, &unit_macro, &extern_macro);
+    }
+    if (op == 2 || op == 5) {
+        int r = op == 2 ? rts_symbol_count(i) : rts_used_count(i);
+        return r < 0 ? 255 : r;
+    }
+    if (op == 4) {
+        if (!rts_used_name(i, sub)) return 0;
+        int slot = sub + 1;
+        for (int j = 0; j < i; j++) slot += rts_used_count(j);
+        return slot;
+    }
+    if (op == 3 || op == 6) {
+        char name[REQ_MAX + 1];
+        if (df_cpy(name, sizeof name, (const char *)data + 3, n - 3) ||
+            tx_chr(name, n - 3, '\0') >= 0) return -1;
+        const char *p = sub ? name : 0;
+        return op == 3 ? rts_covers(i, p) : rts_used(i, p);
+    }
+    return 254;
+}
+
+static int auth_chain(void) {
+    char pack[1024], receipt[1024], output[1024], chain_run[80];
+    if (cx_fmt(pack, sizeof pack, "%s/pack-inputs.tsv", chain_dir) ||
+        cx_fmt(receipt, sizeof receipt, "%s/ape-final/candidate-chain.rcpt", chain_dir) ||
+        cx_fmt(output, sizeof output, "%s/ape-final/ape-receipt.txt", chain_dir) ||
+        cx_fmt(chain_run, sizeof chain_run, "chain-%s", rev) || hash_file(pack, chain_sha)) return 2;
+    rc_expect_t e = {0};
+    e.run_id = chain_run; e.rev = rev; e.unit = "candidate-ape"; e.target = "lnx/x86_64";
+    e.producer = "candidate-chain"; e.purpose = "chain-ape"; e.candidate_sha = candidate_sha;
+    e.inputs_sha = chain_sha; e.output_path = output; e.now_ts = now; e.max_age_s = 86400;
+    e.max_future_s = 60; e.expect_verdict = "PASS";
+    int r = rc_verify(receipt, &e);
+    if (r) sy_eprintf("SLICE_NATIVE_CHAIN\t%s\t%s\n", rc_code_name(r), rc_why());
+    return r;
+}
+
+static long m53_oracle(const unsigned char *data, int n) { return cxsa_valid(data, n); }
+
+static const TapeUnitRoute *find_route(const char *key, int n) {
+    char root_key[128];
+    if (df_cpy(root_key, sizeof root_key, key, n)) return 0;
+    const char *unit = cf_tu_for(target, root_key);
+    const TapeUnitRoute *r = tape_unit_route_triple(target, unit);
+    return r && tx_eqz(r->stage, "S3") && tx_eqz(root_key, r->root_key) ? r : 0;
+}
+
+static Unit *load_unit(const char **f, const int *w) {
+    const TapeUnitRoute *route = find_route(f[0], w[0]);
+    if (!route) return 0;
+    Oracle fun = 0;
+    const char *source = 0;
+    if (tx_eqz(route->unit, "m25") && tx_same(f[1], w[1], "enum", 4) &&
+        tx_same(f[2], w[2], "compiler.rtsharedname", 21) && tx_eqz(route->guest_sym, "main")) {
+        fun = m25_oracle;
+        source = "cx/compiler/rtsharedname.cx";
+    } else if (tx_eqz(route->unit, "m53") && tx_same(f[1], w[1], "pairdiff", 8) &&
+               tx_same(f[2], w[2], "runtime.stream_attributes", 25) && tx_eqz(route->guest_sym, "cxsa_valid")) {
+        fun = m53_oracle;
+        source = "cx/runtime/stream_attributes.cx";
+    }
+    if (!fun) return 0;
+    for (int i = 0; i < count; i++) if (units[i].route == route) return units[i].oracle == fun ? &units[i] : 0;
+    if (count == UNITS_MAX) return 0;
+    Unit *u = &units[count];
+    char oracle_sha[65], identity[1024];
+    if (hash_file(route->m1_source, u->shell) || hash_file(route->guest_source, u->guest) || hash_file(source, oracle_sha) ||
+        (!expected_only && tape_unit_spec_for_self(route->unit, &u->spec)) ||
+        cx_fmt(identity, sizeof identity, "slice-nn-v1\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n",
+               route->root_key, target, candidate_sha, rev ? rev : "local", block_sha, oracle_sha,
+               u->shell, u->guest, tool_sha, chain_sha) || sy_sha256_hex(identity, tx_len(identity, sizeof identity), u->input)) return 0;
+    u->oracle = fun;
+    u->route = route;
+    count++;
+    return u;
+}
+
+static int run_block(char *b, long n) {
+    for (long at = 0; at < n;) {
+        long end = tx_chr(b + at, n - at, '\n');
+        if (end < 0) return refuse("request-block-not-LF-terminated");
+        if (end > 0 && b[at] != '#') {
+            const char *f[4]; int w[4]; unsigned char req[REQ_MAX];
+            if (df_split(b + at, end, f, w, 4) || w[3] <= 0 || w[3] > 2 * REQ_MAX || (w[3] % 2))
+                return refuse("request-row-shape");
+            Unit *u = load_unit(f, w);
+            int len = tx_hex_decode(f[3], w[3], req, sizeof req);
+            if (!u || len != w[3] / 2) return refuse("request-oracle-or-route");
+            u->cases++;
+            if (!expected_only) {
+                long want = u->oracle(req, len);
+                if (flip && u->cases == 1 && tx_eqz(flip, u->route->root_key)) want ^= 1;
+                long got = tape_unit_call_bytes(&u->state, &u->spec, req, len);
+                if (want < 0 || got != want) {
+                    sy_eprintf("SLICE_NATIVE_VERIFY\tMISMATCH\tunit=%s\tcase=%d\twant=%ld\tgot=%ld\n", u->route->root_key, u->cases, want, got);
+                    return 1;
+                }
+                u->pass++;
+            }
+        }
+        at += end + 1;
+    }
+    return count ? 0 : refuse("no-request-rows");
+}
+
+static int publish(void) {
+    char index[16384], path[1024], out[1024], receipt[1024], report[256], sha[65], row[2600];
+    long used = 0;
+    for (int i = 0; i < count; i++) {
+        Unit *u = &units[i];
+        const char *key = u->route->root_key;
+        if (expected_only) { sy_printf("%s\t%s\n", key, u->input); continue; }
+        long calls = 0, loaded = 0, first = 0, repeat = 0;
+        tape_unit_stats(&u->state, &calls, &loaded, &first, &repeat);
+        if (u->cases <= 0 || u->pass != u->cases || calls != u->cases) return refuse("VM-call-count");
+        sy_printf("SLICE_NATIVE_VERIFY\tPASS\tunit=%s\ttarget=%s\tcases=%d\tpass=%d\tcalls=%ld\n", key, target, u->cases, u->pass, calls);
+        if (local) continue;
+        /* Golden execution cannot establish real link contents or the executor's resource gate. */
+        if (cx_fmt(out, sizeof out, "%s/%s.tsv", out_dir, key) ||
+            cx_fmt(receipt, sizeof receipt, "%s/%s.rcpt", out_dir, key) ||
+            cx_fmt(report, sizeof report, "%s\t%s\tUNMEASURED\t%d\t%d\tUNMEASURED\n", u->shell, u->guest, u->cases, u->pass)) return 2;
+        long n = tx_len(report, sizeof report);
+        if (sy_sha256_hex(report, n, sha) || sy_write_atomic(out, report, n, 0644)) return 2;
+        rc_v3_t r = {0};
+        r.run_id = run_id; r.rev = rev; r.unit = key; r.target = target; r.ts = now;
+        r.producer = "slice-native-verify"; r.purpose = "slice-nn"; r.verdict = "PASS";
+        r.candidate_sha = candidate_sha; r.inputs_sha = u->input; r.output_sha = sha;
+        if (rc_write3(receipt, &r) || cx_fmt(row, sizeof row, "%s\t%s\tvm-bytecode\t%s\t%s\t%s\t%s\t%lld\t%s\t%s\n",
+            key, target, rev, run_id, candidate_sha, u->input, (long long)now, receipt, out)) return 2;
+        n = tx_len(row, sizeof row);
+        if (used + n > sizeof index) return 2;
+        for (long j = 0; j < n; j++) index[used + j] = row[j];
+        used += n;
+    }
+    if (local || expected_only) return 0;
+    return cx_fmt(path, sizeof path, "%s/index.tsv", out_dir) || sy_write_atomic(path, index, used, 0644) ? 2 : 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) return refuse("usage: --produce|--expected-inputs|--check-cases");
+    local = tx_eqz(argv[1], "--check-cases");
+    expected_only = tx_eqz(argv[1], "--expected-inputs");
+    if (!local && !expected_only && !tx_eqz(argv[1], "--produce")) return refuse("mode");
+    for (int i = 2; i < argc; i++) {
+        if (i + 1 >= argc) return refuse("missing-option-value");
+        const char *flag = argv[i], *value = argv[++i];
+        if (!candidate && tx_eqz(flag, "--candidate")) candidate = value;
+        else if (!target && tx_eqz(flag, "--target")) target = value;
+        else if (!run_id && tx_eqz(flag, "--run-id")) run_id = value;
+        else if (!rev && tx_eqz(flag, "--rev")) rev = value;
+        else if (!out_dir && tx_eqz(flag, "--out-dir")) out_dir = value;
+        else if (!chain_dir && tx_eqz(flag, "--chain-dir")) chain_dir = value;
+        else if (local && !flip && tx_eqz(flag, "--flip-oracle")) flip = value;
+        else return refuse("unknown-or-repeated-option");
+    }
+    if (!candidate || !target || (!local && (!rev || !run_id || !chain_dir || (!expected_only && !out_dir))))
+        return refuse("missing-evidence-option");
+    if (!expected_only && !tx_eqz(target, tn_self())) return refuse("not-native-target");
+    char bootstrap_sha[65], bootstrap_path[4096];
+    if (hash_file(candidate, candidate_sha) || hash_file(TOOL, tool_sha)) return refuse("unreadable-candidate-or-producer");
+    if (!local && (sy_realpath(LAUNCHER, bootstrap_path, sizeof bootstrap_path) < 0 ||
+                   hash_file(bootstrap_path, bootstrap_sha))) return refuse("unreadable-bootstrap");
+    if (!local && tx_eqz(candidate_sha, bootstrap_sha)) return refuse("same-symbol-candidate-is-bootstrap");
+    now = sy_wall_s();
+    if (!local && auth_chain()) return refuse("chain-candidate-identity");
+    if (!expected_only && sy_setenv("UNISACC_CONTAINER", candidate, 1)) return refuse("candidate-container");
+    size_t n = 0, sn = 0;
+    char *b = cx_read(BLOCK, &n), *s = cx_read(BLOCK_HASH, &sn);
+    int rc = (!b || !s || sn != 65 || s[64] != '\n' || n > (1 << 20) || sy_sha256_hex(b, n, block_sha) ||
+        !tx_same(s, 64, block_sha, 64)) ? refuse("request-block-sha256") : run_block(b, n);
+    mm_free(s);
+    mm_free(b);
+    return rc ? rc : publish();
+}
