@@ -174,6 +174,24 @@ static int field(const char *line, long ln, int idx, char *out, int cap) {
     return -1;
 }
 
+/* Read symlink target text: prefer OS readlink; fall back to plain link-text file
+ * (Windows tar / core.symlinks=false). Always verified against manifest sha256. */
+static long read_link_text(const char *fp, char *tg, size_t cap) {
+    long k = sy_readlink(fp, tg, cap);
+    if (k > 0) return k;
+    unsigned char *fb = 0;
+    int64_t fn = 0;
+    if (sy_read_file(fp, &fb, &fn, (int64_t)cap) == 0) {
+        if (fn > 0 && (size_t)fn <= cap) {
+            mm_copy(tg, cap, fb, (size_t)fn);
+            mm_free(fb);
+            return (long)fn;
+        }
+        mm_free(fb);
+    }
+    return -1;
+}
+
 static int verify_pkg(const char *pkg, const char *dir, const char *want_manifest, int *files) {
     char mf[2400], why[256];
     unsigned char *b = 0;
@@ -200,7 +218,7 @@ static int verify_pkg(const char *pkg, const char *dir, const char *want_manifes
                 if (cx_fmt(fp, sizeof fp, "%s/%s", dir, up)) { mm_free(b); return refuse("path", pkg, up); }
                 if (tx_eqz(mode, "120000")) {   /* symlink row: digest of the link target text */
                     char tg[1024];
-                    long k = sy_readlink(fp, tg, sizeof tg);
+                    long k = read_link_text(fp, tg, sizeof tg);
                     if (k <= 0) { mm_free(b); return refuse("link-missing", pkg, fp); }
                     hr = sy_sha256_hex(tg, k, fh);
                 } else {
@@ -328,15 +346,16 @@ static int copy_row(const char *rel, const char *mode, void *ctx) {
     int rc = sy_lstat(t, &st);
     if (rc && rc != -2) return refuse("lstat", c->pkg, t);
     if (link) {
-        long k = sy_readlink(s, a, sizeof a - 1);
+        long k = read_link_text(s, a, sizeof a - 1);
         if (k <= 0) return refuse("link-missing", c->pkg, s);
         a[k] = 0;
         if (rc == 0) {
-            long m = st.kind == 'l' ? sy_readlink(t, bt, sizeof bt - 1) : -1;
+            long m = read_link_text(t, bt, sizeof bt - 1);
             if (m != k || !mm_same(a, bt, k)) return refuse("copy-conflict", c->pkg, t);
             return 0;
         }
-        return sy_symlink(a, t) ? refuse("copy", c->pkg, t) : 0;
+        if (sy_symlink(a, t) == 0) return 0;
+        return sy_write_atomic(t, a, k, 0644) ? refuse("copy", c->pkg, t) : 0;
     }
     if (rc == 0) {
         unsigned char *x = 0, *y = 0;
