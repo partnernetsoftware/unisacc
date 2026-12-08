@@ -4256,6 +4256,22 @@ static char *msg_with_window_trailer(const char *msg, const char *win, char *buf
    会报 Entry not uptodate 失败,由调用方核过后自行处理。 */
 #define MG_MAX 64
 static int merge_owner_key(char key[65]);
+static int merge_tables_refused(const char *br, const char *rd) {
+    printf("GIT_MERGE\trc=1\treason=merge-tables\tbranch=%s\tcwd=%s\n", br, rd);
+    return 1;
+}
+static int merge_tables_staged_refused(const char *br, const char *rd) {
+    printf("MERGE_HINT\tmerge-tables-staged\t%s: merge result remains staged; correct the tables and continue, or run git merge --abort in this checkout\n", rd);
+    return merge_tables_refused(br, rd);
+}
+static int merge_check_staged_tables(const char *root, const char *rd) {
+    char tree[128];
+    char *wv[] = {"git", "-C", (char *)rd, "write-tree", 0};
+    if (dvb_runcap(wv, tree, sizeof tree)) return 1;
+    dvb_chomp(tree);
+    return mg_check_tables(root, rd, tree);
+}
+
 static int merge_conflicts(const char *root, const char *rd, const char *br, const char *cur) {
     static char lst[1 << 15], buf[1 << 15], names[1024], outs[MG_MAX][700], tail[700], mp[PW + 64], msg[4096], tabs[2048], sha[128];
     char *fl[MG_MAX]; int nf = 0, nd = 0, i, j, rc; unsigned char *mb = 0; int64_t mn = 0; char *man = 0;
@@ -4309,6 +4325,7 @@ static int merge_conflicts(const char *root, const char *rd, const char *br, con
         }
         av[n] = 0;
         if (dvb_runcap(av, buf, sizeof buf) != 0) { mg_stop(fl, nf, rd, cur, "git-add-failed", tabs); return 1; } }
+    if (merge_check_staged_tables(root, rd)) return merge_tables_staged_refused(cur, rd);
     F(msg, sizeof msg, "Merge branch '%s' into %s\n\n自动解决派生表冲突: %s(取本侧后 derive --write --only %s,derive --check 无漂移)", br, cur, tabs, names);
     {   char *mv[] = {"git", "-C", (char *)rd, "commit", "-q", "--no-verify", "-m", msg, 0};
         if (ovf || dvb_runcap(mv, buf, sizeof buf) != 0) { mg_stop(fl, nf, rd, cur, "merge-commit-failed", tabs); return 1; } }
@@ -4544,6 +4561,11 @@ static int merge_worktree_run(const char *root, const char *rd, const char *br,
         }
     }
 land_back:
+    if (sha[0] && mg_check_tables(root, rd, sha)) {
+        printf("MERGE_HINT\tmerge-tables-worktree\tworktree=%s\tbranch=%s\tcandidate=%s; preserve for inspection or remove before retry\n",
+               wt, wbr, sha);
+        return merge_tables_refused(cur, rd);
+    }
     {   char *rmv[] = {"git", "-C", (char *)rd, "worktree", "remove", "--force", wt, 0}; (void)dvb_runcap(rmv, buf, sizeof buf); }
     {   char *bdv[] = {"git", "-C", (char *)rd, "branch", "-D", wbr, 0}; (void)dvb_runcap(bdv, buf, sizeof buf); }
     if (!sha[0]) return 1;
@@ -4764,14 +4786,22 @@ static int git_merge(const char *root, int argc, char **argv) {
                 }
                 merge_gate = "mg_clean_tree";
                 merge_reason = "conflict-with-local-changes-present";
-                if (mg_clean_tree(rd)) {   /* 旧路径,行为不变:派生表自动解,否则停在合并中 */
+                if (mg_clean_tree(rd)) {
+                    /* True fast-forwards were handled above. Stop Git's content
+                     * merge before it writes HEAD; finish with normal commit hooks. */
                     merge_gate = "legacy-merge"; merge_reason = "failed";
-                    char *mv[] = {"git", "-C", rd, "merge", no_ff ? "--no-ff" : "--ff", "--no-edit", "-m", (char *)msg, "--", (char *)br, 0};
+                    char *mv[] = {"git", "-C", rd, "merge", "--no-ff", "--no-commit", "--no-edit", "-m", (char *)msg, "--", theirs, 0};
                     if (dvb_runcap(mv, buf, sizeof buf) != 0) {
                         rc = merge_conflicts(root, rd, br, cur);
                         if (!rc) pin_prepare_kick(rd);
                         if (!rc) merge_reason = "ok";
                         return rc;
+                    }
+                    if (merge_check_staged_tables(root, rd)) return merge_tables_staged_refused(cur, rd);
+                    char *cv[] = {"git", "-C", rd, "commit", "-q", "-m", (char *)msg, 0};
+                    if (dvb_runcap(cv, buf, sizeof buf)) {
+                        printf("MERGE_HINT\tmerge-commit-failed\t%s\nGIT_MERGE\trc=1\tbranch=%s\tcwd=%s\n", buf, cur, rd);
+                        return 1;
                     }
                     if (mg_rev(rd, "HEAD", nw, sizeof nw)) nw[0] = 0;
                     if (nw[0] && strcmp(nw, old)) pin_prepare_kick(rd);
@@ -4788,10 +4818,16 @@ static int git_merge(const char *root, int argc, char **argv) {
                 printf("GIT_MERGE\trc=1\treason=lane-derive\tbranch=%s\tcwd=%s\n", cur, rd);
                 return 1;
             }
+            merge_gate = "merge-tables"; merge_reason = "candidate-refused";
+            if (mg_check_tables(root, rd, tree)) { mg_teardown(); return merge_tables_refused(cur, rd); }
             merge_gate = "commit-tree";
             {   char *v[] = {"git", "-C", rd, "commit-tree", tree, "-p", old, "-p", theirs, "-m", (char *)msg, 0};
                 if (sr_write_space("merge-commit-tree", rd) || dvb_runcap_step(v, nw, sizeof nw, "commit-tree") != 0) { mg_teardown(); printf("MERGE_HINT\tcommit-tree-failed\t-\nGIT_MERGE\trc=1\tconflicts=0\tbranch=%s\tcwd=%s\n", cur, rd); return 1; }
                 dvb_chomp(nw); }
+        }
+        if (ff) {
+            merge_gate = "merge-tables"; merge_reason = "candidate-refused";
+            if (mg_check_tables(root, rd, nw)) { mg_teardown(); return merge_tables_refused(cur, rd); }
         }
         merge_gate = "update-ref"; merge_reason = "failed";
         if (sr_write_space("merge-update-ref", rd) || mg_lock(root)) { mg_teardown(); return 1; }

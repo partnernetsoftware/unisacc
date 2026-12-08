@@ -230,6 +230,43 @@ static int mg_git_index(const char *rd, const char *idx, char **args, char *out,
 static int mg_git(const char *rd, char **args, char *out, int cap) {
     return mg_git_index(rd, mg_idx, args, out, cap);
 }
+
+/* Read every manifest against the finished candidate, never the live index.
+ * The orchestrator's checker is used even if the incoming tree edits the tool. */
+int mg_check_tables(const char *root, const char *rd, const char *tree) {
+    char tmp[PW], idx[PW + 16], gd[PW], genv[PW + 32], wenv[PW + 32], ienv[PW + 32];
+    char prod[PW + 16], why[160] = "", output[512] = "";
+    char *gv[] = {"git", "-C", (char *)rd, "rev-parse", "--absolute-git-dir", 0};
+    if (dvb_runcap(gv, gd, sizeof gd) || sy_mkdtemp(sy_tmpdir(), "merge-tables-", tmp, sizeof tmp)) {
+        fprintf(stderr, "MERGE_HINT\tmerge-tables-setup-failed\n");
+        return 1;
+    }
+    dvb_chomp(gd);
+    int rc = 2;
+    if (!cx_fmt(idx, sizeof idx, "%s/index", tmp) &&
+        !cx_fmt(genv, sizeof genv, "GIT_DIR=%s", gd) &&
+        !cx_fmt(wenv, sizeof wenv, "GIT_WORK_TREE=%s", root) &&
+        !cx_fmt(ienv, sizeof ienv, "GIT_INDEX_FILE=%s", idx) &&
+        !cx_fmt(prod, sizeof prod, "%s/%s", root, cfg.product)) {
+        char *read[] = {"read-tree", (char *)tree, 0};
+        if (mg_git_index(rd, idx, read, output, sizeof output))
+            fprintf(stderr, "MERGE_HINT\tmerge-tables-read-tree\t%s\n", output);
+        else {
+            np_result r = {0};
+            char *v[] = {"env", "-u", "GIT_COMMON_DIR", genv, wenv, ienv,
+                         "sh", prod, "tools/tables-gen.cx", "--", "--check", "--index", 0};
+            int launch = np_run(v, root, 0, (int)(cl_batch_budget_ms() / 1000), &r, why, sizeof why);
+            rc = r.timed_out ? 124 : r.residue ? 125 : launch ? 2 : r.rc;
+            if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+            if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+            if (launch) fprintf(stderr, "MERGE_HINT\tmerge-tables-transport\t%s\n", why);
+            np_free(&r);
+        }
+    }
+    if (sy_remove_all(tmp)) rc = 2;
+    printf("MERGE_TABLES\tstatus=%s\trc=%d\n", rc ? "blocked" : "checked", rc);
+    return rc != 0;
+}
 int mg_rev(const char *rd, const char *spec, char *sha, int cap) {
     char *v[] = {"git", "-C", (char *)rd, "rev-parse", "-q", "--verify", (char *)spec, 0};
     if (dvb_runcap(v, sha, cap) != 0) { sha[0] = 0; return -1; }

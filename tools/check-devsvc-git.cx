@@ -2039,6 +2039,10 @@ int main(int argc, char **argv) {
     ck(dv("lock", "release", "git-land", 0, 0, 0, 0, 0) == 0, "add-release-fixture-lock");
     ck(dv("stop", 0, 0, 0, 0, 0, 0, 0) == 0 && sh("rmdir .git/sequencer", fx) == 0 && unsetenv("DEVSVC_OWNER") == 0, "add-cleanup");
     }
+    static const char drop_compile[] =
+        "table=tests/tools-compile-sources.tsv; "
+        "grep -v '^tools/dv/dvbranch[.]cx[[:space:]]' \"$table\" > \"$table.tmp\" && mv \"$table.tmp\" \"$table\"";
+    static const char missing_compile[] = "MISSING\ttests/tools-compile-sources.tsv\ttools/dv/dvbranch.cx";
     if (D) {
     /* (d) git merge 派生表冲突自动解决:夹具 exec/facts/derive.tsv 只留一行小生成器 dvd(两个输入表拼成 build/dvd.tsv),
        两侧各改一个输入并各自重算 -> 只有 build/dvd.tsv 冲突 -> 自动取本侧、derive --write/--check --only dvd、完成合并;
@@ -2062,6 +2066,14 @@ int main(int argc, char **argv) {
                    " && git checkout -q \"$M\" && printf 'two\\nm2\\n' > exec/facts/dvd-2.tsv && printf '# n=11\\none\\ntwo\\nm2\\n' > build/dvd.tsv && git commit -q -am DM"
                    " && sh ./unisacc.com tools/dvd-gen.cx -- --check");
     ck(!ovf && sh(c, fx) == 0, "derived-fixture-branches");
+    F(c, sizeof c, "git branch dvd-before && git switch -qc dvd-drift dvd-b && %s && git commit -qam 'Drop compile registration' && git switch -q -", drop_compile);
+    ck(!ovf && !sh(c, fx), "derived-table-drift-fixture");
+    rc = dv("git", "merge", "dvd-drift", 0, 0, 0, 0, 0);
+    ck(rc == 1 && has(missing_compile) && has("reason=merge-tables") &&
+       has("MERGE_HINT\tmerge-tables-staged\t"), "derived-table-drift-refused-after-resolve");
+    ck(!sh("test -e .git/MERGE_HEAD && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse dvd-before)\" && "
+           "git show :build/dvd.tsv | grep -qx bb1 && git merge --abort && test -z \"$(git status --porcelain -uno)\"", fx),
+       "derived-table-refusal-retains-abortable-index");
     rc = dv("git", "merge", "dvd-b", 0, 0, 0, 0, 0);
     ck(rc == 0 && has("MERGE_AUTO\tbuild/dvd.tsv\n") && has("GIT_MERGE\trc=0\tcommit=") && has("\tauto_resolved=1\tderive=dvd"), "derived-conflict-auto-resolved-rc0");
     F(c, sizeof c, "[ \"$(cat build/dvd.tsv)\" = \"$(printf '# n=15\\none\\nbb1\\ntwo\\nm2')\" ] && [ -z \"$(git status --porcelain -uno)\" ] && ! test -e .git/MERGE_HEAD"
@@ -2074,6 +2086,63 @@ int main(int argc, char **argv) {
     ck(sh("test -e .git/MERGE_HEAD && git merge --abort", fx) == 0, "mixed-conflict-left-in-merge-not-aborted");
     }
     if (E) {
+    if (!getenv("DVGIT_CORE_FROM")) {
+        /* A clean Git merge can still drop a manifest's compile registration.
+         * Check the candidate, not the valid registration still in our checkout. */
+        const char *table = "tests/tools-compile-sources.tsv";
+        F(c, sizeof c, "git switch -qc table-drift && git show HEAD:%s | "
+          "grep -v '^tools/dv/dvbranch[.]cx[[:space:]]' > %s && "
+          "git commit -qm 'Drop a compile registration' -- %s && git switch -qc table-receiver main && "
+          "git rev-parse HEAD && git hash-object .git/index", table, table, table);
+        char before[240] = "";
+        int setup = !ovf && !sh(c, fx) && !tx_copy(before, sizeof before, out, strlen(out));
+        ck(setup, "pm-table-drift-fixture");
+        if (setup) {
+            rc = dv("git", "merge", "table-drift", 0, 0, 0, 0, 0);
+            ck(rc == 1 && has("MISSING\ttests/tools-compile-sources.tsv\ttools/dv/dvbranch.cx") &&
+               has("reason=merge-tables"), "pm-clean-merge-missing-compile-refused");
+            ck(!sh("git rev-parse HEAD && git hash-object .git/index", fx) && !strcmp(before, out),
+               "pm-table-refusal-keeps-ref-and-index");
+            rc = dv("git", "merge", "table-drift", "--ff", 0, 0, 0, 0);
+            ck(rc == 1 && has("MISSING\ttests/tools-compile-sources.tsv\ttools/dv/dvbranch.cx") &&
+               has("reason=merge-tables"), "pm-fast-forward-missing-compile-refused");
+            ck(!sh("git rev-parse HEAD && git hash-object .git/index", fx) && !strcmp(before, out),
+               "pm-fast-forward-refusal-keeps-ref-and-index");
+        }
+        ck(!sh("git switch -q main", fx), "pm-table-fixture-returns-to-main");
+    }
+    if (!getenv("DVGIT_CORE_FROM")) {
+        /* The private file merge conflicts on one shared line. Git honors the
+         * tracked union attribute and reaches the clean fallback commit point. */
+        F(c, sizeof c,
+          "git switch -qc table-ort-base main && printf 'base\\n' > table-ort.txt && "
+          "printf '\\ntable-ort.txt merge=union\\n' >> .gitattributes && git add table-ort.txt .gitattributes && "
+          "git commit -qm 'Seed merge fixture' && git switch -qc table-ort-in && "
+          "printf 'incoming\\n' > table-ort.txt && git commit -qam 'Change incoming line' && "
+          "git switch -qc table-ort-drift && %s && git commit -qam 'Drop compile registration' && "
+          "git switch -qc table-ort-out table-ort-base && printf 'local\\n' > table-ort.txt && "
+          "git commit -qam 'Change local line' && git branch table-ort-before", drop_compile);
+        ck(!ovf && !sh(c, fx), "pm-ort-drift-fixture");
+        rc = dv("git", "merge", "table-ort-drift", "--ff", 0, 0, 0, 0);
+        ck(rc == 1 && has(missing_compile) && has("MERGE_HINT\tmerge-tables-staged\t"),
+           "pm-ort-staged-refuses-drift");
+        ck(!sh("test -e .git/MERGE_HEAD && test \"$(git rev-parse HEAD)\" = \"$(git rev-parse table-ort-before)\" && "
+               "git show :table-ort.txt | grep -qx incoming && git merge --abort", fx),
+           "pm-ort-staged-refusal-retains-abortable-index");
+        rc = dv("git", "merge", "table-ort-drift", "--worktree", 0, 0, 0, 0);
+        ck(rc == 1 && has(missing_compile) && has("MERGE_HINT\tmerge-tables-worktree\t"),
+           "pm-ort-worktree-refuses-drift-before-publishing");
+        ck(!sh("wt=.claude/worktrees/merge-table-ort-drift; test -d \"$wt\" && "
+               "test \"$(git rev-parse HEAD)\" = \"$(git rev-parse table-ort-before)\" && "
+               "git -C \"$wt\" show HEAD:table-ort.txt | grep -qx incoming && "
+               "test -z \"$(git diff --cached --name-only)\"", fx), "pm-ort-worktree-refusal-retains-private-result");
+        rc = dv("git", "merge", "table-ort-in", "--ff", 0, 0, 0, 0);
+        ck(rc == 0 && sh("git branch table-ort-via-devsvc && git switch -qc table-ort-via-git table-ort-before && "
+           "git merge --ff --no-edit table-ort-in && "
+           "test \"$(git show -s --format='%T %P' HEAD)\" = \"$(git show -s --format='%T %P' table-ort-via-devsvc)\"",
+           fx) == 0, "pm-ort-ff-matches-git-tree-and-parents");
+        ck(!sh("git switch -q main", fx), "pm-ort-fixture-returns-to-main");
+    }
     /* (k) 私有索引合并:他人暂存(无关路径)与他人未提交改动(被合并路径)都在场时合并成功,暂存逐字仍在、脏路径 SYNC_KEPT 内容保留,
        HEAD 树含合并结果;-m 生效;冲突时 HEAD、共享索引、工作区都不变且无 MERGE_HEAD;pull 只快进、保留暂存、分叉拒绝;--cwd 版本树合并 */
     char cl[200], h0[64] = "", i0[64] = "", w0[64] = "";
@@ -2200,6 +2269,13 @@ int main(int argc, char **argv) {
     ck(!ovf && sh(c, fx) == 0, "g2-merge-continue-fixture-2");
     rc = dv("git", "merge", "tlf-c2", 0, 0, 0, 0, 0);
     ck(rc == 1 && sh("test -e .git/MERGE_HEAD && printf 'resolved-2\\n' > tlf-m.txt && git add tlf-m.txt", fx) == 0, "g2-resolve-and-stage-2");
+    F(c, sizeof c, "%s && git add tests/tools-compile-sources.tsv && git write-tree > .git/merge-index-before", drop_compile);
+    ck(!ovf && !sh(c, fx), "g2-continue-table-drift-fixture");
+    rc = dv("git", "commit", "-m", "manual merge continue", "--merge-continue", 0, 0, 0);
+    ck(rc != 0 && has(missing_compile) && has("class=merge-tables"), "g2-commit-continue-refuses-staged-table-drift");
+    ck(!sh("test -e .git/MERGE_HEAD && test \"$(git write-tree)\" = \"$(cat .git/merge-index-before)\" && "
+           "git restore --source=HEAD --staged --worktree -- tests/tools-compile-sources.tsv", fx),
+       "g2-continue-refusal-retains-merge-and-index");
     rc = dv("git", "commit", "-m", "manual merge continue", "--merge-continue", 0, 0, 0);
     ck(rc == 0 && has("GIT_COMMIT\trc=0\tcommit=") &&
        sh("! test -e .git/MERGE_HEAD && git rev-parse -q --verify HEAD^2 >/dev/null && "
