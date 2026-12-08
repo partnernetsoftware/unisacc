@@ -231,8 +231,37 @@ static int tsb_read_reg(const char *path, char **buf_out, size_t *len_out, char 
 
 static int tsb_require_m53 = 0;
 
+static int tsb_resolve_cc(char path[4096], char sha[65], char version_sha[65]);
+
+static int tsb_sidecar_args(char **av, char *cc) {
+    const char *flags[] = {"-shared", "-fPIC", "-nostdlib", "-O2", "-g0", "-ffile-prefix-map=.=.",
+        "-Wl,-Bsymbolic", "-Wl,--hash-style=sysv", "-Wl,-z,norelro", "-Wl,--build-id=none", "-Wl,-s",
+        "-o", "tapemode.so", "tape.S", "hoststub.S", 0};
+    int n = 0;
+    av[n++] = cc;
+    for (int i = 0; flags[i]; i++) av[n++] = (char *)flags[i];
+    av[n] = 0;
+    return n;
+}
+
+static int tsb_sidecar_head(char *dst, size_t cap, const char *s1, const char *s2,
+                            char *cc, const char *binary_sha, const char *version_sha) {
+    char *av[20];
+    int n = tsb_sidecar_args(av, cc);
+    if (cx_fmt(dst, cap,
+               "# tape-sidecar-manifest-v2 target=lnx/x86_64 src_tape=%s src_hoststub=%s\n# cc\t%s\n# cc-binary-sha256\t%s\n# cc-version-sha256\t%s\n# cc-argv",
+               s1, s2, cc, binary_sha, version_sha)) return 1;
+    for (int i = 0; i < n; i++) {
+        size_t at = (size_t)tx_len(dst, cap);
+        if (cx_fmt(dst + at, cap - at, "\t%s", av[i])) return 1;
+    }
+    size_t at = (size_t)tx_len(dst, cap);
+    return cx_fmt(dst + at, cap - at, "\n");
+}
+
 static int tsb_check_manifest(const char *out_dir, const char *s1, const char *s2) {
-    char so_p[4400], mf_p[4400], so_sha[65], want_head[256], want_row[256];
+    char so_p[4400], mf_p[4400], so_sha[65], want_head[12288], want_row[256];
+    char cc[4096], binary_sha[65], version_sha[65];
     sy_stat_t st;
     size_t so_n = 0, mn = 0;
     char *so_b = 0, *mb = 0;
@@ -265,7 +294,8 @@ static int tsb_check_manifest(const char *out_dir, const char *s1, const char *s
         return 1;
     }
     /* Verify manifest bytes and exact source + .so digest BEFORE static ELF verification. */
-    if (cx_fmt(want_head, sizeof want_head, "# tape-sidecar-manifest-v1 target=lnx/x86_64 src_tape=%s src_hoststub=%s\n", s1, s2) ||
+    if (tsb_resolve_cc(cc, binary_sha, version_sha) ||
+        tsb_sidecar_head(want_head, sizeof want_head, s1, s2, cc, binary_sha, version_sha) ||
         cx_fmt(want_row, sizeof want_row, "tapemode.so\t%s\t%ld\n", so_sha, (long)so_n)) {
         mm_free(so_b);
         mm_free(mb);
@@ -427,6 +457,41 @@ done:
     return rc;
 }
 
+/* Capture the exact bytes consumed by cc under stable relative names. */
+static int tsb_compile_sidecar(const char *dir, const char *src_tape, const char *src_host,
+                               const char *s1, const char *s2, const char *output,
+                               char *cc, const char *binary_sha, char **log, size_t *logn) {
+    char work[4400], tape[4400], host[4400], so[4400], hash[65];
+    char *av[20], *run[26], *tb = 0, *hb = 0;
+    size_t tn = 0, hn = 0;
+    int rc = 1;
+    if (sy_mkdtemp(dir, "sidecar-cc", work, sizeof work) != 0) return 1;
+    if (cx_fmt(tape, sizeof tape, "%s/tape.S", work) ||
+        cx_fmt(host, sizeof host, "%s/hoststub.S", work) ||
+        cx_fmt(so, sizeof so, "%s/tapemode.so", work)) {
+        (void)sy_rmdir(work);
+        return 1;
+    }
+    if (tsb_read_reg(src_tape, &tb, &tn, hash) || !tx_eqz(s1, hash) ||
+        tsb_read_reg(src_host, &hb, &hn, hash) || !tx_eqz(s2, hash) ||
+        cx_write(tape, tb, tn) || cx_write(host, hb, hn)) goto done;
+    run[0] = "sh"; run[1] = "-c"; run[2] = "cd -- \"$1\" || exit 125; shift; exec \"$@\"";
+    run[3] = "tape-sidecar"; run[4] = work;
+    int n = tsb_sidecar_args(av, cc);
+    for (int i = 0; i <= n; i++) run[5 + i] = av[i];
+    rc = cx_runv_timeout(run, 30, log, logn);
+    if (!rc && (tsb_read_reg(cc, 0, 0, hash) || !tx_eqz(binary_sha, hash) ||
+                sy_rename(so, output))) rc = 1;
+done:
+    if (tb) mm_free(tb);
+    if (hb) mm_free(hb);
+    (void)sy_unlink(tape);
+    (void)sy_unlink(host);
+    (void)sy_unlink(so);
+    (void)sy_rmdir(work);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     if (argc == 4 && tx_eqz(argv[1], "--executor")) return tsb_build_executor(argv[2], argv[3]);
     if (argc == 5 && tx_eqz(argv[1], "--executor") && tx_eqz(argv[2], "--check"))
@@ -493,7 +558,8 @@ int main(int argc, char **argv) {
         }
     }
     {
-        char tmp_so[4400], dst_so[4400], bak_so[4400], tmp_mf[4400], dst_mf[4400], so_sha[65], mf_body[512];
+        char tmp_so[4400], dst_so[4400], bak_so[4400], tmp_mf[4400], dst_mf[4400], so_sha[65], mf_body[12544];
+        char cc[4096], binary_sha[65], version_sha[65];
         char *log = 0, *so_b = 0;
         size_t logn = 0, so_n = 0;
         const char *elf_reason = "built-so-invalid";
@@ -521,12 +587,11 @@ int main(int argc, char **argv) {
             sy_printf("TAPE_SIDECAR_BUILD\tFAIL\treason=dst-not-regular\tpath=manifest.tsv\n");
             return 1;
         }
-        {
-            char *av[] = {"cc", "-shared", "-fPIC", "-nostdlib", "-O2",
-                          "-Wl,-Bsymbolic", "-Wl,--hash-style=sysv", "-Wl,-z,norelro", "-Wl,--build-id=none", "-Wl,-s",
-                          "-o", tmp_so, src_tape, src_host, 0};
-            rc = cx_runv_timeout(av, 30, &log, &logn);
+        if (tsb_resolve_cc(cc, binary_sha, version_sha)) {
+            sy_eprintf("TAPE_SIDECAR_BUILD\tFAIL\treason=compiler-identity\n");
+            return 1;
         }
+        rc = tsb_compile_sidecar(pos[1], src_tape, src_host, s1, s2, tmp_so, cc, binary_sha, &log, &logn);
         if (rc != 0) {
             (void)sy_unlink(tmp_so);
             if (log && logn) (void)sy_write_all(2, log, (long)logn);
@@ -548,9 +613,13 @@ int main(int argc, char **argv) {
         }
         mm_free(so_b);
         (void)sy_chmod(tmp_so, 0755);
-        if (cx_fmt(mf_body, sizeof mf_body,
-                   "# tape-sidecar-manifest-v1 target=lnx/x86_64 src_tape=%s src_hoststub=%s\ntapemode.so\t%s\t%ld\n",
-                   s1, s2, so_sha, (long)so_n)) {
+        if (tsb_sidecar_head(mf_body, sizeof mf_body, s1, s2, cc, binary_sha, version_sha)) {
+            (void)sy_unlink(tmp_so);
+            sy_eprintf("TAPE_SIDECAR_BUILD\tREFUSE\treason=manifest-bound\n");
+            return 2;
+        }
+        size_t hl = (size_t)tx_len(mf_body, sizeof mf_body);
+        if (cx_fmt(mf_body + hl, sizeof mf_body - hl, "tapemode.so\t%s\t%ld\n", so_sha, (long)so_n)) {
             (void)sy_unlink(tmp_so);
             sy_printf("TAPE_SIDECAR_BUILD\tREFUSE\treason=manifest-bound\n");
             return 2;
