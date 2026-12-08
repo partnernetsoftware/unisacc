@@ -29,7 +29,7 @@
 #define CPD_PW 4400
 #define CPD_OUT 16384
 
-/* --shard NAME runs one segment (tip, steps, tidx, freeze) so each fits the 85 s batch window; no flag runs all. */
+/* --shard NAME runs one bounded segment; no flag runs all segments. */
 static char cpd_sel[16];
 static int cpd_on(const char *name) { return cpd_sel[0] == 0 || tx_eqz(cpd_sel, name); }
 
@@ -69,6 +69,28 @@ static void cpd_sh(const char *cmd, char *out) {
         fprintf(stderr, "check-precommit-derive: setup failed:\n%s\n", out);
         cpd_abort("setup-sh");
     }
+}
+
+/* Keep the first actual refusal, not just the name of the outer assertion. */
+static void cpd_first(const char *name, int rc, const char *out) {
+    const char *line = out;
+    while (*line) {
+        const char *end = strchr(line, '\n');
+        size_t n = end ? (size_t)(end - line) : strlen(line);
+        if (tx_contains(line, n, "BLOCKED", 7) || tx_contains(line, n, "REFUSE", 6) ||
+            tx_contains(line, n, "did not run", 11) || tx_contains(line, n, "fatal:", 6) ||
+            tx_contains(line, n, "FAIL_", 5)) {
+            fprintf(stderr, "CPD_FIRST\t%s\trc=%d\t%.*s\n", name, rc, (int)n, line);
+            return;
+        }
+        if (!end) break;
+        line = end + 1;
+    }
+    fprintf(stderr, "CPD_FIRST\t%s\trc=%d\tno refusal line\n%s\n", name, rc, out);
+}
+
+static void cpd_require(int ok, const char *name, int rc, const char *out) {
+    if (!ok) cpd_first(name, rc, out);
 }
 
 static int cpd_tip_rows(const char *top, const char *head, const char *tree,
@@ -1055,7 +1077,9 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
 
     if (argc == 3 && tx_eqz(argv[1], "--shard")) {
-        if (tx_copy(cpd_sel, sizeof cpd_sel, argv[2], tx_len(argv[2], 64)) || !(cpd_on("tip") || cpd_on("steps") || cpd_on("tidx") || cpd_on("freeze"))) cpd_abort("shard");
+        if (tx_copy(cpd_sel, sizeof cpd_sel, argv[2], tx_len(argv[2], 64)) ||
+            !(cpd_on("tip") || cpd_on("steps") || cpd_on("tidx") || cpd_on("freeze") || cpd_on("freeze-tail")))
+            cpd_abort("shard");
     }
     if (cpd_on("tip")) cpd_verify_tip_ready();
     if (!getcwd(cwd, sizeof cwd)) cpd_abort("cwd");
@@ -1072,7 +1096,7 @@ int main(int argc, char **argv) {
     if (cx_fmt(p, sizeof p, "%s/build", repo)) cpd_abort("p4"); cpd_mk(p);
 
     if (cx_fmt(cmd, sizeof cmd,
-        "ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -sn '%s/tools' '%s/tools' && ln -sn '%s/cx' '%s/cx' && ln -sn '%s/ext' '%s/ext' && ln -s '%s/cxroot.tsv' '%s/cxroot.tsv'",
+        "ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -sn '%s/tools' '%s/tools' && ln -sn '%s/cx' '%s/cx' && ln -sn '%s/ext' '%s/ext' && cp '%s/cxroot.tsv' '%s/cxroot.tsv'",
         cwd, repo, cwd, repo, cwd, repo, cwd, repo, cwd, repo)) cpd_abort("ln-cmd");
     cpd_sh(cmd, out);
 
@@ -1080,7 +1104,9 @@ int main(int argc, char **argv) {
         const char *der = "# name\tgenerator\tcheck_argv\twrite_argv\toutputs\tinputs_glob\torder\tbound_s\n"
                           "links\ttools/links-gen.cx\tcmp -s tests/batches.tsv build/links.tsv\tcp tests/batches.tsv build/links.tsv\tbuild/links.tsv\texec/facts/derive.tsv tests/batches.tsv tools/links-gen.cx\t5\t20\n";
         const char *bat = "# id\timplementation\tlayer\tsource\tmode\tplatform\tbudget\tmaterials\tentry\targs\tcoverage\texpect\theaders\ttier\n"
-                          "b1\tIMPLEMENTED\tcontract\ttools/b1.cx\tSOURCE\tlnx/x86_64\t30\t-\ttools/b1.cx\t-\tcontract.b1\trc0:B1\tproduct\tcommit\n";
+                          "b1\tIMPLEMENTED\tcontract\ttools/b1.cx\tSOURCE\tlnx/x86_64\t30\t-\ttools/b1.cx\t-\tcontract.b1\trc0:B1\tproduct\tcommit\n"
+                          "b2\tIMPLEMENTED\tcontract\ttools/b2.cx\tSOURCE\tlnx/x86_64\t29\t-\ttools/b2.cx\t-\tcontract.b2\trc0:B2\tproduct\tcommit\n"
+                          "b3\tIMPLEMENTED\tcontract\ttools/b3.cx\tSOURCE\tlnx/x86_64\t29\t-\ttools/b3.cx\t-\tcontract.b3\trc0:B3\tproduct\tcommit\n";
         if (cx_fmt(p, sizeof p, "%s/exec/facts/derive.tsv", repo)) cpd_abort("f1");
         if (cx_write(p, der, strlen(der))) cpd_abort("w1");
         if (cx_fmt(p, sizeof p, "%s/tests/batches.tsv", repo)) cpd_abort("f2");
@@ -1091,6 +1117,8 @@ int main(int argc, char **argv) {
 
     if (cx_fmt(cmd, sizeof cmd,
         "cd '%s' && sh ./unisacc.com tools/derive.cx -- --write --only links && git init -q -b main && "
+        "printf '# coverage\\n' > tests/coverage.tsv && printf '# inventory\\n' > tests/tools-compile-sources.tsv && "
+        "git add -f cxroot.tsv tests/coverage.tsv tests/tools-compile-sources.tsv && git add tools cx ext unisacc.com && "
         "git add exec/facts/derive.tsv tests/batches.tsv build/links.tsv notes.txt && "
         "git -c user.name=t -c user.email=t@t commit -q -m init", repo)) cpd_abort("init-cmd");
     cpd_sh(cmd, out);
@@ -1214,7 +1242,7 @@ int main(int argc, char **argv) {
     }
 
     }
-    if (cpd_on("freeze")) {
+    if (cpd_on("freeze") || cpd_on("freeze-tail")) {
     /* 9. Fail-safe: broken tools/derive.cx prints DERIVE_GATE_UNAVAILABLE and allows commit (rc 0) */
     if (cx_fmt(repo2, sizeof repo2, "%s/repo-broken", work)) cpd_abort("r2");
     cpd_mk(repo2);
@@ -1224,7 +1252,7 @@ int main(int argc, char **argv) {
     if (cx_fmt(p, sizeof p, "%s/build", repo2)) cpd_abort("r2p4"); cpd_mk(p);
     if (cx_fmt(p, sizeof p, "%s/tools", repo2)) cpd_abort("r2p5"); cpd_mk(p);
     if (cx_fmt(cmd, sizeof cmd,
-        "ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -sn '%s/cx' '%s/cx' && ln -sn '%s/ext' '%s/ext' && ln -s '%s/cxroot.tsv' '%s/cxroot.tsv' && "
+        "ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -sn '%s/cx' '%s/cx' && ln -sn '%s/ext' '%s/ext' && cp '%s/cxroot.tsv' '%s/cxroot.tsv' && "
         "ln -s '%s/tools/precommit.cx' '%s/tools/precommit.cx' && ln -sn '%s/tools/cxlib' '%s/tools/cxlib' && ln -sn '%s/tools/dv' '%s/tools/dv'",
         cwd, repo2, cwd, repo2, cwd, repo2, cwd, repo2, cwd, repo2, cwd, repo2, cwd, repo2)) cpd_abort("r2ln");
     cpd_sh(cmd, out);
@@ -1234,7 +1262,7 @@ int main(int argc, char **argv) {
         if (cx_fmt(p, sizeof p, "%s/exec/facts/derive.tsv", repo2)) cpd_abort("r2f1");
         if (cx_write(p, der, strlen(der))) cpd_abort("r2w1");
         if (cx_fmt(p, sizeof p, "%s/tests/batches.tsv", repo2)) cpd_abort("r2f2");
-        if (cx_write(p, "b1\n", 3)) cpd_abort("r2w2");
+        if (cx_write(p, "# batches\n", 10)) cpd_abort("r2w2");
         if (cx_fmt(p, sizeof p, "%s/tools/derive.cx", repo2)) cpd_abort("r2f3");
         {
             const char *d_stub =
@@ -1246,10 +1274,11 @@ int main(int argc, char **argv) {
             if (cx_write(p, d_stub, strlen(d_stub))) cpd_abort("r2w3");
         }
     }
+    if (cpd_on("freeze")) {
     if (cx_fmt(cmd, sizeof cmd,
         "cd '%s' && git init -q -b main && git add exec/facts/derive.tsv tests/batches.tsv && "
         "git -c user.name=t -c user.email=t@t commit -q -m init && "
-        "printf 'b2\\n' >> tests/batches.tsv && git add tests/batches.tsv && "
+        "printf '# edit\\n' >> tests/batches.tsv && git add tests/batches.tsv && "
         "FAKE_GATE_RC=9 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo2)) cpd_abort("c9");
     {
         int rc = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
@@ -1257,6 +1286,7 @@ int main(int argc, char **argv) {
             "fail-safe-unavailable-allows: broken derive.cx warns DERIVE_GATE_UNAVAILABLE and allows rc=0");
     }
 
+    }
     }
 
     /* 10. Real git commit adding tools/*.cx with ignored build/product-map.tsv present vs absent:
@@ -1279,7 +1309,7 @@ int main(int argc, char **argv) {
         if (cx_fmt(p, sizeof p, "%s/build", repo3)) cpd_abort("r3p4"); cpd_mk(p);
         if (cx_fmt(p, sizeof p, "%s/tools", repo3)) cpd_abort("r3p5"); cpd_mk(p);
         if (cx_fmt(cmd, sizeof cmd,
-            "ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -sn '%s/cx' '%s/cx' && ln -sn '%s/ext' '%s/ext' && ln -s '%s/cxroot.tsv' '%s/cxroot.tsv' && "
+            "ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -sn '%s/cx' '%s/cx' && ln -sn '%s/ext' '%s/ext' && cp '%s/cxroot.tsv' '%s/cxroot.tsv' && "
             "ln -s '%s/tools/precommit.cx' '%s/tools/precommit.cx' && ln -s '%s/tools/derive.cx' '%s/tools/derive.cx' && "
             "ln -s '%s/tools/tool-index.cx' '%s/tools/tool-index.cx' && ln -s '%s/tools/bound' '%s/tools/bound' && ln -s '%s/tools/bound.c' '%s/tools/bound.c' && ln -sn '%s/tools/cxlib' '%s/tools/cxlib' && ln -sn '%s/tools/dv' '%s/tools/dv'",
             cwd, repo3, cwd, repo3, cwd, repo3, cwd, repo3,
@@ -1300,6 +1330,8 @@ int main(int argc, char **argv) {
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git init -q -b main && "
+            "printf '# coverage\\n' > tests/coverage.tsv && printf '# inventory\\n' > tests/tools-compile-sources.tsv && "
+            "git add -f cxroot.tsv tests/coverage.tsv tests/tools-compile-sources.tsv && "
             "git add .gitignore exec/facts/derive.tsv tests/batches.tsv build/links.tsv tools/check-newreader.cx && "
             "sh ./unisacc.com tools/derive.cx -- --write --only table-index && git add build/table-index.tsv && "
             "git -c user.name=t -c user.email=t@t commit -q -m init", repo3)) cpd_abort("r3init");
@@ -1363,7 +1395,7 @@ int main(int argc, char **argv) {
 
     /* 11. (a) Invoking precommit from a subdirectory and real git commit hook from a version worktree subdirectory (.claude/worktrees/v0.0.99/tests);
      *     (b) Staged deletion of derive.tsv / derive.cx / reg-manifest.cx / tables-gen.cx refused with named error instead of silent skip. */
-    if (cpd_on("freeze") || cpd_on("steps")) {
+    if (cpd_on("freeze") || cpd_on("freeze-tail") || cpd_on("steps")) {
         char hp[CPD_PW], repo4[CPD_PW], wthook[1024];
         if (cx_fmt(wthook, sizeof wthook,
             "#!/bin/sh\nUNISACC_PRECOMMIT_SERIAL=1 exec sh '%s/unisacc.com' '%s/tools/precommit.cx'\n",
@@ -1375,7 +1407,7 @@ int main(int argc, char **argv) {
 
         /* 11a-1: Direct invocation from repo/tests subdirectory with drifted tests/batches.tsv */
         if (cx_fmt(cmd, sizeof cmd,
-            "cd '%s/tests' && printf 'b4\\tIMPLEMENTED\\tcontract\\ttools/b4.cx\\tSOURCE\\tlnx/x86_64\\t30\\t-\\ttools/b4.cx\\t-\\tcontract.b4\\trc0:B4\\tproduct\\tcommit\\n' >> batches.tsv && "
+            "cd '%s/tests' && printf '# b4 drift\\n' >> batches.tsv && "
             "git add batches.tsv && UNISACC_PRECOMMIT_SERIAL=1 sh '%s/unisacc.com' '%s/tools/precommit.cx'",
             repo, cwd, cwd)) cpd_abort("c11a1");
         int rc_sub = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
@@ -1388,7 +1420,7 @@ int main(int argc, char **argv) {
             "cd '%s' && git reset -q && git checkout -q -- tests/batches.tsv && "
             "git worktree add -q -b v0.0.99 .claude/worktrees/v0.0.99 && "
             "cd .claude/worktrees/v0.0.99/tests && "
-            "printf 'b5\\tIMPLEMENTED\\tcontract\\ttools/b5.cx\\tSOURCE\\tlnx/x86_64\\t30\\t-\\ttools/b5.cx\\t-\\tcontract.b5\\trc0:B5\\tproduct\\tcommit\\n' >> batches.tsv && "
+            "printf '# b5 drift\\n' >> batches.tsv && "
             "git add batches.tsv && git -c user.name=t -c user.email=t@t commit -q -m wt-subdir-should-fail",
             repo)) cpd_abort("c11a2");
         int rc_wt_blk = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
@@ -1404,7 +1436,7 @@ int main(int argc, char **argv) {
             "version-worktree-subdir-hook-blocks-and-passes: real git commit in .claude/worktrees/v0.0.99/tests blocks drift and passes after recompute");
 
         }
-        if (cpd_on("freeze")) {
+        if (cpd_on("freeze") || cpd_on("freeze-tail")) {
         /* 11b: Staged deletion of all 6 core gate files (derive.tsv, derive.cx, reg-manifest.cx, tables-gen.cx, gen-all-check.cx, ledger-add.cx) refused with named error */
         if (cx_fmt(repo4, sizeof repo4, "%s/repo-del", work)) cpd_abort("r4");
         cpd_mk(repo4);
@@ -1412,9 +1444,10 @@ int main(int argc, char **argv) {
         if (cx_fmt(p, sizeof p, "%s/exec/facts", repo4)) cpd_abort("r4p2"); cpd_mk(p);
         if (cx_fmt(p, sizeof p, "%s/tests", repo4)) cpd_abort("r4p3"); cpd_mk(p);
         if (cx_fmt(p, sizeof p, "%s/tools", repo4)) cpd_abort("r4p4"); cpd_mk(p);
+        cpd_lane_facts(cwd, repo4);
         if (cx_fmt(cmd, sizeof cmd,
             "ln -s '%s/unisacc.com' '%s/unisacc.com' && ln -sn '%s/cx' '%s/cx' && ln -sn '%s/ext' '%s/ext' && "
-            "ln -s '%s/cxroot.tsv' '%s/cxroot.tsv' && ln -sn '%s/tools/cxlib' '%s/tools/cxlib' && "
+            "cp '%s/cxroot.tsv' '%s/cxroot.tsv' && ln -sn '%s/tools/cxlib' '%s/tools/cxlib' && "
             "ln -s '%s/tools/precommit.cx' '%s/tools/precommit.cx' && ln -sn '%s/tools/dv' '%s/tools/dv' && "
             "printf '# derive\\n' > '%s/exec/facts/derive.tsv' && "
             "printf 'int main(void){return 0;}\\n' > '%s/tools/derive.cx' && "
@@ -1424,45 +1457,58 @@ int main(int argc, char **argv) {
             "printf 'int main(void){return 0;}\\n' > '%s/tools/ledger-add.cx' && "
             "printf '# batches\\n' > '%s/tests/batches.tsv' && "
             "cd '%s' && git init -q -b main && git add exec/facts/derive.tsv tools/derive.cx tools/reg-manifest.cx tools/tables-gen.cx tools/gen-all-check.cx tools/ledger-add.cx tests/batches.tsv && "
+            "mkdir -p build && printf '# freeze\\n' > build/freeze.tsv && "
+            "printf '# coverage\\n' > tests/coverage.tsv && printf '# inventory\\n' > tests/tools-compile-sources.tsv && "
+            "git add -f cxroot.tsv build/freeze.tsv tests/coverage.tsv tests/tools-compile-sources.tsv include seed exec/facts tools/facts-gen.cx tools/bound tools/bound.c && "
             "git -c user.name=t -c user.email=t@t commit -q -m init",
             cwd, repo4, cwd, repo4, cwd, repo4, cwd, repo4, cwd, repo4, cwd, repo4, cwd, repo4,
             repo4, repo4, repo4, repo4, repo4, repo4, repo4, repo4)) cpd_abort("r4init");
         cpd_sh(cmd, out);
+        const char *tlib = "#pragma unisa use sys.io\n#pragma unisa use sys.env\n"
+            "int main(void){if(sy_env(\"FAKE_GATE_RC\"))return 2;sy_printf(\"TLIB_FAST\\tok=1\\tmismatch=0\\n\");return 0;}\n";
+        if (cx_fmt(p, sizeof p, "%s/tlib-stub.cx", work) || cx_write(p, tlib, strlen(tlib))) cpd_abort("tlib-stub");
+        if (cpd_on("freeze")) {
 
         if (cx_fmt(cmd, sizeof cmd,
-            "cd '%s' && git rm -qf exec/facts/derive.tsv && UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4d1");
+            "cd '%s' && git rm -qf exec/facts/derive.tsv && DEVSVC_OWNER=cc UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4d1");
         int rc_d1 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_d1 = (rc_d1 == 1 && ckk_has(out, CPD_OUT, "BLOCKED derive-gate-deleted path=exec/facts/derive.tsv"));
+        cpd_require(ok_d1, "11b.delete-policy", rc_d1, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- exec/facts/derive.tsv && "
             "git rm -qf tools/derive.cx && UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4d2");
         int rc_d2 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_d2 = (rc_d2 == 1 && ckk_has(out, CPD_OUT, "BLOCKED derive-gate-deleted path=tools/derive.cx"));
+        cpd_require(ok_d2, "11b.delete-derive", rc_d2, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tools/derive.cx && "
             "git rm -qf tools/reg-manifest.cx && UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4d3");
         int rc_d3 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_d3 = (rc_d3 == 1 && ckk_has(out, CPD_OUT, "BLOCKED manifest-gate-deleted path=tools/reg-manifest.cx"));
+        cpd_require(ok_d3, "11b.delete-manifest", rc_d3, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tools/reg-manifest.cx && "
             "git rm -qf tools/tables-gen.cx && UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4d4");
         int rc_d4 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_d4 = (rc_d4 == 1 && ckk_has(out, CPD_OUT, "BLOCKED tables-gate-deleted path=tools/tables-gen.cx"));
+        cpd_require(ok_d4, "11b.delete-tables", rc_d4, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tools/tables-gen.cx && "
             "git rm -qf tools/gen-all-check.cx && UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4d5");
         int rc_d5 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_d5 = (rc_d5 == 1 && ckk_has(out, CPD_OUT, "BLOCKED genall-gate-deleted path=tools/gen-all-check.cx"));
+        cpd_require(ok_d5, "11b.delete-genall", rc_d5, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tools/gen-all-check.cx && "
             "git rm -qf tools/ledger-add.cx && UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4d6");
         int rc_d6 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_d6 = (rc_d6 == 1 && ckk_has(out, CPD_OUT, "BLOCKED ledger-gate-deleted path=tools/ledger-add.cx"));
+        cpd_require(ok_d6, "11b.delete-ledger", rc_d6, out);
 
         ck(ok_d1 && ok_d2 && ok_d3 && ok_d4 && ok_d5 && ok_d6,
             "staged-delete-core-gate-files-blocked: staging deletion of all 6 core gate files is refused");
@@ -1489,47 +1535,51 @@ int main(int argc, char **argv) {
         /* 11d: Audit item 4 -- tlib_frozen_gate (!rows on check-tlib-frozen timeout/error) must NOT short-circuit tlib_api_gate */
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && rm -rf exec/facts && mkdir -p exec/facts build pkgdemo && "
-            "git checkout -q -- exec/facts/derive.tsv tests/batches.tsv && "
+            "git checkout -q -- exec/facts tests/batches.tsv && "
             "printf 'pkg\\tver\\tlayer\\troots\\tdeps\\towner\\tstatus\\tnote\\tapi_sha\\n' > build/tlib-packages.tsv && "
             "printf 'pkgdemo\\t0.1.0\\tL2\\tpkgdemo\\t-\\tcore\\tfrozen\\t-\\t0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n' >> build/tlib-packages.tsv && "
-            "printf '#pragma unisa use sys.io\\n#pragma unisa use sys.env\\nint main(void){if(sy_env(\"FAKE_GATE_RC\"))return 2;sy_printf(\"TLIB_FAST\\\\tok=1\\\\tmismatch=0\\\\n\");return 0;}\\n' > '%s/tlib-stub.cx' && "
             "cp '%s/tlib-stub.cx' tools/check-tlib-frozen.cx && "
             "printf '#pragma unisa use sys.io\\nint main(void){sy_printf(\"API_SHA\\\\tpkgdemo\\\\tdiffers\\\\told\\\\tnew\\\\n\");return 1;}\\n' > tools/layer-api.cx && "
             "git add build/tlib-packages.tsv tools/check-tlib-frozen.cx tools/layer-api.cx && "
             "git -c user.name=t -c user.email=t@t commit -q --no-verify -m setup-tlib && "
             "printf 'int x;\\n' > pkgdemo/foo.cx && git add pkgdemo/foo.cx && "
             "FAKE_GATE_RC=2 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx",
-            repo4, work, work)) cpd_abort("r4tlib");
+            repo4, work)) cpd_abort("r4tlib");
         int rc_tlib = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_tlib = (rc_tlib == 1 && ckk_has(out, CPD_OUT, "TLIB_API_STALE") &&
                        ckk_has(out, CPD_OUT, "TLIB_FROZEN_GATE_UNAVAILABLE"));
         ck(ok_tlib,
             "tlib-frozen-unavailable-does-not-bypass-tlib-api-gate: check-tlib-frozen failure still runs blocking tlib_api_gate");
+        }
 
         /* 11e: Audit items 1 & 3 + Fable genall no-deferred-escape rule --
          * derive timeout outside freeze still records DEFERRED_GATE + build/deferred-gates.tsv,
          * while genall timeout NEVER defers (hard BLOCKED genall-no-deferred-escape, merge commits included) */
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && rm -rf pkgdemo build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && "
-            "git rm -qf build/tlib-packages.tsv tools/check-tlib-frozen.cx tools/layer-api.cx && "
+            "git rm -qf --ignore-unmatch build/tlib-packages.tsv tools/check-tlib-frozen.cx tools/layer-api.cx && "
+            "printf '/cx\\n/ext\\n' > .gitignore && git add .gitignore && "
             "printf '# name\\tgenerator\\tcheck_argv\\twrite_argv\\toutputs\\tinputs_glob\\torder\\tbound_s\\n' > exec/facts/derive.tsv && "
             "printf 'links\\ttools/links.cx\\ttrue\\ttrue\\tbuild/links.tsv\\ttests/batches.tsv\\t1\\t10\\n' >> exec/facts/derive.tsv && "
             "cp '%s/tools/derive.cx' tools/derive.cx && "
-            "mkdir -p include && printf '/* h */\\n' > include/a.h && "
+            "mkdir -p include && printf 'base\\n' > include/a.txt && "
             "printf '#pragma unisa use sys.io\\n#pragma unisa use sys.env\\nint main(void){const char *m=sy_env(\"FAKE_GATE_RC\");const char *gm=sy_env(\"FAKE_GENALL_RC\");if(gm)m=gm;if(m&&m[0]==49)return 142;if(m&&m[0]==50){sy_printf(\"GEN_CHECK\\\\tfacts-gen\\\\tERROR\\\\t5\\\\tboom\\\\nGEN_ALL_SUMMARY\\\\ttotal=1\\\\tpass=0\\\\tdiff=0\\\\terror=1\\\\tuncovered=0\\\\tms=5\\\\n\");return 2;}if(m&&m[0]==51){sy_printf(\"GEN_CHECK\\\\tk2-gen2\\\\tDIFF\\\\t5\\\\texec/facts/k2-gen2.tsv\\\\nGEN_ALL_SUMMARY\\\\ttotal=47\\\\tpass=46\\\\tdiff=1\\\\terror=0\\\\tuncovered=0\\\\tms=5\\\\n\");return 1;}sy_printf(\"GEN_CHECK\\\\tfacts-gen\\\\tPASS\\\\t1\\\\t-\\\\nGEN_ALL_SUMMARY\\\\ttotal=1\\\\tpass=1\\\\tdiff=0\\\\terror=0\\\\tuncovered=0\\\\tms=1\\\\n\");return 0;}\\n' > '%s/genall-stub.cx' && "
             "cp '%s/genall-stub.cx' tools/gen-all-check.cx && "
-            "git add exec/facts/derive.tsv tools/derive.cx tools/gen-all-check.cx include/a.h && "
-            "git -c user.name=t -c user.email=t@t commit -q --no-verify -m setup-timeout && "
-            "printf '# b-to\\n' >> tests/batches.tsv && printf '/* h2 */\\n' >> include/a.h && "
-            "git add tests/batches.tsv include/a.h && "
-            "if FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx >/dev/null 2>&1; then echo FAIL_GENALL_TIMEOUT_ESCAPED; exit 1; fi; "
-            "out_gto=$(FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx 2>&1); "
-            "printf '%%s\\n' \"$out_gto\" | grep -q 'BLOCKED genall-no-deferred-escape gate=genall reason=GATE_TIMEOUT' || { echo FAIL_NO_GENALL_BLOCK_MSG; exit 1; }; "
+            "git add exec/facts/derive.tsv tools/derive.cx tools/gen-all-check.cx include/a.txt && "
+            "git -c user.name=t -c user.email=t@t commit -q --no-verify -m setup-timeout",
+            repo4, repo2, work, work)) cpd_abort("freeze-base");
+        cpd_sh(cmd, out);
+        if (cpd_on("freeze")) {
+        if (cx_fmt(cmd, sizeof cmd, "cd '%s' && "
+            "printf '# b-to\\n' >> tests/batches.tsv && printf 'h2\\n' >> include/a.txt && "
+            "git add tests/batches.tsv include/a.txt && "
+            "out_gto=$(FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx 2>&1); rc_gto=$?; "
+            "test \"$rc_gto\" -ne 0 && printf '%%s\\n' \"$out_gto\" | grep -q 'BLOCKED genall-no-deferred-escape gate=genall reason=GATE_TIMEOUT' || { printf '%%s\\n' \"$out_gto\"; exit 1; }; "
             "! grep -q 'genall' build/deferred-gates.tsv 2>/dev/null || { echo FAIL_GENALL_WROTE_DEFERRED; exit 1; }; "
             "rm -rf build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && "
-            "git reset -q -- include/a.h && git checkout -q -- include/a.h && "
+            "git reset -q -- include/a.txt && git checkout -q -- include/a.txt && "
             "FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx",
-            repo4, repo2, work, work)) cpd_abort("r4to");
+            repo4)) cpd_abort("r4to");
         int rc_to = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_to = (rc_to == 0 &&
                      ckk_has(out, CPD_OUT, "GATE_TIMEOUT gate=derive") &&
@@ -1542,28 +1592,30 @@ int main(int argc, char **argv) {
         int rc_cr1 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_cr1 = (rc_cr1 != 0 && ckk_has(out, CPD_OUT, "deferred-gates-unverified"));
 
-        /* Also test merge commit (MERGE_HEAD present) where parent 1 modified include/a.h and parent 2 modified tests/batches.tsv:
+        /* This non-header input exercises the include/ gates without altering pp-autoinc-gen.
+         * In the merge case, parent 1 modified include/a.txt and parent 2 modified tests/batches.tsv:
          * dg_genall_gate MUST trigger on the merge commit and refuse on DIFF k2-gen2 or timeout! */
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tests/batches.tsv && "
             "rm -f build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && "
             "MH=$(git rev-parse HEAD) && "
-            "printf '/* parent1-prodgen-edit */\\n' >> include/a.h && git add include/a.h && "
+            "printf 'parent1-prodgen-edit\\n' >> include/a.txt && git add include/a.txt && "
             "git -c user.name=t -c user.email=t@t commit -q --no-verify -m p1-edit && "
             "printf '%%s\\n' \"$MH\" > .git/MERGE_HEAD && "
             "printf '# merge-side\\n' >> tests/batches.tsv && git add tests/batches.tsv && "
             "out_mdiff=$(FAKE_GENALL_RC=3 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx 2>&1); rc_mdiff=$?; "
             "out_mto=$(FAKE_GENALL_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx 2>&1); rc_mto=$?; "
             "rm -f .git/MERGE_HEAD && git reset -q --hard \"$MH\" && "
-            "printf '# b-to\\n' >> tests/batches.tsv && printf '/* h2 */\\n' >> include/a.h && "
-            "git add tests/batches.tsv include/a.h && "
+            "printf '# b-to\\n' >> tests/batches.tsv && printf 'h2\\n' >> include/a.txt && "
+            "git add tests/batches.tsv include/a.txt && "
             "[ \"$rc_mdiff\" -ne 0 ] && [ \"$rc_mto\" -ne 0 ] && "
             "printf '%%s\\n' \"$out_mdiff\" | grep -q 'BLOCKED product-table-drift GEN_CHECK\tk2-gen2\tDIFF' && "
             "printf '%%s\\n' \"$out_mto\" | grep -q 'BLOCKED genall-no-deferred-escape gate=genall reason=GATE_TIMEOUT' && "
-            "echo MERGE_GENALL_REFUSED_OK",
+            "echo MERGE_GENALL_REFUSED_OK || { printf '%%s\\n%%s\\n' \"$out_mdiff\" \"$out_mto\"; exit 1; }",
             repo4)) cpd_abort("r4mgen");
         int rc_mgen = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_mgen = (rc_mgen == 0 && ckk_has(out, CPD_OUT, "MERGE_GENALL_REFUSED_OK"));
+        cpd_require(ok_mgen, "11e.merge-genall", rc_mgen, out);
 
         ck(ok_to && ok_cr1 && ok_mgen,
             "timeout-emits-gate-timeout-records-deferred-ledger-and-chain-ready-fails: non-freeze derive timeout records build/deferred-gates.tsv while genall timeout/DIFF refuses immediately including merge commits");
@@ -1579,30 +1631,34 @@ int main(int argc, char **argv) {
                       ckk_has(out, CPD_OUT, "sh ./unisacc.com tools/derive.cx -- --check --only links") &&
                       ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=genall") &&
                       ckk_has(out, CPD_OUT, "sh ./unisacc.com tools/gen-all-check.cx -- --root ."));
+        cpd_require(ok_fz1, "11f.timeout", rc_fz1, out);
 
         /* Item 2: gen-all generator ERROR without DIFF: outside freeze allows (H1 contract), inside freeze refuses */
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tests/batches.tsv && "
-            "printf '/* h3 */\\n' >> include/a.h && git add include/a.h && "
+            "printf 'h3\\n' >> include/a.txt && git add include/a.txt && "
             "FAKE_GATE_RC=2 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx",
             repo4)) cpd_abort("r4fz2");
         int rc_fz2 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_fz2 = (rc_fz2 == 1 && ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=genall"));
+        cpd_require(ok_fz2, "11f.genall-error", rc_fz2, out);
 
         /* Item 6 (and M4): core gate tool ENOENT in worktree during active freeze window refuses (both derive.cx and gen-all-check.cx without derive.tsv) */
         if (cx_fmt(cmd, sizeof cmd,
-            "cd '%s' && git reset -q && git checkout -q -- include/a.h && "
+            "cd '%s' && git reset -q && git checkout -q -- include/a.txt && "
             "rm -f tools/derive.cx && printf '# b-fz\\n' >> tests/batches.tsv && git add tests/batches.tsv && "
             "UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4fz3");
         int rc_fz3 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_fz3 = (rc_fz3 == 1 && ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=derive"));
+        cpd_require(ok_fz3, "11f.missing-derive", rc_fz3, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tools/derive.cx tests/batches.tsv && "
-            "rm -f tools/gen-all-check.cx exec/facts/derive.tsv && printf '/* h4 */\\n' >> include/a.h && git add include/a.h && "
+            "rm -f tools/gen-all-check.cx exec/facts/derive.tsv && printf 'h4\\n' >> include/a.txt && git add include/a.txt && "
             "UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4fz4");
         int rc_fz4 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_fz4 = (rc_fz4 == 1 && ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=genall"));
+        cpd_require(ok_fz4, "11f.missing-genall", rc_fz4, out);
 
         ck(ok_fz1 && ok_fz2 && ok_fz3 && ok_fz4,
             "freeze-window-fail-closed-on-timeout-unavailable-error-and-enoent: active freeze.tsv blocks all fail-open exits with rerun commands");
@@ -1615,17 +1671,18 @@ int main(int argc, char **argv) {
          * - C6: custom GIT_INDEX_FILE or --from-run does NOT pollute repo build/deferred-gates.tsv
          * - P2: integrator owner with explicit UNISACC_GATE_WAIVE=derive:reason waives once and records ledger */
         if (cx_fmt(cmd, sizeof cmd,
-            "cd '%s' && git reset -q && git checkout -q -- tools/gen-all-check.cx exec/facts/derive.tsv include/a.h tests/batches.tsv && "
+            "cd '%s' && git reset -q && git checkout -q -- tools/gen-all-check.cx exec/facts/derive.tsv include/a.txt tests/batches.tsv && "
             "cp '%s/tools/derive.cx' tools/derive.cx && "
             "printf 'c0\\tdeadbeef\\tcdx\\t1000000000\\tsrc\\n' > build/freeze.tsv && "
             "git add tools/derive.cx build/freeze.tsv && git -c user.name=t -c user.email=t@t commit -q --no-verify -m m5-base && "
             "printf 'c0\\tdeadbeef\\tcdx\\t4102444800\\tsrc\\n' > build/freeze.tsv && git add build/freeze.tsv && "
             "printf 'c0\\tdeadbeef\\tcdx\\t1000000000\\tsrc\\n' > build/freeze.tsv && "
             "printf '# m5a\\n' >> tests/batches.tsv && git add tests/batches.tsv && "
-            "FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx",
+            "DEVSVC_OWNER=cc FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx",
             repo4, repo2)) cpd_abort("r4m5a");
         int rc_m5a = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_m5a = (rc_m5a == 1 && ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=derive"));
+        cpd_require(ok_m5a, "11g.staged-freeze", rc_m5a, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tests/batches.tsv && "
@@ -1633,9 +1690,10 @@ int main(int argc, char **argv) {
             "git add build/freeze.tsv && git -c user.name=t -c user.email=t@t commit -q --no-verify -m m5-head-active && "
             "printf 'c0\\tdeadbeef\\tcdx\\t1000000000\\tsrc\\n' > build/freeze.tsv && git add build/freeze.tsv && "
             "printf '# m5b\\n' >> tests/batches.tsv && git add tests/batches.tsv && "
-            "FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4m5b");
+            "DEVSVC_OWNER=cc FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4m5b");
         int rc_m5b = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_m5b = (rc_m5b == 1 && ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=derive"));
+        cpd_require(ok_m5b, "11g.head-freeze", rc_m5b, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && git checkout -q -- tests/batches.tsv && "
@@ -1645,6 +1703,7 @@ int main(int argc, char **argv) {
             "FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx", repo4)) cpd_abort("r4m6");
         int rc_m6 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_m6 = (rc_m6 == 1 && ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=derive"));
+        cpd_require(ok_m6, "11g.malformed-freeze", rc_m6, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && dd if=/dev/zero bs=1300 count=1 2>/dev/null | tr '\\0' 'a' > build/freeze.tsv && printf '\\n' >> build/freeze.tsv && "
@@ -1652,6 +1711,7 @@ int main(int argc, char **argv) {
         int rc_c1 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_c1 = (rc_c1 == 1 && ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=derive") &&
                      ckk_has(out, CPD_OUT, "freeze.tsv line too long"));
+        cpd_require(ok_c1, "11g.overlong-freeze", rc_c1, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git reset -q && printf 'c0\\tdeadbeef\\tcdx\\t1000000000\\tsrc\\n' > build/freeze.tsv && "
@@ -1661,6 +1721,7 @@ int main(int argc, char **argv) {
         int rc_c2 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_c2 = (rc_c2 == 1 && ckk_has(out, CPD_OUT, "BLOCKED freeze-gate-unavailable gate=derive") &&
                      ckk_has(out, CPD_OUT, "BLOCKED freeze-unreadable"));
+        cpd_require(ok_c2, "11g.unreadable-freeze", rc_c2, out);
 
         ck(ok_m5a && ok_m5b && ok_m6 && ok_c1 && ok_c2,
             "freeze-window-active-three-sources-malformed-overlong-and-eacces: M5/M6/C1/C2 all fail-closed in derive_gate");
@@ -1676,6 +1737,7 @@ int main(int argc, char **argv) {
             "test ! -e build/deferred-gates.tsv && test ! -e '%s/fr-c6/deferred-gates.tsv'",
             repo4, work, work, work, work, work, work, work)) cpd_abort("r4c6");
         int rc_c6 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+        cpd_require(rc_c6 == 0, "11g.private-index", rc_c6, out);
         ck(rc_c6 == 0,
             "c6-custom-git-index-file-and-from-run-isolate-deferred-ledger: external GIT_INDEX_FILE and --from-run unplanned events never pollute repo build/deferred-gates.tsv");
 
@@ -1686,6 +1748,7 @@ int main(int argc, char **argv) {
             "FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_INTEGRATOR=other UNISACC_GATE_WAIVE=derive:s0-merge UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx",
             repo4)) cpd_abort("r4p2a");
         int rc_p2_other = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+        cpd_require(rc_p2_other == 1, "11g.other-owner", rc_p2_other, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_INTEGRATOR=cdx UNISACC_GATE_WAIVE=derive:s0-merge UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx && "
@@ -1694,35 +1757,37 @@ int main(int argc, char **argv) {
         int rc_p2_owner = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_p2 = (rc_p2_other == 1 && rc_p2_owner == 0 &&
                      ckk_has(out, CPD_OUT, "WARN FREEZE_GATE_WAIVED gate=derive owner=cdx why=s0-merge"));
+        cpd_require(ok_p2, "11g.waive-owner", rc_p2_owner, out);
         ck(ok_p2,
             "p2-freeze-integrator-owner-explicit-waive-records-ledger: only freeze owner with UNISACC_GATE_WAIVE=gate:reason can waive once and records ledger");
 
         /* 11h (C3): All 7 ledger corruption/deletion modes + hash chain tampering must make chain-ready 1-rev FAIL */
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git checkout -q -B main && git reset -q && "
-            "git checkout -q -- exec/facts/derive.tsv include/a.h tests/batches.tsv && "
-            "printf '/cx\\n/ext\\n' > .gitignore && git add .gitignore && "
-            "git -c user.name=t -c user.email=t@t commit -q --no-verify -m c3-main-clean && "
+            "git checkout -q -- exec/facts/derive.tsv include/a.txt tests/batches.tsv && "
             "rm -f build/freeze.tsv && "
             "cp build/deferred-gates.tsv '%s/df-bak.tsv' && "
             "cp .git/unisacc-deferred-gates.tsv '%s/af-bak.tsv' && "
-            "cr_c() { out=$(cd '%s' && sh ./unisacc.com tools/chain-ready.cx -- --repo '%s' --only 1-rev 2>&1) && return 1; printf '%%s\\n' \"$out\" | grep -q 'deferred-gates-corrupt'; }; "
-            "cr_t() { out=$(cd '%s' && sh ./unisacc.com tools/chain-ready.cx -- --repo '%s' --only 1-rev 2>&1) && return 1; printf '%%s\\n' \"$out\" | grep -q 'deferred-gates-tampered'; }; "
-            "printf '#' > build/deferred-gates.tsv && cat '%s/df-bak.tsv' >> build/deferred-gates.tsv && cr_c && "
-            ": > build/deferred-gates.tsv && cr_c && "
-            "printf '\\n' > build/deferred-gates.tsv && cr_c && "
-            "cp '%s/df-bak.tsv' build/deferred-gates.tsv && chmod 000 build/deferred-gates.tsv && cr_c && chmod 600 build/deferred-gates.tsv && "
-            "rm -f build/deferred-gates.tsv && mkdir build/deferred-gates.tsv && cr_c && rmdir build/deferred-gates.tsv && "
-            "ln -sf '%s/no-such-target' build/deferred-gates.tsv && cr_c && rm -f build/deferred-gates.tsv && "
-            "cr_t && "
+            "cr_c() { check 'deferred-gates-corrupt' \"$1\"; }; cr_t() { check 'deferred-gates-tampered' \"$1\"; }; "
+            "check() { out=$(cd '%s' && sh ./unisacc.com tools/chain-ready.cx -- --repo '%s' --only 1-rev 2>&1); "
+            "rc=$?; if [ \"$rc\" -eq 0 ] || ! printf '%%s\\n' \"$out\" | grep -q \"$1\"; then "
+            "printf '11h.%%s rc=%%s expected=%%s\\n%%s\\n' \"$2\" \"$rc\" \"$1\" \"$out\"; return 1; fi; }; "
+            "printf '#' > build/deferred-gates.tsv && cat '%s/df-bak.tsv' >> build/deferred-gates.tsv && cr_c comment && "
+            ": > build/deferred-gates.tsv && cr_c empty-file && "
+            "printf '\\n' > build/deferred-gates.tsv && cr_c empty-line && "
+            "cp '%s/df-bak.tsv' build/deferred-gates.tsv && chmod 000 build/deferred-gates.tsv && cr_c unreadable && chmod 600 build/deferred-gates.tsv && "
+            "rm -f build/deferred-gates.tsv && mkdir build/deferred-gates.tsv && cr_c directory && rmdir build/deferred-gates.tsv && "
+            "ln -sf '%s/no-such-target' build/deferred-gates.tsv && cr_c dangling-link && rm -f build/deferred-gates.tsv && "
+            "cr_t missing && "
             "cp '%s/df-bak.tsv' build/deferred-gates.tsv && "
             "dtree=$(head -n 1 build/deferred-gates.tsv | cut -f6) && "
             "printf 'VERIFIED\\t1700000000\\t%s\\tderive\\tVERIFY_DEFERRED_PASS\\t%%s\\t%%s\\tverified_deferred_tree=%%s\\t0000000000000000000000000000000000000000000000000000000000000000\\n' \"$dtree\" \"$dtree\" \"$dtree\" >> build/deferred-gates.tsv && "
             "printf 'VERIFIED\\t1700000000\\t%s\\tderive\\tVERIFY_DEFERRED_PASS\\t%%s\\t%%s\\tverified_deferred_tree=%%s\\t0000000000000000000000000000000000000000000000000000000000000000\\n' \"$dtree\" \"$dtree\" \"$dtree\" >> .git/unisacc-deferred-gates.tsv && "
-            "cr_t && "
+            "cr_t forged-digest && "
             "cp '%s/df-bak.tsv' build/deferred-gates.tsv && cp '%s/af-bak.tsv' .git/unisacc-deferred-gates.tsv",
-            repo4, work, work, cwd, repo4, cwd, repo4, work, work, work, work, repo4, repo4, work, work)) cpd_abort("r4c3");
+            repo4, work, work, cwd, repo4, work, work, work, work, repo4, repo4, work, work)) cpd_abort("r4c3");
         int rc_c3 = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
+        cpd_require(rc_c3 == 0, "11h.ledger-corruption", rc_c3, out);
         ck(rc_c3 == 0,
             "c3-seven-ledger-corruptions-and-tampering-all-refused-by-chain-ready: comment, empty-file, empty-line, chmod-000, dir, dangling-symlink, rm-f, and forged-sha256 all FAIL 1-rev");
 
@@ -1735,6 +1800,7 @@ int main(int argc, char **argv) {
             repo4)) cpd_abort("r4c4a");
         int rc_c4_fz = ckk_sh("check-precommit-derive", cmd, out, sizeof out);
         int ok_c4_fz = (rc_c4_fz == 1 && ckk_has(out, CPD_OUT, "BLOCKED deferred-ledger-write-failed"));
+        cpd_require(ok_c4_fz, "11i.freeze-write-failure", rc_c4_fz, out);
 
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && printf 'c0\\tdeadbeef\\tcdx\\t1000000000\\tsrc\\n' > build/freeze.tsv && "
@@ -1746,13 +1812,14 @@ int main(int argc, char **argv) {
         int ok_c4_nfz = (rc_c4_nfz == 0 &&
                          ckk_has(out, CPD_OUT, "WARN DEFERRED_GATE_LEDGER_WRITE_FAILED") &&
                          !ckk_has(out, CPD_OUT, "ledger="));
+        cpd_require(ok_c4_nfz, "11i.unfrozen-write-failure", rc_c4_nfz, out);
         ck(ok_c4_fz && ok_c4_nfz,
             "c4-ledger-write-failure-blocks-in-freeze-and-warns-without-ledger-path-outside-freeze: write error refuses in freeze and emits WARN without ledger= outside freeze");
 
         /* 11j (Constraint 4): Two worktrees sharing git-common-dir are isolated by top column in dual-anchor ledger */
         if (cx_fmt(cmd, sizeof cmd,
             "cd '%s' && git checkout -q -B main && git reset -q && "
-            "git checkout -q -- exec/facts/derive.tsv include/a.h tests/batches.tsv && "
+            "git checkout -q -- exec/facts/derive.tsv include/a.txt tests/batches.tsv && "
             "printf '/cx\\n/ext\\n' > .gitignore && "
             "cp '%s/tools/derive.cx' tools/derive.cx && "
             "cp '%s/genall-stub.cx' tools/gen-all-check.cx && "
@@ -1760,7 +1827,7 @@ int main(int argc, char **argv) {
             "rm -rf build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && "
             "git worktree add -q -b v0.0.98 '%s/wt2' HEAD && "
             "ln -s '%s/unisacc.com' '%s/wt2/unisacc.com' && "
-            "ln -sn '%s/cx' '%s/wt2/cx' && ln -sn '%s/ext' '%s/wt2/ext' && ln -s '%s/cxroot.tsv' '%s/wt2/cxroot.tsv' && "
+            "ln -sn '%s/cx' '%s/wt2/cx' && ln -sn '%s/ext' '%s/wt2/ext' && cp '%s/cxroot.tsv' '%s/wt2/cxroot.tsv' && "
             "ln -sf '%s/tools/precommit.cx' '%s/wt2/tools/precommit.cx' && "
             "rm -rf '%s/wt2/tools/cxlib' && ln -sn '%s/tools/cxlib' '%s/wt2/tools/cxlib' && "
             "ln -sn ../../repo-del/tools/dv ../wt2/tools/dv && "
@@ -1780,6 +1847,9 @@ int main(int argc, char **argv) {
         if (rc_wt2 != 0) fprintf(stderr, "11j FAIL rc=%d out:\n%s\n", rc_wt2, out);
         ck(rc_wt2 == 0,
             "c3-two-worktrees-sharing-git-common-dir-isolated-by-top-column: unverified deferred gate in wt2 fails wt2 1-rev without failing main repo4, and verify-deferred clears wt2");
+        }
+
+        if (cpd_on("freeze-tail")) {
 
         /* 11k (Constraints 2 & 3 + (7) verified on HEAD tree without subsequent commits emits no stale-tree WARN): */
         {
@@ -1797,8 +1867,8 @@ int main(int argc, char **argv) {
             "printf 'c0\\tdeadbeef\\tcdx\\t4102444800\\tsrc\\n' > build/freeze.tsv && "
             "git add build/freeze.tsv && "
             "git -c user.name=t -c user.email=t@t commit -q --no-verify -m s0-prep && "
-            "printf '/* s0 */\\n' >> include/a.h && printf '# s0\\n' >> tests/batches.tsv && printf 'int s0_x;\\n' > tests/s0_mod.cx && "
-            "git add src include/a.h tests/batches.tsv tests/s0_mod.cx && "
+            "printf 's0\\n' >> include/a.txt && printf '# s0\\n' >> tests/batches.tsv && printf 'int s0_x;\\n' > tests/s0_mod.cx && "
+            "git add src include/a.txt tests/batches.tsv tests/s0_mod.cx && "
             "! FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_INTEGRATOR=cdx UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx >/dev/null 2>&1 && "
             "! FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_INTEGRATOR=cdx UNISACC_GATE_WAIVE='derive:s0-merge-1000,genall:s0-merge-1000,tlibfrozen:s0-merge-1000,lint:s0-merge-1000,ratchets:s0-merge-1000' UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx >/dev/null 2>&1 && "
             "FAKE_GATE_RC=1 FAKE_GENALL_RC=0 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_INTEGRATOR=cdx UNISACC_GATE_WAIVE='derive:s0-merge-1000,tlibfrozen:s0-merge-1000,lint:s0-merge-1000,ratchets:s0-merge-1000' UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx && "
@@ -1833,8 +1903,8 @@ int main(int argc, char **argv) {
             "cd '%s' && rm -rf build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && "
             "sh ./unisacc.com tools/precommit.cx -- --verify-deferred --gate bogus >/dev/null 2>&1; "
             "if [ $? -ne 2 ]; then echo FAIL_13_BOGUS; exit 1; fi; "
-            "printf '/* l1 */\\n' >> include/a.h && printf '# l1\\n' >> tests/batches.tsv && "
-            "git add include/a.h tests/batches.tsv && "
+            "printf 'l1\\n' >> include/a.txt && printf '# l1\\n' >> tests/batches.tsv && "
+            "git add include/a.txt tests/batches.tsv && "
             "if FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_INTEGRATOR=cdx UNISACC_GATE_WAIVE='derive:only-derive' UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx >/dev/null 2>&1; then echo FAIL_4_PARTIAL_WAIVE; exit 1; fi; "
             "rm -rf build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && "
             "if FAKE_GATE_RC=1 UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_INTEGRATOR=cdx UNISACC_GATE_WAIVE='derive:   ' UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx >/dev/null 2>&1; then echo FAIL_5_WS_WAIVE; exit 1; fi; "
@@ -1871,7 +1941,7 @@ int main(int argc, char **argv) {
             "rm -f cxroot.tsv && "
             "if UNISACC_PRECOMMIT_NO_ISOLATE=1 UNISACC_PRECOMMIT_SERIAL=1 sh ./unisacc.com tools/precommit.cx >/dev/null 2>&1; then echo FAIL_9_NO_CXROOT; exit 1; fi; "
             "rm -rf build/deferred-gates.tsv .git/unisacc-deferred-gates.tsv && "
-            "ln -s '%s/cxroot.tsv' cxroot.tsv && printf '# pkg\\n' > build/tlib-packages.tsv && "
+            "cp '%s/cxroot.tsv' cxroot.tsv && printf '# pkg\\n' > build/tlib-packages.tsv && "
             "rm -f tools/ratchets.cx tools/cx-lint.cx && "
             "printf '#pragma unisa use sys.proc\\nint main(void){char *v[]={\"sh\",\"./unisacc.com\",\"tools/x.cx\",0};int fd=0;return sy_spawn_pipe(v,0,0,&fd,0);}\\n' > tests/bad_r2.cx && "
             "git add build/freeze.tsv build/tlib-packages.tsv tests/batches.tsv tests/bad_r2.cx && "
@@ -1947,6 +2017,7 @@ int main(int argc, char **argv) {
             if (!ok_del || !ok_forge) fprintf(stderr, "11n FAIL ok_del=%d ok_forge=%d out:\n%s\n", ok_del, ok_forge, out);
             ck(ok_del && ok_forge,
                 "deleted-deferred-cx-fallback-and-forged-verified-tree-mismatch-rejected: deleted deferred .cx passes lint verify via head -n 8 fallback, and forged VERIFIED row with mismatched verified_deferred_tree is rejected as orphan VERIFIED row");
+        }
         }
         }
     }
