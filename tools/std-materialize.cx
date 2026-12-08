@@ -98,9 +98,13 @@ static int field(const char *line, long ln, int idx, char *out, int cap);
 
 /* CACHE/<commit>/<up> holds exactly the manifest-listed leaves after this, or returns nonzero.
  * Only listed paths are archived so the cached package has the same inventory as the manifest. */
+static long read_link_text(const char *fp, char *tg, size_t cap);
+
 static int ensure_tree(const char *commit, const char *pkg, const char *up, char *why, int wcap) {
     char dst[2400], cdir[2300], parent[2400], tmp[2400], tar[2600], spec[128], mf[2400];
     static char paths[128][300];
+    static char is_link[128];
+    static char want_sha[128][80];
     char *av[160];
     int np = 0;
     if (cx_fmt(cdir, sizeof cdir, "%s/%s", g_cache, commit) || cx_fmt(dst, sizeof dst, "%s/%s", cdir, up)) return -1;
@@ -114,10 +118,14 @@ static int ensure_tree(const char *commit, const char *pkg, const char *up, char
         while (i <= n) {
             if (i == n || b[i] == '\n') {
                 long ln = i - ls;
-                char rel[260];
+                char rel[260], mcol[16], scol[80];
                 if (ln > 0 && row++ > 0) {
                     if (np >= 128 || field((const char *)b + ls, ln, 0, rel, sizeof rel) ||
+                        field((const char *)b + ls, ln, 2, mcol, sizeof mcol) ||
+                        field((const char *)b + ls, ln, 3, scol, sizeof scol) ||
                         cx_fmt(paths[np], sizeof paths[np], "%s/%s", up, rel)) { mm_free(b); cx_fmt(why, wcap, "manifest-row:%s", mf); return -1; }
+                    is_link[np] = tx_eqz(mcol, "120000") ? 1 : 0;
+                    cx_fmt(want_sha[np], sizeof want_sha[np], "%s", scol);
                     np++;
                 }
                 ls = i + 1;
@@ -147,12 +155,27 @@ static int ensure_tree(const char *commit, const char *pkg, const char *up, char
         sy_unlink(tar);
         if (rc) { sy_remove_all(tmp); cx_fmt(why, wcap, "tar-extract:%s", tar); return -1; }
     }
-    /* Windows tar may skip mode 120000 symlink entries completely: recover missing entries via git show. */
+    /* For every mode 120000 manifest row, verify what tar left on disk against manifest sha;
+     * if missing, 0-byte stub, reparse point, or wrong bytes, recover via git show (refuse if dir). */
     for (int k = 0; k < np; k++) {
-        char fp[2800], tg[1024];
-        sy_stat_t st;
+        if (!is_link[k]) continue;
+        char fp[2800], tg[1024], fh[65];
         if (cx_fmt(fp, sizeof fp, "%s/%s", tmp, paths[k])) continue;
-        if (sy_lstat(fp, &st) == 0) continue;
+        long rl = read_link_text(fp, tg, sizeof tg);
+        int match = (rl > 0 && sy_sha256_hex(tg, rl, fh) == 0 && tx_eqz(fh, want_sha[k]));
+        if (match) continue;
+        sy_stat_t st;
+        int lrc = sy_lstat(fp, &st);
+        long raw_rl = sy_readlink(fp, tg, sizeof tg);
+        char kind = (lrc == 0) ? (char)st.kind : '?';
+        long sz = (lrc == 0) ? (long)st.size : -1;
+        printf("STD_MAT_RECOVER\tpath=%s\tkind=%c\tsize=%ld\treadlink_rc=%ld\n", paths[k], kind, sz, raw_rl);
+        if (lrc == 0 && st.kind == 'd') {
+            sy_remove_all(tmp);
+            cx_fmt(why, wcap, "link-is-dir:%s", paths[k]);
+            return -1;
+        }
+        if (lrc == 0) (void)sy_unlink(fp);
         char spec2[600];
         if (cx_fmt(spec2, sizeof spec2, "%s:%s", commit, paths[k])) continue;
         char *gv[] = {"git", "-c", "core.autocrlf=false", "--no-replace-objects", "-C", g_pkgs, "show", spec2, 0};

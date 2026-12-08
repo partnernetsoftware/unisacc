@@ -148,16 +148,54 @@ int main(void) {
     run_sh(cmd, out, sizeof out);
     expect("bootstrap-autocrlf-true-no-cxroot-crlf", !has_str(out, "first line is not CXROOT1"), out);
 
-    /* (10) Windows symlink fallback: plain link-text file for mode 120000 still verifies sha256 strictly */
-    cx_fmt(cmd, sizeof cmd,
-           "mkdir -p %s/winlink/std/core && printf '../mem' > %s/winlink/std/core/mem && "
-           "SH=$(printf '../mem' | sha256sum | awk '{print $1}') && "
-           "printf 'path\\tbytes\\tmode\\tsha256\\nstd/core/mem\\t6\\t120000\\t%%s\\n' \"$SH\" > %s/winlink/mf.tsv && "
-           "MSH=$(sha256sum %s/winlink/mf.tsv | awk '{print $1}') && "
-           "echo \"WINLINK_READY $SH $MSH\"",
-           d, d, d, d);
-    run_sh(cmd, out, sizeof out);
-    expect("winlink-plain-text-setup", has_str(out, "WINLINK_READY "), out);
+    /* (10) Windows tar link recovery fixtures: missing entry, 0-byte stub, wrong-bytes file */
+    {
+        char wt[512];
+        cx_fmt(cmd, sizeof cmd,
+               "mkdir -p %s/wr/build/ext-package-files %s/wpk/std/core %s/wbin && "
+               "ln -s ../mem %s/wpk/std/core/mem && printf 'int x;\\n' > %s/wpk/std/core/a.cx && "
+               "git -C %s/wpk init -q && git -C %s/wpk config user.email t@t && git -C %s/wpk config user.name t && "
+               "git -C %s/wpk add . && git -C %s/wpk commit -q -m init",
+               d, d, d, d, d, d, d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        cx_fmt(cmd, sizeof cmd,
+               "CM=$(git -C %s/wpk rev-parse HEAD); "
+               "SH_A=$(sha256sum %s/wpk/std/core/a.cx | awk '{print $1}'); "
+               "SH_L=$(printf '../mem' | sha256sum | awk '{print $1}'); "
+               "printf 'path\\tmirror\\tmode\\tsha256\\na.cx\\ta.cx\\t100644\\t%%s\\nmem\\tmem\\t120000\\t%%s\\n' \"$SH_A\" \"$SH_L\" > %s/wr/build/ext-package-files/core.tsv; "
+               "MSH=$(sha256sum %s/wr/build/ext-package-files/core.tsv | awk '{print $1}'); "
+               "printf 'package\\trepo\\tcommit\\tupstream_path\\tmirror_path\\tmanifest_sha256\\tscope\\ncore\\tcx-pkgs\\t%%s\\tstd/core\\tcx/core\\t%%s\\tchain\\n' \"$CM\" \"$MSH\" > %s/wr/build/ext-package-pins.tsv",
+               d, d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        cx_fmt(wt, sizeof wt, "%s/wbin/tar", d);
+        const char *fake_tar =
+            "#!/bin/sh\n"
+            "/usr/bin/tar \"$@\" || /bin/tar \"$@\"\n"
+            "DST=\"\"\n"
+            "for a in \"$@\"; do if [ \"$PREV\" = \"-C\" ]; then DST=\"$a\"; fi; PREV=\"$a\"; done\n"
+            "if [ -n \"$DST\" ] && [ -e \"$DST/std/core/mem\" -o -L \"$DST/std/core/mem\" ]; then\n"
+            "  rm -f \"$DST/std/core/mem\"\n"
+            "  case \"$FAKE_TAR_MODE\" in\n"
+            "    zero) : > \"$DST/std/core/mem\" ;;\n"
+            "    wrong) printf 'corrupted' > \"$DST/std/core/mem\" ;;\n"
+            "  esac\n"
+            "fi\n";
+        cx_write(wt, fake_tar, strlen(fake_tar));
+        cx_fmt(cmd, sizeof cmd, "chmod +x %s", wt);
+        run_sh(cmd, out, sizeof out);
+
+        cx_fmt(cmd, sizeof cmd, "PATH=%s/wbin:$PATH FAKE_TAR_MODE=missing sh ./unisacc.com tools/std-materialize.cx -- materialize --root %s/wr --cxpkgs %s/wpk --cache %s/wc1 --copy 2>&1", d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        expect("winlink-tar-skip-missing-recovered", has_str(out, "STD_MAT_RECOVER\tpath=std/core/mem\tkind=?\tsize=-1") && has_str(out, "STD_MAT\tOK\tpackage=core"), out);
+
+        cx_fmt(cmd, sizeof cmd, "rm -rf %s/wr/cx && PATH=%s/wbin:$PATH FAKE_TAR_MODE=zero sh ./unisacc.com tools/std-materialize.cx -- materialize --root %s/wr --cxpkgs %s/wpk --cache %s/wc2 --copy 2>&1", d, d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        expect("winlink-tar-0byte-stub-recovered", has_str(out, "STD_MAT_RECOVER\tpath=std/core/mem\tkind=f\tsize=0") && has_str(out, "STD_MAT\tOK\tpackage=core"), out);
+
+        cx_fmt(cmd, sizeof cmd, "rm -rf %s/wr/cx && PATH=%s/wbin:$PATH FAKE_TAR_MODE=wrong sh ./unisacc.com tools/std-materialize.cx -- materialize --root %s/wr --cxpkgs %s/wpk --cache %s/wc3 --copy 2>&1", d, d, d, d, d);
+        run_sh(cmd, out, sizeof out);
+        expect("winlink-tar-wrong-bytes-recovered", has_str(out, "STD_MAT_RECOVER\tpath=std/core/mem\tkind=f\tsize=9") && has_str(out, "STD_MAT\tOK\tpackage=core"), out);
+    }
 
     cx_fmt(cmd, sizeof cmd, "chmod -R u+w %s; rm -rf %s", d, d);
     run_sh(cmd, out, sizeof out);
