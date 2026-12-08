@@ -42,7 +42,41 @@ permissions:
   contents: read
 
 jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # A draft release is visible to GITHUB_TOKEN only with contents: write; only this job gets it
+    # and it never runs the candidate. The probe job below reads the pinned bytes as an artifact.
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch unisacc.com from the draft release and pin its bytes
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_TAG: ${{ inputs.asset_tag }}
+          APE_SHA: ${{ inputs.ape_sha256 }}
+        run: |
+          set -euo pipefail
+          case "$ASSET_TAG" in
+            probe-*) ;;
+            *) echo "PROBE_INPUT_REFUSE reason=bad-asset-tag val=$ASSET_TAG"; exit 2 ;;
+          esac
+          printf '%s' "$ASSET_TAG" | grep -Eqx '[A-Za-z0-9._-]+' || { echo "PROBE_INPUT_REFUSE reason=bad-asset-tag-chars"; exit 2; }
+          printf '%s' "$APE_SHA" | grep -Eqx '[0-9a-f]{64}' || { echo "PROBE_INPUT_REFUSE reason=bad-ape-sha256"; exit 2; }
+          mkdir -p candidate
+          gh release download "$ASSET_TAG" -p 'unisacc.com' --repo "$GITHUB_REPOSITORY" --dir candidate
+          got=$(sha256sum candidate/unisacc.com | cut -d' ' -f1)
+          if [ "$got" != "$APE_SHA" ]; then echo "PROBE_INPUT_REFUSE reason=ape-sha256-mismatch got=$got want=$APE_SHA"; exit 2; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: probe-candidate-${{ inputs.replica }}
+          path: candidate/unisacc.com
+          retention-days: 1
+          if-no-files-found: error
+
   mac-ref-probe:
+    needs: fetch
     runs-on: macos-15-intel
     timeout-minutes: 6
     steps:
@@ -90,16 +124,19 @@ jobs:
             exit 2
           fi
 
-      - name: Download and verify unisacc.com and prebuild check-stream-pipe
+      - name: Receive the pinned candidate from the fetch job
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: probe-candidate-${{ inputs.replica }}
+          path: /tmp/mac-probe-assets
+
+      - name: Verify unisacc.com and prebuild check-stream-pipe
         timeout-minutes: 2
         env:
-          GH_TOKEN: ${{ github.token }}
-          ASSET_TAG: ${{ inputs.asset_tag }}
           APE_SHA: ${{ inputs.ape_sha256 }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/mac-probe-assets
-          gh release download "$ASSET_TAG" --dir /tmp/mac-probe-assets --pattern "unisacc.com"
           printf "%s  %s\n" "$APE_SHA" "/tmp/mac-probe-assets/unisacc.com" | shasum -a 256 -c -
           chmod +x /tmp/mac-probe-assets/unisacc.com
           sh /tmp/mac-probe-assets/unisacc.com -o /tmp/mac-probe-assets/check-stream-pipe tests/check-stream-pipe.cx
