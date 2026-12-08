@@ -23,7 +23,10 @@ fi
 boot=$(mktemp -d "${TMPDIR:-/tmp}/std-boot.XXXXXX")
 trap 'rm -rf "$boot"' EXIT
 run_t() { s=$1; shift; if command -v timeout >/dev/null 2>&1; then timeout "$s" "$@"; elif command -v gtimeout >/dev/null 2>&1; then gtimeout "$s" "$@"; else "$@"; fi; }
-run_t 60 git -c core.autocrlf=false -c core.eol=lf --no-replace-objects -C "$pk" archive HEAD std cxroot.tsv | tar -x -C "$boot"
+run_t 60 git -c core.autocrlf=false -c core.eol=lf --no-replace-objects -C "$pk" archive HEAD cxroot.tsv | tar -x -C "$boot"
+awk -F'\t' 'NR>1 && $4 ~ /^std\// {print $3 "\t" $4}' "$root/build/ext-package-pins.tsv" | while IFS="$(printf '\t')" read -r rev up; do
+    run_t 60 git -c core.autocrlf=false -c core.eol=lf --no-replace-objects -C "$pk" archive "$rev" "$up" | tar -x -C "$boot"
+done
 cp "$root/tools/std-materialize.cx" "$boot/std-materialize.cx"
 mode=--copy
 for a in "$@"; do [ "$a" = --link ] && mode=--link; done
