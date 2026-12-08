@@ -286,6 +286,27 @@ static int git_blob_size(const char *repo, const char *rev, const char *rel, int
     return 0;
 }
 
+static char g_cxpkgs[2048];
+
+static int git_ref_exists(const char *repo, const char *ref) {
+    char *av[] = {"git", "--no-replace-objects", "-C", (char *)repo, "rev-parse", "--verify", "--quiet", (char *)ref, 0};
+    np_result r = {0};
+    char why[128];
+    int ok = (np_run(av, 0, 0, 15, &r, why, sizeof why) == 0 && r.rc == 0);
+    np_free(&r);
+    return ok;
+}
+
+static int git_is_ancestor_of_main(const char *cxpkgs, const char *oid) {
+    const char *anchor = git_ref_exists(cxpkgs, "refs/remotes/origin/main") ? "origin/main" : "main";
+    char *av[] = {"git", "--no-replace-objects", "-C", (char *)cxpkgs, "merge-base", "--is-ancestor", (char *)oid, (char *)anchor, 0};
+    np_result r = {0};
+    char why[128];
+    int ok = (np_run(av, 0, 0, 15, &r, why, sizeof why) == 0 && r.rc == 0);
+    np_free(&r);
+    return ok;
+}
+
 static int git_type(const char *repo, const char *object, const char *type) {
     char *av[] = {"timeout", "20", "git", "--no-replace-objects", "-C", (char *)repo,
                   "cat-file", "-t", (char *)object, 0};
@@ -881,6 +902,8 @@ static int verify_pins(const char *repo, const char *rev, const char *root,
     for (int i = 0; i < count; i++) {
         const Pin *pin = &pins[i];
         if (scope && !tx_eqz(scope, pin->scope)) continue;
+        if (g_cxpkgs[0] && !git_is_ancestor_of_main(g_cxpkgs, pin->oid))
+            return refuse("commit-not-on-main", pin->pkg, pin->mirror, "ancestor-of-origin/main", pin->oid);
         int rc = verify_manifest(repo, rev, root, pin);
         if (rc) return rc;
         if (pin->length > (long)sizeof canon - used) return 2;
@@ -923,7 +946,16 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[i], "--scope") && i + 1 < argc) scope = argv[++i];
         else if (tx_eqz(argv[i], "--inject-eacces") && i + 1 < argc) g_inject_eacces = argv[++i];
         else if (tx_eqz(argv[i], "--std-cache") && i + 1 < argc) { if (cx_fmt(g_std_cache, sizeof g_std_cache, "%s", argv[++i])) return 2; }
+        else if (tx_eqz(argv[i], "--cxpkgs") && i + 1 < argc) { if (cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s", argv[++i])) return 2; }
         else return 2;
+    }
+    if (!g_cxpkgs[0]) {
+        const char *pe = sy_env("UNISACC_CXPKGS");
+        char probe[2200];
+        if (pe && pe[0] && !cx_fmt(probe, sizeof probe, "%s/.git", pe) && sy_exists(probe) == 1)
+            (void)cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s", pe);
+        else if (repo && repo[0] && !cx_fmt(probe, sizeof probe, "%s/../cx-pkgs/.git", repo) && sy_exists(probe) == 1)
+            (void)cx_fmt(g_cxpkgs, sizeof g_cxpkgs, "%s/../cx-pkgs", repo);
     }
     if (!g_std_cache[0]) {
         const char *e = sy_env("UNISACC_STD_CACHE"), *h = sy_env("HOME");
