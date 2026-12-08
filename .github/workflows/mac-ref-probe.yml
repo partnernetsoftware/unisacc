@@ -120,21 +120,25 @@ jobs:
           BOUND_MS=12000
           OUT="receipt.tsv"
           printf "candidate_commit\tape_sha256\trun_id\tattempt\tcell\tstage\tms\tbound_ms\tratio_pct\trc\trunner_cpu\titer\texecutor\tcache\trunner_name\n" > "$OUT"
+          WRAP="/tmp/mac-probe-assets/ape-wrap.sh"
+          printf '#!/bin/sh\nexec sh /tmp/mac-probe-assets/unisacc.com "$@" 2>> "$MAC_PROBE_PROD_STDERR"\n' > "$WRAP"
+          chmod +x "$WRAP"
 
           run_one() {
             ITER="$1"
             CACHE_KIND="$2"
             CACHE_DIR="$3"
             SESS="/tmp/mac-probe-sess-${ITER}"
-            rm -rf "$SESS" && mkdir -p "$CACHE_DIR" "$SESS"
+            PROD_ERR="$PWD/prod-stderr-${ITER}.log"
+            rm -rf "$SESS" "$PROD_ERR" && mkdir -p "$CACHE_DIR" "$SESS" && : > "$PROD_ERR"
             LOG="/tmp/mac-probe-iter-${ITER}.log"
-            RES=$(UNISACC_CACHE_DIR="$CACHE_DIR" SP_PART=e-ref SP_SESSION="$SESS" UNISA_JOBS=1 UNISACC_TAPE_EXECUTOR_TRACE=1 perl -MTime::HiRes=time -e '
+            RES=$(UNISACC_CACHE_DIR="$CACHE_DIR" SP_PART=e-ref SP_SESSION="$SESS" UNISA_JOBS=1 UNISACC_TAPE_EXECUTOR_TRACE=1 MAC_PROBE_PROD_STDERR="$PROD_ERR" perl -MTime::HiRes=time -e '
               my $t0 = time();
               my $pid = fork();
               if ($pid == 0) {
                 open(STDOUT, ">", $ARGV[0]);
                 open(STDERR, ">&STDOUT");
-                exec("/tmp/mac-probe-assets/check-stream-pipe", "/tmp/mac-probe-assets/unisacc.com");
+                exec("/tmp/mac-probe-assets/check-stream-pipe", $ARGV[1]);
                 exit(127);
               }
               eval {
@@ -146,11 +150,13 @@ jobs:
               my $rc = $@ ? 124 : ($? >> 8);
               my $ms = int((time() - $t0) * 1000 + 0.5);
               print "$ms $rc\n";
-            ' "$LOG")
+            ' "$LOG" "$WRAP")
             MS=$(printf "%s" "$RES" | awk '{print $1}')
             RC=$(printf "%s" "$RES" | awk '{print $2}')
             RATIO=$(( (MS * 100 + BOUND_MS / 2) / BOUND_MS ))
-            EXEC=$(grep -m1 "TAPE_EXECUTOR" "$LOG" 2>/dev/null | sed -E 's/.*TAPE_EXECUTOR(=|[[:space:]]+name=)//;s/[[:space:]].*//' || true)
+            EXEC_LINE=$(grep -m1 "TAPE_EXECUTOR" "$PROD_ERR" 2>/dev/null || true)
+            printf "iter=%s %s\n" "$ITER" "${EXEC_LINE:-TAPE_EXECUTOR=missing}" >&2
+            EXEC=$(printf "%s" "$EXEC_LINE" | sed -E 's/.*TAPE_EXECUTOR(=|[[:space:]]+name=)//;s/[[:space:]].*//' || true)
             if [ -z "$EXEC" ]; then EXEC="unknown"; fi
             printf "%s\t%s\t%s\t%s\tosx/x86_64\tmac-ref65\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
               "$CAND_SHA" "$APE_SHA" "$RUN_ID" "$ATTEMPT" "$MS" "$BOUND_MS" "$RATIO" "$RC" "$CPU" "$ITER" "$EXEC" "$CACHE_KIND" "$RUNNER_NAME" >> "$OUT"
@@ -167,9 +173,8 @@ jobs:
         timeout-minutes: 1
         uses: actions/upload-artifact@v4
         with:
-          # Conservative upper-bound timing for K1/K2 Intel macOS 65-source reference:
-# ms is the full wall clock of prebuilt check-stream-pipe under SP_PART=e-ref (includes
-# check setup + 65-source generation), so ms <= 12000 strictly implies the reference call <= 12000.
-name: mac-ref-probe-receipt-${{ inputs.replica }}
-          path: receipt.tsv
+          name: mac-ref-probe-receipt-${{ inputs.replica }}
+          path: |
+            receipt.tsv
+            prod-stderr-*.log
           if-no-files-found: warn
