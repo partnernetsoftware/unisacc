@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
     int index_only = !strcmp(s, "deliver-index"), thin = stale_only || index_only;
     int deliver = !strcmp(s, "deliver") || thin || blocked;
     if (deliver != (argc == 3) || (deliver && argv[2][0] != '/')) return 2;
-    if (!strcmp(s, "pass")) add = "/* zz */";
+    if (!strcmp(s, "pass") || !strcmp(s, "snapshot")) add = "/* zz */";
     else if (!strcmp(s, "trunc")) add = "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }";
     else if (!strcmp(s, "derive") || unavailable) add = "/* derive fixture */";
     else if (!strcmp(s, "archive") || !strcmp(s, "archive-trunc") || deliver) add = "/* original checkout */";
@@ -113,6 +113,28 @@ int main(int argc, char **argv) {
       fx, fx, root, fx, root, root, fx, fx, root, root, add);
     }
     if (ovf || run(c, 0) != 0) { ck(0, s, "fixture"); goto done; }
+    if (!strcmp(s, "snapshot")) {
+        rc = run("CLAUDE_JOB_DIR=\"$PWD\" sh ./unisacc.com tools/precommit.cx -- --precheck --stage begin tools/flowrun.cx", fx);
+        const char *p = strstr(out, "PRECHECK_RUN ");
+        char stage_run[512];
+        if (p) p += 13;
+        const char *e = p ? strchr(p, '\n') : 0;
+        int have = !rc && e && e > p && e - p < sizeof stage_run && !mm_copy(stage_run, sizeof stage_run, p, e - p);
+        ck(have && has_line(out, "PRECHECK_PHASE\tname=staged-snapshot", "ms="), s, "begin-materializes");
+        if (!have) goto done;
+        stage_run[e - p] = 0;
+        F(c, sizeof c, "sh ./unisacc.com tools/precommit.cx -- --precheck --stage genall --run '%s' tools/flowrun.cx", stage_run);
+        rc = run(c, fx);
+        ck(rc == 0 && has_line(out, "PRECHECK_PHASE\tname=snapshot-reuse-check", "ms=") &&
+           has_line(out, "PRECHECK_STAGE\tname=genall", "rc=0"), s, "stage-reuses-and-runs");
+        if (rc == 0) fputs(out, stdout);
+        F(c, sizeof c, "printf tampered >> '%s/snapshot/tools/flowrun.cx' && "
+                      "sh ./unisacc.com tools/precommit.cx -- --precheck --stage ratchets --run '%s' tools/flowrun.cx", stage_run, stage_run);
+        ck(run(c, fx) == 1 && has_line(out, "gate=ratchets", "snapshot-material-mismatch") &&
+           !strstr(out, "PRECHECK_STAGE\tname=ratchets"), s, "tamper-refused");
+        ck(!sy_remove_all(stage_run), s, "stage-cleanup");
+        goto done;
+    }
     if (deliver) {
         const char *wt = ".claude/worktrees/v99.0.1";
         const char *selected = blocked ? "fixture-edit.h" : "fixture-edit.txt";
