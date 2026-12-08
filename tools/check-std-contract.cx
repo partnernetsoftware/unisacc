@@ -1,0 +1,213 @@
+/* tools/check-std-contract.cx -- verify real-file mirror contract across shared checkout and .claude/worktrees/v*.
+ *
+ * Contract: for every pinned package in build/ext-package-pins.tsv of each tree:
+ *   (1) lstat(mirror_path) must be a real directory (not a symlink);
+ *   (2) every row in build/ext-package-files/<pkg>.tsv must exist as a real file with exact sha256;
+ *   (3) no extra files outside the manifest (excluding whitelisted repo-owned relative links/leaves:
+ *       cx/core/mem, cx/text/mem, ext/fsx/path, ext/textx/deflate.cx, and ext/sysx relative aliases).
+ *
+ * Usage:
+ *   sh ./unisacc.com tools/check-std-contract.cx -- [ROOT]
+ */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.sha
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+
+static int g_pass, g_fail;
+
+static int is_whitelisted_extra(const char *pkg, const char *mirror_dir, const char *name) {
+    if (tx_eqz(pkg, "core") && tx_eqz(name, "mem")) return 1;
+    if (tx_eqz(pkg, "text") && tx_eqz(name, "mem")) return 1;
+    if (tx_eqz(pkg, "fsx") && tx_eqz(name, "path")) return 1;
+    if (tx_eqz(pkg, "textx") && tx_eqz(name, "deflate.cx")) return 1;
+    if (tx_eqz(pkg, "sysx")) {
+        char fp[4400], tgt[512];
+        sy_stat_t st;
+        if (!cx_fmt(fp, sizeof fp, "%s/%s", mirror_dir, name) &&
+            sy_lstat(fp, &st) == 0 && st.kind == 'l') {
+            long n = sy_readlink(fp, tgt, (long)sizeof tgt - 1);
+            if (n > 0) {
+                tgt[n] = 0;
+                if (tx_prefix(tgt, n, "../../cx/sys", 12)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int check_pkg(const char *tree_label, const char *tree_root, const char *pkg, const char *mirror) {
+    char mdir[4400], mpath[4400];
+    sy_stat_t st;
+    if (cx_fmt(mdir, sizeof mdir, "%s/%s", tree_root, mirror) ||
+        cx_fmt(mpath, sizeof mpath, "%s/build/ext-package-files/%s.tsv", tree_root, pkg)) {
+        g_fail++;
+        printf("FAIL\t%s\t%s\tpath-overflow\n", tree_label, pkg);
+        return 1;
+    }
+    if (sy_lstat(mdir, &st) != 0) {
+        g_fail++;
+        printf("FAIL\t%s\t%s\tmissing-mirror\t%s\n", tree_label, pkg, mirror);
+        return 1;
+    }
+    if (st.kind == 'l') {
+        g_fail++;
+        printf("FAIL\t%s\t%s\tmirror-is-symlink\t%s\n", tree_label, pkg, mirror);
+        return 1;
+    }
+    if (st.kind != 'd') {
+        g_fail++;
+        printf("FAIL\t%s\t%s\tmirror-not-dir\t%s\n", tree_label, pkg, mirror);
+        return 1;
+    }
+    int64_t mn = 0;
+    char *mb = cx_read(mpath, &mn);
+    if (!mb) {
+        g_fail++;
+        printf("FAIL\t%s\t%s\tmissing-manifest\n", tree_label, pkg);
+        return 1;
+    }
+    static char leaves[256][256];
+    int nleaves = 0;
+    int bad = 0;
+    long pos = 0;
+    while (pos < mn) {
+        long ls = pos;
+        while (pos < mn && mb[pos] != '\n') pos++;
+        long le = pos;
+        if (pos < mn && mb[pos] == '\n') pos++;
+        if (ls == 0 || le <= ls) continue;
+        long cs[4], cl[4], c = 0, p = ls;
+        while (c < 4) {
+            cs[c] = p;
+            while (p < le && mb[p] != '\t') p++;
+            cl[c] = p - cs[c];
+            c++;
+            if (p < le && mb[p] == '\t') p++;
+            else break;
+        }
+        if (c != 4 || cl[1] <= 0 || cl[1] >= 256 || cl[3] != 64) { bad = 1; break; }
+        char leaf[256], mode[16], want_sha[65], fpath[4400], got_sha[65];
+        tx_copy(leaf, sizeof leaf, mb + cs[1], cl[1]);
+        tx_copy(mode, sizeof mode, mb + cs[2], cl[2] < 16 ? cl[2] : 15);
+        tx_copy(want_sha, sizeof want_sha, mb + cs[3], 64);
+        if (nleaves < 256) tx_copy(leaves[nleaves++], 256, leaf, cl[1]);
+        if (cx_fmt(fpath, sizeof fpath, "%s/%s", mdir, leaf)) { bad = 1; break; }
+        sy_stat_t fst;
+        if (tx_eqz(mode, "120000")) {
+            if (sy_lstat(fpath, &fst) != 0 || fst.kind != 'l') {
+                printf("FAIL\t%s\t%s\tmissing-or-not-link\t%s\n", tree_label, pkg, leaf);
+                bad = 1;
+            }
+            continue;
+        }
+        if (sy_lstat(fpath, &fst) != 0 || fst.kind != 'f') {
+            printf("FAIL\t%s\t%s\tmissing-or-not-file\t%s\n", tree_label, pkg, leaf);
+            bad = 1;
+            continue;
+        }
+        unsigned char *fb = 0;
+        int64_t fn = 0;
+        if (sy_read_file(fpath, &fb, &fn, 1 << 26) != 0 || !fb) {
+            printf("FAIL\t%s\t%s\tunreadable\t%s\n", tree_label, pkg, leaf);
+            bad = 1;
+            continue;
+        }
+        sy_sha256_hex(fb, fn, got_sha);
+        mm_free(fb);
+        if (!tx_eqz(got_sha, want_sha)) {
+            printf("FAIL\t%s\t%s\tsha-mismatch\t%s\n", tree_label, pkg, leaf);
+            bad = 1;
+        }
+    }
+    mm_free(mb);
+
+    /* Check for extra files outside the manifest */
+    sy_dir_t d;
+    if (sy_dir_open(&d, mdir) == 0) {
+        int next;
+        while ((next = sy_dir_next(&d)) == 1) {
+            if (tx_eqz(d.name, ".") || tx_eqz(d.name, "..")) continue;
+            if (is_whitelisted_extra(pkg, mdir, d.name)) continue;
+            int found = 0;
+            for (int k = 0; k < nleaves; k++) {
+                if (tx_eqz(leaves[k], d.name)) { found = 1; break; }
+            }
+            if (!found) {
+                printf("FAIL\t%s\t%s\textra-file\t%s\n", tree_label, pkg, d.name);
+                bad = 1;
+            }
+        }
+        sy_dir_close(&d);
+    }
+
+    if (bad) { g_fail++; return 1; }
+    g_pass++;
+    return 0;
+}
+
+static void check_tree(const char *label, const char *tree_root) {
+    char ppath[4400];
+    if (cx_fmt(ppath, sizeof ppath, "%s/build/ext-package-pins.tsv", tree_root)) return;
+    int64_t pn = 0;
+    char *pb = cx_read(ppath, &pn);
+    if (!pb) return;
+    long pos = 0;
+    int pkgs = 0, tfail_before = g_fail;
+    while (pos < pn) {
+        long ls = pos;
+        while (pos < pn && pb[pos] != '\n') pos++;
+        long le = pos;
+        if (pos < pn && pb[pos] == '\n') pos++;
+        if (ls == 0 || le <= ls) continue;
+        long cs[7], cl[7], c = 0, p = ls;
+        while (c < 7) {
+            cs[c] = p;
+            while (p < le && pb[p] != '\t') p++;
+            cl[c] = p - cs[c];
+            c++;
+            if (p < le && pb[p] == '\t') p++;
+            else break;
+        }
+        if (c != 7) continue;
+        char pkg[64], mirror[256];
+        if (cl[0] >= 64 || cl[4] >= 256) continue;
+        tx_copy(pkg, sizeof pkg, pb + cs[0], cl[0]);
+        tx_copy(mirror, sizeof mirror, pb + cs[4], cl[4]);
+        check_pkg(label, tree_root, pkg, mirror);
+        pkgs++;
+    }
+    mm_free(pb);
+    printf("TREE\t%s\tpkgs=%d\tbad=%d\n", label, pkgs, g_fail - tfail_before);
+}
+
+int main(int argc, char **argv) {
+    const char *root = (argc >= 2 && argv[1][0]) ? argv[1] : ".";
+    check_tree("main", root);
+
+    char wtdir[4400];
+    if (!cx_fmt(wtdir, sizeof wtdir, "%s/.claude/worktrees", root)) {
+        sy_dir_t d;
+        if (sy_dir_open(&d, wtdir) == 0) {
+            int next;
+            while ((next = sy_dir_next(&d)) == 1) {
+                if (d.name[0] != 'v') continue;
+                char sub[4400];
+                sy_stat_t st;
+                if (!cx_fmt(sub, sizeof sub, "%s/%s", wtdir, d.name) &&
+                    sy_lstat(sub, &st) == 0 && st.kind == 'd') {
+                    check_tree(d.name, sub);
+                }
+            }
+            sy_dir_close(&d);
+        }
+    }
+    if (g_fail) {
+        printf("STD_CONTRACT_FAIL\tpass=%d\tfail=%d\n", g_pass, g_fail);
+        return 1;
+    }
+    printf("STD_CONTRACT_OK\tpass=%d\tfail=0\n", g_pass);
+    return 0;
+}
