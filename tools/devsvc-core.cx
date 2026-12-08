@@ -5226,6 +5226,110 @@ static int git_cat_commit(const char *work, const char *sha) {
     dvb_chomp(tp);
     return !strcmp(tp, "commit");
 }
+
+/* Rekey a parked version tree to its already-published tip. The supplied backup
+ * must be the complete tracked worktree delta; never overwrite untracked files. */
+static char ws_event[420];
+static int ws_git(const char *work, char **args) {
+    np_result r = {0};
+    char why[200];
+    int rc = np_run(args, work, 0, 10, &r, why, sizeof why);
+    if (!rc && (r.rc || r.residue)) {
+        if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+        rc = 1;
+    } else if (rc) fprintf(stderr, "worktree-sync: %s\n", why);
+    np_free(&r);
+    return rc;
+}
+
+static int git_worktree_sync(const char *root, int argc, char **argv) {
+    char work[PW], path[PW], branch[200] = "-", ref[240], upstream[240];
+    char scratch[PW] = "", patch[PW];
+    char owner[64], old[64] = "-", got[64], digest[65] = "-";
+    const char *to = "-", *reason = "usage";
+    unsigned char *backup = 0;
+    int64_t n = 0;
+    int rc = 2, locked = 0;
+    if (argc != 7 || strcmp(argv[1], "--to") || strcmp(argv[3], "--backup") ||
+        strcmp(argv[5], "--cwd") || !git_full_oid(argv[2]) || argv[4][0] != '/' ||
+        worktree_git_env()) goto done;
+    to = argv[2];
+    reason = "not-version-worktree";
+    if ((argv[6][0] == '/' ? cx_fmt(path, sizeof path, "%s", argv[6]) :
+         cx_fmt(path, sizeof path, "%s/%s", root, argv[6])) || !realpath(path, work) ||
+        git_branch_name(work, branch, sizeof branch) || !version_branch(branch) ||
+        cx_fmt(path, sizeof path, "%s/.claude/worktrees/%s", main_root, branch) ||
+        strcmp(work, path) || cx_fmt(ref, sizeof ref, "refs/heads/%s", branch) ||
+        cx_fmt(upstream, sizeof upstream, "refs/remotes/origin/%s", branch)) goto done;
+    rc = 1;
+    reason = "owner-or-freeze";
+    if (!resolve_owner(0, 0, owner, sizeof owner) ||
+        version_write_refused(ref, owner, "WORKTREE_SYNC") ||
+        freeze_refuse_if_held(work, argc, argv)) goto done;
+    reason = "lock-held";
+    if (mg_lock(root) || !mg_locked) goto done;
+    locked = 1;
+    reason = "not-published-tip";
+    if (mg_rev(work, upstream, got, sizeof got) || strcmp(got, to) ||
+        !git_cat_commit(work, to) || mg_rev(work, "HEAD", old, sizeof old)) goto done;
+    reason = "staged";
+    char *stage[] = {"git", "diff", "--cached", "--quiet", "HEAD", "--", 0};
+    if (ws_git(work, stage)) goto done;
+    reason = "untracked";
+    char *lo[] = {"git", "ls-files", "-z", "--others", "--exclude-standard", 0};
+    char why[200];
+    np_result live = {0};
+    int untracked = np_run(lo, work, 0, 10, &live, why, sizeof why) || live.rc || live.residue || live.outn;
+    np_free(&live);
+    if (untracked) goto done;
+    reason = "backup-mismatch";
+    char *delta[] = {"git", "diff", "--binary", "--no-ext-diff", "HEAD", "--", 0};
+    if (sy_read_file(argv[4], &backup, &n, 1 << 24) || sy_sha256_hex(backup, n, digest) ||
+        np_run(delta, work, 0, 10, &live, why, sizeof why) || live.rc || live.residue) {
+        np_free(&live);
+        goto done;
+    }
+    int equal = n == (int64_t)live.outn && (!n || !memcmp(backup, live.out, (size_t)n));
+    np_free(&live);
+    if (!equal) goto done;
+    reason = "unchanged";
+    if (!strcmp(old, to)) { rc = n != 0; goto done; }
+    reason = "backup-snapshot-failed";
+    if (n && (sy_mkdtemp(sy_tmpdir(), "worktree-sync-", scratch, sizeof scratch) ||
+              cx_fmt(patch, sizeof patch, "%s/backup.patch", scratch) ||
+              sy_write_atomic(patch, backup, n, 0600))) goto done;
+    char *strip[] = {"git", "apply", "--reverse", "--", patch, 0};
+    char *restore[] = {"git", "apply", "--", patch, 0};
+    /* Applying the inverse patch restores bytes but invalidates cached stat data. */
+    char *refresh[] = {"git", "update-index", "--refresh", 0};
+    char *preview[] = {"git", "read-tree", "--dry-run", "-m", "-u", old, (char *)to, 0};
+    char *move[] = {"git", "read-tree", "-m", "-u", old, (char *)to, 0};
+    char *undo[] = {"git", "read-tree", "-m", "-u", (char *)to, old, 0};
+    char *update[] = {"git", "update-ref", "-m", "devsvc worktree-sync", "HEAD", (char *)to, old, 0};
+    reason = "backup-reverse-failed";
+    if (n && ws_git(work, strip)) goto done;
+    reason = "checkout-refused";
+    if (ws_git(work, refresh) || ws_git(work, preview) || ws_git(work, move)) {
+        if (n && ws_git(work, restore)) reason = "checkout-refused-backup-restore-failed";
+        goto done;
+    }
+    reason = "ref-advanced";
+    if (ws_git(work, update)) {
+        if (ws_git(work, undo) || (n && ws_git(work, restore))) reason = "ref-advanced-recovery-required";
+        goto done;
+    }
+    rc = 0;
+    reason = "ok";
+done:
+    if (backup) mm_free(backup);
+    if (scratch[0]) (void)sy_remove_all(scratch);
+    if (locked) mg_unlock(root);
+    (void)cx_fmt(ws_event, sizeof ws_event, "\tbranch=%s\tfrom=%s\tto=%s\tbackup=%s\treason=%s",
+                 branch, old, to, digest, reason);
+    printf("WORKTREE_SYNC\tbranch=%s\tfrom=%s\tto=%s\tbackup=%s\trc=%d\treason=%s\n",
+           branch, old, to, digest, rc, reason);
+    return rc;
+}
 static int commit_parent_ok(const char *work, const char *sha, const char *ref_before, const char *landed_base) {
     char p1[64], spec[80];
     if (!work || !work[0] || !git_full_oid(sha) || !ref_before || !git_full_oid(ref_before)) return 0;
@@ -6115,6 +6219,7 @@ static int cmd_git(const char *root, int argc, char **argv) {
     if (!strcmp(argv[0], "fetch")) return git_fetch(root, argc, argv);
     if (!strcmp(argv[0], "merge")) return git_merge(root, argc, argv);
     if (!strcmp(argv[0], "pull")) return git_pull(root, argc, argv);
+    if (!strcmp(argv[0], "worktree-sync")) return git_worktree_sync(root, argc, argv);
     if (!strcmp(argv[0], "add")) return git_add(root, argc, argv);
     if (!strcmp(argv[0], "unstage")) return git_unstage(root, argc, argv);
     if (!strcmp(argv[0], "push")) {
@@ -6676,6 +6781,7 @@ static int usage(void) {
                     "       devsvc git push FULL_SHA... [--cwd WORKTREE]: publish only the listed commits to the current branch on origin\n"
                     "       devsvc git push --exact-parent REF OLD NEW [--cwd WORKTREE] [--owner OWNER]: publish one exact-parent commit to a local bare endpoint\n"
                     "       devsvc git verify SHA [--cwd WORKTREE]: prints VERIFIED<TAB>sha=..<TAB>ref=.. (rc 0) or NOT_FOUND (rc 1)\n"
+                    "       devsvc git worktree-sync --to SHA --backup ABS_PATCH --cwd WORKTREE: adopt the published tip of a parked version tree\n"
                     "       long commands (over %d s): devsvc x --bg --par 1 [--timeout-ms N] -- ARGV... -> JOB<TAB>id (returns at once; job runs in its own session, deadline kills its process group; under tools/bound the job dies when bound exits, so wait inside the same bound: wait prints a JOB_LOST hint);\n"
                     "         devsvc wait JOB [--timeout-ms N<=%ld] [--tail N|--grep S|--summary] -> JOB_DONE id rc=N (rc is the job's) or WAIT_TIMEOUT rc 124 (job keeps running; wait again); devsvc jobs lists\n"
                     "       devsvc git commit --status [JOB]: receipts of recent commit jobs + live COMMIT_RESULT with tip_contains=yes|no (foreground commit runs as a job and prints JOB id first)\n"
@@ -7221,6 +7327,8 @@ int main(int argc, char **argv) {
             }
             if (!strcmp(argv[a], "git") && !strcmp(sub, "merge"))
                 F(fx, sizeof fx, "\tbranch=%s\tgate=%s\treason=%s", merge_branch, merge_gate, r ? merge_reason : !strcmp(merge_reason, "up-to-date") ? merge_reason : "ok");
+            if (!strcmp(argv[a], "git") && !strcmp(sub, "worktree-sync"))
+                F(fx, sizeof fx, "%s", ws_event);
             if (!strcmp(argv[a], "git") && !strcmp(sub, "commit"))   /* K6+U0: class/gate/reason/req 全部入事件,旧列不动 */
                 F(fx, sizeof fx, "\tclass=%s\t%s\tgate=%s\treason=%s\treq=%s",
                   commit_outcome(r), commit_range, commit_gate_val(r), commit_reason_val(r), commit_req_val(0));

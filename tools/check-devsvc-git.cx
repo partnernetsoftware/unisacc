@@ -18,6 +18,7 @@
 #pragma unisa use sysx.process
 #pragma unisa use mem.bytes
 #pragma unisa use mem.heap
+#pragma cx use text.text
 
 static int nfail, ovf; static long t_start, fixture_deadline;
 #define F(dst, cap, ...) do { int f_ = snprintf(dst, cap, __VA_ARGS__); if (f_ < 0 || f_ >= (int)(cap)) ovf++; } while (0)
@@ -845,7 +846,67 @@ done:
     return sy_remove_all(fx) ? 3 : 2;
 }
 
+static int check_version_tree_sync(const char *cli) {
+    char work[440], instance[440], gd[440], patch[440], wrong[440];
+    char original[64], target[64], cmd[1600];
+    t_start = sy_now_ms();
+    if (cli[0] != '/' || sy_cwd(root, sizeof root) < 0 ||
+        sh("git rev-parse HEAD", root) || tx_copy(original, sizeof original, out, 40) ||
+        sy_mkdtemp(sy_tmpdir(), "dv-tree-sync-", fx, sizeof fx)) return 2;
+    if (cx_fmt(work, sizeof work, "%s/.claude/worktrees/v1.2.3", fx) ||
+        cx_fmt(instance, sizeof instance, "%s/instance", fx) ||
+        cx_fmt(gd, sizeof gd, "%s/.git", fx) || cx_fmt(patch, sizeof patch, "%s/parked.patch", gd) ||
+        cx_fmt(wrong, sizeof wrong, "%s/wrong.patch", gd) ||
+        cx_fmt(cmd, sizeof cmd, "GIT_DIR='%s' GIT_WORK_TREE='%s' git init -qb main", gd, fx) ||
+        sh(cmd, fx) || sy_setenv("GIT_DIR", gd, 1) || sy_setenv("GIT_WORK_TREE", fx, 1)) goto fail;
+    if (cx_fmt(cmd, sizeof cmd,
+        "git config user.name fixture && git config user.email fixture@example.invalid && "
+        "mkdir -p tools .claude/worktrees && cp '%s/tools/devsvc-repo.tsv' tools/ && "
+        "printf '.claude/\\nunisacc.com\\n' > .gitignore && printf 'base\\n' > note && "
+        "git add . && git commit -qm base && git worktree add -qb v1.2.3 '%s' && "
+        "printf 'remote\\n' > note && git commit -qam remote && "
+        "git update-ref refs/remotes/origin/v1.2.3 HEAD && git rev-parse HEAD", root, work) ||
+        sh(cmd, fx) || tx_copy(target, sizeof target, out, 40) ||
+        cx_fmt(cmd, sizeof cmd, "%s/.git/worktrees/v1.2.3", fx) ||
+        sy_setenv("GIT_DIR", cmd, 1) || sy_setenv("GIT_WORK_TREE", work, 1) ||
+        cx_fmt(cmd, sizeof cmd,
+               "printf 'local\\n' > note && git commit -qam local && "
+               "printf 'parked\\n' > note && git diff --binary --no-ext-diff HEAD -- > '%s' && : > '%s'", patch, wrong) ||
+        sh(cmd, work) || sy_unsetenv("GIT_DIR") || sy_unsetenv("GIT_WORK_TREE") ||
+        sy_setenv("DEVSVC_SELF_BIN", cli, 1) || sy_setenv("UNISACC_DEVSVC_DIR", instance, 1) ||
+        sy_setenv("DEVSVC_OWNER", "cc", 1)) goto fail;
+    char *start[] = {(char *)cli, "start", "--ttl", "55", "--idle", "30", 0};
+    char *stop[] = {(char *)cli, "stop", 0};
+    char *sync[] = {(char *)cli, "git", "worktree-sync", "--to", target, "--backup", wrong, "--cwd", work, 0};
+    if (run(start, fx, 0)) goto fail;
+    ck(run(sync, fx, 0) == 1 && has("reason=backup-mismatch"), "version-tree-sync-refuses-incomplete-backup");
+    F(cmd, sizeof cmd, "GIT_DIR='%s/worktrees/v1.2.3' GIT_WORK_TREE='%s' git diff --cached --quiet && grep -qx parked note", gd, work);
+    ck(!ovf && sh(cmd, work) == 0, "version-tree-sync-refusal-preserves-work-and-index");
+    sync[6] = patch;
+    char loose[440];
+    if (cx_fmt(loose, sizeof loose, "%s/loose", work) || sy_write_atomic(loose, "keep\n", 5, 0600)) goto fail;
+    ck(run(sync, fx, 0) == 1 && has("reason=untracked") && sh("grep -qx keep loose", work) == 0,
+       "version-tree-sync-refuses-untracked");
+    if (sy_unlink(loose)) goto fail;
+    ck(run(sync, fx, 0) == 0 && has("reason=ok"), "version-tree-sync-adopts-exact-upstream");
+    F(cmd, sizeof cmd, "export GIT_DIR='%s/worktrees/v1.2.3' GIT_WORK_TREE='%s'; "
+        "test \"$(git rev-parse HEAD)\" = '%s' && git diff --cached --quiet && "
+        "git diff --quiet && grep -qx remote note", gd, work, target);
+    ck(!ovf && sh(cmd, work) == 0, "version-tree-sync-head-and-files-match-upstream");
+    char *events[] = {(char *)cli, "events", 0};
+    ck(run(events, fx, 0) == 0 && has("git.worktree-sync") && has(target) &&
+       has("reason=backup-mismatch") && has("reason=ok"), "version-tree-sync-audit-event");
+    ck(run(stop, fx, 0) == 0, "version-tree-sync-service-stop");
+    ck(sh("git rev-parse HEAD", root) == 0 && !memcmp(out, original, 40), "version-tree-sync-source-head-unchanged");
+    printf("CHECK_DEVSVC_GIT\tfailed=%d\n", nfail);
+    return sy_remove_all(fx) ? 2 : nfail ? 1 : 0;
+fail:
+    if (out[0]) fputs(out, stderr);
+    return sy_remove_all(fx) ? 3 : 2;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--version-tree-sync")) return check_version_tree_sync(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "--lane-derive")) return check_lane_derive(argv[2], 0, 0);
     if (argc == 3 && !strcmp(argv[1], "--v-lane-derive")) return check_lane_derive(argv[2], 0, 1);
     if (argc == 3 && !strcmp(argv[1], "--lane-tools")) return check_lane_derive(argv[2], 1, 0);
