@@ -800,6 +800,99 @@ int main(void) {
                has(out, "PREFLIGHT_ITEM\tprobe-rev-head\tPASS\t"),
                "inherited-preflight-rev-overridden-for-rev-head", out);
         }
+
+        /* 21. Type-gate fail skips external nodes (zero launch); pass overlaps parse2-bind with external nodes in slot pool */
+        {
+            char t_gate[1200], tbl_gate[2048], m_root[1200], m_snap[1200], m_ok[1200], snap_bad[1200], snap_bad_e[1200], snap_bad_ape[1200];
+            sy_stat_t mst;
+            cx_fmt(t_gate, sizeof t_gate, "%s/tbl-gate-skip.tsv", fx);
+            cx_fmt(m_root, sizeof m_root, "%s/ext-after-root-fail.marker", fx);
+            cx_fmt(m_snap, sizeof m_snap, "%s/ext-after-snap-fail.marker", fx);
+            cx_fmt(m_ok, sizeof m_ok, "%s/ext-after-pass.marker", fx);
+
+            snprintf(tbl_gate, sizeof tbl_gate,
+                "name\tpatterns\tcmd\ttimeout_s\n"
+                "root-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item root-types\t10\n"
+                "snap-cache-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item snap-cache-types\t10\n"
+                "parse2-bind\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item parse2-bind\t30\n"
+                "ext-probe\t*\tsh -c 'touch %s'\t10\n", m_root);
+            wr_file(fx, "tbl-gate-skip.tsv", tbl_gate);
+            cx_fmt(arg, sizeof arg, "--table %s --root %s --repo %s --snap-base %s --rev %s", t_gate, root_dir, p2repo, snap_base, ok_sha);
+            ck(run_pf(arg, out, sizeof out) == 1 &&
+               has(out, "PREFLIGHT_ITEM\troot-types\tFAIL\t") &&
+               has(out, "verdict=FAIL\tfailed=root-types\t") &&
+               !has(out, "PREFLIGHT_ITEM\tparse2-bind\t") &&
+               !has(out, "PREFLIGHT_ITEM\text-probe\t") &&
+               sy_lstat(m_root, &mst) != 0,
+               "root-types-fail-skips-external-zero-launch", out);
+
+            cx_fmt(snap_bad, sizeof snap_bad, "%s/snap-bad-gate", fx);
+            cx_fmt(snap_bad_e, sizeof snap_bad_e, "%s/%.10s-deadbeef", snap_bad, ok_sha[0] ? ok_sha : rev);
+            mk_dir(snap_bad_e);
+            cx_fmt(snap_bad_ape, sizeof snap_bad_ape, "%s/unisacc.com", snap_bad_e);
+            sy_symlink("/nonexistent-snap-target", snap_bad_ape);
+            wr_file(snap_bad_e, "unisacc.com.build.json", "{\"commit\":\"deadbeef\"}");
+            snprintf(tbl_gate, sizeof tbl_gate,
+                "name\tpatterns\tcmd\ttimeout_s\n"
+                "root-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item root-types\t10\n"
+                "snap-cache-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item snap-cache-types\t10\n"
+                "parse2-bind\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item parse2-bind\t30\n"
+                "ext-probe\t*\tsh -c 'touch %s'\t10\n", m_snap);
+            wr_file(fx, "tbl-gate-skip.tsv", tbl_gate);
+            cx_fmt(arg, sizeof arg, "--table %s --root %s --repo %s --snap-base %s --rev %s", t_gate, root_ok, p2repo, snap_bad, ok_sha);
+            ck(run_pf(arg, out, sizeof out) == 1 &&
+               has(out, "PREFLIGHT_ITEM\tsnap-cache-types\tFAIL\t") &&
+               has(out, "verdict=FAIL\tfailed=snap-cache-types\t") &&
+               !has(out, "PREFLIGHT_ITEM\tparse2-bind\t") &&
+               !has(out, "PREFLIGHT_ITEM\text-probe\t") &&
+               sy_lstat(m_snap, &mst) != 0,
+               "snap-cache-types-fail-skips-external-zero-launch", out);
+
+            /* Pass both type gates: parse2-bind + external node both run in pool, semantics unchanged, failure still rejects */
+            snprintf(tbl_gate, sizeof tbl_gate,
+                "name\tpatterns\tcmd\ttimeout_s\n"
+                "root-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item root-types\t10\n"
+                "snap-cache-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item snap-cache-types\t10\n"
+                "parse2-bind\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item parse2-bind\t30\n"
+                "ext-probe\t*\tsh -c 'touch %s'\t10\n", m_ok);
+            wr_file(fx, "tbl-gate-skip.tsv", tbl_gate);
+            cx_fmt(arg, sizeof arg, "--table %s --root %s --repo %s --snap-base %s --rev %s", t_gate, root_ok, p2repo, snap_base, ok_sha);
+            ck(run_pf(arg, out, sizeof out) == 0 &&
+               has(out, "PREFLIGHT_ITEM\troot-types\tPASS\t") &&
+               has(out, "PREFLIGHT_ITEM\tsnap-cache-types\tPASS\t") &&
+               has(out, "PREFLIGHT_ITEM\tparse2-bind\tPASS\t") &&
+               has(out, "PREFLIGHT_ITEM\text-probe\tPASS\t") &&
+               has(out, "verdict=PASS\tfailed=-\tnodes=4\t") &&
+               sy_lstat(m_ok, &mst) == 0,
+               "parse2-bind-pooled-pass-preserves-semantics", out);
+
+            cx_fmt(arg, sizeof arg, "--table %s --root %s --repo %s --snap-base %s --rev %s", t_gate, root_ok, p2repo, snap_base, bad_sha);
+            ck(run_pf(arg, out, sizeof out) == 1 &&
+               has(out, "PREFLIGHT_ITEM\tparse2-bind\tFAIL\t") &&
+               has(out, "PREFLIGHT_ITEM\text-probe\tPASS\t") &&
+               has(out, "verdict=FAIL\tfailed=parse2-bind\tnodes=4\t"),
+               "parse2-bind-pooled-fail-rejects-and-reaps", out);
+
+            /* Handshake proves parse2-bind overlaps concurrently with external node in slot pool */
+            char t_ov[1200], tbl_ov[2048], f_p2[1200], f_ex[1200];
+            cx_fmt(t_ov, sizeof t_ov, "%s/tbl-p2-overlap.tsv", fx);
+            cx_fmt(f_p2, sizeof f_p2, "%s/ov-p2.started", fx);
+            cx_fmt(f_ex, sizeof f_ex, "%s/ov-ex.started", fx);
+            snprintf(tbl_ov, sizeof tbl_ov,
+                "name\tpatterns\tcmd\ttimeout_s\n"
+                "root-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item root-types\t10\n"
+                "snap-cache-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item snap-cache-types\t10\n"
+                "parse2-bind\t*\tsh -c 'touch %s; i=0; while [ ! -f %s ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; test -f %s'\t10\n"
+                "ext-peer\t*\tsh -c 'touch %s; i=0; while [ ! -f %s ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i+1)); done; test -f %s'\t10\n",
+                f_p2, f_ex, f_ex, f_ex, f_p2, f_p2);
+            wr_file(fx, "tbl-p2-overlap.tsv", tbl_ov);
+            cx_fmt(arg, sizeof arg, "--table %s --root %s --repo %s --snap-base %s --rev %s", t_ov, root_ok, p2repo, snap_base, ok_sha);
+            ck(run_pf(arg, out, sizeof out) == 0 &&
+               has(out, "PREFLIGHT_ITEM\tparse2-bind\tPASS\t") &&
+               has(out, "PREFLIGHT_ITEM\text-peer\tPASS\t") &&
+               has(out, "verdict=PASS\tfailed=-\tnodes=4\t"),
+               "parse2-bind-overlaps-external-in-slot-pool", out);
+        }
     }
 
     cx_fmt(rmcmd, sizeof rmcmd, "rm -rf '%s'", fx);
