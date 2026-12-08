@@ -11,6 +11,9 @@
  * --baseline-ctx BASE accepts unchanged jobs only through verified adoption.
  * Final unions and P3 guards have individual --until phases. Frozen-run final
  * proofs rehash metadata and retain payload stat identity, not an ABA guarantee.
+ * RECEIPT compares phase wall time to its budget; PHASE_HEADROOM also reports
+ * whole-front subprocesses against their actual (possibly clipped) bounds.
+ * near_bound=1 starts at 80%; this does not change admission or exit status.
  */
 #pragma unisa use sys.proc
 #pragma unisa use sys.fs
@@ -232,6 +235,12 @@ static void cc_record_pinned_tool(const char *outdir, const char *tool, const ch
     sy_printf("CHAIN_TOOL_IDENTITY\ttool=%s\tpath=%s\ttools_root=%s\tmode=%s\tsrc_sha=%s\tnative_sha=%s\n",
               tool, rel, troot, mode, src_sha ? src_sha : "-", native_sha ? native_sha : "-");
 }
+static void cc_wall_receipt(const char *kind, const char *prefix, const char *phase,
+                            long wall_ms, int bound_s) {
+    long bound_ms = (long)bound_s * 1000;
+    sy_printf("%s\t%s%s\twall_ms=%ld\tbound_ms=%ld\tnear_bound=%d\n",
+              kind, prefix, phase, wall_ms, bound_ms, wall_ms >= bound_ms * 4 / 5);
+}
 static const char *tool_pinned(const char *root, const char *tool, int secs, char *native, size_t cap);
 static int bound_sh_secs(const char *root, char **rest, int secs) {
     char com[4400], pnative[4400];
@@ -255,12 +264,16 @@ static int bound_sh_secs(const char *root, char **rest, int secs) {
     }
     v[n] = 0;
     int lock = -1;
-    if (rest[0] && strstr(rest[0], "/tools/whole-front.cx") && rest[1] && rest[2] && rest[3])
+    int whole_front = rest[0] && strstr(rest[0], "/tools/whole-front.cx") && rest[1] && rest[2] && rest[3];
+    if (whole_front)
         lock = candidate_lock(!strcmp(rest[2], "prepare") ? rest[7] : rest[3], "prep");
     int budget = cc_pb() - (int)((candidate_lock_wait_ms + 999) / 1000);
     if (budget < 1) die("candidate lock/call deadline", rest[0]);
     if (secs > budget) secs = budget;
+    long started = whole_front ? sy_now_ms() : 0;
     int rc = pr_code(rest[0] ? rest[0] : "sh", v, secs);
+    if (whole_front)
+        cc_wall_receipt("PHASE_HEADROOM", "whole-front/", rest[2], sy_now_ms() - started, secs);
     candidate_lock_wait_ms = 0;
     if (lock >= 0 && sy_close(lock)) die("candidate unlock", rest[0]);
     return rc;
@@ -2536,7 +2549,7 @@ static void mark_sha_noexit(const char *dir, const char *phase, long wall, const
     candidate_lock_fd(fd, p);
     if (sy_write_all(fd, line, tx_len(line, 800)) || sy_flock(fd, 8) || sy_close(fd)) die("checkpoint", p);
     hb(dir, phase, "end");
-    sy_printf("RECEIPT\t%s\twall_ms=%ld\n", phase, wall);
+    cc_wall_receipt("RECEIPT", "", phase, wall, cc_pb());
 }
 static void mark(const char *dir, const char *phase, long wall) {
     mark_sha_noexit(dir, phase, wall, "-");
@@ -4011,6 +4024,11 @@ int main(int argc, char **argv) {
     for (i = 1; i < argc; i++) if (tx_eqz(argv[i], "--jobs-segment-s")) cc_group = 1;
     char root[4400], snap[4400], build[4400], ctx[4400], routes[4400], pkg[4400], fp[4400], gen1[4400], helper[4400];
     if (sy_realpath(".", root, sizeof root) < 0) die("cwd", ".");
+    if (argc == 2 && tx_eqz(argv[1], "--headroom-fixture")) {
+        cc_wall_receipt("RECEIPT", "", "below", 35999, 45);
+        cc_wall_receipt("RECEIPT", "", "at", 36000, 45);
+        return 0;
+    }
     if (argc == 6 && tx_eqz(argv[1], "--cache-manager-fixture") && tx_eqz(argv[3], "--cache-manager-osx")) {
         char dir[4400];
         if (cx_fmt(dir, sizeof dir, "%s/phase", argv[2]) || sy_mkdir(dir, 0700))
