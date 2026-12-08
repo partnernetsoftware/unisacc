@@ -5,7 +5,7 @@
 # Cell logic and the evidence table are tests/candidate-qualify.cx; the Windows step is only its host adapter,
 # 该工具依赖 fork/进程组；COMMIT 必须包含工具、darwin-monotonic.c 和事实表。
 # 两个 Mac 格在既有 smoke 行实编实跑 CLOCK_MONOTONIC 与 50ms nanosleep，
-# 并检查同源 libc99posix.tsv 的 host-export/clock_gettime 绑定；无原生收据不算 PASS。
+# 并检查同源 libc99posix.tsv 的 host-wrap/clock_gettime 绑定；无原生收据不算 PASS。
 # 汇总退出码：0 表示全部 42 格 PASS；3 表示无失败但有 NOT_RUN；1 表示失败或证据无效。
 name: candidate-native-qualification
 on:
@@ -899,6 +899,7 @@ jobs:
           $outFile = Join-Path $PWD "evidence/surf-win-${{ matrix.arch }}.tsv"
           & $probe $env:TARGET | Tee-Object -FilePath $outFile
       - name: Run v0.1.x 5-receipt measurement probe
+        if: matrix.os != 'win'
         shell: bash
         run: |
           set -u
@@ -910,18 +911,40 @@ jobs:
           OUT_TSV="v01x-measure-${TARGET_ID}.tsv"
           OUT_RAW="${TMPDIR:-/tmp}/v01x-measure-${TARGET_ID}.raw"
           rc=0
-          if [ "${{ matrix.os }}" = "win" ]; then RUN_CMD="./unisacc.com"; PROBE_BIN="unisacc.com"; else RUN_CMD="sh ./unisacc.com"; PROBE_BIN="./unisacc.com"; fi
-          $RUN_CMD tools/v01x-measure-probe.cx -- \
+          sh ./unisacc.com tools/v01x-measure-probe.cx -- \
             --target "$TARGET_ID" \
             --tape-sha "$APE_SHA" \
             --commit "$COMMIT" \
-            --unisacc "$PROBE_BIN" \
+            --unisacc "./unisacc.com" \
             --ci-run-id "${{ github.run_id }}" \
             --workflow "${{ github.workflow }}" > "$OUT_RAW" || rc=$?
           head -n 1 "$OUT_RAW" > "$OUT_TSV"
           grep '^V01X_MEASURE_PROBE ' "$OUT_RAW" || cat "$OUT_RAW"
           rm -f "$OUT_RAW"
           exit "$rc"
+      - name: Run v0.1.x 5-receipt measurement probe (Windows native pwsh)
+        if: matrix.os == 'win'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (-not (Test-Path '.\unisacc.com')) { Copy-Item 'candidate\unisacc.com' '.\unisacc.com' }
+          $targetId = "win-${{ matrix.arch }}"
+          $outTsv = "v01x-measure-$targetId.tsv"
+          $outRaw = Join-Path $env:RUNNER_TEMP "v01x-measure-$targetId.raw"
+          $errRaw = Join-Path $env:RUNNER_TEMP "v01x-measure-$targetId.err"
+          $p = Start-Process -FilePath (Resolve-Path '.\unisacc.com').Path `
+            -ArgumentList 'tools/v01x-measure-probe.cx','--','--target',$targetId,'--tape-sha',$env:APE_SHA,'--commit',$env:COMMIT,'--unisacc','.\unisacc.com','--ci-run-id','${{ github.run_id }}','--workflow','${{ github.workflow }}' `
+            -NoNewWindow -PassThru -RedirectStandardOutput $outRaw -RedirectStandardError $errRaw
+          $p.WaitForExit()
+          $rc = $p.ExitCode
+          if (Test-Path $outRaw) {
+            Get-Content $outRaw -TotalCount 1 | Set-Content -Encoding utf8 $outTsv
+            $m = Select-String -Path $outRaw -Pattern '^V01X_MEASURE_PROBE '
+            if ($m) { $m | ForEach-Object { Write-Host $_.Line } } else { Get-Content $outRaw | ForEach-Object { Write-Host $_ } }
+          }
+          if ($rc -ne 0 -and (Test-Path $errRaw)) { Get-Content $errRaw | Select-Object -Last 40 | ForEach-Object { Write-Host $_ } }
+          Remove-Item -Force -ErrorAction SilentlyContinue $outRaw, $errRaw
+          exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
