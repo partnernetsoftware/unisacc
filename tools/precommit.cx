@@ -366,6 +366,17 @@ static int gt_load(void) {
     if (!gt_tab) { sy_eprintf("precommit: cannot read tests/precommit-gates.tsv\n"); return 1; }
     return 0;
 }
+static const char *gt_next(long *at, long *len) {
+    while (*at < gt_n) {
+        const char *row = gt_tab + *at;
+        long end = tx_chr(row, gt_n - *at, '\n');
+        *len = end < 0 ? gt_n - *at : end;
+        *at += *len + 1;
+        if (*len && row[0] != '#') return row;
+    }
+    return 0;
+}
+
 static void gt_mark_na(const char *gate) {
     long l = tx_len(gt_nal, sizeof gt_nal), g = tx_len(gate, 64);
     gt_na++;
@@ -373,16 +384,18 @@ static void gt_mark_na(const char *gate) {
 }
 /* the staged paths (NUL separated) inside GATE's declared read set; 0 = could not tell (callers fail closed) */
 static char *gate_diff(const char *gate, long *n) {
-    static char filt[40], specs[1024]; char *av[48], *out; long at = 0, gl = tx_len(gate, 64); int k = 0;
+    static char filt[40], specs[1024]; char *av[48], *out;
+    long at = 0, l, gl = tx_len(gate, 64); int k = 0;
+    const char *row;
     *n = 0;
     if (gt_load()) return 0;
-    while (at < gt_n && !k) {
-        long e = tx_chr(gt_tab + at, gt_n - at, '\n'), l = e < 0 ? gt_n - at : e, o, fl, so, sl, i;
-        if (l > 0 && gt_tab[at] != '#' && !tx_field(gt_tab + at, l, '\t', 0, &o, &fl) && fl == gl && tx_same(gt_tab + at + o, fl, gate, gl) &&
-            !tx_field(gt_tab + at, l, '\t', 1, &o, &fl) && fl > 0 && fl < 20 &&
-            !tx_field(gt_tab + at, l, '\t', 2, &so, &sl) && sl > 0 && sl < (long)sizeof specs) {
-            if (cx_fmt(filt, sizeof filt, "--diff-filter=%.*s", (int)fl, gt_tab + at + o)) return 0;
-            mm_copy(specs, sizeof specs, gt_tab + at + so, (size_t)sl); specs[sl] = 0;
+    while (!k && (row = gt_next(&at, &l))) {
+        long o, fl, so, sl, i;
+        if (!tx_field(row, l, '\t', 0, &o, &fl) && fl == gl && tx_same(row + o, fl, gate, gl) &&
+            !tx_field(row, l, '\t', 1, &o, &fl) && fl > 0 && fl < 20 &&
+            !tx_field(row, l, '\t', 2, &so, &sl) && sl > 0 && sl < (long)sizeof specs) {
+            if (cx_fmt(filt, sizeof filt, "--diff-filter=%.*s", (int)fl, row + o)) return 0;
+            mm_copy(specs, sizeof specs, row + so, (size_t)sl); specs[sl] = 0;
             av[k++] = "git"; av[k++] = "diff"; av[k++] = "--cached"; av[k++] = "--name-only"; av[k++] = filt; av[k++] = "-z";
             if (pc_lane_sync_oid[0]) av[k++] = pc_lane_sync_oid;
             av[k++] = "--";
@@ -391,7 +404,6 @@ static char *gate_diff(const char *gate, long *n) {
                 if (i < sl) { av[k++] = specs + i; while (i < sl && specs[i] != ' ') i++; }
             }
         }
-        at += l + 1;
     }
     if (k < 8) { sy_eprintf("precommit: gate %s has no read-set row in tests/precommit-gates.tsv\n", gate); return 0; }
     av[k] = 0;
@@ -411,13 +423,12 @@ static void gt_line(void) {
     sy_printf("PRECOMMIT_GATES\tnot_affected=%d\tna=%s\tsource=%s\n", gt_na, gt_nal[0] ? gt_nal : "-", gt_src ? "table" : "builtin");
 }
 static int gt_print(void) {   /* -- --gates: the effective read sets, one GATE row each */
-    long at = 0;
+    long at = 0, l, o, fl, so, sl;
+    const char *row;
     if (gt_load()) return 1;
-    while (at < gt_n) {
-        long e = tx_chr(gt_tab + at, gt_n - at, '\n'), l = e < 0 ? gt_n - at : e, o, fl, so, sl;
-        if (l > 0 && gt_tab[at] != '#' && !tx_field(gt_tab + at, l, '\t', 1, &o, &fl) && !tx_field(gt_tab + at, l, '\t', 2, &so, &sl))
-            sy_printf("GATE\t%.*s\n", (int)(so + sl), gt_tab + at);
-        at += l + 1;
+    while ((row = gt_next(&at, &l))) {
+        if (!tx_field(row, l, '\t', 1, &o, &fl) && !tx_field(row, l, '\t', 2, &so, &sl))
+            sy_printf("GATE\t%.*s\n", (int)(so + sl), row);
     }
     sy_printf("GATES\tsource=%s\n", gt_src ? "table" : "builtin");
     return 0;
@@ -2954,10 +2965,57 @@ static void pc_dg_note_genall(const char *row, long rl) {
     pc_dg_note("-", 1, row + no, nl, row + do_, dl);
 }
 
+typedef struct {
+    char only[512];
+    int hit, tool_only, staged_total;
+} DgGenallSelection;
+
+static void dg_genall_select(const char *allz, long alln, const char *adz, long adn,
+                             int is_merge, DgGenallSelection *sel) {
+    sel->only[0] = 0;
+    sel->hit = 0;
+    sel->tool_only = !is_merge;
+    sel->staged_total = 0;
+    for (long at = 0; allz && at < alln;) {
+        long pl = tx_len(allz + at, alln - at);
+        if (pl <= 0) break;
+        sel->staged_total++;
+        if (dg_is_prodgen_input(allz + at, pl)) {
+            sel->hit = 1;
+            if (dg_is_prodgen_tool(allz + at, pl)) {
+                char gname[128];
+                long nl = pl - 9;
+                if (nl > 0 && nl < (long)sizeof gname) {
+                    mm_copy(gname, sizeof gname, allz + at + 6, (size_t)nl);
+                    gname[nl] = 0;
+                    dg_append_only(sel->only, (long)sizeof sel->only, gname, &sel->tool_only);
+                } else {
+                    sel->tool_only = 0;
+                }
+            } else {
+                sel->tool_only = 0;
+            }
+        } else if (dg_is_lane_inputs_trigger(allz + at, pl, 0)) {
+            sel->hit = 1;
+            dg_append_only(sel->only, (long)sizeof sel->only, "lane-inputs-gen", &sel->tool_only);
+        }
+        at += pl + 1;
+    }
+    for (long at = 0; adz && at < adn;) {
+        long pl = tx_len(adz + at, adn - at);
+        if (pl <= 0) break;
+        if (dg_is_lane_inputs_trigger(adz + at, pl, 1)) {
+            sel->hit = 1;
+            dg_append_only(sel->only, (long)sizeof sel->only, "lane-inputs-gen", &sel->tool_only);
+        }
+        at += pl + 1;
+    }
+}
+
 static int dg_genall_gate(const char *wt, const char *allz, long alln, const char *adz, long adn, int lane) {
-    char gp[1200], only_list[512], scmd[2048];
-    long pa = 0, gon = 0;
-    int hit = 0, tool_only = 1, blocked = 0, staged_total = 0, bound_s = (int)(cl_batch_budget_ms() / 1000), is_to = 0;
+    char gp[1200], scmd[2048];
+    long gon = 0;
+    int blocked = 0, bound_s = (int)(cl_batch_budget_ms() / 1000), is_to = 0;
     int is_merge = pc_is_merge_commit_in_progress();
     char *gout = 0;
     {
@@ -2968,51 +3026,17 @@ static int dg_genall_gate(const char *wt, const char *allz, long alln, const cha
             if (bv >= 1 && bv <= (int)(cl_batch_budget_ms() / 1000)) bound_s = bv;
         }
     }
-    if (is_merge) tool_only = 0;
     if (pc_core_file_deleted("tools/gen-all-check.cx")) {
         sy_eprintf("precommit: BLOCKED genall-gate-deleted path=tools/gen-all-check.cx (core gen-all gate tool cannot be deleted)\n");
         return 1;
     }
     if (pc_preview_stage && tx_eqz(pc_preview_stage, "summary")) return 0;
     if (cx_fmt(gp, sizeof gp, "%s%stools/gen-all-check.cx", wt ? wt : "", wt ? "/" : "")) return 1;
-    only_list[0] = 0;
-    while (allz && pa < alln) {
-        long pl = tx_len(allz + pa, alln - pa);
-        if (pl <= 0) break;
-        staged_total++;
-        if (dg_is_prodgen_input(allz + pa, pl)) {
-            hit = 1;
-            if (dg_is_prodgen_tool(allz + pa, pl)) {
-                /* strip "tools/" (6) and ".cx" (3) */
-                char gname[128];
-                long nl = pl - 9;
-                if (nl > 0 && nl < (long)sizeof gname) {
-                    mm_copy(gname, sizeof gname, allz + pa + 6, (size_t)nl);
-                    gname[nl] = 0;
-                    dg_append_only(only_list, (long)sizeof only_list, gname, &tool_only);
-                } else {
-                    tool_only = 0;
-                }
-            } else {
-                tool_only = 0;
-            }
-        } else if (dg_is_lane_inputs_trigger(allz + pa, pl, 0)) {
-            hit = 1;
-            dg_append_only(only_list, (long)sizeof only_list, "lane-inputs-gen", &tool_only);
-        }
-        pa += pl + 1;
-    }
-    pa = 0;
-    while (adz && pa < adn) {
-        long pl = tx_len(adz + pa, adn - pa);
-        if (pl <= 0) break;
-        if (dg_is_lane_inputs_trigger(adz + pa, pl, 1)) {
-            hit = 1;
-            dg_append_only(only_list, (long)sizeof only_list, "lane-inputs-gen", &tool_only);
-        }
-        pa += pl + 1;
-    }
-    if (!hit) return 0;
+    DgGenallSelection sel;
+    dg_genall_select(allz, alln, adz, adn, is_merge, &sel);
+    if (!sel.hit) return 0;
+    const char *only_list = sel.only;
+    int tool_only = sel.tool_only, staged_total = sel.staged_total;
     if (lane) return pc_lane_defer("genall", tool_only ? only_list : "");
     {
         int gex = pc_exists_checked("genall", gp);
@@ -3501,6 +3525,31 @@ static int dg_check_window_derive_tamper(const char *cur_branch, const char *anc
     return blocked;
 }
 
+static int pc_derive_paths(char **allz, long *alln, char **adz, long *adn) {
+    char *base = pc_lane_sync_oid[0] ? pc_lane_sync_oid : 0;
+    char *av1[] = {"git", "diff", "--cached", "--name-only", "-z", base, 0};
+    char *av2[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=AD", "-z", base, 0};
+    *allz = slurp(av1, alln);
+    if (!*allz) {
+        sy_eprintf("precommit: BLOCKED git diff --cached (derive) failed\n");
+        return 1;
+    }
+    *adz = slurp(av2, adn);
+    if (!base && pc_is_merge_commit_in_progress()) {
+        char *mv1[] = {"git", "diff", "--cached", "--name-only", "-z", "MERGE_HEAD", 0};
+        char *mv2[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=AD", "-z", "MERGE_HEAD", 0};
+        char *mv3[] = {"git", "diff", "--name-only", "-z", "HEAD", "MERGE_HEAD", 0};
+        long mn1 = 0, mn2 = 0, mn3 = 0;
+        char *mz1 = slurp_run(mv1, &mn1);
+        char *mz2 = slurp_run(mv2, &mn2);
+        char *mz3 = slurp_run(mv3, &mn3);
+        *allz = pc_zbuf_concat(*allz, alln, mz1, mn1);
+        *allz = pc_zbuf_concat(*allz, alln, mz3, mn3);
+        *adz = pc_zbuf_concat(*adz, adn, mz2, mn2);
+    }
+    return 0;
+}
+
 static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxlib) {
     const char *wt = sy_env("GIT_WORK_TREE");
     char dp[1200], tp[1200], cur_branch[160];
@@ -3527,30 +3576,8 @@ static int derive_gate(int lane_manifest, int lane_inventory, int *deferred_cxli
     }
     if (cx_fmt(dp, sizeof dp, "%s%sexec/facts/derive.tsv", wt ? wt : "", wt ? "/" : "") ||
         cx_fmt(tp, sizeof tp, "%s%stools/derive.cx", wt ? wt : "", wt ? "/" : "")) return 1;
-    {
-        char *base = pc_lane_sync_oid[0] ? pc_lane_sync_oid : 0;
-        char *av1[] = {"git", "diff", "--cached", "--name-only", "-z", base, 0};
-        char *av2[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=AD", "-z", base, 0};
-        allz = slurp(av1, &alln);
-        if (!allz) {
-            sy_eprintf("precommit: BLOCKED git diff --cached (derive) failed\n");
-            return 1;
-        }
-        adz = slurp(av2, &adn);
-        if (!base && pc_is_merge_commit_in_progress()) {
-            char *mv1[] = {"git", "diff", "--cached", "--name-only", "-z", "MERGE_HEAD", 0};
-            char *mv2[] = {"git", "diff", "--cached", "--name-only", "--diff-filter=AD", "-z", "MERGE_HEAD", 0};
-            char *mv3[] = {"git", "diff", "--name-only", "-z", "HEAD", "MERGE_HEAD", 0};
-            long mn1 = 0, mn2 = 0, mn3 = 0;
-            char *mz1 = slurp_run(mv1, &mn1);
-            char *mz2 = slurp_run(mv2, &mn2);
-            char *mz3 = slurp_run(mv3, &mn3);
-            allz = pc_zbuf_concat(allz, &alln, mz1, mn1);
-            allz = pc_zbuf_concat(allz, &alln, mz3, mn3);
-            adz = pc_zbuf_concat(adz, &adn, mz2, mn2);
-        }
-        if (alln <= 0) { mm_free(allz); if (adz) mm_free(adz); return 0; }
-    }
+    if (pc_derive_paths(&allz, &alln, &adz, &adn)) return 1;
+    if (alln <= 0) { mm_free(allz); if (adz) mm_free(adz); return 0; }
     for (long pos = 0; pos < alln; pos += tx_len(allz + pos, alln - pos) + 1) {
         if (!tx_eqz(allz + pos, "tests/batches.tsv")) continue;
         if (sy_is_reg("tests/run-batch.cx") != 1) {   /* fixture repo: affected.cx needs the repo root and refuses without run-batch.cx */
