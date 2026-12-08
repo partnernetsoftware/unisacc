@@ -1,0 +1,158 @@
+/* tools/check-prefreeze-qual.cx -- red/green fixtures for tools/prefreeze-qual.cx.
+ * Covers: reference 20s parse, 101% formal refuse, 3x60% READY, 2 runs refuse,
+ * 3 attempts of 1 run refuse, ape mismatch refuse, missing stage refuse, single 71% refuse,
+ * and --report-only mode. */
+#pragma cx use sys.fs
+#pragma cx use sys.io
+#pragma cx use sys.proc
+#pragma cx use text.text
+
+static int pass_n = 0, fail_n = 0;
+
+static void ck(const char *name, int ok) {
+    if (ok) { pass_n++; printf("PASS\tprefreeze-qual.%s\n", name); }
+    else { fail_n++; printf("FAIL\tprefreeze-qual.%s\n", name); }
+}
+
+static int write_f(const char *path, const char *s) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 1;
+    fwrite(s, 1, strlen(s), f);
+    fclose(f);
+    return 0;
+}
+
+static int run_pq(char **argv, char *out, size_t cap) {
+    FILE *f;
+    char cmd[2048];
+    long pos = 0;
+    const char *pfx = "/tmp/pq-bin";
+    long pl = tx_len(pfx, 128);
+    if (tx_copy(cmd, sizeof cmd, pfx, pl)) return -1;
+    pos = pl;
+    for (int i = 0; argv[i]; i++) {
+        long al = tx_len(argv[i], 512);
+        if (pos + al + 10 >= (long)sizeof cmd) return -1;
+        cmd[pos++] = ' '; cmd[pos++] = '\'';
+        if (tx_copy(cmd + pos, (long)sizeof cmd - pos, argv[i], al)) return -1;
+        pos += al;
+        cmd[pos++] = '\'';
+        cmd[pos] = 0;
+    }
+    if (tx_copy(cmd + pos, (long)sizeof cmd - pos, " 2>&1", 5)) return -1;
+    f = popen(cmd, "r");
+    if (!f) return -1;
+    size_t n = fread(out, 1, cap - 1, f);
+    out[n] = 0;
+    int st = pclose(f);
+    return (st > 255) ? ((st >> 8) & 255) : st;
+}
+
+int main(void) {
+    const char *ape = "ape_ok_1";
+    const char *bad_ape = "ape_bad_2";
+    char out[16384];
+    if (system("sh ./unisacc.com tools/prefreeze-qual.cx -o /tmp/pq-bin >/dev/null 2>&1") != 0) {
+        printf("FAIL\tprefreeze-qual.compile\nCHECK_PREFREEZE_QUAL\tpass=0\tfail=1\n");
+        return 1;
+    }
+
+    /* 1) Parse STREAM_STAGE reference (20000 ms bound) -> 20242 ms = 101% */
+    write_f("/tmp/pq-fx-log.txt",
+        "STREAM_STAGE\tpart=basic-image\tstage=reference\tstate=end\tms=20242\trc=0\n"
+        "PASS\tsmoke\tosx/x86_64\trc=0\tms=12000\tSMOKE\n");
+    {
+        char *v[] = {"--parse", "--commit", "deadbeef", "--ape-sha", (char *)ape, "--run-id", "101",
+                     "--attempt", "1", "--cell", "osx/x86_64", "--runner-cpu", "intel", "--log", "/tmp/pq-fx-log.txt", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("parse-reference-20s", rc == 0 && strstr(out, "\tstage:reference\t20242\t20000\t101\t0\t") != 0 &&
+           strstr(out, "\tsmoke\t12000\t60000\t20\t0\t") != 0);
+    }
+
+    /* 2) Synthetic 3x60% -> READY */
+    write_f("/tmp/pq-fx-ok.tsv",
+        "candidate_commit\tape_sha256\trun_id\tattempt\tcell\tstage\tms\tbound_ms\tratio_pct\trc\trunner_cpu\n"
+        "c1\tape_ok_1\t101\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t102\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t103\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n");
+    {
+        char *v[] = {"--judge", "--ape-sha", (char *)ape, "--table", "/tmp/pq-fx-ok.tsv",
+                     "--cells", "osx/x86_64", "--stages", "stage:reference", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("synthetic-3x60-ready", rc == 0 && strstr(out, "PREFREEZE_QUAL\tREADY") != 0);
+    }
+
+    /* 3) Formal 101% -> REFUSE */
+    write_f("/tmp/pq-fx-101.tsv",
+        "c1\tape_ok_1\t101\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t102\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t103\t1\tosx/x86_64\tstage:reference\t20242\t20000\t101\t0\ti\n");
+    {
+        char *v[] = {"--judge", "--ape-sha", (char *)ape, "--table", "/tmp/pq-fx-101.tsv",
+                     "--cells", "osx/x86_64", "--stages", "stage:reference", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("formal-101-refuse", rc == 1 && strstr(out, "headroom-over-70") != 0);
+    }
+
+    /* 4) 2 runs only -> REFUSE */
+    write_f("/tmp/pq-fx-2r.tsv",
+        "c1\tape_ok_1\t101\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t102\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n");
+    {
+        char *v[] = {"--judge", "--ape-sha", (char *)ape, "--table", "/tmp/pq-fx-2r.tsv",
+                     "--cells", "osx/x86_64", "--stages", "stage:reference", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("two-runs-refuse", rc == 1 && strstr(out, "insufficient-runs") != 0);
+    }
+
+    /* 5) 3 attempts of one run -> REFUSE (reruns do not count) */
+    write_f("/tmp/pq-fx-3a.tsv",
+        "c1\tape_ok_1\t101\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t101\t2\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t101\t3\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n");
+    {
+        char *v[] = {"--judge", "--ape-sha", (char *)ape, "--table", "/tmp/pq-fx-3a.tsv",
+                     "--cells", "osx/x86_64", "--stages", "stage:reference", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("three-attempts-one-run-refuse", rc == 1 && strstr(out, "insufficient-runs") != 0);
+    }
+
+    /* 6) APE mismatch -> REFUSE */
+    {
+        char *v[] = {"--judge", "--ape-sha", (char *)bad_ape, "--table", "/tmp/pq-fx-ok.tsv",
+                     "--cells", "osx/x86_64", "--stages", "stage:reference", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("ape-mismatch-refuse", rc == 1 && strstr(out, "ape-mismatch") != 0);
+    }
+
+    /* 7) Missing stage (old log without stage:reference) -> REFUSE */
+    {
+        char *v[] = {"--judge", "--ape-sha", (char *)ape, "--table", "/tmp/pq-fx-ok.tsv",
+                     "--cells", "osx/x86_64", "--stages", "stage:reference,smoke", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("missing-stage-refuse", rc == 1 && strstr(out, "missing-stage") != 0);
+    }
+
+    /* 8) Single 71% -> REFUSE */
+    write_f("/tmp/pq-fx-71.tsv",
+        "c1\tape_ok_1\t101\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t102\t1\tosx/x86_64\tstage:reference\t12000\t20000\t60\t0\ti\n"
+        "c1\tape_ok_1\t103\t1\tosx/x86_64\tstage:reference\t14200\t20000\t71\t0\ti\n");
+    {
+        char *v[] = {"--judge", "--ape-sha", (char *)ape, "--table", "/tmp/pq-fx-71.tsv",
+                     "--cells", "osx/x86_64", "--stages", "stage:reference", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("single-71-refuse", rc == 1 && strstr(out, "headroom-over-70") != 0);
+    }
+
+    /* 9) --report-only returns rc=0 with verdict=REFUSE */
+    {
+        char *v[] = {"--judge", "--report-only", "--ape-sha", (char *)ape, "--table", "/tmp/pq-fx-71.tsv",
+                     "--cells", "osx/x86_64", "--stages", "stage:reference", 0};
+        int rc = run_pq(v, out, sizeof out);
+        ck("report-only-rc0", rc == 0 && strstr(out, "PREFREEZE_QUAL\tREPORT_ONLY\tverdict=REFUSE") != 0);
+    }
+
+    printf("CHECK_PREFREEZE_QUAL\tpass=%d\tfail=%d\n", pass_n, fail_n);
+    return fail_n ? 1 : 0;
+}
