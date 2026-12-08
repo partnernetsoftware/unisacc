@@ -1,0 +1,47 @@
+#pragma cx use sys.fs
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use cxlib.ckrun
+/* tools/check-storage-report.cx -- unit tests for tools/storage-report.cx and build/storage-budget.tsv. */
+
+static int g_failed = 0;
+
+static void ck(int ok, const char *name) {
+    printf("%s\tcheck-storage-report.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) g_failed++;
+}
+
+int main(void) {
+    char dir[256], cmd[1024], out[4096], bud[320];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-storage-rep-%d", (int)getpid())) return 2;
+    cx_rmtree(dir);
+    cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/area1'", dir);
+    ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+
+    /* Write a 2 MiB file into area1 and a budget of 1 GiB -> over=no */
+    cx_fmt(cmd, sizeof cmd, "dd if=/dev/zero of='%s/area1/f.bin' bs=1048576 count=2 2>/dev/null", dir);
+    ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    cx_fmt(bud, sizeof bud, "%s/budget.tsv", dir);
+    char btxt[512];
+    cx_fmt(btxt, sizeof btxt,
+           "area\tglob\towner\tbudget_gib\tretention\treclaim\n"
+           "a1\t%s/area1\ttest\t1\tkeep\treport-only\n", dir);
+    cx_write(bud, btxt, strlen(btxt));
+
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/storage-report.cx -- --budget '%s' 2>/dev/null", bud);
+    int rc = ckk_sh_t("sr", cmd, out, (long)sizeof out, 30);
+    ck(rc == 0 && strstr(out, "STORAGE_AREA\tarea=a1\tused_mib=2\tbudget_gib=1\tover=no") &&
+       strstr(out, "STORAGE_SUMMARY\tareas=1\tover_count=0\ttotal_mib=2\tmode=read-only"),
+       "fixture-2mib-measured-read-only");
+
+    /* Live build/storage-budget.tsv parses cleanly (10 areas) */
+    rc = ckk_sh_t("sr", "sh ./unisacc.com tools/storage-report.cx -- --budget build/storage-budget.tsv --home /nonexistent --root /nonexistent 2>/dev/null",
+                  out, (long)sizeof out, 30);
+    ck(rc == 0 && strstr(out, "STORAGE_SUMMARY\tareas=10\tover_count=0"), "live-budget-table-10-areas");
+
+    cx_rmtree(dir);
+    printf("check-storage-report failed=%d\n", g_failed);
+    if (!g_failed) printf("CHECK_STORAGE_REPORT\n");
+    return g_failed ? 1 : 0;
+}
