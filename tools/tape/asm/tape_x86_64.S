@@ -1,4 +1,4 @@
-/* T1.2 standalone ELF/SysV tape instruction decoder.
+/* Standalone SysV x86_64 tape instruction decoder.
    rdi = cursor, rsi = exclusive CODE end, rdx = 48-byte decoded record.
    Return next cursor in rax, or null on malformed/truncated input.
    Record: opcode byte 0, register count byte 1, immediate count byte 2,
@@ -724,6 +724,10 @@ tape_run_x86_64:
     cmpq %r8,%rsi
     jbe .Lrun_mem_access
 .Lrun_mem_mapped:
+#ifdef TAPE_KERNEL_L0
+    /* The L0 dispatcher exposes only the linear arena, not guest mmap. */
+    jmp .Lrun_memory
+#else
     movl $1,%r8d
     cmpl $21,%r10d
     je .Lrun_mem_check_map
@@ -736,6 +740,7 @@ tape_run_x86_64:
     call hoststub_lnx_x86_64_map_access
     testq %rax,%rax
     jnz .Lrun_memory
+#endif
 .Lrun_mem_access:
     cmpl $31,%r10d
     je .Lrun_callm_target
@@ -1101,6 +1106,7 @@ tape_run_x86_64:
     movq 48(%rsp,%rax,8),%r9
     shrl $4,%r10d
     movq 48(%rsp,%r10,8),%rax
+#ifndef TAPE_KERNEL_L0
     cmpq $3,%rdi
     jne .Lrun_sys_call
     /* Linux tape uses MAP_SHARED/PRIVATE and MAP_ANONYMOUS. Do not
@@ -1111,10 +1117,13 @@ tape_run_x86_64:
     andl $3,%r8d
     shrl $3,%r10d
     orl %r10d,%r8d
+#endif
     jmp .Lrun_sys_call
 .Lrun_sys_short:
+#ifndef TAPE_KERNEL_L0
     cmpq $8,%rdi
     je .Lrun_fstat
+#endif
     xorl %eax,%eax
 .Lrun_sys_call:
     subq $16,%rsp
@@ -1124,6 +1133,7 @@ tape_run_x86_64:
 .Lrun_sys_result:
     movq %rax,48(%rsp)
     jmp .Lrun_next
+#ifndef TAPE_KERNEL_L0
 .Lrun_sys_einval:
     movq $-22,%rax
     jmp .Lrun_sys_result
@@ -1222,6 +1232,7 @@ tape_run_x86_64:
 .Lrun_fstat_done:
     addq $80,%rsp
     jmp .Lrun_sys_result
+#endif
 .Lrun_mem_builtin:
     movq 48(%rsp,%rcx,8),%rsi
     movq 48(%rsp,%rdx,8),%rdx
@@ -1569,10 +1580,14 @@ tape_run_x86_64:
     xorl %eax,%eax
     ret
 .Lmb_check_mapped:
+#ifdef TAPE_KERNEL_L0
+    jmp .Lmb_check_fail
+#else
     subq $8,%rsp
     call hoststub_lnx_x86_64_map_access
     addq $8,%rsp
     ret
+#endif
 .Lmb_check_fail:
     movq $-14,%rax
     ret
@@ -1695,4 +1710,14 @@ tape_run_x86_64:
     .byte 0x13,0x16,0x01,0x02,0x00
     .fill 14,1,0x03
     .fill 10,1,0x02
+#ifdef TAPE_KERNEL_L0
+/* UNIKERN1 envelope. Tape VM v1 receives its sole host dispatcher in args[8];
+   the envelope's service slot is reserved and remains zero. */
+.globl _kernel_entry
+.set _kernel_entry,tape_run_x86_64
+.data
+.balign 8
+.globl _kernel_service
+_kernel_service: .quad 0
+#endif
 .section .note.GNU-stack,"",@progbits
