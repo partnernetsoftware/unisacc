@@ -49,40 +49,248 @@ static int has_line(const char *o, const char *a, const char *b) {   /* a line h
 }
 
 int main(int argc, char **argv) {
-    char root[1024], fx[200], c[3000], before[2000]; const char *s, *add; int rc;
-    if (argc != 2) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc\n"); return 2; }
+    char root[1024], fx[200], archive[240], c[3000], before[2000]; const char *s, *add; int rc;
+    if (argc < 2 || argc > 3) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive|derive-unavailable|archive|archive-trunc|deliver|deliver-blocked|deliver-stale|deliver-index [NATIVE_DEVSVC]\n"); return 2; }
     s = argv[1];
+    int unavailable = !strcmp(s, "derive-unavailable");
+    int stale_only = !strcmp(s, "deliver-stale"), blocked = !strcmp(s, "deliver-blocked");
+    int index_only = !strcmp(s, "deliver-index"), thin = stale_only || index_only;
+    int deliver = !strcmp(s, "deliver") || thin || blocked;
+    if (deliver != (argc == 3) || (deliver && argv[2][0] != '/')) return 2;
     if (!strcmp(s, "pass")) add = "/* zz */";
     else if (!strcmp(s, "trunc")) add = "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }";
+    else if (!strcmp(s, "derive") || unavailable) add = "/* derive fixture */";
+    else if (!strcmp(s, "archive") || !strcmp(s, "archive-trunc") || deliver) add = "/* original checkout */";
     else { fprintf(stderr, "unknown scenario %s\n", s); return 2; }
     if (!getcwd(root, sizeof root)) return 2;
+    const char *git_env[] = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", 0};
+    for (int i = 0; git_env[i]; i++) if (sy_unsetenv(git_env[i])) return 2;
+    char source_head[80];
+    if (run("git rev-parse --verify HEAD", root) || strlen(out) >= sizeof source_head) return 2;
+    F(source_head, sizeof source_head, "%s", out);
     F(fx, sizeof fx, "/tmp/pcpre-fx-%s", s);
+    int archive_mode = !strcmp(s, "archive") || !strcmp(s, "archive-trunc");
+    F(archive, sizeof archive, "%s-tree", fx);
     {   char lkp[240]; int lfd, li;
         F(lkp, sizeof lkp, "%s.lock", fx);
         lfd = sy_open(lkp, 2 | 64, 0600);
         if (lfd >= 0) for (li = 0; li < 600; li++) { if (sy_lockf(lfd, 1, 0) == 0) break; sy_sleep_ms(100); }
     }
-    F(c, sizeof c, "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; rm -rf %s && mkdir -p %s && git -C %s archive HEAD | tar -x -C %s"
+    if (thin) {
+        F(c, sizeof c,
+          "set -eu; rm -rf '%s'; mkdir -p '%s/tools'; cp '%s/tools/devsvc-repo.tsv' '%s/tools/'; cd '%s'; "
+          "export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
+          "git init -q --initial-branch=main; git add tools/devsvc-repo.tsv; "
+          "git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base",
+          fx, fx, root, fx, fx);
+    } else {
+    F(c, sizeof c, "set -eu; rm -rf %s; mkdir -p %s; git -C %s archive HEAD | tar -x -C %s"
                    " && cp %s/tools/precommit.cx %s/tools/ratchets.cx %s/tools/ && cd %s && UNISACC_LAUNCHER=%s/unisacc.com sh tools/std-bootstrap.sh >/dev/null && ln -s %s/unisacc.com unisacc.com"
+                   " && export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\""
                    " && git init -q --initial-branch=main && git add -A && sh ./unisacc.com tools/tool-index.cx -- --tables"
                    " && git add build/table-index.tsv && git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm base"
                    " && printf '%%s\\n' '%s' >> tools/flowrun.cx",
       fx, fx, root, fx, root, root, fx, fx, root, root, add);
+    }
     if (ovf || run(c, 0) != 0) { ck(0, s, "fixture"); goto done; }
+    if (deliver) {
+        const char *wt = ".claude/worktrees/v99.0.1";
+        const char *selected = blocked ? "fixture-edit.h" : "fixture-edit.txt";
+        F(c, sizeof c,
+          "export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
+          "git config user.name pcp && git config user.email pcp@example.invalid && "
+          "printf 'old\\n' > fixture-delete && printf 'before\\n' > fixture-edit.txt && "
+          "printf 'before\\n' > fixture-edit.h && printf '\\nfixture-edit.h export-ignore\\n' >> .gitattributes && "
+          "git add fixture-delete fixture-edit.txt fixture-edit.h .gitattributes && git commit -qm base-files && "
+          "git worktree add -qb v99.0.1 '%s' HEAD && "
+          "ln -s '%s/unisacc.com' '%s/unisacc.com' && env -u GIT_DIR -u GIT_WORK_TREE git init --bare -q origin.git && "
+          "git remote add origin \"$PWD/origin.git\" && "
+          "printf 'tip-only\\n' > fixture-tip && git add fixture-tip && git commit -qm newer-tip && "
+          "git push -q origin HEAD:refs/heads/v99.0.1 && "
+          "env -u GIT_DIR -u GIT_WORK_TREE git -C '%s' status --porcelain >/dev/null && "
+          "printf '%%s\\n' '%s' >> '%s/%s' && "
+          "ln -s tools/flowrun.cx '%s/fixture-link' && rm '%s/fixture-delete' && "
+          "printf 'not delivered\\n' > '%s/fixture-foreign'",
+          wt, root, wt, wt, "selected", wt, selected, wt, wt, wt);
+        if (ovf || run(c, fx)) { ck(0, s, "fixture-origin-ahead"); goto done; }
+        char work[512], invoke[3000];
+        F(work, sizeof work, "%s/%s", fx, wt);
+        F(invoke, sizeof invoke, "DEVSVC_OWNER=cc '%s'", argv[2]);
+        const char *index_state = "git rev-parse HEAD && sha256sum \"$(git rev-parse --git-path index)\"";
+        if (ovf || run(index_state, work)) { ck(0, s, "index-before"); goto done; }
+        F(before, sizeof before, "%s", out);
+        if (index_only) {
+            F(c, sizeof c, "%s git add %s", invoke, selected);
+            ck(run(c, work) == 1 && strstr(out, "reason=version-shared-index"), s, "add-refused");
+            F(c, sizeof c, "DEVSVC_ALLOW_DANGEROUS=1 %s x --par 1 -- git add %s", invoke, selected);
+            ck(run(c, work) == 125 && strstr(out, "reason=version-shared-index"), s, "x-override-cannot-stage");
+            F(c, sizeof c, "%s git commit --cwd '%s' -m forbidden --whole %s", invoke, work, selected);
+            ck(run(c, fx) == 1 && strstr(out, "reason=version-shared-index"), s, "commit-refused");
+            ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+            goto done;
+        }
+        if (stale_only) {
+            if (run("printf 'tip-only\\n' > fixture-tip", work)) { ck(0, s, "stale-fixture"); goto done; }
+            F(c, sizeof c, "%s deliver --paths fixture-tip", invoke);
+            rc = run(c, work);
+            ck(rc == 1 && has_line(out, "reason=stale-path", "path=fixture-tip"), s, "stale-path-refused");
+            ck(!run("test -z \"$(git for-each-ref refs/deliver)\"", work), s, "stale-delivery-has-no-ref");
+            ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+            goto done;
+        }
+        F(c, sizeof c, "%s deliver --paths %s fixture-link fixture-delete --base origin/v99.0.1", invoke, selected);
+        rc = run(c, work);
+        if (blocked) {
+            ck(rc == 1 && has_line(out, "DELIVERY\trc=1", "precheck=blocked") &&
+               has_line(out, "private_preview_tree_differs_from_delivery", "verdict=BLOCKED"), s, "private-preview-blocks");
+            ck(!run("test -z \"$(git for-each-ref refs/deliver)\"", work), s, "blocked-delivery-has-no-ref");
+            ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+            goto done;
+        }
+        ck(rc == 0 && has_line(out, "DELIVERY\trc=0", "precheck=pass") &&
+           strstr(out, "PRECHECK_SUMMARY blocked=0 "), s, "preview-green-before-ref");
+        F(c, sizeof c,
+          "set -eu; set -- $(git for-each-ref --format='%%(objectname)' refs/deliver/v99.0.1/cc); [ \"$#\" = 1 ]; "
+          "[ \"$(git rev-parse \"$1^1\")\" = \"$(git rev-parse refs/remotes/origin/v99.0.1)\" ]; "
+          "[ \"$(git diff-tree --no-commit-id --name-only -r \"$1\")\" = \"$(printf 'fixture-delete\\nfixture-edit.txt\\nfixture-link\\n')\" ]; "
+          "[ \"$(git show \"$1:fixture-link\")\" = tools/flowrun.cx ]; "
+          "git ls-tree \"$1\" -- fixture-link | grep -q '^120000 blob '; "
+          "git show \"$1:fixture-edit.txt\" | grep -Fx selected; "
+          "git show -s --format=%%B \"$1\" | grep -Fx 'Precheck: blocked=0'");
+        ck(!ovf && !run(c, work), s, "only-selected-path-on-fetched-tip");
+        ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+        goto done;
+    }
+    if (archive_mode) {
+        const char *draft = !strcmp(s, "archive-trunc") ?
+            "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }" : "/* archive change */";
+        const char *original = !strcmp(s, "archive") ?
+            "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }" : "/* original clean */";
+        F(c, sizeof c, "rm -rf '%s' && mkdir '%s' && (git archive HEAD | tar -x -C '%s') && "
+                       "test ! -e '%s/.git' && ln -s '%s/unisacc.com' '%s/unisacc.com' && "
+                       "(cd '%s' && UNISACC_LAUNCHER='%s/unisacc.com' sh tools/std-bootstrap.sh >/dev/null) && "
+                       "printf '%%s\\n' '%s' >> '%s/tools/flowrun.cx' && printf '%%s\\n' '%s' >> tools/flowrun.cx",
+          archive, archive, archive, archive, root, archive, archive, root, draft, archive, original);
+        if (ovf || run(c, fx)) { ck(0, s, "archive-fixture"); goto done; }
+    }
+    if (unavailable) {
+        const char *setup = "set -eu; export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
+                            "printf '%s\\n' "
+                            "'int main(void) { fprintf(stderr, \"cx: fixture: missing module sys.fixture_net\\n\"); return 1; }' "
+                            "> tools/derive.cx; git add tools/derive.cx; "
+                            "git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm fixture-child; "
+                            "printf 'input\\tvalue\\n' > build/precheck-new.tsv";
+        if (run(setup, fx)) { ck(0, s, "fixture-child"); goto done; }
+    }
+    if (!strcmp(s, "derive")) {
+        int setup = run("printf '%s\\n' '# Precheck' '[Readme](README.md)' > precheck-doc.md && "
+                        "printf '%s\\n' '# precheck table' 'input\tvalue' > build/precheck-new.tsv", fx);
+        ck(setup == 0, s, "inputs");
+        if (setup) goto done;
+    }
+    if (!strcmp(s, "pass")) {
+        const char *touch = "printf '%s\\n' '/* precheck sample */' ";
+        F(c, sizeof c, "%s >> tools/check-devsvc-git.cx && %s >> tools/check-devsvc-pin-scope.cx && "
+          "%s >> tools/check-precommit-precheck.cx && %s >> tools/check-push-replay.cx", touch, touch, touch, touch);
+        if (ovf || run(c, fx)) { ck(0, s, "five-path-fixture"); goto done; }
+    }
     if (run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; git diff --cached --name-only; sha256sum .git/index", fx) != 0) { ck(0, s, "index-before"); goto done; }
     F(before, sizeof before, "%s", out);
-    rc = run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck tools/flowrun.cx", fx);
+    if (archive_mode) {
+        if (!strcmp(s, "archive")) {
+            F(c, sizeof c,
+              "UNISACC_DEVSVC_DIR=/dev/null/no-instance exec sh '%s/unisacc.com' '%s/tools/devsvc.cx' -- precheck --root '%s' --files tools/flowrun.cx",
+              root, root, archive);
+        } else {
+            F(c, sizeof c,
+              "cd '%s' && GIT_DIR='%s/.git' UNISACC_DEVSVC_DIR=/dev/null/no-instance exec sh '%s/unisacc.com' '%s/tools/devsvc.cx' -- precheck --root . --files tools/flowrun.cx",
+              archive, fx, root, root);
+        }
+        if (ovf) return 2;
+        rc = run(c, fx);
+        if (!strcmp(s, "archive"))
+            ck(rc == 0 && strstr(out, "PRECHECK_SUMMARY blocked=0 ") &&
+               has_line(out, "PRECHECK gate=ratchets", "verdict=PASS"), s, "archive-not-live-tree");
+        else
+            ck(rc == 1 && has_line(out, "verdict=BLOCKED", "cxtrunc") &&
+               strstr(out, "PRECHECK_SUMMARY blocked="), s, "archive-ratchet-still-blocks");
+        F(c, sizeof c, "test ! -e '%s/.git' && git diff --cached --name-only && sha256sum .git/index", archive);
+        ck(!ovf && !run(c, fx) && !strcmp(before, out), s, "source-index-and-archive-metadata-untouched");
+        goto done;
+    }
+    if (unavailable) {
+        rc = run("exec sh ./unisacc.com tools/precommit.cx -- --precheck build/precheck-new.tsv", fx);
+        ck(rc == 1 && has_line(out, "PRECHECK gate=derive verdict=BLOCKED", "rc=1") &&
+           !strstr(out, "PRECHECK_SUMMARY blocked=0 "), s, "unavailable-is-not-pass");
+        ck(has_line(out, "DERIVE_GATE_UNAVAILABLE", "rc=1") &&
+           strstr(out, "cx: fixture: missing module sys.fixture_net"), s, "unavailable-keeps-child-diagnostic");
+        ck(!run("git diff --cached --name-only; sha256sum .git/index", fx) && !strcmp(before, out), s, "index-unchanged");
+        goto done;
+    }
+    rc = run(!strcmp(s, "derive")
+             ? "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck precheck-doc.md build/precheck-new.tsv"
+             : !strcmp(s, "pass")
+               ? "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck tools/flowrun.cx tools/check-devsvc-git.cx tools/check-devsvc-pin-scope.cx tools/check-precommit-precheck.cx tools/check-push-replay.cx"
+               : "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck tools/flowrun.cx", fx);
     if (!strcmp(s, "pass")) {
         ck(rc == 0 && strstr(out, "PRECHECK_SUMMARY blocked=0 ") != 0, s, "summary-blocked-0");
-        ck(strstr(out, "verdict=BLOCKED") == 0 && strstr(out, "PRECHECK gate=ratchets verdict=PASS") != 0, s, "all-pass");
+        ck(!strstr(out, "verdict=BLOCKED") && has_line(out, "PRECHECK gate=ratchets verdict=PASS", "rc=0"), s, "all-pass");
+        const char *lp = strstr(out, "PRECHECK_LOG path=");
+        char raw[600];
+        if (lp) lp += 18;
+        const char *le = lp ? strchr(lp, '\n') : 0;
+        int have_raw = lp && le && le - lp < sizeof raw && !mm_copy(raw, sizeof raw, lp, le - lp);
+        if (have_raw) raw[le - lp] = 0;
+        ck(have_raw && sy_is_reg(raw) == 1, s, "green-raw-log-retained");
+        ck(strstr(out, "PRECHECK_RATCHET\tcxtrunc\tscope=paths\n") != 0 &&
+           strstr(out, "PRECHECK_RATCHET\tverwriter\tscope=global\n") != 0, s, "local-and-global-scopes");
+        ck(strstr(out, "PRECHECK_PHASE\tname=precommit-startup\tms=") &&
+           strstr(out, "PRECHECK_PHASE\tname=private-index\tms=") &&
+           strstr(out, "PRECHECK_PHASE\tname=staged-snapshot\tms=") &&
+           strstr(out, "PRECHECK_PHASE\tname=staged-paths\tms=") &&
+           strstr(out, "PRECHECK_PHASE\tname=unattributed\tms="), s, "startup-and-snapshot-attributed");
+        fputs(out, stdout);
+    } else if (!strcmp(s, "derive")) {
+        ck(rc == 1 && has_line(out, "PRECHECK gate=derive", "verdict=BLOCKED"), s, "derive-blocked");
+        ck(strstr(out, "PRECHECK_FIX\tderive\tsh ./unisacc.com tools/derive.cx -- --write --only doc-links\n") != 0,
+           s, "doc-links-same-as-commit");
+        ck(strstr(out, "PRECHECK_FIX\tderive\tsh ./unisacc.com tools/derive.cx -- --write --only table-index\n") != 0,
+           s, "new-table-requires-index");
     } else {
         ck(rc == 1 && has_line(out, "verdict=BLOCKED", "cxtrunc"), s, "cxtrunc-blocked");
+        ck(strstr(out, "PRECHECK_RATCHET\tcxtrunc\tscope=paths\n") != 0, s, "scoped-cxtrunc-still-blocks");
+        ck(strstr(out, "PRECHECK_FIX\tratchets\tcat -- '") != 0, s, "ratchet-log-command");
         ck(strstr(out, "PRECHECK_SUMMARY blocked=0 ") == 0 && strstr(out, "PRECHECK_SUMMARY blocked=") != 0, s, "summary-blocked");
     }
     ck(strstr(out, "total_ms=") != 0 && strstr(out, "slowest=") != 0, s, "summary-fields");
+    if (!strcmp(s, "pass")) {
+        char run_dir[512];
+        const char *begin = "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; CLAUDE_JOB_DIR=\"$PWD\" "
+                            "sh ./unisacc.com tools/precommit.cx -- --precheck --stage begin tools/flowrun.cx";
+        rc = run(begin, fx);
+        const char *p = strstr(out, "PRECHECK_RUN "), *end = p ? strchr(p, '\n') : 0;
+        if (p) p += 13;
+        int valid = rc == 0 && end && end > p && end - p < sizeof run_dir &&
+                    !mm_copy(run_dir, sizeof run_dir, p, end - p);
+        ck(valid && !strstr(out, "PRECHECK_SUMMARY blocked=0 "), s, "stage-is-not-a-delivery-verdict");
+        if (valid) {
+            run_dir[end - p] = 0;
+            F(c, sizeof c, "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; "
+              "sh ./unisacc.com tools/precommit.cx -- --precheck --stage summary --run '%s' tools/flowrun.cx", run_dir);
+            ck(!ovf && run(c, fx) == 1 && has_line(out, "gate=genall", "reason=receipt-missing-or-mismatched") &&
+               !strstr(out, "PRECHECK_SUMMARY blocked=0 "), s, "summary-requires-receipts");
+            F(c, sizeof c, "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; "
+              "sh ./unisacc.com tools/precommit.cx -- --precheck --stage ratchets --run '%s' tools/check-devsvc-git.cx", run_dir);
+            ck(!ovf && run(c, fx) == 1 && has_line(out, "gate=ratchets", "reason=run-identity-mismatch") &&
+               !strstr(out, "PRECHECK_STAGE\t"), s, "receipt-bound-to-selected-tree");
+            ck(!sy_remove_all(run_dir), s, "stage-fixture-cleanup");
+        }
+    }
     if (run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; git diff --cached --name-only; sha256sum .git/index", fx) != 0) { ck(0, s, "index-after"); goto done; }
     ck(!strcmp(before, out), s, "index-unchanged");
 done:
+    ck(!run("git rev-parse --verify HEAD", root) && !strcmp(source_head, out), s, "source-head-unchanged");
     printf("CHECK_PRECOMMIT_PRECHECK\tfailed=%d\n", nfail);
     return nfail ? 1 : 0;
 }

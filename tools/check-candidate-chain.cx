@@ -618,8 +618,8 @@ int main(int argc, char **argv) {
                 free(w);
             }
         }
-        /* A stub attempt killed at its bound leaves DEST and DEST.control; whole-front refuses to
-           run over them. The step must scrub the unfinished DEST, run once, and reuse it after. */
+        /* Incomplete replay is scrubbed, a bad new digest blocks final, and
+           a completed replay need not be repeated when only final failed. */
         {
             char wroot[4600], wout[4600], wdest[4600], wctl[4600], wtrace[4600], wpath[4700], script[1500], gcmd[14000];
             if (cx_fmt(wroot, sizeof wroot, "%s/wfs-root", td) || cx_fmt(wout, sizeof wout, "%s/wfs-out", td) || cx_fmt(wdest, sizeof wdest, "%s/x-stub", wout) ||
@@ -627,19 +627,41 @@ int main(int argc, char **argv) {
                 sy_mkdir(wroot, 0755) || sy_mkdir(wout, 0755) || sy_mkdir(wdest, 0755) || sy_mkdir(wctl, 0755)) return 2;
             if (cx_fmt(wpath, sizeof wpath, "%s/replay.phase", wdest) || cx_write(wpath, "partial\n", 8)) return 2;
             if (cx_fmt(script, sizeof script,
-                    "#!/bin/sh\nif [ -e \"$7\" ] || [ -e \"$7.control\" ]; then echo 'whole-front: REFUSE exclusive phase/control required' >&2; exit 2; fi\n"
-                    "mkdir \"$7\" \"$7.control\" || exit 3\nprintf 'stub\\n' > \"$7/stub.c\"\nprintf '%%s\\n' \"$3\" >> '%s'\n", wtrace) ||
+                    "#!/bin/sh\nset -eu\nprintf '%%s\\n' \"$3\" >> '%s'\n"
+                    "case \"$3\" in\n"
+                    "stub-replay)\n"
+                    "if [ -e \"$7\" ] || [ -e \"$7.control\" ]; then echo 'whole-front: REFUSE exclusive phase/control required' >&2; exit 2; fi\n"
+                    "mkdir \"$7\" \"$7.control\"; printf replay > \"$7/replay.phase\"\n"
+                    "if [ \"${WF_TEST_SHA:-ok}\" = bad ]; then printf '%%064d\\n' 0 > \"$7/replay.phase.sha256\";\n"
+                    "else sha256sum \"$7/replay.phase\" | cut -d' ' -f1 > \"$7/replay.phase.sha256\"; fi;;\n"
+                    "stub-final) [ \"${WF_TEST_FINAL:-ok}\" != bad ] || exit 7; printf 'stub\\n' > \"$7/stub.c\";;\n"
+                    "*) exit 9;; esac\n", wtrace) ||
                 cx_fmt(wpath, sizeof wpath, "%s/unisacc.com", wroot) || cx_write(wpath, script, strlen(script))) return 2;
             if (cx_fmt(gcmd, sizeof gcmd, "'%s' --wf-stub-fixture '%s' '%s' '%s/wfs-prep' osx/x86_64 '%s/wfs-merged' '%s' gen1-fixture-stub 2>&1",
                        candidate, wroot, wout, td, td, wdest)) return 2;
-            int grc = sh(gcmd, out, sizeof out);
-            size_t wn = 0; char *w = cx_read(wtrace, &wn);
-            if (cx_fmt(wpath, sizeof wpath, "%s/replay.phase", wdest)) return 2;
-            ck(grc == 0 && has(out, "CLEANUP\t") && !has(out, "REFUSE exclusive") && w && wn == 5 && !memcmp(w, "stub\n", 5) && sy_exists(wpath) == 0, "killed-stub-residue-scrubbed-before-retry");
-            free(w);
+            char modecmd[14400];
+            if (cx_fmt(modecmd, sizeof modecmd, "WF_TEST_SHA=bad %s", gcmd)) return 2;
+            int grc = sh(modecmd, out, sizeof out);
+            ck(grc == 2 && has(out, "CLEANUP\t") && !has(out, "REFUSE exclusive") &&
+                has(out, "stub-replay sha verify") && !has(out, "PHASE_HEADROOM\twhole-front/stub-final"),
+                "killed-stub-residue-scrubbed-and-bad-replay-sha-refused");
+            if (cx_fmt(modecmd, sizeof modecmd, "WF_TEST_FINAL=bad %s", gcmd)) return 2;
+            grc = sh(modecmd, out, sizeof out);
+            ck(grc == 2 && has(out, "RECEIPT\tgen1-fixture-stub-replay\twall_ms=") &&
+                has(out, "PHASE_HEADROOM\twhole-front/stub-replay\twall_ms=") &&
+                has(out, "PHASE_HEADROOM\twhole-front/stub-final\twall_ms=") &&
+                has(out, "\tbound_ms=45000\tnear_bound=0") &&
+                !has(out, "RECEIPT\tgen1-fixture-stub\t"), "stub-receipt-reports-child-bound");
             grc = sh(gcmd, out, sizeof out);
-            w = cx_read(wtrace, &wn);
-            ck(grc == 0 && has(out, "RESUME\tgen1-fixture-stub") && !has(out, "CLEANUP\t") && w && wn == 5, "finished-stub-reused-not-scrubbed");
+            ck(grc == 0 && has(out, "RESUME\tgen1-fixture-stub-replay\n") &&
+                !has(out, "PHASE_HEADROOM\twhole-front/stub-replay\t") &&
+                has(out, "RECEIPT\tgen1-fixture-stub\twall_ms="), "stub-final-retry-does-not-repeat-replay");
+            grc = sh(gcmd, out, sizeof out);
+            const char *expected = "stub-replay\nstub-replay\nstub-final\nstub-final\n";
+            size_t wn = 0; char *w = cx_read(wtrace, &wn);
+            ck(grc == 0 && has(out, "RESUME\tgen1-fixture-stub\n") && !has(out, "CLEANUP\t") &&
+                w && wn == strlen(expected) && !memcmp(w, expected, wn), "finished-stub-reused-not-scrubbed");
+            ck(grc == 0 && !has(out, "PHASE_HEADROOM"), "stub-resume-does-not-report-unrun-child");
             free(w);
         }
         /* A whole-front timeout must propagate rc 124 (so chain-run treats it as retryable and
@@ -653,16 +675,18 @@ int main(int argc, char **argv) {
             if (cx_fmt(gcmd, sizeof gcmd, "UNISACC_CHAIN_PHASE_BOUND_S=1 '%s' --wf-stub-fixture '%s' '%s' '%s/wfto-prep' osx/arm64 '%s/wfto-merged' '%s' gen1-timeout-stub 2>&1",
                        candidate, troot, tout, td, td, tdest)) return 2;
             int trc = sh(gcmd, out, sizeof out);
-            ck(trc == 124 && has(out, "timeout after 1 s (process group killed)") && has(out, "candidate-chain: gen1-timeout-stub:"), "whole-front-timeout-yields-124");
+            if (trc != 124 || !has(out, "timeout after 1 s (process group killed)"))
+                sy_eprintf("stub-replay timeout fixture: rc=%d\n%s", trc, out);
+            ck(trc == 124 && has(out, "timeout after 1 s (process group killed)") && has(out, "candidate-chain: gen1-timeout-stub-replay:"), "whole-front-timeout-yields-124");
             {   /* Inner pr_run residue on timeout must map to rc 2 (never 124). */
                 char rcmd[14000];
                 if (cx_fmt(rcmd, sizeof rcmd, "UNISACC_NP_FAULT=residue %s", gcmd)) return 2;
                 int res_rc = sh(rcmd, out, sizeof out);
-                ck(res_rc == 2 && has(out, "(injected survived)") && has(out, "candidate-chain: gen1-timeout-stub:"), "whole-front-inner-residue-yields-2");
+                ck(res_rc == 2 && has(out, "(injected survived)") && has(out, "candidate-chain: gen1-timeout-stub-replay:"), "whole-front-inner-residue-yields-2");
             }
             if (cx_write(tpath, "#!/bin/sh\necho 'whole-front: REFUSE synthetic bad input' >&2\nexit 2\n", 68)) return 2;
             int rrc = sh(gcmd, out, sizeof out);
-            ck(rrc == 2 && has(out, "whole-front: REFUSE synthetic bad input") && has(out, "candidate-chain: gen1-timeout-stub:"), "whole-front-refusal-yields-2");
+            ck(rrc == 2 && has(out, "whole-front: REFUSE synthetic bad input") && has(out, "candidate-chain: gen1-timeout-stub-replay:"), "whole-front-refusal-yields-2");
             {   /* Non-whole-front path (gen1-entry-fixture bound_ctor_eb) timeout -> 124, inner residue -> 2. */
                 char gs[4600], gt[4700], gb[4700], gc[4600], go[4600], ncmd[14000];
                 if (cx_fmt(gs, sizeof gs, "%s/wfto-snap", td) || cx_fmt(gt, sizeof gt, "%s/tools", gs) ||
@@ -1470,9 +1494,16 @@ int main(int argc, char **argv) {
     }
     {   /* 起链前置拒绝三类已踩错误:src 工作树 HEAD != --rev;无 ident helper;pack 缺 cache-manager */
         char td[500], cmd[3000], o[3000];
+        char source_head[80], after_head[80];
+        if (sh("git rev-parse --verify HEAD", source_head, sizeof source_head)) { ck(0, "source-head"); return 1; }
         const char *rev = "0123456789abcdef0123456789abcdef01234567";
         if (cx_fmt(td, sizeof td, "%s/cc-gate-XXXXXX", sy_tmpdir()) || !mkdtemp(td)) { ck(0, "gate-tmp"); return 1; }
-        if (cx_fmt(cmd, sizeof cmd, "mkdir '%s/src' '%s/o' && git -C '%s/src' init -q && git -C '%s/src' -c user.name=t -c user.email=t@t commit -q --allow-empty -m x", td, td, td, td) || sh(cmd, 0, 0)) { ck(0, "gate-fixture"); return 1; }
+        if (cx_fmt(cmd, sizeof cmd,
+                   "set -eu; mkdir '%s/src' '%s/o'; cd '%s/src'; "
+                   "unset GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; "
+                   "export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
+                   "git init -q; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x", td, td, td) ||
+            sh(cmd, 0, 0)) { ck(0, "gate-fixture"); return 1; }
         if (cx_fmt(cmd, sizeof cmd, "UNISACC_IDENT_HELPER=/bin/true '%s' --rev %s --out '%s/o' --cache-manager-osx /a /b 2>&1", native_tool, rev, td)) return 2;
         ck(sh(cmd, o, sizeof o) == 2 && has(o, "REFUSE private src worktree HEAD != --rev"), "gate-src-head-mismatch-refused-rc2");
         if (cx_fmt(cmd, sizeof cmd, "rm -rf '%s/src/.git'; UNISACC_IDENT_HELPER=/bin/true '%s' --rev %s --out '%s/o' --cache-manager-osx /a /b 2>&1", td, native_tool, rev, td)) return 2;
@@ -1487,6 +1518,8 @@ int main(int argc, char **argv) {
         if (cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/o/cache-manager' && printf 'DONE\\tcache-manager\\twall_ms=1\\tsha=-\\n' > '%s/o/checkpoint.tsv' && printf 'x' > '%s/o/cache-manager/x64' && printf 'a' > '%s/o/cache-manager/arm64' && UNISACC_IDENT_HELPER=/bin/true '%s' --rev %s --out '%s/o' --resume --until pack 2>&1", td, td, td, td, native_tool, rev, td)) return 2;
         (void)sh(cmd, o, sizeof o);
         ck(!has(o, "REFUSE pack needs --cache-manager-osx"), "gate-pack-resume-with-cm-done-passes-start-gate");
+        ck(!sh("git rev-parse --verify HEAD", after_head, sizeof after_head) &&
+           tx_eqz(source_head, after_head), "gate-fixture-preserves-source-head");
         cx_rmtree(td);
     }
     {   /* in-chain osx cache-manager: phase table order and the explicit-override / in-chain-default wiring */
@@ -1562,6 +1595,13 @@ int main(int argc, char **argv) {
       if (cx_fmt(cmd, sizeof cmd, "UNISACC_IDENT_HELPER=x '%s' %s", native_tool, pre)) { ck(0, "fmt"); return 1; }
       sh(cmd, out, sizeof out);
       ck(!has(out, "REFUSE chain-env"), "chain-env-helper-only-passes"); }
+    { char cmd[5000];
+      if (cx_fmt(cmd, sizeof cmd, "'%s' --headroom-fixture", native_tool)) return 2;
+      ck(sh(cmd, out, sizeof out) == 0 &&
+         has(out, "RECEIPT\tbelow\twall_ms=35999\tbound_ms=45000\tnear_bound=0\n") &&
+         has(out, "RECEIPT\tat\twall_ms=36000\tbound_ms=45000\tnear_bound=1\n"),
+         "headroom-threshold-inclusive-at-80-percent");
+    }
     /* whole-front timeout propagates rc 124; whole-front refusal exits rc 2. */
     { char troot[4600], tout[4600], tdest[4600], tpath[4700], gcmd[14000];
       const char *base_td = argc > 1 ? argv[1] : sy_tmpdir();
@@ -1573,14 +1613,17 @@ int main(int argc, char **argv) {
       if (cx_fmt(gcmd, sizeof gcmd, "UNISACC_CHAIN_PHASE_BOUND_S=1 '%s' --wf-stub-fixture '%s' '%s' '%s/wfto-prep' osx/arm64 '%s/wfto-merged' '%s' gen1-timeout-stub 2>&1",
                  native_tool, troot, tout, base_td, base_td, tdest)) { ck(0, "fmt"); return 1; }
       int trc = sh(gcmd, out, sizeof out);
-      ck(trc == 124 && has(out, "timeout after 1 s (process group killed)") && has(out, "candidate-chain: gen1-timeout-stub:"), "core-whole-front-timeout-yields-124");
+      ck(trc == 124 && has(out, "timeout after 1 s (process group killed)") && has(out, "candidate-chain: gen1-timeout-stub-replay:"), "core-whole-front-timeout-yields-124");
+      ck(trc == 124 && has(out, "PHASE_HEADROOM\twhole-front/stub-replay\twall_ms=") &&
+         has(out, "\tbound_ms=1000\tnear_bound=1") &&
+         !has(out, "RECEIPT\tgen1-timeout-stub-replay\t"), "stub-timeout-reports-clipped-bound-without-done");
       { char rcmd[14000];
         if (cx_fmt(rcmd, sizeof rcmd, "UNISACC_NP_FAULT=residue %s", gcmd)) { ck(0, "fmt"); return 1; }
         int res_rc = sh(rcmd, out, sizeof out);
-        ck(res_rc == 2 && has(out, "(injected survived)") && has(out, "candidate-chain: gen1-timeout-stub:"), "core-whole-front-inner-residue-yields-2"); }
+        ck(res_rc == 2 && has(out, "(injected survived)") && has(out, "candidate-chain: gen1-timeout-stub-replay:"), "core-whole-front-inner-residue-yields-2"); }
       if (cx_write(tpath, "#!/bin/sh\necho 'whole-front: REFUSE synthetic bad input' >&2\nexit 2\n", 68)) { ck(0, "wfref-write"); return 1; }
       int rrc = sh(gcmd, out, sizeof out);
-      ck(rrc == 2 && has(out, "whole-front: REFUSE synthetic bad input") && has(out, "candidate-chain: gen1-timeout-stub:"), "core-whole-front-refusal-yields-2");
+      ck(rrc == 2 && has(out, "whole-front: REFUSE synthetic bad input") && has(out, "candidate-chain: gen1-timeout-stub-replay:"), "core-whole-front-refusal-yields-2");
       { char gs[4600], gt[4700], gb[4700], gc[4600], go[4600], ncmd[14000];
         if (cx_fmt(gs, sizeof gs, "%s/core-wfto-snap", base_td) || cx_fmt(gt, sizeof gt, "%s/tools", gs) ||
             cx_fmt(gb, sizeof gb, "%s/bound", gt) || cx_fmt(gc, sizeof gc, "%s/core-wfto-ctor", base_td) ||

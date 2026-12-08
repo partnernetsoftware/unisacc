@@ -5,6 +5,7 @@
  *
  *   sh ./unisacc.com tools/check-tlib-frozen.cx [-- ROOT OUT]
  *   cx tools/check-tlib-frozen.cx -- --fast ROOT PKG...
+ *   cx tools/check-tlib-frozen.cx -- --fast-report ROOT PKG...  (hash drift is advisory; read errors still fail)
  *
  * (1) real: ROOT's versioned packages equal their recorded content sha (none set yet is reported, not an error);
  * (2) fixture: --bump adopts (sets the sha, same version), the gate passes; a one-byte edit makes the gate
@@ -68,14 +69,14 @@ static int frozen_of(const char *out, const char *pkg, char hex[65]) {
    names of failing packages are printed as "FROZEN<TAB>PKG<TAB>MISMATCH". */
 /* Fast content-sha calculation (same as layer-api content_sha) without spawning layer-api. */
 static int fast_sha(const char *r, const char *name, char hex[65]) {
-    static char ord[TP_MAXU + TP_MAXX];
+    unsigned int ord[TP_MAXU + TP_MAXX];
     TpPkg pk;
     char why[512], fh[65], line[4800], p[4400];
     TpBuf b = {0, 0, 0, 0};
     int i, j, n, t;
     if (tp_load(r, name, &pk, why, sizeof why)) return 2;
     n = pk.nunit + pk.nexcl;
-    for (i = 0; i < n; i++) ord[i] = (char)i;
+    for (i = 0; i < n; i++) ord[i] = i;
     for (i = 1; i < n; i++) {
         t = ord[i];
         for (j = i - 1; j >= 0; j--) {
@@ -85,7 +86,7 @@ static int fast_sha(const char *r, const char *name, char hex[65]) {
             if (ka < kc || (ka == kc && tx_cmp(a, tx_len(a, TX_ZCAP), c, tx_len(c, TX_ZCAP)) <= 0)) break;
             ord[j + 1] = ord[j];
         }
-        ord[j + 1] = (char)t;
+        ord[j + 1] = t;
     }
     for (i = 0; i < n; i++) {
         int isu = ord[i] < pk.nunit;
@@ -106,11 +107,11 @@ static int fast_sha(const char *r, const char *name, char hex[65]) {
 
 /* Fast mode (--fast ROOT PKG...): check only the named packages in ROOT. Prints
    FROZEN<TAB>PKG<TAB>MISMATCH<TAB>source changed without `layer-api --bump PKG` on mismatch. */
-static int fast_gate(const char *r, int npkg, char **pkgs) {
+static int fast_gate(const char *r, int npkg, char **pkgs, int report_only) {
     char path[4400], *t;
     size_t tn = 0;
     long i = 0, e, o, l;
-    int nbad = 0, k;
+    int nbad = 0, errors = 0, k;
     if (cx_fmt(path, sizeof path, "%s/build/tlib-packages.tsv", r)) return 1;
     t = cx_read(path, &tn);
     if (!t) { sy_printf("FROZEN\t-\tunreadable-table\n"); return 1; }
@@ -127,8 +128,11 @@ static int fast_gate(const char *r, int npkg, char **pkgs) {
                 char name[64], want[65], have[65];
                 if (tx_copy(name, sizeof name, t + i + o, l) || l9 != 64 || tx_copy(want, sizeof want, t + i + o9, 64)) {
                     sy_printf("FROZEN\t%.*s\tbad-field\n", (int)l, t + i + o);
-                    nbad++;
-                } else if (fast_sha(r, name, have) || !tx_eqz(have, want)) {
+                    errors++;
+                } else if (fast_sha(r, name, have)) {
+                    sy_printf("FROZEN\t%s\tunreadable-input\n", name);
+                    errors++;
+                } else if (!tx_eqz(have, want)) {
                     sy_printf("FROZEN\t%s\tMISMATCH\tsource changed without `layer-api --bump %s`\n", name, name);
                     nbad++;
                 }
@@ -137,8 +141,8 @@ static int fast_gate(const char *r, int npkg, char **pkgs) {
         i = e + 1;
     }
     mm_free(t);
-    sy_printf("TLIB_FAST\tpkgs=%d\tbad=%d\n", npkg, nbad);   /* completion marker: tools/precommit.cx requires it */
-    return nbad ? 1 : 0;
+    sy_printf("TLIB_FAST\tpkgs=%d\tbad=%d\terrors=%d\n", npkg, nbad, errors);
+    return errors ? 2 : nbad && !report_only ? 1 : 0;
 }
 
 static int gate(const char *r, int *versioned, char *bad, long badcap) {
@@ -243,9 +247,9 @@ int main(int argc, char **argv) {
     char sha0[65];
     int rc, prep = 0, nv, nb;
 
-    if (argc >= 3 && tx_eqz(argv[1], "--fast")) {
+    if (argc >= 3 && (tx_eqz(argv[1], "--fast") || tx_eqz(argv[1], "--fast-report"))) {
         if (sy_realpath(argv[2][0] ? argv[2] : ".", root, sizeof root) < 0) return 2;
-        return fast_gate(root, argc - 3, argv + 3);
+        return fast_gate(root, argc - 3, argv + 3, tx_eqz(argv[1], "--fast-report"));
     }
     if (argc >= 3 && tx_eqz(argv[1], "--precommit")) {
         pc_bin = argv[2];
@@ -306,7 +310,8 @@ int main(int argc, char **argv) {
     ck(!prep && nb == 1 && tx_eqz(badn, "fx.a"), "one-byte-edit-fails-naming-package");
     {
         char *p1[] = {"fx.a"};
-        ck(fast_gate(fx, 1, p1) == 1, "fast-mode-detects-mismatch");
+        ck(fast_gate(fx, 1, p1, 0) == 1, "fast-mode-detects-mismatch");
+        ck(fast_gate(fx, 1, p1, 1) == 0, "fast-report-mode-allows-measured-mismatch");
     }
     {
         char gd[4500], idx[4500], pc[4500], fa[4500], tb[4500], *po = 0;
@@ -347,7 +352,13 @@ int main(int argc, char **argv) {
     ck(nb == 0, "gate-passes-after-bump");
     {
         char *p1[] = {"fx.a"};
-        ck(fast_gate(fx, 1, p1) == 0, "fast-mode-passes-after-bump");
+        ck(fast_gate(fx, 1, p1, 0) == 0 && fast_gate(fx, 1, p1, 1) == 0, "fast-modes-pass-after-bump");
+        char missing[4400];
+        if (!cx_fmt(missing, sizeof missing, "%s/fa/one.cx", fx)) {
+            ck(sy_unlink(missing) == 0 && fast_gate(fx, 1, p1, 1) == 2 &&
+               put("fa/one.cx", "#pragma unisa module one\nint fa_one(int x) { return x + 2; }\n") == 0,
+               "fast-report-mode-refuses-unreadable-unit");
+        } else ck(0, "fast-report-mode-refuses-unreadable-unit");
     }
     {
         char gd[4500], idx[4500], pc[4500], fa[4500], tb[4500], *po = 0;

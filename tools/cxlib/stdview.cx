@@ -10,7 +10,7 @@
  *   sv_materialize_from(host_repo, launcher, target_root, why, wcap)
  *     Materializes target_root's own build/ext-package-pins.tsv using --copy, after verifying that
  *     host_repo/tools/std-materialize.cx is present, host_repo/cx/sys/fs.cx is materialized, and
- *     tools/std-materialize.cx has no uncommitted edits in host_repo.
+ *     tools/std-materialize.cx matches HEAD, or the committed main side of an in-progress merge.
  *
  *   sv_materialize(root, why, wcap)
  *     Shorthand using the current checkout (or root) as host_repo and <host_repo>/unisacc.com as launcher.
@@ -22,6 +22,38 @@
 static int sv_set_why(char *why, long wcap, const char *msg) {
     if (why && wcap > 0) (void)cx_fmt(why, (int)wcap, "%s", msg ? msg : "error");
     return 2;
+}
+
+static int sv_git_ok(const char *repo, char **av) {
+    np_result r = {0};
+    char why[128];
+    int ok = !np_run(av, repo, 0, 10, &r, why, sizeof why) && !r.rc && !r.residue;
+    np_free(&r);
+    return ok;
+}
+
+/* A merge may bring in a newer trusted tool. Require a commit already on
+ * origin/main and independently check the staged and on-disk copies. */
+static int sv_merge_tool_clean(const char *repo) {
+    char *main_parent[] = {"git", "merge-base", "--is-ancestor", "MERGE_HEAD", "refs/remotes/origin/main", 0};
+    char *index[] = {"git", "diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv",
+                     "MERGE_HEAD", "--", "tools/std-materialize.cx", 0};
+    char *disk[] = {"git", "diff", "--quiet", "--no-ext-diff", "--no-textconv",
+                    "--", "tools/std-materialize.cx", 0};
+    char *parent_blob[] = {"git", "rev-parse", "--verify", "MERGE_HEAD:tools/std-materialize.cx", 0};
+    char *disk_blob[] = {"git", "hash-object", "--no-filters", "--", "tools/std-materialize.cx", 0};
+    char why[128], path[4400];
+    sy_stat_t st;
+    np_result a = {0}, b = {0};
+    if (cx_fmt(path, sizeof path, "%s/tools/std-materialize.cx", repo) || sy_lstat(path, &st) ||
+        st.kind != 'f' || !sv_git_ok(repo, main_parent) || !sv_git_ok(repo, index) ||
+        !sv_git_ok(repo, disk)) return 0;
+    int ok = !np_run(parent_blob, repo, 0, 10, &a, why, sizeof why) && !a.rc && !a.residue &&
+             !np_run(disk_blob, repo, 0, 10, &b, why, sizeof why) && !b.rc && !b.residue &&
+             a.outn > 0 && tx_same(a.out, (long)a.outn, b.out, (long)b.outn);
+    np_free(&a);
+    np_free(&b);
+    return ok;
 }
 
 int sv_materialize_from(const char *host_repo, const char *launcher, const char *target_root,
@@ -54,9 +86,10 @@ int sv_materialize_from(const char *host_repo, const char *launcher, const char 
         np_result sr = {0};
         char nwhy[256];
         int tr = np_run(sav, repo, 0, 10, &sr, nwhy, sizeof nwhy);
-        int bad = (tr != 0 || sr.residue || sr.rc != 0 || sr.outn > 0);
+        int bad = tr != 0 || sr.residue || sr.rc != 0;
+        int dirty = sr.outn > 0;
         np_free(&sr);
-        if (bad) return sv_set_why(why, wcap, "refusing dirty std-materialize");
+        if (bad || (dirty && !sv_merge_tool_clean(repo))) return sv_set_why(why, wcap, "refusing dirty std-materialize");
     }
 
     /* Materialize target_root's own pins with --copy */
