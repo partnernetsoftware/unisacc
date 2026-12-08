@@ -1,0 +1,83 @@
+/* Check the runtime identity adapters and prohibit literal slugs in active consumers.
+ * --cached reads Git's index for a fixture or staged-tree audit.
+ */
+#pragma cx use cxlib.repoidentity
+#pragma cx use text.text
+#pragma cx use mem.heap
+
+#define SCOPE_CAP 40
+
+static int values_match(const char *slug) {
+    size_t n = 0, sn = strlen(slug);
+    char *table = (char *)cx_read("build/repo-identity.tsv", &n), *dot = 0;
+    static const char key[] = "canonical_repo\t";
+    long k = sizeof key - 1;
+    int same = table && n == k + sn + 1 && table[n - 1] == '\n' &&
+               tx_prefix(table, n, key, k) && tx_same(table + k, sn, slug, sn);
+    free(table);
+    if (!same || !ri_valid_slug(slug)) return 0;
+    char *sh[] = {"sh", "-c", ". tools/repo-identity.sh && printf '%s' \"$REPO_SLUG\"", 0};
+    int rc = cx_runv_timeout(sh, 5, &dot, &n);
+    same = !rc && dot && tx_same(dot, n, slug, sn);
+    free(dot);
+    return same;
+}
+
+static int add_pathspecs(char **args, int *count) {
+    static char specs[SCOPE_CAP][400];
+    size_t n = 0;
+    char *p = (char *)cx_read("build/repo-identity-scope.tsv", &n);
+    if (!p) return 1;
+    int nr = 0, scans = 0, bad = 0;
+    for (long at = 0; at < (long)n;) {
+        const char *row = p + at;
+        long e = tx_chr(row, (long)n - at, '\n');
+        if (e < 0) e = (long)n - at;
+        at += e + 1;
+        if (!e || row[0] == '#') continue;
+        long mo, ml, so, sl, ro, rl;
+        if (nr == SCOPE_CAP || tx_fields(row, e, '\t') != 3 ||
+            tx_field(row, e, '\t', 0, &mo, &ml) || tx_field(row, e, '\t', 1, &so, &sl) ||
+            tx_field(row, e, '\t', 2, &ro, &rl) || sl <= 0 || rl <= 0) { bad = 1; break; }
+        int scan = tx_same(row + mo, ml, "scan", 4);
+        if ((!scan && !tx_same(row + mo, ml, "exclude", 7)) ||
+            cx_fmt(specs[nr], sizeof specs[nr], "%s%.*s", scan ? ":(glob,top)" : ":(exclude,glob,top)",
+                   (int)sl, row + so)) { bad = 1; break; }
+        args[(*count)++] = specs[nr++];
+        scans += scan;
+    }
+    free(p);
+    return bad || !scans;
+}
+
+int main(int argc, char **argv) {
+    int cached = argc == 2 && tx_eqz(argv[1], "--cached");
+    if (argc != 1 && !cached) return 2;
+    const char *slug = ri_slug();
+    if (!values_match(slug) || ri_valid_slug("../name") || ri_valid_slug("name/invalid/extra")) {
+        fprintf(stderr, "REPO_IDENTITY\tREFUSE\tadapter-value-mismatch\n");
+        return 2;
+    }
+    char *args[SCOPE_CAP + 16] = {"git", "grep", "-I", "-n", "-F"};
+    int ac = 5;
+    if (cached) args[ac++] = "--cached";
+    args[ac++] = "-e"; args[ac++] = (char *)slug;
+    args[ac++] = "-e"; args[ac++] = (char *)ri_legacy_asset_slug();
+    args[ac++] = "--";
+    if (add_pathspecs(args, &ac)) {
+        fprintf(stderr, "REPO_IDENTITY\tREFUSE\tinvalid-scope\n");
+        return 2;
+    }
+    args[ac] = 0;
+    size_t n = 0;
+    char *hits = 0;
+    int rc = cx_runv_timeout(args, 10, &hits, &n);
+    if (rc == 0 && hits) fwrite(hits, 1, n, stderr);
+    free(hits);
+    if (rc != 1) {
+        fprintf(stderr, "REPO_IDENTITY\t%s\n", rc == 0 ? "HARDCODED" : "SCAN_FAILED");
+        return rc == 0 ? 1 : 2;
+    }
+    printf("CHECK_REPO_IDENTITY\tadapters=same\tliterals=0\n");
+    return 0;
+}
