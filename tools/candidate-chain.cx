@@ -1206,6 +1206,8 @@ static int cc_p3_tape_expected_receipt(const char *root, const char *snap, const
     char rev_p[4400], prod_p[4400], tsb_p[4400], tpk_p[4400], at_p[4400], as_p[4400];
     char tso[4400], tsl[4400], tmf[4400], rev_buf[41];
     char prod_sha[65], tsb_sha[65], tpk_sha[65], at_sha[65], as_sha[65], sm1_sha[65], mg_sha[65];
+    char executor_p[4400], identity_p[4400], executor_sha[65], identity_sha[65];
+    long executor_len, identity_len;
     if (cx_fmt(rev_p, sizeof rev_p, "%s/.release-rev", snap) ||
         cx_fmt(prod_p, sizeof prod_p, "%s/unisacc.com", root) ||
         cx_fmt(tsb_p, sizeof tsb_p, "%s/tools/tape-sidecar-build.cx", snap) ||
@@ -1214,7 +1216,9 @@ static int cc_p3_tape_expected_receipt(const char *root, const char *snap, const
         cx_fmt(as_p, sizeof as_p, "%s/tools/tape/asm/hoststub_lnx_x86_64.S", snap) ||
         cx_fmt(tso, sizeof tso, "%s/tapemode.so", tdir) ||
         cx_fmt(tsl, sizeof tsl, "%s/m53.tapeslice", tdir) ||
-        cx_fmt(tmf, sizeof tmf, "%s/manifest.tsv", tdir)) return -1;
+        cx_fmt(tmf, sizeof tmf, "%s/manifest.tsv", tdir) ||
+        cx_fmt(executor_p, sizeof executor_p, "%s/../executor/x86_64", tdir) ||
+        cx_fmt(identity_p, sizeof identity_p, "%s/../executor/identity.tsv", tdir)) return -1;
     size_t rn = 0;
     char *rb = cx_read(rev_p, &rn);
     if (!rb || rn < 40) { free(rb); return -1; }
@@ -1235,7 +1239,9 @@ static int cc_p3_tape_expected_receipt(const char *root, const char *snap, const
         cc_file_sha_len(as_p, as_sha, 0) ||
         cc_file_sha_len(tso, so_sha, so_len) ||
         cc_file_sha_len(tsl, m53_sha, m53_len) ||
-        cc_file_sha_len(tmf, mf_sha, mf_len)) return -1;
+        cc_file_sha_len(tmf, mf_sha, mf_len) ||
+        cc_file_sha_len(executor_p, executor_sha, &executor_len) ||
+        cc_file_sha_len(identity_p, identity_sha, &identity_len)) return -1;
     size_t mn = 0;
     char *mb = cx_read(tmf, &mn);
     if (!mb) return -1;
@@ -1394,7 +1400,7 @@ static int cc_p3_tape_expected_receipt(const char *root, const char *snap, const
     }
     if (!mf_ok) return -1;
     if (cx_fmt(rec_out, rcap,
-               "p3-tape-receipt-v1\n"
+               "p3-tape-receipt-v2\n"
                "rev=%s\n"
                "producer_sha=%s\n"
                "tsb_sha=%s\n"
@@ -1409,9 +1415,14 @@ static int cc_p3_tape_expected_receipt(const char *root, const char *snap, const
                "m53_bytes=%ld\n"
                "mf_sha=%s\n"
                "mf_bytes=%ld\n"
+               "executor_sha=%s\n"
+               "executor_bytes=%ld\n"
+               "executor_identity_sha=%s\n"
+               "executor_identity_bytes=%ld\n"
                "%s",
                rev_buf, prod_sha, tsb_sha, tpk_sha, at_sha, as_sha, sm1_sha, mg_sha,
-               so_sha, *so_len, m53_sha, *m53_len, mf_sha, *mf_len, tu_extra)) return -1;
+               so_sha, *so_len, m53_sha, *m53_len, mf_sha, *mf_len,
+               executor_sha, executor_len, identity_sha, identity_len, tu_extra)) return -1;
     return 0;
 }
 static int cc_verify_p3_tape_receipt(const char *root, const char *snap, const char *tdir,
@@ -1435,6 +1446,23 @@ static int cc_check_routed_guests(const char *snap) {
     if (n < 0) die("REFUSE routed guest missing", miss[0] ? miss : snap);
     return n;
 }
+static void cc_ensure_p3_executor(const char *root, const char *snap, char *tool, const char *tbase) {
+    char dir[4400];
+    sy_stat_t st;
+    if (cx_fmt(dir, sizeof dir, "%s/executor", tbase)) die("path", "p3 tape executor");
+    int rc = sy_lstat(dir, &st);
+    if (rc == -ENOENT) {
+        char *v[] = {tool, "--", "--executor", (char *)snap, dir, 0};
+        rc = bound_sh(root, v);
+    } else if (!rc && st.kind == 'd') {
+        char *v[] = {tool, "--", "--executor", "--check", (char *)snap, dir, 0};
+        rc = bound_sh(root, v);
+    } else {
+        die("REFUSE invalid P3 tape executor directory", dir);
+    }
+    if (rc) die_rc(rc, "P3 tape executor material", dir);
+}
+
 static void cc_ensure_p3_tape(const char *root, const char *snap, const char *run, char *tdir, size_t tcap) {
     char tsb_tool[4400], tpk_tool[4400], s_tape[4400], s_stub[4400];
     char tbase[4400], tso[4400], tmf[4400], tsl[4400], trec[4400], mg_cx[4400], mg_s[4400], m53_sha[65], m53_row[256];
@@ -1458,6 +1486,7 @@ static void cc_ensure_p3_tape(const char *root, const char *snap, const char *ru
         cx_fmt(rec_tmp, sizeof rec_tmp, "%s/receipt.tsv.new", tdir)) die("path", "p3-tape-dir");
     if (sy_mkdir(tbase, 0755) && fsize(tbase) < 0) die("mkdir", tbase);
     int lock = candidate_lock(tbase, "p3-tape");
+    cc_ensure_p3_executor(root, snap, tsb_tool, tbase);
     if (fsize(tso) >= 0 || fsize(tmf) >= 0 || fsize(tsl) >= 0 || fsize(trec) >= 0) {
         if (cc_verify_p3_tape_receipt(root, snap, tdir, so_sha, &so_len, m53_sha, &m53_len, mf_sha, &mf_len) != 0) {
             (void)sy_close(lock);
@@ -1790,6 +1819,20 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         if (sy_sha256_hex(pt_mf, (long)pt_pos, want_sha[mf_slot])) { free(b); die("REFUSE portable manifest hash", pkg_path); }
         want_len[mf_slot] = (long)pt_pos;
     }
+    const char *executor_leaves[] = {"x86_64", "identity.tsv"};
+    for (int ei = 0; ei < 2; ei++) {
+        char path[4400];
+        const char *leaf = executor_leaves[ei];
+        if (nkeys == CC_TAPE_MAX ||
+            cx_fmt(path, sizeof path, "%s/p3-run/tape/executor/%s", outdir, leaf) ||
+            cx_fmt(keys[nkeys], sizeof keys[nkeys], "tape/executor/%s", leaf)) {
+            free(b); die("path", "P3 tape executor");
+        }
+        want_len[nkeys] = fsize(path);
+        if (want_len[nkeys] <= 0) { free(b); die("REFUSE P3 tape executor receipt missing", path); }
+        step_hash(path, want_sha[nkeys]);
+        nkeys++;
+    }
     for (int k = 0; k < CC_TAPE_MAX; k++) hits[k] = 0;
     for (unsigned long ri = 0; ri < nr; ri++) {
         unsigned long klen = 0, rawlen = 0, dlen = 0, codec = 0, crc_u = 0;
@@ -1813,7 +1856,8 @@ static void cc_verify_pkg_tape(const char *root, const char *snap, const char *o
         const unsigned char *kptr = pslice + pos;
         const unsigned char *dptr = pslice + pos + (long)klen;
         pos += (long)klen + (long)dlen;
-        if ((klen > 12 && !memcmp(kptr, "tape/common/", 12)) ||
+        if ((klen > 14 && !memcmp(kptr, "tape/executor/", 14)) ||
+            (klen > 12 && !memcmp(kptr, "tape/common/", 12)) ||
             (klen > 16 && !memcmp(kptr, "tape/lnx-x86_64/", 16)) ||
             (klen > 15 && !memcmp(kptr, "tape/lnx-arm64/", 15)) ||
             (klen > 16 && !memcmp(kptr, "tape/osx-x86_64/", 16)) ||
@@ -3782,8 +3826,10 @@ static int run_lane(const char *root, const char *outdir, const char *rev,
                 if (fsize(ctor) <= 0) die("REFUSE missing bootstrap constructor", ctor);
                 if (sy_setenv("UNISACC_CTOR", ctor, 1)) die("env", "UNISACC_CTOR");
                 cc_ensure_p3_tape(root, snap, run, tdir, sizeof tdir);
+                char executor[4400];
+                if (cx_fmt(executor, sizeof executor, "%s/tape/executor", run)) die("path", "P3 tape executor");
                 char *a[] = {rbt, "--", "p3", (char *)snap, srcpkg, phaseout, "--nets", nets, "--routes", rts, "--phase", stage, "--run", run,
-                             tdir[0] ? (char *)"--embed-tape" : 0, tdir[0] ? tdir : 0, 0};
+                             tdir[0] ? "--embed-tape" : 0, tdir, "--embed-tape-executor", executor, 0};
                 { int rc = bound_sh(root, a); if (rc) die_rc(rc, lane_phase, run); }
             }
             mark(outdir, lane_phase, sy_now_ms() - started);
@@ -5028,10 +5074,11 @@ int main(int argc, char **argv) {
             preflight(root, "pre-p3", rev, build, snap, pkg);
         }
         {
-            char run[4400], phaseout[4400], stage[40], tag[80], tdir[4400];
+            char run[4400], phaseout[4400], stage[40], tag[80], tdir[4400], executor[4400];
             if (cx_fmt(run, sizeof run, "%s/p3-run", outdir) || cx_fmt(phaseout, sizeof phaseout, "%s/compiler.p4.pkg", run)) die("path", "p3-run");
             if (sy_mkdir(run, 0755) && fsize(run) < 0) die("mkdir", run);
             cc_ensure_p3_tape(root, snap, run, tdir, sizeof tdir);
+            if (cx_fmt(executor, sizeof executor, "%s/tape/executor", run)) die("path", "P3 tape executor");
             for (int pi = 0; pi < cf_p3_count(); pi++) {
                 if (cx_fmt(stage, sizeof stage, "%s", cf_p3_phase(pi))) die("phase", "p3");
                 if (cx_fmt(tag, sizeof tag, "p3-%s", stage)) die("phase", "p3");
@@ -5041,7 +5088,7 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 char *a[] = {rbt, "--", "p3", snap, srcpkg, phaseout, "--nets", nets, "--routes", rts, "--phase", stage, "--run", run,
-                             tdir[0] ? (char *)"--embed-tape" : 0, tdir[0] ? tdir : 0, 0};
+                             tdir[0] ? "--embed-tape" : 0, tdir, "--embed-tape-executor", executor, 0};
                 long started = sy_now_ms();
                 { int rc = bound_sh(root, a); if (rc) die_rc(rc, tag, run); }
                 mark(outdir, tag, sy_now_ms() - started);
