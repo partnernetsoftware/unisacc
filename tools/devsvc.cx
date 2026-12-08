@@ -879,6 +879,53 @@ static int push_launch_failure(const char *root, const char *prod, const char *s
     return 124;
 }
 
+/* Explicit private preview uses the caller's Git context and the selected
+   archive paths, never the daemon or a new .git in the archive. */
+static int precheck_root(int argc, char **argv) {
+    long begin = sy_now_ms();
+    if (argc < 4 || argc > 60 || strcmp(argv[2], "--files")) {
+        fprintf(stderr, "usage: devsvc precheck --root DIR --files PATH... (1..57, from the source repository)\n");
+        return 2;
+    }
+    char target[4096], git_dir[4096], why[200];
+    sy_stat_t st;
+    if (sy_realpath(argv[1], target, sizeof target) < 0 || sy_stat(target, &st) || st.kind != 'd') {
+        fprintf(stderr, "devsvc: precheck: invalid private root\n");
+        return 2;
+    }
+    char *gv[] = {"git", "rev-parse", "--absolute-git-dir", 0};
+    np_result r = {0};
+    int grc = np_run(gv, 0, 0, 4, &r, why, sizeof why);
+    size_t len = r.outn;
+    int git_ok = !grc && !r.rc && len > 1 && r.out[0] == '/' && r.out[len - 1] == '\n' &&
+                 !memchr(r.out, '\n', len - 1) && len <= sizeof git_dir &&
+                 !mm_copy(git_dir, sizeof git_dir, r.out, len - 1);
+    np_free(&r);
+    if (!git_ok) {
+        fprintf(stderr, "devsvc: precheck: run from the source repository or supply its GIT_DIR\n");
+        return 2;
+    }
+    git_dir[len - 1] = 0;
+    if (sy_setenv("GIT_DIR", git_dir, 1) || sy_setenv("GIT_WORK_TREE", target, 1) ||
+        sy_setenv("GIT_OPTIONAL_LOCKS", "0", 1)) return 3;
+    sy_unsetenv("UNISACC_PRECOMMIT_IN_TREE");
+    sy_unsetenv("UNISACC_PRECOMMIT_NO_ISOLATE");
+    sy_unsetenv("UNISACC_DEVMETA_DIR");
+    char *v[63] = {"sh", "./unisacc.com", "tools/precommit.cx", "--", "--precheck"};
+    int n = 5;
+    for (int i = 3; i < argc; i++) v[n++] = argv[i];
+    v[n] = 0;
+    long took = sy_now_ms() - begin;
+    sy_spawn_t o; sy_exit_t ex;
+    sy_spawn_init(&o); o.argv = v; o.cwd = target; o.pgroup = -1;
+    o.deadline_ms = cl_batch_budget_ms() - took;
+    if (o.deadline_ms <= 0) return 124;
+    printf("PRECHECK_PHASE\tname=path-discovery\tms=%ld\tmode=private-root\n", took);
+    fflush(stdout);
+    if (sy_proc_run(&o, &ex)) return 1;
+    return ex.timed_out ? 124 : sy_exit_code(&ex);
+}
+
 int main(int argc, char **argv) {
     long launch_begin=sy_now_ms();
     static char root[PW], prod[PW], selfp[PW], real[PW], trees[800], keysrc[2 * PW], base[PW], kd[PW], bin[PW], logp[PW + 16], lg[PW + 80];
@@ -898,6 +945,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (argc <= a || argc - a > 250) { fprintf(stderr, "usage: devsvc [--dev] <subcommand...>   (pinned to git HEAD unless --dev; subcommands: see tools/devsvc-core.cx header)\n"); return 2; }
+    if (argc > a + 1 && !strcmp(argv[a], "precheck") && !strcmp(argv[a + 1], "--root"))
+        return precheck_root(argc - a - 1, argv + a + 1);
     preparing = argc == a + 1 && !strcmp(argv[a], "prebuild-self");
     int pushing = argc > a + 1 && !strcmp(argv[a], "git") && !strcmp(argv[a + 1], "push");
     if (pushing) for (int j = a + 2; j < argc; j++) {

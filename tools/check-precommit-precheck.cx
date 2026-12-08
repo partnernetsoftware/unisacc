@@ -49,15 +49,18 @@ static int has_line(const char *o, const char *a, const char *b) {   /* a line h
 }
 
 int main(int argc, char **argv) {
-    char root[1024], fx[200], c[3000], before[2000]; const char *s, *add; int rc;
-    if (argc != 2) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive\n"); return 2; }
+    char root[1024], fx[200], archive[240], c[3000], before[2000]; const char *s, *add; int rc;
+    if (argc != 2) { fprintf(stderr, "usage: check-precommit-precheck.cx -- pass|trunc|derive|archive|archive-trunc\n"); return 2; }
     s = argv[1];
     if (!strcmp(s, "pass")) add = "/* zz */";
     else if (!strcmp(s, "trunc")) add = "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }";
     else if (!strcmp(s, "derive")) add = "/* derive fixture */";
+    else if (!strcmp(s, "archive") || !strcmp(s, "archive-trunc")) add = "/* original checkout */";
     else { fprintf(stderr, "unknown scenario %s\n", s); return 2; }
     if (!getcwd(root, sizeof root)) return 2;
     F(fx, sizeof fx, "/tmp/pcpre-fx-%s", s);
+    int archive_mode = !strcmp(s, "archive") || !strcmp(s, "archive-trunc");
+    F(archive, sizeof archive, "%s-tree", fx);
     {   char lkp[240]; int lfd, li;
         F(lkp, sizeof lkp, "%s.lock", fx);
         lfd = sy_open(lkp, 2 | 64, 0600);
@@ -70,6 +73,18 @@ int main(int argc, char **argv) {
                    " && printf '%%s\\n' '%s' >> tools/flowrun.cx",
       fx, fx, root, fx, root, root, fx, fx, root, root, add);
     if (ovf || run(c, 0) != 0) { ck(0, s, "fixture"); goto done; }
+    if (archive_mode) {
+        const char *draft = !strcmp(s, "archive-trunc") ?
+            "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }" : "/* archive change */";
+        const char *original = !strcmp(s, "archive") ?
+            "static void zz(char *d, const char *s, int n) { memcpy(d, s, n); }" : "/* original clean */";
+        F(c, sizeof c, "rm -rf '%s' && mkdir '%s' && (git archive HEAD | tar -x -C '%s') && "
+                       "test ! -e '%s/.git' && ln -s '%s/unisacc.com' '%s/unisacc.com' && "
+                       "(cd '%s' && UNISACC_LAUNCHER='%s/unisacc.com' sh tools/std-bootstrap.sh >/dev/null) && "
+                       "printf '%%s\\n' '%s' >> '%s/tools/flowrun.cx' && printf '%%s\\n' '%s' >> tools/flowrun.cx",
+          archive, archive, archive, archive, root, archive, archive, root, draft, archive, original);
+        if (ovf || run(c, fx)) { ck(0, s, "archive-fixture"); goto done; }
+    }
     if (!strcmp(s, "derive")) {
         int setup = run("printf '%s\\n' '# Precheck' '[Readme](README.md)' > precheck-doc.md && "
                         "printf '%s\\n' '# precheck table' 'input\tvalue' > build/precheck-new.tsv", fx);
@@ -84,6 +99,28 @@ int main(int argc, char **argv) {
     }
     if (run("unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; git diff --cached --name-only; sha256sum .git/index", fx) != 0) { ck(0, s, "index-before"); goto done; }
     F(before, sizeof before, "%s", out);
+    if (archive_mode) {
+        if (!strcmp(s, "archive")) {
+            F(c, sizeof c,
+              "UNISACC_DEVSVC_DIR=/dev/null/no-instance exec sh '%s/unisacc.com' '%s/tools/devsvc.cx' -- precheck --root '%s' --files tools/flowrun.cx",
+              root, root, archive);
+        } else {
+            F(c, sizeof c,
+              "cd '%s' && GIT_DIR='%s/.git' UNISACC_DEVSVC_DIR=/dev/null/no-instance exec sh '%s/unisacc.com' '%s/tools/devsvc.cx' -- precheck --root . --files tools/flowrun.cx",
+              archive, fx, root, root);
+        }
+        if (ovf) return 2;
+        rc = run(c, fx);
+        if (!strcmp(s, "archive"))
+            ck(rc == 0 && strstr(out, "PRECHECK_SUMMARY blocked=0 ") &&
+               has_line(out, "PRECHECK gate=ratchets", "verdict=PASS"), s, "archive-not-live-tree");
+        else
+            ck(rc == 1 && has_line(out, "verdict=BLOCKED", "cxtrunc") &&
+               strstr(out, "PRECHECK_SUMMARY blocked="), s, "archive-ratchet-still-blocks");
+        F(c, sizeof c, "test ! -e '%s/.git' && git diff --cached --name-only && sha256sum .git/index", archive);
+        ck(!ovf && !run(c, fx) && !strcmp(before, out), s, "source-index-and-archive-metadata-untouched");
+        goto done;
+    }
     rc = run(!strcmp(s, "derive")
              ? "unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE; exec sh ./unisacc.com tools/precommit.cx -- --precheck precheck-doc.md build/precheck-new.tsv"
              : !strcmp(s, "pass")
