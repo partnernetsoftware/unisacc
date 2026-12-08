@@ -1,0 +1,183 @@
+name: track-b-native-probes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  intel-at-abi:
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download v0.2.16 unisacc.com
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release download v0.2.16 -R partnernetsoftware/unisacc -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+      - name: Run 4-item sy_privdir_* ABI + hello probe
+        shell: bash
+        run: |
+          set -eu
+          WORK="/private/tmp/tb-intel-$$"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          chmod 0700 "$WORK"
+          cat > "$WORK/hello.cx" <<'EOF'
+          int main(void) {
+              printf("HELLO_INTEL_OK\n");
+              return 0;
+          }
+          EOF
+          cat > "$WORK/privdir_probe.cx" <<'EOF'
+          #pragma cx use sys.fs
+          #pragma cx use sys.posix
+          int main(int argc, char **argv) {
+              const char *dir = argv[1];
+              int dfd = sy_privdir_open(dir, 1);
+              printf("sy_privdir_open=%d\n", dfd);
+              if (dfd < 0) return 11;
+              int fd = sy_privdir_open_file(dfd, "tmp.txt", 2);
+              printf("sy_privdir_open_file_w=%d\n", fd);
+              if (fd < 0) { sy_close(dfd); return 12; }
+              sy_write(fd, "ok\n", 3);
+              sy_close(fd);
+              int prc = sy_privdir_publish(dfd, "tmp.txt", "pub.txt");
+              printf("sy_privdir_publish=%d\n", prc);
+              if (prc != 0) { sy_close(dfd); return 13; }
+              int rfd = sy_privdir_open_file(dfd, "pub.txt", 0);
+              printf("sy_privdir_open_file_r=%d\n", rfd);
+              if (rfd < 0) { sy_close(dfd); return 14; }
+              sy_close(rfd);
+              int urc = sy_privdir_unlink(dfd, "pub.txt");
+              printf("sy_privdir_unlink=%d\n", urc);
+              sy_close(dfd);
+              if (urc != 0) return 15;
+              printf("INTEL_PRIVDIR_ABI_PASS\n");
+              return 0;
+          }
+          EOF
+          sh ./unisacc.com "$WORK/hello.cx" --
+          sh ./unisacc.com "$WORK/privdir_probe.cx" -- "$WORK/priv"
+          rm -rf "$WORK"
+
+  arm-cache-root:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download v0.2.16 unisacc.com
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release download v0.2.16 -R partnernetsoftware/unisacc -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+      - name: Run 3-case cache root probe + cold/warm hello timing
+        shell: bash
+        run: |
+          set -eu
+          WORK="/private/tmp/tb-arm-$$"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/case_a"
+          chmod 0700 "$WORK/case_a"
+          cat > "$WORK/hello.cx" <<'EOF'
+          int main(void) {
+              printf("HELLO_ARM_OK\n");
+              return 0;
+          }
+          EOF
+          cat > "$WORK/cache_probe.cx" <<'EOF'
+          #pragma cx use sys.fs
+          #pragma cx use sys.posix
+          int main(int argc, char **argv) {
+              for (int i = 1; i + 1 < argc; i += 2) {
+                  int rc = sy_privdir_open(argv[i + 1], 1);
+                  printf("CASE\t%s\tpath=%s\trc=%d\n", argv[i], argv[i + 1], rc);
+                  if (rc >= 0) sy_close(rc);
+              }
+              return 0;
+          }
+          EOF
+          sh ./unisacc.com "$WORK/cache_probe.cx" -- \
+            A_existing_0700 "$WORK/case_a" \
+            B_missing_parent "$WORK/no_such_parent/sub" \
+            C_var_symlink "/var/tmp/tb-arm-sym-$$"
+          CACHE_A="$WORK/cache_a"
+          t0=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+          UNISACC_CACHE_DIR="$CACHE_A" sh ./unisacc.com "$WORK/hello.cx" --
+          t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+          UNISACC_CACHE_DIR="$CACHE_A" sh ./unisacc.com "$WORK/hello.cx" --
+          t2=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+          perl -e "printf qq(ARM_TIMING\tcold=%.3fs\twarm=%.3fs\n), $t1-$t0, $t2-$t1"
+          rm -rf "$WORK" "/private/var/tmp/tb-arm-sym-$$"
+
+  win-short-probe:
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download v0.2.16 unisacc.com
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release download v0.2.16 -R partnernetsoftware/unisacc -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+      - name: Run Windows system() empty stdin + cold/warm hello timing
+        shell: bash
+        run: |
+          set -eu
+          WORK="./tmp-tb-win-$$"
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          cat > "$WORK/hello.cx" <<'EOF'
+          int main(void) {
+              printf("HELLO_WIN_OK\n");
+              return 0;
+          }
+          EOF
+          cat > "$WORK/sys_stdin_probe.cx" <<'EOF'
+          int main(void) {
+              int rc = system("cmd /c echo WIN_SYSTEM_OK < NUL");
+              printf("WIN_SYSTEM_RC=%d\n", rc);
+              return rc == 0 ? 0 : 1;
+          }
+          EOF
+          sh ./unisacc.com "$WORK/sys_stdin_probe.cx" -- < /dev/null
+          t0=$(date +%s%3N)
+          sh ./unisacc.com "$WORK/hello.cx" --
+          t1=$(date +%s%3N)
+          sh ./unisacc.com "$WORK/hello.cx" --
+          t2=$(date +%s%3N)
+          echo "WIN_TIMING	cold_ms=$((t1 - t0))	warm_ms=$((t2 - t1))"
+          rm -rf "$WORK"
