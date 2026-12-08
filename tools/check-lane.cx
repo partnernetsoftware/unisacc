@@ -1,0 +1,348 @@
+/* Run from the policy checkout: check-lane.cx -- [--root ROOT] [--repos TSV] [--scope TSV].
+   ROOT defaults to the shared checkout, even when called from a linked worktree.
+   --self-test runs the same checker against a newly generated Git fixture.
+   Exit 1 for policy violations, 2 if Git or policy input cannot be read. */
+#pragma cx use sys.fs
+#pragma cx use sys.posix
+#pragma cx use sys.io
+#pragma cx use mem.heap
+#pragma cx use text.text
+
+#define LN_RULES 64
+#define LN_PATH 4096
+
+typedef struct { char *repo, *kind, *value; } LaneRule;
+typedef struct { LaneRule rules[LN_RULES]; int n; } LaneScope;
+
+static int ln_error(const char *what, const char *detail) {
+    sy_eprintf("LANE\tERROR\t%s\t%s\n", what, detail);
+    return 2;
+}
+
+static void ln_red(const char *repo, const char *kind, const char *value) {
+    sy_printf("LANE\tFAIL\t%s\t%s\t%s\n", repo, kind, value);
+}
+
+static int ln_git(const char *dir, const char **args, char **out, size_t *n) {
+    char *av[LN_RULES + 20] = {"git", "--no-optional-locks", "-C", (char *)dir};
+    int i = 0;
+    for (; args[i]; i++) av[i + 4] = (char *)args[i];
+    return cx_runv_timeout(av, 12, out, n);
+}
+
+static int ln_version(const char *s) {
+    if (*s++ != 'v') return 0;
+    for (int i = 0; i < 3; i++) {
+        if (*s < '0' || *s > '9') return 0;
+        while (*s >= '0' && *s <= '9') s++;
+        if (i != 2 && *s++ != '.') return 0;
+    }
+    return !*s;
+}
+
+/* Return the next non-comment row split in place. */
+static int ln_row(char **p, char **c, int cols) {
+    while (**p) {
+        char *s = *p, *e = s;
+        while (*e && *e != '\n') e++;
+        *p = *e ? e + 1 : e;
+        *e = 0;
+        if (!*s || *s == '#') continue;
+        for (int i = 0; i < cols; i++) {
+            c[i] = s;
+            while (*s && *s != '\t') s++;
+            if (!*c[i] || s == c[i] || ((*s == '\t') != (i + 1 < cols))) return -1;
+            if (*s) *s++ = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int ln_scope(char *text, LaneScope *scope) {
+    char *c[3];
+    int rc;
+    while ((rc = ln_row(&text, c, 3)) > 0) {
+        if (scope->n == LN_RULES || (!tx_eqz(c[1], "product") && !tx_eqz(c[1], "other-lane")
+            && !tx_eqz(c[1], "branch-exception") && !tx_eqz(c[1], "tool"))) return 0;
+        if (!tx_eqz(c[1], "branch-exception") && (c[2][0] == '/' || c[2][0] == '.')) return 0;
+        LaneRule *r = &scope->rules[scope->n++];
+        r->repo = c[0]; r->kind = c[1]; r->value = c[2];
+    }
+    return rc == 0;
+}
+
+static int ln_exception(const LaneScope *scope, const char *id, const char *branch) {
+    for (int i = 0; i < scope->n; i++) {
+        const LaneRule *r = &scope->rules[i];
+        if (tx_eqz(id, r->repo) && tx_eqz(r->kind, "branch-exception") && tx_eqz(branch, r->value)) return 1;
+    }
+    return 0;
+}
+
+static int ln_branches(const char *dir, const char *id, const LaneScope *scope, int *bad) {
+    const char *args[] = {"for-each-ref", "--format=%(refname)%09%(symref)", "refs/heads/", "refs/remotes/origin/", 0};
+    char *out = 0;
+    size_t n = 0;
+    if (ln_git(dir, args, &out, &n)) { mm_free(out); return ln_error("refs", id); }
+    char *p = out;
+    while (*p) {
+        char *e = p;
+        while (*e && *e != '\n') e++;
+        char *next = *e ? e + 1 : e;
+        *e = 0;
+        char *tab = p;
+        while (*tab && *tab != '\t') tab++;
+        if (!*tab) { mm_free(out); return ln_error("ref-format", id); }
+        *tab = 0;
+        int local = tx_prefix(p, tab - p, "refs/heads/", 11);
+        const char *branch = p + (local ? 11 : 20);
+        if (!tx_eqz(branch, "main") && !ln_version(branch) && !ln_exception(scope, id, branch)
+            && (local || !tx_eqz(branch, "HEAD") || !tab[1])) {
+            ln_red(id, "branch", p);
+            *bad = 1;
+        }
+        p = next;
+    }
+    mm_free(out);
+    return 0;
+}
+
+static int ln_trees(const char *dir, const char *id, int *bad) {
+    char *out = 0;
+    const char *args[] = {"worktree", "list", "--porcelain", 0};
+    size_t n = 0;
+    int main_seen = 0;
+    if (ln_git(dir, args, &out, &n)) { mm_free(out); return ln_error("worktrees", id); }
+    char *p = out, *end = out + n, *path = 0, *branch = 0;
+    char prefix[LN_PATH];
+    if (cx_fmt(prefix, sizeof prefix, "%s/.claude/worktrees/", dir)) { mm_free(out); return ln_error("worktree-prefix", id); }
+    long plen = tx_len(prefix, sizeof prefix);
+    while (p < end) {
+        char *line_end = p;
+        while (line_end < end && *line_end != '\n') line_end++;
+        if (line_end == end) { mm_free(out); return ln_error("worktree-record", id); }
+        *line_end = 0;
+        long len = line_end - p;
+        if (tx_prefix(p, len, "worktree ", 9)) path = p + 9;
+        else if (tx_prefix(p, len, "branch refs/heads/", 18)) branch = p + 18;
+        else if (!len && path) {
+            if (tx_eqz(path, dir) && branch && tx_eqz(branch, "main")) main_seen = 1;
+            else if (!branch || !ln_version(branch) || !tx_prefix(path, tx_len(path, LN_PATH), prefix, plen) || !tx_eqz(path + plen, branch)) {
+                ln_red(id, "worktree", path);
+                *bad = 1;
+            }
+            path = 0; branch = 0;
+        }
+        p = line_end + 1;
+    }
+    mm_free(out);
+    if (!main_seen) { ln_red(id, "main-worktree", dir); *bad = 1; }
+    return 0;
+}
+
+static int ln_product(const char *dir, const char *id, const char *base, const LaneScope *scope, int *bad) {
+    /* Pathspecs are literal, top-level paths. No renames: moving product files out of
+       the product scope must still report their removal. */
+    const char *args[LN_RULES + 10] = {"status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--"};
+    char *specs[LN_RULES];
+    int nn = 0, products = 0;
+    for (int i = 0; i < scope->n; i++) {
+        const LaneRule *r = &scope->rules[i];
+        if (!tx_eqz(id, r->repo)) continue;
+        const char *pre;
+        if (tx_eqz(r->kind, "product")) { pre = ":(top,literal)"; products++; }
+        else if (tx_eqz(r->kind, "other-lane") || tx_eqz(r->kind, "tool")) pre = ":(top,literal,exclude)";
+        else continue;
+        long cap = tx_len(pre, 32) + tx_len(r->value, LN_PATH) + 1;
+        specs[nn] = (char *)mm_alloc(cap);
+        if (!specs[nn] || cx_fmt(specs[nn], cap, "%s%s", pre, r->value)) return ln_error("pathspec", id);
+        args[6 + nn] = specs[nn]; nn++;
+    }
+    if (!products) return ln_error("missing-product-scope", id);
+    char *out = 0;
+    size_t n = 0;
+    int rc = ln_git(dir, args, &out, &n);
+    if (rc) { mm_free(out); return ln_error("status", id); }
+    for (size_t i = 0; i < n;) {
+        long len = tx_len(out + i, n - i);
+        if (i + len == n || len < 4) { mm_free(out); return ln_error("status-record", id); }
+        ln_red(id, "main-dirty", out + i + 3);
+        *bad = 1;
+        i += len + 1;
+    }
+    mm_free(out);
+    char range[88];
+    if (cx_fmt(range, sizeof range, "%s..refs/heads/main", base)) return ln_error("baseline-range", id);
+    args[0] = "rev-list"; args[1] = "--first-parent"; args[2] = "--no-merges";
+    args[3] = "--full-history"; args[4] = range;
+    out = 0;
+    rc = ln_git(dir, args, &out, &n);
+    for (int i = 0; i < nn; i++) mm_free(specs[i]);
+    if (rc) { mm_free(out); return ln_error("main-history", id); }
+    for (char *p = out; *p;) {
+        char *e = p;
+        while (*e && *e != '\n') e++;
+        char *next = *e ? e + 1 : e;
+        *e = 0;
+        ln_red(id, "direct-product-commit", p);
+        *bad = 1;
+        p = next;
+    }
+    mm_free(out);
+    return 0;
+}
+
+static int ln_baseline(const char *s) {
+    long n = tx_len(s, 65);
+    if (n != 40 && n != 64) return 0;
+    for (; *s; s++) if ((*s < '0' || *s > '9') && (*s < 'a' || *s > 'f')) return 0;
+    return 1;
+}
+
+static int ln_repo(const char *dir, const char *id, const char *base, const LaneScope *scope, int *bad) {
+    const char *args[] = {"merge-base", "--is-ancestor", base, "refs/heads/main", 0};
+    char *out = 0;
+    size_t n = 0;
+    int rc = ln_git(dir, args, &out, &n);
+    mm_free(out);
+    if (rc) return ln_error("baseline-not-on-main", id);
+    int tree_bad = 0;
+    if (ln_branches(dir, id, scope, bad) || ln_trees(dir, id, &tree_bad)) return 2;
+    if (tree_bad) { *bad = 1; return 0; }
+    return ln_product(dir, id, base, scope, bad);
+}
+
+/* Generated Git fixture: use the same public command as normal callers. */
+static int lcf_run(char **av, char **out) {
+    size_t n = 0;
+    return cx_runv_timeout(av, 8, out, &n);
+}
+
+static int lcf_git(const char *root, const char *cmd, const char *a, const char *b, const char *c, const char *d) {
+    char *av[] = {"git", "-C", (char *)root, "-c", "core.hooksPath=/dev/null", "-c", "user.name=Lane Fixture",
+                  "-c", "user.email=lane-fixture@example.invalid", (char *)cmd, (char *)a, (char *)b, (char *)c, (char *)d, 0};
+    char *out = 0;
+    int rc = lcf_run(av, &out);
+    if (rc) sy_eprintf("lane-fixture: git %s rc=%d %s\n", cmd, rc, out ? out : "");
+    mm_free(out);
+    return rc;
+}
+
+static int lcf_write(const char *dir, const char *file, const char *buf) {
+    char path[1024];
+    return cx_fmt(path, sizeof path, "%s/%s", dir, file) || cx_write(path, buf, tx_len(buf, 4096));
+}
+
+static int lcf_mkdir(const char *dir, const char *name) {
+    char path[1024];
+    return cx_fmt(path, sizeof path, "%s/%s", dir, name) || sy_mkdir(path, 0700);
+}
+
+static int lcf_check(const char *root, const char *repos, const char *scope, const char *tag, const char *needle, int want) {
+    char *av[] = {"sh", "./unisacc.com", "tools/check-lane.cx", "--", "--root", (char *)root,
+                  "--repos", (char *)repos, "--scope", (char *)scope, 0};
+    char *out = 0;
+    int rc = lcf_run(av, &out);
+    int ok = rc == want && out && tx_contains(out, tx_len(out, 8192), needle, tx_len(needle, 256));
+    sy_printf("%s\t%s\n", ok ? "PASS" : "FAIL", tag);
+    if (!ok) sy_eprintf("lane-fixture: want rc=%d %s, got rc=%d %s\n", want, needle, rc, out ? out : "");
+    mm_free(out);
+    return !ok;
+}
+
+static int lcf_cases(const char *scratch) {
+    char root[1024], repos[1024], scope[1024], regular[1024], outside[1024];
+    if (cx_fmt(root, sizeof root, "%s/repo", scratch) || cx_fmt(repos, sizeof repos, "%s/repos.tsv", scratch)
+        || cx_fmt(scope, sizeof scope, "%s/scope.tsv", scratch)
+        || cx_fmt(regular, sizeof regular, "%s/.claude/worktrees/v9.9.9", root)
+        || cx_fmt(outside, sizeof outside, "%s/wrong-place", scratch)) return 2;
+    if (lcf_mkdir(scratch, "repo") || lcf_git(root, "init", "--initial-branch=main", "--template=", 0, 0)
+        || lcf_mkdir(root, "src") || lcf_mkdir(root, "tools") || lcf_mkdir(root, "ujs")
+        || lcf_write(root, "src/p.c", "baseline\n") || lcf_git(root, "add", "src/p.c", 0, 0, 0)
+        || lcf_git(root, "commit", "-m", "base", 0, 0)) return 2;
+    char *av[] = {"git", "-C", root, "rev-parse", "HEAD", 0};
+    char *sha = 0, text[256];
+    if (lcf_run(av, &sha) || !sha || cx_fmt(text, sizeof text, "fixture\t.\t%s", sha)
+        || lcf_write(scratch, "repos.tsv", text)
+        || lcf_write(scratch, "scope.tsv", "fixture\tproduct\tsrc\nfixture\tproduct\tujs\nfixture\tother-lane\tujs\nfixture\tbranch-exception\tujs\n")) return 2;
+    mm_free(sha);
+    int bad = 0;
+    const char *good = "CHECK_LANE\trepos=1\tfailed=0";
+    if (lcf_write(root, "tools/data", "tool\n") || lcf_write(root, "ujs/p.c", "lane B\n")
+        || lcf_git(root, "add", "tools/data", "ujs/p.c", 0, 0) || lcf_git(root, "commit", "-m", "tools and lane B", 0, 0)) return 2;
+    if (lcf_git(root, "branch", "ujs", 0, 0, 0)
+        || lcf_git(root, "update-ref", "refs/remotes/origin/ujs", "HEAD", 0, 0)) return 2;
+    bad |= lcf_check(root, repos, scope, "tools-and-lane-B-main", good, 0);
+    if (lcf_git(root, "worktree", "add", "-b", "v9.9.9", regular)
+        || lcf_write(regular, "src/p.c", "version change\n") || lcf_git(regular, "add", "src/p.c", 0, 0, 0)
+        || lcf_git(regular, "commit", "-m", "version product", 0, 0)
+        || lcf_git(root, "merge", "--no-ff", "--no-edit", "refs/heads/v9.9.9", 0)) return 2;
+    bad |= lcf_check(root, repos, scope, "version-no-ff-merge", good, 0);
+    if (lcf_git(root, "branch", "v1.2.3-foo", 0, 0, 0)) return 2;
+    bad |= lcf_check(root, repos, scope, "local-suffix-ref", "branch\trefs/heads/v1.2.3-foo", 1);
+    if (lcf_git(root, "branch", "-D", "v1.2.3-foo", 0, 0)
+        || lcf_git(root, "update-ref", "refs/remotes/origin/devsvc-old", "HEAD", 0, 0)) return 2;
+    bad |= lcf_check(root, repos, scope, "origin-old-ref", "branch\trefs/remotes/origin/devsvc-old", 1);
+    if (lcf_git(root, "update-ref", "-d", "refs/remotes/origin/devsvc-old", 0, 0)
+        || lcf_git(root, "worktree", "add", "-b", "v9.9.8", outside)) return 2;
+    bad |= lcf_check(root, repos, scope, "wrong-worktree-place", "worktree\t", 1);
+    if (lcf_git(root, "worktree", "remove", outside, 0, 0) || lcf_write(root, "src/new.c", "new\n")) return 2;
+    bad |= lcf_check(root, repos, scope, "untracked-product", "main-dirty\tsrc/new.c", 1);
+    if (lcf_git(root, "add", "src/new.c", 0, 0, 0)) return 2;
+    bad |= lcf_check(root, repos, scope, "staged-product", "main-dirty\tsrc/new.c", 1);
+    if (lcf_git(root, "commit", "-m", "direct product", 0, 0)) return 2;
+    bad |= lcf_check(root, repos, scope, "direct-main-product", "direct-product-commit\t", 1);
+    return bad;
+}
+
+static int lcf_selftest(void) {
+    char scratch[] = "/tmp/unisacc-lane-fixture.XXXXXX";
+    if (!mkdtemp(scratch)) return 2;
+    int rc = lcf_cases(scratch);
+    if (sy_remove_all(scratch)) return 2;
+    sy_printf("CHECK_LANE_FIXTURE\tfailed=%d\n", rc);
+    return rc;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && tx_eqz(argv[1], "--self-test")) return lcf_selftest();
+    const char *root = 0, *repos = "build/lane-repos.tsv", *scope_path = "build/lane-scope.tsv";
+    for (int i = 1; i < argc; i += 2) {
+        if (i + 1 == argc) return ln_error("argument", argv[i]);
+        if (tx_eqz(argv[i], "--root")) root = argv[i + 1];
+        else if (tx_eqz(argv[i], "--repos")) repos = argv[i + 1];
+        else if (tx_eqz(argv[i], "--scope")) scope_path = argv[i + 1];
+        else return ln_error("argument", argv[i]);
+    }
+    char *root_buffer = 0;
+    if (!root) {
+        const char *args[] = {"worktree", "list", "--porcelain", 0};
+        size_t n;
+        if (ln_git(".", args, &root_buffer, &n) || !tx_prefix(root_buffer, n, "worktree ", 9))
+            return ln_error("root-worktree", ".");
+        root = root_buffer + 9;
+        char *newline = root_buffer + 9;
+        while (*newline && *newline != '\n') newline++;
+        *newline = 0;
+    }
+    size_t n;
+    char *scope_text = cx_read(scope_path, &n), *repo_text = cx_read(repos, &n);
+    LaneScope scope = {0};
+    if (!scope_text || !ln_scope(scope_text, &scope)) return ln_error("scope-table", scope_path);
+    if (!repo_text) return ln_error("repo-table", repos);
+    char *p = repo_text, *c[3];
+    int rc, bad = 0, count = 0;
+    while ((rc = ln_row(&p, c, 3)) > 0) {
+        char joined[LN_PATH], canonical[LN_PATH];
+        if (c[1][0] == '/' || !ln_baseline(c[2])) return ln_error("repo-row", c[0]);
+        if (cx_fmt(joined, sizeof joined, "%s/%s", root, c[1]) || sy_realpath(joined, canonical, sizeof canonical) < 0)
+            return ln_error("repo-path", c[0]);
+        if (ln_repo(canonical, c[0], c[2], &scope, &bad)) return 2;
+        count++;
+    }
+    mm_free(repo_text); mm_free(scope_text); mm_free(root_buffer);
+    if (rc < 0 || !count) return ln_error("repo-table", repos);
+    sy_printf("CHECK_LANE\trepos=%d\tfailed=%d\n", count, bad);
+    return bad;
+}
