@@ -71,6 +71,7 @@
 #pragma unisa use sys.sha
 #pragma cx use cxlib.limits
 #pragma cx use cxlib.commandlimits
+#pragma cx use cxlib.revinput
 
 #define REPO cand.repo
 static char checkout_product[260];
@@ -1415,11 +1416,11 @@ static void gate_ape(void) {
     gate_pass("APE_VERSION", want);
 }
 static int frozen_checkout(void) {
-    char head[64], dirty[256];
+    char head[64], dirty[256], fd[256];
     char *rev[]={"git","rev-parse","HEAD",0};
     char *diff[]={"git","status","--porcelain","--untracked-files=no",0};
-    return !run(rev,5,head,sizeof head) && tx_eqz(head,cand.commit) &&
-           !run(diff,10,dirty,sizeof dirty) && !dirty[0];
+    if (run(rev,5,head,sizeof head) || run(diff,10,dirty,sizeof dirty) || dirty[0]) return 0;
+    return tx_eqz(head,cand.commit) || ri_freeze_content_equal(".", cand.commit, head, fd, sizeof fd) == 0;
 }
 static void gate_ratchets(void) {
     char p[4500], okv[16], fv[16], src[64]; long n, at = 0, ll; const char *ls; char *t = 0; int found = 0;
@@ -1441,9 +1442,16 @@ static void gate_ratchets(void) {
         cx_fmt(src, sizeof src, "live-HEAD");
         if (!(t = slurp(p, &n))) refuse("RATCHETS", "ratchets output missing");
     }
-    if (n >= 9 && !memcmp(t, "# freeze=", 9) &&
-        (n < 50 || memcmp(t + 9, cand.commit, 40) || t[49] != '\n'))
-        refuse("RATCHETS", "saved ratchets belong to another freeze");
+    if (n >= 9 && !memcmp(t, "# freeze=", 9)) {
+        if (n < 50 || t[49] != '\n') refuse("RATCHETS", "saved ratchets belong to another freeze");
+        if (memcmp(t + 9, cand.commit, 40) != 0) {
+            char saved[41], fd[256];
+            mm_copy(saved, sizeof saved, t + 9, 40); saved[40] = 0;
+            if (!is_hex(saved, 40) || ri_freeze_content_equal(".", saved, cand.commit, fd, sizeof fd) != 0)
+                refuse("RATCHETS", is_hex(saved, 40) ? fd : "saved ratchets invalid freeze sha");
+            gate_pass("RATCHETS_CONTENT", fd);
+        }
+    }
     while (line_next(t, n, &at, &ls, &ll))
         if (ll > 9 && !memcmp(ls, "RATCHETS\t", 9)) {
             kv(ls, ll, "ok=", okv, sizeof okv); kv(ls, ll, "fail=", fv, sizeof fv);
@@ -1533,13 +1541,18 @@ static void gate_chain_rev(void) {
     char *rev[] = {"git", "rev-parse", "HEAD", 0};
     if (run(rev, 10, head, sizeof head) || !is_hex(head, 40)) refuse("F_NOT_CHAIN_REV", "cannot read HEAD");
     if (tx_eqz(head, cand.commit)) { gate_pass("F_CHAIN_REV", head); return; }
+    char fd[256]; fd[0] = 0;
+    if (ri_freeze_content_equal(".", cand.commit, head, fd, sizeof fd) == 0) {
+        gate_pass("F_CHAIN_REV", fd);
+        return;
+    }
     if (post_chain_reason[0]) {
         cx_fmt(d, sizeof d, "HEAD=%s chain_rev=%s waived: %s", head, cand.commit, post_chain_reason);
         if (!preflight && !index_has_key("exec-1-post-chain-merge")) index_named("exec-1-post-chain-merge", "WAIVED", head, d);
         gate_pass("F_CHAIN_REV", d);
         return;
     }
-    cx_fmt(d, sizeof d, "HEAD=%s chain_rev=%s (X must sit on the chain rev; return HEAD to chain_rev and resume --from-step 1, or verify SOURCES_SID unchanged and pass --post-chain-merge REASON)", head, cand.commit);
+    cx_fmt(d, sizeof d, "HEAD=%s chain_rev=%s %s (X must sit on the chain rev; return HEAD to chain_rev and resume --from-step 1, or verify SOURCES_SID unchanged and pass --post-chain-merge REASON)", head, cand.commit, fd);
     if (dry) { gate_deferred("F_CHAIN_REV", d); return; }
     if (!preflight)
         sy_printf("NEXT\t%d\treturn HEAD to chain_rev (%s) and --from-step 1; or verify SOURCES_SID unchanged and pass --post-chain-merge REASON\n",
