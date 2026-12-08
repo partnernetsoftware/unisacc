@@ -8,8 +8,9 @@
  *       prep + workers + report in one call (shared --deadline-s for --scope product, default 240 s).
  *       --scope product may exceed 55 s and must run via `devsvc x --bg --par 1 -- sh ./unisacc.com tools/mutation-gate.cx -- run --scope product ...`.
  *   mutation-gate.cx -- prep   (same options)  private tree + mutants + baseline + liveness checks (each step <= 55 s; shares --deadline-s under --scope product)
- *   mutation-gate.cx -- worker --out DIR --slot K   runs mutants with id % par == K in DIR/slot-K
- *   mutation-gate.cx -- report --out DIR [--min-score F] [--allow-uncovered FILE] [--adjudicated FILE]
+ *   mutation-gate.cx -- worker --out DIR --slot K [--prep ID] [--mutants i..j]
+ *       runs mutants with id % par == K (or i..j; use ~3 mutants per worker under one 88 s bound) in DIR/slot-K
+ *   mutation-gate.cx -- report --out DIR [--prep ID] [--min-score F] [--allow-uncovered FILE] [--adjudicated FILE]
  *   mutation-gate.cx -- execution --produce 'CMD' --judge 'CMD' --assertion PASS_NAME
  *                           --expect-missing FAIL_NAME --expect-stale FAIL_NAME [--timeout-s N]
  *       Each command receives RUN_ID ($1) and EVIDENCE_PATH ($2) in the current checkout.
@@ -92,6 +93,8 @@ static int g_quality, g_expect_n;
 static int g_expect_check[64], g_expect_code[64];
 static const char *g_expect_name[64];
 static int g_nchk, g_max = 30, g_par = 0, g_cov, g_mutchecks, g_git, g_slot = -1, g_deadline = 280, g_deadline_set;
+static const char *g_prep_id = 0;
+static int g_mut_lo = -1, g_mut_hi = -1;
 static long g_run_end_ms;
 static int g_scope_product, g_prod_touched, g_hunks;
 static const char *g_build_cmd;
@@ -682,6 +685,38 @@ static int step_budget(int cap_s) {
     return rem_s < cap_s ? rem_s : cap_s;
 }
 
+static void mg_prep_id_compute(const char *out_dir, char pid_out[32]) {
+    char p1[1024], p2[1024], cmd[4096], fargs[2048], hbuf[256];
+    pid_out[0] = 0; fargs[0] = 0;
+    cx_fmt(p1, sizeof p1, "%s/mutants.tsv", out_dir);
+    cx_fmt(p2, sizeof p2, "%s/conf.tsv", out_dir);
+    for (int f = 0; f < g_nf; f++) {
+        size_t fl = strlen(fargs);
+        if (fl + strlen(out_dir) + strlen(g_files[f]) + 16 < sizeof fargs)
+            cx_fmt(fargs + fl, sizeof fargs - fl, " '%s/slot-0/%s'", out_dir, g_files[f]);
+    }
+    cx_fmt(cmd, sizeof cmd, "cat '%s' '%s'%s 2>/dev/null | sha256sum | cut -c1-16", p1, p2, fargs);
+    if (sh(cmd, hbuf, sizeof hbuf, 10) == 0) {
+        size_t l = strlen(hbuf);
+        while (l > 0 && (hbuf[l - 1] == '\n' || hbuf[l - 1] == '\r' || hbuf[l - 1] == ' ')) l--;
+        if (l >= 16) { cp(pid_out, 32, hbuf, 16); pid_out[16] = 0; return; }
+    }
+    cx_fmt(pid_out, 32, "0000000000000000");
+}
+
+static int mg_read_prep_id(const char *out_dir, char pid_out[32]) {
+    char p[1024]; size_t n = 0;
+    pid_out[0] = 0;
+    cx_fmt(p, sizeof p, "%s/prep.id", out_dir);
+    char *b = slurp(p, &n);
+    if (!b || n < 8) { if (b) mm_free(b); return -1; }
+    while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == '\r')) n--;
+    if (n >= 32) n = 31;
+    cp(pid_out, 32, b, (long)n); pid_out[n] = 0;
+    mm_free(b);
+    return 0;
+}
+
 static void prep(void) {
     char cmd[16384], q1[2048], q2[2048], q3[2048], out[8192], p[1024]; int rc, i, f;
     long t0 = sy_now_ms();
@@ -872,7 +907,11 @@ static void prep(void) {
     /* slot copies */
     for (i = 1; i < g_par; i++) { cx_fmt(cmd, sizeof cmd, "cp -a %s/slot-0 %s/slot-%d", q3, q3, i); if (sh(cmd, out, sizeof out, step_budget(55))) die2("copy slot", ""); }
     write_session("prepared");
-    printf("MG_PREP_DONE ms=%ld out=%s\n", sy_now_ms() - t0, g_out);
+    { char pid[32], pp[1024];
+      mg_prep_id_compute(g_out, pid);
+      cx_fmt(pp, sizeof pp, "%s/prep.id", g_out);
+      spit(pp, pid, strlen(pid));
+      printf("MG_PREP_DONE ms=%ld prep_id=%s out=%s\n", sy_now_ms() - t0, pid, g_out); }
 }
 
 /* ---------- worker ---------- */
@@ -970,6 +1009,10 @@ static size_t subst_probe(char *dst, size_t cap, const char *src, size_t sn, con
 static void worker(void) {
     char p[1024], out_abs[1024], q3[2048], sd[1024], res[1024]; size_t n; char *tsv, *s, *e; int fd_rows = 0;
     load_conf();
+    char cur_prep[32]; cur_prep[0] = 0;
+    (void)mg_read_prep_id(g_out, cur_prep);
+    if (g_prep_id && g_prep_id[0] && (!cur_prep[0] || strcmp(g_prep_id, cur_prep) != 0))
+        die2("prep identity mismatch", g_prep_id);
     if (!realpath(g_out, out_abs)) cx_fmt(out_abs, sizeof out_abs, "%s", g_out);
     cx_fmt(sd, sizeof sd, "%s/slot-%d", g_out, g_slot); shq(q3, sizeof q3, sd);
     cx_fmt(p, sizeof p, "%s/mutants.tsv", g_out); tsv = slurp(p, &n); if (!tsv) die2("missing", p);
@@ -983,7 +1026,21 @@ static void worker(void) {
         e = s; while (e < tsv + n && *e != '\n') e++;
         L = (int)(e - s); if (L <= 0 || L >= (int)sizeof row) continue;
         cp(row, (long)sizeof row, s, L); row[L] = 0;
-        id = atoi(row); if (id % g_par != g_slot) continue;
+        id = atoi(row);
+        if (g_mut_lo >= 0) { if (id < g_mut_lo || id > g_mut_hi) continue; }
+        else if (id % g_par != g_slot) continue;
+        /* Idempotent per-mutant result check: skip if m/<id>.res already matches cur_prep */
+        if (cur_prep[0]) {
+            char mres[1024], hdr[64]; size_t mrn = 0;
+            cx_fmt(mres, sizeof mres, "%s/m/%d.res", g_out, id);
+            cx_fmt(hdr, sizeof hdr, "# prep=%s\n", cur_prep);
+            char *mb = slurp(mres, &mrn);
+            if (mb) {
+                int done = (mrn >= strlen(hdr) && !memcmp(mb, hdr, strlen(hdr)));
+                mm_free(mb);
+                if (done) continue;
+            }
+        }
         { char *t1 = strchr(row, '\t'), *t2 = t1 ? strchr(t1 + 1, '\t') : 0, *t3 = t2 ? strchr(t2 + 1, '\t') : 0; if (!t2) continue; cp(file, (long)sizeof file - 1, t1 + 1, (long)(t2 - t1 - 1)); file[t2 - t1 - 1] = 0; line = atoi(t2 + 1); if (t3 && !strncmp(t3 + 1, "cov\t", 4)) is_cov_row = 1; }
         cx_fmt(fp, sizeof fp, "%s/%s", sd, file); cx_fmt(mp, sizeof mp, "%s/m/%d.line", g_out, id);
         cx_fmt(probe_path, sizeof probe_path, "%s/m/%d.probe", out_abs, id);
@@ -1076,9 +1133,18 @@ static void worker(void) {
         save_result:
         mm_free(orig); mm_free(ml);
         const char *legacy = quality == Q_INVALID ? "invalid" : verdict == 1 ? "killed" : verdict == 2 ? "compile_fail" : verdict == 3 ? "build_fail" : "survived";
-        if (cx_fmt(acc + ak, sizeof acc - ak, "%d\t%s\t%d\t%ld\t%s\t%d\t%d\n",
+        char row_out[256];
+        if (cx_fmt(row_out, sizeof row_out, "%d\t%s\t%d\t%ld\t%s\t%d\t%d\n",
                    id, legacy, verdict == 1 ? first_kill_rc : rc, sy_now_ms() - t0,
                    (g_quality || g_scope_product || quality == Q_INVALID) ? quality_labels[quality] : "-", quality_rc, check_id))
+            die2("worker results", "row too long");
+        if (cur_prep[0]) {
+            char mres[1024], mline[340];
+            cx_fmt(mres, sizeof mres, "%s/m/%d.res", g_out, id);
+            cx_fmt(mline, sizeof mline, "# prep=%s\n%s", cur_prep, row_out);
+            spit(mres, mline, strlen(mline));
+        }
+        if (cx_fmt(acc + ak, sizeof acc - ak, "%s", row_out))
             die2("worker results", "too many bytes");
         ak += (int)strlen(acc + ak);
         spit(res, acc, (size_t)ak); fd_rows++;
@@ -1223,18 +1289,42 @@ static int report(void) {
         if (!quality_file) die2("write", p);
         fputs("id\tfile\tline\tkind\tclassification\trc\tcheck_index\tadjudicated\n", quality_file);
     }
+    char cur_prep[32]; cur_prep[0] = 0;
+    (void)mg_read_prep_id(g_out, cur_prep);
+    if (g_prep_id && g_prep_id[0] && (!cur_prep[0] || strcmp(g_prep_id, cur_prep) != 0))
+        die2("prep identity mismatch", g_prep_id);
     char *res[16]; size_t rn[16]; int i;
     for (i = 0; i < g_par && i < 16; i++) { cx_fmt(p, sizeof p, "%s/res-%d.tsv", g_out, i); res[i] = slurp(p, &rn[i]); if (!res[i]) rn[i] = 0; }
     sk += snprintf(sv + sk, sizeof sv - sk, "id\tfile\tline\tkind\tmutation\tmutated_line\n");
     for (s = tsv; s < tsv + n; s = e + 1) {
-        char row[2048], key[32], mp[1024]; int id, L, slot; const char *r = 0, *kind;
+        char row[2048], key[32], mp[1024], mres_buf[320]; int id, L, slot; const char *r = 0, *kind;
         e = s; while (e < tsv + n && *e != '\n') e++;
         L = (int)(e - s); if (L <= 0 || L >= (int)sizeof row) continue;
         cp(row, (long)sizeof row, s, L); row[L] = 0; id = atoi(row); slot = id % g_par;
         { char *t = row; int k; for (k = 0; k < 3 && t; k++) t = strchr(t + 1, '\t'); kind = t ? t + 1 : ""; }
         int iscov = !strncmp(kind, "cov", 3);
         cx_fmt(key, sizeof key, "%d\t", id);
-        if (slot < 16 && res[slot]) { const char *q = res[slot]; while (q && q < res[slot] + rn[slot]) { if (!strncmp(q, key, strlen(key))) { r = q + strlen(key); break; } q = memchr(q, '\n', (size_t)(res[slot] + rn[slot] - q)); if (q) q++; } }
+        /* Prefer per-mutant result m/<id>.res and verify its prep identity */
+        { char mres[1024], hdr[64]; size_t mrn = 0;
+          cx_fmt(mres, sizeof mres, "%s/m/%d.res", g_out, id);
+          char *mb = slurp(mres, &mrn);
+          if (mb) {
+              cx_fmt(hdr, sizeof hdr, "# prep=%s\n", cur_prep);
+              if (!cur_prep[0] || mrn < strlen(hdr) || memcmp(mb, hdr, strlen(hdr)) != 0) {
+                  mm_free(mb);
+                  die2("result prep identity mismatch", mres);
+              }
+              const char *body = mb + strlen(hdr);
+              if (!strncmp(body, key, strlen(key))) {
+                  size_t bl = strlen(body + strlen(key));
+                  if (bl >= sizeof mres_buf) bl = sizeof mres_buf - 1;
+                  cp(mres_buf, (long)sizeof mres_buf, body + strlen(key), (long)bl); mres_buf[bl] = 0;
+                  r = mres_buf;
+              }
+              mm_free(mb);
+          }
+        }
+        if (!r && slot < 16 && res[slot]) { const char *q = res[slot]; while (q && q < res[slot] + rn[slot]) { if (!strncmp(q, key, strlen(key))) { r = q + strlen(key); break; } q = memchr(q, '\n', (size_t)(res[slot] + rn[slot] - q)); if (q) q++; } }
         char fl[1024], kd[32], ds[256], ln[32], qrc_s[32], qchk_s[32];
         field(row, 1, fl, sizeof fl); field(row, 2, ln, sizeof ln); field(row, 3, kd, sizeof kd); field(row, 4, ds, sizeof ds);
         int is_adj = r && !iscov && !strncmp(r, "survived\t", 9) && adjudicated(AJ, naj, fl, atoi(ln), kd, ds);
@@ -1567,6 +1657,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--allow-uncovered")) g_allow_unc = v;
         else if (!strcmp(a, "--adjudicated")) g_adjud = v;
         else if (!strcmp(a, "--slot")) g_slot = atoi(v);
+        else if (!strcmp(a, "--prep")) g_prep_id = v;
+        else if (!strcmp(a, "--mutants")) {
+            const char *dots = strstr(v, "..");
+            if (!dots) die2("bad --mutants (want i..j)", v);
+            g_mut_lo = atoi(v); g_mut_hi = atoi(dots + 2);
+            if (g_mut_lo < 0 || g_mut_hi < g_mut_lo) die2("bad --mutants range", v);
+        }
         else if (!strcmp(a, "--deadline-s")) { g_deadline = atoi(v); g_deadline_set = 1; if (g_deadline < 30 || g_deadline > 3600) die2("--deadline-s outside 30..3600", v); }
         else if (!strcmp(a, "--scope")) {
             if (!strcmp(v, "product")) g_scope_product = 1;
@@ -1589,7 +1686,7 @@ int main(int argc, char **argv) {
     if (g_expect_n && (!(g_quality || g_scope_product) || (strcmp(mode, "run") && strcmp(mode, "prep"))))
         die2("usage", "check expectations require run or prep with --report");
     if (!strcmp(mode, "prep")) { prep(); return 0; }
-    if (!strcmp(mode, "worker")) { if (g_slot < 0) die2("usage", "--slot"); worker(); return 0; }
+    if (!strcmp(mode, "worker")) { if (g_slot < 0) { if (g_mut_lo >= 0) g_slot = 0; else die2("usage", "--slot"); } worker(); return 0; }
     if (!strcmp(mode, "report")) return report();
     if (!strcmp(mode, "reclaim")) { drop_slots_mode(); return 0; }
     if (!strcmp(mode, "run")) return run_all("tools/mutation-gate.cx");
