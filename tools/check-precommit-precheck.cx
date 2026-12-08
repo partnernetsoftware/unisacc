@@ -106,6 +106,23 @@ static int headroom_case(void) {
     return nfail ? 1 : 0;
 }
 
+/* Real derive/precommit; the policy selects the two cmp checks independently. */
+static int delivery_interface_fixture(const char *fx, int missing_iface, int missing_api) {
+    char cmd[1800];
+    F(cmd, sizeof cmd,
+      "set -eu; printf 'before\\nselected\\n' > fixture-want.txt; "
+      "printf 'before\\n' > fixture-api.txt; printf 'before\\n' > fixture-iface.txt; "
+      "%s"
+      "printf 'layer-api\\tfixture-want.txt\\tcmp fixture-api.txt fixture-want.txt\\t-\\tfixture-api.txt\\tfixture-api.txt\\t1\\t4\\tintegrator\\n"
+      "iface-hash\\tfixture-want.txt\\tcmp fixture-iface.txt fixture-want.txt\\t-\\tfixture-iface.txt\\t%s\\t1\\t4\\tintegrator\\n' > exec/facts/derive.tsv; "
+      "git rm -q --ignore-unmatch exec/facts/derive-weights.tsv; "
+      "git add exec/facts/derive.tsv fixture-want.txt fixture-api.txt fixture-iface.txt; "
+      "git -c user.name=pcp -c user.email=pcp@example.invalid commit -qm 'Set fixture derive policy'",
+      missing_api ? "" : "cp fixture-want.txt fixture-iface.txt; ",
+      missing_iface || missing_api ? "fixture-iface.txt" : "fixture-api.txt");
+    return !ovf && run(cmd, fx) == 0;
+}
+
 int main(int argc, char **argv) {
     char root[1024], fx[200], archive[240], c[3000], before[2000]; const char *s, *add; int rc;
     char scratch[180], source_before[200];
@@ -113,7 +130,9 @@ int main(int argc, char **argv) {
                             "find . -name .git -prune -o -type f -printf . | wc -c; "
                             "git count-objects -v | grep '^packs: '";
     if (argc < 2 || argc > 3) {
-        fprintf(stderr, "usage: check-precommit-precheck.cx -- headroom|snapshot|receipt-controls|receipt-genall-na|receipt-set|receipt-tables|receipt-worker-seal|pass|trunc|derive|derive-unavailable|archive|archive-trunc|deliver|deliver-blocked|deliver-stale|deliver-index [NATIVE_DEVSVC]\n");
+        fprintf(stderr, "usage: check-precommit-precheck.cx -- SCENARIO [NATIVE_DEVSVC]\n"
+                        "deliver scenarios: deliver, deliver-blocked, deliver-stale, deliver-index, deliver-registration, "
+                        "deliver-lane-inputs, deliver-interface, deliver-interface-no-api, deliver-interface-no-iface, deliver-interface-no-opt\n");
         return 2;
     }
     s = argv[1];
@@ -121,7 +140,11 @@ int main(int argc, char **argv) {
     int unavailable = !strcmp(s, "derive-unavailable");
     int stale_only = !strcmp(s, "deliver-stale"), blocked = !strcmp(s, "deliver-blocked");
     int index_only = !strcmp(s, "deliver-index"), thin = stale_only || index_only;
-    int deliver = !strcmp(s, "deliver") || thin || blocked;
+    int registration = !strcmp(s, "deliver-registration"), lane_inputs = !strcmp(s, "deliver-lane-inputs");
+    int no_api = !strcmp(s, "deliver-interface-no-api"), no_iface = !strcmp(s, "deliver-interface-no-iface");
+    int no_opt = !strcmp(s, "deliver-interface-no-opt");
+    int interfaces = !strcmp(s, "deliver-interface") || no_api || no_iface || no_opt;
+    int deliver = !strcmp(s, "deliver") || registration || lane_inputs || interfaces || thin || blocked;
     int settled = !strcmp(s, "receipt-set"), tables_only = !strcmp(s, "receipt-tables");
     int fake_na = !strcmp(s, "receipt-genall-na"), controls = !strcmp(s, "receipt-controls");
     int worker_seal = !strcmp(s, "receipt-worker-seal");
@@ -404,7 +427,11 @@ stage_cleanup:
     }
     if (deliver) {
         const char *wt = ".claude/worktrees/v99.0.1";
-        const char *selected = blocked ? "fixture-edit.h" : "fixture-edit.txt";
+        const char *selected = interfaces ? (no_api ? "fixture-iface.txt" : "fixture-api.txt") :
+                               blocked ? "fixture-edit.h" : "fixture-edit.txt";
+        if (interfaces && !delivery_interface_fixture(fx, no_iface, no_api)) {
+            ck(0, s, "fixture-interface-policy"); goto done;
+        }
         F(c, sizeof c,
           "export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
           "git config user.name pcp && git config user.email pcp@example.invalid && "
@@ -447,8 +474,50 @@ stage_cleanup:
             ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
             goto done;
         }
-        F(c, sizeof c, "%s deliver --paths %s fixture-link fixture-delete --base origin/v99.0.1", invoke, selected);
+        if (lane_inputs) {
+            ck(run("printf 'cx/fixture-foreign.cx\\tA\\tmodel-tree\\n' >> build/lane-inputs.tsv", work) == 0,
+               s, "plant-foreign-lane-input-row");
+            F(c, sizeof c, "%s deliver --paths fixture-edit.txt build/lane-inputs.tsv --registered precommit-precheck-pass", invoke);
+            ck(run(c, work) == 2 && has_line(out, "derived output path=build/lane-inputs.tsv", "") &&
+               has_line(out, "reason=derived-output-selection", "precheck=not-run"), s, "foreign-lane-input-table-refused");
+            ck(!run("test -z \"$(git for-each-ref refs/deliver)\"", work), s, "refusal-has-no-ref");
+            ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+            goto done;
+        }
+        if (registration) {
+            if (run("printf 'batch\\ttools/check-verdict-receipt.cx\\tverdict-receipt\\tsource\\ttier=commit\\n' >> build/links.tsv", work)) {
+                ck(0, s, "foreign-link-fixture"); goto done;
+            }
+            F(c, sizeof c, "%s deliver --paths fixture-edit.txt build/links.tsv", invoke);
+            ck(run(c, work) == 2 && strstr(out, "reason=registration-id-required"),
+               s, "registry-path-without-id-refused");
+            ck(!run("test -z \"$(git for-each-ref refs/deliver)\"", work), s, "missing-id-has-no-ref");
+        }
+        if (interfaces) F(c, sizeof c, "%s deliver --paths %s%s", invoke, selected,
+                          no_opt ? "" : " --interface-derived");
+        else F(c, sizeof c, "%s deliver --paths %s fixture-link fixture-delete --base origin/v99.0.1%s", invoke, selected,
+               registration ? " build/links.tsv --registered precommit-precheck-pass" : "");
         rc = run(c, work);
+        if (no_opt) {
+            ck(rc == 2 && has_line(out, "reason=derived-output-selection", "precheck=not-run"),
+               s, "unselected-derived-output-refused");
+            ck(!run("test -z \"$(git for-each-ref refs/deliver)\"", work), s, "refusal-has-no-ref");
+            ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+            goto done;
+        }
+        if (interfaces) {
+            int api_ok = strstr(out, "PRECHECK_DERIVE\tlayer-api\tOK\t") != 0;
+            int iface_ok = strstr(out, "PRECHECK_DERIVE\tiface-hash\tOK\t") != 0;
+            ck(api_ok == !no_api && iface_ok == !no_iface && strstr(out, "PRECHECK_SUMMARY blocked=0 "),
+               s, "real-precheck-receipt-set");
+            if (no_api || no_iface) {
+                ck(rc == 1 && has_line(out, "reason=derived-output-unverified", "precheck=blocked"),
+                   s, "missing-same-run-ok-refused");
+                ck(!run("test -z \"$(git for-each-ref refs/deliver)\"", work), s, "refusal-has-no-ref");
+                ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+                goto done;
+            }
+        }
         if (blocked) {
             ck(rc == 1 && has_line(out, "DELIVERY\trc=1", "precheck=blocked") &&
                has_line(out, "private_preview_tree_differs_from_delivery", "verdict=BLOCKED"), s, "private-preview-blocks");
@@ -466,6 +535,29 @@ stage_cleanup:
             if (end_bind && end_summary)
                 printf("%.*s\n%.*s\n", (int)(end_bind - binding), binding,
                        (int)(end_summary - summary), summary);
+        }
+        const char *tree_prefix = "DELIVERY_TREE\tbase=";
+        const char *tree_line = strstr(out, tree_prefix);
+        char ids[83] = "";
+        if (tree_line) {
+            tree_line += strlen(tree_prefix);
+            if (strlen(tree_line) >= 87 && !strncmp(tree_line + 40, "\ttree=", 6) && tree_line[86] == '\n' &&
+                !tx_copy(ids, sizeof ids, tree_line, 40)) {
+                ids[40] = '\n';
+                if (!tx_copy(ids + 41, sizeof ids - 41, tree_line + 46, 40)) ids[81] = '\n';
+                else ids[0] = 0;
+            }
+        }
+        F(c, sizeof c, "set -eu; set -- $(git for-each-ref --format='%%(objectname)' refs/deliver/v99.0.1/cc); "
+                       "[ \"$#\" = 1 ]; git rev-parse \"$1^1\" \"$1^{tree}\"");
+        ck(ids[0] && run(c, work) == 0 && !strcmp(ids, out), s, "reported-tree-and-base-match-ref");
+        if (interfaces) {
+            F(c, sizeof c, "set -eu; set -- $(git for-each-ref --format='%%(objectname)' refs/deliver/v99.0.1/cc); "
+                           "[ \"$(git diff-tree --no-commit-id --name-only -r \"$1\")\" = '%s' ]; "
+                           "git show \"$1:%s\" | cmp - fixture-want.txt", selected, selected);
+            ck(run(c, work) == 0, s, "only-verified-output-in-ref");
+            ck(!run(index_state, work) && !strcmp(before, out), s, "shared-head-and-index-unchanged");
+            goto done;
         }
         F(c, sizeof c,
           "set -eu; set -- $(git for-each-ref --format='%%(objectname)' refs/deliver/v99.0.1/cc); [ \"$#\" = 1 ]; "

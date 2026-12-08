@@ -772,6 +772,18 @@ static int co_is_hex40(const char *s) {
     return 1;
 }
 
+static int co_version_branch(const char *br) {
+    if (br[0] != 'v') return 0;
+    int parts = 0, dig = 0;
+    for (const char *p = br + 1; ; p++) {
+        if (*p >= '0' && *p <= '9') { if (++dig > 6) return 0; }
+        else if ((*p == '.' || !*p) && dig) {
+            parts++; dig = 0;
+            if (!*p) return parts == 3;
+        } else return 0;
+    }
+}
+
 static int co_build_idx(const char *idx, const char *basec, const char **path, int np, const char *link, const char *del, char blob[][64], char *out, long ocap, const char **err_why, const char **err_path) {
     int k;
     if (sy_setenv("GIT_INDEX_FILE", idx, 1) != 0) { *err_why = "cannot bind private index"; *err_path = idx; return -1; }
@@ -1596,7 +1608,7 @@ int main(int argc, char **argv) {
     if (replay_deadline >= 0) replay_deadline += (int64_t)cl_batch_budget_ms() * 1000000LL;
     const char *msg = 0, *path[CO_MAX], *keys[CO_MAX]; int np = 0, k, a = 1, kept = 0, lost = 0, nreg = 0, refused = 0, mcont = 0;
     int dry = 0, emit_tree = 0, att = 0, derive = 0, derive_sel = 0, np0 = 0, nder = 0; long t_der = 0;
-    const char *prepare = 0, *receipt = 0, *receipt_id = 0, *expect_old = 0;
+    const char *prepare = 0, *receipt = 0, *receipt_id = 0, *expect_old = 0, *emit_target = 0;
     static char dpath[CO_MAX][400];   /* --derive: the derived files appended after the commit's own paths */ long t0 = sy_now_ms(), t_sel = 0, t_pend = 0, t_regm = 0, t_commit = 0, tc0; const char *fcls = "git-or-hook";
     char gatef[400] = "", idx[400], blob[CO_MAX][64], out[8192], root[4096];
     char link[CO_MAX];   /* 1 when --whole PATH is a symlink: commit 120000, blob = the target string */
@@ -1617,6 +1629,11 @@ int main(int argc, char **argv) {
         else if (tx_eqz(argv[a], "--emit-tree")) { if (emit_tree) co_die("usage", "duplicate --emit-tree"); emit_tree = 1; a++; }   /* build private index from --expect-old OLD, print COMMIT_OWN_TREE<TAB>TREE<TAB>OLD */
         else if (tx_eqz(argv[a], "--expect-old") && a + 1 < argc) { if (expect_old) co_die("usage", "duplicate --expect-old"); expect_old = argv[a + 1]; a += 2; }
         else if (tx_eqz(argv[a], "--expect-old")) co_die("usage", "--expect-old requires a 40-hex commit OID");
+        else if (tx_eqz(argv[a], "--emit-target")) {
+            if (emit_target || a + 1 >= argc || !co_version_branch(argv[a + 1]))
+                co_die("usage", "--emit-target requires one exact vX.Y.Z branch");
+            emit_target = argv[a + 1]; a += 2;
+        }
         else if (tx_eqz(argv[a], "-m") && a + 1 < argc) {   /* attribution lines are dropped (tools/cxlib/trailer.cx, owner 2026-11-20) */
             const char *s; msg = argv[a + 1];
             if (tr_strip(argv[a + 1])) { for (s = msg; *s == ' ' || *s == '\t' || *s == '\r' || *s == '\n'; s++) ; if (!*s) co_die("usage", "empty message after dropping attribution lines"); }
@@ -1681,27 +1698,28 @@ int main(int argc, char **argv) {
         co_emit_tree_mode = 1;
         mm_copy(co_emit_old_ref, sizeof co_emit_old_ref, expect_old, 40);
         co_emit_old_ref[40] = 0;
-    } else if (expect_old) {
-        co_die("usage", "--expect-old requires --emit-tree");
+    } else if (expect_old || emit_target) {
+        co_die("usage", "--expect-old and --emit-target require --emit-tree");
     }
     int co_w_branch = 1; /* fail closed: only exact main or vX.Y.Z is an integrator branch */
     {
-        char ref[180], *br;
+        char ref[180];
         char *bv[] = {"git", "symbolic-ref", "--quiet", "HEAD", 0};   /* full ref: --short is ambiguous with a same-name tag */
-        if (run(bv, ref, sizeof ref) == 0 && !strncmp(ref, "refs/heads/", 11) && ref[11]) {
-            br = ref + 11;
-            if (tx_eqz(br, "main")) {
-                co_w_branch = 0;
-            } else if (br[0] == 'v') {
-                int parts = 0, dig = 0, bad = 0;
-                for (long bi = 1; ; bi++) {
-                    char c = br[bi];
-                    if (c >= '0' && c <= '9') { dig++; if (dig > 6) { bad = 1; break; } }
-                    else if ((c == '.' || c == 0) && dig > 0) { parts++; dig = 0; if (c == 0) break; }
-                    else { bad = 1; break; }
-                }
-                if (!bad && parts == 3) co_w_branch = 0;
+        int brc = run(bv, ref, sizeof ref);
+        if (brc == 0 && !strncmp(ref, "refs/heads/", 11))
+            co_w_branch = !tx_eqz(ref + 11, "main") && !co_version_branch(ref + 11);
+        if (emit_target) {
+            char remote[100], oid[64];
+            char *rv[] = {"git", "rev-parse", "--verify", remote, 0};
+            /* A delivery selector never changes HEAD. The emit-tree path also
+             * verifies HEAD against expect_old before returning the tree. */
+            if (brc != 1 || cx_fmt(remote, sizeof remote, "refs/remotes/origin/%s", emit_target) ||
+                run(rv, oid, sizeof oid) || !tx_eqz(oid, expect_old)) {
+                fprintf(stderr, "COMMIT_OWN_FAIL\tclass=delivery-target-binding\n");
+                fprintf(stderr, "commit-own: REFUSE --emit-target must bind detached HEAD to the fetched version tip\n");
+                return 1;
             }
+            co_w_branch = 0;
         }
     }
     if (co_w_branch && derive) {

@@ -197,12 +197,13 @@ static void case_registered(int which) {
 static void case_registered_refuse(void) {
     char out[8192], script[4096];
     if (cx_fmt(script, sizeof script,
-        "cd %s/clone && " CO_MK CO_QUERY "mk zzrb1; printf 'zzother\\tsee\\tzzrb1\\n' >> tests/batches.tsv; "
+        "cd %s/clone && " CO_MK CO_QUERY "mk zzrb1 && printf 'zzother\\tsee\\tzzrb1\\n' >> tests/batches.tsv || exit 2; "
         "query tools/commit-own.cx -m misfire --registered zzrb1 > mf.out 2>&1; echo RC=$?; grep -c 'not a manifest row' mf.out; "
         "echo HEADROWS; git show HEAD:tests/batches.tsv | grep -c zzrb1; echo END", base, 0, 0, 0, 0)) die("script");
-    sh(script, out, sizeof out);
+    int rc = sh(script, out, sizeof out);
     {   const char *want = "RC=1\n1\nHEADROWS\n0\nEND";
-        ck(tx_find(out, tx_len(out, sizeof out), want, tx_len(want, 256)) >= 0, "registered-refuses-foreign-field-match"); }
+        ck(!rc && tx_find(out, tx_len(out, sizeof out), want, tx_len(want, 256)) >= 0, "registered-refuses-foreign-field-match"); }
+    if (rc) sy_eprintf("REGISTER_FIXTURE rc=%d\n%s\n", rc, out);
 }
 /* S2 (plans/devsvc.md 6): the commit failures seen in the devsvc event history, as cases.  --help exits 0;
    --dry-run builds the private index and runs the pre-commit hook without committing; a failed commit names its
@@ -217,6 +218,29 @@ static void s2_want(const char *script_tail, const char *want, const char *name)
     sh(script, out, sizeof out);
     ck(tx_find(out, tx_len(out, sizeof out), want, tx_len(want, 512)) >= 0, name);
     if (tx_find(out, tx_len(out, sizeof out), want, tx_len(want, 512)) < 0) sy_printf("GOT\t%s\n", out);   /* the evidence of a FAIL */
+}
+
+static void case_registered_emit_target(void) {
+    s2_want(
+        "set -eu; "
+        CO_MK "mk zzret; base=$(git rev-parse HEAD); "
+        "git update-ref refs/remotes/origin/v99.0.1 \"$base\"; git update-ref refs/remotes/origin/v99.0.2 \"$base^\"; "
+        "printf 'batch\\ttools/check-zzret.cx\\tzzret\\tsource\\ttier=commit\\n' >> build/links.tsv; "
+        "printf 'batch\\ttools/check-foreign.cx\\tforeign\\tsource\\ttier=commit\\n' >> build/links.tsv; "
+        "emit(){ " CO_RUN "--emit-tree --expect-old \"$base\" --registered zzret --whole tools/check-zzret.cx \"$@\"; }; "
+        "git switch -qc v99.0.1; emit > named.out 2> named.err; named=$(grep '^COMMIT_OWN_TREE' named.out | cut -f2); "
+        "git switch -q --detach; before=$(sha256sum .git/index); "
+        "emit > unbound.out 2> unbound.err; unbound=$(grep '^COMMIT_OWN_TREE' unbound.out | cut -f2); "
+        "test \"$named\" != \"$unbound\" && echo DETACHED_LOSES_ROW; "
+        "emit --emit-target v99.0.1 > target.out 2> target.err; target=$(grep '^COMMIT_OWN_TREE' target.out | cut -f2); "
+        "test \"$target\" = \"$named\" && echo MATCH; "
+        "git show \"$target:build/links.tsv\" | grep -c '^batch.*zzret.*tier=commit$'; "
+        "if git show \"$target:build/links.tsv\" | grep -q 'tools/check-foreign.cx'; then exit 1; fi; echo NO_FOREIGN; "
+        "if emit --emit-target v99.0.2 > wrong.out 2>&1; then exit 1; fi; "
+        "grep -c '^COMMIT_OWN_FAIL.class=delivery-target-binding' wrong.out; "
+        "test \"$(git rev-parse HEAD)\" = \"$base\" && test \"$(sha256sum .git/index)\" = \"$before\" && echo UNCHANGED",
+        "DETACHED_LOSES_ROW\nMATCH\n1\nNO_FOREIGN\n1\nUNCHANGED",
+        "registered-emit-target-preserves-only-manifest-links-on-detached-tip");
 }
 static void case_freeze_tlib(void) {
     s2_want(
@@ -625,6 +649,11 @@ int main(int argc, char **argv) {
            sy_setenv("COMMIT_GATE_FIXTURE_SOURCE",source,1)||
            sy_setenv("COMMIT_GATE_FIXTURE_PRODUCT",product,1))die("fixture-tool-env");
     }
+    if (g && (tx_eqz(g, "reg-refuse") || tx_eqz(g, "reg-emit-target"))) {
+        if (cx_fmt(prep, sizeof prep, "cd '%s' && UNISACC_LAUNCHER=\"$COMMIT_GATE_FIXTURE_PRODUCT\" "
+                                      "sh tools/std-bootstrap.sh >/dev/null", clone) ||
+            sh(prep, out, sizeof out)) die("registration fixture standard library");
+    }
     /* One case per batch: a single real commit costs ~30 s in this tool (its precommit gate plus git plus the
        checks), so two cases measure 60 s and cannot fit the 55 s budget.  Every case keeps its assertions and its
        own clone; the previous three-batch split is retired with every assertion carried over one-for-one.  The
@@ -640,6 +669,7 @@ int main(int argc, char **argv) {
     if (co_has(g, "reg-b", 0)) case_registered(2);
     if (co_has(g, "reg-c", 0)) case_registered(3);
     if (co_has(g, "reg-refuse", 0)) case_registered_refuse();
+    if (g && tx_eqz(g, "reg-emit-target")) case_registered_emit_target();
     if (g && !strncmp(g, "bench-", 6)) bench(g[6] - 0x30);
     if (co_has(g, "s2", 0)) { case_s2(0); case_s2(1); case_s2(2); }
     if (co_has(g, "s2b", 0)) case_s2(3);
