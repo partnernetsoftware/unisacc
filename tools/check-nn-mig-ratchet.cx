@@ -1,0 +1,88 @@
+#pragma cx use sys.fs
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+/* tools/check-nn-mig-ratchet.cx -- unit tests for tools/nn-mig-ratchet.cx. */
+
+static int g_failed = 0;
+
+static void ck(int ok, const char *name) {
+    printf("%s\tcheck-nn-mig-ratchet.%s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) g_failed++;
+}
+
+static int run_sh(const char *cmd, char *out, size_t cap) {
+    char *v[] = {"./tools/bound", "30", "/bin/sh", "-c", (char *)cmd, 0};
+    int fd = -1, pid = sy_spawn_pipe(v, 0, 0, &fd, 0);
+    int ex = 0, code = 0, sig = 0;
+    size_t n = 0;
+    if (out && cap) out[0] = 0;
+    if (pid <= 0) return -1;
+    while (out && n + 1 < cap) {
+        long r = sy_read(fd, out + n, (long)(cap - 1 - n));
+        if (r <= 0) break;
+        n += (size_t)r;
+    }
+    if (out && cap) out[n] = 0;
+    sy_close(fd);
+    if (sy_wait_status(pid, 0, &ex, &code, &sig) != pid || !ex) return -1;
+    return code;
+}
+
+int main(void) {
+    char dir[256], cmd[1024], out[4096], reg[320], f1[320];
+    if (cx_fmt(dir, sizeof dir, "/tmp/check-nn-mig-%d", (int)getpid())) return 2;
+    cx_rmtree(dir);
+    if (cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/src'", dir)) return 2;
+    run_sh(cmd, out, sizeof out);
+
+    /* Create a 60-line classic unit and an empty registry */
+    cx_fmt(reg, sizeof reg, "%s/reg.tsv", dir);
+    cx_write(reg, "unit\tpath\n", 10);
+    cx_fmt(f1, sizeof f1, "%s/src/big.cx", dir);
+    char big[1024]; size_t bl = 0;
+    for (int i = 0; i < 60; i++) { big[bl++] = 'x'; big[bl++] = '\n'; }
+    cx_write(f1, big, bl);
+
+    /* (1) Unregistered >50-line classic unit: report-only exits 0 with verdict=REPORT */
+    cx_fmt(cmd, sizeof cmd, "cd '%s' && sh %s/unisacc.com %s/tools/nn-mig-ratchet.cx -- --check-new --registry '%s' --files src/big.cx 2>/dev/null",
+           dir, ".", ".", reg);
+    /* Run from repo root using relative path via cd in subshell */
+    char cwd[512];
+    if (!getcwd(cwd, sizeof cwd)) return 2;
+    cx_fmt(cmd, sizeof cmd, "cd '%s' && sh '%s/unisacc.com' '%s/tools/nn-mig-ratchet.cx' -- --check-new --registry '%s' --files src/big.cx 2>/dev/null",
+           dir, cwd, cwd, reg);
+    int rc = run_sh(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "NN_MIG_FINDING\tfile=src/big.cx") && strstr(out, "verdict=REPORT"), "unregistered-report-only");
+
+    /* (2) Same in --strict -> rc=1 REFUSE */
+    cx_fmt(cmd, sizeof cmd, "cd '%s' && sh '%s/unisacc.com' '%s/tools/nn-mig-ratchet.cx' -- --check-new --strict --registry '%s' --files src/big.cx 2>/dev/null",
+           dir, cwd, cwd, reg);
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "verdict=REFUSE"), "unregistered-strict-refuse");
+
+    /* (3) Registered in registry -> PASS */
+    cx_write(reg, "unit\tpath\nbig\tsrc/big.cx\n", 25);
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "findings=0\tverdict=PASS"), "registered-pass");
+
+    /* (4) Freeze check: v0.2.19 exempt even with delta=0 */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/nn-mig-ratchet.cx -- --check-freeze --strict --version v0.2.19 --prev 0 --cur 0 2>/dev/null");
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "status=EXEMPT"), "v0219-exempt");
+
+    /* (5) Freeze check: v0.2.20 delta=2 -> REFUSE in strict; delta=3 -> PASS */
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/nn-mig-ratchet.cx -- --check-freeze --strict --version v0.2.20 --prev 0 --cur 2 2>/dev/null");
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc == 1 && strstr(out, "status=REFUSE"), "v0220-delta2-refuse");
+
+    cx_fmt(cmd, sizeof cmd, "sh ./unisacc.com tools/nn-mig-ratchet.cx -- --check-freeze --strict --version v0.2.20 --prev 0 --cur 3 2>/dev/null");
+    rc = run_sh(cmd, out, sizeof out);
+    ck(rc == 0 && strstr(out, "status=PASS"), "v0220-delta3-pass");
+
+    cx_rmtree(dir);
+    printf("check-nn-mig-ratchet failed=%d\n", g_failed);
+    if (!g_failed) printf("CHECK_NN_MIG_RATCHET\n");
+    return g_failed ? 1 : 0;
+}

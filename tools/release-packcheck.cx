@@ -16,13 +16,14 @@
  *     with a non-empty REASON, which prints PACK_APE REPACK_ALLOWED with both digests and the reason (rc 0).
  *     PASS: PACK_APE SAME sha256=H   rc 0
  * Reads only; no network, no repo writes. */
-#pragma unisa use sys.fs
-#pragma unisa use sys.sha
-#pragma unisa use sys.proc
-#pragma unisa use text.text
-#pragma unisa use text.fmt
-#pragma unisa use mem.heap
-#pragma unisa use cxlib.releaseversion
+#pragma cx use sys.fs
+#pragma cx use sys.sha
+#pragma cx use sys.proc
+#pragma cx use text.text
+#pragma cx use text.fmt
+#pragma cx use mem.heap
+#pragma cx use cxlib.releaseversion
+#pragma cx use cxlib.revinput
 
 static int refuse(const char *gate, const char *why, const char *a, const char *b) {
     printf("REFUSE\t%s\t%s\t%s\t%s\n", gate, why, a ? a : "-", b ? b : "-");
@@ -48,13 +49,50 @@ static int branch_of(const char *root, char *o, int cap) {
     return sy_wait_status(pid, 0, &ex, &code, &sig) == pid && ex && code == 0 && n > 0 ? 0 : -1;
 }
 static int do_slot(int argc, char **argv) {
-    const char *root = argv[2], *ver = 0, *br = 0, *source = "arg";
+    const char *root = argv[2], *ver = 0, *br = 0, *rev = 0, *source = "arg";
     char tsv[4400], have[24], bname[200], target[24];
     for (int i = 3; i < argc; i += 2) {
         if (i + 1 >= argc) return refuse("CHAIN_READY_VERSION_SLOT", "usage", argv[i], 0);
         if (tx_eqz(argv[i], "--version")) ver = argv[i + 1];
         else if (tx_eqz(argv[i], "--branch")) br = argv[i + 1];
+        else if (tx_eqz(argv[i], "--rev")) rev = argv[i + 1];
         else return refuse("CHAIN_READY_VERSION_SLOT", "usage", argv[i], 0);
+    }
+    if (rev) {
+        if (br) return refuse("CHAIN_READY_VERSION_SLOT", "rev-and-branch-mutually-exclusive", rev, br);
+        char *buf = 0; size_t bn = 0; char blob[65];
+        char br_ver[24]; int on_main = 0, n_vbr = 0;
+        if (ri_read(root, rev, "release/candidate.tsv", &buf, &bn, blob))
+            return refuse("CHAIN_READY_VERSION_SLOT", "rev-candidate-unreadable", rev, "release/candidate.tsv");
+        printf("INPUT\tpath=release/candidate.tsv\trev=%s\tblob=%s\n", rev, blob);
+        int prc = ri_parse_version(buf, bn, have);
+        free(buf);
+        if (prc) return refuse("CHAIN_READY_VERSION_SLOT", "slot-missing-or-not-one-valid-row", rev, blob);
+        if (ri_branch_contains(root, rev, br_ver, &on_main, &n_vbr))
+            return refuse("CHAIN_READY_VERSION_SLOT", "branch-contains-failed", rev, 0);
+        if (!on_main && n_vbr == 1) {
+            if (!tx_eqz(have, br_ver)) {
+                char a[256], b[256];
+                cx_fmt(a, sizeof a, "slot-rev-row=%s (%s:release/candidate.tsv blob %s)", have, rev, blob);
+                cx_fmt(b, sizeof b, "branch=v%s (refs/heads/v%s contains %s)", br_ver, br_ver, rev);
+                return refuse("CHAIN_READY_VERSION_SLOT", "slot-rev-differs-from-branch", a, b);
+            }
+            source = "rev-branch";
+        } else {
+            source = "rev-row";
+        }
+        if (ver) {
+            if (!rv_valid(ver)) return refuse("CHAIN_READY_VERSION_SLOT", "bad-target-version", ver, 0);
+            if (!tx_eqz(have, ver)) {
+                char a[256], b[128];
+                cx_fmt(a, sizeof a, "slot-rev-row=%s (%s:release/candidate.tsv blob %s)", have, rev, blob);
+                cx_fmt(b, sizeof b, "arg=--version %s", ver);
+                return refuse("CHAIN_READY_VERSION_SLOT", "slot-version-differs-from-arg", a, b);
+            }
+        }
+        printf("VERSION_SLOT\tOK\tversion=%s\ttarget=%s\tsource=%s\tblob=%s\texpect_self_report=unisacc %s\n",
+               have, have, source, blob, have);
+        return 0;
     }
     if (cx_fmt(tsv, sizeof tsv, "%s/release/candidate.tsv", root)) return refuse("CHAIN_READY_VERSION_SLOT", "path", root, 0);
     if (rv_load(tsv, have)) return refuse("CHAIN_READY_VERSION_SLOT", "slot-missing-or-not-one-valid-row", tsv, 0);
