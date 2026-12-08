@@ -304,6 +304,65 @@ static int cpd_run_r1b(void) {
         ck(ok, "r1b.detached-head-and-worktree-tamper-fail-closed");
     }
 
+    /* (5b) Delivery previews can bind one detached base to one private tree.
+       A real hook with the same environment remains a detached hook. */
+    {
+        char targetdir[CPD_PW];
+        if (cx_fmt(targetdir, sizeof targetdir, "%s/delivery-target", tmp) || sy_mkdir_all(targetdir, 0700) ||
+            !cpd_r1b_prep(cwd, targetdir, out) || cx_fmt(cmd, sizeof cmd,
+                "cd '%s' && git update-ref refs/remotes/origin/v9.9.9 HEAD && "
+                "git update-ref refs/remotes/origin/v9.9.9x HEAD && git update-ref refs/remotes/origin/main HEAD && "
+                "git commit --allow-empty -qm 'Other target tip' && git update-ref refs/remotes/origin/v9.9.8 HEAD && "
+                "git checkout -q --detach HEAD~1 && "
+                "printf 'delivered\\n' >> build/links.tsv && git add build/links.tsv", targetdir))
+            cpd_abort("delivery-target-fixture");
+        cpd_sh(cmd, out);
+        const char *claims[] = {"bound", "unbound", "tree", "tip", "hook", "suffix", "main", "traversal", "attached"};
+        const char *branches[] = {"v9.9.9", "v9.9.9", "v9.9.9", "v9.9.8", "v9.9.9",
+                                  "v9.9.9x", "main", "v9.9.9/../main", "v9.9.9"};
+        for (int i = 0; i < sizeof claims / sizeof *claims; i++) {
+            if (cx_fmt(cmd, sizeof cmd,
+                "cd '%s' && %s && unset UNISA_CONTAINER UNISACC_CONTAINER GIT_INDEX_FILE && "
+                "export UNISACC_PRECOMMIT_SERIAL=1 UNISACC_DELIVER_TARGET_BRANCH=%s; "
+                "%s; sh ./unisacc.com '%s/tools/precommit.cx' %s",
+                targetdir, i == 8 ? "git switch -qc delivery-bound" : "true", branches[i],
+                i == 1 ? "unset UNISACC_PRECHECK_EXPECT_TREE" :
+                i == 2 ? "export UNISACC_PRECHECK_EXPECT_TREE=$(git rev-parse 'HEAD^{tree}')" :
+                         "export UNISACC_PRECHECK_EXPECT_TREE=$(git write-tree)",
+                cwd, i == 4 ? "" : "-- --preview-ledgers")) cpd_abort("delivery-target-command");
+            int rc = ckk_sh("check-precommit-derive", cmd, out, CPD_OUT);
+            int admitted = ckk_has(out, CPD_OUT, "PRECHECK_DELIVERY_TARGET\tbranch=");
+            int refused = ckk_has(out, CPD_OUT, "derived-owner-refused");
+            char name[64];
+            if (cx_fmt(name, sizeof name, "r1b.delivery-target-%s", claims[i])) cpd_abort("delivery-target-name");
+            ck(i == 0 ? admitted && !refused : rc != 0 && !admitted &&
+               (i == 4 ? refused : ckk_has(out, CPD_OUT, "reason=delivery-target-binding")), name);
+        }
+        if (cx_fmt(cmd, sizeof cmd,
+            "cd '%s' && git switch -q --detach && "
+            "export FIXTURE_REAL_GIT=$(command -v git) FIXTURE_MARKER=\"$PWD/child-environment\" && "
+            "mkdir git-shim && cat > git-shim/git <<'EOF'\n"
+            "#!/bin/sh\n"
+            "if [ \"${1-}\" = write-tree ] && [ ! -e \"$FIXTURE_MARKER\" ]; then\n"
+            "  printf 'binding\\n' > \"$FIXTURE_MARKER\"\n"
+            "elif [ -e \"$FIXTURE_MARKER\" ]; then\n"
+            "  if [ \"${UNISACC_DELIVER_TARGET_BRANCH+x}${UNISACC_PRECHECK_EXPECT_TREE+x}\" ]; then\n"
+            "    printf 'leaked\\n' >> \"$FIXTURE_MARKER\"\n"
+            "  else printf 'clean\\n' >> \"$FIXTURE_MARKER\"; fi\n"
+            "fi\n"
+            "exec \"$FIXTURE_REAL_GIT\" \"$@\"\n"
+            "EOF\n"
+            "chmod +x git-shim/git && unset UNISA_CONTAINER UNISACC_CONTAINER GIT_INDEX_FILE && "
+            "export UNISACC_PRECOMMIT_SERIAL=1 UNISACC_DELIVER_TARGET_BRANCH=v9.9.9 "
+            "UNISACC_PRECHECK_EXPECT_TREE=$(git write-tree) && "
+            "PATH=\"$PWD/git-shim:$PATH\" sh ./unisacc.com '%s/tools/precommit.cx' -- --preview-ledgers; "
+            "grep -qx clean child-environment && ! grep -qx leaked child-environment", targetdir, cwd))
+            cpd_abort("delivery-target-child-command");
+        int child_rc = ckk_sh("check-precommit-derive", cmd, out, CPD_OUT);
+        ck(child_rc == 0 && ckk_has(out, CPD_OUT, "PRECHECK_DELIVERY_TARGET\tbranch=v9.9.9"),
+           "r1b.delivery-target-child-clean");
+    }
+
     /* (6) Independent generator discovery in chain-ready --judge genall catches drifted total=99 */
     {
         char df[CPD_PW]; int ok = 0;

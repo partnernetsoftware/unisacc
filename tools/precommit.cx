@@ -3183,8 +3183,43 @@ static int dg_is_version_branch(const char *br) {
     return parts == 3;
 }
 
+static char pc_delivery_branch[32];
+
+/* Preview-only authority for a detached delivery. The runner supplies a
+ * candidate tree and a target; the private index and fetched ref prove both. */
+static int pc_bind_delivery_branch(void) {
+    const char *branch = sy_env("UNISACC_DELIVER_TARGET_BRANCH");
+    if (!pc_preview_ledgers || !branch) return 0;
+    const char *expected = sy_env("UNISACC_PRECHECK_EXPECT_TREE");
+    char ref[80];
+    if (!dg_is_version_branch(branch) || !expected || strlen(expected) != 40 ||
+        cx_fmt(ref, sizeof ref, "refs/remotes/origin/%s", branch)) return 1;
+    long n = 0;
+    char *symbolic[] = {"git", "symbolic-ref", "-q", "HEAD", 0};
+    char *out = slurp_run(symbolic, &n);
+    int detached = slurp_last_rc == 1;
+    if (out) mm_free(out);
+    if (!detached) return 1;
+    char *revs[] = {"git", "rev-parse", "HEAD", ref, 0};
+    out = slurp_run(revs, &n);
+    int same = out && !slurp_last_rc && n == 82 && tx_same(out, 40, out + 41, 40);
+    if (out) mm_free(out);
+    if (!same) return 1;
+    char *write[] = {"git", "write-tree", 0};
+    out = slurp_run(write, &n);
+    same = out && !slurp_last_rc && n == 41 && tx_same(out, 40, expected, 40);
+    if (out) mm_free(out);
+    if (!same) return 1;
+    if (tx_copy(pc_delivery_branch, sizeof pc_delivery_branch, branch, strlen(branch))) return 1;
+    sy_printf("PRECHECK_DELIVERY_TARGET\tbranch=%s\ttree=%s\n", branch, expected);
+    sy_unsetenv("UNISACC_DELIVER_TARGET_BRANCH");
+    sy_unsetenv("UNISACC_PRECHECK_EXPECT_TREE");
+    return 0;
+}
+
 /* Fail-closed branch identity: only exact "main" or "vX.Y.Z" is an integrator context. */
 static int dg_is_window_branch(char *br, size_t cap) {
+    if (pc_delivery_branch[0] && !tx_copy(br, cap, pc_delivery_branch, strlen(pc_delivery_branch))) return 0;
     char *av[] = {"git", "branch", "--show-current", 0};   /* symbolic-ref --short answers heads/NAME when a tag NAME exists */
     long n = 0;
     char *o = slurp_run(av, &n);
@@ -4699,6 +4734,7 @@ static int precheck(int argc, char **argv) {
         } else if (tx_prefix(b + at, l, "PRECHECK_RUN ", 13) ||
                    tx_prefix(b + at, l, "PRECHECK_STAGE\t", 15) ||
                    tx_prefix(b + at, l, "PRECHECK_BASE_RETAINED ", 23) ||
+                   tx_prefix(b + at, l, "PRECHECK_DELIVERY_TARGET\t", sizeof "PRECHECK_DELIVERY_TARGET\t" - 1) ||
                    (tx_eqz(mode, "finish") && tx_prefix(b + at, l, "PRECHECK_FINAL ", 15)) ||
                    tx_prefix(b + at, l, "PRECHECK_DERIVE\t", 16) ||
                    tx_prefix(b + at, l, "PRECHECK_SLOT ", 14) ||
@@ -6661,6 +6697,11 @@ int main(int argc, char **argv) {
         }
     }
     if (pc_capture_work_top() != 0) { pc_mark_block("isolate", "getcwd-failed"); pc_emit_gate_fail(); return 1; }
+    if (pc_bind_delivery_branch()) {
+        pc_mark_block("derive", "delivery-target-binding");
+        pc_emit_gate_fail();
+        return 1;
+    }
     if (pc_version_roster_guard()) {
         pc_mark_block("version-roster", "version-roster-protected-path");
         pc_emit_gate_fail();

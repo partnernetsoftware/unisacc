@@ -46,6 +46,7 @@ description: 推进一个版本从排槽到公开与解冻的发布列车时调�
 ## (4) 运行方式
 
 - 整链用 `bg-candidate` 脱离终端以守护进程运行,用 Monitor 订阅终态,不定时轮询。
+- 不要在 `bg-candidate start` 外面再套 `tools/bound`:bound 在正常退出时也会认领并回收 setsid 后代(`tools/bound.c:415-416`、`470-472`),守护进程随之被杀,只留 STARTED 无 EXIT(2026-12-09 bea5a41f7 实证)。整链的时限由 bg-candidate 自带的 9000/9600 秒守护合同负责。
 - 观察超时不等于进程终态,核真实 PID/PGID 后再判。
 - 同一目录、起链、公开步骤同一时刻只有一个写手;并发起手式会互相删目录。
 
