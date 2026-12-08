@@ -7,6 +7,10 @@ on:
         description: Corrupt sys pin manifest_sha256 before std-materialize (negative acceptance test)
         required: false
         default: 'false'
+      s0_release_tag:
+        description: Optional S0 private draft release tag containing candidate unisacc.com for targeted probes
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -713,3 +717,100 @@ jobs:
           if ($oversize -notin @(-1073741795, -2147483645)) { throw "Expected oversized frame trap, got $oversize" }
           Write-Host "B5_OVERSIZE exit=$oversize"
           exit 0
+
+  s0-win-measure-probe:
+    if: ${{ inputs.s0_release_tag != '' }}
+    runs-on: windows-2025
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download S0 candidate APE from private draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.s0_release_tag }}
+        run: |
+          set -eu
+          . ./tools/repo-identity.sh
+          gh release download "$TAG" -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+          echo "S0_WIN_APE_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run tools/v01x-measure-probe.cx under 90s bound
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $logOut = Join-Path $env:RUNNER_TEMP 's0-measure-out.log'
+          $logErr = Join-Path $env:RUNNER_TEMP 's0-measure-err.log'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath (Resolve-Path '.\unisacc.com').Path -ArgumentList 'tools/v01x-measure-probe.cx','--' -NoNewWindow -PassThru -RedirectStandardOutput $logOut -RedirectStandardError $logErr
+          $done = $p.WaitForExit(90000)
+          $sw.Stop()
+          if (-not $done) {
+            Write-Host "S0_WIN_MEASURE_TIMEOUT elapsed_ms=$($sw.ElapsedMilliseconds) pid=$($p.Id)"
+            try { $p.Kill($true) } catch {}
+            [void]$p.WaitForExit(2000)
+          } else {
+            Write-Host "S0_WIN_MEASURE_EXIT code=$($p.ExitCode) elapsed_ms=$($sw.ElapsedMilliseconds)"
+          }
+          Write-Host '=== STDOUT TAIL ==='
+          if (Test-Path $logOut) { Get-Content $logOut | Select-Object -Last 40 }
+          Write-Host '=== STDERR TAIL ==='
+          if (Test-Path $logErr) { Get-Content $logErr | Select-Object -Last 40 }
+          if (-not $done -or $p.ExitCode -ne 0) { exit 1 }
+
+  s0-arm-stream-pipe:
+    if: ${{ inputs.s0_release_tag != '' }}
+    runs-on: macos-15
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download S0 candidate APE from private draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.s0_release_tag }}
+        run: |
+          set -eu
+          . ./tools/repo-identity.sh
+          gh release download "$TAG" -R "$REPO_SLUG" -p unisacc.com -O ./unisacc.com
+          chmod +x ./unisacc.com
+          echo "S0_ARM_APE_SHA=$(sha256sum ./unisacc.com | awk '{print $1}')"
+      - uses: ./.github/actions/std-materialize
+        with:
+          token: ${{ secrets.CX_PKGS_TOKEN }}
+          launcher: ./unisacc.com
+          require: true
+      - name: Run check-stream-pipe basic (cold + warm) with cache-root diagnostics
+        shell: bash
+        run: |
+          set -eu
+          echo "S0_ARM_ENV HOME=${HOME:-} XDG_CACHE_HOME=${XDG_CACHE_HOME:-} TMPDIR=${TMPDIR:-} UNISACC_CACHE=${UNISACC_CACHE:-}"
+          CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/unisacc"
+          rm -rf "$CACHE_DIR"
+          t0=$(python3 -c 'import time; print(int(time.time()*1000))')
+          sh ./unisacc.com tests/run.cx -- --batch stream-pipe
+          t1=$(python3 -c 'import time; print(int(time.time()*1000))')
+          COLD_MS=$((t1 - t0))
+          echo "S0_ARM_CACHE_AFTER_COLD dir=$CACHE_DIR files=$(find "$CACHE_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')"
+          t2=$(python3 -c 'import time; print(int(time.time()*1000))')
+          sh ./unisacc.com tests/run.cx -- --batch stream-pipe
+          t3=$(python3 -c 'import time; print(int(time.time()*1000))')
+          WARM_MS=$((t3 - t2))
+          echo "S0_ARM_STREAM_PIPE cold_ms=$COLD_MS warm_ms=$WARM_MS cache_dir=$CACHE_DIR"
