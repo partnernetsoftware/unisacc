@@ -892,6 +892,97 @@ int main(void) {
                has(out, "PREFLIGHT_ITEM\text-peer\tPASS\t") &&
                has(out, "verdict=PASS\tfailed=-\tnodes=4\t"),
                "parse2-bind-overlaps-external-in-slot-pool", out);
+
+            /* Bounded parse2-bind: short node timeout + detached setsid grandchild reaping + earlier parent deadline */
+            char hrepo[1200], hsub[1300], hgcmd[2400], t_h2[1200], t_h30[1200];
+            char gc1[1200], gc2[1200], hcmd[2400], htbl[2048];
+            cx_fmt(hrepo, sizeof hrepo, "%s/p2hang-repo", fx);
+            mk_dir(hrepo);
+            cx_fmt(hsub, sizeof hsub, "%s/build", hrepo); mk_dir(hsub);
+            cx_fmt(hsub, sizeof hsub, "%s/seed", hrepo); mk_dir(hsub);
+            cx_fmt(hsub, sizeof hsub, "%s/exec/parse2", hrepo); mk_dir(hsub);
+            cx_fmt(hsub, sizeof hsub, "%s/exec/facts", hrepo); mk_dir(hsub);
+            wr_file(hrepo, "build/version-seq.tsv", "slot\tversion\tclass\tstate\tnote\n1\t0.0.1\ttest\t已公开\tfixture\n");
+            wr_file(hrepo, "seed/gen.c",
+                "#define _POSIX_C_SOURCE 200809L\n"
+                "#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\n"
+                "int main(void){\n"
+                "  const char *p=getenv(\"PF_GC_PID_FILE\");\n"
+                "  pid_t c=fork();\n"
+                "  if(c==0){\n"
+                "    setsid();\n"
+                "    if(p){ FILE *f=fopen(p,\"w\"); if(f){ fprintf(f,\"%ld\\n\",(long)getpid()); fclose(f); } }\n"
+                "    sleep(60);\n"
+                "    _exit(0);\n"
+                "  }\n"
+                "  sleep(60);\n"
+                "  return 0;\n"
+                "}\n");
+            wr_file(hrepo, "exec/parse2/parenfold-template.tsv", "HANG_FIXTURE\n");
+            cx_fmt(hgcmd, sizeof hgcmd,
+                "cd '%s' && git init -q && git add --all && "
+                "git -c user.name=fx -c user.email=fx@local -c commit.gpgsign=false commit -q -m base && "
+                "git tag v0.0.1 && printf 'HANG_FIXTURE_2\\n' > exec/parse2/parenfold-template.tsv && "
+                "git add exec/parse2/parenfold-template.tsv && "
+                "git -c user.name=fx -c user.email=fx@local -c commit.gpgsign=false commit -q -m hang",
+                hrepo);
+            ck(ckk_sh("CHECK_CHAIN_PREFLIGHT", hgcmd, out, sizeof out) == 0, "parse2-hang-fixture-repo-init", out);
+
+            cx_fmt(t_h2, sizeof t_h2, "%s/tbl-p2-hang2.tsv", fx);
+            snprintf(htbl, sizeof htbl,
+                "name\tpatterns\tcmd\ttimeout_s\n"
+                "root-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item root-types\t10\n"
+                "snap-cache-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item snap-cache-types\t10\n"
+                "parse2-bind\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item parse2-bind\t2\n");
+            wr_file(fx, "tbl-p2-hang2.tsv", htbl);
+            cx_fmt(gc1, sizeof gc1, "%s/gc1.pid", fx);
+            cx_fmt(hcmd, sizeof hcmd,
+                "PF_GC_PID_FILE='%s' '%s' -- --table '%s' --root '%s' --repo '%s' --snap-base '%s' --rev HEAD --cold",
+                gc1, pf_bin, t_h2, root_ok, hrepo, snap_base);
+            long ht0 = sy_now_ms();
+            int hrc1 = ckk_sh("CHECK_CHAIN_PREFLIGHT", hcmd, out, sizeof out);
+            long hms1 = sy_now_ms() - ht0;
+            unsigned char *gcb1 = 0;
+            int64_t gcn1 = 0;
+            long gpid1 = 0;
+            if (sy_read_file(gc1, &gcb1, &gcn1, 64) == 0 && gcb1 && gcn1 > 0) {
+                gpid1 = strtol((const char *)gcb1, 0, 10);
+            }
+            if (gcb1) mm_free(gcb1);
+            int g1_dead = (gpid1 > 0 && kill((pid_t)gpid1, 0) != 0);
+            if (gpid1 > 0 && !g1_dead) kill((pid_t)gpid1, SIGKILL);
+            ck(hrc1 == 1 && hms1 < 8000 &&
+               has(out, "PREFLIGHT_ITEM\tparse2-bind\tFAIL\trc=142\t") &&
+               has(out, "detail=timeout") &&
+               has(out, "verdict=FAIL\tfailed=parse2-bind\t") &&
+               gpid1 > 0 && g1_dead,
+               "parse2-bind-short-timeout-reaps-setsid-grandchild", out);
+
+            cx_fmt(t_h30, sizeof t_h30, "%s/tbl-p2-hang30.tsv", fx);
+            snprintf(htbl, sizeof htbl,
+                "name\tpatterns\tcmd\ttimeout_s\n"
+                "root-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item root-types\t10\n"
+                "snap-cache-types\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item snap-cache-types\t10\n"
+                "parse2-bind\t*\tsh ./unisacc.com tools/chain-preflight.cx -- --item parse2-bind\t30\n");
+            wr_file(fx, "tbl-p2-hang30.tsv", htbl);
+            cx_fmt(gc2, sizeof gc2, "%s/gc2.pid", fx);
+            cx_fmt(hcmd, sizeof hcmd,
+                "PF_GC_PID_FILE='%s' ./tools/bound 2 '%s' -- --table '%s' --root '%s' --repo '%s' --snap-base '%s' --rev HEAD --cold",
+                gc2, pf_bin, t_h30, root_ok, hrepo, snap_base);
+            long ht1 = sy_now_ms();
+            int hrc2 = ckk_sh("CHECK_CHAIN_PREFLIGHT", hcmd, out, sizeof out);
+            long hms2 = sy_now_ms() - ht1;
+            unsigned char *gcb2 = 0;
+            int64_t gcn2 = 0;
+            long gpid2 = 0;
+            if (sy_read_file(gc2, &gcb2, &gcn2, 64) == 0 && gcb2 && gcn2 > 0) {
+                gpid2 = strtol((const char *)gcb2, 0, 10);
+            }
+            if (gcb2) mm_free(gcb2);
+            int g2_dead = (gpid2 > 0 && kill((pid_t)gpid2, 0) != 0);
+            if (gpid2 > 0 && !g2_dead) kill((pid_t)gpid2, SIGKILL);
+            ck(hrc2 != 0 && hms2 < 8000 && gpid2 > 0 && g2_dead,
+               "parse2-bind-parent-deadline-earlier-than-node-reaps-grandchild", out);
         }
     }
 

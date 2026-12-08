@@ -940,6 +940,20 @@ static int pf_run_cmd_with_compiler(const char *repo, const char *cmd, const cha
     return 1;
 }
 
+static int pf_find_bound(const char *repo, char *out, size_t cap) {
+    sy_stat_t st;
+    if (sy_stat("tools/bound", &st) == 0 && st.kind == 'f') {
+        return sy_realpath("tools/bound", out, cap) >= 0 ? 0 : cx_fmt(out, cap, "tools/bound");
+    }
+    if (repo && repo[0] && !tx_eqz(repo, ".")) {
+        char cand[2048];
+        if (!cx_fmt(cand, sizeof cand, "%s/tools/bound", repo) && sy_stat(cand, &st) == 0 && st.kind == 'f') {
+            return sy_realpath(cand, out, cap) >= 0 ? 0 : cx_fmt(out, cap, "%s", cand);
+        }
+    }
+    return -1;
+}
+
 int main(int argc, char **argv) {
     const char *root = ".", *repo = ".", *snap_base = 0, *rev = "none", *tpath = "tools/flows/chain-preflight.tsv";
     const char *item = 0, *ev_file = 0, *shard = "all", *sixtarget_comp = 0;
@@ -1039,6 +1053,8 @@ int main(int argc, char **argv) {
     int nfailed = 0, ran_nodes = 0, n_sixtarget = 0, has_pins = 0, has_snap = 0;
     int node_pids[32] = {0};
     int node_rcs[32] = {0};
+    int node_exit_rc[32] = {0};
+    long node_t0[32] = {0};
     int node_heavy[32] = {0};
     int node_forked[32] = {0};
     int active_total = 0, active_heavy = 0;
@@ -1118,7 +1134,8 @@ int main(int argc, char **argv) {
                 for (int j = 0; j < i; j++) {
                     if (node_pids[j] == (int)wpid) {
                         node_pids[j] = 0;
-                        node_rcs[j] = (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+                        node_exit_rc[j] = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 1);
+                        node_rcs[j] = (node_exit_rc[j] == 0) ? 0 : 1;
                         if (active_total > 0) active_total--;
                         if (node_heavy[j] && active_heavy > 0) active_heavy--;
                         matched = 1;
@@ -1134,22 +1151,56 @@ int main(int argc, char **argv) {
             }
             fflush(stdout);
             fflush(stderr);
+            node_t0[i] = sy_now_ms();
             int cpid = (int)fork();
             if (cpid == 0) {
                 char opath[512];
                 size_t opos = 0;
-                char *obuf = (char *)mm_alloc(16384);
+                char *obuf = 0;
                 int crc = 0;
-                if (!obuf) _exit(1);
-                obuf[0] = 0;
                 if (tx_eqz(nodes[i].name, "parse2-bind") &&
                     (tx_eqz(nodes[i].cmd, "builtin") || strstr(nodes[i].cmd, "--item parse2-bind") != 0)) {
+                    char bpath[2048], spath[2048], tbuf[32];
+                    if (!cx_fmt(opath, sizeof opath, "%s/pf-node-%d-%d.out", sy_tmpdir(), my_pid, i) &&
+                        pf_find_bound(repo, bpath, sizeof bpath) == 0 &&
+                        sy_realpath("/proc/self/exe", spath, sizeof spath) >= 0 &&
+                        !cx_fmt(tbuf, sizeof tbuf, "%d", nodes[i].timeout_s > 0 ? nodes[i].timeout_s : 30)) {
+                        int ofd = open(opath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                        if (ofd >= 0) {
+                            dup2(ofd, 1);
+                            close(ofd);
+                            char *bav[12];
+                            int bi = 0;
+                            bav[bi++] = bpath;
+                            bav[bi++] = tbuf;
+                            bav[bi++] = spath;
+                            bav[bi++] = "--item";
+                            bav[bi++] = "parse2-bind";
+                            bav[bi++] = "--repo";
+                            bav[bi++] = (char *)repo;
+                            bav[bi++] = "--rev";
+                            bav[bi++] = (char *)rev;
+                            if (force_cold) bav[bi++] = "--cold";
+                            bav[bi] = 0;
+                            execvp(bpath, bav);
+                            _exit(127);
+                        }
+                    }
+                    obuf = (char *)mm_alloc(16384);
+                    if (!obuf) _exit(1);
+                    obuf[0] = 0;
                     crc = item_parse2_bind_buf(repo, rev, force_cold, obuf, 16384);
                     opos = strlen(obuf);
                 } else if (tx_eqz(nodes[i].name, "chain-to-snap") && strstr(nodes[i].cmd, "--item chain-to-snap") != 0) {
+                    obuf = (char *)mm_alloc(16384);
+                    if (!obuf) _exit(1);
+                    obuf[0] = 0;
                     crc = item_chain_to_snap_buf(root, repo, eff_rev, snap_base, snap_prepped ? 0 : force_cold, obuf, 16384);
                     opos = strlen(obuf);
                 } else {
+                    obuf = (char *)mm_alloc(16384);
+                    if (!obuf) _exit(1);
+                    obuf[0] = 0;
                     int env_rc = 0;
                     const char *env_op = 0;
                     if (eff_rev && !tx_eqz(eff_rev, "none") && !tx_eqz(eff_rev, "HEAD")) {
@@ -1223,7 +1274,9 @@ int main(int argc, char **argv) {
                 if (w < 0 && errno == EINTR) continue;
                 break;
             }
-            node_rcs[i] = (w == (pid_t)node_pids[i] && WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+            node_exit_rc[i] = (w == (pid_t)node_pids[i] && WIFEXITED(st)) ? WEXITSTATUS(st)
+                            : ((w == (pid_t)node_pids[i] && WIFSIGNALED(st)) ? 128 + WTERMSIG(st) : 1);
+            node_rcs[i] = (node_exit_rc[i] == 0) ? 0 : 1;
             node_pids[i] = 0;
         }
         if (node_forked[i]) {
@@ -1237,7 +1290,12 @@ int main(int argc, char **argv) {
                 } else {
                     if (ob) mm_free(ob);
                     node_rcs[i] = 1;
-                    printf("PREFLIGHT_ITEM\t%s\tFAIL\trc=1\tms=0\tdetail=worker-missing-output\n", nodes[i].name);
+                    if (node_exit_rc[i] == 142) {
+                        printf("PREFLIGHT_ITEM\t%s\tFAIL\trc=142\tms=%ld\tdetail=timeout\n",
+                               nodes[i].name, sy_now_ms() - node_t0[i]);
+                    } else {
+                        printf("PREFLIGHT_ITEM\t%s\tFAIL\trc=1\tms=0\tdetail=worker-missing-output\n", nodes[i].name);
+                    }
                 }
                 sy_unlink(opath);
             }
