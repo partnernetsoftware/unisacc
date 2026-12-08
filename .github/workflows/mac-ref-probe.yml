@@ -193,7 +193,7 @@ jobs:
           chmod +x /tmp/mac-probe-assets/check-stream-pipe
           shasum -a 256 /tmp/mac-probe-assets/check-stream-pipe
 
-      - name: Run 3 fresh and 1 warm SP_PART=e-ref iterations
+      - name: Record cold APE install and run 3 fresh product-cache iterations
         timeout-minutes: 4
         env:
           CAND_SHA: ${{ inputs.candidate_sha }}
@@ -201,31 +201,55 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           ATTEMPT: ${{ github.run_attempt }}
           RUNNER_NAME: ${{ runner.name }}
+          ASSETS: /tmp/mac-probe-assets
         run: |
           set -euo pipefail
           CPU=$(sysctl -n machdep.cpu.brand_string 2>/dev/null | tr '\t\n' '  ' || echo "unknown")
           BOUND_MS=12000
           OUT="receipt.tsv"
           printf "candidate_commit\tape_sha256\trun_id\tattempt\tcell\tstage\tms\tbound_ms\tratio_pct\trc\trunner_cpu\titer\texecutor\tcache\trunner_name\n" > "$OUT"
-          WRAP="/tmp/mac-probe-assets/ape-wrap.sh"
-          printf '#!/bin/sh\nexec sh /tmp/mac-probe-assets/unisacc.com "$@" 2>> "$MAC_PROBE_PROD_STDERR"\n' > "$WRAP"
+          export MAC_PROBE_APE="$ASSETS/unisacc.com"
+          WRAP="$ASSETS/ape-wrap.sh"
+          printf '#!/bin/sh\nexec sh "$MAC_PROBE_APE" "$@" 2>> "$MAC_PROBE_PROD_STDERR"\n' > "$WRAP"
           chmod +x "$WRAP"
 
+          ROOT=$(mktemp -d "${RUNNER_TEMP:-/tmp}/mac-ref-probe.XXXXXXXX")
+          export HOME="$ROOT/home" XDG_CACHE_HOME="$ROOT/xdg"
+          mkdir "$HOME" "$XDG_CACHE_HOME" "$ROOT/tmp"
+          sh tools/bound --helper >/dev/null
+          INSTALL=$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+            open(my $receipt, ">&", \*STDOUT) or die "duplicate receipt fd: $!\n";
+            open(STDOUT, ">&", \*STDERR) or die "redirect install stdout: $!\n";
+            my $t0 = clock_gettime(CLOCK_MONOTONIC);
+            my $status = system("sh", "tools/bound", "30", "sh", $ARGV[0], "--version");
+            my $ms = int((clock_gettime(CLOCK_MONOTONIC) - $t0) * 1000 + 0.5);
+            my $rc = $status == -1 ? 127 : (($status & 127) ? 128 + ($status & 127) : $status >> 8);
+            printf {$receipt} "%d %d\n", $ms, $rc;
+          ' "$MAC_PROBE_APE")
+          read -r INSTALL_MS INSTALL_RC <<< "$INSTALL"
+          if [ "$INSTALL_RC" -eq 0 ] && ! compgen -G "$XDG_CACHE_HOME/unisacc/unisacc-*" >/dev/null; then INSTALL_RC=125; fi
+          printf "%s\t%s\t%s\t%s\tosx/x86_64\tmac-cold-install\t%s\t-\t-\t%s\t%s\t0\t-\tcold-install\t%s\n" \
+            "$CAND_SHA" "$APE_SHA" "$RUN_ID" "$ATTEMPT" "$INSTALL_MS" "$INSTALL_RC" "$CPU" "$RUNNER_NAME" >> "$OUT"
+          printf 'stage=mac-cold-install cold_install_ms=%s rc=%s\n' "$INSTALL_MS" "$INSTALL_RC"
+          if [ "$INSTALL_RC" -ne 0 ]; then exit "$INSTALL_RC"; fi
+
+          export TMPDIR="$ROOT/tmp"
           run_one() {
             ITER="$1"
             CACHE_KIND="$2"
             CACHE_DIR="$3"
-            SESS="/tmp/mac-probe-sess-${ITER}"
+            SESS="$TMPDIR/session-${ITER}"
             PROD_ERR="$PWD/prod-stderr-${ITER}.log"
             LOG="$PWD/check-iter-${ITER}.log"
-            rm -rf "$SESS" "$PROD_ERR" "$LOG" && mkdir -p "$CACHE_DIR" "$SESS" && : > "$PROD_ERR"
+            mkdir "$CACHE_DIR" "$SESS"
+            : > "$PROD_ERR"
             RES=$(UNISACC_CACHE_DIR="$CACHE_DIR" SP_PART=e-ref SP_SESSION="$SESS" UNISA_JOBS=1 UNISACC_TAPE_EXECUTOR_TRACE=1 MAC_PROBE_PROD_STDERR="$PROD_ERR" perl -MTime::HiRes=time -e '
               my $t0 = time();
               my $pid = fork();
               if ($pid == 0) {
                 open(STDOUT, ">", $ARGV[0]);
                 open(STDERR, ">&STDOUT");
-                exec("/tmp/mac-probe-assets/check-stream-pipe", $ARGV[1]);
+                exec($ARGV[2], $ARGV[1]);
                 exit(127);
               }
               eval {
@@ -237,7 +261,7 @@ jobs:
               my $rc = $@ ? 124 : (($? & 127) ? (128 + ($? & 127)) : ($? >> 8));
               my $ms = int((time() - $t0) * 1000 + 0.5);
               print "$ms $rc\n";
-            ' "$LOG" "$WRAP")
+            ' "$LOG" "$WRAP" "$ASSETS/check-stream-pipe")
             MS=$(printf "%s" "$RES" | awk '{print $1}')
             RC=$(printf "%s" "$RES" | awk '{print $2}')
             if [ "$RC" -eq 0 ]; then
@@ -254,10 +278,9 @@ jobs:
               "$CAND_SHA" "$APE_SHA" "$RUN_ID" "$ATTEMPT" "$MS" "$BOUND_MS" "$RATIO" "$RC" "$CPU" "$ITER" "$EXEC" "$CACHE_KIND" "$RUNNER_NAME" >> "$OUT"
           }
 
-          run_one 1 fresh /tmp/mac-probe-cache-1
-          run_one 2 fresh /tmp/mac-probe-cache-2
-          run_one 3 fresh /tmp/mac-probe-cache-3
-          run_one 4 warm  /tmp/mac-probe-cache-3
+          run_one 1 fresh "$ROOT/product-cache-1"
+          run_one 2 fresh "$ROOT/product-cache-2"
+          run_one 3 fresh "$ROOT/product-cache-3"
           cat "$OUT"
 
       - name: Upload receipt.tsv

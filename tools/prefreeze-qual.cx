@@ -287,7 +287,18 @@ typedef struct {
     char runner[128];
     int iters;
     int iter_mask;
+    long cold_install_ms;
 } MacRun;
+
+static long mac_ms(const char *s) {
+    long ms = 0;
+    int n = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9' || ++n > 9) return -1;
+        ms = ms * 10 + (*s - '0');
+    }
+    return n ? ms : -1;
+}
 
 static int cmd_mac_receipt(const char *table_path, const char *want_ape, const char *want_cand, const char *expect_exec, int report_only) {
     size_t n = 0;
@@ -315,8 +326,10 @@ static int cmd_mac_receipt(const char *table_path, const char *want_ape, const c
                 cols++;
                 p = (q < i + len) ? q + 1 : i + len + 1;
             }
-            if (cols >= 15 && strcmp(f[13], "fresh") == 0) {
-                if (strcmp(f[5], "mac-ref65") != 0) {
+            int install = cols == 15 && strcmp(f[5], "mac-cold-install") == 0;
+            if (cols == 15 && (install || strcmp(f[13], "fresh") == 0)) {
+                long ms = mac_ms(f[6]);
+                if (!install && strcmp(f[5], "mac-ref65") != 0) {
                     refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "wrong-stage(%s)", f[5]);
                 } else if (want_cand && want_cand[0] && strcmp(f[0], want_cand) != 0) {
                     refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "candidate-mismatch(%s)", f[0]);
@@ -324,16 +337,15 @@ static int cmd_mac_receipt(const char *table_path, const char *want_ape, const c
                     refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "ape-mismatch");
                 } else if (parse_dec_long(f[3]) != 1) {
                     refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "bad-attempt(%s)", f[3]);
-                } else if (strcmp(f[12], expect_exec) != 0) {
+                } else if (!install && strcmp(f[12], expect_exec) != 0) {
                     refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "executor-mismatch(%s)", f[12]);
-                } else if (parse_dec_long(f[9]) != 0) {
+                } else if (strcmp(f[9], "0") != 0) {
                     refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "nonzero-rc(%s)", f[9]);
+                } else if (ms < 0 || strcmp(f[4], "osx/x86_64") != 0 || !f[2][0] ||
+                           (install && (strcmp(f[11], "0") != 0 || strcmp(f[13], "cold-install") != 0 ||
+                                        strcmp(f[7], "-") != 0 || strcmp(f[8], "-") != 0 || strcmp(f[12], "-") != 0))) {
+                    refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "bad-mac-row(%s)", f[2]);
                 } else {
-                    long ms = parse_dec_long(f[6]);
-                    if (ms > max_ms) max_ms = ms;
-                    if (ms > 12000) {
-                        refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "over-bound-12000(%ld)", ms);
-                    }
                     int idx = -1;
                     for (int r = 0; r < nruns; r++) if (!strcmp(runs[r].run_id, f[2])) { idx = r; break; }
                     if (idx < 0 && nruns < 32) {
@@ -342,8 +354,21 @@ static int cmd_mac_receipt(const char *table_path, const char *want_ape, const c
                         tx_copy(runs[idx].runner, sizeof runs[idx].runner, f[14], strlen(f[14]));
                         runs[idx].iters = 0;
                         runs[idx].iter_mask = 0;
+                        runs[idx].cold_install_ms = -1;
                     }
-                    if (idx >= 0) {
+                    if (idx < 0) {
+                        refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "too-many-mac-runs");
+                    } else if (install) {
+                        if (runs[idx].cold_install_ms >= 0) {
+                            refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "duplicate-cold-install(%s)", f[2]);
+                        } else {
+                            runs[idx].cold_install_ms = ms;
+                        }
+                    } else {
+                        if (ms > max_ms) max_ms = ms;
+                        if (ms > 12000) {
+                            refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "over-bound-12000(%ld)", ms);
+                        }
                         long it = parse_dec_long(f[11]);
                         if (it < 1 || it > 3 || (runs[idx].iter_mask & (1 << (int)it))) {
                             refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "duplicate-or-bad-iter(%s=%ld)", f[2], it);
@@ -363,6 +388,11 @@ static int cmd_mac_receipt(const char *table_path, const char *want_ape, const c
         refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "insufficient-runs(%d)", nruns);
     }
     for (int r = 0; r < nruns; r++) {
+        if (runs[r].cold_install_ms < 0) {
+            refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "missing-cold-install(%s)", runs[r].run_id);
+        } else {
+            printf("MAC_COLD_INSTALL\trun_id=%s\tcold_install_ms=%ld\n", runs[r].run_id, runs[r].cold_install_ms);
+        }
         if (runs[r].iters != 3 || runs[r].iter_mask != 0x0e) {
             refused++; if (!first_reason[0]) (void)cx_fmt(first_reason, sizeof first_reason, "incomplete-iters(%s=%d)", runs[r].run_id, runs[r].iters);
         }
