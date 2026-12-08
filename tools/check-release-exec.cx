@@ -1369,7 +1369,7 @@ static void part_f(void) {
             git("rev-parse", "HEAD", 0, 0, 0, fhead, sizeof fhead)) die("F5 freeze commit");
         rc = rx("--dry", 0, 0, 0);
         cx_fmt(want, sizeof want, "GATE\t1\tF_CHAIN_REV\tPASS\tchain_rev=%s head=%s files=build/freeze.tsv", base, fhead);
-        ck(strstr(out, want) != 0 && !strstr(out, "F_NOT_CHAIN_REV"), "F5.freeze-content-equal-chain-rev-pass");
+        ck(rc == 0 && strstr(out, want) != 0 && !strstr(out, "F_NOT_CHAIN_REV"), "F5.freeze-content-equal-chain-rev-pass");
         if (put(fx, "src/a.c", "int a;\n") || git("add", "--", "src/a.c", 0, 0, 0, 0) ||
             git("commit", "-qm", "prod-edit", 0, 0, 0, 0)) die("F5 prod commit");
         rc = rx("--dry", 0, 0, 0);
@@ -1393,7 +1393,7 @@ static void part_f(void) {
         { char rbuf[256]; cx_fmt(rbuf, sizeof rbuf, "# freeze=%s\nRATCHETS\tok=15\tfail=0\n", base);
           if (put(fx, "release/evidence/0.0.99/ratchets.txt", rbuf)) die("F6 ratchets"); }
         rc = rx("--preflight", 0, 0, 0);
-        cx_fmt(want, sizeof want, "GATE\t1\tRATCHETS_CONTENT\tPASS\tchain_rev=%s head=%s files=build/freeze.tsv", base, fhead);
+        cx_fmt(want, sizeof want, "GATE\t1\tRATCHETS_CONTENT\tPASS\tsaved=%s cand_commit=%s files=build/freeze.tsv", base, fhead);
         ck(strstr(out, want) != 0 && strstr(out, "GATE\t1\tRATCHETS\tPASS\t") != 0, "F6.freeze-content-equal-ratchets-pass");
         if (put(fx, "src/a.c", "int a;\n") || git("add", "--", "src/a.c", 0, 0, 0, 0) ||
             git("commit", "-qm", "prod-edit", 0, 0, 0, 0) ||
@@ -1431,6 +1431,54 @@ static void part_f(void) {
         rc = rx("--dry", 0, 0, 0);
         candidate_input = "release/candidate.tsv";
         ck(strstr(out, "GATE\t1\tRATCHETS\tPASS\t") != 0 && sy_exists(rp) == 0, "F7.freeze-content-equal-frozen-checkout-prod-neg");
+
+        /* GK1-GK3: foreign FREEZE row negative, reverse-direction ratchets negative, non-hex saved negative */
+        fixture(99, 0, 0, 1);
+        sy_mkdir(bdir, 0755); sy_mkdir(sdir, 0755);
+        { char *cpv[] = {"cp", bsrc, bcsrc, bdir, 0}; if (sh(cpv, root, 0, 0)) die("G1 bound copy"); }
+        if (git("rev-parse", "HEAD", 0, 0, 0, base, sizeof base)) die("G1 base");
+        { char p[4500]; char *t; cx_fmt(p, sizeof p, "%s/release/candidate.tsv", fx); t = slurp(p);
+          char *oid = t ? strstr(t, fx_head) : 0;
+          if (!oid || tlen(base) != 40) die("G1 base cand");
+          memcpy(oid, base, 40); put(fx, "release/candidate.tsv", t); free(t); set_fx_chain_rev(base); }
+        if (cx_fmt(row, sizeof row, "0.0.99-FREEZE\t%s\tfixture-owner\t4102444800\tsrc\n9.9.9-FREEZE\t%s\tevil\t4102444800\tsrc\n", base, base) ||
+            put(fx, "build/freeze.tsv", row) ||
+            git("add", "--", "build/freeze.tsv", 0, 0, 0, 0) ||
+            git("commit", "-qm", "freeze-foreign", 0, 0, 0, 0) ||
+            git("rev-parse", "HEAD", 0, 0, 0, fhead, sizeof fhead)) die("G1 freeze commit");
+        rc = rx("--dry", 0, 0, 0);
+        ck(rc == 0 && strstr(out, "GATE\t1\tF_CHAIN_REV\tDEFERRED\tHEAD=") != 0 && strstr(out, "invalid-freeze-row") != 0 && !strstr(out, "GATE\t1\tF_CHAIN_REV\tPASS"), "GK1.foreign-freeze-row-dry-refuses");
+        { char rbuf[256]; cx_fmt(rbuf, sizeof rbuf, "# freeze=%s\nRATCHETS\tok=15\tfail=0\n", fhead);
+          if (put(fx, "release/evidence/0.0.99/ratchets.txt", rbuf)) die("G3 ratchets"); }
+        rc = rx("--preflight", 0, 0, 0);
+        ck(rc == 2 && strstr(out, "RELEASE_EXEC_GATE_RATCHETS") != 0 && !strstr(out, "RATCHETS_CONTENT\tPASS") && !strstr(out, "GATE\t1\tRATCHETS\tPASS"), "GK3.reverse-direction-ratchets-refuses");
+        { char rbuf[256]; cx_fmt(rbuf, sizeof rbuf, "# freeze=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\nRATCHETS\tok=15\tfail=0\n");
+          if (put(fx, "release/evidence/0.0.99/ratchets.txt", rbuf)) die("G2 ratchets"); }
+        rc = rx("--preflight", 0, 0, 0);
+        ck(rc == 2 && strstr(out, "RELEASE_EXEC_GATE_RATCHETS") != 0 && !strstr(out, "GATE\t1\tRATCHETS\tPASS"), "GK2.nonhex-saved-refuses");
+        ck(strstr(out, "saved ratchets invalid freeze sha") != 0, "GK2.nonhex-saved-text");
+
+        /* GK4: freeze commit also commits candidate.tsv commit col; clean tree; persist then read back */
+        fixture(99, 0, 0, 1);
+        sy_mkdir(bdir, 0755); sy_mkdir(sdir, 0755);
+        { char *cpv[] = {"cp", bsrc, bcsrc, bdir, 0}; if (sh(cpv, root, 0, 0)) die("G4 bound copy"); }
+        { char p[4500]; char *t; cx_fmt(p, sizeof p, "%s/release/candidate.tsv", fx); t = slurp(p);
+          char *oid = t ? strstr(t, fx_head) : 0; if (!oid) die("G4 cand");
+          memcpy(oid, "1111111111111111111111111111111111111111", 40); put(fx, "release/candidate.tsv", t);
+          if (git("add", "--", "release/candidate.tsv", 0, 0, 0, 0) || git("commit", "-qm", "chain-rev", 0, 0, 0, 0) ||
+              git("rev-parse", "HEAD", 0, 0, 0, base, sizeof base)) die("G4 base commit");
+          oid = strstr(t, "1111111111111111111111111111111111111111"); memcpy(oid, base, 40); put(fx, "release/candidate.tsv", t); free(t); set_fx_chain_rev(base); }
+        if (cx_fmt(row, sizeof row, "0.0.99-FREEZE\t%s\tfixture-owner\t4102444800\tsrc\n", base) ||
+            put(fx, "build/freeze.tsv", row) ||
+            git("add", "--", "build/freeze.tsv", "release/candidate.tsv", 0, 0, 0) ||
+            git("commit", "-qm", "freeze+cand", 0, 0, 0, 0) ||
+            git("rev-parse", "HEAD", 0, 0, 0, fhead, sizeof fhead)) die("G4 freeze commit");
+        sy_unlink(rp);
+        rc = rx("--dry", 0, 0, 0);
+        cx_fmt(want, sizeof want, "GATE\t1\tF_CHAIN_REV\tPASS\tchain_rev=%s head=%s files=build/freeze.tsv,release/candidate.tsv", base, fhead);
+        ck(rc == 0 && strstr(out, want) != 0 && strstr(out, "source=frozen-HEAD") != 0 && sy_exists(rp) == 1, "GK4.committed-candidate-freeze-pass-and-persist");
+        rc = rx("--dry", 0, 0, 0);
+        ck(rc == 0 && strstr(out, "GATE\t1\tRATCHETS\tPASS\t15/0 source=evidence") != 0, "GK4.second-dry-reads-receipt");
     }
     chain_waive = 0;
 }
