@@ -14,6 +14,7 @@
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 #pragma unisa use cxlib.netpack
+#pragma cx use cxlib.exitclass
 
 static int g_pass, g_fail;
 static void ck(int ok, const char *name) {
@@ -28,6 +29,7 @@ int main(void) {
     char eb_bin[640], base_cx[640], base_bin[640], ctor_cx[640], ctor_bin[640], fail_cx[640], fail_bin[640];
     char outdir[640], outdir2[640], outdir3[640], outdir_short[640], outdir_base[640];
     char p3[640], p3_repo[640], cmd[4096], out[65536], out_base[65536];
+    char short_root[640], short_p3[640];
     if (sy_realpath(".", repo, sizeof repo) < 0) return 2;
     if (sy_mkdtemp(sy_tmpdir(), "eb-lp-", base, sizeof base) != 0) return 2;
 
@@ -49,6 +51,8 @@ int main(void) {
         cx_fmt(outdir_base, sizeof outdir_base, "%s/eb_base", base) ||
         cx_fmt(p3, sizeof p3, "%s/unisacc.com", long_root) ||
         cx_fmt(p3_repo, sizeof p3_repo, "%s/unisacc.com", repo) ||
+        cx_fmt(short_root, sizeof short_root, "%s/short", base) ||
+        cx_fmt(short_p3, sizeof short_p3, "%s/unisacc.com", short_root) ||
         sy_mkdir_all(long_root, 0755) ||
         sy_mkdir_all(outdir, 0755) || sy_mkdir_all(outdir2, 0755) || sy_mkdir_all(outdir3, 0755) ||
         sy_mkdir_all(outdir_short, 0755) || sy_mkdir_all(outdir_base, 0755)) {
@@ -66,7 +70,15 @@ int main(void) {
         "}\n";
     const char *fail_src =
         "#pragma unisa use sys.io\n"
-        "int main(void) {\n"
+        "#pragma cx use cxlib.exitclass\n"
+        "int main(int argc, char **argv) {\n"
+        "    for (int i = 1; i < argc; i++) {\n"
+        "        if (!strcmp(argv[i], \"--link-only\")) {\n"
+        "            for (int j = 1; j < argc; j++) if (!strcmp(argv[j], \"lnx/arm64\")) {\n"
+        "                sy_eprintf(\"entry-build: entry.elf TIMEOUT rc 142\\n\"); return EC_TIMEOUT_INNER;\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
         "    sy_printf(\"diag-stdout-line-1\\n\");\n"
         "    return 2;\n"
         "}\n";
@@ -78,20 +90,21 @@ int main(void) {
 
     /* Stage sealed long_root + compile new entry-build, base a30661822 entry-build, and helper ctors in parallel */
     if (cx_fmt(cmd, sizeof cmd,
-               "R='%s'; B='%s'; L='%s'; "
+               "R='%s'; B='%s'; L='%s'; S='%s'; "
                "ln -sf \"$R/cxroot.tsv\" \"$R/tools\" \"$R/cx\" \"$R/include\" \"$R/ext\" \"$R/src\" \"$B/\" && "
                "(mkdir -p \"$L/tools\" \"$L/build\" && "
-               " cp -a \"$R/include\" \"$R/src\" \"$R/cx\" \"$R/ext\" \"$R/cxroot.tsv\" \"$L/\" && "
+               " cp -a \"$R/include\" \"$R/src\" \"$R/cxroot.tsv\" \"$L/\" && "
+               " cp -a \"$R/cx/.\" \"$L/cx\" && cp -a \"$R/ext/.\" \"$L/ext\" && "
                " cp -a \"$R/build/chain-facts.tsv\" \"$L/build/\" && "
                " cp -a \"$R/tools/bound\" \"$R/tools/bound.c\" \"$R/tools/entry-build.cx\" \"$L/tools/\" && "
-               " cp -L \"$R/unisacc.com\" \"$L/unisacc.com\") & p1=$!; "
+               " cp -L \"$R/unisacc.com\" \"$L/unisacc.com\" && cp -a \"$L\" \"$S\") & p1=$!; "
                "(sh ./unisacc.com tools/entry-build.cx -o '%s') & p2=$!; "
                "(if git cat-file -e a30661822:tools/entry-build.cx 2>/dev/null; then "
                "  git show a30661822:tools/entry-build.cx > '%s' && "
                "  sh ./unisacc.com '%s' -o '%s'; fi) & p3=$!; "
                "(sh ./unisacc.com '%s' -o '%s' && sh ./unisacc.com '%s' -o '%s') & p4=$!; "
                "wait $p1 && wait $p2 && wait $p3 && wait $p4",
-               repo, base, long_root, eb_bin, base_cx, base_cx, base_bin, ctor_cx, ctor_bin, fail_cx, fail_bin)) {
+               repo, base, long_root, short_root, eb_bin, base_cx, base_cx, base_bin, ctor_cx, ctor_bin, fail_cx, fail_bin)) {
         (void)sy_remove_all(base);
         return 2;
     }
@@ -113,19 +126,19 @@ int main(void) {
         ck(has_units, "cx-plan-passes-on-ge-200-char-root-path");
 
         /* 2. Fixed short-root parity vs base a30661822 (plan output + object set byte-for-byte) */
-        char *vshort[] = {eb_bin, repo, p3_repo, outdir_short, "--closure-list", 0};
-        int rc_s1 = run_cmd(repo, vshort, out, sizeof out, 25);
+        char *vshort[] = {eb_bin, short_root, short_p3, outdir_short, "--closure-list", 0};
+        int rc_s1 = run_cmd(short_root, vshort, out, sizeof out, 25);
         int parity_ok = 0;
         sy_stat_t bst;
         if (sy_lstat(base_bin, &bst) == 0 && bst.kind == 'f' && bst.size > 0) {
-            char *vb[] = {base_bin, repo, p3_repo, outdir_base, "--closure-list", 0};
-            int rc_b = run_cmd(repo, vb, out_base, sizeof out_base, 25);
+            char *vb[] = {base_bin, short_root, short_p3, outdir_base, "--closure-list", 0};
+            int rc_b = run_cmd(short_root, vb, out_base, sizeof out_base, 25);
             int plan_eq = (rc_s1 == 0 && rc_b == 0 && tx_eqz(out, out_base));
-            char *vo1[] = {eb_bin, repo, p3_repo, outdir_short, "--only", "bind.o", 0};
-            char *vo2[] = {base_bin, repo, p3_repo, outdir_base, "--only", "bind.o", 0};
+            char *vo1[] = {eb_bin, short_root, short_p3, outdir_short, "--only", "bind.o", 0};
+            char *vo2[] = {base_bin, short_root, short_p3, outdir_base, "--only", "bind.o", 0};
             char dummy[4096];
-            int ro1 = plan_eq ? run_cmd(repo, vo1, dummy, sizeof dummy, 20) : -1;
-            int ro2 = (ro1 == 0) ? run_cmd(repo, vo2, dummy, sizeof dummy, 20) : -1;
+            int ro1 = plan_eq ? run_cmd(short_root, vo1, dummy, sizeof dummy, 20) : -1;
+            int ro2 = (ro1 == 0) ? run_cmd(short_root, vo2, dummy, sizeof dummy, 20) : -1;
             char b1[700], b2[700];
             size_t n1 = 0, n2 = 0;
             char *d1 = 0, *d2 = 0;
@@ -141,7 +154,7 @@ int main(void) {
             sy_printf("BASE_PARITY\tmode=git-a30661822\tplan_eq=%d\tobj_eq=%d\n", plan_eq, obj_eq);
         } else {
             /* Single-commit shallow layout (register.cx selftest): verify deterministic short-root plan */
-            int rc_s2 = run_cmd(repo, vshort, out_base, sizeof out_base, 25);
+            int rc_s2 = run_cmd(short_root, vshort, out_base, sizeof out_base, 25);
             parity_ok = (rc_s1 == 0 && rc_s2 == 0 && tx_eqz(out, out_base) && strstr(out, "bind_m1_impl.cx") != 0);
             sy_printf("BASE_PARITY\tmode=shallow-deterministic\tplan_eq=%d\n", parity_ok);
         }
@@ -159,15 +172,15 @@ int main(void) {
         ck(cap_ok, "cx-plan-cap-overflow-named-refusal-and-zero-leftover-procs");
 
         /* 4. Long-field (>=576 bytes) refusal: named REFUSE cx-plan plan-path-too-long, never silent skip */
-        char *vtl[] = {eb_bin, repo, p3_repo, outdir2, ctor_bin, "--closure-list", 0};
-        int rc_tl = run_cmd(repo, vtl, out, sizeof out, 25);
+        char *vtl[] = {eb_bin, short_root, short_p3, outdir2, ctor_bin, "--closure-list", 0};
+        int rc_tl = run_cmd(short_root, vtl, out, sizeof out, 25);
         int tl_ok = (rc_tl == 2 && strstr(out, "REFUSE cx-plan plan-path-too-long") != 0);
         if (!tl_ok) sy_eprintf("DIAG_TL\trc_tl=%d\tout=%.200s\n", rc_tl, out);
         ck(tl_ok, "cx-plan-path-ge-576-emits-named-refusal");
 
         /* 5. Child non-zero (rc=2, empty stderr): emits named child-failed diagnostic + stdout head + keeps .rr */
-        char *vfail[] = {eb_bin, repo, p3_repo, outdir3, fail_bin, "--closure-list", 0};
-        int rc_fail = run_cmd(repo, vfail, out, sizeof out, 25);
+        char *vfail[] = {eb_bin, short_root, short_p3, outdir3, fail_bin, "--closure-list", 0};
+        int rc_fail = run_cmd(short_root, vfail, out, sizeof out, 25);
         char rr_chk[1024], rr_out[256];
         int has_rr = (!cx_fmt(rr_chk, sizeof rr_chk, "ls '%s'/*.rr >/dev/null 2>&1", outdir3) &&
                       run_cmd(repo, (char *[]){"sh", "-c", rr_chk, 0}, rr_out, sizeof rr_out, 5) == 0);
@@ -179,6 +192,51 @@ int main(void) {
                        has_rr);
         if (!fail_ok) sy_eprintf("DIAG_CHILD\trc=%d\thas_rr=%d\tout=%.300s\n", rc_fail, has_rr, out);
         ck(fail_ok, "cx-plan-child-failed-emits-root-rc-rr-and-keeps-rr");
+
+        char watchdog[640], probe[640], tiny_src[640], tiny_obj[640];
+        const char *shim = "#!/bin/sh\n"
+            "[ \"$1\" = 40 ] && [ \"$2\" = sh ] && [ \"$4\" = -b ] && [ \"$5\" = lnx/arm64 ] || exit 2\n"
+            "shift\n"
+            "\"$@\" || exit 2\n"
+            "printf 'WATCHDOG_FIXTURE_LINKED\\n' >&2\n"
+            "exit 142\n";
+        const char *tiny = "int main(void) { return 0; }\n";
+        if (cx_fmt(watchdog,sizeof watchdog,"%s/link-watchdog",base) ||
+            cx_fmt(probe,sizeof probe,"%s/probe.tsv",outdir3) ||
+            cx_fmt(tiny_src,sizeof tiny_src,"%s/probe.c",base) ||
+            cx_fmt(tiny_obj,sizeof tiny_obj,"%s/probe.o",base) ||
+            cx_write(tiny_src,tiny,strlen(tiny)) ||
+            cx_write(watchdog,shim,strlen(shim)) || chmod(watchdog,0700)) return 2;
+        char *vobj[]={"sh",p3_repo,"-c","-b","lnx/arm64","-o",tiny_obj,tiny_src,0};
+        if (run_cmd(repo,vobj,out,sizeof out,15)) { sy_eprintf("%s",out); return 2; }
+        char *vprobe[]={eb_bin,"--link-watchdog-fixture",watchdog,p3_repo,repo,outdir3,tiny_obj,0};
+        int pc=run_cmd(repo,vprobe,out,sizeof out,15);
+        size_t recn=0; char *record=cx_read(probe,&recn);
+        ck(pc==EC_TIMEOUT_INNER && record && strstr(record,"failed_phase\tentry.elf\nfailed_class\tTIMEOUT\nfailed_rc\t142\n") &&
+           strstr(out,"WATCHDOG_FIXTURE_LINKED") && strstr(out,"entry-build: entry.elf TIMEOUT rc 142"),
+           "entry-link-watchdog-status-and-original-receipt");
+        mm_free(record);
+        vprobe[2] = tiny_obj; /* Not executable: transport failure is not a timeout. */
+        pc=run_cmd(repo,vprobe,out,sizeof out,15);
+        record=cx_read(probe,&recn);
+        ck(pc==1 && record && strstr(record,"failed_phase\tentry.elf\nfailed_class\tFAIL\n"),
+           "entry-link-spawn-failure-is-not-timeout");
+        mm_free(record);
+
+        char launcher[640], chain_step[640], env_ctor[660];
+        if (cx_fmt(launcher,sizeof launcher,"%s/unisacc.com",repo) ||
+            cx_fmt(chain_step,sizeof chain_step,"%s/tools/chain-step.cx",repo) ||
+            cx_fmt(env_ctor,sizeof env_ctor,"UNISACC_CTOR=%s",fail_bin)) return 2;
+        char *vslice[]={"env",env_ctor,"sh",launcher,chain_step,"--","slice","HEAD",repo,p3_repo,outdir3,
+                        "--target","lnx/arm64","--link-only",0};
+        int rc_slice=run_cmd(real_root,vslice,out,sizeof out,35);
+        ck(rc_slice==EC_TIMEOUT_INNER && strstr(out,"entry-build: entry.elf TIMEOUT rc 142") &&
+           strstr(out,"release-build: TIMEOUT entry-build rc=") &&
+           strstr(out,"chain-step: TIMEOUT slice"),"slice-preserves-inner-link-timeout");
+        vslice[12]="lnx/x86_64";
+        rc_slice=run_cmd(real_root,vslice,out,sizeof out,35);
+        ck(rc_slice==2 && strstr(out,"diag-stdout-line-1") && !strstr(out,"TIMEOUT"),
+           "slice-keeps-non-timeout-child-failure-distinct");
     }
 
     (void)sy_remove_all(base);

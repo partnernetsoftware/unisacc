@@ -41,8 +41,10 @@
 #pragma unisa use mem.heap
 #pragma unisa use mem.bytes
 #pragma unisa use runtime.packagefooter
+#pragma unisa use cxlib.bounduse
 #pragma unisa use sys.time
 #pragma unisa use cxlib.chainfacts
+#pragma cx use cxlib.exitclass
 
 /* Compile parallelism (EB_JOBS children at once). Plan and link stay serial.
    The curve measured 4.16x at 8; 16 saturates and fights the link for cores. */
@@ -157,8 +159,13 @@ static int eb_secs(int dflt) {
     return (int)(v - 5) > dflt ? (int)(v - 5) : dflt;
 }
 
+/* Step name and inner tools/bound budget (ms) of the next eb_run, for bu_note. */
+static const char *eb_bu_step = "-";
+static long eb_bu_ms;
+static char eb_bu_buf[96];
+
 static int eb_run(char **argv, const char *cwd, int secs, long long *dt, char *why, int wl, const char *errpath) {
-    np_result r;
+    np_result r = {0};
     secs = eb_secs(secs);
     long long t0;
     int pr;
@@ -169,6 +176,9 @@ static int eb_run(char **argv, const char *cwd, int secs, long long *dt, char *w
     envadd[1] = 0;
     pr = np_run(argv, cwd, envadd, secs, &r, why, (size_t)wl);
     *dt = eb_ns() - t0;
+    /* inner-bound use ledger (no-op unless UNISACC_CHAIN_BOUND_LEDGER): every path, timeout included */
+    int rc = pr ? (r.timed_out ? EC_TIMEOUT : 1) : r.rc;
+    bu_note(eb_bu_step, eb_bu_ms, (long)(*dt / 1000000), rc);
     if (!pr && errpath && r.err && r.errn) {
         ef = fopen(errpath, "wb");
         if (ef) {
@@ -176,7 +186,7 @@ static int eb_run(char **argv, const char *cwd, int secs, long long *dt, char *w
             if (fclose(ef)) eb_die("rr close");
         }
     }
-    if (pr) return -1;
+    if (pr) { np_free(&r); return rc; }
     if (r.rc) {
         if (r.err && r.errn) fwrite(r.err, 1, r.errn, stderr);
         np_free(&r);
@@ -568,6 +578,8 @@ static int eb_compile(const char *bound, const char *ctor, int via_sh, const cha
     v[n++] = (char *)src;
     if (n >= 14) eb_die("argv");
     v[n] = 0;
+    eb_bu_step = "eb.compile";
+    eb_bu_ms = 55000;
     return eb_run(v, cwd, 58, dt, why, wl, errpath);
 }
 
@@ -923,6 +935,9 @@ static int eb_link(const char *bound, const char *ctor, int via_sh, const char *
         i = i + 1;
     }
     v[n] = 0;
+    cx_fmt(eb_bu_buf, sizeof eb_bu_buf, "eb.link.%s", triple);
+    eb_bu_step = eb_bu_buf;
+    eb_bu_ms = 40000;
     return eb_run(v, cwd, 45, dt, why, wl, errpath);
 }
 
@@ -978,18 +993,48 @@ static void eb_open_head(FILE *rf, const char *root, const char *p3, const char 
     if (fflush(rf)) eb_die("receipt");
 }
 
+static int eb_timed_out(int rc) { return rc == EC_WATCHDOG || rc == EC_TIMEOUT; }
+
 static void eb_fail_close(FILE *rf, const char *phase, const char *rr, int rc, long long ns, const char *why) {
     char kind[32];
     char line[512];
     long long sn;
     const char *cls;
     eb_slow(rr, kind, 32, line, 512, &sn);
-    cls = (rc == 142 || rc < 0) ? "TIMEOUT" : "FAIL";
+    cls = eb_timed_out(rc) ? "TIMEOUT" : "FAIL";
     fprintf(rf, "failed_phase\t%s\nfailed_class\t%s\nfailed_rc\t%d\nfailed_ns\t%lld\nfailed_slow_kind\t%s\nfailed_slow_ns\t%lld\nfailed_slow_line\t%s\n",
             phase, cls, rc, ns, kind, sn, line);
     if (fclose(rf)) eb_die("receipt close");
     fprintf(stderr, "entry-build: %s %s rc %d\n", phase, cls, rc);
     if (why && why[0]) fprintf(stderr, "%s\n", why);
+}
+
+/* Only the entry.elf phase returns EC_TIMEOUT_INNER; other phases keep their public status. */
+static int eb_link_entry(FILE *rf, const char *bound, const char *ctor, int via_sh,
+                         const char *target, char **objects, int count, const char *elf,
+                         const char *root, const char *rr, long long *elapsed) {
+    char why[512] = {0};
+    int rc = eb_link(bound, ctor, via_sh, target, objects, count, elf, root, rr, elapsed, why, sizeof why);
+    if (!rc) return 0;
+    eb_fail_close(rf, "entry.elf", rr, rc, *elapsed, why);
+    return eb_timed_out(rc) ? EC_TIMEOUT_INNER : 1;
+}
+
+/* Exercise the actual link launch and failure receipt without first building
+   the complete root closure. The probe's receipt is never a slice receipt. */
+static int eb_link_watchdog_fixture(char **argv) {
+    char elf[576], rr[576], rec[576];
+    char *objects[] = {argv[6]};
+    long long elapsed = 0;
+    eb_join(elf, sizeof elf, argv[5], "probe.elf");
+    eb_join(rr, sizeof rr, argv[5], "probe.rr");
+    eb_join(rec, sizeof rec, argv[5], "probe.tsv");
+    FILE *f = fopen(rec, "wb");
+    if (!f) eb_die("link watchdog fixture receipt");
+    int rc = eb_link_entry(f, argv[2], argv[3], 1, "lnx/arm64", objects, 1, elf, argv[4], rr, &elapsed);
+    if (rc) return rc;
+    if (fclose(f)) eb_die("link watchdog fixture receipt close");
+    return 0;
 }
 
 /* Closure modules planned for the roots: one object each, deduplicated by
@@ -1132,6 +1177,7 @@ static void eb_plan_stat(const char *memo, const char *how) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 7 && eb_same(argv[1], "--link-watchdog-fixture")) return eb_link_watchdog_fixture(argv);
     char root[4096];
     char p3[4096];
     char out[4096];
@@ -1532,13 +1578,9 @@ int main(int argc, char **argv) {
         while (i < EB_OBJ) { objall[na] = objp[i]; na = na + 1; i = i + 1; }
         i = 0;
         while (i < ncl) { objall[na] = eb_cobj[i]; na = na + 1; i = i + 1; }
-        why[0] = 0;
         eb_stable(ctor, "link");
-        rc = eb_link(bound, ctor, via_sh, target, objall, na, elf, root, rr_link, &tl, why, (int)sizeof why);
-        if (rc) {
-            eb_fail_close(rf, "entry.elf", rr_link, rc, tl, why);
-            return 1;
-        }
+        rc = eb_link_entry(rf, bound, ctor, via_sh, target, objall, na, elf, root, rr_link, &tl);
+        if (rc) return rc;
         eb_stable(ctor, "link");
         eb_splice(elf, p3, cand, &poff, &plen, &ts);
         eb_sha(elf, hf, &nf);
