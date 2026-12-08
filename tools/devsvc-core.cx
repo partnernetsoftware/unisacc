@@ -20,6 +20,7 @@
  *   cx-dev bundle 而没有在跑的 `cx-dev --watch` 时,后台拉起一个事件预建进程(不阻塞本命令;记事件 cxdev.watch;$DEVSVC_CXDEV_WATCH=0 关闭;见 cxdev_kick)。
  *   cx tools/devsvc.cx -- git log|diff|show|status ARGS|blame|ls-files ...   只读透传,不取锁,stdout 上限 1 MB 超出打 DEVSVC_TRUNCATED
  *   cx tools/devsvc.cx -- git unstage PATH... [--owner O]   在 git-land 锁内只恢复指定索引项，操作进行中整体拒绝。
+ *   cx tools/devsvc.cx -- deliver --paths PATH... [--base origin/vX.Y.Z]  版本工作树只写预检通过的送达引用，不碰共享索引。
  *   cx tools/devsvc.cx -- events on-change PATH...       只读接入:跑 on-change --dry-run,把 ON_CHANGE 行入环
  *   cx tools/devsvc.cx -- status [--paths]               各工作目录未提交数、在途进程、实例与锁(不拉起实例)
  *   cx tools/devsvc.cx -- mvtree --plan [--map FILE] [--list] | --apply   v0.1.21 纯搬迁(build/mvtree-map.tsv):路径引用分 生成表/手写/历史冻结/别名 四类计数,
@@ -88,6 +89,7 @@
 #pragma unisa use mem.heap
 #pragma unisa use cxlib.flowexec
 #pragma cx use cxlib.commandlimits
+#pragma cx use cxlib.boundenv
 #pragma unisa use cxlib.globspan
 #pragma unisa use text.text
 #pragma unisa use cxlib.commitpaths
@@ -862,12 +864,15 @@ static int units_find_row(const char *mroot, const char *unit_id, const char *br
 static int worktree_change_frozen(const char *root, const char *leaf);
 static int worktree_jobs_busy(void);
 
-static int worktree_git_env(void) {
-    const char *names[] = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE",
+static int worktree_repo_env(void) {
+    const char *names[] = {"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE",
                            "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                            "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_NAMESPACE", 0};
     for (int i = 0; names[i]; i++) if (getenv(names[i])) return 1;
     return 0;
+}
+static int worktree_git_env(void) {
+    return worktree_repo_env() || getenv("GIT_INDEX_FILE") != 0;
 }
 
 static int worktree_lifecycle_lock(const char *root, int exclusive, int create) {
@@ -2147,9 +2152,12 @@ static int local_writes_ok(void) { const char *e = getenv("DEVSVC_LOCAL_WRITES")
    本进程根 ROOT 等于标记根或在其下 = 同仓嵌套,继承照旧;不在其下,且 UNISACC_FLOW_ROOT 仍是标记所记的那个继承值,就丢弃它改用 ROOT。
    未带标记的 UNISACC_FLOW_ROOT 视为调用者显式给的,始终保留。返回 0 成功。 */
 static int dv_under(const char *r, const char *top) { long n = (long)strlen(top); return n > 0 && !strncmp(r, top, n) && (r[n] == 0 || r[n] == '/' || top[n - 1] == '/'); }
+static const char *flow_root_for(const char *root) {
+    const char *j = getenv("UNISACC_FLOW_ROOT_JOB"), *fr = getenv("UNISACC_FLOW_ROOT");
+    return fr && *fr && j && *j && !strcmp(fr, j) && !dv_under(root, j) ? 0 : fr;
+}
 static int flow_root_env(const char *root) {
-    const char *j = getenv("UNISACC_FLOW_ROOT_JOB"), *fr = getenv("UNISACC_FLOW_ROOT"); char keep[PW];
-    if (fr && *fr && j && *j && !strcmp(fr, j) && !dv_under(root, j)) fr = 0;
+    const char *fr = flow_root_for(root); char keep[PW];
     if (fr && *fr) { if (snprintf(keep, sizeof keep, "%s", fr) >= (int)sizeof keep) return -1; }
     else if (snprintf(keep, sizeof keep, "%s", root) >= (int)sizeof keep || setenv("UNISACC_FLOW_ROOT", keep, 1)) return -1;
     return setenv("UNISACC_FLOW_ROOT_JOB", keep, 1);
@@ -2244,6 +2252,29 @@ static int cancel_hit(void) { return request_cancelled(); }
 static char x_last_err[PW + 300];   /* xmode 最近一次作业的 .err 路径(git commit 失败时回打尾部) */
 static char x_last_out[PW + 300];   /* Worker receipt, independent of subsequent HEAD movement. */
 static const char *push_reason;
+static char push_sha[41] = "-";
+static char push_owner[64];
+static const char *push_phase = "validate";
+static int64_t push_command_end;
+
+static int64_t push_deadline(int64_t start) {
+    int64_t stop = start + (int64_t)cl_batch_budget_ms() * 1000000LL;
+    const char *raw = getenv("DEVSVC_PUSH_END_NS");
+    if (raw && *raw) {
+        char *end = 0;
+        int64_t inherited = strtoll(raw, &end, 10);
+        if (!end || *end || inherited <= 0) return 0;
+        if (inherited < stop) stop = inherited;
+    }
+    double outer;
+    int state = be_deadline(&outer, 0);
+    if (state < 0) return 0;
+    if (state > 0 && outer - be_now() < ((double)cl_batch_budget_ms() + 2000) / 1000.0) {
+        int64_t cutoff = (int64_t)(outer * 1e9) - 2000000000LL;
+        if (cutoff < stop) stop = cutoff;
+    }
+    return stop;
+}
 static const char *push_denial(const char *code) { push_reason = code; return code; }
 static char push_worker_reason[64];
 /* Event values are codes, never remote diagnostics or argv bytes. */
@@ -2775,6 +2806,8 @@ static int cmd_flow(const char *root, int argc, char **argv) {   /* flow run FIL
     return flow_go(root, file, text, rdir, jobs, dl, cat, wait, 0);
 }
 
+static int version_index_refuse(const char *root, const char *cwd);
+
 static int cmd_x(const char *root, int argc, char **argv) {   /* x --par N [--timeout-ms N] [--cwd D] -- ARGV... */
     AB b = {0, 0, 0}; int a = 0, k = 0, par = 0, light = 0; long tm = cl_cmd_outer_ms(); const char *cwd = 0; char key[16], num[32];
     for (; a < argc; a++) {
@@ -2806,6 +2839,12 @@ static int cmd_x(const char *root, int argc, char **argv) {   /* x --par N [--ti
         }
         if (g < argc) for (j = 0; bad[j]; j++) if (!strcmp(argv[g], bad[j])) hit = bad[j];
         if (g < argc) for (j = 0; must_svc[j]; j++) if (!strcmp(argv[g], must_svc[j])) svc_hit = must_svc[j];
+        if (svc_hit && (!strcmp(svc_hit, "add") || !strcmp(svc_hit, "commit"))) {
+            if (version_index_refuse(root, cwd)) return 125;
+            for (j = a + 1; j + 1 < g; j++)
+                if ((!strcmp(argv[j], "-C") || !strcmp(argv[j], "--work-tree")) &&
+                    version_index_refuse(root, argv[j + 1])) return 125;
+        }
         if (svc_hit) {
             if (!strcmp(svc_hit, "worktree") && g + 1 < argc && !strcmp(argv[g + 1], "list")) svc_hit = 0;
             else if (!strcmp(svc_hit, "tag") && (g + 1 == argc || !strcmp(argv[g + 1], "-l") || !strcmp(argv[g + 1], "--list") || !strcmp(argv[g + 1], "-v") || !strcmp(argv[g + 1], "--verify") || !strncmp(argv[g + 1], "--contains", 10) || !strncmp(argv[g + 1], "--points-at", 11) || !strncmp(argv[g + 1], "--merged", 8) || !strncmp(argv[g + 1], "--no-merged", 11))) svc_hit = 0;
@@ -3024,10 +3063,16 @@ static int registered_window_leaf(const char *root, const char *leaf, const char
                               !strcmp(owner, want_owner)));
 }
 static int git_branch_name(const char *work, char *br, size_t cap);
-static int version_roster_has(const char *version, const char *caller);
+static int version_roster_match(const char *version, const char *caller, const char *other);
 static int shared_checkout_write_gate(const char *root, int use_flow_root, const char *tag, const char *op, const char *path, int argc, char **argv) {
+    /* A caller-selected Git directory can change the root used by this guard,
+       even before the roster is read. Do not route writes through that root. */
+    if (worktree_repo_env() || (strcmp(tag, "F") && getenv("GIT_INDEX_FILE"))) {
+        fprintf(stderr, "%s\t%s\trefused\tREFUSE shared-checkout: unset Git repository overrides before writing (nothing written)\n", tag, op);
+        return 1;
+    }
     char wt_base[PW + 64], norm_t[PW * 2], rreal[PW], env_ow[64], arg_ow[64], own_wt[PW + 128], cwd_vwt[PW + 128];
-    const char *fr = use_flow_root ? getenv("UNISACC_FLOW_ROOT") : 0, *raw_env = getenv("DEVSVC_OWNER"), *raw_arg = 0;
+    const char *fr = use_flow_root ? flow_root_for(root) : 0, *raw_env = getenv("DEVSVC_OWNER"), *raw_arg = 0;
     const char *base = (path && path[0] == '/') ? "" : (fr && *fr ? fr : root);
     env_ow[0] = 0; arg_ow[0] = 0;
     if (raw_env && *raw_env) (void)norm_owner(raw_env, env_ow, sizeof env_ow);
@@ -3101,7 +3146,7 @@ static int shared_checkout_write_gate(const char *root, int use_flow_root, const
                 char branch[80];
                 if (version_branch(leaf) && es[0] && !strcmp(es, as) &&
                     !git_branch_name(rreal, branch, sizeof branch) && !strcmp(branch, leaf) &&
-                    version_roster_has(leaf, es) &&
+                    version_roster_match(leaf, es, 0) == 1 &&
                     cx_fmt(cwd_vwt, sizeof cwd_vwt, "%s/%s", wt_base, leaf)) cwd_vwt[0] = 0;
                 if (shared_wleaf_ok(leaf) && own_wt[0]) {
                     /* A numbered version tree remains shared. An agent tree does not. */
@@ -3201,8 +3246,12 @@ static int writer_list(const char *root, int argc, char **argv) {
 /* f read PATH [OFF LIM] | f write PATH --from SRC [--expect-sha X] [--mkdir] | f edit PATH --old-file A --new-file B [--expect-sha X] [--all] [--chomp]
    f write PATH --stdin | f edit PATH --stdin [--sep L] [--all] | f edits PATH --stdin [--sep L] [--sep-next L] [--expect-sha X]
    直接调 file 算子(单节点不必过引擎);write/edit 在有实例时先取路径锁。 */
-/* cmd_f has already checked the owner, freeze and path lock. */
-static int f_remove(const char *root, const char *path, const char *expect, ff_out *out) {
+static int f_remove(const char *root, const char *path, const char *expect, ff_out *out, int argc, char **argv) {
+    /* Unlike file.write, the delete uses root directly, not the flow root. */
+    if (shared_checkout_write_gate(root, 0, "F", "rm", path, argc, argv)) {
+        (void)cx_fmt(out->why, sizeof out->why, "remove refused: shared-checkout gate");
+        return 1;
+    }
     char full[PW * 2], target[PW * 2], real_root[PW];
     sy_stat_t st;
     int rc;
@@ -3248,6 +3297,7 @@ static int cmd_f(const char *root, int argc, char **argv) {
     int remove_file = !strcmp(op, "rm");
     if (!remove_file && strcmp(op, "read") && strcmp(op, "write") && strcmp(op, "edit") && strcmp(op, "edits")) return 2;
     wr = strcmp(op, "read") != 0;
+    if (wr && flow_root_env(root)) return 2;
     /* 相对路径必须落在调用者自己的工作树根:继承来的 UNISACC_FLOW_ROOT 指向别的检出时具名拒绝,
        否则 f write cx/x.cx 会静默写进他人工作树(2026-11-22 复现:worktree 内调用落到主检出)。 */
     if (wr && path[0] != '/') {
@@ -3258,7 +3308,7 @@ static int cmd_f(const char *root, int argc, char **argv) {
             return 1;
         }
     }
-    if (wr && shared_checkout_write_gate(root, 1, "F", op, path, argc, argv)) return 1;
+    if (wr && shared_checkout_write_gate(root, !remove_file, "F", op, path, argc, argv)) return 1;
     F(fop, sizeof fop, "file.%s", !strcmp(op, "edits") ? "write" : op);
     ab_kv(&b, "path", path, strlen(path));
     xs = opt(argc, argv, "--expect-sha", "");
@@ -3369,9 +3419,9 @@ static int cmd_f(const char *root, int argc, char **argv) {
         else if (r == 3) { fprintf(stderr, "F\t%s\trefused\tREFUSE writes-need-service: instance lost; nothing written\n", op); return 1; }
         else if (r) { dvb_chomp(resp); fprintf(stderr, "F\t%s\trefused\tlock=%s\t%s\n", op, nm, resp); return 1; }
     }
-    if (flow_root_env(root)) { lk_drop(root); return 2; }
+    if (!wr && flow_root_env(root)) { lk_drop(root); return 2; }
     memset(&o, 0, sizeof o);
-    if (remove_file) r = f_remove(root, path, xs, &o);
+    if (remove_file) r = f_remove(root, path, xs, &o, argc, argv);
     else r = wr ? dv_ff_write(root, op, fop, path, b.p, &o, argc, argv) : ff_run(fop, b.p, &o);
     if (tmpf[0]) sy_unlink(tmpf);
     if (!r && wr && !remove_file && svc_on)
@@ -4609,6 +4659,38 @@ land_back:
 }
 
 static int git_branch_name(const char *work, char *br, size_t cap);
+static char merge_branch[200] = "-";
+static const char *merge_gate = "arguments", *merge_reason = "usage";
+static char sync_locks[1 << 17];
+static int sync_owned;
+
+static const char *sync_lock_owner(const char *key, char owner[64]) {
+    for (const char *p = strchr(sync_locks, '\n'); p && p[1]; p = strchr(p + 1, '\n')) {
+        char name[64];
+        if (sscanf(p + 1, "LOCK\t%63[^\t\n]\towner=%63[^\t\n]", name, owner) == 2 &&
+            !strcmp(name, key)) return owner;
+    }
+    return 0;
+}
+
+static void merge_sync_note(const char *rd, const char *line, long n) {
+    const char *end = line + n, *p = end, *owner = 0;
+    while (p > line + 15 && (end - p < 8 || memcmp(p, " reason=", 8))) p--;
+    char path[4096], key[80], prefix[16] = "", name[64], who[64], hex[65];
+    long pn = p - (line + 15);
+    if (pn > 0 && tx_copy(path, sizeof path, line + 15, pn) == 0 &&
+        (!strcmp(rd, main_root) || (!sy_sha256_hex(rd, strlen(rd), hex) &&
+                                    !cx_fmt(prefix, sizeof prefix, "w%.8s:", hex)))) {
+        if (dvb_okname(path) && pn + strlen(prefix) < 64) (void)cx_fmt(name, sizeof name, "%s", path);
+        else if (!sy_sha256_hex(path, pn, hex)) (void)cx_fmt(name, sizeof name, "sha:%.16s", hex);
+        else name[0] = 0;
+        if (name[0] && !cx_fmt(key, sizeof key, "%s%s", prefix, name)) owner = sync_lock_owner(key, who);
+        const char *domain = lock_for(path);
+        if (!owner && domain && !cx_fmt(key, sizeof key, "%s%s", prefix, domain)) owner = sync_lock_owner(key, who);
+    }
+    if (owner) sync_owned++;
+    printf("%.*s owner=%s\n", (int)n, line, owner ? owner : "unknown");
+}
 static int git_merge(const char *root, int argc, char **argv) {
     const char *br = 0, *d = root, *msg = 0; char rd[PW], top[PW], cur[200], buf[1 << 15], theirs[128], old[128], nw[128], tree[128], dm[600], why[PW + 32];
     int i, rc, att, nu = 0, ff = 0, sy = 0, kp = 0, cont = 0, use_wt = 0, no_ff = 1;
@@ -4638,8 +4720,17 @@ static int git_merge(const char *root, int argc, char **argv) {
             fprintf(stderr, "devsvc: git merge -m: first line must be body text (not empty, not a trailer)\n"); git_argerr = 1; return 2; } }
     if (d != root && d[0] != '/') { F(top, sizeof top, "%s/%s", root, d); d = top; }
     if (!realpath(d, rd)) { fprintf(stderr, "devsvc: REFUSE git merge --cwd %s: no such directory\n", d); return 2; }
-    if (freeze_refuse_policy(rd, argc, argv, 1)) { printf("GIT_MERGE\trc=1\treason=lock-held\tlock=freeze\n"); return 1; }
-    if (git_branch_name(rd, cur, sizeof cur) != 0) { fprintf(stderr, "devsvc: REFUSE git merge: %s is not on a branch\n", rd); return 2; }
+    if (git_branch_name(rd, cur, sizeof cur) != 0) {
+        merge_gate = "branch"; merge_reason = "detached-head";
+        fprintf(stderr, "devsvc: REFUSE git merge: %s is not on a branch\n", rd); return 2;
+    }
+    F(merge_branch, sizeof merge_branch, "%s", cur);
+    dvb_clean(merge_branch);
+    if (freeze_refuse_policy(rd, argc, argv, 1)) {
+        merge_gate = "freeze"; merge_reason = "lock-held";
+        printf("GIT_MERGE\trc=1\treason=lock-held\tlock=freeze\n"); return 1;
+    }
+    merge_gate = cont ? "continue" : "prepare"; merge_reason = "failed";
     if (cont) {
         char mpath[PW], mmsg[2048];
         char target_path[PW], target_file[PW], target_dir[PW] = "", target_branch[200], target_old[128];
@@ -4715,6 +4806,7 @@ static int git_merge(const char *root, int argc, char **argv) {
                 }
                 pin_prepare_kick(rd);
             }
+            merge_reason = "ok";
             printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tcontinued=1\n", nw, cur, rd);
             return 0;
         }
@@ -4728,6 +4820,7 @@ static int git_merge(const char *root, int argc, char **argv) {
     else if (!strncmp(lane_br, "origin/", 7)) lane_br += 7;
     int lane_merge = own_agent_lane(lane_br) &&
                      (!strcmp(cur, "main") || sscanf(cur, "v%u.%u.%u%c", &major, &minor, &patch, &suffix) == 3);
+    int version_sync = version_branch(cur) && !strcmp(lane_br, "main");
     F(dm, sizeof dm, "Merge branch '%s'", br); if (!msg) msg = dm;
     if (ovf || sr_write_space("merge-git-write", rd) || mg_setup()) {
         mg_teardown();
@@ -4736,7 +4829,7 @@ static int git_merge(const char *root, int argc, char **argv) {
     }
     for (att = 0; att < 4; att++) {
         if (mg_rev(rd, "HEAD", old, sizeof old)) { mg_teardown(); fprintf(stderr, "devsvc: git merge: no HEAD\n"); return 1; }
-        if (mg_anc(rd, theirs, old)) { mg_teardown(); printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tup_to_date=1\n", old, cur, rd); return 0; }
+        if (mg_anc(rd, theirs, old)) { merge_gate = "ancestry"; merge_reason = "up-to-date"; mg_teardown(); printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tup_to_date=1\n", old, cur, rd); return 0; }
         if (!no_ff && !lane_merge && mg_anc(rd, old, theirs)) { ff = 1; F(nw, sizeof nw, "%s", theirs); }
         else {
             ff = 0; why[0] = 0;
@@ -4744,39 +4837,55 @@ static int git_merge(const char *root, int argc, char **argv) {
                 mg_teardown();
                 return 1;
             }
+            merge_gate = "private-merge";
             rc = mg_try(rd, old, theirs, tree, sizeof tree, &nu, why, sizeof why);
             if (rc < 0) { mg_teardown(); printf("MERGE_HINT\tprivate-merge-failed\t%s\nGIT_MERGE\trc=1\tconflicts=0\tbranch=%s\tcwd=%s\n", why, cur, rd); return 1; }
             if (rc == 1) {
                 /* U34:登记类别(并集/版本取高/派生重算)与 --take 在私有索引里解,过提交门才往下落 ref;2 为不适用,走旧路径 */
                 int rr = use_wt ? 2 : mg_resolve(root, rd, old, nu, takes, tree, sizeof tree);   /* --worktree 保持原四类私有工作树合同 */
+                merge_gate = "resolve";
+                merge_reason = rr == 0 ? "ok" : rr == 1 ? "resolve-refused" : "resolve-error";
                 if (rr == 0) goto resolved;
                 if (rr != 2) { mg_teardown(); printf("GIT_MERGE\trc=1\tconflicts=%d\treason=%s\tbranch=%s\tcwd=%s\n", nu, rr == 1 ? "resolve-refused" : "resolve-error", cur, rd); return 1; }
                 mg_teardown();
-                if (use_wt) return merge_worktree_run(root, rd, br, cur, msg, old);
+                if (use_wt) {
+                    merge_gate = "private-worktree";
+                    rc = merge_worktree_run(root, rd, br, cur, msg, old);
+                    merge_reason = rc ? "failed" : "ok";
+                    return rc;
+                }
+                merge_gate = "mg_clean_tree";
+                merge_reason = "conflict-with-local-changes-present";
                 if (mg_clean_tree(rd)) {   /* 旧路径,行为不变:派生表自动解,否则停在合并中 */
+                    merge_gate = "legacy-merge"; merge_reason = "failed";
                     char *mv[] = {"git", "-C", rd, "merge", no_ff ? "--no-ff" : "--ff", "--no-edit", "-m", (char *)msg, "--", (char *)br, 0};
                     if (dvb_runcap(mv, buf, sizeof buf) != 0) {
                         rc = merge_conflicts(root, rd, br, cur);
                         if (!rc) pin_prepare_kick(rd);
+                        if (!rc) merge_reason = "ok";
                         return rc;
                     }
                     if (mg_rev(rd, "HEAD", nw, sizeof nw)) nw[0] = 0;
                     if (nw[0] && strcmp(nw, old)) pin_prepare_kick(rd);
+                    merge_reason = "ok";
                     printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\n", nw, cur, rd); return 0;
                 }
                 mg_report(rd, cur, nu, "conflict-with-local-changes-present");
                 return 1;
             }
             resolved:
+            merge_gate = "lane-derive"; merge_reason = "failed";
             if (lane_merge && mg_lane_derive(main_root, root, rd, lane_br, old, theirs, tree, sizeof tree)) {
                 mg_teardown();
                 printf("GIT_MERGE\trc=1\treason=lane-derive\tbranch=%s\tcwd=%s\n", cur, rd);
                 return 1;
             }
+            merge_gate = "commit-tree";
             {   char *v[] = {"git", "-C", rd, "commit-tree", tree, "-p", old, "-p", theirs, "-m", (char *)msg, 0};
                 if (sr_write_space("merge-commit-tree", rd) || dvb_runcap_step(v, nw, sizeof nw, "commit-tree") != 0) { mg_teardown(); printf("MERGE_HINT\tcommit-tree-failed\t-\nGIT_MERGE\trc=1\tconflicts=0\tbranch=%s\tcwd=%s\n", cur, rd); return 1; }
                 dvb_chomp(nw); }
         }
+        merge_gate = "update-ref"; merge_reason = "failed";
         if (sr_write_space("merge-update-ref", rd) || mg_lock(root)) { mg_teardown(); return 1; }
         if (att == 0) {   /* 受控注入点,只供 tools/check-devsvc-git.cx 夹具:落地前把 HEAD 从 old 移到给定提交一次,验证比较并交换失败后的重放;正常运行不设此变量 */
             const char *mvh = getenv("DEVSVC_TEST_MERGE_MOVE_HEAD");
@@ -4801,9 +4910,19 @@ static int git_merge(const char *root, int argc, char **argv) {
             (void)dvb_runcap(fv, buf, sizeof buf);
         }
     }
-    rc = mg_sync(rd, old, nw, "GIT_MERGE_SYNC", &sy, &kp); mg_unlock(root);
+    merge_gate = "sync"; merge_reason = "failed";
+    if (version_sync) {
+        sync_owned = 0;
+        sync_locks[0] = 0;
+        if (!request(root, "lock-list", 0)) F(sync_locks, sizeof sync_locks, "%s", resp);
+        rc = mg_sync_version(rd, old, nw, &sy, &kp, merge_sync_note);
+        printf("SYNC_SUMMARY branch=%s synced=%d kept=%d owned=%d unknown=%d\n",
+               cur, sy, kp, sync_owned, kp - sync_owned);
+    } else rc = mg_sync(rd, old, nw, "GIT_MERGE_SYNC", &sy, &kp);
+    mg_unlock(root);
     pin_prepare_kick(rd);
     if (rc) { printf("GIT_MERGE\trc=1\tcommit=%s\tbranch=%s\tcwd=%s\tsync=failed\n", nw, cur, rd); return 1; }
+    merge_reason = "ok";
     printf("GIT_MERGE\trc=0\tcommit=%s\tbranch=%s\tcwd=%s\tff=%d\tsynced=%d\tkept=%d\n", nw, cur, rd, ff, sy, kp);
     return 0;
 }
@@ -4892,10 +5011,27 @@ static int add_land_lock(const char *root) {
         rc == 1 && !strncmp(resp, "ERR\theld", 8) ? "git-land-held" : "git-land-unavailable");
     return 3;
 }
+static int version_index_refuse(const char *root, const char *cwd) {
+    char raw[PW], actual[PW], base[PW];
+    if (!main_root[0] || cx_fmt(base, sizeof base, "%s/.claude/worktrees/", main_root)) return 0;
+    const char *p = cwd ? cwd : root;
+    if (p[0] != '/') {
+        if (cx_fmt(raw, sizeof raw, "%s/%s", root, p)) return 0;
+        p = raw;
+    }
+    if (sy_realpath(p, actual, sizeof actual) < 0 || strncmp(actual, base, strlen(base))) return 0;
+    char *leaf = actual + strlen(base), *sub = strchr(leaf, '/');
+    if (sub) *sub = 0;
+    if (!version_branch(leaf)) return 0;
+    fprintf(stderr, "GIT_REFUSE\treason=version-shared-index\tnext=devsvc deliver --paths\n");
+    return 1;
+}
+
 /* git add PATH...:把这些路径的 index 同步到工作树内容(清残留暂存用)。拒绝(rc 2,什么都不加):
    绝对路径、含 ..、以 - 开头、out/ 下、被 .gitignore 忽略的路径。成功 GIT_ADD rc=0 n=N。 */
 static int git_add(const char *root, int argc, char **argv) {
     char *v[FL_MAX_ARGV]; char buf[256]; int i, n = 0, rc, npath = 0, fhit = 0, primary = 0;
+    if (version_index_refuse(root, 0)) return 1;
     if (argc < 2 || argc + 6 > FL_MAX_ARGV) { fprintf(stderr, "devsvc: git add PATH...: need 1..%d paths\n", FL_MAX_ARGV - 7); git_argerr = 1; return 2; }
     for (i = 1; i < argc; i++) {
         const char *p = argv[i];
@@ -5097,54 +5233,65 @@ static int git_branch_name(const char *work, char *br, size_t cap) {
     return br[0] ? 0 : -1;
 }
 /* Only the integration ref can delegate. Neither a worktree edit nor a
- * roster in the version's proposed tree grants authority. UTC Unix seconds. */
-static int version_roster_has(const char *version, const char *caller) {
-    if (!main_root[0] || !caller[0]) return 0;
+ * roster in the version's proposed tree grants delegation. UTC Unix seconds.
+ * 1 matches, 0 no match (including historical refs without a roster), -1 invalid. */
+static int version_roster_match(const char *version, const char *caller, const char *other) {
+    /* Committed blobs do not depend on the caller's index. */
+    if (!main_root[0] || worktree_repo_env()) return -1;
     char *av[] = {"git", "--no-replace-objects", "-C", main_root, "show",
                   "refs/heads/main:build/version-integrators.tsv", 0};
     np_result r = {0};
     char why[160];
     long now = sy_wall_s();
-    if (now <= 0 || np_run(av, main_root, 0, 4, &r, why, sizeof why)) return 0;
+    if (now <= 0 || np_run(av, main_root, 0, 4, &r, why, sizeof why)) return -1;
+    if (r.rc) {
+        np_free(&r);
+        char *tree[] = {"git", "--no-replace-objects", "-C", main_root, "ls-tree",
+                        "refs/heads/main", "--", "build/version-integrators.tsv", 0};
+        if (np_run(tree, main_root, 0, 4, &r, why, sizeof why)) return -1;
+        int missing = !r.rc && !r.outn;
+        np_free(&r);
+        return missing ? 0 : -1;
+    }
     char *p = r.out;
     const char header[] = "version\towners\texpires_utc\tgranted_by\n";
-    int ok = 0, seen = 0;
-    if (r.rc || r.outn > 65536 || !p || !tx_prefix(p, r.outn, header, sizeof header - 1) ||
+    int ok = -1, matched = 0, seen = 0;
+    if (r.outn > 65536 || !p || !tx_prefix(p, r.outn, header, sizeof header - 1) ||
         tx_chr(p, r.outn, 0) >= 0) goto done;
     p += sizeof header - 1;
     while (*p) {
-        char *end = strchr(p, '\n'), *owners, *expiry, *by;
-        if (!end) { ok = 0; break; }
+        char *end = strchr(p, '\n');
+        if (!end) goto done;
         *end = 0;
         if (p[0] && p[0] != '#') {
-            owners = strchr(p, '\t');
-            if (!owners) { ok = 0; break; }
+            char *owners = strchr(p, '\t');
+            if (!owners) goto done;
             *owners++ = 0;
-            if (!version_branch(p)) { ok = 0; break; }
-            if (!version || !strcmp(p, version)) {
-                if (version && seen++) { ok = 0; break; }
-                expiry = strchr(owners, '\t');
-                if (!expiry) { ok = 0; break; }
-                *expiry++ = 0;
-                by = strchr(expiry, '\t');
-                if (!by) { ok = 0; break; }
-                *by++ = 0;
-                long limit = 0;
-                const char *d = expiry;
-                for (; *d >= '0' && *d <= '9' && d - expiry < 12; d++)
-                    limit = 10 * limit + (*d - '0');
-                if (d == expiry || *d || strcmp(by, "cc")) { ok = 0; break; }
-                for (char *a = owners; a;) {
-                    char *comma = strchr(a, ',');
-                    if (comma) *comma = 0;
-                    if (!safe_id_str(a, 63)) { ok = 0; goto done; }
-                    if (now < limit && !strcmp(a, caller)) ok = 1;
-                    a = comma ? comma + 1 : 0;
-                }
+            if (!version_branch(p)) goto done;
+            int applies = !version || !strcmp(p, version);
+            if (version && applies && seen++) goto done;
+            char *expiry = strchr(owners, '\t');
+            if (!expiry) goto done;
+            *expiry++ = 0;
+            char *by = strchr(expiry, '\t');
+            if (!by) goto done;
+            *by++ = 0;
+            long limit = 0;
+            const char *d = expiry;
+            for (; *d >= '0' && *d <= '9' && d - expiry < 12; d++)
+                limit = 10 * limit + (*d - '0');
+            if (!limit || *d || strcmp(by, "cc")) goto done;
+            for (char *a = owners; a;) {
+                char *comma = strchr(a, ',');
+                if (comma) *comma = 0;
+                if (!safe_id_str(a, 63)) goto done;
+                if (applies && now < limit && (!strcmp(a, caller) || (other && !strcmp(a, other)))) matched = 1;
+                a = comma ? comma + 1 : 0;
             }
         }
         p = end + 1;
     }
+    ok = matched;
 done:
     np_free(&r);
     return ok;
@@ -5155,17 +5302,20 @@ static int version_cc(const char *owner) {
     strip_pane_owner(owner, effective, sizeof effective);
     return !strcmp(caller, "cc") && (!owner[0] || !strcmp(effective, "cc"));
 }
-static int version_roster_actor(void) {
-    char caller[64];
+static const char *version_roster_main_reason(const char *owner) {
+    if (version_cc(owner)) return 0;
+    char caller[64], effective[64];
     strip_pane_owner(getenv("DEVSVC_OWNER"), caller, sizeof caller);
-    return strcmp(caller, "cc") && version_roster_has(0, caller);
+    strip_pane_owner(owner, effective, sizeof effective);
+    int match = version_roster_match(0, caller, effective);
+    return match < 0 ? "version-roster-table-invalid" : match ? "version-roster-main" : 0;
 }
 static int version_write_refused(const char *ref, const char *owner, const char *verb) {
     if (strncmp(ref, "refs/heads/", 11) || !version_branch(ref + 11) || version_cc(owner)) return 0;
     char caller[64], effective[64];
     strip_pane_owner(getenv("DEVSVC_OWNER"), caller, sizeof caller);
     strip_pane_owner(owner, effective, sizeof effective);
-    if (caller[0] && !strcmp(caller, effective) && version_roster_has(ref + 11, caller)) return 0;
+    if (caller[0] && !strcmp(caller, effective) && version_roster_match(ref + 11, caller, 0) == 1) return 0;
     if (!strcmp(verb, "PUSH")) push_reason = "version-roster-miss";
     fprintf(stderr, "GIT_%s_REFUSE\treason=version-roster-miss\tbranch=%s\towner=%s\tnext=ask cc to add a roster row\n",
             verb, ref + 11, caller[0] ? caller : "-");
@@ -5620,23 +5770,37 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     const char *work=cwd?cwd:root,*cache;
     char worker[PW],sync[PW],prod[PW],timeout[20],stop[32],scope[65],expiry[32],*args[FL_MAX_ARGV];
     long ms;
-    int n=0;
+    int n=0, lazy = 0;
     int64_t start=sy_mono_ns();
     int scoped = carry_merge && merge_owner_key(scope);
     if (count < 1 || start < 0) return 2;
+    if (!exact_ref && !promote) {
+        char branch[80];
+        lazy = !git_branch_name(work, branch, sizeof branch) && !strcmp(branch, "main");
+    }
     int max_commits = FL_MAX_ARGV - 19 - 2 * nranges - from_receipt - 2 * scoped -
-                      (exact_ref ? 3 : 0) - (promote ? 6 : 0);
+                      (exact_ref ? 3 : 0) - (promote ? 6 : 0) - lazy;
     if (count > max_commits) {
         fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\tcount=%d\tmax=%d\tnext=devsvc git push --range A..B\n",
                 push_denial("too-many-commits"), count, max_commits);
         return 2;
     }
     for(int i=0;i<count;i++)if(!git_full_oid(commits[i]))return 2;
-    int64_t deadline=start+(int64_t)cl_batch_budget_ms()*1000000LL;
+    mm_copy(push_sha, sizeof push_sha, commits[count - 1], sizeof push_sha);
+    push_command_end = push_deadline(start);
+    int64_t deadline = push_command_end - 8000000000LL;
+    if (deadline - start < 5000000000LL) {
+        fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\tsha=%s\n", push_denial("push-budget-exhausted"), push_sha);
+        return 124;
+    }
+    push_phase = "prepare";
     push_prep_deadline=deadline;
     int error=0;
+    F(prod,sizeof prod,"%s/%s",root,cfg.product);
     if (exact_ref || promote) {
         if (cx_fmt(worker, sizeof worker, "%s", work) || cx_fmt(sync, sizeof sync, "%s", work)) error=1;
+    } else if (lazy) {
+        if (cx_fmt(worker, sizeof worker, "%s", prod) || cx_fmt(sync, sizeof sync, "%s", prod)) error=1;
     } else {
         error=native_get(work,"tools/commit-own.cx",worker,sizeof worker,&cache,&ms);
         if(!error)error=native_get(work,"tools/gitsync-run.cx",sync,sizeof sync,&cache,&ms);
@@ -5649,19 +5813,19 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     }
     int64_t now=sy_mono_ns();
     long left=(long)((deadline-now)/1000000LL);
-    if(now<0||left<2000) {
+    if(now<0||left<5000) {
         fprintf(stderr,"GIT_PUSH_REFUSE\treason=%s\n", push_denial("replay-deadline"));
         return 1;
     }
     F(timeout,sizeof timeout,"%ld",left);
     F(stop,sizeof stop,"%lld",(long long)deadline);
-    F(prod,sizeof prod,"%s/%s",root,cfg.product);
     if(ovf)return 2;
     args[n++]="--par";args[n++]="1";args[n++]="--light";args[n++]="--timeout-ms";args[n++]=timeout;
     if(cwd){args[n++]="--cwd";args[n++]=(char *)cwd;}
     args[n++]="--";args[n++]="sh";args[n++]=prod;args[n++]="tools/push-replay.cx";args[n++]="--";
     args[n++]=(char *)work;args[n++]=worker;args[n++]=sync;args[n++]=stop;
     args[n++]="--push-owner";args[n++]=(char *)owner;
+    if (lazy) args[n++]="--lazy-tools";
     if (exact_ref) {
         args[n++] = "--exact-parent";
         args[n++] = exact_ref;
@@ -5682,10 +5846,13 @@ static int git_push_owned_ex(const char *root, const char *cwd, int count, char 
     for(int i=0;i<count;i++)args[n++]=commits[i];
     args[n]=0;
     x_last_out[0] = 0; x_last_err[0] = 0;
+    push_phase = "replay";
     int rc = cmd_x(root,n,args);
     if (rc) {
         push_reason_from(x_last_err);
         push_reason_from(x_last_out);
+        if (!push_reason && (rc == 124 || sy_mono_ns() >= deadline))
+            push_reason = "push-outcome-unconfirmed";
     }
     return rc;
 }
@@ -5726,8 +5893,10 @@ static int shared_checkout_git_commit_gate(const char *root, int argc, char **ar
             fprintf(stderr, "GIT_COMMIT_REFUSE\treason=version-roster-commit-mode\tnext=commit then devsvc git push --exact-parent\n");
             return 1;
         }
-        if (!strcmp(branch, "main") && flag(argc, argv, "--push") && version_roster_actor()) {
-            fprintf(stderr, "GIT_COMMIT_REFUSE\treason=version-roster-main\n");
+        const char *reason = !strcmp(branch, "main") && flag(argc, argv, "--push") ?
+                            version_roster_main_reason(owner) : 0;
+        if (reason) {
+            fprintf(stderr, "GIT_COMMIT_REFUSE\treason=%s\n", reason);
             return 1;
         }
     }
@@ -5773,6 +5942,235 @@ static int git_read_only_output(int argc, char **argv) {
         }
     }
     return 0;
+}
+
+typedef struct {
+    const char *root;
+    long deadline;
+} delivery_run;
+
+/* All subprocesses share one deadline, with time left to clean up and emit a verdict. */
+static int delivery_cmd(delivery_run *d, const char *cwd, char **env, char **args,
+                        char *out, size_t cap) {
+    long secs = (d->deadline - sy_now_ms()) / 1000;
+    np_result r = {0};
+    char why[200];
+    if (secs < 1) return 124;
+    int rc = np_run(args, cwd ? cwd : d->root, env, (int)secs, &r, why, sizeof why);
+    if (rc) { fprintf(stderr, "devsvc deliver: %s\n", why); rc = r.timed_out ? 124 : 1; }
+    else rc = r.rc;
+    if (r.errn) fwrite(r.err, 1, r.errn, stderr);
+    if (out) {
+        out[0] = 0;
+        if (r.outn >= cap || (r.outn && mm_copy(out, cap, r.out, r.outn))) rc = 1;
+        else out[r.outn] = 0;
+    } else if (r.outn) fwrite(r.out, 1, r.outn, stdout);
+    np_free(&r);
+    return rc;
+}
+
+static int delivery_path(const char *p) {
+    if (!*p || *p == '-' || *p == '/' || !strcmp(p, "out") ||
+        !strncmp(p, "out/", 4) || !strncmp(p, ".claude/worktrees/", 18)) return 0;
+    for (; *p;) {
+        const char *s = p;
+        for (; *p && *p != '/'; p++) if ((unsigned char)*p < 32 || *p == ',' || *p == '\\') return 0;
+        size_t n = p - s;
+        if (!n || (n == 1 && *s == '.') || (n == 2 && !memcmp(s, "..", 2)) ||
+            (n == 4 && !memcmp(s, ".git", 4))) return 0;
+        if (*p && !*++p) return 0;
+    }
+    return 1;
+}
+
+static int delivery_hash(delivery_run *d, char **env, char **args, char out[64]) {
+    int rc = delivery_cmd(d, 0, env, args, out, 64);
+    if (!rc) { dvb_chomp(out); if (!git_full_oid(out)) rc = 1; }
+    return rc;
+}
+
+/* Stage only an explicit file. Refuse directory pathspecs and never follow a
+ * symlink parent. A symlink leaf is stored as link text, not referent bytes. */
+static int delivery_stage(delivery_run *d, char **index, char *path, const char *linktmp) {
+    char abs[PW], oid[64], entry[PW + 90];
+    if (cx_fmt(abs, sizeof abs, "%s/%s", d->root, path)) return 2;
+    sy_stat_t st;
+    for (char *s = abs + strlen(d->root) + 1; *s; s++) if (*s == '/') {
+        *s = 0;
+        int sr = sy_lstat(abs, &st);
+        *s = '/';
+        if (sr != -ENOENT && (sr || st.kind != 'd')) return 2;
+        if (sr == -ENOENT) break;
+    }
+    int sr = sy_lstat(abs, &st);
+    if (sr == -ENOENT) {
+        char *del[] = {"git", "update-index", "--force-remove", "--", path, 0};
+        return delivery_cmd(d, 0, index, del, 0, 0);
+    }
+    if (sr || (st.kind != 'f' && st.kind != 'l')) return 2;
+    const char *src = abs, *mode = (st.mode & 0100) ? "100755" : "100644";
+    if (st.kind == 'l') {
+        char text[PW];
+        long len = sy_readlink(abs, text, sizeof text);
+        if (len <= 0 || len >= (long)sizeof text || sy_write_atomic(linktmp, text, len, 0600)) return 2;
+        src = linktmp; mode = "120000";
+    }
+    char *hash[] = {"git", "hash-object", "-w", "--no-filters", "--", (char *)src, 0};
+    int rc = delivery_hash(d, index, hash, oid);
+    if (rc) return rc;
+    if (cx_fmt(entry, sizeof entry, "%s,%s,%s", mode, oid, path)) return 2;
+    char *add[] = {"git", "update-index", "--add", "--cacheinfo", entry, 0};
+    return delivery_cmd(d, 0, index, add, 0, 0);
+}
+
+static int cmd_deliver(const char *root, int argc, char **argv) {
+    char br[48], version_dir[PW], tipref[100], src[96], refspec[200], common[PW];
+    char head[64] = "-", tip[64] = "-", tree[64], sha[64] = "-", ref[160] = "-";
+    static char stale[57 * PW + 1];
+    char scratch[PW] = "", archive[PW], preview[PW], meta[PW];
+    char indexvar[PW + 24], gitvar[PW + 16], treevar[96], p[PW], product[PW];
+    char *paths[57], *v[68], *index[] = {indexvar, 0}, *preview_env[] = {gitvar, treevar, 0};
+    int count = 0, rc = 2, started = 0;
+    const char *base = 0, *reason = "arguments", *owner = auto_owner(), *check = "not-run";
+    const char *tmp = sy_env("CLAUDE_JOB_DIR");
+    static char message[57 * PW + 256];
+    delivery_run d = {root, sy_now_ms() + cl_batch_budget_ms() - 1500};
+    if (!argc || strcmp(argv[0], "--paths")) goto done;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--base")) {
+            if (base || ++i >= argc) goto done;
+            base = argv[i];
+        } else {
+            if (count == 57 || !delivery_path(argv[i])) goto done;
+            for (int j = 0; j < count; j++) if (!strcmp(paths[j], argv[i])) goto done;
+            paths[count++] = argv[i];
+        }
+    }
+    if (!count) goto done;
+    started = 1;
+    reason = "version-worktree";
+    if (worktree_git_env() || !main_root[0] || !owner_tok(owner, 1) ||
+        git_branch_name(root, br, sizeof br) || !version_branch(br) ||
+        cx_fmt(version_dir, sizeof version_dir, "%s/.claude/worktrees/%s", main_root, br) ||
+        strcmp(version_dir, root)) goto done;
+    reason = "base";
+    if (cx_fmt(tipref, sizeof tipref, "refs/remotes/origin/%s", br) ||
+        (base && strcmp(base, tipref + sizeof("refs/remotes/") - 1)) ||
+        cx_fmt(src, sizeof src, "refs/heads/%s", br) ||
+        cx_fmt(refspec, sizeof refspec, "%s:%s", src, tipref)) goto done;
+    char *headv[] = {"git", "rev-parse", "--verify", "HEAD", 0};
+    char *fetch[] = {"git", "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "origin", refspec, 0};
+    char *tipv[] = {"git", "rev-parse", "--verify", tipref, 0};
+    char *ancestor[] = {"git", "merge-base", "--is-ancestor", head, tip, 0};
+    reason = "head";
+    if ((rc = delivery_hash(&d, 0, headv, head))) goto done;
+    reason = "fetch";
+    if ((rc = delivery_cmd(&d, 0, 0, fetch, 0, 0)) ||
+        (rc = delivery_hash(&d, 0, tipv, tip))) goto done;
+    reason = "head-not-ancestor";
+    if ((rc = delivery_cmd(&d, 0, 0, ancestor, 0, 0))) goto done;
+    int n = 0;
+    v[n++] = "git"; v[n++] = "--literal-pathspecs"; v[n++] = "diff"; v[n++] = "--no-renames";
+    v[n++] = "--name-only"; v[n++] = "-z"; v[n++] = head; v[n++] = tip; v[n++] = "--";
+    for (int i = 0; i < count; i++) v[n++] = paths[i];
+    v[n] = 0;
+    reason = "compare";
+    if ((rc = delivery_cmd(&d, 0, 0, v, stale, sizeof stale))) goto done;
+    if (*stale) { rc = 1; reason = "stale-path"; goto done; }
+    char *commonv[] = {"git", "rev-parse", "--path-format=absolute", "--git-common-dir", 0};
+    reason = "scratch";
+    if ((rc = delivery_cmd(&d, 0, 0, commonv, common, sizeof common))) goto done;
+    dvb_chomp(common);
+    rc = 2;
+    if (common[0] != '/' || strchr(common, '\n') ||
+        sy_mkdtemp(tmp && *tmp ? tmp : sy_tmpdir(), "devsvc-deliver-", scratch, sizeof scratch) ||
+        cx_fmt(indexvar, sizeof indexvar, "GIT_INDEX_FILE=%s/index", scratch) ||
+        cx_fmt(preview, sizeof preview, "%s/preview", scratch) ||
+        cx_fmt(meta, sizeof meta, "%s/git", scratch) ||
+        cx_fmt(archive, sizeof archive, "%s/tree.tar", scratch)) goto done;
+    char *readtree[] = {"git", "read-tree", tip, 0};
+    char *writetree[] = {"git", "write-tree", 0};
+    reason = "read-tree";
+    if ((rc = delivery_cmd(&d, 0, index, readtree, 0, 0))) goto done;
+    reason = "stage-file";
+    if (cx_fmt(p, sizeof p, "%s/link", scratch)) { rc = 2; goto done; }
+    for (int i = 0; i < count; i++) if ((rc = delivery_stage(&d, index, paths[i], p))) {
+        fprintf(stderr, "devsvc deliver: stage-file path=%s\n", paths[i]); goto done;
+    }
+    reason = "write-tree";
+    if ((rc = delivery_hash(&d, index, writetree, tree))) goto done;
+    char *changed[] = {"git", "diff-tree", "--quiet", tip, tree, 0};
+    rc = delivery_cmd(&d, 0, 0, changed, 0, 0);
+    if (rc != 1) { reason = rc ? "compare-tree" : "no-changes"; if (!rc) rc = 1; goto done; }
+
+    /* A private Git admin directory shares the object/ref store but has a
+     * detached HEAD at T: every preview gate that reads HEAD sees T. */
+    reason = "preview-setup";
+    rc = 2;
+    if (sy_mkdir(preview, 0700) || sy_mkdir(meta, 0700) ||
+        cx_fmt(p, sizeof p, "%s/commondir", meta) ||
+        sy_write_atomic(p, common, strlen(common), 0600) ||
+        cx_fmt(p, sizeof p, "%s/HEAD", meta) ||
+        sy_write_atomic(p, tip, strlen(tip), 0600) ||
+        cx_fmt(gitvar, sizeof gitvar, "GIT_DIR=%s", meta) ||
+        cx_fmt(treevar, sizeof treevar, "UNISACC_PRECHECK_EXPECT_TREE=%s", tree) ||
+        cx_fmt(product, sizeof product, "%s/%s", main_root, cfg.product)) goto done;
+    char *exportv[] = {"git", "archive", "--format=tar", "-o", archive, tree, 0};
+    char *unpack[] = {"tar", "-xf", archive, "-C", preview, 0};
+    if ((rc = delivery_cmd(&d, 0, 0, exportv, 0, 0)) ||
+        (rc = delivery_cmd(&d, 0, 0, unpack, 0, 0))) goto done;
+    rc = 2;
+    if (cx_fmt(p, sizeof p, "%s/unisacc.com", preview) || sy_symlink(product, p)) goto done;
+    char *boot[] = {"sh", "tools/std-bootstrap.sh", 0};
+    if ((rc = delivery_cmd(&d, preview, 0, boot, 0, 0))) goto done;
+    char launcher[PW];
+    if (cx_fmt(launcher, sizeof launcher, "%s/tools/devsvc.cx", main_root)) { rc = 2; goto done; }
+    n = 0;
+    v[n++] = "sh"; v[n++] = product; v[n++] = launcher; v[n++] = "--"; v[n++] = "precheck";
+    v[n++] = "--root"; v[n++] = preview; v[n++] = "--files";
+    for (int i = 0; i < count; i++) v[n++] = paths[i];
+    v[n] = 0;
+    reason = "precheck";
+    static char verdict[1 << 16];
+    rc = delivery_cmd(&d, preview, preview_env, v, verdict, sizeof verdict);
+    fputs(verdict, stdout);
+    const char *summary = strstr(verdict, "\nPRECHECK_SUMMARY blocked=0 ");
+    if (rc || !summary) { if (!rc) rc = 1; check = "blocked"; goto done; }
+    check = "pass";
+
+    reason = "message"; rc = 2;
+    if (cx_fmt(message, sizeof message, "交付候选\n\nDelivery-Owner: %s\nDelivery-Base: %s\nDelivery-Paths: ",
+               owner, tip)) goto done;
+    size_t used = strlen(message);
+    for (int i = 0; i < count; i++) {
+        if (cx_fmt(message + used, sizeof message - used, "%s%s", i ? "," : "", paths[i])) goto done;
+        used += strlen(message + used);
+    }
+    if (cx_fmt(message + used, sizeof message - used, "\nPrecheck: blocked=0\n")) goto done;
+    char *commit[] = {"git", "commit-tree", tree, "-p", tip, "-m", message, 0};
+    reason = "commit-tree";
+    if ((rc = delivery_hash(&d, 0, commit, sha))) goto done;
+    reason = "publish-ref";
+    if (cx_fmt(ref, sizeof ref, "refs/deliver/%s/%s/%.12s", br, owner, sha)) { rc = 2; goto done; }
+    char *publish[] = {"git", "update-ref", ref, sha, "0000000000000000000000000000000000000000", 0};
+    if ((rc = delivery_cmd(&d, 0, 0, publish, 0, 0))) goto done;
+    reason = "-";
+done:
+    if (*scratch && sy_remove_all(scratch) && !rc)
+        fprintf(stderr, "devsvc deliver: session cleanup failed: %s\n", scratch);
+    if (!started) {
+        fprintf(stderr, "usage: devsvc deliver --paths PATH... [--base origin/vX.Y.Z]\n");
+        return 2;
+    }
+    printf("DELIVERY\trc=%d\treason=%s\towner=%s\thead=%s\tbase=%s\tsha=%s\tref=%s\tprecheck=%s",
+           rc, reason, owner, head, tip, sha, ref, check);
+    if (*stale) printf("\tpath=%s\tnext=devsvc sync", stale);
+    putchar('\n');
+    char event[420];
+    if (!cx_fmt(event, sizeof event, "emit\tDELIVERY\trc=%d\treason=%s\towner=%s\tbase=%s\tsha=%s\tref=%s\tprecheck=%s",
+                rc, reason, owner, tip, sha, ref, check))
+        (void)request_until(root, event, 0, d.deadline + 500);
+    return rc;
 }
 
 static int cmd_git(const char *root, int argc, char **argv) {
@@ -5886,14 +6284,16 @@ static int cmd_git(const char *root, int argc, char **argv) {
         work = cwd ? cwd : root;
         if (!explicit_owner && !resolve_owner(0, 0, owner, sizeof owner) &&
             !norm_owner(auto_owner(), owner, sizeof owner)) return 2;
+        F(push_owner, sizeof push_owner, "%s", owner);
         {   char *bv[] = {"git", "-C", (char *)work, "symbolic-ref", "-q", "HEAD", 0};
             if (dvb_runcap(bv, bfull, sizeof bfull) != 0 || strncmp(bfull, "refs/heads/", 11)) { fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\tcwd=%s\n", push_denial("detached-head"), work); return 2; }
             dvb_chomp(bfull);
-            if (version_write_refused(bfull, explicit_owner ? owner : "", "PUSH")) return 1;
+            if (version_write_refused(bfull, owner, "PUSH")) return 1;
             if (cx_fmt(cur, sizeof cur, "%s", bfull + 11)) return 2; }
-        int delegated = version_branch(cur) && !version_cc(explicit_owner ? owner : "");
-        if (!strcmp(cur, "main") && version_roster_actor()) {
-            fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\n", push_denial("version-roster-main"));
+        int delegated = version_branch(cur) && !version_cc(owner);
+        const char *reason = !strcmp(cur, "main") ? version_roster_main_reason(owner) : 0;
+        if (reason) {
+            fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\n", push_denial(reason));
             return 1;
         }
         if (delegated && !exact_args) {
@@ -6571,6 +6971,7 @@ static int worktree_foreground_writer(const char *cmd, int argc, char **argv) {
         return 0;
     }
     if (tx_eqz(cmd, "worktree")) return tx_eqz(action, "adopt");
+    if (tx_eqz(cmd, "deliver")) return 1;
     if (tx_eqz(cmd, "accept-tree")) return !tx_eqz(action, "list");
     static const char *writes[] = {"x", "flow", "run", "qualify", "register", "derive",
                                    "doc", "task", "win", "react", "precheck", 0};
@@ -6929,17 +7330,29 @@ int main(int argc, char **argv) {
                 while (u < argc && argv[u][0] == '-') u += (!strcmp(sub, "git") && (!strcmp(argv[u], "-C") || !strcmp(argv[u], "-c"))) ? 2 : 1;
                 if (u < argc) { for (q = 0; q < 47 && argv[u][q]; q++) sw[q] = argv[u][q]; sw[q] = 0; dvb_clean(sw); F(fx, sizeof fx, "\tsub=%s", sw); }
             }
+            if (!strcmp(argv[a], "git") && !strcmp(sub, "merge"))
+                F(fx, sizeof fx, "\tbranch=%s\tgate=%s\treason=%s", merge_branch, merge_gate, r ? merge_reason : !strcmp(merge_reason, "up-to-date") ? merge_reason : "ok");
             if (!strcmp(argv[a], "git") && !strcmp(sub, "commit"))   /* K6+U0: class/gate/reason/req 全部入事件,旧列不动 */
                 F(fx, sizeof fx, "\tclass=%s\t%s\tgate=%s\treason=%s\treq=%s",
                   commit_outcome(r), commit_range, commit_gate_val(r), commit_reason_val(r), commit_req_val(0));
-            if (!strcmp(argv[a], "git") && !strcmp(sub, "push"))
-                F(fx, sizeof fx, "\treason=%s", !r ? "-" : push_reason ? push_reason : "unclassified");
+            int is_push = !strcmp(argv[a], "git") && !strcmp(sub, "push");
+            if (is_push)
+                F(fx, sizeof fx, "\tsha=%s\tphase=%s\treason=%s", push_sha, push_phase,
+                  !r ? "-" : push_reason ? push_reason : "unclassified");
             if (!strcmp(argv[a], "f") && (!strcmp(sub, "edit") || !strcmp(sub, "write") || !strcmp(sub, "edits")) && argc > a + 2 && !strchr(argv[a + 2], '\t') && !strchr(argv[a + 2], '\n')) {
                 unsigned char *fb = 0; int64_t fn = 0; char hx[65] = "-";
                 if (!sy_read_file(argv[a + 2], &fb, &fn, 1L << 27)) (void)sy_sha256_hex(fb ? (const void *)fb : (const void *)"", (long)fn, hx);
                 free(fb); F(fx, sizeof fx, "\tpath=%.512s\tsha=%s", argv[a + 2], hx);
             }
-            if (snprintf(rq, sizeof rq, "emit\t%s.%s\towner=%s\tpid=%d\trc=%d\tms=%ld%s", argv[a], sub, auto_owner(), sy_pid(), r, sy_now_ms() - t0, fx) < (int)sizeof rq) request(root, rq, 0);
+            const char *event_owner = is_push && push_owner[0] ? push_owner : auto_owner();
+            if (snprintf(rq, sizeof rq, "emit\t%s.%s\towner=%s\tpid=%d\trc=%d\tms=%ld%s", argv[a], sub, event_owner, sy_pid(), r, sy_now_ms() - t0, fx) < (int)sizeof rq) {
+                if (is_push) {
+                    int64_t left = push_command_end ? (push_command_end - sy_mono_ns()) / 1000000LL - 3500 : 2500;
+                    if (left > 2500) left = 2500;
+                    if (left <= 0 || request_until(root, rq, 1, sy_now_ms() + (long)left))
+                        fprintf(stderr, "GIT_PUSH_EVENT\t%s\n", rq + sizeof("emit\tgit.push\t") - 1);
+                } else request(root, rq, 0);
+            }
         }
     }
     if (!ovf && r == 0 && argc > a + 2) {   /* 写入或提交涉及 cx-dev 的表输入:确保有一个事件预建进程在(见 cxdev_kick;实例不在也拉起,那时只靠它自己的指纹轮询) */
@@ -6998,6 +7411,11 @@ static int main2(int argc, char **argv) {
     }
     if (inst_dir()) { fprintf(stderr, "devsvc: cannot resolve instance directory\n"); return 3; }
     if (!strcmp(cmd, "last-writer")) return writer_list(root, argc, argv);
+    if (cv_is_git_commit && !getenv("DEVSVC_GIT_PARSE_ONLY") &&
+        version_index_refuse(root, opt(argc, argv, "--cwd", 0))) {
+        cv_skip_verdict = 1;
+        return 1;
+    }
     if (main_root[0] && worktree_foreground_writer(cmd, argc, argv)) {
         worktree_foreground_fd = worktree_lifecycle_lock(main_root, 0, 1);
         if (worktree_foreground_fd < 0) {
@@ -7215,14 +7633,65 @@ static int main2(int argc, char **argv) {
         v[n] = 0;
         return cmd_run(root, n, v);
     }
-    if (!strcmp(cmd, "precheck")) {   /* precheck --files PATH...:转 tools/precommit.cx -- --precheck PATH...(plans/devsvc.md 6 P6),逐门判定与耗时,不动索引 */
-        char *v[64]; int n = 0, i;
-        if (argc < 2 || strcmp(argv[0], "--files")) { fprintf(stderr, "devsvc: usage: precheck --files PATH...\n"); return 2; }
-        if (argc > 58) { fprintf(stderr, "devsvc: precheck: too many paths (%d, max 57)\n", argc - 1); return 2; }
-        v[n++] = "--quiet"; v[n++] = "tools/precommit.cx"; v[n++] = "--precheck";
-        for (i = 1; i < argc; i++) v[n++] = argv[i];
+    if (!strcmp(cmd, "precheck")) {
+        long discovery_begin = sy_now_ms();
+        char *v[64] = {"--quiet", "tools/precommit.cx", "--precheck"};
+        int n = 3, rc = 2;
+        int first = 0;
+        if (argc >= 2 && !strcmp(argv[0], "--stage")) {
+            v[n++] = argv[first++]; v[n++] = argv[first++];
+            if (argc >= first + 2 && !strcmp(argv[first], "--run")) {
+                v[n++] = argv[first++]; v[n++] = argv[first++];
+            }
+        }
+        if (argc) {
+            if (argc < first + 2 || strcmp(argv[first], "--files")) {
+                fprintf(stderr, "devsvc: usage: precheck [--stage begin|genall|ratchets|summary [--run DIR]] [--files PATH...]\n"); return 2;
+            }
+            first++;
+            if (argc - first > 60 - n) {
+                fprintf(stderr, "devsvc: precheck: too many paths (%d, max %d)\n", argc - first, 60 - n); return 2;
+            }
+            for (int i = first; i < argc; i++) v[n++] = argv[i];
+            v[n] = 0;
+            printf("PRECHECK_PHASE\tname=path-discovery\tms=%ld\tmode=explicit\n", sy_now_ms() - discovery_begin);
+            fflush(stdout);
+            return cmd_run(root, n, v);
+        }
+        char *tracked[] = {"git", "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "HEAD", "--", 0};
+        char *untracked[] = {"git", "ls-files", "--others", "--exclude-standard", "-z", "--", 0};
+        np_result changes[2] = {{0}};
+        char why[200];
+        for (int i = 0; i < 2; i++) {
+            np_result *r = changes + i;
+            if (np_run(i ? untracked : tracked, root, 0, 4, r, why, sizeof why) || r->rc ||
+                (r->outn && r->out[r->outn - 1] != 0)) {
+                fprintf(stderr, "devsvc: precheck: could not read %s paths\n", i ? "untracked" : "changed");
+                goto precheck_paths_done;
+            }
+            for (size_t off = 0; off < r->outn;) {
+                char *p = r->out + off;
+                int dup = 0;
+                off += strlen(p) + 1;
+                for (int j = 3; j < n; j++) if (!strcmp(v[j], p)) { dup = 1; break; }
+                if (dup) continue;
+                if (n == 60) {
+                    fprintf(stderr, "devsvc: precheck: more than 57 paths; pass --files for a bounded delivery\n");
+                    goto precheck_paths_done;
+                }
+                v[n++] = p;
+            }
+        }
         v[n] = 0;
-        return cmd_run(root, n, v);
+        printf("PRECHECK_PHASE\tname=path-discovery\tms=%ld\tmode=auto\n", sy_now_ms() - discovery_begin);
+        fflush(stdout);
+        if (n == 3) {
+            printf("PRECHECK_SUMMARY blocked=0 total_ms=0 slowest=none rc=0 paths=0\n");
+            rc = 0;
+        } else rc = cmd_run(root, n, v);
+precheck_paths_done:
+        np_free(changes); np_free(changes + 1);
+        return rc;
     }
     if (!strcmp(cmd, "f") && argc >= 1 && (!strcmp(argv[0], "--help") || !strcmp(argv[0], "-h") || (argc >= 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))))) {
         printf("usage: devsvc f read PATH [OFF LIM]\n"
@@ -7245,6 +7714,7 @@ static int main2(int argc, char **argv) {
         return r;
     }
     if (!strcmp(cmd, "git")) { int r = cmd_git(root, argc, argv); return r == 2 && git_argerr ? usage() : r; }   /* 只有参数解析错才贴 usage;已启动的 git 动作保留真实 rc 与诊断 */
+    if (!strcmp(cmd, "deliver")) return cmd_deliver(root, argc, argv);
     if (!strcmp(cmd, "register")) { if (freeze_refuse_if_held(root, argc, argv)) return 1; return tool_locked(root, "registry", "tools/register.cx", argc, argv); }
     if (!strcmp(cmd, "derive")) return cmd_derive(root, argc, argv);
     if (!strcmp(cmd, "lock") && argc >= 1) {

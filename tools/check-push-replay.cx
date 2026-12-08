@@ -622,6 +622,9 @@ static void version_lanes(const char *svc) {
          "| A | v0.1.16 | fixture A | alice | w/alice | DOING | - | - |\n"
          "| B | v0.1.16 | fixture B | bob | w/bob | DOING | - | - |\n", 0644);
     file(".gitignore", "unisacc.com\n.claude/worktrees/\n", 0644);
+    char build[4400];
+    if (cx_fmt(build, sizeof build, "%s/build", repo) || sy_mkdir_all(build, 0755)) setup_error("version sync policy");
+    file("build/merge-classes.tsv", "generated.txt\tgenerated\tderive\tfixture\n", 0644);
     file(".git/hooks/pre-commit", "#!/bin/sh\n./tools/generate --check\n", 0700);
     commit("fixture unit roster");
     char *add[] = {"git", "worktree", "add", "-qb", (char *)version, version_dir, 0};
@@ -663,8 +666,8 @@ static void version_lanes(const char *svc) {
     char *direct[] = {(char *)svc, "git", "commit", "--cwd", version_dir, "--owner", "cc", "-m", "direct", "--whole", "direct.txt", 0};
     int rc = lane_call(lanes[0], direct, &r);
     git_oid(version_dir, "HEAD", observed);
-    expect(rc == 1 && tx_eqz(observed, old) && has(&r, "GIT_COMMIT_REFUSE\treason=version-roster-miss") &&
-           has(&r, "next=ask cc to add a roster row"), "non-integrator-version-commit-refused");
+    expect(rc == 1 && tx_eqz(observed, old) && has(&r, "reason=version-shared-index") &&
+           has(&r, "next=devsvc deliver --paths"), "version-worktree-local-commit-refused");
     np_free(&r);
     if (!tx_eqz(observed, old)) {
         char *back[] = {"git", "reset", "--hard", old, 0};
@@ -706,6 +709,38 @@ static void version_lanes(const char *svc) {
     expect(rc == 0 && has(&r, "GIT_PUSH\trc=0") && !has(&r, "reason=unowned-pending") &&
            tx_eqz(remote, tip) && tx_eqz(observed, first) && tree_has(origin, remote, paths[0]) &&
            tree_has(origin, remote, paths[1]) && !tree_has(origin, remote, "main-only"), "two-lane-merges-one-integrator-push");
+    np_free(&r);
+    file("left.txt", "main-left\n", 0644);
+    file("right.txt", "main-right\n", 0644);
+    file("generated.txt", "main-left\nmain-right\n", 0644);
+    commit("main sync inputs");
+    const char *dirty[] = {"left.txt", "right.txt", "generated.txt", 0};
+    for (int i = 0; dirty[i]; i++)
+        if (cx_fmt(probe, sizeof probe, "%s/%s", version_dir, dirty[i]) ||
+            sy_write_atomic(probe, "window\n", 7, 0644)) setup_error("version sync dirty paths");
+    char *hold[] = {(char *)svc, "lock", "acquire", "left.txt", "--owner", "alice", "--ttl", "30", 0};
+    check_setup(version_dir, hold);
+    long before_sync;
+    char since[32];
+    if (lane_call(repo, events, &r) || !r.out || sscanf(r.out, "OK\tevents\tseq=%ld", &before_sync) != 1 ||
+        cx_fmt(since, sizeof since, "%ld", before_sync)) setup_error("version sync event cursor");
+    np_free(&r);
+    events[3] = since;
+    char *sync[] = {(char *)svc, "git", "merge", "--cwd", version_dir, "main", 0};
+    rc = lane_call(repo, sync, &r);
+    expect(rc == 0 && has(&r, "SYNC_REGENERATED only=derived") &&
+           has(&r, "SYNC_KEPT path=left.txt reason=dirty owner=alice") &&
+           has(&r, "SYNC_KEPT path=right.txt reason=dirty owner=unknown") &&
+           has(&r, "kept=2 owned=1 unknown=1"), "version-sync-regenerates-and-reports-owners");
+    np_free(&r);
+    char *verify[] = {"sh", "-ec", "test \"$(cat left.txt)\" = window && test \"$(cat right.txt)\" = window && "
+        "test \"$(cat generated.txt)\" = \"$(git show HEAD:generated.txt)\" && "
+        "git diff --cached --quiet HEAD -- generated.txt", 0};
+    rc = run(version_dir, verify, &r);
+    expect(rc == 0, "version-sync-preserves-source-and-uses-committed-generator-inputs");
+    np_free(&r);
+    rc = lane_call(repo, events, &r);
+    expect(rc == 0 && has(&r, "branch=v0.1.16\tgate=sync\treason=ok"), "version-sync-merge-event-fields");
     np_free(&r);
     stop_lane_fixture(svc);
 }
@@ -761,6 +796,11 @@ static void version_roster(const char *svc) {
     if (cx_fmt(dir, sizeof dir, "%s/build", repo) || sy_mkdir_all(dir, 0755)) setup_error("roster main layout");
     file("build/version-integrators.tsv", valid, 0644);
     roster_case(repo, push, 1, "reason=version-roster-miss", "uncommitted-main-roster-does-not-grant");
+    char precommit[4500];
+    if (cx_fmt(precommit, sizeof precommit, "%s/tools/precommit.cx", source)) setup_error("roster precommit");
+    char *hook[] = {"sh", product, precommit, "--", 0};
+    check_setup(repo, stage_roster);
+    roster_case(repo, hook, 1, "version-roster-protected-path path=build/version-integrators.tsv", "non-cc-main-staged-roster-refused");
     file("build/version-integrators.tsv", expired, 0644);
     commit("main expired roster");
     roster_case(repo, push, 1, "reason=version-roster-miss", "expired-main-roster-does-not-grant");
@@ -768,6 +808,41 @@ static void version_roster(const char *svc) {
     commit("main live roster");
     char *push_main[] = {(char *)svc, "git", "push", "--owner", "alice", 0};
     roster_case(repo, push_main, 1, "reason=version-roster-main", "member-main-push-refused");
+    char *exact_main[] = {(char *)svc, "git", "push", "--owner", "alice",
+        "--exact-parent", "refs/heads/main", old, first, 0};
+    if (sy_unsetenv("DEVSVC_OWNER")) setup_error("roster flag-only owner");
+    roster_case(repo, exact_main, 1, "reason=version-roster-main", "member-main-push-with-only-owner-flag-refused");
+    char *implicit_main[] = {(char *)svc, "git", "push",
+        "--exact-parent", "refs/heads/main", old, first, 0};
+    if (sy_setenv("CLAUDE_JOB_ID", "alice", 1)) setup_error("roster implicit owner");
+    roster_case(repo, implicit_main, 1, "reason=version-roster-main", "member-main-push-with-implicit-owner-refused");
+    if (sy_unsetenv("CLAUDE_JOB_ID")) setup_error("roster clear implicit owner");
+    if (sy_setenv("DEVSVC_OWNER", "alice", 1)) setup_error("roster restore alice");
+    char malformed[360];
+    if (cx_fmt(malformed, sizeof malformed, "%s%s\talice,bob\t0\tcc\n", hdr, ref + 11))
+        setup_error("malformed roster");
+    file("build/version-integrators.tsv", malformed, 0644);
+    commit("main malformed roster");
+    roster_case(repo, exact_main, 1, "reason=version-roster-table-invalid", "member-main-push-with-zero-expiry-refused");
+    file("build/version-integrators.tsv", valid, 0644);
+    commit("restore valid roster");
+    char explicit_git_dir[4500], payload[4500], target[4500];
+    if (cx_fmt(explicit_git_dir, sizeof explicit_git_dir, "%s/.git/worktrees/%s", repo, ref + 11) ||
+        cx_fmt(target, sizeof target, "%s/left.txt", wd) ||
+        cx_fmt(payload, sizeof payload, "%s/left.txt", repo) ||
+        sy_setenv("GIT_DIR", explicit_git_dir, 1)) setup_error("roster explicit git environment");
+    char *write[] = {(char *)svc, "f", "write", target, "--from", payload, "--owner", "alice", 0};
+    roster_case(wd, write, 1, "REFUSE shared-checkout", "roster-git-dir-cannot-redirect-lookup");
+    roster_case(wd, push, 1, "reason=version-roster-miss", "roster-git-dir-cannot-authorize-push");
+    if (sy_unsetenv("GIT_DIR")) setup_error("roster clear git environment");
+    if (cx_fmt(explicit_git_dir, sizeof explicit_git_dir, "%s/private-index", parent) ||
+        sy_setenv("GIT_INDEX_FILE", explicit_git_dir, 1)) setup_error("roster private index");
+    roster_case(wd, write, 0, "F\twrite\tok\t", "roster-file-write-with-private-index");
+    char *compare[] = {"cmp", "--", payload, target, 0};
+    check_setup(wd, compare);
+    if (sy_unsetenv("GIT_INDEX_FILE")) setup_error("roster clear private index");
+    char *restore[] = {"git", "restore", "--worktree", "--", "left.txt", 0};
+    check_setup(wd, restore);
     char *combined[] = {(char *)svc, "git", "commit", "--owner", "alice", "--push",
         "--no-derive", "-m", "not main", "--whole", "left.txt", 0};
     roster_case(repo, combined, 1, "reason=version-roster-main", "member-main-commit-push-refused");
@@ -814,6 +889,13 @@ static void version_roster(const char *svc) {
     np_free(&r);
     char *events[] = {(char *)svc, "events", "--since", "0", 0};
     roster_case(repo, events, 0, "reason=exact-remote-moved", "worker-refusal-reason-in-events");
+    rc = run(repo, events, &r);
+    const char *refusal = r.out ? strstr(r.out, "\treason=exact-remote-moved") : 0;
+    const char *line = refusal;
+    while (line && line > r.out && line[-1] != '\n') line--;
+    const char *who = line ? strstr(line, "\tgit.push\towner=bob\t") : 0;
+    expect(!rc && who && who < refusal, "worker-refusal-event-uses-resolved-explicit-owner");
+    np_free(&r);
     /* Only the throwaway fixture moves its local ref back: its rejected commit
        is preserved by OID; production callers choose how to save their edits. */
     char *back[] = {"git", "reset", "-q", "--hard", first, 0};
@@ -835,9 +917,6 @@ static void version_roster(const char *svc) {
     check_setup(wd, stage_derive);
     char *same_tag[] = {"git", "tag", ref + 11, 0};
     check_setup(wd, same_tag);
-    char precommit[4500];
-    if (cx_fmt(precommit, sizeof precommit, "%s/tools/precommit.cx", source)) setup_error("roster precommit");
-    char *hook[] = {"sh", product, precommit, "--", 0};
     roster_case(wd, hook, 1, "version-roster-protected-path path=exec/facts/derive.tsv", "member-staged-derive-refused");
     check_setup(wd, candidate);
     git_oid(wd, "HEAD", seen);
@@ -907,7 +986,7 @@ static void ff_range_push(const char *svc) {
     np_free(&r);
 
     /* (3) devsvc git merge fast-forward (176 commits) writes receipt; no-arg devsvc git push publishes all 176 */
-    char *ff_merge[] = {(char *)svc, "git", "merge", "ff-side-176", 0};
+    char *ff_merge[] = {(char *)svc, "git", "merge", "--ff", "ff-side-176", 0};
     rc = run(repo, ff_merge, &r);
     expect(rc == 0 && has(&r, "GIT_MERGE\trc=0\t") && has(&r, "\tff=1\t"), "ff-merge-176-commits-rc0");
     np_free(&r);
@@ -943,6 +1022,31 @@ static void ff_range_push(const char *svc) {
     git_oid(origin, "refs/heads/main", received);
     expect(rc == 0 && has(&r, "GIT_PUSH\trc=0\t") && tx_eqz(tip177, received),
            "branch-ref-arg-pushes-resolved-tip");
+    np_free(&r);
+
+    file("before-slow-push", "local\n", 0644);
+    commit("candidate for bounded push");
+    char pending[41], stop[32], event[150];
+    git_oid(repo, "HEAD", pending);
+    file(".git/hooks/pre-push", "#!/bin/sh\n: > slow-hook-entered\nsleep 15\n", 0700);
+    if (cx_fmt(stop, sizeof stop, "%lld", (long long)(sy_mono_ns() + 19000000000LL)) ||
+        sy_setenv("DEVSVC_PUSH_END_NS", stop, 1)) setup_error("slow push deadline");
+    char *slow[] = {(char *)svc, "git", "push", pending, 0};
+    long begin = sy_now_ms();
+    rc = lane_call(repo, slow, &r);
+    long dt = sy_now_ms() - begin;
+    sy_unsetenv("DEVSVC_PUSH_END_NS");
+    git_oid(origin, "refs/heads/main", received);
+    expect(rc != 0 && dt < 16000 && tx_eqz(tip177, received) &&
+           has(&r, "reason=push-outcome-unconfirmed"), "slow-main-push-exits-before-shared-deadline");
+    np_free(&r);
+    char *entered[] = {"test", "-f", "slow-hook-entered", 0};
+    check_setup(repo, entered);
+    char *events[] = {(char *)svc, "events", "--since", "0", 0};
+    if (cx_fmt(event, sizeof event, "sha=%s\tphase=replay\treason=push-outcome-unconfirmed", pending))
+        setup_error("slow push event");
+    rc = run(repo, events, &r);
+    expect(rc == 0 && has(&r, event), "slow-main-push-event-includes-sha-and-reason");
     np_free(&r);
 }
 static void merge_push(const char *svc) {
@@ -1534,17 +1638,7 @@ int main(int argc,char **argv) {
     if(paired){commit_and_push(svc,receipt_only);return finish();}
     if(merge_receipt){merge_receipts(svc);return finish();}
     if(registered){registered_lane(svc);return finish();}
-    if(lanes){
-        version_lanes(svc);
-        if (failed) return finish();
-        char legacy_dir[sizeof parent];
-        if (cx_fmt(legacy_dir, sizeof legacy_dir, "%s", parent)) setup_error("legacy fixture path");
-        prepare();
-        isolate_cli();
-        version_roster(svc);
-        if (sy_remove_all(legacy_dir)) setup_error("legacy fixture cleanup");
-        return finish();
-    }
+    if(lanes){version_lanes(svc);return finish();}
     if(roster){version_roster(svc);return finish();}
     if(legacy_receipt){legacy_merge_hint(svc);return finish();}
     if(ff_range){ff_range_push(svc);return finish();}

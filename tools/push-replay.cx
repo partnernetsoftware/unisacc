@@ -26,6 +26,7 @@ static commits requested;
 static int64_t end_ns, cleanup_ns;
 static char git_dir[4500], object_env[4600], ape[4200], hook[4600];
 static const char *worker,*syncer;
+static int lazy_tools;
 static char branch_key[65], session_base[4300], session_ref[160];
 static char committer[2][4400];
 static const char *merge_owner;
@@ -35,6 +36,7 @@ static const char *promote_sha;
 static long promote_expiry;
 static int promotion_caller;
 static int deadline_hit;
+static int remote_unconfirmed;
 typedef struct { char from[41], to[41]; } range_pair;
 static range_pair explicit_ranges[16];
 static int nexplicit, from_receipt;
@@ -445,8 +447,14 @@ static int build_commit(const char *onto,const char *selected,char **inputs,char
     if(!rc) {
         char *env[]={git_assignment,wt_assignment,object_env,index_env[0],ident[0],ident[1],ident[2],
                      committer[0],committer[1],0};
-        char *av[2*OWN_MAX+8]={(char *)worker,"--replay-index",(char *)onto,field};
-        int n=4;
+        char source[4300];
+        char *av[2*OWN_MAX+12];
+        int n=0;
+        if (lazy_tools) {
+            if (cx_fmt(source, sizeof source, "%s/tools/commit-own.cx", root)) { np_free(&original); return 2; }
+            av[n++]="sh"; av[n++]=(char *)worker; av[n++]=source; av[n++]="--";
+        } else av[n++]=(char *)worker;
+        av[n++]="--replay-index"; av[n++]=(char *)onto; av[n++]=field;
         for(int j=0;inputs[j];j++)av[n++]=inputs[j];
         av[n++]="--outputs";
         for(int j=0;outputs[j];j++)av[n++]=outputs[j];
@@ -587,7 +595,8 @@ static int reconcile(const char *original,const char *published,const char *jour
         if(exact(sym,0,here,sizeof here)||!tx_eqz(branch,here))break;
         np_result r={0};
         char *sync[]={(char *)syncer,root,local,target,0};
-        int rc=call(sync,0,&r);
+        char *run_sync[]={"sh",(char *)syncer,"tools/gitsync-run.cx","--",root,local,target,0};
+        int rc=call(lazy_tools ? run_sync : sync,0,&r);
         if(r.outn)fwrite(r.out,1,r.outn,stdout);
         if(r.errn)fwrite(r.err,1,r.errn,stderr);
         np_free(&r);
@@ -695,6 +704,7 @@ static int send_tip(const char *tip, int new_branch, int *race) {
     char *env[] = {"LC_ALL=C", 0};
     np_result r = {0};
     int rc = call(push, env, &r);
+    if (rc && (r.timed_out || r.residue || r.rc == 124)) remote_unconfirmed = 1;
     *race = rc && r.out && (strstr(r.out, "\t[rejected] (non-fast-forward)") ||
                             strstr(r.out, "\t[rejected] (fetch first)") ||
                             strstr(r.out, "\t[remote rejected] (failed to update ref)") ||
@@ -1292,7 +1302,8 @@ static int run_push(void) {
         }
     }
     if(attempt==3)puts("PUSH_REPLAY_REFUSE\treason=remote-races\tattempts=3");
-    if(status&&deadline_hit)puts("PUSH_REPLAY_REFUSE\treason=deadline");
+    if(status&&remote_unconfirmed)puts("PUSH_REPLAY_UNKNOWN\treason=push-outcome-unconfirmed");
+    else if(status&&deadline_hit)puts("PUSH_REPLAY_REFUSE\treason=deadline");
     if (!status) printf("GIT_PUSH\trc=0\tcommit=%s\tattempts=%d\n", current, attempt + 1);
     return status;
 }
@@ -1332,6 +1343,9 @@ int main(int argc, char **argv) {
             promote_expiry = strtol(argv[start + 5], &end, 10);
             if (!end || *end || promote_expiry <= 0) return 2;
             start += 6;
+        } else if (tx_eqz(argv[start], "--lazy-tools") && !lazy_tools) {
+            lazy_tools = 1;
+            start++;
         } else if (tx_eqz(argv[start], "--from-receipt")) {
             from_receipt = 1;
             start++;
@@ -1381,6 +1395,7 @@ int main(int argc, char **argv) {
     char top[4096];
     if (exact(read_branch, 0, branch, sizeof branch) ||
         strncmp(branch,"refs/heads/",11)||exact(read_top,0,top,sizeof top)||!tx_eqz(root,top))return 2;
+    if (lazy_tools && (exact_ref || promote_version || !tx_eqz(branch, "refs/heads/main"))) return 2;
     if (exact_ref) {
         if (promote_version || !push_owner[0] || merge_owner || from_receipt || nexplicit || requested.n != 1 ||
             strcmp(branch, exact_ref) || !strcmp(exact_old, requested.id[0])) return 2;

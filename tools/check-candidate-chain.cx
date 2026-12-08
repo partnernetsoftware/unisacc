@@ -636,10 +636,14 @@ int main(int argc, char **argv) {
             size_t wn = 0; char *w = cx_read(wtrace, &wn);
             if (cx_fmt(wpath, sizeof wpath, "%s/replay.phase", wdest)) return 2;
             ck(grc == 0 && has(out, "CLEANUP\t") && !has(out, "REFUSE exclusive") && w && wn == 5 && !memcmp(w, "stub\n", 5) && sy_exists(wpath) == 0, "killed-stub-residue-scrubbed-before-retry");
+            ck(grc == 0 && has(out, "PHASE_HEADROOM\twhole-front/stub\twall_ms=") &&
+               has(out, "\tbound_ms=45000\tnear_bound=0") &&
+               has(out, "RECEIPT\tgen1-fixture-stub\twall_ms="), "stub-receipt-reports-child-bound");
             free(w);
             grc = sh(gcmd, out, sizeof out);
             w = cx_read(wtrace, &wn);
             ck(grc == 0 && has(out, "RESUME\tgen1-fixture-stub") && !has(out, "CLEANUP\t") && w && wn == 5, "finished-stub-reused-not-scrubbed");
+            ck(grc == 0 && !has(out, "PHASE_HEADROOM"), "stub-resume-does-not-report-unrun-child");
             free(w);
         }
         /* A whole-front timeout must propagate rc 124 (so chain-run treats it as retryable and
@@ -1470,9 +1474,16 @@ int main(int argc, char **argv) {
     }
     {   /* 起链前置拒绝三类已踩错误:src 工作树 HEAD != --rev;无 ident helper;pack 缺 cache-manager */
         char td[500], cmd[3000], o[3000];
+        char source_head[80], after_head[80];
+        if (sh("git rev-parse --verify HEAD", source_head, sizeof source_head)) { ck(0, "source-head"); return 1; }
         const char *rev = "0123456789abcdef0123456789abcdef01234567";
         if (cx_fmt(td, sizeof td, "%s/cc-gate-XXXXXX", sy_tmpdir()) || !mkdtemp(td)) { ck(0, "gate-tmp"); return 1; }
-        if (cx_fmt(cmd, sizeof cmd, "mkdir '%s/src' '%s/o' && git -C '%s/src' init -q && git -C '%s/src' -c user.name=t -c user.email=t@t commit -q --allow-empty -m x", td, td, td, td) || sh(cmd, 0, 0)) { ck(0, "gate-fixture"); return 1; }
+        if (cx_fmt(cmd, sizeof cmd,
+                   "set -eu; mkdir '%s/src' '%s/o'; cd '%s/src'; "
+                   "unset GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES; "
+                   "export GIT_DIR=\"$PWD/.git\" GIT_WORK_TREE=\"$PWD\"; "
+                   "git init -q; git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x", td, td, td) ||
+            sh(cmd, 0, 0)) { ck(0, "gate-fixture"); return 1; }
         if (cx_fmt(cmd, sizeof cmd, "UNISACC_IDENT_HELPER=/bin/true '%s' --rev %s --out '%s/o' --cache-manager-osx /a /b 2>&1", native_tool, rev, td)) return 2;
         ck(sh(cmd, o, sizeof o) == 2 && has(o, "REFUSE private src worktree HEAD != --rev"), "gate-src-head-mismatch-refused-rc2");
         if (cx_fmt(cmd, sizeof cmd, "rm -rf '%s/src/.git'; UNISACC_IDENT_HELPER=/bin/true '%s' --rev %s --out '%s/o' --cache-manager-osx /a /b 2>&1", td, native_tool, rev, td)) return 2;
@@ -1487,6 +1498,8 @@ int main(int argc, char **argv) {
         if (cx_fmt(cmd, sizeof cmd, "mkdir -p '%s/o/cache-manager' && printf 'DONE\\tcache-manager\\twall_ms=1\\tsha=-\\n' > '%s/o/checkpoint.tsv' && printf 'x' > '%s/o/cache-manager/x64' && printf 'a' > '%s/o/cache-manager/arm64' && UNISACC_IDENT_HELPER=/bin/true '%s' --rev %s --out '%s/o' --resume --until pack 2>&1", td, td, td, td, native_tool, rev, td)) return 2;
         (void)sh(cmd, o, sizeof o);
         ck(!has(o, "REFUSE pack needs --cache-manager-osx"), "gate-pack-resume-with-cm-done-passes-start-gate");
+        ck(!sh("git rev-parse --verify HEAD", after_head, sizeof after_head) &&
+           tx_eqz(source_head, after_head), "gate-fixture-preserves-source-head");
         cx_rmtree(td);
     }
     {   /* in-chain osx cache-manager: phase table order and the explicit-override / in-chain-default wiring */
@@ -1562,6 +1575,13 @@ int main(int argc, char **argv) {
       if (cx_fmt(cmd, sizeof cmd, "UNISACC_IDENT_HELPER=x '%s' %s", native_tool, pre)) { ck(0, "fmt"); return 1; }
       sh(cmd, out, sizeof out);
       ck(!has(out, "REFUSE chain-env"), "chain-env-helper-only-passes"); }
+    { char cmd[5000];
+      if (cx_fmt(cmd, sizeof cmd, "'%s' --headroom-fixture", native_tool)) return 2;
+      ck(sh(cmd, out, sizeof out) == 0 &&
+         has(out, "RECEIPT\tbelow\twall_ms=35999\tbound_ms=45000\tnear_bound=0\n") &&
+         has(out, "RECEIPT\tat\twall_ms=36000\tbound_ms=45000\tnear_bound=1\n"),
+         "headroom-threshold-inclusive-at-80-percent");
+    }
     /* whole-front timeout propagates rc 124; whole-front refusal exits rc 2. */
     { char troot[4600], tout[4600], tdest[4600], tpath[4700], gcmd[14000];
       const char *base_td = argc > 1 ? argv[1] : sy_tmpdir();
@@ -1574,6 +1594,9 @@ int main(int argc, char **argv) {
                  native_tool, troot, tout, base_td, base_td, tdest)) { ck(0, "fmt"); return 1; }
       int trc = sh(gcmd, out, sizeof out);
       ck(trc == 124 && has(out, "timeout after 1 s (process group killed)") && has(out, "candidate-chain: gen1-timeout-stub:"), "core-whole-front-timeout-yields-124");
+      ck(trc == 124 && has(out, "PHASE_HEADROOM\twhole-front/stub\twall_ms=") &&
+         has(out, "\tbound_ms=1000\tnear_bound=1") &&
+         !has(out, "RECEIPT\tgen1-timeout-stub"), "stub-timeout-reports-clipped-bound-without-done");
       { char rcmd[14000];
         if (cx_fmt(rcmd, sizeof rcmd, "UNISACC_NP_FAULT=residue %s", gcmd)) { ck(0, "fmt"); return 1; }
         int res_rc = sh(rcmd, out, sizeof out);

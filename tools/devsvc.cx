@@ -24,6 +24,7 @@
  * 预热仅返回材料 PREPARED 收据。已在跑的实例仍在 ttl 或 idle 自退后换新。 */
 #pragma unisa use sys.time
 #pragma cx use cxlib.commandlimits
+#pragma cx use cxlib.boundenv
 #pragma unisa use sys.fs
 #pragma unisa use sys.posix
 #pragma unisa use sys.proc
@@ -38,6 +39,16 @@
 #define PW 1024
 #define CFG_TABLE "tools/devsvc-repo.tsv"
 static int ovf, preparing, pin_ok;
+static int64_t push_launch_end;
+static const char *push_launch_candidate = "-";
+
+static long launch_left(long limit, long reserve) {
+    if (!push_launch_end) return limit;
+    int64_t now = sy_mono_ns();
+    if (now < 0 || now >= push_launch_end) return 0;
+    long left = (long)((push_launch_end - now) / 1000000LL) - reserve;
+    return left <= 0 ? 0 : left < limit ? left : limit;
+}
 #define F(dst, cap, ...) do { int f_ = snprintf(dst, cap, __VA_ARGS__); if (f_ < 0 || f_ >= (int)(cap)) ovf++; } while (0)
 static char c_product[128], c_self[128], c_lib[3][128], c_cache[128], c_instenv[64];
 /* optional: pinned packages kept outside the repo (pins table, its manifests dir, the materializer tool) */
@@ -103,7 +114,9 @@ static int cfg_load(const char *root, int dev, int *from_head) {
 static int runcap(char **argv, const char *cwd, char *out, int cap) {
     np_result r; char why[200]; int rc; long n;
     memset(out, 0, cap);
-    if (np_run(argv, cwd, 0, (int)(cl_batch_budget_ms() / 1000), &r, why, sizeof why)) return -1;
+    long seconds = launch_left(cl_batch_budget_ms(), 8000) / 1000;
+    if (seconds < 1) return -1;
+    if (np_run(argv, cwd, 0, (int)seconds, &r, why, sizeof why)) return -1;
     n = (long)r.outn; rc = r.rc;
     if (n > cap - 1 || (n > 0 && mm_copy(out, cap, r.out, n))) rc = -2;
     np_free(&r);
@@ -229,14 +242,18 @@ static int compile_to(const char *prod, const char *src, const char *cwd, const 
     char out[PW + 32]; int rc, lf; sy_spawn_t o; sy_exit_t ex;
     char *v[] = {"sh", (char *)prod, (char *)src, "-o", out, 0};
     F(out, sizeof out, "%s.tmp%d", bin, sy_pid());
+    long budget = launch_left(cl_batch_budget_ms(), 8000);
+    if (budget < 1000) return -ETIMEDOUT;
     if (ovf) return -1;
     lf = sy_open(logp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     sy_spawn_init(&o); o.argv = v; o.cwd = cwd; o.pgroup = preparing ? 0 : -1;
-    o.deadline_ms = cl_batch_budget_ms();
+    o.deadline_ms = budget;
     o.in_fd = SY_STDIO_NULL; o.out_fd = lf >= 0 ? lf : SY_STDIO_NULL; o.err_fd = lf >= 0 ? lf : SY_STDIO_NULL;
+    ex = (sy_exit_t){0};
     rc = sy_proc_run(&o, &ex);
     if (lf >= 0) sy_close(lf);
-    if (!rc && (sy_exit_code(&ex) != 0 || sy_exists(out) != 1)) rc = -4;
+    if (ex.timed_out) rc = -ETIMEDOUT;
+    else if (!rc && (sy_exit_code(&ex) != 0 || sy_exists(out) != 1)) rc = -4;
     if (!rc && bin_presha(bin, out)) rc = -6;
     if (!rc && sy_rename(out, bin)) rc = -5;
     if (rc) sy_unlink(out); else bin_seal(bin);
@@ -762,7 +779,7 @@ static void task_left(const char *root, const char *sub) {
 /* POSIX record locks belong to the process, so a crashed builder cannot strand
  * the next caller. Keep the lock inode: unlinking it would split contenders. */
 static int prepare_bin(const char *root, const char *prod, const char *bin, const char *logp, int warm) {
-    char path[PW + 16]; long deadline = sy_now_ms() + 30000;
+    char path[PW + 16]; long deadline = sy_now_ms() + launch_left(30000, 8000);
     int fd, i, rc;
     if (snprintf(path, sizeof path, "%s.lock", bin) >= (int)sizeof path) fd = -1;
     else fd = sy_open(path, O_RDWR | O_CREAT, 0600);
@@ -781,7 +798,7 @@ static int prepare_bin(const char *root, const char *prod, const char *bin, cons
         sy_close(fd);
     }
     if (bin_ok(bin)) return 0;
-    return warm ? -1 : build(root, prod, bin, logp);
+    return warm || push_launch_end ? -ETIMEDOUT : build(root, prod, bin, logp);
 }
 
 /* An explicit cache remains useful for test fixtures. The default cache is
@@ -842,6 +859,73 @@ static int run_notice_tool(char **argv, int first, int argc, const char *root,
     return run_through(v, cl_cmd_outer_ms());
 }
 
+static int push_launch_failure(const char *root, const char *prod, const char *self,
+                               long begin, const char *phase, const char *reason) {
+    char text[300], pid[16], head[48] = "-";
+    /* No remote work happened in launcher preparation. The candidate is
+       unknown until the CLI has resolved the caller's refspec. */
+    if (!strcmp(phase, "launcher") && fg_hex40(hd)) F(head, sizeof head, "%s", hd);
+    if (!cx_fmt(pid, sizeof pid, "%d", sy_pid()) &&
+        !cx_fmt(text, sizeof text, "pid=%s\trc=124\tms=%ld\tsha=%s\thead=%s\tphase=%s\treason=%s",
+                pid, sy_now_ms() - begin, push_launch_candidate, head, phase, reason)) {
+        fprintf(stderr, "GIT_PUSH_REFUSE\treason=%s\tphase=%s\tsha=%s\thead=%s\tnext=devsvc prebuild-self then retry\n",
+                reason, phase, push_launch_candidate, head);
+        char *v[] = {"sh", (char *)prod, (char *)self, "--", "events", "emit", "git.push", text, 0};
+        sy_spawn_t o; sy_exit_t ex;
+        sy_spawn_init(&o); o.argv = v; o.cwd = root; o.deadline_ms = launch_left(5000, 500);
+        if (o.deadline_ms < 1000 || sy_proc_run(&o, &ex) || sy_exit_code(&ex))
+            fprintf(stderr, "GIT_PUSH_EVENT\t%s\n", text);
+    }
+    return 124;
+}
+
+/* Explicit private preview uses the caller's Git context and the selected
+   archive paths, never the daemon or a new .git in the archive. */
+static int precheck_root(int argc, char **argv) {
+    long begin = sy_now_ms();
+    if (argc < 4 || argc > 60 || strcmp(argv[2], "--files")) {
+        fprintf(stderr, "usage: devsvc precheck --root DIR --files PATH... (1..57, from the source repository)\n");
+        return 2;
+    }
+    char target[4096], git_dir[4096], why[200];
+    sy_stat_t st;
+    if (sy_realpath(argv[1], target, sizeof target) < 0 || sy_stat(target, &st) || st.kind != 'd') {
+        fprintf(stderr, "devsvc: precheck: invalid private root\n");
+        return 2;
+    }
+    char *gv[] = {"git", "rev-parse", "--absolute-git-dir", 0};
+    np_result r = {0};
+    int grc = np_run(gv, 0, 0, 4, &r, why, sizeof why);
+    size_t len = r.outn;
+    int git_ok = !grc && !r.rc && len > 1 && r.out[0] == '/' && r.out[len - 1] == '\n' &&
+                 !memchr(r.out, '\n', len - 1) && len <= sizeof git_dir &&
+                 !mm_copy(git_dir, sizeof git_dir, r.out, len - 1);
+    np_free(&r);
+    if (!git_ok) {
+        fprintf(stderr, "devsvc: precheck: run from the source repository or supply its GIT_DIR\n");
+        return 2;
+    }
+    git_dir[len - 1] = 0;
+    if (sy_setenv("GIT_DIR", git_dir, 1) || sy_setenv("GIT_WORK_TREE", target, 1) ||
+        sy_setenv("GIT_OPTIONAL_LOCKS", "0", 1)) return 3;
+    sy_unsetenv("UNISACC_PRECOMMIT_IN_TREE");
+    sy_unsetenv("UNISACC_PRECOMMIT_NO_ISOLATE");
+    sy_unsetenv("UNISACC_DEVMETA_DIR");
+    char *v[63] = {"sh", "./unisacc.com", "tools/precommit.cx", "--", "--precheck"};
+    int n = 5;
+    for (int i = 3; i < argc; i++) v[n++] = argv[i];
+    v[n] = 0;
+    long took = sy_now_ms() - begin;
+    sy_spawn_t o; sy_exit_t ex;
+    sy_spawn_init(&o); o.argv = v; o.cwd = target; o.pgroup = -1;
+    o.deadline_ms = cl_batch_budget_ms() - took;
+    if (o.deadline_ms <= 0) return 124;
+    printf("PRECHECK_PHASE\tname=path-discovery\tms=%ld\tmode=private-root\n", took);
+    fflush(stdout);
+    if (sy_proc_run(&o, &ex)) return 1;
+    return ex.timed_out ? 124 : sy_exit_code(&ex);
+}
+
 int main(int argc, char **argv) {
     long launch_begin=sy_now_ms();
     static char root[PW], prod[PW], selfp[PW], real[PW], trees[800], keysrc[2 * PW], base[PW], kd[PW], bin[PW], logp[PW + 16], lg[PW + 80];
@@ -861,7 +945,28 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (argc <= a || argc - a > 250) { fprintf(stderr, "usage: devsvc [--dev] <subcommand...>   (pinned to git HEAD unless --dev; subcommands: see tools/devsvc-core.cx header)\n"); return 2; }
+    if (argc > a + 1 && !strcmp(argv[a], "precheck") && !strcmp(argv[a + 1], "--root"))
+        return precheck_root(argc - a - 1, argv + a + 1);
     preparing = argc == a + 1 && !strcmp(argv[a], "prebuild-self");
+    int pushing = argc > a + 1 && !strcmp(argv[a], "git") && !strcmp(argv[a + 1], "push");
+    if (pushing) for (int j = a + 2; j < argc; j++) {
+        if ((!strcmp(argv[j], "--cwd") || !strcmp(argv[j], "--owner")) && j + 1 < argc) { j++; continue; }
+        const char *right = strstr(argv[j], "..");
+        if (right) right += 2;
+        else right = argv[j];
+        if (strlen(right) == 40 && fg_hex40(right)) push_launch_candidate = right;
+    }
+    if (pushing) {
+        int64_t now = sy_mono_ns();
+        double outer;
+        int inherited = be_deadline(&outer, 0);
+        if (now <= 0 || inherited < 0) return 124;
+        push_launch_end = now + (int64_t)cl_batch_budget_ms() * 1000000LL;
+        if (inherited > 0 && outer - be_now() < ((double)cl_batch_budget_ms() + 2000) / 1000.0) {
+            int64_t cutoff = (int64_t)(outer * 1e9) - 2000000000LL;
+            if (cutoff < push_launch_end) push_launch_end = cutoff;
+        }
+    }
     if (preparing && getenv("DEVSVC_REPO_TABLE_PIN")) {
         sy_unsetenv("DEVSVC_REPO_TABLE");
         sy_unsetenv("DEVSVC_REPO_TABLE_PIN");
@@ -908,6 +1013,19 @@ int main(int argc, char **argv) {
         if (fr == 0 && !dev && (!(ovt && *ovt) || pin_ok) && memo_load(trees, sizeof trees) == 0) { memo = 1; fromhead = 1; } }
 
     if (!memo && cfg_load(root, dev, &fromhead)) { fprintf(stderr, "devsvc: repo table unreadable or missing product/self/cache_sub/lib\n"); return 3; }
+    if (!dev && !strcmp(argv[a], "deliver")) {
+        char *g[] = {"git", "grep", "-q", "-F", "static int cmd_deliver(", hd, "--", c_self, 0};
+        char unused[8];
+        int feature = runcap(g, root, unused, sizeof unused);
+        if (feature == 1) {
+            fprintf(stderr, "devsvc: REFUSE pinned-core-older-than-launcher: HEAD=%s at %s has no deliver; next=ask cc to sync the version worktree with main\n", hd, root);
+            return 2;
+        }
+        if (feature != 0) {
+            fprintf(stderr, "devsvc: REFUSE deliver-capability-unreadable: cannot inspect pinned core at HEAD=%s\n", hd);
+            return 2;
+        }
+    }
     F(prod, sizeof prod, "%s/%s", root, c_product); F(selfp, sizeof selfp, "%s/%s", root, c_self);
     const char *notice_tool = !strcmp(argv[a], "bump") ? "tools/bump.cx" :
                               !strcmp(argv[a], "train") ? "tools/devsvc-train.cx" : 0;
@@ -1055,6 +1173,8 @@ int main(int argc, char **argv) {
             if (sy_mkdir_all(kd, 0700)) return 3;
             rc = prepare_bin(root, prod, bin, logp, preparing);
             if (preparing && rc) return 1;
+            if (pushing && (rc == -ETIMEDOUT || launch_left(1000, 8000) < 1000))
+                return push_launch_failure(root, prod, selfp, launch_begin, "launcher", "launcher-deadline");
             if (rc == 0) publish = 1;
             else {
                 if (recover && !fallback_pick(root, base, lg, context, bin, sizeof bin))
@@ -1100,6 +1220,18 @@ int main(int argc, char **argv) {
     v[n] = 0;
     if(!strcmp(argv[a],"x") || !strcmp(argv[a],"flow") || (!strcmp(argv[a],"git") && a+1<argc && !strcmp(argv[a+1],"commit"))){
         char mark[32];if(!cx_fmt(mark,sizeof mark,"%ld",launch_begin))sy_setenv("DEVSVC_TIMING_BEGIN",mark,1);
+    }
+    if (pushing) {
+        char stop[32]; long left = launch_left(cl_batch_budget_ms(), 3000);
+        if (left < 1000) return push_launch_failure(root, prod, selfp, launch_begin, "launcher", "launcher-deadline");
+        if (cx_fmt(stop, sizeof stop, "%lld", (long long)push_launch_end) ||
+            sy_setenv("DEVSVC_PUSH_END_NS", stop, 1)) return 2;
+        sy_spawn_t opts; sy_exit_t st;
+        sy_spawn_init(&opts); opts.argv = v; opts.pgroup = -1; opts.deadline_ms = left;
+        fflush(stdout);
+        if (sy_proc_run(&opts, &st)) return 1;
+        if (st.timed_out) return push_launch_failure(root, prod, selfp, launch_begin, "dispatch", "push-outcome-unconfirmed");
+        return sy_exit_code(&st);
     }
     if (!strcmp(argv[a],"x") || !strcmp(argv[a],"qualify")) {
         char owner[32]; sy_spawn_t opts; sy_exit_t st;

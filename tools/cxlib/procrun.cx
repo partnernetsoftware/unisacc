@@ -21,6 +21,7 @@
 #pragma unisa use cxlib.netpack
 #pragma unisa use sysx.run
 #pragma unisa use sys.fs
+#pragma cx use sys.env
 #pragma unisa use mem.bytes
 #pragma unisa use text.text
 
@@ -117,4 +118,68 @@ int pr_run_merged_capped(char **argv, int secs, char *out, int cap) {
     int cut = 0;
     int rc = pr_run_merged(argv, secs, out, cap, &cut);
     return cut ? -1 : rc;
+}
+
+static void pr_write_norm(int fd, const char *s, long n) {
+    const char *home = sy_env("HOME");
+    long hlen = (home && home[0] == '/' && home[1]) ? (long)strlen(home) : 0;
+    long i = 0;
+    while (i < n) {
+        if (hlen > 0 && i + hlen <= n && mm_same(s + i, home, hlen) &&
+            (i + hlen == n || s[i + hlen] == '/' || s[i + hlen] == ' ' || s[i + hlen] == '\t' || s[i + hlen] == '\n' || s[i + hlen] == ':')) {
+            (void)sy_write_all(fd, "~", 1);
+            i += hlen;
+        } else {
+            long start = i;
+            i++;
+            while (i < n && !(hlen > 0 && i + hlen <= n && mm_same(s + i, home, hlen))) i++;
+            (void)sy_write_all(fd, s + start, i - start);
+        }
+    }
+}
+
+static void pr_emit_tail(int fd, const char *buf, size_t n) {
+    if (!buf || n == 0) return;
+    long start = (n > 2048) ? (long)(n - 2048) : 0;
+    int lines = 0;
+    long p = (long)n;
+    while (p > start && lines < 20) {
+        p--;
+        if (buf[p] == '\n' && p < (long)n - 1) lines++;
+    }
+    if (p > start && buf[p] == '\n') p++;
+    while (p < (long)n) {
+        long ls = p;
+        while (p < (long)n && buf[p] != '\n') p++;
+        long le = p;
+        if (p < (long)n && buf[p] == '\n') p++;
+        (void)sy_write_all(fd, "  child| ", 9);
+        if (le > ls) pr_write_norm(fd, buf + ls, le - ls);
+        (void)sy_write_all(fd, "\n", 1);
+    }
+}
+
+/* Emit a structured child-failure refusal to stderr:
+   one header line + stderr tail (<=20 lines / 2KB, prefixed '  child| ') + stdout tail when rc!=0 and stderr empty. */
+void pr_refuse(const char *tool, const char *what, const pr_result *r) {
+    char hdr[1400];
+    const char *t = (tool && tool[0]) ? tool : "tool";
+    const char *w = (what && what[0]) ? what : "child";
+    int rc = r ? r->rc : -1;
+    int to = r ? r->timed_out : 0;
+    const char *why = (r && r->why[0]) ? r->why : "-";
+    if (!cx_fmt(hdr, sizeof hdr, "%s: REFUSE %s rc=%d timeout=%d why=%s\n", t, w, rc, to, why))
+        pr_write_norm(2, hdr, (long)strlen(hdr));
+    if (r && r->err && r->errn > 0) {
+        pr_emit_tail(2, r->err, r->errn);
+    } else {
+        (void)sy_write_all(2, "  child-stderr=empty\n", 21);
+        if (r && r->rc != 0 && r->out && r->outn > 0)
+            pr_emit_tail(2, r->out, r->outn);
+    }
+}
+
+/* Bounded child tool helper replacing hand-written static int tool(...) wrappers. */
+int pr_tool(const char *root, const char *name, char *const argv[], int secs, pr_result *r) {
+    return pr_run(name, argv, root, 0, secs, r);
 }

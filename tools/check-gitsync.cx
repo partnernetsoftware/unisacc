@@ -56,7 +56,7 @@ static void fail(const char *name, const char *why, const char *got) {
 static const char *SETUP =
     "git init -q . && git config user.email t@t && git config user.name t && git config core.autocrlf false\n";
 
-static void run_case(const gcase *c, int idx) {
+static void run_case(const gcase *c, int idx, const char *launcher) {
     char dir[700], script[16384], oldh[64], newh[64];
     pr_result res;
     int w = snprintf(dir, sizeof dir, "%s/c%02d", base, idx);
@@ -79,7 +79,8 @@ static void run_case(const gcase *c, int idx) {
     oldh[40] = newh[40] = 0;
     pr_free(&res);
     gs_report r;
-    int t = gs_sync(dir, oldh, c->synced == -2 ? oldh : newh, &r);
+    int t = launcher ? gs_sync_regenerate(dir, oldh, newh, launcher, &r) :
+                       gs_sync(dir, oldh, c->synced == -2 ? oldh : newh, &r);
     if (t != 0) { fail(c->name, "gs_sync", r.why); gs_report_free(&r); return; }
     int ok = 1;
     int es = c->synced == -2 ? 0 : c->synced;
@@ -138,12 +139,47 @@ static const gcase cases[] = {
       "reason=dirty", "test \"$(cat a)\" = v1 && test -x a" },
 };
 
+static void regenerated_cases(int idx) {
+    char launcher[700];
+    static const char script[] =
+        "#!/bin/sh\nset -eu\n"
+        "test \"$#\" = 5 && test \"$1 $2 $3 $4 $5\" = 'tools/derive.cx -- --write --only fixture'\n"
+        "test \"$(cat build/result.tsv)\" = landed && test \"$(git show :build/result.tsv)\" = landed\n"
+        "test ! -e .generator-ran; : > .generator-ran\n"
+        "if test -e race; then printf 'new user bytes\\n' > \"$GIT_DIR/../build/result.tsv\"; fi\n"
+        "printf 'computed:' > build/result.tsv; cat input >> build/result.tsv\n";
+    if (cx_fmt(launcher, sizeof launcher, "%s/fixture-launcher", base) ||
+        sy_write_atomic(launcher, script, sizeof script - 1, 0700)) {
+        fail("regenerate", "launcher", 0); return;
+    }
+    static const char old[] =
+        "mkdir -p build exec/facts; printf 'build/result.tsv\\tgenerated\\tderive\\tfixture\\n' > build/merge-classes.tsv; "
+        "printf 'fixture\\t-\\t-\\t-\\tbuild/result.tsv\\n' > exec/facts/derive.tsv; "
+        "printf old > build/result.tsv; printf old > input; printf old > source";
+    static const char incoming[] = "printf landed > build/result.tsv; printf main > input; printf main > source";
+    const gcase recalc = {"derived-recalculated-index-new", old, incoming,
+        "printf dirty > build/result.tsv; printf mine > source", 2, 1, "path=source reason=dirty",
+        "test \"$(cat build/result.tsv)\" = computed:main && test \"$(git show :build/result.tsv)\" = landed && "
+        "test \"$(cat source)\" = mine && test \"$(git show :source)\" = old && test ! -e .generator-ran"};
+    run_case(&recalc, idx++, launcher);
+    const gcase raced = {"derived-concurrent-edit-preserved", old, "touch race; printf landed > build/result.tsv; printf main > input",
+        "printf dirty > build/result.tsv", 2, 1, "path=build/result.tsv reason=dirty",
+        "test \"$(cat build/result.tsv)\" = 'new user bytes' && test \"$(git show :build/result.tsv)\" = old"};
+    run_case(&raced, idx++, launcher);
+    const gcase staged = {"derived-staged-preserved", old, incoming,
+        "printf staged > build/result.tsv; git add build/result.tsv; printf local > build/result.tsv",
+        2, 1, "path=build/result.tsv reason=staged",
+        "test \"$(cat build/result.tsv)\" = local && test \"$(git show :build/result.tsv)\" = staged"};
+    run_case(&staged, idx, launcher);
+}
+
 int main(void) {
     char cmd[700];
     int w = snprintf(base, sizeof base, "/tmp/check-gitsync-%ld", sy_now_ms());
     if (w < 0 || (size_t)w >= sizeof base || sy_mkdir_all(base, 0755) != 0) { fprintf(stderr, "check-gitsync: no temp dir\n"); return 2; }
     int n = (int)(sizeof cases / sizeof cases[0]);
-    for (int i = 0; i < n; i++) run_case(&cases[i], i);
+    for (int i = 0; i < n; i++) run_case(&cases[i], i, 0);
+    regenerated_cases(n);
     /* negative control: the dirty-case verify must fail on a plain OLD fixture */
     {
         pr_result res;

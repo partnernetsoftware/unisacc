@@ -75,8 +75,10 @@ static void init_repo(const char *repo, const char *state) {
     write_fixture(repo, "notes.md", "committed notes\n");
     write_fixture(repo, "product",
         "#!/bin/sh\nrole=$(cat \"$1\") || exit 63\n"
+        "if [ \"$2 $3 $4 $5\" = '-- events emit git.push' ]; then printf '%s\\n' \"$6\" > \"$PIN_SCOPE_EVENT\"; exit 0; fi\n"
         "if [ \"$2\" = -o ]; then\n"
         "  [ -z \"$PIN_SCOPE_NO_COMPILE\" ] || exit 62\n"
+        "  if [ \"$role\" = 'SLOW-PUSH' ]; then : > \"$PIN_SCOPE_ENTERED\"; sleep 15; exit 61; fi\n"
         "  case \"$role\" in READY-*)\n"
         "    printf '#!/bin/sh\\nif [ \"$1\" = x ]; then\\n  while [ $# -gt 0 ] && [ \"$1\" != -- ]; do shift; done\\n  [ \"$1\" = -- ] && shift\\n  exec \"$@\"\\nfi\\nprintf \"%%s %%s\\\\n\" \"%s\" \"$*\"\\n' \"$role\" > \"$3\" && chmod 700 \"$3\";;\n"
         "  *) exit 61;; esac\n"
@@ -328,6 +330,37 @@ int main(int argc, char **argv) {
     if (cx_fmt(alternate, sizeof alternate, "%s# changed config\n", repo_config)) return 2;
     write_fixture(left, "tools/devsvc-repo.tsv", alternate);
     commit(left, "changed configuration");
+    {
+        char marker[4096], event_path[4096], deadline[48], expected[180], tip[41];
+        write_fixture(right, "tools/worker", "SLOW-PUSH");
+        commit(right, "slow cold launcher");
+        read_head(right, tip);
+        path(marker, sizeof marker, scratch, "slow-compile-entered");
+        path(event_path, sizeof event_path, scratch, "slow-push-event");
+        sy_ts_t now;
+        if (sy_mono(&now) || cx_fmt(deadline, sizeof deadline, "%ld.%09ld",
+              (long)now.sec + 14, (long)now.nsec) ||
+            sy_setenv("UNISACC_BOUND_DEADLINE_MONO", deadline, 1) ||
+            sy_setenv("PIN_SCOPE_ENTERED", marker, 1) || sy_setenv("PIN_SCOPE_EVENT", event_path, 1) ||
+            cx_fmt(expected, sizeof expected, "sha=%s\thead=%s\tphase=launcher\treason=launcher-deadline", tip, tip)) return 2;
+        char *args[] = {launcher, "git", "push", tip, 0};
+        np_result r = {0};
+        long begin = sy_now_ms();
+        int rc = run(right, args, &r);
+        long elapsed = sy_now_ms() - begin;
+        unsigned char *event = 0;
+        int64_t en = 0;
+        checkpoint(rc == 124 && elapsed < 12000 && sy_exists(marker) == 1 &&
+                   r.err && strstr(r.err, "reason=launcher-deadline"),
+                   "slow-cold-push-stops-before-outer-deadline");
+        checkpoint(!sy_read_file(event_path, &event, &en, 4096) && event &&
+                   strstr((char *)event, expected), "slow-cold-push-attempts-completion-event");
+        free(event);
+        np_free(&r);
+        sy_unsetenv("UNISACC_BOUND_DEADLINE_MONO");
+        sy_unsetenv("PIN_SCOPE_ENTERED");
+        sy_unsetenv("PIN_SCOPE_EVENT");
+    }
     checkpoint(invocation(left, "probe", "WORK_COPY FAIL-LEFT", 0), "fallback-with-other-config-is-refused");
     move_head(left, failing);
     write_fixture(left, "tools/devsvc-repo.tsv", repo_config);
