@@ -1,3 +1,6 @@
+# Conservative upper-bound timing for K1/K2 Intel macOS 65-source reference:
+# ms is the full wall clock of prebuilt check-stream-pipe under SP_PART=e-ref (includes
+# check setup + 65-source generation), so ms <= 12000 strictly implies the reference call <= 12000.
 name: mac-ref-probe
 
 on:
@@ -8,7 +11,7 @@ on:
         required: true
         type: string
       asset_tag:
-        description: "Draft release tag holding assets (probe-<sha12>)"
+        description: "Draft release tag holding unisacc.com (probe-<sha12>)"
         required: true
         type: string
       ape_sha256:
@@ -16,8 +19,9 @@ on:
         required: true
         type: string
       ref_bundle_sha256:
-        description: "64-hex SHA256 of reference bundle"
-        required: true
+        description: "Optional legacy input (unused with SP_PART=e-ref)"
+        required: false
+        default: ""
         type: string
       expect_executor:
         description: "Expected tape executor reported by product"
@@ -57,15 +61,15 @@ jobs:
             [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) echo "PROBE_INPUT_REFUSE reason=bad-candidate-sha val=$CAND_SHA"; exit 2 ;;
           esac
-          if [ "${#APE_SHA}" -ne 64 ] || [ "${#REF_SHA}" -ne 64 ]; then
-            echo "PROBE_INPUT_REFUSE reason=bad-sha256-len ape=${#APE_SHA} ref=${#REF_SHA}"
+          if [ "${#APE_SHA}" -ne 64 ]; then
+            echo "PROBE_INPUT_REFUSE reason=bad-ape-sha256-len ape=${#APE_SHA}"
             exit 2
           fi
           case "$ASSET_TAG" in
             probe-*) ;;
             *) echo "PROBE_INPUT_REFUSE reason=bad-asset-tag val=$ASSET_TAG"; exit 2 ;;
           esac
-          echo "PROBE_INPUT_OK sha=$CAND_SHA tag=$ASSET_TAG expect=$EXP_EXEC replica=$REPLICA"
+          echo "PROBE_INPUT_OK sha=$CAND_SHA tag=$ASSET_TAG expect=$EXP_EXEC replica=$REPLICA ref_bundle_opt=$REF_SHA"
 
       - name: Checkout candidate SHA
         timeout-minutes: 1
@@ -86,24 +90,23 @@ jobs:
             exit 2
           fi
 
-      - name: Download and verify assets
+      - name: Download and verify unisacc.com and prebuild check-stream-pipe
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           ASSET_TAG: ${{ inputs.asset_tag }}
           APE_SHA: ${{ inputs.ape_sha256 }}
-          REF_SHA: ${{ inputs.ref_bundle_sha256 }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/mac-probe-assets
-          gh release download "$ASSET_TAG" --dir /tmp/mac-probe-assets --pattern "unisacc.com" --pattern "ref-bundle.tar.gz"
+          gh release download "$ASSET_TAG" --dir /tmp/mac-probe-assets --pattern "unisacc.com"
           printf "%s  %s\n" "$APE_SHA" "/tmp/mac-probe-assets/unisacc.com" | shasum -a 256 -c -
-          printf "%s  %s\n" "$REF_SHA" "/tmp/mac-probe-assets/ref-bundle.tar.gz" | shasum -a 256 -c -
           chmod +x /tmp/mac-probe-assets/unisacc.com
-          mkdir -p /tmp/mac-probe-ref
-          tar -xzf /tmp/mac-probe-assets/ref-bundle.tar.gz -C /tmp/mac-probe-ref
+          sh /tmp/mac-probe-assets/unisacc.com -o /tmp/mac-probe-assets/check-stream-pipe tests/check-stream-pipe.cx
+          chmod +x /tmp/mac-probe-assets/check-stream-pipe
+          shasum -a 256 /tmp/mac-probe-assets/check-stream-pipe
 
-      - name: Run 3 fresh and 1 warm mac-ref65 iterations
+      - name: Run 3 fresh and 1 warm SP_PART=e-ref iterations
         timeout-minutes: 4
         env:
           CAND_SHA: ${{ inputs.candidate_sha }}
@@ -122,15 +125,16 @@ jobs:
             ITER="$1"
             CACHE_KIND="$2"
             CACHE_DIR="$3"
-            mkdir -p "$CACHE_DIR"
+            SESS="/tmp/mac-probe-sess-${ITER}"
+            rm -rf "$SESS" && mkdir -p "$CACHE_DIR" "$SESS"
             LOG="/tmp/mac-probe-iter-${ITER}.log"
-            RES=$(UNISACC_CACHE_DIR="$CACHE_DIR" UNISACC_TAPE_EXECUTOR_TRACE=1 perl -MTime::HiRes=time -e '
+            RES=$(UNISACC_CACHE_DIR="$CACHE_DIR" SP_PART=e-ref SP_SESSION="$SESS" UNISA_JOBS=1 UNISACC_TAPE_EXECUTOR_TRACE=1 perl -MTime::HiRes=time -e '
               my $t0 = time();
               my $pid = fork();
               if ($pid == 0) {
                 open(STDOUT, ">", $ARGV[0]);
                 open(STDERR, ">&STDOUT");
-                exec("sh", "/tmp/mac-probe-assets/unisacc.com", "tests/cases/stream_pipe/ref65.cx", "--", "/tmp/mac-probe-ref");
+                exec("/tmp/mac-probe-assets/check-stream-pipe", "/tmp/mac-probe-assets/unisacc.com");
                 exit(127);
               }
               eval {
@@ -163,6 +167,9 @@ jobs:
         timeout-minutes: 1
         uses: actions/upload-artifact@v4
         with:
-          name: mac-ref-probe-receipt-${{ inputs.replica }}
+          # Conservative upper-bound timing for K1/K2 Intel macOS 65-source reference:
+# ms is the full wall clock of prebuilt check-stream-pipe under SP_PART=e-ref (includes
+# check setup + 65-source generation), so ms <= 12000 strictly implies the reference call <= 12000.
+name: mac-ref-probe-receipt-${{ inputs.replica }}
           path: receipt.tsv
           if-no-files-found: warn
